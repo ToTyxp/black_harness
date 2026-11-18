@@ -1513,8 +1513,9 @@ def control_rpc(gw_dir: Path, payload: Dict[str, Any], timeout: float = 3.0) -> 
     st = sock_path.lstat()
     if st.st_uid != os.getuid() or not stat.S_ISSOCK(st.st_mode):
         raise GatewayError("unsafe_control_socket", "Control socket has invalid ownership or file type")
-    s = _connect_unix_socket_any_depth(sock_path, timeout=timeout)
+    s: Optional[socket.socket] = None
     try:
+        s = _connect_unix_socket_any_depth(sock_path, timeout=timeout)
         verify_unix_peer_uid(s)
         s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
         buf = b""
@@ -1529,7 +1530,8 @@ def control_rpc(gw_dir: Path, payload: Dict[str, Any], timeout: float = 3.0) -> 
     except (OSError, ValueError) as exc:
         raise GatewayError("control_io_error", f"Control RPC failed: {exc}") from exc
     finally:
-        s.close()
+        if s is not None:
+            s.close()
 
 
 def _tcp_selfcheck(host: str, port: int, expected_role: str, expected_instance_id: str, token: str, timeout: float) -> None:
