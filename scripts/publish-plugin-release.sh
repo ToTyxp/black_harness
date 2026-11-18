@@ -70,7 +70,7 @@ printf '%s' "$TARGET_B0" | grep -Eq '^[0-9a-f]{40}$' || {
 if [ "$TARGET_B0" != "$MAIN_SHA" ]; then
   echo "PUBLISH_REJECT: 传入 SHA ($TARGET_B0) 不等于母仓当前批准主线 refs/heads/main ($MAIN_SHA)！" >&2
   exit 70
-}
+fi
 
 DIRTY_PLUGIN=$(git -C "$REPO_ROOT" status --porcelain --untracked-files=all -- plugin)
 if [ -n "$DIRTY_PLUGIN" ]; then
