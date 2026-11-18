@@ -73,9 +73,9 @@ if [ ! -d "$SNAP_DIR" ]; then
   mkdir -p "$STAGE_DIR"
   git -C "$REPO_ROOT" archive "${TARGET_B0}:plugin" | tar -x -C "$STAGE_DIR"
   chmod +x "$STAGE_DIR"/scripts/*.py \
-    "$STAGE_DIR"/skills/codex-dispatch/scripts/*.sh \
-    "$STAGE_DIR"/skills/diff-dedup-review/scripts/*.sh \
-    "$STAGE_DIR"/skills/diff-dedup-review/scripts/*.py 2>/dev/null || true
+    "$STAGE_DIR"/skills/bbx-codex/scripts/*.sh \
+    "$STAGE_DIR"/skills/bbx-gate/scripts/*.sh \
+    "$STAGE_DIR"/skills/bbx-gate/scripts/*.py 2>/dev/null || true
   mv "$STAGE_DIR" "$SNAP_DIR"
 fi
 

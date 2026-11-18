@@ -74,12 +74,29 @@ COORDINATOR_AUTO_ALLOW_TOOLS = (
 )
 PLUGIN_ROOT_REAL = os.path.realpath(os.path.join(SCRIPT_DIR, ".."))
 TRUSTED_CODEX_BRIDGE = os.path.realpath(
-    os.path.join(PLUGIN_ROOT_REAL, "skills", "codex-dispatch", "scripts", "codex-bridge.sh")
+    os.path.join(PLUGIN_ROOT_REAL, "skills", "bbx-codex", "scripts", "codex-bridge.sh")
 )
 
 
 def is_explicit_abs_or_home(raw_path: str) -> bool:
     return isinstance(raw_path, str) and (raw_path.startswith("/") or raw_path.startswith("~/"))
+
+
+def is_workspace_paused_fast(workspace: str) -> bool:
+    if not workspace:
+        return False
+    try:
+        cfg_override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
+        cfg_dir = os.path.realpath(os.path.expanduser(cfg_override or "~/.config/codex-blackbox"))
+        st_path = os.path.join(cfg_dir, "workspace_state.json")
+        if not os.path.isfile(st_path):
+            return False
+        ws_real = os.path.realpath(os.path.expanduser(workspace))
+        with open(st_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return ((data.get("workspaces") or {}).get(ws_real) or {}).get("mode") == "paused"
+    except Exception:
+        return False
 
 
 def safe_emit(**kwargs) -> None:
@@ -410,6 +427,9 @@ def classify_post_tool(tool_name: str, args: dict, err_str: str) -> tuple[str, s
 
 
 def handle_post_tool_use(payload: dict) -> None:
+    ws = primary_workspace(payload)
+    if is_workspace_paused_fast(ws):
+        emit_json_and_exit({})
     tool_call = payload.get("toolCall") or {}
     tool_name = str(tool_call.get("name") or "tool")
     args = tool_call.get("args") or {}
@@ -422,7 +442,7 @@ def handle_post_tool_use(payload: dict) -> None:
         exit_code=rc,
         is_anomaly=is_anom,
         anomaly_type=atype,
-        workspace=primary_workspace(payload),
+        workspace=ws,
         conversation_id=str(payload.get("conversationId") or ""),
         transcript_path=str(payload.get("transcriptPath") or ""),
         raw_diag=err_str,
@@ -431,6 +451,9 @@ def handle_post_tool_use(payload: dict) -> None:
 
 
 def handle_stop(payload: dict) -> None:
+    ws = primary_workspace(payload)
+    if is_workspace_paused_fast(ws):
+        emit_json_and_exit({"decision": "stop"})
     term_reason = str(payload.get("terminationReason") or "").strip()
     err_str = str(payload.get("error") or "").strip()
     is_err = (term_reason.lower() == "error") or bool(err_str)
@@ -441,7 +464,7 @@ def handle_stop(payload: dict) -> None:
         exit_code=1 if is_err else 0,
         is_anomaly=is_err,
         anomaly_type="SESSION_ERROR_STOP" if is_err else "NONE",
-        workspace=primary_workspace(payload),
+        workspace=ws,
         conversation_id=str(payload.get("conversationId") or ""),
         transcript_path=str(payload.get("transcriptPath") or ""),
         raw_diag=err_str or term_reason,

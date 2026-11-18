@@ -18,18 +18,19 @@ else
   PLUGIN_ROOT="$REPO_ROOT/plugin"
 fi
 
-BRIDGE_SH="$PLUGIN_ROOT/skills/codex-dispatch/scripts/codex-bridge.sh"
-WORKTREE_SH="$PLUGIN_ROOT/skills/codex-dispatch/scripts/worktree.sh"
-RO_CHECK_SH="$PLUGIN_ROOT/skills/diff-dedup-review/scripts/run-readonly-check.sh"
-VERIFY_MOD_SH="$PLUGIN_ROOT/skills/diff-dedup-review/scripts/verify-module.sh"
-ASSEMBLE_SH="$PLUGIN_ROOT/skills/diff-dedup-review/scripts/assemble-candidate.sh"
-PREPARE_SH="$PLUGIN_ROOT/skills/diff-dedup-review/scripts/prepare-candidate.sh"
-PROMOTE_SH="$PLUGIN_ROOT/skills/diff-dedup-review/scripts/promote-candidate.sh"
-RECORD_PY="$PLUGIN_ROOT/skills/diff-dedup-review/scripts/record-receipt.py"
-POLICY_PY="$PLUGIN_ROOT/skills/diff-dedup-review/scripts/set-review-policy.py"
+BRIDGE_SH="$PLUGIN_ROOT/skills/bbx-codex/scripts/codex-bridge.sh"
+WORKTREE_SH="$PLUGIN_ROOT/skills/bbx-codex/scripts/worktree.sh"
+RO_CHECK_SH="$PLUGIN_ROOT/skills/bbx-gate/scripts/run-readonly-check.sh"
+VERIFY_MOD_SH="$PLUGIN_ROOT/skills/bbx-gate/scripts/verify-module.sh"
+ASSEMBLE_SH="$PLUGIN_ROOT/skills/bbx-gate/scripts/assemble-candidate.sh"
+PREPARE_SH="$PLUGIN_ROOT/skills/bbx-gate/scripts/prepare-candidate.sh"
+PROMOTE_SH="$PLUGIN_ROOT/skills/bbx-gate/scripts/promote-candidate.sh"
+RECORD_PY="$PLUGIN_ROOT/skills/bbx-gate/scripts/record-receipt.py"
+POLICY_PY="$PLUGIN_ROOT/skills/bbx-gate/scripts/set-review-policy.py"
 HOOK_PY="$PLUGIN_ROOT/scripts/plugin_hook.py"
 TRIAGE_PY="$PLUGIN_ROOT/scripts/triage_mailer.py"
 RESOLVE_PY="$PLUGIN_ROOT/scripts/resolve_ticket.py"
+BBX_CTL_PY="$PLUGIN_ROOT/scripts/bbx_ctl.py"
 
 fail() {
   echo "❌ SELFTEST_V6_FAIL: $1" >&2
@@ -443,7 +444,7 @@ for bad_cmd in (
     f"{bridge_sh} resume-worker sol --dangerously-bypass-approvals-and-sandbox {bound_wt} {valid_prompt}",
     f"{bridge_sh} run-worker sol {bound_wt} /tmp/outside_prompt.md",
     f"{bridge_sh} run-worker sol {bound_wt} ./relative_prompt.md",
-    f'"~/.gemini/config/plugins/codex-blackbox/skills/codex-dispatch/scripts/codex-bridge.sh" run-worker sol {bound_wt} {valid_prompt}',
+    f'"~/.gemini/config/plugins/codex-blackbox/skills/bbx-codex/scripts/codex-bridge.sh" run-worker sol {bound_wt} {valid_prompt}',
 ):
     res = call_hook("run_command", {"CommandLine": bad_cmd})
     assert res.get("decision") == "deny", f"Expected deny for cmd '{bad_cmd}', got {res}"
@@ -457,7 +458,7 @@ assert call_hook("list_dir", {})["decision"] == "deny"
 
 # 4. In-worktree read_file, read-only PLUGIN_ROOT SKILL.md, subagent send_message reply, literal '~/...' path, and canonical UUID resume MUST be allowed
 assert call_hook("read_file", {"Path": os.path.join(bound_wt, "pkg/mod_a.py")})["decision"] == "allow"
-assert call_hook("read_file", {"Path": os.path.join(os.path.dirname(os.path.dirname(hook_py)), "skills/codex-dispatch/SKILL.md")})["decision"] == "allow"
+assert call_hook("read_file", {"Path": os.path.join(os.path.dirname(os.path.dirname(hook_py)), "skills/bbx-codex/SKILL.md")})["decision"] == "allow"
 assert call_hook("send_message", {"Recipient": "parent-conv", "Message": "done"})["decision"] == "allow"
 assert call_hook("run_command", {"CommandLine": f"{bridge_sh} run-worker sol {bound_wt} {valid_prompt}"})["decision"] == "allow"
 home_dir = os.path.expanduser("~")
@@ -817,7 +818,81 @@ if launchctl print "gui/$(id -u)/$TEST_LABEL" >/dev/null 2>&1; then
 fi
 pass "P1-4, P1-6, P1-8: 无 Diff 零 API 零邮件、SMTP 断连 DELIVERY_UNCERTAIN 防重发及真实 launchd 自动唤醒并卸载验证通过"
 
-echo "=== [Cluster 6/6] 只读发布快照防篡改 & 真实全局日志库零污染核验 (P0-1, P1-7) ==="
+echo "=== [Cluster 6/7] /bbx-panel 项目级软开关 (pause/resume) & XSS-Safe 双视图看板渲染实测 ==="
+python3 -B - "$BBX_CTL_PY" "$HOOK_PY" "$SANDBOX_BASE" "$REPO_ROOT" <<'PY'
+import json, os, subprocess, sys
+
+bbx_py, hook_py, sbox, mother_repo = sys.argv[1:5]
+ws_test = os.path.join(sbox, "xss-atlas-ws")
+os.makedirs(os.path.join(ws_test, "openspec"), exist_ok=True)
+with open(os.path.join(ws_test, "openspec", "atlas.md"), "w", encoding="utf-8") as f:
+    f.write(
+        "| 模块 ID (`Module ID`) | 状态 | 一句话只管什么 | 明确不管什么 | 上游 -> 下游 |\n"
+        "| :--- | :---: | :--- | :--- | :--- |\n"
+        "| `auth</script><img onerror=1>` | `🟢 已封板` | 鉴权 | 不管存储 | `A -> B` |\n"
+    )
+
+# 1. Pause workspace -> PostToolUse & Stop telemetry suppressed, YET [SUBAGENT_LOCK] PreToolUse STILL denies write_file!
+st_pause = json.loads(subprocess.check_output(["python3", "-B", bbx_py, "pause", "--workspace", ws_test], text=True))
+assert st_pause["workspace_mode"] == "paused"
+
+events_dir = os.path.join(os.environ["CODEX_BLACKBOX_LOG_DIR"], "events")
+before_lines = sum(len(open(os.path.join(events_dir, fn)).readlines()) for fn in os.listdir(events_dir) if fn.endswith(".jsonl"))
+
+subprocess.run(
+    ["python3", "-B", hook_py],
+    input=json.dumps({
+        "hookEventName": "PostToolUse",
+        "workspacePaths": [ws_test],
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "verify-module.sh"}},
+        "error": "exit status 1",
+    }),
+    text=True,
+    check=True,
+    capture_output=True,
+)
+after_paused_lines = sum(len(open(os.path.join(events_dir, fn)).readlines()) for fn in os.listdir(events_dir) if fn.endswith(".jsonl"))
+assert before_lines == after_paused_lines, "Paused workspace should suppress PostToolUse telemetry!"
+
+# Locked subagent MUST STILL BE DENIED even when workspace is paused!
+lock_deny = json.loads(
+    subprocess.check_output(
+        ["python3", "-B", hook_py],
+        input=json.dumps({
+            "hookEventName": "PreToolUse",
+            "workspacePaths": [ws_test],
+            "lastUserInput": "[SUBAGENT_LOCK role=worker task=m1 wt=/Users/yangxp/.gemini-codex-runs/fake/wt-m1]",
+            "toolCall": {"name": "write_file", "args": {"Path": "/tmp/x"}},
+        }),
+        text=True,
+    )
+)
+assert lock_deny["decision"] == "deny", "Workspace pause must NEVER bypass [SUBAGENT_LOCK]!"
+
+# 2. Render inline & side-pane HTML -> verify XSS </script> escaped and zero secrets/raw_diag leaked!
+inline_html = os.path.join(sbox, "inline.html")
+pane_html = os.path.join(sbox, "pane.html")
+subprocess.check_call([
+    "python3", "-B", bbx_py, "render-ui",
+    "--workspace", ws_test,
+    "--inline-out", inline_html,
+    "--pane-out", pane_html,
+], stdout=subprocess.DEVNULL)
+
+for hp in (inline_html, pane_html):
+    raw_h = open(hp, encoding="utf-8").read()
+    assert "</script><img" not in raw_h, f"XSS unescaped </script> found in {hp}!"
+    assert "RAW_SECRET_PASS_8848" not in raw_h, f"Secret leaked into UI HTML {hp}!"
+    assert "mock_api_key" not in raw_h, f"API key leaked into UI HTML {hp}!"
+    assert "/bbx-panel" in raw_h and "/bbx-gate" in raw_h
+
+# 3. Resume workspace -> telemetry resumes!
+st_res = json.loads(subprocess.check_output(["python3", "-B", bbx_py, "resume", "--workspace", ws_test], text=True))
+assert st_res["workspace_mode"] == "active"
+PY
+pass "/bbx-panel 项目级 pause/resume 软开关、锁定子代理不可绕过性及 XSS/零密钥泄露双视图 HTML 渲染验证通过"
+
+echo "=== [Cluster 7/7] 只读发布快照防篡改 & 真实全局日志库零污染核验 (P0-1, P1-7) ==="
 if [ -L "$PLUGIN_ROOT" ]; then
   set +e
   touch "$PLUGIN_ROOT/.tamper_probe" 2>/dev/null
@@ -833,4 +908,4 @@ REAL_LOGS_AFTER=$(real_logs_fingerprint)
 [ "$REAL_LOGS_BEFORE" = "$REAL_LOGS_AFTER" ] || fail "P1-7 违规：自检污染了真实 ~/.gemini-codex-runs/logs 目录！"
 pass "P1-7: 真实全局日志目录 (~/.gemini-codex-runs/logs) 前后指纹 100% 一致，零自检污染"
 
-echo "🎉 ALL 6 V6.1 ADVERSARIAL & END-TO-END CLUSTERS PASSED!"
+echo "🎉 ALL 7 V6.8 ADVERSARIAL, UI CONTROL & END-TO-END CLUSTERS PASSED!"
