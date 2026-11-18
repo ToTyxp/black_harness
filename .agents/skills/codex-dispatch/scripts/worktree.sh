@@ -1,48 +1,130 @@
 #!/usr/bin/env sh
-# 原生 git worktree 轻量封装：为每个 Codex 黑箱任务提供物理隔离的工作目录与分支
+# 唯一工作树管理器：将工作树置于 $HOME/.gemini-codex-runs/ 独立隔离池（严禁置于 /tmp 或宿主仓内）
 # 用法:
-#   ./worktree.sh create <change-id> [base-ref]
-#   ./worktree.sh list
-#   ./worktree.sh cleanup <change-id>
+#   worktree.sh create <repo_dir> <run_id> <module_id> <K_sha>
+#   worktree.sh commit-from-host <repo_dir> <wt_dir> <K_sha> <tasks_rel_path> <commit_msg>
+#   worktree.sh cleanup <repo_dir> <wt_dir>
 
 set -eu
 
-REPO_ROOT=$(git rev-parse --show-toplevel)
 ACTION="${1:-}"
-CHANGE_ID="${2:-}"
-BASE_REF="${3:-HEAD}"
+
+is_40_hex() {
+  printf '%s' "$1" | grep -Eq '^[0-9a-f]{40}$'
+}
+
+realpath_py() {
+  python3 -c 'import os, sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$1"
+}
 
 case "$ACTION" in
   create)
-    [ -n "$CHANGE_ID" ] || { echo "Usage: $0 create <change-id> [base-ref]" >&2; exit 1; }
-    WT_PATH="$REPO_ROOT/.worktrees/$CHANGE_ID"
-    BRANCH="codex/$CHANGE_ID"
-    mkdir -p "$REPO_ROOT/.worktrees"
+    REPO_DIR="${2:-}"
+    RUN_ID="${3:-}"
+    MODULE_ID="${4:-}"
+    K_SHA="${5:-}"
+    [ -d "$REPO_DIR" ] && [ -n "$RUN_ID" ] && [ -n "$MODULE_ID" ] && is_40_hex "$K_SHA" || {
+      echo "Usage: $0 create <repo_dir> <run_id> <module_id> <40-char-K-sha>" >&2
+      exit 64
+    }
+    REPO_REAL=$(realpath_py "$REPO_DIR")
+    REPO_ID=$(python3 -c 'import hashlib, os, sys; print(os.path.basename(sys.argv[1]) + "-" + hashlib.sha1(sys.argv[1].encode()).hexdigest()[:8])' "$REPO_REAL")
+    RUNS_ROOT=$(realpath_py "$HOME/.gemini-codex-runs")
+    WT_PATH="$RUNS_ROOT/$REPO_ID/$RUN_ID/wt-$MODULE_ID"
+    BRANCH="work/$RUN_ID/$MODULE_ID"
+
+    git -C "$REPO_REAL" cat-file -e "${K_SHA}^{commit}"
+    mkdir -p "$(dirname "$WT_PATH")"
     if [ -d "$WT_PATH" ]; then
-      echo "Worktree already exists: $WT_PATH ($BRANCH)"
-    elif git show-ref --verify --quiet "refs/heads/$BRANCH"; then
-      git worktree add "$WT_PATH" "$BRANCH"
-    else
-      git worktree add -b "$BRANCH" "$WT_PATH" "$BASE_REF"
+      echo "Error: 工作树已存在 [$WT_PATH]，请先清理或使用新 run_id" >&2
+      exit 65
     fi
+    git -C "$REPO_REAL" worktree add --quiet -B "$BRANCH" "$WT_PATH" "$K_SHA"
+    mkdir -p "$WT_PATH/.task-tmp"
+    # 不软链任何宿主 .env、data 或共享可写目录
     printf '%s\n' "$WT_PATH"
     ;;
-  list)
-    git worktree list
+
+  commit-from-host)
+    REPO_DIR="${2:-}"
+    WT_DIR="${3:-}"
+    K_SHA="${4:-}"
+    TASKS_REL="${5:-}"
+    MSG="${6:-feat: module implementation}"
+    [ -d "$REPO_DIR" ] && [ -d "$WT_DIR" ] && is_40_hex "$K_SHA" && [ -n "$TASKS_REL" ] || {
+      echo "Usage: $0 commit-from-host <repo_dir> <wt_dir> <40-char-K-sha> <tasks_rel_path> [commit_msg]" >&2
+      exit 64
+    }
+    REPO_REAL=$(realpath_py "$REPO_DIR")
+    WT_REAL=$(realpath_py "$WT_DIR")
+
+    # 尺子严格取自固定契约提交 K，绝不读取待审工作树内的 tasks.md
+    ALLOWED_FILES=$(git -C "$REPO_REAL" show "${K_SHA}:${TASKS_REL}" | awk '
+      /^### Allowed Files/ { in_a=1; next }
+      /^### / || /^## / { in_a=0 }
+      in_a && /^- / {
+        gsub(/\140/, "");
+        sub(/^- +/, "");
+        sub(/ +$/, "");
+        if (length($0) > 0 && $0 !~ /^</) print $0
+      }
+    ')
+    if [ -z "$ALLOWED_FILES" ]; then
+      echo "Error: 无法从 ${K_SHA}:${TASKS_REL} 解析非空的 Allowed Files 白名单" >&2
+      exit 66
+    fi
+
+    rm -rf "$WT_REAL/.task-tmp"
+    STATUS_LINES=$(git -C "$WT_REAL" status --porcelain --untracked-files=all)
+    if [ -z "$STATUS_LINES" ]; then
+      echo "Error: 工作树无任何文件变更可提交" >&2
+      exit 67
+    fi
+
+    # 逐文件校验所有改动与新增均落在 K 的 Allowed Files 白名单内
+    VIOLATION=0
+    CHANGED_PATHS=$(git -C "$WT_REAL" status --porcelain --untracked-files=all | sed 's/^...//')
+    for p in $CHANGED_PATHS; do
+      # 允许模块私有复盘笔记 recast-notes.md 仅存于模块变更目录且不进入受保护代码，或严格按白名单校验
+      OK=0
+      for allow in $ALLOWED_FILES; do
+        if [ "$p" = "$allow" ]; then
+          OK=1
+          break
+        fi
+      done
+      if [ "$OK" -eq 0 ]; then
+        echo "SCOPE_VIOLATION: 工作树修改了白名单外文件 [$p]" >&2
+        VIOLATION=1
+      fi
+    done
+    [ "$VIOLATION" -eq 0 ] || exit 68
+
+    for allow in $ALLOWED_FILES; do
+      if [ -e "$WT_REAL/$allow" ]; then
+        git -C "$WT_REAL" add -- "$allow"
+      fi
+    done
+    git -C "$WT_REAL" commit --quiet -m "$MSG"
+    git -C "$WT_REAL" rev-parse HEAD
     ;;
+
   cleanup)
-    [ -n "$CHANGE_ID" ] || { echo "Usage: $0 cleanup <change-id>" >&2; exit 1; }
-    WT_PATH="$REPO_ROOT/.worktrees/$CHANGE_ID"
-    BRANCH="codex/$CHANGE_ID"
-    if [ -d "$WT_PATH" ]; then
-      git worktree remove --force "$WT_PATH"
+    REPO_DIR="${2:-}"
+    WT_DIR="${3:-}"
+    [ -d "$REPO_DIR" ] && [ -n "$WT_DIR" ] || {
+      echo "Usage: $0 cleanup <repo_dir> <wt_dir>" >&2
+      exit 64
+    }
+    if [ -d "$WT_DIR" ]; then
+      chmod -R u+w "$WT_DIR" 2>/dev/null || true
+      git -C "$REPO_DIR" worktree remove --force "$WT_DIR"
     fi
-    if git show-ref --verify --quiet "refs/heads/$BRANCH"; then
-      git branch -d "$BRANCH" || echo "提示: 分支 $BRANCH 尚未合并，保留分支引用（如需强删请执行 git branch -D $BRANCH）"
-    fi
+    git -C "$REPO_DIR" worktree prune
     ;;
+
   *)
-    echo "Usage: $0 {create|list|cleanup} [change-id] [base-ref]" >&2
-    exit 1
+    echo "Usage: $0 {create|commit-from-host|cleanup} ..." >&2
+    exit 64
     ;;
 esac

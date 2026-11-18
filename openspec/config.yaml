@@ -1,20 +1,19 @@
-# Fission-AI/OpenSpec 标准配置文件
-# 可直接配合 `npx @fission-ai/openspec` CLI 使用，也可直接作为纯 Markdown 契约目录维护
+# Fission-AI/OpenSpec 标准配置文件 (V4 定型版)
 schema: spec-driven
 
 context: |
-  架构模式：契约灰盒驱动开发（Contract-Driven Gray-Box Development）+ 双智能体协作
-  - 主控智能体（Antigravity / Gemini）：负责架构规划、接口契约定义、契约测试先行（TDD Red）、Git Diff 审查与去冗余重构。
-  - 实现智能体（Codex / GPT）：在独立 Git Worktree / 分支中仅实现黑箱内部逻辑，使契约测试变绿（TDD Green）。
-  - 公共复用层：所有跨模块共享工具登记于 openspec/shared-prelude.md，严禁在黑箱内重复造轮子。
+  架构模式：三段式契约黑盒拓扑 (B0 绿色主线 -> K 契约变更分支 -> C 只读验证合并候选)
+  - 主控 (Gemini 4 Carbon High, 1M)：定公开契约 K、组装经签票的固定模块提交生成 C、守门禁，绝不穿墙代修黑盒代码。
+  - 编码主力：按契约三维耦合度 (S/Ce/I) 路由至 gpt-6.2-sol (xhigh + ultrafast, 1M) 或 gpt-6.2-astra (max, 1M)。
+  - 只读双盲评委：gpt-6.2-astra (xhigh, 1M) × Gemini 4 Carbon (High, 1M)，针对固定模块提交 SHA 审查硬编码与冗余并签票。
+  - 发布铁律：集齐同一 C 的「模块评审票 + 只读候选测试票 + 推进前人工确认票」后，仅在专用裸发布库执行 git update-ref CAS 推进。
 
 rules:
   proposal:
-    - 明确列出本次变更涉及的公开接口边界与不变量（Invariants）
-    - 先检索 openspec/shared-prelude.md，优先复用现有模块与成熟开源库
+    - 明确标注本次变更治理模式 (strict 或 explore) 及 Non-Goals
+    - 检索 openspec/shared-prelude.md 优先复用已有公共模块
   specs:
-    - 使用 Given / When / Then 描述可测试的输入输出与异常边界契约
-    - 只定义外部可观测行为（黑箱契约），不绑定非必要的内部实现细节
+    - 使用 Given / When / Then 定义公开入口契约，灰区样本交由人工标注确认真值后再锁入测试
   tasks:
-    - 每个黑箱任务必须明确列出 Allowed Files（允许写入白名单）与 Protected Files（只读契约与测试黑名单）
-    - 每个黑箱任务必须绑定一条可一键执行的契约测试验证命令
+    - 明确量化三维耦合度 (S / Ce / I) 以确定编码子智能体档位 (sol 或 astra)
+    - 严格区分 Allowed Files 与 Protected Files，测试命令不得跳过任何必跑契约项

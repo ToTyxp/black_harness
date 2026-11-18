@@ -1,26 +1,30 @@
-# Black-Box Task Packet: <change-id>
+# Black-Box Task Packet: <module-id>
 
-> 执行前请先阅读根目录 `AGENTS.md` 与 `openspec/shared-prelude.md`。
+## 0. 拓扑与路由元数据（Metadata）
+- **Governance Mode**: `strict`  <!-- strict | explore -->
+- **Approved Baseline (`B0`)**: `<40-char-sha>`
+- **Contract Start (`K`)**: `<40-char-sha>`
+- **Coupling Profile**: `S=0, Ce=1, I=2` -> **Worker Tier**: `sol` <!-- sol (gpt-6.2-sol xhigh ultrafast 1M) | astra (gpt-6.2-astra max 1M) -->
 
-## 1. 文件访问边界（Scope Guard）
-### Allowed Files (Write Whitelist — 仅允许修改以下黑箱实现文件)
+## 1. 文件访问边界（Scope Guard — 门禁始终从固定提交 K 读取本节）
+### Allowed Files
 - `<path/to/impl_file>`
 
-### Protected Files (Read-Only — 严禁修改契约、测试与规格)
-- `<path/to/contract_or_interface_file>`
+### Protected Files
+- `<path/to/public_contract_or_pipeline>`
 - `<path/to/contract_test_file>`
 - `openspec/**`
+- `.agents/**`
 
-## 2. 强制复用的公共能力（Shared Prelude）
-- `<列出必须直接调用的已有函数/成熟库，防止私自造轮子>`
+## 2. 强制复用的灰盒公共能力（Shared Prelude）
+- `<登记于 openspec/shared-prelude.md 的公共符号>`
 
-## 3. 任务清单（Implementation Checklist）
-- [ ] 阅读上述 Protected Files 中的接口签名与红灯契约测试，明确输入输出边界
-- [ ] 在 Allowed Files 中替换 `TODO(codex)` 桩代码，实现最小精简逻辑（严守 `AGENTS.md` 反冗余铁律）
-- [ ] 运行下方验收命令确保所有契约测试变绿（Green），且无多余死代码或调试输出
-
-## 4. 契约验收命令（Verification Gate）
+## 3. 模块自检命令（Module Verification Gate）
 ```bash
-# 替换为当前项目的测试与类型检查命令
-<test-command>
+<module-unit-test-command>
+```
+
+## 4. 完整候选门禁命令（Full Candidate Gate — 组装 C 后在只读源码树上运行）
+```bash
+<full-contract-and-integration-test-command>
 ```

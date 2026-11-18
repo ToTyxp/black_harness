@@ -1,46 +1,29 @@
 ---
 name: codex-dispatch
 description: >-
-  当接口契约、桩代码与红灯契约测试已提交基线后激活此技能。支持双模派发：自动挡（通过隔离 Subagent + Git Worktree 调用 Codex MCP 或 codex exec）与手动挡（创建隔离分支并输出标准黑箱交接指令供用户在外部 Codex 执行）。
+  当契约分支起点 K 已提交后激活此技能。在 $HOME/.gemini-codex-runs/ 非 /tmp 隔离池创建独立工作树，通过带 [SUBAGENT_LOCK] 锁的外层子代理调用 codex -a never exec 实现黑盒，并在宿主侧校验白名单后生成固定模块提交 SHA。
 ---
 
-# 双模派发 Codex 黑箱任务（Dual-Mode Codex Dispatch）
+# 受限隔离工作树派发与模块内双极重铸
 
-前置条件：`openspec/changes/<change-id>/tasks.md` 已就绪，且主干契约基线已 `git commit`。
-
-## 步骤 1：创建 Git Worktree 隔离环境
-
-无论采用自动挡还是手动挡，先基于当前契约基线创建隔离分支 `codex/<change-id>` 与目录 `.worktrees/<change-id>`，避免并发修改冲突：
-
-```bash
-./.agents/skills/codex-dispatch/scripts/worktree.sh create <change-id>
-```
-
-## 步骤 2：按场景选择派发模式
-
-### 模式 A：自动挡（想法 1 融合版 — Subagent 上下文隔离调用）
-
-适用场景：接口契约清晰、验收单测明确，希望全自动跑通实现或并发推进多个独立黑箱。
-
-1. **严禁在主会话直接刷屏**：通过 `define_subagent`（开启 `EnableMCPTools: true`, `EnableWriteTools: true`）或 `invoke_subagent`（多任务并行时用 `run_workflow` 的 `parallel`）启动名为 `codex-worker` 的子智能体。
-2. **子智能体执行指令模板**：
-   - **优先走原生 MCP**（若用户已按 `.agents/mcp_config.example.json` 配置 `codex` MCP Server）：调用 MCP 的 `codex` 工具，`cwd` 指向 `.worktrees/<change-id>`，Prompt 为：
-     > `Read AGENTS.md, openspec/shared-prelude.md, and openspec/changes/<change-id>/tasks.md. Implement ONLY the Allowed Files to make the Verification Gate pass with minimal, zero-redundancy code. Do not touch Protected Files. Commit your changes on branch codex/<change-id> when tests pass.`
-   - **备选走 CLI（`codex exec`）**：调用 [codex-bridge.sh](./scripts/codex-bridge.sh)（需项目开启终端网络与 `.nvm` 读权限，或使用 `BypassSandbox: true`）：
+1. **在非 `/tmp` 隔离池创建唯一工作树**：
+   ```bash
+   WT_DIR=$(./.agents/skills/codex-dispatch/scripts/worktree.sh create <repo_dir> <run_id> <module_id> <K_sha>)
+   ```
+   - 严禁置于 `/tmp`，严禁软链宿主 `.env`、`data` 或共享可写目录。
+2. **启动受钩子锁定的外层 Worker Subagent**：
+   - 使用 `define_subagent` / `invoke_subagent`（`Workspace: "inherit"`，由 `.agents/hooks.json` 拦截一切直接写文件工具，仅放行绑定的 `codex-bridge.sh`）。
+   - 子代理 Prompt 首行必须携带锁定头：
+     `[SUBAGENT_LOCK role=worker task=<module_id> wt=<wt_realpath>]`
+   - 子代理内部调用：
      ```bash
-     ./.agents/skills/codex-dispatch/scripts/codex-bridge.sh exec -p headless_worker -C .worktrees/<change-id> \
-       "Read AGENTS.md, openspec/shared-prelude.md, and openspec/changes/<change-id>/tasks.md. Implement ONLY Allowed Files until Verification Gate passes, then git commit."
+     ./.agents/skills/codex-dispatch/scripts/codex-bridge.sh run-worker <sol|astra> <wt_realpath> <prompt_file>
      ```
-3. **子智能体返回格式**：只向主控返回三项内容——① 契约测试输出摘要；② 修改文件列表；③ 分支名 `codex/<change-id>`。随后主控立即衔接 `diff-dedup-review` 技能审查。
-
----
-
-### 模式 B：手动挡（想法 2 增强版 — 黑箱工单交接）
-
-适用场景：复杂核心算法、需要你在独立终端或 Codex App 中交互式盯盘调优。
-
-直接向用户输出以下即拷即用的启动指令，然后挂起等待用户通知“审 `<change-id>`”：
-
-```bash
-cd .worktrees/<change-id> && codex "请先阅读 AGENTS.md、openspec/shared-prelude.md 和 openspec/changes/<change-id>/tasks.md，仅修改 Allowed Files 实现黑箱契约并跑通验收测试，完成后 git commit。"
-```
+3. **两轮停火与双极基因萃取重铸**：
+   - 若遇到上游公共模块契约未定义行为，立即按 `[BLOCKED_ON_DEPENDENCY]` 回报契约层，不计入失败轮次。
+   - 若连续 2 轮模块自检未过或被模块评审退回判定为 Slop 淹没，Worker 在模块内填写 `recast-notes.md`（以 `卧槽老子怎么这么傻逼，这里写成这个B样子：` 与 `卧槽这里写得太棒了，狗屎其他 slop 拖慢了这么绝妙的设计：` 开头），重置为 `K` 空桩重铸；若 `sol` 重铸 1 次仍不过，升级为 `astra`（`max, 1M`）。
+4. **宿主侧白名单校验提交**：
+   ```bash
+   MOD_SHA=$(./.agents/skills/codex-dispatch/scripts/worktree.sh commit-from-host <repo_dir> <wt_realpath> <K_sha> <tasks_rel_path> "feat(<module_id>): implement contract")
+   ```
+   产出不可变的 40 位固定 `MOD_SHA`，移交只读双盲评委审查。

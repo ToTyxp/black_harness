@@ -1,54 +1,19 @@
-# Gemini × Codex 契约灰盒双模协作底座
+# Gemini × Codex 契约黑盒协作底座（V4 定型版）
 
-本工作区融合了业界成熟开源方案（拒绝重复造轮子），实现了 **Antigravity（Gemini 主控：规划 / 锁契约 / 审 Diff / 去冗余）** 与 **OpenAI Codex（GPT 搭档：受限黑箱实现）** 的标准化软件工程协作流。
+本仓库实现了 **三段式隔离契约拓扑（`B0 绿色主线 -> K 契约变更分支 -> C 只读合并候选`）**，由 **Gemini 4 Carbon (High)** 担任架构与门禁验收官，按契约三维耦合度调度 **GPT-6.2 Sol / Astra（全员 1M 上下文）** 完成受限黑盒实现。
 
-## 1. 站在哪些成熟开源项目肩膀上？
+## 1. 四大战位与耦合度路由矩阵（全员 `1M` 上下文）
 
-| 层次 | 借鉴/兼容的成熟项目与标准 | 在本底座中的落地位置 |
+| 角色 | 模型与档位 | 触发规则 |
 | :--- | :--- | :--- |
-| **规格与契约管理** | [**Fission-AI/OpenSpec**](https://github.com/Fission-AI/OpenSpec) | `openspec/` 目录与 `config.yaml` 完全兼容官方格式，既可直接维护 Markdown，也可随时运行 `npx @fission-ai/openspec` CLI |
-| **TDD 与双阶段审查纪律** | [**obra/superpowers**](https://github.com/obra/superpowers) | 采纳 `Red-Green-Refactor` 契约测试先行 + `Stage 1 契约合规 / Stage 2 代码瘦身` 双阶段审查法 |
-| **跨智能体规则协议** | [**AGENTS.md 开放标准**](https://agents.md) + Antigravity 分层规则 | `AGENTS.md`（双端共读：反 GPT 冗余铁律）+ `GEMINI.md`（仅主控读取：防止越界代写业务代码） |
-| **隔离执行与多模型桥接** | **Git 原生 `worktree`** + **Codex 官方 `mcp-server` / `exec`** | `.codex/config.toml` + `.agents/mcp_config.example.json`（未来若需接入更多模型还可无缝换用开源 `pal-mcp-server`） |
-| **交付期静态去重/死代码** | **`jscpd` / `knip` / `ruff` + `vulture` / `golangci-lint`** | 在 `diff-dedup-review` 技能中直接按语言调用成熟静态扫描器，不手写造轮子 |
+| **日常编码主力** | `gpt-6.2-sol` (`xhigh` + `ultrafast` + `1M`) | 契约耦合度 `S <= 1` 且 `Ce <= 2` 且 `I <= 2` |
+| **攻坚编码主力** | `gpt-6.2-astra` (`max` + `1M`) | `S == 2` 或 `Ce >= 3` 或 `I >= 3`，或 `Sol` 经 1 次双极重铸仍未过 |
+| **只读双盲评委** | `gpt-6.2-astra (xhigh, 1M)` × `Gemini 4 Carbon (High, 1M)` | 针对固定模块提交 SHA 审查硬编码、冗余与契约合规并签票 |
+| **显式 `/plan` 终审** | `gpt-6.2-astra` (`max` + `read-only` + `1M`) | **仅限显式 `/plan` 模式且经人工拍板同意后调用**（最多 2 轮清零 P0/P1） |
 
----
+## 2. 核心安全红线与脚本入口
 
-## 2. 一次性打通 nvm 下的 Codex CLI（可选，用于开启“自动挡”）
-
-你的 `codex` 安装在 `nvm` 等非默认系统路径下，仓库已内置自动寻址桥接脚本 `.agents/skills/codex-dispatch/scripts/codex-bridge.sh`（自动扫描 `nvm` / `Homebrew` / `fnm` / `Volta` 并补齐匹配的 `node` PATH）。
-
-只需将 `.agents/mcp_config.example.json` 中的配置合并进全局 `~/.gemini/config/mcp_config.json`：
-
-```json
-{
-  "mcpServers": {
-    "codex": {
-      "command": "/Users/yangxp/Gemini_codex/.agents/skills/codex-dispatch/scripts/codex-bridge.sh",
-      "args": ["mcp-server"]
-    }
-  }
-}
-```
-
-配置后可在 Antigravity 右上角 **`...` > `MCP Servers`** 看到 `codex` 已就绪。
-*(注：如果你偏好纯手动在终端跑 Codex，不配 MCP 也完全不影响“手动挡”全流程使用！)*
-
----
-
-## 3. 日常开发 4 步实操口令
-
-1. **立项锁契约（对我说）**：
-   > “我们要做一个 `<模块/功能>`，先按契约模式立项（或输入 `/grill-me` 先对齐细节）。”
-   - **我的动作**：创建 `openspec/changes/<id>/` -> 写只读接口定义 + `TODO(codex)` 空桩 + 红灯契约测试 -> 更新 `openspec/shared-prelude.md` 公共索引 -> 提交 Git 基线。
-
-2. **黑箱实现（自动挡 / 手动挡任选）**：
-   - **自动挡（对我说）**：“派给 Codex 自动实现 `<id>`。” -> 我拉起隔离 Worktree 与子代理调 Codex 跑通测试，不污染主对话上下文。
-   - **手动挡（你在终端跑）**：运行我给你的单行命令进入 `.worktrees/<id>` 用 Codex 实现，跑通后对我说：“审 `<id>` 分支。”
-
-3. **单点 Diff 审查与去冗余（我的动作）**：
-   - 自动跑 `audit-diff.sh` 校验契约与测试未被篡改 -> 逐行审 `git diff` -> 直接动刀砍掉 GPT 多余的防御判空、套壳 Wrapper 与重复工具函数 -> 回归测试全绿后合入 `main` 并清理 Worktree。
-
-4. **里程碑全局收敛（对我说）**：
-   > “做一次阶段交付去冗余收敛。”
-   - **我的动作**：调用 `jscpd` / 死代码扫描工具排查跨黑箱相似逻辑，上提至公共层并登记回 `openspec/shared-prelude.md`。
+- **非 `/tmp` 独立工作树池**：[worktree.sh](.agents/skills/codex-dispatch/scripts/worktree.sh) 统一在 `$HOME/.gemini-codex-runs/` 下创建工作树（避开 Codex 默认可写的 `/tmp`），不软链宿主 `.env` 或可写数据。
+- **双层写拦截**：外层子代理由 [.agents/hooks.json](.agents/hooks.json) + [subagent-guard.py](.agents/scripts/subagent-guard.py) 禁用直接写工具；内层由 [codex-bridge.sh](.agents/skills/codex-dispatch/scripts/codex-bridge.sh) 强制 `codex -a never exec --cd <wt> --sandbox workspace-write`。
+- **只读候选验证与三票原子 CAS 发布**：[prepare-candidate.sh](.agents/skills/diff-dedup-review/scripts/prepare-candidate.sh) 仅组装已签票的固定模块 SHA 并在只读源码树（[run-readonly-check.sh](.agents/skills/diff-dedup-review/scripts/run-readonly-check.sh)）上运行全量测试；集齐「评审票 + 只读测试票 + 推进前同一 `C` 的人工确认票」后，由 [promote-candidate.sh](.agents/skills/diff-dedup-review/scripts/promote-candidate.sh) 对专用裸发布库执行纯引用 `git update-ref` CAS 更新（绝不执行 `git checkout -f`）。
+- **模块内双极重铸复盘**：连续 2 轮不过或 Slop 淹没时，按 [recast-notes.md](openspec/changes/TEMPLATE/recast-notes.md) 两句原话提纯内核并重置回 `K` 空桩重铸。

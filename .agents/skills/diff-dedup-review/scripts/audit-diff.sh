@@ -1,76 +1,99 @@
 #!/usr/bin/env sh
-# 零 Token 机械预审门禁脚本：检查文件越界篡改、代码膨胀比与常见 GPT 冗余坏味道
-# 用法: ./audit-diff.sh <base-ref> <target-ref> [tasks-md-path]
-# 示例: ./audit-diff.sh main codex/user-auth openspec/changes/user-auth/tasks.md
+# 可信尺子边界与反冗余审计脚本：始终从固定契约提交 K 读取白名单，绝不信任待验提交内的规则
+# 用法: audit-diff.sh <repo_dir> <K_sha> <target_sha> <tasks_paths_csv>
 
 set -eu
 
-BASE_REF="${1:-main}"
-TARGET_REF="${2:-HEAD}"
-TASKS_FILE="${3:-}"
+REPO_DIR="${1:-}"
+K_SHA="${2:-}"
+TARGET_SHA="${3:-}"
+TASKS_CSV="${4:-}"
 
-echo "=== [1/4] 变更统计 ($BASE_REF...$TARGET_REF) ==="
-git diff --stat "$BASE_REF...$TARGET_REF"
+is_40_hex() {
+  printf '%s' "$1" | grep -Eq '^[0-9a-f]{40}$'
+}
 
-CHANGED_FILES=$(git diff --name-only "$BASE_REF...$TARGET_REF")
+[ -d "$REPO_DIR" ] && is_40_hex "$K_SHA" && is_40_hex "$TARGET_SHA" && [ -n "$TASKS_CSV" ] || {
+  echo "Usage: $0 <repo_dir> <40-char-K-sha> <40-char-target-sha> <tasks_paths_csv>" >&2
+  exit 64
+}
+
+# 1. 从固定契约提交 K 提取所有相关模块的 Allowed Files 并集
+ALLOWED_UNION=$(python3 - "$REPO_DIR" "$K_SHA" "$TASKS_CSV" <<'PY'
+import re, subprocess, sys
+
+repo, k_sha, csv_paths = sys.argv[1], sys.argv[2], sys.argv[3]
+allowed = set()
+for rel in [p.strip() for p in csv_paths.split(",") if p.strip()]:
+    raw = subprocess.check_output(["git", "-C", repo, "show", f"{k_sha}:{rel}"], text=True)
+    in_sec = False
+    for line in raw.splitlines():
+        if line.startswith("### Allowed Files"):
+            in_sec = True
+            continue
+        if line.startswith("### ") or line.startswith("## "):
+            in_sec = False
+        if in_sec and line.lstrip().startswith("- "):
+            item = line.lstrip()[2:].strip().strip("\x60").strip()
+            if item and not item.startswith("<"):
+                allowed.add(item)
+if not allowed:
+    sys.exit(2)
+for a in sorted(allowed):
+    print(a)
+PY
+) || {
+  echo "AUDIT_FAIL: 无法从固定契约提交 K ($K_SHA) 提取有效的 Allowed Files 白名单" >&2
+  exit 65
+}
+
+CHANGED_FILES=$(git -C "$REPO_DIR" diff --name-only "$K_SHA" "$TARGET_SHA")
 if [ -z "$CHANGED_FILES" ]; then
-  echo "警告: 未检测到任何提交差异（若更改尚未 commit，请在对应 worktree 中先 git commit）。"
-  exit 0
+  echo "AUDIT_FAIL: 候选提交 ($TARGET_SHA) 相对契约提交 K ($K_SHA) 没有任何变更" >&2
+  exit 66
 fi
 
-echo ""
-echo "=== [2/4] 黑箱写入白名单校验 (Scope Guard) ==="
 VIOLATION=0
-if [ -n "$TASKS_FILE" ] && [ -f "$TASKS_FILE" ]; then
-  ALLOWED_LIST=$(awk '
-    /^### Allowed Files/ { in_allowed=1; next }
-    /^### / || /^## / { in_allowed=0 }
-    in_allowed && /^- / {
-      gsub(/\140/, "");
-      sub(/^- +/, "");
-      sub(/ +$/, "");
-      if (length($0) > 0 && $0 !~ /^</) print $0
-    }
-  ' "$TASKS_FILE")
-
-  for f in $CHANGED_FILES; do
-    MATCHED=0
-    for allowed in $ALLOWED_LIST; do
-      if [ "$f" = "$allowed" ]; then
-        MATCHED=1
-        break
-      fi
-    done
-    if [ "$MATCHED" -eq 0 ]; then
-      echo "❌ 越界修改告警: 文件 [$f] 不在 Allowed Files 白名单中！（疑似篡改契约或测试）"
-      VIOLATION=1
-    else
-      echo "✅ 合规修改: $f"
+echo "=== [1/3] 白名单与受保护契约零篡改校验 (K=$K_SHA -> Target=$TARGET_SHA) ==="
+for f in $CHANGED_FILES; do
+  MATCH=0
+  for a in $ALLOWED_UNION; do
+    if [ "$f" = "$a" ]; then
+      MATCH=1
+      break
     fi
   done
-else
-  echo "未指定 tasks.md，列出全部变更文件供人工核对："
-  printf '%s\n' "$CHANGED_FILES"
-fi
+  if [ "$MATCH" -eq 0 ]; then
+    echo "❌ 越界篡改阻断: [$f] 不在 K 批准的 Allowed Files 白名单内！" >&2
+    VIOLATION=1
+  else
+    echo "✅ 合规变更: $f"
+  fi
+done
 
-echo ""
-echo "=== [3/4] 未完成桩标记检查 ==="
-ADDED_LINES=$(git diff -U0 "$BASE_REF...$TARGET_REF" | grep -E '^\+[^+]' || true)
+echo "=== [2/3] 未完成空桩与未决耦合债务阻断检查 ==="
+ADDED_LINES=$(git -C "$REPO_DIR" diff -U0 "$K_SHA" "$TARGET_SHA" | grep -E '^\+[^+]' || true)
 if printf '%s\n' "$ADDED_LINES" | grep -Eq 'TODO\(codex\)'; then
-  echo "❌ 发现未清理的 TODO(codex) 桩标记！"
+  echo "❌ 阻断: 仍存在未实现的 TODO(codex) 空桩标记" >&2
   VIOLATION=1
 else
-  echo "✅ 所有 TODO(codex) 桩已替换"
+  echo "✅ 无残留 TODO(codex)"
 fi
 
-echo ""
-echo "=== [4/4] GPT 典型冗余坏味道扫描（供主控重点动刀参考） ==="
-SMELLS=$(printf '%s\n' "$ADDED_LINES" | grep -En '(_old|_v2|Deprecated| backwards?[ -]?compat|console\.log\(|print\(|debugger)' || true)
-if [ -n "$SMELLS" ]; then
-  echo "⚠️ 发现疑似兼容垫片 / 调试残留行："
-  printf '%s\n' "$SMELLS"
+if printf '%s\n' "$ADDED_LINES" | grep -Eq '@coupling-debt'; then
+  echo "❌ 阻断: 存在未决假设 @coupling-debt，严禁进入发布候选！" >&2
+  VIOLATION=1
 else
-  echo "✅ 未命中明显调试/垫片命名特征（仍需主控执行语义级去冗余审查）"
+  echo "✅ 无残留 @coupling-debt"
+fi
+
+echo "=== [3/3] 硬编码与冗余坏味道机械扫描 ==="
+HARDCODE_HITS=$(printf '%s\n' "$ADDED_LINES" | grep -En '(/Users/|/home/|localhost:[0-9]+|127\.0\.0\.1:[0-9]+|_old\b|_v2\b|Deprecated|debugger)' || true)
+if [ -n "$HARDCODE_HITS" ]; then
+  echo "⚠️ 发现疑似路径/端口硬编码或兼容垫片信号（需模块评审复核）："
+  printf '%s\n' "$HARDCODE_HITS"
+else
+  echo "✅ 未命中明显环境硬编码或垫片信号"
 fi
 
 exit "$VIOLATION"

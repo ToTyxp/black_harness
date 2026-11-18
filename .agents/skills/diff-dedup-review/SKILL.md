@@ -1,47 +1,29 @@
 ---
 name: diff-dedup-review
 description: >-
-  当 Codex 完成某个黑箱分支实现、用户要求审查 git diff、或进入阶段交付去冗余时激活此技能。执行契约越界校验、测试门禁、针对 GPT 编码特征的 6 项去冗余重构手术，以及跨模块公共抽象收敛。
+  当模块提交固定 SHA 就绪或进入候选组装发布时激活此技能。执行双盲只读评委 (Astra xhigh × Carbon High) 硬编码与冗余签票、只读候选树 C 全量验证、推进前同一 C 人工确认、以及专用裸发布库纯引用原子 CAS 发布。
 ---
 
-# Git Diff 准入审查与两级去冗余（Two-Stage Review & De-Redundancy）
+# 固定 SHA 双盲评审、只读候选验收与三票 CAS 发布
 
-借鉴 `obra/superpowers` 双阶段审查法，专门针对 GPT/Codex 易产生的“防御性膨胀、套壳抽象、重复造轮子、只增不删”进行外科手术式清理。
+## 阶段 1：针对固定模块提交 SHA 的双盲只读评审
+1. 对每个待合入的固定 `MOD_SHA`（绝不按分支名），并行唤醒两位只读评委（`1M` 上下文）：
+   - **评委 A（`gpt-6.2-astra xhigh`）**：`./.agents/skills/codex-dispatch/scripts/codex-bridge.sh run-reviewer <ro_dir> <prompt_file>`
+   - **评委 B（`Gemini 4 Carbon High`）**：只读 `research` 子代理
+2. 重点核查：**面向测试特判硬编码、写死路径/端口、无语义魔法值、私造公共层已有的轮子、多余防御套壳**。
+3. 双方通过后，调用 `record-receipt.py review` 签发绑定 `(K_sha, MOD_SHA)` 的通过票据（一旦模块产生新提交，旧票自动作废）。
 
-## 第一级：单接口分支准入（Per-Branch Review & Prune）
+## 阶段 2：组装只读候选 `C` 并执行全量门禁
+```bash
+./.agents/skills/diff-dedup-review/scripts/prepare-candidate.sh \
+  <work_repo> <release_bare_repo> <B0_sha> <K_sha> <tasks_csv> "<full_test_cmd>" <MOD_SHA_1> [<MOD_SHA_2> ...]
+```
+- 集成测试若失败，按公开入口反例精准定责：单模块违规退对应模块负责人；胶水或契约漏项退回修正 `K'`。
 
-### Stage 1：机械门禁与契约合规（不可妥协）
-1. 运行机械预检脚本，确保 `Protected Files`（接口签名与契约测试）零篡改：
+## 阶段 3：推进前对同一 `C` 人工确认 + 纯引用原子 CAS 发布
+1. 导出同一固定 `C` 到只读目录，通过 `run-readonly-check.sh` 运行外层演示脚本向用户展示样例输出。
+2. 用户确认后调用 `record-receipt.py human --approved true` 签发人工放行票据。
+3. 执行专用裸发布库纯引用 CAS 推进（无 `git checkout -f`）：
    ```bash
-   ./.agents/skills/diff-dedup-review/scripts/audit-diff.sh main codex/<change-id> openspec/changes/<change-id>/tasks.md
+   ./.agents/skills/diff-dedup-review/scripts/promote-candidate.sh <work_repo> <release_bare_repo> <C_sha> <B0_sha>
    ```
-   - 若发现契约或测试被擅自修改，直接回滚违规文件或打回重写。
-2. 在 `.worktrees/<change-id>`（或检出分支后）执行 `tasks.md` 中的 `Verification Gate` 单测命令，确认测试全绿。
-
-### Stage 2：GPT 6 项去冗余手术（主控直接重构）
-阅读 `git diff main...codex/<change-id>`，逐项检查并**直接用 `edit_file` 动刀瘦身**：
-
-1. **剥离重复边界校验**：接口契约/外层 Schema 已保证的类型、非空与范围约束，删掉内部函数多余的 `if (!x)` / `isinstance` / 兜底默认值。
-2. **清理空洞异常处理**：删掉仅 `catch (e) { throw e }` 或打印无上下文日志又重抛的冗余 `try/catch`。
-3. **拍平一次性套壳（Inline One-off Wrappers）**：内联只被调用 1 次且无独立领域语义的私有小函数、单实现 Factory/Adapter 类与多余的配置参数。
-4. **替换为公共层实现**：对照 [shared-prelude.md](../../../openspec/shared-prelude.md)，把 Codex 私自手写的通用解析/格式化/重试代码替换为已有公共函数或标准库。
-5. **根除“只增不删”残留**：删除死分支、未使用的导入/变量、兼容垫片以及复述代码字面意思的废话注释。
-6. **回归验证并合入主干**：
-   - 重跑契约测试确认瘦身后依然 100% 全绿。
-   - 合入 `main`（`git merge --no-ff` 或 `--squash`），调用 `./.agents/skills/codex-dispatch/scripts/worktree.sh cleanup <change-id>` 清理临时 Worktree。
-
----
-
-## 第二级：阶段交付跨模块收敛（Milestone Consolidation — 复用成熟静态工具）
-
-当多个黑箱接口合入后，不要手写简陋脚本，直接调用对应语言生态**成熟的开源静态分析工具**配合架构重构：
-
-1. **成熟工具扫描（按项目实际语言选用）**：
-   - **跨语言重复代码块检测**：`npx jscpd <src_dir>`（基于 Token 的克隆代码检测器）
-   - **TypeScript / JS 死代码与冗余导出**：`npx knip`
-   - **Python 死代码与未使用导入**：`ruff check --select F401,F841,ERA` + `vulture <src_dir>`
-   - **Go / Rust**：`golangci-lint run`（启用 `unused`, `dupl`, `gocritic`） / `cargo clippy -- -D warnings`
-2. **公共逻辑上提（Hoisting）**：
-   - 将 2 个及以上黑箱模块中出现的相似私有逻辑提炼至公共模块（如 `src/shared/`）。
-   - 立即登记到 [shared-prelude.md](../../../openspec/shared-prelude.md)，供后续 Codex 任务直接复用。
-   - 若使用 OpenSpec 管理生命周期，将已交付的变更归档至 `openspec/changes/archive/` 并更新 `openspec/specs/`。
