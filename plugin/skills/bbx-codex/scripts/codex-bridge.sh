@@ -167,7 +167,7 @@ PY
 prepare_gateway_and_codex_home() {
   PREFLIGHT_SID="${1:-none}"
   [ -n "$PREFLIGHT_SID" ] || PREFLIGHT_SID="none"
-  BUDGET_MS="${CODEX_GATEWAY_BUDGET_MS:-5000}"
+  BUDGET_MS="${CODEX_GATEWAY_BUDGET_MS:-8000}"
 
   set +e
   GW_OUT=$(python3 -B "$GATEWAY_PY" ensure-running --budget-ms "$BUDGET_MS" --require-ready-port bridge 2>&1)
@@ -651,8 +651,8 @@ case "$MODE" in
     require_codex_exe
     "$CODEX_EXE" --version
     verify_modern_cli_layout "exec"
-    GW_PROBE=$(python3 -B "$GATEWAY_PY" ensure-running --budget-ms "${CODEX_GATEWAY_BUDGET_MS:-5000}" --require-ready-port bridge)
-    GW_SUM=$(printf '%s' "$GW_PROBE" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(f"bridge_port={d.get(\"bridge_port\")} selected={d.get(\"selected_bridge\")} allow={\",\".join(d.get(\"allow_countries\",[]))}")')
+    GW_PROBE=$(python3 -B "$GATEWAY_PY" ensure-running --budget-ms "${CODEX_GATEWAY_BUDGET_MS:-8000}" --require-ready-port bridge)
+    GW_SUM=$(printf '%s' "$GW_PROBE" | python3 -c 'import json,sys; d=json.load(sys.stdin); bp=d.get("bridge_port"); sb=d.get("selected_bridge"); al=",".join(d.get("allow_countries",[])); print(f"bridge_port={bp} selected={sb} allow={al}")')
     echo "PROBE_OK: codex=$CODEX_EXE gateway=($GW_SUM)"
     ;;
 

@@ -758,7 +758,7 @@ def check_profile(
     user_home = Path(home or Path.home())
     mod = gw_mod or load_gateway_module(user_home)
     recover_pending_tx_if_any(user_home, gw_mod=mod)
-    _, gw_status = ensure_verified_gateway_status(user_home, mod, probe_now=True, budget_ms=5500)
+    _, gw_status = ensure_verified_gateway_status(user_home, mod, probe_now=True, budget_ms=8000)
 
     target_mode = PROFILE_TO_MODE[profile_name]
     upstreams: List[Dict[str, Any]] = list(gw_status.get("upstreams") or [])
@@ -1200,7 +1200,7 @@ def inspect_profiles(home: Optional[Path] = None, gw_mod: Optional[Any] = None) 
     user_home = Path(home or Path.home())
     mod = gw_mod or load_gateway_module(user_home)
     recovery_notes = recover_pending_tx_if_any(user_home, gw_mod=mod)
-    _, gw_status = ensure_verified_gateway_status(user_home, mod, probe_now=True, budget_ms=5000)
+    _, gw_status = ensure_verified_gateway_status(user_home, mod, probe_now=True, budget_ms=8000)
 
     data, _ = read_original(user_home / ".codex/.env")
     current: Dict[str, str] = {}

@@ -56,10 +56,10 @@ SELFCHECK_PORT = 443
 TRACE_URL = "https://chatgpt.com/cdn-cgi/trace"
 WS_PROBE_URL = "https://chatgpt.com/backend-api/codex/responses"
 
-SOFT_TTL_SEC = 10.0
-HARD_TTL_SEC = 15.0
-ACTIVE_REFRESH_INTERVAL_SEC = 10.0
-DIAL_TIMEOUT_SEC = 2.5
+SOFT_TTL_SEC = 30.0
+HARD_TTL_SEC = 60.0
+ACTIVE_REFRESH_INTERVAL_SEC = 20.0
+DIAL_TIMEOUT_SEC = 6.0
 WS_DEGRADE_TTL_SEC = 60.0
 
 DOMAIN_RE = re.compile(
@@ -568,7 +568,7 @@ def probe_single_upstream_sync(
         rem = deadline_mono - time.monotonic()
         if rem <= 0.2:
             return -2, ""
-        conn_to = f"{min(2.5, max(0.3, rem * 0.65)):.2f}"
+        conn_to = f"{min(4.5, max(0.3, rem * 0.75)):.2f}"
         max_to = f"{max(0.35, rem - 0.05):.2f}"
         cmd = [
             "/usr/bin/curl",
@@ -598,10 +598,30 @@ def probe_single_upstream_sync(
             proc.communicate()
             return -2, ""
 
-    # Step 1: Verify same-domain trace (TLS + exit country loc)
+    # Run trace (exit country loc) and HTTP/1.1 WebSocket Upgrade probes CONCURRENTLY to halve RTT!
     t_start = time.monotonic()
-    rc_tr, out_tr = _run_curl(["-w", "\n__CURL_META__=%{http_code}:%{ssl_verify_result}"], trace_url)
-    t_trace_ms = (time.monotonic() - t_start) * 1000.0
+    ws_args = [
+        "--http1.1",
+        "--output",
+        "/dev/null",
+        "-H",
+        "Connection: Upgrade",
+        "-H",
+        "Upgrade: websocket",
+        "-H",
+        "Sec-WebSocket-Version: 13",
+        "-H",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "-w",
+        "%{http_code}:%{ssl_verify_result}",
+    ]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as sub_pool:
+        fut_tr = sub_pool.submit(_run_curl, ["-w", "\n__CURL_META__=%{http_code}:%{ssl_verify_result}"], trace_url)
+        fut_ws = sub_pool.submit(_run_curl, ws_args, ws_probe_url)
+        rc_tr, out_tr = fut_tr.result()
+        rc_ws, out_ws = fut_ws.result()
+    total_ms = (time.monotonic() - t_start) * 1000.0
+
     if rc_tr == -2:
         return UpstreamHealth(cand, eligible=False, reason="probe_deadline_exceeded", checked_wall_iso=wall_iso)
     if rc_tr != 0:
@@ -637,30 +657,11 @@ def probe_single_upstream_sync(
             eligible=False,
             loc=loc,
             colo=colo,
-            latency_ms=t_trace_ms,
+            latency_ms=total_ms,
             reason=f"geo_blocked_loc_{loc}",
             checked_wall_iso=wall_iso,
         )
 
-    # Step 2: Verify HTTP/1.1 WebSocket Upgrade reachability over the same proxy scheme
-    rc_ws, out_ws = _run_curl(
-        [
-            "--http1.1",
-            "--output",
-            "/dev/null",
-            "-H",
-            "Connection: Upgrade",
-            "-H",
-            "Upgrade: websocket",
-            "-H",
-            "Sec-WebSocket-Version: 13",
-            "-H",
-            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
-            "-w",
-            "%{http_code}:%{ssl_verify_result}",
-        ],
-        ws_probe_url,
-    )
     if rc_ws == -2:
         return UpstreamHealth(
             cand, eligible=False, loc=loc, colo=colo, reason="probe_deadline_exceeded", checked_wall_iso=wall_iso
@@ -674,13 +675,12 @@ def probe_single_upstream_sync(
             eligible=False,
             loc=loc,
             colo=colo,
-            latency_ms=t_trace_ms,
+            latency_ms=total_ms,
             wss_ok=False,
             reason=f"wss_upgrade_failed_rc_{rc_ws}_http_{ws_code}",
             checked_wall_iso=wall_iso,
         )
 
-    total_ms = (time.monotonic() - t_start) * 1000.0
     return UpstreamHealth(
         cand,
         eligible=True,
@@ -924,7 +924,7 @@ class GatewayEngine:
             return True
         return any(not h.is_fresh(now, SOFT_TTL_SEC) for h in self.health_map.values())
 
-    async def refresh_probes(self, budget_sec: float = 4.5) -> Dict[str, UpstreamHealth]:
+    async def refresh_probes(self, budget_sec: float = 6.5) -> Dict[str, UpstreamHealth]:
         assert self._probe_lock is not None
         deadline = time.monotonic() + max(0.4, budget_sec)
         async with self._probe_lock:
@@ -955,11 +955,24 @@ class GatewayEngine:
                 for cand in candidates
             ]
             results = await asyncio.gather(*tasks)
-            prev_degraded = {k: v.degraded_until for k, v in self.health_map.items()}
+            now_m = time.monotonic()
             new_map: Dict[str, UpstreamHealth] = {}
             for res in results:
-                res.degraded_until = prev_degraded.get(res.candidate.name, 0.0)
-                new_map[res.candidate.name] = res
+                prev = self.health_map.get(res.candidate.name)
+                res.degraded_until = prev.degraded_until if prev else 0.0
+                # If a previously verified SG/AU upstream hits a transient curl timeout while still within HARD_TTL_SEC
+                # (and did NOT return geo_blocked_* or port_unreachable), keep its unexpired verification window alive
+                if (
+                    not res.eligible
+                    and prev is not None
+                    and prev.eligible
+                    and prev.loc in allow_snap
+                    and prev.is_fresh(now_m, HARD_TTL_SEC)
+                    and res.reason in ("probe_deadline_exceeded", "trace_curl_rc_28")
+                ):
+                    new_map[res.candidate.name] = prev
+                else:
+                    new_map[res.candidate.name] = res
             self.health_map = new_map
             self._bump_epoch_and_evict_locked()
             return dict(self.health_map)
@@ -974,7 +987,7 @@ class GatewayEngine:
 
     async def _safe_bg_refresh(self) -> None:
         try:
-            await self.refresh_probes(budget_sec=4.0)
+            await self.refresh_probes(budget_sec=6.5)
         except Exception:
             pass
 
@@ -993,7 +1006,7 @@ class GatewayEngine:
             if not self.active_tunnels:
                 break
             try:
-                await self.refresh_probes(budget_sec=4.0)
+                await self.refresh_probes(budget_sec=6.5)
             except Exception:
                 self._bump_epoch_and_evict_locked()
 
@@ -1139,7 +1152,7 @@ class GatewayEngine:
     ) -> None:
         now = time.monotonic()
         if self.needs_sync_probe(role, now):
-            await self.refresh_probes(budget_sec=4.0)
+            await self.refresh_probes(budget_sec=6.5)
             now = time.monotonic()
         elif self.needs_soft_refresh(now):
             self._trigger_soft_refresh_background()
