@@ -67,7 +67,8 @@ allow_subpaths = [cand_real, scratch_real]
 # Allow ONLY read-only toolchain binary/runtime subdirs (NEVER ~/.cargo root which holds ~/.cargo/credentials.toml!)
 for tc in (
     "~/.local/bin",
-    "~/.local/share/uv",
+    "~/.local/share/uv/python",
+    "~/.local/share/uv/tools",
     "~/.cargo/bin",
     "~/.rustup/toolchains",
     "~/.volta/bin",
@@ -82,13 +83,14 @@ for tc in (
             allow_subpaths.append(resolved)
 allow_read = " ".join('(subpath "{}")'.format(p) for p in allow_subpaths)
 
-# Re-deny sensitive plugin config/log overrides and ~/.cargo/credentials* even if symlinked
+# Re-deny sensitive plugin config/log overrides and package-manager credentials even if symlinked
 strict_deny = []
 for p in (
     os.path.expanduser("~/.config/codex-blackbox"),
     os.path.expanduser("~/.gemini-codex-runs/logs"),
     os.path.expanduser("~/.cargo/credentials"),
     os.path.expanduser("~/.cargo/credentials.toml"),
+    os.path.expanduser("~/.local/share/uv/credentials"),
     os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip(),
     os.environ.get("CODEX_BLACKBOX_LOG_DIR", "").strip(),
 ):

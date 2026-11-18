@@ -29,9 +29,8 @@ SYS_MSG_LOCK_RE = re.compile(
     r"(\[SUBAGENT_LOCK\s+role=(?:worker|reviewer)\s+task=[A-Za-z0-9_.-]+\s+wt=[^\s\]]+\])",
     re.S,
 )
-# Block shell chaining, redirection, quotes/backslashes (prevents quoted "~/..." shell-vs-expanduser mismatch!),
-# parameter/command expansion, and zsh =(...) / <(...) process substitution:
-FORBIDDEN_SHELL_CHARS = set(";&|`><$(){}\n\r\t*?[]'\"\\")
+# Block shell chaining, redirection, parameter/command expansion, and zsh =(...) / <(...) process substitution:
+FORBIDDEN_SHELL_CHARS = set(";&|`><$(){}\n\r\t*?[]")
 UUID_SESSION_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
@@ -262,13 +261,20 @@ def handle_pre_tool_use(payload: dict) -> None:
         deny_locked("SUBAGENT_GUARD_DENY: Shell metacharacters, subshells, or zsh process substitutions are forbidden.")
 
     try:
-        tokens = shlex.split(cmd)
+        raw_tokens = shlex.split(cmd, posix=False)
+        tokens = shlex.split(cmd, posix=True)
     except ValueError:
         deny_locked("SUBAGENT_GUARD_DENY: Malformed command string.")
 
-    for tok in tokens:
-        if "~" in tok and not (tok.startswith("~/") and "~" not in tok[2:]):
-            deny_locked(f"SUBAGENT_GUARD_DENY: Disallowed tilde expansion in token '{tok}' (only '~/...' prefix is permitted).")
+    if len(raw_tokens) != len(tokens):
+        deny_locked("SUBAGENT_GUARD_DENY: Mixed adjacent quoting in command tokens is forbidden.")
+    for rtok, tok in zip(raw_tokens, tokens):
+        if "~" in rtok or "~" in tok:
+            # Tilde must NEVER be quoted or backslash-escaped (prevents shlex-vs-shell "~/..." divergence)
+            if rtok != tok or not (tok.startswith("~/") and "~" not in tok[2:]):
+                deny_locked(
+                    f"SUBAGENT_GUARD_DENY: Quoted, escaped, or non-home tilde in token '{rtok}' is forbidden."
+                )
 
     if len(tokens) < 4 or not is_explicit_abs_or_home(tokens[0]):
         deny_locked("SUBAGENT_GUARD_DENY: Locked subagent must invoke trusted codex-bridge.sh via absolute or '~/...' path.")
