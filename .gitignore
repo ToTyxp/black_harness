@@ -1,0 +1,16 @@
+# Isolated agent git worktrees
+.worktrees/
+
+# OS & Editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Common language build/test caches
+node_modules/
+dist/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+target/

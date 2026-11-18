@@ -1,0 +1,11 @@
+# OpenAI Codex 项目级配置 (.codex/config.toml)
+# 文档参考: https://developers.openai.com/codex
+
+# 交互模式默认策略：工作区内可写，越界或高危命令按需询问
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+
+# 无头子代理模式（供 Antigravity 自动派发到独立 git worktree 时调用：codex exec -p headless_worker ...）
+[profiles.headless_worker]
+approval_policy = "never"
+sandbox_mode = "workspace-write"

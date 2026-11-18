@@ -1,0 +1,20 @@
+# Fission-AI/OpenSpec 标准配置文件
+# 可直接配合 `npx @fission-ai/openspec` CLI 使用，也可直接作为纯 Markdown 契约目录维护
+schema: spec-driven
+
+context: |
+  架构模式：契约灰盒驱动开发（Contract-Driven Gray-Box Development）+ 双智能体协作
+  - 主控智能体（Antigravity / Gemini）：负责架构规划、接口契约定义、契约测试先行（TDD Red）、Git Diff 审查与去冗余重构。
+  - 实现智能体（Codex / GPT）：在独立 Git Worktree / 分支中仅实现黑箱内部逻辑，使契约测试变绿（TDD Green）。
+  - 公共复用层：所有跨模块共享工具登记于 openspec/shared-prelude.md，严禁在黑箱内重复造轮子。
+
+rules:
+  proposal:
+    - 明确列出本次变更涉及的公开接口边界与不变量（Invariants）
+    - 先检索 openspec/shared-prelude.md，优先复用现有模块与成熟开源库
+  specs:
+    - 使用 Given / When / Then 描述可测试的输入输出与异常边界契约
+    - 只定义外部可观测行为（黑箱契约），不绑定非必要的内部实现细节
+  tasks:
+    - 每个黑箱任务必须明确列出 Allowed Files（允许写入白名单）与 Protected Files（只读契约与测试黑名单）
+    - 每个黑箱任务必须绑定一条可一键执行的契约测试验证命令
