@@ -75,9 +75,11 @@ if not m_cmd:
     m_cmd = re.search(rf"Module Verification Gate.*?{FENCE}(?:bash|sh)?\n(.*?){FENCE}", raw, re.M | re.S)
 mod_test_cmd = ""
 if m_cmd:
-    lines = [ln.strip() for ln in m_cmd.group(1).splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    mod_test_cmd = " && ".join(lines)
-if not mod_test_cmd or mod_test_cmd.startswith("<"):
+    raw_block = m_cmd.group(1).strip()
+    non_comment = [ln.strip() for ln in raw_block.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if non_comment and not non_comment[0].startswith("<"):
+        mod_test_cmd = raw_block
+if not mod_test_cmd:
     sys.stderr.write("MODULE_VERIFY_REJECT: K 的任务包缺少有效的 Module Verification Gate 测试命令！\n")
     sys.exit(76)
 
@@ -93,22 +95,23 @@ if os.path.isfile(esc_file):
     effective = "dual-judge"
     reasons.append("runtime_escalated_to_astra")
 
-# Check shared-prelude registered implementation paths across B0->K and K->mod_sha
+# Check shared-prelude registered implementation paths across BOTH B0 and K
 shared_paths = set()
-try:
-    sp_raw = subprocess.check_output(["git", "-C", repo, "show", f"{k_sha}:openspec/shared-prelude.md"], text=True)
-    for line in sp_raw.splitlines():
-        if line.startswith("|") and not line.startswith("| :---"):
-            cols = [c.strip().strip("\x60").strip() for c in line.split("|")[1:-1]]
-            if len(cols) >= 2:
-                cand_p = cols[1]
-                if cand_p and "/" in cand_p and "..." not in cand_p and not cand_p.startswith("<") and cand_p != "所在路径":
-                    shared_paths.add(cand_p)
-except subprocess.CalledProcessError:
-    pass
+for ref_sha in (b0_sha, k_sha):
+    try:
+        sp_raw = subprocess.check_output(["git", "-C", repo, "show", f"{ref_sha}:openspec/shared-prelude.md"], text=True, stderr=subprocess.DEVNULL)
+        for line in sp_raw.splitlines():
+            if line.startswith("|") and not line.startswith("| :---"):
+                cols = [c.strip().strip("\x60").strip() for c in line.split("|")[1:-1]]
+                if len(cols) >= 2:
+                    cand_p = cols[1]
+                    if cand_p and "/" in cand_p and "..." not in cand_p and not cand_p.startswith("<") and cand_p != "所在路径":
+                        shared_paths.add(cand_p)
+    except subprocess.CalledProcessError:
+        pass
 
-diff_b0_k = set(subprocess.check_output(["git", "-C", repo, "diff", "--name-only", b0_sha, k_sha], text=True).splitlines())
-diff_k_m = set(subprocess.check_output(["git", "-C", repo, "diff", "--name-only", k_sha, mod_sha], text=True).splitlines())
+diff_b0_k = set(subprocess.check_output(["git", "-C", repo, "-c", "core.quotepath=false", "diff", "--name-only", b0_sha, k_sha], text=True).splitlines())
+diff_k_m = set(subprocess.check_output(["git", "-C", repo, "-c", "core.quotepath=false", "diff", "--name-only", k_sha, mod_sha], text=True).splitlines())
 
 touched_shared = sorted(shared_paths.intersection(diff_b0_k.union(diff_k_m)))
 if touched_shared:
@@ -149,7 +152,7 @@ git -C "$WORK_REPO" archive "$MODULE_SHA" | tar -x -C "$MOD_RO_DIR"
 
 # 4. 校验双盲评委结构化 JSON（当 effective_policy == dual-judge 时强制要求两席独立 PASS）並签发防伪模块票
 python3 - "$WORK_REPO" "$B0_SHA" "$K_SHA" "$MODULE_ID" "$TASKS_REL" "$MODULE_SHA" "$META_JSON" "$ASTRA_JSON" "$CARBON_JSON" <<'PY'
-import datetime as dt, json, os, sys
+import datetime as dt, hashlib, json, os, sys
 
 repo, b0_sha, k_sha, mod_id, tasks_rel, mod_sha, meta_raw, astra_p, carbon_p = sys.argv[1:10]
 meta = json.loads(meta_raw)
@@ -162,14 +165,23 @@ if eff == "dual-judge":
             f"REVIEW_TIER_MISMATCH: 模块 '{mod_id}' 命中强制双审条件 ({','.join(meta['reasons'])})，必须提供 Astra 与 Carbon 两份独立评审 JSON！\n"
         )
         sys.exit(77)
+    if os.path.realpath(astra_p) == os.path.realpath(carbon_p):
+        sys.stderr.write("REVIEW_TIER_MISMATCH: Astra 与 Carbon 评审文件不得指向同一路径！\n")
+        sys.exit(77)
     for seat, p in (("astra_xhigh", astra_p), ("carbon_high", carbon_p)):
         if not os.path.isfile(p):
             sys.stderr.write(f"REVIEW_TIER_MISMATCH: 缺少 {seat} 评审文件 {p}\n")
             sys.exit(77)
         d = json.load(open(p, encoding="utf-8"))
+        if d.get("seat") and d.get("seat") != seat:
+            sys.stderr.write(f"REVIEW_TIER_MISMATCH: {seat} 席位收到了声明为 '{d.get('seat')}' 的错配评审文件！\n")
+            sys.exit(78)
         if d.get("module_sha") != mod_sha or d.get("verdict") != "PASS":
             sys.stderr.write(f"REVIEW_TIER_MISMATCH: {seat} 未对固定提交 {mod_sha} 给出 PASS 裁决！\n")
             sys.exit(78)
+    if hashlib.sha256(open(astra_p, "rb").read()).hexdigest() == hashlib.sha256(open(carbon_p, "rb").read()).hexdigest():
+        sys.stderr.write("REVIEW_TIER_MISMATCH: Astra 与 Carbon 评审文件内容完全雷同（疑似复制单份报告），拒绝签票！\n")
+        sys.exit(78)
     judges_block = {
         "astra_xhigh": json.load(open(astra_p, encoding="utf-8")).get("summary", ""),
         "carbon_high": json.load(open(carbon_p, encoding="utf-8")).get("summary", ""),

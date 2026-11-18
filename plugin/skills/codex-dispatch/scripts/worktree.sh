@@ -57,8 +57,28 @@ case "$ACTION" in
       exit 65
     fi
     git -C "$REPO_REAL" worktree add --quiet -B "$BRANCH" "$WT_PATH" "$K_SHA"
-    mkdir -p "$WT_PATH/.task-tmp"
-    printf '%s\n' "$WT_PATH"
+    WT_REAL=$(realpath_py "$WT_PATH")
+    mkdir -p "$WT_REAL/.task-tmp"
+
+    # 在宿主 .git/gate-receipts/worktrees 下持久化绑定 (WT_REAL -> K_SHA, MODULE_ID)，防止 commit 后升档账本键名偏移
+    python3 - "$REPO_REAL" "$WT_REAL" "$K_SHA" "$MODULE_ID" <<'PY'
+import datetime as dt, hashlib, json, os, subprocess, sys
+repo_real, wt_real, k_sha, mod_id = sys.argv[1:5]
+common_git = os.path.realpath(
+    os.path.join(repo_real, subprocess.check_output(["git", "-C", repo_real, "rev-parse", "--git-common-dir"], text=True).strip())
+)
+wt_meta_dir = os.path.join(common_git, "gate-receipts", "worktrees")
+os.makedirs(wt_meta_dir, exist_ok=True)
+key = hashlib.sha1(wt_real.encode("utf-8")).hexdigest()
+with open(os.path.join(wt_meta_dir, f"{key}.json"), "w", encoding="utf-8") as f:
+    json.dump({
+        "wt_real": wt_real,
+        "k_sha": k_sha,
+        "module_id": mod_id,
+        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }, f, indent=2)
+PY
+    printf '%s\n' "$WT_REAL"
     ;;
 
   recast)
@@ -77,6 +97,8 @@ case "$ACTION" in
       echo "Error: 无法从 ${K_SHA}:${TASKS_REL} 解析非空的 Allowed Files 白名单" >&2
       exit 66
     fi
+    # 先将工作树 HEAD 与暂存区重置回 K_SHA（保留未跟踪的双极复盘笔记 recast-notes.md）
+    git -C "$WT_REAL" reset --quiet "$K_SHA"
     for allow in $ALLOWED_FILES; do
       if git -C "$REPO_REAL" cat-file -e "${K_SHA}:${allow}" 2>/dev/null; then
         git -C "$WT_REAL" checkout "$K_SHA" -- "$allow"
@@ -84,7 +106,8 @@ case "$ACTION" in
         rm -f "$WT_REAL/$allow"
       fi
     done
-    echo "[PLUGIN_EVENT:RECAST_ROUND] Reset Allowed Files in $WT_REAL back to K=$K_SHA"
+    mkdir -p "$WT_REAL/.task-tmp"
+    echo "[PLUGIN_EVENT:RECAST_ROUND] Reset HEAD and Allowed Files in $WT_REAL back to K=$K_SHA"
     ;;
 
   commit-from-host)
@@ -107,21 +130,19 @@ case "$ACTION" in
     fi
 
     rm -rf "$WT_REAL/.task-tmp"
-    STATUS_LINES=$(git -C "$WT_REAL" status --porcelain --untracked-files=all)
+    STATUS_LINES=$(git -C "$WT_REAL" -c core.quotepath=false status --porcelain --untracked-files=all)
     if [ -z "$STATUS_LINES" ]; then
       echo "Error: 工作树无任何文件变更可提交" >&2
       exit 67
     fi
 
     VIOLATION=0
-    STAGED_COUNT=0
     IFS='
 '
     for line in $STATUS_LINES; do
       [ -n "$line" ] || continue
       st=$(printf '%s' "$line" | cut -c1-2)
       p=$(printf '%s' "$line" | cut -c4-)
-      # 允许未跟踪的模块私有双极复盘笔记 recast-notes.md 留在工作树供读取，但绝不暂存进模块提交
       if [ "$st" = "??" ] && [ "$(basename "$p")" = "recast-notes.md" ]; then
         continue
       fi
@@ -144,16 +165,14 @@ case "$ACTION" in
     [ "$VIOLATION" -eq 0 ] || exit 68
 
     for allow in $ALLOWED_FILES; do
-      if [ -e "$WT_REAL/$allow" ]; then
-        git -C "$WT_REAL" add -- "$allow"
-        STAGED_COUNT=$((STAGED_COUNT + 1))
-      fi
+      git -C "$WT_REAL" add -A -- "$allow" 2>/dev/null || true
     done
-    if [ "$STAGED_COUNT" -eq 0 ] || git -C "$WT_REAL" diff --cached --quiet; then
+    if git -C "$WT_REAL" diff --cached --quiet; then
       echo "Error: 工作树在 Allowed Files 白名单内无有效变更可提交" >&2
       exit 67
     fi
-    git -C "$WT_REAL" commit --quiet -m "$MSG"
+    git -C "$WT_REAL" commit --no-gpg-sign --quiet -m "$MSG"
+    mkdir -p "$WT_REAL/.task-tmp"
     git -C "$WT_REAL" rev-parse HEAD
     ;;
 

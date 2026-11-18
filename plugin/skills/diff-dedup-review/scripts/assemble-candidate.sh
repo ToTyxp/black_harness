@@ -47,21 +47,22 @@ seen_mods = set()
 seen_tasks = set()
 entries = []
 
-# Shared prelude paths in K
+# Shared prelude paths across BOTH B0 and K
 shared_paths = set()
-try:
-    sp_raw = subprocess.check_output(["git", "-C", repo, "show", f"{k_sha}:openspec/shared-prelude.md"], text=True)
-    for line in sp_raw.splitlines():
-        if line.startswith("|") and not line.startswith("| :---"):
-            cols = [c.strip().strip("\x60").strip() for c in line.split("|")[1:-1]]
-            if len(cols) >= 2:
-                cand_p = cols[1]
-                if cand_p and "/" in cand_p and "..." not in cand_p and not cand_p.startswith("<") and cand_p != "所在路径":
-                    shared_paths.add(cand_p)
-except subprocess.CalledProcessError:
-    pass
+for ref_sha in (b0_sha, k_sha):
+    try:
+        sp_raw = subprocess.check_output(["git", "-C", repo, "show", f"{ref_sha}:openspec/shared-prelude.md"], text=True, stderr=subprocess.DEVNULL)
+        for line in sp_raw.splitlines():
+            if line.startswith("|") and not line.startswith("| :---"):
+                cols = [c.strip().strip("\x60").strip() for c in line.split("|")[1:-1]]
+                if len(cols) >= 2:
+                    cand_p = cols[1]
+                    if cand_p and "/" in cand_p and "..." not in cand_p and not cand_p.startswith("<") and cand_p != "所在路径":
+                        shared_paths.add(cand_p)
+    except subprocess.CalledProcessError:
+        pass
 
-diff_b0_k = set(subprocess.check_output(["git", "-C", repo, "diff", "--name-only", b0_sha, k_sha], text=True).splitlines())
+diff_b0_k = set(subprocess.check_output(["git", "-C", repo, "-c", "core.quotepath=false", "diff", "--name-only", b0_sha, k_sha], text=True).splitlines())
 
 for sp in specs:
     parts = sp.split(":")
@@ -77,6 +78,10 @@ for sp in specs:
         sys.exit(72)
     seen_mods.add(mod_id)
     seen_tasks.add(tasks_rel)
+
+    if subprocess.call(["git", "-C", repo, "merge-base", "--is-ancestor", k_sha, mod_sha]) != 0:
+        sys.stderr.write(f"CANDIDATE_REJECT: K ({k_sha}) 不是模块提交 '{mod_id}' ({mod_sha}) 的祖先！\n")
+        sys.exit(71)
 
     raw = subprocess.check_output(["git", "-C", repo, "show", f"{k_sha}:{tasks_rel}"], text=True)
     def meta(label: str) -> str:
@@ -104,9 +109,11 @@ for sp in specs:
         m_full = re.search(rf"^##+\s*(?:4\.\s*)?完整候选门禁命令.*?{FENCE}(?:bash|sh)?\n(.*?){FENCE}", raw, re.M | re.S)
     full_cmd = ""
     if m_full:
-        lines = [ln.strip() for ln in m_full.group(1).splitlines() if ln.strip() and not ln.strip().startswith("#")]
-        full_cmd = " && ".join(lines)
-    if not full_cmd or full_cmd.startswith("<"):
+        raw_block = m_full.group(1).strip()
+        non_comment = [ln.strip() for ln in raw_block.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        if non_comment and not non_comment[0].startswith("<"):
+            full_cmd = raw_block
+    if not full_cmd:
         sys.stderr.write(f"CANDIDATE_REJECT: 模块 '{mod_id}' 在 K 中未定义有效的 Full Candidate Gate 命令！\n")
         sys.exit(75)
 
@@ -114,7 +121,7 @@ for sp in specs:
     req_pol = "dual-judge" if (r_pol == "dual-judge" or w_tier == "astra") else "fast-gate"
     if os.path.isfile(os.path.join(repo, ".git", "gate-receipts", "escalations", f"{k_sha}__{mod_id}.json")):
         req_pol = "dual-judge"
-    diff_k_m = set(subprocess.check_output(["git", "-C", repo, "diff", "--name-only", k_sha, mod_sha], text=True).splitlines())
+    diff_k_m = set(subprocess.check_output(["git", "-C", repo, "-c", "core.quotepath=false", "diff", "--name-only", k_sha, mod_sha], text=True).splitlines())
     if shared_paths.intersection(diff_b0_k.union(diff_k_m)):
         req_pol = "dual-judge"
 
@@ -169,11 +176,36 @@ trap cleanup EXIT INT TERM
 git -C "$WORK_REPO" worktree add --quiet --detach "$TMP_ASSEMBLE" "$K_SHA"
 MOD_SHAS=$(printf '%s' "$PARSED_MODULES" | python3 -c 'import json,sys; print(" ".join(x["module_sha"] for x in json.load(sys.stdin)))')
 for msha in $MOD_SHAS; do
-  git -C "$TMP_ASSEMBLE" merge --quiet --no-ff -m "assemble module $msha" "$msha"
+  git -C "$TMP_ASSEMBLE" merge --no-gpg-sign --quiet --no-ff -m "assemble module $msha" "$msha"
 done
 
 FINAL_TREE=$(git -C "$TMP_ASSEMBLE" rev-parse "HEAD^{tree}")
 C_SHA=$(git -C "$WORK_REPO" commit-tree "$FINAL_TREE" -p "$B0_SHA" -m "release: candidate from K=$K_SHA (modules: $MOD_SHAS)")
+
+# 全候选树防漏模块/防残留债务扫描 (阻断 K 中未实现模块的 TODO(codex) 或 B0->K 探索债务进入 C_SHA)
+python3 - "$WORK_REPO" "$B0_SHA" "$C_SHA" <<'PY'
+import subprocess, sys
+
+repo, b0_sha, c_sha = sys.argv[1:4]
+changed = subprocess.check_output(
+    ["git", "-C", repo, "-c", "core.quotepath=false", "diff", "--name-only", b0_sha, c_sha],
+    text=True,
+).splitlines()
+hits = []
+for rel in changed:
+    if not rel or rel.startswith("openspec/"):
+        continue
+    if subprocess.call(["git", "-C", repo, "cat-file", "-e", f"{c_sha}:{rel}"], stderr=subprocess.DEVNULL) != 0:
+        continue
+    txt = subprocess.check_output(["git", "-C", repo, "show", f"{c_sha}:{rel}"], text=True, errors="replace")
+    for idx, ln in enumerate(txt.splitlines(), 1):
+        if "TODO(codex)" in ln or "@coupling-debt" in ln:
+            hits.append(f"{rel}:{idx}:{ln}")
+if hits:
+    sys.stderr.write("CANDIDATE_REJECT: 候选树相对基线 B0 存在未实现空桩 TODO(codex) 或未决 @coupling-debt:\n  " + "\n  ".join(hits) + "\n")
+    sys.exit(80)
+PY
+
 git -C "$WORK_REPO" push --quiet "$RELEASE_BARE" "$C_SHA:refs/candidates/$C_SHA"
 
 mkdir -p "$WORK_REPO/.git/gate-receipts/candidates"

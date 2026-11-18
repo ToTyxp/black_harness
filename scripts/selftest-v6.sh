@@ -231,11 +231,42 @@ git -C "$WORK_REPO" add .
 git -C "$WORK_REPO" commit --quiet -m "spec: contract K"
 K_SHA=$(git -C "$WORK_REPO" rev-parse HEAD)
 
-# 测试 worktree create -> 污染后 recast 还原空桩 + 保留未跟踪 recast-notes.md -> commit-from-host 干净提交
+# 测试 worktree create -> commit 后升档 Astra 仍绑定 K_SHA -> recast 还原 HEAD 与空桩 -> commit-from-host 干净提交
 WT_CREATED=$("$WORKTREE_SH" create "$WORK_REPO" "selftest-$$" "mod-a" "$K_SHA")
-printf 'broken attempt\n' > "$WT_CREATED/pkg/mod_a.py"
+printf 'from pkg.shared import shared_trim\ndef fa(s: str) -> str:\n    return "A:" + shared_trim(s)\n' > "$WT_CREATED/pkg/mod_a.py"
+TMP_COMMIT_1=$("$WORKTREE_SH" commit-from-host "$WORK_REPO" "$WT_CREATED" "$K_SHA" "openspec/changes/mod-a/tasks.md" "temp commit before recast")
+[ "$(git -C "$WT_CREATED" rev-parse HEAD)" = "$TMP_COMMIT_1" ] || fail "commit-from-host 未推进工作树 HEAD"
+
+# 构造假 codex 二进制测试连续网络超时熔断器 (exit 75 + CODEX_UPSTREAM_TIMEOUT) 与 commit 后升档账本仍绑定 K_SHA
+FAKE_CODEX="$SANDBOX_BASE/fake_codex.sh"
+cat > "$FAKE_CODEX" <<'EOF'
+#!/usr/bin/env sh
+if [ "${1:-}" = "--version" ] || printf '%s ' "$@" | grep -q -- '--help'; then
+  echo "codex-cli 0.170.0-mock"
+  exit 0
+fi
+echo "session id: 11111111-2222-3333-4444-555555555555" >&2
+i=0
+while [ "$i" -lt 6 ]; do
+  echo "2026-11-18T12:00:00Z ERROR codex_models_manager::manager: failed to refresh available models: request timed out" >&2
+  i=$((i + 1))
+done
+sleep 30
+EOF
+chmod +x "$FAKE_CODEX"
+printf 'recast test prompt\n' > "$WT_CREATED/.task-tmp/prompt.md"
+set +e
+CODEX_BIN="$FAKE_CODEX" CODEX_MAX_NET_ERRS=4 "$BRIDGE_SH" run-worker astra "$WT_CREATED" "$WT_CREATED/.task-tmp/prompt.md" 2>"$SANDBOX_BASE/breaker.err"
+RC_BREAKER=$?
+set -e
+[ "$RC_BREAKER" -eq 75 ] || fail "codex-bridge 连续网络超时熔断应返回 75，实际返回 $RC_BREAKER"
+grep -q 'CODEX_UPSTREAM_TIMEOUT' "$SANDBOX_BASE/breaker.err" || fail "熔断输出缺少 CODEX_UPSTREAM_TIMEOUT 标记"
+[ -f "$WORK_REPO/.git/gate-receipts/escalations/${K_SHA}__mod-a.json" ] || fail "commit-from-host 后升档 Astra 未按原始 K_SHA 写入升档账本！"
+rm -f "$WORK_REPO/.git/gate-receipts/escalations/${K_SHA}__mod-a.json"
+
 printf '卧槽老子怎么这么傻逼，这里写成这个B样子：bad\n卧槽这里写得太棒了，狗屎其他 slop 拖慢了这么绝妙的设计：good\n' > "$WT_CREATED/openspec/changes/mod-a/recast-notes.md"
 "$WORKTREE_SH" recast "$WORK_REPO" "$WT_CREATED" "$K_SHA" "openspec/changes/mod-a/tasks.md" >/dev/null
+[ "$(git -C "$WT_CREATED" rev-parse HEAD)" = "$K_SHA" ] || fail "worktree recast 未将 HEAD 重置回 K_SHA"
 grep -q 'TODO(codex)' "$WT_CREATED/pkg/mod_a.py" || fail "worktree recast 未将白名单文件还原回 K 空桩"
 [ -f "$WT_CREATED/openspec/changes/mod-a/recast-notes.md" ] || fail "worktree recast 不应误删双极复盘笔记"
 printf 'from pkg.shared import shared_trim\ndef fa(s: str) -> str:\n    return "A:" + shared_trim(s)\n' > "$WT_CREATED/pkg/mod_a.py"
@@ -244,6 +275,22 @@ MOD_A_SHA=$("$WORKTREE_SH" commit-from-host "$WORK_REPO" "$WT_CREATED" "$K_SHA" 
 WT_REPO_DIR=$(dirname "$(dirname "$WT_CREATED")")
 rm -rf "$WT_REPO_DIR"
 WT_CREATED=""
+
+# 测试 K 中预置 TODO(codex) 未被删净（非 '+' 新增行）时仍被 audit-diff / verify-module 拦截 (Carbon P1-1)
+git -C "$WORK_REPO" checkout --quiet -b work/half-stub-a "$K_SHA"
+cat > "$WORK_REPO/pkg/mod_a.py" <<'EOF'
+from pkg.shared import shared_trim
+def fa(s: str) -> str:
+    return "A:" + shared_trim(s)
+# untouched from K: raise NotImplementedError("TODO(codex)")
+EOF
+git -C "$WORK_REPO" commit --quiet -am "bad: residual K stub"
+HALF_STUB_SHA=$(git -C "$WORK_REPO" rev-parse HEAD)
+set +e
+"$VERIFY_MOD_SH" "$WORK_REPO" "$B0_SHA" "$K_SHA" "mod-a" "openspec/changes/mod-a/tasks.md" "$HALF_STUB_SHA" >/dev/null 2>&1
+RC_HALF_STUB=$?
+set -e
+[ "$RC_HALF_STUB" -ne 0 ] || fail "保留了 K 中预置 TODO(codex) 的模块绝不可通过验证！"
 
 # 硬编码拦截、跨模块越界拦截、Sol 快票直通、Astra 升档双审强制、B1+旧K阻断、唯一 C_SHA + 同树异 SHA 拒收 + CAS
 git -C "$WORK_REPO" checkout --quiet -b work/smelly-a "$K_SHA"
@@ -268,9 +315,23 @@ set +e
 RC_ESC=$?
 set -e
 [ "$RC_ESC" -ne 0 ] || fail "升档模块未提供双评委票必须被拒"
-printf '{"module_sha": "%s", "verdict": "PASS", "summary": "astra ok"}\n' "$MOD_B_SHA" > "$SANDBOX_BASE/b_astra.json"
-printf '{"module_sha": "%s", "verdict": "PASS", "summary": "carbon ok"}\n' "$MOD_B_SHA" > "$SANDBOX_BASE/b_carbon.json"
+printf '{"seat": "astra_xhigh", "module_sha": "%s", "verdict": "PASS", "summary": "astra ok"}\n' "$MOD_B_SHA" > "$SANDBOX_BASE/b_astra.json"
+printf '{"seat": "carbon_high", "module_sha": "%s", "verdict": "PASS", "summary": "carbon ok"}\n' "$MOD_B_SHA" > "$SANDBOX_BASE/b_carbon.json"
+# 反测：传入同一份评审文件充当双席位必须被拒 (Astra R1 #2)
+set +e
+"$VERIFY_MOD_SH" "$WORK_REPO" "$B0_SHA" "$K_SHA" "mod-b" "openspec/changes/mod-b/tasks.md" "$MOD_B_SHA" "$SANDBOX_BASE/b_astra.json" "$SANDBOX_BASE/b_astra.json" >/dev/null 2>&1
+RC_DUP_JUDGE=$?
+set -e
+[ "$RC_DUP_JUDGE" -ne 0 ] || fail "同一份评审 JSON 不得同时充当 Astra 与 Carbon 两席！"
 "$VERIFY_MOD_SH" "$WORK_REPO" "$B0_SHA" "$K_SHA" "mod-b" "openspec/changes/mod-b/tasks.md" "$MOD_B_SHA" "$SANDBOX_BASE/b_astra.json" "$SANDBOX_BASE/b_carbon.json" >/dev/null
+
+# 反测：组装候选时故意漏传 mod-b（使 K 中未实现的 mod-b TODO(codex) 留在候选树中）必须被 assemble-candidate.sh 拒绝！
+set +e
+"$ASSEMBLE_SH" "$WORK_REPO" "$RELEASE_BARE" "$B0_SHA" "$K_SHA" \
+  "mod-a:openspec/changes/mod-a/tasks.md:$MOD_A_SHA" >/dev/null 2>&1
+RC_OMIT_MOD=$?
+set -e
+[ "$RC_OMIT_MOD" -ne 0 ] || fail "遗漏 K 中未实现模块导致候选树含 TODO(codex) 必须被组装门禁拒绝！"
 
 git -C "$WORK_REPO" checkout --quiet -b hotfix-b1 "$B0_SHA"
 printf '# hotfix\n' >> "$WORK_REPO/pkg/shared.py"
@@ -298,8 +359,8 @@ set +e
 RC_PROM_BLOCK=$?
 set -e
 [ "$RC_PROM_BLOCK" -ne 0 ] || fail "缺里程碑双审票不应允许 promote"
-printf '{"candidate_sha": "%s", "verdict": "PASS", "summary": "ok"}\n' "$C_SHA" > "$SANDBOX_BASE/c_astra.json"
-printf '{"candidate_sha": "%s", "verdict": "PASS", "summary": "ok"}\n' "$C_SHA" > "$SANDBOX_BASE/c_carbon.json"
+printf '{"seat": "astra_xhigh", "candidate_sha": "%s", "verdict": "PASS", "summary": "astra c ok"}\n' "$C_SHA" > "$SANDBOX_BASE/c_astra.json"
+printf '{"seat": "carbon_high", "candidate_sha": "%s", "verdict": "PASS", "summary": "carbon c ok"}\n' "$C_SHA" > "$SANDBOX_BASE/c_carbon.json"
 python3 -B "$RECORD_PY" candidate-review --repo "$WORK_REPO" --candidate-sha "$C_SHA" --b0-sha "$B0_SHA" \
   --astra-json "$SANDBOX_BASE/c_astra.json" --carbon-json "$SANDBOX_BASE/c_carbon.json" >/dev/null
 "$PROMOTE_SH" "$WORK_REPO" "$RELEASE_BARE" "$C_SHA" "$B0_SHA" >/dev/null
@@ -311,44 +372,75 @@ UNWRITABLE_LOG="$SANDBOX_BASE/unwritable_logs"
 mkdir -p "$UNWRITABLE_LOG"
 chmod 000 "$UNWRITABLE_LOG"
 
-python3 -B - "$HOOK_PY" "$BRIDGE_SH" "$UNWRITABLE_LOG" <<'PY'
+python3 -B - "$HOOK_PY" "$BRIDGE_SH" "$UNWRITABLE_LOG" "$SANDBOX_BASE" <<'PY'
 import json, os, subprocess, sys
 
-hook_py, bridge_sh, bad_log = sys.argv[1:4]
+hook_py, bridge_sh, bad_log, sbox = sys.argv[1:5]
 env = {**os.environ, "CODEX_BLACKBOX_LOG_DIR": bad_log}
 bound_wt = os.path.realpath(os.path.expanduser("~/.gemini-codex-runs/fake-proj/r1/wt-mod-a"))
 other_wt = os.path.realpath(os.path.expanduser("~/.gemini-codex-runs/fake-proj/r1/wt-mod-b"))
-lock_hdr = f"[SUBAGENT_LOCK role=worker task=mod-a wt={bound_wt}]\nImplement mod-a"
+valid_prompt = os.path.join(bound_wt, ".task-tmp", "prompt.md")
+
+# Simulate REAL Antigravity invoke_subagent transcript (step_index=0 is SYSTEM_MESSAGE with <SYSTEM_MESSAGE> wrapper, NOT USER_INPUT!)
+real_subagent_transcript = os.path.join(sbox, "real_subagent_transcript.jsonl")
+with open(real_subagent_transcript, "w", encoding="utf-8") as tf:
+    tf.write(
+        json.dumps(
+            {
+                "step_index": 0,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": (
+                    "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+                    "<SYSTEM_MESSAGE>\n"
+                    f"[Message] timestamp=2026-11-18T12:00:00Z sender=parent priority=MESSAGE_PRIORITY_HIGH "
+                    f"content=[SUBAGENT_LOCK role=worker task=mod-a wt={bound_wt}]\nImplement mod-a\n"
+                    "</SYSTEM_MESSAGE>"
+                ),
+            }
+        )
+        + "\n"
+    )
 
 def call_hook(tool_name, args):
     payload = {
         "hookEventName": "PreToolUse",
         "conversationId": "conv-test-p02",
         "workspacePaths": ["/tmp/ext"],
-        "lastUserInput": lock_hdr,
+        "transcriptPath": real_subagent_transcript,
+        "lastUserInput": "follow-up message without header",
         "toolCall": {"id": "t1", "name": tool_name, "args": args},
     }
     p = subprocess.run(["python3", "-B", hook_py], input=json.dumps(payload), text=True, capture_output=True, env=env)
     assert p.returncode == 0, f"Hook crashed with rc={p.returncode}: {p.stderr}"
     return json.loads(p.stdout)
 
-# 1. All direct edit tool variants MUST be denied even when log dir is chmod 000
+# 1. All direct edit tool variants MUST be denied even when log dir is chmod 000 AND transcript uses SYSTEM_MESSAGE
 for tname in ("write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content", "invoke_subagent"):
     res = call_hook(tname, {"Path": "/tmp/x"})
     assert res.get("decision") == "deny", f"Expected deny for {tname}, got {res}"
 
-# 2. Fake codex-bridge.sh path, wrong wt, and shell chaining MUST be denied
+# 2. Fake codex-bridge.sh, wrong wt, shell chaining, zsh =(...) process substitution, and out-of-wt prompt_file MUST be denied
 for bad_cmd in (
-    f"/tmp/evil/codex-bridge.sh run-worker sol {bound_wt} /tmp/p.md",
-    f"{bridge_sh} run-worker sol {other_wt} /tmp/p.md",
-    f"{bridge_sh} run-worker sol {bound_wt} /tmp/p.md ; touch /tmp/pwn",
+    f"/tmp/evil/codex-bridge.sh run-worker sol {bound_wt} {valid_prompt}",
+    f"{bridge_sh} run-worker sol {other_wt} {valid_prompt}",
+    f"{bridge_sh} run-worker sol {bound_wt} {valid_prompt} ; touch /tmp/pwn",
+    f"{bridge_sh} run-worker sol {bound_wt} =(id)",
+    f"{bridge_sh} run-worker sol {bound_wt} /tmp/outside_prompt.md",
 ):
     res = call_hook("run_command", {"CommandLine": bad_cmd})
     assert res.get("decision") == "deny", f"Expected deny for cmd '{bad_cmd}', got {res}"
 
-# 3. Read-only tool and exact bound trusted codex-bridge.sh MUST be allowed
+# 3. Sensitive directory read via read_file MUST be denied
+cfg_secret = os.path.join(os.environ["CODEX_BLACKBOX_CONFIG_DIR"], "triage.env")
+assert call_hook("read_file", {"Path": cfg_secret})["decision"] == "deny"
+
+# 4. Safe read_file, subagent send_message reply, and bound trusted run-worker / resume-worker MUST be allowed
 assert call_hook("read_file", {"Path": "/tmp/a"})["decision"] == "allow"
-assert call_hook("run_command", {"CommandLine": f"{bridge_sh} run-worker sol {bound_wt} /tmp/p.md"})["decision"] == "allow"
+assert call_hook("send_message", {"Recipient": "parent-conv", "Message": "done"})["decision"] == "allow"
+assert call_hook("run_command", {"CommandLine": f"{bridge_sh} run-worker sol {bound_wt} {valid_prompt}"})["decision"] == "allow"
+assert call_hook("run_command", {"CommandLine": f"{bridge_sh} resume-worker sol 01a1-uuid {bound_wt} {valid_prompt}"})["decision"] == "allow"
 PY
 chmod 700 "$UNWRITABLE_LOG"
 pass "P0-2: 日志目录 chmod 000 故障下，全部变体写工具、假桥接器与越界命令仍 100% exit 0 返回 deny"
@@ -431,6 +523,10 @@ class SMTPHandler(socketserver.StreamRequestHandler):
                         # Simulate network crash after server received DATA payload before 250 reply!
                         self.connection.close()
                         return
+                    if mode == "TEMP_451":
+                        # Explicit 451 temporary rejection -> server did NOT queue, must be FAILED_RETRYABLE!
+                        self.wfile.write(b"451 4.3.0 Temporary backend error\r\n")
+                        continue
                     self.wfile.write(b"250 2.0.0 Queued\r\n")
                 else:
                     data_lines.append(line)
@@ -645,6 +741,19 @@ SMTP_AFTER_DROP=$(wc -l < "$MOCK_STATE_DIR/smtp_messages.jsonl" | tr -d ' ')
 RETRY_QUIET_OUT=$(python3 -B "$TRIAGE_PY" --run-once)
 SMTP_AFTER_QUIET=$(wc -l < "$MOCK_STATE_DIR/smtp_messages.jsonl" | tr -d ' ')
 [ "$SMTP_AFTER_DROP" = "$SMTP_AFTER_QUIET" ] || fail "DELIVERY_UNCERTAIN 后在无新异常 Diff 时发生了自动重发！"
+
+# 5.2b FAILED_RETRYABLE (SMTP 451 明确临时拒收) 在下一轮零新异常时自动补发一次至 SENT，随后彻底静默 (Carbon P1-3)
+printf 'TEMP_451\n' > "$MOCK_STATE_DIR/smtp_mode.txt"
+printf '{"hookEventName":"PostToolUse","workspacePaths":["/tmp/retry451"],"toolCall":{"name":"run_command","args":{"CommandLine":"codex-bridge.sh"}},"error":"exit status 75 CODEX_UPSTREAM_TIMEOUT"}\n' \
+  | python3 -B "$HOOK_PY" >/dev/null
+R451_OUT=$(python3 -B "$TRIAGE_PY" --run-once)
+printf '%s' "$R451_OUT" | grep -q '"email_state": "FAILED_RETRYABLE"' || fail "SMTP 451 应记为 FAILED_RETRYABLE: $R451_OUT"
+
+printf 'NORMAL\n' > "$MOCK_STATE_DIR/smtp_mode.txt"
+RETRY_SENT_OUT=$(python3 -B "$TRIAGE_PY" --run-once)
+printf '%s' "$RETRY_SENT_OUT" | grep -q '"email_state": "SENT"' || fail "FAILED_RETRYABLE 在下一轮恢复后未能自动补发成功: $RETRY_SENT_OUT"
+RETRY_SILENT_OUT=$(python3 -B "$TRIAGE_PY" --run-once)
+printf '%s' "$RETRY_SILENT_OUT" | grep -q '"email_state": "NONE_SILENT"' || fail "补发成功后再次空跑应恢复 NONE_SILENT: $RETRY_SILENT_OUT"
 
 # 5.3 注册真实临时 macOS launchd 作业并验证系统自动唤醒执行 (P1-8)
 printf '{"hookEventName":"Stop","workspacePaths":["/tmp/launchd_probe"],"terminationReason":"ERROR","error":"wake_by_launchd"}\n' \

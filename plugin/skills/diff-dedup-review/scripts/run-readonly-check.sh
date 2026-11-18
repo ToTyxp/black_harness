@@ -77,7 +77,7 @@ if ! /usr/bin/sandbox-exec -p "$SB_PROFILE" /usr/bin/true >/dev/null 2>&1; then
 fi
 
 set +e
-(cd "$CAND_REAL" && /usr/bin/sandbox-exec -p "$SB_PROFILE" /bin/sh -c "$CMD_STR")
+(cd "$CAND_REAL" && /usr/bin/sandbox-exec -p "$SB_PROFILE" /bin/sh -e -u -c "$CMD_STR")
 RC=$?
 set -e
 

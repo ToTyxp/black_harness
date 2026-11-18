@@ -82,6 +82,21 @@ def ensure_triage_env_template(config_dir: str) -> str:
     return env_path
 
 
+def write_json_atomic(path: str, obj: dict) -> None:
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        os.write(fd, (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, path)
+
+
 def append_jsonl_fsync(path: str, records: list[dict]) -> None:
     if not records:
         return
@@ -202,13 +217,16 @@ def call_triage_api(outbound_events: list[dict], cfg: dict[str, str]) -> list[di
         method="POST",
     )
     ctx = ssl.create_default_context() if parsed.scheme == "https" else None
-    with urllib.request.urlopen(req, timeout=30, context=ctx) as resp:
-        resp_json = json.load(resp)
-
-    content = resp_json["choices"][0]["message"]["content"]
-    parsed_content = json.loads(content)
-    clusters = parsed_content.get("clusters")
-    return clusters if isinstance(clusters, list) else []
+    try:
+        with urllib.request.urlopen(req, timeout=30, context=ctx) as resp:
+            resp_json = json.load(resp)
+        content = resp_json["choices"][0]["message"]["content"]
+        parsed_content = json.loads(content)
+        clusters = parsed_content.get("clusters")
+        return clusters if isinstance(clusters, list) else []
+    except Exception:
+        # Graceful degradation (Carbon P1-3): on API timeout/5xx/bad JSON, fall back to deterministic local grouping
+        return []
 
 
 def build_verified_tickets(anomalies: list[dict], raw_clusters: list[dict]) -> list[dict]:
@@ -361,7 +379,10 @@ def send_alert_email_strict_metadata(tickets: list[dict], cfg: dict[str, str]) -
             except Exception:
                 pass
             return "SENT"
-    except (smtplib.SMTPServerDisconnected, socket.timeout, ConnectionError, EOFError):
+    except smtplib.SMTPResponseException:
+        # Explicit 4xx/5xx SMTP rejection means server explicitly did NOT queue the message
+        return "FAILED_RETRYABLE"
+    except (smtplib.SMTPServerDisconnected, socket.timeout, TimeoutError, ConnectionError, EOFError, ssl.SSLError):
         if client is not None and client.data_payload_sent:
             return "DELIVERY_UNCERTAIN"
         return "FAILED_RETRYABLE"
@@ -369,6 +390,40 @@ def send_alert_email_strict_metadata(tickets: list[dict], cfg: dict[str, str]) -
         if client is not None and client.data_payload_sent:
             return "DELIVERY_UNCERTAIN"
         return "FAILED_RETRYABLE"
+
+
+def _compute_inbox_and_retry_state(inbox_records: list[dict], notif_records: list[dict]) -> tuple[dict[str, dict], set[str], list[dict]]:
+    opened_by_id: dict[str, dict] = {}
+    resolved_ids: set[str] = set()
+    for r in inbox_records:
+        tid = r.get("ticket_id")
+        if not tid:
+            continue
+        if r.get("op") == "OPEN":
+            opened_by_id[tid] = r
+        elif r.get("op") == "RESOLVE":
+            resolved_ids.add(tid)
+
+    active_open_ids = set(opened_by_id.keys()) - resolved_ids
+
+    latest_notif: dict[str, dict] = {}
+    for r in notif_records:
+        nid = r.get("notification_id")
+        if nid:
+            latest_notif[nid] = r
+
+    # Orphaned PENDING, SENT, and DELIVERY_UNCERTAIN are NEVER auto-resent;
+    # ONLY explicit FAILED_RETRYABLE with still-OPEN tickets is queued for retry!
+    non_retryable_nids = {
+        nid for nid, r in latest_notif.items() if r.get("state") in ("SENT", "DELIVERY_UNCERTAIN", "PENDING")
+    }
+    retryable_list = []
+    for nid, r in latest_notif.items():
+        if r.get("state") == "FAILED_RETRYABLE":
+            open_tids = [tid for tid in (r.get("ticket_ids") or []) if tid in active_open_ids]
+            if open_tids:
+                retryable_list.append({"notification_id": nid, "tickets": [opened_by_id[tid] for tid in open_tids], "ticket_ids": open_tids})
+    return opened_by_id, non_retryable_nids, retryable_list
 
 
 def run_once() -> dict:
@@ -398,44 +453,48 @@ def run_once() -> dict:
         batch_events, next_files_cursor = read_incremental_complete_events(events_dir, cursor.get("files") or {})
         anomalies = [e for e in batch_events if e.get("is_anomaly") is True]
 
-        # Zero-Diff Silence Gate: 0 API calls and 0 emails if no new anomalous events!
-        if not anomalies:
+        existing_inbox = load_jsonl(inbox_path)
+        notif_records = load_jsonl(notif_path)
+        opened_by_id, non_retryable_nids, retry_queue = _compute_inbox_and_retry_state(existing_inbox, notif_records)
+
+        # Zero-Diff Silence Gate: 0 API calls and 0 emails when neither new anomalies nor retryable failed alerts exist!
+        if not anomalies and not retry_queue:
             if next_files_cursor != (cursor.get("files") or {}):
-                with open(cursor_path, "w", encoding="utf-8") as f:
-                    json.dump({"files": next_files_cursor, "updated_at": dt.datetime.now(dt.timezone.utc).isoformat()}, f, indent=2)
+                write_json_atomic(cursor_path, {"files": next_files_cursor, "updated_at": dt.datetime.now(dt.timezone.utc).isoformat()})
             return {"new_events": len(batch_events), "anomalies": 0, "api_called": False, "email_state": "NONE_SILENT"}
 
-        outbound_records = [telemetry_store.to_outbound_allowlist_record(e) for e in anomalies]
         api_called = False
-        raw_clusters: list[dict] = []
-        if (cfg.get("TRIAGE_API_BASE") or "").strip() and (cfg.get("TRIAGE_API_KEY") or "").strip():
-            raw_clusters = call_triage_api(outbound_records, cfg)
-            api_called = True
+        new_tickets: list[dict] = []
+        if anomalies:
+            outbound_records = [telemetry_store.to_outbound_allowlist_record(e) for e in anomalies]
+            raw_clusters: list[dict] = []
+            if (cfg.get("TRIAGE_API_BASE") or "").strip() and (cfg.get("TRIAGE_API_KEY") or "").strip():
+                api_called = True
+                raw_clusters = call_triage_api(outbound_records, cfg)
 
-        candidate_tickets = build_verified_tickets(anomalies, raw_clusters)
+            candidate_tickets = build_verified_tickets(anomalies, raw_clusters)
+            existing_open_ids = set(opened_by_id.keys())
+            new_tickets = [t for t in candidate_tickets if t["ticket_id"] not in existing_open_ids]
 
-        existing_inbox = load_jsonl(inbox_path)
-        existing_open_ids = {r.get("ticket_id") for r in existing_inbox if r.get("op") == "OPEN"}
-        new_tickets = [t for t in candidate_tickets if t["ticket_id"] not in existing_open_ids]
+            # Persist tickets FIRST, then advance cursor atomically (P1-5 crash-safe ordering)
+            append_jsonl_fsync(inbox_path, new_tickets)
 
-        # Persist tickets FIRST, then advance cursor (P1-5 crash-safe ordering)
-        append_jsonl_fsync(inbox_path, new_tickets)
-        with open(cursor_path, "w", encoding="utf-8") as f:
-            json.dump({"files": next_files_cursor, "updated_at": dt.datetime.now(dt.timezone.utc).isoformat()}, f, indent=2)
-
-        # Check notifications journal so SENT or DELIVERY_UNCERTAIN tickets are not auto-resent
-        notif_records = load_jsonl(notif_path)
-        finalized_notifs = {
-            r.get("notification_id")
-            for r in notif_records
-            if r.get("state") in ("SENT", "DELIVERY_UNCERTAIN")
-        }
+        if next_files_cursor != (cursor.get("files") or {}):
+            write_json_atomic(cursor_path, {"files": next_files_cursor, "updated_at": dt.datetime.now(dt.timezone.utc).isoformat()})
 
         email_state = "NONE_NO_NEW_TICKET"
+        # Retry any previously FAILED_RETRYABLE notifications whose tickets are still OPEN
+        for item in retry_queue:
+            rnid = item["notification_id"]
+            rtids = item["ticket_ids"]
+            append_jsonl_fsync(notif_path, [{"notification_id": rnid, "state": "PENDING", "ticket_ids": rtids, "ts": dt.datetime.now(dt.timezone.utc).isoformat()}])
+            email_state = send_alert_email_strict_metadata(item["tickets"], cfg)
+            append_jsonl_fsync(notif_path, [{"notification_id": rnid, "state": email_state, "ticket_ids": rtids, "ts": dt.datetime.now(dt.timezone.utc).isoformat()}])
+
         if new_tickets:
             tids = sorted(t["ticket_id"] for t in new_tickets)
             nid = "ntf_" + hashlib.sha256(",".join(tids).encode("utf-8")).hexdigest()[:12]
-            if nid not in finalized_notifs:
+            if nid not in non_retryable_nids:
                 now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
                 append_jsonl_fsync(notif_path, [{"notification_id": nid, "state": "PENDING", "ticket_ids": tids, "ts": now_iso}])
                 email_state = send_alert_email_strict_metadata(new_tickets, cfg)
@@ -447,6 +506,7 @@ def run_once() -> dict:
             "new_events": len(batch_events),
             "anomalies": len(anomalies),
             "new_tickets": len(new_tickets),
+            "retried_notifications": len(retry_queue),
             "api_called": api_called,
             "email_state": email_state,
         }

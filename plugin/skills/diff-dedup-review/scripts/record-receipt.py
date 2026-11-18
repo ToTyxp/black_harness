@@ -4,6 +4,7 @@ Note: Module receipts (fast-gate & dual-judge) are issued exclusively by verify-
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -27,6 +28,11 @@ def load_judge_json(path: str, expected_key: str, expected_sha: str, seat_name: 
     except Exception as exc:
         sys.stderr.write(f"RECEIPT_REJECT: Invalid JSON in {seat_name} ({path}): {exc}\n")
         sys.exit(65)
+    if data.get("seat") and data.get("seat") != seat_name:
+        sys.stderr.write(
+            f"RECEIPT_REJECT: {seat_name} received mismatched seat declaration: {data.get('seat')!r}\n"
+        )
+        sys.exit(66)
     if data.get(expected_key) != expected_sha:
         sys.stderr.write(
             f"RECEIPT_REJECT: {seat_name} SHA mismatch: expected {expected_key}={expected_sha}, got {data.get(expected_key)!r}\n"
@@ -65,8 +71,14 @@ def main():
     if args.kind == "candidate-review":
         ensure_hex40(args.candidate_sha, "candidate-sha")
         ensure_hex40(args.b0_sha, "b0-sha")
+        if os.path.realpath(args.astra_json) == os.path.realpath(args.carbon_json):
+            sys.stderr.write("RECEIPT_REJECT: astra-json and carbon-json cannot point to the same file!\n")
+            sys.exit(68)
         astra = load_judge_json(args.astra_json, "candidate_sha", args.candidate_sha, "astra_xhigh")
         carbon = load_judge_json(args.carbon_json, "candidate_sha", args.candidate_sha, "carbon_high")
+        if hashlib.sha256(open(args.astra_json, "rb").read()).hexdigest() == hashlib.sha256(open(args.carbon_json, "rb").read()).hexdigest():
+            sys.stderr.write("RECEIPT_REJECT: astra-json and carbon-json have identical byte content!\n")
+            sys.exit(68)
         path = os.path.join(out_dir, f"{args.candidate_sha}.dual-judge.json")
         payload = {
             "candidate_sha": args.candidate_sha,

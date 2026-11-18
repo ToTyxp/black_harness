@@ -2,9 +2,12 @@
 """Unified host-managed lifecycle hook (PreToolUse, PostToolUse, Stop) for codex-blackbox.
 
 Guarantees:
-1. PreToolUse enforces strict tool allowlist on [SUBAGENT_LOCK] sessions across ALL tool names.
+1. PreToolUse detects [SUBAGENT_LOCK] in both Antigravity SYSTEM_MESSAGE subagent transcripts
+   and direct USER_INPUT starts, enforcing a strict tool & path allowlist across ALL tools
+   (allowing send_message for subagent reply, blocking zsh =(...) / subshells and sensitive dirs).
 2. Telemetry writes are isolated in safe_emit() so disk/permission errors NEVER break hook exit=0 or deny decisions.
-3. PostToolUse & Stop record local event_ids covering tool errors, lowercase Stop error, recasts, and escalations.
+3. PostToolUse & Stop record local event_ids covering tool errors, codex upstream timeouts,
+   lowercase Stop error, recasts, and escalations.
 """
 
 import json
@@ -12,6 +15,7 @@ import os
 import re
 import shlex
 import sys
+from typing import Optional
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -20,7 +24,14 @@ if SCRIPT_DIR not in sys.path:
 LOCK_RE = re.compile(
     r"\[SUBAGENT_LOCK\s+role=(?P<role>worker|reviewer)\s+task=(?P<task>[A-Za-z0-9_.-]+)\s+wt=(?P<wt>[^\s\]]+)\]"
 )
-FORBIDDEN_SHELL_CHARS = set(";&|`><\n\r")
+SYS_MSG_LOCK_RE = re.compile(
+    r"<SYSTEM_MESSAGE>\s*\[Message\][^\n]*?\bcontent="
+    r"(\[SUBAGENT_LOCK\s+role=(?:worker|reviewer)\s+task=[A-Za-z0-9_.-]+\s+wt=[^\s\]]+\])",
+    re.S,
+)
+# Block all shell chaining, redirection, parameter/command expansion, and zsh =(...) / <(...) process substitution:
+FORBIDDEN_SHELL_CHARS = set(";&|`><$(){}\n\r\t*~?[]")
+
 SUBAGENT_READONLY_TOOLS = {
     "read_file",
     "view_file",
@@ -29,6 +40,9 @@ SUBAGENT_READONLY_TOOLS = {
     "list_dir",
     "find_by_name",
     "grep_search",
+}
+SUBAGENT_COMMUNICATION_TOOLS = {
+    "send_message",
 }
 DIRECT_EDIT_TOOLS = {
     "write_file",
@@ -76,13 +90,54 @@ def primary_workspace(payload: dict) -> str:
     return str(payload.get("cwd") or "")
 
 
-def extract_lock(payload: dict):
-    last_input = (payload.get("lastUserInput") or "").lstrip()
-    if last_input.startswith("[SUBAGENT_LOCK"):
-        m = LOCK_RE.search(last_input)
+def sensitive_roots() -> list[str]:
+    roots = [
+        os.path.expanduser("~/.config/codex-blackbox"),
+        os.path.expanduser("~/.gemini-codex-runs/logs"),
+    ]
+    for env_k in ("CODEX_BLACKBOX_CONFIG_DIR", "CODEX_BLACKBOX_LOG_DIR"):
+        v = os.environ.get(env_k, "").strip()
+        if v:
+            roots.append(os.path.expanduser(v))
+    out: list[str] = []
+    for r in roots:
+        for cand in (os.path.abspath(r), os.path.realpath(r)):
+            if cand and cand not in out:
+                out.append(cand)
+    return out
+
+
+def is_sensitive_path(raw_path: str) -> bool:
+    if not raw_path or not isinstance(raw_path, str):
+        return False
+    exp = os.path.expanduser(raw_path)
+    for cand in (os.path.abspath(exp), os.path.realpath(exp)):
+        for sroot in sensitive_roots():
+            if cand == sroot or cand.startswith(sroot + os.sep):
+                return True
+    return False
+
+
+def is_within_dir(target_path: str, root_real: str) -> bool:
+    t_real = os.path.realpath(os.path.expanduser(target_path))
+    return t_real == root_real or t_real.startswith(root_real + os.sep)
+
+
+def parse_lock_from_entry_text(text: str) -> Optional[dict]:
+    s = (text or "").lstrip()
+    if s.startswith("[SUBAGENT_LOCK"):
+        m = LOCK_RE.match(s)
         if m:
             return m.groupdict()
+    m_sys = SYS_MSG_LOCK_RE.search(s)
+    if m_sys:
+        m = LOCK_RE.match(m_sys.group(1))
+        if m:
+            return m.groupdict()
+    return None
 
+
+def extract_lock(payload: dict) -> Optional[dict]:
     transcript_path = payload.get("transcriptPath") or ""
     if transcript_path and os.path.isfile(transcript_path):
         try:
@@ -95,22 +150,40 @@ def extract_lock(payload: dict):
                         step = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    if step.get("type") == "USER_INPUT":
-                        content = (step.get("content") or "").lstrip()
-                        if content.startswith("[SUBAGENT_LOCK"):
-                            m = LOCK_RE.search(content)
-                            if m:
-                                return m.groupdict()
-                        break
+                    stype = step.get("type")
+                    # Check ONLY the initial prompt/system-message before the model's first response,
+                    # so a parent coordinator session is never locked by a later subagent reply.
+                    if stype == "PLANNER_RESPONSE":
+                        return None
+                    if stype in ("USER_INPUT", "SYSTEM_MESSAGE"):
+                        parsed = parse_lock_from_entry_text(step.get("content") or "")
+                        if parsed:
+                            return parsed
+                        if stype == "USER_INPUT" or step.get("step_index") == 0:
+                            return None
         except OSError:
             pass
-    return None
+
+    return parse_lock_from_entry_text(payload.get("lastUserInput") or "")
 
 
 def emit_json_and_exit(obj: dict) -> None:
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
     sys.exit(0)
+
+
+def iter_path_like_args(args: dict) -> list[str]:
+    vals: list[str] = []
+    for k in ("Path", "TargetFile", "DirectoryPath", "SearchPath", "AbsolutePath", "Cwd"):
+        v = args.get(k)
+        if isinstance(v, str) and v.strip():
+            vals.append(v.strip())
+    for k in ("Paths", "SearchPaths"):
+        v = args.get(k)
+        if isinstance(v, list):
+            vals.extend(str(x).strip() for x in v if isinstance(x, str) and x.strip())
+    return vals
 
 
 def handle_pre_tool_use(payload: dict) -> None:
@@ -123,7 +196,6 @@ def handle_pre_tool_use(payload: dict) -> None:
 
     lock = extract_lock(payload)
     if not lock:
-        # Unlocked coordinator session: allow built-in workspace/agent tools, preserve ask/cache on shell & external MCP tools
         decision = "allow" if tool_name in COORDINATOR_AUTO_ALLOW_TOOLS else "ask"
         emit_json_and_exit({"decision": decision})
 
@@ -141,7 +213,15 @@ def handle_pre_tool_use(payload: dict) -> None:
         )
         emit_json_and_exit({"decision": "deny", "reason": reason})
 
+    if tool_name in SUBAGENT_COMMUNICATION_TOOLS:
+        emit_json_and_exit({"decision": "allow"})
+
     if tool_name in SUBAGENT_READONLY_TOOLS:
+        for p_arg in iter_path_like_args(args):
+            if is_sensitive_path(p_arg):
+                deny_locked(
+                    f"SUBAGENT_GUARD_DENY: Locked {lock['role']} subagent is prohibited from reading sensitive path '{p_arg}'."
+                )
         emit_json_and_exit({"decision": "allow"})
 
     if tool_name != "run_command":
@@ -151,8 +231,8 @@ def handle_pre_tool_use(payload: dict) -> None:
         )
 
     cmd = str(args.get("CommandLine") or "").strip()
-    if any(ch in cmd for ch in FORBIDDEN_SHELL_CHARS) or "$(" in cmd:
-        deny_locked("SUBAGENT_GUARD_DENY: Shell chaining, redirection, or subshells are forbidden.")
+    if any(ch in cmd for ch in FORBIDDEN_SHELL_CHARS):
+        deny_locked("SUBAGENT_GUARD_DENY: Shell metacharacters, subshells, or zsh process substitutions are forbidden.")
 
     try:
         tokens = shlex.split(cmd)
@@ -169,22 +249,44 @@ def handle_pre_tool_use(payload: dict) -> None:
         )
 
     subcmd = tokens[1]
-    expected_wt = os.path.realpath(lock["wt"])
+    expected_wt = os.path.realpath(os.path.expanduser(lock["wt"]))
 
     if lock["role"] == "worker":
-        if subcmd != "run-worker" or len(tokens) != 5 or tokens[2] not in ("sol", "astra"):
-            deny_locked("SUBAGENT_GUARD_DENY: Worker must call 'codex-bridge.sh run-worker <sol|astra> <wt_dir> <prompt_file>'.")
-        target_wt = os.path.realpath(tokens[3])
+        if subcmd == "run-worker" and len(tokens) == 5 and tokens[2] in ("sol", "astra"):
+            target_wt = os.path.realpath(os.path.expanduser(tokens[3]))
+            prompt_arg = tokens[4]
+        elif subcmd == "resume-worker" and len(tokens) == 6 and tokens[2] in ("sol", "astra"):
+            target_wt = os.path.realpath(os.path.expanduser(tokens[4]))
+            prompt_arg = tokens[5]
+        else:
+            deny_locked(
+                "SUBAGENT_GUARD_DENY: Worker must call 'codex-bridge.sh run-worker <sol|astra> <wt_dir> <prompt_file>' "
+                "or 'codex-bridge.sh resume-worker <sol|astra> <session_id> <wt_dir> <prompt_file>'."
+            )
         if target_wt != expected_wt:
             deny_locked(f"SUBAGENT_GUARD_DENY: Worker bound to '{expected_wt}', cannot target '{target_wt}'.")
+        if is_sensitive_path(prompt_arg) or not is_within_dir(prompt_arg, expected_wt):
+            deny_locked(
+                f"SUBAGENT_GUARD_DENY: Worker prompt_file must reside inside bound worktree '{expected_wt}'."
+            )
         emit_json_and_exit({"decision": "allow"})
 
     if lock["role"] == "reviewer":
-        if subcmd != "run-reviewer" or len(tokens) != 4:
-            deny_locked("SUBAGENT_GUARD_DENY: Reviewer must call 'codex-bridge.sh run-reviewer <wt_dir> <prompt_file>'.")
-        target_wt = os.path.realpath(tokens[2])
+        if subcmd == "run-reviewer" and len(tokens) == 4:
+            target_wt = os.path.realpath(os.path.expanduser(tokens[2]))
+            prompt_arg = tokens[3]
+        elif subcmd == "resume-reviewer" and len(tokens) == 5:
+            target_wt = os.path.realpath(os.path.expanduser(tokens[3]))
+            prompt_arg = tokens[4]
+        else:
+            deny_locked(
+                "SUBAGENT_GUARD_DENY: Reviewer must call 'codex-bridge.sh run-reviewer <wt_dir> <prompt_file>' "
+                "or 'codex-bridge.sh resume-reviewer <session_id> <wt_dir> <prompt_file>'."
+            )
         if target_wt != expected_wt:
             deny_locked(f"SUBAGENT_GUARD_DENY: Reviewer bound to '{expected_wt}', cannot target '{target_wt}'.")
+        if is_sensitive_path(prompt_arg):
+            deny_locked("SUBAGENT_GUARD_DENY: Reviewer prompt_file cannot reference sensitive credential/log directories.")
         emit_json_and_exit({"decision": "allow"})
 
     deny_locked("SUBAGENT_GUARD_DENY: Unrecognized subagent lock role.")
@@ -212,6 +314,8 @@ def classify_post_tool(tool_name: str, args: dict, err_str: str) -> tuple[str, s
     if err_str:
         m_rc = re.search(r"exit (?:status |code )?(\d+)", err_str, re.I)
         rc = int(m_rc.group(1)) if m_rc else 1
+        if comp == "codex_bridge" and (rc == 75 or "CODEX_UPSTREAM_TIMEOUT" in err_str):
+            return comp, act, rc, True, "CODEX_UPSTREAM_TIMEOUT"
         atype = "GATE_NONZERO_EXIT" if comp != "other" else "TOOL_EXEC_ERROR"
         return comp, act, rc, True, atype
 
@@ -220,7 +324,7 @@ def classify_post_tool(tool_name: str, args: dict, err_str: str) -> tuple[str, s
         return "worktree", "recast_notes_written", 0, True, "RECAST_ROUND"
     if tool_name == "run_command" and "worktree.sh" in cmd and " recast " in f" {cmd} ":
         return "worktree", "recast_worktree", 0, True, "RECAST_ROUND"
-    if tool_name == "run_command" and "codex-bridge.sh" in cmd and "run-worker astra" in cmd:
+    if tool_name == "run_command" and "codex-bridge.sh" in cmd and ("run-worker astra" in cmd or "resume-worker astra" in cmd):
         return "codex_bridge", "astra_worker_run", 0, True, "ASTRA_ESCALATION"
 
     return comp, act, 0, False, "NONE"
@@ -263,7 +367,6 @@ def handle_stop(payload: dict) -> None:
         transcript_path=str(payload.get("transcriptPath") or ""),
         raw_diag=err_str or term_reason,
     )
-    # Any decision value other than "continue" permits normal stop per Stop contract
     emit_json_and_exit({"decision": "stop"})
 
 

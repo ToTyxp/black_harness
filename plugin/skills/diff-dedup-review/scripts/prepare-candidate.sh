@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# 针对已冻结的唯一候选 C_SHA 执行全量门禁（测试命令严格从 K 契约提取，在 Default-Deny-Write Seatbelt 沙箱中执行）
+# 针对已冻结的唯一候选 C_SHA 执行全量门禁（保留多行脚本块结构，在 Default-Deny-Write + 凭证禁读 Seatbelt 沙箱中执行）
 # 用法: prepare-candidate.sh <work_repo> <C_sha>
 
 set -eu
@@ -34,27 +34,25 @@ trap cleanup EXIT INT TERM
 
 git -C "$WORK_REPO" archive "$C_SHA" | tar -x -C "$CAND_RO_DIR"
 
-# 依次在 Default-Deny-Write Seatbelt 只读沙箱中执行 K 中各模块声明的所有去重 Full Candidate Gate 命令
-FULL_CMDS=$(python3 - "$MANIFEST" <<'PY'
-import json, sys
-m = json.load(open(sys.argv[1], encoding="utf-8"))
+# 直接在 Python 中按完整多行命令块逐条调用 run-readonly-check.sh（避免 shell IFS 按换行截断多行脚本！）
+python3 -B - "$MANIFEST" "$SCRIPT_DIR/run-readonly-check.sh" "$CAND_RO_DIR" <<'PY'
+import json, subprocess, sys
+
+manifest_path, ro_check_sh, cand_ro_dir = sys.argv[1:4]
+m = json.load(open(manifest_path, encoding="utf-8"))
 seen = []
 for mod in m["modules"]:
     cmd = mod["full_gate_cmd"]
-    if cmd not in seen:
+    if cmd and cmd not in seen:
         seen.append(cmd)
-for c in seen:
-    print(c)
+if not seen:
+    sys.stderr.write("CANDIDATE_TEST_REJECT: 清单中不存在可执行的 Full Candidate Gate 命令！\n")
+    sys.exit(71)
+for cmd in seen:
+    rc = subprocess.call([ro_check_sh, cand_ro_dir, cmd])
+    if rc != 0:
+        sys.exit(rc)
 PY
-)
-
-IFS='
-'
-for cmd in $FULL_CMDS; do
-  [ -n "$cmd" ] || continue
-  "$SCRIPT_DIR/run-readonly-check.sh" "$CAND_RO_DIR" "$cmd"
-done
-unset IFS
 
 python3 - "$MANIFEST" "$WORK_REPO/.git/gate-receipts/candidates/${C_SHA}.test.json" <<'PY'
 import datetime as dt, json, sys
