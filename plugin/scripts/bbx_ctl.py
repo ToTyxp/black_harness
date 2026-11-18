@@ -68,6 +68,22 @@ def is_workspace_paused(workspace: str) -> bool:
         return False
 
 
+def _count_paused_workspaces() -> int:
+    cfg_dir = triage_mailer.get_config_dir()
+    st_path = os.path.join(cfg_dir, "workspace_state.json")
+    if not os.path.isfile(st_path):
+        return 0
+    try:
+        with open(st_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        workspaces = data.get("workspaces") or {}
+        if not isinstance(workspaces, dict):
+            return 0
+        return sum(1 for v in workspaces.values() if isinstance(v, dict) and v.get("mode") == "paused")
+    except Exception:
+        return 0
+
+
 def set_workspace_mode(workspace: str, mode: str) -> Dict[str, Any]:
     if mode not in ("active", "paused"):
         raise ValueError("mode must be 'active' or 'paused'")
@@ -141,8 +157,9 @@ def check_timer_installed(label: str = "com.gemini-codex.triage-mailer") -> bool
 
 
 def collect_status(workspace: str) -> Dict[str, Any]:
-    ws_real = os.path.realpath(os.path.expanduser(workspace)) if workspace else os.getcwd()
-    paused = is_workspace_paused(ws_real)
+    has_ws = bool((workspace or "").strip())
+    ws_real = os.path.realpath(os.path.expanduser(workspace)) if has_ws else ""
+    paused = is_workspace_paused(ws_real) if has_ws else False
 
     cfg_dir = triage_mailer.get_config_dir()
     env_path = triage_mailer.ensure_triage_env_template(cfg_dir)
@@ -167,9 +184,11 @@ def collect_status(workspace: str) -> Dict[str, Any]:
         )
 
     return {
-        "workspace_name": os.path.basename(ws_real) or ws_real,
-        "repo_hash": telemetry_store.hash_repo(ws_real),
-        "workspace_mode": "paused" if paused else "active",
+        "has_workspace": has_ws,
+        "workspace_name": (os.path.basename(ws_real) or ws_real) if has_ws else "未绑定项目文件夹",
+        "repo_hash": telemetry_store.hash_repo(ws_real) if has_ws else "unscoped",
+        "workspace_mode": ("paused" if paused else "active") if has_ws else "unscoped",
+        "paused_workspaces_count": _count_paused_workspaces(),
         "release_sha": detect_release_sha(),
         "timer_installed": check_timer_installed(),
         "api_configured": api_ready,
@@ -177,7 +196,7 @@ def collect_status(workspace: str) -> Dict[str, Any]:
         "open_count": len(safe_tickets),
         "uncertain_count": len(inbox_raw.get("uncertain_notifications") or []),
         "open_tickets": safe_tickets[:20],
-        "atlas_modules": parse_workspace_atlas(ws_real),
+        "atlas_modules": parse_workspace_atlas(ws_real) if has_ws else [],
         "slash_commands": SLASH_COMMANDS,
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
     }
@@ -447,6 +466,8 @@ def main() -> None:
     for name in ("status", "pause", "resume", "scan"):
         p = sub.add_parser(name)
         p.add_argument("--workspace", default=os.getcwd())
+        if name in ("status", "scan"):
+            p.add_argument("--no-workspace", action="store_true")
 
     p_ui = sub.add_parser("render-ui")
     p_ui.add_argument("--workspace", default=os.getcwd())
@@ -454,7 +475,8 @@ def main() -> None:
     p_ui.add_argument("--pane-out", required=True)
 
     args = ap.parse_args()
-    ws = os.path.realpath(os.path.expanduser(args.workspace))
+    no_ws = bool(getattr(args, "no_workspace", False))
+    ws = "" if no_ws else os.path.realpath(os.path.expanduser(args.workspace))
 
     if args.cmd == "status":
         print(json.dumps(collect_status(ws), ensure_ascii=False, indent=2))

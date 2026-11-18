@@ -1,10 +1,11 @@
 {
   "name": "codex-blackbox",
   "displayName": "BBX · Gemini × Codex 契约黑盒总控",
-  "version": "1.1.0",
-  "description": "输入 /bbx-panel 呼出实时控制台与黑盒地图：三段式契约黑盒开发、耦合度路由、双盲评审与零外泄异常分诊邮件系统。",
+  "version": "1.2.0",
+  "logo": "assets/logo.svg",
+  "description": "自带右上角常驻 BBX Control 实时开关面板与 /bbx-* 指令族：三段式契约黑盒开发、耦合度路由、双盲评审与零外泄异常分诊邮件系统。",
   "suggestedPrompts": [
-    "/bbx-panel 打开当前项目黑盒总控台与右侧实时看板",
+    "/bbx-panel 打开当前项目黑盒总控台与右侧实时开关面板",
     "/bbx-spec 为当前需求先画黑盒职责地图并立项契约 K",
     "/bbx-doctor 查看异常日志收件箱并定位最近的协作流问题"
   ]

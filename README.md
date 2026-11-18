@@ -1,7 +1,7 @@
-# Gemini × Codex 契约黑盒全局插件与双角色日志审计母仓（V6.8 · 含 `/bbx-*` 交互总控台）
+# Gemini × Codex 契约黑盒全局插件与双角色日志审计母仓（V6.9 · 含常驻 `BBX Control` 真开关面板 & `/bbx-*` 总控台）
 
 本仓库是原生 Antigravity 全局插件 **`codex-blackbox`** 的源码与验证母仓，实现：
-1. **聊天框高区分度专属斜杠指令族（`/bbx-*`）+ 右侧常驻可视化黑盒看板**：在任意会话敲 `/bbx` 即可聚拢唤出 `/bbx-panel`、`/bbx-spec`、`/bbx-codex`、`/bbx-gate`、`/bbx-plan-max`、`/bbx-doctor`；支持在聊天框直接对单个项目执行 `pause / resume` 临时放行或恢复契约拦截，并实时渲染内嵌轻卡片与右侧黑盒职责/异常工单可视化面板；
+1. **右上角常驻原生 `UI Extension` 真开关面板（`BBX Control`）+ 聊天框 `/bbx-*` 专属斜杠指令族**：基于 Antigravity 内置 `sidecar_sdk` 提供 `POST` 令牌鉴权的实时右侧控制台，无需敲命令即可在界面上直接拨动当前项目 `开启 / 暂停` 开关、一键触发日志扫描并直发 `/bbx-*` 指令；同时保留聊天框 `/bbx-panel`、`/bbx-spec`、`/bbx-codex`、`/bbx-gate`、`/bbx-plan-max`、`/bbx-doctor`；
 2. **三段式隔离契约拓扑（`B0 绿色主线 -> K 契约变更分支 -> C 唯一冻结候选`）** + **只读发布快照（`~/.gemini-codex-runs/releases/<B0_sha>/`）**；
 3. **双角色跨会话异常分诊邮件系统**：后台 `launchd` 定时增量巡检（无异常 Diff 时 **0 API · 0 邮件**，有异常时仅外发枚举/数值白名单且原文与路径严留本机 `0600` 日志库）+ `/bbx-doctor` 会话内主刀排障销账。
 

@@ -1,0 +1,21 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "BBX Control",
+  "description": "Codex-Blackbox 常驻实时开关面板：一键拨动当前项目契约门禁启停、实时巡检异常日志收件箱、浏览黑盒职责活地图并直发 /bbx-* 指令。",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": true
+  },
+  "ui_config": {
+    "display_name": "BBX Control",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "BBX Control"
+      }
+    ]
+  }
+}

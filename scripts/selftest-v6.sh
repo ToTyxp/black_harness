@@ -889,8 +889,78 @@ for hp in (inline_html, pane_html):
 # 3. Resume workspace -> telemetry resumes!
 st_res = json.loads(subprocess.check_output(["python3", "-B", bbx_py, "resume", "--workspace", ws_test], text=True))
 assert st_res["workspace_mode"] == "active"
+
+# 4. Unscoped --no-workspace status check
+st_none = json.loads(subprocess.check_output(["python3", "-B", bbx_py, "status", "--no-workspace"], text=True))
+assert st_none["has_workspace"] is False and st_none["workspace_mode"] == "unscoped"
 PY
-pass "/bbx-panel 项目级 pause/resume 软开关、锁定子代理不可绕过性及 XSS/零密钥泄露双视图 HTML 渲染验证通过"
+
+SIDECAR_DIR="$PLUGIN_ROOT/sidecars/bbx_panel"
+[ -f "$SIDECAR_DIR/sidecar.json" ] && [ -f "$SIDECAR_DIR/main.mjs" ] && [ -f "$SIDECAR_DIR/core.mjs" ] && [ -f "$SIDECAR_DIR/index.html" ] && [ -f "$SIDECAR_DIR/app.js" ] || fail "缺失 BBX Control 原生 sidecar 文件 ($SIDECAR_DIR)"
+node --check "$SIDECAR_DIR/core.mjs"
+node --check "$SIDECAR_DIR/main.mjs"
+node --check "$SIDECAR_DIR/app.js"
+
+CODEX_BLACKBOX_SELFTEST=1 CODEX_BLACKBOX_PLUGIN_LINK="$PLUGIN_ROOT" \
+  node --input-type=module - "$SIDECAR_DIR" "$SANDBOX_BASE" <<'NODE'
+import assert from 'node:assert/strict';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const [sidecarDir, sbox] = process.argv.slice(2);
+const scJson = JSON.parse(readFileSync(join(sidecarDir, 'sidecar.json'), 'utf-8'));
+assert.equal(scJson.has_web_ui, true);
+assert.equal(scJson.ui_config?.views?.[0]?.entrypoint, 'SIDECAR_UI_ENTRYPOINT_AUX_PANE');
+
+const core = await import(pathToFileURL(join(sidecarDir, 'core.mjs')).href);
+const wsPath = join(sbox, 'xss-atlas-ws');
+const wsUri = pathToFileURL(wsPath).href;
+
+// Status via file:// workspaceUri
+const r1 = core.handleStatus({ workspaceUri: wsUri });
+assert.equal(r1.ok, true);
+assert.equal(r1.status.has_workspace, true);
+assert.equal(r1.status.workspace_mode, 'active');
+const dumped = JSON.stringify(r1);
+assert.equal(dumped.includes('RAW_SECRET_PASS_8848'), false);
+assert.equal(dumped.includes('mock_api_key'), false);
+assert.equal(dumped.includes(sbox), false, 'Full sandbox path must not leak in status payload!');
+
+// Toggle pause -> active via core.handleToggle
+const rPause = core.handleToggle({ workspaceUri: wsUri, mode: 'paused' });
+assert.equal(rPause.ok, true);
+assert.equal(rPause.status.workspace_mode, 'paused');
+
+const rActive = core.handleToggle({ workspaceUri: wsUri, mode: 'active' });
+assert.equal(rActive.ok, true);
+assert.equal(rActive.status.workspace_mode, 'active');
+
+// Reject invalid mode and unscoped toggle
+assert.equal(core.handleToggle({ workspaceUri: wsUri, mode: 'hacked' }).ok, false);
+assert.equal(core.handleToggle({ mode: 'paused' }).ok, false);
+
+// Fallback workspace resolution from mock conversation transcript
+const mockAppData = join(sbox, 'mock_appdata');
+const mockConv = '12345678-abcd-4321-abcd-1234567890ab';
+const tDir = join(mockAppData, 'brain', mockConv, '.system_generated', 'logs');
+mkdirSync(tDir, { recursive: true });
+writeFileSync(
+  join(tDir, 'transcript.jsonl'),
+  JSON.stringify({ step_index: 0, content: `Active Workspaces:\n- ${wsPath}\nCommand Working Directory: ${wsPath}` }) + '\n',
+);
+process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(mockAppData, 'sidecar_data', 'codex-blackbox', 'bbx_panel', 'data');
+const rFallback = core.handleStatus({ conversationId: mockConv });
+assert.equal(rFallback.ok, true);
+assert.equal(rFallback.status.has_workspace, true);
+assert.equal(rFallback.status.workspace_name, 'xss-atlas-ws');
+
+// Live scan sanitization check
+const rScan = core.handleScan({ workspaceUri: wsUri });
+assert.equal(rScan.ok, true);
+assert.equal(typeof rScan.scan_result.new_events, 'number');
+NODE
+pass "BBX Control 原生 UI Extension 侧车开关、/bbx-panel 软开关、子代理写锁不可绕过性及零密钥/零路径泄露验证通过"
 
 echo "=== [Cluster 7/7] 只读发布快照防篡改 & 真实全局日志库零污染核验 (P0-1, P1-7) ==="
 if [ -L "$PLUGIN_ROOT" ]; then

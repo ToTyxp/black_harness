@@ -18,7 +18,7 @@ flowchart LR
 
 | 模块 ID (`Module ID`) | 状态 | 一句话只管什么（Core Responsibility） | 明确不管什么（Non-Goals / 防越界） | 上游输入 -> 下游输出 |
 | :--- | :---: | :--- | :--- | :--- |
-| `bbx-control-panel` | `🟢 已封板` | 提供 `/bbx-panel` 项目级 `pause/resume` 软开关与内嵌轻卡片 + 右侧可视化黑盒/工单看板 | 不触碰宿主 `config.json`、不外泄 `triage.env` 密钥或原始报错文本 | `/bbx-panel 指令 -> workspace_state.json + 双视图 HTML` |
+| `bbx-control-panel` | `🟢 已封板` | 提供右上角常驻 `BBX Control` 原生侧车实时开关（`sidecar_sdk` POST 鉴权）、`/bbx-panel` 软开关与双视图看板 | 不触碰宿主 `config.json`、不外泄 `triage.env` 密钥或原始报错文本 | `BBX Control 侧车 / /bbx-panel -> workspace_state.json + 实时面板` |
 | `plugin-release-publisher` | `🟢 已封板` | 从已提交 `B0` 导出 `chmod a-w` 只读插件快照并原子切换全局软链 | 不允许发布未提交脏文件、不修改宿主 `config.json` | `母仓 refs/heads/main -> ~/.gemini/config/plugins/codex-blackbox` |
 | `contract-gate-engine` | `🟢 已封板` | 跨仓提供非 `/tmp` 隔离工作树、Seatbelt 禁网禁读执行、耦合度升档与唯一 `C_SHA` CAS 门禁 | 不向外部业务仓拷贝脚本、不代修黑盒业务源码 | `契约提交 K -> 裸发布库 CAS 推进` |
 | `lifecycle-telemetry-hook` | `🟢 已封板` | 受限子代理全写工具白名单硬拦截（日志故障仍 `exit 0 deny`）与本地可信 `event_id` 采集 | 不发起任何网络请求、工作区 `paused` 时停采但永不放松子代理锁 | `宿主工具/会话事件 -> 本地 0600 events/*.jsonl` |

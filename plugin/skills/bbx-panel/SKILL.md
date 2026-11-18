@@ -1,10 +1,10 @@
 ---
 name: bbx-panel
 description: >-
-  当用户在聊天框输入 /bbx-panel（可选附带 pause / resume / scan）或要求查看/切换当前项目契约黑盒状态、打开可视化控制台看板时激活此技能。在聊天窗内嵌实时状态轻卡片，并在右侧边栏生成可交互的黑盒地图与异常收件箱总控面板。
+  当用户在聊天框输入 /bbx-panel（可选附带 pause / resume / scan）或要求查看/切换当前项目契约黑盒状态、打开可视化控制台看板时激活此技能。支持直接唤起原生常驻侧车开关面板 BBX Control、聊天内嵌轻卡片与单项目实时启停。
 ---
 
-# Codex-Blackbox 总控台与右侧实时看板（`/bbx-panel`）
+# Codex-Blackbox 总控台与原生实时开关面板（`/bbx-panel`）
 
 ## 执行步骤
 
@@ -22,7 +22,7 @@ description: >-
      python3 -B ~/.gemini/config/plugins/codex-blackbox/scripts/bbx_ctl.py scan --workspace <workspace>
      ```
 
-2. **生成聊天内嵌轻卡片与右侧常驻面板 HTML，并注册为会话 Artifact**：
+2. **生成聊天内嵌轻卡片与右侧常驻快照 HTML，并注册为会话 Artifact**：
    - 调用渲染器在 `<Artifact Directory Path>/scratch/` 下生成两份实时自包含 HTML：
      ```bash
      python3 -B ~/.gemini/config/plugins/codex-blackbox/scripts/bbx_ctl.py render-ui \
@@ -34,7 +34,9 @@ description: >-
      - `<Artifact Directory Path>/bbx_inline_card.html`
      - `<Artifact Directory Path>/bbx_side_panel.html`
 
-3. **在聊天回复中同时输出内嵌卡片、右侧完整面板入口与全局硬开关链接**：
+3. **在聊天回复中同时输出原生常驻实时开关侧车入口、内嵌卡片与全局硬开关链接**：
+   - 附上原生 `UI Extension` 实时拨动开关面板胶囊（点击直接在右侧打开真·实时开关面板，亦可在对话右上角 `+` / 扩展菜单随时打开）：
+     `[BBX Control](sidecar://codex-blackbox/bbx_panel/)`
    - 正文内嵌聊天轻卡片：
      `<agent-embed src="file:///<Artifact Directory Path>/bbx_inline_card.html"></agent-embed>`
-   - 附上右侧完整看板链接 `[打开右侧完整黑盒与工单控制台](file:///<Artifact Directory Path>/bbx_side_panel.html)` 以及全局插件总开关 `[codex-blackbox](customization://codex-blackbox)`（严禁手动改写 `~/.gemini/config/config.json`）。
+   - 附上全局插件总开关 `[codex-blackbox](customization://codex-blackbox)`（严禁手动改写 `~/.gemini/config/config.json`）。
