@@ -1429,11 +1429,13 @@ class GatewayEngine:
                 lambda r, w: self.handle_data_client("desktop", r, w),
                 host=self.bind_host,
                 port=self.req_desktop_port,
+                reuse_address=True,
             )
             bridge_srv = await asyncio.start_server(
                 lambda r, w: self.handle_data_client("bridge", r, w),
                 host=self.bind_host,
                 port=self.req_bridge_port,
+                reuse_address=True,
             )
         except OSError as exc:
             ctrl_sock.close()
@@ -1714,18 +1716,30 @@ def install_launchd_agent(
         "StandardErrorPath": str(log_path),
     }
 
-    # Stop any existing non-launchd or older gateway cleanly before bootstrap/kickstart
+    domain = f"gui/{os.getuid()}"
+    subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{label}"], capture_output=True, timeout=10)
     try:
         control_rpc(gw_dir, {"cmd": "shutdown"}, timeout=1.5)
-        time.sleep(0.15)
     except GatewayError:
         pass
+
+    wait_free_deadline = time.monotonic() + 2.5
+    while time.monotonic() < wait_free_deadline:
+        busy = False
+        for p in (desktop_port, bridge_port):
+            if p > 0:
+                try:
+                    with socket.create_connection((LOOPBACK_IPV4, p), timeout=0.15):
+                        busy = True
+                except OSError:
+                    pass
+        if not busy:
+            break
+        time.sleep(0.08)
 
     with open(plist_path, "wb") as handle:
         plistlib.dump(plist_obj, handle)
 
-    domain = f"gui/{os.getuid()}"
-    subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{label}"], capture_output=True, timeout=10)
     boot = subprocess.run(["/bin/launchctl", "bootstrap", domain, str(plist_path)], capture_output=True, text=True, timeout=10)
     if boot.returncode != 0:
         raise GatewayError("launchd_bootstrap_failed", f"launchctl bootstrap failed: {boot.stderr.strip()}")
