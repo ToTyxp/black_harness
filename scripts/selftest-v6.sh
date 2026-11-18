@@ -150,10 +150,14 @@ RC_FORGE=$?
 RC_READ_ENV=$?
 "$RO_CHECK_SH" "$RO_DIR" "python3 -c 'import os; os.listdir(\"$CODEX_BLACKBOX_LOG_DIR\")'" 2>/dev/null
 RC_READ_LOG=$?
+REAL_HOST_HOME=$(python3 -c 'import os; print(os.path.realpath(os.path.expanduser("~")))')
+"$RO_CHECK_SH" "$RO_DIR" "python3 -c 'import os; os.listdir(\"$REAL_HOST_HOME\")'" 2>/dev/null
+RC_READ_HOME=$?
 set -e
 [ "$RC_FORGE" -ne 0 ] && [ ! -e "$FORGED_RECEIPT" ] || fail "Seatbelt 未能阻断写票据库"
 [ "$RC_READ_ENV" -ne 0 ] || fail "P0-3 违规：被测业务进程竟然能读取 triage.env 凭证！"
 [ "$RC_READ_LOG" -ne 0 ] || fail "P0-3 违规：被测业务进程竟然能读取审计日志目录！"
+[ "$RC_READ_HOME" -ne 0 ] || fail "P1-01 违规：被测业务进程竟然能遍历宿主 $HOME 目录！"
 
 # 1.4 建立双模块契约 K 并实测 worktree create / recast / commit-from-host 及全部对抗门禁
 git -C "$WORK_REPO" checkout --quiet -b contract/v6 "$B0_SHA"
@@ -263,6 +267,13 @@ set -e
 grep -q 'CODEX_UPSTREAM_TIMEOUT' "$SANDBOX_BASE/breaker.err" || fail "熔断输出缺少 CODEX_UPSTREAM_TIMEOUT 标记"
 [ -f "$WORK_REPO/.git/gate-receipts/escalations/${K_SHA}__mod-a.json" ] || fail "commit-from-host 后升档 Astra 未按原始 K_SHA 写入升档账本！"
 rm -f "$WORK_REPO/.git/gate-receipts/escalations/${K_SHA}__mod-a.json"
+
+# 反测：误传其他模块 tasks.md 给 wt-mod-a 做 recast 必须被登记绑定校验拒绝 (Astra P1-08)
+set +e
+"$WORKTREE_SH" recast "$WORK_REPO" "$WT_CREATED" "$K_SHA" "openspec/changes/mod-b/tasks.md" >/dev/null 2>&1
+RC_WRONG_MOD_WT=$?
+set -e
+[ "$RC_WRONG_MOD_WT" -ne 0 ] || fail "worktree recast 未拦截跨模块 tasks.md 错配！"
 
 printf '卧槽老子怎么这么傻逼，这里写成这个B样子：bad\n卧槽这里写得太棒了，狗屎其他 slop 拖慢了这么绝妙的设计：good\n' > "$WT_CREATED/openspec/changes/mod-a/recast-notes.md"
 "$WORKTREE_SH" recast "$WORK_REPO" "$WT_CREATED" "$K_SHA" "openspec/changes/mod-a/tasks.md" >/dev/null
@@ -431,18 +442,21 @@ for bad_cmd in (
     f"{bridge_sh} resume-worker sol --last {bound_wt} {valid_prompt}",
     f"{bridge_sh} resume-worker sol --dangerously-bypass-approvals-and-sandbox {bound_wt} {valid_prompt}",
     f"{bridge_sh} run-worker sol {bound_wt} /tmp/outside_prompt.md",
+    f"{bridge_sh} run-worker sol {bound_wt} ./relative_prompt.md",
 ):
     res = call_hook("run_command", {"CommandLine": bad_cmd})
     assert res.get("decision") == "deny", f"Expected deny for cmd '{bad_cmd}', got {res}"
 
-# 3. Sensitive directory read AND out-of-worktree read via read_file MUST be denied
+# 3. Sensitive directory read, relative path, AND out-of-worktree read via read_file MUST be denied
 cfg_secret = os.path.join(os.environ["CODEX_BLACKBOX_CONFIG_DIR"], "triage.env")
 assert call_hook("read_file", {"Path": cfg_secret})["decision"] == "deny"
 assert call_hook("read_file", {"Path": "/tmp/outside_wt_secret.txt"})["decision"] == "deny"
+assert call_hook("read_file", {"Path": "pkg/mod_a.py"})["decision"] == "deny"
 assert call_hook("list_dir", {})["decision"] == "deny"
 
-# 4. In-worktree read_file, subagent send_message reply, literal '~/...' path, and canonical UUID resume MUST be allowed
+# 4. In-worktree read_file, read-only PLUGIN_ROOT SKILL.md, subagent send_message reply, literal '~/...' path, and canonical UUID resume MUST be allowed
 assert call_hook("read_file", {"Path": os.path.join(bound_wt, "pkg/mod_a.py")})["decision"] == "allow"
+assert call_hook("read_file", {"Path": os.path.join(os.path.dirname(os.path.dirname(hook_py)), "skills/codex-dispatch/SKILL.md")})["decision"] == "allow"
 assert call_hook("send_message", {"Recipient": "parent-conv", "Message": "done"})["decision"] == "allow"
 assert call_hook("run_command", {"CommandLine": f"{bridge_sh} run-worker sol {bound_wt} {valid_prompt}"})["decision"] == "allow"
 home_dir = os.path.expanduser("~")
@@ -765,6 +779,17 @@ RETRY_SENT_OUT=$(python3 -B "$TRIAGE_PY" --run-once)
 printf '%s' "$RETRY_SENT_OUT" | grep -q '"email_state": "SENT"' || fail "FAILED_RETRYABLE 在下一轮恢复后未能自动补发成功: $RETRY_SENT_OUT"
 RETRY_SILENT_OUT=$(python3 -B "$TRIAGE_PY" --run-once)
 printf '%s' "$RETRY_SILENT_OUT" | grep -q '"email_state": "NONE_SILENT"' || fail "补发成功后再次空跑应恢复 NONE_SILENT: $RETRY_SILENT_OUT"
+
+# 5.2c 非法 SMTP_MODE 在写 PENDING 之前拦截，修正配置后下一轮零新事件仍能自动发出首次报警 (Astra P1-03/P1-09)
+printf '{"hookEventName":"PostToolUse","workspacePaths":["/tmp/badmode"],"toolCall":{"name":"run_command","args":{"CommandLine":"verify-module.sh"}},"error":"exit status 78"}\n' \
+  | python3 -B "$HOOK_PY" >/dev/null
+set +e
+SMTP_MODE=tlss_typo python3 -B "$TRIAGE_PY" --run-once >/dev/null 2>&1
+RC_BAD_MODE=$?
+set -e
+[ "$RC_BAD_MODE" -ne 0 ] || fail "非法 SMTP_MODE 必须抛错拒绝明文回退！"
+RECOVER_BAD_MODE_OUT=$(python3 -B "$TRIAGE_PY" --run-once)
+printf '%s' "$RECOVER_BAD_MODE_OUT" | grep -q '"email_state": "SENT"' || fail "修正非法 SMTP_MODE 后下一轮未能补发首次报警: $RECOVER_BAD_MODE_OUT"
 
 # 5.3 注册真实临时 macOS launchd 作业并验证系统自动唤醒执行 (P1-8)
 printf '{"hookEventName":"Stop","workspacePaths":["/tmp/launchd_probe"],"terminationReason":"ERROR","error":"wake_by_launchd"}\n' \

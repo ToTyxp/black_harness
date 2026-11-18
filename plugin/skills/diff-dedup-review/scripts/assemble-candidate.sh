@@ -138,7 +138,8 @@ for sp in specs:
         sys.exit(77)
     rdata = json.load(open(rp, encoding="utf-8"))
     if (
-        rdata.get("verdict") != "PASS"
+        rdata.get("schema_version") != 2
+        or rdata.get("verdict") != "PASS"
         or rdata.get("module_id") != mod_id
         or rdata.get("tasks_rel_path") != tasks_rel
         or rdata.get("b0_sha") != b0_sha

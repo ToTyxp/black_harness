@@ -81,6 +81,7 @@ def main():
             sys.exit(68)
         path = os.path.join(out_dir, f"{args.candidate_sha}.dual-judge.json")
         payload = {
+            "schema_version": 2,
             "candidate_sha": args.candidate_sha,
             "b0_sha": args.b0_sha,
             "verdict": "PASS",
@@ -99,6 +100,7 @@ def main():
         ensure_hex40(args.b0_sha, "b0-sha")
         path = os.path.join(out_dir, f"{args.candidate_sha}.human.json")
         payload = {
+            "schema_version": 2,
             "candidate_sha": args.candidate_sha,
             "b0_sha": args.b0_sha,
             "approved": args.approved == "true",

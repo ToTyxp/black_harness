@@ -73,9 +73,14 @@ COORDINATOR_AUTO_ALLOW_TOOLS = (
         "swarm",
     }
 )
+PLUGIN_ROOT_REAL = os.path.realpath(os.path.join(SCRIPT_DIR, ".."))
 TRUSTED_CODEX_BRIDGE = os.path.realpath(
-    os.path.join(SCRIPT_DIR, "..", "skills", "codex-dispatch", "scripts", "codex-bridge.sh")
+    os.path.join(PLUGIN_ROOT_REAL, "skills", "codex-dispatch", "scripts", "codex-bridge.sh")
 )
+
+
+def is_explicit_abs_or_home(raw_path: str) -> bool:
+    return isinstance(raw_path, str) and (raw_path.startswith("/") or raw_path.startswith("~/"))
 
 
 def safe_emit(**kwargs) -> None:
@@ -226,10 +231,15 @@ def handle_pre_tool_use(payload: dict) -> None:
         path_args = iter_path_like_args(args)
         if not path_args:
             deny_locked(
-                f"SUBAGENT_GUARD_DENY: Locked {lock['role']} subagent must specify an explicit path inside '{expected_wt}'."
+                f"SUBAGENT_GUARD_DENY: Locked {lock['role']} subagent must specify an explicit absolute path inside '{expected_wt}'."
             )
+        allowed_read_roots = (expected_wt, PLUGIN_ROOT_REAL)
         for p_arg in path_args:
-            if is_sensitive_path(p_arg) or not is_within_dir(p_arg, expected_wt):
+            if not is_explicit_abs_or_home(p_arg):
+                deny_locked(
+                    f"SUBAGENT_GUARD_DENY: Relative path '{p_arg}' is forbidden in locked subagent; use absolute '/' or '~/...' path."
+                )
+            if is_sensitive_path(p_arg) or not any(is_within_dir(p_arg, r) for r in allowed_read_roots):
                 deny_locked(
                     f"SUBAGENT_GUARD_DENY: Locked {lock['role']} subagent is bound to '{expected_wt}', cannot read '{p_arg}'."
                 )
@@ -240,6 +250,12 @@ def handle_pre_tool_use(payload: dict) -> None:
             f"SUBAGENT_GUARD_DENY: Locked {lock['role']} subagent (task={lock['task']}) "
             f"is prohibited from invoking '{tool_name}'."
         )
+
+    cwd_override = args.get("Cwd")
+    if cwd_override is not None:
+        cwd_str = str(cwd_override).strip()
+        if cwd_str and (not is_explicit_abs_or_home(cwd_str) or not is_within_dir(cwd_str, expected_wt)):
+            deny_locked(f"SUBAGENT_GUARD_DENY: run_command Cwd must reside inside bound worktree '{expected_wt}'.")
 
     cmd = str(args.get("CommandLine") or "").strip()
     if any(ch in cmd for ch in FORBIDDEN_SHELL_CHARS):
@@ -254,8 +270,8 @@ def handle_pre_tool_use(payload: dict) -> None:
         if "~" in tok and not (tok.startswith("~/") and "~" not in tok[2:]):
             deny_locked(f"SUBAGENT_GUARD_DENY: Disallowed tilde expansion in token '{tok}' (only '~/...' prefix is permitted).")
 
-    if len(tokens) < 4:
-        deny_locked("SUBAGENT_GUARD_DENY: Locked subagent may only invoke trusted codex-bridge.sh.")
+    if len(tokens) < 4 or not is_explicit_abs_or_home(tokens[0]):
+        deny_locked("SUBAGENT_GUARD_DENY: Locked subagent must invoke trusted codex-bridge.sh via absolute or '~/...' path.")
     resolved_exe = os.path.realpath(os.path.expanduser(tokens[0]))
     if resolved_exe != TRUSTED_CODEX_BRIDGE:
         deny_locked(
@@ -267,18 +283,19 @@ def handle_pre_tool_use(payload: dict) -> None:
 
     if lock["role"] == "worker":
         if subcmd == "run-worker" and len(tokens) == 5 and tokens[2] in ("sol", "astra"):
-            target_wt = os.path.realpath(os.path.expanduser(tokens[3]))
-            prompt_arg = tokens[4]
+            raw_wt, prompt_arg = tokens[3], tokens[4]
         elif subcmd == "resume-worker" and len(tokens) == 6 and tokens[2] in ("sol", "astra"):
             if not UUID_SESSION_RE.match(tokens[3]):
                 deny_locked("SUBAGENT_GUARD_DENY: Invalid session_id format for resume-worker (must be canonical UUID).")
-            target_wt = os.path.realpath(os.path.expanduser(tokens[4]))
-            prompt_arg = tokens[5]
+            raw_wt, prompt_arg = tokens[4], tokens[5]
         else:
             deny_locked(
                 "SUBAGENT_GUARD_DENY: Worker must call 'codex-bridge.sh run-worker <sol|astra> <wt_dir> <prompt_file>' "
                 "or 'codex-bridge.sh resume-worker <sol|astra> <session_id> <wt_dir> <prompt_file>'."
             )
+        if not is_explicit_abs_or_home(raw_wt) or not is_explicit_abs_or_home(prompt_arg):
+            deny_locked("SUBAGENT_GUARD_DENY: Worker wt_dir and prompt_file must be explicit '/' or '~/...' paths.")
+        target_wt = os.path.realpath(os.path.expanduser(raw_wt))
         if target_wt != expected_wt:
             deny_locked(f"SUBAGENT_GUARD_DENY: Worker bound to '{expected_wt}', cannot target '{target_wt}'.")
         if is_sensitive_path(prompt_arg) or not is_within_dir(prompt_arg, expected_wt):
@@ -289,18 +306,19 @@ def handle_pre_tool_use(payload: dict) -> None:
 
     if lock["role"] == "reviewer":
         if subcmd == "run-reviewer" and len(tokens) == 4:
-            target_wt = os.path.realpath(os.path.expanduser(tokens[2]))
-            prompt_arg = tokens[3]
+            raw_wt, prompt_arg = tokens[2], tokens[3]
         elif subcmd == "resume-reviewer" and len(tokens) == 5:
             if not UUID_SESSION_RE.match(tokens[2]):
                 deny_locked("SUBAGENT_GUARD_DENY: Invalid session_id format for resume-reviewer (must be canonical UUID).")
-            target_wt = os.path.realpath(os.path.expanduser(tokens[3]))
-            prompt_arg = tokens[4]
+            raw_wt, prompt_arg = tokens[3], tokens[4]
         else:
             deny_locked(
                 "SUBAGENT_GUARD_DENY: Reviewer must call 'codex-bridge.sh run-reviewer <wt_dir> <prompt_file>' "
                 "or 'codex-bridge.sh resume-reviewer <session_id> <wt_dir> <prompt_file>'."
             )
+        if not is_explicit_abs_or_home(raw_wt) or not is_explicit_abs_or_home(prompt_arg):
+            deny_locked("SUBAGENT_GUARD_DENY: Reviewer wt_dir and prompt_file must be explicit '/' or '~/...' paths.")
+        target_wt = os.path.realpath(os.path.expanduser(raw_wt))
         if target_wt != expected_wt:
             deny_locked(f"SUBAGENT_GUARD_DENY: Reviewer bound to '{expected_wt}', cannot target '{target_wt}'.")
         art_dir = str(payload.get("artifactDirectoryPath") or "").strip()

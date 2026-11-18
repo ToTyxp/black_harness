@@ -22,10 +22,11 @@ assert_registered_worktree() {
   REPO_REAL="$1"
   WT_REAL="$2"
   K_SHA="$3"
-  python3 - "$REPO_REAL" "$WT_REAL" "$K_SHA" <<'PY'
-import hashlib, json, os, subprocess, sys
+  TASKS_REL="$4"
+  python3 - "$REPO_REAL" "$WT_REAL" "$K_SHA" "$TASKS_REL" <<'PY'
+import hashlib, json, os, re, subprocess, sys
 
-repo_real, wt_real, k_sha = sys.argv[1:4]
+repo_real, wt_real, k_sha, tasks_rel = sys.argv[1:5]
 runs_root = os.path.realpath(os.path.expanduser("~/.gemini-codex-runs"))
 if wt_real == repo_real or not wt_real.startswith(runs_root + os.sep):
     sys.stderr.write(f"WT_VERIFY_REJECT: 目录 [{wt_real}] 不是受管隔离工作树（严禁对宿主仓库直接执行 recast/commit）！\n")
@@ -47,6 +48,19 @@ if not os.path.isfile(meta_file):
 meta = json.load(open(meta_file, encoding="utf-8"))
 if meta.get("wt_real") != wt_real or meta.get("k_sha") != k_sha:
     sys.stderr.write(f"WT_VERIFY_REJECT: 工作树登记基线 ({meta.get('k_sha')}) 与传入 K_SHA ({k_sha}) 不匹配！\n")
+    sys.exit(69)
+
+try:
+    raw_tasks = subprocess.check_output(["git", "-C", repo_real, "show", f"{k_sha}:{tasks_rel}"], text=True)
+except subprocess.CalledProcessError:
+    sys.stderr.write(f"WT_VERIFY_REJECT: 无法从 {k_sha}:{tasks_rel} 读取任务包！\n")
+    sys.exit(69)
+m_mod = re.search(r"^-\s+\*\*Module ID\*\*:\s*\x60?([^\x60\n]+?)\x60?\s*(?:<!--.*-->)?$", raw_tasks, re.M)
+decl_mod = m_mod.group(1).strip() if m_mod else ""
+if not decl_mod or meta.get("module_id") != decl_mod:
+    sys.stderr.write(
+        f"WT_VERIFY_REJECT: 工作树绑定模块 ('{meta.get('module_id')}') 与任务包 Module ID ('{decl_mod}') 不匹配（严禁跨兄弟工作树误操作）！\n"
+    )
     sys.exit(69)
 PY
 }
@@ -125,7 +139,7 @@ PY
     }
     REPO_REAL=$(realpath_py "$REPO_DIR")
     WT_REAL=$(realpath_py "$WT_DIR")
-    assert_registered_worktree "$REPO_REAL" "$WT_REAL" "$K_SHA"
+    assert_registered_worktree "$REPO_REAL" "$WT_REAL" "$K_SHA" "$TASKS_REL"
     ALLOWED_FILES=$(extract_allowed_files "$REPO_REAL" "$K_SHA" "$TASKS_REL")
     if [ -z "$ALLOWED_FILES" ]; then
       echo "Error: 无法从 ${K_SHA}:${TASKS_REL} 解析非空的 Allowed Files 白名单" >&2
@@ -156,7 +170,7 @@ PY
     }
     REPO_REAL=$(realpath_py "$REPO_DIR")
     WT_REAL=$(realpath_py "$WT_DIR")
-    assert_registered_worktree "$REPO_REAL" "$WT_REAL" "$K_SHA"
+    assert_registered_worktree "$REPO_REAL" "$WT_REAL" "$K_SHA" "$TASKS_REL"
 
     ALLOWED_FILES=$(extract_allowed_files "$REPO_REAL" "$K_SHA" "$TASKS_REL")
     if [ -z "$ALLOWED_FILES" ]; then

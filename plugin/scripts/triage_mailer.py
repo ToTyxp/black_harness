@@ -313,25 +313,35 @@ class _PostDataDropTrackerSMTPSSL(_DataSentTrackingMixin, smtplib.SMTP_SSL):
     pass
 
 
-def send_alert_email_strict_metadata(tickets: list[dict], cfg: dict[str, str]) -> str:
-    """Returns 'SENT', 'DELIVERY_UNCERTAIN', or 'FAILED_RETRYABLE'. Zero raw text or local paths included."""
+def validate_smtp_config(cfg: dict[str, str]) -> bool:
+    """Validates SMTP configuration BEFORE writing PENDING notifications so bad config never orphans PENDING state."""
     host = (cfg.get("SMTP_HOST") or "").strip()
     to_addr = (cfg.get("ALERT_TO_EMAIL") or "").strip()
     if not host or not to_addr:
+        return False
+    int(cfg.get("SMTP_PORT") or "465")
+    mode = (cfg.get("SMTP_MODE") or "ssl").strip().lower()
+    if mode not in ("ssl", "starttls", "plain"):
+        raise RuntimeError(f"Unsupported SMTP_MODE {mode!r}: must be 'ssl', 'starttls', or 'plain'.")
+    allow_mock = os.environ.get("CODEX_BLACKBOX_ALLOW_LOCAL_MOCK") == "1"
+    is_local = host in ("127.0.0.1", "localhost")
+    if mode == "plain" and not (allow_mock and is_local):
+        raise RuntimeError("Plaintext SMTP is prohibited outside localhost selftest.")
+    return True
+
+
+def send_alert_email_strict_metadata(tickets: list[dict], cfg: dict[str, str]) -> str:
+    """Returns 'SENT', 'DELIVERY_UNCERTAIN', or 'FAILED_RETRYABLE'. Zero raw text or local paths included."""
+    if not validate_smtp_config(cfg):
         return "SKIPPED_UNCONFIGURED"
+    host = (cfg.get("SMTP_HOST") or "").strip()
+    to_addr = (cfg.get("ALERT_TO_EMAIL") or "").strip()
 
     port = int(cfg.get("SMTP_PORT") or "465")
     mode = (cfg.get("SMTP_MODE") or "ssl").strip().lower()
     user = (cfg.get("SMTP_USER") or "").strip()
     pw = (cfg.get("SMTP_PASS") or "").strip()
     from_addr = (cfg.get("ALERT_FROM_EMAIL") or user or "noreply@localhost").strip()
-
-    allow_mock = os.environ.get("CODEX_BLACKBOX_ALLOW_LOCAL_MOCK") == "1"
-    is_local = host in ("127.0.0.1", "localhost")
-    if mode not in ("ssl", "starttls", "plain"):
-        raise RuntimeError(f"Unsupported SMTP_MODE {mode!r}: must be 'ssl', 'starttls', or 'plain'.")
-    if mode == "plain" and not (allow_mock and is_local):
-        raise RuntimeError("Plaintext SMTP is prohibited outside localhost selftest.")
 
     lines = [
         f"Codex-Blackbox Triage Alert: {len(tickets)} new anomaly ticket(s) pending inspection.",
@@ -499,24 +509,29 @@ def run_once() -> dict:
             write_json_atomic(cursor_path, {"files": next_files_cursor, "updated_at": dt.datetime.now(dt.timezone.utc).isoformat()})
 
         email_state = "NONE_NO_NEW_TICKET"
-        # Retry any previously FAILED_RETRYABLE notifications whose tickets are still OPEN
-        for item in retry_queue:
-            rnid = item["notification_id"]
-            rtids = item["ticket_ids"]
-            append_jsonl_fsync(notif_path, [{"notification_id": rnid, "state": "PENDING", "ticket_ids": rtids, "ts": dt.datetime.now(dt.timezone.utc).isoformat()}])
-            email_state = send_alert_email_strict_metadata(item["tickets"], cfg)
-            append_jsonl_fsync(notif_path, [{"notification_id": rnid, "state": email_state, "ticket_ids": rtids, "ts": dt.datetime.now(dt.timezone.utc).isoformat()}])
-
-        if new_tickets:
-            tids = sorted(t["ticket_id"] for t in new_tickets)
-            nid = "ntf_" + hashlib.sha256(",".join(tids).encode("utf-8")).hexdigest()[:12]
-            if nid not in non_retryable_nids:
-                now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
-                append_jsonl_fsync(notif_path, [{"notification_id": nid, "state": "PENDING", "ticket_ids": tids, "ts": now_iso}])
-                email_state = send_alert_email_strict_metadata(new_tickets, cfg)
-                append_jsonl_fsync(notif_path, [{"notification_id": nid, "state": email_state, "ticket_ids": tids, "ts": dt.datetime.now(dt.timezone.utc).isoformat()}])
+        if retry_queue or new_tickets:
+            # Pre-validate SMTP config BEFORE writing any PENDING record (Astra P1-03/P1-09)
+            smtp_configured = validate_smtp_config(cfg)
+            if not smtp_configured:
+                email_state = "SKIPPED_UNCONFIGURED"
             else:
-                email_state = "SKIPPED_ALREADY_FINALIZED"
+                for item in retry_queue:
+                    rnid = item["notification_id"]
+                    rtids = item["ticket_ids"]
+                    append_jsonl_fsync(notif_path, [{"notification_id": rnid, "state": "PENDING", "ticket_ids": rtids, "ts": dt.datetime.now(dt.timezone.utc).isoformat()}])
+                    email_state = send_alert_email_strict_metadata(item["tickets"], cfg)
+                    append_jsonl_fsync(notif_path, [{"notification_id": rnid, "state": email_state, "ticket_ids": rtids, "ts": dt.datetime.now(dt.timezone.utc).isoformat()}])
+
+                if new_tickets:
+                    tids = sorted(t["ticket_id"] for t in new_tickets)
+                    nid = "ntf_" + hashlib.sha256(",".join(tids).encode("utf-8")).hexdigest()[:12]
+                    if nid not in non_retryable_nids:
+                        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+                        append_jsonl_fsync(notif_path, [{"notification_id": nid, "state": "PENDING", "ticket_ids": tids, "ts": now_iso}])
+                        email_state = send_alert_email_strict_metadata(new_tickets, cfg)
+                        append_jsonl_fsync(notif_path, [{"notification_id": nid, "state": email_state, "ticket_ids": tids, "ts": dt.datetime.now(dt.timezone.utc).isoformat()}])
+                    else:
+                        email_state = "SKIPPED_ALREADY_FINALIZED"
 
         return {
             "new_events": len(batch_events),

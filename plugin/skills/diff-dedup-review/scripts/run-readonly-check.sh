@@ -1,9 +1,10 @@
 #!/usr/bin/env sh
-# Default-Deny-Write + 禁外联 + 宿主敏感凭证禁读 + 净室环境变量 内核隔离执行器：
+# Default-Deny-Write + 禁外联 + 全宿主目录默认禁读 ($HOME 白名单化) + 净室环境变量 内核隔离执行器：
 # 1. 全局默认禁写一切路径，仅开放独立临时目录 $SCRATCH_REAL 与标准设备节点；
-# 2. 禁止一切网络访问 (deny network*)，杜绝被测代码外传数据；
-# 3. 禁止读取宿主敏感凭证与配置目录 (~/.config/codex-blackbox, ~/.gemini-codex-runs/logs, ~/.ssh, ~/.aws, ~/.gnupg, ~/.codex, ~/.netrc)；
-# 4. 使用 env -i 剥离宿主导出的密钥环境变量，仅传入最小运行环境。
+# 2. 禁止一切网络访问 (deny network*)；
+# 3. 默认禁读整个宿主主目录 $REAL_HOME（彻底封堵 ~/.git-credentials、~/.config/gh/hosts.yml、~/.ssh、~/.aws、~/.npmrc 等一切用户私有文件），
+#    仅对被测快照 $CAND_REAL、临时目录 $SCRATCH_REAL 及只读语言工具链目录放行读取；
+# 4. 使用 env -i 剥离宿主导出的密钥环境变量。
 # 用法: run-readonly-check.sh <cand_src_dir> <command_string>
 
 set -eu
@@ -47,41 +48,62 @@ PY
 
 BEFORE_HASH=$(manifest_hash)
 
-SB_DENY_READ=$(python3 - <<'PY'
-import os
-paths = [
+SB_RULES=$(python3 - "$CAND_REAL" "$SCRATCH_REAL" <<'PY'
+import os, sys
+
+cand_real, scratch_real = sys.argv[1], sys.argv[2]
+real_home = os.path.realpath(os.path.expanduser("~"))
+abs_home = os.path.abspath(os.path.expanduser("~"))
+
+home_roots = []
+for h in (abs_home, real_home):
+    if h and h not in home_roots:
+        home_roots.append(h)
+
+deny_home = " ".join(f'(subpath "{h}")' for h in home_roots)
+allow_meta = " ".join(f'(literal "{h}")' for h in home_roots)
+
+allow_subpaths = [cand_real, scratch_real]
+for tc in ("~/.local", "~/.cargo", "~/.rustup", "~/.volta", "~/.bun", "~/.nvm", "~/.pyenv"):
+    p = os.path.expanduser(tc)
+    for resolved in (os.path.abspath(p), os.path.realpath(p)):
+        if resolved and resolved not in allow_subpaths:
+            allow_subpaths.append(resolved)
+allow_read = " ".join(f'(subpath "{p}")' for p in allow_subpaths)
+
+# Re-deny sensitive plugin config/log overrides even if redirected outside $HOME
+strict_deny = []
+for p in (
     os.path.expanduser("~/.config/codex-blackbox"),
     os.path.expanduser("~/.gemini-codex-runs/logs"),
-    os.path.expanduser("~/.ssh"),
-    os.path.expanduser("~/.aws"),
-    os.path.expanduser("~/.gnupg"),
-    os.path.expanduser("~/.codex"),
-    os.path.expanduser("~/.kube"),
-]
-for env_k in ("CODEX_BLACKBOX_CONFIG_DIR", "CODEX_BLACKBOX_LOG_DIR"):
-    v = os.environ.get(env_k, "").strip()
-    if v:
-        paths.append(os.path.expanduser(v))
-seen = []
-for p in paths:
-    for cand in (os.path.abspath(p), os.path.realpath(p)):
-        if cand and cand not in seen:
-            seen.append(cand)
-parts = [f'(subpath "{p}")' for p in seen]
-netrc_p = os.path.abspath(os.path.expanduser("~/.netrc"))
-parts.append(f'(literal "{netrc_p}")')
-print(f"(deny file-read* {' '.join(parts)})")
+    os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip(),
+    os.environ.get("CODEX_BLACKBOX_LOG_DIR", "").strip(),
+):
+    if p:
+        ep = os.path.expanduser(p)
+        for resolved in (os.path.abspath(ep), os.path.realpath(ep)):
+            if resolved and resolved not in strict_deny:
+                strict_deny.append(resolved)
+re_deny = f"(deny file-read* {' '.join(f'(subpath \"{p}\")' for p in strict_deny)})" if strict_deny else ""
+
+print(
+    f"(deny file-read* {deny_home})"
+    f"(allow file-read-metadata {allow_meta})"
+    f"(allow file-read* {allow_read})"
+    f"{re_deny}"
+)
 PY
 )
 
-SB_PROFILE="(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (subpath \"$SCRATCH_REAL\") (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\"))$SB_DENY_READ"
+SB_PROFILE="(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (subpath \"$SCRATCH_REAL\") (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\"))$SB_RULES"
 
 if ! /usr/bin/sandbox-exec -p "$SB_PROFILE" /usr/bin/true >/dev/null 2>&1; then
   echo "SANDBOX_UNAVAILABLE: 无法建立 Default-Deny-Write Seatbelt 内核隔离，停止执行并拒绝签票！" >&2
   exit 76
 fi
 
-CLEAN_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+REAL_HOME_DIR=$(python3 -c 'import os; print(os.path.realpath(os.path.expanduser("~")))')
+CLEAN_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$REAL_HOME_DIR/.local/bin:$REAL_HOME_DIR/.cargo/bin:$REAL_HOME_DIR/.volta/bin:$REAL_HOME_DIR/.bun/bin"
 
 set +e
 (
