@@ -443,7 +443,6 @@ for bad_cmd in (
     f"{bridge_sh} resume-worker sol --dangerously-bypass-approvals-and-sandbox {bound_wt} {valid_prompt}",
     f"{bridge_sh} run-worker sol {bound_wt} /tmp/outside_prompt.md",
     f"{bridge_sh} run-worker sol {bound_wt} ./relative_prompt.md",
-    f'"{tilde_bridge if "tilde_bridge" in locals() else bridge_sh}" run-worker sol {bound_wt} {valid_prompt}',
     f'"~/.gemini/config/plugins/codex-blackbox/skills/codex-dispatch/scripts/codex-bridge.sh" run-worker sol {bound_wt} {valid_prompt}',
 ):
     res = call_hook("run_command", {"CommandLine": bad_cmd})
@@ -467,6 +466,7 @@ if bridge_sh.startswith(home_dir + os.sep):
     tilde_wt = "~/.gemini-codex-runs/fake-proj/r1/wt-mod-a"
     tilde_prompt = "~/.gemini-codex-runs/fake-proj/r1/wt-mod-a/.task-tmp/prompt.md"
     assert call_hook("run_command", {"CommandLine": f"{tilde_bridge} run-worker sol {tilde_wt} {tilde_prompt}"})["decision"] == "allow"
+assert call_hook("run_command", {"CommandLine": f'"{bridge_sh}" run-worker sol {bound_wt} "{os.path.join(bound_wt, ".task-tmp/prompt with space.md")}"'})["decision"] == "allow"
 assert call_hook("run_command", {"CommandLine": f"{bridge_sh} resume-worker sol 11111111-2222-3333-4444-555555555555 {bound_wt} {valid_prompt}"})["decision"] == "allow"
 PY
 chmod 700 "$UNWRITABLE_LOG"
