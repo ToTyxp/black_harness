@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import re
+import subprocess
 import sys
 
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
@@ -33,7 +34,9 @@ def main():
     p_mod.add_argument("--module-id", required=True)
 
     args = parser.parse_args()
-    git_dir = os.path.join(os.path.realpath(args.repo), ".git")
+    repo_real = os.path.realpath(args.repo)
+    common_raw = subprocess.check_output(["git", "-C", repo_real, "rev-parse", "--git-common-dir"], text=True).strip()
+    git_dir = os.path.realpath(os.path.join(repo_real, common_raw))
     receipts_root = os.path.join(git_dir, "gate-receipts")
     os.makedirs(receipts_root, exist_ok=True)
     lock_fd = os.open(os.path.join(receipts_root, ".policy.lock"), os.O_CREAT | os.O_RDWR, 0o600)

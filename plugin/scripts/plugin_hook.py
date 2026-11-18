@@ -29,9 +29,9 @@ SYS_MSG_LOCK_RE = re.compile(
     r"(\[SUBAGENT_LOCK\s+role=(?:worker|reviewer)\s+task=[A-Za-z0-9_.-]+\s+wt=[^\s\]]+\])",
     re.S,
 )
-# Block shell chaining, redirection, parameter/command expansion, and zsh =(...) / <(...) process substitution
-# Note: '~' is validated per-token after shlex.split so literal '~/...' plugin paths work while '~+'/'~user' are blocked.
-FORBIDDEN_SHELL_CHARS = set(";&|`><$(){}\n\r\t*?[]")
+# Block shell chaining, redirection, quotes/backslashes (prevents quoted "~/..." shell-vs-expanduser mismatch!),
+# parameter/command expansion, and zsh =(...) / <(...) process substitution:
+FORBIDDEN_SHELL_CHARS = set(";&|`><$(){}\n\r\t*?[]'\"\\")
 UUID_SESSION_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
@@ -298,11 +298,16 @@ def handle_pre_tool_use(payload: dict) -> None:
         target_wt = os.path.realpath(os.path.expanduser(raw_wt))
         if target_wt != expected_wt:
             deny_locked(f"SUBAGENT_GUARD_DENY: Worker bound to '{expected_wt}', cannot target '{target_wt}'.")
-        if is_sensitive_path(prompt_arg) or not is_within_dir(prompt_arg, expected_wt):
+        prompt_real = os.path.realpath(os.path.expanduser(prompt_arg))
+        if is_sensitive_path(prompt_arg) or not is_within_dir(prompt_real, expected_wt):
             deny_locked(
                 f"SUBAGENT_GUARD_DENY: Worker prompt_file must reside inside bound worktree '{expected_wt}'."
             )
-        emit_json_and_exit({"decision": "allow"})
+        if subcmd == "run-worker":
+            canon_cmd = shlex.join([TRUSTED_CODEX_BRIDGE, "run-worker", tokens[2], target_wt, prompt_real])
+        else:
+            canon_cmd = shlex.join([TRUSTED_CODEX_BRIDGE, "resume-worker", tokens[2], tokens[3], target_wt, prompt_real])
+        emit_json_and_exit({"decision": "allow", "overwrite": {"CommandLine": canon_cmd}})
 
     if lock["role"] == "reviewer":
         if subcmd == "run-reviewer" and len(tokens) == 4:
@@ -323,11 +328,16 @@ def handle_pre_tool_use(payload: dict) -> None:
             deny_locked(f"SUBAGENT_GUARD_DENY: Reviewer bound to '{expected_wt}', cannot target '{target_wt}'.")
         art_dir = str(payload.get("artifactDirectoryPath") or "").strip()
         allowed_prompt_roots = [expected_wt] + ([os.path.realpath(os.path.expanduser(art_dir))] if art_dir else [])
-        if is_sensitive_path(prompt_arg) or not any(is_within_dir(prompt_arg, r) for r in allowed_prompt_roots):
+        prompt_real = os.path.realpath(os.path.expanduser(prompt_arg))
+        if is_sensitive_path(prompt_arg) or not any(is_within_dir(prompt_real, r) for r in allowed_prompt_roots):
             deny_locked(
                 f"SUBAGENT_GUARD_DENY: Reviewer prompt_file must reside inside '{expected_wt}' or conversation artifact directory."
             )
-        emit_json_and_exit({"decision": "allow"})
+        if subcmd == "run-reviewer":
+            canon_cmd = shlex.join([TRUSTED_CODEX_BRIDGE, "run-reviewer", target_wt, prompt_real])
+        else:
+            canon_cmd = shlex.join([TRUSTED_CODEX_BRIDGE, "resume-reviewer", tokens[2], target_wt, prompt_real])
+        emit_json_and_exit({"decision": "allow", "overwrite": {"CommandLine": canon_cmd}})
 
     deny_locked("SUBAGENT_GUARD_DENY: Unrecognized subagent lock role.")
 

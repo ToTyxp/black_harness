@@ -64,18 +64,31 @@ deny_home = " ".join(f'(subpath "{h}")' for h in home_roots)
 allow_meta = " ".join(f'(literal "{h}")' for h in home_roots)
 
 allow_subpaths = [cand_real, scratch_real]
-for tc in ("~/.local", "~/.cargo", "~/.rustup", "~/.volta", "~/.bun", "~/.nvm", "~/.pyenv"):
+# Allow ONLY read-only toolchain binary/runtime subdirs (NEVER ~/.cargo root which holds ~/.cargo/credentials.toml!)
+for tc in (
+    "~/.local/bin",
+    "~/.local/share/uv",
+    "~/.cargo/bin",
+    "~/.rustup/toolchains",
+    "~/.volta/bin",
+    "~/.volta/tools",
+    "~/.bun/bin",
+    "~/.nvm/versions",
+    "~/.pyenv/versions",
+):
     p = os.path.expanduser(tc)
     for resolved in (os.path.abspath(p), os.path.realpath(p)):
         if resolved and resolved not in allow_subpaths:
             allow_subpaths.append(resolved)
-allow_read = " ".join(f'(subpath "{p}")' for p in allow_subpaths)
+allow_read = " ".join('(subpath "{}")'.format(p) for p in allow_subpaths)
 
-# Re-deny sensitive plugin config/log overrides even if redirected outside $HOME
+# Re-deny sensitive plugin config/log overrides and ~/.cargo/credentials* even if symlinked
 strict_deny = []
 for p in (
     os.path.expanduser("~/.config/codex-blackbox"),
     os.path.expanduser("~/.gemini-codex-runs/logs"),
+    os.path.expanduser("~/.cargo/credentials"),
+    os.path.expanduser("~/.cargo/credentials.toml"),
     os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip(),
     os.environ.get("CODEX_BLACKBOX_LOG_DIR", "").strip(),
 ):
@@ -84,7 +97,8 @@ for p in (
         for resolved in (os.path.abspath(ep), os.path.realpath(ep)):
             if resolved and resolved not in strict_deny:
                 strict_deny.append(resolved)
-re_deny = f"(deny file-read* {' '.join(f'(subpath \"{p}\")' for p in strict_deny)})" if strict_deny else ""
+re_items = " ".join('(subpath "{}")'.format(p) for p in strict_deny)
+re_deny = "(deny file-read* {})".format(re_items) if re_items else ""
 
 print(
     f"(deny file-read* {deny_home})"
