@@ -29,8 +29,12 @@ SYS_MSG_LOCK_RE = re.compile(
     r"(\[SUBAGENT_LOCK\s+role=(?:worker|reviewer)\s+task=[A-Za-z0-9_.-]+\s+wt=[^\s\]]+\])",
     re.S,
 )
-# Block all shell chaining, redirection, parameter/command expansion, and zsh =(...) / <(...) process substitution:
-FORBIDDEN_SHELL_CHARS = set(";&|`><$(){}\n\r\t*~?[]")
+# Block shell chaining, redirection, parameter/command expansion, and zsh =(...) / <(...) process substitution
+# Note: '~' is validated per-token after shlex.split so literal '~/...' plugin paths work while '~+'/'~user' are blocked.
+FORBIDDEN_SHELL_CHARS = set(";&|`><$(){}\n\r\t*?[]")
+UUID_SESSION_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 
 SUBAGENT_READONLY_TOOLS = {
     "read_file",
@@ -239,6 +243,10 @@ def handle_pre_tool_use(payload: dict) -> None:
     except ValueError:
         deny_locked("SUBAGENT_GUARD_DENY: Malformed command string.")
 
+    for tok in tokens:
+        if "~" in tok and not (tok.startswith("~/") and "~" not in tok[2:]):
+            deny_locked(f"SUBAGENT_GUARD_DENY: Disallowed tilde expansion in token '{tok}' (only '~/...' prefix is permitted).")
+
     if len(tokens) < 4:
         deny_locked("SUBAGENT_GUARD_DENY: Locked subagent may only invoke trusted codex-bridge.sh.")
     resolved_exe = os.path.realpath(os.path.expanduser(tokens[0]))
@@ -256,6 +264,8 @@ def handle_pre_tool_use(payload: dict) -> None:
             target_wt = os.path.realpath(os.path.expanduser(tokens[3]))
             prompt_arg = tokens[4]
         elif subcmd == "resume-worker" and len(tokens) == 6 and tokens[2] in ("sol", "astra"):
+            if not UUID_SESSION_RE.match(tokens[3]):
+                deny_locked("SUBAGENT_GUARD_DENY: Invalid session_id format for resume-worker (must be canonical UUID).")
             target_wt = os.path.realpath(os.path.expanduser(tokens[4]))
             prompt_arg = tokens[5]
         else:
@@ -276,6 +286,8 @@ def handle_pre_tool_use(payload: dict) -> None:
             target_wt = os.path.realpath(os.path.expanduser(tokens[2]))
             prompt_arg = tokens[3]
         elif subcmd == "resume-reviewer" and len(tokens) == 5:
+            if not UUID_SESSION_RE.match(tokens[2]):
+                deny_locked("SUBAGENT_GUARD_DENY: Invalid session_id format for resume-reviewer (must be canonical UUID).")
             target_wt = os.path.realpath(os.path.expanduser(tokens[3]))
             prompt_arg = tokens[4]
         else:

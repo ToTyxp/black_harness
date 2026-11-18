@@ -427,6 +427,9 @@ for bad_cmd in (
     f"{bridge_sh} run-worker sol {other_wt} {valid_prompt}",
     f"{bridge_sh} run-worker sol {bound_wt} {valid_prompt} ; touch /tmp/pwn",
     f"{bridge_sh} run-worker sol {bound_wt} =(id)",
+    f"{bridge_sh} run-worker sol ~+ {valid_prompt}",
+    f"{bridge_sh} resume-worker sol --last {bound_wt} {valid_prompt}",
+    f"{bridge_sh} resume-worker sol --dangerously-bypass-approvals-and-sandbox {bound_wt} {valid_prompt}",
     f"{bridge_sh} run-worker sol {bound_wt} /tmp/outside_prompt.md",
 ):
     res = call_hook("run_command", {"CommandLine": bad_cmd})
@@ -436,11 +439,17 @@ for bad_cmd in (
 cfg_secret = os.path.join(os.environ["CODEX_BLACKBOX_CONFIG_DIR"], "triage.env")
 assert call_hook("read_file", {"Path": cfg_secret})["decision"] == "deny"
 
-# 4. Safe read_file, subagent send_message reply, and bound trusted run-worker / resume-worker MUST be allowed
+# 4. Safe read_file, subagent send_message reply, literal '~/...' path, and canonical UUID resume MUST be allowed
 assert call_hook("read_file", {"Path": "/tmp/a"})["decision"] == "allow"
 assert call_hook("send_message", {"Recipient": "parent-conv", "Message": "done"})["decision"] == "allow"
 assert call_hook("run_command", {"CommandLine": f"{bridge_sh} run-worker sol {bound_wt} {valid_prompt}"})["decision"] == "allow"
-assert call_hook("run_command", {"CommandLine": f"{bridge_sh} resume-worker sol 01a1-uuid {bound_wt} {valid_prompt}"})["decision"] == "allow"
+home_dir = os.path.expanduser("~")
+if bridge_sh.startswith(home_dir + os.sep):
+    tilde_bridge = "~/" + bridge_sh[len(home_dir) + 1 :]
+    tilde_wt = "~/.gemini-codex-runs/fake-proj/r1/wt-mod-a"
+    tilde_prompt = "~/.gemini-codex-runs/fake-proj/r1/wt-mod-a/.task-tmp/prompt.md"
+    assert call_hook("run_command", {"CommandLine": f"{tilde_bridge} run-worker sol {tilde_wt} {tilde_prompt}"})["decision"] == "allow"
+assert call_hook("run_command", {"CommandLine": f"{bridge_sh} resume-worker sol 11111111-2222-3333-4444-555555555555 {bound_wt} {valid_prompt}"})["decision"] == "allow"
 PY
 chmod 700 "$UNWRITABLE_LOG"
 pass "P0-2: 日志目录 chmod 000 故障下，全部变体写工具、假桥接器与越界命令仍 100% exit 0 返回 deny"

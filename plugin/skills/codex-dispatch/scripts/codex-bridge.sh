@@ -56,6 +56,10 @@ realpath_py() {
   python3 -c 'import os, sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$1"
 }
 
+is_valid_session_uuid() {
+  printf '%s' "$1" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+}
+
 assert_isolated_wt_path() {
   WT_REAL="$1"
   RUNS_ROOT=$(realpath_py "$HOME/.gemini-codex-runs")
@@ -158,14 +162,14 @@ run_codex_supervised() {
   RUN_CWD="$2"
   shift 2
   python3 -B - "$PROMPT_INPUT_FILE" "$RUN_CWD" "$CODEX_EXE" "$@" <<'PY'
-import os, re, selectors, signal, subprocess, sys, time
+import glob, os, re, selectors, signal, subprocess, sys, time
 
 prompt_file = sys.argv[1]
 run_cwd = sys.argv[2]
 cmd = sys.argv[3:]
 
 max_wall = float(os.environ.get("CODEX_MAX_WALL_SEC", "900"))
-idle_limit = float(os.environ.get("CODEX_IDLE_TIMEOUT_SEC", "240"))
+idle_limit = float(os.environ.get("CODEX_IDLE_TIMEOUT_SEC", "300"))
 max_net_errs = int(os.environ.get("CODEX_MAX_NET_ERRS", "12"))
 
 NET_ERR_PAT = re.compile(
@@ -198,6 +202,8 @@ last_progress_ts = start_ts
 consec_net_errs = 0
 suppressed_model_refresh = 0
 session_id = ""
+rollout_path = ""
+prev_rollout_size = -1
 bufs = {"stdout": b"", "stderr": b""}
 
 def kill_pg():
@@ -213,6 +219,33 @@ def kill_pg():
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+
+def _on_term_signal(signum, _frame):
+    kill_pg()
+    sys.exit(128 + signum)
+
+signal.signal(signal.SIGTERM, _on_term_signal)
+signal.signal(signal.SIGINT, _on_term_signal)
+
+def check_rollout_heartbeat() -> None:
+    """Detect encrypted reasoning / token_count progress written to ~/.codex/sessions rollout JSONL when stdout is silent."""
+    global rollout_path, prev_rollout_size, last_progress_ts, consec_net_errs
+    if not session_id:
+        return
+    if not rollout_path:
+        codex_home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
+        matches = glob.glob(os.path.join(codex_home, "sessions", "*", "*", "*", f"rollout-*{session_id}.jsonl"))
+        if matches:
+            rollout_path = matches[-1]
+    if rollout_path and os.path.isfile(rollout_path):
+        try:
+            cur_sz = os.path.getsize(rollout_path)
+            if prev_rollout_size >= 0 and cur_sz > prev_rollout_size:
+                last_progress_ts = time.monotonic()
+                consec_net_errs = 0
+            prev_rollout_size = cur_sz
+        except OSError:
+            pass
 
 def handle_line(stream_name: str, line: str) -> None:
     global last_progress_ts, consec_net_errs, suppressed_model_refresh, session_id
@@ -245,6 +278,7 @@ def handle_line(stream_name: str, line: str) -> None:
 abort_reason = ""
 try:
     while sel.get_map():
+        check_rollout_heartbeat()
         now = time.monotonic()
         if now - start_ts > max_wall:
             abort_reason = f"wall_clock_exceeded ({int(max_wall)}s)"
@@ -270,6 +304,8 @@ try:
             while b"\n" in bufs[sname]:
                 raw_ln, bufs[sname] = bufs[sname].split(b"\n", 1)
                 handle_line(sname, raw_ln.decode("utf-8", errors="replace") + "\n")
+    if not abort_reason and consec_net_errs >= max_net_errs:
+        abort_reason = f"consecutive_upstream_network_errors ({consec_net_errs})"
 finally:
     sel.close()
 
@@ -342,8 +378,8 @@ case "$MODE" in
       WT_DIR="${4:-}"
       PROMPT_FILE="${5:-}"
       OUT_FILE="${6:-}"
-      [ -n "$TIER" ] && [ -n "$SESSION_ID" ] && [ -d "$WT_DIR" ] && [ -f "$PROMPT_FILE" ] || {
-        echo "Usage: $0 resume-worker <sol|astra> <session_id> <wt_dir> <prompt_file> [out_msg_file]" >&2
+      [ -n "$TIER" ] && is_valid_session_uuid "$SESSION_ID" && [ -d "$WT_DIR" ] && [ -f "$PROMPT_FILE" ] || {
+        echo "Usage: $0 resume-worker <sol|astra> <uuid_session_id> <wt_dir> <prompt_file> [out_msg_file]" >&2
         exit 64
       }
     fi
@@ -434,8 +470,8 @@ case "$MODE" in
       TARGET_DIR="${3:-}"
       PROMPT_FILE="${4:-}"
       OUT_FILE="${5:-}"
-      [ -n "$SESSION_ID" ] && [ -d "$TARGET_DIR" ] && [ -f "$PROMPT_FILE" ] || {
-        echo "Usage: $0 resume-reviewer <session_id> <target_dir> <prompt_file> [out_msg_file]" >&2
+      is_valid_session_uuid "$SESSION_ID" && [ -d "$TARGET_DIR" ] && [ -f "$PROMPT_FILE" ] || {
+        echo "Usage: $0 resume-reviewer <uuid_session_id> <target_dir> <prompt_file> [out_msg_file]" >&2
         exit 64
       }
     fi
