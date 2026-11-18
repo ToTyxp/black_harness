@@ -1729,7 +1729,6 @@ def install_launchd_agent(
     boot = subprocess.run(["/bin/launchctl", "bootstrap", domain, str(plist_path)], capture_output=True, text=True, timeout=10)
     if boot.returncode != 0:
         raise GatewayError("launchd_bootstrap_failed", f"launchctl bootstrap failed: {boot.stderr.strip()}")
-    subprocess.run(["/bin/launchctl", "kickstart", "-k", f"{domain}/{label}"], capture_output=True, timeout=10)
 
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
