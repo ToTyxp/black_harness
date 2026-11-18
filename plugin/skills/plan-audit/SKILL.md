@@ -11,8 +11,8 @@ description: >-
 2. 即使在 `/plan` 模式下，也必须先询问并获得用户明确拍板同意后才可执行。
 
 ## 执行与收敛规则
-1. 调用受控只读入口：
+1. 调用固定插件受控只读入口：
    ```bash
-   ./.agents/skills/codex-dispatch/scripts/codex-bridge.sh run-plan-audit <repo_dir> <plan_artifact_path> <audit_out_file>
+   ~/.gemini/config/plugins/codex-blackbox/skills/codex-dispatch/scripts/codex-bridge.sh run-plan-audit <repo_dir> <plan_artifact_path> <audit_out_file>
    ```
 2. **最多 2 轮收敛**：仅针对会导致生产事故、边界失效或工具版本不兼容的 **P0 / P1 阻断项**修正计划；清零 P0/P1 后立即封板呈交用户（附上 Astra 核验摘要），绝不为非阻断的 P2 措辞细节无限空转。

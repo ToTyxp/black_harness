@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# 受控 Codex CLI 桥接器 (适配 codex-cli >= 0.169.1 顶层参数顺序: codex -a never exec ...)
+# 受控 Codex CLI 桥接器 (适配 codex-cli >= 0.170.0: Sol ultrafast + 运行时 Astra 升档自动留痕 + 跨仓自动注入 AGENTS.md 规范)
 # 子命令:
 #   codex-bridge.sh probe
 #   codex-bridge.sh run-worker <sol|astra> <wt_dir> <prompt_file> [out_msg_file]
@@ -7,6 +7,9 @@
 #   codex-bridge.sh run-plan-audit <repo_dir> <plan_file> [out_msg_file]
 
 set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+PLUGIN_AGENTS_RULE="$SCRIPT_DIR/../../../rules/AGENTS.md"
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.volta/bin:$HOME/.bun/bin:$HOME/.local/bin:$HOME/Library/pnpm:$PATH"
 
@@ -62,6 +65,32 @@ assert_isolated_wt_path() {
   esac
 }
 
+record_astra_escalation_if_git_wt() {
+  WT_REAL="$1"
+  if git -C "$WT_REAL" rev-parse --git-common-dir >/dev/null 2>&1; then
+    COMMON_GIT=$(realpath_py "$(git -C "$WT_REAL" rev-parse --git-common-dir)")
+    BASE_HEAD=$(git -C "$WT_REAL" rev-parse HEAD 2>/dev/null || true)
+    WT_BASE=$(basename "$WT_REAL")
+    MOD_ID="${WT_BASE#wt-}"
+    if [ -n "$BASE_HEAD" ] && [ -n "$MOD_ID" ]; then
+      ESC_DIR="$COMMON_GIT/gate-receipts/escalations"
+      mkdir -p "$ESC_DIR"
+      python3 - "$ESC_DIR/${BASE_HEAD}__${MOD_ID}.json" "$BASE_HEAD" "$MOD_ID" <<'PY'
+import datetime as dt, json, sys
+out, k_sha, mod_id = sys.argv[1:4]
+with open(out, "w", encoding="utf-8") as f:
+    json.dump({
+        "k_sha": k_sha,
+        "module_id": mod_id,
+        "escalated_to": "astra",
+        "required_policy": "dual-judge",
+        "recorded_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }, f, indent=2)
+PY
+    fi
+  fi
+}
+
 print_latest_session_hint() {
   SESS_ROOT="${CODEX_HOME:-$HOME/.codex}/sessions"
   if [ -d "$SESS_ROOT" ]; then
@@ -90,7 +119,6 @@ case "$MODE" in
   probe)
     require_codex_exe
     "$CODEX_EXE" --version
-    # 验证顶层 -a never 与 exec --help 参数解析返回 0
     "$CODEX_EXE" -a never exec --help >/dev/null
     echo "PROBE_OK: codex=$CODEX_EXE"
     ;;
@@ -111,6 +139,16 @@ case "$MODE" in
     export TMPDIR="$WT_REAL/.task-tmp"
     export PYTHONDONTWRITEBYTECODE=1
 
+    EFFECTIVE_PROMPT="$PROMPT_FILE"
+    if [ ! -f "$WT_REAL/AGENTS.md" ] && [ -f "$PLUGIN_AGENTS_RULE" ]; then
+      EFFECTIVE_PROMPT="$WT_REAL/.task-tmp/effective_prompt.md"
+      {
+        cat "$PLUGIN_AGENTS_RULE"
+        printf '\n\n---\n\n'
+        cat "$PROMPT_FILE"
+      } > "$EFFECTIVE_PROMPT"
+    fi
+
     set -- -a never exec --skip-git-repo-check --cd "$WT_REAL" --sandbox workspace-write \
       -c 'approval_policy="never"' \
       -c model_context_window=1000000 \
@@ -120,10 +158,12 @@ case "$MODE" in
       sol)
         set -- "$@" -m "$SOL_MODEL" \
           -c 'model_reasoning_effort="xhigh"' \
-          -c 'service_tier="fast"' \
-          -c 'features.fast_mode=true'
+          -c 'service_tier="ultrafast"' \
+          -c 'features.ultrafast_mode=true'
         ;;
       astra)
+        echo "[PLUGIN_EVENT:ASTRA_ESCALATION] target=$WT_REAL" >&2
+        record_astra_escalation_if_git_wt "$WT_REAL"
         set -- "$@" -m "$ASTRA_MODEL" \
           -c 'model_reasoning_effort="max"'
         ;;
@@ -137,7 +177,7 @@ case "$MODE" in
       set -- "$@" -o "$OUT_FILE"
     fi
 
-    "$CODEX_EXE" "$@" - < "$PROMPT_FILE"
+    "$CODEX_EXE" "$@" - < "$EFFECTIVE_PROMPT"
     RC=$?
     print_latest_session_hint
     exit "$RC"
@@ -154,7 +194,6 @@ case "$MODE" in
     require_codex_exe
     TARGET_REAL=$(realpath_py "$TARGET_DIR")
 
-    # 事前校验: 确认 CLI 支持只读沙箱参数解析，并记录目录快照校验零写入
     "$CODEX_EXE" -a never exec --sandbox read-only --help >/dev/null 2>&1 || {
       echo "REVIEW_BLOCKED: 当前 codex CLI 不支持受控只读参数" >&2
       exit 77
@@ -227,6 +266,7 @@ print(h.hexdigest())
     } > "$PROMPT_TMP"
 
     set -- -a never exec --skip-git-repo-check --cd "$REPO_REAL" --sandbox read-only \
+      -c 'approval_policy="never"' \
       -m "$ASTRA_MODEL" \
       -c model_context_window=1000000 \
       -c model_auto_compact_token_limit=900000 \

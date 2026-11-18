@@ -2,7 +2,8 @@
 # 唯一工作树管理器：将工作树置于 $HOME/.gemini-codex-runs/ 独立隔离池（严禁置于 /tmp 或宿主仓内）
 # 用法:
 #   worktree.sh create <repo_dir> <run_id> <module_id> <K_sha>
-#   worktree.sh commit-from-host <repo_dir> <wt_dir> <K_sha> <tasks_rel_path> <commit_msg>
+#   worktree.sh recast <repo_dir> <wt_dir> <K_sha> <tasks_rel_path>
+#   worktree.sh commit-from-host <repo_dir> <wt_dir> <K_sha> <tasks_rel_path> [commit_msg]
 #   worktree.sh cleanup <repo_dir> <wt_dir>
 
 set -eu
@@ -15,6 +16,22 @@ is_40_hex() {
 
 realpath_py() {
   python3 -c 'import os, sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$1"
+}
+
+extract_allowed_files() {
+  REPO_REAL="$1"
+  K_SHA="$2"
+  TASKS_REL="$3"
+  git -C "$REPO_REAL" show "${K_SHA}:${TASKS_REL}" | awk '
+    /^### Allowed Files/ { in_a=1; next }
+    /^### / || /^## / { in_a=0 }
+    in_a && /^- / {
+      gsub(/\140/, "");
+      sub(/^- +/, "");
+      sub(/ +$/, "");
+      if (length($0) > 0 && $0 !~ /^</) print $0
+    }
+  '
 }
 
 case "$ACTION" in
@@ -41,8 +58,33 @@ case "$ACTION" in
     fi
     git -C "$REPO_REAL" worktree add --quiet -B "$BRANCH" "$WT_PATH" "$K_SHA"
     mkdir -p "$WT_PATH/.task-tmp"
-    # 不软链任何宿主 .env、data 或共享可写目录
     printf '%s\n' "$WT_PATH"
+    ;;
+
+  recast)
+    REPO_DIR="${2:-}"
+    WT_DIR="${3:-}"
+    K_SHA="${4:-}"
+    TASKS_REL="${5:-}"
+    [ -d "$REPO_DIR" ] && [ -d "$WT_DIR" ] && is_40_hex "$K_SHA" && [ -n "$TASKS_REL" ] || {
+      echo "Usage: $0 recast <repo_dir> <wt_dir> <40-char-K-sha> <tasks_rel_path>" >&2
+      exit 64
+    }
+    REPO_REAL=$(realpath_py "$REPO_DIR")
+    WT_REAL=$(realpath_py "$WT_DIR")
+    ALLOWED_FILES=$(extract_allowed_files "$REPO_REAL" "$K_SHA" "$TASKS_REL")
+    if [ -z "$ALLOWED_FILES" ]; then
+      echo "Error: 无法从 ${K_SHA}:${TASKS_REL} 解析非空的 Allowed Files 白名单" >&2
+      exit 66
+    fi
+    for allow in $ALLOWED_FILES; do
+      if git -C "$REPO_REAL" cat-file -e "${K_SHA}:${allow}" 2>/dev/null; then
+        git -C "$WT_REAL" checkout "$K_SHA" -- "$allow"
+      else
+        rm -f "$WT_REAL/$allow"
+      fi
+    done
+    echo "[PLUGIN_EVENT:RECAST_ROUND] Reset Allowed Files in $WT_REAL back to K=$K_SHA"
     ;;
 
   commit-from-host)
@@ -58,17 +100,7 @@ case "$ACTION" in
     REPO_REAL=$(realpath_py "$REPO_DIR")
     WT_REAL=$(realpath_py "$WT_DIR")
 
-    # 尺子严格取自固定契约提交 K，绝不读取待审工作树内的 tasks.md
-    ALLOWED_FILES=$(git -C "$REPO_REAL" show "${K_SHA}:${TASKS_REL}" | awk '
-      /^### Allowed Files/ { in_a=1; next }
-      /^### / || /^## / { in_a=0 }
-      in_a && /^- / {
-        gsub(/\140/, "");
-        sub(/^- +/, "");
-        sub(/ +$/, "");
-        if (length($0) > 0 && $0 !~ /^</) print $0
-      }
-    ')
+    ALLOWED_FILES=$(extract_allowed_files "$REPO_REAL" "$K_SHA" "$TASKS_REL")
     if [ -z "$ALLOWED_FILES" ]; then
       echo "Error: 无法从 ${K_SHA}:${TASKS_REL} 解析非空的 Allowed Files 白名单" >&2
       exit 66
@@ -81,30 +113,46 @@ case "$ACTION" in
       exit 67
     fi
 
-    # 逐文件校验所有改动与新增均落在 K 的 Allowed Files 白名单内
     VIOLATION=0
-    CHANGED_PATHS=$(git -C "$WT_REAL" status --porcelain --untracked-files=all | sed 's/^...//')
-    for p in $CHANGED_PATHS; do
-      # 允许模块私有复盘笔记 recast-notes.md 仅存于模块变更目录且不进入受保护代码，或严格按白名单校验
+    STAGED_COUNT=0
+    IFS='
+'
+    for line in $STATUS_LINES; do
+      [ -n "$line" ] || continue
+      st=$(printf '%s' "$line" | cut -c1-2)
+      p=$(printf '%s' "$line" | cut -c4-)
+      # 允许未跟踪的模块私有双极复盘笔记 recast-notes.md 留在工作树供读取，但绝不暂存进模块提交
+      if [ "$st" = "??" ] && [ "$(basename "$p")" = "recast-notes.md" ]; then
+        continue
+      fi
       OK=0
+      unset IFS
       for allow in $ALLOWED_FILES; do
         if [ "$p" = "$allow" ]; then
           OK=1
           break
         fi
       done
+      IFS='
+'
       if [ "$OK" -eq 0 ]; then
         echo "SCOPE_VIOLATION: 工作树修改了白名单外文件 [$p]" >&2
         VIOLATION=1
       fi
     done
+    unset IFS
     [ "$VIOLATION" -eq 0 ] || exit 68
 
     for allow in $ALLOWED_FILES; do
       if [ -e "$WT_REAL/$allow" ]; then
         git -C "$WT_REAL" add -- "$allow"
+        STAGED_COUNT=$((STAGED_COUNT + 1))
       fi
     done
+    if [ "$STAGED_COUNT" -eq 0 ] || git -C "$WT_REAL" diff --cached --quiet; then
+      echo "Error: 工作树在 Allowed Files 白名单内无有效变更可提交" >&2
+      exit 67
+    fi
     git -C "$WT_REAL" commit --quiet -m "$MSG"
     git -C "$WT_REAL" rev-parse HEAD
     ;;
@@ -124,7 +172,7 @@ case "$ACTION" in
     ;;
 
   *)
-    echo "Usage: $0 {create|commit-from-host|cleanup} ..." >&2
+    echo "Usage: $0 {create|recast|commit-from-host|cleanup} ..." >&2
     exit 64
     ;;
 esac

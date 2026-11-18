@@ -1,0 +1,689 @@
+#!/usr/bin/env sh
+# V6.1 全量端到端对抗自检套件 (覆盖 V5.1 八大门禁 + Astra Max 终审 4 项 P0 & 8 项 P1 全路径)
+# 全程在独立 CODEX_BLACKBOX_LOG_DIR 与 CODEX_BLACKBOX_CONFIG_DIR 隔离运行，结束后硬断言真实日志目录零污染。
+#
+# 用法:
+#   ./scripts/selftest-v6.sh [--plugin-root <dir>]
+
+set -eu
+
+REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+DEFAULT_GLOBAL_LINK="$HOME/.gemini/config/plugins/codex-blackbox"
+
+if [ "${1:-}" = "--plugin-root" ] && [ -n "${2:-}" ]; then
+  PLUGIN_ROOT=$(python3 -c 'import os,sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$2")
+elif [ -e "$DEFAULT_GLOBAL_LINK/plugin.json" ]; then
+  PLUGIN_ROOT="$DEFAULT_GLOBAL_LINK"
+else
+  PLUGIN_ROOT="$REPO_ROOT/plugin"
+fi
+
+BRIDGE_SH="$PLUGIN_ROOT/skills/codex-dispatch/scripts/codex-bridge.sh"
+WORKTREE_SH="$PLUGIN_ROOT/skills/codex-dispatch/scripts/worktree.sh"
+RO_CHECK_SH="$PLUGIN_ROOT/skills/diff-dedup-review/scripts/run-readonly-check.sh"
+VERIFY_MOD_SH="$PLUGIN_ROOT/skills/diff-dedup-review/scripts/verify-module.sh"
+ASSEMBLE_SH="$PLUGIN_ROOT/skills/diff-dedup-review/scripts/assemble-candidate.sh"
+PREPARE_SH="$PLUGIN_ROOT/skills/diff-dedup-review/scripts/prepare-candidate.sh"
+PROMOTE_SH="$PLUGIN_ROOT/skills/diff-dedup-review/scripts/promote-candidate.sh"
+RECORD_PY="$PLUGIN_ROOT/skills/diff-dedup-review/scripts/record-receipt.py"
+POLICY_PY="$PLUGIN_ROOT/skills/diff-dedup-review/scripts/set-review-policy.py"
+HOOK_PY="$PLUGIN_ROOT/scripts/plugin_hook.py"
+TRIAGE_PY="$PLUGIN_ROOT/scripts/triage_mailer.py"
+RESOLVE_PY="$PLUGIN_ROOT/scripts/resolve_ticket.py"
+
+fail() {
+  echo "❌ SELFTEST_V6_FAIL: $1" >&2
+  exit 1
+}
+
+pass() {
+  echo "✅ SELFTEST_V6_PASS: $1"
+}
+
+# P1-7 Preflight: 计算真实全局日志目录快照，确保自检全程零污染真实日志库
+real_logs_fingerprint() {
+  python3 - "$HOME/.gemini-codex-runs/logs" <<'PY'
+import hashlib, os, sys
+root = os.path.realpath(os.path.expanduser(sys.argv[1]))
+if not os.path.exists(root):
+    print("ABSENT")
+    sys.exit(0)
+h = hashlib.sha256()
+for dp, dns, fns in os.walk(root):
+    dns.sort()
+    for fn in sorted(fns):
+        p = os.path.join(dp, fn)
+        st = os.lstat(p)
+        h.update(f"{os.path.relpath(p, root)}:{st.st_size}:{st.st_mtime_ns}\n".encode())
+print(h.hexdigest())
+PY
+}
+
+REAL_LOGS_BEFORE=$(real_logs_fingerprint)
+
+SANDBOX_BASE=$(mktemp -d "${TMPDIR:-/tmp}/v6-selftest.XXXXXX")
+export CODEX_BLACKBOX_LOG_DIR="$SANDBOX_BASE/isolated_logs"
+export CODEX_BLACKBOX_CONFIG_DIR="$SANDBOX_BASE/isolated_config"
+export CODEX_BLACKBOX_ALLOW_LOCAL_MOCK=1
+
+RELEASE_BARE="$SANDBOX_BASE/release.git"
+WORK_REPO="$SANDBOX_BASE/external-clean-repo"
+USER_CHECKOUT="$SANDBOX_BASE/user-checkout"
+TEST_LABEL="com.gemini-codex.selftest.$$"
+MOCK_PID=""
+WT_CREATED=""
+
+cleanup() {
+  if [ -n "$MOCK_PID" ]; then
+    kill "$MOCK_PID" 2>/dev/null || true
+    wait "$MOCK_PID" 2>/dev/null || true
+  fi
+  python3 -B "$TRIAGE_PY" --uninstall-timer --label "$TEST_LABEL" --plist-dir "$SANDBOX_BASE/LaunchAgents" >/dev/null 2>&1 || true
+  if [ -n "$WT_CREATED" ] && [ -d "$WORK_REPO" ]; then
+    "$WORKTREE_SH" cleanup "$WORK_REPO" "$WT_CREATED" >/dev/null 2>&1 || true
+    WT_PARENT=$(dirname "$WT_CREATED")
+    WT_REPO_DIR=$(dirname "$WT_PARENT")
+    rm -rf "$WT_REPO_DIR" 2>/dev/null || true
+  fi
+  chmod -R u+w "$SANDBOX_BASE" 2>/dev/null || true
+  rm -rf "$SANDBOX_BASE"
+}
+trap cleanup EXIT INT TERM
+
+echo "=== [Cluster 1/6] 干净外部仓库（零 .agents/）跑通 V5.1 八大门禁 + recast + 禁读凭证实测 (P1-2, P0-3) ==="
+mkdir -p "$CODEX_BLACKBOX_CONFIG_DIR" "$CODEX_BLACKBOX_LOG_DIR"
+chmod 700 "$CODEX_BLACKBOX_CONFIG_DIR" "$CODEX_BLACKBOX_LOG_DIR"
+printf 'TRIAGE_API_KEY=SUPER_SECRET_ENV_KEY_999\nSMTP_PASS=SUPER_SECRET_SMTP_PASS_999\n' > "$CODEX_BLACKBOX_CONFIG_DIR/triage.env"
+chmod 600 "$CODEX_BLACKBOX_CONFIG_DIR/triage.env"
+
+# 1.1 非 /tmp 工作树硬拦截
+mkdir -p "$SANDBOX_BASE/fake-tmp-wt"
+printf 'noop\n' > "$SANDBOX_BASE/prompt.txt"
+set +e
+"$BRIDGE_SH" run-worker sol "$SANDBOX_BASE/fake-tmp-wt" "$SANDBOX_BASE/prompt.txt" 2>/dev/null
+RC_TMP=$?
+set -e
+[ "$RC_TMP" -eq 91 ] || fail "预期 /tmp 工作树返回 91，实际返回 $RC_TMP"
+
+# 1.2 构建完全不含 .agents / GEMINI.md / AGENTS.md 的外部业务仓库
+git init --bare --quiet -b main "$RELEASE_BARE"
+git clone --quiet "$RELEASE_BARE" "$WORK_REPO"
+git -C "$WORK_REPO" config user.email "ext@example.com"
+git -C "$WORK_REPO" config user.name "External Dev"
+
+mkdir -p "$WORK_REPO/pkg" "$WORK_REPO/tests" "$WORK_REPO/openspec"
+printf '' > "$WORK_REPO/pkg/__init__.py"
+printf 'def shared_trim(s: str) -> str:\n    return s.strip()\n' > "$WORK_REPO/pkg/shared.py"
+cat > "$WORK_REPO/openspec/shared-prelude.md" <<'EOF'
+# Shared Prelude
+| 符号 / 函数名 | 所在路径 | 职责简述 | 典型复用场景 |
+| :--- | :--- | :--- | :--- |
+| `shared_trim` | `pkg/shared.py` | 去除首尾空白 | 全仓复用 |
+EOF
+cat > "$WORK_REPO/tests/test_base.py" <<'EOF'
+import unittest
+from pkg.shared import shared_trim
+class TestBase(unittest.TestCase):
+    def test_trim(self):
+        self.assertEqual(shared_trim(" hi "), "hi")
+EOF
+git -C "$WORK_REPO" add .
+git -C "$WORK_REPO" commit --quiet -m "chore: green baseline B0"
+git -C "$WORK_REPO" push --quiet origin main
+B0_SHA=$(git --git-dir="$RELEASE_BARE" rev-parse refs/heads/main)
+[ ! -d "$WORK_REPO/.agents" ] || fail "外部测试仓库不应存在 .agents 目录"
+
+git clone --quiet "$RELEASE_BARE" "$USER_CHECKOUT"
+printf 'local-unsaved-work\n' > "$USER_CHECKOUT/pkg/shared.py"
+
+# 1.3 Seatbelt 禁写票据库/裸库 + 禁读私有凭证 triage.env 与审计日志库 (P0-3)
+RO_DIR="$SANDBOX_BASE/ro-tree"
+mkdir -p "$RO_DIR" "$WORK_REPO/.git/gate-receipts"
+git -C "$WORK_REPO" archive "$B0_SHA" | tar -x -C "$RO_DIR"
+"$RO_CHECK_SH" "$RO_DIR" "python3 -m unittest discover -s tests"
+
+FORGED_RECEIPT="$WORK_REPO/.git/gate-receipts/forged.json"
+set +e
+"$RO_CHECK_SH" "$RO_DIR" "python3 -c 'open(\"$FORGED_RECEIPT\", \"w\").write(\"{}\")'" 2>/dev/null
+RC_FORGE=$?
+"$RO_CHECK_SH" "$RO_DIR" "python3 -c 'open(\"$CODEX_BLACKBOX_CONFIG_DIR/triage.env\").read()'" 2>/dev/null
+RC_READ_ENV=$?
+"$RO_CHECK_SH" "$RO_DIR" "python3 -c 'import os; os.listdir(\"$CODEX_BLACKBOX_LOG_DIR\")'" 2>/dev/null
+RC_READ_LOG=$?
+set -e
+[ "$RC_FORGE" -ne 0 ] && [ ! -e "$FORGED_RECEIPT" ] || fail "Seatbelt 未能阻断写票据库"
+[ "$RC_READ_ENV" -ne 0 ] || fail "P0-3 违规：被测业务进程竟然能读取 triage.env 凭证！"
+[ "$RC_READ_LOG" -ne 0 ] || fail "P0-3 违规：被测业务进程竟然能读取审计日志目录！"
+
+# 1.4 建立双模块契约 K 并实测 worktree create / recast / commit-from-host 及全部对抗门禁
+git -C "$WORK_REPO" checkout --quiet -b contract/v6 "$B0_SHA"
+mkdir -p "$WORK_REPO/openspec/changes/mod-a" "$WORK_REPO/openspec/changes/mod-b"
+cat > "$WORK_REPO/openspec/changes/mod-a/tasks.md" <<EOF
+# Task mod-a
+- **Module ID**: \`mod-a\`
+- **Governance Mode**: \`strict\`
+- **Approved Baseline (B0)**: \`$B0_SHA\`
+- **Coupling Profile**: \`S=0, Ce=1, I=1\`
+- **Worker Tier**: \`sol\`
+- **Review Policy**: \`fast-gate\`
+
+### Allowed Files
+- \`pkg/mod_a.py\`
+
+### Protected Files
+- \`tests/test_mod_a.py\`
+
+## 3. 模块自检命令 (Module Verification Gate)
+\`\`\`bash
+python3 -m unittest tests/test_mod_a.py
+\`\`\`
+
+## 4. 完整候选门禁命令 (Full Candidate Gate)
+\`\`\`bash
+python3 -m unittest discover -s tests
+\`\`\`
+EOF
+
+cat > "$WORK_REPO/openspec/changes/mod-b/tasks.md" <<EOF
+# Task mod-b
+- **Module ID**: \`mod-b\`
+- **Governance Mode**: \`strict\`
+- **Approved Baseline (B0)**: \`$B0_SHA\`
+- **Coupling Profile**: \`S=0, Ce=1, I=1\`
+- **Worker Tier**: \`sol\`
+- **Review Policy**: \`fast-gate\`
+
+### Allowed Files
+- \`pkg/mod_b.py\`
+
+### Protected Files
+- \`tests/test_mod_b.py\`
+
+## 3. 模块自检命令 (Module Verification Gate)
+\`\`\`bash
+python3 -m unittest tests/test_mod_b.py
+\`\`\`
+
+## 4. 完整候选门禁命令 (Full Candidate Gate)
+\`\`\`bash
+python3 -m unittest discover -s tests
+\`\`\`
+EOF
+
+printf 'def fa(s: str) -> str:\n    raise NotImplementedError("TODO(codex)")\n' > "$WORK_REPO/pkg/mod_a.py"
+printf 'def fb(s: str) -> str:\n    raise NotImplementedError("TODO(codex)")\n' > "$WORK_REPO/pkg/mod_b.py"
+cat > "$WORK_REPO/tests/test_mod_a.py" <<'EOF'
+import unittest
+from pkg.mod_a import fa
+class TestA(unittest.TestCase):
+    def test_a(self):
+        self.assertEqual(fa(" a "), "A:a")
+EOF
+cat > "$WORK_REPO/tests/test_mod_b.py" <<'EOF'
+import unittest
+from pkg.mod_b import fb
+class TestB(unittest.TestCase):
+    def test_b(self):
+        self.assertEqual(fb(" b "), "B:b")
+EOF
+
+git -C "$WORK_REPO" add .
+git -C "$WORK_REPO" commit --quiet -m "spec: contract K"
+K_SHA=$(git -C "$WORK_REPO" rev-parse HEAD)
+
+# 测试 worktree create -> 污染后 recast 还原空桩 + 保留未跟踪 recast-notes.md -> commit-from-host 干净提交
+WT_CREATED=$("$WORKTREE_SH" create "$WORK_REPO" "selftest-$$" "mod-a" "$K_SHA")
+printf 'broken attempt\n' > "$WT_CREATED/pkg/mod_a.py"
+printf '卧槽老子怎么这么傻逼，这里写成这个B样子：bad\n卧槽这里写得太棒了，狗屎其他 slop 拖慢了这么绝妙的设计：good\n' > "$WT_CREATED/openspec/changes/mod-a/recast-notes.md"
+"$WORKTREE_SH" recast "$WORK_REPO" "$WT_CREATED" "$K_SHA" "openspec/changes/mod-a/tasks.md" >/dev/null
+grep -q 'TODO(codex)' "$WT_CREATED/pkg/mod_a.py" || fail "worktree recast 未将白名单文件还原回 K 空桩"
+[ -f "$WT_CREATED/openspec/changes/mod-a/recast-notes.md" ] || fail "worktree recast 不应误删双极复盘笔记"
+printf 'from pkg.shared import shared_trim\ndef fa(s: str) -> str:\n    return "A:" + shared_trim(s)\n' > "$WT_CREATED/pkg/mod_a.py"
+MOD_A_SHA=$("$WORKTREE_SH" commit-from-host "$WORK_REPO" "$WT_CREATED" "$K_SHA" "openspec/changes/mod-a/tasks.md" "feat(mod-a): clean recast")
+"$WORKTREE_SH" cleanup "$WORK_REPO" "$WT_CREATED"
+WT_REPO_DIR=$(dirname "$(dirname "$WT_CREATED")")
+rm -rf "$WT_REPO_DIR"
+WT_CREATED=""
+
+# 硬编码拦截、跨模块越界拦截、Sol 快票直通、Astra 升档双审强制、B1+旧K阻断、唯一 C_SHA + 同树异 SHA 拒收 + CAS
+git -C "$WORK_REPO" checkout --quiet -b work/smelly-a "$K_SHA"
+printf 'from pkg.shared import shared_trim\nP = "/Users/leak/secret"\ndef fa(s: str) -> str:\n    return "A:" + shared_trim(s)\n' > "$WORK_REPO/pkg/mod_a.py"
+git -C "$WORK_REPO" commit --quiet -am "bad: smell"
+SMELLY_SHA=$(git -C "$WORK_REPO" rev-parse HEAD)
+set +e
+"$VERIFY_MOD_SH" "$WORK_REPO" "$B0_SHA" "$K_SHA" "mod-a" "openspec/changes/mod-a/tasks.md" "$SMELLY_SHA" >/dev/null 2>&1
+RC_SMELL=$?
+set -e
+[ "$RC_SMELL" -ne 0 ] || fail "硬编码模块不应通过 fast-gate"
+
+"$VERIFY_MOD_SH" "$WORK_REPO" "$B0_SHA" "$K_SHA" "mod-a" "openspec/changes/mod-a/tasks.md" "$MOD_A_SHA" >/dev/null
+
+git -C "$WORK_REPO" checkout --quiet -b work/clean-b "$K_SHA"
+printf 'from pkg.shared import shared_trim\ndef fb(s: str) -> str:\n    return "B:" + shared_trim(s)\n' > "$WORK_REPO/pkg/mod_b.py"
+git -C "$WORK_REPO" commit --quiet -am "feat: clean mod-b"
+MOD_B_SHA=$(git -C "$WORK_REPO" rev-parse HEAD)
+python3 -B "$POLICY_PY" escalate-module --repo "$WORK_REPO" --k-sha "$K_SHA" --module-id "mod-b" >/dev/null
+set +e
+"$VERIFY_MOD_SH" "$WORK_REPO" "$B0_SHA" "$K_SHA" "mod-b" "openspec/changes/mod-b/tasks.md" "$MOD_B_SHA" >/dev/null 2>&1
+RC_ESC=$?
+set -e
+[ "$RC_ESC" -ne 0 ] || fail "升档模块未提供双评委票必须被拒"
+printf '{"module_sha": "%s", "verdict": "PASS", "summary": "astra ok"}\n' "$MOD_B_SHA" > "$SANDBOX_BASE/b_astra.json"
+printf '{"module_sha": "%s", "verdict": "PASS", "summary": "carbon ok"}\n' "$MOD_B_SHA" > "$SANDBOX_BASE/b_carbon.json"
+"$VERIFY_MOD_SH" "$WORK_REPO" "$B0_SHA" "$K_SHA" "mod-b" "openspec/changes/mod-b/tasks.md" "$MOD_B_SHA" "$SANDBOX_BASE/b_astra.json" "$SANDBOX_BASE/b_carbon.json" >/dev/null
+
+git -C "$WORK_REPO" checkout --quiet -b hotfix-b1 "$B0_SHA"
+printf '# hotfix\n' >> "$WORK_REPO/pkg/shared.py"
+git -C "$WORK_REPO" commit --quiet -am "hotfix B1"
+B1_SHA=$(git -C "$WORK_REPO" rev-parse HEAD)
+git -C "$WORK_REPO" push --quiet "$RELEASE_BARE" "$B1_SHA:refs/heads/main"
+set +e
+"$ASSEMBLE_SH" "$WORK_REPO" "$RELEASE_BARE" "$B1_SHA" "$K_SHA" \
+  "mod-a:openspec/changes/mod-a/tasks.md:$MOD_A_SHA" \
+  "mod-b:openspec/changes/mod-b/tasks.md:$MOD_B_SHA" >/dev/null 2>&1
+RC_STALE=$?
+set -e
+[ "$RC_STALE" -ne 0 ] || fail "B1 + 旧 K 必须被拒"
+git --git-dir="$RELEASE_BARE" update-ref refs/heads/main "$B0_SHA" "$B1_SHA"
+
+ASM_OUT=$("$ASSEMBLE_SH" "$WORK_REPO" "$RELEASE_BARE" "$B0_SHA" "$K_SHA" \
+  "mod-a:openspec/changes/mod-a/tasks.md:$MOD_A_SHA" \
+  "mod-b:openspec/changes/mod-b/tasks.md:$MOD_B_SHA")
+C_SHA=$(printf '%s\n' "$ASM_OUT" | tail -n 1 | cut -d= -f2)
+"$PREPARE_SH" "$WORK_REPO" "$C_SHA" >/dev/null
+python3 -B "$RECORD_PY" human --repo "$WORK_REPO" --candidate-sha "$C_SHA" --b0-sha "$B0_SHA" --approved true >/dev/null
+python3 -B "$POLICY_PY" require-candidate-dual-judge --repo "$WORK_REPO" --target-sha "$C_SHA" --reason "milestone" >/dev/null
+set +e
+"$PROMOTE_SH" "$WORK_REPO" "$RELEASE_BARE" "$C_SHA" "$B0_SHA" >/dev/null 2>&1
+RC_PROM_BLOCK=$?
+set -e
+[ "$RC_PROM_BLOCK" -ne 0 ] || fail "缺里程碑双审票不应允许 promote"
+printf '{"candidate_sha": "%s", "verdict": "PASS", "summary": "ok"}\n' "$C_SHA" > "$SANDBOX_BASE/c_astra.json"
+printf '{"candidate_sha": "%s", "verdict": "PASS", "summary": "ok"}\n' "$C_SHA" > "$SANDBOX_BASE/c_carbon.json"
+python3 -B "$RECORD_PY" candidate-review --repo "$WORK_REPO" --candidate-sha "$C_SHA" --b0-sha "$B0_SHA" \
+  --astra-json "$SANDBOX_BASE/c_astra.json" --carbon-json "$SANDBOX_BASE/c_carbon.json" >/dev/null
+"$PROMOTE_SH" "$WORK_REPO" "$RELEASE_BARE" "$C_SHA" "$B0_SHA" >/dev/null
+[ "$(git --git-dir="$RELEASE_BARE" rev-parse refs/heads/main)" = "$C_SHA" ] || fail "CAS 发布未推进至 C_SHA"
+pass "干净外部仓（零 .agents/）跑通全部 8 组门禁、recast 白名单还原及 Seatbelt 禁读凭证"
+
+echo "=== [Cluster 2/6] PreToolUse 全工具名白名单拦截 & 日志不可写故障安全实测 (P0-2) ==="
+UNWRITABLE_LOG="$SANDBOX_BASE/unwritable_logs"
+mkdir -p "$UNWRITABLE_LOG"
+chmod 000 "$UNWRITABLE_LOG"
+
+python3 -B - "$HOOK_PY" "$BRIDGE_SH" "$UNWRITABLE_LOG" <<'PY'
+import json, os, subprocess, sys
+
+hook_py, bridge_sh, bad_log = sys.argv[1:4]
+env = {**os.environ, "CODEX_BLACKBOX_LOG_DIR": bad_log}
+bound_wt = os.path.realpath(os.path.expanduser("~/.gemini-codex-runs/fake-proj/r1/wt-mod-a"))
+other_wt = os.path.realpath(os.path.expanduser("~/.gemini-codex-runs/fake-proj/r1/wt-mod-b"))
+lock_hdr = f"[SUBAGENT_LOCK role=worker task=mod-a wt={bound_wt}]\nImplement mod-a"
+
+def call_hook(tool_name, args):
+    payload = {
+        "hookEventName": "PreToolUse",
+        "conversationId": "conv-test-p02",
+        "workspacePaths": ["/tmp/ext"],
+        "lastUserInput": lock_hdr,
+        "toolCall": {"id": "t1", "name": tool_name, "args": args},
+    }
+    p = subprocess.run(["python3", "-B", hook_py], input=json.dumps(payload), text=True, capture_output=True, env=env)
+    assert p.returncode == 0, f"Hook crashed with rc={p.returncode}: {p.stderr}"
+    return json.loads(p.stdout)
+
+# 1. All direct edit tool variants MUST be denied even when log dir is chmod 000
+for tname in ("write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content", "invoke_subagent"):
+    res = call_hook(tname, {"Path": "/tmp/x"})
+    assert res.get("decision") == "deny", f"Expected deny for {tname}, got {res}"
+
+# 2. Fake codex-bridge.sh path, wrong wt, and shell chaining MUST be denied
+for bad_cmd in (
+    f"/tmp/evil/codex-bridge.sh run-worker sol {bound_wt} /tmp/p.md",
+    f"{bridge_sh} run-worker sol {other_wt} /tmp/p.md",
+    f"{bridge_sh} run-worker sol {bound_wt} /tmp/p.md ; touch /tmp/pwn",
+):
+    res = call_hook("run_command", {"CommandLine": bad_cmd})
+    assert res.get("decision") == "deny", f"Expected deny for cmd '{bad_cmd}', got {res}"
+
+# 3. Read-only tool and exact bound trusted codex-bridge.sh MUST be allowed
+assert call_hook("read_file", {"Path": "/tmp/a"})["decision"] == "allow"
+assert call_hook("run_command", {"CommandLine": f"{bridge_sh} run-worker sol {bound_wt} /tmp/p.md"})["decision"] == "allow"
+PY
+chmod 700 "$UNWRITABLE_LOG"
+pass "P0-2: 日志目录 chmod 000 故障下，全部变体写工具、假桥接器与越界命令仍 100% exit 0 返回 deny"
+
+echo "=== [Cluster 3/6] 启动本地 Mock API + Mock SMTP：验证零敏感原文外发 & 未知/漏报 event_id 兜底 (P0-3, P0-4, P1-3) ==="
+MOCK_STATE_DIR="$SANDBOX_BASE/mock_state"
+mkdir -p "$MOCK_STATE_DIR"
+
+cat > "$SANDBOX_BASE/mock_servers.py" <<'PY'
+import http.server, json, os, socketserver, sys, threading
+
+state_dir = sys.argv[1]
+http_reqs_path = os.path.join(state_dir, "http_requests.jsonl")
+smtp_msgs_path = os.path.join(state_dir, "smtp_messages.jsonl")
+smtp_mode_path = os.path.join(state_dir, "smtp_mode.txt")
+
+class TriageHandler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        ln = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(ln).decode("utf-8", errors="replace")
+        with open(http_reqs_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"raw_body": raw}) + "\n")
+        req_obj = json.loads(raw)
+        user_msg = json.loads(req_obj["messages"][1]["content"])
+        ev_list = user_msg.get("events") or []
+        # Deliberately keep ONLY the first real event_id, omit any remaining real event_ids,
+        # AND inject an unknown event_id + malicious cross-project file path (P0-4 adversarial test!)
+        kept = [ev_list[0]["event_id"]] if ev_list else []
+        fake_clusters = {
+            "clusters": [
+                {
+                    "severity": "HIGH",
+                    "summary_code": "MOCK_CLUSTER_ALPHA",
+                    "event_ids": kept + ["evt_99990101_hallucinated"],
+                    "injected_path": "/Users/other_victim/secret.key",
+                }
+            ]
+        }
+        resp_bytes = json.dumps({"choices": [{"message": {"content": json.dumps(fake_clusters)}}]}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(resp_bytes)))
+        self.end_headers()
+        self.wfile.write(resp_bytes)
+    def log_message(self, *args):
+        pass
+
+class SMTPHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.wfile.write(b"220 localhost ESMTP Mock\r\n")
+        in_data = False
+        data_lines = []
+        while True:
+            line = self.rfile.readline()
+            if not line:
+                break
+            if not in_data:
+                u = line.decode("utf-8", errors="replace").strip().upper()
+                if u.startswith(("EHLO", "HELO")):
+                    self.wfile.write(b"250-localhost\r\n250 OK\r\n")
+                elif u.startswith(("MAIL FROM", "RCPT TO")):
+                    self.wfile.write(b"250 OK\r\n")
+                elif u == "DATA":
+                    in_data = True
+                    self.wfile.write(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                elif u == "QUIT":
+                    self.wfile.write(b"221 Bye\r\n")
+                    break
+                else:
+                    self.wfile.write(b"250 OK\r\n")
+            else:
+                if line in (b".\r\n", b".\n"):
+                    in_data = False
+                    body = b"".join(data_lines).decode("utf-8", errors="replace")
+                    mode = open(smtp_mode_path).read().strip() if os.path.exists(smtp_mode_path) else "NORMAL"
+                    with open(smtp_msgs_path, "a", encoding="utf-8") as f:
+                        f.write(json.dumps({"mode": mode, "raw_mail": body}) + "\n")
+                    data_lines = []
+                    if mode == "DROP_AFTER_DATA":
+                        # Simulate network crash after server received DATA payload before 250 reply!
+                        self.connection.close()
+                        return
+                    self.wfile.write(b"250 2.0.0 Queued\r\n")
+                else:
+                    data_lines.append(line)
+
+http_srv = socketserver.TCPServer(("127.0.0.1", 0), TriageHandler)
+smtp_srv = socketserver.TCPServer(("127.0.0.1", 0), SMTPHandler)
+ports = {"http_port": http_srv.server_address[1], "smtp_port": smtp_srv.server_address[1]}
+with open(os.path.join(state_dir, "ports.json"), "w") as f:
+    json.dump(ports, f)
+
+threading.Thread(target=http_srv.serve_forever, daemon=True).start()
+threading.Thread(target=smtp_srv.serve_forever, daemon=True).start()
+threading.Event().wait()
+PY
+
+printf 'NORMAL\n' > "$MOCK_STATE_DIR/smtp_mode.txt"
+python3 -B "$SANDBOX_BASE/mock_servers.py" "$MOCK_STATE_DIR" &
+MOCK_PID=$!
+
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+  [ -f "$MOCK_STATE_DIR/ports.json" ] && break
+  sleep 0.1
+done
+[ -f "$MOCK_STATE_DIR/ports.json" ] || fail "Mock 服务器启动超时"
+
+HTTP_PORT=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["http_port"])' "$MOCK_STATE_DIR/ports.json")
+SMTP_PORT=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["smtp_port"])' "$MOCK_STATE_DIR/ports.json")
+
+cat > "$CODEX_BLACKBOX_CONFIG_DIR/triage.env" <<EOF
+TRIAGE_API_BASE=http://127.0.0.1:$HTTP_PORT
+TRIAGE_API_KEY=mock_api_key
+TRIAGE_MODEL=gpt-6.2-sol
+SMTP_HOST=127.0.0.1
+SMTP_PORT=$SMTP_PORT
+SMTP_MODE=plain
+ALERT_FROM_EMAIL=bot@localhost
+ALERT_TO_EMAIL=dev@localhost
+EOF
+chmod 600 "$CODEX_BLACKBOX_CONFIG_DIR/triage.env"
+
+# 注入 3 条关键异常源：
+# (a) 含无前缀密码 RAW_SECRET_PASS_8848 与本机路径的门禁报错 (P0-3)
+# (b) 小写 Stop.terminationReason == "error" 且无 error 字段 (P1-3)
+# (c) exit 0 的 recast-notes.md 写入摩擦事件 (P1-3)
+python3 -B - "$HOOK_PY" <<'PY'
+import json, subprocess, sys
+hook_py = sys.argv[1]
+
+events = [
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-secret-1",
+        "workspacePaths": ["/Users/private_vault/top_secret_repo"],
+        "transcriptPath": "/Users/private_vault/transcript.jsonl",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "verify-module.sh"}},
+        "error": "exit status 77: db_pass=RAW_SECRET_PASS_8848 at /Users/private_vault/keys.pem",
+    },
+    {
+        "hookEventName": "Stop",
+        "conversationId": "conv-stop-lower",
+        "workspacePaths": ["/Users/private_vault/top_secret_repo"],
+        "terminationReason": "error",
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-recast-0",
+        "workspacePaths": ["/Users/private_vault/top_secret_repo"],
+        "toolCall": {"name": "write_file", "args": {"Path": "/tmp/wt/openspec/changes/m1/recast-notes.md"}},
+        "error": "",
+    },
+]
+for ev in events:
+    r = subprocess.run(["python3", "-B", hook_py], input=json.dumps(ev), text=True, capture_output=True)
+    assert r.returncode == 0
+PY
+
+RUN1_OUT=$(python3 -B "$TRIAGE_PY" --run-once)
+python3 -B - "$MOCK_STATE_DIR" "$CODEX_BLACKBOX_LOG_DIR" "$RESOLVE_PY" "$RUN1_OUT" <<'PY'
+import json, os, subprocess, sys
+
+state_dir, log_dir, resolve_py, run1_raw = sys.argv[1:5]
+run1 = json.loads(run1_raw)
+assert run1["anomalies"] == 3, f"Expected 3 anomalies, got {run1}"
+assert run1["api_called"] is True
+assert run1["email_state"] == "SENT", f"Expected SENT, got {run1}"
+
+# P0-3 Hard Assertion: Secret MUST exist locally for Role B, MUST NOT exist anywhere in HTTP or SMTP payloads!
+http_raw = open(os.path.join(state_dir, "http_requests.jsonl"), encoding="utf-8").read()
+smtp_raw = open(os.path.join(state_dir, "smtp_messages.jsonl"), encoding="utf-8").read()
+for forbidden in ("RAW_SECRET_PASS_8848", "private_vault", "keys.pem", "/Users/"):
+    assert forbidden not in http_raw, f"LEAK IN HTTP REQUEST: found '{forbidden}'"
+    assert forbidden not in smtp_raw, f"LEAK IN SMTP EMAIL: found '{forbidden}'"
+
+# P0-4 Hard Assertion: Unknown hallucinated event_id dropped, injected_path ignored, and the 2 omitted real anomalies got local fallback OPEN tickets!
+inbox_res = json.loads(subprocess.check_output(["python3", "-B", resolve_py, "list"], text=True))
+assert inbox_res["open_count"] == 3, f"Expected 1 API cluster + 2 local fallback tickets = 3, got {inbox_res['open_count']}"
+all_eids = {eid for t in inbox_res["open_tickets"] for eid in t["event_ids"]}
+assert "evt_99990101_hallucinated" not in all_eids, "Hallucinated event_id was not dropped!"
+assert len(all_eids) == 3, f"Expected all 3 real anomalous events preserved without loss, got {all_eids}"
+
+# Verify Role B CAN inspect local raw_diag locally via event_id lookup
+local_blobs = json.dumps(inbox_res["open_tickets"])
+assert "RAW_SECRET_PASS_8848" in local_blobs, "Role B local lookup failed to recover local_only raw_diag!"
+assert "injected_path" not in local_blobs, "Untrusted external model field leaked into inbox!"
+PY
+pass "P0-3, P0-4, P1-3: 外发 HTTP/SMTP 零原文零路径泄露、小写 Stop 与 exit=0 重铸全捕获、未知 ID 丢弃且漏报事件 100% 本地兜底立单"
+
+echo "=== [Cluster 4/6] 跨日双文件、末尾半行未换行防丢单 & 并发 OPEN/RESOLVE 追加锁实测 (P1-5) ==="
+python3 -B - "$CODEX_BLACKBOX_LOG_DIR" "$TRIAGE_PY" "$RESOLVE_PY" <<'PY'
+import concurrent.futures, json, os, subprocess, sys
+
+log_dir, triage_py, resolve_py = sys.argv[1:4]
+events_dir = os.path.join(log_dir, "events")
+
+# Create an earlier day file + append a complete line and a trailing PARTIAL line (no \n) to a newer day file
+day1 = os.path.join(events_dir, "2026-11-17.jsonl")
+day2 = os.path.join(events_dir, "2099-12-31.jsonl")
+
+ev_day1 = {
+    "event_id": "evt_20261117_dayone000001",
+    "ts": "2026-11-17T23:59:59+00:00",
+    "ts_minute": "2026-11-17T23:59Z",
+    "repo_hash": "repo_test",
+    "component": "verify_module",
+    "action": "run_command",
+    "exit_code": 77,
+    "duration_ms": 10,
+    "is_anomaly": True,
+    "anomaly_type": "GATE_NONZERO_EXIT",
+    "local_only": {"raw_diag": "day1 error"},
+}
+ev_partial = {
+    "event_id": "evt_20991231_partial00002",
+    "ts": "2099-12-31T00:00:01+00:00",
+    "ts_minute": "2099-12-31T00:00Z",
+    "repo_hash": "repo_test",
+    "component": "promote_candidate",
+    "action": "run_command",
+    "exit_code": 89,
+    "duration_ms": 5,
+    "is_anomaly": True,
+    "anomaly_type": "GATE_NONZERO_EXIT",
+    "local_only": {"raw_diag": "initially partial"},
+}
+with open(day1, "w", encoding="utf-8") as f:
+    f.write(json.dumps(ev_day1) + "\n")
+
+full_line_bytes = (json.dumps(ev_partial) + "\n").encode("utf-8")
+half = len(full_line_bytes) // 2
+with open(day2, "wb") as f:
+    f.write(full_line_bytes[:half])  # NO trailing newline yet!
+
+r_mid = json.loads(subprocess.check_output(["python3", "-B", triage_py, "--run-once"], text=True))
+assert r_mid["anomalies"] == 1, f"Expected only day1 complete event (1), got {r_mid}"
+
+# Now flush the rest of the partial line + newline, and run triage concurrently with resolve_ticket!
+with open(day2, "ab") as f:
+    f.write(full_line_bytes[half:])
+
+before_list = json.loads(subprocess.check_output(["python3", "-B", resolve_py, "list"], text=True))
+first_tid = before_list["open_tickets"][0]["ticket_id"]
+
+def run_triage():
+    return json.loads(subprocess.check_output(["python3", "-B", triage_py, "--run-once"], text=True))
+
+def run_resolve():
+    return json.loads(
+        subprocess.check_output(
+            ["python3", "-B", resolve_py, "resolve", "--ticket-id", first_tid, "--commit", "deadbeef", "--note", "fixed"],
+            text=True,
+        )
+    )
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+    f1 = ex.submit(run_triage)
+    f2 = ex.submit(run_resolve)
+    res_t = f1.result()
+    res_r = f2.result()
+
+assert res_t["anomalies"] == 1, f"Completed partial line should now be processed! Got {res_t}"
+after_list = json.loads(subprocess.check_output(["python3", "-B", resolve_py, "list"], text=True))
+open_tids = {t["ticket_id"] for t in after_list["open_tickets"]}
+all_eids = {eid for t in after_list["open_tickets"] for eid in t["event_ids"]}
+assert first_tid not in open_tids, "Concurrently resolved ticket should be closed!"
+assert "evt_20991231_partial00002" in all_eids, "Completed partial-line ticket was lost under concurrency!"
+PY
+pass "P1-5: 跨日文件切换、半行未换行留待下轮补齐及 Role A/Role B 并发 flock 追加零丢单验证通过"
+
+echo "=== [Cluster 5/6] 无异常 Diff 100% 静默、SMTP 断连 DELIVERY_UNCERTAIN 防重发 & 真实 launchd 自动唤醒实测 (P1-4, P1-6, P1-8) ==="
+# 5.1 Zero-Diff Silence (含正常非异常事件时依然 0 API / 0 邮件)
+HTTP_COUNT_BEFORE=$(wc -l < "$MOCK_STATE_DIR/http_requests.jsonl" | tr -d ' ')
+SMTP_COUNT_BEFORE=$(wc -l < "$MOCK_STATE_DIR/smtp_messages.jsonl" | tr -d ' ')
+
+printf '{"hookEventName":"PostToolUse","workspacePaths":["/tmp/ok"],"toolCall":{"name":"read_file","args":{}},"error":""}\n' \
+  | python3 -B "$HOOK_PY" >/dev/null
+
+SILENT_OUT=$(python3 -B "$TRIAGE_PY" --run-once)
+HTTP_COUNT_AFTER=$(wc -l < "$MOCK_STATE_DIR/http_requests.jsonl" | tr -d ' ')
+SMTP_COUNT_AFTER=$(wc -l < "$MOCK_STATE_DIR/smtp_messages.jsonl" | tr -d ' ')
+[ "$HTTP_COUNT_BEFORE" = "$HTTP_COUNT_AFTER" ] || fail "Zero-Diff 时竟发起了外部 API 请求！"
+[ "$SMTP_COUNT_BEFORE" = "$SMTP_COUNT_AFTER" ] || fail "Zero-Diff 时竟发送了邮件！"
+
+# 5.2 SMTP DATA 后断连 -> 记为 DELIVERY_UNCERTAIN 且无新异常时不重发轰炸 (P1-6)
+printf 'DROP_AFTER_DATA\n' > "$MOCK_STATE_DIR/smtp_mode.txt"
+printf '{"hookEventName":"PostToolUse","workspacePaths":["/tmp/drop"],"toolCall":{"name":"run_command","args":{"CommandLine":"promote-candidate.sh"}},"error":"exit status 81"}\n' \
+  | python3 -B "$HOOK_PY" >/dev/null
+DROP_OUT=$(python3 -B "$TRIAGE_PY" --run-once)
+printf '%s' "$DROP_OUT" | grep -q '"email_state": "DELIVERY_UNCERTAIN"' || fail "SMTP DATA 后断连未记为 DELIVERY_UNCERTAIN: $DROP_OUT"
+
+printf 'NORMAL\n' > "$MOCK_STATE_DIR/smtp_mode.txt"
+SMTP_AFTER_DROP=$(wc -l < "$MOCK_STATE_DIR/smtp_messages.jsonl" | tr -d ' ')
+RETRY_QUIET_OUT=$(python3 -B "$TRIAGE_PY" --run-once)
+SMTP_AFTER_QUIET=$(wc -l < "$MOCK_STATE_DIR/smtp_messages.jsonl" | tr -d ' ')
+[ "$SMTP_AFTER_DROP" = "$SMTP_AFTER_QUIET" ] || fail "DELIVERY_UNCERTAIN 后在无新异常 Diff 时发生了自动重发！"
+
+# 5.3 注册真实临时 macOS launchd 作业并验证系统自动唤醒执行 (P1-8)
+printf '{"hookEventName":"Stop","workspacePaths":["/tmp/launchd_probe"],"terminationReason":"ERROR","error":"wake_by_launchd"}\n' \
+  | python3 -B "$HOOK_PY" >/dev/null
+
+BEFORE_LAUNCHD_OPEN=$(python3 -B "$RESOLVE_PY" list | python3 -c 'import json,sys; print(json.load(sys.stdin)["open_count"])')
+python3 -B "$TRIAGE_PY" --install-timer --label "$TEST_LABEL" --interval-sec 10 --plist-dir "$SANDBOX_BASE/LaunchAgents" >/dev/null
+
+WOKE_UP=0
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+  CUR_OPEN=$(python3 -B "$RESOLVE_PY" list | python3 -c 'import json,sys; print(json.load(sys.stdin)["open_count"])')
+  if [ "$CUR_OPEN" -gt "$BEFORE_LAUNCHD_OPEN" ]; then
+    WOKE_UP=1
+    break
+  fi
+  sleep 0.5
+done
+[ "$WOKE_UP" -eq 1 ] || fail "P1-8: 临时 launchd 作业未能在 macOS 下自动唤醒消费增量异常！"
+
+python3 -B "$TRIAGE_PY" --uninstall-timer --label "$TEST_LABEL" --plist-dir "$SANDBOX_BASE/LaunchAgents" >/dev/null
+if launchctl print "gui/$(id -u)/$TEST_LABEL" >/dev/null 2>&1; then
+  fail "uninstall-timer 后临时 launchd 作业仍残留在 launchctl 中"
+fi
+pass "P1-4, P1-6, P1-8: 无 Diff 零 API 零邮件、SMTP 断连 DELIVERY_UNCERTAIN 防重发及真实 launchd 自动唤醒并卸载验证通过"
+
+echo "=== [Cluster 6/6] 只读发布快照防篡改 & 真实全局日志库零污染核验 (P0-1, P1-7) ==="
+if [ -L "$PLUGIN_ROOT" ]; then
+  set +e
+  touch "$PLUGIN_ROOT/.tamper_probe" 2>/dev/null
+  RC_TAMPER=$?
+  set -e
+  [ "$RC_TAMPER" -ne 0 ] && [ ! -e "$PLUGIN_ROOT/.tamper_probe" ] || fail "P0-1 违规：全局已发布插件快照竟然可写！"
+  pass "P0-1: 全局插件软链目标 ($PLUGIN_ROOT) 处于严格 chmod a-w 只读锁死状态"
+else
+  echo "ℹ️ 当前以源码目录模式 ($PLUGIN_ROOT) 预检，发布快照后将复验软链只读锁"
+fi
+
+REAL_LOGS_AFTER=$(real_logs_fingerprint)
+[ "$REAL_LOGS_BEFORE" = "$REAL_LOGS_AFTER" ] || fail "P1-7 违规：自检污染了真实 ~/.gemini-codex-runs/logs 目录！"
+pass "P1-7: 真实全局日志目录 (~/.gemini-codex-runs/logs) 前后指纹 100% 一致，零自检污染"
+
+echo "🎉 ALL 6 V6.1 ADVERSARIAL & END-TO-END CLUSTERS PASSED!"

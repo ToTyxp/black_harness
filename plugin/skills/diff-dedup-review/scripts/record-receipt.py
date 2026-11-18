@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Record structured candidate dual-judge receipts and human pre-promotion receipts.
+Note: Module receipts (fast-gate & dual-judge) are issued exclusively by verify-module.sh after executing K's checks."""
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import sys
+
+HEX40 = re.compile(r"^[0-9a-f]{40}$")
+
+
+def ensure_hex40(val: str, label: str):
+    if not HEX40.match(val):
+        sys.stderr.write(f"Error: {label} must be an immutable 40-char commit SHA, got '{val}'\n")
+        sys.exit(64)
+
+
+def load_judge_json(path: str, expected_key: str, expected_sha: str, seat_name: str) -> dict:
+    if not os.path.isfile(path):
+        sys.stderr.write(f"RECEIPT_REJECT: Missing {seat_name} JSON file: {path}\n")
+        sys.exit(65)
+    try:
+        data = json.load(open(path, encoding="utf-8"))
+    except Exception as exc:
+        sys.stderr.write(f"RECEIPT_REJECT: Invalid JSON in {seat_name} ({path}): {exc}\n")
+        sys.exit(65)
+    if data.get(expected_key) != expected_sha:
+        sys.stderr.write(
+            f"RECEIPT_REJECT: {seat_name} SHA mismatch: expected {expected_key}={expected_sha}, got {data.get(expected_key)!r}\n"
+        )
+        sys.exit(66)
+    if data.get("verdict") != "PASS":
+        sys.stderr.write(f"RECEIPT_REJECT: {seat_name} verdict is not PASS: {data.get('verdict')!r}\n")
+        sys.exit(67)
+    return data
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="kind", required=True)
+
+    p_crev = sub.add_parser("candidate-review")
+    p_crev.add_argument("--repo", required=True)
+    p_crev.add_argument("--candidate-sha", required=True)
+    p_crev.add_argument("--b0-sha", required=True)
+    p_crev.add_argument("--astra-json", required=True)
+    p_crev.add_argument("--carbon-json", required=True)
+
+    p_hum = sub.add_parser("human")
+    p_hum.add_argument("--repo", required=True)
+    p_hum.add_argument("--candidate-sha", required=True)
+    p_hum.add_argument("--b0-sha", required=True)
+    p_hum.add_argument("--approved", choices=["true", "false"], required=True)
+    p_hum.add_argument("--note", default="")
+
+    args = parser.parse_args()
+    git_dir = os.path.join(os.path.realpath(args.repo), ".git")
+    out_dir = os.path.join(git_dir, "gate-receipts", "candidates")
+    os.makedirs(out_dir, exist_ok=True)
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+
+    if args.kind == "candidate-review":
+        ensure_hex40(args.candidate_sha, "candidate-sha")
+        ensure_hex40(args.b0_sha, "b0-sha")
+        astra = load_judge_json(args.astra_json, "candidate_sha", args.candidate_sha, "astra_xhigh")
+        carbon = load_judge_json(args.carbon_json, "candidate_sha", args.candidate_sha, "carbon_high")
+        path = os.path.join(out_dir, f"{args.candidate_sha}.dual-judge.json")
+        payload = {
+            "candidate_sha": args.candidate_sha,
+            "b0_sha": args.b0_sha,
+            "verdict": "PASS",
+            "seats": {
+                "astra_xhigh": {"verdict": "PASS", "summary": astra.get("summary", "")},
+                "carbon_high": {"verdict": "PASS", "summary": carbon.get("summary", "")},
+            },
+            "recorded_at": now,
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        print(path)
+
+    elif args.kind == "human":
+        ensure_hex40(args.candidate_sha, "candidate-sha")
+        ensure_hex40(args.b0_sha, "b0-sha")
+        path = os.path.join(out_dir, f"{args.candidate_sha}.human.json")
+        payload = {
+            "candidate_sha": args.candidate_sha,
+            "b0_sha": args.b0_sha,
+            "approved": args.approved == "true",
+            "note": args.note,
+            "recorded_at": now,
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        print(path)
+
+
+if __name__ == "__main__":
+    main()
