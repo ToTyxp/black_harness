@@ -172,6 +172,10 @@ if [ "$ENABLE_GATEWAY" -eq 1 ] || [ "$WAS_GW_LOADED" -eq 1 ]; then
     if [ "$HAD_GW_PLIST" -eq 1 ] && [ "$WAS_GW_LOADED" -eq 1 ]; then
       cp "$ROLLBACK_TMP/prev_gw.plist" "$GW_PLIST_PATH"
       launchctl bootout "gui/$(id -u)/$GW_LABEL" >/dev/null 2>&1 || true
+      for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        launchctl print "gui/$(id -u)/$GW_LABEL" >/dev/null 2>&1 || break
+        sleep 0.1
+      done
       launchctl bootstrap "gui/$(id -u)" "$GW_PLIST_PATH" >/dev/null 2>&1 || true
     else
       launchctl bootout "gui/$(id -u)/$GW_LABEL" >/dev/null 2>&1 || true

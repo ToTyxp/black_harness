@@ -1732,7 +1732,14 @@ def install_launchd_agent(
     }
 
     domain = f"gui/{os.getuid()}"
-    subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{label}"], capture_output=True, timeout=10)
+    svc_target = f"{domain}/{label}"
+    subprocess.run(["/bin/launchctl", "bootout", svc_target], capture_output=True, timeout=10)
+    for _ in range(30):
+        chk = subprocess.run(["/bin/launchctl", "print", svc_target], capture_output=True, timeout=5)
+        if chk.returncode != 0:
+            break
+        time.sleep(0.1)
+
     try:
         control_rpc(gw_dir, {"cmd": "shutdown"}, timeout=1.5)
     except GatewayError:
@@ -1775,7 +1782,14 @@ def uninstall_launchd_agent(
     agents_dir = Path(plist_dir or (Path.home() / "Library/LaunchAgents"))
     plist_path = agents_dir / f"{label}.plist"
     domain = f"gui/{os.getuid()}"
-    subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{label}"], capture_output=True, timeout=10)
+    svc_target = f"{domain}/{label}"
+    subprocess.run(["/bin/launchctl", "bootout", svc_target], capture_output=True, timeout=10)
+    for _ in range(30):
+        chk = subprocess.run(["/bin/launchctl", "print", svc_target], capture_output=True, timeout=5)
+        if chk.returncode != 0:
+            break
+        time.sleep(0.1)
+
     try:
         control_rpc(gw_dir, {"cmd": "shutdown"}, timeout=1.5)
     except GatewayError:
