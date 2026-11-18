@@ -3,15 +3,77 @@
 # 全程在独立 CODEX_BLACKBOX_LOG_DIR 与 CODEX_BLACKBOX_CONFIG_DIR 隔离运行，结束后硬断言真实日志目录零污染。
 #
 # 用法:
-#   ./scripts/selftest-v6.sh [--plugin-root <dir>]
+#   ./scripts/selftest-v6.sh [--plugin-root <dir> | --target-sha <40-char-SHA>]
 
 set -eu
 
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 DEFAULT_GLOBAL_LINK="$HOME/.gemini/config/plugins/codex-blackbox"
+ARG_MODE="${1:-}"
+ARG_VAL="${2:-}"
+TARGET_SHA_TESTED=""
 
-if [ "${1:-}" = "--plugin-root" ] && [ -n "${2:-}" ]; then
-  PLUGIN_ROOT=$(python3 -c 'import os,sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$2")
+fail() {
+  echo "❌ SELFTEST_V6_FAIL: $1" >&2
+  exit 1
+}
+
+pass() {
+  echo "✅ SELFTEST_V6_PASS: $1"
+}
+
+# P1-7 Preflight: 计算真实全局日志目录与宿主 ~/.codex/.env 快照，确保自检全程零污染
+real_logs_fingerprint() {
+  python3 - "$HOME/.gemini-codex-runs/logs" <<'PY'
+import hashlib, os, sys
+root = os.path.realpath(os.path.expanduser(sys.argv[1]))
+if not os.path.exists(root):
+    print("ABSENT")
+    sys.exit(0)
+h = hashlib.sha256()
+for dp, dns, fns in os.walk(root):
+    dns.sort()
+    for fn in sorted(fns):
+        p = os.path.join(dp, fn)
+        st = os.lstat(p)
+        h.update(f"{os.path.relpath(p, root)}:{st.st_size}:{st.st_mtime_ns}\n".encode())
+print(h.hexdigest())
+PY
+}
+
+real_codex_env_fingerprint() {
+  python3 - "$HOME/.codex/.env" <<'PY'
+import hashlib, os, sys
+p = os.path.expanduser(sys.argv[1])
+if not os.path.exists(p):
+    print("ABSENT")
+else:
+    print(hashlib.sha256(open(p, "rb").read()).hexdigest())
+PY
+}
+
+REAL_LOGS_BEFORE=$(real_logs_fingerprint)
+REAL_CODEX_ENV_BEFORE=$(real_codex_env_fingerprint)
+
+SANDBOX_BASE=$(mktemp -d "${TMPDIR:-/tmp}/v6-selftest.XXXXXX")
+export CODEX_BLACKBOX_LOG_DIR="$SANDBOX_BASE/isolated_logs"
+export CODEX_BLACKBOX_CONFIG_DIR="$SANDBOX_BASE/isolated_config"
+export CODEX_BLACKBOX_ALLOW_LOCAL_MOCK=1
+
+if [ "$ARG_MODE" = "--plugin-root" ] && [ -n "$ARG_VAL" ]; then
+  PLUGIN_ROOT=$(python3 -c 'import os,sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$ARG_VAL")
+elif [ "$ARG_MODE" = "--target-sha" ] && [ -n "$ARG_VAL" ]; then
+  printf '%s' "$ARG_VAL" | grep -Eq '^[0-9a-f]{40}$' || fail "--target-sha 必须为 40 位固定 Commit SHA"
+  TARGET_SHA_TESTED="$ARG_VAL"
+  PLUGIN_ROOT="$SANDBOX_BASE/target-sha-plugin"
+  mkdir -p "$PLUGIN_ROOT"
+  git -C "$REPO_ROOT" archive "${TARGET_SHA_TESTED}:plugin" | tar -x -C "$PLUGIN_ROOT"
+  chmod +x "$PLUGIN_ROOT"/scripts/*.py \
+    "$PLUGIN_ROOT"/switcher/*.py \
+    "$PLUGIN_ROOT"/skills/bbx-codex/scripts/*.sh \
+    "$PLUGIN_ROOT"/skills/bbx-gate/scripts/*.sh \
+    "$PLUGIN_ROOT"/skills/bbx-gate/scripts/*.py 2>/dev/null || true
+  chmod -R a-w "$PLUGIN_ROOT"
 elif [ -e "$DEFAULT_GLOBAL_LINK/plugin.json" ]; then
   PLUGIN_ROOT="$DEFAULT_GLOBAL_LINK"
 else
@@ -31,54 +93,26 @@ HOOK_PY="$PLUGIN_ROOT/scripts/plugin_hook.py"
 TRIAGE_PY="$PLUGIN_ROOT/scripts/triage_mailer.py"
 RESOLVE_PY="$PLUGIN_ROOT/scripts/resolve_ticket.py"
 BBX_CTL_PY="$PLUGIN_ROOT/scripts/bbx_ctl.py"
-
-fail() {
-  echo "❌ SELFTEST_V6_FAIL: $1" >&2
-  exit 1
-}
-
-pass() {
-  echo "✅ SELFTEST_V6_PASS: $1"
-}
-
-# P1-7 Preflight: 计算真实全局日志目录快照，确保自检全程零污染真实日志库
-real_logs_fingerprint() {
-  python3 - "$HOME/.gemini-codex-runs/logs" <<'PY'
-import hashlib, os, sys
-root = os.path.realpath(os.path.expanduser(sys.argv[1]))
-if not os.path.exists(root):
-    print("ABSENT")
-    sys.exit(0)
-h = hashlib.sha256()
-for dp, dns, fns in os.walk(root):
-    dns.sort()
-    for fn in sorted(fns):
-        p = os.path.join(dp, fn)
-        st = os.lstat(p)
-        h.update(f"{os.path.relpath(p, root)}:{st.st_size}:{st.st_mtime_ns}\n".encode())
-print(h.hexdigest())
-PY
-}
-
-REAL_LOGS_BEFORE=$(real_logs_fingerprint)
-
-SANDBOX_BASE=$(mktemp -d "${TMPDIR:-/tmp}/v6-selftest.XXXXXX")
-export CODEX_BLACKBOX_LOG_DIR="$SANDBOX_BASE/isolated_logs"
-export CODEX_BLACKBOX_CONFIG_DIR="$SANDBOX_BASE/isolated_config"
-export CODEX_BLACKBOX_ALLOW_LOCAL_MOCK=1
+GATEWAY_PY="$PLUGIN_ROOT/scripts/codex_net_gateway.py"
+SWITCHER_PY="$PLUGIN_ROOT/switcher/proxy_switcher.py"
 
 RELEASE_BARE="$SANDBOX_BASE/release.git"
 WORK_REPO="$SANDBOX_BASE/external-clean-repo"
 USER_CHECKOUT="$SANDBOX_BASE/user-checkout"
 TEST_LABEL="com.gemini-codex.selftest.$$"
 MOCK_PID=""
+GW_MOCK_PID=""
+TEST_GW_PID=""
+ROGUE_PORT_PID=""
 WT_CREATED=""
 
 cleanup() {
-  if [ -n "$MOCK_PID" ]; then
-    kill "$MOCK_PID" 2>/dev/null || true
-    wait "$MOCK_PID" 2>/dev/null || true
-  fi
+  for pid_var in "$MOCK_PID" "$TEST_GW_PID" "$GW_MOCK_PID" "$ROGUE_PORT_PID"; do
+    if [ -n "$pid_var" ]; then
+      kill "$pid_var" 2>/dev/null || true
+      wait "$pid_var" 2>/dev/null || true
+    fi
+  done
   python3 -B "$TRIAGE_PY" --uninstall-timer --label "$TEST_LABEL" --plist-dir "$SANDBOX_BASE/LaunchAgents" >/dev/null 2>&1 || true
   if [ -n "$WT_CREATED" ] && [ -d "$WORK_REPO" ]; then
     "$WORKTREE_SH" cleanup "$WORK_REPO" "$WT_CREATED" >/dev/null 2>&1 || true
@@ -91,11 +125,178 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "=== [Cluster 1/6] 干净外部仓库（零 .agents/）跑通 V5.1 八大门禁 + recast + 禁读凭证实测 (P1-2, P0-3) ==="
+echo "=== [Cluster 1/8] 干净外部仓库（零 .agents/）跑通 V5.1 八大门禁 + recast + 禁读凭证实测 (P1-2, P0-3) ==="
 mkdir -p "$CODEX_BLACKBOX_CONFIG_DIR" "$CODEX_BLACKBOX_LOG_DIR"
 chmod 700 "$CODEX_BLACKBOX_CONFIG_DIR" "$CODEX_BLACKBOX_LOG_DIR"
 printf 'TRIAGE_API_KEY=SUPER_SECRET_ENV_KEY_999\nSMTP_PASS=SUPER_SECRET_SMTP_PASS_999\n' > "$CODEX_BLACKBOX_CONFIG_DIR/triage.env"
 chmod 600 "$CODEX_BLACKBOX_CONFIG_DIR/triage.env"
+
+# 启动全隔离本地回环 HTTPS/WSS 源站 + 多地区 SOCKS5h Mock 代理 + 受测智能网关（全程零公网依赖）
+GW_TLS_DIR="$SANDBOX_BASE/gw_tls"
+mkdir -p "$GW_TLS_DIR"
+/usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+  -keyout "$GW_TLS_DIR/key.pem" -out "$GW_TLS_DIR/ca.pem" \
+  -subj "/CN=chatgpt.com" -addext "subjectAltName=DNS:chatgpt.com" >/dev/null 2>&1
+
+GW_MOCK_STATE="$SANDBOX_BASE/gw_mock_state.json"
+cat > "$GW_MOCK_STATE" <<'EOF'
+{
+  "us_fast": {"loc": "US", "colo": "SJC", "delay_ms": 5, "ws_broken": false},
+  "sg_ws_bad": {"loc": "SG", "colo": "SIN", "delay_ms": 10, "ws_broken": true},
+  "xingyun": {"loc": "SG", "colo": "SIN", "delay_ms": 25, "ws_broken": false},
+  "clash": {"loc": "AU", "colo": "SYD", "delay_ms": 65, "ws_broken": false}
+}
+EOF
+
+cat > "$SANDBOX_BASE/gw_mock_upstreams.py" <<'PY'
+import http.server, json, os, socket, socketserver, ssl, sys, threading, time
+
+state_file, cert_file, key_file, out_ports_file = sys.argv[1:5]
+BIND_ADDR = "127.0.0.1"
+port_to_proxy = {}
+map_lock = threading.Lock()
+
+def load_state():
+    with open(state_file, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+class OriginHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, fmt, *args):
+        return
+    def _proxy_meta(self):
+        peer_port = self.client_address[1]
+        with map_lock:
+            pname = port_to_proxy.get(peer_port, "unknown")
+        st = load_state().get(pname, {"loc": "US", "colo": "UNK", "ws_broken": False})
+        return pname, st
+    def do_GET(self):
+        pname, st = self._proxy_meta()
+        delay = float(st.get("delay_ms", 0)) / 1000.0
+        if delay > 0:
+            time.sleep(delay)
+        if self.path.startswith("/cdn-cgi/trace"):
+            body = f"h=chatgpt.com\nip=203.0.113.9\nloc={st['loc']}\ncolo={st.get('colo','SIN')}\n".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.startswith("/backend-api/codex/responses"):
+            if st.get("ws_broken") or self.headers.get("Upgrade", "").lower() != "websocket":
+                self.send_response(502)
+            else:
+                self.send_response(401)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+        elif self.path.startswith("/echo"):
+            body = f"TUNNEL_OK:{pname}:{st['loc']}".encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+class ThreadedTLSServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(certfile=cert_file, keyfile=key_file)
+origin_srv = ThreadedTLSServer((BIND_ADDR, 0), OriginHandler)
+origin_srv.socket = ctx.wrap_socket(origin_srv.socket, server_side=True)
+origin_port = origin_srv.server_address[1]
+threading.Thread(target=origin_srv.serve_forever, daemon=True).start()
+
+def make_socks_server(pname):
+    class SocksHandler(socketserver.BaseRequestHandler):
+        def handle(self):
+            st = load_state().get(pname, {})
+            if st.get("drop_dial"):
+                return
+            hdr = self.request.recv(2)
+            if len(hdr) < 2 or hdr[0] != 0x05:
+                return
+            self.request.recv(hdr[1])
+            self.request.sendall(b"\x05\x00")
+            req = self.request.recv(4)
+            if len(req) < 4 or req[1] != 0x01 or req[3] != 0x03:
+                self.request.sendall(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+                return
+            dlen = self.request.recv(1)[0]
+            _dom = self.request.recv(dlen)
+            _port = self.request.recv(2)
+            up = socket.create_connection((BIND_ADDR, origin_port), timeout=3.0)
+            local_p = up.getsockname()[1]
+            with map_lock:
+                port_to_proxy[local_p] = pname
+            self.request.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+            def pipe(a, b):
+                try:
+                    while True:
+                        d = a.recv(16384)
+                        if not d:
+                            break
+                        b.sendall(d)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        b.shutdown(socket.SHUT_WR)
+                    except Exception:
+                        pass
+            t = threading.Thread(target=pipe, args=(self.request, up), daemon=True)
+            t.start()
+            pipe(up, self.request)
+            t.join(timeout=2.0)
+            up.close()
+
+    class ThreadedTCP(socketserver.ThreadingMixIn, socketserver.TCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    srv = ThreadedTCP((BIND_ADDR, 0), SocksHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv.server_address[1]
+
+upstreams = []
+for name, label in [("us_fast", "USFast"), ("sg_ws_bad", "SGBadWS"), ("xingyun", "星云"), ("clash", "Clash")]:
+    p = make_socks_server(name)
+    upstreams.append({"name": name, "label": label, "host": BIND_ADDR, "port": p, "dial_scheme": "socks5h"})
+
+with open(out_ports_file, "w", encoding="utf-8") as f:
+    json.dump({"origin_port": origin_port, "upstreams": upstreams}, f)
+
+threading.Event().wait()
+PY
+
+python3 -B "$SANDBOX_BASE/gw_mock_upstreams.py" "$GW_MOCK_STATE" "$GW_TLS_DIR/ca.pem" "$GW_TLS_DIR/key.pem" "$SANDBOX_BASE/gw_upstreams.json" &
+GW_MOCK_PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  [ -f "$SANDBOX_BASE/gw_upstreams.json" ] && break
+  sleep 0.1
+done
+[ -f "$SANDBOX_BASE/gw_upstreams.json" ] || fail "本地回环 Mock SOCKS5h/TLS 源站启动超时"
+
+GW_UPSTREAMS_SPEC=$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["upstreams"]))' "$SANDBOX_BASE/gw_upstreams.json")
+python3 -B "$GATEWAY_PY" serve \
+  --desktop-port 0 --bridge-port 0 \
+  --allow-test-upstreams \
+  --test-upstreams-json "$GW_UPSTREAMS_SPEC" \
+  --test-ca-bundle "$GW_TLS_DIR/ca.pem" >/dev/null 2>&1 &
+TEST_GW_PID=$!
+
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  [ -f "$CODEX_BLACKBOX_CONFIG_DIR/gateway/runtime.json" ] && break
+  sleep 0.1
+done
+[ -f "$CODEX_BLACKBOX_CONFIG_DIR/gateway/runtime.json" ] || fail "受测 codex_net_gateway 启动超时"
 
 # 1.1 非 /tmp 工作树硬拦截
 mkdir -p "$SANDBOX_BASE/fake-tmp-wt"
@@ -259,13 +460,18 @@ done
 sleep 30
 EOF
 chmod +x "$FAKE_CODEX"
+mkdir -p "$SANDBOX_BASE/mock_codex_home"
+chmod 700 "$SANDBOX_BASE/mock_codex_home"
+printf '{"token":"mock_cluster1"}\n' > "$SANDBOX_BASE/mock_codex_home/auth.json"
+chmod 600 "$SANDBOX_BASE/mock_codex_home/auth.json"
 printf 'recast test prompt\n' > "$WT_CREATED/.task-tmp/prompt.md"
 set +e
-CODEX_BIN="$FAKE_CODEX" CODEX_MAX_NET_ERRS=4 "$BRIDGE_SH" run-worker astra "$WT_CREATED" "$WT_CREATED/.task-tmp/prompt.md" 2>"$SANDBOX_BASE/breaker.err"
+CODEX_HOME="$SANDBOX_BASE/mock_codex_home" CODEX_BIN="$FAKE_CODEX" CODEX_MAX_NET_ERRS=4 \
+  "$BRIDGE_SH" run-worker astra "$WT_CREATED" "$WT_CREATED/.task-tmp/prompt.md" 2>"$SANDBOX_BASE/breaker.err"
 RC_BREAKER=$?
 set -e
 [ "$RC_BREAKER" -eq 75 ] || fail "codex-bridge 连续网络超时熔断应返回 75，实际返回 $RC_BREAKER"
-grep -q 'CODEX_UPSTREAM_TIMEOUT' "$SANDBOX_BASE/breaker.err" || fail "熔断输出缺少 CODEX_UPSTREAM_TIMEOUT 标记"
+grep -q 'CODEX_UPSTREAM_TIMEOUT.*phase=started' "$SANDBOX_BASE/breaker.err" || fail "熔断输出缺少 phase=started 标记"
 [ -f "$WORK_REPO/.git/gate-receipts/escalations/${K_SHA}__mod-a.json" ] || fail "commit-from-host 后升档 Astra 未按原始 K_SHA 写入升档账本！"
 rm -f "$WORK_REPO/.git/gate-receipts/escalations/${K_SHA}__mod-a.json"
 
@@ -962,20 +1168,228 @@ assert.equal(typeof rScan.scan_result.new_events, 'number');
 NODE
 pass "BBX Control 原生 UI Extension 侧车开关、/bbx-panel 软开关、子代理写锁不可绕过性及零密钥/零路径泄露验证通过"
 
-echo "=== [Cluster 7/7] 只读发布快照防篡改 & 真实全局日志库零污染核验 (P0-1, P1-7) ==="
-if [ -L "$PLUGIN_ROOT" ]; then
+echo "=== [Cluster 7/8] 本机新/澳双口智能网关、防环境投毒、WSS 半残避让、漂移断连、双账户隔离 & 桌面切换器重签实测 ==="
+python3 -B - "$GATEWAY_PY" "$SWITCHER_PY" "$BRIDGE_SH" "$SANDBOX_BASE" "$GW_MOCK_STATE" "$GW_TLS_DIR/ca.pem" <<'PY'
+import hashlib, json, os, socket, ssl, subprocess, sys, time
+from pathlib import Path
+
+gw_py, sw_py, bridge_sh, sbox, mock_state_file, ca_pem = sys.argv[1:7]
+sys.path.insert(0, os.path.dirname(os.path.realpath(gw_py)))
+import codex_net_gateway as gw
+
+up_meta = json.loads(open(os.path.join(sbox, "gw_upstreams.json"), encoding="utf-8").read())
+xingyun_ep = next(u for u in up_meta["upstreams"] if u["name"] == "xingyun")
+
+# 1. 父环境 CA/Proxy 投毒免疫反测：生产模式探针 (allow_test_upstreams=False) 严拒继承 SSL_CERT_FILE / CURL_CA_BUNDLE / NO_PROXY
+cand_xy = gw.UpstreamCandidate("xingyun", "星云", xingyun_ep["host"], int(xingyun_ep["port"]), "socks5h", "test")
+poison_keys = {
+    "SSL_CERT_FILE": ca_pem,
+    "CURL_CA_BUNDLE": ca_pem,
+    "HTTPS_PROXY": f"http://{gw.LOOPBACK_IPV4}:1",
+    "NO_PROXY": "*",
+}
+saved_env = {k: os.environ.get(k) for k in poison_keys}
+try:
+    os.environ.update(poison_keys)
+    prod_res = gw.probe_single_upstream_sync(
+        cand_xy,
+        allow_countries=gw.HARD_ALLOWED_COUNTRIES,
+        deadline_mono=time.monotonic() + 4.0,
+        allow_test_upstreams=False,
+    )
+    assert prod_res.eligible is False, f"Production probe accepted poisoned SSL_CERT_FILE/CURL_CA_BUNDLE! {prod_res}"
+finally:
+    for k, old_v in saved_env.items():
+        if old_v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = old_v
+
+# 2. 地域硬围栏 + WSS 握手筛查：5ms US 与 10ms WSS-broken SG 均被拒，25ms 正常 SG (xingyun) 当选
+probe_out = json.loads(subprocess.check_output(["python3", "-B", gw_py, "probe", "--budget-ms", "4500"], text=True))
+assert probe_out["ok"] is True
+assert probe_out["selected_bridge"] == "xingyun", f"Expected xingyun, got {probe_out}"
+by_name = {u["name"]: u for u in probe_out["upstreams"]}
+assert by_name["us_fast"]["eligible"] is False and by_name["us_fast"]["reason"] == "geo_blocked_loc_US"
+assert by_name["sg_ws_bad"]["eligible"] is False and "wss_upgrade_failed" in by_name["sg_ws_bad"]["reason"]
+assert by_name["xingyun"]["eligible"] is True and by_name["xingyun"]["loc"] == "SG"
+assert by_name["clash"]["eligible"] is True and by_name["clash"]["loc"] == "AU"
+
+b_host = probe_out["bind_host"]
+d_port = int(probe_out["desktop_port"])
+b_port = int(probe_out["bridge_port"])
+
+# 3. 协议面强约束：拒普通 HTTP (405)、拒 Fake-IP CONNECT (403)、拒 SOCKS5 ATYP=0x01 裸 IP (0x08)；放行域名 CONNECT 与 SOCKS5h
+with socket.create_connection((b_host, b_port), timeout=2.0) as s:
+    s.sendall(b"GET http://chatgpt.com/ HTTP/1.1\r\nHost: chatgpt.com\r\n\r\n")
+    assert b"405 Method Not Allowed" in s.recv(1024)
+
+with socket.create_connection((b_host, b_port), timeout=2.0) as s:
+    s.sendall(b"CONNECT 198.18.0.29:443 HTTP/1.1\r\nHost: 198.18.0.29:443\r\n\r\n")
+    assert b"403 Forbidden" in s.recv(1024)
+
+with socket.create_connection((b_host, b_port), timeout=2.0) as s:
+    s.sendall(b"\x05\x01\x00")
+    assert s.recv(2) == b"\x05\x00"
+    s.sendall(b"\x05\x01\x00\x01\xc6\x12\x00\x1d\x01\xbb")
+    rep = s.recv(10)
+    assert rep[1] == 0x08, f"Expected SOCKS5 ATYP unsupported 0x08 for Fake-IP, got {rep!r}"
+
+tls_ctx = ssl.create_default_context(cafile=ca_pem)
+
+def fetch_via_http_connect(port: int):
+    raw_s = socket.create_connection((b_host, port), timeout=3.0)
+    raw_s.sendall(b"CONNECT chatgpt.com:443 HTTP/1.1\r\nHost: chatgpt.com:443\r\n\r\n")
+    hdr = b""
+    while b"\r\n\r\n" not in hdr:
+        ch = raw_s.recv(1024)
+        if not ch:
+            break
+        hdr += ch
+    if b"200 Connection Established" not in hdr:
+        raw_s.close()
+        return hdr.decode("latin1", errors="replace"), None
+    tsock = tls_ctx.wrap_socket(raw_s, server_hostname="chatgpt.com")
+    tsock.sendall(b"GET /echo HTTP/1.1\r\nHost: chatgpt.com\r\n\r\n")
+    buf = b""
+    while b"TUNNEL_OK:" not in buf and len(buf) < 8192:
+        chunk = tsock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    return buf.decode("utf-8", errors="replace"), tsock
+
+resp1, live_tls_sock = fetch_via_http_connect(b_port)
+assert live_tls_sock is not None and "TUNNEL_OK:xingyun:SG" in resp1, f"Unexpected tunnel body: {resp1}"
+
+# 4. 运行中地域漂移 (SG -> US) 主动掐断存量长连接 + 自动切向 AU 备路，且桌面锁定星云 (17890) 与插件自动口 (17891) 互不干扰
+st_data = json.loads(open(mock_state_file, encoding="utf-8").read())
+st_data["xingyun"]["loc"] = "US"
+with open(mock_state_file, "w", encoding="utf-8") as f:
+    json.dump(st_data, f)
+
+# 将桌面口锁定为 xingyun 并重探
+set_out = json.loads(
+    subprocess.check_output(["python3", "-B", gw_py, "set-mode", "--mode", "xingyun", "--probe-now"], text=True)
+)
+assert set_out["desktop_mode"] == "xingyun"
+
+# 原先建立在 xingyun 上的存量长连接必须被立即主动断开 (EOF)
+live_tls_sock.settimeout(1.5)
+try:
+    rem_bytes = live_tls_sock.recv(1024)
+    assert rem_bytes == b"", f"Expected closed tunnel EOF after SG->US drift, got {rem_bytes!r}"
+except (ssl.SSLError, ConnectionError, OSError):
+    pass
+finally:
+    live_tls_sock.close()
+
+# 同一时刻：桌面口 (17890, 锁定星云且星云为 US) 严格 502 拒收；插件自动口 (17891) 自动走 Clash (AU) 成功！
+desk_resp, desk_sock = fetch_via_http_connect(d_port)
+assert desk_sock is None and "502 Bad Gateway" in desk_resp, f"Locked desktop port should reject, got: {desk_resp}"
+
+bridge_resp, bridge_sock = fetch_via_http_connect(b_port)
+assert bridge_sock is not None and "TUNNEL_OK:clash:AU" in bridge_resp, f"Bridge auto port failed AU failover: {bridge_resp}"
+bridge_sock.close()
+
+# 5. 双独立 CODEX_HOME 账户凭证与会话完全隔离 + 全通道非 SG/AU 时 phase=preflight session_id=none 5s 快速失败
+fake_cli = Path(sbox) / "fake_multi_home_codex.sh"
+fake_cli.write_text(
+    "#!/usr/bin/env sh\n"
+    "if [ \"${1:-}\" = \"--version\" ] || printf '%s ' \"$@\" | grep -q -- '--help'; then echo 'codex-cli 0.170.0'; exit 0; fi\n"
+    "# Assert --no-daemon was passed BEFORE exec\n"
+    "[ \"${1:-}\" = \"--no-daemon\" ] || { echo 'BAD_FLAG_ORDER: --no-daemon not first!' >&2; exit 88; }\n"
+    "python3 -c '\n"
+    "import json, os, pathlib\n"
+    "ch = pathlib.Path(os.environ[\"CODEX_HOME\"])\n"
+    "tok = json.loads((ch / \"auth.json\").read_text())[\"token\"]\n"
+    "sdir = ch / \"sessions/2026/11/19\"\n"
+    "sdir.mkdir(parents=True, exist_ok=True)\n"
+    "(sdir / f\"rollout-{tok}.jsonl\").write_text(\"{}\\n\")\n"
+    "print(\"AUTH_SEEN=\" + tok)\n"
+    "'\n",
+    encoding="utf-8",
+)
+fake_cli.chmod(0o755)
+
+ro_target = Path(sbox) / "ro_review_target"
+ro_target.mkdir(exist_ok=True)
+p_file = Path(sbox) / "rev_prompt.md"
+p_file.write_text("check\n", encoding="utf-8")
+
+for tag in ("acctA", "acctB"):
+    hdir = Path(sbox) / f"home_{tag}"
+    hdir.mkdir(mode=0o700, exist_ok=True)
+    (hdir / "auth.json").write_text(json.dumps({"token": tag}), encoding="utf-8")
+    env_run = dict(os.environ, CODEX_HOME=str(hdir), CODEX_BIN=str(fake_cli))
+    out_r = subprocess.check_output([bridge_sh, "run-reviewer", str(ro_target), str(p_file)], env=env_run, text=True)
+    assert f"AUTH_SEEN={tag}" in out_r, f"Account mismatch for {tag}: {out_r}"
+    rolls = list((hdir / "sessions").rglob("rollout-*.jsonl"))
+    assert len(rolls) == 1 and rolls[0].name == f"rollout-{tag}.jsonl", f"Session isolation broken for {tag}: {rolls}"
+
+# 将所有上游全部改为非新/澳 (US + JP) 并重探 -> 桥接器必须在 5s 内返回 exit 75 + phase=preflight + session_id=none
+st_data["clash"]["loc"] = "JP"
+with open(mock_state_file, "w", encoding="utf-8") as f:
+    json.dump(st_data, f)
+subprocess.run(["python3", "-B", gw_py, "probe", "--budget-ms", "3000"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+t0 = time.monotonic()
+r_pre = subprocess.run(
+    [bridge_sh, "run-reviewer", str(ro_target), str(p_file)],
+    env=dict(os.environ, CODEX_HOME=str(Path(sbox) / "home_acctA"), CODEX_BIN=str(fake_cli), CODEX_GATEWAY_BUDGET_MS="3500"),
+    capture_output=True,
+    text=True,
+)
+dt_pre = time.monotonic() - t0
+assert r_pre.returncode == 75, f"Expected preflight 75, got {r_pre.returncode}: {r_pre.stderr}"
+assert "phase=preflight" in r_pre.stderr and "session_id=none" in r_pre.stderr, f"Bad preflight msg: {r_pre.stderr}"
+assert dt_pre < 5.0, f"Preflight exceeded 5s budget: {dt_pre:.2f}s"
+
+# 6. 预检通过后端口换主拦截实测：关闭网关并在原 bridge_port 挂起假监听，断言 ensure_running_and_ready 报 port_conflict
+subprocess.run(["python3", "-B", gw_py, "shutdown"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+time.sleep(0.25)
+rogue = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+rogue.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+rogue.bind((b_host, b_port))
+rogue.listen(5)
+try:
+    gw_dir = gw.resolve_gateway_dir()
+    try:
+        gw.ensure_running_and_ready(gw_dir, budget_ms=1500, desktop_port=d_port, bridge_port=b_port)
+        raise AssertionError("Expected port_conflict when rogue process holds bridge_port!")
+    except gw.GatewayError as ge:
+        assert ge.code == "port_conflict", f"Expected port_conflict, got {ge.code}: {ge.message}"
+finally:
+    rogue.close()
+PY
+
+# 7. 若传入固定 --target-sha（或当前 HEAD 已含 plugin/switcher），从固定提交导出构建暂存 .app 并强验 codesign --strict
+VERIFY_BUILD_SHA="$TARGET_SHA_TESTED"
+if [ -z "$VERIFY_BUILD_SHA" ] && git -C "$REPO_ROOT" cat-file -e "HEAD:plugin/switcher/proxy_switcher.py" 2>/dev/null; then
+  VERIFY_BUILD_SHA=$(git -C "$REPO_ROOT" rev-parse HEAD)
+fi
+if [ -n "$VERIFY_BUILD_SHA" ]; then
+  "$REPO_ROOT/scripts/install-desktop-switcher.sh" --build-only "$SANDBOX_BASE/BuiltSwitcher.app" "$VERIFY_BUILD_SHA" >/dev/null
+  /usr/bin/codesign --verify --deep --strict "$SANDBOX_BASE/BuiltSwitcher.app"
+fi
+pass "本机新/澳双口智能网关、防环境投毒、WSS 故障避让、地域漂移秒断、双账户隔离与 .app 严格重签验证通过"
+
+echo "=== [Cluster 8/8] 只读发布快照防篡改 & 真实全局日志库/宿主 .env 零污染核验 (P0-1, P1-7) ==="
+if [ -L "$PLUGIN_ROOT" ] || [ -n "$TARGET_SHA_TESTED" ]; then
   set +e
   touch "$PLUGIN_ROOT/.tamper_probe" 2>/dev/null
   RC_TAMPER=$?
   set -e
-  [ "$RC_TAMPER" -ne 0 ] && [ ! -e "$PLUGIN_ROOT/.tamper_probe" ] || fail "P0-1 违规：全局已发布插件快照竟然可写！"
-  pass "P0-1: 全局插件软链目标 ($PLUGIN_ROOT) 处于严格 chmod a-w 只读锁死状态"
+  [ "$RC_TAMPER" -ne 0 ] && [ ! -e "$PLUGIN_ROOT/.tamper_probe" ] || fail "P0-1 违规：只读插件快照 ($PLUGIN_ROOT) 竟然可写！"
+  pass "P0-1: 插件快照 ($PLUGIN_ROOT) 处于严格 chmod a-w 只读锁死状态"
 else
-  echo "ℹ️ 当前以源码目录模式 ($PLUGIN_ROOT) 预检，发布快照后将复验软链只读锁"
+  echo "ℹ️ 当前以源码目录模式 ($PLUGIN_ROOT) 预检，提交固定 SHA 后将复验只读锁"
 fi
 
 REAL_LOGS_AFTER=$(real_logs_fingerprint)
 [ "$REAL_LOGS_BEFORE" = "$REAL_LOGS_AFTER" ] || fail "P1-7 违规：自检污染了真实 ~/.gemini-codex-runs/logs 目录！"
-pass "P1-7: 真实全局日志目录 (~/.gemini-codex-runs/logs) 前后指纹 100% 一致，零自检污染"
+REAL_CODEX_ENV_AFTER=$(real_codex_env_fingerprint)
+[ "$REAL_CODEX_ENV_BEFORE" = "$REAL_CODEX_ENV_AFTER" ] || fail "P0-2 违规：自检篡改了宿主真实 ~/.codex/.env！"
+pass "P1-7 & P0-2: 真实全局日志库与宿主 ~/.codex/.env 前后指纹 100% 一致，零自检污染"
 
-echo "🎉 ALL 7 V6.8 ADVERSARIAL, UI CONTROL & END-TO-END CLUSTERS PASSED!"
+echo "🎉 ALL 8 V6.9 ADVERSARIAL, GATEWAY, UI CONTROL & END-TO-END CLUSTERS PASSED!"

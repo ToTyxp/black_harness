@@ -1,25 +1,33 @@
 #!/usr/bin/env sh
-# 母仓只读插件快照发布器 (P0-1):
+# 母仓只读插件快照发布器 (V6.9):
 # 1. 仅允许从母仓已提交的绿色主线基线 B0 (refs/heads/main) 导出 plugin/ 快照；
 # 2. 快照落盘于 ~/.gemini-codex-runs/releases/<B0_sha>/ 并执行 chmod -R a-w 锁死只读；
-# 3. 原子替换全局插件软链 ~/.gemini/config/plugins/codex-blackbox；
-# 4. 初始化 ~/.config/codex-blackbox/triage.env (0600) 模板，可选一键启用 launchd 定时巡检。
+# 3. 原子替换全局插件软链 ~/.gemini/config/plugins/codex-blackbox，并校验软链实指；
+# 4. 唯一拥有本机新/澳智能网关 launchd 服务的版本交接权（失败自动回滚软链与旧 plist）；
+# 5. 初始化 ~/.config/codex-blackbox/triage.env (0600) 模板，可选启用 launchd 定时巡检。
 #
 # 用法:
-#   ./scripts/publish-plugin-release.sh [--enable-timer] [--releases-root <dir>] [--plugin-link <path>] [B0_sha]
+#   ./scripts/publish-plugin-release.sh [--enable-gateway] [--enable-timer] [--releases-root <dir>] [--plugin-link <path>] [B0_sha]
 
 set -eu
 
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 ENABLE_TIMER=0
+ENABLE_GATEWAY=0
 RELEASES_ROOT="$HOME/.gemini-codex-runs/releases"
 PLUGIN_LINK="$HOME/.gemini/config/plugins/codex-blackbox"
+GW_LABEL="com.codex-blackbox.net-gateway"
+PLIST_DIR="$HOME/Library/LaunchAgents"
 TARGET_B0=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --enable-timer)
       ENABLE_TIMER=1
+      shift
+      ;;
+    --enable-gateway)
+      ENABLE_GATEWAY=1
       shift
       ;;
     --releases-root)
@@ -30,8 +38,16 @@ while [ "$#" -gt 0 ]; do
       PLUGIN_LINK="${2:-}"
       shift 2
       ;;
+    --gateway-label)
+      GW_LABEL="${2:-}"
+      shift 2
+      ;;
+    --plist-dir)
+      PLIST_DIR="${2:-}"
+      shift 2
+      ;;
     -h|--help)
-      echo "Usage: $0 [--enable-timer] [--releases-root <dir>] [--plugin-link <path>] [B0_sha]"
+      echo "Usage: $0 [--enable-gateway] [--enable-timer] [--releases-root <dir>] [--plugin-link <path>] [B0_sha]"
       exit 0
       ;;
     *)
@@ -54,7 +70,7 @@ printf '%s' "$TARGET_B0" | grep -Eq '^[0-9a-f]{40}$' || {
 if [ "$TARGET_B0" != "$MAIN_SHA" ]; then
   echo "PUBLISH_REJECT: 传入 SHA ($TARGET_B0) 不等于母仓当前批准主线 refs/heads/main ($MAIN_SHA)！" >&2
   exit 70
-fi
+}
 
 DIRTY_PLUGIN=$(git -C "$REPO_ROOT" status --porcelain --untracked-files=all -- plugin)
 if [ -n "$DIRTY_PLUGIN" ]; then
@@ -73,13 +89,13 @@ if [ ! -d "$SNAP_DIR" ]; then
   mkdir -p "$STAGE_DIR"
   git -C "$REPO_ROOT" archive "${TARGET_B0}:plugin" | tar -x -C "$STAGE_DIR"
   chmod +x "$STAGE_DIR"/scripts/*.py \
+    "$STAGE_DIR"/switcher/*.py \
     "$STAGE_DIR"/skills/bbx-codex/scripts/*.sh \
     "$STAGE_DIR"/skills/bbx-gate/scripts/*.sh \
     "$STAGE_DIR"/skills/bbx-gate/scripts/*.py 2>/dev/null || true
   mv "$STAGE_DIR" "$SNAP_DIR"
 fi
 
-# 强制锁死快照树只读 (chmod -R a-w)，防运行时或误操作原地篡改已批准门禁
 chmod -R a-w "$SNAP_DIR"
 
 [ -f "$SNAP_DIR/plugin.json" ] && [ -f "$SNAP_DIR/hooks.json" ] || {
@@ -87,8 +103,31 @@ chmod -R a-w "$SNAP_DIR"
   exit 72
 }
 
-# POSIX 原子切换符号链接 (os.symlink + os.replace)
-python3 - "$SNAP_DIR" "$PLUGIN_LINK" <<'PY'
+# 记录切换前状态以便交接失败时完整回滚
+PREV_LINK_TARGET=""
+if [ -L "$PLUGIN_LINK" ]; then
+  PREV_LINK_TARGET=$(readlink "$PLUGIN_LINK" || true)
+fi
+
+GW_PLIST_PATH="$PLIST_DIR/${GW_LABEL}.plist"
+WAS_GW_LOADED=0
+if launchctl print "gui/$(id -u)/$GW_LABEL" >/dev/null 2>&1; then
+  WAS_GW_LOADED=1
+fi
+ROLLBACK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/pub-rollback.XXXXXX")
+cleanup_pub() {
+  rm -rf "$ROLLBACK_TMP"
+}
+trap cleanup_pub EXIT INT TERM
+
+HAD_GW_PLIST=0
+if [ -f "$GW_PLIST_PATH" ]; then
+  HAD_GW_PLIST=1
+  cp "$GW_PLIST_PATH" "$ROLLBACK_TMP/prev_gw.plist"
+fi
+
+atomic_swap_symlink() {
+  python3 - "$1" "$2" <<'PY'
 import os, sys
 
 snap_dir = sys.argv[1]
@@ -104,8 +143,46 @@ finally:
     if os.path.lexists(tmp_link):
         os.unlink(tmp_link)
 PY
+}
 
-# 确保私有 0600 凭证模板就绪
+atomic_swap_symlink "$SNAP_DIR" "$PLUGIN_LINK"
+
+ACTUAL_LINK_TARGET=$(readlink "$PLUGIN_LINK")
+if [ "$ACTUAL_LINK_TARGET" != "$SNAP_DIR" ]; then
+  echo "PUBLISH_REJECT: 软链切换后实指 ($ACTUAL_LINK_TARGET) 不等于目标快照 ($SNAP_DIR)！" >&2
+  exit 73
+fi
+
+# 串行交接网关服务（若指定 --enable-gateway 或原先已安装运行）
+if [ "$ENABLE_GATEWAY" -eq 1 ] || [ "$WAS_GW_LOADED" -eq 1 ]; then
+  set +e
+  GW_INSTALL_OUT=$(python3 -B "$PLUGIN_LINK/scripts/codex_net_gateway.py" install-agent \
+    --script-path "$PLUGIN_LINK/scripts/codex_net_gateway.py" \
+    --label "$GW_LABEL" \
+    --plist-dir "$PLIST_DIR" 2>&1)
+  GW_RC=$?
+  set -e
+  if [ "$GW_RC" -ne 0 ]; then
+    echo "PUBLISH_ROLLBACK: 新网关实例启动核验失败，正在回滚插件软链与 launchd 状态..." >&2
+    if [ -n "$PREV_LINK_TARGET" ]; then
+      atomic_swap_symlink "$PREV_LINK_TARGET" "$PLUGIN_LINK"
+    else
+      rm -f "$PLUGIN_LINK"
+    fi
+    if [ "$HAD_GW_PLIST" -eq 1 ] && [ "$WAS_GW_LOADED" -eq 1 ]; then
+      cp "$ROLLBACK_TMP/prev_gw.plist" "$GW_PLIST_PATH"
+      launchctl bootout "gui/$(id -u)/$GW_LABEL" >/dev/null 2>&1 || true
+      launchctl bootstrap "gui/$(id -u)" "$GW_PLIST_PATH" >/dev/null 2>&1 || true
+      launchctl kickstart -k "gui/$(id -u)/$GW_LABEL" >/dev/null 2>&1 || true
+    else
+      launchctl bootout "gui/$(id -u)/$GW_LABEL" >/dev/null 2>&1 || true
+      [ "$HAD_GW_PLIST" -eq 0 ] && rm -f "$GW_PLIST_PATH"
+    fi
+    printf '%s\n' "$GW_INSTALL_OUT" >&2
+    exit 74
+  fi
+fi
+
 ENV_FILE=$(python3 -B - "$PLUGIN_LINK" <<'PY'
 import os, sys
 p_link = os.path.abspath(os.path.expanduser(sys.argv[1]))
@@ -118,6 +195,9 @@ PY
 echo "PUBLISHED_SNAPSHOT=$SNAP_DIR"
 echo "ACTIVE_PLUGIN_SYMLINK=$PLUGIN_LINK -> $(readlink "$PLUGIN_LINK")"
 echo "TRIAGE_ENV_TEMPLATE=$ENV_FILE"
+if [ "$ENABLE_GATEWAY" -eq 1 ] || [ "$WAS_GW_LOADED" -eq 1 ]; then
+  echo "GATEWAY_AGENT_STATUS=ACTIVE ($GW_LABEL)"
+fi
 
 if [ "$ENABLE_TIMER" -eq 1 ]; then
   TIMER_OUT=$(python3 -B "$PLUGIN_LINK/scripts/triage_mailer.py" --install-timer)
