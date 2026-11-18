@@ -39,6 +39,23 @@ VALID_ANOMALY_TYPES = {
     "ASTRA_ESCALATION",
 }
 
+VALID_ACTIONS = {
+    "run_command",
+    "read_tool",
+    "edit_tool",
+    "subagent_tool",
+    "deny_locked_tool",
+    "recast_notes_written",
+    "recast_worktree",
+    "astra_worker_run",
+    "stop_no_tool_call",
+    "stop_error",
+    "stop_user_canceled",
+    "stop_max_invocations",
+    "stop_other",
+    "other_tool",
+}
+
 
 def get_log_dir() -> str:
     override = os.environ.get("CODEX_BLACKBOX_LOG_DIR", "").strip()
@@ -92,7 +109,7 @@ def append_event(
     if not is_anomaly:
         anom = "NONE"
 
-    safe_act = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in (action or "op"))[:32]
+    safe_act = action if action in VALID_ACTIONS else "other_tool"
 
     record = {
         "event_id": event_id,
@@ -143,8 +160,8 @@ def to_outbound_allowlist_record(event: dict) -> dict:
     """Strict allowlist projection: zero raw text, zero paths, zero secrets can pass through."""
     comp = event.get("component")
     anom = event.get("anomaly_type")
-    act = str(event.get("action") or "op")
-    safe_act = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in act)[:32]
+    act = event.get("action")
+    safe_act = act if act in VALID_ACTIONS else "other_tool"
     return {
         "event_id": str(event["event_id"]),
         "ts_minute": str(event.get("ts_minute") or ""),

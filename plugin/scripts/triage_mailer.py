@@ -328,6 +328,8 @@ def send_alert_email_strict_metadata(tickets: list[dict], cfg: dict[str, str]) -
 
     allow_mock = os.environ.get("CODEX_BLACKBOX_ALLOW_LOCAL_MOCK") == "1"
     is_local = host in ("127.0.0.1", "localhost")
+    if mode not in ("ssl", "starttls", "plain"):
+        raise RuntimeError(f"Unsupported SMTP_MODE {mode!r}: must be 'ssl', 'starttls', or 'plain'.")
     if mode == "plain" and not (allow_mock and is_local):
         raise RuntimeError("Plaintext SMTP is prohibited outside localhost selftest.")
 
@@ -407,13 +409,17 @@ def _compute_inbox_and_retry_state(inbox_records: list[dict], notif_records: lis
     active_open_ids = set(opened_by_id.keys()) - resolved_ids
 
     latest_notif: dict[str, dict] = {}
+    ever_notified_tids: set[str] = set()
     for r in notif_records:
         nid = r.get("notification_id")
         if nid:
             latest_notif[nid] = r
+        for tid in r.get("ticket_ids") or []:
+            ever_notified_tids.add(tid)
 
     # Orphaned PENDING, SENT, and DELIVERY_UNCERTAIN are NEVER auto-resent;
-    # ONLY explicit FAILED_RETRYABLE with still-OPEN tickets is queued for retry!
+    # ONLY explicit FAILED_RETRYABLE with still-OPEN tickets (plus any OPEN tickets whose initial PENDING
+    # was never written due to a crash right after cursor persistence — P1-09) are queued!
     non_retryable_nids = {
         nid for nid, r in latest_notif.items() if r.get("state") in ("SENT", "DELIVERY_UNCERTAIN", "PENDING")
     }
@@ -423,6 +429,16 @@ def _compute_inbox_and_retry_state(inbox_records: list[dict], notif_records: lis
             open_tids = [tid for tid in (r.get("ticket_ids") or []) if tid in active_open_ids]
             if open_tids:
                 retryable_list.append({"notification_id": nid, "tickets": [opened_by_id[tid] for tid in open_tids], "ticket_ids": open_tids})
+
+    unnotified_open_tids = sorted(active_open_ids - ever_notified_tids)
+    if unnotified_open_tids:
+        un_nid = "ntf_" + hashlib.sha256(",".join(unnotified_open_tids).encode("utf-8")).hexdigest()[:12]
+        if un_nid not in non_retryable_nids and not any(x["notification_id"] == un_nid for x in retryable_list):
+            retryable_list.append({
+                "notification_id": un_nid,
+                "tickets": [opened_by_id[tid] for tid in unnotified_open_tids],
+                "ticket_ids": unnotified_open_tids,
+            })
     return opened_by_id, non_retryable_nids, retryable_list
 
 

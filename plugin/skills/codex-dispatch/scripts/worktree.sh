@@ -18,6 +18,39 @@ realpath_py() {
   python3 -c 'import os, sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$1"
 }
 
+assert_registered_worktree() {
+  REPO_REAL="$1"
+  WT_REAL="$2"
+  K_SHA="$3"
+  python3 - "$REPO_REAL" "$WT_REAL" "$K_SHA" <<'PY'
+import hashlib, json, os, subprocess, sys
+
+repo_real, wt_real, k_sha = sys.argv[1:4]
+runs_root = os.path.realpath(os.path.expanduser("~/.gemini-codex-runs"))
+if wt_real == repo_real or not wt_real.startswith(runs_root + os.sep):
+    sys.stderr.write(f"WT_VERIFY_REJECT: 目录 [{wt_real}] 不是受管隔离工作树（严禁对宿主仓库直接执行 recast/commit）！\n")
+    sys.exit(69)
+
+common_raw = subprocess.check_output(["git", "-C", repo_real, "rev-parse", "--git-common-dir"], text=True).strip()
+common_git = os.path.realpath(os.path.join(repo_real, common_raw))
+wt_common_raw = subprocess.check_output(["git", "-C", wt_real, "rev-parse", "--git-common-dir"], text=True).strip()
+wt_common_git = os.path.realpath(os.path.join(wt_real, wt_common_raw))
+if wt_common_git != common_git:
+    sys.stderr.write(f"WT_VERIFY_REJECT: 工作树 [{wt_real}] 不属于仓库 [{repo_real}]！\n")
+    sys.exit(69)
+
+key = hashlib.sha1(wt_real.encode("utf-8")).hexdigest()
+meta_file = os.path.join(common_git, "gate-receipts", "worktrees", f"{key}.json")
+if not os.path.isfile(meta_file):
+    sys.stderr.write(f"WT_VERIFY_REJECT: 未找到工作树 [{wt_real}] 的受管创建登记 ({meta_file})！\n")
+    sys.exit(69)
+meta = json.load(open(meta_file, encoding="utf-8"))
+if meta.get("wt_real") != wt_real or meta.get("k_sha") != k_sha:
+    sys.stderr.write(f"WT_VERIFY_REJECT: 工作树登记基线 ({meta.get('k_sha')}) 与传入 K_SHA ({k_sha}) 不匹配！\n")
+    sys.exit(69)
+PY
+}
+
 extract_allowed_files() {
   REPO_REAL="$1"
   K_SHA="$2"
@@ -92,6 +125,7 @@ PY
     }
     REPO_REAL=$(realpath_py "$REPO_DIR")
     WT_REAL=$(realpath_py "$WT_DIR")
+    assert_registered_worktree "$REPO_REAL" "$WT_REAL" "$K_SHA"
     ALLOWED_FILES=$(extract_allowed_files "$REPO_REAL" "$K_SHA" "$TASKS_REL")
     if [ -z "$ALLOWED_FILES" ]; then
       echo "Error: 无法从 ${K_SHA}:${TASKS_REL} 解析非空的 Allowed Files 白名单" >&2
@@ -122,6 +156,7 @@ PY
     }
     REPO_REAL=$(realpath_py "$REPO_DIR")
     WT_REAL=$(realpath_py "$WT_DIR")
+    assert_registered_worktree "$REPO_REAL" "$WT_REAL" "$K_SHA"
 
     ALLOWED_FILES=$(extract_allowed_files "$REPO_REAL" "$K_SHA" "$TASKS_REL")
     if [ -z "$ALLOWED_FILES" ]; then

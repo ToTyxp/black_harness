@@ -201,7 +201,7 @@ start_ts = time.monotonic()
 last_progress_ts = start_ts
 consec_net_errs = 0
 suppressed_model_refresh = 0
-session_id = ""
+session_id = os.environ.get("CODEX_INITIAL_SESSION_ID", "").strip()
 rollout_path = ""
 prev_rollout_size = -1
 bufs = {"stdout": b"", "stderr": b""}
@@ -442,8 +442,10 @@ case "$MODE" in
       set -- "$@" -o "$OUT_FILE"
     fi
     if [ -n "$SESSION_ID" ]; then
+      export CODEX_INITIAL_SESSION_ID="$SESSION_ID"
       set -- "$@" "$SESSION_ID" -
     else
+      export CODEX_INITIAL_SESSION_ID=""
       set -- "$@" -
     fi
 
@@ -499,6 +501,7 @@ case "$MODE" in
       if [ -n "$OUT_FILE" ]; then
         set -- "$@" -o "$OUT_FILE"
       fi
+      export CODEX_INITIAL_SESSION_ID=""
       set -- "$@" -
     else
       set -- -a never exec resume --ignore-user-config --skip-git-repo-check \
@@ -513,6 +516,7 @@ case "$MODE" in
       if [ -n "$OUT_FILE" ]; then
         set -- "$@" -o "$OUT_FILE"
       fi
+      export CODEX_INITIAL_SESSION_ID="$SESSION_ID"
       set -- "$@" "$SESSION_ID" -
     fi
 

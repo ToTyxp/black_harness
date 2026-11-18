@@ -88,9 +88,15 @@ for mod in mods:
     ):
         sys.stderr.write(f"PROMOTE_REJECT: 模块 {msha} 评审票据校验不通过！\n")
         sys.exit(87)
-    if mod["required_policy"] == "dual-judge" and r.get("effective_policy") != "dual-judge":
-        sys.stderr.write(f"PROMOTE_REJECT: 模块 {msha} 需要 dual-judge 票据！\n")
-        sys.exit(88)
+    req_pol = mod["required_policy"]
+    esc_p = os.path.join(repo, ".git", "gate-receipts", "escalations", f"{k_sha}__{mod['module_id']}.json")
+    if os.path.isfile(esc_p):
+        req_pol = "dual-judge"
+    if req_pol == "dual-judge":
+        judges = r.get("judges") or {}
+        if r.get("effective_policy") != "dual-judge" or "astra_xhigh" not in judges or "carbon_high" not in judges:
+            sys.stderr.write(f"PROMOTE_REJECT: 模块 {msha} 需要 dual-judge 双席票据（含组装后登记升档核验）！\n")
+            sys.exit(88)
 
 # Check persistent monotonic policy ledger for milestone / user spot-check candidate dual-judge requirement
 need_cand_dj = False

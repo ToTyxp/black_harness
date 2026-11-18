@@ -110,8 +110,8 @@ for ref_sha in (b0_sha, k_sha):
     except subprocess.CalledProcessError:
         pass
 
-diff_b0_k = set(subprocess.check_output(["git", "-C", repo, "-c", "core.quotepath=false", "diff", "--name-only", b0_sha, k_sha], text=True).splitlines())
-diff_k_m = set(subprocess.check_output(["git", "-C", repo, "-c", "core.quotepath=false", "diff", "--name-only", k_sha, mod_sha], text=True).splitlines())
+diff_b0_k = set(subprocess.check_output(["git", "-C", repo, "-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", b0_sha, k_sha], text=True).splitlines())
+diff_k_m = set(subprocess.check_output(["git", "-C", repo, "-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", k_sha, mod_sha], text=True).splitlines())
 
 touched_shared = sorted(shared_paths.intersection(diff_b0_k.union(diff_k_m)))
 if touched_shared:
@@ -173,8 +173,8 @@ if eff == "dual-judge":
             sys.stderr.write(f"REVIEW_TIER_MISMATCH: 缺少 {seat} 评审文件 {p}\n")
             sys.exit(77)
         d = json.load(open(p, encoding="utf-8"))
-        if d.get("seat") and d.get("seat") != seat:
-            sys.stderr.write(f"REVIEW_TIER_MISMATCH: {seat} 席位收到了声明为 '{d.get('seat')}' 的错配评审文件！\n")
+        if d.get("seat") != seat:
+            sys.stderr.write(f"REVIEW_TIER_MISMATCH: {seat} 席位评审文件必须显式声明 \"seat\": \"{seat}\"，实际收到 {d.get('seat')!r}！\n")
             sys.exit(78)
         if d.get("module_sha") != mod_sha or d.get("verdict") != "PASS":
             sys.stderr.write(f"REVIEW_TIER_MISMATCH: {seat} 未对固定提交 {mod_sha} 给出 PASS 裁决！\n")

@@ -435,12 +435,14 @@ for bad_cmd in (
     res = call_hook("run_command", {"CommandLine": bad_cmd})
     assert res.get("decision") == "deny", f"Expected deny for cmd '{bad_cmd}', got {res}"
 
-# 3. Sensitive directory read via read_file MUST be denied
+# 3. Sensitive directory read AND out-of-worktree read via read_file MUST be denied
 cfg_secret = os.path.join(os.environ["CODEX_BLACKBOX_CONFIG_DIR"], "triage.env")
 assert call_hook("read_file", {"Path": cfg_secret})["decision"] == "deny"
+assert call_hook("read_file", {"Path": "/tmp/outside_wt_secret.txt"})["decision"] == "deny"
+assert call_hook("list_dir", {})["decision"] == "deny"
 
-# 4. Safe read_file, subagent send_message reply, literal '~/...' path, and canonical UUID resume MUST be allowed
-assert call_hook("read_file", {"Path": "/tmp/a"})["decision"] == "allow"
+# 4. In-worktree read_file, subagent send_message reply, literal '~/...' path, and canonical UUID resume MUST be allowed
+assert call_hook("read_file", {"Path": os.path.join(bound_wt, "pkg/mod_a.py")})["decision"] == "allow"
 assert call_hook("send_message", {"Recipient": "parent-conv", "Message": "done"})["decision"] == "allow"
 assert call_hook("run_command", {"CommandLine": f"{bridge_sh} run-worker sol {bound_wt} {valid_prompt}"})["decision"] == "allow"
 home_dir = os.path.expanduser("~")

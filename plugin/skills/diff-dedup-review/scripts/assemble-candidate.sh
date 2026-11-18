@@ -62,7 +62,7 @@ for ref_sha in (b0_sha, k_sha):
     except subprocess.CalledProcessError:
         pass
 
-diff_b0_k = set(subprocess.check_output(["git", "-C", repo, "-c", "core.quotepath=false", "diff", "--name-only", b0_sha, k_sha], text=True).splitlines())
+diff_b0_k = set(subprocess.check_output(["git", "-C", repo, "-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", b0_sha, k_sha], text=True).splitlines())
 
 for sp in specs:
     parts = sp.split(":")
@@ -121,13 +121,13 @@ for sp in specs:
     req_pol = "dual-judge" if (r_pol == "dual-judge" or w_tier == "astra") else "fast-gate"
     if os.path.isfile(os.path.join(repo, ".git", "gate-receipts", "escalations", f"{k_sha}__{mod_id}.json")):
         req_pol = "dual-judge"
-    diff_k_m = set(subprocess.check_output(["git", "-C", repo, "-c", "core.quotepath=false", "diff", "--name-only", k_sha, mod_sha], text=True).splitlines())
+    diff_k_m = set(subprocess.check_output(["git", "-C", repo, "-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", k_sha, mod_sha], text=True).splitlines())
     if shared_paths.intersection(diff_b0_k.union(diff_k_m)):
         req_pol = "dual-judge"
 
-    # Per-module isolated scope audit (NOT union!)
+    # Per-module isolated scope audit (NOT union! Avoid unread PIPE deadlock via DEVNULL)
     audit_cmd = [audit_sh] + (["--fail-on-smells"] if req_pol == "fast-gate" else []) + [repo, k_sha, mod_sha, tasks_rel]
-    if subprocess.call(audit_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) != 0:
+    if subprocess.run(audit_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
         sys.stderr.write(f"CANDIDATE_REJECT: 模块 '{mod_id}' ({mod_sha}) 未通过单模块独立白名单或硬编码审计！\n")
         sys.exit(76)
 
@@ -188,7 +188,7 @@ import subprocess, sys
 
 repo, b0_sha, c_sha = sys.argv[1:4]
 changed = subprocess.check_output(
-    ["git", "-C", repo, "-c", "core.quotepath=false", "diff", "--name-only", b0_sha, c_sha],
+    ["git", "-C", repo, "-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", b0_sha, c_sha],
     text=True,
 ).splitlines()
 hits = []

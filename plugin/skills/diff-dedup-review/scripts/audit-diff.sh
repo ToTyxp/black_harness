@@ -61,7 +61,7 @@ PY
   exit 65
 }
 
-CHANGED_FILES=$(git -C "$REPO_DIR" -c core.quotepath=false diff --name-only "$K_SHA" "$TARGET_SHA")
+CHANGED_FILES=$(git -C "$REPO_DIR" -c core.quotepath=false diff --no-renames --name-only "$K_SHA" "$TARGET_SHA")
 if [ -z "$CHANGED_FILES" ]; then
   echo "AUDIT_FAIL: 提交 ($TARGET_SHA) 相对契约提交 K ($K_SHA) 没有任何变更" >&2
   exit 66
@@ -120,7 +120,7 @@ else
 fi
 
 echo "=== [3/3] 硬编码与冗余坏味道机械扫描 ==="
-ADDED_LINES=$(git -C "$REPO_DIR" -c core.quotepath=false diff -U0 "$K_SHA" "$TARGET_SHA" | grep -E '^\+[^+]' || true)
+ADDED_LINES=$(git -C "$REPO_DIR" -c core.quotepath=false diff --no-renames -U0 "$K_SHA" "$TARGET_SHA" | grep -E '^\+[^+]' || true)
 HARDCODE_HITS=$(printf '%s\n' "$ADDED_LINES" | grep -En '(/Users/|/home/|localhost:[0-9]+|127\.0\.0\.1:[0-9]+|_old\b|_v2\b|Deprecated|debugger)' || true)
 if [ -n "$HARDCODE_HITS" ]; then
   if [ "$FAIL_ON_SMELLS" -eq 1 ]; then

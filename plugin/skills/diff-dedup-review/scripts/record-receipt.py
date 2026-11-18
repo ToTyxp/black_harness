@@ -28,9 +28,9 @@ def load_judge_json(path: str, expected_key: str, expected_sha: str, seat_name: 
     except Exception as exc:
         sys.stderr.write(f"RECEIPT_REJECT: Invalid JSON in {seat_name} ({path}): {exc}\n")
         sys.exit(65)
-    if data.get("seat") and data.get("seat") != seat_name:
+    if data.get("seat") != seat_name:
         sys.stderr.write(
-            f"RECEIPT_REJECT: {seat_name} received mismatched seat declaration: {data.get('seat')!r}\n"
+            f"RECEIPT_REJECT: {seat_name} requires explicit 'seat': {seat_name!r}, got {data.get('seat')!r}\n"
         )
         sys.exit(66)
     if data.get(expected_key) != expected_sha:

@@ -179,7 +179,7 @@ def emit_json_and_exit(obj: dict) -> None:
 
 def iter_path_like_args(args: dict) -> list[str]:
     vals: list[str] = []
-    for k in ("Path", "TargetFile", "DirectoryPath", "SearchPath", "AbsolutePath", "Cwd"):
+    for k in ("Path", "File", "TargetFile", "DirectoryPath", "SearchDirectory", "SearchPath", "AbsolutePath", "Cwd"):
         v = args.get(k)
         if isinstance(v, str) and v.strip():
             vals.append(v.strip())
@@ -203,17 +203,19 @@ def handle_pre_tool_use(payload: dict) -> None:
         decision = "allow" if tool_name in COORDINATOR_AUTO_ALLOW_TOOLS else "ask"
         emit_json_and_exit({"decision": decision})
 
+    expected_wt = os.path.realpath(os.path.expanduser(lock["wt"]))
+
     def deny_locked(reason: str) -> None:
         safe_emit(
             component="plugin_hook",
-            action=f"deny_{tool_name}",
+            action="deny_locked_tool",
             exit_code=1,
             is_anomaly=True,
             anomaly_type="SUBAGENT_GUARD_DENY",
             workspace=ws,
             conversation_id=conv_id,
             transcript_path=tpath,
-            raw_diag=reason,
+            raw_diag=f"[{tool_name}] {reason}",
         )
         emit_json_and_exit({"decision": "deny", "reason": reason})
 
@@ -221,10 +223,15 @@ def handle_pre_tool_use(payload: dict) -> None:
         emit_json_and_exit({"decision": "allow"})
 
     if tool_name in SUBAGENT_READONLY_TOOLS:
-        for p_arg in iter_path_like_args(args):
-            if is_sensitive_path(p_arg):
+        path_args = iter_path_like_args(args)
+        if not path_args:
+            deny_locked(
+                f"SUBAGENT_GUARD_DENY: Locked {lock['role']} subagent must specify an explicit path inside '{expected_wt}'."
+            )
+        for p_arg in path_args:
+            if is_sensitive_path(p_arg) or not is_within_dir(p_arg, expected_wt):
                 deny_locked(
-                    f"SUBAGENT_GUARD_DENY: Locked {lock['role']} subagent is prohibited from reading sensitive path '{p_arg}'."
+                    f"SUBAGENT_GUARD_DENY: Locked {lock['role']} subagent is bound to '{expected_wt}', cannot read '{p_arg}'."
                 )
         emit_json_and_exit({"decision": "allow"})
 
@@ -257,7 +264,6 @@ def handle_pre_tool_use(payload: dict) -> None:
         )
 
     subcmd = tokens[1]
-    expected_wt = os.path.realpath(os.path.expanduser(lock["wt"]))
 
     if lock["role"] == "worker":
         if subcmd == "run-worker" and len(tokens) == 5 and tokens[2] in ("sol", "astra"):
@@ -297,11 +303,38 @@ def handle_pre_tool_use(payload: dict) -> None:
             )
         if target_wt != expected_wt:
             deny_locked(f"SUBAGENT_GUARD_DENY: Reviewer bound to '{expected_wt}', cannot target '{target_wt}'.")
-        if is_sensitive_path(prompt_arg):
-            deny_locked("SUBAGENT_GUARD_DENY: Reviewer prompt_file cannot reference sensitive credential/log directories.")
+        art_dir = str(payload.get("artifactDirectoryPath") or "").strip()
+        allowed_prompt_roots = [expected_wt] + ([os.path.realpath(os.path.expanduser(art_dir))] if art_dir else [])
+        if is_sensitive_path(prompt_arg) or not any(is_within_dir(prompt_arg, r) for r in allowed_prompt_roots):
+            deny_locked(
+                f"SUBAGENT_GUARD_DENY: Reviewer prompt_file must reside inside '{expected_wt}' or conversation artifact directory."
+            )
         emit_json_and_exit({"decision": "allow"})
 
     deny_locked("SUBAGENT_GUARD_DENY: Unrecognized subagent lock role.")
+
+
+def _map_tool_to_enum_action(tool_name: str) -> str:
+    if tool_name == "run_command":
+        return "run_command"
+    if tool_name in SUBAGENT_READONLY_TOOLS:
+        return "read_tool"
+    if tool_name in DIRECT_EDIT_TOOLS:
+        return "edit_tool"
+    if tool_name in ("invoke_subagent", "define_subagent", "manage_subagents", "send_message"):
+        return "subagent_tool"
+    return "other_tool"
+
+
+def _map_stop_reason_to_enum_action(term_reason: str) -> str:
+    low = (term_reason or "").strip().lower()
+    mapping = {
+        "no_tool_call": "stop_no_tool_call",
+        "error": "stop_error",
+        "user_canceled": "stop_user_canceled",
+        "max_invocations": "stop_max_invocations",
+    }
+    return mapping.get(low, "stop_other")
 
 
 def classify_post_tool(tool_name: str, args: dict, err_str: str) -> tuple[str, str, int, bool, str]:
@@ -309,7 +342,7 @@ def classify_post_tool(tool_name: str, args: dict, err_str: str) -> tuple[str, s
     path_arg = str(args.get("Path") or args.get("TargetFile") or "")
 
     comp = "other"
-    act = tool_name
+    act = _map_tool_to_enum_action(tool_name)
     if tool_name == "run_command":
         for key, cname in (
             ("codex-bridge.sh", "codex_bridge"),
@@ -370,7 +403,7 @@ def handle_stop(payload: dict) -> None:
 
     safe_emit(
         component="session_lifecycle",
-        action=f"stop_{term_reason.lower() or 'unknown'}",
+        action=_map_stop_reason_to_enum_action(term_reason),
         exit_code=1 if is_err else 0,
         is_anomaly=is_err,
         anomaly_type="SESSION_ERROR_STOP" if is_err else "NONE",

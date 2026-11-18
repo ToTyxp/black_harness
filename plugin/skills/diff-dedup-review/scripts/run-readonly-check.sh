@@ -1,8 +1,9 @@
 #!/usr/bin/env sh
-# Default-Deny-Write + 敏感凭证/日志禁读 内核隔离执行器：
+# Default-Deny-Write + 禁外联 + 宿主敏感凭证禁读 + 净室环境变量 内核隔离执行器：
 # 1. 全局默认禁写一切路径，仅开放独立临时目录 $SCRATCH_REAL 与标准设备节点；
-# 2. 显式禁止被测代码读取 ~/.config/codex-blackbox 凭证及 ~/.gemini-codex-runs/logs 审计日志（含环境变量重定向目录）；
-# 3. 若无法建立 macOS Seatbelt 内核级隔离，立即硬阻断退出 (exit 76)，绝不降级裸跑！
+# 2. 禁止一切网络访问 (deny network*)，杜绝被测代码外传数据；
+# 3. 禁止读取宿主敏感凭证与配置目录 (~/.config/codex-blackbox, ~/.gemini-codex-runs/logs, ~/.ssh, ~/.aws, ~/.gnupg, ~/.codex, ~/.netrc)；
+# 4. 使用 env -i 剥离宿主导出的密钥环境变量，仅传入最小运行环境。
 # 用法: run-readonly-check.sh <cand_src_dir> <command_string>
 
 set -eu
@@ -51,6 +52,11 @@ import os
 paths = [
     os.path.expanduser("~/.config/codex-blackbox"),
     os.path.expanduser("~/.gemini-codex-runs/logs"),
+    os.path.expanduser("~/.ssh"),
+    os.path.expanduser("~/.aws"),
+    os.path.expanduser("~/.gnupg"),
+    os.path.expanduser("~/.codex"),
+    os.path.expanduser("~/.kube"),
 ]
 for env_k in ("CODEX_BLACKBOX_CONFIG_DIR", "CODEX_BLACKBOX_LOG_DIR"):
     v = os.environ.get(env_k, "").strip()
@@ -61,23 +67,33 @@ for p in paths:
     for cand in (os.path.abspath(p), os.path.realpath(p)):
         if cand and cand not in seen:
             seen.append(cand)
-parts = " ".join(f'(subpath "{p}")' for p in seen)
-print(f"(deny file-read* {parts})")
+parts = [f'(subpath "{p}")' for p in seen]
+netrc_p = os.path.abspath(os.path.expanduser("~/.netrc"))
+parts.append(f'(literal "{netrc_p}")')
+print(f"(deny file-read* {' '.join(parts)})")
 PY
 )
 
-export TMPDIR="$SCRATCH_REAL"
-export PYTHONDONTWRITEBYTECODE=1
-
-SB_PROFILE="(version 1)(allow default)(deny file-write*)(allow file-write* (subpath \"$SCRATCH_REAL\") (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\"))$SB_DENY_READ"
+SB_PROFILE="(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (subpath \"$SCRATCH_REAL\") (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\"))$SB_DENY_READ"
 
 if ! /usr/bin/sandbox-exec -p "$SB_PROFILE" /usr/bin/true >/dev/null 2>&1; then
   echo "SANDBOX_UNAVAILABLE: 无法建立 Default-Deny-Write Seatbelt 内核隔离，停止执行并拒绝签票！" >&2
   exit 76
 fi
 
+CLEAN_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
 set +e
-(cd "$CAND_REAL" && /usr/bin/sandbox-exec -p "$SB_PROFILE" /bin/sh -e -u -c "$CMD_STR")
+(
+  cd "$CAND_REAL" && \
+  /usr/bin/env -i \
+    PATH="$CLEAN_PATH" \
+    HOME="$SCRATCH_REAL" \
+    TMPDIR="$SCRATCH_REAL" \
+    LANG="${LANG:-C.UTF-8}" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    /usr/bin/sandbox-exec -p "$SB_PROFILE" /bin/sh -e -u -c "$CMD_STR"
+)
 RC=$?
 set -e
 
