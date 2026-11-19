@@ -170,6 +170,16 @@ def sanitize_code_token(val: str, default: str = "ANOMALY_CLUSTER") -> str:
     return cleaned or default
 
 
+def sanitize_zh_text(val: object, default: str = "", max_len: int = 120) -> str:
+    """Normalizes human-readable triage text while stripping control chars and path-like tokens."""
+    text = " ".join(str(val or "").split()).strip()
+    if not text:
+        return default
+    if any(marker in text for marker in ("/Users/", "/home/", "/tmp/", "C:\\", "~/")):
+        return default
+    return text[:max_len]
+
+
 def call_triage_api(outbound_events: list[dict], cfg: dict[str, str]) -> list[dict]:
     api_base = (cfg.get("TRIAGE_API_BASE") or "").rstrip("/")
     api_key = cfg.get("TRIAGE_API_KEY") or ""
@@ -187,10 +197,17 @@ def call_triage_api(outbound_events: list[dict], cfg: dict[str, str]) -> list[di
     url = f"{api_base}/chat/completions"
     prompt_obj = {
         "instruction": (
-            "Group these sanitized workflow anomaly metadata records into bug triage clusters. "
-            "Return strict JSON: {\"clusters\": [{\"severity\": \"HIGH\"|\"MEDIUM\", "
-            "\"summary_code\": \"SHORT_ASCII_CODE\", \"event_ids\": [\"evt_...\"]}]}. "
-            "Never invent event_ids or file paths."
+            "请将以下脱敏后的工作流异常元数据按根因聚类为工单，并用简体中文编写方便人类阅读的异常说明。"
+            "严格返回 JSON，Schema 如下："
+            "{\"clusters\": [{"
+            "\"severity\": \"HIGH\"|\"MEDIUM\", "
+            "\"summary_code\": \"SHORT_ASCII_CODE\", "
+            "\"title_zh\": \"一句话中文异常标题（<=20字）\", "
+            "\"reason_zh\": \"中文原因概括（结合组件/异常类型/错误码，<=60字）\", "
+            "\"suggestion_zh\": \"中文排查建议（1句可执行建议，<=60字）\", "
+            "\"event_ids\": [\"evt_...\"]"
+            "}]}。"
+            "严禁编造 event_ids，严禁输出任何文件路径或敏感凭据。"
         ),
         "events": outbound_events,
     }
@@ -201,10 +218,17 @@ def call_triage_api(outbound_events: list[dict], cfg: dict[str, str]) -> list[di
             "temperature": 0,
             "response_format": {"type": "json_object"},
             "messages": [
-                {"role": "system", "content": "You output JSON bug triage clusters keyed strictly by provided event_ids."},
-                {"role": "user", "content": json.dumps(prompt_obj, separators=(",", ":"))},
+                {
+                    "role": "system",
+                    "content": (
+                        "你是工作流异常分诊助手。请严格输出符合指定 Schema 的 JSON，"
+                        "title_zh/reason_zh/suggestion_zh 必须使用通俗易懂的简体中文，且只能引用输入中提供的 event_ids。"
+                    ),
+                },
+                {"role": "user", "content": json.dumps(prompt_obj, ensure_ascii=False, separators=(",", ":"))},
             ],
-        }
+        },
+        ensure_ascii=False,
     ).encode("utf-8")
 
     req = urllib.request.Request(
@@ -245,6 +269,11 @@ def build_verified_tickets(anomalies: list[dict], raw_clusters: list[dict]) -> l
         covered_ids.update(eids)
         sev = c.get("severity") if c.get("severity") in ("HIGH", "MEDIUM") else "MEDIUM"
         scode = sanitize_code_token(c.get("summary_code"), "TRIAGED_ANOMALY")
+        comps = sorted({by_id[i]["component"] for i in eids})
+        atypes = sorted({by_id[i]["anomaly_type"] for i in eids})
+        title_zh = sanitize_zh_text(c.get("title_zh"), f"{','.join(comps)} 异常（{scode}）", max_len=60)
+        reason_zh = sanitize_zh_text(c.get("reason_zh"), f"组件 {','.join(comps)} 触发 {','.join(atypes)} 异常。", max_len=160)
+        suggestion_zh = sanitize_zh_text(c.get("suggestion_zh"), "请在会话中执行 /bbx-doctor 查看本机详细诊断日志。", max_len=160)
         tkt_id = "tkt_" + hashlib.sha256(",".join(eids).encode("utf-8")).hexdigest()[:12]
         tickets.append(
             {
@@ -252,9 +281,12 @@ def build_verified_tickets(anomalies: list[dict], raw_clusters: list[dict]) -> l
                 "ticket_id": tkt_id,
                 "severity": sev,
                 "summary_code": scode,
+                "title_zh": title_zh,
+                "reason_zh": reason_zh,
+                "suggestion_zh": suggestion_zh,
                 "event_ids": eids,
-                "components": sorted({by_id[i]["component"] for i in eids}),
-                "anomaly_types": sorted({by_id[i]["anomaly_type"] for i in eids}),
+                "components": comps,
+                "anomaly_types": atypes,
                 "repo_hashes": sorted({by_id[i]["repo_hash"] for i in eids}),
                 "created_at": now_iso,
             }
@@ -277,6 +309,9 @@ def build_verified_tickets(anomalies: list[dict], raw_clusters: list[dict]) -> l
                     "ticket_id": tkt_id,
                     "severity": sev,
                     "summary_code": sanitize_code_token(f"LOCAL_{comp}_{atype}"),
+                    "title_zh": f"{comp} 发生 {atype} 异常",
+                    "reason_zh": f"本地兜底聚类：组件 {comp} 检测到 {len(eids_sorted)} 条 {atype} 异常事件。",
+                    "suggestion_zh": "请在会话中执行 /bbx-doctor 查看本机详细诊断日志。",
                     "event_ids": eids_sorted,
                     "components": [comp],
                     "anomaly_types": [atype],
@@ -344,24 +379,41 @@ def send_alert_email_strict_metadata(tickets: list[dict], cfg: dict[str, str]) -
     from_addr = (cfg.get("ALERT_FROM_EMAIL") or user or "noreply@localhost").strip()
 
     lines = [
-        f"Codex-Blackbox Triage Alert: {len(tickets)} new anomaly ticket(s) pending inspection.",
-        "",
-        "Note: Raw diagnostics and local paths remain strictly on your machine.",
-        "Start an Antigravity session and ask: '查看异常日志收件箱' to diagnose and resolve.",
+        f"Codex-Blackbox 异常分诊告警：发现 {len(tickets)} 个新异常工单待处理。",
         "",
     ]
     for t in tickets:
-        lines.append(
-            f"- [{t['severity']}] {t['ticket_id']} | code={t['summary_code']} "
-            f"| components={','.join(t['components'])} | types={','.join(t['anomaly_types'])} "
-            f"| events={len(t['event_ids'])} ({','.join(t['event_ids'][:5])})"
+        sev_zh = "严重" if t.get("severity") == "HIGH" else "中等"
+        title_zh = t.get("title_zh") or f"{','.join(t['components'])} 异常"
+        reason_zh = t.get("reason_zh") or ""
+        suggestion_zh = t.get("suggestion_zh") or ""
+        lines.extend(
+            [
+                "----------------------------------------",
+                f"[{sev_zh} / {t['severity']}] 工单号：{t['ticket_id']}（代码：{t['summary_code']}）",
+                f"异常标题：{title_zh}",
+                f"涉及组件：{','.join(t['components'])} | 异常类型：{','.join(t['anomaly_types'])} | 事件数：{len(t['event_ids'])}",
+            ]
         )
+        if reason_zh:
+            lines.append(f"原因归纳：{reason_zh}")
+        if suggestion_zh:
+            lines.append(f"排查建议：{suggestion_zh}")
+        lines.append(f"关联事件：{','.join(t['event_ids'][:5])}")
+    lines.extend(
+        [
+            "----------------------------------------",
+            "",
+            "说明：原始诊断日志与本地路径均严格保留在本机，未外发。",
+            "如需排障，请在 Antigravity 会话中执行 /bbx-doctor 或输入「查看异常日志收件箱」。",
+        ]
+    )
 
     msg = email.message.EmailMessage()
-    msg["Subject"] = f"[Codex-Blackbox] {len(tickets)} Anomaly Ticket(s) Open"
+    msg["Subject"] = f"[Codex-Blackbox] 发现 {len(tickets)} 个新异常工单待处理"
     msg["From"] = from_addr
     msg["To"] = to_addr
-    msg.set_content("\n".join(lines))
+    msg.set_content("\n".join(lines), charset="utf-8")
 
     tls_insecure = (cfg.get("SMTP_TLS_INSECURE") or "").strip().lower() in ("1", "true", "yes")
     ctx = ssl._create_unverified_context() if tls_insecure else ssl.create_default_context()
