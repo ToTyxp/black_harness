@@ -6,10 +6,10 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "plugin" / directory) for directory in ("runtime", "scripts")]
-
-from bbx_pool_turn import ROLES, role_settings
-from bbx_schema import SMELL_RE
+PLUGIN_PATHS = [str(ROOT / "plugin" / directory) for directory in ("runtime", "scripts")]
+with patch.object(sys, "path", PLUGIN_PATHS + sys.path):
+    from bbx_pool_turn import ROLES, role_settings
+    from bbx_schema import SMELL_RE
 
 
 REVIEWER_PROMPT = "plugin/runtime/prompts/REVIEWER_PROMPT.md"
@@ -43,14 +43,77 @@ class AstraReviewTests(unittest.TestCase):
             "物理与协议可行性",
             "未来演进弹性",
             "反臃肿正则",
-            "feasibility_gaps",
-            "horizon_tradeoffs",
+            "高安全对抗场景",
+            "精确文件与行号",
+            "真实触发路径",
+            "化繁为简的最小改法",
             "未来收益 vs 当下代价",
-            "Schema",
         ):
             with self.subTest(term=term):
                 self.assertIn(term, prompt)
+        for column in ("feasibility_gaps", "horizon_tradeoffs"):
+            self.assertRegex(prompt, rf"`{column}`[^\n]*`无`")
+        self.assertRegex(prompt, r"显式指定输出 Schema 时按该结构返回")
         self.assertNotRegex(prompt, r"\b(?:P[01](?:_BLOCKED)?|BLOCKED|PASS)\b|-100")
+
+
+class GovernanceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.docs = {path: (ROOT / path).read_text(encoding="utf-8") for path in GOVERNANCE_DOCS}
+
+    def test_orthogonal_squads_start_in_parallel_with_one_goal(self):
+        for path, doc in self.docs.items():
+            with self.subTest(path=path):
+                self.assertIn("正交默认齐发", doc)
+                self.assertRegex(doc, r"≥ 2 个无重叠 `Allowed Scope`")
+                self.assertIn('worktree.sh create ... --goal "<一句话总目标>"', doc)
+                self.assertRegex(doc, r"同一回合[^。]*并发唤起[^。]*`bbx-squad-lead`")
+                self.assertIn("共享入口胶水", doc)
+                self.assertIn("先打薄桩或收尾合入", doc)
+                self.assertRegex(doc, r"`land-agile`[^。]*自动线性重放")
+
+    def test_one_medium_review_routes_the_two_columns(self):
+        for path, doc in self.docs.items():
+            with self.subTest(path=path):
+                self.assertRegex(doc, r"`--effort medium` 单发点射")
+                self.assertIn("`--effort high`", doc)
+                self.assertIn("`--effort max`", doc)
+                self.assertIn("禁止自动多轮追 `PASS`", doc)
+                self.assertNotRegex(doc, r"(?:最多|至多)\s*[2两]\s*轮(?:收敛|评审)|\bP[01](?:_BLOCKED)?\b")
+                self.assertRegex(doc, r"`feasibility_gaps`[^。]*主控直接修正|主控直接修正 `feasibility_gaps`")
+                self.assertRegex(doc, r"`horizon_tradeoffs`[^。]*未来收益 vs 当下代价[^。]*用户拍板")
+
+    def test_captain_returns_three_fields_board_and_available_sha(self):
+        for path, doc in self.docs.items():
+            with self.subTest(path=path):
+                self.assertIn("`{status, evidence, assumptions}`", doc)
+                self.assertNotRegex(doc, r"\{[^{}\n]*(?:diff_summary|risks)[^{}\n]*\}")
+                self.assertIn("脚本合成的 3 秒追踪看板 `board`", doc)
+                for label in ("🎯 发信冻结", "📦 Git 真值", "⚠️ 中文暗礁"):
+                    self.assertIn(label, doc)
+                self.assertIn("`LANDED_AGILE=<sha>`", doc)
+                self.assertIn("`PINNED_OID=<sha>`", doc)
+                self.assertRegex(doc, r"未取得(?:交付)? SHA[^。]*三字段[^。]*可用看板")
+
+    def test_captain_budgets_evidence_by_status_and_limits_assumptions(self):
+        for path, doc in self.docs.items():
+            with self.subTest(path=path):
+                self.assertRegex(doc, r'`completed`[^。]*`evidence`[^。]*`""`[^。]*≤ 80 字符[^。]*看板外')
+                self.assertRegex(doc, r"`failed`[^。]*`input-required`[^。]*`rejected`[^。]*≤ 200 字符")
+                self.assertRegex(doc, r"≤ 200 字符[^。]*中文根因[^。]*(?:省略|严禁附带)原始堆栈")
+                self.assertRegex(doc, r"`assumptions` 优先 `\[\]`[^。]*每条 ≤ 60 字符")
+                self.assertRegex(doc, r"3 准写[^。]*未定接口[^。]*默认约定[^。]*实际[^。]*取舍[^。]*外部环境前提")
+                self.assertRegex(doc, r"3 禁写[^。]*复述 Git[^。]*改动[^。]*空泛免责[^。]*已知缺陷[^。]*假设")
+
+    def test_recast_uses_sol_for_dispatch_problems_and_astra_for_deadlocks(self):
+        for path, doc in self.docs.items():
+            with self.subTest(path=path):
+                self.assertIn("两轮修补未过", doc)
+                self.assertRegex(doc, r"`exit 79`[^。]*压缩额度用尽")
+                self.assertIn("`worktree.sh recast`", doc)
+                self.assertRegex(doc, r"需求歧义或切片过大[^。]*提纯派工[^。]*Sol")
+                self.assertRegex(doc, r"仅在确认高耦合并发或复杂算法死结时[^。]*精准点射 Astra[^。]*编码救援")
 
 
 class ScopeTests(unittest.TestCase):

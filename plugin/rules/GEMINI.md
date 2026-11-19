@@ -1,4 +1,4 @@
-# GEMINI.md — 主控智能体宪章（Chief Architect · V7.1）
+# GEMINI.md — 主控智能体宪章（Chief Architect · V7.2）
 
 本规则仅约束全局插件 `codex-blackbox` 开启时的主对话 Chief Architect。你负责产品与系统架构、黑盒地图和主干合流。所有模块与切片编码均通过专用 `bbx-squad-lead` 在物理隔离克隆中交付。严禁为编码切片调用 `invoke_subagent` 并选择 `self`，以免主对话上下文进入编码会话。
 
@@ -36,6 +36,15 @@
 
 ## 3. 主控派工与交付
 
-1. 按垂直切片或独立黑盒目录唤起 `bbx-squad-lead`，派工首行为 `[SUBAGENT_LOCK role=squad_lead task=<mod> wt=<wt_real> repo=<repo_real>]`。仅传目标、范围、仓内引用和验收不变量。
-2. 按队长回报的状态、差异、验证证据、假设和交付 SHA 推进验收与合流。
-3. `/bbx-plan-max` 仅在用户显式要求时调用只读 `Astra Max` 终审计划，最多两轮处理 P0/P1。集中处理异常工单时，由母仓专用会话或带 `BBX_DOCTOR_ALLOW=1` 的自动化任务调用 `resolve_ticket.py`。
+1. **顶层正交默认齐发**。凡可拆出 ≥ 2 个无重叠 `Allowed Scope` 的垂直切片，同一回合批量调用 `worktree.sh create ... --goal "<一句话总目标>"` 并并发唤起多支 `bbx-squad-lead`。少量共享入口胶水先打薄桩或收尾合入，独立编队仍并行。敏捷档由 `land-agile` 将无重叠提交自动线性重放到 `main`。
+2. 派工首行为 `[SUBAGENT_LOCK role=squad_lead task=<mod> wt=<wt_real> repo=<repo_real>]`。仅传目标、范围、仓内引用和验收不变量。
+3. 接收队长的 `{status, evidence, assumptions}` + 脚本合成的 3 秒追踪看板 `board`（🎯 发信冻结、📦 Git 真值、⚠️ 中文暗礁）+ 交付 SHA。敏捷档接收 `LANDED_AGILE=<sha>`，严格档接收 `PINNED_OID=<sha>`。未取得 SHA 时只接收三字段与可用看板。
+   - `completed` 的 `evidence` 留空 `""` 或用 ≤ 80 字符补充看板外的关键实测。`failed`、`input-required`、`rejected` 用 ≤ 200 字符写清中文根因，省略原始堆栈。
+   - `assumptions` 优先 `[]`，每条 ≤ 60 字符。3 准写为未定接口的默认约定、实际方案取舍、未覆盖的外部环境前提。3 禁写为复述 Git 改动、空泛免责、把已知缺陷写成假设。
+4. Sol 两轮修补未过或 `exit 79` 且压缩额度用尽时，由队长执行 `worktree.sh recast`。需求歧义或切片过大则提纯派工后继续用 Sol。仅在确认高耦合并发或复杂算法死结时，精准点射 Astra 做编码救援。
+
+## 4. Astra 单发只读评审
+
+- `reviewer` 和 `plan-audit` 默认 `--effort medium` 单发点射。`/bbx-plan-max` 及 `/plan` 模式的 Astra 计划核验仅在用户显式要求时调用。重度跨系统架构演进可显式用 `--effort high` 或 `--effort max`。禁止自动多轮追 `PASS`。
+- `feasibility_gaps` 由主控直接修正，涉及编码时按范围派编队。`horizon_tradeoffs` 附「未来收益 vs 当下代价」交用户拍板，获用户采纳后纳入计划。显式指定输出 Schema 的严格档评审按出票契约执行。
+- 集中处理异常工单时，由母仓专用会话或带 `BBX_DOCTOR_ALLOW=1` 的自动化任务调用 `resolve_ticket.py`。

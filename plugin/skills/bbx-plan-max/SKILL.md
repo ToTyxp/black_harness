@@ -1,17 +1,23 @@
 ---
 name: bbx-plan-max
 description: >-
-  当用户输入 /bbx-plan-max（或显式开启 /plan 模式且明确拍板要求让 GPT-6.2 Astra Max 审核计划）时激活此技能。在只读沙箱与 1M 上下文下对计划做 P0/P1 阻断项审查（最多 2 轮收敛），日常普通开发模式绝不自动调用。
+  当用户输入 /bbx-plan-max，或在 /plan 模式明确要求 Astra 核验计划时激活。默认以 medium 做一次只读双栏评审，重度跨系统架构演进可显式提高档位。
 ---
 
-# 显式重装计划终审（`/bbx-plan-max` · `GPT-6.2 Astra Max`）
+# BBX V7.2 Astra 单发计划核验（`/bbx-plan-max`）
 
-## 硬性触发前提（严禁滥用）
-1. 仅当用户在聊天框主动输入 `/bbx-plan-max`，或处于 `/plan` 模式且明确拍板同意后才可执行；正常的日常编码执行流**严禁**调用本技能。
+仅在用户显式触发时运行。日常核验用 `--effort medium` 单发点射。仅重度跨系统架构演进按需显式传 `--effort high` 或 `--effort max`。禁止自动多轮追 `PASS`。
 
-## 执行与收敛规则
-1. 调用固定插件受控只读运行库入口：
-   ```bash
-   ~/.gemini/config/plugins/codex-blackbox/runtime/codex-bridge.sh run-plan-audit <repo_dir> <plan_artifact_path> <audit_out_file>
-   ```
-2. **最多 2 轮收敛**：仅针对会导致生产事故、边界失效或工具版本不兼容的 **P0 / P1 阻断项**修正计划；清零 P0/P1 后立即封板呈交用户（附上 Astra 核验摘要），绝不为非阻断的 P2 措辞细节无限空转。
+```bash
+~/.gemini/config/plugins/codex-blackbox/runtime/codex-bridge.sh run-plan-audit "$repo_dir" "$plan_artifact_path" "$audit_out_file" --effort medium
+```
+
+- 🔴 `feasibility_gaps` 由主控直接修正计划中的硬伤。
+- 🔵 `horizon_tradeoffs` 附「未来收益 vs 当下代价」简明呈交用户拍板，只有获用户采纳的期权才纳入计划。
+
+## 核验后派工
+
+- 用户确认的计划能拆出 ≥ 2 个无重叠 `Allowed Scope` 时，正交默认齐发。同一回合批量 `worktree.sh create ... --goal "<一句话总目标>"` 并并发唤起 `bbx-squad-lead`，共享入口胶水先打薄桩或收尾合入。敏捷档由 `land-agile` 自动线性重放无重叠提交。
+- 主控接收 `{status, evidence, assumptions}` + 脚本合成的 3 秒追踪看板 `board`（🎯 发信冻结、📦 Git 真值、⚠️ 中文暗礁）+ 交付 SHA。敏捷档为 `LANDED_AGILE=<sha>`，严格档为 `PINNED_OID=<sha>`。未取得 SHA 时仅回三字段与可用看板。
+- `completed` 的 `evidence` 留空 `""` 或用 ≤ 80 字符补充看板外的实测。`failed`、`input-required`、`rejected` 用 ≤ 200 字符写中文根因，省略原始堆栈。`assumptions` 优先 `[]`，每条 ≤ 60 字符。3 准写为未定接口的默认约定、实际方案取舍、未覆盖的外部环境前提。3 禁写为复述 Git 改动、空泛免责、把已知缺陷写成假设。
+- Sol 两轮修补未过或 `exit 79` 且压缩额度用尽时执行 `worktree.sh recast`。需求歧义或切片过大则提纯派工后继续用 Sol。仅在确认高耦合并发或复杂算法死结时，精准点射 Astra 做编码救援。
