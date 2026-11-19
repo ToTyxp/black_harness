@@ -15,9 +15,30 @@
     "expected_head_sha",
     "scope",
     "context_refs",
-    "objective",
     "acceptance_checks",
     "findings"
+  ],
+  "anyOf": [
+    { "required": ["intent"] },
+    { "required": ["objective"] }
+  ],
+  "if": { "properties": { "kind": { "const": "initial" } } },
+  "then": { "properties": { "codex_session_id": { "type": "null" } } },
+  "else": {
+    "properties": {
+      "codex_session_id": {
+        "type": "string",
+        "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+        "minLength": 36,
+        "maxLength": 36
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "review_delta" } } },
+      "then": { "properties": { "findings": { "minItems": 1 } } }
+    }
   ],
   "properties": {
     "schema": {
@@ -42,7 +63,7 @@
     },
     "kind": {
       "type": "string",
-      "enum": ["initial", "review_delta"]
+      "enum": ["initial", "continuation", "review_delta"]
     },
     "module_id": {
       "type": "string",
@@ -78,7 +99,23 @@
     },
     "objective": {
       "type": "string",
-      "minLength": 1
+      "pattern": "\\S"
+    },
+    "intent": {
+      "type": "string",
+      "pattern": "\\S",
+      "maxLength": 500
+    },
+    "verify_cmd": {
+      "type": "string"
+    },
+    "disambiguation": {
+      "type": ["string", "null"],
+      "maxLength": 500
+    },
+    "tradeoff_bias": {
+      "type": ["string", "null"],
+      "maxLength": 200
     },
     "acceptance_checks": {
       "type": "array",

@@ -57,12 +57,12 @@ def validate_dispatch_envelope(
         "expected_head_sha",
         "scope",
         "context_refs",
-        "objective",
         "acceptance_checks",
         "findings",
     }
-    extra = set(payload.keys()) - req_keys
-    missing = req_keys - set(payload.keys())
+    optional_keys = {"objective", "intent", "verify_cmd", "disambiguation", "tradeoff_bias"}
+    extra = payload.keys() - req_keys - optional_keys
+    missing = req_keys - payload.keys()
     if missing or extra:
         raise SchemaError("BAD_DISPATCH_KEYS", f"Dispatch keys mismatch: missing={sorted(missing)} extra={sorted(extra)}", 64)
     if payload["schema"] != "bbx.dispatch.v1":
@@ -73,7 +73,8 @@ def validate_dispatch_envelope(
         raise SchemaError("BAD_TASK_ID", "task_id must be a non-empty string", 64)
     if payload["mode"] not in ("agile", "strict"):
         raise SchemaError("BAD_DISPATCH_MODE", f"Invalid mode: {payload['mode']!r}", 64)
-    if payload["kind"] not in ("initial", "review_delta"):
+    kind = payload["kind"]
+    if kind not in ("initial", "continuation", "review_delta"):
         raise SchemaError("BAD_DISPATCH_KIND", f"Invalid kind: {payload['kind']!r}", 64)
     if not MODULE_ID_RE.match(str(payload["module_id"])):
         raise SchemaError("BAD_MODULE_ID", f"Invalid module_id: {payload['module_id']!r}", 64)
@@ -81,12 +82,12 @@ def validate_dispatch_envelope(
         raise SchemaError("BAD_DISPATCH_SHA", "base_sha and expected_head_sha must be 40-char hex SHAs", 64)
 
     csid = payload["codex_session_id"]
-    if payload["kind"] == "initial":
+    if kind == "initial":
         if csid is not None:
             raise SchemaError("BAD_INITIAL_SESSION", "initial dispatch must have codex_session_id=null", 64)
     else:
-        if not isinstance(csid, str) or not UUID_RE.match(csid):
-            raise SchemaError("BAD_RESUME_SESSION", "review_delta dispatch requires valid UUID codex_session_id", 64)
+        if not isinstance(csid, str) or not UUID_RE.fullmatch(csid):
+            raise SchemaError("BAD_RESUME_SESSION", f"{kind} dispatch requires valid UUID codex_session_id", 64)
         if expected_session_id and csid.lower() != expected_session_id.lower():
             raise SchemaError(
                 "SESSION_MISMATCH",
@@ -102,8 +103,24 @@ def validate_dispatch_envelope(
     if not isinstance(scope["protected"], list) or not all(isinstance(x, str) and x.strip() for x in scope["protected"]):
         raise SchemaError("BAD_DISPATCH_SCOPE", "scope.protected must be a string array", 64)
 
-    if not isinstance(payload["objective"], str) or not payload["objective"].strip():
-        raise SchemaError("BAD_OBJECTIVE", "objective must be non-empty", 64)
+    if "objective" in payload:
+        objective = payload["objective"]
+        if not isinstance(objective, str) or not objective.strip():
+            raise SchemaError("BAD_OBJECTIVE", "objective must be a non-empty string", 64)
+    if "intent" in payload:
+        intent = payload["intent"]
+        if not isinstance(intent, str) or not intent.strip() or len(intent) > 500:
+            raise SchemaError("BAD_INTENT", "intent must be a non-empty string of at most 500 characters", 64)
+    elif "objective" not in payload:
+        raise SchemaError("BAD_DISPATCH_KEYS", "Dispatch requires intent or objective", 64)
+    if "verify_cmd" in payload and not isinstance(payload["verify_cmd"], str):
+        raise SchemaError("BAD_VERIFY_CMD", "verify_cmd must be a string", 64)
+    for key, max_chars in (("disambiguation", 500), ("tradeoff_bias", 200)):
+        value = payload.get(key)
+        if value is not None and (not isinstance(value, str) or len(value) > max_chars):
+            raise SchemaError(
+                "BAD_DISPATCH_HINT", f"{key} must be null or a string of at most {max_chars} characters", 64
+            )
     if not isinstance(payload["context_refs"], list) or not all(isinstance(x, str) for x in payload["context_refs"]):
         raise SchemaError("BAD_CONTEXT_REFS", "context_refs must be an array of paths", 64)
 
@@ -120,7 +137,7 @@ def validate_dispatch_envelope(
 
     if not isinstance(payload["findings"], list):
         raise SchemaError("BAD_FINDINGS", "findings must be an array", 64)
-    if payload["kind"] == "review_delta" and not payload["findings"]:
+    if kind == "review_delta" and not payload["findings"]:
         raise SchemaError("EMPTY_DELTA_FINDINGS", "review_delta dispatch must specify at least 1 finding", 64)
     for fd_item in payload["findings"]:
         if not isinstance(fd_item, dict) or set(fd_item.keys()) != {"id", "file", "expected", "actual"}:
@@ -129,7 +146,11 @@ def validate_dispatch_envelope(
     if repo_dir:
         validate_and_resolve_context_refs(repo_dir, payload["base_sha"], payload["context_refs"])
 
-    return payload
+    return {
+        **payload,
+        "intent": payload.get("intent", payload.get("objective")),
+        "objective": payload.get("objective", payload.get("intent")),
+    }
 
 
 def validate_receipt_envelope(
@@ -154,10 +175,13 @@ def validate_receipt_envelope(
         "verification",
         "risks",
     }
-    if set(payload.keys()) != req_keys:
+    optional_keys = {"diff_summary", "evidence", "assumptions"}
+    missing = req_keys - payload.keys()
+    extra = payload.keys() - req_keys - optional_keys
+    if missing or extra:
         raise SchemaError(
             "BAD_RECEIPT_KEYS",
-            f"Receipt keys mismatch: missing={sorted(req_keys - set(payload.keys()))} extra={sorted(set(payload.keys()) - req_keys)}",
+            f"Receipt keys mismatch: missing={sorted(missing)} extra={sorted(extra)}",
             70,
         )
     if payload["schema"] != "bbx.receipt.v1":
@@ -172,6 +196,18 @@ def validate_receipt_envelope(
         "INTERNAL_ERROR",
     ):
         raise SchemaError("BAD_REASON_CODE", f"Invalid reason_code: {payload['reason_code']!r}", 70)
+
+    diff_summary = payload.get("diff_summary", "")
+    evidence = payload.get("evidence", "")
+    assumptions = payload.get("assumptions", [])
+    if not isinstance(diff_summary, str) or len(diff_summary) > 800:
+        raise SchemaError("BAD_DIFF_SUMMARY", "diff_summary must be a string of at most 800 characters", 70)
+    if not isinstance(evidence, str) or len(evidence) > 600:
+        raise SchemaError("BAD_EVIDENCE", "evidence must be a string of at most 600 characters", 70)
+    if "Traceback (most recent call last):" in evidence:
+        raise SchemaError("BAD_EVIDENCE", "evidence must omit raw Python tracebacks", 70)
+    if not isinstance(assumptions, list) or not all(isinstance(x, str) and len(x) <= 300 for x in assumptions):
+        raise SchemaError("BAD_ASSUMPTIONS", "assumptions must be a list of strings of at most 300 characters each", 70)
 
     ver = payload["verification"]
     if not isinstance(ver, dict) or set(ver.keys()) != {"executed", "command", "exit_code", "checks"}:
@@ -227,4 +263,4 @@ def validate_receipt_envelope(
                     71,
                 )
 
-    return payload
+    return {**payload, "diff_summary": diff_summary, "evidence": evidence, "assumptions": assumptions}

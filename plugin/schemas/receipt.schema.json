@@ -14,7 +14,10 @@
     "commits",
     "regression_tests",
     "verification",
-    "risks"
+    "risks",
+    "diff_summary",
+    "evidence",
+    "assumptions"
   ],
   "properties": {
     "schema": {
@@ -99,6 +102,16 @@
       }
     },
     "risks": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "diff_summary": {
+      "type": "string"
+    },
+    "evidence": {
+      "type": "string"
+    },
+    "assumptions": {
       "type": "array",
       "items": { "type": "string" }
     }
