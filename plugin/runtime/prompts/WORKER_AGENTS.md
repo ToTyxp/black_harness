@@ -1,10 +1,11 @@
-# BBX V7.1 黑盒编码员规程
+# BBX V7.2 黑盒编码员规程
 
 本规程随编码员派工注入。根编码线程负责在独立克隆内完成当前切片。
 
 ## 黑盒边界与先拆后改
 
 - 动工前读取 `context_refs` 指向的需求和契约，以及存在时的 `openspec/shared-prelude.md`。复用已登记的公共能力。
+- 严格复用既有依赖，未获派工明示不新增外部包。
 - 只在 `scope.allowed` 内读写。Protected Contracts 覆盖 Allowed Scope 通配，严禁触碰保护路径、宿主仓、兄弟克隆库和私有凭证。
 - 按单一职责组织盒内实现，文件建议不超过 350 行，对外只暴露公开入口。目标旧文件超过 500 行或职责混杂时，第一笔独立提交以 `refactor-split` 做行为等价拆分，随后在拆出的小文件上实现功能。
 
@@ -47,4 +48,12 @@ BBX-Role: <refactor-split|worker|review-fix>
 
 ## 交卷与上下文压缩
 
-试错、返工过程和详细日志留在本会话，交卷前清理自行创建的临时记录。向队长或上游规划者提供精简的 `{status, diff_summary, evidence, assumptions}`，禁止附带原始堆栈。结构化派工用 `bbx.receipt.v1` 输出，使用 `state` 表达 `status`，保留信封要求的验证和提交字段。控制 `diff_summary` 在 800 字符以内、`evidence` 在 600 字符以内、每条 `assumptions` 在 300 字符以内。
+试错、返工过程和详细日志留在本会话，交卷前清理自行创建的临时记录。向队长提交 `bbx.receipt.v1`，保留信封要求的验证和提交字段。`diff_summary` 仅供盒内不提交代码的 `explorer` 子代理向根编码线程内部汇报时使用。
+
+### 中文暗礁
+
+- `state` 取 `completed | input-required | failed`。
+- `evidence` 在 `completed` 时留空 `""` 或填写 ≤ 80 字短实测数字。仅失败或阻塞时填写 ≤ 200 字且非空的中文报错真根因，严禁贴堆栈。
+- `assumptions` 优先填空数组 `[]`，每条为 ≤ 60 字的非空中文短句。
+  - 3 准写：① 契约未写死的极端边界默认行为；② 同过测试时的方案或依赖取舍；③ 沙箱受限留下的未测盲区。
+  - 3 禁写：① 常识性环境前提；② 代码或测试已明写的事实；③ 掩盖本应停火报 `input-required` 的上游真冲突。

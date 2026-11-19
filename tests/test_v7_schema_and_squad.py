@@ -281,7 +281,8 @@ class TestBBXV7SchemaAndSquad(unittest.TestCase):
                 "exit_code": 0,
                 "checks": [{"id": "chk_step", "measured": "5", "passed": True}],
             },
-            "risks": [],
+            "evidence": "chk_step=5",
+            "assumptions": [],
         }
         disp_file = wt_path / ".task-tmp" / "dispatch.json"
         rec_file = wt_path / ".task-tmp" / "receipt.json"

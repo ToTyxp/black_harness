@@ -1069,17 +1069,29 @@ def _validate_receipt_checks(checks: list, acceptance_checks: list) -> None:
 
 def _validate_receipt_text(payload: dict) -> dict:
     diff_summary = payload.get("diff_summary", "")
-    evidence = payload.get("evidence", "")
-    assumptions = payload.get("assumptions", [])
     if not isinstance(diff_summary, str) or len(diff_summary) > 800:
         raise SchemaError("BAD_DIFF_SUMMARY", "diff_summary must be a string of at most 800 characters", 70)
-    if not isinstance(evidence, str) or len(evidence) > 600:
-        raise SchemaError("BAD_EVIDENCE", "evidence must be a string of at most 600 characters", 70)
+
+    completed = payload["state"] == "completed"
+    evidence = payload.get("evidence", "" if completed else str(payload["reason_code"])[:200])
+    limit = 80 if completed else 200
+    if not isinstance(evidence, str) or len(evidence) > limit or (not completed and not evidence.strip()):
+        length_rule = "at most 80 characters" if completed else "1 to 200 characters and non-blank"
+        raise SchemaError("BAD_EVIDENCE", f"evidence must be a string of {length_rule}", 70)
     if "Traceback (most recent call last):" in evidence:
         raise SchemaError("BAD_EVIDENCE", "evidence must omit raw Python tracebacks", 70)
-    if not isinstance(assumptions, list) or not all(isinstance(x, str) and len(x) <= 300 for x in assumptions):
-        raise SchemaError("BAD_ASSUMPTIONS", "assumptions must be a list of strings of at most 300 characters each", 70)
-    return {"diff_summary": diff_summary, "evidence": evidence, "assumptions": assumptions}
+
+    risks = payload.get("risks", [])
+    if not isinstance(risks, list) or not all(isinstance(item, str) for item in risks):
+        raise SchemaError("BAD_RECEIPT_ARRAYS", "risks must be an array of strings", 70)
+    assumptions = payload["assumptions"] if "assumptions" in payload else [
+        item.strip()[:60] for item in risks if item.strip()
+    ]
+    if not isinstance(assumptions, list) or not all(
+        isinstance(item, str) and item.strip() and len(item) <= 60 for item in assumptions
+    ):
+        raise SchemaError("BAD_ASSUMPTIONS", "assumptions must be a list of non-blank strings of at most 60 characters", 70)
+    return {"evidence": evidence, "assumptions": assumptions}
 
 
 def validate_receipt_envelope(
@@ -1102,11 +1114,14 @@ def validate_receipt_envelope(
         "commits",
         "regression_tests",
         "verification",
-        "risks",
+        "evidence",
+        "assumptions",
     }
-    optional_keys = {"diff_summary", "evidence", "assumptions"}
+    legacy_keys = {"diff_summary", "risks"}
     missing = req_keys - payload.keys()
-    extra = payload.keys() - req_keys - optional_keys
+    if "risks" in payload:
+        missing.difference_update(("evidence", "assumptions"))
+    extra = payload.keys() - req_keys - legacy_keys
     if missing or extra:
         raise SchemaError(
             "BAD_RECEIPT_KEYS",
@@ -1134,8 +1149,8 @@ def validate_receipt_envelope(
     if not isinstance(ver["executed"], bool) or not isinstance(ver["exit_code"], int) or not isinstance(ver["checks"], list):
         raise SchemaError("BAD_RECEIPT_VERIFICATION", "Invalid types in receipt.verification", 70)
 
-    if not isinstance(payload["commits"], list) or not isinstance(payload["regression_tests"], list) or not isinstance(payload["risks"], list):
-        raise SchemaError("BAD_RECEIPT_ARRAYS", "commits, regression_tests, and risks must be arrays", 70)
+    if not isinstance(payload["commits"], list) or not isinstance(payload["regression_tests"], list):
+        raise SchemaError("BAD_RECEIPT_ARRAYS", "commits and regression_tests must be arrays", 70)
 
     for rt in payload["regression_tests"]:
         if not isinstance(rt, dict) or set(rt.keys()) != {"test_file", "caught_failure"}:
@@ -1172,7 +1187,7 @@ def validate_receipt_envelope(
                     71,
                 )
 
-    return {**payload, **receipt_text}
+    return {**{key: value for key, value in payload.items() if key not in legacy_keys}, **receipt_text}
 
 
 # ---------------------------------------------------------------------------

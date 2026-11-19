@@ -14,8 +14,6 @@
     "commits",
     "regression_tests",
     "verification",
-    "risks",
-    "diff_summary",
     "evidence",
     "assumptions"
   ],
@@ -38,7 +36,7 @@
     },
     "state": {
       "type": "string",
-      "enum": ["completed", "input-required", "rejected", "failed"]
+      "enum": ["completed", "input-required", "failed"]
     },
     "reason_code": {
       "type": "string",
@@ -100,13 +98,6 @@
           }
         }
       }
-    },
-    "risks": {
-      "type": "array",
-      "items": { "type": "string" }
-    },
-    "diff_summary": {
-      "type": "string"
     },
     "evidence": {
       "type": "string"

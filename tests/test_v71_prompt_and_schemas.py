@@ -159,14 +159,15 @@ class TestV71Envelopes(unittest.TestCase):
 
     def test_receipt_defaults_legacy_fields_and_accepts_compact_receipt(self):
         receipt = legacy_receipt()
+        compact = {key: value for key, value in receipt.items() if key != "risks"}
         normalized = bbx_schema.validate_receipt_envelope(receipt)
-        self.assertEqual(normalized, {**receipt, "diff_summary": "", "evidence": "", "assumptions": []})
+        self.assertEqual(normalized, {**compact, "evidence": "", "assumptions": []})
 
-        receipt.update(diff_summary="修" * 800, evidence="验" * 600, assumptions=["假" * 300])
+        compact.update(evidence="验" * 80, assumptions=["假" * 60])
         normalized = bbx_schema.validate_receipt_envelope(
-            receipt, expected_dispatch=legacy_dispatch(), pinned_tip_oid=HEAD_SHA, actual_new_commits=[HEAD_SHA]
+            compact, expected_dispatch=legacy_dispatch(), pinned_tip_oid=HEAD_SHA, actual_new_commits=[HEAD_SHA]
         )
-        self.assertEqual(normalized, receipt)
+        self.assertEqual(normalized, compact)
 
     def test_receipt_accepts_extra_passing_checks(self):
         receipt = legacy_receipt()
@@ -220,11 +221,11 @@ class TestV71Envelopes(unittest.TestCase):
     def test_receipt_rejects_invalid_compact_fields(self):
         for key, value in (
             ("diff_summary", "x" * 801),
-            ("evidence", "验" * 601),
+            ("evidence", "验" * 81),
             ("evidence", "Check failed\nTraceback (most recent call last):\n..."),
             ("evidence", None),
             ("assumptions", "Assume feature enabled"),
-            ("assumptions", ["x" * 301]),
+            ("assumptions", ["x" * 61]),
             ("assumptions", [False]),
         ):
             with self.subTest(key=key), self.assertRaisesRegex(bbx_schema.SchemaError, key):
@@ -232,7 +233,7 @@ class TestV71Envelopes(unittest.TestCase):
 
     def test_structured_receipt_schema_requires_every_property(self):
         schema = json.loads((PLUGIN_ROOT / "schemas" / "receipt.schema.json").read_text(encoding="utf-8"))
-        self.assertEqual(set(schema["properties"]), {*legacy_receipt(), "diff_summary", "evidence", "assumptions"})
+        self.assertEqual(set(schema["properties"]), (legacy_receipt().keys() - {"risks"}) | {"evidence", "assumptions"})
 
         def assert_strict(node):
             if node["type"] == "object":
