@@ -129,7 +129,7 @@ class TestCompactBoard(unittest.TestCase):
         self.git("commit", "--quiet", "-m", "Board fixture")
         return self.git("rev-parse", "HEAD")
 
-    def render(self, receipt, dispatch, *, copy_output=True, **meta):
+    def render(self, receipt, dispatch, *, copy_output=True, expected_exit=0, **meta):
         dispatch_path = self.root / "dispatch.json"
         dispatch_path.write_text(json.dumps(dispatch), encoding="utf-8")
         raw = self.root / "raw.json"
@@ -144,7 +144,11 @@ class TestCompactBoard(unittest.TestCase):
             "--raw-receipt", str(raw), "--receipt-out", str(output),
             "--out-file", str(copy) if copy_output else "", "--sid-file", str(sid),
         ], text=True, capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, expected_exit, result.stderr)
+        if expected_exit:
+            self.assertFalse(output.exists())
+            self.assertFalse(copy.exists())
+            return result
         self.assertEqual(output.read_bytes(), data)
         if copy_output:
             self.assertEqual(copy.read_bytes(), data)
@@ -222,6 +226,27 @@ class TestCompactBoard(unittest.TestCase):
         self.assertEqual(lines[0], f"🎯 发信冻结: [orders] {legacy_dispatch()['objective']}")
         self.assertIn("resolved_tier=unknown", lines[1])
         self.assertEqual(lines[2], "⚠️ 中文暗礁: 无；构建失败 缺少契约")
+
+    def test_board_renders_partial_receipt_with_empty_dispatch(self):
+        receipt = {"state": "completed", "head_sha": BASE_SHA, "risks": ["  沿用默认值 ", " "]}
+        result = self.render(receipt, {})
+        self.assertEqual(
+            {key: value for key, value in result.items() if key != "board"},
+            {
+                "status": "completed", "head_sha": BASE_SHA, "session_id": "session-fixture",
+                "git_stat": "0 files changed", "evidence": "", "assumptions": ["沿用默认值"],
+            },
+        )
+        lines = result["board"].splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[0], "🎯 发信冻结: [无]")
+        self.assertTrue(lines[1].startswith("📦 Git 真值: 0 files changed | "))
+        self.assertEqual(lines[2], "⚠️ 中文暗礁: 沿用默认值")
+
+    def test_board_still_validates_receipts_with_a_schema(self):
+        receipt = {"schema": "bbx.receipt.v1", "state": "completed", "head_sha": BASE_SHA}
+        result = self.render(receipt, {}, expected_exit=70)
+        self.assertIn("BAD_RECEIPT_KEYS", result.stderr)
 
     def test_git_stat_can_read_the_worker_step_repository_before_landing(self):
         self.git("init", "--quiet")

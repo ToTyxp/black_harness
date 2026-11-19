@@ -168,7 +168,9 @@ def render_receipt(argv):
 
     raw = args.raw_receipt.read_bytes()
     try:
-        receipt = validate_receipt_envelope(json.loads(raw))
+        receipt = json.loads(raw)
+        if not isinstance(receipt, dict) or "schema" in receipt:
+            receipt = validate_receipt_envelope(receipt)
     except SchemaError as exc:
         print(f"{exc.code}: {exc.message}", file=sys.stderr)
         return exc.exit_code
@@ -182,18 +184,22 @@ def render_receipt(argv):
     workspace = meta.get("wt_real") or repo
     if args.receipt_out.parent.name == ".task-tmp":
         workspace = str(args.receipt_out.parent.parent.resolve())
-    goal = compact_line(meta.get("goal") or "") or compact_line(receipt["module_id"])
+    module_id = receipt.get("module_id") or dispatch.get("module_id") or meta.get("module_id") or ""
+    goal = compact_line(meta.get("goal") or "") or compact_line(module_id) or "无"
     intent = compact_line(dispatch.get("intent") or "") or compact_line(dispatch.get("objective") or "")
-    head = receipt["head_sha"]
+    head = receipt.get("head_sha", "")
     git_stat = receipt_git_stat(repo, workspace, dispatch.get("expected_head_sha"), head)
     metrics = latest_probe_metrics(workspace)
     probe_summary = " ".join(f"{key}={metrics.get(key, default)}" for key, default in BOARD_PROBES.items())
-    evidence, assumptions = receipt["evidence"], receipt["assumptions"]
+    evidence = receipt.get("evidence", "")
+    assumptions = receipt.get("assumptions")
+    if assumptions is None:
+        assumptions = [line for item in receipt.get("risks", []) if (line := compact_line(item, 60))]
     reef = [line for item in assumptions if (line := compact_line(item))] or ["无"]
     if line := compact_line(evidence):
         reef.append(line)
     board = "\n".join((
-        f"🎯 发信冻结: [{goal}] {intent}",
+        f"🎯 发信冻结: [{goal}] {intent}".rstrip(),
         f"📦 Git 真值: {git_stat} | {probe_summary}",
         f"⚠️ 中文暗礁: {'；'.join(reef)}",
     ))
@@ -205,7 +211,7 @@ def render_receipt(argv):
     except OSError:
         pass
     print(json.dumps({
-        "status": receipt["state"], "head_sha": head,
+        "status": receipt.get("state", "failed"), "head_sha": head,
         "session_id": args.sid_file.read_text().strip() if args.sid_file.is_file() else "",
         "git_stat": git_stat, "evidence": evidence, "assumptions": assumptions, "board": board,
     }, ensure_ascii=False, separators=(",", ":")))

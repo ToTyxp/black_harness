@@ -413,7 +413,7 @@ resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
         self.assertEqual(review["config"], {"model_reasoning_effort": "medium", "project_doc_max_bytes": 0})
         self.assertIn("BBX V7.2", sol["developerInstructions"])
         self.assertIn("严格复用既有依赖，未获派工明示不新增外部包", sol["developerInstructions"])
-        self.assertIn("P0/P1", review["developerInstructions"])
+        self.assertIn("只读", review["developerInstructions"])
         self.assertTrue(all(msg["params"]["input"][0]["type"] == "text" for msg in self.rpc("turn/start")))
         stats = self.stats()
         self.assertEqual(stats["pool_hits"], 2)

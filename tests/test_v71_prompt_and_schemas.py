@@ -84,7 +84,7 @@ class TestV71PromptZones(unittest.TestCase):
         worker = (prompts / "WORKER_AGENTS.md").read_text(encoding="utf-8")
         reviewer = (prompts / "REVIEWER_PROMPT.md").read_text(encoding="utf-8")
         self.assertIn("bbx-step-git", worker)
-        self.assertIn("P0/P1", reviewer)
+        self.assertIn("只读", reviewer)
         self.assertNotIn("bbx-step-git", reviewer)
 
 
