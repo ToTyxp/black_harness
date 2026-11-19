@@ -14,13 +14,23 @@ if [ ! -d "$STEP_GIT" ]; then
   exit 65
 fi
 
+locked_git() {
+  python3 -B -c '
+import fcntl, os, sys
+path, *command = sys.argv[1:]
+fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+os.set_inheritable(fd, True)
+os.execvp(command[0], command)
+' "$STEP_GIT/.bbx-step.lock" git --git-dir="$STEP_GIT" "$@"
+}
+
 SUB="${1:-}"
 if [ "$SUB" = "export-bundle" ]; then
   OUT_BUNDLE="${2:-$WT_ROOT/.task-tmp/step-commits.bundle}"
-  rm -f "$OUT_BUNDLE"
-  git --git-dir="$STEP_GIT" bundle create "$OUT_BUNDLE" HEAD >/dev/null
+  locked_git bundle create "$OUT_BUNDLE" HEAD >/dev/null
   printf '%s\n' "$OUT_BUNDLE"
   exit 0
 fi
 
-exec git --git-dir="$STEP_GIT" --work-tree="$WT_ROOT" "$@"
+locked_git --work-tree="$WT_ROOT" "$@"
