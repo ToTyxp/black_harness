@@ -1067,6 +1067,21 @@ def _validate_receipt_checks(checks: list, acceptance_checks: list) -> None:
         raise SchemaError("ACCEPTANCE_CHECK_FAILED", "Completed receipt contains failed acceptance check", 72)
 
 
+def _validate_receipt_text(payload: dict) -> dict:
+    diff_summary = payload.get("diff_summary", "")
+    evidence = payload.get("evidence", "")
+    assumptions = payload.get("assumptions", [])
+    if not isinstance(diff_summary, str) or len(diff_summary) > 800:
+        raise SchemaError("BAD_DIFF_SUMMARY", "diff_summary must be a string of at most 800 characters", 70)
+    if not isinstance(evidence, str) or len(evidence) > 600:
+        raise SchemaError("BAD_EVIDENCE", "evidence must be a string of at most 600 characters", 70)
+    if "Traceback (most recent call last):" in evidence:
+        raise SchemaError("BAD_EVIDENCE", "evidence must omit raw Python tracebacks", 70)
+    if not isinstance(assumptions, list) or not all(isinstance(x, str) and len(x) <= 300 for x in assumptions):
+        raise SchemaError("BAD_ASSUMPTIONS", "assumptions must be a list of strings of at most 300 characters each", 70)
+    return {"diff_summary": diff_summary, "evidence": evidence, "assumptions": assumptions}
+
+
 def validate_receipt_envelope(
     payload: Any,
     *,
@@ -1111,17 +1126,7 @@ def validate_receipt_envelope(
     ):
         raise SchemaError("BAD_REASON_CODE", f"Invalid reason_code: {payload['reason_code']!r}", 70)
 
-    diff_summary = payload.get("diff_summary", "")
-    evidence = payload.get("evidence", "")
-    assumptions = payload.get("assumptions", [])
-    if not isinstance(diff_summary, str) or len(diff_summary) > 800:
-        raise SchemaError("BAD_DIFF_SUMMARY", "diff_summary must be a string of at most 800 characters", 70)
-    if not isinstance(evidence, str) or len(evidence) > 600:
-        raise SchemaError("BAD_EVIDENCE", "evidence must be a string of at most 600 characters", 70)
-    if "Traceback (most recent call last):" in evidence:
-        raise SchemaError("BAD_EVIDENCE", "evidence must omit raw Python tracebacks", 70)
-    if not isinstance(assumptions, list) or not all(isinstance(x, str) and len(x) <= 300 for x in assumptions):
-        raise SchemaError("BAD_ASSUMPTIONS", "assumptions must be a list of strings of at most 300 characters each", 70)
+    receipt_text = _validate_receipt_text(payload)
 
     ver = payload["verification"]
     if not isinstance(ver, dict) or set(ver.keys()) != {"executed", "command", "exit_code", "checks"}:
@@ -1167,7 +1172,7 @@ def validate_receipt_envelope(
                     71,
                 )
 
-    return {**payload, "diff_summary": diff_summary, "evidence": evidence, "assumptions": assumptions}
+    return {**payload, **receipt_text}
 
 
 # ---------------------------------------------------------------------------
