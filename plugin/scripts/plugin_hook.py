@@ -450,22 +450,29 @@ def handle_pre_tool_use(payload: dict) -> None:
         emit_json_and_exit({"decision": "allow", "overwrite": {"CommandLine": canon_cmd}})
 
     if role == "reviewer":
-        if subcmd == "run-reviewer" and len(tokens) == 4:
-            raw_wt, prompt_arg = tokens[2], tokens[3]
-        elif subcmd == "resume-reviewer" and len(tokens) == 5:
-            if not UUID_SESSION_RE.match(tokens[2]):
+        bridge_args = tokens[2:]
+        effort_args = []
+        if "--effort" in bridge_args:
+            index = bridge_args.index("--effort")
+            if index + 1 == len(bridge_args) or bridge_args[index + 1] not in ("low", "medium", "high", "xhigh", "max"):
+                deny_locked("SUBAGENT_GUARD_DENY: Invalid reviewer reasoning effort.")
+            effort_args = bridge_args[index:index + 2]
+            del bridge_args[index:index + 2]
+        session_args = []
+        if subcmd in ("run-reviewer", "run-plan-audit") and len(bridge_args) == 2:
+            raw_wt, prompt_arg = bridge_args
+        elif subcmd == "resume-reviewer" and len(bridge_args) == 3:
+            sid, raw_wt, prompt_arg = bridge_args
+            if not UUID_SESSION_RE.fullmatch(sid):
                 deny_locked("SUBAGENT_GUARD_DENY: Invalid session_id format for resume-reviewer (must be canonical UUID).")
-            raw_wt, prompt_arg = tokens[3], tokens[4]
+            session_args = [sid]
         else:
-            deny_locked(
-                "SUBAGENT_GUARD_DENY: Reviewer must call 'codex-bridge.sh run-reviewer <wt_dir> <prompt_file>' "
-                "or 'codex-bridge.sh resume-reviewer <session_id> <wt_dir> <prompt_file>'."
-            )
-        if not is_explicit_abs_or_home(raw_wt) or not is_explicit_abs_or_home(prompt_arg):
-            deny_locked("SUBAGENT_GUARD_DENY: Reviewer wt_dir and prompt_file must be explicit '/' or '~/...' paths.")
+            deny_locked("SUBAGENT_GUARD_DENY: Invalid read-only bridge command.")
         target_wt = os.path.realpath(os.path.expanduser(raw_wt))
         if target_wt != expected_wt:
-            deny_locked(f"SUBAGENT_GUARD_DENY: Reviewer bound to '{expected_wt}', cannot target '{target_wt}'.")
+            deny_locked(
+                f"SUBAGENT_GUARD_DENY: Reviewer bound to '{expected_wt}', cannot target '{target_wt}'."
+            )
         art_dir = str(payload.get("artifactDirectoryPath") or "").strip()
         allowed_prompt_roots = [expected_wt] + ([os.path.realpath(os.path.expanduser(art_dir))] if art_dir else [])
         prompt_real = os.path.realpath(os.path.expanduser(prompt_arg))
@@ -473,10 +480,7 @@ def handle_pre_tool_use(payload: dict) -> None:
             deny_locked(
                 f"SUBAGENT_GUARD_DENY: Reviewer prompt_file must reside inside '{expected_wt}' or conversation artifact directory."
             )
-        if subcmd == "run-reviewer":
-            canon_cmd = shlex.join([TRUSTED_CODEX_BRIDGE, "run-reviewer", target_wt, prompt_real])
-        else:
-            canon_cmd = shlex.join([TRUSTED_CODEX_BRIDGE, "resume-reviewer", tokens[2], target_wt, prompt_real])
+        canon_cmd = shlex.join([TRUSTED_CODEX_BRIDGE, subcmd, *effort_args, *session_args, target_wt, prompt_real])
         emit_json_and_exit({"decision": "allow", "overwrite": {"CommandLine": canon_cmd}})
 
     deny_locked("SUBAGENT_GUARD_DENY: Unrecognized subagent lock role.")
@@ -491,7 +495,9 @@ def handle_post_tool_use(payload: dict) -> None:
     args = tool_call.get("args") or {}
     err_str = str(payload.get("error") or "").strip()
 
-    comp, act, rc, is_anom, atype = classify_post_tool(tool_name, args, err_str)
+    response = payload.get("toolResponse")
+    reported_exit = response.get("exitCode") if isinstance(response, dict) else payload.get("exitCode")
+    comp, act, rc, is_anom, atype = classify_post_tool(tool_name, args, err_str, reported_exit)
     safe_emit(
         component=comp,
         action=act,

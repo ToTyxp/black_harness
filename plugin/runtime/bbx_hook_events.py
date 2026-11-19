@@ -44,7 +44,7 @@ def _map_stop_reason_to_enum_action(term_reason: str) -> str:
     return mapping.get(low, "stop_other")
 
 
-def classify_post_tool(tool_name: str, args: dict, err_str: str) -> tuple[str, str, int, bool, str]:
+def classify_post_tool(tool_name: str, args: dict, err_str: str, reported_exit=None) -> tuple[str, str, int, bool, str]:
     cmd = str(args.get("CommandLine") or "")
     path_arg = str(args.get("Path") or args.get("TargetFile") or "")
 
@@ -65,9 +65,24 @@ def classify_post_tool(tool_name: str, args: dict, err_str: str) -> tuple[str, s
                 comp = cname
                 break
 
-    if err_str:
+    if comp == "codex_bridge":
+        for commands, action in (
+            (("run-worker sol", "resume-worker sol"), "sol_worker_run"),
+            (("run-worker astra", "resume-worker astra"), "astra_worker_run"),
+            (("run-reviewer", "resume-reviewer"), "reviewer_run"),
+            (("run-plan-audit",), "plan_audit_run"),
+            ((" probe",), "pool_probe"),
+        ):
+            if any(command in cmd for command in commands):
+                act = action
+                break
+
+    if err_str or (type(reported_exit) is int and reported_exit):
         m_rc = re.search(r"exit (?:status |code )?(\d+)", err_str, re.I)
-        rc = int(m_rc.group(1)) if m_rc else 1
+        rc = reported_exit if type(reported_exit) is int and reported_exit else int(m_rc.group(1)) if m_rc else 1
+        if comp == "codex_bridge" and rc in (73, 79):
+            anomaly = "APPROVAL_GRAYZONE_ESCALATION" if rc == 73 else "SOL_COMPACTION_ESCALATION"
+            return comp, act, rc, True, anomaly
         if comp == "codex_bridge" and (rc == 75 or "CODEX_UPSTREAM_TIMEOUT" in err_str):
             return comp, act, rc, True, "CODEX_UPSTREAM_TIMEOUT"
         atype = "GATE_NONZERO_EXIT" if comp != "other" else "TOOL_EXEC_ERROR"
@@ -80,9 +95,7 @@ def classify_post_tool(tool_name: str, args: dict, err_str: str) -> tuple[str, s
         return "worktree", "recast_worktree", 0, True, "RECAST_ROUND"
     if tool_name == "run_command" and "worktree.sh" in cmd and " land-agile " in f" {cmd} ":
         return "worktree", "agile_land", 0, False, "NONE"
-    if tool_name == "run_command" and "codex-bridge.sh" in cmd and ("run-worker sol" in cmd or "resume-worker sol" in cmd):
-        return "codex_bridge", "sol_worker_run", 0, False, "NONE"
-    if tool_name == "run_command" and "codex-bridge.sh" in cmd and ("run-worker astra" in cmd or "resume-worker astra" in cmd):
-        return "codex_bridge", "astra_worker_run", 0, True, "ASTRA_ESCALATION"
+    if act == "astra_worker_run":
+        return comp, act, 0, True, "ASTRA_ESCALATION"
 
     return comp, act, 0, False, "NONE"

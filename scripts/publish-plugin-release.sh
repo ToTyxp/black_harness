@@ -83,11 +83,29 @@ RELEASES_REAL=$(python3 -c 'import os, sys; print(os.path.realpath(os.path.expan
 mkdir -p "$RELEASES_REAL"
 SNAP_DIR="$RELEASES_REAL/$TARGET_B0"
 
+verify_rules() {
+  python3 -B - "$1/rules" <<'PY_RULES'
+from pathlib import Path
+import sys
+
+rules = Path(sys.argv[1])
+expected = {"GEMINI.md", "WORKFLOWS.md"}
+if (rules.is_symlink() or not rules.is_dir() or {entry.name for entry in rules.iterdir()} != expected
+        or any((rules / name).is_symlink() or not (rules / name).is_file() for name in expected)):
+    sys.exit("PUBLISH_REJECT: plugin/rules must contain only GEMINI.md and WORKFLOWS.md")
+PY_RULES
+}
+
 if [ ! -d "$SNAP_DIR" ]; then
   STAGE_DIR="$RELEASES_REAL/.staging-${TARGET_B0}-$$"
   rm -rf "$STAGE_DIR"
   mkdir -p "$STAGE_DIR"
   git -C "$REPO_ROOT" archive "${TARGET_B0}:plugin" | tar -x -C "$STAGE_DIR"
+  if ! verify_rules "$STAGE_DIR"; then
+    rm -rf "$STAGE_DIR"
+    exit 72
+  fi
+  chmod +x "$STAGE_DIR"/runtime/*.py
   chmod +x "$STAGE_DIR"/scripts/*.py \
     "$STAGE_DIR"/switcher/*.py \
     "$STAGE_DIR"/runtime/*.sh \
@@ -96,6 +114,7 @@ if [ ! -d "$SNAP_DIR" ]; then
   mv "$STAGE_DIR" "$SNAP_DIR"
 fi
 
+verify_rules "$SNAP_DIR" || exit 72
 chmod -R a-w "$SNAP_DIR"
 
 [ -f "$SNAP_DIR/plugin.json" ] && [ -f "$SNAP_DIR/hooks.json" ] || {
@@ -152,6 +171,9 @@ if [ "$ACTUAL_LINK_TARGET" != "$SNAP_DIR" ]; then
   echo "PUBLISH_REJECT: 软链切换后实指 ($ACTUAL_LINK_TARGET) 不等于目标快照 ($SNAP_DIR)！" >&2
   exit 73
 fi
+
+# Stop admitting turns to the old release and let its active turns finish.
+python3 -B "$PLUGIN_LINK/runtime/bbx_codex_pool.py" stop >/dev/null
 
 # 串行交接网关服务（若指定 --enable-gateway 或原先已安装运行）
 if [ "$ENABLE_GATEWAY" -eq 1 ] || [ "$WAS_GW_LOADED" -eq 1 ]; then
