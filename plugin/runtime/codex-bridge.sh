@@ -579,7 +579,7 @@ PY
     trap 'exit 143' TERM
     if [ "$ROLE" = "plan-audit" ]; then
       {
-        printf '%s\n\n' "请审查以下实施计划中的 P0/P1 阻断性问题，给出具体行号、触发路径与最小修正建议。"
+        printf '%s\n\n' "# Target Plan Document for Review"
         cat "$PROMPT_FILE"
       } > "$REVIEW_TMP/plan.md"
       PROMPT_FILE="$REVIEW_TMP/plan.md"
