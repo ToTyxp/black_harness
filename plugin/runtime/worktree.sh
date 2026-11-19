@@ -11,7 +11,7 @@
 #    and pins a single immutable `imported_tip_oid`.
 #
 # Subcommands:
-#   worktree.sh create <repo_dir> <run_id> <module_id> <base_sha> [--mode agile|strict] [--tasks <tasks_rel>]
+#   worktree.sh create <repo_dir> <run_id> <module_id> <base_sha> [--mode agile|strict] [--tasks <tasks_rel>] [--goal <text>]
 #   worktree.sh import-steps <repo_dir> <wt_dir> [expected_base_sha]
 #   worktree.sh recast <repo_dir> <wt_dir> <base_sha> <tasks_rel_path>
 #   worktree.sh commit-from-host <repo_dir> <wt_dir> <base_sha> <tasks_rel_path> [commit_msg]
@@ -217,16 +217,22 @@ case "$ACTION" in
     MODULE_ID="${4:-}"
     BASE_SHA="${5:-}"
     [ -d "$REPO_DIR" ] && [ -n "$RUN_ID" ] && [ -n "$MODULE_ID" ] && is_40_hex "$BASE_SHA" || {
-      echo "Usage: $0 create <repo_dir> <run_id> <module_id> <40-char-base-sha> [--mode agile|strict] [--tasks <tasks_rel>]" >&2
+      echo "Usage: $0 create <repo_dir> <run_id> <module_id> <40-char-base-sha> [--mode agile|strict] [--tasks <tasks_rel>] [--goal <text>]" >&2
       exit 64
     }
     shift 5
     MODE_OPT=""
     TASKS_OPT=""
+    GOAL_OPT=""
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --mode) MODE_OPT="${2:-}"; shift 2 ;;
         --tasks) TASKS_OPT="${2:-}"; shift 2 ;;
+        --goal)
+          [ "$#" -ge 2 ] || { echo "Missing text for --goal" >&2; exit 64; }
+          GOAL_OPT="$2"
+          shift 2
+          ;;
         *) echo "Unknown option: $1" >&2; exit 64 ;;
       esac
     done
@@ -255,10 +261,10 @@ case "$ACTION" in
     mkdir -p "$WT_REAL/.task-tmp"
     chmod 700 "$WT_REAL/.task-tmp"
 
-    META_OUT=$(python3 -B - "$REPO_REAL" "$WT_REAL" "$BASE_SHA" "$MODULE_ID" "$RUN_ID" "$MODE_OPT" "$TASKS_OPT" "$SCHEMA_PY" <<'PY'
+    META_OUT=$(python3 -B - "$REPO_REAL" "$WT_REAL" "$BASE_SHA" "$MODULE_ID" "$RUN_ID" "$MODE_OPT" "$TASKS_OPT" "$GOAL_OPT" "$SCHEMA_PY" <<'PY'
 import datetime as dt, hashlib, importlib.util, json, os, subprocess, sys
 
-repo_real, wt_real, base_sha, mod_id, run_id, mode_opt, tasks_opt, schema_py = sys.argv[1:9]
+repo_real, wt_real, base_sha, mod_id, run_id, mode_opt, tasks_opt, goal_opt, schema_py = sys.argv[1:]
 spec = importlib.util.spec_from_file_location("bbx_schema", schema_py)
 bbx_schema = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bbx_schema)
@@ -298,6 +304,7 @@ record = {
     "mode": eff_mode,
     "mode_epoch": ws_st.get("mode_epoch", 1),
     "tasks_rel": tasks_opt,
+    "goal": goal_opt.replace("\r", "").replace("\n", "")[:240],
     "codex_session_id": None,
     "active_dispatch_id": None,
     "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
