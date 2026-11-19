@@ -20,53 +20,22 @@ import uuid
 from typing import Optional
 
 VALID_COMPONENTS = {
-    "plugin_hook",
-    "codex_bridge",
-    "worktree",
-    "verify_module",
-    "assemble_candidate",
-    "prepare_candidate",
-    "promote_candidate",
-    "session_lifecycle",
-    "other",
+    "plugin_hook", "codex_bridge", "worktree", "verify_module", "assemble_candidate",
+    "prepare_candidate", "promote_candidate", "session_lifecycle", "other",
 }
 
 VALID_ANOMALY_TYPES = {
-    "NONE",
-    "SUBAGENT_GUARD_DENY",
-    "TOOL_EXEC_ERROR",
-    "GATE_NONZERO_EXIT",
-    "CODEX_UPSTREAM_TIMEOUT",
-    "SESSION_ERROR_STOP",
-    "RECAST_ROUND",
-    "ASTRA_ESCALATION",
-    "SOL_COMPACTION_ESCALATION",
-    "APPROVAL_GRAYZONE_ESCALATION",
+    "NONE", "SUBAGENT_GUARD_DENY", "TOOL_EXEC_ERROR", "GATE_NONZERO_EXIT", "CODEX_UPSTREAM_TIMEOUT",
+    "SESSION_ERROR_STOP", "RECAST_ROUND", "ASTRA_ESCALATION",
+    "SOL_COMPACTION_ESCALATION", "APPROVAL_GRAYZONE_ESCALATION",
 }
 
 VALID_ACTIONS = {
-    "run_command",
-    "read_tool",
-    "edit_tool",
-    "subagent_tool",
-    "deny_locked_tool",
-    "recast_notes_written",
-    "recast_worktree",
-    "sol_worker_run",
-    "astra_worker_run",
-    "reviewer_run",
-    "plan_audit_run",
-    "pool_probe",
-    "squad_lead_run",
-    "agile_land",
-    "stop_no_tool_call",
-    "stop_error",
-    "stop_user_canceled",
-    "stop_max_invocations",
-    "stop_other",
-    "other_tool",
+    "run_command", "read_tool", "edit_tool", "subagent_tool", "deny_locked_tool",
+    "recast_notes_written", "recast_worktree", "sol_worker_run", "astra_worker_run",
+    "reviewer_run", "plan_audit_run", "pool_probe", "render_receipt", "squad_lead_run", "agile_land",
+    "stop_no_tool_call", "stop_error", "stop_user_canceled", "stop_max_invocations", "stop_other", "other_tool",
 }
-
 
 PROBE_COUNTERS = {
     "output_tokens", "compaction_count", "subagent_spawns", "approval_green",
@@ -123,6 +92,12 @@ def hash_repo(workspace: str) -> str:
     return "repo_" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
 
 
+def compact_line(value: str, limit: int = 500) -> str:
+    """Collapse whitespace and discard non-printing controls before displaying local text."""
+    printable = "".join(char for char in value if char.isprintable() or char.isspace())
+    return " ".join(printable.split())[:limit].rstrip()
+
+
 def append_event(
     *,
     component: str,
@@ -137,6 +112,9 @@ def append_event(
     raw_diag: str = "",
     duration_ms: int = 0,
     metrics: Optional[dict] = None,
+    git_stat: Optional[str] = None,
+    goal: Optional[str] = None,
+    intent: Optional[str] = None,
 ) -> str:
     log_dir = get_log_dir()
     events_dir = os.path.join(log_dir, "events")
@@ -174,6 +152,9 @@ def append_event(
             "transcript_path": os.path.realpath(transcript_path) if transcript_path else "",
             "codex_rollout": os.path.realpath(codex_rollout) if codex_rollout else "",
             "raw_diag": (raw_diag or "")[:4096],
+            **{key: compact_line(value) for key, value in (
+                ("git_stat", git_stat), ("goal", goal), ("intent", intent),
+            ) if value is not None},
         },
     }
 
@@ -233,29 +214,60 @@ def to_outbound_allowlist_record(event: dict) -> dict:
     return projected
 
 
+def _event_files(log_dir: Optional[str] = None, *, newest_first: bool = False):
+    events_dir = os.path.join(log_dir or get_log_dir(), "events")
+    try:
+        filenames = sorted(os.listdir(events_dir), reverse=newest_first)
+    except OSError:
+        return
+    for filename in filenames:
+        if filename.endswith(".jsonl"):
+            yield os.path.join(events_dir, filename)
+
+
+def _read_events(path: str):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if not line.endswith("\n"):
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict):
+                    yield event
+    except OSError:
+        return
+
+
+def latest_probe_metrics(workspace: str = "") -> dict:
+    """Prefer the latest measured turn in this workspace, with a global fallback."""
+    repo_hash = hash_repo(workspace)
+    fallback = {}
+    for path in _event_files(newest_first=True):
+        latest = matching = {}
+        for event in _read_events(path):
+            if metrics := project_probe_metrics(event.get("metrics")):
+                latest = metrics
+                if event.get("repo_hash") == repo_hash:
+                    matching = metrics
+        if matching or (not workspace and latest):
+            return matching or latest
+        fallback = fallback or latest
+    return fallback
+
+
 def summarize_probe_stats(limit: int = 20) -> dict:
     """Summarize the latest measured runs with privacy-safe samples."""
     limit = max(0, limit)
-    events_dir = os.path.join(get_log_dir(), "events")
     records = []
-    if limit and os.path.isdir(events_dir):
-        for filename in sorted(os.listdir(events_dir), reverse=True):
-            if not filename.endswith(".jsonl"):
-                continue
-            recent = deque(maxlen=limit - len(records))
-            try:
-                with open(os.path.join(events_dir, filename), encoding="utf-8", errors="replace") as stream:
-                    for line in stream:
-                        if not line.endswith("\n"):
-                            continue
-                        try:
-                            event = json.loads(line)
-                        except ValueError:
-                            continue
-                        if isinstance(event, dict) and event.get("metrics"):
-                            recent.append(to_outbound_allowlist_record(event))
-            except OSError:
-                continue
+    if limit:
+        for path in _event_files(newest_first=True):
+            recent = deque(
+                (to_outbound_allowlist_record(event) for event in _read_events(path) if event.get("metrics")),
+                maxlen=limit - len(records),
+            )
             records.extend(reversed(recent))
             if len(records) == limit:
                 break
@@ -272,27 +284,10 @@ def summarize_probe_stats(limit: int = 20) -> dict:
 
 def lookup_local_events(event_ids: set[str], log_dir: Optional[str] = None) -> dict[str, dict]:
     """Trusted local lookup used exclusively by Role B inside local session."""
-    base = log_dir or get_log_dir()
-    events_dir = os.path.join(base, "events")
     found: dict[str, dict] = {}
-    if not os.path.isdir(events_dir):
-        return found
-    for fn in sorted(os.listdir(events_dir)):
-        if not fn.endswith(".jsonl"):
-            continue
-        p = os.path.join(events_dir, fn)
-        try:
-            with open(p, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if not line.endswith("\n"):
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    eid = obj.get("event_id")
-                    if eid in event_ids:
-                        found[eid] = obj
-        except OSError:
-            continue
+    for path in _event_files(log_dir):
+        for event in _read_events(path):
+            eid = event.get("event_id")
+            if isinstance(eid, str) and eid in event_ids:
+                found[eid] = event
     return found

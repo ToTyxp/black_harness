@@ -411,7 +411,8 @@ resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
         self.assertEqual((astra["serviceTier"], astra["config"]["model_reasoning_effort"]), ("fast", "max"))
         self.assertEqual(review["permissions"], "bbx_readonly")
         self.assertEqual(review["config"], {"model_reasoning_effort": "medium", "project_doc_max_bytes": 0})
-        self.assertIn("BBX V7.1", sol["developerInstructions"])
+        self.assertIn("BBX V7.2", sol["developerInstructions"])
+        self.assertIn("严格复用既有依赖，未获派工明示不新增外部包", sol["developerInstructions"])
         self.assertIn("P0/P1", review["developerInstructions"])
         self.assertTrue(all(msg["params"]["input"][0]["type"] == "text" for msg in self.rpc("turn/start")))
         stats = self.stats()
@@ -642,8 +643,10 @@ resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
         result = self.bridge_command("run-worker", "astra", self.target, dispatch_path)
         self.assertEqual(result.returncode, 0, result.stderr)
         summary = json.loads(result.stdout)
-        self.assertEqual(set(summary), {"status", "diff_summary", "evidence", "assumptions", "head_sha", "session_id"})
+        self.assertEqual(set(summary), {"status", "head_sha", "session_id", "git_stat", "evidence", "assumptions", "board"})
         self.assertEqual(summary["status"], "input-required")
+        self.assertEqual(summary["git_stat"], "0 files changed")
+        self.assertEqual(summary["board"].splitlines()[2], "⚠️ 中文暗礁: 无；BLOCKED_ON_DEPENDENCY")
         self.assertEqual(json.loads((self.target / ".task-tmp" / "receipt.json").read_text()), receipt)
 
     def test_silent_exec_fallback_has_same_feature_and_effort_settings(self):
