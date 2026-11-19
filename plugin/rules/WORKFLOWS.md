@@ -1,11 +1,11 @@
 ---
 trigger: model_decision
-description: Internal orchestration runbook for Chief Architect and Squad Lead when dispatching agile MVP slices, creating isolated clones, running squad loops, or assembling/promoting strict candidates. Activate automatically whenever coding, refactoring, or releasing under codex-blackbox (when workspace is not paused).
+description: Chief Architect runbook for dispatching isolated slices and assembling or promoting strict candidates in the main conversation. Apply when the workspace is active under codex-blackbox.
 ---
 
-# BBX V7.0 内部编队调度与双模合流规程（Agent-Only Runbook）
+# BBX V7.1 主控派工与双模合流规程
 
-本规程仅供智能体内部自动执行，不作为人工斜杠命令暴露。固定运行库根路径：`~/.gemini/config/plugins/codex-blackbox/runtime`。
+本规程仅约束主对话 Chief Architect。始终通过专用 `bbx-squad-lead` 委派编码切片。严禁调用 `invoke_subagent` 并选择 `self` 执行编码，以隔离主对话上下文。运行库位于 `~/.gemini/config/plugins/codex-blackbox/runtime`。
 
 ## 1. 先判工作区有效档位
 执行前读取状态（或参考最近面板输出）：
@@ -25,7 +25,7 @@ python3 -B ~/.gemini/config/plugins/codex-blackbox/scripts/bbx_ctl.py status --w
    ```
 3. **唤起原生编队队长子代理 `bbx-squad-lead`**（支持多独立目录模块并行唤起多支编队）：
    - 调用 `invoke_subagent(TypeName="bbx-squad-lead", Role="Squad Lead (<module_id>)", Prompt="[SUBAGENT_LOCK role=squad_lead task=<module_id> wt=<WT_DIR> repo=<repo_realpath>]\n...")`，只传目标、`Allowed Scope`、`Protected Contracts`、`context_refs` 与定量验收不变量。
-   - 队长在 `<WT_DIR>/.task-tmp/dispatch.json` 构造 `bbx.dispatch.v1` 信封，调用 `runtime/codex-bridge.sh run-worker sol` 驱动 `Sol` 单次冲刺完成多步本地提交与 `--output-schema` 回执，整包审验 1 次（按需 `resume-worker` 追加 `review-fix`），最后调用 `runtime/worktree.sh land-agile ... --cleanup` 隔离导入并安全快进 `refs/heads/main`。
+   - 接收队长回报的交付状态、验证和合流 SHA，据此更新主对话中的切片进度。
 
 ## 3. 路径 B：严谨契约封板流（`strict` · `B0 -> K -> 线性链 C_SHA -> 裸库 CAS`）
 1. **立项契约 `K`**：从绿色基线 `B0` 切出 `contract/<change-id>`，更新 `openspec/atlas.md` 与 `openspec/changes/<id>/tasks.md`（Schema v3，写明 `Allowed Scope`、`Protected Contracts`、`Required-Modules` 及两级门禁命令）并提交固定 `K_SHA`。

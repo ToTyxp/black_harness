@@ -5,7 +5,7 @@
 # 2. 5s 单调时钟预算强验本机网关 bridge 口 (SG/AU 出口围栏 + WSS 可达性)，零篡改宿主 ~/.codex/.env；
 # 3. 强验宿主外置 wt-index 与宿主 common_git/gate-receipts/worktrees 双重登记（防伪造自包含 .git），
 #    Astra 升档直接写回宿主外置账本，单克隆排他尝试锁防并发串单；
-# 4. 支持 bbx.dispatch.v1 JSON 派工单（静态 AGENTS.md 置顶吃满前缀缓存 + 冻结 BASE_SHA:path 校验）
+# 4. 支持 bbx.dispatch.v1 JSON 派工单（独立编码员提示词置顶 + 冻结 BASE_SHA:path 校验）
 #    与原生 --output-schema + 工作树外宿主私有临时 -o 原子接收回执。
 #
 # 子命令:
@@ -20,7 +20,8 @@ set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PLUGIN_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
-PLUGIN_AGENTS_RULE="$PLUGIN_ROOT/rules/AGENTS.md"
+PLUGIN_AGENTS_RULE="$PLUGIN_ROOT/runtime/prompts/WORKER_AGENTS.md"
+PLUGIN_REVIEWER_PROMPT="$PLUGIN_ROOT/runtime/prompts/REVIEWER_PROMPT.md"
 GATEWAY_PY="$PLUGIN_ROOT/scripts/codex_net_gateway.py"
 SCHEMA_PY="$PLUGIN_ROOT/scripts/bbx_schema.py"
 RECEIPT_SCHEMA="$PLUGIN_ROOT/schemas/receipt.schema.json"

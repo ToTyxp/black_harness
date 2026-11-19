@@ -37,6 +37,16 @@ else
   prepare_gateway_and_codex_home "$SESSION_ID"
 fi
 
+REVIEW_TMP_ROOT="${TMPDIR_HOST:-/tmp}"
+assert_outfile_outside_target "$TARGET_REAL" "$REVIEW_TMP_ROOT"
+REVIEW_PROMPT_TMP=$(mktemp "$REVIEW_TMP_ROOT/bbx-review-prompt.XXXXXX")
+trap 'rm -f "$REVIEW_PROMPT_TMP"' EXIT INT TERM
+{
+  cat "$PLUGIN_REVIEWER_PROMPT"
+  printf '\n\n---\n\n'
+  cat "$PROMPT_FILE"
+} > "$REVIEW_PROMPT_TMP"
+
 SNAP_BEFORE=$(dir_tree_snapshot "$TARGET_REAL")
 
 if [ "$MODE" = "run-reviewer" ]; then
@@ -82,7 +92,7 @@ else
 fi
 
 set +e
-run_codex_supervised "$PROMPT_FILE" "$TARGET_REAL" "" "$@"
+run_codex_supervised "$REVIEW_PROMPT_TMP" "$TARGET_REAL" "" "$@"
 RC=$?
 set -e
 

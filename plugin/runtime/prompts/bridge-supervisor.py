@@ -10,6 +10,7 @@ max_wall = float(os.environ.get("CODEX_MAX_WALL_SEC", "900"))
 idle_limit = float(os.environ.get("CODEX_IDLE_TIMEOUT_SEC", "300"))
 max_net_errs = int(os.environ.get("CODEX_MAX_NET_ERRS", "12"))
 supervisor_cfg_dir = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "")
+compact_output = os.environ.pop("BBX_BRIDGE_COMPACT_OUTPUT", "") == "1"
 
 child_env = {
     k: v
@@ -126,10 +127,10 @@ def handle_line(stream_name: str, line: str) -> None:
             report_ws_degraded()
         if "failed to refresh available models" in line:
             suppressed_model_refresh += 1
-            if suppressed_model_refresh <= 2:
+            if not compact_output and suppressed_model_refresh <= 2:
                 sys.stderr.write(line)
                 sys.stderr.flush()
-        else:
+        elif not compact_output:
             sys.stderr.write(line)
             sys.stderr.flush()
         return
@@ -138,6 +139,8 @@ def handle_line(stream_name: str, line: str) -> None:
         consec_net_errs = 0
         last_progress_ts = time.monotonic()
 
+    if compact_output:
+        return
     target = sys.stdout if stream_name == "stdout" else sys.stderr
     target.write(line)
     target.flush()
@@ -196,7 +199,7 @@ if abort_reason:
 rc = proc.wait()
 if session_id:
     sys.stderr.write(f"[CODEX_SESSION_ID={session_id}]\n")
-if suppressed_model_refresh > 2:
+if not compact_output and suppressed_model_refresh > 2:
     sys.stderr.write(f"[CODEX_BRIDGE_NOTE] Suppressed {suppressed_model_refresh - 2} duplicate model-refresh timeout lines.\n")
 sys.stderr.flush()
 sys.exit(rc)

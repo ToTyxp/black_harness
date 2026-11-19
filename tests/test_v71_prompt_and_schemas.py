@@ -1,6 +1,7 @@
 """Contract checks for BBX V7.1 prompts and worker envelopes."""
 
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -50,6 +51,39 @@ def legacy_receipt():
         "verification": {"executed": True, "command": "pytest", "exit_code": 0, "checks": []},
         "risks": [],
     }
+
+
+class TestV71PromptZones(unittest.TestCase):
+    def test_worker_inline_python_compiles(self):
+        worker = PLUGIN_ROOT / "runtime" / "prompts" / "bridge-worker.sh"
+        source = worker.read_text(encoding="utf-8")
+        blocks = re.findall(r"<<'PY'\n(.*?)^PY$|python3 -c '\n(.*?)^'", source, re.MULTILINE | re.DOTALL)
+        self.assertTrue(blocks)
+        for index, (heredoc, inline) in enumerate(blocks, start=1):
+            with self.subTest(block=index):
+                compile(heredoc or inline, f"{worker.name}:block-{index}", "exec")
+
+    def test_main_rules_worker_and_reviewer_use_separate_paths(self):
+        rules = PLUGIN_ROOT / "rules"
+        self.assertEqual({path.name for path in rules.iterdir()}, {"GEMINI.md", "WORKFLOWS.md"})
+        for rule in sorted(rules.iterdir()):
+            with self.subTest(rule=rule.name):
+                text = rule.read_text(encoding="utf-8")
+                for term in ("Chief Architect", "`invoke_subagent`", "`self`", "`bbx-squad-lead`"):
+                    self.assertIn(term, text)
+                self.assertNotIn("resume-worker", text)
+                self.assertNotIn("bbx-step-git", text)
+
+        runtime = PLUGIN_ROOT / "runtime"
+        prompts = runtime / "prompts"
+        worker = (prompts / "WORKER_AGENTS.md").read_text(encoding="utf-8")
+        reviewer = (prompts / "REVIEWER_PROMPT.md").read_text(encoding="utf-8")
+        self.assertIn("bbx-step-git", worker)
+        self.assertIn("P0/P1", reviewer)
+        self.assertNotIn("bbx-step-git", reviewer)
+        bridge = (runtime / "codex-bridge.sh").read_text(encoding="utf-8")
+        self.assertIn('PLUGIN_AGENTS_RULE="$PLUGIN_ROOT/runtime/prompts/WORKER_AGENTS.md"', bridge)
+        self.assertIn('PLUGIN_REVIEWER_PROMPT="$PLUGIN_ROOT/runtime/prompts/REVIEWER_PROMPT.md"', bridge)
 
 
 class TestV71Envelopes(unittest.TestCase):

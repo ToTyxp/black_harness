@@ -14,8 +14,8 @@ out_dir, rule_p, user_p, is_json, is_resume = sys.argv[1:6]
 fd, out_p = tempfile.mkstemp(prefix="eff_prompt_", suffix=".md", dir=out_dir)
 with os.fdopen(fd, "wb") as f:
     os.fchmod(f.fileno(), 0o600)
-    # Prefix-Cache-First: keep identical static AGENTS.md at byte 0 on initial runs
-    if is_resume != "1" and os.path.isfile(rule_p):
+    # Keep the static worker prompt at byte 0 on initial runs.
+    if is_resume != "1":
         with open(rule_p, "rb") as rf:
             f.write(rf.read())
         f.write(b"\n\n---\n\n")
@@ -63,17 +63,26 @@ WT_REAL=$(realpath_py "$WT_DIR")
 WT_META_JSON=$(resolve_verified_wt_meta "$WT_REAL")
 require_codex_exe
 
+# Keep the validated dispatch, assembled prompt and raw receipt outside the worker clone.
+HOST_RUN_TMP=$(mktemp -d "${TMPDIR_HOST:-/tmp}/bbx-bridge-priv.XXXXXX")
+cleanup_worker_tmp() {
+  rm -rf "$HOST_RUN_TMP"
+}
+trap cleanup_worker_tmp EXIT INT TERM
+chmod 700 "$HOST_RUN_TMP"
+VALIDATED_DISPATCH="$HOST_RUN_TMP/dispatch.json"
+
 # Validate session binding & optional bbx.dispatch.v1 envelope BEFORE preflight/execution
 IS_DISPATCH_JSON="0"
 case "$PROMPT_FILE" in
   *.json) IS_DISPATCH_JSON="1" ;;
 esac
 
-python3 -B - "$WT_META_JSON" "$MODE" "$SESSION_ID" "$PROMPT_FILE" "$IS_DISPATCH_JSON" "$SCHEMA_PY" <<'PY'
-import fcntl, hashlib, importlib.util, json, os, sys
+python3 -B - "$WT_META_JSON" "$MODE" "$SESSION_ID" "$PROMPT_FILE" "$IS_DISPATCH_JSON" "$SCHEMA_PY" "$VALIDATED_DISPATCH" <<'PY'
+import importlib.util, json, os, sys
 
 meta = json.loads(sys.argv[1])
-mode, cli_sid, prompt_file, is_json, schema_py = sys.argv[2:7]
+mode, cli_sid, prompt_file, is_json, schema_py, validated_path = sys.argv[2:8]
 spec = importlib.util.spec_from_file_location("bbx_schema", schema_py)
 bbx_schema = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bbx_schema)
@@ -87,16 +96,20 @@ if mode == "resume-worker" and bound_sid and bound_sid.lower() != cli_sid.lower(
 
 if is_json == "1":
     raw_disp = json.load(open(prompt_file, encoding="utf-8"))
-    disp = bbx_schema.validate_dispatch_envelope(
-        raw_disp,
-        repo_dir=meta.get("repo_real") or "",
-        expected_session_id=(bound_sid or cli_sid or None) if mode == "resume-worker" else None,
-    )
+    try:
+        disp = bbx_schema.validate_dispatch_envelope(
+            raw_disp,
+            repo_dir=meta.get("repo_real") or "",
+            expected_session_id=(bound_sid or cli_sid or None) if mode == "resume-worker" else None,
+        )
+    except bbx_schema.SchemaError as exc:
+        sys.stderr.write(f"{exc.code}: {exc.message}\n")
+        sys.exit(exc.exit_code)
     if mode == "run-worker" and disp["kind"] != "initial":
         sys.stderr.write("DISPATCH_KIND_MISMATCH: run-worker requires dispatch kind='initial'\n")
         sys.exit(64)
-    if mode == "resume-worker" and disp["kind"] != "review_delta":
-        sys.stderr.write("DISPATCH_KIND_MISMATCH: resume-worker requires dispatch kind='review_delta'\n")
+    if mode == "resume-worker" and disp["kind"] not in ("review_delta", "continuation"):
+        sys.stderr.write("DISPATCH_KIND_MISMATCH: resume-worker requires 'review_delta' or 'continuation'\n")
         sys.exit(64)
     if disp["module_id"] != meta.get("module_id") or disp["base_sha"] != meta.get("k_sha"):
         sys.stderr.write("DISPATCH_META_MISMATCH: dispatch module_id or base_sha does not match registered clone!\n")
@@ -107,11 +120,14 @@ if is_json == "1":
             f"DISPATCH_HEAD_MISMATCH: dispatch expected_head_sha ({disp['expected_head_sha']}) != registered ({exp_head})!\n"
         )
         sys.exit(64)
-    # Persist frozen dispatch in host gate-receipts
+    # Freeze the original envelope and provide a normalized copy for this run.
     disp_dir = os.path.join(meta["common_git"], "gate-receipts", "dispatches")
     os.makedirs(disp_dir, exist_ok=True)
-    bbx_schema._atomic_write_json(os.path.join(disp_dir, f"{disp['dispatch_id']}.json"), disp)
+    bbx_schema._atomic_write_json(os.path.join(disp_dir, f"{disp['dispatch_id']}.json"), raw_disp)
+    bbx_schema._atomic_write_json(validated_path, disp)
 PY
+
+[ "$IS_DISPATCH_JSON" = "0" ] || PROMPT_FILE="$VALIDATED_DISPATCH"
 
 if [ "$MODE" = "run-worker" ]; then
   verify_modern_cli_layout "exec"
@@ -125,9 +141,6 @@ TASK_TMP_REAL=$(ensure_safe_task_tmp "$WT_REAL")
 export TMPDIR="$TASK_TMP_REAL"
 export PYTHONDONTWRITEBYTECODE=1
 
-# Host-private staging directory OUTSIDE WT_REAL for prompt assembly, session capture, and private -o receipt!
-HOST_RUN_TMP=$(mktemp -d "${TMPDIR_HOST:-/tmp}/bbx-bridge-priv.XXXXXX")
-chmod 700 "$HOST_RUN_TMP"
 LOCK_FILE=$(python3 -B - "$WT_REAL" "$SCHEMA_PY" <<'PY'
 import hashlib, importlib.util, os, sys
 wt_real, schema_py = sys.argv[1:3]
@@ -146,11 +159,6 @@ IS_RESUME_FLAG="0"
 EFFECTIVE_PROMPT=$(build_effective_worker_prompt "$HOST_RUN_TMP" "$PLUGIN_AGENTS_RULE" "$PROMPT_FILE" "$IS_DISPATCH_JSON" "$IS_RESUME_FLAG")
 PRIV_OUT="$HOST_RUN_TMP/raw_last_message.out"
 SID_CAPTURE="$HOST_RUN_TMP/captured_session.txt"
-
-cleanup_worker_tmp() {
-  rm -rf "$HOST_RUN_TMP"
-}
-trap cleanup_worker_tmp EXIT INT TERM
 
 if [ "$MODE" = "run-worker" ]; then
   set -- --no-daemon -a never exec --ignore-user-config --skip-git-repo-check \
@@ -224,7 +232,7 @@ except BlockingIOError:
 ' "$LOCK_FILE"
 
 set +e
-run_codex_supervised "$EFFECTIVE_PROMPT" "$WT_REAL" "$SID_CAPTURE" "$@"
+BBX_BRIDGE_COMPACT_OUTPUT="$IS_DISPATCH_JSON" run_codex_supervised "$EFFECTIVE_PROMPT" "$WT_REAL" "$SID_CAPTURE" "$@"
 RC=$?
 set -e
 
@@ -298,5 +306,7 @@ elif [ "$RC" -eq 0 ] && [ -n "$OUT_FILE" ] && [ -f "$PRIV_OUT" ]; then
   cp "$PRIV_OUT" "$OUT_FILE"
 fi
 
-print_latest_session_hint
+if [ "$IS_DISPATCH_JSON" = "0" ]; then
+  print_latest_session_hint
+fi
 exit "$RC"

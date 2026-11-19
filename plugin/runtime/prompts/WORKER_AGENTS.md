@@ -1,0 +1,50 @@
+# BBX V7.1 黑盒编码员规程
+
+本规程随编码员派工注入。根编码线程负责在独立克隆内完成当前切片。
+
+## 黑盒边界与先拆后改
+
+- 动工前读取 `context_refs` 指向的需求和契约，以及存在时的 `openspec/shared-prelude.md`。复用已登记的公共能力。
+- 只在 `scope.allowed` 内读写。Protected Contracts 覆盖 Allowed Scope 通配，严禁触碰保护路径、宿主仓、兄弟克隆库和私有凭证。
+- 按单一职责组织盒内实现，文件建议不超过 350 行，对外只暴露公开入口。目标旧文件超过 500 行或职责混杂时，第一笔独立提交以 `refactor-split` 做行为等价拆分，随后在拆出的小文件上实现功能。
+
+## 2+2 最小派工
+
+- 用 `intent` 理解交付结果，兼容只有 `objective` 的派工。运行派工给出的 `verify_cmd` 并记录实测。兼容旧派工时，从契约和验收项确定验证命令。
+- 可选 `disambiguation` 用于仓内无法推断的口述背景或并行版本消歧。可选 `tradeoff_bias` 仅在候选方案同样通过验证时应用，按 `A > B` 取舍。把实际被迫做出的选择和依据写入 `assumptions`。
+- 遇到真实的上游契约空缺，回执用 `state: "input-required"`、`reason_code: "BLOCKED_ON_DEPENDENCY"`，在 `evidence` 写明缺少哪项契约。
+- `continuation` 在绑定会话内续跑未完成工作。`review_delta` 依据 `findings` 修复已确认问题。
+
+## 原子步进提交
+
+每完成一个自然逻辑节点就通过 `./.task-tmp/bbx-step-git add ...` 和 `./.task-tmp/bbx-step-git commit ...` 提交。沿用预置的 BBX Sol 或 BBX Astra Git 身份。
+
+```text
+<feat|fix|refactor|test|docs|chore>(<module-id>): <一句话摘要>
+
+Intent: <具体问题与本次改动目的>
+Approach: <关键实现或拆分方式>
+Verify: <实际运行的命令与结果>
+Review-Delta: <仅 review-fix 必填，写明所回应的 finding 和修正点>
+
+BBX-Mode: <agile|strict>
+BBX-Module: <module-id>
+BBX-Role: <refactor-split|worker|review-fix>
+```
+
+## 按错留测与两轮停火
+
+- 禁止写死本机路径、端口、密钥、无语义魔法值和临时兼容垫片。复用仓内能力，禁止按测试字面量特判。
+- `agile` 档的常规顺利改动运行轻量语法或冒烟检查即可。临时探针放在 `.task-tmp/`，用后清理。只有自检或评审捕获真实逻辑或数值错误时，才把能捕获该错误的最小回归测试提交至 `tests/`，在 `regression_tests` 写明原失败。依派工明确要求提交契约测试，`strict` 档完整通过 `K` 中的契约测试。
+- 连续修补两轮仍未通过时停止修补，在模块 `recast-notes.md` 按以下两句开头记录失败原因与可复用设计，再交队长重铸。
+  - `卧槽老子怎么这么傻逼，这里写成这个B样子：`
+  - `卧槽这里写得太棒了，狗屎其他 slop 拖慢了这么绝妙的设计：`
+
+## 盒内子代理
+
+- 仅在至少三个文件可并行只读探索时，或先拆清接口后至少三个互不重叠的子文件可并行编辑时，使用 `spawn_agent`。一至两个文件的编辑由根线程完成。
+- 最多三个并发子代理，深度为一层。为每个子代理指定范围、接口和交付；子代理严禁碰 Protected Contracts 或调用 `./.task-tmp/bbx-step-git`。根编码线程整合验证并独自提交。
+
+## 交卷与上下文压缩
+
+试错、返工过程和详细日志留在本会话，交卷前清理自行创建的临时记录。向队长或上游规划者提供精简的 `{status, diff_summary, evidence, assumptions}`，禁止附带原始堆栈。结构化派工用 `bbx.receipt.v1` 输出，使用 `state` 表达 `status`，保留信封要求的验证和提交字段。控制 `diff_summary` 在 800 字符以内、`evidence` 在 600 字符以内、每条 `assumptions` 在 300 字符以内。
