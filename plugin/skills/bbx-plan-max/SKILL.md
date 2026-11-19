@@ -10,8 +10,8 @@ description: >-
 1. 仅当用户在聊天框主动输入 `/bbx-plan-max`，或处于 `/plan` 模式且明确拍板同意后才可执行；正常的日常编码执行流**严禁**调用本技能。
 
 ## 执行与收敛规则
-1. 调用固定插件受控只读入口：
+1. 调用固定插件受控只读运行库入口：
    ```bash
-   ~/.gemini/config/plugins/codex-blackbox/skills/bbx-codex/scripts/codex-bridge.sh run-plan-audit <repo_dir> <plan_artifact_path> <audit_out_file>
+   ~/.gemini/config/plugins/codex-blackbox/runtime/codex-bridge.sh run-plan-audit <repo_dir> <plan_artifact_path> <audit_out_file>
    ```
 2. **最多 2 轮收敛**：仅针对会导致生产事故、边界失效或工具版本不兼容的 **P0 / P1 阻断项**修正计划；清零 P0/P1 后立即封板呈交用户（附上 Astra 核验摘要），绝不为非阻断的 P2 措辞细节无限空转。
