@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="frame-src 'none'; child-src 'none'">
-  <title>BBX Control</title>
+  <title>BBX Control V7</title>
   <script src="/preload.js"></script>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <div class="shell">
-    <section class="switch-card" aria-label="插件开关控制卡">
+    <section class="switch-card" aria-label="插件开关与档位控制卡">
       <div class="switch-row">
         <div class="switch-info">
           <div class="title-line">
@@ -25,25 +25,27 @@
       </div>
 
       <div class="meta-strip">
+        <button id="mode-agile-btn" type="button" class="ghost-btn">⚡ 敏捷档</button>
+        <button id="mode-strict-btn" type="button" class="ghost-btn">🛡 严谨档</button>
         <span id="sha-pill" class="pill">B0: --</span>
         <span id="timer-pill" class="pill">巡检: --</span>
         <span id="inbox-pill" class="pill">工单: --</span>
         <span class="spacer"></span>
-        <button id="scan-btn" type="button" class="action-btn">立即扫描日志</button>
+        <button id="scan-btn" type="button" class="action-btn">扫描日志</button>
         <button id="refresh-btn" type="button" class="ghost-btn" title="立即刷新面板状态">刷新</button>
       </div>
 
       <div class="global-hint-row">
-        <span id="global-note" class="global-note">子代理越界写锁始终 100% 开启；全机卸载钩子请往左侧 Customizations -&gt; Plugins</span>
+        <span id="global-note" class="global-note">正向主控认证与子代理写锁 100% 开启；新项目默认敏捷 MVP 档，存量契约仓保持严谨档</span>
       </div>
     </section>
 
     <nav class="tabs" role="tablist" aria-label="控制台视图">
       <button type="button" role="tab" id="tabbtn-atlas" data-tab="atlas" class="tab active" aria-selected="true">
-        黑盒活地图 <span id="count-atlas" class="tab-badge">0</span>
+        黑盒地图 &amp; 候选 <span id="count-atlas" class="tab-badge">0</span>
       </button>
       <button type="button" role="tab" id="tabbtn-cmds" data-tab="cmds" class="tab" aria-selected="false">
-        /bbx-* 指令 <span id="count-cmds" class="tab-badge">6</span>
+        人工指令 <span id="count-cmds" class="tab-badge">3</span>
       </button>
       <button type="button" role="tab" id="tabbtn-inbox" data-tab="inbox" class="tab" aria-selected="false">
         异常收件箱 <span id="count-inbox" class="tab-badge">0</span>

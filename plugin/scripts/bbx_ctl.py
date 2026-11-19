@@ -1,20 +1,18 @@
 #!/usr/bin/env python3
-"""Codex-Blackbox interactive control plane & Generative UI renderer (/bbx-panel).
+"""Codex-Blackbox V7.0 interactive control plane & Generative UI renderer (/bbx-panel).
 
 Capabilities:
-1. Per-workspace soft mode toggle (`active` vs `paused`) persisted atomically in 0600
-   `~/.config/codex-blackbox/workspace_state.json` under exclusive flock:
-   - `paused` silences PostToolUse/Stop telemetry noise and signals free-form mode for that workspace,
-     without touching `~/.gemini/config/config.json` and NEVER weakening `[SUBAGENT_LOCK]` isolation.
-2. Live status aggregation (release snapshot SHA, timer status, boolean-only config readiness,
-   sanitized OPEN inbox tickets, and parsed `openspec/atlas.md` black-box map).
-3. Generates CSP-compliant, XSS-safe HTML widgets for inline chat (`<agent-embed>`) and
-   right-hand Auxiliary Side Pane preview.
+1. Orthogonal per-workspace state (`governance_mode`: agile|strict, `paused`: bool, `mode_epoch`: int)
+   persisted atomically in 0600 `~/.config/codex-blackbox/workspace_state.json` under shared flock:
+   - Brand-new unmarked workspaces default to `agile`; legacy contract workspaces preserve `strict`.
+   - Bidirectional `set-mode` (`agile <-> strict`) verifies & aligns authoritative trunk tips.
+   - `approve-candidate` issues explicit human sign-off receipts bound to `(B0_SHA, C_SHA)` for `strict` mode.
+2. Strictly sanitized status aggregation (boolean flags, integer counts, enum ticket summaries,
+   40-hex candidate SHAs — zero secrets, zero raw error text, zero full local paths).
 """
 
 import argparse
 import datetime as dt
-import fcntl
 import json
 import os
 import subprocess
@@ -25,47 +23,35 @@ SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import bbx_schema  # noqa: E402
 import resolve_ticket  # noqa: E402
 import telemetry_store  # noqa: E402
 import triage_mailer  # noqa: E402
 
 SLASH_COMMANDS = [
-    {"cmd": "/bbx-panel", "label": "总控看板", "desc": "打开实时状态面板，支持 pause / resume 暂停或恢复当前项目门禁、scan 立即巡检"},
-    {"cmd": "/bbx-spec", "label": "立项定契约", "desc": "先画黑盒职责地图，完成高可读问答纠偏并在独立分支提交契约 K"},
-    {"cmd": "/bbx-codex", "label": "派发编码", "desc": "创建非 /tmp 隔离工作树，按耦合度调度 Sol ultrafast 或 Astra max 编码"},
-    {"cmd": "/bbx-gate", "label": "门禁发布", "desc": "执行净室沙箱 fast-gate 或双席盲审，组装唯一 C_SHA 并原子推进裸发布库"},
-    {"cmd": "/bbx-plan-max", "label": "重装审计划", "desc": "在 /plan 模式下唤醒只读 GPT-6.2 Astra Max 审查 P0/P1 阻断项"},
-    {"cmd": "/bbx-doctor", "label": "日志主刀", "desc": "读取本地 0600 异常工单原现场，在母仓修复自检并销账发布新快照"},
+    {
+        "cmd": "/bbx-panel",
+        "label": "总控看板与档位切换",
+        "desc": "打开实时控制台，支持 agile / strict 双模切换、pause / resume 启停、scan 巡检与严格档候选放行",
+    },
+    {
+        "cmd": "/bbx-plan-max",
+        "label": "Astra 重装审计划",
+        "desc": "仅在显式需要时唤醒只读 GPT-6.2 Astra Max 审查实施计划 P0/P1 阻断项（最多 2 轮收敛）",
+    },
+    {
+        "cmd": "/bbx-doctor",
+        "label": "异常日志主刀",
+        "desc": "读取本地 0600 异常工单原现场，在母仓定位修复自检并销账发布新只读快照",
+    },
 ]
-
-
-def _state_file_path() -> str:
-    cfg_dir = triage_mailer.get_config_dir()
-    telemetry_store.ensure_private_dir(cfg_dir)
-    return os.path.join(cfg_dir, "workspace_state.json")
-
-
-def _state_lock_path() -> str:
-    cfg_dir = triage_mailer.get_config_dir()
-    telemetry_store.ensure_private_dir(cfg_dir)
-    return os.path.join(cfg_dir, ".workspace_state.lock")
 
 
 def is_workspace_paused(workspace: str) -> bool:
     if not workspace:
         return False
-    ws_real = os.path.realpath(os.path.expanduser(workspace))
-    cfg_dir = triage_mailer.get_config_dir()
-    st_path = os.path.join(cfg_dir, "workspace_state.json")
-    if not os.path.isfile(st_path):
-        return False
-    try:
-        with open(st_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        entry = (data.get("workspaces") or {}).get(ws_real) or {}
-        return entry.get("mode") == "paused"
-    except Exception:
-        return False
+    st = bbx_schema.get_workspace_state(workspace, persist_migration=False)
+    return bool(st.get("paused"))
 
 
 def _count_paused_workspaces() -> int:
@@ -79,35 +65,90 @@ def _count_paused_workspaces() -> int:
         workspaces = data.get("workspaces") or {}
         if not isinstance(workspaces, dict):
             return 0
-        return sum(1 for v in workspaces.values() if isinstance(v, dict) and v.get("mode") == "paused")
+        count = 0
+        for v in workspaces.values():
+            if isinstance(v, dict) and (v.get("paused") is True or v.get("mode") == "paused"):
+                count += 1
+        return count
     except Exception:
         return 0
 
 
-def set_workspace_mode(workspace: str, mode: str) -> Dict[str, Any]:
-    if mode not in ("active", "paused"):
-        raise ValueError("mode must be 'active' or 'paused'")
+def set_workspace_mode(workspace: str, mode: str, bare_repo: str = "") -> Dict[str, Any]:
+    if mode == "paused":
+        return bbx_schema.set_workspace_pause(workspace, True)
+    if mode == "active":
+        return bbx_schema.set_workspace_pause(workspace, False)
+    if mode in ("agile", "strict"):
+        return bbx_schema.sync_and_switch_governance_mode(workspace, mode, bare_repo=bare_repo)
+    raise ValueError(f"Unsupported mode: {mode!r}")
+
+
+def approve_strict_candidate(workspace: str, candidate_sha: str, b0_sha: str, note: str = "") -> Dict[str, Any]:
+    if not bbx_schema.HEX40_RE.match(candidate_sha) or not bbx_schema.HEX40_RE.match(b0_sha):
+        raise ValueError("candidate_sha and b0_sha must be 40-char hex commit SHAs")
     ws_real = os.path.realpath(os.path.expanduser(workspace))
-    st_path = _state_file_path()
-    lock_fd = os.open(_state_lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
+    common_git = bbx_schema._repo_common_git(ws_real)
+    if not common_git:
+        raise ValueError("Workspace is not a valid git repository")
+    cand_dir = os.path.join(common_git, "gate-receipts", "candidates")
+    manifest_p = os.path.join(cand_dir, f"{candidate_sha}.manifest.json")
+    test_p = os.path.join(cand_dir, f"{candidate_sha}.test.json")
+    if not os.path.isfile(manifest_p) or not os.path.isfile(test_p):
+        raise ValueError("Candidate must have verified manifest and test receipt before approval")
+    manifest = json.load(open(manifest_p, encoding="utf-8"))
+    test_rec = json.load(open(test_p, encoding="utf-8"))
+    if manifest.get("b0_sha") != b0_sha or test_rec.get("status") != "PASS":
+        raise ValueError("Candidate baseline mismatch or tests not PASS")
+    payload = {
+        "schema_version": 2,
+        "candidate_sha": candidate_sha,
+        "b0_sha": b0_sha,
+        "approved": True,
+        "note": (note or "")[:240],
+        "recorded_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+    bbx_schema._atomic_write_json(os.path.join(cand_dir, f"{candidate_sha}.human.json"), payload)
+    return {"approved_candidate": candidate_sha, "b0_sha": b0_sha}
+
+
+def list_pending_candidates(workspace: str) -> List[Dict[str, Any]]:
+    if not workspace:
+        return []
+    ws_real = os.path.realpath(os.path.expanduser(workspace))
+    common_git = bbx_schema._repo_common_git(ws_real)
+    if not common_git:
+        return []
+    cand_dir = os.path.join(common_git, "gate-receipts", "candidates")
+    if not os.path.isdir(cand_dir):
+        return []
+    items: List[Dict[str, Any]] = []
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        data: Dict[str, Any] = {"workspaces": {}}
-        if os.path.isfile(st_path):
-            try:
-                with open(st_path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, dict) and isinstance(loaded.get("workspaces"), dict):
-                    data = loaded
-            except Exception:
-                data = {"workspaces": {}}
-        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
-        data["workspaces"][ws_real] = {"mode": mode, "updated_at": now_iso}
-        triage_mailer.write_json_atomic(st_path, data)
-        return data["workspaces"][ws_real]
-    finally:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        os.close(lock_fd)
+        for fn in sorted(os.listdir(cand_dir), reverse=True):
+            if not fn.endswith(".manifest.json"):
+                continue
+            m = json.load(open(os.path.join(cand_dir, fn), encoding="utf-8"))
+            csha = str(m.get("candidate_sha") or "")
+            b0 = str(m.get("b0_sha") or "")
+            if not bbx_schema.HEX40_RE.match(csha) or not bbx_schema.HEX40_RE.match(b0):
+                continue
+            test_p = os.path.join(cand_dir, f"{csha}.test.json")
+            hum_p = os.path.join(cand_dir, f"{csha}.human.json")
+            test_ok = os.path.isfile(test_p) and json.load(open(test_p, encoding="utf-8")).get("status") == "PASS"
+            hum_ok = os.path.isfile(hum_p) and json.load(open(hum_p, encoding="utf-8")).get("approved") is True
+            items.append({
+                "candidate_sha": csha,
+                "b0_sha": b0,
+                "module_count": len(m.get("modules") or []),
+                "commit_count": len(m.get("linear_chain") or []),
+                "test_passed": bool(test_ok),
+                "human_approved": bool(hum_ok),
+            })
+            if len(items) >= 5:
+                break
+    except Exception:
+        return []
+    return items
 
 
 def parse_workspace_atlas(workspace: str) -> List[Dict[str, str]]:
@@ -149,17 +190,22 @@ def detect_release_sha() -> str:
 
 def check_timer_installed(label: str = "com.gemini-codex.triage-mailer") -> bool:
     if os.environ.get("CODEX_BLACKBOX_CONFIG_DIR"):
-        # Avoid probing host launchd state when running under isolated selftest config override
         return False
     uid = os.getuid()
-    res = subprocess.run(["launchctl", "print", "gui/{}/{}".format(uid, label)], capture_output=True)
+    res = subprocess.run(["launchctl", "print", f"gui/{uid}/{label}"], capture_output=True)
     return res.returncode == 0
 
 
 def collect_status(workspace: str) -> Dict[str, Any]:
     has_ws = bool((workspace or "").strip())
     ws_real = os.path.realpath(os.path.expanduser(workspace)) if has_ws else ""
-    paused = is_workspace_paused(ws_real) if has_ws else False
+    ws_state = bbx_schema.get_workspace_state(ws_real, persist_migration=True) if has_ws else {
+        "governance_mode": "unscoped",
+        "paused": False,
+        "mode_epoch": 0,
+        "effective_mode": "unscoped",
+        "workspace_mode": "unscoped",
+    }
 
     cfg_dir = triage_mailer.get_config_dir()
     env_path = triage_mailer.ensure_triage_env_template(cfg_dir)
@@ -168,7 +214,6 @@ def collect_status(workspace: str) -> Dict[str, Any]:
     smtp_ready = bool((cfg.get("SMTP_HOST") or "").strip() and (cfg.get("ALERT_TO_EMAIL") or "").strip())
 
     inbox_raw = resolve_ticket.list_inbox()
-    # Sanitize tickets for UI display: NEVER embed local_events / raw_diag / paths in UI HTML!
     safe_tickets = []
     for t in inbox_raw.get("open_tickets") or []:
         safe_tickets.append(
@@ -185,9 +230,13 @@ def collect_status(workspace: str) -> Dict[str, Any]:
 
     return {
         "has_workspace": has_ws,
-        "workspace_name": (os.path.basename(ws_real) or ws_real) if has_ws else "未绑定项目文件夹",
+        "workspace_name": (os.path.basename(ws_real) or "workspace") if has_ws else "未绑定项目文件夹",
         "repo_hash": telemetry_store.hash_repo(ws_real) if has_ws else "unscoped",
-        "workspace_mode": ("paused" if paused else "active") if has_ws else "unscoped",
+        "workspace_mode": ws_state["workspace_mode"],
+        "governance_mode": ws_state["governance_mode"],
+        "paused": bool(ws_state["paused"]),
+        "effective_mode": ws_state["effective_mode"],
+        "mode_epoch": int(ws_state.get("mode_epoch") or 0),
         "paused_workspaces_count": _count_paused_workspaces(),
         "release_sha": detect_release_sha(),
         "timer_installed": check_timer_installed(),
@@ -196,6 +245,7 @@ def collect_status(workspace: str) -> Dict[str, Any]:
         "open_count": len(safe_tickets),
         "uncertain_count": len(inbox_raw.get("uncertain_notifications") or []),
         "open_tickets": safe_tickets[:20],
+        "pending_candidates": list_pending_candidates(ws_real) if has_ws else [],
         "atlas_modules": parse_workspace_atlas(ws_real) if has_ws else [],
         "slash_commands": SLASH_COMMANDS,
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
@@ -234,7 +284,7 @@ def build_inline_html(status: Dict[str, Any]) -> str:
 
     <div class="grid grid-cols-3 gap-2">
       <div class="rounded border border-[var(--card-border)] p-2 space-y-0.5">
-        <div class="text-[11px] text-[var(--muted-foreground)]">当前项目门禁状态</div>
+        <div class="text-[11px] text-[var(--muted-foreground)]">当前项目运行档位</div>
         <div id="modeText" class="font-medium"></div>
         <div id="modeHint" class="text-[11px] text-[var(--muted-foreground)]"></div>
       </div>
@@ -252,7 +302,7 @@ def build_inline_html(status: Dict[str, Any]) -> str:
 
     <div class="pt-1 border-t border-[var(--card-border)] space-y-1.5">
       <div class="flex items-center justify-between text-[11px] text-[var(--muted-foreground)]">
-        <span>点击下方高区分度 <code class="px-1 rounded bg-[var(--secondary)]">/bbx-*</code> 指令即刻复制至输入框：</span>
+        <span>精简人工入口（编码与门禁由编队自动闭环）：</span>
         <span id="copyNotice" class="font-mono text-[var(--success)]"></span>
       </div>
       <div id="cmdGrid" class="grid grid-cols-3 gap-1.5"></div>
@@ -260,20 +310,21 @@ def build_inline_html(status: Dict[str, Any]) -> str:
   </div>
   <script>
     const S = """ + data_json + """;
-    document.getElementById('wsTitle').textContent = 'Codex-Blackbox · ' + S.workspace_name;
+    document.getElementById('wsTitle').textContent = 'BBX V7 · ' + S.workspace_name;
     document.getElementById('shaTag').textContent = 'B0:' + S.release_sha;
 
-    const isActive = S.workspace_mode === 'active';
+    const eff = S.effective_mode;
     const modeBadge = document.getElementById('modeBadge');
-    modeBadge.textContent = isActive ? '● 契约受控中' : '◐ 本项目已暂停';
-    modeBadge.className = 'px-2 py-0.5 rounded font-mono text-[11px] bg-[var(--secondary)] ' + (isActive ? 'text-[var(--success)]' : 'text-[var(--warning)]');
+    const labelMap = { agile: '⚡ 敏捷 MVP 档', strict: '🛡 严谨契约档', paused: '◐ 本项目已暂停' };
+    modeBadge.textContent = labelMap[eff] || eff;
+    modeBadge.className = 'px-2 py-0.5 rounded font-mono text-[11px] bg-[var(--secondary)] ' + (eff === 'paused' ? 'text-[var(--warning)]' : 'text-[var(--success)]');
 
     const inboxBadge = document.getElementById('inboxBadge');
     inboxBadge.textContent = 'OPEN 工单: ' + S.open_count;
     inboxBadge.className = 'px-2 py-0.5 rounded font-mono text-[11px] bg-[var(--secondary)] ' + (S.open_count === 0 ? 'text-[var(--success)]' : 'text-[var(--error)]');
 
-    document.getElementById('modeText').textContent = isActive ? '严格契约与采集开启' : '自由对话模式（暂停采集）';
-    document.getElementById('modeHint').textContent = isActive ? '发 /bbx-panel pause 可暂停' : '发 /bbx-panel resume 可恢复';
+    document.getElementById('modeText').textContent = eff === 'paused' ? ('已暂停 (原档: ' + S.governance_mode + ')') : (eff === 'agile' ? '敏捷编队直合 (默认)' : '严格契约与裸库 CAS');
+    document.getElementById('modeHint').textContent = eff === 'paused' ? '发 /bbx-panel resume 恢复' : ('发 /bbx-panel ' + (S.governance_mode === 'agile' ? 'strict' : 'agile') + ' 切档');
 
     document.getElementById('timerText').textContent = S.timer_installed ? 'launchd 定时已激活' : '手动按需巡检模式';
     document.getElementById('cfgHint').textContent = 'SMTP: ' + (S.smtp_configured ? '已配' : '待填') + ' · API: ' + (S.api_configured ? '已配' : '本地兜底');
@@ -282,11 +333,8 @@ def build_inline_html(status: Dict[str, Any]) -> str:
     document.getElementById('ticketHint').textContent = S.open_count === 0 ? '收件箱全绿零待办' : ('待排障 ' + S.open_count + ' 单 (/bbx-doctor)');
 
     const quickActions = [
-      { cmd: isActive ? '/bbx-panel pause' : '/bbx-panel resume', label: isActive ? '暂停本项目门禁' : '恢复本项目门禁' },
-      { cmd: '/bbx-panel scan', label: '立即增量巡检' },
-      { cmd: '/bbx-spec', label: '新需求画图立项' },
-      { cmd: '/bbx-codex', label: '派发工作树编码' },
-      { cmd: '/bbx-gate', label: '门禁验收与发布' },
+      { cmd: '/bbx-panel', label: '控制台 / 切档开关' },
+      { cmd: '/bbx-plan-max', label: 'Astra 重装审计划' },
       { cmd: '/bbx-doctor', label: '查看异常收件箱' },
     ];
     const grid = document.getElementById('cmdGrid');
@@ -344,23 +392,24 @@ def build_side_pane_html(status: Dict[str, Any]) -> str:
 
   <script>
     const S = """ + data_json + """;
-    const isActive = S.workspace_mode === 'active';
-    document.getElementById('hdrTitle').textContent = 'Codex-Blackbox 实时控制台 · ' + S.workspace_name;
-    document.getElementById('hdrSub').textContent = 'B0=' + S.release_sha + ' · ' + S.repo_hash + ' · ' + S.generated_at;
+    const eff = S.effective_mode;
+    document.getElementById('hdrTitle').textContent = 'BBX V7 实时控制台 · ' + S.workspace_name;
+    document.getElementById('hdrSub').textContent = 'B0=' + S.release_sha + ' · epoch=' + S.mode_epoch + ' · ' + S.generated_at;
 
     const hdrMode = document.getElementById('hdrMode');
-    hdrMode.textContent = isActive ? '● 本项目受控中' : '◐ 本项目已暂停';
-    hdrMode.className = 'px-2.5 py-1 rounded font-mono text-xs bg-[var(--secondary)] ' + (isActive ? 'text-[var(--success)]' : 'text-[var(--warning)]');
+    const modeNames = { agile: '⚡ 敏捷 MVP 档', strict: '🛡 严谨契约档', paused: '◐ 已暂停' };
+    hdrMode.textContent = modeNames[eff] || eff;
+    hdrMode.className = 'px-2.5 py-1 rounded font-mono text-xs bg-[var(--secondary)] ' + (eff === 'paused' ? 'text-[var(--warning)]' : 'text-[var(--success)]');
 
     document.getElementById('tab-atlas').textContent = '黑盒活地图 (' + S.atlas_modules.length + ')';
-    document.getElementById('tab-cmds').textContent = '/bbx-* 指令集 (' + S.slash_commands.length + ')';
+    document.getElementById('tab-cmds').textContent = '人工指令 (' + S.slash_commands.length + ')';
     document.getElementById('tab-inbox').textContent = '异常收件箱 (' + S.open_count + ')';
 
     const atlasRoot = document.getElementById('view-atlas');
     if (S.atlas_modules.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'rounded-lg border border-[var(--border)] bg-[var(--card)] p-4 text-[var(--muted-foreground)]';
-      empty.textContent = '当前仓库尚未创建 openspec/atlas.md。输入 /bbx-spec 立项即可自动生成黑盒职责地图。';
+      empty.textContent = '当前项目处于轻量敏捷模式，尚未创建多模块 openspec/atlas.md。提出需求后主控将自动调度 Carbon+Sol 编队。';
       atlasRoot.appendChild(empty);
     } else {
       S.atlas_modules.forEach(m => {
@@ -469,6 +518,17 @@ def main() -> None:
         if name in ("status", "scan"):
             p.add_argument("--no-workspace", action="store_true")
 
+    p_mode = sub.add_parser("set-mode")
+    p_mode.add_argument("--workspace", default=os.getcwd())
+    p_mode.add_argument("--mode", choices=["agile", "strict"], required=True)
+    p_mode.add_argument("--bare-repo", default="")
+
+    p_app = sub.add_parser("approve-candidate")
+    p_app.add_argument("--workspace", default=os.getcwd())
+    p_app.add_argument("--candidate-sha", required=True)
+    p_app.add_argument("--b0-sha", required=True)
+    p_app.add_argument("--note", default="")
+
     p_ui = sub.add_parser("render-ui")
     p_ui.add_argument("--workspace", default=os.getcwd())
     p_ui.add_argument("--inline-out", required=True)
@@ -478,25 +538,36 @@ def main() -> None:
     no_ws = bool(getattr(args, "no_workspace", False))
     ws = "" if no_ws else os.path.realpath(os.path.expanduser(args.workspace))
 
-    if args.cmd == "status":
-        print(json.dumps(collect_status(ws), ensure_ascii=False, indent=2))
-    elif args.cmd == "pause":
-        set_workspace_mode(ws, "paused")
-        print(json.dumps(collect_status(ws), ensure_ascii=False, indent=2))
-    elif args.cmd == "resume":
-        set_workspace_mode(ws, "active")
-        print(json.dumps(collect_status(ws), ensure_ascii=False, indent=2))
-    elif args.cmd == "scan":
-        scan_res = triage_mailer.run_once()
-        print(json.dumps({"scan_result": scan_res, "status": collect_status(ws)}, ensure_ascii=False, indent=2))
-    elif args.cmd == "render-ui":
-        st = collect_status(ws)
-        for out_p, content in ((args.inline_out, build_inline_html(st)), (args.pane_out, build_side_pane_html(st))):
-            abs_out = os.path.abspath(os.path.expanduser(out_p))
-            os.makedirs(os.path.dirname(abs_out), exist_ok=True)
-            with open(abs_out, "w", encoding="utf-8") as f:
-                f.write(content)
-        print(json.dumps({"status": st, "inline_out": args.inline_out, "pane_out": args.pane_out}, ensure_ascii=False, indent=2))
+    try:
+        if args.cmd == "status":
+            print(json.dumps(collect_status(ws), ensure_ascii=False, indent=2))
+        elif args.cmd == "pause":
+            set_workspace_mode(ws, "paused")
+            print(json.dumps(collect_status(ws), ensure_ascii=False, indent=2))
+        elif args.cmd == "resume":
+            set_workspace_mode(ws, "active")
+            print(json.dumps(collect_status(ws), ensure_ascii=False, indent=2))
+        elif args.cmd == "set-mode":
+            set_workspace_mode(ws, args.mode, bare_repo=args.bare_repo)
+            print(json.dumps(collect_status(ws), ensure_ascii=False, indent=2))
+        elif args.cmd == "approve-candidate":
+            res = approve_strict_candidate(ws, args.candidate_sha, args.b0_sha, note=args.note)
+            print(json.dumps({"approval": res, "status": collect_status(ws)}, ensure_ascii=False, indent=2))
+        elif args.cmd == "scan":
+            scan_res = triage_mailer.run_once()
+            print(json.dumps({"scan_result": scan_res, "status": collect_status(ws)}, ensure_ascii=False, indent=2))
+        elif args.cmd == "render-ui":
+            st = collect_status(ws)
+            for out_p, content in ((args.inline_out, build_inline_html(st)), (args.pane_out, build_side_pane_html(st))):
+                abs_out = os.path.abspath(os.path.expanduser(out_p))
+                os.makedirs(os.path.dirname(abs_out), exist_ok=True)
+                with open(abs_out, "w", encoding="utf-8") as f:
+                    f.write(content)
+            print(json.dumps({"status": st, "inline_out": args.inline_out, "pane_out": args.pane_out}, ensure_ascii=False, indent=2))
+    except (bbx_schema.SchemaError, ValueError) as exc:
+        code = getattr(exc, "exit_code", 64)
+        sys.stderr.write(f"BBX_CTL_ERR: {exc}\n")
+        sys.exit(code)
 
 
 if __name__ == "__main__":
