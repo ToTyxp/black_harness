@@ -326,8 +326,14 @@ class TestThinBridge(RuntimeTestCase):
                     "--receipt-out", receipt_path, "--out-file", output, "--sid-file", sid_file,
                 )
                 self.assertEqual(json.loads(self.assert_success(result)), {
-                    "status": "completed", "diff_summary": "One step", "evidence": "test (exit 0)",
-                    "assumptions": ["Hint"], "head_sha": "a" * 40, "session_id": sid,
+                    "status": "completed", "head_sha": "a" * 40, "session_id": sid,
+                    "git_stat": "0 files changed", "evidence": "", "assumptions": ["Hint"],
+                    "board": (
+                        "🎯 发信冻结: [无]\n"
+                        "📦 Git 真值: 0 files changed | resolved_tier=unknown spawn_ms=- "
+                        "tok_per_sec=- compaction_count=- suppressed_output_bytes=-\n"
+                        "⚠️ 中文暗礁: Hint"
+                    ),
                 })
                 self.assertEqual(receipt_path.read_bytes(), raw_path.read_bytes())
                 self.assertEqual(out.exists(), bool(output))
