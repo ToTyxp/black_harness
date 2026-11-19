@@ -16,8 +16,8 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 ROLES = {
     "sol": ("gpt-6.2-sol", "xhigh", "ultrafast"),
     "astra": ("gpt-6.2-astra", "max", "fast"),
-    "reviewer": ("gpt-6.2-astra", "xhigh", "fast"),
-    "plan-audit": ("gpt-6.2-astra", "max", "fast"),
+    "reviewer": ("gpt-6.2-astra", "medium", "fast"),
+    "plan-audit": ("gpt-6.2-astra", "medium", "fast"),
 }
 ACTIONS = {
     "sol": "sol_worker_run", "astra": "astra_worker_run",
