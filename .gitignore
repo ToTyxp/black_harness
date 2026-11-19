@@ -1,16 +1,64 @@
-# Isolated agent git worktrees
+# Isolated agent git worktrees & runtime state
 .worktrees/
+.gemini-codex-runs/
+*.pid
+*.sock
+
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+credentials.json
+secrets.json
+
+# Logs & temporary files
+logs/
+tmp/
+*.log
+*.tmp
+*.bak
+*.orig
 
 # OS & Editor
 .DS_Store
+._*
+.AppleDouble
+.LSOverride
+Thumbs.db
 *.swp
+*.swo
+*~
 .idea/
 .vscode/
 
-# Common language build/test caches
-node_modules/
-dist/
+# Python
 __pycache__/
+*.py[cod]
+*$py.class
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+*.egg-info/
+build/
+
+# Node / JS
+node_modules/
+dist/
+.cache/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# macOS compiled AppleScript / app bundles
+*.app/
+*.scpt
+
+# Rust / generic build outputs
 target/
