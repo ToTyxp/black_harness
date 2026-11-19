@@ -8,11 +8,14 @@ Security invariants:
    prompts, and local paths—emitting strictly enumerated/numeric/hashed metadata.
 """
 
+from collections import deque
 import datetime as dt
 import fcntl
 import hashlib
 import json
+import math
 import os
+import re
 import uuid
 from typing import Optional
 
@@ -37,6 +40,8 @@ VALID_ANOMALY_TYPES = {
     "SESSION_ERROR_STOP",
     "RECAST_ROUND",
     "ASTRA_ESCALATION",
+    "SOL_COMPACTION_ESCALATION",
+    "APPROVAL_GRAYZONE_ESCALATION",
 }
 
 VALID_ACTIONS = {
@@ -49,6 +54,9 @@ VALID_ACTIONS = {
     "recast_worktree",
     "sol_worker_run",
     "astra_worker_run",
+    "reviewer_run",
+    "plan_audit_run",
+    "pool_probe",
     "squad_lead_run",
     "agile_land",
     "stop_no_tool_call",
@@ -58,6 +66,39 @@ VALID_ACTIONS = {
     "stop_other",
     "other_tool",
 }
+
+
+PROBE_COUNTERS = {
+    "output_tokens", "compaction_count", "subagent_spawns", "approval_green",
+    "approval_red", "approval_gray", "suppressed_output_bytes",
+}
+PROBE_NUMBERS = {"spawn_ms", "tok_per_sec"}
+PROBE_ENUMS = {
+    "requested_tier": {"fast", "ultrafast", "default", "flex", "unknown"},
+    "resolved_tier": {"fast", "ultrafast", "default", "flex", "unknown"},
+    "effort": {"low", "medium", "high", "xhigh", "max"},
+}
+
+
+def project_probe_metrics(metrics: object) -> dict:
+    if not isinstance(metrics, dict):
+        return {}
+    result = {}
+    for key in PROBE_COUNTERS:
+        value = metrics.get(key)
+        if type(value) is int and 0 <= value <= 2**63 - 1:
+            result[key] = value
+    for key in PROBE_NUMBERS:
+        value = metrics.get(key)
+        if type(value) in (int, float) and 0 <= value <= 2**63 - 1 and math.isfinite(value):
+            result[key] = value
+    for key, options in PROBE_ENUMS.items():
+        value = metrics.get(key)
+        if isinstance(value, str) and value in options:
+            result[key] = value
+    if type(metrics.get("pool_hit")) is bool:
+        result["pool_hit"] = metrics["pool_hit"]
+    return result
 
 
 def get_log_dir() -> str:
@@ -95,6 +136,7 @@ def append_event(
     codex_rollout: str = "",
     raw_diag: str = "",
     duration_ms: int = 0,
+    metrics: Optional[dict] = None,
 ) -> str:
     log_dir = get_log_dir()
     events_dir = os.path.join(log_dir, "events")
@@ -135,6 +177,9 @@ def append_event(
         },
     }
 
+    if metrics is not None:
+        record["metrics"] = project_probe_metrics(metrics)
+
     lock_path = os.path.join(log_dir, ".events.lock")
     event_file = os.path.join(events_dir, f"{day_str}.jsonl")
 
@@ -161,19 +206,67 @@ def append_event(
 
 def to_outbound_allowlist_record(event: dict) -> dict:
     """Strict allowlist projection: zero raw text, zero paths, zero secrets can pass through."""
-    comp = event.get("component")
-    anom = event.get("anomaly_type")
-    act = event.get("action")
-    safe_act = act if act in VALID_ACTIONS else "other_tool"
+    def enum(key, options, default):
+        value = event.get(key)
+        return value if isinstance(value, str) and value in options else default
+
+    def pattern(key, expression, default=""):
+        value = event.get(key)
+        return value if isinstance(value, str) and re.fullmatch(expression, value) else default
+
+    def integer(key):
+        value = event.get(key)
+        return value if type(value) is int and -(2**63) <= value < 2**63 else 0
+
+    projected = {
+        "event_id": pattern("event_id", r"evt_[0-9]{8}_[a-f0-9]{12}"),
+        "ts_minute": pattern("ts_minute", r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z"),
+        "repo_hash": pattern("repo_hash", r"repo_[a-f0-9]{12}", "unknown"),
+        "component": enum("component", VALID_COMPONENTS, "other"),
+        "action": enum("action", VALID_ACTIONS, "other_tool"),
+        "exit_code": integer("exit_code"),
+        "anomaly_type": enum("anomaly_type", VALID_ANOMALY_TYPES, "TOOL_EXEC_ERROR"),
+        "duration_ms": integer("duration_ms"),
+    }
+    if "metrics" in event:
+        projected["metrics"] = project_probe_metrics(event["metrics"])
+    return projected
+
+
+def summarize_probe_stats(limit: int = 20) -> dict:
+    """Summarize the latest measured runs with privacy-safe samples."""
+    limit = max(0, limit)
+    events_dir = os.path.join(get_log_dir(), "events")
+    records = []
+    if limit and os.path.isdir(events_dir):
+        for filename in sorted(os.listdir(events_dir), reverse=True):
+            if not filename.endswith(".jsonl"):
+                continue
+            recent = deque(maxlen=limit - len(records))
+            try:
+                with open(os.path.join(events_dir, filename), encoding="utf-8", errors="replace") as stream:
+                    for line in stream:
+                        if not line.endswith("\n"):
+                            continue
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(event, dict) and event.get("metrics"):
+                            recent.append(to_outbound_allowlist_record(event))
+            except OSError:
+                continue
+            records.extend(reversed(recent))
+            if len(records) == limit:
+                break
+    metrics = [record["metrics"] for record in records]
+    spawn = [run["spawn_ms"] for run in metrics if "spawn_ms" in run]
     return {
-        "event_id": str(event["event_id"]),
-        "ts_minute": str(event.get("ts_minute") or ""),
-        "repo_hash": str(event.get("repo_hash") or "unknown"),
-        "component": comp if comp in VALID_COMPONENTS else "other",
-        "action": safe_act,
-        "exit_code": int(event.get("exit_code", 0)),
-        "anomaly_type": anom if anom in VALID_ANOMALY_TYPES else "TOOL_EXEC_ERROR",
-        "duration_ms": int(event.get("duration_ms", 0)),
+        "sample_count": len(metrics),
+        "pool_hits": sum(run.get("pool_hit", False) for run in metrics),
+        "mean_spawn_ms": round(sum(spawn) / len(spawn), 3) if spawn else None,
+        **{counter: sum(run.get(counter, 0) for run in metrics) for counter in sorted(PROBE_COUNTERS)},
+        "samples": records,
     }
 
 

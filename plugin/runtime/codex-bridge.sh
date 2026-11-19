@@ -1,31 +1,16 @@
 #!/usr/bin/env sh
-# 受控 Codex CLI 桥接器 (V7.0 · 适配 codex-cli >= 0.170.0 + 本机新/澳双口智能网关 + 强类型信封协议)
-# 关键保证:
-# 1. 顶层注入 --no-daemon，并在 exec/resume 注入 --ignore-user-config 与反卡死参数组合；
-# 2. 5s 单调时钟预算强验本机网关 bridge 口 (SG/AU 出口围栏 + WSS 可达性)，零篡改宿主 ~/.codex/.env；
-# 3. 强验宿主外置 wt-index 与宿主 common_git/gate-receipts/worktrees 双重登记（防伪造自包含 .git），
-#    Astra 升档直接写回宿主外置账本，单克隆排他尝试锁防并发串单；
-# 4. 支持 bbx.dispatch.v1 JSON 派工单（独立编码员提示词置顶 + 冻结 BASE_SHA:path 校验）
-#    与原生 --output-schema + 工作树外宿主私有临时 -o 原子接收回执。
-#
-# 子命令:
-#   codex-bridge.sh probe
-#   codex-bridge.sh run-worker <sol|astra> <wt_dir> <prompt_or_dispatch_file> [out_msg_file]
-#   codex-bridge.sh resume-worker <sol|astra> <session_id> <wt_dir> <prompt_or_dispatch_file> [out_msg_file]
-#   codex-bridge.sh run-reviewer <target_dir> <prompt_file> [out_msg_file]
-#   codex-bridge.sh resume-reviewer <session_id> <target_dir> <prompt_file> [out_msg_file]
-#   codex-bridge.sh run-plan-audit <repo_dir> <plan_file> [out_msg_file]
+# BBX V7.1 Codex bridge. Worker metadata and receipt validation stay host-side.
+# Reviewer and plan-audit commands accept an optional --effort LEVEL.
 
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PLUGIN_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
-PLUGIN_AGENTS_RULE="$PLUGIN_ROOT/runtime/prompts/WORKER_AGENTS.md"
-PLUGIN_REVIEWER_PROMPT="$PLUGIN_ROOT/runtime/prompts/REVIEWER_PROMPT.md"
 GATEWAY_PY="$PLUGIN_ROOT/scripts/codex_net_gateway.py"
 SCHEMA_PY="$PLUGIN_ROOT/scripts/bbx_schema.py"
 RECEIPT_SCHEMA="$PLUGIN_ROOT/schemas/receipt.schema.json"
 WORKTREE_SH="$SCRIPT_DIR/worktree.sh"
+POOL_BRIDGE="$SCRIPT_DIR/bbx_pool_bridge.py"
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.volta/bin:$HOME/.bun/bin:$HOME/.local/bin:$HOME/Library/pnpm:$PATH"
 
@@ -169,22 +154,15 @@ PY
 
 build_effective_worker_prompt() {
   OUT_PROMPT_DIR="$1"
-  RULE_FILE="$2"
-  USER_INPUT_FILE="$3"
-  IS_DISPATCH_JSON="$4"
-  IS_RESUME="$5"
-  python3 -B - "$OUT_PROMPT_DIR" "$RULE_FILE" "$USER_INPUT_FILE" "$IS_DISPATCH_JSON" "$IS_RESUME" <<'PY'
+  USER_INPUT_FILE="$2"
+  IS_DISPATCH_JSON="$3"
+  python3 -B - "$OUT_PROMPT_DIR" "$USER_INPUT_FILE" "$IS_DISPATCH_JSON" <<'PY'
 import json, os, tempfile, sys
 
-out_dir, rule_p, user_p, is_json, is_resume = sys.argv[1:6]
+out_dir, user_p, is_json = sys.argv[1:4]
 fd, out_p = tempfile.mkstemp(prefix="eff_prompt_", suffix=".md", dir=out_dir)
 with os.fdopen(fd, "wb") as f:
     os.fchmod(f.fileno(), 0o600)
-    # Keep the static worker prompt at byte 0 on initial runs.
-    if is_resume != "1":
-        with open(rule_p, "rb") as rf:
-            f.write(rf.read())
-        f.write(b"\n\n---\n\n")
     if is_json == "1":
         disp = json.load(open(user_p, encoding="utf-8"))
         header = (
@@ -224,125 +202,7 @@ except Exception:
     exit 75
   fi
 
-  BRIDGE_SETUP=$(python3 -B - "${CODEX_HOME:-}" "$GW_OUT" "$GATEWAY_PY" <<'PY'
-import hashlib, json, os, shutil, stat, subprocess, tempfile, sys
-from pathlib import Path
-
-raw_source_home, gw_raw, gw_py = sys.argv[1:4]
-gw_dir_parent = os.path.dirname(os.path.realpath(gw_py))
-if gw_dir_parent not in sys.path:
-    sys.path.insert(0, gw_dir_parent)
-import codex_net_gateway as cgw
-
-gw_info = json.loads(gw_raw)
-bind_host = str(gw_info["bind_host"])
-bridge_port = int(gw_info["bridge_port"])
-desktop_port = int(gw_info["desktop_port"])
-desktop_mode = str(gw_info.get("desktop_mode", "auto"))
-
-src_home = Path(os.path.realpath(os.path.expanduser(raw_source_home or "~/.codex")))
-src_home.mkdir(mode=0o700, parents=True, exist_ok=True)
-(src_home / "sessions").mkdir(mode=0o700, parents=True, exist_ok=True)
-
-expected_bridge_env = cgw.clean_gateway_proxy_env(bind_host, bridge_port)
-expected_desk_env = cgw.clean_gateway_proxy_env(bind_host, desktop_port)
-
-def _env_matches_gateway(env_file: Path) -> bool:
-    if not env_file.is_file() or env_file.is_symlink():
-        return False
-    try:
-        kv = {}
-        for ln in env_file.read_text(encoding="utf-8").splitlines():
-            s = ln.strip()
-            if not s or s.startswith("#") or "=" not in s:
-                continue
-            k, v = s.split("=", 1)
-            kv[k.strip()] = v.strip().strip("'\"")
-        if all(kv.get(k) == expected_bridge_env[k] for k in expected_bridge_env):
-            return True
-        if desktop_mode == "auto" and all(kv.get(k) == expected_desk_env[k] for k in expected_desk_env):
-            return True
-    except Exception:
-        pass
-    return False
-
-has_file_auth = (src_home / "auth.json").is_file()
-if _env_matches_gateway(src_home / ".env"):
-    print(json.dumps({"codex_home": str(src_home), "force_file_auth": False}))
-    sys.exit(0)
-
-if not has_file_auth and sys.platform == "darwin":
-    kc = subprocess.run(
-        ["/usr/bin/security", "find-generic-password", "-s", "Codex Auth"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    if kc.returncode == 0 and raw_source_home == "":
-        sys.stderr.write(
-            "KEYCHAIN_GATEWAY_UNBOUND: 检测到纯 Keychain 登录且 ~/.codex/.env 尚未绑定智能网关；"
-            "请先用 Codex Proxy Switcher 绑定网关以免切换 CODEX_HOME 导致掉登录。\n"
-        )
-        sys.exit(76)
-
-gw_ctl_dir = cgw.resolve_gateway_dir()
-homes_root = gw_ctl_dir.parent / "bridge-homes"
-homes_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-os.chmod(homes_root, 0o700)
-
-home_key = hashlib.sha256(str(src_home).encode("utf-8")).hexdigest()[:16]
-overlay = homes_root / home_key
-if overlay.is_symlink():
-    sys.exit(94)
-overlay.mkdir(mode=0o700, parents=True, exist_ok=True)
-os.chmod(overlay, 0o700)
-(overlay / "source_home.txt").write_text(str(src_home) + "\n", encoding="utf-8")
-
-for name in ("sessions", "auth.json", "config.toml", "version.json", "skills", "memories"):
-    src_item = src_home / name
-    dst_item = overlay / name
-    if src_item.exists():
-        if dst_item.is_symlink():
-            if os.readlink(dst_item) == str(src_item):
-                continue
-            dst_item.unlink()
-        elif dst_item.exists():
-            if dst_item.is_dir():
-                shutil.rmtree(dst_item)
-            else:
-                dst_item.unlink()
-        dst_item.symlink_to(src_item)
-    elif dst_item.is_symlink():
-        dst_item.unlink()
-
-src_mc = src_home / "models_cache.json"
-dst_mc = overlay / "models_cache.json"
-if src_mc.is_file():
-    try:
-        if not dst_mc.is_file() or src_mc.stat().st_mtime > dst_mc.stat().st_mtime:
-            fd_mc, tmp_mc = tempfile.mkstemp(prefix=".mc-", dir=str(overlay))
-            os.close(fd_mc)
-            shutil.copy2(src_mc, tmp_mc)
-            os.chmod(tmp_mc, 0o600)
-            os.replace(tmp_mc, dst_mc)
-    except OSError:
-        pass
-
-env_lines = ["# Managed by codex-blackbox bridge overlay"] + [
-    f"{k}={v}" for k, v in expected_bridge_env.items()
-]
-fd_e, tmp_e = tempfile.mkstemp(prefix=".env-", dir=str(overlay))
-with os.fdopen(fd_e, "wb") as f:
-    os.fchmod(f.fileno(), 0o600)
-    f.write(("\n".join(env_lines) + "\n").encode("utf-8"))
-    f.flush()
-    os.fsync(f.fileno())
-os.replace(tmp_e, overlay / ".env")
-
-print(json.dumps({"codex_home": str(overlay), "force_file_auth": bool(has_file_auth)}))
-PY
-)
-  EFFECTIVE_CODEX_HOME=$(printf '%s' "$BRIDGE_SETUP" | python3 -c 'import json,sys; print(json.load(sys.stdin)["codex_home"])')
-  FORCE_FILE_AUTH=$(printf '%s' "$BRIDGE_SETUP" | python3 -c 'import json,sys; print("1" if json.load(sys.stdin)["force_file_auth"] else "0")')
+  EFFECTIVE_CODEX_HOME=$(python3 -B "$SCRIPT_DIR/bbx_pool_home.py" prepare "$CODEX_EXE" "${CODEX_HOME:-}" "$GW_OUT")
   export CODEX_HOME="$EFFECTIVE_CODEX_HOME"
 }
 
@@ -414,24 +274,6 @@ if out_real == target_real or out_real.startswith(target_real + os.sep):
 PY
 }
 
-run_codex_supervised() {
-  PROMPT_INPUT_FILE="$1"
-  RUN_CWD="$2"
-  SID_CAPTURE_FILE="${3:-}"
-  shift 3
-  python3 -B "$SCRIPT_DIR/bbx_exec_supervisor.py" "$PROMPT_INPUT_FILE" "$RUN_CWD" "$SID_CAPTURE_FILE" "$GATEWAY_PY" "$CODEX_EXE" "$@"
-}
-
-print_latest_session_hint() {
-  SESS_ROOT="${CODEX_HOME:-$HOME/.codex}/sessions"
-  if [ -d "$SESS_ROOT" ]; then
-    LATEST_ROLLOUT=$(find "$SESS_ROOT" -type f -name 'rollout-*.jsonl' 2>/dev/null | sort | tail -n 1 || true)
-    if [ -n "$LATEST_ROLLOUT" ]; then
-      echo "[DIAGNOSTIC_ROLLOUT=$LATEST_ROLLOUT]" >&2
-    fi
-  fi
-}
-
 require_codex_exe() {
   CODEX_EXE=$(find_codex || true)
   if [ -z "$CODEX_EXE" ]; then
@@ -460,17 +302,19 @@ verify_modern_cli_layout() {
 }
 
 MODE="${1:-}"
-SOL_MODEL="${CODEX_SOL_MODEL:-gpt-6.2-sol}"
-ASTRA_MODEL="${CODEX_ASTRA_MODEL:-gpt-6.2-astra}"
-FORCE_FILE_AUTH="0"
-
 case "$MODE" in
   probe)
+    case "${2:-}" in
+      --stats) exec python3 -B "$POOL_BRIDGE" stats ;;
+      "") ;;
+      *) exit 64 ;;
+    esac
     require_codex_exe
     "$CODEX_EXE" --version
     verify_modern_cli_layout "exec"
     GW_PROBE=$(python3 -B "$GATEWAY_PY" ensure-running --budget-ms "${CODEX_GATEWAY_BUDGET_MS:-8000}" --require-ready-port bridge)
     GW_SUM=$(printf '%s' "$GW_PROBE" | python3 -c 'import json,sys; d=json.load(sys.stdin); bp=d.get("bridge_port"); sb=d.get("selected_bridge"); al=",".join(d.get("allow_countries",[])); print(f"bridge_port={bp} selected={sb} allow={al}")')
+    python3 -B "$POOL_BRIDGE" probe-event 0
     echo "PROBE_OK: codex=$CODEX_EXE gateway=($GW_SUM)"
     ;;
 
@@ -498,6 +342,31 @@ case "$MODE" in
     fi
 
     WT_REAL=$(realpath_py "$WT_DIR")
+    case "$TIER" in sol|astra) ;; *) exit 64 ;; esac
+    LOCK_FILE=$(python3 -B - "$WT_REAL" "$PLUGIN_ROOT/scripts" <<'PY_LOCK'
+import hashlib, os, sys
+
+sys.path.insert(0, sys.argv[2])
+from bbx_schema import get_config_dir
+
+directory = os.path.join(get_config_dir(), "wt-locks")
+os.makedirs(directory, mode=0o700, exist_ok=True)
+print(os.path.join(directory, hashlib.sha1(sys.argv[1].encode()).hexdigest() + ".lock"))
+PY_LOCK
+    )
+    if ! python3 -B -c '
+import fcntl, os, sys
+
+try:
+    fd = int(os.environ.get("BBX_LOCK_FD", ""))
+    if fd < 3 or not os.path.samestat(os.fstat(fd), os.stat(sys.argv[1])):
+        sys.exit(1)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except (OSError, ValueError):
+    sys.exit(1)
+' "$LOCK_FILE"; then
+      exec python3 -B "$SCRIPT_DIR/bbx_flock.py" try "$LOCK_FILE" sh "$0" "$@"
+    fi
     WT_META_JSON=$(resolve_verified_wt_meta "$WT_REAL")
     require_codex_exe
 
@@ -506,7 +375,9 @@ case "$MODE" in
     cleanup_worker_tmp() {
       rm -rf "$HOST_RUN_TMP"
     }
-    trap cleanup_worker_tmp EXIT INT TERM
+    trap cleanup_worker_tmp EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     chmod 700 "$HOST_RUN_TMP"
     VALIDATED_DISPATCH="$HOST_RUN_TMP/dispatch.json"
 
@@ -567,112 +438,20 @@ PY
 
     [ "$IS_DISPATCH_JSON" = "0" ] || PROMPT_FILE="$VALIDATED_DISPATCH"
 
-    if [ "$MODE" = "run-worker" ]; then
-      verify_modern_cli_layout "exec"
-      prepare_gateway_and_codex_home "none"
-    else
-      verify_modern_cli_layout "resume"
-      prepare_gateway_and_codex_home "$SESSION_ID"
-    fi
-
+    prepare_gateway_and_codex_home "${SESSION_ID:-none}"
     TASK_TMP_REAL=$(ensure_safe_task_tmp "$WT_REAL")
-    export TMPDIR="$TASK_TMP_REAL"
-    export PYTHONDONTWRITEBYTECODE=1
-
-    LOCK_FILE=$(python3 -B - "$WT_REAL" "$SCHEMA_PY" <<'PY'
-import hashlib, importlib.util, os, sys
-wt_real, schema_py = sys.argv[1:3]
-spec = importlib.util.spec_from_file_location("bbx_schema", schema_py)
-bbx_schema = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bbx_schema)
-ldir = os.path.join(bbx_schema.get_config_dir(), "wt-locks")
-os.makedirs(ldir, mode=0o700, exist_ok=True)
-print(os.path.join(ldir, hashlib.sha1(wt_real.encode()).hexdigest() + ".lock"))
-PY
-    )
-
-    # Acquire exclusive non-blocking per-clone attempt lock via python wrapper around execution
-    IS_RESUME_FLAG="0"
-    [ "$MODE" = "resume-worker" ] && IS_RESUME_FLAG="1"
-    EFFECTIVE_PROMPT=$(build_effective_worker_prompt "$HOST_RUN_TMP" "$PLUGIN_AGENTS_RULE" "$PROMPT_FILE" "$IS_DISPATCH_JSON" "$IS_RESUME_FLAG")
+    EFFECTIVE_PROMPT=$(build_effective_worker_prompt "$HOST_RUN_TMP" "$PROMPT_FILE" "$IS_DISPATCH_JSON")
     PRIV_OUT="$HOST_RUN_TMP/raw_last_message.out"
     SID_CAPTURE="$HOST_RUN_TMP/captured_session.txt"
+    REPO_REAL=$(printf '%s' "$WT_META_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("repo_real", ""))')
+    [ "$TIER" != "astra" ] || record_astra_escalation_external "$WT_META_JSON"
 
-    if [ "$MODE" = "run-worker" ]; then
-      set -- --no-daemon -a never exec --ignore-user-config --skip-git-repo-check \
-        --disable apps --disable unbounded_connection_retries --disable browser_use --disable computer_use \
-        --disable plugins --disable remote_plugin --disable system_proxy_fallback \
-        --cd "$WT_REAL" --sandbox workspace-write \
-        -c 'approval_policy="never"' \
-        -c 'web_search="disabled"' \
-        -c 'analytics.enabled=false' \
-        -c model_context_window=1000000 \
-        -c model_auto_compact_token_limit=900000
-    else
-      set -- --no-daemon -a never exec resume --ignore-user-config --skip-git-repo-check \
-        --disable apps --disable unbounded_connection_retries --disable browser_use --disable computer_use \
-        --disable plugins --disable remote_plugin --disable system_proxy_fallback \
-        -c 'sandbox_mode="workspace-write"' \
-        -c 'approval_policy="never"' \
-        -c 'web_search="disabled"' \
-        -c 'analytics.enabled=false' \
-        -c model_context_window=1000000 \
-        -c model_auto_compact_token_limit=900000
-    fi
+    set -- --codex "$CODEX_EXE" --role "$TIER" --cwd "$WT_REAL" --repo "$REPO_REAL" --session "$SESSION_ID" \
+      --prompt "$EFFECTIVE_PROMPT" --output "$PRIV_OUT" --sid-out "$SID_CAPTURE"
+    [ "$IS_DISPATCH_JSON" = "0" ] || set -- "$@" --schema "$RECEIPT_SCHEMA"
 
-    if [ "$FORCE_FILE_AUTH" = "1" ]; then
-      set -- "$@" -c 'cli_auth_credentials_store="file"'
-    fi
-
-    case "$TIER" in
-      sol)
-        echo "[PLUGIN_EVENT:SOL_WORKER_RUN] target=$WT_REAL" >&2
-        set -- "$@" -m "$SOL_MODEL" \
-          -c 'model_reasoning_effort="xhigh"' \
-          -c 'service_tier="ultrafast"' \
-          -c 'features.ultrafast_mode=true'
-        ;;
-      astra)
-        echo "[PLUGIN_EVENT:ASTRA_ESCALATION] target=$WT_REAL" >&2
-        record_astra_escalation_external "$WT_META_JSON"
-        set -- "$@" -m "$ASTRA_MODEL" \
-          -c 'model_reasoning_effort="max"'
-        ;;
-      *)
-        echo "Error: 未知编码档位 '$TIER' (仅支持 sol 或 astra)" >&2
-        exit 64
-        ;;
-    esac
-
-    if [ "$IS_DISPATCH_JSON" = "1" ]; then
-      set -- "$@" --output-schema "$RECEIPT_SCHEMA" -o "$PRIV_OUT"
-    elif [ -n "$OUT_FILE" ]; then
-      set -- "$@" -o "$PRIV_OUT"
-    fi
-
-    if [ -n "$SESSION_ID" ]; then
-      export CODEX_INITIAL_SESSION_ID="$SESSION_ID"
-      set -- "$@" "$SESSION_ID" -
-    else
-      export CODEX_INITIAL_SESSION_ID=""
-      set -- "$@" -
-    fi
-
-    # Check non-blocking exclusive per-worktree lock
-    python3 -c '
-import fcntl, os, sys
-fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
-try:
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except BlockingIOError:
-    sys.stderr.write("CONCURRENT_ATTEMPT_DENY: 同一隔离工作树已有在途派工运行中！\n")
-    sys.exit(74)
-' "$LOCK_FILE"
-
-    set +e
-    run_codex_supervised "$EFFECTIVE_PROMPT" "$WT_REAL" "$SID_CAPTURE" "$@"
-    RC=$?
-    set -e
+    RC=0
+    python3 -B "$POOL_BRIDGE" "$@" || RC=$?
 
     # Persist captured codex_session_id back to host registry even if interrupted after session start
     if [ -f "$SID_CAPTURE" ]; then
@@ -736,165 +515,97 @@ for p in (meta.get("meta_file"), meta.get("idx_file")):
         bbx_schema._atomic_write_json(p, d)
 PY
       fi
-      cp "$PRIV_OUT" "$TASK_TMP_REAL/receipt.json"
-      if [ -n "$OUT_FILE" ]; then
-        cp "$PRIV_OUT" "$OUT_FILE"
-      fi
-    elif [ "$RC" -eq 0 ] && [ -n "$OUT_FILE" ] && [ -f "$PRIV_OUT" ]; then
-      cp "$PRIV_OUT" "$OUT_FILE"
-    fi
+      TASK_TMP_REAL=$(ensure_safe_task_tmp "$WT_REAL")
+      python3 -B - "$SCRIPT_DIR" "$PRIV_OUT" "$TASK_TMP_REAL/receipt.json" "$OUT_FILE" "$SID_CAPTURE" <<'PY_RECEIPT'
+import json, sys
+from pathlib import Path
 
-    print_latest_session_hint
+sys.path.insert(0, sys.argv[1])
+from bbx_pool_home import write_private
+
+raw_path, receipt_path, output, sid_path = sys.argv[2:6]
+raw = Path(raw_path).read_bytes()
+receipt = json.loads(raw)
+write_private(Path(receipt_path), raw)
+if output:
+    write_private(Path(output), raw)
+verification = receipt["verification"]
+summary = "; ".join(commit["summary"] for commit in receipt["commits"])[:800]
+evidence = verification["command"] + f" (exit {verification['exit_code']})"
+print(json.dumps({
+    "status": receipt["state"], "diff_summary": summary, "evidence": evidence[:600],
+    "assumptions": [item[:300] for item in receipt["risks"]],
+    "head_sha": receipt["head_sha"],
+    "session_id": Path(sid_path).read_text().strip() if Path(sid_path).is_file() else "",
+}, ensure_ascii=False, separators=(",", ":")))
+PY_RECEIPT
+    elif [ "$RC" -eq 0 ] && [ -f "$PRIV_OUT" ]; then
+      [ -z "$OUT_FILE" ] || cp "$PRIV_OUT" "$OUT_FILE"
+      cat "$PRIV_OUT"
+    fi
+    if [ -f "$SID_CAPTURE" ]; then
+      printf '[CODEX_SESSION_ID=%s]\n' "$(cat "$SID_CAPTURE")" >&2
+    fi
     exit "$RC"
     ;;
 
-  run-reviewer|resume-reviewer)
-    if [ "$MODE" = "run-reviewer" ]; then
-      SESSION_ID=""
-      TARGET_DIR="${2:-}"
-      PROMPT_FILE="${3:-}"
-      OUT_FILE="${4:-}"
-      [ -d "$TARGET_DIR" ] && [ -f "$PROMPT_FILE" ] || {
-        echo "Usage: $0 run-reviewer <target_dir> <prompt_file> [out_msg_file]" >&2
-        exit 64
-      }
-    else
-      SESSION_ID="${2:-}"
-      TARGET_DIR="${3:-}"
-      PROMPT_FILE="${4:-}"
-      OUT_FILE="${5:-}"
-      is_valid_session_uuid "$SESSION_ID" && [ -d "$TARGET_DIR" ] && [ -f "$PROMPT_FILE" ] || {
-        echo "Usage: $0 resume-reviewer <uuid_session_id> <target_dir> <prompt_file> [out_msg_file]" >&2
-        exit 64
-      }
+  run-reviewer|resume-reviewer|run-plan-audit)
+    shift
+    EFFORT=""
+    if [ "${1:-}" = "--effort" ]; then
+      EFFORT="${2:-}"
+      case "$EFFORT" in low|medium|high|xhigh|max) ;; *) exit 64 ;; esac
+      shift 2
     fi
-
+    SESSION_ID=""
+    ROLE="reviewer"
+    if [ "$MODE" = "resume-reviewer" ]; then
+      SESSION_ID="${1:-}"
+      is_valid_session_uuid "$SESSION_ID" || exit 64
+      shift
+    elif [ "$MODE" = "run-plan-audit" ]; then
+      ROLE="plan-audit"
+    fi
+    TARGET_DIR="${1:-}"
+    PROMPT_FILE="${2:-}"
+    OUT_FILE="${3:-}"
+    [ "$#" -le 3 ] && [ -d "$TARGET_DIR" ] && [ -f "$PROMPT_FILE" ] || exit 64
     require_codex_exe
     TARGET_REAL=$(realpath_py "$TARGET_DIR")
     assert_outfile_outside_target "$TARGET_REAL" "$OUT_FILE"
-
-    "$CODEX_EXE" --no-daemon -a never exec --sandbox read-only --help >/dev/null 2>&1 || {
-      echo "REVIEW_BLOCKED: 当前 codex CLI 不支持受控只读参数" >&2
-      exit 77
-    }
-    if [ "$MODE" = "run-reviewer" ]; then
-      verify_modern_cli_layout "exec"
-      prepare_gateway_and_codex_home "none"
-    else
-      verify_modern_cli_layout "resume"
-      prepare_gateway_and_codex_home "$SESSION_ID"
-    fi
-
-    EFFECTIVE_REVIEW_PROMPT="$PROMPT_FILE"
-    if [ "$MODE" = "run-reviewer" ]; then
-      REVIEW_TMP_ROOT="${TMPDIR_HOST:-/tmp}"
-      assert_outfile_outside_target "$TARGET_REAL" "$REVIEW_TMP_ROOT"
-      EFFECTIVE_REVIEW_PROMPT=$(mktemp "$REVIEW_TMP_ROOT/bbx-review-prompt.XXXXXX")
-      trap 'rm -f "$EFFECTIVE_REVIEW_PROMPT"' EXIT INT TERM
+    REVIEW_TMP_ROOT="${TMPDIR_HOST:-/tmp}"
+    assert_outfile_outside_target "$TARGET_REAL" "$REVIEW_TMP_ROOT"
+    REVIEW_TMP=$(mktemp -d "$REVIEW_TMP_ROOT/bbx-review.XXXXXX")
+    trap 'rm -rf "$REVIEW_TMP"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [ "$ROLE" = "plan-audit" ]; then
       {
-        cat "$PLUGIN_REVIEWER_PROMPT"
-        printf '\n\n---\n\n'
+        printf '%s\n\n' "请审查以下实施计划中的 P0/P1 阻断性问题，给出具体行号、触发路径与最小修正建议。"
         cat "$PROMPT_FILE"
-      } > "$EFFECTIVE_REVIEW_PROMPT"
+      } > "$REVIEW_TMP/plan.md"
+      PROMPT_FILE="$REVIEW_TMP/plan.md"
     fi
-
+    prepare_gateway_and_codex_home "${SESSION_ID:-none}"
     SNAP_BEFORE=$(dir_tree_snapshot "$TARGET_REAL")
-
-    if [ "$MODE" = "run-reviewer" ]; then
-      set -- --no-daemon -a never exec --ignore-user-config --skip-git-repo-check \
-        --disable apps --disable unbounded_connection_retries --disable browser_use --disable computer_use \
-        --disable plugins --disable remote_plugin --disable system_proxy_fallback \
-        --cd "$TARGET_REAL" --sandbox read-only \
-        -c 'approval_policy="never"' \
-        -c 'web_search="disabled"' \
-        -c 'analytics.enabled=false' \
-        -m "$ASTRA_MODEL" \
-        -c model_context_window=1000000 \
-        -c model_auto_compact_token_limit=900000 \
-        -c 'model_reasoning_effort="xhigh"'
-      if [ "$FORCE_FILE_AUTH" = "1" ]; then
-        set -- "$@" -c 'cli_auth_credentials_store="file"'
-      fi
-      if [ -n "$OUT_FILE" ]; then
-        set -- "$@" -o "$OUT_FILE"
-      fi
-      export CODEX_INITIAL_SESSION_ID=""
-      set -- "$@" -
-    else
-      set -- --no-daemon -a never exec resume --ignore-user-config --skip-git-repo-check \
-        --disable apps --disable unbounded_connection_retries --disable browser_use --disable computer_use \
-        --disable plugins --disable remote_plugin --disable system_proxy_fallback \
-        -c 'sandbox_mode="read-only"' \
-        -c 'approval_policy="never"' \
-        -c 'web_search="disabled"' \
-        -c 'analytics.enabled=false' \
-        -m "$ASTRA_MODEL" \
-        -c model_context_window=1000000 \
-        -c model_auto_compact_token_limit=900000 \
-        -c 'model_reasoning_effort="xhigh"'
-      if [ "$FORCE_FILE_AUTH" = "1" ]; then
-        set -- "$@" -c 'cli_auth_credentials_store="file"'
-      fi
-      if [ -n "$OUT_FILE" ]; then
-        set -- "$@" -o "$OUT_FILE"
-      fi
-      export CODEX_INITIAL_SESSION_ID="$SESSION_ID"
-      set -- "$@" "$SESSION_ID" -
-    fi
-
-    set +e
-    run_codex_supervised "$EFFECTIVE_REVIEW_PROMPT" "$TARGET_REAL" "" "$@"
-    RC=$?
-    set -e
-
+    set -- --codex "$CODEX_EXE" --role "$ROLE" --cwd "$TARGET_REAL" --session "$SESSION_ID" \
+      --prompt "$PROMPT_FILE" --output "$REVIEW_TMP/final" --sid-out "$REVIEW_TMP/session"
+    [ -z "$EFFORT" ] || set -- "$@" --effort "$EFFORT"
+    RC=0
+    python3 -B "$POOL_BRIDGE" "$@" || RC=$?
     SNAP_AFTER=$(dir_tree_snapshot "$TARGET_REAL")
     if [ "$SNAP_BEFORE" != "$SNAP_AFTER" ]; then
       echo "REVIEW_BLOCKED: 只读评审期间检测到目录状态变化，判定隔离失效！" >&2
       exit 78
     fi
+    if [ -f "$REVIEW_TMP/session" ]; then
+      printf '[CODEX_SESSION_ID=%s]\n' "$(cat "$REVIEW_TMP/session")" >&2
+    fi
+    if [ "$RC" -eq 0 ] && [ -f "$REVIEW_TMP/final" ]; then
+      [ -z "$OUT_FILE" ] || cp "$REVIEW_TMP/final" "$OUT_FILE"
+      cat "$REVIEW_TMP/final"
+    fi
     exit "$RC"
-    ;;
-
-  run-plan-audit)
-    REPO_DIR="${2:-}"
-    PLAN_FILE="${3:-}"
-    OUT_FILE="${4:-}"
-    [ -d "$REPO_DIR" ] && [ -f "$PLAN_FILE" ] || {
-      echo "Usage: $0 run-plan-audit <repo_dir> <plan_file> [out_msg_file]" >&2
-      exit 64
-    }
-    require_codex_exe
-    REPO_REAL=$(realpath_py "$REPO_DIR")
-    assert_outfile_outside_target "$REPO_REAL" "$OUT_FILE"
-    verify_modern_cli_layout "exec"
-    prepare_gateway_and_codex_home "none"
-
-    PROMPT_TMP=$(mktemp "${TMPDIR:-/tmp}/plan_audit_prompt.XXXXXX")
-    trap 'rm -f "$PROMPT_TMP"' EXIT INT TERM
-    {
-      printf '%s\n\n' "请以系统工程与安全边界终审视角审查以下实施计划，仅聚焦会导致事故或契约失效的 P0/P1 阻断性问题，给出具体行号、触发路径与最小修正建议（忽略非阻断的 P2 措辞细节）："
-      cat "$PLAN_FILE"
-    } > "$PROMPT_TMP"
-
-    set -- --no-daemon -a never exec --ignore-user-config --skip-git-repo-check \
-      --disable apps --disable unbounded_connection_retries --disable browser_use --disable computer_use \
-      --disable plugins --disable remote_plugin --disable system_proxy_fallback \
-      --cd "$REPO_REAL" --sandbox read-only \
-      -c 'approval_policy="never"' \
-      -c 'web_search="disabled"' \
-      -c 'analytics.enabled=false' \
-      -m "$ASTRA_MODEL" \
-      -c model_context_window=1000000 \
-      -c model_auto_compact_token_limit=900000 \
-      -c 'model_reasoning_effort="max"'
-    if [ "$FORCE_FILE_AUTH" = "1" ]; then
-      set -- "$@" -c 'cli_auth_credentials_store="file"'
-    fi
-    if [ -n "$OUT_FILE" ]; then
-      set -- "$@" -o "$OUT_FILE"
-    fi
-    set -- "$@" -
-    run_codex_supervised "$PROMPT_TMP" "$REPO_REAL" "" "$@"
     ;;
 
   *)
