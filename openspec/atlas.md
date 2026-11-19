@@ -40,9 +40,9 @@ flowchart LR
 
 ## 3. 常驻池操作
 
-- `plugin/runtime/codex-bridge.sh probe` 核验 CLI 和网关，显示常驻池状态。`probe --stats` 读取最近 20 条计量样本，包含线程启动耗时、档位、输出 token、压缩、子代理和审批计数。
+- `plugin/runtime/codex-bridge.sh probe` 核验 CLI 和网关，显示常驻池状态。`probe --stats` 先核验 CLI 和网关，再以 JSON 返回池状态及最近 20 条计量样本。
 - `plugin/runtime/bbx_codex_pool.py status|stop|restart` 管理本机池。首个派工按需启动，默认空闲 30 分钟退出。发布时停止接纳新请求，已有轮次结束后退出。
 - 工作线程使用 `bbx_isolated` 权限配置，评审和计划审计使用 `bbx_readonly`。两个角色都使用隔离的 Codex 目录和文字模型目录。评审可传 `--effort low|medium|high|xhigh|max`。
-- 审批控制文件 `approval_policy.json` 位于宿主配置目录，可用 `deny_roots` 增加拒绝路径，用 `read_only_roots` 增加只读工具的缓存路径。无法判定的审批退出 73，待审信息落到工作树的 `.task-tmp/pending-approval.json`。
-- 队长使用 `bbx_ctl.py pool-decision --workspace <wt> --session-id <id> --request-id <id> --command-sha256 <sha256> <approve|deny>` 将裁决写入宿主账本和工作树。恢复线程时核对并消费工作树中的裁决，同一操作只能使用一次。
+- 审批控制文件 `approval_policy.json` 位于宿主配置目录，可用 `deny_roots` 增加拒绝路径，用 `read_only_roots` 增加只读工具的缓存路径。无法判定的审批在轮次终止后退出 73，待审信息落到工作树的 `.task-tmp/pending-approval.json`。
+- 队长可以在轮次终止后直接写入 `.task-tmp/captain-approval-decision.json`，也可使用 `bbx_ctl.py pool-decision --workspace <wt> --session-id <id> --request-id <id> --command-sha256 <sha256> <approve|deny>`。恢复时将请求 ID 和命令摘要与宿主账本核对，匹配的裁决只消费一次。
 - Sol 第二次上下文压缩中断轮次并退出 79。使用 `resume-worker sol` 恢复时增加一次压缩额度，Astra 无压缩次数上限。

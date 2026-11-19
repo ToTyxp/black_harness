@@ -486,6 +486,8 @@ def handle_pre_tool_use(payload: dict) -> None:
             session_args = [sid]
         else:
             deny_locked("SUBAGENT_GUARD_DENY: Invalid read-only bridge command.")
+        if not is_explicit_abs_or_home(raw_wt) or not is_explicit_abs_or_home(prompt_arg):
+            deny_locked("SUBAGENT_GUARD_DENY: Review target and prompt require explicit absolute or '~/...' paths.")
         target_wt = os.path.realpath(os.path.expanduser(raw_wt))
         if target_wt != expected_wt:
             deny_locked(

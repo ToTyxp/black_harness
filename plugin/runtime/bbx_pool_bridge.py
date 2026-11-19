@@ -113,14 +113,30 @@ def run(args):
     return rc
 
 
+def probe_status():
+    status = control(Path(get_config_dir()), "status")
+    active = status.get("active_turns")
+    pid = status.get("pid")
+    return {
+        "running": status.get("running") is True,
+        "stopping": status.get("stopping") is True,
+        "active_turns": active if type(active) is int and active >= 0 else 0,
+        "pid": pid if type(pid) is int and pid > 0 else None,
+    }
+
+
 def main():
-    if sys.argv[1:] == ["stats"]:
-        print(json.dumps(summarize_probe_stats(), ensure_ascii=False, separators=(",", ":")))
-        return 0
     if sys.argv[1:2] == ["probe-event"]:
-        status = control(Path(get_config_dir()), "status")
-        record("pool_probe", int(sys.argv[2]), 0)
-        print("running" if status.get("running") and not status.get("stopping") else "offline")
+        rc = int(sys.argv[2])
+        record("pool_probe", rc, 0)
+        if rc:
+            return 0
+        pool = probe_status()
+        if sys.argv[3:] == ["--stats"]:
+            result = {**summarize_probe_stats(), "health": {"cli": True, "gateway": True}, "pool": pool}
+            print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+        else:
+            print("running" if pool["running"] and not pool["stopping"] else "offline")
         return 0
     parser = argparse.ArgumentParser()
     parser.add_argument("--codex", required=True)

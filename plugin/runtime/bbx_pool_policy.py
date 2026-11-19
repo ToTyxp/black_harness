@@ -237,15 +237,18 @@ class SessionState:
             return 0
 
     def escalate(self, op):
-        command = op["command"] or json.dumps(op, sort_keys=True)
-        request = {
-            "request_id": uuid4().hex,
-            "command_sha256": hashlib.sha256(command.encode()).hexdigest(),
-        }
-        self.data.pop("grant", None)
-        self.data["pending"] = {**request, "operation": op}
-        self.save()
-        write_json(task_tmp(self.cwd) / PENDING_FILE, {**request, "session_id": self.session_id, "command": command})
+        with lock_file(self.path.with_suffix(".lock")):
+            scratch = task_tmp(self.cwd)
+            (scratch / DECISION_FILE).unlink(missing_ok=True)
+            command = op["command"] or json.dumps(op, sort_keys=True)
+            request = {
+                "request_id": uuid4().hex,
+                "command_sha256": hashlib.sha256(command.encode()).hexdigest(),
+            }
+            self.data.pop("grant", None)
+            self.data["pending"] = {**request, "operation": op}
+            self.save()
+            write_json(scratch / PENDING_FILE, {**request, "session_id": self.session_id, "command": command})
 
     def authorize(self, request_id, command_sha256, decision):
         if decision not in ("approve", "deny"):
@@ -264,12 +267,16 @@ class SessionState:
     def consume_decision(self):
         pending = self.data["pending"]
         path = task_tmp(self.cwd) / DECISION_FILE
-        ticket = read_json(path)
-        if not pending.get("decision") or ticket != {key: pending[key] for key in (
-            "request_id", "command_sha256", "decision",
-        )}:
+        if path.is_symlink() or not path.is_file():
             return
-        self.data["grant"] = {"operation": pending["operation"], "decision": ticket["decision"]}
+        ticket = read_json(path)
+        if not isinstance(ticket, dict):
+            return
+        decision = ticket.get("decision")
+        if (decision not in ("approve", "deny") or pending.get("decision", decision) != decision
+                or any(ticket.get(key) != pending[key] for key in ("request_id", "command_sha256"))):
+            return
+        self.data["grant"] = {"operation": pending["operation"], "decision": decision}
         del self.data["pending"]
         self.save()
         path.unlink(missing_ok=True)

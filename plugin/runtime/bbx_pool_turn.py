@@ -67,6 +67,8 @@ class Turn:
         self.turn_id = None
         self.turn_sent = False
         self.terminal = False
+        self.interrupt_finished = False
+        self.pending_approval = None
         self.state = None
         self.rc = 0
         self.rollout = ""
@@ -101,6 +103,7 @@ class Turn:
             params = {
                 "model": self.model, "cwd": self.cwd, "serviceTier": self.tier,
                 "approvalPolicy": "never" if self.readonly else "on-request",
+                # Codex 0.170.0 accepts one selector. Named profiles retain filesystem deny rules.
                 "permissions": self.profile, "developerInstructions": instructions(self.readonly),
                 "config": {"model_reasoning_effort": self.effort, **({"project_doc_max_bytes": 0} if self.readonly else {})},
             }
@@ -138,12 +141,18 @@ class Turn:
             response = await self.rpc.call("turn/start", params)
             self.turn_id = response["turn"]["id"]
             await self.events()
+            if self.pending_approval is not None:
+                await self.interrupt()
+                if self.terminal:
+                    self.state.escalate(self.pending_approval)
+                else:
+                    self.rc = 75
             return self.result()
         except (OSError, RpcError, TimeoutError, KeyError):
             self.rc = 75 if self.turn_sent else 69
             return self.result(fallback=not self.turn_sent)
         finally:
-            if self.turn_sent and not self.terminal:
+            if self.turn_sent and not self.terminal and not self.interrupt_finished:
                 await self.interrupt()
             if attached:
                 self.rpc.routes.pop(self.sid, None)
@@ -164,7 +173,9 @@ class Turn:
 
     async def interrupt(self):
         try:
-            await self.rpc.call("turn/interrupt", {"threadId": self.sid, "turnId": self.turn_id}, timeout=5)
+            # The turn can complete after the decline and before the interrupt request is processed.
+            with suppress(RpcError, TimeoutError):
+                await self.rpc.call("turn/interrupt", {"threadId": self.sid, "turnId": self.turn_id}, timeout=5)
             async with asyncio.timeout(5):
                 while not self.terminal:
                     message = await self.queue.get()
@@ -172,10 +183,12 @@ class Turn:
                         break
                     if "id" in message:
                         self.rpc.respond(message)
-                    if message.get("method") == "turn/completed":
-                        self.terminal = True
-        except (RpcError, TimeoutError, OSError):
+                    elif message.get("method") == "turn/completed":
+                        turn = message["params"]["turn"]
+                        self.terminal = turn["id"] == self.turn_id
+        except (TimeoutError, OSError):
             await self.rpc.close()
+        self.interrupt_finished = True
 
     def handle(self, message):
         method = message["method"]
@@ -249,7 +262,7 @@ class Turn:
             if grant:
                 tier = "green" if grant == "approve" else "red"
             else:
-                self.state.escalate(op)
+                self.pending_approval = op
                 self.rc = 73
         self.metrics["approval_" + tier] += 1
         self.rpc.respond(message, tier == "green")

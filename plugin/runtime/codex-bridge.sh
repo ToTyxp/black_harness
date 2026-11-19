@@ -303,13 +303,11 @@ verify_modern_cli_layout() {
 MODE="${1:-}"
 case "$MODE" in
   probe)
-    case "${2:-}" in
-      --stats) exec python3 -B "$POOL_BRIDGE" stats ;;
-      "") ;;
-      *) exit 64 ;;
-    esac
+    [ "$#" -le 2 ] || exit 64
+    PROBE_FORMAT="${2:-}"
+    case "$PROBE_FORMAT" in --stats|"") ;; *) exit 64 ;; esac
     require_codex_exe
-    "$CODEX_EXE" --version
+    CODEX_VERSION=$("$CODEX_EXE" --version)
     verify_modern_cli_layout "exec"
     GW_RC=0
     GW_PROBE=$(python3 -B "$GATEWAY_PY" ensure-running --budget-ms "${CODEX_GATEWAY_BUDGET_MS:-8000}" --require-ready-port bridge) || GW_RC=$?
@@ -319,7 +317,11 @@ case "$MODE" in
       exit 75
     fi
     GW_SUM=$(printf '%s' "$GW_PROBE" | python3 -c 'import json,sys; d=json.load(sys.stdin); bp=d.get("bridge_port"); sb=d.get("selected_bridge"); al=",".join(d.get("allow_countries",[])); print(f"bridge_port={bp} selected={sb} allow={al}")')
+    if [ "$PROBE_FORMAT" = "--stats" ]; then
+      exec python3 -B "$POOL_BRIDGE" probe-event 0 --stats
+    fi
     POOL_STATUS=$(python3 -B "$POOL_BRIDGE" probe-event 0)
+    printf '%s\n' "$CODEX_VERSION"
     echo "PROBE_OK: codex=$CODEX_EXE gateway=($GW_SUM) pool=$POOL_STATUS"
     ;;
 
