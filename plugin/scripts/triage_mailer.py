@@ -363,7 +363,8 @@ def send_alert_email_strict_metadata(tickets: list[dict], cfg: dict[str, str]) -
     msg["To"] = to_addr
     msg.set_content("\n".join(lines))
 
-    ctx = ssl.create_default_context()
+    tls_insecure = (cfg.get("SMTP_TLS_INSECURE") or "").strip().lower() in ("1", "true", "yes")
+    ctx = ssl._create_unverified_context() if tls_insecure else ssl.create_default_context()
     client = None
     try:
         if mode == "ssl":
