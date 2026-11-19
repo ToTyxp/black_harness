@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Record structured candidate dual-judge receipts and human pre-promotion receipts.
-Note: Module receipts (fast-gate & dual-judge) are issued exclusively by verify-module.sh after executing K's checks."""
+"""Record structured candidate dual-judge receipts and human pre-promotion receipts."""
 
 import argparse
 import datetime as dt
@@ -8,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
@@ -63,7 +63,9 @@ def main():
     p_hum.add_argument("--note", default="")
 
     args = parser.parse_args()
-    git_dir = os.path.join(os.path.realpath(args.repo), ".git")
+    repo_real = os.path.realpath(args.repo)
+    common_raw = subprocess.check_output(["git", "-C", repo_real, "rev-parse", "--git-common-dir"], text=True).strip()
+    git_dir = os.path.realpath(os.path.join(repo_real, common_raw))
     out_dir = os.path.join(git_dir, "gate-receipts", "candidates")
     os.makedirs(out_dir, exist_ok=True)
     now = dt.datetime.now(dt.timezone.utc).isoformat()

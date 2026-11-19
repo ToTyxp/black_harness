@@ -1,11 +1,12 @@
 #!/usr/bin/env sh
-# 可信单模块验证与出票器：从固定 K 读取策略、白名单与单测命令，自动检测升档与公共地基变更，在隔离沙箱实跑后签票
+# V7.0 可信单模块验证与出票器：从固定 K 读取策略、目录/文件边界与单测命令，核验单父提交链并在隔离沙箱实跑后签票
 # 用法:
 #   verify-module.sh <work_repo> <B0_sha> <K_sha> <module_id> <tasks_rel_path> <module_sha> [<astra_json> <carbon_json>]
 
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SCHEMA_PY=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)/scripts/bbx_schema.py
 WORK_REPO="${1:-}"
 B0_SHA="${2:-}"
 K_SHA="${3:-}"
@@ -24,16 +25,24 @@ is_40_hex() {
   exit 64
 }
 
-# 1. 从 K 解析模块元数据、核验身份与 B0 匹配、并推导真实强制评审等级 (effective_policy)
-META_JSON=$(python3 - "$WORK_REPO" "$B0_SHA" "$K_SHA" "$MODULE_ID" "$TASKS_REL" "$MODULE_SHA" <<'PY'
-import json, os, re, subprocess, sys
+META_JSON=$(python3 -B - "$WORK_REPO" "$B0_SHA" "$K_SHA" "$MODULE_ID" "$TASKS_REL" "$MODULE_SHA" "$SCHEMA_PY" <<'PY'
+import importlib.util, json, os, subprocess, sys
 
-repo, b0_sha, k_sha, mod_id, tasks_rel, mod_sha = sys.argv[1:7]
+repo, b0_sha, k_sha, mod_id, tasks_rel, mod_sha, schema_py = sys.argv[1:8]
+spec = importlib.util.spec_from_file_location("bbx_schema", schema_py)
+bbx_schema = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bbx_schema)
 
-# Verify B0 is ancestor of K
-rc = subprocess.call(["git", "-C", repo, "merge-base", "--is-ancestor", b0_sha, k_sha])
-if rc != 0:
-    sys.stderr.write(f"MODULE_VERIFY_REJECT: B0 ({b0_sha}) 不是 K ({k_sha}) 的祖先提交！\n")
+try:
+    bbx_schema.verify_single_parent_chain(repo, b0_sha, k_sha, allow_empty=False)
+except bbx_schema.SchemaError as exc:
+    sys.stderr.write(f"MODULE_VERIFY_REJECT: B0..K 契约前缀不合法 ({exc.code}: {exc.message})！\n")
+    sys.exit(70)
+
+try:
+    commit_chain = bbx_schema.verify_single_parent_chain(repo, k_sha, mod_sha, allow_empty=False)
+except bbx_schema.SchemaError as exc:
+    sys.stderr.write(f"MODULE_VERIFY_REJECT: K..MODULE_SHA 提交链不合法 ({exc.code}: {exc.message})！\n")
     sys.exit(70)
 
 try:
@@ -42,43 +51,28 @@ except subprocess.CalledProcessError:
     sys.stderr.write(f"MODULE_VERIFY_REJECT: 无法在 K ({k_sha}) 中读取 {tasks_rel}\n")
     sys.exit(71)
 
-def extract_meta(label: str) -> str:
-    m = re.search(rf"^-\s+\*\*{re.escape(label)}\*\*:\s*\x60?([^\x60\n]+?)\x60?\s*(?:<!--.*-->)?$", raw, re.M)
-    return m.group(1).strip() if m else ""
-
-decl_mod = extract_meta("Module ID")
-decl_b0 = extract_meta("Approved Baseline (B0)")
-worker_tier = extract_meta("Worker Tier")
-review_policy = extract_meta("Review Policy")
+pkt = bbx_schema.parse_tasks_packet(raw)
+decl_mod = pkt["module_id"]
+decl_b0 = pkt["baseline_sha"]
+worker_tier = pkt["worker_tier"]
+review_policy = pkt["review_policy"]
+if review_policy == "squad-review":
+    review_policy = "fast-gate"
 
 if decl_mod != mod_id:
-    sys.stderr.write(f"MODULE_VERIFY_REJECT: 任务包 Module ID ('{decl_mod}') 与传入 '{mod_id}' 不匹配！\n")
+    sys.stderr.write(f"MODULE_VERIFY_REJECT: 任务包 Module-ID ('{decl_mod}') 与传入 '{mod_id}' 不匹配！\n")
     sys.exit(72)
 if decl_b0 != b0_sha:
     sys.stderr.write(f"MODULE_VERIFY_REJECT: 任务包登记基线 ('{decl_b0}') 与传入 B0 ('{b0_sha}') 不匹配！\n")
     sys.exit(73)
 if worker_tier not in ("sol", "astra"):
-    sys.stderr.write(f"MODULE_VERIFY_REJECT: 未知或缺失 Worker Tier: '{worker_tier}'\n")
+    sys.stderr.write(f"MODULE_VERIFY_REJECT: 未知或缺失 Worker Tier/Squad: '{worker_tier}'\n")
     sys.exit(74)
 if review_policy not in ("fast-gate", "dual-judge"):
     sys.stderr.write(f"MODULE_VERIFY_REJECT: 未知或缺失 Review Policy: '{review_policy}'\n")
     sys.exit(75)
 
-# Extract Module Verification Gate command block
-FENCE = "\x60\x60\x60"
-m_cmd = re.search(
-    rf"^##+\s*(?:3\.\s*)?模块自检命令.*?{FENCE}(?:bash|sh)?\n(.*?){FENCE}",
-    raw,
-    re.M | re.S,
-)
-if not m_cmd:
-    m_cmd = re.search(rf"Module Verification Gate.*?{FENCE}(?:bash|sh)?\n(.*?){FENCE}", raw, re.M | re.S)
-mod_test_cmd = ""
-if m_cmd:
-    raw_block = m_cmd.group(1).strip()
-    non_comment = [ln.strip() for ln in raw_block.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    if non_comment and not non_comment[0].startswith("<"):
-        mod_test_cmd = raw_block
+mod_test_cmd = pkt["mod_gate_cmd"]
 if not mod_test_cmd:
     sys.stderr.write("MODULE_VERIFY_REJECT: K 的任务包缺少有效的 Module Verification Gate 测试命令！\n")
     sys.exit(76)
@@ -90,12 +84,13 @@ if worker_tier == "astra":
     effective = "dual-judge"
     reasons.append("worker_tier=astra")
 
-esc_file = os.path.join(repo, ".git", "gate-receipts", "escalations", f"{k_sha}__{mod_id}.json")
+common_raw = subprocess.check_output(["git", "-C", repo, "rev-parse", "--git-common-dir"], text=True).strip()
+common_git = os.path.realpath(os.path.join(repo, common_raw))
+esc_file = os.path.join(common_git, "gate-receipts", "escalations", f"{k_sha}__{mod_id}.json")
 if os.path.isfile(esc_file):
     effective = "dual-judge"
     reasons.append("runtime_escalated_to_astra")
 
-# Check shared-prelude registered implementation paths across BOTH B0 and K
 shared_paths = set()
 for ref_sha in (b0_sha, k_sha):
     try:
@@ -123,6 +118,7 @@ print(json.dumps({
     "reasons": reasons,
     "mod_test_cmd": mod_test_cmd,
     "worker_tier": worker_tier,
+    "commit_chain": commit_chain,
 }))
 PY
 )
@@ -130,14 +126,12 @@ PY
 EFFECTIVE_POLICY=$(printf '%s' "$META_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["effective_policy"])')
 MOD_TEST_CMD=$(printf '%s' "$META_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["mod_test_cmd"])')
 
-# 2. 单模块独立白名单校验（若走 fast-gate 则强制开启 --fail-on-smells 硬编码零容忍）
 if [ "$EFFECTIVE_POLICY" = "fast-gate" ]; then
   "$SCRIPT_DIR/audit-diff.sh" --fail-on-smells "$WORK_REPO" "$K_SHA" "$MODULE_SHA" "$TASKS_REL"
 else
   "$SCRIPT_DIR/audit-diff.sh" "$WORK_REPO" "$K_SHA" "$MODULE_SHA" "$TASKS_REL"
 fi
 
-# 3. 导出模块快照并在 Default-Deny-Write Seatbelt 只读沙箱中实跑 K 规定的模块测试
 MOD_RO_DIR=$(mktemp -d "${TMPDIR:-/tmp}/mod-ro-verify.XXXXXX")
 cleanup() {
   if [ -d "$MOD_RO_DIR" ]; then
@@ -150,9 +144,8 @@ trap cleanup EXIT INT TERM
 git -C "$WORK_REPO" archive "$MODULE_SHA" | tar -x -C "$MOD_RO_DIR"
 "$SCRIPT_DIR/run-readonly-check.sh" "$MOD_RO_DIR" "$MOD_TEST_CMD"
 
-# 4. 校验双盲评委结构化 JSON（当 effective_policy == dual-judge 时强制要求两席独立 PASS）並签发防伪模块票
 python3 - "$WORK_REPO" "$B0_SHA" "$K_SHA" "$MODULE_ID" "$TASKS_REL" "$MODULE_SHA" "$META_JSON" "$ASTRA_JSON" "$CARBON_JSON" <<'PY'
-import datetime as dt, hashlib, json, os, sys
+import datetime as dt, hashlib, json, os, subprocess, sys
 
 repo, b0_sha, k_sha, mod_id, tasks_rel, mod_sha, meta_raw, astra_p, carbon_p = sys.argv[1:10]
 meta = json.loads(meta_raw)
@@ -187,7 +180,9 @@ if eff == "dual-judge":
         "carbon_high": json.load(open(carbon_p, encoding="utf-8")).get("summary", ""),
     }
 
-out_dir = os.path.join(os.path.realpath(repo), ".git", "gate-receipts", "reviews")
+common_raw = subprocess.check_output(["git", "-C", repo, "rev-parse", "--git-common-dir"], text=True).strip()
+common_git = os.path.realpath(os.path.join(repo, common_raw))
+out_dir = os.path.join(common_git, "gate-receipts", "reviews")
 os.makedirs(out_dir, exist_ok=True)
 out_path = os.path.join(out_dir, f"{mod_sha}.json")
 payload = {
@@ -197,6 +192,7 @@ payload = {
     "b0_sha": b0_sha,
     "k_sha": k_sha,
     "module_sha": mod_sha,
+    "commit_chain": meta["commit_chain"],
     "effective_policy": eff,
     "policy_reasons": meta["reasons"],
     "verdict": "PASS",

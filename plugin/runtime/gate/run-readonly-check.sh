@@ -1,10 +1,5 @@
 #!/usr/bin/env sh
 # Default-Deny-Write + 禁外联 + 全宿主目录默认禁读 ($HOME 白名单化) + 净室环境变量 内核隔离执行器：
-# 1. 全局默认禁写一切路径，仅开放独立临时目录 $SCRATCH_REAL 与标准设备节点；
-# 2. 禁止一切网络访问 (deny network*)；
-# 3. 默认禁读整个宿主主目录 $REAL_HOME（彻底封堵 ~/.git-credentials、~/.config/gh/hosts.yml、~/.ssh、~/.aws、~/.npmrc 等一切用户私有文件），
-#    仅对被测快照 $CAND_REAL、临时目录 $SCRATCH_REAL 及只读语言工具链目录放行读取；
-# 4. 使用 env -i 剥离宿主导出的密钥环境变量。
 # 用法: run-readonly-check.sh <cand_src_dir> <command_string>
 
 set -eu
@@ -64,7 +59,6 @@ deny_home = " ".join(f'(subpath "{h}")' for h in home_roots)
 allow_meta = " ".join(f'(literal "{h}")' for h in home_roots)
 
 allow_subpaths = [cand_real, scratch_real]
-# Allow ONLY read-only toolchain binary/runtime subdirs (NEVER ~/.cargo root which holds ~/.cargo/credentials.toml!)
 for tc in (
     "~/.local/bin",
     "~/.local/share/uv/python",
@@ -83,7 +77,6 @@ for tc in (
             allow_subpaths.append(resolved)
 allow_read = " ".join('(subpath "{}")'.format(p) for p in allow_subpaths)
 
-# Re-deny sensitive plugin config/log overrides and package-manager credentials even if symlinked
 strict_deny = []
 for p in (
     os.path.expanduser("~/.config/codex-blackbox"),

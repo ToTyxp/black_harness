@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Monotonically tighten review policy under exclusive .policy.lock (serialized with promote-candidate.sh)."""
+"""Monotonically tighten review policy under shared workspace/policy lock."""
 
 import argparse
 import datetime as dt

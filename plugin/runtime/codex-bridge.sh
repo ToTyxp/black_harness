@@ -1,18 +1,17 @@
 #!/usr/bin/env sh
-# 受控 Codex CLI 桥接器 (适配 codex-cli >= 0.170.0 + 本机新/澳双口智能网关)
+# 受控 Codex CLI 桥接器 (V7.0 · 适配 codex-cli >= 0.170.0 + 本机新/澳双口智能网关 + 强类型信封协议)
 # 关键保证:
-# 1. 顶层注入 --no-daemon，并在 exec/resume 注入 --ignore-user-config 与
-#    --disable apps/unbounded_connection_retries/browser_use/computer_use/plugins/remote_plugin/system_proxy_fallback
-#    + web_search="disabled" + analytics.enabled=false，彻底消除后台 daemon 串扰与退出阶段 17s 死挂；
-# 2. 每次执行前在 5s 单调时钟预算内强验本机网关 bridge 口 (SG/AU 出口围栏 + WSS 可达性)，
-#    按源 CODEX_HOME 哈希隔离生成受管 .env（零篡改宿主 ~/.codex/.env，兼容多账户与会话续跑）；
-# 3. 强验工作树外置 common_git 登记并用 mkstemp 防符号链接越界写；
-# 4. 明确区分退出码 75 的 phase=preflight (未启动会话) 与 phase=started (已启动进程组)。
+# 1. 顶层注入 --no-daemon，并在 exec/resume 注入 --ignore-user-config 与反卡死参数组合；
+# 2. 5s 单调时钟预算强验本机网关 bridge 口 (SG/AU 出口围栏 + WSS 可达性)，零篡改宿主 ~/.codex/.env；
+# 3. 强验宿主外置 wt-index 与宿主 common_git/gate-receipts/worktrees 双重登记（防伪造自包含 .git），
+#    Astra 升档直接写回宿主外置账本，单克隆排他尝试锁防并发串单；
+# 4. 支持 bbx.dispatch.v1 JSON 派工单（静态 AGENTS.md 置顶吃满前缀缓存 + 冻结 BASE_SHA:path 校验）
+#    与原生 --output-schema + 工作树外宿主私有临时 -o 原子接收回执。
 #
 # 子命令:
 #   codex-bridge.sh probe
-#   codex-bridge.sh run-worker <sol|astra> <wt_dir> <prompt_file> [out_msg_file]
-#   codex-bridge.sh resume-worker <sol|astra> <session_id> <wt_dir> <prompt_file> [out_msg_file]
+#   codex-bridge.sh run-worker <sol|astra> <wt_dir> <prompt_or_dispatch_file> [out_msg_file]
+#   codex-bridge.sh resume-worker <sol|astra> <session_id> <wt_dir> <prompt_or_dispatch_file> [out_msg_file]
 #   codex-bridge.sh run-reviewer <target_dir> <prompt_file> [out_msg_file]
 #   codex-bridge.sh resume-reviewer <session_id> <target_dir> <prompt_file> [out_msg_file]
 #   codex-bridge.sh run-plan-audit <repo_dir> <plan_file> [out_msg_file]
@@ -20,8 +19,12 @@
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-PLUGIN_AGENTS_RULE="$SCRIPT_DIR/../../../rules/AGENTS.md"
-GATEWAY_PY="$SCRIPT_DIR/../../../scripts/codex_net_gateway.py"
+PLUGIN_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+PLUGIN_AGENTS_RULE="$PLUGIN_ROOT/rules/AGENTS.md"
+GATEWAY_PY="$PLUGIN_ROOT/scripts/codex_net_gateway.py"
+SCHEMA_PY="$PLUGIN_ROOT/scripts/bbx_schema.py"
+RECEIPT_SCHEMA="$PLUGIN_ROOT/schemas/receipt.schema.json"
+WORKTREE_SH="$SCRIPT_DIR/worktree.sh"
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.volta/bin:$HOME/.bun/bin:$HOME/.local/bin:$HOME/Library/pnpm:$PATH"
 
@@ -62,7 +65,7 @@ is_valid_session_uuid() {
   printf '%s' "$1" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
 }
 
-assert_isolated_wt_path() {
+resolve_verified_wt_meta() {
   WT_REAL="$1"
   RUNS_ROOT=$(realpath_py "$HOME/.gemini-codex-runs")
   case "$WT_REAL" in
@@ -80,35 +83,53 @@ assert_isolated_wt_path() {
       ;;
   esac
 
-  python3 -B - "$WT_REAL" <<'PY'
-import hashlib, json, os, subprocess, sys
+  python3 -B - "$WT_REAL" "$SCHEMA_PY" <<'PY'
+import hashlib, importlib.util, json, os, subprocess, sys
 
-wt_real = os.path.realpath(sys.argv[1])
+wt_real, schema_py = sys.argv[1:3]
 if os.path.islink(wt_real) or not os.path.isdir(wt_real):
     sys.stderr.write(f"SECURITY_DENY: 工作树路径 [{wt_real}] 不是合法的真实目录！\n")
     sys.exit(93)
 
-try:
-    top_raw = subprocess.check_output(["git", "-C", wt_real, "rev-parse", "--show-toplevel"], stderr=subprocess.DEVNULL, text=True).strip()
-    common_raw = subprocess.check_output(["git", "-C", wt_real, "rev-parse", "--git-common-dir"], stderr=subprocess.DEVNULL, text=True).strip()
-except subprocess.CalledProcessError:
-    sys.stderr.write(f"SECURITY_DENY: 目录 [{wt_real}] 不是受管 Git 关联工作树！\n")
-    sys.exit(93)
-
-top_real = os.path.realpath(top_raw)
-common_git = os.path.realpath(os.path.join(wt_real, common_raw))
-if top_real != wt_real:
-    sys.stderr.write(f"SECURITY_DENY: 工作树顶层 ({top_real}) 与目标路径 ({wt_real}) 不一致！\n")
-    sys.exit(93)
-# common_git MUST reside outside wt_real so a self-contained fake .git inside wt_real cannot forge registration!
-if common_git == wt_real or common_git.startswith(wt_real + os.sep):
-    sys.stderr.write(f"SECURITY_DENY: 工作树 common_git ({common_git}) 必须位于外部宿主仓库，禁止自包含伪造登记！\n")
-    sys.exit(93)
+spec = importlib.util.spec_from_file_location("bbx_schema", schema_py)
+bbx_schema = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bbx_schema)
 
 wt_key = hashlib.sha1(wt_real.encode("utf-8")).hexdigest()
+idx_file = os.path.join(bbx_schema.get_config_dir(), "wt-index", f"{wt_key}.json")
+
+common_git = ""
+if os.path.isfile(idx_file):
+    try:
+        idx_meta = json.load(open(idx_file, encoding="utf-8"))
+        common_git = os.path.realpath(str(idx_meta.get("common_git") or ""))
+    except Exception:
+        common_git = ""
+
+if not common_git:
+    # Legacy linked-worktree fallback: ONLY accepted if common_git resides strictly OUTSIDE wt_real!
+    try:
+        top_raw = subprocess.check_output(["git", "-C", wt_real, "rev-parse", "--show-toplevel"], stderr=subprocess.DEVNULL, text=True).strip()
+        common_raw = subprocess.check_output(["git", "-C", wt_real, "rev-parse", "--git-common-dir"], stderr=subprocess.DEVNULL, text=True).strip()
+    except subprocess.CalledProcessError:
+        sys.stderr.write(f"SECURITY_DENY: 未找到受管隔离克隆索引且 [{wt_real}] 非合法工作树！\n")
+        sys.exit(93)
+    if os.path.realpath(top_raw) != wt_real:
+        sys.stderr.write(f"SECURITY_DENY: 工作树顶层与目标路径不一致！\n")
+        sys.exit(93)
+    cand_cg = os.path.realpath(os.path.join(wt_real, common_raw))
+    if cand_cg == wt_real or cand_cg.startswith(wt_real + os.sep):
+        sys.stderr.write(f"SECURITY_DENY: 自包含目录 [{wt_real}] 无宿主受管注册，禁止伪造登记！\n")
+        sys.exit(93)
+    common_git = cand_cg
+
+if common_git == wt_real or common_git.startswith(wt_real + os.sep) or not os.path.isdir(common_git):
+    sys.stderr.write(f"SECURITY_DENY: 宿主 common_git ({common_git}) 非法或位于工作树内部！\n")
+    sys.exit(93)
+
 meta_file = os.path.join(common_git, "gate-receipts", "worktrees", f"{wt_key}.json")
 if not os.path.isfile(meta_file):
-    sys.stderr.write(f"SECURITY_DENY: 未找到受管工作树创建登记 ({meta_file})！\n")
+    sys.stderr.write(f"SECURITY_DENY: 未找到宿主受管工作树创建登记 ({meta_file})！\n")
     sys.exit(93)
 try:
     meta = json.load(open(meta_file, encoding="utf-8"))
@@ -118,6 +139,10 @@ except Exception:
 if meta.get("wt_real") != wt_real:
     sys.stderr.write(f"SECURITY_DENY: 工作树登记路径 ({meta.get('wt_real')}) 与 [{wt_real}] 不匹配！\n")
     sys.exit(93)
+meta["common_git"] = common_git
+meta["meta_file"] = meta_file
+meta["idx_file"] = idx_file
+print(json.dumps(meta))
 PY
 }
 
@@ -141,25 +166,38 @@ print(task_tmp)
 PY
 }
 
-create_combined_prompt_safe() {
-  TASK_TMP_DIR="$1"
+build_effective_worker_prompt() {
+  OUT_PROMPT_DIR="$1"
   RULE_FILE="$2"
-  USER_PROMPT_FILE="$3"
-  python3 -B - "$TASK_TMP_DIR" "$RULE_FILE" "$USER_PROMPT_FILE" <<'PY'
-import os, stat, tempfile, sys
+  USER_INPUT_FILE="$3"
+  IS_DISPATCH_JSON="$4"
+  IS_RESUME="$5"
+  python3 -B - "$OUT_PROMPT_DIR" "$RULE_FILE" "$USER_INPUT_FILE" "$IS_DISPATCH_JSON" "$IS_RESUME" <<'PY'
+import json, os, tempfile, sys
 
-task_tmp, rule_p, user_p = sys.argv[1:4]
-st = os.lstat(task_tmp)
-if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-    sys.exit(94)
-fd, out_p = tempfile.mkstemp(prefix="eff_prompt_", suffix=".md", dir=task_tmp)
+out_dir, rule_p, user_p, is_json, is_resume = sys.argv[1:6]
+fd, out_p = tempfile.mkstemp(prefix="eff_prompt_", suffix=".md", dir=out_dir)
 with os.fdopen(fd, "wb") as f:
     os.fchmod(f.fileno(), 0o600)
-    with open(rule_p, "rb") as rf:
-        f.write(rf.read())
-    f.write(b"\n\n---\n\n")
-    with open(user_p, "rb") as uf:
-        f.write(uf.read())
+    # Prefix-Cache-First: keep identical static AGENTS.md at byte 0 on initial runs
+    if is_resume != "1" and os.path.isfile(rule_p):
+        with open(rule_p, "rb") as rf:
+            f.write(rf.read())
+        f.write(b"\n\n---\n\n")
+    if is_json == "1":
+        disp = json.load(open(user_p, encoding="utf-8"))
+        header = (
+            "## BBX V7 Structured Task Envelope (bbx.dispatch.v1)\n"
+            "- Read referenced files directly from repository paths in `context_refs`.\n"
+            "- Record atomic progress commits in this single sprint via `./.task-tmp/bbx-step-git add ...` and `./.task-tmp/bbx-step-git commit ...`.\n"
+            "- Output ONLY a valid JSON object conforming strictly to `bbx.receipt.v1`.\n\n```json\n"
+        )
+        f.write(header.encode("utf-8"))
+        f.write(json.dumps(disp, ensure_ascii=False, indent=2).encode("utf-8"))
+        f.write(b"\n```\n")
+    else:
+        with open(user_p, "rb") as uf:
+            f.write(uf.read())
 print(out_p)
 PY
 }
@@ -233,7 +271,6 @@ if _env_matches_gateway(src_home / ".env"):
     sys.exit(0)
 
 if not has_file_auth and sys.platform == "darwin":
-    # Check if a macOS Keychain item exists for Codex when auth.json is absent
     kc = subprocess.run(
         ["/usr/bin/security", "find-generic-password", "-s", "Codex Auth"],
         stdout=subprocess.DEVNULL,
@@ -259,7 +296,6 @@ overlay.mkdir(mode=0o700, parents=True, exist_ok=True)
 os.chmod(overlay, 0o700)
 (overlay / "source_home.txt").write_text(str(src_home) + "\n", encoding="utf-8")
 
-# Sync symlinks cleanly: sessions & auth.json resolve through src_home path so token refreshes stay live
 for name in ("sessions", "auth.json", "config.toml", "version.json", "skills", "memories"):
     src_item = src_home / name
     dst_item = overlay / name
@@ -277,7 +313,6 @@ for name in ("sessions", "auth.json", "config.toml", "version.json", "skills", "
     elif dst_item.is_symlink():
         dst_item.unlink()
 
-# Copy models_cache.json as an independent writable file to prevent concurrent write contention
 src_mc = src_home / "models_cache.json"
 dst_mc = overlay / "models_cache.json"
 if src_mc.is_file():
@@ -310,37 +345,16 @@ PY
   export CODEX_HOME="$EFFECTIVE_CODEX_HOME"
 }
 
-record_astra_escalation_if_git_wt() {
-  WT_REAL="$1"
-  if git -C "$WT_REAL" rev-parse --git-common-dir >/dev/null 2>&1; then
-    python3 - "$WT_REAL" <<'PY'
-import datetime as dt, hashlib, json, os, subprocess, sys
+record_astra_escalation_external() {
+  WT_META_JSON="$1"
+  python3 -B - "$WT_META_JSON" <<'PY'
+import datetime as dt, fcntl, json, os, sys
 
-wt_real = os.path.realpath(sys.argv[1])
-common_raw = subprocess.check_output(["git", "-C", wt_real, "rev-parse", "--git-common-dir"], text=True).strip()
-common_git = os.path.realpath(os.path.join(wt_real, common_raw))
-
-wt_key = hashlib.sha1(wt_real.encode("utf-8")).hexdigest()
-wt_meta_file = os.path.join(common_git, "gate-receipts", "worktrees", f"{wt_key}.json")
-
-k_sha = ""
-mod_id = ""
-if os.path.isfile(wt_meta_file):
-    try:
-        m = json.load(open(wt_meta_file, encoding="utf-8"))
-        k_sha = m.get("k_sha") or ""
-        mod_id = m.get("module_id") or ""
-    except Exception:
-        pass
-
-if not k_sha:
-    k_sha = subprocess.check_output(["git", "-C", wt_real, "rev-parse", "HEAD"], text=True).strip()
-if not mod_id:
-    base = os.path.basename(wt_real)
-    mod_id = base[3:] if base.startswith("wt-") else base
-
-if k_sha and mod_id:
-    import fcntl
+meta = json.loads(sys.argv[1])
+common_git = meta.get("common_git") or ""
+k_sha = meta.get("k_sha") or ""
+mod_id = meta.get("module_id") or ""
+if common_git and os.path.isdir(common_git) and k_sha and mod_id:
     receipts_root = os.path.join(common_git, "gate-receipts")
     os.makedirs(receipts_root, exist_ok=True)
     lock_fd = os.open(os.path.join(receipts_root, ".policy.lock"), os.O_CREAT | os.O_RDWR, 0o600)
@@ -364,7 +378,6 @@ if k_sha and mod_id:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
 PY
-  fi
 }
 
 dir_tree_snapshot() {
@@ -403,21 +416,22 @@ PY
 run_codex_supervised() {
   PROMPT_INPUT_FILE="$1"
   RUN_CWD="$2"
-  shift 2
-  python3 -B - "$PROMPT_INPUT_FILE" "$RUN_CWD" "$GATEWAY_PY" "$CODEX_EXE" "$@" <<'PY'
+  SID_CAPTURE_FILE="${3:-}"
+  shift 3
+  python3 -B - "$PROMPT_INPUT_FILE" "$RUN_CWD" "$SID_CAPTURE_FILE" "$GATEWAY_PY" "$CODEX_EXE" "$@" <<'PY'
 import glob, os, re, selectors, signal, subprocess, sys, time
 
 prompt_file = sys.argv[1]
 run_cwd = sys.argv[2]
-gateway_py = sys.argv[3]
-cmd = sys.argv[4:]
+sid_out_file = sys.argv[3]
+gateway_py = sys.argv[4]
+cmd = sys.argv[5:]
 
 max_wall = float(os.environ.get("CODEX_MAX_WALL_SEC", "900"))
 idle_limit = float(os.environ.get("CODEX_IDLE_TIMEOUT_SEC", "300"))
 max_net_errs = int(os.environ.get("CODEX_MAX_NET_ERRS", "12"))
 supervisor_cfg_dir = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "")
 
-# Strip internal plugin config/log overrides from untrusted child codex environment
 child_env = {
     k: v
     for k, v in os.environ.items()
@@ -502,7 +516,6 @@ def report_ws_degraded() -> None:
         pass
 
 def check_rollout_heartbeat() -> None:
-    """Detect encrypted reasoning / token_count progress written to sessions rollout JSONL when stdout is silent."""
     global rollout_path, prev_rollout_size, last_progress_ts, consec_net_errs
     if not session_id:
         return
@@ -583,6 +596,13 @@ try:
         abort_reason = f"consecutive_upstream_network_errors ({consec_net_errs})"
 finally:
     sel.close()
+
+if sid_out_file and session_id:
+    try:
+        with open(sid_out_file, "w", encoding="utf-8") as sf:
+            sf.write(session_id + "\n")
+    except OSError:
+        pass
 
 if abort_reason:
     kill_pg()
@@ -680,8 +700,59 @@ case "$MODE" in
     fi
 
     WT_REAL=$(realpath_py "$WT_DIR")
-    assert_isolated_wt_path "$WT_REAL"
+    WT_META_JSON=$(resolve_verified_wt_meta "$WT_REAL")
     require_codex_exe
+
+    # Validate session binding & optional bbx.dispatch.v1 envelope BEFORE preflight/execution
+    IS_DISPATCH_JSON="0"
+    case "$PROMPT_FILE" in
+      *.json) IS_DISPATCH_JSON="1" ;;
+    esac
+
+    python3 -B - "$WT_META_JSON" "$MODE" "$SESSION_ID" "$PROMPT_FILE" "$IS_DISPATCH_JSON" "$SCHEMA_PY" <<'PY'
+import fcntl, hashlib, importlib.util, json, os, sys
+
+meta = json.loads(sys.argv[1])
+mode, cli_sid, prompt_file, is_json, schema_py = sys.argv[2:7]
+spec = importlib.util.spec_from_file_location("bbx_schema", schema_py)
+bbx_schema = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bbx_schema)
+
+bound_sid = meta.get("codex_session_id")
+if mode == "resume-worker" and bound_sid and bound_sid.lower() != cli_sid.lower():
+    sys.stderr.write(
+        f"SESSION_HIJACK_DENY: 传入 session_id ({cli_sid}) 与该工作树绑定的会话 ({bound_sid}) 不匹配！\n"
+    )
+    sys.exit(64)
+
+if is_json == "1":
+    raw_disp = json.load(open(prompt_file, encoding="utf-8"))
+    disp = bbx_schema.validate_dispatch_envelope(
+        raw_disp,
+        repo_dir=meta.get("repo_real") or "",
+        expected_session_id=(bound_sid or cli_sid or None) if mode == "resume-worker" else None,
+    )
+    if mode == "run-worker" and disp["kind"] != "initial":
+        sys.stderr.write("DISPATCH_KIND_MISMATCH: run-worker requires dispatch kind='initial'\n")
+        sys.exit(64)
+    if mode == "resume-worker" and disp["kind"] != "review_delta":
+        sys.stderr.write("DISPATCH_KIND_MISMATCH: resume-worker requires dispatch kind='review_delta'\n")
+        sys.exit(64)
+    if disp["module_id"] != meta.get("module_id") or disp["base_sha"] != meta.get("k_sha"):
+        sys.stderr.write("DISPATCH_META_MISMATCH: dispatch module_id or base_sha does not match registered clone!\n")
+        sys.exit(64)
+    exp_head = meta.get("expected_head_sha") or meta.get("k_sha")
+    if disp["expected_head_sha"] != exp_head:
+        sys.stderr.write(
+            f"DISPATCH_HEAD_MISMATCH: dispatch expected_head_sha ({disp['expected_head_sha']}) != registered ({exp_head})!\n"
+        )
+        sys.exit(64)
+    # Persist frozen dispatch in host gate-receipts
+    disp_dir = os.path.join(meta["common_git"], "gate-receipts", "dispatches")
+    os.makedirs(disp_dir, exist_ok=True)
+    bbx_schema._atomic_write_json(os.path.join(disp_dir, f"{disp['dispatch_id']}.json"), disp)
+PY
+
     if [ "$MODE" = "run-worker" ]; then
       verify_modern_cli_layout "exec"
       prepare_gateway_and_codex_home "none"
@@ -694,19 +765,32 @@ case "$MODE" in
     export TMPDIR="$TASK_TMP_REAL"
     export PYTHONDONTWRITEBYTECODE=1
 
-    EFFECTIVE_PROMPT="$PROMPT_FILE"
-    TEMP_COMBINED_PROMPT=""
-    cleanup_worker_prompt() {
-      if [ -n "$TEMP_COMBINED_PROMPT" ] && [ -f "$TEMP_COMBINED_PROMPT" ]; then
-        rm -f "$TEMP_COMBINED_PROMPT"
-      fi
-    }
-    trap cleanup_worker_prompt EXIT INT TERM
+    # Host-private staging directory OUTSIDE WT_REAL for prompt assembly, session capture, and private -o receipt!
+    HOST_RUN_TMP=$(mktemp -d "${TMPDIR_HOST:-/tmp}/bbx-bridge-priv.XXXXXX")
+    chmod 700 "$HOST_RUN_TMP"
+    LOCK_FILE=$(python3 -B - "$WT_REAL" "$SCHEMA_PY" <<'PY'
+import hashlib, importlib.util, os, sys
+wt_real, schema_py = sys.argv[1:3]
+spec = importlib.util.spec_from_file_location("bbx_schema", schema_py)
+bbx_schema = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bbx_schema)
+ldir = os.path.join(bbx_schema.get_config_dir(), "wt-locks")
+os.makedirs(ldir, mode=0o700, exist_ok=True)
+print(os.path.join(ldir, hashlib.sha1(wt_real.encode()).hexdigest() + ".lock"))
+PY
+    )
 
-    if [ "$MODE" = "run-worker" ] && [ ! -f "$WT_REAL/AGENTS.md" ] && [ -f "$PLUGIN_AGENTS_RULE" ]; then
-      TEMP_COMBINED_PROMPT=$(create_combined_prompt_safe "$TASK_TMP_REAL" "$PLUGIN_AGENTS_RULE" "$PROMPT_FILE")
-      EFFECTIVE_PROMPT="$TEMP_COMBINED_PROMPT"
-    fi
+    # Acquire exclusive non-blocking per-clone attempt lock via python wrapper around execution
+    IS_RESUME_FLAG="0"
+    [ "$MODE" = "resume-worker" ] && IS_RESUME_FLAG="1"
+    EFFECTIVE_PROMPT=$(build_effective_worker_prompt "$HOST_RUN_TMP" "$PLUGIN_AGENTS_RULE" "$PROMPT_FILE" "$IS_DISPATCH_JSON" "$IS_RESUME_FLAG")
+    PRIV_OUT="$HOST_RUN_TMP/raw_last_message.out"
+    SID_CAPTURE="$HOST_RUN_TMP/captured_session.txt"
+
+    cleanup_worker_tmp() {
+      rm -rf "$HOST_RUN_TMP"
+    }
+    trap cleanup_worker_tmp EXIT INT TERM
 
     if [ "$MODE" = "run-worker" ]; then
       set -- --no-daemon -a never exec --ignore-user-config --skip-git-repo-check \
@@ -736,6 +820,7 @@ case "$MODE" in
 
     case "$TIER" in
       sol)
+        echo "[PLUGIN_EVENT:SOL_WORKER_RUN] target=$WT_REAL" >&2
         set -- "$@" -m "$SOL_MODEL" \
           -c 'model_reasoning_effort="xhigh"' \
           -c 'service_tier="ultrafast"' \
@@ -743,7 +828,7 @@ case "$MODE" in
         ;;
       astra)
         echo "[PLUGIN_EVENT:ASTRA_ESCALATION] target=$WT_REAL" >&2
-        record_astra_escalation_if_git_wt "$WT_REAL"
+        record_astra_escalation_external "$WT_META_JSON"
         set -- "$@" -m "$ASTRA_MODEL" \
           -c 'model_reasoning_effort="max"'
         ;;
@@ -753,9 +838,12 @@ case "$MODE" in
         ;;
     esac
 
-    if [ -n "$OUT_FILE" ]; then
-      set -- "$@" -o "$OUT_FILE"
+    if [ "$IS_DISPATCH_JSON" = "1" ]; then
+      set -- "$@" --output-schema "$RECEIPT_SCHEMA" -o "$PRIV_OUT"
+    elif [ -n "$OUT_FILE" ]; then
+      set -- "$@" -o "$PRIV_OUT"
     fi
+
     if [ -n "$SESSION_ID" ]; then
       export CODEX_INITIAL_SESSION_ID="$SESSION_ID"
       set -- "$@" "$SESSION_ID" -
@@ -764,10 +852,92 @@ case "$MODE" in
       set -- "$@" -
     fi
 
+    # Check non-blocking exclusive per-worktree lock
+    python3 -c '
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.stderr.write("CONCURRENT_ATTEMPT_DENY: 同一隔离工作树已有在途派工运行中！\n")
+    sys.exit(74)
+' "$LOCK_FILE"
+
     set +e
-    run_codex_supervised "$EFFECTIVE_PROMPT" "$WT_REAL" "$@"
+    run_codex_supervised "$EFFECTIVE_PROMPT" "$WT_REAL" "$SID_CAPTURE" "$@"
     RC=$?
     set -e
+
+    # Persist captured codex_session_id back to host registry even if interrupted after session start
+    if [ -f "$SID_CAPTURE" ]; then
+      python3 -B - "$WT_META_JSON" "$SID_CAPTURE" "$SCHEMA_PY" <<'PY'
+import importlib.util, json, os, sys
+meta = json.loads(sys.argv[1])
+sid = open(sys.argv[2], encoding="utf-8").read().strip()
+spec = importlib.util.spec_from_file_location("bbx_schema", sys.argv[3])
+bbx_schema = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bbx_schema)
+if sid and bbx_schema.UUID_RE.match(sid):
+    for p in (meta.get("meta_file"), meta.get("idx_file")):
+        if p and os.path.isfile(p):
+            d = json.load(open(p, encoding="utf-8"))
+            if not d.get("codex_session_id"):
+                d["codex_session_id"] = sid
+                bbx_schema._atomic_write_json(p, d)
+PY
+    fi
+
+    if [ "$RC" -eq 0 ] && [ "$IS_DISPATCH_JSON" = "1" ]; then
+      [ -f "$PRIV_OUT" ] || {
+        echo "RECEIPT_MISSING: Worker exited 0 without emitting structured receipt JSON!" >&2
+        exit 70
+      }
+      REPO_REAL=$(printf '%s' "$WT_META_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["repo_real"])')
+      EXP_HEAD=$(printf '%s' "$WT_META_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("expected_head_sha") or json.load(sys.stdin)["k_sha"])')
+      REC_STATE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("state",""))' "$PRIV_OUT")
+      PINNED_OID=""
+      DELTA_JSON="[]"
+      if [ "$REC_STATE" = "completed" ]; then
+        PINNED_OID=$("$WORKTREE_SH" import-steps "$REPO_REAL" "$WT_REAL" "$EXP_HEAD")
+        DELTA_JSON=$(python3 -B - "$REPO_REAL" "$EXP_HEAD" "$PINNED_OID" "$SCHEMA_PY" <<'PY'
+import importlib.util, json, sys
+repo_real, exp_head, pinned_oid, schema_py = sys.argv[1:5]
+spec = importlib.util.spec_from_file_location("bbx_schema", schema_py)
+bbx_schema = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bbx_schema)
+chain = bbx_schema.verify_single_parent_chain(repo_real, exp_head, pinned_oid, allow_empty=False)
+print(json.dumps(chain))
+PY
+        )
+      fi
+      python3 -B "$SCHEMA_PY" validate-receipt \
+        --file "$PRIV_OUT" \
+        --dispatch-file "$PROMPT_FILE" \
+        --pinned-tip-oid "$PINNED_OID" \
+        --commits-json "$DELTA_JSON" >/dev/null
+
+      if [ -n "$PINNED_OID" ]; then
+        python3 -B - "$WT_META_JSON" "$PINNED_OID" "$SCHEMA_PY" <<'PY'
+import importlib.util, json, os, sys
+meta, pinned_oid, schema_py = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3]
+spec = importlib.util.spec_from_file_location("bbx_schema", schema_py)
+bbx_schema = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bbx_schema)
+for p in (meta.get("meta_file"), meta.get("idx_file")):
+    if p and os.path.isfile(p):
+        d = json.load(open(p, encoding="utf-8"))
+        d["expected_head_sha"] = pinned_oid
+        bbx_schema._atomic_write_json(p, d)
+PY
+      fi
+      cp "$PRIV_OUT" "$TASK_TMP_REAL/receipt.json"
+      if [ -n "$OUT_FILE" ]; then
+        cp "$PRIV_OUT" "$OUT_FILE"
+      fi
+    elif [ "$RC" -eq 0 ] && [ -n "$OUT_FILE" ] && [ -f "$PRIV_OUT" ]; then
+      cp "$PRIV_OUT" "$OUT_FILE"
+    fi
+
     print_latest_session_hint
     exit "$RC"
     ;;
@@ -854,7 +1024,7 @@ case "$MODE" in
     fi
 
     set +e
-    run_codex_supervised "$PROMPT_FILE" "$TARGET_REAL" "$@"
+    run_codex_supervised "$PROMPT_FILE" "$TARGET_REAL" "" "$@"
     RC=$?
     set -e
 
@@ -905,7 +1075,7 @@ case "$MODE" in
       set -- "$@" -o "$OUT_FILE"
     fi
     set -- "$@" -
-    run_codex_supervised "$PROMPT_TMP" "$REPO_REAL" "$@"
+    run_codex_supervised "$PROMPT_TMP" "$REPO_REAL" "" "$@"
     ;;
 
   *)

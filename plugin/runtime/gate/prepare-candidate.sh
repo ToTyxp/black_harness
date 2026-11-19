@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# 针对已冻结的唯一候选 C_SHA 执行全量门禁（保留多行脚本块结构，在 Default-Deny-Write + 凭证禁读 Seatbelt 沙箱中执行）
+# 针对已冻结的唯一线性候选 C_SHA 执行全量门禁（在 Default-Deny-Write + 凭证禁读 Seatbelt 沙箱中执行）
 # 用法: prepare-candidate.sh <work_repo> <C_sha>
 
 set -eu
@@ -17,7 +17,8 @@ is_40_hex() {
   exit 64
 }
 
-MANIFEST="$WORK_REPO/.git/gate-receipts/candidates/${C_SHA}.manifest.json"
+COMMON_GIT=$(python3 -c 'import os,subprocess,sys; r=os.path.realpath(sys.argv[1]); cg=subprocess.check_output(["git","-C",r,"rev-parse","--git-common-dir"],text=True).strip(); print(os.path.realpath(os.path.join(r,cg)))' "$WORK_REPO")
+MANIFEST="$COMMON_GIT/gate-receipts/candidates/${C_SHA}.manifest.json"
 [ -f "$MANIFEST" ] || {
   echo "CANDIDATE_TEST_REJECT: 找不到候选 $C_SHA 的组装清单 ($MANIFEST)，请先运行 assemble-candidate.sh" >&2
   exit 70
@@ -34,7 +35,6 @@ trap cleanup EXIT INT TERM
 
 git -C "$WORK_REPO" archive "$C_SHA" | tar -x -C "$CAND_RO_DIR"
 
-# 直接在 Python 中按完整多行命令块逐条调用 run-readonly-check.sh（避免 shell IFS 按换行截断多行脚本！）
 python3 -B - "$MANIFEST" "$SCRIPT_DIR/run-readonly-check.sh" "$CAND_RO_DIR" <<'PY'
 import json, subprocess, sys
 
@@ -54,7 +54,7 @@ for cmd in seen:
         sys.exit(rc)
 PY
 
-python3 - "$MANIFEST" "$WORK_REPO/.git/gate-receipts/candidates/${C_SHA}.test.json" <<'PY'
+python3 - "$MANIFEST" "$COMMON_GIT/gate-receipts/candidates/${C_SHA}.test.json" <<'PY'
 import datetime as dt, json, sys
 m = json.load(open(sys.argv[1], encoding="utf-8"))
 with open(sys.argv[2], "w", encoding="utf-8") as f:

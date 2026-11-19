@@ -90,9 +90,9 @@ if [ ! -d "$SNAP_DIR" ]; then
   git -C "$REPO_ROOT" archive "${TARGET_B0}:plugin" | tar -x -C "$STAGE_DIR"
   chmod +x "$STAGE_DIR"/scripts/*.py \
     "$STAGE_DIR"/switcher/*.py \
-    "$STAGE_DIR"/skills/bbx-codex/scripts/*.sh \
-    "$STAGE_DIR"/skills/bbx-gate/scripts/*.sh \
-    "$STAGE_DIR"/skills/bbx-gate/scripts/*.py 2>/dev/null || true
+    "$STAGE_DIR"/runtime/*.sh \
+    "$STAGE_DIR"/runtime/gate/*.sh \
+    "$STAGE_DIR"/runtime/gate/*.py 2>/dev/null || true
   mv "$STAGE_DIR" "$SNAP_DIR"
 fi
 
