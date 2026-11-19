@@ -632,13 +632,20 @@ cg = os.path.realpath(os.path.join(repo_real, subprocess.check_output(["git", "-
 receipts_root = os.path.join(cg, "gate-receipts")
 os.makedirs(os.path.join(receipts_root, "landed"), exist_ok=True)
 landed_marker = os.path.join(receipts_root, "landed", f"{disp['dispatch_id']}.json")
-if os.path.isfile(landed_marker):
+
+
+def exit_if_landed():
+    if not os.path.isfile(landed_marker):
+        return
     prev = json.load(open(landed_marker, encoding="utf-8"))
-    if prev.get("landed_oid") == pinned_oid:
-        print(f"LANDED_AGILE={pinned_oid}")
+    if pinned_oid in (prev.get("source_oid"), prev.get("landed_oid")):
+        print(f"LANDED_AGILE={prev['landed_oid']}")
         sys.exit(0)
     sys.stderr.write("LAND_AGILE_REJECT: dispatch_id already landed with a different OID!\n")
     sys.exit(71)
+
+
+exit_if_landed()
 
 # Verify incremental single-parent commits from expected_head_sha -> pinned_oid AND full chain from base_sha
 delta_commits = bbx_schema.verify_single_parent_chain(repo_real, disp["expected_head_sha"], pinned_oid, allow_empty=False)
@@ -704,9 +711,11 @@ def run_readonly_gate(tip_oid):
         return
     ro_tmp = tempfile.mkdtemp(prefix="bbx-agile-ro-")
     try:
-        p_arch = subprocess.Popen(["git", "-C", repo_real, "archive", tip_oid], stdout=subprocess.PIPE)
-        subprocess.check_call(["tar", "-x", "-C", ro_tmp], stdin=p_arch.stdout)
-        if p_arch.wait() != 0:
+        with subprocess.Popen(["git", "-C", repo_real, "archive", tip_oid], stdout=subprocess.PIPE) as archive:
+            tar_status = subprocess.call(["tar", "-x", "-C", ro_tmp], stdin=archive.stdout)
+            archive.stdout.close()
+        if archive.returncode or tar_status:
+            sys.stderr.write("LAND_AGILE_REJECT: Could not extract the gate snapshot!\n")
             sys.exit(75)
         if subprocess.call([ro_check_sh, ro_tmp, gate_cmd]) != 0:
             sys.stderr.write("LAND_AGILE_REJECT: Host Seatbelt read-only gate failed!\n")
@@ -734,7 +743,64 @@ def write_landing_review(base_oid, tip_oid, commits):
     )
 
 
-audit_landing_chain(disp["base_sha"], pinned_oid, full_commits)
+def land_conflict(reason):
+    sys.stderr.write(f"LAND_AGILE_CONFLICT: Overlapping files with advanced main: {reason}\n")
+    sys.exit(77)
+
+
+def replay_landing_chain(cur_main, commits, squad_paths):
+    git = ["git", "-C", repo_real]
+    source_parent = disp["base_sha"]
+    ancestry = subprocess.run([*git, "merge-base", "--is-ancestor", source_parent, cur_main])
+    if ancestry.returncode == 1:
+        land_conflict(f"base {source_parent} is not an ancestor of main {cur_main}")
+    ancestry.check_returncode()
+    trunk_paths = {path for _, _, path in bbx_schema._diff_trees_all_entries(repo_real, source_parent, cur_main)}
+    overlap = sorted(trunk_paths & squad_paths)
+    if overlap:
+        land_conflict(", ".join(overlap))
+
+    tip_oid = cur_main
+    replayed = []
+    for commit in commits:
+        merged = subprocess.run(
+            [*git, "merge-tree", "--write-tree", f"--merge-base={source_parent}", "--name-only",
+             "--no-messages", "-z", tip_oid, commit],
+            stdout=subprocess.PIPE,
+        )
+        tree_oid, _, conflicts = merged.stdout.partition(b"\0")
+        if merged.returncode == 1:
+            paths = sorted(os.fsdecode(path) for path in conflicts.split(b"\0") if path)
+            land_conflict(", ".join(paths) or f"merge-tree conflict replaying {commit}")
+        merged.check_returncode()
+
+        headers, _, message = subprocess.check_output([*git, "cat-file", "commit", commit]).partition(b"\n\n")
+        fields = dict(line.split(b" ", 1) for line in headers.split(b"\n") if not line.startswith(b" "))
+        author_name, author_ident = fields[b"author"].rsplit(b" <", 1)
+        author_email, author_date = author_ident.rsplit(b"> ", 1)
+        committer_date = fields[b"committer"].rsplit(b"> ", 1)[1]
+        encoding = os.fsdecode(fields.get(b"encoding", b"UTF-8"))
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": os.fsdecode(author_name),
+            "GIT_AUTHOR_EMAIL": os.fsdecode(author_email),
+            "GIT_AUTHOR_DATE": os.fsdecode(author_date),
+            "GIT_COMMITTER_NAME": os.environ.get("BBX_WORKER_GIT_NAME", bbx_schema.DEFAULT_WORKER_NAME),
+            "GIT_COMMITTER_EMAIL": os.environ.get("BBX_WORKER_GIT_EMAIL", bbx_schema.DEFAULT_WORKER_EMAIL),
+            "GIT_COMMITTER_DATE": os.fsdecode(committer_date),
+        }
+        tip_oid = subprocess.check_output(
+            [*git, "-c", f"i18n.commitEncoding={encoding}", "commit-tree", "--no-gpg-sign",
+             tree_oid.decode("ascii"), "-p", tip_oid],
+            input=message,
+            env=env,
+        ).decode("ascii").strip()
+        replayed.append(tip_oid)
+        source_parent = commit
+    return tip_oid, replayed
+
+
+audit_res = audit_landing_chain(disp["base_sha"], pinned_oid, full_commits)
 run_readonly_gate(pinned_oid)
 write_landing_review(disp["base_sha"], pinned_oid, full_commits)
 
@@ -744,6 +810,7 @@ wt_meta = json.load(open(os.path.join(receipts_root, "worktrees", f"{key}.json")
 expected_epoch = int(wt_meta.get("mode_epoch", 1))
 
 with bbx_schema.acquire_shared_locks(repo_real):
+    exit_if_landed()
     st_data = bbx_schema._load_state_unlocked()
     cur_st = bbx_schema.normalize_workspace_entry((st_data.get("workspaces") or {}).get(repo_real), repo_real)
     if cur_st["paused"] or cur_st["governance_mode"] != "agile":
@@ -758,11 +825,12 @@ with bbx_schema.acquire_shared_locks(repo_real):
         sys.exit(76)
 
     cur_main = subprocess.check_output(["git", "-C", repo_real, "rev-parse", "--verify", "refs/heads/main"], text=True).strip()
+    landed_oid = pinned_oid
     if cur_main != disp["base_sha"]:
-        sys.stderr.write(
-            f"LAND_AGILE_REJECT: Trunk main advanced ({disp['base_sha'][:10]} -> {cur_main[:10]}); re-test against new trunk required!\n"
-        )
-        sys.exit(77)
+        landed_oid, replayed = replay_landing_chain(cur_main, full_commits, set(audit_res["touched_paths"]))
+        audit_landing_chain(cur_main, landed_oid, replayed)
+        run_readonly_gate(landed_oid)
+        write_landing_review(cur_main, landed_oid, replayed)
 
     sym_head = ""
     try:
@@ -772,24 +840,27 @@ with bbx_schema.acquire_shared_locks(repo_real):
 
     if sym_head != "refs/heads/main":
         # Safe ref-only CAS: NEVER touches whatever other branch the user has checked out!
-        subprocess.check_call(["git", "-C", repo_real, "update-ref", "refs/heads/main", pinned_oid, disp["base_sha"]])
+        subprocess.check_call(["git", "-C", repo_real, "update-ref", "refs/heads/main", landed_oid, cur_main])
     else:
         head_now = subprocess.check_output(["git", "-C", repo_real, "rev-parse", "HEAD"], text=True).strip()
-        dirty = subprocess.check_output(["git", "-C", repo_real, "status", "--porcelain", "--untracked-files=no"], text=True).strip()
-        if head_now != disp["base_sha"] or dirty:
-            subprocess.check_call(["git", "-C", repo_real, "update-ref", f"refs/bbx/ready/{pinned_oid}", pinned_oid])
+        dirty = subprocess.check_output(
+            ["git", "-C", repo_real, "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"],
+            text=True,
+        ).strip()
+        if head_now != cur_main or dirty:
+            subprocess.check_call(["git", "-C", repo_real, "update-ref", f"refs/bbx/ready/{landed_oid}", landed_oid])
             sys.stderr.write(
-                f"LAND_AGILE_STAGED: Checked-out main has uncommitted changes; staged verified candidate at refs/bbx/ready/{pinned_oid}\n"
+                f"LAND_AGILE_STAGED: Checked-out main has uncommitted changes; staged verified candidate at refs/bbx/ready/{landed_oid}\n"
             )
             sys.exit(78)
-        subprocess.check_call(["git", "-C", repo_real, "merge", "--ff-only", "--quiet", pinned_oid])
+        subprocess.check_call(["git", "-C", repo_real, "merge", "--ff-only", "--quiet", landed_oid])
 
-    bbx_schema._atomic_write_json(
-        landed_marker,
-        {"dispatch_id": disp["dispatch_id"], "landed_oid": pinned_oid, "base_sha": disp["base_sha"]},
-    )
+    marker = {"dispatch_id": disp["dispatch_id"], "landed_oid": landed_oid, "base_sha": disp["base_sha"]}
+    if cur_main != disp["base_sha"]:
+        marker.update(source_oid=pinned_oid, rebased_onto=cur_main)
+    bbx_schema._atomic_write_json(landed_marker, marker)
 
-print(f"LANDED_AGILE={pinned_oid}")
+print(f"LANDED_AGILE={landed_oid}")
 PY
     if [ "$DO_CLEANUP" -eq 1 ]; then
       "$0" cleanup "$REPO_REAL" "$WT_REAL"
