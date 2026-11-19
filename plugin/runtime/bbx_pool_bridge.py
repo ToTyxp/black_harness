@@ -125,7 +125,36 @@ def probe_status():
     }
 
 
+def render_receipt(argv):
+    parser = argparse.ArgumentParser(prog="bbx_pool_bridge.py render-receipt")
+    parser.add_argument("--wt-meta", required=True, help="verified worktree metadata JSON")
+    parser.add_argument("--dispatch", required=True, help="path to the verified dispatch")
+    parser.add_argument("--raw-receipt", required=True, type=Path)
+    parser.add_argument("--receipt-out", required=True, type=Path)
+    parser.add_argument("--out-file", required=True)
+    parser.add_argument("--sid-file", required=True, type=Path)
+    args = parser.parse_args(argv)
+
+    raw = args.raw_receipt.read_bytes()
+    receipt = json.loads(raw)
+    write_private(args.receipt_out, raw)
+    if args.out_file:
+        write_private(Path(args.out_file), raw)
+    verification = receipt["verification"]
+    summary = receipt.get("diff_summary") or "\n".join(commit["summary"] for commit in receipt["commits"])[:800]
+    evidence = receipt.get("evidence") or verification["command"] + f" (exit {verification['exit_code']})"
+    print(json.dumps({
+        "status": receipt["state"], "diff_summary": summary, "evidence": evidence[:600],
+        "assumptions": receipt.get("assumptions") or [item[:300] for item in receipt["risks"]],
+        "head_sha": receipt["head_sha"],
+        "session_id": args.sid_file.read_text().strip() if args.sid_file.is_file() else "",
+    }, ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
 def main():
+    if sys.argv[1:2] == ["render-receipt"]:
+        return render_receipt(sys.argv[2:])
     if sys.argv[1:2] == ["probe-event"]:
         rc = int(sys.argv[2])
         record("pool_probe", rc, 0)

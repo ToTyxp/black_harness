@@ -523,29 +523,9 @@ for p in (meta.get("meta_file"), meta.get("idx_file")):
 PY
       fi
       TASK_TMP_REAL=$(ensure_safe_task_tmp "$WT_REAL")
-      python3 -B - "$SCRIPT_DIR" "$PRIV_OUT" "$TASK_TMP_REAL/receipt.json" "$OUT_FILE" "$SID_CAPTURE" <<'PY_RECEIPT'
-import json, sys
-from pathlib import Path
-
-sys.path.insert(0, sys.argv[1])
-from bbx_pool_home import write_private
-
-raw_path, receipt_path, output, sid_path = sys.argv[2:6]
-raw = Path(raw_path).read_bytes()
-receipt = json.loads(raw)
-write_private(Path(receipt_path), raw)
-if output:
-    write_private(Path(output), raw)
-verification = receipt["verification"]
-summary = receipt.get("diff_summary") or "\n".join(commit["summary"] for commit in receipt["commits"])[:800]
-evidence = receipt.get("evidence") or verification["command"] + f" (exit {verification['exit_code']})"
-print(json.dumps({
-    "status": receipt["state"], "diff_summary": summary, "evidence": evidence[:600],
-    "assumptions": receipt.get("assumptions") or [item[:300] for item in receipt["risks"]],
-    "head_sha": receipt["head_sha"],
-    "session_id": Path(sid_path).read_text().strip() if Path(sid_path).is_file() else "",
-}, ensure_ascii=False, separators=(",", ":")))
-PY_RECEIPT
+      python3 -B "$POOL_BRIDGE" render-receipt \
+        --wt-meta "$WT_META_JSON" --dispatch "$PROMPT_FILE" --raw-receipt "$PRIV_OUT" \
+        --receipt-out "$TASK_TMP_REAL/receipt.json" --out-file "$OUT_FILE" --sid-file "$SID_CAPTURE"
     elif [ "$RC" -eq 0 ] && [ -f "$PRIV_OUT" ]; then
       [ -z "$OUT_FILE" ] || cp "$PRIV_OUT" "$OUT_FILE"
       cat "$PRIV_OUT"
