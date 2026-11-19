@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ import uuid
 
 RUNTIME = Path(__file__).resolve().parents[1] / "plugin" / "runtime"
 WORKTREE = RUNTIME / "worktree.sh"
+SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
 CONFLICT = "LAND_AGILE_CONFLICT: Overlapping files with advanced main: "
 
 
@@ -55,6 +57,7 @@ class RuntimeTestCase(unittest.TestCase):
 class TestParallelLand(RuntimeTestCase):
     def setUp(self):
         super().setUp()
+        self.worktree_script = self.prepare_worktree_script()
         self.repo = self.root / "host"
         self.repo.mkdir()
         self.ledger = self.repo / ".git" / "gate-receipts"
@@ -68,11 +71,39 @@ class TestParallelLand(RuntimeTestCase):
         self.git("commit", "--quiet", "-m", "Approved base")
         self.base = self.git("rev-parse", "HEAD").strip()
 
+    def prepare_worktree_script(self):
+        if SANDBOX_EXEC.is_file() and self.run_command(
+            SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true"
+        ).returncode == 0:
+            return WORKTREE
+
+        # Exercise the real Git and gate logic in synthetic repos when Seatbelt cannot nest.
+        fixture_plugin = self.root / "plugin"
+        runtime = fixture_plugin / "runtime"
+        (runtime / "gate").mkdir(parents=True)
+        (fixture_plugin / "scripts").symlink_to(RUNTIME.parent / "scripts", target_is_directory=True)
+        (runtime / "bbx-step-git.sh").symlink_to(RUNTIME / "bbx-step-git.sh")
+        sandbox_stub = fixture_plugin / "sandbox-exec"
+        sandbox_stub.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+        sandbox_stub.chmod(0o700)
+
+        gate = RUNTIME / "gate" / "run-readonly-check.sh"
+        for source, token, replacement in (
+            (WORKTREE, f'"{SANDBOX_EXEC}"', repr(str(sandbox_stub))),
+            (gate, str(SANDBOX_EXEC), shlex.quote(str(sandbox_stub))),
+        ):
+            code = source.read_text(encoding="utf-8")
+            self.assertIn(token, code)
+            target = runtime / source.relative_to(RUNTIME)
+            target.write_text(code.replace(token, replacement), encoding="utf-8")
+            target.chmod(0o700)
+        return runtime / WORKTREE.name
+
     def git(self, *args, **kwargs):
         return self.assert_success(self.run_command("git", "-C", self.repo, *args, **kwargs))
 
     def worktree(self, action, *args):
-        return self.run_command("sh", WORKTREE, action, self.repo, *args)
+        return self.run_command("sh", self.worktree_script, action, self.repo, *args)
 
     def create(self, module, *opts):
         return Path(self.assert_success(self.worktree("create", "parallel", module, self.base, *opts)).strip())
@@ -145,8 +176,9 @@ class TestParallelLand(RuntimeTestCase):
         return first_oid, second, second_oid
 
     def test_goal_persists_in_both_registrations_and_across_recast(self):
-        goal = "目\r\n标" + "进" * 300
+        goal = "统一极简看板与多编队并行"
         wt = self.create("goal", "--tasks", "tasks.md", "--goal", goal)
+        long_wt = self.create("long", "--goal", "目\r\n标" + "进" * 300)
         default_wt = self.create("default")
 
         def goals(clone):
@@ -154,11 +186,11 @@ class TestParallelLand(RuntimeTestCase):
             paths = (self.ledger / "worktrees" / name, self.config / "wt-index" / name)
             return [json.loads(path.read_text(encoding="utf-8"))["goal"] for path in paths]
 
-        expected = ["目标" + "进" * 238] * 2
-        self.assertEqual(goals(wt), expected)
+        self.assertEqual(goals(wt), [goal, goal])
+        self.assertEqual(goals(long_wt), ["目标" + "进" * 238] * 2)
         self.assertEqual(goals(default_wt), ["", ""])
         self.assert_success(self.worktree("recast", wt, self.base, "tasks.md"))
-        self.assertEqual(goals(wt), expected)
+        self.assertEqual(goals(wt), [goal, goal])
 
     def test_disjoint_steps_replay_linearly_with_gate_and_both_retry_oids(self):
         self.git("switch", "--quiet", "-c", "observer")
@@ -166,18 +198,19 @@ class TestParallelLand(RuntimeTestCase):
         self.git("add", "baseline.txt")
         index = (self.repo / ".git" / "index").read_bytes()
 
-        first_oid, second, source_first = self.parallel_steps("first.txt", "second.txt")
-        source_oid = self.commit_step(second, "second", "third.txt", "Third\n")
-        files = self.landing_files("second", [source_first, source_oid], ["second.txt", "third.txt"])
+        first_path, second_path, third_path = "src/mod_a.py", "src/mod_b.py", "src/mod_b_extra.py"
+        first_oid, second, source_first = self.parallel_steps(first_path, second_path)
+        source_oid = self.commit_step(second, "second", third_path, "Third\n")
+        files = self.landing_files("second", [source_first, source_oid], [second_path, third_path])
         marker_path = files[2]
         gate_path = self.ledger / "dispatches" / marker_path.name
-        self.write_json(gate_path, {"gate_cmd": "test ! -e first.txt"})
+        self.write_json(gate_path, {"gate_cmd": f"test ! -e {first_path}"})
         rejected = self.land(second, files)
         self.assertEqual(rejected.returncode, 75, rejected.stderr)
         self.assertEqual(self.git("rev-parse", "main").strip(), first_oid)
         self.assertFalse(marker_path.exists())
 
-        self.write_json(gate_path, {"gate_cmd": "test -f second.txt && test -f third.txt"})
+        self.write_json(gate_path, {"gate_cmd": f"test -f {second_path} && test -f {third_path}"})
         landed = self.assert_success(self.land(second, files))
         tip = self.git("rev-parse", "main").strip()
         self.assertEqual(landed, f"LANDED_AGILE={tip}\n")
@@ -195,11 +228,9 @@ class TestParallelLand(RuntimeTestCase):
             self.assertEqual(author_and_message(replayed), author_and_message(source))
             self.assertEqual(self.git("show", "-s", "--format=%cn <%ce>", replayed), "BBX Sol <sol@bbx.local>\n")
 
-        self.assertEqual(self.git("show", "main:first.txt"), "First\n")
-        self.assertEqual(self.git("show", "main:second.txt"), "Second\n")
-        self.assertEqual(self.git("show", "main:third.txt"), "Third\n")
-        self.assertFalse((self.repo / "first.txt").exists())
-        self.assertFalse((self.repo / "second.txt").exists())
+        for path, content in zip((first_path, second_path, third_path), ("First\n", "Second\n", "Third\n")):
+            self.assertEqual(self.git("show", f"main:{path}"), content)
+            self.assertFalse((self.repo / path).exists())
         self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.base)
         self.assertEqual((self.repo / "baseline.txt").read_text(), "Observer edit\n")
         self.assertEqual((self.repo / ".git" / "index").read_bytes(), index)
@@ -226,9 +257,10 @@ class TestParallelLand(RuntimeTestCase):
         self.assertFalse(files[2].exists())
 
     def test_overlapping_paths_conflict(self):
-        main, second, source = self.parallel_steps("shared.txt", "shared.txt")
-        files = self.landing_files("second", [source], ["shared.txt"])
-        self.assert_conflict(second, files, main, "shared.txt")
+        path = "src/shared.py"
+        main, second, source = self.parallel_steps(path, path)
+        files = self.landing_files("second", [source], [path])
+        self.assert_conflict(second, files, main, path)
 
     def test_merge_tree_file_directory_conflict(self):
         main, second, source = self.parallel_steps("data", "data/file.txt")
