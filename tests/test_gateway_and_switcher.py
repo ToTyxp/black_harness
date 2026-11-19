@@ -209,7 +209,7 @@ class TestGatewayAndSwitcherOffline(unittest.TestCase):
             self.assertFalse(sw.pending_tx_path(fake_home).exists())
 
     def test_codex_bridge_places_no_daemon_before_exec_and_resume(self) -> None:
-        bridge_txt = (REPO_ROOT / "plugin/skills/bbx-codex/scripts/codex-bridge.sh").read_text(encoding="utf-8")
+        bridge_txt = (REPO_ROOT / "plugin/runtime/codex-bridge.sh").read_text(encoding="utf-8")
         exec_sets = re.findall(r"set -- [^\n]+exec[^\n]*", bridge_txt)
         self.assertGreaterEqual(len(exec_sets), 5)
         for line in exec_sets:

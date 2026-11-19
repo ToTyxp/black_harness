@@ -70,25 +70,26 @@ elif [ "$ARG_MODE" = "--target-sha" ] && [ -n "$ARG_VAL" ]; then
   git -C "$REPO_ROOT" archive "${TARGET_SHA_TESTED}:plugin" | tar -x -C "$PLUGIN_ROOT"
   chmod +x "$PLUGIN_ROOT"/scripts/*.py \
     "$PLUGIN_ROOT"/switcher/*.py \
-    "$PLUGIN_ROOT"/skills/bbx-codex/scripts/*.sh \
-    "$PLUGIN_ROOT"/skills/bbx-gate/scripts/*.sh \
-    "$PLUGIN_ROOT"/skills/bbx-gate/scripts/*.py 2>/dev/null || true
+    "$PLUGIN_ROOT"/runtime/*.sh \
+    "$PLUGIN_ROOT"/runtime/gate/*.sh \
+    "$PLUGIN_ROOT"/runtime/gate/*.py 2>/dev/null || true
   chmod -R a-w "$PLUGIN_ROOT"
-elif [ -e "$DEFAULT_GLOBAL_LINK/plugin.json" ]; then
+elif [ "$ARG_MODE" = "--installed-global" ] && [ -e "$DEFAULT_GLOBAL_LINK/plugin.json" ]; then
   PLUGIN_ROOT="$DEFAULT_GLOBAL_LINK"
 else
+  # V7 P1-5 Fix: Default to current repository plugin/ source so selftest NEVER accidentally tests stale 1.2.0 symlink!
   PLUGIN_ROOT="$REPO_ROOT/plugin"
 fi
 
-BRIDGE_SH="$PLUGIN_ROOT/skills/bbx-codex/scripts/codex-bridge.sh"
-WORKTREE_SH="$PLUGIN_ROOT/skills/bbx-codex/scripts/worktree.sh"
-RO_CHECK_SH="$PLUGIN_ROOT/skills/bbx-gate/scripts/run-readonly-check.sh"
-VERIFY_MOD_SH="$PLUGIN_ROOT/skills/bbx-gate/scripts/verify-module.sh"
-ASSEMBLE_SH="$PLUGIN_ROOT/skills/bbx-gate/scripts/assemble-candidate.sh"
-PREPARE_SH="$PLUGIN_ROOT/skills/bbx-gate/scripts/prepare-candidate.sh"
-PROMOTE_SH="$PLUGIN_ROOT/skills/bbx-gate/scripts/promote-candidate.sh"
-RECORD_PY="$PLUGIN_ROOT/skills/bbx-gate/scripts/record-receipt.py"
-POLICY_PY="$PLUGIN_ROOT/skills/bbx-gate/scripts/set-review-policy.py"
+BRIDGE_SH="$PLUGIN_ROOT/runtime/codex-bridge.sh"
+WORKTREE_SH="$PLUGIN_ROOT/runtime/worktree.sh"
+RO_CHECK_SH="$PLUGIN_ROOT/runtime/gate/run-readonly-check.sh"
+VERIFY_MOD_SH="$PLUGIN_ROOT/runtime/gate/verify-module.sh"
+ASSEMBLE_SH="$PLUGIN_ROOT/runtime/gate/assemble-candidate.sh"
+PREPARE_SH="$PLUGIN_ROOT/runtime/gate/prepare-candidate.sh"
+PROMOTE_SH="$PLUGIN_ROOT/runtime/gate/promote-candidate.sh"
+RECORD_PY="$PLUGIN_ROOT/runtime/gate/record-receipt.py"
+POLICY_PY="$PLUGIN_ROOT/runtime/gate/set-review-policy.py"
 HOOK_PY="$PLUGIN_ROOT/scripts/plugin_hook.py"
 TRIAGE_PY="$PLUGIN_ROOT/scripts/triage_mailer.py"
 RESOLVE_PY="$PLUGIN_ROOT/scripts/resolve_ticket.py"
@@ -650,7 +651,7 @@ for bad_cmd in (
     f"{bridge_sh} resume-worker sol --dangerously-bypass-approvals-and-sandbox {bound_wt} {valid_prompt}",
     f"{bridge_sh} run-worker sol {bound_wt} /tmp/outside_prompt.md",
     f"{bridge_sh} run-worker sol {bound_wt} ./relative_prompt.md",
-    f'"~/.gemini/config/plugins/codex-blackbox/skills/bbx-codex/scripts/codex-bridge.sh" run-worker sol {bound_wt} {valid_prompt}',
+    f'"~/.gemini/config/plugins/codex-blackbox/runtime/codex-bridge.sh" run-worker sol {bound_wt} {valid_prompt}',
 ):
     res = call_hook("run_command", {"CommandLine": bad_cmd})
     assert res.get("decision") == "deny", f"Expected deny for cmd '{bad_cmd}', got {res}"
@@ -664,7 +665,7 @@ assert call_hook("list_dir", {})["decision"] == "deny"
 
 # 4. In-worktree read_file, read-only PLUGIN_ROOT SKILL.md, subagent send_message reply, literal '~/...' path, and canonical UUID resume MUST be allowed
 assert call_hook("read_file", {"Path": os.path.join(bound_wt, "pkg/mod_a.py")})["decision"] == "allow"
-assert call_hook("read_file", {"Path": os.path.join(os.path.dirname(os.path.dirname(hook_py)), "skills/bbx-codex/SKILL.md")})["decision"] == "allow"
+assert call_hook("read_file", {"Path": os.path.join(os.path.dirname(os.path.dirname(hook_py)), "skills/bbx-panel/SKILL.md")})["decision"] == "allow"
 assert call_hook("send_message", {"Recipient": "parent-conv", "Message": "done"})["decision"] == "allow"
 assert call_hook("run_command", {"CommandLine": f"{bridge_sh} run-worker sol {bound_wt} {valid_prompt}"})["decision"] == "allow"
 home_dir = os.path.expanduser("~")
@@ -1090,7 +1091,7 @@ for hp in (inline_html, pane_html):
     assert "</script><img" not in raw_h, f"XSS unescaped </script> found in {hp}!"
     assert "RAW_SECRET_PASS_8848" not in raw_h, f"Secret leaked into UI HTML {hp}!"
     assert "mock_api_key" not in raw_h, f"API key leaked into UI HTML {hp}!"
-    assert "/bbx-panel" in raw_h and "/bbx-gate" in raw_h
+    assert "/bbx-panel" in raw_h and "/bbx-doctor" in raw_h and "/bbx-codex" not in raw_h
 
 # 3. Resume workspace -> telemetry resumes!
 st_res = json.loads(subprocess.check_output(["python3", "-B", bbx_py, "resume", "--workspace", ws_test], text=True))
@@ -1167,6 +1168,217 @@ assert.equal(rScan.ok, true);
 assert.equal(typeof rScan.scan_result.new_events, 'number');
 NODE
 pass "BBX Control 原生 UI Extension 侧车开关、/bbx-panel 软开关、子代理写锁不可绕过性及零密钥/零路径泄露验证通过"
+
+echo "=== [Cluster 6B/9] V7.0 精简3命令核验、Seatbelt .git只读下步进多提交+续跑、防错父提交/防篡改导入与多模块线性C_SHA终验 ==="
+python3 -B - "$PLUGIN_ROOT" "$WORKTREE_SH" "$BRIDGE_SH" "$ASSEMBLE_SH" "$PROMOTE_SH" "$SANDBOX_BASE" <<'PY'
+import json, os, pathlib, shutil, subprocess, sys, uuid
+
+plugin_root, wt_sh, bridge_sh, assemble_sh, promote_sh, sbox = sys.argv[1:7]
+pr = pathlib.Path(plugin_root)
+
+# 1. Verify exact 3 human slash skills & native bbx-squad-lead subagent discovery + /bbx-plan-max runtime path!
+skills = sorted(p.name for p in (pr / "skills").iterdir() if p.is_dir())
+assert skills == ["bbx-doctor", "bbx-panel", "bbx-plan-max"], f"Expected exact 3 human skills, got {skills}"
+squad_md = (pr / "agents" / "bbx-squad-lead.md").read_text(encoding="utf-8")
+assert "name: bbx-squad-lead" in squad_md and "subagent: true" in squad_md
+plan_max_md = (pr / "skills" / "bbx-plan-max" / "SKILL.md").read_text(encoding="utf-8")
+assert "runtime/codex-bridge.sh run-plan-audit" in plan_max_md and "skills/bbx-codex" not in plan_max_md
+
+# 2. Build a Seatbelt-realistic mock Codex CLI that locks <wt>/.git read-only (matching real codex 0.170.0!),
+#    verifies --output-schema is passed, commits via ./.task-tmp/bbx-step-git, and emits bbx.receipt.v1 JSON!
+mock_home = pathlib.Path(sbox) / "v7_codex_home"
+mock_home.mkdir(mode=0o700, exist_ok=True)
+(mock_home / "auth.json").write_text('{"token":"v7_tok"}\n', encoding="utf-8")
+
+v7_codex = pathlib.Path(sbox) / "v7_seatbelt_codex.py"
+v7_codex.write_text(
+    "#!/usr/bin/env python3\n"
+    "import json, os, pathlib, subprocess, sys\n"
+    "args = sys.argv[1:]\n"
+    "if '--version' in args or '--help' in args:\n"
+    "    print('codex-cli 0.170.0-v7mock')\n"
+    "    sys.exit(0)\n"
+    "assert args[0] == '--no-daemon', f'Expected --no-daemon first, got {args}'\n"
+    "prompt = sys.stdin.read()\n"
+    "if '--sandbox' in args and args[args.index('--sandbox') + 1] == 'read-only':\n"
+    "    # Plan audit call test!\n"
+    "    out_f = args[args.index('-o') + 1]\n"
+    "    pathlib.Path(out_f).write_text('AUDIT_OK: 0 P0 / 0 P1\\n', encoding='utf-8')\n"
+    "    sys.exit(0)\n"
+    "assert '--output-schema' in args and '-o' in args, f'Missing --output-schema or -o: {args}'\n"
+    "out_file = args[args.index('-o') + 1]\n"
+    "cwd = pathlib.Path.cwd()\n"
+    "is_resume = 'resume' in args\n"
+    "sid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' if not is_resume else args[-2]\n"
+    "print(f'session id: {sid}', file=sys.stderr, flush=True)\n"
+    "# Enforce real Codex workspace-write Seatbelt constraint: <wt>/.git MUST NOT be written!\n"
+    "subprocess.call(['chmod', '-R', 'a-w', str(cwd / '.git')])\n"
+    "try:\n"
+    "    disp_raw = prompt.split('```json\\n', 1)[1].split('\\n```', 1)[0]\n"
+    "    disp = json.loads(disp_raw)\n"
+    "    step_git = str(cwd / '.task-tmp' / 'bbx-step-git')\n"
+    "    mode_behavior = os.environ.get('V7_MOCK_BEHAVIOR', 'normal')\n"
+    "    if mode_behavior == 'initial_two_steps':\n"
+    "        (cwd / 'app').mkdir(exist_ok=True)\n"
+    "        (cwd / 'app' / 'util.py').write_text('def double(x):\\n    return x * 2\\n', encoding='utf-8')\n"
+    "        subprocess.check_call([step_git, 'add', 'app/util.py'])\n"
+    "        subprocess.check_call([step_git, 'commit', '-m', 'refactor(core): extract util\\n\\nIntent: split helper\\nApproach: pure util\\nVerify: py_compile\\n\\nBBX-Mode: agile\\nBBX-Module: core\\nBBX-Role: refactor-split'])\n"
+    "        c1 = subprocess.check_output([step_git, 'rev-parse', 'HEAD'], text=True).strip()\n"
+    "        (cwd / 'app' / 'main.py').write_text('from app.util import double\\ndef run(x):\\n    return double(x) + 1\\n', encoding='utf-8')\n"
+    "        subprocess.check_call([step_git, 'add', 'app/main.py'])\n"
+    "        subprocess.check_call([step_git, 'commit', '-m', 'feat(core): add run entrypoint\\n\\nIntent: expose run\\nApproach: compose double\\nVerify: smoke\\n\\nBBX-Mode: agile\\nBBX-Module: core\\nBBX-Role: worker'])\n"
+    "        c2 = subprocess.check_output([step_git, 'rev-parse', 'HEAD'], text=True).strip()\n"
+    "        rec = {\n"
+    "            'schema': 'bbx.receipt.v1', 'dispatch_id': disp['dispatch_id'], 'module_id': disp['module_id'],\n"
+    "            'base_sha': disp['base_sha'], 'head_sha': c2, 'state': 'completed', 'reason_code': 'NONE',\n"
+    "            'commits': [{'sha': c1, 'role': 'refactor-split', 'summary': 's1'}, {'sha': c2, 'role': 'worker', 'summary': 's2'}],\n"
+    "            'regression_tests': [],\n"
+    "            'verification': {'executed': True, 'command': 'python3 -c pass', 'exit_code': 0, 'checks': [{'id': 'c1', 'measured': '7', 'passed': True}]},\n"
+    "            'risks': []\n"
+    "        }\n"
+    "        pathlib.Path(out_file).write_text(json.dumps(rec), encoding='utf-8')\n"
+    "    elif mode_behavior == 'resume_review_fix':\n"
+    "        (cwd / 'tests').mkdir(exist_ok=True)\n"
+    "        (cwd / 'tests' / 'test_reg.py').write_text('import unittest\\nfrom app.main import run\\nclass T(unittest.TestCase):\\n    def test_r(self):\\n        self.assertEqual(run(3), 7)\\n', encoding='utf-8')\n"
+    "        subprocess.check_call([step_git, 'add', 'tests/test_reg.py'])\n"
+    "        subprocess.check_call([step_git, 'commit', '-m', 'fix(core): add caught regression\\n\\nIntent: lock edge\\nApproach: unittest\\nVerify: unittest\\nReview-Delta: fixed edge per Carbon\\n\\nBBX-Mode: agile\\nBBX-Module: core\\nBBX-Role: review-fix'])\n"
+    "        c3 = subprocess.check_output([step_git, 'rev-parse', 'HEAD'], text=True).strip()\n"
+    "        rec = {\n"
+    "            'schema': 'bbx.receipt.v1', 'dispatch_id': disp['dispatch_id'], 'module_id': disp['module_id'],\n"
+    "            'base_sha': disp['base_sha'], 'head_sha': c3, 'state': 'completed', 'reason_code': 'NONE',\n"
+    "            'commits': [{'sha': c3, 'role': 'review-fix', 'summary': 's3'}],\n"
+    "            'regression_tests': [{'test_file': 'tests/test_reg.py', 'caught_failure': 'edge check'}],\n"
+    "            'verification': {'executed': True, 'command': 'unittest', 'exit_code': 0, 'checks': [{'id': 'c1', 'measured': '7', 'passed': True}]},\n"
+    "            'risks': []\n"
+    "        }\n"
+    "        pathlib.Path(out_file).write_text(json.dumps(rec), encoding='utf-8')\n"
+    "    elif mode_behavior == 'rogue_fork_from_base':\n"
+    "        # Adversarially reset step-repo back to base_sha instead of continuing from expected_head_sha!\n"
+    "        subprocess.check_call([step_git, 'reset', '--hard', disp['base_sha']])\n"
+    "        (cwd / 'app' / 'rogue.py').write_text('X=1\\n', encoding='utf-8')\n"
+    "        subprocess.check_call([step_git, 'add', 'app/rogue.py'])\n"
+    "        subprocess.check_call([step_git, 'commit', '-m', 'fix(core): rogue fork\\n\\nIntent: i\\nApproach: a\\nVerify: v\\nReview-Delta: d\\n\\nBBX-Mode: agile\\nBBX-Module: core\\nBBX-Role: review-fix'])\n"
+    "        crogue = subprocess.check_output([step_git, 'rev-parse', 'HEAD'], text=True).strip()\n"
+    "        rec = {\n"
+    "            'schema': 'bbx.receipt.v1', 'dispatch_id': disp['dispatch_id'], 'module_id': disp['module_id'],\n"
+    "            'base_sha': disp['base_sha'], 'head_sha': crogue, 'state': 'completed', 'reason_code': 'NONE',\n"
+    "            'commits': [{'sha': crogue, 'role': 'review-fix', 'summary': 'rogue'}],\n"
+    "            'regression_tests': [],\n"
+    "            'verification': {'executed': True, 'command': 'true', 'exit_code': 0, 'checks': [{'id': 'c1', 'measured': '7', 'passed': True}]},\n"
+    "            'risks': []\n"
+    "        }\n"
+    "        pathlib.Path(out_file).write_text(json.dumps(rec), encoding='utf-8')\n"
+    "finally:\n"
+    "    subprocess.call(['chmod', '-R', 'u+w', str(cwd / '.git')])\n",
+    encoding="utf-8",
+)
+v7_codex.chmod(0o755)
+
+# 2a. Verify /bbx-plan-max runtime entrypoint works cleanly (and rejects out_file inside target_dir)!
+plan_target = pathlib.Path(sbox) / "plan_target"
+plan_target.mkdir(exist_ok=True)
+plan_dummy = pathlib.Path(sbox) / "dummy_plan.md"
+plan_out = pathlib.Path(sbox) / "dummy_audit_out.md"
+plan_dummy.write_text("# Thin Plan\n", encoding="utf-8")
+env_base = {**os.environ, "CODEX_HOME": str(mock_home), "CODEX_BIN": str(v7_codex)}
+rc_inside = subprocess.call([bridge_sh, "run-plan-audit", str(plan_target), str(plan_dummy), str(plan_target / "bad_out.md")], env=env_base, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+assert rc_inside == 64, f"Expected exit 64 when out_file is inside target_dir, got {rc_inside}"
+subprocess.check_call([bridge_sh, "run-plan-audit", str(plan_target), str(plan_dummy), str(plan_out)], env=env_base, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+assert "AUDIT_OK" in plan_out.read_text(encoding="utf-8")
+
+# 2b. Full agile repo with user checked out on `feature-wip` (verifying land-agile updates refs/heads/main WITHOUT touching feature-wip!)
+ag_repo = pathlib.Path(sbox) / "v7_agile_app"
+ag_repo.mkdir()
+subprocess.check_call(["git", "init", "--quiet", "-b", "main", str(ag_repo)])
+subprocess.check_call(["git", "-C", str(ag_repo), "config", "user.name", "Owner"])
+subprocess.check_call(["git", "-C", str(ag_repo), "config", "user.email", "owner@example.com"])
+(ag_repo / "GOAL.md").write_text("Build core\n", encoding="utf-8")
+subprocess.check_call(["git", "-C", str(ag_repo), "add", "."])
+subprocess.check_call(["git", "-C", str(ag_repo), "commit", "--quiet", "-m", "init"])
+b0_ag = subprocess.check_output(["git", "-C", str(ag_repo), "rev-parse", "HEAD"], text=True).strip()
+subprocess.check_call(["git", "-C", str(ag_repo), "checkout", "--quiet", "-b", "feature-wip"])
+
+wt_ag = subprocess.check_output([wt_sh, "create", str(ag_repo), "r-v7", "core", b0_ag], text=True).strip()
+try:
+    d1_id = str(uuid.uuid4())
+    d1_path = pathlib.Path(wt_ag) / ".task-tmp" / "dispatch-1.json"
+    d1_obj = {
+        "schema": "bbx.dispatch.v1", "dispatch_id": d1_id, "task_id": "t1", "codex_session_id": None,
+        "mode": "agile", "kind": "initial", "module_id": "core", "base_sha": b0_ag, "expected_head_sha": b0_ag,
+        "scope": {"allowed": ["app/**", "tests/**"], "protected": ["GOAL.md"]},
+        "context_refs": ["GOAL.md"], "objective": "Build core",
+        "acceptance_checks": [{"id": "c1", "criterion": "run(3)==7", "expected": "7"}], "findings": []
+    }
+    d1_path.write_text(json.dumps(d1_obj), encoding="utf-8")
+
+    subprocess.check_call(
+        [bridge_sh, "run-worker", "sol", wt_ag, str(d1_path)],
+        env={**env_base, "V7_MOCK_BEHAVIOR": "initial_two_steps"},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    rec1 = json.loads((pathlib.Path(wt_ag) / ".task-tmp" / "receipt.json").read_text(encoding="utf-8"))
+    after_r1_head = rec1["head_sha"]
+
+    # Cross-module hijacked UUID MUST fail with exit 64!
+    d_bad_sid = pathlib.Path(wt_ag) / ".task-tmp" / "dispatch-badsid.json"
+    d_bad_obj = {
+        **d1_obj, "dispatch_id": str(uuid.uuid4()), "kind": "review_delta",
+        "codex_session_id": "99999999-9999-4999-8999-999999999999", "expected_head_sha": after_r1_head,
+        "findings": [{"id": "f1", "file": "app/main.py", "expected": "reg test", "actual": "missing"}],
+    }
+    d_bad_sid.write_text(json.dumps(d_bad_obj), encoding="utf-8")
+    rc_hijack = subprocess.call(
+        [bridge_sh, "resume-worker", "sol", "99999999-9999-4999-8999-999999999999", wt_ag, str(d_bad_sid)],
+        env={**env_base, "V7_MOCK_BEHAVIOR": "resume_review_fix"},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    assert rc_hijack == 64, f"Expected 64 for hijacked session UUID, got {rc_hijack}"
+
+    # Rogue fork from base_sha instead of expected_head_sha MUST fail import!
+    d_rogue = pathlib.Path(wt_ag) / ".task-tmp" / "dispatch-rogue.json"
+    d_rogue_obj = {
+        **d1_obj, "dispatch_id": str(uuid.uuid4()), "kind": "review_delta",
+        "codex_session_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "expected_head_sha": after_r1_head,
+        "findings": [{"id": "f1", "file": "app/main.py", "expected": "x", "actual": "y"}],
+    }
+    d_rogue.write_text(json.dumps(d_rogue_obj), encoding="utf-8")
+    rc_rogue = subprocess.call(
+        [bridge_sh, "resume-worker", "sol", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", wt_ag, str(d_rogue)],
+        env={**env_base, "V7_MOCK_BEHAVIOR": "rogue_fork_from_base"},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    assert rc_rogue != 0, "Rogue fork resetting step-repo back to base_sha MUST be rejected!"
+
+    # Restore step-repo ref to valid after_r1_head and run valid resume_review_fix -> land-agile!
+    subprocess.check_call([str(pathlib.Path(wt_ag) / ".task-tmp" / "bbx-step-git"), "reset", "--hard", after_r1_head])
+    d2_id = str(uuid.uuid4())
+    d2_path = pathlib.Path(wt_ag) / ".task-tmp" / "dispatch-2.json"
+    d2_obj = {
+        **d1_obj, "dispatch_id": d2_id, "kind": "review_delta",
+        "codex_session_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "expected_head_sha": after_r1_head,
+        "findings": [{"id": "f1", "file": "app/main.py", "expected": "edge lock", "actual": "none"}],
+    }
+    d2_path.write_text(json.dumps(d2_obj), encoding="utf-8")
+    subprocess.check_call(
+        [bridge_sh, "resume-worker", "sol", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", wt_ag, str(d2_path)],
+        env={**env_base, "V7_MOCK_BEHAVIOR": "resume_review_fix"},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    land_res = subprocess.check_output(
+        [wt_sh, "land-agile", str(ag_repo), wt_ag, str(d2_path), str(pathlib.Path(wt_ag) / ".task-tmp" / "receipt.json"), "--cleanup"],
+        text=True,
+    ).strip()
+    assert land_res.startswith("LANDED_AGILE=")
+    landed_sha = land_res.split("=", 1)[1]
+    # Checked-out `feature-wip` stayed at b0_ag, while `refs/heads/main` advanced by 3 linear commits!
+    assert subprocess.check_output(["git", "-C", str(ag_repo), "rev-parse", "HEAD"], text=True).strip() == b0_ag
+    main_revs = subprocess.check_output(["git", "-C", str(ag_repo), "rev-list", f"{b0_ag}..refs/heads/main"], text=True).splitlines()
+    assert len(main_revs) == 3, f"Expected 3 linear commits on main, got {len(main_revs)}"
+finally:
+    subprocess.run([wt_sh, "cleanup", str(ag_repo), wt_ag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    shutil.rmtree(pathlib.Path(wt_ag).parent.parent, ignore_errors=True)
+PY
+pass "V7.0 精简 3 命令、Seatbelt .git 只读多步提交、同会话增量续跑、防错父分叉与非当前检出分支安全快进验证通过"
 
 echo "=== [Cluster 7/8] 本机新/澳双口智能网关、防环境投毒、WSS 半残避让、漂移断连、双账户隔离 & 桌面切换器重签实测 ==="
 python3 -B - "$GATEWAY_PY" "$SWITCHER_PY" "$BRIDGE_SH" "$SANDBOX_BASE" "$GW_MOCK_STATE" "$GW_TLS_DIR/ca.pem" <<'PY'
