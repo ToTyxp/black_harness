@@ -168,6 +168,55 @@ class TestV71Envelopes(unittest.TestCase):
         )
         self.assertEqual(normalized, receipt)
 
+    def test_receipt_accepts_extra_passing_checks(self):
+        receipt = legacy_receipt()
+        receipt["verification"]["checks"] = [
+            {"id": "chk_mul", "measured": "product matched", "passed": True},
+            {"id": "chk_add", "measured": "sum matched", "passed": True},
+        ]
+        dispatch = {
+            **legacy_dispatch(),
+            "acceptance_checks": [{"id": "chk_mul", "criterion": "Check multiplication", "expected": "Product matches"}],
+        }
+        for expected_dispatch in (None, legacy_dispatch(), dispatch):
+            with self.subTest(expected_dispatch=expected_dispatch):
+                normalized = bbx_schema.validate_receipt_envelope(receipt, expected_dispatch=expected_dispatch)
+                self.assertEqual(normalized["verification"], receipt["verification"])
+
+    def test_receipt_rejects_missing_duplicate_invalid_or_failed_checks(self):
+        receipt = legacy_receipt()
+        dispatch = {
+            **legacy_dispatch(),
+            "acceptance_checks": [{"id": "chk_mul", "criterion": "Check multiplication", "expected": "Product matches"}],
+        }
+        passing = {"measured": "result matched", "passed": True}
+        required = {**passing, "id": "chk_mul"}
+        extra = {**passing, "id": "chk_add"}
+        invalid_ids = {
+            "required check omitted": [extra],
+            "id omitted": [required, passing],
+            "empty id": [required, {**passing, "id": ""}],
+            "blank id": [required, {**passing, "id": " "}],
+            "non-string id": [required, {**passing, "id": []}],
+            "duplicate extra id": [required, extra, extra],
+            "non-object check": [required, None],
+        }
+        for case, checks in invalid_ids.items():
+            with self.subTest(case=case):
+                receipt["verification"]["checks"] = checks
+                with self.assertRaises(bbx_schema.SchemaError) as error:
+                    bbx_schema.validate_receipt_envelope(receipt, expected_dispatch=dispatch)
+                self.assertEqual((error.exception.code, error.exception.exit_code), ("ACCEPTANCE_ID_MISMATCH", 72))
+
+        for failed_id in (required["id"], extra["id"]):
+            with self.subTest(failed_id=failed_id):
+                receipt["verification"]["checks"] = [
+                    {**item, "passed": item["id"] != failed_id} for item in (required, extra)
+                ]
+                with self.assertRaises(bbx_schema.SchemaError) as error:
+                    bbx_schema.validate_receipt_envelope(receipt, expected_dispatch=dispatch)
+                self.assertEqual((error.exception.code, error.exception.exit_code), ("ACCEPTANCE_CHECK_FAILED", 72))
+
     def test_receipt_rejects_invalid_compact_fields(self):
         for key, value in (
             ("diff_summary", "x" * 801),

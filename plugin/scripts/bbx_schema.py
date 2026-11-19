@@ -1052,11 +1052,15 @@ def validate_dispatch_envelope(
 
 def _validate_receipt_checks(checks: list, acceptance_checks: list) -> None:
     req_ids = [str(c["id"]) for c in acceptance_checks]
-    got_ids = [str(c.get("id")) for c in checks if isinstance(c, dict)]
-    if sorted(got_ids) != sorted(req_ids) or len(got_ids) != len(set(got_ids)):
+    got_ids = [c.get("id") if isinstance(c, dict) else None for c in checks]
+    if (
+        any(not isinstance(cid, str) or not cid.strip() for cid in got_ids)
+        or len(got_ids) != len(set(got_ids))
+        or not set(req_ids).issubset(got_ids)
+    ):
         raise SchemaError(
             "ACCEPTANCE_ID_MISMATCH",
-            f"Receipt check IDs {got_ids} do not match required unique IDs {req_ids}",
+            f"Receipt check IDs {got_ids} must be non-empty unique strings and include {req_ids}",
             72,
         )
     if not all(bool(c.get("passed")) for c in checks):
@@ -1143,10 +1147,9 @@ def validate_receipt_envelope(
                     f"Receipt {k}={payload[k]!r} != expected {expected_dispatch[k]!r}",
                     71,
                 )
-        if payload["state"] == "completed":
-            _validate_receipt_checks(ver["checks"], expected_dispatch.get("acceptance_checks") or [])
 
     if payload["state"] == "completed":
+        _validate_receipt_checks(ver["checks"], (expected_dispatch or {}).get("acceptance_checks") or [])
         if not HEX40_RE.match(str(payload["head_sha"])):
             raise SchemaError("BAD_HEAD_SHA", f"Completed receipt requires 40-char head_sha, got {payload['head_sha']!r}", 71)
         if pinned_tip_oid and payload["head_sha"] != pinned_tip_oid:
