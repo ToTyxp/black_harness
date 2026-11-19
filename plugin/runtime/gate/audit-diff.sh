@@ -75,7 +75,7 @@ if not res["ok"]:
         sys.stderr.write(f"❌ 审计阻断: {v}\n")
     sys.exit(1)
 
-print("✅ 全部中间与末端提交均满足 Protected>Allowed 围栏，且无残留 TODO(codex) / @coupling-debt")
+print("✅ 全部中间与末端提交均满足 Protected>Allowed 围栏，且无残留任务标记")
 if res["smell_warnings"]:
     print("⚠️ 发现疑似硬编码或兼容垫片信号（需双盲评审复核）：")
     for w in res["smell_warnings"]:

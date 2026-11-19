@@ -254,7 +254,7 @@ for mod in entries:
 c_sha = cur_parent
 final_tree = subprocess.check_output(["git", "-C", repo, "rev-parse", f"{c_sha}^{{tree}}"], text=True).strip()
 
-# Full candidate snapshot check relative to B0 for any residual TODO(codex) or @coupling-debt
+# Scan the candidate snapshot for unresolved task markers.
 changed = subprocess.check_output(
     ["git", "-C", repo, "-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", b0_sha, c_sha],
     text=True,
@@ -267,10 +267,10 @@ for rel in changed:
         continue
     txt = subprocess.check_output(["git", "-C", repo, "show", f"{c_sha}:{rel}"], text=True, errors="replace")
     for idx, ln in enumerate(txt.splitlines(), 1):
-        if "TODO(codex)" in ln or "@coupling-debt" in ln:
+        if bbx_schema.RESIDUAL_TODO_RE.search(ln) or bbx_schema.RESIDUAL_DEBT_RE.search(ln):
             hits.append(f"{rel}:{idx}:{ln}")
 if hits:
-    sys.stderr.write("CANDIDATE_REJECT: 候选树相对基线 B0 存在未实现空桩 TODO(codex) 或未决 @coupling-debt:\n  " + "\n  ".join(hits) + "\n")
+    sys.stderr.write("CANDIDATE_REJECT: 候选树相对基线 B0 存在未解决的任务标记:\n  " + "\n  ".join(hits) + "\n")
     sys.exit(80)
 
 subprocess.check_call(["git", "-C", repo, "push", "--quiet", release_bare, f"{c_sha}:refs/candidates/{c_sha}"])

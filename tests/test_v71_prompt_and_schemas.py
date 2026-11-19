@@ -202,6 +202,8 @@ class TestV71Envelopes(unittest.TestCase):
 class TestV71Audit(unittest.TestCase):
     def test_auditor_can_scan_its_source_and_still_reports_residual_markers(self):
         schema_path = "plugin/scripts/bbx_schema.py"
+        gate_paths = [f"plugin/runtime/gate/{script}" for script in ("assemble-candidate.sh", "audit-diff.sh")]
+        scope = [schema_path, *gate_paths]
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             target = repo / schema_path
@@ -214,23 +216,27 @@ class TestV71Audit(unittest.TestCase):
                 ).strip()
 
             def commit():
-                git("add", schema_path)
+                git("add", *scope)
                 git("commit", "--quiet", "-m", "Audit fixture")
                 return git("rev-parse", "HEAD")
 
             git("init", "--quiet")
             source = (PLUGIN_ROOT.parent / schema_path).read_text(encoding="utf-8")
             target.write_text(source, encoding="utf-8")
+            for path in gate_paths:
+                gate = repo / path
+                gate.parent.mkdir(parents=True, exist_ok=True)
+                gate.write_text((PLUGIN_ROOT.parent / path).read_text(encoding="utf-8"), encoding="utf-8")
             base = commit()
             target.write_text(f"{source}\n# Candidate change\n", encoding="utf-8")
             tip = commit()
-            clean = bbx_schema.audit_commit_chain(tmp, base, tip, [schema_path], [], fail_on_smells=True)
+            clean = bbx_schema.audit_commit_chain(tmp, base, tip, scope, [], fail_on_smells=True)
             self.assertFalse(clean["violations"], clean["violations"])
 
             todo = "TODO" + "(codex)"
             debt = "@coupling" + "-debt"
             target.write_text(f"{source}\n# Candidate change\n# {todo}\n# {debt}\n", encoding="utf-8")
-            report = bbx_schema.audit_commit_chain(tmp, tip, commit(), [schema_path], [], fail_on_smells=True)
+            report = bbx_schema.audit_commit_chain(tmp, tip, commit(), scope, [], fail_on_smells=True)
             self.assertEqual([item.split(":", 1)[0] for item in report["violations"]], ["RESIDUAL_TODO", "RESIDUAL_DEBT"])
 
 
