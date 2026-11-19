@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BBX Internal Worker Receipt Envelope (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "dispatch_id",
+    "module_id",
+    "base_sha",
+    "head_sha",
+    "state",
+    "reason_code",
+    "commits",
+    "regression_tests",
+    "verification",
+    "risks"
+  ],
+  "properties": {
+    "schema": {
+      "type": "string",
+      "enum": ["bbx.receipt.v1"]
+    },
+    "dispatch_id": {
+      "type": "string"
+    },
+    "module_id": {
+      "type": "string"
+    },
+    "base_sha": {
+      "type": "string"
+    },
+    "head_sha": {
+      "type": "string"
+    },
+    "state": {
+      "type": "string",
+      "enum": ["completed", "input-required", "rejected", "failed"]
+    },
+    "reason_code": {
+      "type": "string",
+      "enum": [
+        "NONE",
+        "BLOCKED_ON_DEPENDENCY",
+        "SCOPE_CONFLICT",
+        "VERIFICATION_FAILED",
+        "INTERNAL_ERROR"
+      ]
+    },
+    "commits": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sha", "role", "summary"],
+        "properties": {
+          "sha": { "type": "string" },
+          "role": {
+            "type": "string",
+            "enum": ["refactor-split", "worker", "review-fix"]
+          },
+          "summary": { "type": "string" }
+        }
+      }
+    },
+    "regression_tests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["test_file", "caught_failure"],
+        "properties": {
+          "test_file": { "type": "string" },
+          "caught_failure": { "type": "string" }
+        }
+      }
+    },
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["executed", "command", "exit_code", "checks"],
+      "properties": {
+        "executed": { "type": "boolean" },
+        "command": { "type": "string" },
+        "exit_code": { "type": "integer" },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "measured", "passed"],
+            "properties": {
+              "id": { "type": "string" },
+              "measured": { "type": "string" },
+              "passed": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "risks": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}
