@@ -14,7 +14,10 @@ import tomllib
 import unittest
 from unittest.mock import patch
 
-from test_v71_prompt_and_schemas import BASE_SHA, legacy_dispatch, legacy_receipt
+if __package__:
+    from .test_v71_prompt_and_schemas import BASE_SHA, legacy_dispatch, legacy_receipt
+else:
+    from test_v71_prompt_and_schemas import BASE_SHA, legacy_dispatch, legacy_receipt
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugin"
@@ -23,6 +26,7 @@ sys.path.insert(0, str(RUNTIME))
 
 from bbx_pool_home import prepare_home
 from bbx_pool_policy import ApprovalPolicy, operation
+from bbx_pool_turn import Turn
 from telemetry_store import to_outbound_allowlist_record
 
 POOL_LAUNCHER = """
@@ -173,6 +177,47 @@ for line in sys.stdin:
             ctx["final"] = "denied"
             finish(ctx)
 '''
+
+
+class TestTurnMetrics(unittest.TestCase):
+    def setUp(self):
+        self.clock = self.enterContext(patch("bbx_pool_turn.time"))
+        self.clock.monotonic.return_value = 10
+        self.turn = Turn(None, ROOT, {"cwd": ROOT, "role": "sol", "prompt": "Run checks"})
+        self.turn.turn_id = "turn"
+
+    def notify(self, at, method, **params):
+        self.clock.monotonic.return_value = at
+        self.turn.handle({"method": method, "params": {"turnId": self.turn.turn_id, **params}})
+
+    def test_throughput_excludes_overlapping_and_replayed_command_intervals(self):
+        first, second, third = (
+            {"id": item_id, "type": "commandExecution"} for item_id in ("first", "second", "third")
+        )
+        self.notify(11, "item/started", item=first)
+        self.notify(12, "item/started", item=second)
+        self.notify(14, "item/completed", item=first)
+        self.notify(15, "item/completed", item=second)
+        self.notify(16, "item/started", item=third)
+        self.notify(17, "thread/tokenUsage/updated", tokenUsage={"last": {"outputTokens": 30}})
+        self.notify(17, "turn/completed", turn={
+            "id": self.turn.turn_id, "status": "completed", "items": [first, second, third],
+        })
+        self.clock.monotonic.return_value = 20
+        result = self.turn.result()
+
+        self.assertEqual(result["duration_ms"], 10_000)
+        self.assertEqual(result["metrics"]["tok_per_sec"], 6.0)
+
+    def test_throughput_floors_generation_time_when_command_fills_turn(self):
+        item = {"id": "command", "type": "commandExecution"}
+        self.notify(10, "item/started", item=item)
+        self.notify(12, "item/completed", item=item)
+        self.notify(12, "thread/tokenUsage/updated", tokenUsage={"last": {"outputTokens": 2}})
+        result = self.turn.result()
+
+        self.assertEqual(result["duration_ms"], 2_000)
+        self.assertEqual(result["metrics"]["tok_per_sec"], 2_000.0)
 
 
 class TestPoolAndProbes(unittest.TestCase):

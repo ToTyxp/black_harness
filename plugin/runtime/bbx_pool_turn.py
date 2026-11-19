@@ -80,6 +80,9 @@ class Turn:
         self.counted = 0
         self.children = set()
         self.usage_events = set()
+        self.active_commands = set()
+        self.command_exec_started = None
+        self.tool_exec_sec = 0.0
         self.metrics = dict.fromkeys((
             "output_tokens", "compaction_count", "subagent_spawns", "approval_green",
             "approval_red", "approval_gray", "suppressed_output_bytes",
@@ -88,8 +91,13 @@ class Turn:
         self.started = time.monotonic()
 
     def result(self, fallback=False):
-        elapsed = time.monotonic() - self.started
-        self.metrics["tok_per_sec"] = round(self.metrics["output_tokens"] / max(elapsed, 0.001), 2)
+        now = time.monotonic()
+        elapsed = now - self.started
+        tool_exec_sec = self.tool_exec_sec
+        if self.command_exec_started is not None:
+            tool_exec_sec += now - self.command_exec_started
+        gen_sec = max(elapsed - tool_exec_sec, 0.001)
+        self.metrics["tok_per_sec"] = round(self.metrics["output_tokens"] / gen_sec, 2)
         self.metrics["suppressed_output_bytes"] = sum(self.output_bytes.values())
         return {"status": self.rc, "session_id": self.sid, "final": self.final, "rollout": self.rollout,
                 "metrics": self.metrics, "fallback": fallback, "duration_ms": round(elapsed * 1000)}
@@ -235,9 +243,18 @@ class Turn:
         elif kind == "agentMessage" and completed:
             if item.get("phase") != "commentary":
                 self.final = item.get("text") or self.message_deltas.get(item_id, "")
-        elif kind == "commandExecution" and completed:
-            size = len((item.get("aggregatedOutput") or "").encode())
-            self.output_bytes[item_id] = max(self.output_bytes[item_id], size)
+        elif kind == "commandExecution":
+            if completed:
+                self.active_commands.discard(item_id)
+                if not self.active_commands and self.command_exec_started is not None:
+                    self.tool_exec_sec += time.monotonic() - self.command_exec_started
+                    self.command_exec_started = None
+                size = len((item.get("aggregatedOutput") or "").encode())
+                self.output_bytes[item_id] = max(self.output_bytes[item_id], size)
+            elif item_id is not None:
+                if self.command_exec_started is None:
+                    self.command_exec_started = time.monotonic()
+                self.active_commands.add(item_id)
         elif kind == "collabAgentToolCall" and item.get("tool") == "spawnAgent":
             self.children.update(item.get("receiverThreadIds") or [])
             self.metrics["subagent_spawns"] = len(self.children)
