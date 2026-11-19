@@ -66,6 +66,10 @@ DEFAULT_ASTRA_EMAIL = "astra@bbx.local"
 DEFAULT_CARBON_NAME = "BBX Carbon"
 DEFAULT_CARBON_EMAIL = "carbon@bbx.local"
 
+# Match the literal markers without embedding them in the audited source.
+RESIDUAL_TODO_RE = re.compile(r"TODO\(codex\)")
+RESIDUAL_DEBT_RE = re.compile(r"@coupling\-debt")
+
 def get_config_dir() -> str:
     override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
     if override:
@@ -737,9 +741,9 @@ def audit_commit_chain(
             ["git", "-C", repo_dir, "show", f"{tip_sha}:{rel_p}"], text=True, errors="replace"
         )
         for idx, ln in enumerate(txt.splitlines(), 1):
-            if "TODO(codex)" in ln:
+            if RESIDUAL_TODO_RE.search(ln):
                 violations.append(f"RESIDUAL_TODO: {rel_p}:{idx}:{ln.strip()}")
-            if "@coupling-debt" in ln:
+            if RESIDUAL_DEBT_RE.search(ln):
                 violations.append(f"RESIDUAL_DEBT: {rel_p}:{idx}:{ln.strip()}")
 
     added_lines = subprocess.check_output(

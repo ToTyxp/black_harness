@@ -2,7 +2,9 @@
 
 import json
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -189,6 +191,41 @@ class TestV71Envelopes(unittest.TestCase):
                 self.assertFalse({"minLength", "maxLength", "pattern"} & node.keys())
 
         assert_strict(schema)
+
+
+class TestV71Audit(unittest.TestCase):
+    def test_auditor_can_scan_its_source_and_still_reports_residual_markers(self):
+        schema_path = "plugin/scripts/bbx_schema.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            target = repo / schema_path
+            target.parent.mkdir(parents=True)
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-C", tmp, "-c", "user.name=BBX Test", "-c", "user.email=test@bbx.local", *args],
+                    text=True,
+                ).strip()
+
+            def commit():
+                git("add", schema_path)
+                git("commit", "--quiet", "-m", "Audit fixture")
+                return git("rev-parse", "HEAD")
+
+            git("init", "--quiet")
+            source = (PLUGIN_ROOT.parent / schema_path).read_text(encoding="utf-8")
+            target.write_text(source, encoding="utf-8")
+            base = commit()
+            target.write_text(f"{source}\n# Candidate change\n", encoding="utf-8")
+            tip = commit()
+            clean = bbx_schema.audit_commit_chain(tmp, base, tip, [schema_path], [], fail_on_smells=True)
+            self.assertFalse(clean["violations"], clean["violations"])
+
+            todo = "TODO" + "(codex)"
+            debt = "@coupling" + "-debt"
+            target.write_text(f"{source}\n# Candidate change\n# {todo}\n# {debt}\n", encoding="utf-8")
+            report = bbx_schema.audit_commit_chain(tmp, tip, commit(), [schema_path], [], fail_on_smells=True)
+            self.assertEqual([item.split(":", 1)[0] for item in report["violations"]], ["RESIDUAL_TODO", "RESIDUAL_DEBT"])
 
 
 if __name__ == "__main__":
