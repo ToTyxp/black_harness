@@ -16,6 +16,34 @@ if SCRIPT_DIR not in sys.path:
 import telemetry_store  # noqa: E402
 import triage_mailer  # noqa: E402
 
+MOTHER_REPO_MARKER = os.path.join("scripts", "publish-plugin-release.sh")
+
+
+def _is_in_mother_repo(cwd: str) -> bool:
+    cur = os.path.realpath(os.path.expanduser(cwd))
+    while True:
+        if os.path.isfile(os.path.join(cur, MOTHER_REPO_MARKER)) and os.path.isdir(os.path.join(cur, "plugin")):
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+
+
+def ensure_doctor_authorized() -> None:
+    """Restricts Role B ticket inspection/resolution to mother-repo sessions, explicit automation, or isolated selftest."""
+    if os.environ.get("BBX_DOCTOR_ALLOW", "").strip().lower() in ("1", "true", "yes"):
+        return
+    if os.environ.get("CODEX_BLACKBOX_LOG_DIR", "").strip():
+        return
+    if _is_in_mother_repo(os.getcwd()):
+        return
+    sys.stderr.write(
+        "DOCTOR_ACCESS_DENIED: resolve_ticket.py 仅允许在母仓目录（含 scripts/publish-plugin-release.sh）"
+        "或显式设置 BBX_DOCTOR_ALLOW=1 的专用排障/自动化环境中执行。\n"
+    )
+    sys.exit(77)
+
 
 def list_inbox() -> dict:
     log_dir = telemetry_store.get_log_dir()
@@ -86,6 +114,7 @@ def main() -> None:
     p_res.add_argument("--commit", default="manual")
     p_res.add_argument("--note", default="")
     args = ap.parse_args()
+    ensure_doctor_authorized()
 
     if args.cmd == "list":
         print(json.dumps(list_inbox(), ensure_ascii=False, indent=2))

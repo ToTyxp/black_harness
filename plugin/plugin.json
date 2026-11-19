@@ -6,7 +6,6 @@
   "description": "BBX V7.0：新项目默认敏捷 MVP 编队流（Carbon+Sol 自治编队、线性小步提交、按错留测）与严谨契约封板双模同构，内置常驻 BBX Control 开关面板与零外泄异常分诊。",
   "suggestedPrompts": [
     "/bbx-panel 打开当前项目总控台，切换敏捷 MVP 档 / 严谨契约档或启停门禁",
-    "/bbx-plan-max 唤醒只读 GPT-6.2 Astra Max 对当前实施计划做 P0/P1 终审",
-    "/bbx-doctor 查看异常日志收件箱并定位修复最近的协作流问题"
+    "/bbx-plan-max 唤醒只读 GPT-6.2 Astra Max 对当前实施计划做 P0/P1 终审"
   ]
 }

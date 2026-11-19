@@ -1091,7 +1091,7 @@ for hp in (inline_html, pane_html):
     assert "</script><img" not in raw_h, f"XSS unescaped </script> found in {hp}!"
     assert "RAW_SECRET_PASS_8848" not in raw_h, f"Secret leaked into UI HTML {hp}!"
     assert "mock_api_key" not in raw_h, f"API key leaked into UI HTML {hp}!"
-    assert "/bbx-panel" in raw_h and "/bbx-doctor" in raw_h and "/bbx-codex" not in raw_h
+    assert "/bbx-panel" in raw_h and "/bbx-plan-max" in raw_h and "/bbx-doctor" not in raw_h and "/bbx-codex" not in raw_h
 
 # 3. Resume workspace -> telemetry resumes!
 st_res = json.loads(subprocess.check_output(["python3", "-B", bbx_py, "resume", "--workspace", ws_test], text=True))
@@ -1176,9 +1176,10 @@ import json, os, pathlib, shutil, subprocess, sys, uuid
 plugin_root, wt_sh, bridge_sh, assemble_sh, promote_sh, sbox = sys.argv[1:7]
 pr = pathlib.Path(plugin_root)
 
-# 1. Verify exact 3 human slash skills & native bbx-squad-lead subagent discovery + /bbx-plan-max runtime path!
+# 1. Verify exact 2 active human slash skills (bbx-doctor archived), native bbx-squad-lead subagent discovery + /bbx-plan-max runtime path!
 skills = sorted(p.name for p in (pr / "skills").iterdir() if p.is_dir())
-assert skills == ["bbx-doctor", "bbx-panel", "bbx-plan-max"], f"Expected exact 3 human skills, got {skills}"
+assert skills == ["bbx-panel", "bbx-plan-max"], f"Expected exact 2 active human skills, got {skills}"
+assert (pr / "skills_archived" / "bbx-doctor" / "SKILL.md.disabled").is_file(), "Expected archived bbx-doctor SOP memo"
 squad_md = (pr / "agents" / "bbx-squad-lead.md").read_text(encoding="utf-8")
 assert "name: bbx-squad-lead" in squad_md and "subagent: true" in squad_md
 plan_max_md = (pr / "skills" / "bbx-plan-max" / "SKILL.md").read_text(encoding="utf-8")

@@ -1,0 +1,46 @@
+<!--
+[ARCHIVED / DISABLED SKILL — 不再由全局插件自动加载]
+
+原因说明：
+  为避免日常普通业务会话拥有跨项目读取日志与修改母仓的过大权限，同时减少日常开发时的工单干扰，
+  已将 `/bbx-doctor` 技能归档至此目录（Antigravity 仅扫描 `plugin/skills/<name>/SKILL.md`，因此本文件不会被加载）。
+
+日常运行方式：
+  - 后台 `launchd` 巡检与中文告警邮件仍照常运行（零外泄，原文留在本机 `~/.gemini-codex-runs/logs/`）。
+  - 所有 UI 面板（BBX Control / `/bbx-panel`）已静默隐藏工单列表与 `/bbx-doctor` 入口。
+
+需要集中处理工单时（人工专用会话或自动化脚本）：
+  1. 在母仓 `/Users/yangxp/Gemini_codex` 内直接执行：
+       python3 -B ~/.gemini/config/plugins/codex-blackbox/scripts/resolve_ticket.py list
+  2. 或在任意自动化环境显式授权环境变量后执行：
+       BBX_DOCTOR_ALLOW=1 python3 -B ~/.gemini/config/plugins/codex-blackbox/scripts/resolve_ticket.py list
+  3. 修复验证并发布新快照后销账：
+       python3 -B ~/.gemini/config/plugins/codex-blackbox/scripts/resolve_ticket.py resolve --ticket-id <tkt_id> --commit <B0_new> --note "<fix summary>"
+
+如需重新启用为全局技能：
+  将本文件移回 `plugin/skills/bbx-doctor/SKILL.md` 并重新提交发布插件快照即可。
+-->
+---
+name: bbx-doctor
+description: >-
+  [已归档停用] 当用户输入 /bbx-doctor 或主动要求查看异常日志收件箱、处理报警邮件中的工单、排查本插件在跨项目会话中是否出现 Bug 时激活此技能。负责按本地可信 event_id 反查原始轨迹与母仓脚本源码，修复验证后追加 RESOLVE 销账并发布新只读插件快照。
+---
+
+# 协作流异常收件箱排查与母仓主刀修复（`/bbx-doctor` · Role B · 已归档备忘）
+
+## 执行步骤
+
+1. **读取待办异常工单与本地原始诊断**（需在母仓 `/Users/yangxp/Gemini_codex` 目录或设置 `BBX_DOCTOR_ALLOW=1`）：
+   ```bash
+   python3 -B ~/.gemini/config/plugins/codex-blackbox/scripts/triage_mailer.py --run-once
+   python3 -B ~/.gemini/config/plugins/codex-blackbox/scripts/resolve_ticket.py list
+   ```
+2. **定位根因并在母仓独立修复**：
+   - 根据 `local_events` 中的可信本地路径核对原始会话轨迹与母仓 `/Users/yangxp/Gemini_codex/plugin/` 源码。
+   - **严禁直接改写 `~/.gemini-codex-runs/releases/` 只读快照**！所有修复必须在母仓完成，并运行 `python3 -m unittest discover -s tests -v` 与 `./scripts/selftest-v6.sh --plugin-root ./plugin` 全绿。
+3. **销账并切换新只读发布快照**：
+   - 提交母仓新基线 `B0_new` 后运行 `./scripts/selftest-v6.sh --target-sha <B0_new>` 终验，再调用 `scripts/publish-plugin-release.sh --enable-timer <B0_new>` 原子切换全局软链。
+   - 追加销账记录：
+     ```bash
+     python3 -B ~/.gemini/config/plugins/codex-blackbox/scripts/resolve_ticket.py resolve --ticket-id <tkt_id> --commit <B0_new> --note "<fix summary>"
+     ```

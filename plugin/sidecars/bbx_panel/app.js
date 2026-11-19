@@ -98,7 +98,7 @@
 
   function setTab(tab) {
     state.tab = tab;
-    ['atlas', 'cmds', 'inbox'].forEach((k) => {
+    ['atlas', 'cmds'].forEach((k) => {
       const active = k === tab;
       $('tabbtn-' + k).classList.toggle('active', active);
       $('tabbtn-' + k).setAttribute('aria-selected', active ? 'true' : 'false');
@@ -242,52 +242,6 @@
     });
   }
 
-  function renderInbox(tickets) {
-    const root = $('panel-inbox');
-    root.replaceChildren();
-    if (!tickets.length) {
-      const card = document.createElement('div');
-      card.className = 'item-card';
-      const ok = document.createElement('div');
-      ok.style.fontWeight = '500';
-      ok.textContent = '✓ 当前无未结 OPEN 异常工单（Zero-Diff 静默守护中）';
-      const sub = document.createElement('div');
-      sub.className = 'muted-line';
-      sub.textContent = '没有新增异常事件时，后台 0 API 消耗、0 报警邮件打扰。';
-      card.append(ok, sub);
-      root.appendChild(card);
-      return;
-    }
-
-    tickets.forEach((t) => {
-      const card = document.createElement('div');
-      card.className = 'item-card';
-
-      const head = document.createElement('div');
-      head.className = 'item-head';
-      const title = document.createElement('span');
-      title.className = 'mono-title';
-      title.textContent = '[' + t.severity + '] ' + t.ticket_id + ' · ' + t.summary_code;
-
-      const fixBtn = document.createElement('button');
-      fixBtn.type = 'button';
-      fixBtn.className = 'action-btn';
-      fixBtn.textContent = '呼叫 /bbx-doctor';
-      fixBtn.addEventListener('click', () => sendOrCopyCommand('/bbx-doctor'));
-      head.append(title, fixBtn);
-
-      const meta = document.createElement('div');
-      meta.className = 'flow-line';
-      meta.textContent =
-        '组件: ' + (t.components || []).join(', ') +
-        ' | 类型: ' + (t.anomaly_types || []).join(', ') +
-        ' | 事件数: ' + t.event_count;
-
-      card.append(head, meta);
-      root.appendChild(card);
-    });
-  }
-
   function renderStatus(s) {
     if (!s) return;
     state.status = s;
@@ -330,20 +284,14 @@
     timerPill.textContent = s.timer_installed ? '定时巡检: 已开启' : '巡检: 手动模式';
     timerPill.className = 'pill ' + (s.timer_installed ? 'ok' : '');
 
-    const inboxPill = $('inbox-pill');
-    inboxPill.textContent = 'OPEN 工单: ' + (s.open_count || 0);
-    inboxPill.className = 'pill ' + ((s.open_count || 0) > 0 ? 'err' : 'ok');
-
     $('count-atlas').textContent = String((s.atlas_modules || []).length + (s.pending_candidates || []).length);
     $('count-cmds').textContent = String((s.slash_commands || []).length);
-    $('count-inbox').textContent = String(s.open_count || 0);
 
     renderAtlas(s.atlas_modules || [], s.pending_candidates || []);
     renderCommands(s.slash_commands || []);
-    renderInbox(s.open_tickets || []);
 
     if (!state.tabChosen) {
-      setTab((s.open_count || 0) > 0 ? 'inbox' : 'atlas');
+      setTab('atlas');
     }
   }
 

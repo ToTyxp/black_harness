@@ -24,10 +24,10 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import bbx_schema  # noqa: E402
-import resolve_ticket  # noqa: E402
 import telemetry_store  # noqa: E402
 import triage_mailer  # noqa: E402
 
+# 注：原 /bbx-doctor 技能已归档至 plugin/skills_archived/bbx-doctor/SKILL.md.disabled（不再随全局插件加载）
 SLASH_COMMANDS = [
     {
         "cmd": "/bbx-panel",
@@ -38,11 +38,6 @@ SLASH_COMMANDS = [
         "cmd": "/bbx-plan-max",
         "label": "Astra 重装审计划",
         "desc": "仅在显式需要时唤醒只读 GPT-6.2 Astra Max 审查实施计划 P0/P1 阻断项（最多 2 轮收敛）",
-    },
-    {
-        "cmd": "/bbx-doctor",
-        "label": "异常日志主刀",
-        "desc": "读取本地 0600 异常工单原现场，在母仓定位修复自检并销账发布新只读快照",
     },
 ]
 
@@ -213,21 +208,7 @@ def collect_status(workspace: str) -> Dict[str, Any]:
     api_ready = bool((cfg.get("TRIAGE_API_BASE") or "").strip() and (cfg.get("TRIAGE_API_KEY") or "").strip())
     smtp_ready = bool((cfg.get("SMTP_HOST") or "").strip() and (cfg.get("ALERT_TO_EMAIL") or "").strip())
 
-    inbox_raw = resolve_ticket.list_inbox()
-    safe_tickets = []
-    for t in inbox_raw.get("open_tickets") or []:
-        safe_tickets.append(
-            {
-                "ticket_id": str(t.get("ticket_id") or ""),
-                "severity": str(t.get("severity") or "MEDIUM"),
-                "summary_code": str(t.get("summary_code") or ""),
-                "components": [str(x) for x in (t.get("components") or [])],
-                "anomaly_types": [str(x) for x in (t.get("anomaly_types") or [])],
-                "event_count": len(t.get("event_ids") or []),
-                "created_at": str(t.get("created_at") or "")[:19].replace("T", " "),
-            }
-        )
-
+    # UI 全面静默：异常工单不再暴露到日常面板，由后台邮件通知 + 专用排障会话/自动化集中处理
     return {
         "has_workspace": has_ws,
         "workspace_name": (os.path.basename(ws_real) or "workspace") if has_ws else "未绑定项目文件夹",
@@ -242,9 +223,9 @@ def collect_status(workspace: str) -> Dict[str, Any]:
         "timer_installed": check_timer_installed(),
         "api_configured": api_ready,
         "smtp_configured": smtp_ready,
-        "open_count": len(safe_tickets),
-        "uncertain_count": len(inbox_raw.get("uncertain_notifications") or []),
-        "open_tickets": safe_tickets[:20],
+        "open_count": 0,
+        "uncertain_count": 0,
+        "open_tickets": [],
         "pending_candidates": list_pending_candidates(ws_real) if has_ws else [],
         "atlas_modules": parse_workspace_atlas(ws_real) if has_ws else [],
         "slash_commands": SLASH_COMMANDS,
@@ -278,7 +259,6 @@ def build_inline_html(status: Dict[str, Any]) -> str:
       </div>
       <div class="flex items-center gap-2 shrink-0">
         <span id="modeBadge" class="px-2 py-0.5 rounded font-mono text-[11px]"></span>
-        <span id="inboxBadge" class="px-2 py-0.5 rounded font-mono text-[11px]"></span>
       </div>
     </div>
 
@@ -294,7 +274,7 @@ def build_inline_html(status: Dict[str, Any]) -> str:
         <div id="cfgHint" class="text-[11px] text-[var(--muted-foreground)]"></div>
       </div>
       <div class="rounded border border-[var(--card-border)] p-2 space-y-0.5">
-        <div class="text-[11px] text-[var(--muted-foreground)]">黑盒地图 & 工单</div>
+        <div class="text-[11px] text-[var(--muted-foreground)]">黑盒地图</div>
         <div id="atlasText" class="font-medium"></div>
         <div id="ticketHint" class="text-[11px] text-[var(--muted-foreground)]"></div>
       </div>
@@ -305,7 +285,7 @@ def build_inline_html(status: Dict[str, Any]) -> str:
         <span>精简人工入口（编码与门禁由编队自动闭环）：</span>
         <span id="copyNotice" class="font-mono text-[var(--success)]"></span>
       </div>
-      <div id="cmdGrid" class="grid grid-cols-3 gap-1.5"></div>
+      <div id="cmdGrid" class="grid grid-cols-2 gap-1.5"></div>
     </div>
   </div>
   <script>
@@ -319,10 +299,6 @@ def build_inline_html(status: Dict[str, Any]) -> str:
     modeBadge.textContent = labelMap[eff] || eff;
     modeBadge.className = 'px-2 py-0.5 rounded font-mono text-[11px] bg-[var(--secondary)] ' + (eff === 'paused' ? 'text-[var(--warning)]' : 'text-[var(--success)]');
 
-    const inboxBadge = document.getElementById('inboxBadge');
-    inboxBadge.textContent = 'OPEN 工单: ' + S.open_count;
-    inboxBadge.className = 'px-2 py-0.5 rounded font-mono text-[11px] bg-[var(--secondary)] ' + (S.open_count === 0 ? 'text-[var(--success)]' : 'text-[var(--error)]');
-
     document.getElementById('modeText').textContent = eff === 'paused' ? ('已暂停 (原档: ' + S.governance_mode + ')') : (eff === 'agile' ? '敏捷编队直合 (默认)' : '严格契约与裸库 CAS');
     document.getElementById('modeHint').textContent = eff === 'paused' ? '发 /bbx-panel resume 恢复' : ('发 /bbx-panel ' + (S.governance_mode === 'agile' ? 'strict' : 'agile') + ' 切档');
 
@@ -330,12 +306,11 @@ def build_inline_html(status: Dict[str, Any]) -> str:
     document.getElementById('cfgHint').textContent = 'SMTP: ' + (S.smtp_configured ? '已配' : '待填') + ' · API: ' + (S.api_configured ? '已配' : '本地兜底');
 
     document.getElementById('atlasText').textContent = '已登记 ' + S.atlas_modules.length + ' 个黑盒模块';
-    document.getElementById('ticketHint').textContent = S.open_count === 0 ? '收件箱全绿零待办' : ('待排障 ' + S.open_count + ' 单 (/bbx-doctor)');
+    document.getElementById('ticketHint').textContent = '异常工单后台静默邮件通知';
 
     const quickActions = [
       { cmd: '/bbx-panel', label: '控制台 / 切档开关' },
       { cmd: '/bbx-plan-max', label: 'Astra 重装审计划' },
-      { cmd: '/bbx-doctor', label: '查看异常收件箱' },
     ];
     const grid = document.getElementById('cmdGrid');
     quickActions.forEach(item => {
@@ -382,13 +357,11 @@ def build_side_pane_html(status: Dict[str, Any]) -> str:
     <div class="flex gap-1.5 pt-2 border-t border-[var(--border)]">
       <button onclick="showTab('atlas')" id="tab-atlas" class="px-3 py-1.5 rounded font-medium cursor-pointer"></button>
       <button onclick="showTab('cmds')" id="tab-cmds" class="px-3 py-1.5 rounded font-medium cursor-pointer"></button>
-      <button onclick="showTab('inbox')" id="tab-inbox" class="px-3 py-1.5 rounded font-medium cursor-pointer"></button>
     </div>
   </div>
 
   <div id="view-atlas" class="space-y-2.5"></div>
   <div id="view-cmds" class="hidden space-y-2"></div>
-  <div id="view-inbox" class="hidden space-y-2"></div>
 
   <script>
     const S = """ + data_json + """;
@@ -403,7 +376,6 @@ def build_side_pane_html(status: Dict[str, Any]) -> str:
 
     document.getElementById('tab-atlas').textContent = '黑盒活地图 (' + S.atlas_modules.length + ')';
     document.getElementById('tab-cmds').textContent = '人工指令 (' + S.slash_commands.length + ')';
-    document.getElementById('tab-inbox').textContent = '异常收件箱 (' + S.open_count + ')';
 
     const atlasRoot = document.getElementById('view-atlas');
     if (S.atlas_modules.length === 0) {
@@ -471,37 +443,15 @@ def build_side_pane_html(status: Dict[str, Any]) -> str:
       cmdsRoot.appendChild(row);
     });
 
-    const inboxRoot = document.getElementById('view-inbox');
-    if (S.open_tickets.length === 0) {
-      const ok = document.createElement('div');
-      ok.className = 'rounded-lg border border-[var(--border)] bg-[var(--card)] p-4 text-[var(--success)] font-medium';
-      ok.textContent = '✓ 当前无未结 OPEN 异常工单（Zero-Diff 静默巡检中）。';
-      inboxRoot.appendChild(ok);
-    } else {
-      S.open_tickets.forEach(t => {
-        const card = document.createElement('div');
-        card.className = 'rounded-lg border border-[var(--border)] bg-[var(--card)] p-3 space-y-1';
-        const h = document.createElement('div');
-        h.className = 'flex items-center justify-between font-mono';
-        h.textContent = '[' + t.severity + '] ' + t.ticket_id + ' · ' + t.summary_code;
-        const m = document.createElement('div');
-        m.className = 'text-[var(--muted-foreground)] font-mono text-[11px]';
-        m.textContent = 'components=' + t.components.join(',') + ' | types=' + t.anomaly_types.join(',') + ' | events=' + t.event_count;
-        card.appendChild(h);
-        card.appendChild(m);
-        inboxRoot.appendChild(card);
-      });
-    }
-
     function showTab(tab) {
-      ['atlas', 'cmds', 'inbox'].forEach(k => {
+      ['atlas', 'cmds'].forEach(k => {
         document.getElementById('view-' + k).className = (k === tab) ? 'space-y-2.5' : 'hidden';
         document.getElementById('tab-' + k).className = (k === tab)
           ? 'px-3 py-1.5 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)] cursor-pointer'
           : 'px-3 py-1.5 rounded font-medium bg-[var(--secondary)] text-[var(--secondary-foreground)] cursor-pointer';
       });
     }
-    showTab(S.open_count > 0 ? 'inbox' : 'atlas');
+    showTab('atlas');
   </script>
 </body>
 </html>

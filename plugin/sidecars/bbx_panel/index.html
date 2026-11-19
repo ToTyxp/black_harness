@@ -29,7 +29,6 @@
         <button id="mode-strict-btn" type="button" class="ghost-btn">🛡 严谨档</button>
         <span id="sha-pill" class="pill">B0: --</span>
         <span id="timer-pill" class="pill">巡检: --</span>
-        <span id="inbox-pill" class="pill">工单: --</span>
         <span class="spacer"></span>
         <button id="scan-btn" type="button" class="action-btn">扫描日志</button>
         <button id="refresh-btn" type="button" class="ghost-btn" title="立即刷新面板状态">刷新</button>
@@ -45,17 +44,13 @@
         黑盒地图 &amp; 候选 <span id="count-atlas" class="tab-badge">0</span>
       </button>
       <button type="button" role="tab" id="tabbtn-cmds" data-tab="cmds" class="tab" aria-selected="false">
-        人工指令 <span id="count-cmds" class="tab-badge">3</span>
-      </button>
-      <button type="button" role="tab" id="tabbtn-inbox" data-tab="inbox" class="tab" aria-selected="false">
-        异常收件箱 <span id="count-inbox" class="tab-badge">0</span>
+        人工指令 <span id="count-cmds" class="tab-badge">2</span>
       </button>
     </nav>
 
     <main class="tab-panels">
       <section id="panel-atlas" class="panel active" role="tabpanel" aria-labelledby="tabbtn-atlas"></section>
       <section id="panel-cmds" class="panel hidden" role="tabpanel" aria-labelledby="tabbtn-cmds"></section>
-      <section id="panel-inbox" class="panel hidden" role="tabpanel" aria-labelledby="tabbtn-inbox"></section>
     </main>
   </div>
 
