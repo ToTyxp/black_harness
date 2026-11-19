@@ -42,4 +42,4 @@ tradeoff_bias: "Minimal Diff > 抽象重构"
 - `agile` 使用 `worktree.sh land-agile <repo> <wt> <dispatch_json> <wt>/.task-tmp/receipt.json --cleanup` 完成线性合流，记录实测合流 SHA。
 - `strict` 使用 `worktree.sh import-steps` 确认固定模块 SHA，交主控组装候选。
 
-返工试错和详细日志留在编队内，结束时销毁临时过程记录。向 Chief Architect 只输出 `{status, diff_summary, evidence, assumptions, landed_sha}`。证据写验收实测与结论，最多 600 字符，禁止附带原始堆栈。敏捷档使用实际合流 SHA，严格档使用已导入的固定模块 SHA，交付前受阻时 `landed_sha` 为 `null`。
+返工试错和详细日志留在编队内，结束时销毁临时过程记录。向 Chief Architect 只输出 `{status, diff_summary, evidence, assumptions}` + 交付 SHA。敏捷档另起一行输出 `LANDED_AGILE=<sha>`，严格档另起一行输出 `PINNED_OID=<sha>`。未取得交付 SHA 时只输出四字段对象。证据只写验收实测与结论，最多 600 字符，禁止附带原始堆栈。

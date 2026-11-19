@@ -1,6 +1,7 @@
 """Contract checks for BBX V7.1 prompts and worker envelopes."""
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -56,14 +57,14 @@ def legacy_receipt():
 
 
 class TestV71PromptZones(unittest.TestCase):
-    def test_worker_inline_python_compiles(self):
-        worker = PLUGIN_ROOT / "runtime" / "prompts" / "bridge-worker.sh"
-        source = worker.read_text(encoding="utf-8")
+    def test_bridge_inline_python_compiles(self):
+        bridge = PLUGIN_ROOT / "runtime" / "codex-bridge.sh"
+        source = bridge.read_text(encoding="utf-8")
         blocks = re.findall(r"<<'PY'\n(.*?)^PY$|python3 -c '\n(.*?)^'", source, re.MULTILINE | re.DOTALL)
         self.assertTrue(blocks)
         for index, (heredoc, inline) in enumerate(blocks, start=1):
             with self.subTest(block=index):
-                compile(heredoc or inline, f"{worker.name}:block-{index}", "exec")
+                compile(heredoc or inline, f"{bridge.name}:block-{index}", "exec")
 
     def test_main_rules_worker_and_reviewer_use_separate_paths(self):
         rules = PLUGIN_ROOT / "rules"
@@ -78,6 +79,9 @@ class TestV71PromptZones(unittest.TestCase):
 
         runtime = PLUGIN_ROOT / "runtime"
         prompts = runtime / "prompts"
+        self.assertEqual({path.name for path in prompts.iterdir()}, {"WORKER_AGENTS.md", "REVIEWER_PROMPT.md"})
+        schemas = PLUGIN_ROOT / "schemas"
+        self.assertEqual({path.name for path in schemas.iterdir()}, {"dispatch.schema.json", "receipt.schema.json"})
         worker = (prompts / "WORKER_AGENTS.md").read_text(encoding="utf-8")
         reviewer = (prompts / "REVIEWER_PROMPT.md").read_text(encoding="utf-8")
         self.assertIn("bbx-step-git", worker)
@@ -87,15 +91,74 @@ class TestV71PromptZones(unittest.TestCase):
         self.assertIn('PLUGIN_AGENTS_RULE="$PLUGIN_ROOT/runtime/prompts/WORKER_AGENTS.md"', bridge)
         self.assertIn('PLUGIN_REVIEWER_PROMPT="$PLUGIN_ROOT/runtime/prompts/REVIEWER_PROMPT.md"', bridge)
 
+    def test_bridge_prepends_reviewer_rules_only_on_start_and_streams_worker_output(self):
+        runtime = PLUGIN_ROOT / "runtime"
+        bridge = runtime / "codex-bridge.sh"
+        case_start = '\ncase "$MODE" in\n'
+        setup, cases = bridge.read_text(encoding="utf-8").split(case_start, 1)
+        harness = setup + """
+prepare_gateway_and_codex_home() { FORCE_FILE_AUTH=0; }
+resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
+""" + case_start + cases
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp).resolve()
+            target = scratch / "target"
+            target.mkdir()
+            codex = scratch / "fake-codex"
+            codex.write_text(
+                "#!/bin/sh\n"
+                'case "$*" in *--help*) exit 0;; esac\n'
+                "echo 'live diagnostic' >&2\n"
+                "cat\n"
+                "exit 79\n",
+                encoding="utf-8",
+            )
+            codex.chmod(0o700)
+            env = dict(
+                os.environ,
+                CODEX_BIN=str(codex),
+                CODEX_HOME=str(scratch / "client"),
+                TMPDIR_HOST=str(scratch),
+                CODEX_BLACKBOX_CONFIG_DIR=str(scratch / "config"),
+                TEST_WT_META=json.dumps({"common_git": str(scratch), "module_id": "orders", "k_sha": BASE_SHA}),
+            )
+
+            def bridge_run(*args):
+                result = subprocess.run(
+                    ["sh", "-c", harness, str(bridge), *map(str, args)], env=env, capture_output=True, text=True
+                )
+                self.assertEqual(result.returncode, 79, result.stderr)
+                self.assertIn("live diagnostic", result.stderr)
+                return result.stdout
+
+            review_task = scratch / "request.md"
+            review_task.write_text("Audit the contract.", encoding="utf-8")
+            reviewer = (runtime / "prompts" / "REVIEWER_PROMPT.md").read_text(encoding="utf-8")
+            self.assertEqual(
+                bridge_run("run-reviewer", target, review_task), reviewer + "\n\n---\n\nAudit the contract."
+            )
+            self.assertEqual(bridge_run("resume-reviewer", SESSION_ID, target, review_task), "Audit the contract.")
+
+            worker_task = scratch / "dispatch.json"
+            worker_task.write_text(json.dumps(legacy_dispatch()), encoding="utf-8")
+            self.assertIn("bbx.dispatch.v1", bridge_run("run-worker", "sol", target, worker_task))
+
 
 class TestV71Envelopes(unittest.TestCase):
-    def test_dispatch_accepts_long_legacy_objective_and_fills_intent(self):
-        dispatch = legacy_dispatch()
-        dispatch["objective"] *= 20
-        normalized = bbx_schema.validate_dispatch_envelope(dispatch)
-        self.assertEqual(normalized["intent"], dispatch["objective"])
-        self.assertEqual(normalized["objective"], dispatch["objective"])
-        self.assertNotIn("intent", dispatch)
+    def test_dispatch_normalizes_long_legacy_objective_idempotently(self):
+        for objective in ("验" * 501, " " * 501 + "Restore stock"):
+            with self.subTest(objective_start=objective[:10]):
+                dispatch = {**legacy_dispatch(), "objective": objective}
+                normalized = bbx_schema.validate_dispatch_envelope(dispatch)
+                self.assertEqual(bbx_schema.validate_dispatch_envelope(normalized), normalized)
+                self.assertEqual(normalized["intent"], objective.lstrip()[:500])
+                self.assertEqual(normalized["objective"], objective)
+                self.assertNotIn("intent", dispatch)
+
+    def test_dispatch_rejects_explicit_intent_over_limit(self):
+        with self.assertRaises(bbx_schema.SchemaError) as error:
+            bbx_schema.validate_dispatch_envelope({**legacy_dispatch(), "intent": "意" * 501})
+        self.assertEqual(error.exception.code, "BAD_INTENT")
 
     def test_dispatch_accepts_intent_and_preserves_distinct_objective(self):
         dispatch = legacy_dispatch()
@@ -116,7 +179,6 @@ class TestV71Envelopes(unittest.TestCase):
         for key, value in (
             ("objective", None),
             ("intent", " "),
-            ("intent", "意" * 501),
             ("verify_cmd", None),
             ("disambiguation", "版" * 501),
             ("tradeoff_bias", "权" * 201),

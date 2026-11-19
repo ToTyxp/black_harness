@@ -10,7 +10,7 @@
 
 ## 2+2 最小派工
 
-- 用 `intent` 理解交付结果，兼容只有 `objective` 的派工。运行派工给出的 `verify_cmd` 并记录实测。兼容旧派工时，从契约和验收项确定验证命令。
+- 用 `intent` 理解交付结果，读取 `objective` 中的完整需求（如有）。运行派工给出的 `verify_cmd` 并记录实测。旧派工缺少该命令时，从契约和验收项确定验证命令。
 - 可选 `disambiguation` 用于仓内无法推断的口述背景或并行版本消歧。可选 `tradeoff_bias` 仅在候选方案同样通过验证时应用，按 `A > B` 取舍。把实际被迫做出的选择和依据写入 `assumptions`。
 - 遇到真实的上游契约空缺，回执用 `state: "input-required"`、`reason_code: "BLOCKED_ON_DEPENDENCY"`，在 `evidence` 写明缺少哪项契约。
 - `continuation` 在绑定会话内续跑未完成工作。`review_delta` 依据 `findings` 修复已确认问题。
@@ -42,7 +42,7 @@ BBX-Role: <refactor-split|worker|review-fix>
 
 ## 盒内子代理
 
-- 仅在至少三个文件可并行只读探索时，或先拆清接口后至少三个互不重叠的子文件可并行编辑时，使用 `spawn_agent`。一至两个文件的编辑由根线程完成。
+- 仅在至少 3 个文件可并行只读探索时以 `explorer` 角色调用 `spawn_agent`，或先拆清接口后为至少 3 个互不重叠的子文件派发并行编辑。一至两个文件的编辑由根线程完成。
 - 最多三个并发子代理，深度为一层。为每个子代理指定范围、接口和交付；子代理严禁碰 Protected Contracts 或调用 `./.task-tmp/bbx-step-git`。根编码线程整合验证并独自提交。
 
 ## 交卷与上下文压缩
