@@ -673,26 +673,31 @@ else:
         protected = hd.get("scope", {}).get("protected") or protected
         gate_cmd = hd.get("gate_cmd") or ""
 
-audit_res = bbx_schema.audit_commit_chain(
-    repo_real, disp["base_sha"], pinned_oid, allowed, protected, fail_on_smells=True
-)
-if not audit_res["ok"]:
-    sys.stderr.write("LAND_AGILE_REJECT: Scope or stub audit failed:\n  " + "\n  ".join(audit_res["violations"]) + "\n")
-    sys.exit(74)
+def audit_landing_chain(base_oid, tip_oid, commits):
+    result = bbx_schema.audit_commit_chain(
+        repo_real, base_oid, tip_oid, allowed, protected, fail_on_smells=True
+    )
+    if not result["ok"]:
+        sys.stderr.write("LAND_AGILE_REJECT: Scope or stub audit failed:\n  " + "\n  ".join(result["violations"]) + "\n")
+        sys.exit(74)
 
-bbx_schema.validate_commit_range_schema(
-    repo_real,
-    full_commits,
-    expected_module=disp["module_id"],
-    expected_mode="agile",
-    require_agent_author=True,
-)
+    bbx_schema.validate_commit_range_schema(
+        repo_real,
+        commits,
+        expected_module=disp["module_id"],
+        expected_mode="agile",
+        require_agent_author=True,
+    )
+    return result
 
-# Host Seatbelt read-only verification if a frozen gate command is defined (never trust worker's command!)
-if gate_cmd:
+
+def run_readonly_gate(tip_oid):
+    # Only run commands from the frozen host records.
+    if not gate_cmd:
+        return
     ro_tmp = tempfile.mkdtemp(prefix="bbx-agile-ro-")
     try:
-        p_arch = subprocess.Popen(["git", "-C", repo_real, "archive", pinned_oid], stdout=subprocess.PIPE)
+        p_arch = subprocess.Popen(["git", "-C", repo_real, "archive", tip_oid], stdout=subprocess.PIPE)
         subprocess.check_call(["tar", "-x", "-C", ro_tmp], stdin=p_arch.stdout)
         if p_arch.wait() != 0:
             sys.exit(75)
@@ -703,22 +708,28 @@ if gate_cmd:
         subprocess.call(["chmod", "-R", "u+w", ro_tmp], stderr=subprocess.DEVNULL)
         shutil.rmtree(ro_tmp, ignore_errors=True)
 
-# Record independent host squad-review receipt bound to pinned_oid
-os.makedirs(os.path.join(receipts_root, "reviews"), exist_ok=True)
-bbx_schema._atomic_write_json(
-    os.path.join(receipts_root, "reviews", f"{pinned_oid}.json"),
-    {
-        "schema_version": 3,
-        "mode": "agile",
-        "module_id": disp["module_id"],
-        "dispatch_id": disp["dispatch_id"],
-        "b0_sha": disp["base_sha"],
-        "module_sha": pinned_oid,
-        "commits": full_commits,
-        "verdict": "PASS",
-        "verified_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-    },
-)
+
+def write_landing_review(base_oid, tip_oid, commits):
+    os.makedirs(os.path.join(receipts_root, "reviews"), exist_ok=True)
+    bbx_schema._atomic_write_json(
+        os.path.join(receipts_root, "reviews", f"{tip_oid}.json"),
+        {
+            "schema_version": 3,
+            "mode": "agile",
+            "module_id": disp["module_id"],
+            "dispatch_id": disp["dispatch_id"],
+            "b0_sha": base_oid,
+            "module_sha": tip_oid,
+            "commits": commits,
+            "verdict": "PASS",
+            "verified_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        },
+    )
+
+
+audit_landing_chain(disp["base_sha"], pinned_oid, full_commits)
+run_readonly_gate(pinned_oid)
+write_landing_review(disp["base_sha"], pinned_oid, full_commits)
 
 # Acquire shared workspace+policy lock and verify 5-tuple before advancing refs/heads/main!
 key = hashlib.sha1(wt_real.encode("utf-8")).hexdigest()
