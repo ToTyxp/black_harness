@@ -7,7 +7,6 @@ Runs 100% deterministically under `run-readonly-check.sh` (`deny network*` + def
 from __future__ import annotations
 
 from pathlib import Path
-import re
 import sys
 import tempfile
 import time
@@ -207,13 +206,6 @@ class TestGatewayAndSwitcherOffline(unittest.TestCase):
             self.assertTrue(any(".env" in n for n in notes))
             self.assertEqual(env_file.read_bytes(), orig)
             self.assertFalse(sw.pending_tx_path(fake_home).exists())
-
-    def test_codex_bridge_places_no_daemon_before_exec_and_resume(self) -> None:
-        bridge_txt = (REPO_ROOT / "plugin/runtime/codex-bridge.sh").read_text(encoding="utf-8")
-        exec_sets = re.findall(r"set -- [^\n]+exec[^\n]*", bridge_txt)
-        self.assertGreaterEqual(len(exec_sets), 5)
-        for line in exec_sets:
-            self.assertIn("--no-daemon -a never exec", line, f"Missing top-level --no-daemon before exec in: {line}")
 
 
 if __name__ == "__main__":

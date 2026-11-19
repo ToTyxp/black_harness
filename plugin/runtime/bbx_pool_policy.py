@@ -4,7 +4,6 @@
 import hashlib
 import ipaddress
 import json
-import os
 from pathlib import Path
 import re
 import shlex
@@ -12,6 +11,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from bbx_pool_home import lock_file, private_dir, read_json, write_json
+from bbx_schema import UUID_RE
 
 LEGACY = {"execCommandApproval", "applyPatchApproval"}
 COMMAND = {"item/commandExecution/requestApproval", "execCommandApproval"}
@@ -21,12 +21,13 @@ PENDING_FILE = "pending-approval.json"
 DECISION_FILE = "captain-approval-decision.json"
 COMPACTION_FILE = "compaction-escalation.json"
 
-RED_PROGRAMS = {"sudo", "launchctl", "security", "osascript"}
+RED_PROGRAMS = {"sudo", "launchctl", "security", "osascript", "bbx_ctl.py", "bbx_codex_pool.py"}
+RED_COMMAND = re.compile(r'''(?:^|[\s/'";&|()])(?:sudo|launchctl|security|osascript)(?=$|[\s'";&|()])''')
 READ_COMMANDS = {"cat", "head", "tail", "ls", "stat", "wc"}
 READ_FLAGS = {"-a", "-l", "-al", "-la", "-h", "-c", "-w", "-n", "--"}
+WORKSPACE_WRITE_FLAGS = {"mkdir": {"-p", "--"}, "touch": {"--"}}
 CURL_FLAGS = {"-q", "-f", "-s", "-S", "-sS", "-fsS", "-I", "--head", "--fail", "--silent", "--show-error"}
 LITERAL = re.compile(r"^[a-zA-Z0-9_./:@%+,=~-]+$")
-ID = re.compile(r"^[0-9a-fA-F-]{36}$")
 
 
 def within(path, root):
@@ -106,10 +107,15 @@ class ApprovalPolicy:
                 return True
             if within(path, sibling_root) and not within(path, self.cwd):
                 return True
-            return path.parent == self.cwd.parent and path.name.startswith("wt-") and path != self.cwd
+            if within(path, self.cwd.parent) and not within(path, self.cwd):
+                parts = path.relative_to(self.cwd.parent).parts
+                return bool(parts and parts[0].startswith("wt-"))
+            return False
 
         command = op["command"]
         method = op["method"]
+        if RED_COMMAND.search(command):
+            return "red"
         try:
             raw = shlex.shlex(command, posix=True, punctuation_chars=True)
             raw.whitespace_split = True
@@ -163,6 +169,13 @@ class ApprovalPolicy:
         if verb == "curl" and args[:1] == ["-q"]:
             endpoints = [arg for arg in args if arg not in CURL_FLAGS]
             return "green" if len(endpoints) == 1 and loopback(endpoints[0]) and "://" in endpoints[0] else "gray"
+        if verb in WORKSPACE_WRITE_FLAGS:
+            operands = [normalized(arg, cwd) for arg in args if not arg.startswith("-")]
+            flags = {arg for arg in args if arg.startswith("-")}
+            if (operands and flags <= WORKSPACE_WRITE_FLAGS[verb]
+                    and all(within(path, self.cwd) and path != self.cwd for path in [*paths, *operands])):
+                return "green"
+            return "gray"
         if verb not in READ_COMMANDS:
             return "gray"
         for arg in args:
@@ -190,7 +203,7 @@ def task_tmp(cwd):
 
 class SessionState:
     def __init__(self, config, session_id, cwd):
-        if not ID.fullmatch(session_id):
+        if not UUID_RE.fullmatch(session_id):
             raise ValueError("Invalid Codex session ID")
         self.directory = private_dir(config / "pool-sessions")
         self.path = self.directory / f"{session_id.lower()}.json"
@@ -229,6 +242,7 @@ class SessionState:
             "request_id": uuid4().hex,
             "command_sha256": hashlib.sha256(command.encode()).hexdigest(),
         }
+        self.data.pop("grant", None)
         self.data["pending"] = {**request, "operation": op}
         self.save()
         write_json(task_tmp(self.cwd) / PENDING_FILE, {**request, "session_id": self.session_id, "command": command})

@@ -75,6 +75,7 @@ class Turn:
         self.message_deltas = defaultdict(str)
         self.compaction_items = set()
         self.compacted = 0
+        self.counted = 0
         self.children = set()
         self.usage_events = set()
         self.metrics = dict.fromkeys((
@@ -230,8 +231,8 @@ class Turn:
 
     def check_compactions(self):
         seen = max(len(self.compaction_items), self.compacted)
-        while seen > getattr(self, "counted", 0) and not self.rc:
-            self.counted = getattr(self, "counted", 0) + 1
+        while seen > self.counted and not self.rc:
+            self.counted += 1
             self.rc = self.state.compact(self.role)
             self.metrics["compaction_count"] = self.state.data["compaction_count"]
 

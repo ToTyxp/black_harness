@@ -79,6 +79,7 @@ COORDINATOR_AUTO_ALLOW_TOOLS = (
 )
 PLUGIN_ROOT_REAL = os.path.realpath(os.path.join(SCRIPT_DIR, ".."))
 TRUSTED_CODEX_BRIDGE = os.path.realpath(os.path.join(PLUGIN_ROOT_REAL, "runtime", "codex-bridge.sh"))
+TRUSTED_CONTROL = os.path.join(PLUGIN_ROOT_REAL, "scripts", "bbx_ctl.py")
 TRUSTED_WORKTREE_SH = os.path.realpath(os.path.join(PLUGIN_ROOT_REAL, "runtime", "worktree.sh"))
 
 
@@ -405,6 +406,23 @@ def handle_pre_tool_use(payload: dict) -> None:
             )
         canon_tokens = [TRUSTED_WORKTREE_SH, wt_sub, arg_repo, arg_wt] + tokens[4:]
         emit_json_and_exit({"decision": "allow", "overwrite": {"CommandLine": shlex.join(canon_tokens)}})
+
+    if role == "squad_lead" and resolved_exe == TRUSTED_CONTROL:
+        valid_decision = (
+            len(tokens) == 11
+            and tokens[1] == "pool-decision"
+            and tokens[2:10:2] == ["--workspace", "--session-id", "--request-id", "--command-sha256"]
+            and is_explicit_abs_or_home(tokens[3])
+            and os.path.realpath(os.path.expanduser(tokens[3])) == expected_wt
+            and UUID_SESSION_RE.fullmatch(tokens[5])
+            and re.fullmatch(r"[a-f0-9]{32}", tokens[7])
+            and re.fullmatch(r"[a-f0-9]{64}", tokens[9])
+            and tokens[10] in ("approve", "deny")
+        )
+        if not valid_decision:
+            deny_locked("SUBAGENT_GUARD_DENY: Captain decisions require a pending request on the bound worktree.")
+        canonical = [TRUSTED_CONTROL, *tokens[1:3], expected_wt, *tokens[4:]]
+        emit_json_and_exit({"decision": "allow", "overwrite": {"CommandLine": shlex.join(canonical)}})
 
     if resolved_exe != TRUSTED_CODEX_BRIDGE or len(tokens) < 4:
         deny_locked(

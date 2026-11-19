@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -113,6 +114,8 @@ def config_text(config_dir):
         "~/.gemini/antigravity", "~/.codex", "~/.ssh", "~/.aws", str(config_dir),
         str(Path.home() / ".gemini-codex-runs" / "logs"),
     }
+    if log_dir := os.environ.get("CODEX_BLACKBOX_LOG_DIR"):
+        denied.add(str(Path(log_dir).expanduser().resolve()))
     return (
         f'default_permissions = "{PROFILE_WORKER}"\n'
         'cli_auth_credentials_store = "file"\n'
@@ -140,11 +143,12 @@ def request_refresh(config_dir, executable, home):
     if age(stamp) < REFRESH_RETRY_SEC:
         return
     stamp.touch(mode=0o600)
-    subprocess.Popen(
+    process = subprocess.Popen(
         [sys.executable, "-B", __file__, "refresh", executable, str(home)],
         cwd=config_dir, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, start_new_session=True,
     )
+    threading.Thread(target=process.wait, daemon=True).start()
 
 
 def render_catalog(executable, home, bundled=False):
@@ -189,14 +193,10 @@ def prepare_home(config_dir, source, executable, gateway):
             original = source / name
             target = home / name
             if original.is_file():
-                if target.is_symlink() and target.resolve() == original.resolve():
-                    continue
-                # Auth refreshes can replace the link inside the sterile home.
-                # Preserve those refreshed credentials across pool invocations.
+                # Keep authentication refresh writes inside the isolated home.
                 if target.is_file() and not target.is_symlink() and target.stat().st_mtime >= original.stat().st_mtime:
                     continue
-                target.unlink(missing_ok=True)
-                target.symlink_to(original.resolve())
+                write_private(target, original.read_bytes())
             elif target.is_symlink():
                 target.unlink()
 

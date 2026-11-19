@@ -305,6 +305,15 @@ class TestBBXV7SchemaAndSquad(unittest.TestCase):
             md["mode_epoch"] = bbx_schema.get_workspace_state(str(repo))["mode_epoch"]
             bbx_schema._atomic_write_json(str(mp), md)
 
+        seatbelt = Path("/usr/bin/sandbox-exec")
+        if seatbelt.is_file():
+            probe = subprocess.run(
+                [str(seatbelt), "-p", "(version 1) (allow default)", "/usr/bin/true"],
+                text=True, capture_output=True,
+            )
+            if probe.returncode and "sandbox_apply: Operation not permitted" in probe.stderr:
+                self.skipTest("The enclosing macOS sandbox forbids the nested Seatbelt bundle export")
+
         # Land agile cleanly and verify ALL 3 linear commits + dedicated BBX Sol author are preserved on main!
         land_out = subprocess.check_output(
             [WORKTREE_SH, "land-agile", str(repo), wt, str(disp_file), str(rec_file)], text=True

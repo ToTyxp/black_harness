@@ -45,17 +45,23 @@ def remove_socket(path, config):
             path.parent.rmdir()
 
 
+class PoolUnavailable(ConnectionError):
+    pass
+
+
 def socket_exchange(config, request, timeout):
-    state = read_json(config / STATE, {})
-    if not state:
-        raise ConnectionError("Codex pool is offline")
-    path = Path(state["socket_path"])
-    mode = path.lstat()
-    if mode.st_uid != os.getuid() or not stat.S_ISSOCK(mode.st_mode) or stat.S_IMODE(mode.st_mode) != 0o600:
-        raise ConnectionError("Invalid Codex pool socket")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(timeout)
-        client.connect(str(path))
+        try:
+            state = read_json(config / STATE, {})
+            path = Path(state["socket_path"])
+            metadata = path.lstat()
+            if (metadata.st_uid != os.getuid() or not stat.S_ISSOCK(metadata.st_mode)
+                    or stat.S_IMODE(metadata.st_mode) != 0o600):
+                raise PoolUnavailable("Invalid Codex pool socket")
+            client.connect(str(path))
+        except (OSError, KeyError, TypeError) as exc:
+            raise PoolUnavailable("Codex pool is offline") from exc
         client.sendall((json.dumps({**request, "token": state["token"]}, ensure_ascii=False) + "\n").encode())
         with client.makefile("rb") as stream:
             return json.loads(stream.readline(MESSAGE_LIMIT))
@@ -72,7 +78,7 @@ def start_pool(config, executable, home):
     with lock_file(config / ".pool-launch.lock"):
         status = control(config, "status")
         if status["running"] and not status["stopping"]:
-            if status["gateway_revision"] == gateway_revision(home):
+            if status["config_revision"] == config_revision(home):
                 return True
             if status["active_turns"]:
                 return True
@@ -95,8 +101,8 @@ def start_pool(config, executable, home):
         return None
 
 
-def gateway_revision(home):
-    return (home / ".env").stat().st_mtime_ns
+def config_revision(home):
+    return [(home / name).stat().st_mtime_ns for name in (".env", "config.toml", "catalog_sanitized.json")]
 
 
 def wait_for_exit(config, timeout):
@@ -118,7 +124,7 @@ class Broker:
         self.rpc = AppServer()
         self.token = secrets.token_urlsafe(32)
         self.idle = float(os.environ.get("BBX_POOL_IDLE_SEC", "1800"))
-        self.revision = gateway_revision(home)
+        self.revision = config_revision(home)
         self.last_activity = time.monotonic()
         self.active = 0
         self.stopping = False
@@ -134,7 +140,7 @@ class Broker:
                 if action == "stop":
                     self.request_stop()
                 response = {"running": True, "active_turns": self.active, "stopping": self.stopping,
-                            "pid": os.getpid(), "gateway_revision": self.revision}
+                            "pid": os.getpid(), "config_revision": self.revision}
             elif action == "run" and not self.stopping:
                 response = await self.run_turn(request, reader)
             else:
@@ -242,6 +248,8 @@ def main():
         try:
             timeout = float(os.environ.get("CODEX_MAX_WALL_SEC", "900")) + 45
             result = socket_exchange(config, {**request, "action": "run"}, timeout)
+        except PoolUnavailable:
+            result = {"status": 69, "fallback": True}
         except (OSError, ValueError, KeyError):
             result = {"status": 75, "fallback": False}
         result.setdefault("metrics", {})["pool_hit"] = hit

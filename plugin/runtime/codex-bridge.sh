@@ -261,10 +261,8 @@ PY
 }
 
 assert_outfile_outside_target() {
-  TARGET_REAL="$1"
-  OUT_FILE="${2:-}"
-  [ -n "$OUT_FILE" ] || return 0
-  python3 - "$TARGET_REAL" "$OUT_FILE" <<'PY'
+  [ -n "${2:-}" ] || return 0
+  python3 - "$1" "$2" <<'PY'
 import os, sys
 target_real = os.path.realpath(sys.argv[1])
 out_real = os.path.realpath(os.path.expanduser(sys.argv[2]))
@@ -280,6 +278,7 @@ require_codex_exe() {
     echo "Error: 未在 PATH / nvm / Homebrew / Volta / fnm 中找到 codex CLI。" >&2
     exit 127
   fi
+  CODEX_EXE=$(realpath_py "$CODEX_EXE")
   CODEX_DIR=$(dirname "$CODEX_EXE")
   export PATH="$CODEX_DIR:$PATH"
 }
@@ -312,10 +311,16 @@ case "$MODE" in
     require_codex_exe
     "$CODEX_EXE" --version
     verify_modern_cli_layout "exec"
-    GW_PROBE=$(python3 -B "$GATEWAY_PY" ensure-running --budget-ms "${CODEX_GATEWAY_BUDGET_MS:-8000}" --require-ready-port bridge)
+    GW_RC=0
+    GW_PROBE=$(python3 -B "$GATEWAY_PY" ensure-running --budget-ms "${CODEX_GATEWAY_BUDGET_MS:-8000}" --require-ready-port bridge) || GW_RC=$?
+    if [ "$GW_RC" -ne 0 ]; then
+      python3 -B "$POOL_BRIDGE" probe-event 75
+      printf '[CODEX_UPSTREAM_TIMEOUT] Gateway probe failed (exit %s)\n' "$GW_RC" >&2
+      exit 75
+    fi
     GW_SUM=$(printf '%s' "$GW_PROBE" | python3 -c 'import json,sys; d=json.load(sys.stdin); bp=d.get("bridge_port"); sb=d.get("selected_bridge"); al=",".join(d.get("allow_countries",[])); print(f"bridge_port={bp} selected={sb} allow={al}")')
-    python3 -B "$POOL_BRIDGE" probe-event 0
-    echo "PROBE_OK: codex=$CODEX_EXE gateway=($GW_SUM)"
+    POOL_STATUS=$(python3 -B "$POOL_BRIDGE" probe-event 0)
+    echo "PROBE_OK: codex=$CODEX_EXE gateway=($GW_SUM) pool=$POOL_STATUS"
     ;;
 
   run-worker|resume-worker)
@@ -455,7 +460,7 @@ PY
 
     # Persist captured codex_session_id back to host registry even if interrupted after session start
     if [ -f "$SID_CAPTURE" ]; then
-      python3 -B - "$WT_META_JSON" "$SID_CAPTURE" "$SCHEMA_PY" <<'PY'
+      python3 -B - "$WT_META_JSON" "$SID_CAPTURE" "$SCHEMA_PY" "$MODE" <<'PY'
 import importlib.util, json, os, sys
 meta = json.loads(sys.argv[1])
 sid = open(sys.argv[2], encoding="utf-8").read().strip()
@@ -466,7 +471,7 @@ if sid and bbx_schema.UUID_RE.match(sid):
     for p in (meta.get("meta_file"), meta.get("idx_file")):
         if p and os.path.isfile(p):
             d = json.load(open(p, encoding="utf-8"))
-            if not d.get("codex_session_id"):
+            if sys.argv[4] == "run-worker" or not d.get("codex_session_id"):
                 d["codex_session_id"] = sid
                 bbx_schema._atomic_write_json(p, d)
 PY
@@ -478,7 +483,7 @@ PY
         exit 70
       }
       REPO_REAL=$(printf '%s' "$WT_META_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["repo_real"])')
-      EXP_HEAD=$(printf '%s' "$WT_META_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("expected_head_sha") or json.load(sys.stdin)["k_sha"])')
+      EXP_HEAD=$(printf '%s' "$WT_META_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("expected_head_sha") or d["k_sha"])')
       REC_STATE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("state",""))' "$PRIV_OUT")
       PINNED_OID=""
       DELTA_JSON="[]"
@@ -530,11 +535,11 @@ write_private(Path(receipt_path), raw)
 if output:
     write_private(Path(output), raw)
 verification = receipt["verification"]
-summary = "; ".join(commit["summary"] for commit in receipt["commits"])[:800]
-evidence = verification["command"] + f" (exit {verification['exit_code']})"
+summary = receipt.get("diff_summary") or "\n".join(commit["summary"] for commit in receipt["commits"])[:800]
+evidence = receipt.get("evidence") or verification["command"] + f" (exit {verification['exit_code']})"
 print(json.dumps({
     "status": receipt["state"], "diff_summary": summary, "evidence": evidence[:600],
-    "assumptions": [item[:300] for item in receipt["risks"]],
+    "assumptions": receipt.get("assumptions") or [item[:300] for item in receipt["risks"]],
     "head_sha": receipt["head_sha"],
     "session_id": Path(sid_path).read_text().strip() if Path(sid_path).is_file() else "",
 }, ensure_ascii=False, separators=(",", ":")))
@@ -568,8 +573,19 @@ PY_RECEIPT
     fi
     TARGET_DIR="${1:-}"
     PROMPT_FILE="${2:-}"
-    OUT_FILE="${3:-}"
-    [ "$#" -le 3 ] && [ -d "$TARGET_DIR" ] && [ -f "$PROMPT_FILE" ] || exit 64
+    [ -d "$TARGET_DIR" ] && [ -f "$PROMPT_FILE" ] || exit 64
+    shift 2
+    OUT_FILE=""
+    if [ "$#" -gt 0 ] && [ "$1" != "--effort" ]; then
+      OUT_FILE="$1"
+      shift
+    fi
+    if [ "$#" -eq 2 ] && [ "$1" = "--effort" ] && [ -z "$EFFORT" ]; then
+      EFFORT="$2"
+      case "$EFFORT" in low|medium|high|xhigh|max) ;; *) exit 64 ;; esac
+      shift 2
+    fi
+    [ "$#" -eq 0 ] || exit 64
     require_codex_exe
     TARGET_REAL=$(realpath_py "$TARGET_DIR")
     assert_outfile_outside_target "$TARGET_REAL" "$OUT_FILE"

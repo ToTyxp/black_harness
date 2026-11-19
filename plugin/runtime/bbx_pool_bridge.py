@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 
+from bbx_codex_pool import control
 from bbx_pool_home import PROFILE_READER, PROFILE_WORKER, codex_flags, get_config_dir, read_json, write_private
 from bbx_pool_policy import SessionState
 from bbx_pool_turn import ACTIONS, ANOMALIES, instructions, role_settings
@@ -75,17 +76,24 @@ def record(action, rc, elapsed, workspace="", rollout="", metrics=None, astra=Fa
 def run(args):
     home = Path(os.environ["CODEX_HOME"])
     start = time.monotonic()
+    schema = read_json(args.schema) if args.schema else None
+    if args.schema and not isinstance(schema, dict):
+        print("RECEIPT_SCHEMA_INVALID", file=sys.stderr)
+        return 70
     request = {
         "role": args.role, "cwd": args.cwd, "repo": args.repo, "session_id": args.session,
         "effort": args.effort, "prompt": args.prompt.read_text(encoding="utf-8"),
-        "output_schema": read_json(args.schema) if args.schema else None,
+        "output_schema": schema,
     }
     child = subprocess.run(
         [sys.executable, "-B", str(RUNTIME / "bbx_codex_pool.py"), "run",
          "--codex", args.codex, "--home", str(home)],
         input=json.dumps(request, ensure_ascii=False), text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
-    result = json.loads(child.stdout) if child.returncode == 0 else {"status": 75}
+    try:
+        result = json.loads(child.stdout) if child.returncode == 0 else {"status": 75}
+    except ValueError:
+        result = {"status": 75}
     if result.get("fallback"):
         rc, rollout, metrics = fallback(args, home)
     else:
@@ -110,7 +118,9 @@ def main():
         print(json.dumps(summarize_probe_stats(), ensure_ascii=False, separators=(",", ":")))
         return 0
     if sys.argv[1:2] == ["probe-event"]:
+        status = control(Path(get_config_dir()), "status")
         record("pool_probe", int(sys.argv[2]), 0)
+        print("running" if status.get("running") and not status.get("stopping") else "offline")
         return 0
     parser = argparse.ArgumentParser()
     parser.add_argument("--codex", required=True)
