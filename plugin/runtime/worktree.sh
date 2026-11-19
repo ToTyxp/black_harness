@@ -844,16 +844,16 @@ with bbx_schema.acquire_shared_locks(repo_real):
     else:
         head_now = subprocess.check_output(["git", "-C", repo_real, "rev-parse", "HEAD"], text=True).strip()
         dirty = subprocess.check_output(
-            ["git", "-C", repo_real, "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"],
+            ["git", "-C", repo_real, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no"],
             text=True,
         ).strip()
-        if head_now != cur_main or dirty:
-            subprocess.check_call(["git", "-C", repo_real, "update-ref", f"refs/bbx/ready/{landed_oid}", landed_oid])
-            sys.stderr.write(
-                f"LAND_AGILE_STAGED: Checked-out main has uncommitted changes; staged verified candidate at refs/bbx/ready/{landed_oid}\n"
-            )
+        if head_now != cur_main or dirty or subprocess.call(
+            ["git", "-C", repo_real, "merge", "--ff-only", "--quiet", landed_oid]
+        ) != 0:
+            ready_ref = f"refs/bbx/ready/{landed_oid}"
+            subprocess.check_call(["git", "-C", repo_real, "update-ref", ready_ref, landed_oid])
+            sys.stderr.write(f"LAND_AGILE_STAGED: Checked-out main could not fast-forward; staged verified candidate at {ready_ref}\n")
             sys.exit(78)
-        subprocess.check_call(["git", "-C", repo_real, "merge", "--ff-only", "--quiet", landed_oid])
 
     marker = {"dispatch_id": disp["dispatch_id"], "landed_oid": landed_oid, "base_sha": disp["base_sha"]}
     if cur_main != disp["base_sha"]:
