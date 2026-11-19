@@ -1050,6 +1050,19 @@ def validate_dispatch_envelope(
     return {**payload, "intent": intent, "objective": objective}
 
 
+def _validate_receipt_checks(checks: list, acceptance_checks: list) -> None:
+    req_ids = [str(c["id"]) for c in acceptance_checks]
+    got_ids = [str(c.get("id")) for c in checks if isinstance(c, dict)]
+    if sorted(got_ids) != sorted(req_ids) or len(got_ids) != len(set(got_ids)):
+        raise SchemaError(
+            "ACCEPTANCE_ID_MISMATCH",
+            f"Receipt check IDs {got_ids} do not match required unique IDs {req_ids}",
+            72,
+        )
+    if not all(bool(c.get("passed")) for c in checks):
+        raise SchemaError("ACCEPTANCE_CHECK_FAILED", "Completed receipt contains failed acceptance check", 72)
+
+
 def validate_receipt_envelope(
     payload: Any,
     *,
@@ -1131,16 +1144,7 @@ def validate_receipt_envelope(
                     71,
                 )
         if payload["state"] == "completed":
-            req_ids = [str(c["id"]) for c in expected_dispatch.get("acceptance_checks") or []]
-            got_ids = [str(c.get("id")) for c in ver["checks"] if isinstance(c, dict)]
-            if sorted(got_ids) != sorted(req_ids) or len(got_ids) != len(set(got_ids)):
-                raise SchemaError(
-                    "ACCEPTANCE_ID_MISMATCH",
-                    f"Receipt check IDs {got_ids} do not match required unique IDs {req_ids}",
-                    72,
-                )
-            if not all(bool(c.get("passed")) for c in ver["checks"]):
-                raise SchemaError("ACCEPTANCE_CHECK_FAILED", "Completed receipt contains failed acceptance check", 72)
+            _validate_receipt_checks(ver["checks"], expected_dispatch.get("acceptance_checks") or [])
 
     if payload["state"] == "completed":
         if not HEX40_RE.match(str(payload["head_sha"])):
