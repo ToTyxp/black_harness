@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""On-demand local broker for one Codex app-server process."""
+
+import argparse
+import asyncio
+from contextlib import suppress
+import hmac
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+from bbx_pool_home import get_config_dir, lock_file, read_json, write_json
+from bbx_pool_rpc import AppServer, MESSAGE_LIMIT, RpcError
+from bbx_pool_turn import Turn
+
+STATE = "pool_state.json"
+SOCKET_NAME = "pool.sock"
+SOCKET_LIMIT = 90
+STARTUP_SEC = 22
+
+
+def socket_location(config):
+    path = config / SOCKET_NAME
+    if len(os.fsencode(path)) <= SOCKET_LIMIT:
+        return path
+    directory = Path(tempfile.mkdtemp(prefix="bbx-pool-", dir="/tmp"))
+    return directory / SOCKET_NAME
+
+
+def remove_socket(path, config):
+    if path == config / SOCKET_NAME:
+        path.unlink(missing_ok=True)
+    elif (path.name == SOCKET_NAME and path.parent.name.startswith("bbx-pool-")
+          and path.parent.parent.resolve() == Path("/tmp").resolve()):
+        if path.parent.is_dir() and not path.parent.is_symlink():
+            path.unlink(missing_ok=True)
+            path.parent.rmdir()
+
+
+def socket_exchange(config, request, timeout):
+    state = read_json(config / STATE, {})
+    if not state:
+        raise ConnectionError("Codex pool is offline")
+    path = Path(state["socket_path"])
+    mode = path.lstat()
+    if mode.st_uid != os.getuid() or not stat.S_ISSOCK(mode.st_mode) or stat.S_IMODE(mode.st_mode) != 0o600:
+        raise ConnectionError("Invalid Codex pool socket")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(timeout)
+        client.connect(str(path))
+        client.sendall((json.dumps({**request, "token": state["token"]}, ensure_ascii=False) + "\n").encode())
+        with client.makefile("rb") as stream:
+            return json.loads(stream.readline(MESSAGE_LIMIT))
+
+
+def control(config, action):
+    try:
+        return socket_exchange(config, {"action": action}, 2)
+    except (OSError, KeyError, ValueError):
+        return {"running": False}
+
+
+def start_pool(config, executable, home):
+    with lock_file(config / ".pool-launch.lock"):
+        status = control(config, "status")
+        if status["running"] and not status["stopping"]:
+            if status["gateway_revision"] == gateway_revision(home):
+                return True
+            if status["active_turns"]:
+                return True
+            control(config, "stop")
+            wait_for_exit(config, STARTUP_SEC)
+        env = dict(os.environ, CODEX_BLACKBOX_CONFIG_DIR=str(config))
+        process = subprocess.Popen(
+            [sys.executable, "-B", str(Path(__file__).resolve()), "serve", "--codex", executable, "--home", str(home)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cwd=config, start_new_session=True, env=env,
+        )
+        deadline = time.monotonic() + STARTUP_SEC
+        while time.monotonic() < deadline:
+            status = control(config, "status")
+            if status["running"] and not status["stopping"]:
+                return False
+            if process.poll() is not None:
+                break
+            time.sleep(0.02)
+        return None
+
+
+def gateway_revision(home):
+    return (home / ".env").stat().st_mtime_ns
+
+
+def wait_for_exit(config, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with lock_file(config / ".pool-daemon.lock", nonblocking=True):
+                return True
+        except BlockingIOError:
+            time.sleep(0.05)
+    return False
+
+
+class Broker:
+    def __init__(self, config, executable, home):
+        self.config = config
+        self.executable = executable
+        self.home = home
+        self.rpc = AppServer()
+        self.token = secrets.token_urlsafe(32)
+        self.idle = float(os.environ.get("BBX_POOL_IDLE_SEC", "1800"))
+        self.revision = gateway_revision(home)
+        self.last_activity = time.monotonic()
+        self.active = 0
+        self.stopping = False
+        self.changed = asyncio.Event()
+
+    async def session(self, reader, writer):
+        try:
+            request = json.loads(await asyncio.wait_for(reader.readline(), 5))
+            if not hmac.compare_digest(str(request.get("token", "")).encode(), self.token.encode()):
+                return
+            action = request.get("action")
+            if action in ("status", "stop"):
+                if action == "stop":
+                    self.request_stop()
+                response = {"running": True, "active_turns": self.active, "stopping": self.stopping,
+                            "pid": os.getpid(), "gateway_revision": self.revision}
+            elif action == "run" and not self.stopping:
+                response = await self.run_turn(request, reader)
+            else:
+                response = {"status": 69, "fallback": True}
+            writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode())
+            await writer.drain()
+        except (OSError, ValueError, TimeoutError, KeyError):
+            pass
+        finally:
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
+
+    async def run_turn(self, request, reader):
+        self.active += 1
+        self.changed.set()
+        task = disconnect = None
+        try:
+            turn = Turn(self.rpc, self.config, request)
+            task = asyncio.create_task(turn.run())
+            disconnect = asyncio.create_task(reader.read(1))
+            await asyncio.wait((task, disconnect), return_when=asyncio.FIRST_COMPLETED)
+            if task.done():
+                return task.result()
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            return {"status": 75}
+        except (OSError, TypeError, ValueError, KeyError):
+            return {"status": 64}
+        finally:
+            if disconnect:
+                disconnect.cancel()
+            self.active -= 1
+            self.last_activity = time.monotonic()
+            self.changed.set()
+
+    def request_stop(self):
+        self.stopping = True
+        self.changed.set()
+
+    async def run(self):
+        try:
+            with lock_file(self.config / ".pool-daemon.lock", nonblocking=True):
+                await self.serve()
+        except (BlockingIOError, OSError, RpcError, TimeoutError):
+            return 69
+        return 0
+
+    async def serve(self):
+        state_path = self.config / STATE
+        previous = read_json(state_path, {})
+        if previous.get("socket_path"):
+            with suppress(OSError):
+                remove_socket(Path(previous["socket_path"]), self.config)
+        state_path.unlink(missing_ok=True)
+        path = socket_location(self.config)
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, self.request_stop)
+        try:
+            await self.rpc.start(self.executable, self.home)
+            async with await asyncio.start_unix_server(self.session, path, limit=MESSAGE_LIMIT):
+                path.chmod(0o600)
+                write_json(state_path, {"socket_path": str(path), "pid": os.getpid(),
+                                        "token": self.token, "codex": self.executable})
+                while self.active or not self.stopping:
+                    self.changed.clear()
+                    if not self.active and self.rpc.reader.done():
+                        break
+                    remaining = self.idle - (time.monotonic() - self.last_activity)
+                    if not self.active and remaining <= 0:
+                        break
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self.changed.wait(), min(remaining, 1) if not self.active else 1)
+        finally:
+            state_path.unlink(missing_ok=True)
+            try:
+                await self.rpc.close()
+            finally:
+                with suppress(OSError):
+                    remove_socket(path, self.config)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("status", "stop", "restart", "serve", "run"))
+    parser.add_argument("--codex")
+    parser.add_argument("--home", type=Path)
+    parser.add_argument("--wait", type=float, default=0)
+    args = parser.parse_args()
+    config = Path(get_config_dir())
+    home = (args.home or config / "codex-home").resolve()
+    state = read_json(config / STATE, {})
+    executable = args.codex or state.get("codex") or "codex"
+    if args.action == "serve":
+        os.umask(0o077)
+        return asyncio.run(Broker(config, executable, home).run())
+    if args.action == "run":
+        request = json.load(sys.stdin)
+        hit = start_pool(config, executable, home)
+        if hit is None:
+            print(json.dumps({"status": 69, "fallback": True}))
+            return 0
+        try:
+            timeout = float(os.environ.get("CODEX_MAX_WALL_SEC", "900")) + 45
+            result = socket_exchange(config, {**request, "action": "run"}, timeout)
+        except (OSError, ValueError, KeyError):
+            result = {"status": 75, "fallback": False}
+        result.setdefault("metrics", {})["pool_hit"] = hit
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+
+    if args.action in ("stop", "restart"):
+        status = control(config, "stop")
+        if args.action == "restart" or args.wait:
+            if not wait_for_exit(config, args.wait or STARTUP_SEC):
+                print(json.dumps(status))
+                return 75
+        if args.action == "restart":
+            start_pool(config, executable, home)
+        else:
+            print(json.dumps(status))
+            return 0
+    status = control(config, "status")
+    print(json.dumps(status))
+    return 69 if args.action == "restart" and not status["running"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
