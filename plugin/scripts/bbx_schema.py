@@ -643,6 +643,10 @@ def _parse_first_parent_chain(rows: Sequence[str], base_sha: str, tip_sha: str, 
 
 def _diff_trees_all_entries(repo_dir: str, parent_sha: str, child_sha: str) -> List[Tuple[str, str, str]]:
     """Return list of (status, new_mode, rel_path) across explicit parent_tree -> child_tree including both rename ends."""
+    return [(status, mode, path) for status, mode, path, _ in _diff_trees_all_entries_with_oid(repo_dir, parent_sha, child_sha)]
+
+
+def _diff_trees_all_entries_with_oid(repo_dir: str, parent_sha: str, child_sha: str) -> List[Tuple[str, str, str, str]]:
     raw = subprocess.check_output(
         [
             "git",
@@ -664,13 +668,14 @@ def _diff_trees_all_entries(repo_dir: str, parent_sha: str, child_sha: str) -> L
     if not raw:
         return []
     tokens = raw.split(b"\x00")
-    entries: List[Tuple[str, str, str]] = []
+    entries: List[Tuple[str, str, str, str]] = []
     i = 0
     while i < len(tokens) and tokens[i]:
         meta = tokens[i].decode("utf-8", errors="replace")
         # format: :oldmode newmode oldsha newsha status
         mparts = meta.lstrip(":").split()
         new_mode = mparts[1] if len(mparts) >= 2 else "100644"
+        new_oid = mparts[3] if len(mparts) >= 4 else ""
         status = mparts[4] if len(mparts) >= 5 else "M"
         st_code = status[0]
         i += 1
@@ -678,12 +683,12 @@ def _diff_trees_all_entries(repo_dir: str, parent_sha: str, child_sha: str) -> L
             old_p = tokens[i].decode("utf-8", errors="replace")
             new_p = tokens[i + 1].decode("utf-8", errors="replace")
             i += 2
-            entries.append((f"{st_code}_OLD", "000000", old_p))
-            entries.append((f"{st_code}_NEW", new_mode, new_p))
+            entries.append((f"{st_code}_OLD", "000000", old_p, ""))
+            entries.append((f"{st_code}_NEW", new_mode, new_p, new_oid))
         else:
             p = tokens[i].decode("utf-8", errors="replace")
             i += 1
-            entries.append((st_code, new_mode, p))
+            entries.append((st_code, new_mode, p, new_oid))
     return entries
 
 
@@ -703,6 +708,81 @@ def _symlink_target_error(rel_path: str, target: str) -> Optional[str]:
     return None
 
 
+def _read_batch_blob(proc: subprocess.Popen[bytes], oid: str) -> str:
+    assert proc.stdin is not None and proc.stdout is not None
+    object_id = oid.encode("ascii")
+    # Read each reply before sending the next request so either pipe can fill safely.
+    proc.stdin.write(object_id + b"\n")
+    proc.stdin.flush()
+    header = proc.stdout.readline()
+    if header == object_id + b" missing\n":
+        raise ValueError(f"Missing Git blob {oid}")
+    parts = header.removesuffix(b"\n").split(b" ")
+    if not header.endswith(b"\n") or len(parts) != 3 or parts[:2] != [object_id, b"blob"] or not parts[2].isdigit():
+        raise ValueError(f"Invalid cat-file batch header for {oid}: {header!r}")
+
+    remaining = int(parts[2])
+    content = bytearray()
+    while remaining:
+        chunk = proc.stdout.read(min(remaining, 64 * 1024))
+        if not chunk:
+            raise EOFError(f"Incomplete cat-file batch payload for {oid}")
+        content.extend(chunk)
+        remaining -= len(chunk)
+    if proc.stdout.read(1) != b"\n":
+        raise ValueError(f"Missing cat-file batch payload terminator for {oid}")
+    return content.decode("utf-8", errors="replace")
+
+
+def _audit_tip_entries(
+    repo_dir: str, tip_sha: str, allowed_patterns: Sequence[str], protected_patterns: Sequence[str],
+    touched_paths: set[str], allow_root_files: bool,
+) -> List[Tuple[str, str]]:
+    raw = subprocess.check_output(["git", "-C", repo_dir, "-c", "core.quotepath=false", "ls-tree", "-r", "-z", tip_sha])
+    entries = []
+    for record in raw.split(b"\x00"):
+        if not record:
+            continue
+        meta, path = record.split(b"\t", 1)
+        mode, _, oid = meta.split()
+        if mode == b"160000":
+            continue
+        rel_p = path.decode("utf-8", errors="replace")
+        ok, _ = check_path_scope(rel_p, allowed_patterns, protected_patterns, allow_root_files=allow_root_files)
+        if (ok or rel_p in touched_paths) and not rel_p.startswith("openspec/"):
+            entries.append((rel_p, oid.decode("ascii")))
+    return entries
+
+
+def _audit_object_contents(
+    repo_dir: str, checks: Sequence[str | Tuple[str, str, str]], tip_entries: Sequence[Tuple[str, str]],
+) -> List[str]:
+    if not tip_entries and all(isinstance(check, str) for check in checks):
+        return [check for check in checks if isinstance(check, str)]
+
+    violations = []
+    cmd = ["git", "-C", repo_dir, "cat-file", "--batch"]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        for check in checks:
+            if isinstance(check, str):
+                violations.append(check)
+                continue
+            csha, rel_p, oid = check
+            target = _read_batch_blob(proc, oid).replace("\r\n", "\n").replace("\r", "\n")
+            sym_err = _symlink_target_error(rel_p, target)
+            if sym_err:
+                violations.append(f"[{csha[:10]}] {sym_err}")
+        for rel_p, oid in tip_entries:
+            for idx, ln in enumerate(_read_batch_blob(proc, oid).splitlines(), 1):
+                if RESIDUAL_TODO_RE.search(ln):
+                    violations.append(f"RESIDUAL_TODO: {rel_p}:{idx}:{ln.strip()}")
+                if RESIDUAL_DEBT_RE.search(ln):
+                    violations.append(f"RESIDUAL_DEBT: {rel_p}:{idx}:{ln.strip()}")
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
+    return violations
+
+
 def audit_commit_chain(
     repo_dir: str,
     base_sha: str,
@@ -712,52 +792,37 @@ def audit_commit_chain(
     *,
     fail_on_smells: bool = False,
     allow_root_files: bool = False,
+    commits: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     if not allowed_patterns:
         raise SchemaError("EMPTY_ALLOWED_SCOPE", "Allowed Scope list cannot be empty", 65)
 
-    commits = verify_single_parent_chain(repo_dir, base_sha, tip_sha, allow_empty=False)
-    violations: List[str] = []
+    chain = verify_single_parent_chain(repo_dir, base_sha, tip_sha, allow_empty=False) if commits is None else list(commits)
+    if not chain:
+        raise SchemaError("EMPTY_CHAIN", "No commits to audit", 66)
+    # Keep pending symlink checks in the same order as the diagnostics found during the diff walk.
+    checks: List[str | Tuple[str, str, str]] = []
     touched_paths: set[str] = set()
 
     prev = base_sha
-    for csha in commits:
-        entries = _diff_trees_all_entries(repo_dir, prev, csha)
+    for csha in chain:
+        entries = _diff_trees_all_entries_with_oid(repo_dir, prev, csha)
         if not entries:
-            violations.append(f"EMPTY_COMMIT_DIFF: commit {csha[:10]} has zero tree changes relative to parent")
-        for st_code, new_mode, rel_p in entries:
+            checks.append(f"EMPTY_COMMIT_DIFF: commit {csha[:10]} has zero tree changes relative to parent")
+        for st_code, new_mode, rel_p, new_oid in entries:
             touched_paths.add(rel_p)
             ok, reason = check_path_scope(rel_p, allowed_patterns, protected_patterns, allow_root_files=allow_root_files)
             if not ok:
-                violations.append(f"[{csha[:10]}:{st_code}] {reason}")
+                checks.append(f"[{csha[:10]}:{st_code}] {reason}")
                 continue
             if new_mode == "120000" and st_code != "D":
-                sym_err = _verify_safe_symlink_in_commit(repo_dir, csha, rel_p)
-                if sym_err:
-                    violations.append(f"[{csha[:10]}] {sym_err}")
+                checks.append((csha, rel_p, new_oid))
             if new_mode == "160000":
-                violations.append(f"[{csha[:10]}] SUBMODULE_FORBIDDEN: gitlink mode 160000 not permitted ({rel_p})")
+                checks.append(f"[{csha[:10]}] SUBMODULE_FORBIDDEN: gitlink mode 160000 not permitted ({rel_p})")
         prev = csha
 
-    # Full snapshot check at tip_sha across all touched + existing files matching allowed_patterns
-    tip_files = subprocess.check_output(
-        ["git", "-C", repo_dir, "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", tip_sha],
-        text=True,
-    ).splitlines()
-    for rel_p in tip_files:
-        ok, _ = check_path_scope(rel_p, allowed_patterns, protected_patterns, allow_root_files=allow_root_files)
-        if not ok and rel_p not in touched_paths:
-            continue
-        if rel_p.startswith("openspec/"):
-            continue
-        txt = subprocess.check_output(
-            ["git", "-C", repo_dir, "show", f"{tip_sha}:{rel_p}"], text=True, errors="replace"
-        )
-        for idx, ln in enumerate(txt.splitlines(), 1):
-            if RESIDUAL_TODO_RE.search(ln):
-                violations.append(f"RESIDUAL_TODO: {rel_p}:{idx}:{ln.strip()}")
-            if RESIDUAL_DEBT_RE.search(ln):
-                violations.append(f"RESIDUAL_DEBT: {rel_p}:{idx}:{ln.strip()}")
+    tip_entries = _audit_tip_entries(repo_dir, tip_sha, allowed_patterns, protected_patterns, touched_paths, allow_root_files)
+    violations = _audit_object_contents(repo_dir, checks, tip_entries)
 
     added_lines = subprocess.check_output(
         ["git", "-C", repo_dir, "-c", "core.quotepath=false", "diff", "--no-renames", "-U0", base_sha, tip_sha],
@@ -774,7 +839,7 @@ def audit_commit_chain(
 
     return {
         "ok": len(violations) == 0,
-        "commits": commits,
+        "commits": chain,
         "touched_paths": sorted(touched_paths),
         "violations": violations,
         "smell_warnings": smell_hits,

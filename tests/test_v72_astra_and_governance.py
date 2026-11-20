@@ -1,5 +1,5 @@
 from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -559,6 +560,106 @@ class CommitRangeTests(unittest.TestCase):
             with self.subTest(code=code), self.assertRaises(bbx_schema.SchemaError) as error:
                 bbx_schema.validate_commit_range_schema(str(self.repo), sequence)
             self.assertEqual((error.exception.code, error.exception.exit_code), (code, 69))
+
+
+    def test_audit_batches_transient_symlinks_and_tip_content_with_prevalidated_commits(self):
+        data, docs, outside = (self.repo / path for path in ("data", "openspec", "outside"))
+        for directory in (data, docs, outside):
+            directory.mkdir()
+        todo = b"TODO" + b"(codex)"
+        debt = b"@coupling" + b"-debt"
+        (data / "baseline.txt").write_bytes(todo)
+        (outside / "baseline.txt").write_bytes(todo)
+        base = self.commit("baseline text")
+
+        escaping = data / "temp-link"
+        escaping.symlink_to("../../outside")
+        first = self.commit("add escaping symlink")
+        error = bbx_schema._verify_safe_symlink_in_commit(str(self.repo), first, "data/temp-link")
+        self.assertIn("SYMLINK_ESCAPE", error)
+        self.assertEqual(bbx_schema._diff_trees_all_entries(str(self.repo), base, first), [
+            ("A", "120000", "data/temp-link"),
+        ])
+
+        escaping.unlink()
+        (data / "empty.txt").touch()
+        (data / "binary.bin").write_bytes(b"\xff\x00" * (128 * 1024) + b"\n" + todo + b"\n")
+        unusual = data / "file\twith\nseparators.txt"
+        unusual.write_bytes(b"line one\r\n" + debt)
+        (docs / "plan.md").write_bytes(todo)
+        (outside / "changed.txt").write_bytes(todo)
+        second = self.commit("delete symlink and add content")
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{base},data/gitlink")
+        self.git("commit", "--quiet", "-m", commit_card("add gitlink"))
+        tip = self.git("rev-parse", "HEAD")
+        sequence = (first, second, tip)
+        with patch.object(subprocess, "Popen", wraps=subprocess.Popen) as spawn, \
+                patch.object(bbx_schema, "verify_single_parent_chain") as verify:
+            audit = bbx_schema.audit_commit_chain(str(self.repo), base, tip, ["data/**", "openspec/**"], [], commits=sequence)
+        verify.assert_not_called()
+        commands = [call.args[0][3:] for call in spawn.call_args_list]
+        self.assertEqual([cmd for cmd in commands if cmd[0] == "cat-file"], [["cat-file", "--batch"]])
+        self.assertIn(["-c", "core.quotepath=false", "ls-tree", "-r", "-z", tip], commands)
+        self.assertFalse(any(cmd[0] == "show" for cmd in commands))
+        self.assertEqual(audit["commits"], list(sequence))
+        self.assertFalse(audit["ok"])
+        self.assertEqual(audit["violations"], [
+            f"[{first[:10]}] {error}",
+            f"[{second[:10]}:A] OUT_OF_SCOPE: 'outside/changed.txt' is not covered by any Allowed Scope rule",
+            f"[{tip[:10]}] SUBMODULE_FORBIDDEN: gitlink mode 160000 not permitted (data/gitlink)",
+            f"RESIDUAL_TODO: data/baseline.txt:1:{todo.decode()}",
+            f"RESIDUAL_TODO: data/binary.bin:2:{todo.decode()}",
+            f"RESIDUAL_DEBT: {unusual.relative_to(self.repo)}:2:{debt.decode()}",
+            f"RESIDUAL_TODO: outside/changed.txt:1:{todo.decode()}",
+        ])
+
+    def test_audit_empty_prevalidated_chain_and_no_pending_blobs(self):
+        path = self.repo / "tracked.txt"
+        path.write_text("content", encoding="utf-8")
+        first = self.commit("add file")
+        path.unlink()
+        tip = self.commit("delete file")
+        with patch.object(subprocess, "Popen", wraps=subprocess.Popen) as spawn, \
+                patch.object(bbx_schema, "verify_single_parent_chain") as verify:
+            with self.assertRaises(bbx_schema.SchemaError) as error:
+                bbx_schema.audit_commit_chain(str(self.repo), first, tip, [path.name], [], commits=[])
+            self.assertEqual((error.exception.code, error.exception.exit_code), ("EMPTY_CHAIN", 66))
+            spawn.assert_not_called()
+            audit = bbx_schema.audit_commit_chain(str(self.repo), first, tip, [path.name], [], commits=[tip])
+            verify.assert_not_called()
+        self.assertTrue(audit["ok"])
+        self.assertFalse(any("cat-file" in call.args[0] for call in spawn.call_args_list))
+
+
+class BatchBlobTests(unittest.TestCase):
+    def test_blob_batch_frames_fragmented_binary_payloads_and_empty_files(self):
+        class FragmentedRead(BytesIO):
+            def read(self, size):
+                return super().read(min(size, 2))
+
+        first, empty = "a" * 40, "b" * 40
+        proc = SimpleNamespace(
+            stdin=BytesIO(), stdout=FragmentedRead(f"{first} blob 5\n".encode() + b"a\xff\x00b\n\n" + f"{empty} blob 0\n\n".encode()),
+        )
+        self.assertEqual(bbx_schema._read_batch_blob(proc, first), "a\ufffd\x00b\n")
+        self.assertEqual(bbx_schema._read_batch_blob(proc, empty), "")
+        self.assertEqual(proc.stdin.getvalue(), f"{first}\n{empty}\n".encode())
+
+    def test_blob_batch_rejects_missing_object_and_invalid_frames(self):
+        oid = "a" * 40
+        cases = (
+            (f"{oid} missing\n", ValueError, "Missing Git blob"),
+            (f"{oid} blob -1\n", ValueError, "Invalid cat-file batch header"),
+            (f"{oid} blob 0", ValueError, "Invalid cat-file batch header"),
+            (f"{'b' * 40} blob 0\n", ValueError, "Invalid cat-file batch header"),
+            (f"{oid} tree 0\n", ValueError, "Invalid cat-file batch header"),
+            (f"{oid} blob 10\nshort", EOFError, "Incomplete cat-file batch payload"),
+            (f"{oid} blob 0\n!", ValueError, "Missing cat-file batch payload terminator"),
+            (f"{oid} blob 0\n", ValueError, "Missing cat-file batch payload terminator"),
+        )
+        for response, error, message in cases:
+            with self.subTest(response=response), self.assertRaisesRegex(error, message):
+                bbx_schema._read_batch_blob(SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(response.encode())), oid)
 
 
 class ScopeTests(unittest.TestCase):
