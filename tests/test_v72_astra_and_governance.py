@@ -382,20 +382,47 @@ for (const mode of ['paused', 'active']) {
 
     def test_run_net_speed_parses_curl_metrics_and_errors(self):
         ok_proc = subprocess.CompletedProcess(
-            args=["curl"], returncode=0, stdout="200 0.032 0.085 12500000 2000000\n", stderr=""
+            args=["curl"], returncode=0, stdout="200 0.032 0.085 12500000 1000000\n", stderr=""
         )
-        with patch.object(bbx_ctl.subprocess, "run", return_value=ok_proc):
+        with patch.object(bbx_ctl.subprocess, "run", return_value=ok_proc) as mocked:
             res = bbx_ctl.run_net_speed()
+        argv = mocked.call_args.args[0]
+        self.assertNotIn("-L", argv)
+        self.assertIn("--proto", argv)
+        self.assertEqual(argv[argv.index("--proto") + 1], "=https")
         self.assertTrue(res["ok"])
         self.assertEqual(res["connect_ms"], 32.0)
         self.assertEqual(res["ping_ms"], 85.0)
         self.assertEqual(res["down_mbps"], 100.0)
-        self.assertEqual(res["bytes"], 2000000)
+        self.assertEqual(res["bytes"], 1000000)
+
+        empty_proc = subprocess.CompletedProcess(
+            args=["curl"], returncode=0, stdout="200 0.01 0.02 0 0\n", stderr=""
+        )
+        with patch.object(bbx_ctl.subprocess, "run", return_value=empty_proc):
+            self.assertEqual(bbx_ctl.run_net_speed(), {"ok": False, "error": "NET_SPEED_HTTP_ERROR"})
+
+        self.assertEqual(
+            bbx_ctl.run_net_speed(url="http://example.invalid/test"),
+            {"ok": False, "error": "NET_SPEED_INVALID_URL"},
+        )
 
         timeout_proc = subprocess.CompletedProcess(args=["curl"], returncode=28, stdout="", stderr="timeout")
         with patch.object(bbx_ctl.subprocess, "run", return_value=timeout_proc):
             err = bbx_ctl.run_net_speed()
         self.assertEqual(err, {"ok": False, "error": "NET_SPEED_TIMEOUT"})
+
+    def test_tail_jsonl_reader_handles_chunk_boundaries_and_cap(self):
+        p = self.root / "tail.jsonl"
+        lines = [f'{{"idx":{i},"pad":"{"x" * 40}"}}' for i in range(40)]
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        full = list(bbx_ctl._iter_jsonl_lines_reverse(p, max_bytes=100000, chunk_size=64))
+        self.assertEqual(full, list(reversed(lines)))
+        capped = list(bbx_ctl._iter_jsonl_lines_reverse(p, max_bytes=300, chunk_size=64))
+        self.assertTrue(1 <= len(capped) < len(lines))
+        self.assertEqual(capped[0], lines[-1])
+        for item in capped:
+            json.loads(item)
 
     def test_pool_turn_snapshot_excludes_tool_time_and_hides_paths(self):
         runtime_dir = str(ROOT / "plugin" / "runtime")
@@ -408,6 +435,10 @@ for (const mode of ['paused', 'active']) {
             request={"cwd": str(self.workspace), "role": "sol", "prompt": "secret prompt"},
         )
         turn.started = 100.0
+        turn.metrics["output_tokens"] = 50
+        with patch.object(bbx_pool_turn.time, "monotonic", return_value=100.1):
+            warmup = turn.snapshot()
+        self.assertEqual(warmup["tok_per_sec"], 0.0)
         turn.tool_exec_sec = 2.0
         turn.command_exec_started = 105.0
         turn.metrics["output_tokens"] = 400

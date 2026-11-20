@@ -163,7 +163,42 @@ SPEED_ACTIONS = frozenset({
     "plan_audit_run",
     "pool_probe",
 })
-NET_SPEED_DEFAULT_URL = "https://speed.cloudflare.com/__down?bytes=2000000"
+NET_SPEED_DEFAULT_URL = "https://speed.cloudflare.com/__down?bytes=1000000"
+EVENT_TAIL_MAX_BYTES = 1024 * 1024
+EVENT_TAIL_CHUNK_BYTES = 65536
+
+
+def _iter_jsonl_lines_reverse(
+    path: Path,
+    max_bytes: int = EVENT_TAIL_MAX_BYTES,
+    chunk_size: int = EVENT_TAIL_CHUNK_BYTES,
+):
+    """Yield lines from EOF backwards without loading multi-MB logs into memory."""
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            pos = fh.tell()
+            budget = max_bytes
+            carry = b""
+            truncated = False
+            while pos > 0 and budget > 0:
+                step = min(chunk_size, pos, budget)
+                pos -= step
+                budget -= step
+                fh.seek(pos)
+                data = fh.read(step)
+                buf = data + carry
+                parts = buf.split(b"\n")
+                carry = parts[0]
+                for raw in reversed(parts[1:]):
+                    if raw.strip():
+                        yield raw.decode("utf-8", errors="replace")
+            if pos > 0:
+                truncated = True
+            if carry.strip() and not truncated:
+                yield carry.decode("utf-8", errors="replace")
+    except OSError:
+        return
 
 
 def _safe_float(value: object, default: float = 0.0) -> float:
@@ -232,12 +267,8 @@ def _collect_recent_codex_runs(repo_hash: str, limit: int = 20) -> List[Dict[str
     )[:3]
     runs: List[Dict[str, Any]] = []
     for path in files:
-        try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            continue
-        for raw_line in reversed(lines):
-            if not raw_line.strip():
+        for raw_line in _iter_jsonl_lines_reverse(path):
+            if not any(act in raw_line for act in SPEED_ACTIONS):
                 continue
             try:
                 ev = json.loads(raw_line)
@@ -297,15 +328,21 @@ def collect_throughput(workspace: str) -> Dict[str, Any]:
     }
 
 
-def run_net_speed(url: Optional[str] = None, timeout_sec: float = 8.0) -> Dict[str, Any]:
-    target = (url or os.environ.get("BBX_NET_SPEED_URL") or NET_SPEED_DEFAULT_URL).strip()
+def run_net_speed(url: Optional[str] = None, timeout_sec: float = 6.0) -> Dict[str, Any]:
+    selftest = os.environ.get("CODEX_BLACKBOX_SELFTEST") == "1"
+    env_url = os.environ.get("BBX_NET_SPEED_URL", "").strip() if selftest else ""
+    target = (url or env_url or NET_SPEED_DEFAULT_URL).strip()
+    if not target.startswith("https://") and not (selftest and target.startswith("http://")):
+        return {"ok": False, "error": "NET_SPEED_INVALID_URL"}
     curl_bin = "/usr/bin/curl" if os.path.isfile("/usr/bin/curl") else "curl"
+    proto = "=http,https" if selftest else "=https"
     try:
         proc = subprocess.run(
             [
                 curl_bin,
                 "-sS",
-                "-L",
+                "--proto",
+                proto,
                 "-o",
                 os.devnull,
                 "--max-time",
@@ -338,7 +375,12 @@ def run_net_speed(url: Optional[str] = None, timeout_sec: float = 8.0) -> Dict[s
     except ValueError:
         return {"ok": False, "error": "NET_SPEED_PARSE_FAILED"}
 
-    if http_code < 200 or http_code >= 400 or not all(math.isfinite(v) and v >= 0 for v in (connect_sec, ttfb_sec, speed_bps)):
+    if (
+        http_code < 200
+        or http_code >= 400
+        or size_bytes <= 0
+        or not all(math.isfinite(v) and v >= 0 for v in (connect_sec, ttfb_sec, speed_bps))
+    ):
         return {"ok": False, "error": "NET_SPEED_HTTP_ERROR"}
 
     return {
@@ -346,8 +388,8 @@ def run_net_speed(url: Optional[str] = None, timeout_sec: float = 8.0) -> Dict[s
         "ping_ms": round(ttfb_sec * 1000.0, 1),
         "connect_ms": round(connect_sec * 1000.0, 1),
         "down_mbps": round(speed_bps * 8.0 / 1_000_000.0, 2),
-        "bytes": max(0, size_bytes),
-        "tested_at": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S UTC"),
+        "bytes": size_bytes,
+        "tested_at": dt.datetime.now().astimezone().strftime("%H:%M:%S"),
     }
 
 

@@ -165,9 +165,9 @@ class Turn:
         in_tool = self.command_exec_started is not None
         if in_tool:
             tool_exec_sec += max(now - self.command_exec_started, 0.0)
-        gen_sec = max(elapsed - tool_exec_sec, 0.001)
+        gen_raw = max(elapsed - tool_exec_sec, 0.0)
         out_tokens = int(self.metrics.get("output_tokens") or 0)
-        tok_per_sec = round(out_tokens / gen_sec, 2) if out_tokens > 0 else 0.0
+        tok_per_sec = round(out_tokens / gen_raw, 2) if (out_tokens > 0 and gen_raw >= 0.25) else 0.0
         resolved_tier = self.metrics.get("resolved_tier") or "unknown"
         tier = resolved_tier if resolved_tier != "unknown" else self.tier
         return {
@@ -177,7 +177,7 @@ class Turn:
             "readonly": bool(self.readonly),
             "in_tool": in_tool,
             "elapsed_ms": round(elapsed * 1000),
-            "gen_ms": round(max(elapsed - tool_exec_sec, 0.0) * 1000),
+            "gen_ms": round(gen_raw * 1000),
             "output_tokens": out_tokens,
             "tok_per_sec": tok_per_sec,
         }

@@ -15,6 +15,7 @@
     busy: false,
     activeTab: 'atlas',
     status: null,
+    lastSpeedJson: '',
     netSpeed: null,
     netTesting: false,
     pollTimer: null,
@@ -116,9 +117,10 @@
       $('panel-' + k).classList.toggle('hidden', !active);
     });
     if (tab === 'speed') {
-      refreshStatus();
+      refreshStatus().finally(scheduleNextPoll);
+    } else {
+      scheduleNextPoll();
     }
-    scheduleNextPoll();
   }
 
   function formatDuration(ms) {
@@ -127,8 +129,9 @@
     if (val < 1000) return Math.round(val) + 'ms';
     const sec = val / 1000;
     if (sec < 60) return sec.toFixed(1) + 's';
-    const min = Math.floor(sec / 60);
-    const rem = Math.round(sec % 60);
+    const totalSec = Math.round(sec);
+    const min = Math.floor(totalSec / 60);
+    const rem = totalSec % 60;
     return `${min}m ${rem}s`;
   }
 
@@ -167,10 +170,72 @@
     return box;
   }
 
+  function ensureSpeedSections() {
+    const root = $('panel-speed');
+    if (!root) return { codexBox: null, netBox: null };
+    let codexBox = $('speed-codex-box');
+    let netBox = $('speed-net-box');
+    if (!codexBox || !netBox) {
+      root.replaceChildren();
+      codexBox = document.createElement('div');
+      codexBox.id = 'speed-codex-box';
+      codexBox.className = 'panel';
+      netBox = document.createElement('div');
+      netBox.id = 'speed-net-box';
+      netBox.className = 'panel';
+      root.append(codexBox, netBox);
+    }
+    return { codexBox, netBox };
+  }
+
+  function renderNetSpeedCard() {
+    const { netBox } = ensureSpeedSections();
+    if (!netBox) return;
+    netBox.replaceChildren();
+
+    const netCard = document.createElement('div');
+    netCard.className = 'item-card';
+    const nHead = document.createElement('div');
+    nHead.className = 'item-head';
+    const nTitle = document.createElement('span');
+    nTitle.className = 'mono-title';
+    nTitle.textContent = '网络测速（手动）';
+    const nBtn = document.createElement('button');
+    nBtn.type = 'button';
+    nBtn.className = 'ghost-btn';
+    nBtn.textContent = state.netTesting ? '测速中…' : '开始测速';
+    nBtn.disabled = state.netTesting;
+    nBtn.addEventListener('click', () => runNetSpeedTest());
+    nHead.append(nTitle, nBtn);
+    netCard.appendChild(nHead);
+
+    const ns = state.netSpeed;
+    if (ns && ns.ok) {
+      const nGrid = document.createElement('div');
+      nGrid.className = 'metric-grid';
+      nGrid.append(
+        makeMetricBox('Ping (TTFB)', `${ns.ping_ms} ms`, ns.connect_ms ? `建连 ${ns.connect_ms} ms` : ''),
+        makeMetricBox('下行速率', `${ns.down_mbps} Mbps`, ns.tested_at || ''),
+      );
+      netCard.appendChild(nGrid);
+    } else if (ns && !ns.ok) {
+      const err = document.createElement('div');
+      err.className = 'muted-line';
+      err.textContent = '测速失败（可能超时或当前网络不可达），可点击重试。';
+      netCard.appendChild(err);
+    } else {
+      const tip = document.createElement('div');
+      tip.className = 'muted-line';
+      tip.textContent = '点击「开始测速」手动测试当前网络 Ping 与下行速率（平时零流量）。';
+      netCard.appendChild(tip);
+    }
+    netBox.appendChild(netCard);
+  }
+
   async function runNetSpeedTest() {
     if (state.netTesting) return;
     state.netTesting = true;
-    renderSpeed(state.status?.speed_metrics);
+    renderNetSpeedCard();
     try {
       const res = await postApi('/api/net-speed');
       if (res?.ok && res.net_speed) {
@@ -185,16 +250,25 @@
       showToast('请求网络测速失败');
     } finally {
       state.netTesting = false;
-      renderSpeed(state.status?.speed_metrics);
+      renderNetSpeedCard();
     }
   }
 
   function renderSpeed(metrics) {
-    const root = $('panel-speed');
-    if (!root) return;
-    root.replaceChildren();
+    const { codexBox, netBox } = ensureSpeedSections();
+    if (!codexBox) return;
+    if (netBox && !netBox.childElementCount) {
+      renderNetSpeedCard();
+    }
 
     const m = metrics || {};
+    const snapshotJson = JSON.stringify(m);
+    if (snapshotJson === state.lastSpeedJson && codexBox.childElementCount > 0) {
+      return;
+    }
+    state.lastSpeedJson = snapshotJson;
+    codexBox.replaceChildren();
+
     const liveTurns = Array.isArray(m.live_turns) ? m.live_turns : [];
     const summary = m.summary || {};
     const recentRuns = Array.isArray(m.recent_runs) ? m.recent_runs : [];
@@ -261,7 +335,7 @@
     );
 
     heroCard.append(heroHead, heroRow, heroDesc, grid);
-    root.appendChild(heroCard);
+    codexBox.appendChild(heroCard);
 
     // 2. 在途任务实时卡（仅运行中显示）
     if (hasLive) {
@@ -307,7 +381,7 @@
         row.appendChild(top);
         liveCard.appendChild(row);
       });
-      root.appendChild(liveCard);
+      codexBox.appendChild(liveCard);
     }
 
     // 3. 近期运行趋势与明细
@@ -381,46 +455,7 @@
       });
       histCard.appendChild(list);
     }
-    root.appendChild(histCard);
-
-    // 4. 轻量网络测速卡（辅助，手动触发）
-    const netCard = document.createElement('div');
-    netCard.className = 'item-card';
-    const nHead = document.createElement('div');
-    nHead.className = 'item-head';
-    const nTitle = document.createElement('span');
-    nTitle.className = 'mono-title';
-    nTitle.textContent = '网络测速（手动）';
-    const nBtn = document.createElement('button');
-    nBtn.type = 'button';
-    nBtn.className = 'ghost-btn';
-    nBtn.textContent = state.netTesting ? '测速中…' : '开始测速';
-    nBtn.disabled = state.netTesting;
-    nBtn.addEventListener('click', () => runNetSpeedTest());
-    nHead.append(nTitle, nBtn);
-    netCard.appendChild(nHead);
-
-    const ns = state.netSpeed;
-    if (ns && ns.ok) {
-      const nGrid = document.createElement('div');
-      nGrid.className = 'metric-grid';
-      nGrid.append(
-        makeMetricBox('Ping (TTFB)', `${ns.ping_ms} ms`, ns.connect_ms ? `建连 ${ns.connect_ms} ms` : ''),
-        makeMetricBox('下行速率', `${ns.down_mbps} Mbps`, ns.tested_at || ''),
-      );
-      netCard.appendChild(nGrid);
-    } else if (ns && !ns.ok) {
-      const err = document.createElement('div');
-      err.className = 'muted-line';
-      err.textContent = '测速失败（可能超时或当前网络不可达），可点击重试。';
-      netCard.appendChild(err);
-    } else {
-      const tip = document.createElement('div');
-      tip.className = 'muted-line';
-      tip.textContent = '点击「开始测速」手动测试当前网络 Ping 与下行速率（平时零流量）。';
-      netCard.appendChild(tip);
-    }
-    root.appendChild(netCard);
+    codexBox.appendChild(histCard);
   }
 
   function renderAtlas(modules) {
@@ -643,7 +678,7 @@
     const hasLive = (state.status?.speed_metrics?.live_turns || []).length > 0;
     const delay = state.activeTab === 'speed' && hasLive ? LIVE_POLL_MS : POLL_MS;
     state.pollTimer = setTimeout(async () => {
-      if (!document.hidden && !state.busy) {
+      if (!document.hidden && !state.busy && !state.netTesting) {
         await refreshStatus();
       }
       scheduleNextPoll();
