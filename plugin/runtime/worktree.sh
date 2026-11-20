@@ -158,24 +158,27 @@ def init_step_repo(repo, wt, base, module):
     git(step_git, "update-ref", "refs/heads/step", base)
     git(step_git, "symbolic-ref", "HEAD", "refs/heads/step")
     git(step_git, f"--work-tree={wt}", "read-tree", base)
-    configure_identity(step_git)
-    git(step_git, "config", "gc.auto", "0")
-
-    git(step_git, "config", "core.hooksPath", str((script_dir / "hooks").resolve()))
-    git(step_git, "config", "bbx.moduleId", module)
-    git(step_git, "config", "bbx.mode", "agile")
+    config = {
+        **worker_config(),
+        "core.hooksPath": str((script_dir / "hooks").resolve()),
+        "bbx.moduleId": module,
+        "bbx.mode": "agile",
+        "gc.auto": "0",
+    }
+    for key, value in config.items():
+        git(step_git, "config", key, value)
     wrapper = task_tmp / "bbx-step-git"
     shutil.copyfile(script_dir / "bbx-step-git.sh", wrapper)
     wrapper.chmod(0o755)
 
 
-def configure_identity(repo):
-    for key, value in (
-        ("user.name", os.environ.get("BBX_WORKER_GIT_NAME", schema.DEFAULT_WORKER_NAME)),
-        ("user.email", os.environ.get("BBX_WORKER_GIT_EMAIL", schema.DEFAULT_WORKER_EMAIL)),
-        ("commit.gpgsign", "false"),
-    ):
-        git(repo, "config", key, value)
+def worker_config():
+    return {
+        "user.name": os.environ.get("BBX_WORKER_GIT_NAME", schema.DEFAULT_WORKER_NAME),
+        "user.email": os.environ.get("BBX_WORKER_GIT_EMAIL", schema.DEFAULT_WORKER_EMAIL),
+        "commit.gpgsign": "false",
+        "maintenance.auto": "false",
+    }
 
 
 @contextmanager
@@ -347,10 +350,10 @@ def create(repo, args):
             git(repo, "update-ref", "--no-deref", ref, base, "")
         wt.parent.mkdir(parents=True, exist_ok=True)
         try:
-            git(repo, "clone", "--no-local", "--quiet", str(repo), str(wt))
+            git(repo, "clone", "--no-local", "--no-checkout", "--quiet",
+                *(f"--config={key}={value}" for key, value in worker_config().items()), str(repo), str(wt))
             ensure_commit(wt, repo, base)
             git(wt, "checkout", "--quiet", "-B", branch, base)
-            configure_identity(wt)
             task_tmp = wt / ".task-tmp"
             task_tmp.mkdir(mode=0o700)
             schema._atomic_write_json(str(task_tmp / "scope.json"), {"allowed": ["**"], "protected": []})

@@ -315,9 +315,8 @@ class TestBBXV7SchemaAndSquad(unittest.TestCase):
         self.assertTrue(any("PROTECTED_OVERRIDE" in v for v in audit["violations"]))
 
     def test_no_local_clone_step_hooks_and_end_to_end_agile_squad_landing(self) -> None:
-        repo = self.sbox / "repo-agile"
+        repo = self.sbox / "repo agile"
         b0 = self._init_git_repo(repo)
-
 
         script = prepare_worktree_script(self.sbox, os.environ)
         worktree = ["sh", str(script)]
@@ -342,15 +341,31 @@ class TestBBXV7SchemaAndSquad(unittest.TestCase):
         # Write tightened scope.json allowing multi-file creation inside src/physics/** and tests/**, protecting contract.py
         scope = {"allowed": ["src/physics/**", "tests/**"], "protected": ["src/physics/contract.py"]}
         (wt_path / ".task-tmp" / "scope.json").write_text(json.dumps(scope), encoding="utf-8")
-        step_git_sh = str(wt_path / ".task-tmp" / "bbx-step-git")
+        step_git_sh = wt_path / ".task-tmp" / "bbx-step-git"
+        self.assertTrue(step_git_sh.is_file())
+        self.assertFalse(step_git_sh.is_symlink())
+        self.assertEqual(step_git_sh.stat().st_mode & 0o777, 0o755)
+        hooks = (PLUGIN_ROOT / "runtime" / "hooks").resolve()
+        for key, expected in {
+            "core.hooksPath": str(hooks), "bbx.moduleId": "physics", "bbx.mode": "agile",
+            "gc.auto": "0", "maintenance.auto": "false",
+        }.items():
+            self.assertEqual(subprocess.check_output(
+                [step_git_sh, "config", "--local", "--get", key], text=True,
+            ).strip(), expected)
+        self.assertEqual({hook.name for hook in hooks.iterdir()}, {"pre-commit", "commit-msg"})
+        for hook in hooks.iterdir():
+            self.assertEqual(hook.stat().st_mode & 0o777, 0o755)
+            self.assertFalse((wt_path / ".task-tmp" / "step-repo.git" / "hooks" / hook.name).exists())
 
-        # 1. Local pre-commit hook rejects touching protected contract.py in 0.01s!
+        # 1. Pre-commit checks the temporary index for a path-limited commit.
         (wt_path / "src" / "physics" / "contract.py").write_text("GRAVITY = 1.0\n", encoding="utf-8")
-        subprocess.check_call([step_git_sh, "add", "src/physics/contract.py"])
         bad_prot = subprocess.run(
-            [step_git_sh, "commit", "-m", "feat(physics): bad\n\nIntent: x\nApproach: y\nVerify: z\n\nBBX-Mode: agile\nBBX-Module: physics\nBBX-Role: worker"],
+            [step_git_sh, "commit", "-m", "feat(physics): bad\n\nIntent: x\nApproach: y\nVerify: z\n\nBBX-Mode: agile\nBBX-Module: physics\nBBX-Role: worker",
+             "--", "src/physics/contract.py"],
             capture_output=True,
             text=True,
+            cwd=wt_path,
         )
         self.assertNotEqual(bad_prot.returncode, 0)
         self.assertIn("PROTECTED_OVERRIDE", bad_prot.stderr)
@@ -380,7 +395,6 @@ class TestBBXV7SchemaAndSquad(unittest.TestCase):
             "from src.physics.integrator import integrate\ndef step(x: int) -> int:\n    return x + integrate(1)\n",
             encoding="utf-8",
         )
-        subprocess.check_call([step_git_sh, "add", "src/physics/ball.py"])
         msg2 = (
             "feat(physics): wire ball step to integrator\n\n"
             "Intent: Advance ball position per tick using extracted integrator\n"
@@ -390,7 +404,8 @@ class TestBBXV7SchemaAndSquad(unittest.TestCase):
             "BBX-Module: physics\n"
             "BBX-Role: worker"
         )
-        subprocess.check_call([step_git_sh, "commit", "-m", msg2], stdout=subprocess.DEVNULL)
+        subprocess.check_call([step_git_sh, "commit", "-m", msg2, "--", "src/physics/ball.py"],
+                              cwd=wt_path, stdout=subprocess.DEVNULL)
         c2 = subprocess.check_output([step_git_sh, "rev-parse", "HEAD"], text=True).strip()
 
         # 4. Append a review-fix commit with a caught-bug regression test in tests/

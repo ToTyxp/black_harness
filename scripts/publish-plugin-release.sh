@@ -109,6 +109,9 @@ if [ ! -d "$SNAP_DIR" ]; then
   chmod +x "$STAGE_DIR"/scripts/*.py \
     "$STAGE_DIR"/switcher/*.py \
     "$STAGE_DIR"/runtime/*.sh 2>/dev/null || true
+  if [ -d "$STAGE_DIR/runtime/hooks" ]; then
+    chmod +x "$STAGE_DIR"/runtime/hooks/*
+  fi
   mv "$STAGE_DIR" "$SNAP_DIR"
 fi
 

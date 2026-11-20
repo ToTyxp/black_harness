@@ -276,6 +276,40 @@ class TestParallelLand(RuntimeTestCase):
                 else:
                     self.assertIn("refs/heads/fixture-branch", refs)
 
+    def test_step_path_commit_validates_its_temporary_index_and_module(self):
+        module = "path-commit"
+        wt = self.create(module)
+        self.assertEqual(self.step(wt, "config", "--local", "--get", "core.hooksPath").strip(),
+                         str((RUNTIME / "hooks").resolve()))
+        for key, value in {"user.name": "BBX Sol", "user.email": "sol@bbx.local",
+                           "commit.gpgsign": "false", "maintenance.auto": "false"}.items():
+            self.assertEqual(self.git("config", "--local", "--get", key, repo=wt).strip(), value)
+        self.step(wt, "config", "--local", "--unset", "bbx.mode")
+
+        path, protected = "baseline.txt", "src/protected.py"
+        self.write_json(wt / ".task-tmp" / "scope.json", {
+            "allowed": [path, "src/**"], "protected": [protected],
+        })
+        (wt / protected).parent.mkdir()
+        (wt / protected).write_text("Keep staged\n", encoding="utf-8")
+        self.step(wt, "add", "--", protected)
+        (wt / path).write_text("Updated\n", encoding="utf-8")
+        message = (
+            f"feat({module}): update tracked path\n\n"
+            "Intent: Commit one selected file.\n"
+            "Approach: Use Git's path-limited commit.\n"
+            "Verify: Check the commit and remaining staged path.\n\n"
+            f"BBX-Module: {module}\nBBX-Role: worker"
+        )
+        rejected = self.run_command(wt / ".task-tmp" / "bbx-step-git", "commit", "-m",
+                                    message.replace(f"feat({module})", "feat(other)"), "--", path, cwd=wt)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("COMMIT_SCOPE_MISMATCH", rejected.stderr)
+        self.assertEqual(self.step(wt, "rev-parse", "HEAD").strip(), self.base)
+        self.step(wt, "commit", "--quiet", "-m", message, "--", path)
+        self.assertEqual(self.step(wt, "show", f"HEAD:{path}"), "Updated\n")
+        self.assertEqual(self.step(wt, "diff", "--cached", "--name-only").splitlines(), [protected])
+
     def test_recast_preserves_scope_notes_and_registration_and_archives_step(self):
         goal = "统一极简看板与多编队并行"
         wt = self.create("goal", "--goal", goal)
