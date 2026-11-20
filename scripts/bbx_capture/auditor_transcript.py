@@ -33,13 +33,30 @@ def text_of(value):
     return ""
 
 
+def _decode_arg(key, value):
+    if isinstance(value, str) and len(value) >= 2:
+        if value[0] == '"' and value[-1] == '"':
+            try:
+                decoded = json.loads(value)
+                return decoded if isinstance(decoded, str) else value
+            except ValueError:
+                return value
+        if value[0] == "[" and value[-1] == "]" and key.lower().replace("_", "") in {"paths", "filepaths", "searchpaths", "files"}:
+            try:
+                decoded = json.loads(value)
+                return decoded if isinstance(decoded, list) else value
+            except ValueError:
+                return value
+    return value
+
+
 def args_of(value):
     if isinstance(value, str):
         try:
             value = json.loads(value)
         except ValueError:
             return {}
-    return obj(value)
+    return {key: _decode_arg(key, item) for key, item in obj(value).items()}
 
 
 def lock_of(text):
@@ -115,7 +132,7 @@ def transcripts(evidence, parent, children):
                     if value := pick(lock, key) or pick(args, key):
                         if isinstance(value, str):
                             roles[value] = lock
-        if row.get("type") == "TOOL_RESULT":
+        if row.get("type") in {"TOOL_RESULT", "GENERIC"} and not sequence(row.get("tool_calls")):
             data = outcome(row)
             call_id = _call_id(pick(row, "tool_call_id", "call_id", "toolCallId"))
             name = pick(data, "tool_name", "name")
@@ -202,7 +219,7 @@ def _session(evidence, rows, session, actor, lock, hosts):
                     elif event in {"rebase_main", "child_branch_rewrite"} and cwd:
                         shas.pop(cwd, None)
                     emit(event, {**data, "target_branch": data.get("target_branch") or branches.get(cwd)}, row, line)
-        if kind != "TOOL_RESULT" or not pending:
+        if kind not in {"TOOL_RESULT", "GENERIC"} or sequence(row.get("tool_calls")) or not pending:
             continue
         result = outcome(row)
         call_id = pick(result, "tool_call_id", "call_id", "toolCallId")
@@ -249,7 +266,8 @@ def _tool(name, args, lock, hosts):
                 reads.extend(argv)
             if program in {"mv", "cp", "rm", "touch", "tee", "truncate"} or program == "sed" and "-i" in argv:
                 edits.extend(value for value in argv if not value.startswith("-"))
-            edits.extend(right for left, right in zip(words, words[1:]) if left in {">", ">>"})
+            edits.extend(right for left, right in zip(words, words[1:])
+                         if left in {">", ">>"} and right != "/dev/null" and not right.startswith("&"))
     absolute = [posixpath.normpath(posixpath.join(cwd, path)) for path in edits]
     return {"tool": name, "args": args, "command": command, "cwd": cwd, "module_id": lock.get("task"),
             "source_edit": any(not scratch_path(path, cwd) for path in edits),
@@ -273,8 +291,11 @@ def _operations(tool):
                 operations.append(("squad_create", {"repo": tail[0], "run_id": tail[1], "module_id": tail[2],
                                                      "target_branch": _option(tail, "--target-branch")}))
             if first == "stage-agile" and len(tail) >= 2:
-                operations.append(("stage_agile", {"wt": tail[1], "module_id": tool["module_id"],
-                                                     "run_id": _option(tail, "--run-id")}))
+                wt_arg = tail[1] if not tail[1].startswith("$") else (tool["cwd"] or tail[1])
+                wt_path = PurePosixPath(wt_arg)
+                inferred_run = wt_path.parent.name if wt_path.name.startswith("wt-") and wt_path.parent.name else None
+                operations.append(("stage_agile", {"wt": wt_arg, "module_id": tool["module_id"],
+                                                     "run_id": _option(tail, "--run-id") or inferred_run}))
             if first == "land-batch" and len(tail) >= 2:
                 operations.append(("land_batch", {"target_branch": tail[1], "run_id": _option(tail, "--run-id")}))
             if first == "child-merge" and len(tail) >= 3:
