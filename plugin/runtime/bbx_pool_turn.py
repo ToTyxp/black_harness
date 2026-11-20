@@ -139,7 +139,7 @@ class Turn:
         self.rollout = ""
         self.final = ""
         self.output_bytes = defaultdict(int)
-        self.message_deltas = defaultdict(str)
+        self.message_deltas = defaultdict(list)
         self.compaction_items = set()
         self.compacted = 0
         self.counted = 0
@@ -306,7 +306,7 @@ class Turn:
             output = params.get("delta") or params.get("chunk") or ""
             self.output_bytes[params.get("itemId") or params.get("processId")] += len(output.encode())
         elif method == "item/agentMessage/delta":
-            self.message_deltas[params.get("itemId")] += params.get("delta") or ""
+            self.message_deltas[params.get("itemId")].append(params.get("delta") or "")
         elif method == "thread/tokenUsage/updated":
             usage = params["tokenUsage"]
             total = usage.get("total", {}).get("totalTokens")
@@ -339,7 +339,7 @@ class Turn:
             self.check_compactions()
         elif kind == "agentMessage" and completed:
             if item.get("phase") != "commentary":
-                self.final = item.get("text") or self.message_deltas.get(item_id, "")
+                self.final = item.get("text") or "".join(self.message_deltas.get(item_id, ()))
         elif kind == "commandExecution":
             if completed:
                 if (self.command_exec_started is not None

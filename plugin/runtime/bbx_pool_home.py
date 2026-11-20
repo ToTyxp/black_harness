@@ -14,7 +14,6 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from bbx_schema import get_config_dir
-from codex_net_gateway import clean_gateway_proxy_env
 
 CACHE_MAX_AGE = 6 * 60 * 60
 REFRESH_RETRY_SEC = 15 * 60
@@ -26,6 +25,18 @@ DISABLED = (
 )
 PROFILE_WORKER = "bbx_isolated"
 PROFILE_READER = "bbx_readonly"
+
+
+def __getattr__(name):
+    if name == "clean_gateway_proxy_env":
+        from codex_net_gateway import clean_gateway_proxy_env
+
+        return clean_gateway_proxy_env
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return [*globals(), "clean_gateway_proxy_env"]
 
 
 def read_json(path, default=None):
@@ -183,6 +194,8 @@ def update_text(path, data):
 
 
 def prepare_home(config_dir, source, executable, gateway):
+    from codex_net_gateway import clean_gateway_proxy_env
+
     with lock_file(config_dir / ".pool-home.lock"):
         home = private_dir(config_dir / "codex-home")
         private_dir(home / "sessions")
@@ -225,6 +238,9 @@ def prepare_home(config_dir, source, executable, gateway):
         if min(age(source_cache), age(refreshed)) > CACHE_MAX_AGE:
             request_refresh(config_dir, executable, home)
         return home
+
+
+__all__ = [name for name in globals() if not name.startswith("_")] + ["clean_gateway_proxy_env"]
 
 
 if __name__ == "__main__":

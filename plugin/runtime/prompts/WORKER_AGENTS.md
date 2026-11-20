@@ -20,6 +20,7 @@
 ## 原子步进提交
 
 每完成一个自然逻辑节点就通过 `./.task-tmp/bbx-step-git add ...` 和 `./.task-tmp/bbx-step-git commit ...` 提交。沿用预置的 BBX Sol 或 BBX Astra Git 身份。
+暂存区为空且仅提交明确指定的已跟踪文件时，可直接运行 `./.task-tmp/bbx-step-git commit -m ... -- <paths>`，省去单独的 `add` 步骤。
 
 ```text
 <feat|fix|refactor|test|docs|chore>(<module-id>): <一句话摘要>

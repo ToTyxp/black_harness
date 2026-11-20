@@ -72,6 +72,7 @@ pool.socket_location = fixture_socket_location
 pool.remove_socket = fixture_remove_socket
 pool.socket_exchange = fixture_socket_exchange
 control = pool.control
+run_request = pool.run_request
 
 if __name__ == "__main__":
     sys.exit(pool.main())

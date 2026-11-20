@@ -224,6 +224,8 @@ if is_json == "1":
         "## BBX V7 Structured Task Envelope (bbx.dispatch.v1)\n"
         "- Read referenced files directly from repository paths in `context_refs`.\n"
         "- Record atomic progress commits in this single sprint via `./.task-tmp/bbx-step-git add ...` and `./.task-tmp/bbx-step-git commit ...`.\n"
+        "- When the index is empty and committing only explicitly named tracked files, use "
+        "`./.task-tmp/bbx-step-git commit -m ... -- <paths>` to skip the separate add step.\n"
         "- Output ONLY a valid JSON object conforming strictly to `bbx.receipt.v1`.\n\n```json\n"
     )
     prompt = (header + json.dumps(disp, ensure_ascii=False, indent=2) + "\n```\n").encode("utf-8")
@@ -362,7 +364,7 @@ except Exception:
 
 dir_tree_snapshot() {
   python3 - "$1" <<'PY'
-import hashlib, os, sys
+import hashlib, os, stat, sys
 root = sys.argv[1]
 h = hashlib.sha256()
 for dirpath, dirnames, filenames in os.walk(root):
@@ -371,7 +373,7 @@ for dirpath, dirnames, filenames in os.walk(root):
         p = os.path.join(dirpath, fn)
         st = os.lstat(p)
         rel = os.path.relpath(p, root)
-        if os.path.islink(p):
+        if stat.S_ISLNK(st.st_mode):
             h.update(f"L:{rel}:{os.readlink(p)}\n".encode("utf-8", errors="surrogateescape"))
         else:
             h.update(f"F:{rel}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8", errors="surrogateescape"))

@@ -2,6 +2,7 @@
 """Connect bridge invocations to the pool and the single-shot fallback."""
 
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,6 @@ import subprocess
 import sys
 import time
 
-from bbx_codex_pool import control
 from bbx_hook_events import classify_bridge_outcome
 from bbx_pool_home import (
     PROFILE_READER, PROFILE_WORKER, codex_flags, get_config_dir, read_json, worker_tmpdir, write_json, write_private,
@@ -102,15 +102,29 @@ def run(args):
         "effort": args.effort, "prompt": args.prompt.read_text(encoding="utf-8"),
         "output_schema": schema, **watchdog_limits(),
     }
-    child = subprocess.run(
-        [sys.executable, "-B", str(RUNTIME / "bbx_codex_pool.py"), "run",
-         "--codex", args.codex, "--home", str(home)],
-        input=json.dumps(request, ensure_ascii=False), text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    )
+    pool_path = RUNTIME / "bbx_codex_pool.py"
     try:
-        result = json.loads(child.stdout) if child.returncode == 0 else None
-    except ValueError:
-        result = None
+        spec = importlib.util.spec_from_file_location("bbx_codex_pool", pool_path)
+        pool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pool)
+        run_request = getattr(pool, "run_request", None)
+    except (Exception, SystemExit):
+        run_request = None
+    if callable(run_request):
+        try:
+            result = run_request(Path(get_config_dir()), args.codex, home.resolve(), request)
+        except (Exception, SystemExit):
+            # An exception before a response used to surface as a failed pool CLI.
+            result = None
+    else:
+        child = subprocess.run(
+            [sys.executable, "-B", str(pool_path), "run", "--codex", args.codex, "--home", str(home)],
+            input=json.dumps(request, ensure_ascii=False), text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        try:
+            result = json.loads(child.stdout) if child.returncode == 0 else None
+        except ValueError:
+            result = None
     if not isinstance(result, dict) or type(result.get("status")) is not int:
         result = {"status": 75, "anomaly_reason": "app_server_disconnect"}
     if result.get("fallback"):
@@ -137,6 +151,8 @@ def run(args):
 
 
 def probe_status():
+    from bbx_codex_pool import control
+
     status = control(Path(get_config_dir()), "status")
     active = status.get("active_turns")
     pid = status.get("pid")
@@ -158,17 +174,19 @@ def receipt_git_stat(repo, workspace, expected, head):
         if step_repo.is_dir():
             targets.append(["-C", workspace, f"--git-dir={step_repo}"])
     for target in targets:
-        command = ["git", *target, "-c", "core.quotepath=false", "diff",
-                   "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative"]
+        command = ["git", *target, "-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv",
+                   "--no-color", "--no-relative", "--stat=120,80,5", rev_range, "--"]
         try:
-            options = {"text": True, "errors": "replace", "stderr": subprocess.DEVNULL}
-            short = subprocess.check_output([*command, "--shortstat", rev_range, "--"], **options).strip()
-            stat = subprocess.check_output([*command, "--stat=120,80,5", rev_range, "--"], **options)
+            lines = subprocess.check_output(command, text=True, errors="replace", stderr=subprocess.DEVNULL).splitlines()
         except (OSError, subprocess.CalledProcessError):
             continue
-        files = [line.rsplit(" | ", 1)[0].strip() for line in stat.splitlines() if " | " in line]
-        if any(line.strip() == "..." for line in stat.splitlines()):
+        if not lines:
+            return EMPTY_GIT_STAT
+        *rows, short = lines
+        files = [line.rsplit(" | ", 1)[0].strip() for line in rows if " | " in line]
+        if any(line.strip() == "..." for line in rows):
             files.append("…")
+        short = short.strip()
         return compact_line(f"{short} ({', '.join(files)})" if files else short) or EMPTY_GIT_STAT
     return EMPTY_GIT_STAT
 
