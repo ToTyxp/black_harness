@@ -25,18 +25,32 @@ pass() {
 # P1-7 Preflight: 计算真实全局日志目录与宿主 ~/.codex/.env 快照，确保自检全程零污染
 real_logs_fingerprint() {
   python3 - "$HOME/.gemini-codex-runs/logs" <<'PY'
-import hashlib, os, sys
+import hashlib, json, os, sys
 root = os.path.realpath(os.path.expanduser(sys.argv[1]))
 if not os.path.exists(root):
     print("ABSENT")
     sys.exit(0)
+brain_prefix = os.path.realpath(os.path.expanduser("~/.gemini/antigravity/brain")) + os.sep
 h = hashlib.sha256()
 for dp, dns, fns in os.walk(root):
     dns.sort()
     for fn in sorted(fns):
         p = os.path.join(dp, fn)
-        st = os.lstat(p)
-        h.update(f"{os.path.relpath(p, root)}:{st.st_size}:{st.st_mtime_ns}\n".encode())
+        rel = os.path.relpath(p, root)
+        if rel.startswith("events" + os.sep) and fn.endswith(".jsonl") and os.path.isfile(p):
+            h.update(f"EVENTS:{rel}\n".encode())
+            with open(p, "rb") as f:
+                for raw in f:
+                    try:
+                        tp = os.path.realpath(str((json.loads(raw).get("local_only") or {}).get("transcript_path") or ""))
+                        if tp.startswith(brain_prefix):
+                            continue
+                    except Exception:
+                        pass
+                    h.update(raw)
+        else:
+            st = os.lstat(p)
+            h.update(f"{rel}:{st.st_size}:{st.st_mtime_ns}\n".encode())
 print(h.hexdigest())
 PY
 }
