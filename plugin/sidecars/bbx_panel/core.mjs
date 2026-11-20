@@ -177,19 +177,40 @@ async function runBbxCtlAsync(args, timeout = 12000) {
   return JSON.parse(stdout);
 }
 
+export async function handleSpeedLive() {
+  try {
+    const raw = await runBbxCtlAsync(['speed-live'], 3000);
+    return {
+      ok: true,
+      live: {
+        pool_state: String(raw?.pool_state || 'unavailable').slice(0, 16),
+        pool_running: Boolean(raw?.pool_running),
+        live_count: Number(raw?.live_count) || 0,
+        live_tok_per_sec: Number(raw?.live_tok_per_sec) || 0,
+        live_turns: Array.isArray(raw?.live_turns) ? raw.live_turns.slice(0, 8) : [],
+      },
+    };
+  } catch {
+    return { ok: false, error: 'SPEED_LIVE_FAILED' };
+  }
+}
+
 export async function handleNetSpeed() {
   try {
-    const raw = await runBbxCtlAsync(['net-speed'], 12000);
+    const raw = await runBbxCtlAsync(['net-speed'], 14000);
     if (!raw?.ok) {
       return { ok: false, error: String(raw?.error || 'NET_SPEED_FAILED').slice(0, 48) };
     }
     return {
       ok: true,
       net_speed: {
-        ping_ms: Number(raw.ping_ms) || 0,
+        rtt_ms: Number(raw.rtt_ms) || 0,
+        rtt_jitter_ms: Number(raw.rtt_jitter_ms) || 0,
+        ttfb_ms: Number(raw.ttfb_ms) || 0,
         connect_ms: Number(raw.connect_ms) || 0,
         down_mbps: Number(raw.down_mbps) || 0,
         bytes: Number(raw.bytes) || 0,
+        target: String(raw.target || '').slice(0, 64),
         tested_at: String(raw.tested_at || '').slice(0, 32),
       },
     };

@@ -12,6 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 RUNTIME_DIR = os.path.realpath(os.path.join(SCRIPT_DIR, "..", "runtime"))
@@ -166,7 +167,9 @@ SPEED_ACTIONS = frozenset({
 })
 LIVE_ROLES = frozenset({"sol", "astra", "reviewer", "plan-audit", "worker"})
 NET_SPEED_DEFAULT_BYTES = 1000000
+NET_SPEED_DEFAULT_RTT_URL = "https://speed.cloudflare.com/__down?bytes=0"
 NET_SPEED_DEFAULT_URL = f"https://speed.cloudflare.com/__down?bytes={NET_SPEED_DEFAULT_BYTES}"
+NET_SPEED_RTT_SAMPLES = 3
 EVENT_TAIL_MAX_BYTES = 1024 * 1024
 EVENT_TAIL_CHUNK_BYTES = 65536
 
@@ -233,17 +236,24 @@ def _safe_int(value: object, default: int = 0) -> int:
     return default
 
 
-def _query_pool_live_turns(timeout: float = 0.3) -> Tuple[bool, int, float, List[Dict[str, Any]]]:
+def _query_pool_live_turns(timeout: float = 0.3) -> Tuple[str, int, float, List[Dict[str, Any]]]:
     cfg_dir = Path(triage_mailer.get_config_dir())
+    state_path = cfg_dir / bbx_codex_pool.STATE
+    try:
+        has_state_file = state_path.is_file()
+    except OSError:
+        return "unavailable", 0, 0.0, []
+    if not has_state_file:
+        return "idle", 0, 0.0, []
     try:
         payload = bbx_codex_pool.control(cfg_dir, "status", timeout=timeout)
     except Exception:
-        return False, 0, 0.0, []
+        return "unavailable", 0, 0.0, []
     if not isinstance(payload, dict) or not payload.get("running"):
-        return False, 0, 0.0, []
+        return "unavailable", 0, 0.0, []
     raw_turns = payload.get("live_turns")
     if not isinstance(raw_turns, list):
-        return True, 0, 0.0, []
+        return "ready", 0, 0.0, []
     efforts = frozenset(telemetry_store.PROBE_ENUMS["effort"])
     tiers = frozenset(telemetry_store.PROBE_ENUMS["resolved_tier"])
     turns: List[Dict[str, Any]] = []
@@ -263,23 +273,42 @@ def _query_pool_live_turns(timeout: float = 0.3) -> Tuple[bool, int, float, List
         })
     live_count = len(turns)
     live_tok_per_sec = round(sum(t["tok_per_sec"] for t in turns), 2)
-    return True, live_count, live_tok_per_sec, turns[:8]
+    return "ready", live_count, live_tok_per_sec, turns[:8]
 
 
-def _collect_recent_codex_runs(repo_hash: str, limit: int = 20) -> List[Dict[str, Any]]:
+def collect_live_throughput() -> Dict[str, Any]:
+    pool_state, live_count, live_tok_per_sec, live_turns = _query_pool_live_turns()
+    return {
+        "pool_state": pool_state,
+        "pool_running": pool_state == "ready",
+        "live_count": live_count,
+        "live_tok_per_sec": live_tok_per_sec,
+        "live_turns": live_turns,
+    }
+
+
+def _collect_recent_codex_runs(repo_hash: str, limit: int = 20) -> Tuple[List[Dict[str, Any]], str]:
     events_dir = Path(telemetry_store.get_log_dir()) / "events"
     try:
+        if not events_dir.exists():
+            return [], "ok"
         if not events_dir.is_dir():
-            return []
+            return [], "unreadable"
         files = sorted(
             (p for p in events_dir.iterdir() if p.is_file() and p.suffix == ".jsonl"),
             key=lambda p: p.name,
             reverse=True,
         )[:3]
     except OSError:
-        return []
+        return [], "unreadable"
     runs: List[Dict[str, Any]] = []
+    saw_truncated = False
     for path in files:
+        try:
+            if path.stat().st_size > EVENT_TAIL_MAX_BYTES:
+                saw_truncated = True
+        except OSError:
+            continue
         for raw_line in _iter_jsonl_lines_reverse(path):
             if not any(act in raw_line for act in SPEED_ACTIONS):
                 continue
@@ -313,14 +342,15 @@ def _collect_recent_codex_runs(repo_hash: str, limit: int = 20) -> List[Dict[str
                 "current_repo": bool(repo_hash and repo_hash != "unscoped" and ev.get("repo_hash") == repo_hash),
             })
             if len(runs) >= limit:
-                return runs
-    return runs
+                return runs, "ok"
+    history_state = "truncated_empty" if (not runs and saw_truncated) else "ok"
+    return runs, history_state
 
 
 def collect_throughput(workspace: str) -> Dict[str, Any]:
     repo_hash = telemetry_store.hash_repo(workspace) if workspace else "unscoped"
-    pool_running, live_count, live_tok_per_sec, live_turns = _query_pool_live_turns()
-    runs = _collect_recent_codex_runs(repo_hash, limit=20)
+    live = collect_live_throughput()
+    runs, history_state = _collect_recent_codex_runs(repo_hash, limit=20)
     tps_values = [r["tok_per_sec"] for r in runs if r["tok_per_sec"] > 0]
     dur_values = [r["duration_ms"] for r in runs if r["duration_ms"] > 0]
     hit_values = [r["pool_hit"] for r in runs if type(r["pool_hit"]) is bool]
@@ -335,39 +365,61 @@ def collect_throughput(workspace: str) -> Dict[str, Any]:
         "total_output_tokens": sum(r["output_tokens"] for r in runs),
     }
     return {
-        "pool_running": pool_running,
-        "live_count": live_count,
-        "live_tok_per_sec": live_tok_per_sec,
-        "live_turns": live_turns,
+        "scope": "all_local",
+        "pool_state": live["pool_state"],
+        "pool_running": live["pool_running"],
+        "live_count": live["live_count"],
+        "live_tok_per_sec": live["live_tok_per_sec"],
+        "live_turns": live["live_turns"],
+        "history_state": history_state,
         "summary": summary,
         "recent_runs": runs[:10],
     }
 
 
-def run_net_speed(url: Optional[str] = None, timeout_sec: float = 6.0) -> Dict[str, Any]:
+def _parse_curl_probe_line(line: str) -> Optional[Tuple[int, float, float, float, int]]:
+    parts = line.strip().split()
+    if len(parts) != 5:
+        return None
+    try:
+        http_code = int(parts[0])
+        connect_sec = float(parts[1])
+        ttfb_sec = float(parts[2])
+        speed_bps = float(parts[3])
+        size_bytes = int(float(parts[4]))
+    except ValueError:
+        return None
+    if not all(math.isfinite(v) and v >= 0 for v in (connect_sec, ttfb_sec, speed_bps)) or size_bytes < 0:
+        return None
+    return http_code, connect_sec, ttfb_sec, speed_bps, size_bytes
+
+
+def run_net_speed(url: Optional[str] = None, timeout_sec: float = 10.0) -> Dict[str, Any]:
     selftest = os.environ.get("CODEX_BLACKBOX_SELFTEST") == "1"
     env_url = os.environ.get("BBX_NET_SPEED_URL", "").strip() if selftest else ""
     target = (url or env_url or NET_SPEED_DEFAULT_URL).strip()
     if not target.startswith("https://") and not (selftest and target.startswith("http://")):
         return {"ok": False, "error": "NET_SPEED_INVALID_URL"}
+    rtt_url = NET_SPEED_DEFAULT_RTT_URL if target == NET_SPEED_DEFAULT_URL else target
     curl_bin = "/usr/bin/curl" if os.path.isfile("/usr/bin/curl") else "curl"
     proto = "=http,https" if selftest else "=https"
+    probe_urls = [rtt_url] * (1 + NET_SPEED_RTT_SAMPLES) + [target]
+    cmd = [
+        curl_bin,
+        "-q",
+        "-sS",
+        "--proto",
+        proto,
+        "--max-time",
+        str(max(1, int(timeout_sec))),
+        "-w",
+        "%{http_code} %{time_connect} %{time_starttransfer} %{speed_download} %{size_download}\n",
+    ]
+    for probe_url in probe_urls:
+        cmd.extend(["-o", os.devnull, probe_url])
     try:
         proc = subprocess.run(
-            [
-                curl_bin,
-                "-q",
-                "-sS",
-                "--proto",
-                proto,
-                "-o",
-                os.devnull,
-                "--max-time",
-                str(max(1, int(timeout_sec))),
-                "-w",
-                "%{http_code} %{time_connect} %{time_starttransfer} %{speed_download} %{size_download}",
-                target,
-            ],
+            cmd,
             capture_output=True,
             text=True,
             timeout=timeout_sec + 2.0,
@@ -380,33 +432,38 @@ def run_net_speed(url: Optional[str] = None, timeout_sec: float = 6.0) -> Dict[s
     if proc.returncode != 0:
         return {"ok": False, "error": "NET_SPEED_TIMEOUT" if proc.returncode == 28 else "NET_SPEED_FAILED"}
 
-    parts = (proc.stdout or "").strip().split()
-    if len(parts) != 5:
+    raw_lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    expected_lines = len(probe_urls)
+    if len(raw_lines) != expected_lines:
         return {"ok": False, "error": "NET_SPEED_PARSE_FAILED"}
-    try:
-        http_code = int(parts[0])
-        connect_sec = float(parts[1])
-        ttfb_sec = float(parts[2])
-        speed_bps = float(parts[3])
-        size_bytes = int(float(parts[4]))
-    except ValueError:
+    parsed = [_parse_curl_probe_line(ln) for ln in raw_lines]
+    if any(item is None for item in parsed):
         return {"ok": False, "error": "NET_SPEED_PARSE_FAILED"}
 
     min_bytes = NET_SPEED_DEFAULT_BYTES if target == NET_SPEED_DEFAULT_URL else 1
-    if (
-        http_code < 200
-        or http_code >= 300
-        or size_bytes < min_bytes
-        or not all(math.isfinite(v) and v >= 0 for v in (connect_sec, ttfb_sec, speed_bps))
-    ):
+    for code, _, _, _, _ in parsed:
+        if code < 200 or code >= 300:
+            return {"ok": False, "error": "NET_SPEED_HTTP_ERROR"}
+
+    _, cold_connect, cold_ttfb, _, _ = parsed[0]
+    warm_rtts_ms = [item[2] * 1000.0 for item in parsed[1:-1]]
+    _, _, _, down_bps, down_bytes = parsed[-1]
+    if down_bytes < min_bytes:
         return {"ok": False, "error": "NET_SPEED_HTTP_ERROR"}
+
+    rtt_median = round(float(statistics.median(warm_rtts_ms)), 1)
+    rtt_jitter = round(max(warm_rtts_ms) - min(warm_rtts_ms), 1)
+    target_host = (urlsplit(target).hostname or "cloudflare")[:64]
 
     return {
         "ok": True,
-        "ping_ms": round(ttfb_sec * 1000.0, 1),
-        "connect_ms": round(connect_sec * 1000.0, 1),
-        "down_mbps": round(speed_bps * 8.0 / 1_000_000.0, 2),
-        "bytes": size_bytes,
+        "rtt_ms": rtt_median,
+        "rtt_jitter_ms": rtt_jitter,
+        "ttfb_ms": round(cold_ttfb * 1000.0, 1),
+        "connect_ms": round(cold_connect * 1000.0, 1),
+        "down_mbps": round(down_bps * 8.0 / 1_000_000.0, 2),
+        "bytes": down_bytes,
+        "target": target_host,
         "tested_at": dt.datetime.now().astimezone().strftime("%H:%M:%S"),
     }
 
@@ -505,6 +562,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--pane-out", required=True)
 
     sub.add_parser("net-speed")
+    sub.add_parser("speed-live")
     return ap
 
 
@@ -525,6 +583,8 @@ def main() -> None:
             result = {"scan_result": scan_res, "status": collect_status(ws)}
         elif args.cmd == "net-speed":
             result = run_net_speed()
+        elif args.cmd == "speed-live":
+            result = collect_live_throughput()
         elif args.cmd == "render-ui":
             st = collect_status(ws, include_speed=False)
             for out_p, content in ((args.inline_out, build_inline_html(st)), (args.pane_out, build_side_pane_html(st))):

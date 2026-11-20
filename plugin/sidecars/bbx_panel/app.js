@@ -17,10 +17,18 @@
     status: null,
     statusSeq: 0,
     inFlightRefresh: null,
-    lastSpeedJson: '',
+    inFlightLive: null,
+    cache: {
+      atlas: '',
+      cmds: '',
+      hero: '',
+      live: '',
+      history: '',
+    },
     netSpeed: null,
     netTesting: false,
-    pollTimer: null,
+    statusTimer: null,
+    liveTimer: null,
     toastTimer: null,
   };
 
@@ -119,9 +127,9 @@
       $('panel-' + k).classList.toggle('hidden', !active);
     });
     if (tab === 'speed') {
-      refreshStatus().finally(scheduleNextPoll);
+      refreshSpeedLive().finally(scheduleLivePoll);
     } else {
-      scheduleNextPoll();
+      scheduleLivePoll();
     }
   }
 
@@ -142,6 +150,13 @@
     if (val >= 1000000) return (val / 1000000).toFixed(2) + 'M';
     if (val >= 1000) return (val / 1000).toFixed(1) + 'k';
     return String(Math.round(val));
+  }
+
+  function formatBytes(n) {
+    const val = Number(n) || 0;
+    if (val >= 1000000) return (val / 1000000).toFixed(1) + ' MB';
+    if (val >= 1000) return Math.round(val / 1000) + ' KB';
+    return val > 0 ? `${val} B` : '';
   }
 
   function formatShortTime(ts) {
@@ -172,108 +187,54 @@
     return box;
   }
 
-  function ensureSpeedSections() {
+  function ensureSpeedSlots() {
     const root = $('panel-speed');
-    if (!root) return { codexBox: null, netBox: null };
-    let codexBox = $('speed-codex-box');
-    let netBox = $('speed-net-box');
-    if (!codexBox || !netBox) {
+    if (!root) return {};
+    let heroSlot = $('speed-hero-slot');
+    let liveSlot = $('speed-live-slot');
+    let historySlot = $('speed-history-slot');
+    let netSlot = $('speed-net-slot');
+    if (!heroSlot || !liveSlot || !historySlot || !netSlot) {
       root.replaceChildren();
-      codexBox = document.createElement('div');
-      codexBox.id = 'speed-codex-box';
-      codexBox.className = 'panel';
-      netBox = document.createElement('div');
-      netBox.id = 'speed-net-box';
-      netBox.className = 'panel';
-      root.append(codexBox, netBox);
+      heroSlot = document.createElement('div');
+      heroSlot.id = 'speed-hero-slot';
+      liveSlot = document.createElement('div');
+      liveSlot.id = 'speed-live-slot';
+      liveSlot.className = 'hidden';
+      historySlot = document.createElement('div');
+      historySlot.id = 'speed-history-slot';
+      netSlot = document.createElement('div');
+      netSlot.id = 'speed-net-slot';
+      root.append(heroSlot, liveSlot, historySlot, netSlot);
     }
-    return { codexBox, netBox };
+    return { heroSlot, liveSlot, historySlot, netSlot };
   }
 
-  function renderNetSpeedCard() {
-    const { netBox } = ensureSpeedSections();
-    if (!netBox) return;
-    netBox.replaceChildren();
-
-    const netCard = document.createElement('div');
-    netCard.className = 'item-card';
-    const nHead = document.createElement('div');
-    nHead.className = 'item-head';
-    const nTitle = document.createElement('span');
-    nTitle.className = 'mono-title';
-    nTitle.textContent = '网络测速（手动）';
-    const nBtn = document.createElement('button');
-    nBtn.type = 'button';
-    nBtn.className = 'ghost-btn';
-    nBtn.textContent = state.netTesting ? '测速中…' : '开始测速';
-    nBtn.disabled = state.netTesting;
-    nBtn.addEventListener('click', () => runNetSpeedTest());
-    nHead.append(nTitle, nBtn);
-    netCard.appendChild(nHead);
-
-    const ns = state.netSpeed;
-    if (ns && ns.ok) {
-      const nGrid = document.createElement('div');
-      nGrid.className = 'metric-grid';
-      nGrid.append(
-        makeMetricBox('Ping (TTFB)', `${ns.ping_ms} ms`, ns.connect_ms ? `建连 ${ns.connect_ms} ms` : ''),
-        makeMetricBox('下行速率', `${ns.down_mbps} Mbps`, ns.tested_at || ''),
-      );
-      netCard.appendChild(nGrid);
-    } else if (ns && !ns.ok) {
-      const err = document.createElement('div');
-      err.className = 'muted-line';
-      err.textContent = '测速失败（可能超时或当前网络不可达），可点击重试。';
-      netCard.appendChild(err);
+  function updateSpeedBadge(metrics) {
+    const speedBadge = $('badge-speed');
+    if (!speedBadge) return;
+    const sm = metrics || {};
+    const liveTurns = Array.isArray(sm.live_turns) ? sm.live_turns : [];
+    const liveCount = Math.max(Number(sm.live_count) || 0, liveTurns.length);
+    const liveTps = typeof sm.live_tok_per_sec === 'number'
+      ? sm.live_tok_per_sec
+      : liveTurns.reduce((acc, t) => acc + (Number(t.tok_per_sec) || 0), 0);
+    const latestTps = Number(sm.summary?.latest_tok_per_sec) || 0;
+    if (liveCount > 0) {
+      speedBadge.textContent = liveTps > 0 ? `${Math.round(liveTps)} tok/s` : 'LIVE';
+      speedBadge.classList.add('live');
     } else {
-      const tip = document.createElement('div');
-      tip.className = 'muted-line';
-      tip.textContent = '点击「开始测速」手动测试当前网络 Ping 与下行速率（平时零流量）。';
-      netCard.appendChild(tip);
-    }
-    netBox.appendChild(netCard);
-  }
-
-  async function runNetSpeedTest() {
-    if (state.netTesting) return;
-    state.netTesting = true;
-    renderNetSpeedCard();
-    try {
-      const res = await postApi('/api/net-speed');
-      if (res?.ok && res.net_speed) {
-        state.netSpeed = { ok: true, ...res.net_speed };
-        showToast(`测速完成：${res.net_speed.down_mbps} Mbps · ${res.net_speed.ping_ms} ms`);
-      } else {
-        state.netSpeed = { ok: false, error: res?.error || 'NET_SPEED_FAILED' };
-        showToast('网络测速失败，请检查网络连接');
-      }
-    } catch {
-      state.netSpeed = { ok: false, error: 'REQUEST_FAILED' };
-      showToast('请求网络测速失败');
-    } finally {
-      state.netTesting = false;
-      renderNetSpeedCard();
+      speedBadge.textContent = latestTps > 0 ? `${Math.round(latestTps)} tok/s` : '--';
+      speedBadge.classList.remove('live');
     }
   }
 
-  function renderSpeed(metrics) {
-    const { codexBox, netBox } = ensureSpeedSections();
-    if (!codexBox) return;
-    if (netBox && !netBox.childElementCount) {
-      renderNetSpeedCard();
-    }
-
+  function renderSpeedHero(metrics) {
+    const { heroSlot } = ensureSpeedSlots();
+    if (!heroSlot) return;
     const m = metrics || {};
-    const snapshotJson = JSON.stringify(m);
-    if (snapshotJson === state.lastSpeedJson && codexBox.childElementCount > 0) {
-      return;
-    }
-    state.lastSpeedJson = snapshotJson;
-    codexBox.replaceChildren();
-
     const liveTurns = Array.isArray(m.live_turns) ? m.live_turns : [];
     const summary = m.summary || {};
-    const recentRuns = Array.isArray(m.recent_runs) ? m.recent_runs : [];
     const liveCount = Math.max(Number(m.live_count) || 0, liveTurns.length);
     const hasLive = liveCount > 0;
     const liveTps = hasLive
@@ -281,28 +242,42 @@
         ? m.live_tok_per_sec
         : liveTurns.reduce((acc, t) => acc + (Number(t.tok_per_sec) || 0), 0))
       : 0;
+    const poolState = m.pool_state || (m.pool_running ? 'ready' : 'idle');
+    const heroKey = JSON.stringify({ poolState, liveCount, liveTps, summary, scope: m.scope || 'all_local' });
+    if (heroKey === state.cache.hero && heroSlot.childElementCount > 0) return;
+    state.cache.hero = heroKey;
+    heroSlot.replaceChildren();
 
-    // 1. Codex 吞吐主卡
     const heroCard = document.createElement('div');
     heroCard.className = 'item-card' + (hasLive ? ' live-card' : '');
 
     const heroHead = document.createElement('div');
     heroHead.className = 'item-head';
+    const leftTags = document.createElement('div');
+    leftTags.className = 'run-tags';
     const heroTitle = document.createElement('span');
     heroTitle.className = 'mono-title';
     heroTitle.textContent = 'Codex 吞吐测速';
+    const scopePill = document.createElement('span');
+    scopePill.className = 'pill';
+    scopePill.textContent = '本机全部项目';
+    leftTags.append(heroTitle, scopePill);
+
     const poolPill = document.createElement('span');
     if (hasLive) {
       poolPill.className = 'pill ok';
       poolPill.textContent = `LIVE · ${liveCount} 在途`;
-    } else if (m.pool_running) {
+    } else if (poolState === 'ready') {
       poolPill.className = 'pill ok';
       poolPill.textContent = '常驻池就绪';
+    } else if (poolState === 'unavailable') {
+      poolPill.className = 'pill warn';
+      poolPill.textContent = '常驻池不可达';
     } else {
       poolPill.className = 'pill';
       poolPill.textContent = '常驻池待机';
     }
-    heroHead.append(heroTitle, poolPill);
+    heroHead.append(leftTags, poolPill);
 
     const heroRow = document.createElement('div');
     heroRow.className = 'speed-hero';
@@ -319,7 +294,7 @@
     const heroDesc = document.createElement('div');
     heroDesc.className = 'muted-line';
     if (hasLive) {
-      heroDesc.textContent = '基于最近 usage 的在途累计均速（已扣除工具耗时，每 2s 动态刷新）';
+      heroDesc.textContent = '基于最近 usage 的在途累计均速（已扣除工具耗时，每 2s 轻量刷新）';
     } else if (summary.sample_count > 0 && latestTps > 0) {
       heroDesc.textContent = `最近一次编队输出速率 · 近 ${summary.sample_count} 次统计`;
     } else if (summary.sample_count > 0) {
@@ -331,7 +306,7 @@
     const grid = document.createElement('div');
     grid.className = 'metric-grid';
     const avgVal = summary.avg_tok_per_sec > 0 ? `${summary.avg_tok_per_sec} tok/s` : '--';
-    const medSub = summary.median_tok_per_sec > 0 ? `中位 ${summary.median_tok_per_sec}` : '';
+    const medSub = summary.median_tok_per_sec > 0 ? `中位 ${summary.median_tok_per_sec} tok/s` : '';
     const hitVal = summary.pool_hit_rate != null ? `${summary.pool_hit_rate}%` : '--';
     const tokVal = summary.total_output_tokens > 0 ? formatTokens(summary.total_output_tokens) : '--';
     const tokSub = summary.sample_count > 0 ? `近 ${summary.sample_count} 次累计` : '';
@@ -343,56 +318,82 @@
     );
 
     heroCard.append(heroHead, heroRow, heroDesc, grid);
-    codexBox.appendChild(heroCard);
+    heroSlot.appendChild(heroCard);
+  }
 
-    // 2. 在途任务实时卡（仅运行中显示）
-    if (hasLive) {
-      const liveCard = document.createElement('div');
-      liveCard.className = 'item-card live-card';
-      const lHead = document.createElement('div');
-      lHead.className = 'item-head';
-      const lTitle = document.createElement('span');
-      lTitle.className = 'mono-title';
-      lTitle.textContent = liveCount > liveTurns.length ? `在途编队（展示前 ${liveTurns.length}/${liveCount}）` : '在途编队';
-      lHead.appendChild(lTitle);
-      liveCard.appendChild(lHead);
+  function renderSpeedLiveCard(metrics) {
+    const { liveSlot } = ensureSpeedSlots();
+    if (!liveSlot) return;
+    const m = metrics || {};
+    const liveTurns = Array.isArray(m.live_turns) ? m.live_turns : [];
+    const liveCount = Math.max(Number(m.live_count) || 0, liveTurns.length);
+    const liveKey = JSON.stringify({ liveCount, liveTurns });
+    if (liveKey === state.cache.live) return;
+    state.cache.live = liveKey;
+    liveSlot.replaceChildren();
 
-      liveTurns.forEach((t) => {
-        const row = document.createElement('div');
-        row.className = 'live-row';
-        const top = document.createElement('div');
-        top.className = 'run-top';
-
-        const tags = document.createElement('div');
-        tags.className = 'run-tags';
-        const role = document.createElement('span');
-        role.className = 'mono-title';
-        role.textContent = t.role || 'worker';
-        tags.appendChild(role);
-        if (t.effort) {
-          const eff = document.createElement('span');
-          eff.className = 'pill';
-          eff.textContent = t.effort;
-          tags.appendChild(eff);
-        }
-        const phase = document.createElement('span');
-        phase.className = 'pill ' + (t.in_tool ? 'warn' : 'ok');
-        phase.textContent = t.in_tool ? '工具执行中' : '生成中';
-        tags.appendChild(phase);
-
-        const meta = document.createElement('span');
-        meta.className = 'run-meta';
-        const tpsStr = t.tok_per_sec > 0 ? `${t.tok_per_sec.toFixed(1)} t/s` : '预热中';
-        meta.textContent = `${tpsStr} · ${formatDuration(t.elapsed_ms)} · ${formatTokens(t.output_tokens)} tok`;
-
-        top.append(tags, meta);
-        row.appendChild(top);
-        liveCard.appendChild(row);
-      });
-      codexBox.appendChild(liveCard);
+    if (liveCount <= 0) {
+      liveSlot.classList.add('hidden');
+      return;
     }
+    liveSlot.classList.remove('hidden');
 
-    // 3. 近期运行趋势与明细
+    const liveCard = document.createElement('div');
+    liveCard.className = 'item-card live-card';
+    const lHead = document.createElement('div');
+    lHead.className = 'item-head';
+    const lTitle = document.createElement('span');
+    lTitle.className = 'mono-title';
+    lTitle.textContent = liveCount > liveTurns.length ? `在途编队（展示前 ${liveTurns.length}/${liveCount}）` : '在途编队';
+    lHead.appendChild(lTitle);
+    liveCard.appendChild(lHead);
+
+    liveTurns.forEach((t) => {
+      const row = document.createElement('div');
+      row.className = 'live-row';
+      const top = document.createElement('div');
+      top.className = 'run-top';
+
+      const tags = document.createElement('div');
+      tags.className = 'run-tags';
+      const role = document.createElement('span');
+      role.className = 'mono-title';
+      role.textContent = t.role || 'worker';
+      tags.appendChild(role);
+      if (t.effort) {
+        const eff = document.createElement('span');
+        eff.className = 'pill';
+        eff.textContent = t.effort;
+        tags.appendChild(eff);
+      }
+      const phase = document.createElement('span');
+      phase.className = 'pill ' + (t.in_tool ? 'warn' : 'ok');
+      phase.textContent = t.in_tool ? '工具执行中' : '生成中';
+      tags.appendChild(phase);
+
+      const meta = document.createElement('span');
+      meta.className = 'run-meta';
+      const tpsStr = t.tok_per_sec > 0 ? `${t.tok_per_sec.toFixed(1)} tok/s` : '预热中';
+      meta.textContent = `${tpsStr} · ${formatDuration(t.elapsed_ms)} · ${formatTokens(t.output_tokens)} tok`;
+
+      top.append(tags, meta);
+      row.appendChild(top);
+      liveCard.appendChild(row);
+    });
+    liveSlot.appendChild(liveCard);
+  }
+
+  function renderSpeedHistoryCard(metrics) {
+    const { historySlot } = ensureSpeedSlots();
+    if (!historySlot) return;
+    const m = metrics || {};
+    const recentRuns = Array.isArray(m.recent_runs) ? m.recent_runs : [];
+    const historyState = m.history_state || 'ok';
+    const histKey = JSON.stringify({ historyState, recentRuns });
+    if (histKey === state.cache.history && historySlot.childElementCount > 0) return;
+    state.cache.history = histKey;
+    historySlot.replaceChildren();
+
     const histCard = document.createElement('div');
     histCard.className = 'item-card';
     const hHead = document.createElement('div');
@@ -401,15 +402,29 @@
     hTitle.className = 'mono-title';
     hTitle.textContent = '近期运行速率';
     const hBadge = document.createElement('span');
-    hBadge.className = 'pill';
-    hBadge.textContent = `${recentRuns.length} 条`;
+    if (historyState === 'unreadable') {
+      hBadge.className = 'pill warn';
+      hBadge.textContent = '日志不可读';
+    } else if (historyState === 'truncated_empty') {
+      hBadge.className = 'pill warn';
+      hBadge.textContent = '尾窗无匹配';
+    } else {
+      hBadge.className = 'pill';
+      hBadge.textContent = `${recentRuns.length} 条`;
+    }
     hHead.append(hTitle, hBadge);
     histCard.appendChild(hHead);
 
     if (!recentRuns.length) {
       const empty = document.createElement('div');
       empty.className = 'muted-line';
-      empty.textContent = '近几日暂无 Codex 运行遥测数据。';
+      if (historyState === 'unreadable') {
+        empty.textContent = '无法读取本机遥测日志目录，请检查目录权限。';
+      } else if (historyState === 'truncated_empty') {
+        empty.textContent = '最近日志文件的 1MB 尾窗内未找到 Codex 运行记录。';
+      } else {
+        empty.textContent = '近几日暂无 Codex 运行遥测数据。';
+      }
       histCard.appendChild(empty);
     } else {
       const maxTps = Math.max(...recentRuns.map((r) => Number(r.tok_per_sec) || 0), 1);
@@ -435,6 +450,12 @@
           eff.textContent = r.effort;
           tags.appendChild(eff);
         }
+        if (r.current_repo) {
+          const cur = document.createElement('span');
+          cur.className = 'pill ok';
+          cur.textContent = '本项目';
+          tags.appendChild(cur);
+        }
         if (!r.ok) {
           const fail = document.createElement('span');
           fail.className = 'pill fail';
@@ -446,7 +467,7 @@
         meta.className = 'run-meta';
         const tStr = formatShortTime(r.ts);
         const tps = Number(r.tok_per_sec) || 0;
-        meta.textContent = `${tps > 0 ? tps.toFixed(1) + ' t/s' : '--'} · ${formatDuration(r.duration_ms)} · ${formatTokens(r.output_tokens)}${tStr ? ' · ' + tStr : ''}`;
+        meta.textContent = `${tps > 0 ? tps.toFixed(1) + ' tok/s' : '--'} · ${formatDuration(r.duration_ms)} · ${formatTokens(r.output_tokens)}${tStr ? ' · ' + tStr : ''}`;
 
         top.append(tags, meta);
 
@@ -463,11 +484,95 @@
       });
       histCard.appendChild(list);
     }
-    codexBox.appendChild(histCard);
+    historySlot.appendChild(histCard);
+  }
+
+  function renderNetSpeedCard() {
+    const { netSlot } = ensureSpeedSlots();
+    if (!netSlot) return;
+    netSlot.replaceChildren();
+
+    const netCard = document.createElement('div');
+    netCard.className = 'item-card';
+    const nHead = document.createElement('div');
+    nHead.className = 'item-head';
+    const nTitle = document.createElement('span');
+    nTitle.className = 'mono-title';
+    nTitle.textContent = '网络测速（手动）';
+    const nBtn = document.createElement('button');
+    nBtn.type = 'button';
+    nBtn.className = 'ghost-btn';
+    nBtn.textContent = state.netTesting ? '测速中…' : '开始测速';
+    nBtn.disabled = state.netTesting;
+    nBtn.addEventListener('click', () => runNetSpeedTest());
+    nHead.append(nTitle, nBtn);
+    netCard.appendChild(nHead);
+
+    const ns = state.netSpeed;
+    if (ns && ns.ok) {
+      const nGrid = document.createElement('div');
+      nGrid.className = 'metric-grid';
+      const jitterSub = ns.rtt_jitter_ms != null ? `抖动 ±${ns.rtt_jitter_ms} ms` : '';
+      const connSub = ns.connect_ms ? `建连 ${ns.connect_ms} ms` : '';
+      nGrid.append(
+        makeMetricBox('真 RTT', `${ns.rtt_ms} ms`, jitterSub),
+        makeMetricBox('首字节 TTFB', `${ns.ttfb_ms} ms`, connSub),
+        makeMetricBox('下行速率', `${ns.down_mbps} Mbps`, ns.tested_at || ''),
+        makeMetricBox('测速目标', ns.target || 'cloudflare', formatBytes(ns.bytes)),
+      );
+      netCard.appendChild(nGrid);
+    } else if (ns && !ns.ok) {
+      const err = document.createElement('div');
+      err.className = 'muted-line';
+      err.textContent = '测速失败（可能超时或当前网络不可达），可点击重试。';
+      netCard.appendChild(err);
+    } else {
+      const tip = document.createElement('div');
+      tip.className = 'muted-line';
+      tip.textContent = '点击「开始测速」手动检测真 RTT（3 次热连接中位）、首字节 TTFB 与下行速率（平时零流量）。';
+      netCard.appendChild(tip);
+    }
+    netSlot.appendChild(netCard);
+  }
+
+  async function runNetSpeedTest() {
+    if (state.netTesting) return;
+    state.netTesting = true;
+    renderNetSpeedCard();
+    try {
+      const res = await postApi('/api/net-speed');
+      if (res?.ok && res.net_speed) {
+        state.netSpeed = { ok: true, ...res.net_speed };
+        showToast(`测速完成：RTT ${res.net_speed.rtt_ms} ms · ${res.net_speed.down_mbps} Mbps`);
+      } else {
+        state.netSpeed = { ok: false, error: res?.error || 'NET_SPEED_FAILED' };
+        showToast('网络测速失败，请检查网络连接');
+      }
+    } catch {
+      state.netSpeed = { ok: false, error: 'REQUEST_FAILED' };
+      showToast('请求网络测速失败');
+    } finally {
+      state.netTesting = false;
+      renderNetSpeedCard();
+    }
+  }
+
+  function renderSpeed(metrics) {
+    const { netSlot } = ensureSpeedSlots();
+    if (netSlot && !netSlot.childElementCount) {
+      renderNetSpeedCard();
+    }
+    updateSpeedBadge(metrics);
+    renderSpeedHero(metrics);
+    renderSpeedLiveCard(metrics);
+    renderSpeedHistoryCard(metrics);
   }
 
   function renderAtlas(modules) {
     const root = $('panel-atlas');
+    const key = JSON.stringify(modules || []);
+    if (key === state.cache.atlas && root.childElementCount > 0) return;
+    state.cache.atlas = key;
     root.replaceChildren();
 
     if (!modules.length) {
@@ -514,6 +619,9 @@
 
   function renderCommands(cmds) {
     const root = $('panel-cmds');
+    const key = JSON.stringify(cmds || []);
+    if (key === state.cache.cmds && root.childElementCount > 0) return;
+    state.cache.cmds = key;
     root.replaceChildren();
     cmds.forEach((c) => {
       const card = document.createElement('div');
@@ -584,27 +692,43 @@
     $('count-atlas').textContent = String((s.atlas_modules || []).length);
     $('count-cmds').textContent = String((s.slash_commands || []).length);
 
-    const speedBadge = $('badge-speed');
-    if (speedBadge) {
-      const sm = s.speed_metrics || {};
-      const liveTurns = Array.isArray(sm.live_turns) ? sm.live_turns : [];
-      const liveCount = Math.max(Number(sm.live_count) || 0, liveTurns.length);
-      const liveTps = typeof sm.live_tok_per_sec === 'number'
-        ? sm.live_tok_per_sec
-        : liveTurns.reduce((acc, t) => acc + (Number(t.tok_per_sec) || 0), 0);
-      const latestTps = Number(sm.summary?.latest_tok_per_sec) || 0;
-      if (liveCount > 0) {
-        speedBadge.textContent = liveTps > 0 ? `${Math.round(liveTps)} t/s` : 'LIVE';
-        speedBadge.classList.add('live');
-      } else {
-        speedBadge.textContent = latestTps > 0 ? `${Math.round(latestTps)} t/s` : '--';
-        speedBadge.classList.remove('live');
-      }
-    }
-
     renderAtlas(s.atlas_modules || []);
     renderCommands(s.slash_commands || []);
     renderSpeed(s.speed_metrics);
+    scheduleLivePoll();
+  }
+
+  function refreshSpeedLive() {
+    if (state.inFlightLive) return state.inFlightLive;
+    const p = (async () => {
+      try {
+        const res = await postApi('/api/speed-live');
+        if (res?.ok && res.live) {
+          const prevMetrics = state.status?.speed_metrics || {};
+          const prevCount = Number(prevMetrics.live_count) || 0;
+          const merged = { ...prevMetrics, ...res.live };
+          if (state.status) {
+            state.status = { ...state.status, speed_metrics: merged };
+          }
+          updateSpeedBadge(merged);
+          renderSpeedHero(merged);
+          renderSpeedLiveCard(merged);
+          if (prevCount > 0 && Number(res.live.live_count) === 0) {
+            refreshStatus();
+          }
+          return true;
+        }
+      } catch {
+        // ignore transient live poll failure; full status poll handles recovery
+      } finally {
+        if (state.inFlightLive === p) {
+          state.inFlightLive = null;
+        }
+      }
+      return false;
+    })();
+    state.inFlightLive = p;
+    return p;
   }
 
   function refreshStatus() {
@@ -695,18 +819,31 @@
     $('tabbtn-' + k).addEventListener('click', () => setTab(k));
   });
 
-  function scheduleNextPoll() {
-    if (state.pollTimer) clearTimeout(state.pollTimer);
+  function scheduleLivePoll() {
+    if (state.liveTimer) {
+      clearTimeout(state.liveTimer);
+      state.liveTimer = null;
+    }
     const sm = state.status?.speed_metrics || {};
     const hasLive = Math.max(Number(sm.live_count) || 0, (sm.live_turns || []).length) > 0;
-    const delay = state.activeTab === 'speed' && hasLive ? LIVE_POLL_MS : POLL_MS;
-    state.pollTimer = setTimeout(async () => {
+    if (state.activeTab !== 'speed' || !hasLive) return;
+    state.liveTimer = setTimeout(async () => {
+      if (!document.hidden && !state.busy && !state.netTesting && state.activeTab === 'speed') {
+        await refreshSpeedLive();
+      }
+      scheduleLivePoll();
+    }, LIVE_POLL_MS);
+  }
+
+  function scheduleStatusPoll() {
+    if (state.statusTimer) clearTimeout(state.statusTimer);
+    state.statusTimer = setTimeout(async () => {
       if (!document.hidden && !state.busy && !state.netTesting) {
         await refreshStatus();
       }
-      scheduleNextPoll();
-    }, delay);
+      scheduleStatusPoll();
+    }, POLL_MS);
   }
 
-  refreshStatus().finally(scheduleNextPoll);
+  refreshStatus().finally(scheduleStatusPoll);
 })();

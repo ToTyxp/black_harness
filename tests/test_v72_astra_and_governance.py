@@ -286,10 +286,12 @@ await import('./main.mjs');
 const { routes } = globalThis.bbxApp;
 assert.deepEqual([...routes].map(([path, { method }]) => [path, method]), [
   ['/', 'PAGE'], ['/styles.css', 'GET'], ['/app.js', 'GET'],
-  ['/api/status', 'POST'], ['/api/toggle', 'POST'], ['/api/scan', 'POST'], ['/api/net-speed', 'POST'],
+  ['/api/status', 'POST'], ['/api/toggle', 'POST'], ['/api/scan', 'POST'],
+  ['/api/speed-live', 'POST'], ['/api/net-speed', 'POST'],
 ]);
 const status = routes.get('/api/status').handler;
 const toggle = routes.get('/api/toggle').handler;
+const speedLive = routes.get('/api/speed-live').handler;
 const netSpeed = routes.get('/api/net-speed').handler;
 assert.equal(status({}).status.has_workspace, false);
 const ctx = { workspaceUri: pathToFileURL(process.argv[1]).href };
@@ -301,13 +303,17 @@ for (const mode of ['paused', 'active']) {
   assert.equal(toggle({ ...ctx, mode }).status.workspace_mode, mode);
   assert.equal(status(ctx).status.workspace_mode, mode);
 }
+const liveRes = await speedLive();
+assert.equal(liveRes.ok, true);
+assert.equal(liveRes.live.pool_state, 'idle');
+assert.equal(liveRes.live.live_count, 0);
 const host = ['127', '0', '0', '1'].join('.');
 const payload = Buffer.alloc(65536, 97);
 const server = http.createServer((req, res) => {
   setTimeout(() => {
     res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
     res.end(payload);
-  }, 150);
+  }, 40);
 });
 await new Promise((resolve) => server.listen(0, host, resolve));
 try {
@@ -319,6 +325,9 @@ try {
   clearTimeout(timer);
   assert.equal(res.ok, true);
   assert.equal(res.net_speed.bytes, payload.length);
+  assert.equal(typeof res.net_speed.rtt_ms, 'number');
+  assert.equal(typeof res.net_speed.ttfb_ms, 'number');
+  assert.equal(res.net_speed.target, host);
   assert.equal(timerFiredBeforeDone, true);
 } finally {
   server.close();
@@ -452,6 +461,9 @@ try {
             srv.close()
             shutil.rmtree(sock_dir, ignore_errors=True)
 
+        self.assertEqual(sm["scope"], "all_local")
+        self.assertEqual(sm["pool_state"], "ready")
+        self.assertEqual(sm["history_state"], "ok")
         self.assertTrue(sm["pool_running"])
         self.assertEqual(sm["live_count"], 9)
         self.assertEqual(sm["live_tok_per_sec"], 90.0)
@@ -468,17 +480,31 @@ try {
         self.assertEqual(sm["recent_runs"][0]["tier"], "")
         self.assertTrue(sm["recent_runs"][2]["current_repo"])
 
-        # Unreadable events dir must not crash status collection
+        # Stale state file -> pool_state=unavailable; removed state file -> pool_state=idle
+        with patch.dict(os.environ, self.env, clear=False):
+            stale_live = bbx_ctl.collect_live_throughput()
+            self.assertEqual(stale_live["pool_state"], "unavailable")
+            (cfg_dir / bbx_ctl.bbx_codex_pool.STATE).unlink()
+            idle_live = bbx_ctl.collect_live_throughput()
+            self.assertEqual(idle_live["pool_state"], "idle")
+
+        # Unreadable events dir must not crash status collection and sets history_state=unreadable
         with patch.dict(os.environ, self.env, clear=False), \
                 patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
             degraded = bbx_ctl.collect_throughput(str(self.workspace))
         self.assertEqual(degraded["recent_runs"], [])
+        self.assertEqual(degraded["history_state"], "unreadable")
 
     def test_run_net_speed_parses_curl_metrics_and_errors(self):
         clean_env = {"CODEX_BLACKBOX_SELFTEST": ""}
-        ok_proc = subprocess.CompletedProcess(
-            args=["curl"], returncode=0, stdout="200 0.032 0.085 12500000 1000000\n", stderr=""
-        )
+        five_lines = "\n".join([
+            "200 0.032 0.210 0 0",
+            "200 0.000 0.080 0 0",
+            "200 0.000 0.086 0 0",
+            "200 0.000 0.092 0 0",
+            "200 0.000 0.088 12500000 1000000",
+        ]) + "\n"
+        ok_proc = subprocess.CompletedProcess(args=["curl"], returncode=0, stdout=five_lines, stderr="")
         with patch.dict(os.environ, clean_env, clear=False), \
                 patch.object(bbx_ctl.subprocess, "run", return_value=ok_proc) as mocked:
             res = bbx_ctl.run_net_speed()
@@ -487,13 +513,22 @@ try {
         self.assertNotIn("-L", argv)
         self.assertIn("--proto", argv)
         self.assertEqual(argv[argv.index("--proto") + 1], "=https")
+        self.assertEqual(argv.count("-o"), 5)
         self.assertTrue(res["ok"])
+        self.assertEqual(res["rtt_ms"], 86.0)
+        self.assertEqual(res["rtt_jitter_ms"], 12.0)
+        self.assertEqual(res["ttfb_ms"], 210.0)
         self.assertEqual(res["connect_ms"], 32.0)
-        self.assertEqual(res["ping_ms"], 85.0)
         self.assertEqual(res["down_mbps"], 100.0)
         self.assertEqual(res["bytes"], 1000000)
+        self.assertEqual(res["target"], "speed.cloudflare.com")
 
-        for bad_out in ("302 0.01 0.02 5000 125\n", "200 0.01 0.02 5000 125\n", "200 0.01 0.02 0 0\n"):
+        bad_cases = (
+            "\n".join(["302 0.01 0.02 5000 125"] * 5) + "\n",
+            "\n".join(["200 0.01 0.02 0 0"] * 4 + ["200 0.00 0.02 5000 125"]) + "\n",
+            "\n".join(["200 0.01 0.02 0 0"] * 5) + "\n",
+        )
+        for bad_out in bad_cases:
             bad_proc = subprocess.CompletedProcess(args=["curl"], returncode=0, stdout=bad_out, stderr="")
             with patch.dict(os.environ, clean_env, clear=False), \
                     patch.object(bbx_ctl.subprocess, "run", return_value=bad_proc):
