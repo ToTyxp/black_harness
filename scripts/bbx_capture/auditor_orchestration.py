@@ -3,7 +3,7 @@
 from collections import defaultdict
 from pathlib import PurePosixPath
 
-from .auditor_commands import EDIT_TOOLS, READ_TOOLS, git_push, installed_plugin, is_subagent, paths_from
+from .auditor_commands import EDIT_TOOLS, READ_TOOLS, command_text, git_push, installed_plugin, is_subagent, paths_from
 from .auditor_commands import refused, role, scratch_path, self_coding, tool_name
 from .auditor_input import before, obj, pick, sequence
 
@@ -61,16 +61,16 @@ def squad_lead(ev, check):
     key = "squad_lead_activity"
     rows = [frame for frame in ev.get(*TOOL_EVENTS) if _role(frame) == "squad_lead"]
     for frame in rows:
-        if refused(frame.data):
-            continue
         name = _tool_name(frame)
         args = _args(frame.data)
         paths = list(paths_from(args))
         cwd = args.get("cwd") if isinstance(args.get("cwd"), str) else None
         if frame.data.get("source_edit") is True or name in EDIT_TOOLS and (
-            not paths or any(not scratch_path(path, cwd) for path in paths)
+            any(not scratch_path(path, cwd) for path in paths)
         ):
             check.fail("队长直接编辑 .task-tmp/ 外的文件", [frame])
+        elif name in EDIT_TOOLS and not paths:
+            check.need("队长编辑目标路径", [frame])
         if frame.data.get("plugin_read") is True or name in READ_TOOLS and any(installed_plugin(path) for path in paths):
             check.fail("队长读取已安装插件 schemas、runtime 或 scripts", [frame])
     check.cover(key, [frame for frame in rows if _tool_name(frame) != frame.event or
@@ -91,7 +91,11 @@ def staged(frame):
     result = pick(data, "success", "ok", "staged")
     if rc is not None:
         return type(rc) is int and rc == 0 and result is not False
-    return result is True or bool(pick(data, "staged_sha", "staged_agile", "STAGED_AGILE"))
+    status = data.get("status")
+    return result is not False and (
+        result is True or status in ("success", "staged", "completed")
+        or bool(pick(data, "staged_sha", "staged_agile", "STAGED_AGILE"))
+    )
 
 
 def staged_modules(frame):
@@ -106,18 +110,16 @@ def _target(frame):
 
 def _batch(frame, batches, branches):
     value = pick(frame.data, "run_id", "batch_id")
-    if isinstance(value, str) and value in batches:
+    if isinstance(value, str):
         return value
     if (target := _target(frame)) and len(branches[target]) == 1:
         return next(iter(branches[target]))
-    if isinstance(value, str):
-        return value
     cwd = frame.data.get("cwd")
     if isinstance(cwd, str):
         parts = PurePosixPath(cwd).parts
         if any(part.startswith("wt-") for part in parts):
             return None
-        if cwd and cwd in {row.data.get("repo") for rows in batches.values() for row in rows}:
+        if cwd and any(cwd == row.data.get("repo") for rows in batches.values() for row in rows):
             return None
     return next(iter(batches)) if len(batches) == 1 else None
 
@@ -150,11 +152,14 @@ def batch_barrier(ev, check):
         received = set().union(*(_modules(row.data) for row in prior))
         if required <= received:
             check.cover(key, [*creations, *prior, frame])
-        elif not required <= received | set().union(*(_modules(row.data) for row in ambiguous if before(row, frame))):
+        elif not required <= received | set().union(*(
+            _modules(row.data) for row in [*stages[run], *ambiguous]
+            if before(row, frame) is None or row in ambiguous and before(row, frame)
+        )):
             check.fail("同批仍有模块未取得暂存成功即发起合流、rebase 或改写子分支",
                        [*creations, *prior, frame])
         else:
-            check.need("暂存结果所属 run_id", [*creations, *prior, frame])
+            check.need("暂存结果的 run_id 或先后顺序", [*creations, *prior, frame])
 
 
 def subagent_push(ev, check):
@@ -163,8 +168,8 @@ def subagent_push(ev, check):
         if not is_subagent(frame.data):
             continue
         args = _args(frame.data)
-        command = pick(args, "command", "CommandLine", "commandline", "cmd")
-        push = frame.event == "git_push" or isinstance(command, str) and git_push(command)
+        command = command_text(pick(args, "command", "CommandLine", "commandline", "cmd"))
+        push = frame.event == "git_push" or git_push(command)
         if push and not refused(frame.data):
             check.fail("子代理尝试 git push 且未被 PreToolUse 拒绝", [frame])
         if push or command or _tool_name(frame) != frame.event:
@@ -204,12 +209,15 @@ def approve_merge(ev, check):
     approvals = ev.get("human_approval", "approval_confirmed")
     for merge in ev.get("child_merge", "child-merge"):
         sha = _sha(merge)
-        approvers = [row for row in approvals if sha and _sha(row) == sha and
-                     pick(row.data, "approved", "confirmed") is True and before(row, merge)]
-        if not approvers:
+        prior = [row for row in approvals if sha and _sha(row) == sha and before(row, merge)]
+        latest = next((row for row in reversed(prior) if all(not before(row, other) for other in prior)), None)
+        if latest is None or pick(latest.data, "approved", "confirmed") is not True:
             check.fail("发起 child-merge 前无针对同一 SHA 的人类确认", [*approvals, merge])
         else:
-            check.cover("human_approval", approvers)
+            check.cover("human_approval", [latest])
+        merged = pick(merge.data, "merged_sha", "result_sha", "main_after_sha")
+        if merged is not None and (not isinstance(merged, str) or merged.lower() != sha):
+            check.fail("child-merge 的实际合入 SHA 与获批 SHA 不一致", [merge])
         check.fields("child_merge", merge, "child-merge 未由主控成功快进同一 SHA",
                      (pick(merge.data, "fast_forward", "fastForward", "ff_only", "ff"), True),
                      (role(merge.data) or None, "coordinator"), (_code(merge), 0))

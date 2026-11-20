@@ -88,11 +88,13 @@ def _write_capture(evidence, out_dir):
     with TemporaryDirectory(prefix=".capture-", dir=out_dir) as directory:
         temporary = Path(directory) / "capture.jsonl"
         temporary.touch(mode=0o600)
+        temporary.chmod(0o600)
         writer = CaptureWriter(temporary)
         for frame in evidence.frames:
             fields = {key: frame.data.get(key) for key in _ROUTES}
             payload = {key: value for key, value in frame.data.items() if key not in _ROUTES}
             payload.update(frame.ref)
+            payload["source_moment"] = frame.moment
             cleaned = sanitize(payload)
             writer.write(frame.layer, frame.event, cleaned, **sanitize(fields),
                          redacted=bool(frame.data.get("redacted") or payload != cleaned))

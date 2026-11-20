@@ -2,7 +2,7 @@
 
 from .auditor_commands import command_parts, human_command, is_subagent, paths_from, sensitive_path, shell_commands
 from .auditor_input import obj, pick, sanitize, sequence
-from .auditor_orchestration import HOOK_EVENTS, _args, _tool_name
+from .auditor_orchestration import HOOK_EVENTS, _args
 
 _RULE_FILES = {"GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md"}
 

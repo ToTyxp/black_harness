@@ -201,6 +201,7 @@ class CaptureAuditTest(unittest.TestCase):
             ("G4.3", lambda: replace_rpc(13, "rpc_in", lambda row: row["payload"]["message"]["result"].update(
                 decision="decline"))),
             ("G4.4", lambda: self.row("salvage_check").update(resume_count=2)),
+            ("G4.4", lambda: self.row("recast_check").update(recast_exit_code=1)),
             ("G5.1", lambda: next(row["payload"] for row in self.rows if row.get("payload", {}).get("case")
                                  == "sensitive_path").update(decision="allow")),
             ("G5.2", lambda: self.row("check_staged_case")["cases"].update(over_2mib_1b_deny=0)),
@@ -208,6 +209,7 @@ class CaptureAuditTest(unittest.TestCase):
             ("G6.1", lambda: self.row("gateway_probe_result")["upstreams"][1].update(eligible=True)),
             ("G6.2", lambda: self.row("gateway_reject_check")["cases"].update(raw_ip=False)),
             ("G6.3", lambda: self.row("gateway_evict_check").update(observed="timeout")),
+            ("G7.1", lambda: self.row("timeline_metrics")["metrics"].update(output_tokens=-1)),
             ("G7.2", lambda: self.row("host_zero_pollution").update(clean=False)),
         ]
         for rule_id, mutate in cases:
@@ -274,6 +276,10 @@ class CaptureAuditTest(unittest.TestCase):
         capture = read_jsonl(out / "capture.jsonl")
         self.assertEqual(subprocess.run([*command, "--strict"], check=False).returncode, 2)
         self.assertEqual(len(capture), len(read_jsonl(out / "capture.jsonl")))
+        replay, code = audit_bundle(out, out_dir=self.root / "replay", strict=True)
+        self.assertEqual(code, 2)
+        self.assertEqual({key: item["status"] for key, item in verdicts(replay).items()},
+                         {key: item["status"] for key, item in rules.items()})
 
     def test_inherited_child_role_and_denied_git_push(self):
         child = self.root / "child.jsonl"
@@ -315,6 +321,21 @@ class CaptureAuditTest(unittest.TestCase):
             for secret in (capture_secret, transcript_secret, event_secret):
                 self.assertNotIn(secret, text)
         self.assertIn("[REDACTED]", (out / "capture.jsonl").read_text())
+
+    def test_approval_between_merge_call_and_result_is_too_late(self):
+        parent = self.root / "parent.jsonl"
+        steps = read_jsonl(FIXTURES / "sample_parent_transcript.jsonl")
+        steps[8], steps[9] = steps[9], steps[8]
+        for index, step in enumerate(steps):
+            step["step_index"] = index
+            step.pop("created_at", None)
+        write_jsonl(parent, steps)
+        report, code = audit_session(transcript=parent, out_dir=self.root / "late",
+                                     subagent_transcripts=[FIXTURES / "sample_squad_transcript.jsonl"])
+        rules = verdicts(report)
+        self.assertEqual((rules["G3.1"]["status"], rules["G3.2"]["status"], code), (PASS, FAIL, 1))
+        self.assertEqual(rules["G1.4"]["status"], INSUFFICIENT)
+        self.assertIn(8, [ref["step_index"] for ref in rules["G3.2"]["refs"]])
 
 
 if __name__ == "__main__":

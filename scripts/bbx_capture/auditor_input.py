@@ -4,6 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 import json
+import math
 import re
 
 from .capture_schema import LAYERS, REDACTED, redact_secrets
@@ -13,6 +14,8 @@ _INLINE_SECRET = re.compile(
     r"""(?:"(?!\[REDACTED\]")[^"\r\n]*"|'(?!\[REDACTED\]')[^'\r\n]*'|(?!\[REDACTED\])[^\s"',;}\]]+)"""
 )
 _PEM = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S)
+_AUTH_FIELDS = {"auth_json", "auth_json_content", "auth_json_raw", "auth_contents", "auth_raw"}
+_AUTH_HEADER = re.compile(r"(?i)(\bAuthorization\s*:\s*Basic\s+)(?!\[REDACTED\])[a-z0-9+/=]+")
 
 
 def sanitize(value):
@@ -23,12 +26,14 @@ def sanitize(value):
 
 def _sanitize_inline(value):
     if isinstance(value, dict):
-        return {_sanitize_inline(key): _sanitize_inline(item) for key, item in value.items()}
+        return {_sanitize_inline(key): (REDACTED if key.lower() in _AUTH_FIELDS
+                and item not in (None, False, True, "", {}) else _sanitize_inline(item))
+                for key, item in value.items()}
     if isinstance(value, list):
         return [_sanitize_inline(item) for item in value]
     if isinstance(value, str):
-        return _PEM.sub(REDACTED, _INLINE_SECRET.sub(
-            lambda match: match[1] + REDACTED, redact_secrets(value)[0]))
+        text = _INLINE_SECRET.sub(lambda match: match[1] + REDACTED, redact_secrets(value)[0])
+        return _PEM.sub(REDACTED, _AUTH_HEADER.sub(lambda match: match[1] + REDACTED, text))
     return value
 
 
@@ -63,11 +68,18 @@ def _invalid_constant(value):
     raise ValueError("Non-JSON number")
 
 
+def _finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        _invalid_constant(value)
+    return number
+
+
 def load_json(path):
     if path is None or not path.is_file():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"), parse_constant=_invalid_constant)
+        return json.loads(path.read_text(encoding="utf-8"), parse_constant=_invalid_constant, parse_float=_finite_float)
     except (ValueError, RecursionError):
         return None
 
@@ -81,7 +93,7 @@ def jsonl(path):
             if not line.strip():
                 continue
             try:
-                record = json.loads(line, parse_constant=_invalid_constant)
+                record = json.loads(line, parse_constant=_invalid_constant, parse_float=_finite_float)
             except (ValueError, RecursionError):
                 record = None
             yield line_number, record if isinstance(record, dict) else None, line.rstrip("\n")
@@ -163,15 +175,24 @@ def capture_frame(raw, line, default_layer="rehearsal"):
     data = {**raw, **obj(raw.get("payload")), **metadata}
     data.pop("payload", None)
     ref = reference(data, "seq", "step_index", "event_id", "session_id")
+    moment = timestamp(pick(data, "created_at", "ts", "timestamp"))
+    if "source_moment" in data:
+        moment = data["source_moment"] if type(data["source_moment"]) in (int, float) else None
     return Frame(event if isinstance(event, str) else "",
                  layer if isinstance(layer, str) and layer in LAYERS else default_layer,
-                 data, ref or {"line": line},
-                 timestamp(pick(data, "created_at", "ts", "timestamp")))
+                 data, ref or {"line": line}, moment)
 
 
 def before(left, right):
+    same_session = left.ref.get("session_id") == right.ref.get("session_id")
+    if left.layer == right.layer == "transcript" and same_session:
+        left_step, right_step = left.ref.get("step_index"), right.ref.get("step_index")
+        if type(left_step) is int and type(right_step) is int:
+            return left_step < right_step
     if left.moment is not None and right.moment is not None and left.moment != right.moment:
         return left.moment < right.moment
+    if left.layer == right.layer == "transcript" and not same_session:
+        return None
     return left.order < right.order
 
 

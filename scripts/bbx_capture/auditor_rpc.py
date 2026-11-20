@@ -44,7 +44,8 @@ def _messages(ev):
         rpc_id = pick(data, "rpc_id", "rpcId")
         if rpc_id is None:
             rpc_id = wire.get("id")
-        yield Message(frame, pick(wire, "method") or data.get("method"), _id(rpc_id),
+        method = pick(wire, "method") or data.get("method")
+        yield Message(frame, method if isinstance(method, str) else None, _id(rpc_id),
                       _id(pick(data, "thread_id", "threadId")) or matches[0],
                       _id(pick(data, "turn_id", "turnId")) or matches[1],
                       params, result, response, wire.get("error") is not None)
@@ -94,7 +95,12 @@ def developer_prompt(ev, check):
     for msg in _thread_setup(ev):
         profile = _profile(msg.params)
         instructions = pick(msg.params, "developerInstructions", "developer_instructions")
-        if profile not in PROMPT_HASH or (msg.method == "thread/resume" and instructions is None):
+        if msg.method == "thread/resume" and instructions is None:
+            continue
+        if profile is None:
+            check.need("RPC 线程权限角色", [msg.frame])
+            continue
+        if profile not in PROMPT_HASH:
             continue
         if not isinstance(instructions, str) or not instructions:
             check.fail("角色线程的 developerInstructions 缺失或为空", [msg.frame])
@@ -156,13 +162,15 @@ def routing(ev, check):
         if method == "turn/start" and msg.response and msg.frame.order not in resp_methods:
             check.fail("turn/start 响应没有对应的 RPC 请求", [msg.frame])
         if method.startswith(("item/", "turn/")) and method != "turn/start" or (
-            method == "thread/tokenUsage/updated" and msg.turn is not None
+            method == "thread/tokenUsage/updated"
         ):
             needs_rpc_id = msg.response or method.endswith("/requestApproval")
             if msg.thread is None or msg.turn is None or needs_rpc_id and msg.rpc_id is None:
                 check.fail("并发 RPC 帧缺少线程、轮次或请求响应 ID", [msg.frame])
             elif msg.turn in routes and msg.thread not in routes[msg.turn]:
                 check.fail("并发 RPC 帧与 turn/start 分配的线程不一致", [msg.frame])
+            elif msg.turn not in routes:
+                check.need("并发帧对应的 turn/start", [msg.frame])
 
 
 def _red_path(path, cwd, repo, root):

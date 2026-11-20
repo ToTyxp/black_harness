@@ -72,7 +72,8 @@ def atomic_text(path, text):
 
 def report_documents(report):
     cleaned = sanitize(report)
-    json_text = json.dumps(cleaned, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
+    json_text = json.dumps(cleaned, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    json_text = json_text.encode("utf-8", errors="backslashreplace").decode("utf-8")
     markdown = _markdown(cleaned).encode("utf-8", errors="backslashreplace").decode("utf-8")
     return cleaned, json_text, sanitize(markdown)
 
