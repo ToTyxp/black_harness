@@ -23,6 +23,7 @@ import json
 import os
 import posixpath
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -255,6 +256,80 @@ def _git_ref_oid(git_target: str, ref: str, is_bare: bool = False) -> str:
     git = ["git", f"--git-dir={git_target}"] if is_bare else ["git", "-C", git_target]
     result = subprocess.run([*git, "rev-parse", "--verify", ref], capture_output=True, text=True)
     return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def quarantine_step_bundle(repo_real, step_git, expected_base, ref_dest, sandbox_exec):
+    """Transfer a step ref through a fresh receiver that verifies the bundle."""
+    q_root = tempfile.mkdtemp(prefix="bbx-quarantine-")
+    try:
+        bundle_file = os.path.join(q_root, "export.bundle")
+        clean_env = {
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+            "HOME": q_root,
+            "TMPDIR": q_root,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+        sb_prof = (
+            f'(version 1)(allow default)(deny network*)(deny file-write*)'
+            f'(allow file-write* (subpath "{os.path.realpath(q_root)}") (literal "/dev/null"))'
+        )
+        export_cmd = [
+            "git",
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "core.fsmonitor=false",
+            "-c", "protocol.allow=never",
+            f"--git-dir={step_git}",
+            "bundle", "create", bundle_file, "refs/heads/step",
+        ]
+        if os.path.exists(sandbox_exec):
+            rc = subprocess.call([sandbox_exec, "-p", sb_prof] + export_cmd, env=clean_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            rc = subprocess.call(export_cmd, env=clean_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if rc != 0 or not os.path.isfile(bundle_file):
+            sys.stderr.write("IMPORT_REJECT: Failed to export self-contained bundle from step-repo.git\n")
+            sys.exit(70)
+
+        q_bare = os.path.join(q_root, "receiver.git")
+        subprocess.check_call(["git", "init", "--bare", "--quiet", q_bare], env=clean_env)
+        subprocess.check_call(
+            ["git", f"--git-dir={q_bare}", "fetch", "--quiet", "--no-tags", repo_real, f"{expected_base}:refs/heads/base"],
+            env=clean_env,
+        )
+        subprocess.check_call(
+            ["git", f"--git-dir={q_bare}", "bundle", "verify", "--quiet", bundle_file],
+            env=clean_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.check_call(
+            ["git", f"--git-dir={q_bare}", "fetch", "--quiet", "--no-tags", bundle_file, "refs/heads/step:refs/heads/imported"],
+            env=clean_env,
+        )
+        subprocess.check_call(
+            ["git", f"--git-dir={q_bare}", "fsck", "--strict", "--no-dangling"],
+            env=clean_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        pinned_oid = subprocess.check_output(
+            ["git", f"--git-dir={q_bare}", "rev-parse", "--verify", "refs/heads/imported^{commit}"],
+            env=clean_env,
+            text=True,
+        ).strip()
+
+        if subprocess.call(["git", f"--git-dir={q_bare}", "merge-base", "--is-ancestor", expected_base, pinned_oid], env=clean_env) != 0:
+            sys.stderr.write(f"IMPORT_REJECT: Imported tip {pinned_oid} does not descend from expected base {expected_base}!\n")
+            sys.exit(71)
+
+        subprocess.check_call(
+            ["git", "-C", repo_real, "fetch", "--quiet", "--no-tags", q_bare, f"+{pinned_oid}:{ref_dest}"],
+            env=clean_env,
+        )
+        return pinned_oid
+    finally:
+        shutil.rmtree(q_root, ignore_errors=True)
 
 
 def _is_ancestor(repo: str, ancestor: str, tip: str) -> bool:
