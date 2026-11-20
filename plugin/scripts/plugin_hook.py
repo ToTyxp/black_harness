@@ -4,6 +4,7 @@
 import json
 import os
 import re
+import subprocess
 import sys
 from typing import Optional, Tuple
 
@@ -21,7 +22,7 @@ if PANEL_DIR not in sys.path:
 
 from hook_guard import (
     PATH_ARGS, PRIVATE_ROOTS, SUBAGENT_ROOTS, SUBAGENT_ROOT_VARS, command_denial,
-    expand_path, human_receipt, path_forms, sensitive_path,
+    expand_path, path_forms, sensitive_path,
 )
 from bbx_hook_events import (
     DIRECT_EDIT_TOOLS, SUBAGENT_READONLY_TOOLS, _map_stop_reason_to_enum_action, classify_post_tool,
@@ -47,6 +48,27 @@ COORDINATOR_AUTO_ALLOW_TOOLS = SUBAGENT_READONLY_TOOLS | DIRECT_EDIT_TOOLS | {
 }
 
 
+def _common_workspace(workspace: str) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "-C", workspace, "rev-parse", "--git-common-dir"],
+            capture_output=True, text=True, check=True, timeout=1,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return workspace
+    common_dir = os.path.normpath(os.path.join(workspace, result.stdout.rstrip("\n")))
+    if os.path.basename(common_dir) == ".git":
+        return os.path.realpath(os.path.dirname(common_dir))
+    return workspace
+
+
+def _entry_is_paused(entry: object) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    paused = entry.get("paused")
+    return paused if isinstance(paused, bool) else entry.get("mode") == "paused"
+
+
 def is_workspace_paused_fast(workspace: str) -> bool:
     if not workspace:
         return False
@@ -59,10 +81,12 @@ def is_workspace_paused_fast(workspace: str) -> bool:
         ws_real = os.path.realpath(os.path.expanduser(workspace))
         with open(st_path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        entry = (data.get("workspaces") or {}).get(ws_real) or {}
-        if isinstance(entry.get("paused"), bool):
-            return bool(entry["paused"])
-        return entry.get("mode") == "paused"
+        workspaces = data.get("workspaces") or {}
+        if not isinstance(workspaces, dict) or not workspaces:
+            return False
+        return _entry_is_paused(workspaces.get(ws_real)) or _entry_is_paused(
+            workspaces.get(_common_workspace(ws_real))
+        )
     except Exception:
         return False
 
@@ -174,8 +198,6 @@ def handle_pre_tool_use(payload: dict) -> None:
     reason = ""
     if sensitive_path(cwd, base_cwd, protected) or any(sensitive_path(p, cwd, protected) for p in paths):
         reason = "Tool touches a protected path."
-    elif non_root and tool_name in DIRECT_EDIT_TOOLS and any(human_receipt(p, cwd) for p in paths):
-        reason = "Human candidate receipts are read-only for subagents."
     elif tool_name == "run_command":
         reason = command_denial(str(args.get("commandline") or ""), cwd, protected, non_root)
 

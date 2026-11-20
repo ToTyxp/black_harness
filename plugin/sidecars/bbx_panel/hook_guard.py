@@ -48,13 +48,6 @@ def sensitive_path(path: str, cwd: str, roots: set[str]) -> bool:
     )
 
 
-def human_receipt(path: str, cwd: str) -> bool:
-    return any(
-        form.endswith(".human.json") and form.split(os.sep)[-3:-1] == ["gate-receipts", "candidates"]
-        for form in path_forms(path, cwd)
-    )
-
-
 def shell_segments(source: str):
     """Yield shell words, redirections and literal inline code without running the shell."""
     words, redirects, nested = [], [], []
@@ -144,32 +137,6 @@ def host_removal(path: str, cwd: str) -> bool:
     return False
 
 
-def shell_write_targets(exe: str, args: list[str]) -> list[str]:
-    operands = [arg for arg in args if not arg.startswith("-")]
-    if not operands:
-        return []
-    if exe in {"cp", "mv", "ln", "install", "rsync"}:
-        directory = next((arg.partition("=")[2] for arg in args if arg.startswith("--target-directory=")), "")
-        if "-t" in args or "--target-directory" in args:
-            index = next(i for i, arg in enumerate(args) if arg in {"-t", "--target-directory"}) + 1
-            if index < len(args):
-                directory = args[index]
-                operands = [arg for i, arg in enumerate(args) if i != index and not arg.startswith("-")]
-        if not directory and len(operands) < 2:
-            return []
-        destination = directory or operands[-1]
-        sources = operands if directory else operands[:-1]
-        targets = [destination, *(os.path.join(destination, os.path.basename(s)) for s in sources)]
-        return targets + sources if exe == "mv" else targets
-    if exe in {"tee", "touch", "truncate", "rm", "unlink", "chmod", "chown", "chgrp", "chflags"}:
-        return operands
-    if exe == "dd":
-        return [arg[3:] for arg in args if arg.startswith("of=")]
-    if exe in {"sed", "perl", "ruby"} and any(re.match(r"^-[a-zA-Z]*i", arg) for arg in args):
-        return operands
-    return []
-
-
 def _python_operands(args: list[str], variables: dict) -> tuple[str, list[str]]:
     """Find the script, module or inline code after interpreter options."""
     index = 0
@@ -197,7 +164,7 @@ def _python_operands(args: list[str], variables: dict) -> tuple[str, list[str]]:
 
 
 def python_paths(source: str, argv: list[str]):
-    """Find literal paths and write targets in Python inline arguments or heredocs."""
+    """Find paths in Python inline arguments or heredocs."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError):
@@ -245,7 +212,7 @@ def python_paths(source: str, argv: list[str]):
         if isinstance(node, (ast.Constant, ast.Call, ast.BinOp, ast.Subscript)):
             value = path(node)
             if value:
-                yield value, False
+                yield value
         if not isinstance(node, ast.Call):
             continue
         func = node.func
@@ -258,14 +225,14 @@ def python_paths(source: str, argv: list[str]):
             if mode and any(flag in mode for flag in "wax+"):
                 target = receiver or (path(node.args[0]) if node.args else None)
                 if target:
-                    yield target, True
+                    yield target
         elif name in {"rename", "replace", "move", "copy", "copy2", "copyfile"}:
             operands = ([receiver] if receiver else []) + [path(arg) for arg in node.args[:2]]
             targets = operands[1:2] if name.startswith("copy") else operands[:2]
-            yield from ((target, True) for target in targets if target)
+            yield from (target for target in targets if target)
         elif name in {"write_text", "write_bytes", "touch", "unlink", "remove", "chmod"}:
             targets = [receiver] if receiver else [path(arg) for arg in node.args[:1]]
-            yield from ((target, True) for target in targets if target)
+            yield from (target for target in targets if target)
 
 
 def command_denial(source: str, cwd: str, roots: set[str], non_root: bool) -> str:
@@ -277,7 +244,6 @@ def command_denial(source: str, cwd: str, roots: set[str], non_root: bool) -> st
         for words, redirects, nested, bodies, boundary in shell_segments(source):
             command = command_arguments(words, variables)
             tokens = [expand_path(word, variables) for word in words]
-            write_paths = [expand_path(path, variables) for op, path in redirects if ">" in op]
             paths = tokens + [expand_path(path, variables) for _, path in redirects]
             paths.extend(t.partition("=")[2] for t in tokens if "=" in t)
             if any(sensitive_path(p, cwd, roots) for p in paths if p):
@@ -310,12 +276,10 @@ def command_denial(source: str, cwd: str, roots: set[str], non_root: bool) -> st
                         nested.extend(bodies)
                     elif is_python:
                         for body in bodies:
-                            for path, writes in python_paths(body, script_args):
+                            for path in python_paths(body, script_args):
                                 path = expand_path(path, variables)
                                 if sensitive_path(path, cwd, roots):
                                     return "Inline script touches a protected path."
-                                if writes:
-                                    write_paths.append(path)
 
                 if non_root:
                     if exe == "git" and git_subcommand(args) == "push":
@@ -323,19 +287,16 @@ def command_denial(source: str, cwd: str, roots: set[str], non_root: bool) -> st
                     if exe in HOST_COMMANDS or (exe == "rm" and any(host_removal(p, cwd) for p in args)):
                         return "Host escalation or destructive removal requires the coordinator."
                     first = next((arg for arg in args if not arg.startswith("-")), "")
-                    if exe in {"approve-candidate", "publish-plugin-release.sh"} or (
-                        (exe, first) in {("bbx_ctl.py", "approve-candidate"), ("record-receipt.py", "human"), ("resolve_ticket.py", "resolve")}
-                    ):
-                        return "Human approval or release command is restricted."
-                    write_paths.extend(shell_write_targets(exe, args))
+                    if exe == "publish-plugin-release.sh" or (exe, first) in {
+                        ("resolve_ticket.py", "resolve"), ("worktree.sh", "child-merge"),
+                    }:
+                        return "Release, ticket resolution or child merge requires the coordinator."
                 if exe == "cd":
                     destination = next((arg for arg in args if not arg.startswith("-")), os.path.expanduser("~"))
                     next_cwd = os.path.abspath(os.path.join(cwd, destination))
                     if sensitive_path(next_cwd, cwd, roots):
                         return "Command enters a protected directory."
 
-            if non_root and any(human_receipt(p, cwd) for p in write_paths if p):
-                return "Human candidate receipts are read-only for subagents."
             pending.extend((code, cwd, variables.copy()) for code in nested if code)
             cwd = next_cwd
             if boundary == "(":

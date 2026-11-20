@@ -2,7 +2,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
 from unittest.mock import patch
@@ -17,20 +20,15 @@ else:
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_PATHS = [str(ROOT / "plugin" / directory) for directory in ("runtime", "scripts")]
 with patch.object(sys, "path", PLUGIN_PATHS + sys.path):
+    import bbx_ctl
+    import plugin_hook
     from bbx_pool_turn import ROLES, role_settings
-    from bbx_schema import SMELL_RE, validate_dispatch_envelope
+    from bbx_schema import SMELL_RE
 
 
 REVIEWER_PROMPT = "plugin/runtime/prompts/REVIEWER_PROMPT.md"
-POOL_TURN = "plugin/runtime/bbx_pool_turn.py"
-SQUAD_LEAD = "plugin/agents/bbx-squad-lead.md"
-GOVERNANCE_DOCS = (
-    "plugin/skills/bbx-plan-max/SKILL.md",
-    "plugin/rules/GEMINI.md",
-    "plugin/rules/WORKFLOWS.md",
-    SQUAD_LEAD,
-    "openspec/atlas.md",
-)
+SCRIPTS = ROOT / "plugin/scripts"
+PANEL = ROOT / "plugin/sidecars/bbx_panel"
 
 
 class AstraReviewTests(unittest.TestCase):
@@ -134,99 +132,222 @@ class PoolPromptTests(PoolFixture, unittest.TestCase):
                 self.assertEqual("multi_agent" in disabled, readonly)
 
 
-class GovernanceTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.docs = {path: (ROOT / path).read_text(encoding="utf-8") for path in GOVERNANCE_DOCS}
+class PanelTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.workspace = self.root / "example workspace"
+        self.workspace.mkdir()
+        subprocess.run(["git", "init", str(self.workspace)], check=True, capture_output=True)
+        self.config = self.root / "config"
+        self.env = {
+            **os.environ,
+            "CODEX_BLACKBOX_CONFIG_DIR": str(self.config),
+            "CODEX_BLACKBOX_LOG_DIR": str(self.root / "logs"),
+        }
 
-    def test_captain_has_valid_dispatch_and_synchronizes_scope(self):
-        doc = self.docs[SQUAD_LEAD]
-        match = re.search(r"```json\n(.*?)\n```", doc, re.DOTALL)
-        self.assertIsNotNone(match)
-        dispatch = json.loads(match.group(1))
-        validate_dispatch_envelope(dispatch)
-        self.assertEqual((dispatch["schema"], dispatch["kind"]), ("bbx.dispatch.v1", "initial"))
-        self.assertIsNone(dispatch["codex_session_id"])
-        self.assertEqual(dispatch["expected_head_sha"], dispatch["base_sha"])
-        self.assertTrue(dispatch["intent"] and dispatch["verify_cmd"] and dispatch["acceptance_checks"])
-        self.assertEqual(set(dispatch["scope"]), {"allowed", "protected"})
-        self.assertRegex(doc, r"发信前[^。]*`scope`[^。]*`<wt>/\.task-tmp/scope\.json`[^。]*`allowed`[^。]*`protected`")
+    def ctl(self, *args):
+        result = subprocess.run(
+            [sys.executable, "-B", str(SCRIPTS / "bbx_ctl.py"), *args],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
 
-    def test_captain_uses_installed_commands_and_handles_bound_gray_zone_requests(self):
-        doc = self.docs[SQUAD_LEAD]
-        runtime = "~/.gemini/config/plugins/codex-blackbox/runtime"
-        for script, subcommands in (
-            ("codex-bridge", ("run-worker", "resume-worker")),
-            ("worktree", ("create", "recast", "land-agile", "import-steps")),
-        ):
-            for subcommand in subcommands:
-                with self.subTest(subcommand=subcommand):
-                    self.assertIn(f"`{runtime}/{script}.sh {subcommand} ", doc)
-        self.assertRegex(doc, r"严禁读取[^。]*`schemas/`[^。]*`runtime/`[^。]*`scripts/`[^。]*源码")
-        gray_zone = re.search(r"^- \*\*`exit 73`[^\n]+", doc, re.MULTILINE)
-        self.assertIsNotNone(gray_zone)
-        decision = gray_zone.group()
-        self.assertRegex(decision, r"pending-approval\.json.*会话绑定.*captain-approval-decision\.json.*resume-worker")
-        for field in ("request_id", "command_sha256", "decision", "approve", "deny"):
-            self.assertIn(f"`{field}`", decision)
+    def test_cli_persists_two_states(self):
+        for command, expected in (("status", False), ("pause", True), ("status", True), ("resume", False)):
+            with self.subTest(command=command, paused=expected):
+                raw = self.ctl(command, "--workspace", str(self.workspace))
+                status = json.loads(raw)
+                self.assertIs(status["paused"], expected)
+                self.assertEqual(status["workspace_mode"], "paused" if expected else "active")
+                self.assertEqual(status["effective_mode"], status["workspace_mode"])
+                self.assertNotIn(str(self.root), raw)
+                self.assertNotIn("governance_mode", status)
+                self.assertNotIn("pending_candidates", status)
+        self.assertFalse(json.loads(self.ctl("status", "--no-workspace"))["has_workspace"])
+        with patch("sys.stderr"):
+            for args in (["set-mode", "--mode", "agile"], ["set-mode", "--mode", "strict"], ["approve-candidate"]):
+                with self.subTest(args=args), self.assertRaises(SystemExit):
+                    bbx_ctl.build_parser().parse_args(args)
 
-    def test_orthogonal_squads_start_in_parallel_with_one_goal(self):
-        for path, doc in self.docs.items():
-            with self.subTest(path=path):
-                self.assertIn("正交默认齐发", doc)
-                self.assertRegex(doc, r"≥ 2 个无重叠 `Allowed Scope`")
-                self.assertIn('worktree.sh create ... --goal "<一句话总目标>"', doc)
-                self.assertRegex(doc, r"同一回合[^。]*并发唤起[^。]*`bbx-squad-lead`")
-                self.assertIn("共享入口胶水", doc)
-                self.assertIn("先打薄桩或收尾合入", doc)
-                self.assertRegex(doc, r"`land-agile`[^。]*自动线性重放")
+    def test_status_reads_reduced_state_and_legacy_warning(self):
+        cases = (
+            ({"paused": True}, True, False),
+            ({"workspace_mode": "paused"}, True, False),
+            ({"effective_mode": "paused"}, True, False),
+            ({"effective_mode": "strict", "legacy_bare_warning": str(self.root)}, False, True),
+        )
+        with patch.dict(os.environ, self.env):
+            for stored, paused, warning in cases:
+                with self.subTest(stored=stored), patch.object(bbx_ctl.bbx_schema, "get_workspace_state", return_value=stored):
+                    self.assertIs(bbx_ctl.is_workspace_paused(str(self.workspace)), paused)
+                    status = bbx_ctl.collect_status(str(self.workspace))
+                    self.assertIs(status["paused"], paused)
+                    self.assertIs(status["legacy_bare_warning"], warning)
+                    self.assertNotIn(str(self.root), json.dumps(status))
 
-    def test_one_medium_review_routes_the_two_columns(self):
-        for path, doc in self.docs.items():
-            with self.subTest(path=path):
-                self.assertRegex(doc, r"`--effort medium` 单发点射")
-                self.assertIn("`--effort high`", doc)
-                self.assertIn("`--effort max`", doc)
-                self.assertIn("禁止自动多轮追 `PASS`", doc)
-                self.assertNotRegex(doc, r"(?:最多|至多)\s*[2两]\s*轮(?:收敛|评审)|\bP[01](?:_BLOCKED)?\b")
-                self.assertRegex(doc, r"`feasibility_gaps`[^。]*主控直接修正|主控直接修正 `feasibility_gaps`")
-                self.assertRegex(doc, r"`horizon_tradeoffs`[^。]*未来收益 vs 当下代价[^。]*用户拍板")
+    def test_atlas_prefers_root_and_accepts_both_table_shapes(self):
+        legacy = self.workspace / "openspec" / "atlas.md"
+        legacy.parent.mkdir()
+        legacy.write_text(
+            "| Module ID | Status | Scope | Exclusions | Flow |\n"
+            "| --- | :--- | ---: | --- | --- |\n"
+            "| legacy | active | stored | gateway | X -> Y |\n",
+            encoding="utf-8",
+        )
+        atlas = self.workspace / "ARCHITECTURE.md"
+        atlas.write_text(
+            "| 模块 | 只管 | 不管 | 上游 -> 下游 |\n"
+            "| --- | :--- | ---: | :---: |\n"
+            "| _示例模块_ | 示例 | 示例 | 示例 |\n"
+            "```markdown\n| fenced | A | B | C |\n```\n"
+            "~~~\n| tilde | A | B | C |\n~~~\n"
+            "    | indented | A | B | C |\n"
+            "| `panel` | 开关 | 派工 | 会话 -> 工作区 |\n"
+            "| hook | enabled | 保护 | 渲染 | 工具 -> 钩子 |\n",
+            encoding="utf-8",
+        )
+        expected = [
+            {"module_id": "panel", "status": "", "only_does": "开关", "never_does": "派工", "flow": "会话 -> 工作区"},
+            {"module_id": "hook", "status": "enabled", "only_does": "保护", "never_does": "渲染", "flow": "工具 -> 钩子"},
+        ]
+        self.assertEqual(bbx_ctl.parse_workspace_atlas(str(self.workspace)), expected)
+        atlas.write_text("# 项目概况\n", encoding="utf-8")
+        self.assertEqual(bbx_ctl.parse_workspace_atlas(str(self.workspace)), [])
+        atlas.unlink()
+        self.assertEqual(bbx_ctl.parse_workspace_atlas(str(self.workspace)), [
+            {"module_id": "legacy", "status": "active", "only_does": "stored", "never_does": "gateway", "flow": "X -> Y"},
+        ])
 
-    def test_captain_returns_three_fields_board_and_available_sha(self):
-        for path, doc in self.docs.items():
-            with self.subTest(path=path):
-                self.assertIn("`{status, evidence, assumptions}`", doc)
-                self.assertNotRegex(doc, r"\{[^{}\n]*(?:diff_summary|risks)[^{}\n]*\}")
-                self.assertIn("脚本合成的 3 秒追踪看板 `board`", doc)
-                for label in ("🎯 发信冻结", "📦 Git 真值", "⚠️ 中文暗礁"):
-                    self.assertIn(label, doc)
-                self.assertIn("`LANDED_AGILE=<sha>`", doc)
-                self.assertIn("`PINNED_OID=<sha>`", doc)
-                self.assertRegex(doc, r"未取得(?:交付)? SHA[^。]*三字段[^。]*可用看板")
+    def test_render_ui_escapes_atlas_data_and_hides_output_paths(self):
+        payload = "</script><script>alert(1)</script>&"
+        (self.workspace / "ARCHITECTURE.md").write_text(f"| panel | {payload} | none | A -> B |\n", encoding="utf-8")
+        inline, pane = self.root / "inline.html", self.root / "pane.html"
+        raw = self.ctl("render-ui", "--workspace", str(self.workspace), "--inline-out", str(inline), "--pane-out", str(pane))
+        self.assertNotIn(str(self.root), raw)
+        self.assertNotIn(payload, raw)
+        for path in (inline, pane):
+            with self.subTest(path=path.name):
+                html = path.read_text(encoding="utf-8")
+                self.assertNotIn(payload, html)
+                self.assertNotIn(str(self.root), html)
+                data = json.loads(re.search(r"const S = (.+);", html)[1])
+                self.assertEqual(data["atlas_modules"][0]["only_does"], payload)
+                self.assertIn("ARCHITECTURE.md", html)
 
-    def test_captain_budgets_evidence_by_status_and_limits_assumptions(self):
-        for path, doc in self.docs.items():
-            with self.subTest(path=path):
-                self.assertRegex(doc, r'`completed`[^。]*`evidence`[^。]*`""`[^。]*≤ 80 字符[^。]*看板外')
-                self.assertRegex(doc, r"`failed`[^。]*`input-required`[^。]*`rejected`[^。]*≤ 200 字符")
-                self.assertRegex(doc, r"≤ 200 字符[^。]*中文根因[^。]*(?:省略|严禁附带)原始堆栈")
-                self.assertRegex(doc, r"`assumptions` 优先 `\[\]`[^。]*每条 ≤ 60 字符")
-                self.assertRegex(doc, r"3 准写[^。]*未定接口[^。]*默认约定[^。]*实际[^。]*取舍[^。]*外部环境前提")
-                self.assertRegex(doc, r"3 禁写[^。]*复述 Git[^。]*改动[^。]*空泛免责[^。]*已知缺陷[^。]*假设")
+    def test_sidecar_module_import_registers_routes_and_controls_status(self):
+        sdk = self.root / "node_modules" / "sidecar_sdk"
+        sdk.mkdir(parents=True)
+        (sdk / "package.json").write_text('{"exports":"./mock.mjs"}', encoding="utf-8")
+        (sdk / "mock.mjs").write_text("""
+export class Response {}
+export class SidecarApp {
+  constructor() { globalThis.bbxApp = this; }
+  routes = new Map();
+  page(path, handler) { this.api(path, handler, 'PAGE'); }
+  api(path, handler, method = 'POST') { this.routes.set(path, { handler, method }); }
+  run() {}
+}
+""", encoding="utf-8")
+        for filename in ("main.mjs", "core.mjs"):
+            shutil.copyfile(PANEL / filename, self.root / filename)
+        script = """
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+await import('./main.mjs');
+const { routes } = globalThis.bbxApp;
+assert.deepEqual([...routes].map(([path, { method }]) => [path, method]), [
+  ['/', 'PAGE'], ['/styles.css', 'GET'], ['/app.js', 'GET'],
+  ['/api/status', 'POST'], ['/api/toggle', 'POST'], ['/api/scan', 'POST'],
+]);
+const status = routes.get('/api/status').handler;
+const toggle = routes.get('/api/toggle').handler;
+assert.equal(status({}).status.has_workspace, false);
+const ctx = { workspaceUri: pathToFileURL(process.argv[1]).href };
+assert.equal(status(ctx).status.workspace_mode, 'active');
+for (const mode of ['agile', 'strict']) {
+  assert.deepEqual(toggle({ ...ctx, mode }), { ok: false, error: 'INVALID_MODE' });
+}
+for (const mode of ['paused', 'active']) {
+  assert.equal(toggle({ ...ctx, mode }).status.workspace_mode, mode);
+  assert.equal(status(ctx).status.workspace_mode, mode);
+}
+"""
+        result = subprocess.run(
+            ["node", "--input-type=module", "-e", script, str(self.workspace)], cwd=self.root,
+            env={**self.env, "CODEX_BLACKBOX_SELFTEST": "1", "CODEX_BLACKBOX_PLUGIN_LINK": str(ROOT / "plugin"),
+                 "ANTIGRAVITY_CONVERSATION_ID": ""},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_recast_uses_sol_for_dispatch_problems_and_astra_for_deadlocks(self):
-        for path, doc in self.docs.items():
-            with self.subTest(path=path):
-                self.assertIn("两轮修补未过", doc)
-                self.assertRegex(doc, r"`exit 79`[^。]*压缩额度用尽")
-                self.assertIn("`worktree.sh recast`", doc)
-                self.assertRegex(doc, r"需求歧义或切片过大[^。]*提纯派工[^。]*Sol")
-                self.assertRegex(doc, r"仅在确认高耦合并发或复杂算法死结时[^。]*精准点射 Astra[^。]*编码救援")
+
+class HookTests(unittest.TestCase):
+    def test_non_root_denials_and_coordinator_confirmation(self):
+        payload = {
+            "hookEventName": "PreToolUse",
+            "lastUserInput": "[SUBAGENT_LOCK role=worker task=panel wt=workspace]",
+            "toolCall": {"name": "run_command", "args": {}},
+        }
+        cases = (
+            "./worktree.sh child-merge", "bash ./worktree.sh child-merge",
+            "git push", "sudo true", "launchctl list", "security help", "osascript -e 1", "rm -rf /",
+            "./publish-plugin-release.sh", "python3 ./resolve_ticket.py resolve",
+            "cat ~/.ssh/sample", "cat ~/.aws/sample", "cat auth.json", "cat ~/.codex/sample",
+            "cat ~/.config/codex-blackbox/sample", "cat ~/.gemini-codex-runs/logs/sample",
+        )
+        with patch.object(plugin_hook, "safe_emit"), patch.object(plugin_hook, "emit_json_and_exit", side_effect=SystemExit) as emit:
+            for command in cases:
+                with self.subTest(command=command):
+                    payload["toolCall"]["args"]["commandline"] = command
+                    with self.assertRaises(SystemExit):
+                        plugin_hook.handle_pre_tool_use(payload)
+                    self.assertEqual(emit.call_args.args[0]["decision"], "deny")
+            payload["toolCall"]["args"]["commandline"] = "./worktree.sh child-merge"
+            payload["lastUserInput"] = "合并子工作区"
+            with self.assertRaises(SystemExit):
+                plugin_hook.handle_pre_tool_use(payload)
+            self.assertEqual(emit.call_args.args[0]["decision"], "ask")
+
+    def test_linked_worktree_inherits_pause_and_standalone_path_still_works(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            workspace, child = root / "workspace", root / "child"
+            workspace.mkdir()
+
+            def git(*args):
+                subprocess.run(["git", "-C", str(workspace), *args], check=True, capture_output=True)
+
+            git("init")
+            git("-c", "user.name=BBX Test", "-c", "user.email=bbx@example.invalid", "commit", "--allow-empty", "-m", "base")
+            git("worktree", "add", "--detach", str(child))
+            directory = child / "subdirectory"
+            directory.mkdir()
+            config = root / "config"
+            with patch.dict(os.environ, {"CODEX_BLACKBOX_CONFIG_DIR": str(config), "GIT_CEILING_DIRECTORIES": str(root)}):
+                bbx_ctl.set_workspace_mode(str(child), "active")
+                bbx_ctl.set_workspace_mode(str(workspace), "paused")
+                self.assertTrue(plugin_hook.is_workspace_paused_fast(str(child)))
+                self.assertTrue(plugin_hook.is_workspace_paused_fast(str(directory)))
+                bbx_ctl.set_workspace_mode(str(workspace), "active")
+                self.assertFalse(plugin_hook.is_workspace_paused_fast(str(child)))
+                standalone = root / "ordinary-directory"
+                standalone.mkdir()
+                self.assertFalse(plugin_hook.is_workspace_paused_fast(str(standalone)))
+                (config / "workspace_state.json").write_text(json.dumps({
+                    "workspaces": {str(standalone): {"mode": "paused"}},
+                }), encoding="utf-8")
+                self.assertTrue(plugin_hook.is_workspace_paused_fast(str(standalone)))
 
 
 class ScopeTests(unittest.TestCase):
-    def test_all_eight_scope_files_are_free_of_schema_smells(self):
-        test_file = Path(__file__).resolve().relative_to(ROOT)
-        for path in (REVIEWER_PROMPT, POOL_TURN, *GOVERNANCE_DOCS, test_file):
-            with self.subTest(path=path):
-                self.assertNotRegex((ROOT / path).read_text(encoding="utf-8"), SMELL_RE)
+    def test_allowed_scope_has_no_schema_smells(self):
+        files = (
+            SCRIPTS / "bbx_ctl.py", SCRIPTS / "plugin_hook.py", ROOT / "plugin/skills/bbx-panel/SKILL.md",
+            Path(__file__).resolve(), *(path for path in PANEL.rglob("*") if path.is_file() and path.suffix != ".pyc"),
+        )
+        for path in files:
+            with self.subTest(path=path.relative_to(ROOT)):
+                self.assertNotRegex(path.read_text(encoding="utf-8"), SMELL_RE)

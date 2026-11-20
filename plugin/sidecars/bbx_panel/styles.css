@@ -175,15 +175,6 @@ body {
   color: var(--bbx-green);
 }
 
-.pill.warn {
-  color: var(--bbx-amber);
-}
-
-.pill.err {
-  color: var(--bbx-red);
-  font-weight: 600;
-}
-
 .action-btn,
 .ghost-btn {
   font-family: inherit;
@@ -220,11 +211,6 @@ body {
 .ghost-btn:disabled {
   opacity: 0.5;
   cursor: wait;
-}
-
-.global-hint-row {
-  font-size: 11px;
-  color: var(--bbx-muted);
 }
 
 .tabs {

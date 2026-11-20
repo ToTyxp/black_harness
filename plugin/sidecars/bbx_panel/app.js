@@ -3,8 +3,6 @@
   const $ = (id) => document.getElementById(id);
 
   const state = {
-    tab: 'atlas',
-    tabChosen: false,
     busy: false,
     status: null,
     toastTimer: null,
@@ -97,7 +95,6 @@
   }
 
   function setTab(tab) {
-    state.tab = tab;
     ['atlas', 'cmds'].forEach((k) => {
       const active = k === tab;
       $('tabbtn-' + k).classList.toggle('active', active);
@@ -106,70 +103,16 @@
     });
   }
 
-  async function approveCandidate(candSha, b0Sha) {
-    if (state.busy) return;
-    state.busy = true;
-    try {
-      const res = await postApi('/api/approve', { candidateSha: candSha, b0Sha });
-      if (res?.ok) {
-        if (res.status) renderStatus(res.status);
-        showToast('已批准候选 ' + candSha.slice(0, 8) + '，可通知主控推进裸库');
-      } else {
-        showToast('批准失败: ' + (res?.error || 'UNKNOWN'));
-      }
-    } catch {
-      showToast('请求批准候选失败');
-    } finally {
-      state.busy = false;
-    }
-  }
-
-  function renderAtlas(modules, candidates) {
+  function renderAtlas(modules) {
     const root = $('panel-atlas');
     root.replaceChildren();
-
-    (candidates || []).forEach((c) => {
-      const card = document.createElement('div');
-      card.className = 'item-card';
-      const head = document.createElement('div');
-      head.className = 'item-head';
-      const title = document.createElement('span');
-      title.className = 'mono-title';
-      title.textContent = '候选 C=' + c.candidate_sha.slice(0, 10) + ' (线性 ' + c.commit_count + ' 笔)';
-      head.appendChild(title);
-
-      if (c.human_approved) {
-        const badge = document.createElement('span');
-        badge.className = 'pill ok';
-        badge.textContent = '✓ 已批准放行';
-        head.appendChild(badge);
-      } else if (c.test_passed) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'action-btn';
-        btn.textContent = '批准此候选';
-        btn.addEventListener('click', () => approveCandidate(c.candidate_sha, c.b0_sha));
-        head.appendChild(btn);
-      } else {
-        const badge = document.createElement('span');
-        badge.className = 'pill warn';
-        badge.textContent = '待全测通过';
-        head.appendChild(badge);
-      }
-
-      const meta = document.createElement('div');
-      meta.className = 'flow-line';
-      meta.textContent = '基线 B0=' + c.b0_sha.slice(0, 10) + ' · 模块数=' + c.module_count;
-      card.append(head, meta);
-      root.appendChild(card);
-    });
 
     if (!modules.length) {
       const card = document.createElement('div');
       card.className = 'item-card';
       const msg = document.createElement('div');
       msg.className = 'muted-line';
-      msg.textContent = '当前对话直接描述需求即可自动拉起 Carbon+Sol 独立编队闭环开发（无需手敲工序命令）。';
+      msg.textContent = '在项目根目录的 ARCHITECTURE.md 登记模块后，地图会显示模块职责与链路。';
       card.appendChild(msg);
       root.appendChild(card);
       return;
@@ -184,10 +127,13 @@
       const title = document.createElement('span');
       title.className = 'mono-title';
       title.textContent = m.module_id;
-      const badge = document.createElement('span');
-      badge.className = 'pill';
-      badge.textContent = m.status;
-      head.append(title, badge);
+      head.appendChild(title);
+      if (m.status) {
+        const badge = document.createElement('span');
+        badge.className = 'pill';
+        badge.textContent = m.status;
+        head.appendChild(badge);
+      }
 
       const onlyLine = document.createElement('div');
       onlyLine.textContent = '只管：' + m.only_does;
@@ -246,37 +192,25 @@
     if (!s) return;
     state.status = s;
     const hasWs = Boolean(s.has_workspace);
-    const isActive = !s.paused && s.workspace_mode === 'active';
-    const gov = s.governance_mode || 'agile';
+    const isActive = hasWs && !s.paused;
 
     const dot = $('ws-dot');
     dot.className = 'status-dot ' + (hasWs ? (isActive ? 'active' : 'paused') : '');
 
-    $('ws-title').textContent = hasWs
-      ? ('当前项目：' + s.workspace_name + (isActive ? (gov === 'agile' ? ' · 敏捷MVP档' : ' · 严谨契约档') : ' · 已暂停'))
-      : '当前对话未绑定项目工作区';
+    $('ws-title').textContent = hasWs ? s.workspace_name : '当前对话未绑定项目工作区';
 
     if (!hasWs) {
-      $('ws-desc').textContent = '打开代码仓对话后，可直接切换敏捷档 / 严谨档或暂停当前项目。';
-    } else if (!isActive) {
-      $('ws-desc').textContent = '本项目已暂停编队门禁与遥测采集（恢复后回到 ' + (gov === 'agile' ? '敏捷档' : '严谨档') + '）';
-    } else if (gov === 'agile') {
-      $('ws-desc').textContent = '敏捷 MVP 编队流开启中：Carbon+Sol 小步线性提交、按错留测、免裸库直合';
+      $('ws-desc').textContent = '打开项目对话后可暂停或恢复当前项目。';
+    } else if (isActive) {
+      $('ws-desc').textContent = '当前项目已启用。';
     } else {
-      $('ws-desc').textContent = '严谨契约封板流开启中：契约 K -> 线性链 C_SHA -> 显式放行与裸库 CAS';
+      $('ws-desc').textContent = '当前项目已暂停。';
     }
 
     const toggle = $('ws-toggle');
     toggle.disabled = !hasWs || state.busy;
-    toggle.classList.toggle('on', hasWs && isActive);
-    toggle.setAttribute('aria-checked', hasWs && isActive ? 'true' : 'false');
-
-    const agileBtn = $('mode-agile-btn');
-    const strictBtn = $('mode-strict-btn');
-    agileBtn.disabled = !hasWs || state.busy;
-    strictBtn.disabled = !hasWs || state.busy;
-    agileBtn.className = (hasWs && isActive && gov === 'agile') ? 'action-btn' : 'ghost-btn';
-    strictBtn.className = (hasWs && isActive && gov === 'strict') ? 'action-btn' : 'ghost-btn';
+    toggle.classList.toggle('on', isActive);
+    toggle.setAttribute('aria-checked', String(isActive));
 
     $('sha-pill').textContent = 'B0:' + (s.release_sha || '--');
 
@@ -284,66 +218,64 @@
     timerPill.textContent = s.timer_installed ? '定时巡检: 已开启' : '巡检: 手动模式';
     timerPill.className = 'pill ' + (s.timer_installed ? 'ok' : '');
 
-    $('count-atlas').textContent = String((s.atlas_modules || []).length + (s.pending_candidates || []).length);
+    $('count-atlas').textContent = String((s.atlas_modules || []).length);
     $('count-cmds').textContent = String((s.slash_commands || []).length);
 
-    renderAtlas(s.atlas_modules || [], s.pending_candidates || []);
+    renderAtlas(s.atlas_modules || []);
     renderCommands(s.slash_commands || []);
-
-    if (!state.tabChosen) {
-      setTab('atlas');
-    }
   }
 
   async function refreshStatus() {
+    const previousStatus = state.status;
     try {
       const res = await postApi('/api/status');
-      if (res?.ok && res.status) {
+      if (!state.busy && state.status === previousStatus && res?.ok && res.status) {
         renderStatus(res.status);
+        return true;
       }
     } catch {
-      $('ws-desc').textContent = '连接本地侧车失败，正在自动重试…';
+      if (!state.busy && state.status === previousStatus) {
+        $('ws-desc').textContent = '连接本地侧车失败，正在自动重试…';
+      }
     }
+    return false;
+  }
+
+  function setBusy(busy) {
+    state.busy = busy;
+    $('scan-btn').disabled = busy;
+    $('ws-toggle').disabled = busy || !state.status?.has_workspace;
+    $('refresh-btn').disabled = busy;
   }
 
   async function switchMode(targetMode, msg) {
     if (state.busy || !state.status?.has_workspace) return;
-    state.busy = true;
+    setBusy(true);
     try {
       const res = await postApi('/api/toggle', { mode: targetMode });
       if (res?.ok && res.status) {
         renderStatus(res.status);
         showToast(msg);
       } else {
-        showToast('切换失败（请检查主干是否未对齐或有未提交改动）');
+        showToast('项目开关更新失败');
       }
     } catch {
       showToast('请求侧车切换失败');
     } finally {
-      state.busy = false;
-      if (state.status) renderStatus(state.status);
+      setBusy(false);
     }
   }
 
   $('ws-toggle').addEventListener('click', () => {
     const nextMode = state.status?.paused ? 'active' : 'paused';
-    switchMode(nextMode, nextMode === 'paused' ? '已暂停当前项目门禁与遥测' : '已恢复当前项目门禁');
-  });
-
-  $('mode-agile-btn').addEventListener('click', () => {
-    switchMode('agile', '已切换当前项目为 ⚡ 敏捷 MVP 档');
-  });
-
-  $('mode-strict-btn').addEventListener('click', () => {
-    switchMode('strict', '已切换当前项目为 🛡 严谨契约档');
+    switchMode(nextMode, nextMode === 'paused' ? '已暂停当前项目' : '已恢复当前项目');
   });
 
   $('scan-btn').addEventListener('click', async () => {
     if (state.busy) return;
-    state.busy = true;
+    setBusy(true);
     const btn = $('scan-btn');
     const orig = btn.textContent;
-    btn.disabled = true;
     btn.textContent = '扫描中…';
     try {
       const res = await postApi('/api/scan');
@@ -357,21 +289,17 @@
     } catch {
       showToast('请求日志扫描失败');
     } finally {
-      state.busy = false;
-      btn.disabled = false;
+      setBusy(false);
       btn.textContent = orig;
     }
   });
 
-  $('refresh-btn').addEventListener('click', () => {
-    refreshStatus().then(() => showToast('已刷新实时状态'));
+  $('refresh-btn').addEventListener('click', async () => {
+    if (await refreshStatus()) showToast('已刷新实时状态');
   });
 
-  ['atlas', 'cmds', 'inbox'].forEach((k) => {
-    $('tabbtn-' + k).addEventListener('click', () => {
-      state.tabChosen = true;
-      setTab(k);
-    });
+  ['atlas', 'cmds'].forEach((k) => {
+    $('tabbtn-' + k).addEventListener('click', () => setTab(k));
   });
 
   refreshStatus();

@@ -11,14 +11,11 @@
         <span class="font-semibold truncate" id="wsTitle"></span>
         <span class="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[var(--secondary)] text-[var(--secondary-foreground)]" id="shaTag"></span>
       </div>
-      <div class="flex items-center gap-2 shrink-0">
-        <span id="modeBadge" class="px-2 py-0.5 rounded font-mono text-[11px]"></span>
-      </div>
     </div>
 
     <div class="grid grid-cols-3 gap-2">
       <div class="rounded border border-[var(--card-border)] p-2 space-y-0.5">
-        <div class="text-[11px] text-[var(--muted-foreground)]">当前项目运行档位</div>
+        <div class="text-[11px] text-[var(--muted-foreground)]">项目状态</div>
         <div id="modeText" class="font-medium"></div>
         <div id="modeHint" class="text-[11px] text-[var(--muted-foreground)]"></div>
       </div>
@@ -30,7 +27,7 @@
       <div class="rounded border border-[var(--card-border)] p-2 space-y-0.5">
         <div class="text-[11px] text-[var(--muted-foreground)]">黑盒地图</div>
         <div id="atlasText" class="font-medium"></div>
-        <div id="ticketHint" class="text-[11px] text-[var(--muted-foreground)]"></div>
+        <div id="atlasHint" class="text-[11px] text-[var(--muted-foreground)]"></div>
       </div>
     </div>
 
@@ -47,27 +44,25 @@
     document.getElementById('wsTitle').textContent = 'BBX V7 · ' + S.workspace_name;
     document.getElementById('shaTag').textContent = 'B0:' + S.release_sha;
 
-    const eff = S.effective_mode;
-    const modeBadge = document.getElementById('modeBadge');
-    const labelMap = { agile: '⚡ 敏捷 MVP 档', strict: '🛡 严谨契约档', paused: '◐ 本项目已暂停' };
-    modeBadge.textContent = labelMap[eff] || eff;
-    modeBadge.className = 'px-2 py-0.5 rounded font-mono text-[11px] bg-[var(--secondary)] ' + (eff === 'paused' ? 'text-[var(--warning)]' : 'text-[var(--success)]');
-
-    document.getElementById('modeText').textContent = eff === 'paused' ? ('已暂停 (原档: ' + S.governance_mode + ')') : (eff === 'agile' ? '敏捷编队直合 (默认)' : '严格契约与裸库 CAS');
-    document.getElementById('modeHint').textContent = eff === 'paused' ? '发 /bbx-panel resume 恢复' : ('发 /bbx-panel ' + (S.governance_mode === 'agile' ? 'strict' : 'agile') + ' 切档');
+    const modeText = document.getElementById('modeText');
+    const modeHint = document.getElementById('modeHint');
+    if (S.has_workspace) {
+      modeText.textContent = S.paused ? '已暂停' : '已启用';
+      modeHint.textContent = S.paused ? '/bbx-panel resume' : '/bbx-panel pause';
+    } else {
+      modeText.textContent = '未绑定项目';
+    }
 
     document.getElementById('timerText').textContent = S.timer_installed ? 'launchd 定时已激活' : '手动按需巡检模式';
     document.getElementById('cfgHint').textContent = 'SMTP: ' + (S.smtp_configured ? '已配' : '待填') + ' · API: ' + (S.api_configured ? '已配' : '本地兜底');
 
-    document.getElementById('atlasText').textContent = '已登记 ' + S.atlas_modules.length + ' 个黑盒模块';
-    document.getElementById('ticketHint').textContent = '异常工单后台静默邮件通知';
+    document.getElementById('atlasText').textContent = '已登记 ' + S.atlas_modules.length + ' 个模块';
+    if (!S.atlas_modules.length) {
+      document.getElementById('atlasHint').textContent = '在 ARCHITECTURE.md 登记模块';
+    }
 
-    const quickActions = [
-      { cmd: '/bbx-panel', label: '控制台 / 切档开关' },
-      { cmd: '/bbx-plan-max', label: 'Astra 重装审计划' },
-    ];
     const grid = document.getElementById('cmdGrid');
-    quickActions.forEach(item => {
+    S.slash_commands.forEach(item => {
       const btn = document.createElement('button');
       btn.className = 'px-2 py-1.5 rounded border border-[var(--card-border)] hover:bg-[var(--secondary)] text-left transition cursor-pointer flex flex-col';
       const top = document.createElement('span');

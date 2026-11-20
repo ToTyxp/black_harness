@@ -10,38 +10,32 @@
 </head>
 <body>
   <div class="shell">
-    <section class="switch-card" aria-label="插件开关与档位控制卡">
+    <section class="switch-card" aria-label="项目开关">
       <div class="switch-row">
         <div class="switch-info">
           <div class="title-line">
-            <span id="ws-dot" class="status-dot active" aria-hidden="true"></span>
+            <span id="ws-dot" class="status-dot" aria-hidden="true"></span>
             <h1 id="ws-title" class="ws-title">正在读取当前项目…</h1>
           </div>
           <p id="ws-desc" class="ws-desc">正在连接 Codex-Blackbox 本地守护侧车…</p>
         </div>
-        <button id="ws-toggle" type="button" role="switch" aria-checked="true" aria-label="切换当前项目契约黑盒开关" class="toggle-btn on">
+        <button id="ws-toggle" type="button" role="switch" aria-checked="false" aria-label="启用当前项目" class="toggle-btn" disabled>
           <span class="toggle-thumb" aria-hidden="true"></span>
         </button>
       </div>
 
       <div class="meta-strip">
-        <button id="mode-agile-btn" type="button" class="ghost-btn">⚡ 敏捷档</button>
-        <button id="mode-strict-btn" type="button" class="ghost-btn">🛡 严谨档</button>
         <span id="sha-pill" class="pill">B0: --</span>
         <span id="timer-pill" class="pill">巡检: --</span>
         <span class="spacer"></span>
         <button id="scan-btn" type="button" class="action-btn">扫描日志</button>
         <button id="refresh-btn" type="button" class="ghost-btn" title="立即刷新面板状态">刷新</button>
       </div>
-
-      <div class="global-hint-row">
-        <span id="global-note" class="global-note">正向主控认证与子代理写锁 100% 开启；新项目默认敏捷 MVP 档，存量契约仓保持严谨档</span>
-      </div>
     </section>
 
     <nav class="tabs" role="tablist" aria-label="控制台视图">
       <button type="button" role="tab" id="tabbtn-atlas" data-tab="atlas" class="tab active" aria-selected="true">
-        黑盒地图 &amp; 候选 <span id="count-atlas" class="tab-badge">0</span>
+        黑盒地图 <span id="count-atlas" class="tab-badge">0</span>
       </button>
       <button type="button" role="tab" id="tabbtn-cmds" data-tab="cmds" class="tab" aria-selected="false">
         人工指令 <span id="count-cmds" class="tab-badge">2</span>

@@ -2,14 +2,14 @@
  * Codex-Blackbox V7.0 Auxiliary Side Pane UI Extension entrypoint.
  *
  * Uses Antigravity's built-in sidecar_sdk (no npm dependencies).
- * All state-reading and state-mutating routes (/api/status, /api/toggle, /api/approve, /api/scan)
+ * All state-reading and state-mutating routes (/api/status, /api/toggle, /api/scan)
  * are registered as POST endpoints so SidecarApp enforces automatic token verification.
  */
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
-import { handleApproveCandidate, handleScan, handleStatus, handleToggle } from './core.mjs';
+import { handleScan, handleStatus, handleToggle } from './core.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = new SidecarApp();
@@ -30,7 +30,6 @@ app.api(
 
 app.api('/api/status', (data) => handleStatus(data, app.config?.conversationId || ''));
 app.api('/api/toggle', (data) => handleToggle(data, app.config?.conversationId || ''));
-app.api('/api/approve', (data) => handleApproveCandidate(data, app.config?.conversationId || ''));
 app.api('/api/scan', (data) => handleScan(data, app.config?.conversationId || ''));
 
 app.run();

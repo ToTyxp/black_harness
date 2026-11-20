@@ -25,14 +25,14 @@
 
   <script>
     const S = __BBX_STATUS_JSON__;
-    const eff = S.effective_mode;
-    document.getElementById('hdrTitle').textContent = 'BBX V7 实时控制台 · ' + S.workspace_name;
-    document.getElementById('hdrSub').textContent = 'B0=' + S.release_sha + ' · epoch=' + S.mode_epoch + ' · ' + S.generated_at;
+    document.getElementById('hdrTitle').textContent = 'BBX Control 快照 · ' + S.workspace_name;
+    document.getElementById('hdrSub').textContent = 'B0=' + S.release_sha + ' · ' + S.generated_at;
 
     const hdrMode = document.getElementById('hdrMode');
-    const modeNames = { agile: '⚡ 敏捷 MVP 档', strict: '🛡 严谨契约档', paused: '◐ 已暂停' };
-    hdrMode.textContent = modeNames[eff] || eff;
-    hdrMode.className = 'px-2.5 py-1 rounded font-mono text-xs bg-[var(--secondary)] ' + (eff === 'paused' ? 'text-[var(--warning)]' : 'text-[var(--success)]');
+    hdrMode.textContent = S.has_workspace ? (S.paused ? '已暂停' : '已启用') : '未绑定项目';
+    if (S.has_workspace) {
+      hdrMode.classList.add(S.paused ? 'text-[var(--warning)]' : 'text-[var(--success)]');
+    }
 
     document.getElementById('tab-atlas').textContent = '黑盒活地图 (' + S.atlas_modules.length + ')';
     document.getElementById('tab-cmds').textContent = '人工指令 (' + S.slash_commands.length + ')';
@@ -41,7 +41,7 @@
     if (S.atlas_modules.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'rounded-lg border border-[var(--border)] bg-[var(--card)] p-4 text-[var(--muted-foreground)]';
-      empty.textContent = '当前项目处于轻量敏捷模式，尚未创建多模块 openspec/atlas.md。提出需求后主控将自动调度 Carbon+Sol 编队。';
+      empty.textContent = '在项目根目录的 ARCHITECTURE.md 登记模块后，地图会显示模块职责与链路。';
       atlasRoot.appendChild(empty);
     } else {
       S.atlas_modules.forEach(m => {
@@ -52,11 +52,13 @@
         const name = document.createElement('span');
         name.className = 'font-mono font-semibold text-xs';
         name.textContent = m.module_id;
-        const st = document.createElement('span');
-        st.className = 'px-2 py-0.5 rounded bg-[var(--secondary)] text-[11px]';
-        st.textContent = m.status;
         top.appendChild(name);
-        top.appendChild(st);
+        if (m.status) {
+          const st = document.createElement('span');
+          st.className = 'px-2 py-0.5 rounded bg-[var(--secondary)] text-[11px]';
+          st.textContent = m.status;
+          top.appendChild(st);
+        }
 
         const r1 = document.createElement('div');
         r1.textContent = '只管：' + m.only_does;

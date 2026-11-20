@@ -6,8 +6,7 @@
  * 2. Never writes inside the read-only plugin snapshot directory (__dirname).
  * 3. Resolves workspaces strictly from file:// URIs or host conversation transcripts,
  *    and invokes bbx_ctl.py via execFileSync array arguments (zero shell interpolation).
- * 4. Returns strictly sanitized metadata (boolean config flags, integer counts,
- *    enum ticket summaries, 40-hex SHAs) — zero secrets, zero raw error text, zero full local paths.
+ * 4. Returns panel status and scan counts without raw tool errors or workspace paths.
  */
 import { execFileSync } from 'node:child_process';
 import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
@@ -17,7 +16,6 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CONV_ID_RE = /^[0-9a-f-]{8,64}$/i;
-const HEX40_RE = /^[0-9a-f]{40}$/;
 const TRANSCRIPT_HEAD_BYTES = 32 * 1024;
 
 function resolvePythonBin() {
@@ -121,14 +119,7 @@ export function handleStatus(data = {}, fallbackConv = '') {
 
 export function handleToggle(data = {}, fallbackConv = '') {
   const mode = String(data?.mode || '').trim();
-  let ctlArgs = null;
-  if (mode === 'paused') {
-    ctlArgs = ['pause'];
-  } else if (mode === 'active') {
-    ctlArgs = ['resume'];
-  } else if (mode === 'agile' || mode === 'strict') {
-    ctlArgs = ['set-mode', '--mode', mode];
-  } else {
+  if (mode !== 'paused' && mode !== 'active') {
     return { ok: false, error: 'INVALID_MODE' };
   }
 
@@ -137,28 +128,11 @@ export function handleToggle(data = {}, fallbackConv = '') {
     return { ok: false, error: 'NO_ACTIVE_WORKSPACE' };
   }
   try {
-    const status = runBbxCtl([...ctlArgs, '--workspace', ws]);
+    const action = mode === 'paused' ? 'pause' : 'resume';
+    const status = runBbxCtl([action, '--workspace', ws]);
     return { ok: true, status };
   } catch {
     return { ok: false, error: 'TOGGLE_FAILED' };
-  }
-}
-
-export function handleApproveCandidate(data = {}, fallbackConv = '') {
-  const candSha = String(data?.candidateSha || '').trim();
-  const b0Sha = String(data?.b0Sha || '').trim();
-  if (!HEX40_RE.test(candSha) || !HEX40_RE.test(b0Sha)) {
-    return { ok: false, error: 'INVALID_CANDIDATE_SHA' };
-  }
-  const ws = resolveWorkspace(data, fallbackConv);
-  if (!ws) {
-    return { ok: false, error: 'NO_ACTIVE_WORKSPACE' };
-  }
-  try {
-    const res = runBbxCtl(['approve-candidate', '--workspace', ws, '--candidate-sha', candSha, '--b0-sha', b0Sha]);
-    return { ok: true, approval: res?.approval || null, status: res?.status || null };
-  } catch {
-    return { ok: false, error: 'APPROVE_FAILED' };
   }
 }
 
