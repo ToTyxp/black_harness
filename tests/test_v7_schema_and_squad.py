@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive offline unit & integration tests for BBX V7.0:
-- Orthogonal workspace state (`agile` default for clean repos, zero-downgrade `strict` for legacy/contract repos, bidirectional trunk sync)
-- Deny-Overrides directory/glob scope (`Protected > Allowed`) & per-commit `(parent_tree, child_tree)` audit (blocks modify-then-revert bypass)
-- `--no-local` zero-hardlink clone isolation + `.task-tmp/bbx-step-git` 0.01s local hooks + Vibe-coding `regression_tests: []` smooth pass
-- Quarantined bundle single-OID import, `dispatch.schema.json` / `receipt.schema.json` binding, `resume-worker` delta, session-hijack & wrong-parent rejection, and linear `land-agile`
-- Coordinator authentication, explicit hook denials, and lifecycle telemetry
-"""
+"""Offline contract tests for workspace state, Git scope, worker steps, and hooks."""
 
 from __future__ import annotations
 
@@ -19,11 +13,15 @@ import unittest
 import uuid
 from unittest.mock import patch
 
+if __package__:
+    from .test_v72_parallel_land import prepare_worktree_script
+else:
+    from test_v72_parallel_land import prepare_worktree_script
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_ROOT = REPO_ROOT / "plugin"
 sys.path.insert(0, str(PLUGIN_ROOT / "scripts"))
 
-import bbx_ctl  # noqa: E402
 import bbx_schema  # noqa: E402
 import plugin_hook  # noqa: E402
 
@@ -35,33 +33,19 @@ CTL_PY = str(PLUGIN_ROOT / "scripts" / "bbx_ctl.py")
 
 class TestBBXV7SchemaAndSquad(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.sbox = Path(self._tmp.name)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.sbox = Path(tmp.name).resolve()
         self.cfg_dir = self.sbox / "cfg"
-        self.log_dir = self.sbox / "logs"
-        self.cfg_dir.mkdir(mode=0o700)
-        self.log_dir.mkdir(mode=0o700)
-        self._old_cfg = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR")
-        self._old_log = os.environ.get("CODEX_BLACKBOX_LOG_DIR")
-        os.environ["CODEX_BLACKBOX_CONFIG_DIR"] = str(self.cfg_dir)
-        os.environ["CODEX_BLACKBOX_LOG_DIR"] = str(self.log_dir)
-        self.created_wts: list[tuple[str, str]] = []
+        self.home = self.sbox / "home"
+        self.home.mkdir()
+        env = patch.dict(os.environ, HOME=str(self.home), CODEX_BLACKBOX_CONFIG_DIR=str(self.cfg_dir))
+        env.start()
+        self.addCleanup(env.stop)
 
-    def tearDown(self) -> None:
-        for repo_p, wt_p in self.created_wts:
-            subprocess.run([WORKTREE_SH, "cleanup", repo_p, wt_p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            wt_repo_dir = Path(wt_p).parent.parent
-            if wt_repo_dir.name.startswith("repo-") or wt_repo_dir.exists():
-                subprocess.run(["rm", "-rf", str(wt_repo_dir)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if self._old_cfg is None:
-            os.environ.pop("CODEX_BLACKBOX_CONFIG_DIR", None)
-        else:
-            os.environ["CODEX_BLACKBOX_CONFIG_DIR"] = self._old_cfg
-        if self._old_log is None:
-            os.environ.pop("CODEX_BLACKBOX_LOG_DIR", None)
-        else:
-            os.environ["CODEX_BLACKBOX_LOG_DIR"] = self._old_log
-        self._tmp.cleanup()
+    @staticmethod
+    def git(repo, *args):
+        return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
 
     def _init_git_repo(self, path: Path) -> str:
         path.mkdir(parents=True, exist_ok=True)
@@ -76,55 +60,196 @@ class TestBBXV7SchemaAndSquad(unittest.TestCase):
         subprocess.check_call(["git", "-C", str(path), "commit", "--quiet", "-m", "chore: initial baseline"])
         return subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
 
-    def test_workspace_mode_defaults_migration_and_bidirectional_sync(self) -> None:
-        # 1. Brand-new ordinary repo -> defaults to agile!
-        new_repo = self.sbox / "brand_new_app"
-        b0 = self._init_git_repo(new_repo)
-        st_new = bbx_schema.get_workspace_state(str(new_repo))
-        self.assertEqual(st_new["governance_mode"], "agile")
-        self.assertFalse(st_new["paused"])
-        self.assertEqual(st_new["effective_mode"], "agile")
+    def legacy_fixture(self):
+        repo = self.sbox / "repo"
+        base = self._init_git_repo(repo)
+        bare = self.sbox / "release.git"
+        writer = self.sbox / "writer"
+        self.git(repo, "clone", "--bare", "--quiet", repo, bare)
+        self.git(repo, "clone", "--quiet", bare, writer)
+        self.git(writer, "config", "user.name", "Fixture Author")
+        self.git(writer, "config", "user.email", "author@example.com")
+        (writer / "src/physics/ball.py").write_text("def step(x): return x + 1\n", encoding="utf-8")
+        self.git(writer, "commit", "--quiet", "-am", "Advance bare main")
+        self.git(writer, "push", "--quiet", "origin", "main")
+        return repo, base, bare, self.git(writer, "rev-parse", "HEAD")
 
-        # 2. Unmarked repo with openspec/changes/<id> -> preserved as strict (zero silent downgrade!)
-        legacy_contract_repo = self.sbox / "legacy_contract_repo"
-        self._init_git_repo(legacy_contract_repo)
-        (legacy_contract_repo / "openspec" / "changes" / "feat-1").mkdir(parents=True)
-        st_leg = bbx_schema.get_workspace_state(str(legacy_contract_repo))
-        self.assertEqual(st_leg["governance_mode"], "strict")
+    def store_legacy(self, repo, bare, paused=False):
+        self.cfg_dir.mkdir(exist_ok=True)
+        record = {"mode": "paused" if paused else "active", "bare_repo": str(bare)}
+        self.state_file.write_text(json.dumps({"workspaces": {str(repo): record}}), encoding="utf-8")
 
-        # 3. Legacy v6 {"mode": "paused"} migrates to (strict, paused=True), NOT unpausing!
-        v6_paused_repo = self.sbox / "v6_paused_repo"
-        self._init_git_repo(v6_paused_repo)
-        ws_real = os.path.realpath(str(v6_paused_repo))
-        st_file = self.cfg_dir / "workspace_state.json"
-        st_file.write_text(json.dumps({"workspaces": {ws_real: {"mode": "paused"}}}), encoding="utf-8")
-        st_mig = bbx_schema.get_workspace_state(ws_real)
-        self.assertEqual(st_mig["governance_mode"], "strict")
-        self.assertTrue(st_mig["paused"])
-        self.assertEqual(st_mig["effective_mode"], "paused")
-        self.assertEqual(st_mig["workspace_mode"], "paused")
+    @property
+    def state_file(self):
+        return self.cfg_dir / "workspace_state.json"
 
-        # 4. Bidirectional handoff agile -> strict (initializes bare repo at b0) -> advance bare -> strict -> agile syncs main!
-        bare_repo = self.sbox / "release.git"
-        sw_strict = bbx_schema.sync_and_switch_governance_mode(str(new_repo), "strict", bare_repo=str(bare_repo))
-        self.assertEqual(sw_strict["governance_mode"], "strict")
-        bare_main = subprocess.check_output(["git", f"--git-dir={bare_repo}", "rev-parse", "refs/heads/main"], text=True).strip()
-        self.assertEqual(bare_main, b0)
+    def saved_state(self, repo):
+        return json.loads(self.state_file.read_text())["workspaces"][str(repo)]
 
-        # Simulate a promoted commit in bare_repo
-        tmp_clone = self.sbox / "tmp_prom"
-        subprocess.check_call(["git", "clone", "--quiet", str(bare_repo), str(tmp_clone)])
-        subprocess.check_call(["git", "-C", str(tmp_clone), "config", "user.name", "BBX Sol"])
-        subprocess.check_call(["git", "-C", str(tmp_clone), "config", "user.email", "sol@bbx.local"])
-        (tmp_clone / "README.md").write_text("# Demo v2\n", encoding="utf-8")
-        subprocess.check_call(["git", "-C", str(tmp_clone), "commit", "--quiet", "-am", "feat: v2"])
-        b1 = subprocess.check_output(["git", "-C", str(tmp_clone), "rev-parse", "HEAD"], text=True).strip()
-        subprocess.check_call(["git", "-C", str(tmp_clone), "push", "--quiet", "origin", "main"])
+    def test_workspace_state_v3_defaults_and_pause_key_crosses_linked_worktrees(self):
+        repo = self.sbox / "repo"
+        self._init_git_repo(repo)
+        child = self.sbox / "child"
+        self.git(repo, "worktree", "add", "--quiet", "-b", "feat/child", child)
+        self.assertEqual(bbx_schema.get_workspace_state(str(child)), {
+            "schema_version": 3, "paused": False, "workspace_mode": "active",
+            "effective_mode": "active", "governance_mode": "agile",
+            "updated_at": "", "legacy_bare_warning": "",
+        })
+        paused = bbx_schema.set_workspace_pause(str(repo), True)
+        self.assertTrue(paused["paused"])
+        self.assertEqual(paused["workspace_mode"], "paused")
+        self.assertEqual(bbx_schema.get_workspace_state(str(child)), paused)
+        self.assertFalse(bbx_schema.set_workspace_pause(str(child), False)["paused"])
+        self.assertEqual(bbx_schema.get_workspace_state(str(repo))["effective_mode"], "active")
+        state = json.loads(self.state_file.read_text())
+        self.assertEqual(set(state["workspaces"]), {str(repo)})
+        folder = self.sbox / "folder"
+        folder.mkdir()
+        self.assertTrue(bbx_schema.set_workspace_pause(str(folder), True)["paused"])
+        self.assertEqual(bbx_schema.get_workspace_state("")["workspace_mode"], "unscoped")
+        with self.assertRaises(bbx_schema.SchemaError) as error:
+            bbx_schema.sync_and_switch_governance_mode(str(repo), "strict")
+        self.assertEqual(error.exception.exit_code, 64)
 
-        sw_agile = bbx_schema.sync_and_switch_governance_mode(str(new_repo), "agile")
-        self.assertEqual(sw_agile["governance_mode"], "agile")
-        ws_main_after = subprocess.check_output(["git", "-C", str(new_repo), "rev-parse", "refs/heads/main"], text=True).strip()
-        self.assertEqual(ws_main_after, b1)
+    def test_legacy_bare_handoff_keeps_pause_and_fast_forwards_checkout(self):
+        repo, _, bare, tip = self.legacy_fixture()
+        child = self.sbox / "child"
+        self.git(repo, "worktree", "add", "--quiet", "-b", "feat/child", child)
+        self.store_legacy(repo, bare, paused=True)
+        state = bbx_schema.get_workspace_state(str(child))
+        self.assertTrue(state["paused"])
+        self.assertEqual(state["legacy_bare_warning"], "")
+        self.assertEqual(self.git(repo, "rev-parse", "HEAD"), tip)
+        self.assertIn("x + 1", (repo / "src/physics/ball.py").read_text())
+        self.assertNotIn("bare_repo", self.saved_state(repo))
+        self.assertEqual(bbx_schema.get_workspace_state(str(repo)), state)
+
+    def test_legacy_bare_handoff_preserves_checked_out_observer(self):
+        repo, base, bare, tip = self.legacy_fixture()
+        self.git(repo, "switch", "--quiet", "-c", "observer")
+        tracked = repo / "src/physics/ball.py"
+        tracked.write_text("Unsaved observer content\n", encoding="utf-8")
+        self.store_legacy(repo, bare)
+        self.assertEqual(bbx_schema.get_workspace_state(str(repo))["legacy_bare_warning"], "")
+        self.assertEqual(self.git(repo, "rev-parse", "main"), tip)
+        self.assertEqual(self.git(repo, "rev-parse", "HEAD"), base)
+        self.assertEqual(tracked.read_text(), "Unsaved observer content\n")
+        self.assertNotIn("bare_repo", self.saved_state(repo))
+
+    def test_legacy_bare_handoff_keeps_pointer_for_dirty_and_diverged_main(self):
+        repo, base, bare, _ = self.legacy_fixture()
+        tracked = repo / "src/physics/ball.py"
+        tracked.write_text("Unsaved main content\n", encoding="utf-8")
+        self.store_legacy(repo, bare)
+        dirty = bbx_schema.get_workspace_state(str(repo))
+        self.assertIn("tracked edits", dirty["legacy_bare_warning"])
+        self.assertEqual(self.git(repo, "rev-parse", "main"), base)
+        self.assertEqual(tracked.read_text(), "Unsaved main content\n")
+        self.assertEqual(self.saved_state(repo)["bare_repo"], str(bare))
+        self.git(repo, "commit", "--quiet", "-am", "Advance main independently")
+        local = self.git(repo, "rev-parse", "HEAD")
+        diverged = bbx_schema.get_workspace_state(str(repo))
+        self.assertIn("diverged", diverged["legacy_bare_warning"])
+        self.assertEqual(self.git(repo, "rev-parse", "main"), local)
+        self.assertEqual(self.saved_state(repo)["bare_repo"], str(bare))
+        self.assertEqual(self.saved_state(repo)["legacy_bare_warning"], diverged["legacy_bare_warning"])
+
+    def test_legacy_bare_pointer_clears_if_already_integrated_or_missing(self):
+        repo, _, bare, tip = self.legacy_fixture()
+        self.git(repo, "fetch", "--quiet", bare, "main")
+        self.git(repo, "merge", "--quiet", "--ff-only", tip)
+        for local_case in ("equal", "ahead", "missing"):
+            with self.subTest(local_case=local_case):
+                if local_case == "ahead":
+                    self.git(repo, "commit", "--allow-empty", "-qm", "Local main advances")
+                self.store_legacy(repo, self.sbox / "missing.git" if local_case == "missing" else bare)
+                self.assertEqual(bbx_schema.get_workspace_state(str(repo))["legacy_bare_warning"], "")
+                self.assertNotIn("bare_repo", self.saved_state(repo))
+
+    def test_dispatch_mode_defaults_to_agile_and_scope_flags_are_typed(self):
+        dispatch = {
+            "schema": "bbx.dispatch.v1", "dispatch_id": str(uuid.uuid4()), "task_id": "mode",
+            "module_id": "core", "kind": "initial", "codex_session_id": None,
+            "base_sha": "a" * 40, "expected_head_sha": "a" * 40,
+            "intent": "Validate default mode and file exceptions.", "acceptance_checks": [], "findings": [],
+            "context_refs": [], "scope": {
+                "allowed": ["**"], "protected": [], "allow_root_files": True, "allow_large_assets": ["models/**"],
+            },
+        }
+        validated = bbx_schema.validate_dispatch_envelope(dispatch)
+        self.assertEqual(validated["mode"], "agile")
+        self.assertEqual(validated["scope"], dispatch["scope"])
+        for mode in ("strict", "explore", "", None):
+            with self.subTest(mode=mode), self.assertRaises(bbx_schema.SchemaError):
+                bbx_schema.validate_dispatch_envelope({**dispatch, "mode": mode})
+        for key, value in (("allow_root_files", 1), ("allow_large_assets", "models/**"), ("allow_large_assets", [3])):
+            with self.subTest(key=key, value=value), self.assertRaises(bbx_schema.SchemaError):
+                bbx_schema.validate_dispatch_envelope({**dispatch, "scope": {**dispatch["scope"], key: value}})
+        msg = (
+            "feat(core): fixture\n\nIntent: verify\nApproach: compare\nVerify: unittest\n"
+            "BBX-Module: core\nBBX-Role: worker\nBBX-Mode: "
+        )
+        self.assertEqual(bbx_schema.validate_commit_message(msg + "agile")["mode"], "agile")
+        with self.assertRaises(bbx_schema.SchemaError):
+            bbx_schema.validate_commit_message(msg + "strict")
+
+    def test_root_fence_and_openspec_scope(self):
+        check = bbx_schema.check_path_scope
+        for root in ("README.md", "ARCHITECTURE.md", ".gitignore", "TODO.md", "IDEAS.md", "settings.json"):
+            with self.subTest(root=root):
+                self.assertFalse(check(root, ["**", "*.md", ".*", "*.json"], [])[0])
+                self.assertTrue(check(root, [root], [])[0])
+                self.assertTrue(check(root, ["**"], [], allow_root_files=True)[0])
+                self.assertFalse(check(root, [root], [root], allow_root_files=True)[0])
+        self.assertFalse(check("README.md", ["src/**"], [], allow_root_files=True)[0])
+        self.assertTrue(check("openspec/change/plan.md", ["**"], [])[0])
+        self.assertFalse(check("openspec/change/plan.md", ["**"], ["openspec/**"])[0])
+
+    def test_check_staged_fences_root_and_measures_index_blob_and_suffix(self):
+        repo = self.sbox / "repo"
+        self._init_git_repo(repo)
+        scope_path = self.sbox / "scope.json"
+
+        def staged(**exceptions):
+            scope_path.write_text(json.dumps({"allowed": ["**"], "protected": [], **exceptions}), encoding="utf-8")
+            return subprocess.run(
+                [sys.executable, "-B", bbx_schema.__file__, "check-staged",
+                 "--git-dir", str(repo / ".git"), "--work-tree", str(repo), "--scope-json", str(scope_path)],
+                text=True, capture_output=True, check=False,
+            )
+
+        rel = "assets/raw.bin"
+        blob = repo / rel
+        blob.parent.mkdir()
+        limit = 2 * 1024 * 1024
+        blob.write_bytes(b"\0" * limit)
+        self.git(repo, "add", rel)
+        self.assertEqual(staged().returncode, 0)
+        blob.write_bytes(b"\0" * (limit + 1))
+        self.git(repo, "add", rel)
+        blob.write_bytes(b"tiny worktree copy")
+        rejected = staged()
+        self.assertEqual(rejected.returncode, 1, rejected.stderr)
+        self.assertIn("exceeds 2097152 bytes", rejected.stderr)
+        self.assertEqual(staged(allow_large_assets=["assets/*.bin"]).returncode, 0)
+        self.git(repo, "reset", "--quiet", "HEAD", "--", rel)
+
+        asset = "assets/model.SQLITE3"
+        (repo / asset).write_bytes(b"small but restricted")
+        self.git(repo, "add", asset)
+        rejected = staged()
+        self.assertEqual(rejected.returncode, 1, rejected.stderr)
+        self.assertIn("restricted suffix", rejected.stderr)
+        self.assertEqual(staged(allow_large_assets=["assets/**"]).returncode, 0)
+        self.git(repo, "commit", "--quiet", "-m", "Fixture asset")
+        self.git(repo, "rm", "--quiet", asset)
+        self.assertEqual(staged().returncode, 0)
+
+        (repo / "README.md").write_text("Changed root file\n", encoding="utf-8")
+        self.git(repo, "add", "README.md")
+        self.assertIn("ROOT_FILE_FENCE", staged().stderr)
+        self.assertEqual(staged(allow_root_files=True).returncode, 0)
 
     def test_deny_overrides_glob_and_modify_then_revert_intermediate_commit_blocked(self) -> None:
         repo = self.sbox / "scope_repo"
@@ -154,10 +279,15 @@ class TestBBXV7SchemaAndSquad(unittest.TestCase):
         repo = self.sbox / "repo-agile"
         b0 = self._init_git_repo(repo)
 
+
+        script = prepare_worktree_script(self.sbox, os.environ)
+        worktree = ["sh", str(script)]
+        child = Path(subprocess.check_output(
+            [*worktree, "child-create", str(repo), "feat/physics"], text=True,
+        ).strip())
         wt = subprocess.check_output(
-            [WORKTREE_SH, "create", str(repo), "run-v7", "physics", b0, "--mode", "agile"], text=True
+            [*worktree, "create", str(child), "run-v7", "physics", b0], text=True,
         ).strip()
-        self.created_wts.append((str(repo), wt))
         wt_path = Path(wt)
 
         # P0-1 assertion: zero shared object inodes between host .git/objects and clone .git/objects!
@@ -291,48 +421,29 @@ class TestBBXV7SchemaAndSquad(unittest.TestCase):
         disp_file.write_text(json.dumps(disp_obj), encoding="utf-8")
         rec_file.write_text(json.dumps(rec_obj), encoding="utf-8")
 
-        # Pausing workspace MUST block land-agile (Astra P0-6)!
-        bbx_ctl.set_workspace_mode(str(repo), "paused")
+        bbx_schema.set_workspace_pause(str(repo), True)
         blocked_pause = subprocess.run(
-            [WORKTREE_SH, "land-agile", str(repo), wt, str(disp_file), str(rec_file)],
-            capture_output=True,
-            text=True,
+            [*worktree, "land-agile", str(child), wt, str(disp_file), str(rec_file)],
+            capture_output=True, text=True,
         )
-        self.assertNotEqual(blocked_pause.returncode, 0)
-        bbx_ctl.set_workspace_mode(str(repo), "active")
-        # Refresh wt mode_epoch to current epoch after pause/resume test
-        cg = Path(bbx_schema._repo_common_git(os.path.realpath(str(repo))))
-        for mp in (cg / "gate-receipts" / "worktrees").glob("*.json"):
-            with open(mp, encoding="utf-8") as mf:
-                md = json.load(mf)
-            md["mode_epoch"] = bbx_schema.get_workspace_state(str(repo))["mode_epoch"]
-            bbx_schema._atomic_write_json(str(mp), md)
+        self.assertEqual(blocked_pause.returncode, 76, blocked_pause.stderr)
+        self.assertIn("Workspace is paused", blocked_pause.stderr)
+        bbx_schema.set_workspace_pause(str(child), False)
 
-        seatbelt = Path("/usr/bin/sandbox-exec")
-        if seatbelt.is_file():
-            probe = subprocess.run(
-                [str(seatbelt), "-p", "(version 1) (allow default)", "/usr/bin/true"],
-                text=True, capture_output=True,
-            )
-            if probe.returncode and "sandbox_apply: Operation not permitted" in probe.stderr:
-                self.skipTest("The enclosing macOS sandbox forbids the nested Seatbelt bundle export")
-
-        # Land agile cleanly and verify ALL 3 linear commits + dedicated BBX Sol author are preserved on main!
         land_out = subprocess.check_output(
-            [WORKTREE_SH, "land-agile", str(repo), wt, str(disp_file), str(rec_file)], text=True
+            [*worktree, "land-agile", str(child), wt, str(disp_file), str(rec_file)], text=True
         ).strip()
         self.assertEqual(land_out, f"LANDED_AGILE={c3}")
-        main_chain = bbx_schema.verify_single_parent_chain(str(repo), b0, c3)
-        self.assertEqual(main_chain, [c1, c2, c3])
+        child_chain = bbx_schema.verify_single_parent_chain(str(child), b0, c3)
+        self.assertEqual(child_chain, [c1, c2, c3])
+        self.assertEqual(self.git(repo, "rev-parse", "main"), b0)
         authors = subprocess.check_output(
-            ["git", "-C", str(repo), "log", "--format=%ae", f"{b0}..HEAD"], text=True
+            ["git", "-C", str(child), "log", "--format=%ae", f"{b0}..HEAD"], text=True
         ).splitlines()
         self.assertEqual(authors, ["sol@bbx.local", "sol@bbx.local", "sol@bbx.local"])
 
 
 class HookTests(unittest.TestCase):
-    RECEIPT = "gate-receipts/candidates/abc.human.json"
-
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="bbx-hook-")
         self.addCleanup(temp.cleanup)
@@ -410,7 +521,6 @@ class HookTests(unittest.TestCase):
                 self.check_decision("ask", identity, "run_command", CommandLine="ls")
                 for path in (self.cfg, self.logs):
                     self.check_decision("allow", identity, "read_file", Path=str(path))
-        self.check_decision("allow", {**self.coordinator, "lastUserInput": lock}, "write_file", Path=self.RECEIPT)
         for unavailable in ("missing", "malformed JSON", "empty transcript", "no lock"):
             with self.subTest(transcript=unavailable):
                 identity = {**self.untrusted[unavailable], "lastUserInput": lock}
@@ -478,41 +588,6 @@ class HookTests(unittest.TestCase):
         self.check_decision("deny", self.locked, "read_file", Paths=["README.md", "$CODEX_BLACKBOX_CONFIG_DIR/settings"])
         self.check_decision("deny", self.locked, "write_file", Cwd="$HOME", File=".codex/config.toml")
 
-    def test_human_receipt_write_denied_for_locked_and_untrusted_sessions(self):
-        for name, identity in {"locked": self.locked, **self.untrusted}.items():
-            with self.subTest(identity=name):
-                self.check_decision("deny", identity, "edit_file", Path=str(self.repo / self.RECEIPT))
-                self.check_decision(
-                    "deny", identity, "write_file", Cwd=str(self.repo / "gate-receipts" / "candidates"),
-                    Path="abc.human.json",
-                )
-                for command in (
-                    f"echo data >{self.RECEIPT}", f"cp sample {self.RECEIPT}", f"tee -a {self.RECEIPT}",
-                ):
-                    self.check_decision("deny", identity, "run_command", CommandLine=command)
-        for command in (
-            f"echo data 2>> '{self.RECEIPT}'",
-            "cd gate-receipts/candidates && touch abc.human.json",
-            "cp abc.human.json gate-receipts/candidates/",
-            "cp -t gate-receipts/candidates abc.human.json",
-            f"dd if=sample of={self.RECEIPT}",
-            f"perl -pi -e 's/foo/bar/' {self.RECEIPT}",
-            f"python3 -c 'open(\"{self.RECEIPT}\", \"w\")'",
-            f"python3 -B -c 'from pathlib import Path; Path(\"{self.RECEIPT}\").write_text(\"data\")'",
-            f"python3 -c 'import sys; open(sys.argv[1], mode=\"a\")' {self.RECEIPT}",
-        ):
-            with self.subTest(command=command):
-                self.check_decision("deny", self.locked, "run_command", CommandLine=command)
-        for command in (
-            f"cat {self.RECEIPT}", f"cat < {self.RECEIPT}", f"cp {self.RECEIPT} backup.json",
-            f"python3 -c 'open(\"{self.RECEIPT}\", \"r\").read()'",
-            f"python3 -c 'from pathlib import Path; Path(\"note\").write_text(\"{self.RECEIPT}\")'",
-            "(cd gate-receipts/candidates); touch abc.human.json",
-        ):
-            with self.subTest(command=command):
-                self.check_decision("allow", self.locked, "run_command", CommandLine=command)
-        self.check_decision("allow", self.locked, "read_file", Path=self.RECEIPT)
-
     def test_git_push_is_detected_in_real_command_segments(self):
         for command in (
             "git push", "git -C . push origin main", "git --git-dir=.git push",
@@ -531,8 +606,7 @@ class HookTests(unittest.TestCase):
             "sudo true", "ls && launchctl print system", "security list-keychains", "sh -c 'osascript test.scpt'",
             "rm -rf /", "rm -rf ~", 'rm -rf "$HOME"', "rm -rf /Users",
             "rm -rf /*", "rm -rf ~/*", "rm -rf $HOME/*", "rm -rf " + os.path.join("/Users", "*"),
-            "approve-candidate", f"python3 -B {CTL_PY} approve-candidate",
-            "python3 record-receipt.py human", "sh publish-plugin-release.sh", "python3 resolve_ticket.py resolve",
+            "sh publish-plugin-release.sh", "python3 resolve_ticket.py resolve",
         ):
             with self.subTest(command=command):
                 self.check_decision("deny", self.locked, "run_command", CommandLine=command)
@@ -540,9 +614,9 @@ class HookTests(unittest.TestCase):
 
     def test_python_options_preserve_script_and_inline_checks(self):
         for command in (
-            f"python3 -W ignore {CTL_PY} approve-candidate",
-            f"python3 -X dev {CTL_PY} approve-candidate",
-            f"python3 --check-hash-based-pycs default {CTL_PY} approve-candidate",
+            f"python3 -W ignore resolve_ticket.py resolve",
+            f"python3 -X dev resolve_ticket.py resolve",
+            f"python3 --check-hash-based-pycs default resolve_ticket.py resolve",
             """python3 -c'open("~/.ssh/config")'""",
             """python3 -Wignore -X dev -c 'open("~/.ssh/config")'""",
             """python3 -BX dev -Bc'open("~/.ssh/config")'""",

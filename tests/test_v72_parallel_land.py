@@ -2,7 +2,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -13,7 +12,38 @@ import uuid
 RUNTIME = Path(__file__).resolve().parents[1] / "plugin" / "runtime"
 WORKTREE = RUNTIME / "worktree.sh"
 SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
-CONFLICT = "LAND_AGILE_CONFLICT: Overlapping files with advanced main: "
+TARGET = "refs/heads/feat/parallel"
+CONFLICT = f"LAND_AGILE_CONFLICT: Overlapping files with advanced {TARGET}: "
+
+
+def prepare_worktree_script(root, env):
+    if not SANDBOX_EXEC.is_file():
+        return WORKTREE
+    probe = subprocess.run(
+        [SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    if probe.returncode == 0:
+        return WORKTREE
+    if "sandbox_apply: Operation not permitted" not in probe.stderr:
+        probe.check_returncode()
+
+    # The enclosing sandbox forbids nested Seatbelt. Use a fixture copy only for synthetic repos.
+    plugin = root / "plugin"
+    runtime = plugin / "runtime"
+    runtime.mkdir(parents=True)
+    (plugin / "scripts").symlink_to(RUNTIME.parent / "scripts", target_is_directory=True)
+    (runtime / "bbx-step-git.sh").symlink_to(RUNTIME / "bbx-step-git.sh")
+    sandbox_stub = plugin / "sandbox-exec"
+    sandbox_stub.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+    sandbox_stub.chmod(0o700)
+    token = f'"{SANDBOX_EXEC}"'
+    code = WORKTREE.read_text(encoding="utf-8")
+    if token not in code:
+        raise AssertionError("Fixture cannot find the Seatbelt command")
+    target = runtime / WORKTREE.name
+    target.write_text(code.replace(token, repr(str(sandbox_stub))), encoding="utf-8")
+    return target
 
 
 class RuntimeTestCase(unittest.TestCase):
@@ -57,61 +87,40 @@ class RuntimeTestCase(unittest.TestCase):
 class TestParallelLand(RuntimeTestCase):
     def setUp(self):
         super().setUp()
-        self.worktree_script = self.prepare_worktree_script()
+        self.worktree_script = prepare_worktree_script(self.root, self.env)
         self.repo = self.root / "host"
         self.repo.mkdir()
         self.ledger = self.repo / ".git" / "gate-receipts"
         self.git("init", "--quiet", "-b", "main")
         (self.repo / "baseline.txt").write_text("Base\n", encoding="utf-8")
-        (self.repo / "tasks.md").write_text(
-            "- **Module-ID**: goal\n- **Mode**: agile\n\n## Allowed Scope\n- baseline.txt\n",
-            encoding="utf-8",
-        )
-        self.git("add", "--", "baseline.txt", "tasks.md")
-        self.git("commit", "--quiet", "-m", "Approved base")
+        self.git("add", "--", "baseline.txt")
+        self.git("commit", "--quiet", "-m", "Initial main")
         self.base = self.git("rev-parse", "HEAD").strip()
+        self.child = Path(self.assert_success(self.worktree("child-create", TARGET)).strip())
 
-    def prepare_worktree_script(self):
-        if SANDBOX_EXEC.is_file() and self.run_command(
-            SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true"
-        ).returncode == 0:
-            return WORKTREE
+    def git(self, *args, repo=None, **kwargs):
+        return self.assert_success(self.run_command("git", "-C", repo or self.repo, *args, **kwargs))
 
-        # Exercise the real Git and gate logic in synthetic repos when Seatbelt cannot nest.
-        fixture_plugin = self.root / "plugin"
-        runtime = fixture_plugin / "runtime"
-        (runtime / "gate").mkdir(parents=True)
-        (fixture_plugin / "scripts").symlink_to(RUNTIME.parent / "scripts", target_is_directory=True)
-        (runtime / "bbx-step-git.sh").symlink_to(RUNTIME / "bbx-step-git.sh")
-        sandbox_stub = fixture_plugin / "sandbox-exec"
-        sandbox_stub.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
-        sandbox_stub.chmod(0o700)
-
-        gate = RUNTIME / "gate" / "run-readonly-check.sh"
-        for source, token, replacement in (
-            (WORKTREE, f'"{SANDBOX_EXEC}"', repr(str(sandbox_stub))),
-            (gate, str(SANDBOX_EXEC), shlex.quote(str(sandbox_stub))),
-        ):
-            code = source.read_text(encoding="utf-8")
-            self.assertIn(token, code)
-            target = runtime / source.relative_to(RUNTIME)
-            target.write_text(code.replace(token, replacement), encoding="utf-8")
-            target.chmod(0o700)
-        return runtime / WORKTREE.name
-
-    def git(self, *args, **kwargs):
-        return self.assert_success(self.run_command("git", "-C", self.repo, *args, **kwargs))
-
-    def worktree(self, action, *args):
-        return self.run_command("sh", self.worktree_script, action, self.repo, *args)
+    def worktree(self, action, *args, repo=None):
+        return self.run_command("sh", self.worktree_script, action, repo or self.repo, *args)
 
     def create(self, module, *opts):
-        return Path(self.assert_success(self.worktree("create", "parallel", module, self.base, *opts)).strip())
+        result = self.worktree("create", "parallel", module, self.base, *opts, repo=self.child)
+        return Path(self.assert_success(result).strip())
+
+    def registrations(self, wt):
+        name = hashlib.sha1(os.fsencode(wt)).hexdigest() + ".json"
+        return self.ledger / "worktrees" / name, self.config / "wt-index" / name
 
     def step(self, wt, *args):
         return self.assert_success(self.run_command(wt / ".task-tmp" / "bbx-step-git", *args, cwd=wt))
 
     def commit_step(self, wt, module, path, text):
+        if "/" not in path:
+            scope_path = wt / ".task-tmp" / "scope.json"
+            scope = json.loads(scope_path.read_text())
+            scope["allowed"].append(path)
+            self.write_json(scope_path, scope)
         target = wt / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
@@ -155,7 +164,8 @@ class TestParallelLand(RuntimeTestCase):
             "commits": [{"sha": oid, "role": "worker", "summary": "Add fixture content"} for oid in commits],
             "regression_tests": [],
             "verification": {"executed": True, "command": "test", "exit_code": 0, "checks": []},
-            "risks": [],
+            "evidence": "",
+            "assumptions": [],
         }
         return (
             self.write_json(self.root / f"{module}-dispatch.json", dispatch),
@@ -164,7 +174,7 @@ class TestParallelLand(RuntimeTestCase):
         )
 
     def land(self, wt, files):
-        return self.worktree("land-agile", wt, *files[:2])
+        return self.worktree("land-agile", wt, *files[:2], repo=self.child)
 
     def parallel_steps(self, first_path, second_path):
         first = self.create("first")
@@ -175,26 +185,87 @@ class TestParallelLand(RuntimeTestCase):
         self.assertEqual(self.assert_success(self.land(first, first_files)), f"LANDED_AGILE={first_oid}\n")
         return first_oid, second, second_oid
 
-    def test_goal_persists_in_both_registrations_and_across_recast(self):
+    def test_create_resolves_and_freezes_target_and_denies_main(self):
+        self.assertEqual(self.git("branch", "--show-current").strip(), "main")
+        self.assertEqual(self.assert_success(self.worktree("child-create", "feat/parallel", repo=self.child)).strip(),
+                         str(self.child))
+        for name in ("main", "refs/heads/main", "bad..branch"):
+            with self.subTest(name=name):
+                self.assertEqual(self.worktree("child-create", name).returncode, 64)
+                target = self.worktree("create", "parallel", "bad", self.base, "--target-branch", name)
+                self.assertEqual(target.returncode, 64, target.stderr)
+        self.assertEqual(self.worktree("create", "parallel", "implicit", self.base).returncode, 64)
+        self.assertEqual(self.worktree("create", "parallel", "bad-mode", self.base, "--target-branch",
+                                      TARGET, "--mode", "strict").returncode, 64)
+        self.git("switch", "--quiet", "--detach", self.base)
+        self.assertEqual(self.worktree("create", "parallel", "detached", self.base).returncode, 64)
+        wt = self.create("default")
+        self.assertEqual(self.git("branch", "--show-current", repo=wt).strip(), "work/parallel/default")
+        for path in self.registrations(wt):
+            meta = json.loads(path.read_text())
+            self.assertEqual((meta["target_ref"], meta["repo_real"]), (TARGET, str(self.repo)))
+        new = "refs/heads/feat/not-checked-out"
+        explicit = self.create("explicit", "--target-branch", new, "--mode", "agile")
+        self.assertEqual(self.git("rev-parse", new).strip(), self.base)
+        oid = self.commit_step(explicit, "explicit", "src/cas.py", "CAS\n")
+        files = self.landing_files("explicit", [oid], ["src/cas.py"])
+        self.assert_success(self.land(explicit, files))
+        self.assertEqual(self.git("rev-parse", new).strip(), oid)
+        self.assertEqual(self.git("rev-parse", "main").strip(), self.base)
+        self.assertFalse((self.child / "src/cas.py").exists())
+
+    def test_recast_preserves_scope_notes_and_registration_and_archives_step(self):
         goal = "统一极简看板与多编队并行"
-        wt = self.create("goal", "--tasks", "tasks.md", "--goal", goal)
+        wt = self.create("goal", "--goal", goal)
         long_wt = self.create("long", "--goal", "目\r\n标" + "进" * 300)
-        default_wt = self.create("default")
+        self.assertEqual(json.loads(self.registrations(long_wt)[0].read_text())["goal"], "目标" + "进" * 238)
+        attempt = self.commit_step(wt, "goal", "src/attempt.py", "Discarded\n")
+        scope_path = self.write_json(wt / ".task-tmp" / "scope.json", {
+            "allowed": ["**"], "protected": ["src/protected.py"],
+            "allow_root_files": True, "allow_large_assets": ["assets/**"],
+        })
+        scope = scope_path.read_bytes()
+        for path in self.registrations(wt):
+            meta = json.loads(path.read_text())
+            meta.update(expected_head_sha=attempt, codex_session_id=str(uuid.uuid4()), active_dispatch_id=str(uuid.uuid4()))
+            self.write_json(path, meta)
+        notes = [wt / rel for rel in ("src/recast-notes.md", "recast-notes.md", ".task-tmp/recast-notes.md")]
+        for note in notes:
+            note.write_text("Keep this note\n", encoding="utf-8")
+        self.assertFalse((wt / "tasks.md").exists())
+        self.assertEqual(self.worktree("recast", wt, self.base, "tasks.md").returncode, 64)
+        self.write_json(scope_path, {"allowed": []})
+        self.assertNotEqual(self.worktree("recast", wt, self.base, repo=self.child).returncode, 0)
+        self.assertEqual(self.step(wt, "rev-parse", "HEAD").strip(), attempt)
+        scope_path.write_bytes(scope)
+        self.assert_success(self.worktree("recast", wt, self.base, repo=self.child))
+        self.assertEqual(self.step(wt, "rev-parse", "HEAD").strip(), self.base)
+        self.assertEqual(self.git("rev-parse", "HEAD", repo=wt).strip(), self.base)
+        self.assertEqual(scope_path.read_bytes(), scope)
+        self.assertFalse((wt / "src/attempt.py").exists())
+        self.assertEqual([note.read_text() for note in notes], ["Keep this note\n"] * 3)
+        self.assertEqual(self.git("for-each-ref", "--format=%(objectname)",
+                                  "refs/bbx/recast-archive/goal/").splitlines(), [attempt])
+        for path in self.registrations(wt):
+            meta = json.loads(path.read_text())
+            self.assertEqual((meta["target_ref"], meta["goal"], meta["expected_head_sha"]), (TARGET, goal, self.base))
+            self.assertIsNone(meta["codex_session_id"])
+            self.assertIsNone(meta["active_dispatch_id"])
 
-        def goals(clone):
-            name = hashlib.sha1(os.fsencode(clone)).hexdigest() + ".json"
-            paths = (self.ledger / "worktrees" / name, self.config / "wt-index" / name)
-            return [json.loads(path.read_text(encoding="utf-8"))["goal"] for path in paths]
+    def test_recast_keeps_notes_when_baseline_prevents_restoring_their_path(self):
+        wt = self.create("notes-path")
+        directory = wt / "baseline.txt"
+        directory.unlink()
+        directory.mkdir()
+        note = directory / "recast-notes.md"
+        note.write_text("Preserve this work\n", encoding="utf-8")
+        result = self.worktree("recast", wt, self.base, repo=self.child)
+        self.assertEqual(result.returncode, 66, result.stderr)
+        self.assertIn("RECAST_NOTES_DENY", result.stderr)
+        self.assertEqual(note.read_text(), "Preserve this work\n")
 
-        self.assertEqual(goals(wt), [goal, goal])
-        self.assertEqual(goals(long_wt), ["目标" + "进" * 238] * 2)
-        self.assertEqual(goals(default_wt), ["", ""])
-        self.assert_success(self.worktree("recast", wt, self.base, "tasks.md"))
-        self.assertEqual(goals(wt), [goal, goal])
-
-    def test_disjoint_steps_replay_linearly_with_gate_and_both_retry_oids(self):
-        self.git("switch", "--quiet", "-c", "observer")
-        (self.repo / "baseline.txt").write_text("Observer edit\n", encoding="utf-8")
+    def test_disjoint_steps_replay_linearly_and_sync_child_with_both_retry_oids(self):
+        (self.repo / "baseline.txt").write_text("Host edit\n", encoding="utf-8")
         self.git("add", "baseline.txt")
         index = (self.repo / ".git" / "index").read_bytes()
 
@@ -203,16 +274,8 @@ class TestParallelLand(RuntimeTestCase):
         source_oid = self.commit_step(second, "second", third_path, "Third\n")
         files = self.landing_files("second", [source_first, source_oid], [second_path, third_path])
         marker_path = files[2]
-        gate_path = self.ledger / "dispatches" / marker_path.name
-        self.write_json(gate_path, {"gate_cmd": f"test ! -e {first_path}"})
-        rejected = self.land(second, files)
-        self.assertEqual(rejected.returncode, 75, rejected.stderr)
-        self.assertEqual(self.git("rev-parse", "main").strip(), first_oid)
-        self.assertFalse(marker_path.exists())
-
-        self.write_json(gate_path, {"gate_cmd": f"test -f {second_path} && test -f {third_path}"})
         landed = self.assert_success(self.land(second, files))
-        tip = self.git("rev-parse", "main").strip()
+        tip = self.git("rev-parse", TARGET).strip()
         self.assertEqual(landed, f"LANDED_AGILE={tip}\n")
         self.assertNotEqual(tip, source_oid)
         chain = [line.split() for line in self.git("rev-list", "--reverse", "--parents", f"{first_oid}..{tip}").splitlines()]
@@ -229,31 +292,33 @@ class TestParallelLand(RuntimeTestCase):
             self.assertEqual(self.git("show", "-s", "--format=%cn <%ce>", replayed), "BBX Sol <sol@bbx.local>\n")
 
         for path, content in zip((first_path, second_path, third_path), ("First\n", "Second\n", "Third\n")):
-            self.assertEqual(self.git("show", f"main:{path}"), content)
+            self.assertEqual(self.git("show", f"{TARGET}:{path}"), content)
+            self.assertEqual((self.child / path).read_text(), content)
             self.assertFalse((self.repo / path).exists())
         self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.base)
-        self.assertEqual((self.repo / "baseline.txt").read_text(), "Observer edit\n")
+        self.assertEqual((self.repo / "baseline.txt").read_text(), "Host edit\n")
         self.assertEqual((self.repo / ".git" / "index").read_bytes(), index)
 
         marker = json.loads(marker_path.read_text())
         self.assertEqual(marker, {
             "dispatch_id": marker_path.stem, "landed_oid": tip, "source_oid": source_oid,
-            "base_sha": self.base, "rebased_onto": first_oid,
+            "base_sha": self.base, "rebased_onto": first_oid, "target_ref": TARGET,
         })
         review = json.loads((self.ledger / "reviews" / f"{tip}.json").read_text())
         self.assertEqual((review["b0_sha"], review["module_sha"], review["commits"], review["verdict"]),
                          (first_oid, tip, [oid for oid, _ in chain], "PASS"))
         self.assertEqual(self.assert_success(self.land(second, files)), landed)
-        self.step(second, "fetch", "--quiet", "--update-head-ok", self.repo, "+refs/heads/main:refs/heads/step")
+        self.step(second, "fetch", "--quiet", "--update-head-ok", self.repo, f"+{TARGET}:refs/heads/step")
         self.assertEqual(self.assert_success(self.land(second, files)), landed)
-        self.assertEqual(self.git("rev-parse", "main").strip(), tip)
+        self.assertEqual(self.git("rev-parse", TARGET).strip(), tip)
         self.assertEqual(json.loads(marker_path.read_text()), marker)
 
     def assert_conflict(self, wt, files, main, detail=""):
         result = self.land(wt, files)
         self.assertEqual(result.returncode, 77, result.stderr)
         self.assertIn(CONFLICT + detail, result.stderr)
-        self.assertEqual(self.git("rev-parse", "main").strip(), main)
+        self.assertEqual(self.git("rev-parse", TARGET).strip(), main)
+        self.assertEqual(self.git("rev-parse", "main").strip(), self.base)
         self.assertFalse(files[2].exists())
 
     def test_overlapping_paths_conflict(self):
@@ -267,33 +332,124 @@ class TestParallelLand(RuntimeTestCase):
         files = self.landing_files("second", [source], ["data/file.txt"])
         self.assert_conflict(second, files, main)
 
-    def test_non_ancestor_main_conflicts(self):
+    def test_non_ancestor_target_conflicts(self):
         second = self.create("second")
         source = self.commit_step(second, "second", "second.txt", "Second\n")
         files = self.landing_files("second", [source], ["second.txt"])
-        unrelated = self.git("commit-tree", f"{self.base}^{{tree}}", "-m", "Recreated main").strip()
-        self.git("update-ref", "refs/heads/main", unrelated, self.base)
+        unrelated = self.git("commit-tree", f"{self.base}^{{tree}}", "-m", "Recreated child").strip()
+        self.git("reset", "--hard", unrelated, repo=self.child)
         self.assert_conflict(second, files, unrelated, f"base {self.base} is not an ancestor")
 
     def test_conflicting_untracked_file_stages_replay_but_unrelated_file_is_preserved(self):
         main, second, source = self.parallel_steps("first.txt", "second.txt")
         files = self.landing_files("second", [source], ["second.txt"])
-        blocker = self.repo / "second.txt"
+        blocker = self.child / "second.txt"
         blocker.write_text("Untracked content\n", encoding="utf-8")
-        unrelated = self.repo / "notes.txt"
+        unrelated = self.child / "notes.txt"
         unrelated.write_text("Unrelated content\n", encoding="utf-8")
         result = self.land(second, files)
         self.assertEqual(result.returncode, 78, result.stderr)
         tip = result.stderr.strip().split("refs/bbx/ready/")[-1]
         self.assertEqual(self.git("rev-parse", f"refs/bbx/ready/{tip}").strip(), tip)
         self.assertEqual(self.git("rev-parse", f"{tip}^").strip(), main)
-        self.assertEqual(self.git("rev-parse", "main").strip(), main)
+        self.assertEqual(self.git("rev-parse", TARGET).strip(), main)
+        self.assertEqual(self.git("rev-parse", "main").strip(), self.base)
         self.assertEqual(blocker.read_text(), "Untracked content\n")
         self.assertFalse(files[2].exists())
         blocker.unlink()
         self.assertEqual(self.assert_success(self.land(second, files)), f"LANDED_AGILE={tip}\n")
         self.assertEqual(blocker.read_text(), "Second\n")
         self.assertEqual(unrelated.read_text(), "Unrelated content\n")
+
+    def test_landing_rejects_missing_and_main_registrations(self):
+        wt = self.create("wrong-target")
+        oid = self.commit_step(wt, "wrong-target", "src/change.py", "Change\n")
+        files = self.landing_files("wrong-target", [oid], ["src/change.py"])
+        path = self.registrations(wt)[0]
+        meta = json.loads(path.read_text())
+        meta.pop("target_ref")
+        self.write_json(path, meta)
+        self.assertNotEqual(self.land(wt, files).returncode, 0)
+        self.write_json(path, {**meta, "target_ref": "refs/heads/main"})
+        self.assertNotEqual(self.land(wt, files).returncode, 0)
+        self.assertEqual(self.git("rev-parse", "main").strip(), self.base)
+        self.assertEqual(self.git("rev-parse", TARGET).strip(), self.base)
+
+    def test_symbolic_target_to_main_is_rejected(self):
+        alias = "refs/heads/feat/alias"
+        wt = self.create("alias", "--target-branch", alias)
+        oid = self.commit_step(wt, "alias", "src/change.py", "Change\n")
+        files = self.landing_files("alias", [oid], ["src/change.py"])
+        self.git("symbolic-ref", alias, "refs/heads/main")
+        create = self.worktree("create", "parallel", "alias-retry", self.base, "--target-branch", alias)
+        self.assertEqual(create.returncode, 64, create.stderr)
+        result = self.land(wt, files)
+        self.assertEqual(result.returncode, 64, result.stderr)
+        self.assertEqual(self.git("rev-parse", "main").strip(), self.base)
+
+    def test_landing_stages_when_child_has_tracked_edits(self):
+        wt = self.create("dirty-child")
+        oid = self.commit_step(wt, "dirty-child", "src/change.py", "Change\n")
+        files = self.landing_files("dirty-child", [oid], ["src/change.py"])
+        tracked = self.child / "baseline.txt"
+        tracked.write_text("Keep my edits\n", encoding="utf-8")
+        result = self.land(wt, files)
+        self.assertEqual(result.returncode, 78, result.stderr)
+        self.assertIn(f"refs/bbx/ready/{oid}", result.stderr)
+        self.assertEqual(self.git("rev-parse", TARGET).strip(), self.base)
+        self.assertEqual(tracked.read_text(), "Keep my edits\n")
+
+    def test_child_merge_rejects_moved_tip_and_does_not_discard_main_edits(self):
+        wt = self.create("merge")
+        oid = self.commit_step(wt, "merge", "src/change.py", "Change\n")
+        self.assert_success(self.land(wt, self.landing_files("merge", [oid], ["src/change.py"])))
+        for wrong in (self.base, oid.upper()):
+            self.assertNotEqual(self.worktree("child-merge", TARGET, wrong).returncode, 0)
+        self.assertNotEqual(self.worktree("child-merge", "main", oid).returncode, 0)
+        self.assertNotEqual(self.worktree("child-cleanup", "refs/heads/main").returncode, 0)
+        tracked = self.repo / "baseline.txt"
+        tracked.write_text("Main edit\n", encoding="utf-8")
+        self.assertNotEqual(self.worktree("child-merge", TARGET, oid).returncode, 0)
+        self.assertEqual(tracked.read_text(), "Main edit\n")
+        self.git("restore", "baseline.txt")
+        blocker = self.repo / "src/change.py"
+        blocker.parent.mkdir()
+        blocker.write_text("Untracked main edit\n", encoding="utf-8")
+        self.assertNotEqual(self.worktree("child-merge", TARGET, oid).returncode, 0)
+        self.assertEqual(blocker.read_text(), "Untracked main edit\n")
+        self.assertEqual(self.git("rev-parse", "main").strip(), self.base)
+        blocker.unlink()
+        self.assertEqual(self.assert_success(self.worktree("child-merge", TARGET, oid, "--cleanup", repo=self.child)),
+                         f"MERGED_MAIN={oid}\n")
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), oid)
+        self.assertEqual(blocker.read_text(), "Change\n")
+        self.assertFalse(self.child.exists())
+        self.assertNotIn("feat/parallel", self.git("branch", "--list"))
+
+    def test_child_merge_rejects_main_advancing_past_verified_ancestry(self):
+        wt = self.create("late")
+        oid = self.commit_step(wt, "late", "src/change.py", "Change\n")
+        self.assert_success(self.land(wt, self.landing_files("late", [oid], ["src/change.py"])))
+        self.git("commit", "--allow-empty", "-qm", "Concurrent main change")
+        main = self.git("rev-parse", "HEAD").strip()
+        result = self.worktree("child-merge", TARGET, oid)
+        self.assertEqual(result.returncode, 77, result.stderr)
+        self.assertIn("Rebase and verify again", result.stderr)
+        self.assertEqual(self.git("rev-parse", "main").strip(), main)
+        self.assert_success(self.worktree("child-cleanup", TARGET, repo=self.child))
+        self.assertFalse(self.child.exists())
+
+    def test_child_merge_finds_main_in_another_linked_worktree(self):
+        self.git("switch", "--quiet", "-c", "observer")
+        linked_main = self.root / "linked-main"
+        self.git("worktree", "add", "--quiet", str(linked_main), "main")
+        wt = self.create("linked-main")
+        oid = self.commit_step(wt, "linked-main", "src/change.py", "Change\n")
+        self.assert_success(self.land(wt, self.landing_files("linked-main", [oid], ["src/change.py"])))
+        self.assert_success(self.worktree("child-merge", TARGET, oid))
+        self.assertEqual((linked_main / "src/change.py").read_text(), "Change\n")
+        self.assertFalse((self.repo / "src/change.py").exists())
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.base)
 
 
 class TestThinBridge(RuntimeTestCase):

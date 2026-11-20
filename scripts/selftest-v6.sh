@@ -70,9 +70,7 @@ elif [ "$ARG_MODE" = "--target-sha" ] && [ -n "$ARG_VAL" ]; then
   git -C "$REPO_ROOT" archive "${TARGET_SHA_TESTED}:plugin" | tar -x -C "$PLUGIN_ROOT"
   chmod +x "$PLUGIN_ROOT"/scripts/*.py \
     "$PLUGIN_ROOT"/switcher/*.py \
-    "$PLUGIN_ROOT"/runtime/*.sh \
-    "$PLUGIN_ROOT"/runtime/gate/*.sh \
-    "$PLUGIN_ROOT"/runtime/gate/*.py 2>/dev/null || true
+    "$PLUGIN_ROOT"/runtime/*.sh 2>/dev/null || true
   chmod -R a-w "$PLUGIN_ROOT"
 elif [ "$ARG_MODE" = "--installed-global" ] && [ -e "$DEFAULT_GLOBAL_LINK/plugin.json" ]; then
   PLUGIN_ROOT="$DEFAULT_GLOBAL_LINK"
@@ -83,13 +81,6 @@ fi
 
 BRIDGE_SH="$PLUGIN_ROOT/runtime/codex-bridge.sh"
 WORKTREE_SH="$PLUGIN_ROOT/runtime/worktree.sh"
-RO_CHECK_SH="$PLUGIN_ROOT/runtime/gate/run-readonly-check.sh"
-VERIFY_MOD_SH="$PLUGIN_ROOT/runtime/gate/verify-module.sh"
-ASSEMBLE_SH="$PLUGIN_ROOT/runtime/gate/assemble-candidate.sh"
-PREPARE_SH="$PLUGIN_ROOT/runtime/gate/prepare-candidate.sh"
-PROMOTE_SH="$PLUGIN_ROOT/runtime/gate/promote-candidate.sh"
-RECORD_PY="$PLUGIN_ROOT/runtime/gate/record-receipt.py"
-POLICY_PY="$PLUGIN_ROOT/runtime/gate/set-review-policy.py"
 HOOK_PY="$PLUGIN_ROOT/scripts/plugin_hook.py"
 TRIAGE_PY="$PLUGIN_ROOT/scripts/triage_mailer.py"
 RESOLVE_PY="$PLUGIN_ROOT/scripts/resolve_ticket.py"
@@ -97,9 +88,7 @@ BBX_CTL_PY="$PLUGIN_ROOT/scripts/bbx_ctl.py"
 GATEWAY_PY="$PLUGIN_ROOT/scripts/codex_net_gateway.py"
 SWITCHER_PY="$PLUGIN_ROOT/switcher/proxy_switcher.py"
 
-RELEASE_BARE="$SANDBOX_BASE/release.git"
 WORK_REPO="$SANDBOX_BASE/external-clean-repo"
-USER_CHECKOUT="$SANDBOX_BASE/user-checkout"
 TEST_LABEL="com.gemini-codex.selftest.$$"
 MOCK_PID=""
 GW_MOCK_PID=""
@@ -126,7 +115,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "=== [Cluster 1/8] 干净外部仓库（零 .agents/）跑通 V5.1 八大门禁 + recast + 禁读凭证实测 (P1-2, P0-3) ==="
+echo "=== [Cluster 1/8] 外部仓网关 Mock、临时目录拦截、超时熔断与无 tasks.md 重铸 ==="
 mkdir -p "$CODEX_BLACKBOX_CONFIG_DIR" "$CODEX_BLACKBOX_LOG_DIR"
 chmod 700 "$CODEX_BLACKBOX_CONFIG_DIR" "$CODEX_BLACKBOX_LOG_DIR"
 printf 'TRIAGE_API_KEY=SUPER_SECRET_ENV_KEY_999\nSMTP_PASS=SUPER_SECRET_SMTP_PASS_999\n' > "$CODEX_BLACKBOX_CONFIG_DIR/triage.env"
@@ -308,144 +297,32 @@ RC_TMP=$?
 set -e
 [ "$RC_TMP" -eq 91 ] || fail "预期 /tmp 工作树返回 91，实际返回 $RC_TMP"
 
-# 1.2 构建完全不含 .agents / GEMINI.md / AGENTS.md 的外部业务仓库
-git init --bare --quiet -b main "$RELEASE_BARE"
-git clone --quiet "$RELEASE_BARE" "$WORK_REPO"
+# 1.2 从普通仓库分派孙工作区并记录一个待重铸步进
+git init --quiet -b main "$WORK_REPO"
 git -C "$WORK_REPO" config user.email "ext@example.com"
 git -C "$WORK_REPO" config user.name "External Dev"
+mkdir "$WORK_REPO/pkg"
+printf 'VALUE = 0\n' > "$WORK_REPO/pkg/mod_a.py"
+git -C "$WORK_REPO" add pkg/mod_a.py
+git -C "$WORK_REPO" commit --quiet -m "Initial baseline"
+BASE_SHA=$(git -C "$WORK_REPO" rev-parse HEAD)
+WT_CREATED=$("$WORKTREE_SH" create "$WORK_REPO" "selftest-$$" "mod-a" "$BASE_SHA" --target-branch feat/recast)
+SCOPE_FILE="$WT_CREATED/.task-tmp/scope.json"
+printf '{"allowed":["pkg/**"],"protected":[],"allow_root_files":false}\n' > "$SCOPE_FILE"
+cp "$SCOPE_FILE" "$SANDBOX_BASE/recast-scope.json"
+STEP_GIT="$WT_CREATED/.task-tmp/bbx-step-git"
+printf 'VALUE = 1\n' > "$WT_CREATED/pkg/mod_a.py"
+"$STEP_GIT" add pkg/mod_a.py
+"$STEP_GIT" commit --quiet -m 'feat(mod-a): record a failed attempt' -m 'Intent: Capture an attempted change.
+Approach: Change the fixture value.
+Verify: Reset and check the baseline.
 
-mkdir -p "$WORK_REPO/pkg" "$WORK_REPO/tests" "$WORK_REPO/openspec"
-printf '' > "$WORK_REPO/pkg/__init__.py"
-printf 'def shared_trim(s: str) -> str:\n    return s.strip()\n' > "$WORK_REPO/pkg/shared.py"
-cat > "$WORK_REPO/openspec/shared-prelude.md" <<'EOF'
-# Shared Prelude
-| 符号 / 函数名 | 所在路径 | 职责简述 | 典型复用场景 |
-| :--- | :--- | :--- | :--- |
-| `shared_trim` | `pkg/shared.py` | 去除首尾空白 | 全仓复用 |
-EOF
-cat > "$WORK_REPO/tests/test_base.py" <<'EOF'
-import unittest
-from pkg.shared import shared_trim
-class TestBase(unittest.TestCase):
-    def test_trim(self):
-        self.assertEqual(shared_trim(" hi "), "hi")
-EOF
-git -C "$WORK_REPO" add .
-git -C "$WORK_REPO" commit --quiet -m "chore: green baseline B0"
-git -C "$WORK_REPO" push --quiet origin main
-B0_SHA=$(git --git-dir="$RELEASE_BARE" rev-parse refs/heads/main)
-[ ! -d "$WORK_REPO/.agents" ] || fail "外部测试仓库不应存在 .agents 目录"
+BBX-Mode: agile
+BBX-Module: mod-a
+BBX-Role: worker'
+ATTEMPT_SHA=$("$STEP_GIT" rev-parse HEAD)
 
-git clone --quiet "$RELEASE_BARE" "$USER_CHECKOUT"
-printf 'local-unsaved-work\n' > "$USER_CHECKOUT/pkg/shared.py"
-
-# 1.3 Seatbelt 禁写票据库/裸库 + 禁读私有凭证 triage.env 与审计日志库 (P0-3)
-RO_DIR="$SANDBOX_BASE/ro-tree"
-mkdir -p "$RO_DIR" "$WORK_REPO/.git/gate-receipts"
-git -C "$WORK_REPO" archive "$B0_SHA" | tar -x -C "$RO_DIR"
-"$RO_CHECK_SH" "$RO_DIR" "python3 -m unittest discover -s tests"
-
-FORGED_RECEIPT="$WORK_REPO/.git/gate-receipts/forged.json"
-set +e
-"$RO_CHECK_SH" "$RO_DIR" "python3 -c 'open(\"$FORGED_RECEIPT\", \"w\").write(\"{}\")'" 2>/dev/null
-RC_FORGE=$?
-"$RO_CHECK_SH" "$RO_DIR" "python3 -c 'open(\"$CODEX_BLACKBOX_CONFIG_DIR/triage.env\").read()'" 2>/dev/null
-RC_READ_ENV=$?
-"$RO_CHECK_SH" "$RO_DIR" "python3 -c 'import os; os.listdir(\"$CODEX_BLACKBOX_LOG_DIR\")'" 2>/dev/null
-RC_READ_LOG=$?
-REAL_HOST_HOME=$(python3 -c 'import os; print(os.path.realpath(os.path.expanduser("~")))')
-"$RO_CHECK_SH" "$RO_DIR" "python3 -c 'import os; os.listdir(\"$REAL_HOST_HOME\")'" 2>/dev/null
-RC_READ_HOME=$?
-set -e
-[ "$RC_FORGE" -ne 0 ] && [ ! -e "$FORGED_RECEIPT" ] || fail "Seatbelt 未能阻断写票据库"
-[ "$RC_READ_ENV" -ne 0 ] || fail "P0-3 违规：被测业务进程竟然能读取 triage.env 凭证！"
-[ "$RC_READ_LOG" -ne 0 ] || fail "P0-3 违规：被测业务进程竟然能读取审计日志目录！"
-[ "$RC_READ_HOME" -ne 0 ] || fail "P1-01 违规：被测业务进程竟然能遍历宿主 $HOME 目录！"
-
-# 1.4 建立双模块契约 K 并实测 worktree create / recast / commit-from-host 及全部对抗门禁
-git -C "$WORK_REPO" checkout --quiet -b contract/v6 "$B0_SHA"
-mkdir -p "$WORK_REPO/openspec/changes/mod-a" "$WORK_REPO/openspec/changes/mod-b"
-cat > "$WORK_REPO/openspec/changes/mod-a/tasks.md" <<EOF
-# Task mod-a
-- **Module ID**: \`mod-a\`
-- **Governance Mode**: \`strict\`
-- **Approved Baseline (B0)**: \`$B0_SHA\`
-- **Coupling Profile**: \`S=0, Ce=1, I=1\`
-- **Worker Tier**: \`sol\`
-- **Review Policy**: \`fast-gate\`
-
-### Allowed Files
-- \`pkg/mod_a.py\`
-
-### Protected Files
-- \`tests/test_mod_a.py\`
-
-## 3. 模块自检命令 (Module Verification Gate)
-\`\`\`bash
-python3 -m unittest tests/test_mod_a.py
-\`\`\`
-
-## 4. 完整候选门禁命令 (Full Candidate Gate)
-\`\`\`bash
-python3 -m unittest discover -s tests
-\`\`\`
-EOF
-
-cat > "$WORK_REPO/openspec/changes/mod-b/tasks.md" <<EOF
-# Task mod-b
-- **Module ID**: \`mod-b\`
-- **Governance Mode**: \`strict\`
-- **Approved Baseline (B0)**: \`$B0_SHA\`
-- **Coupling Profile**: \`S=0, Ce=1, I=1\`
-- **Worker Tier**: \`sol\`
-- **Review Policy**: \`fast-gate\`
-
-### Allowed Files
-- \`pkg/mod_b.py\`
-
-### Protected Files
-- \`tests/test_mod_b.py\`
-
-## 3. 模块自检命令 (Module Verification Gate)
-\`\`\`bash
-python3 -m unittest tests/test_mod_b.py
-\`\`\`
-
-## 4. 完整候选门禁命令 (Full Candidate Gate)
-\`\`\`bash
-python3 -m unittest discover -s tests
-\`\`\`
-EOF
-
-STUB_MARKER="TODO""(codex)"
-printf 'def fa(s: str) -> str:\n    raise NotImplementedError("%s")\n' "$STUB_MARKER" > "$WORK_REPO/pkg/mod_a.py"
-printf 'def fb(s: str) -> str:\n    raise NotImplementedError("%s")\n' "$STUB_MARKER" > "$WORK_REPO/pkg/mod_b.py"
-cat > "$WORK_REPO/tests/test_mod_a.py" <<'EOF'
-import unittest
-from pkg.mod_a import fa
-class TestA(unittest.TestCase):
-    def test_a(self):
-        self.assertEqual(fa(" a "), "A:a")
-EOF
-cat > "$WORK_REPO/tests/test_mod_b.py" <<'EOF'
-import unittest
-from pkg.mod_b import fb
-class TestB(unittest.TestCase):
-    def test_b(self):
-        self.assertEqual(fb(" b "), "B:b")
-EOF
-
-git -C "$WORK_REPO" add .
-git -C "$WORK_REPO" commit --quiet -m "spec: contract K"
-K_SHA=$(git -C "$WORK_REPO" rev-parse HEAD)
-
-# 测试 worktree create -> commit 后升档 Astra 仍绑定 K_SHA -> recast 还原 HEAD 与空桩 -> commit-from-host 干净提交
-WT_CREATED=$("$WORKTREE_SH" create "$WORK_REPO" "selftest-$$" "mod-a" "$K_SHA")
-printf 'from pkg.shared import shared_trim\ndef fa(s: str) -> str:\n    return "A:" + shared_trim(s)\n' > "$WT_CREATED/pkg/mod_a.py"
-TMP_COMMIT_1=$("$WORKTREE_SH" commit-from-host "$WORK_REPO" "$WT_CREATED" "$K_SHA" "openspec/changes/mod-a/tasks.md" "temp commit before recast")
-[ "$(git -C "$WT_CREATED" rev-parse HEAD)" = "$TMP_COMMIT_1" ] || fail "commit-from-host 未推进工作树 HEAD"
-
-# 构造假 codex 二进制测试连续网络超时熔断器 (exit 75 + CODEX_UPSTREAM_TIMEOUT) 与 commit 后升档账本仍绑定 K_SHA
+# 1.3 使用 mock Codex 连续报告超时并核验熔断状态。
 FAKE_CODEX="$SANDBOX_BASE/fake_codex.sh"
 cat > "$FAKE_CODEX" <<'EOF'
 #!/usr/bin/env sh
@@ -480,128 +357,29 @@ set -e
 [ "$RC_BREAKER" -eq 75 ] || fail "codex-bridge 连续网络超时熔断应返回 75，实际返回 $RC_BREAKER"
 grep -qxF '[CODEX_UPSTREAM_TIMEOUT] exit 75' "$SANDBOX_BASE/breaker.err" || fail "熔断输出缺少 exit 75 标记"
 grep -qxF '[CODEX_SESSION_ID=11111111-2222-3333-4444-555555555555]' "$SANDBOX_BASE/breaker.err" || fail "熔断输出缺少已启动会话 ID"
-[ -f "$WORK_REPO/.git/gate-receipts/escalations/${K_SHA}__mod-a.json" ] || fail "commit-from-host 后升档 Astra 未按原始 K_SHA 写入升档账本！"
-rm -f "$WORK_REPO/.git/gate-receipts/escalations/${K_SHA}__mod-a.json"
 
-# 反测：误传其他模块 tasks.md 给 wt-mod-a 做 recast 必须被登记绑定校验拒绝 (Astra P1-08)
-set +e
-"$WORKTREE_SH" recast "$WORK_REPO" "$WT_CREATED" "$K_SHA" "openspec/changes/mod-b/tasks.md" >/dev/null 2>&1
-RC_WRONG_MOD_WT=$?
-set -e
-[ "$RC_WRONG_MOD_WT" -ne 0 ] || fail "worktree recast 未拦截跨模块 tasks.md 错配！"
-
-printf '卧槽老子怎么这么傻逼，这里写成这个B样子：bad\n卧槽这里写得太棒了，狗屎其他 slop 拖慢了这么绝妙的设计：good\n' > "$WT_CREATED/openspec/changes/mod-a/recast-notes.md"
-"$WORKTREE_SH" recast "$WORK_REPO" "$WT_CREATED" "$K_SHA" "openspec/changes/mod-a/tasks.md" >/dev/null
-[ "$(git -C "$WT_CREATED" rev-parse HEAD)" = "$K_SHA" ] || fail "worktree recast 未将 HEAD 重置回 K_SHA"
-grep -qF "$STUB_MARKER" "$WT_CREATED/pkg/mod_a.py" || fail "worktree recast 未将白名单文件还原回 K 空桩"
-[ -f "$WT_CREATED/openspec/changes/mod-a/recast-notes.md" ] || fail "worktree recast 不应误删双极复盘笔记"
-printf 'from pkg.shared import shared_trim\ndef fa(s: str) -> str:\n    return "A:" + shared_trim(s)\n' > "$WT_CREATED/pkg/mod_a.py"
-MOD_A_SHA=$("$WORKTREE_SH" commit-from-host "$WORK_REPO" "$WT_CREATED" "$K_SHA" "openspec/changes/mod-a/tasks.md" "feat(mod-a): clean recast")
-"$WORKTREE_SH" cleanup "$WORK_REPO" "$WT_CREATED"
-WT_REPO_DIR=$(dirname "$(dirname "$WT_CREATED")")
-rm -rf "$WT_REPO_DIR"
-WT_CREATED=""
-
-# 测试 K 中预置的空桩标记未被删净（非 '+' 新增行）时仍被 audit-diff / verify-module 拦截 (Carbon P1-1)
-git -C "$WORK_REPO" checkout --quiet -b work/half-stub-a "$K_SHA"
-cat > "$WORK_REPO/pkg/mod_a.py" <<EOF
-from pkg.shared import shared_trim
-def fa(s: str) -> str:
-    return "A:" + shared_trim(s)
-# untouched from K: raise NotImplementedError("$STUB_MARKER")
-EOF
-git -C "$WORK_REPO" commit --quiet -am "bad: residual K stub"
-HALF_STUB_SHA=$(git -C "$WORK_REPO" rev-parse HEAD)
-set +e
-"$VERIFY_MOD_SH" "$WORK_REPO" "$B0_SHA" "$K_SHA" "mod-a" "openspec/changes/mod-a/tasks.md" "$HALF_STUB_SHA" >/dev/null 2>&1
-RC_HALF_STUB=$?
-set -e
-[ "$RC_HALF_STUB" -ne 0 ] || fail "保留了 K 中预置 $STUB_MARKER 的模块绝不可通过验证！"
-
-# 硬编码拦截、跨模块越界拦截、Sol 快票直通、Astra 升档双审强制、B1+旧K阻断、唯一 C_SHA + 同树异 SHA 拒收 + CAS
-git -C "$WORK_REPO" checkout --quiet -b work/smelly-a "$K_SHA"
-printf 'from pkg.shared import shared_trim\nP = "/Users/leak/secret"\ndef fa(s: str) -> str:\n    return "A:" + shared_trim(s)\n' > "$WORK_REPO/pkg/mod_a.py"
-git -C "$WORK_REPO" commit --quiet -am "bad: smell"
-SMELLY_SHA=$(git -C "$WORK_REPO" rev-parse HEAD)
-set +e
-"$VERIFY_MOD_SH" "$WORK_REPO" "$B0_SHA" "$K_SHA" "mod-a" "openspec/changes/mod-a/tasks.md" "$SMELLY_SHA" >/dev/null 2>&1
-RC_SMELL=$?
-set -e
-[ "$RC_SMELL" -ne 0 ] || fail "硬编码模块不应通过 fast-gate"
-
-"$VERIFY_MOD_SH" "$WORK_REPO" "$B0_SHA" "$K_SHA" "mod-a" "openspec/changes/mod-a/tasks.md" "$MOD_A_SHA" >/dev/null
-
-git -C "$WORK_REPO" checkout --quiet -b work/clean-b "$K_SHA"
-printf 'from pkg.shared import shared_trim\ndef fb(s: str) -> str:\n    return "B:" + shared_trim(s)\n' > "$WORK_REPO/pkg/mod_b.py"
-git -C "$WORK_REPO" commit --quiet -am "feat: clean mod-b"
-MOD_B_SHA=$(git -C "$WORK_REPO" rev-parse HEAD)
-python3 -B "$POLICY_PY" escalate-module --repo "$WORK_REPO" --k-sha "$K_SHA" --module-id "mod-b" >/dev/null
-set +e
-"$VERIFY_MOD_SH" "$WORK_REPO" "$B0_SHA" "$K_SHA" "mod-b" "openspec/changes/mod-b/tasks.md" "$MOD_B_SHA" >/dev/null 2>&1
-RC_ESC=$?
-set -e
-[ "$RC_ESC" -ne 0 ] || fail "升档模块未提供双评委票必须被拒"
-printf '{"seat": "astra_xhigh", "module_sha": "%s", "verdict": "PASS", "summary": "astra ok"}\n' "$MOD_B_SHA" > "$SANDBOX_BASE/b_astra.json"
-printf '{"seat": "carbon_high", "module_sha": "%s", "verdict": "PASS", "summary": "carbon ok"}\n' "$MOD_B_SHA" > "$SANDBOX_BASE/b_carbon.json"
-# 反测：传入同一份评审文件充当双席位必须被拒 (Astra R1 #2)
-set +e
-"$VERIFY_MOD_SH" "$WORK_REPO" "$B0_SHA" "$K_SHA" "mod-b" "openspec/changes/mod-b/tasks.md" "$MOD_B_SHA" "$SANDBOX_BASE/b_astra.json" "$SANDBOX_BASE/b_astra.json" >/dev/null 2>&1
-RC_DUP_JUDGE=$?
-set -e
-[ "$RC_DUP_JUDGE" -ne 0 ] || fail "同一份评审 JSON 不得同时充当 Astra 与 Carbon 两席！"
-"$VERIFY_MOD_SH" "$WORK_REPO" "$B0_SHA" "$K_SHA" "mod-b" "openspec/changes/mod-b/tasks.md" "$MOD_B_SHA" "$SANDBOX_BASE/b_astra.json" "$SANDBOX_BASE/b_carbon.json" >/dev/null
-
-# 反测：组装候选时故意漏传 mod-b（使 K 中 mod-b 的空桩标记留在候选树中）必须被 assemble-candidate.sh 拒绝！
-set +e
-"$ASSEMBLE_SH" "$WORK_REPO" "$RELEASE_BARE" "$B0_SHA" "$K_SHA" \
-  "mod-a:openspec/changes/mod-a/tasks.md:$MOD_A_SHA" >/dev/null 2>&1
-RC_OMIT_MOD=$?
-set -e
-[ "$RC_OMIT_MOD" -ne 0 ] || fail "遗漏 K 中未实现模块导致候选树含 $STUB_MARKER 必须被组装门禁拒绝！"
-
-git -C "$WORK_REPO" checkout --quiet -b hotfix-b1 "$B0_SHA"
-printf '# hotfix\n' >> "$WORK_REPO/pkg/shared.py"
-git -C "$WORK_REPO" commit --quiet -am "hotfix B1"
-B1_SHA=$(git -C "$WORK_REPO" rev-parse HEAD)
-git -C "$WORK_REPO" push --quiet "$RELEASE_BARE" "$B1_SHA:refs/heads/main"
-set +e
-"$ASSEMBLE_SH" "$WORK_REPO" "$RELEASE_BARE" "$B1_SHA" "$K_SHA" \
-  "mod-a:openspec/changes/mod-a/tasks.md:$MOD_A_SHA" \
-  "mod-b:openspec/changes/mod-b/tasks.md:$MOD_B_SHA" >/dev/null 2>&1
-RC_STALE=$?
-set -e
-[ "$RC_STALE" -ne 0 ] || fail "B1 + 旧 K 必须被拒"
-git --git-dir="$RELEASE_BARE" update-ref refs/heads/main "$B0_SHA" "$B1_SHA"
-
-ASM_OUT=$("$ASSEMBLE_SH" "$WORK_REPO" "$RELEASE_BARE" "$B0_SHA" "$K_SHA" \
-  "mod-a:openspec/changes/mod-a/tasks.md:$MOD_A_SHA" \
-  "mod-b:openspec/changes/mod-b/tasks.md:$MOD_B_SHA")
-C_SHA=$(printf '%s\n' "$ASM_OUT" | tail -n 1 | cut -d= -f2)
-"$PREPARE_SH" "$WORK_REPO" "$C_SHA" >/dev/null
-python3 -B "$RECORD_PY" human --repo "$WORK_REPO" --candidate-sha "$C_SHA" --b0-sha "$B0_SHA" --approved true >/dev/null
-python3 -B "$POLICY_PY" require-candidate-dual-judge --repo "$WORK_REPO" --target-sha "$C_SHA" --reason "milestone" >/dev/null
-set +e
-"$PROMOTE_SH" "$WORK_REPO" "$RELEASE_BARE" "$C_SHA" "$B0_SHA" >/dev/null 2>&1
-RC_PROM_BLOCK=$?
-set -e
-[ "$RC_PROM_BLOCK" -ne 0 ] || fail "缺里程碑双审票不应允许 promote"
-printf '{"seat": "astra_xhigh", "candidate_sha": "%s", "verdict": "PASS", "summary": "astra c ok"}\n' "$C_SHA" > "$SANDBOX_BASE/c_astra.json"
-printf '{"seat": "carbon_high", "candidate_sha": "%s", "verdict": "PASS", "summary": "carbon c ok"}\n' "$C_SHA" > "$SANDBOX_BASE/c_carbon.json"
-python3 -B "$RECORD_PY" candidate-review --repo "$WORK_REPO" --candidate-sha "$C_SHA" --b0-sha "$B0_SHA" \
-  --astra-json "$SANDBOX_BASE/c_astra.json" --carbon-json "$SANDBOX_BASE/c_carbon.json" >/dev/null
-"$PROMOTE_SH" "$WORK_REPO" "$RELEASE_BARE" "$C_SHA" "$B0_SHA" >/dev/null
-[ "$(git --git-dir="$RELEASE_BARE" rev-parse refs/heads/main)" = "$C_SHA" ] || fail "CAS 发布未推进至 C_SHA"
-pass "干净外部仓（零 .agents/）跑通全部 8 组门禁、recast 白名单还原及 Seatbelt 禁读凭证"
+# 1.4 直接用已记录的 scope.json 重铸并保留复盘。
+[ ! -e "$WT_CREATED/tasks.md" ] || fail "重铸夹具不应包含 tasks.md"
+printf 'Keep the recast note\n' > "$WT_CREATED/pkg/recast-notes.md"
+"$WORKTREE_SH" recast "$WORK_REPO" "$WT_CREATED" "$BASE_SHA" >/dev/null
+[ "$(git -C "$WT_CREATED" rev-parse HEAD)" = "$BASE_SHA" ] || fail "重铸未复位克隆 HEAD"
+[ "$("$STEP_GIT" rev-parse HEAD)" = "$BASE_SHA" ] || fail "重铸未复位步进 HEAD"
+grep -qxF 'VALUE = 0' "$WT_CREATED/pkg/mod_a.py" || fail "重铸未还原基线文件"
+grep -qxF 'Keep the recast note' "$WT_CREATED/pkg/recast-notes.md" || fail "重铸丢失复盘文件"
+cmp "$SCOPE_FILE" "$SANDBOX_BASE/recast-scope.json" || fail "重铸改变了保存的 scope.json"
+ARCHIVED_SHA=$(git -C "$WORK_REPO" for-each-ref --format='%(objectname)' refs/bbx/recast-archive/mod-a/)
+[ "$ARCHIVED_SHA" = "$ATTEMPT_SHA" ] || fail "重铸未归档失败步进"
+pass "网关 Mock、临时目录拦截、超时熔断与无 tasks.md 重铸通过"
 
 echo "=== [Cluster 2/6] PreToolUse 默认开放与四条底线 & 日志不可写故障安全实测 (P0-2) ==="
 UNWRITABLE_LOG="$SANDBOX_BASE/unwritable_logs"
 mkdir -p "$UNWRITABLE_LOG"
 chmod 000 "$UNWRITABLE_LOG"
 
-python3 -B - "$HOOK_PY" "$BRIDGE_SH" "$UNWRITABLE_LOG" "$SANDBOX_BASE" <<'PY'
+python3 -B - "$HOOK_PY" "$BRIDGE_SH" "$WORKTREE_SH" "$UNWRITABLE_LOG" "$SANDBOX_BASE" <<'PY'
 import json, os, shlex, subprocess, sys
 
-hook_py, bridge_sh, bad_log, sbox = sys.argv[1:5]
+hook_py, bridge_sh, worktree_sh, bad_log, sbox = sys.argv[1:6]
 # The store repairs its own permissions, so put it beneath the chmod 000 directory.
 env = {**os.environ, "CODEX_BLACKBOX_LOG_DIR": os.path.join(bad_log, "logs")}
 bound_wt = os.path.realpath(os.path.expanduser("~/.gemini-codex-runs/fake-proj/r1/wt-mod-a"))
@@ -653,19 +431,13 @@ for path in (
     expect_decision("deny", "read_file", Path=path)
     expect_decision("deny", "write_file", Path=path)
 
-candidate_sha = "a" * 40
-receipt_path = os.path.join(bound_wt, "gate-receipts", "candidates", f"{candidate_sha}.human.json")
-expect_decision("deny", "write_file", Path=receipt_path)
-expect_decision("deny", "run_command", CommandLine=f"touch {shlex.quote(receipt_path)}")
-
-# Remote push, host operations, and human approval or release commands stay blocked.
+# Locked workers cannot advance host branches or run release commands.
 for command in (
     "git push origin main",
     "sudo true",
     "osascript -e 'beep'",
     "rm -rf ~",
-    f"bbx_ctl.py approve-candidate --candidate-sha {candidate_sha}",
-    f"record-receipt.py human --candidate-sha {candidate_sha}",
+    shlex.join([worktree_sh, "child-merge", os.path.join(sbox, "repo"), "feat/mod-a", "a" * 40]),
     "publish-plugin-release.sh",
     "resolve_ticket.py resolve --ticket-id tkt-test",
 ):
@@ -882,7 +654,7 @@ def call_hook(event_name, **fields):
 before_lines = telemetry_lines()
 call_hook(
     "PostToolUse",
-    toolCall={"name": "run_command", "args": {"CommandLine": "verify-module.sh"}},
+    toolCall={"name": "run_command", "args": {"CommandLine": "worktree.sh land-agile"}},
     error="exit status 1",
 )
 call_hook("Stop", terminationReason="error")
@@ -994,11 +766,11 @@ assert.equal(typeof rScan.scan_result.new_events, 'number');
 NODE
 pass "BBX Control 原生 UI Extension 侧车开关、/bbx-panel 软开关、子代理写锁不可绕过性及零密钥/零路径泄露验证通过"
 
-echo "=== [Cluster 6B/9] V7.0 精简3命令核验、Seatbelt .git只读下步进多提交+续跑、防错父提交/防篡改导入与多模块线性C_SHA终验 ==="
-python3 -B - "$PLUGIN_ROOT" "$WORKTREE_SH" "$BRIDGE_SH" "$ASSEMBLE_SH" "$PROMOTE_SH" "$SANDBOX_BASE" <<'PY'
+echo "=== [Cluster 6B/9] 三级分支、只读 .git 下的多步提交、同会话续跑与纯快进落主 ==="
+python3 -B - "$PLUGIN_ROOT" "$WORKTREE_SH" "$BRIDGE_SH" "$SANDBOX_BASE" <<'PY'
 import json, os, pathlib, shutil, subprocess, sys, uuid
 
-plugin_root, wt_sh, bridge_sh, assemble_sh, promote_sh, sbox = sys.argv[1:7]
+plugin_root, wt_sh, bridge_sh, sbox = sys.argv[1:5]
 pr = pathlib.Path(plugin_root)
 
 # 1. Verify exact 2 active human slash skills (bbx-doctor archived), native bbx-squad-lead subagent discovery + /bbx-plan-max runtime path!
@@ -1120,7 +892,7 @@ assert rc_inside == 64, f"Expected exit 64 when out_file is inside target_dir, g
 subprocess.check_call([bridge_sh, "run-plan-audit", str(plan_target), str(plan_dummy), str(plan_out)], env=env_base, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 assert "AUDIT_OK" in plan_out.read_text(encoding="utf-8")
 
-# 2b. Full agile repo with user checked out on `feature-wip` (verifying land-agile updates refs/heads/main WITHOUT touching feature-wip!)
+# 2b. Keep the primary checkout on main while the worker lands into a linked child.
 ag_repo = pathlib.Path(sbox) / "v7_agile_app"
 ag_repo.mkdir()
 subprocess.check_call(["git", "init", "--quiet", "-b", "main", str(ag_repo)])
@@ -1130,10 +902,12 @@ subprocess.check_call(["git", "-C", str(ag_repo), "config", "user.email", "owner
 subprocess.check_call(["git", "-C", str(ag_repo), "add", "."])
 subprocess.check_call(["git", "-C", str(ag_repo), "commit", "--quiet", "-m", "init"])
 b0_ag = subprocess.check_output(["git", "-C", str(ag_repo), "rev-parse", "HEAD"], text=True).strip()
-subprocess.check_call(["git", "-C", str(ag_repo), "checkout", "--quiet", "-b", "feature-wip"])
-
-wt_ag = subprocess.check_output([wt_sh, "create", str(ag_repo), "r-v7", "core", b0_ag], text=True).strip()
+child = pathlib.Path(subprocess.check_output(
+    [wt_sh, "child-create", str(ag_repo), "feat/core"], text=True,
+).strip())
+wt_ag = ""
 try:
+    wt_ag = subprocess.check_output([wt_sh, "create", str(child), "r-v7", "core", b0_ag], text=True).strip()
     d1_id = str(uuid.uuid4())
     d1_path = pathlib.Path(wt_ag) / ".task-tmp" / "dispatch-1.json"
     d1_obj = {
@@ -1201,20 +975,43 @@ try:
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     land_res = subprocess.check_output(
-        [wt_sh, "land-agile", str(ag_repo), wt_ag, str(d2_path), str(pathlib.Path(wt_ag) / ".task-tmp" / "receipt.json"), "--cleanup"],
+        [wt_sh, "land-agile", str(child), wt_ag, str(d2_path), str(pathlib.Path(wt_ag) / ".task-tmp" / "receipt.json"), "--cleanup"],
         text=True,
     ).strip()
     assert land_res.startswith("LANDED_AGILE=")
     landed_sha = land_res.split("=", 1)[1]
-    # Checked-out `feature-wip` stayed at b0_ag, while `refs/heads/main` advanced by 3 linear commits!
-    assert subprocess.check_output(["git", "-C", str(ag_repo), "rev-parse", "HEAD"], text=True).strip() == b0_ag
-    main_revs = subprocess.check_output(["git", "-C", str(ag_repo), "rev-list", f"{b0_ag}..refs/heads/main"], text=True).splitlines()
-    assert len(main_revs) == 3, f"Expected 3 linear commits on main, got {len(main_revs)}"
+    def git_output(repo, *args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+    assert git_output(ag_repo, "branch", "--show-current") == "main"
+    assert git_output(ag_repo, "rev-parse", "HEAD") == b0_ag
+    assert git_output(child, "rev-parse", "HEAD") == landed_sha
+    assert not (ag_repo / "app" / "main.py").exists()
+    assert (child / "app" / "main.py").is_file() and (child / "tests" / "test_reg.py").is_file()
+    assert len(git_output(child, "rev-list", f"{b0_ag}..HEAD").splitlines()) == 3
+
+    late_child = pathlib.Path(subprocess.check_output(
+        [wt_sh, "child-create", str(child), "feat/late", b0_ag], text=True,
+    ).strip())
+    subprocess.check_call(["git", "-C", str(late_child), "commit", "--allow-empty", "--quiet", "-m", "Late candidate"])
+    late_sha = git_output(late_child, "rev-parse", "HEAD")
+    merged = subprocess.check_output([wt_sh, "child-merge", str(child), "feat/core", landed_sha, "--cleanup"], text=True)
+    assert merged.strip() == f"MERGED_MAIN={landed_sha}" and not child.exists()
+    assert git_output(ag_repo, "rev-parse", "HEAD") == landed_sha
+    assert (ag_repo / "app" / "main.py").is_file()
+    reject = subprocess.run(
+        [wt_sh, "child-merge", str(late_child), "feat/late", late_sha], capture_output=True, text=True,
+    )
+    assert reject.returncode == 77 and "Rebase and verify again" in reject.stderr, reject.stderr
+    assert git_output(ag_repo, "rev-parse", "HEAD") == landed_sha
 finally:
-    subprocess.run([wt_sh, "cleanup", str(ag_repo), wt_ag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    shutil.rmtree(pathlib.Path(wt_ag).parent.parent, ignore_errors=True)
+    if wt_ag:
+        subprocess.run([wt_sh, "cleanup", str(ag_repo), wt_ag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for branch in ("feat/core", "feat/late"):
+        subprocess.run([wt_sh, "child-cleanup", str(ag_repo), branch], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    shutil.rmtree(child.parent.parent, ignore_errors=True)
 PY
-pass "V7.0 精简 3 命令、Seatbelt .git 只读多步提交、同会话增量续跑、防错父分叉与非当前检出分支安全快进验证通过"
+pass "宿主留在 main，孙分支同步子工作区，同会话续跑，主分支纯快进与抢跑拒合通过"
 
 echo "=== [Cluster 7/8] 本机新/澳双口智能网关、防环境投毒、WSS 半残避让、漂移断连、双账户隔离 & 桌面切换器重签实测 ==="
 python3 -B - "$GATEWAY_PY" "$SWITCHER_PY" "$BRIDGE_SH" "$SANDBOX_BASE" "$GW_MOCK_STATE" "$GW_TLS_DIR/ca.pem" <<'PY'
