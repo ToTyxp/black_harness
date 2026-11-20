@@ -1,31 +1,15 @@
 #!/usr/bin/env python3
 """Supervise a single Codex CLI invocation and its upstream watchdog."""
 
-import glob, json, os, re, selectors, signal, subprocess, sys, time
+import glob, json, math, os, re, selectors, signal, subprocess, sys, time
 from pathlib import Path
 
 from bbx_pool_home import child_environment, write_json
 
-prompt_file = sys.argv[1]
-run_cwd = sys.argv[2]
-sid_out_file = sys.argv[3]
-gateway_py = sys.argv[4]
-cmd = sys.argv[5:]
-
-max_wall = float(os.environ.get("CODEX_MAX_WALL_SEC", "900"))
-idle_limit = float(os.environ.get("CODEX_IDLE_TIMEOUT_SEC", "300"))
-max_net_errs = int(os.environ.get("CODEX_MAX_NET_ERRS", "12"))
-supervisor_cfg_dir = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "")
-
-metrics_path = Path(os.environ["BBX_FALLBACK_METRICS"])
-child_env = child_environment(Path(os.environ["CODEX_HOME"]))
-output_bytes = 0
-output_tokens = 0
-
 NET_ERR_PAT = re.compile(
     r"(failed to refresh available models: request timed out|"
     r"failed to connect to Responses WebSocket|"
-    r"ERROR:\s*Reconnecting\.\.\.|"
+    r"\bReconnecting(?:\.\.\.|…)|"
     r"rmcp::transport::worker:.*Transport channel closed|"
     r"stream disconnected before completion)",
     re.I,
@@ -33,168 +17,264 @@ NET_ERR_PAT = re.compile(
 WS_ERR_PAT = re.compile(r"failed to connect to Responses WebSocket", re.I)
 SESS_PAT = re.compile(r"^session id:\s*([0-9a-fA-F-]{8,})\s*$")
 
-with open(prompt_file, "rb") as stdin_f:
-    proc = subprocess.Popen(
-        cmd,
-        cwd=run_cwd,
-        env=child_env,
-        stdin=stdin_f,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+NETWORK_ERROR_TYPES = {
+    "httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected",
+    "responseTooManyFailedAttempts",
+}
+TOOL_TYPES = {
+    "commandExecution", "command_execution", "mcpToolCall", "mcp_tool_call",
+    "dynamicToolCall", "dynamic_tool_call", "collabAgentToolCall", "collabToolCall",
+    "collab_agent_tool_call", "collab_tool_call", "webSearch", "web_search",
+}
 
-sel = selectors.DefaultSelector()
-assert proc.stdout is not None and proc.stderr is not None
-sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
-sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
 
-start_ts = time.monotonic()
-last_progress_ts = start_ts
-consec_net_errs = 0
-ws_degrade_reported = False
-session_id = os.environ.get("CODEX_INITIAL_SESSION_ID", "").strip()
-rollout_path = ""
-prev_rollout_size = -1
-bufs = {"stdout": b"", "stderr": b""}
-
-def kill_pg():
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    for _ in range(15):
-        if proc.poll() is not None:
-            return
-        time.sleep(0.1)
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-
-def _on_term_signal(signum, _frame):
-    kill_pg()
-    sys.exit(128 + signum)
-
-signal.signal(signal.SIGTERM, _on_term_signal)
-signal.signal(signal.SIGINT, _on_term_signal)
-
-def report_ws_degraded() -> None:
-    global ws_degrade_reported
-    if ws_degrade_reported or not os.path.isfile(gateway_py):
-        return
-    ws_degrade_reported = True
-    try:
-        fb_env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": os.path.expanduser("~")}
-        if supervisor_cfg_dir:
-            fb_env["CODEX_BLACKBOX_CONFIG_DIR"] = supervisor_cfg_dir
-        subprocess.Popen(
-            [sys.executable, "-B", gateway_py, "mark-ws-degraded"],
-            env=fb_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except Exception:
-        pass
-
-def check_rollout_heartbeat() -> None:
-    global rollout_path, prev_rollout_size, last_progress_ts, consec_net_errs
-    if not session_id:
-        return
-    if not rollout_path:
-        codex_home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
-        matches = glob.glob(os.path.join(codex_home, "sessions", "*", "*", "*", f"rollout-*{session_id}.jsonl"))
-        if matches:
-            rollout_path = matches[-1]
-    if rollout_path and os.path.isfile(rollout_path):
+def watchdog_limits(request=None, *, legacy_network=False):
+    request = request or {}
+    limits = {}
+    for key, name, default in (
+        ("max_wall_sec", "CODEX_MAX_WALL_SEC", 0.0),
+        ("idle_timeout_sec", "CODEX_IDLE_TIMEOUT_SEC", 300.0),
+        ("tool_max_sec", "CODEX_TOOL_MAX_SEC", 3600.0),
+        ("max_consec_net_errs", "CODEX_MAX_CONSEC_NET_ERRS", 5),
+    ):
+        raw = request.get(key, os.environ.get(name))
+        if key == "max_consec_net_errs" and legacy_network and raw in (None, ""):
+            raw = os.environ.get("CODEX_MAX_NET_ERRS")
         try:
-            cur_sz = os.path.getsize(rollout_path)
-            if prev_rollout_size >= 0 and cur_sz > prev_rollout_size:
-                last_progress_ts = time.monotonic()
-                consec_net_errs = 0
-            prev_rollout_size = cur_sz
+            value = type(default)(raw)
+        except (TypeError, ValueError, OverflowError):
+            value = default
+        limits[key] = value if math.isfinite(value) and value > 0 else default
+    return limits
+
+
+def watchdog_deadline(limits, started, last_progress, active_tools):
+    if active_tools:
+        deadline, reason = min(active_tools.values()) + limits["tool_max_sec"], "tool_deadlock_timeout"
+    else:
+        deadline, reason = last_progress + limits["idle_timeout_sec"], "idle_timeout"
+    wall = limits["max_wall_sec"]
+    if wall > 0 and started + wall <= deadline:
+        return started + wall, "wall_clock_exceeded"
+    return deadline, reason
+
+
+def track_tool(active_tools, item, completed, now):
+    kind, item_id = item.get("type"), item.get("id")
+    if kind in TOOL_TYPES and item_id is not None:
+        key = (kind, item_id)
+        if completed:
+            active_tools.pop(key, None)
+        else:
+            active_tools.setdefault(key, now)
+
+
+def is_network_error(message, info=None):
+    info_types = info if isinstance(info, dict) else (info,)
+    return bool(NETWORK_ERROR_TYPES.intersection(info_types) or NET_ERR_PAT.search(message))
+
+
+def main():
+    prompt_file = sys.argv[1]
+    run_cwd = sys.argv[2]
+    sid_out_file = sys.argv[3]
+    gateway_py = sys.argv[4]
+    cmd = sys.argv[5:]
+
+    limits = watchdog_limits(legacy_network=True)
+    supervisor_cfg_dir = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "")
+
+    metrics_path = Path(os.environ["BBX_FALLBACK_METRICS"])
+    child_env = child_environment(Path(os.environ["CODEX_HOME"]))
+    output_bytes = 0
+    output_tokens = 0
+
+    with open(prompt_file, "rb") as stdin_f:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=run_cwd,
+            env=child_env,
+            stdin=stdin_f,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+
+    sel = selectors.DefaultSelector()
+    assert proc.stdout is not None and proc.stderr is not None
+    sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+    sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+
+    start_ts = time.monotonic()
+    last_progress_ts = start_ts
+    consec_net_errs = 0
+    active_tools = {}
+    ws_degrade_reported = False
+    session_id = os.environ.get("CODEX_INITIAL_SESSION_ID", "").strip()
+    rollout_path = ""
+    prev_rollout_size = -1
+    bufs = {"stdout": b"", "stderr": b""}
+
+    def kill_pg():
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        for _ in range(15):
+            if proc.poll() is not None:
+                return
+            time.sleep(0.1)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    def _on_term_signal(signum, _frame):
+        kill_pg()
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _on_term_signal)
+    signal.signal(signal.SIGINT, _on_term_signal)
+
+    def report_ws_degraded() -> None:
+        nonlocal ws_degrade_reported
+        if ws_degrade_reported or not os.path.isfile(gateway_py):
+            return
+        ws_degrade_reported = True
+        try:
+            fb_env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": os.path.expanduser("~")}
+            if supervisor_cfg_dir:
+                fb_env["CODEX_BLACKBOX_CONFIG_DIR"] = supervisor_cfg_dir
+            subprocess.Popen(
+                [sys.executable, "-B", gateway_py, "mark-ws-degraded"],
+                env=fb_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+    def check_rollout_heartbeat() -> None:
+        nonlocal rollout_path, prev_rollout_size, last_progress_ts
+        if not session_id:
+            return
+        if not rollout_path:
+            codex_home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
+            matches = glob.glob(os.path.join(codex_home, "sessions", "*", "*", "*", f"rollout-*{session_id}.jsonl"))
+            if matches:
+                rollout_path = matches[-1]
+        if rollout_path and os.path.isfile(rollout_path):
+            try:
+                cur_sz = os.path.getsize(rollout_path)
+                if prev_rollout_size >= 0 and cur_sz > prev_rollout_size:
+                    last_progress_ts = time.monotonic()
+                prev_rollout_size = cur_sz
+            except OSError:
+                pass
+
+    def handle_line(stream_name, line, size):
+        nonlocal last_progress_ts, consec_net_errs, session_id, output_bytes, output_tokens
+        output_bytes += size
+        error = line if stream_name == "stderr" else ""
+        info = None
+        if stream_name == "stdout":
+            try:
+                event = json.loads(line)
+            except ValueError:
+                event = None
+            if isinstance(event, dict):
+                kind = event.get("type")
+                if kind == "thread.started":
+                    session_id = event.get("thread_id") or session_id
+                elif kind == "turn.completed":
+                    output_tokens = (event.get("usage") or {}).get("output_tokens", 0)
+                elif kind in ("item.started", "item.updated", "item.completed"):
+                    track_tool(active_tools, event.get("item") or {}, kind == "item.completed", time.monotonic())
+                elif kind in ("error", "turn.failed"):
+                    details = event.get("error") if kind == "turn.failed" else event
+                    if isinstance(details, dict):
+                        error = details.get("message") or ""
+                        info = details.get("codexErrorInfo")
+        elif match := SESS_PAT.match(line.strip()):
+            session_id = match.group(1)
+
+        if is_network_error(error, info):
+            consec_net_errs += 1
+            if WS_ERR_PAT.search(error):
+                report_ws_degraded()
+            return
+        if line.strip():
+            consec_net_errs = 0
+            last_progress_ts = time.monotonic()
+
+
+    def consume(key):
+        sname = key.data
+        chunk = os.read(key.fileobj.fileno(), 4096)
+        if not chunk:
+            if bufs[sname]:
+                handle_line(sname, bufs[sname].decode("utf-8", errors="replace"), len(bufs[sname]))
+            sel.unregister(key.fileobj)
+            return
+        bufs[sname] += chunk
+        while b"\n" in bufs[sname]:
+            raw_ln, bufs[sname] = bufs[sname].split(b"\n", 1)
+            handle_line(sname, raw_ln.decode("utf-8", errors="replace") + "\n", len(raw_ln) + 1)
+            if consec_net_errs >= limits["max_consec_net_errs"]:
+                break
+
+
+    anomaly_reason = ""
+    try:
+        # Poll the child even after EOF, since it may still be running without either pipe.
+        while sel.get_map() or proc.poll() is None:
+            if consec_net_errs >= limits["max_consec_net_errs"]:
+                anomaly_reason = "upstream_network_errors"
+                break
+            check_rollout_heartbeat()
+            deadline, reason = watchdog_deadline(limits, start_ts, last_progress_ts, active_tools)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                anomaly_reason = reason
+                break
+            if not sel.get_map():
+                try:
+                    proc.wait(timeout=min(remaining, 1.0))
+                except subprocess.TimeoutExpired:
+                    continue
+                break
+            for key, _ in sel.select(timeout=min(remaining, 1.0)):
+                consume(key)
+                if consec_net_errs >= limits["max_consec_net_errs"]:
+                    anomaly_reason = "upstream_network_errors"
+                    break
+            if anomaly_reason:
+                break
+    finally:
+        sel.close()
+
+    if sid_out_file and session_id:
+        try:
+            with open(sid_out_file, "w", encoding="utf-8") as sf:
+                sf.write(session_id + "\n")
         except OSError:
             pass
 
-def handle_line(stream_name: str, line: str, size: int) -> None:
-    global last_progress_ts, consec_net_errs, session_id, output_bytes, output_tokens
-    output_bytes += size
-    if stream_name == "stdout":
-        try:
-            event = json.loads(line)
-        except ValueError:
-            event = {}
-        if isinstance(event, dict) and event.get("type") == "thread.started":
-            session_id = event.get("thread_id") or session_id
-        elif isinstance(event, dict) and event.get("type") == "turn.completed":
-            output_tokens = (event.get("usage") or {}).get("output_tokens", 0)
-    elif match := SESS_PAT.match(line.strip()):
-        session_id = match.group(1)
-
-    if NET_ERR_PAT.search(line):
-        consec_net_errs += 1
-        if WS_ERR_PAT.search(line):
-            report_ws_degraded()
-        return
-    if line.strip():
-        consec_net_errs = 0
-        last_progress_ts = time.monotonic()
+    if anomaly_reason:
+        kill_pg()
+    rc = proc.wait()
+    check_rollout_heartbeat()
+    elapsed = time.monotonic() - start_ts
+    write_json(metrics_path, {
+        "output_tokens": output_tokens,
+        "tok_per_sec": round(output_tokens / max(elapsed, 0.001), 2),
+        "suppressed_output_bytes": output_bytes,
+        "rollout": rollout_path,
+        "anomaly_reason": anomaly_reason or ("turn_failed" if rc else ""),
+    })
+    return 75 if anomaly_reason else rc
 
 
-abort_reason = ""
-try:
-    while sel.get_map():
-        check_rollout_heartbeat()
-        now = time.monotonic()
-        if now - start_ts > max_wall:
-            abort_reason = f"wall_clock_exceeded ({int(max_wall)}s)"
-            break
-        if now - last_progress_ts > idle_limit:
-            abort_reason = f"idle_timeout_exceeded ({int(idle_limit)}s)"
-            break
-        if consec_net_errs >= max_net_errs:
-            abort_reason = f"consecutive_upstream_network_errors ({consec_net_errs})"
-            break
-
-        events = sel.select(timeout=1.0)
-        for key, _ in events:
-            chunk = os.read(key.fileobj.fileno(), 4096)
-            sname = key.data
-            if not chunk:
-                if bufs[sname]:
-                    handle_line(sname, bufs[sname].decode("utf-8", errors="replace"), len(bufs[sname]))
-                    bufs[sname] = b""
-                sel.unregister(key.fileobj)
-                continue
-            bufs[sname] += chunk
-            while b"\n" in bufs[sname]:
-                raw_ln, bufs[sname] = bufs[sname].split(b"\n", 1)
-                handle_line(sname, raw_ln.decode("utf-8", errors="replace") + "\n", len(raw_ln) + 1)
-    if not abort_reason and consec_net_errs >= max_net_errs:
-        abort_reason = f"consecutive_upstream_network_errors ({consec_net_errs})"
-finally:
-    sel.close()
-
-if sid_out_file and session_id:
-    try:
-        with open(sid_out_file, "w", encoding="utf-8") as sf:
-            sf.write(session_id + "\n")
-    except OSError:
-        pass
-
-check_rollout_heartbeat()
-elapsed = time.monotonic() - start_ts
-write_json(metrics_path, {
-    "output_tokens": output_tokens,
-    "tok_per_sec": round(output_tokens / max(elapsed, 0.001), 2),
-    "suppressed_output_bytes": output_bytes,
-    "rollout": rollout_path,
-})
-
-if abort_reason:
-    kill_pg()
-    proc.wait()
-    sys.exit(75)
-
-sys.exit(proc.wait())
+if __name__ == "__main__":
+    sys.exit(main())

@@ -18,6 +18,7 @@ import tempfile
 import time
 
 from bbx_pool_home import get_config_dir, lock_file, read_json, write_json
+from bbx_exec_supervisor import watchdog_limits
 from bbx_pool_rpc import AppServer, MESSAGE_LIMIT, RpcError
 from bbx_pool_turn import Turn
 
@@ -25,6 +26,8 @@ STATE = "pool_state.json"
 SOCKET_NAME = "pool.sock"
 SOCKET_LIMIT = 90
 STARTUP_SEC = 22
+HANDSHAKE_SEC = 2
+RUN_TIMEOUT_GRACE_SEC = 45
 
 
 def socket_location(config):
@@ -51,7 +54,7 @@ class PoolUnavailable(ConnectionError):
 
 def socket_exchange(config, request, timeout):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(timeout)
+        client.settimeout(HANDSHAKE_SEC)
         try:
             state = read_json(config / STATE, {})
             path = Path(state["socket_path"])
@@ -63,13 +66,15 @@ def socket_exchange(config, request, timeout):
         except (OSError, KeyError, TypeError) as exc:
             raise PoolUnavailable("Codex pool is offline") from exc
         client.sendall((json.dumps({**request, "token": state["token"]}, ensure_ascii=False) + "\n").encode())
+        if timeout != HANDSHAKE_SEC:
+            client.settimeout(timeout)
         with client.makefile("rb") as stream:
             return json.loads(stream.readline(MESSAGE_LIMIT))
 
 
 def control(config, action):
     try:
-        return socket_exchange(config, {"action": action}, 2)
+        return socket_exchange(config, {"action": action}, HANDSHAKE_SEC)
     except (OSError, KeyError, ValueError):
         return {"running": False}
 
@@ -144,7 +149,7 @@ class Broker:
             elif action == "run" and not self.stopping:
                 response = await self.run_turn(request, reader)
             else:
-                response = {"status": 69, "fallback": True}
+                response = {"status": 69, "fallback": True, "anomaly_reason": "app_server_unavailable"}
             writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode())
             await writer.drain()
         except (OSError, ValueError, TimeoutError, KeyError):
@@ -168,9 +173,9 @@ class Broker:
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
-            return {"status": 75}
+            return {"status": 75, "anomaly_reason": "client_disconnect"}
         except (OSError, TypeError, ValueError, KeyError):
-            return {"status": 64}
+            return {"status": 64, "anomaly_reason": "turn_failed"}
         finally:
             if disconnect:
                 disconnect.cancel()
@@ -241,17 +246,21 @@ def main():
         return asyncio.run(Broker(config, executable, home).run())
     if args.action == "run":
         request = json.load(sys.stdin)
+        limits = watchdog_limits(request)
         hit = start_pool(config, executable, home)
         if hit is None:
-            print(json.dumps({"status": 69, "fallback": True}))
+            print(json.dumps({"status": 69, "fallback": True, "anomaly_reason": "app_server_unavailable"}))
             return 0
         try:
-            timeout = float(os.environ.get("CODEX_MAX_WALL_SEC", "900")) + 45
-            result = socket_exchange(config, {**request, "action": "run"}, timeout)
+            wall = limits["max_wall_sec"]
+            timeout = wall + RUN_TIMEOUT_GRACE_SEC if wall else None
+            result = socket_exchange(config, {**request, **limits, "action": "run"}, timeout)
         except PoolUnavailable:
-            result = {"status": 69, "fallback": True}
+            result = {"status": 69, "fallback": True, "anomaly_reason": "app_server_unavailable"}
+        except TimeoutError:
+            result = {"status": 75, "fallback": False, "anomaly_reason": "pool_response_timeout"}
         except (OSError, ValueError, KeyError):
-            result = {"status": 75, "fallback": False}
+            result = {"status": 75, "fallback": False, "anomaly_reason": "app_server_disconnect"}
         result.setdefault("metrics", {})["pool_hit"] = hit
         print(json.dumps(result, ensure_ascii=False))
         return 0

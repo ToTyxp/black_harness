@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import time
 
+from bbx_exec_supervisor import is_network_error, track_tool, watchdog_deadline, watchdog_limits
 from bbx_pool_home import PROFILE_READER, PROFILE_WORKER, worker_tmpdir
 from bbx_pool_policy import APPROVAL_METHODS, ApprovalPolicy, SessionState, operation
 from bbx_pool_rpc import RpcError
@@ -68,6 +69,7 @@ class Turn:
         self.terminal = False
         self.state = None
         self.rc = 0
+        self.anomaly_reason = ""
         self.rollout = ""
         self.final = ""
         self.output_bytes = defaultdict(int)
@@ -77,7 +79,9 @@ class Turn:
         self.counted = 0
         self.children = set()
         self.usage_events = set()
-        self.active_commands = set()
+        self.active_commands = {}
+        self.consec_net_errs = 0
+        self.limits = watchdog_limits(request)
         self.command_exec_started = None
         self.tool_exec_sec = 0.0
         self.metrics = dict.fromkeys((
@@ -86,6 +90,7 @@ class Turn:
         ), 0)
         self.metrics.update(requested_tier=self.tier, resolved_tier="unknown", effort=self.effort)
         self.started = time.monotonic()
+        self.last_progress = self.started
 
     def result(self, fallback=False):
         now = time.monotonic()
@@ -96,7 +101,11 @@ class Turn:
         gen_sec = max(elapsed - tool_exec_sec, 0.001)
         self.metrics["tok_per_sec"] = round(self.metrics["output_tokens"] / gen_sec, 2)
         self.metrics["suppressed_output_bytes"] = sum(self.output_bytes.values())
-        return {"status": self.rc, "session_id": self.sid, "final": self.final, "rollout": self.rollout,
+        anomaly = self.anomaly_reason or {74: "session_busy", 79: "compaction_escalation"}.get(
+            self.rc, "turn_failed" if self.rc else "",
+        )
+        return {"status": self.rc, "anomaly_reason": anomaly,
+                "session_id": self.sid, "final": self.final, "rollout": self.rollout,
                 "metrics": self.metrics, "fallback": fallback, "duration_ms": round(elapsed * 1000)}
 
     async def run(self):
@@ -104,53 +113,67 @@ class Turn:
         attached = False
         if resume:
             self.state = SessionState(self.config, self.sid, self.cwd)
+        wall = self.limits["max_wall_sec"]
+        wall_budget = asyncio.timeout(wall - (time.monotonic() - self.started) if wall else None)
         try:
-            params = {
-                "model": self.model, "cwd": self.cwd, "serviceTier": self.tier,
-                "approvalPolicy": "never" if self.readonly else "on-request",
-                # Codex 0.170.0 accepts one selector. Named profiles retain filesystem deny rules.
-                "permissions": self.profile, "developerInstructions": instructions(self.readonly),
-                "config": {"model_reasoning_effort": self.effort},
-            }
-            if self.readonly:
-                params["config"].update(project_doc_max_bytes=0, features={"multi_agent": False})
-            else:
-                params["config"]["shell_environment_policy"] = {"set": {"TMPDIR": str(worker_tmpdir(self.cwd))}}
-            if resume:
-                params.update(threadId=self.sid, excludeTurns=True)
+            async with wall_budget:
+                params = {
+                    "model": self.model, "cwd": self.cwd, "serviceTier": self.tier,
+                    "approvalPolicy": "never" if self.readonly else "on-request",
+                    # Codex 0.170.0 accepts one selector. Named profiles retain filesystem deny rules.
+                    "permissions": self.profile, "developerInstructions": instructions(self.readonly),
+                    "config": {"model_reasoning_effort": self.effort},
+                }
+                if self.readonly:
+                    params["config"].update(project_doc_max_bytes=0, features={"multi_agent": False})
+                else:
+                    params["config"]["shell_environment_policy"] = {"set": {"TMPDIR": str(worker_tmpdir(self.cwd))}}
+                if resume:
+                    params.update(threadId=self.sid, excludeTurns=True)
+                    if self.sid in self.rpc.routes:
+                        self.rc = 74
+                        return self.result()
+                before = time.monotonic()
+                response = await self.rpc.call("thread/resume" if resume else "thread/start", params)
+                self.metrics["spawn_ms"] = round((time.monotonic() - before) * 1000, 3)
+                self.metrics["resolved_tier"] = resolved_tier(response.get("serviceTier"))
+                thread = response["thread"]
+                if Path(thread.get("cwd", self.cwd)).resolve() != Path(self.cwd) or (resume and self.sid != thread["id"]):
+                    raise ValueError("Codex thread does not match the requested workspace or session")
+                self.sid = thread["id"]
+                self.rollout = thread.get("path") or ""
                 if self.sid in self.rpc.routes:
                     self.rc = 74
                     return self.result()
-            before = time.monotonic()
-            response = await self.rpc.call("thread/resume" if resume else "thread/start", params)
-            self.metrics["spawn_ms"] = round((time.monotonic() - before) * 1000, 3)
-            self.metrics["resolved_tier"] = resolved_tier(response.get("serviceTier"))
-            thread = response["thread"]
-            if Path(thread.get("cwd", self.cwd)).resolve() != Path(self.cwd) or (resume and self.sid != thread["id"]):
-                raise ValueError("Codex thread does not match the requested workspace or session")
-            self.sid = thread["id"]
-            self.rollout = thread.get("path") or ""
-            if self.sid in self.rpc.routes:
-                self.rc = 74
+                self.rpc.routes[self.sid] = self.queue
+                attached = True
+                self.state = self.state or SessionState(self.config, self.sid, self.cwd)
+                self.state.begin(self.role, resume)
+                self.metrics["compaction_count"] = self.state.data.get("compaction_count", 0)
+                params = {
+                    "threadId": self.sid, "input": [{"type": "text", "text": self.prompt}],
+                    "effort": self.effort, "serviceTier": self.tier,
+                }
+                if self.schema is not None:
+                    params["outputSchema"] = self.schema
+                self.turn_sent = True
+                response = await self.rpc.call("turn/start", params)
+                self.turn_id = response["turn"]["id"]
+                self.last_progress = time.monotonic()
+                await self.events()
                 return self.result()
-            self.rpc.routes[self.sid] = self.queue
-            attached = True
-            self.state = self.state or SessionState(self.config, self.sid, self.cwd)
-            self.state.begin(self.role, resume)
-            self.metrics["compaction_count"] = self.state.data.get("compaction_count", 0)
-            params = {
-                "threadId": self.sid, "input": [{"type": "text", "text": self.prompt}],
-                "effort": self.effort, "serviceTier": self.tier,
-            }
-            if self.schema is not None:
-                params["outputSchema"] = self.schema
-            self.turn_sent = True
-            response = await self.rpc.call("turn/start", params)
-            self.turn_id = response["turn"]["id"]
-            await self.events()
-            return self.result()
-        except (OSError, RpcError, TimeoutError, KeyError):
+        except TimeoutError:
+            if wall_budget.expired():
+                self.rc, self.anomaly_reason = 75, "wall_clock_exceeded"
+                return self.result()
+            self.rc, self.anomaly_reason = (75 if self.turn_sent else 69), "app_server_timeout"
+            return self.result(fallback=not self.turn_sent)
+        except (OSError, RpcError, KeyError) as exc:
             self.rc = 75 if self.turn_sent else 69
+            disconnected = isinstance(exc, OSError) or any(
+                text in str(exc).lower() for text in ("disconnect", "closed", "broken pipe")
+            )
+            self.anomaly_reason = "app_server_disconnect" if disconnected else "turn_failed"
             return self.result(fallback=not self.turn_sent)
         finally:
             if self.turn_sent and not self.terminal:
@@ -161,15 +184,20 @@ class Turn:
                     await self.rpc.call("thread/unsubscribe", {"threadId": self.sid}, timeout=2)
 
     async def events(self):
-        wall = float(os.environ.get("CODEX_MAX_WALL_SEC", "900"))
-        idle = float(os.environ.get("CODEX_IDLE_TIMEOUT_SEC", "300"))
         while not self.terminal and not self.rc:
-            remaining = wall - (time.monotonic() - self.started)
-            if remaining <= 0:
-                raise TimeoutError
-            message = await asyncio.wait_for(self.queue.get(), min(remaining, idle))
+            deadline, reason = watchdog_deadline(self.limits, self.started, self.last_progress, self.active_commands)
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                message = await asyncio.wait_for(self.queue.get(), remaining)
+            except TimeoutError:
+                self.rc, self.anomaly_reason = 75, reason
+                return
             if message is None:
-                raise RpcError("Codex app-server disconnected during a turn")
+                self.terminal = True
+                self.rc, self.anomaly_reason = 75, "app_server_disconnect"
+                return
             self.handle(message)
 
     async def interrupt(self):
@@ -197,6 +225,15 @@ class Turn:
             if "id" in message:
                 self.rpc.respond(message)
             return
+        if method == "error" and "id" not in message:
+            error = params.get("error") or {}
+            if is_network_error(error.get("message") or "", error.get("codexErrorInfo")):
+                self.consec_net_errs += 1
+                if self.consec_net_errs >= self.limits["max_consec_net_errs"]:
+                    self.rc, self.anomaly_reason = 75, "upstream_network_errors"
+                return
+        self.last_progress = time.monotonic()
+        self.consec_net_errs = 0
         if "id" in message:
             self.approval(message, params)
         elif method in OUTPUT_EVENTS:
@@ -229,6 +266,8 @@ class Turn:
 
     def item(self, item, completed):
         kind, item_id = item.get("type"), item.get("id")
+        now = time.monotonic()
+        track_tool(self.active_commands, item, completed, now)
         if kind in ("contextCompaction", "ContextCompaction"):
             self.compaction_items.add(item_id)
             self.check_compactions()
@@ -237,16 +276,14 @@ class Turn:
                 self.final = item.get("text") or self.message_deltas.get(item_id, "")
         elif kind == "commandExecution":
             if completed:
-                self.active_commands.discard(item_id)
-                if not self.active_commands and self.command_exec_started is not None:
-                    self.tool_exec_sec += time.monotonic() - self.command_exec_started
+                if (self.command_exec_started is not None
+                        and not any(tool == kind for tool, _ in self.active_commands)):
+                    self.tool_exec_sec += now - self.command_exec_started
                     self.command_exec_started = None
                 size = len((item.get("aggregatedOutput") or "").encode())
                 self.output_bytes[item_id] = max(self.output_bytes[item_id], size)
-            elif item_id is not None:
-                if self.command_exec_started is None:
-                    self.command_exec_started = time.monotonic()
-                self.active_commands.add(item_id)
+            elif item_id is not None and self.command_exec_started is None:
+                self.command_exec_started = now
         elif kind == "collabAgentToolCall" and item.get("tool") == "spawnAgent":
             self.children.update(item.get("receiverThreadIds") or [])
             self.metrics["subagent_spawns"] = len(self.children)

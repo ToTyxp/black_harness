@@ -12,8 +12,11 @@ import tempfile
 import time
 
 from bbx_codex_pool import control
+from bbx_exec_supervisor import watchdog_limits
 from bbx_hook_events import classify_bridge_outcome
-from bbx_pool_home import PROFILE_READER, PROFILE_WORKER, codex_flags, get_config_dir, read_json, worker_tmpdir, write_private
+from bbx_pool_home import (
+    PROFILE_READER, PROFILE_WORKER, codex_flags, get_config_dir, read_json, worker_tmpdir, write_json, write_private,
+)
 from bbx_pool_policy import SessionState
 from bbx_pool_turn import ACTIONS, instructions, role_settings
 from bbx_schema import (
@@ -145,7 +148,7 @@ def fallback(args, home):
     if args.session:
         state = SessionState(Path(get_config_dir()), args.session, args.cwd)
         if state.data.get("compaction_escalated"):
-            return 79, "", metrics
+            return 79, "", {**metrics, "anomaly_reason": "compaction_escalation"}
     measured = args.output.with_name("fallback_metrics.json")
     env = dict(os.environ, CODEX_INITIAL_SESSION_ID=args.session, BBX_FALLBACK_METRICS=str(measured))
     command = exec_arguments(args.codex, home, args.cwd, args.role, args.effort, args.session, args.output, args.schema)
@@ -171,17 +174,23 @@ def record(action, rc, elapsed, workspace="", rollout="", metrics=None, err_str=
         pass
 
 
+def write_run_anomaly(path, rc, reason):
+    if path is not None:
+        write_json(path, {"exit_code": rc, "anomaly_reason": reason})
+
+
 def run(args):
     home = Path(os.environ["CODEX_HOME"])
     start = time.monotonic()
     schema = read_json(args.schema) if args.schema else None
     if args.schema and not isinstance(schema, dict):
         print("RECEIPT_SCHEMA_INVALID", file=sys.stderr)
+        write_run_anomaly(args.anomaly_out, 70, "receipt_schema_invalid")
         return 70
     request = {
         "role": args.role, "cwd": args.cwd, "repo": args.repo, "session_id": args.session,
         "effort": args.effort, "prompt": args.prompt.read_text(encoding="utf-8"),
-        "output_schema": schema,
+        "output_schema": schema, **watchdog_limits(),
     }
     child = subprocess.run(
         [sys.executable, "-B", str(RUNTIME / "bbx_codex_pool.py"), "run",
@@ -189,13 +198,17 @@ def run(args):
         input=json.dumps(request, ensure_ascii=False), text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
     try:
-        result = json.loads(child.stdout) if child.returncode == 0 else {"status": 75}
+        result = json.loads(child.stdout) if child.returncode == 0 else None
     except ValueError:
-        result = {"status": 75}
+        result = None
+    if not isinstance(result, dict) or type(result.get("status")) is not int:
+        result = {"status": 75, "anomaly_reason": "app_server_disconnect"}
     if result.get("fallback"):
         rc, rollout, metrics = fallback(args, home)
+        reason = metrics.pop("anomaly_reason", "")
     else:
         rc, rollout, metrics = result["status"], result.get("rollout", ""), result.get("metrics", {})
+        reason = result.get("anomaly_reason")
         if session := result.get("session_id"):
             write_private(args.sid_out, (session + "\n").encode())
         if rc == 0 and result.get("final"):
@@ -204,6 +217,7 @@ def run(args):
         sid = args.sid_out.read_text().strip()
         if len(sid) == 36 and all(ch in "0123456789abcdefABCDEF-" for ch in sid):
             rollout = str(next(home.glob(f"sessions/*/*/*/rollout-*{sid}.jsonl"), ""))
+    write_run_anomaly(args.anomaly_out, rc, (reason or "turn_failed") if rc else "")
     record(ACTIONS[args.role], rc, time.monotonic() - start, args.cwd, rollout, metrics)
     if rc:
         _, anomaly = classify_bridge_outcome(rc)
@@ -342,6 +356,7 @@ def main():
     parser.add_argument("--prompt", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--sid-out", required=True, type=Path)
+    parser.add_argument("--anomaly-out", type=Path)
     parser.add_argument("--schema", type=Path)
     args = parser.parse_args()
     return run(args)

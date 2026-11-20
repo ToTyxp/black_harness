@@ -1,5 +1,7 @@
 """Offline V7.1 contract tests using a multiplexed app-server subprocess."""
 
+import asyncio
+import io
 import json
 import os
 from pathlib import Path
@@ -11,7 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 if __package__:
     from .test_v71_prompt_and_schemas import BASE_SHA, legacy_dispatch, legacy_receipt, prepare_publisher_checkout
@@ -23,6 +25,7 @@ PLUGIN = ROOT / "plugin"
 RUNTIME = PLUGIN / "runtime"
 sys.path.insert(0, str(RUNTIME))
 
+import bbx_codex_pool
 from bbx_hook_events import classify_bridge_outcome, classify_post_tool
 from bbx_pool_bridge import record
 from bbx_pool_home import prepare_home, worker_tmpdir
@@ -49,6 +52,10 @@ spec.loader.exec_module(pool)
 pool.__file__ = __file__
 install(pool)
 transport_root = Path(os.environ["TMPDIR_HOST"])
+file_exchange = pool.socket_exchange
+
+def fixture_socket_exchange(config, request, timeout):
+    return file_exchange(config, request, float("inf") if timeout is None else timeout)
 
 def fixture_socket_location(config):
     # The file transport can keep its endpoint under the test's temporary root.
@@ -63,6 +70,7 @@ def fixture_remove_socket(path, config):
 
 pool.socket_location = fixture_socket_location
 pool.remove_socket = fixture_remove_socket
+pool.socket_exchange = fixture_socket_exchange
 control = pool.control
 
 if __name__ == "__main__":
@@ -72,7 +80,7 @@ APPROVAL = "item/commandExecution/requestApproval"
 PERMISSIONS = "item/permissions/requestApproval"
 STREAM = "intermediate command output\n" * 500
 FAKE_CODEX = r'''#!/usr/bin/env python3
-import json, os, sys, uuid
+import json, os, sys, time, uuid
 from pathlib import Path
 
 root = Path(os.environ["FAKE_ROOT"])
@@ -172,6 +180,18 @@ for line in sys.stdin:
                 note("item/completed", ctx, item=item)
             if count == 1:
                 finish(ctx)
+        elif text.startswith("watchdog "):
+            action = text.split()[1]
+            if action in ("command", "deadlock"):
+                item = {"type": "commandExecution", "id": "silent"}
+                note("item/started", ctx, item=item)
+                if action == "command":
+                    time.sleep(0.35)
+                    note("item/completed", ctx, item=item)
+                    finish(ctx)
+            elif action == "network":
+                for _ in range(3):
+                    note("error", ctx, error={"message": "Reconnecting... 1/5"}, willRetry=True)
         elif "bbx.dispatch.v1" in text:
             assert params["outputSchema"]["type"] == "object"
             ctx["final"] = (root / "receipt-fixture.json").read_text()
@@ -233,6 +253,178 @@ class TestTurnMetrics(unittest.TestCase):
 
         self.assertEqual(result["duration_ms"], 2_000)
         self.assertEqual(result["metrics"]["tok_per_sec"], 2_000.0)
+
+
+class TestPoolClientWatchdog(unittest.TestCase):
+    def test_each_run_sends_current_thresholds_and_sets_response_timeout(self):
+        defaults = {"max_wall_sec": 0, "idle_timeout_sec": 300, "tool_max_sec": 3600, "max_consec_net_errs": 5}
+        for value, wanted, timeout in (
+            (None, defaults, None),
+            ("", defaults, None),
+            ("-1", defaults, None),
+            ("0", defaults, None),
+            ("7.5", {"max_wall_sec": 7.5, "idle_timeout_sec": 4, "tool_max_sec": 10, "max_consec_net_errs": 2}, 52.5),
+        ):
+            env = {} if value is None else {"CODEX_MAX_WALL_SEC": value}
+            if timeout is not None:
+                env.update(CODEX_IDLE_TIMEOUT_SEC="4", CODEX_TOOL_MAX_SEC="10", CODEX_MAX_CONSEC_NET_ERRS="2")
+            with (
+                self.subTest(value=value),
+                patch.dict(os.environ, env, clear=True),
+                patch.object(sys, "argv", ["bbx_codex_pool.py", "run", "--home", str(ROOT)]),
+                patch.object(sys, "stdin", io.StringIO('{"prompt":"check"}')),
+                patch.object(sys, "stdout", io.StringIO()),
+                patch.object(bbx_codex_pool, "get_config_dir", return_value=str(ROOT)),
+                patch.object(bbx_codex_pool, "read_json", return_value={}),
+                patch.object(bbx_codex_pool, "start_pool", return_value=True),
+                patch.object(bbx_codex_pool, "socket_exchange", return_value={"status": 0}) as exchange,
+            ):
+                self.assertEqual(bbx_codex_pool.main(), 0)
+                exchange.assert_called_once_with(ROOT, {"action": "run", "prompt": "check", **wanted}, timeout)
+                turn = Turn(None, ROOT, {"cwd": ROOT, "role": "sol", "prompt": "check"})
+                self.assertEqual(turn.limits, wanted)
+
+    def test_socket_keeps_a_short_handshake_for_unlimited_runs_and_control(self):
+        for action, timeout, calls in (
+            ("run", None, [call(2), call(None)]),
+            ("run", 50, [call(2), call(50)]),
+            ("status", 2, [call(2)]),
+            ("stop", 2, [call(2)]),
+        ):
+            with (
+                self.subTest(action=action, timeout=timeout),
+                patch.object(bbx_codex_pool, "read_json", return_value={"token": "token", "socket_path": "/pool"}),
+                patch.object(Path, "lstat", return_value=type("Metadata", (), {
+                    "st_uid": os.getuid(), "st_mode": stat.S_IFSOCK | 0o600,
+                })()),
+                patch.object(socket, "socket") as create_socket,
+            ):
+                client = create_socket.return_value.__enter__.return_value
+                client.makefile.return_value.__enter__.return_value.readline.return_value = b'{"status":0}\n'
+                self.assertEqual(bbx_codex_pool.socket_exchange(ROOT, {"action": action}, timeout), {"status": 0})
+                self.assertEqual(client.settimeout.call_args_list, calls)
+                self.assertEqual(client.mock_calls[1], call.connect("/pool"))
+                self.assertEqual(client.mock_calls[2][0], "sendall")
+
+
+class TestTurnWatchdog(unittest.IsolatedAsyncioTestCase):
+    def turn(self, **limits):
+        turn = Turn(None, ROOT, {
+            "cwd": ROOT, "role": "sol", "prompt": "check", "max_wall_sec": 0,
+            "idle_timeout_sec": 0.06, "tool_max_sec": 1, "max_consec_net_errs": 2, **limits,
+        })
+        turn.turn_id = "turn"
+        return turn
+
+    def notify(self, active_turn, method, **params):
+        active_turn.queue.put_nowait({"method": method, "params": {"turnId": active_turn.turn_id, **params}})
+
+    async def test_silent_tool_can_outlast_idle_and_complete(self):
+        turn = self.turn()
+        item = {"type": "commandExecution", "id": "test"}
+        self.notify(turn, "item/started", item=item)
+        running = asyncio.create_task(turn.events())
+        await asyncio.sleep(0.15)
+        self.assertFalse(running.done())
+        self.notify(turn, "item/completed", item=item)
+        self.notify(turn, "turn/completed", turn={"id": turn.turn_id, "status": "completed"})
+        await running
+        self.assertEqual((turn.rc, turn.result()["anomaly_reason"]), (0, ""))
+
+    async def test_distinct_watchdog_deadlines(self):
+        for active, limits, reason in (
+            (False, {}, "idle_timeout"),
+            (True, {"tool_max_sec": 0.12}, "tool_deadlock_timeout"),
+            (True, {"max_wall_sec": 0.10}, "wall_clock_exceeded"),
+        ):
+            with self.subTest(reason=reason):
+                turn = self.turn(**limits)
+                if active:
+                    self.notify(turn, "item/started", item={"type": "commandExecution", "id": "test"})
+                await turn.events()
+                self.assertEqual((turn.rc, turn.result()["anomaly_reason"]), (75, reason))
+
+    async def test_network_retries_need_to_be_consecutive(self):
+        turn = self.turn()
+        error = {"message": "retrying", "codexErrorInfo": {"responseStreamDisconnected": {}}}
+        self.notify(turn, "error", error=error, willRetry=True)
+        self.notify(turn, "item/agentMessage/delta", itemId="message", delta="progress")
+        self.notify(turn, "error", error=error, willRetry=True)
+        self.notify(turn, "error", error=error, willRetry=True)
+        await turn.events()
+        self.assertEqual((turn.rc, turn.result()["anomaly_reason"]), (75, "upstream_network_errors"))
+        self.assertEqual(turn.consec_net_errs, 2)
+
+    async def test_disconnect_and_failed_turn_are_distinct(self):
+        turn = self.turn()
+        turn.queue.put_nowait(None)
+        await turn.events()
+        self.assertEqual((turn.rc, turn.result()["anomaly_reason"]), (75, "app_server_disconnect"))
+        turn = self.turn()
+        self.notify(turn, "turn/completed", turn={"id": turn.turn_id, "status": "failed"})
+        await turn.events()
+        self.assertEqual((turn.rc, turn.result()["anomaly_reason"]), (1, "turn_failed"))
+
+
+class TestExecSupervisorWatchdog(unittest.TestCase):
+    def supervise(self, program, **limits):
+        with tempfile.TemporaryDirectory(prefix="bbx-supervisor-test-") as directory:
+            root = Path(directory)
+            prompt, metrics = root / "prompt", root / "metrics.json"
+            prompt.write_text("check")
+            (root / ".env").touch()
+            env = {name: value for name, value in os.environ.items() if not name.startswith("CODEX_")}
+            env.update(CODEX_HOME=directory, BBX_FALLBACK_METRICS=str(metrics), **limits)
+            proc = subprocess.run(
+                [sys.executable, "-B", str(RUNTIME / "bbx_exec_supervisor.py"), str(prompt), directory,
+                 str(root / "sid"), str(root / "gateway"), sys.executable, "-c", program],
+                env=env, capture_output=True, text=True, timeout=5,
+            )
+            self.assertTrue(metrics.is_file(), proc.stderr)
+            return proc.returncode, json.loads(metrics.read_text())["anomaly_reason"]
+
+    def test_silent_tools_outlast_idle_and_release_it_when_completed(self):
+        for kind in ("command_execution", "commandExecution", "mcp_tool_call", "collab_tool_call"):
+            item = {"id": "test", "type": kind}
+            start = json.dumps({"type": "item.started", "item": item})
+            end = json.dumps({"type": "item.completed", "item": item})
+            program = f"import time; print({start!r}, flush=True); time.sleep(0.25); print({end!r}, flush=True)"
+            with self.subTest(kind=kind):
+                self.assertEqual(self.supervise(program, CODEX_IDLE_TIMEOUT_SEC="0.12", CODEX_TOOL_MAX_SEC="1"), (0, ""))
+        self.assertEqual(self.supervise(program + "; time.sleep(2)", CODEX_IDLE_TIMEOUT_SEC="0.12",
+                                        CODEX_TOOL_MAX_SEC="1"), (75, "idle_timeout"))
+
+    def test_watchdog_reasons_and_legacy_network_threshold(self):
+        active = 'import time; print(\'{"type":"item.started","item":{"type":"mcp_tool_call","id":"test"}}\', flush=True); time.sleep(2)'
+        for program, limits, reason in (
+            ("import time; time.sleep(2)", {"CODEX_IDLE_TIMEOUT_SEC": "0.10"}, "idle_timeout"),
+            (active, {"CODEX_TOOL_MAX_SEC": "0.25"}, "tool_deadlock_timeout"),
+            (active, {"CODEX_MAX_WALL_SEC": "0.25"}, "wall_clock_exceeded"),
+            ("import sys; print('ERROR: Reconnecting...\\n' * 2 + 'later progress', file=sys.stderr)",
+             {"CODEX_MAX_NET_ERRS": "2"}, "upstream_network_errors"),
+            ("import sys; print('ERROR: Reconnecting...\\n' * 2, file=sys.stderr)",
+             {"CODEX_MAX_CONSEC_NET_ERRS": "2", "CODEX_MAX_NET_ERRS": "9"}, "upstream_network_errors"),
+        ):
+            with self.subTest(reason=reason, limits=limits):
+                self.assertEqual(self.supervise(program, **limits), (75, reason))
+
+    def test_rollout_growth_keeps_a_turn_alive_without_stdout(self):
+        program = """
+import json
+from pathlib import Path
+import time
+
+sid = "04b1b4bd-6f40-47e5-a1f7-462a0f2678dc"
+rollout = Path(f"sessions/2026/01/01/rollout-{sid}.jsonl")
+rollout.parent.mkdir(parents=True)
+rollout.touch()
+print(json.dumps({"type": "thread.started", "thread_id": sid}), flush=True)
+for _ in range(7):
+    time.sleep(0.07)
+    with rollout.open("a") as file:
+        file.write("{}\\n")
+"""
+        self.assertEqual(self.supervise(program, CODEX_IDLE_TIMEOUT_SEC="0.25"), (0, ""))
 
 
 class PoolFixture:
@@ -350,6 +542,30 @@ resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
 
 
 class TestPoolAndProbes(PoolFixture, unittest.TestCase):
+    def test_warm_pool_uses_changed_watchdog_limits_on_each_request(self):
+        first = self.worker("hello")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        pid = json.loads(self.pool_command("status").stdout)["pid"]
+        self.env.update(CODEX_MAX_WALL_SEC="", CODEX_IDLE_TIMEOUT_SEC="0.14",
+                        CODEX_TOOL_MAX_SEC="0.8", CODEX_MAX_CONSEC_NET_ERRS="2")
+
+        def run_case(prompt, status, reason):
+            request = {"cwd": str(self.target), "role": "sol", "prompt": "watchdog " + prompt}
+            run = self.pool_command("run", input=json.dumps(request))
+            self.assertEqual(run.returncode, 0, run.stderr)
+            response = json.loads(run.stdout)
+            self.assertTrue(response["metrics"]["pool_hit"])
+            self.assertEqual((response["status"], response["anomaly_reason"]), (status, reason))
+
+        run_case("command", 0, "")
+        run_case("idle", 75, "idle_timeout")
+        run_case("network", 75, "upstream_network_errors")
+        self.env["CODEX_TOOL_MAX_SEC"] = "0.24"
+        run_case("deadlock", 75, "tool_deadlock_timeout")
+        self.env["CODEX_MAX_WALL_SEC"] = "0.12"
+        run_case("deadlock", 75, "wall_clock_exceeded")
+        self.assertEqual(json.loads(self.pool_command("status").stdout)["pid"], pid)
+
     def test_stale_catalog_schedules_one_background_refresh(self):
         old = time.time() - 7 * 60 * 60
         os.utime(self.cache, (old, old))
