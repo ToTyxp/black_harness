@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 import uuid
+from unittest.mock import patch
 
 
 RUNTIME = Path(__file__).resolve().parents[1] / "plugin" / "runtime"
@@ -472,6 +473,16 @@ class TestParallelLand(RuntimeTestCase):
         for path in self.registrations(wt):
             self.assertEqual(json.loads(path.read_text())["expected_head_sha"], second)
 
+        files = self.landing_files(module, [second], ["second.txt"])
+        resumed = {**followup, "dispatch_id": files[2].stem}
+        self.write_json(files[0], {**resumed, "scope": {"allowed": ["second.txt"], "protected": []}})
+        rejected = self.land(wt, files)
+        self.assertEqual(rejected.returncode, 74, rejected.stderr)
+        self.assertIn("src/first.py", rejected.stderr)
+        self.assertFalse(files[2].exists())
+        self.write_json(files[0], resumed)
+        self.assertEqual(self.assert_success(self.land(wt, files)), f"LANDED_AGILE={second}\n")
+
     def test_salvage_keeps_both_baselines_when_the_imported_ref_update_fails(self):
         module = "salvage-rollback"
         wt = self.create(module)
@@ -659,7 +670,17 @@ class TestParallelLand(RuntimeTestCase):
         source_oid = self.commit_step(second, "second", third_path, "Third\n")
         files = self.landing_files("second", [source_first, source_oid], [second_path, third_path])
         marker_path = files[2]
-        landed = self.assert_success(self.land(second, files))
+        trace = self.root / "landing-trace.jsonl"
+        with patch.dict(self.env, GIT_TRACE2_EVENT=str(trace)):
+            landed = self.assert_success(self.land(second, files))
+        chain_ranges = []
+        for line in trace.read_text(encoding="utf-8").splitlines():
+            event = json.loads(line)
+            if event["event"] == "start":
+                argv = event["argv"]
+                if "rev-list" in argv and "--first-parent" in argv and "--parents" in argv:
+                    chain_ranges.append(argv[-1])
+        self.assertEqual(chain_ranges, [f"{self.base}..{source_oid}"])
         tip = self.git("rev-parse", TARGET).strip()
         self.assertEqual(landed, f"LANDED_AGILE={tip}\n")
         self.assertNotEqual(tip, source_oid)

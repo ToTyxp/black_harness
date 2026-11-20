@@ -594,7 +594,7 @@ def audit_delivery(repo, dispatch, base, tip, commits, *, reject_code="LAND_AGIL
     scope = dispatch["scope"]
     result = schema.audit_commit_chain(
         str(repo), base, tip, scope["allowed"], scope["protected"],
-        fail_on_smells=True, allow_root_files=scope.get("allow_root_files", False),
+        fail_on_smells=True, allow_root_files=scope.get("allow_root_files", False), commits=commits,
     )
     if not result["ok"]:
         reject(reject_code, "Scope or stub audit failed:\n  " + "\n  ".join(result["violations"]), 74)
@@ -618,11 +618,12 @@ def check_landing(repo, dispatch, receipt, pinned):
     base = dispatch["base_sha"]
     if receipt.get("state") != "completed":
         reject("LAND_AGILE_REJECT", "Only a completed receipt can land", 72)
-    delta = schema.verify_single_parent_chain(
-        str(repo), dispatch["expected_head_sha"], pinned,
-        allow_empty=schema.is_zero_delta_continuation(dispatch, receipt, pinned),
-    )
-    full = schema.verify_single_parent_chain(str(repo), base, pinned, allow_empty=False)
+    expected = dispatch["expected_head_sha"]
+    zero_delta = schema.is_zero_delta_continuation(dispatch, receipt, pinned)
+    delta = schema.verify_single_parent_chain(str(repo), expected, pinned, allow_empty=zero_delta)
+    full = delta
+    if expected != base or zero_delta:
+        full = schema.verify_single_parent_chain(str(repo), base, pinned, allow_empty=False)
     schema.validate_receipt_envelope(
         receipt, expected_dispatch=dispatch, pinned_tip_oid=pinned, actual_new_commits=delta,
     )
