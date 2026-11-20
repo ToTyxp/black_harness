@@ -402,10 +402,10 @@ def imported_ref(meta):
     return f"refs/bbx/imported/{meta['run_id']}/{meta['module_id']}"
 
 
-def require_frozen_dispatch(ledger, dispatch):
+def require_frozen_dispatch(ledger, dispatch, *, reject_code="DISPATCH_MISMATCH"):
     frozen = ledger / "dispatches" / f"{dispatch['dispatch_id']}.json"
     if frozen.is_file() and schema.validate_dispatch_envelope(read_json(frozen)) != dispatch:
-        reject("DISPATCH_MISMATCH", "Dispatch differs from its frozen host record", 70)
+        reject(reject_code, "Dispatch differs from its frozen host record", 70)
 
 
 def publish_salvage(repo, wt, meta, pinned, receiver):
@@ -619,10 +619,13 @@ def review_landing(repo, ledger, dispatch, base, tip, commits):
 
 def check_landing(repo, dispatch, receipt, pinned):
     base = dispatch["base_sha"]
-    delta = schema.verify_single_parent_chain(str(repo), dispatch["expected_head_sha"], pinned)
-    full = schema.verify_single_parent_chain(str(repo), base, pinned)
     if receipt.get("state") != "completed":
         reject("LAND_AGILE_REJECT", "Only a completed receipt can land", 72)
+    delta = schema.verify_single_parent_chain(
+        str(repo), dispatch["expected_head_sha"], pinned,
+        allow_empty=schema.is_zero_delta_continuation(dispatch, receipt, pinned),
+    )
+    full = schema.verify_single_parent_chain(str(repo), base, pinned, allow_empty=False)
     schema.validate_receipt_envelope(
         receipt, expected_dispatch=dispatch, pinned_tip_oid=pinned, actual_new_commits=delta,
     )
@@ -633,32 +636,39 @@ def check_landing(repo, dispatch, receipt, pinned):
     return full
 
 
+def can_reuse_landing_head(repo, dispatch, receipt, pinned):
+    return (
+        schema.is_zero_delta_continuation(dispatch, receipt, pinned)
+        and schema._git_ref_oid(str(repo), f"{pinned}^{{commit}}") == pinned
+        and schema._is_ancestor(str(repo), dispatch["base_sha"], pinned)
+    )
+
+
 def land(repo, args):
     wt = Path(args.wt_dir).resolve()
     dispatch = schema.validate_dispatch_envelope(read_json(args.dispatch_file), repo_dir=str(repo))
     base = dispatch["base_sha"]
     dispatch_id = dispatch["dispatch_id"]
-    meta = registration(repo, wt, base)
-    ref = meta.get("target_ref")
-    if not isinstance(ref, str) or not ref.startswith("refs/heads/") or branch_ref(repo, ref) != ref:
-        reject("LAND_AGILE_REJECT", "Worker registration requires a frozen non-main target_ref", 69)
-    if meta.get("module_id") != dispatch["module_id"]:
-        reject("LAND_AGILE_REJECT", "Dispatch module differs from the worker registration", 69)
-
     ledger = metadata_path(repo, wt).parent.parent
     marker_path = ledger / "landed" / f"{dispatch_id}.json"
     with schema.acquire_shared_locks(str(repo)):
+        meta = registration(repo, wt, base)
+        ref = meta.get("target_ref")
+        if not isinstance(ref, str) or not ref.startswith("refs/heads/") or branch_ref(repo, ref) != ref:
+            reject("LAND_AGILE_REJECT", "Worker registration requires a frozen non-main target_ref", 69)
+        if meta.get("module_id") != dispatch["module_id"]:
+            reject("LAND_AGILE_REJECT", "Dispatch module differs from the worker registration", 69)
         schema.require_direct_branch(str(repo), ref)
         if schema._workspace_state_unlocked(str(repo), persist_migration=False)["paused"]:
             reject("LAND_AGILE_REJECT", "Workspace is paused", 76)
-        frozen = ledger / "dispatches" / f"{dispatch_id}.json"
-        if frozen.is_file() and schema.validate_dispatch_envelope(read_json(frozen)) != dispatch:
-            reject("LAND_AGILE_REJECT", "Dispatch differs from its frozen host record", 70)
+        require_frozen_dispatch(ledger, dispatch, reject_code="LAND_AGILE_REJECT")
+        candidate = f"refs/bbx/candidates/{dispatch_id}"
         with locked_step_repo(wt) as step_git:
-            pinned = quarantine_import_step_repo(
-                repo, step_git, dispatch["expected_head_sha"], f"refs/bbx/candidates/{dispatch_id}",
-                pinned=step_tip(step_git),
-            )
+            pinned = step_tip(step_git)
+            if not marker_path.is_file():
+                receipt = read_json(args.receipt_file)
+                if not can_reuse_landing_head(repo, dispatch, receipt, pinned):
+                    quarantine_import_step_repo(repo, step_git, dispatch["expected_head_sha"], candidate, pinned=pinned)
         if marker_path.is_file():
             marker = read_json(marker_path)
             if marker.get("target_ref") != ref or pinned not in (marker.get("source_oid"), marker.get("landed_oid")):
@@ -668,7 +678,7 @@ def land(repo, args):
             current = schema._git_ref_oid(str(repo), ref)
             if not current:
                 reject("LAND_AGILE_REJECT", f"Frozen target branch is missing: {ref}", 69)
-            commits = check_landing(repo, dispatch, read_json(args.receipt_file), pinned)
+            commits = check_landing(repo, dispatch, receipt, pinned)
             touched = review_landing(repo, ledger, dispatch, base, pinned, commits)
             landed = pinned
             if current != base:

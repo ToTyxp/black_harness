@@ -187,6 +187,35 @@ class TestBBXV7SchemaAndSquad(unittest.TestCase):
             with self.subTest(key=key, value=value), self.assertRaises(bbx_schema.SchemaError):
                 bbx_schema.validate_dispatch_envelope({**dispatch, "scope": {**dispatch["scope"], key: value}})
 
+    def test_empty_completed_receipt_requires_a_pinned_advanced_continuation(self):
+        base, tip = "a" * 40, "b" * 40
+        dispatch = {
+            "kind": "continuation", "base_sha": base, "expected_head_sha": tip,
+            "dispatch_id": str(uuid.uuid4()), "module_id": "physics",
+        }
+        receipt = {
+            "schema": "bbx.receipt.v1", "dispatch_id": dispatch["dispatch_id"], "module_id": "physics",
+            "base_sha": base, "head_sha": tip, "state": "completed", "reason_code": "NONE",
+            "commits": [], "regression_tests": [], "evidence": "", "assumptions": [],
+            "verification": {"executed": True, "command": "test", "exit_code": 0, "checks": []},
+        }
+        bbx_schema.validate_receipt_envelope(
+            receipt, expected_dispatch=dispatch, pinned_tip_oid=tip, actual_new_commits=[],
+        )
+        for wrong_dispatch, wrong_receipt, pinned in (
+            ({**dispatch, "kind": "initial"}, receipt, tip),
+            ({**dispatch, "kind": "review_delta"}, receipt, tip),
+            ({**dispatch, "expected_head_sha": base}, {**receipt, "head_sha": base}, base),
+            (dispatch, receipt, ""),
+            (dispatch, {**receipt, "commits": ["invalid"]}, tip),
+        ):
+            with self.subTest(kind=wrong_dispatch["kind"], pinned=pinned, commits=wrong_receipt["commits"]):
+                with self.assertRaises(bbx_schema.SchemaError) as error:
+                    bbx_schema.validate_receipt_envelope(
+                        wrong_receipt, expected_dispatch=wrong_dispatch, pinned_tip_oid=pinned, actual_new_commits=[],
+                    )
+                self.assertEqual(error.exception.code, "EMPTY_STEP_DELTA")
+
     def test_commit_mode_defaults_only_when_omitted(self):
         validate = bbx_schema.validate_commit_message
         msg = (

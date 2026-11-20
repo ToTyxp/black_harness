@@ -425,6 +425,37 @@ class TestParallelLand(RuntimeTestCase):
         for path in self.registrations(wt):
             self.assertEqual(json.loads(path.read_text())["expected_head_sha"], second)
 
+    def test_zero_delta_continuation_requires_host_pin_and_reaudits_the_full_chain(self):
+        module = "zero-resume"
+        wt = self.create(module)
+        tip = self.commit_step(wt, module, "src/resume.py", "Resumed\n")
+        initial, _, _ = self.landing_files(module, [tip], ["src/**"])
+        first_dispatch = initial.rename(self.root / "before-salvage.json")
+        files = self.landing_files(module, [tip], ["src/**"])
+        dispatch = json.loads(files[0].read_text())
+        dispatch.update(kind="continuation", codex_session_id=str(uuid.uuid4()), expected_head_sha=tip)
+        receipt = json.loads(files[1].read_text())
+        self.write_json(files[0], dispatch)
+        self.write_json(files[1], {**receipt, "commits": []})
+        missing = self.land(wt, files)
+        self.assertEqual(missing.returncode, 66, missing.stderr)
+        self.assertTrue(missing.stderr.startswith("EMPTY_STEP_DELTA:"))
+        self.salvage(wt, first_dispatch, count=1, tip=tip)
+        self.write_json(files[1], receipt)
+        self.assertEqual(self.land(wt, files).returncode, 66)
+        self.write_json(files[1], {**receipt, "commits": []})
+        self.write_json(files[0], {**dispatch, "scope": {"allowed": ["src/other.py"], "protected": []}})
+        rejected = self.land(wt, files)
+        self.assertEqual(rejected.returncode, 74, rejected.stderr)
+        self.assertEqual(self.git("rev-parse", TARGET).strip(), self.base)
+        self.assertFalse(files[2].exists())
+        self.write_json(files[0], dispatch)
+        self.assertEqual(self.assert_success(self.land(wt, files)), f"LANDED_AGILE={tip}\n")
+        self.assertEqual(self.git("rev-parse", TARGET).strip(), tip)
+        self.assertEqual(self.git("for-each-ref", "refs/bbx/candidates/"), "")
+        review = json.loads((self.ledger / "reviews" / f"{tip}.json").read_text())
+        self.assertEqual(review["commits"], [tip])
+
     def test_recast_keeps_notes_when_baseline_prevents_restoring_their_path(self):
         wt = self.create("notes-path")
         directory = wt / "baseline.txt"

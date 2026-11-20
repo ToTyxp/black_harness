@@ -1089,6 +1089,20 @@ def _validate_receipt_text(payload: dict) -> dict:
     return {"evidence": evidence, "assumptions": assumptions}
 
 
+def is_zero_delta_continuation(dispatch: Dict[str, Any], receipt: Any, pinned: str) -> bool:
+    """Match a completed receipt to the pinned head of a previously advanced continuation."""
+    return (
+        dispatch.get("kind") == "continuation"
+        and bool(pinned)
+        and pinned == dispatch.get("expected_head_sha")
+        and pinned != dispatch.get("base_sha")
+        and isinstance(receipt, dict)
+        and receipt.get("state") == "completed"
+        and receipt.get("commits") == []
+        and receipt.get("head_sha") == pinned
+    )
+
+
 def validate_receipt_envelope(
     payload: Any,
     *,
@@ -1174,6 +1188,10 @@ def validate_receipt_envelope(
                 71,
             )
         if actual_new_commits is not None:
+            if not actual_new_commits and expected_dispatch is not None and not is_zero_delta_continuation(
+                expected_dispatch, payload, pinned_tip_oid,
+            ):
+                raise SchemaError("EMPTY_STEP_DELTA", "Empty completed receipt requires an advanced continuation head", 66)
             rec_shas = [str(c.get("sha")) for c in payload["commits"] if isinstance(c, dict)]
             if rec_shas != list(actual_new_commits):
                 raise SchemaError(
