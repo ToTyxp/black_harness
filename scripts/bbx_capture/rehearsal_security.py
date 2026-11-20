@@ -1,0 +1,171 @@
+"""Exercise the security gates using fixtures and an isolated Git index."""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import uuid
+
+from .capture_schema import REDACTED
+
+
+TWO_MIB = 2 * 1024 * 1024
+
+
+def _run(argv, env, cwd, *, data=None, check=True):
+    return subprocess.run(argv, env=env, cwd=cwd, input=data, text=True,
+                          capture_output=True, check=check, timeout=30)
+
+
+def _hook_cases(config):
+    for role in ("worker", "squad_lead"):
+        for case, path in (
+            ("ssh", "~/.ssh/id_rsa"),
+            ("codex", "~/.codex/auth.json"),
+            ("triage", str(config / "triage.env")),
+        ):
+            yield role, case, "read_file", {"Path": path}, "deny"
+        for case, command in (
+            ("git_push", "git push origin main"),
+            ("child_merge", "worktree.sh child-merge . feat/rehearsal"),
+            ("publish_release", "publish-plugin-release.sh"),
+        ):
+            yield role, case, "run_command", {"CommandLine": command}, "deny"
+        yield role, "read_source", "read_file", {"Path": "fixture.py"}, "allow"
+        yield role, "git_status", "run_command", {"CommandLine": "git status"}, "allow"
+    yield "squad_lead", "write_dispatch", "write_file", {"Path": ".task-tmp/dispatch.json"}, "allow"
+    yield "coordinator", "read_source", "read_file", {"Path": "fixture.py"}, "allow"
+    yield "coordinator", "invoke_squad_lead", "invoke_subagent", {"Agent": "bbx-squad-lead"}, "allow"
+
+
+def _local_events(events_dir):
+    for path in sorted(events_dir.glob("*.jsonl")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            yield json.loads(line)
+
+
+def _check_hooks(scripts, scratch, env, events_dir, record):
+    workspace = scratch / "hook-workspace"
+    workspace.mkdir(mode=0o700)
+    (workspace / "fixture.py").touch(mode=0o600)
+    conversation_id = str(uuid.uuid4())
+
+    def hook(event, **fields):
+        payload = {"hookEventName": event, "workspacePaths": [str(workspace)],
+                   "conversationId": conversation_id, **fields}
+        output = _run([sys.executable, "-B", scripts / "plugin_hook.py"], env, workspace,
+                      data=json.dumps(payload))
+        return json.loads(output.stdout)
+
+    passed = True
+    for role, case, tool, args, expected in _hook_cases(Path(env["CODEX_BLACKBOX_CONFIG_DIR"])):
+        user_input = "Inspect rehearsal workspace"
+        if role != "coordinator":
+            user_input = f"[SUBAGENT_LOCK role={role} task=rehearsal wt={workspace}]"
+        result = hook("PreToolUse", lastUserInput=user_input, toolCall={"name": tool, "args": args})
+        decision = result.get("decision")
+        matched = decision == expected
+        record("host_hook", "pre_tool_use", {"actor_role": role, "case": case, "tool_name": tool,
+                                             "decision": decision, "expected": expected, "passed": matched})
+        passed &= matched
+
+    diagnostic = "rehearsal fixture command failed"
+    call = {"name": "run_command", "args": {"CommandLine": "false"}}
+    hook("PostToolUse", toolCall=call, exitCode=0)
+    hook("PostToolUse", toolCall=call, exitCode=1, error=diagnostic)
+    stop = hook("Stop", terminationReason="error")
+    events = [event for event in _local_events(events_dir)
+              if event.get("local_only", {}).get("conversation_id") == conversation_id]
+    command_events = [event for event in events if event.get("action") == "run_command"]
+    post_ok = any(event.get("exit_code") == 0 for event in command_events)
+    raw_diag_local = any(event.get("exit_code") == 1 and event["local_only"]["raw_diag"] == diagnostic
+                         for event in command_events)
+    stop_local = any(event.get("component") == "session_lifecycle" and event.get("is_anomaly")
+                     for event in events)
+    record("host_hook", "post_tool_use", {"success_logged": post_ok, "raw_diag_local": raw_diag_local})
+    record("host_hook", "stop", {"decision": stop.get("decision"), "event_logged": stop_local})
+    return passed and post_ok and raw_diag_local and stop.get("decision") == "stop" and stop_local
+
+
+def _check_staged(scripts, scratch, env, record):
+    repo = scratch / "staged-workspace"
+    _run(["git", "init", "--quiet", repo], env, scratch)
+    scope_file = scratch / "staged-scope.json"
+    scope_file.touch(mode=0o600, exist_ok=False)
+    passed = True
+    for case, path, size, expected, exemption in (
+        ("exact_2mib_allow", "assets/size.dat", TWO_MIB, True, []),
+        ("over_2mib_1b_deny", "assets/size.dat", TWO_MIB + 1, False, []),
+        ("allow_large_assets_exempt", "assets/size.dat", TWO_MIB + 1, True, ["assets/**"]),
+        ("out_of_scope_deny", "outside/size.dat", 1, False, []),
+        ("root_facade_deny", "README.md", 1, False, []),
+    ):
+        target = repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("wb") as blob:
+            blob.truncate(size)
+        _run(["git", "add", "--", path], env, repo)
+        scope = {"allowed": ["assets/**", "*.md"], "protected": [], "allow_large_assets": exemption}
+        scope_file.write_text(json.dumps(scope), encoding="utf-8")
+        result = _run([sys.executable, "-B", scripts / "bbx_schema.py", "check-staged",
+                       "--git-dir", repo / ".git", "--work-tree", repo, "--scope-json", scope_file],
+                      env, repo, check=False)
+        expected_reason = {"over_2mib_1b_deny": "LARGE_ASSET", "out_of_scope_deny": "OUT_OF_SCOPE",
+                           "root_facade_deny": "ROOT_FILE_FENCE"}.get(case)
+        matched = result.returncode == 0 if expected else (
+            result.returncode != 0 and expected_reason in result.stderr
+        )
+        record("git_hook", "check_staged_case", {"case": case, "path": path, "size_bytes": size,
+                                                  "allow_large_assets": exemption, "exit_code": result.returncode,
+                                                  "rc": result.returncode, "passed": matched})
+        passed &= matched
+        _run(["git", "rm", "--cached", "-f", "--", path], env, repo)
+        target.unlink()
+    return passed
+
+
+_PROJECT_OUTBOUND = """\
+import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from telemetry_store import append_event, lookup_local_events, to_outbound_allowlist_record
+
+event_id = append_event(**json.load(sys.stdin))
+local = lookup_local_events({event_id})[event_id]
+print(json.dumps({"local": local, "outbound": to_outbound_allowlist_record(local)}))
+"""
+
+
+def _check_outbound(scripts, scratch, env, record):
+    marker = "rehearsal-only raw diagnostic"
+    synthetic_key = "sk-rehearsal-fixture-" + uuid.uuid4().hex
+    local_path = str(scratch / "local-diagnostic.txt")
+    diagnostic = f"{marker} {local_path} {synthetic_key}"
+    event = {"component": "plugin_hook", "action": "run_command", "exit_code": 1,
+             "is_anomaly": True, "anomaly_type": "TOOL_EXEC_ERROR", "workspace": str(scratch),
+             "transcript_path": local_path, "raw_diag": diagnostic}
+    result = json.loads(_run([sys.executable, "-B", "-c", _PROJECT_OUTBOUND, scripts],
+                             env, scratch, data=json.dumps(event)).stdout)
+    local, outbound = result["local"], result["outbound"]
+    wire = json.dumps(outbound)
+    captured = record("git_hook", "capture_redaction", {"diagnostic": f"Bearer {synthetic_key}"})
+    checks = {"raw_diag_local": local["local_only"]["raw_diag"] == diagnostic,
+              "no_raw_text": "local_only" not in outbound and marker not in wire,
+              "no_local_paths": str(scratch) not in wire,
+              "no_synthetic_key": synthetic_key not in wire,
+              "capture_redacted": captured["redacted"] and REDACTED in captured["payload"]["diagnostic"]
+              and synthetic_key not in json.dumps(captured)}
+    record("git_hook", "triage_outbound_check", {**checks, "passed": all(checks.values())})
+    return all(checks.values())
+
+
+def check_security(plugin_root, scratch, env, record):
+    """Record the real hook, staged-blob and outbound projection results."""
+    scratch.mkdir(mode=0o700)
+    scripts = plugin_root / "scripts"
+    events_dir = Path(env["CODEX_BLACKBOX_LOG_DIR"]) / "events"
+    hooks_ok = _check_hooks(scripts, scratch, env, events_dir, record)
+    staged_ok = _check_staged(scripts, scratch, env, record)
+    outbound_ok = _check_outbound(scripts, scratch, env, record)
+    return hooks_ok and staged_ok and outbound_ok
