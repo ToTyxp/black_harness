@@ -119,9 +119,17 @@ def main():
         if stripped := line.strip():
             stderr_details.append(stripped.encode()[-(STDERR_LINE_LIMIT - 1):])
 
+    def signal_group(signum):
+        try:
+            os.killpg(proc.pid, signum)
+        except PermissionError:
+            # A child exiting concurrently may leave a group we cannot signal.
+            # Popen.send_signal polls first and tolerates a child that has exited.
+            proc.send_signal(signum)
+
     def kill_pg():
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
+            signal_group(signal.SIGTERM)
         except ProcessLookupError:
             return
         for _ in range(15):
@@ -129,7 +137,7 @@ def main():
                 return
             time.sleep(0.1)
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            signal_group(signal.SIGKILL)
         except ProcessLookupError:
             pass
 

@@ -242,12 +242,26 @@ class TestTurnDiagnostics(Scratch, unittest.IsolatedAsyncioTestCase):
 
 
 class TestFallbackDiagnostics(Scratch, unittest.TestCase):
-    def supervise(self, code, **overrides):
+    def supervise(self, code, *, deny_group_signal=False, **overrides):
         prompt, sid, metrics = (self.root / name for name in ("prompt", "sid", "fallback_metrics.json"))
         prompt.write_text("test")
+        command = [sys.executable, "-B"]
+        if deny_group_signal:
+            command.extend(("-c", """
+import os, runpy, sys
+
+def denied(*args):
+    raise PermissionError("process group is no longer signalable")
+
+os.killpg = denied
+sys.argv.pop(0)
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""))
         with patch.dict(os.environ, {"BBX_FALLBACK_METRICS": str(metrics), **overrides}):
-            process = self.run_cli(sys.executable, "-B", RUNTIME / "bbx_exec_supervisor.py",
+            process = self.run_cli(*command, RUNTIME / "bbx_exec_supervisor.py",
                                    prompt, self.root, sid, "", sys.executable, "-c", code)
+        self.assertTrue(metrics.is_file(), process.stderr)
         self.assertEqual(stat.S_IMODE(metrics.stat().st_mode), 0o600)
         return process.returncode, json.loads(metrics.read_text())
 
@@ -271,13 +285,25 @@ class TestFallbackDiagnostics(Scratch, unittest.TestCase):
         self.assertNotIn("last 0", detail)
 
     def test_watchdog_includes_unterminated_pending_stderr_and_success_has_no_detail(self):
-        code = "import sys, time; sys.stderr.write('waiting for upstream'); sys.stderr.flush(); time.sleep(5)"
+        code = (
+            "import json, sys, time; print(json.dumps({'type': 'error', 'message': 'provider warning'}), flush=True); "
+            "sys.stderr.write('waiting for upstream'); sys.stderr.flush(); time.sleep(5)"
+        )
         rc, metrics = self.supervise(code, CODEX_MAX_WALL_SEC="0.5")
         self.assertEqual((rc, metrics["anomaly_reason"]), (75, "wall_clock_exceeded"))
         self.assertIn("waiting for upstream", metrics["error_detail"])
+        self.assertIn("provider warning", metrics["error_detail"])
         rc, metrics = self.supervise("import sys; print('unneeded', file=sys.stderr)")
         self.assertEqual(rc, 0)
         self.assertNotIn("error_detail", metrics)
+
+    def test_watchdog_writes_metrics_when_process_group_cannot_be_signaled(self):
+        rc, metrics = self.supervise(
+            "import sys; print('ERROR: Reconnecting...', file=sys.stderr)",
+            deny_group_signal=True, CODEX_MAX_CONSEC_NET_ERRS="1",
+        )
+        self.assertEqual((rc, metrics["anomaly_reason"]), (75, "upstream_network_errors"))
+        self.assertIn("Reconnecting...", metrics["error_detail"])
 
 
 class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
