@@ -276,6 +276,45 @@ class CaptureAuditTest(unittest.TestCase):
         metrics = json.loads((self.bundle / "report.json").read_text())["metrics"]
         self.assertEqual((metrics["duration_ms"], metrics["output_tokens"]), (30, 30))
 
+    def test_rpc_ids_reused_after_restart_and_prompt_newline(self):
+        self.rows = [rpc("rpc_in", "initialize", 0), rpc("rpc_out", "initialize", 0, result={}),
+                     rpc("rpc_in", "thread/start", 1, params={"permissions": "bbx_isolated",
+                                                            "developerInstructions": WORKER + "\n"})]
+        for dispatch, thread in (("first", "a"), ("second", "b"), (None, "c")):
+            self.rows.append(dict(rpc("rpc_in", "turn/start", 2, thread=thread), dispatch_id=dispatch))
+        for dispatch, thread in ((None, "c"), ("second", "b"), ("first", "a")):
+            response = rpc("rpc_out", "turn/start", 2, result={"turn": {"id": thread}}, thread=thread)
+            self.rows.append(dict(response, dispatch_id=dispatch))
+        rules, _ = self.run_bundle()
+        self.assertEqual((rules["G2.2"]["status"], rules["G4.1"]["status"]), (PASS, PASS))
+        self.rows[2]["payload"]["message"]["params"]["developerInstructions"] = WORKER + "\nmodified\n"
+        self.assertEqual(self.run_bundle()[0]["G2.2"]["status"], FAIL)
+
+    def test_macos_approval_paths_and_outside_writes(self):
+        host = "/private/var/bbx/host"
+        worktree = "/private/tmp/bbx/wt-audit"
+        command = "item/commandExecution/requestApproval"
+        change = "item/fileChange/requestApproval"
+        permission = "item/permissions/requestApproval"
+        self.rows = [{"event": "child_create", "repo_root": host, "worktree": worktree}]
+        approvals = (
+            (command, {"command": "cat /var/bbx/host/state"}, {"decision": "decline"}),
+            (command, {"command": "cat ~/.cache/bbx/state"}, {"decision": "accept"}),
+            (change, {"fileChanges": {"/tmp/bbx/wt-audit/new.txt": {}}}, {"decision": "accept"}),
+            (change, {"fileChanges": {"/tmp/bbx/new.txt": {}}}, {"decision": "decline"}),
+            (permission, {"permissions": {"fileSystem": {"write": ["/tmp/bbx/file"]}}}, {"permissions": {}}),
+        )
+        for index, (method, params, result) in enumerate(approvals):
+            self.rows.extend((rpc("rpc_out", method, index, params={**params, "worktree": worktree},
+                                  thread="worker", turn="turn"),
+                              rpc("rpc_in", method, index, result=result, thread="worker", turn="turn")))
+        self.assertEqual(self.run_bundle()[0]["G4.3"]["status"], PASS)
+        self.rows.pop(0)
+        self.manifest["repo_path"] = host
+        self.assertEqual(self.run_bundle()[0]["G4.3"]["status"], PASS)
+        self.rows[-3]["payload"]["message"]["result"]["decision"] = "accept"
+        self.assertEqual(self.run_bundle()[0]["G4.3"]["status"], FAIL)
+
     def test_session_cli_fixtures_strict_and_repeated_write(self):
         out = self.root / "session"
         command = [sys.executable, "-B", str(CLI), "audit-session", "--transcript",

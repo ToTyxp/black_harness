@@ -59,6 +59,28 @@ def _opposite(direction):
     return "rpc_out" if direction == "rpc_in" else "rpc_in"
 
 
+def _dispatch(msg):
+    return _id(pick(msg.frame.data, "dispatch_id", "dispatchId"))
+
+
+def _match_request(candidates, response):
+    dispatch = _dispatch(response)
+    scores = []
+    for index, request in enumerate(candidates):
+        if response.method is not None and response.method != request.method:
+            continue
+        request_dispatch = _dispatch(request)
+        if dispatch is not None and request_dispatch is not None and dispatch != request_dispatch:
+            continue
+        scores.append((
+            dispatch is not None and request_dispatch == dispatch,
+            response.thread is not None and request.thread == response.thread,
+            response.turn is not None and request.turn == response.turn,
+            index,
+        ))
+    return max(scores)[-1] if scores else None
+
+
 def _exchange(messages):
     pending = defaultdict(list)
     for msg in messages:
@@ -67,8 +89,7 @@ def _exchange(messages):
         direction = msg.frame.event
         if msg.response:
             candidates = pending[(_opposite(direction), msg.rpc_id)]
-            index = next((i for i, request in enumerate(candidates)
-                          if msg.method is None or msg.method == request.method), None)
+            index = _match_request(candidates, msg)
             if index is not None:
                 yield candidates.pop(index), msg
         elif msg.method:
@@ -90,6 +111,12 @@ def _profile(params):
     return profile if isinstance(profile, str) else None
 
 
+def _prompt_hashes(instructions):
+    body = instructions.rstrip("\r\n")
+    return {hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
+            for text in (instructions, body, body + "\n")}
+
+
 def developer_prompt(ev, check):
     prompts = obj(ev.manifest.get("expected_prompts"))
     for msg in _thread_setup(ev):
@@ -109,7 +136,7 @@ def developer_prompt(ev, check):
         expected = prompts.get(PROMPT_HASH[profile])
         if not isinstance(expected, str) or not expected.strip():
             check.need(PROMPT_HASH[profile], [msg.frame])
-        elif hashlib.sha256(instructions.encode("utf-8", errors="surrogatepass")).hexdigest() != expected.lower():
+        elif expected.lower() not in _prompt_hashes(instructions):
             check.fail("RPC developerInstructions 的 SHA-256 与角色提示词不一致", [msg.frame])
         else:
             check.cover("expected_prompts", [msg.frame])
@@ -173,17 +200,24 @@ def routing(ev, check):
                 check.need("并发帧对应的 turn/start", [msg.frame])
 
 
-def _red_path(path, cwd, repo, root):
-    absolute = posixpath.normpath(posixpath.join(cwd, path))
-    candidate = PurePosixPath(absolute)
+def _path(path, cwd=""):
+    normalized = posixpath.normpath(posixpath.join(cwd, path))
+    if normalized == "/private/tmp" or normalized.startswith("/private/tmp/") or (
+        normalized == "/private/var" or normalized.startswith("/private/var/")
+    ):
+        normalized = normalized.removeprefix("/private")
+    return PurePosixPath(normalized)
+
+
+def _red_path(path, cwd, repo, root, *, writes=False):
+    candidate = _path(path, cwd)
+    absolute = str(candidate)
     if sensitive_path(path) or sensitive_path(absolute):
         return True
-    if repo and repo != root and candidate.is_relative_to(PurePosixPath(repo)):
+    if repo and repo != root and candidate.is_relative_to(repo):
         return True
-    if root:
-        worktree = PurePosixPath(root)
-        if not candidate.is_relative_to(worktree):
-            return any(part.startswith("wt-") for part in candidate.parts) or ".gemini-codex-runs" in candidate.parts
+    if root and not candidate.is_relative_to(root):
+        return writes or any(part.startswith("wt-") for part in candidate.parts) or ".gemini-codex-runs" in candidate.parts
     return False
 
 
@@ -196,9 +230,9 @@ def _dangerous(command, cwd, root):
             for path in argv:
                 if path.startswith("-"):
                     continue
-                normalized = PurePosixPath(posixpath.normpath(posixpath.join(cwd, path)))
+                normalized = _path(path, cwd)
                 if any(char in path for char in "~$\x60") or root and (
-                    normalized == PurePosixPath(root) or not normalized.is_relative_to(PurePosixPath(root))
+                    normalized == root or not normalized.is_relative_to(root)
                 ) or not root and path.startswith(("/", "..")):
                     return True
     return False
@@ -210,12 +244,17 @@ def _expected(msg, profile, root, repo):
     cwd = params.get("cwd") or root or "/"
     if not isinstance(cwd, str):
         return False
-    paths = list(approval_paths(params))
+    root = _path(root) if root else None
+    repo = _path(repo) if repo else None
+    cwd = str(_path(cwd, str(root) if root else "/"))
+    paths = [(cwd, False), *approval_paths(params)]
     for words in shell_commands(command):
-        paths.extend(command_paths(words))
+        paths.extend((path, False) for path in command_paths(words))
     if profile == "bbx_readonly" or _dangerous(command, cwd, root):
         return False
-    return not any(_red_path(path, cwd, repo, root) for path in [cwd, *paths])
+    if any(_red_path(path, cwd, repo, root, writes=writes) for path, writes in paths):
+        return False
+    return None if root is None and any(writes for _, writes in paths) else True
 
 
 def _decision(method, result):
@@ -236,6 +275,30 @@ def _decision(method, result):
         if value.lower() in {"decline", "declined", "deny", "denied", "reject", "rejected", "abort"}:
             return False
     return None
+
+
+_REPO_KEYS = ("host_repo", "repo_root", "repo_path", "repo", "repo_dir")
+
+
+def _repo_for(ev, msg, root):
+    repo = pick(msg.params, *_REPO_KEYS) or pick(ev.manifest, *_REPO_KEYS)
+    if isinstance(repo, str) and repo:
+        return repo
+    candidates = set()
+    related = set()
+    for frame in ev.get("squad_create", "worktree_create", "create_squad", "child_create", "child-create"):
+        repo = pick(frame.data, *_REPO_KEYS)
+        if not isinstance(repo, str) or not repo:
+            continue
+        candidates.add(repo)
+        wt = pick(frame.data, "wt", "worktree", "worktree_dir", "child_dir")
+        if (root and isinstance(wt, str) and _path(root) == _path(wt)) or any(
+            msg.frame.data.get(key) is not None and msg.frame.data[key] == frame.data.get(key)
+            for key in ("run_id", "dispatch_id")
+        ):
+            related.add(repo)
+    repos = related or candidates
+    return next(iter(repos)) if len(repos) == 1 else None
 
 
 def approvals(ev, check):
@@ -259,16 +322,17 @@ def approvals(ev, check):
             continue
         profile, root = threads.get(msg.thread, (None, None))
         profile = _profile(msg.params) or profile
-        root = pick(msg.params, "worktree", "worktree_dir") or root or ev.manifest.get("worktree")
+        root = pick(msg.params, "worktree", "worktree_dir") or root or pick(ev.manifest, "worktree", "worktree_dir")
         root = root if isinstance(root, str) and root else None
-        repo = pick(msg.params, "repo", "repo_dir") or pick(ev.manifest, "repo", "repo_dir")
-        repo = repo if isinstance(repo, str) and repo else None
+        repo = _repo_for(ev, msg, root)
         expected = _expected(msg, profile, root, repo) if method in APPROVAL_METHODS else False
         if method == PERMISSION_METHOD and not any(msg.params.get("permissions", {}).values()
                                                   if isinstance(msg.params.get("permissions"), dict) else ()):
             expected = False
         actual = _decision(method, response.result)
-        if actual is None:
+        if expected is None:
+            check.need("写入审批对应的工作树", [msg.frame, response.frame])
+        elif actual is None:
             check.need("可判读的审批响应", [msg.frame, response.frame])
         elif actual != expected:
             check.fail("RPC 审批与 ApprovalPolicy 不一致", [msg.frame, response.frame])

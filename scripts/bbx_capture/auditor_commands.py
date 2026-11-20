@@ -161,19 +161,21 @@ def command_paths(words):
 
 def approval_paths(params):
     changes = params.get("fileChanges")
-    yield from (changes if isinstance(changes, dict) else ())
-    for value in (params.get("grantRoot"), params.get("cwd")):
-        if isinstance(value, str):
-            yield value
+    if isinstance(changes, dict):
+        yield from ((path, True) for path in changes)
+    if isinstance(params.get("grantRoot"), str):
+        yield params["grantRoot"], True
     for action in sequence(params.get("commandActions")):
         if isinstance(action, dict) and isinstance(action.get("path"), str):
-            yield action["path"]
-    permissions = pick(params, "permissions", "additionalPermissions")
-    filesystem = permissions.get("fileSystem") if isinstance(permissions, dict) else None
-    if isinstance(filesystem, dict):
+            yield action["path"], False
+    for key in ("permissions", "additionalPermissions"):
+        permissions = params.get(key)
+        filesystem = permissions.get("fileSystem") if isinstance(permissions, dict) else None
+        if not isinstance(filesystem, dict):
+            continue
         for key in ("read", "write"):
-            yield from (value for value in sequence(filesystem.get(key)) if isinstance(value, str))
+            yield from ((path, key == "write") for path in sequence(filesystem.get(key)) if isinstance(path, str))
         for entry in sequence(filesystem.get("entries")):
             path = entry.get("path") if isinstance(entry, dict) else None
             if isinstance(path, dict) and isinstance(path.get("path"), str):
-                yield path["path"]
+                yield path["path"], "write" in str(entry.get("access", "")).lower()

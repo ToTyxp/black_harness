@@ -325,6 +325,7 @@ def _completed(emit, operations, tool, result, shas, branches):
             if path and path != data["repo"]:
                 branches[path] = data["target_branch"]
                 host_observed = True
+                emit(event, {**data, "worktree": path})
         elif event == "read_main_status" and code == 0:
             match = re.search(r"^## ([^\s.]+)(?:\.\.\..*)?$", text, re.M)
             if match:
