@@ -162,8 +162,8 @@ class Turn:
         now = time.monotonic()
         elapsed = max(now - self.started, 0.0)
         tool_exec_sec = self.tool_exec_sec
-        in_tool = self.command_exec_started is not None
-        if in_tool:
+        in_tool = bool(self.active_commands) or self.command_exec_started is not None
+        if self.command_exec_started is not None:
             tool_exec_sec += max(now - self.command_exec_started, 0.0)
         gen_raw = max(elapsed - tool_exec_sec, 0.0)
         out_tokens = int(self.metrics.get("output_tokens") or 0)
@@ -357,23 +357,23 @@ class Turn:
     def item(self, item, completed):
         kind, item_id = item.get("type"), item.get("id")
         now = time.monotonic()
+        was_busy = bool(self.active_commands)
         track_tool(self.active_commands, item, completed, now)
+        is_busy = bool(self.active_commands)
+        if not was_busy and is_busy and self.command_exec_started is None:
+            self.command_exec_started = now
+        elif was_busy and not is_busy and self.command_exec_started is not None:
+            self.tool_exec_sec += max(now - self.command_exec_started, 0.0)
+            self.command_exec_started = None
         if kind in ("contextCompaction", "ContextCompaction"):
             self.compaction_items.add(item_id)
             self.check_compactions()
         elif kind == "agentMessage" and completed:
             if item.get("phase") != "commentary":
                 self.final = item.get("text") or "".join(self.message_deltas.get(item_id, ()))
-        elif kind == "commandExecution":
-            if completed:
-                if (self.command_exec_started is not None
-                        and not any(tool == kind for tool, _ in self.active_commands)):
-                    self.tool_exec_sec += now - self.command_exec_started
-                    self.command_exec_started = None
-                size = len((item.get("aggregatedOutput") or "").encode())
-                self.output_bytes[item_id] = max(self.output_bytes[item_id], size)
-            elif item_id is not None and self.command_exec_started is None:
-                self.command_exec_started = now
+        elif kind == "commandExecution" and completed:
+            size = len((item.get("aggregatedOutput") or "").encode())
+            self.output_bytes[item_id] = max(self.output_bytes[item_id], size)
         elif kind == "collabAgentToolCall" and item.get("tool") == "spawnAgent":
             self.children.update(item.get("receiverThreadIds") or [])
             self.metrics["subagent_spawns"] = len(self.children)

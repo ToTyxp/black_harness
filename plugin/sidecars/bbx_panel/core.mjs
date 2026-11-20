@@ -8,11 +8,14 @@
  *    and invokes bbx_ctl.py via execFileSync array arguments (zero shell interpolation).
  * 4. Returns panel status and scan counts without raw tool errors or workspace paths.
  */
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CONV_ID_RE = /^[0-9a-f-]{8,64}$/i;
@@ -159,9 +162,24 @@ export function handleScan(data = {}, fallbackConv = '') {
   }
 }
 
-export function handleNetSpeed() {
+async function runBbxCtlAsync(args, timeout = 12000) {
+  const py = resolvePythonBin();
+  const ctl = resolveBbxCtlPath();
+  const { stdout } = await execFileAsync(py, ['-B', ctl, ...args], {
+    encoding: 'utf-8',
+    timeout,
+    maxBuffer: 256 * 1024,
+    env: {
+      ...process.env,
+      PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+    },
+  });
+  return JSON.parse(stdout);
+}
+
+export async function handleNetSpeed() {
   try {
-    const raw = runBbxCtl(['net-speed']);
+    const raw = await runBbxCtlAsync(['net-speed'], 12000);
     if (!raw?.ok) {
       return { ok: false, error: String(raw?.error || 'NET_SPEED_FAILED').slice(0, 48) };
     }
@@ -175,7 +193,10 @@ export function handleNetSpeed() {
         tested_at: String(raw.tested_at || '').slice(0, 32),
       },
     };
-  } catch {
+  } catch (err) {
+    if (err?.killed || err?.code === 'ETIMEDOUT') {
+      return { ok: false, error: 'NET_SPEED_TIMEOUT' };
+    }
     return { ok: false, error: 'NET_SPEED_FAILED' };
   }
 }

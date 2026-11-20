@@ -280,6 +280,7 @@ export class SidecarApp {
             shutil.copyfile(PANEL / filename, self.root / filename)
         script = """
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 await import('./main.mjs');
 const { routes } = globalThis.bbxApp;
@@ -289,6 +290,7 @@ assert.deepEqual([...routes].map(([path, { method }]) => [path, method]), [
 ]);
 const status = routes.get('/api/status').handler;
 const toggle = routes.get('/api/toggle').handler;
+const netSpeed = routes.get('/api/net-speed').handler;
 assert.equal(status({}).status.has_workspace, false);
 const ctx = { workspaceUri: pathToFileURL(process.argv[1]).href };
 assert.equal(status(ctx).status.workspace_mode, 'active');
@@ -298,6 +300,28 @@ for (const mode of ['agile', 'strict']) {
 for (const mode of ['paused', 'active']) {
   assert.equal(toggle({ ...ctx, mode }).status.workspace_mode, mode);
   assert.equal(status(ctx).status.workspace_mode, mode);
+}
+const host = ['127', '0', '0', '1'].join('.');
+const payload = Buffer.alloc(65536, 97);
+const server = http.createServer((req, res) => {
+  setTimeout(() => {
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+    res.end(payload);
+  }, 150);
+});
+await new Promise((resolve) => server.listen(0, host, resolve));
+try {
+  const { port } = server.address();
+  process.env.BBX_NET_SPEED_URL = `http://${host}:${port}/down`;
+  let timerFiredBeforeDone = false;
+  const timer = setTimeout(() => { timerFiredBeforeDone = true; }, 20);
+  const res = await netSpeed();
+  clearTimeout(timer);
+  assert.equal(res.ok, true);
+  assert.equal(res.net_speed.bytes, payload.length);
+  assert.equal(timerFiredBeforeDone, true);
+} finally {
+  server.close();
 }
 """
         result = subprocess.run(
@@ -309,6 +333,9 @@ for (const mode of ['paused', 'active']) {
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_collect_throughput_aggregates_events_and_live_turns(self):
+        import socket
+        import threading
+
         events_dir = Path(self.env["CODEX_BLACKBOX_LOG_DIR"]) / "events"
         events_dir.mkdir(parents=True, exist_ok=True)
         repo_hash = bbx_ctl.telemetry_store.hash_repo(str(self.workspace))
@@ -345,48 +372,118 @@ for (const mode of ['paused', 'active']) {
             {
                 "ts": "2026-11-20T08:06:00+00:00",
                 "repo_hash": repo_hash,
-                "action": "run_command",
+                "action": ["bad_list_action"],
                 "exit_code": 0,
                 "duration_ms": 500,
+                "metrics": {"tok_per_sec": 99.0},
+            },
+            {
+                "ts": "not-a-timestamp",
+                "repo_hash": "repo_other",
+                "action": "sol_worker_run",
+                "exit_code": 1,
+                "duration_ms": 3000,
+                "metrics": {
+                    "tok_per_sec": 0.0,
+                    "output_tokens": 0,
+                    "effort": "/etc/secret",
+                    "resolved_tier": "/etc/tier",
+                },
             },
         ]
         (events_dir / "2026-11-20.jsonl").write_text(
             "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
         )
-        fake_live = [{
-            "role": "sol",
-            "effort": "medium",
-            "tier": "fast",
-            "readonly": False,
-            "in_tool": False,
-            "elapsed_ms": 4200,
-            "gen_ms": 4000,
-            "output_tokens": 360,
-            "tok_per_sec": 90.0,
-        }]
-        with patch.dict(os.environ, self.env, clear=False), \
-                patch.object(bbx_ctl, "_query_pool_live_turns", return_value=(True, fake_live)):
-            sm = bbx_ctl.collect_throughput(str(self.workspace))
+
+        # Real Broker pool_state.json + AF_UNIX socket contract with 9 live turns
+        cfg_dir = Path(self.env["CODEX_BLACKBOX_CONFIG_DIR"])
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        sock_dir = Path(tempfile.mkdtemp(prefix="bbx-sock-"))
+        sock_path = sock_dir / "pool.sock"
+        token = "test-live-token"
+        nine_turns = [
+            {
+                "role": "sol",
+                "effort": "medium",
+                "tier": "fast",
+                "readonly": False,
+                "in_tool": False,
+                "elapsed_ms": 4200,
+                "gen_ms": 4000,
+                "output_tokens": 40,
+                "tok_per_sec": 10.0,
+            }
+            for _ in range(9)
+        ]
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        os.chmod(sock_path, 0o600)
+        srv.listen(2)
+        (cfg_dir / bbx_ctl.bbx_codex_pool.STATE).write_text(
+            json.dumps({"socket_path": str(sock_path), "token": token}), encoding="utf-8"
+        )
+
+        def serve_once():
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    req = json.loads(conn.recv(4096).decode("utf-8"))
+                    if req.get("token") == token and req.get("action") == "status":
+                        resp = {"running": True, "active_turns": 9, "live_turns": nine_turns}
+                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=serve_once, daemon=True)
+        thread.start()
+        try:
+            with patch.dict(os.environ, self.env, clear=False):
+                sm = bbx_ctl.collect_throughput(str(self.workspace))
+                # render-ui must not embed cross-repo speed_metrics into static artifacts
+                inline, pane = self.root / "inline_clean.html", self.root / "pane_clean.html"
+                st_no_speed = bbx_ctl.collect_status(str(self.workspace), include_speed=False)
+                self.assertNotIn("speed_metrics", st_no_speed)
+                for html in (bbx_ctl.build_inline_html({**st_no_speed, "speed_metrics": sm}),
+                             bbx_ctl.build_side_pane_html({**st_no_speed, "speed_metrics": sm})):
+                    self.assertNotIn("speed_metrics", html)
+                    self.assertNotIn("reviewer_run", html)
+        finally:
+            thread.join(timeout=2.0)
+            srv.close()
+            shutil.rmtree(sock_dir, ignore_errors=True)
+
         self.assertTrue(sm["pool_running"])
-        self.assertEqual(sm["live_turns"], fake_live)
-        self.assertEqual(sm["summary"]["sample_count"], 2)
-        self.assertEqual(sm["summary"]["latest_tok_per_sec"], 40.0)
+        self.assertEqual(sm["live_count"], 9)
+        self.assertEqual(sm["live_tok_per_sec"], 90.0)
+        self.assertEqual(len(sm["live_turns"]), 8)
+        self.assertEqual(sm["summary"]["sample_count"], 3)
+        self.assertEqual(sm["summary"]["latest_tok_per_sec"], 0.0)
         self.assertEqual(sm["summary"]["avg_tok_per_sec"], 60.0)
         self.assertEqual(sm["summary"]["median_tok_per_sec"], 60.0)
-        self.assertEqual(sm["summary"]["avg_duration_ms"], 15000)
+        self.assertEqual(sm["summary"]["avg_duration_ms"], 11000)
         self.assertEqual(sm["summary"]["pool_hit_rate"], 50.0)
         self.assertEqual(sm["summary"]["total_output_tokens"], 1000)
-        self.assertEqual(len(sm["recent_runs"]), 2)
-        self.assertFalse(sm["recent_runs"][0]["ok"])
-        self.assertTrue(sm["recent_runs"][1]["current_repo"])
+        self.assertEqual(sm["recent_runs"][0]["ts"], "")
+        self.assertEqual(sm["recent_runs"][0]["effort"], "")
+        self.assertEqual(sm["recent_runs"][0]["tier"], "")
+        self.assertTrue(sm["recent_runs"][2]["current_repo"])
+
+        # Unreadable events dir must not crash status collection
+        with patch.dict(os.environ, self.env, clear=False), \
+                patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
+            degraded = bbx_ctl.collect_throughput(str(self.workspace))
+        self.assertEqual(degraded["recent_runs"], [])
 
     def test_run_net_speed_parses_curl_metrics_and_errors(self):
+        clean_env = {"CODEX_BLACKBOX_SELFTEST": ""}
         ok_proc = subprocess.CompletedProcess(
             args=["curl"], returncode=0, stdout="200 0.032 0.085 12500000 1000000\n", stderr=""
         )
-        with patch.object(bbx_ctl.subprocess, "run", return_value=ok_proc) as mocked:
+        with patch.dict(os.environ, clean_env, clear=False), \
+                patch.object(bbx_ctl.subprocess, "run", return_value=ok_proc) as mocked:
             res = bbx_ctl.run_net_speed()
         argv = mocked.call_args.args[0]
+        self.assertEqual(argv[1], "-q")
         self.assertNotIn("-L", argv)
         self.assertIn("--proto", argv)
         self.assertEqual(argv[argv.index("--proto") + 1], "=https")
@@ -396,19 +493,21 @@ for (const mode of ['paused', 'active']) {
         self.assertEqual(res["down_mbps"], 100.0)
         self.assertEqual(res["bytes"], 1000000)
 
-        empty_proc = subprocess.CompletedProcess(
-            args=["curl"], returncode=0, stdout="200 0.01 0.02 0 0\n", stderr=""
-        )
-        with patch.object(bbx_ctl.subprocess, "run", return_value=empty_proc):
-            self.assertEqual(bbx_ctl.run_net_speed(), {"ok": False, "error": "NET_SPEED_HTTP_ERROR"})
+        for bad_out in ("302 0.01 0.02 5000 125\n", "200 0.01 0.02 5000 125\n", "200 0.01 0.02 0 0\n"):
+            bad_proc = subprocess.CompletedProcess(args=["curl"], returncode=0, stdout=bad_out, stderr="")
+            with patch.dict(os.environ, clean_env, clear=False), \
+                    patch.object(bbx_ctl.subprocess, "run", return_value=bad_proc):
+                self.assertEqual(bbx_ctl.run_net_speed(), {"ok": False, "error": "NET_SPEED_HTTP_ERROR"})
 
-        self.assertEqual(
-            bbx_ctl.run_net_speed(url="http://example.invalid/test"),
-            {"ok": False, "error": "NET_SPEED_INVALID_URL"},
-        )
+        with patch.dict(os.environ, clean_env, clear=False):
+            self.assertEqual(
+                bbx_ctl.run_net_speed(url="http://example.invalid/test"),
+                {"ok": False, "error": "NET_SPEED_INVALID_URL"},
+            )
 
         timeout_proc = subprocess.CompletedProcess(args=["curl"], returncode=28, stdout="", stderr="timeout")
-        with patch.object(bbx_ctl.subprocess, "run", return_value=timeout_proc):
+        with patch.dict(os.environ, clean_env, clear=False), \
+                patch.object(bbx_ctl.subprocess, "run", return_value=timeout_proc):
             err = bbx_ctl.run_net_speed()
         self.assertEqual(err, {"ok": False, "error": "NET_SPEED_TIMEOUT"})
 
@@ -439,12 +538,24 @@ for (const mode of ['paused', 'active']) {
         with patch.object(bbx_pool_turn.time, "monotonic", return_value=100.1):
             warmup = turn.snapshot()
         self.assertEqual(warmup["tok_per_sec"], 0.0)
-        turn.tool_exec_sec = 2.0
-        turn.command_exec_started = 105.0
+
+        # Replay overlapping mcpToolCall [101, 104] and commandExecution [103, 105] -> union busy = 4s
+        with patch.object(bbx_pool_turn.time, "monotonic", return_value=101.0):
+            turn.item({"type": "mcpToolCall", "id": "m1"}, False)
+        with patch.object(bbx_pool_turn.time, "monotonic", return_value=102.0):
+            mid = turn.snapshot()
+        self.assertTrue(mid["in_tool"])
+        self.assertEqual(mid["gen_ms"], 1000)
+        with patch.object(bbx_pool_turn.time, "monotonic", return_value=103.0):
+            turn.item({"type": "commandExecution", "id": "c1"}, False)
+        with patch.object(bbx_pool_turn.time, "monotonic", return_value=104.0):
+            turn.item({"type": "mcpToolCall", "id": "m1"}, True)
+        with patch.object(bbx_pool_turn.time, "monotonic", return_value=105.0):
+            turn.item({"type": "commandExecution", "id": "c1"}, True)
         turn.metrics["output_tokens"] = 400
         with patch.object(bbx_pool_turn.time, "monotonic", return_value=107.0):
             snap = turn.snapshot()
-        self.assertTrue(snap["in_tool"])
+        self.assertFalse(snap["in_tool"])
         self.assertEqual(snap["elapsed_ms"], 7000)
         self.assertEqual(snap["gen_ms"], 3000)
         self.assertEqual(snap["output_tokens"], 400)

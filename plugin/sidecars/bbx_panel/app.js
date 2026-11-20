@@ -15,6 +15,8 @@
     busy: false,
     activeTab: 'atlas',
     status: null,
+    statusSeq: 0,
+    inFlightRefresh: null,
     lastSpeedJson: '',
     netSpeed: null,
     netTesting: false,
@@ -272,9 +274,12 @@
     const liveTurns = Array.isArray(m.live_turns) ? m.live_turns : [];
     const summary = m.summary || {};
     const recentRuns = Array.isArray(m.recent_runs) ? m.recent_runs : [];
-    const hasLive = liveTurns.length > 0;
+    const liveCount = Math.max(Number(m.live_count) || 0, liveTurns.length);
+    const hasLive = liveCount > 0;
     const liveTps = hasLive
-      ? liveTurns.reduce((acc, t) => acc + (Number(t.tok_per_sec) || 0), 0)
+      ? (typeof m.live_tok_per_sec === 'number'
+        ? m.live_tok_per_sec
+        : liveTurns.reduce((acc, t) => acc + (Number(t.tok_per_sec) || 0), 0))
       : 0;
 
     // 1. Codex 吞吐主卡
@@ -289,7 +294,7 @@
     const poolPill = document.createElement('span');
     if (hasLive) {
       poolPill.className = 'pill ok';
-      poolPill.textContent = `LIVE · ${liveTurns.length} 在途`;
+      poolPill.textContent = `LIVE · ${liveCount} 在途`;
     } else if (m.pool_running) {
       poolPill.className = 'pill ok';
       poolPill.textContent = '常驻池就绪';
@@ -303,7 +308,8 @@
     heroRow.className = 'speed-hero';
     const valEl = document.createElement('span');
     valEl.className = 'speed-value' + (hasLive ? ' live' : '');
-    const primaryTps = hasLive ? liveTps : (Number(summary.latest_tok_per_sec) || 0);
+    const latestTps = Number(summary.latest_tok_per_sec) || 0;
+    const primaryTps = hasLive ? liveTps : latestTps;
     valEl.textContent = primaryTps > 0 ? primaryTps.toFixed(1) : '--';
     const unitEl = document.createElement('span');
     unitEl.className = 'speed-unit';
@@ -313,9 +319,11 @@
     const heroDesc = document.createElement('div');
     heroDesc.className = 'muted-line';
     if (hasLive) {
-      heroDesc.textContent = '实时在途生成速率（已扣除工具执行耗时，每 2s 动态刷新）';
-    } else if (summary.sample_count > 0) {
+      heroDesc.textContent = '基于最近 usage 的在途累计均速（已扣除工具耗时，每 2s 动态刷新）';
+    } else if (summary.sample_count > 0 && latestTps > 0) {
       heroDesc.textContent = `最近一次编队输出速率 · 近 ${summary.sample_count} 次统计`;
+    } else if (summary.sample_count > 0) {
+      heroDesc.textContent = `最近一次运行无输出测速 · 近 ${summary.sample_count} 次统计`;
     } else {
       heroDesc.textContent = '暂无编队运行记录，派发任务后将自动动态统计。';
     }
@@ -345,7 +353,7 @@
       lHead.className = 'item-head';
       const lTitle = document.createElement('span');
       lTitle.className = 'mono-title';
-      lTitle.textContent = '在途编队';
+      lTitle.textContent = liveCount > liveTurns.length ? `在途编队（展示前 ${liveTurns.length}/${liveCount}）` : '在途编队';
       lHead.appendChild(lTitle);
       liveCard.appendChild(lHead);
 
@@ -580,9 +588,12 @@
     if (speedBadge) {
       const sm = s.speed_metrics || {};
       const liveTurns = Array.isArray(sm.live_turns) ? sm.live_turns : [];
-      const liveTps = liveTurns.reduce((acc, t) => acc + (Number(t.tok_per_sec) || 0), 0);
+      const liveCount = Math.max(Number(sm.live_count) || 0, liveTurns.length);
+      const liveTps = typeof sm.live_tok_per_sec === 'number'
+        ? sm.live_tok_per_sec
+        : liveTurns.reduce((acc, t) => acc + (Number(t.tok_per_sec) || 0), 0);
       const latestTps = Number(sm.summary?.latest_tok_per_sec) || 0;
-      if (liveTurns.length > 0) {
+      if (liveCount > 0) {
         speedBadge.textContent = liveTps > 0 ? `${Math.round(liveTps)} t/s` : 'LIVE';
         speedBadge.classList.add('live');
       } else {
@@ -596,20 +607,29 @@
     renderSpeed(s.speed_metrics);
   }
 
-  async function refreshStatus() {
-    const previousStatus = state.status;
-    try {
-      const res = await postApi('/api/status');
-      if (!state.busy && state.status === previousStatus && res?.ok && res.status) {
-        renderStatus(res.status);
-        return true;
+  function refreshStatus() {
+    if (state.inFlightRefresh) return state.inFlightRefresh;
+    const reqSeq = ++state.statusSeq;
+    const p = (async () => {
+      try {
+        const res = await postApi('/api/status');
+        if (!state.busy && state.statusSeq === reqSeq && res?.ok && res.status) {
+          renderStatus(res.status);
+          return true;
+        }
+      } catch {
+        if (!state.busy && state.statusSeq === reqSeq && !state.status) {
+          $('ws-desc').textContent = '连接本地侧车失败，正在自动重试…';
+        }
+      } finally {
+        if (state.inFlightRefresh === p) {
+          state.inFlightRefresh = null;
+        }
       }
-    } catch {
-      if (!state.busy && state.status === previousStatus) {
-        $('ws-desc').textContent = '连接本地侧车失败，正在自动重试…';
-      }
-    }
-    return false;
+      return false;
+    })();
+    state.inFlightRefresh = p;
+    return p;
   }
 
   function setBusy(busy) {
@@ -622,6 +642,7 @@
   async function switchMode(targetMode, msg) {
     if (state.busy || !state.status?.has_workspace) return;
     setBusy(true);
+    state.statusSeq += 1;
     try {
       const res = await postApi('/api/toggle', { mode: targetMode });
       if (res?.ok && res.status) {
@@ -645,6 +666,7 @@
   $('scan-btn').addEventListener('click', async () => {
     if (state.busy) return;
     setBusy(true);
+    state.statusSeq += 1;
     const btn = $('scan-btn');
     const orig = btn.textContent;
     btn.textContent = '扫描中…';
@@ -675,7 +697,8 @@
 
   function scheduleNextPoll() {
     if (state.pollTimer) clearTimeout(state.pollTimer);
-    const hasLive = (state.status?.speed_metrics?.live_turns || []).length > 0;
+    const sm = state.status?.speed_metrics || {};
+    const hasLive = Math.max(Number(sm.live_count) || 0, (sm.live_turns || []).length) > 0;
     const delay = state.activeTab === 'speed' && hasLive ? LIVE_POLL_MS : POLL_MS;
     state.pollTimer = setTimeout(async () => {
       if (!document.hidden && !state.busy && !state.netTesting) {

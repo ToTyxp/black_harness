@@ -51,9 +51,9 @@ class PoolUnavailable(ConnectionError):
     pass
 
 
-def socket_exchange(config, request, timeout):
+def socket_exchange(config, request, timeout, connect_timeout=HANDSHAKE_SEC):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(HANDSHAKE_SEC)
+        client.settimeout(connect_timeout)
         try:
             state = read_json(config / STATE, {})
             path = Path(state["socket_path"])
@@ -65,15 +65,15 @@ def socket_exchange(config, request, timeout):
         except (OSError, KeyError, TypeError) as exc:
             raise PoolUnavailable("Codex pool is offline") from exc
         client.sendall((json.dumps({**request, "token": state["token"]}, ensure_ascii=False) + "\n").encode())
-        if timeout != HANDSHAKE_SEC:
+        if timeout != connect_timeout:
             client.settimeout(timeout)
         with client.makefile("rb") as stream:
             return json.loads(stream.readline(MESSAGE_LIMIT))
 
 
-def control(config, action):
+def control(config, action, timeout=HANDSHAKE_SEC):
     try:
-        return socket_exchange(config, {"action": action}, HANDSHAKE_SEC)
+        return socket_exchange(config, {"action": action}, timeout, connect_timeout=min(HANDSHAKE_SEC, timeout))
     except (OSError, KeyError, ValueError):
         return {"running": False}
 
