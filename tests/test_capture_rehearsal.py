@@ -1,5 +1,6 @@
 """Tests for the isolated capture rehearsal."""
 
+from collections import defaultdict
 from contextlib import contextmanager, nullcontext, redirect_stdout
 import hashlib
 import io
@@ -9,6 +10,7 @@ from pathlib import Path
 import socket
 import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -18,6 +20,7 @@ from unittest.mock import Mock, patch
 from scripts.bbx_capture import CaptureWriter
 from scripts.bbx_capture import rehearsal
 from scripts.bbx_capture import rehearsal_gateway as gateway_module
+from scripts.bbx_capture.audit_contract import BUNDLE_SCHEMA, MODE_REHEARSAL, RULE_SPECS
 from scripts.bbx_capture.rehearsal_gateway import _service, observe_eviction, seed_live_proxy_discovery, start_gateway
 from scripts.bbx_capture.rehearsal_sandbox import (
     Sandbox, WRAPPER, configure_codex, fingerprint_host, pollution_evidence, require_private_location,
@@ -355,6 +358,108 @@ class TestRehearsalCLI(unittest.TestCase):
         self.assertIn("fixture-bundle", output.getvalue())
         self.assertIn("总状态 失败", output.getvalue())
         self.assertIn("G1_ORCHESTRATION PASS=2, FAIL=1", output.getvalue())
+
+
+class TestOfflineRehearsal(unittest.TestCase):
+    def test_offline_rehearsal_end_to_end_bundle(self):
+        self._require_host_capabilities()
+        with tempfile.TemporaryDirectory(prefix="bbx-rehearsal-e2e-") as directory:
+            bundle = Path(directory).resolve() / "bundle"
+            result = rehearsal.run_rehearsal(plugin_root=ROOT / "plugin", out_dir=bundle, run_audit=False)
+            frames = defaultdict(list)
+            for line in (bundle / "capture.jsonl").read_bytes().splitlines():
+                frame = json.loads(line)
+                frames[frame["event"]].append(frame)
+            self.assertEqual(result["exit_code"], 0, frames.get("workflow_error"))
+            self.assertIsNone(result["report"])
+            self.assertEqual(Path(result["bundle_dir"]), bundle)
+            self.assertEqual(stat.S_IMODE(bundle.stat().st_mode), 0o700)
+            for name in ("capture.jsonl", "manifest.json"):
+                self.assertEqual(stat.S_IMODE((bundle / name).stat().st_mode), 0o600)
+            manifest = result["manifest"]
+            self.assertEqual(json.loads((bundle / "manifest.json").read_bytes()), manifest)
+            self.assertEqual((manifest["schema"], manifest["mode"]), (BUNDLE_SCHEMA, MODE_REHEARSAL))
+            self.assertIs(manifest["host_zero_pollution"]["clean"], True)
+            self.assertEqual(frames["host_zero_pollution"][0]["payload"], manifest["host_zero_pollution"])
+            sandbox = Path(manifest["sandbox_meta"]["root"])
+            home = Path(manifest["sandbox_meta"]["home"])
+            self.assertEqual(home, sandbox / "home")
+            require_private_location(home)
+            self.assertFalse(sandbox.exists())
+            self._check_evidence(frames, manifest, sandbox)
+
+    def _require_host_capabilities(self):
+        try:
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+        except PermissionError:
+            self.skipTest("当前沙箱禁止绑定回环端口，需在允许回环监听的宿主机执行")
+        executor = Path("/usr/bin/sandbox-exec")
+        if executor.is_file():
+            probe = subprocess.run(
+                [executor, "-p", "(version 1)(allow default)(deny network*)(deny file-write*)", "/usr/bin/true"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if probe.returncode and any(reason in probe.stderr.lower()
+                                        for reason in ("operation not permitted", "permission denied")):
+                self.skipTest("当前沙箱禁止嵌套 sandbox-exec，无法验证 Git 隔离导入")
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+        try:
+            fingerprint_host(Path.home().resolve())
+        except PermissionError:
+            self.skipTest("当前沙箱禁止读取宿主零污染指纹")
+
+    def _check_evidence(self, frames, manifest, sandbox):
+        aliases = {
+            "transcript_or_hook": ("pre_tool_use",), "pre_tool_use_or_transcript": ("pre_tool_use",),
+            "batch_lifecycle": ("child_create", "squad_create", "stage_agile", "land_batch"),
+            "rpc_thread_start": ("rpc_in", "prompt_isolation_check"), "rpc_readonly_thread": ("prompt_isolation_check",),
+            "salvage_or_recast_check": ("salvage_check", "recast_check"), "timeline_metrics": ("summary",),
+        }
+        for rule in RULE_SPECS:
+            with self.subTest(rule=rule.id):
+                for evidence in rule.required_evidence:
+                    if evidence == "expected_prompts":
+                        self.assertEqual(set(manifest[evidence]), {"worker_sha256", "reviewer_sha256"})
+                    else:
+                        for event in aliases.get(evidence, (evidence,)):
+                            self.assertIn(event, frames)
+        checks = {
+            "main_checkout_check": ("clean",), "rpc_initialize": ("pool_reused",), "rpc_turns": ("attributed",),
+            "rpc_approvals": ("scope_independent",), "prompt_isolation_check": ("catalog_clean", "pool_reused"),
+            "blind_review_check": ("outside_target", "no_cross_reference", "target_unchanged"),
+            "verify_sha": ("passed",), "human_approval": ("approved",), "child_merge": ("fast_forward",),
+            "publish_release": ("main_clean", "readonly_locked", "rules_whitelist_exact", "link_matches"),
+            "artifact_snapshot": ("has_scope", "has_dispatch", "has_receipt"), "salvage_check": ("continuation_passed",),
+            "recast_check": ("reset_to_base", "notes_preserved", "recast_archive"), "pre_tool_use": ("passed",),
+            "post_tool_use": ("success_logged", "raw_diag_local"), "stop": ("event_logged",),
+            "check_staged_case": ("passed",), "triage_outbound_check": tuple(OUTBOUND_CHECKS),
+            "gateway_probe_result": ("passed", "ws_handshake_101", "sec_websocket_accept_valid"),
+            "gateway_reject_check": ("passed",), "gateway_evict_check": ("passed", "evicted"), "summary": ("passed",),
+        }
+        for event, fields in checks.items():
+            self.assertIn(event, frames)
+            for frame in frames[event]:
+                with self.subTest(event=event, seq=frame["seq"]):
+                    for field in fields:
+                        self.assertIs(frame["payload"][field], True, field)
+        self.assertEqual(len(frames["check_staged_case"]), 5)
+        self.assertTrue(any(frame["payload"]["method"] == "thread/start" for frame in frames["rpc_in"]))
+        probe = frames["gateway_probe_result"][0]["payload"]
+        self.assertEqual((probe["selected_bridge"], probe["websocket_status_code"]), ("xingyun", 101))
+        for upstream in ("xingyun", "clash"):
+            self.assertEqual(probe["probe_http_status_codes"][upstream][gateway_module.WS_PATH], 401)
+        eviction = frames["gateway_evict_check"][0]["payload"]
+        self.assertIn(eviction["observation"], {"eof", "connection_reset"})
+        self.assertEqual(eviction["selected_bridge_after"], "clash")
+        release = frames["publish_release"][0]["payload"]
+        self.assertRegex(release["gateway_label"], rf"^com\.codex-blackbox\.capture-test\.{os.getpid()}\.[0-9a-f]{{12}}$")
+        self.assertTrue(Path(release["plist_dir"]).is_relative_to(sandbox))
+        self.assertEqual(set(release["rules_files"]), {"GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md"})
+        self.assertIs(frames["triage_outbound_check"][0]["redacted"], False)
+        self.assertIs(frames["capture_redaction"][0]["redacted"], True)
+        self.assertGreater(manifest["summary"]["metrics"]["sample_count"], 0)
 
 
 if __name__ == "__main__":
