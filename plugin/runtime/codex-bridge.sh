@@ -412,14 +412,22 @@ PY
 
     prepare_gateway_and_codex_home "${SESSION_ID:-none}"
     TASK_TMP_REAL=$(ensure_safe_task_tmp "$WT_REAL")
+    if [ "$IS_DISPATCH_JSON" = "1" ]; then
+      python3 -B - "$PROMPT_FILE" "$TASK_TMP_REAL" "$PLUGIN_ROOT/scripts" <<'PY'
+import json, os, sys
+
+sys.path.insert(0, sys.argv[3])
+from bbx_schema import _atomic_write_json
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    scope = json.load(source)["scope"]
+_atomic_write_json(os.path.join(sys.argv[2], "scope.json"), scope)
+PY
+    fi
     EFFECTIVE_PROMPT=$(build_effective_worker_prompt "$HOST_RUN_TMP" "$PROMPT_FILE" "$IS_DISPATCH_JSON")
     PRIV_OUT="$HOST_RUN_TMP/raw_last_message.out"
     SID_CAPTURE="$HOST_RUN_TMP/captured_session.txt"
     REPO_REAL=$(printf '%s' "$WT_META_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("repo_real", ""))')
-    if [ "$TIER" = "astra" ]; then
-      . "$SCRIPT_DIR/gate/astra-escalation.sh"
-      record_astra_escalation_external "$WT_META_JSON"
-    fi
 
     set -- --codex "$CODEX_EXE" --role "$TIER" --cwd "$WT_REAL" --repo "$REPO_REAL" --session "$SESSION_ID" \
       --prompt "$EFFECTIVE_PROMPT" --output "$PRIV_OUT" --sid-out "$SID_CAPTURE"
