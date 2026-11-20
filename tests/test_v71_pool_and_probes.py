@@ -14,9 +14,9 @@ import unittest
 from unittest.mock import patch
 
 if __package__:
-    from .test_v71_prompt_and_schemas import BASE_SHA, legacy_dispatch, legacy_receipt
+    from .test_v71_prompt_and_schemas import BASE_SHA, legacy_dispatch, legacy_receipt, prepare_publisher_checkout
 else:
-    from test_v71_prompt_and_schemas import BASE_SHA, legacy_dispatch, legacy_receipt
+    from test_v71_prompt_and_schemas import BASE_SHA, legacy_dispatch, legacy_receipt, prepare_publisher_checkout
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugin"
@@ -699,22 +699,9 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
     def test_publisher_rules_permissions_and_daemon_rotation(self):
         self.assertEqual(self.worker("hello").returncode, 0)
         checkout = self.root / "publisher"
-        release = checkout / "plugin"
-        for sub in ("rules", "runtime", "scripts"):
-            (release / sub).mkdir(parents=True, exist_ok=True)
-        (checkout / "scripts").mkdir()
-        shutil.copyfile(ROOT / "scripts" / "publish-plugin-release.sh", checkout / "scripts" / "publish-plugin-release.sh")
+        release = prepare_publisher_checkout(checkout, self.pool_script)
         for name in ("GEMINI.md", "WORKFLOWS.md", "extra.md"):
             (release / "rules" / name).touch()
-        for name in ("plugin.json", "hooks.json"):
-            (release / name).write_text("{}")
-        for path in RUNTIME.glob("bbx_pool*.py"):
-            shutil.copyfile(path, release / "runtime" / path.name)
-        shutil.copyfile(self.pool_script, release / "runtime" / "bbx_codex_pool.py")
-        shutil.copyfile(PLUGIN / "scripts" / "bbx_schema.py", release / "scripts" / "bbx_schema.py")
-        (release / "scripts" / "codex_net_gateway.py").write_text("def clean_gateway_proxy_env(*args): return {}\n")
-        (release / "scripts" / "triage_mailer.py").write_text(
-            "from bbx_schema import get_config_dir\ndef ensure_triage_env_template(path): return path\n")
         ctl = self.root / "launchctl"
         ctl.write_text("#!/bin/sh\nexit 1\n")
         ctl.chmod(0o700)

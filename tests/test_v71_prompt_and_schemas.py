@@ -2,6 +2,7 @@
 
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -53,6 +54,25 @@ def legacy_receipt():
         "verification": {"executed": True, "command": "pytest", "exit_code": 0, "checks": []},
         "risks": [],
     }
+
+
+def prepare_publisher_checkout(checkout, pool_script):
+    release = checkout / "plugin"
+    for sub in ("rules", "runtime", "scripts"):
+        (release / sub).mkdir(parents=True, exist_ok=True)
+    (checkout / "scripts").mkdir()
+    publisher = "publish-plugin-release.sh"
+    shutil.copyfile(PLUGIN_ROOT.parent / "scripts" / publisher, checkout / "scripts" / publisher)
+    for name in ("plugin.json", "hooks.json"):
+        (release / name).write_text("{}")
+    for path in (PLUGIN_ROOT / "runtime").glob("bbx_pool*.py"):
+        shutil.copyfile(path, release / "runtime" / path.name)
+    shutil.copyfile(pool_script, release / "runtime" / "bbx_codex_pool.py")
+    shutil.copyfile(PLUGIN_ROOT / "scripts" / "bbx_schema.py", release / "scripts" / "bbx_schema.py")
+    (release / "scripts" / "codex_net_gateway.py").write_text("def clean_gateway_proxy_env(*args): return {}\n")
+    (release / "scripts" / "triage_mailer.py").write_text(
+        "from bbx_schema import get_config_dir\ndef ensure_triage_env_template(path): return path\n")
+    return release
 
 
 class TestV71PromptZones(unittest.TestCase):
