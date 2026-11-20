@@ -87,16 +87,25 @@ def has_subagent_marker(text: str) -> bool:
 
 def authenticate_session(payload: dict) -> Tuple[str, Optional[dict], str]:
     """Grant coordinator status only for a positively identified root session."""
+    transcript_path = str(payload.get("transcriptPath") or "").strip()
+    identity = _authenticate_transcript(transcript_path) if transcript_path else None
+    if identity is not None and identity[0] != "untrusted":
+        return identity
+
     last_in = str(payload.get("lastUserInput") or "")
     direct_lock = parse_lock_from_entry_text(last_in)
     if direct_lock:
         return "locked", direct_lock, ""
+    if identity is not None:
+        return identity
     if has_subagent_marker(last_in):
         return "untrusted", None, "Malformed lock or unauthenticated subagent message."
-
-    transcript_path = str(payload.get("transcriptPath") or "").strip()
-    if not transcript_path and last_in.strip():
+    if last_in.strip():
         return "coordinator", None, ""
+    return "untrusted", None, "Session transcript and user input are missing."
+
+
+def _authenticate_transcript(transcript_path: str) -> Tuple[str, Optional[dict], str]:
     if not os.path.isfile(transcript_path):
         return "untrusted", None, "Session transcript is missing or unreadable."
     try:
@@ -156,7 +165,7 @@ GIT_OPTIONS_WITH_VALUE = {
 }
 HOST_COMMANDS = {"sudo", "launchctl", "security", "osascript"}
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
-QUOTA_ERROR = re.compile(r"\b(?:RESOURCE_EXHAUSTED|code\s*:?\s*429)\b", re.I)
+QUOTA_ERROR = re.compile(r"\b(?:RESOURCE_EXHAUSTED|code\s*[:=]?\s*429)\b", re.I)
 
 
 def expand_path(path: str, variables: dict) -> str:
@@ -198,7 +207,10 @@ def shell_segments(source: str):
                 sub[1] or sub[2] for sub in SUBSTITUTION.finditer(raw)
                 if not any(start <= sub.start() < end for start, end in literals)
             )
-            parsed = shlex.split(raw.replace("\\\n", ""))
+            try:
+                parsed = shlex.split(raw.replace("\\\n", ""))
+            except ValueError:
+                parsed = [raw]
             if not parsed:
                 continue
             token = parsed[0]
@@ -259,7 +271,8 @@ def git_subcommand(args: list[str]) -> str:
 
 
 def host_removal(path: str, cwd: str) -> bool:
-    roots = {"/", os.path.expanduser("~"), "/Users"}
+    home = os.path.expanduser("~")
+    roots = {"/", home, os.path.realpath(home), "/Users"}
     for form in path_forms(path, cwd):
         if form in roots:
             return True
@@ -293,6 +306,32 @@ def shell_write_targets(exe: str, args: list[str]) -> list[str]:
     if exe in {"sed", "perl", "ruby"} and any(re.match(r"^-[a-zA-Z]*i", arg) for arg in args):
         return operands
     return []
+
+
+def _python_operands(args: list[str], variables: dict) -> tuple[str, list[str]]:
+    """Find the script, module or inline code after interpreter options."""
+    index = 0
+    while index < len(args):
+        raw = args[index]
+        arg = expand_path(raw, variables)
+        if arg == "--":
+            return "", args[index + 1:]
+        if arg == "-" or not arg.startswith("-"):
+            return "", args[index:]
+        if arg.startswith("--"):
+            index += 2 if arg == "--check-hash-based-pycs" else 1
+            continue
+        for offset, option in enumerate(arg[1:], start=2):
+            if option in "cm":
+                value = raw[offset:] if raw.startswith(arg[:offset]) else arg[offset:]
+                operands = args[index + 1:]
+                return f"-{option}", [value, *operands] if value else operands
+            if option in "WX":
+                if offset == len(arg):
+                    index += 1
+                break
+        index += 1
+    return "", []
 
 
 def python_paths(source: str, argv: list[str]):
@@ -389,16 +428,22 @@ def command_denial(source: str, cwd: str, roots: set[str], non_root: bool) -> st
                 is_python = re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", exe)
                 if exe in SHELLS or is_python or exe in {"source", "."}:
                     shell = exe in SHELLS
-                    operand = next((i for i, arg in enumerate(args) if arg == "-" or not arg.startswith("-")), len(args))
-                    flag = args[operand - 1] if operand else ""
+                    if is_python:
+                        flag, operands = _python_operands(command[1:], variables)
+                    else:
+                        operand = next((i for i, arg in enumerate(args) if arg == "-" or not arg.startswith("-")), len(args))
+                        flag = args[operand - 1] if operand else ""
+                        operands = command[operand + 1:]
                     inline = flag == "-c" or (shell and re.fullmatch(r"-[a-z]*c[a-z]*", flag))
-                    if inline and operand < len(args):
-                        bodies.append(command[operand + 1])
-                    script_args = args[operand + 1:]
-                    if not inline and operand < len(args):
-                        exe, args = os.path.basename(args[operand]), args[operand + 1:]
-                        if flag == "-m":
-                            exe += ".py"
+                    script_args = [expand_path(arg, variables) for arg in operands[1:]]
+                    if operands:
+                        if inline:
+                            bodies.append(operands[0])
+                        else:
+                            exe = os.path.basename(expand_path(operands[0], variables))
+                            args = script_args
+                            if flag == "-m":
+                                exe += ".py"
                     if shell:
                         nested.extend(bodies)
                     elif is_python:
