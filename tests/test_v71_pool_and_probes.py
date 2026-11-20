@@ -10,7 +10,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -236,7 +235,7 @@ class TestTurnMetrics(unittest.TestCase):
         self.assertEqual(result["metrics"]["tok_per_sec"], 2_000.0)
 
 
-class TestPoolAndProbes(unittest.TestCase):
+class PoolFixture:
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="bbx-pool-test-")
         self.addCleanup(self.temp.cleanup)
@@ -349,41 +348,8 @@ resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
     def session(self):
         return json.loads(self.reg.read_text())["codex_session_id"]
 
-    def test_sterile_home_catalog_and_matching_gateway_env(self):
-        from bbx_pool_home import clean_gateway_proxy_env
 
-        for name in ("skills", "memories", "sessions"):
-            (self.source / name).mkdir()
-        for name in ("auth.json", "version.json", "config.toml"):
-            (self.source / name).write_text("{}")
-        proxy = clean_gateway_proxy_env(self.gateway["bind_host"], self.gateway["bridge_port"])
-        (self.source / ".env").write_text("".join(f"{k}={v}\n" for k, v in proxy.items()))
-        source_sessions = self.source / "sessions"
-        (source_sessions / "personal-session").touch()
-        result = self.worker("stream")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        home = self.config / "codex-home"
-        self.assertTrue((home / "sessions").is_dir())
-        self.assertFalse((home / "sessions").is_symlink())
-        self.assertFalse((home / "sessions" / "personal-session").exists())
-        self.assertTrue((home / "auth.json").is_file())
-        self.assertFalse((home / "auth.json").is_symlink())
-        self.assertTrue((home / "version.json").is_file())
-        for name in ("skills", "memories", "models_cache.json"):
-            self.assertFalse((home / name).exists())
-        model = json.loads((home / "catalog_sanitized.json").read_text())["models"][0]
-        self.assertEqual(model["input_modalities"], ["text"])
-        self.assertEqual(model["additional_speed_tiers"], ["ultrafast", "fast"])
-        self.assertEqual([value for key, value in model.items() if key.startswith("include_")], [False] * 3)
-        config = tomllib.loads((home / "config.toml").read_text())
-        self.assertEqual(config["default_permissions"], "bbx_isolated")
-        self.assertEqual(config["shell_environment_policy"], {"inherit": "core"})
-        self.assertEqual(config["agents"], {"max_depth": 1, "max_threads": 3})
-        filesystem = config["permissions"]["bbx_isolated"]["filesystem"]
-        self.assertEqual(filesystem["~/.codex"], "none")
-        self.assertEqual(filesystem["~/.gemini/antigravity"], "none")
-        self.assertEqual((home / ".env").read_text(), (self.source / ".env").read_text())
-
+class TestPoolAndProbes(PoolFixture, unittest.TestCase):
     def test_stale_catalog_schedules_one_background_refresh(self):
         old = time.time() - 7 * 60 * 60
         os.utime(self.cache, (old, old))
@@ -686,23 +652,6 @@ resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
         self.assertEqual(summary["git_stat"], "0 files changed")
         self.assertEqual(summary["board"].splitlines()[2], "⚠️ 中文暗礁: 无；BLOCKED_ON_DEPENDENCY")
         self.assertEqual(json.loads((self.target / ".task-tmp" / "receipt.json").read_text()), receipt)
-
-    def test_silent_exec_fallback_has_same_feature_and_effort_settings(self):
-        (self.root / "rpc-disabled").touch()
-        output = self.root / "last-message.txt"
-        result = self.bridge_command("run-plan-audit", "--effort", "medium", self.reader_target, self.task("plan"), output)
-        self.assertEqual((result.returncode, result.stdout), (0, "fallback-final"), result.stderr)
-        self.assertEqual(output.read_text(), "fallback-final")
-        self.assertNotIn("intermediate", result.stderr)
-        argv = json.loads((self.root / "exec_args.json").read_text())
-        self.assertIn('service_tier="fast"', argv)
-        self.assertIn('model_reasoning_effort="medium"', argv)
-        self.assertFalse(any(arg.startswith("shell_environment_policy.set.TMPDIR=") for arg in argv))
-        self.assertFalse((self.reader_target / ".task-tmp").exists())
-        self.assertIn("view_image", argv)
-        self.assertIn("image_generation", argv)
-        self.assertTrue(any(arg.startswith("model_catalog_json=") for arg in argv))
-        self.assertGreater(self.stats()["suppressed_output_bytes"], 500)
 
     def test_review_delta_native_exec_and_resume_help(self):
         from bbx_pool_bridge import exec_arguments

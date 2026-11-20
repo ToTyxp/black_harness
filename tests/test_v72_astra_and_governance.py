@@ -1,8 +1,16 @@
+import json
 import os
 from pathlib import Path
 import sys
+import tomllib
 import unittest
 from unittest.mock import patch
+
+
+if __package__:
+    from .test_v71_pool_and_probes import PoolFixture
+else:
+    from test_v71_pool_and_probes import PoolFixture
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,6 +63,60 @@ class AstraReviewTests(unittest.TestCase):
             self.assertRegex(prompt, rf"`{column}`[^\n]*`无`")
         self.assertRegex(prompt, r"显式指定输出 Schema 时按该结构返回")
         self.assertNotRegex(prompt, r"\b(?:P[01](?:_BLOCKED)?|BLOCKED|PASS)\b|-100")
+
+
+class PoolPromptTests(PoolFixture, unittest.TestCase):
+    def test_sterile_home_catalog_and_matching_gateway_env(self):
+        from bbx_pool_home import clean_gateway_proxy_env
+
+        for name in ("skills", "memories", "sessions"):
+            (self.source / name).mkdir()
+        for name in ("auth.json", "version.json", "config.toml"):
+            (self.source / name).write_text("{}")
+        proxy = clean_gateway_proxy_env(self.gateway["bind_host"], self.gateway["bridge_port"])
+        (self.source / ".env").write_text("".join(f"{k}={v}\n" for k, v in proxy.items()))
+        source_sessions = self.source / "sessions"
+        (source_sessions / "personal-session").touch()
+        result = self.worker("stream")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        home = self.config / "codex-home"
+        self.assertTrue((home / "sessions").is_dir())
+        self.assertFalse((home / "sessions").is_symlink())
+        self.assertFalse((home / "sessions" / "personal-session").exists())
+        self.assertTrue((home / "auth.json").is_file())
+        self.assertFalse((home / "auth.json").is_symlink())
+        self.assertTrue((home / "version.json").is_file())
+        for name in ("skills", "memories", "models_cache.json"):
+            self.assertFalse((home / name).exists())
+        model = json.loads((home / "catalog_sanitized.json").read_text())["models"][0]
+        self.assertEqual(model["input_modalities"], ["text"])
+        self.assertEqual(model["additional_speed_tiers"], ["ultrafast", "fast"])
+        self.assertEqual([value for key, value in model.items() if key.startswith("include_")], [False] * 3)
+        config = tomllib.loads((home / "config.toml").read_text())
+        self.assertEqual(config["default_permissions"], "bbx_isolated")
+        self.assertEqual(config["shell_environment_policy"], {"inherit": "core"})
+        self.assertEqual(config["agents"], {"max_depth": 1, "max_threads": 3})
+        filesystem = config["permissions"]["bbx_isolated"]["filesystem"]
+        self.assertEqual(filesystem["~/.codex"], "none")
+        self.assertEqual(filesystem["~/.gemini/antigravity"], "none")
+        self.assertEqual((home / ".env").read_text(), (self.source / ".env").read_text())
+
+    def test_silent_exec_fallback_has_same_feature_and_effort_settings(self):
+        (self.root / "rpc-disabled").touch()
+        output = self.root / "last-message.txt"
+        result = self.bridge_command("run-plan-audit", "--effort", "medium", self.reader_target, self.task("plan"), output)
+        self.assertEqual((result.returncode, result.stdout), (0, "fallback-final"), result.stderr)
+        self.assertEqual(output.read_text(), "fallback-final")
+        self.assertNotIn("intermediate", result.stderr)
+        argv = json.loads((self.root / "exec_args.json").read_text())
+        self.assertIn('service_tier="fast"', argv)
+        self.assertIn('model_reasoning_effort="medium"', argv)
+        self.assertFalse(any(arg.startswith("shell_environment_policy.set.TMPDIR=") for arg in argv))
+        self.assertFalse((self.reader_target / ".task-tmp").exists())
+        self.assertIn("view_image", argv)
+        self.assertIn("image_generation", argv)
+        self.assertTrue(any(arg.startswith("model_catalog_json=") for arg in argv))
+        self.assertGreater(self.stats()["suppressed_output_bytes"], 500)
 
 
 class GovernanceTests(unittest.TestCase):
