@@ -680,6 +680,10 @@ def _verify_safe_symlink_in_commit(repo_dir: str, commit_sha: str, rel_path: str
     target = subprocess.check_output(
         ["git", "-C", repo_dir, "show", f"{commit_sha}:{rel_path}"], text=True, errors="replace"
     )
+    return _symlink_target_error(rel_path, target)
+
+
+def _symlink_target_error(rel_path: str, target: str) -> Optional[str]:
     if not target or target.startswith("/") or target.startswith("~"):
         return f"SYMLINK_ESCAPE: symlink '{rel_path}' points to absolute/home target {target!r}"
     joined = posixpath.normpath(posixpath.join(posixpath.dirname(rel_path), target))
@@ -1291,7 +1295,7 @@ def _cmd_audit_chain(args: argparse.Namespace) -> int:
     return 0
 
 
-def main() -> None:
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="BBX V7 Unified Schema & Security Validator")
     sub = ap.add_subparsers(dest="subcmd", required=True)
 
@@ -1332,8 +1336,11 @@ def main() -> None:
     p_tsk.add_argument("--repo", required=True)
     p_tsk.add_argument("--ref", required=True)
     p_tsk.add_argument("--path", required=True)
+    return ap
 
-    args = ap.parse_args()
+
+def main() -> None:
+    args = _build_parser().parse_args()
     try:
         if args.subcmd == "check-staged":
             sys.exit(_cmd_check_staged(args))
