@@ -341,6 +341,21 @@ def import_steps(repo, args):
                                       f"refs/bbx/imported/{meta['run_id']}/{meta['module_id']}"))
 
 
+def validate_note_destinations(wt, base, notes):
+    if not notes:
+        return
+    tree = git(wt, "ls-tree", "-r", "-t", "-z", base, stdout=subprocess.PIPE).stdout
+    tracked = {}
+    for entry in tree.rstrip(b"\0").split(b"\0"):
+        if entry:
+            meta, path = entry.split(b"\t", 1)
+            tracked[Path(os.fsdecode(path))] = meta.split()[1]
+    for _, dest in notes:
+        rel = dest.relative_to(wt)
+        if tracked.get(rel) == b"tree" or any(tracked.get(parent, b"tree") != b"tree" for parent in rel.parents):
+            reject("RECAST_NOTES_DENY", f"Baseline tree prevents restoring notes at {rel}", 66)
+
+
 def recast(repo, args):
     wt = Path(args.wt_dir).resolve()
     base = require_oid(args.base_sha)
@@ -372,6 +387,7 @@ def recast(repo, args):
                     saved = backup / str(len(notes))
                     shutil.copy2(wt / rel, saved, follow_symlinks=False)
                     notes.append((saved, wt / rel))
+            validate_note_destinations(wt, base, notes)
             shutil.rmtree(task_tmp)
             git(wt, "reset", "--hard", "--quiet", base)
             git(wt, "clean", "-fd", "--quiet")
@@ -382,8 +398,7 @@ def recast(repo, args):
                 if dest.parent.resolve() != dest.parent:
                     reject("RECAST_NOTES_DENY", f"Cannot restore notes through a symlink: {dest}", 66)
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                if dest.is_symlink():
-                    dest.unlink()
+                dest.unlink(missing_ok=True)
                 shutil.copy2(saved, dest, follow_symlinks=False)
         init_step_repo(repo, wt, base, module)
         meta.update(expected_head_sha=base, codex_session_id=None, active_dispatch_id=None)
