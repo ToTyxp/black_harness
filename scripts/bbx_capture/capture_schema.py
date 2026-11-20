@@ -22,6 +22,7 @@ _ASSIGNMENT = re.compile(r"^([ \t]*(?:export[ \t]+)?)([a-z_][\w]*)([ \t]*=[ \t]*
                          re.IGNORECASE | re.MULTILINE)
 _BEARER = re.compile(r"(\bBearer[ \t]+)[^\s\"',;<>\\]+", re.IGNORECASE)
 _SK_TOKEN = re.compile(r"\bsk-[a-zA-Z0-9_-]+")
+_JSON_LINE = re.compile(r"^[ \t]*[\[{][^\r\n]*", re.MULTILINE)
 _SYSTEM_PATHS = {Path(p) for p in ("/", "/tmp", "/var/tmp", "/dev/shm")}
 _SHARED_DIRECTORIES = _SYSTEM_PATHS | {p.resolve() for p in _SYSTEM_PATHS}
 
@@ -29,6 +30,17 @@ _SHARED_DIRECTORIES = _SYSTEM_PATHS | {p.resolve() for p in _SYSTEM_PATHS}
 def _secret_key(key):
     normalized = key.upper()
     return normalized in _SECRET_KEYS or normalized.endswith(_SECRET_SUFFIXES)
+
+
+def _redact_json_text(value):
+    try:
+        decoded = json.loads(value)
+    except (ValueError, RecursionError):
+        return value
+    sanitized, changed = redact_secrets(decoded)
+    if changed:
+        return json.dumps(sanitized, ensure_ascii=False)
+    return value
 
 
 def _redact_text(value):
@@ -39,16 +51,12 @@ def _redact_text(value):
         return prefix + key + separator + original
 
     # Raw fallback streams and output files can embed serialized protocol objects.
-    if value.lstrip().startswith(("{", "[")) and value != REDACTED:
-        try:
-            decoded = json.loads(value)
-        except ValueError:
-            pass
-        else:
-            sanitized, changed = redact_secrets(decoded)
-            if changed:
-                return json.dumps(sanitized, ensure_ascii=False), True
-    sanitized = _ASSIGNMENT.sub(assignment, value)
+    sanitized = value
+    if value.lstrip().startswith(("{", "[")):
+        sanitized = _redact_json_text(value)
+    if sanitized == value:
+        sanitized = _JSON_LINE.sub(lambda match: _redact_json_text(match[0]), value)
+    sanitized = _ASSIGNMENT.sub(assignment, sanitized)
     sanitized = _BEARER.sub(lambda match: match[1] + REDACTED, sanitized)
     sanitized = _SK_TOKEN.sub(REDACTED, sanitized)
     return sanitized, sanitized != value
@@ -96,7 +104,11 @@ def _last_seq(fd, size):
         if separator >= 0:
             break
         offset = start
-    return json.loads(b"".join(reversed(chunks)))["seq"]
+    last = json.loads(b"".join(reversed(chunks)))
+    seq = last.get("seq") if isinstance(last, dict) else None
+    if type(seq) is not int or seq < 1:
+        raise ValueError("Capture log has an invalid sequence")
+    return seq
 
 
 def _open_parent(path):
