@@ -453,6 +453,10 @@ if [ "${1:-}" = "--version" ] || printf '%s ' "$@" | grep -q -- '--help'; then
   echo "codex-cli 0.170.0-mock"
   exit 0
 fi
+case "${2:-} ${3:-}" in
+  'debug models') exec cat "$(dirname "$0")/mock_codex_home/models_cache.json" ;;
+  'app-server '*) exit 1 ;;
+esac
 echo "session id: 11111111-2222-3333-4444-555555555555" >&2
 i=0
 while [ "$i" -lt 6 ]; do
@@ -465,6 +469,7 @@ chmod +x "$FAKE_CODEX"
 mkdir -p "$SANDBOX_BASE/mock_codex_home"
 chmod 700 "$SANDBOX_BASE/mock_codex_home"
 printf '{"token":"mock_cluster1"}\n' > "$SANDBOX_BASE/mock_codex_home/auth.json"
+printf '{"models":[{"slug":"gpt-6.2-astra"}]}\n' > "$SANDBOX_BASE/mock_codex_home/models_cache.json"
 chmod 600 "$SANDBOX_BASE/mock_codex_home/auth.json"
 printf 'recast test prompt\n' > "$WT_CREATED/.task-tmp/prompt.md"
 set +e
@@ -473,7 +478,8 @@ CODEX_HOME="$SANDBOX_BASE/mock_codex_home" CODEX_BIN="$FAKE_CODEX" CODEX_MAX_NET
 RC_BREAKER=$?
 set -e
 [ "$RC_BREAKER" -eq 75 ] || fail "codex-bridge 连续网络超时熔断应返回 75，实际返回 $RC_BREAKER"
-grep -q 'CODEX_UPSTREAM_TIMEOUT.*phase=started' "$SANDBOX_BASE/breaker.err" || fail "熔断输出缺少 phase=started 标记"
+grep -qxF '[CODEX_UPSTREAM_TIMEOUT] exit 75' "$SANDBOX_BASE/breaker.err" || fail "熔断输出缺少 exit 75 标记"
+grep -qxF '[CODEX_SESSION_ID=11111111-2222-3333-4444-555555555555]' "$SANDBOX_BASE/breaker.err" || fail "熔断输出缺少已启动会话 ID"
 [ -f "$WORK_REPO/.git/gate-receipts/escalations/${K_SHA}__mod-a.json" ] || fail "commit-from-host 后升档 Astra 未按原始 K_SHA 写入升档账本！"
 rm -f "$WORK_REPO/.git/gate-receipts/escalations/${K_SHA}__mod-a.json"
 
@@ -1209,6 +1215,8 @@ assert "runtime/codex-bridge.sh run-plan-audit" in plan_max_md and "skills/bbx-c
 mock_home = pathlib.Path(sbox) / "v7_codex_home"
 mock_home.mkdir(mode=0o700, exist_ok=True)
 (mock_home / "auth.json").write_text('{"token":"v7_tok"}\n', encoding="utf-8")
+model_catalog = '{"models":[{"slug":"gpt-6.2-sol"},{"slug":"gpt-6.2-astra"}]}'
+(mock_home / "models_cache.json").write_text(model_catalog + "\n", encoding="utf-8")
 
 v7_codex = pathlib.Path(sbox) / "v7_seatbelt_codex.py"
 v7_codex.write_text(
@@ -1219,8 +1227,13 @@ v7_codex.write_text(
     "    print('codex-cli 0.170.0-v7mock')\n"
     "    sys.exit(0)\n"
     "assert args[0] == '--no-daemon', f'Expected --no-daemon first, got {args}'\n"
+    "if args[1:3] == ['debug', 'models']:\n"
+    f"    print({model_catalog!r})\n"
+    "    sys.exit(0)\n"
+    "if args[1:2] == ['app-server']:\n"
+    "    sys.exit(1)\n"
     "prompt = sys.stdin.read()\n"
-    "if '--sandbox' in args and args[args.index('--sandbox') + 1] == 'read-only':\n"
+    "if 'default_permissions=\"bbx_readonly\"' in args:\n"
     "    # Plan audit call test!\n"
     "    out_f = args[args.index('-o') + 1]\n"
     "    pathlib.Path(out_f).write_text('AUDIT_OK: 0 P0 / 0 P1\\n', encoding='utf-8')\n"
@@ -1254,7 +1267,7 @@ v7_codex.write_text(
     "            'commits': [{'sha': c1, 'role': 'refactor-split', 'summary': 's1'}, {'sha': c2, 'role': 'worker', 'summary': 's2'}],\n"
     "            'regression_tests': [],\n"
     "            'verification': {'executed': True, 'command': 'python3 -c pass', 'exit_code': 0, 'checks': [{'id': 'c1', 'measured': '7', 'passed': True}]},\n"
-    "            'risks': []\n"
+    "            'evidence': '', 'assumptions': []\n"
     "        }\n"
     "        pathlib.Path(out_file).write_text(json.dumps(rec), encoding='utf-8')\n"
     "    elif mode_behavior == 'resume_review_fix':\n"
@@ -1269,12 +1282,13 @@ v7_codex.write_text(
     "            'commits': [{'sha': c3, 'role': 'review-fix', 'summary': 's3'}],\n"
     "            'regression_tests': [{'test_file': 'tests/test_reg.py', 'caught_failure': 'edge check'}],\n"
     "            'verification': {'executed': True, 'command': 'unittest', 'exit_code': 0, 'checks': [{'id': 'c1', 'measured': '7', 'passed': True}]},\n"
-    "            'risks': []\n"
+    "            'evidence': '', 'assumptions': []\n"
     "        }\n"
     "        pathlib.Path(out_file).write_text(json.dumps(rec), encoding='utf-8')\n"
     "    elif mode_behavior == 'rogue_fork_from_base':\n"
     "        # Adversarially reset step-repo back to base_sha instead of continuing from expected_head_sha!\n"
     "        subprocess.check_call([step_git, 'reset', '--hard', disp['base_sha']])\n"
+    "        (cwd / 'app').mkdir(exist_ok=True)\n"
     "        (cwd / 'app' / 'rogue.py').write_text('X=1\\n', encoding='utf-8')\n"
     "        subprocess.check_call([step_git, 'add', 'app/rogue.py'])\n"
     "        subprocess.check_call([step_git, 'commit', '-m', 'fix(core): rogue fork\\n\\nIntent: i\\nApproach: a\\nVerify: v\\nReview-Delta: d\\n\\nBBX-Mode: agile\\nBBX-Module: core\\nBBX-Role: review-fix'])\n"
@@ -1285,7 +1299,7 @@ v7_codex.write_text(
     "            'commits': [{'sha': crogue, 'role': 'review-fix', 'summary': 'rogue'}],\n"
     "            'regression_tests': [],\n"
     "            'verification': {'executed': True, 'command': 'true', 'exit_code': 0, 'checks': [{'id': 'c1', 'measured': '7', 'passed': True}]},\n"
-    "            'risks': []\n"
+    "            'evidence': '', 'assumptions': []\n"
     "        }\n"
     "        pathlib.Path(out_file).write_text(json.dumps(rec), encoding='utf-8')\n"
     "finally:\n"
@@ -1362,12 +1376,14 @@ try:
         "findings": [{"id": "f1", "file": "app/main.py", "expected": "x", "actual": "y"}],
     }
     d_rogue.write_text(json.dumps(d_rogue_obj), encoding="utf-8")
-    rc_rogue = subprocess.call(
+    rogue_result = subprocess.run(
         [bridge_sh, "resume-worker", "sol", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", wt_ag, str(d_rogue)],
         env={**env_base, "V7_MOCK_BEHAVIOR": "rogue_fork_from_base"},
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
     )
-    assert rc_rogue != 0, "Rogue fork resetting step-repo back to base_sha MUST be rejected!"
+    assert rogue_result.returncode == 71 and "IMPORT_REJECT:" in rogue_result.stderr, (
+        f"Expected import to reject rogue fork, got {rogue_result.returncode}: {rogue_result.stderr}"
+    )
 
     # Restore step-repo ref to valid after_r1_head and run valid resume_review_fix -> land-agile!
     subprocess.check_call([str(pathlib.Path(wt_ag) / ".task-tmp" / "bbx-step-git"), "reset", "--hard", after_r1_head])
@@ -1525,21 +1541,27 @@ assert bridge_sock is not None and "TUNNEL_OK:clash:AU" in bridge_resp, f"Bridge
 bridge_sock.close()
 
 # 5. 双独立 CODEX_HOME 账户凭证与会话完全隔离 + 全通道非 SG/AU 时 phase=preflight session_id=none 5s 快速失败
+model_catalog = '{"models":[{"slug":"gpt-6.2-astra"}]}'
 fake_cli = Path(sbox) / "fake_multi_home_codex.sh"
 fake_cli.write_text(
     "#!/usr/bin/env sh\n"
     "if [ \"${1:-}\" = \"--version\" ] || printf '%s ' \"$@\" | grep -q -- '--help'; then echo 'codex-cli 0.170.0'; exit 0; fi\n"
     "# Assert --no-daemon was passed BEFORE exec\n"
     "[ \"${1:-}\" = \"--no-daemon\" ] || { echo 'BAD_FLAG_ORDER: --no-daemon not first!' >&2; exit 88; }\n"
+    "case \"${2:-} ${3:-}\" in\n"
+    f"  'debug models') printf '%s\\n' {model_catalog!r}; exit 0 ;;\n"
+    "  'app-server '*) exit 1 ;;\n"
+    "esac\n"
     "python3 -c '\n"
-    "import json, os, pathlib\n"
+    "import json, os, pathlib, sys\n"
     "ch = pathlib.Path(os.environ[\"CODEX_HOME\"])\n"
     "tok = json.loads((ch / \"auth.json\").read_text())[\"token\"]\n"
     "sdir = ch / \"sessions/2026/11/19\"\n"
     "sdir.mkdir(parents=True, exist_ok=True)\n"
     "(sdir / f\"rollout-{tok}.jsonl\").write_text(\"{}\\n\")\n"
-    "print(\"AUTH_SEEN=\" + tok)\n"
-    "'\n",
+    "out = pathlib.Path(sys.argv[sys.argv.index(\"-o\") + 1])\n"
+    "out.write_text(f\"AUTH_SEEN={tok}\\n\", encoding=\"utf-8\")\n"
+    "' \"$@\"\n",
     encoding="utf-8",
 )
 fake_cli.chmod(0o755)
@@ -1551,16 +1573,37 @@ p_file.write_text("check\n", encoding="utf-8")
 
 def verify_account_isolation(tag):
     hdir = Path(sbox) / f"home_{tag}"
+    cfg = Path(sbox) / f"cfg_{tag}"
     hdir.mkdir(mode=0o700, exist_ok=True)
     (hdir / "auth.json").write_text(json.dumps({"token": tag}), encoding="utf-8")
-    env_run = dict(os.environ, CODEX_HOME=str(hdir), CODEX_BIN=str(fake_cli))
-    out_r = subprocess.check_output([bridge_sh, "run-reviewer", str(ro_target), str(p_file)], env=env_run, text=True)
-    assert f"AUTH_SEEN={tag}" in out_r, f"Account mismatch for {tag}: {out_r}"
-    rolls = list((hdir / "sessions").rglob("rollout-*.jsonl"))
-    assert len(rolls) == 1 and rolls[0].name == f"rollout-{tag}.jsonl", f"Session isolation broken for {tag}: {rolls}"
+    (hdir / "models_cache.json").write_text(model_catalog + "\n", encoding="utf-8")
+    env_run = dict(os.environ, CODEX_HOME=str(hdir), CODEX_BIN=str(fake_cli), CODEX_BLACKBOX_CONFIG_DIR=str(cfg))
+    serve = [
+        sys.executable, "-B", gw_py, "serve", "--desktop-port", "0", "--bridge-port", "0",
+        "--allow-test-upstreams", "--test-upstreams-json", json.dumps(up_meta["upstreams"]),
+        "--test-ca-bundle", ca_pem,
+    ]
+    with subprocess.Popen(serve, env=env_run, stdout=subprocess.DEVNULL) as gateway:
+        try:
+            runtime = cfg / "gateway" / "runtime.json"
+            deadline = time.monotonic() + 5.0
+            while not runtime.is_file():
+                assert gateway.poll() is None, f"Gateway stopped during startup for {tag}"
+                assert time.monotonic() < deadline, f"Gateway startup timed out for {tag}"
+                time.sleep(0.05)
+            out_r = subprocess.check_output([bridge_sh, "run-reviewer", str(ro_target), str(p_file)], env=env_run, text=True)
+            assert out_r.strip() == f"AUTH_SEEN={tag}", f"Account mismatch for {tag}: {out_r}"
+        finally:
+            if gateway.poll() is None:
+                gateway.terminate()
 
-for tag in ("acctA", "acctB"):
+accounts = ("acctA", "acctB")
+for tag in accounts:
     verify_account_isolation(tag)
+for tag in accounts:
+    sessions = Path(sbox) / f"cfg_{tag}" / "codex-home" / "sessions"
+    rolls = sorted(p.name for p in sessions.rglob("*") if p.is_file())
+    assert rolls == [f"rollout-{tag}.jsonl"], f"Session isolation broken for {tag}: {rolls}"
 
 # 将所有上游全部改为非新/澳 (US + JP) 并重探 -> 桥接器必须在 5s 内返回 exit 75 + phase=preflight + session_id=none
 st_data["clash"]["loc"] = "JP"
