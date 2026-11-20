@@ -15,7 +15,6 @@ import argparse
 import datetime as dt
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 from typing import Any, Dict, List
@@ -480,13 +479,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--b0-sha", required=True)
     p_app.add_argument("--note", default="")
 
-    p_decision = sub.add_parser("pool-decision")
-    p_decision.add_argument("--workspace", required=True)
-    p_decision.add_argument("--session-id", required=True)
-    p_decision.add_argument("--request-id", required=True)
-    p_decision.add_argument("--command-sha256", required=True)
-    p_decision.add_argument("decision", choices=("approve", "deny"))
-
     p_ui = sub.add_parser("render-ui")
     p_ui.add_argument("--workspace", default=os.getcwd())
     p_ui.add_argument("--inline-out", required=True)
@@ -514,14 +506,6 @@ def main() -> None:
         elif args.cmd == "approve-candidate":
             res = approve_strict_candidate(ws, args.candidate_sha, args.b0_sha, note=args.note)
             print(json.dumps({"approval": res, "status": collect_status(ws)}, ensure_ascii=False, indent=2))
-        elif args.cmd == "pool-decision":
-            sys.path.insert(0, str(Path(SCRIPT_DIR).parent / "runtime"))
-            from bbx_pool_policy import SessionState
-
-            SessionState(Path(bbx_schema.get_config_dir()), args.session_id, ws).authorize(
-                args.request_id, args.command_sha256, args.decision,
-            )
-            print(json.dumps({"request_id": args.request_id, "decision": args.decision}))
         elif args.cmd == "scan":
             scan_res = triage_mailer.run_once()
             print(json.dumps({"scan_result": scan_res, "status": collect_status(ws)}, ensure_ascii=False, indent=2))

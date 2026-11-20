@@ -4,7 +4,7 @@
 - Deny-Overrides directory/glob scope (`Protected > Allowed`) & per-commit `(parent_tree, child_tree)` audit (blocks modify-then-revert bypass)
 - `--no-local` zero-hardlink clone isolation + `.task-tmp/bbx-step-git` 0.01s local hooks + Vibe-coding `regression_tests: []` smooth pass
 - Quarantined bundle single-OID import, `dispatch.schema.json` / `receipt.schema.json` binding, `resume-worker` delta, session-hijack & wrong-parent rejection, and linear `land-agile`
-- Positive Coordinator Authentication in `plugin_hook.py` (Fail-Closed on missing/unauthenticated subagent transcripts, `squad_lead` least-privilege sandbox, `sol_worker_run` telemetry)
+- Coordinator authentication, explicit hook denials, and lifecycle telemetry
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 import uuid
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_ROOT = REPO_ROOT / "plugin"
@@ -24,6 +25,7 @@ sys.path.insert(0, str(PLUGIN_ROOT / "scripts"))
 
 import bbx_ctl  # noqa: E402
 import bbx_schema  # noqa: E402
+import plugin_hook  # noqa: E402
 
 WORKTREE_SH = str(PLUGIN_ROOT / "runtime" / "worktree.sh")
 BRIDGE_SH = str(PLUGIN_ROOT / "runtime" / "codex-bridge.sh")
@@ -327,105 +329,250 @@ class TestBBXV7SchemaAndSquad(unittest.TestCase):
         ).splitlines()
         self.assertEqual(authors, ["sol@bbx.local", "sol@bbx.local", "sol@bbx.local"])
 
-    def test_positive_coordinator_auth_and_squad_lead_hook_isolation(self) -> None:
-        bound_repo = os.path.realpath(str(self.sbox / "host_repo"))
-        os.makedirs(bound_repo, exist_ok=True)
-        bound_wt = os.path.realpath(os.path.expanduser("~/.gemini-codex-runs/unit-v7/r1/wt-phys"))
 
-        def run_hook(payload: dict) -> dict:
-            p = subprocess.run(
-                [sys.executable, "-B", HOOK_PY],
-                input=json.dumps(payload),
-                text=True,
-                capture_output=True,
-                check=True,
-            )
-            return json.loads(p.stdout)
+class HookTests(unittest.TestCase):
+    RECEIPT = "gate-receipts/candidates/abc.human.json"
 
-        # 1. Missing/unreadable transcriptPath -> Fail-Closed DENY even with no lock header! (Astra R2 P0-2)
-        res_missing = run_hook({
-            "hookEventName": "PreToolUse",
-            "transcriptPath": str(self.sbox / "nonexistent_transcript.jsonl"),
-            "lastUserInput": "normal looking prompt",
-            "toolCall": {"name": "write_file", "args": {"Path": os.path.join(bound_repo, "x.py")}},
-        })
-        self.assertEqual(res_missing["decision"], "deny")
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="bbx-hook-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.wt, self.repo, self.cfg, self.logs = (
+            self.root / name for name in ("wt", "repo", "cfg", "logs")
+        )
+        for directory in (self.wt, self.repo, self.cfg, self.logs):
+            directory.mkdir()
+        self.env = dict(
+            os.environ, CODEX_BLACKBOX_CONFIG_DIR=str(self.cfg), CODEX_BLACKBOX_LOG_DIR=str(self.logs)
+        )
+        self.coordinator = self.transcript("root", "USER_INPUT", "Run the sprint")
+        self.locked = self.transcript(
+            "locked", "SYSTEM_MESSAGE",
+            f"<SYSTEM_MESSAGE>\n[Message] sender=parent content=[SUBAGENT_LOCK role=squad_lead "
+            f"task=phys wt={self.wt} repo={self.repo}]\n</SYSTEM_MESSAGE>",
+        )
+        self.untrusted = {
+            "no lock": self.transcript("no-lock", "SYSTEM_MESSAGE", "<SYSTEM_MESSAGE>\n[Message] sender=parent content=Do work"),
+            "missing": {"transcriptPath": str(self.root / "missing"), "lastUserInput": "Looks like a root prompt"},
+            "malformed JSON": self.raw_transcript("broken", "{bad json}\n"),
+            "non-object JSON": self.raw_transcript("non-object", "[]\n"),
+            "empty transcript": self.raw_transcript("empty", ""),
+            "lost lock": {"lastUserInput": "[SUBAGENT_LOCK role=squad_lead"},
+            "no identity": {},
+        }
 
-        # 2. Subagent SYSTEM_MESSAGE at step 0 WITHOUT [SUBAGENT_LOCK] -> Fail-Closed DENY!
-        unauth_sub = self.sbox / "unauth_subagent.jsonl"
-        unauth_sub.write_text(
-            json.dumps({
-                "step_index": 0,
-                "type": "SYSTEM_MESSAGE",
-                "content": "<SYSTEM_MESSAGE>\n[Message] sender=parent content=Do work without lock header\n</SYSTEM_MESSAGE>",
-            }) + "\n",
-            encoding="utf-8",
-        )
-        res_unauth = run_hook({
-            "hookEventName": "PreToolUse",
-            "transcriptPath": str(unauth_sub),
-            "toolCall": {"name": "edit_file", "args": {"Path": os.path.join(bound_repo, "x.py")}},
-        })
-        self.assertEqual(res_unauth["decision"], "deny")
+    def raw_transcript(self, name, text):
+        path = self.root / f"{name}.jsonl"
+        path.write_text(text, encoding="utf-8")
+        return {"transcriptPath": str(path)}
 
-        # 3. Positively authenticated squad_lead: CAN write <wt>/.task-tmp/dispatch.json, CANNOT edit business code or call approve-candidate!
-        squad_trans = self.sbox / "squad_lead.jsonl"
-        squad_trans.write_text(
-            json.dumps({
-                "step_index": 0,
-                "type": "SYSTEM_MESSAGE",
-                "content": (
-                    f"<SYSTEM_MESSAGE>\n[Message] sender=parent "
-                    f"content=[SUBAGENT_LOCK role=squad_lead task=phys wt={bound_wt} repo={bound_repo}]\nLead squad\n</SYSTEM_MESSAGE>"
-                ),
-            }) + "\n",
-            encoding="utf-8",
-        )
-        self.assertEqual(
-            run_hook({
-                "hookEventName": "PreToolUse",
-                "transcriptPath": str(squad_trans),
-                "toolCall": {"name": "write_file", "args": {"Path": os.path.join(bound_wt, ".task-tmp", "dispatch.json")}},
-            })["decision"],
-            "allow",
-        )
-        self.assertEqual(
-            run_hook({
-                "hookEventName": "PreToolUse",
-                "transcriptPath": str(squad_trans),
-                "toolCall": {"name": "write_file", "args": {"Path": os.path.join(bound_wt, "src", "ball.py")}},
-            })["decision"],
-            "deny",
-        )
-        self.assertEqual(
-            run_hook({
-                "hookEventName": "PreToolUse",
-                "transcriptPath": str(squad_trans),
-                "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {CTL_PY} approve-candidate --candidate-sha {'a'*40} --b0-sha {'b'*40}"}},
-            })["decision"],
-            "deny",
-        )
-        self.assertEqual(
-            run_hook({
-                "hookEventName": "PreToolUse",
-                "transcriptPath": str(squad_trans),
-                "toolCall": {"name": "run_command", "args": {"CommandLine": f"{WORKTREE_SH} land-agile {bound_repo} {bound_wt} {bound_wt}/.task-tmp/dispatch.json {bound_wt}/.task-tmp/receipt.json"}},
-            })["decision"],
-            "allow",
-        )
+    def transcript(self, name, kind, content):
+        return self.raw_transcript(name, json.dumps({"step_index": 0, "type": kind, "content": content}) + "\n")
 
-        # 4. Sol telemetry counter emitted on PostToolUse!
-        run_hook({
-            "hookEventName": "PostToolUse",
-            "workspacePaths": [bound_repo],
-            "toolCall": {"name": "run_command", "args": {"CommandLine": f"{BRIDGE_SH} run-worker sol {bound_wt} {bound_wt}/.task-tmp/dispatch.json"}},
-            "error": "",
-        })
-        ev_files = list((self.log_dir / "events").glob("*.jsonl"))
-        self.assertEqual(len(ev_files), 1)
-        ev = json.loads(ev_files[0].read_text(encoding="utf-8").splitlines()[-1])
-        self.assertEqual(ev["action"], "sol_worker_run")
-        self.assertFalse(ev["is_anomaly"])
+    def run_hook(self, event, **payload):
+        result = subprocess.run(
+            [sys.executable, "-B", HOOK_PY],
+            input=json.dumps({"hookEventName": event, "workspacePaths": [str(self.wt)], **payload}),
+            text=True, capture_output=True, env=self.env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def check_decision(self, expected, identity, tool, **args):
+        result = self.run_hook("PreToolUse", **identity, toolCall={"name": tool, "args": args})
+        self.assertEqual(result["decision"], expected)
+        if expected == "deny":
+            self.assertIn("SUBAGENT_GUARD_DENY", result["reason"])
+
+    def last_event(self):
+        files = list((self.logs / "events").glob("*.jsonl"))
+        self.assertEqual(len(files), 1)
+        return json.loads(files[0].read_text(encoding="utf-8").splitlines()[-1])
+
+    def test_coordinator_keeps_ask_and_can_access_noncredential_config_and_logs(self):
+        for command in ("ls", f"python3 {CTL_PY} status", "python3 resolve_ticket.py resolve"):
+            with self.subTest(command=command):
+                self.check_decision("ask", self.coordinator, "run_command", CommandLine=command)
+        self.check_decision("ask", {"lastUserInput": "Root task"}, "run_command", CommandLine="ls")
+        for path in (str(self.cfg), str(self.logs), "~/.config/codex-blackbox", "~/.gemini-codex-runs/logs"):
+            with self.subTest(path=path):
+                self.check_decision("allow", self.coordinator, "read_file", Path=path)
+                self.check_decision("ask", self.coordinator, "run_command", CommandLine=f"ls {path}")
+
+    def test_personal_credentials_are_denied_in_every_session(self):
+        for identity in (self.coordinator, self.locked, self.untrusted["no lock"]):
+            for path in ("~/.ssh/config", "${HOME}/.aws/credentials", "nested/auth.json"):
+                with self.subTest(identity=identity, path=path):
+                    self.check_decision("deny", identity, "read_file", Path=path)
+                    self.check_decision("deny", identity, "write_file", Path=path)
+                    self.check_decision("deny", identity, "run_command", CommandLine=f"cat {path}")
+        self.check_decision("deny", self.coordinator, "run_command", Cwd="$HOME/.ssh", CommandLine="ls")
+        event = self.last_event()
+        self.assertEqual(event["anomaly_type"], "SUBAGENT_GUARD_DENY")
+        self.assertTrue(event["is_anomaly"])
+
+    def test_subagents_default_allow_regular_tools_and_shell_syntax(self):
+        for name, identity in {"locked": self.locked, **self.untrusted}.items():
+            with self.subTest(identity=name):
+                self.check_decision("allow", identity, "write_file", Path="src/ball.py")
+                self.check_decision("allow", identity, "run_command", CommandLine="ls && git diff | head")
+        for path in (
+            self.root / ".system_generated" / "steps" / "step1" / "output.txt",
+            self.root / "scratch" / "review.txt", self.repo / "README.md", "relative.md",
+        ):
+            with self.subTest(path=path):
+                self.check_decision("allow", self.locked, "read_file", Path=str(path))
+        for tool in ("send_message", "manage_task", "invoke_subagent"):
+            self.check_decision("allow", self.locked, tool)
+        for command in (
+            "git -C . --git-dir=.git diff --stat",
+            "git commit -m 'discuss git push; sudo; launchctl'",
+            "git commit -m '&&' git push",
+            "git commit -m 'document $(git push)'",
+            "ls; git status || git log",
+            "python3 -c 'print(1)'",
+            "python3 -B bbx_schema.py --help",
+            f"{BRIDGE_SH} run-reviewer {self.wt} {self.root / 'scratch' / 'prompt.md'}",
+            f"{WORKTREE_SH} land-agile {self.repo} {self.wt}",
+            "rm -rf build/*",
+            "cat <<'DATA'\ngit push\nDATA",
+            "ls;# mention; git push",
+        ):
+            with self.subTest(command=command):
+                self.check_decision("allow", self.locked, "run_command", CommandLine=command)
+
+    def test_subagent_sensitive_roots_are_denied_with_paths_cwd_and_inline_arguments(self):
+        for path in ("~/.codex", "~/.config/codex-blackbox", "~/.gemini-codex-runs/logs", str(self.cfg), str(self.logs)):
+            with self.subTest(path=path):
+                self.check_decision("deny", self.locked, "read_file", Path=path)
+                self.check_decision("deny", self.locked, "run_command", Cwd=path, CommandLine="ls")
+        for command in (
+            'cat "${CODEX_BLACKBOX_CONFIG_DIR}/workspace_state.json"',
+            "ls \"$CODEX_BLACKBOX_LOG_DIR\"",
+            "ls ${HOME}/.codex",
+            "cat $HOME/.aws/credentials",
+            "python3 -c 'from pathlib import Path; Path(\"~/.ssh/config\").expanduser().read_text()'",
+            "python3 -c 'from pathlib import Path; (Path.home() / \".aws/credentials\").read_text()'",
+            "python3 - <<'PY'\nfrom pathlib import Path\nPath(\"~/.codex/config.toml\").expanduser().read_text()\nPY",
+            'sh -c \'cd "$CODEX_BLACKBOX_LOG_DIR"; ls\'',
+        ):
+            with self.subTest(command=command):
+                self.check_decision("deny", self.locked, "run_command", CommandLine=command)
+        self.check_decision("deny", self.locked, "read_file", Paths=["README.md", "$CODEX_BLACKBOX_CONFIG_DIR/settings"])
+        self.check_decision("deny", self.locked, "write_file", Cwd="$HOME", File=".codex/config.toml")
+
+    def test_human_receipt_write_denied_for_locked_and_untrusted_sessions(self):
+        for name, identity in {"locked": self.locked, **self.untrusted}.items():
+            with self.subTest(identity=name):
+                self.check_decision("deny", identity, "edit_file", Path=str(self.repo / self.RECEIPT))
+                self.check_decision(
+                    "deny", identity, "write_file", Cwd=str(self.repo / "gate-receipts" / "candidates"),
+                    Path="abc.human.json",
+                )
+                for command in (
+                    f"echo data >{self.RECEIPT}", f"cp sample {self.RECEIPT}", f"tee -a {self.RECEIPT}",
+                ):
+                    self.check_decision("deny", identity, "run_command", CommandLine=command)
+        self.check_decision(
+            "deny", {**self.coordinator, "lastUserInput": f"[SUBAGENT_LOCK role=worker task=phys wt={self.wt}]"},
+            "write_file", Path=self.RECEIPT,
+        )
+        for command in (
+            f"echo data 2>> '{self.RECEIPT}'",
+            "cd gate-receipts/candidates && touch abc.human.json",
+            "cp abc.human.json gate-receipts/candidates/",
+            "cp -t gate-receipts/candidates abc.human.json",
+            f"dd if=sample of={self.RECEIPT}",
+            f"perl -pi -e 's/foo/bar/' {self.RECEIPT}",
+            f"python3 -c 'open(\"{self.RECEIPT}\", \"w\")'",
+            f"python3 -B -c 'from pathlib import Path; Path(\"{self.RECEIPT}\").write_text(\"data\")'",
+            f"python3 -c 'import sys; open(sys.argv[1], mode=\"a\")' {self.RECEIPT}",
+        ):
+            with self.subTest(command=command):
+                self.check_decision("deny", self.locked, "run_command", CommandLine=command)
+        for command in (
+            f"cat {self.RECEIPT}", f"cat < {self.RECEIPT}", f"cp {self.RECEIPT} backup.json",
+            f"python3 -c 'open(\"{self.RECEIPT}\", \"r\").read()'",
+            f"python3 -c 'from pathlib import Path; Path(\"note\").write_text(\"{self.RECEIPT}\")'",
+            "(cd gate-receipts/candidates); touch abc.human.json",
+        ):
+            with self.subTest(command=command):
+                self.check_decision("allow", self.locked, "run_command", CommandLine=command)
+        self.check_decision("allow", self.locked, "read_file", Path=self.RECEIPT)
+
+    def test_git_push_is_detected_in_real_command_segments(self):
+        for command in (
+            "git push", "git -C . push origin main", "git --git-dir=.git push",
+            "git --git-dir .git -c core.foo=bar push", "ls; git push", "ls && git push", "ls || git push",
+            "git push | head", "echo ok | git push", "sh -c 'git push'", 'bash -lc "git -C . push"',
+            "echo $(git push)", 'echo "$(git push)"', "env GIT_OPTIONAL_LOCKS=0 command git push",
+            'echo "$(git -C "$PWD" push)"',
+            "git pu\\\nsh", "sh <<'SCRIPT'\ngit push\nSCRIPT",
+        ):
+            with self.subTest(command=command):
+                self.check_decision("deny", self.locked, "run_command", CommandLine=command)
+        self.check_decision("deny", self.untrusted["malformed JSON"], "run_command", CommandLine="git push")
+
+    def test_host_damage_and_human_only_commands_are_denied(self):
+        for command in (
+            "sudo true", "ls && launchctl print system", "security list-keychains", "sh -c 'osascript test.scpt'",
+            "rm -rf /", "rm -rf ~", 'rm -rf "$HOME"', "rm -rf /Users",
+            "rm -rf /*", "rm -rf ~/*", "rm -rf $HOME/*", "rm -rf " + os.path.join("/Users", "*"),
+            "approve-candidate", f"python3 -B {CTL_PY} approve-candidate",
+            "python3 record-receipt.py human", "sh publish-plugin-release.sh", "python3 resolve_ticket.py resolve",
+        ):
+            with self.subTest(command=command):
+                self.check_decision("deny", self.locked, "run_command", CommandLine=command)
+        self.check_decision("allow", self.locked, "run_command", CommandLine="python3 resolve_ticket.py list")
+
+    def test_deny_still_returns_successful_hook_response_with_unwritable_logs(self):
+        self.logs.chmod(0o000)
+        self.addCleanup(self.logs.chmod, 0o700)
+        self.env["CODEX_BLACKBOX_LOG_DIR"] = str(self.logs / "unreachable")
+        self.check_decision("deny", self.locked, "run_command", CommandLine="git push")
+
+    def test_post_tool_exit_zero_is_passed_from_response_or_payload(self):
+        for response, payload_exit, expected in (({"exitCode": 0}, 17, 0), ({}, 0, 0), ({}, 17, 17)):
+            with self.subTest(response=response, payload_exit=payload_exit):
+                with patch.object(plugin_hook, "classify_post_tool", return_value=("run_command", "tool", 0, False, "NONE")) as classify:
+                    with patch.object(plugin_hook, "safe_emit"), patch.object(plugin_hook, "emit_json_and_exit"):
+                        plugin_hook.handle_post_tool_use({"toolResponse": response, "exitCode": payload_exit})
+                    self.assertEqual(classify.call_args.args[-1], expected)
+
+    def test_sol_post_tool_use_still_emits_worker_telemetry(self):
+        self.run_hook(
+            "PostToolUse", toolCall={"name": "run_command", "args": {
+                "CommandLine": f"{BRIDGE_SH} run-worker sol {self.wt} {self.wt / 'dispatch.json'}",
+            }}, toolResponse={"exitCode": 0},
+        )
+        event = self.last_event()
+        self.assertEqual(event["action"], "sol_worker_run")
+        self.assertEqual(event["exit_code"], 0)
+        self.assertFalse(event["is_anomaly"])
+
+    def test_stop_quota_diagnostics_are_retained_without_an_anomaly(self):
+        for reason, error, expected in (
+            ("error", "upstream RESOURCE_EXHAUSTED", "NONE"),
+            ("error", "provider reported Code 429", "NONE"),
+            ("upstream resource_exhausted", "", "NONE"),
+            ("error", "provider reported code 4290", "SESSION_ERROR_STOP"),
+            ("ERROR", "ordinary failure", "SESSION_ERROR_STOP"),
+        ):
+            with self.subTest(reason=reason, error=error):
+                self.assertEqual(self.run_hook("Stop", terminationReason=reason, error=error), {"decision": "stop"})
+                event = self.last_event()
+                self.assertEqual(
+                    (event["action"], event["exit_code"], event["local_only"]["raw_diag"], event["is_anomaly"], event["anomaly_type"]),
+                    ("stop_error", 1, error or reason, expected != "NONE", expected),
+                )
+
+    def test_cli_no_longer_exposes_pool_decision(self):
+        result = subprocess.run(
+            [sys.executable, "-B", CTL_PY, "pool-decision"], text=True, capture_output=True, env=self.env,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("invalid choice", result.stderr)
+        self.assertNotIn("pool-decision", result.stderr.split("invalid choice")[0])
 
 
 if __name__ == "__main__":

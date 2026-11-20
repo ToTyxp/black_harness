@@ -1,23 +1,7 @@
 #!/usr/bin/env python3
-"""Unified host-managed lifecycle hook (PreToolUse, PostToolUse, Stop) for codex-blackbox V7.0.
+"""Host lifecycle telemetry and explicit PreToolUse denials (BBX V7.3)."""
 
-Guarantees:
-1. Positive Coordinator Authentication (Default-Deny Non-Root Sessions):
-   - Grants coordinator privileges ONLY when the session is positively verified as a root user
-     session (no [SUBAGENT_LOCK] header, and when transcriptPath is supplied, readable step 0
-     is an explicit USER_INPUT without a <SYSTEM_MESSAGE> subagent spawn envelope).
-   - Unreadable transcripts, malformed lock headers, or unauthenticated subagent sessions
-     Fail-Closed (`deny` all writes, privilege escalations, and human receipt commands).
-2. Supports 3 locked subagent roles (`worker`, `reviewer`, `squad_lead`) with strict path & command allowlists:
-   - `squad_lead` may edit ONLY `<bound_wt>/.task-tmp/*` (for `dispatch.json`), read `<bound_wt>`/`<bound_repo>`,
-     and invoke ONLY trusted `runtime/codex-bridge.sh` (`run-worker`/`resume-worker`) and
-     `runtime/worktree.sh` (`import-steps`/`recast`/`commit-from-host`/`land-agile`) on bound targets.
-   - NO subagent can ever invoke `record-receipt.py human` or `bbx_ctl.py approve-candidate`.
-3. Telemetry writes are isolated in safe_emit() so disk/permission errors NEVER break hook exit=0 or deny decisions.
-4. PostToolUse & Stop record local event_ids including `sol_worker_run`, `astra_worker_run`, `squad_lead_run`,
-   `agile_land`, tool errors, codex upstream timeouts, lowercase Stop error, and recasts.
-"""
-
+import ast
 import json
 import os
 import re
@@ -44,47 +28,15 @@ LOCK_RE = re.compile(
     r"(?:\s+repo=(?P<repo>[^\s\]]+))?\]"
 )
 SYS_MSG_LOCK_RE = re.compile(
-    r"<SYSTEM_MESSAGE>\s*\[Message\][^\n]*?\bcontent="
-    r"(\[SUBAGENT_LOCK\s+role=(?:worker|reviewer|squad_lead)\s+task=[A-Za-z0-9_.-]+\s+wt=[^\s\]]+(?:\s+repo=[^\s\]]+)?\])",
-    re.S,
+    r"<SYSTEM_MESSAGE>\s*\[Message\][^\n]*?\bcontent=(" + LOCK_RE.pattern + ")"
 )
 SUBAGENT_ENVELOPE_RE = re.compile(r"<SYSTEM_MESSAGE>\s*\[Message\][^\n]*?\bsender=", re.S)
 
-FORBIDDEN_SHELL_CHARS = set(";&|`><$(){}\n\r\t*?[]")
-UUID_SESSION_RE = re.compile(
-    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-)
-HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
-
-SUBAGENT_COMMUNICATION_TOOLS = {
-    "send_message",
+COORDINATOR_AUTO_ALLOW_TOOLS = SUBAGENT_READONLY_TOOLS | DIRECT_EDIT_TOOLS | {
+    "invoke_subagent", "define_subagent", "manage_subagents", "send_message", "manage_task",
+    "ask_question", "search_web", "search_marketplace", "list_plugin_accounts",
+    "schedule", "run_workflow", "swarm",
 }
-COORDINATOR_AUTO_ALLOW_TOOLS = (
-    SUBAGENT_READONLY_TOOLS
-    | DIRECT_EDIT_TOOLS
-    | {
-        "invoke_subagent",
-        "define_subagent",
-        "manage_subagents",
-        "send_message",
-        "manage_task",
-        "ask_question",
-        "search_web",
-        "search_marketplace",
-        "list_plugin_accounts",
-        "schedule",
-        "run_workflow",
-        "swarm",
-    }
-)
-PLUGIN_ROOT_REAL = os.path.realpath(os.path.join(SCRIPT_DIR, ".."))
-TRUSTED_CODEX_BRIDGE = os.path.realpath(os.path.join(PLUGIN_ROOT_REAL, "runtime", "codex-bridge.sh"))
-TRUSTED_CONTROL = os.path.join(PLUGIN_ROOT_REAL, "scripts", "bbx_ctl.py")
-TRUSTED_WORKTREE_SH = os.path.realpath(os.path.join(PLUGIN_ROOT_REAL, "runtime", "worktree.sh"))
-
-
-def is_explicit_abs_or_home(raw_path: str) -> bool:
-    return isinstance(raw_path, str) and (raw_path.startswith("/") or raw_path.startswith("~/"))
 
 
 def is_workspace_paused_fast(workspace: str) -> bool:
@@ -122,132 +74,58 @@ def primary_workspace(payload: dict) -> str:
     return str(payload.get("cwd") or "")
 
 
-def sensitive_roots() -> list[str]:
-    roots = [
-        os.path.expanduser("~/.config/codex-blackbox"),
-        os.path.expanduser("~/.gemini-codex-runs/logs"),
-    ]
-    for env_k in ("CODEX_BLACKBOX_CONFIG_DIR", "CODEX_BLACKBOX_LOG_DIR"):
-        v = os.environ.get(env_k, "").strip()
-        if v:
-            roots.append(os.path.expanduser(v))
-    out: list[str] = []
-    for r in roots:
-        for cand in (os.path.abspath(r), os.path.realpath(r)):
-            if cand and cand not in out:
-                out.append(cand)
-    return out
-
-
-def is_sensitive_path(raw_path: str) -> bool:
-    if not raw_path or not isinstance(raw_path, str):
-        return False
-    exp = os.path.expanduser(raw_path)
-    for cand in (os.path.abspath(exp), os.path.realpath(exp)):
-        for sroot in sensitive_roots():
-            if cand == sroot or cand.startswith(sroot + os.sep):
-                return True
-    return False
-
-
-def is_within_dir(target_path: str, root_real: str) -> bool:
-    t_real = os.path.realpath(os.path.expanduser(target_path))
-    return t_real == root_real or t_real.startswith(root_real + os.sep)
-
-
 def parse_lock_from_entry_text(text: str) -> Optional[dict]:
-    s = (text or "").lstrip()
-    if s.startswith("[SUBAGENT_LOCK"):
-        m = LOCK_RE.match(s)
-        if m:
-            return m.groupdict()
-    m_sys = SYS_MSG_LOCK_RE.search(s)
-    if m_sys:
-        m = LOCK_RE.match(m_sys.group(1))
-        if m:
-            return m.groupdict()
-    return None
+    text = text.lstrip()
+    match = LOCK_RE.match(text) or SYS_MSG_LOCK_RE.search(text)
+    return match.groupdict() if match else None
 
 
-def has_malformed_or_unauthenticated_subagent_marker(text: str) -> bool:
+def has_subagent_marker(text: str) -> bool:
     s = (text or "").lstrip()
-    if s.startswith("[SUBAGENT_LOCK") and not LOCK_RE.match(s):
-        return True
-    if SUBAGENT_ENVELOPE_RE.search(s) and parse_lock_from_entry_text(s) is None:
-        return True
-    return False
+    return bool(s.startswith("[SUBAGENT_LOCK") or SUBAGENT_ENVELOPE_RE.search(s))
 
 
 def authenticate_session(payload: dict) -> Tuple[str, Optional[dict], str]:
-    """Positive Coordinator Authentication (Astra R2 P0-2 closure).
-
-    Returns:
-      ("coordinator", None, "") -> Positively verified user root session
-      ("locked", lock_dict, "") -> Locked subagent session (`worker|reviewer|squad_lead`)
-      ("untrusted", None, reason) -> Unreadable transcript, malformed lock, or unauthenticated subagent (Fail-Closed!)
-    """
+    """Grant coordinator status only for a positively identified root session."""
     last_in = str(payload.get("lastUserInput") or "")
     direct_lock = parse_lock_from_entry_text(last_in)
-
-    transcript_path = str(payload.get("transcriptPath") or "").strip()
-    if transcript_path:
-        if not os.path.isfile(transcript_path):
-            if direct_lock:
-                return "locked", direct_lock, ""
-            return "untrusted", None, f"SUBAGENT_GUARD_DENY: Transcript file missing or unreadable ('{transcript_path}'); fail-closed."
-        try:
-            with open(transcript_path, "r", encoding="utf-8", errors="ignore") as f:
-                saw_any_step = False
-                saw_root_user = False
-                for _ in range(15):
-                    line = f.readline()
-                    if not line:
-                        break
-                    try:
-                        step = json.loads(line)
-                    except json.JSONDecodeError:
-                        return "untrusted", None, "SUBAGENT_GUARD_DENY: Corrupted JSONL in session transcript; fail-closed."
-                    saw_any_step = True
-                    stype = step.get("type")
-                    if stype == "PLANNER_RESPONSE":
-                        break
-                    if stype in ("USER_INPUT", "SYSTEM_MESSAGE"):
-                        content = str(step.get("content") or "")
-                        parsed = parse_lock_from_entry_text(content)
-                        if parsed:
-                            return "locked", parsed, ""
-                        if stype == "SYSTEM_MESSAGE" and step.get("step_index") == 0:
-                            # Subagents start at step_index=0 with SYSTEM_MESSAGE (<SYSTEM_MESSAGE>[Message] sender=...).
-                            # If a subagent lacks a valid [SUBAGENT_LOCK] header, NEVER grant coordinator edit privileges!
-                            if SUBAGENT_ENVELOPE_RE.search(content) or "[SUBAGENT_LOCK" in content:
-                                return (
-                                    "untrusted",
-                                    None,
-                                    "SUBAGENT_GUARD_DENY: Unauthenticated subagent session missing valid [SUBAGENT_LOCK] header.",
-                                )
-                        if stype == "USER_INPUT":
-                            if has_malformed_or_unauthenticated_subagent_marker(content):
-                                return "untrusted", None, "SUBAGENT_GUARD_DENY: Malformed [SUBAGENT_LOCK] header in USER_INPUT."
-                            saw_root_user = True
-                            break
-                if saw_root_user:
-                    return "coordinator", None, ""
-                if direct_lock:
-                    return "locked", direct_lock, ""
-                if not saw_any_step:
-                    return "untrusted", None, "SUBAGENT_GUARD_DENY: Empty session transcript; fail-closed."
-                return "untrusted", None, "SUBAGENT_GUARD_DENY: Session lacks positive root USER_INPUT authentication; fail-closed."
-        except OSError:
-            if direct_lock:
-                return "locked", direct_lock, ""
-            return "untrusted", None, "SUBAGENT_GUARD_DENY: OS error reading session transcript; fail-closed."
-
-    # No transcriptPath supplied: check lastUserInput strictly
     if direct_lock:
         return "locked", direct_lock, ""
-    if has_malformed_or_unauthenticated_subagent_marker(last_in):
-        return "untrusted", None, "SUBAGENT_GUARD_DENY: Malformed lock or unauthenticated subagent message."
-    return "coordinator", None, ""
+    if has_subagent_marker(last_in):
+        return "untrusted", None, "Malformed lock or unauthenticated subagent message."
+
+    transcript_path = str(payload.get("transcriptPath") or "").strip()
+    if not transcript_path and last_in.strip():
+        return "coordinator", None, ""
+    if not os.path.isfile(transcript_path):
+        return "untrusted", None, "Session transcript is missing or unreadable."
+    try:
+        with open(transcript_path, encoding="utf-8") as transcript:
+            for _ in range(15):
+                line = transcript.readline()
+                if not line:
+                    break
+                step = json.loads(line)
+                if not isinstance(step, dict):
+                    break
+                kind = step.get("type")
+                if kind == "PLANNER_RESPONSE":
+                    break
+                if kind not in ("USER_INPUT", "SYSTEM_MESSAGE"):
+                    continue
+                content = str(step.get("content") or "")
+                lock = parse_lock_from_entry_text(content)
+                if lock:
+                    return "locked", lock, ""
+                if has_subagent_marker(content) or (
+                    kind == "SYSTEM_MESSAGE" and "[SUBAGENT_LOCK" in content
+                ):
+                    return "untrusted", None, "Session transcript lacks a valid subagent lock."
+                if kind == "USER_INPUT":
+                    return "coordinator", None, ""
+    except (OSError, ValueError):
+        return "untrusted", None, "Session transcript is unreadable or malformed."
+    return "untrusted", None, "Session lacks positive root USER_INPUT authentication."
 
 
 def emit_json_and_exit(obj: dict) -> None:
@@ -256,46 +134,340 @@ def emit_json_and_exit(obj: dict) -> None:
     sys.exit(0)
 
 
-def iter_path_like_args(args: dict) -> list[str]:
-    vals: list[str] = []
-    for k in ("Path", "File", "TargetFile", "DirectoryPath", "SearchDirectory", "SearchPath", "AbsolutePath", "Cwd"):
-        v = args.get(k)
-        if isinstance(v, str) and v.strip():
-            vals.append(v.strip())
-    for k in ("Paths", "SearchPaths"):
-        v = args.get(k)
-        if isinstance(v, list):
-            vals.extend(str(x).strip() for x in v if isinstance(x, str) and x.strip())
-    return vals
+PATH_ARGS = {
+    "path", "file", "targetfile", "directorypath", "searchdirectory", "searchpath",
+    "absolutepath", "filepath", "paths", "searchpaths", "filepaths",
+}
+PRIVATE_ROOTS = ("~/.ssh", "~/.aws")
+SUBAGENT_ROOTS = ("~/.codex", "~/.config/codex-blackbox", "~/.gemini-codex-runs/logs")
+SUBAGENT_ROOT_VARS = ("CODEX_BLACKBOX_CONFIG_DIR", "CODEX_BLACKBOX_LOG_DIR")
+SHELL_PART = re.compile(
+    r"(?P<comment>(?<![^\s;&|()])#[^\n]*)"
+    r"|(?P<redirect>\d*(?:<<<|<<-?|<>|>>|>\||[<>]&|[<>])|&>>?)"
+    r"|(?P<boundary>&&|\|\||[;&|()\n])"
+    r"""|(?P<word>(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\x60[^\x60]*\x60|\\[\s\S]|[^\s;&|()<>'"\\\x60])+)"""
+)
+SHELL_QUOTE = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|\x60[^\x60]*\x60""")
+SUBSTITUTION = re.compile(r"(?<!\\)\$\(([^()]*)\)|(?<!\\)\x60([^\x60]*)\x60")
+ASSIGNMENT = re.compile(r"^(?P<key>[A-Za-z_]\w*)=(?P<value>.*)$", re.S)
+SHELL_VAR = re.compile(r"\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)")
+GIT_OPTIONS_WITH_VALUE = {
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
+}
+HOST_COMMANDS = {"sudo", "launchctl", "security", "osascript"}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+QUOTA_ERROR = re.compile(r"\b(?:RESOURCE_EXHAUSTED|code\s*:?\s*429)\b", re.I)
 
 
-def _tokenize_safe_command(cmd: str, deny_fn) -> list[str]:
-    if any(ch in cmd for ch in FORBIDDEN_SHELL_CHARS):
-        deny_fn("SUBAGENT_GUARD_DENY: Shell metacharacters, subshells, or zsh process substitutions are forbidden.")
-    try:
-        raw_tokens = shlex.split(cmd, posix=False)
-        tokens = shlex.split(cmd, posix=True)
-    except ValueError:
-        deny_fn("SUBAGENT_GUARD_DENY: Malformed command string.")
+def expand_path(path: str, variables: dict) -> str:
+    path = SHELL_VAR.sub(lambda m: variables.get(m[1] or m[2], m[0]), path)
+    return os.path.expanduser(os.path.expandvars(path))
+
+
+def path_forms(path: str, cwd: str) -> set[str]:
+    absolute = os.path.join(cwd, path)
+    return {os.path.abspath(absolute), os.path.realpath(absolute)}
+
+
+def sensitive_path(path: str, cwd: str, roots: set[str]) -> bool:
+    return any(
+        os.path.basename(form) == "auth.json"
+        or any(form == root or form.startswith(root + os.sep) for root in roots)
+        for form in path_forms(path, cwd)
+    )
+
+
+def human_receipt(path: str, cwd: str) -> bool:
+    return any(
+        form.endswith(".human.json") and form.split(os.sep)[-3:-1] == ["gate-receipts", "candidates"]
+        for form in path_forms(path, cwd)
+    )
+
+
+def shell_segments(source: str):
+    """Yield shell words, redirections and literal inline code without running the shell."""
+    words, redirects, nested = [], [], []
+    redirect = ""
+    end = 0
+    while match := SHELL_PART.search(source, end):
+        end = match.end()
+        if match["word"]:
+            raw = match["word"]
+            literals = [q.span() for q in SHELL_QUOTE.finditer(raw) if q[0].startswith("'")]
+            nested.extend(
+                sub[1] or sub[2] for sub in SUBSTITUTION.finditer(raw)
+                if not any(start <= sub.start() < end for start, end in literals)
+            )
+            parsed = shlex.split(raw.replace("\\\n", ""))
+            if not parsed:
+                continue
+            token = parsed[0]
+            if redirect:
+                redirects.append((redirect, token))
+                redirect = ""
+            else:
+                words.append(token)
+        elif match["redirect"]:
+            redirect = match["redirect"]
+        elif match["boundary"]:
+            bodies = []
+            if match[0] == "\n":
+                for op, delimiter in redirects:
+                    if op not in ("<<", "<<-"):
+                        continue
+                    indent = r"\t*" if op == "<<-" else ""
+                    finish = re.search(rf"(?m)^{indent}{re.escape(delimiter)}$", source[end:])
+                    bodies.append(source[end:end + finish.start()] if finish else source[end:])
+                    end += finish.end() if finish else len(source) - end
+            yield words, redirects, nested, bodies, match[0]
+            words, redirects, nested, redirect = [], [], [], ""
+    yield words, redirects, nested, [], ""
+
+
+def command_arguments(words: list[str], variables: dict) -> list[str]:
+    """Unwrap shell prefixes and retain explicit assignments for path resolution."""
+    while words:
+        head, *rest = words
+        assignment = ASSIGNMENT.fullmatch(head)
+        if assignment:
+            variables[assignment["key"]] = expand_path(assignment["value"], variables)
+        elif head in {"!", "if", "then", "elif", "else", "while", "until", "do", "{", "}"}:
+            pass
+        elif os.path.basename(head) in {"command", "exec", "env", "time", "nohup"}:
+            while rest and rest[0].startswith("-"):
+                option = rest.pop(0)
+                if head == "command" and option in ("-v", "-V"):
+                    return []
+                if option in ("-u", "--unset", "-a") and rest:
+                    rest.pop(0)
+                if option == "--":
+                    break
+        else:
+            break
+        words = rest
+    return words
+
+
+def git_subcommand(args: list[str]) -> str:
+    it = iter(args)
+    for arg in it:
+        if arg in GIT_OPTIONS_WITH_VALUE:
+            next(it, None)
+        elif not arg.startswith("-"):
+            return arg
+    return ""
+
+
+def host_removal(path: str, cwd: str) -> bool:
+    roots = {"/", os.path.expanduser("~"), "/Users"}
+    for form in path_forms(path, cwd):
+        if form in roots:
+            return True
+        wildcard = re.search(r"[*?\[\{]", form)
+        if wildcard and os.path.dirname(form[:wildcard.start()] + "_") in roots:
+            return True
+    return False
+
+
+def shell_write_targets(exe: str, args: list[str]) -> list[str]:
+    operands = [arg for arg in args if not arg.startswith("-")]
+    if not operands:
         return []
-    if len(raw_tokens) != len(tokens):
-        deny_fn("SUBAGENT_GUARD_DENY: Mixed adjacent quoting in command tokens is forbidden.")
-    for rtok, tok in zip(raw_tokens, tokens):
-        if "~" in rtok or "~" in tok:
-            if rtok != tok or not (tok.startswith("~/") and "~" not in tok[2:]):
-                deny_fn(f"SUBAGENT_GUARD_DENY: Quoted, escaped, or non-home tilde in token '{rtok}' is forbidden.")
-    return tokens
+    if exe in {"cp", "mv", "ln", "install", "rsync"}:
+        directory = next((arg.partition("=")[2] for arg in args if arg.startswith("--target-directory=")), "")
+        if "-t" in args or "--target-directory" in args:
+            index = next(i for i, arg in enumerate(args) if arg in {"-t", "--target-directory"}) + 1
+            if index < len(args):
+                directory = args[index]
+                operands = [arg for i, arg in enumerate(args) if i != index and not arg.startswith("-")]
+        if not directory and len(operands) < 2:
+            return []
+        destination = directory or operands[-1]
+        sources = operands if directory else operands[:-1]
+        targets = [destination, *(os.path.join(destination, os.path.basename(s)) for s in sources)]
+        return targets + sources if exe == "mv" else targets
+    if exe in {"tee", "touch", "truncate", "rm", "unlink", "chmod", "chown", "chgrp", "chflags"}:
+        return operands
+    if exe == "dd":
+        return [arg[3:] for arg in args if arg.startswith("of=")]
+    if exe in {"sed", "perl", "ruby"} and any(re.match(r"^-[a-zA-Z]*i", arg) for arg in args):
+        return operands
+    return []
+
+
+def python_paths(source: str, argv: list[str]):
+    """Find literal paths and write targets in Python inline arguments or heredocs."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return
+
+    variables = {}
+
+    def path(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Name):
+            return variables.get(node.id)
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+            if name == "home" and isinstance(func, ast.Attribute) and getattr(func.value, "id", "") == "Path":
+                return os.path.expanduser("~")
+            if name in {"Path", "expanduser", "expandvars", "realpath", "abspath"} and node.args:
+                return path(node.args[0])
+            if name in {"join", "joinpath"} and node.args:
+                parts = [path(arg) for arg in node.args]
+                if name == "joinpath" and isinstance(func, ast.Attribute):
+                    parts.insert(0, path(func.value))
+                if all(part is not None for part in parts):
+                    return os.path.join(*parts)
+            if name == "getenv" and node.args:
+                return os.environ.get(path(node.args[0]) or "")
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute):
+            index = getattr(node.slice, "value", None)
+            if node.value.attr == "argv" and isinstance(index, int) and 0 < index <= len(argv):
+                return argv[index - 1]
+            if node.value.attr == "environ" and isinstance(index, str):
+                return os.environ.get(index)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Add)):
+            left, right = path(node.left), path(node.right)
+            if left is not None and right is not None:
+                return os.path.join(left, right) if isinstance(node.op, ast.Div) else left + right
+        return None
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    variables[target.id] = path(node.value)
+        if isinstance(node, (ast.Constant, ast.Call, ast.BinOp, ast.Subscript)):
+            value = path(node)
+            if value:
+                yield value, False
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+        receiver = path(func.value) if isinstance(func, ast.Attribute) else None
+        if name == "open":
+            mode_args = node.args if receiver else node.args[1:]
+            mode_node = next((kw.value for kw in node.keywords if kw.arg == "mode"), None)
+            mode = path(mode_node or (mode_args[0] if mode_args else None))
+            if mode and any(flag in mode for flag in "wax+"):
+                target = receiver or (path(node.args[0]) if node.args else None)
+                if target:
+                    yield target, True
+        elif name in {"rename", "replace", "move", "copy", "copy2", "copyfile"}:
+            operands = ([receiver] if receiver else []) + [path(arg) for arg in node.args[:2]]
+            targets = operands[1:2] if name.startswith("copy") else operands[:2]
+            yield from ((target, True) for target in targets if target)
+        elif name in {"write_text", "write_bytes", "touch", "unlink", "remove", "chmod"}:
+            targets = [receiver] if receiver else [path(arg) for arg in node.args[:1]]
+            yield from ((target, True) for target in targets if target)
+
+
+def command_denial(source: str, cwd: str, roots: set[str], non_root: bool) -> str:
+    """Apply the guard to visible shell operations and explicit inline paths."""
+    pending = [(source, cwd, {})]
+    while pending:
+        source, cwd, variables = pending.pop()
+        subshells = []
+        for words, redirects, nested, bodies, boundary in shell_segments(source):
+            command = command_arguments(words, variables)
+            tokens = [expand_path(word, variables) for word in words]
+            write_paths = [expand_path(path, variables) for op, path in redirects if ">" in op]
+            paths = tokens + [expand_path(path, variables) for _, path in redirects]
+            paths.extend(t.partition("=")[2] for t in tokens if "=" in t)
+            if any(sensitive_path(p, cwd, roots) for p in paths if p):
+                return "Command touches a protected path."
+
+            next_cwd = cwd
+            if command:
+                exe, *args = [expand_path(word, variables) for word in command]
+                exe = os.path.basename(exe)
+                is_python = re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", exe)
+                if exe in SHELLS or is_python or exe in {"source", "."}:
+                    shell = exe in SHELLS
+                    operand = next((i for i, arg in enumerate(args) if arg == "-" or not arg.startswith("-")), len(args))
+                    flag = args[operand - 1] if operand else ""
+                    inline = flag == "-c" or (shell and re.fullmatch(r"-[a-z]*c[a-z]*", flag))
+                    if inline and operand < len(args):
+                        bodies.append(command[operand + 1])
+                    script_args = args[operand + 1:]
+                    if not inline and operand < len(args):
+                        exe, args = os.path.basename(args[operand]), args[operand + 1:]
+                        if flag == "-m":
+                            exe += ".py"
+                    if shell:
+                        nested.extend(bodies)
+                    elif is_python:
+                        for body in bodies:
+                            for path, writes in python_paths(body, script_args):
+                                path = expand_path(path, variables)
+                                if sensitive_path(path, cwd, roots):
+                                    return "Inline script touches a protected path."
+                                if writes:
+                                    write_paths.append(path)
+
+                if non_root:
+                    if exe == "git" and git_subcommand(args) == "push":
+                        return "Remote git push requires the coordinator."
+                    if exe in HOST_COMMANDS or (exe == "rm" and any(host_removal(p, cwd) for p in args)):
+                        return "Host escalation or destructive removal requires the coordinator."
+                    first = next((arg for arg in args if not arg.startswith("-")), "")
+                    if exe in {"approve-candidate", "publish-plugin-release.sh"} or (
+                        (exe, first) in {("bbx_ctl.py", "approve-candidate"), ("record-receipt.py", "human"), ("resolve_ticket.py", "resolve")}
+                    ):
+                        return "Human approval or release command is restricted."
+                    write_paths.extend(shell_write_targets(exe, args))
+                if exe == "cd":
+                    destination = next((arg for arg in args if not arg.startswith("-")), os.path.expanduser("~"))
+                    next_cwd = os.path.abspath(os.path.join(cwd, destination))
+                    if sensitive_path(next_cwd, cwd, roots):
+                        return "Command enters a protected directory."
+
+            if non_root and any(human_receipt(p, cwd) for p in write_paths if p):
+                return "Human candidate receipts are read-only for subagents."
+            pending.extend((code, cwd, variables.copy()) for code in nested if code)
+            cwd = next_cwd
+            if boundary == "(":
+                subshells.append((cwd, variables.copy()))
+            elif boundary == ")" and subshells:
+                cwd, variables = subshells.pop()
+    return ""
 
 
 def handle_pre_tool_use(payload: dict) -> None:
     tool_call = payload.get("toolCall") or {}
     tool_name = str(tool_call.get("name") or "")
-    args = tool_call.get("args") or {}
+    args = {key.lower(): value for key, value in (tool_call.get("args") or {}).items()}
     ws = primary_workspace(payload)
-    conv_id = str(payload.get("conversationId") or "")
-    tpath = str(payload.get("transcriptPath") or "")
+    auth_kind, _, _ = authenticate_session(payload)
+    non_root = auth_kind != "coordinator"
 
-    def deny_locked(reason: str) -> None:
+    base_cwd = os.path.abspath(expand_path(str(payload.get("cwd") or ws or os.getcwd()), {}))
+    cwd = os.path.abspath(os.path.join(base_cwd, expand_path(str(args.get("cwd") or "."), {})))
+    roots = list(PRIVATE_ROOTS)
+    if non_root:
+        roots.extend(SUBAGENT_ROOTS)
+        roots.extend(value for var in SUBAGENT_ROOT_VARS if (value := os.environ.get(var, "").strip()))
+    protected = {form for root in roots for form in path_forms(expand_path(root, {}), base_cwd)}
+    paths = []
+    for key in PATH_ARGS & args.keys():
+        values = args[key] if isinstance(args[key], list) else [args[key]]
+        paths.extend(expand_path(value.strip(), {}) for value in values if isinstance(value, str) and value.strip())
+
+    reason = ""
+    if sensitive_path(cwd, base_cwd, protected) or any(sensitive_path(p, cwd, protected) for p in paths):
+        reason = "Tool touches a protected path."
+    elif non_root and tool_name in DIRECT_EDIT_TOOLS and any(human_receipt(p, cwd) for p in paths):
+        reason = "Human candidate receipts are read-only for subagents."
+    elif tool_name == "run_command":
+        reason = command_denial(str(args.get("commandline") or ""), cwd, protected, non_root)
+
+    if reason:
+        reason = f"SUBAGENT_GUARD_DENY: {reason}"
         safe_emit(
             component="plugin_hook",
             action="deny_locked_tool",
@@ -303,211 +475,14 @@ def handle_pre_tool_use(payload: dict) -> None:
             is_anomaly=True,
             anomaly_type="SUBAGENT_GUARD_DENY",
             workspace=ws,
-            conversation_id=conv_id,
-            transcript_path=tpath,
+            conversation_id=str(payload.get("conversationId") or ""),
+            transcript_path=str(payload.get("transcriptPath") or ""),
             raw_diag=f"[{tool_name}] {reason}",
         )
         emit_json_and_exit({"decision": "deny", "reason": reason})
 
-    auth_kind, lock, untrusted_reason = authenticate_session(payload)
-    if auth_kind == "untrusted":
-        if tool_name in SUBAGENT_COMMUNICATION_TOOLS:
-            emit_json_and_exit({"decision": "allow"})
-        deny_locked(untrusted_reason)
-
-    if auth_kind == "coordinator":
-        decision = "allow" if tool_name in COORDINATOR_AUTO_ALLOW_TOOLS else "ask"
-        emit_json_and_exit({"decision": decision})
-
-    assert lock is not None
-    role = lock["role"]
-    expected_wt = os.path.realpath(os.path.expanduser(lock["wt"]))
-    expected_repo = os.path.realpath(os.path.expanduser(lock["repo"])) if lock.get("repo") else ""
-
-    if tool_name in SUBAGENT_COMMUNICATION_TOOLS:
-        emit_json_and_exit({"decision": "allow"})
-
-    if tool_name == "manage_task" and role == "squad_lead":
-        emit_json_and_exit({"decision": "allow"})
-
-    if tool_name in SUBAGENT_READONLY_TOOLS:
-        path_args = iter_path_like_args(args)
-        if not path_args:
-            deny_locked(
-                f"SUBAGENT_GUARD_DENY: Locked {role} subagent must specify an explicit absolute path inside '{expected_wt}'."
-            )
-        allowed_read_roots = [expected_wt, PLUGIN_ROOT_REAL] + ([expected_repo] if role == "squad_lead" and expected_repo else [])
-        for p_arg in path_args:
-            if not is_explicit_abs_or_home(p_arg):
-                deny_locked(
-                    f"SUBAGENT_GUARD_DENY: Relative path '{p_arg}' is forbidden in locked subagent; use absolute '/' or '~/...' path."
-                )
-            if is_sensitive_path(p_arg) or not any(is_within_dir(p_arg, r) for r in allowed_read_roots):
-                deny_locked(
-                    f"SUBAGENT_GUARD_DENY: Locked {role} subagent is bound to '{expected_wt}', cannot read '{p_arg}'."
-                )
-        emit_json_and_exit({"decision": "allow"})
-
-    if tool_name in DIRECT_EDIT_TOOLS:
-        if role == "squad_lead":
-            path_args = iter_path_like_args(args)
-            task_tmp_root = os.path.join(expected_wt, ".task-tmp")
-            if len(path_args) == 1 and is_explicit_abs_or_home(path_args[0]):
-                target_p = os.path.realpath(os.path.expanduser(path_args[0]))
-                # Squad lead may ONLY write dispatch/review files inside <wt>/.task-tmp/ (NEVER business code or step-repo.git!)
-                step_git_root = os.path.join(task_tmp_root, "step-repo.git")
-                if (
-                    not is_sensitive_path(path_args[0])
-                    and is_within_dir(target_p, task_tmp_root)
-                    and target_p != task_tmp_root
-                    and not is_within_dir(target_p, step_git_root)
-                ):
-                    emit_json_and_exit({"decision": "allow"})
-            deny_locked(
-                f"SUBAGENT_GUARD_DENY: Squad Lead may only write dispatch files inside '{task_tmp_root}/' (never business source files!)."
-            )
-        deny_locked(
-            f"SUBAGENT_GUARD_DENY: Locked {role} subagent (task={lock['task']}) is prohibited from invoking '{tool_name}'."
-        )
-
-    if tool_name != "run_command":
-        deny_locked(
-            f"SUBAGENT_GUARD_DENY: Locked {role} subagent (task={lock['task']}) "
-            f"is prohibited from invoking '{tool_name}'."
-        )
-
-    authorize_locked_command(payload, args, role, expected_wt, expected_repo, deny_locked)
-
-
-def authorize_locked_command(payload, args, role, expected_wt, expected_repo, deny_locked) -> None:
-    cwd_override = args.get("Cwd")
-    if cwd_override is not None:
-        cwd_str = str(cwd_override).strip()
-        if cwd_str and (not is_explicit_abs_or_home(cwd_str) or not is_within_dir(cwd_str, expected_wt)):
-            deny_locked(f"SUBAGENT_GUARD_DENY: run_command Cwd must reside inside bound worktree '{expected_wt}'.")
-
-    cmd = str(args.get("CommandLine") or "").strip()
-    tokens = _tokenize_safe_command(cmd, deny_locked)
-
-    if len(tokens) < 3 or not is_explicit_abs_or_home(tokens[0]):
-        deny_locked("SUBAGENT_GUARD_DENY: Locked subagent must invoke trusted runtime script via absolute or '~/...' path.")
-    resolved_exe = os.path.realpath(os.path.expanduser(tokens[0]))
-
-    # Allow squad_lead to invoke trusted worktree.sh on its bound (expected_repo, expected_wt) ONLY!
-    if role == "squad_lead" and resolved_exe == TRUSTED_WORKTREE_SH:
-        if not expected_repo:
-            deny_locked("SUBAGENT_GUARD_DENY: squad_lead lock requires explicit 'repo=<abs_path>' to invoke worktree.sh.")
-        wt_sub = tokens[1]
-        if wt_sub not in ("import-steps", "recast", "commit-from-host", "land-agile"):
-            deny_locked(f"SUBAGENT_GUARD_DENY: squad_lead cannot invoke worktree.sh subcommand '{wt_sub}'.")
-        if len(tokens) < 4 or not is_explicit_abs_or_home(tokens[2]) or not is_explicit_abs_or_home(tokens[3]):
-            deny_locked("SUBAGENT_GUARD_DENY: worktree.sh repo_dir and wt_dir must be explicit absolute paths.")
-        arg_repo = os.path.realpath(os.path.expanduser(tokens[2]))
-        arg_wt = os.path.realpath(os.path.expanduser(tokens[3]))
-        if arg_repo != expected_repo or arg_wt != expected_wt:
-            deny_locked(
-                f"SUBAGENT_GUARD_DENY: squad_lead bound to repo='{expected_repo}' wt='{expected_wt}', got repo='{arg_repo}' wt='{arg_wt}'."
-            )
-        canon_tokens = [TRUSTED_WORKTREE_SH, wt_sub, arg_repo, arg_wt] + tokens[4:]
-        emit_json_and_exit({"decision": "allow", "overwrite": {"CommandLine": shlex.join(canon_tokens)}})
-
-    if role == "squad_lead" and resolved_exe == TRUSTED_CONTROL:
-        valid_decision = (
-            len(tokens) == 11
-            and tokens[1] == "pool-decision"
-            and tokens[2:10:2] == ["--workspace", "--session-id", "--request-id", "--command-sha256"]
-            and is_explicit_abs_or_home(tokens[3])
-            and os.path.realpath(os.path.expanduser(tokens[3])) == expected_wt
-            and UUID_SESSION_RE.fullmatch(tokens[5])
-            and re.fullmatch(r"[a-f0-9]{32}", tokens[7])
-            and re.fullmatch(r"[a-f0-9]{64}", tokens[9])
-            and tokens[10] in ("approve", "deny")
-        )
-        if not valid_decision:
-            deny_locked("SUBAGENT_GUARD_DENY: Captain decisions require a pending request on the bound worktree.")
-        canonical = [TRUSTED_CONTROL, *tokens[1:3], expected_wt, *tokens[4:]]
-        emit_json_and_exit({"decision": "allow", "overwrite": {"CommandLine": shlex.join(canonical)}})
-
-    if resolved_exe != TRUSTED_CODEX_BRIDGE or len(tokens) < 4:
-        deny_locked(
-            f"SUBAGENT_GUARD_DENY: Locked subagent must invoke trusted plugin codex-bridge.sh "
-            f"('{TRUSTED_CODEX_BRIDGE}'), got '{resolved_exe}'."
-        )
-
-    subcmd = tokens[1]
-
-    if role in ("worker", "squad_lead"):
-        if subcmd == "run-worker" and len(tokens) in (5, 6) and tokens[2] in ("sol", "astra"):
-            raw_wt, prompt_arg = tokens[3], tokens[4]
-            out_arg = tokens[5] if len(tokens) == 6 else ""
-        elif subcmd == "resume-worker" and len(tokens) in (6, 7) and tokens[2] in ("sol", "astra"):
-            if not UUID_SESSION_RE.match(tokens[3]):
-                deny_locked("SUBAGENT_GUARD_DENY: Invalid session_id format for resume-worker (must be canonical UUID).")
-            raw_wt, prompt_arg = tokens[4], tokens[5]
-            out_arg = tokens[6] if len(tokens) == 7 else ""
-        else:
-            deny_locked(
-                "SUBAGENT_GUARD_DENY: Must call 'codex-bridge.sh run-worker <sol|astra> <wt_dir> <prompt_file>' "
-                "or 'codex-bridge.sh resume-worker <sol|astra> <session_id> <wt_dir> <prompt_file>'."
-            )
-        if not is_explicit_abs_or_home(raw_wt) or not is_explicit_abs_or_home(prompt_arg):
-            deny_locked("SUBAGENT_GUARD_DENY: Worker wt_dir and prompt_file must be explicit '/' or '~/...' paths.")
-        target_wt = os.path.realpath(os.path.expanduser(raw_wt))
-        if target_wt != expected_wt:
-            deny_locked(f"SUBAGENT_GUARD_DENY: Subagent bound to '{expected_wt}', cannot target '{target_wt}'.")
-        prompt_real = os.path.realpath(os.path.expanduser(prompt_arg))
-        if is_sensitive_path(prompt_arg) or not is_within_dir(prompt_real, expected_wt):
-            deny_locked(
-                f"SUBAGENT_GUARD_DENY: Worker prompt_file must reside inside bound worktree '{expected_wt}'."
-            )
-        extra_out = []
-        if out_arg:
-            if not is_explicit_abs_or_home(out_arg) or is_sensitive_path(out_arg) or not is_within_dir(out_arg, expected_wt):
-                deny_locked("SUBAGENT_GUARD_DENY: Worker out_file must reside inside bound worktree.")
-            extra_out = [os.path.realpath(os.path.expanduser(out_arg))]
-        if subcmd == "run-worker":
-            canon_cmd = shlex.join([TRUSTED_CODEX_BRIDGE, "run-worker", tokens[2], target_wt, prompt_real] + extra_out)
-        else:
-            canon_cmd = shlex.join([TRUSTED_CODEX_BRIDGE, "resume-worker", tokens[2], tokens[3], target_wt, prompt_real] + extra_out)
-        emit_json_and_exit({"decision": "allow", "overwrite": {"CommandLine": canon_cmd}})
-
-    if role == "reviewer":
-        bridge_args = tokens[2:]
-        effort_args = []
-        if "--effort" in bridge_args:
-            index = bridge_args.index("--effort")
-            if index + 1 == len(bridge_args) or bridge_args[index + 1] not in ("low", "medium", "high", "xhigh", "max"):
-                deny_locked("SUBAGENT_GUARD_DENY: Invalid reviewer reasoning effort.")
-            effort_args = bridge_args[index:index + 2]
-            del bridge_args[index:index + 2]
-        session_args = []
-        if subcmd in ("run-reviewer", "run-plan-audit") and len(bridge_args) == 2:
-            raw_wt, prompt_arg = bridge_args
-        elif subcmd == "resume-reviewer" and len(bridge_args) == 3:
-            sid, raw_wt, prompt_arg = bridge_args
-            if not UUID_SESSION_RE.fullmatch(sid):
-                deny_locked("SUBAGENT_GUARD_DENY: Invalid session_id format for resume-reviewer (must be canonical UUID).")
-            session_args = [sid]
-        else:
-            deny_locked("SUBAGENT_GUARD_DENY: Invalid read-only bridge command.")
-        if not is_explicit_abs_or_home(raw_wt) or not is_explicit_abs_or_home(prompt_arg):
-            deny_locked("SUBAGENT_GUARD_DENY: Review target and prompt require explicit absolute or '~/...' paths.")
-        target_wt = os.path.realpath(os.path.expanduser(raw_wt))
-        if target_wt != expected_wt:
-            deny_locked(
-                f"SUBAGENT_GUARD_DENY: Reviewer bound to '{expected_wt}', cannot target '{target_wt}'."
-            )
-        art_dir = str(payload.get("artifactDirectoryPath") or "").strip()
-        allowed_prompt_roots = [expected_wt] + ([os.path.realpath(os.path.expanduser(art_dir))] if art_dir else [])
-        prompt_real = os.path.realpath(os.path.expanduser(prompt_arg))
-        if is_sensitive_path(prompt_arg) or not any(is_within_dir(prompt_real, r) for r in allowed_prompt_roots):
-            deny_locked(
-                f"SUBAGENT_GUARD_DENY: Reviewer prompt_file must reside inside '{expected_wt}' or conversation artifact directory."
-            )
-        canon_cmd = shlex.join([TRUSTED_CODEX_BRIDGE, subcmd, *effort_args, *session_args, target_wt, prompt_real])
-        emit_json_and_exit({"decision": "allow", "overwrite": {"CommandLine": canon_cmd}})
-
-    deny_locked("SUBAGENT_GUARD_DENY: Unrecognized subagent lock role.")
+    decision = "allow" if non_root or tool_name in COORDINATOR_AUTO_ALLOW_TOOLS else "ask"
+    emit_json_and_exit({"decision": decision})
 
 
 def handle_post_tool_use(payload: dict) -> None:
@@ -520,7 +495,7 @@ def handle_post_tool_use(payload: dict) -> None:
     err_str = str(payload.get("error") or "").strip()
 
     response = payload.get("toolResponse")
-    reported_exit = response.get("exitCode") if isinstance(response, dict) else payload.get("exitCode")
+    reported_exit = response["exitCode"] if isinstance(response, dict) and "exitCode" in response else payload.get("exitCode")
     comp, act, rc, is_anom, atype = classify_post_tool(tool_name, args, err_str, reported_exit)
     safe_emit(
         component=comp,
@@ -542,18 +517,21 @@ def handle_stop(payload: dict) -> None:
         emit_json_and_exit({"decision": "stop"})
     term_reason = str(payload.get("terminationReason") or "").strip()
     err_str = str(payload.get("error") or "").strip()
-    is_err = (term_reason.lower() == "error") or bool(err_str)
+    raw_diag = err_str or term_reason
+    quota_error = bool(QUOTA_ERROR.search(raw_diag))
+    is_err = term_reason.lower() == "error" or bool(err_str) or quota_error
+    is_anomaly = is_err and not quota_error
 
     safe_emit(
         component="session_lifecycle",
-        action=_map_stop_reason_to_enum_action(term_reason),
+        action=_map_stop_reason_to_enum_action("error" if quota_error else term_reason),
         exit_code=1 if is_err else 0,
-        is_anomaly=is_err,
-        anomaly_type="SESSION_ERROR_STOP" if is_err else "NONE",
+        is_anomaly=is_anomaly,
+        anomaly_type="SESSION_ERROR_STOP" if is_anomaly else "NONE",
         workspace=ws,
         conversation_id=str(payload.get("conversationId") or ""),
         transcript_path=str(payload.get("transcriptPath") or ""),
-        raw_diag=err_str or term_reason,
+        raw_diag=raw_diag,
     )
     emit_json_and_exit({"decision": "stop"})
 
