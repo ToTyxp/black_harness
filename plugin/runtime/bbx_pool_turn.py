@@ -151,8 +151,8 @@ class Turn:
         self.command_exec_started = None
         self.tool_exec_sec = 0.0
         self.metrics = dict.fromkeys((
-            "output_tokens", "compaction_count", "subagent_spawns", "approval_green",
-            "approval_red", "suppressed_output_bytes",
+            "output_tokens", "input_tokens", "cached_input_tokens", "compaction_count",
+            "subagent_spawns", "approval_green", "approval_red", "suppressed_output_bytes",
         ), 0)
         self.metrics.update(requested_tier=self.tier, resolved_tier="unknown", effort=self.effort)
         self.started = time.monotonic()
@@ -167,6 +167,9 @@ class Turn:
             tool_exec_sec += max(now - self.command_exec_started, 0.0)
         gen_raw = max(elapsed - tool_exec_sec, 0.0)
         out_tokens = int(self.metrics.get("output_tokens") or 0)
+        in_tokens = int(self.metrics.get("input_tokens") or 0)
+        cached_tokens = int(self.metrics.get("cached_input_tokens") or 0)
+        cache_hit = round(100.0 * min(cached_tokens, in_tokens) / in_tokens, 1) if in_tokens > 0 else None
         tok_per_sec = round(out_tokens / gen_raw, 2) if (out_tokens > 0 and gen_raw >= 0.25) else 0.0
         resolved_tier = self.metrics.get("resolved_tier") or "unknown"
         tier = resolved_tier if resolved_tier != "unknown" else self.tier
@@ -180,6 +183,7 @@ class Turn:
             "gen_ms": round(gen_raw * 1000),
             "output_tokens": out_tokens,
             "tok_per_sec": tok_per_sec,
+            "cache_hit_rate": cache_hit,
         }
 
     def result(self, fallback=False):
@@ -190,6 +194,10 @@ class Turn:
             tool_exec_sec += now - self.command_exec_started
         gen_sec = max(elapsed - tool_exec_sec, 0.001)
         self.metrics["tok_per_sec"] = round(self.metrics["output_tokens"] / gen_sec, 2)
+        in_tokens = int(self.metrics.get("input_tokens") or 0)
+        cached_tokens = int(self.metrics.get("cached_input_tokens") or 0)
+        if in_tokens > 0:
+            self.metrics["cache_hit_rate"] = round(100.0 * min(cached_tokens, in_tokens) / in_tokens, 1)
         self.metrics["suppressed_output_bytes"] = sum(self.output_bytes.values())
         anomaly = self.anomaly_reason or {74: "session_busy", 79: "compaction_escalation"}.get(
             self.rc, "turn_failed" if self.rc else "",
@@ -336,7 +344,12 @@ class Turn:
             total = usage.get("total", {}).get("totalTokens")
             if total not in self.usage_events:
                 self.usage_events.add(total)
-                self.metrics["output_tokens"] += usage.get("last", {}).get("outputTokens", 0)
+                last = usage.get("last") or {}
+                self.metrics["output_tokens"] += int(last.get("outputTokens") or 0)
+                self.metrics["input_tokens"] += int(last.get("inputTokens") or last.get("input_tokens") or 0)
+                self.metrics["cached_input_tokens"] += int(
+                    last.get("cachedInputTokens") or last.get("cached_input_tokens") or 0
+                )
         elif method in ("item/started", "item/completed"):
             self.item(params["item"], method == "item/completed")
         elif method == "thread/compacted":

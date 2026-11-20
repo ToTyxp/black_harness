@@ -38,10 +38,10 @@ VALID_ACTIONS = {
 }
 
 PROBE_COUNTERS = {
-    "output_tokens", "compaction_count", "subagent_spawns", "approval_green",
-    "approval_red", "approval_gray", "suppressed_output_bytes",
+    "output_tokens", "input_tokens", "cached_input_tokens", "compaction_count",
+    "subagent_spawns", "approval_green", "approval_red", "approval_gray", "suppressed_output_bytes",
 }
-PROBE_NUMBERS = {"spawn_ms", "tok_per_sec"}
+PROBE_NUMBERS = {"spawn_ms", "tok_per_sec", "cache_hit_rate"}
 PROBE_ENUMS = {
     "requested_tier": {"fast", "ultrafast", "default", "flex", "unknown"},
     "resolved_tier": {"fast", "ultrafast", "default", "flex", "unknown"},

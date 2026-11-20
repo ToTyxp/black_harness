@@ -438,6 +438,55 @@ body {
   color: var(--bbx-red);
 }
 
+.pill.agy {
+  color: var(--bbx-primary);
+}
+
+.model-group {
+  border: 1px solid var(--bbx-border);
+  border-radius: 7px;
+  background: var(--bbx-bg);
+  padding: 7px 9px;
+}
+
+.model-summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  user-select: none;
+}
+
+.model-summary::-webkit-details-marker {
+  display: none;
+}
+
+.model-caret {
+  display: inline-block;
+  width: 10px;
+  font-size: 10px;
+  color: var(--bbx-muted);
+  transition: transform 0.14s ease;
+}
+
+.model-group[open] .model-caret {
+  transform: rotate(90deg);
+}
+
+.model-runs {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--bbx-border);
+}
+
+.bar-fill.agy {
+  background: var(--bbx-green);
+}
+
 .toast {
   position: fixed;
   bottom: 14px;

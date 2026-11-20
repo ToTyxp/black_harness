@@ -25,6 +25,7 @@
       live: '',
       history: '',
     },
+    openModelGroups: new Set(),
     netSpeed: null,
     netTesting: false,
     statusTimer: null,
@@ -243,7 +244,8 @@
         : liveTurns.reduce((acc, t) => acc + (Number(t.tok_per_sec) || 0), 0))
       : 0;
     const poolState = m.pool_state || (m.pool_running ? 'ready' : 'idle');
-    const heroKey = JSON.stringify({ poolState, liveCount, liveTps, summary, scope: m.scope || 'all_local' });
+    const agyCache = m.agy_session?.summary?.avg_cache_hit_rate ?? null;
+    const heroKey = JSON.stringify({ poolState, liveCount, liveTps, summary, agyCache, scope: m.scope || 'all_local' });
     if (heroKey === state.cache.hero && heroSlot.childElementCount > 0) return;
     state.cache.hero = heroKey;
     heroSlot.replaceChildren();
@@ -307,12 +309,14 @@
     grid.className = 'metric-grid';
     const avgVal = summary.avg_tok_per_sec > 0 ? `${summary.avg_tok_per_sec} tok/s` : '--';
     const medSub = summary.median_tok_per_sec > 0 ? `中位 ${summary.median_tok_per_sec} tok/s` : '';
+    const cacheVal = summary.avg_cache_hit_rate != null ? `${summary.avg_cache_hit_rate}%` : '--';
+    const cacheSub = agyCache != null ? `本会话 ${agyCache}%` : 'Prompt 缓存';
     const hitVal = summary.pool_hit_rate != null ? `${summary.pool_hit_rate}%` : '--';
     const tokVal = summary.total_output_tokens > 0 ? formatTokens(summary.total_output_tokens) : '--';
     const tokSub = summary.sample_count > 0 ? `近 ${summary.sample_count} 次累计` : '';
     grid.append(
       makeMetricBox('平均速率', avgVal, medSub),
-      makeMetricBox('平均耗时', formatDuration(summary.avg_duration_ms)),
+      makeMetricBox('缓存命中率', cacheVal, cacheSub),
       makeMetricBox('常驻池命中', hitVal),
       makeMetricBox('输出 Tokens', tokVal, tokSub),
     );
@@ -374,7 +378,8 @@
       const meta = document.createElement('span');
       meta.className = 'run-meta';
       const tpsStr = t.tok_per_sec > 0 ? `${t.tok_per_sec.toFixed(1)} tok/s` : '预热中';
-      meta.textContent = `${tpsStr} · ${formatDuration(t.elapsed_ms)} · ${formatTokens(t.output_tokens)} tok`;
+      const cacheStr = t.cache_hit_rate != null ? `缓存 ${t.cache_hit_rate}%` : '缓存 --';
+      meta.textContent = `${tpsStr} · ${formatTokens(t.output_tokens)} tok · ${cacheStr}`;
 
       top.append(tags, meta);
       row.appendChild(top);
@@ -383,16 +388,44 @@
     liveSlot.appendChild(liveCard);
   }
 
+  function formatModelLabel(rawModel) {
+    if (!rawModel) return 'Unknown';
+    if (!rawModel.includes('-')) return rawModel;
+    return rawModel
+      .split('-')
+      .map((part) => (part ? part[0].toUpperCase() + part.slice(1) : part))
+      .join(' ');
+  }
+
   function renderSpeedHistoryCard(metrics) {
     const { historySlot } = ensureSpeedSlots();
     if (!historySlot) return;
     const m = metrics || {};
-    const recentRuns = Array.isArray(m.recent_runs) ? m.recent_runs : [];
+    const codexRuns = Array.isArray(m.recent_runs) ? m.recent_runs : [];
+    const agyRuns = Array.isArray(m.agy_session?.runs) ? m.agy_session.runs : [];
     const historyState = m.history_state || 'ok';
-    const histKey = JSON.stringify({ historyState, recentRuns });
+    const histKey = JSON.stringify({ historyState, codexRuns, agyRuns });
     if (histKey === state.cache.history && historySlot.childElementCount > 0) return;
     state.cache.history = histKey;
     historySlot.replaceChildren();
+
+    const allRuns = [...agyRuns, ...codexRuns];
+    const groupsMap = new Map();
+    allRuns.forEach((r) => {
+      const source = r.source === 'antigravity' ? 'antigravity' : 'codex';
+      const rawName = r.model || ACTION_LABELS[r.action] || r.action || 'Unknown';
+      const key = `${source}:${rawName}`;
+      if (!groupsMap.has(key)) {
+        groupsMap.set(key, {
+          key,
+          source,
+          label: source === 'antigravity' ? formatModelLabel(rawName) : rawName,
+          runs: [],
+        });
+      }
+      groupsMap.get(key).runs.push(r);
+    });
+    const groups = [...groupsMap.values()];
 
     const histCard = document.createElement('div');
     histCard.className = 'item-card';
@@ -400,87 +433,160 @@
     hHead.className = 'item-head';
     const hTitle = document.createElement('span');
     hTitle.className = 'mono-title';
-    hTitle.textContent = '近期运行速率';
+    hTitle.textContent = '各模型速率';
     const hBadge = document.createElement('span');
-    if (historyState === 'unreadable') {
+    if (historyState === 'unreadable' && !groups.length) {
       hBadge.className = 'pill warn';
       hBadge.textContent = '日志不可读';
-    } else if (historyState === 'truncated_empty') {
+    } else if (historyState === 'truncated_empty' && !groups.length) {
       hBadge.className = 'pill warn';
       hBadge.textContent = '尾窗无匹配';
     } else {
       hBadge.className = 'pill';
-      hBadge.textContent = `${recentRuns.length} 条`;
+      hBadge.textContent = `${groups.length} 模型 · ${allRuns.length} 次`;
     }
     hHead.append(hTitle, hBadge);
     histCard.appendChild(hHead);
 
-    if (!recentRuns.length) {
+    if (!groups.length) {
       const empty = document.createElement('div');
       empty.className = 'muted-line';
       if (historyState === 'unreadable') {
         empty.textContent = '无法读取本机遥测日志目录，请检查目录权限。';
       } else if (historyState === 'truncated_empty') {
-        empty.textContent = '最近日志文件的 1MB 尾窗内未找到 Codex 运行记录。';
+        empty.textContent = '最近日志文件的 1MB 尾窗内未找到运行记录。';
       } else {
-        empty.textContent = '近几日暂无 Codex 运行遥测数据。';
+        empty.textContent = '暂无运行遥测数据。';
       }
       histCard.appendChild(empty);
     } else {
-      const maxTps = Math.max(...recentRuns.map((r) => Number(r.tok_per_sec) || 0), 1);
+      const maxTps = Math.max(...allRuns.map((r) => Number(r.tok_per_sec) || 0), 1);
       const list = document.createElement('div');
       list.className = 'run-list';
-      recentRuns.forEach((r) => {
-        const row = document.createElement('div');
-        row.className = 'run-row';
 
-        const top = document.createElement('div');
-        top.className = 'run-top';
-        const tags = document.createElement('div');
-        tags.className = 'run-tags';
+      groups.forEach((g) => {
+        const tpsVals = g.runs.map((r) => Number(r.tok_per_sec) || 0).filter((v) => v > 0);
+        const avgTps = tpsVals.length ? tpsVals.reduce((a, b) => a + b, 0) / tpsVals.length : 0;
+        const cacheVals = g.runs.map((r) => r.cache_hit_rate).filter((v) => typeof v === 'number');
+        const avgCache = cacheVals.length ? cacheVals.reduce((a, b) => a + b, 0) / cacheVals.length : null;
 
-        const act = document.createElement('span');
-        act.className = 'mono-title';
-        act.textContent = ACTION_LABELS[r.action] || r.action;
-        tags.appendChild(act);
-
-        if (r.effort) {
-          const eff = document.createElement('span');
-          eff.className = 'pill';
-          eff.textContent = r.effort;
-          tags.appendChild(eff);
+        const details = document.createElement('details');
+        details.className = 'model-group';
+        if (state.openModelGroups.has(g.key)) {
+          details.open = true;
         }
-        if (r.current_repo) {
-          const cur = document.createElement('span');
-          cur.className = 'pill ok';
-          cur.textContent = '本项目';
-          tags.appendChild(cur);
+        details.addEventListener('toggle', () => {
+          if (details.open) state.openModelGroups.add(g.key);
+          else state.openModelGroups.delete(g.key);
+        });
+
+        const summary = document.createElement('summary');
+        summary.className = 'model-summary';
+
+        const sumTop = document.createElement('div');
+        sumTop.className = 'run-top';
+        const sumTags = document.createElement('div');
+        sumTags.className = 'run-tags';
+
+        const caret = document.createElement('span');
+        caret.className = 'model-caret';
+        caret.textContent = '▶';
+        sumTags.appendChild(caret);
+
+        const nameEl = document.createElement('span');
+        nameEl.className = 'mono-title';
+        nameEl.textContent = g.label;
+        sumTags.appendChild(nameEl);
+
+        if (g.source === 'antigravity') {
+          const srcPill = document.createElement('span');
+          srcPill.className = 'pill agy';
+          srcPill.textContent = '本会话';
+          sumTags.appendChild(srcPill);
         }
-        if (!r.ok) {
-          const fail = document.createElement('span');
-          fail.className = 'pill fail';
-          fail.textContent = '异常';
-          tags.appendChild(fail);
-        }
 
-        const meta = document.createElement('span');
-        meta.className = 'run-meta';
-        const tStr = formatShortTime(r.ts);
-        const tps = Number(r.tok_per_sec) || 0;
-        meta.textContent = `${tps > 0 ? tps.toFixed(1) + ' tok/s' : '--'} · ${formatDuration(r.duration_ms)} · ${formatTokens(r.output_tokens)}${tStr ? ' · ' + tStr : ''}`;
+        const cntPill = document.createElement('span');
+        cntPill.className = 'pill';
+        cntPill.textContent = `${g.runs.length} 次`;
+        sumTags.appendChild(cntPill);
 
-        top.append(tags, meta);
+        const sumMeta = document.createElement('span');
+        sumMeta.className = 'run-meta';
+        const avgTpsStr = avgTps > 0 ? `${avgTps.toFixed(1)} tok/s` : '--';
+        const avgCacheStr = avgCache != null ? `缓存 ${avgCache.toFixed(1)}%` : '缓存 --';
+        sumMeta.textContent = `${avgTpsStr} · ${avgCacheStr}`;
 
-        const track = document.createElement('div');
-        track.className = 'bar-track';
-        const fill = document.createElement('div');
-        fill.className = 'bar-fill' + (r.ok ? '' : ' fail');
-        const pct = tps > 0 ? Math.max(4, Math.min(100, Math.round((tps / maxTps) * 100))) : 0;
-        fill.style.width = pct + '%';
-        track.appendChild(fill);
+        sumTop.append(sumTags, sumMeta);
 
-        row.append(top, track);
-        list.appendChild(row);
+        const sumTrack = document.createElement('div');
+        sumTrack.className = 'bar-track';
+        const sumFill = document.createElement('div');
+        sumFill.className = 'bar-fill' + (g.source === 'antigravity' ? ' agy' : '');
+        const sumPct = avgTps > 0 ? Math.max(4, Math.min(100, Math.round((avgTps / maxTps) * 100))) : 0;
+        sumFill.style.width = sumPct + '%';
+        sumTrack.appendChild(sumFill);
+
+        summary.append(sumTop, sumTrack);
+        details.appendChild(summary);
+
+        const runsBox = document.createElement('div');
+        runsBox.className = 'model-runs';
+        g.runs.forEach((r, idx) => {
+          const row = document.createElement('div');
+          row.className = 'run-row';
+
+          const top = document.createElement('div');
+          top.className = 'run-top';
+          const tags = document.createElement('div');
+          tags.className = 'run-tags';
+
+          const idxLabel = document.createElement('span');
+          idxLabel.className = 'run-meta';
+          idxLabel.textContent = `#${idx + 1}`;
+          tags.appendChild(idxLabel);
+
+          if (r.effort) {
+            const eff = document.createElement('span');
+            eff.className = 'pill';
+            eff.textContent = r.effort;
+            tags.appendChild(eff);
+          }
+          if (r.current_repo) {
+            const cur = document.createElement('span');
+            cur.className = 'pill ok';
+            cur.textContent = '本项目';
+            tags.appendChild(cur);
+          }
+          if (!r.ok) {
+            const fail = document.createElement('span');
+            fail.className = 'pill fail';
+            fail.textContent = '异常';
+            tags.appendChild(fail);
+          }
+
+          const meta = document.createElement('span');
+          meta.className = 'run-meta';
+          const tps = Number(r.tok_per_sec) || 0;
+          const tpsText = tps > 0 ? `${tps.toFixed(1)} tok/s` : '--';
+          const tokText = `${formatTokens(r.output_tokens)} tok`;
+          const cacheText = r.cache_hit_rate != null ? `缓存 ${r.cache_hit_rate}%` : '缓存 --';
+          meta.textContent = `${tpsText} · ${tokText} · ${cacheText}`;
+
+          top.append(tags, meta);
+
+          const track = document.createElement('div');
+          track.className = 'bar-track';
+          const fill = document.createElement('div');
+          fill.className = 'bar-fill' + (!r.ok ? ' fail' : (g.source === 'antigravity' ? ' agy' : ''));
+          const pct = tps > 0 ? Math.max(4, Math.min(100, Math.round((tps / maxTps) * 100))) : 0;
+          fill.style.width = pct + '%';
+          track.appendChild(fill);
+
+          row.append(top, track);
+          runsBox.appendChild(row);
+        });
+        details.appendChild(runsBox);
+        list.appendChild(details);
       });
       histCard.appendChild(list);
     }

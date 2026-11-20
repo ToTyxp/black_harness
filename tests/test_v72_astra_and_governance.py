@@ -588,15 +588,74 @@ try {
         with patch.object(bbx_pool_turn.time, "monotonic", return_value=105.0):
             turn.item({"type": "commandExecution", "id": "c1"}, True)
         turn.metrics["output_tokens"] = 400
+        turn.metrics["input_tokens"] = 1000
+        turn.metrics["cached_input_tokens"] = 750
         with patch.object(bbx_pool_turn.time, "monotonic", return_value=107.0):
             snap = turn.snapshot()
         self.assertFalse(snap["in_tool"])
         self.assertEqual(snap["elapsed_ms"], 7000)
         self.assertEqual(snap["gen_ms"], 3000)
         self.assertEqual(snap["output_tokens"], 400)
+        self.assertEqual(snap["cache_hit_rate"], 75.0)
         self.assertAlmostEqual(snap["tok_per_sec"], 133.33, places=2)
         self.assertNotIn("cwd", snap)
         self.assertNotIn("prompt", snap)
+
+    def test_collect_antigravity_session_computes_speed_and_cache_hit_without_user_wait(self):
+        conv_id = "30b1b762-5b95-44b6-a68b-ef3eaa63953d"
+        t_dir = self.root / "agy" / "brain" / conv_id / ".system_generated" / "logs"
+        t_dir.mkdir(parents=True, exist_ok=True)
+        transcript = [
+            {
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "model": "gemini-4-neon-high",
+                "created_at": "2026-11-20T09:00:00Z",
+                "input_tokens": 1000,
+                "cache_read_tokens": 9000,
+                "output_tokens": 500,
+                "tool_calls": [{"name": "read_file"}],
+                "content": "secret text must not leak",
+            },
+            {
+                "type": "GENERIC",
+                "created_at": "2026-11-20T09:00:10Z",
+            },
+            {
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "model": "gemini-4-neon-high",
+                "created_at": "2026-11-20T09:00:11Z",
+                "input_tokens": 2000,
+                "cache_read_tokens": 8000,
+                "output_tokens": 300,
+                "tool_calls": [],
+            },
+            {
+                "type": "USER_INPUT",
+                "created_at": "2026-11-20T09:05:11Z",
+            },
+        ]
+        (t_dir / "transcript.jsonl").write_text(
+            "\n".join(json.dumps(s) for s in transcript) + "\n", encoding="utf-8"
+        )
+        env = {**self.env, "CODEX_BLACKBOX_SELFTEST": "1", "BBX_AGY_DATA_DIR": str(self.root / "agy")}
+        with patch.dict(os.environ, env, clear=False):
+            agy = bbx_ctl.collect_antigravity_session(conv_id)
+            bad = bbx_ctl.collect_antigravity_session("../escape")
+        self.assertFalse(bad["available"])
+        self.assertTrue(agy["available"])
+        self.assertEqual(agy["active_model"], "gemini-4-neon-high")
+        self.assertEqual(len(agy["runs"]), 2)
+        # Newest first: final response had no tool_calls -> tok_per_sec must stay 0.0 (not polluted by 5m user wait)
+        self.assertEqual(agy["runs"][0]["tok_per_sec"], 0.0)
+        self.assertEqual(agy["runs"][0]["cache_hit_rate"], 80.0)
+        # First step had tool_calls + 10s gap -> 500 / 10 = 50.0 tok/s, 9000 / 10000 = 90.0%
+        self.assertEqual(agy["runs"][1]["tok_per_sec"], 50.0)
+        self.assertEqual(agy["runs"][1]["cache_hit_rate"], 90.0)
+        self.assertEqual(agy["summary"]["avg_tok_per_sec"], 50.0)
+        self.assertEqual(agy["summary"]["avg_cache_hit_rate"], 85.0)
+        self.assertNotIn("secret text", json.dumps(agy))
 
 
 class HookTests(unittest.TestCase):

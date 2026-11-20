@@ -110,10 +110,17 @@ function runBbxCtl(args) {
   return JSON.parse(out);
 }
 
+function resolveConvId(data, fallbackConv = '') {
+  const convId = String(data?.conversationId || fallbackConv || process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
+  return CONV_ID_RE.test(convId) ? convId : '';
+}
+
 export function handleStatus(data = {}, fallbackConv = '') {
   try {
     const ws = resolveWorkspace(data, fallbackConv);
+    const convId = resolveConvId(data, fallbackConv);
     const args = ws ? ['status', '--workspace', ws] : ['status', '--no-workspace'];
+    if (convId) args.push('--conversation-id', convId);
     return { ok: true, status: runBbxCtl(args) };
   } catch {
     return { ok: false, error: 'STATUS_QUERY_FAILED' };
@@ -132,7 +139,10 @@ export function handleToggle(data = {}, fallbackConv = '') {
   }
   try {
     const action = mode === 'paused' ? 'pause' : 'resume';
-    const status = runBbxCtl([action, '--workspace', ws]);
+    const convId = resolveConvId(data, fallbackConv);
+    const args = [action, '--workspace', ws];
+    if (convId) args.push('--conversation-id', convId);
+    const status = runBbxCtl(args);
     return { ok: true, status };
   } catch {
     return { ok: false, error: 'TOGGLE_FAILED' };
@@ -142,7 +152,9 @@ export function handleToggle(data = {}, fallbackConv = '') {
 export function handleScan(data = {}, fallbackConv = '') {
   try {
     const ws = resolveWorkspace(data, fallbackConv);
+    const convId = resolveConvId(data, fallbackConv);
     const args = ws ? ['scan', '--workspace', ws] : ['scan', '--no-workspace'];
+    if (convId) args.push('--conversation-id', convId);
     const raw = runBbxCtl(args);
     const sr = raw?.scan_result || {};
     return {

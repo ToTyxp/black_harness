@@ -166,12 +166,22 @@ SPEED_ACTIONS = frozenset({
     "pool_probe",
 })
 LIVE_ROLES = frozenset({"sol", "astra", "reviewer", "plan-audit", "worker"})
+ACTION_MODEL_LABELS = {
+    "sol_worker_run": "Codex Sol",
+    "astra_worker_run": "Codex Astra",
+    "reviewer_run": "Astra Review",
+    "plan_audit_run": "Astra Plan",
+    "pool_probe": "Pool Probe",
+}
+CONV_ID_RE = re.compile(r"^[0-9a-fA-F-]{8,64}$")
+MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 NET_SPEED_DEFAULT_BYTES = 1000000
 NET_SPEED_DEFAULT_RTT_URL = "https://speed.cloudflare.com/__down?bytes=0"
 NET_SPEED_DEFAULT_URL = f"https://speed.cloudflare.com/__down?bytes={NET_SPEED_DEFAULT_BYTES}"
 NET_SPEED_RTT_SAMPLES = 3
 EVENT_TAIL_MAX_BYTES = 1024 * 1024
 EVENT_TAIL_CHUNK_BYTES = 65536
+ROLLOUT_TAIL_MAX_BYTES = 32768
 
 
 def _safe_iso_ts(value: object) -> str:
@@ -236,6 +246,172 @@ def _safe_int(value: object, default: int = 0) -> int:
     return default
 
 
+def _safe_cache_pct(value: object) -> Optional[float]:
+    if type(value) in (int, float) and math.isfinite(value) and 0.0 <= value <= 100.0:
+        return round(float(value), 1)
+    return None
+
+
+def _extract_rollout_cache_hit(rollout_path: object) -> Optional[float]:
+    if not isinstance(rollout_path, str) or not rollout_path or "\0" in rollout_path:
+        return None
+    path = Path(rollout_path)
+    try:
+        if not path.is_file():
+            return None
+    except OSError:
+        return None
+    for raw_line in _iter_jsonl_lines_reverse(path, max_bytes=ROLLOUT_TAIL_MAX_BYTES, chunk_size=16384):
+        if "token_count" not in raw_line:
+            continue
+        try:
+            obj = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict) or obj.get("type") != "event_msg":
+            continue
+        payload = obj.get("payload")
+        if not isinstance(payload, dict) or payload.get("type") != "token_count":
+            continue
+        info = payload.get("info")
+        if not isinstance(info, dict):
+            continue
+        usage = info.get("total_token_usage")
+        if not isinstance(usage, dict):
+            continue
+        inp = _safe_int(usage.get("input_tokens"))
+        cached = _safe_int(usage.get("cached_input_tokens"))
+        if inp > 0:
+            return round(100.0 * min(cached, inp) / inp, 1)
+    return None
+
+
+def _find_agy_transcript(conv_id: str) -> Optional[Path]:
+    if not conv_id or not CONV_ID_RE.fullmatch(conv_id):
+        return None
+    candidates: List[Path] = []
+    if os.environ.get("CODEX_BLACKBOX_SELFTEST") == "1":
+        override = os.environ.get("BBX_AGY_DATA_DIR", "").strip()
+        if override:
+            candidates.append(Path(override))
+    data_dir = os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR", "").strip()
+    if data_dir:
+        cur = Path(data_dir)
+        while cur != cur.parent:
+            if cur.name == "sidecar_data":
+                candidates.append(cur.parent)
+                break
+            cur = cur.parent
+    candidates.append(Path.home() / ".gemini" / "antigravity")
+    for app_data in candidates:
+        t_path = app_data / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            if t_path.is_file():
+                return t_path
+        except OSError:
+            continue
+    return None
+
+
+def _read_tail_lines_forward(path: Path, max_bytes: int = EVENT_TAIL_MAX_BYTES) -> List[str]:
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(0, size - max_bytes)
+            fh.seek(start)
+            data = fh.read()
+    except OSError:
+        return []
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]
+    return lines
+
+
+def _parse_iso_dt(value: object) -> Optional[dt.datetime]:
+    if not isinstance(value, str) or not value or len(value) > 40:
+        return None
+    try:
+        return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def collect_antigravity_session(conv_id: str) -> Dict[str, Any]:
+    t_path = _find_agy_transcript(conv_id)
+    if t_path is None:
+        return {
+            "available": False,
+            "active_model": "",
+            "runs": [],
+            "summary": {"sample_count": 0, "avg_tok_per_sec": 0.0, "avg_cache_hit_rate": None, "total_output_tokens": 0},
+        }
+    steps: List[Dict[str, Any]] = []
+    for raw_line in _read_tail_lines_forward(t_path, max_bytes=EVENT_TAIL_MAX_BYTES):
+        if not raw_line.strip():
+            continue
+        try:
+            obj = json.loads(raw_line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            steps.append(obj)
+
+    runs: List[Dict[str, Any]] = []
+    for idx, step in enumerate(steps):
+        if step.get("type") != "PLANNER_RESPONSE":
+            continue
+        raw_model = step.get("model")
+        if not isinstance(raw_model, str) or not MODEL_NAME_RE.fullmatch(raw_model):
+            continue
+        out_tok = _safe_int(step.get("output_tokens"))
+        in_tok = _safe_int(step.get("input_tokens"))
+        cache_tok = _safe_int(step.get("cache_read_tokens"))
+        if out_tok <= 0 and (in_tok + cache_tok) <= 0:
+            continue
+        total_in = in_tok + cache_tok
+        cache_hit = round(100.0 * cache_tok / total_in, 1) if total_in > 0 else None
+
+        tps = 0.0
+        tool_calls = step.get("tool_calls")
+        has_tools = isinstance(tool_calls, list) and len(tool_calls) > 0
+        if out_tok > 0 and has_tools and idx + 1 < len(steps):
+            nxt = steps[idx + 1]
+            if nxt.get("type") != "USER_INPUT":
+                t0 = _parse_iso_dt(step.get("created_at"))
+                t1 = _parse_iso_dt(nxt.get("created_at"))
+                if t0 is not None and t1 is not None:
+                    dur = (t1 - t0).total_seconds()
+                    if 0.5 <= dur <= 300.0:
+                        tps = round(out_tok / dur, 2)
+
+        runs.append({
+            "source": "antigravity",
+            "model": raw_model,
+            "tok_per_sec": tps,
+            "output_tokens": out_tok,
+            "cache_hit_rate": cache_hit,
+            "ok": step.get("status") == "DONE",
+        })
+
+    runs.reverse()
+    recent = runs[:20]
+    tps_vals = [r["tok_per_sec"] for r in recent if r["tok_per_sec"] > 0]
+    hit_vals = [r["cache_hit_rate"] for r in recent if r["cache_hit_rate"] is not None]
+    return {
+        "available": True,
+        "active_model": recent[0]["model"] if recent else "",
+        "runs": recent,
+        "summary": {
+            "sample_count": len(recent),
+            "avg_tok_per_sec": round(sum(tps_vals) / len(tps_vals), 1) if tps_vals else 0.0,
+            "avg_cache_hit_rate": round(sum(hit_vals) / len(hit_vals), 1) if hit_vals else None,
+            "total_output_tokens": sum(r["output_tokens"] for r in recent),
+        },
+    }
+
+
 def _query_pool_live_turns(timeout: float = 0.3) -> Tuple[str, int, float, List[Dict[str, Any]]]:
     cfg_dir = Path(triage_mailer.get_config_dir())
     state_path = cfg_dir / bbx_codex_pool.STATE
@@ -270,6 +446,7 @@ def _query_pool_live_turns(timeout: float = 0.3) -> Tuple[str, int, float, List[
             "gen_ms": _safe_int(item.get("gen_ms")),
             "output_tokens": _safe_int(item.get("output_tokens")),
             "tok_per_sec": round(_safe_float(item.get("tok_per_sec")), 2),
+            "cache_hit_rate": _safe_cache_pct(item.get("cache_hit_rate")),
         })
     live_count = len(turns)
     live_tok_per_sec = round(sum(t["tok_per_sec"] for t in turns), 2)
@@ -328,13 +505,26 @@ def _collect_recent_codex_runs(repo_hash: str, limit: int = 20) -> Tuple[List[Di
             tier = resolved_tier if resolved_tier and resolved_tier != "unknown" else requested_tier
             spawn_raw = safe_m.get("spawn_ms")
             pool_hit = safe_m.get("pool_hit")
+            cache_hit = _safe_cache_pct(safe_m.get("cache_hit_rate"))
+            if cache_hit is None:
+                in_tok = _safe_int(safe_m.get("input_tokens"))
+                cached_tok = _safe_int(safe_m.get("cached_input_tokens"))
+                if in_tok > 0:
+                    cache_hit = round(100.0 * min(cached_tok, in_tok) / in_tok, 1)
+                elif len(runs) < 12:
+                    local_only = ev.get("local_only")
+                    if isinstance(local_only, dict):
+                        cache_hit = _extract_rollout_cache_hit(local_only.get("codex_rollout"))
             runs.append({
+                "source": "codex",
+                "model": ACTION_MODEL_LABELS.get(action, action),
                 "ts": _safe_iso_ts(ev.get("ts")),
                 "action": action,
                 "tok_per_sec": round(_safe_float(safe_m.get("tok_per_sec")), 2),
                 "output_tokens": _safe_int(safe_m.get("output_tokens")),
                 "duration_ms": _safe_int(ev.get("duration_ms")),
                 "spawn_ms": round(_safe_float(spawn_raw), 1) if spawn_raw is not None else None,
+                "cache_hit_rate": cache_hit,
                 "effort": safe_m.get("effort", ""),
                 "tier": tier,
                 "pool_hit": pool_hit if type(pool_hit) is bool else None,
@@ -347,13 +537,14 @@ def _collect_recent_codex_runs(repo_hash: str, limit: int = 20) -> Tuple[List[Di
     return runs, history_state
 
 
-def collect_throughput(workspace: str) -> Dict[str, Any]:
+def collect_throughput(workspace: str, conversation_id: str = "") -> Dict[str, Any]:
     repo_hash = telemetry_store.hash_repo(workspace) if workspace else "unscoped"
     live = collect_live_throughput()
     runs, history_state = _collect_recent_codex_runs(repo_hash, limit=20)
     tps_values = [r["tok_per_sec"] for r in runs if r["tok_per_sec"] > 0]
     dur_values = [r["duration_ms"] for r in runs if r["duration_ms"] > 0]
     hit_values = [r["pool_hit"] for r in runs if type(r["pool_hit"]) is bool]
+    cache_values = [r["cache_hit_rate"] for r in runs if r["cache_hit_rate"] is not None]
 
     summary = {
         "sample_count": len(runs),
@@ -361,6 +552,7 @@ def collect_throughput(workspace: str) -> Dict[str, Any]:
         "avg_tok_per_sec": round(sum(tps_values) / len(tps_values), 1) if tps_values else 0.0,
         "median_tok_per_sec": round(float(statistics.median(tps_values)), 1) if tps_values else 0.0,
         "avg_duration_ms": round(sum(dur_values) / len(dur_values)) if dur_values else 0,
+        "avg_cache_hit_rate": round(sum(cache_values) / len(cache_values), 1) if cache_values else None,
         "pool_hit_rate": round(100.0 * sum(1 for h in hit_values if h) / len(hit_values), 1) if hit_values else None,
         "total_output_tokens": sum(r["output_tokens"] for r in runs),
     }
@@ -373,7 +565,8 @@ def collect_throughput(workspace: str) -> Dict[str, Any]:
         "live_turns": live["live_turns"],
         "history_state": history_state,
         "summary": summary,
-        "recent_runs": runs[:10],
+        "recent_runs": runs[:12],
+        "agy_session": collect_antigravity_session(conversation_id),
     }
 
 
@@ -481,6 +674,7 @@ def collect_status(
     ws_state: Optional[Dict[str, Any]] = None,
     *,
     include_speed: bool = True,
+    conversation_id: str = "",
 ) -> Dict[str, Any]:
     has_ws = bool((workspace or "").strip())
     ws_real = os.path.realpath(os.path.expanduser(workspace)) if has_ws else ""
@@ -519,7 +713,7 @@ def collect_status(
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
     }
     if include_speed:
-        status["speed_metrics"] = collect_throughput(ws_real)
+        status["speed_metrics"] = collect_throughput(ws_real, conversation_id=conversation_id)
     return status
 
 
@@ -553,6 +747,7 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("status", "pause", "resume", "scan"):
         p = sub.add_parser(name)
         p.add_argument("--workspace", default=os.getcwd())
+        p.add_argument("--conversation-id", default="")
         if name in ("status", "scan"):
             p.add_argument("--no-workspace", action="store_true")
 
@@ -571,16 +766,17 @@ def main() -> None:
     no_ws = bool(getattr(args, "no_workspace", False))
     raw_ws = getattr(args, "workspace", "")
     ws = "" if (no_ws or not raw_ws) else os.path.realpath(os.path.expanduser(raw_ws))
+    conv_id = str(getattr(args, "conversation_id", "") or "").strip()
 
     try:
         if args.cmd == "status":
-            result = collect_status(ws)
+            result = collect_status(ws, conversation_id=conv_id)
         elif args.cmd in ("pause", "resume"):
             state = set_workspace_mode(ws, "paused" if args.cmd == "pause" else "active")
-            result = collect_status(ws, ws_state=state)
+            result = collect_status(ws, ws_state=state, conversation_id=conv_id)
         elif args.cmd == "scan":
             scan_res = triage_mailer.run_once()
-            result = {"scan_result": scan_res, "status": collect_status(ws)}
+            result = {"scan_result": scan_res, "status": collect_status(ws, conversation_id=conv_id)}
         elif args.cmd == "net-speed":
             result = run_net_speed()
         elif args.cmd == "speed-live":
