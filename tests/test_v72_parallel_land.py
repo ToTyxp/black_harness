@@ -16,6 +16,17 @@ TARGET = "refs/heads/feat/parallel"
 CONFLICT = f"LAND_AGILE_CONFLICT: Overlapping files with advanced {TARGET}: "
 
 
+def write_worktree_fixture(root, code):
+    plugin = root / "plugin"
+    runtime = plugin / "runtime"
+    runtime.mkdir(parents=True)
+    (plugin / "scripts").symlink_to(RUNTIME.parent / "scripts", target_is_directory=True)
+    (runtime / "bbx-step-git.sh").symlink_to(RUNTIME / "bbx-step-git.sh")
+    target = runtime / WORKTREE.name
+    target.write_text(code, encoding="utf-8")
+    return target
+
+
 def prepare_worktree_script(root, env):
     if not SANDBOX_EXEC.is_file():
         return WORKTREE
@@ -29,21 +40,14 @@ def prepare_worktree_script(root, env):
         probe.check_returncode()
 
     # The enclosing sandbox forbids nested Seatbelt. Use a fixture copy only for synthetic repos.
-    plugin = root / "plugin"
-    runtime = plugin / "runtime"
-    runtime.mkdir(parents=True)
-    (plugin / "scripts").symlink_to(RUNTIME.parent / "scripts", target_is_directory=True)
-    (runtime / "bbx-step-git.sh").symlink_to(RUNTIME / "bbx-step-git.sh")
-    sandbox_stub = plugin / "sandbox-exec"
+    sandbox_stub = root / "sandbox-exec"
     sandbox_stub.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
     sandbox_stub.chmod(0o700)
     token = f'"{SANDBOX_EXEC}"'
     code = WORKTREE.read_text(encoding="utf-8")
     if token not in code:
         raise AssertionError("Fixture cannot find the Seatbelt command")
-    target = runtime / WORKTREE.name
-    target.write_text(code.replace(token, repr(str(sandbox_stub))), encoding="utf-8")
-    return target
+    return write_worktree_fixture(root, code.replace(token, repr(str(sandbox_stub))))
 
 
 class RuntimeTestCase(unittest.TestCase):
@@ -236,6 +240,38 @@ class TestParallelLand(RuntimeTestCase):
         self.assertEqual(self.git("rev-parse", new).strip(), oid)
         self.assertEqual(self.git("rev-parse", "main").strip(), self.base)
         self.assertFalse((self.child / "src/cas.py").exists())
+
+    def test_step_object_clone_uses_clean_metadata_and_falls_back_on_failure(self):
+        source = self.worktree_script.read_text(encoding="utf-8")
+        self.git("branch", "fixture-branch", self.base)
+        for outcome, command in (
+            ("copy", 'exec /bin/cp "$2" "$3"'),
+            ("failure", 'touch "$3.partial"\nexit 1'),
+            ("hardlink", 'exec ln "$2" "$3"'),
+        ):
+            with self.subTest(outcome=outcome):
+                cp = self.root / f"cp-{outcome}"
+                cp.write_text(f'#!/bin/sh\n[ "$1" = "-c" ] || exit 2\n{command}\n', encoding="utf-8")
+                cp.chmod(0o700)
+                code = source.replace('sys.platform == "darwin"', "True").replace('"/bin/cp"', repr(str(cp)))
+                self.worktree_script = write_worktree_fixture(self.root / outcome, code)
+                wt = self.create(outcome)
+                step = wt / ".task-tmp" / "step-repo.git"
+                objects = step / "objects"
+                self.assertEqual(self.step(wt, "rev-parse", "HEAD").strip(), self.base)
+                self.assertFalse((objects / "info/alternates").exists())
+                files = [path for path in objects.rglob("*") if path.is_file()]
+                self.assertTrue(files)
+                self.assertTrue(all(path.stat().st_nlink == 1 for path in files))
+                self.assertFalse(list(objects.rglob("*.partial")))
+                refs = self.git("for-each-ref", "--format=%(refname)", "refs/heads", repo=step).splitlines()
+                if outcome == "copy":
+                    self.assertEqual(refs, ["refs/heads/step"])
+                    self.assertFalse((step / "worktrees").exists())
+                    self.assertEqual(self.run_command("git", "-C", step, "config", "--local", "--get",
+                                                      "remote.origin.url").returncode, 1)
+                else:
+                    self.assertIn("refs/heads/fixture-branch", refs)
 
     def test_recast_preserves_scope_notes_and_registration_and_archives_step(self):
         goal = "统一极简看板与多编队并行"

@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -106,11 +107,48 @@ def ensure_commit(repo, source, base):
         git(repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", str(source), base)
 
 
+def clone_step_objects(wt, step_git, base):
+    source = wt / ".git" / "objects"
+    git(wt, "init", "--bare", "--quiet", "--template=", str(step_git))
+    objects = step_git / "objects"
+    if source.is_symlink() or source.stat().st_dev != objects.stat().st_dev:
+        raise OSError("Step object clone requires a local object directory on the same volume")
+
+    def walk_error(exc):
+        raise exc
+
+    for directory, _, files in os.walk(source, onerror=walk_error):
+        for name in files:
+            src = Path(directory) / name
+            relative = src.relative_to(source)
+            if relative == Path("info/alternates") or not stat.S_ISREG(src.lstat().st_mode):
+                continue
+            dest = objects / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["/bin/cp", "-c", src, dest], check=True, stderr=subprocess.PIPE)
+            copied = dest.lstat()
+            if not stat.S_ISREG(copied.st_mode) or copied.st_nlink != 1:
+                raise OSError("Step objects must be independent regular files")
+    if os.path.lexists(objects / "info" / "alternates"):
+        raise OSError("Step objects must be self-contained")
+    git(step_git, f"--git-dir={step_git}", "rev-list", "--objects", "-n", "1", base,
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
 def init_step_repo(repo, wt, base, module):
     task_tmp = wt / ".task-tmp"
     step_git = task_tmp / "step-repo.git"
-    git(repo, "clone", "--bare", "--no-local", "--quiet", str(repo), str(step_git))
-    ensure_commit(step_git, repo, base)
+    cloned = False
+    if sys.platform == "darwin":
+        try:
+            clone_step_objects(wt, step_git, base)
+            cloned = True
+        except (OSError, subprocess.CalledProcessError):
+            if step_git.exists():
+                shutil.rmtree(step_git)
+    if not cloned:
+        git(repo, "clone", "--bare", "--no-local", "--quiet", str(repo), str(step_git))
+        ensure_commit(step_git, repo, base)
     git(step_git, "update-ref", "refs/heads/step", base)
     git(step_git, "symbolic-ref", "HEAD", "refs/heads/step")
     git(step_git, f"--work-tree={wt}", "read-tree", base)
