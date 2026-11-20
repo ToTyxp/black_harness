@@ -2,8 +2,7 @@
 """BBX V7.0 Unified Global Schema, Orthogonal Workspace State, and Security Audit Engine.
 
 Single source of truth for:
-1. Orthogonal workspace state (`governance_mode`: agile|strict, `paused`: bool, `mode_epoch`: int)
-   with zero-downgrade migration for legacy V6 workspaces and bidirectional trunk tip handoff.
+1. Shared workspace pause state with one-way handoff from legacy bare repositories.
 2. Tasks packet Schema v3 (backward-compatible with v2) & Deny-Overrides directory/glob scope matching
    (`Protected Contracts` strictly override `Allowed Scope`).
 3. Per-commit single-parent chain & explicit `(parent_tree, child_tree)` full-status (`A/M/D/R/C/T`) audit.
@@ -54,6 +53,11 @@ DEFAULT_CARBON_EMAIL = "carbon@bbx.local"
 
 HARD_PROTECTED_PREFIXES = (".git/", ".agents/", ".task-tmp/")
 HARD_PROTECTED_EXACT = {".git", ".agents", ".task-tmp"}
+MAX_STAGED_BLOB_BYTES = 2 * 1024 * 1024
+LARGE_ASSET_SUFFIXES = {
+    ".sqlite", ".sqlite3", ".db", ".pt", ".pth", ".onnx", ".safetensors",
+    ".ckpt", ".gguf", ".h5", ".parquet", ".mp4", ".mov", ".zip",
+}
 
 
 class SchemaError(Exception):
@@ -110,102 +114,69 @@ def _repo_common_git(repo_real: str) -> Optional[str]:
         return None
 
 
-def has_legacy_strict_footprint(ws_real: str) -> bool:
-    """Detect existing V6/strict contract repositories so unmarked legacy repos NEVER silently downgrade."""
-    if not ws_real or not os.path.isdir(ws_real):
-        return False
-    common_git = _repo_common_git(ws_real)
-    if common_git:
-        gr_root = os.path.join(common_git, "gate-receipts")
-        for strict_sub in ("candidates", "policy", "escalations"):
-            sub_p = os.path.join(gr_root, strict_sub)
-            if os.path.isdir(sub_p) and os.listdir(sub_p):
-                return True
-        rev_p = os.path.join(gr_root, "reviews")
-        if os.path.isdir(rev_p):
-            for fn in os.listdir(rev_p):
-                if fn.endswith(".json"):
-                    try:
-                        with open(os.path.join(rev_p, fn), encoding="utf-8") as rf:
-                            if json.load(rf).get("mode") != "agile":
-                                return True
-                    except Exception:
-                        return True
-    openspec_dir = os.path.join(ws_real, "openspec")
-    if os.path.isfile(os.path.join(openspec_dir, "atlas.md")):
-        return True
-    changes_dir = os.path.join(openspec_dir, "changes")
-    if os.path.isdir(changes_dir):
-        try:
-            for name in os.listdir(changes_dir):
-                if name not in ("TEMPLATE", ".DS_Store") and not name.startswith("."):
-                    return True
-        except OSError:
-            return True
-    return False
+def _worktree_records(repo_dir: str) -> List[Tuple[str, str]]:
+    raw = subprocess.check_output(["git", "-C", repo_dir, "worktree", "list", "--porcelain", "-z"])
+    records = []
+    for record in raw.split(b"\x00\x00"):
+        fields = dict(field.split(b" ", 1) for field in record.split(b"\x00") if b" " in field)
+        if b"worktree" in fields:
+            records.append((os.path.realpath(os.fsdecode(fields[b"worktree"])), os.fsdecode(fields.get(b"branch", b""))))
+    return records
+
+
+def workspace_root(workspace: str) -> str:
+    """Identify the primary worktree for a checkout, or resolve a plain folder."""
+    ws_real = os.path.realpath(os.path.expanduser(workspace))
+    if _repo_common_git(ws_real):
+        records = _worktree_records(ws_real)
+        if records:
+            return records[0][0]
+    return ws_real
+
+
+def advance_branch(repo_dir: str, ref: str, current: str, tip: str) -> None:
+    """Fast-forward a branch and its checkout, or compare-and-swap an unchecked ref."""
+    checkouts = [path for path, branch in _worktree_records(repo_dir) if branch == ref]
+    if not checkouts:
+        subprocess.run(["git", "-C", repo_dir, "update-ref", ref, tip, current], check=True, capture_output=True)
+        return
+    if len(checkouts) != 1:
+        raise SchemaError("MULTIPLE_CHECKOUTS", f"{ref} has multiple worktree checkouts", 78)
+    git = ["git", "-C", checkouts[0]]
+    head = subprocess.run([*git, "symbolic-ref", "-q", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    status = subprocess.check_output(
+        [*git, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no"]
+    )
+    if head != ref or _git_ref_oid(checkouts[0], "HEAD") != current or status:
+        raise SchemaError("DIRTY_OR_MOVED_WORKTREE", f"Checkout of {ref} has tracked edits or changed HEAD", 78)
+    subprocess.run(
+        [*git, "merge", "--ff-only", "--quiet", "--no-autostash", "--no-overwrite-ignore", tip],
+        check=True, capture_output=True,
+    )
 
 
 def normalize_workspace_entry(raw_entry: Optional[dict], ws_real: str) -> Dict[str, Any]:
-    """Normalize v1/v2 workspace state entry without downgrading legacy active/paused/contract workspaces."""
-    entry = dict(raw_entry) if isinstance(raw_entry, dict) else {}
-    gov = entry.get("governance_mode")
-    paused_val = entry.get("paused")
-
-    if gov in ("agile", "strict") and isinstance(paused_val, bool):
-        epoch = int(entry.get("mode_epoch", 1))
-        return {
-            "schema_version": 2,
-            "governance_mode": gov,
-            "paused": paused_val,
-            "mode_epoch": max(1, epoch),
-            "bare_repo": str(entry.get("bare_repo") or ""),
-            "updated_at": str(entry.get("updated_at") or ""),
-            "migrated": False,
-        }
-
-    legacy_mode = entry.get("mode")
-    if legacy_mode == "paused":
-        return {
-            "schema_version": 2,
-            "governance_mode": "strict",
-            "paused": True,
-            "mode_epoch": max(1, int(entry.get("mode_epoch", 1))),
-            "bare_repo": str(entry.get("bare_repo") or ""),
-            "updated_at": str(entry.get("updated_at") or ""),
-            "migrated": True,
-        }
-    if legacy_mode == "active":
-        return {
-            "schema_version": 2,
-            "governance_mode": "strict",
-            "paused": False,
-            "mode_epoch": max(1, int(entry.get("mode_epoch", 1))),
-            "bare_repo": str(entry.get("bare_repo") or ""),
-            "updated_at": str(entry.get("updated_at") or ""),
-            "migrated": True,
-        }
-
-    # Unregistered workspace: preserve strict if contract footprint exists; otherwise default brand-new repo to agile!
-    inferred_gov = "strict" if has_legacy_strict_footprint(ws_real) else "agile"
+    entry = raw_entry if isinstance(raw_entry, dict) else {}
+    paused = entry.get("paused")
+    if not isinstance(paused, bool):
+        paused = entry.get("mode") == "paused"
+    mode = "paused" if paused else "active"
     return {
-        "schema_version": 2,
-        "governance_mode": inferred_gov,
-        "paused": False,
-        "mode_epoch": 1,
-        "bare_repo": "",
-        "updated_at": "",
-        "migrated": False,
+        "schema_version": 3,
+        "paused": paused,
+        "workspace_mode": mode,
+        "effective_mode": mode,
+        "governance_mode": "agile",
+        "updated_at": str(entry.get("updated_at") or ""),
+        "legacy_bare_warning": str(entry.get("legacy_bare_warning") or ""),
     }
 
 
 def effective_mode_label(norm_entry: Dict[str, Any]) -> str:
-    if norm_entry.get("paused"):
-        return "paused"
-    return str(norm_entry.get("governance_mode") or "agile")
+    return legacy_compat_mode_label(norm_entry)
 
 
 def legacy_compat_mode_label(norm_entry: Dict[str, Any]) -> str:
-    """Backward-compatible v6 `workspace_mode` ('paused' vs 'active') alongside v7 `effective_mode`."""
     return "paused" if norm_entry.get("paused") else "active"
 
 
@@ -256,166 +227,102 @@ def _save_state_unlocked(data: Dict[str, Any]) -> None:
     _atomic_write_json(st_path, data)
 
 
-def get_workspace_state(workspace: str, persist_migration: bool = True) -> Dict[str, Any]:
-    if not workspace:
-        return {
-            "schema_version": 2,
-            "governance_mode": "unscoped",
-            "paused": False,
-            "mode_epoch": 0,
-            "bare_repo": "",
-            "effective_mode": "unscoped",
-            "workspace_mode": "unscoped",
-        }
-    ws_real = os.path.realpath(os.path.expanduser(workspace))
-    with acquire_shared_locks(ws_real):
-        data = _load_state_unlocked()
-        raw = (data.get("workspaces") or {}).get(ws_real)
-        norm = normalize_workspace_entry(raw, ws_real)
-        if persist_migration and raw is not None and norm.get("migrated"):
-            now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
-            saved = {
-                "schema_version": 2,
-                "governance_mode": norm["governance_mode"],
-                "paused": norm["paused"],
-                "mode_epoch": norm["mode_epoch"],
-                "bare_repo": norm["bare_repo"],
-                "updated_at": norm["updated_at"] or now_iso,
-            }
-            data["workspaces"][ws_real] = saved
-            _save_state_unlocked(data)
-        norm["effective_mode"] = effective_mode_label(norm)
-        norm["workspace_mode"] = legacy_compat_mode_label(norm)
-        return norm
-
-
-def set_workspace_pause(workspace: str, paused: bool) -> Dict[str, Any]:
-    ws_real = os.path.realpath(os.path.expanduser(workspace))
-    with acquire_shared_locks(ws_real):
-        data = _load_state_unlocked()
-        cur = normalize_workspace_entry((data.get("workspaces") or {}).get(ws_real), ws_real)
-        next_epoch = int(cur["mode_epoch"]) + (1 if bool(cur["paused"]) != bool(paused) else 0)
-        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
-        rec = {
-            "schema_version": 2,
-            "governance_mode": cur["governance_mode"],
-            "paused": bool(paused),
-            "mode_epoch": next_epoch,
-            "bare_repo": cur.get("bare_repo") or "",
-            "updated_at": now_iso,
-        }
-        data["workspaces"][ws_real] = rec
-        _save_state_unlocked(data)
-        out = dict(rec)
-        out["effective_mode"] = effective_mode_label(out)
-        out["workspace_mode"] = legacy_compat_mode_label(out)
-        return out
+MAIN_REF = "refs/heads/main"
 
 
 def _git_ref_oid(git_target: str, ref: str, is_bare: bool = False) -> str:
-    cmd = ["git", f"--git-dir={git_target}" if is_bare else "-C"]
-    if not is_bare:
-        cmd.append(git_target)
-    cmd.extend(["rev-parse", "--verify", ref])
-    try:
-        return subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True).strip()
-    except subprocess.CalledProcessError:
+    git = ["git", f"--git-dir={git_target}"] if is_bare else ["git", "-C", git_target]
+    result = subprocess.run([*git, "rev-parse", "--verify", ref], capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def _is_ancestor(repo: str, ancestor: str, tip: str) -> bool:
+    return subprocess.run(
+        ["git", "-C", repo, "merge-base", "--is-ancestor", ancestor, tip],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+
+def _handoff_legacy_bare(repo: str, bare_repo: str) -> str:
+    bare_repo = os.path.realpath(os.path.expanduser(bare_repo))
+    if not os.path.exists(bare_repo):
         return ""
+    bare_tip = _git_ref_oid(bare_repo, MAIN_REF, is_bare=True)
+    local_tip = _git_ref_oid(repo, MAIN_REF)
+    if not bare_tip or not local_tip:
+        return "Legacy bare handoff requires readable main refs in both repositories."
+    if bare_tip == local_tip or _is_ancestor(repo, bare_tip, local_tip):
+        return ""
+
+    try:
+        subprocess.run(
+            ["git", "-C", repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
+             "--no-write-fetch-head", "--", bare_repo, bare_tip],
+            check=True, capture_output=True,
+        )
+        if not _is_ancestor(repo, local_tip, bare_tip):
+            return "Legacy bare main and local main have diverged."
+        advance_branch(repo, MAIN_REF, local_tip, bare_tip)
+    except SchemaError as exc:
+        return f"Legacy bare main cannot fast-forward: {exc.message}."
+    except (subprocess.CalledProcessError, OSError):
+        return "Legacy bare main could not be fetched or fast-forwarded safely."
+    return ""
+
+
+def _workspace_state_unlocked(
+    ws_real: str, *, persist_migration: bool, paused: Optional[bool] = None, bare_repo: str = "",
+) -> Dict[str, Any]:
+    data = _load_state_unlocked()
+    raw = data["workspaces"].get(ws_real)
+    state = normalize_workspace_entry(raw, ws_real)
+    if not persist_migration:
+        return state
+
+    legacy_bare = (raw or {}).get("bare_repo") if isinstance(raw, dict) else ""
+    legacy_bare = str(legacy_bare or bare_repo)
+    state["legacy_bare_warning"] = _handoff_legacy_bare(ws_real, legacy_bare) if legacy_bare else ""
+    if paused is not None:
+        state.update(paused=paused, workspace_mode="paused" if paused else "active")
+        state["effective_mode"] = state["workspace_mode"]
+    stored = dict(state)
+    if legacy_bare and state["legacy_bare_warning"]:
+        stored["bare_repo"] = legacy_bare
+    if (raw is not None or paused is not None or legacy_bare) and (raw != stored or paused is not None):
+        state["updated_at"] = stored["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        data["workspaces"][ws_real] = stored
+        _save_state_unlocked(data)
+    return state
+
+
+def get_workspace_state(workspace: str, persist_migration: bool = True) -> Dict[str, Any]:
+    if not workspace:
+        state = normalize_workspace_entry(None, "")
+        state.update(workspace_mode="unscoped", effective_mode="unscoped", governance_mode="unscoped")
+        return state
+    ws_real = workspace_root(workspace)
+    with acquire_shared_locks(ws_real):
+        return _workspace_state_unlocked(ws_real, persist_migration=persist_migration)
+
+
+def set_workspace_pause(workspace: str, paused: bool) -> Dict[str, Any]:
+    if not workspace:
+        return get_workspace_state("")
+    ws_real = workspace_root(workspace)
+    with acquire_shared_locks(ws_real):
+        return _workspace_state_unlocked(ws_real, persist_migration=True, paused=bool(paused))
 
 
 def sync_and_switch_governance_mode(
-    workspace: str,
-    target_mode: str,
-    bare_repo: str = "",
+    workspace: str, target_mode: str, bare_repo: str = "",
 ) -> Dict[str, Any]:
-    """Bidirectional authoritative trunk handoff under shared lock (Astra R2-New-P0-2)."""
-    if target_mode not in ("agile", "strict"):
-        raise SchemaError("INVALID_MODE", f"governance_mode must be 'agile' or 'strict', got {target_mode!r}", 64)
-    ws_real = os.path.realpath(os.path.expanduser(workspace))
+    if target_mode != "agile":
+        raise SchemaError("INVALID_MODE", f"governance_mode must be 'agile', got {target_mode!r}", 64)
+    ws_real = workspace_root(workspace)
     if not os.path.isdir(ws_real):
         raise SchemaError("NO_WORKSPACE", f"Workspace directory does not exist: {ws_real}", 64)
-
     with acquire_shared_locks(ws_real):
-        data = _load_state_unlocked()
-        cur = normalize_workspace_entry((data.get("workspaces") or {}).get(ws_real), ws_real)
-        eff_bare = os.path.realpath(os.path.expanduser(bare_repo)) if bare_repo else str(cur.get("bare_repo") or "")
-        is_git = _repo_common_git(ws_real) is not None
-
-        if is_git:
-            ws_main = _git_ref_oid(ws_real, "refs/heads/main", is_bare=False)
-            if target_mode == "strict" and eff_bare:
-                if not os.path.exists(eff_bare):
-                    if not ws_main:
-                        raise SchemaError("NO_MAIN_TIP", "Cannot initialize bare repo: workspace has no refs/heads/main", 70)
-                    os.makedirs(os.path.dirname(eff_bare), exist_ok=True)
-                    subprocess.check_call(["git", "init", "--bare", "--quiet", "-b", "main", eff_bare])
-                    subprocess.check_call(
-                        ["git", "-C", ws_real, "push", "--quiet", eff_bare, f"{ws_main}:refs/heads/main"]
-                    )
-                else:
-                    bare_main = _git_ref_oid(eff_bare, "refs/heads/main", is_bare=True)
-                    if bare_main and ws_main and bare_main != ws_main:
-                        raise SchemaError(
-                            "TRUNK_DIVERGED",
-                            f"Cannot switch agile->strict: workspace main ({ws_main}) != bare main ({bare_main})",
-                            70,
-                        )
-                    if not bare_main and ws_main:
-                        subprocess.check_call(
-                            ["git", "-C", ws_real, "push", "--quiet", eff_bare, f"{ws_main}:refs/heads/main"]
-                        )
-
-            elif target_mode == "agile" and eff_bare and os.path.isdir(eff_bare):
-                bare_main = _git_ref_oid(eff_bare, "refs/heads/main", is_bare=True)
-                if bare_main and ws_main and bare_main != ws_main:
-                    subprocess.check_call(
-                        ["git", "-C", ws_real, "fetch", "--quiet", "--no-tags", eff_bare, f"{bare_main}:refs/bbx/sync-bare"]
-                    )
-                    if subprocess.call(["git", "-C", ws_real, "merge-base", "--is-ancestor", ws_main, bare_main]) != 0:
-                        raise SchemaError(
-                            "TRUNK_DIVERGED",
-                            f"Cannot switch strict->agile: bare main ({bare_main}) is not a fast-forward of workspace main ({ws_main})",
-                            70,
-                        )
-                    sym_head = ""
-                    try:
-                        sym_head = subprocess.check_output(
-                            ["git", "-C", ws_real, "symbolic-ref", "-q", "HEAD"], text=True
-                        ).strip()
-                    except subprocess.CalledProcessError:
-                        sym_head = ""
-                    if sym_head == "refs/heads/main":
-                        dirty = subprocess.check_output(
-                            ["git", "-C", ws_real, "status", "--porcelain", "--untracked-files=no"], text=True
-                        ).strip()
-                        if dirty:
-                            raise SchemaError(
-                                "DIRTY_WORKTREE",
-                                "Cannot fast-forward checked-out workspace main during strict->agile switch: dirty worktree",
-                                71,
-                            )
-                        subprocess.check_call(["git", "-C", ws_real, "merge", "--ff-only", "--quiet", bare_main])
-                    else:
-                        subprocess.check_call(
-                            ["git", "-C", ws_real, "update-ref", "refs/heads/main", bare_main, ws_main]
-                        )
-
-        next_epoch = int(cur["mode_epoch"]) + 1
-        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
-        rec = {
-            "schema_version": 2,
-            "governance_mode": target_mode,
-            "paused": False,
-            "mode_epoch": next_epoch,
-            "bare_repo": eff_bare,
-            "updated_at": now_iso,
-        }
-        data["workspaces"][ws_real] = rec
-        _save_state_unlocked(data)
-        out = dict(rec)
-        out["effective_mode"] = effective_mode_label(out)
-        out["workspace_mode"] = legacy_compat_mode_label(out)
-        return out
+        return _workspace_state_unlocked(ws_real, persist_migration=True, bare_repo=bare_repo)
 
 
 # ---------------------------------------------------------------------------
@@ -575,6 +482,8 @@ def check_path_scope(
     rel_path: str,
     allowed_patterns: Sequence[str],
     protected_patterns: Sequence[str],
+    *,
+    allow_root_files: bool = False,
 ) -> Tuple[bool, str]:
     """Deny-Overrides scope evaluator: Protected ALWAYS wins over Allowed globs (Astra P0-5)."""
     try:
@@ -589,13 +498,11 @@ def check_path_scope(
         if match_scope_pattern(norm, prot):
             return False, f"PROTECTED_OVERRIDE: '{norm}' matched Protected Contract rule '{prot}'"
 
-    # Implicitly protect openspec/** unless explicitly listed in allowed_patterns (and not in protected_patterns)
-    if norm == "openspec" or norm.startswith("openspec/"):
-        explicitly_allowed_openspec = any(
-            p.strip().startswith("openspec") and match_scope_pattern(norm, p) for p in allowed_patterns
-        )
-        if not explicitly_allowed_openspec:
-            return False, f"PROTECTED_OPENSPEC: '{norm}' is protected by default"
+    if "/" not in norm:
+        if any(pattern.strip().strip("`").strip() == norm for pattern in allowed_patterns):
+            return True, "ALLOWED"
+        if not allow_root_files:
+            return False, f"ROOT_FILE_FENCE: '{norm}' requires an exact Allowed Scope entry or allow_root_files"
 
     for allow in allowed_patterns:
         if match_scope_pattern(norm, allow):
@@ -711,6 +618,7 @@ def audit_commit_chain(
     protected_patterns: Sequence[str],
     *,
     fail_on_smells: bool = False,
+    allow_root_files: bool = False,
 ) -> Dict[str, Any]:
     if not allowed_patterns:
         raise SchemaError("EMPTY_ALLOWED_SCOPE", "Allowed Scope list cannot be empty", 65)
@@ -726,7 +634,7 @@ def audit_commit_chain(
             violations.append(f"EMPTY_COMMIT_DIFF: commit {csha[:10]} has zero tree changes relative to parent")
         for st_code, new_mode, rel_p in entries:
             touched_paths.add(rel_p)
-            ok, reason = check_path_scope(rel_p, allowed_patterns, protected_patterns)
+            ok, reason = check_path_scope(rel_p, allowed_patterns, protected_patterns, allow_root_files=allow_root_files)
             if not ok:
                 violations.append(f"[{csha[:10]}:{st_code}] {reason}")
                 continue
@@ -744,7 +652,7 @@ def audit_commit_chain(
         text=True,
     ).splitlines()
     for rel_p in tip_files:
-        ok, _ = check_path_scope(rel_p, allowed_patterns, protected_patterns)
+        ok, _ = check_path_scope(rel_p, allowed_patterns, protected_patterns, allow_root_files=allow_root_files)
         if not ok and rel_p not in touched_paths:
             continue
         if rel_p.startswith("openspec/"):
@@ -855,7 +763,7 @@ def validate_commit_message(
                 69,
             )
 
-    if kv["BBX-Mode"] not in ("agile", "strict"):
+    if kv["BBX-Mode"] != "agile":
         raise SchemaError("BAD_BBX_MODE", f"Invalid BBX-Mode: {kv['BBX-Mode']!r}", 69)
     if expected_mode and kv["BBX-Mode"] != expected_mode:
         raise SchemaError("MODE_MISMATCH", f"BBX-Mode '{kv['BBX-Mode']}' != expected '{expected_mode}'", 69)
@@ -931,6 +839,21 @@ def validate_and_resolve_context_refs(repo_dir: str, base_sha: str, context_refs
     return resolved
 
 
+def validate_scope(scope: Any) -> None:
+    required = {"allowed", "protected"}
+    optional = {"allow_root_files", "allow_large_assets"}
+    if not isinstance(scope, dict) or required - scope.keys() or scope.keys() - required - optional:
+        raise SchemaError("BAD_DISPATCH_SCOPE", "scope requires allowed and protected with optional file exceptions", 64)
+    for key in ("allowed", "protected", "allow_large_assets"):
+        patterns = scope.get(key, [])
+        if not isinstance(patterns, list) or not all(isinstance(p, str) and p.strip() for p in patterns):
+            raise SchemaError("BAD_DISPATCH_SCOPE", f"scope.{key} must be a string array", 64)
+    if not scope["allowed"]:
+        raise SchemaError("BAD_DISPATCH_SCOPE", "scope.allowed must be non-empty", 64)
+    if not isinstance(scope.get("allow_root_files", False), bool):
+        raise SchemaError("BAD_DISPATCH_SCOPE", "scope.allow_root_files must be a boolean", 64)
+
+
 def validate_dispatch_envelope(
     payload: Any,
     *,
@@ -944,7 +867,6 @@ def validate_dispatch_envelope(
         "dispatch_id",
         "task_id",
         "codex_session_id",
-        "mode",
         "kind",
         "module_id",
         "base_sha",
@@ -954,7 +876,7 @@ def validate_dispatch_envelope(
         "acceptance_checks",
         "findings",
     }
-    optional_keys = {"objective", "intent", "verify_cmd", "disambiguation", "tradeoff_bias"}
+    optional_keys = {"mode", "objective", "intent", "verify_cmd", "disambiguation", "tradeoff_bias"}
     extra = payload.keys() - req_keys - optional_keys
     missing = req_keys - payload.keys()
     if missing or extra:
@@ -965,7 +887,7 @@ def validate_dispatch_envelope(
         raise SchemaError("BAD_DISPATCH_ID", "dispatch_id must be a canonical UUID", 64)
     if not isinstance(payload["task_id"], str) or not payload["task_id"].strip():
         raise SchemaError("BAD_TASK_ID", "task_id must be a non-empty string", 64)
-    if payload["mode"] not in ("agile", "strict"):
+    if payload.get("mode", "agile") != "agile":
         raise SchemaError("BAD_DISPATCH_MODE", f"Invalid mode: {payload['mode']!r}", 64)
     kind = payload["kind"]
     if kind not in ("initial", "continuation", "review_delta"):
@@ -990,12 +912,7 @@ def validate_dispatch_envelope(
             )
 
     scope = payload["scope"]
-    if not isinstance(scope, dict) or set(scope.keys()) != {"allowed", "protected"}:
-        raise SchemaError("BAD_DISPATCH_SCOPE", "scope must contain exact keys {'allowed', 'protected'}", 64)
-    if not isinstance(scope["allowed"], list) or not scope["allowed"] or not all(isinstance(x, str) and x.strip() for x in scope["allowed"]):
-        raise SchemaError("BAD_DISPATCH_SCOPE", "scope.allowed must be a non-empty string array", 64)
-    if not isinstance(scope["protected"], list) or not all(isinstance(x, str) and x.strip() for x in scope["protected"]):
-        raise SchemaError("BAD_DISPATCH_SCOPE", "scope.protected must be a string array", 64)
+    validate_scope(scope)
 
     if "objective" in payload:
         objective = payload["objective"]
@@ -1047,7 +964,7 @@ def validate_dispatch_envelope(
     if repo_dir:
         validate_and_resolve_context_refs(repo_dir, payload["base_sha"], payload["context_refs"])
 
-    return {**payload, "intent": intent, "objective": objective}
+    return {**payload, "mode": "agile", "intent": intent, "objective": objective}
 
 
 def _validate_receipt_checks(checks: list, acceptance_checks: list) -> None:
@@ -1195,47 +1112,37 @@ def validate_receipt_envelope(
 # ---------------------------------------------------------------------------
 
 def _cmd_check_staged(args: argparse.Namespace) -> int:
-    git_dir = args.git_dir
-    work_tree = args.work_tree
-    spec = json.load(open(args.scope_json, encoding="utf-8"))
-    allowed = spec.get("allowed") or []
-    protected = spec.get("protected") or []
-
-    raw = subprocess.check_output(
-        [
-            "git",
-            f"--git-dir={git_dir}",
-            f"--work-tree={work_tree}",
-            "-c",
-            "core.quotepath=false",
-            "diff",
-            "--cached",
-            "--name-status",
-            "-M",
-            "-z",
-        ]
-    )
+    git = ["git", f"--git-dir={args.git_dir}", f"--work-tree={args.work_tree}"]
+    with open(args.scope_json, encoding="utf-8") as scope_file:
+        scope = json.load(scope_file)
+    scope.setdefault("protected", [])
+    validate_scope(scope)
+    raw = subprocess.check_output([*git, "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z"])
     if not raw:
         sys.stderr.write("BBX_PRECOMMIT_REJECT: No staged changes to commit.\n")
         return 1
-    toks = raw.split(b"\x00")
-    i = 0
-    paths: List[str] = []
-    while i < len(toks) and toks[i]:
-        st = toks[i].decode("utf-8", errors="replace")
-        i += 1
-        if st.startswith(("R", "C")):
-            paths.append(toks[i].decode("utf-8", errors="replace"))
-            paths.append(toks[i + 1].decode("utf-8", errors="replace"))
-            i += 2
-        else:
-            paths.append(toks[i].decode("utf-8", errors="replace"))
-            i += 1
-
-    for p in paths:
-        ok, reason = check_path_scope(p, allowed, protected)
+    fields = iter(raw[:-1].split(b"\x00"))
+    for meta, path in zip(fields, fields):
+        _, mode, _, oid, status = meta.decode("ascii").split()
+        rel_path = os.fsdecode(path)
+        ok, reason = check_path_scope(
+            rel_path, scope["allowed"], scope["protected"],
+            allow_root_files=scope.get("allow_root_files", False),
+        )
         if not ok:
             sys.stderr.write(f"BBX_PRECOMMIT_REJECT: {reason}\n")
+            return 1
+        if status == "D" or any(
+            match_scope_pattern(rel_path, pattern) for pattern in scope.get("allow_large_assets", [])
+        ):
+            continue
+        if posixpath.splitext(rel_path)[1].lower() in LARGE_ASSET_SUFFIXES:
+            sys.stderr.write(f"BBX_PRECOMMIT_REJECT: LARGE_ASSET: '{rel_path}' has a restricted suffix\n")
+            return 1
+        if mode != "160000" and int(subprocess.check_output([*git, "cat-file", "-s", oid])) > MAX_STAGED_BLOB_BYTES:
+            sys.stderr.write(
+                f"BBX_PRECOMMIT_REJECT: LARGE_ASSET: staged '{rel_path}' exceeds {MAX_STAGED_BLOB_BYTES} bytes\n"
+            )
             return 1
     return 0
 
@@ -1247,6 +1154,7 @@ def _cmd_check_commit_msg(args: argparse.Namespace) -> int:
 
 
 def _cmd_audit_chain(args: argparse.Namespace) -> int:
+    allow_root_files = False
     if args.tasks_file_in_base:
         raw_tasks = subprocess.check_output(
             ["git", "-C", args.repo, "show", f"{args.tasks_ref}:{args.tasks_file_in_base}"],
@@ -1259,6 +1167,7 @@ def _cmd_audit_chain(args: argparse.Namespace) -> int:
         spec = json.load(open(args.scope_json, encoding="utf-8"))
         allowed = spec["allowed"]
         protected = spec["protected"]
+        allow_root_files = spec.get("allow_root_files") is True
 
     res = audit_commit_chain(
         args.repo,
@@ -1267,6 +1176,7 @@ def _cmd_audit_chain(args: argparse.Namespace) -> int:
         allowed,
         protected,
         fail_on_smells=args.fail_on_smells,
+        allow_root_files=allow_root_files,
     )
     if not res["ok"]:
         for v in res["violations"]:

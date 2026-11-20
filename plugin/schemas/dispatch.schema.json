@@ -8,7 +8,6 @@
     "dispatch_id",
     "task_id",
     "codex_session_id",
-    "mode",
     "kind",
     "module_id",
     "base_sha",
@@ -59,7 +58,8 @@
     },
     "mode": {
       "type": "string",
-      "enum": ["agile", "strict"]
+      "const": "agile",
+      "default": "agile"
     },
     "kind": {
       "type": "string",
@@ -88,6 +88,13 @@
           "items": { "type": "string", "minLength": 1 }
         },
         "protected": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "allow_root_files": {
+          "type": "boolean"
+        },
+        "allow_large_assets": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
         }
