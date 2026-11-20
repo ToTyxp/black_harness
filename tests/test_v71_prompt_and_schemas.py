@@ -122,7 +122,11 @@ class TestV8Rules(unittest.TestCase):
                     "git diff --name-status <base>..HEAD", "公开入口",
                 ):
                     self.assertIn(term, text)
+                self.assertNotIn("ask_question", text)
                 self.assertNotRegex(text, r"strict|K_SHA|tasks\.md|C_SHA|runtime/gate|CAS")
+        skill_text = (PLUGIN_ROOT / "skills" / "bbx-plan-max" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("本轮干了什么事", skill_text)
+        self.assertNotIn("ask_question", skill_text)
 
     def test_workflow_requires_confirmation_for_both_review_seats(self):
         text = (PLUGIN_ROOT / "rules" / "WORKFLOWS.md").read_text(encoding="utf-8")

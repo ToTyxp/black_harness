@@ -22,7 +22,7 @@ description: BBX V8.0 runbook for the Chief Architect to dispatch isolated squad
    - 队长派工首行使用 `[SUBAGENT_LOCK role=squad_lead task=<mod> wt=<wt_real> repo=<repo_real>]`，传入目标、`Allowed Scope`、`Protected Contracts`、指向可复用接口与测试的 `context_refs` 和定量验收不变量。
 3. **孙合入子**。由队长调用 `land-agile` 自动线性重放无重叠提交到 `--target-branch` 指定的子分支并同步子工作区文件。禁推 `main`，孙合入子全程零弹窗。
 4. **子验收后快进合入主干**。汇总各队 `assumptions`，消化跨模块偏差并消减重复架构。合流后用 `git diff --name-status <base>..HEAD` 检查顶层模块增删和公开入口变化。触发时只更新 `README.md`、`ARCHITECTURE.md` 相关 1~2 行，物理删除或归档本轮替代的旧规则和脚本。交付前清扫 `git status`，拦住临时文件、大资产与密钥。
-   - 在子工作区跑 1 次全仓单测/E2E 真机验收，对账实际子分支 HEAD、验收基准及主干漂移。呈请用户确认 `verified_sha` 后执行 `worktree.sh child-merge <repo> feat/<slug> <verified_sha> --cleanup`，乐观纯快进到 `main`。
+   - 在子工作区跑 1 次全仓单测/E2E 真机验收，对账实际子分支 HEAD、验收基准及主干漂移。请求用户确认合并前，**先在聊天正文用直白短条目总结本轮实际干了什么事与验证结果**（不硬打花哨表格、不只甩文档链接），呈请用户确认 `verified_sha` 后执行 `worktree.sh child-merge <repo> feat/<slug> <verified_sha> --cleanup`，乐观纯快进到 `main`。
    - 另一窗口抢先推进 `main` 导致非祖先拒合时，在子分支 `git rebase main`，处理冲突、重跑全测与漂移对账，再请求确认新的验证 SHA 后合入。
 
 ## 3. 队长回报与重铸
