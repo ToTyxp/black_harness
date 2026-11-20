@@ -174,10 +174,11 @@ class PanelTests(unittest.TestCase):
 
     def test_status_reads_reduced_state_and_legacy_warning(self):
         cases = (
-            ({"paused": True}, True, False),
-            ({"workspace_mode": "paused"}, True, False),
-            ({"effective_mode": "paused"}, True, False),
-            ({"effective_mode": "strict", "legacy_bare_warning": str(self.root)}, False, True),
+            ({"paused": True}, True, ""),
+            ({"workspace_mode": "paused"}, True, ""),
+            ({"effective_mode": "paused", "legacy_bare_warning": "  "}, True, ""),
+            ({"effective_mode": "strict", "legacy_bare_warning": "旧裸库仍有待迁移配置。"}, False, "旧裸库仍有待迁移配置。"),
+            ({"legacy_bare_warning": f"旧裸库位于 {self.workspace / 'legacy.git'}"}, False, "检测到旧版裸库配置。"),
         )
         with patch.dict(os.environ, self.env):
             for stored, paused, warning in cases:
@@ -185,22 +186,24 @@ class PanelTests(unittest.TestCase):
                     self.assertIs(bbx_ctl.is_workspace_paused(str(self.workspace)), paused)
                     status = bbx_ctl.collect_status(str(self.workspace))
                     self.assertIs(status["paused"], paused)
-                    self.assertIs(status["legacy_bare_warning"], warning)
+                    self.assertEqual(status["legacy_bare_warning"], warning)
                     self.assertNotIn(str(self.root), json.dumps(status))
 
     def test_atlas_prefers_root_and_accepts_both_table_shapes(self):
         legacy = self.workspace / "openspec" / "atlas.md"
         legacy.parent.mkdir()
         legacy.write_text(
-            "| Module ID | Status | Scope | Exclusions | Flow |\n"
+            "| 模块 ID (`Module ID`) | Status | Scope | Exclusions | Flow |\n"
             "| --- | :--- | ---: | --- | --- |\n"
             "| legacy | active | stored | gateway | X -> Y |\n",
             encoding="utf-8",
         )
         atlas = self.workspace / "ARCHITECTURE.md"
         atlas.write_text(
-            "| 模块 | 只管 | 不管 | 上游 -> 下游 |\n"
+            "| 职责登记 | 只管 | 不管 | 上游 -> 下游 |\n"
             "| --- | :--- | ---: | :---: |\n"
+            "| **黑盒模块** | 只管 | 不管 | 上游 -> 下游 |\n"
+            "| 模块 ID (`Module ID`) | 只管 | 不管 | 上游 -> 下游 |\n"
             "| _示例模块_ | 示例 | 示例 | 示例 |\n"
             "```markdown\n| fenced | A | B | C |\n```\n"
             "~~~\n| tilde | A | B | C |\n~~~\n"
@@ -228,11 +231,14 @@ class PanelTests(unittest.TestCase):
         raw = self.ctl("render-ui", "--workspace", str(self.workspace), "--inline-out", str(inline), "--pane-out", str(pane))
         self.assertNotIn(str(self.root), raw)
         self.assertNotIn(payload, raw)
+        self.assertNotRegex(raw, r"P0/P1|2\s*轮收敛")
+        self.assertNotRegex((PANEL / "index.html").read_text(encoding="utf-8"), r"\bV7\b")
         for path in (inline, pane):
             with self.subTest(path=path.name):
                 html = path.read_text(encoding="utf-8")
                 self.assertNotIn(payload, html)
                 self.assertNotIn(str(self.root), html)
+                self.assertNotRegex(html, r"\bV7\b")
                 data = json.loads(re.search(r"const S = (.+);", html)[1])
                 self.assertEqual(data["atlas_modules"][0]["only_does"], payload)
                 self.assertIn("ARCHITECTURE.md", html)
@@ -285,6 +291,10 @@ for (const mode of ['paused', 'active']) {
 
 
 class HookTests(unittest.TestCase):
+    def test_host_removal_is_available_on_hook_module(self):
+        self.assertTrue(plugin_hook.host_removal(os.path.sep, str(ROOT)))
+        self.assertFalse(plugin_hook.host_removal("scratch", str(ROOT)))
+
     def test_non_root_denials_and_coordinator_confirmation(self):
         payload = {
             "hookEventName": "PreToolUse",
@@ -343,6 +353,9 @@ class HookTests(unittest.TestCase):
 
 
 class ScopeTests(unittest.TestCase):
+    def test_sidecar_contains_no_python_modules(self):
+        self.assertEqual(list(PANEL.rglob("*.py")), [])
+
     def test_allowed_scope_has_no_schema_smells(self):
         files = (
             SCRIPTS / "bbx_ctl.py", SCRIPTS / "plugin_hook.py", ROOT / "plugin/skills/bbx-panel/SKILL.md",

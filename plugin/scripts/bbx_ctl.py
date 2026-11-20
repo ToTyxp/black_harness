@@ -28,8 +28,8 @@ SLASH_COMMANDS = [
     },
     {
         "cmd": "/bbx-plan-max",
-        "label": "Astra 重装审计划",
-        "desc": "仅在显式需要时唤醒只读 GPT-6.2 Astra Max 审查实施计划 P0/P1 阻断项（最多 2 轮收敛）",
+        "label": "Astra 计划审查",
+        "desc": "按需调用只读 Astra Max 审查实施计划",
     },
 ]
 
@@ -74,7 +74,8 @@ def set_workspace_mode(workspace: str, mode: str) -> Dict[str, Any]:
 
 
 ATLAS_FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
-ATLAS_HEADERS = {"module id", "module", "模块", "模块 id"}
+ATLAS_SEPARATOR = re.compile(r":?-+:?")
+ATLAS_HEADERS = {"module", "模块", "模块 id"}
 
 
 def parse_workspace_atlas(workspace: str) -> List[Dict[str, str]]:
@@ -87,9 +88,10 @@ def parse_workspace_atlas(workspace: str) -> List[Dict[str, str]]:
 
     modules: List[Dict[str, str]] = []
     fence = ""
+    last_module_line = None
     try:
         with atlas_path.open(encoding="utf-8", errors="replace") as atlas:
-            for raw_line in atlas:
+            for line_number, raw_line in enumerate(atlas, start=1):
                 line = raw_line.strip()
                 marker = ATLAS_FENCE.fullmatch(line)
                 if fence:
@@ -104,13 +106,20 @@ def parse_workspace_atlas(workspace: str) -> List[Dict[str, str]]:
                 if not line.startswith("|"):
                     continue
 
-                columns = [cell.strip().strip("`_*").strip() for cell in line[1:].removesuffix("|").split("|")]
-                if len(columns) not in (4, 5):
+                cells = [cell.strip() for cell in line[1:].removesuffix("|").split("|")]
+                if len(cells) not in (4, 5):
                     continue
+                if all(ATLAS_SEPARATOR.fullmatch(cell) for cell in cells):
+                    # A Markdown separator identifies the immediately preceding row as a header.
+                    if last_module_line == line_number - 1:
+                        modules.pop()
+                    continue
+                columns = [cell.strip("`_*").strip() for cell in cells]
                 module_id = columns[0]
-                if not module_id or module_id.casefold() in ATLAS_HEADERS or module_id.startswith("示例"):
+                label = module_id.casefold()
+                if not module_id or label in ATLAS_HEADERS or module_id.startswith("示例"):
                     continue
-                if all(re.fullmatch(r":?-+:?", cell) for cell in columns):
+                if "module id" in label or "黑盒模块" in label:
                     continue
                 status = columns[1] if len(columns) == 5 else ""
                 only_does, never_does, flow = columns[-3:]
@@ -121,6 +130,7 @@ def parse_workspace_atlas(workspace: str) -> List[Dict[str, str]]:
                     "never_does": never_does[:160],
                     "flow": flow[:160],
                 })
+                last_module_line = line_number
     except OSError:
         return []
     return modules
@@ -140,6 +150,14 @@ def check_timer_installed(label: str = "com.gemini-codex.triage-mailer") -> bool
     uid = os.getuid()
     res = subprocess.run(["launchctl", "print", f"gui/{uid}/{label}"], capture_output=True)
     return res.returncode == 0
+
+
+def _safe_legacy_bare_warning(value: object) -> str:
+    if isinstance(value, str):
+        value = value.strip()
+        if "/" not in value and "\\" not in value:
+            return value
+    return "检测到旧版裸库配置。" if value else ""
 
 
 def collect_status(workspace: str) -> Dict[str, Any]:
@@ -163,7 +181,7 @@ def collect_status(workspace: str) -> Dict[str, Any]:
         "workspace_mode": mode,
         "paused": paused,
         "effective_mode": mode,
-        "legacy_bare_warning": bool(ws_state.get("legacy_bare_warning")),
+        "legacy_bare_warning": _safe_legacy_bare_warning(ws_state.get("legacy_bare_warning")),
         "paused_workspaces_count": _count_paused_workspaces(),
         "release_sha": detect_release_sha(),
         "timer_installed": check_timer_installed(),

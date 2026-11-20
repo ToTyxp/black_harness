@@ -1,5 +1,5 @@
 /**
- * Core backend logic for Codex-Blackbox V7.0 UI Extension (bbx_panel).
+ * Backend for the BBX Control side pane.
  *
  * Security invariants:
  * 1. Never modifies ~/.gemini/config/config.json or calls restricted host RPCs.

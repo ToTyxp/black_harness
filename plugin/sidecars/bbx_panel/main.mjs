@@ -1,5 +1,5 @@
 /**
- * Codex-Blackbox V7.0 Auxiliary Side Pane UI Extension entrypoint.
+ * Codex-Blackbox side pane entry point.
  *
  * Uses Antigravity's built-in sidecar_sdk (no npm dependencies).
  * All state-reading and state-mutating routes (/api/status, /api/toggle, /api/scan)
