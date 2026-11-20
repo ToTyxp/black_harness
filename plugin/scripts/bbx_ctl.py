@@ -459,7 +459,7 @@ def build_side_pane_html(status: Dict[str, Any]) -> str:
 """
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -491,8 +491,11 @@ def main() -> None:
     p_ui.add_argument("--workspace", default=os.getcwd())
     p_ui.add_argument("--inline-out", required=True)
     p_ui.add_argument("--pane-out", required=True)
+    return ap
 
-    args = ap.parse_args()
+
+def main() -> None:
+    args = build_parser().parse_args()
     no_ws = bool(getattr(args, "no_workspace", False))
     ws = "" if no_ws else os.path.realpath(os.path.expanduser(args.workspace))
 

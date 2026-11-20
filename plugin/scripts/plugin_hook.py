@@ -376,6 +376,10 @@ def handle_pre_tool_use(payload: dict) -> None:
             f"is prohibited from invoking '{tool_name}'."
         )
 
+    authorize_locked_command(payload, args, role, expected_wt, expected_repo, deny_locked)
+
+
+def authorize_locked_command(payload, args, role, expected_wt, expected_repo, deny_locked) -> None:
     cwd_override = args.get("Cwd")
     if cwd_override is not None:
         cwd_str = str(cwd_override).strip()
