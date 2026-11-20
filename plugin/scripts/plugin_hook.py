@@ -79,11 +79,13 @@ def is_workspace_paused_fast(workspace: str) -> bool:
     try:
         workspaces = _read_workspace_entries()
         ws_real = os.path.realpath(os.path.expanduser(workspace))
-        if not isinstance(workspaces, dict) or not workspaces:
+        if not isinstance(workspaces, dict):
             return False
-        return _entry_is_paused(workspaces.get(ws_real)) or _entry_is_paused(
-            workspaces.get(_common_workspace(ws_real))
-        )
+        if _entry_is_paused(workspaces.get(ws_real)):
+            return True
+        if not any(_entry_is_paused(entry) for entry in workspaces.values()):
+            return False
+        return _entry_is_paused(workspaces.get(_common_workspace(ws_real)))
     except Exception:
         return False
 

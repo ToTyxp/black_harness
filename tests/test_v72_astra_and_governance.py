@@ -193,6 +193,21 @@ class PanelTests(unittest.TestCase):
                     self.assertEqual(status["legacy_bare_warning"], warning)
                     self.assertNotIn(str(self.root), json.dumps(status))
 
+    def test_pause_and_resume_reuse_updated_workspace_state(self):
+        workspace = str(self.workspace)
+        with patch.dict(os.environ, self.env), patch.object(bbx_schema, "get_workspace_state") as read_state:
+            for command, paused in (("pause", True), ("resume", False)):
+                with self.subTest(command=command), redirect_stdout(StringIO()) as out, \
+                        patch.object(sys, "argv", ["bbx_ctl", command, "--workspace", workspace]), \
+                        patch.object(bbx_ctl, "set_workspace_mode", wraps=bbx_ctl.set_workspace_mode) as update:
+                    bbx_ctl.main()
+                    update.assert_called_once_with(workspace, "paused" if paused else "active")
+                    status = json.loads(out.getvalue())
+                    self.assertIs(status["paused"], paused)
+                    self.assertEqual(status["paused_workspaces_count"], int(paused))
+            self.assertFalse(bbx_ctl.collect_status(workspace, ws_state={})["paused"])
+            read_state.assert_not_called()
+
     def test_atlas_prefers_root_and_accepts_both_table_shapes(self):
         legacy = self.workspace / "openspec" / "atlas.md"
         legacy.parent.mkdir()
@@ -354,6 +369,25 @@ class HookTests(unittest.TestCase):
                     "workspaces": {str(standalone): {"mode": "paused"}},
                 }), encoding="utf-8")
                 self.assertTrue(plugin_hook.is_workspace_paused_fast(str(standalone)))
+
+    def test_pause_lookup_uses_no_git_for_active_entries_and_direct_legacy_pause(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            workspace, other = str(root / "workspace"), str(root / "other")
+            state = root / "workspace_state.json"
+            cases = (
+                ({}, False),
+                ({workspace: {"mode": "active"}, other: {"paused": False, "mode": "paused"}}, False),
+                ({workspace: {"mode": "paused"}}, True),
+            )
+            with patch.dict(os.environ, {"CODEX_BLACKBOX_CONFIG_DIR": str(root)}), \
+                    patch.object(plugin_hook.subprocess, "run") as run:
+                self.assertFalse(plugin_hook.is_workspace_paused_fast(workspace))
+                for entries, paused in cases:
+                    with self.subTest(entries=entries):
+                        state.write_text(json.dumps({"workspaces": entries}), encoding="utf-8")
+                        self.assertIs(plugin_hook.is_workspace_paused_fast(workspace), paused)
+                run.assert_not_called()
 
 
 def commit_card(summary):

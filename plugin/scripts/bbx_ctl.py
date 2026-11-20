@@ -160,10 +160,13 @@ def _safe_legacy_bare_warning(value: object) -> str:
     return "检测到旧版裸库配置。" if value else ""
 
 
-def collect_status(workspace: str) -> Dict[str, Any]:
+def collect_status(workspace: str, ws_state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     has_ws = bool((workspace or "").strip())
     ws_real = os.path.realpath(os.path.expanduser(workspace)) if has_ws else ""
-    ws_state = bbx_schema.get_workspace_state(ws_real, persist_migration=True) if has_ws else {}
+    if not has_ws:
+        ws_state = {}
+    elif ws_state is None:
+        ws_state = bbx_schema.get_workspace_state(ws_real, persist_migration=True)
     paused = _state_is_paused(ws_state)
     mode = ("paused" if paused else "active") if has_ws else "unscoped"
 
@@ -244,8 +247,8 @@ def main() -> None:
         if args.cmd == "status":
             result = collect_status(ws)
         elif args.cmd in ("pause", "resume"):
-            set_workspace_mode(ws, "paused" if args.cmd == "pause" else "active")
-            result = collect_status(ws)
+            state = set_workspace_mode(ws, "paused" if args.cmd == "pause" else "active")
+            result = collect_status(ws, ws_state=state)
         elif args.cmd == "scan":
             scan_res = triage_mailer.run_once()
             result = {"scan_result": scan_res, "status": collect_status(ws)}
