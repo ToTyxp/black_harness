@@ -25,6 +25,7 @@ import posixpath
 import re
 import subprocess
 import sys
+import tempfile
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -90,16 +91,17 @@ def get_config_dir() -> str:
 def _atomic_write_json(path: str, payload: Any) -> None:
     parent = os.path.dirname(path)
     os.makedirs(parent, mode=0o700, exist_ok=True)
-    tmp_p = f"{path}.tmp.{os.getpid()}"
     data = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    fd = os.open(tmp_p, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    fd, tmp_p = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", dir=parent)
     try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, data)
-        os.fsync(fd)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_p, path)
     finally:
-        os.close(fd)
-    os.replace(tmp_p, path)
+        if os.path.exists(tmp_p):
+            os.unlink(tmp_p)
 
 
 def _repo_common_git(repo_real: str) -> Optional[str]:
@@ -137,19 +139,35 @@ def workspace_root(workspace: str) -> str:
     return ws_real
 
 
+def require_direct_branch(repo_dir: str, ref: str) -> None:
+    result = subprocess.run(
+        ["git", "-C", repo_dir, "symbolic-ref", "--no-recurse", "-q", ref],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    if result.returncode == 0:
+        raise SchemaError("SYMBOLIC_BRANCH_DENY", f"{ref} must directly name a commit", 64)
+
+
 def advance_branch(repo_dir: str, ref: str, current: str, tip: str) -> None:
     """Fast-forward a branch and its checkout, or compare-and-swap an unchecked ref."""
     checkouts = [path for path, branch in _worktree_records(repo_dir) if branch == ref]
     if not checkouts:
-        subprocess.run(["git", "-C", repo_dir, "update-ref", ref, tip, current], check=True, capture_output=True)
+        require_direct_branch(repo_dir, ref)
+        subprocess.run(
+            ["git", "-C", repo_dir, "update-ref", "--no-deref", ref, tip, current],
+            check=True, capture_output=True,
+        )
         return
     if len(checkouts) != 1:
         raise SchemaError("MULTIPLE_CHECKOUTS", f"{ref} has multiple worktree checkouts", 78)
     git = ["git", "-C", checkouts[0]]
-    head = subprocess.run([*git, "symbolic-ref", "-q", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
     status = subprocess.check_output(
         [*git, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no"]
     )
+    require_direct_branch(repo_dir, ref)
+    head = subprocess.run(
+        [*git, "symbolic-ref", "--no-recurse", "-q", "HEAD"], check=True, capture_output=True, text=True,
+    ).stdout.strip()
     if head != ref or _git_ref_oid(checkouts[0], "HEAD") != current or status:
         raise SchemaError("DIRTY_OR_MOVED_WORKTREE", f"Checkout of {ref} has tracked edits or changed HEAD", 78)
     subprocess.run(
@@ -248,8 +266,12 @@ def _is_ancestor(repo: str, ancestor: str, tip: str) -> bool:
 
 def _handoff_legacy_bare(repo: str, bare_repo: str) -> str:
     bare_repo = os.path.realpath(os.path.expanduser(bare_repo))
-    if not os.path.exists(bare_repo):
+    try:
+        os.stat(bare_repo)
+    except (FileNotFoundError, NotADirectoryError):
         return ""
+    except OSError:
+        return "Legacy bare repository could not be inspected safely."
     bare_tip = _git_ref_oid(bare_repo, MAIN_REF, is_bare=True)
     local_tip = _git_ref_oid(repo, MAIN_REF)
     if not bare_tip or not local_tip:

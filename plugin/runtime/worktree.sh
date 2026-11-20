@@ -116,6 +116,7 @@ def init_step_repo(repo, wt, base, module):
     git(step_git, "config", "gc.auto", "0")
 
     (step_git / "hooks").mkdir(exist_ok=True)
+    git(step_git, "config", "core.hooksPath", str(step_git / "hooks"))
     for hook, args in {
         "pre-commit": ["check-staged", "--git-dir", step_git, "--work-tree", wt,
                        "--scope-json", task_tmp / "scope.json"],
@@ -233,6 +234,7 @@ def child_create(repo, args):
     path = child_path(repo, ref)
     short = ref.removeprefix("refs/heads/")
     with schema.acquire_shared_locks(str(repo)):
+        schema.require_direct_branch(str(repo), ref)
         git(repo, "worktree", "prune", "--expire", "now")
         if path.exists():
             if (str(path), ref) not in schema._worktree_records(str(repo)):
@@ -249,6 +251,7 @@ def child_create(repo, args):
 
 
 def remove_child(repo, ref):
+    schema.require_direct_branch(str(repo), ref)
     path = child_path(repo, ref)
     if path.exists():
         if (str(path), ref) not in schema._worktree_records(str(repo)):
@@ -268,6 +271,7 @@ def child_merge(repo, args):
     ref = branch_ref(repo, args.branch)
     verified = require_oid(args.verified_sha)
     with schema.acquire_shared_locks(str(repo)):
+        schema.require_direct_branch(str(repo), ref)
         if schema._git_ref_oid(str(repo), ref) != verified:
             reject("CHILD_SHA_MISMATCH", f"{ref} no longer points to {verified}. Verify the current child tip.", 77)
         current = schema._git_ref_oid(str(repo), MAIN)
@@ -289,12 +293,14 @@ def create(repo, args):
     if subprocess.call(["git", "-C", str(repo), "check-ref-format", f"refs/heads/{branch}"]) != 0:
         reject("BAD_WORK_REF", f"Invalid work branch: {branch}")
     wt = managed_path(repo_runs(repo) / args.run_id / f"wt-{args.module_id}", repo)
-    git(repo, "cat-file", "-e", f"{base}^{{commit}}")
+    if git_text(repo, "cat-file", "-t", base) != "commit":
+        reject("BAD_SHA", f"Worker base does not name a commit: {base}")
     with schema.acquire_shared_locks(str(repo)):
+        schema.require_direct_branch(str(repo), ref)
         if wt.exists():
             reject("WT_ALREADY_EXISTS", f"Worker clone already exists at {wt}", 65)
         if not schema._git_ref_oid(str(repo), ref):
-            git(repo, "update-ref", ref, base, "")
+            git(repo, "update-ref", "--no-deref", ref, base, "")
         wt.parent.mkdir(parents=True, exist_ok=True)
         try:
             git(repo, "clone", "--no-local", "--quiet", str(repo), str(wt))
@@ -486,6 +492,7 @@ def land(repo, args):
     ledger = metadata_path(repo, wt).parent.parent
     marker_path = ledger / "landed" / f"{dispatch_id}.json"
     with schema.acquire_shared_locks(str(repo)):
+        schema.require_direct_branch(str(repo), ref)
         if schema._workspace_state_unlocked(str(repo), persist_migration=False)["paused"]:
             reject("LAND_AGILE_REJECT", "Workspace is paused", 76)
         frozen = ledger / "dispatches" / f"{dispatch_id}.json"
