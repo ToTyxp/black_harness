@@ -860,6 +860,282 @@ class TestParallelLand(ParallelLandTestCase):
         self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.base)
 
 
+class TestBatchLand(ParallelLandTestCase):
+    def make_slice(self, module, *paths):
+        wt = self.create(module)
+        commits = [self.commit_step(wt, module, path, module + "\n") for path in paths]
+        return wt, commits, self.landing_files(module, commits, list(paths))
+
+    def stage(self, wt, files, *options):
+        return self.worktree("stage-agile", wt, *files[:2], *options, repo=self.child)
+
+    def batch(self, *options):
+        return self.worktree("land-batch", "feat/parallel", "--run-id", "parallel", *options, repo=self.child)
+
+    def staged(self, files):
+        return self.ledger / "staged" / files[2].name, f"refs/bbx/staged/{files[2].stem}"
+
+    def target_head(self):
+        return self.git("rev-parse", "HEAD", repo=self.child).strip()
+
+    def test_staged_cleanup_keeps_cohort_and_batch_advances_child_once(self):
+        staged = []
+        for module in ("charlie", "alpha", "bravo"):
+            path = f"src/{module}.py"
+            wt, commits, files = self.make_slice(module, path)
+            staged.append((wt, path, commits[-1], files))
+            self.assert_success(self.worktree("import-steps", wt))
+            stdout = f"STAGED_AGILE={commits[-1]}\n"
+            self.assertEqual(self.assert_success(self.stage(wt, files, "--cleanup")), stdout)
+            self.assertEqual(self.assert_success(self.stage(wt, files, "--cleanup")), stdout)
+            registration, index = self.registrations(wt)
+            ticket, ref = self.staged(files)
+            doc = json.loads(ticket.read_text())
+            self.assertEqual(
+                (doc["run_id"], doc["module_id"], doc["wt_real"], doc["wt_key"], doc["base_sha"],
+                 doc["target_ref"], doc["pinned_oid"], doc["commits"], doc["touched_paths"]),
+                ("parallel", module, str(wt), registration.stem, self.base, TARGET, commits[-1], commits, [path]),
+            )
+            self.assertEqual(self.git("rev-parse", ref).strip(), commits[-1])
+            self.assertTrue((self.ledger / "dispatches" / files[2].name).is_file())
+            self.assertTrue(registration.is_file())
+            self.assertFalse(index.exists())
+            self.assertFalse(wt.exists())
+            self.assertFalse(files[2].exists())
+            self.assertFalse((self.child / path).exists())
+            self.assertEqual(self.target_head(), self.base)
+            self.assertEqual(self.git("for-each-ref", "refs/bbx/imported/"), "")
+        self.assertFalse(staged[0][0].parent.exists())
+
+        result = self.assert_success(self.batch())
+        tip = self.target_head()
+        self.assertEqual(result, f"LANDED_BATCH={tip}\n")
+        self.assertEqual(self.git("reflog", "show", "--format=%H", TARGET).splitlines(), [tip, self.base])
+        self.assertEqual(self.git("rev-parse", "main").strip(), self.base)
+        self.assertEqual(self.git("for-each-ref", "refs/bbx/staged/"), "")
+        for wt, path, pinned, files in staged:
+            self.assertEqual((self.child / path).read_text(), Path(path).stem + "\n")
+            self.assertFalse(self.registrations(wt)[0].exists())
+            self.assertFalse(self.staged(files)[0].exists())
+            self.assertEqual(self.assert_success(self.stage(wt, files)), f"STAGED_AGILE={pinned}\n")
+
+    def test_batch_waits_for_unstaged_worker_even_after_its_clone_is_removed(self):
+        wt, _, files = self.make_slice("alpha", "src/alpha.py")
+        sibling = self.create("bravo")
+        self.assert_success(self.stage(wt, files, "--cleanup"))
+        self.assert_success(self.worktree("cleanup", sibling))
+        self.assertFalse(sibling.exists())
+        self.assertTrue(self.registrations(sibling)[0].is_file())
+        result = self.batch()
+        self.assertEqual(result.returncode, 76, result.stderr)
+        self.assertTrue(result.stderr.startswith("BATCH_INCOMPLETE:"))
+        self.assertIn("bravo", result.stderr)
+        self.assertEqual(self.target_head(), self.base)
+        self.assertTrue(self.staged(files)[0].is_file())
+        self.assertFalse(files[2].exists())
+
+    def test_batch_rejects_registration_without_a_common_base(self):
+        wt, _, files = self.make_slice("alpha", "src/alpha.py")
+        self.assert_success(self.stage(wt, files))
+        sibling = self.create("bravo")
+        registration, _ = self.registrations(sibling)
+        meta = json.loads(registration.read_text())
+        for bad_base in (None, "1" * 40):
+            with self.subTest(base=bad_base):
+                self.write_json(registration, {**meta, "k_sha": bad_base})
+                result = self.batch()
+                self.assertEqual(result.returncode, 69, result.stderr)
+                self.assertEqual(self.target_head(), self.base)
+
+    def test_batch_requires_the_staged_ref_to_match_the_ticket(self):
+        wt, _, files = self.make_slice("alpha", "src/alpha.py")
+        self.assert_success(self.stage(wt, files))
+        _, ref = self.staged(files)
+        self.git("update-ref", ref, self.base)
+        result = self.batch()
+        self.assertEqual(result.returncode, 76, result.stderr)
+        self.assertIn("alpha", result.stderr)
+        self.assertEqual(self.target_head(), self.base)
+
+    def test_batch_publishes_reviews_for_every_replayed_segment(self):
+        deliveries = {}
+        for module in ("bravo", "charlie", "alpha"):
+            paths = [f"src/{module}.py"]
+            if module == "bravo":
+                paths.append("src/extra.py")
+            wt, commits, files = self.make_slice(module, *paths)
+            self.assert_success(self.stage(wt, files))
+            deliveries[module] = commits, files[2]
+
+        self.assert_success(self.batch())
+        previous = self.base
+        for module in sorted(deliveries):
+            commits, marker_path = deliveries[module]
+            marker = json.loads(marker_path.read_text())
+            landed = marker["landed_oid"]
+            review = json.loads((self.ledger / "reviews" / f"{landed}.json").read_text())
+            replayed = self.git("rev-list", "--reverse", "--first-parent", f"{previous}..{landed}").splitlines()
+            self.assertEqual((marker["source_oid"], marker["base_sha"], marker["target_ref"]),
+                             (commits[-1], self.base, TARGET))
+            if previous == self.base:
+                self.assertEqual(replayed, commits)
+                self.assertNotIn("rebased_onto", marker)
+            else:
+                self.assertEqual(marker["rebased_onto"], previous)
+                self.assertNotEqual(landed, commits[-1])
+            self.assertEqual(len(replayed), len(commits))
+            self.assertEqual((review["dispatch_id"], review["b0_sha"], review["commits"], review["verdict"]),
+                             (marker_path.stem, previous, replayed, "PASS"))
+            self.assertEqual(self.git("rev-parse", f"{replayed[0]}^").strip(), previous)
+            previous = landed
+        self.assertEqual(previous, self.target_head())
+
+    def test_batch_recovers_after_branch_advance_before_first_landed_receipt(self):
+        workers = [self.make_slice(module, f"src/{module}.py") for module in ("alpha", "bravo")]
+        for wt, _, files in workers:
+            self.assert_success(self.stage(wt, files))
+        script = self.worktree_script.read_text(encoding="utf-8")
+        crash = """
+write_ledger = schema._atomic_write_json
+def crash_before_landed(path, payload):
+    if Path(path).parent.name == "landed":
+        os._exit(95)
+    write_ledger(path, payload)
+schema._atomic_write_json = crash_before_landed
+"""
+        fixture = write_worktree_fixture(self.root / "crash", script.replace(
+            "import bbx_schema as schema", "import bbx_schema as schema\n" + crash,
+        ))
+        with patch.object(self, "worktree_script", fixture):
+            result = self.batch("--cleanup")
+        self.assertEqual(result.returncode, 95, result.stderr)
+        tip = self.target_head()
+        self.assertNotEqual(tip, self.base)
+        batch_path, = (self.ledger / "batches").glob("parallel__*.json")
+        doc = json.loads(batch_path.read_text())
+        self.assertEqual((doc["previous_head"], doc["final_tip"]), (self.base, tip))
+        for wt, _, files in workers:
+            self.assertTrue(wt.exists())
+            self.assertTrue(self.staged(files)[0].is_file())
+            self.assertFalse(files[2].exists())
+
+        expected = f"LANDED_BATCH={tip}\n"
+        self.assertEqual(self.assert_success(self.batch("--cleanup")), expected)
+        self.assertEqual(self.assert_success(self.batch("--cleanup")), expected)
+        self.assertEqual(self.git("reflog", "show", "--format=%H", TARGET).splitlines(), [tip, self.base])
+        self.assertEqual(self.git("for-each-ref", "refs/bbx/staged/"), "")
+        for wt, commits, files in workers:
+            self.assertFalse(wt.exists())
+            self.assertFalse(any(path.exists() for path in self.registrations(wt)))
+            self.assertFalse(self.staged(files)[0].exists())
+            self.assertEqual(json.loads(files[2].read_text())["source_oid"], commits[-1])
+
+    def assert_casefold_conflict(self, first, second):
+        self.git("config", "core.ignorecase", "true")
+        for module, path in (("alpha", first), ("bravo", second)):
+            wt, _, files = self.make_slice(module, path)
+            self.assert_success(self.stage(wt, files))
+        result = self.batch()
+        self.assertEqual(result.returncode, 77, result.stderr)
+        self.assertTrue(result.stderr.startswith(CONFLICT))
+        self.assertEqual(self.target_head(), self.base)
+        self.assertEqual(self.git("status", "--porcelain", repo=self.child), "")
+        self.assertFalse((self.ledger / "batches").exists())
+
+    def test_batch_rejects_casefold_path_overlap(self):
+        self.assert_casefold_conflict("src/Item.py", "src/item.py")
+
+    def test_batch_rejects_casefold_directory_collision_in_final_tree(self):
+        self.assert_casefold_conflict("src/Folder/one.py", "src/folder/two.py")
+
+    def test_batch_rejects_casefold_overlap_with_advanced_head(self):
+        self.git("config", "core.ignorecase", "true")
+        wt, _, files = self.make_slice("alpha", "src/Item.py")
+        self.assert_success(self.stage(wt, files))
+        path = self.child / "src/item.py"
+        path.parent.mkdir()
+        path.write_text("Target update\n")
+        self.git("add", "src/item.py", repo=self.child)
+        self.git("commit", "-qm", "Advance the target", repo=self.child)
+        current = self.target_head()
+        result = self.batch()
+        self.assertEqual(result.returncode, 77, result.stderr)
+        self.assertIn(CONFLICT + "src/Item.py", result.stderr)
+        self.assertEqual(self.target_head(), current)
+        self.assertEqual(path.read_text(), "Target update\n")
+
+    def test_batch_keeps_ready_tip_when_child_cannot_advance(self):
+        wt, commits, files = self.make_slice("alpha", "src/alpha.py")
+        self.assert_success(self.stage(wt, files))
+        baseline = self.child / "baseline.txt"
+        baseline.write_text("Keep my edits\n")
+        result = self.batch()
+        self.assertEqual(result.returncode, 78, result.stderr)
+        tip = commits[-1]
+        ready = f"refs/bbx/ready/{tip}"
+        self.assertIn(ready, result.stderr)
+        self.assertEqual(self.git("rev-parse", ready).strip(), tip)
+        self.assertEqual(self.target_head(), self.base)
+        self.assertTrue(self.staged(files)[0].is_file())
+        self.assertFalse(files[2].exists())
+        self.git("restore", "baseline.txt", repo=self.child)
+        self.assertEqual(self.assert_success(self.batch()), f"LANDED_BATCH={tip}\n")
+        self.assertEqual(self.target_head(), tip)
+
+    def test_gc_protects_pending_stage_and_reclaims_unclaimed_live_or_landed_refs(self):
+        alpha = self.make_slice("alpha", "src/alpha.py")
+        bravo = self.make_slice("bravo", "src/bravo.py")
+        for wt, _, files in (alpha, bravo):
+            self.assert_success(self.stage(wt, files))
+        _, ref = self.staged(alpha[2])
+        _, replayed_ref = self.staged(bravo[2])
+        live, source = alpha[1][-1], bravo[1][-1]
+        orphan = f"refs/bbx/staged/{uuid.uuid4()}"
+        self.git("branch", "gc-live", live)
+        self.git("update-ref", orphan, live)
+        inventory = json.loads(self.assert_success(self.worktree("gc", "--apply")))
+        self.assertEqual(inventory["removed_refs"], [orphan])
+        self.assertEqual(self.git("rev-parse", ref).strip(), live)
+        self.assertEqual(self.git("rev-parse", replayed_ref).strip(), source)
+
+        self.assert_success(self.batch())
+        self.git("update-ref", replayed_ref, source)
+        inventory = json.loads(self.assert_success(self.worktree("gc", "--apply")))
+        self.assertEqual(inventory["removed_refs"], [replayed_ref])
+
+    def test_stage_zero_delta_continuation_keeps_pin_and_freezes_dispatch(self):
+        wt, commits, files = self.make_slice("alpha", "src/alpha.py")
+        tip = commits[-1]
+        self.assert_success(self.worktree("import-steps", wt))
+        dispatch = json.loads(files[0].read_text())
+        dispatch.update(kind="continuation", codex_session_id=str(uuid.uuid4()), expected_head_sha=tip)
+        self.write_json(files[0], dispatch)
+        receipt = json.loads(files[1].read_text())
+        self.write_json(files[1], {**receipt, "commits": []})
+        self.assertEqual(self.assert_success(self.stage(wt, files)), f"STAGED_AGILE={tip}\n")
+        ticket, ref = self.staged(files)
+        self.assertEqual(json.loads(ticket.read_text())["commits"], [tip])
+        self.assertEqual(self.git("rev-parse", ref).strip(), tip)
+        frozen = json.loads((self.ledger / "dispatches" / files[2].name).read_text())
+        self.assertEqual(frozen["expected_head_sha"], tip)
+        self.commit_step(wt, "alpha", "src/later.py", "Later\n")
+        self.assertEqual(self.stage(wt, files).returncode, 71)
+        self.assertEqual(self.git("rev-parse", ref).strip(), tip)
+        self.assertEqual(self.target_head(), self.base)
+
+    def test_stage_retry_freezes_dispatch_previously_landed_by_land_agile(self):
+        wt, commits, files = self.make_slice("alpha", "src/alpha.py")
+        self.assert_success(self.worktree("land-agile", wt, *files[:2], "--cleanup"))
+        frozen = self.ledger / "dispatches" / files[2].name
+        self.assertFalse(frozen.exists())
+        self.assertFalse(wt.exists())
+        self.assertEqual(self.assert_success(self.stage(wt, files)), f"STAGED_AGILE={commits[-1]}\n")
+        self.assertTrue(frozen.is_file())
+        self.assertFalse(self.staged(files)[0].exists())
+        self.assertEqual(self.git("for-each-ref", "refs/bbx/staged/"), "")
+        self.assertEqual(self.target_head(), commits[-1])
+
+
 class TestThinBridge(RuntimeTestCase):
     def test_shell_delegates_receipt_and_prepends_neutral_plan_header(self):
         bridge = (RUNTIME / "codex-bridge.sh").read_text(encoding="utf-8")

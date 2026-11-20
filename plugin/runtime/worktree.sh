@@ -679,7 +679,7 @@ def advance_landing(repo, ref, current, tip):
         schema.advance_branch(str(repo), ref, current, tip)
     except (schema.SchemaError, subprocess.CalledProcessError) as exc:
         ready = f"refs/bbx/ready/{tip}"
-        git(repo, "update-ref", ready, tip)
+        git(repo, "update-ref", "--no-deref", ready, tip)
         reject("LAND_AGILE_STAGED", f"Could not fast-forward {ref} ({error_detail(exc)}); staged at {ready}", 78)
 
 
@@ -789,6 +789,7 @@ def stage(repo, args):
 
         lock = nullcontext() if marker is not None and missing_clone else locked_step_repo(wt)
         with lock as step_git:
+            ticket = None
             receipt = read_json(args.receipt_file) if marker is None or missing_clone else None
             if step_git is None:
                 schema.validate_receipt_envelope(receipt, expected_dispatch=dispatch)
@@ -807,21 +808,24 @@ def stage(repo, args):
                 import_landing_head(repo, step_git, dispatch, receipt, pinned, None)
                 commits = check_landing(repo, dispatch, receipt, pinned)
                 touched = review_landing(repo, ledger, dispatch, base, pinned, commits)
-                if not frozen.is_file():
-                    schema._atomic_write_json(str(frozen), dispatch)
-                git(repo, "update-ref", "--no-deref", staged_ref(dispatch_id), pinned)
-                schema._atomic_write_json(str(ticket_path), {
+                ticket = {
                     "dispatch_id": dispatch_id, "run_id": meta["run_id"], "module_id": meta["module_id"],
                     "wt_real": str(wt), "wt_key": registered.stem, "base_sha": base, "target_ref": ref,
                     "pinned_oid": pinned, "commits": commits, "touched_paths": touched,
                     "staged_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-                })
-        obsolete = imported_ref(meta)
-        imported = schema._git_ref_oid(str(repo), obsolete)
-        if imported and schema._is_ancestor(str(repo), imported, pinned):
-            delete_ref_at(repo, obsolete, imported)
-        if args.cleanup:
-            remove_worker(repo, wt, prune=False)
+                }
+            if not frozen.is_file():
+                schema._atomic_write_json(str(frozen), dispatch)
+            if ticket is not None:
+                git(repo, "update-ref", "--no-deref", staged_ref(dispatch_id), pinned)
+                schema._atomic_write_json(str(ticket_path), ticket)
+
+            obsolete = imported_ref(meta)
+            imported = schema._git_ref_oid(str(repo), obsolete)
+            if imported and schema._is_ancestor(str(repo), imported, pinned):
+                delete_ref_at(repo, obsolete, imported)
+            if args.cleanup:
+                remove_worker(repo, wt, prune=False)
     print(f"STAGED_AGILE={pinned}")
 
 
@@ -835,11 +839,181 @@ def registered_workers(repo, ledger):
             if (
                 wt.parent.parent == repo_runs(repo) and wt.parent.name == meta["run_id"]
                 and wt.name == f"wt-{meta['module_id']}" and meta["repo_real"] == str(repo)
-                and path == metadata_path(repo, wt) and wt.is_dir()
+                and path == metadata_path(repo, wt)
             ):
                 yield wt, meta, path.stem
         except (schema.SchemaError, OSError, ValueError, KeyError, TypeError):
             continue
+
+
+def batch_incomplete(message):
+    reject("BATCH_INCOMPLETE", message, 76)
+
+
+def batch_tickets(repo, ledger, ref, run_id):
+    workers = {
+        meta["module_id"]: (str(wt), key, meta.get("k_sha"))
+        for wt, meta, key in registered_workers(repo, ledger)
+        if meta.get("target_ref") == ref and meta.get("run_id") == run_id
+        and isinstance(meta["module_id"], str) and schema.MODULE_ID_RE.fullmatch(meta["module_id"])
+    }
+    base = next((worker_base for _, _, worker_base in workers.values()), None)
+    if (
+        not isinstance(base, str) or not schema.HEX40_RE.fullmatch(base)
+        or any(worker_base != base for _, _, worker_base in workers.values())
+    ):
+        reject("BATCH_REGISTRATION_REJECT", f"Run {run_id} requires registrations at one common base for {ref}", 69)
+    tickets = {}
+    for path in (ledger / "staged").glob("*.json"):
+        if path.is_symlink() or not path.is_file() or not schema.UUID_RE.fullmatch(path.stem):
+            continue
+        try:
+            ticket = read_json(path)
+            module = ticket["module_id"]
+            pinned, commits, paths = ticket["pinned_oid"], ticket["commits"], ticket["touched_paths"]
+            if (
+                (ticket["target_ref"], ticket["run_id"], ticket["dispatch_id"]) != (ref, run_id, path.stem)
+                or workers.get(module) != (ticket["wt_real"], ticket["wt_key"], ticket["base_sha"])
+                or not schema.HEX40_RE.fullmatch(pinned)
+                or not isinstance(commits, list) or not commits or commits[-1] != pinned
+                or not all(schema.HEX40_RE.fullmatch(oid) for oid in commits)
+                or not isinstance(paths, list) or not all(isinstance(item, str) for item in paths)
+                or schema._git_ref_oid(str(repo), staged_ref(path.stem)) != pinned
+            ):
+                continue
+            frozen = ledger / "dispatches" / path.name
+            dispatch = schema.validate_dispatch_envelope(read_json(frozen))
+            if (dispatch["dispatch_id"], dispatch["module_id"], dispatch["base_sha"]) != (path.stem, module, base):
+                continue
+        except (schema.SchemaError, OSError, ValueError, KeyError, TypeError):
+            continue
+        if module in tickets:
+            batch_incomplete(f"Multiple valid staged tickets for {module} in run {run_id}")
+        tickets[module] = (ticket, dispatch)
+    missing = sorted(workers.keys() - tickets.keys())
+    if missing:
+        batch_incomplete(f"Missing valid staged tickets in run {run_id}: {', '.join(missing)}")
+    return base, [tickets[module] for module in sorted(workers)]
+
+
+def folds_paths(repo, ref):
+    checkouts = [Path(path) for path, branch in schema._worktree_records(str(repo)) if branch == ref]
+    for directory in dict.fromkeys([repo, *checkouts]):
+        if not directory.is_dir():
+            continue
+        configured = subprocess.run(
+            ["git", "-C", str(directory), "config", "--type=bool", "--get", "core.ignorecase"],
+            capture_output=True, text=True,
+        )
+        if configured.stdout.strip() == "true":
+            return True
+        # Probe each checkout on its own volume, even when Git's setting is false.
+        with tempfile.TemporaryDirectory(prefix=".bbx-case-", dir=directory) as probe:
+            path = Path(probe)
+            if path.with_name(path.name.upper()).exists():
+                return True
+    return False
+
+
+def check_batch_paths(repo, ref, base, current, tickets, casefold):
+    path_key = str.casefold if casefold else str
+    used = set()
+    if current != base:
+        used.update(path_key(path) for _, _, path in schema._diff_trees_all_entries(str(repo), base, current))
+    for ticket, _ in tickets:
+        paths = ticket["touched_paths"]
+        overlap = sorted(path for path in paths if path_key(path) in used)
+        if overlap:
+            landing_conflict(ref, ", ".join(overlap))
+        used.update(map(path_key, paths))
+
+
+def check_batch_tree(repo, ref, tip):
+    paths = git(repo, "ls-tree", "-r", "-t", "--name-only", "-z", tip, stdout=subprocess.PIPE).stdout
+    seen = {}
+    for raw in paths.split(b"\0"):
+        if not raw:
+            continue
+        path = os.fsdecode(raw)
+        key = path.casefold()
+        if key in seen:
+            landing_conflict(ref, f"{seen[key]}, {path}")
+        seen[key] = path
+
+
+def compose_batch(repo, ledger, ref, base, current, tickets):
+    if not schema._is_ancestor(str(repo), base, current):
+        landing_conflict(ref, f"base {base} is not an ancestor of {current}")
+    casefold = folds_paths(repo, ref)
+    check_batch_paths(repo, ref, base, current, tickets, casefold)
+    tip = current
+    members = []
+    for ticket, dispatch in tickets:
+        pinned = ticket["pinned_oid"]
+        member = {key: ticket[key] for key in ("dispatch_id", "module_id", "wt_real", "wt_key")}
+        member.update(source_oid=pinned)
+        seg_tip = pinned
+        if tip != base:
+            seg_tip, replayed = replay_landing_chain(repo, ref, base, tip, ticket["commits"], ticket["touched_paths"])
+            review_landing(repo, ledger, dispatch, tip, seg_tip, replayed)
+            member["rebased_onto"] = tip
+        member["landed_oid"] = seg_tip
+        members.append(member)
+        tip = seg_tip
+    if casefold:
+        check_batch_tree(repo, ref, tip)
+    return tip, members
+
+
+def finish_batch(repo, ledger, batch, cleanup):
+    binding = {key: batch[key] for key in ("run_id", "base_sha", "target_ref")}
+    for member in batch["members"]:
+        name = f"{member['dispatch_id']}.json"
+        schema._atomic_write_json(str(ledger / "landed" / name), {**member, **binding})
+    for member in batch["members"]:
+        dispatch_id = member["dispatch_id"]
+        delete_ref_at(repo, staged_ref(dispatch_id), member["source_oid"])
+        (ledger / "staged" / f"{dispatch_id}.json").unlink(missing_ok=True)
+        wt = managed_path(Path(member["wt_real"]), repo)
+        if cleanup or not wt.exists():
+            path = metadata_path(repo, wt)
+            if path.is_file():
+                meta = registration(repo, wt)
+                if (meta.get("k_sha"), meta.get("target_ref")) != (batch["base_sha"], batch["target_ref"]):
+                    continue
+            elif wt.exists():
+                continue
+            remove_worker(repo, wt, drop_registration=True)
+
+
+def land_batch(repo, args):
+    run_id = args.run_id
+    if not schema.MODULE_ID_RE.fullmatch(run_id) or run_id in (".", ".."):
+        reject("BAD_WORK_REF", f"Invalid run ID: {run_id!r}")
+    ref = branch_ref(repo, args.target_branch)
+    ledger = Path(schema._repo_common_git(str(repo))) / "gate-receipts"
+    ref_hash = hashlib.sha256(os.fsencode(ref)).hexdigest()
+    batch_path = ledger / "batches" / f"{run_id}__{ref_hash}.json"
+    with schema.acquire_shared_locks(str(repo)):
+        require_landing_target(repo, ref)
+        current = schema._git_ref_oid(str(repo), ref)
+        if not current:
+            reject("LAND_AGILE_REJECT", f"Target branch is missing: {ref}", 69)
+        batch = read_json(batch_path) if batch_path.is_file() else None
+        if batch is not None and (batch.get("run_id"), batch.get("target_ref")) != (run_id, ref):
+            reject("BATCH_REGISTRATION_REJECT", f"Batch intent does not match run {run_id} and {ref}", 69)
+        if batch is None or batch.get("final_tip") != current:
+            base, tickets = batch_tickets(repo, ledger, ref, run_id)
+            tip, members = compose_batch(repo, ledger, ref, base, current, tickets)
+            batch = {
+                "run_id": run_id, "target_ref": ref, "base_sha": base,
+                "previous_head": current, "final_tip": tip, "members": members,
+            }
+            # If advancement succeeds before the landed receipts are written, the ref is the completion marker.
+            schema._atomic_write_json(str(batch_path), batch)
+            advance_landing(repo, ref, current, tip)
+        finish_batch(repo, ledger, batch, args.cleanup)
+    print(f"LANDED_BATCH={batch['final_tip']}")
 
 
 def landed_tips(ledger, is_live):
@@ -896,6 +1070,8 @@ def clean_landed_worker(wt, meta, step_git, landed, is_live):
 def gc_workers(repo, ledger, landed, is_live, apply, inventory):
     locks_dir = Path(schema.get_config_dir()) / "wt-locks"
     for wt, meta, key in registered_workers(repo, ledger):
+        if not wt.is_dir():
+            continue
         entry = {"wt_real": str(wt), "reclaimable": False}
         inventory["clones"].append(entry)
         if locks_dir.is_symlink():
@@ -933,9 +1109,11 @@ def gc(repo, args):
         refs = git_text(repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/bbx/").splitlines()
         for row in refs:
             ref, oid = row.split(" ", 1)
-            reclaimable = ref.startswith(("refs/bbx/imported/", "refs/bbx/candidates/")) and (
-                oid in landed or is_live(oid)
-            )
+            eligible = ref.startswith(("refs/bbx/imported/", "refs/bbx/candidates/"))
+            if ref.startswith("refs/bbx/staged/"):
+                dispatch_id = ref.removeprefix("refs/bbx/staged/")
+                eligible = not (ledger / "staged" / f"{dispatch_id}.json").exists()
+            reclaimable = eligible and (oid in landed or is_live(oid))
             inventory["refs"].append({"ref": ref, "oid": oid, "reclaimable": reclaimable})
             if args.apply and reclaimable and delete_ref_at(repo, ref, oid):
                 inventory["removed_refs"].append(ref)
@@ -966,6 +1144,7 @@ def parse_args():
         ("recast", recast, ("wt_dir", "base_sha")),
         ("land-agile", land, ("wt_dir", "dispatch_file", "receipt_file")),
         ("stage-agile", stage, ("wt_dir", "dispatch_file", "receipt_file")),
+        ("land-batch", land_batch, ("target_branch",)),
         ("cleanup", cleanup, ("wt_dir",)),
         ("gc", gc, ()),
     ):
@@ -977,8 +1156,10 @@ def parse_args():
                 command.add_argument(operand[:-1], nargs="?")
             else:
                 command.add_argument(operand)
-        if name in ("child-merge", "land-agile", "stage-agile"):
+        if name in ("child-merge", "land-agile", "stage-agile", "land-batch"):
             command.add_argument("--cleanup", action="store_true")
+        if name == "land-batch":
+            command.add_argument("--run-id", required=True)
         if name == "gc":
             command.add_argument("--apply", action="store_true")
         if name == "create":
