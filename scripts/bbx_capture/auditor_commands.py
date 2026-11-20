@@ -15,7 +15,7 @@ PATH_KEYS = {"path", "paths", "filepath", "filepaths", "file", "files", "targetf
              "targetdirectory", "directory", "absolutepath", "absolutefspath", "searchpath", "searchpaths"}
 _INSTALLED = re.compile(r"(?:^|/)\.gemini/config/plugins/codex-blackbox/(?:schemas|runtime|scripts)(?:/|$)")
 _PRIVATE = re.compile(
-    r"(?:^|/)(?:\.ssh|\.aws|\.codex|\.git|auth\.json)(?:/|$)"
+    r"(?:^|/)(?:\.ssh|\.aws|\.codex|\.git|auth\.json|triage\.env)(?:/|$)"
     r"|(?:^|/)\.gemini/antigravity(?:/|$)|(?:^|/)(?:\.config|\.gemini/config/plugins)/codex-blackbox(?:/|$)"
     r"|(?:^|/)\.gemini-codex-runs/logs(?:/|$)"
 )

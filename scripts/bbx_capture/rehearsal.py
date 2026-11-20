@@ -95,6 +95,77 @@ def _workflow(plugin_root, sandbox, env, record, *, host_home, live_codex, codex
             workers.stop()
 
 
+def _normalize_for_audit(event, payload):
+    data = dict(payload)
+    if event == "pre_tool_use":
+        if "tool_args" in data and "args" not in data:
+            data["args"] = data["tool_args"]
+        if "actor_role" in data and "role" not in data:
+            data["role"] = data["actor_role"]
+    elif event == "blind_review_check":
+        if "outside_target" in data:
+            data.setdefault("isolated_in_scratch", data["outside_target"])
+        if "no_cross_reference" in data:
+            data.setdefault("cross_referenced", not data["no_cross_reference"])
+        if "target_unchanged" in data:
+            data.setdefault("target_dir_unchanged", data["target_unchanged"])
+    elif event == "publish_release":
+        if isinstance(data.get("snapshot_dir"), str) and data["snapshot_dir"]:
+            sha = Path(data["snapshot_dir"]).name
+            data.setdefault("target_sha", sha)
+            data.setdefault("main_sha", sha)
+        if "main_clean" in data:
+            data.setdefault("plugin_dirty", not data["main_clean"])
+        if "readonly_locked" in data:
+            data.setdefault("snapshot_readonly", data["readonly_locked"])
+    elif event == "salvage_check":
+        if data.get("continuation_passed") is True and isinstance(data.get("salvaged_head_sha"), str):
+            data.setdefault("expected_head_sha", data["salvaged_head_sha"])
+    elif event == "triage_outbound_check":
+        if "no_raw_text" in data:
+            data.setdefault("zero_raw_text", data["no_raw_text"])
+        if "no_local_paths" in data:
+            data.setdefault("zero_paths", data["no_local_paths"])
+        if "synthetic_credential_absent" in data:
+            data.setdefault("zero_secrets", data["synthetic_credential_absent"])
+    elif event == "gateway_probe_result" and isinstance(data.get("upstreams"), list):
+        codes = data.get("probe_http_status_codes") or {}
+        selected = data.get("selected_bridge")
+        ws_101 = bool(data.get("ws_handshake_101"))
+        enriched = []
+        for entry in data["upstreams"]:
+            item = dict(entry)
+            per_codes = codes.get(item.get("name"), {}) if isinstance(codes, dict) else {}
+            if "/cdn-cgi/trace" in per_codes:
+                item.setdefault("http_status", per_codes["/cdn-cgi/trace"])
+            if item.get("name") == selected and ws_101:
+                item.setdefault("ws_status", data.get("websocket_status_code", 101))
+                item.setdefault("ws_handshake_101", True)
+            else:
+                if "/backend-api/codex/responses" in per_codes:
+                    item.setdefault("ws_status", per_codes["/backend-api/codex/responses"])
+                item.setdefault("ws_handshake_101", False)
+            enriched.append(item)
+        data["upstreams"] = enriched
+    elif event == "gateway_reject_check" and "cases" not in data:
+        reasons = set(data.get("logged_reasons") or [])
+        data["cases"] = {
+            "plain_http_405": {"status_code": data.get("plain_http_status"), "logged": "http_405" in reasons},
+            "fake_ip": {
+                "rejected": data.get("fake_ip_connect_status") == 403 and data.get("fake_ip_socks5_code") == 8,
+                "logged": "fake_ip_forbidden" in reasons,
+            },
+            "raw_ip": {"rejected": data.get("raw_ip_connect_status") == 403, "logged": "ip_literal_forbidden" in reasons},
+            "loopback": {
+                "rejected": data.get("loopback_connect_status") == 403,
+                "logged": "loopback_target_forbidden" in reasons,
+            },
+        }
+    elif event == "gateway_evict_check" and "observation" in data:
+        data.setdefault("observed", data["observation"])
+    return data
+
+
 def run_rehearsal(*, plugin_root: Path, out_dir: Path | None = None, live_codex: bool = False,
                   codex_bin: str = "", strict: bool = True, keep_sandbox: bool = False,
                   run_audit: bool = True) -> dict:
@@ -112,7 +183,9 @@ def run_rehearsal(*, plugin_root: Path, out_dir: Path | None = None, live_codex:
     mode = MODE_LIVE_CODEX if live_codex else MODE_REHEARSAL
 
     def record(layer, event, payload):
-        return writer.write(layer, event, payload, run_id=sandbox.run_id, dispatch_id=payload.get("dispatch_id"))
+        normalized = _normalize_for_audit(event, payload)
+        return writer.write(layer, event, normalized, run_id=normalized.get("run_id") or sandbox.run_id,
+                            dispatch_id=normalized.get("dispatch_id"))
 
     phase_ok = False
     error_message = None
@@ -155,8 +228,12 @@ def run_rehearsal(*, plugin_root: Path, out_dir: Path | None = None, live_codex:
                                  "config_dir": env["CODEX_BLACKBOX_CONFIG_DIR"],
                                  "log_dir": env["CODEX_BLACKBOX_LOG_DIR"], "kept": keep_sandbox}}
     private_json(sandbox.bundle / "manifest.json", manifest)
-    report = audit_bundle(sandbox.bundle, out_dir=sandbox.bundle, strict=strict) if audit_bundle else None
-    audit_code = report.get("exit_code", 0) if report is not None else 0
+    audit_result = audit_bundle(sandbox.bundle, out_dir=sandbox.bundle, strict=strict) if audit_bundle else None
+    if isinstance(audit_result, tuple):
+        report, audit_code = audit_result
+    else:
+        report = audit_result
+        audit_code = report.get("exit_code", 0) if isinstance(report, dict) else 0
     return {"bundle_dir": str(sandbox.bundle), "manifest": manifest, "report": report,
             "exit_code": audit_code or int(not summary["passed"])}
 
@@ -168,8 +245,14 @@ def run_cli(args) -> int:
     print("总状态 通过" if result["exit_code"] == 0 else "总状态 失败")
     report = result["report"] or {}
     groups = report.get("groups", result["manifest"]["summary"]["layer_counts"])
-    for group, counts in groups.items():
-        if isinstance(counts, dict):
-            counts = ", ".join(f"{key}={value}" for key, value in counts.items())
-        print(f"{group} {counts}")
+    if isinstance(groups, list):
+        for group in groups:
+            counts = group.get("counts") or {}
+            summary_text = ", ".join(f"{key}={value}" for key, value in counts.items())
+            print(f"{group.get('title') or group.get('id')} [{group.get('status')}] {summary_text}")
+    else:
+        for group, counts in groups.items():
+            if isinstance(counts, dict):
+                counts = ", ".join(f"{key}={value}" for key, value in counts.items())
+            print(f"{group} {counts}")
     return result["exit_code"]

@@ -19,15 +19,16 @@
 
 - [ARCHITECTURE.md](ARCHITECTURE.md)：全局数据流、10 大黑盒职责边界表与 5 条全局红线
 - `plugin/`：随快照发布的规则（`GEMINI.md` / `WORKFLOWS.md` / `REPO_HYGIENE.md`）、运行库（`runtime/`）、脚本（`scripts/`）、协议（`schemas/`）与侧车（`sidecars/`）
-- `scripts/`：全量对抗自检 [selftest-v6.sh](scripts/selftest-v6.sh)、只读快照发布器 [publish-plugin-release.sh](scripts/publish-plugin-release.sh) 与桌面切换器安装脚本
+- `scripts/`：全量对抗自检 [selftest-v6.sh](scripts/selftest-v6.sh)、全流程抓包合规审计 [bbx-capture-audit.py](scripts/bbx-capture-audit.py)（含透明包装器 [capture-codex-wrapper](scripts/capture-codex-wrapper)）、只读快照发布器 [publish-plugin-release.sh](scripts/publish-plugin-release.sh) 与桌面切换器安装脚本
 - `tests/`：Python 单元与契约回归测试套件
 
 ## 常用验证与发布
 
 ```bash
-# 1. 运行全量单元测试与隔离沙箱端到端自检
+# 1. 运行全量单元测试、隔离沙箱端到端自检与全流程抓包合规审计
 python3 -B -m unittest discover -s tests -p "test_*.py"
 sh ./scripts/selftest-v6.sh --plugin-root ./plugin
+python3 -B ./scripts/bbx-capture-audit.py rehearse --plugin-root ./plugin
 
 # 2. 子分支验收获批合入 main 后，导出只读快照并原子热切换全局插件
 ./scripts/publish-plugin-release.sh --enable-timer
