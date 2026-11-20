@@ -151,6 +151,7 @@ class StepRepository:
         return head, commits
 
     def commit(self, dispatch, event):
+        self.commits_since(dispatch)
         paths = {}
         scope = dispatch["scope"]
         for name, content in event["files"].items():
@@ -227,7 +228,7 @@ class ScenarioTurn:
             "regression_tests": self.settings.get("regression_tests", []),
             "verification": {
                 "executed": False, "command": dispatch.get("verify_cmd", ""), "exit_code": 0,
-                "checks": [{"id": check["id"], "measured": "离线演练预置通过", "passed": True}
+                "checks": [{"id": str(check["id"]), "measured": "离线演练预置通过", "passed": True}
                            for check in dispatch["acceptance_checks"]],
             },
             "evidence": "", "assumptions": [],

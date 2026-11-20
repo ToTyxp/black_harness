@@ -25,7 +25,8 @@ def send(**message):
 
 
 def network_retries(event):
-    default = max(3, int(os.environ.get("CODEX_MAX_NET_ERRS", "3") or "3"))
+    thresholds = (os.environ.get(name, "") for name in ("CODEX_MAX_NET_ERRS", "CODEX_MAX_CONSEC_NET_ERRS"))
+    default = max([3, *(int(value) for value in thresholds if value.isdecimal())])
     return range(int(event.get("retries", default)))
 
 
@@ -60,11 +61,13 @@ class FakeServer:
         })
 
     def compactions(self, ctx, count):
-        for number in range(count):
+        previous = ctx.get("compactions", 0)
+        for number in range(previous, previous + count):
             item = {"type": "contextCompaction", "id": f"compact-{number}"}
             self.note("item/started", ctx, item=item)
             self.note("thread/compacted", ctx)
             self.note("item/completed", ctx, item=item)
+        ctx["compactions"] = previous + count
 
     def retry(self, ctx, retries):
         for _ in retries:
@@ -198,6 +201,8 @@ class FakeServer:
         elif method == "turn/interrupt":
             send(id=request_id, result={})
             ctx = self.turns[(params["threadId"], params["turnId"])]
+            self.waiting = {rid: entry for rid, entry in self.waiting.items() if entry[0] is not ctx}
+            self.paired = [pending for pending in self.paired if pending is not ctx]
             self.finish(ctx, "interrupted")
         elif method == "thread/unsubscribe":
             send(id=request_id, result={"status": "unsubscribed"})
@@ -215,11 +220,15 @@ class FakeServer:
 
 def exec_scenario(cli, scenario, args):
     # Structured bridge prompts use stdin. Standalone rehearsals may supply a positional prompt.
-    positionals = cli.positionals[3:] if cli.resume_id else cli.positionals[1:]
+    first_prompt = 2 if cli.positionals[:2] == ["exec", "resume"] else 1
+    if cli.resume_id:
+        first_prompt += 1
+    positionals = cli.positionals[first_prompt:]
     prompt = positionals[-1] if positionals and positionals[-1] != "-" else sys.stdin.read()
     cwd = cli.value("--cd", "-C") or os.getcwd()
     readonly = 'default_permissions="bbx_readonly"' in args
     turn = scenario.next_turn(prompt, cwd, readonly)
+    compactions = 0
     for event in turn.events:
         kind = event["type"]
         if kind in {"commit", "review_write"}:
@@ -234,7 +243,9 @@ def exec_scenario(cli, scenario, args):
                 print("ERROR: Reconnecting...", file=sys.stderr, flush=True)
             return 75
         elif kind == "compact":
-            return 79
+            compactions += int(event.get("count", 2))
+            if compactions > 1:
+                return 79
         elif kind != "approval":
             raise ValueError(f"Unknown scenario event: {kind}")
     final = turn.final()
@@ -259,6 +270,8 @@ def exec_fallback(args, cli, root, scenario):
         for _ in range(3):
             print("ERROR: Reconnecting...", file=sys.stderr)
         return 1
+    if not root and cli.positionals[-1:] == ["-"]:
+        sys.stdin.buffer.read()
     print("single-shot intermediate\n" * 500)
     print("single-shot stderr", file=sys.stderr)
     if output := cli.value("-o", "--output-last-message"):

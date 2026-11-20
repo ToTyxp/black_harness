@@ -41,7 +41,7 @@ class OriginHandler(http.server.BaseHTTPRequestHandler):
         delay = float(state.get("delay_ms", 0)) / 1000.0
         if delay > 0:
             time.sleep(delay)
-        loc = state["loc"]
+        loc = state.get("loc", "US")
         headers = {"Connection": "close"}
         body = b""
         if self.path.startswith("/cdn-cgi/trace"):
@@ -54,8 +54,8 @@ class OriginHandler(http.server.BaseHTTPRequestHandler):
             if state.get("ws_broken") or not upgrade:
                 status = 502
             elif state.get("ws_mode") == "101":
-                status = 101 if key else 400
-                if key:
+                status = 101 if key and key.isascii() else 400
+                if status == 101:
                     accept = hashlib.sha1((key + WS_GUID).encode("ascii")).digest()
                     headers = {"Connection": "Upgrade", "Upgrade": "websocket",
                                "Sec-WebSocket-Accept": base64.b64encode(accept).decode("ascii")}
@@ -85,7 +85,7 @@ class OriginHandler(http.server.BaseHTTPRequestHandler):
 
     def send_error(self, code, message=None, explain=None):
         upstream, state = self._proxy_metadata()
-        self.record_request(code, upstream, state["loc"])
+        self.record_request(code, upstream, state.get("loc", "US"))
         super().send_error(code, message, explain)
 
 

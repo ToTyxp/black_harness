@@ -1,0 +1,495 @@
+"""Contract tests for the shared offline endpoints and byte-transparent capture."""
+
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import uuid
+
+from scripts.bbx_capture import CaptureWriter, LAYERS, SCHEMA_VERSION, redact_env, redact_secrets, snapshot_codex_home
+from scripts.bbx_capture.capture_schema import REDACTED, _open_parent
+from scripts.bbx_capture.fake_scenario import contract
+from scripts.bbx_capture.fake_upstream import OriginHandler, SocksHandler, write_ports
+from scripts.bbx_capture.rpc_capture import RpcCapture
+from tests.test_v71_pool_and_probes import PoolFixture
+
+ROOT = Path(__file__).resolve().parents[1]
+WRAPPER = ROOT / "scripts" / "capture-codex-wrapper"
+FAKE = WRAPPER.parent / "bbx_capture" / "fake_codex.py"
+FRAME_KEYS = {
+    "schema", "seq", "ts", "layer", "event", "run_id", "dispatch_id", "session_id",
+    "rpc_id", "thread_id", "turn_id", "payload", "redacted",
+}
+
+
+def frames(path):
+    return [json.loads(line) for line in path.read_bytes().splitlines()]
+
+
+def receive(stream, size):
+    data = bytearray()
+    deadline = time.monotonic() + 8
+    while len(data) < size:
+        if not select.select([stream], [], [], max(0, deadline - time.monotonic()))[0]:
+            raise TimeoutError(f"Received only {len(data)} of {size} bytes")
+        chunk = os.read(stream.fileno(), size - len(data))
+        if not chunk:
+            break
+        data.extend(chunk)
+    return bytes(data)
+
+
+class CaptureFixture(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.log = self.root / "capture" / "wire.jsonl"
+        self.home = self.root / "codex-home"
+        self.home.mkdir()
+        self.env = {key: value for key, value in os.environ.items()
+                    if key not in {"BBX_CAPTURE_TARGET_CODEX", "BBX_FAKE_SCENARIO", "FAKE_ROOT"}}
+        self.env.update(BBX_CAPTURE_LOG=str(self.log), CODEX_HOME=str(self.home),
+                        BBX_CAPTURE_RUN_ID="run", BBX_CAPTURE_DISPATCH_ID="dispatch", BBX_CAPTURE_SESSION_ID="")
+
+    def invoke(self, *args, data=b"", executable=WRAPPER):
+        return subprocess.run([executable, *map(str, args)], cwd=self.root, env=self.env,
+                              input=data, capture_output=True, timeout=10)
+
+    @contextmanager
+    def start(self, *args):
+        with subprocess.Popen([WRAPPER, *args], cwd=self.root, env=self.env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0) as process:
+            try:
+                yield process
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+
+    def assert_ok(self, result):
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class TestCaptureSchema(CaptureFixture):
+    def test_redaction_retains_prompt_protocol_and_line_structure(self):
+        source = {
+            "prompt": "普通 prompt\nMODE=dev\nexport TRIAGE_API_KEY=env-fixture\nBearer bearer-fixture sk-ab_123",
+            "auth": {"access_token": "access-fixture", "refresh_token": "refresh-fixture",
+                     "id_token": "id-fixture", "tokens": {"nested": "token-fixture"}, "api_key": "api-fixture"},
+            "protocol": {"threadId": "t", "tokenUsage": {"outputTokens": 128}},
+            "stream": 'plain\n{"api_key":"embedded-fixture"}\nunchanged\n',
+        }
+        cleaned, hidden = redact_secrets(source)
+        self.assertTrue(hidden)
+        self.assertEqual(cleaned["prompt"],
+                         f"普通 prompt\nMODE=dev\nexport TRIAGE_API_KEY={REDACTED}\nBearer {REDACTED} {REDACTED}")
+        self.assertEqual(cleaned["protocol"], source["protocol"])
+        self.assertEqual(set(cleaned["auth"].values()), {REDACTED})
+        self.assertEqual(cleaned["stream"].splitlines()[2:], ["unchanged"])
+        self.assertEqual(json.loads(cleaned["stream"].splitlines()[1])["api_key"], REDACTED)
+        names = ["OPENAI_API_KEY", "TRIAGE_API_KEY", "SMTP_PASS", "ORG_TOKEN", "DB_SECRET", "SSH_KEY", "DB_PASSWORD"]
+        clean_env, hidden = redact_env({**dict.fromkeys(names, "secret"), "MODE": "dev"})
+        self.assertTrue(hidden)
+        self.assertEqual(clean_env, {**dict.fromkeys(names, REDACTED), "MODE": "dev"})
+        self.assertEqual(redact_secrets(source["protocol"]), (source["protocol"], False))
+
+    def test_file_permissions_symlinks_and_shared_parent(self):
+        self.log.parent.mkdir(mode=0o755)
+        self.log.touch(mode=0o644)
+        writer = CaptureWriter(self.log)
+        frame = writer.write("codex_rpc", "request", {"SK_TOKEN": "fixture"}, rpc_id=0)
+        self.assertEqual(set(frame), FRAME_KEYS)
+        self.assertEqual((frame["schema"], frame["seq"], frame["rpc_id"]), (SCHEMA_VERSION, 1, 0))
+        self.assertTrue(frame["redacted"])
+        self.assertEqual(stat.S_IMODE(self.log.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.log.parent.stat().st_mode), 0o700)
+        self.assertEqual(LAYERS, {"host_hook", "worktree_promote", "codex_rpc", "gateway_net",
+                                  "git_hook", "transcript", "rehearsal"})
+        with self.assertRaises(ValueError):
+            writer.write("invalid", "request", {})
+        link = self.log.with_name("link.jsonl")
+        link.symlink_to(self.log)
+        aliased_dir = self.root / "alias"
+        aliased_dir.symlink_to(self.log.parent, target_is_directory=True)
+        for path in (link, aliased_dir / self.log.name):
+            with self.assertRaises(OSError):
+                CaptureWriter(path).write("codex_rpc", "request", {})
+        self.assertEqual(len(frames(self.log)), 1)
+        shared = Path("/tmp")
+        with patch("scripts.bbx_capture.capture_schema.os.fchmod") as chmod:
+            os.close(_open_parent(shared))
+        chmod.assert_not_called()
+
+    def test_concurrent_append_resumes_sequence_without_sidecar(self):
+        CaptureWriter(self.log).write("rehearsal", "seed", "!" * 30000)
+        script = (
+            "import sys; from scripts.bbx_capture import CaptureWriter; "
+            "writer = CaptureWriter(sys.argv[1]); "
+            "[writer.write('rehearsal', 'row', {'worker': sys.argv[2], 'n': n}) for n in range(15)]"
+        )
+        processes = [subprocess.Popen([sys.executable, "-B", "-c", script, self.log, str(index)],
+                                      cwd=ROOT) for index in range(4)]
+        try:
+            for process in processes:
+                self.assertEqual(process.wait(timeout=10), 0)
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+        values = frames(self.log)
+        self.assertEqual([frame["seq"] for frame in values], list(range(1, 62)))
+        self.assertEqual({(f["payload"]["worker"], f["payload"]["n"]) for f in values[1:]},
+                         {(str(worker), n) for worker in range(4) for n in range(15)})
+        self.assertEqual(list(self.log.parent.iterdir()), [self.log])
+
+    def test_snapshot_auth_metadata_and_catalog_summary(self):
+        auth = self.home / "auth.json"
+        auth.write_text('{"access_token":"AUTH_NEVER_READ"}', encoding="utf-8")
+        self.assertFalse(snapshot_codex_home(self.home)["prepared"])
+        config = self.home / "config.toml"
+        config.write_bytes(b"network = true\r\n")
+        (self.home / "skills").mkdir()
+        (self.home / "memories").mkdir()
+        (self.home / ".env").write_text("MODE=dev\nOPENAI_API_KEY=fixture\nOTHER=sk-envfixture\n")
+        models = [{"input_modalities": ["text"], "include_apps_usage_instructions": True}]
+        (self.home / "catalog_sanitized.json").write_text(json.dumps({"models": models}))
+        opening = os.open
+
+        def guarded(path, *args, **kwargs):
+            self.assertNotEqual(Path(path).name, "auth.json")
+            return opening(path, *args, **kwargs)
+
+        with patch("scripts.bbx_capture.capture_schema.os.open", side_effect=guarded):
+            snapshot = snapshot_codex_home(self.home)
+            self.assertEqual(snapshot, {
+                "prepared": True, "config_toml": "network = true\r\n",
+                "catalog_sanitized": {"model_count": 1, "all_text_only": True, "skills_usage_disabled": True,
+                                      "plugin_usage_disabled": True, "apps_usage_disabled": False},
+                "env": {"MODE": "dev", "OPENAI_API_KEY": REDACTED, "OTHER": REDACTED},
+                "has_skills_dir": True, "has_memories_dir": True, "has_auth_json": True,
+            })
+            config.unlink()
+            os.link(auth, config)
+            self.assertIsNone(snapshot_codex_home(self.home)["config_toml"])
+        self.assert_ok(self.invoke("--version"))
+        snapshot, probe = frames(self.log)
+        self.assertEqual((snapshot["event"], probe["event"]), ("codex_home_snapshot", "cli_probe"))
+        self.assertTrue(snapshot["redacted"])
+        self.assertNotIn("AUTH_NEVER_READ", self.log.read_text())
+
+
+class TestCodexTap(CaptureFixture):
+    def test_probe_debug_fallback_resume_and_no_capture(self):
+        for argv in (("--version",), ("--help",), ("--no-daemon", "-a", "never", "exec", "--help"),
+                     ("--no-daemon", "-a", "never", "exec", "resume", "--help")):
+            self.assertIn(b"codex-cli", self.invoke(*argv).stdout)
+        models = self.invoke("--no-daemon", "debug", "models", "-c", "exec")
+        self.assertTrue(json.loads(models.stdout)["models"])
+        output = self.root / "result.md"
+        for command in (("exec",), ("exec", "resume", "previous-session")):
+            result = self.invoke(*command, "-o", output, "-", data=b"ordinary\xff prompt\n")
+            self.assert_ok(result)
+            self.assertIn(b"single-shot intermediate", result.stdout)
+            self.assertEqual(result.stderr, b"single-shot stderr\n")
+        captured = frames(self.log)
+        self.assertEqual([f["event"] for f in captured],
+                         ["cli_probe"] * 4 + ["debug_models", "fallback_exec", "fallback_exec"])
+        for fallback in captured[-2:]:
+            self.assertEqual(fallback["payload"]["stdin"].encode("utf-8", "surrogateescape"), b"ordinary\xff prompt\n")
+            self.assertEqual(fallback["payload"]["output"], "fallback-final")
+            self.assertEqual(fallback["thread_id"], fallback["session_id"])
+            self.assertEqual(fallback["dispatch_id"], "dispatch")
+        before = self.log.read_bytes()
+        del self.env["BBX_CAPTURE_LOG"]
+        self.assert_ok(self.invoke("--version"))
+        self.assertEqual(self.log.read_bytes(), before)
+
+    def test_live_fallback_is_incremental_and_preserves_bytes_and_exit(self):
+        target = self.root / "target"
+        target.write_text(f"#!{sys.executable}\n"
+                          "import os, pathlib, sys\n"
+                          "os.write(1, b'start\\xff')\n"
+                          "os.write(2, b'diagnostic\\xfe')\n"
+                          "data = sys.stdin.buffer.read()\n"
+                          "os.write(1, data)\n"
+                          "os.write(2, b'x' * len(data))\n"
+                          "pathlib.Path(sys.argv[-1]).write_bytes(b'final\\xff')\n"
+                          "sys.exit(23)\n")
+        target.chmod(0o700)
+        self.env["BBX_CAPTURE_TARGET_CODEX"] = str(target)
+        with self.start("exec", "-o", "out") as process:
+            self.assertEqual(receive(process.stdout, 6), b"start\xff")
+            self.assertEqual(receive(process.stderr, 11), b"diagnostic\xfe")
+            data = b"full prompt\xff\r\n" + b"content\n" * 20000 + b"SMTP_PASS=message-secret\r\n"
+            stdout, stderr = process.communicate(data, timeout=8)
+            self.assertEqual(stdout, data)
+            self.assertEqual(stderr, b"x" * len(data))
+            self.assertEqual(process.wait(timeout=5), 23)
+        [capture] = frames(self.log)
+        self.assertEqual(capture["payload"]["exit_code"], 23)
+        self.assertEqual(capture["payload"]["output"].encode("utf-8", "surrogateescape"), b"final\xff")
+        self.assertTrue(capture["redacted"])
+        self.assertNotIn("message-secret", self.log.read_text())
+
+    def test_rpc_interleaves_turns_and_approval_responses(self):
+        with self.start("--no-daemon", "app-server", "--stdio") as process:
+            def send(message):
+                process.stdin.write(json.dumps(message, ensure_ascii=False).encode() + b"\n")
+
+            def receive_rpc():
+                self.assertTrue(select.select([process.stdout], [], [], 8)[0])
+                return json.loads(process.stdout.readline())
+
+            send({"id": 0, "method": "initialize", "params": {"clientInfo": {"name": "tap"}}})
+            self.assertEqual(receive_rpc()["id"], 0)
+            pairs = []
+            for request in (1, 2):
+                send({"id": request, "method": "thread/start", "params": {"cwd": str(self.root)}})
+                thread = receive_rpc()["result"]["thread"]["id"]
+                send({"id": request + 2, "method": "turn/start",
+                      "params": {"threadId": thread, "input": [{"text": "approval pwd"}]}})
+                turn = receive_rpc()["result"]["turn"]["id"]
+                approval = receive_rpc()["id"]
+                pairs.append((request, thread, turn, approval))
+            for _, thread, turn, approval in reversed(pairs):
+                send({"id": approval, "result": {"decision": "accept"}})
+                notifications = [receive_rpc() for _ in range(3)]
+                self.assertTrue(all((n["params"]["threadId"], n["params"]["turnId"]) == (thread, turn)
+                                    for n in notifications))
+            process.stdin.close()
+            self.assertEqual(process.wait(timeout=5), 0)
+
+        captured = frames(self.log)
+        first = captured[0]
+        self.assertEqual((first["event"], first["payload"]["method"], first["rpc_id"]), ("rpc_in", "initialize", 0))
+        for request, thread, turn, approval in pairs:
+            start_out = next(f for f in captured if f["event"] == "rpc_out" and f["rpc_id"] == request + 2)
+            self.assertEqual((start_out["thread_id"], start_out["turn_id"]), (thread, turn))
+            both = [f for f in captured if f["rpc_id"] == approval]
+            self.assertEqual([f["event"] for f in both], ["rpc_out", "rpc_in"])
+            self.assertTrue(all((f["thread_id"], f["turn_id"], f["payload"]["method"])
+                                == (thread, turn, "item/commandExecution/requestApproval") for f in both))
+
+    def test_rpc_id_namespaces_and_nested_context(self):
+        recorded = []
+        rpc = RpcCapture(lambda event, payload, **ids: recorded.append((event, payload, ids)))
+        for direction, message in (
+            ("in", {"id": 7, "method": "turn/start", "params": {"threadId": "thread-A"}}),
+            ("out", {"id": 7, "method": "item/fileChange/requestApproval",
+                     "params": {"thread": {"id": "thread-B"}, "turn": {"id": "turn-B"}}}),
+            ("in", {"id": 7, "result": {"decision": "decline"}}),
+            ("out", {"id": 7, "result": {"turn": {"id": "turn-A"}}}),
+            ("out", {"method": "item/started", "params": {"turnId": "turn-A", "item": {"id": "item-A"}}}),
+            ("out", {"method": "item/completed", "params": {"itemId": "item-A"}}),
+        ):
+            rpc.line(direction, json.dumps(message).encode())
+        self.assertEqual([(ids["thread_id"], ids["turn_id"]) for _, _, ids in recorded],
+                         [("thread-A", None), ("thread-B", "turn-B"), ("thread-B", "turn-B"),
+                          ("thread-A", "turn-A"), ("thread-A", "turn-A"), ("thread-A", "turn-A")])
+
+
+class TestFakeScenario(CaptureFixture):
+    def test_single_shot_compaction_budget_and_network_failure(self):
+        output = self.root / "fallback.txt"
+        for events, status in (([{"type": "compact", "count": 1}], 0),
+                               ([{"type": "compact", "count": 1}] * 2, 79),
+                               ([{"type": "network_error", "retries": 2}], 75)):
+            with self.subTest(status=status):
+                self.env["BBX_FAKE_SCENARIO"] = json.dumps({"events": events})
+                run = self.invoke("exec", "-o", output, "-", data=b"fixture", executable=FAKE)
+                self.assertEqual(run.returncode, status, run.stderr)
+                if status == 75:
+                    self.assertEqual(run.stderr.count(b"Reconnecting"), 2)
+
+    def test_step_receipt_disconnect_and_counter_in_real_worker_cwd(self):
+        worker = self.root / "worker"
+        scratch = worker / ".task-tmp"
+        scratch.mkdir(parents=True)
+        step = ["git", f"--git-dir={scratch / 'step-repo.git'}", f"--work-tree={worker}"]
+
+        def git(*argv):
+            return subprocess.check_output([*step, *argv], cwd=worker, text=True, stderr=subprocess.DEVNULL).strip()
+
+        subprocess.run(["git", "init", "--bare", scratch / "step-repo.git"], check=True, capture_output=True)
+        git("config", "user.name", "Capture Fixture")
+        git("config", "user.email", "capture-fixture@example.invalid")
+        git("commit", "--allow-empty", "-m", "base")
+        base = git("rev-parse", "HEAD")
+        helper = scratch / "bbx-step-git"
+        helper.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> .task-tmp/calls\n'
+                          'exec git --git-dir=.task-tmp/step-repo.git --work-tree=. "$@"\n')
+        helper.chmod(0o700)
+
+        scenario = self.root / "scenario.json"
+        scenario.write_text(json.dumps({"counter_file": "counter", "turns": [
+            {"events": [{"type": "commit", "files": {"app/split.txt": "split"}, "role": "refactor-split"}]},
+            {"events": [{"type": "commit", "files": {"app/progress.txt": "saved"}}, {"type": "disconnect"}]},
+            {"events": []},
+            {"events": [{"type": "commit", "files": {"app/protected/x.txt": "deny"}}]},
+        ]}))
+        self.env["BBX_FAKE_SCENARIO"] = str(scenario)
+        output = self.root / "receipt.json"
+        dispatch = {
+            "schema": "bbx.dispatch.v1", "dispatch_id": str(uuid.uuid4()), "module_id": "demo", "task_id": "demo",
+            "base_sha": base, "expected_head_sha": base, "kind": "initial", "codex_session_id": None,
+            "scope": {"allowed": ["app/**"], "protected": ["app/protected/**"]},
+            "context_refs": [], "acceptance_checks": [{"id": "smoke", "criterion": "fixture", "expected": "exit 0"}],
+            "findings": [], "intent": "Fixture exercise", "verify_cmd": "true",
+        }
+
+        def run():
+            prompt = "An unrelated object {}\n```json\n" + json.dumps(dispatch) + "\n```\n"
+            return self.invoke("exec", "--cd", worker, "-o", output, "-", data=prompt.encode(), executable=FAKE)
+
+        self.assert_ok(run())
+        head = git("rev-parse", "HEAD")
+        first = json.loads(output.read_text())
+        expected_keys = json.loads((ROOT / "plugin" / "schemas" / "receipt.schema.json").read_text())["required"]
+        self.assertEqual(set(first), set(expected_keys))
+        self.assertEqual(first["commits"], [{"sha": head, "role": "refactor-split", "summary": "Apply rehearsal change"}])
+        self.assertEqual([c["id"] for c in first["verification"]["checks"]], ["smoke"])
+        contract().validate_receipt_envelope(first, expected_dispatch=dispatch, pinned_tip_oid=head, actual_new_commits=[head])
+        self.assertIn("commit", (scratch / "calls").read_text().splitlines())
+        dispatch.update(kind="continuation", codex_session_id=str(uuid.uuid4()), expected_head_sha=head)
+        helper.rename(helper.with_suffix(".sh"))
+        self.assertEqual(run().returncode, 75)
+        salvaged = git("rev-parse", "HEAD")
+        self.assertNotEqual(salvaged, head)
+        self.assertEqual(git("show", f"{salvaged}:app/progress.txt"), "saved")
+        helper.with_suffix(".sh").unlink()
+        dispatch["expected_head_sha"] = salvaged
+        self.assert_ok(run())
+        receipt = json.loads(output.read_text())
+        contract().validate_receipt_envelope(receipt, expected_dispatch=dispatch,
+                                             pinned_tip_oid=salvaged, actual_new_commits=[])
+        self.assertNotEqual(run().returncode, 0)
+        self.assertFalse((worker / "app" / "protected").exists())
+        self.assertEqual(git("rev-parse", "HEAD"), salvaged)
+        self.assertEqual((self.root / "counter").read_text(), "4\n")
+
+
+class TestScenarioBridge(PoolFixture, unittest.TestCase):
+    def test_approvals_review_audit_and_watchdog_exit_codes(self):
+        self.env["BBX_FAKE_SCENARIO"] = json.dumps({"turns": [
+            {"events": [
+                {"type": "approval", "command": "pwd"},
+                {"type": "approval", "command": "git push origin main"},
+                {"type": "approval", "kind": "fileChange"},
+                {"type": "approval", "kind": "permissions", "params": {"permissions": {}}},
+            ]},
+            {"events": [], "final": {"status": "reviewed", "findings": []}},
+            {"events": [], "final": "AUDIT_OK"},
+            {"events": [{"type": "review_write", "path": "changed.txt"}]},
+            {"events": [{"type": "compact", "count": 1}] * 2},
+            {"events": [{"type": "network_error"}]},
+        ]})
+        self.env["CODEX_MAX_CONSEC_NET_ERRS"] = "4"
+        decisions = self.worker("exercise approvals")
+        self.assertEqual(decisions.returncode, 0, decisions.stderr)
+        accepted, denied, file_change, permissions = json.loads(decisions.stdout)
+        self.assertEqual((accepted, denied), ("accepted", "denied"))
+        self.assertIn("decision", file_change)
+        self.assertEqual(permissions, {"permissions": {}})
+        prompt = self.task("Inspect fixture")
+        review = self.bridge_command("run-reviewer", self.reader_target, prompt)
+        self.assertEqual((review.returncode, json.loads(review.stdout)["status"]), (0, "reviewed"))
+        audit = self.bridge_command("run-plan-audit", self.reader_target, prompt)
+        self.assertEqual((audit.returncode, audit.stdout), (0, "AUDIT_OK"))
+        self.assertEqual(list(self.reader_target.iterdir()), [])
+        blocked = self.bridge_command("run-reviewer", self.reader_target, prompt)
+        self.assertEqual(blocked.returncode, 78, blocked.stderr)
+        self.assertIn("REVIEW_BLOCKED", blocked.stderr)
+        self.assertTrue((self.reader_target / "changed.txt").is_file())
+        for text, expected in (("compaction", 79), ("reconnect", 75)):
+            run = self.worker(text)
+            self.assertEqual(run.returncode, expected, run.stderr)
+
+
+class TestGatewayCapture(CaptureFixture):
+    def record(self, event, **payload):
+        CaptureWriter(self.log).write("gateway_net", event, payload)
+
+    def test_origin_upgrade_and_legacy_statuses_over_stream(self):
+        state = {"loc": "SG", "colo": "SIN", "ws_mode": "101"}
+        server = SimpleNamespace(port_to_proxy={42: "fixture"}, map_lock=threading.Lock(),
+                                 load_state=lambda: {"fixture": state}, record=self.record)
+        path = "/backend-api/codex/responses"
+
+        def request(extra, route=path):
+            server_socket, client = socket.socketpair()
+
+            def serve():
+                with server_socket:
+                    OriginHandler(server_socket, ("127.0.0.1", 42), server)
+
+            with server_socket, client:
+                peer = threading.Thread(target=serve, daemon=True)
+                peer.start()
+                client.settimeout(5)
+                client.sendall(f"GET {route} HTTP/1.1\r\nHost: example.invalid\r\n{extra}\r\n".encode())
+                response = bytearray()
+                while len(response) < 4096 and (data := client.recv(4096)):
+                    response.extend(data)
+                peer.join(timeout=5)
+                self.assertFalse(peer.is_alive(), "origin did not close the stream")
+                return response
+
+        upgrade = "Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        response = request(upgrade + "Connection: keep-alive\r\n")
+        self.assertIn(b"101 Switching Protocols\r\n", response)
+        self.assertIn(b"Connection: Upgrade\r\n", response)
+        self.assertIn(b"Upgrade: websocket\r\n", response)
+        self.assertIn(b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n", response)
+        self.assertIn(b"400 Bad Request", request("Upgrade: websocket\r\n"))
+        del state["ws_mode"]
+        self.assertIn(b"401 Unauthorized", request(upgrade))
+        state["ws_broken"] = True
+        self.assertIn(b"502 Bad Gateway", request(upgrade))
+        self.assertIn(b"loc=SG", request("", "/cdn-cgi/trace"))
+        del state["loc"]
+        self.assertIn(b"502 Bad Gateway", request(upgrade))
+        captures = frames(self.log)
+        self.assertTrue(all(f["layer"] == "gateway_net" and f["event"] == "origin_request" for f in captures))
+        self.assertEqual(captures[0]["payload"],
+                         {"path": path, "upstream": "fixture", "loc": "SG", "status_code": 101, "ws_handshake_101": True})
+        self.assertEqual([f["payload"]["status_code"] for f in captures], [101, 400, 401, 502, 200, 502])
+
+    def test_socks_domain_port_drops_and_atomic_publish(self):
+        state = {"fixture": {"drop_dial": False}}
+        server = SimpleNamespace(upstream="fixture", load_state=lambda: state, record=self.record)
+        handler = object.__new__(SocksHandler)
+        handler.server = server
+        handler.request, client = socket.socketpair()
+        with handler.request, client:
+            # Stop after logging the requested destination; the test uses a local stream.
+            with patch("scripts.bbx_capture.fake_upstream.socket.create_connection", side_effect=OSError("test stop")):
+                server.origin_port = 111
+                client.sendall(b"\x05\x01\x00\x05\x01\x00\x03\x0fexample.invalid\x01\xbb")
+                with self.assertRaisesRegex(OSError, "test stop"):
+                    handler.handle()
+            self.assertEqual(client.recv(2), b"\x05\x00")
+            state["fixture"]["drop_dial"] = True
+            handler.handle()
+        self.assertEqual([f["payload"] for f in frames(self.log)], [
+            {"domain": "example.invalid", "port": 443, "upstream": "fixture", "drop_dial": False},
+            {"domain": None, "port": None, "upstream": "fixture", "drop_dial": True},
+        ])
+        output = self.root / "ports.json"
+        write_ports(output, 111, [])
+        write_ports(output, 222, [{"name": "fixture"}])
+        self.assertEqual(json.loads(output.read_text()), {"origin_port": 222, "upstreams": [{"name": "fixture"}]})
+
+
+if __name__ == "__main__":
+    unittest.main()
