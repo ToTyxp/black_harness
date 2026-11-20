@@ -92,7 +92,7 @@ class RuntimeTestCase(unittest.TestCase):
         return path
 
 
-class TestParallelLand(RuntimeTestCase):
+class ParallelLandTestCase(RuntimeTestCase):
     def setUp(self):
         super().setUp()
         self.worktree_script = prepare_worktree_script(self.root, self.env)
@@ -181,6 +181,8 @@ class TestParallelLand(RuntimeTestCase):
             self.ledger / "landed" / f"{dispatch_id}.json",
         )
 
+
+class TestParallelLand(ParallelLandTestCase):
     def land(self, wt, files):
         return self.worktree("land-agile", wt, *files[:2], repo=self.child)
 

@@ -653,6 +653,35 @@ def delete_ref_at(repo, ref, oid):
     return result.returncode == 0
 
 
+def worker_landing_target(repo, meta, dispatch):
+    ref = meta.get("target_ref")
+    if not isinstance(ref, str) or not ref.startswith("refs/heads/") or branch_ref(repo, ref) != ref:
+        reject("LAND_AGILE_REJECT", "Worker registration requires a frozen non-main target_ref", 69)
+    if meta.get("module_id") != dispatch["module_id"]:
+        reject("LAND_AGILE_REJECT", "Dispatch module differs from the worker registration", 69)
+    return ref
+
+
+def require_landing_target(repo, ref):
+    schema.require_direct_branch(str(repo), ref)
+    if schema._workspace_state_unlocked(str(repo), persist_migration=False)["paused"]:
+        reject("LAND_AGILE_REJECT", "Workspace is paused", 76)
+
+
+def import_landing_head(repo, step_git, dispatch, receipt, pinned, ref_dest):
+    if not can_reuse_landing_head(repo, dispatch, receipt, pinned):
+        quarantine_import_step_repo(repo, step_git, dispatch["expected_head_sha"], ref_dest, pinned=pinned)
+
+
+def advance_landing(repo, ref, current, tip):
+    try:
+        schema.advance_branch(str(repo), ref, current, tip)
+    except (schema.SchemaError, subprocess.CalledProcessError) as exc:
+        ready = f"refs/bbx/ready/{tip}"
+        git(repo, "update-ref", ready, tip)
+        reject("LAND_AGILE_STAGED", f"Could not fast-forward {ref} ({error_detail(exc)}); staged at {ready}", 78)
+
+
 def land(repo, args):
     wt = Path(args.wt_dir).resolve()
     dispatch = schema.validate_dispatch_envelope(read_json(args.dispatch_file), repo_dir=str(repo))
@@ -662,22 +691,15 @@ def land(repo, args):
     marker_path = ledger / "landed" / f"{dispatch_id}.json"
     with schema.acquire_shared_locks(str(repo)):
         meta = registration(repo, wt, base)
-        ref = meta.get("target_ref")
-        if not isinstance(ref, str) or not ref.startswith("refs/heads/") or branch_ref(repo, ref) != ref:
-            reject("LAND_AGILE_REJECT", "Worker registration requires a frozen non-main target_ref", 69)
-        if meta.get("module_id") != dispatch["module_id"]:
-            reject("LAND_AGILE_REJECT", "Dispatch module differs from the worker registration", 69)
-        schema.require_direct_branch(str(repo), ref)
-        if schema._workspace_state_unlocked(str(repo), persist_migration=False)["paused"]:
-            reject("LAND_AGILE_REJECT", "Workspace is paused", 76)
+        ref = worker_landing_target(repo, meta, dispatch)
+        require_landing_target(repo, ref)
         require_frozen_dispatch(ledger, dispatch, reject_code="LAND_AGILE_REJECT")
         candidate = f"refs/bbx/candidates/{dispatch_id}"
         with locked_step_repo(wt) as step_git:
             pinned = step_tip(step_git)
             if not marker_path.is_file():
                 receipt = read_json(args.receipt_file)
-                if not can_reuse_landing_head(repo, dispatch, receipt, pinned):
-                    quarantine_import_step_repo(repo, step_git, dispatch["expected_head_sha"], candidate, pinned=pinned)
+                import_landing_head(repo, step_git, dispatch, receipt, pinned, candidate)
         if marker_path.is_file():
             marker = read_json(marker_path)
             if marker.get("target_ref") != ref or pinned not in (marker.get("source_oid"), marker.get("landed_oid")):
@@ -693,12 +715,7 @@ def land(repo, args):
             if current != base:
                 landed, replayed = replay_landing_chain(repo, ref, base, current, commits, touched)
                 review_landing(repo, ledger, dispatch, current, landed, replayed)
-            try:
-                schema.advance_branch(str(repo), ref, current, landed)
-            except (schema.SchemaError, subprocess.CalledProcessError) as exc:
-                ready = f"refs/bbx/ready/{landed}"
-                git(repo, "update-ref", ready, landed)
-                reject("LAND_AGILE_STAGED", f"Could not fast-forward {ref} ({error_detail(exc)}); staged at {ready}", 78)
+            advance_landing(repo, ref, current, landed)
             marker = {"dispatch_id": dispatch_id, "landed_oid": landed, "base_sha": base, "target_ref": ref}
             if current != base:
                 marker.update(source_oid=pinned, rebased_onto=current)
