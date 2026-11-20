@@ -1,15 +1,25 @@
 ---
 name: bbx-plan-max
 description: >-
-  当用户输入 /bbx-plan-max，或在 /plan 模式明确要求 Astra 核验计划时激活。默认以 medium 做一次只读双栏评审，重度跨系统架构演进可显式提高档位。
+  当用户输入 /bbx-plan-max，或在 /plan 模式明确要求 Astra 核验计划时激活。按用户指定或主控自适应选定的档位做一次只读双栏评审。
 ---
 
 # BBX V8.0 Astra 单发计划核验（`/bbx-plan-max`）
 
-仅在用户显式触发时运行。日常核验用 `--effort medium` 单发点射。仅重度跨系统架构演进按需显式传 `--effort high` 或 `--effort max`。禁止自动多轮追 `PASS`。
+仅在用户显式触发时执行一次只读核验。禁止自动多轮追 `PASS`。
 
-```bash
-~/.gemini/config/plugins/codex-blackbox/runtime/codex-bridge.sh run-plan-audit "$repo_dir" "$plan_artifact_path" "$audit_out_file" --effort medium
+用户显式指定 `low`、`medium`、`high`、`xhigh` 或 `max` 时按该档执行。未指定时，主控按模块规模、跨模块耦合度与风险面自动选档。启动时用一句话告知所选档位及原因，无需追问。
+
+- `low` 用于边界清晰的单文件、文档或配置微改。
+- `medium` 用于契约稳定的常规 1~2 个模块开发。
+- `high` 用于跨多编队并行切片、公开接口或状态结构演进。
+- `xhigh` 用于高风险并发锁竞态、沙箱隔离边界、底层协议或复杂核心算法重构。
+- `max` 用于极端全域重构。
+
+调用时显式传 `--effort <level>`，将 `<level>` 替换为选定档位。底层 `codex-bridge.sh` 省略 `--effort` 时仍沿用原默认值。
+
+```text
+~/.gemini/config/plugins/codex-blackbox/runtime/codex-bridge.sh run-plan-audit "$repo_dir" "$plan_artifact_path" "$audit_out_file" --effort <level>
 ```
 
 - 🔴 `feasibility_gaps` 由主控直接修正计划中的硬伤。

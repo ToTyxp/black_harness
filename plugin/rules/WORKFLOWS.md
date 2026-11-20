@@ -34,5 +34,8 @@ description: BBX V8.0 runbook for the Chief Architect to dispatch isolated squad
 
 ## 4. 双轨只读审查
 
-- **Astra 单席**。`reviewer` 和 `plan-audit` 默认 `--effort medium` 单发点射，重度跨系统架构演进可显式用 `--effort high` 或 `--effort max`。禁止自动多轮追 `PASS`。仅用户显式要求 `/bbx-plan-max` 或在 `/plan` 中明确要求核验时审计划。🔴 `feasibility_gaps` 由主控直接修正，涉及编码时按动码边界执行。🔵 `horizon_tradeoffs` 附「未来收益 vs 当下代价」交用户拍板。
+- **Astra 单席**。`reviewer` 和 `plan-audit` 均只运行一次，禁止自动多轮追 `PASS`。`reviewer` 省略 `--effort` 时底层桥接沿用默认 `medium`，重度跨系统架构演进可显式提高审查档位。
+  - 仅用户显式要求 `/bbx-plan-max` 或在 `/plan` 中明确要求核验时审计划。用户显式指定 `low`、`medium`、`high`、`xhigh` 或 `max` 时按该档执行。未指定时，主控按模块规模、跨模块耦合度与风险面自动选档。启动时用一句话告知所选档位及原因，无需追问。调用时显式传 `--effort <level>`。
+  - `low` 用于边界清晰的单文件、文档或配置微改。`medium` 用于契约稳定的常规 1~2 个模块开发。`high` 用于跨多编队并行切片、公开接口或状态结构演进。`xhigh` 用于高风险并发锁竞态、沙箱隔离边界、底层协议或复杂核心算法重构。`max` 用于极端全域重构。
+  - 🔴 `feasibility_gaps` 由主控直接修正，涉及编码时按动码边界执行。🔵 `horizon_tradeoffs` 附「未来收益 vs 当下代价」交用户拍板。
 - **手工 Astra × Carbon 双席盲审**。日常零自动触发。用户显式手工触发后，主控报出待审范围与两席思考档位，经用户二次确认才在目标工作树外的 `scratch/` 并发启动两席。各自的输入和输出也放在 `scratch/`，两席独立只读审阅同一范围，互不读取对方结果。主控汇总「共同硬伤（🔴）+ 独立演进期权（🔵）」精简对比表交用户拍板。

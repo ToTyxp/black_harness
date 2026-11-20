@@ -29,5 +29,7 @@
 
 ## 4. 只读审查
 
-- Astra `reviewer` 和 `plan-audit` 默认 `--effort medium` 单发点射，重度跨系统架构演进可显式用 `--effort high` 或 `--effort max`。禁止自动多轮追 `PASS`。计划核验由用户显式触发。
+- Astra `reviewer` 和 `plan-audit` 均只运行一次，禁止自动多轮追 `PASS`。`reviewer` 省略 `--effort` 时底层桥接沿用默认 `medium`，重度跨系统架构演进可显式提高审查档位。
+- 计划核验仅由用户显式触发。用户显式指定 `low`、`medium`、`high`、`xhigh` 或 `max` 时按该档执行。未指定时，主控按模块规模、跨模块耦合度与风险面自动选档。启动时用一句话告知所选档位及原因，无需追问。调用时显式传 `--effort <level>`。
+- `low` 用于边界清晰的单文件、文档或配置微改。`medium` 用于契约稳定的常规 1~2 个模块开发。`high` 用于跨多编队并行切片、公开接口或状态结构演进。`xhigh` 用于高风险并发锁竞态、沙箱隔离边界、底层协议或复杂核心算法重构。`max` 用于极端全域重构。
 - `feasibility_gaps` 由主控直接修正，涉及编码时按动码边界执行。`horizon_tradeoffs` 附「未来收益 vs 当下代价」交用户拍板，采纳后纳入计划。手工 Astra × Carbon 双席盲审按 `WORKFLOWS.md` 的触发与确认流程执行。

@@ -128,6 +128,22 @@ class TestV8Rules(unittest.TestCase):
         self.assertIn("本轮干了什么事", skill_text)
         self.assertNotIn("ask_question", skill_text)
 
+    def test_plan_audit_selects_and_announces_one_of_five_effort_levels(self):
+        for path in ("skills/bbx-plan-max/SKILL.md", "rules/GEMINI.md", "rules/WORKFLOWS.md"):
+            with self.subTest(path=path):
+                text = (PLUGIN_ROOT / path).read_text(encoding="utf-8")
+                self.assertRegex(text, r"用户显式指定[^。]*`low`[^。]*`medium`[^。]*`high`[^。]*`xhigh`[^。]*`max`[^。]*按该档执行")
+                self.assertRegex(text, r"未指定时，主控[^。]*模块规模[^。]*跨模块耦合度[^。]*风险面[^。]*自动选档")
+                self.assertRegex(text, r"启动时[^。]*一句话[^。]*告知[^。]*档位[^。]*原因[^。]*无需追问")
+                self.assertIn("`--effort <level>`", text)
+                self.assertIn("禁止自动多轮追 `PASS`", text)
+                for level, criterion in (
+                    ("low", "单文件"), ("medium", "1~2 个模块"), ("high", "公开接口"),
+                    ("xhigh", "沙箱隔离"), ("max", "全域重构"),
+                ):
+                    with self.subTest(level=level):
+                        self.assertRegex(text, rf"`{level}`[^。\n]*{criterion}")
+
     def test_workflow_requires_confirmation_for_both_review_seats(self):
         text = (PLUGIN_ROOT / "rules" / "WORKFLOWS.md").read_text(encoding="utf-8")
         self.assertRegex(text, r"Astra × Carbon[^\n]*显式手工触发[^\n]*待审范围与两席思考档位[^\n]*二次确认")

@@ -59,7 +59,7 @@ Chief Architect 可拆出 ≥ 2 个无重叠 `Allowed Scope` 时正交默认齐�
 2. 一次性审验 `<wt>/.task-tmp/receipt.json` 和新增提交链，检查范围、职责拆分及 `acceptance_checks` 的实测读数。
 3. 审出真实缺陷时，编写 `kind: "review_delta"` 且带 `findings` 的派工，调用 `~/.gemini/config/plugins/codex-blackbox/runtime/codex-bridge.sh resume-worker <tier> <codex_session_id> <wt> <dispatch_delta_json>`。由编码员追加 `review-fix` 提交和能捕获该缺陷的最小回归测试。
 
-Astra 只读 `reviewer` 和 `plan-audit` 默认 `--effort medium` 单发点射，禁止自动多轮追 `PASS`。重度跨系统架构演进可显式用 `--effort high` 或 `--effort max`。调用方显式指定输出 Schema 时按该结构返回。双栏评审的 `feasibility_gaps` 由主控直接修正，涉及编码时按范围派编队。`horizon_tradeoffs` 附「未来收益 vs 当下代价」由主控交用户拍板。
+Astra 只读 `reviewer` 和 `plan-audit` 均只运行一次，禁止自动多轮追 `PASS`。`reviewer` 省略 `--effort` 时底层桥接沿用默认 `medium`，重度跨系统架构演进可显式提高审查档位。`plan-audit` 由用户显式触发，主控按用户指定或 `/bbx-plan-max` 的五档规则选档，启动时告知档位及原因，并显式传 `--effort <level>`。调用方显式指定输出 Schema 时按该结构返回。双栏评审的 `feasibility_gaps` 由主控直接修正，涉及编码时按范围派编队。`horizon_tradeoffs` 附「未来收益 vs 当下代价」由主控交用户拍板。
 
 ## 自治处理 exit 73 和 exit 79
 
