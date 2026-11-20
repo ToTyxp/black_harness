@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Map host lifecycle tool outcomes to telemetry classifications."""
 
+from pathlib import Path
 import re
+import shlex
 
 SUBAGENT_READONLY_TOOLS = {
     "read_file",
@@ -44,58 +46,103 @@ def _map_stop_reason_to_enum_action(term_reason: str) -> str:
     return mapping.get(low, "stop_other")
 
 
+SCRIPT_COMPONENTS = {
+    "codex-bridge.sh": "codex_bridge",
+    "worktree.sh": "worktree",
+    "verify-module.sh": "verify_module",
+    "assemble-candidate.sh": "assemble_candidate",
+    "prepare-candidate.sh": "prepare_candidate",
+    "promote-candidate.sh": "promote_candidate",
+}
+BENIGN_TOOL_ERRORS = (
+    "file does not exist", "target content not found", "greater than endline", "is mid-turn",
+)
+
+
+def _script_command(cmd):
+    lexer = shlex.shlex(cmd.strip(), posix=True, punctuation_chars='();<>|&\n`')
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        return []
+    if any(word and set(word) <= set(lexer.punctuation_chars) for word in words):
+        return []
+
+    while words:
+        target = words[0]
+        name = Path(target).name
+        if re.match(r"[a-zA-Z_][a-zA-Z0-9_]*=", target):
+            words = words[1:]
+        elif name == "env":
+            words = words[1:]
+            while words and words[0] in ("-i", "--ignore-environment"):
+                words = words[1:]
+            if words[:1] == ["--"]:
+                words = words[1:]
+        elif name in ("sh", "bash", "zsh"):
+            words = words[1:]
+            while words and re.fullmatch(r"-[eluvx]+", words[0]):
+                words = words[1:]
+            if words[:1] == ["--"]:
+                words = words[1:]
+            break
+        else:
+            break
+    name = Path(words[0]).name if words else ""
+    return [name, *words[1:]] if name in SCRIPT_COMPONENTS else []
+
+
+def classify_bridge_outcome(rc, err_str="") -> tuple[bool, str]:
+    if rc == 0:
+        return False, "NONE"
+    if rc == 79:
+        return True, "SOL_COMPACTION_ESCALATION"
+    if rc == 75 or "CODEX_UPSTREAM_TIMEOUT" in err_str:
+        return True, "CODEX_UPSTREAM_TIMEOUT"
+    return True, "GATE_NONZERO_EXIT"
+
+
 def classify_post_tool(tool_name: str, args: dict, err_str: str, reported_exit=None) -> tuple[str, str, int, bool, str]:
-    cmd = str(args.get("CommandLine") or "")
-    path_arg = str(args.get("Path") or args.get("TargetFile") or "")
+    if type(reported_exit) is int:
+        rc = reported_exit
+    else:
+        match = re.search(r"exit (?:status |code )?(\d+)", err_str, re.I)
+        rc = int(match.group(1)) if match else int(bool(err_str))
 
     comp = "other"
     act = _map_tool_to_enum_action(tool_name)
-    if tool_name == "invoke_subagent" and str(args.get("TypeName") or "") == "bbx-squad-lead":
+    if tool_name == "invoke_subagent" and args.get("TypeName") == "bbx-squad-lead":
         act = "squad_lead_run"
+
     if tool_name == "run_command":
-        for key, cname in (
-            ("codex-bridge.sh", "codex_bridge"),
-            ("worktree.sh", "worktree"),
-            ("verify-module.sh", "verify_module"),
-            ("assemble-candidate.sh", "assemble_candidate"),
-            ("prepare-candidate.sh", "prepare_candidate"),
-            ("promote-candidate.sh", "promote_candidate"),
-        ):
-            if key in cmd:
-                comp = cname
-                break
+        argv = _script_command(str(args.get("CommandLine") or ""))
+        if argv:
+            comp = SCRIPT_COMPONENTS[argv[0]]
+            subcommand = argv[1] if len(argv) > 1 else ""
+            if comp == "codex_bridge":
+                if subcommand in ("run-worker", "resume-worker") and argv[2:3] in (["sol"], ["astra"]):
+                    act = f"{argv[2]}_worker_run"
+                elif subcommand in ("run-reviewer", "resume-reviewer"):
+                    act = "reviewer_run"
+                elif subcommand == "run-plan-audit":
+                    act = "plan_audit_run"
+                elif subcommand == "probe":
+                    act = "pool_probe"
+            elif comp == "worktree" and rc == 0:
+                act = {"recast": "recast_worktree", "land-agile": "agile_land"}.get(subcommand, act)
+
+    if rc == 0 and tool_name in DIRECT_EDIT_TOOLS:
+        path_arg = str(args.get("Path") or args.get("TargetFile") or "")
+        if path_arg.endswith("recast-notes.md"):
+            comp, act = "worktree", "recast_notes_written"
 
     if comp == "codex_bridge":
-        for commands, action in (
-            (("run-worker sol", "resume-worker sol"), "sol_worker_run"),
-            (("run-worker astra", "resume-worker astra"), "astra_worker_run"),
-            (("run-reviewer", "resume-reviewer"), "reviewer_run"),
-            (("run-plan-audit",), "plan_audit_run"),
-            ((" probe",), "pool_probe"),
-        ):
-            if any(command in cmd for command in commands):
-                act = action
-                break
-
-    if err_str or (type(reported_exit) is int and reported_exit):
-        m_rc = re.search(r"exit (?:status |code )?(\d+)", err_str, re.I)
-        rc = reported_exit if type(reported_exit) is int and reported_exit else int(m_rc.group(1)) if m_rc else 1
-        if comp == "codex_bridge" and rc in (73, 79):
-            anomaly = "APPROVAL_GRAYZONE_ESCALATION" if rc == 73 else "SOL_COMPACTION_ESCALATION"
-            return comp, act, rc, True, anomaly
-        if comp == "codex_bridge" and (rc == 75 or "CODEX_UPSTREAM_TIMEOUT" in err_str):
-            return comp, act, rc, True, "CODEX_UPSTREAM_TIMEOUT"
-        atype = "GATE_NONZERO_EXIT" if comp != "other" else "TOOL_EXEC_ERROR"
-        return comp, act, rc, True, atype
-
-    # Exit 0 friction anomalies & non-anomaly telemetry counters (fixes be914786 R5 Sol blindspot!):
-    if tool_name in DIRECT_EDIT_TOOLS and path_arg.endswith("recast-notes.md"):
-        return "worktree", "recast_notes_written", 0, True, "RECAST_ROUND"
-    if tool_name == "run_command" and "worktree.sh" in cmd and " recast " in f" {cmd} ":
-        return "worktree", "recast_worktree", 0, True, "RECAST_ROUND"
-    if tool_name == "run_command" and "worktree.sh" in cmd and " land-agile " in f" {cmd} ":
-        return "worktree", "agile_land", 0, False, "NONE"
-    if act == "astra_worker_run":
-        return comp, act, 0, True, "ASTRA_ESCALATION"
-
-    return comp, act, 0, False, "NONE"
+        anomaly, kind = classify_bridge_outcome(rc, err_str)
+    elif rc == 0 or (comp == "other" and any(text in err_str.lower() for text in BENIGN_TOOL_ERRORS)):
+        anomaly, kind = False, "NONE"
+    else:
+        anomaly, kind = True, "TOOL_EXEC_ERROR" if comp == "other" else "GATE_NONZERO_EXIT"
+    return comp, act, rc, anomaly, kind

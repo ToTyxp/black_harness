@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import time
 
-from bbx_pool_home import PROFILE_READER, PROFILE_WORKER
+from bbx_pool_home import PROFILE_READER, PROFILE_WORKER, worker_tmpdir
 from bbx_pool_policy import APPROVAL_METHODS, ApprovalPolicy, SessionState, operation
 from bbx_pool_rpc import RpcError
 
@@ -23,7 +23,6 @@ ACTIONS = {
     "sol": "sol_worker_run", "astra": "astra_worker_run",
     "reviewer": "reviewer_run", "plan-audit": "plan_audit_run",
 }
-ANOMALIES = {73: "APPROVAL_GRAYZONE_ESCALATION", 75: "CODEX_UPSTREAM_TIMEOUT", 79: "SOL_COMPACTION_ESCALATION"}
 PROMPTS = Path(__file__).resolve().parent / "prompts"
 OUTPUT_EVENTS = {
     "item/commandExecution/outputDelta", "item/fileChange/outputDelta",
@@ -67,8 +66,6 @@ class Turn:
         self.turn_id = None
         self.turn_sent = False
         self.terminal = False
-        self.interrupt_finished = False
-        self.pending_approval = None
         self.state = None
         self.rc = 0
         self.rollout = ""
@@ -85,7 +82,7 @@ class Turn:
         self.tool_exec_sec = 0.0
         self.metrics = dict.fromkeys((
             "output_tokens", "compaction_count", "subagent_spawns", "approval_green",
-            "approval_red", "approval_gray", "suppressed_output_bytes",
+            "approval_red", "suppressed_output_bytes",
         ), 0)
         self.metrics.update(requested_tier=self.tier, resolved_tier="unknown", effort=self.effort)
         self.started = time.monotonic()
@@ -115,6 +112,8 @@ class Turn:
                 "permissions": self.profile, "developerInstructions": instructions(self.readonly),
                 "config": {"model_reasoning_effort": self.effort, **({"project_doc_max_bytes": 0} if self.readonly else {})},
             }
+            if not self.readonly:
+                params["config"]["shell_environment_policy"] = {"set": {"TMPDIR": str(worker_tmpdir(self.cwd))}}
             if resume:
                 params.update(threadId=self.sid, excludeTurns=True)
                 if self.sid in self.rpc.routes:
@@ -135,10 +134,8 @@ class Turn:
             self.rpc.routes[self.sid] = self.queue
             attached = True
             self.state = self.state or SessionState(self.config, self.sid, self.cwd)
-            self.rc = self.state.begin(self.role, resume)
+            self.state.begin(self.role, resume)
             self.metrics["compaction_count"] = self.state.data.get("compaction_count", 0)
-            if self.rc:
-                return self.result()
             params = {
                 "threadId": self.sid, "input": [{"type": "text", "text": self.prompt}],
                 "effort": self.effort, "serviceTier": self.tier,
@@ -149,18 +146,12 @@ class Turn:
             response = await self.rpc.call("turn/start", params)
             self.turn_id = response["turn"]["id"]
             await self.events()
-            if self.pending_approval is not None:
-                await self.interrupt()
-                if self.terminal:
-                    self.state.escalate(self.pending_approval)
-                else:
-                    self.rc = 75
             return self.result()
         except (OSError, RpcError, TimeoutError, KeyError):
             self.rc = 75 if self.turn_sent else 69
             return self.result(fallback=not self.turn_sent)
         finally:
-            if self.turn_sent and not self.terminal and not self.interrupt_finished:
+            if self.turn_sent and not self.terminal:
                 await self.interrupt()
             if attached:
                 self.rpc.routes.pop(self.sid, None)
@@ -181,7 +172,7 @@ class Turn:
 
     async def interrupt(self):
         try:
-            # The turn can complete after the decline and before the interrupt request is processed.
+            # The turn can complete before the interrupt request is processed.
             with suppress(RpcError, TimeoutError):
                 await self.rpc.call("turn/interrupt", {"threadId": self.sid, "turnId": self.turn_id}, timeout=5)
             async with asyncio.timeout(5):
@@ -196,7 +187,6 @@ class Turn:
                         self.terminal = turn["id"] == self.turn_id
         except (TimeoutError, OSError):
             await self.rpc.close()
-        self.interrupt_finished = True
 
     def handle(self, message):
         method = message["method"]
@@ -274,12 +264,5 @@ class Turn:
             return
         op = operation(method, params, self.cwd)
         tier = self.policy.classify(op)
-        if tier == "gray":
-            grant = self.state.take_grant(op)
-            if grant:
-                tier = "green" if grant == "approve" else "red"
-            else:
-                self.pending_approval = op
-                self.rc = 73
         self.metrics["approval_" + tier] += 1
         self.rpc.respond(message, tier == "green")

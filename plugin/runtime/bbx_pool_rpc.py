@@ -7,7 +7,7 @@ import itertools
 import json
 
 from bbx_pool_home import child_environment, codex_flags
-from bbx_pool_policy import APPROVAL_METHODS, approval_response
+from bbx_pool_policy import APPROVAL_METHODS, PERMISSIONS, approval_response
 
 MESSAGE_LIMIT = 16 * 1024 * 1024
 RPC_TIMEOUT = 20
@@ -57,10 +57,11 @@ class AppServer:
     def respond(self, message, accepted=False):
         method = message["method"]
         response = {"id": message["id"]}
-        if method in APPROVAL_METHODS:
+        if method == PERMISSIONS:
+            permissions = (message.get("params") or {}).get("permissions") if accepted else None
+            response["result"] = {"permissions": permissions or {}}
+        elif method in APPROVAL_METHODS:
             response["result"] = approval_response(method, accepted)
-        elif method == "item/permissions/requestApproval":
-            response["result"] = {"permissions": {}, "scope": "turn"}
         else:
             response["error"] = {"code": -32601, "message": "Unsupported BBX request"}
         self.send(response)

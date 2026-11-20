@@ -58,6 +58,11 @@ def private_dir(path):
     return path
 
 
+def worker_tmpdir(cwd):
+    scratch = private_dir(Path(cwd).resolve() / ".task-tmp")
+    return private_dir(scratch / ".tmp")
+
+
 def lock_file(path, nonblocking=False):
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     stream = os.fdopen(fd, "rb+")

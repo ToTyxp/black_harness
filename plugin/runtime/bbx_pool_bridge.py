@@ -10,9 +10,10 @@ import sys
 import time
 
 from bbx_codex_pool import control
-from bbx_pool_home import PROFILE_READER, PROFILE_WORKER, codex_flags, get_config_dir, read_json, write_private
+from bbx_hook_events import classify_bridge_outcome
+from bbx_pool_home import PROFILE_READER, PROFILE_WORKER, codex_flags, get_config_dir, read_json, worker_tmpdir, write_private
 from bbx_pool_policy import SessionState
-from bbx_pool_turn import ACTIONS, ANOMALIES, instructions, role_settings
+from bbx_pool_turn import ACTIONS, instructions, role_settings
 from bbx_schema import HEX40_RE, SchemaError, validate_receipt_envelope
 from telemetry_store import append_event, compact_line, latest_probe_metrics, summarize_probe_stats
 
@@ -40,6 +41,8 @@ def exec_arguments(codex, home, cwd, role, effort, session, output, schema):
     ]
     if readonly:
         command += ["-c", "project_doc_max_bytes=0"]
+    else:
+        command += ["-c", "shell_environment_policy.set.TMPDIR=" + json.dumps(str(worker_tmpdir(cwd)), ensure_ascii=False)]
     if schema:
         command += ["--output-schema", str(schema)]
     if session:
@@ -52,8 +55,8 @@ def fallback(args, home):
     metrics = {"pool_hit": False, "requested_tier": tier, "effort": effort, "resolved_tier": "unknown"}
     if args.session:
         state = SessionState(Path(get_config_dir()), args.session, args.cwd)
-        if state.data.get("pending") or state.data.get("compaction_escalated"):
-            return (73 if state.data.get("pending") else 79), "", metrics
+        if state.data.get("compaction_escalated"):
+            return 79, "", metrics
     measured = args.output.with_name("fallback_metrics.json")
     env = dict(os.environ, CODEX_INITIAL_SESSION_ID=args.session, BBX_FALLBACK_METRICS=str(measured))
     command = exec_arguments(args.codex, home, args.cwd, args.role, args.effort, args.session, args.output, args.schema)
@@ -67,11 +70,11 @@ def fallback(args, home):
     return result.returncode, rollout, {**metrics, **measured_data}
 
 
-def record(action, rc, elapsed, workspace="", rollout="", metrics=None, astra=False):
+def record(action, rc, elapsed, workspace="", rollout="", metrics=None, err_str=""):
+    is_anomaly, anomaly = classify_bridge_outcome(rc, err_str)
     try:
-        anomaly = ANOMALIES.get(rc, "GATE_NONZERO_EXIT" if rc else "ASTRA_ESCALATION" if astra else "NONE")
         append_event(
-            component="codex_bridge", action=action, exit_code=rc, is_anomaly=anomaly != "NONE",
+            component="codex_bridge", action=action, exit_code=rc, is_anomaly=is_anomaly,
             anomaly_type=anomaly, workspace=workspace, codex_rollout=rollout,
             duration_ms=round(elapsed * 1000), metrics=metrics,
         )
@@ -112,9 +115,10 @@ def run(args):
         sid = args.sid_out.read_text().strip()
         if len(sid) == 36 and all(ch in "0123456789abcdefABCDEF-" for ch in sid):
             rollout = str(next(home.glob(f"sessions/*/*/*/rollout-*{sid}.jsonl"), ""))
-    record(ACTIONS[args.role], rc, time.monotonic() - start, args.cwd, rollout, metrics, args.role == "astra")
+    record(ACTIONS[args.role], rc, time.monotonic() - start, args.cwd, rollout, metrics)
     if rc:
-        name = ANOMALIES.get(rc, "CODEX_RUN_FAILED")
+        _, anomaly = classify_bridge_outcome(rc)
+        name = "CODEX_RUN_FAILED" if anomaly == "GATE_NONZERO_EXIT" else anomaly
         print(f"[{name}] exit {rc}", file=sys.stderr)
     return rc
 

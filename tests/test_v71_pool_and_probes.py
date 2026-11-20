@@ -24,16 +24,20 @@ PLUGIN = ROOT / "plugin"
 RUNTIME = PLUGIN / "runtime"
 sys.path.insert(0, str(RUNTIME))
 
-from bbx_pool_home import prepare_home
+from bbx_hook_events import classify_post_tool
+from bbx_pool_bridge import record
+from bbx_pool_home import prepare_home, worker_tmpdir
 from bbx_pool_policy import ApprovalPolicy, operation
 from bbx_pool_turn import Turn
 from telemetry_store import to_outbound_allowlist_record
 
 POOL_LAUNCHER = """
+from contextlib import suppress
 import importlib.util
 import os
 from pathlib import Path
 import sys
+import tempfile
 
 real_pool = Path(os.environ["TEST_REAL_POOL"])
 sys.path.insert(0, str(real_pool.parent))
@@ -45,15 +49,31 @@ pool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pool)
 pool.__file__ = __file__
 install(pool)
+transport_root = Path(os.environ["TMPDIR_HOST"])
+
+def fixture_socket_location(config):
+    # The file transport can keep its endpoint under the test's temporary root.
+    directory = tempfile.mkdtemp(prefix="bbx-pool-", dir=transport_root)
+    return Path(directory) / pool.SOCKET_NAME
+
+def fixture_remove_socket(path, config):
+    if path.parent.parent == transport_root and path.name == pool.SOCKET_NAME:
+        path.unlink(missing_ok=True)
+        with suppress(FileNotFoundError):
+            path.parent.rmdir()
+
+pool.socket_location = fixture_socket_location
+pool.remove_socket = fixture_remove_socket
 control = pool.control
 
 if __name__ == "__main__":
     sys.exit(pool.main())
 """
 APPROVAL = "item/commandExecution/requestApproval"
+PERMISSIONS = "item/permissions/requestApproval"
 STREAM = "intermediate command output\n" * 500
 FAKE_CODEX = r'''#!/usr/bin/env python3
-import json, os, sys, time, uuid
+import json, os, sys, uuid
 from pathlib import Path
 
 root = Path(os.environ["FAKE_ROOT"])
@@ -97,13 +117,12 @@ def finish(ctx, status="completed"):
              "phase": "final_answer", "text": ctx["final"]})
     note("turn/completed", ctx, turn={"id": ctx["tid"], "status": status, "items": []})
 
-def approval(ctx, command):
+def approval(ctx, method, **request):
     rid = "server-" + str(uuid.uuid4())
-    waiting[rid] = ctx
-    note_method = "item/commandExecution/requestApproval"
-    send(id=rid, method=note_method, params={
+    waiting[rid] = ctx, method
+    send(id=rid, method=method, params={
         "threadId":ctx["sid"], "turnId":ctx["tid"], "itemId":"cmd",
-        "cwd":ctx["cwd"], "command":command,
+        "cwd":ctx["cwd"], **request,
     })
 
 for line in sys.stdin:
@@ -142,7 +161,9 @@ for line in sys.stdin:
             print("intermediate codex diagnostic", file=sys.stderr)
             finish(ctx)
         elif text.startswith("approval "):
-            approval(ctx, text.removeprefix("approval "))
+            approval(ctx, "item/commandExecution/requestApproval", command=text.removeprefix("approval "))
+        elif text.startswith("permissions "):
+            approval(ctx, "item/permissions/requestApproval", permissions=json.loads(text.removeprefix("permissions ")))
         elif text.startswith("compact"):
             count = int(text.split()[-1])
             for num in range(count):
@@ -160,22 +181,17 @@ for line in sys.stdin:
             finish(ctx)
     elif method == "turn/interrupt":
         send(id=req_id, result={})
-        hold = root / "hold-interrupt"
-        if hold.exists():
-            (root / "interrupt-ack").touch()
-            while hold.exists():
-                time.sleep(.01)
         finish(turns[(params["threadId"], params["turnId"])], "interrupted")
     elif method == "thread/unsubscribe":
         send(id=req_id, result={"status":"unsubscribed"})
     elif req_id in waiting:
-        ctx = waiting.pop(req_id)
-        if msg.get("result", {}).get("decision") == "accept":
-            ctx["final"] = "accepted"
-            finish(ctx)
-        elif not (root / "hold-interrupt").exists():
-            ctx["final"] = "denied"
-            finish(ctx)
+        ctx, request_method = waiting.pop(req_id)
+        result = msg["result"]
+        if request_method == "item/permissions/requestApproval":
+            ctx["final"] = json.dumps(result)
+        else:
+            ctx["final"] = "accepted" if result.get("decision") == "accept" else "denied"
+        finish(ctx)
 '''
 
 
@@ -222,7 +238,7 @@ class TestTurnMetrics(unittest.TestCase):
 
 class TestPoolAndProbes(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="bbx-pool-test-", dir="/tmp")
+        self.temp = tempfile.TemporaryDirectory(prefix="bbx-pool-test-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.config = self.root / ("config-" + "long" * 20)
@@ -250,7 +266,8 @@ class TestPoolAndProbes(unittest.TestCase):
         self.reg = self.root / "worker-meta.json"
         self.reg.write_text("{}")
         self.env = dict(
-            os.environ, CODEX_BIN=str(self.fake), CODEX_HOME=str(self.source), TMPDIR_HOST=str(self.root),
+            os.environ, CODEX_BIN=str(self.fake), CODEX_HOME=str(self.source),
+            TMPDIR=str(self.root), TMPDIR_HOST=str(self.root),
             CODEX_BLACKBOX_CONFIG_DIR=str(self.config), CODEX_BLACKBOX_LOG_DIR=str(self.root / "logs"),
             FAKE_ROOT=str(self.root), CODEX_MAX_WALL_SEC="5", CODEX_IDLE_TIMEOUT_SEC="3",
             TEST_WT_META=json.dumps({"repo_real": str(self.host_repo), "common_git": str(self.root),
@@ -293,6 +310,8 @@ resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
 
     def check_socket_bind(self):
         probe = self.root / "socket-probe"
+        if len(os.fsencode(probe)) > 90:
+            return False
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as test:
                 test.bind(str(probe))
@@ -362,6 +381,7 @@ resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
         self.assertEqual([value for key, value in model.items() if key.startswith("include_")], [False] * 3)
         config = tomllib.loads((home / "config.toml").read_text())
         self.assertEqual(config["default_permissions"], "bbx_isolated")
+        self.assertEqual(config["shell_environment_policy"], {"inherit": "core"})
         self.assertEqual(config["agents"], {"max_depth": 1, "max_threads": 3})
         filesystem = config["permissions"]["bbx_isolated"]["filesystem"]
         self.assertEqual(filesystem["~/.codex"], "none")
@@ -409,6 +429,11 @@ resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
         review = next(item for item in starts if item["approvalPolicy"] == "never")
         self.assertEqual((sol["serviceTier"], sol["permissions"]), ("ultrafast", "bbx_isolated"))
         self.assertEqual((astra["serviceTier"], astra["config"]["model_reasoning_effort"]), ("fast", "max"))
+        tmp = self.target / ".task-tmp" / ".tmp"
+        for worker in (sol, astra):
+            self.assertEqual(worker["approvalPolicy"], "on-request")
+            self.assertEqual(worker["config"]["shell_environment_policy"], {"set": {"TMPDIR": str(tmp)}})
+        self.assertEqual(stat.S_IMODE(tmp.stat().st_mode), 0o700)
         self.assertEqual(review["permissions"], "bbx_readonly")
         self.assertEqual(review["config"], {"model_reasoning_effort": "medium", "project_doc_max_bytes": 0})
         self.assertIn("BBX V7.2", sol["developerInstructions"])
@@ -424,8 +449,8 @@ resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
         self.assertNotIn(str(self.root), json.dumps(stats))
         state = json.loads((self.config / "pool_state.json").read_text())
         path = Path(state["socket_path"])
-        self.assertLessEqual(len(os.fsencode(path)), 90)
         if self.native_transport:
+            self.assertLessEqual(len(os.fsencode(path)), 90)
             self.assertTrue(stat.S_ISSOCK(path.stat().st_mode))
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
@@ -437,74 +462,79 @@ resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
         self.assertEqual((resumed.returncode, resumed.stdout), (0, "final review again"), resumed.stderr)
         resume = self.rpc("thread/resume")[-1]["params"]
         self.assertEqual((resume["permissions"], resume["approvalPolicy"]), ("bbx_readonly", "never"))
+        self.assertEqual(resume["config"], review["config"])
+        self.assertFalse((self.reader_target / ".task-tmp").exists())
 
-    def test_approval_escalation_consumes_matching_captain_decisions_once(self):
-        green = self.worker("approval cat file.txt")
-        self.assertEqual((green.returncode, green.stdout), (0, "accepted"), green.stderr)
+    def test_approval_allows_non_red_workers_and_denies_red_or_reader(self):
+        tmp = self.target / ".task-tmp" / ".tmp"
+        first = self.worker("approval python3 lint.py")
+        self.assertEqual((first.returncode, first.stdout), (0, "accepted"), first.stderr)
         sid = self.session()
-        for command in ("git push origin main", "sudo true", f"cat {self.host_repo}/settings"):
-            result = self.worker("approval " + command, sid)
-            self.assertEqual((result.returncode, result.stdout), (0, "denied"), result.stderr)
+        for command in ("python3 -m unittest", "rm -rf build/test-output"):
+            with self.subTest(command=command):
+                result = self.worker("approval " + command, sid)
+                self.assertEqual((result.returncode, result.stdout), (0, "accepted"), result.stderr)
+        red_commands = (
+            "git push origin main", "sudo true", f"cat {self.host_repo}/settings",
+            "cat ../wt-other/file.txt", f"rm -rf {self.root}/outside", 'rm -rf "$HOME/foo"',
+        )
+        for command in red_commands:
+            with self.subTest(command=command):
+                result = self.worker("approval " + command, sid)
+                self.assertEqual((result.returncode, result.stdout), (0, "denied"), result.stderr)
         reviewer = self.bridge_command("run-reviewer", self.reader_target, self.task("approval cat file.txt"))
         self.assertEqual((reviewer.returncode, reviewer.stdout), (0, "denied"), reviewer.stderr)
-        command = "approval python3 lint.py"
-        gray = self.worker(command, sid)
-        self.assertEqual(gray.returncode, 73, gray.stderr)
-        scratch = self.target / ".task-tmp"
-        pending = json.loads((scratch / "pending-approval.json").read_text())
-        ticket = {"request_id": pending["request_id"], "command_sha256": pending["command_sha256"],
-                  "decision": "approve"}
-        decision = scratch / "captain-approval-decision.json"
-        for key in ("request_id", "command_sha256"):
-            mismatch = {**ticket, key: "0" * len(ticket[key])}
-            decision.write_text(json.dumps(mismatch))
-            self.assertEqual(self.worker(command, sid).returncode, 73)
-            self.assertEqual(json.loads(decision.read_text()), mismatch)
-        decision.write_text(json.dumps(ticket))
-        approved = self.worker(command, sid)
-        self.assertEqual((approved.returncode, approved.stdout), (0, "accepted"), approved.stderr)
-        self.assertFalse(decision.exists())
-        self.assertEqual(self.worker(command, sid).returncode, 73)
-        decision.write_text(json.dumps(ticket))
-        self.assertEqual(self.worker(command, sid).returncode, 73)
-        pending = json.loads((scratch / "pending-approval.json").read_text())
-        decision.write_text(json.dumps({"request_id": pending["request_id"],
-                                        "command_sha256": pending["command_sha256"], "decision": "deny"}))
-        denied = self.worker(command, sid)
-        self.assertEqual((denied.returncode, denied.stdout), (0, "denied"), denied.stderr)
-        self.assertFalse(decision.exists())
-        self.assertEqual(self.stats()["approval_green"], 2)
-        self.assertEqual(self.stats()["approval_red"], 5)
-        self.assertEqual(self.stats()["approval_gray"], 2)
-        self.assertEqual(self.rpc("thread/resume")[-1]["params"]["permissions"], "bbx_isolated")
+        stats = self.stats()
+        self.assertEqual(stats["approval_green"], 3)
+        self.assertEqual(stats["approval_red"], len(red_commands) + 1)
+        self.assertFalse(self.rpc("turn/interrupt"))
+        resume = self.rpc("thread/resume")[-1]["params"]
+        self.assertEqual((resume["permissions"], resume["approvalPolicy"]), ("bbx_isolated", "on-request"))
+        self.assertEqual(resume["config"]["shell_environment_policy"], {"set": {"TMPDIR": str(tmp)}})
 
-    def test_review_delta_pending_published_only_after_terminal_interrupt(self):
-        scratch = self.target / ".task-tmp"
-        scratch.mkdir()
-        pending = scratch / "pending-approval.json"
-        decision = scratch / "captain-approval-decision.json"
-        decision.write_text('{"decision":"approve"}')
-        hold = self.root / "hold-interrupt"
-        hold.touch()
-        with subprocess.Popen(
-            ["sh", str(self.bridge), "run-worker", "sol", str(self.target), self.task("approval python3 lint.py")],
-            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        ) as worker:
-            try:
-                ack = self.root / "interrupt-ack"
-                deadline = time.monotonic() + 4
-                while not ack.exists() and time.monotonic() < deadline:
-                    time.sleep(.01)
-                self.assertTrue(ack.exists())
-                self.assertFalse(pending.exists())
-                self.assertTrue(decision.exists())
-            finally:
-                hold.unlink()
-                _, diagnostic = worker.communicate(timeout=10)
-            self.assertEqual(worker.returncode, 73, diagnostic)
-        self.assertTrue(pending.exists())
-        self.assertFalse(decision.exists())
-        self.assertEqual(self.worker("approval python3 lint.py", self.session()).returncode, 73)
+    def test_permissions_request_returns_requested_non_red_permissions(self):
+        allowed = {"network": {"enabled": True}, "fileSystem": {"write": [str(self.target / "output")]}}
+        cases = (
+            (allowed, allowed),
+            ({"fileSystem": {"read": [str(self.host_repo / "README.md")]}}, {}),
+            ({"fileSystem": {"entries": [{"path": {"type": "path", "path": str(self.target / ".git")},
+                                         "access": "read"}]}}, {}),
+        )
+        for requested, expected in cases:
+            with self.subTest(requested=requested):
+                result = self.worker("permissions " + json.dumps(requested))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"permissions": expected})
+        reviewer = self.bridge_command("run-reviewer", self.reader_target, self.task("permissions " + json.dumps(allowed)))
+        self.assertEqual(reviewer.returncode, 0, reviewer.stderr)
+        self.assertEqual(json.loads(reviewer.stdout), {"permissions": {}})
+        stats = self.stats()
+        self.assertEqual((stats["approval_green"], stats["approval_red"]), (1, 3))
+
+    def test_legacy_pending_session_resumes_in_pool_and_fallback(self):
+        first = self.worker("hello")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        sid = self.session()
+        state = self.config / "pool-sessions" / f"{sid}.json"
+        original = json.loads(state.read_text())
+        legacy = {**original, "pending": {"request_id": "old"}, "grant": {"decision": "deny"}}
+        state.write_text(json.dumps(legacy))
+        resumed = self.worker("approval python3 lint.py", sid)
+        self.assertEqual((resumed.returncode, resumed.stdout), (0, "accepted"), resumed.stderr)
+        self.assertEqual(json.loads(state.read_text()), original)
+
+        state.write_text(json.dumps(legacy))
+        self.stop_pool()
+        (self.root / "rpc-disabled").touch()
+        tmp = self.target / ".task-tmp" / ".tmp"
+        tmp.rmdir()
+        resumed = self.worker("hello", sid)
+        self.assertEqual((resumed.returncode, resumed.stdout), (0, "fallback-final"), resumed.stderr)
+        argv = json.loads((self.root / "exec_args.json").read_text())
+        self.assertIn("resume", argv)
+        self.assertIn(sid, argv)
+        self.assertIn("shell_environment_policy.set.TMPDIR=" + json.dumps(str(tmp)), argv)
+        self.assertEqual(stat.S_IMODE(tmp.stat().st_mode), 0o700)
 
     def test_review_delta_probe_stats_checks_health_and_projects_pool(self):
         cold = self.stats()
@@ -525,23 +555,45 @@ resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
             self.assertEqual(result.stdout, "")
             marker.unlink()
 
-    def test_policy_reloads_red_roots_and_allows_loopback_and_read_only_caches(self):
+    def test_policy_reloads_deny_roots_and_checks_destructive_rm_targets(self):
+        self.enterContext(patch("bbx_pool_policy.Path.home", return_value=self.root / "home"))
         policy = ApprovalPolicy(self.config, self.target, self.host_repo, False)
         cwd = str(self.target)
         outside = self.root / "cache"
         outside.mkdir()
         cmd = operation(APPROVAL, {"command": f"cat {outside}/index"}, cwd)
-        self.assertEqual(policy.classify(cmd), "gray")
-        settings = self.config / "approval_policy.json"
-        settings.write_text(json.dumps({"read_only_roots": [str(outside)]}))
         self.assertEqual(policy.classify(cmd), "green")
-        settings.write_text(json.dumps({"deny_roots": [str(outside)], "read_only_roots": [str(outside)]}))
+        settings = self.config / "approval_policy.json"
+        settings.write_text(json.dumps({"deny_roots": [str(outside)]}))
         self.assertEqual(policy.classify(cmd), "red")
-        net = operation(APPROVAL, {"networkApprovalContext": {"host": self.gateway["bind_host"]}}, cwd)
+        net = operation(PERMISSIONS, {"permissions": {"network": {"enabled": True}}}, cwd)
         self.assertEqual(policy.classify(net), "green")
         sibling = self.root / "wt-other"
         sibling.mkdir()
-        self.assertEqual(policy.classify(operation(APPROVAL, {"command": f"cat {sibling}/x"}, cwd)), "red")
+        with patch.dict(os.environ, CODEX_BLACKBOX_LOG_DIR=str(self.root / "logs")):
+            for command in (
+                f"cat {sibling}/x", "cat .git/config", "cat ~/.aws/credentials",
+                f"cat {self.config}/config.toml", f"cat {self.root}/logs/events.jsonl",
+                "rm -rf /", "rm -rf ~", 'rm -rf "$HOME"', "rm -rf ../escape", "rm -rf .",
+                f"rm -rf {self.target}", "rm -rf -- -folder/../../escape",
+                ["sh", "-lc", "rm -rf ../escape"], "true && /bin/rm -rf ../escape",
+                "env -i rm -rf ../escape", "cd .. && rm -rf child",
+            ):
+                with self.subTest(command=command):
+                    self.assertEqual(policy.classify(operation(APPROVAL, {"command": command}, cwd)), "red")
+        self.assertEqual(policy.classify(operation(APPROVAL, {"command": "rm -rf -- -folder"}, cwd)), "green")
+
+    def test_worker_tmpdir_rejects_symlinks_at_both_levels(self):
+        scratch = self.target / ".task-tmp"
+        scratch.symlink_to(self.reader_target, target_is_directory=True)
+        with self.assertRaises(OSError):
+            worker_tmpdir(self.target)
+        self.assertFalse((self.reader_target / ".tmp").exists())
+        scratch.unlink()
+        scratch.mkdir()
+        (scratch / ".tmp").symlink_to(self.reader_target, target_is_directory=True)
+        with self.assertRaises(OSError):
+            worker_tmpdir(self.target)
 
     def test_sol_second_compaction_interrupts_and_resume_raises_budget(self):
         first = self.worker("compact 1")
@@ -574,46 +626,6 @@ resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
         while (self.config / "pool_state.json").exists() and time.monotonic() < deadline:
             time.sleep(.02)
         self.assertFalse(json.loads(self.pool_command("status").stdout)["running"])
-
-    def test_hook_captain_scope_effort_and_escalation_events(self):
-        control = PLUGIN / "scripts" / "bbx_ctl.py"
-        bridge = RUNTIME / "codex-bridge.sh"
-        sid = "04b1b4bd-6f40-47e5-a1f7-462a0f2678dc"
-
-        def hook(event, command, role="worker", **fields):
-            payload = {
-                "hookEventName": event, "lastUserInput": f"[SUBAGENT_LOCK role={role} task=orders wt={self.target}]",
-                "toolCall": {"name": "run_command", "args": {"CommandLine": command}},
-                **fields,
-            }
-            result = subprocess.run([sys.executable, "-B", str(PLUGIN / "scripts" / "plugin_hook.py")],
-                                    cwd=self.target, env=self.env, input=json.dumps(payload),
-                                    capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            return json.loads(result.stdout)
-
-        decision = (f"{control} pool-decision --workspace {self.target} --session-id {sid} "
-                    f"--request-id {'1' * 32} --command-sha256 {'2' * 64} approve")
-        self.assertEqual(hook("PreToolUse", decision)["decision"], "deny")
-        self.assertEqual(hook("PreToolUse", decision, "squad_lead")["decision"], "allow")
-        foreign = decision.replace(str(self.target), str(self.reader_target))
-        self.assertEqual(hook("PreToolUse", foreign, "squad_lead")["decision"], "deny")
-        reviewed = self.target / "review.md"
-        reviewed.touch()
-        for mode in ("run-reviewer", "run-plan-audit"):
-            command = f"{bridge} {mode} --effort medium {self.target} {reviewed}"
-            self.assertEqual(hook("PreToolUse", command, "reviewer")["decision"], "allow")
-            self.assertEqual(hook("PreToolUse", command.replace("medium", "invalid"), "reviewer")["decision"], "deny")
-        for mode, extra in (("run-reviewer", ""), ("resume-reviewer", f"{sid} "), ("run-plan-audit", "")):
-            for target, prompt in ((".", reviewed), (self.target, reviewed.name)):
-                command = f"{bridge} {mode} {extra}{target} {prompt}"
-                self.assertEqual(hook("PreToolUse", command, "reviewer")["decision"], "deny")
-        hook("PostToolUse", f"{bridge} run-worker sol", error="exit status 73")
-        hook("PostToolUse", f"{bridge} resume-worker sol", toolResponse={"exitCode": 79})
-        events = [json.loads(line) for path in (self.root / "logs" / "events").glob("*.jsonl")
-                  for line in path.read_text().splitlines()]
-        self.assertEqual([event["anomaly_type"] for event in events if event["exit_code"] in (73, 79)],
-                         ["APPROVAL_GRAYZONE_ESCALATION", "SOL_COMPACTION_ESCALATION"])
 
     def test_worker_lock_and_dispatch_summary(self):
         running = subprocess.Popen(
@@ -659,6 +671,8 @@ resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
         argv = json.loads((self.root / "exec_args.json").read_text())
         self.assertIn('service_tier="fast"', argv)
         self.assertIn('model_reasoning_effort="medium"', argv)
+        self.assertFalse(any(arg.startswith("shell_environment_policy.set.TMPDIR=") for arg in argv))
+        self.assertFalse((self.reader_target / ".task-tmp").exists())
         self.assertIn("view_image", argv)
         self.assertIn("image_generation", argv)
         self.assertTrue(any(arg.startswith("model_catalog_json=") for arg in argv))
@@ -757,3 +771,75 @@ resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
             Path(directory).chmod(0o700)
             for name in files:
                 (Path(directory) / name).chmod(0o600)
+
+
+class TestTelemetryClassification(unittest.TestCase):
+    def test_bridge_outcomes_match_hook_events(self):
+        bridge = 'TAG="audit run" env TAG2=verify sh "/opt/BBX Plugin/codex-bridge.sh"'
+        cases = (
+            ("run-worker sol", "sol_worker_run", 70, "exit status 70", "GATE_NONZERO_EXIT"),
+            ("resume-worker sol", "sol_worker_run", 78, "exit code 78", "GATE_NONZERO_EXIT"),
+            ("run-worker sol", "sol_worker_run", 1, "exit 1", "GATE_NONZERO_EXIT"),
+            ("run-worker sol", "sol_worker_run", 75, "exit status 75", "CODEX_UPSTREAM_TIMEOUT"),
+            ("run-worker sol", "sol_worker_run", 1, "CODEX_UPSTREAM_TIMEOUT", "CODEX_UPSTREAM_TIMEOUT"),
+            ("resume-worker sol", "sol_worker_run", 79, "exit 79", "SOL_COMPACTION_ESCALATION"),
+            ("run-worker astra", "astra_worker_run", 0, "exit 79 CODEX_UPSTREAM_TIMEOUT", "NONE"),
+            ("resume-worker sol", "sol_worker_run", 0, "", "NONE"),
+            ("resume-reviewer", "reviewer_run", 0, "", "NONE"),
+            ("run-plan-audit", "plan_audit_run", 0, "", "NONE"),
+            ("probe", "pool_probe", 0, "", "NONE"),
+            ("probe", "pool_probe", 78, "last result was exit 0", "GATE_NONZERO_EXIT"),
+        )
+        with patch("bbx_pool_bridge.append_event") as append:
+            for subcommand, action, rc, error, kind in cases:
+                with self.subTest(subcommand=subcommand, rc=rc, error=error):
+                    args = {"CommandLine": f"{bridge} {subcommand} task"}
+                    event = classify_post_tool("run_command", args, error, reported_exit=rc)
+                    expected = ("codex_bridge", action, rc, rc != 0, kind)
+                    self.assertEqual(event, expected)
+                    if error and rc and subcommand != "probe":
+                        self.assertEqual(classify_post_tool("run_command", args, error), expected)
+                    record(action, rc, 0, err_str=error)
+                    row = append.call_args.kwargs
+                    self.assertEqual(
+                        tuple(row[key] for key in ("component", "action", "exit_code", "is_anomaly", "anomaly_type")),
+                        expected,
+                    )
+
+    def test_shell_target_and_immediate_subcommand_control_classification(self):
+        cases = (
+            ("grep recast worktree.sh", "other", "run_command"),
+            ('python3 -c "print(\'worktree.sh recast\')"', "other", "run_command"),
+            ('sh -c "worktree.sh recast"', "other", "run_command"),
+            ("echo recast && worktree.sh recast", "other", "run_command"),
+            ("worktree.sh recast | cat", "other", "run_command"),
+            ("worktree.sh recast\nprintf done", "other", "run_command"),
+            ("bash worktree.sh recast", "worktree", "recast_worktree"),
+            ("zsh worktree.sh land-agile", "worktree", "agile_land"),
+            ('worktree.sh create "recast later"', "worktree", "run_command"),
+            ('codex-bridge.sh run-worker other "run-worker sol"', "codex_bridge", "run_command"),
+            ("verify-module.sh orders", "verify_module", "run_command"),
+            ("assemble-candidate.sh orders", "assemble_candidate", "run_command"),
+            ("prepare-candidate.sh orders", "prepare_candidate", "run_command"),
+            ("promote-candidate.sh orders", "promote_candidate", "run_command"),
+        )
+        for cmd, component, action in cases:
+            with self.subTest(command=cmd):
+                result = classify_post_tool("run_command", {"CommandLine": cmd}, "exit code 1", reported_exit=0)
+                self.assertEqual(result, (component, action, 0, False, "NONE"))
+        notes = classify_post_tool("write_to_file", {"TargetFile": "task/recast-notes.md"}, "")
+        self.assertEqual(notes, ("worktree", "recast_notes_written", 0, False, "NONE"))
+
+    def test_only_known_other_tool_errors_are_suppressed(self):
+        for error in ("File does not exist", "target content not found", "StartLine is greater than EndLine",
+                      "Agent is mid-turn"):
+            with self.subTest(error=error):
+                self.assertEqual(classify_post_tool("read_file", {}, error), ("other", "read_tool", 1, False, "NONE"))
+        self.assertEqual(
+            classify_post_tool("read_file", {}, "exit code 2: connection reset"),
+            ("other", "read_tool", 2, True, "TOOL_EXEC_ERROR"),
+        )
+        self.assertEqual(
+            classify_post_tool("run_command", {"CommandLine": "verify-module.sh orders"}, "file does not exist"),
+            ("verify_module", "run_command", 1, True, "GATE_NONZERO_EXIT"),
+        )
