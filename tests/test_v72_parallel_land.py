@@ -456,6 +456,124 @@ class TestParallelLand(RuntimeTestCase):
         review = json.loads((self.ledger / "reviews" / f"{tip}.json").read_text())
         self.assertEqual(review["commits"], [tip])
 
+    def test_landing_and_retries_clean_only_refs_at_the_landed_step_tip(self):
+        module = "self-clean"
+        wt = self.create(module)
+        sibling = self.create("sibling")
+        tip = self.commit_step(wt, module, "src/self_clean.py", "Delivery\n")
+        files = self.landing_files(module, [tip], ["src/**"])
+        imported = f"refs/bbx/imported/parallel/{module}"
+        candidate = f"refs/bbx/candidates/{files[2].stem}"
+        self.assert_success(self.worktree("import-steps", wt))
+        self.assert_success(self.land(wt, files))
+        self.assertEqual(self.git("for-each-ref", "refs/bbx/"), "")
+        for kept, obsolete in ((candidate, imported), (imported, candidate)):
+            self.git("update-ref", kept, self.base)
+            self.git("update-ref", obsolete, tip)
+            self.assert_success(self.land(wt, files))
+            self.assertEqual(self.git("for-each-ref", "--format=%(refname) %(objectname)", "refs/bbx/"),
+                             f"{kept} {self.base}\n")
+
+        self.assert_success(self.worktree("land-agile", wt, *files[:2], "--cleanup"))
+        self.assertFalse(wt.exists())
+        self.assertTrue(sibling.exists())
+        self.assert_success(self.worktree("cleanup", sibling))
+        self.assertFalse(wt.parent.exists())
+
+    def gc_inventory(self, *options):
+        result = json.loads(self.assert_success(self.worktree("gc", *options)))
+        self.assertEqual(result.keys(), {"clones", "refs", "removed_clones", "removed_refs"})
+        return result
+
+    def test_gc_only_removes_clean_live_deliveries_and_safe_refs(self):
+        first, replay, source = self.parallel_steps("src/gc_first.py", "src/gc_second.py")
+        landed_wt = replay.parent / "wt-first"
+        files = self.landing_files("second", [source], ["src/gc_second.py"])
+        self.assert_success(self.land(replay, files))
+        self.assertNotEqual(self.git("rev-parse", TARGET).strip(), source)
+        (landed_wt / ".task-tmp" / "fixture.log").write_text("Internal metadata\n")
+        fresh = self.create("fresh")
+        at_landed_tip = Path(self.assert_success(
+            self.worktree("create", "parallel", "at-landed-tip", first, repo=self.child),
+        ).strip())
+        pending = self.create("pending")
+        pending_oid = self.commit_step(pending, "pending", "src/pending.py", "Pending\n")
+        self.assert_success(self.worktree("import-steps", pending))
+
+        retired_branch = "refs/heads/feat/retired"
+        retired = self.create("retired", "--target-branch", retired_branch)
+        retired_oid = self.commit_step(retired, "retired", "src/retired.py", "Retired\n")
+        self.assert_success(self.land(retired, self.landing_files("retired", [retired_oid], ["src/retired.py"])))
+        self.git("update-ref", "-d", retired_branch, retired_oid)
+        merged = {"refs/bbx/imported/gc/merged": first, "refs/bbx/candidates/gc-replayed": source}
+        kept = {
+            "refs/bbx/imported/parallel/pending": pending_oid,
+            "refs/bbx/candidates/gc-retired": retired_oid,
+            "refs/bbx/ready/gc": first,
+            "refs/bbx/recast-archive/gc": first,
+        }
+        for ref, oid in {**merged, **kept}.items():
+            self.git("update-ref", ref, oid)
+        before = self.gc_inventory()
+        self.assertEqual({row["wt_real"] for row in before["clones"] if row["reclaimable"]},
+                         {str(landed_wt), str(replay)})
+        self.assertEqual({row["ref"] for row in before["refs"] if row["reclaimable"]}, set(merged))
+        self.assertEqual(before["removed_clones"], [])
+        self.assertEqual(before["removed_refs"], [])
+        self.assertFalse((self.config / "wt-locks").exists())
+        retained = (fresh, at_landed_tip, pending, retired)
+        self.assertTrue(all(wt.exists() for wt in (landed_wt, replay, *retained)))
+
+        after = self.gc_inventory("--apply")
+        self.assertEqual(set(after["removed_clones"]), {str(landed_wt), str(replay)})
+        self.assertEqual(set(after["removed_refs"]), set(merged))
+        for wt in (landed_wt, replay):
+            self.assertFalse(wt.exists())
+            self.assertTrue(all(not path.exists() for path in self.registrations(wt)))
+        self.assertTrue(all(wt.exists() for wt in retained))
+        self.assertEqual(set(self.git("for-each-ref", "--format=%(refname)", "refs/bbx/").splitlines()), kept.keys())
+
+    def test_gc_preserves_landed_workers_with_staging_dirt_or_locks(self):
+        module = "gc-locked"
+        wt = self.create(module)
+        tip = self.commit_step(wt, module, "src/gc_locked.py", "Landed\n")
+        self.assert_success(self.land(wt, self.landing_files(module, [tip], ["src/**"])))
+        locks = self.config / "wt-locks"
+        locks.mkdir()
+        bridge_lock = locks / f"{hashlib.sha1(os.fsencode(wt)).hexdigest()}.lock"
+        step_lock = wt / ".task-tmp" / "step-repo.git" / ".bbx-step.lock"
+
+        def preserved():
+            result = self.gc_inventory("--apply")
+            self.assertEqual(result["clones"], [{"wt_real": str(wt), "reclaimable": False}])
+            self.assertEqual(result["removed_clones"], [])
+            self.assertTrue(wt.exists())
+
+        for path in (bridge_lock, step_lock):
+            with self.subTest(lock=path.name), path.open("a+b") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                preserved()
+        dirty = wt / "baseline.txt"
+        clean = dirty.read_bytes()
+        dirty.write_text("Uncommitted edit\n")
+        preserved()
+        self.step(wt, "add", "baseline.txt")
+        dirty.write_bytes(clean)
+        preserved()
+        self.step(wt, "reset", "--", "baseline.txt")
+        note = wt / "user-note.txt"
+        note.write_text("Untracked business file\n")
+        preserved()
+        note.unlink()
+        later = self.commit_step(wt, module, "src/gc_later.py", "Unlanded step\n")
+        preserved()
+        self.step(wt, "update-ref", "refs/stash", later)
+        self.step(wt, "reset", "--hard", tip)
+        preserved()
+        self.step(wt, "update-ref", "-d", "refs/stash", later)
+        self.assertEqual(self.gc_inventory("--apply")["removed_clones"], [str(wt)])
+        self.assertFalse(wt.parent.exists())
+
     def test_recast_keeps_notes_when_baseline_prevents_restoring_their_path(self):
         wt = self.create("notes-path")
         directory = wt / "baseline.txt"

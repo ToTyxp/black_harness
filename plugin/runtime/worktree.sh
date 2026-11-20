@@ -7,7 +7,9 @@ exec python3 -B - "$SCRIPT_DIR" "$@" <<'PY'
 import argparse
 from contextlib import contextmanager, ExitStack, nullcontext
 import datetime as dt
+import errno
 import fcntl
+from functools import cache
 import hashlib
 import json
 import os
@@ -644,6 +646,17 @@ def can_reuse_landing_head(repo, dispatch, receipt, pinned):
     )
 
 
+def delete_ref_at(repo, ref, oid):
+    if schema._git_ref_oid(str(repo), ref) != oid:
+        return False
+    result = subprocess.run(
+        ["git", "-C", str(repo), "update-ref", "--no-deref", "-d", ref, oid], capture_output=True,
+    )
+    if result.returncode and schema._git_ref_oid(str(repo), ref) == oid:
+        result.check_returncode()
+    return result.returncode == 0
+
+
 def land(repo, args):
     wt = Path(args.wt_dir).resolve()
     dispatch = schema.validate_dispatch_envelope(read_json(args.dispatch_file), repo_dir=str(repo))
@@ -694,24 +707,152 @@ def land(repo, args):
             if current != base:
                 marker.update(source_oid=pinned, rebased_onto=current)
             schema._atomic_write_json(str(marker_path), marker)
+        for obsolete in (imported_ref(meta), candidate):
+            delete_ref_at(repo, obsolete, pinned)
         if args.cleanup:
             remove_worker(repo, wt)
     print(f"LANDED_AGILE={landed}")
 
 
-def remove_worker(repo, wt):
+def remove_worker(repo, wt, *, drop_registration=False):
     if wt.exists():
         registration(repo, wt)
         shutil.rmtree(wt)
-    index = Path(schema.get_config_dir()) / "wt-index" / metadata_path(repo, wt).name
-    index.unlink(missing_ok=True)
-    git(repo, "worktree", "prune")
+    path = metadata_path(repo, wt)
+    index_path(path).unlink(missing_ok=True)
+    if wt.parent.parent == repo_runs(repo):
+        try:
+            wt.parent.rmdir()
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                raise
+    if drop_registration:
+        path.unlink()
+    else:
+        git(repo, "worktree", "prune")
 
 
 def cleanup(repo, args):
     wt = managed_path(Path(args.wt_dir).resolve(), repo)
     with schema.acquire_shared_locks(str(repo)):
         remove_worker(repo, wt)
+
+
+def registered_workers(repo, ledger):
+    for path in sorted((ledger / "worktrees").glob("*.json")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            meta = read_json(path)
+            wt = managed_path(Path(meta["wt_real"]), repo)
+            if (
+                wt.parent.parent == repo_runs(repo) and wt.parent.name == meta["run_id"]
+                and wt.name == f"wt-{meta['module_id']}" and meta["repo_real"] == str(repo)
+                and path == metadata_path(repo, wt) and wt.is_dir()
+            ):
+                yield wt, meta, path.stem
+        except (schema.SchemaError, OSError, ValueError, KeyError, TypeError):
+            continue
+
+
+def landed_tips(ledger, is_live):
+    tips = set()
+    for path in (ledger / "landed").glob("*.json"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            marker = read_json(path)
+            landed = marker["landed_oid"]
+            if schema.HEX40_RE.fullmatch(landed) and is_live(landed):
+                tips.add(landed)
+                source = marker.get("source_oid")
+                if isinstance(source, str) and schema.HEX40_RE.fullmatch(source):
+                    tips.add(source)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return tips
+
+
+def clean_landed_worker(wt, meta, step_git, landed, is_live):
+    pinned = step_tip(step_git)
+    git_dir = wt / ".git"
+    if pinned == meta["k_sha"] or pinned not in landed or git_dir.is_symlink() or not git_dir.is_dir():
+        return False
+    clone_head = schema._git_ref_oid(str(wt), "HEAD^{commit}")
+    if not clone_head or clone_head not in (meta["k_sha"], pinned):
+        return False
+    if schema._git_ref_oid(str(step_git), "HEAD^{commit}", is_bare=True) != pinned:
+        return False
+    for ref in git_text(step_git, "for-each-ref", "--format=%(refname)").splitlines():
+        if ref == "refs/heads/step":
+            continue
+        oid = schema._git_ref_oid(str(step_git), f"{ref}^{{commit}}", is_bare=True)
+        if oid and oid != pinned and not is_live(oid) and not schema._is_ancestor(str(step_git), oid, pinned):
+            return False
+
+    base = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false"]
+    clone = [*base, "-C", str(wt)]
+    step = [*base, f"--git-dir={step_git}", f"--work-tree={wt}"]
+    staged = [*clone, "diff", "--cached", "--name-only", "--no-ext-diff", "--ignore-submodules=none", "-z", "HEAD", "--"]
+    if subprocess.check_output(staged):
+        return False
+    # Sparse or assume-unchanged entries can hide worktree edits from Git status.
+    flags = subprocess.check_output([*step, "ls-files", "-v", "-z"]).split(b"\0")
+    if any(entry[:1] == b"S" or entry[:1].islower() for entry in flags):
+        return False
+    return not (
+        subprocess.check_output([*step, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"])
+        or subprocess.check_output([*step, "ls-files", "--others", "-z", "--", ".", ":(top,exclude).task-tmp"], cwd=wt)
+    )
+
+
+def gc_workers(repo, ledger, landed, is_live, apply, inventory):
+    locks_dir = Path(schema.get_config_dir()) / "wt-locks"
+    for wt, meta, key in registered_workers(repo, ledger):
+        entry = {"wt_real": str(wt), "reclaimable": False}
+        inventory["clones"].append(entry)
+        if locks_dir.is_symlink():
+            continue
+        with ExitStack() as locks:
+            try:
+                if apply:
+                    locks_dir.mkdir(exist_ok=True)
+                locks.enter_context(file_lock(locks_dir / f"{key}.lock", blocking=False, create=apply))
+                step_git = locks.enter_context(locked_step_repo(wt, blocking=False, create=apply))
+                entry["reclaimable"] = clean_landed_worker(wt, meta, step_git, landed, is_live)
+            except (schema.SchemaError, OSError, subprocess.CalledProcessError, KeyError):
+                continue
+            if apply and entry["reclaimable"]:
+                remove_worker(repo, wt, drop_registration=True)
+                inventory["removed_clones"].append(str(wt))
+
+
+def gc(repo, args):
+    inventory = {"clones": [], "refs": [], "removed_clones": [], "removed_refs": []}
+    with schema.acquire_shared_locks(str(repo)):
+        ledger = Path(schema._repo_common_git(str(repo))) / "gate-receipts"
+        branch_rows = git_text(repo, "for-each-ref", "--format=%(objectname) %(symref)", "refs/heads/").splitlines()
+        heads = {oid for oid, symref in (row.split(" ", 1) for row in branch_rows) if not symref}
+
+        @cache
+        def is_live(oid):
+            return any(subprocess.run(
+                ["git", "--no-replace-objects", "-C", str(repo), "merge-base", "--is-ancestor", oid, head],
+                capture_output=True,
+            ).returncode == 0 for head in heads)
+
+        landed = landed_tips(ledger, is_live)
+        gc_workers(repo, ledger, landed, is_live, args.apply, inventory)
+        refs = git_text(repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/bbx/").splitlines()
+        for row in refs:
+            ref, oid = row.split(" ", 1)
+            reclaimable = ref.startswith(("refs/bbx/imported/", "refs/bbx/candidates/")) and (
+                oid in landed or is_live(oid)
+            )
+            inventory["refs"].append({"ref": ref, "oid": oid, "reclaimable": reclaimable})
+            if args.apply and reclaimable and delete_ref_at(repo, ref, oid):
+                inventory["removed_refs"].append(ref)
+    print(json.dumps(inventory))
 
 
 def error_detail(exc):
@@ -738,6 +879,7 @@ def parse_args():
         ("recast", recast, ("wt_dir", "base_sha")),
         ("land-agile", land, ("wt_dir", "dispatch_file", "receipt_file")),
         ("cleanup", cleanup, ("wt_dir",)),
+        ("gc", gc, ()),
     ):
         command = actions.add_parser(name)
         command.add_argument("repo_dir")
@@ -749,6 +891,8 @@ def parse_args():
                 command.add_argument(operand)
         if name in ("child-merge", "land-agile"):
             command.add_argument("--cleanup", action="store_true")
+        if name == "gc":
+            command.add_argument("--apply", action="store_true")
         if name == "create":
             command.add_argument("--target-branch")
             command.add_argument("--goal", default="")
