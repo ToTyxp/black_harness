@@ -1,23 +1,34 @@
-# BBX (`black_harness` / `codex-blackbox` V7.0) — 双模自治编队与强类型黑盒母仓
+# BBX (`codex-blackbox` V8.0)
 
-本仓库是原生 Antigravity 全局插件 **`codex-blackbox`** 的源码与对抗自检母仓，实现：
+原生 Antigravity 全局黑盒编队总控插件母仓：以 **单一敏捷内核 + 「主（`main`）→ 子（`feat/*`）→ 孙（`wt-*`）」三级分支隔离** 驱动 `Chief Architect` 与 `Carbon + Sol` 自治编队并行交付。
 
-1. **双模同构（新项目默认 `agile` 敏捷 MVP 档 + `strict` 严谨契约封板档）**：
-   - **三层全域编队解耦**：主对话 `Chief Carbon` 仅管全局地图与最终合流；具体编码切片交由原生子代理 **`bbx-squad-lead`（`Carbon` 队长 + `Sol` 编码手）** 在 `--no-local` 物理隔离克隆内自治闭环。
-   - **极速线性原子历史 + 按错留测**：内置步进库 `0.01s` 本地钩子与宿主隔离区单 OID 解包复核，强制三行微卡片正文（`Intent / Approach / Verify`）与独立代理 Git 身份，废除单提交压扁；敏捷模式下剔除凑数废话测试，仅将提交前或审查中真实捕获过报错的最小回归用例沉淀入 `tests/`。
-   - **强类型跨智能体协议（零魔法字节硬编码）**：基于 `plugin/schemas/{dispatch,receipt}.schema.json`（传仓内冻结路径指针 + 静态 `AGENTS.md` 置顶命中前缀缓存 + 原生 `codex --output-schema` 强约束实测读数）。
-2. **人机命令分家 + 常驻 `BBX Control` 面板**：输入框敲 `/bbx` 仅保留 **3 个人工特勤入口**（立项、派工、验票全部沉入内部子代理与 `plugin/runtime/`）：
+## 核心特性
 
-| 斜杠命令 | 职责定位 | 核心入口 |
+- **三级分支零污染并行**：宿主机主目录稳留 `main` 支持多窗口并发；任务在独立子工作区收口，孙克隆步进提交自动线性重放回子分支，仅最终 `child-merge` 乐观纯快进合回 `main` 需人工确认。
+- **清晰主控与工兵边界**：主控负责子分支立骨架、`≤ 2` 文件确定性微手术、活文档短路对账与 E2E 收口；复杂业务派发物理隔离 `--no-local` 编队，内置 `0.01s` 暂存门卫硬拦越界与 `> 2 MB` 大资产。
+- **极简二态面板与按需审查**：常驻 `BBX Control` 侧车聚焦 `active / paused` 二态启停与模块总图；保留 `/bbx-plan-max` 单席手术刀审计划与人工二次确认 `Astra × Carbon` 双席盲审。
+
+## 人工斜杠入口
+
+| 命令 | 用途 | 入口 |
 | :--- | :--- | :--- |
-| **`/bbx-panel`** | 打开实时控制台；支持 `agile / strict` 双向切档主干对齐、`pause / resume / scan` 与候选批准 | [SKILL.md](plugin/skills/bbx-panel/SKILL.md) · [bbx_ctl.py](plugin/scripts/bbx_ctl.py) |
-| **`/bbx-plan-max`** | 显式唤醒只读 `GPT-6.2 Astra Max (1M)` 终审实施计划 P0/P1 阻断项 | [SKILL.md](plugin/skills/bbx-plan-max/SKILL.md) · [codex-bridge.sh](plugin/runtime/codex-bridge.sh) |
-| **`/bbx-doctor`** | 读取本地 `0600` 异常工单原现场，在母仓修复自检并追加 `RESOLVE` 发布新快照 | [SKILL.md](plugin/skills/bbx-doctor/SKILL.md) · [resolve_ticket.py](plugin/scripts/resolve_ticket.py) |
+| **`/bbx-panel`** | 打开 `BBX Control` 面板，切换 `pause / resume` 或触发 `scan` 巡检 | [SKILL.md](plugin/skills/bbx-panel/SKILL.md) · [bbx_ctl.py](plugin/scripts/bbx_ctl.py) |
+| **`/bbx-plan-max`** | 按需唤醒只读 Astra 单席核验实施计划（`🔴 feasibility_gaps` + `🔵 horizon_tradeoffs`） | [SKILL.md](plugin/skills/bbx-plan-max/SKILL.md) · [codex-bridge.sh](plugin/runtime/codex-bridge.sh) |
 
-## 验证与发布只读快照
+## 目录速查
+
+- [ARCHITECTURE.md](ARCHITECTURE.md)：全局数据流、10 大黑盒职责边界表与 5 条全局红线
+- `plugin/`：随快照发布的规则（`GEMINI.md` / `WORKFLOWS.md` / `REPO_HYGIENE.md`）、运行库（`runtime/`）、脚本（`scripts/`）、协议（`schemas/`）与侧车（`sidecars/`）
+- `scripts/`：全量对抗自检 [selftest-v6.sh](scripts/selftest-v6.sh)、只读快照发布器 [publish-plugin-release.sh](scripts/publish-plugin-release.sh) 与桌面切换器安装脚本
+- `tests/`：Python 单元与契约回归测试套件
+
+## 常用验证与发布
 
 ```bash
-python3 -m unittest discover -s tests -v
-./scripts/selftest-v6.sh --plugin-root ./plugin
+# 1. 运行全量单元测试与隔离沙箱端到端自检
+python3 -B -m unittest discover -s tests -p "test_*.py"
+sh ./scripts/selftest-v6.sh --plugin-root ./plugin
+
+# 2. 子分支验收获批合入 main 后，导出只读快照并原子热切换全局插件
 ./scripts/publish-plugin-release.sh --enable-timer
 ```
