@@ -3,7 +3,7 @@ trigger: model_decision
 description: Chief Architect runbook for dispatching isolated slices and assembling or promoting strict candidates in the main conversation. Apply when the workspace is active under codex-blackbox.
 ---
 
-# BBX V7.2 主控派工与双模合流规程
+# BBX V7.3 主控派工与双模合流规程
 
 本规程仅约束主对话 Chief Architect。始终通过专用 `bbx-squad-lead` 委派编码切片。严禁调用 `invoke_subagent` 并选择 `self` 执行编码，以隔离主对话上下文。运行库位于 `~/.gemini/config/plugins/codex-blackbox/runtime`。
 
@@ -18,6 +18,7 @@ python3 -B ~/.gemini/config/plugins/codex-blackbox/scripts/bbx_ctl.py status --w
 
 ## 2. 两档共用派工与评审规则
 
+- 队长只负责派工、审验和合流，严禁亲手改写业务源码。只读盲审仅查阅目标文件，严禁改写目标文件。对同一目标工作树并发盲审时，将提示词和输出文件放在目标工作树外，例如父会话 `scratch/`，避免 `exit 78` 快照冲突。
 - **顶层正交默认齐发**。凡可拆出 ≥ 2 个无重叠 `Allowed Scope` 的模块，同一回合批量调用 `worktree.sh create ... --goal "<一句话总目标>"`，并发唤起各自的 `bbx-squad-lead`。各克隆使用同一句总目标 `goal`。少量共享入口胶水先打薄桩或收尾合入，独立编队仍并行。敏捷档由 `land-agile` 将无重叠提交自动线性重放到 `main`。
 - `reviewer` 和 `plan-audit` 默认 `--effort medium` 单发点射，禁止自动多轮追 `PASS`。用户显式要求 `/bbx-plan-max` 或在 `/plan` 中要求核验时才调用计划评审。重度跨系统架构演进可显式用 `--effort high` 或 `--effort max`。`feasibility_gaps` 由主控直接修正，涉及编码时按范围派编队。`horizon_tradeoffs` 附「未来收益 vs 当下代价」交用户拍板。严格档显式指定输出 Schema 时按出票契约执行。
 - Sol 两轮修补未过或 `exit 79` 且压缩额度用尽时，由队长执行 `worktree.sh recast`。需求歧义或切片过大则提纯派工后继续用 Sol。仅在确认高耦合并发或复杂算法死结时，精准点射 Astra 做编码救援。
