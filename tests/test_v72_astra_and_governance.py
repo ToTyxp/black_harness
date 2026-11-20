@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tomllib
 import unittest
@@ -17,16 +18,17 @@ ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_PATHS = [str(ROOT / "plugin" / directory) for directory in ("runtime", "scripts")]
 with patch.object(sys, "path", PLUGIN_PATHS + sys.path):
     from bbx_pool_turn import ROLES, role_settings
-    from bbx_schema import SMELL_RE
+    from bbx_schema import SMELL_RE, validate_dispatch_envelope
 
 
 REVIEWER_PROMPT = "plugin/runtime/prompts/REVIEWER_PROMPT.md"
 POOL_TURN = "plugin/runtime/bbx_pool_turn.py"
+SQUAD_LEAD = "plugin/agents/bbx-squad-lead.md"
 GOVERNANCE_DOCS = (
     "plugin/skills/bbx-plan-max/SKILL.md",
     "plugin/rules/GEMINI.md",
     "plugin/rules/WORKFLOWS.md",
-    "plugin/agents/bbx-squad-lead.md",
+    SQUAD_LEAD,
     "openspec/atlas.md",
 )
 
@@ -136,6 +138,37 @@ class GovernanceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.docs = {path: (ROOT / path).read_text(encoding="utf-8") for path in GOVERNANCE_DOCS}
+
+    def test_captain_has_valid_dispatch_and_synchronizes_scope(self):
+        doc = self.docs[SQUAD_LEAD]
+        match = re.search(r"```json\n(.*?)\n```", doc, re.DOTALL)
+        self.assertIsNotNone(match)
+        dispatch = json.loads(match.group(1))
+        validate_dispatch_envelope(dispatch)
+        self.assertEqual((dispatch["schema"], dispatch["kind"]), ("bbx.dispatch.v1", "initial"))
+        self.assertIsNone(dispatch["codex_session_id"])
+        self.assertEqual(dispatch["expected_head_sha"], dispatch["base_sha"])
+        self.assertTrue(dispatch["intent"] and dispatch["verify_cmd"] and dispatch["acceptance_checks"])
+        self.assertEqual(set(dispatch["scope"]), {"allowed", "protected"})
+        self.assertRegex(doc, r"发信前[^。]*`scope`[^。]*`<wt>/\.task-tmp/scope\.json`[^。]*`allowed`[^。]*`protected`")
+
+    def test_captain_uses_installed_commands_and_handles_bound_gray_zone_requests(self):
+        doc = self.docs[SQUAD_LEAD]
+        runtime = "~/.gemini/config/plugins/codex-blackbox/runtime"
+        for script, subcommands in (
+            ("codex-bridge", ("run-worker", "resume-worker")),
+            ("worktree", ("create", "recast", "land-agile", "import-steps")),
+        ):
+            for subcommand in subcommands:
+                with self.subTest(subcommand=subcommand):
+                    self.assertIn(f"`{runtime}/{script}.sh {subcommand} ", doc)
+        self.assertRegex(doc, r"严禁读取[^。]*`schemas/`[^。]*`runtime/`[^。]*`scripts/`[^。]*源码")
+        gray_zone = re.search(r"^- \*\*`exit 73`[^\n]+", doc, re.MULTILINE)
+        self.assertIsNotNone(gray_zone)
+        decision = gray_zone.group()
+        self.assertRegex(decision, r"pending-approval\.json.*会话绑定.*captain-approval-decision\.json.*resume-worker")
+        for field in ("request_id", "command_sha256", "decision", "approve", "deny"):
+            self.assertIn(f"`{field}`", decision)
 
     def test_orthogonal_squads_start_in_parallel_with_one_goal(self):
         for path, doc in self.docs.items():
