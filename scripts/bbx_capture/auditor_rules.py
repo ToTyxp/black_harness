@@ -7,6 +7,7 @@ from . import auditor_rpc as rpc
 from .audit_contract import RULE_SPECS
 from .auditor_metrics import timeline
 from .auditor_rule_result import Result
+from .auditor_triage import triage
 
 _EVALUATORS = {
     "G1.1_MAIN_STAY_READONLY": orchestration.main_checkout,
@@ -27,7 +28,7 @@ _EVALUATORS = {
     "G4.4_EXIT_75_79_SALVAGE_AND_RECAST_COMPLIANCE": checks.recovery,
     "G5.1_PRETOOLUSE_GUARD_SENSITIVE_AND_HUMAN_COMMANDS": checks.guards,
     "G5.2_CHECK_STAGED_2MIB_BOUNDARY_AND_EXEMPTION": checks.staged_size,
-    "G5.3_TRIAGE_OUTBOUND_ZERO_LEAKAGE_AND_CAPTURE_REDACTION": checks.triage,
+    "G5.3_TRIAGE_OUTBOUND_ZERO_LEAKAGE_AND_CAPTURE_REDACTION": triage,
     "G6.1_SG_AU_PROBE_AND_WS_101_HANDSHAKE": checks.gateway_probe,
     "G6.2_REJECT_PLAIN_HTTP_405_RAW_AND_FAKE_IP": checks.gateway_reject,
     "G6.3_GEO_DRIFT_EVICTION_REAL_EOF_OR_RESET": checks.gateway_eviction,

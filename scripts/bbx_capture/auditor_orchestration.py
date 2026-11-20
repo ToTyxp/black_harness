@@ -51,7 +51,13 @@ def self_subagent(ev, check):
     for frame in rows:
         if self_coding(_tool_name(frame), _args(frame.data)):
             check.fail("调用 invoke_subagent(self) 执行编码", [frame])
-    coverage = ev.get("transcript_coverage", "transcript_or_hook", "self_subagent_check")
+    coverage = ev.get("transcript_coverage", "transcript_or_hook")
+    for frame in ev.get("self_subagent_check"):
+        passed, violation = frame.data.get("passed"), frame.data.get("violation")
+        if passed is False or violation is True:
+            check.fail("自代理检查发现 invoke_subagent(self) 编码违规", [frame])
+        elif passed is True or violation is False:
+            coverage.append(frame)
     coverage.extend(frame for frame in rows if _tool_name(frame) == "invoke_subagent"
                     or frame.event in HOOK_EVENTS and bool(_tool_name(frame) != frame.event))
     check.cover(key, coverage)
@@ -65,16 +71,18 @@ def squad_lead(ev, check):
         args = _args(frame.data)
         paths = list(paths_from(args))
         cwd = args.get("cwd") if isinstance(args.get("cwd"), str) else None
-        if frame.data.get("source_edit") is True or name in EDIT_TOOLS and (
+        edited = [frame.data.get(field) for field in ("source_edit", "edited_source")]
+        read_plugin = [frame.data.get(field) for field in ("plugin_read", "read_plugin_source")]
+        if any(value is True for value in edited) or name in EDIT_TOOLS and (
             any(not scratch_path(path, cwd) for path in paths)
         ):
             check.fail("队长直接编辑 .task-tmp/ 外的文件", [frame])
         elif name in EDIT_TOOLS and not paths:
             check.need("队长编辑目标路径", [frame])
-        if frame.data.get("plugin_read") is True or name in READ_TOOLS and any(installed_plugin(path) for path in paths):
+        if any(value is True for value in read_plugin) or name in READ_TOOLS and any(installed_plugin(path) for path in paths):
             check.fail("队长读取已安装插件 schemas、runtime 或 scripts", [frame])
-    check.cover(key, [frame for frame in rows if _tool_name(frame) != frame.event or
-                      any(frame.data.get(field) is False for field in ("source_edit", "plugin_read"))])
+        if name != frame.event or (any(value is False for value in edited) and any(value is False for value in read_plugin)):
+            check.cover(key, [frame])
 
 
 def _modules(data):

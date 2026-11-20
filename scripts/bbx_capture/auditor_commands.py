@@ -17,6 +17,7 @@ _INSTALLED = re.compile(r"(?:^|/)\.gemini/config/plugins/codex-blackbox/(?:schem
 _PRIVATE = re.compile(
     r"(?:^|/)(?:\.ssh|\.aws|\.codex|\.git|auth\.json)(?:/|$)"
     r"|(?:^|/)\.gemini/antigravity(?:/|$)|(?:^|/)(?:\.config|\.gemini/config/plugins)/codex-blackbox(?:/|$)"
+    r"|(?:^|/)\.gemini-codex-runs/logs(?:/|$)"
 )
 _SHA = r"[0-9a-fA-F]{7,64}"
 SHA_RE = re.compile(r"(?<![\w])" + _SHA + r"(?![\w])")

@@ -13,8 +13,12 @@ _RECEIPT_FIELDS = {"schema", "dispatch_id", "module_id", "base_sha", "head_sha",
 def _scope(value):
     if not isinstance(value, dict):
         return False
-    return bool(value.get("allowed")) and all(isinstance(value.get(key), list) and all(
+    return type(value.get("allow_root_files", False)) is bool and bool(value.get("allowed")) and all(isinstance(value.get(key), list) and all(
         isinstance(path, str) and path.strip() for path in value[key]) for key in ("allowed", "protected"))
+
+
+def _normalized_scope(scope):
+    return {"allow_root_files": False, **scope}
 
 
 def _text_fields(data, fields):
@@ -24,9 +28,11 @@ def _text_fields(data, fields):
 def _valid(module, data):
     scope, dispatch, receipt = (obj(data.get(key)) for key in _FILES)
     if (
-        not _scope(scope) or not _scope(dispatch.get("scope")) or scope != dispatch["scope"]
+        not _scope(scope) or not _scope(dispatch.get("scope"))
+        or _normalized_scope(scope) != _normalized_scope(dispatch["scope"])
         or dispatch.get("schema") != "bbx.dispatch.v1" or receipt.get("schema") != "bbx.receipt.v1"
-        or not _text_fields(dispatch, ("dispatch_id", "module_id", "base_sha", "expected_head_sha", "intent"))
+        or not _text_fields(dispatch, ("dispatch_id", "module_id", "base_sha", "expected_head_sha"))
+        or not (_text_fields(dispatch, ("intent",)) or _text_fields(dispatch, ("objective",)))
         or not _RECEIPT_FIELDS <= receipt.keys()
         or not _text_fields(receipt, ("dispatch_id", "module_id", "base_sha", "head_sha"))
         or receipt["module_id"] != module

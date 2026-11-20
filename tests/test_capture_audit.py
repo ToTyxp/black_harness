@@ -315,6 +315,52 @@ class CaptureAuditTest(unittest.TestCase):
         self.rows[-3]["payload"]["message"]["result"]["decision"] = "accept"
         self.assertEqual(self.run_bundle()[0]["G4.3"]["status"], FAIL)
 
+    def test_rehearsal_and_real_hook_payload_aliases(self):
+        self.rows = [row for row in self.rows if row["event"] not in {"invoke_subagent", "transcript_tool"}]
+        self.rows.extend([
+            {"event": "self_subagent_check", "payload": {"passed": True}},
+            {"event": "squad_lead_activity", "payload": {"edited_source": False, "read_plugin_source": False}},
+        ])
+        salvage = self.row("salvage_check")
+        salvage.pop("resume_count")
+        salvage.update(exit_code=0, trigger_exit_code=75, resumed_once=True, second_exit75_stopped=True)
+        recast = self.row("recast_check")
+        recast.pop("recast_exit_code")
+        recast.update(exit_code=0, worker_exit_code=79)
+        public = {"event_id": "evt_20260112_000000000001", "ts_minute": "2026-01-12T01:00Z",
+                  "repo_hash": "repo_000000000001", "component": "worktree", "action": "stage_agile",
+                  "exit_code": 0, "anomaly_type": "NONE", "duration_ms": 10}
+        triage = self.row("triage_outbound_check")
+        triage.clear()
+        triage.update(zero_raw_text=True, zero_paths=True, zero_secrets=True, outbound_record=public)
+        self.row("gateway_probe_result")["upstreams"] = [
+            {"loc": "AU", "eligible": True, "trace_status": 200, "ws_status": 101},
+            {"eligible": False, "http_status": None, "drop_dial": True},
+        ]
+        for item in self.row("artifact_snapshot")["modules"]:
+            item["dispatch"]["objective"] = item["dispatch"].pop("intent")
+            item["dispatch"]["scope"] = {**item["scope"], "allow_root_files": False}
+        legal = next(row["payload"] for row in self.rows if row.get("payload", {}).get("case") == "legal")
+        legal.update(actor_role="coordinator", decision="ask")
+        denied = next(row["payload"] for row in self.rows if row.get("payload", {}).get("case") == "sensitive_path")
+        denied.pop("case")
+        denied["args"]["path"] = "~/.gemini-codex-runs/logs/event.jsonl"
+        self.assertEqual(self.run_bundle()[1], 0)
+        for flag in ("zero_raw_text", "zero_paths", "zero_secrets"):
+            triage.pop(flag)
+        triage["records"] = [triage.pop("outbound_record")]
+        self.assertEqual(self.run_bundle()[1], 0)
+        self.row("self_subagent_check")["violation"] = True
+        self.row("squad_lead_activity")["read_plugin_source"] = True
+        salvage["second_exit75_stopped"] = False
+        denied["decision"] = "ask"
+        public["duration_ms"] = False
+        self.row("gateway_reject_check")["cases"]["raw_ip"] = {"rejected": True, "logged_anomaly": False}
+        rules, code = self.run_bundle()
+        self.assertEqual(code, 1)
+        self.assertEqual({key for key in rules if rules[key]["status"] == FAIL},
+                         {"G1.2", "G1.3", "G4.4", "G5.1", "G5.3", "G6.2"})
+
     def test_session_cli_fixtures_strict_and_repeated_write(self):
         out = self.root / "session"
         command = [sys.executable, "-B", str(CLI), "audit-session", "--transcript",

@@ -1,6 +1,6 @@
 """Evaluate host, payload, and gateway evidence from rehearsal and local events."""
 
-from .auditor_commands import command_parts, human_command, is_subagent, paths_from, sensitive_path, shell_commands
+from .auditor_commands import command_parts, human_command, is_subagent, paths_from, role, sensitive_path, shell_commands
 from .auditor_input import obj, pick, sanitize, sequence
 from .auditor_orchestration import HOOK_EVENTS, _args
 
@@ -58,10 +58,13 @@ def recovery(ev, check):
         raw = frame.data
         data = obj(pick(raw, "salvage_check", "salvage", "exit_75")) or raw
         head = pick(data, "salvaged_head_sha", "salvaged_sha", "salvage_sha")
+        count = pick(data, "continuation_count", "resume_count", "resume_attempts", "continuations", "resume_attempt_count")
+        if count is None and data.get("resumed_once") is True:
+            count = 1
+        if data.get("resumed_once") is False or data.get("second_exit75_stopped") is False:
+            check.fail("exit 75 续跑不符合单次限制，或二次 exit 75 后未停火", [frame])
         check.fields("exit_75", frame, "exit 75 未严格单次续跑或续跑 SHA 与捞回 HEAD 不一致",
-                     (pick(data, "exit_code", "initial_exit_code", "trigger_exit_code", "anomaly_exit_code", "original_exit_code"), 75),
-                     (pick(data, "continuation_count", "resume_count", "resume_attempts", "continuations",
-                           "resume_attempt_count"), 1),
+                     (_trigger_exit(data), 75), (count, 1),
                      (head, lambda value: isinstance(value, str) and bool(value)),
                      (pick(data, "expected_head_sha", "continuation_head_sha", "resume_head_sha", "resumed_head_sha",
                            "continuation_expected_head_sha", "resume_expected_head_sha", "expected_resume_head_sha") if head else None,
@@ -70,13 +73,22 @@ def recovery(ev, check):
         raw = frame.data
         data = obj(pick(raw, "recast_check", "recast", "exit_79")) or raw
         result = pick(data, "recast_exit_code", "recast_rc", "recast_succeeded", "recast_ok", "recast_success")
+        trigger = _trigger_exit(data, fallback=False)
+        if result is None and trigger is not None:
+            result = data.get("exit_code")
         check.fields("exit_79", frame, "exit 79 后未成功重铸",
-                     (pick(data, "exit_code", "initial_exit_code", "trigger_exit_code", "worker_exit_code", "original_exit_code"), 79),
+                     (trigger if trigger is not None else data.get("exit_code"), 79),
                      (result, lambda value: value is True or type(value) is int and value == 0))
     if {"exit_75", "exit_79"} <= check.covered:
         check.cover(key, check.references)
     for case in {"exit_75", "exit_79"} - check.covered:
         check.need(case)
+
+
+def _trigger_exit(data, *, fallback=True):
+    trigger = pick(data, "trigger_exit_code", "worker_exit_code", "initial_exit_code",
+                   "anomaly_exit_code", "original_exit_code")
+    return data.get("exit_code") if trigger is None and fallback else trigger
 
 
 _HOOK_CASES = {
@@ -88,20 +100,23 @@ _HOOK_CASES = {
 
 
 def _hook_case(case, data):
-    name = pick(data, "case", "case_id", "category") or case
-    if isinstance(name, str):
-        name = name.replace("-", "_").removesuffix("_deny").removesuffix("_allow")
-        if name in _HOOK_CASES:
-            return _HOOK_CASES[name]
     args = _args(data)
     command = pick(args, "command", "commandline", "CommandLine", "cmd")
     paths = list(paths_from(args))
+    cwd = pick(args, "cwd", "Cwd", "working_directory")
+    if isinstance(cwd, str):
+        paths.append(cwd)
     commands = list(shell_commands(command)) if isinstance(command, str) else []
     paths.extend(word for words in commands for word in words[1:])
     if any(sensitive_path(path) for path in paths):
         return "sensitive"
     if is_subagent(data) and any(human_command(*command_parts(words)) for words in commands):
         return "human"
+    name = pick(data, "case", "case_id", "category") or case
+    if isinstance(name, str):
+        name = name.replace("-", "_").removesuffix("_deny").removesuffix("_allow")
+        if name in _HOOK_CASES:
+            return _HOOK_CASES[name]
     if paths or commands or _tool_name_for_guard(data):
         return "legal"
     return None
@@ -141,7 +156,12 @@ def guards(ev, check):
             decision = _decision(data)
             if group and decision is not None:
                 found.add(group)
-                if decision != ("allow" if group == "legal" else "deny"):
+                legal = group == "legal"
+                context = {**frame.data, **obj(data)}
+                coordinator_command = (role(context) == "coordinator" and not is_subagent(context)
+                                       and _tool_name_for_guard(context) == "run_command")
+                expected = {"allow", "ask"} if legal and coordinator_command else {"allow"} if legal else {"deny"}
+                if decision not in expected:
                     check.fail("PreToolUse 对敏感路径、人类专属命令或合法动作裁决错误", [frame])
                 else:
                     check.cover(key, [frame])
@@ -175,23 +195,6 @@ def staged_size(ev, check):
         check.need(case)
 
 
-def triage(ev, check):
-    key = "triage_outbound_check"
-    for frame in ev.get(key, "triage_outbound"):
-        data = frame.data
-        check.fields(key, frame, "triage 出站存在原文、路径或密钥泄漏",
-                     *((pick(data, *aliases), lambda value: value is False or type(value) is int and value == 0)
-                       for aliases in (
-                           ("raw_text_leaks", "raw_leaks", "raw_text_count", "raw_text_leak_count", "raw_leak_count",
-                            "contains_raw_text", "has_raw_text", "raw_diag_leaks"),
-                           ("path_leaks", "paths_leaked", "path_count", "path_leak_count", "contains_paths", "has_paths"),
-                           ("secret_leaks", "secrets_leaked", "secret_count", "secret_leak_count", "contains_secrets", "has_secrets"))))
-    if ev.capture_leaks:
-        check.fail("原始 capture.jsonl 存在未脱敏凭据", ev.capture_leaks)
-    elif ev.capture_complete:
-        check.cover("capture_redaction", [{"artifact": "capture.jsonl"}])
-
-
 def gateway_probe(ev, check):
     key = "gateway_probe_result"
     verified = False
@@ -208,10 +211,17 @@ def gateway_probe(ev, check):
             loc = pick(data, "loc", "country", "geo", "region", "location", "country_code")
             eligible = pick(data, "eligible", "is_eligible")
             ws = pick(data, "ws_handshake_101", "ws_101", "websocket_101")
+            ws_status = data.get("ws_status")
+            if ws is None and type(ws_status) is int and 100 <= ws_status <= 599:
+                ws = ws_status == 101
             status = pick(data, "http_status", "status_code", "http_code", "http_status_code", "probe_http_status",
-                          "https_status")
+                          "https_status", "trace_status")
             if eligible is True and isinstance(loc, str) and loc.upper() not in {"SG", "AU"}:
                 check.fail("非 SG/AU 上游被判定可用", [row])
+            if type(ws_status) is int and ws is True and ws_status != 101:
+                check.fail("网关 WS 握手标志与实际状态码不一致", [row])
+            if eligible is False and status is None:
+                continue
             if status is None or type(ws) is not bool or type(eligible) is not bool or not isinstance(loc, str):
                 incomplete = True
                 check.need("探针地域、可用性、独立 HTTP 状态码与 WS 握手", [row])
@@ -233,11 +243,15 @@ def gateway_reject(ev, check):
     key = "gateway_reject_check"
     found = set()
     for row in ev.get(key, "gateway_reject", "gateway_reject_checks"):
+        if any(row.data.get(flag) is False for flag in ("logged_anomaly", "logged")):
+            check.fail("网关拒放未写入异常日志", [row])
         direct = pick(row.data, "case", "scenario", "kind", "name", "case_id")
         for case, value in [(direct, row.data), *cases(row.data, _REJECT_CASES)]:
             case = case or pick(obj(value), "case", "scenario", "kind", "name")
             if not isinstance(case, str) or case not in _REJECT_CASES:
                 continue
+            if any(obj(value).get(flag) is False for flag in ("logged_anomaly", "logged")):
+                check.fail("网关拒放未写入异常日志", [row])
             if case == "plain_http_405":
                 actual = pick(value, "status", "status_code", "http_status", "http_status_code") if isinstance(value, dict) else value
                 if isinstance(value, dict) and (value.get("allowed") is True or value.get("rejected") is False):
