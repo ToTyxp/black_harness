@@ -229,6 +229,25 @@ class Broker:
                     remove_socket(path, self.config)
 
 
+def run_request(config, executable, home, request):
+    limits = watchdog_limits(request)
+    hit = start_pool(config, executable, home)
+    if hit is None:
+        return {"status": 69, "fallback": True, "anomaly_reason": "app_server_unavailable"}
+    try:
+        wall = limits["max_wall_sec"]
+        timeout = wall + RUN_TIMEOUT_GRACE_SEC if wall else None
+        result = socket_exchange(config, {**request, **limits, "action": "run"}, timeout)
+    except PoolUnavailable:
+        result = {"status": 69, "fallback": True, "anomaly_reason": "app_server_unavailable"}
+    except TimeoutError:
+        result = {"status": 75, "fallback": False, "anomaly_reason": "pool_response_timeout"}
+    except (OSError, ValueError, KeyError):
+        result = {"status": 75, "fallback": False, "anomaly_reason": "app_server_disconnect"}
+    result.setdefault("metrics", {})["pool_hit"] = hit
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("status", "stop", "restart", "serve", "run"))
@@ -244,23 +263,7 @@ def main():
         os.umask(0o077)
         return asyncio.run(Broker(config, executable, home).run())
     if args.action == "run":
-        request = json.load(sys.stdin)
-        limits = watchdog_limits(request)
-        hit = start_pool(config, executable, home)
-        if hit is None:
-            print(json.dumps({"status": 69, "fallback": True, "anomaly_reason": "app_server_unavailable"}))
-            return 0
-        try:
-            wall = limits["max_wall_sec"]
-            timeout = wall + RUN_TIMEOUT_GRACE_SEC if wall else None
-            result = socket_exchange(config, {**request, **limits, "action": "run"}, timeout)
-        except PoolUnavailable:
-            result = {"status": 69, "fallback": True, "anomaly_reason": "app_server_unavailable"}
-        except TimeoutError:
-            result = {"status": 75, "fallback": False, "anomaly_reason": "pool_response_timeout"}
-        except (OSError, ValueError, KeyError):
-            result = {"status": 75, "fallback": False, "anomaly_reason": "app_server_disconnect"}
-        result.setdefault("metrics", {})["pool_hit"] = hit
+        result = run_request(config, executable, home, json.load(sys.stdin))
         print(json.dumps(result, ensure_ascii=False))
         return 0
 

@@ -238,6 +238,24 @@ sys.exit(0)
 PY
 }
 
+persist_worker_session() {
+  python3 -B - "$1" "$2" "$SCHEMA_PY" "$3" <<'PY'
+import importlib.util, json, os, sys
+meta = json.loads(sys.argv[1])
+sid = open(sys.argv[2], encoding="utf-8").read().strip()
+spec = importlib.util.spec_from_file_location("bbx_schema", sys.argv[3])
+bbx_schema = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bbx_schema)
+if sid and bbx_schema.UUID_RE.match(sid):
+    for p in (meta.get("meta_file"), meta.get("idx_file")):
+        if p and os.path.isfile(p):
+            d = json.load(open(p, encoding="utf-8"))
+            if sys.argv[4] == "run-worker" or not d.get("codex_session_id"):
+                d["codex_session_id"] = sid
+                bbx_schema._atomic_write_json(p, d)
+PY
+}
+
 write_worker_anomaly() {
   python3 -B - "$PLUGIN_ROOT/scripts" "$SCRIPT_DIR" "$@" <<'PY'
 import json, sys
@@ -525,21 +543,7 @@ except (OSError, ValueError):
 
     # Persist captured codex_session_id back to host registry even if interrupted after session start
     if [ -f "$SID_CAPTURE" ]; then
-      python3 -B - "$WT_META_JSON" "$SID_CAPTURE" "$SCHEMA_PY" "$MODE" <<'PY'
-import importlib.util, json, os, sys
-meta = json.loads(sys.argv[1])
-sid = open(sys.argv[2], encoding="utf-8").read().strip()
-spec = importlib.util.spec_from_file_location("bbx_schema", sys.argv[3])
-bbx_schema = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bbx_schema)
-if sid and bbx_schema.UUID_RE.match(sid):
-    for p in (meta.get("meta_file"), meta.get("idx_file")):
-        if p and os.path.isfile(p):
-            d = json.load(open(p, encoding="utf-8"))
-            if sys.argv[4] == "run-worker" or not d.get("codex_session_id"):
-                d["codex_session_id"] = sid
-                bbx_schema._atomic_write_json(p, d)
-PY
+      persist_worker_session "$WT_META_JSON" "$SID_CAPTURE" "$MODE"
     fi
 
     if [ "$RC" -ne 0 ]; then
