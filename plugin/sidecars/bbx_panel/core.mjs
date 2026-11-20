@@ -158,3 +158,24 @@ export function handleScan(data = {}, fallbackConv = '') {
     return { ok: false, error: 'SCAN_FAILED' };
   }
 }
+
+export function handleNetSpeed() {
+  try {
+    const raw = runBbxCtl(['net-speed']);
+    if (!raw?.ok) {
+      return { ok: false, error: String(raw?.error || 'NET_SPEED_FAILED').slice(0, 48) };
+    }
+    return {
+      ok: true,
+      net_speed: {
+        ping_ms: Number(raw.ping_ms) || 0,
+        connect_ms: Number(raw.connect_ms) || 0,
+        down_mbps: Number(raw.down_mbps) || 0,
+        bytes: Number(raw.bytes) || 0,
+        tested_at: String(raw.tested_at || '').slice(0, 32),
+      },
+    };
+  } catch {
+    return { ok: false, error: 'NET_SPEED_FAILED' };
+  }
+}

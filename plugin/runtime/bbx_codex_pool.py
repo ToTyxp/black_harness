@@ -131,6 +131,7 @@ class Broker:
         self.revision = config_revision(home)
         self.last_activity = time.monotonic()
         self.active = 0
+        self.turns = set()
         self.stopping = False
         self.changed = asyncio.Event()
 
@@ -144,7 +145,8 @@ class Broker:
                 if action == "stop":
                     self.request_stop()
                 response = {"running": True, "active_turns": self.active, "stopping": self.stopping,
-                            "pid": os.getpid(), "config_revision": self.revision}
+                            "pid": os.getpid(), "config_revision": self.revision,
+                            "live_turns": [turn.snapshot() for turn in list(self.turns)]}
             elif action == "run" and not self.stopping:
                 response = await self.run_turn(request, reader)
             else:
@@ -161,9 +163,10 @@ class Broker:
     async def run_turn(self, request, reader):
         self.active += 1
         self.changed.set()
-        task = disconnect = None
+        turn = task = disconnect = None
         try:
             turn = Turn(self.rpc, self.config, request)
+            self.turns.add(turn)
             task = asyncio.create_task(turn.run())
             disconnect = asyncio.create_task(reader.read(1))
             await asyncio.wait((task, disconnect), return_when=asyncio.FIRST_COMPLETED)
@@ -176,6 +179,8 @@ class Broker:
         except (OSError, TypeError, ValueError, KeyError):
             return {"status": 64, "anomaly_reason": "turn_failed"}
         finally:
+            if turn is not None:
+                self.turns.discard(turn)
             if disconnect:
                 disconnect.cancel()
             self.active -= 1

@@ -4,12 +4,16 @@
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import re
+import socket
+import stat
+import statistics
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -152,6 +156,201 @@ def check_timer_installed(label: str = "com.gemini-codex.triage-mailer") -> bool
     return res.returncode == 0
 
 
+SPEED_ACTIONS = frozenset({
+    "sol_worker_run",
+    "astra_worker_run",
+    "reviewer_run",
+    "plan_audit_run",
+    "pool_probe",
+})
+NET_SPEED_DEFAULT_URL = "https://speed.cloudflare.com/__down?bytes=2000000"
+
+
+def _safe_float(value: object, default: float = 0.0) -> float:
+    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+        return float(value)
+    return default
+
+
+def _safe_int(value: object, default: int = 0) -> int:
+    if type(value) is int and value >= 0:
+        return value
+    return default
+
+
+def _query_pool_live_turns(timeout: float = 0.3) -> Tuple[bool, List[Dict[str, Any]]]:
+    cfg_dir = Path(triage_mailer.get_config_dir())
+    state_path = cfg_dir / "pool-daemon.json"
+    if not state_path.is_file():
+        return False, []
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        sock_path = Path(str(state.get("socket_path") or ""))
+        token = str(state.get("token") or "")
+        if not token or not sock_path.name:
+            return False, []
+        meta = sock_path.lstat()
+        if meta.st_uid != os.getuid() or not stat.S_ISSOCK(meta.st_mode) or stat.S_IMODE(meta.st_mode) != 0o600:
+            return False, []
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(timeout)
+            client.connect(str(sock_path))
+            client.sendall((json.dumps({"action": "status", "token": token}) + "\n").encode("utf-8"))
+            with client.makefile("rb") as stream:
+                raw = stream.readline(65536)
+        payload = json.loads(raw.decode("utf-8")) if raw else {}
+        if not isinstance(payload, dict) or not payload.get("running"):
+            return False, []
+        turns: List[Dict[str, Any]] = []
+        for item in payload.get("live_turns") or []:
+            if not isinstance(item, dict):
+                continue
+            turns.append({
+                "role": str(item.get("role") or "worker")[:32],
+                "effort": str(item.get("effort") or "")[:16],
+                "tier": str(item.get("tier") or "")[:16],
+                "readonly": bool(item.get("readonly")),
+                "in_tool": bool(item.get("in_tool")),
+                "elapsed_ms": _safe_int(item.get("elapsed_ms")),
+                "gen_ms": _safe_int(item.get("gen_ms")),
+                "output_tokens": _safe_int(item.get("output_tokens")),
+                "tok_per_sec": round(_safe_float(item.get("tok_per_sec")), 2),
+            })
+        return True, turns[:8]
+    except (OSError, ValueError, TypeError, KeyError):
+        return False, []
+
+
+def _collect_recent_codex_runs(repo_hash: str, limit: int = 20) -> List[Dict[str, Any]]:
+    events_dir = Path(telemetry_store.get_log_dir()) / "events"
+    if not events_dir.is_dir():
+        return []
+    files = sorted(
+        (p for p in events_dir.iterdir() if p.is_file() and p.suffix == ".jsonl"),
+        key=lambda p: p.name,
+        reverse=True,
+    )[:3]
+    runs: List[Dict[str, Any]] = []
+    for path in files:
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for raw_line in reversed(lines):
+            if not raw_line.strip():
+                continue
+            try:
+                ev = json.loads(raw_line)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            action = ev.get("action")
+            metrics = ev.get("metrics")
+            if action not in SPEED_ACTIONS or not isinstance(metrics, dict):
+                continue
+            resolved_tier = str(metrics.get("resolved_tier") or "unknown")
+            requested_tier = str(metrics.get("requested_tier") or "")
+            tier = resolved_tier if resolved_tier and resolved_tier != "unknown" else requested_tier
+            spawn_raw = metrics.get("spawn_ms")
+            pool_hit = metrics.get("pool_hit")
+            runs.append({
+                "ts": str(ev.get("ts") or "")[:32],
+                "action": action,
+                "tok_per_sec": round(_safe_float(metrics.get("tok_per_sec")), 2),
+                "output_tokens": _safe_int(metrics.get("output_tokens")),
+                "duration_ms": _safe_int(ev.get("duration_ms")),
+                "spawn_ms": round(_safe_float(spawn_raw), 1) if type(spawn_raw) in (int, float) and math.isfinite(spawn_raw) and spawn_raw >= 0 else None,
+                "effort": str(metrics.get("effort") or "")[:16],
+                "tier": tier[:16],
+                "pool_hit": pool_hit if type(pool_hit) is bool else None,
+                "ok": ev.get("exit_code") == 0,
+                "current_repo": bool(repo_hash and repo_hash != "unscoped" and ev.get("repo_hash") == repo_hash),
+            })
+            if len(runs) >= limit:
+                return runs
+    return runs
+
+
+def collect_throughput(workspace: str) -> Dict[str, Any]:
+    repo_hash = telemetry_store.hash_repo(workspace) if workspace else "unscoped"
+    pool_running, live_turns = _query_pool_live_turns()
+    runs = _collect_recent_codex_runs(repo_hash, limit=20)
+    tps_values = [r["tok_per_sec"] for r in runs if r["tok_per_sec"] > 0]
+    dur_values = [r["duration_ms"] for r in runs if r["duration_ms"] > 0]
+    hit_values = [r["pool_hit"] for r in runs if type(r["pool_hit"]) is bool]
+
+    summary = {
+        "sample_count": len(runs),
+        "latest_tok_per_sec": tps_values[0] if tps_values else 0.0,
+        "avg_tok_per_sec": round(sum(tps_values) / len(tps_values), 1) if tps_values else 0.0,
+        "median_tok_per_sec": round(float(statistics.median(tps_values)), 1) if tps_values else 0.0,
+        "avg_duration_ms": round(sum(dur_values) / len(dur_values)) if dur_values else 0,
+        "pool_hit_rate": round(100.0 * sum(1 for h in hit_values if h) / len(hit_values), 1) if hit_values else None,
+        "total_output_tokens": sum(r["output_tokens"] for r in runs),
+    }
+    return {
+        "pool_running": pool_running,
+        "live_turns": live_turns,
+        "summary": summary,
+        "recent_runs": runs[:10],
+    }
+
+
+def run_net_speed(url: Optional[str] = None, timeout_sec: float = 8.0) -> Dict[str, Any]:
+    target = (url or os.environ.get("BBX_NET_SPEED_URL") or NET_SPEED_DEFAULT_URL).strip()
+    curl_bin = "/usr/bin/curl" if os.path.isfile("/usr/bin/curl") else "curl"
+    try:
+        proc = subprocess.run(
+            [
+                curl_bin,
+                "-sS",
+                "-L",
+                "-o",
+                os.devnull,
+                "--max-time",
+                str(max(1, int(timeout_sec))),
+                "-w",
+                "%{http_code} %{time_connect} %{time_starttransfer} %{speed_download} %{size_download}",
+                target,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec + 2.0,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "NET_SPEED_TIMEOUT"}
+    except OSError:
+        return {"ok": False, "error": "NET_SPEED_UNAVAILABLE"}
+
+    if proc.returncode != 0:
+        return {"ok": False, "error": "NET_SPEED_TIMEOUT" if proc.returncode == 28 else "NET_SPEED_FAILED"}
+
+    parts = (proc.stdout or "").strip().split()
+    if len(parts) != 5:
+        return {"ok": False, "error": "NET_SPEED_PARSE_FAILED"}
+    try:
+        http_code = int(parts[0])
+        connect_sec = float(parts[1])
+        ttfb_sec = float(parts[2])
+        speed_bps = float(parts[3])
+        size_bytes = int(float(parts[4]))
+    except ValueError:
+        return {"ok": False, "error": "NET_SPEED_PARSE_FAILED"}
+
+    if http_code < 200 or http_code >= 400 or not all(math.isfinite(v) and v >= 0 for v in (connect_sec, ttfb_sec, speed_bps)):
+        return {"ok": False, "error": "NET_SPEED_HTTP_ERROR"}
+
+    return {
+        "ok": True,
+        "ping_ms": round(ttfb_sec * 1000.0, 1),
+        "connect_ms": round(connect_sec * 1000.0, 1),
+        "down_mbps": round(speed_bps * 8.0 / 1_000_000.0, 2),
+        "bytes": max(0, size_bytes),
+        "tested_at": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S UTC"),
+    }
+
+
 def _safe_legacy_bare_warning(value: object) -> str:
     if isinstance(value, str):
         value = value.strip()
@@ -195,6 +394,7 @@ def collect_status(workspace: str, ws_state: Optional[Dict[str, Any]] = None) ->
         "open_tickets": [],
         "atlas_modules": parse_workspace_atlas(ws_real) if has_ws else [],
         "slash_commands": SLASH_COMMANDS,
+        "speed_metrics": collect_throughput(ws_real),
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
     }
 
@@ -235,13 +435,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--workspace", default=os.getcwd())
     p_ui.add_argument("--inline-out", required=True)
     p_ui.add_argument("--pane-out", required=True)
+
+    sub.add_parser("net-speed")
     return ap
 
 
 def main() -> None:
     args = build_parser().parse_args()
     no_ws = bool(getattr(args, "no_workspace", False))
-    ws = "" if no_ws else os.path.realpath(os.path.expanduser(args.workspace))
+    raw_ws = getattr(args, "workspace", "")
+    ws = "" if (no_ws or not raw_ws) else os.path.realpath(os.path.expanduser(raw_ws))
 
     try:
         if args.cmd == "status":
@@ -252,6 +455,8 @@ def main() -> None:
         elif args.cmd == "scan":
             scan_res = triage_mailer.run_once()
             result = {"scan_result": scan_res, "status": collect_status(ws)}
+        elif args.cmd == "net-speed":
+            result = run_net_speed()
         elif args.cmd == "render-ui":
             st = collect_status(ws)
             for out_p, content in ((args.inline_out, build_inline_html(st)), (args.pane_out, build_side_pane_html(st))):

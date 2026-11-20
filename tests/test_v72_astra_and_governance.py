@@ -285,7 +285,7 @@ await import('./main.mjs');
 const { routes } = globalThis.bbxApp;
 assert.deepEqual([...routes].map(([path, { method }]) => [path, method]), [
   ['/', 'PAGE'], ['/styles.css', 'GET'], ['/app.js', 'GET'],
-  ['/api/status', 'POST'], ['/api/toggle', 'POST'], ['/api/scan', 'POST'],
+  ['/api/status', 'POST'], ['/api/toggle', 'POST'], ['/api/scan', 'POST'], ['/api/net-speed', 'POST'],
 ]);
 const status = routes.get('/api/status').handler;
 const toggle = routes.get('/api/toggle').handler;
@@ -307,6 +307,119 @@ for (const mode of ['paused', 'active']) {
             capture_output=True, text=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_collect_throughput_aggregates_events_and_live_turns(self):
+        events_dir = Path(self.env["CODEX_BLACKBOX_LOG_DIR"]) / "events"
+        events_dir.mkdir(parents=True, exist_ok=True)
+        repo_hash = bbx_ctl.telemetry_store.hash_repo(str(self.workspace))
+        records = [
+            {
+                "ts": "2026-11-20T08:00:00+00:00",
+                "repo_hash": repo_hash,
+                "action": "sol_worker_run",
+                "exit_code": 0,
+                "duration_ms": 10000,
+                "metrics": {
+                    "tok_per_sec": 80.0,
+                    "output_tokens": 600,
+                    "spawn_ms": 120.5,
+                    "pool_hit": True,
+                    "effort": "medium",
+                    "resolved_tier": "fast",
+                },
+            },
+            {
+                "ts": "2026-11-20T08:05:00+00:00",
+                "repo_hash": "repo_other",
+                "action": "reviewer_run",
+                "exit_code": 1,
+                "duration_ms": 20000,
+                "metrics": {
+                    "tok_per_sec": 40.0,
+                    "output_tokens": 400,
+                    "pool_hit": False,
+                    "effort": "high",
+                    "requested_tier": "default",
+                },
+            },
+            {
+                "ts": "2026-11-20T08:06:00+00:00",
+                "repo_hash": repo_hash,
+                "action": "run_command",
+                "exit_code": 0,
+                "duration_ms": 500,
+            },
+        ]
+        (events_dir / "2026-11-20.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
+        )
+        fake_live = [{
+            "role": "sol",
+            "effort": "medium",
+            "tier": "fast",
+            "readonly": False,
+            "in_tool": False,
+            "elapsed_ms": 4200,
+            "gen_ms": 4000,
+            "output_tokens": 360,
+            "tok_per_sec": 90.0,
+        }]
+        with patch.dict(os.environ, self.env, clear=False), \
+                patch.object(bbx_ctl, "_query_pool_live_turns", return_value=(True, fake_live)):
+            sm = bbx_ctl.collect_throughput(str(self.workspace))
+        self.assertTrue(sm["pool_running"])
+        self.assertEqual(sm["live_turns"], fake_live)
+        self.assertEqual(sm["summary"]["sample_count"], 2)
+        self.assertEqual(sm["summary"]["latest_tok_per_sec"], 40.0)
+        self.assertEqual(sm["summary"]["avg_tok_per_sec"], 60.0)
+        self.assertEqual(sm["summary"]["median_tok_per_sec"], 60.0)
+        self.assertEqual(sm["summary"]["avg_duration_ms"], 15000)
+        self.assertEqual(sm["summary"]["pool_hit_rate"], 50.0)
+        self.assertEqual(sm["summary"]["total_output_tokens"], 1000)
+        self.assertEqual(len(sm["recent_runs"]), 2)
+        self.assertFalse(sm["recent_runs"][0]["ok"])
+        self.assertTrue(sm["recent_runs"][1]["current_repo"])
+
+    def test_run_net_speed_parses_curl_metrics_and_errors(self):
+        ok_proc = subprocess.CompletedProcess(
+            args=["curl"], returncode=0, stdout="200 0.032 0.085 12500000 2000000\n", stderr=""
+        )
+        with patch.object(bbx_ctl.subprocess, "run", return_value=ok_proc):
+            res = bbx_ctl.run_net_speed()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["connect_ms"], 32.0)
+        self.assertEqual(res["ping_ms"], 85.0)
+        self.assertEqual(res["down_mbps"], 100.0)
+        self.assertEqual(res["bytes"], 2000000)
+
+        timeout_proc = subprocess.CompletedProcess(args=["curl"], returncode=28, stdout="", stderr="timeout")
+        with patch.object(bbx_ctl.subprocess, "run", return_value=timeout_proc):
+            err = bbx_ctl.run_net_speed()
+        self.assertEqual(err, {"ok": False, "error": "NET_SPEED_TIMEOUT"})
+
+    def test_pool_turn_snapshot_excludes_tool_time_and_hides_paths(self):
+        runtime_dir = str(ROOT / "plugin" / "runtime")
+        if runtime_dir not in sys.path:
+            sys.path.insert(0, runtime_dir)
+        import bbx_pool_turn
+        turn = bbx_pool_turn.Turn(
+            rpc=None,
+            config=Path(self.env["CODEX_BLACKBOX_CONFIG_DIR"]),
+            request={"cwd": str(self.workspace), "role": "sol", "prompt": "secret prompt"},
+        )
+        turn.started = 100.0
+        turn.tool_exec_sec = 2.0
+        turn.command_exec_started = 105.0
+        turn.metrics["output_tokens"] = 400
+        with patch.object(bbx_pool_turn.time, "monotonic", return_value=107.0):
+            snap = turn.snapshot()
+        self.assertTrue(snap["in_tool"])
+        self.assertEqual(snap["elapsed_ms"], 7000)
+        self.assertEqual(snap["gen_ms"], 3000)
+        self.assertEqual(snap["output_tokens"], 400)
+        self.assertAlmostEqual(snap["tok_per_sec"], 133.33, places=2)
+        self.assertNotIn("cwd", snap)
+        self.assertNotIn("prompt", snap)
 
 
 class HookTests(unittest.TestCase):

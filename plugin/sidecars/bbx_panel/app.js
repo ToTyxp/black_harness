@@ -1,10 +1,23 @@
 (() => {
   const POLL_MS = 5000;
+  const LIVE_POLL_MS = 2000;
+  const TABS = ['atlas', 'cmds', 'speed'];
+  const ACTION_LABELS = {
+    sol_worker_run: 'Sol',
+    astra_worker_run: 'Astra',
+    reviewer_run: 'Review',
+    plan_audit_run: 'Plan',
+    pool_probe: 'Probe',
+  };
   const $ = (id) => document.getElementById(id);
 
   const state = {
     busy: false,
+    activeTab: 'atlas',
     status: null,
+    netSpeed: null,
+    netTesting: false,
+    pollTimer: null,
     toastTimer: null,
   };
 
@@ -95,12 +108,319 @@
   }
 
   function setTab(tab) {
-    ['atlas', 'cmds'].forEach((k) => {
+    state.activeTab = tab;
+    TABS.forEach((k) => {
       const active = k === tab;
       $('tabbtn-' + k).classList.toggle('active', active);
       $('tabbtn-' + k).setAttribute('aria-selected', active ? 'true' : 'false');
       $('panel-' + k).classList.toggle('hidden', !active);
     });
+    if (tab === 'speed') {
+      refreshStatus();
+    }
+    scheduleNextPoll();
+  }
+
+  function formatDuration(ms) {
+    const val = Number(ms) || 0;
+    if (val <= 0) return '--';
+    if (val < 1000) return Math.round(val) + 'ms';
+    const sec = val / 1000;
+    if (sec < 60) return sec.toFixed(1) + 's';
+    const min = Math.floor(sec / 60);
+    const rem = Math.round(sec % 60);
+    return `${min}m ${rem}s`;
+  }
+
+  function formatTokens(n) {
+    const val = Number(n) || 0;
+    if (val >= 1000000) return (val / 1000000).toFixed(2) + 'M';
+    if (val >= 1000) return (val / 1000).toFixed(1) + 'k';
+    return String(Math.round(val));
+  }
+
+  function formatShortTime(ts) {
+    if (!ts || typeof ts !== 'string') return '';
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return '';
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    return `${hh}:${mm}`;
+  }
+
+  function makeMetricBox(label, val, sub = '') {
+    const box = document.createElement('div');
+    box.className = 'metric-box';
+    const l = document.createElement('div');
+    l.className = 'metric-label';
+    l.textContent = label;
+    const v = document.createElement('div');
+    v.className = 'metric-val';
+    v.textContent = val;
+    box.append(l, v);
+    if (sub) {
+      const s = document.createElement('div');
+      s.className = 'metric-sub';
+      s.textContent = sub;
+      box.appendChild(s);
+    }
+    return box;
+  }
+
+  async function runNetSpeedTest() {
+    if (state.netTesting) return;
+    state.netTesting = true;
+    renderSpeed(state.status?.speed_metrics);
+    try {
+      const res = await postApi('/api/net-speed');
+      if (res?.ok && res.net_speed) {
+        state.netSpeed = { ok: true, ...res.net_speed };
+        showToast(`测速完成：${res.net_speed.down_mbps} Mbps · ${res.net_speed.ping_ms} ms`);
+      } else {
+        state.netSpeed = { ok: false, error: res?.error || 'NET_SPEED_FAILED' };
+        showToast('网络测速失败，请检查网络连接');
+      }
+    } catch {
+      state.netSpeed = { ok: false, error: 'REQUEST_FAILED' };
+      showToast('请求网络测速失败');
+    } finally {
+      state.netTesting = false;
+      renderSpeed(state.status?.speed_metrics);
+    }
+  }
+
+  function renderSpeed(metrics) {
+    const root = $('panel-speed');
+    if (!root) return;
+    root.replaceChildren();
+
+    const m = metrics || {};
+    const liveTurns = Array.isArray(m.live_turns) ? m.live_turns : [];
+    const summary = m.summary || {};
+    const recentRuns = Array.isArray(m.recent_runs) ? m.recent_runs : [];
+    const hasLive = liveTurns.length > 0;
+    const liveTps = hasLive
+      ? liveTurns.reduce((acc, t) => acc + (Number(t.tok_per_sec) || 0), 0)
+      : 0;
+
+    // 1. Codex 吞吐主卡
+    const heroCard = document.createElement('div');
+    heroCard.className = 'item-card' + (hasLive ? ' live-card' : '');
+
+    const heroHead = document.createElement('div');
+    heroHead.className = 'item-head';
+    const heroTitle = document.createElement('span');
+    heroTitle.className = 'mono-title';
+    heroTitle.textContent = 'Codex 吞吐测速';
+    const poolPill = document.createElement('span');
+    if (hasLive) {
+      poolPill.className = 'pill ok';
+      poolPill.textContent = `LIVE · ${liveTurns.length} 在途`;
+    } else if (m.pool_running) {
+      poolPill.className = 'pill ok';
+      poolPill.textContent = '常驻池就绪';
+    } else {
+      poolPill.className = 'pill';
+      poolPill.textContent = '常驻池待机';
+    }
+    heroHead.append(heroTitle, poolPill);
+
+    const heroRow = document.createElement('div');
+    heroRow.className = 'speed-hero';
+    const valEl = document.createElement('span');
+    valEl.className = 'speed-value' + (hasLive ? ' live' : '');
+    const primaryTps = hasLive ? liveTps : (Number(summary.latest_tok_per_sec) || 0);
+    valEl.textContent = primaryTps > 0 ? primaryTps.toFixed(1) : '--';
+    const unitEl = document.createElement('span');
+    unitEl.className = 'speed-unit';
+    unitEl.textContent = 'tok/s';
+    heroRow.append(valEl, unitEl);
+
+    const heroDesc = document.createElement('div');
+    heroDesc.className = 'muted-line';
+    if (hasLive) {
+      heroDesc.textContent = '实时在途生成速率（已扣除工具执行耗时，每 2s 动态刷新）';
+    } else if (summary.sample_count > 0) {
+      heroDesc.textContent = `最近一次编队输出速率 · 近 ${summary.sample_count} 次统计`;
+    } else {
+      heroDesc.textContent = '暂无编队运行记录，派发任务后将自动动态统计。';
+    }
+
+    const grid = document.createElement('div');
+    grid.className = 'metric-grid';
+    const avgVal = summary.avg_tok_per_sec > 0 ? `${summary.avg_tok_per_sec} tok/s` : '--';
+    const medSub = summary.median_tok_per_sec > 0 ? `中位 ${summary.median_tok_per_sec}` : '';
+    const hitVal = summary.pool_hit_rate != null ? `${summary.pool_hit_rate}%` : '--';
+    const tokVal = summary.total_output_tokens > 0 ? formatTokens(summary.total_output_tokens) : '--';
+    const tokSub = summary.sample_count > 0 ? `近 ${summary.sample_count} 次累计` : '';
+    grid.append(
+      makeMetricBox('平均速率', avgVal, medSub),
+      makeMetricBox('平均耗时', formatDuration(summary.avg_duration_ms)),
+      makeMetricBox('常驻池命中', hitVal),
+      makeMetricBox('输出 Tokens', tokVal, tokSub),
+    );
+
+    heroCard.append(heroHead, heroRow, heroDesc, grid);
+    root.appendChild(heroCard);
+
+    // 2. 在途任务实时卡（仅运行中显示）
+    if (hasLive) {
+      const liveCard = document.createElement('div');
+      liveCard.className = 'item-card live-card';
+      const lHead = document.createElement('div');
+      lHead.className = 'item-head';
+      const lTitle = document.createElement('span');
+      lTitle.className = 'mono-title';
+      lTitle.textContent = '在途编队';
+      lHead.appendChild(lTitle);
+      liveCard.appendChild(lHead);
+
+      liveTurns.forEach((t) => {
+        const row = document.createElement('div');
+        row.className = 'live-row';
+        const top = document.createElement('div');
+        top.className = 'run-top';
+
+        const tags = document.createElement('div');
+        tags.className = 'run-tags';
+        const role = document.createElement('span');
+        role.className = 'mono-title';
+        role.textContent = t.role || 'worker';
+        tags.appendChild(role);
+        if (t.effort) {
+          const eff = document.createElement('span');
+          eff.className = 'pill';
+          eff.textContent = t.effort;
+          tags.appendChild(eff);
+        }
+        const phase = document.createElement('span');
+        phase.className = 'pill ' + (t.in_tool ? 'warn' : 'ok');
+        phase.textContent = t.in_tool ? '工具执行中' : '生成中';
+        tags.appendChild(phase);
+
+        const meta = document.createElement('span');
+        meta.className = 'run-meta';
+        const tpsStr = t.tok_per_sec > 0 ? `${t.tok_per_sec.toFixed(1)} t/s` : '预热中';
+        meta.textContent = `${tpsStr} · ${formatDuration(t.elapsed_ms)} · ${formatTokens(t.output_tokens)} tok`;
+
+        top.append(tags, meta);
+        row.appendChild(top);
+        liveCard.appendChild(row);
+      });
+      root.appendChild(liveCard);
+    }
+
+    // 3. 近期运行趋势与明细
+    const histCard = document.createElement('div');
+    histCard.className = 'item-card';
+    const hHead = document.createElement('div');
+    hHead.className = 'item-head';
+    const hTitle = document.createElement('span');
+    hTitle.className = 'mono-title';
+    hTitle.textContent = '近期运行速率';
+    const hBadge = document.createElement('span');
+    hBadge.className = 'pill';
+    hBadge.textContent = `${recentRuns.length} 条`;
+    hHead.append(hTitle, hBadge);
+    histCard.appendChild(hHead);
+
+    if (!recentRuns.length) {
+      const empty = document.createElement('div');
+      empty.className = 'muted-line';
+      empty.textContent = '近几日暂无 Codex 运行遥测数据。';
+      histCard.appendChild(empty);
+    } else {
+      const maxTps = Math.max(...recentRuns.map((r) => Number(r.tok_per_sec) || 0), 1);
+      const list = document.createElement('div');
+      list.className = 'run-list';
+      recentRuns.forEach((r) => {
+        const row = document.createElement('div');
+        row.className = 'run-row';
+
+        const top = document.createElement('div');
+        top.className = 'run-top';
+        const tags = document.createElement('div');
+        tags.className = 'run-tags';
+
+        const act = document.createElement('span');
+        act.className = 'mono-title';
+        act.textContent = ACTION_LABELS[r.action] || r.action;
+        tags.appendChild(act);
+
+        if (r.effort) {
+          const eff = document.createElement('span');
+          eff.className = 'pill';
+          eff.textContent = r.effort;
+          tags.appendChild(eff);
+        }
+        if (!r.ok) {
+          const fail = document.createElement('span');
+          fail.className = 'pill fail';
+          fail.textContent = '异常';
+          tags.appendChild(fail);
+        }
+
+        const meta = document.createElement('span');
+        meta.className = 'run-meta';
+        const tStr = formatShortTime(r.ts);
+        const tps = Number(r.tok_per_sec) || 0;
+        meta.textContent = `${tps > 0 ? tps.toFixed(1) + ' t/s' : '--'} · ${formatDuration(r.duration_ms)} · ${formatTokens(r.output_tokens)}${tStr ? ' · ' + tStr : ''}`;
+
+        top.append(tags, meta);
+
+        const track = document.createElement('div');
+        track.className = 'bar-track';
+        const fill = document.createElement('div');
+        fill.className = 'bar-fill' + (r.ok ? '' : ' fail');
+        const pct = tps > 0 ? Math.max(4, Math.min(100, Math.round((tps / maxTps) * 100))) : 0;
+        fill.style.width = pct + '%';
+        track.appendChild(fill);
+
+        row.append(top, track);
+        list.appendChild(row);
+      });
+      histCard.appendChild(list);
+    }
+    root.appendChild(histCard);
+
+    // 4. 轻量网络测速卡（辅助，手动触发）
+    const netCard = document.createElement('div');
+    netCard.className = 'item-card';
+    const nHead = document.createElement('div');
+    nHead.className = 'item-head';
+    const nTitle = document.createElement('span');
+    nTitle.className = 'mono-title';
+    nTitle.textContent = '网络测速（手动）';
+    const nBtn = document.createElement('button');
+    nBtn.type = 'button';
+    nBtn.className = 'ghost-btn';
+    nBtn.textContent = state.netTesting ? '测速中…' : '开始测速';
+    nBtn.disabled = state.netTesting;
+    nBtn.addEventListener('click', () => runNetSpeedTest());
+    nHead.append(nTitle, nBtn);
+    netCard.appendChild(nHead);
+
+    const ns = state.netSpeed;
+    if (ns && ns.ok) {
+      const nGrid = document.createElement('div');
+      nGrid.className = 'metric-grid';
+      nGrid.append(
+        makeMetricBox('Ping (TTFB)', `${ns.ping_ms} ms`, ns.connect_ms ? `建连 ${ns.connect_ms} ms` : ''),
+        makeMetricBox('下行速率', `${ns.down_mbps} Mbps`, ns.tested_at || ''),
+      );
+      netCard.appendChild(nGrid);
+    } else if (ns && !ns.ok) {
+      const err = document.createElement('div');
+      err.className = 'muted-line';
+      err.textContent = '测速失败（可能超时或当前网络不可达），可点击重试。';
+      netCard.appendChild(err);
+    } else {
+      const tip = document.createElement('div');
+      tip.className = 'muted-line';
+      tip.textContent = '点击「开始测速」手动测试当前网络 Ping 与下行速率（平时零流量）。';
+      netCard.appendChild(tip);
+    }
+    root.appendChild(netCard);
   }
 
   function renderAtlas(modules) {
@@ -221,8 +541,24 @@
     $('count-atlas').textContent = String((s.atlas_modules || []).length);
     $('count-cmds').textContent = String((s.slash_commands || []).length);
 
+    const speedBadge = $('badge-speed');
+    if (speedBadge) {
+      const sm = s.speed_metrics || {};
+      const liveTurns = Array.isArray(sm.live_turns) ? sm.live_turns : [];
+      const liveTps = liveTurns.reduce((acc, t) => acc + (Number(t.tok_per_sec) || 0), 0);
+      const latestTps = Number(sm.summary?.latest_tok_per_sec) || 0;
+      if (liveTurns.length > 0) {
+        speedBadge.textContent = liveTps > 0 ? `${Math.round(liveTps)} t/s` : 'LIVE';
+        speedBadge.classList.add('live');
+      } else {
+        speedBadge.textContent = latestTps > 0 ? `${Math.round(latestTps)} t/s` : '--';
+        speedBadge.classList.remove('live');
+      }
+    }
+
     renderAtlas(s.atlas_modules || []);
     renderCommands(s.slash_commands || []);
+    renderSpeed(s.speed_metrics);
   }
 
   async function refreshStatus() {
@@ -298,14 +634,21 @@
     if (await refreshStatus()) showToast('已刷新实时状态');
   });
 
-  ['atlas', 'cmds'].forEach((k) => {
+  TABS.forEach((k) => {
     $('tabbtn-' + k).addEventListener('click', () => setTab(k));
   });
 
-  refreshStatus();
-  setInterval(() => {
-    if (!document.hidden && !state.busy) {
-      refreshStatus();
-    }
-  }, POLL_MS);
+  function scheduleNextPoll() {
+    if (state.pollTimer) clearTimeout(state.pollTimer);
+    const hasLive = (state.status?.speed_metrics?.live_turns || []).length > 0;
+    const delay = state.activeTab === 'speed' && hasLive ? LIVE_POLL_MS : POLL_MS;
+    state.pollTimer = setTimeout(async () => {
+      if (!document.hidden && !state.busy) {
+        await refreshStatus();
+      }
+      scheduleNextPoll();
+    }, delay);
+  }
+
+  refreshStatus().finally(scheduleNextPoll);
 })();
