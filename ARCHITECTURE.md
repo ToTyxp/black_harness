@@ -8,7 +8,7 @@
 flowchart LR
   Main["宿主主干 main<br/>（稳留只读，支持多窗口并行）"] -->|"child-create"| Child["独立子工作区 feat/slug<br/>（主控立骨架 / 微手术 / E2E 收口）"]
   Child -->|"worktree.sh create"| Squad["隔离孙克隆 wt-mod<br/>（Carbon 队长 + Sol 步进提交）"]
-  Squad -->|"land-agile 自动重放"| Child
+  Squad -->|"stage-agile 暂存 -> 收齐后 land-batch 原子重放"| Child
   Child ==>|"child-merge 纯快进（人工确认）"| Main
   Main -->|"publish-plugin-release.sh"| Snap["只读插件快照 (chmod a-w)"]
   Snap --> Panel["/bbx-panel + BBX Control 二态侧车"]
@@ -22,7 +22,7 @@ flowchart LR
 | 黑盒模块 | 一句话只管什么 | 明确不管什么 | 上游 -> 下游 |
 | :--- | :--- | :--- | :--- |
 | `bbx-global-schema` | 二态工作区状态（母仓暂停键归一化与旧裸库平滑交接）、`Protected>Allowed` 根门面围栏、`check-staged` 大资产秒拒、微卡片与 `dispatch/receipt` 强校验 | 不发外部网络请求、不维护 `strict` 双模切档 | `暂存区 / 提交链 / 信封 -> 确定性裁决` |
-| `squad-isolation-runtime` | 三级分支管理、步进库对象级 APFS CoW 与增量 bundle、受锁审计 `salvage-steps`、`land-agile` 线性重放自洁与终态安全 `gc` | 严禁直推 `refs/heads/main`、不误删未合入克隆或引用 | `编队提交链 -> 3 秒看板 + 子分支 / 主干快进` |
+| `squad-isolation-runtime` | 三级分支管理、步进库对象级 APFS CoW 与增量 bundle、受锁审计 `salvage-steps`、`stage-agile + land-batch` 同批收齐幂等原子重放与安全 `gc` | 严禁直推 `refs/heads/main`、不误删未合入克隆或引用 | `编队提交链 -> 3 秒看板 + 子分支 / 主干快进` |
 | `codex-pool-probe` | 按需常驻 `app-server` 复用会话、无总墙钟上限 + 工具感知空闲检测与异常钩子（`worker-anomaly.json`），驱动 `worker / reviewer / plan-audit` | 不接管代理出站选路、不因静默单测误杀在途工具 | `派工 / 只读审查请求 -> 结构化回执或异常记录` |
 | `bbx-squad-lead-agent` | `Carbon` 队长驱动 `Sol` 原子步进、审验与 `review_delta` 续跑，自治裁决 `exit 73/75/79` 信号，死结时升档 `Astra` | 严禁队长亲手代改业务源码、严禁越权调用 `child-merge` | `主控切片指令 -> 三字段回执 + board + 交付 SHA` |
 | `lifecycle-telemetry-hook` | 正向认证根会话、全会话保护私有凭证，拦截子代理 `git push`、宿主提权破坏、`child-merge` 与发布器等人类专属命令并记录遥测 | `paused` 仅停采常规结果遥测，安全拦截持续生效 | `工具 / 会话事件 -> 放行或拒绝 + events/*.jsonl` |
