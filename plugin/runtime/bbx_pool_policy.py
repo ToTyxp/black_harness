@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Classify app-server approvals and track session compaction limits."""
 
+from collections import deque
 from itertools import groupby
 import os
 from pathlib import Path
@@ -38,34 +39,72 @@ def shell_words(command):
     return list(lexer)
 
 
-def invocations(words):
+def _wrapper_options(argv, wrapper):
+    unknown_cwd = False
+    while argv and argv[0].startswith("-"):
+        option = argv.popleft()
+        if option == "--":
+            break
+        if wrapper == "env":
+            short = option[1:].lstrip("i") if not option.startswith("--") else ""
+            if short.startswith("C") or option == "--chdir" or option.startswith("--chdir="):
+                unknown_cwd = True
+            if short in ("u", "C") or option in ("--unset", "--chdir"):
+                if argv:
+                    argv.popleft()
+        elif wrapper == "command" and ("v" in option or "V" in option):
+            # Query options describe commands without executing them.
+            argv.clear()
+        elif wrapper == "exec" and re.fullmatch(r"-[cl]*a", option) and argv:
+            argv.popleft()
+    return unknown_cwd
+
+
+def _shell_script(argv):
+    options = iter(argv)
+    inline = False
+    for option in options:
+        if option == "--":
+            return next(options, None) if inline else None
+        if option in ("-", "+") or not option.startswith(("-", "+")):
+            return option if inline else None
+        if option.startswith("--"):
+            if option in ("--rcfile", "--init-file"):
+                next(options, None)
+            continue
+        flags = option[1:]
+        if option.startswith("-") and "c" in flags:
+            inline = True
+        if "o" in flags or "O" in flags:
+            next(options, None)
+    return None
+
+
+def invocations(words, inherited_unknown_cwd=False):
     for separator, group in groupby(words, lambda word: bool(word) and set(word) <= COMMAND_SEPARATORS):
         if separator:
             continue
-        argv = list(group)
+        argv = deque(group)
+        unknown_cwd = inherited_unknown_cwd
         while argv:
             name = Path(argv[0]).name
-            if name == "env":
-                argv.pop(0)
-                while argv and argv[0] in ("-i", "--ignore-environment", "--"):
-                    argv.pop(0)
+            if name in ("env", "command", "exec"):
+                argv.popleft()
+                unknown_cwd = _wrapper_options(argv, name) or unknown_cwd
             elif ASSIGNMENT.match(argv[0]) or name in {
-                "command", "exec", "nohup", "time", "if", "then", "elif", "else", "while", "until", "do", "!",
+                "nohup", "time", "if", "then", "elif", "else", "while", "until", "do", "!",
             }:
-                argv.pop(0)
+                argv.popleft()
             else:
                 break
         if not argv:
             continue
         if Path(argv[0]).name in {"sh", "bash", "zsh"}:
-            for index, flag in enumerate(argv[1:], 1):
-                if not flag.startswith("-") or flag == "--":
-                    break
-                if not flag.startswith("--") and "c" in flag and len(argv) > index + 1:
-                    yield from invocations(shell_words(argv[index + 1]))
-                    break
+            argv.popleft()
+            if script := _shell_script(argv):
+                yield from invocations(shell_words(script), unknown_cwd)
         else:
-            yield argv
+            yield list(argv), unknown_cwd
 
 
 def unsafe_rm(args, locations, root):
@@ -164,9 +203,9 @@ class ApprovalPolicy:
 
             expanded = list(words)
             locations = {cwd}
-            for argv in invocations(words):
+            for argv, unknown_cwd in invocations(words):
                 program = Path(argv[0]).name
-                if program == "cd":
+                if program == "cd" and not unknown_cwd:
                     destination = argv[1] if len(argv) == 2 else ""
                     if not destination or destination.startswith("-") or any(ch in destination for ch in "$`"):
                         locations.add(None)
@@ -174,7 +213,7 @@ class ApprovalPolicy:
                         locations.add(normalized(destination, cwd))
                     else:
                         locations.add(None)
-                elif program == "rm" and unsafe_rm(argv[1:], locations, self.cwd):
+                elif program == "rm" and unsafe_rm(argv[1:], {None} if unknown_cwd else locations, self.cwd):
                     return "red"
                 expanded.extend(argv)
             programs = [Path(word).name for word in expanded]

@@ -78,8 +78,14 @@ def _script_command(cmd):
             words = words[1:]
         elif name == "env":
             words = words[1:]
-            while words and words[0] in ("-i", "--ignore-environment"):
-                words = words[1:]
+            while words:
+                option = words[0]
+                if option in ("-u", "--unset"):
+                    words = words[2:]
+                elif option in ("-i", "--ignore-environment") or option.startswith("--unset="):
+                    words = words[1:]
+                else:
+                    break
             if words[:1] == ["--"]:
                 words = words[1:]
         elif name in ("sh", "bash", "zsh"):
@@ -100,17 +106,20 @@ def classify_bridge_outcome(rc, err_str="") -> tuple[bool, str]:
         return False, "NONE"
     if rc == 79:
         return True, "SOL_COMPACTION_ESCALATION"
-    if rc == 75 or "CODEX_UPSTREAM_TIMEOUT" in err_str:
+    if rc == 75 or "CODEX_UPSTREAM_TIMEOUT" in (err_str or ""):
         return True, "CODEX_UPSTREAM_TIMEOUT"
     return True, "GATE_NONZERO_EXIT"
 
 
 def classify_post_tool(tool_name: str, args: dict, err_str: str, reported_exit=None) -> tuple[str, str, int, bool, str]:
+    err_str = err_str or ""
     if type(reported_exit) is int:
         rc = reported_exit
     else:
         match = re.search(r"exit (?:status |code )?(\d+)", err_str, re.I)
-        rc = int(match.group(1)) if match else int(bool(err_str))
+        rc = int(match.group(1)) if match else 0
+        if not rc and err_str:
+            rc = 1
 
     comp = "other"
     act = _map_tool_to_enum_action(tool_name)

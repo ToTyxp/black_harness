@@ -24,7 +24,7 @@ PLUGIN = ROOT / "plugin"
 RUNTIME = PLUGIN / "runtime"
 sys.path.insert(0, str(RUNTIME))
 
-from bbx_hook_events import classify_post_tool
+from bbx_hook_events import classify_bridge_outcome, classify_post_tool
 from bbx_pool_bridge import record
 from bbx_pool_home import prepare_home, worker_tmpdir
 from bbx_pool_policy import ApprovalPolicy, operation
@@ -309,17 +309,13 @@ resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
         self.addCleanup(self.stop_pool)
 
     def check_socket_bind(self):
-        probe = self.root / "socket-probe"
-        if len(os.fsencode(probe)) > 90:
-            return False
         try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as test:
-                test.bind(str(probe))
+            with tempfile.TemporaryDirectory(prefix="bbx-sock-", dir="/tmp") as directory:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as test:
+                    test.bind(str(Path(directory) / "probe.sock"))
             return True
-        except PermissionError:
+        except OSError:
             return False
-        finally:
-            probe.unlink(missing_ok=True)
 
     def pool_command(self, *args, **kwargs):
         return subprocess.run([sys.executable, "-B", str(self.pool_script), *args],
@@ -595,6 +591,36 @@ resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
         with self.assertRaises(OSError):
             worker_tmpdir(self.target)
 
+    def test_rm_policy_checks_wrapped_commands(self):
+        self.enterContext(patch("bbx_pool_policy.Path.home", return_value=self.root / "home"))
+        policy = ApprovalPolicy(self.config, self.target, self.host_repo, False)
+        red_commands = (
+            "env -u FOO rm -rf ../escape",
+            "env --unset=FOO rm -rf ../escape",
+            "env --unset FOO rm -rf ../escape",
+            "env -C .. rm -rf escape",
+            "env --chdir=.. sh -c 'rm -rf escape'",
+            "command -p rm -rf ../escape",
+            "command -- rm -rf ../escape",
+            "exec -cl -- rm -rf ../escape",
+            "exec -ca label rm -rf ../escape",
+            "sh -c -- 'rm -rf ../escape'",
+            "sh -o errexit -c 'rm -rf ../escape'",
+            "bash -o errexit -c 'rm -rf ../escape'",
+            "zsh -o errexit -c 'rm -rf ../escape'",
+        )
+        green_commands = (
+            "command -v rm",
+            "command -V rm",
+            "env -u FOO sh -o errexit -c 'rm -rf build'",
+            "env -C .. true && rm -rf build",
+        )
+        for expected, commands in (("red", red_commands), ("green", green_commands)):
+            for command in commands:
+                with self.subTest(command=command):
+                    request = operation(APPROVAL, {"command": command}, self.target)
+                    self.assertEqual(policy.classify(request), expected)
+
     def test_sol_second_compaction_interrupts_and_resume_raises_budget(self):
         first = self.worker("compact 1")
         self.assertEqual(first.returncode, 0, first.stderr)
@@ -773,6 +799,27 @@ resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
                 (Path(directory) / name).chmod(0o600)
 
 
+class TestSocketProbe(unittest.TestCase):
+    def test_probe_uses_short_tmp_path_and_cleans_up_on_socket_errors(self):
+        pool = TestPoolAndProbes()
+        pool.root = Path("/tmp") / ("long" * 40)
+        for error in (None, PermissionError("bind denied"), OSError("bind failed")):
+            with (
+                self.subTest(error=error),
+                patch.object(tempfile, "TemporaryDirectory") as directory,
+                patch.object(socket, "socket") as create_socket,
+            ):
+                temp = directory.return_value
+                temp.__enter__.return_value = "/tmp/bbx-probe-fixture"
+                bind = create_socket.return_value.__enter__.return_value.bind
+                bind.side_effect = error
+                self.assertIs(pool.check_socket_bind(), error is None)
+                self.assertEqual(directory.call_args.kwargs["dir"], "/tmp")
+                create_socket.assert_called_once_with(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.assertEqual(Path(bind.call_args.args[0]).parent, Path("/tmp/bbx-probe-fixture"))
+                temp.__exit__.assert_called_once()
+
+
 class TestTelemetryClassification(unittest.TestCase):
     def test_bridge_outcomes_match_hook_events(self):
         bridge = 'TAG="audit run" env TAG2=verify sh "/opt/BBX Plugin/codex-bridge.sh"'
@@ -816,6 +863,8 @@ class TestTelemetryClassification(unittest.TestCase):
             ("worktree.sh recast\nprintf done", "other", "run_command"),
             ("bash worktree.sh recast", "worktree", "recast_worktree"),
             ("zsh worktree.sh land-agile", "worktree", "agile_land"),
+            ("env -u FOO sh /path/codex-bridge.sh run-worker sol", "codex_bridge", "sol_worker_run"),
+            ("env --unset=FOO sh /path/codex-bridge.sh run-worker sol", "codex_bridge", "sol_worker_run"),
             ('worktree.sh create "recast later"', "worktree", "run_command"),
             ('codex-bridge.sh run-worker other "run-worker sol"', "codex_bridge", "run_command"),
             ("verify-module.sh orders", "verify_module", "run_command"),
@@ -829,6 +878,20 @@ class TestTelemetryClassification(unittest.TestCase):
                 self.assertEqual(result, (component, action, 0, False, "NONE"))
         notes = classify_post_tool("write_to_file", {"TargetFile": "task/recast-notes.md"}, "")
         self.assertEqual(notes, ("worktree", "recast_notes_written", 0, False, "NONE"))
+
+    def test_error_text_with_exit_zero_requires_explicit_success(self):
+        args = {"CommandLine": "sh codex-bridge.sh run-worker sol"}
+        for error in ("expected exit 0, got crash", "expected exit code 0, got crash"):
+            with self.subTest(error=error):
+                self.assertEqual(
+                    classify_post_tool("run_command", args, error),
+                    ("codex_bridge", "sol_worker_run", 1, True, "GATE_NONZERO_EXIT"),
+                )
+                self.assertEqual(
+                    classify_post_tool("run_command", args, error, reported_exit=0),
+                    ("codex_bridge", "sol_worker_run", 0, False, "NONE"),
+                )
+        self.assertEqual(classify_bridge_outcome(1, None), (True, "GATE_NONZERO_EXIT"))
 
     def test_only_known_other_tool_errors_are_suppressed(self):
         for error in ("File does not exist", "target content not found", "StartLine is greater than EndLine",
