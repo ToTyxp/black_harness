@@ -54,10 +54,10 @@ DEFAULT_CARBON_EMAIL = "carbon@bbx.local"
 HARD_PROTECTED_PREFIXES = (".git/", ".agents/", ".task-tmp/")
 HARD_PROTECTED_EXACT = {".git", ".agents", ".task-tmp"}
 MAX_STAGED_BLOB_BYTES = 2 * 1024 * 1024
-LARGE_ASSET_SUFFIXES = {
+LARGE_ASSET_SUFFIXES = (
     ".sqlite", ".sqlite3", ".db", ".pt", ".pth", ".onnx", ".safetensors",
     ".ckpt", ".gguf", ".h5", ".parquet", ".mp4", ".mov", ".zip",
-}
+)
 
 
 class SchemaError(Exception):
@@ -105,13 +105,16 @@ def _atomic_write_json(path: str, payload: Any) -> None:
 def _repo_common_git(repo_real: str) -> Optional[str]:
     try:
         out = subprocess.check_output(
-            ["git", "-C", repo_real, "rev-parse", "--git-common-dir"],
+            ["git", "-C", repo_real, "rev-parse", "--show-prefix", "--git-common-dir"],
             stderr=subprocess.DEVNULL,
             text=True,
-        ).strip()
-        return os.path.realpath(os.path.join(repo_real, out))
-    except Exception:
+        )
+        prefix, _, common = out.partition("\n")
+        if not prefix and common:
+            return os.path.realpath(os.path.join(repo_real, common.removesuffix("\n")))
+    except (OSError, subprocess.CalledProcessError):
         return None
+    return None
 
 
 def _worktree_records(repo_dir: str) -> List[Tuple[str, str]]:
@@ -380,9 +383,6 @@ def parse_tasks_packet(raw: str) -> Dict[str, Any]:
     schema_version = int(schema_ver_raw) if schema_ver_raw.isdigit() else 2
 
     mod_id = _extract_md_meta(raw, ("Module-ID", "Module ID"))
-    mode = _extract_md_meta(raw, ("Mode", "Governance Mode")) or "strict"
-    if mode == "explore":
-        mode = "agile"
     baseline_sha = _extract_md_meta(raw, ("Baseline-SHA", "Approved Baseline (B0)"))
     squad_or_tier = _extract_md_meta(raw, ("Squad", "Worker Tier")).lower()
     if squad_or_tier in ("carbon+sol", "sol"):
@@ -415,7 +415,7 @@ def parse_tasks_packet(raw: str) -> Dict[str, Any]:
     return {
         "schema_version": schema_version,
         "module_id": mod_id,
-        "mode": mode,
+        "mode": "agile",
         "baseline_sha": baseline_sha,
         "worker_tier": worker_tier,
         "review_policy": review_policy,
@@ -498,8 +498,9 @@ def check_path_scope(
         if match_scope_pattern(norm, prot):
             return False, f"PROTECTED_OVERRIDE: '{norm}' matched Protected Contract rule '{prot}'"
 
-    if "/" not in norm:
-        if any(pattern.strip().strip("`").strip() == norm for pattern in allowed_patterns):
+    if "/" not in norm or "/" not in rel_path:
+        root_name = norm if "/" not in norm else rel_path
+        if any(pattern.strip().strip("`").strip() == root_name for pattern in allowed_patterns):
             return True, "ALLOWED"
         if not allow_root_files:
             return False, f"ROOT_FILE_FENCE: '{norm}' requires an exact Allowed Scope entry or allow_root_files"
@@ -1115,7 +1116,8 @@ def _cmd_check_staged(args: argparse.Namespace) -> int:
     git = ["git", f"--git-dir={args.git_dir}", f"--work-tree={args.work_tree}"]
     with open(args.scope_json, encoding="utf-8") as scope_file:
         scope = json.load(scope_file)
-    scope.setdefault("protected", [])
+    if isinstance(scope, dict):
+        scope.setdefault("protected", [])
     validate_scope(scope)
     raw = subprocess.check_output([*git, "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z"])
     if not raw:
@@ -1136,7 +1138,7 @@ def _cmd_check_staged(args: argparse.Namespace) -> int:
             match_scope_pattern(rel_path, pattern) for pattern in scope.get("allow_large_assets", [])
         ):
             continue
-        if posixpath.splitext(rel_path)[1].lower() in LARGE_ASSET_SUFFIXES:
+        if rel_path.lower().endswith(LARGE_ASSET_SUFFIXES):
             sys.stderr.write(f"BBX_PRECOMMIT_REJECT: LARGE_ASSET: '{rel_path}' has a restricted suffix\n")
             return 1
         if mode != "160000" and int(subprocess.check_output([*git, "cat-file", "-s", oid])) > MAX_STAGED_BLOB_BYTES:
