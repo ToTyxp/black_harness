@@ -399,6 +399,7 @@ def require_frozen_dispatch(ledger, dispatch, *, reject_code="DISPATCH_MISMATCH"
     frozen = ledger / "dispatches" / f"{dispatch['dispatch_id']}.json"
     if frozen.is_file() and schema.validate_dispatch_envelope(read_json(frozen)) != dispatch:
         reject(reject_code, "Dispatch differs from its frozen host record", 70)
+    return frozen
 
 
 def publish_salvage(repo, wt, meta, pinned, receiver):
@@ -727,7 +728,7 @@ def land(repo, args):
     print(f"LANDED_AGILE={landed}")
 
 
-def remove_worker(repo, wt, *, drop_registration=False):
+def remove_worker(repo, wt, *, drop_registration=False, prune=True):
     if wt.exists():
         registration(repo, wt)
         shutil.rmtree(wt)
@@ -740,8 +741,8 @@ def remove_worker(repo, wt, *, drop_registration=False):
             if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
                 raise
     if drop_registration:
-        path.unlink()
-    else:
+        path.unlink(missing_ok=True)
+    elif prune:
         git(repo, "worktree", "prune")
 
 
@@ -749,6 +750,79 @@ def cleanup(repo, args):
     wt = managed_path(Path(args.wt_dir).resolve(), repo)
     with schema.acquire_shared_locks(str(repo)):
         remove_worker(repo, wt)
+
+
+def staged_ref(dispatch_id):
+    return f"refs/bbx/staged/{dispatch_id}"
+
+
+def stage_marker_mismatch():
+    reject("LAND_AGILE_REJECT", "Dispatch ID already staged or landed with a different tip, target or base", 71)
+
+
+def stage(repo, args):
+    wt = Path(args.wt_dir).resolve()
+    dispatch = schema.validate_dispatch_envelope(read_json(args.dispatch_file), repo_dir=str(repo))
+    base, dispatch_id = dispatch["base_sha"], dispatch["dispatch_id"]
+    registered = metadata_path(repo, wt)
+    ledger = registered.parent.parent
+    ticket_path = ledger / "staged" / f"{dispatch_id}.json"
+    landed_path = ledger / "landed" / ticket_path.name
+    with schema.acquire_shared_locks(str(repo)):
+        landed = landed_path.is_file()
+        marker_path = landed_path if landed else ticket_path
+        marker = read_json(marker_path) if marker_path.is_file() else None
+        missing_clone = not wt.exists()
+        if landed and missing_clone and not registered.exists() and marker.get("wt_real") == str(wt):
+            # A completed batch may have already removed the registration.
+            managed_path(wt, repo)
+            meta = {**marker, "k_sha": marker["base_sha"]}
+        else:
+            meta = registration(repo, wt)
+        ref = worker_landing_target(repo, meta, dispatch)
+        if marker is not None and (marker.get("target_ref"), marker.get("base_sha")) != (ref, base):
+            stage_marker_mismatch()
+        if meta.get("k_sha") != base:
+            reject("WT_VERIFY_REJECT", "Worker registration does not match the supplied base", 69)
+        require_landing_target(repo, ref)
+        frozen = require_frozen_dispatch(ledger, dispatch, reject_code="LAND_AGILE_REJECT")
+
+        lock = nullcontext() if marker is not None and missing_clone else locked_step_repo(wt)
+        with lock as step_git:
+            receipt = read_json(args.receipt_file) if marker is None or missing_clone else None
+            if step_git is None:
+                schema.validate_receipt_envelope(receipt, expected_dispatch=dispatch)
+                if receipt["state"] != "completed":
+                    reject("LAND_AGILE_REJECT", "Only a completed receipt can stage", 72)
+                pinned = receipt["head_sha"]
+            else:
+                pinned = step_tip(step_git)
+            if marker is not None:
+                pins = (marker.get("source_oid"), marker.get("landed_oid")) if landed else (marker.get("pinned_oid"),)
+                if pinned not in pins:
+                    stage_marker_mismatch()
+            else:
+                if not schema._git_ref_oid(str(repo), ref):
+                    reject("LAND_AGILE_REJECT", f"Frozen target branch is missing: {ref}", 69)
+                import_landing_head(repo, step_git, dispatch, receipt, pinned, None)
+                commits = check_landing(repo, dispatch, receipt, pinned)
+                touched = review_landing(repo, ledger, dispatch, base, pinned, commits)
+                if not frozen.is_file():
+                    schema._atomic_write_json(str(frozen), dispatch)
+                git(repo, "update-ref", "--no-deref", staged_ref(dispatch_id), pinned)
+                schema._atomic_write_json(str(ticket_path), {
+                    "dispatch_id": dispatch_id, "run_id": meta["run_id"], "module_id": meta["module_id"],
+                    "wt_real": str(wt), "wt_key": registered.stem, "base_sha": base, "target_ref": ref,
+                    "pinned_oid": pinned, "commits": commits, "touched_paths": touched,
+                    "staged_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                })
+        obsolete = imported_ref(meta)
+        imported = schema._git_ref_oid(str(repo), obsolete)
+        if imported and schema._is_ancestor(str(repo), imported, pinned):
+            delete_ref_at(repo, obsolete, imported)
+        if args.cleanup:
+            remove_worker(repo, wt, prune=False)
+    print(f"STAGED_AGILE={pinned}")
 
 
 def registered_workers(repo, ledger):
@@ -891,6 +965,7 @@ def parse_args():
         ("salvage-steps", salvage_steps, ("wt_dir", "dispatch_file")),
         ("recast", recast, ("wt_dir", "base_sha")),
         ("land-agile", land, ("wt_dir", "dispatch_file", "receipt_file")),
+        ("stage-agile", stage, ("wt_dir", "dispatch_file", "receipt_file")),
         ("cleanup", cleanup, ("wt_dir",)),
         ("gc", gc, ()),
     ):
@@ -902,7 +977,7 @@ def parse_args():
                 command.add_argument(operand[:-1], nargs="?")
             else:
                 command.add_argument(operand)
-        if name in ("child-merge", "land-agile"):
+        if name in ("child-merge", "land-agile", "stage-agile"):
             command.add_argument("--cleanup", action="store_true")
         if name == "gc":
             command.add_argument("--apply", action="store_true")
