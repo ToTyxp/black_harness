@@ -134,6 +134,51 @@ class TestV8Rules(unittest.TestCase):
         self.assertIn("本轮干了什么事", skill_text)
         self.assertNotIn("ask_question", skill_text)
 
+    def test_captain_stages_by_default_and_keeps_single_slice_compatibility(self):
+        text = (PLUGIN_ROOT / "agents" / "bbx-squad-lead.md").read_text(encoding="utf-8")
+        delivery = text.split("## 交付与主控回报", 1)[1]
+        self.assertIn(
+            "默认调用 `~/.gemini/config/plugins/codex-blackbox/runtime/worktree.sh stage-agile "
+            "<repo> <wt> <dispatch_json> <wt>/.task-tmp/receipt.json --cleanup`",
+            delivery,
+        )
+        for term in (
+            "范围与微卡片审计", "固定暂存引用", "回收孙克隆目录", "保持目标子分支指针不动",
+            "另起一行输出 `STAGED_AGILE=<sha>`", "worktree.sh land-agile", "`LANDED_AGILE=<sha>`",
+            "worktree.sh import-steps", "`PINNED_OID=<sha>`",
+        ):
+            self.assertIn(term, delivery)
+
+    def test_agile_batch_waits_for_all_staged_slices_on_the_same_base(self):
+        for path in (
+            "agents/bbx-squad-lead.md", "rules/GEMINI.md", "rules/WORKFLOWS.md", "skills/bbx-plan-max/SKILL.md",
+        ):
+            with self.subTest(path=path):
+                text = (PLUGIN_ROOT / path).read_text(encoding="utf-8")
+                self.assertIn("stage-agile", text)
+                self.assertRegex(
+                    text,
+                    r"同一 `run_id` 与 `child_base_sha`[^。]*未全部交卷收回前"
+                    r"[^。]*严禁提前合流[^。]*直接改写子分支[^。]*`git rebase main`",
+                )
+                self.assertRegex(
+                    text,
+                    r"全部交卷收回[^。]*各自的 `STAGED_AGILE=<sha>` 后[^。]*主控[^。]*1 次 "
+                    r"`worktree\.sh land-batch <repo> feat/<slug> --run-id <run_id> --cleanup`"
+                    r"[^。]*无重叠提交[^。]*一次性原子合入子分支[^。]*同步子工作区[^。]*禁推 `main`",
+                )
+
+    def test_main_advancement_requires_reverification_after_batch_landing(self):
+        for path in ("rules/GEMINI.md", "rules/WORKFLOWS.md", "skills/bbx-plan-max/SKILL.md"):
+            with self.subTest(path=path):
+                text = (PLUGIN_ROOT / path).read_text(encoding="utf-8")
+                self.assertIn("全局 `main` 不加锁", text)
+                self.assertRegex(
+                    text,
+                    r"另一窗口[^。]*推进 `main`[^。]*整批合入子分支后[^。]*`git rebase main`"
+                    r"[^。]*重跑全测与漂移对账[^。]*本轮干了什么事[^。]*请求用户确认新的 `verified_sha`",
+                )
+
     def test_plan_audit_selects_and_announces_one_of_five_effort_levels(self):
         for path in ("skills/bbx-plan-max/SKILL.md", "rules/GEMINI.md", "rules/WORKFLOWS.md"):
             with self.subTest(path=path):

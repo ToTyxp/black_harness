@@ -19,13 +19,15 @@
 ## 3. 主控派工与交付（主 → 子 → 孙）
 
 1. 宿主主目录稳留 `main`，各并行对话从 `worktree.sh child-create <repo> feat/<slug>` 建自己的独立子工作区。
-2. **顶层正交默认齐发**。凡可拆出 ≥ 2 个无重叠 `Allowed Scope` 的垂直切片，同一回合批量调用 `worktree.sh create ... --goal "<一句话总目标>"` 并并发唤起各自的 `bbx-squad-lead`。孙克隆创建时必须带 `--target-branch feat/<slug>` 和子分支基准 SHA。共享入口胶水先打薄桩或收尾合入。`land-agile` 由队长自动线性重放到目标子分支并同步子工作区，禁推 `main`。孙合入子全程零弹窗。
+2. **顶层正交默认齐发**。凡可拆出 ≥ 2 个无重叠 `Allowed Scope` 的垂直切片，同一回合批量调用 `worktree.sh create ... --goal "<一句话总目标>"` 并并发唤起各自的 `bbx-squad-lead`。孙克隆创建时必须带 `--target-branch feat/<slug>` 和子分支基准 SHA。共享入口胶水先打薄桩或整批合入后收尾。队长默认用 `stage-agile` 暂存，目标子分支指针保持原位。独立单切片兼容 `land-agile` 直合。孙合入子全程零弹窗，禁推 `main`。
 3. 派工首行为 `[SUBAGENT_LOCK role=squad_lead task=<mod> wt=<wt_real> repo=<repo_real>]`。传入总目标、`Allowed Scope`、`Protected Contracts`、`context_refs` 和验收不变量。
-4. 接收 `{status, evidence, assumptions}` + 脚本合成的 3 秒追踪看板 `board`（🎯 发信冻结、📦 Git 真值、⚠️ 中文暗礁）+ 交付 SHA。`LANDED_AGILE=<sha>` 表示已合入子分支，`PINNED_OID=<sha>` 表示受控导入的步进链，分支引用保持原位。未取得交付 SHA 时只接收三字段与可用看板。
+4. 接收 `{status, evidence, assumptions}` + 脚本合成的 3 秒追踪看板 `board`（🎯 发信冻结、📦 Git 真值、⚠️ 中文暗礁）+ 交付 SHA。`STAGED_AGILE=<sha>` 表示已固定暂存引用，`LANDED_AGILE=<sha>` 表示单切片已直合子分支，`PINNED_OID=<sha>` 表示受控导入的步进链，分支引用保持原位。未取得交付 SHA 时只接收三字段与可用看板。
    - `completed` 的 `evidence` 留空 `""` 或用 ≤ 80 字符补充看板外的关键实测。`failed`、`input-required`、`rejected` 用 ≤ 200 字符写清中文根因，省略原始堆栈。
    - `assumptions` 优先 `[]`，每条 ≤ 60 字符。3 准写为未定接口的默认约定、实际方案取舍、未覆盖的外部环境前提。3 禁写为复述 Git 改动、空泛免责、把已知缺陷写成假设。
 5. Sol 两轮修补未过或 `exit 79` 且压缩额度用尽时，由队长执行 `worktree.sh recast`。需求歧义或切片过大则提纯派工后继续用 Sol。仅在确认高耦合并发或复杂算法死结时，精准点射 Astra 做编码救援。
-6. 子工作区验收与漂移对账通过后，**必须先在聊天正文给出一份直白清晰的「本轮干了什么事」总结**（讲清落地的改动、清理的包袱与实测结果，禁只丢文档链接），再呈请用户确认验证 SHA。获批后用 `worktree.sh child-merge <repo> feat/<slug> <verified_sha> --cleanup` 纯快进合回 `main`。主干并行推进导致非祖先拒合时，在子分支 `git rebase main` 并重跑全测、重新对账和确认，再合入。具体步骤见 `WORKFLOWS.md`。
+6. 同一 `run_id` 与 `child_base_sha` 的本批子智能体未全部交卷收回前，主控严禁提前合流、直接改写子分支或执行 `git rebase main`。本批子智能体全部交卷收回并拿到各自的 `STAGED_AGILE=<sha>` 后，主控调用 1 次 `worktree.sh land-batch <repo> feat/<slug> --run-id <run_id> --cleanup`，将全批无重叠提交一次性原子合入子分支并同步子工作区，禁推 `main`。
+7. 子工作区验收与漂移对账通过后，**必须先在聊天正文给出一份直白清晰的「本轮干了什么事」总结**（讲清落地的改动、清理的包袱与实测结果，禁只丢文档链接），再呈请用户确认验证 SHA。获批后用 `worktree.sh child-merge <repo> feat/<slug> <verified_sha> --cleanup` 纯快进合回 `main`。具体步骤见 `WORKFLOWS.md`。
+   收口验收期间全局 `main` 不加锁，支持多窗口独立并行交付。若收口验收时发现另一窗口已推进 `main`，或 `child-merge` 因主干推进拒绝快进，整批合入子分支后统一在子工作区 `git rebase main`，重跑全测与漂移对账，直白总结本轮干了什么事和实测结果，再请求用户确认新的 `verified_sha`。
 
 ## 4. 只读审查
 
