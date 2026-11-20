@@ -390,6 +390,8 @@ class TestParallelLand(RuntimeTestCase):
             ("outside", "src/blocked.py", "Blocked\n", ["src/allowed.py"], "SCOPE_AUDIT_REJECT"),
             ("smell", "src/smell.py", "debug" "ger\n", ["src/**"], "SCOPE_AUDIT_REJECT"),
             ("author", "src/author.py", "Author\n", ["src/**"], "PERSONAL_AUTHOR_FORBIDDEN"),
+            ("module", "src/module.py", "Module\n", ["src/**"], "COMMIT_SCOPE_MISMATCH"),
+            ("parents", "src/parents.py", "Parents\n", ["src/**"], "NON_LINEAR_COMMIT"),
         ):
             with self.subTest(mode=mode):
                 wt = self.create(mode)
@@ -400,6 +402,14 @@ class TestParallelLand(RuntimeTestCase):
                     tip = self.commit_step(wt, mode, path, contents)
                 finally:
                     self.env["GIT_AUTHOR_EMAIL"] = author
+                if mode == "module":
+                    self.step(wt, "commit", "--amend", "--no-verify", "--quiet", "-m", "feat(other): Change module")
+                    tip = self.step(wt, "rev-parse", "HEAD").strip()
+                if mode == "parents":
+                    tree = self.step(wt, "rev-parse", f"{tip}^{{tree}}").strip()
+                    message = self.step(wt, "log", "-1", "--format=%B", tip)
+                    tip = self.step(wt, "commit-tree", tree, "-p", tip, "-p", self.base, "-m", message).strip()
+                    self.step(wt, "update-ref", "refs/heads/step", tip)
                 dispatch, _, _ = self.landing_files(mode, [tip], scope)
                 before = [p.read_bytes() for p in self.registrations(wt)]
                 self.salvage(wt, dispatch, reason=reason)
@@ -418,12 +428,29 @@ class TestParallelLand(RuntimeTestCase):
         followup = json.loads(dispatch.read_text())
         followup.update(kind="continuation", expected_head_sha=first, dispatch_id=str(uuid.uuid4()),
                         codex_session_id=str(uuid.uuid4()))
-        second = self.commit_step(wt, module, "src/second.py", "Second\n")
+        followup["scope"] = {"allowed": ["**"], "protected": [], "allow_root_files": True}
+        second = self.commit_step(wt, module, "second.txt", "Second\n")
         self.salvage(wt, dispatch, reason="WT_VERIFY_REJECT")
         self.salvage(wt, self.write_json(dispatch, followup), previous=first, tip=second, count=1)
         self.assertEqual(self.git("rev-parse", ref).strip(), second)
         for path in self.registrations(wt):
             self.assertEqual(json.loads(path.read_text())["expected_head_sha"], second)
+
+    def test_salvage_keeps_both_baselines_when_the_imported_ref_update_fails(self):
+        module = "salvage-rollback"
+        wt = self.create(module)
+        tip = self.commit_step(wt, module, "src/salvage_rollback.py", "Recoverable\n")
+        dispatch, _, _ = self.landing_files(module, [tip], ["src/**"])
+        ref = f"refs/bbx/imported/parallel/{module}"
+        lock = self.repo / ".git" / f"{ref}.lock"
+        lock.parent.mkdir(parents=True)
+        lock.touch()
+        original = [path.read_bytes() for path in self.registrations(wt)]
+        self.salvage(wt, dispatch, reason="IMPORT_REJECT")
+        self.assertEqual(self.git("for-each-ref", "refs/bbx/imported/"), "")
+        self.assertEqual([path.read_bytes() for path in self.registrations(wt)], original)
+        lock.unlink()
+        self.salvage(wt, dispatch, count=1, tip=tip)
 
     def test_zero_delta_continuation_requires_host_pin_and_reaudits_the_full_chain(self):
         module = "zero-resume"

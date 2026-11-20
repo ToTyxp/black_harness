@@ -443,8 +443,12 @@ def salvage_steps(repo, args):
             payload = read_json(args.dispatch_file)
         except (OSError, ValueError):
             reject("BAD_DISPATCH", "Could not read dispatch JSON")
-        if isinstance(payload, dict) and schema.HEX40_RE.fullmatch(str(payload.get("expected_head_sha"))):
-            expected = payload["expected_head_sha"]
+        if not isinstance(payload, dict):
+            reject("BAD_DISPATCH", "Dispatch must be a JSON object")
+        head = payload.get("expected_head_sha")
+        if not isinstance(head, str) or not schema.HEX40_RE.fullmatch(head):
+            reject("BAD_DISPATCH_SHA", "Expected head must be a commit SHA")
+        expected = head
         dispatch = schema.validate_dispatch_envelope(payload, repo_dir=str(repo))
         base = dispatch["base_sha"]
         with schema.acquire_shared_locks(str(repo)):
