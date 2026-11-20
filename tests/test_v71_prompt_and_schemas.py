@@ -85,6 +85,12 @@ class TestV71PromptZones(unittest.TestCase):
             with self.subTest(block=index):
                 compile(heredoc or inline, f"{bridge.name}:block-{index}", "exec")
 
+    def test_worker_prompt_describes_single_step_commits_for_tracked_paths(self):
+        worker = (PLUGIN_ROOT / "runtime" / "prompts" / "WORKER_AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("暂存区为空且仅提交明确指定的已跟踪文件时", worker)
+        self.assertIn("`./.task-tmp/bbx-step-git commit -m ... -- <paths>`", worker)
+        self.assertNotIn("strict", worker)
+
     def test_main_rules_worker_and_reviewer_use_separate_paths(self):
         rules = PLUGIN_ROOT / "rules"
         main_rules = {"GEMINI.md", "WORKFLOWS.md"}

@@ -27,7 +27,7 @@ sys.path.insert(0, str(RUNTIME))
 
 import bbx_codex_pool
 from bbx_hook_events import classify_bridge_outcome, classify_post_tool
-from bbx_pool_bridge import record
+from bbx_pool_bridge import receipt_git_stat, record
 from bbx_pool_home import prepare_home, worker_tmpdir
 from bbx_pool_policy import ApprovalPolicy, operation
 from bbx_pool_turn import Turn
@@ -174,8 +174,12 @@ for line in sys.stdin:
             finish(ctx)
         elif text.startswith("approval "):
             approval(ctx, "item/commandExecution/requestApproval", command=text.removeprefix("approval "))
-        elif text.startswith("permissions "):
-            approval(ctx, "item/permissions/requestApproval", permissions=json.loads(text.removeprefix("permissions ")))
+        elif text.startswith("approvals "):
+            requests = json.loads(text.removeprefix("approvals "))
+            ctx["approval_results"] = []
+            ctx["approval_count"] = len(requests)
+            for method, request in requests:
+                approval(ctx, method, **request)
         elif text.startswith("compact"):
             count = int(text.split()[-1])
             for num in range(count):
@@ -215,10 +219,15 @@ for line in sys.stdin:
     elif req_id in waiting:
         ctx, request_method = waiting.pop(req_id)
         result = msg["result"]
-        if request_method == "item/permissions/requestApproval":
-            ctx["final"] = json.dumps(result)
-        else:
-            ctx["final"] = "accepted" if result.get("decision") == "accept" else "denied"
+        if request_method == "item/commandExecution/requestApproval":
+            result = "accepted" if result.get("decision") == "accept" else "denied"
+        if "approval_results" in ctx:
+            results = ctx["approval_results"]
+            results.append(result)
+            if len(results) != ctx["approval_count"]:
+                continue
+            result = json.dumps(results)
+        ctx["final"] = result
         finish(ctx)
 '''
 
@@ -233,6 +242,16 @@ class TestTurnMetrics(unittest.TestCase):
     def notify(self, at, method, **params):
         self.clock.monotonic.return_value = at
         self.turn.handle({"method": method, "params": {"turnId": self.turn.turn_id, **params}})
+
+    def test_final_text_joins_its_deltas_and_prefers_completed_text(self):
+        for at, item_id, delta in ((11, "final", "余"), (12, "other", "discarded"), (13, "final", "量")):
+            self.notify(at, "item/agentMessage/delta", itemId=item_id, delta=delta)
+        item = {"type": "agentMessage", "id": "final", "phase": "final_answer"}
+        self.notify(14, "item/completed", item=item)
+        self.assertEqual(self.turn.result()["final"], "余量")
+        self.notify(15, "item/completed", item={**item, "text": "完整余量"})
+        self.notify(16, "item/completed", item={**item, "phase": "commentary", "text": "comment"})
+        self.assertEqual(self.turn.result()["final"], "完整余量")
 
     def test_throughput_excludes_overlapping_and_replayed_command_intervals(self):
         first, second, third = (
@@ -309,6 +328,37 @@ class TestPoolClientWatchdog(unittest.TestCase):
                 turn = Turn(None, ROOT, {"cwd": ROOT, "role": "sol", "prompt": "check"})
                 self.assertEqual(turn.limits, wanted)
 
+    def test_run_request_classifies_pool_failures_and_preserves_hit_metrics(self):
+        request = {"prompt": "check", "max_wall_sec": 0}
+        for error, status, fallback, reason in (
+            (bbx_codex_pool.PoolUnavailable, 69, True, "app_server_unavailable"),
+            (TimeoutError, 75, False, "pool_response_timeout"),
+            (OSError, 75, False, "app_server_disconnect"),
+            (ValueError, 75, False, "app_server_disconnect"),
+            (KeyError, 75, False, "app_server_disconnect"),
+        ):
+            with (
+                self.subTest(error=error),
+                patch.object(bbx_codex_pool, "start_pool", return_value=True),
+                patch.object(bbx_codex_pool, "socket_exchange", side_effect=error),
+            ):
+                self.assertEqual(bbx_codex_pool.run_request(ROOT, "codex", ROOT, request), {
+                    "status": status, "fallback": fallback, "anomaly_reason": reason, "metrics": {"pool_hit": True},
+                })
+
+        with (
+            patch.object(bbx_codex_pool, "start_pool", side_effect=[None, False]),
+            patch.object(bbx_codex_pool, "socket_exchange", return_value={"status": 0, "metrics": {"spawn_ms": 3}})
+            as exchange,
+        ):
+            self.assertEqual(bbx_codex_pool.run_request(ROOT, "codex", ROOT, request), {
+                "status": 69, "fallback": True, "anomaly_reason": "app_server_unavailable",
+            })
+            exchange.assert_not_called()
+            self.assertEqual(bbx_codex_pool.run_request(ROOT, "codex", ROOT, request), {
+                "status": 0, "metrics": {"spawn_ms": 3, "pool_hit": False},
+            })
+
     def test_socket_keeps_a_short_handshake_for_unlimited_runs_and_control(self):
         for action, timeout, calls in (
             ("run", None, [call(2), call(None)]),
@@ -330,6 +380,85 @@ class TestPoolClientWatchdog(unittest.TestCase):
                 self.assertEqual(client.settimeout.call_args_list, calls)
                 self.assertEqual(client.mock_calls[1], call.connect("/pool"))
                 self.assertEqual(client.mock_calls[2][0], "sendall")
+
+
+class TestPoolBridgeDispatch(unittest.TestCase):
+    def test_published_bridge_prefers_its_local_request_entry_and_supports_legacy_cli(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="bbx-bridge-release-"))).resolve()
+        runtime = root / "release" / "runtime"
+        runtime.mkdir(parents=True)
+        bridge = runtime / "bbx_pool_bridge.py"
+        shutil.copyfile(RUNTIME / bridge.name, bridge)
+        prompt, output, sid_out, anomaly = (root / name for name in ("prompt", "output", "sid", "anomaly"))
+        prompt.write_text("余量")
+        env = dict(os.environ, PYTHONPATH=str(RUNTIME), CODEX_HOME=str(root), CODEX_BLACKBOX_CONFIG_DIR=str(root),
+                   CODEX_BLACKBOX_LOG_DIR=str(root / "logs"), CODEX_MAX_WALL_SEC="4")
+        pool_script = runtime / "bbx_codex_pool.py"
+        common = '''import json, os, sys
+
+def response(config, executable, home, request):
+    assert str(config) == str(home) == os.environ["CODEX_HOME"]
+    assert executable == "test-codex"
+    assert (request["role"], request["prompt"], request["max_wall_sec"]) == ("sol", "余量", 4)
+    return {"status": 0, "session_id": "fixture-session", "final": "release response"}
+'''
+        direct = '''
+run_request = response
+
+if __name__ == "__main__":
+    raise SystemExit(1)
+'''
+        legacy = '''
+if __name__ == "__main__":
+    _, action, codex_flag, executable, home_flag, home = sys.argv
+    assert (action, codex_flag, home_flag) == ("run", "--codex", "--home")
+    print(json.dumps(response(os.environ["CODEX_BLACKBOX_CONFIG_DIR"], executable, home, json.load(sys.stdin))))
+'''
+        for entry in (direct, legacy):
+            with self.subTest(in_process=entry == direct):
+                pool_script.write_text(common + entry)
+                result = subprocess.run(
+                    [sys.executable, "-B", str(bridge), "--codex", "test-codex", "--role", "sol", "--cwd", str(root),
+                     "--prompt", str(prompt), "--output", str(output), "--sid-out", str(sid_out),
+                     "--anomaly-out", str(anomaly)],
+                    env=env, capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output.read_text(), "release response")
+                self.assertEqual(sid_out.read_text(), "fixture-session\n")
+                self.assertEqual(json.loads(anomaly.read_text()), {"exit_code": 0, "anomaly_reason": ""})
+
+    def test_receipt_git_stat_uses_one_diff_and_keeps_truncation_and_empty_output(self):
+        short = "6 files changed, 6 insertions(+)"
+        names = ["余量.txt", "a | b.txt", "c.txt", "d.txt", "e.txt"]
+        rows = "".join(f" {name} | 1 +\n" for name in names)
+        head = "b" * 40
+        for diff, expected in (
+            (f"{rows} ...\n {short}\n", f"{short} ({', '.join(names)}, …)"),
+            ("", "0 files changed"),
+        ):
+            with self.subTest(diff=diff), patch("bbx_pool_bridge.subprocess.check_output", return_value=diff) as git:
+                self.assertEqual(receipt_git_stat(str(ROOT), "", BASE_SHA, head), expected)
+                git.assert_called_once()
+                self.assertEqual(git.call_args.args[0][-3:], ["--stat=120,80,5", f"{BASE_SHA}..{head}", "--"])
+
+    def test_pool_home_exports_gateway_helper_without_eager_import(self):
+        code = '''
+import sys
+sys.path.insert(0, sys.argv[1])
+import bbx_pool_home
+assert "codex_net_gateway" not in sys.modules
+assert "clean_gateway_proxy_env" in dir(bbx_pool_home)
+from bbx_pool_home import clean_gateway_proxy_env
+from codex_net_gateway import clean_gateway_proxy_env as original
+assert clean_gateway_proxy_env is original
+exports = {}
+exec("from bbx_pool_home import *", exports)
+assert exports["clean_gateway_proxy_env"] is original
+'''
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(RUNTIME)],
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class TestTurnWatchdog(unittest.IsolatedAsyncioTestCase):
@@ -687,51 +816,62 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         self.assertEqual(starts_after_audit[-1]["params"]["config"], review["config"])
         self.assertFalse((self.reader_target / ".task-tmp").exists())
 
-    def test_approval_allows_non_red_workers_and_denies_red_or_reader(self):
+    def test_approval_matrix_batches_worker_start_resume_and_reviewer(self):
         tmp = self.target / ".task-tmp" / ".tmp"
-        first = self.worker("approval python3 lint.py")
-        self.assertEqual((first.returncode, first.stdout), (0, "accepted"), first.stderr)
-        sid = self.session()
-        for command in ("python3 -m unittest", "rm -rf build/test-output"):
-            with self.subTest(command=command):
-                result = self.worker("approval " + command, sid)
-                self.assertEqual((result.returncode, result.stdout), (0, "accepted"), result.stderr)
         red_commands = (
             "git push origin main", "sudo true", f"cat {self.host_repo}/settings",
             "cat ../wt-other/file.txt", f"rm -rf {self.root}/outside", 'rm -rf "$HOME/foo"',
         )
-        for command in red_commands:
-            with self.subTest(command=command):
-                result = self.worker("approval " + command, sid)
-                self.assertEqual((result.returncode, result.stdout), (0, "denied"), result.stderr)
-        reviewer = self.bridge_command("run-reviewer", self.reader_target, self.task("approval cat file.txt"))
-        self.assertEqual((reviewer.returncode, reviewer.stdout), (0, "denied"), reviewer.stderr)
+        allowed = {"network": {"enabled": True}, "fileSystem": {"write": [str(self.target / "output")]}}
+        initial = (
+            (APPROVAL, {"command": "python3 lint.py"}, "accepted"),
+            (PERMISSIONS, {"permissions": allowed}, {"permissions": allowed}),
+            (PERMISSIONS, {"permissions": {"fileSystem": {"read": [str(self.host_repo / "README.md")]}}},
+             {"permissions": {}}),
+            (PERMISSIONS, {"permissions": {"fileSystem": {"entries": [
+                {"path": {"type": "path", "path": str(self.target / ".git")}, "access": "read"},
+            ]}}}, {"permissions": {}}),
+        )
+        resumed = (
+            (APPROVAL, {"command": "python3 -m unittest"}, "accepted"),
+            (APPROVAL, {"command": "rm -rf build/test-output"}, "accepted"),
+            *((APPROVAL, {"command": command}, "denied") for command in red_commands),
+        )
+        reviewer = (
+            (APPROVAL, {"command": "cat file.txt"}, "denied"),
+            (PERMISSIONS, {"permissions": allowed}, {"permissions": {}}),
+        )
+
+        def prompt(cases):
+            return "approvals " + json.dumps([(method, request) for method, request, _ in cases])
+
+        def assert_decisions(result, cases):
+            self.assertEqual(result.returncode, 0, result.stderr)
+            decisions = json.loads(result.stdout)
+            self.assertEqual(len(decisions), len(cases))
+            for (method, request, expected), decision in zip(cases, decisions):
+                with self.subTest(method=method, request=request):
+                    self.assertEqual(decision, expected)
+
+        assert_decisions(self.worker(prompt(initial)), initial)
+        sid = self.session()
+        assert_decisions(self.worker(prompt(resumed), sid), resumed)
+        (self.reader_target / "link").symlink_to("file.txt")
+        assert_decisions(self.bridge_command("run-reviewer", self.reader_target, self.task(prompt(reviewer))), reviewer)
+
         stats = self.stats()
-        self.assertEqual(stats["approval_green"], 3)
-        self.assertEqual(stats["approval_red"], len(red_commands) + 1)
+        self.assertEqual((stats["approval_green"], stats["approval_red"]), (4, len(red_commands) + 4))
+        self.assertCountEqual(
+            [(sample["metrics"]["approval_green"], sample["metrics"]["approval_red"]) for sample in stats["samples"]],
+            [(2, 2), (2, len(red_commands)), (0, 2)],
+        )
         self.assertFalse(self.rpc("turn/interrupt"))
-        resume = self.rpc("thread/resume")[-1]["params"]
+        self.assertEqual(len(self.rpc("thread/start")), 2)
+        resume_call, = self.rpc("thread/resume")
+        resume = resume_call["params"]
+        self.assertEqual(resume["threadId"], sid)
         self.assertEqual((resume["permissions"], resume["approvalPolicy"]), ("bbx_isolated", "on-request"))
         self.assertEqual(resume["config"]["shell_environment_policy"], {"set": {"TMPDIR": str(tmp)}})
-
-    def test_permissions_request_returns_requested_non_red_permissions(self):
-        allowed = {"network": {"enabled": True}, "fileSystem": {"write": [str(self.target / "output")]}}
-        cases = (
-            (allowed, allowed),
-            ({"fileSystem": {"read": [str(self.host_repo / "README.md")]}}, {}),
-            ({"fileSystem": {"entries": [{"path": {"type": "path", "path": str(self.target / ".git")},
-                                         "access": "read"}]}}, {}),
-        )
-        for requested, expected in cases:
-            with self.subTest(requested=requested):
-                result = self.worker("permissions " + json.dumps(requested))
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(result.stdout), {"permissions": expected})
-        reviewer = self.bridge_command("run-reviewer", self.reader_target, self.task("permissions " + json.dumps(allowed)))
-        self.assertEqual(reviewer.returncode, 0, reviewer.stderr)
-        self.assertEqual(json.loads(reviewer.stdout), {"permissions": {}})
-        stats = self.stats()
-        self.assertEqual((stats["approval_green"], stats["approval_red"]), (1, 3))
 
     def test_legacy_pending_session_resumes_in_pool_and_fallback(self):
         first = self.worker("hello")
@@ -906,6 +1046,9 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         (self.root / "receipt-fixture.json").write_text(json.dumps(receipt))
         result = self.bridge_command("run-worker", "astra", self.target, dispatch_path)
         self.assertEqual(result.returncode, 0, result.stderr)
+        worker_prompt = self.rpc("turn/start")[-1]["params"]["input"][0]["text"]
+        self.assertIn("When the index is empty and committing only explicitly named tracked files", worker_prompt)
+        self.assertIn("`./.task-tmp/bbx-step-git commit -m ... -- <paths>`", worker_prompt)
         summary = json.loads(result.stdout)
         self.assertEqual(set(summary), {"status", "head_sha", "session_id", "git_stat", "evidence", "assumptions", "board"})
         self.assertEqual(summary["status"], "input-required")
