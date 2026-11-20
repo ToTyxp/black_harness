@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import json
 import os
@@ -310,6 +311,53 @@ class TestParallelLand(RuntimeTestCase):
             self.assertEqual((meta["target_ref"], meta["goal"], meta["expected_head_sha"]), (TARGET, goal, self.base))
             self.assertIsNone(meta["codex_session_id"])
             self.assertIsNone(meta["active_dispatch_id"])
+
+    def test_empty_step_import_rejects_but_recast_restores_notes(self):
+        wt = self.create("empty")
+        note = wt / ".task-tmp" / "recast-notes.md"
+        note.write_text("Keep this note\n", encoding="utf-8")
+        result = self.worktree("import-steps", wt)
+        self.assertEqual(result.returncode, 66, result.stderr)
+        self.assertTrue(result.stderr.startswith("EMPTY_STEP_DELTA:"))
+        self.assert_success(self.worktree("recast", wt, self.base))
+        self.assertEqual(note.read_text(), "Keep this note\n")
+        self.assertEqual(self.step(wt, "rev-parse", "HEAD").strip(), self.base)
+        self.assertEqual(self.git("for-each-ref", "refs/bbx/"), "")
+
+    def test_step_bundle_exports_incrementally_with_an_optional_base(self):
+        wt = self.create("bundle")
+        tip = self.commit_step(wt, "bundle", "src/bundle.py", "Bundle\n")
+        full = Path(self.step(wt, "export-bundle").strip())
+        incremental = self.root / "incremental.bundle"
+        self.assertEqual(self.step(wt, "export-bundle", incremental, self.base).strip(), str(incremental))
+        self.assertIn(f"{tip} HEAD\n", self.git("bundle", "list-heads", full))
+        self.assertEqual(self.git("bundle", "list-heads", incremental), f"{tip} refs/heads/step\n")
+        receiver = self.root / "empty.git"
+        self.git("init", "--bare", "--quiet", receiver)
+        self.git("bundle", "verify", full, repo=receiver)
+        missing = self.run_command("git", "-C", receiver, "bundle", "verify", incremental)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn(self.base, missing.stderr)
+        self.assertEqual(self.assert_success(self.worktree("import-steps", wt, self.base)).strip(), tip)
+
+    def test_import_waits_for_the_step_lock_before_pinning(self):
+        wt = self.create("locked-import")
+        lock_path = wt / ".task-tmp" / "step-repo.git" / ".bbx-step.lock"
+        tip = self.commit_step(wt, "locked-import", "src/locked.py", "Locked\n")
+        command = ["sh", self.worktree_script, "import-steps", self.repo, wt, self.base]
+        with lock_path.open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with subprocess.Popen(command, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True) as process:
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        process.communicate(timeout=0.5)
+                    self.assertEqual(self.git("for-each-ref", "refs/bbx/imported/"), "")
+                finally:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                stdout, stderr = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertEqual(stdout.strip(), tip)
 
     def test_recast_keeps_notes_when_baseline_prevents_restoring_their_path(self):
         wt = self.create("notes-path")

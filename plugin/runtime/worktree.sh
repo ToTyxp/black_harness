@@ -5,7 +5,9 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 exec python3 -B - "$SCRIPT_DIR" "$@" <<'PY'
 import argparse
+from contextlib import contextmanager, ExitStack, nullcontext
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
@@ -183,13 +185,72 @@ def configure_identity(repo):
         git(repo, "config", key, value)
 
 
-def quarantine_import_step_repo(repo_real, wt_real, expected_base, ref_dest):
-    step_git = os.path.join(wt_real, ".task-tmp", "step-repo.git")
-    if Path(step_git).parent.is_symlink() or not os.path.isdir(step_git) or os.path.islink(step_git):
-        sys.stderr.write(f"IMPORT_REJECT: Missing or symlinked step-repo.git in {wt_real}\n")
-        sys.exit(70)
+@contextmanager
+def file_lock(path, *, blocking=True, create=True):
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags | (os.O_CREAT if create else 0), 0o600)
+    except FileNotFoundError:
+        if create:
+            raise
+        yield
+        return
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise OSError("Lock must be a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        if not os.path.samestat(opened, path.lstat()):
+            raise OSError("Lock path changed while waiting")
+        yield
+    finally:
+        os.close(fd)
 
-    return schema.quarantine_step_bundle(repo_real, step_git, expected_base, ref_dest, "/usr/bin/sandbox-exec")
+
+class StepRepoUnavailable(schema.SchemaError):
+    def __init__(self, wt):
+        super().__init__("IMPORT_REJECT", f"Busy, missing or unsafe step-repo.git in {wt}", 70)
+
+
+@contextmanager
+def locked_step_repo(wt, *, blocking=True, create=True):
+    step_git = wt / ".task-tmp" / "step-repo.git"
+    if step_git.resolve() != step_git or not step_git.is_dir():
+        raise StepRepoUnavailable(wt)
+    with ExitStack() as locks:
+        try:
+            locks.enter_context(file_lock(step_git / ".bbx-step.lock", blocking=blocking, create=create))
+        except OSError as exc:
+            raise StepRepoUnavailable(wt) from exc
+        yield step_git
+
+
+def step_tip(step_git):
+    tip = schema._git_ref_oid(str(step_git), "refs/heads/step^{commit}", is_bare=True)
+    if not tip:
+        reject("IMPORT_REJECT", "Missing refs/heads/step commit", 70)
+    return require_oid(tip)
+
+
+def quarantine_step_bundle(repo, step_git, expected, pinned):
+    return schema.quarantine_step_bundle(str(repo), step_git, expected, pinned, "/usr/bin/sandbox-exec")
+
+
+def fetch_pinned_bundle(repo, receiver, pinned, ref_dest=None):
+    q_bare, env = receiver
+    refspec = f"+{pinned}:{ref_dest}" if ref_dest else pinned
+    git(repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", q_bare, refspec,
+        env=env, capture_output=True)
+
+
+def quarantine_import_step_repo(repo, step_git, expected, ref_dest, *, pinned, skip_empty=False):
+    if pinned == expected:
+        if skip_empty:
+            return
+        reject("EMPTY_STEP_DELTA", "Step tip equals the expected base", 66)
+    with quarantine_step_bundle(repo, step_git, expected, pinned) as receiver:
+        fetch_pinned_bundle(repo, receiver, pinned, ref_dest)
+    return pinned
 
 
 def child_path(repo, ref):
@@ -325,10 +386,17 @@ def create(repo, args):
 
 def import_steps(repo, args):
     wt = Path(args.wt_dir).resolve()
-    meta = registration(repo, wt)
-    expected = require_oid(args.expected_base_sha or meta["k_sha"])
-    print(quarantine_import_step_repo(str(repo), str(wt), expected,
-                                      f"refs/bbx/imported/{meta['run_id']}/{meta['module_id']}"))
+    with schema.acquire_shared_locks(str(repo)):
+        meta = registration(repo, wt)
+        expected = require_oid(args.expected_base_sha or meta["k_sha"])
+        with locked_step_repo(wt) as step_git:
+            print(quarantine_import_step_repo(
+                repo, step_git, expected, imported_ref(meta), pinned=step_tip(step_git),
+            ))
+
+
+def imported_ref(meta):
+    return f"refs/bbx/imported/{meta['run_id']}/{meta['module_id']}"
 
 
 def validate_note_destinations(wt, base, notes):
@@ -362,37 +430,42 @@ def recast(repo, args):
         schema.validate_scope(scope)
         module = meta["module_id"]
         step_git = task_tmp / "step-repo.git"
-        if step_git.exists() or step_git.is_symlink():
-            stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-            quarantine_import_step_repo(str(repo), str(wt), base, f"refs/bbx/recast-archive/{module}/{stamp}")
+        lock = locked_step_repo(wt) if step_git.exists() or step_git.is_symlink() else nullcontext()
+        with lock as locked:
+            if locked:
+                stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+                quarantine_import_step_repo(
+                    repo, locked, base, f"refs/bbx/recast-archive/{module}/{stamp}",
+                    pinned=step_tip(locked), skip_empty=True,
+                )
 
-        with tempfile.TemporaryDirectory(prefix="bbx-recast-notes-") as scratch:
-            backup = Path(scratch)
-            notes = []
-            for directory, subdirs, files in os.walk(wt):
-                parent = Path(directory)
-                subdirs[:] = [name for name in subdirs if name != ".git" and parent / name != step_git]
-                if "recast-notes.md" in files:
-                    rel = (parent / "recast-notes.md").relative_to(wt)
-                    saved = backup / str(len(notes))
-                    shutil.copy2(wt / rel, saved, follow_symlinks=False)
-                    notes.append((saved, wt / rel))
-            validate_note_destinations(wt, base, notes)
-            shutil.rmtree(task_tmp)
-            git(wt, "reset", "--hard", "--quiet", base)
-            git(wt, "clean", "-fd", "--quiet")
-            task_tmp.mkdir(mode=0o700)
-            scope_path.write_bytes(scope_bytes)
-            scope_path.chmod(0o600)
-            for saved, dest in notes:
-                if dest.parent.resolve() != dest.parent:
-                    reject("RECAST_NOTES_DENY", f"Cannot restore notes through a symlink: {dest}", 66)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.unlink(missing_ok=True)
-                shutil.copy2(saved, dest, follow_symlinks=False)
-        init_step_repo(repo, wt, base, module)
-        meta.update(expected_head_sha=base, codex_session_id=None, active_dispatch_id=None)
-        save_registration(repo, wt, meta)
+            with tempfile.TemporaryDirectory(prefix="bbx-recast-notes-") as scratch:
+                backup = Path(scratch)
+                notes = []
+                for directory, subdirs, files in os.walk(wt):
+                    parent = Path(directory)
+                    subdirs[:] = [name for name in subdirs if name != ".git" and parent / name != step_git]
+                    if "recast-notes.md" in files:
+                        rel = (parent / "recast-notes.md").relative_to(wt)
+                        saved = backup / str(len(notes))
+                        shutil.copy2(wt / rel, saved, follow_symlinks=False)
+                        notes.append((saved, wt / rel))
+                validate_note_destinations(wt, base, notes)
+                shutil.rmtree(task_tmp)
+                git(wt, "reset", "--hard", "--quiet", base)
+                git(wt, "clean", "-fd", "--quiet")
+                task_tmp.mkdir(mode=0o700)
+                scope_path.write_bytes(scope_bytes)
+                scope_path.chmod(0o600)
+                for saved, dest in notes:
+                    if dest.parent.resolve() != dest.parent:
+                        reject("RECAST_NOTES_DENY", f"Cannot restore notes through a symlink: {dest}", 66)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.unlink(missing_ok=True)
+                    shutil.copy2(saved, dest, follow_symlinks=False)
+            init_step_repo(repo, wt, base, module)
+            meta.update(expected_head_sha=base, codex_session_id=None, active_dispatch_id=None)
+            save_registration(repo, wt, meta)
     print(f"[PLUGIN_EVENT:RECAST_ROUND] Reset {wt} to {base}")
 
 
@@ -503,9 +576,11 @@ def land(repo, args):
         frozen = ledger / "dispatches" / f"{dispatch_id}.json"
         if frozen.is_file() and schema.validate_dispatch_envelope(read_json(frozen)) != dispatch:
             reject("LAND_AGILE_REJECT", "Dispatch differs from its frozen host record", 70)
-        pinned = quarantine_import_step_repo(
-            str(repo), str(wt), dispatch["expected_head_sha"], f"refs/bbx/candidates/{dispatch_id}",
-        )
+        with locked_step_repo(wt) as step_git:
+            pinned = quarantine_import_step_repo(
+                repo, step_git, dispatch["expected_head_sha"], f"refs/bbx/candidates/{dispatch_id}",
+                pinned=step_tip(step_git),
+            )
         if marker_path.is_file():
             marker = read_json(marker_path)
             if marker.get("target_ref") != ref or pinned not in (marker.get("source_oid"), marker.get("landed_oid")):
