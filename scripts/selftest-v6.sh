@@ -1549,7 +1549,7 @@ ro_target.mkdir(exist_ok=True)
 p_file = Path(sbox) / "rev_prompt.md"
 p_file.write_text("check\n", encoding="utf-8")
 
-for tag in ("acctA", "acctB"):
+def verify_account_isolation(tag):
     hdir = Path(sbox) / f"home_{tag}"
     hdir.mkdir(mode=0o700, exist_ok=True)
     (hdir / "auth.json").write_text(json.dumps({"token": tag}), encoding="utf-8")
@@ -1558,6 +1558,9 @@ for tag in ("acctA", "acctB"):
     assert f"AUTH_SEEN={tag}" in out_r, f"Account mismatch for {tag}: {out_r}"
     rolls = list((hdir / "sessions").rglob("rollout-*.jsonl"))
     assert len(rolls) == 1 and rolls[0].name == f"rollout-{tag}.jsonl", f"Session isolation broken for {tag}: {rolls}"
+
+for tag in ("acctA", "acctB"):
+    verify_account_isolation(tag)
 
 # 将所有上游全部改为非新/澳 (US + JP) 并重探 -> 桥接器必须在 5s 内返回 exit 75 + phase=preflight + session_id=none
 st_data["clash"]["loc"] = "JP"
