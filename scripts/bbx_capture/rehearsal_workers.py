@@ -245,8 +245,8 @@ class Workers:
         task = clone / ".task-tmp"
         escalation = self.repo.archive_recovery("compaction-escalation.json", task / "compaction-escalation.json")
         notes = task / "recast-notes.md"
-        note = ("卧槽老子怎么这么傻逼，这里写成这个B样子：第二次压缩后无法产出回执。\n"
-                "卧槽这里写得太棒了，狗屎其他 slop 拖慢了这么绝妙的设计：可复用单步提交。\n").encode()
+        note = ("第二次压缩后未能产出回执，需拆分切片后重铸。\n"
+                "单步提交链可在重铸时复用。\n").encode("utf-8")
         private_bytes(notes, note)
         step_repo = f"--git-dir={task / 'step-repo.git'}"
         attempted = self.repo.git(clone, step_repo, "rev-parse", "refs/heads/step")

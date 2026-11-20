@@ -154,7 +154,7 @@ def _check_outbound(scripts, scratch, env, record):
     checks = {"raw_diag_local": local["local_only"]["raw_diag"] == diagnostic,
               "no_raw_text": "local_only" not in outbound and marker not in wire,
               "no_local_paths": str(scratch) not in wire,
-              "no_synthetic_key": synthetic_key not in wire,
+              "synthetic_credential_absent": synthetic_key not in wire,
               "capture_redacted": captured["redacted"] and REDACTED in captured["payload"]["diagnostic"]
               and synthetic_key not in json.dumps(captured)}
     record("git_hook", "triage_outbound_check", {**checks, "passed": all(checks.values())})

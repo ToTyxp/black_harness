@@ -23,10 +23,14 @@ from scripts.bbx_capture.rehearsal_sandbox import (
     Sandbox, WRAPPER, configure_codex, fingerprint_host, pollution_evidence, require_private_location,
 )
 from scripts.bbx_capture.rehearsal_security import check_security
+from scripts.bbx_capture.rehearsal_workers import Workers
 from scripts.bbx_capture.rehearsal_worktree import Worktree
 
 
 ROOT = Path(__file__).resolve().parents[1]
+OUTBOUND_CHECKS = {key: True for key in (
+    "raw_diag_local", "no_raw_text", "no_local_paths", "synthetic_credential_absent", "capture_redacted", "passed",
+)}
 
 
 class TestEvictionObservation(unittest.TestCase):
@@ -138,7 +142,29 @@ class TestSecurityRehearsal(unittest.TestCase):
                                   "root_facade_deny": 1})
         self.assertTrue(evidence["post_tool_use"]["raw_diag_local"])
         self.assertTrue(evidence["stop"]["event_logged"])
-        self.assertTrue(evidence["triage_outbound_check"]["passed"])
+        outbound = next(frame for frame in frames if frame["event"] == "triage_outbound_check")
+        self.assertIs(outbound["redacted"], False)
+        self.assertEqual(outbound["payload"].keys(), OUTBOUND_CHECKS.keys())
+        for key, value in outbound["payload"].items():
+            self.assertIs(value, True, key)
+
+
+class TestRecastNotes(unittest.TestCase):
+    def test_recast_writes_professional_fixture_notes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            clone = Path(directory)
+            task = clone / ".task-tmp"
+            task.mkdir()
+            repo = Mock(base="base", env={"BBX_CAPTURE_LOG": str(clone / "capture.jsonl")}, plugin_root=ROOT / "plugin",
+                        sandbox=SimpleNamespace(root=clone, run_id="fixture"))
+            repo.create_worker.return_value = clone
+            repo.archive_recovery.return_value = {"compaction_count": 2}
+            repo.git.side_effect = ["attempted", "attempted", "base", "base"]
+            workers = Workers(repo, Mock())
+            with patch.object(workers, "_run_worker", return_value={"exit_code": 79}):
+                self.assertTrue(workers.recast())
+            self.assertEqual((task / "recast-notes.md").read_text(encoding="utf-8"),
+                             "第二次压缩后未能产出回执，需拆分切片后重铸。\n单步提交链可在重铸时复用。\n")
 
 
 class TestIsolation(unittest.TestCase):
