@@ -111,6 +111,10 @@ def classify_bridge_outcome(rc, err_str="") -> tuple[bool, str]:
     return True, "GATE_NONZERO_EXIT"
 
 
+def post_tool_exit(response, payload_exit):
+    return response.get("exitCode", payload_exit) if isinstance(response, dict) else payload_exit
+
+
 def classify_post_tool(tool_name: str, args: dict, err_str: str, reported_exit=None) -> tuple[str, str, int, bool, str]:
     err_str = err_str or ""
     if type(reported_exit) is int:

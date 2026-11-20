@@ -19,7 +19,7 @@ if RUNTIME_DIR not in sys.path:
     sys.path.insert(0, RUNTIME_DIR)
 
 from bbx_hook_events import (
-    DIRECT_EDIT_TOOLS, SUBAGENT_READONLY_TOOLS, _map_stop_reason_to_enum_action, classify_post_tool,
+    DIRECT_EDIT_TOOLS, SUBAGENT_READONLY_TOOLS, _map_stop_reason_to_enum_action, classify_post_tool, post_tool_exit,
 )
 
 QUOTA_ERROR = re.compile(r"\b(?:RESOURCE_EXHAUSTED|code\s*[:=]?\s*429)\b", re.I)
@@ -529,7 +529,7 @@ def handle_post_tool_use(payload: dict) -> None:
     err_str = str(payload.get("error") or "").strip()
 
     response = payload.get("toolResponse")
-    reported_exit = response["exitCode"] if isinstance(response, dict) and "exitCode" in response else payload.get("exitCode")
+    reported_exit = post_tool_exit(response, payload.get("exitCode"))
     comp, act, rc, is_anom, atype = classify_post_tool(tool_name, args, err_str, reported_exit)
     safe_emit(
         component=comp,

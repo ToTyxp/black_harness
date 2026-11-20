@@ -245,13 +245,18 @@ def resolve_gateway_dir(config_dir_override: Optional[str] = None) -> Path:
 
 
 def atomic_write_json(path: Path, payload: Dict[str, Any], mode: int = 0o600) -> None:
+    data = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    _atomic_write_bytes(path, data, mode)
+
+
+def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
     if path.is_symlink():
         raise GatewayError("symlink_forbidden", f"Refusing to write symlink {path}")
     fd, tmp = tempfile.mkstemp(prefix=".gw-tmp-", dir=str(path.parent))
     try:
         with os.fdopen(fd, "wb") as handle:
             os.fchmod(handle.fileno(), mode)
-            handle.write((json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, str(path))

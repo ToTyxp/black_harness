@@ -2,20 +2,21 @@
 """Connect bridge invocations to the pool and the single-shot fallback."""
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import time
 
 from bbx_hook_events import classify_bridge_outcome
 from bbx_pool_home import (
-    PROFILE_READER, PROFILE_WORKER, codex_flags, get_config_dir, read_json, worker_tmpdir, write_json, write_private,
+    get_config_dir, read_json, write_json, write_private,
 )
-from bbx_pool_policy import SessionState
-from bbx_pool_turn import ACTIONS, instructions, role_settings, watchdog_limits
+from bbx_pool_turn import ACTIONS, watchdog_limits
 from bbx_schema import HEX40_RE, SchemaError, validate_receipt_envelope
 from telemetry_store import append_event, compact_line, latest_probe_metrics, summarize_probe_stats
 
@@ -28,48 +29,15 @@ BOARD_PROBES = {
 
 
 def exec_arguments(codex, home, cwd, role, effort, session, output, schema):
-    model, level, tier, readonly = role_settings(role, effort)
-    profile = PROFILE_READER if readonly else PROFILE_WORKER
-    command = [codex, "--no-daemon", "-a", "never", "exec", "--cd", cwd]
-    if session:
-        command.append("resume")
-    command += [
-        "--skip-git-repo-check", "--ignore-rules", "--json", "-m", model,
-        "-c", "default_permissions=" + json.dumps(profile),
-        "-c", "model_reasoning_effort=" + json.dumps(level),
-        "-c", "service_tier=" + json.dumps(tier),
-        "-c", "developer_instructions=" + json.dumps(instructions(readonly), ensure_ascii=False),
-        *codex_flags(home), "-o", str(output),
-    ]
-    if readonly:
-        command += ["-c", "project_doc_max_bytes=0", "--disable", "multi_agent"]
-    else:
-        command += ["-c", "shell_environment_policy.set.TMPDIR=" + json.dumps(str(worker_tmpdir(cwd)), ensure_ascii=False)]
-    if schema:
-        command += ["--output-schema", str(schema)]
-    if session:
-        command.append(session)
-    return command + ["-"]
+    from bbx_exec_supervisor import exec_arguments as arguments
+
+    return arguments(codex, home, cwd, role, effort, session, output, schema)
 
 
 def fallback(args, home):
-    _, effort, tier, _ = role_settings(args.role, args.effort)
-    metrics = {"pool_hit": False, "requested_tier": tier, "effort": effort, "resolved_tier": "unknown"}
-    if args.session:
-        state = SessionState(Path(get_config_dir()), args.session, args.cwd)
-        if state.data.get("compaction_escalated"):
-            return 79, "", {**metrics, "anomaly_reason": "compaction_escalation"}
-    measured = args.output.with_name("fallback_metrics.json")
-    env = dict(os.environ, CODEX_INITIAL_SESSION_ID=args.session, BBX_FALLBACK_METRICS=str(measured))
-    command = exec_arguments(args.codex, home, args.cwd, args.role, args.effort, args.session, args.output, args.schema)
-    result = subprocess.run(
-        [sys.executable, "-B", str(RUNTIME / "bbx_exec_supervisor.py"), str(args.prompt), args.cwd, str(args.sid_out),
-         str(RUNTIME.parent / "scripts" / "codex_net_gateway.py"), *command],
-        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    measured_data = read_json(measured, {})
-    rollout = measured_data.pop("rollout", "")
-    return result.returncode, rollout, {**metrics, **measured_data}
+    from bbx_exec_supervisor import fallback as supervise
+
+    return supervise(args, home)
 
 
 def record(action, rc, elapsed, workspace="", rollout="", metrics=None, err_str=""):
@@ -253,7 +221,25 @@ def render_receipt(argv):
     return 0
 
 
+def dir_tree_snapshot(root):
+    h = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d != ".git")
+        for fn in sorted(filenames):
+            p = os.path.join(dirpath, fn)
+            st = os.lstat(p)
+            rel = os.path.relpath(p, root)
+            if stat.S_ISLNK(st.st_mode):
+                h.update(f"L:{rel}:{os.readlink(p)}\n".encode("utf-8", errors="surrogateescape"))
+            else:
+                h.update(f"F:{rel}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8", errors="surrogateescape"))
+    return h.hexdigest()
+
+
 def main():
+    if sys.argv[1:2] == ["dir-tree-snapshot"]:
+        print(dir_tree_snapshot(sys.argv[2]))
+        return 0
     if sys.argv[1:2] == ["render-receipt"]:
         return render_receipt(sys.argv[2:])
     if sys.argv[1:2] == ["probe-event"]:

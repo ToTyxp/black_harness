@@ -363,22 +363,7 @@ except Exception:
 }
 
 dir_tree_snapshot() {
-  python3 - "$1" <<'PY'
-import hashlib, os, stat, sys
-root = sys.argv[1]
-h = hashlib.sha256()
-for dirpath, dirnames, filenames in os.walk(root):
-    dirnames[:] = sorted(d for d in dirnames if d != ".git")
-    for fn in sorted(filenames):
-        p = os.path.join(dirpath, fn)
-        st = os.lstat(p)
-        rel = os.path.relpath(p, root)
-        if stat.S_ISLNK(st.st_mode):
-            h.update(f"L:{rel}:{os.readlink(p)}\n".encode("utf-8", errors="surrogateescape"))
-        else:
-            h.update(f"F:{rel}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8", errors="surrogateescape"))
-print(h.hexdigest())
-PY
+  python3 -B "$POOL_BRIDGE" dir-tree-snapshot "$1"
 }
 
 assert_outfile_outside_target() {

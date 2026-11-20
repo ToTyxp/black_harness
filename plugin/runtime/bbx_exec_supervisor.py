@@ -4,11 +4,62 @@
 import glob, json, os, re, selectors, signal, subprocess, sys, time
 from pathlib import Path
 
-from bbx_pool_home import child_environment, write_json
-from bbx_pool_turn import is_network_error, track_tool, watchdog_deadline, watchdog_limits
+from bbx_pool_home import (
+    PROFILE_READER, PROFILE_WORKER, child_environment, codex_flags, get_config_dir, read_json, worker_tmpdir, write_json,
+)
+from bbx_pool_policy import SessionState
+from bbx_pool_turn import instructions, is_network_error, role_settings, track_tool, watchdog_deadline, watchdog_limits
+
+RUNTIME = Path(__file__).resolve().parent
 
 WS_ERR_PAT = re.compile(r"failed to connect to Responses WebSocket", re.I)
 SESS_PAT = re.compile(r"^session id:\s*([0-9a-fA-F-]{8,})\s*$")
+
+
+def exec_arguments(codex, home, cwd, role, effort, session, output, schema):
+    model, level, tier, readonly = role_settings(role, effort)
+    profile = PROFILE_READER if readonly else PROFILE_WORKER
+    command = [codex, "--no-daemon", "-a", "never", "exec", "--cd", cwd]
+    if session:
+        command.append("resume")
+    command += [
+        "--skip-git-repo-check", "--ignore-rules", "--json", "-m", model,
+        "-c", "default_permissions=" + json.dumps(profile),
+        "-c", "model_reasoning_effort=" + json.dumps(level),
+        "-c", "service_tier=" + json.dumps(tier),
+        "-c", "developer_instructions=" + json.dumps(instructions(readonly), ensure_ascii=False),
+        *codex_flags(home), "-o", str(output),
+    ]
+    if readonly:
+        command += ["-c", "project_doc_max_bytes=0", "--disable", "multi_agent"]
+    else:
+        command += ["-c", "shell_environment_policy.set.TMPDIR=" + json.dumps(str(worker_tmpdir(cwd)), ensure_ascii=False)]
+    if schema:
+        command += ["--output-schema", str(schema)]
+    if session:
+        command.append(session)
+    return command + ["-"]
+
+
+def fallback(args, home):
+    _, effort, tier, _ = role_settings(args.role, args.effort)
+    metrics = {"pool_hit": False, "requested_tier": tier, "effort": effort, "resolved_tier": "unknown"}
+    if args.session:
+        state = SessionState(Path(get_config_dir()), args.session, args.cwd)
+        if state.data.get("compaction_escalated"):
+            return 79, "", {**metrics, "anomaly_reason": "compaction_escalation"}
+    measured = args.output.with_name("fallback_metrics.json")
+    env = dict(os.environ, CODEX_INITIAL_SESSION_ID=args.session, BBX_FALLBACK_METRICS=str(measured))
+    command = exec_arguments(args.codex, home, args.cwd, args.role, args.effort, args.session, args.output, args.schema)
+    result = subprocess.run(
+        [sys.executable, "-B", str(RUNTIME / "bbx_exec_supervisor.py"), str(args.prompt), args.cwd, str(args.sid_out),
+         str(RUNTIME.parent / "scripts" / "codex_net_gateway.py"), *command],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    measured_data = read_json(measured, {})
+    rollout = measured_data.pop("rollout", "")
+    return result.returncode, rollout, {**metrics, **measured_data}
+
 
 def main():
     prompt_file = sys.argv[1]
