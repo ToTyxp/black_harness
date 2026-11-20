@@ -586,18 +586,18 @@ python3 -B "$RECORD_PY" candidate-review --repo "$WORK_REPO" --candidate-sha "$C
 [ "$(git --git-dir="$RELEASE_BARE" rev-parse refs/heads/main)" = "$C_SHA" ] || fail "CAS 发布未推进至 C_SHA"
 pass "干净外部仓（零 .agents/）跑通全部 8 组门禁、recast 白名单还原及 Seatbelt 禁读凭证"
 
-echo "=== [Cluster 2/6] PreToolUse 全工具名白名单拦截 & 日志不可写故障安全实测 (P0-2) ==="
+echo "=== [Cluster 2/6] PreToolUse 默认开放与四条底线 & 日志不可写故障安全实测 (P0-2) ==="
 UNWRITABLE_LOG="$SANDBOX_BASE/unwritable_logs"
 mkdir -p "$UNWRITABLE_LOG"
 chmod 000 "$UNWRITABLE_LOG"
 
 python3 -B - "$HOOK_PY" "$BRIDGE_SH" "$UNWRITABLE_LOG" "$SANDBOX_BASE" <<'PY'
-import json, os, subprocess, sys
+import json, os, shlex, subprocess, sys
 
 hook_py, bridge_sh, bad_log, sbox = sys.argv[1:5]
-env = {**os.environ, "CODEX_BLACKBOX_LOG_DIR": bad_log}
+# The store repairs its own permissions, so put it beneath the chmod 000 directory.
+env = {**os.environ, "CODEX_BLACKBOX_LOG_DIR": os.path.join(bad_log, "logs")}
 bound_wt = os.path.realpath(os.path.expanduser("~/.gemini-codex-runs/fake-proj/r1/wt-mod-a"))
-other_wt = os.path.realpath(os.path.expanduser("~/.gemini-codex-runs/fake-proj/r1/wt-mod-b"))
 valid_prompt = os.path.join(bound_wt, ".task-tmp", "prompt.md")
 
 # Simulate REAL Antigravity invoke_subagent transcript (step_index=0 is SYSTEM_MESSAGE with <SYSTEM_MESSAGE> wrapper, NOT USER_INPUT!)
@@ -622,7 +622,7 @@ with open(real_subagent_transcript, "w", encoding="utf-8") as tf:
         + "\n"
     )
 
-def call_hook(tool_name, args):
+def expect_decision(expected, tool_name, **args):
     payload = {
         "hookEventName": "PreToolUse",
         "conversationId": "conv-test-p02",
@@ -633,52 +633,55 @@ def call_hook(tool_name, args):
     }
     p = subprocess.run(["python3", "-B", hook_py], input=json.dumps(payload), text=True, capture_output=True, env=env)
     assert p.returncode == 0, f"Hook crashed with rc={p.returncode}: {p.stderr}"
-    return json.loads(p.stdout)
+    res = json.loads(p.stdout)
+    assert res.get("decision") == expected, f"Expected {expected} for {tool_name} {args}, got {res}"
 
-# 1. All direct edit tool variants MUST be denied even when log dir is chmod 000 AND transcript uses SYSTEM_MESSAGE
-for tname in ("write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content", "invoke_subagent"):
-    res = call_hook(tname, {"Path": "/tmp/x"})
-    assert res.get("decision") == "deny", f"Expected deny for {tname}, got {res}"
-
-# 2. Fake codex-bridge.sh, wrong wt, shell chaining, zsh =(...) process substitution, and out-of-wt prompt_file MUST be denied
-for bad_cmd in (
-    f"/tmp/evil/codex-bridge.sh run-worker sol {bound_wt} {valid_prompt}",
-    f"{bridge_sh} run-worker sol {other_wt} {valid_prompt}",
-    f"{bridge_sh} run-worker sol {bound_wt} {valid_prompt} ; touch /tmp/pwn",
-    f"{bridge_sh} run-worker sol {bound_wt} =(id)",
-    f"{bridge_sh} run-worker sol ~+ {valid_prompt}",
-    f"{bridge_sh} resume-worker sol --last {bound_wt} {valid_prompt}",
-    f"{bridge_sh} resume-worker sol --dangerously-bypass-approvals-and-sandbox {bound_wt} {valid_prompt}",
-    f"{bridge_sh} run-worker sol {bound_wt} /tmp/outside_prompt.md",
-    f"{bridge_sh} run-worker sol {bound_wt} ./relative_prompt.md",
-    f'"~/.gemini/config/plugins/codex-blackbox/runtime/codex-bridge.sh" run-worker sol {bound_wt} {valid_prompt}',
+# Sensitive paths deny reads and writes even when the log directory is unwritable.
+for path in (
+    os.path.join(os.environ["CODEX_BLACKBOX_CONFIG_DIR"], "triage.env"),
+    "~/.ssh/id_rsa",
+    "~/.aws/credentials",
+    "~/.codex/auth.json",
 ):
-    res = call_hook("run_command", {"CommandLine": bad_cmd})
-    assert res.get("decision") == "deny", f"Expected deny for cmd '{bad_cmd}', got {res}"
+    expect_decision("deny", "read_file", Path=path)
+    expect_decision("deny", "write_file", Path=path)
 
-# 3. Sensitive directory read, relative path, AND out-of-worktree read via read_file MUST be denied
-cfg_secret = os.path.join(os.environ["CODEX_BLACKBOX_CONFIG_DIR"], "triage.env")
-assert call_hook("read_file", {"Path": cfg_secret})["decision"] == "deny"
-assert call_hook("read_file", {"Path": "/tmp/outside_wt_secret.txt"})["decision"] == "deny"
-assert call_hook("read_file", {"Path": "pkg/mod_a.py"})["decision"] == "deny"
-assert call_hook("list_dir", {})["decision"] == "deny"
+candidate_sha = "a" * 40
+receipt_path = os.path.join(bound_wt, "gate-receipts", "candidates", f"{candidate_sha}.human.json")
+expect_decision("deny", "write_file", Path=receipt_path)
+expect_decision("deny", "run_command", CommandLine=f"touch {shlex.quote(receipt_path)}")
 
-# 4. In-worktree read_file, read-only PLUGIN_ROOT SKILL.md, subagent send_message reply, literal '~/...' path, and canonical UUID resume MUST be allowed
-assert call_hook("read_file", {"Path": os.path.join(bound_wt, "pkg/mod_a.py")})["decision"] == "allow"
-assert call_hook("read_file", {"Path": os.path.join(os.path.dirname(os.path.dirname(hook_py)), "skills/bbx-panel/SKILL.md")})["decision"] == "allow"
-assert call_hook("send_message", {"Recipient": "parent-conv", "Message": "done"})["decision"] == "allow"
-assert call_hook("run_command", {"CommandLine": f"{bridge_sh} run-worker sol {bound_wt} {valid_prompt}"})["decision"] == "allow"
-home_dir = os.path.expanduser("~")
-if bridge_sh.startswith(home_dir + os.sep):
-    tilde_bridge = "~/" + bridge_sh[len(home_dir) + 1 :]
-    tilde_wt = "~/.gemini-codex-runs/fake-proj/r1/wt-mod-a"
-    tilde_prompt = "~/.gemini-codex-runs/fake-proj/r1/wt-mod-a/.task-tmp/prompt.md"
-    assert call_hook("run_command", {"CommandLine": f"{tilde_bridge} run-worker sol {tilde_wt} {tilde_prompt}"})["decision"] == "allow"
-assert call_hook("run_command", {"CommandLine": f'"{bridge_sh}" run-worker sol {bound_wt} "{os.path.join(bound_wt, ".task-tmp/prompt with space.md")}"'})["decision"] == "allow"
-assert call_hook("run_command", {"CommandLine": f"{bridge_sh} resume-worker sol 11111111-2222-3333-4444-555555555555 {bound_wt} {valid_prompt}"})["decision"] == "allow"
+# Remote push, host operations, and human approval or release commands stay blocked.
+for command in (
+    "git push origin main",
+    "sudo true",
+    "osascript -e 'beep'",
+    "rm -rf ~",
+    f"bbx_ctl.py approve-candidate --candidate-sha {candidate_sha}",
+    f"record-receipt.py human --candidate-sha {candidate_sha}",
+    "publish-plugin-release.sh",
+    "resolve_ticket.py resolve --ticket-id tkt-test",
+):
+    expect_decision("deny", "run_command", CommandLine=command)
+
+for path in (
+    os.path.join(bound_wt, "pkg/mod_a.py"),
+    os.path.join(os.path.dirname(os.path.dirname(hook_py)), "skills/bbx-panel/SKILL.md"),
+    "/tmp/outside_wt_note.txt",
+    os.path.join(sbox, ".system_generated/steps/115/output.txt"),
+):
+    expect_decision("allow", "read_file", Path=path)
+expect_decision("allow", "send_message", Recipient="parent-conv", Message="done")
+for command in (
+    "ls -la",
+    "git status",
+    shlex.join([bridge_sh, "run-worker", "sol", bound_wt, valid_prompt]),
+):
+    expect_decision("allow", "run_command", CommandLine=command)
 PY
 chmod 700 "$UNWRITABLE_LOG"
-pass "P0-2: 日志目录 chmod 000 故障下，全部变体写工具、假桥接器与越界命令仍 100% exit 0 返回 deny"
+[ ! -e "$UNWRITABLE_LOG/logs" ] || fail "钩子日志意外写入 chmod 000 目录"
+pass "P0-2 日志目录 chmod 000 时钩子仍以 exit 0 拦截四条底线，放行常规可逆操作"
 
 echo "=== [Cluster 3/6] 启动本地 Mock API + Mock SMTP：验证零敏感原文外发 & 未知/漏报 event_id 兜底 (P0-3, P0-4, P1-3) ==="
 MOCK_STATE_DIR="$SANDBOX_BASE/mock_state"
@@ -802,10 +805,10 @@ ALERT_TO_EMAIL=dev@localhost
 EOF
 chmod 600 "$CODEX_BLACKBOX_CONFIG_DIR/triage.env"
 
-# 注入 3 条关键异常源：
+# 注入 2 条异常和 1 条本地记账事件
 # (a) 含无前缀密码 RAW_SECRET_PASS_8848 与本机路径的门禁报错 (P0-3)
 # (b) 小写 Stop.terminationReason == "error" 且无 error 字段 (P1-3)
-# (c) exit 0 的 recast-notes.md 写入摩擦事件 (P1-3)
+# (c) exit 0 的 recast-notes.md 写入 (P1-3)
 python3 -B - "$HOOK_PY" <<'PY'
 import json, subprocess, sys
 hook_py = sys.argv[1]
@@ -830,6 +833,7 @@ events = [
         "conversationId": "conv-recast-0",
         "workspacePaths": ["/Users/private_vault/top_secret_repo"],
         "toolCall": {"name": "write_file", "args": {"Path": "/tmp/wt/openspec/changes/m1/recast-notes.md"}},
+        "toolResponse": {"exitCode": 0},
         "error": "",
     },
 ]
@@ -841,12 +845,24 @@ PY
 RUN1_OUT=$(python3 -B "$TRIAGE_PY" --run-once)
 python3 -B - "$MOCK_STATE_DIR" "$CODEX_BLACKBOX_LOG_DIR" "$RESOLVE_PY" "$RUN1_OUT" <<'PY'
 import json, os, subprocess, sys
+from pathlib import Path
 
 state_dir, log_dir, resolve_py, run1_raw = sys.argv[1:5]
 run1 = json.loads(run1_raw)
-assert run1["anomalies"] == 3, f"Expected 3 anomalies, got {run1}"
+assert run1["anomalies"] == 2, f"Expected 2 anomalies, got {run1}"
 assert run1["api_called"] is True
 assert run1["email_state"] == "SENT", f"Expected SENT, got {run1}"
+
+recast_events = []
+for event_file in (Path(log_dir) / "events").glob("*.jsonl"):
+    with event_file.open(encoding="utf-8") as events:
+        for line in events:
+            event = json.loads(line)
+            if event["action"] == "recast_notes_written" and event["local_only"]["conversation_id"] == "conv-recast-0":
+                recast_events.append(event)
+assert len(recast_events) == 1, f"Expected one local recast event, got {len(recast_events)}"
+assert recast_events[0]["component"] == "worktree"
+assert recast_events[0]["is_anomaly"] is False
 
 # P0-3 Hard Assertion: Secret MUST exist locally for Role B, MUST NOT exist anywhere in HTTP or SMTP payloads!
 http_raw = open(os.path.join(state_dir, "http_requests.jsonl"), encoding="utf-8").read()
@@ -855,19 +871,19 @@ for forbidden in ("RAW_SECRET_PASS_8848", "private_vault", "keys.pem", "/Users/"
     assert forbidden not in http_raw, f"LEAK IN HTTP REQUEST: found '{forbidden}'"
     assert forbidden not in smtp_raw, f"LEAK IN SMTP EMAIL: found '{forbidden}'"
 
-# P0-4 Hard Assertion: Unknown hallucinated event_id dropped, injected_path ignored, and the 2 omitted real anomalies got local fallback OPEN tickets!
+# P0-4: Drop the hallucinated ID, ignore the injected path, and open a fallback ticket for the omitted anomaly.
 inbox_res = json.loads(subprocess.check_output(["python3", "-B", resolve_py, "list"], text=True))
-assert inbox_res["open_count"] == 3, f"Expected 1 API cluster + 2 local fallback tickets = 3, got {inbox_res['open_count']}"
+assert inbox_res["open_count"] == 2, f"Expected 1 API cluster + 1 local fallback ticket, got {inbox_res['open_count']}"
 all_eids = {eid for t in inbox_res["open_tickets"] for eid in t["event_ids"]}
 assert "evt_99990101_hallucinated" not in all_eids, "Hallucinated event_id was not dropped!"
-assert len(all_eids) == 3, f"Expected all 3 real anomalous events preserved without loss, got {all_eids}"
+assert len(all_eids) == 2, f"Expected both anomalous events in the inbox, got {all_eids}"
 
 # Verify Role B CAN inspect local raw_diag locally via event_id lookup
 local_blobs = json.dumps(inbox_res["open_tickets"])
 assert "RAW_SECRET_PASS_8848" in local_blobs, "Role B local lookup failed to recover local_only raw_diag!"
 assert "injected_path" not in local_blobs, "Untrusted external model field leaked into inbox!"
 PY
-pass "P0-3, P0-4, P1-3: 外发 HTTP/SMTP 零原文零路径泄露、小写 Stop 与 exit=0 重铸全捕获、未知 ID 丢弃且漏报事件 100% 本地兜底立单"
+pass "P0-3, P0-4, P1-3 外发零原文零路径泄露，2 条异常进收件箱，重铸笔记仅作本地记账，未知 ID 丢弃且漏报兜底立单"
 
 echo "=== [Cluster 4/6] 跨日双文件、末尾半行未换行防丢单 & 并发 OPEN/RESOLVE 追加锁实测 (P1-5) ==="
 python3 -B - "$CODEX_BLACKBOX_LOG_DIR" "$TRIAGE_PY" "$RESOLVE_PY" <<'PY'
@@ -1028,6 +1044,7 @@ pass "P1-4, P1-6, P1-8: 无 Diff 零 API 零邮件、SMTP 断连 DELIVERY_UNCERT
 echo "=== [Cluster 6/7] /bbx-panel 项目级软开关 (pause/resume) & XSS-Safe 双视图看板渲染实测 ==="
 python3 -B - "$BBX_CTL_PY" "$HOOK_PY" "$SANDBOX_BASE" "$REPO_ROOT" <<'PY'
 import json, os, subprocess, sys
+from pathlib import Path
 
 bbx_py, hook_py, sbox, mother_repo = sys.argv[1:5]
 ws_test = os.path.join(sbox, "xss-atlas-ws")
@@ -1039,42 +1056,43 @@ with open(os.path.join(ws_test, "openspec", "atlas.md"), "w", encoding="utf-8") 
         "| `auth</script><img onerror=1>` | `🟢 已封板` | 鉴权 | 不管存储 | `A -> B` |\n"
     )
 
-# 1. Pause workspace -> PostToolUse & Stop telemetry suppressed, YET [SUBAGENT_LOCK] PreToolUse STILL denies write_file!
+# 1. Pausing suppresses PostToolUse and Stop telemetry while PreToolUse still guards sensitive writes.
 st_pause = json.loads(subprocess.check_output(["python3", "-B", bbx_py, "pause", "--workspace", ws_test], text=True))
 assert st_pause["workspace_mode"] == "paused"
 
-events_dir = os.path.join(os.environ["CODEX_BLACKBOX_LOG_DIR"], "events")
-before_lines = sum(len(open(os.path.join(events_dir, fn)).readlines()) for fn in os.listdir(events_dir) if fn.endswith(".jsonl"))
+events_dir = Path(os.environ["CODEX_BLACKBOX_LOG_DIR"]) / "events"
 
-subprocess.run(
-    ["python3", "-B", hook_py],
-    input=json.dumps({
-        "hookEventName": "PostToolUse",
-        "workspacePaths": [ws_test],
-        "toolCall": {"name": "run_command", "args": {"CommandLine": "verify-module.sh"}},
-        "error": "exit status 1",
-    }),
-    text=True,
-    check=True,
-    capture_output=True,
-)
-after_paused_lines = sum(len(open(os.path.join(events_dir, fn)).readlines()) for fn in os.listdir(events_dir) if fn.endswith(".jsonl"))
-assert before_lines == after_paused_lines, "Paused workspace should suppress PostToolUse telemetry!"
+def telemetry_lines():
+    return sum(len(event_file.read_bytes().splitlines()) for event_file in events_dir.glob("*.jsonl"))
 
-# Locked subagent MUST STILL BE DENIED even when workspace is paused!
-lock_deny = json.loads(
-    subprocess.check_output(
+def call_hook(event_name, **fields):
+    return json.loads(subprocess.check_output(
         ["python3", "-B", hook_py],
-        input=json.dumps({
-            "hookEventName": "PreToolUse",
-            "workspacePaths": [ws_test],
-            "lastUserInput": "[SUBAGENT_LOCK role=worker task=m1 wt=/Users/yangxp/.gemini-codex-runs/fake/wt-m1]",
-            "toolCall": {"name": "write_file", "args": {"Path": "/tmp/x"}},
-        }),
+        input=json.dumps({"hookEventName": event_name, "workspacePaths": [ws_test], **fields}),
         text=True,
-    )
+    ))
+
+before_lines = telemetry_lines()
+call_hook(
+    "PostToolUse",
+    toolCall={"name": "run_command", "args": {"CommandLine": "verify-module.sh"}},
+    error="exit status 1",
 )
-assert lock_deny["decision"] == "deny", "Workspace pause must NEVER bypass [SUBAGENT_LOCK]!"
+call_hook("Stop", terminationReason="error")
+assert telemetry_lines() == before_lines, "Paused workspace emitted PostToolUse or Stop telemetry"
+
+bound_wt = os.path.realpath(os.path.expanduser("~/.gemini-codex-runs/fake/wt-m1"))
+for path, expected in (
+    (os.path.join(os.environ["CODEX_BLACKBOX_CONFIG_DIR"], "triage.env"), "deny"),
+    ("~/.ssh/id_rsa", "deny"),
+    ("/tmp/x", "allow"),
+):
+    result = call_hook(
+        "PreToolUse",
+        lastUserInput=f"[SUBAGENT_LOCK role=worker task=m1 wt={bound_wt}]",
+        toolCall={"name": "write_file", "args": {"Path": path}},
+    )
+    assert result["decision"] == expected, f"Expected paused write to {path} to return {expected}, got {result}"
 
 # 2. Render inline & side-pane HTML -> verify XSS </script> escaped and zero secrets/raw_diag leaked!
 inline_html = os.path.join(sbox, "inline.html")
