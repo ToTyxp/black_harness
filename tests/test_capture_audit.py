@@ -257,6 +257,25 @@ class CaptureAuditTest(unittest.TestCase):
                              subagent_transcripts=[FIXTURES / "sample_squad_transcript.jsonl"],
                              events_dir=FIXTURES, **kwargs)
 
+    def test_local_telemetry_does_not_masquerade_as_promotion_evidence(self):
+        directory = self.bundle / "events"
+        directory.mkdir()
+        self.manifest["events_dir"] = "events"
+        self.rows = [{"event": "squad_create", "run_id": "fixture", "module_id": "audit"}]
+        write_jsonl(directory / "local.jsonl", [
+            {"event_id": f"evt_20260112_{index:012x}", "component": "worktree", "action": action,
+             "exit_code": 0, "duration_ms": 10, "local_only": {},
+             "metrics": {"spawn_ms": 5, "tok_per_sec": 8, "output_tokens": 10, "compaction_count": 0}}
+            for index, action in enumerate(("child_merge", "land_batch", "stage_agile"))
+        ])
+        rules, code = self.run_bundle()
+        self.assertEqual(code, 2)
+        for rule_id in ("G1.4", "G3.1", "G3.2", "G4.2"):
+            self.assertEqual(rules[rule_id]["status"], INSUFFICIENT, rules[rule_id])
+        self.assertEqual(rules["G7.1"]["status"], PASS)
+        metrics = json.loads((self.bundle / "report.json").read_text())["metrics"]
+        self.assertEqual((metrics["duration_ms"], metrics["output_tokens"]), (30, 30))
+
     def test_session_cli_fixtures_strict_and_repeated_write(self):
         out = self.root / "session"
         command = [sys.executable, "-B", str(CLI), "audit-session", "--transcript",

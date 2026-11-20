@@ -170,6 +170,9 @@ class Evidence:
 
 def capture_frame(raw, line, default_layer="rehearsal"):
     event = pick(raw, "event", "action", "type")
+    if "event" not in raw and isinstance(raw.get("component"), str) and isinstance(raw.get("action"), str):
+        # Local telemetry describes an operation but omits its audit-specific facts.
+        event = f"telemetry:{raw['action']}"
     layer = raw.get("layer", default_layer)
     metadata = reference(raw, "run_id", "session_id", "dispatch_id", "rpc_id", "thread_id", "turn_id")
     data = {**raw, **obj(raw.get("payload")), **metadata}
