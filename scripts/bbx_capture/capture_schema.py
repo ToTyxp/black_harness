@@ -1,0 +1,243 @@
+"""Process-safe, redacted JSONL capture for the BBX tools."""
+
+from collections.abc import Mapping
+from datetime import datetime, timezone
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import stat
+
+SCHEMA_VERSION = "bbx.capture.v1"
+LAYERS = frozenset({
+    "host_hook", "worktree_promote", "codex_rpc", "gateway_net",
+    "git_hook", "transcript", "rehearsal",
+})
+REDACTED = "[REDACTED]"
+_SECRET_KEYS = {"ACCESS_TOKEN", "REFRESH_TOKEN", "ID_TOKEN", "TOKENS", "API_KEY", "SMTP_PASS"}
+_SECRET_SUFFIXES = ("_TOKEN", "_SECRET", "_KEY", "_PASSWORD")
+_ASSIGNMENT = re.compile(r"^([ \t]*(?:export[ \t]+)?)([a-z_][\w]*)([ \t]*=[ \t]*)([^\r\n]*)",
+                         re.IGNORECASE | re.MULTILINE)
+_BEARER = re.compile(r"(\bBearer[ \t]+)[^\s\"',;<>\\]+", re.IGNORECASE)
+_SK_TOKEN = re.compile(r"\bsk-[a-zA-Z0-9_-]+")
+_SYSTEM_PATHS = {Path(p) for p in ("/", "/tmp", "/var/tmp", "/dev/shm")}
+_SHARED_DIRECTORIES = _SYSTEM_PATHS | {p.resolve() for p in _SYSTEM_PATHS}
+
+
+def _secret_key(key):
+    normalized = key.upper()
+    return normalized in _SECRET_KEYS or normalized.endswith(_SECRET_SUFFIXES)
+
+
+def _redact_text(value):
+    def assignment(match):
+        prefix, key, separator, original = match.groups()
+        if _secret_key(key):
+            return prefix + key + separator + REDACTED
+        return prefix + key + separator + original
+
+    # Raw fallback streams and output files can embed serialized protocol objects.
+    if value.lstrip().startswith(("{", "[")) and value != REDACTED:
+        try:
+            decoded = json.loads(value)
+        except ValueError:
+            pass
+        else:
+            sanitized, changed = redact_secrets(decoded)
+            if changed:
+                return json.dumps(sanitized, ensure_ascii=False), True
+    sanitized = _ASSIGNMENT.sub(assignment, value)
+    sanitized = _BEARER.sub(lambda match: match[1] + REDACTED, sanitized)
+    sanitized = _SK_TOKEN.sub(REDACTED, sanitized)
+    return sanitized, sanitized != value
+
+
+def redact_secrets(value):
+    """Return a JSON-compatible copy with sensitive fields and text masked."""
+    if isinstance(value, Mapping):
+        sanitized = {}
+        changed = False
+        for key, item in value.items():
+            cleaned, hidden = (REDACTED, True) if isinstance(key, str) and _secret_key(key) else redact_secrets(item)
+            sanitized[key] = cleaned
+            changed |= hidden
+        return sanitized, changed
+    if isinstance(value, (list, tuple)):
+        items = [redact_secrets(item) for item in value]
+        return [item for item, _ in items], any(hidden for _, hidden in items)
+    if isinstance(value, str):
+        return _redact_text(value)
+    return value, False
+
+
+def redact_env(env):
+    return redact_secrets(dict(env))
+
+
+def capture_ids():
+    return {key: os.environ.get(f"BBX_CAPTURE_{key.upper()}")
+            for key in ("run_id", "dispatch_id", "session_id")}
+
+
+def _last_seq(fd, size):
+    if size == 0:
+        return 0
+    if os.pread(fd, 1, size - 1) != b"\n":
+        raise ValueError("Capture log ends in an incomplete frame")
+    offset = size - 1
+    chunks = []
+    while offset:
+        start = max(0, offset - 8192)
+        chunk = os.pread(fd, offset - start, start)
+        separator = chunk.rfind(b"\n")
+        chunks.append(chunk[separator + 1:])
+        if separator >= 0:
+            break
+        offset = start
+    return json.loads(b"".join(reversed(chunks)))["seq"]
+
+
+def _open_parent(path):
+    if path in _SHARED_DIRECTORIES and path.resolve() in _SHARED_DIRECTORIES:
+        return os.open(path.resolve(), os.O_RDONLY | os.O_DIRECTORY)
+    # Create intermediate directories with private permissions too.
+    try:
+        path.mkdir(mode=0o700)
+    except FileNotFoundError:
+        parent = _open_parent(path.parent)
+        os.close(parent)
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+    except FileExistsError:
+        pass
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(fd, 0o700)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+class CaptureWriter:
+    """Append complete frames under an exclusive lock on the capture file."""
+
+    def __init__(self, path):
+        self.path = Path(path).absolute()
+
+    def write(self, layer, event, payload, *, run_id=None, dispatch_id=None,
+              session_id=None, rpc_id=None, thread_id=None, turn_id=None, redacted=False):
+        if layer not in LAYERS:
+            raise ValueError(f"Unknown capture layer: {layer}")
+        frame, hidden = redact_secrets({
+            "schema": SCHEMA_VERSION, "layer": layer, "event": event,
+            "run_id": run_id, "dispatch_id": dispatch_id, "session_id": session_id,
+            "rpc_id": rpc_id, "thread_id": thread_id, "turn_id": turn_id,
+            "payload": payload,
+        })
+        parent = _open_parent(self.path.parent)
+        try:
+            fd = os.open(self.path.name, os.O_RDWR | os.O_APPEND | os.O_CREAT |
+                         os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=parent)
+        finally:
+            os.close(parent)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+                raise OSError(errno.EINVAL, "Capture destination must be a regular, unlinked-to file")
+            os.fchmod(fd, 0o600)
+            frame.update(seq=_last_seq(fd, opened.st_size) + 1,
+                         ts=datetime.now(timezone.utc).isoformat(),
+                         redacted=bool(redacted or hidden))
+            data = memoryview((json.dumps(frame, ensure_ascii=True, allow_nan=False) + "\n").encode())
+            try:
+                while data:
+                    data = data[os.write(fd, data):]
+            except OSError:
+                os.ftruncate(fd, opened.st_size)
+                raise
+        finally:
+            os.close(fd)
+        return frame
+
+
+def _read_home_file(path, auth_stat):
+    try:
+        candidate = path.lstat()
+        if not stat.S_ISREG(candidate.st_mode) or (auth_stat and os.path.samestat(candidate, auth_stat)):
+            return None
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ELOOP}:
+            return None
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8", newline="") as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or (auth_stat and os.path.samestat(opened, auth_stat)):
+            return None
+        return stream.read()
+
+
+def _summarize_catalog(raw):
+    if raw is None:
+        return None
+    try:
+        catalog = json.loads(raw)
+    except ValueError:
+        return None
+    models = catalog.get("models") if isinstance(catalog, dict) else None
+    if not isinstance(models, list) or not models or not all(isinstance(model, dict) for model in models):
+        return None
+    return {
+        "model_count": len(models),
+        "all_text_only": all(model.get("input_modalities") == ["text"] for model in models),
+        **{f"{name}_usage_disabled": all(
+            model.get(f"include_{name}_usage_instructions", False) is False for model in models
+        ) for name in ("skills", "plugin", "apps")},
+    }
+
+
+def _snapshot_home(home_dir):
+    home = Path(home_dir)
+    config = home / "config.toml"
+    catalog = home / "catalog_sanitized.json"
+    auth = home / "auth.json"
+    try:
+        auth_stat = auth.stat()
+    except FileNotFoundError:
+        auth_stat = None
+    env = {}
+    for line in (_read_home_file(home / ".env", auth_stat) or "").splitlines():
+        line = line.strip().removeprefix("export ")
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            env[key.strip()] = value.strip()
+    cleaned_env, hidden = redact_env(env)
+    return {
+        "prepared": config.exists() or catalog.exists(),
+        "config_toml": _read_home_file(config, auth_stat),
+        "catalog_sanitized": _summarize_catalog(_read_home_file(catalog, auth_stat)),
+        "env": cleaned_env,
+        "has_skills_dir": (home / "skills").is_dir(),
+        "has_memories_dir": (home / "memories").is_dir(),
+        "has_auth_json": auth_stat is not None or auth.is_symlink(),
+    }, hidden
+
+
+def snapshot_codex_home(home_dir):
+    """Inspect prepared Codex configuration, using only metadata for auth.json."""
+    snapshot, _ = _snapshot_home(home_dir)
+    return snapshot
+
+
+def record_codex_home(writer, home_dir, **ids):
+    home = Path(home_dir)
+    if (home / "config.toml").exists() or (home / "catalog_sanitized.json").exists():
+        snapshot, hidden = _snapshot_home(home)
+        if snapshot["prepared"]:
+            writer.write("codex_rpc", "codex_home_snapshot", snapshot, redacted=hidden, **ids)
