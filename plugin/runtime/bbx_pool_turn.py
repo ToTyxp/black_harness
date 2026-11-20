@@ -12,7 +12,7 @@ import time
 
 from bbx_pool_home import PROFILE_READER, PROFILE_WORKER, worker_tmpdir
 from bbx_pool_policy import APPROVAL_METHODS, ApprovalPolicy, SessionState, operation
-from bbx_pool_rpc import RpcError
+from bbx_pool_rpc import RpcError, error_summary
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 ROLES = {
@@ -93,7 +93,7 @@ def track_tool(active_tools, item, completed, now):
 
 
 def is_network_error(message, info=None):
-    info_types = info if isinstance(info, dict) else (info,)
+    info_types = info if isinstance(info, dict) else (info,) if isinstance(info, str) else ()
     return bool(NETWORK_ERROR_TYPES.intersection(info_types) or NET_ERR_PAT.search(message))
 
 
@@ -136,6 +136,7 @@ class Turn:
         self.state = None
         self.rc = 0
         self.anomaly_reason = ""
+        self.anomaly_detail = ""
         self.rollout = ""
         self.final = ""
         self.output_bytes = defaultdict(int)
@@ -202,19 +203,22 @@ class Turn:
         anomaly = self.anomaly_reason or {74: "session_busy", 79: "compaction_escalation"}.get(
             self.rc, "turn_failed" if self.rc else "",
         )
-        return {"status": self.rc, "anomaly_reason": anomaly,
-                "session_id": self.sid, "final": self.final, "rollout": self.rollout,
-                "metrics": self.metrics, "fallback": fallback, "duration_ms": round(elapsed * 1000)}
+        result = {"status": self.rc, "anomaly_reason": anomaly,
+                  "session_id": self.sid, "final": self.final, "rollout": self.rollout,
+                  "metrics": self.metrics, "fallback": fallback, "duration_ms": round(elapsed * 1000)}
+        if self.rc:
+            result["anomaly_detail"] = self.anomaly_detail
+        return result
 
     async def run(self):
         resume = bool(self.sid)
         attached = False
-        if resume:
-            self.state = SessionState(self.config, self.sid, self.cwd)
         wall = self.limits["max_wall_sec"]
         wall_budget = asyncio.timeout(wall - (time.monotonic() - self.started) if wall else None)
         try:
             async with wall_budget:
+                if resume:
+                    self.state = SessionState(self.config, self.sid, self.cwd)
                 params = {
                     "model": self.model, "cwd": self.cwd, "serviceTier": self.tier,
                     "approvalPolicy": "never" if self.readonly else "on-request",
@@ -268,6 +272,7 @@ class Turn:
             return self.result(fallback=not self.turn_sent)
         except (OSError, RpcError, KeyError) as exc:
             self.rc = 75 if self.turn_sent else 69
+            self.anomaly_detail = error_summary(exc)
             disconnected = isinstance(exc, OSError) or any(
                 text in str(exc).lower() for text in ("disconnect", "closed", "broken pipe")
             )
@@ -325,7 +330,11 @@ class Turn:
             return
         if method == "error" and "id" not in message:
             error = params.get("error") or {}
-            if params.get("willRetry") or is_network_error(error.get("message") or "", error.get("codexErrorInfo")):
+            detail = error_summary(error, include_info=True)
+            self.anomaly_detail = detail or self.anomaly_detail
+            text = error.get("message") if isinstance(error, dict) else error
+            info = error.get("codexErrorInfo") if isinstance(error, dict) else None
+            if params.get("willRetry") or is_network_error(str(text or ""), info):
                 self.consec_net_errs += 1
                 if self.consec_net_errs >= self.limits["max_consec_net_errs"]:
                     self.rc, self.anomaly_reason = 75, "upstream_network_errors"
@@ -362,8 +371,10 @@ class Turn:
             self.terminal = True
             for item in turn.get("items", []):
                 self.item(item, True)
-            if not self.rc and turn["status"] != "completed":
-                self.rc = 1
+            if turn["status"] != "completed":
+                detail = error_summary(turn.get("error"), include_info=True)
+                self.anomaly_detail = detail or self.anomaly_detail
+                self.rc = self.rc or 1
         elif method == "thread/started":
             self.rollout = params.get("thread", {}).get("path") or self.rollout
 

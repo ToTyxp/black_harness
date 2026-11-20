@@ -2,18 +2,25 @@
 """Supervise a single Codex CLI invocation and its upstream watchdog."""
 
 import glob, json, os, re, selectors, signal, subprocess, sys, time
+from collections import deque
 from pathlib import Path
 
 from bbx_pool_home import (
     PROFILE_READER, PROFILE_WORKER, child_environment, codex_flags, get_config_dir, read_json, worker_tmpdir, write_json,
 )
 from bbx_pool_policy import SessionState
+from bbx_pool_rpc import error_summary
 from bbx_pool_turn import instructions, is_network_error, role_settings, track_tool, watchdog_deadline, watchdog_limits
 
 RUNTIME = Path(__file__).resolve().parent
 
 WS_ERR_PAT = re.compile(r"failed to connect to Responses WebSocket", re.I)
 SESS_PAT = re.compile(r"^session id:\s*([0-9a-fA-F-]{8,})\s*$")
+ERROR_DETAIL_LIMIT = 2 * 1024
+STDERR_LINES = 4
+STDERR_LINE_LIMIT = ERROR_DETAIL_LIMIT // (2 * STDERR_LINES)
+UPSTREAM_DETAIL_LIMIT = ERROR_DETAIL_LIMIT // 2
+STDERR_PENDING_LIMIT = 16 * 1024
 
 
 def exec_arguments(codex, home, cwd, role, effort, session, output, schema):
@@ -72,20 +79,24 @@ def main():
     supervisor_cfg_dir = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "")
 
     metrics_path = Path(os.environ["BBX_FALLBACK_METRICS"])
-    child_env = child_environment(Path(os.environ["CODEX_HOME"]))
     output_bytes = 0
     output_tokens = 0
 
-    with open(prompt_file, "rb") as stdin_f:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=run_cwd,
-            env=child_env,
-            stdin=stdin_f,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
+    try:
+        child_env = child_environment(Path(os.environ["CODEX_HOME"]))
+        with open(prompt_file, "rb") as stdin_f:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=run_cwd,
+                env=child_env,
+                stdin=stdin_f,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+    except OSError as exc:
+        write_json(metrics_path, {"anomaly_reason": "turn_failed", "error_detail": error_summary(exc)})
+        return 1
 
     sel = selectors.DefaultSelector()
     assert proc.stdout is not None and proc.stderr is not None
@@ -101,6 +112,12 @@ def main():
     rollout_path = ""
     prev_rollout_size = -1
     bufs = {"stdout": b"", "stderr": b""}
+    stderr_details = deque(maxlen=STDERR_LINES)
+    upstream_detail = b""
+
+    def remember_stderr(line):
+        if stripped := line.strip():
+            stderr_details.append(stripped.encode()[-(STDERR_LINE_LIMIT - 1):])
 
     def kill_pg():
         try:
@@ -161,7 +178,7 @@ def main():
                 pass
 
     def handle_line(stream_name, line, size):
-        nonlocal last_progress_ts, consec_net_errs, session_id, output_bytes, output_tokens
+        nonlocal last_progress_ts, consec_net_errs, session_id, output_bytes, output_tokens, upstream_detail
         output_bytes += size
         error = line if stream_name == "stderr" else ""
         info = None
@@ -181,10 +198,16 @@ def main():
                 elif kind in ("error", "turn.failed"):
                     details = event.get("error") if kind == "turn.failed" else event
                     if isinstance(details, dict):
-                        error = details.get("message") or ""
+                        error = str(details.get("message") or "")
                         info = details.get("codexErrorInfo")
-        elif match := SESS_PAT.match(line.strip()):
-            session_id = match.group(1)
+                    elif isinstance(details, str):
+                        error = details
+                    if detail := error_summary(details or event, include_info=True):
+                        upstream_detail = detail.encode()[:UPSTREAM_DETAIL_LIMIT]
+        else:
+            remember_stderr(line)
+            if match := SESS_PAT.match(line.strip()):
+                session_id = match.group(1)
 
         if is_network_error(error, info):
             consec_net_errs += 1
@@ -197,6 +220,7 @@ def main():
 
 
     def consume(key):
+        nonlocal output_bytes
         sname = key.data
         chunk = os.read(key.fileobj.fileno(), 4096)
         if not chunk:
@@ -210,6 +234,9 @@ def main():
             handle_line(sname, raw_ln.decode("utf-8", errors="replace") + "\n", len(raw_ln) + 1)
             if consec_net_errs >= limits["max_consec_net_errs"]:
                 break
+        if sname == "stderr" and len(bufs[sname]) > STDERR_PENDING_LIMIT:
+            output_bytes += len(bufs[sname]) - STDERR_PENDING_LIMIT
+            bufs[sname] = bufs[sname][-STDERR_PENDING_LIMIT:]
 
 
     anomaly_reason = ""
@@ -253,13 +280,19 @@ def main():
     rc = proc.wait()
     check_rollout_heartbeat()
     elapsed = time.monotonic() - start_ts
-    write_json(metrics_path, {
+    metrics = {
         "output_tokens": output_tokens,
         "tok_per_sec": round(output_tokens / max(elapsed, 0.001), 2),
         "suppressed_output_bytes": output_bytes,
         "rollout": rollout_path,
         "anomaly_reason": anomaly_reason or ("turn_failed" if rc else ""),
-    })
+    }
+    if anomaly_reason or rc:
+        if anomaly_reason:
+            remember_stderr(bufs["stderr"].decode("utf-8", "replace").split("\n", 1)[0])
+        details = b"\n".join(part for part in (*stderr_details, upstream_detail) if part)
+        metrics["error_detail"] = details.decode("utf-8", "ignore")
+    write_json(metrics_path, metrics)
     return 75 if anomaly_reason else rc
 
 

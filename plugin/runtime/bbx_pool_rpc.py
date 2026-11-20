@@ -5,22 +5,60 @@ import asyncio
 from contextlib import suppress
 import itertools
 import json
+import stat
 
-from bbx_pool_home import child_environment, codex_flags
+from bbx_pool_home import child_environment, codex_flags, write_private
 from bbx_pool_policy import APPROVAL_METHODS, PERMISSIONS, approval_response
 
 MESSAGE_LIMIT = 16 * 1024 * 1024
 RPC_TIMEOUT = 20
+STDERR_LIMIT = 256 * 1024
+STDERR_LOG = "pool-stderr.log"
+SUMMARY_LIMIT = 300
 
 
 class RpcError(Exception):
     pass
 
 
+def error_summary(error, *, include_info=False):
+    def text(value):
+        if value is None:
+            return ""
+        return " ".join(str(value)[:SUMMARY_LIMIT].split()).encode("utf-8", "replace").decode()
+
+    if not isinstance(error, dict):
+        return text(error) or (type(error).__name__ if isinstance(error, Exception) else "")
+    code = text(error.get("code"))
+    message = text(error.get("message"))
+    info = text(error.get("codexErrorInfo"))[:SUMMARY_LIMIT // 3] if include_info else ""
+    summary = ": ".join(part for part in (code, message) if part)
+    if info and summary:
+        return f"{summary[:SUMMARY_LIMIT - len(info) - 3]} | {info}"
+    return (summary or info)[:SUMMARY_LIMIT]
+
+
+def write_stderr_log(config, error, stderr=""):
+    if config.is_symlink():
+        return
+    path = config / STDERR_LOG
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return
+    except FileNotFoundError:
+        pass
+    header = (error_summary(error) + "\n").encode()
+    tail = stderr[-STDERR_LIMIT:].encode("utf-8", "replace")
+    tail = tail[-(STDERR_LIMIT - len(header)):].decode("utf-8", "ignore").encode()
+    write_private(path, header + tail)
+
+
 class AppServer:
     def __init__(self):
         self.process = None
         self.reader = None
+        self.stderr_reader = None
+        self._stderr = bytearray()
         self.waiting = {}
         self.routes = {}
         self.ids = itertools.count(1)
@@ -30,8 +68,9 @@ class AppServer:
             executable, "--no-daemon", "app-server", "--stdio", *codex_flags(home),
             cwd=home, env=child_environment(home),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, limit=MESSAGE_LIMIT,
+            stderr=asyncio.subprocess.PIPE, limit=MESSAGE_LIMIT,
         )
+        self.stderr_reader = asyncio.create_task(self.read_stderr())
         self.reader = asyncio.create_task(self.read_messages())
         await self.call("initialize", {
             "clientInfo": {"name": "bbx-pool", "version": "7.1"},
@@ -80,13 +119,23 @@ class AppServer:
             for queue in self.routes.values():
                 queue.put_nowait(None)
 
+    async def read_stderr(self):
+        with suppress(OSError):
+            while chunk := await self.process.stderr.read(64 * 1024):
+                del self._stderr[:max(0, len(self._stderr) + len(chunk) - STDERR_LIMIT)]
+                self._stderr.extend(chunk)
+
+    def stderr_tail(self):
+        return self._stderr.decode("utf-8", "replace")
+
     def dispatch(self, message):
         method = message.get("method")
         if method is None:
             future = self.waiting.get(message.get("id"))
             if future and not future.done():
                 if "error" in message:
-                    future.set_exception(RpcError("Codex app-server rejected RPC"))
+                    detail = error_summary(message["error"])
+                    future.set_exception(RpcError(detail or "Codex app-server rejected RPC"))
                 else:
                     future.set_result(message.get("result") or {})
             return
@@ -107,5 +156,10 @@ class AppServer:
                 with suppress(ProcessLookupError):
                     self.process.kill()
                 await self.process.wait()
-        if self.reader:
-            await self.reader
+        readers = [task for task in (self.reader, self.stderr_reader) if task is not None]
+        if readers:
+            # A descendant may keep a copy of a pipe after the app-server exits.
+            _, pending = await asyncio.wait(readers, timeout=3)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*readers, return_exceptions=True)

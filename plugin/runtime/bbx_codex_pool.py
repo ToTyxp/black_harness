@@ -4,6 +4,7 @@
 import argparse
 import asyncio
 from contextlib import suppress
+from contextvars import ContextVar
 import hmac
 import json
 import os
@@ -18,7 +19,7 @@ import tempfile
 import time
 
 from bbx_pool_home import get_config_dir, lock_file, read_json, write_json
-from bbx_pool_rpc import AppServer, MESSAGE_LIMIT, RpcError
+from bbx_pool_rpc import AppServer, MESSAGE_LIMIT, RpcError, STDERR_LOG, error_summary, write_stderr_log
 from bbx_pool_turn import Turn, watchdog_limits
 
 STATE = "pool_state.json"
@@ -27,6 +28,8 @@ SOCKET_LIMIT = 90
 STARTUP_SEC = 22
 HANDSHAKE_SEC = 2
 RUN_TIMEOUT_GRACE_SEC = 45
+STARTUP_DETAIL_LIMIT = 2048
+_startup_error = ContextVar("pool_startup_error", default="")
 
 
 def socket_location(config):
@@ -78,31 +81,66 @@ def control(config, action, timeout=HANDSHAKE_SEC):
         return {"running": False}
 
 
+def _log_identity(metadata):
+    return metadata.st_ino, metadata.st_mtime_ns
+
+
+def _startup_log_detail(path, previous):
+    with suppress(OSError):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            if stat.S_ISREG(metadata.st_mode) and _log_identity(metadata) != previous:
+                header = stream.readline(STARTUP_DETAIL_LIMIT).decode("utf-8", "replace").strip()
+                stream.seek(max(stream.tell(), metadata.st_size - STARTUP_DETAIL_LIMIT // 2))
+                tail = " ".join(stream.read(STARTUP_DETAIL_LIMIT // 2).decode("utf-8", "replace").split())
+                return " | ".join(part for part in (header, tail) if part)
+    return ""
+
+
 def start_pool(config, executable, home):
-    with lock_file(config / ".pool-launch.lock"):
+    _startup_error.set("")
+    try:
+        with lock_file(config / ".pool-launch.lock"):
+            return _start_locked(config, executable, home)
+    except (OSError, RpcError) as exc:
+        _startup_error.set(error_summary(exc))
+        return None
+
+
+def _start_locked(config, executable, home):
+    status = control(config, "status")
+    if status["running"] and not status["stopping"]:
+        if status["config_revision"] == config_revision(home):
+            return True
+        if status["active_turns"]:
+            return True
+        control(config, "stop")
+        wait_for_exit(config, STARTUP_SEC)
+    log_path = config / STDERR_LOG
+    previous = None
+    with suppress(OSError):
+        previous = _log_identity(log_path.lstat())
+    env = dict(os.environ, CODEX_BLACKBOX_CONFIG_DIR=str(config))
+    process = subprocess.Popen(
+        [sys.executable, "-B", str(Path(__file__).resolve()), "serve", "--codex", executable, "--home", str(home)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        cwd=config, start_new_session=True, env=env,
+    )
+    deadline = time.monotonic() + STARTUP_SEC
+    rc = None
+    while time.monotonic() < deadline:
         status = control(config, "status")
         if status["running"] and not status["stopping"]:
-            if status["config_revision"] == config_revision(home):
-                return True
-            if status["active_turns"]:
-                return True
-            control(config, "stop")
-            wait_for_exit(config, STARTUP_SEC)
-        env = dict(os.environ, CODEX_BLACKBOX_CONFIG_DIR=str(config))
-        process = subprocess.Popen(
-            [sys.executable, "-B", str(Path(__file__).resolve()), "serve", "--codex", executable, "--home", str(home)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            cwd=config, start_new_session=True, env=env,
-        )
-        deadline = time.monotonic() + STARTUP_SEC
-        while time.monotonic() < deadline:
-            status = control(config, "status")
-            if status["running"] and not status["stopping"]:
-                return False
-            if process.poll() is not None:
-                break
-            time.sleep(0.02)
-        return None
+            return False
+        rc = process.poll()
+        if rc is not None:
+            break
+        time.sleep(0.02)
+    reason = f"Pool daemon exited with code {rc}" if rc is not None else "Pool daemon startup timed out"
+    detail = _startup_log_detail(log_path, previous)
+    _startup_error.set(f"{reason} | {detail}"[:STARTUP_DETAIL_LIMIT] if detail else reason)
+    return None
 
 
 def config_revision(home):
@@ -193,10 +231,20 @@ class Broker:
 
     async def run(self):
         try:
-            with lock_file(self.config / ".pool-daemon.lock", nonblocking=True):
-                await self.serve()
-        except (BlockingIOError, OSError, RpcError, TimeoutError):
+            lock = lock_file(self.config / ".pool-daemon.lock", nonblocking=True)
+        except BlockingIOError:
             return 69
+        except OSError as exc:
+            with suppress(OSError):
+                write_stderr_log(self.config, exc, self.rpc.stderr_tail())
+            return 69
+        with lock:
+            try:
+                await self.serve()
+            except (OSError, RpcError) as exc:
+                with suppress(OSError):
+                    write_stderr_log(self.config, exc, self.rpc.stderr_tail())
+                return 69
         return 0
 
     async def serve(self):
@@ -218,27 +266,38 @@ class Broker:
                                         "token": self.token, "codex": self.executable})
                 while self.active or not self.stopping:
                     self.changed.clear()
-                    if not self.active and self.rpc.reader.done():
-                        break
                     remaining = self.idle - (time.monotonic() - self.last_activity)
                     if not self.active and remaining <= 0:
                         break
+                    if not self.active and self.rpc.reader.done():
+                        rc = self.rpc.process.returncode
+                        raise RpcError(f"Codex app-server exited with code {rc}" if rc is not None
+                                       else "Codex app-server closed its stream unexpectedly")
                     with suppress(TimeoutError):
                         await asyncio.wait_for(self.changed.wait(), min(remaining, 1) if not self.active else 1)
         finally:
-            state_path.unlink(missing_ok=True)
             try:
                 await self.rpc.close()
             finally:
+                with suppress(OSError):
+                    state_path.unlink(missing_ok=True)
                 with suppress(OSError):
                     remove_socket(path, self.config)
 
 
 def run_request(config, executable, home, request):
     limits = watchdog_limits(request)
-    hit = start_pool(config, executable, home)
+    token = _startup_error.set("")
+    try:
+        hit = start_pool(config, executable, home)
+        detail = _startup_error.get()
+    finally:
+        _startup_error.reset(token)
     if hit is None:
-        return {"status": 69, "fallback": True, "anomaly_reason": "app_server_unavailable"}
+        result = {"status": 69, "fallback": True, "anomaly_reason": "app_server_unavailable"}
+        if detail:
+            result.update(pool_error_detail=detail, anomaly_detail=detail)
+        return result
     try:
         wall = limits["max_wall_sec"]
         timeout = wall + RUN_TIMEOUT_GRACE_SEC if wall else None
@@ -266,7 +325,12 @@ def main():
     executable = args.codex or state.get("codex") or "codex"
     if args.action == "serve":
         os.umask(0o077)
-        return asyncio.run(Broker(config, executable, home).run())
+        try:
+            return asyncio.run(Broker(config, executable, home).run())
+        except (OSError, RpcError) as exc:
+            with suppress(OSError):
+                write_stderr_log(config, exc)
+            return 69
     if args.action == "run":
         result = run_request(config, executable, home, json.load(sys.stdin))
         print(json.dumps(result, ensure_ascii=False))
