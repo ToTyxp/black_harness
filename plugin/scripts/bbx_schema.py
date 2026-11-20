@@ -1222,6 +1222,8 @@ def _cmd_check_staged(args: argparse.Namespace) -> int:
     if not raw:
         sys.stderr.write("BBX_PRECOMMIT_REJECT: No staged changes to commit.\n")
         return 1
+    pending = []
+    rejection = ""
     fields = iter(raw[:-1].split(b"\x00"))
     for meta, path in zip(fields, fields):
         _, mode, _, oid, status = meta.decode("ascii").split()
@@ -1231,25 +1233,37 @@ def _cmd_check_staged(args: argparse.Namespace) -> int:
             allow_root_files=scope.get("allow_root_files", False),
         )
         if not ok:
-            sys.stderr.write(f"BBX_PRECOMMIT_REJECT: {reason}\n")
-            return 1
+            rejection = reason
+            break
         if status == "D" or any(
             match_scope_pattern(rel_path, pattern) for pattern in scope.get("allow_large_assets", [])
         ):
             continue
         if rel_path.lower().endswith(LARGE_ASSET_SUFFIXES):
-            sys.stderr.write(f"BBX_PRECOMMIT_REJECT: LARGE_ASSET: '{rel_path}' has a restricted suffix\n")
-            return 1
-        if mode != "160000" and int(subprocess.check_output([*git, "cat-file", "-s", oid])) > MAX_STAGED_BLOB_BYTES:
-            sys.stderr.write(
-                f"BBX_PRECOMMIT_REJECT: LARGE_ASSET: staged '{rel_path}' exceeds {MAX_STAGED_BLOB_BYTES} bytes\n"
-            )
-            return 1
+            rejection = f"LARGE_ASSET: '{rel_path}' has a restricted suffix"
+            break
+        if mode != "160000":
+            pending.append((rel_path, oid))
+
+    if pending:
+        # Earlier entries' size checks take precedence over the first scope or suffix rejection.
+        sizes = subprocess.check_output(
+            [*git, "cat-file", "--batch-check=%(objectsize)"],
+            input="".join(oid + "\n" for _, oid in pending), text=True,
+        ).splitlines()
+        for (rel_path, _), size in zip(pending, sizes, strict=True):
+            if int(size) > MAX_STAGED_BLOB_BYTES:
+                rejection = f"LARGE_ASSET: staged '{rel_path}' exceeds {MAX_STAGED_BLOB_BYTES} bytes"
+                break
+    if rejection:
+        sys.stderr.write(f"BBX_PRECOMMIT_REJECT: {rejection}\n")
+        return 1
     return 0
 
 
 def _cmd_check_commit_msg(args: argparse.Namespace) -> int:
-    raw = open(args.msg_file, encoding="utf-8", errors="replace").read()
+    with open(args.msg_file, encoding="utf-8", errors="replace") as msg_file:
+        raw = msg_file.read()
     validate_commit_message(raw, expected_module=args.module_id, expected_mode=args.mode)
     return 0
 
@@ -1339,8 +1353,26 @@ def _build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _parse_commit_msg_fast(argv: Sequence[str]) -> Optional[argparse.Namespace]:
+    options = {"--msg-file": "msg_file", "--module-id": "module_id", "--mode": "mode"}
+    args = argparse.Namespace(subcmd="check-commit-msg", module_id="", mode="agile")
+    tokens = iter(argv)
+    for token in tokens:
+        option, separator, value = token.partition("=")
+        if option not in options:
+            return None
+        if not separator:
+            value = next(tokens, None)
+            if value is None or value.startswith("-"):
+                return None
+        setattr(args, options[option], value)
+    return args if hasattr(args, "msg_file") else None
+
+
 def main() -> None:
-    args = _build_parser().parse_args()
+    args = _parse_commit_msg_fast(sys.argv[2:]) if sys.argv[1:2] == ["check-commit-msg"] else None
+    if args is None:
+        args = _build_parser().parse_args()
     try:
         if args.subcmd == "check-staged":
             sys.exit(_cmd_check_staged(args))

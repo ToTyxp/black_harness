@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -21,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_PATHS = [str(ROOT / "plugin" / directory) for directory in ("runtime", "scripts")]
 with patch.object(sys, "path", PLUGIN_PATHS + sys.path):
     import bbx_ctl
+    import bbx_schema
     import plugin_hook
     from bbx_pool_turn import ROLES, role_settings
     from bbx_schema import SMELL_RE
@@ -350,6 +353,105 @@ class HookTests(unittest.TestCase):
                     "workspaces": {str(standalone): {"mode": "paused"}},
                 }), encoding="utf-8")
                 self.assertTrue(plugin_hook.is_workspace_paused_fast(str(standalone)))
+
+
+def commit_card(summary):
+    return (
+        f"feat(core): {summary}\n\nIntent: Verify fixture behavior\n"
+        "Approach: Exercise the Git checks\nVerify: unittest\n"
+        "BBX-Module: core\nBBX-Role: worker\n"
+    )
+
+
+class SchemaHookTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_commit_message_fast_path_accepts_both_option_forms_and_reports_schema_errors(self):
+        msg_path = self.root / "commit message"
+        msg_path.write_text(commit_card("validate hook"), encoding="utf-8")
+        cases = (
+            (["--msg-file", str(msg_path)], 0, ""),
+            ([f"--msg-file={msg_path}", "--module-id", "other", "--module-id=core", "--mode=agile"], 0, ""),
+            (["--msg-file", str(msg_path), "--module-id=other", "--mode", "agile"], 69,
+             "COMMIT_SCOPE_MISMATCH: Commit scope 'core' does not match expected module 'other'\n"),
+        )
+        for argv, code, error in cases:
+            with self.subTest(argv=argv), patch.object(sys, "argv", ["bbx_schema", "check-commit-msg", *argv]), \
+                    patch.object(bbx_schema.argparse, "ArgumentParser") as parser, redirect_stderr(StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as result:
+                    bbx_schema.main()
+                parser.assert_not_called()
+                self.assertEqual(result.exception.code, code)
+                self.assertEqual(stderr.getvalue(), error)
+
+    def test_commit_message_fast_path_falls_back_for_help_and_invalid_arguments(self):
+        cases = (
+            (["-h"], 0, "usage:"),
+            (["--help"], 0, "usage:"),
+            ([], 2, "required: --msg-file"),
+            (["--msg-file"], 2, "expected one argument"),
+            (["--msg-file=message", "--mode", "--module-id=core"], 2, "expected one argument"),
+            (["--msg-file=message", "--other=x"], 2, "unrecognized arguments"),
+        )
+        for argv, code, diagnostic in cases:
+            with self.subTest(argv=argv), patch.object(sys, "argv", ["bbx_schema", "check-commit-msg", *argv]), \
+                    patch.object(bbx_schema, "_build_parser", wraps=bbx_schema._build_parser) as parser, \
+                    redirect_stderr(StringIO()) as stderr, redirect_stdout(StringIO()) as stdout:
+                with self.assertRaises(SystemExit) as result:
+                    bbx_schema.main()
+                parser.assert_called_once_with()
+                self.assertEqual(result.exception.code, code)
+                self.assertIn(diagnostic, stderr.getvalue() + stdout.getvalue())
+
+    def test_staged_batch_size_checks_preserve_path_and_suffix_precedence(self):
+        scope_path = self.root / "scope.json"
+        scope_path.write_text(json.dumps({
+            "allowed": ["assets/**"], "protected": ["assets/private/**"],
+            "allow_large_assets": ["assets/exempt.zip"],
+        }), encoding="utf-8")
+        args = bbx_schema.argparse.Namespace(git_dir="index-repo", work_tree="checkout", scope_json=scope_path)
+        git = ["git", "--git-dir=index-repo", "--work-tree=checkout"]
+        sample = (
+            ("100644", "D", "assets/deleted.zip"),
+            ("100644", "A", "assets/exempt.zip"),
+            ("160000", "A", "assets/link"),
+            ("100644", "A", "assets/first.txt"),
+            ("100644", "A", "assets/second.txt"),
+        )
+        limit = bbx_schema.MAX_STAGED_BLOB_BYTES
+        cases = (
+            ((), 0, "", "No staged changes"),
+            (sample[:3], 0, "", ""),
+            (sample, 2, f"{limit + 1}\n{limit + 2}\n", "staged 'assets/first.txt'"),
+            (sample, 2, f"{limit}\n{limit + 1}\n", "staged 'assets/second.txt'"),
+            (sample + (("160000", "A", "assets/restricted.zip"),), 2, "0\n1\n", "restricted suffix"),
+            (sample + (("100644", "D", "assets/private/item"),), 2, f"0\n{limit + 1}\n", "staged 'assets/second.txt'"),
+            ((sample[3], ("100644", "A", "assets/restricted.zip"), sample[4]), 1,
+             f"{limit + 1}\n", "staged 'assets/first.txt'"),
+            ((("100644", "D", "assets/private/item"), *sample), 0, "", "PROTECTED_OVERRIDE"),
+        )
+        for entries, pending, sizes, diagnostic in cases:
+            oids = [f"{idx + 1:040x}" for idx in range(len(entries))]
+            raw = "".join(
+                f":100644 {mode} {'0' * 40} {oid} {status}\x00{path}\x00"
+                for (mode, status, path), oid in zip(entries, oids)
+            ).encode("ascii")
+            with self.subTest(entries=entries, sizes=sizes), redirect_stderr(StringIO()) as stderr, \
+                    patch.object(bbx_schema.subprocess, "check_output", side_effect=[raw, sizes]) as output:
+                self.assertEqual(bbx_schema._cmd_check_staged(args), int(bool(diagnostic)))
+                self.assertEqual(output.call_count, 1 + bool(pending))
+                if pending:
+                    queried = [oid for (_, _, path), oid in zip(entries, oids) if path.endswith(".txt")][:pending]
+                    self.assertEqual(output.call_args.args[0], [*git, "cat-file", "--batch-check=%(objectsize)"])
+                    self.assertEqual(output.call_args.kwargs["input"], "".join(f"{oid}\n" for oid in queried))
+                if diagnostic:
+                    self.assertTrue(stderr.getvalue().startswith("BBX_PRECOMMIT_REJECT: "))
+                    self.assertIn(diagnostic, stderr.getvalue())
+                else:
+                    self.assertEqual(stderr.getvalue(), "")
 
 
 class ScopeTests(unittest.TestCase):
