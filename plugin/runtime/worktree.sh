@@ -10,12 +10,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-from urllib.parse import quote
 
 script_dir = Path(sys.argv[1])
 schema_path = script_dir.parent / "scripts" / "bbx_schema.py"
@@ -24,6 +24,8 @@ import bbx_schema as schema
 
 MAIN = schema.MAIN_REF
 RUNS = (Path.home() / ".gemini-codex-runs").resolve()
+CHILD_SLUG_LIMIT = 80
+CHILD_SLUG_PREFIX = "child-"
 
 
 def reject(code, message, status=64):
@@ -223,10 +225,30 @@ def quarantine_import_step_repo(repo_real, wt_real, expected_base, ref_dest):
 
 def child_path(repo, ref):
     short = ref.removeprefix("refs/heads/")
-    slug = quote(short[5:], safe="") if short.startswith("feat/") else "~" + quote(short, safe="")
-    if len(os.fsencode(slug)) > 255:
-        slug = "~" + hashlib.sha256(os.fsencode(short)).hexdigest()
+    slug = short[5:] if short.startswith("feat/") else ""
+    if (
+        len(slug) > CHILD_SLUG_LIMIT
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", slug)
+        or slug.casefold().startswith(CHILD_SLUG_PREFIX)
+    ):
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "-", short).strip("._-") or "branch"
+        suffix = "-" + hashlib.sha256(os.fsencode(ref)).hexdigest()[:16]
+        stem_limit = CHILD_SLUG_LIMIT - len(CHILD_SLUG_PREFIX) - len(suffix)
+        slug = f"{CHILD_SLUG_PREFIX}{stem[:stem_limit]}{suffix}"
     return managed_path(repo_runs(repo) / "children" / slug, repo)
+
+
+def registered_child(repo, ref, path):
+    records = schema._worktree_records(str(repo))
+    if path.exists():
+        if (str(path), ref) not in records:
+            reject("CHILD_PATH_OCCUPIED", f"Managed child path belongs to a different checkout: {path}", 69)
+        return path
+    for checkout, branch in records:
+        existing = Path(checkout)
+        if branch == ref and existing.parent == path.parent and existing.is_dir():
+            return managed_path(existing, repo)
+    return None
 
 
 def child_create(repo, args):
@@ -236,9 +258,10 @@ def child_create(repo, args):
     with schema.acquire_shared_locks(str(repo)):
         schema.require_direct_branch(str(repo), ref)
         git(repo, "worktree", "prune", "--expire", "now")
-        if path.exists():
-            if (str(path), ref) not in schema._worktree_records(str(repo)):
-                reject("CHILD_PATH_OCCUPIED", f"Managed child path belongs to a different checkout: {path}", 69)
+        existing = registered_child(repo, ref, path)
+        if existing:
+            if existing != path:
+                git(repo, "worktree", "move", "--", str(existing), str(path))
             print(path)
             return
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -252,10 +275,8 @@ def child_create(repo, args):
 
 def remove_child(repo, ref):
     schema.require_direct_branch(str(repo), ref)
-    path = child_path(repo, ref)
-    if path.exists():
-        if (str(path), ref) not in schema._worktree_records(str(repo)):
-            reject("CHILD_PATH_OCCUPIED", f"Refusing to remove a checkout that does not belong to {ref}", 69)
+    path = registered_child(repo, ref, child_path(repo, ref))
+    if path:
         git(repo, "worktree", "remove", "--", str(path))
     git(repo, "worktree", "prune", "--expire", "now")
     git(repo, "branch", "-D", "--", ref.removeprefix("refs/heads/"), stdout=subprocess.DEVNULL)

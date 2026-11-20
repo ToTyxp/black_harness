@@ -186,13 +186,23 @@ class TestBBXV7SchemaAndSquad(unittest.TestCase):
         for key, value in (("allow_root_files", 1), ("allow_large_assets", "models/**"), ("allow_large_assets", [3])):
             with self.subTest(key=key, value=value), self.assertRaises(bbx_schema.SchemaError):
                 bbx_schema.validate_dispatch_envelope({**dispatch, "scope": {**dispatch["scope"], key: value}})
+
+    def test_commit_mode_defaults_only_when_omitted(self):
+        validate = bbx_schema.validate_commit_message
         msg = (
             "feat(core): fixture\n\nIntent: verify\nApproach: compare\nVerify: unittest\n"
-            "BBX-Module: core\nBBX-Role: worker\nBBX-Mode: "
+            "BBX-Module: core\nBBX-Role: worker\n"
         )
-        self.assertEqual(bbx_schema.validate_commit_message(msg + "agile")["mode"], "agile")
-        with self.assertRaises(bbx_schema.SchemaError):
-            bbx_schema.validate_commit_message(msg + "strict")
+        self.assertEqual(validate(msg)["mode"], "agile")
+        self.assertEqual(validate(msg, expected_mode="agile")["mode"], "agile")
+        self.assertEqual(validate(msg + "BBX-Mode: agile")["mode"], "agile")
+        for invalid in ("", "strict", "explore"):
+            with self.subTest(mode=invalid), self.assertRaisesRegex(bbx_schema.SchemaError, "Invalid BBX-Mode"):
+                validate(msg + f"BBX-Mode: {invalid}")
+            with self.subTest(expected_mode=invalid), self.assertRaises(bbx_schema.SchemaError):
+                validate(msg, expected_mode=invalid)
+        with self.assertRaisesRegex(bbx_schema.SchemaError, "Invalid BBX-Mode"):
+            validate(msg + "BBX-Mode: strict\nBBX-Mode: agile")
 
     def test_root_fence_and_openspec_scope(self):
         check = bbx_schema.check_path_scope

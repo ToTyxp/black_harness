@@ -185,6 +185,29 @@ class TestParallelLand(RuntimeTestCase):
         self.assertEqual(self.assert_success(self.land(first, first_files)), f"LANDED_AGILE={first_oid}\n")
         return first_oid, second, second_oid
 
+    def test_child_slugs_are_safe_and_distinct(self):
+        branches = ("feat/x", "feat/a/b", "feat/a-b", "feat/a%b", "fix/bug")
+        paths = []
+        for branch in branches:
+            path = Path(self.assert_success(self.worktree("child-create", branch)).strip())
+            with self.subTest(branch=branch):
+                self.assertRegex(path.name, r"^[A-Za-z0-9._-]+$")
+                self.assertEqual(self.git("branch", "--show-current", repo=path).strip(), branch)
+            paths.append(path)
+        self.assertEqual(paths[0].name, "x")
+        self.assertEqual(paths[2].name, "a-b")
+        alias = Path(self.assert_success(self.worktree("child-create", f"feat/{paths[1].name}")).strip())
+        self.assertEqual(len({path.name.casefold() for path in [*paths, alias]}), len(paths) + 1)
+
+    def test_child_create_moves_existing_checkout_to_safe_path(self):
+        legacy = self.child.parent / "nested%2Fchild"
+        self.git("worktree", "add", "--quiet", "-b", "feat/nested/child", str(legacy), self.base)
+        (legacy / "notes.txt").write_text("Keep this work\n", encoding="utf-8")
+        child = Path(self.assert_success(self.worktree("child-create", "feat/nested/child", repo=legacy)).strip())
+        self.assertRegex(child.name, r"^[A-Za-z0-9._-]+$")
+        self.assertEqual((child / "notes.txt").read_text(), "Keep this work\n")
+        self.assertFalse(legacy.exists())
+
     def test_create_resolves_and_freezes_target_and_denies_main(self):
         self.assertEqual(self.git("branch", "--show-current").strip(), "main")
         self.assertEqual(self.assert_success(self.worktree("child-create", "feat/parallel", repo=self.child)).strip(),

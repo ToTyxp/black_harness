@@ -732,7 +732,7 @@ def validate_commit_message(
     raw_msg: str,
     *,
     expected_module: str = "",
-    expected_mode: str = "",
+    expected_mode: str = "agile",
 ) -> Dict[str, str]:
     lines = [ln.rstrip("\r") for ln in raw_msg.splitlines() if not ln.lstrip().startswith("#")]
     while lines and not lines[0].strip():
@@ -758,7 +758,7 @@ def validate_commit_message(
             69,
         )
 
-    kv: Dict[str, str] = {}
+    kv: Dict[str, str] = {"BBX-Mode": "agile"}
     for ln in lines[1:]:
         s = ln.strip()
         if not s or ":" not in s:
@@ -766,6 +766,8 @@ def validate_commit_message(
         k, v = s.split(":", 1)
         key = k.strip()
         val = v.strip()
+        if key == "BBX-Mode" and val != "agile":
+            raise SchemaError("BAD_BBX_MODE", f"Invalid BBX-Mode: {val!r}", 69)
         if key in (
             "Intent",
             "Approach",
@@ -778,7 +780,7 @@ def validate_commit_message(
         ):
             kv[key] = val
 
-    for req_k in ("Intent", "Approach", "Verify", "BBX-Mode", "BBX-Module", "BBX-Role"):
+    for req_k in ("Intent", "Approach", "Verify", "BBX-Module", "BBX-Role"):
         if not kv.get(req_k):
             raise SchemaError(
                 "MISSING_COMMIT_FIELD",
@@ -786,9 +788,7 @@ def validate_commit_message(
                 69,
             )
 
-    if kv["BBX-Mode"] != "agile":
-        raise SchemaError("BAD_BBX_MODE", f"Invalid BBX-Mode: {kv['BBX-Mode']!r}", 69)
-    if expected_mode and kv["BBX-Mode"] != expected_mode:
+    if kv["BBX-Mode"] != expected_mode:
         raise SchemaError("MODE_MISMATCH", f"BBX-Mode '{kv['BBX-Mode']}' != expected '{expected_mode}'", 69)
     if expected_module and kv["BBX-Module"] != expected_module:
         raise SchemaError("MODULE_MISMATCH", f"BBX-Module '{kv['BBX-Module']}' != expected '{expected_module}'", 69)
@@ -811,7 +811,7 @@ def validate_commit_range_schema(
     commits: Sequence[str],
     *,
     expected_module: str = "",
-    expected_mode: str = "",
+    expected_mode: str = "agile",
     require_agent_author: bool = True,
 ) -> List[Dict[str, str]]:
     valid_emails = allowed_agent_emails()
@@ -1230,7 +1230,7 @@ def main() -> None:
     p_msg = sub.add_parser("check-commit-msg")
     p_msg.add_argument("--msg-file", required=True)
     p_msg.add_argument("--module-id", default="")
-    p_msg.add_argument("--mode", default="")
+    p_msg.add_argument("--mode", default="agile")
 
     p_aud = sub.add_parser("audit-chain")
     p_aud.add_argument("--repo", required=True)
@@ -1242,7 +1242,7 @@ def main() -> None:
     p_aud.add_argument("--fail-on-smells", action="store_true")
     p_aud.add_argument("--require-v7-commits", action="store_true")
     p_aud.add_argument("--module-id", default="")
-    p_aud.add_argument("--mode", default="")
+    p_aud.add_argument("--mode", default="agile")
 
     p_dsp = sub.add_parser("validate-dispatch")
     p_dsp.add_argument("--file", required=True)
