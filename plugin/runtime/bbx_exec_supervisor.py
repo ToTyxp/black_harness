@@ -1,78 +1,14 @@
 #!/usr/bin/env python3
 """Supervise a single Codex CLI invocation and its upstream watchdog."""
 
-import glob, json, math, os, re, selectors, signal, subprocess, sys, time
+import glob, json, os, re, selectors, signal, subprocess, sys, time
 from pathlib import Path
 
 from bbx_pool_home import child_environment, write_json
+from bbx_pool_turn import is_network_error, track_tool, watchdog_deadline, watchdog_limits
 
-NET_ERR_PAT = re.compile(
-    r"(failed to refresh available models: request timed out|"
-    r"failed to connect to Responses WebSocket|"
-    r"\bReconnecting(?:\.\.\.|…)|"
-    r"rmcp::transport::worker:.*Transport channel closed|"
-    r"stream disconnected before completion)",
-    re.I,
-)
 WS_ERR_PAT = re.compile(r"failed to connect to Responses WebSocket", re.I)
 SESS_PAT = re.compile(r"^session id:\s*([0-9a-fA-F-]{8,})\s*$")
-
-NETWORK_ERROR_TYPES = {
-    "httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected",
-    "responseTooManyFailedAttempts",
-}
-TOOL_TYPES = {
-    "commandExecution", "command_execution", "mcpToolCall", "mcp_tool_call",
-    "dynamicToolCall", "dynamic_tool_call", "collabAgentToolCall", "collabToolCall",
-    "collab_agent_tool_call", "collab_tool_call", "webSearch", "web_search",
-}
-
-
-def watchdog_limits(request=None, *, legacy_network=False):
-    request = request or {}
-    limits = {}
-    for key, name, default in (
-        ("max_wall_sec", "CODEX_MAX_WALL_SEC", 0.0),
-        ("idle_timeout_sec", "CODEX_IDLE_TIMEOUT_SEC", 300.0),
-        ("tool_max_sec", "CODEX_TOOL_MAX_SEC", 3600.0),
-        ("max_consec_net_errs", "CODEX_MAX_CONSEC_NET_ERRS", 5),
-    ):
-        raw = request.get(key, os.environ.get(name))
-        if key == "max_consec_net_errs" and legacy_network and raw in (None, ""):
-            raw = os.environ.get("CODEX_MAX_NET_ERRS")
-        try:
-            value = type(default)(raw)
-        except (TypeError, ValueError, OverflowError):
-            value = default
-        limits[key] = value if math.isfinite(value) and value > 0 else default
-    return limits
-
-
-def watchdog_deadline(limits, started, last_progress, active_tools):
-    if active_tools:
-        deadline, reason = min(active_tools.values()) + limits["tool_max_sec"], "tool_deadlock_timeout"
-    else:
-        deadline, reason = last_progress + limits["idle_timeout_sec"], "idle_timeout"
-    wall = limits["max_wall_sec"]
-    if wall > 0 and started + wall <= deadline:
-        return started + wall, "wall_clock_exceeded"
-    return deadline, reason
-
-
-def track_tool(active_tools, item, completed, now):
-    kind, item_id = item.get("type"), item.get("id")
-    if kind in TOOL_TYPES and item_id is not None:
-        key = (kind, item_id)
-        if completed:
-            active_tools.pop(key, None)
-        else:
-            active_tools.setdefault(key, now)
-
-
-def is_network_error(message, info=None):
-    info_types = info if isinstance(info, dict) else (info,)
-    return bool(NETWORK_ERROR_TYPES.intersection(info_types) or NET_ERR_PAT.search(message))
-
 
 def main():
     prompt_file = sys.argv[1]

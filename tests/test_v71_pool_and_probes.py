@@ -264,6 +264,22 @@ class TestTurnMetrics(unittest.TestCase):
 
 
 class TestPoolClientWatchdog(unittest.TestCase):
+    def test_pool_stop_runs_in_release_without_exec_supervisor(self):
+        with tempfile.TemporaryDirectory(prefix="bbx-pool-release-") as directory:
+            root = Path(directory)
+            release = prepare_publisher_checkout(root / "publisher", RUNTIME / "bbx_codex_pool.py")
+            runtime = release / "runtime"
+            self.assertFalse((runtime / "bbx_exec_supervisor.py").exists())
+            config = root / "config"
+            config.mkdir()
+            result = subprocess.run(
+                [sys.executable, "-E", "-B", str(runtime / "bbx_codex_pool.py"), "stop"],
+                cwd=runtime, env=dict(os.environ, CODEX_BLACKBOX_CONFIG_DIR=str(config)),
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"running": False})
+
     def test_each_run_sends_current_thresholds_and_sets_response_timeout(self):
         defaults = {"max_wall_sec": 0, "idle_timeout_sec": 300, "tool_max_sec": 3600, "max_consec_net_errs": 5}
         for value, wanted, timeout in (
@@ -362,6 +378,13 @@ class TestTurnWatchdog(unittest.IsolatedAsyncioTestCase):
         await turn.events()
         self.assertEqual((turn.rc, turn.result()["anomaly_reason"]), (75, "upstream_network_errors"))
         self.assertEqual(turn.consec_net_errs, 2)
+
+    async def test_will_retry_counts_without_a_recognized_error_message(self):
+        turn = self.turn()
+        self.notify(turn, "error", error={"message": "Reconnecting... 1/5"})
+        self.notify(turn, "error", error={"message": "Transient upstream failure"}, willRetry=True)
+        await turn.events()
+        self.assertEqual((turn.rc, turn.result()["anomaly_reason"]), (75, "upstream_network_errors"))
 
     async def test_disconnect_and_failed_turn_are_distinct(self):
         turn = self.turn()

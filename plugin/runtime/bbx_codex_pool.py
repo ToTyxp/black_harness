@@ -18,9 +18,8 @@ import tempfile
 import time
 
 from bbx_pool_home import get_config_dir, lock_file, read_json, write_json
-from bbx_exec_supervisor import watchdog_limits
 from bbx_pool_rpc import AppServer, MESSAGE_LIMIT, RpcError
-from bbx_pool_turn import Turn
+from bbx_pool_turn import Turn, watchdog_limits
 
 STATE = "pool_state.json"
 SOCKET_NAME = "pool.sock"

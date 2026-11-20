@@ -12,13 +12,12 @@ import tempfile
 import time
 
 from bbx_codex_pool import control
-from bbx_exec_supervisor import watchdog_limits
 from bbx_hook_events import classify_bridge_outcome
 from bbx_pool_home import (
     PROFILE_READER, PROFILE_WORKER, codex_flags, get_config_dir, read_json, worker_tmpdir, write_json, write_private,
 )
 from bbx_pool_policy import SessionState
-from bbx_pool_turn import ACTIONS, instructions, role_settings
+from bbx_pool_turn import ACTIONS, instructions, role_settings, watchdog_limits
 from bbx_schema import (
     HEX40_RE, UUID_RE, SchemaError, _atomic_write_json, validate_dispatch_envelope, validate_receipt_envelope,
 )
