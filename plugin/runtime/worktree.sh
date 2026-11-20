@@ -99,9 +99,12 @@ def registration(repo, wt, base=None):
 
 def save_registration(repo, wt, meta):
     path = metadata_path(repo, wt)
-    index = Path(schema.get_config_dir()) / "wt-index" / path.name
     schema._atomic_write_json(str(path), meta)
-    schema._atomic_write_json(str(index), meta)
+    schema._atomic_write_json(str(index_path(path)), meta)
+
+
+def index_path(path):
+    return Path(schema.get_config_dir()) / "wt-index" / path.name
 
 
 def ensure_commit(repo, source, base):
@@ -215,7 +218,7 @@ class StepRepoUnavailable(schema.SchemaError):
 @contextmanager
 def locked_step_repo(wt, *, blocking=True, create=True):
     step_git = wt / ".task-tmp" / "step-repo.git"
-    if step_git.resolve() != step_git or not step_git.is_dir():
+    if step_git.parent.is_symlink() or step_git.is_symlink() or not step_git.is_dir():
         raise StepRepoUnavailable(wt)
     with ExitStack() as locks:
         try:
@@ -399,6 +402,76 @@ def imported_ref(meta):
     return f"refs/bbx/imported/{meta['run_id']}/{meta['module_id']}"
 
 
+def require_frozen_dispatch(ledger, dispatch):
+    frozen = ledger / "dispatches" / f"{dispatch['dispatch_id']}.json"
+    if frozen.is_file() and schema.validate_dispatch_envelope(read_json(frozen)) != dispatch:
+        reject("DISPATCH_MISMATCH", "Dispatch differs from its frozen host record", 70)
+
+
+def publish_salvage(repo, wt, meta, pinned, receiver):
+    ref = imported_ref(meta)
+    previous = schema._git_ref_oid(str(repo), ref)
+    fetch_pinned_bundle(repo, receiver, pinned)
+    path = metadata_path(repo, wt)
+    updated = {**meta, "expected_head_sha": pinned}
+    missing = object()
+    with ExitStack() as rollback:
+        for target in (index_path(path), path):
+            try:
+                original = read_json(target)
+            except FileNotFoundError:
+                original = missing
+            schema._atomic_write_json(str(target), updated)
+            if original is missing:
+                rollback.callback(target.unlink, missing_ok=True)
+            else:
+                rollback.callback(schema._atomic_write_json, str(target), original)
+        git(repo, "update-ref", "--no-deref", ref, pinned, previous, capture_output=True)
+        rollback.pop_all()
+
+
+def salvage_steps(repo, args):
+    expected = ""
+    reason = ""
+    salvaged = ""
+    count = 0
+    try:
+        wt = Path(args.wt_dir).resolve()
+        try:
+            payload = read_json(args.dispatch_file)
+        except (OSError, ValueError):
+            reject("BAD_DISPATCH", "Could not read dispatch JSON")
+        if isinstance(payload, dict) and schema.HEX40_RE.fullmatch(str(payload.get("expected_head_sha"))):
+            expected = payload["expected_head_sha"]
+        dispatch = schema.validate_dispatch_envelope(payload, repo_dir=str(repo))
+        base = dispatch["base_sha"]
+        with schema.acquire_shared_locks(str(repo)):
+            meta = registration(repo, wt, base)
+            if meta.get("module_id") != dispatch["module_id"] or meta.get("expected_head_sha") != expected:
+                reject("WT_VERIFY_REJECT", "Dispatch module or expected head differs from the worker registration", 69)
+            require_frozen_dispatch(metadata_path(repo, wt).parent.parent, dispatch)
+            with locked_step_repo(wt, blocking=False) as step_git:
+                pinned = step_tip(step_git)
+                if pinned != expected:
+                    with quarantine_step_bundle(repo, step_git, expected, pinned) as receiver:
+                        q_bare, _ = receiver
+                        delta = schema.verify_single_parent_chain(q_bare, expected, pinned)
+                        full = schema.verify_single_parent_chain(q_bare, base, pinned)
+                        audit_delivery(q_bare, dispatch, base, pinned, full, reject_code="SCOPE_AUDIT_REJECT")
+                        publish_salvage(repo, wt, meta, pinned, receiver)
+                    count, salvaged = len(delta), pinned
+    except StepRepoUnavailable:
+        reason = "step_repo_busy_or_missing"
+    except schema.SchemaError as exc:
+        reason = exc.code
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        reason = "IMPORT_REJECT"
+    print(json.dumps({
+        "salvaged_count": count, "previous_head_sha": expected,
+        "salvaged_head_sha": salvaged or expected, "rejected_reason": reason,
+    }))
+
+
 def validate_note_destinations(wt, base, notes):
     if not notes:
         return
@@ -520,23 +593,28 @@ def replay_landing_chain(repo, ref, base, current, commits, touched_paths):
     return tip, replayed
 
 
-def review_landing(repo, ledger, dispatch, base, tip, commits):
+def audit_delivery(repo, dispatch, base, tip, commits, *, reject_code="LAND_AGILE_REJECT"):
     scope = dispatch["scope"]
     result = schema.audit_commit_chain(
         str(repo), base, tip, scope["allowed"], scope["protected"],
         fail_on_smells=True, allow_root_files=scope.get("allow_root_files", False),
     )
     if not result["ok"]:
-        reject("LAND_AGILE_REJECT", "Scope or stub audit failed:\n  " + "\n  ".join(result["violations"]), 74)
+        reject(reject_code, "Scope or stub audit failed:\n  " + "\n  ".join(result["violations"]), 74)
     schema.validate_commit_range_schema(
         str(repo), commits, expected_module=dispatch["module_id"], expected_mode="agile", require_agent_author=True,
     )
+    return result["touched_paths"]
+
+
+def review_landing(repo, ledger, dispatch, base, tip, commits):
+    touched = audit_delivery(repo, dispatch, base, tip, commits)
     schema._atomic_write_json(str(ledger / "reviews" / f"{tip}.json"), {
         "schema_version": 3, "mode": "agile", "module_id": dispatch["module_id"],
         "dispatch_id": dispatch["dispatch_id"], "b0_sha": base, "module_sha": tip,
         "commits": commits, "verdict": "PASS", "verified_at": dt.datetime.now(dt.timezone.utc).isoformat(),
     })
-    return result["touched_paths"]
+    return touched
 
 
 def check_landing(repo, dispatch, receipt, pinned):
@@ -646,6 +724,7 @@ def parse_args():
         ("child-cleanup", child_cleanup, ("branch",)),
         ("create", create, ("run_id", "module_id", "base_sha")),
         ("import-steps", import_steps, ("wt_dir", "expected_base_sha?")),
+        ("salvage-steps", salvage_steps, ("wt_dir", "dispatch_file")),
         ("recast", recast, ("wt_dir", "base_sha")),
         ("land-agile", land, ("wt_dir", "dispatch_file", "receipt_file")),
         ("cleanup", cleanup, ("wt_dir",)),

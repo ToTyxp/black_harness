@@ -359,6 +359,72 @@ class TestParallelLand(RuntimeTestCase):
         self.assertEqual(process.returncode, 0, stderr)
         self.assertEqual(stdout.strip(), tip)
 
+    def salvage(self, wt, dispatch, *, count=0, previous=None, tip=None, reason=""):
+        stdout = self.assert_success(self.worktree("salvage-steps", wt, dispatch))
+        self.assertEqual(len(stdout.splitlines()), 1)
+        self.assertEqual(json.loads(stdout), {
+            "salvaged_count": count, "previous_head_sha": previous or self.base,
+            "salvaged_head_sha": tip or previous or self.base, "rejected_reason": reason,
+        })
+
+    def test_salvage_reports_empty_busy_and_unsafe_step_repositories(self):
+        wt = self.create("salvage-lock")
+        dispatch, _, _ = self.landing_files("salvage-lock", [self.base], ["src/**"])
+        self.salvage(wt, dispatch)
+        step_git = wt / ".task-tmp" / "step-repo.git"
+        with (step_git / ".bbx-step.lock").open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.salvage(wt, dispatch, reason="step_repo_busy_or_missing")
+        moved = step_git.with_name("step-backup.git")
+        step_git.rename(moved)
+        self.salvage(wt, dispatch, reason="step_repo_busy_or_missing")
+        step_git.write_text("not a repository\n")
+        self.salvage(wt, dispatch, reason="step_repo_busy_or_missing")
+        step_git.unlink()
+        step_git.symlink_to(moved, target_is_directory=True)
+        self.salvage(wt, dispatch, reason="step_repo_busy_or_missing")
+        self.assertEqual(self.git("for-each-ref", "refs/bbx/"), "")
+
+    def test_salvage_audits_the_entire_chain_before_host_publication(self):
+        for mode, path, contents, scope, reason in (
+            ("outside", "src/blocked.py", "Blocked\n", ["src/allowed.py"], "SCOPE_AUDIT_REJECT"),
+            ("smell", "src/smell.py", "debug" "ger\n", ["src/**"], "SCOPE_AUDIT_REJECT"),
+            ("author", "src/author.py", "Author\n", ["src/**"], "PERSONAL_AUTHOR_FORBIDDEN"),
+        ):
+            with self.subTest(mode=mode):
+                wt = self.create(mode)
+                author = self.env["GIT_AUTHOR_EMAIL"]
+                if mode == "author":
+                    self.env["GIT_AUTHOR_EMAIL"] = "personal@example.com"
+                try:
+                    tip = self.commit_step(wt, mode, path, contents)
+                finally:
+                    self.env["GIT_AUTHOR_EMAIL"] = author
+                dispatch, _, _ = self.landing_files(mode, [tip], scope)
+                before = [p.read_bytes() for p in self.registrations(wt)]
+                self.salvage(wt, dispatch, reason=reason)
+                self.assertEqual([p.read_bytes() for p in self.registrations(wt)], before)
+                self.assertEqual(self.git("for-each-ref", "refs/bbx/"), "")
+                self.assertNotEqual(self.run_command("git", "-C", self.repo, "cat-file", "-e", tip).returncode, 0)
+
+    def test_salvage_advances_both_registrations_after_auditing_incremental_steps(self):
+        module = "salvaged"
+        wt = self.create(module)
+        first = self.commit_step(wt, module, "src/first.py", "First\n")
+        dispatch, _, _ = self.landing_files(module, [first], ["src/**"])
+        ref = f"refs/bbx/imported/parallel/{module}"
+        self.salvage(wt, dispatch, count=1, tip=first)
+        self.assertEqual(self.git("rev-parse", ref).strip(), first)
+        followup = json.loads(dispatch.read_text())
+        followup.update(kind="continuation", expected_head_sha=first, dispatch_id=str(uuid.uuid4()),
+                        codex_session_id=str(uuid.uuid4()))
+        second = self.commit_step(wt, module, "src/second.py", "Second\n")
+        self.salvage(wt, dispatch, reason="WT_VERIFY_REJECT")
+        self.salvage(wt, self.write_json(dispatch, followup), previous=first, tip=second, count=1)
+        self.assertEqual(self.git("rev-parse", ref).strip(), second)
+        for path in self.registrations(wt):
+            self.assertEqual(json.loads(path.read_text())["expected_head_sha"], second)
+
     def test_recast_keeps_notes_when_baseline_prevents_restoring_their_path(self):
         wt = self.create("notes-path")
         directory = wt / "baseline.txt"
