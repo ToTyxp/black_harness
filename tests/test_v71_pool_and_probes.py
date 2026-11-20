@@ -1173,6 +1173,12 @@ sys.exit(64)
                          ["import-steps", "import-steps"])
 
 
+class TestBridgeLineBudget(unittest.TestCase):
+    def test_pool_bridge_stays_within_300_lines(self):
+        bridge = (RUNTIME / "bbx_pool_bridge.py").read_text(encoding="utf-8")
+        self.assertLessEqual(len(bridge.splitlines()), 300)
+
+
 class TestSocketProbe(unittest.TestCase):
     def test_probe_uses_short_tmp_path_and_cleans_up_on_socket_errors(self):
         pool = TestPoolAndProbes()

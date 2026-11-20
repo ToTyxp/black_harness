@@ -5,10 +5,8 @@ import argparse
 import json
 import os
 from pathlib import Path
-import stat
 import subprocess
 import sys
-import tempfile
 import time
 
 from bbx_codex_pool import control
@@ -18,9 +16,7 @@ from bbx_pool_home import (
 )
 from bbx_pool_policy import SessionState
 from bbx_pool_turn import ACTIONS, instructions, role_settings, watchdog_limits
-from bbx_schema import (
-    HEX40_RE, UUID_RE, SchemaError, _atomic_write_json, validate_dispatch_envelope, validate_receipt_envelope,
-)
+from bbx_schema import HEX40_RE, SchemaError, validate_receipt_envelope
 from telemetry_store import append_event, compact_line, latest_probe_metrics, summarize_probe_stats
 
 RUNTIME = Path(__file__).resolve().parent
@@ -29,91 +25,6 @@ BOARD_PROBES = {
     "resolved_tier": "unknown", "spawn_ms": "-", "tok_per_sec": "-",
     "compaction_count": "-", "suppressed_output_bytes": "-",
 }
-
-
-def validate_worker_dispatch(argv):
-    raw_meta, mode, cli_sid, source, is_json, validated_path = argv
-    meta = json.loads(raw_meta)
-    bound_sid = meta.get("codex_session_id")
-    if mode == "resume-worker" and bound_sid and bound_sid.lower() != cli_sid.lower():
-        print(
-            f"SESSION_HIJACK_DENY: 传入 session_id ({cli_sid}) 与该工作树绑定的会话 ({bound_sid}) 不匹配！",
-            file=sys.stderr,
-        )
-        return 64
-    if is_json != "1":
-        return 0
-
-    raw_disp = json.loads(Path(source).read_text(encoding="utf-8"))
-    try:
-        disp = validate_dispatch_envelope(
-            raw_disp,
-            repo_dir=meta.get("repo_real") or "",
-            expected_session_id=(bound_sid or cli_sid or None) if mode == "resume-worker" else None,
-        )
-    except SchemaError as exc:
-        print(f"{exc.code}: {exc.message}", file=sys.stderr)
-        return exc.exit_code
-    if mode == "run-worker" and disp["kind"] != "initial":
-        print("DISPATCH_KIND_MISMATCH: run-worker requires dispatch kind='initial'", file=sys.stderr)
-        return 64
-    if mode == "resume-worker" and disp["kind"] not in ("review_delta", "continuation"):
-        print("DISPATCH_KIND_MISMATCH: resume-worker requires 'review_delta' or 'continuation'", file=sys.stderr)
-        return 64
-    if disp["module_id"] != meta.get("module_id") or disp["base_sha"] != meta.get("k_sha"):
-        print("DISPATCH_META_MISMATCH: dispatch module_id or base_sha does not match registered clone!", file=sys.stderr)
-        return 64
-    exp_head = meta.get("expected_head_sha") or meta.get("k_sha")
-    if disp["expected_head_sha"] != exp_head:
-        print(
-            f"DISPATCH_HEAD_MISMATCH: dispatch expected_head_sha ({disp['expected_head_sha']}) != registered ({exp_head})!",
-            file=sys.stderr,
-        )
-        return 64
-
-    # Freeze the original envelope and provide a normalized copy for this run.
-    disp_dir = Path(meta["common_git"]) / "gate-receipts" / "dispatches"
-    disp_dir.mkdir(parents=True, exist_ok=True)
-    _atomic_write_json(str(disp_dir / f"{disp['dispatch_id']}.json"), raw_disp)
-    _atomic_write_json(validated_path, disp)
-    return 0
-
-
-def prepare_worker_prompt(argv):
-    out_dir, source, is_json, task_tmp = argv
-    if is_json == "1":
-        disp = json.loads(Path(source).read_text(encoding="utf-8"))
-        _atomic_write_json(str(Path(task_tmp) / "scope.json"), disp["scope"])
-        header = (
-            "## BBX V7 Structured Task Envelope (bbx.dispatch.v1)\n"
-            "- Read referenced files directly from repository paths in `context_refs`.\n"
-            "- Record atomic progress commits in this single sprint via `./.task-tmp/bbx-step-git add ...` and `./.task-tmp/bbx-step-git commit ...`.\n"
-            "- Output ONLY a valid JSON object conforming strictly to `bbx.receipt.v1`.\n\n```json\n"
-        )
-        prompt = (header + json.dumps(disp, ensure_ascii=False, indent=2) + "\n```\n").encode("utf-8")
-    else:
-        prompt = Path(source).read_bytes()
-    fd, out_path = tempfile.mkstemp(prefix="eff_prompt_", suffix=".md", dir=out_dir)
-    with os.fdopen(fd, "wb") as output:
-        os.fchmod(output.fileno(), 0o600)
-        output.write(prompt)
-    print(out_path)
-    return 0
-
-
-def ensure_safe_task_tmp(workspace):
-    task_tmp = Path(os.path.realpath(workspace)) / ".task-tmp"
-    if task_tmp.is_symlink():
-        print(f"SECURITY_DENY: .task-tmp 严禁为符号链接 ({task_tmp})！", file=sys.stderr)
-        return 94
-    os.makedirs(task_tmp, mode=0o700, exist_ok=True)
-    st = task_tmp.lstat()
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-        print(f"SECURITY_DENY: .task-tmp 归属或文件类型异常 ({task_tmp})！", file=sys.stderr)
-        return 94
-    task_tmp.chmod(0o700)
-    print(task_tmp)
-    return 0
 
 
 def exec_arguments(codex, home, cwd, role, effort, session, output, schema):
@@ -176,72 +87,6 @@ def record(action, rc, elapsed, workspace="", rollout="", metrics=None, err_str=
 def write_run_anomaly(path, rc, reason):
     if path is not None:
         write_json(path, {"exit_code": rc, "anomaly_reason": reason})
-
-
-def write_worker_anomaly(argv):
-    task_tmp, raw_meta, dispatch_path, phase, exit_code, session, *turn = argv
-    meta = json.loads(raw_meta)
-    dispatch = read_json(Path(dispatch_path), {}) if dispatch_path else {}
-    expected = meta.get("expected_head_sha") or meta.get("k_sha", "")
-    anomaly = {
-        "dispatch_id": dispatch.get("dispatch_id", ""),
-        "phase": phase, "exit_code": int(exit_code),
-        "anomaly_reason": "gateway_preflight_failed" if phase == "preflight" else "turn_failed",
-        "codex_session_id": session if UUID_RE.fullmatch(session) else None,
-        "previous_head_sha": expected, "salvaged_head_sha": expected,
-        "salvaged_commit_count": 0, "salvage_rejected_reason": "",
-    }
-    if turn:
-        sid_path, reason_path, salvage_path, salvage_rc = turn
-        try:
-            captured = Path(sid_path).read_text(encoding="utf-8").strip()
-        except FileNotFoundError:
-            captured = ""
-        if UUID_RE.fullmatch(captured):
-            anomaly["codex_session_id"] = captured
-        reason = read_json(Path(reason_path), {}).get("anomaly_reason")
-        if isinstance(reason, str) and reason:
-            anomaly["anomaly_reason"] = reason
-        if salvage_path:
-            apply_salvage_result(anomaly, Path(salvage_path), int(salvage_rc))
-    _atomic_write_json(str(Path(task_tmp) / "worker-anomaly.json"), anomaly)
-    return 0
-
-
-def apply_salvage_result(anomaly, path, rc):
-    if rc == 64:
-        anomaly["salvage_rejected_reason"] = "salvage_not_available"
-        return
-    result = read_json(path, None)
-    if not isinstance(result, dict):
-        anomaly["salvage_rejected_reason"] = "salvage_failed"
-        return
-    for key in ("previous_head_sha", "salvaged_head_sha"):
-        sha = result.get(key)
-        if isinstance(sha, str) and HEX40_RE.fullmatch(sha):
-            anomaly[key] = sha
-    count = result.get("salvaged_commit_count", result.get("salvaged_count"))
-    if type(count) is int and count >= 0:
-        anomaly["salvaged_commit_count"] = count
-    rejected = result.get("salvage_rejected_reason", result.get("rejected_reason"))
-    anomaly["salvage_rejected_reason"] = rejected if isinstance(rejected, str) else ("salvage_failed" if rc else "")
-
-
-def is_salvaged_completion(argv):
-    task_tmp, dispatch_path, receipt_path, expected = argv
-    dispatch = read_json(Path(dispatch_path), {})
-    receipt = read_json(Path(receipt_path), {})
-    if (dispatch.get("kind") != "continuation" or expected == dispatch["base_sha"]
-            or receipt.get("commits") != [] or receipt.get("head_sha") != expected):
-        return 1
-    step_repo = Path(task_tmp) / "step-repo.git"
-    if step_repo.is_symlink() or not step_repo.is_dir():
-        return 1
-    ref = subprocess.run(
-        ["git", f"--git-dir={step_repo}", "show-ref", "--verify", "--hash", "refs/heads/step"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-    )
-    return 0 if ref.returncode == 0 and ref.stdout.strip() == expected else 1
 
 
 def run(args):
@@ -391,16 +236,6 @@ def render_receipt(argv):
 
 
 def main():
-    if sys.argv[1:2] == ["write-worker-anomaly"]:
-        return write_worker_anomaly(sys.argv[2:])
-    if sys.argv[1:2] == ["is-salvaged-completion"]:
-        return is_salvaged_completion(sys.argv[2:])
-    if sys.argv[1:2] == ["ensure-safe-task-tmp"]:
-        return ensure_safe_task_tmp(sys.argv[2])
-    if sys.argv[1:2] == ["validate-worker-dispatch"]:
-        return validate_worker_dispatch(sys.argv[2:])
-    if sys.argv[1:2] == ["prepare-worker-prompt"]:
-        return prepare_worker_prompt(sys.argv[2:])
     if sys.argv[1:2] == ["render-receipt"]:
         return render_receipt(sys.argv[2:])
     if sys.argv[1:2] == ["probe-event"]:
