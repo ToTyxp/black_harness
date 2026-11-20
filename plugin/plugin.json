@@ -1,11 +1,11 @@
 {
   "name": "codex-blackbox",
-  "displayName": "BBX · Gemini × Codex 双模编队总控",
-  "version": "1.3.0",
+  "displayName": "BBX · Gemini × Codex 编队总控",
+  "version": "8.0.0",
   "logo": "assets/logo.svg",
-  "description": "BBX V7.0：新项目默认敏捷 MVP 编队流（Carbon+Sol 自治编队、线性小步提交、按错留测）与严谨契约封板双模同构，内置常驻 BBX Control 开关面板与零外泄异常分诊。",
+  "description": "BBX V8.0 极简敏捷内核，采用主 → 子 → 孙三级分支隔离、自治编队与线性合流，内置二态 BBX Control 面板。",
   "suggestedPrompts": [
-    "/bbx-panel 打开当前项目总控台，切换敏捷 MVP 档 / 严谨契约档或启停门禁",
-    "/bbx-plan-max 唤醒只读 GPT-6.2 Astra Max 对当前实施计划做 P0/P1 终审"
+    "/bbx-panel 打开 BBX Control，在 active / paused 间启停或用 scan 刷新扫描",
+    "/bbx-plan-max 请 Astra 对当前实施计划做一次只读双栏核验"
   ]
 }

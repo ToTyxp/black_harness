@@ -402,7 +402,7 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
             "model_reasoning_effort": "medium", "project_doc_max_bytes": 0,
             "features": {"multi_agent": False},
         })
-        self.assertIn("BBX V7.2", sol["developerInstructions"])
+        self.assertIn("BBX V8.0", sol["developerInstructions"])
         self.assertIn("严格复用既有依赖，未获派工明示不新增外部包", sol["developerInstructions"])
         self.assertIn("只读", review["developerInstructions"])
         self.assertTrue(all(msg["params"]["input"][0]["type"] == "text" for msg in self.rpc("turn/start")))
@@ -700,8 +700,9 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         self.assertEqual(self.worker("hello").returncode, 0)
         checkout = self.root / "publisher"
         release = prepare_publisher_checkout(checkout, self.pool_script)
-        for name in ("GEMINI.md", "WORKFLOWS.md", "extra.md"):
-            (release / "rules" / name).touch()
+        rules = release / "rules"
+        for name in ("GEMINI.md", "WORKFLOWS.md"):
+            (rules / name).touch()
         ctl = self.root / "launchctl"
         ctl.write_text("#!/bin/sh\nexit 1\n")
         ctl.chmod(0o700)
@@ -720,17 +721,28 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         publish = ["sh", str(checkout / "scripts" / "publish-plugin-release.sh"),
                    "--plugin-link", str(link), "--releases-root", str(self.root / "releases"),
                    "--plist-dir", str(self.root / "plists")]
-        rejected = subprocess.run(publish, env=env, text=True, capture_output=True)
-        self.assertEqual(rejected.returncode, 72, rejected.stderr)
-        self.assertFalse(link.exists())
-        (release / "rules" / "extra.md").unlink()
+
+        def assert_rejected():
+            rejected = subprocess.run(publish, env=env, text=True, capture_output=True)
+            self.assertEqual(rejected.returncode, 72, rejected.stderr)
+            self.assertIn("PUBLISH_REJECT: plugin/rules", rejected.stderr)
+            self.assertFalse(link.exists())
+
+        assert_rejected()
+        (rules / "REPO_HYGIENE.md").touch()
+        (rules / "extra.md").touch()
+        commit()
+        assert_rejected()
+        (rules / "extra.md").unlink()
         commit()
         success = subprocess.run(publish, env=env, text=True, capture_output=True)
         self.assertEqual(success.returncode, 0, success.stderr)
+        self.addCleanup(self.writable_release, link.resolve())
+        self.assertEqual(
+            {path.name for path in (link / "rules").iterdir()}, {"GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md"},
+        )
         installed = link / "runtime" / "bbx_codex_pool.py"
         self.assertTrue(os.access(installed, os.X_OK))
-        # The snapshot is intentionally read-only. Restore fixture permissions for cleanup.
-        self.addCleanup(self.writable_release, link.resolve())
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline and (self.config / "pool_state.json").exists():
             time.sleep(.02)

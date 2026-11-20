@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# 母仓只读插件快照发布器 (V6.9):
+# 母仓只读插件快照发布器 (V8.0):
 # 1. 仅允许从母仓已提交的绿色主线基线 B0 (refs/heads/main) 导出 plugin/ 快照；
 # 2. 快照落盘于 ~/.gemini-codex-runs/releases/<B0_sha>/ 并执行 chmod -R a-w 锁死只读；
 # 3. 原子替换全局插件软链 ~/.gemini/config/plugins/codex-blackbox，并校验软链实指；
@@ -89,10 +89,10 @@ from pathlib import Path
 import sys
 
 rules = Path(sys.argv[1])
-expected = {"GEMINI.md", "WORKFLOWS.md"}
+expected = {"GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md"}
 if (rules.is_symlink() or not rules.is_dir() or {entry.name for entry in rules.iterdir()} != expected
         or any((rules / name).is_symlink() or not (rules / name).is_file() for name in expected)):
-    sys.exit("PUBLISH_REJECT: plugin/rules must contain only GEMINI.md and WORKFLOWS.md")
+    sys.exit(f"PUBLISH_REJECT: plugin/rules must contain only {', '.join(sorted(expected))}")
 PY_RULES
 }
 
@@ -108,9 +108,7 @@ if [ ! -d "$SNAP_DIR" ]; then
   chmod +x "$STAGE_DIR"/runtime/*.py
   chmod +x "$STAGE_DIR"/scripts/*.py \
     "$STAGE_DIR"/switcher/*.py \
-    "$STAGE_DIR"/runtime/*.sh \
-    "$STAGE_DIR"/runtime/gate/*.sh \
-    "$STAGE_DIR"/runtime/gate/*.py 2>/dev/null || true
+    "$STAGE_DIR"/runtime/*.sh 2>/dev/null || true
   mv "$STAGE_DIR" "$SNAP_DIR"
 fi
 

@@ -1,4 +1,4 @@
-"""Contract checks for BBX V7.1 prompts and worker envelopes."""
+"""Contract checks for BBX governance, prompt zones, and worker envelopes."""
 
 import json
 import re
@@ -87,10 +87,11 @@ class TestV71PromptZones(unittest.TestCase):
 
     def test_main_rules_worker_and_reviewer_use_separate_paths(self):
         rules = PLUGIN_ROOT / "rules"
-        self.assertEqual({path.name for path in rules.iterdir()}, {"GEMINI.md", "WORKFLOWS.md"})
-        for rule in sorted(rules.iterdir()):
-            with self.subTest(rule=rule.name):
-                text = rule.read_text(encoding="utf-8")
+        main_rules = {"GEMINI.md", "WORKFLOWS.md"}
+        self.assertEqual({path.name for path in rules.iterdir()}, main_rules | {"REPO_HYGIENE.md"})
+        for rule in sorted(main_rules):
+            with self.subTest(rule=rule):
+                text = (rules / rule).read_text(encoding="utf-8")
                 for term in ("Chief Architect", "`invoke_subagent`", "`self`", "`bbx-squad-lead`"):
                     self.assertIn(term, text)
                 self.assertNotIn("resume-worker", text)
@@ -106,6 +107,55 @@ class TestV71PromptZones(unittest.TestCase):
         self.assertIn("bbx-step-git", worker)
         self.assertIn("只读", reviewer)
         self.assertNotIn("bbx-step-git", reviewer)
+
+
+class TestV8Rules(unittest.TestCase):
+    def test_main_rules_define_the_child_branch_workflow_and_panel_states(self):
+        for rule in ("GEMINI.md", "WORKFLOWS.md"):
+            with self.subTest(rule=rule):
+                text = (PLUGIN_ROOT / "rules" / rule).read_text(encoding="utf-8")
+                for term in (
+                    "V8.0", "`active`", "`paused`", "`scan`",
+                    "worktree.sh child-create <repo> feat/<slug>", "--target-branch", "`land-agile`",
+                    "worktree.sh child-merge <repo> feat/<slug> <verified_sha> --cleanup", "git rebase main",
+                    "≤ 2 个文件", "`context_refs`", "全仓单测/E2E",
+                    "git diff --name-status <base>..HEAD", "公开入口",
+                ):
+                    self.assertIn(term, text)
+                self.assertNotRegex(text, r"strict|K_SHA|tasks\.md|C_SHA|runtime/gate|CAS")
+
+    def test_workflow_requires_confirmation_for_both_review_seats(self):
+        text = (PLUGIN_ROOT / "rules" / "WORKFLOWS.md").read_text(encoding="utf-8")
+        self.assertRegex(text, r"Astra × Carbon[^\n]*显式手工触发[^\n]*待审范围与两席思考档位[^\n]*二次确认")
+        self.assertIn("`scratch/` 并发启动两席", text)
+        self.assertIn("共同硬伤（🔴）+ 独立演进期权（🔵）", text)
+
+    def test_repo_hygiene_is_on_demand_and_defines_the_root_schema(self):
+        text = (PLUGIN_ROOT / "rules" / "REPO_HYGIENE.md").read_text(encoding="utf-8")
+        _, frontmatter, body = text.split("---\n", 2)
+        self.assertRegex(frontmatter, r"(?m)^trigger: model_decision$")
+        self.assertRegex(frontmatter, r"(?m)^description: .*明确口头要求整理仓库.*禁止自动打扰、派子编队或深读")
+        for row in (
+            r"`README\.md` \| Git \| ≤\s*100 行", r"`ARCHITECTURE\.md` \| Git \| ≤\s*120 行",
+            r"`TODO\.md` \| 本地", r"`IDEAS\.md` \| 本地",
+        ):
+            self.assertRegex(body, row)
+        for term in (
+            "四列黑盒职责表", "3~5 条全局红线", ".git/info/exclude", "core.excludesFile", ".gitignore",
+            "O(1)", "git status -s", "git ls-tree --name-only HEAD", "git check-ignore -v TODO.md IDEAS.md",
+        ):
+            self.assertIn(term, body)
+
+    def test_captain_and_worker_use_the_v8_scope_and_recast_contract(self):
+        for path in ("agents/bbx-squad-lead.md", "runtime/prompts/WORKER_AGENTS.md"):
+            with self.subTest(path=path):
+                text = (PLUGIN_ROOT / path).read_text(encoding="utf-8")
+                for term in (
+                    "BBX V8.0", "`scope.allowed` 中逐个显式点名", "`.task-tmp/`", "回执说明",
+                    "worktree.sh recast <repo> <wt> <base_sha>", ".task-tmp/scope.json",
+                ):
+                    self.assertIn(term, text)
+                self.assertNotRegex(text, r"strict|tasks\.md|shared-prelude\.md")
 
 
 class TestV71Envelopes(unittest.TestCase):
@@ -272,8 +322,7 @@ class TestV71Envelopes(unittest.TestCase):
 class TestV71Audit(unittest.TestCase):
     def test_auditor_can_scan_its_source_and_still_reports_residual_markers(self):
         schema_path = "plugin/scripts/bbx_schema.py"
-        gate_paths = [f"plugin/runtime/gate/{script}" for script in ("assemble-candidate.sh", "audit-diff.sh")]
-        scope = [schema_path, *gate_paths]
+        scope = [schema_path]
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             target = repo / schema_path
@@ -293,10 +342,6 @@ class TestV71Audit(unittest.TestCase):
             git("init", "--quiet")
             source = (PLUGIN_ROOT.parent / schema_path).read_text(encoding="utf-8")
             target.write_text(source, encoding="utf-8")
-            for path in gate_paths:
-                gate = repo / path
-                gate.parent.mkdir(parents=True, exist_ok=True)
-                gate.write_text((PLUGIN_ROOT.parent / path).read_text(encoding="utf-8"), encoding="utf-8")
             base = commit()
             target.write_text(f"{source}\n# Candidate change\n", encoding="utf-8")
             tip = commit()
