@@ -1,4 +1,5 @@
 echo "=== [Cluster 3/6] 启动本地 Mock API + Mock SMTP：验证零敏感原文外发 & 未知/漏报 event_id 兜底 (P0-3, P0-4, P1-3) ==="
+rm -rf "$CODEX_BLACKBOX_LOG_DIR/events"
 MOCK_STATE_DIR="$SANDBOX_BASE/mock_state"
 mkdir -p "$MOCK_STATE_DIR"
 
