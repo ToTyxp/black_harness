@@ -40,7 +40,7 @@ def exec_arguments(codex, home, cwd, role, effort, session, output, schema):
         *codex_flags(home), "-o", str(output),
     ]
     if readonly:
-        command += ["-c", "project_doc_max_bytes=0"]
+        command += ["-c", "project_doc_max_bytes=0", "--disable", "multi_agent"]
     else:
         command += ["-c", "shell_environment_policy.set.TMPDIR=" + json.dumps(str(worker_tmpdir(cwd)), ensure_ascii=False)]
     if schema:

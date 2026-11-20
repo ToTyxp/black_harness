@@ -110,9 +110,11 @@ class Turn:
                 "approvalPolicy": "never" if self.readonly else "on-request",
                 # Codex 0.170.0 accepts one selector. Named profiles retain filesystem deny rules.
                 "permissions": self.profile, "developerInstructions": instructions(self.readonly),
-                "config": {"model_reasoning_effort": self.effort, **({"project_doc_max_bytes": 0} if self.readonly else {})},
+                "config": {"model_reasoning_effort": self.effort},
             }
-            if not self.readonly:
+            if self.readonly:
+                params["config"].update(project_doc_max_bytes=0, features={"multi_agent": False})
+            else:
                 params["config"]["shell_environment_policy"] = {"set": {"TMPDIR": str(worker_tmpdir(self.cwd))}}
             if resume:
                 params.update(threadId=self.sid, excludeTurns=True)

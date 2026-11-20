@@ -395,9 +395,13 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         for worker in (sol, astra):
             self.assertEqual(worker["approvalPolicy"], "on-request")
             self.assertEqual(worker["config"]["shell_environment_policy"], {"set": {"TMPDIR": str(tmp)}})
+            self.assertIsNot(worker["config"].get("features", {}).get("multi_agent"), False)
         self.assertEqual(stat.S_IMODE(tmp.stat().st_mode), 0o700)
         self.assertEqual(review["permissions"], "bbx_readonly")
-        self.assertEqual(review["config"], {"model_reasoning_effort": "medium", "project_doc_max_bytes": 0})
+        self.assertEqual(review["config"], {
+            "model_reasoning_effort": "medium", "project_doc_max_bytes": 0,
+            "features": {"multi_agent": False},
+        })
         self.assertIn("BBX V7.2", sol["developerInstructions"])
         self.assertIn("严格复用既有依赖，未获派工明示不新增外部包", sol["developerInstructions"])
         self.assertIn("只读", review["developerInstructions"])
@@ -425,6 +429,11 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         resume = self.rpc("thread/resume")[-1]["params"]
         self.assertEqual((resume["permissions"], resume["approvalPolicy"]), ("bbx_readonly", "never"))
         self.assertEqual(resume["config"], review["config"])
+        audit = self.bridge_command("run-plan-audit", self.reader_target, self.task("plan audit"))
+        self.assertEqual(audit.returncode, 0, audit.stderr)
+        starts_after_audit = self.rpc("thread/start")
+        self.assertEqual(len(starts_after_audit), len(starts) + 1)
+        self.assertEqual(starts_after_audit[-1]["params"]["config"], review["config"])
         self.assertFalse((self.reader_target / ".task-tmp").exists())
 
     def test_approval_allows_non_red_workers_and_denies_red_or_reader(self):

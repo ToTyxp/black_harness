@@ -96,6 +96,7 @@ class PoolPromptTests(PoolFixture, unittest.TestCase):
         self.assertEqual(config["default_permissions"], "bbx_isolated")
         self.assertEqual(config["shell_environment_policy"], {"inherit": "core"})
         self.assertEqual(config["agents"], {"max_depth": 1, "max_threads": 3})
+        self.assertIs(config["skills"]["bundled"]["enabled"], False)
         filesystem = config["permissions"]["bbx_isolated"]["filesystem"]
         self.assertEqual(filesystem["~/.codex"], "none")
         self.assertEqual(filesystem["~/.gemini/antigravity"], "none")
@@ -115,8 +116,20 @@ class PoolPromptTests(PoolFixture, unittest.TestCase):
         self.assertFalse((self.reader_target / ".task-tmp").exists())
         self.assertIn("view_image", argv)
         self.assertIn("image_generation", argv)
+        self.assertIn("omit_skill_descriptions", [name for flag, name in zip(argv, argv[1:]) if flag == "--enable"])
+        self.assertIn("multi_agent", [name for flag, name in zip(argv, argv[1:]) if flag == "--disable"])
         self.assertTrue(any(arg.startswith("model_catalog_json=") for arg in argv))
         self.assertGreater(self.stats()["suppressed_output_bytes"], 500)
+
+    def test_exec_only_disables_multi_agent_for_readonly_roles(self):
+        from bbx_pool_bridge import exec_arguments
+
+        for role, readonly in (("sol", False), ("astra", False), ("reviewer", True), ("plan-audit", True)):
+            with self.subTest(role=role):
+                target = self.reader_target if readonly else self.target
+                argv = exec_arguments(str(self.fake), self.source, str(target), role, None, "", self.root / "final", None)
+                disabled = [name for flag, name in zip(argv, argv[1:]) if flag == "--disable"]
+                self.assertEqual("multi_agent" in disabled, readonly)
 
 
 class GovernanceTests(unittest.TestCase):

@@ -18,7 +18,7 @@ from codex_net_gateway import clean_gateway_proxy_env
 
 CACHE_MAX_AGE = 6 * 60 * 60
 REFRESH_RETRY_SEC = 15 * 60
-ENABLED = ("fast_mode", "ultrafast_mode", "skip_host_skill_discovery")
+ENABLED = ("fast_mode", "ultrafast_mode", "skip_host_skill_discovery", "omit_skill_descriptions")
 DISABLED = (
     "view_image", "image_generation", "unified_image_budget", "plugins", "remote_plugin",
     "apps", "browser_use", "computer_use", "in_app_browser", "in_app_voice", "code_mode",
@@ -125,6 +125,7 @@ def config_text(config_dir):
         f'default_permissions = "{PROFILE_WORKER}"\n'
         'cli_auth_credentials_store = "file"\n'
         '[agents]\nmax_depth = 1\nmax_threads = 3\n'
+        '[skills.bundled]\nenabled = false\n'
         '[shell_environment_policy]\ninherit = "core"\n'
         + "".join(
             f'[permissions.{profile}.filesystem]\n'
