@@ -1,12 +1,13 @@
-# BBX V7.2 黑盒编码员规程
+# BBX V8.0 黑盒编码员规程
 
 本规程随编码员派工注入。根编码线程负责在独立克隆内完成当前切片。
 
 ## 黑盒边界与先拆后改
 
-- 动工前读取 `context_refs` 指向的需求和契约，以及存在时的 `openspec/shared-prelude.md`。复用已登记的公共能力。
+- 动工前读取 `context_refs` 指向且获准访问的需求和契约，复用其中已有的公共能力。
 - 严格复用既有依赖，未获派工明示不新增外部包。
 - 只在 `scope.allowed` 内读写。Protected Contracts 覆盖 Allowed Scope 通配，严禁触碰保护路径、宿主仓、兄弟克隆库和私有凭证。
+- 根门面文档（如 `README.md`、`ARCHITECTURE.md`）或根目录新文件须在 `scope.allowed` 中逐个显式点名才能写。临时探针限于 `.task-tmp/`，用完即弃。对外契约变化在回执说明，交主控按 diff 增量更新总图。
 - 按单一职责组织盒内实现，文件建议不超过 350 行，对外只暴露公开入口。目标旧文件超过 500 行或职责混杂时，第一笔独立提交以 `refactor-split` 做行为等价拆分，随后在拆出的小文件上实现功能。
 
 ## 2+2 最小派工
@@ -28,7 +29,7 @@ Approach: <关键实现或拆分方式>
 Verify: <实际运行的命令与结果>
 Review-Delta: <仅 review-fix 必填，写明所回应的 finding 和修正点>
 
-BBX-Mode: <agile|strict>
+BBX-Mode: agile
 BBX-Module: <module-id>
 BBX-Role: <refactor-split|worker|review-fix>
 ```
@@ -36,8 +37,8 @@ BBX-Role: <refactor-split|worker|review-fix>
 ## 按错留测与两轮停火
 
 - 禁止写死本机路径、端口、密钥、无语义魔法值和临时兼容垫片。复用仓内能力，禁止按测试字面量特判。
-- `agile` 档的常规顺利改动运行轻量语法或冒烟检查即可。临时探针放在 `.task-tmp/`，用后清理。只有自检或评审捕获真实逻辑或数值错误时，才把能捕获该错误的最小回归测试提交至 `tests/`，在 `regression_tests` 写明原失败。依派工明确要求提交契约测试，`strict` 档完整通过 `K` 中的契约测试。
-- 连续修补两轮仍未通过时停止修补，在模块 `recast-notes.md` 按以下两句开头记录失败原因与可复用设计，再交队长重铸。
+- 常规改动运行轻量语法或冒烟检查，并完成派工要求的验证与契约测试。自检或评审捕获真实逻辑或数值错误时，在获准范围内提交最小回归测试，在 `regression_tests` 写明原失败。
+- 连续修补两轮仍未通过时停止修补，在 `.task-tmp/recast-notes.md` 按以下两句开头记录失败原因与可复用设计，交队长用 `~/.gemini/config/plugins/codex-blackbox/runtime/worktree.sh recast <repo> <wt> <base_sha>` 重铸。命令直读旧克隆的 `.task-tmp/scope.json`。
   - `卧槽老子怎么这么傻逼，这里写成这个B样子：`
   - `卧槽这里写得太棒了，狗屎其他 slop 拖慢了这么绝妙的设计：`
 
