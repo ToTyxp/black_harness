@@ -454,6 +454,113 @@ class SchemaHookTests(unittest.TestCase):
                     self.assertEqual(stderr.getvalue(), "")
 
 
+class CommitRangeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name)
+        self.git("init", "--quiet")
+        self.git("config", "user.name", "BBX Fixture")
+        self.git("config", "user.email", "fixture@bbx.local")
+        self.git("config", "commit.gpgsign", "false")
+        self.base = self.commit("base")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.repo), *args], text=True).strip()
+
+    def commit(self, summary, *options):
+        self.git("add", "--all")
+        self.git("commit", "--quiet", "--allow-empty", "-m", commit_card(summary), *options)
+        return self.git("rev-parse", "HEAD")
+
+    def test_chain_walks_once_and_rejects_a_base_reached_through_a_merge(self):
+        first = self.commit("first")
+        tip = self.commit("second")
+        with patch.object(subprocess, "run", wraps=subprocess.run) as run:
+            chain = bbx_schema.verify_single_parent_chain(str(self.repo), self.base, tip)
+        self.assertEqual(chain, [first, tip])
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0][3:], [
+            "rev-list", "--first-parent", "--parents", "--max-count=5002", f"{self.base}..{tip}",
+        ])
+        tree = self.git("rev-parse", "HEAD^{tree}")
+        branch = self.git("commit-tree", tree, "-p", self.base, "-m", "side branch")
+        merge = self.git("commit-tree", tree, "-p", tip, "-p", branch, "-m", "merge")
+        with self.assertRaises(bbx_schema.SchemaError) as error:
+            bbx_schema.verify_single_parent_chain(str(self.repo), branch, merge)
+        self.assertEqual((error.exception.code, error.exception.exit_code), ("NON_LINEAR_COMMIT", 67))
+        self.assertIn(f"Commit {merge} has 2 parents", str(error.exception))
+
+    def test_chain_preflight_uses_no_git(self):
+        with patch.object(subprocess, "run") as run:
+            self.assertEqual(bbx_schema.verify_single_parent_chain(str(self.repo), self.base, self.base, True), [])
+            for base, code, exit_code in (("bad", "BAD_SHA", 64), (self.base, "EMPTY_CHAIN", 66)):
+                with self.subTest(base=base), self.assertRaises(bbx_schema.SchemaError) as error:
+                    bbx_schema.verify_single_parent_chain(str(self.repo), base, self.base)
+                self.assertEqual((error.exception.code, error.exception.exit_code), (code, exit_code))
+            run.assert_not_called()
+
+    def test_chain_failure_checks_ancestry_before_shape_and_depth(self):
+        base, tip, parent, extra = (f"{idx:040x}" for idx in (0, 5001, 5000, 5002))
+        long_chain = "\n".join(f"{idx:040x} {idx - 1:040x}" for idx in range(5001, 0, -1))
+        cases = (
+            (128, "", "NON_LINEAR_COMMIT"),
+            (0, "", "NON_LINEAR_COMMIT"),
+            (0, f"{parent} {base}", "NON_LINEAR_COMMIT"),
+            (0, f"{tip} {parent} {extra}", "NON_LINEAR_COMMIT"),
+            (0, f"{tip} {parent}\n{extra} {base}", "NON_LINEAR_COMMIT"),
+            (0, f"{tip} {parent}", "NON_LINEAR_COMMIT"),
+            (0, long_chain, "CHAIN_TOO_DEEP"),
+            (0, f"{tip} {parent} {extra}\n" + long_chain.partition("\n")[2], "NON_LINEAR_COMMIT"),
+        )
+        for status, rows, failure in cases:
+            for ancestor in (False, True):
+                with self.subTest(ancestor=ancestor, failure=failure, status=status), \
+                        patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], status, rows)), \
+                        patch.object(bbx_schema, "_is_ancestor", return_value=ancestor) as ancestry:
+                    with self.assertRaises(bbx_schema.SchemaError) as error:
+                        bbx_schema.verify_single_parent_chain(str(self.repo), base, tip)
+                    ancestry.assert_called_once_with(str(self.repo), base, tip)
+                    self.assertEqual(error.exception.code, failure if ancestor else "NOT_ANCESTOR")
+                    self.assertEqual(error.exception.exit_code, 67)
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+            [], 0, long_chain.partition("\n")[2],
+        )), patch.object(bbx_schema, "_is_ancestor") as ancestry:
+            accepted = bbx_schema.verify_single_parent_chain(str(self.repo), base, parent)
+            self.assertEqual((len(accepted), accepted[-1]), (5000, parent))
+            ancestry.assert_not_called()
+
+    def test_range_batches_metadata_and_preserves_input_order_and_duplicates(self):
+        first = self.commit("first")
+        tip = self.commit("second", "--author=Other Agent <other@bbx.local>")
+        requested = [tip, first, tip, first[:12]]
+        with patch.object(subprocess, "check_output", wraps=subprocess.check_output) as output, \
+                patch.object(bbx_schema, "validate_commit_message", wraps=bbx_schema.validate_commit_message) as validate:
+            self.assertEqual(bbx_schema.validate_commit_range_schema(str(self.repo), []), [])
+            output.assert_not_called()
+            parsed = bbx_schema.validate_commit_range_schema(str(self.repo), requested, expected_module="core")
+        output.assert_called_once_with(
+            ["git", "-C", str(self.repo), "log", "--no-walk=unsorted", "--stdin", "-z", "--format=%H%x00%an%x00%ae%x00%B"],
+            input="".join(csha + "\n" for csha in requested), text=True,
+        )
+        self.assertEqual([entry["sha"] for entry in parsed], requested)
+        self.assertEqual([entry["author_email"] for entry in parsed], ["other@bbx.local", "fixture@bbx.local"] * 2)
+        self.assertEqual([call.args[0] for call in validate.call_args_list], [commit_card("second"), commit_card("first")] * 2)
+
+    def test_range_reports_the_first_invalid_commit_and_checks_author_before_body(self):
+        self.git("commit", "--quiet", "--allow-empty", "-m", "invalid header")
+        invalid_message = self.git("rev-parse", "HEAD")
+        self.git("commit", "--quiet", "--allow-empty", "--author=Personal <personal@example.invalid>", "-m", "invalid header")
+        invalid_author = self.git("rev-parse", "HEAD")
+        for sequence, code in (
+            ([invalid_message, invalid_author], "BAD_COMMIT_HEADER"),
+            ([invalid_author, invalid_message], "PERSONAL_AUTHOR_FORBIDDEN"),
+        ):
+            with self.subTest(code=code), self.assertRaises(bbx_schema.SchemaError) as error:
+                bbx_schema.validate_commit_range_schema(str(self.repo), sequence)
+            self.assertEqual((error.exception.code, error.exception.exit_code), (code, 69))
+
+
 class ScopeTests(unittest.TestCase):
     def test_sidecar_contains_no_python_modules(self):
         self.assertEqual(list(PANEL.rglob("*.py")), [])

@@ -602,30 +602,41 @@ def verify_single_parent_chain(repo_dir: str, base_sha: str, tip_sha: str, allow
             return []
         raise SchemaError("EMPTY_CHAIN", f"Target tip ({tip_sha}) equals base ({base_sha}); zero commits produced", 66)
 
-    if subprocess.call(["git", "-C", repo_dir, "merge-base", "--is-ancestor", base_sha, tip_sha]) != 0:
-        raise SchemaError("NOT_ANCESTOR", f"Base ({base_sha}) is not an ancestor of target ({tip_sha})", 67)
+    limit = 5000
+    result = subprocess.run(
+        ["git", "-C", repo_dir, "rev-list", "--first-parent", "--parents",
+         f"--max-count={limit + 2}", f"{base_sha}..{tip_sha}"],
+        capture_output=True, text=True,
+    )
+    rows = result.stdout.splitlines() if result.returncode == 0 else []
+    try:
+        return _parse_first_parent_chain(rows, base_sha, tip_sha, limit)
+    except SchemaError:
+        if not _is_ancestor(repo_dir, base_sha, tip_sha):
+            raise SchemaError("NOT_ANCESTOR", f"Base ({base_sha}) is not an ancestor of target ({tip_sha})", 67) from None
+        raise
 
-    # Walk backwards strictly along first-parent AND assert len(parents) == 1 at every hop until base_sha
-    chain_rev: List[str] = []
-    cur = tip_sha
-    visited = 0
-    while cur != base_sha:
-        visited += 1
-        if visited > 5000:
-            raise SchemaError("CHAIN_TOO_DEEP", "Commit chain exceeded safety bound of 5000 commits", 67)
-        raw_line = subprocess.check_output(
-            ["git", "-C", repo_dir, "rev-list", "--parents", "-n", "1", cur], text=True
-        ).strip()
-        parts = raw_line.split()
+
+def _parse_first_parent_chain(rows: Sequence[str], base_sha: str, tip_sha: str, limit: int) -> List[str]:
+    chain_rev = []
+    expected = tip_sha
+    for row in rows:
+        if len(chain_rev) == limit:
+            raise SchemaError("CHAIN_TOO_DEEP", f"Commit chain exceeded safety bound of {limit} commits", 67)
+        parts = row.split()
+        if not parts or parts[0] != expected or expected == base_sha:
+            raise SchemaError("NON_LINEAR_COMMIT", f"Expected commit {expected} in first-parent chain", 67)
         if len(parts) != 2:
             raise SchemaError(
                 "NON_LINEAR_COMMIT",
-                f"Commit {cur} has {len(parts) - 1} parents (strictly single-parent linear commits required!)",
+                f"Commit {expected} has {len(parts) - 1} parents (strictly single-parent linear commits required!)",
                 67,
             )
-        chain_rev.append(cur)
-        cur = parts[1]
+        chain_rev.append(expected)
+        expected = parts[1]
 
+    if not chain_rev or expected != base_sha:
+        raise SchemaError("NON_LINEAR_COMMIT", f"First-parent chain from {tip_sha} did not reach base {base_sha}", 67)
     chain_rev.reverse()
     return chain_rev
 
@@ -873,14 +884,22 @@ def validate_commit_range_schema(
     expected_mode: str = "agile",
     require_agent_author: bool = True,
 ) -> List[Dict[str, str]]:
+    if not commits:
+        return []
+    raw_meta = subprocess.check_output(
+        ["git", "-C", repo_dir, "log", "--no-walk=unsorted", "--stdin", "-z", "--format=%H%x00%an%x00%ae%x00%B"],
+        input="".join(csha + "\n" for csha in commits), text=True,
+    )
+    fields = iter(raw_meta.removesuffix("\x00").split("\x00"))
+    records = {sha: (name, email, body) for sha, name, email, body in zip(fields, fields, fields, fields, strict=True)}
     valid_emails = allowed_agent_emails()
     parsed_list: List[Dict[str, str]] = []
     for csha in commits:
-        raw_meta = subprocess.check_output(
-            ["git", "-C", repo_dir, "log", "-n", "1", "--format=%an%x00%ae%x00%B", csha],
-            text=True,
-        )
-        aname, aemail, body = raw_meta.split("\x00", 2)
+        key = csha.lower()
+        if len(key) < 40 and re.fullmatch(r"[0-9a-f]{4,39}", key):
+            # Git accepts unambiguous abbreviated object IDs and emits their full IDs.
+            key = next((sha for sha in records if sha.startswith(key)), key)
+        aname, aemail, body = records[key]
         if require_agent_author:
             em_low = aemail.strip().lower()
             if not (em_low in valid_emails or em_low.endswith("@bbx.local")):
