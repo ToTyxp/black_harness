@@ -1,0 +1,2 @@
+{"event":"main_checkout_check","event_id":"evt_20260112_000000000001","ts":"2026-01-12T01:00:00Z","branch":"main","clean":true}
+{"event_id":"evt_20260112_000000000002","ts":"2026-01-12T01:00:06Z","component":"codex_bridge","action":"sol_worker_run","duration_ms":1800,"exit_code":0,"is_anomaly":false,"anomaly_type":"NONE","metrics":{"spawn_ms":120,"tok_per_sec":34.2,"output_tokens":510,"compaction_count":0}}

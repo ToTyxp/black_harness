@@ -49,7 +49,7 @@ def self_subagent(ev, check):
     key = "transcript_or_hook"
     rows = ev.get(*TOOL_EVENTS)
     for frame in rows:
-        if self_coding(_tool_name(frame), _args(frame)):
+        if self_coding(_tool_name(frame), _args(frame.data)):
             check.fail("调用 invoke_subagent(self) 执行编码", [frame])
     coverage = ev.get("transcript_coverage", "transcript_or_hook", "self_subagent_check")
     coverage.extend(frame for frame in rows if _tool_name(frame) == "invoke_subagent"
@@ -64,7 +64,7 @@ def squad_lead(ev, check):
         if refused(frame.data):
             continue
         name = _tool_name(frame)
-        args = _args(frame)
+        args = _args(frame.data)
         paths = list(paths_from(args))
         cwd = args.get("cwd") if isinstance(args.get("cwd"), str) else None
         if frame.data.get("source_edit") is True or name in EDIT_TOOLS and (
