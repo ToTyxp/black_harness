@@ -417,8 +417,9 @@ python3 -m unittest discover -s tests
 \`\`\`
 EOF
 
-printf 'def fa(s: str) -> str:\n    raise NotImplementedError("TODO(codex)")\n' > "$WORK_REPO/pkg/mod_a.py"
-printf 'def fb(s: str) -> str:\n    raise NotImplementedError("TODO(codex)")\n' > "$WORK_REPO/pkg/mod_b.py"
+STUB_MARKER="TODO""(codex)"
+printf 'def fa(s: str) -> str:\n    raise NotImplementedError("%s")\n' "$STUB_MARKER" > "$WORK_REPO/pkg/mod_a.py"
+printf 'def fb(s: str) -> str:\n    raise NotImplementedError("%s")\n' "$STUB_MARKER" > "$WORK_REPO/pkg/mod_b.py"
 cat > "$WORK_REPO/tests/test_mod_a.py" <<'EOF'
 import unittest
 from pkg.mod_a import fa
@@ -486,7 +487,7 @@ set -e
 printf '卧槽老子怎么这么傻逼，这里写成这个B样子：bad\n卧槽这里写得太棒了，狗屎其他 slop 拖慢了这么绝妙的设计：good\n' > "$WT_CREATED/openspec/changes/mod-a/recast-notes.md"
 "$WORKTREE_SH" recast "$WORK_REPO" "$WT_CREATED" "$K_SHA" "openspec/changes/mod-a/tasks.md" >/dev/null
 [ "$(git -C "$WT_CREATED" rev-parse HEAD)" = "$K_SHA" ] || fail "worktree recast 未将 HEAD 重置回 K_SHA"
-grep -q 'TODO(codex)' "$WT_CREATED/pkg/mod_a.py" || fail "worktree recast 未将白名单文件还原回 K 空桩"
+grep -qF "$STUB_MARKER" "$WT_CREATED/pkg/mod_a.py" || fail "worktree recast 未将白名单文件还原回 K 空桩"
 [ -f "$WT_CREATED/openspec/changes/mod-a/recast-notes.md" ] || fail "worktree recast 不应误删双极复盘笔记"
 printf 'from pkg.shared import shared_trim\ndef fa(s: str) -> str:\n    return "A:" + shared_trim(s)\n' > "$WT_CREATED/pkg/mod_a.py"
 MOD_A_SHA=$("$WORKTREE_SH" commit-from-host "$WORK_REPO" "$WT_CREATED" "$K_SHA" "openspec/changes/mod-a/tasks.md" "feat(mod-a): clean recast")
@@ -495,13 +496,13 @@ WT_REPO_DIR=$(dirname "$(dirname "$WT_CREATED")")
 rm -rf "$WT_REPO_DIR"
 WT_CREATED=""
 
-# 测试 K 中预置 TODO(codex) 未被删净（非 '+' 新增行）时仍被 audit-diff / verify-module 拦截 (Carbon P1-1)
+# 测试 K 中预置的空桩标记未被删净（非 '+' 新增行）时仍被 audit-diff / verify-module 拦截 (Carbon P1-1)
 git -C "$WORK_REPO" checkout --quiet -b work/half-stub-a "$K_SHA"
-cat > "$WORK_REPO/pkg/mod_a.py" <<'EOF'
+cat > "$WORK_REPO/pkg/mod_a.py" <<EOF
 from pkg.shared import shared_trim
 def fa(s: str) -> str:
     return "A:" + shared_trim(s)
-# untouched from K: raise NotImplementedError("TODO(codex)")
+# untouched from K: raise NotImplementedError("$STUB_MARKER")
 EOF
 git -C "$WORK_REPO" commit --quiet -am "bad: residual K stub"
 HALF_STUB_SHA=$(git -C "$WORK_REPO" rev-parse HEAD)
@@ -509,7 +510,7 @@ set +e
 "$VERIFY_MOD_SH" "$WORK_REPO" "$B0_SHA" "$K_SHA" "mod-a" "openspec/changes/mod-a/tasks.md" "$HALF_STUB_SHA" >/dev/null 2>&1
 RC_HALF_STUB=$?
 set -e
-[ "$RC_HALF_STUB" -ne 0 ] || fail "保留了 K 中预置 TODO(codex) 的模块绝不可通过验证！"
+[ "$RC_HALF_STUB" -ne 0 ] || fail "保留了 K 中预置 $STUB_MARKER 的模块绝不可通过验证！"
 
 # 硬编码拦截、跨模块越界拦截、Sol 快票直通、Astra 升档双审强制、B1+旧K阻断、唯一 C_SHA + 同树异 SHA 拒收 + CAS
 git -C "$WORK_REPO" checkout --quiet -b work/smelly-a "$K_SHA"
@@ -544,13 +545,13 @@ set -e
 [ "$RC_DUP_JUDGE" -ne 0 ] || fail "同一份评审 JSON 不得同时充当 Astra 与 Carbon 两席！"
 "$VERIFY_MOD_SH" "$WORK_REPO" "$B0_SHA" "$K_SHA" "mod-b" "openspec/changes/mod-b/tasks.md" "$MOD_B_SHA" "$SANDBOX_BASE/b_astra.json" "$SANDBOX_BASE/b_carbon.json" >/dev/null
 
-# 反测：组装候选时故意漏传 mod-b（使 K 中未实现的 mod-b TODO(codex) 留在候选树中）必须被 assemble-candidate.sh 拒绝！
+# 反测：组装候选时故意漏传 mod-b（使 K 中 mod-b 的空桩标记留在候选树中）必须被 assemble-candidate.sh 拒绝！
 set +e
 "$ASSEMBLE_SH" "$WORK_REPO" "$RELEASE_BARE" "$B0_SHA" "$K_SHA" \
   "mod-a:openspec/changes/mod-a/tasks.md:$MOD_A_SHA" >/dev/null 2>&1
 RC_OMIT_MOD=$?
 set -e
-[ "$RC_OMIT_MOD" -ne 0 ] || fail "遗漏 K 中未实现模块导致候选树含 TODO(codex) 必须被组装门禁拒绝！"
+[ "$RC_OMIT_MOD" -ne 0 ] || fail "遗漏 K 中未实现模块导致候选树含 $STUB_MARKER 必须被组装门禁拒绝！"
 
 git -C "$WORK_REPO" checkout --quiet -b hotfix-b1 "$B0_SHA"
 printf '# hotfix\n' >> "$WORK_REPO/pkg/shared.py"
