@@ -177,6 +177,33 @@ class TestV8Rules(unittest.TestCase):
                     self.assertIn(term, text)
                 self.assertNotRegex(text, r"strict|tasks\.md|shared-prelude\.md")
 
+    def test_captain_resumes_a_bound_turn_anomaly_only_once(self):
+        text = (PLUGIN_ROOT / "agents" / "bbx-squad-lead.md").read_text(encoding="utf-8")
+        self.assertRegex(text, r"(?m)^## [^\n]*exit 73[^\n]*exit 75[^\n]*exit 79")
+        self.assertIn("编码员默认无固定总墙钟上限", text)
+        self.assertIn("仅按实际触发的钩子中断", text)
+
+        anomaly = re.search(r"(?ms)^- \*\*`exit 75`.*?(?=^- \*\*`exit 79`)", text)
+        self.assertIsNotNone(anomaly)
+        protocol = anomaly.group()
+        for term in (
+            "<wt>/.task-tmp/worker-anomaly.json", "`failed`", "`input-required`", "≤ 200 字",
+            "`idle_timeout`", "`app_server_disconnect`", "`upstream_network_errors`",
+            'kind: "continuation"',
+            "codex-bridge.sh resume-worker <tier> <codex_session_id> <wt> <dispatch_json>",
+        ):
+            with self.subTest(term=term):
+                self.assertIn(term, protocol)
+        self.assertRegex(protocol, r"`dispatch_id`[^。]*匹配本轮刚发出的派工 ID")
+        self.assertRegex(protocol, r'文件缺失[^。]*派工 ID 不匹配[^。]*`phase == "preflight"`[^。]*`codex_session_id`[^。]*非法 UUID[^。]*停火')
+        self.assertRegex(protocol, r'仅在 `phase == "turn"`[^。]*首次[^。]*UUID[^。]*`salvaged_head_sha`[^。]*续跑')
+        self.assertRegex(protocol, r"全新 `dispatch_id`[^。]*冻结[^。]*派工记录")
+        self.assertRegex(protocol, r"沿用原 `base_sha`[^。]*`scope`[^。]*`acceptance_checks`")
+        self.assertRegex(protocol, r"`expected_head_sha`[^。]*更新为[^。]*`salvaged_head_sha`")
+        self.assertRegex(protocol, r"`salvage_rejected_reason`[^。]*`disambiguation`[^。]*清理[^。]*越界[^。]*半成品")
+        self.assertIn("仅续跑一次", protocol)
+        self.assertRegex(protocol, r"再次触发 `exit 75`[^。]*停止重试[^。]*报告中文根因")
+
 
 class TestV71Envelopes(unittest.TestCase):
     def test_dispatch_normalizes_long_legacy_objective_idempotently(self):

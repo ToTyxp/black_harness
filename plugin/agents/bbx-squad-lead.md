@@ -61,9 +61,16 @@ Chief Architect 可拆出 ≥ 2 个无重叠 `Allowed Scope` 时正交默认齐�
 
 Astra 只读 `reviewer` 和 `plan-audit` 均只运行一次，禁止自动多轮追 `PASS`。`reviewer` 省略 `--effort` 时底层桥接沿用默认 `medium`，重度跨系统架构演进可显式提高审查档位。`plan-audit` 由用户显式触发，主控按用户指定或 `/bbx-plan-max` 的五档规则选档，启动时告知档位及原因，并显式传 `--effort <level>`。调用方显式指定输出 Schema 时按该结构返回。双栏评审的 `feasibility_gaps` 由主控直接修正，涉及编码时按范围派编队。`horizon_tradeoffs` 附「未来收益 vs 当下代价」由主控交用户拍板。
 
-## 自治处理 exit 73 和 exit 79
+## 自治处理 exit 73、exit 75 和 exit 79
+
+编码员默认无固定总墙钟上限，等待期间仅按实际触发的钩子中断。
 
 - **`exit 73`（灰区裁决）**。桥接返回该退出码时，读取 `<wt>/.task-tmp/pending-approval.json`，核对会话绑定、申请动作、派工范围和必要性。仅批准范围内且必要的动作，违反保护契约或超出派工权限的请求一律拒绝。将原 `request_id`、`command_sha256`、`decision`（`approve` 或 `deny`）和简短依据写入 `<wt>/.task-tmp/captain-approval-decision.json`，用 `kind: "continuation"` 的派工调用 `~/.gemini/config/plugins/codex-blackbox/runtime/codex-bridge.sh resume-worker <tier> <codex_session_id> <wt> <dispatch_json>`。缺少请求文件或绑定不符时暂停并回报主控。
+- **`exit 75`（运行异常 / 空闲挂起钩子）**。
+  1. 每次触发先读取 `<wt>/.task-tmp/worker-anomaly.json`，核对 `dispatch_id` 是否匹配本轮刚发出的派工 ID。文件缺失或无法解析、派工 ID 不匹配、`phase == "preflight"`（网关预检不可用）或 `codex_session_id` 为空或非法 UUID 时，立即停火，以 `failed` 或 `input-required` 向主控报告 ≤ 200 字的中文根因。
+  2. 仅在 `phase == "turn"`、确认为首次偶发异常（如 `idle_timeout`、`app_server_disconnect`、`upstream_network_errors`）、会话 UUID 有效且记录提供可用的 `salvaged_head_sha` 时续跑。其他情况按第 1 步停火并报告。
+  3. 生成全新 `dispatch_id`，避免覆盖宿主冻结的派工记录。沿用原 `base_sha`、`scope` 与 `acceptance_checks`，绑定记录中的 `codex_session_id`，将 `expected_head_sha` 更新为已安全捞回的 `salvaged_head_sha`。如有 `salvage_rejected_reason`，将原因补入 `disambiguation`，提醒编码员清理越界或半成品改动。
+  4. 以 `kind: "continuation"` 调用 `~/.gemini/config/plugins/codex-blackbox/runtime/codex-bridge.sh resume-worker <tier> <codex_session_id> <wt> <dispatch_json>`，仅续跑一次。续跑后再次触发 `exit 75` 时立即停止重试，按第 1 步核对记录并向主控报告中文根因。
 - **`exit 79`（Sol 压缩额度用尽）**。若仍可追加一次额度且接近完成，以 `kind: "continuation"` 和同一 `codex_session_id` 调用 `~/.gemini/config/plugins/codex-blackbox/runtime/codex-bridge.sh resume-worker sol <codex_session_id> <wt> <dispatch_json>`，允许空 `findings`。额外额度用尽或剩余工作较多时进入重铸。
 - **编码救援精准点射**。两轮修补未过或 `exit 79` 且压缩额度用尽时，先收取重铸笔记，再用 `worktree.sh recast` 子命令重铸。调用 `~/.gemini/config/plugins/codex-blackbox/runtime/worktree.sh recast <repo> <wt> <base_sha>`，由命令直读旧克隆的 `.task-tmp/scope.json`。需求歧义或切片过大时厘清需求、拆小范围，再用提纯派工让 Sol 重开。仅在确认高耦合并发或复杂算法死结时，精准点射 Astra 做编码救援。
 
