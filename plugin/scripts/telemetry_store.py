@@ -34,6 +34,7 @@ VALID_ACTIONS = {
     "run_command", "read_tool", "edit_tool", "subagent_tool", "deny_locked_tool",
     "recast_notes_written", "recast_worktree", "sol_worker_run", "astra_worker_run",
     "reviewer_run", "plan_audit_run", "pool_probe", "render_receipt", "squad_lead_run", "agile_land",
+    "child_create", "stage_agile", "land_batch", "child_merge", "salvage_steps",
     "stop_no_tool_call", "stop_error", "stop_user_canceled", "stop_max_invocations", "stop_other", "other_tool",
 }
 

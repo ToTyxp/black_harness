@@ -40,13 +40,13 @@ def fallback(args, home):
     return supervise(args, home)
 
 
-def record(action, rc, elapsed, workspace="", rollout="", metrics=None, err_str=""):
+def record(action, rc, elapsed, workspace="", rollout="", metrics=None, err_str="", raw_diag=""):
     is_anomaly, anomaly = classify_bridge_outcome(rc, err_str)
     try:
         append_event(
             component="codex_bridge", action=action, exit_code=rc, is_anomaly=is_anomaly,
             anomaly_type=anomaly, workspace=workspace, codex_rollout=rollout,
-            duration_ms=round(elapsed * 1000), metrics=metrics,
+            duration_ms=round(elapsed * 1000), metrics=metrics, raw_diag=raw_diag,
         )
     except OSError:
         pass
@@ -64,6 +64,7 @@ def run(args):
     if args.schema and not isinstance(schema, dict):
         print("RECEIPT_SCHEMA_INVALID", file=sys.stderr)
         write_run_anomaly(args.anomaly_out, 70, "receipt_schema_invalid")
+        record(ACTIONS[args.role], 70, time.monotonic() - start, args.cwd, raw_diag="receipt_schema_invalid")
         return 70
     request = {
         "role": args.role, "cwd": args.cwd, "repo": args.repo, "session_id": args.session,
@@ -95,9 +96,11 @@ def run(args):
             result = None
     if not isinstance(result, dict) or type(result.get("status")) is not int:
         result = {"status": 75, "anomaly_reason": "app_server_disconnect"}
+    fallback_detail = ""
     if result.get("fallback"):
         rc, rollout, metrics = fallback(args, home)
         reason = metrics.pop("anomaly_reason", "")
+        fallback_detail = metrics.pop("error_detail", "")
     else:
         rc, rollout, metrics = result["status"], result.get("rollout", ""), result.get("metrics", {})
         reason = result.get("anomaly_reason")
@@ -110,7 +113,12 @@ def run(args):
         if len(sid) == 36 and all(ch in "0123456789abcdefABCDEF-" for ch in sid):
             rollout = str(next(home.glob(f"sessions/*/*/*/rollout-*{sid}.jsonl"), ""))
     write_run_anomaly(args.anomaly_out, rc, (reason or "turn_failed") if rc else "")
-    record(ACTIONS[args.role], rc, time.monotonic() - start, args.cwd, rollout, metrics)
+    details = dict.fromkeys(compact_line(value, 4096) for value in (
+        reason or "turn_failed", result.get("anomaly_detail"), result.get("pool_error_detail"),
+        fallback_detail,
+    ) if rc and isinstance(value, str) and value)
+    record(ACTIONS[args.role], rc, time.monotonic() - start, args.cwd, rollout, metrics,
+           raw_diag=" | ".join(filter(None, details))[:4096])
     if rc:
         _, anomaly = classify_bridge_outcome(rc)
         name = "CODEX_RUN_FAILED" if anomaly == "GATE_NONZERO_EXIT" else anomaly
@@ -237,6 +245,15 @@ def dir_tree_snapshot(root):
 
 
 def main():
+    if sys.argv[1:2] == ["bridge-event"]:
+        parser = argparse.ArgumentParser(prog="bbx_pool_bridge.py bridge-event")
+        parser.add_argument("--action", required=True)
+        parser.add_argument("--rc", type=int, required=True)
+        parser.add_argument("--workspace", default="")
+        parser.add_argument("--diag", default="")
+        event = parser.parse_args(sys.argv[2:])
+        record(event.action, event.rc, 0, event.workspace, raw_diag=compact_line(event.diag, 4096) if event.rc else "")
+        return 0
     if sys.argv[1:2] == ["dir-tree-snapshot"]:
         print(dir_tree_snapshot(sys.argv[2]))
         return 0

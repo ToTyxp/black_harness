@@ -61,6 +61,7 @@ HARD_TTL_SEC = 60.0
 ACTIVE_REFRESH_INTERVAL_SEC = 20.0
 DIAL_TIMEOUT_SEC = 6.0
 WS_DEGRADE_TTL_SEC = 60.0
+GATEWAY_LOG_LIMIT = 256 * 1024
 
 DOMAIN_RE = re.compile(
     r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
@@ -266,6 +267,49 @@ def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
                 os.unlink(tmp)
             except OSError:
                 pass
+
+
+def append_gateway_error_log(gw_dir, event, detail=None):
+    """Append one local JSON diagnostic, keeping only complete lines within the limit."""
+    row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": event}
+    if detail is not None:
+        row["detail"] = detail
+    try:
+        if gw_dir.is_symlink():
+            return
+        line = (json.dumps(row, separators=(",", ":"), default=str) + "\n").encode()
+        if len(line) > GATEWAY_LOG_LIMIT:
+            row.update(event=str(event)[:300], detail=str(detail)[:2048])
+            line = (json.dumps(row, separators=(",", ":")) + "\n").encode()
+        fd = os.open(gw_dir / "gateway.log", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        with os.fdopen(fd, "r+b") as stream:
+            metadata = os.fstat(fd)
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                return
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            os.fchmod(fd, 0o600)
+            size = stream.seek(0, os.SEEK_END)
+            complete = True
+            if size:
+                stream.seek(-1, os.SEEK_END)
+                complete = stream.read(1) == b"\n"
+            room = GATEWAY_LOG_LIMIT - len(line)
+            if size > room or not complete:
+                offset = max(0, size - room)
+                if offset:
+                    stream.seek(offset - 1)
+                    if stream.read(1) != b"\n":
+                        stream.readline(room)
+                else:
+                    stream.seek(0)
+                tail = stream.read(room)
+                tail = tail[:tail.rfind(b"\n") + 1]
+                stream.seek(0)
+                stream.write(tail)
+                stream.truncate()
+            stream.write(line)
+    except (OSError, ValueError):
+        pass
 
 
 def _bind_unix_socket_any_depth(sock_path: Path) -> socket.socket:
@@ -814,6 +858,7 @@ class GatewayEngine:
         self.epoch = 1
         self._seq = 0
         self.health_map: Dict[str, UpstreamHealth] = {}
+        self._probe_outcomes: Dict[str, Tuple[bool, str, str]] = {}
         self.inflight_dials: Dict[int, InflightDial] = {}
         self.active_tunnels: Dict[int, ActiveTunnel] = {}
         self.selfcheck_tokens: Dict[str, Tuple[str, float]] = {}
@@ -890,12 +935,15 @@ class GatewayEngine:
             return False
         return h.is_fresh(now, HARD_TTL_SEC)
 
-    def _bump_epoch_and_evict_locked(self) -> int:
+    def _bump_epoch_and_evict_locked(self, *, geo_revoked: bool = False) -> int:
         """Synchronous revocation barrier: increments epoch and closes any invalidated inflight/active tunnels."""
         self.epoch += 1
         now = time.monotonic()
+        cancelled = 0
         for dial in list(self.inflight_dials.values()):
             if not self.is_upstream_currently_valid(dial.role, dial.upstream_name, now):
+                if not dial.cancelled:
+                    cancelled += 1
                 dial.cancelled = True
                 if dial.upstream_writer is not None:
                     dial.upstream_writer.close()
@@ -907,6 +955,10 @@ class GatewayEngine:
                 tun.client_writer.close()
                 tun.upstream_writer.close()
                 closed_count += 1
+        if closed_count or cancelled or geo_revoked:
+            append_gateway_error_log(self.gw_dir, "epoch_eviction", {
+                "epoch": self.epoch, "evicted": closed_count, "cancelled_dials": cancelled, "geo_revoked": geo_revoked,
+            })
         return closed_count
 
     def ordered_eligible_upstreams(self, role: str, now: float) -> List[UpstreamHealth]:
@@ -941,7 +993,9 @@ class GatewayEngine:
             loop = asyncio.get_running_loop()
             allow_snap = self.allow_countries
             if not candidates:
+                append_gateway_error_log(self.gw_dir, "probe_failed", {"reason": "no_upstreams_discovered"})
                 self.health_map.clear()
+                self._probe_outcomes.clear()
                 self._bump_epoch_and_evict_locked()
                 return {}
 
@@ -962,8 +1016,14 @@ class GatewayEngine:
             results = await asyncio.gather(*tasks)
             now_m = time.monotonic()
             new_map: Dict[str, UpstreamHealth] = {}
+            outcomes = {}
+            geo_revoked = False
             for res in results:
-                prev = self.health_map.get(res.candidate.name)
+                name = res.candidate.name
+                prev = self.health_map.get(name)
+                outcomes[name] = (res.eligible, res.reason, res.loc)
+                if prev and prev.eligible and not res.eligible and res.reason.startswith("geo_blocked_"):
+                    geo_revoked = True
                 res.degraded_until = prev.degraded_until if prev else 0.0
                 # If a previously verified SG/AU upstream hits a transient curl timeout while still within HARD_TTL_SEC
                 # (and did NOT return geo_blocked_* or port_unreachable), keep its unexpired verification window alive
@@ -975,11 +1035,17 @@ class GatewayEngine:
                     and prev.is_fresh(now_m, HARD_TTL_SEC)
                     and res.reason in ("probe_deadline_exceeded", "trace_curl_rc_28")
                 ):
-                    new_map[res.candidate.name] = prev
+                    new_map[name] = prev
                 else:
-                    new_map[res.candidate.name] = res
+                    new_map[name] = res
+            all_unavailable = not any(h.eligible for h in new_map.values())
+            failures = {name: reason for name, (eligible, reason, loc) in outcomes.items()
+                        if not eligible and (all_unavailable or self._probe_outcomes.get(name) != (eligible, reason, loc))}
+            if failures:
+                append_gateway_error_log(self.gw_dir, "probe_failed", failures)
+            self._probe_outcomes = outcomes
             self.health_map = new_map
-            self._bump_epoch_and_evict_locked()
+            self._bump_epoch_and_evict_locked(geo_revoked=geo_revoked)
             return dict(self.health_map)
 
     def _trigger_soft_refresh_background(self) -> None:
@@ -1055,11 +1121,12 @@ class GatewayEngine:
             if desktop_mode not in VALID_MODES:
                 raise GatewayError("invalid_mode", f"Mode must be one of {VALID_MODES}")
             self.desktop_mode = desktop_mode
+        previous_countries = self.allow_countries
         if allow_countries is not None:
             self.allow_countries = frozenset(normalize_allowed_countries(allow_countries))
         self.mode_revision += 1
         self._save_persisted_state()
-        evicted = self._bump_epoch_and_evict_locked()
+        evicted = self._bump_epoch_and_evict_locked(geo_revoked=bool(previous_countries - self.allow_countries))
         return self.status_dict(evicted_tunnels=evicted)
 
     def mark_ws_degraded(self, upstream_name: Optional[str] = None) -> Dict[str, Any]:
@@ -1073,6 +1140,7 @@ class GatewayEngine:
                 targets = [ordered[0]]
         for h in targets:
             h.degraded_until = now + WS_DEGRADE_TTL_SEC
+        append_gateway_error_log(self.gw_dir, "ws_degraded", {"upstreams": [h.candidate.name for h in targets]})
         self._bump_epoch_and_evict_locked()
         return self.status_dict()
 
@@ -1128,10 +1196,13 @@ class GatewayEngine:
         up_writer: Optional[asyncio.StreamWriter] = None
         try:
             first = await asyncio.wait_for(client_reader.readexactly(1), timeout=5.0)
-            if first == b"\x05":
-                await self._handle_socks5(role, client_reader, client_writer)
-            else:
-                await self._handle_http_connect(role, first, client_reader, client_writer)
+            try:
+                if first == b"\x05":
+                    await self._handle_socks5(role, client_reader, client_writer)
+                else:
+                    await self._handle_http_connect(role, first, client_reader, client_writer)
+            except (asyncio.IncompleteReadError, TimeoutError, ValueError):
+                self._record_protocol_rejection(role, "malformed_request")
         except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError, OSError):
             pass
         finally:
@@ -1144,6 +1215,9 @@ class GatewayEngine:
                 await client_writer.wait_closed()
             except Exception:
                 pass
+
+    def _record_protocol_rejection(self, role: str, reason: str) -> None:
+        append_gateway_error_log(self.gw_dir, "protocol_rejected", {"role": role, "reason": reason})
 
     async def _establish_and_splice(
         self,
@@ -1257,6 +1331,7 @@ class GatewayEngine:
         nmethods = (await asyncio.wait_for(reader.readexactly(1), timeout=5.0))[0]
         methods = await asyncio.wait_for(reader.readexactly(nmethods), timeout=5.0)
         if 0x00 not in methods:
+            self._record_protocol_rejection(role, "socks_auth_method")
             writer.write(b"\x05\xff")
             await writer.drain()
             return
@@ -1266,11 +1341,13 @@ class GatewayEngine:
         hdr = await asyncio.wait_for(reader.readexactly(4), timeout=5.0)
         ver, cmd, _, atyp = hdr[0], hdr[1], hdr[2], hdr[3]
         if ver != 0x05 or cmd != 0x01:
+            self._record_protocol_rejection(role, "socks_command")
             writer.write(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
             await writer.drain()
             return
         if atyp != 0x03:
             # Reject raw IPv4/IPv6 (ATYP 0x01/0x04) including local Fake-IPs!
+            self._record_protocol_rejection(role, "ip_literal_forbidden" if atyp in (0x01, 0x04) else "socks_address_type")
             writer.write(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
             await writer.drain()
             return
@@ -1282,7 +1359,8 @@ class GatewayEngine:
             host, port = validate_target_domain_port(raw_dom, raw_port)
             if host == SELFCHECK_HOST:
                 raise ProtocolRejectError("invalid_selfcheck", "Self-check requires HTTP CONNECT header")
-        except ProtocolRejectError:
+        except ProtocolRejectError as exc:
+            self._record_protocol_rejection(role, exc.code)
             writer.write(b"\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00")
             await writer.drain()
             return
@@ -1304,6 +1382,7 @@ class GatewayEngine:
         req_line = (first_byte + rest).decode("latin1", errors="replace").strip()
         parts = req_line.split()
         if len(parts) < 2 or parts[0].upper() != "CONNECT":
+            self._record_protocol_rejection(role, "http_405")
             writer.write(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
             await writer.drain()
             return
@@ -1320,13 +1399,15 @@ class GatewayEngine:
 
         target = parts[1]
         if ":" not in target or target.startswith("["):
+            self._record_protocol_rejection(role, "http_400")
             writer.write(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
             await writer.drain()
             return
         raw_host, raw_port = target.rsplit(":", 1)
         try:
             host, port = validate_target_domain_port(raw_host, raw_port)
-        except ProtocolRejectError:
+        except ProtocolRejectError as exc:
+            self._record_protocol_rejection(role, exc.code)
             writer.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
             await writer.drain()
             return
@@ -1342,6 +1423,7 @@ class GatewayEngine:
                 )
                 writer.write(resp.encode("ascii"))
             else:
+                self._record_protocol_rejection(role, "invalid_selfcheck")
                 writer.write(b"HTTP/1.1 403 InvalidSelfCheckToken\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
             await writer.drain()
             return
@@ -1605,7 +1687,6 @@ def spawn_detached_gateway(
     desktop_port: int = DEFAULT_DESKTOP_PORT,
     bridge_port: int = DEFAULT_BRIDGE_PORT,
 ) -> int:
-    log_file = gw_dir / "gateway.log"
     cmd = [
         sys.executable,
         "-B",
@@ -1622,20 +1703,16 @@ def spawn_detached_gateway(
     cfg_override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
     if cfg_override:
         env["CODEX_BLACKBOX_CONFIG_DIR"] = cfg_override
-    fd = os.open(str(log_file), os.O_CREAT | os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=fd,
-            stderr=fd,
-            env=env,
-            start_new_session=True,
-            close_fds=True,
-        )
-        return proc.pid
-    finally:
-        os.close(fd)
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        start_new_session=True,
+        close_fds=True,
+    )
+    return proc.pid
 
 
 def ensure_running_and_ready(

@@ -1,0 +1,543 @@
+"""Offline tests for bounded, local-only V8 runtime diagnostics."""
+
+import asyncio
+from contextlib import asynccontextmanager, redirect_stderr
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+
+PLUGIN = Path(__file__).resolve().parents[1] / "plugin"
+RUNTIME = PLUGIN / "runtime"
+SCRIPTS = PLUGIN / "scripts"
+sys.path[:0] = [str(RUNTIME), str(SCRIPTS)]
+
+import bbx_codex_pool as pool
+import bbx_pool_bridge as bridge
+from bbx_hook_events import classify_bridge_outcome, classify_post_tool
+from bbx_pool_home import lock_file
+from bbx_pool_rpc import AppServer, RpcError, STDERR_LIMIT, STDERR_LOG, write_stderr_log
+from bbx_pool_turn import Turn
+import codex_net_gateway as gateway
+import telemetry_store
+
+
+class Scratch:
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.home = self.root / "codex-home"
+        self.home.mkdir()
+        for name, text in ((".env", ""), ("config.toml", ""), ("catalog_sanitized.json", "{}")):
+            (self.home / name).write_text(text)
+        self.logs = self.root / "logs"
+        self.env = {
+            "CODEX_BLACKBOX_CONFIG_DIR": str(self.root), "CODEX_BLACKBOX_LOG_DIR": str(self.logs),
+            "CODEX_HOME": str(self.home), "TMPDIR_HOST": str(self.root), "TMPDIR": str(self.root),
+        }
+        self.enterContext(patch.dict(os.environ, self.env))
+
+    def script(self, name, source):
+        path = self.root / name
+        path.write_text(f"#!{sys.executable}\n{source}")
+        path.chmod(0o700)
+        return path
+
+    def run_cli(self, *args, payload=None):
+        return subprocess.run(args, input=payload, cwd=self.root, text=True, capture_output=True, timeout=15)
+
+    def local_events(self):
+        files = list((self.logs / "events").glob("*.jsonl"))
+        self.assertEqual(len(files), 1)
+        self.assertEqual(stat.S_IMODE(files[0].stat().st_mode), 0o600)
+        return [json.loads(line) for line in files[0].read_text().splitlines()]
+
+
+def provider_source(error=None, finish="sys.stdin.read()"):
+    response = {"id": 1, "result": {}} if error is None else {"id": 1, "error": error}
+    return (
+        "import json, sys, time\n"
+        "sys.stderr.buffer.write(b'A' * (300 * 1024) + ' 华文 stderr-root\\n'.encode())\n"
+        "sys.stderr.buffer.flush()\n"
+        "sys.stdin.readline()\n"
+        f"print(json.dumps({response!r}), flush=True)\n"
+        f"{finish}\n"
+    )
+
+
+class TestAppServerDiagnostics(Scratch, unittest.IsolatedAsyncioTestCase):
+    async def test_rpc_error_response_keeps_dict_and_string_roots_with_character_bound(self):
+        app = AppServer()
+        for error, prefix in (({"code": -32001, "message": "provider " + "故" * 500}, "-32001: provider"),
+                              ("upstream " + "x" * 500, "upstream")):
+            future = asyncio.get_running_loop().create_future()
+            app.waiting[4] = future
+            app.dispatch({"id": 4, "error": error})
+            with self.assertRaises(RpcError) as caught:
+                await future
+            self.assertTrue(str(caught.exception).startswith(prefix))
+            self.assertEqual(len(str(caught.exception)), 300)
+
+    async def test_stderr_pipe_drains_oversized_unterminated_line_and_retains_tail_after_close(self):
+        executable = self.script("provider", provider_source())
+        app = AppServer()
+        self.addAsyncCleanup(app.close)
+        await asyncio.wait_for(app.start(str(executable), self.home), 5)
+        await app.close()
+        tail = app.stderr_tail()
+        self.assertEqual(len(tail.encode()), STDERR_LIMIT)
+        self.assertTrue(tail.endswith("华文 stderr-root\n"))
+        self.assertTrue(app.stderr_reader.done())
+        self.assertFalse((self.root / STDERR_LOG).exists())
+
+    async def test_pool_log_atomic_private_bounded_and_symlink_refused(self):
+        log = self.root / STDERR_LOG
+        log.write_text("previous")
+        log.chmod(0o644)
+        with log.open() as old:
+            write_stderr_log(self.root, RpcError("initialize rejected"), "故" * STDERR_LIMIT + "\nroot")
+            self.assertEqual(old.read(), "previous")
+        self.assertLessEqual(log.stat().st_size, STDERR_LIMIT)
+        self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+        self.assertTrue(log.read_text().startswith("initialize rejected\n"))
+        self.assertTrue(log.read_text().endswith("\nroot"))
+        victim = self.root / "victim"
+        victim.write_text("untouched")
+        log.unlink()
+        log.symlink_to(victim)
+        write_stderr_log(self.root, "rejected", "private")
+        self.assertTrue(log.is_symlink())
+        self.assertEqual(victim.read_text(), "untouched")
+
+    async def run_broker(self, mode):
+        finish = "sys.stdin.readline(); sys.exit(42)" if mode == "crash" else "sys.stdin.read()"
+        executable = self.script("provider", provider_source(finish=finish))
+        broker = pool.Broker(self.root, str(executable), self.home)
+        broker.idle = 0 if mode == "idle" else 5
+
+        @asynccontextmanager
+        async def bound_server():
+            yield
+
+        async def bind(_session, path, **kwargs):
+            path.touch()
+            if mode == "stop":
+                broker.request_stop()
+            return bound_server()
+
+        # Use the real app-server pipes with an offline listener that needs no socket permission.
+        loop = asyncio.get_running_loop()
+        with (patch.object(loop, "add_signal_handler"),
+              patch.object(pool, "socket_location", return_value=self.root / pool.SOCKET_NAME),
+              patch.object(pool.asyncio, "start_unix_server", side_effect=bind)):
+            return await asyncio.wait_for(broker.run(), 6)
+
+    async def test_idle_stop_and_lock_contention_leave_no_stderr_log(self):
+        self.assertEqual(await self.run_broker("idle"), 0)
+        self.assertEqual(await self.run_broker("stop"), 0)
+        with lock_file(self.root / ".pool-daemon.lock", nonblocking=True):
+            broker = pool.Broker(self.root, "unused", self.home)
+            self.assertEqual(await broker.run(), 69)
+        self.assertFalse((self.root / STDERR_LOG).exists())
+
+    async def test_unexpected_app_server_exit_dumps_stderr(self):
+        self.assertEqual(await self.run_broker("crash"), 69)
+        log = self.root / STDERR_LOG
+        self.assertLessEqual(log.stat().st_size, STDERR_LIMIT)
+        self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+        self.assertRegex(log.read_text(), r"Codex app-server (exited with code 42|closed its stream unexpectedly)")
+        self.assertTrue(log.read_text().endswith("stderr-root\n"))
+
+    async def test_runtime_timeout_records_after_close(self):
+        broker = pool.Broker(self.root, "unused", self.home)
+        loop = asyncio.get_running_loop()
+        with (patch.object(loop, "add_signal_handler"),
+              patch.object(pool, "socket_location", return_value=self.root / pool.SOCKET_NAME),
+              patch.object(broker.rpc, "start", side_effect=TimeoutError("initialize timed out")),
+              patch.object(broker.rpc, "close") as close):
+            close.side_effect = lambda: broker.rpc._stderr.extend(b"final drained stderr")
+            self.assertEqual(await broker.run(), 69)
+        self.assertEqual((self.root / STDERR_LOG).read_text(), "initialize timed out\nfinal drained stderr")
+
+
+class TestPoolStartup(Scratch, unittest.TestCase):
+    def test_startup_failure_reaches_fallback_and_stale_stderr_is_discarded(self):
+        executable = self.script("provider", provider_source({"code": -32000, "message": "provider bootstrap failed"}))
+        launcher = self.script("daemon", (
+            "import sys\n"
+            f"sys.path.insert(0, {str(RUNTIME)!r})\n"
+            "import bbx_codex_pool as pool\n"
+            "pool.socket_location = lambda config: config / pool.SOCKET_NAME\n"
+            "sys.exit(pool.main())\n"
+        ))
+        # Initialization fails before binding, so avoid a short-socket directory outside the fixture.
+        with patch.object(pool, "__file__", str(launcher)):
+            result = pool.run_request(self.root, str(executable), self.home, {})
+        self.assertEqual(result["status"], 69)
+        self.assertTrue(result["fallback"])
+        self.assertEqual(result["anomaly_detail"], result["pool_error_detail"])
+        for detail in ("-32000: provider bootstrap failed", "stderr-root"):
+            self.assertIn(detail, result["pool_error_detail"])
+        self.assertLessEqual(len(result["pool_error_detail"]), 2048)
+        self.assertEqual(stat.S_IMODE((self.root / STDERR_LOG).stat().st_mode), 0o600)
+        with patch.object(pool.subprocess, "Popen", return_value=Mock(poll=Mock(return_value=4))):
+            result = pool.run_request(self.root, str(executable), self.home, {})
+        self.assertEqual(result["pool_error_detail"], "Pool daemon exited with code 4")
+        with patch.object(pool, "start_pool", return_value=None):
+            self.assertEqual(pool.run_request(self.root, str(executable), self.home, {}), {
+                "status": 69, "fallback": True, "anomaly_reason": "app_server_unavailable",
+            })
+
+    def test_launch_oserror_keeps_last_error(self):
+        with patch.object(pool.subprocess, "Popen", side_effect=OSError("cannot spawn broker")):
+            result = pool.run_request(self.root, "unused", self.home, {})
+        self.assertEqual(result["pool_error_detail"], "cannot spawn broker")
+
+
+class TestTurnDiagnostics(Scratch, unittest.IsolatedAsyncioTestCase):
+    def turn(self):
+        return Turn(Mock(routes={}, call=AsyncMock()), self.root, {
+            "cwd": str(self.root), "role": "reviewer", "prompt": "review", "max_consec_net_errs": 1,
+        })
+
+    async def test_notification_root_and_failed_completion_and_success(self):
+        turn = self.turn()
+        turn.handle({"method": "error", "params": {"willRetry": True, "error": {
+            "message": "provider retry " + "故" * 400,
+            "codexErrorInfo": {"responseStreamDisconnected": {}},
+        }}})
+        result = turn.result()
+        self.assertEqual((result["status"], result["anomaly_reason"]), (75, "upstream_network_errors"))
+        self.assertIn("provider retry", result["anomaly_detail"])
+        self.assertIn("responseStreamDisconnected", result["anomaly_detail"])
+        self.assertLessEqual(len(result["anomaly_detail"]), 300)
+        for status in ("failed", "completed"):
+            turn = self.turn()
+            turn.turn_id = "turn"
+            turn.handle({"method": "error", "params": {"error": {"message": "temporary warning"}}})
+            turn.handle({"method": "turn/completed", "params": {"turn": {
+                "id": "turn", "status": status, "error": {"message": "completed-event root"},
+            }}})
+            if status == "failed":
+                self.assertEqual(turn.result()["anomaly_detail"], "completed-event root")
+            else:
+                self.assertNotIn("anomaly_detail", turn.result())
+
+    async def test_run_exceptions_are_bounded(self):
+        for error in (OSError("pipe closed"), RpcError("拒" * 400), KeyError("missing thread")):
+            turn = self.turn()
+            turn.rpc.call.side_effect = error
+            result = await turn.run()
+            self.assertEqual(result["status"], 69)
+            self.assertTrue(result["fallback"])
+            self.assertEqual(result["anomaly_detail"], str(error)[:300])
+
+
+class TestFallbackDiagnostics(Scratch, unittest.TestCase):
+    def supervise(self, code, **overrides):
+        prompt, sid, metrics = (self.root / name for name in ("prompt", "sid", "fallback_metrics.json"))
+        prompt.write_text("test")
+        with patch.dict(os.environ, {"BBX_FALLBACK_METRICS": str(metrics), **overrides}):
+            process = self.run_cli(sys.executable, "-B", RUNTIME / "bbx_exec_supervisor.py",
+                                   prompt, self.root, sid, "", sys.executable, "-c", code)
+        self.assertEqual(stat.S_IMODE(metrics.stat().st_mode), 0o600)
+        return process.returncode, json.loads(metrics.read_text())
+
+    def test_nonzero_keeps_last_stderr_lines_and_upstream_root_in_2k(self):
+        rc, metrics = self.supervise(
+            "import json, sys\n"
+            "print(json.dumps({'type': 'error', 'message': 'warning'}), flush=True)\n"
+            "print(json.dumps({'type': 'turn.failed', 'error': {'message': 'upstream root',"
+            " 'codexErrorInfo': 'responseStreamDisconnected'}}), flush=True)\n"
+            "print('old stderr', file=sys.stderr)\n"
+            "for i in range(6): print('故'*10000 + f' last {i}', file=sys.stderr)\n"
+            "sys.exit(11)\n"
+        )
+        self.assertEqual(rc, 11)
+        detail = metrics["error_detail"]
+        self.assertLessEqual(len(detail.encode()), 2048)
+        self.assertIn("last 5", detail)
+        self.assertIn("upstream root", detail)
+        self.assertIn("responseStreamDisconnected", detail)
+        self.assertNotIn("old stderr", detail)
+        self.assertNotIn("last 0", detail)
+
+    def test_watchdog_includes_unterminated_pending_stderr_and_success_has_no_detail(self):
+        code = "import sys, time; sys.stderr.write('waiting for upstream'); sys.stderr.flush(); time.sleep(5)"
+        rc, metrics = self.supervise(code, CODEX_MAX_WALL_SEC="0.5")
+        self.assertEqual((rc, metrics["anomaly_reason"]), (75, "wall_clock_exceeded"))
+        self.assertIn("waiting for upstream", metrics["error_detail"])
+        rc, metrics = self.supervise("import sys; print('unneeded', file=sys.stderr)")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("error_detail", metrics)
+
+
+class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
+    def assert_local_only(self, event, *messages):
+        outbound = telemetry_store.to_outbound_allowlist_record(event)
+        expected = {"event_id", "ts_minute", "repo_hash", "component", "action", "exit_code",
+                    "anomaly_type", "duration_ms"}
+        self.assertEqual(set(outbound) - {"metrics"}, expected)
+        raw = event["local_only"]["raw_diag"]
+        for message in messages:
+            self.assertIn(message, raw)
+            self.assertNotIn(message, json.dumps(outbound))
+        self.assertNotIn(str(self.root), json.dumps(outbound))
+
+    def test_bridge_keeps_all_failure_sources_through_fallback_and_success_is_quiet(self):
+        prompt, target, sid, anomaly = (self.root / name for name in ("prompt", "output", "sid", "anomaly"))
+        prompt.write_text("test")
+        args = SimpleNamespace(cwd=str(self.root), role="sol", repo="", session="", codex="unused",
+                               effort=None, prompt=prompt, schema=None, output=target,
+                               sid_out=sid, anomaly_out=anomaly)
+        result = {"status": 69, "fallback": True, "pool_error_detail": "private-pool-root\nnext",
+                  "anomaly_detail": "private-turn-root"}
+        metrics = {"anomaly_reason": "turn_failed", "error_detail": "private-fallback-root\n" + "x" * 5000}
+        module = SimpleNamespace(run_request=Mock(return_value=result))
+        with (patch.object(bridge.importlib.util, "spec_from_file_location"),
+              patch.object(bridge.importlib.util, "module_from_spec", return_value=module),
+              patch.object(bridge, "fallback", side_effect=[(7, "", metrics.copy()), (0, "", metrics.copy())]),
+              redirect_stderr(io.StringIO()) as stderr):
+            self.assertEqual(bridge.run(args), 7)
+            self.assertEqual(bridge.run(args), 0)
+        self.assertEqual(stderr.getvalue(), "[CODEX_RUN_FAILED] exit 7\n")
+        error, success = self.local_events()
+        self.assert_local_only(error, "turn_failed", "private-pool-root next", "private-turn-root", "private-fallback-root")
+        raw = error["local_only"]["raw_diag"]
+        self.assertNotIn("\n", raw)
+        self.assertLessEqual(len(raw), 4096)
+        self.assertEqual(error["metrics"], {})
+        self.assertEqual(success["local_only"]["raw_diag"], "")
+
+    def test_bridge_cli_and_worktree_actions_classify_rc_73_separately(self):
+        self.assertEqual(classify_bridge_outcome(73, "CODEX_UPSTREAM_TIMEOUT"), (True, "APPROVAL_GRAYZONE_ESCALATION"))
+        for subcommand, action in (
+            ("child-create", "child_create"), ("stage-agile", "stage_agile"), ("land-batch", "land_batch"),
+            ("child-merge", "child_merge"), ("salvage-steps", "salvage_steps"), ("recast", "recast_worktree"),
+            ("land-agile", "agile_land"),
+        ):
+            self.assertIn(action, telemetry_store.VALID_ACTIONS)
+            for rc in (0, 73):
+                with self.subTest(action=action, rc=rc):
+                    cmd = {"CommandLine": f"sh worktree.sh {subcommand} checkout"}
+                    event = classify_post_tool("run_command", cmd, "", rc)
+                    self.assertEqual(event, ("worktree", action, rc, bool(rc), "GATE_NONZERO_EXIT" if rc else "NONE"))
+        process = self.run_cli(sys.executable, "-B", RUNTIME / "bbx_pool_bridge.py", "bridge-event",
+                               "--action", "reviewer_run", "--rc", "73", "--workspace", self.root,
+                               "--diag", "private-approval\nroot")
+        self.assertEqual((process.returncode, process.stdout, process.stderr), (0, "", ""))
+        event, = self.local_events()
+        self.assertEqual(event["anomaly_type"], "APPROVAL_GRAYZONE_ESCALATION")
+        self.assert_local_only(event, "private-approval root")
+
+    def test_post_tool_fallback_precedence_and_no_success_payload(self):
+        for response, rc, error, expected in (
+            ({"stderr": "private-stderr", "error": "ignored"}, 2, "", "private-stderr"),
+            ({"stderr": " ", "error": "private-error", "output": "ignored"}, 2, "", "private-error"),
+            ({"error": False, "output": "private-output", "message": "ignored"}, 2, "", "private-output"),
+            ({"message": "private-message"}, 2, "", "private-message"),
+            ("private-string " + "故" * 5000, 2, "", "private-string " + "故" * (4096 - 15)),
+            ({"stderr": "ignored"}, 2, "private-payload-error", "private-payload-error"),
+            ({"stderr": "ignored", "exitCode": 0}, 2, "", ""),
+        ):
+            payload = {"hookEventName": "PostToolUse", "exitCode": rc, "toolResponse": response,
+                       "error": error, "cwd": str(self.root), "toolCall": {
+                           "name": "run_command", "args": {"CommandLine": "worktree.sh child-create checkout"},
+                       }}
+            process = self.run_cli(sys.executable, "-B", SCRIPTS / "plugin_hook.py", payload=json.dumps(payload))
+            self.assertEqual(process.returncode, 0, process.stderr)
+            event = self.local_events()[-1]
+            self.assertEqual(event["action"], "child_create")
+            self.assertEqual(event["local_only"]["raw_diag"], expected)
+            if expected:
+                self.assert_local_only(event, expected)
+
+    def test_shell_logs_worker_reviewer_plan_preflight_and_review_isolation(self):
+        plugin_dir = self.root / "plugin"
+        runtime = plugin_dir / "runtime"
+        runtime.mkdir(parents=True)
+        (plugin_dir / "scripts").symlink_to(SCRIPTS)
+        (runtime / "bbx_flock.py").symlink_to(RUNTIME / "bbx_flock.py")
+        target, prompt = self.root / "target", self.root / "prompt.md"
+        target.mkdir()
+        prompt.write_text("review this")
+        fake_bridge = self.script("fake-bridge", (
+            "import os, runpy, sys\n"
+            "from pathlib import Path\n"
+            "if sys.argv[1] == '--codex':\n"
+            "    Path(sys.argv[sys.argv.index('--cwd') + 1], 'changed').touch()\n"
+            "else:\n"
+            "    if os.environ.get('TEST_LOG_FAIL'): sys.exit(99)\n"
+            f"    path = {str(RUNTIME / 'bbx_pool_bridge.py')!r}\n"
+            "    sys.path.insert(0, str(Path(path).parent))\n"
+            "    runpy.run_path(path, run_name='__main__')\n"
+        ))
+        fixture = runtime / "codex-bridge.sh"
+        injection = '''
+require_codex_exe() { CODEX_EXE=unused; }
+resolve_verified_wt_meta() { printf '%s\\n' '{}'; }
+prepare_gateway_and_codex_home() {
+  PREFLIGHT_REASON="private-preflight-root"
+  return "${TEST_PREFLIGHT_RC:-0}"
+}
+'''
+        source = (RUNTIME / fixture.name).read_text()
+        source = source.replace('POOL_BRIDGE="$SCRIPT_DIR/bbx_pool_bridge.py"', f'POOL_BRIDGE="{fake_bridge}"')
+        fixture.write_text(source.replace('\ncase "$MODE" in\n', injection + '\ncase "$MODE" in\n', 1))
+        with patch.dict(os.environ, {"TEST_PREFLIGHT_RC": "75"}):
+            for command in (("run-worker", "sol"), ("run-reviewer",), ("run-plan-audit",)):
+                process = self.run_cli("sh", fixture, *command, target, prompt)
+                self.assertEqual(process.returncode, 75, process.stderr)
+        process = self.run_cli("sh", fixture, "run-reviewer", target, prompt)
+        self.assertEqual(process.returncode, 78, process.stderr)
+        self.assertIn("REVIEW_BLOCKED", process.stderr)
+        events = self.local_events()
+        self.assertEqual([(e["action"], e["exit_code"]) for e in events], [
+            ("sol_worker_run", 75), ("reviewer_run", 75), ("plan_audit_run", 75), ("reviewer_run", 78),
+        ])
+        for event in events[:3]:
+            self.assert_local_only(event, "preflight: private-preflight-root")
+        self.assert_local_only(events[-1], "REVIEW_BLOCKED")
+        with patch.dict(os.environ, {"TEST_PREFLIGHT_RC": "71", "TEST_LOG_FAIL": "1"}):
+            process = self.run_cli("sh", fixture, "run-plan-audit", target, prompt)
+        self.assertEqual(process.returncode, 71, process.stderr)
+        self.assertEqual(self.local_events(), events)
+
+
+class TestGatewayDiagnostics(Scratch, unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        super().setUp()
+        self.engine = gateway.GatewayEngine(self.root, desktop_port=0, bridge_port=0)
+        self.addCleanup(self.engine._executor.shutdown)
+        self.log = self.root / "gateway.log"
+        self.engine._probe_lock = asyncio.Lock()
+        self.a = gateway.UpstreamCandidate("xingyun", "X", "127.0.0.1", 10000, "socks5h", "unit")
+        self.b = gateway.UpstreamCandidate("clash", "C", "127.0.0.1", 10001, "socks5h", "unit")
+
+    def rows(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def health(self, candidate, eligible=True, loc="SG", reason="ok"):
+        return gateway.UpstreamHealth(candidate, eligible=eligible, loc=loc, reason=reason, verified_at=time.monotonic())
+
+    async def refresh(self, *results):
+        with (patch.object(gateway, "discover_upstreams", return_value=[h.candidate for h in results]),
+              patch.object(gateway, "probe_single_upstream_sync", side_effect=lambda cand, *_: next(
+                  h for h in results if h.candidate == cand
+              ))):
+            await self.engine.refresh_probes()
+
+    async def test_probe_failure_changes_all_unavailable_and_geography_revocation(self):
+        await self.refresh(self.health(self.a), self.health(self.b))
+        self.assertFalse(self.log.exists())
+        failed = self.health(self.b, eligible=False, reason="trace_curl_rc_7")
+        await self.refresh(self.health(self.a), failed)
+        await self.refresh(self.health(self.a), failed)
+        self.assertEqual([(row["event"], row["detail"]) for row in self.rows()], [
+            ("probe_failed", {"clash": "trace_curl_rc_7"}),
+        ])
+        blocked = self.health(self.a, eligible=False, loc="US", reason="geo_blocked_loc_US")
+        await self.refresh(blocked, failed)
+        await self.refresh(blocked, failed)
+        await self.refresh()
+        self.assertEqual([row["event"] for row in self.rows()], [
+            "probe_failed", "probe_failed", "epoch_eviction", "probe_failed", "probe_failed",
+        ])
+        self.assertTrue(self.rows()[2]["detail"]["geo_revoked"])
+        self.assertEqual(self.rows()[-1]["detail"], {"reason": "no_upstreams_discovered"})
+
+    async def test_websocket_degrade_evictions_and_inflight_cancellations(self):
+        self.engine.health_map[self.a.name] = self.health(self.a, loc="AU")
+        self.assertEqual(self.engine._bump_epoch_and_evict_locked(), 0)
+        self.assertFalse(self.log.exists())
+        self.engine.mark_ws_degraded(self.a.name)
+        self.assertGreater(self.engine.health_map[self.a.name].degraded_until, time.monotonic())
+        writer = Mock()
+        self.engine.inflight_dials[3] = gateway.InflightDial(3, "bridge", self.a.name, self.engine.epoch)
+        self.engine.active_tunnels[4] = gateway.ActiveTunnel(4, "bridge", self.a.name, writer, writer)
+        self.engine.set_policy(allow_countries=["SG"])
+        self.assertTrue(self.engine.inflight_dials[3].cancelled)
+        self.assertNotIn(4, self.engine.active_tunnels)
+        writer.close.assert_called()
+        self.engine._bump_epoch_and_evict_locked()
+        degraded, evicted = self.rows()
+        self.assertEqual((degraded["event"], degraded["detail"]), ("ws_degraded", {"upstreams": [self.a.name]}))
+        self.assertEqual(evicted["event"], "epoch_eviction")
+        self.assertEqual(evicted["detail"], {
+            "epoch": evicted["detail"]["epoch"], "evicted": 1, "cancelled_dials": 1, "geo_revoked": True,
+        })
+
+    async def request(self, wire):
+        reader = asyncio.StreamReader()
+        reader.feed_data(wire)
+        reader.feed_eof()
+        writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+        await self.engine.handle_data_client("bridge", reader, writer)
+        return b"".join(call.args[0] for call in writer.write.call_args_list)
+
+    async def test_protocol_rejections_and_normal_connect_and_selfcheck(self):
+        self.engine.health_map[self.a.name] = self.health(self.a)
+        self.enterContext(patch.object(self.engine, "_ensure_active_refresh_loop"))
+        with (patch.object(gateway, "dial_upstream_tunnel", new=AsyncMock(
+                  return_value=(asyncio.StreamReader(), Mock(wait_closed=AsyncMock())))),
+              patch.object(self.engine, "_bidirectional_splice", new=AsyncMock())):
+            reply = await self.request(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+            self.assertIn(b"200 Connection Established", reply)
+        token = self.engine.issue_selfcheck_tokens()["bridge"]
+        check = b"CONNECT gateway-selfcheck.invalid:443 HTTP/1.1\r\nX-Gateway-Token: "
+        self.assertIn(b"200 GatewaySelfCheckOK", await self.request(check + token.encode() + b"\r\n\r\n"))
+        self.assertEqual(await self.request(b""), b"")
+        self.assertFalse(self.log.exists())
+        for wire, reason in (
+            (b"GET / HTTP/1.1\r\n", "http_405"),
+            (b"CONNECT example.com HTTP/1.1\r\n\r\n", "http_400"),
+            (b"CONNECT 192.0.2.1:443 HTTP/1.1\r\n\r\n", "ip_literal_forbidden"),
+            (b"CONNECT 198.18.1.2:443 HTTP/1.1\r\n\r\n", "fake_ip_forbidden"),
+            (b"CONNECT example.com:0 HTTP/1.1\r\n\r\n", "invalid_port"),
+            (b"CONNECT bad.invalid:443 HTTP/1.1\r\n\r\n", "invalid_domain"),
+            (check + b"private-token\r\n\r\n", "invalid_selfcheck"),
+            (b"\x05\x01\x02", "socks_auth_method"),
+            (b"\x05\x01\x00\x05\x02\x00\x03", "socks_command"),
+            (b"\x05\x01\x00\x05\x01\x00\x01", "ip_literal_forbidden"),
+            (b"\x05", "malformed_request"),
+        ):
+            with self.subTest(reason=reason):
+                await self.request(wire)
+                row = self.rows()[-1]
+                self.assertEqual((row["event"], row["detail"]), (
+                    "protocol_rejected", {"role": "bridge", "reason": reason},
+                ))
+        self.assertEqual(len(self.rows()), 11)
+        self.assertNotIn("private-token", self.log.read_text())
+
+    async def test_log_rotation_keeps_complete_rows_and_rejects_symlink(self):
+        self.log.write_text("")
+        self.log.chmod(0o644)
+        for index in range(16):
+            gateway.append_gateway_error_log(self.root, "unit", {"index": index, "message": "line\n" + "x" * 20000})
+        self.assertEqual(stat.S_IMODE(self.log.stat().st_mode), 0o600)
+        self.assertLessEqual(self.log.stat().st_size, 262144)
+        indices = [row["detail"]["index"] for row in self.rows()]
+        self.assertEqual(indices, list(range(3, 16)))
+        gateway.append_gateway_error_log(self.root, "oversized", "故" * 262144)
+        self.assertEqual(self.rows()[-1]["event"], "oversized")
+        self.assertLessEqual(self.log.stat().st_size, 262144)
+        victim = self.root / "victim"
+        victim.write_text("untouched")
+        self.log.unlink()
+        self.log.symlink_to(victim)
+        gateway.append_gateway_error_log(self.root, "should_not_write")
+        self.assertTrue(self.log.is_symlink())
+        self.assertEqual(victim.read_text(), "untouched")
+
+
+if __name__ == "__main__":
+    unittest.main()

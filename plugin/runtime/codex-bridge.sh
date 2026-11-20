@@ -344,22 +344,27 @@ PY
 prepare_gateway_and_codex_home() {
   PREFLIGHT_SID="${1:-none}"
   [ -n "$PREFLIGHT_SID" ] || PREFLIGHT_SID="none"
+  PREFLIGHT_REASON="codex_home_preflight_failed"
   BUDGET_MS="${CODEX_GATEWAY_BUDGET_MS:-8000}"
 
   if ! GW_OUT=$(python3 -B "$GATEWAY_PY" ensure-running --budget-ms "$BUDGET_MS" --require-ready-port bridge 2>&1); then
-    REASON=$(printf '%s' "$GW_OUT" | python3 -c 'import json,sys
+    PREFLIGHT_REASON=$(printf '%s' "$GW_OUT" | python3 -c 'import json,sys
 raw=sys.stdin.read().strip()
 try:
     d=json.loads(raw.splitlines()[-1])
     print(d.get("error_code") or "gateway_preflight_failed")
 except Exception:
     print("gateway_preflight_failed")' 2>/dev/null || echo "gateway_preflight_failed")
-    echo "[CODEX_UPSTREAM_TIMEOUT] Aborted before session start: phase=preflight reason=$REASON session_id=$PREFLIGHT_SID" >&2
+    echo "[CODEX_UPSTREAM_TIMEOUT] Aborted before session start: phase=preflight reason=$PREFLIGHT_REASON session_id=$PREFLIGHT_SID" >&2
     return 75
   fi
 
   EFFECTIVE_CODEX_HOME=$(python3 -B "$SCRIPT_DIR/bbx_pool_home.py" prepare "$CODEX_EXE" "${CODEX_HOME:-}" "$GW_OUT") || return $?
   export CODEX_HOME="$EFFECTIVE_CODEX_HOME"
+}
+
+record_bridge_event() {
+  python3 -B "$POOL_BRIDGE" bridge-event --action "$1" --rc "$2" --workspace "$3" --diag="$4" || true
 }
 
 dir_tree_snapshot() {
@@ -510,6 +515,7 @@ except (OSError, ValueError):
     PREFLIGHT_RC=0
     prepare_gateway_and_codex_home "${SESSION_ID:-none}" || PREFLIGHT_RC=$?
     if [ "$PREFLIGHT_RC" -ne 0 ]; then
+      record_bridge_event "${TIER}_worker_run" "$PREFLIGHT_RC" "$WT_REAL" "preflight: $PREFLIGHT_REASON"
       write_worker_anomaly "$TASK_TMP_REAL" "$WT_META_JSON" \
         "$VALIDATED_DISPATCH" preflight "$PREFLIGHT_RC" "$SESSION_ID" || exit "$PREFLIGHT_RC"
       exit "$PREFLIGHT_RC"
@@ -659,7 +665,14 @@ PY
       } > "$REVIEW_TMP/plan.md"
       PROMPT_FILE="$REVIEW_TMP/plan.md"
     fi
-    prepare_gateway_and_codex_home "${SESSION_ID:-none}"
+    REVIEW_ACTION="reviewer_run"
+    [ "$ROLE" != "plan-audit" ] || REVIEW_ACTION="plan_audit_run"
+    PREFLIGHT_RC=0
+    prepare_gateway_and_codex_home "${SESSION_ID:-none}" || PREFLIGHT_RC=$?
+    if [ "$PREFLIGHT_RC" -ne 0 ]; then
+      record_bridge_event "$REVIEW_ACTION" "$PREFLIGHT_RC" "$TARGET_REAL" "preflight: $PREFLIGHT_REASON"
+      exit "$PREFLIGHT_RC"
+    fi
     SNAP_BEFORE=$(dir_tree_snapshot "$TARGET_REAL")
     set -- --codex "$CODEX_EXE" --role "$ROLE" --cwd "$TARGET_REAL" --session "$SESSION_ID" \
       --prompt "$PROMPT_FILE" --output "$REVIEW_TMP/final" --sid-out "$REVIEW_TMP/session"
@@ -669,6 +682,7 @@ PY
     SNAP_AFTER=$(dir_tree_snapshot "$TARGET_REAL")
     if [ "$SNAP_BEFORE" != "$SNAP_AFTER" ]; then
       echo "REVIEW_BLOCKED: 只读评审期间检测到目录状态变化，判定隔离失效！" >&2
+      record_bridge_event "$REVIEW_ACTION" 78 "$TARGET_REAL" "REVIEW_BLOCKED"
       exit 78
     fi
     if [ -f "$REVIEW_TMP/session" ]; then

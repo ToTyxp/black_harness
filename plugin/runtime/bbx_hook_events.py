@@ -104,6 +104,8 @@ def _script_command(cmd):
 def classify_bridge_outcome(rc, err_str="") -> tuple[bool, str]:
     if rc == 0:
         return False, "NONE"
+    if rc == 73:
+        return True, "APPROVAL_GRAYZONE_ESCALATION"
     if rc == 79:
         return True, "SOL_COMPACTION_ESCALATION"
     if rc == 75 or "CODEX_UPSTREAM_TIMEOUT" in (err_str or ""):
@@ -113,6 +115,13 @@ def classify_bridge_outcome(rc, err_str="") -> tuple[bool, str]:
 
 def post_tool_exit(response, payload_exit):
     return response.get("exitCode", payload_exit) if isinstance(response, dict) else payload_exit
+
+
+def post_tool_diagnostic(response):
+    values = (response.get(key) for key in ("stderr", "error", "output", "message")) if isinstance(
+        response, dict
+    ) else (response,)
+    return next((text[:4096] for value in values if isinstance(value, str) and (text := value.strip())), "")
 
 
 def classify_post_tool(tool_name: str, args: dict, err_str: str, reported_exit=None) -> tuple[str, str, int, bool, str]:
@@ -144,8 +153,12 @@ def classify_post_tool(tool_name: str, args: dict, err_str: str, reported_exit=N
                     act = "plan_audit_run"
                 elif subcommand == "probe":
                     act = "pool_probe"
-            elif comp == "worktree" and rc == 0:
-                act = {"recast": "recast_worktree", "land-agile": "agile_land"}.get(subcommand, act)
+            elif comp == "worktree":
+                act = {
+                    "child-create": "child_create", "stage-agile": "stage_agile", "land-batch": "land_batch",
+                    "child-merge": "child_merge", "salvage-steps": "salvage_steps",
+                    "recast": "recast_worktree", "land-agile": "agile_land",
+                }.get(subcommand, act)
 
     if rc == 0 and tool_name in DIRECT_EDIT_TOOLS:
         path_arg = str(args.get("Path") or args.get("TargetFile") or "")
