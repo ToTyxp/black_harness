@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any, Dict, List
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -242,220 +243,17 @@ def _safe_script_json(obj: Any) -> str:
     )
 
 
+def _render_html(filename: str, status: Dict[str, Any]) -> str:
+    template = Path(SCRIPT_DIR).parent / "sidecars" / "bbx_panel" / filename
+    return template.read_text(encoding="utf-8").replace("__BBX_STATUS_JSON__", _safe_script_json(status), 1)
+
+
 def build_inline_html(status: Dict[str, Any]) -> str:
-    data_json = _safe_script_json(status)
-    return """<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="UTF-8" />
-  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
-</head>
-<body class="bg-transparent text-[var(--foreground)] antialiased p-0 m-0">
-  <div class="py-2 space-y-2.5 text-xs select-none">
-    <div class="flex items-center justify-between gap-3 pb-2 border-b border-[var(--card-border)]">
-      <div class="flex items-center gap-2 min-w-0">
-        <span class="font-semibold truncate" id="wsTitle"></span>
-        <span class="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[var(--secondary)] text-[var(--secondary-foreground)]" id="shaTag"></span>
-      </div>
-      <div class="flex items-center gap-2 shrink-0">
-        <span id="modeBadge" class="px-2 py-0.5 rounded font-mono text-[11px]"></span>
-      </div>
-    </div>
-
-    <div class="grid grid-cols-3 gap-2">
-      <div class="rounded border border-[var(--card-border)] p-2 space-y-0.5">
-        <div class="text-[11px] text-[var(--muted-foreground)]">当前项目运行档位</div>
-        <div id="modeText" class="font-medium"></div>
-        <div id="modeHint" class="text-[11px] text-[var(--muted-foreground)]"></div>
-      </div>
-      <div class="rounded border border-[var(--card-border)] p-2 space-y-0.5">
-        <div class="text-[11px] text-[var(--muted-foreground)]">后台零外泄巡检</div>
-        <div id="timerText" class="font-medium"></div>
-        <div id="cfgHint" class="text-[11px] text-[var(--muted-foreground)]"></div>
-      </div>
-      <div class="rounded border border-[var(--card-border)] p-2 space-y-0.5">
-        <div class="text-[11px] text-[var(--muted-foreground)]">黑盒地图</div>
-        <div id="atlasText" class="font-medium"></div>
-        <div id="ticketHint" class="text-[11px] text-[var(--muted-foreground)]"></div>
-      </div>
-    </div>
-
-    <div class="pt-1 border-t border-[var(--card-border)] space-y-1.5">
-      <div class="flex items-center justify-between text-[11px] text-[var(--muted-foreground)]">
-        <span>精简人工入口（编码与门禁由编队自动闭环）：</span>
-        <span id="copyNotice" class="font-mono text-[var(--success)]"></span>
-      </div>
-      <div id="cmdGrid" class="grid grid-cols-2 gap-1.5"></div>
-    </div>
-  </div>
-  <script>
-    const S = """ + data_json + """;
-    document.getElementById('wsTitle').textContent = 'BBX V7 · ' + S.workspace_name;
-    document.getElementById('shaTag').textContent = 'B0:' + S.release_sha;
-
-    const eff = S.effective_mode;
-    const modeBadge = document.getElementById('modeBadge');
-    const labelMap = { agile: '⚡ 敏捷 MVP 档', strict: '🛡 严谨契约档', paused: '◐ 本项目已暂停' };
-    modeBadge.textContent = labelMap[eff] || eff;
-    modeBadge.className = 'px-2 py-0.5 rounded font-mono text-[11px] bg-[var(--secondary)] ' + (eff === 'paused' ? 'text-[var(--warning)]' : 'text-[var(--success)]');
-
-    document.getElementById('modeText').textContent = eff === 'paused' ? ('已暂停 (原档: ' + S.governance_mode + ')') : (eff === 'agile' ? '敏捷编队直合 (默认)' : '严格契约与裸库 CAS');
-    document.getElementById('modeHint').textContent = eff === 'paused' ? '发 /bbx-panel resume 恢复' : ('发 /bbx-panel ' + (S.governance_mode === 'agile' ? 'strict' : 'agile') + ' 切档');
-
-    document.getElementById('timerText').textContent = S.timer_installed ? 'launchd 定时已激活' : '手动按需巡检模式';
-    document.getElementById('cfgHint').textContent = 'SMTP: ' + (S.smtp_configured ? '已配' : '待填') + ' · API: ' + (S.api_configured ? '已配' : '本地兜底');
-
-    document.getElementById('atlasText').textContent = '已登记 ' + S.atlas_modules.length + ' 个黑盒模块';
-    document.getElementById('ticketHint').textContent = '异常工单后台静默邮件通知';
-
-    const quickActions = [
-      { cmd: '/bbx-panel', label: '控制台 / 切档开关' },
-      { cmd: '/bbx-plan-max', label: 'Astra 重装审计划' },
-    ];
-    const grid = document.getElementById('cmdGrid');
-    quickActions.forEach(item => {
-      const btn = document.createElement('button');
-      btn.className = 'px-2 py-1.5 rounded border border-[var(--card-border)] hover:bg-[var(--secondary)] text-left transition cursor-pointer flex flex-col';
-      const top = document.createElement('span');
-      top.className = 'font-mono font-medium text-[var(--primary)] truncate';
-      top.textContent = item.cmd;
-      const sub = document.createElement('span');
-      sub.className = 'text-[11px] text-[var(--muted-foreground)] truncate';
-      sub.textContent = item.label;
-      btn.appendChild(top);
-      btn.appendChild(sub);
-      btn.onclick = () => {
-        if (navigator.clipboard) navigator.clipboard.writeText(item.cmd);
-        document.getElementById('copyNotice').textContent = '已复制: ' + item.cmd;
-      };
-      grid.appendChild(btn);
-    });
-  </script>
-</body>
-</html>
-"""
+    return _render_html("inline.html", status)
 
 
 def build_side_pane_html(status: Dict[str, Any]) -> str:
-    data_json = _safe_script_json(status)
-    return """<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="UTF-8" />
-  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
-</head>
-<body class="bg-[var(--background)] text-[var(--foreground)] antialiased p-4 space-y-4 text-xs">
-  <div class="rounded-lg border border-[var(--border)] bg-[var(--card)] p-3.5 space-y-3">
-    <div class="flex items-center justify-between">
-      <div>
-        <div class="text-sm font-semibold" id="hdrTitle"></div>
-        <div class="text-[11px] text-[var(--muted-foreground)] font-mono" id="hdrSub"></div>
-      </div>
-      <span id="hdrMode" class="px-2.5 py-1 rounded font-mono text-xs"></span>
-    </div>
-
-    <div class="flex gap-1.5 pt-2 border-t border-[var(--border)]">
-      <button onclick="showTab('atlas')" id="tab-atlas" class="px-3 py-1.5 rounded font-medium cursor-pointer"></button>
-      <button onclick="showTab('cmds')" id="tab-cmds" class="px-3 py-1.5 rounded font-medium cursor-pointer"></button>
-    </div>
-  </div>
-
-  <div id="view-atlas" class="space-y-2.5"></div>
-  <div id="view-cmds" class="hidden space-y-2"></div>
-
-  <script>
-    const S = """ + data_json + """;
-    const eff = S.effective_mode;
-    document.getElementById('hdrTitle').textContent = 'BBX V7 实时控制台 · ' + S.workspace_name;
-    document.getElementById('hdrSub').textContent = 'B0=' + S.release_sha + ' · epoch=' + S.mode_epoch + ' · ' + S.generated_at;
-
-    const hdrMode = document.getElementById('hdrMode');
-    const modeNames = { agile: '⚡ 敏捷 MVP 档', strict: '🛡 严谨契约档', paused: '◐ 已暂停' };
-    hdrMode.textContent = modeNames[eff] || eff;
-    hdrMode.className = 'px-2.5 py-1 rounded font-mono text-xs bg-[var(--secondary)] ' + (eff === 'paused' ? 'text-[var(--warning)]' : 'text-[var(--success)]');
-
-    document.getElementById('tab-atlas').textContent = '黑盒活地图 (' + S.atlas_modules.length + ')';
-    document.getElementById('tab-cmds').textContent = '人工指令 (' + S.slash_commands.length + ')';
-
-    const atlasRoot = document.getElementById('view-atlas');
-    if (S.atlas_modules.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'rounded-lg border border-[var(--border)] bg-[var(--card)] p-4 text-[var(--muted-foreground)]';
-      empty.textContent = '当前项目处于轻量敏捷模式，尚未创建多模块 openspec/atlas.md。提出需求后主控将自动调度 Carbon+Sol 编队。';
-      atlasRoot.appendChild(empty);
-    } else {
-      S.atlas_modules.forEach(m => {
-        const card = document.createElement('div');
-        card.className = 'rounded-lg border border-[var(--border)] bg-[var(--card)] p-3 space-y-1.5';
-        const top = document.createElement('div');
-        top.className = 'flex items-center justify-between';
-        const name = document.createElement('span');
-        name.className = 'font-mono font-semibold text-xs';
-        name.textContent = m.module_id;
-        const st = document.createElement('span');
-        st.className = 'px-2 py-0.5 rounded bg-[var(--secondary)] text-[11px]';
-        st.textContent = m.status;
-        top.appendChild(name);
-        top.appendChild(st);
-
-        const r1 = document.createElement('div');
-        r1.textContent = '只管：' + m.only_does;
-        const r2 = document.createElement('div');
-        r2.className = 'text-[var(--muted-foreground)]';
-        r2.textContent = '不管：' + m.never_does;
-        const r3 = document.createElement('div');
-        r3.className = 'font-mono text-[11px] text-[var(--muted-foreground)] pt-1 border-t border-[var(--border)]';
-        r3.textContent = '链路：' + m.flow;
-
-        card.appendChild(top);
-        card.appendChild(r1);
-        card.appendChild(r2);
-        card.appendChild(r3);
-        atlasRoot.appendChild(card);
-      });
-    }
-
-    const cmdsRoot = document.getElementById('view-cmds');
-    S.slash_commands.forEach(c => {
-      const row = document.createElement('div');
-      row.className = 'rounded-lg border border-[var(--border)] bg-[var(--card)] p-3 flex items-start justify-between gap-3';
-      const left = document.createElement('div');
-      left.className = 'space-y-1';
-      const title = document.createElement('div');
-      title.className = 'font-mono font-semibold text-[var(--primary)]';
-      title.textContent = c.cmd + ' · ' + c.label;
-      const desc = document.createElement('div');
-      desc.className = 'text-[var(--muted-foreground)]';
-      desc.textContent = c.desc;
-      left.appendChild(title);
-      left.appendChild(desc);
-
-      const copyBtn = document.createElement('button');
-      copyBtn.className = 'px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--secondary)] shrink-0 cursor-pointer';
-      copyBtn.textContent = '复制';
-      copyBtn.onclick = () => {
-        if (navigator.clipboard) navigator.clipboard.writeText(c.cmd);
-        copyBtn.textContent = '已复制';
-        setTimeout(() => { copyBtn.textContent = '复制'; }, 1200);
-      };
-      row.appendChild(left);
-      row.appendChild(copyBtn);
-      cmdsRoot.appendChild(row);
-    });
-
-    function showTab(tab) {
-      ['atlas', 'cmds'].forEach(k => {
-        document.getElementById('view-' + k).className = (k === tab) ? 'space-y-2.5' : 'hidden';
-        document.getElementById('tab-' + k).className = (k === tab)
-          ? 'px-3 py-1.5 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)] cursor-pointer'
-          : 'px-3 py-1.5 rounded font-medium bg-[var(--secondary)] text-[var(--secondary-foreground)] cursor-pointer';
-      });
-    }
-    showTab('atlas');
-  </script>
-</body>
-</html>
-"""
+    return _render_html("pane.html", status)
 
 
 def build_parser() -> argparse.ArgumentParser:
