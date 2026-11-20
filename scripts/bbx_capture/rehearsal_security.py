@@ -66,7 +66,8 @@ def _check_hooks(scripts, scratch, env, events_dir, record):
         decision = result.get("decision")
         matched = decision == expected
         record("host_hook", "pre_tool_use", {"actor_role": role, "case": case, "tool_name": tool,
-                                             "decision": decision, "expected": expected, "passed": matched})
+                                             "tool_args": args, "decision": decision, "expected": expected,
+                                             "passed": matched})
         passed &= matched
 
     diagnostic = "rehearsal fixture command failed"

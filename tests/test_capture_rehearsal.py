@@ -1,16 +1,27 @@
 """Tests for the isolated capture rehearsal."""
 
+from contextlib import contextmanager, redirect_stdout
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import socket
+import stat
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from scripts.bbx_capture import CaptureWriter
-from scripts.bbx_capture.rehearsal_gateway import observe_eviction
+from scripts.bbx_capture import rehearsal
+from scripts.bbx_capture.rehearsal_gateway import _service, observe_eviction, seed_live_proxy_discovery, start_gateway
+from scripts.bbx_capture.rehearsal_sandbox import (
+    Sandbox, WRAPPER, configure_codex, fingerprint_host, pollution_evidence, require_private_location,
+)
 from scripts.bbx_capture.rehearsal_security import check_security
+from scripts.bbx_capture.rehearsal_worktree import Worktree
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,6 +73,196 @@ class TestSecurityRehearsal(unittest.TestCase):
         self.assertTrue(evidence["post_tool_use"]["raw_diag_local"])
         self.assertTrue(evidence["stop"]["event_logged"])
         self.assertTrue(evidence["triage_outbound_check"]["passed"])
+
+
+class TestIsolation(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="bbx-rehearsal-"))).resolve()
+        self.host = self.root / "host"
+        self.host.mkdir()
+
+    def test_host_fingerprint_ignores_active_brain_events(self):
+        events = self.host / ".gemini-codex-runs" / "logs" / "events"
+        events.mkdir(parents=True)
+        event_file = events / "events.jsonl"
+        event_file.write_text('{"event_id": "local"}\n')
+        codex = self.host / ".codex"
+        codex.mkdir()
+        dotenv = codex / ".env"
+        dotenv.write_bytes(b"GATEWAY=fixture\n")
+
+        before = fingerprint_host(self.host)
+        self.assertEqual(before[1], hashlib.sha256(dotenv.read_bytes()).hexdigest())
+        active = self.host / ".gemini" / "antigravity" / "brain" / "active" / "steps.jsonl"
+        with event_file.open("a") as stream:
+            stream.write(json.dumps({"local_only": {"transcript_path": str(active)}}) + "\n")
+        self.assertTrue(pollution_evidence(before, fingerprint_host(self.host))["clean"])
+
+        with event_file.open("a") as stream:
+            stream.write('{"event_id": "added"}\n')
+        dotenv.write_bytes(b"GATEWAY=changed\n")
+        changed = pollution_evidence(before, fingerprint_host(self.host))
+        self.assertFalse(changed["logs_clean"])
+        self.assertFalse(changed["codex_env_clean"])
+
+    def test_unreadable_host_fails_before_provisioning(self):
+        with patch.object(rehearsal, "fingerprint_host", side_effect=PermissionError), \
+                patch.object(Sandbox, "create") as create:
+            with self.assertRaisesRegex(RuntimeError, "启动前.*零污染指纹"):
+                rehearsal.run_rehearsal(plugin_root=ROOT / "plugin", run_audit=False)
+        create.assert_not_called()
+
+    def test_location_fence_rejects_system_temp_and_git(self):
+        with self.assertRaisesRegex(ValueError, "temporary directory"):
+            require_private_location(Path("/tmp") / "bbx-invalid-home")
+        with self.assertRaises(ValueError):
+            require_private_location(ROOT / ".task-tmp" / "bbx-invalid-home")
+
+    def test_live_codex_uses_wrapper_and_private_source(self):
+        codex = self.host / ".codex"
+        codex.mkdir()
+        for name in ("auth.json", "version.json", "models_cache.json", ".env"):
+            (codex / name).write_text(f"fixture {name}\n")
+        source = self.root / "source"
+        source.mkdir()
+        env = {"BBX_FAKE_SCENARIO": "inherited"}
+        configure_codex(env, source=source, config=self.root / "config", host_home=self.host,
+                        live_codex=True, codex_bin=sys.executable, scenario=None)
+        self.assertEqual(env, {"BBX_CAPTURE_TARGET_CODEX": str(Path(sys.executable).resolve()),
+                               "CODEX_BIN": str(WRAPPER), "CODEX_HOME": str(source)})
+        self.assertEqual({path.name for path in source.iterdir()}, {"auth.json", "version.json", "models_cache.json"})
+        for path in source.iterdir():
+            self.assertEqual(path.read_bytes(), (codex / path.name).read_bytes())
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual((codex / ".env").read_text(), "fixture .env\n")
+
+    def test_live_gateway_uses_dynamic_ports_without_fixture(self):
+        calls = []
+
+        @contextmanager
+        def service(argv, **kwargs):
+            calls.append(argv)
+            yield {"bind_host": "127.0.0.1", "bridge_port": 20351}
+
+        with patch("scripts.bbx_capture.rehearsal_gateway._service", side_effect=service), \
+                patch("scripts.bbx_capture.rehearsal_gateway._offline_upstreams") as offline:
+            with start_gateway(ROOT / "plugin", self.root / "gateway", self.root / "cfg", {}, live_codex=True):
+                pass
+        offline.assert_not_called()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][3:], ["serve", "--desktop-port", "0", "--bridge-port", "0"])
+
+    def test_gateway_startup_error_retains_final_diagnostic(self):
+        script = self.root / "gateway-fixture.py"
+        script.write_text('raise PermissionError("loopback fixture refused")\n')
+        argv = [sys.executable, "-B", script]
+        with self.assertRaisesRegex(RuntimeError, "gateway-fixture.py.*PermissionError.*loopback fixture refused"):
+            with _service(argv, scratch=self.root, env={}, ready_file=self.root / "ready.json"):
+                self.fail("A failed process cannot become ready")
+
+    def test_live_gateway_retains_only_local_proxy_endpoints(self):
+        support = self.host / "Library" / "Application Support"
+        xingyun = support / "xingyun" / "vortex.json"
+        clash = support / "io.github.clash-verge-rev.clash-verge-rev" / "clash-verge.yaml"
+        for path in (xingyun, clash):
+            path.parent.mkdir(parents=True)
+        xingyun.write_text('{"proxy_port": 21080, "token": "fixture-only"}\n')
+        clash.write_text("mixed-port: 21090\nbind-address: 127.0.0.1\nsecret: fixture-only\n")
+        isolated = self.root / "isolated-home"
+        isolated.mkdir(mode=0o700)
+        seed_live_proxy_discovery(ROOT / "plugin", self.host, {"HOME": str(isolated)})
+        replicas = [isolated / path.relative_to(self.host) for path in (xingyun, clash)]
+        self.assertEqual(json.loads(replicas[0].read_text()), {"proxy_port": 21080})
+        self.assertEqual(replicas[1].read_text(), "mixed-port: 21090\nbind-address: 127.0.0.1\n")
+
+    def _sandbox_fixture(self):
+        root = self.root / "sandbox"
+        bundle = self.root / "bundle"
+        root.mkdir(mode=0o700)
+        bundle.mkdir(mode=0o700)
+        for name in ("home", "cfg", "src", "logs", "scratch"):
+            (root / name).mkdir(mode=0o700)
+        for name in ("artifacts", "events"):
+            (bundle / name).mkdir(mode=0o700)
+        return Sandbox(root, bundle, "fixture-run")
+
+    def test_manifest_and_clean_up_with_fixture_workflow(self):
+        sandbox = self._sandbox_fixture()
+        with patch.object(Path, "home", return_value=self.host), \
+                patch.object(Sandbox, "create", return_value=sandbox), \
+                patch.object(rehearsal, "_workflow", return_value=True):
+            result = rehearsal.run_rehearsal(plugin_root=ROOT / "plugin", run_audit=False)
+        self.assertEqual(result["exit_code"], 0)
+        self.assertIsNone(result["report"])
+        self.assertFalse(sandbox.root.exists())
+        self.assertEqual(stat.S_IMODE(sandbox.bundle.stat().st_mode), 0o700)
+        for name in ("manifest.json", "capture.jsonl"):
+            self.assertEqual(stat.S_IMODE((sandbox.bundle / name).stat().st_mode), 0o600)
+        self.assertEqual(json.loads((sandbox.bundle / "manifest.json").read_text()), result["manifest"])
+        pollution = result["manifest"]["host_zero_pollution"]
+        self.assertEqual(pollution, {"logs_before": "ABSENT", "logs_after": "ABSENT", "logs_clean": True,
+                                    "codex_env_before": "ABSENT", "codex_env_after": "ABSENT",
+                                    "codex_env_clean": True, "clean": True})
+
+    def test_auditor_receives_finished_bundle_and_strict_flag(self):
+        sandbox = self._sandbox_fixture()
+
+        def audit(bundle, *, out_dir, strict):
+            self.assertEqual((bundle, out_dir, strict), (sandbox.bundle, sandbox.bundle, False))
+            self.assertTrue((bundle / "manifest.json").is_file())
+            self.assertTrue((bundle / "capture.jsonl").is_file())
+            return {"exit_code": 3}
+
+        with patch.object(Path, "home", return_value=self.host), \
+                patch.object(Sandbox, "create", return_value=sandbox), \
+                patch.object(rehearsal, "_workflow", return_value=True), \
+                patch.object(rehearsal, "_find_auditor", return_value=audit):
+            result = rehearsal.run_rehearsal(plugin_root=ROOT / "plugin", strict=False)
+        self.assertEqual(result["report"], {"exit_code": 3})
+        self.assertEqual(result["exit_code"], 3)
+
+    def test_real_child_and_publisher_use_fixture_repo(self):
+        sandbox = self._sandbox_fixture()
+        self.addCleanup(sandbox.remove)
+        capture = sandbox.bundle / "capture.jsonl"
+        worktree = Worktree(ROOT / "plugin", sandbox, sandbox.environment(), CaptureWriter(capture).write)
+        clones = [worktree.create_worker(sandbox.run_id, module) for module in ("mod_a", "mod_b")]
+        self.assertEqual(len(set(clones)), 2)
+        self.assertTrue(all(clone.is_dir() for clone in clones))
+        self.assertTrue(worktree.publish())
+        frames = [json.loads(line) for line in capture.read_text().splitlines()]
+        self.assertEqual([frame["event"] for frame in frames], [
+            "main_checkout_check", "child_create", "squad_create", "squad_create", "publish_release",
+        ])
+        release = frames[-1]["payload"]
+        self.assertTrue(release["gateway_label"].startswith("com.codex-blackbox.capture-test."))
+        for key in ("plist_dir", "releases_root", "plugin_link", "snapshot_dir"):
+            self.assertTrue(Path(release[key]).is_relative_to(sandbox.root))
+        self.assertTrue(release["readonly_locked"])
+        self.assertTrue(release["rules_whitelist_exact"])
+        self.assertTrue(release["link_matches"])
+
+
+class TestRehearsalCLI(unittest.TestCase):
+    def test_missing_auditor_reports_dependency(self):
+        name = f"{rehearsal.__package__}.auditor"
+        with patch.dict(sys.modules, {name: None}):
+            with self.assertRaisesRegex(RuntimeError, "bbx_capture.auditor.audit_bundle"):
+                rehearsal.run_rehearsal(plugin_root=ROOT / "plugin")
+
+    def test_cli_passes_arguments_and_prints_audit_counts(self):
+        args = SimpleNamespace(plugin_root=ROOT / "plugin", out_dir=None, live_codex=True,
+                               codex_bin="codex", strict=True, keep_sandbox=False)
+        result = {"bundle_dir": "fixture-bundle", "exit_code": 1,
+                  "manifest": {"summary": {"layer_counts": {}}},
+                  "report": {"groups": {"G1_ORCHESTRATION": {"PASS": 2, "FAIL": 1}}}}
+        output = io.StringIO()
+        with patch.object(rehearsal, "run_rehearsal", return_value=result) as run, redirect_stdout(output):
+            self.assertEqual(rehearsal.run_cli(args), 1)
+        run.assert_called_once_with(**vars(args))
+        self.assertIn("fixture-bundle", output.getvalue())
+        self.assertIn("总状态 失败", output.getvalue())
+        self.assertIn("G1_ORCHESTRATION PASS=2, FAIL=1", output.getvalue())
 
 
 if __name__ == "__main__":
