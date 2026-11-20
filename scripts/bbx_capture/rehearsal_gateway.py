@@ -37,7 +37,9 @@ print(json.dumps({candidate.name: (candidate.host, candidate.port)
 def observe_eviction(stream):
     try:
         data = stream.recv(1)
-    except ConnectionResetError:
+    except ssl.SSLEOFError:
+        return {"observation": "eof", "evicted": True}
+    except (ConnectionResetError, BrokenPipeError):
         return {"observation": "connection_reset", "evicted": True}
     except TimeoutError:
         return {"observation": "timeout", "evicted": False}
@@ -101,10 +103,10 @@ def _offline_upstreams(scratch, env):
                    capture_output=True, timeout=15)
     state = scratch / "upstream-state.json"
     private_json(state, {
-        "us_fast": {"loc": "US", "colo": "SJC", "delay_ms": 5, "ws_mode": "101"},
+        "us_fast": {"loc": "US", "colo": "SJC", "delay_ms": 5},
         "sg_ws_bad": {"loc": "SG", "colo": "SIN", "delay_ms": 10, "ws_broken": True},
-        "xingyun": {"loc": "SG", "colo": "SIN", "delay_ms": 20, "ws_mode": "101"},
-        "clash": {"loc": "AU", "colo": "SYD", "delay_ms": 140, "ws_mode": "101"},
+        "xingyun": {"loc": "SG", "colo": "SIN", "delay_ms": 20},
+        "clash": {"loc": "AU", "colo": "SYD", "delay_ms": 140},
     })
     endpoints = scratch / "upstream-ports.json"
     script = Path(__file__).with_name("fake_upstream.py")
@@ -201,6 +203,11 @@ class Gateway:
             results.setdefault(payload["upstream"], {})[payload["path"]] = payload["status_code"]
         return results
 
+    def _write_upstream_state(self, state):
+        replacement = self.state.with_suffix(".new")
+        private_json(replacement, state)
+        replacement.replace(self.state)
+
     def check_probe(self, record):
         probe = self.command("probe")
         upstreams = {item["name"]: item for item in probe["upstreams"]}
@@ -210,12 +217,20 @@ class Gateway:
             passed = selected.get("loc") in {"SG", "AU"} and selected.get("wss_ok") is True
         else:
             probe_results = self._probe_http_results()
-            status, accepted = self._websocket_upgrade()
+            # The curl health probe expects the unauthenticated origin response.
+            state = json.loads(self.state.read_bytes())
+            state["xingyun"]["ws_mode"] = "101"
+            self._write_upstream_state(state)
+            try:
+                status, accepted = self._websocket_upgrade()
+            finally:
+                del state["xingyun"]["ws_mode"]
+                self._write_upstream_state(state)
             payload.update(probe_http_status_codes=probe_results, websocket_status_code=status,
                            ws_handshake_101=status == 101, sec_websocket_accept_valid=accepted)
             expected_geo = {"xingyun": ("SG", True), "clash": ("AU", True),
                             "us_fast": ("US", False), "sg_ws_bad": ("SG", False)}
-            passed = status == 101 and accepted and all(
+            passed = probe.get("selected_bridge") == "xingyun" and status == 101 and accepted and all(
                 (upstreams[name]["loc"], upstreams[name]["eligible"]) == expected
                 for name, expected in expected_geo.items()
             )
@@ -263,9 +278,7 @@ class Gateway:
             before = self._echo(stream)
             state = json.loads(self.state.read_text(encoding="utf-8"))
             state["xingyun"]["loc"] = "US"
-            replacement = self.state.with_suffix(".new")
-            private_json(replacement, state)
-            replacement.replace(self.state)
+            self._write_upstream_state(state)
             refreshed = self.command("set-mode", "--mode", "auto", "--probe-now")
             result = observe_eviction(stream)
         with self._connect_tls() as stream:

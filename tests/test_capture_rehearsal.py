@@ -1,12 +1,13 @@
 """Tests for the isolated capture rehearsal."""
 
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import socket
+import ssl
 import stat
 import sys
 import tempfile
@@ -16,6 +17,7 @@ from unittest.mock import Mock, patch
 
 from scripts.bbx_capture import CaptureWriter
 from scripts.bbx_capture import rehearsal
+from scripts.bbx_capture import rehearsal_gateway as gateway_module
 from scripts.bbx_capture.rehearsal_gateway import _service, observe_eviction, seed_live_proxy_discovery, start_gateway
 from scripts.bbx_capture.rehearsal_sandbox import (
     Sandbox, WRAPPER, configure_codex, fingerprint_host, pollution_evidence, require_private_location,
@@ -43,11 +45,75 @@ class TestEvictionObservation(unittest.TestCase):
         reader.recv.side_effect = ConnectionResetError
         self.assertEqual(observe_eviction(reader), {"observation": "connection_reset", "evicted": True})
 
+    def test_tls_eof_and_broken_pipe_count_as_eviction(self):
+        for error, observation in ((ssl.SSLEOFError, "eof"), (BrokenPipeError, "connection_reset")):
+            with self.subTest(error=error):
+                reader = Mock(spec=socket.socket)
+                reader.recv.side_effect = error
+                self.assertEqual(observe_eviction(reader), {"observation": observation, "evicted": True})
+
     def test_other_io_errors_propagate(self):
         reader = Mock(spec=socket.socket)
         reader.recv.side_effect = OSError
         with self.assertRaises(OSError):
             observe_eviction(reader)
+
+
+class TestOfflineGateway(unittest.TestCase):
+    def test_fixture_starts_in_unauthenticated_probe_mode(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(gateway_module.subprocess, "run"), \
+                patch.object(gateway_module, "_service", return_value=nullcontext({"upstreams": []})):
+            scratch = Path(directory)
+            env = {"BBX_CAPTURE_LOG": str(scratch / "capture.jsonl")}
+            with gateway_module._offline_upstreams(scratch, env) as (state, _, _):
+                upstreams = json.loads(state.read_bytes())
+        self.assertTrue(all("ws_mode" not in item for item in upstreams.values()))
+        self.assertIs(upstreams["sg_ws_bad"]["ws_broken"], True)
+
+    def test_probe_separates_upgrade_and_restores_fixture_even_on_error(self):
+        probe = {"upstreams": [
+            {"name": name, "loc": loc, "eligible": eligible}
+            for name, loc, eligible in (("xingyun", "SG", True), ("clash", "AU", True),
+                                        ("us_fast", "US", False), ("sg_ws_bad", "SG", False))
+        ]}
+        initial = {item["name"]: {"loc": item["loc"]} for item in probe["upstreams"]}
+        for selected, fails in (("xingyun", False), ("clash", False), ("xingyun", True)):
+            with self.subTest(selected=selected, fails=fails), tempfile.TemporaryDirectory() as directory:
+                scratch = Path(directory)
+                state = scratch / "upstream-state.json"
+                state.write_text(json.dumps(initial))
+                capture = scratch / "capture.jsonl"
+                record = CaptureWriter(capture).write
+                origin = {"upstream": "xingyun", "path": gateway_module.WS_PATH}
+                record("gateway_net", "origin_request", {**origin, "status_code": 401})
+                gateway = gateway_module.Gateway([], scratch, {"BBX_CAPTURE_LOG": str(capture)},
+                                                 {"bind_host": "127.0.0.1", "bridge_port": 0}, state=state)
+
+                def command(action):
+                    self.assertEqual(action, "probe")
+                    self.assertEqual(json.loads(state.read_bytes()), initial)
+                    return {**probe, "selected_bridge": selected}
+
+                def upgrade():
+                    active = json.loads(state.read_bytes())
+                    self.assertEqual(active, {**initial, "xingyun": {"loc": "SG", "ws_mode": "101"}})
+                    record("gateway_net", "origin_request", {**origin, "status_code": 101})
+                    if fails:
+                        raise RuntimeError("fixture handshake failed")
+                    return 101, True
+
+                with patch.object(gateway, "command", side_effect=command), \
+                        patch.object(gateway, "_websocket_upgrade", side_effect=upgrade):
+                    if fails:
+                        with self.assertRaisesRegex(RuntimeError, "fixture handshake failed"):
+                            gateway.check_probe(record)
+                    else:
+                        self.assertIs(gateway.check_probe(record), selected == "xingyun")
+                        payload = json.loads(capture.read_bytes().splitlines()[-1])["payload"]
+                        self.assertEqual(payload["probe_http_status_codes"]["xingyun"][gateway_module.WS_PATH], 401)
+                        self.assertEqual(payload["websocket_status_code"], 101)
+                self.assertEqual(json.loads(state.read_bytes()), initial)
 
 
 class TestSecurityRehearsal(unittest.TestCase):
