@@ -133,52 +133,7 @@ PY
 }
 
 ensure_safe_task_tmp() {
-  WT_REAL="$1"
-  python3 -B - "$WT_REAL" <<'PY'
-import os, stat, sys
-
-wt_real = os.path.realpath(sys.argv[1])
-task_tmp = os.path.join(wt_real, ".task-tmp")
-if os.path.islink(task_tmp):
-    sys.stderr.write(f"SECURITY_DENY: .task-tmp 严禁为符号链接 ({task_tmp})！\n")
-    sys.exit(94)
-os.makedirs(task_tmp, mode=0o700, exist_ok=True)
-st = os.lstat(task_tmp)
-if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-    sys.stderr.write(f"SECURITY_DENY: .task-tmp 归属或文件类型异常 ({task_tmp})！\n")
-    sys.exit(94)
-os.chmod(task_tmp, 0o700)
-print(task_tmp)
-PY
-}
-
-build_effective_worker_prompt() {
-  OUT_PROMPT_DIR="$1"
-  USER_INPUT_FILE="$2"
-  IS_DISPATCH_JSON="$3"
-  python3 -B - "$OUT_PROMPT_DIR" "$USER_INPUT_FILE" "$IS_DISPATCH_JSON" <<'PY'
-import json, os, tempfile, sys
-
-out_dir, user_p, is_json = sys.argv[1:4]
-fd, out_p = tempfile.mkstemp(prefix="eff_prompt_", suffix=".md", dir=out_dir)
-with os.fdopen(fd, "wb") as f:
-    os.fchmod(f.fileno(), 0o600)
-    if is_json == "1":
-        disp = json.load(open(user_p, encoding="utf-8"))
-        header = (
-            "## BBX V7 Structured Task Envelope (bbx.dispatch.v1)\n"
-            "- Read referenced files directly from repository paths in `context_refs`.\n"
-            "- Record atomic progress commits in this single sprint via `./.task-tmp/bbx-step-git add ...` and `./.task-tmp/bbx-step-git commit ...`.\n"
-            "- Output ONLY a valid JSON object conforming strictly to `bbx.receipt.v1`.\n\n```json\n"
-        )
-        f.write(header.encode("utf-8"))
-        f.write(json.dumps(disp, ensure_ascii=False, indent=2).encode("utf-8"))
-        f.write(b"\n```\n")
-    else:
-        with open(user_p, "rb") as uf:
-            f.write(uf.read())
-print(out_p)
-PY
+  python3 -B "$POOL_BRIDGE" ensure-safe-task-tmp "$1"
 }
 
 prepare_gateway_and_codex_home() {
@@ -359,72 +314,15 @@ except (OSError, ValueError):
       *.json) IS_DISPATCH_JSON="1" ;;
     esac
 
-    python3 -B - "$WT_META_JSON" "$MODE" "$SESSION_ID" "$PROMPT_FILE" "$IS_DISPATCH_JSON" "$SCHEMA_PY" "$VALIDATED_DISPATCH" <<'PY'
-import importlib.util, json, os, sys
-
-meta = json.loads(sys.argv[1])
-mode, cli_sid, prompt_file, is_json, schema_py, validated_path = sys.argv[2:8]
-spec = importlib.util.spec_from_file_location("bbx_schema", schema_py)
-bbx_schema = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bbx_schema)
-
-bound_sid = meta.get("codex_session_id")
-if mode == "resume-worker" and bound_sid and bound_sid.lower() != cli_sid.lower():
-    sys.stderr.write(
-        f"SESSION_HIJACK_DENY: 传入 session_id ({cli_sid}) 与该工作树绑定的会话 ({bound_sid}) 不匹配！\n"
-    )
-    sys.exit(64)
-
-if is_json == "1":
-    raw_disp = json.load(open(prompt_file, encoding="utf-8"))
-    try:
-        disp = bbx_schema.validate_dispatch_envelope(
-            raw_disp,
-            repo_dir=meta.get("repo_real") or "",
-            expected_session_id=(bound_sid or cli_sid or None) if mode == "resume-worker" else None,
-        )
-    except bbx_schema.SchemaError as exc:
-        sys.stderr.write(f"{exc.code}: {exc.message}\n")
-        sys.exit(exc.exit_code)
-    if mode == "run-worker" and disp["kind"] != "initial":
-        sys.stderr.write("DISPATCH_KIND_MISMATCH: run-worker requires dispatch kind='initial'\n")
-        sys.exit(64)
-    if mode == "resume-worker" and disp["kind"] not in ("review_delta", "continuation"):
-        sys.stderr.write("DISPATCH_KIND_MISMATCH: resume-worker requires 'review_delta' or 'continuation'\n")
-        sys.exit(64)
-    if disp["module_id"] != meta.get("module_id") or disp["base_sha"] != meta.get("k_sha"):
-        sys.stderr.write("DISPATCH_META_MISMATCH: dispatch module_id or base_sha does not match registered clone!\n")
-        sys.exit(64)
-    exp_head = meta.get("expected_head_sha") or meta.get("k_sha")
-    if disp["expected_head_sha"] != exp_head:
-        sys.stderr.write(
-            f"DISPATCH_HEAD_MISMATCH: dispatch expected_head_sha ({disp['expected_head_sha']}) != registered ({exp_head})!\n"
-        )
-        sys.exit(64)
-    # Freeze the original envelope and provide a normalized copy for this run.
-    disp_dir = os.path.join(meta["common_git"], "gate-receipts", "dispatches")
-    os.makedirs(disp_dir, exist_ok=True)
-    bbx_schema._atomic_write_json(os.path.join(disp_dir, f"{disp['dispatch_id']}.json"), raw_disp)
-    bbx_schema._atomic_write_json(validated_path, disp)
-PY
+    python3 -B "$POOL_BRIDGE" validate-worker-dispatch \
+      "$WT_META_JSON" "$MODE" "$SESSION_ID" "$PROMPT_FILE" "$IS_DISPATCH_JSON" "$VALIDATED_DISPATCH"
 
     [ "$IS_DISPATCH_JSON" = "0" ] || PROMPT_FILE="$VALIDATED_DISPATCH"
 
     prepare_gateway_and_codex_home "${SESSION_ID:-none}"
     TASK_TMP_REAL=$(ensure_safe_task_tmp "$WT_REAL")
-    if [ "$IS_DISPATCH_JSON" = "1" ]; then
-      python3 -B - "$PROMPT_FILE" "$TASK_TMP_REAL" "$PLUGIN_ROOT/scripts" <<'PY'
-import json, os, sys
-
-sys.path.insert(0, sys.argv[3])
-from bbx_schema import _atomic_write_json
-
-with open(sys.argv[1], encoding="utf-8") as source:
-    scope = json.load(source)["scope"]
-_atomic_write_json(os.path.join(sys.argv[2], "scope.json"), scope)
-PY
-    fi
-    EFFECTIVE_PROMPT=$(build_effective_worker_prompt "$HOST_RUN_TMP" "$PROMPT_FILE" "$IS_DISPATCH_JSON")
+    EFFECTIVE_PROMPT=$(python3 -B "$POOL_BRIDGE" prepare-worker-prompt \
+      "$HOST_RUN_TMP" "$PROMPT_FILE" "$IS_DISPATCH_JSON" "$TASK_TMP_REAL")
     PRIV_OUT="$HOST_RUN_TMP/raw_last_message.out"
     SID_CAPTURE="$HOST_RUN_TMP/captured_session.txt"
     REPO_REAL=$(printf '%s' "$WT_META_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("repo_real", ""))')
