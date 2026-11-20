@@ -22,7 +22,7 @@ from scripts.bbx_capture.capture_schema import REDACTED, _open_parent
 from scripts.bbx_capture.fake_scenario import contract
 from scripts.bbx_capture.fake_upstream import OriginHandler, SocksHandler, write_ports
 from scripts.bbx_capture.rpc_capture import RpcCapture
-from tests.test_v71_pool_and_probes import PoolFixture
+from tests.test_v71_pool_and_probes import PoolFixture, legacy_dispatch
 
 ROOT = Path(__file__).resolve().parents[1]
 WRAPPER = ROOT / "scripts" / "capture-codex-wrapper"
@@ -35,6 +35,22 @@ FRAME_KEYS = {
 
 def frames(path):
     return [json.loads(line) for line in path.read_bytes().splitlines()]
+
+
+def init_step_repo(worker):
+    scratch = worker / ".task-tmp"
+    scratch.mkdir(parents=True)
+    repo = scratch / "step-repo.git"
+    subprocess.run(["git", "init", "--bare", repo], check=True, capture_output=True)
+
+    def git(*argv):
+        return subprocess.check_output(["git", f"--git-dir={repo}", f"--work-tree={worker}", *argv],
+                                       cwd=worker, text=True, stderr=subprocess.DEVNULL).strip()
+
+    git("config", "user.name", "Capture Fixture")
+    git("config", "user.email", "capture-fixture@example.invalid")
+    git("commit", "--allow-empty", "-m", "base")
+    return git
 
 
 def receive(stream, size):
@@ -315,28 +331,22 @@ class TestFakeScenario(CaptureFixture):
     def test_step_receipt_disconnect_and_counter_in_real_worker_cwd(self):
         worker = self.root / "worker"
         scratch = worker / ".task-tmp"
-        scratch.mkdir(parents=True)
-        step = ["git", f"--git-dir={scratch / 'step-repo.git'}", f"--work-tree={worker}"]
-
-        def git(*argv):
-            return subprocess.check_output([*step, *argv], cwd=worker, text=True, stderr=subprocess.DEVNULL).strip()
-
-        subprocess.run(["git", "init", "--bare", scratch / "step-repo.git"], check=True, capture_output=True)
-        git("config", "user.name", "Capture Fixture")
-        git("config", "user.email", "capture-fixture@example.invalid")
-        git("commit", "--allow-empty", "-m", "base")
+        git = init_step_repo(worker)
         base = git("rev-parse", "HEAD")
         helper = scratch / "bbx-step-git"
         helper.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> .task-tmp/calls\n'
                           'exec git --git-dir=.task-tmp/step-repo.git --work-tree=. "$@"\n')
         helper.chmod(0o700)
 
+        overrides = {"state": "input-required", "reason_code": "BLOCKED_ON_DEPENDENCY",
+                     "evidence": "缺少演练输入", "assumptions": ["输入由上游提供"]}
         scenario = self.root / "scenario.json"
         scenario.write_text(json.dumps({"counter_file": "counter", "turns": [
             {"events": [{"type": "commit", "files": {"app/split.txt": "split"}, "role": "refactor-split"}]},
             {"events": [{"type": "commit", "files": {"app/progress.txt": "saved"}}, {"type": "disconnect"}]},
             {"events": []},
             {"events": [{"type": "commit", "files": {"app/protected/x.txt": "deny"}}]},
+            overrides,
         ]}))
         self.env["BBX_FAKE_SCENARIO"] = str(scenario)
         output = self.root / "receipt.json"
@@ -376,10 +386,35 @@ class TestFakeScenario(CaptureFixture):
         self.assertNotEqual(run().returncode, 0)
         self.assertFalse((worker / "app" / "protected").exists())
         self.assertEqual(git("rev-parse", "HEAD"), salvaged)
-        self.assertEqual((self.root / "counter").read_text(), "4\n")
+        self.assert_ok(run())
+        receipt = json.loads(output.read_text())
+        self.assertEqual({key: receipt[key] for key in overrides}, overrides)
+        self.assertEqual((self.root / "counter").read_text(), "5\n")
 
 
 class TestScenarioBridge(PoolFixture, unittest.TestCase):
+    def test_structured_compaction_waits_for_pool_interrupt(self):
+        base = init_step_repo(self.target)("rev-parse", "HEAD")
+        dispatch = {**legacy_dispatch(), "base_sha": base, "expected_head_sha": base}
+        self.env["BBX_FAKE_SCENARIO"] = json.dumps({"turns": [
+            {"final": "ready"},
+            {"events": [{"type": "compact", "count": 1}] * 2},
+            {"final": "still ready"},
+        ]})
+        warmup = self.worker("Warm up app-server")
+        self.assertEqual((warmup.returncode, warmup.stdout), (0, "ready"), warmup.stderr)
+        request = {"cwd": str(self.target), "role": "sol", "prompt": json.dumps(dispatch),
+                   "output_schema": {"type": "object"}}
+        run = self.pool_command("run", input=json.dumps(request))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        result = json.loads(run.stdout)
+        self.assertEqual((result["status"], result["anomaly_reason"]), (79, "compaction_escalation"))
+        self.assertEqual([msg["params"]["threadId"] for msg in self.rpc("turn/interrupt")], [result["session_id"]])
+
+        followup = self.worker("Use the same app-server again")
+        self.assertEqual((followup.returncode, followup.stdout), (0, "still ready"), followup.stderr)
+        self.assertEqual(len(self.rpc("initialize")), 1)
+
     def test_approvals_review_audit_and_watchdog_exit_codes(self):
         self.env["BBX_FAKE_SCENARIO"] = json.dumps({"turns": [
             {"events": [

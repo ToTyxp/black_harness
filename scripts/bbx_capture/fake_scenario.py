@@ -4,14 +4,16 @@ BBX_FAKE_SCENARIO accepts JSON or a JSON file with {"events": [...]}, or
 {"turns": [{"events": [...]}, ...], "counter_file": "..."} to advance across
 CLI processes. Without a counter file, turns advance within one CLI process.
 The last turn repeats on exhaustion. Each turn can specify a string or JSON
-"final" and a list of "regression_tests".
+"final" and a list of "regression_tests". Structured turns can override
+"state", "reason_code", "evidence", and "assumptions".
 
 Events use "type": "commit" (files, summary, optional role), "approval"
 (kind: command, fileChange, or permissions; command or params), "disconnect",
-"network_error" (optional retries), "compact" (optional count), or
+"network_error" (optional retries), "compact" (optional count and wait_interrupt), or
 "review_write" (path, content; requires the read-only profile).
 """
 
+from collections import deque
 import fcntl
 from functools import lru_cache
 import importlib.util
@@ -187,7 +189,7 @@ class StepRepository:
 class ScenarioTurn:
     def __init__(self, settings, prompt, cwd, readonly):
         self.settings = settings
-        self.events = iter(settings.get("events", []))
+        self.events = deque(settings.get("events", []))
         self.prompt = prompt
         self.cwd = Path(cwd).resolve()
         self.readonly = readonly
@@ -224,14 +226,17 @@ class ScenarioTurn:
         receipt = {
             "schema": "bbx.receipt.v1",
             **{key: dispatch[key] for key in ("dispatch_id", "module_id", "base_sha")},
-            "head_sha": head, "state": "completed", "reason_code": "NONE", "commits": commits,
+            "head_sha": head, "commits": commits,
+            "state": self.settings.get("state", "completed"),
+            "reason_code": self.settings.get("reason_code", "NONE"),
             "regression_tests": self.settings.get("regression_tests", []),
             "verification": {
                 "executed": False, "command": dispatch.get("verify_cmd", ""), "exit_code": 0,
                 "checks": [{"id": str(check["id"]), "measured": "离线演练预置通过", "passed": True}
                            for check in dispatch["acceptance_checks"]],
             },
-            "evidence": "", "assumptions": [],
+            "evidence": self.settings.get("evidence", ""),
+            "assumptions": self.settings.get("assumptions", []),
         }
         contract().validate_receipt_envelope(
             receipt, expected_dispatch=dispatch, pinned_tip_oid=head,

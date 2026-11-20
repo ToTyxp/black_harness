@@ -75,7 +75,8 @@ class FakeServer:
 
     def drive_scenario(self, ctx):
         turn = ctx["scenario"]
-        for event in turn.events:
+        while turn.events:
+            event = turn.events.popleft()
             kind = event["type"]
             if kind in {"commit", "review_write"}:
                 turn.change_files(event)
@@ -93,6 +94,11 @@ class FakeServer:
                 return
             elif kind == "compact":
                 self.compactions(ctx, int(event.get("count", 2)))
+                wait_interrupt = event.get("wait_interrupt")
+                if wait_interrupt is True or (
+                    wait_interrupt is not False and ctx["compactions"] >= 2 and not turn.events
+                ):
+                    return
             else:
                 raise ValueError(f"Unknown scenario event: {kind}")
         ctx["final"] = turn.final()
