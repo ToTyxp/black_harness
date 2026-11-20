@@ -37,11 +37,16 @@ def _markdown(report):
         count = group["counts"]
         lines.append(f"| {group['title']} | {group['status']} | {count[PASS]} | "
                      f"{count[FAIL]} | {count[INSUFFICIENT]} |")
+    diagnostics = [rule for rule in report["rules"] if rule["status"] != PASS]
+    if diagnostics:
+        lines.extend(("", "## 违规与缺证诊断", ""))
+        for rule in diagnostics:
+            refs = ", ".join(json.dumps(ref, ensure_ascii=False) for ref in rule["refs"])
+            location = f"（定位 {refs}）" if refs else ""
+            lines.append(f"- **{rule['status']}** `{rule['id']}` {rule['reason']}{location}")
     lines.extend(("", "## 规则明细", ""))
     for rule in report["rules"]:
-        refs = ", ".join(json.dumps(ref, ensure_ascii=False) for ref in rule["refs"])
-        location = f"（定位 {refs}）" if refs else ""
-        lines.append(f"- **{rule['status']}** `{rule['id']}` {rule['title']}。{rule['reason']}{location}")
+        lines.append(f"- **{rule['status']}** `{rule['id']}` {rule['title']}")
     lines.extend(("", "## 性能画像", "", "```json",
                   json.dumps(report["metrics"], ensure_ascii=False, indent=2), "```", ""))
     return "\n".join(lines)

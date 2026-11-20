@@ -165,6 +165,7 @@ class CaptureAuditTest(unittest.TestCase):
         report = json.loads((self.bundle / "report.json").read_text())
         self.assertEqual((report["schema"], len(report["groups"]), report["metrics"]["output_tokens"]),
                          ("bbx.audit.report.v1", 7, 314))
+        self.assertNotIn("## 违规与缺证诊断", (self.bundle / "report.md").read_text())
 
     def test_adversarial_rule_failures_have_source_locations(self):
         def remove(event):
@@ -361,6 +362,34 @@ class CaptureAuditTest(unittest.TestCase):
         self.assertEqual({key for key in rules if rules[key]["status"] == FAIL},
                          {"G1.2", "G1.3", "G4.4", "G5.1", "G5.3", "G6.2"})
 
+    def test_performance_uses_rpc_counters_only_when_telemetry_is_missing(self):
+        telemetry = self.row("timeline_metrics")["metrics"]
+        telemetry.pop("output_tokens")
+        telemetry.pop("compaction_count")
+        telemetry["suppressed_output_bytes"] = 2 * 1024 * 1024
+
+        def notify(method, thread, turn, **params):
+            self.rows.append(rpc("rpc_out", method, params=params, thread=thread, turn=turn))
+
+        for stamp, count in ((300, 8000), (300, 8000), (600, 9000)):
+            notify("thread/tokenUsage/updated", "worker", "w",
+                   tokenUsage={"last": {"outputTokens": count}, "total": {"totalTokens": stamp}})
+        for count in (10, 20):
+            notify("thread/tokenUsage/updated", "reviewer", "r", tokenUsage={"total": {"outputTokens": count}})
+        notify("thread/compacted", "worker", "w")
+        notify("thread/compacted", "reviewer", "r")
+        rules, code = self.run_bundle()
+        self.assertEqual((rules["G7.1"]["status"], code), (PASS, 0))
+        metrics = json.loads((self.bundle / "report.json").read_text())["metrics"]
+        self.assertEqual((metrics["output_tokens"], metrics["compaction_count"],
+                          metrics["suppressed_output_bytes"]), (17020, 2, 2 * 1024 * 1024))
+        self.assertTrue(any("MiB" in hint for hint in metrics["inflation_hints"]))
+        self.assertTrue(any("16384 Token" in hint for hint in metrics["inflation_hints"]))
+        telemetry.update(output_tokens=0, compaction_count=0)
+        self.assertEqual(self.run_bundle()[1], 0)
+        metrics = json.loads((self.bundle / "report.json").read_text())["metrics"]
+        self.assertEqual((metrics["output_tokens"], metrics["compaction_count"]), (0, 0))
+
     def test_session_cli_fixtures_strict_and_repeated_write(self):
         out = self.root / "session"
         command = [sys.executable, "-B", str(CLI), "audit-session", "--transcript",
@@ -377,6 +406,8 @@ class CaptureAuditTest(unittest.TestCase):
             self.assertEqual(rules[key]["status"], INSUFFICIENT)
         self.assert_private(out, "capture.jsonl", "manifest.json", "report.json", "report.md")
         self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o700)
+        markdown = (out / "report.md").read_text()
+        self.assertLess(markdown.index("## 违规与缺证诊断"), markdown.index("## 规则明细"))
         capture = read_jsonl(out / "capture.jsonl")
         self.assertEqual(subprocess.run([*command, "--strict"], check=False).returncode, 2)
         self.assertEqual(len(capture), len(read_jsonl(out / "capture.jsonl")))
@@ -402,29 +433,32 @@ class CaptureAuditTest(unittest.TestCase):
         self.assertEqual((rules["G1.3"]["status"], rules["G1.5"]["status"], code), (FAIL, PASS, 1))
         self.assertEqual(rules["G1.3"]["refs"][0]["step_index"], 1)
 
-    def test_secrets_across_capture_transcript_and_events(self):
-        capture_secret = "sk-" + "capture-fixture-sensitive"
-        transcript_secret = "transcript-fixture-bearer"
-        event_secret = "event-fixture-api-plaintext"
+    def test_same_secret_across_capture_transcript_and_events(self):
+        canary = "sk-" + "fixture-shared-audit-canary"
         capture = self.root / "original.jsonl"
         write_jsonl(capture, [{"event": "rpc_stderr", "layer": "codex_rpc",
-                              "payload": {"text": capture_secret}, "seq": capture_secret}])
+                              "payload": {"text": canary}, "seq": canary}])
         parent = self.root / "parent.jsonl"
         write_jsonl(parent, [{"step_index": 0, "type": "USER_INPUT",
-                              "content": "Bearer " + transcript_secret}])
+                              "content": "Bearer " + canary}])
         events = self.root / "events"
         events.mkdir()
         write_jsonl(events / "events.jsonl", [{"event_id": "evt_example", "event": "triage_outbound_check",
                      "raw_text_leaks": 0, "path_leaks": 0, "secret_leaks": 0,
-                     "text": "temporary API_KEY=" + event_secret}])
+                     "text": "temporary API_KEY=" + canary}])
         out = self.root / "output"
         report, code = audit_session(transcript=parent, events_dir=events, capture_log=capture, out_dir=out)
         self.assertEqual((verdicts(report)["G5.3"]["status"], code), (FAIL, 1))
         for filename in ("capture.jsonl", "report.json", "report.md", "manifest.json"):
             text = (out / filename).read_text()
-            for secret in (capture_secret, transcript_secret, event_secret):
-                self.assertNotIn(secret, text)
-        self.assertIn("[REDACTED]", (out / "capture.jsonl").read_text())
+            self.assertNotIn(canary, text)
+        normalized = read_jsonl(out / "capture.jsonl")
+        self.assertEqual(len(normalized), 3)
+        self.assertTrue(all(frame["redacted"] for frame in normalized))
+        markdown = (out / "report.md").read_text()
+        diagnostics = markdown.split("## 违规与缺证诊断", 1)[1].split("## 规则明细", 1)[0]
+        self.assertIn("原始 capture.jsonl 存在未脱敏凭据", diagnostics)
+        self.assertIn("定位", diagnostics)
 
     def test_approval_between_merge_call_and_result_is_too_late(self):
         parent = self.root / "parent.jsonl"
