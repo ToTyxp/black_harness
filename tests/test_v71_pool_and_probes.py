@@ -97,7 +97,11 @@ if "debug" in args:
 if "app-server" not in args:
     assert args[:4] == ["--no-daemon", "-a", "never", "exec"]
     (root / "exec_args.json").write_text(json.dumps(args))
-    print(json.dumps({"type": "thread.started", "thread_id": str(uuid.uuid4())}))
+    print(json.dumps({"type": "thread.started", "thread_id": str(uuid.uuid4())}), flush=True)
+    if (root / "exec-network").exists():
+        for _ in range(3):
+            print("ERROR: Reconnecting...", file=sys.stderr)
+        sys.exit(1)
     print("single-shot intermediate\n" * 500)
     print("single-shot stderr", file=sys.stderr)
     Path(args[args.index("-o") + 1]).write_text("fallback-final")
@@ -194,8 +198,12 @@ for line in sys.stdin:
                     note("error", ctx, error={"message": "Reconnecting... 1/5"}, willRetry=True)
         elif "bbx.dispatch.v1" in text:
             assert params["outputSchema"]["type"] == "object"
-            ctx["final"] = (root / "receipt-fixture.json").read_text()
-            finish(ctx)
+            if (root / "structured-network").exists():
+                for _ in range(3):
+                    note("error", ctx, error={"message": "Reconnecting... 1/5"}, willRetry=True)
+            else:
+                ctx["final"] = (root / "receipt-fixture.json").read_text()
+                finish(ctx)
         else:
             finish(ctx)
     elif method == "turn/interrupt":
@@ -487,7 +495,10 @@ class PoolFixture:
         gateway = self.root / "mock-gateway.py"
         gateway.write_text(
             'import os\nfrom pathlib import Path\nroot = Path(os.environ["FAKE_ROOT"])\n'
-            '(root / "gateway-health").touch()\nprint(os.environ["TEST_GATEWAY"])\n'
+            '(root / "gateway-health").touch()\n'
+            'anomaly = root / "wt-worker" / ".task-tmp" / "worker-anomaly.json"\n'
+            '(root / "anomaly-at-gateway").write_text(str(anomaly.exists()))\n'
+            'print(os.environ["TEST_GATEWAY"])\n'
             'raise SystemExit(1 if (root / "gateway-unhealthy").exists() else 0)\n'
         )
         self.bridge = runtime / "codex-bridge.sh"
@@ -970,6 +981,173 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
             Path(directory).chmod(0o700)
             for name in files:
                 (Path(directory) / name).chmod(0o600)
+
+
+class TestWorkerAnomaly(PoolFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.task_tmp = self.target / ".task-tmp"
+        self.task_tmp.mkdir()
+        self.anomaly = self.task_tmp / "worker-anomaly.json"
+        self.worktree_calls = self.root / "worktree-calls.jsonl"
+        stub = self.bridge.with_name("worktree.sh")
+        stub.write_text(r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+root = Path(os.environ["FAKE_ROOT"])
+action, repo, wt, tail = sys.argv[1:]
+with (root / "worktree-calls.jsonl").open("a") as log:
+    row = {"action": action, "repo": repo, "wt": wt}
+    if action == "salvage-steps":
+        row["dispatch"] = json.loads(Path(tail).read_text())
+        row["session"] = json.loads((root / "worker-meta.json").read_text()).get("codex_session_id")
+    log.write(json.dumps(row) + "\n")
+if action == "salvage-steps":
+    print(os.environ.get("TEST_SALVAGE_RESULT", "USAGE"))
+    rc = int(os.environ.get("TEST_SALVAGE_RC", "64"))
+    if rc == 64:
+        print("USAGE: old worktree helper", file=sys.stderr)
+    sys.exit(rc)
+if action == "import-steps" and "TEST_IMPORT_TIP" in os.environ:
+    print(os.environ["TEST_IMPORT_TIP"])
+    sys.exit(0)
+sys.exit(64)
+''')
+        stub.chmod(0o700)
+
+    def dispatch(self, **change):
+        dispatch = {**legacy_dispatch(), "intent": "Recover worker progress", "verify_cmd": "true", **change}
+        path = self.root / "dispatch.json"
+        path.write_text(json.dumps(dispatch))
+        return path, dispatch
+
+    def assert_anomaly(self, dispatch_id="", phase="turn", reason="upstream_network_errors", sid=None, **salvage):
+        self.assertEqual(json.loads(self.anomaly.read_text()), {
+            "dispatch_id": dispatch_id, "phase": phase, "exit_code": 75, "anomaly_reason": reason,
+            "codex_session_id": sid, "previous_head_sha": BASE_SHA, "salvaged_head_sha": BASE_SHA,
+            "salvaged_commit_count": 0, "salvage_rejected_reason": "", **salvage,
+        })
+        self.assertFalse(self.anomaly.is_symlink())
+
+    def test_preflight_removes_stale_record_before_running_and_binds_dispatch(self):
+        old = self.root / "old-anomaly"
+        old.write_text("stale")
+        self.anomaly.symlink_to(old)
+        path, dispatch = self.dispatch()
+        (self.root / "gateway-unhealthy").touch()
+        run = self.bridge_command("run-worker", "sol", self.target, path)
+        self.assertEqual(run.returncode, 75, run.stderr)
+        self.assertEqual((self.root / "anomaly-at-gateway").read_text(), "False")
+        self.assert_anomaly(dispatch["dispatch_id"], "preflight", "gateway_preflight_failed")
+        self.assertEqual(old.read_text(), "stale")
+        self.assertFalse(self.worktree_calls.exists())
+        reviewer = self.bridge_command("run-reviewer", self.reader_target, self.task("Check"))
+        self.assertEqual(reviewer.returncode, 75, reviewer.stderr)
+        self.assertFalse((self.reader_target / ".task-tmp").exists())
+
+    def test_resume_preflight_records_bound_session_and_previous_head(self):
+        sid = "04b1b4bd-6f40-47e5-a1f7-462a0f2678dc"
+        expected = "b" * 40
+        self.env["TEST_WT_META"] = json.dumps({
+            **json.loads(self.env["TEST_WT_META"]), "expected_head_sha": expected, "codex_session_id": sid,
+        })
+        path, dispatch = self.dispatch(kind="continuation", codex_session_id=sid, expected_head_sha=expected)
+        (self.root / "gateway-unhealthy").touch()
+        run = self.bridge_command("resume-worker", "sol", sid, self.target, path)
+        self.assertEqual(run.returncode, 75, run.stderr)
+        self.assert_anomaly(dispatch["dispatch_id"], "preflight", "gateway_preflight_failed", sid,
+                            previous_head_sha=expected, salvaged_head_sha=expected)
+
+    def test_turn_persists_session_before_salvaging_and_accepts_both_output_contracts(self):
+        path, dispatch = self.dispatch()
+        (self.root / "structured-network").touch()
+        self.env["CODEX_MAX_CONSEC_NET_ERRS"] = "2"
+        head = "b" * 40
+        for rc, payload, count, rejected in (
+            (64, "USAGE", 0, "salvage_not_available"),
+            (0, {"salvaged_count": 2, "salvaged_head_sha": head, "rejected_reason": ""}, 2, ""),
+            (0, {"salvaged_commit_count": 1, "salvaged_head_sha": head, "salvage_rejected_reason": "scope"}, 1, "scope"),
+        ):
+            with self.subTest(rc=rc, payload=payload):
+                self.env.update(TEST_SALVAGE_RC=str(rc), TEST_SALVAGE_RESULT=json.dumps(payload))
+                run = self.bridge_command("run-worker", "sol", self.target, path)
+                self.assertEqual(run.returncode, 75, run.stderr)
+                self.assertNotIn("USAGE: old worktree helper", run.stderr)
+                sid = self.session()
+                self.assert_anomaly(dispatch["dispatch_id"], sid=sid, salvaged_commit_count=count,
+                                    salvaged_head_sha=head if count else BASE_SHA, salvage_rejected_reason=rejected)
+                invoked = json.loads(self.worktree_calls.read_text().splitlines()[-1])
+                self.assertEqual((invoked["action"], invoked["session"]), ("salvage-steps", sid))
+                self.assertEqual((invoked["repo"], invoked["wt"]), (str(self.host_repo), str(self.target)))
+                self.assertEqual(invoked["dispatch"]["dispatch_id"], dispatch["dispatch_id"])
+
+    def test_plain_turn_records_anomaly_without_salvage_and_success_clears_it(self):
+        self.env["CODEX_IDLE_TIMEOUT_SEC"] = "0.2"
+        run = self.worker("watchdog idle")
+        self.assertEqual(run.returncode, 75, run.stderr)
+        self.assert_anomaly(reason="idle_timeout", sid=self.session())
+        self.assertFalse(self.worktree_calls.exists())
+        run = self.worker("hello")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertFalse(self.anomaly.exists())
+
+    def test_fallback_turn_propagates_supervisor_reason(self):
+        (self.root / "rpc-disabled").touch()
+        (self.root / "exec-network").touch()
+        self.env["CODEX_MAX_CONSEC_NET_ERRS"] = "2"
+        run = self.worker("check")
+        self.assertEqual(run.returncode, 75, run.stderr)
+        self.assert_anomaly(sid=self.session())
+        self.assertFalse(self.worktree_calls.exists())
+
+    def test_salvaged_tip_accepts_zero_delta_continuation_through_receipt_validation(self):
+        repo = self.task_tmp / "step-repo.git"
+        subprocess.run(["git", "init", "--bare", str(repo)], check=True, capture_output=True)
+
+        def git(*args, input=None):
+            return subprocess.check_output(
+                ["git", f"--git-dir={repo}", "-c", "user.name=BBX Test", "-c", "user.email=bbx@example.test", *args],
+                input=input, text=True,
+            ).strip()
+
+        tree = git("mktree", input="")
+        expected = git("commit-tree", tree, "-m", "Salvaged step")
+        git("update-ref", "refs/heads/step", expected)
+        sid = "04b1b4bd-6f40-47e5-a1f7-462a0f2678dc"
+        self.env["TEST_WT_META"] = json.dumps({
+            **json.loads(self.env["TEST_WT_META"]), "expected_head_sha": expected, "codex_session_id": sid,
+        })
+        path, _ = self.dispatch(kind="continuation", codex_session_id=sid, expected_head_sha=expected)
+        receipt = {**legacy_receipt(), "head_sha": expected, "commits": [], "evidence": "", "assumptions": []}
+        del receipt["risks"]
+        (self.root / "receipt-fixture.json").write_text(json.dumps(receipt))
+        run = self.bridge_command("resume-worker", "sol", sid, self.target, path)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        summary = json.loads(run.stdout)
+        self.assertEqual((summary["status"], summary["head_sha"], summary["git_stat"]),
+                         ("completed", expected, "0 files changed"))
+        self.assertEqual(json.loads((self.task_tmp / "receipt.json").read_text()), receipt)
+        self.assertFalse(self.worktree_calls.exists())
+
+        git("update-ref", "-d", "refs/heads/step")
+        run = self.bridge_command("resume-worker", "sol", sid, self.target, path)
+        self.assertEqual(run.returncode, 64, run.stderr)
+        self.assertEqual(json.loads(self.worktree_calls.read_text())["action"], "import-steps")
+
+        advanced = git("commit-tree", tree, "-p", expected, "-m", "Complete remaining work")
+        git("update-ref", "refs/heads/step", advanced)
+        subprocess.run(["git", "-C", str(self.host_repo), "init", "--bare"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.host_repo), "fetch", str(repo), "refs/heads/step"],
+                       check=True, capture_output=True)
+        self.env["TEST_IMPORT_TIP"] = advanced
+        receipt.update(head_sha=advanced, commits=[{"sha": advanced, "role": "worker", "summary": "Complete work"}])
+        (self.root / "receipt-fixture.json").write_text(json.dumps(receipt))
+        run = self.bridge_command("resume-worker", "sol", sid, self.target, path)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout)["head_sha"], advanced)
+        self.assertEqual([json.loads(line)["action"] for line in self.worktree_calls.read_text().splitlines()],
+                         ["import-steps", "import-steps"])
 
 
 class TestSocketProbe(unittest.TestCase):

@@ -20,7 +20,7 @@ from bbx_pool_home import (
 from bbx_pool_policy import SessionState
 from bbx_pool_turn import ACTIONS, instructions, role_settings
 from bbx_schema import (
-    HEX40_RE, SchemaError, _atomic_write_json, validate_dispatch_envelope, validate_receipt_envelope,
+    HEX40_RE, UUID_RE, SchemaError, _atomic_write_json, validate_dispatch_envelope, validate_receipt_envelope,
 )
 from telemetry_store import append_event, compact_line, latest_probe_metrics, summarize_probe_stats
 
@@ -179,6 +179,72 @@ def write_run_anomaly(path, rc, reason):
         write_json(path, {"exit_code": rc, "anomaly_reason": reason})
 
 
+def write_worker_anomaly(argv):
+    task_tmp, raw_meta, dispatch_path, phase, exit_code, session, *turn = argv
+    meta = json.loads(raw_meta)
+    dispatch = read_json(Path(dispatch_path), {}) if dispatch_path else {}
+    expected = meta.get("expected_head_sha") or meta.get("k_sha", "")
+    anomaly = {
+        "dispatch_id": dispatch.get("dispatch_id", ""),
+        "phase": phase, "exit_code": int(exit_code),
+        "anomaly_reason": "gateway_preflight_failed" if phase == "preflight" else "turn_failed",
+        "codex_session_id": session if UUID_RE.fullmatch(session) else None,
+        "previous_head_sha": expected, "salvaged_head_sha": expected,
+        "salvaged_commit_count": 0, "salvage_rejected_reason": "",
+    }
+    if turn:
+        sid_path, reason_path, salvage_path, salvage_rc = turn
+        try:
+            captured = Path(sid_path).read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            captured = ""
+        if UUID_RE.fullmatch(captured):
+            anomaly["codex_session_id"] = captured
+        reason = read_json(Path(reason_path), {}).get("anomaly_reason")
+        if isinstance(reason, str) and reason:
+            anomaly["anomaly_reason"] = reason
+        if salvage_path:
+            apply_salvage_result(anomaly, Path(salvage_path), int(salvage_rc))
+    _atomic_write_json(str(Path(task_tmp) / "worker-anomaly.json"), anomaly)
+    return 0
+
+
+def apply_salvage_result(anomaly, path, rc):
+    if rc == 64:
+        anomaly["salvage_rejected_reason"] = "salvage_not_available"
+        return
+    result = read_json(path, None)
+    if not isinstance(result, dict):
+        anomaly["salvage_rejected_reason"] = "salvage_failed"
+        return
+    for key in ("previous_head_sha", "salvaged_head_sha"):
+        sha = result.get(key)
+        if isinstance(sha, str) and HEX40_RE.fullmatch(sha):
+            anomaly[key] = sha
+    count = result.get("salvaged_commit_count", result.get("salvaged_count"))
+    if type(count) is int and count >= 0:
+        anomaly["salvaged_commit_count"] = count
+    rejected = result.get("salvage_rejected_reason", result.get("rejected_reason"))
+    anomaly["salvage_rejected_reason"] = rejected if isinstance(rejected, str) else ("salvage_failed" if rc else "")
+
+
+def is_salvaged_completion(argv):
+    task_tmp, dispatch_path, receipt_path, expected = argv
+    dispatch = read_json(Path(dispatch_path), {})
+    receipt = read_json(Path(receipt_path), {})
+    if (dispatch.get("kind") != "continuation" or expected == dispatch["base_sha"]
+            or receipt.get("commits") != [] or receipt.get("head_sha") != expected):
+        return 1
+    step_repo = Path(task_tmp) / "step-repo.git"
+    if step_repo.is_symlink() or not step_repo.is_dir():
+        return 1
+    ref = subprocess.run(
+        ["git", f"--git-dir={step_repo}", "show-ref", "--verify", "--hash", "refs/heads/step"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )
+    return 0 if ref.returncode == 0 and ref.stdout.strip() == expected else 1
+
+
 def run(args):
     home = Path(os.environ["CODEX_HOME"])
     start = time.monotonic()
@@ -326,6 +392,10 @@ def render_receipt(argv):
 
 
 def main():
+    if sys.argv[1:2] == ["write-worker-anomaly"]:
+        return write_worker_anomaly(sys.argv[2:])
+    if sys.argv[1:2] == ["is-salvaged-completion"]:
+        return is_salvaged_completion(sys.argv[2:])
     if sys.argv[1:2] == ["ensure-safe-task-tmp"]:
         return ensure_safe_task_tmp(sys.argv[2])
     if sys.argv[1:2] == ["validate-worker-dispatch"]:

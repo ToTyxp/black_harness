@@ -141,11 +141,7 @@ prepare_gateway_and_codex_home() {
   [ -n "$PREFLIGHT_SID" ] || PREFLIGHT_SID="none"
   BUDGET_MS="${CODEX_GATEWAY_BUDGET_MS:-8000}"
 
-  set +e
-  GW_OUT=$(python3 -B "$GATEWAY_PY" ensure-running --budget-ms "$BUDGET_MS" --require-ready-port bridge 2>&1)
-  GW_RC=$?
-  set -e
-  if [ "$GW_RC" -ne 0 ]; then
+  if ! GW_OUT=$(python3 -B "$GATEWAY_PY" ensure-running --budget-ms "$BUDGET_MS" --require-ready-port bridge 2>&1); then
     REASON=$(printf '%s' "$GW_OUT" | python3 -c 'import json,sys
 raw=sys.stdin.read().strip()
 try:
@@ -154,10 +150,10 @@ try:
 except Exception:
     print("gateway_preflight_failed")' 2>/dev/null || echo "gateway_preflight_failed")
     echo "[CODEX_UPSTREAM_TIMEOUT] Aborted before session start: phase=preflight reason=$REASON session_id=$PREFLIGHT_SID" >&2
-    exit 75
+    return 75
   fi
 
-  EFFECTIVE_CODEX_HOME=$(python3 -B "$SCRIPT_DIR/bbx_pool_home.py" prepare "$CODEX_EXE" "${CODEX_HOME:-}" "$GW_OUT")
+  EFFECTIVE_CODEX_HOME=$(python3 -B "$SCRIPT_DIR/bbx_pool_home.py" prepare "$CODEX_EXE" "${CODEX_HOME:-}" "$GW_OUT") || return $?
   export CODEX_HOME="$EFFECTIVE_CODEX_HOME"
 }
 
@@ -319,16 +315,24 @@ except (OSError, ValueError):
 
     [ "$IS_DISPATCH_JSON" = "0" ] || PROMPT_FILE="$VALIDATED_DISPATCH"
 
-    prepare_gateway_and_codex_home "${SESSION_ID:-none}"
     TASK_TMP_REAL=$(ensure_safe_task_tmp "$WT_REAL")
+    rm -f -- "$TASK_TMP_REAL/worker-anomaly.json"
+    PREFLIGHT_RC=0
+    prepare_gateway_and_codex_home "${SESSION_ID:-none}" || PREFLIGHT_RC=$?
+    if [ "$PREFLIGHT_RC" -ne 0 ]; then
+      python3 -B "$POOL_BRIDGE" write-worker-anomaly "$TASK_TMP_REAL" "$WT_META_JSON" \
+        "$VALIDATED_DISPATCH" preflight "$PREFLIGHT_RC" "$SESSION_ID" || exit "$PREFLIGHT_RC"
+      exit "$PREFLIGHT_RC"
+    fi
     EFFECTIVE_PROMPT=$(python3 -B "$POOL_BRIDGE" prepare-worker-prompt \
       "$HOST_RUN_TMP" "$PROMPT_FILE" "$IS_DISPATCH_JSON" "$TASK_TMP_REAL")
     PRIV_OUT="$HOST_RUN_TMP/raw_last_message.out"
     SID_CAPTURE="$HOST_RUN_TMP/captured_session.txt"
+    ANOMALY_CAPTURE="$HOST_RUN_TMP/turn-anomaly.json"
     REPO_REAL=$(printf '%s' "$WT_META_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("repo_real", ""))')
 
     set -- --codex "$CODEX_EXE" --role "$TIER" --cwd "$WT_REAL" --repo "$REPO_REAL" --session "$SESSION_ID" \
-      --prompt "$EFFECTIVE_PROMPT" --output "$PRIV_OUT" --sid-out "$SID_CAPTURE"
+      --prompt "$EFFECTIVE_PROMPT" --output "$PRIV_OUT" --sid-out "$SID_CAPTURE" --anomaly-out "$ANOMALY_CAPTURE"
     [ "$IS_DISPATCH_JSON" = "0" ] || set -- "$@" --schema "$RECEIPT_SCHEMA"
 
     RC=0
@@ -353,7 +357,23 @@ if sid and bbx_schema.UUID_RE.match(sid):
 PY
     fi
 
-    if [ "$RC" -eq 0 ] && [ "$IS_DISPATCH_JSON" = "1" ]; then
+    if [ "$RC" -ne 0 ]; then
+      TASK_TMP_REAL=$(ensure_safe_task_tmp "$WT_REAL") || exit "$RC"
+      SALVAGE_OUT=""
+      SALVAGE_RC=0
+      if [ "$IS_DISPATCH_JSON" = "1" ] && [ "$RC" -eq 75 ]; then
+        SALVAGE_OUT="$HOST_RUN_TMP/salvage.json"
+        SALVAGE_ERR="$HOST_RUN_TMP/salvage.stderr"
+        "$WORKTREE_SH" salvage-steps "$REPO_REAL" "$WT_REAL" "$PROMPT_FILE" \
+          >"$SALVAGE_OUT" 2>"$SALVAGE_ERR" || SALVAGE_RC=$?
+        if [ "$SALVAGE_RC" -ne 64 ] && [ -s "$SALVAGE_ERR" ]; then
+          cat "$SALVAGE_ERR" >&2
+        fi
+      fi
+      python3 -B "$POOL_BRIDGE" write-worker-anomaly "$TASK_TMP_REAL" "$WT_META_JSON" \
+        "$VALIDATED_DISPATCH" turn "$RC" "$SESSION_ID" \
+        "$SID_CAPTURE" "$ANOMALY_CAPTURE" "$SALVAGE_OUT" "$SALVAGE_RC" || exit "$RC"
+    elif [ "$IS_DISPATCH_JSON" = "1" ]; then
       [ -f "$PRIV_OUT" ] || {
         echo "RECEIPT_MISSING: Worker exited 0 without emitting structured receipt JSON!" >&2
         exit 70
@@ -364,8 +384,12 @@ PY
       PINNED_OID=""
       DELTA_JSON="[]"
       if [ "$REC_STATE" = "completed" ]; then
-        PINNED_OID=$("$WORKTREE_SH" import-steps "$REPO_REAL" "$WT_REAL" "$EXP_HEAD")
-        DELTA_JSON=$(python3 -B - "$REPO_REAL" "$EXP_HEAD" "$PINNED_OID" "$SCHEMA_PY" <<'PY'
+        TASK_TMP_REAL=$(ensure_safe_task_tmp "$WT_REAL")
+        if python3 -B "$POOL_BRIDGE" is-salvaged-completion "$TASK_TMP_REAL" "$PROMPT_FILE" "$PRIV_OUT" "$EXP_HEAD"; then
+          PINNED_OID="$EXP_HEAD"
+        else
+          PINNED_OID=$("$WORKTREE_SH" import-steps "$REPO_REAL" "$WT_REAL" "$EXP_HEAD")
+          DELTA_JSON=$(python3 -B - "$REPO_REAL" "$EXP_HEAD" "$PINNED_OID" "$SCHEMA_PY" <<'PY'
 import importlib.util, json, sys
 repo_real, exp_head, pinned_oid, schema_py = sys.argv[1:5]
 spec = importlib.util.spec_from_file_location("bbx_schema", schema_py)
@@ -374,7 +398,8 @@ spec.loader.exec_module(bbx_schema)
 chain = bbx_schema.verify_single_parent_chain(repo_real, exp_head, pinned_oid, allow_empty=False)
 print(json.dumps(chain))
 PY
-        )
+          )
+        fi
       fi
       python3 -B "$SCHEMA_PY" validate-receipt \
         --file "$PRIV_OUT" \
@@ -400,7 +425,7 @@ PY
       python3 -B "$POOL_BRIDGE" render-receipt \
         --wt-meta "$WT_META_JSON" --dispatch "$PROMPT_FILE" --raw-receipt "$PRIV_OUT" \
         --receipt-out "$TASK_TMP_REAL/receipt.json" --out-file "$OUT_FILE" --sid-file "$SID_CAPTURE"
-    elif [ "$RC" -eq 0 ] && [ -f "$PRIV_OUT" ]; then
+    elif [ -f "$PRIV_OUT" ]; then
       [ -z "$OUT_FILE" ] || cp "$PRIV_OUT" "$OUT_FILE"
       cat "$PRIV_OUT"
     fi
