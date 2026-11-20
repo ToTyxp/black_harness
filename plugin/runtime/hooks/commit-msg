@@ -1,0 +1,11 @@
+#!/usr/bin/env sh
+set -eu
+
+HOOKS_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+SCHEMA_PY=$HOOKS_DIR/../../scripts/bbx_schema.py
+STEP_GIT=${GIT_DIR:-$(git rev-parse --git-dir)}
+STEP_GIT=$(CDPATH= cd -- "$STEP_GIT" && pwd -P)
+MOD=$(git --git-dir="$STEP_GIT" config --get bbx.moduleId)
+MODE=$(git --git-dir="$STEP_GIT" config --get bbx.mode || printf '%s\n' agile)
+
+exec python3 -B "$SCHEMA_PY" check-commit-msg --module-id "$MOD" --mode "$MODE" --msg-file "$1"

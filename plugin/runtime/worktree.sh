@@ -15,7 +15,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import stat
 import subprocess
@@ -162,20 +161,9 @@ def init_step_repo(repo, wt, base, module):
     configure_identity(step_git)
     git(step_git, "config", "gc.auto", "0")
 
-    (step_git / "hooks").mkdir(exist_ok=True)
-    git(step_git, "config", "core.hooksPath", str(step_git / "hooks"))
-    for hook, args in {
-        "pre-commit": ["check-staged", "--git-dir", step_git, "--work-tree", wt,
-                       "--scope-json", task_tmp / "scope.json"],
-        "commit-msg": ["check-commit-msg", "--module-id", module, "--mode", "agile"],
-    }.items():
-        command = shlex.join(["python3", "-B", str(schema_path), *map(str, args)])
-        contents = "#!/usr/bin/env sh\nset -eu\nexec " + command
-        if hook == "commit-msg":
-            contents += ' --msg-file "$1"'
-        hook_path = step_git / "hooks" / hook
-        hook_path.write_text(contents + "\n", encoding="utf-8")
-        hook_path.chmod(0o755)
+    git(step_git, "config", "core.hooksPath", str((script_dir / "hooks").resolve()))
+    git(step_git, "config", "bbx.moduleId", module)
+    git(step_git, "config", "bbx.mode", "agile")
     wrapper = task_tmp / "bbx-step-git"
     shutil.copyfile(script_dir / "bbx-step-git.sh", wrapper)
     wrapper.chmod(0o755)

@@ -23,6 +23,8 @@ def write_worktree_fixture(root, code):
     runtime.mkdir(parents=True)
     (plugin / "scripts").symlink_to(RUNTIME.parent / "scripts", target_is_directory=True)
     (runtime / "bbx-step-git.sh").symlink_to(RUNTIME / "bbx-step-git.sh")
+    if (RUNTIME / "hooks").is_dir():
+        (runtime / "hooks").symlink_to(RUNTIME / "hooks", target_is_directory=True)
     target = runtime / WORKTREE.name
     target.write_text(code, encoding="utf-8")
     return target
