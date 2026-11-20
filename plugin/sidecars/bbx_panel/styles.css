@@ -169,6 +169,8 @@ body {
   border-radius: 6px;
   background: var(--bbx-secondary);
   color: var(--bbx-fg);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .pill.ok {
@@ -456,6 +458,21 @@ body {
   flex-direction: column;
   gap: 5px;
   user-select: none;
+}
+
+.model-summary .run-top {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.model-summary .run-tags {
+  flex-wrap: nowrap;
+}
+
+.model-summary .mono-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .model-summary::-webkit-details-marker {
