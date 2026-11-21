@@ -15,7 +15,6 @@ from unittest.mock import patch
 
 RUNTIME = Path(__file__).resolve().parents[1] / "plugin" / "runtime"
 WORKTREE = RUNTIME / "worktree.sh"
-SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
 TARGET = "refs/heads/feat/parallel"
 CONFLICT = f"LAND_AGILE_CONFLICT: Overlapping files with advanced {TARGET}: "
 
@@ -25,6 +24,8 @@ def write_worktree_fixture(root, code):
     runtime = plugin / "runtime"
     runtime.mkdir(parents=True)
     (plugin / "scripts").symlink_to(RUNTIME.parent / "scripts", target_is_directory=True)
+    if (RUNTIME.parent / "guards").is_dir():
+        (plugin / "guards").symlink_to(RUNTIME.parent / "guards", target_is_directory=True)
     (runtime / "bbx-step-git.sh").symlink_to(RUNTIME / "bbx-step-git.sh")
     (runtime / "bbx_pool_home.py").symlink_to(RUNTIME / "bbx_pool_home.py")
     if (RUNTIME / "hooks").is_dir():
@@ -35,26 +36,7 @@ def write_worktree_fixture(root, code):
 
 
 def prepare_worktree_script(root, env):
-    if not SANDBOX_EXEC.is_file():
-        return WORKTREE
-    probe = subprocess.run(
-        [SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true"],
-        env=env, capture_output=True, text=True, check=False,
-    )
-    if probe.returncode == 0:
-        return WORKTREE
-    if "sandbox_apply: Operation not permitted" not in probe.stderr:
-        probe.check_returncode()
-
-    # The enclosing sandbox forbids nested Seatbelt. Use a fixture copy only for synthetic repos.
-    sandbox_stub = root / "sandbox-exec"
-    sandbox_stub.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
-    sandbox_stub.chmod(0o700)
-    token = f'"{SANDBOX_EXEC}"'
-    code = WORKTREE.read_text(encoding="utf-8")
-    if token not in code:
-        raise AssertionError("Fixture cannot find the Seatbelt command")
-    return write_worktree_fixture(root, code.replace(token, repr(str(sandbox_stub))))
+    return WORKTREE
 
 
 class RuntimeTestCase(unittest.TestCase):
@@ -410,6 +392,28 @@ class TestParallelLand(ParallelLandTestCase):
                 stdout, stderr = process.communicate(timeout=10)
         self.assertEqual(process.returncode, 0, stderr)
         self.assertEqual(stdout.strip(), tip)
+        self.assertEqual(stderr, "")
+
+    def test_import_maps_rogue_fork_missing_commit_and_fetch_failure(self):
+        module = "import-rejections"
+        wt = self.create(module)
+        expected = self.commit_step(wt, module, "src/expected.py", "Expected\n")
+        self.step(wt, "reset", "--hard", self.base)
+        pinned = self.commit_step(wt, module, "src/fork.py", "Fork\n")
+        blob = self.step(wt, "rev-parse", f"{pinned}:src/fork.py").strip()
+
+        for oid, status in ((expected, 71), ("0" * 40, 70), (blob, 70), ("invalid", 70)):
+            with self.subTest(oid=oid):
+                result = self.worktree("import-steps", wt, oid)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertTrue(result.stderr.startswith("IMPORT_REJECT:"), result.stderr)
+
+        with patch.dict(self.env, GIT_ALLOW_PROTOCOL=""):
+            result = self.worktree("import-steps", wt, self.base)
+        self.assertEqual(result.returncode, 70, result.stderr)
+        self.assertTrue(result.stderr.startswith("IMPORT_REJECT:"), result.stderr)
+        self.assertEqual(self.git("for-each-ref", "refs/bbx/imported/"), "")
+        self.assertNotEqual(self.run_command("git", "-C", self.repo, "cat-file", "-e", pinned).returncode, 0)
 
     def salvage(self, wt, dispatch, *, count=0, previous=None, tip=None, reason=""):
         stdout = self.assert_success(self.worktree("salvage-steps", wt, dispatch))

@@ -10,7 +10,6 @@ from pathlib import Path
 import socket
 import ssl
 import stat
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -395,16 +394,6 @@ class TestOfflineRehearsal(unittest.TestCase):
                 listener.listen()
         except PermissionError:
             self.skipTest("当前沙箱禁止绑定回环端口，需在允许回环监听的宿主机执行")
-        executor = Path("/usr/bin/sandbox-exec")
-        if executor.is_file():
-            probe = subprocess.run(
-                [executor, "-p", "(version 1)(allow default)(deny network*)(deny file-write*)", "/usr/bin/true"],
-                capture_output=True, text=True, timeout=5,
-            )
-            if probe.returncode and any(reason in probe.stderr.lower()
-                                        for reason in ("operation not permitted", "permission denied")):
-                self.skipTest("当前沙箱禁止嵌套 sandbox-exec，无法验证 Git 隔离导入")
-            self.assertEqual(probe.returncode, 0, probe.stderr)
         try:
             fingerprint_host(Path.home().resolve())
         except PermissionError:

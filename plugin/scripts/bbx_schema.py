@@ -1,16 +1,5 @@
 #!/usr/bin/env python3
-"""BBX V7.0 Unified Global Schema, Orthogonal Workspace State, and Security Audit Engine.
-
-Single source of truth for:
-1. Shared workspace pause state with one-way handoff from legacy bare repositories.
-2. Tasks packet Schema v3 (backward-compatible with v2) & Deny-Overrides directory/glob scope matching
-   (`Protected Contracts` strictly override `Allowed Scope`).
-3. Per-commit single-parent chain & explicit `(parent_tree, child_tree)` full-status (`A/M/D/R/C/T`) audit.
-4. Internal inter-agent `bbx.dispatch.v1` & `bbx.receipt.v1` strict schema + binding verification,
-   and frozen `BASE_SHA:<path>` context pointer resolution.
-5. All-mode Git commit 3-line micro-card (`Intent / Approach / Verify / [Review-Delta]`), `BBX-*` trailers,
-   and dedicated Agent Git Author identity enforcement.
-"""
+"""BBX workspace state, dispatch and receipt schemas, and validator CLI."""
 
 from __future__ import annotations
 
@@ -175,15 +164,10 @@ def normalize_workspace_entry(raw_entry: Optional[dict], ws_real: str) -> Dict[s
         "effective_mode": mode,
         "governance_mode": "agile",
         "updated_at": str(entry.get("updated_at") or ""),
-        "legacy_bare_warning": str(entry.get("legacy_bare_warning") or ""),
     }
 
 
 def effective_mode_label(norm_entry: Dict[str, Any]) -> str:
-    return legacy_compat_mode_label(norm_entry)
-
-
-def legacy_compat_mode_label(norm_entry: Dict[str, Any]) -> str:
     return "paused" if norm_entry.get("paused") else "active"
 
 
@@ -243,113 +227,18 @@ def _git_ref_oid(git_target: str, ref: str, is_bare: bool = False) -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-@contextmanager
-def quarantine_step_bundle(repo_real, step_git, expected_base, pinned, sandbox_exec):
-    """Receive an incremental bundle while the caller holds the step repository lock."""
-    with tempfile.TemporaryDirectory(prefix="bbx-quarantine-") as q_root:
-        bundle_file = os.path.join(q_root, "export.bundle")
-        clean_env = {
-            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-            "HOME": q_root,
-            "TMPDIR": q_root,
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": "/dev/null",
-            "GIT_TERMINAL_PROMPT": "0",
-            "GIT_NO_REPLACE_OBJECTS": "1",
-        }
-        sb_prof = (
-            '(version 1)(allow default)(deny network*)(deny file-write*)'
-            f'(allow file-write* (subpath {json.dumps(os.path.realpath(q_root))}) (literal "/dev/null"))'
-        )
-        export_cmd = [
-            "git",
-            "-c", "core.hooksPath=/dev/null",
-            "-c", "core.fsmonitor=false",
-            "-c", "protocol.allow=never",
-            f"--git-dir={step_git}",
-            "bundle", "create", bundle_file, f"^{expected_base}", "refs/heads/step",
-        ]
-        if os.path.exists(sandbox_exec):
-            export_cmd = [sandbox_exec, "-p", sb_prof, *export_cmd]
-        result = subprocess.run(export_cmd, env=clean_env, capture_output=True)
-        if result.returncode or not os.path.isfile(bundle_file):
-            raise SchemaError("IMPORT_REJECT", "Failed to export an incremental bundle from step-repo.git", 70)
-
-        q_bare = os.path.join(q_root, "receiver.git")
-
-        def receive(*args):
-            return subprocess.run(
-                ["git", f"--git-dir={q_bare}", *args], env=clean_env, check=True, capture_output=True, text=True,
-            ).stdout.strip()
-
-        try:
-            receive("init", "--bare", "--quiet", "--template=")
-            receive("fetch", "--quiet", "--no-tags", repo_real, f"{expected_base}:refs/heads/base")
-            receive("bundle", "verify", "--quiet", bundle_file)
-            receive("fetch", "--quiet", "--no-tags", bundle_file, "refs/heads/step:refs/heads/imported")
-            receive("fsck", "--strict", "--no-dangling")
-            if receive("rev-parse", "--verify", "refs/heads/imported^{commit}") != pinned:
-                raise SchemaError("IMPORT_REJECT", "Bundle tip differs from the locked step tip", 70)
-        except subprocess.CalledProcessError as exc:
-            raise SchemaError("IMPORT_REJECT", "Quarantine could not verify the incremental bundle", 70) from exc
-
-        if not _is_ancestor(q_bare, expected_base, pinned):
-            raise SchemaError("IMPORT_REJECT", f"Imported tip {pinned} does not descend from {expected_base}", 71)
-        yield q_bare, clean_env
-
-
-def _handoff_legacy_bare(repo: str, bare_repo: str) -> str:
-    bare_repo = os.path.realpath(os.path.expanduser(bare_repo))
-    try:
-        os.stat(bare_repo)
-    except (FileNotFoundError, NotADirectoryError):
-        return ""
-    except OSError:
-        return "Legacy bare repository could not be inspected safely."
-    bare_tip = _git_ref_oid(bare_repo, MAIN_REF, is_bare=True)
-    local_tip = _git_ref_oid(repo, MAIN_REF)
-    if not bare_tip or not local_tip:
-        return "Legacy bare handoff requires readable main refs in both repositories."
-    if bare_tip == local_tip or _is_ancestor(repo, bare_tip, local_tip):
-        return ""
-
-    try:
-        subprocess.run(
-            ["git", "-C", repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
-             "--no-write-fetch-head", "--", bare_repo, bare_tip],
-            check=True, capture_output=True,
-        )
-        if not _is_ancestor(repo, local_tip, bare_tip):
-            return "Legacy bare main and local main have diverged."
-        advance_branch(repo, MAIN_REF, local_tip, bare_tip)
-    except SchemaError as exc:
-        return f"Legacy bare main cannot fast-forward: {exc.message}."
-    except (subprocess.CalledProcessError, OSError):
-        return "Legacy bare main could not be fetched or fast-forwarded safely."
-    return ""
-
-
 def _workspace_state_unlocked(
-    ws_real: str, *, persist_migration: bool, paused: Optional[bool] = None, bare_repo: str = "",
+    ws_real: str, *, paused: Optional[bool] = None, persist: bool = False,
 ) -> Dict[str, Any]:
     data = _load_state_unlocked()
     raw = data["workspaces"].get(ws_real)
     state = normalize_workspace_entry(raw, ws_real)
-    if not persist_migration:
-        return state
-
-    legacy_bare = (raw or {}).get("bare_repo") if isinstance(raw, dict) else ""
-    legacy_bare = str(legacy_bare or bare_repo)
-    state["legacy_bare_warning"] = _handoff_legacy_bare(ws_real, legacy_bare) if legacy_bare else ""
     if paused is not None:
-        state.update(paused=paused, workspace_mode="paused" if paused else "active")
-        state["effective_mode"] = state["workspace_mode"]
-    stored = dict(state)
-    if legacy_bare and state["legacy_bare_warning"]:
-        stored["bare_repo"] = legacy_bare
-    if (raw is not None or paused is not None or legacy_bare) and (raw != stored or paused is not None):
-        state["updated_at"] = stored["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
-        data["workspaces"][ws_real] = stored
+        mode = "paused" if paused else "active"
+        state.update(paused=paused, workspace_mode=mode, effective_mode=mode)
+    if paused is not None or (persist and raw is not None and raw != state):
+        state["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        data["workspaces"][ws_real] = state
         _save_state_unlocked(data)
     return state
 
@@ -361,7 +250,7 @@ def get_workspace_state(workspace: str, persist_migration: bool = True) -> Dict[
         return state
     ws_real = workspace_root(workspace)
     with acquire_shared_locks(ws_real):
-        return _workspace_state_unlocked(ws_real, persist_migration=persist_migration)
+        return _workspace_state_unlocked(ws_real, persist=persist_migration)
 
 
 def set_workspace_pause(workspace: str, paused: bool) -> Dict[str, Any]:
@@ -369,118 +258,7 @@ def set_workspace_pause(workspace: str, paused: bool) -> Dict[str, Any]:
         return get_workspace_state("")
     ws_real = workspace_root(workspace)
     with acquire_shared_locks(ws_real):
-        return _workspace_state_unlocked(ws_real, persist_migration=True, paused=bool(paused))
-
-
-def sync_and_switch_governance_mode(
-    workspace: str, target_mode: str, bare_repo: str = "",
-) -> Dict[str, Any]:
-    if target_mode != "agile":
-        raise SchemaError("INVALID_MODE", f"governance_mode must be 'agile', got {target_mode!r}", 64)
-    ws_real = workspace_root(workspace)
-    if not os.path.isdir(ws_real):
-        raise SchemaError("NO_WORKSPACE", f"Workspace directory does not exist: {ws_real}", 64)
-    with acquire_shared_locks(ws_real):
-        return _workspace_state_unlocked(ws_real, persist_migration=True, bare_repo=bare_repo)
-
-
-# ---------------------------------------------------------------------------
-# Tasks Packet Schema v3 (backward-compatible with v2) & Deny-Overrides Scope
-# ---------------------------------------------------------------------------
-
-def _extract_md_meta(raw: str, labels: Sequence[str]) -> str:
-    for label in labels:
-        m = re.search(
-            rf"^-\s+\*\*{re.escape(label)}\*\*:\s*`?([^`\n]+?)`?\s*(?:<!--.*-->)?$",
-            raw,
-            re.M,
-        )
-        if m:
-            val = m.group(1).strip()
-            if val and not (val.startswith("<") and val.endswith(">")):
-                return val
-    return ""
-
-
-def _extract_md_list_section(raw: str, headings: Sequence[str]) -> List[str]:
-    items: List[str] = []
-    lines = raw.splitlines()
-    in_sec = False
-    heading_set = {h.lower() for h in headings}
-    for ln in lines:
-        stripped = ln.strip()
-        if stripped.startswith("### ") or stripped.startswith("## "):
-            title = re.sub(r"^#+\s*", "", stripped).split("（")[0].split("(")[0].strip().lower()
-            in_sec = title in heading_set
-            continue
-        if in_sec and stripped.startswith("- "):
-            item = stripped[2:].strip().strip("`").strip()
-            if item and not item.startswith("<"):
-                items.append(item)
-    return items
-
-
-def _extract_fenced_cmd(raw: str, patterns: Sequence[str]) -> str:
-    fence = "```"
-    for pat in patterns:
-        m = re.search(rf"{pat}.*?{fence}(?:bash|sh)?\n(.*?){fence}", raw, re.M | re.S)
-        if m:
-            block = m.group(1).strip()
-            non_comment = [
-                ln.strip() for ln in block.splitlines() if ln.strip() and not ln.strip().startswith("#")
-            ]
-            if non_comment and not non_comment[0].startswith("<"):
-                return block
-    return ""
-
-
-def parse_tasks_packet(raw: str) -> Dict[str, Any]:
-    schema_ver_raw = _extract_md_meta(raw, ("Schema-Version", "Schema Version"))
-    schema_version = int(schema_ver_raw) if schema_ver_raw.isdigit() else 2
-
-    mod_id = _extract_md_meta(raw, ("Module-ID", "Module ID"))
-    baseline_sha = _extract_md_meta(raw, ("Baseline-SHA", "Approved Baseline (B0)"))
-    squad_or_tier = _extract_md_meta(raw, ("Squad", "Worker Tier")).lower()
-    if squad_or_tier in ("carbon+sol", "sol"):
-        worker_tier = "sol"
-    elif squad_or_tier in ("carbon+astra", "astra"):
-        worker_tier = "astra"
-    else:
-        worker_tier = squad_or_tier
-
-    review_policy = _extract_md_meta(raw, ("Review-Policy", "Review Policy"))
-    req_mods_raw = _extract_md_meta(raw, ("Required-Modules", "Required Modules"))
-    req_modules = [
-        x.strip().strip("`")
-        for x in req_mods_raw.split(",")
-        if x.strip() and not x.strip().startswith("<")
-    ]
-
-    allowed_scope = _extract_md_list_section(raw, ("Allowed Scope", "Allowed Files"))
-    protected_contracts = _extract_md_list_section(raw, ("Protected Contracts", "Protected Files"))
-
-    mod_gate_cmd = _extract_fenced_cmd(
-        raw,
-        (r"^##+\s*(?:3\.\s*)?模块自检命令", r"Module Verification Gate"),
-    )
-    full_gate_cmd = _extract_fenced_cmd(
-        raw,
-        (r"^##+\s*(?:4\.\s*)?完整候选门禁命令", r"Full Candidate Gate"),
-    )
-
-    return {
-        "schema_version": schema_version,
-        "module_id": mod_id,
-        "mode": "agile",
-        "baseline_sha": baseline_sha,
-        "worker_tier": worker_tier,
-        "review_policy": review_policy,
-        "required_modules": req_modules,
-        "allowed_scope": allowed_scope,
-        "protected_contracts": protected_contracts,
-        "mod_gate_cmd": mod_gate_cmd,
-        "full_gate_cmd": full_gate_cmd,
-    }
+        return _workspace_state_unlocked(ws_real, paused=bool(paused))
 
 
 # ---------------------------------------------------------------------------
@@ -925,29 +703,17 @@ def _cmd_check_commit_msg(args: argparse.Namespace) -> int:
 
 
 def _cmd_audit_chain(args: argparse.Namespace) -> int:
-    allow_root_files = False
-    if args.tasks_file_in_base:
-        raw_tasks = subprocess.check_output(
-            ["git", "-C", args.repo, "show", f"{args.tasks_ref}:{args.tasks_file_in_base}"],
-            text=True,
-        )
-        pkt = parse_tasks_packet(raw_tasks)
-        allowed = pkt["allowed_scope"]
-        protected = pkt["protected_contracts"]
-    else:
-        spec = json.load(open(args.scope_json, encoding="utf-8"))
-        allowed = spec["allowed"]
-        protected = spec["protected"]
-        allow_root_files = spec.get("allow_root_files") is True
+    with open(args.scope_json, encoding="utf-8") as scope_file:
+        scope = json.load(scope_file)
 
     res = audit_commit_chain(
         args.repo,
         args.base_sha,
         args.tip_sha,
-        allowed,
-        protected,
+        scope["allowed"],
+        scope["protected"],
         fail_on_smells=args.fail_on_smells,
-        allow_root_files=allow_root_files,
+        allow_root_files=scope.get("allow_root_files") is True,
     )
     if not res["ok"]:
         for v in res["violations"]:
@@ -983,9 +749,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--repo", required=True)
     p_aud.add_argument("--base-sha", required=True)
     p_aud.add_argument("--tip-sha", required=True)
-    p_aud.add_argument("--tasks-ref", default="")
-    p_aud.add_argument("--tasks-file-in-base", default="")
-    p_aud.add_argument("--scope-json", default="")
+    p_aud.add_argument("--scope-json", required=True)
     p_aud.add_argument("--fail-on-smells", action="store_true")
     p_aud.add_argument("--require-v7-commits", action="store_true")
     p_aud.add_argument("--module-id", default="")
@@ -1002,10 +766,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rcp.add_argument("--pinned-tip-oid", default="")
     p_rcp.add_argument("--commits-json", default="")
 
-    p_tsk = sub.add_parser("parse-tasks")
-    p_tsk.add_argument("--repo", required=True)
-    p_tsk.add_argument("--ref", required=True)
-    p_tsk.add_argument("--path", required=True)
     return ap
 
 
@@ -1055,9 +815,6 @@ def main() -> None:
                 actual_new_commits=c_list,
             )
             print(json.dumps(out, ensure_ascii=False))
-        elif args.subcmd == "parse-tasks":
-            raw = subprocess.check_output(["git", "-C", args.repo, "show", f"{args.ref}:{args.path}"], text=True)
-            print(json.dumps(parse_tasks_packet(raw), ensure_ascii=False))
     except SchemaError as exc:
         sys.stderr.write(f"{exc.code}: {exc.message}\n")
         sys.exit(exc.exit_code)

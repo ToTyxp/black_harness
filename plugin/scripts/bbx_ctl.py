@@ -730,14 +730,6 @@ def save_ui_prefs(raw: object) -> Dict[str, Any]:
     return prefs
 
 
-def _safe_legacy_bare_warning(value: object) -> str:
-    if isinstance(value, str):
-        value = value.strip()
-        if "/" not in value and "\\" not in value:
-            return value
-    return "检测到旧版裸库配置。" if value else ""
-
-
 def collect_status(
     workspace: str,
     ws_state: Optional[Dict[str, Any]] = None,
@@ -768,7 +760,6 @@ def collect_status(
         "workspace_mode": mode,
         "paused": paused,
         "effective_mode": mode,
-        "legacy_bare_warning": _safe_legacy_bare_warning(ws_state.get("legacy_bare_warning")),
         "paused_workspaces_count": _count_paused_workspaces(),
         "release_sha": detect_release_sha(),
         "timer_installed": check_timer_installed(),

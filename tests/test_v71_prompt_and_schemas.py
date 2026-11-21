@@ -479,12 +479,9 @@ class TestV71Envelopes(unittest.TestCase):
 
 class TestV71Audit(unittest.TestCase):
     def test_auditor_can_scan_its_source_and_still_reports_residual_markers(self):
-        schema_path = "plugin/scripts/bbx_schema.py"
-        scope = [schema_path]
+        scope = ["plugin/guards/git_fence.py", "plugin/scripts/bbx_schema.py"]
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
-            target = repo / schema_path
-            target.parent.mkdir(parents=True)
 
             def git(*args):
                 return subprocess.check_output(
@@ -498,19 +495,26 @@ class TestV71Audit(unittest.TestCase):
                 return git("rev-parse", "HEAD")
 
             git("init", "--quiet")
-            source = (PLUGIN_ROOT.parent / schema_path).read_text(encoding="utf-8")
-            target.write_text(source, encoding="utf-8")
-            base = commit()
-            target.write_text(f"{source}\n# Candidate change\n", encoding="utf-8")
+            git("commit", "--allow-empty", "--quiet", "-m", "Audit baseline")
+            base = git("rev-parse", "HEAD")
+            for path in scope:
+                target = repo / path
+                target.parent.mkdir(parents=True)
+                target.write_text((PLUGIN_ROOT.parent / path).read_text(encoding="utf-8"), encoding="utf-8")
             tip = commit()
             clean = bbx_schema.audit_commit_chain(tmp, base, tip, scope, [], fail_on_smells=True)
             self.assertFalse(clean["violations"], clean["violations"])
 
             todo = "TODO" + "(codex)"
             debt = "@coupling" + "-debt"
-            target.write_text(f"{source}\n# Candidate change\n# {todo}\n# {debt}\n", encoding="utf-8")
+            for path in scope:
+                with (repo / path).open("a", encoding="utf-8") as target:
+                    target.write(f"\n# {todo}\n# {debt}\n")
             report = bbx_schema.audit_commit_chain(tmp, tip, commit(), scope, [], fail_on_smells=True)
-            self.assertEqual([item.split(":", 1)[0] for item in report["violations"]], ["RESIDUAL_TODO", "RESIDUAL_DEBT"])
+            self.assertEqual(
+                [":".join(item.split(":", 2)[:2]) for item in report["violations"]],
+                [f"{code}: {path}" for path in scope for code in ("RESIDUAL_TODO", "RESIDUAL_DEBT")],
+            )
 
 
 if __name__ == "__main__":

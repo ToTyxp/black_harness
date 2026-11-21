@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Manage child branches and import isolated worker commits through a quarantined bundle.
+# Manage child branches and import pinned commits from isolated workers.
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -26,6 +26,10 @@ schema_path = script_dir.parent / "scripts" / "bbx_schema.py"
 sys.path[:0] = [str(schema_path.parent), str(script_dir)]
 import bbx_schema as schema
 from bbx_pool_home import write_private
+
+# Audit the stored history even if a step repository has local history overrides.
+os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
+os.environ["GIT_GRAFT_FILE"] = ""
 
 MAIN = schema.MAIN_REF
 RUNS = (Path.home() / ".gemini-codex-runs").resolve()
@@ -243,29 +247,18 @@ def locked_step_repo(wt, *, blocking=True, create=True):
 
 def step_tip(step_git):
     tip = schema._git_ref_oid(str(step_git), "refs/heads/step^{commit}", is_bare=True)
-    if not tip:
+    if not schema.HEX40_RE.fullmatch(tip):
         reject("IMPORT_REJECT", "Missing refs/heads/step commit", 70)
-    return require_oid(tip)
+    return tip
 
 
-def quarantine_step_bundle(repo, step_git, expected, pinned):
-    return schema.quarantine_step_bundle(str(repo), step_git, expected, pinned, "/usr/bin/sandbox-exec")
-
-
-def fetch_pinned_bundle(repo, receiver, pinned, ref_dest=None):
-    q_bare, env = receiver
-    refspec = f"+{pinned}:{ref_dest}" if ref_dest else pinned
-    git(repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", q_bare, refspec,
-        env=env, capture_output=True)
-
-
-def quarantine_import_step_repo(repo, step_git, expected, ref_dest, *, pinned, skip_empty=False):
+def import_step_repo(repo, step_git, expected, ref_dest, *, pinned, skip_empty=False):
+    schema.verify_step_ancestry(str(step_git), expected, pinned)
     if pinned == expected:
         if skip_empty:
             return
         reject("EMPTY_STEP_DELTA", "Step tip equals the expected base", 66)
-    with quarantine_step_bundle(repo, step_git, expected, pinned) as receiver:
-        fetch_pinned_bundle(repo, receiver, pinned, ref_dest)
+    schema.fetch_step_tip(str(repo), str(step_git), pinned, ref_dest)
     return pinned
 
 
@@ -410,9 +403,9 @@ def import_steps(repo, args):
     wt = Path(args.wt_dir).resolve()
     with schema.acquire_shared_locks(str(repo)):
         meta = registration(repo, wt)
-        expected = require_oid(args.expected_base_sha or meta["k_sha"])
+        expected = args.expected_base_sha or meta["k_sha"]
         with locked_step_repo(wt) as step_git:
-            print(quarantine_import_step_repo(
+            print(import_step_repo(
                 repo, step_git, expected, imported_ref(meta), pinned=step_tip(step_git),
             ))
 
@@ -428,10 +421,10 @@ def require_frozen_dispatch(ledger, dispatch, *, reject_code="DISPATCH_MISMATCH"
     return frozen
 
 
-def publish_salvage(repo, wt, meta, pinned, receiver):
+def publish_salvage(repo, wt, meta, pinned, step_git):
     ref = imported_ref(meta)
     previous = schema._git_ref_oid(str(repo), ref)
-    fetch_pinned_bundle(repo, receiver, pinned)
+    schema.fetch_step_tip(str(repo), step_git, pinned)
     path = metadata_path(repo, wt)
     updated = {**meta, "expected_head_sha": pinned}
     missing = object()
@@ -477,12 +470,12 @@ def salvage_steps(repo, args):
             with locked_step_repo(wt, blocking=False) as step_git:
                 pinned = step_tip(step_git)
                 if pinned != expected:
-                    with quarantine_step_bundle(repo, step_git, expected, pinned) as receiver:
-                        q_bare, _ = receiver
-                        delta = schema.verify_single_parent_chain(q_bare, expected, pinned)
-                        full = schema.verify_single_parent_chain(q_bare, base, pinned)
-                        audit_delivery(q_bare, dispatch, base, pinned, full, reject_code="SCOPE_AUDIT_REJECT")
-                        publish_salvage(repo, wt, meta, pinned, receiver)
+                    source = str(step_git)
+                    schema.verify_step_ancestry(source, expected, pinned)
+                    delta = schema.verify_single_parent_chain(source, expected, pinned)
+                    full = schema.verify_single_parent_chain(source, base, pinned)
+                    audit_delivery(source, dispatch, base, pinned, full, reject_code="SCOPE_AUDIT_REJECT")
+                    publish_salvage(repo, wt, meta, pinned, source)
                     count, salvaged = len(delta), pinned
     except StepRepoUnavailable:
         reason = "step_repo_busy_or_missing"
@@ -531,7 +524,7 @@ def recast(repo, args):
         with lock as locked:
             if locked:
                 stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-                quarantine_import_step_repo(
+                import_step_repo(
                     repo, locked, base, f"refs/bbx/recast-archive/{module}/{stamp}",
                     pinned=step_tip(locked), skip_empty=True,
                 )
@@ -691,13 +684,16 @@ def worker_landing_target(repo, meta, dispatch):
 
 def require_landing_target(repo, ref):
     schema.require_direct_branch(str(repo), ref)
-    if schema._workspace_state_unlocked(str(repo), persist_migration=False)["paused"]:
+    if schema._workspace_state_unlocked(str(repo))["paused"]:
         reject("LAND_AGILE_REJECT", "Workspace is paused", 76)
 
 
 def import_landing_head(repo, step_git, dispatch, receipt, pinned, ref_dest):
-    if not can_reuse_landing_head(repo, dispatch, receipt, pinned):
-        quarantine_import_step_repo(repo, step_git, dispatch["expected_head_sha"], ref_dest, pinned=pinned)
+    expected = dispatch["expected_head_sha"]
+    if can_reuse_landing_head(repo, dispatch, receipt, pinned):
+        schema.verify_step_ancestry(str(step_git), expected, pinned)
+    else:
+        import_step_repo(repo, step_git, expected, ref_dest, pinned=pinned)
 
 
 def advance_landing(repo, ref, current, tip):

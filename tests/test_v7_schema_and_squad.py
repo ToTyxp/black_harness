@@ -60,31 +60,9 @@ class TestBBXV7SchemaAndSquad(unittest.TestCase):
         subprocess.check_call(["git", "-C", str(path), "commit", "--quiet", "-m", "chore: initial baseline"])
         return subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
 
-    def legacy_fixture(self):
-        repo = self.sbox / "repo"
-        base = self._init_git_repo(repo)
-        bare = self.sbox / "release.git"
-        writer = self.sbox / "writer"
-        self.git(repo, "clone", "--bare", "--quiet", repo, bare)
-        self.git(repo, "clone", "--quiet", bare, writer)
-        self.git(writer, "config", "user.name", "Fixture Author")
-        self.git(writer, "config", "user.email", "author@example.com")
-        (writer / "src/physics/ball.py").write_text("def step(x): return x + 1\n", encoding="utf-8")
-        self.git(writer, "commit", "--quiet", "-am", "Advance bare main")
-        self.git(writer, "push", "--quiet", "origin", "main")
-        return repo, base, bare, self.git(writer, "rev-parse", "HEAD")
-
-    def store_legacy(self, repo, bare, paused=False):
-        self.cfg_dir.mkdir(exist_ok=True)
-        record = {"mode": "paused" if paused else "active", "bare_repo": str(bare)}
-        self.state_file.write_text(json.dumps({"workspaces": {str(repo): record}}), encoding="utf-8")
-
     @property
     def state_file(self):
         return self.cfg_dir / "workspace_state.json"
-
-    def saved_state(self, repo):
-        return json.loads(self.state_file.read_text())["workspaces"][str(repo)]
 
     def test_workspace_state_v3_defaults_and_pause_key_crosses_linked_worktrees(self):
         repo = self.sbox / "repo"
@@ -94,7 +72,7 @@ class TestBBXV7SchemaAndSquad(unittest.TestCase):
         self.assertEqual(bbx_schema.get_workspace_state(str(child)), {
             "schema_version": 3, "paused": False, "workspace_mode": "active",
             "effective_mode": "active", "governance_mode": "agile",
-            "updated_at": "", "legacy_bare_warning": "",
+            "updated_at": "",
         })
         paused = bbx_schema.set_workspace_pause(str(repo), True)
         self.assertTrue(paused["paused"])
@@ -108,64 +86,6 @@ class TestBBXV7SchemaAndSquad(unittest.TestCase):
         folder.mkdir()
         self.assertTrue(bbx_schema.set_workspace_pause(str(folder), True)["paused"])
         self.assertEqual(bbx_schema.get_workspace_state("")["workspace_mode"], "unscoped")
-        with self.assertRaises(bbx_schema.SchemaError) as error:
-            bbx_schema.sync_and_switch_governance_mode(str(repo), "strict")
-        self.assertEqual(error.exception.exit_code, 64)
-
-    def test_legacy_bare_handoff_keeps_pause_and_fast_forwards_checkout(self):
-        repo, _, bare, tip = self.legacy_fixture()
-        child = self.sbox / "child"
-        self.git(repo, "worktree", "add", "--quiet", "-b", "feat/child", child)
-        self.store_legacy(repo, bare, paused=True)
-        state = bbx_schema.get_workspace_state(str(child))
-        self.assertTrue(state["paused"])
-        self.assertEqual(state["legacy_bare_warning"], "")
-        self.assertEqual(self.git(repo, "rev-parse", "HEAD"), tip)
-        self.assertIn("x + 1", (repo / "src/physics/ball.py").read_text())
-        self.assertNotIn("bare_repo", self.saved_state(repo))
-        self.assertEqual(bbx_schema.get_workspace_state(str(repo)), state)
-
-    def test_legacy_bare_handoff_preserves_checked_out_observer(self):
-        repo, base, bare, tip = self.legacy_fixture()
-        self.git(repo, "switch", "--quiet", "-c", "observer")
-        tracked = repo / "src/physics/ball.py"
-        tracked.write_text("Unsaved observer content\n", encoding="utf-8")
-        self.store_legacy(repo, bare)
-        self.assertEqual(bbx_schema.get_workspace_state(str(repo))["legacy_bare_warning"], "")
-        self.assertEqual(self.git(repo, "rev-parse", "main"), tip)
-        self.assertEqual(self.git(repo, "rev-parse", "HEAD"), base)
-        self.assertEqual(tracked.read_text(), "Unsaved observer content\n")
-        self.assertNotIn("bare_repo", self.saved_state(repo))
-
-    def test_legacy_bare_handoff_keeps_pointer_for_dirty_and_diverged_main(self):
-        repo, base, bare, _ = self.legacy_fixture()
-        tracked = repo / "src/physics/ball.py"
-        tracked.write_text("Unsaved main content\n", encoding="utf-8")
-        self.store_legacy(repo, bare)
-        dirty = bbx_schema.get_workspace_state(str(repo))
-        self.assertIn("tracked edits", dirty["legacy_bare_warning"])
-        self.assertEqual(self.git(repo, "rev-parse", "main"), base)
-        self.assertEqual(tracked.read_text(), "Unsaved main content\n")
-        self.assertEqual(self.saved_state(repo)["bare_repo"], str(bare))
-        self.git(repo, "commit", "--quiet", "-am", "Advance main independently")
-        local = self.git(repo, "rev-parse", "HEAD")
-        diverged = bbx_schema.get_workspace_state(str(repo))
-        self.assertIn("diverged", diverged["legacy_bare_warning"])
-        self.assertEqual(self.git(repo, "rev-parse", "main"), local)
-        self.assertEqual(self.saved_state(repo)["bare_repo"], str(bare))
-        self.assertEqual(self.saved_state(repo)["legacy_bare_warning"], diverged["legacy_bare_warning"])
-
-    def test_legacy_bare_pointer_clears_if_already_integrated_or_missing(self):
-        repo, _, bare, tip = self.legacy_fixture()
-        self.git(repo, "fetch", "--quiet", bare, "main")
-        self.git(repo, "merge", "--quiet", "--ff-only", tip)
-        for local_case in ("equal", "ahead", "missing"):
-            with self.subTest(local_case=local_case):
-                if local_case == "ahead":
-                    self.git(repo, "commit", "--allow-empty", "-qm", "Local main advances")
-                self.store_legacy(repo, self.sbox / "missing.git" if local_case == "missing" else bare)
-                self.assertEqual(bbx_schema.get_workspace_state(str(repo))["legacy_bare_warning"], "")
-                self.assertNotIn("bare_repo", self.saved_state(repo))
 
     def test_dispatch_mode_defaults_to_agile_and_scope_flags_are_typed(self):
         dispatch = {

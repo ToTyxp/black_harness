@@ -60,7 +60,10 @@ def verify_step_ancestry(step_git: str, expected: str, pinned: str) -> None:
             if kind != b"commit\n":
                 raise SchemaError("IMPORT_REJECT", f"Step OID {oid} is not a commit", 70)
 
-        result = subprocess.run([*git, "merge-base", "--is-ancestor", expected, pinned], capture_output=True)
+        result = subprocess.run(
+            [*git, "merge-base", "--is-ancestor", expected, pinned],
+            env={**os.environ, "GIT_GRAFT_FILE": ""}, capture_output=True,
+        )
         if result.returncode == 1:
             raise SchemaError("IMPORT_REJECT", f"Step tip {pinned} does not descend from {expected}", 71)
         result.check_returncode()
@@ -403,7 +406,8 @@ def audit_commit_chain(
     violations = _audit_object_contents(repo_dir, checks, tip_entries)
 
     added_lines = subprocess.check_output(
-        ["git", "-C", repo_dir, "-c", "core.quotepath=false", "diff", "--no-renames", "-U0", base_sha, tip_sha],
+        ["git", "-C", repo_dir, "-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv",
+         "--no-renames", "-U0", base_sha, tip_sha],
         text=True,
         errors="replace",
     ).splitlines()

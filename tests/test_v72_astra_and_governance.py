@@ -178,21 +178,20 @@ class PanelTests(unittest.TestCase):
                 with self.subTest(args=args), self.assertRaises(SystemExit):
                     bbx_ctl.build_parser().parse_args(args)
 
-    def test_status_reads_reduced_state_and_legacy_warning(self):
+    def test_status_normalizes_paused_state(self):
         cases = (
-            ({"paused": True}, True, ""),
-            ({"workspace_mode": "paused"}, True, ""),
-            ({"effective_mode": "paused", "legacy_bare_warning": "  "}, True, ""),
-            ({"effective_mode": "strict", "legacy_bare_warning": "旧裸库仍有待迁移配置。"}, False, "旧裸库仍有待迁移配置。"),
-            ({"legacy_bare_warning": f"旧裸库位于 {self.workspace / 'legacy.git'}"}, False, "检测到旧版裸库配置。"),
+            ({"paused": True}, True),
+            ({"workspace_mode": "paused"}, True),
+            ({"effective_mode": "paused"}, True),
+            ({"effective_mode": "strict"}, False),
+            ({}, False),
         )
         with patch.dict(os.environ, self.env):
-            for stored, paused, warning in cases:
+            for stored, paused in cases:
                 with self.subTest(stored=stored), patch.object(bbx_ctl.bbx_schema, "get_workspace_state", return_value=stored):
                     self.assertIs(bbx_ctl.is_workspace_paused(str(self.workspace)), paused)
                     status = bbx_ctl.collect_status(str(self.workspace))
                     self.assertIs(status["paused"], paused)
-                    self.assertEqual(status["legacy_bare_warning"], warning)
                     self.assertNotIn(str(self.root), json.dumps(status))
 
     def test_pause_and_resume_reuse_updated_workspace_state(self):
