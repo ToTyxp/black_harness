@@ -67,6 +67,9 @@ def prepare_publisher_checkout(checkout, pool_script):
         (release / name).write_text("{}")
     for path in (PLUGIN_ROOT / "runtime").glob("bbx_pool*.py"):
         shutil.copyfile(path, release / "runtime" / path.name)
+    guards_dir = PLUGIN_ROOT / "guards"
+    if guards_dir.is_dir():
+        shutil.copytree(guards_dir, release / "guards", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copyfile(pool_script, release / "runtime" / "bbx_codex_pool.py")
     shutil.copyfile(PLUGIN_ROOT / "scripts" / "bbx_schema.py", release / "scripts" / "bbx_schema.py")
     (release / "scripts" / "codex_net_gateway.py").write_text("def clean_gateway_proxy_env(*args): return {}\n")
