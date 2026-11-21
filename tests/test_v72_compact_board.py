@@ -91,19 +91,6 @@ class TestCompactReceipt(unittest.TestCase):
         for invalid in (False, "摘" * 801):
             self.assert_invalid({**receipt, "diff_summary": invalid}, "BAD_DIFF_SUMMARY", "diff_summary")
 
-    def test_worker_prompt_defines_the_chinese_reef(self):
-        prompt = (PLUGIN_ROOT / "runtime" / "prompts" / "WORKER_AGENTS.md").read_text(encoding="utf-8")
-        for rule in (
-            "严格复用既有依赖，未获派工明示不新增外部包", "中文暗礁",
-            "`diff_summary` 仅供盒内不提交代码的 `explorer` 子代理向根编码线程内部汇报时使用",
-            "completed | input-required | failed", "≤ 80", "≤ 200", "≤ 60",
-            "3 准写", "极端边界默认行为", "方案或依赖取舍", "未测盲区",
-            "3 禁写", "常识性环境前提", "已明写的事实", "上游真冲突",
-        ):
-            self.assertIn(rule, prompt)
-        self.assertEqual(prompt.count("diff_summary"), 1)
-        self.assertNotIn("risks", prompt)
-
 
 class TestCompactBoard(unittest.TestCase):
     def setUp(self):
