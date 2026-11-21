@@ -286,7 +286,7 @@ class TestV8Rules(unittest.TestCase):
                     "worktree.sh recast <repo> <wt> <base_sha>", ".task-tmp/scope.json",
                 ):
                     self.assertIn(term, text)
-                self.assertNotRegex(text, r"strict|tasks\.md|shared-prelude\.md")
+                self.assertNotRegex(text, r"strict|tasks\.md|shared-prelude\.md|risks")
 
     def test_captain_resumes_a_bound_turn_anomaly_only_once(self):
         text = (PLUGIN_ROOT / "agents" / "bbx-squad-lead.md").read_text(encoding="utf-8")
@@ -298,7 +298,7 @@ class TestV8Rules(unittest.TestCase):
         self.assertIsNotNone(anomaly)
         protocol = anomaly.group()
         for term in (
-            "<wt>/.task-tmp/worker-anomaly.json", "`failed`", "`input-required`", "≤ 200 字",
+            "<wt>/.task-tmp/worker-anomaly.json", "`failed`", "`input-required`", "简明中文根因",
             "`idle_timeout`", "`app_server_disconnect`", "`upstream_network_errors`",
             'kind: "continuation"',
             "codex-bridge.sh resume-worker <tier> <codex_session_id> <wt> <dispatch_json>",
@@ -307,6 +307,7 @@ class TestV8Rules(unittest.TestCase):
                 self.assertIn(term, protocol)
         self.assertRegex(protocol, r"`dispatch_id`[^。]*匹配本轮刚发出的派工 ID")
         self.assertRegex(protocol, r'文件缺失[^。]*派工 ID 不匹配[^。]*`phase == "preflight"`[^。]*`codex_session_id`[^。]*非法 UUID[^。]*停火')
+        self.assertRegex(protocol, r"停火[^。]*简明中文根因[^。]*严禁附带原始堆栈")
         self.assertRegex(protocol, r'仅在 `phase == "turn"`[^。]*首次[^。]*UUID[^。]*`salvaged_head_sha`[^。]*续跑')
         self.assertRegex(protocol, r"全新 `dispatch_id`[^。]*冻结[^。]*派工记录")
         self.assertRegex(protocol, r"沿用原 `base_sha`[^。]*`scope`[^。]*`acceptance_checks`")
@@ -320,13 +321,50 @@ class TestV8Rules(unittest.TestCase):
         for rule in (
             "严格复用既有依赖，未获派工明示不新增外部包", "中文暗礁",
             "`diff_summary` 仅供盒内不提交代码的 `explorer` 子代理向根编码线程内部汇报时使用",
-            "completed | input-required | failed", "≤ 80", "≤ 200", "≤ 60",
-            "3 准写", "极端边界默认行为", "方案或依赖取舍", "未测盲区",
-            "3 禁写", "常识性环境前提", "已明写的事实", "上游真冲突",
+            "completed | input-required | failed",
         ):
             self.assertIn(rule, prompt)
         self.assertEqual(prompt.count("diff_summary"), 1)
         self.assertNotIn("risks", prompt)
+
+    def test_prompt_communications_use_plain_language_without_character_caps(self):
+        for path in (
+            "rules/GEMINI.md", "rules/WORKFLOWS.md", "skills/bbx-plan-max/SKILL.md",
+            "agents/bbx-squad-lead.md", "runtime/prompts/WORKER_AGENTS.md",
+        ):
+            with self.subTest(path=path):
+                text = (PLUGIN_ROOT / path).read_text(encoding="utf-8")
+                self.assertNotRegex(text, r"\b(?:500|200|80|60)\b")
+                self.assertRegex(text, r'`completed`[^。\n]*留空 `""`[^。\n]*一句[^。\n]*看板外的关键实测')
+                self.assertRegex(
+                    text, r"`input-required`[^。\n]*简明中文[^。\n]*根因[^。\n]*严禁附带原始堆栈",
+                )
+
+    def test_assumptions_capture_context_decisions_blind_spots_and_alternatives(self):
+        for path in (
+            "rules/GEMINI.md", "rules/WORKFLOWS.md", "skills/bbx-plan-max/SKILL.md",
+            "agents/bbx-squad-lead.md", "runtime/prompts/WORKER_AGENTS.md",
+        ):
+            with self.subTest(path=path):
+                text = (PLUGIN_ROOT / path).read_text(encoding="utf-8")
+                report = next(
+                    (line for line in text.splitlines() if line.lstrip().startswith("- `assumptions`")),
+                    "",
+                )
+                for term in (
+                    "无实质暗礁或替代建议时填 `[]`", "未定接口或极端边界的默认行为",
+                    "同过测试的方案或依赖取舍", "未覆盖的外部环境或未测盲区", "必须如实记录",
+                    "一两句直白短话", "结论与依据", "禁长篇大论", "复述 Git 改动", "已明写的事实",
+                    "空泛免责", "常识性环境前提", "已知缺陷", "`input-required`", "上游真冲突",
+                ):
+                    self.assertIn(term, report)
+                self.assertRegex(
+                    report, r"现场发现[^。]*`scope` 或保护契约[^。]*未直接改动[^。]*更简或非主流替代解法",
+                )
+
+        captain = (PLUGIN_ROOT / "agents" / "bbx-squad-lead.md").read_text(encoding="utf-8")
+        delivery = captain.split("## 交付与主控回报", 1)[1]
+        self.assertRegex(delivery, r"编码员回执[^。]*`assumptions`[^。]*原样保留[^。]*上报主控收口审阅")
 
 
 class TestV71Audit(unittest.TestCase):

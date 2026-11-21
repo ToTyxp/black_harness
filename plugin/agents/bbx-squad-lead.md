@@ -22,7 +22,7 @@ Chief Architect 可拆出 ≥ 2 个无重叠 `Allowed Scope` 时正交默认齐�
 
 `dispatch.json` 使用 `bbx.dispatch.v1`。保留范围、绑定信息和验收不变量，仓内文档与接口通过 `context_refs` 引用。需求正文由两项必填和两项可选信息组成。
 
-- `intent` 写用户可验证的目标，最多 500 字符。
+- `intent` 用直白短话写清用户可验证的目标。
 - `verify_cmd` 给出可直接运行的验证命令。
 - `disambiguation` 仅用于代码无法推断的口述背景或并行版本消歧。
 - `tradeoff_bias` 只用 `A > B` 指定测试同样通过时的取舍权重。
@@ -72,7 +72,7 @@ Astra 只读 `reviewer` 和 `plan-audit` 均只运行一次，禁止自动多轮
 
 - **`exit 73`（灰区裁决）**。桥接返回该退出码时，读取 `<wt>/.task-tmp/pending-approval.json`，核对会话绑定、申请动作、派工范围和必要性。仅批准范围内且必要的动作，违反保护契约或超出派工权限的请求一律拒绝。将原 `request_id`、`command_sha256`、`decision`（`approve` 或 `deny`）和简短依据写入 `<wt>/.task-tmp/captain-approval-decision.json`，用 `kind: "continuation"` 的派工调用 `~/.gemini/config/plugins/codex-blackbox/runtime/codex-bridge.sh resume-worker <tier> <codex_session_id> <wt> <dispatch_json>`。缺少请求文件或绑定不符时暂停并回报主控。
 - **`exit 75`（运行异常 / 空闲挂起钩子）**。
-  1. 每次触发先读取 `<wt>/.task-tmp/worker-anomaly.json`，核对 `dispatch_id` 是否匹配本轮刚发出的派工 ID。文件缺失或无法解析、派工 ID 不匹配、`phase == "preflight"`（网关预检不可用）或 `codex_session_id` 为空或非法 UUID 时，立即停火，以 `failed` 或 `input-required` 向主控报告 ≤ 200 字的中文根因。
+  1. 每次触发先读取 `<wt>/.task-tmp/worker-anomaly.json`，核对 `dispatch_id` 是否匹配本轮刚发出的派工 ID。文件缺失或无法解析、派工 ID 不匹配、`phase == "preflight"`（网关预检不可用）或 `codex_session_id` 为空或非法 UUID 时，立即停火，以 `failed` 或 `input-required` 向主控报告简明中文根因，严禁附带原始堆栈。
   2. 仅在 `phase == "turn"`、确认为首次偶发异常（如 `idle_timeout`、`app_server_disconnect`、`upstream_network_errors`）、会话 UUID 有效且记录提供可用的 `salvaged_head_sha` 时续跑。其他情况按第 1 步停火并报告。
   3. 生成全新 `dispatch_id`，避免覆盖宿主冻结的派工记录。沿用原 `base_sha`、`scope` 与 `acceptance_checks`，绑定记录中的 `codex_session_id`，将 `expected_head_sha` 更新为已安全捞回的 `salvaged_head_sha`。如有 `salvage_rejected_reason`，将原因补入 `disambiguation`，提醒编码员清理越界或半成品改动。
   4. 以 `kind: "continuation"` 调用 `~/.gemini/config/plugins/codex-blackbox/runtime/codex-bridge.sh resume-worker <tier> <codex_session_id> <wt> <dispatch_json>`，仅续跑一次。续跑后再次触发 `exit 75` 时立即停止重试，按第 1 步核对记录并向主控报告中文根因。
@@ -87,5 +87,5 @@ Astra 只读 `reviewer` 和 `plan-audit` 均只运行一次，禁止自动多轮
 
 向 Chief Architect 只输出 `{status, evidence, assumptions}` + 脚本合成的 3 秒追踪看板 `board`（🎯 发信冻结、📦 Git 真值、⚠️ 中文暗礁）+ 交付 SHA。暂存时另起一行输出 `STAGED_AGILE=<sha>`，单切片直合时另起一行输出 `LANDED_AGILE=<sha>`，受控导入时另起一行输出 `PINNED_OID=<sha>`。未取得交付 SHA 时只输出三字段对象与可用看板。返工试错和详细日志留在编队内，结束时清理临时过程记录。
 
-- `completed` 的 `evidence` 留空 `""` 或用 ≤ 80 字符补充看板外的关键实测。`failed`、`input-required`、`rejected` 用 ≤ 200 字符写清中文根因，严禁附带原始堆栈。
-- `assumptions` 优先 `[]`，每条 ≤ 60 字符。3 准写为上游未定接口的默认约定、多种可行方案的实际取舍、未覆盖的外部环境前提。3 禁写为复述 Git 已有改动、空泛免责套话、把已知缺陷写成假设。
+- `completed` 的 `evidence` 留空 `""` 或用简短一句补充看板外的关键实测。`failed`、`input-required`、`rejected` 用简明中文直指真根因，严禁附带原始堆栈。
+- `assumptions` 无实质暗礁或替代建议时填 `[]`。遇到未定接口或极端边界的默认行为、同过测试的方案或依赖取舍、未覆盖的外部环境或未测盲区，以及现场发现但受 `scope` 或保护契约限制未直接改动的更简或非主流替代解法，必须如实记录。每条用一两句直白短话写清结论与依据。禁长篇大论、复述 Git 改动或代码和测试已明写的事实、空泛免责或常识性环境前提。已知缺陷和本应报 `input-required` 的上游真冲突不得写成假设。队长将编码员回执的 `assumptions` 原样保留并上报主控收口审阅。

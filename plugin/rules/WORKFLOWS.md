@@ -32,8 +32,8 @@ description: BBX V8.0 runbook for the Chief Architect to dispatch isolated squad
 ## 3. 队长回报与重铸
 
 - 接收 `{status, evidence, assumptions}` + 脚本合成的 3 秒追踪看板 `board`（🎯 发信冻结、📦 Git 真值、⚠️ 中文暗礁）+ 交付 SHA。暂存用 `STAGED_AGILE=<sha>`，单切片直合用 `LANDED_AGILE=<sha>`，受控 `import-steps` 只导入步进链并报 `PINNED_OID=<sha>`，分支引用保持原位。未取得交付 SHA 时只接收三字段与可用看板。
-- `completed` 的 `evidence` 留空 `""` 或用 ≤ 80 字符补充看板外的关键实测。`failed`、`input-required`、`rejected` 用 ≤ 200 字符写清中文根因，省略原始堆栈。
-- `assumptions` 优先 `[]`，每条 ≤ 60 字符。3 准写为未定接口的默认约定、实际方案取舍、未覆盖的外部环境前提。3 禁写为复述 Git 改动、空泛免责、把已知缺陷写成假设。
+- `completed` 的 `evidence` 留空 `""` 或用简短一句补充看板外的关键实测。`failed`、`input-required`、`rejected` 用简明中文直指真根因，严禁附带原始堆栈。
+- `assumptions` 无实质暗礁或替代建议时填 `[]`。遇到未定接口或极端边界的默认行为、同过测试的方案或依赖取舍、未覆盖的外部环境或未测盲区，以及现场发现但受 `scope` 或保护契约限制未直接改动的更简或非主流替代解法，必须如实记录。每条用一两句直白短话写清结论与依据。禁长篇大论、复述 Git 改动或代码和测试已明写的事实、空泛免责或常识性环境前提。已知缺陷和本应报 `input-required` 的上游真冲突不得写成假设。队长原样上报主控收口审阅。
 - Sol 两轮修补未过或 `exit 79` 且压缩额度用尽时，由队长执行 `worktree.sh recast`。需求歧义或切片过大则提纯派工后继续用 Sol。仅在确认高耦合并发或复杂算法死结时，精准点射 Astra 做编码救援。
 
 ## 4. 双轨只读审查
