@@ -32,6 +32,13 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import telemetry_store  # noqa: E402
+from telemetry_store import (  # noqa: E402
+    append_jsonl_fsync,
+    compute_inbox_and_retry_state as _compute_inbox_and_retry_state,
+    load_jsonl,
+    read_incremental_complete_events,
+    write_json_atomic,
+)
 
 
 def get_config_dir() -> str:
@@ -80,89 +87,6 @@ def ensure_triage_env_template(config_dir: str) -> str:
         finally:
             os.close(fd)
     return env_path
-
-
-def write_json_atomic(path: str, obj: dict) -> None:
-    tmp_path = f"{path}.tmp.{os.getpid()}"
-    fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-    try:
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-        os.write(fd, (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp_path, path)
-
-
-def append_jsonl_fsync(path: str, records: list[dict]) -> None:
-    if not records:
-        return
-    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
-    try:
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-        payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records).encode("utf-8")
-        os.write(fd, payload)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def load_jsonl(path: str) -> list[dict]:
-    if not os.path.isfile(path):
-        return []
-    out = []
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        for ln in f:
-            if not ln.endswith("\n"):
-                continue
-            try:
-                out.append(json.loads(ln))
-            except json.JSONDecodeError:
-                continue
-    return out
-
-
-def read_incremental_complete_events(events_dir: str, cursor_files: dict[str, int]) -> tuple[list[dict], dict[str, int]]:
-    new_cursor = dict(cursor_files)
-    events: list[dict] = []
-    if not os.path.isdir(events_dir):
-        return events, new_cursor
-
-    for fn in sorted(os.listdir(events_dir)):
-        if not fn.endswith(".jsonl"):
-            continue
-        fpath = os.path.join(events_dir, fn)
-        if not os.path.isfile(fpath):
-            continue
-        prev_off = int(new_cursor.get(fn, 0))
-        fsize = os.path.getsize(fpath)
-        if fsize < prev_off:
-            prev_off = 0
-        if fsize == prev_off:
-            continue
-        with open(fpath, "rb") as f:
-            f.seek(prev_off)
-            chunk = f.read()
-        last_nl = chunk.rfind(b"\n")
-        if last_nl == -1:
-            # Trailing partial line without newline: leave untouched for next pass!
-            continue
-        complete_bytes = chunk[: last_nl + 1]
-        new_cursor[fn] = prev_off + last_nl + 1
-        for raw_ln in complete_bytes.decode("utf-8", errors="replace").splitlines():
-            if not raw_ln.strip():
-                continue
-            try:
-                events.append(json.loads(raw_ln))
-            except json.JSONDecodeError:
-                continue
-    return events, new_cursor
 
 
 def sanitize_code_token(val: str, default: str = "ANOMALY_CLUSTER") -> str:
@@ -455,54 +379,6 @@ def send_alert_email_strict_metadata(tickets: list[dict], cfg: dict[str, str]) -
         if client is not None and client.data_payload_sent:
             return "DELIVERY_UNCERTAIN"
         return "FAILED_RETRYABLE"
-
-
-def _compute_inbox_and_retry_state(inbox_records: list[dict], notif_records: list[dict]) -> tuple[dict[str, dict], set[str], list[dict]]:
-    opened_by_id: dict[str, dict] = {}
-    resolved_ids: set[str] = set()
-    for r in inbox_records:
-        tid = r.get("ticket_id")
-        if not tid:
-            continue
-        if r.get("op") == "OPEN":
-            opened_by_id[tid] = r
-        elif r.get("op") == "RESOLVE":
-            resolved_ids.add(tid)
-
-    active_open_ids = set(opened_by_id.keys()) - resolved_ids
-
-    latest_notif: dict[str, dict] = {}
-    ever_notified_tids: set[str] = set()
-    for r in notif_records:
-        nid = r.get("notification_id")
-        if nid:
-            latest_notif[nid] = r
-        for tid in r.get("ticket_ids") or []:
-            ever_notified_tids.add(tid)
-
-    # Orphaned PENDING, SENT, and DELIVERY_UNCERTAIN are NEVER auto-resent;
-    # ONLY explicit FAILED_RETRYABLE with still-OPEN tickets (plus any OPEN tickets whose initial PENDING
-    # was never written due to a crash right after cursor persistence — P1-09) are queued!
-    non_retryable_nids = {
-        nid for nid, r in latest_notif.items() if r.get("state") in ("SENT", "DELIVERY_UNCERTAIN", "PENDING")
-    }
-    retryable_list = []
-    for nid, r in latest_notif.items():
-        if r.get("state") == "FAILED_RETRYABLE":
-            open_tids = [tid for tid in (r.get("ticket_ids") or []) if tid in active_open_ids]
-            if open_tids:
-                retryable_list.append({"notification_id": nid, "tickets": [opened_by_id[tid] for tid in open_tids], "ticket_ids": open_tids})
-
-    unnotified_open_tids = sorted(active_open_ids - ever_notified_tids)
-    if unnotified_open_tids:
-        un_nid = "ntf_" + hashlib.sha256(",".join(unnotified_open_tids).encode("utf-8")).hexdigest()[:12]
-        if un_nid not in non_retryable_nids and not any(x["notification_id"] == un_nid for x in retryable_list):
-            retryable_list.append({
-                "notification_id": un_nid,
-                "tickets": [opened_by_id[tid] for tid in unnotified_open_tids],
-                "ticket_ids": unnotified_open_tids,
-            })
-    return opened_by_id, non_retryable_nids, retryable_list
 
 
 def run_once() -> dict:
