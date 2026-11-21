@@ -16,6 +16,8 @@ Chief Architect 可拆出 ≥ 2 个无重叠 `Allowed Scope` 时正交默认齐�
 
 队长和编码员的写入受 `scope.allowed` 与保护契约约束。根门面文档（如 `README.md`、`ARCHITECTURE.md`）或根目录新文件须在 `scope.allowed` 中逐个显式点名才能写。派工、审验工件和临时探针限于 `.task-tmp/`，临时探针用完即弃。对外契约变化在回执说明，交主控按 diff 增量更新总图。
 
+所有安全围栏、路径红线、命令守卫与权限判断统一收敛至唯一安全真理源 `guards/`（母仓为 `plugin/guards/`）。业务与钩子脚本统一复用该目录的守卫与解析器，严禁分散复制路径黑名单或守卫、重复手写命令解析器、堆叠对抗式假沙箱。
+
 ## 2+2 Minimal Dispatch Contract
 
 `dispatch.json` 使用 `bbx.dispatch.v1`。保留范围、绑定信息和验收不变量，仓内文档与接口通过 `context_refs` 引用。需求正文由两项必填和两项可选信息组成。
@@ -59,6 +61,7 @@ Chief Architect 可拆出 ≥ 2 个无重叠 `Allowed Scope` 时正交默认齐�
 
 1. 将 `kind: "initial"` 的信封写入 `<wt>/.task-tmp/dispatch.json`，调用 `~/.gemini/config/plugins/codex-blackbox/runtime/codex-bridge.sh run-worker sol <wt> <dispatch_json>`。
 2. 一次性审验 `<wt>/.task-tmp/receipt.json` 和新增提交链，检查范围、职责拆分及 `acceptance_checks` 的实测读数。
+   - 审验发现编码员在局部脚本重复实现安全守卫或命令解析器时，作为真实缺陷发回 `review_delta`，要求收敛至 `guards/` 并复用现有实现。
 3. 审出真实缺陷时，编写 `kind: "review_delta"` 且带 `findings` 的派工，调用 `~/.gemini/config/plugins/codex-blackbox/runtime/codex-bridge.sh resume-worker <tier> <codex_session_id> <wt> <dispatch_delta_json>`。由编码员追加 `review-fix` 提交和能捕获该缺陷的最小回归测试。
 
 Astra 只读 `reviewer` 和 `plan-audit` 均只运行一次，禁止自动多轮追 `PASS`。`reviewer` 省略 `--effort` 时底层桥接沿用默认 `medium`，重度跨系统架构演进可显式提高审查档位。`plan-audit` 由用户显式触发，主控按用户指定或 `/bbx-plan-max` 的五档规则选档，启动时告知档位及原因，并显式传 `--effort <level>`。调用方显式指定输出 Schema 时按该结构返回。双栏评审的 `feasibility_gaps` 由主控直接修正，涉及编码时按范围派编队。`horizon_tradeoffs` 附「未来收益 vs 当下代价」由主控交用户拍板。

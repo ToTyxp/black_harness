@@ -119,6 +119,32 @@ class TestV71PromptZones(unittest.TestCase):
 
 
 class TestV8Rules(unittest.TestCase):
+    def test_security_guards_use_one_directory(self):
+        for path in (
+            "rules/GEMINI.md", "rules/WORKFLOWS.md", "agents/bbx-squad-lead.md",
+            "runtime/prompts/WORKER_AGENTS.md",
+        ):
+            with self.subTest(path=path):
+                text = (PLUGIN_ROOT / path).read_text(encoding="utf-8")
+                self.assertRegex(
+                    text,
+                    r"安全围栏[^。\n]*路径红线[^。\n]*命令守卫[^。\n]*权限判断[^。\n]*统一收敛"
+                    r"[^。\n]*唯一安全真理源 `guards/`[^。\n]*母仓为 `plugin/guards/`",
+                )
+                self.assertRegex(
+                    text,
+                    r"业务与钩子脚本[^。\n]*复用[^。\n]*严禁[^。\n]*分散复制路径黑名单或守卫"
+                    r"[^。\n]*重复手写命令解析器[^。\n]*堆叠对抗式假沙箱",
+                )
+
+        captain = (PLUGIN_ROOT / "agents" / "bbx-squad-lead.md").read_text(encoding="utf-8")
+        review = captain.split("## 派工与审验\n", 1)[1].split("\n## ", 1)[0]
+        self.assertRegex(
+            review,
+            r"审验发现[^。\n]*局部脚本[^。\n]*重复实现安全守卫或命令解析器"
+            r"[^。\n]*真实缺陷[^。\n]*发回 `review_delta`[^。\n]*收敛[^。\n]*`guards/`[^。\n]*复用",
+        )
+
     def test_main_rules_define_the_child_branch_workflow_and_panel_states(self):
         for rule in ("GEMINI.md", "WORKFLOWS.md"):
             with self.subTest(rule=rule):

@@ -13,6 +13,8 @@ description: BBX V8.0 runbook for the Chief Architect to dispatch isolated squad
 
 ## 2. 主 → 子 → 孙
 
+所有安全围栏、路径红线、命令守卫与权限判断统一收敛至唯一安全真理源 `guards/`（母仓为 `plugin/guards/`）。业务与钩子脚本统一复用该目录的守卫与解析器，严禁分散复制路径黑名单或守卫、重复手写命令解析器、堆叠对抗式假沙箱。
+
 1. **宿主主目录留在 `main`**。接到已确认方向的改码任务，立即用 `worktree.sh child-create <repo> feat/<slug>` 建独立子工作区，支持多个对话窗口并行。按宪章在子工作区直接提交薄接口骨架、类型/Schema 契约、目录结构与少量共享入口桩。≤ 2 个文件的确定性同步或收尾可直通，多轮排障或核心业务、算法、状态机改动转派编队。
 2. **由子分支基准创建孙克隆**。在薄桩提交后取子分支 HEAD 作为 `child_base_sha`，按模块执行下列命令。
    ```text
