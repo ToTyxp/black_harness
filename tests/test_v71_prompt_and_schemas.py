@@ -94,6 +94,21 @@ class TestV71PromptZones(unittest.TestCase):
         self.assertIn("`./.task-tmp/bbx-step-git commit -m ... -- <paths>`", worker)
         self.assertNotIn("strict", worker)
 
+    def test_worker_prefers_behavior_preserving_splits_when_adding_features(self):
+        worker = (PLUGIN_ROOT / "runtime" / "prompts" / "WORKER_AGENTS.md").read_text(encoding="utf-8")
+        boundary = worker.split("## 黑盒边界与先拆后改\n", 1)[1].split("\n## ", 1)[0]
+        self.assertNotRegex(boundary, r"\d+\s*行")
+        self.assertRegex(boundary, r"单一职责[^。\n]*模块小而清晰[^。\n]*对外只暴露公开入口")
+        self.assertRegex(
+            boundary,
+            r"冗长或职责混杂[^。\n]*增加功能[^。\n]*`scope\.allowed` 允许拆出新文件"
+            r"[^。\n]*优先[^。\n]*`refactor-split`[^。\n]*行为等价拆分[^。\n]*再叠加功能",
+        )
+        self.assertRegex(boundary, r"净删减[^。\n]*瘦身重构[^。\n]*局部微改[^。\n]*直接就地改干净")
+        self.assertIn("BBX-Role: <refactor-split|worker|review-fix>", worker.splitlines())
+        self.assertNotIn("risks", worker)
+        self.assertEqual(worker.count("diff_summary"), 1)
+
     def test_main_rules_worker_and_reviewer_use_separate_paths(self):
         rules = PLUGIN_ROOT / "rules"
         main_rules = {"GEMINI.md", "WORKFLOWS.md"}
