@@ -748,10 +748,16 @@ def _run_locked(log_dir, cfg):
     suppressed = api_called = False
     if anomalies:
         now = dt.datetime.now(dt.timezone.utc)
-        api_called = bool((cfg.get("TRIAGE_API_BASE") or "").strip() and (cfg.get("TRIAGE_API_KEY") or "").strip())
         notes = []
-        if api_called:
-            notes = call_triage_api([telemetry_store.to_outbound_allowlist_record(e) for e in anomalies.values()], cfg)
+        if (cfg.get("TRIAGE_API_BASE") or "").strip() and (cfg.get("TRIAGE_API_KEY") or "").strip():
+            outbound_events = [
+                telemetry_store.to_outbound_allowlist_record(event)
+                for event in anomalies.values()
+                if telemetry_store.alert_fingerprint(event) not in state["active_by_fingerprint"]
+            ]
+            if outbound_events:
+                api_called = True
+                notes = call_triage_api(outbound_events, cfg)
         candidates = build_verified_tickets(list(anomalies.values()), notes, now=now)
         ops, suppressed = _plan_inbox_ops(candidates, state, now, cooldown_sec)
         append_jsonl_fsync(inbox_path, ops)

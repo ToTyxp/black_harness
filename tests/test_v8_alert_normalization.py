@@ -98,7 +98,7 @@ class MockProtocols:
 
 class AlertNormalizationTest(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.logs = self.root / "logs"
         self.config = self.root / "config"
         self.events_dir = self.logs / "events"
@@ -413,6 +413,32 @@ class AlertNormalizationTest(unittest.TestCase):
         self.assertEqual([row["event_ids"] for row in self.inbox()], [[e["event_id"]] for e in event_list])
         self.assertEqual([row["severity"] for row in self.inbox()], ["HIGH"] + ["MEDIUM"] * 5)
 
+    def test_triage_api_only_receives_events_for_new_tickets(self):
+        wire = self.protocols(http=True)
+        first, repeated, mixed_update = (self.event(i) for i in range(1, 4))
+        new_group = self.event(4, repo=REPO_B)
+
+        self.append_events(first)
+        self.assertTrue(mailer.run_once()["api_called"])
+        self.assertEqual(len(wire.requests), 1)
+        self.assertEqual(wire.requests[0]["events"], [store.to_outbound_allowlist_record(first)])
+
+        self.append_events(repeated)
+        result = mailer.run_once()
+        self.assertFalse(result["api_called"])
+        self.assertEqual(result["email_state"], "SUPPRESSED_COOLDOWN")
+        self.assertEqual(len(wire.requests), 1)
+
+        self.append_events(mixed_update, new_group)
+        result = mailer.run_once()
+        self.assertTrue(result["api_called"])
+        self.assertEqual(result["new_tickets"], 1)
+        self.assertEqual(len(wire.requests), 2)
+        self.assertEqual(wire.requests[-1]["events"], [store.to_outbound_allowlist_record(new_group)])
+        update, opened = self.inbox()[-2:]
+        self.assertEqual(update["added_event_ids"], [mixed_update["event_id"]])
+        self.assertEqual(opened["event_ids"], [new_group["event_id"]])
+
     def test_local_legacy_id_is_accepted_without_grounding_ai_notes(self):
         wire = self.protocols(http=True)
         legacy = dict(self.event(1), event_id="evt_20261117_dayone000001")
@@ -509,7 +535,10 @@ class AlertNormalizationTest(unittest.TestCase):
         pool.touch()
         gateway.touch()
 
-        listing = self.cli("list")
+        config_link = self.root / "config-link"
+        config_link.symlink_to(self.config, target_is_directory=True)
+        with mock.patch.dict(os.environ, {"CODEX_BLACKBOX_CONFIG_DIR": str(config_link)}):
+            listing = self.cli("list")
         self.assertEqual(listing["open_count"], 4)
         ticket = next(t for t in listing["open_tickets"] if t["ticket_id"] == opened["ticket_id"])
         self.assertEqual(ticket["occurrence_count"], 2)
