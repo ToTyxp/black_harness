@@ -18,10 +18,9 @@ import argparse
 from contextlib import contextmanager
 import datetime as dt
 import fcntl
-import fnmatch
 import json
 import os
-import posixpath
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -32,7 +31,20 @@ SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+PLUGIN_ROOT = str(Path(__file__).resolve().parents[1])
+if PLUGIN_ROOT not in sys.path:
+    sys.path.insert(0, PLUGIN_ROOT)
+
+from guards.git_fence import (
+    HARD_PROTECTED_EXACT, HARD_PROTECTED_PREFIXES, HEX40_RE, LARGE_ASSET_SUFFIXES,
+    MAX_STAGED_BLOB_BYTES, RESIDUAL_DEBT_RE, RESIDUAL_TODO_RE, SMELL_RE, SchemaError,
+    _audit_object_contents, _audit_tip_entries, _cmd_check_staged, _diff_trees_all_entries,
+    _diff_trees_all_entries_with_oid, _is_ancestor, _parse_first_parent_chain, _read_batch_blob,
+    _symlink_target_error, _verify_safe_symlink_in_commit, audit_commit_chain, check_path_scope,
+    fetch_step_tip, match_scope_pattern, normalize_rel_repo_path, validate_scope,
+    verify_single_parent_chain, verify_step_ancestry,
+)
+
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
@@ -41,38 +53,12 @@ MAX_INTENT_CHARS = 500
 COMMIT_HEADER_RE = re.compile(
     r"^(?P<type>feat|fix|refactor|test|docs|chore)\((?P<scope>[A-Za-z0-9_.-]+)\):\s+(?P<summary>\S.*)$"
 )
-SMELL_RE = re.compile(
-    r"(/Users/|/home/|localhost:[0-9]+|127\.0\.0\.1:[0-9]+|_old\b|_v2\b|Deprecated|debugger)"
-)
-
 DEFAULT_WORKER_NAME = "BBX Sol"
 DEFAULT_WORKER_EMAIL = "sol@bbx.local"
 DEFAULT_ASTRA_NAME = "BBX Astra"
 DEFAULT_ASTRA_EMAIL = "astra@bbx.local"
 DEFAULT_CARBON_NAME = "BBX Carbon"
 DEFAULT_CARBON_EMAIL = "carbon@bbx.local"
-
-HARD_PROTECTED_PREFIXES = (".git/", ".agents/", ".task-tmp/")
-HARD_PROTECTED_EXACT = {".git", ".agents", ".task-tmp"}
-MAX_STAGED_BLOB_BYTES = 2 * 1024 * 1024
-LARGE_ASSET_SUFFIXES = (
-    ".sqlite", ".sqlite3", ".db", ".pt", ".pth", ".onnx", ".safetensors",
-    ".ckpt", ".gguf", ".h5", ".parquet", ".mp4", ".mov", ".zip",
-)
-
-
-class SchemaError(Exception):
-    def __init__(self, code: str, message: str, exit_code: int = 65) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.exit_code = exit_code
-
-
-# Match the literal markers without embedding them in the audited source.
-RESIDUAL_TODO_RE = re.compile(r"TODO\(codex\)")
-RESIDUAL_DEBT_RE = re.compile(r"@coupling\-debt")
-
 
 def get_config_dir() -> str:
     override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
@@ -312,13 +298,6 @@ def quarantine_step_bundle(repo_real, step_git, expected_base, pinned, sandbox_e
         yield q_bare, clean_env
 
 
-def _is_ancestor(repo: str, ancestor: str, tip: str) -> bool:
-    return subprocess.run(
-        ["git", "-C", repo, "merge-base", "--is-ancestor", ancestor, tip],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    ).returncode == 0
-
-
 def _handoff_legacy_bare(repo: str, bare_repo: str) -> str:
     bare_repo = os.path.realpath(os.path.expanduser(bare_repo))
     try:
@@ -504,348 +483,6 @@ def parse_tasks_packet(raw: str) -> Dict[str, Any]:
     }
 
 
-def normalize_rel_repo_path(raw_path: str) -> str:
-    if not raw_path or "\x00" in raw_path or raw_path.startswith("/") or raw_path.startswith("~"):
-        raise SchemaError("BAD_PATH", f"Path must be repository-relative without leading '/' or '~': {raw_path!r}", 68)
-    parts = raw_path.replace("\\", "/").split("/")
-    if any(p in ("", ".", "..") for p in parts if p != ""):
-        if ".." in parts:
-            raise SchemaError("PATH_TRAVERSAL", f"Path traversal '..' forbidden: {raw_path!r}", 68)
-    norm = posixpath.normpath(raw_path.replace("\\", "/"))
-    if norm in ("", ".", "..") or norm.startswith("../") or norm.startswith("/"):
-        raise SchemaError("BAD_PATH", f"Invalid normalized relative path: {raw_path!r}", 68)
-    return norm
-
-
-def match_scope_pattern(rel_path: str, pattern: str) -> bool:
-    pat = pattern.strip().strip("`").strip()
-    if not pat:
-        return False
-    if pat.endswith("/**"):
-        prefix = pat[:-3].rstrip("/")
-        return rel_path == prefix or rel_path.startswith(prefix + "/")
-    if pat.endswith("/"):
-        prefix = pat.rstrip("/")
-        return rel_path == prefix or rel_path.startswith(prefix + "/")
-    if "**" in pat:
-        regex_parts: List[str] = ["^"]
-        i = 0
-        while i < len(pat):
-            if pat[i : i + 3] == "**/":
-                regex_parts.append("(?:.+/)?")
-                i += 3
-            elif pat[i : i + 2] == "**":
-                regex_parts.append(".*")
-                i += 2
-            elif pat[i] == "*":
-                regex_parts.append("[^/]*")
-                i += 1
-            elif pat[i] == "?":
-                regex_parts.append("[^/]")
-                i += 1
-            else:
-                regex_parts.append(re.escape(pat[i]))
-                i += 1
-        regex_parts.append("$")
-        return re.match("".join(regex_parts), rel_path) is not None
-    if "*" in pat or "?" in pat or "[" in pat:
-        if "/" not in pat:
-            return fnmatch.fnmatchcase(rel_path, pat) and "/" not in rel_path
-        return fnmatch.fnmatchcase(rel_path, pat)
-    return rel_path == pat
-
-
-def check_path_scope(
-    rel_path: str,
-    allowed_patterns: Sequence[str],
-    protected_patterns: Sequence[str],
-    *,
-    allow_root_files: bool = False,
-) -> Tuple[bool, str]:
-    """Deny-Overrides scope evaluator: Protected ALWAYS wins over Allowed globs (Astra P0-5)."""
-    try:
-        norm = normalize_rel_repo_path(rel_path)
-    except SchemaError as exc:
-        return False, exc.message
-
-    if norm in HARD_PROTECTED_EXACT or any(norm.startswith(pfx) for pfx in HARD_PROTECTED_PREFIXES):
-        return False, f"HARD_PROTECTED: '{norm}' is inside protected system metadata directory"
-
-    for prot in protected_patterns:
-        if match_scope_pattern(norm, prot):
-            return False, f"PROTECTED_OVERRIDE: '{norm}' matched Protected Contract rule '{prot}'"
-
-    if "/" not in norm or "/" not in rel_path:
-        root_name = norm if "/" not in norm else rel_path
-        if any(pattern.strip().strip("`").strip() == root_name for pattern in allowed_patterns):
-            return True, "ALLOWED"
-        if not allow_root_files:
-            return False, f"ROOT_FILE_FENCE: '{norm}' requires an exact Allowed Scope entry or allow_root_files"
-
-    for allow in allowed_patterns:
-        if match_scope_pattern(norm, allow):
-            return True, "ALLOWED"
-
-    return False, f"OUT_OF_SCOPE: '{norm}' is not covered by any Allowed Scope rule"
-
-
-# ---------------------------------------------------------------------------
-# Per-Commit Single-Parent & Explicit (parent_tree, child_tree) Chain Auditor
-# ---------------------------------------------------------------------------
-
-def verify_single_parent_chain(repo_dir: str, base_sha: str, tip_sha: str, allow_empty: bool = False) -> List[str]:
-    """Verify tip_sha descends from base_sha via strictly single-parent commits (no merges, no side forks)."""
-    if not HEX40_RE.match(base_sha) or not HEX40_RE.match(tip_sha):
-        raise SchemaError("BAD_SHA", f"Expected 40-char hex SHAs, got base={base_sha!r} tip={tip_sha!r}", 64)
-    if base_sha == tip_sha:
-        if allow_empty:
-            return []
-        raise SchemaError("EMPTY_CHAIN", f"Target tip ({tip_sha}) equals base ({base_sha}); zero commits produced", 66)
-
-    limit = 5000
-    result = subprocess.run(
-        ["git", "-C", repo_dir, "rev-list", "--first-parent", "--parents",
-         f"--max-count={limit + 2}", f"{base_sha}..{tip_sha}"],
-        capture_output=True, text=True,
-    )
-    rows = result.stdout.splitlines() if result.returncode == 0 else []
-    try:
-        return _parse_first_parent_chain(rows, base_sha, tip_sha, limit)
-    except SchemaError:
-        if not _is_ancestor(repo_dir, base_sha, tip_sha):
-            raise SchemaError("NOT_ANCESTOR", f"Base ({base_sha}) is not an ancestor of target ({tip_sha})", 67) from None
-        raise
-
-
-def _parse_first_parent_chain(rows: Sequence[str], base_sha: str, tip_sha: str, limit: int) -> List[str]:
-    chain_rev = []
-    expected = tip_sha
-    for row in rows:
-        if len(chain_rev) == limit:
-            raise SchemaError("CHAIN_TOO_DEEP", f"Commit chain exceeded safety bound of {limit} commits", 67)
-        parts = row.split()
-        if not parts or parts[0] != expected or expected == base_sha:
-            raise SchemaError("NON_LINEAR_COMMIT", f"Expected commit {expected} in first-parent chain", 67)
-        if len(parts) != 2:
-            raise SchemaError(
-                "NON_LINEAR_COMMIT",
-                f"Commit {expected} has {len(parts) - 1} parents (strictly single-parent linear commits required!)",
-                67,
-            )
-        chain_rev.append(expected)
-        expected = parts[1]
-
-    if not chain_rev or expected != base_sha:
-        raise SchemaError("NON_LINEAR_COMMIT", f"First-parent chain from {tip_sha} did not reach base {base_sha}", 67)
-    chain_rev.reverse()
-    return chain_rev
-
-
-def _diff_trees_all_entries(repo_dir: str, parent_sha: str, child_sha: str) -> List[Tuple[str, str, str]]:
-    """Return list of (status, new_mode, rel_path) across explicit parent_tree -> child_tree including both rename ends."""
-    return [(status, mode, path) for status, mode, path, _ in _diff_trees_all_entries_with_oid(repo_dir, parent_sha, child_sha)]
-
-
-def _diff_trees_all_entries_with_oid(repo_dir: str, parent_sha: str, child_sha: str) -> List[Tuple[str, str, str, str]]:
-    raw = subprocess.check_output(
-        [
-            "git",
-            "-C",
-            repo_dir,
-            "-c",
-            "core.quotepath=false",
-            "diff-tree",
-            "-r",
-            "-M",
-            "-C",
-            "--no-commit-id",
-            "--raw",
-            "-z",
-            f"{parent_sha}^{{tree}}",
-            f"{child_sha}^{{tree}}",
-        ]
-    )
-    if not raw:
-        return []
-    tokens = raw.split(b"\x00")
-    entries: List[Tuple[str, str, str, str]] = []
-    i = 0
-    while i < len(tokens) and tokens[i]:
-        meta = tokens[i].decode("utf-8", errors="replace")
-        # format: :oldmode newmode oldsha newsha status
-        mparts = meta.lstrip(":").split()
-        new_mode = mparts[1] if len(mparts) >= 2 else "100644"
-        new_oid = mparts[3] if len(mparts) >= 4 else ""
-        status = mparts[4] if len(mparts) >= 5 else "M"
-        st_code = status[0]
-        i += 1
-        if st_code in ("R", "C"):
-            old_p = tokens[i].decode("utf-8", errors="replace")
-            new_p = tokens[i + 1].decode("utf-8", errors="replace")
-            i += 2
-            entries.append((f"{st_code}_OLD", "000000", old_p, ""))
-            entries.append((f"{st_code}_NEW", new_mode, new_p, new_oid))
-        else:
-            p = tokens[i].decode("utf-8", errors="replace")
-            i += 1
-            entries.append((st_code, new_mode, p, new_oid))
-    return entries
-
-
-def _verify_safe_symlink_in_commit(repo_dir: str, commit_sha: str, rel_path: str) -> Optional[str]:
-    target = subprocess.check_output(
-        ["git", "-C", repo_dir, "show", f"{commit_sha}:{rel_path}"], text=True, errors="replace"
-    )
-    return _symlink_target_error(rel_path, target)
-
-
-def _symlink_target_error(rel_path: str, target: str) -> Optional[str]:
-    if not target or target.startswith("/") or target.startswith("~"):
-        return f"SYMLINK_ESCAPE: symlink '{rel_path}' points to absolute/home target {target!r}"
-    joined = posixpath.normpath(posixpath.join(posixpath.dirname(rel_path), target))
-    if joined == ".." or joined.startswith("../") or joined.startswith("/"):
-        return f"SYMLINK_ESCAPE: symlink '{rel_path}' -> {target!r} escapes repository root"
-    return None
-
-
-def _read_batch_blob(proc: subprocess.Popen[bytes], oid: str) -> str:
-    assert proc.stdin is not None and proc.stdout is not None
-    object_id = oid.encode("ascii")
-    # Read each reply before sending the next request so either pipe can fill safely.
-    proc.stdin.write(object_id + b"\n")
-    proc.stdin.flush()
-    header = proc.stdout.readline()
-    if header == object_id + b" missing\n":
-        raise ValueError(f"Missing Git blob {oid}")
-    parts = header.removesuffix(b"\n").split(b" ")
-    if not header.endswith(b"\n") or len(parts) != 3 or parts[:2] != [object_id, b"blob"] or not parts[2].isdigit():
-        raise ValueError(f"Invalid cat-file batch header for {oid}: {header!r}")
-
-    remaining = int(parts[2])
-    content = bytearray()
-    while remaining:
-        chunk = proc.stdout.read(min(remaining, 64 * 1024))
-        if not chunk:
-            raise EOFError(f"Incomplete cat-file batch payload for {oid}")
-        content.extend(chunk)
-        remaining -= len(chunk)
-    if proc.stdout.read(1) != b"\n":
-        raise ValueError(f"Missing cat-file batch payload terminator for {oid}")
-    return content.decode("utf-8", errors="replace")
-
-
-def _audit_tip_entries(
-    repo_dir: str, tip_sha: str, allowed_patterns: Sequence[str], protected_patterns: Sequence[str],
-    touched_paths: set[str], allow_root_files: bool,
-) -> List[Tuple[str, str]]:
-    raw = subprocess.check_output(["git", "-C", repo_dir, "-c", "core.quotepath=false", "ls-tree", "-r", "-z", tip_sha])
-    entries = []
-    for record in raw.split(b"\x00"):
-        if not record:
-            continue
-        meta, path = record.split(b"\t", 1)
-        mode, _, oid = meta.split()
-        if mode == b"160000":
-            continue
-        rel_p = path.decode("utf-8", errors="replace")
-        ok, _ = check_path_scope(rel_p, allowed_patterns, protected_patterns, allow_root_files=allow_root_files)
-        if (ok or rel_p in touched_paths) and not rel_p.startswith("openspec/"):
-            entries.append((rel_p, oid.decode("ascii")))
-    return entries
-
-
-def _audit_object_contents(
-    repo_dir: str, checks: Sequence[str | Tuple[str, str, str]], tip_entries: Sequence[Tuple[str, str]],
-) -> List[str]:
-    if not tip_entries and all(isinstance(check, str) for check in checks):
-        return [check for check in checks if isinstance(check, str)]
-
-    violations = []
-    cmd = ["git", "-C", repo_dir, "cat-file", "--batch"]
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
-        for check in checks:
-            if isinstance(check, str):
-                violations.append(check)
-                continue
-            csha, rel_p, oid = check
-            target = _read_batch_blob(proc, oid).replace("\r\n", "\n").replace("\r", "\n")
-            sym_err = _symlink_target_error(rel_p, target)
-            if sym_err:
-                violations.append(f"[{csha[:10]}] {sym_err}")
-        for rel_p, oid in tip_entries:
-            for idx, ln in enumerate(_read_batch_blob(proc, oid).splitlines(), 1):
-                if RESIDUAL_TODO_RE.search(ln):
-                    violations.append(f"RESIDUAL_TODO: {rel_p}:{idx}:{ln.strip()}")
-                if RESIDUAL_DEBT_RE.search(ln):
-                    violations.append(f"RESIDUAL_DEBT: {rel_p}:{idx}:{ln.strip()}")
-    if proc.returncode:
-        raise subprocess.CalledProcessError(proc.returncode, cmd)
-    return violations
-
-
-def audit_commit_chain(
-    repo_dir: str,
-    base_sha: str,
-    tip_sha: str,
-    allowed_patterns: Sequence[str],
-    protected_patterns: Sequence[str],
-    *,
-    fail_on_smells: bool = False,
-    allow_root_files: bool = False,
-    commits: Optional[Sequence[str]] = None,
-) -> Dict[str, Any]:
-    if not allowed_patterns:
-        raise SchemaError("EMPTY_ALLOWED_SCOPE", "Allowed Scope list cannot be empty", 65)
-
-    chain = verify_single_parent_chain(repo_dir, base_sha, tip_sha, allow_empty=False) if commits is None else list(commits)
-    if not chain:
-        raise SchemaError("EMPTY_CHAIN", "No commits to audit", 66)
-    # Keep pending symlink checks in the same order as the diagnostics found during the diff walk.
-    checks: List[str | Tuple[str, str, str]] = []
-    touched_paths: set[str] = set()
-
-    prev = base_sha
-    for csha in chain:
-        entries = _diff_trees_all_entries_with_oid(repo_dir, prev, csha)
-        if not entries:
-            checks.append(f"EMPTY_COMMIT_DIFF: commit {csha[:10]} has zero tree changes relative to parent")
-        for st_code, new_mode, rel_p, new_oid in entries:
-            touched_paths.add(rel_p)
-            ok, reason = check_path_scope(rel_p, allowed_patterns, protected_patterns, allow_root_files=allow_root_files)
-            if not ok:
-                checks.append(f"[{csha[:10]}:{st_code}] {reason}")
-                continue
-            if new_mode == "120000" and st_code != "D":
-                checks.append((csha, rel_p, new_oid))
-            if new_mode == "160000":
-                checks.append(f"[{csha[:10]}] SUBMODULE_FORBIDDEN: gitlink mode 160000 not permitted ({rel_p})")
-        prev = csha
-
-    tip_entries = _audit_tip_entries(repo_dir, tip_sha, allowed_patterns, protected_patterns, touched_paths, allow_root_files)
-    violations = _audit_object_contents(repo_dir, checks, tip_entries)
-
-    added_lines = subprocess.check_output(
-        ["git", "-C", repo_dir, "-c", "core.quotepath=false", "diff", "--no-renames", "-U0", base_sha, tip_sha],
-        text=True,
-        errors="replace",
-    ).splitlines()
-    smell_hits: List[str] = []
-    for idx, ln in enumerate(added_lines, 1):
-        if ln.startswith("+") and not ln.startswith("+++") and SMELL_RE.search(ln[1:]):
-            smell_hits.append(f"diff+{idx}: {ln[1:].strip()}")
-
-    if fail_on_smells and smell_hits:
-        violations.extend(f"SMELL_REJECT: {h}" for h in smell_hits)
-
-    return {
-        "ok": len(violations) == 0,
-        "commits": chain,
-        "touched_paths": sorted(touched_paths),
-        "violations": violations,
-        "smell_warnings": smell_hits,
-    }
-
-
 # ---------------------------------------------------------------------------
 # All-Mode Git Commit Micro-Card & Agent Identity Validator
 # ---------------------------------------------------------------------------
@@ -1003,21 +640,6 @@ def validate_and_resolve_context_refs(repo_dir: str, base_sha: str, context_refs
         blob_sha = ls_out.split()[2]
         resolved.append({"path": norm, "blob_sha": blob_sha})
     return resolved
-
-
-def validate_scope(scope: Any) -> None:
-    required = {"allowed", "protected"}
-    optional = {"allow_root_files", "allow_large_assets"}
-    if not isinstance(scope, dict) or required - scope.keys() or scope.keys() - required - optional:
-        raise SchemaError("BAD_DISPATCH_SCOPE", "scope requires allowed and protected with optional file exceptions", 64)
-    for key in ("allowed", "protected", "allow_large_assets"):
-        patterns = scope.get(key, [])
-        if not isinstance(patterns, list) or not all(isinstance(p, str) and p.strip() for p in patterns):
-            raise SchemaError("BAD_DISPATCH_SCOPE", f"scope.{key} must be a string array", 64)
-    if not scope["allowed"]:
-        raise SchemaError("BAD_DISPATCH_SCOPE", "scope.allowed must be non-empty", 64)
-    if not isinstance(scope.get("allow_root_files", False), bool):
-        raise SchemaError("BAD_DISPATCH_SCOPE", "scope.allow_root_files must be a boolean", 64)
 
 
 def validate_dispatch_envelope(
@@ -1294,56 +916,6 @@ def validate_receipt_envelope(
 # ---------------------------------------------------------------------------
 # CLI Entrypoint for Git Hooks & Runtime Shell Scripts
 # ---------------------------------------------------------------------------
-
-def _cmd_check_staged(args: argparse.Namespace) -> int:
-    git = ["git", f"--git-dir={args.git_dir}", f"--work-tree={args.work_tree}"]
-    with open(args.scope_json, encoding="utf-8") as scope_file:
-        scope = json.load(scope_file)
-    if isinstance(scope, dict):
-        scope.setdefault("protected", [])
-    validate_scope(scope)
-    raw = subprocess.check_output([*git, "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z"])
-    if not raw:
-        sys.stderr.write("BBX_PRECOMMIT_REJECT: No staged changes to commit.\n")
-        return 1
-    pending = []
-    rejection = ""
-    fields = iter(raw[:-1].split(b"\x00"))
-    for meta, path in zip(fields, fields):
-        _, mode, _, oid, status = meta.decode("ascii").split()
-        rel_path = os.fsdecode(path)
-        ok, reason = check_path_scope(
-            rel_path, scope["allowed"], scope["protected"],
-            allow_root_files=scope.get("allow_root_files", False),
-        )
-        if not ok:
-            rejection = reason
-            break
-        if status == "D" or any(
-            match_scope_pattern(rel_path, pattern) for pattern in scope.get("allow_large_assets", [])
-        ):
-            continue
-        if rel_path.lower().endswith(LARGE_ASSET_SUFFIXES):
-            rejection = f"LARGE_ASSET: '{rel_path}' has a restricted suffix"
-            break
-        if mode != "160000":
-            pending.append((rel_path, oid))
-
-    if pending:
-        # Earlier entries' size checks take precedence over the first scope or suffix rejection.
-        sizes = subprocess.check_output(
-            [*git, "cat-file", "--batch-check=%(objectsize)"],
-            input="".join(oid + "\n" for _, oid in pending), text=True,
-        ).splitlines()
-        for (rel_path, _), size in zip(pending, sizes, strict=True):
-            if int(size) > MAX_STAGED_BLOB_BYTES:
-                rejection = f"LARGE_ASSET: staged '{rel_path}' exceeds {MAX_STAGED_BLOB_BYTES} bytes"
-                break
-    if rejection:
-        sys.stderr.write(f"BBX_PRECOMMIT_REJECT: {rejection}\n")
-        return 1
-    return 0
-
 
 def _cmd_check_commit_msg(args: argparse.Namespace) -> int:
     with open(args.msg_file, encoding="utf-8", errors="replace") as msg_file:

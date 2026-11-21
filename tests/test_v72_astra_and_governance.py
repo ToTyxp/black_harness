@@ -29,6 +29,7 @@ with patch.object(sys, "path", PLUGIN_PATHS + sys.path):
     import plugin_hook
     from bbx_pool_turn import ROLES, role_settings
     from bbx_schema import SMELL_RE
+    from guards import git_fence
 
 
 REVIEWER_PROMPT = "plugin/runtime/prompts/REVIEWER_PROMPT.md"
@@ -984,7 +985,7 @@ class CommitRangeTests(unittest.TestCase):
             for ancestor in (False, True):
                 with self.subTest(ancestor=ancestor, failure=failure, status=status), \
                         patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], status, rows)), \
-                        patch.object(bbx_schema, "_is_ancestor", return_value=ancestor) as ancestry:
+                        patch.object(git_fence, "_is_ancestor", return_value=ancestor) as ancestry:
                     with self.assertRaises(bbx_schema.SchemaError) as error:
                         bbx_schema.verify_single_parent_chain(str(self.repo), base, tip)
                     ancestry.assert_called_once_with(str(self.repo), base, tip)
@@ -992,7 +993,7 @@ class CommitRangeTests(unittest.TestCase):
                     self.assertEqual(error.exception.exit_code, 67)
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
             [], 0, long_chain.partition("\n")[2],
-        )), patch.object(bbx_schema, "_is_ancestor") as ancestry:
+        )), patch.object(git_fence, "_is_ancestor") as ancestry:
             accepted = bbx_schema.verify_single_parent_chain(str(self.repo), base, parent)
             self.assertEqual((len(accepted), accepted[-1]), (5000, parent))
             ancestry.assert_not_called()
@@ -1060,7 +1061,7 @@ class CommitRangeTests(unittest.TestCase):
         tip = self.git("rev-parse", "HEAD")
         sequence = (first, second, tip)
         with patch.object(subprocess, "Popen", wraps=subprocess.Popen) as spawn, \
-                patch.object(bbx_schema, "verify_single_parent_chain") as verify:
+                patch.object(git_fence, "verify_single_parent_chain") as verify:
             audit = bbx_schema.audit_commit_chain(str(self.repo), base, tip, ["data/**", "openspec/**"], [], commits=sequence)
         verify.assert_not_called()
         commands = [call.args[0][3:] for call in spawn.call_args_list]
@@ -1086,7 +1087,7 @@ class CommitRangeTests(unittest.TestCase):
         path.unlink()
         tip = self.commit("delete file")
         with patch.object(subprocess, "Popen", wraps=subprocess.Popen) as spawn, \
-                patch.object(bbx_schema, "verify_single_parent_chain") as verify:
+                patch.object(git_fence, "verify_single_parent_chain") as verify:
             with self.assertRaises(bbx_schema.SchemaError) as error:
                 bbx_schema.audit_commit_chain(str(self.repo), first, tip, [path.name], [], commits=[])
             self.assertEqual((error.exception.code, error.exception.exit_code), ("EMPTY_CHAIN", 66))
