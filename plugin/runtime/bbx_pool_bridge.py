@@ -2,6 +2,7 @@
 """Connect bridge invocations to the pool and the single-shot fallback."""
 
 import argparse
+from contextlib import suppress
 import hashlib
 import importlib.util
 import json
@@ -17,7 +18,7 @@ from bbx_pool_home import (
     get_config_dir, read_json, write_json, write_private,
 )
 from bbx_pool_turn import ACTIONS, watchdog_limits
-from bbx_schema import HEX40_RE, SchemaError, validate_receipt_envelope
+from bbx_schema import HEX40_RE, UUID_RE, SchemaError, validate_receipt_envelope
 from telemetry_store import append_event, compact_line, latest_probe_metrics, summarize_probe_stats
 
 RUNTIME = Path(__file__).resolve().parent
@@ -190,6 +191,13 @@ def render_receipt(argv):
         write_private(Path(args.out_file), raw)
 
     meta = json.loads(args.wt_meta)
+    common_git, dispatch_id = meta.get("common_git"), receipt.get("dispatch_id")
+    if isinstance(common_git, str) and common_git and isinstance(dispatch_id, str) and UUID_RE.fullmatch(dispatch_id):
+        with suppress(OSError):
+            if (root := Path(common_git)).is_dir():
+                archive = root / "gate-receipts" / "receipts" / f"{dispatch_id}.json"
+                archive.parent.mkdir(parents=True, exist_ok=True)
+                write_private(archive, raw)
     dispatch = read_json(Path(args.dispatch))
     repo = meta.get("repo_real", "")
     workspace = meta.get("wt_real") or repo

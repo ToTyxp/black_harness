@@ -245,8 +245,32 @@ class TestCompactBoard(unittest.TestCase):
 
     def test_board_still_validates_receipts_with_a_schema(self):
         receipt = {"schema": "bbx.receipt.v1", "state": "completed", "head_sha": BASE_SHA}
-        result = self.render(receipt, {}, expected_exit=70)
+        receipt["dispatch_id"] = compact_receipt()["dispatch_id"]
+        result = self.render(receipt, {}, expected_exit=70, common_git=str(self.repo))
         self.assertIn("BAD_RECEIPT_KEYS", result.stderr)
+        self.assertFalse((self.repo / "gate-receipts").exists())
+
+    def test_render_archives_original_receipt_with_private_permissions(self):
+        receipt = legacy_receipt()
+        self.render(receipt, legacy_dispatch(), common_git=str(self.repo), copy_output=False)
+        archive = self.repo / "gate-receipts" / "receipts" / f"{receipt['dispatch_id']}.json"
+        self.assertEqual(archive.read_bytes(), (self.root / "raw.json").read_bytes())
+        self.assertEqual(stat.S_IMODE(archive.stat().st_mode), 0o600)
+
+    def test_render_skips_archive_for_invalid_location_or_id(self):
+        missing = self.root / "missing.git"
+        self.render(compact_receipt(), {}, common_git=str(missing))
+        self.assertFalse(missing.exists())
+        partial = {"state": "completed", "dispatch_id": "../outside"}
+        self.render(partial, {}, common_git=str(self.repo))
+        self.assertFalse((self.repo / "gate-receipts").exists())
+
+    def test_render_succeeds_when_archive_write_fails(self):
+        obstruction = self.repo / "gate-receipts"
+        obstruction.write_text("blocked", encoding="utf-8")
+        result = self.render(compact_receipt(), {}, common_git=str(self.repo))
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(obstruction.read_text(encoding="utf-8"), "blocked")
 
     def test_git_stat_can_read_the_worker_step_repository_before_landing(self):
         self.git("init", "--quiet")
