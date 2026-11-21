@@ -23,8 +23,9 @@ import tempfile
 
 script_dir = Path(sys.argv[1])
 schema_path = script_dir.parent / "scripts" / "bbx_schema.py"
-sys.path.insert(0, str(schema_path.parent))
+sys.path[:0] = [str(schema_path.parent), str(script_dir)]
 import bbx_schema as schema
+from bbx_pool_home import write_private
 
 MAIN = schema.MAIN_REF
 RUNS = (Path.home() / ".gemini-codex-runs").resolve()
@@ -85,6 +86,16 @@ def read_json(path):
         return json.load(stream)
 
 
+def read_receipt(path):
+    raw = Path(path).read_bytes()
+    return json.loads(raw.decode("utf-8")), raw
+
+
+def archive_receipt(path, raw):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_private(path, raw)
+
+
 def registration(repo, wt, base=None):
     managed_path(wt, repo)
     path = metadata_path(repo, wt)
@@ -96,6 +107,10 @@ def registration(repo, wt, base=None):
     ):
         reject("WT_VERIFY_REJECT", "Worker registration does not match the supplied repository or base", 69)
     return meta
+
+
+def worker_context(meta):
+    return {"goal": meta.get("goal") or "", "codex_session_id": meta.get("codex_session_id")}
 
 
 def save_registration(repo, wt, meta):
@@ -325,6 +340,12 @@ def child_merge(repo, args):
         if not current or not schema._is_ancestor(str(repo), current, verified):
             reject("CHILD_MERGE_CONFLICT", "main is not an ancestor of the verified tip. Rebase and verify again.", 77)
         schema.advance_branch(str(repo), MAIN, current, verified)
+        merge = Path(schema._repo_common_git(str(repo))) / "gate-receipts" / "merges" / f"{verified}.json"
+        if current != verified or not merge.is_file():
+            schema._atomic_write_json(str(merge), {
+                "branch_ref": ref, "base_sha": current, "verified_sha": verified,
+                "merged_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            })
         if args.cleanup:
             remove_child(repo, ref)
     print(f"MERGED_MAIN={verified}")
@@ -713,7 +734,7 @@ def land(repo, args):
         with locked_step_repo(wt) as step_git:
             pinned = step_tip(step_git)
             if not marker_path.is_file():
-                receipt = read_json(args.receipt_file)
+                receipt, raw = read_receipt(args.receipt_file)
                 import_landing_head(repo, step_git, dispatch, receipt, pinned, candidate)
         if marker_path.is_file():
             marker = read_json(marker_path)
@@ -722,8 +743,12 @@ def land(repo, args):
             landed = marker["landed_oid"]
         else:
             current, landed = prepare_landing(repo, ledger, ref, dispatch, receipt, pinned)
+            archive_receipt(ledger / "receipts" / marker_path.name, raw)
             advance_landing(repo, ref, current, landed)
-            marker = {"dispatch_id": dispatch_id, "landed_oid": landed, "base_sha": base, "target_ref": ref}
+            marker = {
+                "dispatch_id": dispatch_id, "landed_oid": landed, "base_sha": base, "target_ref": ref,
+                "module_id": dispatch["module_id"], **worker_context(meta),
+            }
             if current != base:
                 marker.update(source_oid=pinned, rebased_onto=current)
             schema._atomic_write_json(str(marker_path), marker)
@@ -796,7 +821,8 @@ def stage(repo, args):
         lock = nullcontext() if marker is not None and missing_clone else locked_step_repo(wt)
         with lock as step_git:
             ticket = None
-            receipt = read_json(args.receipt_file) if marker is None or missing_clone else None
+            if marker is None or missing_clone:
+                receipt, raw = read_receipt(args.receipt_file)
             if step_git is None:
                 schema.validate_receipt_envelope(receipt, expected_dispatch=dispatch)
                 if receipt["state"] != "completed":
@@ -819,7 +845,11 @@ def stage(repo, args):
                     "wt_real": str(wt), "wt_key": registered.stem, "base_sha": base, "target_ref": ref,
                     "pinned_oid": pinned, "commits": commits, "touched_paths": touched,
                     "staged_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    **worker_context(meta),
                 }
+            archive = ledger / "receipts" / ticket_path.name
+            if ticket is not None or (step_git is None and not archive.is_file()):
+                archive_receipt(archive, raw)
             if not frozen.is_file():
                 schema._atomic_write_json(str(frozen), dispatch)
             if ticket is not None:
@@ -858,15 +888,15 @@ def batch_incomplete(message):
 
 def batch_tickets(repo, ledger, ref, run_id):
     workers = {
-        meta["module_id"]: (str(wt), key, meta.get("k_sha"))
+        meta["module_id"]: (str(wt), key, meta)
         for wt, meta, key in registered_workers(repo, ledger)
         if meta.get("target_ref") == ref and meta.get("run_id") == run_id
         and isinstance(meta["module_id"], str) and schema.MODULE_ID_RE.fullmatch(meta["module_id"])
     }
-    base = next((worker_base for _, _, worker_base in workers.values()), None)
+    base = next((meta.get("k_sha") for _, _, meta in workers.values()), None)
     if (
         not isinstance(base, str) or not schema.HEX40_RE.fullmatch(base)
-        or any(worker_base != base for _, _, worker_base in workers.values())
+        or any(meta.get("k_sha") != base for _, _, meta in workers.values())
     ):
         reject("BATCH_REGISTRATION_REJECT", f"Run {run_id} requires registrations at one common base for {ref}", 69)
     tickets = {}
@@ -876,10 +906,11 @@ def batch_tickets(repo, ledger, ref, run_id):
         try:
             ticket = read_json(path)
             module = ticket["module_id"]
+            wt, key, meta = workers[module]
             pinned, commits, paths = ticket["pinned_oid"], ticket["commits"], ticket["touched_paths"]
             if (
                 (ticket["target_ref"], ticket["run_id"], ticket["dispatch_id"]) != (ref, run_id, path.stem)
-                or workers.get(module) != (ticket["wt_real"], ticket["wt_key"], ticket["base_sha"])
+                or (wt, key, base) != (ticket["wt_real"], ticket["wt_key"], ticket["base_sha"])
                 or not schema.HEX40_RE.fullmatch(pinned)
                 or not isinstance(commits, list) or not commits or commits[-1] != pinned
                 or not all(schema.HEX40_RE.fullmatch(oid) for oid in commits)
@@ -895,6 +926,7 @@ def batch_tickets(repo, ledger, ref, run_id):
             continue
         if module in tickets:
             batch_incomplete(f"Multiple valid staged tickets for {module} in run {run_id}")
+        ticket.update(worker_context({**meta, **ticket}))
         tickets[module] = (ticket, dispatch)
     missing = sorted(workers.keys() - tickets.keys())
     if missing:
@@ -956,7 +988,9 @@ def compose_batch(repo, ledger, ref, base, current, tickets):
     members = []
     for ticket, dispatch in tickets:
         pinned = ticket["pinned_oid"]
-        member = {key: ticket[key] for key in ("dispatch_id", "module_id", "wt_real", "wt_key")}
+        member = {key: ticket[key] for key in (
+            "dispatch_id", "module_id", "wt_real", "wt_key", "goal", "codex_session_id",
+        )}
         member.update(source_oid=pinned)
         seg_tip = pinned
         if tip != base:

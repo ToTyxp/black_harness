@@ -1,8 +1,10 @@
+import datetime as dt
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,6 +26,7 @@ def write_worktree_fixture(root, code):
     runtime.mkdir(parents=True)
     (plugin / "scripts").symlink_to(RUNTIME.parent / "scripts", target_is_directory=True)
     (runtime / "bbx-step-git.sh").symlink_to(RUNTIME / "bbx-step-git.sh")
+    (runtime / "bbx_pool_home.py").symlink_to(RUNTIME / "bbx_pool_home.py")
     if (RUNTIME / "hooks").is_dir():
         (runtime / "hooks").symlink_to(RUNTIME / "hooks", target_is_directory=True)
     target = runtime / WORKTREE.name
@@ -119,6 +122,16 @@ class ParallelLandTestCase(RuntimeTestCase):
     def registrations(self, wt):
         name = hashlib.sha1(os.fsencode(wt)).hexdigest() + ".json"
         return self.ledger / "worktrees" / name, self.config / "wt-index" / name
+
+    def update_registration(self, wt, **fields):
+        for path in self.registrations(wt):
+            if path.is_file():
+                self.write_json(path, {**json.loads(path.read_text()), **fields})
+
+    def assert_archived_receipt(self, files):
+        archive = self.ledger / "receipts" / files[2].name
+        self.assertEqual(archive.read_bytes(), files[1].read_bytes())
+        self.assertEqual(stat.S_IMODE(archive.stat().st_mode), 0o600)
 
     def step(self, wt, *args):
         return self.assert_success(self.run_command(wt / ".task-tmp" / "bbx-step-git", *args, cwd=wt))
@@ -711,6 +724,7 @@ class TestParallelLand(ParallelLandTestCase):
         self.assertEqual(marker, {
             "dispatch_id": marker_path.stem, "landed_oid": tip, "source_oid": source_oid,
             "base_sha": self.base, "rebased_onto": first_oid, "target_ref": TARGET,
+            "module_id": "second", "goal": "", "codex_session_id": None,
         })
         review = json.loads((self.ledger / "reviews" / f"{tip}.json").read_text())
         self.assertEqual((review["b0_sha"], review["module_sha"], review["commits"], review["verdict"]),
@@ -833,6 +847,12 @@ class TestParallelLand(ParallelLandTestCase):
         self.assertEqual(blocker.read_text(), "Change\n")
         self.assertFalse(self.child.exists())
         self.assertNotIn("feat/parallel", self.git("branch", "--list"))
+        merge = self.ledger / "merges" / f"{oid}.json"
+        self.assertEqual(stat.S_IMODE(merge.stat().st_mode), 0o600)
+        record = json.loads(merge.read_text())
+        merged_at = dt.datetime.fromisoformat(record.pop("merged_at"))
+        self.assertEqual(merged_at.utcoffset(), dt.timedelta(0))
+        self.assertEqual(record, {"branch_ref": TARGET, "base_sha": self.base, "verified_sha": oid})
 
     def test_child_merge_rejects_main_advancing_past_verified_ancestry(self):
         wt = self.create("late")
@@ -844,6 +864,7 @@ class TestParallelLand(ParallelLandTestCase):
         self.assertEqual(result.returncode, 77, result.stderr)
         self.assertIn("Rebase and verify again", result.stderr)
         self.assertEqual(self.git("rev-parse", "main").strip(), main)
+        self.assertFalse((self.ledger / "merges" / f"{oid}.json").exists())
         self.assert_success(self.worktree("child-cleanup", TARGET, repo=self.child))
         self.assertFalse(self.child.exists())
 
@@ -855,6 +876,10 @@ class TestParallelLand(ParallelLandTestCase):
         oid = self.commit_step(wt, "linked-main", "src/change.py", "Change\n")
         self.assert_success(self.land(wt, self.landing_files("linked-main", [oid], ["src/change.py"])))
         self.assert_success(self.worktree("child-merge", TARGET, oid))
+        merge = self.ledger / "merges" / f"{oid}.json"
+        before_retry = merge.read_bytes()
+        self.assertEqual(self.assert_success(self.worktree("child-merge", TARGET, oid)), f"MERGED_MAIN={oid}\n")
+        self.assertEqual(merge.read_bytes(), before_retry)
         self.assertEqual((linked_main / "src/change.py").read_text(), "Change\n")
         self.assertFalse((self.repo / "src/change.py").exists())
         self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.base)
@@ -918,6 +943,49 @@ class TestBatchLand(ParallelLandTestCase):
             self.assertFalse(self.registrations(wt)[0].exists())
             self.assertFalse(self.staged(files)[0].exists())
             self.assertEqual(self.assert_success(self.stage(wt, files)), f"STAGED_AGILE={pinned}\n")
+
+    def test_batch_cleanup_retains_staged_receipts_and_worker_context(self):
+        staged = {}
+        for module in ("alpha", "bravo"):
+            goal, session = f"总目标 {module}", str(uuid.uuid4())
+            wt = self.create(module, "--goal", goal)
+            self.update_registration(wt, codex_session_id=session)
+            path = f"src/{module}.py"
+            pinned = self.commit_step(wt, module, path, "Batch fixture\n")
+            files = self.landing_files(module, [pinned], [path])
+            worker_receipt = wt / ".task-tmp" / "receipt.json"
+            worker_receipt.write_bytes(files[1].read_bytes())
+            opts = ("--cleanup",) if module == "alpha" else ()
+            self.assertEqual(self.assert_success(self.stage(wt, (files[0], worker_receipt), *opts)),
+                             f"STAGED_AGILE={pinned}\n")
+            ticket, _ = self.staged(files)
+            doc = json.loads(ticket.read_text())
+            self.assertEqual((doc["goal"], doc["codex_session_id"]), (goal, session))
+            if module == "alpha":
+                self.assertFalse(worker_receipt.exists())
+                self.update_registration(wt, goal="Later goal", codex_session_id=str(uuid.uuid4()))
+            else:
+                # Simulate a ticket staged by the previous runtime.
+                del doc["goal"], doc["codex_session_id"]
+                self.write_json(ticket, doc)
+            self.assert_archived_receipt(files)
+            staged[module] = (wt, files, goal, session)
+
+        stdout = self.assert_success(self.batch("--cleanup"))
+        self.assertEqual(stdout, f"LANDED_BATCH={self.target_head()}\n")
+        batch_path, = (self.ledger / "batches").glob("parallel__*.json")
+        members = json.loads(batch_path.read_text())["members"]
+        self.assertEqual([member["module_id"] for member in members], list(staged))
+        for member in members:
+            wt, files, goal, session = staged[member["module_id"]]
+            with self.subTest(module=member["module_id"]):
+                landed = json.loads(files[2].read_text())
+                for record in (member, landed):
+                    self.assertEqual((record["goal"], record["codex_session_id"]), (goal, session))
+                self.assertFalse(wt.exists())
+                self.assertFalse(self.registrations(wt)[0].exists())
+                self.assertFalse(self.staged(files)[0].exists())
+                self.assert_archived_receipt(files)
 
     def test_batch_waits_for_unstaged_worker_even_after_its_clone_is_removed(self):
         wt, _, files = self.make_slice("alpha", "src/alpha.py")
@@ -1124,16 +1192,28 @@ schema._atomic_write_json = crash_before_landed
         self.assertEqual(self.target_head(), self.base)
 
     def test_stage_retry_freezes_dispatch_previously_landed_by_land_agile(self):
-        wt, commits, files = self.make_slice("alpha", "src/alpha.py")
-        self.assert_success(self.worktree("land-agile", wt, *files[:2], "--cleanup"))
+        goal, session = "保留总目标", str(uuid.uuid4())
+        wt = self.create("alpha", "--goal", goal)
+        self.update_registration(wt, codex_session_id=session)
+        path = "src/alpha.py"
+        pinned = self.commit_step(wt, "alpha", path, "Agile fixture\n")
+        files = self.landing_files("alpha", [pinned], [path])
+        worker_receipt = wt / ".task-tmp" / "receipt.json"
+        worker_receipt.write_bytes(files[1].read_bytes())
+        self.assertEqual(self.assert_success(self.worktree("land-agile", wt, files[0], worker_receipt, "--cleanup")),
+                         f"LANDED_AGILE={pinned}\n")
+        marker = json.loads(files[2].read_text())
+        self.assertEqual((marker["module_id"], marker["goal"], marker["codex_session_id"]), ("alpha", goal, session))
+        self.assertFalse(worker_receipt.exists())
+        self.assert_archived_receipt(files)
         frozen = self.ledger / "dispatches" / files[2].name
         self.assertFalse(frozen.exists())
         self.assertFalse(wt.exists())
-        self.assertEqual(self.assert_success(self.stage(wt, files)), f"STAGED_AGILE={commits[-1]}\n")
+        self.assertEqual(self.assert_success(self.stage(wt, files)), f"STAGED_AGILE={pinned}\n")
         self.assertTrue(frozen.is_file())
         self.assertFalse(self.staged(files)[0].exists())
         self.assertEqual(self.git("for-each-ref", "refs/bbx/staged/"), "")
-        self.assertEqual(self.target_head(), commits[-1])
+        self.assertEqual(self.target_head(), pinned)
 
 
 class TestThinBridge(RuntimeTestCase):
