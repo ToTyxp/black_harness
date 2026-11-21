@@ -34,28 +34,6 @@
     toastTimer: null,
   };
 
-  function syncScheme() {
-    const probe = document.createElement('span');
-    probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--background, #ffffff)';
-    document.documentElement.appendChild(probe);
-    const c = getComputedStyle(probe).color;
-    probe.remove();
-    const nums = (c.match(/[\d.]+/g) || []).map(Number);
-    if (nums.length < 3) return;
-    const scale = c.startsWith('color(') ? 1 : 255;
-    const [r, g, b] = nums.slice(0, 3).map((v) => v / scale);
-    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    const theme = lum < 0.5 ? 'dark' : 'light';
-    if (document.documentElement.dataset.theme !== theme) {
-      document.documentElement.dataset.theme = theme;
-    }
-  }
-  syncScheme();
-  new MutationObserver(syncScheme).observe(document.documentElement, {
-    attributes: true,
-    attributeFilter: ['style'],
-  });
-
   function showToast(msg) {
     const el = $('toast');
     el.textContent = msg;
@@ -354,16 +332,31 @@
     return dot;
   }
 
-  function axisLabel(cls, tag, value) {
+  // Peak / trough icons: chevron pointing at a rule line.
+  const AXIS_ICON_PATHS = {
+    max: ['M2 2.5H10', 'M3 8.5L6 5.5L9 8.5'],
+    min: ['M2 9.5H10', 'M3 3.5L6 6.5L9 3.5'],
+  };
+
+  function axisLabel(cls, kind, value) {
     const el = document.createElement('span');
     el.className = 'spark-axis ' + cls;
-    const key = document.createElement('span');
-    key.className = 'spark-axis-key';
-    key.textContent = tag;
+    el.title = kind === 'max' ? '最高' : '最低';
+    const icon = svgEl('svg', { viewBox: '0 0 12 12', class: 'spark-axis-icon', 'aria-hidden': 'true' });
+    AXIS_ICON_PATHS[kind].forEach((d) => {
+      icon.appendChild(svgEl('path', {
+        d,
+        fill: 'none',
+        stroke: 'currentColor',
+        'stroke-width': '1.6',
+        'stroke-linecap': 'round',
+        'stroke-linejoin': 'round',
+      }));
+    });
     const val = document.createElement('span');
     val.className = 'spark-axis-val';
     val.textContent = value;
-    el.append(key, val);
+    el.append(icon, val);
     return el;
   }
 
@@ -399,8 +392,8 @@
       const scale = document.createElement('div');
       scale.className = 'spark-scale';
       scale.append(
-        axisLabel('top', 'MAX', String(Math.round(geo.maxV))),
-        axisLabel('bottom', 'MIN', String(Math.round(geo.minV))),
+        axisLabel('top', 'max', String(Math.round(geo.maxV))),
+        axisLabel('bottom', 'min', String(Math.round(geo.minV))),
       );
       const plot = document.createElement('div');
       plot.className = 'spark-plot';
