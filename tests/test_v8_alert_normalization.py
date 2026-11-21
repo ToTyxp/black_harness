@@ -314,7 +314,7 @@ class AlertNormalizationTest(unittest.TestCase):
         missing = dict(legacy, ticket_id="tkt_cccccccccccc", event_ids=["missing"])
         mailer.append_jsonl_fsync(self.inbox_path, [legacy, missing])
         mailer.append_jsonl_fsync(self.notif_path, [{
-            "notification_id": "ntf_old", "state": "SENT", "ticket_ids": [legacy["ticket_id"]], "ts": self.now.isoformat(),
+            "notification_id": "ntf_bbbbbbbbbbbb", "state": "SENT", "ticket_ids": [legacy["ticket_id"]], "ts": self.now.isoformat(),
         }])
         state = self.replay()
         fingerprints = {store.alert_fingerprint(e) for e in old_events}
