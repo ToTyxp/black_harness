@@ -109,8 +109,13 @@ def registration(repo, wt, base=None):
     return meta
 
 
-def worker_context(meta):
-    return {"goal": meta.get("goal") or "", "codex_session_id": meta.get("codex_session_id")}
+def worker_context(meta, ticket=None):
+    ticket = ticket or {}
+    session = ticket.get("codex_session_id")
+    return {
+        "goal": ticket.get("goal") or meta.get("goal") or "",
+        "codex_session_id": session if session is not None else meta.get("codex_session_id"),
+    }
 
 
 def save_registration(repo, wt, meta):
@@ -747,7 +752,7 @@ def land(repo, args):
             advance_landing(repo, ref, current, landed)
             marker = {
                 "dispatch_id": dispatch_id, "landed_oid": landed, "base_sha": base, "target_ref": ref,
-                "module_id": dispatch["module_id"], **worker_context(meta),
+                "module_id": meta.get("module_id"), **worker_context(meta),
             }
             if current != base:
                 marker.update(source_oid=pinned, rebased_onto=current)
@@ -926,7 +931,7 @@ def batch_tickets(repo, ledger, ref, run_id):
             continue
         if module in tickets:
             batch_incomplete(f"Multiple valid staged tickets for {module} in run {run_id}")
-        ticket.update(worker_context({**meta, **ticket}))
+        ticket.update(worker_context(meta, ticket))
         tickets[module] = (ticket, dispatch)
     missing = sorted(workers.keys() - tickets.keys())
     if missing:
@@ -1005,8 +1010,40 @@ def compose_batch(repo, ledger, ref, base, current, tickets):
     return tip, members
 
 
-def finish_batch(repo, ledger, batch, cleanup):
+def read_bound_record(path, expected):
+    try:
+        if not path.is_symlink() and path.is_file():
+            record = read_json(path)
+            if isinstance(record, dict) and all(record.get(key) == value for key, value in expected.items()):
+                return record
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def recover_batch_context(repo, ledger, member, binding):
+    wt = managed_path(Path(member["wt_real"]), repo)
+    identity = {key: member[key] for key in ("wt_real", "module_id")}
+    meta = read_bound_record(metadata_path(repo, wt), {
+        **identity, "repo_real": str(repo), "k_sha": binding["base_sha"],
+        "target_ref": binding["target_ref"], "run_id": binding["run_id"],
+    })
+    dispatch_id = member["dispatch_id"]
+    name = f"{dispatch_id}.json"
+    expected = {**binding, **identity, "dispatch_id": dispatch_id}
+    ticket = read_bound_record(ledger / "staged" / name, {**expected, "pinned_oid": member["source_oid"]})
+    landed = read_bound_record(ledger / "landed" / name, {**expected, "landed_oid": member["landed_oid"]})
+    return worker_context(worker_context(meta, landed), ticket)
+
+
+def finish_batch(repo, ledger, batch_path, batch, cleanup):
     binding = {key: batch[key] for key in ("run_id", "base_sha", "target_ref")}
+    legacy_members = [member for member in batch["members"] if not {"goal", "codex_session_id"} <= member.keys()]
+    if legacy_members:
+        for member in legacy_members:
+            for key, value in recover_batch_context(repo, ledger, member, binding).items():
+                member.setdefault(key, value)
+        schema._atomic_write_json(str(batch_path), batch)
     for member in batch["members"]:
         name = f"{member['dispatch_id']}.json"
         schema._atomic_write_json(str(ledger / "landed" / name), {**member, **binding})
@@ -1052,7 +1089,7 @@ def land_batch(repo, args):
             # If advancement succeeds before the landed receipts are written, the ref is the completion marker.
             schema._atomic_write_json(str(batch_path), batch)
             advance_landing(repo, ref, current, tip)
-        finish_batch(repo, ledger, batch, args.cleanup)
+        finish_batch(repo, ledger, batch_path, batch, args.cleanup)
     print(f"LANDED_BATCH={batch['final_tip']}")
 
 

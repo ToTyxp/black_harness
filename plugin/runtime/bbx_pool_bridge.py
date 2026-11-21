@@ -191,14 +191,15 @@ def render_receipt(argv):
         write_private(Path(args.out_file), raw)
 
     meta = json.loads(args.wt_meta)
-    common_git, dispatch_id = meta.get("common_git"), receipt.get("dispatch_id")
+    dispatch = read_json(Path(args.dispatch))
+    common_git = meta.get("common_git")
+    dispatch_id = dispatch.get("dispatch_id") if "schema" in receipt else None
     if isinstance(common_git, str) and common_git and isinstance(dispatch_id, str) and UUID_RE.fullmatch(dispatch_id):
         with suppress(OSError):
             if (root := Path(common_git)).is_dir():
                 archive = root / "gate-receipts" / "receipts" / f"{dispatch_id}.json"
                 archive.parent.mkdir(parents=True, exist_ok=True)
                 write_private(archive, raw)
-    dispatch = read_json(Path(args.dispatch))
     repo = meta.get("repo_real", "")
     workspace = meta.get("wt_real") or repo
     if args.receipt_out.parent.name == ".task-tmp":

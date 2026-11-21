@@ -946,7 +946,7 @@ class TestBatchLand(ParallelLandTestCase):
 
     def test_batch_cleanup_retains_staged_receipts_and_worker_context(self):
         staged = {}
-        for module in ("alpha", "bravo"):
+        for module in ("alpha", "bravo", "charlie"):
             goal, session = f"总目标 {module}", str(uuid.uuid4())
             wt = self.create(module, "--goal", goal)
             self.update_registration(wt, codex_session_id=session)
@@ -965,8 +965,10 @@ class TestBatchLand(ParallelLandTestCase):
                 self.assertFalse(worker_receipt.exists())
                 self.update_registration(wt, goal="Later goal", codex_session_id=str(uuid.uuid4()))
             else:
-                # Simulate a ticket staged by the previous runtime.
-                del doc["goal"], doc["codex_session_id"]
+                if module == "bravo":
+                    doc.update(goal="", codex_session_id=None)
+                else:
+                    del doc["goal"], doc["codex_session_id"]
                 self.write_json(ticket, doc)
             self.assert_archived_receipt(files)
             staged[module] = (wt, files, goal, session)
@@ -1060,7 +1062,11 @@ class TestBatchLand(ParallelLandTestCase):
 
     def test_batch_recovers_after_branch_advance_before_first_landed_receipt(self):
         workers = [self.make_slice(module, f"src/{module}.py") for module in ("alpha", "bravo")]
+        contexts = {}
         for wt, _, files in workers:
+            context = {"goal": f"总目标 {wt.name}", "codex_session_id": str(uuid.uuid4())}
+            contexts[files[2].stem] = context
+            self.update_registration(wt, **context)
             self.assert_success(self.stage(wt, files))
         script = self.worktree_script.read_text(encoding="utf-8")
         crash = """
@@ -1082,21 +1088,43 @@ schema._atomic_write_json = crash_before_landed
         batch_path, = (self.ledger / "batches").glob("parallel__*.json")
         doc = json.loads(batch_path.read_text())
         self.assertEqual((doc["previous_head"], doc["final_tip"]), (self.base, tip))
+        # Recreate the old batch intent that a resumed landing would find on disk.
+        for member in doc["members"]:
+            del member["codex_session_id"]
+            if member["module_id"] == "alpha":
+                del member["goal"]
+        self.write_json(batch_path, doc)
         for wt, _, files in workers:
             self.assertTrue(wt.exists())
-            self.assertTrue(self.staged(files)[0].is_file())
+            ticket = self.staged(files)[0]
+            self.assertTrue(ticket.is_file())
+            if wt.name == "wt-alpha":
+                self.update_registration(wt, goal="Later goal", codex_session_id=str(uuid.uuid4()))
+            else:
+                self.update_registration(wt, goal="Later goal")
+                legacy_ticket = json.loads(ticket.read_text())
+                del legacy_ticket["codex_session_id"]
+                self.write_json(ticket, legacy_ticket)
             self.assertFalse(files[2].exists())
 
         expected = f"LANDED_BATCH={tip}\n"
         self.assertEqual(self.assert_success(self.batch("--cleanup")), expected)
+        repaired_batch = batch_path.read_bytes()
+        self.write_json(batch_path, doc)
         self.assertEqual(self.assert_success(self.batch("--cleanup")), expected)
+        self.assertEqual(batch_path.read_bytes(), repaired_batch)
         self.assertEqual(self.git("reflog", "show", "--format=%H", TARGET).splitlines(), [tip, self.base])
         self.assertEqual(self.git("for-each-ref", "refs/bbx/staged/"), "")
+        recovered = {member["dispatch_id"]: member for member in json.loads(batch_path.read_text())["members"]}
         for wt, commits, files in workers:
             self.assertFalse(wt.exists())
             self.assertFalse(any(path.exists() for path in self.registrations(wt)))
             self.assertFalse(self.staged(files)[0].exists())
-            self.assertEqual(json.loads(files[2].read_text())["source_oid"], commits[-1])
+            landed = json.loads(files[2].read_text())
+            self.assertEqual(landed["source_oid"], commits[-1])
+            context = contexts[files[2].stem]
+            for record in (recovered[files[2].stem], landed):
+                self.assertEqual({key: record.get(key) for key in context}, context)
 
     def assert_casefold_conflict(self, first, second):
         self.git("config", "core.ignorecase", "true")
