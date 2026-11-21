@@ -182,6 +182,9 @@ NET_SPEED_RTT_SAMPLES = 3
 EVENT_TAIL_MAX_BYTES = 1024 * 1024
 EVENT_TAIL_CHUNK_BYTES = 65536
 ROLLOUT_TAIL_MAX_BYTES = 32768
+SUMMARY_SAMPLES = 20
+PER_MODEL_SAMPLES = 20
+TOTAL_SAMPLES = 60
 
 
 def _safe_iso_ts(value: object) -> str:
@@ -396,13 +399,22 @@ def collect_antigravity_session(conv_id: str) -> Dict[str, Any]:
         })
 
     runs.reverse()
-    recent = runs[:20]
+    recent = runs[:SUMMARY_SAMPLES]
+    per_model: Dict[str, int] = {}
+    sampled: List[Dict[str, Any]] = []
+    for run in runs:
+        if per_model.get(run["model"], 0) >= PER_MODEL_SAMPLES:
+            continue
+        per_model[run["model"]] = per_model.get(run["model"], 0) + 1
+        sampled.append(run)
+        if len(sampled) >= TOTAL_SAMPLES:
+            break
     tps_vals = [r["tok_per_sec"] for r in recent if r["tok_per_sec"] > 0]
     hit_vals = [r["cache_hit_rate"] for r in recent if r["cache_hit_rate"] is not None]
     return {
         "available": True,
         "active_model": recent[0]["model"] if recent else "",
-        "runs": recent,
+        "runs": sampled,
         "summary": {
             "sample_count": len(recent),
             "avg_tok_per_sec": round(sum(tps_vals) / len(tps_vals), 1) if tps_vals else 0.0,
@@ -464,7 +476,12 @@ def collect_live_throughput() -> Dict[str, Any]:
     }
 
 
-def _collect_recent_codex_runs(repo_hash: str, limit: int = 20) -> Tuple[List[Dict[str, Any]], str]:
+def _collect_recent_codex_runs(
+    repo_hash: str,
+    limit: int = 60,
+    per_model_cap: int = 20,
+    rollout_reads: int = 12,
+) -> Tuple[List[Dict[str, Any]], str]:
     events_dir = Path(telemetry_store.get_log_dir()) / "events"
     try:
         if not events_dir.exists():
@@ -479,6 +496,8 @@ def _collect_recent_codex_runs(repo_hash: str, limit: int = 20) -> Tuple[List[Di
     except OSError:
         return [], "unreadable"
     runs: List[Dict[str, Any]] = []
+    per_model: Dict[str, int] = {}
+    rollout_budget = rollout_reads
     saw_truncated = False
     for path in files:
         try:
@@ -499,6 +518,10 @@ def _collect_recent_codex_runs(repo_hash: str, limit: int = 20) -> Tuple[List[Di
             metrics = ev.get("metrics")
             if not isinstance(action, str) or action not in SPEED_ACTIONS or not isinstance(metrics, dict):
                 continue
+            label = ACTION_MODEL_LABELS.get(action, action)
+            if per_model.get(label, 0) >= per_model_cap:
+                continue
+            per_model[label] = per_model.get(label, 0) + 1
             safe_m = telemetry_store.project_probe_metrics(metrics)
             resolved_tier = safe_m.get("resolved_tier", "")
             requested_tier = safe_m.get("requested_tier", "")
@@ -511,13 +534,14 @@ def _collect_recent_codex_runs(repo_hash: str, limit: int = 20) -> Tuple[List[Di
                 cached_tok = _safe_int(safe_m.get("cached_input_tokens"))
                 if in_tok > 0:
                     cache_hit = round(100.0 * min(cached_tok, in_tok) / in_tok, 1)
-                elif len(runs) < 12:
+                elif rollout_budget > 0:
                     local_only = ev.get("local_only")
-                    if isinstance(local_only, dict):
+                    if isinstance(local_only, dict) and local_only.get("codex_rollout"):
+                        rollout_budget -= 1
                         cache_hit = _extract_rollout_cache_hit(local_only.get("codex_rollout"))
             runs.append({
                 "source": "codex",
-                "model": ACTION_MODEL_LABELS.get(action, action),
+                "model": label,
                 "ts": _safe_iso_ts(ev.get("ts")),
                 "action": action,
                 "tok_per_sec": round(_safe_float(safe_m.get("tok_per_sec")), 2),
@@ -540,21 +564,22 @@ def _collect_recent_codex_runs(repo_hash: str, limit: int = 20) -> Tuple[List[Di
 def collect_throughput(workspace: str, conversation_id: str = "") -> Dict[str, Any]:
     repo_hash = telemetry_store.hash_repo(workspace) if workspace else "unscoped"
     live = collect_live_throughput()
-    runs, history_state = _collect_recent_codex_runs(repo_hash, limit=20)
-    tps_values = [r["tok_per_sec"] for r in runs if r["tok_per_sec"] > 0]
-    dur_values = [r["duration_ms"] for r in runs if r["duration_ms"] > 0]
-    hit_values = [r["pool_hit"] for r in runs if type(r["pool_hit"]) is bool]
-    cache_values = [r["cache_hit_rate"] for r in runs if r["cache_hit_rate"] is not None]
+    runs, history_state = _collect_recent_codex_runs(repo_hash)
+    recent = runs[:SUMMARY_SAMPLES]
+    tps_values = [r["tok_per_sec"] for r in recent if r["tok_per_sec"] > 0]
+    dur_values = [r["duration_ms"] for r in recent if r["duration_ms"] > 0]
+    hit_values = [r["pool_hit"] for r in recent if type(r["pool_hit"]) is bool]
+    cache_values = [r["cache_hit_rate"] for r in recent if r["cache_hit_rate"] is not None]
 
     summary = {
-        "sample_count": len(runs),
-        "latest_tok_per_sec": runs[0]["tok_per_sec"] if runs else 0.0,
+        "sample_count": len(recent),
+        "latest_tok_per_sec": recent[0]["tok_per_sec"] if recent else 0.0,
         "avg_tok_per_sec": round(sum(tps_values) / len(tps_values), 1) if tps_values else 0.0,
         "median_tok_per_sec": round(float(statistics.median(tps_values)), 1) if tps_values else 0.0,
         "avg_duration_ms": round(sum(dur_values) / len(dur_values)) if dur_values else 0,
         "avg_cache_hit_rate": round(sum(cache_values) / len(cache_values), 1) if cache_values else None,
         "pool_hit_rate": round(100.0 * sum(1 for h in hit_values if h) / len(hit_values), 1) if hit_values else None,
-        "total_output_tokens": sum(r["output_tokens"] for r in runs),
+        "total_output_tokens": sum(r["output_tokens"] for r in recent),
     }
     return {
         "scope": "all_local",
@@ -565,7 +590,7 @@ def collect_throughput(workspace: str, conversation_id: str = "") -> Dict[str, A
         "live_turns": live["live_turns"],
         "history_state": history_state,
         "summary": summary,
-        "recent_runs": runs[:12],
+        "recent_runs": runs,
         "agy_session": collect_antigravity_session(conversation_id),
     }
 

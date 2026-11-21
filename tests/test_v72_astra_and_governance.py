@@ -546,6 +546,63 @@ try {
             err = bbx_ctl.run_net_speed()
         self.assertEqual(err, {"ok": False, "error": "NET_SPEED_TIMEOUT"})
 
+    def test_codex_runs_are_capped_per_model_and_rollout_reads_are_bounded(self):
+        events_dir = Path(self.env["CODEX_BLACKBOX_LOG_DIR"]) / "events"
+        events_dir.mkdir(parents=True, exist_ok=True)
+        records = []
+        for i in range(3):
+            records.append({
+                "ts": f"2026-11-20T07:0{i}:00+00:00", "repo_hash": "repo_x", "action": "reviewer_run",
+                "exit_code": 0, "duration_ms": 1000,
+                "metrics": {"tok_per_sec": 30.0 + i, "output_tokens": 10},
+                "local_only": {"codex_rollout": f"rollout-review-{i}.jsonl"},
+            })
+        for i in range(25):
+            records.append({
+                "ts": f"2026-11-20T08:{i:02d}:00+00:00", "repo_hash": "repo_x", "action": "sol_worker_run",
+                "exit_code": 0, "duration_ms": 1000,
+                "metrics": {"tok_per_sec": 100.0 + i, "output_tokens": 10},
+                "local_only": {"codex_rollout": f"rollout-sol-{i}.jsonl"},
+            })
+        (events_dir / "2026-11-20.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
+        )
+        with patch.dict(os.environ, self.env, clear=False), \
+                patch.object(bbx_ctl, "_extract_rollout_cache_hit", return_value=90.0) as rollout, \
+                patch.object(bbx_ctl, "_query_pool_live_turns", return_value=("idle", 0, 0.0, [])), \
+                patch.object(bbx_ctl, "collect_antigravity_session", return_value={"available": False, "runs": []}):
+            sm = bbx_ctl.collect_throughput(str(self.workspace))
+        models = [r["model"] for r in sm["recent_runs"]]
+        self.assertEqual(models.count("Codex Sol"), 20)
+        self.assertEqual(models.count("Astra Review"), 3)
+        self.assertEqual(rollout.call_count, 12)
+        self.assertEqual(sm["summary"]["sample_count"], 20)
+        self.assertEqual(sm["summary"]["latest_tok_per_sec"], 124.0)
+        self.assertEqual(sm["summary"]["avg_tok_per_sec"], 114.5)
+
+    def test_antigravity_runs_are_capped_per_model(self):
+        conv_id = "40b1b762-5b95-44b6-a68b-ef3eaa63953d"
+        t_dir = self.root / "agy-cap" / "brain" / conv_id / ".system_generated" / "logs"
+        t_dir.mkdir(parents=True, exist_ok=True)
+        steps = []
+        for i, model in enumerate(["gemini-4-neon-medium"] * 3 + ["gemini-4-neon-high"] * 25):
+            steps.append({
+                "type": "PLANNER_RESPONSE", "status": "DONE", "model": model,
+                "created_at": f"2026-11-20T09:{i:02d}:00Z",
+                "input_tokens": 100, "cache_read_tokens": 900, "output_tokens": 50,
+            })
+        (t_dir / "transcript.jsonl").write_text(
+            "\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8"
+        )
+        env = {**self.env, "CODEX_BLACKBOX_SELFTEST": "1", "BBX_AGY_DATA_DIR": str(self.root / "agy-cap")}
+        with patch.dict(os.environ, env, clear=False):
+            agy = bbx_ctl.collect_antigravity_session(conv_id)
+        models = [r["model"] for r in agy["runs"]]
+        self.assertEqual(models.count("gemini-4-neon-high"), 20)
+        self.assertEqual(models.count("gemini-4-neon-medium"), 3)
+        self.assertEqual(agy["summary"]["sample_count"], 20)
+        self.assertEqual(agy["active_model"], "gemini-4-neon-high")
+
     def test_tail_jsonl_reader_handles_chunk_boundaries_and_cap(self):
         p = self.root / "tail.jsonl"
         lines = [f'{{"idx":{i},"pad":"{"x" * 40}"}}' for i in range(40)]

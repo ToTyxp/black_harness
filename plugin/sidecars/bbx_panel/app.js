@@ -26,6 +26,7 @@
       history: '',
     },
     openModelGroups: new Set(),
+    sparkRefs: new Map(),
     netSpeed: null,
     netTesting: false,
     statusTimer: null,
@@ -391,10 +392,179 @@
   function formatModelLabel(rawModel) {
     if (!rawModel) return 'Unknown';
     if (!rawModel.includes('-')) return rawModel;
-    return rawModel
-      .split('-')
-      .map((part) => (part ? part[0].toUpperCase() + part.slice(1) : part))
-      .join(' ');
+    const words = [];
+    rawModel.split('-').filter(Boolean).forEach((part) => {
+      const prev = words[words.length - 1];
+      if (/^\d+$/.test(part) && prev && /^\d+(\.\d+)*$/.test(prev)) {
+        words[words.length - 1] = `${prev}.${part}`;
+      } else {
+        words.push(part[0].toUpperCase() + part.slice(1));
+      }
+    });
+    return words.join(' ');
+  }
+
+  // ---- ECG sparkline (collapsed model preview) ----
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const SPARK_H = 24;
+  const LIVE_ROLE_GROUP = {
+    sol: 'codex:Codex Sol',
+    astra: 'codex:Codex Astra',
+    reviewer: 'codex:Astra Review',
+    'plan-audit': 'codex:Astra Plan',
+  };
+
+  // points: chronological [{ v, fail }], v > 0. liveValue: number > 0 or 0.
+  function sparkGeometry(points, liveValue) {
+    const values = points.map((p) => p.v);
+    if (liveValue > 0) values.push(liveValue);
+    if (!values.length) return null;
+    let lo = Math.min(...values);
+    let hi = Math.max(...values);
+    if (hi - lo < 1e-6) {
+      lo *= 0.8;
+      hi *= 1.2;
+    } else {
+      const pad = (hi - lo) * 0.15;
+      lo = Math.max(0, lo - pad);
+      hi += pad;
+    }
+    const n = values.length;
+    const xAt = (i) => (n === 1 ? 98 : 2 + (96 * i) / (n - 1));
+    const yAt = (v) => 21 - ((v - lo) / (hi - lo)) * 18;
+    const pts = values.map((v, i) => ({ x: xAt(i), y: yAt(v) }));
+    const histCount = points.length;
+    const hist = pts.slice(0, histCount);
+    const toPath = (arr) => arr.map((p, i) => `${i ? 'L' : 'M'}${p.x.toFixed(2)} ${p.y.toFixed(2)}`).join(' ');
+
+    let line = '';
+    let area = '';
+    if (hist.length === 1 && liveValue <= 0) {
+      line = `M70 ${hist[0].y.toFixed(2)} L98 ${hist[0].y.toFixed(2)}`;
+    } else if (hist.length) {
+      line = toPath(hist);
+      const first = hist[0];
+      const last = hist[hist.length - 1];
+      area = `${line} L${last.x.toFixed(2)} ${SPARK_H} L${first.x.toFixed(2)} ${SPARK_H} Z`;
+    }
+    const liveLine = liveValue > 0 && hist.length ? toPath([hist[hist.length - 1], pts[n - 1]]) : '';
+    const end = pts[n - 1];
+    const pct = (p) => ({ x: p.x, y: (p.y / SPARK_H) * 100 });
+    return {
+      line,
+      area,
+      liveLine,
+      end: pct(end),
+      fails: points.map((p, i) => (p.fail ? pct(pts[i]) : null)).filter(Boolean),
+    };
+  }
+
+  function svgEl(tag, attrs) {
+    const el = document.createElementNS(SVG_NS, tag);
+    Object.entries(attrs).forEach(([k, v]) => el.setAttribute(k, v));
+    return el;
+  }
+
+  function placeDot(cls, p) {
+    const dot = document.createElement('span');
+    dot.className = cls;
+    dot.style.left = p.x + '%';
+    dot.style.top = p.y + '%';
+    return dot;
+  }
+
+  function paintSpark(ref) {
+    const live = ref.live || { active: false, value: 0 };
+    const geo = sparkGeometry(ref.points, live.value);
+    ref.wrap.classList.toggle('live', live.active);
+    ref.wrap.replaceChildren();
+    if (!geo) {
+      ref.wrap.classList.add('empty');
+      const tip = document.createElement('span');
+      tip.className = 'spark-empty';
+      tip.textContent = '暂无速率样本';
+      ref.wrap.appendChild(tip);
+    } else {
+      ref.wrap.classList.remove('empty');
+      const svg = svgEl('svg', { viewBox: `0 0 100 ${SPARK_H}`, preserveAspectRatio: 'none', 'aria-hidden': 'true' });
+      if (geo.area) svg.appendChild(svgEl('path', { d: geo.area, class: 'spark-area' }));
+      if (geo.line) svg.appendChild(svgEl('path', { d: geo.line, class: 'spark-line' }));
+      if (geo.liveLine) svg.appendChild(svgEl('path', { d: geo.liveLine, class: 'spark-line spark-live-line' }));
+      ref.wrap.appendChild(svg);
+      geo.fails.forEach((p) => ref.wrap.appendChild(placeDot('spark-fail', p)));
+      ref.wrap.appendChild(placeDot('spark-dot' + (live.active ? ' live' : ''), geo.end));
+    }
+    const latest = live.value > 0 ? live.value : ref.latest;
+    ref.latestEl.textContent = latest > 0 ? latest.toFixed(1) : '--';
+    ref.latestEl.classList.toggle('live', live.active);
+    ref.latestTagEl.textContent = live.active ? 'LIVE' : '最新';
+  }
+
+  function buildSparkline(g, avgTps) {
+    const chrono = g.runs.slice().reverse();
+    const points = chrono
+      .map((r) => ({ v: Number(r.tok_per_sec) || 0, fail: !r.ok }))
+      .filter((p) => p.v > 0);
+    const row = document.createElement('div');
+    row.className = 'spark-row';
+
+    const wrap = document.createElement('div');
+    wrap.className = 'spark' + (g.source === 'antigravity' ? ' agy' : '');
+
+    const nums = document.createElement('div');
+    nums.className = 'spark-nums';
+    const latestLine = document.createElement('div');
+    latestLine.className = 'spark-latest-line';
+    const latestTagEl = document.createElement('span');
+    latestTagEl.className = 'spark-tag';
+    const latestEl = document.createElement('span');
+    latestEl.className = 'spark-latest';
+    const unit = document.createElement('span');
+    unit.className = 'spark-tag';
+    unit.textContent = 'tok/s';
+    latestLine.append(latestTagEl, latestEl, unit);
+    const avgEl = document.createElement('div');
+    avgEl.className = 'spark-avg';
+    avgEl.textContent = avgTps > 0 ? `均 ${avgTps.toFixed(1)}` : '均 --';
+    nums.append(latestLine, avgEl);
+
+    row.append(wrap, nums);
+    const ref = {
+      wrap,
+      latestEl,
+      latestTagEl,
+      points,
+      latest: points.length ? points[points.length - 1].v : 0,
+      live: null,
+    };
+    state.sparkRefs.set(g.key, ref);
+    paintSpark(ref);
+    return row;
+  }
+
+  function updateSparkLive(liveTurns) {
+    const byKey = new Map();
+    (Array.isArray(liveTurns) ? liveTurns : []).forEach((t) => {
+      const key = LIVE_ROLE_GROUP[t.role];
+      if (!key) return;
+      const slot = byKey.get(key) || { active: true, sum: 0, cnt: 0 };
+      const v = Number(t.tok_per_sec) || 0;
+      if (v > 0) {
+        slot.sum += v;
+        slot.cnt += 1;
+      }
+      byKey.set(key, slot);
+    });
+    state.sparkRefs.forEach((ref, key) => {
+      const slot = byKey.get(key);
+      const next = slot
+        ? { active: true, value: slot.cnt ? Math.round((slot.sum / slot.cnt) * 10) / 10 : 0 }
+        : { active: false, value: 0 };
+      const prev = ref.live || { active: false, value: 0 };
+      if (prev.active === next.active && prev.value === next.value) return;
+      ref.live = next;
+      paintSpark(ref);
+    });
   }
 
   function renderSpeedHistoryCard(metrics) {
@@ -408,6 +578,7 @@
     if (histKey === state.cache.history && historySlot.childElementCount > 0) return;
     state.cache.history = histKey;
     historySlot.replaceChildren();
+    state.sparkRefs = new Map();
 
     const allRuns = [...agyRuns, ...codexRuns];
     const groupsMap = new Map();
@@ -512,21 +683,11 @@
 
         const sumMeta = document.createElement('span');
         sumMeta.className = 'run-meta';
-        const avgTpsStr = avgTps > 0 ? `${avgTps.toFixed(1)} tok/s` : '--';
-        const avgCacheStr = avgCache != null ? `缓存 ${avgCache.toFixed(1)}%` : '缓存 --';
-        sumMeta.textContent = `${avgTpsStr} · ${avgCacheStr}`;
+        sumMeta.textContent = avgCache != null ? `缓存 ${avgCache.toFixed(1)}%` : '缓存 --';
 
         sumTop.append(sumTags, sumMeta);
 
-        const sumTrack = document.createElement('div');
-        sumTrack.className = 'bar-track';
-        const sumFill = document.createElement('div');
-        sumFill.className = 'bar-fill' + (g.source === 'antigravity' ? ' agy' : '');
-        const sumPct = avgTps > 0 ? Math.max(4, Math.min(100, Math.round((avgTps / maxTps) * 100))) : 0;
-        sumFill.style.width = sumPct + '%';
-        sumTrack.appendChild(sumFill);
-
-        summary.append(sumTop, sumTrack);
+        summary.append(sumTop, buildSparkline(g, avgTps));
         details.appendChild(summary);
 
         const runsBox = document.createElement('div');
@@ -672,6 +833,7 @@
     renderSpeedHero(metrics);
     renderSpeedLiveCard(metrics);
     renderSpeedHistoryCard(metrics);
+    updateSparkLive(metrics?.live_turns);
   }
 
   function renderAtlas(modules) {
@@ -819,6 +981,7 @@
           updateSpeedBadge(merged);
           renderSpeedHero(merged);
           renderSpeedLiveCard(merged);
+          updateSparkLive(merged.live_turns);
           if (prevCount > 0 && Number(res.live.live_count) === 0) {
             refreshStatus();
           }

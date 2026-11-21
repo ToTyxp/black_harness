@@ -504,6 +504,152 @@ body {
   background: var(--bbx-green);
 }
 
+/* ---- ECG sparkline ---- */
+.spark-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.spark {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  border-radius: 5px;
+  color: var(--bbx-primary);
+  background-color: var(--bbx-secondary);
+  background-image:
+    repeating-linear-gradient(0deg, transparent 0 5px, rgba(127, 127, 127, 0.09) 5px 6px),
+    repeating-linear-gradient(90deg, transparent 0 5px, rgba(127, 127, 127, 0.09) 5px 6px);
+  overflow: hidden;
+}
+
+.spark.agy {
+  color: var(--bbx-green);
+}
+
+.spark.live {
+  box-shadow: inset 0 0 0 1px rgba(34, 197, 94, 0.55);
+}
+
+.spark svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.spark-line {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.spark-live-line {
+  stroke: var(--bbx-green);
+  stroke-dasharray: 3 2;
+}
+
+.spark-area {
+  fill: currentColor;
+  opacity: 0.12;
+  stroke: none;
+}
+
+.spark-dot,
+.spark-fail {
+  position: absolute;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.spark-dot {
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  animation: bbx-pulse 2.4s ease-out infinite;
+}
+
+.spark-dot.live {
+  color: var(--bbx-green);
+  background: var(--bbx-green);
+  animation-duration: 1s;
+}
+
+.spark-fail {
+  width: 5px;
+  height: 5px;
+  background: var(--bbx-red);
+}
+
+.spark.empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-image: none;
+  border: 1px dashed var(--bbx-border);
+}
+
+.spark-empty {
+  font-size: 11px;
+  color: var(--bbx-muted);
+}
+
+.spark-nums {
+  flex-shrink: 0;
+  width: 118px;
+  text-align: right;
+  font-family: var(--bbx-mono);
+  line-height: 1.25;
+}
+
+.spark-latest-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 3px;
+}
+
+.spark-latest {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.spark-latest.live {
+  color: var(--bbx-green);
+}
+
+.spark-tag,
+.spark-avg {
+  font-size: 10.5px;
+  color: var(--bbx-muted);
+}
+
+@keyframes bbx-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 55%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 6px color-mix(in srgb, currentColor 0%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spark-dot,
+  .spark-dot.live {
+    animation: none;
+  }
+}
+
 .toast {
   position: fixed;
   bottom: 14px;
