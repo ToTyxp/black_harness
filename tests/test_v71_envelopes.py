@@ -23,51 +23,61 @@ else:
 
 class TestV71Envelopes(unittest.TestCase):
     def test_dispatch_normalizes_long_legacy_objective_idempotently(self):
-        for objective in ("验" * 501, " " * 501 + "Restore stock"):
+        for objective in (" \t" + "验" * 501 + " \n", " " * 501 + "Restore stock"):
             with self.subTest(objective_start=objective[:10]):
                 dispatch = {**legacy_dispatch(), "objective": objective}
                 normalized = bbx_schema.validate_dispatch_envelope(dispatch)
                 self.assertEqual(bbx_schema.validate_dispatch_envelope(normalized), normalized)
-                self.assertEqual(normalized["intent"], objective.lstrip()[:500])
+                self.assertEqual(normalized["intent"], objective.lstrip())
                 self.assertEqual(normalized["objective"], objective)
                 self.assertNotIn("intent", dispatch)
-
-    def test_dispatch_rejects_explicit_intent_over_limit(self):
-        with self.assertRaises(bbx_schema.SchemaError) as error:
-            bbx_schema.validate_dispatch_envelope({**legacy_dispatch(), "intent": "意" * 501})
-        self.assertEqual(error.exception.code, "BAD_INTENT")
 
     def test_dispatch_accepts_intent_and_preserves_distinct_objective(self):
         dispatch = legacy_dispatch()
         dispatch.pop("objective")
         dispatch.update(
-            intent="Restore stock asynchronously",
+            intent=" " + "意" * 501 + "\n",
             verify_cmd="pytest tests/contract/test_order_cancel.py",
-            disambiguation="Use the active order state machine",
-            tradeoff_bias="Minimal Diff > 抽象重构",
+            disambiguation="版" * 501,
+            tradeoff_bias="权" * 201,
         )
         normalized = bbx_schema.validate_dispatch_envelope(dispatch)
         self.assertEqual(normalized, {**dispatch, "objective": dispatch["intent"]})
 
-        dispatch.update(objective="A detailed long-form objective", disambiguation=None, tradeoff_bias=None)
+        dispatch.update(objective="目" * 501, disambiguation=None, tradeoff_bias=None)
         self.assertEqual(bbx_schema.validate_dispatch_envelope(dispatch), dispatch)
 
     def test_dispatch_validates_explicit_fields(self):
-        for key, value in (
-            ("objective", None),
-            ("intent", " "),
-            ("verify_cmd", None),
-            ("disambiguation", "版" * 501),
-            ("tradeoff_bias", "权" * 201),
-            ("unknown", ""),
+        for key, value, code in (
+            ("objective", None, "BAD_OBJECTIVE"),
+            ("objective", " \t", "BAD_OBJECTIVE"),
+            ("intent", False, "BAD_INTENT"),
+            ("intent", " ", "BAD_INTENT"),
+            ("verify_cmd", None, "BAD_VERIFY_CMD"),
+            ("disambiguation", [], "BAD_DISPATCH_HINT"),
+            ("tradeoff_bias", 201, "BAD_DISPATCH_HINT"),
+            ("unknown", "", "BAD_DISPATCH_KEYS"),
         ):
-            with self.subTest(key=key), self.assertRaises(bbx_schema.SchemaError):
-                bbx_schema.validate_dispatch_envelope({**legacy_dispatch(), key: value})
+            with self.subTest(key=key, value=value):
+                with self.assertRaisesRegex(bbx_schema.SchemaError, key) as error:
+                    bbx_schema.validate_dispatch_envelope({**legacy_dispatch(), key: value})
+                self.assertEqual((error.exception.code, error.exception.exit_code), (code, 64))
 
         dispatch = legacy_dispatch()
         dispatch.pop("objective")
         with self.assertRaises(bbx_schema.SchemaError):
             bbx_schema.validate_dispatch_envelope(dispatch)
+
+    def test_dispatch_schema_only_caps_identifier_lengths(self):
+        schema = json.loads((PLUGIN_ROOT / "schemas" / "dispatch.schema.json").read_text(encoding="utf-8"))
+        props = schema["properties"]
+        for key in ("intent", "objective", "disambiguation", "tradeoff_bias"):
+            with self.subTest(key=key):
+                self.assertNotIn("maxLength", props[key])
+        self.assertEqual((props["task_id"]["minLength"], props["task_id"]["maxLength"]), (1, 128))
+        session = schema["else"]["properties"]["codex_session_id"]
+        self.assertEqual((session["minLength"], session["maxLength"]), (36, 36))
+        self.assertRegex(SESSION_ID, session["pattern"])
 
     def test_continuation_requires_bound_uuid_and_allows_empty_findings(self):
         dispatch = {
@@ -96,7 +106,7 @@ class TestV71Envelopes(unittest.TestCase):
         normalized = bbx_schema.validate_receipt_envelope(receipt)
         self.assertEqual(normalized, {**compact, "evidence": "", "assumptions": []})
 
-        compact.update(evidence="验" * 80, assumptions=["假" * 60])
+        compact.update(evidence="验" * 81, assumptions=["假" * 61])
         normalized = bbx_schema.validate_receipt_envelope(
             compact, expected_dispatch=legacy_dispatch(), pinned_tip_oid=HEAD_SHA, actual_new_commits=[HEAD_SHA]
         )
@@ -152,17 +162,18 @@ class TestV71Envelopes(unittest.TestCase):
                 self.assertEqual((error.exception.code, error.exception.exit_code), ("ACCEPTANCE_CHECK_FAILED", 72))
 
     def test_receipt_rejects_invalid_compact_fields(self):
-        for key, value in (
-            ("diff_summary", "x" * 801),
-            ("evidence", "验" * 81),
-            ("evidence", "Check failed\nTraceback (most recent call last):\n..."),
-            ("evidence", None),
-            ("assumptions", "Assume feature enabled"),
-            ("assumptions", ["x" * 61]),
-            ("assumptions", [False]),
+        for key, value, code in (
+            ("diff_summary", [], "BAD_DIFF_SUMMARY"),
+            ("evidence", "Check failed\nTraceback (most recent call last):\n...", "BAD_EVIDENCE"),
+            ("evidence", None, "BAD_EVIDENCE"),
+            ("assumptions", "Assume feature enabled", "BAD_ASSUMPTIONS"),
+            ("assumptions", [" \t"], "BAD_ASSUMPTIONS"),
+            ("assumptions", [False], "BAD_ASSUMPTIONS"),
         ):
-            with self.subTest(key=key), self.assertRaisesRegex(bbx_schema.SchemaError, key):
-                bbx_schema.validate_receipt_envelope({**legacy_receipt(), key: value})
+            with self.subTest(key=key, value=value):
+                with self.assertRaisesRegex(bbx_schema.SchemaError, key) as error:
+                    bbx_schema.validate_receipt_envelope({**legacy_receipt(), key: value})
+                self.assertEqual((error.exception.code, error.exception.exit_code), (code, 70))
 
     def test_structured_receipt_schema_requires_every_property(self):
         schema = json.loads((PLUGIN_ROOT / "schemas" / "receipt.schema.json").read_text(encoding="utf-8"))

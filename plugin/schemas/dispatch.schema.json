@@ -110,19 +110,16 @@
     },
     "intent": {
       "type": "string",
-      "pattern": "\\S",
-      "maxLength": 500
+      "pattern": "\\S"
     },
     "verify_cmd": {
       "type": "string"
     },
     "disambiguation": {
-      "type": ["string", "null"],
-      "maxLength": 500
+      "type": ["string", "null"]
     },
     "tradeoff_bias": {
-      "type": ["string", "null"],
-      "maxLength": 200
+      "type": ["string", "null"]
     },
     "acceptance_checks": {
       "type": "array",

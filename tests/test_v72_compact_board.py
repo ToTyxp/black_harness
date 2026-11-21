@@ -30,7 +30,7 @@ class TestCompactReceipt(unittest.TestCase):
     def assert_invalid(self, receipt, code, field):
         with self.assertRaisesRegex(bbx_schema.SchemaError, field) as failure:
             bbx_schema.validate_receipt_envelope(receipt)
-        self.assertEqual(failure.exception.code, code)
+        self.assertEqual((failure.exception.code, failure.exception.exit_code), (code, 70))
 
     def test_schema_is_the_twelve_key_contract(self):
         schema_path = PLUGIN_ROOT / "schemas" / "receipt.schema.json"
@@ -44,26 +44,26 @@ class TestCompactReceipt(unittest.TestCase):
         self.assertEqual(len(schema["required"]), 12)
         self.assertEqual(schema["properties"]["state"]["enum"], ["completed", "input-required", "failed"])
 
-    def test_completed_evidence_allows_empty_or_at_most_80_characters(self):
-        for evidence in ("", "验" * 80):
+    def test_completed_evidence_allows_empty_or_long_text(self):
+        for evidence in ("", "验" * 81):
             receipt = compact_receipt(evidence=evidence)
             self.assertEqual(bbx_schema.validate_receipt_envelope(receipt), receipt)
-        self.assert_invalid(compact_receipt(evidence="验" * 81), "BAD_EVIDENCE", "evidence")
 
-    def test_non_completed_evidence_is_required_and_has_a_200_character_limit(self):
+    def test_non_completed_evidence_requires_non_blank_text_without_tracebacks(self):
+        long_evidence = "验" * 201
         for state in ("failed", "input-required", "rejected"):
-            for evidence in ("验", "验" * 200):
+            for evidence in ("验", long_evidence):
                 with self.subTest(state=state, length=len(evidence)):
                     receipt = compact_receipt(state=state, evidence=evidence)
                     self.assertEqual(bbx_schema.validate_receipt_envelope(receipt), receipt)
-            for evidence in ("", " \n", "验" * 201, "Traceback (most recent call last):"):
+            for evidence in ("", " \n", None, f"{long_evidence}\nTraceback (most recent call last):"):
                 with self.subTest(state=state, evidence=evidence):
                     self.assert_invalid(compact_receipt(state=state, evidence=evidence), "BAD_EVIDENCE", "evidence")
 
-    def test_assumptions_require_non_blank_strings_of_at_most_60_characters(self):
-        receipt = compact_receipt(assumptions=["界" * 60])
+    def test_assumptions_allow_long_non_blank_strings(self):
+        receipt = compact_receipt(assumptions=["界" * 61])
         self.assertEqual(bbx_schema.validate_receipt_envelope(receipt), receipt)
-        for assumptions in (["界" * 61], [""], ["\t "], [None], "边界条件"):
+        for assumptions in ([""], ["\t "], [None], "边界条件"):
             with self.subTest(assumptions=assumptions):
                 self.assert_invalid(compact_receipt(assumptions=assumptions), "BAD_ASSUMPTIONS", "assumptions")
 
@@ -75,21 +75,21 @@ class TestCompactReceipt(unittest.TestCase):
                 self.assert_invalid(receipt, "BAD_RECEIPT_KEYS", field)
 
     def test_legacy_migration_and_idempotence(self):
+        long_risk = "界" * 61
         receipt = {
             **legacy_receipt(), "state": "input-required", "reason_code": "BLOCKED_ON_DEPENDENCY",
-            "risks": ["  ", " 默认边界 ", " " + "界" * 61 + " "], "diff_summary": "摘" * 800,
+            "risks": ["  ", " 默认边界 ", f" {long_risk} "], "diff_summary": "摘" * 801,
         }
         normalized = bbx_schema.validate_receipt_envelope(receipt)
         self.assertEqual(normalized, compact_receipt(
             state="input-required", reason_code="BLOCKED_ON_DEPENDENCY",
-            evidence="BLOCKED_ON_DEPENDENCY", assumptions=["默认边界", "界" * 60],
+            evidence="BLOCKED_ON_DEPENDENCY", assumptions=["默认边界", long_risk],
         ))
         self.assertEqual(bbx_schema.validate_receipt_envelope(normalized), normalized)
         explicit = bbx_schema.validate_receipt_envelope({**receipt, "assumptions": []})
         self.assertEqual(explicit["assumptions"], [])
         self.assert_invalid({**receipt, "risks": [False]}, "BAD_RECEIPT_ARRAYS", "risks")
-        for invalid in (False, "摘" * 801):
-            self.assert_invalid({**receipt, "diff_summary": invalid}, "BAD_DIFF_SUMMARY", "diff_summary")
+        self.assert_invalid({**receipt, "diff_summary": False}, "BAD_DIFF_SUMMARY", "diff_summary")
 
 
 class TestCompactBoard(unittest.TestCase):
@@ -206,30 +206,33 @@ class TestCompactBoard(unittest.TestCase):
             self.assertNotIn(local[field], serialized)
 
     def test_fallbacks_preserve_failed_evidence_and_three_lines(self):
-        receipt = compact_receipt(state="failed", reason_code="VERIFICATION_FAILED", evidence="构建失败\n缺少契约")
+        details = "缺少契约" * 51
+        receipt = compact_receipt(state="failed", reason_code="VERIFICATION_FAILED", evidence=f"构建失败\n{details}")
         result = self.render(receipt, legacy_dispatch(), copy_output=False, goal=" ")
         self.assertEqual(result["git_stat"], "0 files changed")
+        self.assertEqual(result["evidence"], receipt["evidence"])
         lines = result["board"].splitlines()
         self.assertEqual(len(lines), 3)
         self.assertEqual(lines[0], f"🎯 发信冻结: [orders] {legacy_dispatch()['objective']}")
         self.assertIn("resolved_tier=unknown", lines[1])
-        self.assertEqual(lines[2], "⚠️ 中文暗礁: 无；构建失败 缺少契约")
+        self.assertEqual(lines[2], f"⚠️ 中文暗礁: 无；构建失败 {details}")
 
     def test_board_renders_partial_receipt_with_empty_dispatch(self):
-        receipt = {"state": "completed", "head_sha": BASE_SHA, "risks": ["  沿用默认值 ", " "]}
+        long_risk = "沿用默认值" * 13
+        receipt = {"state": "completed", "head_sha": BASE_SHA, "risks": [f"  {long_risk} ", " "]}
         result = self.render(receipt, {})
         self.assertEqual(
             {key: value for key, value in result.items() if key != "board"},
             {
                 "status": "completed", "head_sha": BASE_SHA, "session_id": "session-fixture",
-                "git_stat": "0 files changed", "evidence": "", "assumptions": ["沿用默认值"],
+                "git_stat": "0 files changed", "evidence": "", "assumptions": [long_risk],
             },
         )
         lines = result["board"].splitlines()
         self.assertEqual(len(lines), 3)
         self.assertEqual(lines[0], "🎯 发信冻结: [无]")
         self.assertTrue(lines[1].startswith("📦 Git 真值: 0 files changed | "))
-        self.assertEqual(lines[2], "⚠️ 中文暗礁: 沿用默认值")
+        self.assertEqual(lines[2], f"⚠️ 中文暗礁: {long_risk}")
 
     def test_board_still_validates_receipts_with_a_schema(self):
         receipt = {"schema": "bbx.receipt.v1", "state": "completed", "head_sha": BASE_SHA}

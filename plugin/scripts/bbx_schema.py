@@ -38,7 +38,6 @@ UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 MODULE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-MAX_INTENT_CHARS = 500
 COMMIT_HEADER_RE = re.compile(
     r"^(?P<type>feat|fix|refactor|test|docs|chore)\((?P<scope>[A-Za-z0-9_.-]+)\):\s+(?P<summary>\S.*)$"
 )
@@ -491,20 +490,16 @@ def validate_dispatch_envelope(
 
     if "intent" in payload:
         intent = payload["intent"]
-        if not isinstance(intent, str) or not intent.strip() or len(intent) > MAX_INTENT_CHARS:
-            raise SchemaError(
-                "BAD_INTENT", f"intent must be a non-empty string of at most {MAX_INTENT_CHARS} characters", 64
-            )
+        if not isinstance(intent, str) or not intent.strip():
+            raise SchemaError("BAD_INTENT", "intent must be a non-empty string", 64)
     else:
-        intent = objective.lstrip()[:MAX_INTENT_CHARS]
+        intent = objective.lstrip()
     if "verify_cmd" in payload and not isinstance(payload["verify_cmd"], str):
         raise SchemaError("BAD_VERIFY_CMD", "verify_cmd must be a string", 64)
-    for key, max_chars in (("disambiguation", 500), ("tradeoff_bias", 200)):
+    for key in ("disambiguation", "tradeoff_bias"):
         value = payload.get(key)
-        if value is not None and (not isinstance(value, str) or len(value) > max_chars):
-            raise SchemaError(
-                "BAD_DISPATCH_HINT", f"{key} must be null or a string of at most {max_chars} characters", 64
-            )
+        if value is not None and not isinstance(value, str):
+            raise SchemaError("BAD_DISPATCH_HINT", f"{key} must be null or a string", 64)
     if not isinstance(payload["context_refs"], list) or not all(isinstance(x, str) for x in payload["context_refs"]):
         raise SchemaError("BAD_CONTEXT_REFS", "context_refs must be an array of paths", 64)
 
@@ -552,15 +547,14 @@ def _validate_receipt_checks(checks: list, acceptance_checks: list) -> None:
 
 def _validate_receipt_text(payload: dict) -> dict:
     diff_summary = payload.get("diff_summary", "")
-    if not isinstance(diff_summary, str) or len(diff_summary) > 800:
-        raise SchemaError("BAD_DIFF_SUMMARY", "diff_summary must be a string of at most 800 characters", 70)
+    if not isinstance(diff_summary, str):
+        raise SchemaError("BAD_DIFF_SUMMARY", "diff_summary must be a string", 70)
 
     completed = payload["state"] == "completed"
-    evidence = payload.get("evidence", "" if completed else str(payload["reason_code"])[:200])
-    limit = 80 if completed else 200
-    if not isinstance(evidence, str) or len(evidence) > limit or (not completed and not evidence.strip()):
-        length_rule = "at most 80 characters" if completed else "1 to 200 characters and non-blank"
-        raise SchemaError("BAD_EVIDENCE", f"evidence must be a string of {length_rule}", 70)
+    evidence = payload.get("evidence", "" if completed else str(payload["reason_code"]))
+    if not isinstance(evidence, str) or (not completed and not evidence.strip()):
+        requirement = "a string" if completed else "a non-blank string"
+        raise SchemaError("BAD_EVIDENCE", f"evidence must be {requirement}", 70)
     if "Traceback (most recent call last):" in evidence:
         raise SchemaError("BAD_EVIDENCE", "evidence must omit raw Python tracebacks", 70)
 
@@ -568,12 +562,12 @@ def _validate_receipt_text(payload: dict) -> dict:
     if not isinstance(risks, list) or not all(isinstance(item, str) for item in risks):
         raise SchemaError("BAD_RECEIPT_ARRAYS", "risks must be an array of strings", 70)
     assumptions = payload["assumptions"] if "assumptions" in payload else [
-        item.strip()[:60] for item in risks if item.strip()
+        item.strip() for item in risks if item.strip()
     ]
     if not isinstance(assumptions, list) or not all(
-        isinstance(item, str) and item.strip() and len(item) <= 60 for item in assumptions
+        isinstance(item, str) and item.strip() for item in assumptions
     ):
-        raise SchemaError("BAD_ASSUMPTIONS", "assumptions must be a list of non-blank strings of at most 60 characters", 70)
+        raise SchemaError("BAD_ASSUMPTIONS", "assumptions must be a list of non-blank strings", 70)
     return {"evidence": evidence, "assumptions": assumptions}
 
 

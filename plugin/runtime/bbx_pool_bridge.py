@@ -214,7 +214,7 @@ def render_receipt(argv):
     evidence = receipt.get("evidence", "")
     assumptions = receipt.get("assumptions")
     if assumptions is None:
-        assumptions = [line for item in receipt.get("risks", []) if (line := compact_line(item, 60))]
+        assumptions = [line for item in receipt.get("risks", []) if (line := compact_line(item))]
     reef = [line for item in assumptions if (line := compact_line(item))] or ["无"]
     if line := compact_line(evidence):
         reef.append(line)
