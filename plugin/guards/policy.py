@@ -1,0 +1,137 @@
+"""Host session identity and shared guard policy."""
+
+import json
+import os
+import re
+import subprocess
+from typing import Optional, Tuple
+
+CREDENTIAL_ROOTS = ("~/.ssh", "~/.aws")
+CREDENTIAL_BASENAMES = frozenset({"auth.json"})
+SUBAGENT_ROOTS = ("~/.codex", "~/.config/codex-blackbox", "~/.gemini-codex-runs/logs")
+SUBAGENT_ROOT_VARS = ("CODEX_BLACKBOX_CONFIG_DIR", "CODEX_BLACKBOX_LOG_DIR")
+HOST_COMMANDS = frozenset({"sudo", "launchctl", "security", "osascript"})
+COORDINATOR_ONLY_SINGLE = frozenset({"publish-plugin-release.sh"})
+COORDINATOR_ONLY_SUBCMDS = {("resolve_ticket.py", "resolve"), ("worktree.sh", "child-merge")}
+
+LOCK_RE = re.compile(
+    r"\[SUBAGENT_LOCK\s+role=(?P<role>worker|reviewer|squad_lead)"
+    r"\s+task=(?P<task>[A-Za-z0-9_.-]+)"
+    r"\s+wt=(?P<wt>[^\s\]]+)"
+    r"(?:\s+repo=(?P<repo>[^\s\]]+))?\]"
+)
+SYS_MSG_LOCK_RE = re.compile(
+    r"<SYSTEM_MESSAGE>\s*\[Message\][^\n]*?\bcontent=(" + LOCK_RE.pattern + ")"
+)
+SUBAGENT_ENVELOPE_RE = re.compile(r"<SYSTEM_MESSAGE>\s*\[Message\][^\n]*?\bsender=", re.S)
+
+
+def _common_workspace(workspace: str) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "-C", workspace, "rev-parse", "--git-common-dir"],
+            capture_output=True, text=True, check=True, timeout=1,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return workspace
+    common_dir = os.path.normpath(os.path.join(workspace, result.stdout.rstrip("\n")))
+    if os.path.basename(common_dir) == ".git":
+        return os.path.realpath(os.path.dirname(common_dir))
+    return workspace
+
+
+def _entry_is_paused(entry: object) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    paused = entry.get("paused")
+    return paused if isinstance(paused, bool) else entry.get("mode") == "paused"
+
+
+def _read_workspace_entries() -> object:
+    cfg_override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
+    cfg_dir = os.path.realpath(os.path.expanduser(cfg_override or "~/.config/codex-blackbox"))
+    st_path = os.path.join(cfg_dir, "workspace_state.json")
+    if not os.path.isfile(st_path):
+        return {}
+    with open(st_path, "r", encoding="utf-8") as f:
+        return json.load(f).get("workspaces") or {}
+
+
+def is_workspace_paused_fast(workspace: str) -> bool:
+    if not workspace:
+        return False
+    try:
+        workspaces = _read_workspace_entries()
+        ws_real = os.path.realpath(os.path.expanduser(workspace))
+        if not isinstance(workspaces, dict):
+            return False
+        if _entry_is_paused(workspaces.get(ws_real)):
+            return True
+        if not any(_entry_is_paused(entry) for entry in workspaces.values()):
+            return False
+        return _entry_is_paused(workspaces.get(_common_workspace(ws_real)))
+    except Exception:
+        return False
+
+
+def parse_lock_from_entry_text(text: str) -> Optional[dict]:
+    text = text.lstrip()
+    match = LOCK_RE.match(text) or SYS_MSG_LOCK_RE.search(text)
+    return match.groupdict() if match else None
+
+
+def has_subagent_marker(text: str) -> bool:
+    s = (text or "").lstrip()
+    return bool(s.startswith("[SUBAGENT_LOCK") or SUBAGENT_ENVELOPE_RE.search(s))
+
+
+def authenticate_session(payload: dict) -> Tuple[str, Optional[dict], str]:
+    """Grant coordinator status only for a positively identified root session."""
+    transcript_path = str(payload.get("transcriptPath") or "").strip()
+    identity = _authenticate_transcript(transcript_path) if transcript_path else None
+    if identity is not None and identity[0] != "untrusted":
+        return identity
+
+    last_in = str(payload.get("lastUserInput") or "")
+    direct_lock = parse_lock_from_entry_text(last_in)
+    if direct_lock:
+        return "locked", direct_lock, ""
+    if identity is not None:
+        return identity
+    if has_subagent_marker(last_in):
+        return "untrusted", None, "Malformed lock or unauthenticated subagent message."
+    if last_in.strip():
+        return "coordinator", None, ""
+    return "untrusted", None, "Session transcript and user input are missing."
+
+
+def _authenticate_transcript(transcript_path: str) -> Tuple[str, Optional[dict], str]:
+    if not os.path.isfile(transcript_path):
+        return "untrusted", None, "Session transcript is missing or unreadable."
+    try:
+        with open(transcript_path, encoding="utf-8") as transcript:
+            for _ in range(15):
+                line = transcript.readline()
+                if not line:
+                    break
+                step = json.loads(line)
+                if not isinstance(step, dict):
+                    break
+                kind = step.get("type")
+                if kind == "PLANNER_RESPONSE":
+                    break
+                if kind not in ("USER_INPUT", "SYSTEM_MESSAGE"):
+                    continue
+                content = str(step.get("content") or "")
+                lock = parse_lock_from_entry_text(content)
+                if lock:
+                    return "locked", lock, ""
+                if has_subagent_marker(content) or (
+                    kind == "SYSTEM_MESSAGE" and "[SUBAGENT_LOCK" in content
+                ):
+                    return "untrusted", None, "Session transcript lacks a valid subagent lock."
+                if kind == "USER_INPUT":
+                    return "coordinator", None, ""
+    except (OSError, ValueError):
+        return "untrusted", None, "Session transcript is unreadable or malformed."
+    return "untrusted", None, "Session lacks positive root USER_INPUT authentication."
