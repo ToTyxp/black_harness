@@ -683,6 +683,20 @@ def advance_landing(repo, ref, current, tip):
         reject("LAND_AGILE_STAGED", f"Could not fast-forward {ref} ({error_detail(exc)}); staged at {ready}", 78)
 
 
+def prepare_landing(repo, ledger, ref, dispatch, receipt, pinned):
+    base = dispatch["base_sha"]
+    current = schema._git_ref_oid(str(repo), ref)
+    if not current:
+        reject("LAND_AGILE_REJECT", f"Frozen target branch is missing: {ref}", 69)
+    commits = check_landing(repo, dispatch, receipt, pinned)
+    touched = review_landing(repo, ledger, dispatch, base, pinned, commits)
+    landed = pinned
+    if current != base:
+        landed, replayed = replay_landing_chain(repo, ref, base, current, commits, touched)
+        review_landing(repo, ledger, dispatch, current, landed, replayed)
+    return current, landed
+
+
 def land(repo, args):
     wt = Path(args.wt_dir).resolve()
     dispatch = schema.validate_dispatch_envelope(read_json(args.dispatch_file), repo_dir=str(repo))
@@ -707,15 +721,7 @@ def land(repo, args):
                 reject("LAND_AGILE_REJECT", "Dispatch ID already landed with a different tip or target", 71)
             landed = marker["landed_oid"]
         else:
-            current = schema._git_ref_oid(str(repo), ref)
-            if not current:
-                reject("LAND_AGILE_REJECT", f"Frozen target branch is missing: {ref}", 69)
-            commits = check_landing(repo, dispatch, receipt, pinned)
-            touched = review_landing(repo, ledger, dispatch, base, pinned, commits)
-            landed = pinned
-            if current != base:
-                landed, replayed = replay_landing_chain(repo, ref, base, current, commits, touched)
-                review_landing(repo, ledger, dispatch, current, landed, replayed)
+            current, landed = prepare_landing(repo, ledger, ref, dispatch, receipt, pinned)
             advance_landing(repo, ref, current, landed)
             marker = {"dispatch_id": dispatch_id, "landed_oid": landed, "base_sha": base, "target_ref": ref}
             if current != base:
