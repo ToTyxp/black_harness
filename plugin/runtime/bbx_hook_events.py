@@ -53,10 +53,39 @@ SCRIPT_COMPONENTS = {
     "assemble-candidate.sh": "assemble_candidate",
     "prepare-candidate.sh": "prepare_candidate",
     "promote-candidate.sh": "promote_candidate",
+    "codex_net_gateway.py": "codex_net_gateway",
+    "publish-plugin-release.sh": "publish_release",
 }
 BENIGN_TOOL_ERRORS = (
     "file does not exist", "target content not found", "greater than endline", "is mid-turn",
 )
+
+
+def _python_script(words: list[str]) -> list[str]:
+    """Skip interpreter flags until a script, an inline command, or a module."""
+    index = 0
+    while index < len(words):
+        arg = words[index]
+        index += 1
+        if arg == "--":
+            return words[index:]
+        if arg == "-":
+            return []
+        if not arg.startswith("-"):
+            return words[index - 1:]
+        if arg == "--check-hash-based-pycs":
+            index += 1
+            continue
+        if arg.startswith("--check-hash-based-pycs="):
+            continue
+        for offset, option in enumerate(arg[1:], start=2):
+            if option in "WX":
+                if offset == len(arg):
+                    index += 1
+                break
+            if option not in "BEIOSsuvq":
+                return []
+    return []
 
 
 def _script_command(cmd):
@@ -94,6 +123,9 @@ def _script_command(cmd):
                 words = words[1:]
             if words[:1] == ["--"]:
                 words = words[1:]
+            break
+        elif re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", name):
+            words = _python_script(words[1:])
             break
         else:
             break

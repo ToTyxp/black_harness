@@ -16,12 +16,14 @@ import json
 import math
 import os
 import re
+import stat
 import uuid
 from typing import Optional
 
 VALID_COMPONENTS = {
     "plugin_hook", "codex_bridge", "worktree", "verify_module", "assemble_candidate",
     "prepare_candidate", "promote_candidate", "session_lifecycle", "other",
+    "codex_net_gateway", "publish_release",
 }
 
 VALID_ANOMALY_TYPES = {
@@ -213,6 +215,97 @@ def to_outbound_allowlist_record(event: dict) -> dict:
     if "metrics" in event:
         projected["metrics"] = project_probe_metrics(event["metrics"])
     return projected
+
+
+def alert_fingerprint(event: dict) -> str:
+    record = to_outbound_allowlist_record(event)
+    fields = ("repo_hash", "component", "action", "anomaly_type")
+    key = "|".join(record[field] for field in fields)
+    return "fp_" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+def canonical_alert_code(component: str, anomaly_type: str) -> str:
+    comp = component if isinstance(component, str) and component in VALID_COMPONENTS else "other"
+    atype = anomaly_type if isinstance(anomaly_type, str) and anomaly_type in VALID_ANOMALY_TYPES else "TOOL_EXEC_ERROR"
+    return f"{comp.upper()}__{atype.upper()}"[:48]
+
+
+def default_severity(anomaly_type: str) -> str:
+    return "HIGH" if anomaly_type in (
+        "SESSION_ERROR_STOP", "GATE_NONZERO_EXIT", "CODEX_UPSTREAM_TIMEOUT", "SUBAGENT_GUARD_DENY",
+    ) else "MEDIUM"
+
+
+def _can_prune_event_file(dir_fd: int, name: str, offset: int, protected_event_ids: set[str]) -> bool:
+    entry = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    if not stat.S_ISREG(entry.st_mode) or offset < entry.st_size:
+        return False
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(name, flags, dir_fd=dir_fd), "rb") as stream:
+        initial = os.fstat(stream.fileno())
+        if not os.path.samestat(entry, initial) or offset < initial.st_size:
+            return False
+        for line in stream:
+            try:
+                event = json.loads(line.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            event_id = event.get("event_id") if isinstance(event, dict) else None
+            if event_id is not None and str(event_id) in protected_event_ids:
+                return False
+        current = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        return (
+            stat.S_ISREG(current.st_mode)
+            and os.path.samestat(initial, current)
+            and (current.st_size, current.st_mtime_ns) == (initial.st_size, initial.st_mtime_ns)
+        )
+
+
+def prune_expired_events(
+    log_dir: str,
+    *,
+    retention_days: int,
+    protected_event_ids: set[str],
+    cursor_files: dict[str, int],
+    today: Optional[dt.date] = None,
+) -> tuple[list[str], dict[str, int]]:
+    deleted = []
+    new_cursor = dict(cursor_files)
+    if retention_days <= 0:
+        return deleted, new_cursor
+
+    today = today or dt.datetime.now(dt.timezone.utc).date()
+    cutoff = today - dt.timedelta(days=retention_days)
+    try:
+        dir_fd = os.open(os.path.join(log_dir, "events"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return deleted, new_cursor
+    try:
+        lock_path = os.path.join(log_dir, ".events.lock")
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(lock_fd, "rb") as lock:
+            # Coordinate with append_event while checking offsets and removing files.
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for name in sorted(os.listdir(dir_fd)):
+                match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\.jsonl", name, flags=re.ASCII)
+                if not match:
+                    continue
+                try:
+                    file_date = dt.date.fromisoformat(match[1])
+                    if file_date >= cutoff or file_date == today:
+                        continue
+                    offset = int(cursor_files.get(name) or 0)
+                    if _can_prune_event_file(dir_fd, name, offset, protected_event_ids):
+                        os.unlink(name, dir_fd=dir_fd)
+                        deleted.append(name)
+                        new_cursor.pop(name, None)
+                except (OSError, ValueError, TypeError):
+                    continue
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+    return deleted, new_cursor
 
 
 def _event_files(log_dir: Optional[str] = None, *, newest_first: bool = False):
