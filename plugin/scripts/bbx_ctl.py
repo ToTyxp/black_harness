@@ -686,6 +686,50 @@ def run_net_speed(url: Optional[str] = None, timeout_sec: float = 10.0) -> Dict[
     }
 
 
+UI_PREFS_FILE = "panel_prefs.json"
+UI_FONT_PRESETS = ("system", "sf", "pingfang", "helvetica", "mono", "custom")
+UI_FONT_SIZE_MIN = 11
+UI_FONT_SIZE_MAX = 16
+UI_FONT_SIZE_DEFAULT = 13
+UI_FONT_CUSTOM_RE = re.compile(r"^[A-Za-z0-9 _\-,.'\"\u4e00-\u9fff]{0,80}$")
+UI_PREFS_DEFAULT: Dict[str, Any] = {"font": "system", "font_custom": "", "font_size": UI_FONT_SIZE_DEFAULT}
+
+
+def normalize_ui_prefs(raw: object) -> Dict[str, Any]:
+    prefs = dict(UI_PREFS_DEFAULT)
+    if not isinstance(raw, dict):
+        return prefs
+    font = raw.get("font")
+    if isinstance(font, str) and font in UI_FONT_PRESETS:
+        prefs["font"] = font
+    custom = raw.get("font_custom")
+    if isinstance(custom, str):
+        custom = custom.strip()
+        if UI_FONT_CUSTOM_RE.fullmatch(custom):
+            prefs["font_custom"] = custom
+    if prefs["font"] == "custom" and not prefs["font_custom"]:
+        prefs["font"] = "system"
+    size = raw.get("font_size")
+    if type(size) in (int, float) and math.isfinite(size):
+        prefs["font_size"] = int(min(UI_FONT_SIZE_MAX, max(UI_FONT_SIZE_MIN, round(size))))
+    return prefs
+
+
+def load_ui_prefs() -> Dict[str, Any]:
+    path = Path(bbx_schema.get_config_dir()) / UI_PREFS_FILE
+    try:
+        return normalize_ui_prefs(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return dict(UI_PREFS_DEFAULT)
+
+
+def save_ui_prefs(raw: object) -> Dict[str, Any]:
+    prefs = normalize_ui_prefs(raw)
+    path = os.path.join(bbx_schema.get_config_dir(), UI_PREFS_FILE)
+    bbx_schema._atomic_write_json(path, prefs)
+    return prefs
+
+
 def _safe_legacy_bare_warning(value: object) -> str:
     if isinstance(value, str):
         value = value.strip()
@@ -735,6 +779,7 @@ def collect_status(
         "open_tickets": [],
         "atlas_modules": parse_workspace_atlas(ws_real) if has_ws else [],
         "slash_commands": SLASH_COMMANDS,
+        "ui_prefs": load_ui_prefs(),
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
     }
     if include_speed:
@@ -783,6 +828,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("net-speed")
     sub.add_parser("speed-live")
+    p_prefs = sub.add_parser("prefs")
+    p_prefs.add_argument("--set-json", default=None)
     return ap
 
 
@@ -806,6 +853,15 @@ def main() -> None:
             result = run_net_speed()
         elif args.cmd == "speed-live":
             result = collect_live_throughput()
+        elif args.cmd == "prefs":
+            if args.set_json is None:
+                result = {"prefs": load_ui_prefs()}
+            else:
+                try:
+                    raw = json.loads(args.set_json)
+                except ValueError:
+                    raise ValueError("Invalid prefs JSON")
+                result = {"prefs": save_ui_prefs(raw)}
         elif args.cmd == "render-ui":
             st = collect_status(ws, include_speed=False)
             for out_p, content in ((args.inline_out, build_inline_html(st)), (args.pane_out, build_side_pane_html(st))):

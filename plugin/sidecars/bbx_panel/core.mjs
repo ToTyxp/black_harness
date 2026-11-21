@@ -189,6 +189,24 @@ async function runBbxCtlAsync(args, timeout = 12000) {
   return JSON.parse(stdout);
 }
 
+export function handlePrefs(data = {}) {
+  try {
+    const args = ['prefs'];
+    if (data && typeof data.prefs === 'object' && data.prefs !== null) {
+      const p = data.prefs;
+      args.push('--set-json', JSON.stringify({
+        font: typeof p.font === 'string' ? p.font.slice(0, 16) : undefined,
+        font_custom: typeof p.font_custom === 'string' ? p.font_custom.slice(0, 80) : undefined,
+        font_size: Number(p.font_size),
+      }));
+    }
+    const raw = runBbxCtl(args);
+    return { ok: true, prefs: raw?.prefs || null };
+  } catch {
+    return { ok: false, error: 'PREFS_FAILED' };
+  }
+}
+
 export async function handleSpeedLive() {
   try {
     const raw = await runBbxCtlAsync(['speed-live'], 3000);

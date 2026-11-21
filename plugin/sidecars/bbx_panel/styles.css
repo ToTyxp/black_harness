@@ -13,6 +13,7 @@
   --bbx-amber: #fbbf24;
   --bbx-red: #f87171;
   --bbx-font: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", system-ui, sans-serif;
+  --bbx-fs-scale: 1;
   --bbx-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
 }
 
@@ -26,7 +27,7 @@ body {
   background: var(--bbx-bg);
   color: var(--bbx-fg);
   font-family: var(--bbx-font);
-  font-size: 13px;
+  font-size: calc(13px * var(--bbx-fs-scale));
   line-height: 1.5;
   letter-spacing: 0.005em;
   font-feature-settings: "tnum" 1, "cv11" 1;
@@ -72,7 +73,7 @@ body {
 
 .ws-title {
   margin: 0;
-  font-size: 14.5px;
+  font-size: calc(14.5px * var(--bbx-fs-scale));
   font-weight: 600;
   letter-spacing: -0.005em;
   white-space: nowrap;
@@ -82,7 +83,7 @@ body {
 
 .ws-desc {
   margin: 4px 0 0;
-  font-size: 12px;
+  font-size: calc(12px * var(--bbx-fs-scale));
   color: var(--bbx-muted);
 }
 
@@ -157,7 +158,7 @@ body {
 
 .pill {
   font-family: var(--bbx-font);
-  font-size: 11px;
+  font-size: calc(11px * var(--bbx-fs-scale));
   font-weight: 500;
   line-height: 16px;
   padding: 2px 8px;
@@ -177,14 +178,14 @@ body {
 
 .pill.code {
   font-family: var(--bbx-mono);
-  font-size: 10.5px;
+  font-size: calc(10.5px * var(--bbx-fs-scale));
   border-radius: 6px;
 }
 
 .action-btn,
 .ghost-btn {
   font-family: inherit;
-  font-size: 12px;
+  font-size: calc(12px * var(--bbx-fs-scale));
   border-radius: 6px;
   padding: 5px 10px;
   cursor: pointer;
@@ -215,6 +216,106 @@ body {
   cursor: wait;
 }
 
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 7px;
+}
+
+.icon-btn svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.icon-btn.active {
+  border-color: var(--bbx-primary);
+  color: var(--bbx-primary);
+}
+
+.prefs-panel {
+  background: var(--bbx-card);
+  border: 1px solid var(--bbx-border);
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.prefs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.prefs-row {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+
+.prefs-label {
+  font-size: calc(12px * var(--bbx-fs-scale));
+  color: var(--bbx-muted);
+}
+
+.prefs-input {
+  grid-column: 2 / 4;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--bbx-border);
+  background: var(--bbx-elev);
+  color: var(--bbx-fg);
+  font-family: inherit;
+  font-size: calc(12.5px * var(--bbx-fs-scale));
+  outline: none;
+}
+
+.prefs-input:focus {
+  border-color: var(--bbx-primary);
+}
+
+.prefs-input.invalid {
+  border-color: var(--bbx-red);
+}
+
+.prefs-range {
+  width: 100%;
+  accent-color: var(--bbx-primary);
+}
+
+.prefs-size-val {
+  min-width: 34px;
+  text-align: right;
+  font-size: calc(12px * var(--bbx-fs-scale));
+  font-weight: 600;
+}
+
+.prefs-preview {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--bbx-border);
+  background: var(--bbx-bg);
+}
+
+.prefs-hint {
+  font-size: calc(11px * var(--bbx-fs-scale));
+  color: var(--bbx-dim);
+}
+
 .tabs {
   display: flex;
   gap: 4px;
@@ -223,7 +324,7 @@ body {
 
 .tab {
   font-family: inherit;
-  font-size: 13px;
+  font-size: calc(13px * var(--bbx-fs-scale));
   font-weight: 500;
   color: var(--bbx-muted);
   background: transparent;
@@ -242,7 +343,7 @@ body {
 }
 
 .tab-badge {
-  font-size: 11px;
+  font-size: calc(11px * var(--bbx-fs-scale));
   font-weight: 500;
   padding: 1px 7px;
   border-radius: 999px;
@@ -278,18 +379,18 @@ body {
 }
 
 .mono-title {
-  font-size: 13px;
+  font-size: calc(13px * var(--bbx-fs-scale));
   font-weight: 600;
   letter-spacing: -0.005em;
 }
 
 .muted-line {
-  font-size: 12px;
+  font-size: calc(12px * var(--bbx-fs-scale));
   color: var(--bbx-muted);
 }
 
 .flow-line {
-  font-size: 11.5px;
+  font-size: calc(11.5px * var(--bbx-fs-scale));
   color: var(--bbx-muted);
   padding-top: 6px;
   border-top: 1px solid var(--bbx-border);
@@ -323,17 +424,17 @@ body {
 }
 
 .metric-label {
-  font-size: 11px;
+  font-size: calc(11px * var(--bbx-fs-scale));
   color: var(--bbx-muted);
 }
 
 .metric-val {
-  font-size: 14px;
+  font-size: calc(14px * var(--bbx-fs-scale));
   font-weight: 600;
 }
 
 .metric-sub {
-  font-size: 11px;
+  font-size: calc(11px * var(--bbx-fs-scale));
   color: var(--bbx-muted);
 }
 
@@ -365,7 +466,7 @@ body {
 }
 
 .run-meta {
-  font-size: 11.5px;
+  font-size: calc(11.5px * var(--bbx-fs-scale));
   color: var(--bbx-muted);
   white-space: nowrap;
 }
@@ -438,7 +539,7 @@ body {
 .model-caret {
   display: inline-block;
   width: 10px;
-  font-size: 10px;
+  font-size: calc(10px * var(--bbx-fs-scale));
   color: var(--bbx-muted);
   transition: transform 0.14s ease;
 }
@@ -614,7 +715,7 @@ body {
 }
 
 .spark-axis-val {
-  font-size: 10.5px;
+  font-size: calc(10.5px * var(--bbx-fs-scale));
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: rgba(255, 255, 255, 0.9);
@@ -675,7 +776,7 @@ body {
 }
 
 .spark-empty {
-  font-size: 10.5px;
+  font-size: calc(10.5px * var(--bbx-fs-scale));
   font-weight: 600;
   letter-spacing: 0.14em;
   color: color-mix(in srgb, var(--spark-c) 55%, transparent);
@@ -683,7 +784,7 @@ body {
 
 .spark-nums {
   flex-shrink: 0;
-  width: 112px;
+  width: calc(112px * var(--bbx-fs-scale));
   text-align: right;
   line-height: 1.3;
 }
@@ -696,7 +797,7 @@ body {
 }
 
 .spark-latest {
-  font-size: 17px;
+  font-size: calc(17px * var(--bbx-fs-scale));
   font-weight: 600;
   letter-spacing: -0.01em;
   font-variant-numeric: tabular-nums;
@@ -708,7 +809,7 @@ body {
 
 .spark-tag,
 .spark-avg {
-  font-size: 11px;
+  font-size: calc(11px * var(--bbx-fs-scale));
   color: var(--bbx-muted);
 }
 
@@ -755,7 +856,7 @@ body {
   border: 1px solid var(--bbx-border);
   background: rgba(21, 27, 38, 0.96);
   color: var(--bbx-fg);
-  font-size: 12px;
+  font-size: calc(12px * var(--bbx-fs-scale));
   font-weight: 500;
   text-align: center;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);

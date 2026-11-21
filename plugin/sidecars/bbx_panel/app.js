@@ -29,6 +29,9 @@
     overviewEl: null,
     netSpeed: null,
     netTesting: false,
+    prefs: null,
+    prefsPending: false,
+    prefsTimer: null,
     statusTimer: null,
     liveTimer: null,
     toastTimer: null,
@@ -42,6 +45,101 @@
     state.toastTimer = setTimeout(() => {
       el.classList.add('hidden');
     }, 2400);
+  }
+
+  // ---- Appearance prefs (font family + size) ----
+  const PREFS_KEY = 'bbx.ui_prefs';
+  const BASE_FONT_SIZE = 13;
+  const FONT_STACKS = {
+    system: '"Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", system-ui, sans-serif',
+    sf: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", system-ui, sans-serif',
+    pingfang: '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
+    helvetica: '"Helvetica Neue", Helvetica, Arial, "PingFang SC", sans-serif',
+    mono: '"SF Mono", "JetBrains Mono", ui-monospace, Menlo, "PingFang SC", monospace',
+  };
+  const DEFAULT_PREFS = { font: 'system', font_custom: '', font_size: BASE_FONT_SIZE };
+  const CUSTOM_FONT_RE = /^[A-Za-z0-9 _\-,.'"\u4e00-\u9fff]{0,80}$/;
+
+  function normalizePrefs(raw) {
+    const p = { ...DEFAULT_PREFS };
+    if (!raw || typeof raw !== 'object') return p;
+    if (typeof raw.font === 'string' && (raw.font in FONT_STACKS || raw.font === 'custom')) p.font = raw.font;
+    if (typeof raw.font_custom === 'string' && CUSTOM_FONT_RE.test(raw.font_custom.trim())) {
+      p.font_custom = raw.font_custom.trim();
+    }
+    if (p.font === 'custom' && !p.font_custom) p.font = 'system';
+    const size = Math.round(Number(raw.font_size));
+    if (Number.isFinite(size)) p.font_size = Math.min(16, Math.max(11, size));
+    return p;
+  }
+
+  function samePrefs(a, b) {
+    return a.font === b.font && a.font_custom === b.font_custom && a.font_size === b.font_size;
+  }
+
+  function syncPrefsForm(p) {
+    const fontSel = $('prefs-font');
+    if (!fontSel) return;
+    fontSel.value = p.font;
+    if (document.activeElement !== $('prefs-font-custom')) $('prefs-font-custom').value = p.font_custom;
+    $('prefs-custom-row').classList.toggle('hidden', fontSel.value !== 'custom');
+    $('prefs-size').value = String(p.font_size);
+    $('prefs-size-val').textContent = `${p.font_size}px`;
+  }
+
+  function applyPrefs(raw) {
+    const p = normalizePrefs(raw);
+    const rootStyle = document.documentElement.style;
+    const stack = p.font === 'custom' ? `${p.font_custom}, ${FONT_STACKS.system}` : FONT_STACKS[p.font];
+    rootStyle.setProperty('--bbx-font', stack);
+    rootStyle.setProperty('--bbx-fs-scale', String(p.font_size / BASE_FONT_SIZE));
+    state.prefs = p;
+    try {
+      localStorage.setItem(PREFS_KEY, JSON.stringify(p));
+    } catch {
+      // storage may be unavailable in sandboxed webviews
+    }
+    syncPrefsForm(p);
+    return p;
+  }
+
+  function schedulePrefsSave() {
+    state.prefsPending = true;
+    if (state.prefsTimer) clearTimeout(state.prefsTimer);
+    state.prefsTimer = setTimeout(async () => {
+      try {
+        const res = await postApi('/api/prefs', { prefs: state.prefs });
+        if (!res?.ok) showToast('外观设置保存失败');
+      } catch {
+        showToast('外观设置保存失败');
+      } finally {
+        state.prefsPending = false;
+      }
+    }, 400);
+  }
+
+  function onPrefsFormChange() {
+    const font = $('prefs-font').value;
+    const customInput = $('prefs-font-custom');
+    const custom = customInput.value.trim();
+    $('prefs-custom-row').classList.toggle('hidden', font !== 'custom');
+    const customOk = CUSTOM_FONT_RE.test(custom);
+    customInput.classList.toggle('invalid', font === 'custom' && !customOk);
+    if (font === 'custom' && (!custom || !customOk)) return;
+    applyPrefs({ font, font_custom: customOk ? custom : '', font_size: Number($('prefs-size').value) });
+    schedulePrefsSave();
+  }
+
+  function adoptServerPrefs(raw) {
+    if (!raw || state.prefsPending) return;
+    const p = normalizePrefs(raw);
+    if (!state.prefs || !samePrefs(p, state.prefs)) applyPrefs(p);
+  }
+
+  try {
+    applyPrefs(JSON.parse(localStorage.getItem(PREFS_KEY) || 'null'));
+  } catch {
+    applyPrefs(null);
   }
 
   async function resolveContextPayload() {
@@ -865,6 +963,7 @@
   function renderStatus(s) {
     if (!s) return;
     state.status = s;
+    adoptServerPrefs(s.ui_prefs);
     const hasWs = Boolean(s.has_workspace);
     const isActive = hasWs && !s.paused;
 
@@ -1016,6 +1115,21 @@
 
   $('refresh-btn').addEventListener('click', async () => {
     if (await refreshStatus()) showToast('已刷新实时状态');
+  });
+
+  $('prefs-btn').addEventListener('click', () => {
+    const panel = $('prefs-panel');
+    const open = panel.classList.toggle('hidden') === false;
+    $('prefs-btn').setAttribute('aria-expanded', String(open));
+    $('prefs-btn').classList.toggle('active', open);
+  });
+  $('prefs-font').addEventListener('change', onPrefsFormChange);
+  $('prefs-font-custom').addEventListener('input', onPrefsFormChange);
+  $('prefs-size').addEventListener('input', onPrefsFormChange);
+  $('prefs-reset').addEventListener('click', () => {
+    applyPrefs(DEFAULT_PREFS);
+    schedulePrefsSave();
+    showToast('已恢复默认外观');
   });
 
   TABS.forEach((k) => {

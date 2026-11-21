@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -287,8 +288,15 @@ const { routes } = globalThis.bbxApp;
 assert.deepEqual([...routes].map(([path, { method }]) => [path, method]), [
   ['/', 'PAGE'], ['/styles.css', 'GET'], ['/app.js', 'GET'],
   ['/api/status', 'POST'], ['/api/toggle', 'POST'], ['/api/scan', 'POST'],
-  ['/api/speed-live', 'POST'], ['/api/net-speed', 'POST'],
+  ['/api/speed-live', 'POST'], ['/api/net-speed', 'POST'], ['/api/prefs', 'POST'],
 ]);
+const prefs = routes.get('/api/prefs').handler;
+assert.deepEqual(prefs({}).prefs, { font: 'system', font_custom: '', font_size: 13 });
+assert.deepEqual(
+  prefs({ prefs: { font: 'custom', font_custom: 'Menlo', font_size: 15 } }).prefs,
+  { font: 'custom', font_custom: 'Menlo', font_size: 15 },
+);
+assert.equal(prefs({}).prefs.font_size, 15);
 const status = routes.get('/api/status').handler;
 const toggle = routes.get('/api/toggle').handler;
 const speedLive = routes.get('/api/speed-live').handler;
@@ -602,6 +610,24 @@ try {
         self.assertEqual(models.count("gemini-4-neon-medium"), 3)
         self.assertEqual(agy["summary"]["sample_count"], 20)
         self.assertEqual(agy["active_model"], "gemini-4-neon-high")
+
+    def test_ui_prefs_are_validated_clamped_and_persisted(self):
+        norm = bbx_ctl.normalize_ui_prefs
+        self.assertEqual(norm(None), {"font": "system", "font_custom": "", "font_size": 13})
+        self.assertEqual(norm({"font": "mono", "font_size": 99})["font_size"], 16)
+        self.assertEqual(norm({"font_size": 3})["font_size"], 11)
+        self.assertEqual(norm({"font": "evil"})["font"], "system")
+        # CSS-breaking characters are rejected and custom without a name falls back.
+        bad = norm({"font": "custom", "font_custom": "x; } body { background: url(a)"})
+        self.assertEqual(bad, {"font": "system", "font_custom": "", "font_size": 13})
+        self.assertEqual(norm({"font": "custom", "font_custom": "霞鹜文楷, Menlo"})["font_custom"], "霞鹜文楷, Menlo")
+        with patch.dict(os.environ, self.env, clear=False):
+            saved = bbx_ctl.save_ui_prefs({"font": "pingfang", "font_size": 14.6})
+            self.assertEqual(saved, {"font": "pingfang", "font_custom": "", "font_size": 15})
+            self.assertEqual(bbx_ctl.load_ui_prefs(), saved)
+            path = Path(self.env["CODEX_BLACKBOX_CONFIG_DIR"]) / "panel_prefs.json"
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(bbx_ctl.collect_status("", include_speed=False)["ui_prefs"], saved)
 
     def test_tail_jsonl_reader_handles_chunk_boundaries_and_cap(self):
         p = self.root / "tail.jsonl"

@@ -30,7 +30,42 @@
         <span class="spacer"></span>
         <button id="scan-btn" type="button" class="action-btn">扫描日志</button>
         <button id="refresh-btn" type="button" class="ghost-btn" title="立即刷新面板状态">刷新</button>
+        <button id="prefs-btn" type="button" class="ghost-btn icon-btn" title="外观设置" aria-label="外观设置" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 8.96 4.6 1.7 1.7 0 0 0 10 3.04V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.04 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.24.6.82 1 1.47 1H21a2 2 0 1 1 0 4h-.09A1.7 1.7 0 0 0 19.4 15Z"/></svg>
+        </button>
       </div>
+    </section>
+
+    <section id="prefs-panel" class="prefs-panel hidden" aria-label="外观设置">
+      <div class="prefs-head">
+        <span class="mono-title">外观设置</span>
+        <button id="prefs-reset" type="button" class="ghost-btn">恢复默认</button>
+      </div>
+      <label class="prefs-row">
+        <span class="prefs-label">字体</span>
+        <select id="prefs-font" class="prefs-input">
+          <option value="system">默认（Inter + 苹方）</option>
+          <option value="sf">SF Pro + 苹方</option>
+          <option value="pingfang">苹方</option>
+          <option value="helvetica">Helvetica Neue</option>
+          <option value="mono">等宽（SF Mono）</option>
+          <option value="custom">自定义…</option>
+        </select>
+      </label>
+      <label id="prefs-custom-row" class="prefs-row hidden">
+        <span class="prefs-label">字体名</span>
+        <input id="prefs-font-custom" class="prefs-input" type="text" maxlength="80" placeholder="例如：LXGW WenKai, Menlo" spellcheck="false">
+      </label>
+      <label class="prefs-row">
+        <span class="prefs-label">字号</span>
+        <input id="prefs-size" class="prefs-range" type="range" min="11" max="16" step="1" value="13">
+        <span id="prefs-size-val" class="prefs-size-val">13px</span>
+      </label>
+      <div class="prefs-preview">
+        <span class="mono-title">Codex Sol</span>
+        <span class="run-meta">最新 228.5 tok/s · 缓存 96.9%</span>
+      </div>
+      <div class="prefs-hint">修改立即生效，保存在本机 ~/.config/codex-blackbox/panel_prefs.json</div>
     </section>
 
     <nav class="tabs" role="tablist" aria-label="控制台视图">

@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
-import { handleNetSpeed, handleScan, handleSpeedLive, handleStatus, handleToggle } from './core.mjs';
+import { handleNetSpeed, handlePrefs, handleScan, handleSpeedLive, handleStatus, handleToggle } from './core.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = new SidecarApp();
@@ -33,5 +33,6 @@ app.api('/api/toggle', (data) => handleToggle(data, app.config?.conversationId |
 app.api('/api/scan', (data) => handleScan(data, app.config?.conversationId || ''));
 app.api('/api/speed-live', () => handleSpeedLive());
 app.api('/api/net-speed', () => handleNetSpeed());
+app.api('/api/prefs', (data) => handlePrefs(data));
 
 app.run();
