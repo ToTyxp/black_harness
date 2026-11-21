@@ -21,12 +21,12 @@
     cache: {
       atlas: '',
       cmds: '',
-      hero: '',
-      live: '',
+      overview: '',
       history: '',
     },
     openModelGroups: new Set(),
     sparkRefs: new Map(),
+    overviewEl: null,
     netSpeed: null,
     netTesting: false,
     statusTimer: null,
@@ -135,18 +135,6 @@
     }
   }
 
-  function formatDuration(ms) {
-    const val = Number(ms) || 0;
-    if (val <= 0) return '--';
-    if (val < 1000) return Math.round(val) + 'ms';
-    const sec = val / 1000;
-    if (sec < 60) return sec.toFixed(1) + 's';
-    const totalSec = Math.round(sec);
-    const min = Math.floor(totalSec / 60);
-    const rem = totalSec % 60;
-    return `${min}m ${rem}s`;
-  }
-
   function formatTokens(n) {
     const val = Number(n) || 0;
     if (val >= 1000000) return (val / 1000000).toFixed(2) + 'M';
@@ -159,15 +147,6 @@
     if (val >= 1000000) return (val / 1000000).toFixed(1) + ' MB';
     if (val >= 1000) return Math.round(val / 1000) + ' KB';
     return val > 0 ? `${val} B` : '';
-  }
-
-  function formatShortTime(ts) {
-    if (!ts || typeof ts !== 'string') return '';
-    const d = new Date(ts);
-    if (Number.isNaN(d.getTime())) return '';
-    const hh = String(d.getHours()).padStart(2, '0');
-    const mm = String(d.getMinutes()).padStart(2, '0');
-    return `${hh}:${mm}`;
   }
 
   function makeMetricBox(label, val, sub = '') {
@@ -192,24 +171,17 @@
   function ensureSpeedSlots() {
     const root = $('panel-speed');
     if (!root) return {};
-    let heroSlot = $('speed-hero-slot');
-    let liveSlot = $('speed-live-slot');
     let historySlot = $('speed-history-slot');
     let netSlot = $('speed-net-slot');
-    if (!heroSlot || !liveSlot || !historySlot || !netSlot) {
+    if (!historySlot || !netSlot) {
       root.replaceChildren();
-      heroSlot = document.createElement('div');
-      heroSlot.id = 'speed-hero-slot';
-      liveSlot = document.createElement('div');
-      liveSlot.id = 'speed-live-slot';
-      liveSlot.className = 'hidden';
       historySlot = document.createElement('div');
       historySlot.id = 'speed-history-slot';
       netSlot = document.createElement('div');
       netSlot.id = 'speed-net-slot';
-      root.append(heroSlot, liveSlot, historySlot, netSlot);
+      root.append(historySlot, netSlot);
     }
-    return { heroSlot, liveSlot, historySlot, netSlot };
+    return { historySlot, netSlot };
   }
 
   function updateSpeedBadge(metrics) {
@@ -231,164 +203,6 @@
     }
   }
 
-  function renderSpeedHero(metrics) {
-    const { heroSlot } = ensureSpeedSlots();
-    if (!heroSlot) return;
-    const m = metrics || {};
-    const liveTurns = Array.isArray(m.live_turns) ? m.live_turns : [];
-    const summary = m.summary || {};
-    const liveCount = Math.max(Number(m.live_count) || 0, liveTurns.length);
-    const hasLive = liveCount > 0;
-    const liveTps = hasLive
-      ? (typeof m.live_tok_per_sec === 'number'
-        ? m.live_tok_per_sec
-        : liveTurns.reduce((acc, t) => acc + (Number(t.tok_per_sec) || 0), 0))
-      : 0;
-    const poolState = m.pool_state || (m.pool_running ? 'ready' : 'idle');
-    const agyCache = m.agy_session?.summary?.avg_cache_hit_rate ?? null;
-    const heroKey = JSON.stringify({ poolState, liveCount, liveTps, summary, agyCache, scope: m.scope || 'all_local' });
-    if (heroKey === state.cache.hero && heroSlot.childElementCount > 0) return;
-    state.cache.hero = heroKey;
-    heroSlot.replaceChildren();
-
-    const heroCard = document.createElement('div');
-    heroCard.className = 'item-card' + (hasLive ? ' live-card' : '');
-
-    const heroHead = document.createElement('div');
-    heroHead.className = 'item-head';
-    const leftTags = document.createElement('div');
-    leftTags.className = 'run-tags';
-    const heroTitle = document.createElement('span');
-    heroTitle.className = 'mono-title';
-    heroTitle.textContent = 'Codex 吞吐测速';
-    const scopePill = document.createElement('span');
-    scopePill.className = 'pill';
-    scopePill.textContent = '本机全部项目';
-    leftTags.append(heroTitle, scopePill);
-
-    const poolPill = document.createElement('span');
-    if (hasLive) {
-      poolPill.className = 'pill ok';
-      poolPill.textContent = `LIVE · ${liveCount} 在途`;
-    } else if (poolState === 'ready') {
-      poolPill.className = 'pill ok';
-      poolPill.textContent = '常驻池就绪';
-    } else if (poolState === 'unavailable') {
-      poolPill.className = 'pill warn';
-      poolPill.textContent = '常驻池不可达';
-    } else {
-      poolPill.className = 'pill';
-      poolPill.textContent = '常驻池待机';
-    }
-    heroHead.append(leftTags, poolPill);
-
-    const heroRow = document.createElement('div');
-    heroRow.className = 'speed-hero';
-    const valEl = document.createElement('span');
-    valEl.className = 'speed-value' + (hasLive ? ' live' : '');
-    const latestTps = Number(summary.latest_tok_per_sec) || 0;
-    const primaryTps = hasLive ? liveTps : latestTps;
-    valEl.textContent = primaryTps > 0 ? primaryTps.toFixed(1) : '--';
-    const unitEl = document.createElement('span');
-    unitEl.className = 'speed-unit';
-    unitEl.textContent = 'tok/s';
-    heroRow.append(valEl, unitEl);
-
-    const heroDesc = document.createElement('div');
-    heroDesc.className = 'muted-line';
-    if (hasLive) {
-      heroDesc.textContent = '基于最近 usage 的在途累计均速（已扣除工具耗时，每 2s 轻量刷新）';
-    } else if (summary.sample_count > 0 && latestTps > 0) {
-      heroDesc.textContent = `最近一次编队输出速率 · 近 ${summary.sample_count} 次统计`;
-    } else if (summary.sample_count > 0) {
-      heroDesc.textContent = `最近一次运行无输出测速 · 近 ${summary.sample_count} 次统计`;
-    } else {
-      heroDesc.textContent = '暂无编队运行记录，派发任务后将自动动态统计。';
-    }
-
-    const grid = document.createElement('div');
-    grid.className = 'metric-grid';
-    const avgVal = summary.avg_tok_per_sec > 0 ? `${summary.avg_tok_per_sec} tok/s` : '--';
-    const medSub = summary.median_tok_per_sec > 0 ? `中位 ${summary.median_tok_per_sec} tok/s` : '';
-    const cacheVal = summary.avg_cache_hit_rate != null ? `${summary.avg_cache_hit_rate}%` : '--';
-    const cacheSub = agyCache != null ? `本会话 ${agyCache}%` : 'Prompt 缓存';
-    const hitVal = summary.pool_hit_rate != null ? `${summary.pool_hit_rate}%` : '--';
-    const tokVal = summary.total_output_tokens > 0 ? formatTokens(summary.total_output_tokens) : '--';
-    const tokSub = summary.sample_count > 0 ? `近 ${summary.sample_count} 次累计` : '';
-    grid.append(
-      makeMetricBox('平均速率', avgVal, medSub),
-      makeMetricBox('缓存命中率', cacheVal, cacheSub),
-      makeMetricBox('常驻池命中', hitVal),
-      makeMetricBox('输出 Tokens', tokVal, tokSub),
-    );
-
-    heroCard.append(heroHead, heroRow, heroDesc, grid);
-    heroSlot.appendChild(heroCard);
-  }
-
-  function renderSpeedLiveCard(metrics) {
-    const { liveSlot } = ensureSpeedSlots();
-    if (!liveSlot) return;
-    const m = metrics || {};
-    const liveTurns = Array.isArray(m.live_turns) ? m.live_turns : [];
-    const liveCount = Math.max(Number(m.live_count) || 0, liveTurns.length);
-    const liveKey = JSON.stringify({ liveCount, liveTurns });
-    if (liveKey === state.cache.live) return;
-    state.cache.live = liveKey;
-    liveSlot.replaceChildren();
-
-    if (liveCount <= 0) {
-      liveSlot.classList.add('hidden');
-      return;
-    }
-    liveSlot.classList.remove('hidden');
-
-    const liveCard = document.createElement('div');
-    liveCard.className = 'item-card live-card';
-    const lHead = document.createElement('div');
-    lHead.className = 'item-head';
-    const lTitle = document.createElement('span');
-    lTitle.className = 'mono-title';
-    lTitle.textContent = liveCount > liveTurns.length ? `在途编队（展示前 ${liveTurns.length}/${liveCount}）` : '在途编队';
-    lHead.appendChild(lTitle);
-    liveCard.appendChild(lHead);
-
-    liveTurns.forEach((t) => {
-      const row = document.createElement('div');
-      row.className = 'live-row';
-      const top = document.createElement('div');
-      top.className = 'run-top';
-
-      const tags = document.createElement('div');
-      tags.className = 'run-tags';
-      const role = document.createElement('span');
-      role.className = 'mono-title';
-      role.textContent = t.role || 'worker';
-      tags.appendChild(role);
-      if (t.effort) {
-        const eff = document.createElement('span');
-        eff.className = 'pill';
-        eff.textContent = t.effort;
-        tags.appendChild(eff);
-      }
-      const phase = document.createElement('span');
-      phase.className = 'pill ' + (t.in_tool ? 'warn' : 'ok');
-      phase.textContent = t.in_tool ? '工具执行中' : '生成中';
-      tags.appendChild(phase);
-
-      const meta = document.createElement('span');
-      meta.className = 'run-meta';
-      const tpsStr = t.tok_per_sec > 0 ? `${t.tok_per_sec.toFixed(1)} tok/s` : '预热中';
-      const cacheStr = t.cache_hit_rate != null ? `缓存 ${t.cache_hit_rate}%` : '缓存 --';
-      meta.textContent = `${tpsStr} · ${formatTokens(t.output_tokens)} tok · ${cacheStr}`;
-
-      top.append(tags, meta);
-      row.appendChild(top);
-      liveCard.appendChild(row);
-    });
-    liveSlot.appendChild(liveCard);
-  }
-
   function formatModelLabel(rawModel) {
     if (!rawModel) return 'Unknown';
     if (!rawModel.includes('-')) return rawModel;
@@ -404,43 +218,107 @@
     return words.join(' ');
   }
 
-  // ---- ECG sparkline (collapsed model preview) ----
-  const SVG_NS = 'http://www.w3.org/2000/svg';
-  const SPARK_H = 24;
+  // ---- Live turns folded into model groups ----
   const LIVE_ROLE_GROUP = {
-    sol: 'codex:Codex Sol',
-    astra: 'codex:Codex Astra',
-    reviewer: 'codex:Astra Review',
-    'plan-audit': 'codex:Astra Plan',
+    sol: { key: 'codex:Codex Sol', label: 'Codex Sol' },
+    astra: { key: 'codex:Codex Astra', label: 'Codex Astra' },
+    reviewer: { key: 'codex:Astra Review', label: 'Astra Review' },
+    'plan-audit': { key: 'codex:Astra Plan', label: 'Astra Plan' },
   };
 
+  function liveByGroup(liveTurns) {
+    const byKey = new Map();
+    (Array.isArray(liveTurns) ? liveTurns : []).forEach((t) => {
+      const target = LIVE_ROLE_GROUP[t.role];
+      if (!target) return;
+      const slot = byKey.get(target.key) || { label: target.label, count: 0, sum: 0, measured: 0, inTool: 0 };
+      const v = Number(t.tok_per_sec) || 0;
+      slot.count += 1;
+      if (v > 0) {
+        slot.sum += v;
+        slot.measured += 1;
+      }
+      if (t.in_tool) slot.inTool += 1;
+      byKey.set(target.key, slot);
+    });
+    byKey.forEach((slot) => {
+      slot.value = slot.measured ? Math.round((slot.sum / slot.measured) * 10) / 10 : 0;
+      slot.phase = slot.inTool === slot.count ? '工具中' : '生成中';
+    });
+    return byKey;
+  }
+
+  // ---- Slim status strip (replaces the old hero + live cards) ----
+  function paintOverview(metrics) {
+    const el = state.overviewEl;
+    if (!el) return;
+    const m = metrics || {};
+    const liveTurns = Array.isArray(m.live_turns) ? m.live_turns : [];
+    const liveCount = Math.max(Number(m.live_count) || 0, liveTurns.length);
+    const liveTps = typeof m.live_tok_per_sec === 'number'
+      ? m.live_tok_per_sec
+      : liveTurns.reduce((acc, t) => acc + (Number(t.tok_per_sec) || 0), 0);
+    const poolState = m.pool_state || (m.pool_running ? 'ready' : 'idle');
+    const poolHit = m.summary?.pool_hit_rate;
+    const key = JSON.stringify({ liveCount, liveTps, poolState, poolHit });
+    if (key === state.cache.overview && el.childElementCount > 0) return;
+    state.cache.overview = key;
+    el.replaceChildren();
+
+    const status = document.createElement('span');
+    if (liveCount > 0) {
+      status.className = 'pill ok status-live';
+      status.textContent = `LIVE · ${liveCount} 在途 · ${liveTps > 0 ? liveTps.toFixed(1) : '--'} tok/s`;
+    } else if (poolState === 'ready') {
+      status.className = 'pill ok';
+      status.textContent = '常驻池就绪';
+    } else if (poolState === 'unavailable') {
+      status.className = 'pill warn';
+      status.textContent = '常驻池不可达';
+    } else {
+      status.className = 'pill';
+      status.textContent = '常驻池待机';
+    }
+    const right = document.createElement('span');
+    right.className = 'run-meta';
+    right.textContent = poolHit != null ? `常驻池命中 ${poolHit}%` : '';
+    el.append(status, right);
+  }
+
+  // ---- Oscilloscope sparkline ----
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const SPARK_H = 24;
+  let sparkSeq = 0;
+
   // points: chronological [{ v, fail }], v > 0. liveValue: number > 0 or 0.
-  function sparkGeometry(points, liveValue) {
+  function sparkGeometry(points, liveValue, avg) {
     const values = points.map((p) => p.v);
     if (liveValue > 0) values.push(liveValue);
     if (!values.length) return null;
-    let lo = Math.min(...values);
-    let hi = Math.max(...values);
+    const minV = Math.min(...values);
+    const maxV = Math.max(...values);
+    let lo = minV;
+    let hi = maxV;
     if (hi - lo < 1e-6) {
       lo *= 0.8;
       hi *= 1.2;
     } else {
-      const pad = (hi - lo) * 0.15;
+      const pad = (hi - lo) * 0.18;
       lo = Math.max(0, lo - pad);
       hi += pad;
     }
     const n = values.length;
-    const xAt = (i) => (n === 1 ? 98 : 2 + (96 * i) / (n - 1));
-    const yAt = (v) => 21 - ((v - lo) / (hi - lo)) * 18;
+    const xAt = (i) => (n === 1 ? 97 : 3 + (94 * i) / (n - 1));
+    const yAt = (v) => 21 - ((v - lo) / (hi - lo)) * 17;
     const pts = values.map((v, i) => ({ x: xAt(i), y: yAt(v) }));
-    const histCount = points.length;
-    const hist = pts.slice(0, histCount);
-    const toPath = (arr) => arr.map((p, i) => `${i ? 'L' : 'M'}${p.x.toFixed(2)} ${p.y.toFixed(2)}`).join(' ');
+    const hist = pts.slice(0, points.length);
+    const fmt = (p, i) => `${i ? 'L' : 'M'}${p.x.toFixed(2)} ${p.y.toFixed(2)}`;
+    const toPath = (arr) => arr.map(fmt).join(' ');
 
     let line = '';
     let area = '';
     if (hist.length === 1 && liveValue <= 0) {
-      line = `M70 ${hist[0].y.toFixed(2)} L98 ${hist[0].y.toFixed(2)}`;
+      line = `M70 ${hist[0].y.toFixed(2)} L97 ${hist[0].y.toFixed(2)}`;
     } else if (hist.length) {
       line = toPath(hist);
       const first = hist[0];
@@ -448,13 +326,16 @@
       area = `${line} L${last.x.toFixed(2)} ${SPARK_H} L${first.x.toFixed(2)} ${SPARK_H} Z`;
     }
     const liveLine = liveValue > 0 && hist.length ? toPath([hist[hist.length - 1], pts[n - 1]]) : '';
-    const end = pts[n - 1];
+    const avgY = avg > 0 && avg >= lo && avg <= hi ? yAt(avg) : null;
     const pct = (p) => ({ x: p.x, y: (p.y / SPARK_H) * 100 });
     return {
       line,
       area,
       liveLine,
-      end: pct(end),
+      avgY,
+      minV,
+      maxV,
+      end: pct(pts[n - 1]),
       fails: points.map((p, i) => (p.fail ? pct(pts[i]) : null)).filter(Boolean),
     };
   }
@@ -473,24 +354,47 @@
     return dot;
   }
 
+  function axisLabel(cls, text) {
+    const el = document.createElement('span');
+    el.className = 'spark-axis ' + cls;
+    el.textContent = text;
+    return el;
+  }
+
   function paintSpark(ref) {
     const live = ref.live || { active: false, value: 0 };
-    const geo = sparkGeometry(ref.points, live.value);
+    const geo = sparkGeometry(ref.points, live.value, ref.avg);
     ref.wrap.classList.toggle('live', live.active);
     ref.wrap.replaceChildren();
     if (!geo) {
       ref.wrap.classList.add('empty');
       const tip = document.createElement('span');
       tip.className = 'spark-empty';
-      tip.textContent = '暂无速率样本';
+      tip.textContent = live.active ? '在途 · 等待首个 usage' : 'NO SIGNAL';
       ref.wrap.appendChild(tip);
     } else {
       ref.wrap.classList.remove('empty');
+      const gradId = `bbx-spark-grad-${ref.id}`;
       const svg = svgEl('svg', { viewBox: `0 0 100 ${SPARK_H}`, preserveAspectRatio: 'none', 'aria-hidden': 'true' });
-      if (geo.area) svg.appendChild(svgEl('path', { d: geo.area, class: 'spark-area' }));
+      const defs = svgEl('defs', {});
+      const grad = svgEl('linearGradient', { id: gradId, x1: '0', y1: '0', x2: '0', y2: '1' });
+      grad.append(
+        svgEl('stop', { offset: '0', 'stop-color': 'currentColor', 'stop-opacity': '0.42' }),
+        svgEl('stop', { offset: '1', 'stop-color': 'currentColor', 'stop-opacity': '0' }),
+      );
+      defs.appendChild(grad);
+      svg.appendChild(defs);
+      if (geo.avgY != null) {
+        svg.appendChild(svgEl('path', { d: `M0 ${geo.avgY.toFixed(2)} L100 ${geo.avgY.toFixed(2)}`, class: 'spark-avg-line' }));
+      }
+      if (geo.area) svg.appendChild(svgEl('path', { d: geo.area, class: 'spark-area', fill: `url(#${gradId})` }));
       if (geo.line) svg.appendChild(svgEl('path', { d: geo.line, class: 'spark-line' }));
       if (geo.liveLine) svg.appendChild(svgEl('path', { d: geo.liveLine, class: 'spark-line spark-live-line' }));
       ref.wrap.appendChild(svg);
+      ref.wrap.append(
+        axisLabel('top', `MAX ${Math.round(geo.maxV)}`),
+        axisLabel('bottom', `MIN ${Math.round(geo.minV)}`),
+      );
       geo.fails.forEach((p) => ref.wrap.appendChild(placeDot('spark-fail', p)));
       ref.wrap.appendChild(placeDot('spark-dot' + (live.active ? ' live' : ''), geo.end));
     }
@@ -498,9 +402,13 @@
     ref.latestEl.textContent = latest > 0 ? latest.toFixed(1) : '--';
     ref.latestEl.classList.toggle('live', live.active);
     ref.latestTagEl.textContent = live.active ? 'LIVE' : '最新';
+    if (ref.phasePill) {
+      ref.phasePill.classList.toggle('hidden', !live.active);
+      ref.phasePill.textContent = live.active ? `${live.phase}${live.count > 1 ? ` ×${live.count}` : ''}` : '';
+    }
   }
 
-  function buildSparkline(g, avgTps) {
+  function buildSparkline(g, avgTps, phasePill) {
     const chrono = g.runs.slice().reverse();
     const points = chrono
       .map((r) => ({ v: Number(r.tok_per_sec) || 0, fail: !r.ok }))
@@ -529,11 +437,15 @@
     nums.append(latestLine, avgEl);
 
     row.append(wrap, nums);
+    sparkSeq += 1;
     const ref = {
+      id: sparkSeq,
       wrap,
       latestEl,
       latestTagEl,
+      phasePill,
       points,
+      avg: avgTps,
       latest: points.length ? points[points.length - 1].v : 0,
       live: null,
     };
@@ -543,25 +455,14 @@
   }
 
   function updateSparkLive(liveTurns) {
-    const byKey = new Map();
-    (Array.isArray(liveTurns) ? liveTurns : []).forEach((t) => {
-      const key = LIVE_ROLE_GROUP[t.role];
-      if (!key) return;
-      const slot = byKey.get(key) || { active: true, sum: 0, cnt: 0 };
-      const v = Number(t.tok_per_sec) || 0;
-      if (v > 0) {
-        slot.sum += v;
-        slot.cnt += 1;
-      }
-      byKey.set(key, slot);
-    });
+    const byKey = liveByGroup(liveTurns);
     state.sparkRefs.forEach((ref, key) => {
       const slot = byKey.get(key);
       const next = slot
-        ? { active: true, value: slot.cnt ? Math.round((slot.sum / slot.cnt) * 10) / 10 : 0 }
-        : { active: false, value: 0 };
-      const prev = ref.live || { active: false, value: 0 };
-      if (prev.active === next.active && prev.value === next.value) return;
+        ? { active: true, value: slot.value, phase: slot.phase, count: slot.count }
+        : { active: false, value: 0, phase: '', count: 0 };
+      const prev = ref.live || { active: false, value: 0, phase: '', count: 0 };
+      if (prev.active === next.active && prev.value === next.value && prev.phase === next.phase && prev.count === next.count) return;
       ref.live = next;
       paintSpark(ref);
     });
@@ -574,11 +475,6 @@
     const codexRuns = Array.isArray(m.recent_runs) ? m.recent_runs : [];
     const agyRuns = Array.isArray(m.agy_session?.runs) ? m.agy_session.runs : [];
     const historyState = m.history_state || 'ok';
-    const histKey = JSON.stringify({ historyState, codexRuns, agyRuns });
-    if (histKey === state.cache.history && historySlot.childElementCount > 0) return;
-    state.cache.history = histKey;
-    historySlot.replaceChildren();
-    state.sparkRefs = new Map();
 
     const allRuns = [...agyRuns, ...codexRuns];
     const groupsMap = new Map();
@@ -596,15 +492,35 @@
       }
       groupsMap.get(key).runs.push(r);
     });
-    const groups = [...groupsMap.values()];
+    const liveOnly = [];
+    liveByGroup(m.live_turns).forEach((slot, key) => {
+      if (!groupsMap.has(key)) liveOnly.push({ key, source: 'codex', label: slot.label, runs: [] });
+    });
+    const groups = [...liveOnly, ...groupsMap.values()];
+
+    const histKey = JSON.stringify({ historyState, codexRuns, agyRuns, liveOnly: liveOnly.map((g) => g.key) });
+    if (histKey === state.cache.history && historySlot.childElementCount > 0) {
+      paintOverview(m);
+      return;
+    }
+    state.cache.history = histKey;
+    state.cache.overview = '';
+    historySlot.replaceChildren();
+    state.sparkRefs = new Map();
 
     const histCard = document.createElement('div');
     histCard.className = 'item-card';
     const hHead = document.createElement('div');
     hHead.className = 'item-head';
+    const hLeft = document.createElement('div');
+    hLeft.className = 'run-tags';
     const hTitle = document.createElement('span');
     hTitle.className = 'mono-title';
     hTitle.textContent = '各模型速率';
+    const scopePill = document.createElement('span');
+    scopePill.className = 'pill';
+    scopePill.textContent = '本机全部项目';
+    hLeft.append(hTitle, scopePill);
     const hBadge = document.createElement('span');
     if (historyState === 'unreadable' && !groups.length) {
       hBadge.className = 'pill warn';
@@ -616,8 +532,13 @@
       hBadge.className = 'pill';
       hBadge.textContent = `${groups.length} 模型 · ${allRuns.length} 次`;
     }
-    hHead.append(hTitle, hBadge);
-    histCard.appendChild(hHead);
+    hHead.append(hLeft, hBadge);
+
+    const overview = document.createElement('div');
+    overview.className = 'speed-overview';
+    state.overviewEl = overview;
+    histCard.append(hHead, overview);
+    paintOverview(m);
 
     if (!groups.length) {
       const empty = document.createElement('div');
@@ -676,10 +597,16 @@
           sumTags.appendChild(srcPill);
         }
 
-        const cntPill = document.createElement('span');
-        cntPill.className = 'pill';
-        cntPill.textContent = `${g.runs.length} 次`;
-        sumTags.appendChild(cntPill);
+        if (g.runs.length) {
+          const cntPill = document.createElement('span');
+          cntPill.className = 'pill';
+          cntPill.textContent = `${g.runs.length} 次`;
+          sumTags.appendChild(cntPill);
+        }
+
+        const phasePill = document.createElement('span');
+        phasePill.className = 'pill ok status-live hidden';
+        sumTags.appendChild(phasePill);
 
         const sumMeta = document.createElement('span');
         sumMeta.className = 'run-meta';
@@ -687,11 +614,17 @@
 
         sumTop.append(sumTags, sumMeta);
 
-        summary.append(sumTop, buildSparkline(g, avgTps));
+        summary.append(sumTop, buildSparkline(g, avgTps, phasePill));
         details.appendChild(summary);
 
         const runsBox = document.createElement('div');
         runsBox.className = 'model-runs';
+        if (!g.runs.length) {
+          const none = document.createElement('div');
+          none.className = 'muted-line';
+          none.textContent = '暂无历史记录，任务完成后会出现在这里。';
+          runsBox.appendChild(none);
+        }
         g.runs.forEach((r, idx) => {
           const row = document.createElement('div');
           row.className = 'run-row';
@@ -830,8 +763,6 @@
       renderNetSpeedCard();
     }
     updateSpeedBadge(metrics);
-    renderSpeedHero(metrics);
-    renderSpeedLiveCard(metrics);
     renderSpeedHistoryCard(metrics);
     updateSparkLive(metrics?.live_turns);
   }
@@ -979,8 +910,7 @@
             state.status = { ...state.status, speed_metrics: merged };
           }
           updateSpeedBadge(merged);
-          renderSpeedHero(merged);
-          renderSpeedLiveCard(merged);
+          renderSpeedHistoryCard(merged);
           updateSparkLive(merged.live_turns);
           if (prevCount > 0 && Number(res.live.live_count) === 0) {
             refreshStatus();

@@ -306,31 +306,6 @@ body {
   color: var(--bbx-green);
 }
 
-.speed-hero {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin-top: 2px;
-}
-
-.speed-value {
-  font-family: var(--bbx-mono);
-  font-size: 28px;
-  font-weight: 700;
-  line-height: 1.1;
-  letter-spacing: -0.02em;
-}
-
-.speed-value.live {
-  color: var(--bbx-green);
-}
-
-.speed-unit {
-  font-family: var(--bbx-mono);
-  font-size: 12px;
-  color: var(--bbx-muted);
-}
-
 .metric-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -361,23 +336,6 @@ body {
 .metric-sub {
   font-size: 11px;
   color: var(--bbx-muted);
-}
-
-.live-card {
-  border-color: rgba(34, 197, 94, 0.35);
-}
-
-.live-row {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding-top: 6px;
-  border-top: 1px solid var(--bbx-border);
-}
-
-.live-row:first-of-type {
-  padding-top: 2px;
-  border-top: none;
 }
 
 .run-list {
@@ -504,7 +462,34 @@ body {
   background: var(--bbx-green);
 }
 
-/* ---- ECG sparkline ---- */
+/* ---- Status strip (replaces hero + live cards) ---- */
+.speed-overview {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 22px;
+}
+
+.status-live {
+  position: relative;
+  padding-left: 16px;
+}
+
+.status-live::before {
+  content: '';
+  position: absolute;
+  left: 6px;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border-radius: 50%;
+  background: var(--bbx-green);
+  animation: bbx-blink 1s ease-in-out infinite;
+}
+
+/* ---- Oscilloscope sparkline ---- */
 .spark-row {
   display: flex;
   align-items: center;
@@ -512,25 +497,51 @@ body {
 }
 
 .spark {
+  --spark-c: #38bdf8;
   position: relative;
   flex: 1;
   min-width: 0;
-  height: 30px;
-  border-radius: 5px;
-  color: var(--bbx-primary);
-  background-color: var(--bbx-secondary);
-  background-image:
-    repeating-linear-gradient(0deg, transparent 0 5px, rgba(127, 127, 127, 0.09) 5px 6px),
-    repeating-linear-gradient(90deg, transparent 0 5px, rgba(127, 127, 127, 0.09) 5px 6px);
+  height: 40px;
+  border-radius: 6px;
+  color: var(--spark-c);
+  border: 1px solid color-mix(in srgb, var(--spark-c) 22%, transparent);
+  background:
+    linear-gradient(color-mix(in srgb, var(--spark-c) 9%, transparent) 1px, transparent 1px) 0 0 / 100% 8px,
+    linear-gradient(90deg, color-mix(in srgb, var(--spark-c) 9%, transparent) 1px, transparent 1px) 0 0 / 12px 100%,
+    radial-gradient(130% 160% at 50% 0%, #0f1c30 0%, #060b15 100%);
+  box-shadow: inset 0 0 14px rgba(0, 0, 0, 0.6);
   overflow: hidden;
 }
 
 .spark.agy {
-  color: var(--bbx-green);
+  --spark-c: #34d399;
 }
 
 .spark.live {
-  box-shadow: inset 0 0 0 1px rgba(34, 197, 94, 0.55);
+  border-color: rgba(74, 222, 128, 0.7);
+  box-shadow: inset 0 0 14px rgba(0, 0, 0, 0.6), 0 0 10px rgba(74, 222, 128, 0.25);
+}
+
+.spark::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 28%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--spark-c) 14%, transparent) 80%,
+    color-mix(in srgb, var(--spark-c) 40%, transparent)
+  );
+  transform: translateX(-100%);
+  animation: bbx-sweep 3.6s linear infinite;
+  pointer-events: none;
+}
+
+.spark.empty::after {
+  display: none;
 }
 
 .spark svg {
@@ -539,31 +550,62 @@ body {
   width: 100%;
   height: 100%;
   overflow: visible;
+  filter: drop-shadow(0 0 2px var(--spark-c)) drop-shadow(0 0 6px color-mix(in srgb, var(--spark-c) 45%, transparent));
 }
 
 .spark-line {
   fill: none;
-  stroke: currentColor;
-  stroke-width: 1.5;
+  stroke: var(--spark-c);
+  stroke-width: 1.6;
   stroke-linejoin: round;
   stroke-linecap: round;
   vector-effect: non-scaling-stroke;
 }
 
 .spark-live-line {
-  stroke: var(--bbx-green);
+  stroke: #4ade80;
   stroke-dasharray: 3 2;
 }
 
 .spark-area {
-  fill: currentColor;
-  opacity: 0.12;
   stroke: none;
+}
+
+.spark-avg-line {
+  fill: none;
+  stroke: color-mix(in srgb, var(--spark-c) 45%, transparent);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+  vector-effect: non-scaling-stroke;
+}
+
+.spark-axis {
+  position: absolute;
+  left: 4px;
+  z-index: 1;
+  padding: 0 3px;
+  border-radius: 3px;
+  background: rgba(6, 11, 21, 0.78);
+  font-family: var(--bbx-mono);
+  font-size: 8.5px;
+  line-height: 11px;
+  letter-spacing: 0.06em;
+  color: color-mix(in srgb, var(--spark-c) 70%, #ffffff 10%);
+  pointer-events: none;
+}
+
+.spark-axis.top {
+  top: 2px;
+}
+
+.spark-axis.bottom {
+  bottom: 2px;
 }
 
 .spark-dot,
 .spark-fail {
   position: absolute;
+  z-index: 2;
   border-radius: 50%;
   transform: translate(-50%, -50%);
   pointer-events: none;
@@ -572,33 +614,45 @@ body {
 .spark-dot {
   width: 6px;
   height: 6px;
-  background: currentColor;
-  animation: bbx-pulse 2.4s ease-out infinite;
+  background: #ffffff;
+  box-shadow: 0 0 4px 1px var(--spark-c), 0 0 10px 2px color-mix(in srgb, var(--spark-c) 60%, transparent);
+}
+
+.spark-dot::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: 50%;
+  border: 1px solid var(--spark-c);
+  animation: bbx-ripple 2.2s ease-out infinite;
 }
 
 .spark-dot.live {
-  color: var(--bbx-green);
-  background: var(--bbx-green);
+  --spark-c: #4ade80;
+}
+
+.spark-dot.live::after {
   animation-duration: 1s;
 }
 
 .spark-fail {
   width: 5px;
   height: 5px;
-  background: var(--bbx-red);
+  background: #f87171;
+  box-shadow: 0 0 6px #f87171;
 }
 
 .spark.empty {
   display: flex;
   align-items: center;
   justify-content: center;
-  background-image: none;
-  border: 1px dashed var(--bbx-border);
 }
 
 .spark-empty {
-  font-size: 11px;
-  color: var(--bbx-muted);
+  font-family: var(--bbx-mono);
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  color: color-mix(in srgb, var(--spark-c) 55%, transparent);
 }
 
 .spark-nums {
@@ -617,8 +671,9 @@ body {
 }
 
 .spark-latest {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 .spark-latest.live {
@@ -631,21 +686,33 @@ body {
   color: var(--bbx-muted);
 }
 
-@keyframes bbx-pulse {
-  0% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 55%, transparent);
+@keyframes bbx-sweep {
+  to {
+    transform: translateX(360%);
   }
-  70% {
-    box-shadow: 0 0 0 6px color-mix(in srgb, currentColor 0%, transparent);
+}
+
+@keyframes bbx-ripple {
+  0% {
+    transform: scale(1);
+    opacity: 0.9;
   }
   100% {
-    box-shadow: 0 0 0 0 transparent;
+    transform: scale(3.2);
+    opacity: 0;
+  }
+}
+
+@keyframes bbx-blink {
+  50% {
+    opacity: 0.25;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .spark-dot,
-  .spark-dot.live {
+  .spark::after,
+  .spark-dot::after,
+  .status-live::before {
     animation: none;
   }
 }
