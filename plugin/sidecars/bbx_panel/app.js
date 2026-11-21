@@ -31,6 +31,7 @@
     netTesting: false,
     prefs: null,
     prefsPending: false,
+    prefsSeq: 0,
     prefsTimer: null,
     statusTimer: null,
     liveTimer: null,
@@ -77,17 +78,17 @@
     return a.font === b.font && a.font_custom === b.font_custom && a.font_size === b.font_size;
   }
 
-  function syncPrefsForm(p) {
+  function syncPrefsForm(p, keepCustomMode = false) {
     const fontSel = $('prefs-font');
     if (!fontSel) return;
-    fontSel.value = p.font;
+    if (!keepCustomMode) fontSel.value = p.font;
     if (document.activeElement !== $('prefs-font-custom')) $('prefs-font-custom').value = p.font_custom;
     $('prefs-custom-row').classList.toggle('hidden', fontSel.value !== 'custom');
     $('prefs-size').value = String(p.font_size);
     $('prefs-size-val').textContent = `${p.font_size}px`;
   }
 
-  function applyPrefs(raw) {
+  function applyPrefs(raw, keepCustomMode = false) {
     const p = normalizePrefs(raw);
     const rootStyle = document.documentElement.style;
     const stack = p.font === 'custom' ? `${p.font_custom}, ${FONT_STACKS.system}` : FONT_STACKS[p.font];
@@ -99,12 +100,14 @@
     } catch {
       // storage may be unavailable in sandboxed webviews
     }
-    syncPrefsForm(p);
+    syncPrefsForm(p, keepCustomMode);
     return p;
   }
 
   function schedulePrefsSave() {
+    const seq = ++state.prefsSeq;
     state.prefsPending = true;
+    state.statusSeq += 1;
     if (state.prefsTimer) clearTimeout(state.prefsTimer);
     state.prefsTimer = setTimeout(async () => {
       try {
@@ -113,7 +116,9 @@
       } catch {
         showToast('外观设置保存失败');
       } finally {
-        state.prefsPending = false;
+        if (state.prefsSeq === seq) {
+          state.prefsPending = false;
+        }
       }
     }, 400);
   }
@@ -122,11 +127,17 @@
     const font = $('prefs-font').value;
     const customInput = $('prefs-font-custom');
     const custom = customInput.value.trim();
+    const size = Number($('prefs-size').value);
     $('prefs-custom-row').classList.toggle('hidden', font !== 'custom');
     const customOk = CUSTOM_FONT_RE.test(custom);
     customInput.classList.toggle('invalid', font === 'custom' && !customOk);
-    if (font === 'custom' && (!custom || !customOk)) return;
-    applyPrefs({ font, font_custom: customOk ? custom : '', font_size: Number($('prefs-size').value) });
+    if (font === 'custom' && (!custom || !customOk)) {
+      const fallbackFont = state.prefs?.font === 'custom' ? 'system' : (state.prefs?.font || 'system');
+      applyPrefs({ font: fallbackFont, font_custom: '', font_size: size }, true);
+      schedulePrefsSave();
+      return;
+    }
+    applyPrefs({ font, font_custom: customOk ? custom : '', font_size: size });
     schedulePrefsSave();
   }
 

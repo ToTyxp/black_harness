@@ -798,7 +798,7 @@ def _safe_script_json(obj: Any, indent: Optional[int] = None) -> str:
 
 def _render_html(filename: str, status: Dict[str, Any]) -> str:
     template = Path(SCRIPT_DIR).parent / "sidecars" / "bbx_panel" / filename
-    exported = {k: v for k, v in status.items() if k != "speed_metrics"}
+    exported = {k: v for k, v in status.items() if k not in ("speed_metrics", "ui_prefs")}
     return template.read_text(encoding="utf-8").replace("__BBX_STATUS_JSON__", _safe_script_json(exported), 1)
 
 
