@@ -16,6 +16,7 @@
 
 ## 2. 计划与自然交互
 
+- 立方案前优先做减法，先看删减冗余或收敛边界能否替代叠加补丁。含非主流或减法取舍时，在计划开头用简明自然语言写清「为什么这样定、明确不做什么」，随 `/bbx-plan-max` 一并传入，避免核验按常规先验拉回。
 - `/plan` 采用 ≤ 120 行的滚动薄计划，覆盖全局黑盒边界与紧邻第 1 阶段契约，后续阶段各保留一句目标。已确认方向直接执行，跳过重复确认。
 - 提问与澄清完全使用宿主原生提问体验，不强加自定义字数上限，也不在提问时往聊天框硬打方案对比表格。接手既有模块先读公开接口与相关测试，存疑处按需用 `git blame` 查阅原子提交的三行微正文。
 
@@ -24,6 +25,8 @@
 1. 宿主主目录稳留 `main`，各并行对话从 `worktree.sh child-create <repo> feat/<slug>` 建自己的独立子工作区。
 2. **顶层正交默认齐发**。凡可拆出 ≥ 2 个无重叠 `Allowed Scope` 的垂直切片，同一回合批量调用 `worktree.sh create ... --goal "<一句话总目标>"` 并并发唤起各自的 `bbx-squad-lead`。孙克隆创建时必须带 `--target-branch feat/<slug>` 和子分支基准 SHA。共享入口胶水先打薄桩或整批合入后收尾。队长默认用 `stage-agile` 暂存，目标子分支指针保持原位。独立单切片兼容 `land-agile` 直合。孙合入子全程零弹窗，禁推 `main`。
 3. 派工首行为 `[SUBAGENT_LOCK role=squad_lead task=<mod> wt=<wt_real> repo=<repo_real>]`。传入总目标、`Allowed Scope`、`Protected Contracts`、`context_refs` 和验收不变量。
+   - **直通档**。主控已摸清源码与验证细节时，可将合规 `kind: "initial"` 信封预写到 `<wt>/.task-tmp/dispatch.json`，并将 `scope` 原样同步至 `<wt>/.task-tmp/scope.json`。队长确认预置合规后跳过启动桥接前的重复源码通读和重写首轮信封，直接调用 `codex-bridge.sh run-worker sol <wt> <wt>/.task-tmp/dispatch.json`，专注交卷后的 diff 审验与 `exit 73`、`exit 75`、`exit 79` 自治。
+   - **探路档**。陌生大模块交队长探路组装信封。主控给出非主流设计背景原话，说明为什么反常规、哪些旧套路禁止退回。队长将原话原样直填 `disambiguation`，严禁二次缩写。
 4. 接收 `{status, evidence, assumptions}` + 脚本合成的 3 秒追踪看板 `board`（🎯 发信冻结、📦 Git 真值、⚠️ 中文暗礁）+ 交付 SHA。`STAGED_AGILE=<sha>` 表示已固定暂存引用，`LANDED_AGILE=<sha>` 表示单切片已直合子分支，`PINNED_OID=<sha>` 表示受控导入的步进链，分支引用保持原位。未取得交付 SHA 时只接收三字段与可用看板。
    - `completed` 的 `evidence` 留空 `""` 或用简短一句补充看板外的关键实测。`failed`、`input-required`、`rejected` 用简明中文直指真根因，严禁附带原始堆栈。
    - `assumptions` 无实质暗礁或替代建议时填 `[]`。遇到未定接口或极端边界的默认行为、同过测试的方案或依赖取舍、未覆盖的外部环境或未测盲区，以及现场发现但受 `scope` 或保护契约限制未直接改动的更简或非主流替代解法，必须如实记录。每条用一两句直白短话写清结论与依据。禁长篇大论、复述 Git 改动或代码和测试已明写的事实、空泛免责或常识性环境前提。已知缺陷和本应报 `input-required` 的上游真冲突不得写成假设。队长原样上报主控收口审阅。

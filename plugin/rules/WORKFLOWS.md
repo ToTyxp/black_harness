@@ -22,6 +22,8 @@ description: BBX V8.0 runbook for the Chief Architect to dispatch isolated squad
    ```
    **顶层正交默认齐发**。可拆出 ≥ 2 个无重叠 `Allowed Scope` 时，同一回合批量调用 `worktree.sh create ... --goal "<一句话总目标>"` 并并发唤起各自的 `bbx-squad-lead`。各克隆使用同一句总目标，共享入口胶水先打薄桩或整批合入后收尾。
    - 队长派工首行使用 `[SUBAGENT_LOCK role=squad_lead task=<mod> wt=<wt_real> repo=<repo_real>]`，传入目标、`Allowed Scope`、`Protected Contracts`、指向可复用接口与测试的 `context_refs` 和定量验收不变量。
+   - **直通档**。主控已摸清源码与验证细节时，可在 `<wt>/.task-tmp/dispatch.json` 预写合规 `kind: "initial"` 信封，并将信封的 `scope` 原样同步至 `<wt>/.task-tmp/scope.json`。队长确认预置合规后跳过启动桥接前的重复源码通读和重写首轮信封，直接调用 `codex-bridge.sh run-worker sol <wt> <wt>/.task-tmp/dispatch.json`，专注交卷后的 diff 审验与 `exit 73`、`exit 75`、`exit 79` 自治。
+   - **探路档**。陌生大模块交队长探路组装信封。主控给出非主流设计背景原话，写清为什么反常规、哪些旧套路禁止退回。队长将原话原样直填 `disambiguation`，严禁二次缩写。
 3. **孙合入子**。队长默认用 `stage-agile` 暂存，目标子分支指针保持原位。独立单切片兼容 `land-agile` 直合。孙合入子全程零弹窗，禁推 `main`。
    - 同一 `run_id` 与 `child_base_sha` 的本批子智能体未全部交卷收回前，主控严禁提前合流、直接改写子分支或执行 `git rebase main`。
    - 本批子智能体全部交卷收回并拿到各自的 `STAGED_AGILE=<sha>` 后，主控调用 1 次 `worktree.sh land-batch <repo> feat/<slug> --run-id <run_id> --cleanup`，将全批无重叠提交一次性原子合入子分支并同步子工作区，禁推 `main`。

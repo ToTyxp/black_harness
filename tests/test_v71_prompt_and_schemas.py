@@ -255,6 +255,44 @@ class TestV8Rules(unittest.TestCase):
                     with self.subTest(level=level):
                         self.assertRegex(text, rf"`{level}`[^。\n]*{criterion}")
 
+    def test_planning_considers_subtraction_and_passes_its_rationale_to_review(self):
+        gemini = (PLUGIN_ROOT / "rules" / "GEMINI.md").read_text(encoding="utf-8")
+        plan = gemini.split("## 2. 计划与自然交互\n", 1)[1].split("\n## ", 1)[0]
+        skill = (PLUGIN_ROOT / "skills" / "bbx-plan-max" / "SKILL.md").read_text(encoding="utf-8")
+        audit = skill.split("## 核验后派工\n", 1)[0]
+        self.assertIn("≤ 120 行的滚动薄计划", plan)
+        for path, section in (("GEMINI.md", plan), ("SKILL.md", audit)):
+            with self.subTest(path=path):
+                self.assertRegex(section, r"立方案前[^。]*优先[^。]*删减冗余[^。]*收敛边界[^。]*替代叠加补丁")
+                self.assertRegex(
+                    section,
+                    r"非主流或减法取舍[^。]*计划开头[^。]*简明自然语言"
+                    r"[^。]*为什么这样定、明确不做什么[^。]*随 `/bbx-plan-max`[^。]*一并传入"
+                    r"[^。]*避免[^。]*常规先验",
+                )
+        self.assertRegex(audit, r"(?s)计划工件一并传入核验.*run-plan-audit.*\$plan_artifact_path")
+
+    def test_two_dispatch_tiers_preserve_prepared_envelopes_and_exact_context(self):
+        for path in ("rules/GEMINI.md", "rules/WORKFLOWS.md", "agents/bbx-squad-lead.md"):
+            with self.subTest(path=path):
+                text = (PLUGIN_ROOT / path).read_text(encoding="utf-8")
+                straight = re.search(r"\*\*直通档\*\*。([^\n]+)", text)
+                exploration = re.search(r"\*\*探路档\*\*。([^\n]+)", text)
+                self.assertIsNotNone(straight)
+                self.assertIsNotNone(exploration)
+                self.assertRegex(straight[1], r"主控已摸清源码与验证细节[^。]*预写")
+                for term in ('kind: "initial"', "合规", "<wt>/.task-tmp/dispatch.json", "<wt>/.task-tmp/scope.json"):
+                    self.assertIn(term, straight[1])
+                self.assertRegex(straight[1], r"`scope`[^。]*原样同步")
+                self.assertRegex(
+                    straight[1], r"跳过[^。]*重复源码通读[^。]*重写首轮信封[^。]*直接调用"
+                    r"[^。]*codex-bridge\.sh run-worker sol <wt> <wt>/\.task-tmp/dispatch\.json",
+                )
+                self.assertRegex(straight[1], r"交卷后[^。]*diff 审验[^。]*exit 73[^。]*exit 75[^。]*exit 79[^。]*自治")
+                self.assertRegex(exploration[1], r"陌生大模块[^。]*队长[^。]*探路组装[^。]*信封")
+                self.assertRegex(exploration[1], r"主控[^。]*非主流设计背景原话[^。]*为什么反常规[^。]*旧套路禁止退回")
+                self.assertRegex(exploration[1], r"队长[^。]*原样直填 `disambiguation`[^。]*严禁二次缩写")
+
     def test_workflow_requires_confirmation_for_both_review_seats(self):
         text = (PLUGIN_ROOT / "rules" / "WORKFLOWS.md").read_text(encoding="utf-8")
         self.assertRegex(text, r"Astra × Carbon[^\n]*显式手工触发[^\n]*待审范围与两席思考档位[^\n]*二次确认")

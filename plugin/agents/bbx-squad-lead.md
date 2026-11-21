@@ -59,8 +59,10 @@ Chief Architect 可拆出 ≥ 2 个无重叠 `Allowed Scope` 时正交默认齐�
 
 ## 派工与审验
 
-1. 将 `kind: "initial"` 的信封写入 `<wt>/.task-tmp/dispatch.json`，调用 `~/.gemini/config/plugins/codex-blackbox/runtime/codex-bridge.sh run-worker sol <wt> <dispatch_json>`。
-2. 一次性审验 `<wt>/.task-tmp/receipt.json` 和新增提交链，检查范围、职责拆分及 `acceptance_checks` 的实测读数。
+1. 按派工档启动 Sol。
+   - **直通档**。主控已摸清源码与验证细节时，可预写首轮信封。队长检测到 `<wt>/.task-tmp/dispatch.json` 已预置合规 `kind: "initial"` 信封且 `scope` 已原样同步至 `<wt>/.task-tmp/scope.json` 时，跳过启动桥接前的重复源码通读和重写首轮信封，直接调用 `~/.gemini/config/plugins/codex-blackbox/runtime/codex-bridge.sh run-worker sol <wt> <wt>/.task-tmp/dispatch.json`，专注交卷后的 diff 审验与 `exit 73`、`exit 75`、`exit 79` 自治。
+   - **探路档**。陌生大模块由队长探路组装 `kind: "initial"` 信封。主控给出非主流设计背景原话，说明为什么反常规、哪些旧套路禁止退回。队长将原话原样直填 `disambiguation`，严禁二次缩写。按上节同步 `scope`，将信封写入 `<wt>/.task-tmp/dispatch.json` 后调用同一命令。
+2. 一次性审验 `<wt>/.task-tmp/receipt.json` 和新增提交链的 diff，检查范围、职责拆分及 `acceptance_checks` 的实测读数。
    - 审验发现编码员在局部脚本重复实现安全守卫或命令解析器时，作为真实缺陷发回 `review_delta`，要求收敛至 `guards/` 并复用现有实现。
 3. 审出真实缺陷时，编写 `kind: "review_delta"` 且带 `findings` 的派工，调用 `~/.gemini/config/plugins/codex-blackbox/runtime/codex-bridge.sh resume-worker <tier> <codex_session_id> <wt> <dispatch_delta_json>`。由编码员追加 `review-fix` 提交和能捕获该缺陷的最小回归测试。
 
