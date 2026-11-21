@@ -354,10 +354,16 @@
     return dot;
   }
 
-  function axisLabel(cls, text) {
+  function axisLabel(cls, tag, value) {
     const el = document.createElement('span');
     el.className = 'spark-axis ' + cls;
-    el.textContent = text;
+    const key = document.createElement('span');
+    key.className = 'spark-axis-key';
+    key.textContent = tag;
+    const val = document.createElement('span');
+    val.className = 'spark-axis-val';
+    val.textContent = value;
+    el.append(key, val);
     return el;
   }
 
@@ -390,13 +396,18 @@
       if (geo.area) svg.appendChild(svgEl('path', { d: geo.area, class: 'spark-area', fill: `url(#${gradId})` }));
       if (geo.line) svg.appendChild(svgEl('path', { d: geo.line, class: 'spark-line' }));
       if (geo.liveLine) svg.appendChild(svgEl('path', { d: geo.liveLine, class: 'spark-line spark-live-line' }));
-      ref.wrap.appendChild(svg);
-      ref.wrap.append(
-        axisLabel('top', `MAX ${Math.round(geo.maxV)}`),
-        axisLabel('bottom', `MIN ${Math.round(geo.minV)}`),
+      const scale = document.createElement('div');
+      scale.className = 'spark-scale';
+      scale.append(
+        axisLabel('top', 'MAX', String(Math.round(geo.maxV))),
+        axisLabel('bottom', 'MIN', String(Math.round(geo.minV))),
       );
-      geo.fails.forEach((p) => ref.wrap.appendChild(placeDot('spark-fail', p)));
-      ref.wrap.appendChild(placeDot('spark-dot' + (live.active ? ' live' : ''), geo.end));
+      const plot = document.createElement('div');
+      plot.className = 'spark-plot';
+      plot.appendChild(svg);
+      geo.fails.forEach((p) => plot.appendChild(placeDot('spark-fail', p)));
+      plot.appendChild(placeDot('spark-dot' + (live.active ? ' live' : ''), geo.end));
+      ref.wrap.append(scale, plot);
     }
     const latest = live.value > 0 ? live.value : ref.latest;
     ref.latestEl.textContent = latest > 0 ? latest.toFixed(1) : '--';

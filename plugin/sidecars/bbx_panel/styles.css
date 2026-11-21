@@ -505,10 +505,7 @@ body {
   border-radius: 6px;
   color: var(--spark-c);
   border: 1px solid color-mix(in srgb, var(--spark-c) 22%, transparent);
-  background:
-    linear-gradient(color-mix(in srgb, var(--spark-c) 9%, transparent) 1px, transparent 1px) 0 0 / 100% 8px,
-    linear-gradient(90deg, color-mix(in srgb, var(--spark-c) 9%, transparent) 1px, transparent 1px) 0 0 / 12px 100%,
-    radial-gradient(130% 160% at 50% 0%, #0f1c30 0%, #060b15 100%);
+  background: radial-gradient(130% 160% at 50% 0%, #0f1c30 0%, #060b15 100%);
   box-shadow: inset 0 0 14px rgba(0, 0, 0, 0.6);
   overflow: hidden;
 }
@@ -532,8 +529,9 @@ body {
   background: linear-gradient(
     90deg,
     transparent,
-    color-mix(in srgb, var(--spark-c) 14%, transparent) 80%,
-    color-mix(in srgb, var(--spark-c) 40%, transparent)
+    color-mix(in srgb, var(--spark-c) 10%, transparent) 70%,
+    color-mix(in srgb, var(--spark-c) 32%, transparent) 96%,
+    transparent
   );
   transform: translateX(-100%);
   animation: bbx-sweep 3.6s linear infinite;
@@ -579,27 +577,58 @@ body {
   vector-effect: non-scaling-stroke;
 }
 
+.spark-scale {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 56px;
+  border-right: 1px solid color-mix(in srgb, var(--spark-c) 18%, transparent);
+  background: rgba(4, 9, 18, 0.35);
+}
+
+.spark-plot {
+  position: absolute;
+  left: 56px;
+  right: 0;
+  top: 0;
+  bottom: 0;
+}
+
 .spark-axis {
   position: absolute;
-  left: 4px;
-  z-index: 1;
-  padding: 0 3px;
-  border-radius: 3px;
-  background: rgba(6, 11, 21, 0.78);
-  font-family: var(--bbx-mono);
-  font-size: 8.5px;
-  line-height: 11px;
-  letter-spacing: 0.06em;
-  color: color-mix(in srgb, var(--spark-c) 70%, #ffffff 10%);
+  left: 7px;
+  right: 7px;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
+  line-height: 12px;
   pointer-events: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+.spark-axis-key {
+  font-size: 7px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: color-mix(in srgb, var(--spark-c) 80%, transparent);
+}
+
+.spark-axis-val {
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.92);
 }
 
 .spark-axis.top {
-  top: 2px;
+  top: 5px;
 }
 
 .spark-axis.bottom {
-  bottom: 2px;
+  bottom: 5px;
 }
 
 .spark-dot,
