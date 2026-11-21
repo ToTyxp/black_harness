@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
 """Role A: Scheduled incremental triage & crash-safe SMTP alerter.
 
-Guarantees:
-1. Zero-Diff Silence: Per-file complete-line byte cursor; if no new anomalous events exist,
-   0 API calls and 0 emails are made.
-2. Zero Raw Text Leakage (P0-3): Only enumerated/numeric allowlist fields leave localhost;
-   TLS certificate verification enforced on API and SMTP (local mock allowed only under explicit selftest flag).
-3. Local Event-ID Grounding (P0-4): External model only groups event_ids; unknown IDs dropped,
-   omitted anomalous IDs get deterministic local fallback OPEN tickets.
-4. Mutual Exclusion & Append-Only Inbox (P1-5) + 3-State SMTP Journal (P1-6).
+A complete-line cursor and append-only journals support fingerprint deduplication,
+SMTP crash recovery, and notification-derived cooldown. The API receives allowlisted
+event metadata, and SMTP receives canonical ticket metadata.
 """
 
 import argparse
@@ -19,8 +14,8 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import smtplib
-import socket
 import ssl
 import subprocess
 import sys
@@ -34,11 +29,20 @@ if SCRIPT_DIR not in sys.path:
 import telemetry_store  # noqa: E402
 from telemetry_store import (  # noqa: E402
     append_jsonl_fsync,
-    compute_inbox_and_retry_state as _compute_inbox_and_retry_state,
     load_jsonl,
+    parse_utc_timestamp,
     read_incremental_complete_events,
     write_json_atomic,
 )
+
+
+DEFAULT_COOLDOWN_SEC = 86400
+DEFAULT_MAX_RETRIES = 5
+DEFAULT_RETENTION_DAYS = 30
+LOCAL_DIAGNOSTIC_GUIDANCE = (
+    "请在母仓会话中运行 resolve_ticket.py list 查看本机详细诊断并销账，或在 /bbx-panel 点击 scan 巡检。"
+)
+TERMINATED_NOTIFICATION_STATES = {"SENT", "DELIVERY_UNCERTAIN", "PENDING", "FAILED_EXHAUSTED"}
 
 
 def get_config_dir() -> str:
@@ -82,6 +86,9 @@ def ensure_triage_env_template(config_dir: str) -> str:
                     "SMTP_PASS=\n"
                     "ALERT_FROM_EMAIL=\n"
                     "ALERT_TO_EMAIL=\n"
+                    f"ALERT_COOLDOWN_SEC={DEFAULT_COOLDOWN_SEC}\n"
+                    f"ALERT_MAX_RETRIES={DEFAULT_MAX_RETRIES}\n"
+                    f"TELEMETRY_RETENTION_DAYS={DEFAULT_RETENTION_DAYS}\n"
                 ).encode("utf-8"),
             )
         finally:
@@ -89,19 +96,12 @@ def ensure_triage_env_template(config_dir: str) -> str:
     return env_path
 
 
-def sanitize_code_token(val: str, default: str = "ANOMALY_CLUSTER") -> str:
-    cleaned = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in str(val or ""))[:48]
-    return cleaned or default
-
-
 def sanitize_zh_text(val: object, default: str = "", max_len: int = 120) -> str:
-    """Normalizes human-readable triage text while stripping control chars and path-like tokens."""
-    text = " ".join(str(val or "").split()).strip()
-    if not text:
+    """Keep local triage prose free of controls and path-like tokens."""
+    text = telemetry_store.compact_line(val, len(val)) if isinstance(val, str) else ""
+    if not text or re.search(r"(?:[A-Za-z]:\\|/)[^\s/]", text):
         return default
-    if any(marker in text for marker in ("/Users/", "/home/", "/tmp/", "C:\\", "~/")):
-        return default
-    return text[:max_len]
+    return text[:max_len].rstrip()
 
 
 def call_triage_api(outbound_events: list[dict], cfg: dict[str, str]) -> list[dict]:
@@ -121,11 +121,9 @@ def call_triage_api(outbound_events: list[dict], cfg: dict[str, str]) -> list[di
     url = f"{api_base}/chat/completions"
     prompt_obj = {
         "instruction": (
-            "请将以下脱敏后的工作流异常元数据按根因聚类为工单，并用简体中文编写方便人类阅读的异常说明。"
+            "请参考以下脱敏后的工作流异常元数据，按组件、操作及异常类型编写简体中文说明。"
             "严格返回 JSON，Schema 如下："
             "{\"clusters\": [{"
-            "\"severity\": \"HIGH\"|\"MEDIUM\", "
-            "\"summary_code\": \"SHORT_ASCII_CODE\", "
             "\"title_zh\": \"一句话中文异常标题（<=20字）\", "
             "\"reason_zh\": \"中文原因概括（结合组件/异常类型/错误码，<=60字）\", "
             "\"suggestion_zh\": \"中文排查建议（1句可执行建议，<=60字）\", "
@@ -177,73 +175,55 @@ def call_triage_api(outbound_events: list[dict], cfg: dict[str, str]) -> list[di
         return []
 
 
-def build_verified_tickets(anomalies: list[dict], raw_clusters: list[dict]) -> list[dict]:
-    by_id = {str(e["event_id"]): telemetry_store.to_outbound_allowlist_record(e) for e in anomalies if "event_id" in e}
-    valid_ids = set(by_id.keys())
-    covered_ids: set[str] = set()
-    tickets: list[dict] = []
-    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+def build_verified_tickets(anomalies: list[dict], raw_clusters: list[dict], *, now=None) -> list[dict]:
+    now = now or dt.datetime.now(dt.timezone.utc)
+    by_id = {str(e["event_id"]): e for e in anomalies if e.get("event_id") is not None}
+    grouped: dict[str, list[str]] = {}
+    for eid, event in by_id.items():
+        grouped.setdefault(telemetry_store.alert_fingerprint(event), []).append(eid)
 
-    for c in raw_clusters:
-        if not isinstance(c, dict):
+    notes_by_id = {}
+    for cluster in raw_clusters:
+        if not isinstance(cluster, dict) or not isinstance(cluster.get("event_ids"), list):
             continue
-        eids = sorted({str(x) for x in (c.get("event_ids") or []) if str(x) in valid_ids} - covered_ids)
-        if not eids:
-            continue
-        covered_ids.update(eids)
-        sev = c.get("severity") if c.get("severity") in ("HIGH", "MEDIUM") else "MEDIUM"
-        scode = sanitize_code_token(c.get("summary_code"), "TRIAGED_ANOMALY")
-        comps = sorted({by_id[i]["component"] for i in eids})
-        atypes = sorted({by_id[i]["anomaly_type"] for i in eids})
-        title_zh = sanitize_zh_text(c.get("title_zh"), f"{','.join(comps)} 异常（{scode}）", max_len=60)
-        reason_zh = sanitize_zh_text(c.get("reason_zh"), f"组件 {','.join(comps)} 触发 {','.join(atypes)} 异常。", max_len=160)
-        suggestion_zh = sanitize_zh_text(c.get("suggestion_zh"), "请在会话中执行 /bbx-doctor 查看本机详细诊断日志。", max_len=160)
-        tkt_id = "tkt_" + hashlib.sha256(",".join(eids).encode("utf-8")).hexdigest()[:12]
-        tickets.append(
-            {
-                "op": "OPEN",
-                "ticket_id": tkt_id,
-                "severity": sev,
-                "summary_code": scode,
-                "title_zh": title_zh,
-                "reason_zh": reason_zh,
-                "suggestion_zh": suggestion_zh,
-                "event_ids": eids,
-                "components": comps,
-                "anomaly_types": atypes,
-                "repo_hashes": sorted({by_id[i]["repo_hash"] for i in eids}),
-                "created_at": now_iso,
-            }
-        )
+        for eid in cluster["event_ids"]:
+            if isinstance(eid, str) and eid in by_id:
+                notes_by_id.setdefault(eid, cluster)
 
-    # Local fallback guarantee (P0-4): never lose any anomalous event omitted by the model (or when API unconfigured)
-    missing_ids = sorted(valid_ids - covered_ids)
-    if missing_ids:
-        groups: dict[tuple[str, str], list[str]] = {}
-        for eid in missing_ids:
-            rec = by_id[eid]
-            groups.setdefault((rec["component"], rec["anomaly_type"]), []).append(eid)
-        for (comp, atype), eids in sorted(groups.items()):
-            eids_sorted = sorted(eids)
-            tkt_id = "tkt_" + hashlib.sha256(",".join(eids_sorted).encode("utf-8")).hexdigest()[:12]
-            sev = "HIGH" if atype in ("SESSION_ERROR_STOP", "GATE_NONZERO_EXIT") else "MEDIUM"
-            tickets.append(
-                {
-                    "op": "OPEN",
-                    "ticket_id": tkt_id,
-                    "severity": sev,
-                    "summary_code": sanitize_code_token(f"LOCAL_{comp}_{atype}"),
-                    "title_zh": f"{comp} 发生 {atype} 异常",
-                    "reason_zh": f"本地兜底聚类：组件 {comp} 检测到 {len(eids_sorted)} 条 {atype} 异常事件。",
-                    "suggestion_zh": "请在会话中执行 /bbx-doctor 查看本机详细诊断日志。",
-                    "event_ids": eids_sorted,
-                    "components": [comp],
-                    "anomaly_types": [atype],
-                    "repo_hashes": sorted({by_id[i]["repo_hash"] for i in eids_sorted}),
-                    "created_at": now_iso,
-                }
-            )
+    tickets = []
+    for fingerprint, eids in grouped.items():
+        projected = telemetry_store.to_outbound_allowlist_record(by_id[eids[0]])
+        component, atype = projected["component"], projected["anomaly_type"]
+        timestamps = [
+            parse_utc_timestamp(by_id[eid].get("ts")) or parse_utc_timestamp(by_id[eid].get("ts_minute")) or now
+            for eid in eids
+        ]
+        notes = next((notes_by_id[eid] for eid in eids if eid in notes_by_id), {})
+        tid = _digest_id("tkt_", ",".join(sorted(eids)))
+        tickets.append({
+            "op": "OPEN",
+            "ticket_id": tid,
+            "canonical_code": telemetry_store.canonical_alert_code(component, atype),
+            "severity": telemetry_store.default_severity(atype),
+            "fingerprint": fingerprint,
+            "event_ids": eids,
+            "occurrence_count": len(eids),
+            "first_seen_at": min(timestamps).isoformat(),
+            "last_seen_at": max(timestamps).isoformat(),
+            "created_at": now.isoformat(),
+            "components": [component],
+            "anomaly_types": [atype],
+            "repo_hashes": [projected["repo_hash"]],
+            "title_zh": sanitize_zh_text(notes.get("title_zh"), f"{component} 发生 {atype} 异常", max_len=60),
+            "reason_zh": sanitize_zh_text(notes.get("reason_zh"), f"组件 {component} 触发 {atype} 异常。", max_len=160),
+            "suggestion_zh": sanitize_zh_text(notes.get("suggestion_zh"), LOCAL_DIAGNOSTIC_GUIDANCE, max_len=160),
+            "notification_id": _digest_id("ntf_", tid),
+        })
     return tickets
+
+
+def _digest_id(prefix: str, value: str) -> str:
+    return prefix + hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
 
 
 class _DataSentTrackingMixin:
@@ -289,190 +269,334 @@ def validate_smtp_config(cfg: dict[str, str]) -> bool:
     return True
 
 
-def send_alert_email_strict_metadata(tickets: list[dict], cfg: dict[str, str]) -> str:
-    """Returns 'SENT', 'DELIVERY_UNCERTAIN', or 'FAILED_RETRYABLE'. Zero raw text or local paths included."""
+def _email_token(value: object, pattern: str, fallback: str = "") -> str:
+    return value if isinstance(value, str) and re.fullmatch(pattern, value) else fallback
+
+
+def _render_alert(tickets: list[dict], *, is_reminder: bool) -> tuple[str, str]:
+    heading = "异常工单提醒" if is_reminder else "新异常工单告警"
+    subject = f"[Codex-Blackbox] {heading}（{len(tickets)} 个）"
+    lines = [f"Codex-Blackbox {heading}：{len(tickets)} 个工单待处理。", ""]
+    for ticket in tickets:
+        severity = "HIGH" if ticket.get("severity") == "HIGH" else "MEDIUM"
+        severity_zh = "严重" if severity == "HIGH" else "中等"
+        tid = _email_token(ticket.get("ticket_id"), r"tkt_[a-f0-9]{12}", "legacy")
+        code = _email_token(
+            ticket.get("canonical_code") or ticket.get("summary_code"), r"[A-Za-z0-9_-]{1,48}", "ANOMALY_CLUSTER",
+        )
+        fingerprint = _email_token(ticket.get("fingerprint"), r"fp_[a-f0-9]{16}", "legacy")[:11]
+        components = [v for v in ticket.get("components", []) if isinstance(v, str) and v in telemetry_store.VALID_COMPONENTS]
+        types = [v for v in ticket.get("anomaly_types", []) if isinstance(v, str) and v in telemetry_store.VALID_ANOMALY_TYPES]
+        event_ids = ticket.get("event_ids") or []
+        count = ticket.get("occurrence_count")
+        if type(count) is not int or count < 0:
+            count = len(event_ids)
+        safe_ids = [
+            eid for v in event_ids[:5] if (eid := _email_token(v, r"evt_[0-9]{8}_[a-f0-9]{12}"))
+        ]
+        first_seen = parse_utc_timestamp(ticket.get("first_seen_at"))
+        last_seen = parse_utc_timestamp(ticket.get("last_seen_at"))
+        lines.extend([
+            "----------------------------------------",
+            f"[{severity_zh} / {severity}] 工单号：{tid}（代码：{code}，指纹：{fingerprint}）",
+            f"涉及组件：{','.join(components)} | 异常类型：{','.join(types)} | 事件数：{count}",
+            f"首次发现：{first_seen.isoformat() if first_seen else '未知'}",
+            f"最近发现：{last_seen.isoformat() if last_seen else '未知'}",
+            f"关联事件：{','.join(safe_ids)}",
+        ])
+    lines.extend(["----------------------------------------", "", LOCAL_DIAGNOSTIC_GUIDANCE])
+    return subject, "\n".join(lines)
+
+
+def send_alert_email_strict_metadata(tickets: list[dict], cfg: dict[str, str], *, is_reminder=False) -> str:
+    """Deliver only canonical metadata and classify the SMTP outcome."""
     if not validate_smtp_config(cfg):
         return "SKIPPED_UNCONFIGURED"
     host = (cfg.get("SMTP_HOST") or "").strip()
     to_addr = (cfg.get("ALERT_TO_EMAIL") or "").strip()
-
     port = int(cfg.get("SMTP_PORT") or "465")
     mode = (cfg.get("SMTP_MODE") or "ssl").strip().lower()
     user = (cfg.get("SMTP_USER") or "").strip()
     pw = (cfg.get("SMTP_PASS") or "").strip()
     from_addr = (cfg.get("ALERT_FROM_EMAIL") or user or "noreply@localhost").strip()
 
-    lines = [
-        f"Codex-Blackbox 异常分诊告警：发现 {len(tickets)} 个新异常工单待处理。",
-        "",
-    ]
-    for t in tickets:
-        sev_zh = "严重" if t.get("severity") == "HIGH" else "中等"
-        title_zh = t.get("title_zh") or f"{','.join(t['components'])} 异常"
-        reason_zh = t.get("reason_zh") or ""
-        suggestion_zh = t.get("suggestion_zh") or ""
-        lines.extend(
-            [
-                "----------------------------------------",
-                f"[{sev_zh} / {t['severity']}] 工单号：{t['ticket_id']}（代码：{t['summary_code']}）",
-                f"异常标题：{title_zh}",
-                f"涉及组件：{','.join(t['components'])} | 异常类型：{','.join(t['anomaly_types'])} | 事件数：{len(t['event_ids'])}",
-            ]
-        )
-        if reason_zh:
-            lines.append(f"原因归纳：{reason_zh}")
-        if suggestion_zh:
-            lines.append(f"排查建议：{suggestion_zh}")
-        lines.append(f"关联事件：{','.join(t['event_ids'][:5])}")
-    lines.extend(
-        [
-            "----------------------------------------",
-            "",
-            "说明：原始诊断日志与本地路径均严格保留在本机，未外发。",
-            "如需排障，请在 Antigravity 会话中执行 /bbx-doctor 或输入「查看异常日志收件箱」。",
-        ]
-    )
-
+    subject, body = _render_alert(tickets, is_reminder=is_reminder)
     msg = email.message.EmailMessage()
-    msg["Subject"] = f"[Codex-Blackbox] 发现 {len(tickets)} 个新异常工单待处理"
+    msg["Subject"] = subject
     msg["From"] = from_addr
     msg["To"] = to_addr
-    msg.set_content("\n".join(lines), charset="utf-8")
+    msg.set_content(body, charset="utf-8")
 
     tls_insecure = (cfg.get("SMTP_TLS_INSECURE") or "").strip().lower() in ("1", "true", "yes")
     ctx = ssl._create_unverified_context() if tls_insecure else ssl.create_default_context()
     client = None
     try:
         if mode == "ssl":
-            # Standard verified TLS with post-DATA drop tracking
             client = _PostDataDropTrackerSMTPSSL(host, port, timeout=20, context=ctx)
-            if user and pw:
-                client.login(user, pw)
-            client.send_message(msg)
-            try:
-                client.quit()
-            except Exception:
-                pass
-            return "SENT"
         else:
             client = _PostDataDropTrackerSMTP(host, port, timeout=20)
             client.ehlo()
             if mode == "starttls":
                 client.starttls(context=ctx)
                 client.ehlo()
-            if user and pw:
-                client.login(user, pw)
-            client.send_message(msg)
-            try:
-                client.quit()
-            except Exception:
-                pass
-            return "SENT"
+        if user and pw:
+            client.login(user, pw)
+        client.send_message(msg)
+        try:
+            client.quit()
+        except Exception:
+            pass
+        return "SENT"
     except smtplib.SMTPResponseException:
-        # Explicit 4xx/5xx SMTP rejection means server explicitly did NOT queue the message
-        return "FAILED_RETRYABLE"
-    except (smtplib.SMTPServerDisconnected, socket.timeout, TimeoutError, ConnectionError, EOFError, ssl.SSLError):
-        if client is not None and client.data_payload_sent:
-            return "DELIVERY_UNCERTAIN"
+        # An explicit SMTP rejection confirms the server did not queue the message.
         return "FAILED_RETRYABLE"
     except Exception:
         if client is not None and client.data_payload_sent:
             return "DELIVERY_UNCERTAIN"
         return "FAILED_RETRYABLE"
+    finally:
+        if client is not None:
+            client.close()
+
+
+def replay_inbox_state(
+    inbox_records, notif_records, *, log_dir=None, local_events=None, max_retries=DEFAULT_MAX_RETRIES,
+) -> dict:
+    """Derive the active inbox and delivery state from the two append-only journals."""
+    state = telemetry_store.replay_ticket_records(inbox_records, log_dir=log_dir, local_events=local_events)
+    active = state["active_tickets"]
+    persisted = {}
+    for tid, ticket in active.items():
+        for notification in ticket["pending_notifications"]:
+            nid = notification["notification_id"]
+            item = persisted.setdefault(nid, {"kind": notification["kind"], "ticket_ids": []})
+            if tid not in item["ticket_ids"]:
+                item["ticket_ids"].append(tid)
+
+    latest_notif, pending_at, retry_counts = {}, {}, {}
+    associated_tids, last_notified = {}, {}
+    ever_notified_tids = set()
+
+    def remember_delivery(tids, timestamp):
+        if timestamp is not None:
+            for tid in tids:
+                if tid not in last_notified or timestamp > last_notified[tid]:
+                    last_notified[tid] = timestamp
+
+    for record in notif_records:
+        if not isinstance(record, dict) or not (nid := record.get("notification_id")):
+            continue
+        latest_notif[nid] = record
+        tids = record.get("ticket_ids") or associated_tids.get(nid) or persisted.get(nid, {}).get("ticket_ids", [])
+        associated_tids[nid] = tids
+        ever_notified_tids.update(tids)
+        status = record.get("state")
+        timestamp = parse_utc_timestamp(record.get("ts"))
+        if status == "PENDING":
+            pending_at[nid] = timestamp
+        elif status == "FAILED_RETRYABLE":
+            retry_counts[nid] = retry_counts.get(nid, 0) + 1
+        elif status == "SENT":
+            remember_delivery(tids, timestamp)
+        elif status == "DELIVERY_UNCERTAIN":
+            remember_delivery(tids, pending_at.get(nid) or timestamp)
+
+    def notification_item(nid, tids, kind):
+        return {
+            "notification_id": nid,
+            "ticket_ids": tids,
+            "tickets": [active[tid] for tid in tids],
+            "kind": "reminder" if kind == "reminder" else "initial",
+            "fail_count": retry_counts.get(nid, 0),
+        }
+
+    terminated, uncertain, exhausted = set(), [], []
+    retry_queue, exhaustable = [], []
+    for nid, record in latest_notif.items():
+        status = record.get("state")
+        if status in TERMINATED_NOTIFICATION_STATES:
+            terminated.add(nid)
+        if status == "PENDING":
+            remember_delivery(associated_tids[nid], pending_at[nid])
+        elif status == "DELIVERY_UNCERTAIN":
+            uncertain.append(record)
+        elif status == "FAILED_EXHAUSTED":
+            exhausted.append(record)
+        elif status == "FAILED_RETRYABLE":
+            tids = [tid for tid in dict.fromkeys(associated_tids[nid]) if tid in active]
+            if tids:
+                fallback_kind = "reminder" if nid.startswith("ntf_rem_") else "initial"
+                kind = record.get("kind") or persisted.get(nid, {}).get("kind") or fallback_kind
+                item = notification_item(nid, tids, kind)
+                (exhaustable if item["fail_count"] >= max_retries else retry_queue).append(item)
+
+    for nid, item in persisted.items():
+        if nid not in latest_notif:
+            retry_queue.append(notification_item(nid, item["ticket_ids"], item["kind"]))
+    legacy = sorted(
+        tid for tid, ticket in active.items()
+        if not ticket["pending_notifications"] and tid not in ever_notified_tids
+    )
+    if legacy:
+        nid = _digest_id("ntf_", ",".join(legacy))
+        if nid not in latest_notif and nid not in persisted:
+            retry_queue.append(notification_item(nid, legacy, "initial"))
+
+    return {
+        **state,
+        "latest_notif": latest_notif,
+        "retry_counts": retry_counts,
+        "terminated_nids": terminated,
+        "last_notified_at": {tid: timestamp.isoformat() for tid, timestamp in last_notified.items()},
+        "uncertain_notifications": uncertain,
+        "exhausted_notifications": exhausted,
+        "retry_queue": retry_queue,
+        "exhaustable_nids": [item["notification_id"] for item in exhaustable],
+    }
+
+
+def _plan_inbox_ops(candidates, state, now, cooldown_sec):
+    pending_tids = {tid for item in state["retry_queue"] for tid in item["ticket_ids"]}
+    counts = {}
+    ops = []
+    suppressed = False
+    for candidate in candidates:
+        fingerprint = candidate["fingerprint"]
+        tid = state["active_by_fingerprint"].get(fingerprint)
+        if tid is None:
+            ops.append(candidate)
+            continue
+
+        eids = candidate["event_ids"]
+        count = counts.get(tid, state["active_tickets"][tid]["occurrence_count"]) + len(eids)
+        counts[tid] = count
+        update = {
+            "op": "UPDATE",
+            "ticket_id": tid,
+            "fingerprint": fingerprint,
+            "added_event_ids": eids,
+            "occurrence_count": count,
+            "last_seen_at": candidate["last_seen_at"],
+        }
+        if tid not in pending_tids:
+            last_notified = parse_utc_timestamp(state["last_notified_at"].get(tid))
+            if last_notified is not None and (now - last_notified).total_seconds() < cooldown_sec:
+                suppressed = True
+            else:
+                update["notification_id"] = _digest_id("ntf_rem_", f"{tid}:{','.join(sorted(eids))}")
+                pending_tids.add(tid)
+        ops.append(update)
+    return ops, suppressed
+
+
+def _notification_record(nid, state, ticket_ids, kind):
+    return {
+        "notification_id": nid,
+        "state": state,
+        "ticket_ids": ticket_ids,
+        "kind": kind,
+        "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+
+
+def _deliver_notifications(notif_path, state, cfg, max_retries, email_state):
+    exhausted = []
+    for nid in state["exhaustable_nids"]:
+        latest = state["latest_notif"][nid]
+        kind = latest.get("kind") or ("reminder" if nid.startswith("ntf_rem_") else "initial")
+        exhausted.append(_notification_record(nid, "FAILED_EXHAUSTED", latest.get("ticket_ids") or [], kind))
+    append_jsonl_fsync(notif_path, exhausted)
+    queue = state["retry_queue"]
+    if not queue:
+        return "FAILED_EXHAUSTED" if exhausted else email_state
+    if not validate_smtp_config(cfg):
+        return "FAILED_EXHAUSTED" if exhausted else "SKIPPED_UNCONFIGURED"
+
+    reached_cap = bool(exhausted)
+    for item in queue:
+        nid, tids, kind = item["notification_id"], item["ticket_ids"], item["kind"]
+        append_jsonl_fsync(notif_path, [_notification_record(nid, "PENDING", tids, kind)])
+        email_state = send_alert_email_strict_metadata(item["tickets"], cfg, is_reminder=kind == "reminder")
+        results = [_notification_record(nid, email_state, tids, kind)]
+        if email_state == "FAILED_RETRYABLE" and item["fail_count"] + 1 >= max_retries:
+            results.append(_notification_record(nid, "FAILED_EXHAUSTED", tids, kind))
+            reached_cap = True
+        append_jsonl_fsync(notif_path, results)
+    return "FAILED_EXHAUSTED" if reached_cap else email_state
+
+
+def _write_cursor(path, files):
+    write_json_atomic(path, {"files": files, "updated_at": dt.datetime.now(dt.timezone.utc).isoformat()})
+
+
+def _run_locked(log_dir, cfg):
+    cursor_path = os.path.join(log_dir, "triage_cursor.json")
+    inbox_path = os.path.join(log_dir, "inbox.jsonl")
+    notif_path = os.path.join(log_dir, "notifications.jsonl")
+    cooldown_sec = int(cfg.get("ALERT_COOLDOWN_SEC") or DEFAULT_COOLDOWN_SEC)
+    max_retries = int(cfg.get("ALERT_MAX_RETRIES") or DEFAULT_MAX_RETRIES)
+    retention_days = int(cfg.get("TELEMETRY_RETENTION_DAYS") or DEFAULT_RETENTION_DAYS)
+    try:
+        with open(cursor_path, encoding="utf-8") as stream:
+            cursor_files = json.load(stream).get("files") or {}
+    except (OSError, ValueError, AttributeError):
+        cursor_files = {}
+
+    batch, next_files = read_incremental_complete_events(os.path.join(log_dir, "events"), cursor_files)
+    inbox, notifications = load_jsonl(inbox_path), load_jsonl(notif_path)
+    state = replay_inbox_state(inbox, notifications, log_dir=log_dir, max_retries=max_retries)
+    retry_count = len(state["retry_queue"])
+    anomalies = {}
+    for event in batch:
+        if event.get("is_anomaly") is True and event.get("event_id") is not None:
+            eid = str(event["event_id"])
+            if eid and eid not in state["seen_event_ids"]:
+                anomalies.setdefault(eid, event)
+
+    ops = []
+    suppressed = api_called = False
+    if anomalies:
+        now = dt.datetime.now(dt.timezone.utc)
+        api_called = bool((cfg.get("TRIAGE_API_BASE") or "").strip() and (cfg.get("TRIAGE_API_KEY") or "").strip())
+        notes = []
+        if api_called:
+            notes = call_triage_api([telemetry_store.to_outbound_allowlist_record(e) for e in anomalies.values()], cfg)
+        candidates = build_verified_tickets(list(anomalies.values()), notes, now=now)
+        ops, suppressed = _plan_inbox_ops(candidates, state, now, cooldown_sec)
+        append_jsonl_fsync(inbox_path, ops)
+        state = replay_inbox_state(inbox + ops, notifications, log_dir=log_dir, max_retries=max_retries)
+
+    if next_files != cursor_files:
+        _write_cursor(cursor_path, next_files)
+    try:
+        email_state = _deliver_notifications(
+            notif_path, state, cfg, max_retries, "SUPPRESSED_COOLDOWN" if suppressed else "NONE_SILENT",
+        )
+    finally:
+        deleted, pruned_files = telemetry_store.prune_expired_events(
+            log_dir, retention_days=retention_days,
+            protected_event_ids=state["active_open_event_ids"], cursor_files=next_files,
+        )
+        if deleted:
+            _write_cursor(cursor_path, pruned_files)
+
+    result = {"new_events": len(batch), "anomalies": len(anomalies), "api_called": api_called, "email_state": email_state}
+    if email_state != "NONE_SILENT":
+        result.update(new_tickets=sum(op["op"] == "OPEN" for op in ops), retried_notifications=retry_count)
+    return result
 
 
 def run_once() -> dict:
     log_dir = telemetry_store.get_log_dir()
-    config_dir = get_config_dir()
     telemetry_store.ensure_private_dir(log_dir)
-    env_path = ensure_triage_env_template(config_dir)
-    cfg = {**load_env_file(env_path), **{k: v for k, v in os.environ.items() if k.startswith(("TRIAGE_", "SMTP_", "ALERT_"))}}
+    env_path = ensure_triage_env_template(get_config_dir())
+    prefixes = ("TRIAGE_", "SMTP_", "ALERT_", "TELEMETRY_")
+    cfg = {**load_env_file(env_path), **{k: v for k, v in os.environ.items() if k.startswith(prefixes)}}
 
     lock_path = os.path.join(log_dir, ".triage.lock")
-    cursor_path = os.path.join(log_dir, "triage_cursor.json")
-    inbox_path = os.path.join(log_dir, "inbox.jsonl")
-    notif_path = os.path.join(log_dir, "notifications.jsonl")
-    events_dir = os.path.join(log_dir, "events")
-
-    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-
-        cursor = {"files": {}}
-        if os.path.isfile(cursor_path):
-            try:
-                cursor = json.load(open(cursor_path, encoding="utf-8"))
-            except Exception:
-                cursor = {"files": {}}
-
-        batch_events, next_files_cursor = read_incremental_complete_events(events_dir, cursor.get("files") or {})
-        anomalies = [e for e in batch_events if e.get("is_anomaly") is True]
-
-        existing_inbox = load_jsonl(inbox_path)
-        notif_records = load_jsonl(notif_path)
-        opened_by_id, non_retryable_nids, retry_queue = _compute_inbox_and_retry_state(existing_inbox, notif_records)
-
-        # Zero-Diff Silence Gate: 0 API calls and 0 emails when neither new anomalies nor retryable failed alerts exist!
-        if not anomalies and not retry_queue:
-            if next_files_cursor != (cursor.get("files") or {}):
-                write_json_atomic(cursor_path, {"files": next_files_cursor, "updated_at": dt.datetime.now(dt.timezone.utc).isoformat()})
-            return {"new_events": len(batch_events), "anomalies": 0, "api_called": False, "email_state": "NONE_SILENT"}
-
-        api_called = False
-        new_tickets: list[dict] = []
-        if anomalies:
-            outbound_records = [telemetry_store.to_outbound_allowlist_record(e) for e in anomalies]
-            raw_clusters: list[dict] = []
-            if (cfg.get("TRIAGE_API_BASE") or "").strip() and (cfg.get("TRIAGE_API_KEY") or "").strip():
-                api_called = True
-                raw_clusters = call_triage_api(outbound_records, cfg)
-
-            candidate_tickets = build_verified_tickets(anomalies, raw_clusters)
-            existing_open_ids = set(opened_by_id.keys())
-            new_tickets = [t for t in candidate_tickets if t["ticket_id"] not in existing_open_ids]
-
-            # Persist tickets FIRST, then advance cursor atomically (P1-5 crash-safe ordering)
-            append_jsonl_fsync(inbox_path, new_tickets)
-
-        if next_files_cursor != (cursor.get("files") or {}):
-            write_json_atomic(cursor_path, {"files": next_files_cursor, "updated_at": dt.datetime.now(dt.timezone.utc).isoformat()})
-
-        email_state = "NONE_NO_NEW_TICKET"
-        if retry_queue or new_tickets:
-            # Pre-validate SMTP config BEFORE writing any PENDING record (Astra P1-03/P1-09)
-            smtp_configured = validate_smtp_config(cfg)
-            if not smtp_configured:
-                email_state = "SKIPPED_UNCONFIGURED"
-            else:
-                for item in retry_queue:
-                    rnid = item["notification_id"]
-                    rtids = item["ticket_ids"]
-                    append_jsonl_fsync(notif_path, [{"notification_id": rnid, "state": "PENDING", "ticket_ids": rtids, "ts": dt.datetime.now(dt.timezone.utc).isoformat()}])
-                    email_state = send_alert_email_strict_metadata(item["tickets"], cfg)
-                    append_jsonl_fsync(notif_path, [{"notification_id": rnid, "state": email_state, "ticket_ids": rtids, "ts": dt.datetime.now(dt.timezone.utc).isoformat()}])
-
-                if new_tickets:
-                    tids = sorted(t["ticket_id"] for t in new_tickets)
-                    nid = "ntf_" + hashlib.sha256(",".join(tids).encode("utf-8")).hexdigest()[:12]
-                    if nid not in non_retryable_nids:
-                        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
-                        append_jsonl_fsync(notif_path, [{"notification_id": nid, "state": "PENDING", "ticket_ids": tids, "ts": now_iso}])
-                        email_state = send_alert_email_strict_metadata(new_tickets, cfg)
-                        append_jsonl_fsync(notif_path, [{"notification_id": nid, "state": email_state, "ticket_ids": tids, "ts": dt.datetime.now(dt.timezone.utc).isoformat()}])
-                    else:
-                        email_state = "SKIPPED_ALREADY_FINALIZED"
-
-        return {
-            "new_events": len(batch_events),
-            "anomalies": len(anomalies),
-            "new_tickets": len(new_tickets),
-            "retried_notifications": len(retry_queue),
-            "api_called": api_called,
-            "email_state": email_state,
-        }
-    finally:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        os.close(lock_fd)
+    with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600), "rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _run_locked(log_dir, cfg)
 
 
 def manage_launchd(action: str, label: str, interval_sec: int, plist_dir: str, extra_env: dict[str, str]) -> dict:

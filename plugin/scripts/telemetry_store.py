@@ -390,32 +390,41 @@ def lookup_local_events(event_ids: set[str], log_dir: Optional[str] = None) -> d
 def write_json_atomic(path: str, obj: dict) -> None:
     tmp_path = f"{path}.tmp.{os.getpid()}"
     fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-    try:
+    with os.fdopen(fd, "wb") as stream:
         try:
             os.fchmod(fd, 0o600)
         except OSError:
             pass
-        os.write(fd, (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        stream.write((json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        stream.flush()
         os.fsync(fd)
-    finally:
-        os.close(fd)
     os.replace(tmp_path, path)
 
 
 def append_jsonl_fsync(path: str, records: list[dict]) -> None:
     if not records:
         return
-    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
-    try:
+    payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records).encode("utf-8")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a+b") as stream:
         try:
             os.fchmod(fd, 0o600)
         except OSError:
             pass
-        payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records).encode("utf-8")
-        os.write(fd, payload)
+        # Discard any incomplete last record left by a crash before appending.
+        size = end = stream.seek(0, os.SEEK_END)
+        while end:
+            start = max(0, end - 64 * 1024)
+            stream.seek(start)
+            newline = stream.read(end - start).rfind(b"\n")
+            end = start + newline + 1
+            if newline >= 0:
+                break
+        if end != size:
+            stream.truncate(end)
+        stream.write(payload)
+        stream.flush()
         os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def load_jsonl(path: str) -> list[dict]:
@@ -460,59 +469,113 @@ def read_incremental_complete_events(events_dir: str, cursor_files: dict[str, in
             continue
         complete_bytes = chunk[: last_nl + 1]
         new_cursor[fn] = prev_off + last_nl + 1
-        for raw_ln in complete_bytes.decode("utf-8", errors="replace").splitlines():
+        for raw_ln in complete_bytes.decode("utf-8", errors="replace").split("\n"):
             if not raw_ln.strip():
                 continue
             try:
-                events.append(json.loads(raw_ln))
+                event = json.loads(raw_ln)
             except json.JSONDecodeError:
                 continue
+            if isinstance(event, dict):
+                events.append(event)
     return events, new_cursor
 
 
-def compute_inbox_and_retry_state(inbox_records: list[dict], notif_records: list[dict]) -> tuple[dict[str, dict], set[str], list[dict]]:
-    opened_by_id: dict[str, dict] = {}
-    resolved_ids: set[str] = set()
-    for r in inbox_records:
-        tid = r.get("ticket_id")
-        if not tid:
+def parse_utc_timestamp(value: object) -> Optional[dt.datetime]:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        if value.endswith("Z"):
+            value = value[:-1] + "+00:00"
+        timestamp = dt.datetime.fromisoformat(value)
+        if timestamp.tzinfo is None:
+            return timestamp.replace(tzinfo=dt.timezone.utc)
+        return timestamp.astimezone(dt.timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def replay_ticket_records(inbox_records, *, log_dir=None, local_events=None) -> dict:
+    active = {}
+    ticket_event_ids = {}
+    seen_event_ids: set[str] = set()
+    legacy_tids = set()
+    for record in inbox_records:
+        if not isinstance(record, dict) or not (tid := record.get("ticket_id")):
             continue
-        if r.get("op") == "OPEN":
-            opened_by_id[tid] = r
-        elif r.get("op") == "RESOLVE":
-            resolved_ids.add(tid)
+        op = record.get("op")
+        if op == "RESOLVE":
+            active.pop(tid, None)
+            ticket_event_ids.pop(tid, None)
+            legacy_tids.discard(tid)
+            continue
+        if op not in ("OPEN", "UPDATE"):
+            continue
 
-    active_open_ids = set(opened_by_id.keys()) - resolved_ids
+        key = "event_ids" if op == "OPEN" else "added_event_ids"
+        added = [str(eid) for eid in (record.get(key) or []) if eid is not None and str(eid)]
+        seen_event_ids.update(added)
+        fingerprint = record.get("fingerprint") or ""
+        if op == "OPEN":
+            created_at = record.get("created_at") or ""
+            first_seen_at = record.get("first_seen_at") or created_at
+            active[tid] = {
+                "ticket_id": tid,
+                "canonical_code": record.get("canonical_code") or record.get("summary_code") or "",
+                "severity": record.get("severity") or "MEDIUM",
+                "fingerprint": fingerprint,
+                "fingerprints": set(),
+                "event_ids": [],
+                "first_seen_at": first_seen_at,
+                "last_seen_at": record.get("last_seen_at") or first_seen_at,
+                "created_at": created_at,
+                **{field: list(record.get(field) or []) for field in ("components", "anomaly_types", "repo_hashes")},
+                **{field: record.get(field) or "" for field in ("title_zh", "reason_zh", "suggestion_zh")},
+                "pending_notifications": [],
+            }
+            ticket_event_ids[tid] = set()
+            if fingerprint:
+                legacy_tids.discard(tid)
+            else:
+                legacy_tids.add(tid)
+        if tid not in active:
+            continue
 
-    latest_notif: dict[str, dict] = {}
-    ever_notified_tids: set[str] = set()
-    for r in notif_records:
-        nid = r.get("notification_id")
-        if nid:
-            latest_notif[nid] = r
-        for tid in r.get("ticket_ids") or []:
-            ever_notified_tids.add(tid)
-
-    # Orphaned PENDING, SENT, and DELIVERY_UNCERTAIN are NEVER auto-resent;
-    # ONLY explicit FAILED_RETRYABLE with still-OPEN tickets (plus any OPEN tickets whose initial PENDING
-    # was never written due to a crash right after cursor persistence — P1-09) are queued!
-    non_retryable_nids = {
-        nid for nid, r in latest_notif.items() if r.get("state") in ("SENT", "DELIVERY_UNCERTAIN", "PENDING")
-    }
-    retryable_list = []
-    for nid, r in latest_notif.items():
-        if r.get("state") == "FAILED_RETRYABLE":
-            open_tids = [tid for tid in (r.get("ticket_ids") or []) if tid in active_open_ids]
-            if open_tids:
-                retryable_list.append({"notification_id": nid, "tickets": [opened_by_id[tid] for tid in open_tids], "ticket_ids": open_tids})
-
-    unnotified_open_tids = sorted(active_open_ids - ever_notified_tids)
-    if unnotified_open_tids:
-        un_nid = "ntf_" + hashlib.sha256(",".join(unnotified_open_tids).encode("utf-8")).hexdigest()[:12]
-        if un_nid not in non_retryable_nids and not any(x["notification_id"] == un_nid for x in retryable_list):
-            retryable_list.append({
-                "notification_id": un_nid,
-                "tickets": [opened_by_id[tid] for tid in unnotified_open_tids],
-                "ticket_ids": unnotified_open_tids,
+        ticket = active[tid]
+        if fingerprint:
+            ticket["fingerprints"].add(fingerprint)
+        for eid in added:
+            if eid not in ticket_event_ids[tid]:
+                ticket_event_ids[tid].add(eid)
+                ticket["event_ids"].append(eid)
+        ticket["occurrence_count"] = len(ticket["event_ids"])
+        if op == "UPDATE":
+            last_seen = parse_utc_timestamp(record.get("last_seen_at"))
+            current = parse_utc_timestamp(ticket["last_seen_at"])
+            if last_seen is not None and (current is None or last_seen > current):
+                ticket["last_seen_at"] = record["last_seen_at"]
+        if nid := record.get("notification_id"):
+            ticket["pending_notifications"].append({
+                "notification_id": nid,
+                "kind": "initial" if op == "OPEN" else "reminder",
             })
-    return opened_by_id, non_retryable_nids, retryable_list
+
+    needed = {eid for tid in legacy_tids for eid in ticket_event_ids[tid]}
+    if local_events is None:
+        local_events = lookup_local_events(needed, log_dir=log_dir) if needed and log_dir is not None else {}
+    for tid in legacy_tids:
+        active[tid]["fingerprints"].update(
+            alert_fingerprint(local_events[eid]) for eid in ticket_event_ids[tid] if eid in local_events
+        )
+
+    by_fingerprint = {}
+    for tid, ticket in active.items():
+        fingerprints = ticket["fingerprints"]
+        ticket["fingerprint"] = next(iter(fingerprints)) if len(fingerprints) == 1 else ""
+        by_fingerprint.update(dict.fromkeys(fingerprints, tid))
+    return {
+        "active_tickets": active,
+        "active_open_event_ids": {eid for ticket_ids in ticket_event_ids.values() for eid in ticket_ids},
+        "active_by_fingerprint": by_fingerprint,
+        "seen_event_ids": seen_event_ids,
+    }

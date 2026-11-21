@@ -45,64 +45,76 @@ def ensure_doctor_authorized() -> None:
     sys.exit(77)
 
 
+def _load_inbox_state(log_dir: str) -> dict:
+    return triage_mailer.replay_inbox_state(
+        triage_mailer.load_jsonl(os.path.join(log_dir, "inbox.jsonl")),
+        triage_mailer.load_jsonl(os.path.join(log_dir, "notifications.jsonl")),
+        log_dir=log_dir,
+    )
+
+
 def list_inbox() -> dict:
     log_dir = telemetry_store.get_log_dir()
-    inbox_path = os.path.join(log_dir, "inbox.jsonl")
-    notif_path = os.path.join(log_dir, "notifications.jsonl")
-    records = triage_mailer.load_jsonl(inbox_path)
-
-    opened: dict[str, dict] = {}
-    resolved_ids: set[str] = set()
-    for r in records:
-        op = r.get("op")
-        tid = r.get("ticket_id")
-        if not tid:
-            continue
-        if op == "OPEN":
-            opened[tid] = r
-        elif op == "RESOLVE":
-            resolved_ids.add(tid)
-
-    open_tickets = [t for tid, t in opened.items() if tid not in resolved_ids]
-    needed_eids = {eid for t in open_tickets for eid in (t.get("event_ids") or [])}
-    local_events = telemetry_store.lookup_local_events(needed_eids, log_dir=log_dir)
-
-    enriched = []
-    for t in open_tickets:
-        ev_details = []
-        for eid in t.get("event_ids") or []:
-            ev = local_events.get(eid)
-            if ev:
-                ev_details.append(ev)
-        enriched.append({**t, "local_events": ev_details})
-
-    uncertain_notifs = [
-        n for n in triage_mailer.load_jsonl(notif_path) if n.get("state") == "DELIVERY_UNCERTAIN"
+    state = _load_inbox_state(log_dir)
+    local_events = telemetry_store.lookup_local_events(state["active_open_event_ids"], log_dir=log_dir)
+    fields = (
+        "ticket_id", "fingerprint", "canonical_code", "severity", "occurrence_count", "first_seen_at",
+        "last_seen_at", "created_at", "event_ids", "components", "anomaly_types", "repo_hashes",
+        "title_zh", "reason_zh", "suggestion_zh",
+    )
+    tickets = [
+        {
+            "op": "OPEN",
+            **{field: ticket[field] for field in fields},
+            "local_events": [local_events[eid] for eid in ticket["event_ids"] if eid in local_events],
+        }
+        for ticket in state["active_tickets"].values()
     ]
-    return {"open_count": len(enriched), "open_tickets": enriched, "uncertain_notifications": uncertain_notifs}
+    config_dir = triage_mailer.get_config_dir()
+    diagnostics = [
+        os.path.join(config_dir, "pool-stderr.log"),
+        os.path.join(config_dir, "gateway", "gateway.log"),
+    ]
+    return {
+        "open_count": len(tickets),
+        "open_tickets": tickets,
+        "uncertain_notifications": state["uncertain_notifications"],
+        "exhausted_notifications": state["exhausted_notifications"],
+        "local_diag_logs": [path for path in diagnostics if os.path.isfile(path) and not os.path.islink(path)],
+    }
 
 
-def resolve_ticket(ticket_id: str, commit_sha: str, note: str) -> dict:
+def _resolve(commit_sha: str, note: str, *, ticket_id=None, fingerprint=None, anomaly_type=None, all_open=False) -> list[dict]:
     log_dir = telemetry_store.get_log_dir()
     telemetry_store.ensure_private_dir(log_dir)
     lock_path = os.path.join(log_dir, ".triage.lock")
-    inbox_path = os.path.join(log_dir, "inbox.jsonl")
+    with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600), "rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if ticket_id is not None:
+            ticket_ids = [ticket_id]
+        else:
+            active = _load_inbox_state(log_dir)["active_tickets"]
+            ticket_ids = [
+                tid for tid, ticket in active.items()
+                if all_open or fingerprint in ticket["fingerprints"] or anomaly_type in ticket["anomaly_types"]
+            ]
+        resolved_at = dt.datetime.now(dt.timezone.utc).isoformat()
+        records = [
+            {
+                "op": "RESOLVE",
+                "ticket_id": tid,
+                "resolved_by_commit": commit_sha,
+                "note": note,
+                "resolved_at": resolved_at,
+            }
+            for tid in ticket_ids
+        ]
+        triage_mailer.append_jsonl_fsync(os.path.join(log_dir, "inbox.jsonl"), records)
+        return records
 
-    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        rec = {
-            "op": "RESOLVE",
-            "ticket_id": ticket_id,
-            "resolved_by_commit": commit_sha,
-            "note": note,
-            "resolved_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-        }
-        triage_mailer.append_jsonl_fsync(inbox_path, [rec])
-        return rec
-    finally:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        os.close(lock_fd)
+
+def resolve_ticket(ticket_id: str, commit_sha: str, note: str) -> dict:
+    return _resolve(commit_sha, note, ticket_id=ticket_id)[0]
 
 
 def main() -> None:
@@ -110,7 +122,11 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list")
     p_res = sub.add_parser("resolve")
-    p_res.add_argument("--ticket-id", required=True)
+    target = p_res.add_mutually_exclusive_group(required=True)
+    target.add_argument("--ticket-id")
+    target.add_argument("--fingerprint")
+    target.add_argument("--anomaly-type")
+    target.add_argument("--all-open", action="store_true")
     p_res.add_argument("--commit", default="manual")
     p_res.add_argument("--note", default="")
     args = ap.parse_args()
@@ -118,8 +134,16 @@ def main() -> None:
 
     if args.cmd == "list":
         print(json.dumps(list_inbox(), ensure_ascii=False, indent=2))
-    elif args.cmd == "resolve":
-        print(json.dumps(resolve_ticket(args.ticket_id, args.commit, args.note), ensure_ascii=False, indent=2))
+    else:
+        if args.ticket_id is not None:
+            result = resolve_ticket(args.ticket_id, args.commit, args.note)
+        else:
+            records = _resolve(
+                args.commit, args.note, fingerprint=args.fingerprint,
+                anomaly_type=args.anomaly_type, all_open=args.all_open,
+            )
+            result = {"resolved_count": len(records), "resolved_tickets": records}
+        print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":
