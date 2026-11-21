@@ -136,18 +136,18 @@ class AlertNormalizationTest(unittest.TestCase):
 
     def append_events(self, *events, day=None):
         target = self.events_dir / f"{day or self.today}.jsonl"
-        store.append_jsonl_fsync(target, list(events))
+        mailer.append_jsonl_fsync(target, list(events))
         return target
 
     def inbox(self):
-        return store.load_jsonl(self.inbox_path)
+        return mailer.load_jsonl(self.inbox_path)
 
     def notifications(self):
-        return store.load_jsonl(self.notif_path)
+        return mailer.load_jsonl(self.notif_path)
 
     def replace_notifications(self, records):
         self.notif_path.unlink()
-        store.append_jsonl_fsync(self.notif_path, records)
+        mailer.append_jsonl_fsync(self.notif_path, records)
 
     def age_notifications(self, hours):
         ts = (self.now - dt.timedelta(hours=hours)).isoformat()
@@ -283,7 +283,7 @@ class AlertNormalizationTest(unittest.TestCase):
         self.assertEqual(mailer.run_once()["email_state"], "SUPPRESSED_COOLDOWN")
 
         def rewind():
-            store.write_json_atomic(self.cursor_path, {"files": {}})
+            mailer.write_json_atomic(self.cursor_path, {"files": {}})
             result = mailer.run_once()
             self.assertGreater(result["new_events"], 0)
             self.assertEqual((result["anomalies"], result["email_state"], result["api_called"]), (0, "NONE_SILENT", False))
@@ -312,8 +312,8 @@ class AlertNormalizationTest(unittest.TestCase):
             "event_ids": [e["event_id"] for e in old_events], "anomaly_types": ["GATE_NONZERO_EXIT"],
         }
         missing = dict(legacy, ticket_id="tkt_cccccccccccc", event_ids=["missing"])
-        store.append_jsonl_fsync(self.inbox_path, [legacy, missing])
-        store.append_jsonl_fsync(self.notif_path, [{
+        mailer.append_jsonl_fsync(self.inbox_path, [legacy, missing])
+        mailer.append_jsonl_fsync(self.notif_path, [{
             "notification_id": "ntf_old", "state": "SENT", "ticket_ids": [legacy["ticket_id"]], "ts": self.now.isoformat(),
         }])
         state = self.replay()
@@ -377,7 +377,7 @@ class AlertNormalizationTest(unittest.TestCase):
         self.append_events(self.event(2))
         self.assertEqual(mailer.run_once()["email_state"], "SENT")
 
-        store.append_jsonl_fsync(self.inbox_path, [{
+        mailer.append_jsonl_fsync(self.inbox_path, [{
             "op": "OPEN", "ticket_id": "tkt_dddddddddddd", "summary_code": "LEGACY_ALERT",
             "event_ids": [self.event(3)["event_id"]], "severity": "HIGH",
             "components": ["worktree", RAW_PATH], "anomaly_types": ["TOOL_EXEC_ERROR"],
@@ -461,7 +461,7 @@ class AlertNormalizationTest(unittest.TestCase):
         os.environ["TELEMETRY_RETENTION_DAYS"] = "0"
         self.assertEqual(mailer.run_once()["email_state"], "SKIPPED_UNCONFIGURED")
         opened, = self.inbox()
-        store.append_jsonl_fsync(self.notif_path, [{
+        mailer.append_jsonl_fsync(self.notif_path, [{
             "notification_id": opened["notification_id"], "state": "SENT",
             "ticket_ids": [opened["ticket_id"]], "ts": self.now.isoformat(),
         }])
@@ -469,7 +469,7 @@ class AlertNormalizationTest(unittest.TestCase):
         cursor = json.loads(self.cursor_path.read_text())
         self.assertIn(expired.name, cursor["files"])
         cursor["files"][partial.name] = partial.stat().st_size + 1
-        store.write_json_atomic(self.cursor_path, cursor)
+        mailer.write_json_atomic(self.cursor_path, cursor)
         os.environ["TELEMETRY_RETENTION_DAYS"] = "3"
         configured_api = {"TRIAGE_API_BASE": "http://localhost", "TRIAGE_API_KEY": "mock-key"}
         with (mock.patch.dict(os.environ, configured_api), mock.patch.object(mailer, "call_triage_api") as api,
@@ -499,7 +499,7 @@ class AlertNormalizationTest(unittest.TestCase):
         self.append_events(self.event(5))
         mailer.run_once()
         opened = self.inbox()[0]
-        store.append_jsonl_fsync(self.notif_path, [{
+        mailer.append_jsonl_fsync(self.notif_path, [{
             "notification_id": opened["notification_id"], "state": "FAILED_EXHAUSTED",
             "ticket_ids": [opened["ticket_id"]], "ts": self.now.isoformat(),
         }])

@@ -13,64 +13,21 @@ import datetime as dt
 import fcntl
 import hashlib
 import json
-import math
 import os
 import re
 import stat
+import sys
 import uuid
 from typing import Optional
 
-VALID_COMPONENTS = {
-    "plugin_hook", "codex_bridge", "worktree", "verify_module", "assemble_candidate",
-    "prepare_candidate", "promote_candidate", "session_lifecycle", "other",
-    "codex_net_gateway", "publish_release",
-}
+RUNTIME_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "runtime")
+if RUNTIME_DIR not in sys.path:
+    sys.path.insert(0, RUNTIME_DIR)
 
-VALID_ANOMALY_TYPES = {
-    "NONE", "SUBAGENT_GUARD_DENY", "TOOL_EXEC_ERROR", "GATE_NONZERO_EXIT", "CODEX_UPSTREAM_TIMEOUT",
-    "SESSION_ERROR_STOP", "RECAST_ROUND", "ASTRA_ESCALATION",
-    "SOL_COMPACTION_ESCALATION", "APPROVAL_GRAYZONE_ESCALATION",
-}
-
-VALID_ACTIONS = {
-    "run_command", "read_tool", "edit_tool", "subagent_tool", "deny_locked_tool",
-    "recast_notes_written", "recast_worktree", "sol_worker_run", "astra_worker_run",
-    "reviewer_run", "plan_audit_run", "pool_probe", "render_receipt", "squad_lead_run", "agile_land",
-    "child_create", "stage_agile", "land_batch", "child_merge", "salvage_steps",
-    "stop_no_tool_call", "stop_error", "stop_user_canceled", "stop_max_invocations", "stop_other", "other_tool",
-}
-
-PROBE_COUNTERS = {
-    "output_tokens", "input_tokens", "cached_input_tokens", "compaction_count",
-    "subagent_spawns", "approval_green", "approval_red", "approval_gray", "suppressed_output_bytes",
-}
-PROBE_NUMBERS = {"spawn_ms", "tok_per_sec", "cache_hit_rate"}
-PROBE_ENUMS = {
-    "requested_tier": {"fast", "ultrafast", "default", "flex", "unknown"},
-    "resolved_tier": {"fast", "ultrafast", "default", "flex", "unknown"},
-    "effort": {"low", "medium", "high", "xhigh", "max"},
-}
-
-
-def project_probe_metrics(metrics: object) -> dict:
-    if not isinstance(metrics, dict):
-        return {}
-    result = {}
-    for key in PROBE_COUNTERS:
-        value = metrics.get(key)
-        if type(value) is int and 0 <= value <= 2**63 - 1:
-            result[key] = value
-    for key in PROBE_NUMBERS:
-        value = metrics.get(key)
-        if type(value) in (int, float) and 0 <= value <= 2**63 - 1 and math.isfinite(value):
-            result[key] = value
-    for key, options in PROBE_ENUMS.items():
-        value = metrics.get(key)
-        if isinstance(value, str) and value in options:
-            result[key] = value
-    if type(metrics.get("pool_hit")) is bool:
-        result["pool_hit"] = metrics["pool_hit"]
-    return result
+from bbx_hook_events import (  # noqa: E402
+    PROBE_COUNTERS, PROBE_ENUMS, PROBE_NUMBERS, VALID_ACTIONS, VALID_ANOMALY_TYPES, VALID_COMPONENTS,
+    canonical_alert_code, compact_line, default_severity, project_probe_metrics, to_outbound_allowlist_record,
+)
 
 
 def get_log_dir() -> str:
@@ -93,12 +50,6 @@ def hash_repo(workspace: str) -> str:
         return "unknown"
     norm = os.path.realpath(os.path.expanduser(workspace))
     return "repo_" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
-
-
-def compact_line(value: str, limit: int = 500) -> str:
-    """Collapse whitespace and discard non-printing controls before displaying local text."""
-    printable = "".join(char for char in value if char.isprintable() or char.isspace())
-    return " ".join(printable.split())[:limit].rstrip()
 
 
 def append_event(
@@ -188,52 +139,11 @@ def append_event(
     return event_id
 
 
-def to_outbound_allowlist_record(event: dict) -> dict:
-    """Strict allowlist projection: zero raw text, zero paths, zero secrets can pass through."""
-    def enum(key, options, default):
-        value = event.get(key)
-        return value if isinstance(value, str) and value in options else default
-
-    def pattern(key, expression, default=""):
-        value = event.get(key)
-        return value if isinstance(value, str) and re.fullmatch(expression, value) else default
-
-    def integer(key):
-        value = event.get(key)
-        return value if type(value) is int and -(2**63) <= value < 2**63 else 0
-
-    projected = {
-        "event_id": pattern("event_id", r"evt_[0-9]{8}_[a-f0-9]{12}"),
-        "ts_minute": pattern("ts_minute", r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z"),
-        "repo_hash": pattern("repo_hash", r"repo_[a-f0-9]{12}", "unknown"),
-        "component": enum("component", VALID_COMPONENTS, "other"),
-        "action": enum("action", VALID_ACTIONS, "other_tool"),
-        "exit_code": integer("exit_code"),
-        "anomaly_type": enum("anomaly_type", VALID_ANOMALY_TYPES, "TOOL_EXEC_ERROR"),
-        "duration_ms": integer("duration_ms"),
-    }
-    if "metrics" in event:
-        projected["metrics"] = project_probe_metrics(event["metrics"])
-    return projected
-
-
 def alert_fingerprint(event: dict) -> str:
     record = to_outbound_allowlist_record(event)
     fields = ("repo_hash", "component", "action", "anomaly_type")
     key = "|".join(record[field] for field in fields)
     return "fp_" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
-
-
-def canonical_alert_code(component: str, anomaly_type: str) -> str:
-    comp = component if isinstance(component, str) and component in VALID_COMPONENTS else "other"
-    atype = anomaly_type if isinstance(anomaly_type, str) and anomaly_type in VALID_ANOMALY_TYPES else "TOOL_EXEC_ERROR"
-    return f"{comp.upper()}__{atype.upper()}"[:48]
-
-
-def default_severity(anomaly_type: str) -> str:
-    return "HIGH" if anomaly_type in (
-        "SESSION_ERROR_STOP", "GATE_NONZERO_EXIT", "CODEX_UPSTREAM_TIMEOUT", "SUBAGENT_GUARD_DENY",
-    ) else "MEDIUM"
 
 
 def _can_prune_event_file(dir_fd: int, name: str, offset: int, protected_event_ids: set[str]) -> bool:
@@ -385,198 +295,3 @@ def lookup_local_events(event_ids: set[str], log_dir: Optional[str] = None) -> d
             if isinstance(eid, str) and eid in event_ids:
                 found[eid] = event
     return found
-
-
-def write_json_atomic(path: str, obj: dict) -> None:
-    tmp_path = f"{path}.tmp.{os.getpid()}"
-    fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-        stream.write((json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
-        stream.flush()
-        os.fsync(fd)
-    os.replace(tmp_path, path)
-
-
-def append_jsonl_fsync(path: str, records: list[dict]) -> None:
-    if not records:
-        return
-    payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records).encode("utf-8")
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
-    with os.fdopen(fd, "a+b") as stream:
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-        # Discard any incomplete last record left by a crash before appending.
-        size = end = stream.seek(0, os.SEEK_END)
-        while end:
-            start = max(0, end - 64 * 1024)
-            stream.seek(start)
-            newline = stream.read(end - start).rfind(b"\n")
-            end = start + newline + 1
-            if newline >= 0:
-                break
-        if end != size:
-            stream.truncate(end)
-        stream.write(payload)
-        stream.flush()
-        os.fsync(fd)
-
-
-def load_jsonl(path: str) -> list[dict]:
-    if not os.path.isfile(path):
-        return []
-    out = []
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        for ln in f:
-            if not ln.endswith("\n"):
-                continue
-            try:
-                out.append(json.loads(ln))
-            except json.JSONDecodeError:
-                continue
-    return out
-
-
-def read_incremental_complete_events(events_dir: str, cursor_files: dict[str, int]) -> tuple[list[dict], dict[str, int]]:
-    new_cursor = dict(cursor_files)
-    events: list[dict] = []
-    if not os.path.isdir(events_dir):
-        return events, new_cursor
-
-    for fn in sorted(os.listdir(events_dir)):
-        if not fn.endswith(".jsonl"):
-            continue
-        fpath = os.path.join(events_dir, fn)
-        if not os.path.isfile(fpath):
-            continue
-        prev_off = int(new_cursor.get(fn, 0))
-        fsize = os.path.getsize(fpath)
-        if fsize < prev_off:
-            prev_off = 0
-            new_cursor[fn] = prev_off
-        if fsize == prev_off:
-            continue
-        with open(fpath, "rb") as f:
-            f.seek(prev_off)
-            chunk = f.read()
-        last_nl = chunk.rfind(b"\n")
-        if last_nl == -1:
-            # Trailing partial line without newline: leave untouched for next pass!
-            continue
-        complete_bytes = chunk[: last_nl + 1]
-        new_cursor[fn] = prev_off + last_nl + 1
-        for raw_ln in complete_bytes.decode("utf-8", errors="replace").split("\n"):
-            if not raw_ln.strip():
-                continue
-            try:
-                event = json.loads(raw_ln)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(event, dict):
-                events.append(event)
-    return events, new_cursor
-
-
-def parse_utc_timestamp(value: object) -> Optional[dt.datetime]:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        if value.endswith("Z"):
-            value = value[:-1] + "+00:00"
-        timestamp = dt.datetime.fromisoformat(value)
-        if timestamp.tzinfo is None:
-            return timestamp.replace(tzinfo=dt.timezone.utc)
-        return timestamp.astimezone(dt.timezone.utc)
-    except (ValueError, OverflowError):
-        return None
-
-
-def replay_ticket_records(inbox_records, *, log_dir=None, local_events=None) -> dict:
-    active = {}
-    ticket_event_ids = {}
-    seen_event_ids: set[str] = set()
-    legacy_tids = set()
-    for record in inbox_records:
-        if not isinstance(record, dict) or not (tid := record.get("ticket_id")):
-            continue
-        op = record.get("op")
-        if op == "RESOLVE":
-            active.pop(tid, None)
-            ticket_event_ids.pop(tid, None)
-            legacy_tids.discard(tid)
-            continue
-        if op not in ("OPEN", "UPDATE"):
-            continue
-
-        key = "event_ids" if op == "OPEN" else "added_event_ids"
-        added = [str(eid) for eid in (record.get(key) or []) if eid is not None and str(eid)]
-        seen_event_ids.update(added)
-        fingerprint = record.get("fingerprint") or ""
-        if op == "OPEN":
-            created_at = record.get("created_at") or ""
-            first_seen_at = record.get("first_seen_at") or created_at
-            active[tid] = {
-                "ticket_id": tid,
-                "canonical_code": record.get("canonical_code") or record.get("summary_code") or "",
-                "severity": record.get("severity") or "MEDIUM",
-                "fingerprint": fingerprint,
-                "fingerprints": set(),
-                "event_ids": [],
-                "first_seen_at": first_seen_at,
-                "last_seen_at": record.get("last_seen_at") or first_seen_at,
-                "created_at": created_at,
-                **{field: list(record.get(field) or []) for field in ("components", "anomaly_types", "repo_hashes")},
-                **{field: record.get(field) or "" for field in ("title_zh", "reason_zh", "suggestion_zh")},
-                "pending_notifications": [],
-            }
-            ticket_event_ids[tid] = set()
-            if fingerprint:
-                legacy_tids.discard(tid)
-            else:
-                legacy_tids.add(tid)
-        if tid not in active:
-            continue
-
-        ticket = active[tid]
-        if fingerprint:
-            ticket["fingerprints"].add(fingerprint)
-        for eid in added:
-            if eid not in ticket_event_ids[tid]:
-                ticket_event_ids[tid].add(eid)
-                ticket["event_ids"].append(eid)
-        ticket["occurrence_count"] = len(ticket["event_ids"])
-        if op == "UPDATE":
-            last_seen = parse_utc_timestamp(record.get("last_seen_at"))
-            current = parse_utc_timestamp(ticket["last_seen_at"])
-            if last_seen is not None and (current is None or last_seen > current):
-                ticket["last_seen_at"] = record["last_seen_at"]
-        if nid := record.get("notification_id"):
-            ticket["pending_notifications"].append({
-                "notification_id": nid,
-                "kind": "initial" if op == "OPEN" else "reminder",
-            })
-
-    needed = {eid for tid in legacy_tids for eid in ticket_event_ids[tid]}
-    if local_events is None:
-        local_events = lookup_local_events(needed, log_dir=log_dir) if needed and log_dir is not None else {}
-    for tid in legacy_tids:
-        active[tid]["fingerprints"].update(
-            alert_fingerprint(local_events[eid]) for eid in ticket_event_ids[tid] if eid in local_events
-        )
-
-    by_fingerprint = {}
-    for tid, ticket in active.items():
-        fingerprints = ticket["fingerprints"]
-        ticket["fingerprint"] = next(iter(fingerprints)) if len(fingerprints) == 1 else ""
-        by_fingerprint.update(dict.fromkeys(fingerprints, tid))
-    return {
-        "active_tickets": active,
-        "active_open_event_ids": {eid for ticket_ids in ticket_event_ids.values() for eid in ticket_ids},
-        "active_by_fingerprint": by_fingerprint,
-        "seen_event_ids": seen_event_ids,
-    }
