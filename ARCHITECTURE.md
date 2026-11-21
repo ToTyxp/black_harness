@@ -21,8 +21,9 @@ flowchart LR
 
 | 黑盒模块 | 一句话只管什么 | 明确不管什么 | 上游 -> 下游 |
 | :--- | :--- | :--- | :--- |
-| `bbx-global-schema` | 二态工作区状态（母仓暂停键归一化与旧裸库平滑交接）、`Protected>Allowed` 根门面围栏、`check-staged` 大资产秒拒、微卡片与 `dispatch/receipt` 强校验 | 不发外部网络请求、不维护 `strict` 双模切档 | `暂存区 / 提交链 / 信封 -> 确定性裁决` |
-| `squad-isolation-runtime` | 三级分支管理、步进库对象级 APFS CoW 与增量 bundle、受锁审计 `salvage-steps`、`stage-agile + land-batch` 同批收齐幂等原子重放与安全 `gc` | 严禁直推 `refs/heads/main`、不误删未合入克隆或引用 | `编队提交链 -> 3 秒看板 + 子分支 / 主干快进` |
+| `unified-security-guards` | 统一收拢于 `plugin/guards/` 的全仓安全围栏（路径与命令红线、平铺 Shell 防呆、Codex RPC 审批与 Git `Protected>Allowed`/2 MB/软链交付围栏） | 不承接出站网络代理选路、不堆叠对抗式假沙箱解析 | `钩子 / 审批 / 提交链 -> 确定性放行或拦截` |
+| `bbx-global-schema` | 二态工作区状态（母仓暂停键归一化）、微卡片与 `dispatch/receipt` 强校验，并向 `plugin/guards/git_fence.py` 转发暂存与提交链围栏 | 不发外部网络请求、不维护旧裸库与双模切档 | `暂存区 / 提交链 / 信封 -> 确定性裁决` |
+| `squad-isolation-runtime` | 三级分支管理、步进库对象级 APFS CoW 与锁内直连 `git fetch` 祖先校验、先审后收 `salvage-steps`、`stage-agile + land-batch` 同批原子重放与安全 `gc` | 严禁直推 `refs/heads/main`、不误删未合入克隆或引用 | `编队提交链 -> 3 秒看板 + 子分支 / 主干快进` |
 | `codex-pool-probe` | 按需常驻 `app-server` 复用会话、无总墙钟上限 + 工具感知空闲检测与异常钩子（`worker-anomaly.json`），驱动 `worker / reviewer / plan-audit` | 不接管代理出站选路、不因静默单测误杀在途工具 | `派工 / 只读审查请求 -> 结构化回执或异常记录` |
 | `bbx-squad-lead-agent` | `Carbon` 队长驱动 `Sol` 原子步进、审验与 `review_delta` 续跑，自治裁决 `exit 73/75/79` 信号，死结时升档 `Astra` | 严禁队长亲手代改业务源码、严禁越权调用 `child-merge` | `主控切片指令 -> 三字段回执 + board + 交付 SHA` |
 | `lifecycle-telemetry-hook` | 正向认证根会话、全会话保护私有凭证，拦截子代理 `git push`、宿主提权破坏、`child-merge` 与发布器等人类专属命令并记录遥测 | `paused` 仅停采常规结果遥测，安全拦截持续生效 | `工具 / 会话事件 -> 放行或拒绝 + events/*.jsonl` |
@@ -37,5 +38,5 @@ flowchart LR
 1. **三级分支铁律**：宿主主目录稳留 `main`；一切改码（含主控微手术与孙编队重放）统一在独立子工作区 `feat/*` 收口，唯独 `child-merge` 纯快进合回 `main` 必经人类确认。
 2. **源头零膨胀围栏**：大文件（`> 2 MB`）、本地数据库与模型权重严禁入库；未获派工显式授权，子智能体禁改根目录门面文档或在根新建散乱文件，临时探针限于 `.task-tmp/`。
 3. **双轨按需重装审查**：日常零自动双审；`/bbx-plan-max` 保留 Astra 单席手术刀审计划，代码级 `Astra × Carbon` 双席盲审必须经人类显式要求并二次确认范围与档位后在 `scratch/` 只读执行。
-4. **只读快照与凭据隔离**：运行态插件一律指向 `chmod -R a-w` 固定版本快照；子代理物理隔离于 `~/.codex`、`~/.config/codex-blackbox`、私有密钥与审计日志之外。
+4. **只读快照与统一围栏隔离**：运行态插件一律指向 `chmod -R a-w` 固定版本快照；全仓运行期与 Git 交付安全围栏统一收口于 `plugin/guards/`，子代理钩子隔离私有密钥、`~/.codex` 敏感配置、BBX 配置与审计日志（放行 `~/.codex/worktrees`），隔离编码员由 OS Seatbelt 物理隔离于 `~/.codex` 之外。
 5. **合规出站围栏**：所有 Codex 会话强制经本机双回环网关校验 `SG/AU` 出口与 WSS 握手可用性，地域漂移即刻掐断存量连接。

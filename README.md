@@ -18,7 +18,7 @@
 ## 目录速查
 
 - [ARCHITECTURE.md](ARCHITECTURE.md)：全局数据流、10 大黑盒职责边界表与 5 条全局红线
-- `plugin/`：随快照发布的规则（`GEMINI.md` / `WORKFLOWS.md` / `REPO_HYGIENE.md`）、运行库（`runtime/`）、脚本（`scripts/`）、协议（`schemas/`）与侧车（`sidecars/`）
+- `plugin/`：随快照发布的规则（`GEMINI.md` / `WORKFLOWS.md` / `REPO_HYGIENE.md`）、统一安全围栏（`guards/`）、运行库（`runtime/`）、脚本（`scripts/`）、协议（`schemas/`）与侧车（`sidecars/`）
 - `scripts/`：全量对抗自检 [selftest-v6.sh](scripts/selftest-v6.sh)、全流程抓包合规审计 [bbx-capture-audit.py](scripts/bbx-capture-audit.py)（含透明包装器 [capture-codex-wrapper](scripts/capture-codex-wrapper)）、只读快照发布器 [publish-plugin-release.sh](scripts/publish-plugin-release.sh) 与桌面切换器安装脚本
 - `tests/`：Python 单元与契约回归测试套件
 
