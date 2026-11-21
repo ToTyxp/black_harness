@@ -49,8 +49,9 @@ def worker_seatbelt_denied_paths(config_dir, *, home=None):
 
 
 def host_protected_roots(non_root):
-    roots = CREDENTIAL_ROOTS + CODEX_SENSITIVE_PATHS
-    return roots + bbx_internal_roots() if non_root else roots
+    if non_root:
+        return CREDENTIAL_ROOTS + CODEX_SENSITIVE_PATHS + bbx_internal_roots()
+    return CREDENTIAL_ROOTS
 
 
 def is_in_mother_repo(cwd):

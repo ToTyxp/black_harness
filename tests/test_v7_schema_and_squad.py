@@ -559,7 +559,10 @@ class HookTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.check_decision("ask", self.coordinator, "run_command", CommandLine=command)
         self.check_decision("ask", {"lastUserInput": "Root task"}, "run_command", CommandLine="ls")
-        for path in (str(self.cfg), str(self.logs), "~/.config/codex-blackbox", "~/.gemini-codex-runs/logs"):
+        for path in (
+            str(self.cfg), str(self.logs), "~/.config/codex-blackbox", "~/.gemini-codex-runs/logs",
+            "~/.codex/config.toml", "~/.codex/.env", "~/.codex/proxy-switcher-backups",
+        ):
             with self.subTest(path=path):
                 self.check_decision("allow", self.coordinator, "read_file", Path=path)
                 self.check_decision("ask", self.coordinator, "run_command", CommandLine=f"ls {path}")
@@ -582,7 +585,7 @@ class HookTests(unittest.TestCase):
 
     def test_personal_credentials_are_denied_in_every_session(self):
         for identity in (self.coordinator, self.locked, self.untrusted["no lock"]):
-            for path in ("~/.ssh/config", "${HOME}/.aws/credentials", "nested/auth.json"):
+            for path in ("~/.ssh/config", "${HOME}/.aws/credentials", "nested/auth.json", "~/.codex/auth.json"):
                 with self.subTest(identity=identity, path=path):
                     self.check_decision("deny", identity, "read_file", Path=path)
                     self.check_decision("deny", identity, "write_file", Path=path)
@@ -616,6 +619,7 @@ class HookTests(unittest.TestCase):
             f"{WORKTREE_SH} land-agile {self.repo} {self.wt}",
             "rm -rf build/*",
             "ls;# mention; git push",
+            "ls # comment; git push",
         ):
             with self.subTest(command=command):
                 self.check_decision("allow", self.locked, "run_command", CommandLine=command)
@@ -635,6 +639,7 @@ class HookTests(unittest.TestCase):
             "cat ~/.codex/.env",
             "cat $HOME/.aws/credentials",
             "cat < ~/.codex/auth.json",
+            "cat >#x && cat ~/.ssh/id_rsa",
             "TARGET=~/.codex/.env true",
         ):
             with self.subTest(command=command):
@@ -679,6 +684,7 @@ class HookTests(unittest.TestCase):
             "git push", "git -C . push origin main", "git --git-dir=.git push",
             "git --git-dir .git -c core.foo=bar push", "ls; git push", "ls && git push", "ls || git push",
             "git push | head", "echo ok | git push", "env GIT_OPTIONAL_LOCKS=0 command git push",
+            "echo ok >#tmp; git push",
             "git pu\\\nsh",
         ):
             with self.subTest(command=command):
@@ -720,6 +726,16 @@ class HookTests(unittest.TestCase):
             for target in (str(self.wt.resolve()), str(self.wt.resolve() / "*")):
                 with self.subTest(target=target):
                     self.assertTrue(plugin_hook.host_removal(target, str(self.repo)))
+
+    def test_traversed_home_is_not_a_removal_target(self):
+        home = self.root / "home"
+        cwd = str(home / "proj")
+        target = "../../tmp/out"
+        raw = os.path.join(cwd, target)
+        with self.subTest(check="path forms"):
+            self.assertEqual(plugin_hook.path_forms(target, cwd), {os.path.abspath(raw), os.path.realpath(raw)})
+        with self.subTest(check="host removal"), patch.object(plugin_hook.os.path, "expanduser", return_value=str(home)):
+            self.assertFalse(plugin_hook.host_removal(target, cwd))
 
     def test_deny_still_returns_successful_hook_response_with_unwritable_logs(self):
         self.addCleanup(self.logs.chmod, 0o700)

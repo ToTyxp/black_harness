@@ -10,7 +10,7 @@ from .policy import (
 
 # Complete quotes are atomic. A stray quote does not hide later separators.
 _TOKEN = re.compile(
-    r"(?P<comment>#[^\n]*)"
+    r"(?P<comment>(?<![^\s;&|()\n])#[^\n]*)"
     r"|(?P<redirect>&>>?|\d*(?:<<<|<<-?|<>|>>|>\||[<>]&|[<>]))"
     r"|(?P<boundary>&&|\|\||[;|\n])"
     r"""|(?P<word>(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\x60[^\x60]*\x60|\\[\s\S]|[^\s;|&<>()'"\x60\\])+)"""
@@ -31,8 +31,13 @@ def expand_path(path: str) -> str:
 
 def path_forms(path: str, cwd: str) -> set[str]:
     raw = os.path.join(cwd, path)
-    forms = {os.path.abspath(raw), os.path.realpath(raw)}
-    parts = raw.split(os.sep)
+    return {os.path.abspath(raw), os.path.realpath(raw)}
+
+
+def sensitive_path_forms(path: str, cwd: str) -> set[str]:
+    """Include directories traversed before a parent component in the check."""
+    forms = path_forms(path, cwd)
+    parts = os.path.join(cwd, path).split(os.sep)
     for index, part in enumerate(parts):
         if part == "..":
             forms.add(os.path.realpath(os.sep.join(parts[:index]) or os.sep))
@@ -47,7 +52,7 @@ def sensitive_path(path: str, cwd: str, roots) -> bool:
     return any(
         os.path.basename(form) in CREDENTIAL_BASENAMES
         or any(within(form, root) for root in roots)
-        for form in path_forms(path, cwd)
+        for form in sensitive_path_forms(path, cwd)
     )
 
 

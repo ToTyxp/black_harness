@@ -8,7 +8,9 @@ import shlex
 from .policy import (
     BBX_RUNS_ROOT, WORKER_DENIED_PATH_PARTS, WORKER_DENIED_PROGRAMS, home_path, worker_seatbelt_denied_paths,
 )
-from .shell_guard import cd_destination, git_subcommand, path_forms, split_flat_commands, unsafe_rm, within
+from .shell_guard import (
+    cd_destination, git_subcommand, path_forms, sensitive_path_forms, split_flat_commands, unsafe_rm, within,
+)
 
 LEGACY = {"execCommandApproval", "applyPatchApproval"}
 PERMISSIONS = "item/permissions/requestApproval"
@@ -88,7 +90,7 @@ class ApprovalPolicy:
         parent = os.path.dirname(self.cwd)
 
         def red_path(path, cwd):
-            for form in path_forms(home_path(path, home), cwd):
+            for form in sensitive_path_forms(home_path(path, home), cwd):
                 if WORKER_DENIED_PATH_PARTS.intersection(form.split(os.sep)):
                     return True
                 if any(within(form, root) for root in blocked):
