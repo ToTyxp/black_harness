@@ -306,7 +306,7 @@ class TestV8Rules(unittest.TestCase):
         self.assertRegex(frontmatter, r"(?m)^description: .*明确口头要求整理仓库.*禁止自动打扰、派子编队或深读")
         for row in (
             r"`README\.md` \| Git \| ≤\s*100 行", r"`ARCHITECTURE\.md` \| Git \| ≤\s*120 行",
-            r"`TODO\.md` \| 本地", r"`IDEAS\.md` \| 本地",
+            r"`TODO\.md` \| 本地", r"`IDEAS\.md` \| 本地", r"`LEARNINGS\.md` \| 本地",
         ):
             self.assertRegex(body, row)
         for term in (
@@ -314,6 +314,29 @@ class TestV8Rules(unittest.TestCase):
             "O(1)", "git status -s", "git ls-tree --name-only HEAD", "git check-ignore -v TODO.md IDEAS.md",
         ):
             self.assertIn(term, body)
+        self.assertIn("`git check-ignore -v TODO.md IDEAS.md LEARNINGS.md`", body)
+
+    def test_learnings_stay_local_until_the_user_authorizes_merging(self):
+        for rule in ("GEMINI.md", "REPO_HYGIENE.md"):
+            with self.subTest(rule=rule):
+                text = (PLUGIN_ROOT / "rules" / rule).read_text(encoding="utf-8")
+                self.assertRegex(
+                    text, r"`/learn`[^。]*会话高价值纠偏[^。]*一律先写入工作区本地 `LEARNINGS\.md`"
+                    r"[^。]*平时零常驻读取",
+                )
+                isolation = re.search(r"(?m)^.*一并用 `\.git/info/exclude` 隔离.*$", text)
+                self.assertIsNotNone(isolation)
+                for name in ("TODO.md", "IDEAS.md", "LEARNINGS.md"):
+                    self.assertIn(f"`{name}`", isolation[0])
+                self.assertIn("未经用户显式允许，严禁直改 `AGENTS.md` 或全局规则", text)
+                self.assertRegex(
+                    text, r"仅当用户显式允许合并时[^。]*主控才从 `LEARNINGS\.md`[^。]*项目根 `AGENTS\.md`"
+                    r"[^。]*Gemini 与 Codex 共读[^。]*BBX 插件机制[^。]*母仓 `plugin/` 演进",
+                )
+                self.assertRegex(
+                    text, r"合并时改旧替新[^。]*用自然语言写约束[^。]*禁堆死板硬编码。"
+                    r"合入后清理 `LEARNINGS\.md` 中已合入条目",
+                )
 
     def test_captain_and_worker_use_the_v8_scope_and_recast_contract(self):
         for path in ("agents/bbx-squad-lead.md", "runtime/prompts/WORKER_AGENTS.md"):
