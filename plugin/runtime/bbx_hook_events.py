@@ -4,7 +4,10 @@
 from pathlib import Path
 import math
 import re
-import shlex
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from guards.shell_guard import extract_script_command
 
 VALID_COMPONENTS = {
     "plugin_hook", "codex_bridge", "worktree", "verify_module", "assemble_candidate",
@@ -157,81 +160,6 @@ SCRIPT_COMPONENTS = {
     "codex_net_gateway.py": "codex_net_gateway",
     "publish-plugin-release.sh": "publish_release",
 }
-BENIGN_TOOL_ERRORS = (
-    "file does not exist", "target content not found", "greater than endline", "is mid-turn",
-)
-
-
-def _python_script(words: list[str]) -> list[str]:
-    """Skip interpreter flags until a script, an inline command, or a module."""
-    index = 0
-    while index < len(words):
-        arg = words[index]
-        index += 1
-        if arg == "--":
-            return words[index:]
-        if arg == "-":
-            return []
-        if not arg.startswith("-"):
-            return words[index - 1:]
-        if arg == "--check-hash-based-pycs":
-            index += 1
-            continue
-        if arg.startswith("--check-hash-based-pycs="):
-            continue
-        for offset, option in enumerate(arg[1:], start=2):
-            if option in "WX":
-                if offset == len(arg):
-                    index += 1
-                break
-            if option not in "BEIOSsuvq":
-                return []
-    return []
-
-
-def _script_command(cmd):
-    lexer = shlex.shlex(cmd.strip(), posix=True, punctuation_chars='();<>|&\n`')
-    lexer.whitespace = " \t\r"
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    try:
-        words = list(lexer)
-    except ValueError:
-        return []
-    if any(word and set(word) <= set(lexer.punctuation_chars) for word in words):
-        return []
-
-    while words:
-        target = words[0]
-        name = Path(target).name
-        if re.match(r"[a-zA-Z_][a-zA-Z0-9_]*=", target):
-            words = words[1:]
-        elif name == "env":
-            words = words[1:]
-            while words:
-                option = words[0]
-                if option in ("-u", "--unset"):
-                    words = words[2:]
-                elif option in ("-i", "--ignore-environment") or option.startswith("--unset="):
-                    words = words[1:]
-                else:
-                    break
-            if words[:1] == ["--"]:
-                words = words[1:]
-        elif name in ("sh", "bash", "zsh"):
-            words = words[1:]
-            while words and re.fullmatch(r"-[eluvx]+", words[0]):
-                words = words[1:]
-            if words[:1] == ["--"]:
-                words = words[1:]
-            break
-        elif re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", name):
-            words = _python_script(words[1:])
-            break
-        else:
-            break
-    name = Path(words[0]).name if words else ""
-    return [name, *words[1:]] if name in SCRIPT_COMPONENTS else []
 
 
 def classify_bridge_outcome(rc, err_str="") -> tuple[bool, str]:
@@ -273,7 +201,7 @@ def classify_post_tool(tool_name: str, args: dict, err_str: str, reported_exit=N
         act = "squad_lead_run"
 
     if tool_name == "run_command":
-        argv = _script_command(str(args.get("CommandLine") or ""))
+        argv = extract_script_command(str(args.get("CommandLine") or ""), SCRIPT_COMPONENTS)
         if argv:
             comp = SCRIPT_COMPONENTS[argv[0]]
             subcommand = argv[1] if len(argv) > 1 else ""
@@ -300,8 +228,8 @@ def classify_post_tool(tool_name: str, args: dict, err_str: str, reported_exit=N
 
     if comp == "codex_bridge":
         anomaly, kind = classify_bridge_outcome(rc, err_str)
-    elif rc == 0 or (comp == "other" and any(text in err_str.lower() for text in BENIGN_TOOL_ERRORS)):
+    elif rc == 0 or comp == "other":
         anomaly, kind = False, "NONE"
     else:
-        anomaly, kind = True, "TOOL_EXEC_ERROR" if comp == "other" else "GATE_NONZERO_EXIT"
+        anomaly, kind = True, "GATE_NONZERO_EXIT"
     return comp, act, rc, anomaly, kind

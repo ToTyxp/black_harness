@@ -2,17 +2,73 @@
 
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 from typing import Optional, Tuple
 
 CREDENTIAL_ROOTS = ("~/.ssh", "~/.aws")
 CREDENTIAL_BASENAMES = frozenset({"auth.json"})
-SUBAGENT_ROOTS = ("~/.codex", "~/.config/codex-blackbox", "~/.gemini-codex-runs/logs")
-SUBAGENT_ROOT_VARS = ("CODEX_BLACKBOX_CONFIG_DIR", "CODEX_BLACKBOX_LOG_DIR")
+CODEX_SENSITIVE_PATHS = ("~/.codex/.env", "~/.codex/config.toml", "~/.codex/proxy-switcher-backups")
+WORKER_SANDBOX_EXTRA_DENY = ("~/.gemini/antigravity", "~/.codex")
+BBX_CONFIG_ROOT = "~/.config/codex-blackbox"
+BBX_RUNS_ROOT = "~/.gemini-codex-runs"
+BBX_LOG_ROOT = BBX_RUNS_ROOT + "/logs"
+WORKER_DENIED_PATH_PARTS = CREDENTIAL_BASENAMES | frozenset({".git", ".codex", ".aws", ".ssh", "codex-blackbox"})
 HOST_COMMANDS = frozenset({"sudo", "launchctl", "security", "osascript"})
+WORKER_DENIED_PROGRAMS = HOST_COMMANDS | frozenset({"bbx_ctl.py", "bbx_codex_pool.py"})
 COORDINATOR_ONLY_SINGLE = frozenset({"publish-plugin-release.sh"})
 COORDINATOR_ONLY_SUBCMDS = {("resolve_ticket.py", "resolve"), ("worktree.sh", "child-merge")}
+MOTHER_REPO_MARKER = os.path.join("scripts", "publish-plugin-release.sh")
+
+
+def home_path(path, home):
+    path = os.fspath(path)
+    if path == "~":
+        return os.fspath(home)
+    if path.startswith("~/"):
+        return os.path.join(home, path[2:])
+    return os.path.expanduser(path)
+
+
+def bbx_internal_roots(config_dir=None, *, home=None):
+    home = Path.home() if home is None else home
+    if config_dir is None:
+        override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
+        config_roots = tuple(home_path(path, home) for path in (BBX_CONFIG_ROOT, override) if path)
+    else:
+        config_roots = (str(config_dir),)
+    roots = (*config_roots, home_path(BBX_LOG_ROOT, home))
+    if log_dir := os.environ.get("CODEX_BLACKBOX_LOG_DIR", "").strip():
+        roots += (os.path.realpath(home_path(log_dir, home)),)
+    return roots
+
+
+def worker_seatbelt_denied_paths(config_dir, *, home=None):
+    return {*CREDENTIAL_ROOTS, *WORKER_SANDBOX_EXTRA_DENY, *bbx_internal_roots(config_dir, home=home)}
+
+
+def host_protected_roots(non_root):
+    roots = CREDENTIAL_ROOTS + CODEX_SENSITIVE_PATHS
+    return roots + bbx_internal_roots() if non_root else roots
+
+
+def is_in_mother_repo(cwd):
+    directory = Path(cwd).expanduser().resolve()
+    return any(
+        (parent / MOTHER_REPO_MARKER).is_file() and (parent / "plugin").is_dir()
+        for parent in (directory, *directory.parents)
+    )
+
+
+def is_doctor_authorized(cwd, env=None):
+    env = os.environ if env is None else env
+    return (
+        env.get("BBX_DOCTOR_ALLOW", "").strip().lower() in ("1", "true", "yes")
+        or bool(env.get("CODEX_BLACKBOX_LOG_DIR", "").strip())
+        or is_in_mother_repo(cwd)
+    )
+
 
 LOCK_RE = re.compile(
     r"\[SUBAGENT_LOCK\s+role=(?P<role>worker|reviewer|squad_lead)"
@@ -49,7 +105,7 @@ def _entry_is_paused(entry: object) -> bool:
 
 def _read_workspace_entries() -> object:
     cfg_override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
-    cfg_dir = os.path.realpath(os.path.expanduser(cfg_override or "~/.config/codex-blackbox"))
+    cfg_dir = os.path.realpath(os.path.expanduser(cfg_override or BBX_CONFIG_ROOT))
     st_path = os.path.join(cfg_dir, "workspace_state.json")
     if not os.path.isfile(st_path):
         return {}

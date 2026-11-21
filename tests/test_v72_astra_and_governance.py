@@ -756,7 +756,7 @@ class HookTests(unittest.TestCase):
             "./worktree.sh child-merge", "bash ./worktree.sh child-merge",
             "git push", "sudo true", "launchctl list", "security help", "osascript -e 1", "rm -rf /",
             "./publish-plugin-release.sh", "python3 ./resolve_ticket.py resolve",
-            "cat ~/.ssh/sample", "cat ~/.aws/sample", "cat auth.json", "cat ~/.codex/sample",
+            "cat ~/.ssh/sample", "cat ~/.aws/sample", "cat auth.json", "cat ~/.codex/config.toml", "cat ~/.codex/.env",
             "cat ~/.config/codex-blackbox/sample", "cat ~/.gemini-codex-runs/logs/sample",
         )
         with patch.object(plugin_hook, "safe_emit"), patch.object(plugin_hook, "emit_json_and_exit", side_effect=SystemExit) as emit:

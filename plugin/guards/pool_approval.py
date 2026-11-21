@@ -1,6 +1,14 @@
 """App-server approval protocol and policy."""
 
+import json
+import os
+from pathlib import Path
 import shlex
+
+from .policy import (
+    BBX_RUNS_ROOT, WORKER_DENIED_PATH_PARTS, WORKER_DENIED_PROGRAMS, home_path, worker_seatbelt_denied_paths,
+)
+from .shell_guard import cd_destination, git_subcommand, path_forms, split_flat_commands, unsafe_rm, within
 
 LEGACY = {"execCommandApproval", "applyPatchApproval"}
 PERMISSIONS = "item/permissions/requestApproval"
@@ -18,7 +26,11 @@ def approval_response(method, accept):
 def operation(method, params, cwd):
     command = params.get("command")
     if isinstance(command, list) and all(isinstance(arg, str) for arg in command):
-        command = shlex.join(command)
+        if (len(command) == 3 and os.path.basename(command[0]) in ("sh", "bash", "zsh")
+                and command[1] in ("-c", "-lc")):
+            command = command[2]
+        else:
+            command = shlex.join(command)
     changes = params.get("fileChanges")
     paths = list(changes) if isinstance(changes, dict) else []
     if params.get("grantRoot"):
@@ -30,3 +42,98 @@ def operation(method, params, cwd):
         "actions": params.get("commandActions"),
         "permissions": params.get("permissions" if method == PERMISSIONS else "additionalPermissions"),
     }
+
+
+def _requested_paths(op):
+    yield from op["paths"]
+    for action in op["actions"] or ():
+        if path := action.get("path"):
+            yield path
+    filesystem = (op["permissions"] or {}).get("fileSystem") or {}
+    for entry in filesystem.get("entries") or ():
+        if path := entry.get("path", {}).get("path"):
+            yield path
+    for key in ("read", "write"):
+        yield from filesystem.get(key) or ()
+
+
+class ApprovalPolicy:
+    def __init__(self, config, cwd, repo, readonly):
+        self.config = Path(config)
+        self.cwd = os.path.realpath(cwd)
+        self.repo = os.path.realpath(repo) if repo else None
+        self.readonly = readonly
+
+    def _deny_roots(self, home):
+        roots = worker_seatbelt_denied_paths(self.config, home=home)
+        if self.repo and self.repo != self.cwd:
+            roots.add(self.repo)
+        try:
+            with (self.config / "approval_policy.json").open(encoding="utf-8") as stream:
+                settings = json.load(stream)
+        except (OSError, ValueError):
+            settings = {}
+        entries = settings.get("deny_roots") if isinstance(settings, dict) else None
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, str) and os.path.isabs(path := home_path(entry, home)):
+                    roots.add(path)
+        return {form for root in roots for form in path_forms(home_path(root, home), self.cwd)}
+
+    def classify(self, op, *, home=None):
+        if self.readonly:
+            return "red"
+        home = Path.home() if home is None else home
+        siblings = os.path.realpath(home_path(BBX_RUNS_ROOT, home))
+        parent = os.path.dirname(self.cwd)
+
+        def red_path(path, cwd):
+            for form in path_forms(home_path(path, home), cwd):
+                if WORKER_DENIED_PATH_PARTS.intersection(form.split(os.sep)):
+                    return True
+                if any(within(form, root) for root in blocked):
+                    return True
+                if not within(form, self.cwd) and (
+                    within(form, siblings)
+                    or (within(form, parent) and os.path.relpath(form, parent).startswith("wt-"))
+                ):
+                    return True
+            return False
+
+        try:
+            blocked = self._deny_roots(home)
+            initial = os.path.join(self.cwd, home_path(op["cwd"], home))
+            if red_path(initial, "") or any(red_path(path, initial) for path in _requested_paths(op)):
+                return "red"
+
+            locations = {initial}
+            for argv, operands in split_flat_commands(op["command"]):
+                if any(
+                    red_path(path, cwd)
+                    for path in operands if path and "://" not in path
+                    for cwd in locations if cwd is not None
+                ):
+                    return "red"
+                if not argv:
+                    continue
+                program = os.path.basename(argv[0])
+                args = argv[1:]
+                if program in WORKER_DENIED_PROGRAMS or (program == "git" and git_subcommand(args) == "push"):
+                    return "red"
+                if program == "rm" and any(unsafe_rm(args, cwd, self.cwd) for cwd in locations):
+                    return "red"
+                if program == "cd":
+                    target = cd_destination(args, home=home)
+                    if target == "-" or "$" in target or "\x60" in target:
+                        locations.add(None)
+                    else:
+                        target = home_path(target, home)
+                        if os.path.isabs(target) or locations == {initial}:
+                            if red_path(target, initial):
+                                return "red"
+                            locations.add(os.path.join(initial, target))
+                        else:
+                            locations.add(None)
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+            return "red"
+        return "green"

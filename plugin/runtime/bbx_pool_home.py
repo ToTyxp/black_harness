@@ -12,8 +12,11 @@ import tempfile
 import threading
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+PLUGIN_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PLUGIN_DIR))
+sys.path.insert(0, str(PLUGIN_DIR / "scripts"))
 from bbx_schema import get_config_dir
+from guards.policy import worker_seatbelt_denied_paths
 
 CACHE_MAX_AGE = 6 * 60 * 60
 REFRESH_RETRY_SEC = 15 * 60
@@ -126,12 +129,7 @@ def codex_flags(home):
 
 
 def config_text(config_dir):
-    denied = {
-        "~/.gemini/antigravity", "~/.codex", "~/.ssh", "~/.aws", str(config_dir),
-        str(Path.home() / ".gemini-codex-runs" / "logs"),
-    }
-    if log_dir := os.environ.get("CODEX_BLACKBOX_LOG_DIR"):
-        denied.add(str(Path(log_dir).expanduser().resolve()))
+    denied = worker_seatbelt_denied_paths(config_dir)
     return (
         f'default_permissions = "{PROFILE_WORKER}"\n'
         'cli_auth_credentials_store = "file"\n'

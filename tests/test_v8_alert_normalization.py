@@ -468,6 +468,9 @@ class AlertNormalizationTest(unittest.TestCase):
             script = command if option in ("-c", "-Bc", "-m", "-Bm", "-") else command.split()[0]
             self.assertEqual(classify(f"python3 {option} {script}")[0], "other")
         self.assertEqual(classify("sh ./scripts/publish-plugin-release.sh")[0], "publish_release")
+        self.assertEqual(classify(f'python3 -B {command} "literal ; | &&"')[0], "codex_net_gateway")
+        for suffix in ("> out", "&& true", "`printf x`"):
+            self.assertEqual(classify(f"python3 -B {command} {suffix}"), ("other", "run_command", 7, False, "NONE"))
         self.assertEqual(classify(f"sh codex-bridge.sh run-worker sol {command}")[:2], ("codex_bridge", "sol_worker_run"))
         self.assertEqual(store.canonical_alert_code(RAW_PATH, "unknown"), "OTHER__TOOL_EXEC_ERROR")
         self.assertEqual(store.default_severity("GATE_NONZERO_EXIT"), "HIGH")

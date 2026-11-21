@@ -7,36 +7,25 @@ import datetime as dt
 import fcntl
 import json
 import os
+from pathlib import Path
 import sys
 
-SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+PLUGIN_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PLUGIN_DIR))
+
+from guards.policy import MOTHER_REPO_MARKER, is_doctor_authorized
+
+SCRIPT_DIR = str(PLUGIN_DIR / "scripts")
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import telemetry_store  # noqa: E402
 import triage_mailer  # noqa: E402
 
-MOTHER_REPO_MARKER = os.path.join("scripts", "publish-plugin-release.sh")
-
-
-def _is_in_mother_repo(cwd: str) -> bool:
-    cur = os.path.realpath(os.path.expanduser(cwd))
-    while True:
-        if os.path.isfile(os.path.join(cur, MOTHER_REPO_MARKER)) and os.path.isdir(os.path.join(cur, "plugin")):
-            return True
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            return False
-        cur = parent
-
 
 def ensure_doctor_authorized() -> None:
     """Restricts Role B ticket inspection/resolution to mother-repo sessions, explicit automation, or isolated selftest."""
-    if os.environ.get("BBX_DOCTOR_ALLOW", "").strip().lower() in ("1", "true", "yes"):
-        return
-    if os.environ.get("CODEX_BLACKBOX_LOG_DIR", "").strip():
-        return
-    if _is_in_mother_repo(os.getcwd()):
+    if is_doctor_authorized(os.getcwd()):
         return
     sys.stderr.write(
         "DOCTOR_ACCESS_DENIED: resolve_ticket.py 仅允许在母仓目录（含 scripts/publish-plugin-release.sh）"

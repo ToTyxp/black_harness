@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess as subprocess  # Preserve the pause lookup's subprocess patch point.
 import sys
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
@@ -12,8 +13,8 @@ for source_dir in (PLUGIN_DIR, PLUGIN_DIR / "scripts", PLUGIN_DIR / "runtime"):
     if str(source_dir) not in sys.path:
         sys.path.insert(0, str(source_dir))
 
-from guards import authenticate_session, command_denial, expand_path, is_workspace_paused_fast, path_forms, sensitive_path
-from guards.policy import CREDENTIAL_ROOTS, SUBAGENT_ROOTS, SUBAGENT_ROOT_VARS
+from guards.policy import authenticate_session, host_protected_roots, is_workspace_paused_fast
+from guards.shell_guard import expand_path, host_command_denial, path_forms, sensitive_path
 from guards.shell_guard import host_removal as _host_removal
 
 from bbx_hook_events import (
@@ -70,23 +71,23 @@ def handle_pre_tool_use(payload: dict) -> None:
     auth_kind, _, _ = authenticate_session(payload)
     non_root = auth_kind != "coordinator"
 
-    base_cwd = os.path.abspath(expand_path(str(payload.get("cwd") or ws or os.getcwd()), {}))
-    cwd = os.path.abspath(os.path.join(base_cwd, expand_path(str(args.get("cwd") or "."), {})))
-    roots = list(CREDENTIAL_ROOTS)
-    if non_root:
-        roots.extend(SUBAGENT_ROOTS)
-        roots.extend(value for var in SUBAGENT_ROOT_VARS if (value := os.environ.get(var, "").strip()))
-    protected = {form for root in roots for form in path_forms(expand_path(root, {}), base_cwd)}
+    base_cwd = os.path.join(os.getcwd(), expand_path(str(payload.get("cwd") or ws or ".")))
+    raw_cwd = os.path.join(base_cwd, expand_path(str(args.get("cwd") or ".")))
+    protected = {
+        form for root in host_protected_roots(non_root) for form in path_forms(expand_path(root), base_cwd)
+    }
     paths = []
     for key in PATH_ARGS & args.keys():
         values = args[key] if isinstance(args[key], list) else [args[key]]
-        paths.extend(expand_path(value.strip(), {}) for value in values if isinstance(value, str) and value.strip())
+        paths.extend(expand_path(value.strip()) for value in values if isinstance(value, str) and value.strip())
 
     reason = ""
-    if sensitive_path(cwd, base_cwd, protected) or any(sensitive_path(p, cwd, protected) for p in paths):
+    if sensitive_path(raw_cwd, "", protected) or any(sensitive_path(p, raw_cwd, protected) for p in paths):
         reason = "Tool touches a protected path."
     elif tool_name == "run_command":
-        reason = command_denial(str(args.get("commandline") or ""), cwd, protected, non_root)
+        reason = host_command_denial(
+            str(args.get("commandline") or ""), raw_cwd, protected, non_root, home=os.path.expanduser("~")
+        )
 
     if reason:
         reason = f"SUBAGENT_GUARD_DENY: {reason}"
