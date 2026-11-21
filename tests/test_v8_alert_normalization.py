@@ -413,6 +413,17 @@ class AlertNormalizationTest(unittest.TestCase):
         self.assertEqual([row["event_ids"] for row in self.inbox()], [[e["event_id"]] for e in event_list])
         self.assertEqual([row["severity"] for row in self.inbox()], ["HIGH"] + ["MEDIUM"] * 5)
 
+    def test_local_legacy_id_is_accepted_without_grounding_ai_notes(self):
+        wire = self.protocols(http=True)
+        legacy = dict(self.event(1), event_id="evt_20261117_dayone000001")
+        wire.clusters = [{"event_ids": [legacy["event_id"]], "title_zh": "猜测结果"}]
+        self.append_events(legacy)
+        self.assertEqual(mailer.run_once()["email_state"], "SENT")
+        self.assertEqual(wire.requests[0]["events"][0]["event_id"], "")
+        opened, = self.inbox()
+        self.assertEqual(opened["event_ids"], [legacy["event_id"]])
+        self.assertNotEqual(opened["title_zh"], "猜测结果")
+
     def test_python_interpreter_flags_and_release_attribution(self):
         command = "plugin/scripts/codex_net_gateway.py ensure-running"
 
@@ -455,7 +466,10 @@ class AlertNormalizationTest(unittest.TestCase):
             "ticket_ids": [opened["ticket_id"]], "ts": self.now.isoformat(),
         }])
         self.assertTrue(expired.is_file())
-        self.assertIn(expired.name, json.loads(self.cursor_path.read_text())["files"])
+        cursor = json.loads(self.cursor_path.read_text())
+        self.assertIn(expired.name, cursor["files"])
+        cursor["files"][partial.name] = partial.stat().st_size + 1
+        store.write_json_atomic(self.cursor_path, cursor)
         os.environ["TELEMETRY_RETENTION_DAYS"] = "3"
         configured_api = {"TRIAGE_API_BASE": "http://localhost", "TRIAGE_API_KEY": "mock-key"}
         with (mock.patch.dict(os.environ, configured_api), mock.patch.object(mailer, "call_triage_api") as api,
@@ -469,6 +483,7 @@ class AlertNormalizationTest(unittest.TestCase):
         for path in (protected, today, cutoff, partial, symlink, invalid):
             self.assertTrue(path.exists(), path)
         self.assertIn(protected.name, files)
+        self.assertEqual(files[partial.name], 0)
 
         self.cli("resolve", "--all-open")
         self.append_events(self.event(5, repo=REPO_B))

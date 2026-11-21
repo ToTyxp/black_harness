@@ -458,6 +458,7 @@ def read_incremental_complete_events(events_dir: str, cursor_files: dict[str, in
         fsize = os.path.getsize(fpath)
         if fsize < prev_off:
             prev_off = 0
+            new_cursor[fn] = prev_off
         if fsize == prev_off:
             continue
         with open(fpath, "rb") as f:

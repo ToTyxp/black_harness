@@ -187,7 +187,9 @@ def build_verified_tickets(anomalies: list[dict], raw_clusters: list[dict], *, n
         if not isinstance(cluster, dict) or not isinstance(cluster.get("event_ids"), list):
             continue
         for eid in cluster["event_ids"]:
-            if isinstance(eid, str) and eid in by_id:
+            if not isinstance(eid, str) or not eid or eid not in by_id:
+                continue
+            if telemetry_store.to_outbound_allowlist_record(by_id[eid])["event_id"] == eid:
                 notes_by_id.setdefault(eid, cluster)
 
     tickets = []
