@@ -223,6 +223,22 @@ class TestV8Rules(unittest.TestCase):
                     r"[^。]*重跑全测与漂移对账[^。]*本轮干了什么事[^。]*请求用户确认新的 `verified_sha`",
                 )
 
+    def test_main_merge_confirmation_follows_redundancy_cleanup_and_verification(self):
+        for path, anchor in (
+            ("rules/GEMINI.md", "## 1. 主控三大职责\n"),
+            ("rules/GEMINI.md", "\n7. "),
+            ("rules/WORKFLOWS.md", "\n4. **子验收后快进合入主干**"),
+        ):
+            with self.subTest(path=path, anchor=anchor):
+                text = (PLUGIN_ROOT / path).read_text(encoding="utf-8")
+                section = text.split(anchor, 1)[1].split("\n## ", 1)[0]
+                self.assertRegex(
+                    section,
+                    r"请求用户确认 `verified_sha` 合回 `main` 前[^。\n]*必须先检查本轮改动"
+                    r"[^。\n]*冗余[^。\n]*清理[^。\n]*重跑[^。\n]*验证"
+                    r"[^\n]*直白[^。\n]*总结[^。\n]*呈请用户确认",
+                )
+
     def test_plan_audit_selects_and_announces_one_of_five_effort_levels(self):
         for path in ("skills/bbx-plan-max/SKILL.md", "rules/GEMINI.md", "rules/WORKFLOWS.md"):
             with self.subTest(path=path):
