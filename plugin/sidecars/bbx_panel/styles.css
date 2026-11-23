@@ -357,6 +357,16 @@ body {
   gap: 8px;
 }
 
+#panel-atlas {
+  --card: var(--bbx-card);
+  --secondary: var(--bbx-secondary);
+  --border: var(--bbx-border);
+  --foreground: var(--bbx-fg);
+  --muted-foreground: var(--bbx-muted);
+  --primary: var(--bbx-primary);
+  --success: var(--bbx-green);
+}
+
 .hidden {
   display: none !important;
 }
@@ -388,13 +398,6 @@ body {
 .muted-line {
   font-size: calc(12px * var(--bbx-fs-scale));
   color: var(--bbx-muted);
-}
-
-.flow-line {
-  font-size: calc(11.5px * var(--bbx-fs-scale));
-  color: var(--bbx-muted);
-  padding-top: 6px;
-  border-top: 1px solid var(--bbx-border);
 }
 
 .cmd-actions {

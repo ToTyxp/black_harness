@@ -56,9 +56,11 @@
     document.getElementById('timerText').textContent = S.timer_installed ? 'launchd 定时已激活' : '手动按需巡检模式';
     document.getElementById('cfgHint').textContent = 'SMTP: ' + (S.smtp_configured ? '已配' : '待填') + ' · API: ' + (S.api_configured ? '已配' : '本地兜底');
 
-    document.getElementById('atlasText').textContent = '已登记 ' + S.atlas_modules.length + ' 个模块';
-    if (!S.atlas_modules.length) {
-      document.getElementById('atlasHint').textContent = '在 ARCHITECTURE.md 登记模块';
+    // Pruning reports stale descriptions from ARCHITECTURE.md.
+    const atlas = S.atlas_graph;
+    document.getElementById('atlasText').textContent = `${atlas?.layers.length ?? 0} 层 · ${atlas?.nodes.length ?? 0} 个模块`;
+    if (atlas?.pruned_count > 0) {
+      document.getElementById('atlasHint').textContent = `已自动剪除 ${atlas.pruned_count} 条失效登记`;
     }
 
     const grid = document.getElementById('cmdGrid');

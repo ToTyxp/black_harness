@@ -23,6 +23,7 @@
   <div id="view-atlas" class="space-y-2.5"></div>
   <div id="view-cmds" class="hidden space-y-2"></div>
 
+  <script>__BBX_ATLAS_VIEW_JS__</script>
   <script>
     const S = __BBX_STATUS_JSON__;
     document.getElementById('hdrTitle').textContent = 'BBX Control 快照 · ' + S.workspace_name;
@@ -34,48 +35,11 @@
       hdrMode.classList.add(S.paused ? 'text-[var(--warning)]' : 'text-[var(--success)]');
     }
 
-    document.getElementById('tab-atlas').textContent = '黑盒活地图 (' + S.atlas_modules.length + ')';
+    document.getElementById('tab-atlas').textContent = '黑盒活地图 (' + (S.atlas_graph?.nodes.length ?? 0) + ')';
     document.getElementById('tab-cmds').textContent = '人工指令 (' + S.slash_commands.length + ')';
 
-    const atlasRoot = document.getElementById('view-atlas');
-    if (S.atlas_modules.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'rounded-lg border border-[var(--border)] bg-[var(--card)] p-4 text-[var(--muted-foreground)]';
-      empty.textContent = '在项目根目录的 ARCHITECTURE.md 登记模块后，地图会显示模块职责与链路。';
-      atlasRoot.appendChild(empty);
-    } else {
-      S.atlas_modules.forEach(m => {
-        const card = document.createElement('div');
-        card.className = 'rounded-lg border border-[var(--border)] bg-[var(--card)] p-3 space-y-1.5';
-        const top = document.createElement('div');
-        top.className = 'flex items-center justify-between';
-        const name = document.createElement('span');
-        name.className = 'font-mono font-semibold text-xs';
-        name.textContent = m.module_id;
-        top.appendChild(name);
-        if (m.status) {
-          const st = document.createElement('span');
-          st.className = 'px-2 py-0.5 rounded bg-[var(--secondary)] text-[11px]';
-          st.textContent = m.status;
-          top.appendChild(st);
-        }
-
-        const r1 = document.createElement('div');
-        r1.textContent = '只管：' + m.only_does;
-        const r2 = document.createElement('div');
-        r2.className = 'text-[var(--muted-foreground)]';
-        r2.textContent = '不管：' + m.never_does;
-        const r3 = document.createElement('div');
-        r3.className = 'font-mono text-[11px] text-[var(--muted-foreground)] pt-1 border-t border-[var(--border)]';
-        r3.textContent = '链路：' + m.flow;
-
-        card.appendChild(top);
-        card.appendChild(r1);
-        card.appendChild(r2);
-        card.appendChild(r3);
-        atlasRoot.appendChild(card);
-      });
-    }
+    // ARCHITECTURE.md can supply optional descriptions for nodes in the graph.
+    window.BBXAtlas.render(document.getElementById('view-atlas'), S.atlas_graph);
 
     const cmdsRoot = document.getElementById('view-cmds');
     S.slash_commands.forEach(c => {

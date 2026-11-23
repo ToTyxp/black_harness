@@ -880,53 +880,25 @@
     updateSparkLive(metrics?.live_turns);
   }
 
-  function renderAtlas(modules) {
+  function renderAtlas(graph) {
     const root = $('panel-atlas');
-    const key = JSON.stringify(modules || []);
+    const key = JSON.stringify(graph ?? null);
     if (key === state.cache.atlas && root.childElementCount > 0) return;
+    window.BBXAtlas.render(root, graph, { onExport: () => downloadAtlas(graph) });
     state.cache.atlas = key;
-    root.replaceChildren();
+  }
 
-    if (!modules.length) {
-      const card = document.createElement('div');
-      card.className = 'item-card';
-      const msg = document.createElement('div');
-      msg.className = 'muted-line';
-      msg.textContent = '在项目根目录的 ARCHITECTURE.md 登记模块后，地图会显示模块职责与链路。';
-      card.appendChild(msg);
-      root.appendChild(card);
-      return;
-    }
-
-    modules.forEach((m) => {
-      const card = document.createElement('div');
-      card.className = 'item-card';
-
-      const head = document.createElement('div');
-      head.className = 'item-head';
-      const title = document.createElement('span');
-      title.className = 'mono-title';
-      title.textContent = m.module_id;
-      head.appendChild(title);
-      if (m.status) {
-        const badge = document.createElement('span');
-        badge.className = 'pill';
-        badge.textContent = m.status;
-        head.appendChild(badge);
-      }
-
-      const onlyLine = document.createElement('div');
-      onlyLine.textContent = '只管：' + m.only_does;
-      const neverLine = document.createElement('div');
-      neverLine.className = 'muted-line';
-      neverLine.textContent = '不管：' + m.never_does;
-      const flowLine = document.createElement('div');
-      flowLine.className = 'flow-line';
-      flowLine.textContent = '链路：' + m.flow;
-
-      card.append(head, onlyLine, neverLine, flowLine);
-      root.appendChild(card);
-    });
+  function downloadAtlas(graph) {
+    const html = window.BBXAtlas.exportHtml(graph);
+    const url = URL.createObjectURL(new Blob([html], { type: 'text/html;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'blackbox-atlas.html';
+    link.hidden = true;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
   }
 
   function renderCommands(cmds) {
@@ -1002,10 +974,10 @@
     timerPill.textContent = s.timer_installed ? '定时巡检: 已开启' : '巡检: 手动模式';
     timerPill.className = 'pill ' + (s.timer_installed ? 'ok' : '');
 
-    $('count-atlas').textContent = String((s.atlas_modules || []).length);
+    $('count-atlas').textContent = String(s.atlas_graph?.nodes.length ?? 0);
     $('count-cmds').textContent = String((s.slash_commands || []).length);
 
-    renderAtlas(s.atlas_modules || []);
+    renderAtlas(s.atlas_graph);
     renderCommands(s.slash_commands || []);
     renderSpeed(s.speed_metrics);
     scheduleLivePoll();

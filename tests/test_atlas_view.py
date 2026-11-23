@@ -138,5 +138,33 @@ assert.ok(rendered);
 """)
 
 
+class PaneSnapshotTests(unittest.TestCase):
+    def test_render_ui_inlines_renderer_without_workspace_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            workspace = root / "fixture workspace"
+            subprocess.run(["git", "init", "-q", str(workspace)], check=True, capture_output=True)
+            pane = root / "pane.html"
+            result = subprocess.run(
+                [
+                    sys.executable, "-B", str(CTL), "render-ui", "--workspace", str(workspace),
+                    "--inline-out", str(root / "inline.html"), "--pane-out", str(pane),
+                ],
+                env={
+                    **os.environ,
+                    "CODEX_BLACKBOX_CONFIG_DIR": str(root / "config"),
+                    "CODEX_BLACKBOX_LOG_DIR": str(root / "logs"),
+                },
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            html = pane.read_text(encoding="utf-8")
+            renderer = RENDERER.read_text(encoding="utf-8").replace("</", "<\\/")
+            self.assertIn(f"<script>{renderer}</script>", html)
+            self.assertIn("S.atlas_graph", html)
+            self.assertNotIn("__BBX_ATLAS_VIEW_JS__", html)
+            self.assertNotIn(str(workspace), html)
+
+
 if __name__ == "__main__":
     unittest.main()
