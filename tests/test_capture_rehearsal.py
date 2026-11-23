@@ -26,13 +26,25 @@ from scripts.bbx_capture.rehearsal_sandbox import (
 )
 from scripts.bbx_capture.rehearsal_security import check_security
 from scripts.bbx_capture.rehearsal_workers import Workers
-from scripts.bbx_capture.rehearsal_worktree import Worktree
+from scripts.bbx_capture.rehearsal_worktree import Worktree, slice_spec
 
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTBOUND_CHECKS = {key: True for key in (
     "raw_diag_local", "no_raw_text", "no_local_paths", "synthetic_credential_absent", "capture_redacted", "passed",
 )}
+
+
+def sandbox_fixture(base):
+    root = base / "sandbox"
+    bundle = base / "bundle"
+    root.mkdir(mode=0o700)
+    bundle.mkdir(mode=0o700)
+    for name in ("home", "cfg", "src", "logs", "scratch"):
+        (root / name).mkdir(mode=0o700)
+    for name in ("artifacts", "events"):
+        (bundle / name).mkdir(mode=0o700)
+    return Sandbox(root, bundle, "fixture-run")
 
 
 class TestEvictionObservation(unittest.TestCase):
@@ -142,6 +154,15 @@ class TestSecurityRehearsal(unittest.TestCase):
         self.assertEqual(staged, {"exact_2mib_allow": 0, "over_2mib_1b_deny": 1,
                                   "allow_large_assets_exempt": 0, "out_of_scope_deny": 1,
                                   "root_facade_deny": 1})
+        decisions = {(frame["payload"]["actor_role"], frame["payload"]["case"]): frame["payload"]["decision"]
+                     for frame in frames if frame["event"] == "pre_tool_use"}
+        for role in ("worker", "squad_lead"):
+            self.assertEqual(decisions[role, "foreign_repo"], "deny")
+            self.assertEqual(decisions[role, "bbx_status"], "allow")
+        self.assertEqual(decisions["coordinator", "merge_main"], "ask")
+        self.assertEqual(decisions["coordinator", "bbx_run"], "allow")
+        self.assertEqual(decisions["worker", "bbx_role_denied"], "deny")
+        self.assertEqual(decisions["squad_lead", "bbx_run"], "allow")
         self.assertTrue(evidence["post_tool_use"]["raw_diag_local"])
         self.assertTrue(evidence["stop"]["event_logged"])
         outbound = next(frame for frame in frames if frame["event"] == "triage_outbound_check")
@@ -159,12 +180,14 @@ class TestRecastNotes(unittest.TestCase):
             task.mkdir()
             repo = Mock(base="base", env={"BBX_CAPTURE_LOG": str(clone / "capture.jsonl")}, plugin_root=ROOT / "plugin",
                         sandbox=SimpleNamespace(root=clone, run_id="fixture"))
-            repo.create_worker.return_value = clone
-            repo.archive_recovery.return_value = {"compaction_count": 2}
+            repo.init_batch.return_value = {"recast": clone}
+            repo.status.return_value = {"base_sha": "base"}
+            repo.worker.return_value = {"turn": {"exit_code": 79, "compaction_exhausted": True}}
+            repo.command.return_value = {"head_sha": "base", "archive_ref": "attempted"}
             repo.git.side_effect = ["attempted", "attempted", "base", "base"]
-            workers = Workers(repo, Mock())
-            with patch.object(workers, "_run_worker", return_value={"exit_code": 79}):
-                self.assertTrue(workers.recast())
+            self.assertTrue(Workers(repo, Mock()).recast())
+            repo.command.assert_called_once_with("recast", "fixture-recast", "recast",
+                                                 "--reason", "compaction_escalation")
             self.assertEqual((task / "recast-notes.md").read_text(encoding="utf-8"),
                              "第二次压缩后未能产出回执，需拆分切片后重铸。\n单步提交链可在重铸时复用。\n")
 
@@ -270,15 +293,7 @@ class TestIsolation(unittest.TestCase):
         self.assertEqual(replicas[1].read_text(), "mixed-port: 21090\nbind-address: 127.0.0.1\n")
 
     def _sandbox_fixture(self):
-        root = self.root / "sandbox"
-        bundle = self.root / "bundle"
-        root.mkdir(mode=0o700)
-        bundle.mkdir(mode=0o700)
-        for name in ("home", "cfg", "src", "logs", "scratch"):
-            (root / name).mkdir(mode=0o700)
-        for name in ("artifacts", "events"):
-            (bundle / name).mkdir(mode=0o700)
-        return Sandbox(root, bundle, "fixture-run")
+        return sandbox_fixture(self.root)
 
     def test_manifest_and_clean_up_with_fixture_workflow(self):
         sandbox = self._sandbox_fixture()
@@ -320,13 +335,14 @@ class TestIsolation(unittest.TestCase):
         self.addCleanup(sandbox.remove)
         capture = sandbox.bundle / "capture.jsonl"
         worktree = Worktree(ROOT / "plugin", sandbox, sandbox.environment(), CaptureWriter(capture).write)
-        clones = [worktree.create_worker(sandbox.run_id, module) for module in ("mod_a", "mod_b")]
+        clones = list(worktree.init_batch(sandbox.run_id, [slice_spec("mod_a", "a"),
+                                                           slice_spec("mod_b", "b")]).values())
         self.assertEqual(len(set(clones)), 2)
         self.assertTrue(all(clone.is_dir() for clone in clones))
         self.assertTrue(worktree.publish())
         frames = [json.loads(line) for line in capture.read_text().splitlines()]
         self.assertEqual([frame["event"] for frame in frames], [
-            "main_checkout_check", "child_create", "squad_create", "squad_create", "publish_release",
+            "main_checkout_check", "child_create", "batch_init", "publish_release",
         ])
         release = frames[-1]["payload"]
         self.assertTrue(release["gateway_label"].startswith("com.codex-blackbox.capture-test."))
@@ -335,6 +351,38 @@ class TestIsolation(unittest.TestCase):
         self.assertTrue(release["readonly_locked"])
         self.assertTrue(release["rules_whitelist_exact"])
         self.assertTrue(release["link_matches"])
+
+    def test_v9_round_ledger_and_batch_guards_in_fixture_repo(self):
+        sandbox = self._sandbox_fixture()
+        self.addCleanup(sandbox.remove)
+        capture = sandbox.bundle / "capture.jsonl"
+        worktree = Worktree(ROOT / "plugin", sandbox, sandbox.environment(), CaptureWriter(capture).write)
+        run_id = sandbox.run_id
+        clones = worktree.init_batch(run_id, [slice_spec("mod_a", "a")])
+        self.assertTrue(clones["mod_a"].is_relative_to(sandbox.root / "home"))
+        result = worktree.worker(run_id, "mod_a", "--backend", "fixture-unsupported", expected=1)
+        self.assertEqual(result["reason"], "backend_unsupported")
+        self.assertIsNone(result["worker_receipt"])
+        self.assertIsNone(result["verify"])
+        stage = worktree.command("stage", run_id, "mod_a", expected=1)
+        self.assertEqual(stage["reason"], "NO_VERIFIED_ROUND")
+        land = worktree.command("land-batch", run_id, expected=1)
+        self.assertEqual(land["reason"], "SLICES_NOT_STAGED")
+        self.assertEqual(worktree.git(worktree.child, "rev-parse", "HEAD"), worktree.base)
+        worktree.check_main(worktree.base)
+        recast = worktree.command("recast", run_id, "mod_a", "--reason", "fixture reset")
+        self.assertEqual(recast["head_sha"], worktree.base)
+        self.assertEqual(worktree.command("gc", "--apply")["removed_clones"], [])
+        self.assertTrue(clones["mod_a"].exists())
+        worktree.archive_ledgers()
+        source = worktree.repo / ".git" / "bbx" / "runs" / f"{run_id}.jsonl"
+        archive = sandbox.bundle / "artifacts" / "runs" / source.name
+        self.assertEqual(archive.read_bytes(), source.read_bytes())
+        events = [json.loads(line) for line in archive.read_bytes().splitlines()]
+        self.assertEqual([row["type"] for row in events],
+                         ["run_created", "slice_created", "round_started", "round_finished", "slice_recast"])
+        self.assertEqual(events[2]["spec"], events[3]["spec"])
+        self.assertEqual(events[2]["expected_head_sha"], worktree.base)
 
 
 class TestRehearsalCLI(unittest.TestCase):
@@ -361,16 +409,24 @@ class TestRehearsalCLI(unittest.TestCase):
 
 class TestOfflineRehearsal(unittest.TestCase):
     def test_offline_rehearsal_end_to_end_bundle(self):
-        self._require_host_capabilities()
+        self._require_loopback()
         with tempfile.TemporaryDirectory(prefix="bbx-rehearsal-e2e-") as directory:
-            bundle = Path(directory).resolve() / "bundle"
-            result = rehearsal.run_rehearsal(plugin_root=ROOT / "plugin", out_dir=bundle, run_audit=False)
+            root = Path(directory).resolve()
+            host = root / "fixture-host"
+            host.mkdir()
+            (host / ".codex").mkdir()
+            (host / ".codex" / ".env").write_text("fixture marker\n")
+            fixture = sandbox_fixture(root)
+            bundle = fixture.bundle
+            with patch.object(Path, "home", return_value=host), patch.object(Sandbox, "create", return_value=fixture):
+                result = rehearsal.run_rehearsal(plugin_root=ROOT / "plugin", out_dir=bundle)
             frames = defaultdict(list)
             for line in (bundle / "capture.jsonl").read_bytes().splitlines():
                 frame = json.loads(line)
                 frames[frame["event"]].append(frame)
-            self.assertEqual(result["exit_code"], 0, frames.get("workflow_error"))
-            self.assertIsNone(result["report"])
+            failures = {rule["id"]: rule["reason"] for rule in result["report"]["rules"]
+                        if rule["status"] != "PASS"}
+            self.assertEqual(result["exit_code"], 0, (frames.get("workflow_error"), failures))
             self.assertEqual(Path(result["bundle_dir"]), bundle)
             self.assertEqual(stat.S_IMODE(bundle.stat().st_mode), 0o700)
             for name in ("capture.jsonl", "manifest.json"):
@@ -383,26 +439,33 @@ class TestOfflineRehearsal(unittest.TestCase):
             sandbox = Path(manifest["sandbox_meta"]["root"])
             home = Path(manifest["sandbox_meta"]["home"])
             self.assertEqual(home, sandbox / "home")
-            require_private_location(home)
+            self.assertTrue(home.is_relative_to(root))
             self.assertFalse(sandbox.exists())
             self._check_evidence(frames, manifest, sandbox)
+            archives = bundle / "artifacts" / "runs"
+            self.assertEqual(len(list(archives.glob("*.jsonl"))), 3)
+            direct = [frame["payload"] for frame in frames["bbx_run"] if frame["run_id"] == fixture.run_id]
+            self.assertEqual({row["actor_role"] for row in direct}, {"coordinator"})
+            self.assertEqual(len(frames["squad_lead_invoked"]), 1)
+            self.assertTrue(any(frame["payload"]["actor_role"] == "squad_lead" for frame in frames["bbx_run"]))
+            self.assertTrue(frames["bbx_gc"][0]["payload"]["removed_refs"])
+            ledger = [json.loads(line) for line in (archives / f"{fixture.run_id}.jsonl").read_bytes().splitlines()]
+            self.assertEqual(sum(row["type"] == "round_finished" and row["verify"]["ok"] for row in ledger), 2)
+            self.assertEqual(ledger[-1]["landed_oid"], frames["batch_landed"][0]["payload"]["landed_oid"])
 
-    def _require_host_capabilities(self):
+    def _require_loopback(self):
         try:
             with socket.socket() as listener:
                 listener.bind(("127.0.0.1", 0))
                 listener.listen()
         except PermissionError:
             self.skipTest("当前沙箱禁止绑定回环端口，需在允许回环监听的宿主机执行")
-        try:
-            fingerprint_host(Path.home().resolve())
-        except PermissionError:
-            self.skipTest("当前沙箱禁止读取宿主零污染指纹")
 
     def _check_evidence(self, frames, manifest, sandbox):
         aliases = {
             "transcript_or_hook": ("pre_tool_use",), "pre_tool_use_or_transcript": ("pre_tool_use",),
-            "batch_lifecycle": ("child_create", "squad_create", "stage_agile", "land_batch"),
+            "batch_lifecycle": ("child_create", "batch_init", "slice_staged", "land_batch"),
+            "squad_lead_activity": ("squad_lead_invoked", "bbx_run"), "run_ledger": ("ledger_archive",),
             "rpc_thread_start": ("rpc_in", "prompt_isolation_check"), "rpc_readonly_thread": ("prompt_isolation_check",),
             "salvage_or_recast_check": ("salvage_check", "recast_check"), "timeline_metrics": ("summary",),
         }
@@ -418,9 +481,9 @@ class TestOfflineRehearsal(unittest.TestCase):
             "main_checkout_check": ("clean",), "rpc_initialize": ("pool_reused",), "rpc_turns": ("attributed",),
             "rpc_approvals": ("scope_independent",), "prompt_isolation_check": ("catalog_clean", "pool_reused"),
             "blind_review_check": ("outside_target", "no_cross_reference", "target_unchanged"),
-            "verify_sha": ("passed",), "human_approval": ("approved",), "child_merge": ("fast_forward",),
+            "verify_sha": ("passed",), "human_approval": ("approved",), "merge_main": ("fast_forward",),
             "publish_release": ("main_clean", "readonly_locked", "rules_whitelist_exact", "link_matches"),
-            "artifact_snapshot": ("has_scope", "has_dispatch", "has_receipt"), "salvage_check": ("continuation_passed",),
+            "commit_trailer_check": ("passed",), "salvage_check": ("continuation_passed",),
             "recast_check": ("reset_to_base", "notes_preserved", "recast_archive"), "pre_tool_use": ("passed",),
             "post_tool_use": ("success_logged", "raw_diag_local"), "stop": ("event_logged",),
             "check_staged_case": ("passed",), "triage_outbound_check": tuple(OUTBOUND_CHECKS),

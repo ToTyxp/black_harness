@@ -19,10 +19,9 @@ import uuid
 
 from scripts.bbx_capture import CaptureWriter, LAYERS, SCHEMA_VERSION, redact_env, redact_secrets, snapshot_codex_home
 from scripts.bbx_capture.capture_schema import REDACTED, _open_parent
-from scripts.bbx_capture.fake_scenario import contract
 from scripts.bbx_capture.fake_upstream import OriginHandler, SocksHandler, write_ports
 from scripts.bbx_capture.rpc_capture import RpcCapture
-from tests.test_v71_pool_and_probes import PoolFixture, legacy_dispatch
+from scripts.bbx_capture.runtime_contract import git_fence
 
 ROOT = Path(__file__).resolve().parents[1]
 WRAPPER = ROOT / "scripts" / "capture-codex-wrapper"
@@ -50,6 +49,8 @@ def init_step_repo(worker):
     git("config", "user.name", "Capture Fixture")
     git("config", "user.email", "capture-fixture@example.invalid")
     git("commit", "--allow-empty", "-m", "base")
+    hooks = ROOT / "plugin" / "runtime" / "hooks"
+    git("config", "core.hooksPath", str(hooks))
     return git
 
 
@@ -334,12 +335,18 @@ class TestFakeScenario(CaptureFixture):
         git = init_step_repo(worker)
         base = git("rev-parse", "HEAD")
         helper = scratch / "bbx-step-git"
-        helper.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> .task-tmp/calls\n'
-                          'exec git --git-dir=.task-tmp/step-repo.git --work-tree=. "$@"\n')
+        git("config", "bbx.moduleId", "demo")
+        git("config", "bbx.mode", "agile")
+        git("config", "bbx.runId", "demo-run")
+        git("config", "bbx.sliceId", "demo")
+        helper.write_bytes((ROOT / "plugin/runtime/bbx-step-git.sh").read_bytes())
         helper.chmod(0o700)
+        self.env.update(HOME=str(self.home), CODEX_BLACKBOX_CONFIG_DIR=str(self.root / "cfg"),
+                        CODEX_BLACKBOX_LOG_DIR=str(self.root / "logs"))
+        scope = {"allowed": ["app/**"], "protected": ["app/protected/**"]}
+        (scratch / "scope.json").write_text(json.dumps(scope))
 
-        overrides = {"state": "input-required", "reason_code": "BLOCKED_ON_DEPENDENCY",
-                     "evidence": "缺少演练输入", "assumptions": ["输入由上游提供"]}
+        overrides = {"state": "blocked", "summary": "缺少演练输入", "assumptions": ["输入由上游提供"]}
         scenario = self.root / "scenario.json"
         scenario.write_text(json.dumps({"counter_file": "counter", "turns": [
             {"events": [{"type": "commit", "files": {"app/split.txt": "split"}, "role": "refactor-split"}]},
@@ -350,69 +357,112 @@ class TestFakeScenario(CaptureFixture):
         ]}))
         self.env["BBX_FAKE_SCENARIO"] = str(scenario)
         output = self.root / "receipt.json"
-        dispatch = {
-            "schema": "bbx.dispatch.v1", "dispatch_id": str(uuid.uuid4()), "module_id": "demo", "task_id": "demo",
-            "base_sha": base, "expected_head_sha": base, "kind": "initial", "codex_session_id": None,
-            "scope": {"allowed": ["app/**"], "protected": ["app/protected/**"]},
-            "context_refs": [], "acceptance_checks": [{"id": "smoke", "criterion": "fixture", "expected": "exit 0"}],
-            "findings": [], "intent": "Fixture exercise", "verify_cmd": "true",
-        }
+        task = {"run_id": "demo-run", "slice_id": "demo", "round_id": "r1", "spec_version": 1,
+                "base_sha": base, "expected_head_sha": base, "scope": scope,
+                "intent": "Fixture exercise", "verify_cmd": "true"}
 
-        def run():
-            prompt = "An unrelated object {}\n```json\n" + json.dumps(dispatch) + "\n```\n"
+        def run(round_id, expected_head):
+            git("config", "bbx.roundId", round_id)
+            task.update(round_id=round_id, expected_head_sha=expected_head)
+            prompt = "An unrelated object {}\n" + json.dumps(task)
             return self.invoke("exec", "--cd", worker, "-o", output, "-", data=prompt.encode(), executable=FAKE)
 
-        self.assert_ok(run())
+        def assert_trailers(round_id, head):
+            git_fence.verify_round_trailers(str(scratch / "step-repo.git"), [head],
+                                            run_id="demo-run", slice_id="demo", round_id=round_id)
+
+        self.assert_ok(run("r1", base))
         head = git("rev-parse", "HEAD")
-        first = json.loads(output.read_text())
-        expected_keys = json.loads((ROOT / "plugin" / "schemas" / "receipt.schema.json").read_text())["required"]
-        self.assertEqual(set(first), set(expected_keys))
-        self.assertEqual(first["commits"], [{"sha": head, "role": "refactor-split", "summary": "Apply rehearsal change"}])
-        self.assertEqual([c["id"] for c in first["verification"]["checks"]], ["smoke"])
-        contract().validate_receipt_envelope(first, expected_dispatch=dispatch, pinned_tip_oid=head, actual_new_commits=[head])
-        self.assertIn("commit", (scratch / "calls").read_text().splitlines())
-        dispatch.update(kind="continuation", codex_session_id=str(uuid.uuid4()), expected_head_sha=head)
-        helper.rename(helper.with_suffix(".sh"))
-        self.assertEqual(run().returncode, 75)
+        self.assertEqual(set(json.loads(output.read_text())), {"state", "summary", "assumptions"})
+        self.assertEqual(json.loads(output.read_text())["state"], "completed")
+        self.assertIn("BBX-Role: refactor-split", git("show", "-s", "--format=%B", head))
+        assert_trailers("r1", head)
+        self.assertEqual(run("r2", head).returncode, 75)
         salvaged = git("rev-parse", "HEAD")
         self.assertNotEqual(salvaged, head)
         self.assertEqual(git("show", f"{salvaged}:app/progress.txt"), "saved")
-        helper.with_suffix(".sh").unlink()
-        dispatch["expected_head_sha"] = salvaged
-        self.assert_ok(run())
-        receipt = json.loads(output.read_text())
-        contract().validate_receipt_envelope(receipt, expected_dispatch=dispatch,
-                                             pinned_tip_oid=salvaged, actual_new_commits=[])
-        self.assertNotEqual(run().returncode, 0)
+        assert_trailers("r2", salvaged)
+        self.assert_ok(run("r3", salvaged))
+        self.assertNotEqual(run("r4", salvaged).returncode, 0)
         self.assertFalse((worker / "app" / "protected").exists())
         self.assertEqual(git("rev-parse", "HEAD"), salvaged)
-        self.assert_ok(run())
-        receipt = json.loads(output.read_text())
-        self.assertEqual({key: receipt[key] for key in overrides}, overrides)
+        self.assert_ok(run("r5", salvaged))
+        self.assertEqual(json.loads(output.read_text()), overrides)
         self.assertEqual((self.root / "counter").read_text(), "5\n")
 
 
-class TestScenarioBridge(PoolFixture, unittest.TestCase):
+_POOL_TURNS = """\
+import asyncio
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from bbx_codex_pool import Broker
+
+async def main(requests):
+    broker = Broker(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]))
+    await broker.rpc.start(broker.executable, broker.home)
+    try:
+        return [await broker.run_turn(request, asyncio.StreamReader()) for request in requests]
+    finally:
+        await broker.rpc.close()
+
+print(json.dumps(asyncio.run(main(json.load(sys.stdin)))))
+"""
+
+
+class TestScenarioPool(CaptureFixture):
+    def setUp(self):
+        super().setUp()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.target = self.root / "worker"
+        self.target.mkdir()
+        self.reader_target = self.root / "review"
+        self.reader_target.mkdir()
+        self.env.update(HOME=str(self.home), CODEX_BLACKBOX_CONFIG_DIR=str(self.root / "cfg"),
+                        CODEX_BLACKBOX_LOG_DIR=str(self.root / "logs"), TMPDIR=str(self.root),
+                        BBX_CAPTURE_TARGET_CODEX=str(FAKE), PYTHONDONTWRITEBYTECODE="1")
+        (self.home / ".env").touch(mode=0o600)
+        (self.home / "config.toml").touch(mode=0o600)
+        (self.home / "catalog_sanitized.json").write_text(json.dumps({"models": []}))
+
+    def turns(self, *requests):
+        messages = [{"cwd": str(self.target if role == "sol" else self.reader_target), "repo": str(self.repo),
+                     "role": role, "prompt": prompt, "output_schema": schema}
+                    for role, prompt, schema in requests]
+        command = [sys.executable, "-B", "-c", _POOL_TURNS, ROOT / "plugin/runtime",
+                   self.env["CODEX_BLACKBOX_CONFIG_DIR"], WRAPPER, self.home]
+        Path(self.env["CODEX_BLACKBOX_CONFIG_DIR"]).mkdir()
+        result = subprocess.run(command, env=self.env, cwd=self.root, text=True, capture_output=True,
+                                input=json.dumps(messages), timeout=35)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def rpc(self, method):
+        return [frame["payload"]["message"] for frame in frames(self.log)
+                if frame["event"] == "rpc_in" and frame["payload"]["method"] == method]
+
     def test_structured_compaction_waits_for_pool_interrupt(self):
-        base = init_step_repo(self.target)("rev-parse", "HEAD")
-        dispatch = {**legacy_dispatch(), "base_sha": base, "expected_head_sha": base}
+        base = "a" * 40
+        task = {"run_id": "compaction", "slice_id": "docs", "round_id": "r1", "spec_version": 1,
+                "base_sha": base, "expected_head_sha": base, "intent": "Test compaction",
+                "scope": {"allowed": ["docs/**"], "protected": []}, "verify_cmd": "true"}
         self.env["BBX_FAKE_SCENARIO"] = json.dumps({"turns": [
             {"final": "ready"},
             {"events": [{"type": "compact", "count": 1}] * 2},
             {"final": "still ready"},
         ]})
-        warmup = self.worker("Warm up app-server")
-        self.assertEqual((warmup.returncode, warmup.stdout), (0, "ready"), warmup.stderr)
-        request = {"cwd": str(self.target), "role": "sol", "prompt": json.dumps(dispatch),
-                   "output_schema": {"type": "object"}}
-        run = self.pool_command("run", input=json.dumps(request))
-        self.assertEqual(run.returncode, 0, run.stderr)
-        result = json.loads(run.stdout)
+        warm, result, followup = self.turns(
+            ("sol", "Warm up app-server", None),
+            ("sol", json.dumps(task), {"type": "object"}),
+            ("sol", "Use the same app-server again", None),
+        )
+        self.assertEqual(warm["final"], "ready")
         self.assertEqual((result["status"], result["anomaly_reason"]), (79, "compaction_escalation"))
         self.assertEqual([msg["params"]["threadId"] for msg in self.rpc("turn/interrupt")], [result["session_id"]])
-
-        followup = self.worker("Use the same app-server again")
-        self.assertEqual((followup.returncode, followup.stdout), (0, "still ready"), followup.stderr)
+        self.assertEqual(followup["final"], "still ready")
         self.assertEqual(len(self.rpc("initialize")), 1)
 
     def test_approvals_review_audit_and_watchdog_exit_codes(self):
@@ -425,30 +475,31 @@ class TestScenarioBridge(PoolFixture, unittest.TestCase):
             ]},
             {"events": [], "final": {"status": "reviewed", "findings": []}},
             {"events": [], "final": "AUDIT_OK"},
-            {"events": [{"type": "review_write", "path": "changed.txt"}]},
+            {"events": [{"type": "approval", "kind": "fileChange",
+                         "params": {"grantRoot": str(self.reader_target)}}]},
             {"events": [{"type": "compact", "count": 1}] * 2},
             {"events": [{"type": "network_error"}]},
         ]})
         self.env["CODEX_MAX_CONSEC_NET_ERRS"] = "4"
-        decisions = self.worker("exercise approvals")
-        self.assertEqual(decisions.returncode, 0, decisions.stderr)
-        accepted, denied, file_change, permissions = json.loads(decisions.stdout)
+        decisions, review, audit, blocked, compaction, reconnect = self.turns(
+            ("sol", "exercise approvals", None),
+            ("reviewer", "Inspect fixture", None),
+            ("plan-audit", "Inspect plan", None),
+            ("reviewer", "Inspect fixture", None),
+            ("sol", "compaction", None),
+            ("sol", "reconnect", None),
+        )
+        self.assertEqual(decisions["status"], 0, decisions)
+        accepted, denied, file_change, permissions = json.loads(decisions["final"])
         self.assertEqual((accepted, denied), ("accepted", "denied"))
         self.assertIn("decision", file_change)
         self.assertEqual(permissions, {"permissions": {}})
-        prompt = self.task("Inspect fixture")
-        review = self.bridge_command("run-reviewer", self.reader_target, prompt)
-        self.assertEqual((review.returncode, json.loads(review.stdout)["status"]), (0, "reviewed"))
-        audit = self.bridge_command("run-plan-audit", self.reader_target, prompt)
-        self.assertEqual((audit.returncode, audit.stdout), (0, "AUDIT_OK"))
+        self.assertEqual((review["status"], json.loads(review["final"])["status"]), (0, "reviewed"))
+        self.assertEqual((audit["status"], audit["final"]), (0, "AUDIT_OK"))
+        self.assertEqual(blocked["status"], 0)
+        self.assertEqual(json.loads(blocked["final"]), [{"decision": "decline"}])
         self.assertEqual(list(self.reader_target.iterdir()), [])
-        blocked = self.bridge_command("run-reviewer", self.reader_target, prompt)
-        self.assertEqual(blocked.returncode, 78, blocked.stderr)
-        self.assertIn("REVIEW_BLOCKED", blocked.stderr)
-        self.assertTrue((self.reader_target / "changed.txt").is_file())
-        for text, expected in (("compaction", 79), ("reconnect", 75)):
-            run = self.worker(text)
-            self.assertEqual(run.returncode, expected, run.stderr)
+        self.assertEqual((compaction["status"], reconnect["status"]), (79, 75))
 
 
 class TestGatewayCapture(CaptureFixture):

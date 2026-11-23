@@ -66,9 +66,8 @@ def audit_bundle(bundle_dir: Path, *, out_dir: Path | None = None, strict: bool 
         evidence.load_events(events, (parent, *children, capture_log, gateway, pool))
         _extra_log(evidence, gateway, "gateway_net", "gateway_log")
         _extra_log(evidence, pool, "codex_rpc", "pool_stderr_log")
-        evidence.artifacts_dir = event_path(bundle_dir, manifest, "artifacts_dir")
-        load_artifacts(evidence, evidence.artifacts_dir)
         transcripts(evidence, parent, children)
+    load_artifacts(evidence, event_path(bundle_dir, manifest, "artifacts_dir") or bundle_dir / "artifacts")
     return _audit(evidence, mode, out_dir if out_dir is not None else bundle_dir, strict)
 
 
@@ -117,6 +116,7 @@ def audit_session(*, transcript: Path, out_dir: Path, subagent_transcripts: list
     evidence.load_events(Path(events_dir) if events_dir is not None else None,
                          (parent, *children, live, out_dir / "capture.jsonl"))
     transcripts(evidence, parent, children)
+    load_artifacts(evidence, Path(events_dir) if events_dir is not None else None)
     _write_capture(evidence, out_dir)
     # A malformed live input leaves its coverage incomplete after normalization.
     if live is None:

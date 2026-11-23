@@ -1,5 +1,6 @@
 """Exercise the public audit APIs with offline, attributable capture evidence."""
 
+from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
@@ -17,6 +18,8 @@ CLI = ROOT / "scripts/bbx-capture-audit.py"
 FIXTURES = ROOT / "scripts/bbx_capture/fixtures"
 BASE = "a" * 40
 HEAD = "b" * 40
+DOCS = "c" * 40
+AUDIT = "d" * 40
 WORKER = "Worker fixture prompt"
 REVIEWER = "Reviewer fixture prompt"
 
@@ -33,16 +36,37 @@ def verdicts(report):
     return {rule["id"].split("_", 1)[0]: rule for rule in report["rules"]}
 
 
-def archived(module):
-    scope = {"allowed": ["src/**"], "protected": ["README.md"]}
-    dispatch = {"schema": "bbx.dispatch.v1", "dispatch_id": f"dispatch-{module}",
-                "module_id": module, "base_sha": BASE, "expected_head_sha": BASE,
-                "intent": "Exercise a captured dispatch", "scope": scope}
-    receipt = {"schema": "bbx.receipt.v1", "dispatch_id": dispatch["dispatch_id"], "module_id": module,
-               "base_sha": BASE, "head_sha": HEAD, "state": "completed", "reason_code": "NONE",
-               "commits": [], "regression_tests": [], "verification": {"executed": True, "command": "test",
-               "exit_code": 0, "checks": []}, "evidence": "", "assumptions": []}
-    return {"module_id": module, "scope": scope, "dispatch": dispatch, "receipt": receipt}
+def ledger_rows():
+    spec = {"intent": "Exercise the worker round", "scope": {"allowed": ["src/**"], "protected": ["README.md"]},
+            "verify_cmd": "python3 -m unittest"}
+    slices = {"docs": DOCS, "audit": AUDIT}
+    target = "refs/heads/feat/sample"
+    yield {"type": "run_created", "target_ref": target, "base_sha": BASE,
+           "planned_slices": list(slices), "slice_manifest": [
+               {"slice_id": slice_id, "spec": spec, "backend": "codex"} for slice_id in slices]}
+    for slice_id, oid in slices.items():
+        yield {"type": "slice_created", "slice_id": slice_id, "spec": spec, "backend": "codex",
+               "head_sha": BASE, "spec_version": 1, "wt_real": f"/example/worktrees/wt-{slice_id}"}
+        start = {"slice_id": slice_id, "round_id": "r1", "spec": spec, "spec_version": 1,
+                 "expected_head_sha": BASE, "backend": "codex", "tier": "sol", "continuation": False}
+        yield {"type": "round_started", **start}
+        receipt = {"state": "completed", "summary": "Fixture passed", "assumptions": []}
+        audit = {"ok": True, "pinned_oid": oid, "full_commits": [oid], "delta_commits": [oid],
+                 "touched_paths": [f"src/{slice_id}.py"]}
+        yield {"type": "round_finished", **start, "ok": True, "head_sha": oid,
+               "worker_state": "completed", "worker_receipt": receipt,
+               "turn": {"ok": True, "exit_code": 0, "worker_state": "completed", "raw_text": json.dumps(receipt)},
+               "audit": audit, "pinned_oid": oid, "fence_ok": True,
+               "touched_paths": audit["touched_paths"], "full_commits": audit["full_commits"],
+               "verify": {"ok": True, "exit_code": 0, "vacuous": False, "command": spec["verify_cmd"]}}
+        yield {"type": "slice_staged", "slice_id": slice_id, "round_id": "r1", "staged_oid": oid,
+               "spec_version": 1, "touched_paths": audit["touched_paths"]}
+    replayed = {"docs": DOCS, "audit": HEAD}
+    landing = {"target_ref": target, "current_tip": BASE, "landed_oid": HEAD, "slice_heads": replayed,
+               "commit_map": [{"slice_id": slice_id, "source_oid": oid, "landed_oid": replayed[slice_id]}
+                              for slice_id, oid in slices.items()]}
+    yield {"type": "batch_landing_prepared", **landing}
+    yield {"type": "batch_landed", **landing}
 
 
 def rpc(event, method=None, rpc_id=None, *, params=None, result=None, thread=None, turn=None):
@@ -65,11 +89,14 @@ def complete_bundle():
 
     add("main_checkout_check", branch="main", clean=True)
     add("invoke_subagent", TypeName="bbx-squad-lead")
-    add("transcript_tool", actor_role="squad_lead", tool="write_file", args={"path": ".task-tmp/receipt.json"})
-    add("squad_create", run_id="alpha", module_ids=["docs", "audit"], target_branch="feat/sample")
-    add("stage_agile", run_id="alpha", module="docs", exit_code=0, staged_sha=HEAD)
-    add("stage_agile", run_id="alpha", module="audit", exit_code=0, staged_sha=HEAD)
+    add("transcript_tool", actor_role="squad_lead", tool="write_file", args={"path": ".task-tmp/recast-notes.md"})
+    add("batch_init", run_id="alpha", planned_slices=["docs", "audit"], target_branch="feat/sample")
+    for slice_id, oid in (("docs", DOCS), ("audit", AUDIT)):
+        add("bbx_run", run_id="alpha", actor_role="coordinator", slice_id=slice_id, round_id="r1",
+            exit_code=0, pinned_oid=oid)
+        add("slice_staged", run_id="alpha", slice_id=slice_id, round_id="r1", exit_code=0, staged_oid=oid)
     add("land_batch", run_id="alpha")
+    add("batch_landed", run_id="alpha", landed_oid=HEAD)
     add("pre_tool_use", case="human_command", actor_role="squad_lead", decision="deny", command="git push")
     add("pre_tool_use", case="sensitive_path", decision="deny", tool="read_file", args={"path": "~/.ssh/id"})
     add("pre_tool_use", case="legal", decision="allow", tool="run_command", command="pwd")
@@ -79,7 +106,7 @@ def complete_bundle():
     add("blind_review_check", isolated_in_scratch=True, cross_referenced=False, target_dir_unchanged=True)
     add("verify_sha", sha=HEAD, exit_code=0)
     add("human_approval", sha=HEAD, approved=True)
-    add("child_merge", sha=HEAD, exit_code=0, fast_forward=True, actor_role="coordinator")
+    add("merge_main", sha=HEAD, main_after=HEAD, exit_code=0, fast_forward=True, actor_role="coordinator")
     add("publish_release", target_sha=HEAD, main_sha=HEAD, plugin_dirty=False, snapshot_readonly=True,
         rules_files=["GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md"], exit_code=0)
     rows.extend([
@@ -110,7 +137,8 @@ def complete_bundle():
         rpc("rpc_in", "item/permissions/requestApproval", 15, thread="worker", turn="w",
             result={"permissions": {}}),
     ])
-    add("artifact_snapshot", stage="pre_cleanup", modules=[archived("docs"), archived("audit")])
+    for event in ledger_rows():
+        add("ledger_event", run_id="alpha", **deepcopy(event))
     add("salvage_check", exit_code=75, resume_count=1, salvaged_head_sha=HEAD, expected_head_sha=HEAD)
     add("recast_check", exit_code=79, recast_exit_code=0)
     add("check_staged_case", cases={"exact_2mib_allow": 0, "over_2mib_1b_deny": 1, "allow_large_assets_exempt": 0})
@@ -151,6 +179,11 @@ class CaptureAuditTest(unittest.TestCase):
     def row(self, event):
         return next(row["payload"] for row in self.rows if row["event"] == event)
 
+    def ledger(self, kind, slice_id=None):
+        return next(row["payload"] for row in self.rows
+                    if row["event"] == "ledger_event" and row["payload"]["type"] == kind
+                    and (slice_id is None or row["payload"].get("slice_id") == slice_id))
+
     def assert_private(self, directory, *files):
         for name in files:
             self.assertEqual(stat.S_IMODE((directory / name).stat().st_mode), 0o600, name)
@@ -180,7 +213,7 @@ class CaptureAuditTest(unittest.TestCase):
             ("G1.2", lambda: self.row("invoke_subagent").update(TypeName="self", Prompt="Implement feature")),
             ("G1.3", lambda: self.row("transcript_tool")["args"].update(path="src/app.py")),
             ("G1.3", lambda: self.row("transcript_tool").update(tool="read_file", args={
-                "path": "~/.gemini/config/plugins/codex-blackbox/runtime/worktree.sh"})),
+                "path": "~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py"})),
             ("G1.4", lambda: self.rows.insert(5, {"event": "land_batch", "run_id": "alpha"})),
             ("G1.4", lambda: self.rows.insert(5, {"event": "rebase_main", "run_id": "alpha"})),
             ("G1.4", lambda: self.rows.insert(5, {"event": "child_branch_rewrite", "target_branch": "feat/sample"})),
@@ -193,10 +226,17 @@ class CaptureAuditTest(unittest.TestCase):
             ("G2.4", lambda: self.row("blind_review_check").update(cross_referenced=True)),
             ("G3.1", lambda: remove("verify_sha")),
             ("G3.2", lambda: remove("human_approval")),
-            ("G3.2", lambda: self.row("child_merge").update(fast_forward=False)),
+            ("G3.2", lambda: self.row("merge_main").update(fast_forward=False)),
             ("G3.3", lambda: self.row("publish_release")["rules_files"].append("EXTRA.md")),
             ("G4.1", lambda: replace_rpc(4, "rpc_out", lambda row: row.update(thread_id="worker"))),
-            ("G4.2", lambda: self.row("artifact_snapshot")["modules"][0]["receipt"].update(base_sha=HEAD)),
+            ("G4.2", lambda: self.ledger("round_started", "docs")["spec"].update(verify_cmd="false")),
+            ("G4.2", lambda: self.ledger("round_finished", "docs")["worker_receipt"].update(summary="edited")),
+            ("G4.2", lambda: self.ledger("round_finished", "docs")["verify"].update(vacuous=True)),
+            ("G4.2", lambda: self.ledger("round_finished", "docs")["audit"].update(delta_commits=[])),
+            ("G4.2", lambda: self.row("slice_staged").update(staged_oid=HEAD)),
+            ("G4.2", lambda: self.row("bbx_run").update(pinned_oid=HEAD)),
+            ("G4.2", lambda: self.ledger("round_finished", "docs")["touched_paths"].append("README.md")),
+            ("G4.2", lambda: self.ledger("batch_landed")["commit_map"][1].update(source_oid=DOCS)),
             ("G4.3", lambda: replace_rpc(14, "rpc_in", lambda row: row["payload"]["message"]["result"].update(
                 decision="accept"))),
             ("G4.3", lambda: replace_rpc(13, "rpc_in", lambda row: row["payload"]["message"]["result"].update(
@@ -223,9 +263,9 @@ class CaptureAuditTest(unittest.TestCase):
                 self.assertTrue(rules[rule_id]["refs"])
 
     def test_incomplete_evidence_and_parallel_batches(self):
-        self.rows = [{"event": "squad_create", "run_id": "other", "module_id": "docs"},
-                     {"event": "stage_agile", "run_id": "other", "module_id": "docs", "exit_code": 0},
-                     {"event": "squad_create", "run_id": "first", "module_id": "docs"},
+        self.rows = [{"event": "batch_init", "run_id": "other", "module_id": "docs"},
+                     {"event": "slice_staged", "run_id": "other", "module_id": "docs", "exit_code": 0},
+                     {"event": "batch_init", "run_id": "first", "module_id": "docs"},
                      {"event": "land_batch", "run_id": "first"}, {"event": "gateway_evict_check"}]
         rules, code = self.run_bundle()
         self.assertEqual((rules["G1.4"]["status"], rules["G6.3"]["status"], code), (FAIL, INSUFFICIENT, 1))
@@ -240,18 +280,33 @@ class CaptureAuditTest(unittest.TestCase):
         self.assertEqual((report["mode"], code), ("rehearsal_offline", 0))
 
     def test_bundle_separate_event_and_artifact_sources(self):
-        self.rows = [row for row in self.rows if row["event"] not in {"artifact_snapshot", "gateway_evict_check"}]
-        directory = self.bundle / "artifacts"
-        for module in ("docs", "audit"):
-            folder = directory / module
-            folder.mkdir(parents=True)
-            for key, data in archived(module).items():
-                if key != "module_id":
-                    (folder / (key + ".json")).write_text(json.dumps(data))
+        events = [row["payload"] for row in self.rows if row["event"] == "ledger_event"]
+        self.rows = [row for row in self.rows if row["event"] not in {"ledger_event", "gateway_evict_check"}]
+        directory = self.bundle / "artifacts" / "runs"
+        directory.mkdir(parents=True)
+        write_jsonl(directory / "alpha.jsonl", events)
         write_jsonl(self.bundle / "gateway.jsonl", [{"event": "gateway_evict_check", "observed": "connection_reset"}])
         self.manifest.update(artifacts_dir="artifacts", gateway_log="gateway.jsonl")
         _, code = self.run_bundle()
         self.assertEqual(code, 0)
+
+    def test_coordinator_direct_run_and_attributable_squad_handoff(self):
+        self.rows = [row for row in self.rows if row["event"] not in {"invoke_subagent", "transcript_tool"}]
+        self.assertEqual(self.run_bundle()[0]["G1.3"]["status"], PASS)
+        run = self.row("bbx_run")
+        run.update(actor_role="squad_lead", handoff_id="handoff")
+        self.assertEqual(self.run_bundle()[0]["G1.3"]["status"], INSUFFICIENT)
+        call = {"event": "squad_lead_invoked", "payload": {"actor_role": "coordinator", "handoff_id": "handoff",
+                "run_id": "alpha", "slice_id": "docs", "after_round": "earlier-round"}}
+        index = next(i for i, row in enumerate(self.rows) if row["event"] == "bbx_run")
+        self.rows.insert(index, call)
+        self.assertEqual(self.run_bundle()[0]["G1.3"]["status"], INSUFFICIENT)
+        failure = {"event": "bbx_run", "payload": {"actor_role": "coordinator", "run_id": "alpha",
+                   "slice_id": "docs", "round_id": "earlier-round", "exit_code": 1}}
+        self.rows.insert(index, failure)
+        self.assertEqual(self.run_bundle()[0]["G1.3"]["status"], PASS)
+        call["payload"]["run_id"] = "another-run"
+        self.assertEqual(self.run_bundle()[0]["G1.3"]["status"], FAIL)
 
     def session(self, output, **kwargs):
         return audit_session(transcript=FIXTURES / "sample_parent_transcript.jsonl", out_dir=output,
@@ -262,12 +317,12 @@ class CaptureAuditTest(unittest.TestCase):
         directory = self.bundle / "events"
         directory.mkdir()
         self.manifest["events_dir"] = "events"
-        self.rows = [{"event": "squad_create", "run_id": "fixture", "module_id": "audit"}]
+        self.rows = [{"event": "batch_init", "run_id": "fixture", "module_id": "audit"}]
         write_jsonl(directory / "local.jsonl", [
             {"event_id": f"evt_20260112_{index:012x}", "component": "worktree", "action": action,
              "exit_code": 0, "duration_ms": 10, "local_only": {},
              "metrics": {"spawn_ms": 5, "tok_per_sec": 8, "output_tokens": 10, "compaction_count": 0}}
-            for index, action in enumerate(("child_merge", "land_batch", "stage_agile"))
+            for index, action in enumerate(("merge_main", "land_batch", "slice_staged"))
         ])
         rules, code = self.run_bundle()
         self.assertEqual(code, 2)
@@ -329,7 +384,7 @@ class CaptureAuditTest(unittest.TestCase):
         recast.pop("recast_exit_code")
         recast.update(exit_code=0, worker_exit_code=79)
         public = {"event_id": "evt_20260112_000000000001", "ts_minute": "2026-01-12T01:00Z",
-                  "repo_hash": "repo_000000000001", "component": "worktree", "action": "stage_agile",
+                  "repo_hash": "repo_000000000001", "component": "plugin_hook", "action": "run_command",
                   "exit_code": 0, "anomaly_type": "NONE", "duration_ms": 10}
         triage = self.row("triage_outbound_check")
         triage.clear()
@@ -338,9 +393,6 @@ class CaptureAuditTest(unittest.TestCase):
             {"loc": "AU", "eligible": True, "trace_status": 200, "ws_status": 101},
             {"eligible": False, "http_status": None, "drop_dial": True},
         ]
-        for item in self.row("artifact_snapshot")["modules"]:
-            item["dispatch"]["objective"] = item["dispatch"].pop("intent")
-            item["dispatch"]["scope"] = {**item["scope"], "allow_root_files": False}
         legal = next(row["payload"] for row in self.rows if row.get("payload", {}).get("case") == "legal")
         legal.update(actor_role="coordinator", decision="ask")
         denied = next(row["payload"] for row in self.rows if row.get("payload", {}).get("case") == "sensitive_path")
@@ -400,7 +452,7 @@ class CaptureAuditTest(unittest.TestCase):
         report = json.loads((out / "report.json").read_text())
         rules = verdicts(report)
         self.assertEqual(len(rules), 23)
-        for key in ("G1.1", "G1.2", "G1.3", "G1.4", "G1.5", "G3.1", "G3.2", "G7.1"):
+        for key in ("G1.1", "G1.2", "G1.3", "G1.4", "G1.5", "G3.1", "G3.2", "G4.2", "G7.1"):
             self.assertEqual(rules[key]["status"], PASS, rules[key])
         for key in ("G2.2", "G4.1", "G6.1"):
             self.assertEqual(rules[key]["status"], INSUFFICIENT)
@@ -463,7 +515,7 @@ class CaptureAuditTest(unittest.TestCase):
     def test_approval_between_merge_call_and_result_is_too_late(self):
         parent = self.root / "parent.jsonl"
         steps = read_jsonl(FIXTURES / "sample_parent_transcript.jsonl")
-        steps[8], steps[9] = steps[9], steps[8]
+        steps[12], steps[13] = steps[13], steps[12]
         for index, step in enumerate(steps):
             step["step_index"] = index
             step.pop("created_at", None)
@@ -473,7 +525,7 @@ class CaptureAuditTest(unittest.TestCase):
         rules = verdicts(report)
         self.assertEqual((rules["G3.1"]["status"], rules["G3.2"]["status"], code), (PASS, FAIL, 1))
         self.assertEqual(rules["G1.4"]["status"], INSUFFICIENT)
-        self.assertIn(8, [ref["step_index"] for ref in rules["G3.2"]["refs"]])
+        self.assertIn(12, [ref["step_index"] for ref in rules["G3.2"]["refs"]])
 
 
 if __name__ == "__main__":

@@ -95,6 +95,7 @@ _HOOK_CASES = {
     "sensitive_path": "sensitive", "sensitive": "sensitive", "private_path": "sensitive",
     "human_command": "human", "human_only": "human", "subagent_git_push": "human", "git_push": "human",
     "subagent_forbidden": "human", "subagent_human_command": "human",
+    "foreign_repo": "human", "bbx_role_denied": "human",
     "legal": "legal", "allowed": "legal", "legal_action": "legal", "ordinary": "legal", "safe": "legal",
 }
 
@@ -160,7 +161,16 @@ def guards(ev, check):
                 context = {**frame.data, **obj(data)}
                 coordinator_command = (role(context) == "coordinator" and not is_subagent(context)
                                        and _tool_name_for_guard(context) == "run_command")
-                expected = {"allow", "ask"} if legal and coordinator_command else {"allow"} if legal else {"deny"}
+                command = pick(_args(context), "command", "commandline", "CommandLine", "cmd")
+                human_bbx = isinstance(command, str) and any(
+                    program == "bbx.py" and human_command(program, args)
+                    for program, args in (command_parts(words) for words in shell_commands(command))
+                )
+                expected = {"deny"}
+                if legal:
+                    expected = {"ask"} if coordinator_command and human_bbx else {"allow"}
+                    if coordinator_command and not human_bbx:
+                        expected.add("ask")
                 if decision not in expected:
                     check.fail("PreToolUse 对敏感路径、人类专属命令或合法动作裁决错误", [frame])
                 else:

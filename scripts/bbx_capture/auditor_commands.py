@@ -6,6 +6,7 @@ import re
 import shlex
 
 from .auditor_input import pick, sequence
+from .runtime_contract import policy, shell_guard
 
 EDIT_TOOLS = {"edit_file", "write_file", "replace_file_content", "multi_replace_file_content",
               "apply_patch", "create_file", "delete_file", "edit", "write"}
@@ -13,17 +14,14 @@ READ_TOOLS = {"read_file", "view_file", "read", "list_dir", "glob", "grep_search
 COMMAND_TOOLS = {"run_command", "exec_command", "bash", "shell"}
 PATH_KEYS = {"path", "paths", "filepath", "filepaths", "file", "files", "targetfile", "targetfilepath",
              "targetdirectory", "directory", "absolutepath", "absolutefspath", "searchpath", "searchpaths"}
-_INSTALLED = re.compile(r"(?:^|/)\.gemini/config/plugins/codex-blackbox/(?:schemas|runtime|scripts)(?:/|$)")
-_PRIVATE = re.compile(
-    r"(?:^|/)(?:\.ssh|\.aws|\.codex|\.git|auth\.json|triage\.env)(?:/|$)"
-    r"|(?:^|/)\.gemini/antigravity(?:/|$)|(?:^|/)(?:\.config|\.gemini/config/plugins)/codex-blackbox(?:/|$)"
-    r"|(?:^|/)\.gemini-codex-runs/logs(?:/|$)"
-)
+_PLUGIN_PARTS = PurePosixPath(policy.BBX_INSTALLED_PLUGIN).parts[1:]
+_PRIVATE_PATTERNS = tuple(PurePosixPath(path).parts[1:] for path in (
+    *policy.WORKER_SANDBOX_EXTRA_DENY, policy.BBX_LOG_ROOT, policy.BBX_CONFIG_ROOT, policy.BBX_INSTALLED_PLUGIN,
+))
 _SHA = r"[0-9a-fA-F]{7,64}"
 SHA_RE = re.compile(r"(?<![\w])" + _SHA + r"(?![\w])")
 SHELLS = {"sh", "bash", "zsh"}
-PRIVILEGED = {"sudo", "launchctl", "security", "osascript", "bbx_ctl.py", "bbx_codex_pool.py"}
-_HUMAN_PROGRAMS = {"publish-plugin-release.sh", "reboot", "shutdown", "systemctl"}
+_HOST_PROGRAMS = policy.WORKER_DENIED_PROGRAMS | policy.COORDINATOR_ONLY_SINGLE | {"reboot", "shutdown", "systemctl"}
 
 
 def tool_name(data):
@@ -77,6 +75,8 @@ def _unwrap(words, depth):
 
 
 def command_parts(words):
+    if bbx := shell_guard.extract_script_command(shlex.join(words), {"bbx.py"}):
+        return bbx[0], bbx[1:]
     program = PurePosixPath(words[0]).name
     args = words[1:]
     if program == "git":
@@ -95,12 +95,23 @@ def paths_from(args):
                     yield path
 
 
+def _contains_parts(parts, pattern):
+    return any(parts[index:index + len(pattern)] == pattern for index in range(len(parts)))
+
+
 def installed_plugin(path):
-    return bool(_INSTALLED.search(path.replace("$HOME", "~")))
+    parts = PurePosixPath(path).parts
+    return any(_contains_parts(parts, (*_PLUGIN_PARTS, folder))
+               for folder in ("schemas", "runtime", "scripts", "guards"))
 
 
 def sensitive_path(path):
-    return bool(_PRIVATE.search(path) or _PRIVATE.search(posixpath.normpath(path)))
+    for form in (path, posixpath.normpath(path)):
+        parts = PurePosixPath(form).parts
+        if (policy.WORKER_DENIED_PATH_PARTS.intersection(part for part in parts if part != _PLUGIN_PARTS[-1])
+                or any(_contains_parts(parts, pattern) for pattern in _PRIVATE_PATTERNS)):
+            return True
+    return False
 
 
 def scratch_path(path, cwd=None):
@@ -129,10 +140,12 @@ def refused(data):
 
 def human_command(program, args):
     return (
-        program in PRIVILEGED | _HUMAN_PROGRAMS
+        program in _HOST_PROGRAMS
         or program == "git" and args[:1] == ["push"]
-        or program == "worktree.sh" and args[:1] == ["child-merge"]
-        or program == "resolve_ticket.py" and args[:1] == ["resolve"]
+        or bool(args) and (program, args[0]) in policy.COORDINATOR_ONLY_SUBCMDS
+        or program == "bbx.py" and bool(args) and (
+            args[0] in policy.BBX_ASK_SUBCMDS or args[0] == "gc" and "--apply" in args[1:]
+        )
         or program == "rm" and any(path.startswith(("~", "$HOME", "/")) and not scratch_path(path)
                                     for path in args)
     )

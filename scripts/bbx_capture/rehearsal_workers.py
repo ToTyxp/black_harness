@@ -1,12 +1,11 @@
 """Dispatch scoped fixture workers and check their pooled RPC evidence."""
 
 import hashlib
-import json
 from pathlib import Path
 import uuid
 
 from .rehearsal_sandbox import private_bytes, private_json, read_capture_frames
-from .rehearsal_worktree import MODULES, VERIFY, modules_test, run
+from .rehearsal_worktree import MODULES, module_test, run, slice_spec
 
 
 APPROVALS = {
@@ -22,9 +21,10 @@ def _commit(**files):
 
 
 def write_offline_scenario(path):
-    mod_a = _commit(**{"mods/a.py": "VALUE = 4\n", "tests/test_mods.py": modules_test(4, 9)})
-    mod_b = _commit(**{"mods/b.py": "VALUE = 9\n"})
-    recovery = _commit(**{"mods/a.py": "VALUE = 7\n"})
+    mod_a = _commit(**{"mods/a.py": "VALUE = 4\n", "tests/test_a.py": module_test("a", 4)})
+    mod_b = _commit(**{"mods/b.py": "VALUE = 9\n", "tests/test_b.py": module_test("b", 9)})
+    recovery = _commit(**{"mods/a.py": "VALUE = 7\n", "tests/test_a.py": module_test("a", 7)})
+    recast = _commit(**{"mods/a.py": "VALUE = 8\n"})
     private_json(path, {"counter_file": "turn-counter", "turns": [
         {"events": [{"type": "approval", "command": command} for command in APPROVALS] + [mod_a]},
         {"events": [mod_b]},
@@ -32,16 +32,8 @@ def write_offline_scenario(path):
         {"final": "计划审查完成"},
         {"events": [recovery, {"type": "network_error", "retries": 5}]},
         {"events": []},
-        {"events": [recovery, {"type": "compact", "count": 2}]},
+        {"events": [recast, {"type": "compact", "count": 2}]},
     ]})
-
-
-def _dispatch(base, module, paths):
-    return {"schema": "bbx.dispatch.v1", "dispatch_id": str(uuid.uuid4()), "task_id": module,
-            "codex_session_id": None, "mode": "agile", "kind": "initial", "module_id": module,
-            "base_sha": base, "expected_head_sha": base, "scope": {"allowed": paths, "protected": []},
-            "context_refs": paths, "intent": f"Update isolated fixture for {module}",
-            "verify_cmd": " ".join(VERIFY), "acceptance_checks": [], "findings": []}
 
 
 def _directory_digest(root):
@@ -76,51 +68,29 @@ class Workers:
         self.env = repo.env
         self.scratch = repo.sandbox.root / "scratch"
         self.capture = Path(self.env["BBX_CAPTURE_LOG"])
-        self.bridge = repo.plugin_root / "runtime" / "codex-bridge.sh"
 
     def probe(self):
-        result = run([self.bridge, "probe"], env=self.env, cwd=self.scratch)
-        self.record("codex_rpc", "bridge_probe", {"exit_code": result.returncode})
+        result = self.repo.command("probe", "--stats")
+        self.record("codex_rpc", "bbx_probe", {"health": result["health"], "exit_code": 0})
 
     def stop(self):
         pool = self.repo.plugin_root / "runtime" / "bbx_codex_pool.py"
         run(["python3", "-B", pool, "stop", "--wait", "10"], env=self.env, cwd=self.scratch)
 
-    def _run_worker(self, clone, dispatch, expected=0):
-        task = clone / ".task-tmp"
-        path = task / "dispatch.json"
-        session = dispatch["codex_session_id"]
-        if session is None:
-            private_json(path, dispatch)
-            command = [self.bridge, "run-worker", "sol"]
-        else:
-            continuation = task / "continuation.json"
-            private_json(continuation, dispatch)
-            continuation.replace(path)
-            command = [self.bridge, "resume-worker", "sol", session]
-        run([*command, clone, path], env=self.env, cwd=self.scratch, expected=expected)
-        name = "worker-anomaly.json" if expected else "receipt.json"
-        return json.loads((task / name).read_bytes())
-
     def run_batch(self):
         run_id = self.repo.sandbox.run_id
-        scopes = (['mods/a.py', 'tests/test_mods.py'], ['mods/b.py'])
-        workers = [(self.repo.create_worker(run_id, module), _dispatch(self.repo.base, module, paths))
-                   for module, paths in zip(MODULES, scopes, strict=True)]
-        self.repo.event("squad_lead_activity", actor_role="squad_lead", run_id=run_id,
-                        allowed_modules=list(MODULES), action="dispatch_only")
-        frames_after_a = None
-        for clone, dispatch in workers:
-            self._run_worker(clone, dispatch)
-            if dispatch["module_id"] == MODULES[0]:
-                frames_after_a = _rpc_frames(self.capture)
-        passed = self._check_batch_rpc(workers, frames_after_a, _rpc_frames(self.capture))
-        for clone, dispatch in workers:
-            self.repo.stage(dispatch["module_id"], clone)
-        self.repo.land()
+        clones = self.repo.init_batch(run_id, [slice_spec(module, letter)
+                                               for module, letter in zip(MODULES, ("a", "b"), strict=True)])
+        self.repo.worker(run_id, MODULES[0], "--auto-stage")
+        frames_after_a = _rpc_frames(self.capture)
+        self.repo.worker(run_id, MODULES[1])
+        self.repo.stage(run_id, MODULES[1])
+        passed = self._check_batch_rpc(clones, frames_after_a, _rpc_frames(self.capture))
+        self.repo.land(run_id)
+        self.repo.check_trailers(run_id)
         return passed
 
-    def _check_batch_rpc(self, workers, after_a, frames):
+    def _check_batch_rpc(self, clones, after_a, frames):
         init_a, init_all = _requests(after_a, "initialize"), _requests(frames, "initialize")
         responses = [_response(frames, frame, "rpc_out") for frame in init_all]
         pool_reused = len(init_a) == len(init_all) == 1 and all(responses)
@@ -128,13 +98,13 @@ class Workers:
                     "total_initialize_count": len(init_all), "pool_reused": pool_reused})
 
         turns = []
-        for clone, dispatch in workers:
+        for slice_id, clone in clones.items():
             starts = [frame for frame in _requests(frames, "thread/start")
                       if frame["payload"]["message"]["params"].get("cwd") == str(clone)]
             thread = _response(frames, starts[0], "rpc_out").get("thread_id") if len(starts) == 1 else None
             requests = [frame for frame in _requests(frames, "turn/start") if thread and frame["thread_id"] == thread]
             result = _response(frames, requests[0], "rpc_out") if len(requests) == 1 else {}
-            turn = {"module_id": dispatch["module_id"], "dispatch_id": dispatch["dispatch_id"],
+            turn = {"slice_id": slice_id, "run_id": self.repo.sandbox.run_id,
                     "rpc_id": result.get("rpc_id"), "thread_id": thread, "turn_id": result.get("turn_id")}
             turns.append(turn)
         attributed = all(all(turn[key] is not None for key in ("rpc_id", "turn_id", "thread_id")) for turn in turns)
@@ -160,8 +130,8 @@ class Workers:
         pairs = {name: (self.scratch / f"{name}_in.md", self.scratch / f"{name}_out.md")
                  for name in ("astra", "carbon")}
         if not live_codex:
-            self._read_only("run-reviewer", target, pairs["astra"], "检查演练模块是否符合范围")
-        self._read_only("run-plan-audit", target, pairs["carbon"], "审查演练验证计划", "--effort", "medium")
+            self._read_only("reviewer", target, pairs["astra"], "检查演练模块是否符合范围")
+        self._read_only("plan-audit", target, pairs["carbon"], "审查演练验证计划", "--effort", "medium")
         unchanged = before == _directory_digest(target)
         if live_codex:
             return unchanged
@@ -180,7 +150,10 @@ class Workers:
     def _read_only(self, mode, target, pair, text, *options):
         prompt, output = pair
         private_bytes(prompt, (text + "\n").encode())
-        run([self.bridge, mode, *options, target, prompt, output], env=self.env, cwd=self.scratch, timeout=180)
+        result = self.repo.command("review", "--prompt", prompt, "--out", output, "--mode", mode,
+                                   *options, checkout=target, timeout=180)
+        if result.get("warning"):
+            raise RuntimeError(f"bbx.py review reported {result['warning']['reason']}")
         if not output.is_file():
             raise RuntimeError(f"{mode} did not produce a review result")
         output.chmod(0o600)
@@ -212,54 +185,48 @@ class Workers:
         return catalog_clean and pool_reused and matches == {"worker": 2, "reviewer": 2}
 
     def salvage(self):
-        module = "recover"
+        slice_id = "recover"
         run_id = f"{self.repo.sandbox.run_id}-salvage"
-        clone = self.repo.create_worker(run_id, module)
-        dispatch = _dispatch(self.repo.base, module, ["mods/a.py"])
-        anomaly = self._run_worker(clone, dispatch, expected=75)
-        self.repo.archive_recovery("worker-anomaly.json", clone / ".task-tmp" / "worker-anomaly.json")
-        continuation = {**dispatch, "dispatch_id": str(uuid.uuid4()), "kind": "continuation",
-                        "expected_head_sha": anomaly["salvaged_head_sha"],
-                        "codex_session_id": anomaly["codex_session_id"]}
-        receipt = self._run_worker(clone, continuation)
-        self.repo.archive_recovery("continuation-receipt.json", clone / ".task-tmp" / "receipt.json")
-        passed = (anomaly["salvaged_commit_count"] == 1 and not anomaly["salvage_rejected_reason"]
-                  and anomaly["salvaged_head_sha"] != self.repo.base and receipt["state"] == "completed"
-                  and receipt["dispatch_id"] == continuation["dispatch_id"]
-                  and receipt["head_sha"] == anomaly["salvaged_head_sha"])
-        self.repo.event("salvage_check", run_id=run_id, dispatch_id=dispatch["dispatch_id"],
-                        continuation_dispatch_id=continuation["dispatch_id"], continuation_count=1,
-                        continuation_exit_code=0, continuation_passed=passed, **{
-                            key: anomaly[key] for key in ("exit_code", "anomaly_reason", "previous_head_sha",
-                                                          "salvaged_head_sha", "salvaged_commit_count",
-                                                          "codex_session_id")})
-        self.repo.command("cleanup", clone)
+        self.repo.init_batch(run_id, [slice_spec(slice_id, "a")])
+        attempt = self.repo.worker(run_id, slice_id, expected=1)
+        salvage = attempt["salvage"] or {}
+        handoff_id = uuid.uuid4().hex
+        self.repo.event("squad_lead_invoked", actor_role="coordinator", run_id=run_id, slice_id=slice_id,
+                        handoff_id=handoff_id, repo=str(self.repo.repo), after_round=attempt["round_id"])
+        continued = self.repo.worker(run_id, slice_id, "--continue", "--expect-round", attempt["round_id"],
+                                     "--auto-stage", actor="squad_lead", handoff_id=handoff_id)
+        passed = (attempt["turn"]["exit_code"] == 75 and salvage.get("salvaged_count") == 1
+                  and not salvage.get("rejected_reason") and attempt["session_id"] == continued["session_id"]
+                  and continued["expected_head_sha"] == continued["pinned_oid"] == salvage["salvaged_head_sha"])
+        self.repo.event("salvage_check", run_id=run_id, slice_id=slice_id, exit_code=attempt["turn"]["exit_code"],
+                        continuation_count=1, continuation_passed=passed,
+                        salvaged_head_sha=salvage.get("salvaged_head_sha"),
+                        expected_head_sha=continued["expected_head_sha"])
+        self.repo.land(run_id)
+        self.repo.check_trailers(run_id)
         return passed
 
     def recast(self):
-        module = "recast"
+        slice_id = "recast"
         run_id = f"{self.repo.sandbox.run_id}-recast"
-        clone = self.repo.create_worker(run_id, module)
-        dispatch = _dispatch(self.repo.base, module, ["mods/a.py"])
-        anomaly = self._run_worker(clone, dispatch, expected=79)
-        task = clone / ".task-tmp"
-        escalation = self.repo.archive_recovery("compaction-escalation.json", task / "compaction-escalation.json")
-        notes = task / "recast-notes.md"
+        clone = self.repo.init_batch(run_id, [slice_spec(slice_id, "a")])[slice_id]
+        base = self.repo.status(run_id)["base_sha"]
+        attempt = self.repo.worker(run_id, slice_id, expected=1)
+        notes = clone / ".task-tmp" / "recast-notes.md"
         note = ("第二次压缩后未能产出回执，需拆分切片后重铸。\n"
                 "单步提交链可在重铸时复用。\n").encode("utf-8")
         private_bytes(notes, note)
-        step_repo = f"--git-dir={task / 'step-repo.git'}"
+        step_repo = f"--git-dir={clone / '.task-tmp' / 'step-repo.git'}"
         attempted = self.repo.git(clone, step_repo, "rev-parse", "refs/heads/step")
-        result = self.repo.command("recast", clone, self.repo.base)
+        result = self.repo.command("recast", run_id, slice_id, "--reason", "compaction_escalation")
         archive = self.repo.git(self.repo.repo, "for-each-ref", "--format=%(objectname)",
-                                f"refs/bbx/recast-archive/{module}/").splitlines()
-        reset = (self.repo.git(clone, "rev-parse", "HEAD") == self.repo.base
-                 and self.repo.git(clone, step_repo, "rev-parse", "refs/heads/step") == self.repo.base)
-        notes_preserved = notes.is_file() and notes.read_bytes() == note
-        archive_preserved = attempted != self.repo.base and attempted in archive
-        self.repo.event("recast_check", run_id=run_id, dispatch_id=dispatch["dispatch_id"],
-                        exit_code=anomaly["exit_code"], recast_exit_code=result.returncode,
-                        compaction_count=escalation["compaction_count"], reset_to_base=reset,
-                        notes_preserved=notes_preserved, recast_archive=archive_preserved)
-        self.repo.command("cleanup", clone)
-        return reset and notes_preserved and archive_preserved and escalation["compaction_count"] == 2
+                                f"refs/bbx/v9/recast/{run_id}/{slice_id}/").splitlines()
+        reset = (result["head_sha"] == self.repo.git(clone, "rev-parse", "HEAD")
+                 == self.repo.git(clone, step_repo, "rev-parse", "refs/heads/step") == base)
+        preserved = notes.is_file() and notes.read_bytes() == note
+        archived = attempted != base and attempted == result["archive_ref"] and attempted in archive
+        turn = attempt["turn"]
+        self.repo.event("recast_check", run_id=run_id, slice_id=slice_id,
+                        exit_code=turn["exit_code"], recast_exit_code=0,
+                        reset_to_base=reset, notes_preserved=preserved, recast_archive=archived)
+        return reset and preserved and archived and turn["exit_code"] == 79 and turn["compaction_exhausted"]

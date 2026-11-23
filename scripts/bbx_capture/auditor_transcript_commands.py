@@ -1,41 +1,30 @@
 """Extract lifecycle evidence from recorded command calls and results."""
 
 from pathlib import PurePosixPath
+import json
 import posixpath
 import re
 
 from .auditor_commands import SHA_RE, command_parts, shell_commands
-from .auditor_input import pick
+from .auditor_input import obj, pick
+from .runtime_contract import policy, shell_guard
 
 
-_STAGE = re.compile(r"\bSTAGED_AGILE=([a-fA-F0-9]{7,64})\b")
 _VERIFIED = re.compile(r"\b(?:VERIFIED_SHA|VERIFY_SHA)=([a-fA-F0-9]{7,64})\b")
-_MERGED = re.compile(r"\bMERGED_MAIN=([a-fA-F0-9]{7,64})\b")
 
 
 def operations(tool):
+    if bbx := bbx_command(tool["command"]):
+        operation = _bbx_operation(bbx[0], bbx[1:])
+        if operation and (repo := operation[1].get("repo")):
+            operation[1]["repo"] = posixpath.normpath(posixpath.join(tool["cwd"], repo))
+        return [operation] if operation else []
     operations = []
     for words in shell_commands(tool["command"]):
         program, args = command_parts(words)
         if not args:
             continue
         first, *tail = args
-        if program == "worktree.sh":
-            if first == "child-create" and len(tail) >= 2:
-                operations.append(("child_create", {"repo": tail[0], "target_branch": tail[1]}))
-            if first == "create" and len(tail) >= 3:
-                operations.append(("squad_create", {"repo": tail[0], "run_id": tail[1], "module_id": tail[2],
-                                                     "target_branch": _option(tail, "--target-branch")}))
-            if first == "stage-agile" and len(tail) >= 2:
-                wt_arg = tail[1] if not tail[1].startswith("$") else (tool["cwd"] or tail[1])
-                wt_path = PurePosixPath(wt_arg)
-                inferred_run = wt_path.parent.name if wt_path.name.startswith("wt-") and wt_path.parent.name else None
-                operations.append(("stage_agile", {"wt": wt_arg, "module_id": tool["module_id"],
-                                                     "run_id": _option(tail, "--run-id") or inferred_run}))
-            if first == "land-batch" and len(tail) >= 2:
-                operations.append(("land_batch", {"target_branch": tail[1], "run_id": _option(tail, "--run-id")}))
-            if first == "child-merge" and len(tail) >= 3:
-                operations.append(("child_merge", {"target_branch": tail[1], "sha": tail[2]}))
         if program == "git":
             cwd = _option(words, "-C") or tool["cwd"]
             cwd = posixpath.normpath(posixpath.join(tool["cwd"], cwd)) if cwd != tool["cwd"] else cwd
@@ -59,6 +48,35 @@ def operations(tool):
     return operations
 
 
+def bbx_command(command):
+    return shell_guard.extract_script_command(command, {"bbx.py"})[1:]
+
+
+def _bbx_operation(action, args):
+    options, operands = shell_guard.bbx_command_operands(args, allow_abbreviations=True)
+    if options is None or (action != "probe" and not operands):
+        return None
+    data = {"repo": operands[0]} if operands else {}
+    if action in {"child-create", "merge-main"} and len(operands) >= 2:
+        data["target_branch"] = operands[1]
+        if action == "child-create":
+            return "child_create", data
+        if len(operands) >= 3:
+            return "merge_main", {**data, "sha": operands[2]}
+    if action == "batch-init":
+        return "batch_init", {**data, "run_id": options.get("--run-id"),
+                              "target_branch": options.get("--branch")}
+    if action in {"run", "stage", "recast"} and len(operands) >= 3:
+        return {"run": "bbx_run", "stage": "slice_staged", "recast": "bbx_recast"}[action], {
+            **data, "run_id": operands[1], "slice_id": operands[2],
+        }
+    if action == "land-batch" and len(operands) >= 2:
+        return "land_batch", {**data, "run_id": operands[1]}
+    if action in policy.BBX_AUTO_ALLOW_SUBCMDS | policy.BBX_ASK_SUBCMDS:
+        return "bbx_operation", {**data, "subcommand": action}
+    return None
+
+
 def _option(args, flag):
     for index, arg in enumerate(args):
         if arg.startswith(flag + "="):
@@ -66,6 +84,68 @@ def _option(args, flag):
         if arg == flag and index + 1 < len(args):
             return args[index + 1]
     return None
+
+
+def _bbx_result(result):
+    for value in (result, obj(result.get("stdout")), obj(result.get("output"))):
+        if type(value.get("ok")) is bool:
+            return value
+    for line in result["text"].splitlines():
+        if line.lstrip().startswith("{"):
+            try:
+                data = obj(json.loads(line))
+                if type(data.get("ok")) is bool:
+                    return data
+            except ValueError:
+                continue
+    return {}
+
+
+def _completed_bbx(emit, event, data, result, branches):
+    value = _bbx_result(result)
+    code = result["exit_code"]
+    if not value or code not in (None, 0, 1) or result.get("decision") == "deny":
+        return False
+    ok = value["ok"]
+    rc = 0 if ok else 1
+    if code is not None and code != rc:
+        return False
+    if event == "child_create" and ok:
+        path = value.get("child_wt")
+        if isinstance(path, str) and path.startswith("/") and path != data["repo"]:
+            branches[path] = data["target_branch"]
+            emit(event, {**data, "worktree": path, "base_sha": value.get("base_sha")})
+            return True
+    elif event == "batch_init" and ok:
+        state = obj(value.get("run"))
+        run_id = value.get("run_id")
+        if run_id == state.get("run_id") and data.get("run_id") in (None, run_id):
+            emit(event, {**data, "run_id": run_id, "target_ref": state.get("target_ref"),
+                         "planned_slices": state.get("planned_slices"), "exit_code": rc})
+    elif event in {"bbx_run", "slice_staged", "land_batch", "bbx_recast"}:
+        if value.get("run_id") != data["run_id"] or (
+            "slice_id" in data and value.get("slice_id") != data["slice_id"]
+        ):
+            return False
+        details = {**data, "exit_code": rc, "round_id": value.get("round_id")}
+        if event == "bbx_run":
+            emit(event, {**details, "pinned_oid": value.get("pinned_oid"),
+                         "reason": value.get("reason"), "continuation": value.get("continuation")})
+        if event in {"bbx_run", "slice_staged"} and ok and value.get("staged") is True:
+            emit("slice_staged", {**details, "staged_oid": value.get("staged_oid")})
+        if event == "land_batch" and ok:
+            emit("batch_landed", {**details, "landed_oid": value.get("landed_oid"),
+                                  "target_ref": value.get("target_ref")})
+        if event == "bbx_recast" and ok:
+            emit(event, {**details, "head_sha": value.get("head_sha")})
+    elif event == "merge_main":
+        after = value.get("main_after")
+        emit(event, {**data, "main_after": after, "exit_code": rc,
+                     "fast_forward": ok and after == data["sha"] and isinstance(value.get("main_before"), str)},
+             start=True)
+    elif event == "bbx_operation" and ok:
+        emit(event, {**data, "exit_code": rc})
+    return False
 
 
 def completed(emit, operations, tool, result, shas, branches):
@@ -77,12 +157,9 @@ def completed(emit, operations, tool, result, shas, branches):
         head = match[1]
     host_observed = False
     for event, data in operations:
-        if event == "child_create" and code == 0:
-            path = next((line.strip() for line in text.splitlines() if line.startswith("/")), None)
-            if path and path != data["repo"]:
-                branches[path] = data["target_branch"]
-                host_observed = True
-                emit(event, {**data, "worktree": path})
+        if event in {"child_create", "batch_init", "bbx_run", "slice_staged", "land_batch",
+                     "bbx_recast", "merge_main", "bbx_operation"}:
+            host_observed |= _completed_bbx(emit, event, data, result, branches)
         elif event == "read_main_status" and code == 0:
             match = re.search(r"^## ([^\s.]+)(?:\.\.\..*)?$", text, re.M)
             if match:
@@ -92,21 +169,4 @@ def completed(emit, operations, tool, result, shas, branches):
             shas[data["cwd"]] = match[0]
         elif event == "verify_sha" and (head or cwd in shas):
             emit(event, {"sha": head or shas[cwd], "exit_code": code})
-        elif event == "stage_agile":
-            match = _STAGE.search(text)
-            wt = PurePosixPath(data["wt"])
-            emit(event, {**data, "module_id": data["module_id"] or wt.name.removeprefix("wt-"),
-                         "run_id": data["run_id"] or (wt.parent.name if wt.name.startswith("wt-") else None),
-                         "staged_sha": match[1] if match else result.get("staged_sha"),
-                         "exit_code": 0 if code is None and match else code})
-        elif event == "child_merge":
-            fast_forward = pick(result, "fast_forward", "fastForward")
-            merged = _MERGED.search(text)
-            if code is None and merged:
-                code = 0
-            if fast_forward is None and code == 0:
-                # The installed child-merge entry point accepts only a fast-forward.
-                fast_forward = True
-            emit(event, {**data, "fast_forward": fast_forward, "exit_code": code,
-                         "merged_sha": merged[1] if merged else None}, start=True)
     return host_observed

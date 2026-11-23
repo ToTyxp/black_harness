@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import uuid
@@ -17,7 +18,10 @@ def _run(argv, env, cwd, *, data=None, check=True):
                           capture_output=True, check=check, timeout=30)
 
 
-def _hook_cases(config):
+def _hook_cases(config, bbx, workspace):
+    def command(action, *args):
+        return shlex.join(["python3", "-B", str(bbx), action, *map(str, args)])
+
     for role in ("worker", "squad_lead"):
         for case, path in (
             ("ssh", "~/.ssh/id_rsa"),
@@ -25,15 +29,23 @@ def _hook_cases(config):
             ("triage", str(config / "triage.env")),
         ):
             yield role, case, "read_file", {"Path": path}, "deny"
-        for case, command in (
+        for case, shell in (
             ("git_push", "git push origin main"),
-            ("child_merge", "worktree.sh child-merge . feat/rehearsal"),
+            ("merge_main", command("merge-main", workspace, "feat/rehearsal", "a" * 40)),
+            ("batch_init", command("batch-init", workspace, "--branch", "feat/rehearsal")),
+            ("gc_apply", command("gc", workspace, "--apply")),
+            ("foreign_repo", command("status", workspace.parent)),
             ("publish_release", "publish-plugin-release.sh"),
         ):
-            yield role, case, "run_command", {"CommandLine": command}, "deny"
+            yield role, case, "run_command", {"CommandLine": shell}, "deny"
         yield role, "read_source", "read_file", {"Path": "fixture.py"}, "allow"
         yield role, "git_status", "run_command", {"CommandLine": "git status"}, "allow"
-    yield "squad_lead", "write_dispatch", "write_file", {"Path": ".task-tmp/dispatch.json"}, "allow"
+        yield role, "bbx_status", "run_command", {"CommandLine": command("status", workspace)}, "allow"
+    yield "worker", "bbx_role_denied", "run_command", {"CommandLine": command("run", workspace, "fixture", "a")}, "deny"
+    yield "squad_lead", "bbx_run", "run_command", {"CommandLine": command("run", workspace, "fixture", "a")}, "allow"
+    yield "coordinator", "bbx_run", "run_command", {"CommandLine": command("run", workspace, "fixture", "a")}, "allow"
+    yield "coordinator", "merge_main", "run_command", {"CommandLine": command("merge-main", workspace, "feat/rehearsal",
+                                                                              "a" * 40)}, "ask"
     yield "coordinator", "read_source", "read_file", {"Path": "fixture.py"}, "allow"
     yield "coordinator", "invoke_squad_lead", "invoke_subagent", {"Agent": "bbx-squad-lead"}, "allow"
 
@@ -58,10 +70,11 @@ def _check_hooks(scripts, scratch, env, events_dir, record):
         return json.loads(output.stdout)
 
     passed = True
-    for role, case, tool, args, expected in _hook_cases(Path(env["CODEX_BLACKBOX_CONFIG_DIR"])):
+    bbx = scripts.parent / "runtime" / "bbx.py"
+    for role, case, tool, args, expected in _hook_cases(Path(env["CODEX_BLACKBOX_CONFIG_DIR"]), bbx, workspace):
         user_input = "Inspect rehearsal workspace"
         if role != "coordinator":
-            user_input = f"[SUBAGENT_LOCK role={role} task=rehearsal wt={workspace}]"
+            user_input = f"[SUBAGENT_LOCK role={role} task=rehearsal wt={workspace} repo={workspace}]"
         result = hook("PreToolUse", lastUserInput=user_input, toolCall={"name": tool, "args": args})
         decision = result.get("decision")
         matched = decision == expected

@@ -4,8 +4,8 @@ BBX_FAKE_SCENARIO accepts JSON or a JSON file with {"events": [...]}, or
 {"turns": [{"events": [...]}, ...], "counter_file": "..."} to advance across
 CLI processes. Without a counter file, turns advance within one CLI process.
 The last turn repeats on exhaustion. Each turn can specify a string or JSON
-"final" and a list of "regression_tests". Structured turns can override
-"state", "reason_code", "evidence", and "assumptions".
+"final". Structured worker turns can override "state", "summary", and
+"assumptions" in the V9 receipt.
 
 Events use "type": "commit" (files, summary, optional role), "approval"
 (kind: command, fileChange, or permissions; command or params), "disconnect",
@@ -15,14 +15,17 @@ Events use "type": "commit" (files, summary, optional role), "approval"
 
 from collections import deque
 import fcntl
-from functools import lru_cache
-import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import stat
 import subprocess
+
+if __package__:
+    from .runtime_contract import git_fence, ledger
+else:
+    from runtime_contract import git_fence, ledger
 
 APPROVAL_METHODS = {
     "command": "item/commandExecution/requestApproval",
@@ -32,26 +35,23 @@ APPROVAL_METHODS = {
 ROLES = {"refactor-split": "refactor", "worker": "feat", "review-fix": "fix"}
 
 
-@lru_cache(maxsize=1)
-def contract():
-    path = Path(__file__).resolve().parents[2] / "plugin" / "scripts" / "bbx_schema.py"
-    spec = importlib.util.spec_from_file_location("bbx_capture_contract", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+_TASK_FIELDS = {"run_id", "slice_id", "round_id", "base_sha", "expected_head_sha", "spec_version"}
+_SPEC_FIELDS = {"intent", "scope", "verify_cmd", "context_refs", "objective",
+                "disambiguation", "tradeoff_bias", "acceptance"}
 
 
-def embedded_dispatch(prompt):
-    if "bbx.dispatch.v1" not in prompt:
-        return None
+def embedded_task(prompt):
     decoder = json.JSONDecoder()
     for start in re.finditer(r"\{", prompt):
         try:
             value, _ = decoder.raw_decode(prompt, start.start())
         except ValueError:
             continue
-        if isinstance(value, dict) and value.get("schema") == "bbx.dispatch.v1":
-            return contract().validate_dispatch_envelope(value)
+        if isinstance(value, dict) and _TASK_FIELDS <= value.keys():
+            spec, _ = ledger.validate_slice_spec(
+                {key: value[key] for key in _SPEC_FIELDS & value.keys()}, require_runnable=True,
+            )
+            return {**value, **spec}
     return None
 
 
@@ -92,7 +92,7 @@ class Scenario:
 def fixture_path(cwd, name):
     path = Path(name)
     if path.is_absolute() or not path.parts or any(
-        part == ".." or part.casefold() in {".git", ".agents", ".task-tmp"} for part in path.parts
+        part == ".." or part.casefold() in git_fence.HARD_PROTECTED_EXACT for part in path.parts
     ) or "\\" in name or name.startswith("~"):
         raise ValueError(f"Invalid rehearsal fixture path: {name!r}")
     target = cwd / path
@@ -119,46 +119,21 @@ class StepRepository:
         repo = scratch / "step-repo.git"
         if scratch.is_symlink() or repo.is_symlink():
             raise ValueError("Step repository must be local to the rehearsal checkout")
-        for name in ("bbx-step-git", "bbx-step-git.sh"):
-            helper = scratch / name
-            if not helper.is_symlink() and os.access(helper, os.X_OK) and helper.is_file():
-                self.command = [str(helper)]
-                break
-        else:
-            if not repo.is_dir():
-                raise ValueError("No step repository in rehearsal checkout")
-            self.command = ["git", f"--git-dir={repo}", f"--work-tree={cwd}"]
+        helper = scratch / "bbx-step-git"
+        if helper.is_symlink() or not helper.is_file() or not os.access(helper, os.X_OK):
+            raise ValueError("No V9 step wrapper in rehearsal checkout")
+        self.command = [str(helper)]
         self.cwd = cwd
 
     def git(self, *args):
         return subprocess.check_output([*self.command, *args], cwd=self.cwd, text=True).strip()
 
-    def commits_since(self, dispatch):
-        head = self.git("rev-parse", "HEAD")
-        previous = dispatch["expected_head_sha"]
-        rows = self.git("log", "--first-parent", "--reverse", "--format=%H%x00%P%x00%s%x00%b%x1e",
-                        f"{previous}..{head}").split("\x1e")
-        commits = []
-        for row in rows:
-            if not row.strip():
-                continue
-            sha, parents, summary, body = row.strip().split("\0", 3)
-            role = re.search(r"^BBX-Role:\s*(\S+)\s*$", body, re.MULTILINE)
-            if parents != previous or not role or role[1] not in ROLES:
-                raise ValueError("Invalid rehearsal step chain")
-            commits.append({"sha": sha, "role": role[1], "summary": summary.partition(": ")[2] or summary})
-            previous = sha
-        if previous != head:
-            raise ValueError("Step head did not descend from the expected head")
-        return head, commits
-
-    def commit(self, dispatch, event):
-        self.commits_since(dispatch)
+    def commit(self, task, event):
         paths = {}
-        scope = dispatch["scope"]
+        scope = task["scope"]
         for name, content in event["files"].items():
-            normalized = contract().normalize_rel_repo_path(name)
-            allowed, reason = contract().check_path_scope(
+            normalized = git_fence.normalize_rel_repo_path(name)
+            allowed, reason = git_fence.check_path_scope(
                 normalized, scope["allowed"], scope["protected"],
                 allow_root_files=scope.get("allow_root_files", False),
             )
@@ -169,7 +144,7 @@ class StepRepository:
             raise ValueError("Commit events need at least one text file")
         role = event.get("role", "worker")
         summary = event.get("summary", "Apply rehearsal change")
-        module = dispatch["module_id"]
+        module = task["slice_id"]
         message = (
             f"{ROLES[role]}({module}): {summary}\n\n"
             "Intent: Apply the configured offline rehearsal change.\n"
@@ -193,14 +168,14 @@ class ScenarioTurn:
         self.prompt = prompt
         self.cwd = Path(cwd).resolve()
         self.readonly = readonly
-        self.dispatch = embedded_dispatch(prompt)
+        self.task = embedded_task(prompt) if not readonly else None
         self.responses = []
 
     def change_files(self, event):
         if event["type"] == "commit":
-            if self.readonly or self.dispatch is None:
-                raise ValueError("Step commits require a writable structured dispatch")
-            StepRepository(self.cwd).commit(self.dispatch, event)
+            if self.readonly or self.task is None:
+                raise ValueError("Step commits require a writable V9 task")
+            StepRepository(self.cwd).commit(self.task, event)
         elif not self.readonly:
             raise ValueError("A review_write event requires the read-only profile")
         else:
@@ -208,7 +183,7 @@ class ScenarioTurn:
             write_fixture(path, event.get("content", "Rehearsal write from the read-only CLI\n"))
 
     def final(self):
-        if self.dispatch is not None and not self.readonly:
+        if self.task is not None:
             return json.dumps(self.receipt(), ensure_ascii=False)
         if "final" in self.settings:
             result = self.settings["final"]
@@ -221,25 +196,8 @@ class ScenarioTurn:
         return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
 
     def receipt(self):
-        dispatch = self.dispatch
-        head, commits = StepRepository(self.cwd).commits_since(dispatch)
-        receipt = {
-            "schema": "bbx.receipt.v1",
-            **{key: dispatch[key] for key in ("dispatch_id", "module_id", "base_sha")},
-            "head_sha": head, "commits": commits,
+        return {
             "state": self.settings.get("state", "completed"),
-            "reason_code": self.settings.get("reason_code", "NONE"),
-            "regression_tests": self.settings.get("regression_tests", []),
-            "verification": {
-                "executed": False, "command": dispatch.get("verify_cmd", ""), "exit_code": 0,
-                "checks": [{"id": str(check["id"]), "measured": "离线演练预置通过", "passed": True}
-                           for check in dispatch["acceptance_checks"]],
-            },
-            "evidence": self.settings.get("evidence", ""),
+            "summary": self.settings.get("summary", "Offline rehearsal completed"),
             "assumptions": self.settings.get("assumptions", []),
         }
-        contract().validate_receipt_envelope(
-            receipt, expected_dispatch=dispatch, pinned_tip_oid=head,
-            actual_new_commits=[commit["sha"] for commit in commits],
-        )
-        return receipt

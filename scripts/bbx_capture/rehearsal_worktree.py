@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 from pathlib import Path
 import shutil
 import stat
@@ -10,6 +11,7 @@ import sys
 import uuid
 
 from .rehearsal_sandbox import SCRIPTS, private_bytes
+from .runtime_contract import git_fence
 
 
 BRANCH = "feat/rehearsal"
@@ -17,20 +19,27 @@ MODULES = ("mod_a", "mod_b")
 VERIFY = ("python3", "-B", "-m", "unittest")
 
 
-def modules_test(expected_a, expected_b):
-    return ("import unittest\nfrom mods import a, b\n\n"
-            "class TestModules(unittest.TestCase):\n"
-            "    def test_values(self):\n"
-            f"        self.assertEqual(a.VALUE, {expected_a})\n"
-            f"        self.assertEqual(b.VALUE, {expected_b})\n")
+def module_test(module, expected):
+    return (f"import unittest\nfrom mods import {module}\n\n"
+            "class TestModule(unittest.TestCase):\n"
+            "    def test_value(self):\n"
+            f"        self.assertEqual({module}.VALUE, {expected})\n")
 
 
 BASE_FILES = {
     "mods/a.py": "VALUE = 1\n",
     "mods/b.py": "VALUE = 2\n",
     "tests/__init__.py": "",
-    "tests/test_mods.py": modules_test(1, 2),
+    "tests/test_a.py": module_test("a", 1),
+    "tests/test_b.py": module_test("b", 2),
 }
+
+
+def slice_spec(slice_id, module):
+    paths = [f"mods/{module}.py", f"tests/test_{module}.py"]
+    return {"slice_id": slice_id, "scope": {"allowed": paths, "protected": []},
+            "context_refs": paths, "intent": f"Update isolated fixture for {slice_id}",
+            "verify_cmd": shlex.join((*VERIFY, f"tests.test_{module}"))}
 
 
 def run(argv, *, env, cwd, expected=0, timeout=45):
@@ -38,6 +47,19 @@ def run(argv, *, env, cwd, expected=0, timeout=45):
     if result.returncode != expected:
         raise subprocess.CalledProcessError(result.returncode, argv, result.stdout, result.stderr)
     return result
+
+
+def bbx_command(plugin_root, env, cwd, action, *args, expected=0, timeout=45):
+    argv = [sys.executable, "-B", plugin_root / "runtime" / "bbx.py", action, *args]
+    result = subprocess.run(argv, cwd=cwd, env=env, text=True, capture_output=True, timeout=timeout)
+    try:
+        response = json.loads(result.stdout)
+    except ValueError as error:
+        raise RuntimeError(f"bbx.py {action} exit {result.returncode} produced invalid JSON") from error
+    if result.returncode != expected or response.get("ok") is not (expected == 0):
+        raise RuntimeError(f"bbx.py {action} exit {result.returncode}: {response.get('reason', '')} "
+                           f"{response.get('detail', '')}")
+    return response
 
 
 def _git(repo, env, *args):
@@ -57,12 +79,6 @@ def _commit_main(repo, env):
     return _git(repo, env, "rev-parse", "refs/heads/main")
 
 
-def _private_copy(src, dest):
-    data = src.read_bytes()
-    private_bytes(dest, data)
-    return json.loads(data)
-
-
 class Worktree:
     def __init__(self, plugin_root, sandbox, env, record):
         self.plugin_root = plugin_root
@@ -71,7 +87,7 @@ class Worktree:
         self.record = record
         self.repo = sandbox.root / "main"
         self.artifacts = sandbox.bundle / "artifacts"
-        self.ledger = self.repo / ".git" / "gate-receipts"
+        self.ledgers = self.repo / ".git" / "bbx" / "runs"
         _init_main(self.repo, env)
         for name, content in BASE_FILES.items():
             path = self.repo / name
@@ -79,9 +95,10 @@ class Worktree:
             path.write_text(content, encoding="utf-8")
         self.base = _commit_main(self.repo, env)
         self.check_main(self.base)
-        self.child = Path(self.command("child-create", BRANCH, self.base).stdout.strip())
+        self.child = Path(self.command("child-create", BRANCH)["child_wt"])
         child_head = self.git(self.child, "rev-parse", "HEAD")
-        self.event("child_create", branch=BRANCH, head_sha=child_head, path=str(self.child), exit_code=0)
+        self.event("child_create", branch=BRANCH, head_sha=child_head, worktree=str(self.child),
+                   repo=str(self.repo), exit_code=0)
         if child_head != self.base:
             raise RuntimeError("Child checkout moved from the rehearsal baseline")
 
@@ -91,9 +108,10 @@ class Worktree:
     def git(self, checkout, *args):
         return _git(checkout, self.env, *args)
 
-    def command(self, action, *args, checkout=None):
-        return run([self.plugin_root / "runtime" / "worktree.sh", action, checkout or self.repo, *args],
-                   env=self.env, cwd=self.repo)
+    def command(self, action, *args, checkout=None, expected=0, timeout=45):
+        repository = [] if action == "probe" else [checkout or self.repo]
+        return bbx_command(self.plugin_root, self.env, self.repo, action, *repository, *args,
+                           expected=expected, timeout=timeout)
 
     def check_main(self, expected):
         branch = self.git(self.repo, "branch", "--show-current")
@@ -103,49 +121,77 @@ class Worktree:
         if branch != "main" or head != expected or not clean:
             raise RuntimeError("Rehearsal main is dirty or differs from the expected SHA")
 
-    def create_worker(self, run_id, module):
-        result = self.command("create", run_id, module, self.base, "--target-branch", BRANCH,
-                              checkout=self.child)
-        clone = Path(result.stdout.strip())
-        self.event("squad_create", module_id=module, run_id=run_id, branch=BRANCH,
-                   base_sha=self.base, path=str(clone), exit_code=result.returncode)
-        return clone
+    def init_batch(self, run_id, slices):
+        state = self.command("batch-init", "--branch", BRANCH, "--run-id", run_id, "--goal",
+                             "Exercise isolated capture workers", "--slices", json.dumps(slices))["run"]
+        self.event("batch_init", run_id=run_id, target_ref=state["target_ref"], repo=str(self.repo),
+                   planned_slices=state["planned_slices"], exit_code=0)
+        return {slice_id: Path(item["wt_real"]) for slice_id, item in state["slices"].items()}
 
-    def stage(self, module, clone):
-        dest = self.artifacts / module
-        dest.mkdir(mode=0o700)
-        snapshot = {name: _private_copy(clone / ".task-tmp" / f"{name}.json", dest / f"{name}.json")
-                    for name in ("scope", "dispatch", "receipt")}
-        dispatch, receipt = snapshot["dispatch"], snapshot["receipt"]
-        dispatch_id = dispatch["dispatch_id"]
-        self.event("artifact_snapshot", stage="pre_cleanup", module_id=module, run_id=self.sandbox.run_id,
-                   dispatch_id=dispatch_id, has_scope=True, has_dispatch=True, has_receipt=True, **snapshot)
+    def status(self, run_id):
+        return self.command("status", run_id)["run"]
+
+    def worker(self, run_id, slice_id, *options, actor="coordinator", expected=0, handoff_id=None):
         before = self.git(self.repo, "rev-parse", BRANCH)
-        result = self.command("stage-agile", clone, dest / "dispatch.json", dest / "receipt.json", "--cleanup",
-                              checkout=self.child)
+        result = self.command("run", run_id, slice_id, *options, expected=expected)
+        self.event("bbx_run", run_id=run_id, slice_id=slice_id, round_id=result["round_id"],
+                   pinned_oid=result["pinned_oid"], actor_role=actor, handoff_id=handoff_id,
+                   repo=str(self.repo), exit_code=expected)
+        if result["staged"]:
+            self._check_stage(run_id, slice_id, result, before)
+        return result
+
+    def stage(self, run_id, slice_id):
+        before = self.git(self.repo, "rev-parse", BRANCH)
+        result = self.command("stage", run_id, slice_id, "--cleanup")
+        self._check_stage(run_id, slice_id, result, before)
+
+    def _check_stage(self, run_id, slice_id, result, before):
         after = self.git(self.repo, "rev-parse", BRANCH)
-        staged = self.git(self.repo, "rev-parse", f"refs/bbx/staged/{dispatch_id}")
-        self.event("stage_agile", run_id=self.sandbox.run_id, module_id=module, dispatch_id=dispatch_id,
-                   target_branch_before=before, target_branch_after=after, staged_sha=staged,
-                   exit_code=result.returncode)
-        if after != before or staged != receipt["head_sha"] or clone.exists():
+        state = self.status(run_id)["slices"][slice_id]
+        self.event("slice_staged", run_id=run_id, slice_id=slice_id, round_id=result["round_id"],
+                   target_branch_before=before, target_branch_after=after,
+                   staged_oid=result["staged_oid"], exit_code=0)
+        if after != before or state["staged_oid"] != result["staged_oid"] or Path(state["wt_real"]).exists():
             raise RuntimeError("Staging did not preserve the target branch or clean up the worker clone")
 
-    def land(self):
-        run_id = self.sandbox.run_id
-        tickets = [json.loads(path.read_bytes()) for path in sorted((self.ledger / "staged").glob("*.json"))]
-        staged = sorted(ticket["module_id"] for ticket in tickets if ticket["run_id"] == run_id)
-        if staged != list(MODULES):
-            raise RuntimeError("The rehearsal batch does not have two staged modules")
+    def land(self, run_id):
+        state = self.status(run_id)
         before = self.git(self.repo, "rev-parse", BRANCH)
-        result = self.command("land-batch", BRANCH, "--run-id", run_id, "--cleanup", checkout=self.child)
+        self.event("land_batch", run_id=run_id, target_ref=state["target_ref"])
+        result = self.command("land-batch", run_id, "--cleanup")
         landed = self.git(self.repo, "rev-parse", BRANCH)
-        self.event("land_batch", run_id=run_id, expected_modules=list(MODULES), staged_modules_before=staged,
-                   target_branch_before=before, target_branch_after=landed, landed_sha=landed,
-                   exit_code=result.returncode)
-        if before != self.base or before == landed or self.git(self.child, "rev-parse", "HEAD") != landed:
-            raise RuntimeError("Landing did not advance the child checkout from the rehearsal baseline")
+        self.event("batch_landed", **result, exit_code=0)
+        if (before != result["current_tip"] or before == landed or result["landed_oid"] != landed
+                or self.git(self.child, "rev-parse", "HEAD") != landed or result.get("warnings")):
+            raise RuntimeError("Landing did not advance the child checkout to the ledger OID")
         self.check_main(self.base)
+
+    def archive_ledgers(self):
+        directory = self.artifacts / "runs"
+        directory.mkdir(mode=0o700)
+        for source in sorted(self.ledgers.glob("*.jsonl")):
+            data = source.read_bytes()
+            private_bytes(directory / source.name, data)
+            self.event("ledger_archive", artifact=f"runs/{source.name}", run_id=source.stem)
+
+    def check_trailers(self, run_id):
+        state = self.status(run_id)
+        landed = state["landed"]
+        for slice_id, item in state["slices"].items():
+            for turn in item["rounds"]:
+                if turn.get("audit"):
+                    delta = turn["audit"]["delta_commits"]
+                elif (salvage := turn.get("salvage")) and salvage.get("salvaged_count"):
+                    previous, head = salvage["previous_head_sha"], salvage["salvaged_head_sha"]
+                    delta = self.git(self.repo, "rev-list", "--first-parent", f"{previous}..{head}").splitlines()
+                else:
+                    continue
+                replayed = [row["landed_oid"] for row in landed["commit_map"]
+                            if row["slice_id"] == slice_id and row["source_oid"] in delta]
+                git_fence.verify_round_trailers(str(self.repo), [*delta, *replayed],
+                                                run_id=run_id, slice_id=slice_id, round_id=turn["round_id"])
+        self.event("commit_trailer_check", run_id=run_id, passed=True)
 
     def promote(self):
         sha = self.git(self.child, "rev-parse", "HEAD")
@@ -155,17 +201,19 @@ class Worktree:
         self.event("human_approval", branch=BRANCH, sha=sha, approved=True, source="rehearsal_gate")
         before = self.git(self.repo, "rev-parse", "refs/heads/main")
         self.git(self.repo, "merge-base", "--is-ancestor", before, sha)
-        result = self.command("child-merge", BRANCH, sha, "--cleanup", checkout=self.child)
+        result = self.command("merge-main", BRANCH, sha, "--cleanup")
         after = self.git(self.repo, "rev-parse", "refs/heads/main")
-        self.event("child_merge", branch=BRANCH, verified_sha=sha, main_before=before, main_after=after,
-                   fast_forward=before != after and after == sha, exit_code=result.returncode,
+        self.event("merge_main", branch=BRANCH, verified_sha=sha, main_before=before, main_after=after,
+                   fast_forward=before != after and after == sha, exit_code=0,
+                   run_ids=result["run_ids"],
                    actor_role="coordinator")
-        if after != sha or self.child.exists():
+        if after != sha or result["main_after"] != sha or self.child.exists():
             raise RuntimeError("Child merge did not promote the verified SHA and clean up the checkout")
         self.check_main(sha)
 
-    def archive_recovery(self, name, source):
-        return _private_copy(source, self.artifacts / name)
+    def gc(self):
+        result = self.command("gc", "--apply")
+        self.event("bbx_gc", removed_refs=result["removed_refs"], removed_clones=result["removed_clones"])
 
     def publish(self):
         root = self.sandbox.root
@@ -182,8 +230,16 @@ class Worktree:
         label = f"com.codex-blackbox.capture-test.{os.getpid()}.{uuid.uuid4().hex[:12]}"
         plist, releases, link = root / "LaunchAgents", root / "releases", root / "published-plugin"
         plist.mkdir(mode=0o700)
+        # Publishing probes launchd across user domains. Keep the fixture detached
+        # from the host's service registry as well as its plist directory.
+        commands = root / "publish-bin"
+        commands.mkdir(mode=0o700)
+        launchctl = commands / "launchctl"
+        private_bytes(launchctl, b"#!/bin/sh\nexit 1\n")
+        launchctl.chmod(0o700)
+        env = {**self.env, "PATH": os.pathsep.join((str(commands), *os.get_exec_path(self.env)))}
         result = run([publisher, "--gateway-label", label, "--plist-dir", plist,
-                      "--releases-root", releases, "--plugin-link", link, sha], env=self.env, cwd=repo)
+                      "--releases-root", releases, "--plugin-link", link, sha], env=env, cwd=repo)
         snapshot = releases / sha
         locked = all(not path.lstat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
                      for path in (snapshot, *snapshot.rglob("*")) if not path.is_symlink())

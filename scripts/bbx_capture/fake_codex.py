@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline Codex CLI fixture for bridge tests and configurable rehearsals."""
+"""Offline Codex CLI fixture for pool tests and configurable rehearsals."""
 
 import json
 import os
@@ -11,10 +11,10 @@ import uuid
 sys.dont_write_bytecode = True
 if __package__:
     from .codex_args import CodexArgs
-    from .fake_scenario import APPROVAL_METHODS, Scenario
+    from .fake_scenario import APPROVAL_METHODS, Scenario, embedded_task
 else:
     from codex_args import CodexArgs
-    from fake_scenario import APPROVAL_METHODS, Scenario
+    from fake_scenario import APPROVAL_METHODS, Scenario, embedded_task
 
 COMMAND_APPROVAL = APPROVAL_METHODS["command"]
 STREAM = "intermediate command output\n" * 500
@@ -149,7 +149,7 @@ class FakeServer:
                     self.finish(ctx)
             elif action == "network":
                 self.retry(ctx, range(3))
-        elif "bbx.dispatch.v1" in prompt and self.root:
+        elif self.root and embedded_task(prompt):
             assert params["outputSchema"]["type"] == "object"
             if (self.root / "structured-network").exists():
                 self.retry(ctx, range(3))

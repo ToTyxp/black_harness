@@ -8,11 +8,10 @@ from .auditor_commands import (
     COMMAND_TOOLS, EDIT_TOOLS, READ_TOOLS, SHA_RE, command_parts, command_text,
     installed_plugin, paths_from, scratch_path, shell_commands,
 )
-from .auditor_transcript_commands import completed, operations as command_operations
+from .auditor_transcript_commands import bbx_command, completed, operations as command_operations
+from .runtime_contract import policy
 from .auditor_input import Frame, jsonl, obj, pick, reference, sequence, timestamp
 
-_LOCK = re.compile(r"\[SUBAGENT_LOCK\s+([^\]\r\n]+)\]")
-_LOCK_FIELD = re.compile(r"(\w+)=([^\s]+)")
 _APPROVE = re.compile(r"^(?:我(?:已)?|可以[，, ]*)?(?:确认|同意|批准|授权|可以合并|可以快进|合入|合并|approve\b|approved\b|yes\b|go ahead\b|merge\b)", re.I)
 _REJECT = re.compile(r"不(?:同意|批准|合并|确认|要)|取消|暂缓|如果|条件|吗[？?]?|[？?]|\b(?:if|unless|pending|not|don't|reject)\b", re.I)
 _EXIT = re.compile(r"\b(?:exit(?:ed with)?(?:[ _-]+(?:status|code))?|returncode)\s*(?::|=|\s)\s*(-?\d+)\b", re.I)
@@ -57,8 +56,7 @@ def args_of(value):
 
 
 def lock_of(text):
-    match = _LOCK.search(text)
-    return dict(_LOCK_FIELD.findall(match[1])) if match else {}
+    return policy.parse_lock_from_entry_text(text) or {}
 
 
 def identity(rows):
@@ -121,6 +119,8 @@ def transcripts(evidence, parent, children):
             lock = lock_of(prompt)
             if isinstance(kind, str) and "squad-lead" in kind.replace("_", "-"):
                 lock.setdefault("role", "squad_lead")
+            if lock.get("role") == "squad_lead" and call_id is not None:
+                lock["handoff_id"] = str(call_id)
             current_lock = lock
             if lock.get("role"):
                 if call_id is not None:
@@ -148,19 +148,28 @@ def transcripts(evidence, parent, children):
     hosts.update(
         argv[1] for _, row, _ in sessions[0][1] if row
         for name, args, _ in tool_calls(row) if name in COMMAND_TOOLS
-        for words in shell_commands(command_text(pick(args, "command", "CommandLine", "commandline", "cmd")))
-        for program, argv in [command_parts(words)]
-        if program == "worktree.sh" and len(argv) >= 2 and argv[0] in {"child-create", "create", "child-merge"}
+        for argv in [bbx_command(command_text(pick(args, "command", "CommandLine", "commandline", "cmd")))]
+        if len(argv) >= 2 and argv[0] in {"child-create", "batch-init", "merge-main"}
     )
     for index, (path, rows) in enumerate(sessions):
         if path is None:
             continue
         lock = identity(rows)
         session = f"transcript-{index}"
-        if index and not lock:
+        if index:
             metadata = next((row for _, row, _ in rows if row), {})
-            keys = (str(path), path.parent.name, path.stem, pick(metadata, "session_id", "conversation_id", "conversationId"))
-            lock = next((roles[key] for key in keys if isinstance(key, str) and key in roles), {})
+            keys = (str(path), pick(metadata, "session_id", "conversation_id", "conversationId"),
+                    path.parent.name, path.stem)
+            inherited = next((roles[key] for key in keys if isinstance(key, str) and key in roles), {})
+            if inherited and (not lock or all(inherited.get(key) == lock.get(key)
+                                             for key in ("role", "task", "repo", "wt"))):
+                lock = {**inherited, **lock}
+        if index and lock and not lock.get("handoff_id"):
+            matching = [item for item in roles.values() if item.get("handoff_id") and all(
+                item.get(key) == lock.get(key) for key in ("role", "task", "repo", "wt"))]
+            ids = {item["handoff_id"] for item in matching}
+            if len(ids) == 1:
+                lock["handoff_id"] = ids.pop()
         if lock.get("repo"):
             hosts.add(lock["repo"])
         actor = lock.get("role") or ("subagent" if index else "coordinator")
@@ -184,7 +193,8 @@ def _session(evidence, rows, session, actor, lock, hosts):
         if "step_index" not in ref:
             ref["line"] = line
         evidence.add(Frame(event, "transcript",
-                           {"actor_role": actor, "session_id": session, **data}, ref,
+                           {"actor_role": actor, "session_id": session,
+                            "handoff_id": lock.get("handoff_id"), **data}, ref,
                            timestamp(row.get("created_at"))))
 
     for line, row, _ in rows:
@@ -204,12 +214,17 @@ def _session(evidence, rows, session, actor, lock, hosts):
             if re.search(r"确认|批准|同意|approve|confirm", text, re.I):
                 request_sha = refs[0] if len(set(refs)) == 1 else None
         for name, args, call_id in tool_calls(row):
+            if name == "invoke_subagent" and actor == "coordinator":
+                invitation = lock_of(text_of(pick(args, "Prompt", "prompt", "task")))
+                if invitation.get("role") == "squad_lead" and call_id is not None:
+                    emit("squad_lead_invoked", {"slice_id": invitation.get("task"), "handoff_id": str(call_id),
+                                               "run_id": args.get("run_id"), "repo": invitation.get("repo")}, row, line)
             tool = _tool(name, args, lock, hosts)
             entry = (call_id, name, tool, row, line, command_operations(tool))
             pending.append(entry)
             activity.append(entry)
             for event, data in entry[-1]:
-                if event in {"squad_create", "land_batch", "rebase_main", "child_branch_rewrite"}:
+                if event in {"land_batch", "rebase_main", "child_branch_rewrite"}:
                     cwd = data.get("cwd")
                     if event == "land_batch":
                         shas.clear()
@@ -237,7 +252,7 @@ def _session(evidence, rows, session, actor, lock, hosts):
     for _, _, tool, row, line, operations in activity:
         emit("transcript_tool", tool, row, line)
         for event, data in operations:
-            if event == "child_merge":
+            if event == "merge_main":
                 emit(event, data, row, line)
     if activity or any(row and sequence(row.get("tool_calls")) for _, row, _ in rows):
         if all(row is not None for _, row, _ in rows):

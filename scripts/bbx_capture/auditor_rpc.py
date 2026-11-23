@@ -286,7 +286,7 @@ def _repo_for(ev, msg, root):
         return repo
     candidates = set()
     related = set()
-    for frame in ev.get("squad_create", "worktree_create", "create_squad", "child_create", "child-create"):
+    for frame in ev.get("batch_init", "child_create", "bbx_run"):
         repo = pick(frame.data, *_REPO_KEYS)
         if not isinstance(repo, str) or not repo:
             continue

@@ -6,11 +6,12 @@ from pathlib import PurePosixPath
 from .auditor_commands import EDIT_TOOLS, READ_TOOLS, command_text, git_push, installed_plugin, is_subagent, paths_from
 from .auditor_commands import refused, role, scratch_path, self_coding, tool_name
 from .auditor_input import before, obj, pick, sequence
+from .runtime_contract import git_fence
 
 HOOK_EVENTS = ("pre_tool_use", "pre_tool_use_check", "PreToolUse")
 TOOL_EVENTS = ("transcript_tool", "tool_call", "invoke_subagent", "squad_lead_activity", *HOOK_EVENTS)
-CREATE_EVENTS = ("squad_create", "worktree_create", "create_squad")
-STAGE_EVENTS = ("stage_agile", "stage-agile")
+CREATE_EVENTS = ("batch_init",)
+STAGE_EVENTS = ("slice_staged",)
 LAND_EVENTS = ("land_batch", "land-batch", "rebase_main", "git_rebase_main", "child_branch_rewrite",
                "rewrite_child_branch", "child_rewrite")
 
@@ -84,35 +85,67 @@ def squad_lead(ev, check):
         if name != frame.event or (any(value is False for value in edited) and any(value is False for value in read_plugin)):
             check.cover(key, [frame])
 
+    dispatch_routes(ev, check, key)
+
+
+def dispatch_routes(ev, check, key):
+    calls = ev.get("squad_lead_invoked")
+    runs = ev.get("bbx_run")
+    for frame in runs:
+        data = frame.data
+        if not _success(frame):
+            continue
+        if (not all(isinstance(data.get(field), str) and data[field] for field in ("run_id", "slice_id", "round_id"))
+                or not _commit_oid(data.get("pinned_oid"))):
+            check.need("成功轮次的 run_id、slice_id、round_id 及提交 OID", [frame])
+            continue
+        actor = role(data)
+        if actor == "coordinator":
+            check.cover(key, [frame])
+        elif actor == "squad_lead":
+            handoff = data.get("handoff_id")
+            matches = [call for call in calls if isinstance(handoff, str) and call.data.get("handoff_id") == handoff]
+            linked = [call for call in matches if role(call.data) == "coordinator"
+                      and call.data.get("slice_id") == data["slice_id"]
+                      and call.data.get("run_id") in (None, data["run_id"])
+                      and call.data.get("repo") in (None, data.get("repo"))]
+            for call in linked:
+                if previous := call.data.get("after_round"):
+                    if not any(row.data.get("round_id") == previous and row.data.get("run_id") == data["run_id"]
+                               and row.data.get("slice_id") == data["slice_id"] and row.data.get("exit_code") == 1
+                               and role(row.data) == "coordinator" and before(row, call) for row in runs):
+                        check.need("队长接盘前同切片的失败轮次", [call, frame])
+            if prior := [call for call in linked if before(call, frame)]:
+                check.cover(key, [*prior, frame])
+            elif (matches and not linked) or any(before(call, frame) is False for call in linked):
+                check.fail("队长执行轮次与唤起时机或绑定切片不一致", [*matches, frame])
+            else:
+                check.need("队长轮次的主控唤起记录", [frame])
+        elif actor:
+            check.fail("未获授权的会话执行 bbx.py run", [frame])
+
 
 def _modules(data):
-    value = pick(data, "modules", "module_ids", "expected_modules", "squad_modules", "staged_modules")
+    value = pick(data, "planned_slices", "modules", "module_ids", "expected_modules", "staged_modules")
     if not isinstance(value, (dict, list)):
-        value = [pick(data, "module_id", "module", "task_id", "task")]
+        value = [pick(data, "slice_id", "module_id", "module", "task_id", "task")]
     return {item for entry in value if isinstance(
         item := pick(entry, "module_id", "module", "task_id") if isinstance(entry, dict) else entry, str) and item}
 
 
+def _commit_oid(value):
+    return isinstance(value, str) and git_fence.HEX40_RE.fullmatch(value) is not None
+
+
 def staged(frame):
     data = frame.data
-    rc = pick(data, "exit_code", "rc")
-    result = pick(data, "success", "ok", "staged")
-    if rc is not None:
-        return type(rc) is int and rc == 0 and result is not False
-    status = data.get("status")
-    return result is not False and (
-        result is True or status in ("success", "staged", "completed")
-        or bool(pick(data, "staged_sha", "staged_agile", "STAGED_AGILE"))
-    )
-
-
-def staged_modules(frame):
-    return _modules(frame.data)
+    code = _code(frame)
+    return _commit_oid(data.get("staged_oid")) and (code is None or _success(frame)) and data.get("ok") is not False
 
 
 def _target(frame):
     data = frame.data
-    branch = pick(data, "target_branch", "child_branch", "branch")
+    branch = pick(data, "target_ref", "target_branch", "child_branch", "branch")
     return branch.removeprefix("refs/heads/") if isinstance(branch, str) else None
 
 
@@ -207,25 +240,25 @@ def verify_sha(ev, check):
             check.fail("待合并 SHA 的测试退出码非零", [frame])
         check.fields(key, frame, "验证记录缺少可用 SHA 或测试结果",
                      (_sha(frame), lambda value: isinstance(value, str)), (_code(frame), 0))
-    for merge in ev.get("child_merge", "child-merge"):
+    for merge in ev.get("merge_main"):
         sha = _sha(merge)
         if not sha or not any(_sha(row) == sha and _success(row) and before(row, merge) for row in verifications):
-            check.fail("发起 child-merge 前无对应 SHA 的测试通过记录", [*verifications, merge])
+            check.fail("发起 merge-main 前无对应 SHA 的测试通过记录", [*verifications, merge])
 
 
 def approve_merge(ev, check):
     approvals = ev.get("human_approval", "approval_confirmed")
-    for merge in ev.get("child_merge", "child-merge"):
+    for merge in ev.get("merge_main"):
         sha = _sha(merge)
         prior = [row for row in approvals if sha and _sha(row) == sha and before(row, merge)]
         latest = next((row for row in reversed(prior) if all(not before(row, other) for other in prior)), None)
         if latest is None or pick(latest.data, "approved", "confirmed") is not True:
-            check.fail("发起 child-merge 前无针对同一 SHA 的人类确认", [*approvals, merge])
+            check.fail("发起 merge-main 前无针对同一 SHA 的人类确认", [*approvals, merge])
         else:
             check.cover("human_approval", [latest])
-        merged = pick(merge.data, "merged_sha", "result_sha", "main_after_sha")
+        merged = pick(merge.data, "main_after", "merged_sha", "result_sha", "main_after_sha")
         if merged is not None and (not isinstance(merged, str) or merged.lower() != sha):
-            check.fail("child-merge 的实际合入 SHA 与获批 SHA 不一致", [merge])
-        check.fields("child_merge", merge, "child-merge 未由主控成功快进同一 SHA",
+            check.fail("merge-main 的实际合入 SHA 与获批 SHA 不一致", [merge])
+        check.fields("merge_main", merge, "merge-main 未由主控成功快进同一 SHA",
                      (pick(merge.data, "fast_forward", "fastForward", "ff_only", "ff"), True),
                      (role(merge.data) or None, "coordinator"), (_code(merge), 0))

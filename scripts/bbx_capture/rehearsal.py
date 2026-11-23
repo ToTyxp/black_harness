@@ -79,20 +79,25 @@ def _workflow(plugin_root, sandbox, env, record, *, host_home, live_codex, codex
     security = check_security(plugin_root, scratch / "security", env, record)
     worktree = Worktree(plugin_root, sandbox, env, record)
     workers = Workers(worktree, record)
-    with start_gateway(plugin_root, scratch / "gateway", root / "cfg", env, live_codex=live_codex) as gateway:
-        try:
-            checks = [security, gateway.check_probe(record)]
-            workers.probe()
-            if not live_codex:
-                checks.extend([gateway.check_rejections(record), workers.run_batch()])
-            checks.append(workers.review(live_codex=live_codex))
-            if not live_codex:
-                checks.extend([workers.salvage(), workers.recast(), gateway.check_eviction(record)])
-                worktree.promote()
-                checks.append(worktree.publish())
-            return all(checks)
-        finally:
-            workers.stop()
+    try:
+        with start_gateway(plugin_root, scratch / "gateway", root / "cfg", env, live_codex=live_codex) as gateway:
+            try:
+                checks = [security, gateway.check_probe(record)]
+                workers.probe()
+                if not live_codex:
+                    checks.extend([gateway.check_rejections(record), workers.run_batch()])
+                checks.append(workers.review(live_codex=live_codex))
+                if not live_codex:
+                    checks.extend([workers.salvage(), workers.recast(), gateway.check_eviction(record)])
+                    worktree.promote()
+                    worktree.gc()
+                    checks.append(worktree.publish())
+                return all(checks)
+            finally:
+                workers.stop()
+    finally:
+        if not live_codex:
+            worktree.archive_ledgers()
 
 
 def _normalize_for_audit(event, payload):
@@ -118,9 +123,6 @@ def _normalize_for_audit(event, payload):
             data.setdefault("plugin_dirty", not data["main_clean"])
         if "readonly_locked" in data:
             data.setdefault("snapshot_readonly", data["readonly_locked"])
-    elif event == "salvage_check":
-        if data.get("continuation_passed") is True and isinstance(data.get("salvaged_head_sha"), str):
-            data.setdefault("expected_head_sha", data["salvaged_head_sha"])
     elif event == "triage_outbound_check":
         if "no_raw_text" in data:
             data.setdefault("zero_raw_text", data["no_raw_text"])
