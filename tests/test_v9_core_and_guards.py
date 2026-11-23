@@ -236,6 +236,57 @@ print('source readable, TMPDIR writable, and protected operations denied')
 
 
 class GitFenceTests(RepoFixture):
+    def test_commit_msg_accepts_v9_card_and_stamps_round_trailers_once(self):
+        path = self.root / "message"
+        message = card("slice").split("\nBBX-Mode:", 1)[0]
+        command = [sys.executable, "-B", str(PLUGIN / "scripts/bbx_schema.py"), "check-commit-msg",
+                   "--module-id", "slice", "--msg-file", str(path)]
+        path.write_text(message)
+        self.assertIn(b"MISSING_COMMIT_FIELD", subprocess.run(command, capture_output=True).stderr)
+        command += ["--run-id", "run", "--slice-id", "slice", "--round-id", "r1"]
+        subprocess.run(command, check=True, capture_output=True)
+        stamped = path.read_bytes()
+        self.assertTrue(stamped.endswith(b"\nBBX-Run: run\nBBX-Slice: slice\nBBX-Round: r1\n"))
+        subprocess.run(command, check=True, capture_output=True)
+        self.assertEqual(path.read_bytes(), stamped)
+        for invalid, code in ((message.replace("(slice)", "(other)"), b"COMMIT_SCOPE_MISMATCH"),
+                              (message.replace("Verify: Smoke check", ""), b"MISSING_COMMIT_FIELD")):
+            path.write_text(invalid)
+            self.assertIn(code, subprocess.run(command, capture_output=True).stderr)
+
+    def test_scope_globs_match_path_components(self):
+        for path, pattern, expected in (
+            ("packages/api/generated/file.py", "packages/*/generated/**", True),
+            ("packages/api/generated", "packages/*/generated/**", True),
+            ("packages/api/more/generated/file.py", "packages/*/generated/**", False),
+            ("packages/api/nested/file.py", "packages/*/file.py", False),
+            ("packages/x.py", "packages/**/[xy].py", True),
+            ("packages/api/nested/y.py", "packages/**/[xy].py", True),
+            ("packages/api/nested/file.py", "packages/api/", True),
+            ("packages-other/file.py", "packages/", False),
+        ):
+            with self.subTest(path=path, pattern=pattern):
+                self.assertEqual(git_fence.match_scope_pattern(path, pattern), expected)
+
+    def test_advance_branch_recovers_only_from_exact_tip_checkout(self):
+        git(self.repo, "switch", "-qc", "candidate")
+        source = self.repo / "source.txt"
+        source.write_text("verified content\n")
+        git(self.repo, "commit", "-qam", "verified")
+        tip = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "switch", "-q", "main")
+        ref = "refs/heads/main"
+        git(self.repo, "read-tree", "-m", "-u", self.base, tip)
+        source.write_text("local content\n")
+        with self.assertRaises(bbx_schema.SchemaError):
+            bbx_schema.advance_branch(str(self.repo), ref, self.base, tip)
+        self.assertEqual(git(self.repo, "rev-parse", ref), self.base)
+        self.assertEqual(source.read_text(), "local content\n")
+        git(self.repo, "checkout-index", "-f", "--", source.name)
+        bbx_schema.advance_branch(str(self.repo), ref, self.base, tip)
+        self.assertEqual(git(self.repo, "rev-parse", ref), tip)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
     def test_verify_profile_keeps_write_exceptions_narrow(self):
         writable = self.root / "verify-tmp"
         profile = bbx_git._verify_profile(self.repo, writable)

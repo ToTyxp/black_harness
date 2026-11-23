@@ -104,38 +104,19 @@ def match_scope_pattern(rel_path: str, pattern: str) -> bool:
     pat = pattern.strip().strip("`").strip()
     if not pat:
         return False
-    if pat.endswith("/**"):
-        prefix = pat[:-3].rstrip("/")
-        return rel_path == prefix or rel_path.startswith(prefix + "/")
     if pat.endswith("/"):
-        prefix = pat.rstrip("/")
-        return rel_path == prefix or rel_path.startswith(prefix + "/")
-    if "**" in pat:
-        regex_parts: List[str] = ["^"]
-        i = 0
-        while i < len(pat):
-            if pat[i : i + 3] == "**/":
-                regex_parts.append("(?:.+/)?")
-                i += 3
-            elif pat[i : i + 2] == "**":
-                regex_parts.append(".*")
-                i += 2
-            elif pat[i] == "*":
-                regex_parts.append("[^/]*")
-                i += 1
-            elif pat[i] == "?":
-                regex_parts.append("[^/]")
-                i += 1
-            else:
-                regex_parts.append(re.escape(pat[i]))
-                i += 1
-        regex_parts.append("$")
-        return re.match("".join(regex_parts), rel_path) is not None
-    if "*" in pat or "?" in pat or "[" in pat:
-        if "/" not in pat:
-            return fnmatch.fnmatchcase(rel_path, pat) and "/" not in rel_path
-        return fnmatch.fnmatchcase(rel_path, pat)
-    return rel_path == pat
+        pat = pat.rstrip("/") + "/**"
+    parts = rel_path.split("/")
+    offsets = {0}
+    for component in pat.split("/"):
+        if component == "**":
+            offsets = set(range(min(offsets), len(parts) + 1))
+        else:
+            offsets = {offset + 1 for offset in offsets
+                       if offset < len(parts) and fnmatch.fnmatchcase(parts[offset], component)}
+        if not offsets:
+            return False
+    return len(parts) in offsets
 
 
 def check_path_scope(
@@ -382,7 +363,9 @@ def _large_asset_violations(git, entries, allowed_patterns):
             [*git, "cat-file", "--batch-check=%(objectsize)"],
             input="".join(oid + "\n" for oid in oids), text=True,
         ).splitlines()
-        oids = dict(zip(oids, map(int, sizes), strict=True))
+        if len(sizes) != len(oids):
+            raise SchemaError("OBJECT_SIZE_REJECT", "Git returned an unexpected number of object sizes")
+        oids = dict(zip(oids, map(int, sizes)))
     for path, mode, oid in candidates:
         if path.lower().endswith(LARGE_ASSET_SUFFIXES):
             yield path, f"LARGE_ASSET: '{path}' has a restricted suffix"
@@ -407,7 +390,7 @@ def _parse_trailers(message: str) -> list[tuple[str, str]]:
 
 def _missing_round_trailers(trailers, run_id, slice_id, round_id):
     missing = []
-    for key, expected in zip(ROUND_TRAILER_KEYS, (run_id, slice_id, round_id), strict=True):
+    for key, expected in zip(ROUND_TRAILER_KEYS, (run_id, slice_id, round_id)):
         if not isinstance(expected, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", expected):
             raise SchemaError("BAD_ROUND_TRAILER", f"Invalid {key} value", 69)
         matches = [(tag, value) for tag, value in trailers if tag.casefold() == key.casefold()]

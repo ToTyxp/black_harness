@@ -115,6 +115,18 @@ def require_direct_branch(repo_dir: str, ref: str) -> None:
         raise SchemaError("SYMBOLIC_BRANCH_DENY", f"{ref} must directly name a commit", 64)
 
 
+def _checkout_matches_tip(git: List[str], tip: str) -> bool:
+    flags = ("--quiet", "--no-ext-diff", "--ignore-submodules=none")
+    tracked = subprocess.check_output([*git, "ls-files", "-v", "-z"])
+    if any(entry.startswith(b"S ") or entry[:1].islower() for entry in tracked.split(b"\0")):
+        return False
+    return not (
+        subprocess.run([*git, "diff-index", "--cached", *flags, tip, "--"]).returncode
+        or subprocess.run([*git, "diff", *flags, "--"]).returncode
+        or subprocess.check_output([*git, "ls-files", "--others", "-z"])
+    )
+
+
 def advance_branch(repo_dir: str, ref: str, current: str, tip: str) -> None:
     """Fast-forward a branch and its checkout, or compare-and-swap an unchecked ref."""
     if (
@@ -135,7 +147,7 @@ def advance_branch(repo_dir: str, ref: str, current: str, tip: str) -> None:
         return
     if len(checkouts) != 1:
         raise SchemaError("MULTIPLE_CHECKOUTS", f"{ref} has multiple worktree checkouts", 78)
-    git = ["git", "--no-replace-objects", "-C", checkouts[0], "-c", "core.fsmonitor=false"]
+    git = ["git", "--no-replace-objects", "--no-optional-locks", "-C", checkouts[0], "-c", "core.fsmonitor=false"]
     with subprocess.Popen(
         [*git, "update-ref", "--no-deref", "--stdin"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -150,14 +162,15 @@ def advance_branch(repo_dir: str, ref: str, current: str, tip: str) -> None:
             request("start\n", "start: ok")
             request(f"update {ref} {tip} {current}\nprepare\n", "prepare: ok")
             status = subprocess.check_output(
-                [*git, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no"]
+                [*git, "status", "--porcelain", "--untracked-files=no"]
             )
             head = subprocess.run(
                 [*git, "symbolic-ref", "--no-recurse", "-q", "HEAD"], capture_output=True, text=True,
             ).stdout.strip()
-            if head != ref or status:
+            recovered = bool(head == ref and status and tip != current and _checkout_matches_tip(git, tip))
+            if head != ref or (status and not recovered):
                 raise SchemaError("DIRTY_OR_MOVED_WORKTREE", f"Checkout of {ref} has tracked edits or changed HEAD", 78)
-            if tip != current:
+            if tip != current and not recovered:
                 subprocess.run([*git, "read-tree", "-m", "-u", current, tip], check=True, capture_output=True)
             try:
                 request("commit\n", "commit: ok")
@@ -301,6 +314,7 @@ def validate_commit_message(
     *,
     expected_module: str = "",
     expected_mode: str = "agile",
+    v9: bool = False,
 ) -> Dict[str, str]:
     lines = [ln.rstrip("\r") for ln in raw_msg.splitlines() if not ln.lstrip().startswith("#")]
     while lines and not lines[0].strip():
@@ -334,6 +348,8 @@ def validate_commit_message(
         k, v = s.split(":", 1)
         key = k.strip()
         val = v.strip()
+        if v9 and key not in ("Intent", "Approach", "Verify"):
+            continue
         if key == "BBX-Mode" and val != "agile":
             raise SchemaError("BAD_BBX_MODE", f"Invalid BBX-Mode: {val!r}", 69)
         if key in (
@@ -348,14 +364,19 @@ def validate_commit_message(
         ):
             kv[key] = val
 
-    for req_k in ("Intent", "Approach", "Verify", "BBX-Module", "BBX-Role"):
+    required = ("Intent", "Approach", "Verify")
+    if not v9:
+        required += ("BBX-Module", "BBX-Role")
+    for req_k in required:
         if not kv.get(req_k):
             raise SchemaError(
                 "MISSING_COMMIT_FIELD",
-                f"Commit message missing required V7 micro-card/trailer field '{req_k}: <value>'",
+                f"Commit message missing required field '{req_k}: <value>'",
                 69,
             )
 
+    if v9:
+        return {"type": ctype, "scope": cscope}
     if kv["BBX-Mode"] != expected_mode:
         raise SchemaError("MODE_MISMATCH", f"BBX-Mode '{kv['BBX-Mode']}' != expected '{expected_mode}'", 69)
     if expected_module and kv["BBX-Module"] != expected_module:
@@ -416,8 +437,9 @@ def validate_commit_range_schema(
 def _cmd_check_commit_msg(args: argparse.Namespace) -> int:
     path = Path(args.msg_file)
     raw = path.read_bytes().decode("utf-8", errors="surrogateescape")
-    validate_commit_message(raw, expected_module=args.module_id, expected_mode=args.mode)
     ids = (args.run_id, args.slice_id, args.round_id)
+    validate_commit_message(raw, expected_module=args.slice_id or args.module_id,
+                            expected_mode=args.mode, v9=any(ids))
     if any(ids):
         stamped = stamp_round_trailers(raw, run_id=args.run_id, slice_id=args.slice_id, round_id=args.round_id)
         if stamped != raw:
