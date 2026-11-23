@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "plugin" / "scripts"
 with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+    import atlas_interfaces
     import bbx_atlas
     import bbx_ctl
 
@@ -154,6 +155,24 @@ class AtlasGraphTests(unittest.TestCase):
         self.assertEqual({n: item["tag"] for n, item in nodes.items()}, {
             "status": "active", "short": "调度任务", "code": "", "long": "", "path": "",
         })
+
+    def test_architecture_parser_matches_panel_table_and_prefers_current_doc(self):
+        self.write("openspec/atlas.md", "| `legacy` | owns `old.py` | none | local |\n")
+        workspace = str(self.workspace)
+        rows = atlas_interfaces.parse_architecture_rows(workspace)
+        self.assertEqual(rows, bbx_ctl.parse_workspace_atlas(workspace))
+        self.assertEqual([row["module_id"] for row in rows], ["legacy"])
+        self.write("ARCHITECTURE.md", """~~~markdown
+| fenced | none | none | local |
+~~~
+    | indented | none | none | local |
+| Name | Status | Owns | Excludes | Flow |
+| :--- | --- | --- | --- | ---: |
+| `current` | **active** | owns `current.py` | none | local |
+""")
+        rows = atlas_interfaces.parse_architecture_rows(workspace)
+        self.assertEqual(rows, bbx_ctl.parse_workspace_atlas(workspace))
+        self.assertEqual([(row["module_id"], row["status"]) for row in rows], [("current", "active")])
 
     def references(self, sources):
         self.track(sources)

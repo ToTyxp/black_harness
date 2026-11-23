@@ -1373,9 +1373,9 @@ def _label(root, rows, force=False, inherited=None):
 
 
 def _workspace_rows(root):
-    from bbx_ctl import parse_workspace_atlas
+    from atlas_interfaces import parse_architecture_rows
 
-    return parse_workspace_atlas(str(root))
+    return parse_architecture_rows(str(root))
 
 
 def main():
@@ -1388,8 +1388,7 @@ def main():
     args = parser.parse_args()
     root = Path(args.workspace).expanduser().resolve()
     if args.command == "graph":
-        # The CLI imports the status table parser from a cold interpreter. Git I/O
-        # and source discovery can proceed independently until row matching.
+        # Read architecture rows while the Git scan discovers code units.
         from concurrent.futures import ThreadPoolExecutor
 
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -1404,9 +1403,4 @@ def main():
 
 
 if __name__ == "__main__":
-    # bbx_ctl imports this module to serve status. Bind its normal import name
-    # before loading the shared table parser so the CLI initializes Atlas once.
-    import sys
-
-    sys.modules["bbx_atlas"] = sys.modules[__name__]
     main()
