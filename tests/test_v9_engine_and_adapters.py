@@ -964,6 +964,29 @@ class EngineTests(unittest.TestCase):
         self.write_merge.assert_called_once_with(self.repo, verified_sha=LANDED, target_ref=REF, main_before=BASE,
                                                 main_after=LANDED, run_ids=["recorded", "eligible"])
 
+    def test_atlas_exports_the_public_projection_and_passes_scope(self):
+        out = self.root / "atlas.json"
+        projection = {"ok": True, "modules": [{"id": "orders"}], "markdown": "# Interfaces",
+                      "diagnostics": {"pruned_count": 1}}
+        with patch.object(bbx, "inspect_workspace_atlas", return_value=projection) as inspect_atlas:
+            result = self.cli("atlas", "--scope", "src, tests docs", "--diagnose", "--refresh",
+                              "--json", "--out", str(out))
+            self.assertEqual(result, {**projection, "out": str(out)})
+            self.assertEqual(json.loads(out.read_text()), projection)
+            inspect_atlas.assert_called_once_with(
+                str(self.repo), scopes=("src", "tests", "docs"), diagnose=True, refresh=True,
+            )
+            result = self.cli("atlas", "--diagnose")
+            self.assertEqual(result, {"ok": True, "markdown": "# Interfaces", "diagnostics": {"pruned_count": 1}})
+
+    def test_autopilot_sets_toggles_and_reads_workspace_state(self):
+        with patch.dict(os.environ, CODEX_BLACKBOX_CONFIG_DIR=str(self.root / "config")):
+            for flags, enabled in ((("--state", "status"), False), (("--state", "on"), True), ((), False),
+                                   (("--state", "toggle"), True), (("--state", "off"), False)):
+                with self.subTest(flags=flags):
+                    self.assertIs(self.cli("autopilot", *flags)["autopilot"], enabled)
+        self.assertEqual(self.cli("autopilot", "--state", "invalid", ok=False)["reason"], "INVALID_ARGUMENTS")
+
     def test_review_keeps_output_and_opaque_session_on_concurrent_changes(self):
         prompt = self.root / "prompt.md"
         prompt.write_text("audit this", encoding="utf-8")

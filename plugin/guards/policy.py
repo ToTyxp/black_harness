@@ -18,10 +18,14 @@ WORKER_DENIED_PATH_PARTS = CREDENTIAL_BASENAMES | frozenset({".git", ".codex", "
 HOST_COMMANDS = frozenset({"sudo", "launchctl", "security", "osascript"})
 WORKER_DENIED_PROGRAMS = HOST_COMMANDS | frozenset({"bbx_ctl.py", "bbx_codex_pool.py"})
 COORDINATOR_ONLY_SINGLE = frozenset({"publish-plugin-release.sh"})
-COORDINATOR_ONLY_SUBCMDS = {("resolve_ticket.py", "resolve"), ("bbx.py", "merge-main"), ("bbx.py", "land-batch")}
-BBX_AUTO_ALLOW_SUBCMDS = frozenset({"child-create", "run", "stage", "recast", "land-batch", "review", "probe", "status", "gc"})
+COORDINATOR_ONLY_SUBCMDS = {
+    ("resolve_ticket.py", "resolve"), ("bbx.py", "merge-main"), ("bbx.py", "land-batch"), ("bbx.py", "autopilot"),
+}
+BBX_AUTO_ALLOW_SUBCMDS = frozenset({
+    "child-create", "run", "stage", "recast", "land-batch", "review", "atlas", "autopilot", "probe", "status", "gc",
+})
 BBX_ASK_SUBCMDS = frozenset({"batch-init", "update-spec", "merge-main"})
-BBX_READ_ONLY_SUBCMDS = frozenset({"status", "probe", "gc"})
+BBX_READ_ONLY_SUBCMDS = frozenset({"status", "probe", "gc", "atlas"})
 BBX_INSTALLED_PLUGIN = "~/.gemini/config/plugins/codex-blackbox"
 MOTHER_REPO_MARKER = os.path.join("scripts", "publish-plugin-release.sh")
 

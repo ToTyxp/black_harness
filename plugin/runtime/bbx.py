@@ -11,6 +11,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -23,6 +24,7 @@ for _entry in (str(_PLUGIN_ROOT), str(_RUNTIME_DIR), str(_PLUGIN_ROOT / "scripts
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
 
+from atlas_interfaces import inspect_workspace_atlas
 import bbx_git as git
 import bbx_ledger as ledger
 from bbx_adapters import DEFAULT_BACKEND, TurnRequest, TurnResult, format_board, probe_backend, run_review, run_turn
@@ -30,7 +32,7 @@ from bbx_pool_bridge import receipt_git_stat
 from bbx_pool_home import write_private
 from bbx_schema import (
     MAIN_REF, MODULE_ID_RE, SchemaError, _atomic_write_json, _git_ref_oid, _repo_common_git, _worktree_records,
-    acquire_shared_locks, require_direct_branch,
+    acquire_shared_locks, get_workspace_state, require_direct_branch, set_workspace_autopilot,
 )
 from guards.bbx_cli_spec import build_bbx_parser
 from guards.git_fence import _is_ancestor as _git_is_ancestor
@@ -753,7 +755,8 @@ def _review(args):
     status_before = (_git_ref_oid(str(repo), "HEAD"), _review_status(repo))
     before = git.review_tracked_snapshot(repo) if status_before[0] else _review_unborn_patch(repo)
     turn = run_review(backend=args.backend, repo_dir=str(repo), prompt_text=prompt,
-                      role=args.mode, effort=args.effort, session_id=args.session)
+                      role=args.mode, effort=args.effort, session_id=args.session,
+                      **({"model": args.model} if args.model else {}))
     result = asdict(turn)
     try:
         status_after = (_git_ref_oid(str(repo), "HEAD"), _review_status(repo))
@@ -782,6 +785,29 @@ def _status(args):
             "merges": ledger.read_merge_records(args.repo)}
 
 
+def _atlas(args):
+    scopes = tuple(filter(None, re.split(r"[,\s]+", args.scope or "")))
+    atlas = inspect_workspace_atlas(str(args.repo), scopes=scopes, diagnose=args.diagnose, refresh=args.refresh)
+    if not atlas["ok"]:
+        return atlas
+    result = atlas if args.as_json else {"markdown": atlas["markdown"]}
+    if args.diagnose:
+        result["diagnostics"] = atlas["diagnostics"]
+    if args.out:
+        out = Path(args.out).expanduser().resolve()
+        content = json.dumps(atlas, ensure_ascii=False, indent=2) + "\n" if args.as_json else atlas["markdown"]
+        out.parent.mkdir(parents=True, exist_ok=True)
+        write_private(out, content.encode("utf-8"))
+        result = {**result, "out": str(out)}
+    return result
+
+
+def _autopilot(args):
+    if args.state == "status":
+        return get_workspace_state(str(args.repo), persist_migration=False)
+    return set_workspace_autopilot(str(args.repo), {"on": True, "off": False, "toggle": None}[args.state])
+
+
 def _parser():
     return build_bbx_parser(JsonParser, {
         "child-create": _child_create,
@@ -793,6 +819,8 @@ def _parser():
         "land-batch": _land,
         "merge-main": _merge_main,
         "review": _review,
+        "atlas": _atlas,
+        "autopilot": _autopilot,
         "probe": lambda args: probe_backend(args.backend, include_stats=args.stats),
         "status": _status,
         "gc": lambda args: git.gc_repo(args.repo, apply=args.apply),

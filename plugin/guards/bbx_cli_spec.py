@@ -22,6 +22,7 @@ class OptionSpec:
     default: Any = None
     file_operand: bool = False
     mutex_group: Optional[str] = None
+    choices: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -89,9 +90,24 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--out", file_operand=True),
             OptionSpec("--mode", default="reviewer"),
             OptionSpec("--effort"),
+            OptionSpec("--model"),
             OptionSpec("--session"),
             OptionSpec("--backend", default="codex"),
         ),
+    ),
+    "atlas": SubcommandSpec(
+        "atlas",
+        options=(
+            OptionSpec("--scope"),
+            OptionSpec("--diagnose", takes_value=False),
+            OptionSpec("--refresh", takes_value=False),
+            OptionSpec("--json", dest="as_json", takes_value=False),
+            OptionSpec("--out", file_operand=True),
+        ),
+    ),
+    "autopilot": SubcommandSpec(
+        "autopilot",
+        options=(OptionSpec("--state", default="toggle", choices=("on", "off", "toggle", "status")),),
     ),
     "probe": SubcommandSpec(
         "probe",
@@ -139,6 +155,8 @@ def build_bbx_parser(parser_cls: Any, handlers: Mapping[str, Callable[..., Any]]
                     kwargs["required"] = True
                 if opt.default is not None:
                     kwargs["default"] = opt.default
+                if opt.choices:
+                    kwargs["choices"] = opt.choices
             else:
                 kwargs["action"] = "store_true"
             target.add_argument(opt.flag, **kwargs)
@@ -162,6 +180,7 @@ def parse_bbx_subcommand_args(
     if spec is None:
         return None, []
     value_opts = {opt.flag for opt in spec.options if opt.takes_value} | set(extra_value_options)
+    choices = {opt.flag: opt.choices for opt in spec.options if opt.choices}
     bool_opts = {opt.flag for opt in spec.options if not opt.takes_value}
     aliases = dict(option_aliases or {})
     options: Dict[str, str] = {}
@@ -191,6 +210,8 @@ def parse_bbx_subcommand_args(
                 if not allow_unknown and value.startswith("--") and " " not in value:
                     return None, []
                 index += 2
+            if canonical in choices and value not in choices[canonical]:
+                return None, []
             options[canonical] = value
             continue
         if canonical in bool_opts:
