@@ -633,10 +633,23 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(result["turn"]["raw_text"], json.dumps(RECEIPT))
         self.verify.assert_called_once_with(self.repo, pinned_oid=TIP, verify_cmd=SPEC["verify_cmd"])
         self.config.assert_called_once_with(self.wt, run_id=RUN_ID, slice_id="orders", round_id="r1", scope=SCOPE)
-        prompt = self.turn.call_args.args[0].prompt
+        request = self.turn.call_args.args[0]
+        self.assertEqual(request.backend, adapters.DEFAULT_BACKEND)
         for value in ("first round", "tax rounding", "Totals match", "Totals exclude tax", "Simplicity > speed",
-                      "Correct totals", "先拆后改", "src/order.py"):
-            self.assertIn(value, prompt)
+                      "Correct totals", "src/order.py", "The frozen verify_cmd is the verification ceiling for this slice",
+                      "independently reruns verify_cmd against the imported commit"):
+            self.assertIn(value, request.prompt)
+        self.assertNotIn("先拆后改", request.prompt)
+
+    def test_non_codex_turn_request_keeps_inline_worker_rules(self):
+        self.init({"slice_id": "orders", "backend": "acp", "spec": SPEC})
+        self.turn.return_value = adapters.TurnResult(True, 0, "acp", worker_state="completed")
+        self.cli("run", RUN_ID, "orders")
+
+        request = self.turn.call_args.args[0]
+        self.assertEqual(request.backend, "acp")
+        worker_rules = (RUNTIME / "prompts" / "WORKER_AGENTS.md").read_text(encoding="utf-8")
+        self.assertTrue(request.prompt.endswith("\n\n" + worker_rules))
 
     def test_manual_and_automatic_stage_reject_spec_or_head_changes(self):
         self.init({"slice_id": "orders", "spec": SPEC})

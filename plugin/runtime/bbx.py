@@ -211,14 +211,17 @@ def _prompt(run, started, *, findings, note):
         "goal": run["goal"], "base_sha": run["base_sha"], "expected_head_sha": started["expected_head_sha"],
         "spec_version": started["spec_version"], **started["spec"], "findings": findings, "note": note,
     }
-    return (
-        "Follow the worker rules below for this round. Use the round's slice_id in commit trailers.\n"
+    prompt = (
+        "Follow the worker rules for this round. Use the round's slice_id in commit trailers.\n"
         "Use context_refs as repository-relative references. Commit progress with ./.task-tmp/bbx-step-git.\n"
         "Return only the V9 worker receipt with state (completed, blocked, or failed), summary, and assumptions.\n"
-        "The host records real commits and runs verification against the imported commit.\n\n"
-        + json.dumps(task, ensure_ascii=False, indent=2) + "\n\n"
-        + _WORKER_RULES.read_text(encoding="utf-8")
+        "The frozen verify_cmd is the verification ceiling for this slice.\n"
+        "The host records real commits and independently reruns verify_cmd against the imported commit.\n\n"
+        + json.dumps(task, ensure_ascii=False, indent=2)
     )
+    if started["backend"] != DEFAULT_BACKEND:
+        prompt += "\n\n" + _WORKER_RULES.read_text(encoding="utf-8")
+    return prompt
 
 
 def _turn_event(turn):
