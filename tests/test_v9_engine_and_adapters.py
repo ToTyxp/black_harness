@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager, redirect_stdout
 from copy import deepcopy
+import asyncio
 from io import StringIO
 import json
 import os
@@ -13,7 +14,7 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / "plugin" / "runtime"
@@ -149,35 +150,67 @@ class AdaptersTests(unittest.TestCase):
 
     def test_fallback_spends_one_sol_extension_and_allows_astra_takeover(self):
         supervisor = adapters.bbx_exec_supervisor
-        state = adapters.SessionState(self.config, SESSION, self.wt)
-        state.begin("sol", resume=False)
-        state.compact("sol")
-        self.assertEqual(state.compact("sol"), 79)
         marker = self.wt / ".task-tmp" / "compaction-escalation.json"
+        self.home.mkdir()
+        (self.home / ".env").touch()
         args = SimpleNamespace(role="sol", effort=None, session=SESSION, cwd=str(self.wt),
                                codex="codex", output=self.wt / "output", schema=None,
                                prompt=self.wt / "prompt", sid_out=self.wt / "session")
-        self.req.session_id = SESSION
+        args.prompt.write_text("resume")
         self.pool.return_value = {"status": 69, "fallback": True}
+        program = self.wt / "codex_fixture.py"
+        program.write_text('''
+import json
+from pathlib import Path
+import sys
 
-        def run_fallback(command, **kwargs):
-            Path(command[command.index("-o") + 1]).write_text(json.dumps(RECEIPT))
-            return subprocess.CompletedProcess(command, 0)
+home, output, session, receipt, events = sys.argv[1:]
+rollout = Path(home) / "sessions/2026/01/01" / f"rollout-{session}.jsonl"
+rollout.parent.mkdir(parents=True, exist_ok=True)
+print(json.dumps({"type": "thread.started", "thread_id": session}), flush=True)
+for source, event in json.loads(events):
+    if source == "rollout":
+        with rollout.open("a") as stream:
+            print(json.dumps(event), file=stream)
+    else:
+        print(json.dumps(event), flush=True)
+Path(output).write_text(receipt)
+''', encoding="utf-8")
+        item = {"type": "item.completed", "item": {"type": "compaction", "id": "compact-1"}}
+        rollout = ("rollout", {"type": "compacted", "payload": {"message": "Compacted"}})
+        mirror = ("rollout", {"type": "event_msg", "payload": {"type": "context_compacted"}})
+        turns = iter([
+            [("stdout", item), ("stdout", item), rollout, mirror],
+            [rollout, mirror],
+            [("stdout", {"type": "context_compaction"})],
+            [],
+        ])
+
+        def exec_fixture(codex, home, cwd, role, effort, session, output, schema):
+            return [sys.executable, "-B", str(program), str(home), str(output), SESSION,
+                    json.dumps(RECEIPT), json.dumps(next(turns))]
 
         with (patch.object(supervisor, "get_config_dir", return_value=str(self.config)),
-              patch.object(supervisor.subprocess, "run", side_effect=run_fallback) as proc):
+              patch.object(supervisor, "exec_arguments", side_effect=exec_fixture) as proc):
             first = adapters.run_turn(self.req)
             self.assertTrue(first.ok, first)
-            self.assertEqual(first.metrics["compaction_extensions"], 1)
+            self.assertEqual((first.session_id, first.metrics["compaction_count"]), (SESSION, 1))
             self.assertFalse(marker.exists())
-            self.assertEqual(state.compact("sol"), 79)
+            self.req.session_id = SESSION
+            for count, allowed in ((2, 1), (3, 2)):
+                escalated = adapters.run_turn(self.req)
+                self.assertEqual((escalated.exit_code, escalated.reason), (79, "compaction_escalation"))
+                self.assertEqual(escalated.metrics["compaction_count"], count)
+                self.assertEqual(escalated.metrics["compaction_extensions"], allowed - 1)
+                state = json.loads(marker.read_text())
+                self.assertEqual((state["compaction_count"], state["allowed_compactions"]), (count, allowed))
             self.assertEqual(supervisor.fallback(args, self.home)[0], 79)
-            self.assertTrue(marker.exists())
-            self.assertEqual(proc.call_count, 1)
+            self.assertEqual(proc.call_count, 3)
             args.role = "astra"
             self.assertEqual(supervisor.fallback(args, self.home)[0], 0)
-            self.assertEqual(proc.call_count, 2)
+            self.assertEqual(proc.call_count, 4)
             self.assertFalse(marker.exists())
+            state = adapters.SessionState(self.config, SESSION, self.wt)
             self.assertEqual(state.resume_status("sol"), (0, 1))
 
     def test_backend_and_session_are_opaque_at_dispatch_boundary(self):
@@ -215,6 +248,35 @@ class AdaptersTests(unittest.TestCase):
 
 
 class PoolSnapshotTests(unittest.TestCase):
+    def test_snapshot_replaced_before_launch_or_socket_connect_is_retryable_without_fallback(self):
+        pool = adapters.bbx_codex_pool
+        with TemporaryDirectory() as directory:
+            config = Path(directory)
+            active = config / "active"
+            other = config / "other"
+            other.mkdir()
+            active.symlink_to(other)
+            with patch.object(pool.sys, "argv", [str(active / "runtime" / "bbx.py")]):
+                startup = pool.run_request(config, "codex", config, {})
+            (config / pool.STATE).write_text(json.dumps({"snapshot_root": str(other)}))
+            with patch.object(pool, "start_pool", return_value=True):
+                connect = pool.run_request(config, "codex", config, {})
+        for result in (startup, connect):
+            self.assertEqual((result["status"], result["fallback"], result["anomaly_reason"]),
+                             (75, False, "pool_snapshot_stale"))
+
+    def test_broker_returns_retry_when_the_snapshot_changes_after_handshake(self):
+        pool = adapters.bbx_codex_pool
+        request = {"token": "test", "action": "run", "snapshot_root": "another snapshot"}
+        reader = SimpleNamespace(readline=AsyncMock(return_value=json.dumps(request).encode()))
+        writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+        broker = SimpleNamespace(token="test", stopping=False, run_turn=AsyncMock())
+        asyncio.run(pool.Broker.session(broker, reader, writer))
+        result = json.loads(writer.write.call_args.args[0])
+        self.assertEqual((result["status"], result["fallback"], result["anomaly_reason"]),
+                         (75, False, "pool_snapshot_stale"))
+        broker.run_turn.assert_not_called()
+
     def test_same_config_from_another_plugin_snapshot_drains_and_restarts(self):
         pool = adapters.bbx_codex_pool
         with TemporaryDirectory() as directory:

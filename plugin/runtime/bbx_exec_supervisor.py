@@ -11,6 +11,7 @@ from bbx_pool_home import (
 from bbx_pool_policy import COMPACTION_ESCALATION, CompactionEscalation, SessionState
 from bbx_pool_rpc import error_summary
 from bbx_pool_turn import instructions, is_network_error, role_settings, track_tool, watchdog_deadline, watchdog_limits
+from bbx_schema import UUID_RE
 
 RUNTIME = Path(__file__).resolve().parent
 
@@ -21,6 +22,8 @@ STDERR_LINES = 4
 STDERR_LINE_LIMIT = ERROR_DETAIL_LIMIT // (2 * STDERR_LINES)
 UPSTREAM_DETAIL_LIMIT = ERROR_DETAIL_LIMIT // 2
 STDERR_PENDING_LIMIT = 16 * 1024
+COMPACTION_KINDS = {"compacted", "compaction", "context_compaction", "context_compacted", "contextCompaction",
+                    "thread.compacted", "thread/compacted"}
 
 
 def exec_arguments(codex, home, cwd, role, effort, session, output, schema):
@@ -51,14 +54,17 @@ def exec_arguments(codex, home, cwd, role, effort, session, output, schema):
 def fallback(args, home):
     _, effort, tier, _ = role_settings(args.role, args.effort)
     metrics = {"pool_hit": False, "requested_tier": tier, "effort": effort, "resolved_tier": "unknown"}
+    config = Path(get_config_dir())
     if args.session:
-        state = SessionState(Path(get_config_dir()), args.session, args.cwd)
+        state = SessionState(config, args.session, args.cwd)
         try:
             state.begin(args.role, resume=True)
         except CompactionEscalation:
             return COMPACTION_ESCALATION, "", {**metrics, "anomaly_reason": "compaction_escalation"}
     measured = args.output.with_name("fallback_metrics.json")
-    env = dict(os.environ, CODEX_INITIAL_SESSION_ID=args.session, BBX_FALLBACK_METRICS=str(measured))
+    env = dict(os.environ, CODEX_HOME=str(home), CODEX_BLACKBOX_CONFIG_DIR=str(config),
+               CODEX_INITIAL_SESSION_ID=args.session or "", BBX_POOL_FALLBACK_ROLE=args.role,
+               BBX_FALLBACK_METRICS=str(measured))
     command = exec_arguments(args.codex, home, args.cwd, args.role, args.effort, args.session, args.output, args.schema)
     result = subprocess.run(
         [sys.executable, "-B", str(RUNTIME / "bbx_exec_supervisor.py"), str(args.prompt), args.cwd, str(args.sid_out),
@@ -70,6 +76,64 @@ def fallback(args, home):
     return result.returncode, rollout, {**metrics, **measured_data}
 
 
+def _find_rollout(home, session_id):
+    if UUID_RE.fullmatch(session_id):
+        matches = glob.glob(os.path.join(home, "sessions", "*", "*", "*", f"rollout-*{session_id}.jsonl"))
+        if matches:
+            return matches[-1]
+    return ""
+
+
+class _Compactions:
+    def __init__(self, role, config, cwd, resumed):
+        self.role = role
+        self.config = config
+        self.cwd = cwd
+        self.resumed = resumed
+        self.state = None
+        self.items = set()
+        self.signals = {}
+        self.counted = 0
+
+    def observe(self, event, source, session_id):
+        if not self.role or not isinstance(event, dict):
+            return
+        kind = event.get("type")
+        if not isinstance(kind, str):
+            return
+        if kind in ("event_msg", "item.completed"):
+            message = event.get("payload" if kind == "event_msg" else "item")
+            if not isinstance(message, dict) or not isinstance(message.get("type"), str) or message["type"] not in COMPACTION_KINDS:
+                return
+        elif kind not in COMPACTION_KINDS:
+            return
+        else:
+            message = event
+
+        key = source if source == "stdout" else (source, kind)
+        if isinstance((item_id := message.get("id")), str):
+            if (key, item_id) in self.items:
+                return
+            self.items.add((key, item_id))
+
+        # CLI events and rollout entries may report the same completed compaction.
+        self.signals[key] = self.signals.get(key, 0) + 1
+        self.flush(session_id)
+
+    def flush(self, session_id):
+        if not self.role or not UUID_RE.fullmatch(session_id):
+            return
+        if self.state is None:
+            self.state = SessionState(Path(self.config), session_id, self.cwd)
+            if session_id != self.resumed:
+                self.state.begin(self.role, resume=False)
+        seen = max(self.signals.values(), default=0)
+        while self.counted < seen:
+            self.counted += 1
+            if self.state.compact(self.role) == COMPACTION_ESCALATION:
+                raise CompactionEscalation
+
+
 def main():
     prompt_file = sys.argv[1]
     run_cwd = sys.argv[2]
@@ -79,13 +143,23 @@ def main():
 
     limits = watchdog_limits(legacy_network=True)
     supervisor_cfg_dir = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "")
+    codex_home = os.path.expanduser(os.environ["CODEX_HOME"])
+    session_id = os.environ.get("CODEX_INITIAL_SESSION_ID", "").strip()
+    compactions = _Compactions(os.environ.get("BBX_POOL_FALLBACK_ROLE"), supervisor_cfg_dir, run_cwd, session_id)
+    rollout_path = _find_rollout(codex_home, session_id)
+    rollout_offset = 0
+    if rollout_path:
+        try:
+            rollout_offset = os.path.getsize(rollout_path)
+        except OSError:
+            pass
 
     metrics_path = Path(os.environ["BBX_FALLBACK_METRICS"])
     output_bytes = 0
     output_tokens = 0
 
     try:
-        child_env = child_environment(Path(os.environ["CODEX_HOME"]))
+        child_env = child_environment(Path(codex_home))
         with open(prompt_file, "rb") as stdin_f:
             proc = subprocess.Popen(
                 cmd,
@@ -110,9 +184,7 @@ def main():
     consec_net_errs = 0
     active_tools = {}
     ws_degrade_reported = False
-    session_id = os.environ.get("CODEX_INITIAL_SESSION_ID", "").strip()
-    rollout_path = ""
-    prev_rollout_size = -1
+    prev_rollout_size = rollout_offset if rollout_path else -1
     bufs = {"stdout": b"", "stderr": b""}
     stderr_details = deque(maxlen=STDERR_LINES)
     upstream_detail = b""
@@ -170,22 +242,36 @@ def main():
             pass
 
     def check_rollout_heartbeat() -> None:
-        nonlocal rollout_path, prev_rollout_size, last_progress_ts
+        nonlocal rollout_path, prev_rollout_size, last_progress_ts, rollout_offset
         if not session_id:
             return
         if not rollout_path:
-            codex_home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
-            matches = glob.glob(os.path.join(codex_home, "sessions", "*", "*", "*", f"rollout-*{session_id}.jsonl"))
-            if matches:
-                rollout_path = matches[-1]
-        if rollout_path and os.path.isfile(rollout_path):
+            rollout_path = _find_rollout(codex_home, session_id)
+        if not rollout_path:
+            return
+        try:
+            cur_sz = os.path.getsize(rollout_path)
+        except OSError:
+            return
+        if prev_rollout_size >= 0 and cur_sz > prev_rollout_size:
+            last_progress_ts = time.monotonic()
+        prev_rollout_size = cur_sz
+        if compactions.role and cur_sz > rollout_offset:
             try:
-                cur_sz = os.path.getsize(rollout_path)
-                if prev_rollout_size >= 0 and cur_sz > prev_rollout_size:
-                    last_progress_ts = time.monotonic()
-                prev_rollout_size = cur_sz
+                stream = open(rollout_path, "rb")
             except OSError:
-                pass
+                return
+            with stream:
+                stream.seek(rollout_offset)
+                while raw := stream.readline():
+                    if not raw.endswith(b"\n"):
+                        break
+                    rollout_offset = stream.tell()
+                    try:
+                        event = json.loads(raw)
+                    except ValueError:
+                        continue
+                    compactions.observe(event, "rollout", session_id)
 
     def handle_line(stream_name, line, size):
         nonlocal last_progress_ts, consec_net_errs, session_id, output_bytes, output_tokens, upstream_detail
@@ -199,8 +285,9 @@ def main():
                 event = None
             if isinstance(event, dict):
                 kind = event.get("type")
-                if kind == "thread.started":
-                    session_id = event.get("thread_id") or session_id
+                if kind == "thread.started" and isinstance(event.get("thread_id"), str):
+                    session_id = event["thread_id"] or session_id
+                    compactions.flush(session_id)
                 elif kind == "turn.completed":
                     output_tokens = (event.get("usage") or {}).get("output_tokens", 0)
                 elif kind in ("item.started", "item.updated", "item.completed"):
@@ -214,10 +301,12 @@ def main():
                         error = details
                     if detail := error_summary(details or event, include_info=True):
                         upstream_detail = detail.encode()[:UPSTREAM_DETAIL_LIMIT]
+                compactions.observe(event, "stdout", session_id)
         else:
             remember_stderr(line)
             if match := SESS_PAT.match(line.strip()):
                 session_id = match.group(1)
+                compactions.flush(session_id)
 
         if is_network_error(error, info):
             consec_net_errs += 1
@@ -275,6 +364,11 @@ def main():
                     break
             if anomaly_reason:
                 break
+    except CompactionEscalation:
+        anomaly_reason = "compaction_escalation"
+    except (OSError, ValueError) as exc:
+        anomaly_reason = "turn_failed"
+        remember_stderr(error_summary(exc))
     finally:
         sel.close()
 
@@ -288,7 +382,14 @@ def main():
     if anomaly_reason:
         kill_pg()
     rc = proc.wait()
-    check_rollout_heartbeat()
+    if anomaly_reason != "compaction_escalation":
+        try:
+            check_rollout_heartbeat()
+        except CompactionEscalation:
+            anomaly_reason = "compaction_escalation"
+        except (OSError, ValueError) as exc:
+            anomaly_reason = anomaly_reason or "turn_failed"
+            remember_stderr(error_summary(exc))
     elapsed = time.monotonic() - start_ts
     metrics = {
         "output_tokens": output_tokens,
@@ -297,12 +398,16 @@ def main():
         "rollout": rollout_path,
         "anomaly_reason": anomaly_reason or ("turn_failed" if rc else ""),
     }
+    if compactions.state is not None:
+        metrics["compaction_count"] = compactions.state.data.get("compaction_count", 0)
     if anomaly_reason or rc:
         if anomaly_reason:
             remember_stderr(bufs["stderr"].decode("utf-8", "replace").split("\n", 1)[0])
         details = b"\n".join(part for part in (*stderr_details, upstream_detail) if part)
         metrics["error_detail"] = details.decode("utf-8", "ignore")
     write_json(metrics_path, metrics)
+    if anomaly_reason == "compaction_escalation":
+        return COMPACTION_ESCALATION
     return 75 if anomaly_reason else rc
 
 

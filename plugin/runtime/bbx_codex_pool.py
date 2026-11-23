@@ -57,19 +57,29 @@ class PoolUnavailable(ConnectionError):
     pass
 
 
+class PoolSnapshotStale(PoolUnavailable):
+    pass
+
+
+def _stale_snapshot(detail):
+    return {"status": 75, "fallback": False, "anomaly_reason": "pool_snapshot_stale", "anomaly_detail": detail}
+
+
 def socket_exchange(config, request, timeout, connect_timeout=HANDSHAKE_SEC):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(connect_timeout)
         try:
             state = read_json(config / STATE, {})
             if request.get("action") == "run" and state.get("snapshot_root", SNAPSHOT_ROOT) != SNAPSHOT_ROOT:
-                raise PoolUnavailable("The Codex pool belongs to a different plugin snapshot")
+                raise PoolSnapshotStale("The Codex pool belongs to a different plugin snapshot")
             path = Path(state["socket_path"])
             metadata = path.lstat()
             if (metadata.st_uid != os.getuid() or not stat.S_ISSOCK(metadata.st_mode)
                     or stat.S_IMODE(metadata.st_mode) != 0o600):
                 raise PoolUnavailable("Invalid Codex pool socket")
             client.connect(str(path))
+        except PoolSnapshotStale:
+            raise
         except (OSError, KeyError, TypeError) as exc:
             raise PoolUnavailable("Codex pool is offline") from exc
         if request.get("action") == "run":
@@ -110,6 +120,8 @@ def start_pool(config, executable, home):
     try:
         with lock_file(config / LAUNCH_LOCK):
             return _start_locked(config, executable, home)
+    except PoolSnapshotStale:
+        raise
     except (OSError, RpcError) as exc:
         _startup_error.set(error_summary(exc))
         return None
@@ -119,15 +131,18 @@ def _start_locked(config, executable, home):
     entry = Path(sys.argv[0]).absolute()
     if (entry.name in {"bbx.py", "bbx_codex_pool.py"} and entry.parent.resolve() != entry.parent
             and str(entry.resolve().parent.parent) != SNAPSHOT_ROOT):
-        raise PoolUnavailable("The active plugin snapshot changed while starting the pool")
+        raise PoolSnapshotStale("The active plugin snapshot changed while starting the pool")
     status = control(config, "status")
     if status["running"]:
-        if (not status["stopping"] and status.get("snapshot_root") == SNAPSHOT_ROOT
+        stale = status.get("snapshot_root") != SNAPSHOT_ROOT
+        if (not status["stopping"] and not stale
                 and (status["config_revision"] == config_revision(home) or status["active_turns"])):
             return True
         if not status["stopping"]:
             control(config, "stop")
         if not wait_for_exit(config, STARTUP_SEC):
+            if stale:
+                raise PoolSnapshotStale("The previous plugin snapshot is still draining its Codex pool")
             raise PoolUnavailable("Previous Codex pool did not finish draining")
     log_path = config / STDERR_LOG
     previous = None
@@ -197,7 +212,9 @@ class Broker:
                 response = {"running": True, "active_turns": self.active, "stopping": self.stopping,
                             "pid": os.getpid(), "config_revision": self.revision, "snapshot_root": SNAPSHOT_ROOT,
                             "live_turns": [turn.snapshot() for turn in list(self.turns)]}
-            elif action == "run" and not self.stopping and request.get("snapshot_root", SNAPSHOT_ROOT) == SNAPSHOT_ROOT:
+            elif action == "run" and request.get("snapshot_root", SNAPSHOT_ROOT) != SNAPSHOT_ROOT:
+                response = _stale_snapshot("The request belongs to a different plugin snapshot")
+            elif action == "run" and not self.stopping:
                 response = await self.run_turn(request, reader)
             else:
                 response = {"status": 69, "fallback": True, "anomaly_reason": "app_server_unavailable"}
@@ -305,6 +322,8 @@ def run_request(config, executable, home, request):
     try:
         hit = start_pool(config, executable, home)
         detail = _startup_error.get()
+    except PoolSnapshotStale as exc:
+        return _stale_snapshot(str(exc))
     finally:
         _startup_error.reset(token)
     if hit is None:
@@ -316,6 +335,8 @@ def run_request(config, executable, home, request):
         wall = limits["max_wall_sec"]
         timeout = wall + RUN_TIMEOUT_GRACE_SEC if wall else None
         result = socket_exchange(config, {**request, **limits, "action": "run"}, timeout)
+    except PoolSnapshotStale as exc:
+        result = _stale_snapshot(str(exc))
     except PoolUnavailable:
         result = {"status": 69, "fallback": True, "anomaly_reason": "app_server_unavailable"}
     except TimeoutError:
@@ -357,7 +378,11 @@ def main():
                 print(json.dumps(status))
                 return 75
         if args.action == "restart":
-            start_pool(config, executable, home)
+            try:
+                start_pool(config, executable, home)
+            except PoolSnapshotStale as exc:
+                print(json.dumps(_stale_snapshot(str(exc))))
+                return 75
         else:
             print(json.dumps(status))
             return 0
