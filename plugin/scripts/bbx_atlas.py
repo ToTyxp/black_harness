@@ -160,7 +160,9 @@ def _registered_tag(row, root):
     while (without_parens := TAG_PARENS.sub("", description)) != description:
         description = without_parens
     first_phrase = TAG_SEPARATOR.split(description, maxsplit=1)[0]
-    return _safe_text(TAG_PREFIX.sub("", first_phrase.lstrip()), 8, root)
+    first_phrase = TAG_PREFIX.sub("", first_phrase.lstrip())
+    safe_phrase = _safe_text(first_phrase, len(first_phrase), root)
+    return " ".join(safe_phrase.split())[:8].rstrip()
 
 
 def _registered(rows, root, tracked, files):
@@ -555,13 +557,12 @@ def _build_graph(root, parsed_rows):
 
 
 def _cache_path(root):
-    override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
     try:
-        config = Path(override or policy.BBX_CONFIG_ROOT).expanduser().resolve()
+        config = Path(bbx_schema.get_config_dir()).resolve()
         directory = config / "atlas_names"
         if config.is_relative_to(root) or directory.resolve() != directory:
             return None
-        return Path(bbx_schema.get_config_dir()) / "atlas_names" / (telemetry_store.hash_repo(str(root)) + ".json")
+        return directory / (telemetry_store.hash_repo(str(root)) + ".json")
     except (OSError, RuntimeError, ValueError):
         return None
 

@@ -1,3 +1,4 @@
+import inspect
 import json
 import os
 from pathlib import Path
@@ -154,6 +155,7 @@ class AtlasGraphTests(unittest.TestCase):
             "| --- | --- | --- | --- |\n"
             "| schema | 统一负责 `内部代号，略`（补充(细节)）数据模型注册与状态校验，后续说明 | | |\n"
             "| review | `Sol` 队长驱动 `Carbon` 自治、校验 `Astra` | | |\n"
+            "| clipped | 处理方案校验项 进度 | | |\n"
             "| empty | 负责（补充）、说明 | | |\n"
             "| internal | `lib/internal.py` | | |\n"
             "| Module | Status | Scope | Exclusions | Flow |\n"
@@ -163,7 +165,7 @@ class AtlasGraphTests(unittest.TestCase):
         rows = bbx_ctl.parse_workspace_atlas(str(self.workspace))
         nodes = self.nodes(self.graph(rows))
         self.assertEqual({label: node["tag"] for label, node in nodes.items()}, {
-            "schema": "数据模型注册与状", "review": "队长驱动  自治",
+            "schema": "数据模型注册与状", "review": "队长驱动 自治", "clipped": "处理方案校验项",
             "empty": "", "internal": "", "reviewer": "active",
         })
 
@@ -401,11 +403,28 @@ class AtlasGraphTests(unittest.TestCase):
                 self.assertGreaterEqual(cache["fail_until"], start + 1800)
                 self.assertEqual(json.loads(self.cli("graph"))["layers"][0]["label"], "模块")
 
-    def test_config_beneath_checkout_keeps_worktree_read_only(self):
+    def test_cache_path_uses_only_the_shared_config_directory(self):
+        inside = self.workspace / "config"
+        with patch.dict(os.environ, CODEX_BLACKBOX_CONFIG_DIR=str(inside)):
+            with patch.object(bbx_atlas.bbx_schema, "get_config_dir", return_value=str(self.config)) as getter:
+                self.assertEqual(bbx_atlas._cache_path(self.workspace), self.cache())
+                getter.assert_called_once_with()
+        with patch.object(bbx_atlas.bbx_schema, "get_config_dir", return_value=str(inside)) as getter:
+            self.assertIsNone(bbx_atlas._cache_path(self.workspace))
+            getter.assert_called_once_with()
+        self.assertNotIn("BBX_CONFIG_ROOT", inspect.getsource(bbx_atlas._cache_path))
+
+    def test_cache_path_rejects_a_symlinked_names_directory(self):
+        self.config.mkdir()
+        (self.config / "atlas_names").symlink_to(self.workspace, target_is_directory=True)
+        self.assertIsNone(bbx_atlas._cache_path(self.workspace))
+
+    def test_config_beneath_checkout_keeps_atlas_cache_disabled(self):
         self.track({"a.py": ""})
-        with patch.dict(os.environ, CODEX_BLACKBOX_CONFIG_DIR=str(self.workspace / "config")):
+        config = self.workspace / "config"
+        with patch.dict(os.environ, CODEX_BLACKBOX_CONFIG_DIR=str(config)):
             self.assertEqual(self.graph()["layers"][0]["label"], "模块")
-        self.assertFalse((self.workspace / "config").exists())
+        self.assertEqual(list(config.iterdir()), [])
 
 
 if __name__ == "__main__":
