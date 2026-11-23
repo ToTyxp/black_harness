@@ -2,13 +2,10 @@
 """Connect bridge invocations to the pool and the single-shot fallback."""
 
 import argparse
-from contextlib import suppress
-import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
-import stat
 import subprocess
 import sys
 import time
@@ -18,15 +15,11 @@ from bbx_pool_home import (
     get_config_dir, read_json, write_json, write_private,
 )
 from bbx_pool_turn import ACTIONS, watchdog_limits
-from bbx_schema import HEX40_RE, UUID_RE, SchemaError, validate_receipt_envelope
-from telemetry_store import append_event, compact_line, latest_probe_metrics, summarize_probe_stats
+from bbx_schema import HEX40_RE
+from telemetry_store import append_event, compact_line, summarize_probe_stats
 
 RUNTIME = Path(__file__).resolve().parent
 EMPTY_GIT_STAT = "0 files changed"
-BOARD_PROBES = {
-    "resolved_tier": "unknown", "spawn_ms": "-", "tok_per_sec": "-",
-    "compaction_count": "-", "suppressed_output_bytes": "-",
-}
 
 
 def exec_arguments(codex, home, cwd, role, effort, session, output, schema):
@@ -168,91 +161,6 @@ def receipt_git_stat(repo, workspace, expected, head):
     return EMPTY_GIT_STAT
 
 
-def render_receipt(argv):
-    parser = argparse.ArgumentParser(prog="bbx_pool_bridge.py render-receipt")
-    parser.add_argument("--wt-meta", required=True, help="verified worktree metadata JSON")
-    parser.add_argument("--dispatch", required=True, help="path to the verified dispatch")
-    parser.add_argument("--raw-receipt", required=True, type=Path)
-    parser.add_argument("--receipt-out", required=True, type=Path)
-    parser.add_argument("--out-file", required=True)
-    parser.add_argument("--sid-file", required=True, type=Path)
-    args = parser.parse_args(argv)
-
-    raw = args.raw_receipt.read_bytes()
-    try:
-        receipt = json.loads(raw)
-        if not isinstance(receipt, dict) or "schema" in receipt:
-            receipt = validate_receipt_envelope(receipt)
-    except SchemaError as exc:
-        print(f"{exc.code}: {exc.message}", file=sys.stderr)
-        return exc.exit_code
-    write_private(args.receipt_out, raw)
-    if args.out_file:
-        write_private(Path(args.out_file), raw)
-
-    meta = json.loads(args.wt_meta)
-    dispatch = read_json(Path(args.dispatch))
-    common_git = meta.get("common_git")
-    dispatch_id = dispatch.get("dispatch_id") if "schema" in receipt else None
-    if isinstance(common_git, str) and common_git and isinstance(dispatch_id, str) and UUID_RE.fullmatch(dispatch_id):
-        with suppress(OSError):
-            if (root := Path(common_git)).is_dir():
-                archive = root / "gate-receipts" / "receipts" / f"{dispatch_id}.json"
-                archive.parent.mkdir(parents=True, exist_ok=True)
-                write_private(archive, raw)
-    repo = meta.get("repo_real", "")
-    workspace = meta.get("wt_real") or repo
-    if args.receipt_out.parent.name == ".task-tmp":
-        workspace = str(args.receipt_out.parent.parent.resolve())
-    module_id = receipt.get("module_id") or dispatch.get("module_id") or meta.get("module_id") or ""
-    goal = compact_line(meta.get("goal") or "") or compact_line(module_id) or "无"
-    intent = compact_line(dispatch.get("intent") or "") or compact_line(dispatch.get("objective") or "")
-    head = receipt.get("head_sha", "")
-    git_stat = receipt_git_stat(repo, workspace, dispatch.get("expected_head_sha"), head)
-    metrics = latest_probe_metrics(workspace)
-    probe_summary = " ".join(f"{key}={metrics.get(key, default)}" for key, default in BOARD_PROBES.items())
-    evidence = receipt.get("evidence", "")
-    assumptions = receipt.get("assumptions")
-    if assumptions is None:
-        assumptions = [line for item in receipt.get("risks", []) if (line := compact_line(item))]
-    reef = [line for item in assumptions if (line := compact_line(item))] or ["无"]
-    if line := compact_line(evidence):
-        reef.append(line)
-    board = "\n".join((
-        f"🎯 发信冻结: [{goal}] {intent}".rstrip(),
-        f"📦 Git 真值: {git_stat} | {probe_summary}",
-        f"⚠️ 中文暗礁: {'；'.join(reef)}",
-    ))
-    try:
-        append_event(
-            component="codex_bridge", action="render_receipt", exit_code=0, is_anomaly=False,
-            workspace=workspace, git_stat=git_stat, goal=goal, intent=intent,
-        )
-    except OSError:
-        pass
-    print(json.dumps({
-        "status": receipt.get("state", "failed"), "head_sha": head,
-        "session_id": args.sid_file.read_text().strip() if args.sid_file.is_file() else "",
-        "git_stat": git_stat, "evidence": evidence, "assumptions": assumptions, "board": board,
-    }, ensure_ascii=False, separators=(",", ":")))
-    return 0
-
-
-def dir_tree_snapshot(root):
-    h = hashlib.sha256()
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d != ".git")
-        for fn in sorted(filenames):
-            p = os.path.join(dirpath, fn)
-            st = os.lstat(p)
-            rel = os.path.relpath(p, root)
-            if stat.S_ISLNK(st.st_mode):
-                h.update(f"L:{rel}:{os.readlink(p)}\n".encode("utf-8", errors="surrogateescape"))
-            else:
-                h.update(f"F:{rel}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8", errors="surrogateescape"))
-    return h.hexdigest()
-
-
 def main():
     if sys.argv[1:2] == ["bridge-event"]:
         parser = argparse.ArgumentParser(prog="bbx_pool_bridge.py bridge-event")
@@ -263,11 +171,6 @@ def main():
         event = parser.parse_args(sys.argv[2:])
         record(event.action, event.rc, 0, event.workspace, raw_diag=compact_line(event.diag, 4096) if event.rc else "")
         return 0
-    if sys.argv[1:2] == ["dir-tree-snapshot"]:
-        print(dir_tree_snapshot(sys.argv[2]))
-        return 0
-    if sys.argv[1:2] == ["render-receipt"]:
-        return render_receipt(sys.argv[2:])
     if sys.argv[1:2] == ["probe-event"]:
         rc = int(sys.argv[2])
         record("pool_probe", rc, 0)
