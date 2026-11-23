@@ -140,8 +140,11 @@ class Turn:
         self.schema = request.get("output_schema")
         if not isinstance(self.prompt, str) or (self.schema is not None and not isinstance(self.schema, dict)):
             raise ValueError("Turn requires a text prompt and an optional output schema")
+        readonly = request.get("readonly")
+        if self.role == "reviewer" and readonly is None and not review_sandbox_cwd(self.cwd):
+            readonly = True
         self.model, self.effort, self.tier, self.readonly = role_settings(
-            self.role, request.get("effort"), request.get("model"), request.get("readonly"),
+            self.role, request.get("effort"), request.get("model"), readonly,
         )
         if self.role == "reviewer" and not self.readonly and not review_sandbox_cwd(self.cwd):
             raise ValueError("Executable review requires a managed review checkout")

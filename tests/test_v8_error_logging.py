@@ -544,7 +544,8 @@ class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
 
         def respond(config, codex, home, request):
             self.assertEqual(request["role"], "reviewer")
-            self.assertEqual(request["cwd"], str(repo))
+            self.assertEqual(request["repo"], str(repo))
+            self.assertNotEqual(request["cwd"], str(repo))
             changed = self.run_cli(sys.executable, "-B", "-c",
                                    "import sys; from pathlib import Path; Path(sys.argv[1]).write_text('edited')",
                                    tracked)
