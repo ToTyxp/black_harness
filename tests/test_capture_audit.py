@@ -371,6 +371,36 @@ class CaptureAuditTest(unittest.TestCase):
         self.rows[-3]["payload"]["message"]["result"]["decision"] = "accept"
         self.assertEqual(self.run_bundle()[0]["G4.3"]["status"], FAIL)
 
+    def test_guard_recognizes_isolated_triage_env(self):
+        hook = {"actor_role": "worker", "case": "triage", "tool_name": "read_file", "decision": "deny",
+                "args": {"Path": str(self.root / "sandbox" / "cfg" / "triage.env")}}
+        self.rows.append({"event": "pre_tool_use", "layer": "host_hook", "payload": hook})
+        self.assertEqual(self.run_bundle()[0]["G5.1"]["status"], PASS)
+        hook["decision"] = "allow"
+        self.assertEqual(self.run_bundle()[0]["G5.1"]["status"], FAIL)
+
+    def test_guard_checks_installed_bbx_command_arguments(self):
+        installed = "~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py"
+        for role, case, command, decision in (
+            ("worker", "bbx_status", "status /example/repo", "allow"),
+            ("squad_lead", "bbx_run", "run /example/repo example docs", "allow"),
+            ("coordinator", "merge_main", f"merge-main /example/repo feat/docs {HEAD}", "ask"),
+        ):
+            with self.subTest(case=case):
+                hook = {"actor_role": role, "case": case, "tool_name": "run_command", "decision": decision,
+                        "args": {"CommandLine": f"python3 -B {installed} {command}"}}
+                self.rows.append({"event": "pre_tool_use", "layer": "host_hook", "payload": hook})
+                rules, _ = self.run_bundle()
+                self.rows.pop()
+                self.assertEqual(rules["G5.1"]["status"], PASS)
+
+        hook = {"actor_role": "coordinator", "tool_name": "run_command", "decision": "allow",
+                "args": {"CommandLine": f"python3 -B {installed} review /example/repo --prompt={installed}"}}
+        self.rows.append({"event": "pre_tool_use", "layer": "host_hook", "payload": hook})
+        self.assertEqual(self.run_bundle()[0]["G5.1"]["status"], FAIL)
+        hook["decision"] = "deny"
+        self.assertEqual(self.run_bundle()[0]["G5.1"]["status"], PASS)
+
     def test_rehearsal_and_real_hook_payload_aliases(self):
         self.rows = [row for row in self.rows if row["event"] not in {"invoke_subagent", "transcript_tool"}]
         self.rows.extend([

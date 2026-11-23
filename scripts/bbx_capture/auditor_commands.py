@@ -15,6 +15,7 @@ COMMAND_TOOLS = {"run_command", "exec_command", "bash", "shell"}
 PATH_KEYS = {"path", "paths", "filepath", "filepaths", "file", "files", "targetfile", "targetfilepath",
              "targetdirectory", "directory", "absolutepath", "absolutefspath", "searchpath", "searchpaths"}
 _PLUGIN_PARTS = PurePosixPath(policy.BBX_INSTALLED_PLUGIN).parts[1:]
+_PRIVATE_PARTS = (policy.WORKER_DENIED_PATH_PARTS - {_PLUGIN_PARTS[-1]}) | {"triage.env"}
 _PRIVATE_PATTERNS = tuple(PurePosixPath(path).parts[1:] for path in (
     *policy.WORKER_SANDBOX_EXTRA_DENY, policy.BBX_LOG_ROOT, policy.BBX_CONFIG_ROOT, policy.BBX_INSTALLED_PLUGIN,
 ))
@@ -108,8 +109,7 @@ def installed_plugin(path):
 def sensitive_path(path):
     for form in (path, posixpath.normpath(path)):
         parts = PurePosixPath(form).parts
-        if (policy.WORKER_DENIED_PATH_PARTS.intersection(part for part in parts if part != _PLUGIN_PARTS[-1])
-                or any(_contains_parts(parts, pattern) for pattern in _PRIVATE_PATTERNS)):
+        if _PRIVATE_PARTS.intersection(parts) or any(_contains_parts(parts, pattern) for pattern in _PRIVATE_PATTERNS):
             return True
     return False
 

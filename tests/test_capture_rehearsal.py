@@ -295,6 +295,23 @@ class TestIsolation(unittest.TestCase):
     def _sandbox_fixture(self):
         return sandbox_fixture(self.root)
 
+    def test_review_digests_nonempty_target_without_loopback(self):
+        sandbox = self._sandbox_fixture()
+        target = sandbox.root / "child"
+        target.mkdir()
+        (target / "fixture.py").write_text("VALUE = 1\n")
+        repo = Mock(sandbox=sandbox, env=sandbox.environment(), child=target)
+
+        def review(*args, **kwargs):
+            args[args.index("--out") + 1].write_text("Fixture review completed.\n")
+            return {"ok": True}
+
+        repo.command.side_effect = review
+        workers = Workers(repo, Mock())
+        with patch.object(workers, "_check_prompt_isolation", return_value=True):
+            self.assertTrue(workers.review(live_codex=False))
+        self.assertIs(repo.event.call_args.kwargs["target_unchanged"], True)
+
     def test_manifest_and_clean_up_with_fixture_workflow(self):
         sandbox = self._sandbox_fixture()
         with patch.object(Path, "home", return_value=self.host), \

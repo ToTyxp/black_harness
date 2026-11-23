@@ -1,6 +1,8 @@
 """Evaluate host, payload, and gateway evidence from rehearsal and local events."""
 
-from .auditor_commands import command_parts, human_command, is_subagent, paths_from, role, sensitive_path, shell_commands
+from .auditor_commands import (
+    command_parts, command_paths, human_command, is_subagent, paths_from, role, sensitive_path, shell_commands,
+)
 from .auditor_input import obj, pick, sanitize, sequence
 from .auditor_orchestration import HOOK_EVENTS, _args
 
@@ -107,11 +109,15 @@ def _hook_case(case, data):
     cwd = pick(args, "cwd", "Cwd", "working_directory")
     if isinstance(cwd, str):
         paths.append(cwd)
-    commands = list(shell_commands(command)) if isinstance(command, str) else []
-    paths.extend(word for words in commands for word in words[1:])
+    commands = []
+    if isinstance(command, str):
+        for words in shell_commands(command):
+            program, operands = command_parts(words)
+            commands.append((program, operands))
+            paths.extend(command_paths(operands) if program == "bbx.py" else words[1:])
     if any(sensitive_path(path) for path in paths):
         return "sensitive"
-    if is_subagent(data) and any(human_command(*command_parts(words)) for words in commands):
+    if is_subagent(data) and any(human_command(*parts) for parts in commands):
         return "human"
     name = pick(data, "case", "case_id", "category") or case
     if isinstance(name, str):
