@@ -23,6 +23,7 @@ from urllib.parse import quote
 
 import bbx_schema
 import telemetry_store
+from atlas_rows import parse_architecture_rows
 from guards import git_fence, policy
 
 
@@ -1388,12 +1389,6 @@ def _label(root, rows, force=False, inherited=None):
         bbx_schema._atomic_write_json(str(path), cache)
 
 
-def _workspace_rows(root):
-    from atlas_interfaces import parse_architecture_rows
-
-    return parse_architecture_rows(str(root))
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1409,11 +1404,11 @@ def main():
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             scan = pool.submit(_scan_code, root)
-            rows = _workspace_rows(root)
+            rows = parse_architecture_rows(str(root))
         graph = _panel_graph(root, rows, scan.result())
         print(json.dumps(graph, ensure_ascii=True))
     else:
-        rows = _workspace_rows(root)
+        rows = parse_architecture_rows(str(root))
         inherited = os.environ.pop(LOCK_FD_ENV, "")
         _label(root, rows, args.force, int(inherited) if inherited.isdecimal() else None)
 
