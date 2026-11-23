@@ -341,6 +341,14 @@ class GitAndReviewLifecycleTests(LifecycleFixture):
                 result = self.cli("review", "--prompt", prompt, "--out", out, ok=False)
                 self.assertEqual(result["reason"], "OUTPUT_INSIDE_REVIEW_TREE")
                 self.assertFalse(out.exists())
+        self.repo = self.root / "separate-checkout"
+        self.repo.mkdir()
+        common = self.root / "separate-git-dir"
+        self.git("init", "--template=", "--separate-git-dir", str(common))
+        out = common / "out.md"
+        result = self.cli("review", "--prompt", prompt, "--out", out, ok=False)
+        self.assertEqual(result["reason"], "OUTPUT_INSIDE_REVIEW_TREE")
+        self.assertFalse(out.exists())
 
     def test_review_detects_head_changes_and_equal_length_edits(self):
         runtime = os.pathsep.join(map(str, (PLUGIN, CLI.parent, PLUGIN / "scripts")))
