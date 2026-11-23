@@ -248,12 +248,22 @@ Path(output).write_text(receipt)
     def test_readonly_review_stays_in_place_and_uses_reader_sessions(self):
         adapters.SessionState(self.config, SESSION, self.repo).begin("reviewer", resume=False, readonly=True)
         self.pool.return_value = {"status": 0, "final": "read-only review result", "session_id": SESSION}
-        turn = adapters.run_review(backend="codex", repo_dir=str(self.repo), prompt_text="review",
-                                   session_id=SESSION, readonly=True)
-        self.assertTrue(turn.ok, turn)
-        request = self.pool.call_args.args[-1]
-        self.assertEqual((request["cwd"], request["readonly"]), (str(self.repo), True))
+        for readonly in (True, None):
+            with self.subTest(readonly=readonly):
+                turn = adapters.run_review(backend="codex", repo_dir=str(self.repo), prompt_text="review",
+                                           session_id=SESSION.upper(), readonly=readonly)
+                self.assertTrue(turn.ok, turn)
+                request = self.pool.call_args.args[-1]
+                self.assertEqual((request["cwd"], request["readonly"]), (str(self.repo), True))
         self.assertFalse((self.repo / ".task-tmp").exists())
+
+        self.pool.reset_mock()
+        for directory, readonly in ((self.repo, False), (self.wt, None)):
+            with self.subTest(directory=directory, readonly=readonly):
+                turn = adapters.run_review(backend="codex", repo_dir=str(directory), prompt_text="review",
+                                           session_id=SESSION, readonly=readonly)
+                self.assertEqual(turn.reason, "invalid_codex_session")
+        self.pool.assert_not_called()
 
     def test_review_and_probe_keep_telemetry_actions(self):
         self.pool.return_value = {"status": 0, "final": "review result", "session_id": SESSION}

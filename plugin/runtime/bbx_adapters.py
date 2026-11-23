@@ -23,7 +23,7 @@ import bbx_codex_pool
 import bbx_exec_supervisor
 from bbx_git import review_cow_sandbox
 from bbx_pool_bridge import probe_status, record
-from bbx_pool_home import get_config_dir, prepare_home, write_json
+from bbx_pool_home import get_config_dir, prepare_home, read_json, write_json
 from bbx_pool_policy import MAX_SOL_EXTENSIONS, SessionState
 from bbx_pool_turn import ACTIONS, role_settings, watchdog_limits
 from bbx_schema import UUID_RE, workspace_root
@@ -307,6 +307,12 @@ def _codex_turn(req, *, worker):
         executable = _codex_executable(resume=bool(req.session_id))
         gateway = _gateway_preflight()
         config = Path(get_config_dir())
+        if role == "reviewer" and req.readonly is None and req.session_id:
+            state = read_json(config / "pool-sessions" / f"{req.session_id.lower()}.json", {})
+            if (isinstance(state, dict) and state.get("family") == "reader"
+                    and state.get("cwd") == str(Path(req.cwd).resolve())):
+                readonly = True
+                req = replace(req, readonly=True)
         source = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
         search = _codex_path(executable, _CODEX_SHIM_SOURCES.get(executable))
         with _codex_environment(PATH=search):
