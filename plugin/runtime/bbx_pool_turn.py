@@ -12,7 +12,7 @@ import time
 
 from bbx_pool_home import PROFILE_READER, PROFILE_WORKER, worker_tmpdir
 from bbx_pool_policy import APPROVAL_METHODS, ApprovalPolicy, SessionState, operation
-from bbx_pool_rpc import RpcError, error_summary
+from bbx_pool_rpc import RpcError, error_summary, message_thread, spawn_parent, spawn_receivers
 from guards.policy import review_sandbox_cwd
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -84,10 +84,10 @@ def watchdog_deadline(limits, started, last_progress, active_tools):
     return deadline, reason
 
 
-def track_tool(active_tools, item, completed, now):
+def track_tool(active_tools, item, completed, now, *, thread=None):
     kind, item_id = item.get("type"), item.get("id")
     if kind in TOOL_TYPES and item_id is not None:
-        key = (kind, item_id)
+        key = (thread, kind, item_id)
         if completed:
             active_tools.pop(key, None)
         else:
@@ -299,12 +299,29 @@ class Turn:
             self.anomaly_reason = "app_server_disconnect" if disconnected else "turn_failed"
             return self.result(fallback=not self.turn_sent)
         finally:
-            if self.turn_sent and not self.terminal:
-                await self.interrupt()
-            if attached:
-                self.rpc.routes.pop(self.sid, None)
-                with suppress(RpcError, TimeoutError, OSError):
-                    await self.rpc.call("thread/unsubscribe", {"threadId": self.sid}, timeout=2)
+            try:
+                if self.turn_sent and not self.terminal:
+                    await self.interrupt()
+            finally:
+                if attached:
+                    await self.detach()
+
+    async def detach(self):
+        # The RPC reader can bind descendants before the Turn consumes their spawn events.
+        threads = [sid for sid, queue in self.rpc.routes.items() if queue is self.queue]
+        for sid in threads:
+            self.rpc.routes.pop(sid)
+        while not self.queue.empty():
+            message = self.queue.get_nowait()
+            if message and "id" in message:
+                with suppress(OSError, RpcError):
+                    self.rpc.respond(message)
+
+        async def unsubscribe(sid):
+            with suppress(RpcError, TimeoutError, OSError):
+                await self.rpc.call("thread/unsubscribe", {"threadId": sid}, timeout=2)
+
+        await asyncio.gather(*(unsubscribe(sid) for sid in threads))
 
     async def events(self):
         while not self.terminal and not self.rc:
@@ -336,19 +353,24 @@ class Turn:
                     if "id" in message:
                         self.rpc.respond(message)
                     elif message.get("method") == "turn/completed":
-                        turn = message["params"]["turn"]
-                        self.terminal = turn["id"] == self.turn_id
+                        params = message["params"]
+                        if message_thread(params) in (None, self.sid):
+                            self.terminal = params["turn"]["id"] == self.turn_id
         except (TimeoutError, OSError):
             await self.rpc.close()
 
     def handle(self, message):
         method = message["method"]
         params = message.get("params") or {}
-        if params.get("turnId") not in (None, self.turn_id):
+        msg_thread = message_thread(params)
+        if method == "thread/started" and spawn_parent(params) in ({self.sid} | self.children):
+            self.register_child(msg_thread)
+        is_child = msg_thread in self.children
+        if not is_child and (msg_thread not in (None, self.sid) or params.get("turnId") not in (None, self.turn_id)):
             if "id" in message:
                 self.rpc.respond(message)
             return
-        if method == "error" and "id" not in message:
+        if not is_child and method == "error" and "id" not in message:
             error = params.get("error") or {}
             detail = error_summary(error, include_info=True)
             self.anomaly_detail = detail or self.anomaly_detail
@@ -360,27 +382,27 @@ class Turn:
                     self.rc, self.anomaly_reason = 75, "upstream_network_errors"
                 return
         self.last_progress = time.monotonic()
-        self.consec_net_errs = 0
+        if not is_child:
+            self.consec_net_errs = 0
+        thread = msg_thread if is_child else self.sid
         if "id" in message:
             self.approval(message, params)
         elif method in OUTPUT_EVENTS:
             output = params.get("delta") or params.get("chunk") or ""
-            self.output_bytes[params.get("itemId") or params.get("processId")] += len(output.encode())
-        elif method == "item/agentMessage/delta":
+            self.output_bytes[thread, params.get("itemId") or params.get("processId")] += len(output.encode())
+        elif method == "item/agentMessage/delta" and not is_child:
             self.message_deltas[params.get("itemId")].append(params.get("delta") or "")
         elif method == "thread/tokenUsage/updated":
-            usage = params["tokenUsage"]
-            total = usage.get("total", {}).get("totalTokens")
-            if total not in self.usage_events:
-                self.usage_events.add(total)
-                last = usage.get("last") or {}
-                self.metrics["output_tokens"] += int(last.get("outputTokens") or 0)
-                self.metrics["input_tokens"] += int(last.get("inputTokens") or last.get("input_tokens") or 0)
-                self.metrics["cached_input_tokens"] += int(
-                    last.get("cachedInputTokens") or last.get("cached_input_tokens") or 0
-                )
+            self.token_usage(thread, params["tokenUsage"])
         elif method in ("item/started", "item/completed"):
-            self.item(params["item"], method == "item/completed")
+            self.item(params["item"], method == "item/completed", child=msg_thread if is_child else None)
+        elif is_child:
+            if method == "turn/completed":
+                for item in params["turn"].get("items", []):
+                    self.item(item, True, child=msg_thread)
+                for key in [key for key in self.active_commands if key[0] == msg_thread]:
+                    del self.active_commands[key]
+                self.update_tool_time(time.monotonic())
         elif method == "thread/compacted":
             self.compacted += 1
             self.check_compactions()
@@ -398,29 +420,49 @@ class Turn:
         elif method == "thread/started":
             self.rollout = params.get("thread", {}).get("path") or self.rollout
 
-    def item(self, item, completed):
-        kind, item_id = item.get("type"), item.get("id")
-        now = time.monotonic()
-        was_busy = bool(self.active_commands)
-        track_tool(self.active_commands, item, completed, now)
-        is_busy = bool(self.active_commands)
-        if not was_busy and is_busy and self.command_exec_started is None:
-            self.command_exec_started = now
-        elif was_busy and not is_busy and self.command_exec_started is not None:
+    def register_child(self, child):
+        if child and child != self.sid and self.rpc.routes.setdefault(child, self.queue) is self.queue:
+            self.children.add(child)
+            self.metrics["subagent_spawns"] = len(self.children)
+
+    def token_usage(self, thread, usage):
+        key = (thread, usage.get("total", {}).get("totalTokens"))
+        if key in self.usage_events:
+            return
+        self.usage_events.add(key)
+        last = usage.get("last") or {}
+        self.metrics["output_tokens"] += int(last.get("outputTokens") or 0)
+        self.metrics["input_tokens"] += int(last.get("inputTokens") or last.get("input_tokens") or 0)
+        self.metrics["cached_input_tokens"] += int(last.get("cachedInputTokens") or last.get("cached_input_tokens") or 0)
+
+    def update_tool_time(self, now):
+        if self.active_commands:
+            if self.command_exec_started is None:
+                self.command_exec_started = now
+        elif self.command_exec_started is not None:
             self.tool_exec_sec += max(now - self.command_exec_started, 0.0)
             self.command_exec_started = None
+
+    def item(self, item, completed, *, child=None):
+        kind, item_id = item.get("type"), item.get("id")
+        thread = self.sid if child is None else child
+        now = time.monotonic()
+        track_tool(self.active_commands, item, completed, now, thread=thread)
+        self.update_tool_time(now)
+        for receiver in spawn_receivers(item):
+            self.register_child(receiver)
+        if kind == "commandExecution" and completed:
+            size = len((item.get("aggregatedOutput") or "").encode())
+            key = (thread, item_id)
+            self.output_bytes[key] = max(self.output_bytes[key], size)
+        if child is not None:
+            return
         if kind in ("contextCompaction", "ContextCompaction"):
             self.compaction_items.add(item_id)
             self.check_compactions()
         elif kind == "agentMessage" and completed:
             if item.get("phase") != "commentary":
                 self.final = item.get("text") or "".join(self.message_deltas.get(item_id, ()))
-        elif kind == "commandExecution" and completed:
-            size = len((item.get("aggregatedOutput") or "").encode())
-            self.output_bytes[item_id] = max(self.output_bytes[item_id], size)
-        elif kind == "collabAgentToolCall" and item.get("tool") == "spawnAgent":
-            self.children.update(item.get("receiverThreadIds") or [])
-            self.metrics["subagent_spawns"] = len(self.children)
 
     def check_compactions(self):
         seen = max(len(self.compaction_items), self.compacted)

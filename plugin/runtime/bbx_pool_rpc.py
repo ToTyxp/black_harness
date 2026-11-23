@@ -21,6 +21,28 @@ class RpcError(Exception):
     pass
 
 
+def message_thread(params):
+    return params.get("threadId") or params.get("conversationId") or (params.get("thread") or {}).get("id")
+
+
+def spawn_parent(params):
+    source = (params.get("thread") or {}).get("source")
+    subagent = source.get("subAgent") if isinstance(source, dict) else None
+    if isinstance(subagent, dict):
+        spawn = subagent.get("thread_spawn") or subagent.get("threadSpawn")
+        if isinstance(spawn, dict):
+            return spawn.get("parent_thread_id") or spawn.get("parentThreadId")
+    return None
+
+
+def spawn_receivers(item):
+    if item.get("type") == "collabAgentToolCall" and item.get("tool") == "spawnAgent":
+        receivers = item.get("receiverThreadIds")
+        if isinstance(receivers, list):
+            return [sid for sid in receivers if isinstance(sid, str) and sid]
+    return ()
+
+
 def error_summary(error, *, include_info=False):
     def text(value):
         if value is None:
@@ -116,7 +138,7 @@ class AppServer:
             for future in self.waiting.values():
                 if not future.done():
                     future.set_exception(RpcError("Codex app-server closed its stream"))
-            for queue in self.routes.values():
+            for queue in set(self.routes.values()):
                 queue.put_nowait(None)
 
     async def read_stderr(self):
@@ -140,8 +162,16 @@ class AppServer:
                     future.set_result(message.get("result") or {})
             return
         params = message.get("params") or {}
-        queue = self.routes.get(params.get("threadId") or params.get("conversationId"))
+        sid = message_thread(params)
+        if method == "thread/started" and sid:
+            parent_queue = self.routes.get(spawn_parent(params))
+            if parent_queue is not None:
+                self.routes.setdefault(sid, parent_queue)
+        queue = self.routes.get(sid)
         if queue is not None:
+            if method in ("item/started", "item/completed"):
+                for child in spawn_receivers(params.get("item") or {}):
+                    self.routes.setdefault(child, queue)
             queue.put_nowait(message)
         elif "id" in message:
             self.respond(message)

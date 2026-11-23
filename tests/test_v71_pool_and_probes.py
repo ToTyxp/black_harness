@@ -84,7 +84,14 @@ def receipt(summary):
     return fake.json.dumps({"state": "completed", "summary": summary, "assumptions": []})
 
 class WorkerReceiptServer(fake.FakeServer):
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.child_requests = {}
+
     def dispatch(self, msg):
+        if msg.get("method") is None and msg.get("id") in self.child_requests:
+            self.child_response(msg)
+            return
         if msg.get("method") == "turn/start":
             params = msg["params"]
             self.threads[params["threadId"]]["fixtureOutputSchema"] = params.get("outputSchema")
@@ -94,7 +101,50 @@ class WorkerReceiptServer(fake.FakeServer):
         plan = "# Target Plan Document for Review\n\n"
         if prompt.startswith(plan + "approvals "):
             prompt = prompt.removeprefix(plan)
+        if prompt == "child approvals":
+            self.child_turns(ctx)
+            return
         super().legacy_turn(ctx, prompt, params)
+
+    def child_turns(self, ctx):
+        usage = {"last": {"outputTokens": 5, "inputTokens": 8}, "total": {"totalTokens": 13}}
+        self.note("thread/tokenUsage/updated", ctx, tokenUsage=usage)
+        self.note("item/completed", ctx, item={
+            "type": "agentMessage", "id": "final", "phase": "final_answer", "text": "root review",
+        })
+        ctx["children_pending"] = 2
+        for index, command in enumerate(("python3 -B -m unittest", f"touch {self.root}/outside-review")):
+            sid = str(fake.uuid.uuid4())
+            tid = str(fake.uuid.uuid4())
+            child = {"sid": sid, "tid": tid}
+            if index == 0:
+                fake.send(method="thread/started", params={"thread": {"id": sid, "source": {
+                    "subAgent": {"thread_spawn": {"parent_thread_id": ctx["sid"]}},
+                }}})
+            else:
+                self.note("item/completed", ctx, item={
+                    "type": "collabAgentToolCall", "tool": "spawnAgent", "id": "spawn", "receiverThreadIds": [sid],
+                })
+            self.note("item/started", child, item={"type": "commandExecution", "id": "cmd"})
+            self.note("item/commandExecution/outputDelta", child, itemId="cmd", delta="child output")
+            self.note("thread/tokenUsage/updated", child, tokenUsage=usage)
+            self.note("thread/tokenUsage/updated", child, tokenUsage=usage)
+            rid = f"child-{index}"
+            self.child_requests[rid] = ctx, child
+            fake.send(id=rid, method=fake.COMMAND_APPROVAL, params={
+                "conversationId": sid, "turnId": tid, "itemId": "cmd", "cwd": ctx["cwd"], "command": command,
+            })
+
+    def child_response(self, msg):
+        ctx, child = self.child_requests.pop(msg["id"])
+        self.note("item/completed", child, item={"type": "commandExecution", "id": "cmd"})
+        self.note("item/completed", child, item={
+            "type": "agentMessage", "id": "final", "phase": "final_answer", "text": "child review",
+        })
+        self.note("turn/completed", child, turn={"id": ctx["tid"], "status": "failed", "items": []})
+        ctx["children_pending"] -= 1
+        if not ctx["children_pending"]:
+            self.note("turn/completed", ctx, turn={"id": ctx["tid"], "status": "completed", "items": []})
 
     def finish(self, ctx, status="completed"):
         if self.threads[ctx["sid"]].get("fixtureOutputSchema") is not None and status == "completed":
@@ -872,6 +922,21 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         self.assertIn("project_doc_max_bytes=0", argv)
         self.assertNotIn("--output-schema", argv)
         self.assertNotIn("multi_agent", argv)
+
+    def test_review_subagents_share_root_approvals_metrics_and_cleanup(self):
+        result = self.review("child approvals")
+        self.assertEqual(result["raw_text"], "root review")
+        metrics = result["metrics"]
+        self.assertEqual((metrics["approval_green"], metrics["approval_red"], metrics["subagent_spawns"]), (1, 1, 2))
+        self.assertEqual((metrics["input_tokens"], metrics["output_tokens"], metrics["suppressed_output_bytes"]),
+                         (24, 15, 2 * len("child output")))
+        log = [json.loads(line) for line in (self.root / "rpc.jsonl").read_text().splitlines()]
+        decisions = {entry["id"]: entry["result"]["decision"] for entry in log
+                     if str(entry.get("id", "")).startswith("child-")}
+        self.assertEqual(decisions, {"child-0": "accept", "child-1": "decline"})
+        unsubscribed = {entry["params"]["threadId"] for entry in self.rpc("thread/unsubscribe")}
+        self.assertEqual(len(unsubscribed), 3)
+        self.assertIn(result["session_id"], unsubscribed)
 
     def test_policy_reloads_deny_roots_and_checks_destructive_rm_targets(self):
         self.enterContext(patch("bbx_pool_policy.Path.home", return_value=self.root / "home"))
