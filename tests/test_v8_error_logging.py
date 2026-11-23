@@ -369,13 +369,22 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
         for command, decision in (
             (f"{prefix} batch-init", "allow"), (f"{prefix} update-spec", "allow"),
             (f"{prefix} land-batch", "allow"), (f"{prefix} gc", "allow"),
-            ("git status && python3 -B -m unittest", "allow"),
+            ("git status && python3 -B tests/test_example.py", "allow"),
+            ("git -C . rev-parse HEAD | cat", "allow"),
+            ("cd plugin && git diff", "allow"),
             (f"git status && {prefix} merge-main", "ask"), (f"{prefix} gc --apply", "ask"),
             ("bash ./scripts/publish-plugin-release.sh", "ask"),
             (f"sh -c '{prefix} gc --apply'", "ask"),
+            ("python3 -B -c 'print(1)'", "ask"), ("python3 -B -m unittest", "ask"),
+            ("bash -lc 'echo ready'", "ask"), ("node --eval='1'", "ask"), ("node -pe '1'", "ask"),
+            ("perl -we 'print 1'", "ask"), ("ruby -e 'puts 1'", "ask"),
+            ('echo "$(pwd)"', "ask"), ("echo `pwd`", "ask"),
+            ("git mystery", "ask"), ("git push origin main", "ask"), ("git --version", "ask"),
+            ('cd "$HOME" && echo ready', "ask"), ("cd plugin*", "ask"), ("cd -", "ask"),
+            ("   ", "ask"), ("echo ready | | cat", "ask"), ("X=1", "ask"),
             (f"{prefix} merge-main && cat ~/.ssh/id_example", "deny"),
             ("cat ~/.codex/.env", "deny"),
-            ("sudo -n true", "deny"), ("rm -rf /", "deny"),
+            ("echo $(pwd) && sudo -n true", "deny"), ("rm -rf /", "deny"),
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.hook("PreToolUse", "run_command", {"CommandLine": command})["decision"], decision)

@@ -1006,11 +1006,16 @@ assert _matches_locked_slice(sys.argv[2], 'run', 'v9', 'v9', sys.argv[3])
                 self.assertEqual(self.decision(f"{cmd} {operands}", identity=self.lock), "deny")
 
     def test_atlas_is_available_to_locked_roles_and_autopilot_requires_coordinator(self):
-        atlas = f"{self.command} atlas {self.repo} --scope 'src,tests docs' --diagnose --refresh --json"
+        atlas = f"{self.command} atlas {self.repo} --scope 'src,tests docs' --diagnose --json"
         autopilot = f"{self.command} autopilot {self.repo} --state"
         worker = self.lock.replace("squad_lead", "worker")
-        self.assertEqual(self.decision(f"{atlas} --out={self.wt}/atlas.json", identity=worker), "allow")
-        self.assertEqual(self.decision(f"{atlas} --out={self.other}/atlas.json", identity=worker), "deny")
+        reviewer = self.lock.replace("squad_lead", "reviewer")
+        for identity in (worker, reviewer):
+            self.assertEqual(self.decision(atlas, identity=identity), "allow")
+            for option in (f"--out={self.wt}/atlas.json", "--refresh"):
+                self.assertEqual(self.decision(f"{atlas} {option}", identity=identity), "deny")
+        self.assertEqual(self.decision(f"{atlas} --refresh --out={self.wt}/atlas.json", identity=self.lock), "allow")
+        self.assertEqual(self.decision(f"{atlas} --out={self.other}/atlas.json", identity=self.lock), "deny")
         self.assertEqual(self.decision(f"{autopilot} on"), "allow")
         self.assertEqual(self.decision(f"{autopilot} invalid"), "ask")
         for identity in (worker, self.lock):

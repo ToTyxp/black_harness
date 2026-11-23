@@ -28,6 +28,16 @@ _GIT_VALUE_OPTIONS = {
     "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
 }
 _GIT_INSPECTIONS = {"status", "diff", "log", "show"}
+_LOCAL_GIT_SUBCOMMANDS = _GIT_INSPECTIONS | {
+    "add", "annotate", "blame", "branch", "cat-file", "check-ignore", "checkout", "commit", "config", "describe",
+    "for-each-ref", "grep", "init", "ls-files", "ls-tree", "merge", "merge-base", "mv", "rebase", "reflog",
+    "restore", "rev-list", "rev-parse", "rm", "stash", "switch", "tag", "worktree",
+}
+_NODE_EVAL = re.compile(r"-[ip]*[ep]|--(?:eval|print)(?:=|$)")
+_INLINE_EVAL = {
+    "node": _NODE_EVAL, "nodejs": _NODE_EVAL,
+    "perl": re.compile(r"-[A-Za-z]*[eE]"), "ruby": re.compile(r"-[A-Za-z]*e"),
+}
 _FILE_INSPECTIONS = {"cat", "head", "tail", "grep", "rg", "wc", "ls", "stat"}
 _BBX_SCRIPT_NAME = re.compile(r"(?<![\w.])bbx\.py(?![\w.])")
 _BBX_PLAN_FLAGS = {"--plan", "--plan-audit"}
@@ -121,7 +131,7 @@ def _command_arguments(words: list[str]) -> list[str]:
             elif program == "exec" and re.fullmatch(r"-[cl]*a", option):
                 index += 1
     args = words[index:]
-    if not args:
+    if not args or not args[0]:
         return []
     program = os.path.basename(args[0])
     if _PYTHON.fullmatch(program):
@@ -355,6 +365,8 @@ def locked_bbx_command_denial(source, cwd, lock, *, home=None):
         opt.required and opt.flag not in selected for opt in spec.options
     ):
         return "BBX command does not match the CLI arguments."
+    if subcommand == "atlas" and lock["role"] != "squad_lead" and {"--out", "--refresh"} & selected.keys():
+        return "Atlas output and refresh require the squad lead."
 
     def resolve(path):
         return os.path.realpath(os.path.join(cwd, home_path(path, home)))
@@ -398,6 +410,14 @@ def _path_operands(args):
 
 def cd_destination(args, *, home=None):
     return next(_path_operands(args), os.fspath(home) if home is not None else os.path.expanduser("~"))
+
+
+def has_command_substitution(source: str) -> bool:
+    return "$(" in source or "`" in source
+
+
+def dynamic_cd_target(target: str) -> bool:
+    return target in ("", "-") or bool(re.search(r"[$`*?\[\]{}]", target))
 
 
 def host_removal(path: str, cwd: str, *, home=None) -> bool:
@@ -457,28 +477,32 @@ def host_command_denial(source, raw_cwd, protected, non_root, *, home=None) -> s
 
 
 def autopilot_command_policy(source: str, raw_cwd: str, *, home=None) -> tuple[str, bool]:
-    """Keep host escalations denied and landing/push commands subject to human confirmation."""
+    """Require confirmation for opaque operations and keep host escalations denied."""
     def expand(path):
         path = os.path.expandvars(path)
         return os.path.expanduser(path) if home is None else home_path(path, home)
 
-    confirm = False
+    confirm = not source.strip() or has_command_substitution(source)
     for argv, operands in split_flat_commands(source):
         words = [expand(word) for word in operands]
         names = {os.path.basename(word) for word in words}
         if names & (COORDINATOR_ONLY_SINGLE | {"merge-main"}) or ("gc" in words and _gc_applies(words)):
             confirm = True
         if not argv:
-            confirm |= bool(names & _SHELLS)
+            confirm = True
             continue
         program, *args = map(expand, argv)
         program = os.path.basename(program)
-        if program == "git" and git_subcommand(args) == "push":
-            confirm = True
         if program in HOST_COMMANDS or (
             program == "rm" and any(host_removal(path, raw_cwd, home=home) for path in _path_operands(args))
         ):
             return "Host escalation or destructive removal requires manual execution.", False
+        if "$" in argv[0] or (program == "git" and git_subcommand(argv[1:]) not in _LOCAL_GIT_SUBCOMMANDS):
+            confirm = True
+        inline_eval = _INLINE_EVAL.get(program)
+        if inline_eval and any(inline_eval.match(arg) for arg in argv[1:]):
+            confirm = True
         if program == "cd":
+            confirm |= dynamic_cd_target(cd_destination(argv[1:], home=home))
             raw_cwd = os.path.join(raw_cwd, cd_destination(args, home=home))
     return "", confirm
