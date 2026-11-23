@@ -116,6 +116,10 @@ def _entry_is_paused(entry: object) -> bool:
     return paused if isinstance(paused, bool) else entry.get("mode") == "paused"
 
 
+def _entry_is_autopilot(entry: object) -> bool:
+    return isinstance(entry, dict) and not _entry_is_paused(entry) and entry.get("autopilot") is True
+
+
 def _read_workspace_entries() -> object:
     cfg_override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
     cfg_dir = os.path.realpath(os.path.expanduser(cfg_override or BBX_CONFIG_ROOT))
@@ -139,6 +143,25 @@ def is_workspace_paused_fast(workspace: str) -> bool:
         if not any(_entry_is_paused(entry) for entry in workspaces.values()):
             return False
         return _entry_is_paused(workspaces.get(_common_workspace(ws_real)))
+    except Exception:
+        return False
+
+
+def is_workspace_autopilot_fast(workspace: str) -> bool:
+    if not workspace:
+        return False
+    try:
+        workspaces = _read_workspace_entries()
+        ws_real = os.path.realpath(os.path.expanduser(workspace))
+        if not isinstance(workspaces, dict):
+            return False
+        if _entry_is_paused(workspaces.get(ws_real)):
+            return False
+        if _entry_is_autopilot(workspaces.get(ws_real)):
+            return True
+        if not any(_entry_is_autopilot(entry) for entry in workspaces.values()):
+            return False
+        return _entry_is_autopilot(workspaces.get(_common_workspace(ws_real)))
     except Exception:
         return False
 

@@ -195,10 +195,12 @@ def normalize_workspace_entry(raw_entry: Optional[dict], ws_real: str) -> Dict[s
     paused = entry.get("paused")
     if not isinstance(paused, bool):
         paused = entry.get("mode") == "paused"
+    autopilot = entry.get("autopilot") is True
     mode = "paused" if paused else "active"
     return {
         "schema_version": 3,
         "paused": paused,
+        "autopilot": autopilot,
         "workspace_mode": mode,
         "effective_mode": mode,
         "governance_mode": "agile",
@@ -267,7 +269,7 @@ def _git_ref_oid(git_target: str, ref: str, is_bare: bool = False) -> str:
 
 
 def _workspace_state_unlocked(
-    ws_real: str, *, paused: Optional[bool] = None, persist: bool = False,
+    ws_real: str, *, paused: Optional[bool] = None, autopilot: Optional[bool] = None, persist: bool = False,
 ) -> Dict[str, Any]:
     data = _load_state_unlocked()
     raw = data["workspaces"].get(ws_real)
@@ -275,7 +277,9 @@ def _workspace_state_unlocked(
     if paused is not None:
         mode = "paused" if paused else "active"
         state.update(paused=paused, workspace_mode=mode, effective_mode=mode)
-    if paused is not None or (persist and raw is not None and raw != state):
+    if autopilot is not None:
+        state["autopilot"] = bool(autopilot)
+    if paused is not None or autopilot is not None or (persist and raw is not None and raw != state):
         state["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
         data["workspaces"][ws_real] = state
         _save_state_unlocked(data)
@@ -298,6 +302,16 @@ def set_workspace_pause(workspace: str, paused: bool) -> Dict[str, Any]:
     ws_real = workspace_root(workspace)
     with acquire_shared_locks(ws_real):
         return _workspace_state_unlocked(ws_real, paused=bool(paused))
+
+
+def set_workspace_autopilot(workspace: str, autopilot: Optional[bool] = None) -> Dict[str, Any]:
+    if not workspace:
+        return get_workspace_state("")
+    ws_real = workspace_root(workspace)
+    with acquire_shared_locks(ws_real):
+        current = _workspace_state_unlocked(ws_real, persist=False)
+        target = (not current["autopilot"]) if autopilot is None else bool(autopilot)
+        return _workspace_state_unlocked(ws_real, autopilot=target)
 
 
 # ---------------------------------------------------------------------------

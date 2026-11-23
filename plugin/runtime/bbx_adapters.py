@@ -56,6 +56,8 @@ class TurnRequest:
     effort: Optional[str] = None
     output_schema: Optional[Dict[str, Any]] = None
     compaction_extensions: int = 0
+    model: Optional[str] = None
+    readonly: Optional[bool] = None
 
 
 @dataclass
@@ -372,12 +374,17 @@ def run_review(
     role: str = "reviewer",
     effort: Optional[str] = None,
     session_id: Optional[str] = None,
+    model: Optional[str] = None,
+    readonly: Optional[bool] = None,
 ) -> TurnResult:
-    """Dispatch one read-only reviewer or plan-audit turn to the requested backend."""
+    """Dispatch one reviewer or plan-audit turn to the requested backend."""
     if backend == DEFAULT_BACKEND:
         if role == "plan-audit":
             prompt_text = "# Target Plan Document for Review\n\n" + prompt_text
-        request = TurnRequest(backend, role, repo_dir, repo_dir, prompt_text, session_id, effort)
+        request = TurnRequest(
+            backend, role, repo_dir, repo_dir, prompt_text, session_id, effort,
+            model=model, readonly=readonly,
+        )
         return _codex_turn(request, worker=False)
     return TurnResult(False, 64, backend, session_id, phase="preflight", reason="backend_unsupported")
 
