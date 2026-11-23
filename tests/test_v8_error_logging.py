@@ -311,6 +311,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
 
 class TestAutopilotHooks(Scratch, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        host_home = self.root / "host-home"
+        host_home.mkdir()
+        self.enterContext(patch.dict(os.environ, {"HOME": str(host_home)}))
+
     def hook(self, event, tool=None, args=None, identity="Root request"):
         payload = {
             "hookEventName": event, "cwd": str(self.root), "workspacePaths": [str(self.root)],
@@ -357,6 +363,8 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
         prefix = f'python3 -B "{RUNTIME / "bbx.py"}"'
         self.assertEqual(self.hook("PreToolUse", "run_command", {"CommandLine": f"{prefix} batch-init"}),
                          {"decision": "ask"})
+        self.assertEqual(self.hook("PreToolUse", "run_command", {"CommandLine": "cat ~/.codex/.env"}),
+                         {"decision": "ask"})
         set_workspace_autopilot(str(self.root), True)
         for command, decision in (
             (f"{prefix} batch-init", "allow"), (f"{prefix} update-spec", "allow"),
@@ -366,10 +374,12 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
             ("bash ./scripts/publish-plugin-release.sh", "ask"),
             (f"sh -c '{prefix} gc --apply'", "ask"),
             (f"{prefix} merge-main && cat ~/.ssh/id_example", "deny"),
+            ("cat ~/.codex/.env", "deny"),
             ("sudo -n true", "deny"), ("rm -rf /", "deny"),
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.hook("PreToolUse", "run_command", {"CommandLine": command})["decision"], decision)
+        self.assertEqual(self.hook("PreToolUse", "read_file", {"path": "~/.codex/.env"})["decision"], "deny")
         self.assertEqual(self.hook("PreToolUse", "run_command", {"CommandLine": f"{prefix} update-spec"},
                                    identity=f"[SUBAGENT_LOCK role=worker task=demo wt={self.root}]")["decision"], "deny")
 

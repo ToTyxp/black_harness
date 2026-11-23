@@ -14,7 +14,7 @@ for source_dir in (PLUGIN_DIR, PLUGIN_DIR / "scripts", PLUGIN_DIR / "runtime"):
         sys.path.insert(0, str(source_dir))
 
 from guards.policy import (
-    COORDINATOR_ONLY_SINGLE, HOST_COMMANDS, authenticate_session, host_protected_roots,
+    CODEX_SENSITIVE_PATHS, COORDINATOR_ONLY_SINGLE, HOST_COMMANDS, authenticate_session, host_protected_roots,
     is_workspace_autopilot_fast, is_workspace_paused_fast,
 )
 from guards.shell_guard import (
@@ -127,11 +127,15 @@ def handle_pre_tool_use(payload: dict) -> None:
     ws = primary_workspace(payload)
     auth_kind, lock, _ = authenticate_session(payload)
     non_root = auth_kind != "coordinator"
+    autopilot = not non_root and is_workspace_autopilot_fast(ws)
 
     base_cwd = os.path.join(os.getcwd(), expand_path(str(payload.get("cwd") or ws or ".")))
     raw_cwd = os.path.join(base_cwd, expand_path(str(args.get("cwd") or ".")))
+    protected_roots = host_protected_roots(non_root)
+    if autopilot:
+        protected_roots += CODEX_SENSITIVE_PATHS
     protected = {
-        form for root in host_protected_roots(non_root) for form in path_forms(expand_path(root), base_cwd)
+        form for root in protected_roots for form in path_forms(expand_path(root), base_cwd)
     }
     paths = []
     for key in PATH_ARGS & args.keys():
@@ -148,10 +152,8 @@ def handle_pre_tool_use(payload: dict) -> None:
         if not reason:
             reason = host_command_denial(command, raw_cwd, protected, non_root, home=os.path.expanduser("~"))
 
-    autopilot = (not reason and not non_root and tool_name in {"ask_question", "run_command"}
-                 and is_workspace_autopilot_fast(ws))
     confirm = False
-    if autopilot and tool_name == "run_command":
+    if not reason and autopilot and tool_name == "run_command":
         reason, confirm = autopilot_command_policy(command, raw_cwd)
 
     if reason:
@@ -169,9 +171,9 @@ def handle_pre_tool_use(payload: dict) -> None:
         )
         emit_json_and_exit({"decision": "deny", "reason": reason})
 
-    if autopilot:
-        if tool_name == "run_command":
-            emit_json_and_exit({"decision": "ask" if confirm else "allow"})
+    if autopilot and tool_name == "run_command":
+        emit_json_and_exit({"decision": "ask" if confirm else "allow"})
+    if autopilot and tool_name == "ask_question":
         answers = recommended_answers(args.get("questions"))
         if answers:
             safe_emit(
