@@ -7,6 +7,7 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from guards.defaults import MODEL_NAME_PATTERN
 from guards.shell_guard import bbx_command_operands, extract_script_command
 
 VALID_COMPONENTS = {
@@ -39,7 +40,7 @@ PROBE_ENUMS = {
     "resolved_tier": {"fast", "ultrafast", "default", "flex", "unknown"},
     "effort": {"low", "medium", "high", "xhigh", "max"},
 }
-MODEL_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+MODEL_NAME_RE = re.compile(MODEL_NAME_PATTERN)
 
 
 def safe_model_name(value: object) -> str:

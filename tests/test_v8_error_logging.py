@@ -27,12 +27,12 @@ import bbx_codex_pool as pool
 import bbx_ctl
 import bbx_pool_bridge as bridge
 from bbx_schema import set_workspace_autopilot, set_workspace_pause
-from bbx_hook_events import classify_bridge_outcome, classify_post_tool
+from bbx_hook_events import classify_bridge_outcome, classify_post_tool, safe_model_name
 from bbx_pool_home import lock_file
 from bbx_pool_rpc import AppServer, RpcError, STDERR_LIMIT, STDERR_LOG, write_stderr_log
 from bbx_pool_turn import Turn
 import codex_net_gateway as gateway
-from guards.defaults import DEFAULT_WORKSPACE_AUTOPILOT, DEFAULT_WORKSPACE_PAUSED
+from guards.defaults import DEFAULT_SOL_MODEL, DEFAULT_WORKSPACE_AUTOPILOT, DEFAULT_WORKSPACE_PAUSED
 import telemetry_store
 
 
@@ -468,14 +468,17 @@ class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
         self.assert_local_only(event, "private-approval root")
 
     def test_review_speed_uses_valid_local_model_names(self):
+        custom_model = "custom:review-v1"
+        self.assertEqual(safe_model_name(custom_model), custom_model)
         for action, model in (
-            ("reviewer_run", None), ("reviewer_run", "gpt-6.2-sol"), ("reviewer_run", "custom_review.v1"),
+            ("reviewer_run", None), ("reviewer_run", DEFAULT_SOL_MODEL), ("reviewer_run", custom_model),
             ("reviewer_run", "../private"), ("sol_worker_run", "ignored-custom-model"),
         ):
             telemetry_store.append_event(component="codex_bridge", action=action, exit_code=0, is_anomaly=False,
                                          metrics={"model": model, "output_tokens": 10})
         events = self.local_events()
-        self.assertEqual(events[1]["metrics"]["model"], "gpt-6.2-sol")
+        self.assertEqual(events[1]["metrics"]["model"], DEFAULT_SOL_MODEL)
+        self.assertEqual(events[2]["metrics"]["model"], custom_model)
         self.assertNotIn("model", events[3]["metrics"])
         for event in events:
             self.assertNotIn("model", telemetry_store.to_outbound_allowlist_record(event)["metrics"])
@@ -483,17 +486,17 @@ class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
         runs, history_state = bbx_ctl._collect_recent_codex_runs("unscoped")
         self.assertEqual(history_state, "ok")
         self.assertEqual([run["model"] for run in runs],
-                         ["Codex Sol", "Astra Review", "custom_review.v1 Review", "gpt-6.2-sol Review", "Astra Review"])
+                         ["Codex Sol", "Astra Review", f"{custom_model} Review", f"{DEFAULT_SOL_MODEL} Review", "Astra Review"])
 
         (self.root / pool.STATE).touch()
         with patch.object(pool, "control", return_value={"running": True, "live_turns": [
-            {"role": "reviewer", "model": "gpt-6.2-sol"},
-            {"role": "reviewer", "metrics": {"model": "custom_review.v1"}},
+            {"role": "reviewer", "model": DEFAULT_SOL_MODEL},
+            {"role": "reviewer", "metrics": {"model": custom_model}},
             {"role": "reviewer", "model": "../private"},
             {"role": "reviewer"},
         ]}):
             live = bbx_ctl.collect_live_throughput()
-        self.assertEqual([turn.get("model") for turn in live["live_turns"]], ["gpt-6.2-sol", "custom_review.v1", None, None])
+        self.assertEqual([turn.get("model") for turn in live["live_turns"]], [DEFAULT_SOL_MODEL, custom_model, None, None])
 
     def test_post_tool_fallback_precedence_and_no_success_payload(self):
         for response, rc, error, expected in (

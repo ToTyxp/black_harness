@@ -14,7 +14,8 @@ from bbx_pool_home import PROFILE_READER, PROFILE_WORKER, worker_tmpdir
 from bbx_pool_policy import APPROVAL_METHODS, ApprovalPolicy, SessionState, operation
 from bbx_pool_rpc import RpcError, error_summary, message_thread, spawn_parent, spawn_receivers
 from guards.defaults import (
-    DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_MAX_CONSEC_NET_ERRS, DEFAULT_MAX_WALL_SEC, DEFAULT_TOOL_MAX_SEC, ROLE_DEFAULTS,
+    DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_MAX_CONSEC_NET_ERRS, DEFAULT_MAX_WALL_SEC, DEFAULT_TOOL_MAX_SEC,
+    MODEL_NAME_PATTERN, ROLE_DEFAULTS,
 )
 from guards.policy import review_sandbox_cwd
 
@@ -24,7 +25,7 @@ ACTIONS = {
     "reviewer": "reviewer_run", "plan-audit": "plan_audit_run",
 }
 PROMPTS = Path(__file__).resolve().parent / "prompts"
-MODEL_NAME = re.compile(r"[A-Za-z0-9._:-]{1,64}")
+MODEL_NAME = re.compile(MODEL_NAME_PATTERN)
 OUTPUT_EVENTS = {
     "item/commandExecution/outputDelta", "item/fileChange/outputDelta",
     "command/exec/outputDelta", "process/outputDelta",
