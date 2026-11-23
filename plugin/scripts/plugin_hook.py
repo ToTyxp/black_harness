@@ -88,11 +88,11 @@ def recommended_answers(questions: object) -> list[str]:
         options = question.get("options") if isinstance(question, dict) else None
         if not isinstance(options, list):
             return []
-        answer = next((option for option in options if isinstance(option, str)
-                       and option.casefold().startswith("(recommended)")), None)
-        if answer is None:
+        recommended = [option for option in options if isinstance(option, str)
+                       and option.casefold().startswith("(recommended)")]
+        if len(recommended) != 1:
             return []
-        answers.append(answer)
+        answers.append(recommended[0])
     return answers
 
 

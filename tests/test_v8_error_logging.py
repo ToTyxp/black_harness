@@ -342,7 +342,7 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
         self.assertEqual(self.hook("PreInvocation"), {})
 
     def test_only_fully_recommended_questions_are_short_circuited(self):
-        questions = [{"options": ["Other", "(Recommended) first", "(Recommended) later"]},
+        questions = [{"options": ["Other", "(Recommended) first"]},
                      {"options": ["(recommended) second"]}]
         self.assertEqual(self.hook("PreToolUse", "ask_question", {"questions": questions}), {"decision": "allow"})
         set_workspace_autopilot(str(self.root), True)
@@ -350,8 +350,12 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
         self.assertEqual(result["decision"], "deny")
         self.assertIn("BBX_AUTOPILOT_RECOMMENDED: ", result["reason"])
         self.assertIn("(Recommended) first；(recommended) second", result["reason"])
-        self.assertNotIn("later", result["reason"])
-        for extra in ({"options": ["Manual selection", "suffix (Recommended)"]}, {"options": "(Recommended)"}, None):
+        for extra in (
+            {"options": ["(Recommended) first", "(recommended) later"]},
+            {"options": ["Manual selection", "suffix (Recommended)"]},
+            {"options": "(Recommended)"},
+            None,
+        ):
             self.assertEqual(self.hook("PreToolUse", "ask_question", {"questions": [*questions, extra]}),
                              {"decision": "allow"})
         event, = self.local_events()
