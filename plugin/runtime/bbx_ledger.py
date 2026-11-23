@@ -308,8 +308,11 @@ def _apply_slice_event(run: dict, kind: str, event: dict) -> None:
             raise LedgerError("BAD_EVENT", f"Cannot start round {round_id} for slice {slice_id}")
         state["rounds"].append(event.copy())
         state["active_round_id"] = round_id
-        if event.get("backend") is not None:
-            state["backend"] = event["backend"]
+        backend = event.get("backend")
+        if backend is None:
+            backend = state["backend"]
+        if backend != state["backend"] or "session_id" in event or event.get("continuation") is False:
+            state.update(backend=backend, session_id=event.get("session_id"))
     elif kind == "round_finished":
         round_id = _identifier(event.get("round_id"))
         if state["active_round_id"] != round_id:

@@ -212,6 +212,28 @@ class LedgerTests(RepoFixture):
                 self.assertEqual(state["staged_oid"], self.base)
                 self.assertIsNone(state["active_round_id"])
 
+    def test_round_start_projects_backend_and_session_together(self):
+        rows = [
+            dict(type="run_created", run_id="run", planned_slices=["slice"], base_sha=self.base,
+                 target_ref="refs/heads/feat/test"),
+            dict(type="slice_created", slice_id="slice", wt_real=str(self.root / "wt"),
+                 backend="codex", session_id="old-session"),
+        ]
+        cases = (
+            (dict(backend="gemini", continuation=False, session_id=None), ("gemini", None)),
+            (dict(backend="codex", continuation=False, session_id=None), ("codex", None)),
+            (dict(backend="gemini"), ("gemini", None)),
+            (dict(backend="codex", continuation=True, session_id="continued"), ("codex", "continued")),
+        )
+        for fields, expected in cases:
+            with self.subTest(started=fields):
+                started = dict(type="round_started", slice_id="slice", round_id="r1", **fields)
+                failed = dict(type="round_finished", slice_id="slice", round_id="r1",
+                              backend=fields["backend"], session_id=None, ok=False, phase="preflight")
+                for events in ([*rows, started], [*rows, started, failed]):
+                    state = bbx_ledger.project_run(events)["slices"]["slice"]
+                    self.assertEqual((state["backend"], state["session_id"]), expected)
+
     def test_spec_omits_null_optional_fields_and_wraps_schema_errors(self):
         spec = dict(intent="inspect", scope=self.scope, verify_cmd="true")
         optional = dict.fromkeys(("context_refs", "objective", "acceptance", "disambiguation", "tradeoff_bias"))
