@@ -18,7 +18,7 @@ WORKER_DENIED_PATH_PARTS = CREDENTIAL_BASENAMES | frozenset({".git", ".codex", "
 HOST_COMMANDS = frozenset({"sudo", "launchctl", "security", "osascript"})
 WORKER_DENIED_PROGRAMS = HOST_COMMANDS | frozenset({"bbx_ctl.py", "bbx_codex_pool.py"})
 COORDINATOR_ONLY_SINGLE = frozenset({"publish-plugin-release.sh"})
-COORDINATOR_ONLY_SUBCMDS = {("resolve_ticket.py", "resolve"), ("bbx.py", "merge-main")}
+COORDINATOR_ONLY_SUBCMDS = {("resolve_ticket.py", "resolve"), ("bbx.py", "merge-main"), ("bbx.py", "land-batch")}
 BBX_AUTO_ALLOW_SUBCMDS = frozenset({"child-create", "run", "stage", "recast", "land-batch", "review", "probe", "status", "gc"})
 BBX_ASK_SUBCMDS = frozenset({"batch-init", "update-spec", "merge-main"})
 BBX_READ_ONLY_SUBCMDS = frozenset({"status", "probe", "gc"})
@@ -82,11 +82,12 @@ def is_doctor_authorized(cwd, env=None):
     )
 
 
+_LOCK_PATH = r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s\]"'][^\s\]]*)"""
 LOCK_RE = re.compile(
     r"\[SUBAGENT_LOCK\s+role=(?P<role>worker|reviewer|squad_lead)"
     r"\s+task=(?P<task>[A-Za-z0-9_.-]+)"
-    r"\s+wt=(?P<wt>[^\s\]]+)"
-    r"(?:\s+repo=(?P<repo>[^\s\]]+))?\]"
+    rf"\s+wt=(?P<wt>{_LOCK_PATH})"
+    rf"(?:\s+repo=(?P<repo>{_LOCK_PATH}))?\]"
 )
 SYS_MSG_LOCK_RE = re.compile(
     r"<SYSTEM_MESSAGE>\s*\[Message\][^\n]*?\bcontent=(" + LOCK_RE.pattern + ")"
@@ -145,7 +146,14 @@ def is_workspace_paused_fast(workspace: str) -> bool:
 def parse_lock_from_entry_text(text: str) -> Optional[dict]:
     text = text.lstrip()
     match = LOCK_RE.match(text) or SYS_MSG_LOCK_RE.search(text)
-    return match.groupdict() if match else None
+    if not match:
+        return None
+    lock = match.groupdict()
+    for key in ("wt", "repo"):
+        value = lock[key]
+        if value and value[0] in ('"', "'"):
+            lock[key] = value[1:-1]
+    return lock
 
 
 def has_subagent_marker(text: str) -> bool:

@@ -20,6 +20,7 @@ import bbx_schema
 import plugin_hook
 from bbx_hook_events import classify_post_tool
 from guards import git_fence, policy
+from guards.bbx_cli_spec import parse_bbx_subcommand_args
 
 
 def git(repo, *args):
@@ -743,7 +744,8 @@ class PreToolUseTests(unittest.TestCase):
                                                    identity=self.lock), "deny")
         for invocation in (
             f"run --repo={self.repo} run v9", f"stage {bound} --wt={self.wt}", f"run --re {self.other}",
-            f"run {self.other}", f"update-spec {bound}", "batch-init", "merge-main", "gc --ap",
+            f"run {self.other}", f"update-spec {bound}", f"land-batch {self.repo} run",
+            "batch-init", "merge-main", "gc --ap",
         ):
             with self.subTest(invocation=invocation):
                 self.assertEqual(self.decision(f"{self.command} {invocation}", identity=self.lock), "deny")
@@ -763,9 +765,54 @@ assert _matches_locked_slice(sys.argv[2], 'run', 'v9', 'v9', sys.argv[3])
                                     str(PLUGIN.parent), str(self.repo), str(self.wt)], capture_output=True, text=True)
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
+    def test_cli_and_guards_require_full_option_names(self):
+        positionals = [str(self.repo), "run", "v9"]
+        for flag in ("--auto-st", "--unknown"):
+            with self.subTest(flag=flag):
+                args = [*positionals, flag]
+                result = subprocess.run([sys.executable, "-B", str(PLUGIN / "runtime/bbx.py"), "run", *args],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["reason"], "INVALID_ARGUMENTS")
+                self.assertEqual(parse_bbx_subcommand_args("run", args), (None, []))
+                command = shlex.join([*shlex.split(self.command), "run", *args])
+                self.assertEqual(self.decision(command, identity=self.lock), "deny")
+                self.assertEqual(self.decision(command), "ask")
+        command = shlex.join([*shlex.split(self.command), "run", *positionals, "--auto-stage"])
+        self.assertEqual(self.decision(command, identity=self.lock), "allow")
+
+    def test_quoted_paths_bind_the_same_way_as_legacy_locks(self):
+        wt, repo = self.root / "work tree", self.root / "source repo"
+        wt.mkdir()
+        repo.mkdir()
+        lock = f'[SUBAGENT_LOCK role=squad_lead task=v9 wt="{wt}" repo="{repo}"]'
+        expected = {"role": "squad_lead", "task": "v9", "wt": str(wt), "repo": str(repo)}
+        self.assertEqual(policy.parse_lock_from_entry_text(lock), expected)
+        self.assertEqual(policy.parse_lock_from_entry_text(f"<SYSTEM_MESSAGE>[Message] sender=lead content={lock}"),
+                         expected)
+        self.assertEqual(policy.parse_lock_from_entry_text(self.lock), {**expected, "wt": str(self.wt), "repo": str(self.repo)})
+        command = f"{self.command} status {shlex.quote(str(repo))}"
+        self.assertEqual(self.decision(command, identity=lock, cwd=wt), "allow")
+
+    def test_read_only_commands_can_inspect_the_bbx_script(self):
+        script = "plugin/runtime/bbx.py"
+        for command in (
+            f"git status --short -- {script}", f"git -C . diff -- {script}",
+            f"git log -- {script}", f"git show HEAD:{script}",
+            f"cat {script}", f"head -n 5 {script}", f"tail -n 5 {script}",
+            f"grep result {script}", f"rg result {script}", f"wc -l {script}", f"ls -l {script}", f"stat {script}",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.decision(command, identity=self.lock), "allow")
+
     def test_non_root_cannot_pass_bbx_script_to_an_indirect_command(self):
         identity = f"[SUBAGENT_LOCK role=squad_lead task=v9 wt={self.wt} repo={self.repo}]"
-        for command in ("printf '%s' bbx.py", "printf '%s' script=runtime/bbx.py", "true > runtime/bbx.py"):
+        for command in (
+            "printf '%s' bbx.py", "printf '%s' script=runtime/bbx.py", "cat source.txt > runtime/bbx.py",
+            "python3 runtime/bbx.py", "sh runtime/bbx.py", "env python3 runtime/bbx.py",
+            "xargs python3 runtime/bbx.py", "rg --pre runtime/bbx.py pattern",
+            "git diff --output runtime/bbx.py",
+        ):
             with self.subTest(command=command):
                 self.assertEqual(self.decision(command, identity=identity), "deny")
         self.assertEqual(self.decision("true # mentions bbx.py", identity=identity), "allow")

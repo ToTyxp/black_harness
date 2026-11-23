@@ -112,10 +112,10 @@ BBX_FILE_OPTIONS = frozenset(
 
 def build_bbx_parser(parser_cls: Any, handlers: Mapping[str, Callable[..., Any]], *, description: str) -> Any:
     """Build an ArgumentParser for bbx.py directly from BBX_SUBCOMMANDS."""
-    parser = parser_cls(description=description)
+    parser = parser_cls(description=description, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, spec in BBX_SUBCOMMANDS.items():
-        child = commands.add_parser(name)
+        child = commands.add_parser(name, allow_abbrev=False)
         child.set_defaults(handler=handlers[name])
         if spec.repo:
             child.add_argument("repo", type=lambda value: Path(value).expanduser().resolve())

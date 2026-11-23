@@ -27,6 +27,8 @@ _WRAPPERS = {"env", "command", "exec", "time", "nohup"}
 _GIT_VALUE_OPTIONS = {
     "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
 }
+_GIT_INSPECTIONS = {"status", "diff", "log", "show"}
+_FILE_INSPECTIONS = {"cat", "head", "tail", "grep", "rg", "wc", "ls", "stat"}
 _BBX_SCRIPT_NAME = re.compile(r"(?<![\w.])bbx\.py(?![\w.])")
 _BBX_PLAN_FLAGS = {"--plan", "--plan-audit"}
 
@@ -136,14 +138,13 @@ def _command_arguments(words: list[str]) -> list[str]:
     return args
 
 
-def split_flat_commands(source: str):
-    """Yield executable arguments and visible path operands for each flat segment."""
+def _flat_command_operands(source: str):
     words, operands = [], []
     redirected = False
     for token in _TOKEN.finditer(source):
         kind = token.lastgroup
         if kind == "boundary":
-            yield _command_arguments(words), operands
+            yield words, operands
             words, operands, redirected = [], [], False
         elif kind == "redirect":
             redirected = True
@@ -152,11 +153,18 @@ def split_flat_commands(source: str):
             if not redirected:
                 words.append(word)
             if word:
-                operands.append(word)
+                index = None if redirected else len(words) - 1
+                operands.append((word, index, token[0]))
                 if "=" in word:
-                    operands.append(word.partition("=")[2])
+                    operands.append((word.partition("=")[2], None, token[0]))
             redirected = False
-    yield _command_arguments(words), operands
+    yield words, operands
+
+
+def split_flat_commands(source: str):
+    """Yield executable arguments and visible path operands for each flat segment."""
+    for words, operands in _flat_command_operands(source):
+        yield _command_arguments(words), [word for word, _, _ in operands]
 
 
 def extract_script_command(cmd: str, script_names) -> list[str]:
@@ -225,7 +233,8 @@ def _gc_applies(args):
 def is_trusted_coordinator_bbx_command(source: str, cwd: str, *, home=None) -> bool:
     argv = _trusted_bbx_argv(source, cwd, Path.home() if home is None else home)
     return len(argv) > 1 and argv[1] in BBX_AUTO_ALLOW_SUBCMDS and (
-        argv[1] != "gc" or not _gc_applies(argv[2:])
+        (argv[1] != "gc" or not _gc_applies(argv[2:]))
+        and parse_bbx_subcommand_args(argv[1], argv[2:])[0] is not None
     )
 
 
@@ -255,12 +264,44 @@ def bbx_command_operands(args, *, allow_abbreviations=False, extra_value_options
     return selected, positionals
 
 
+def _inspection_operand_start(words):
+    """Find direct inspection arguments. Leave execution and output modes subject to the BBX guard."""
+    if not words:
+        return len(words)
+    program = os.path.basename(words[0])
+    if program == "git":
+        subcommand = _git_subcommand_index(words[1:])
+        if subcommand is None or words[subcommand + 1] not in _GIT_INSPECTIONS:
+            return len(words)
+        start, excluded = subcommand + 2, "--output"
+    elif program in _FILE_INSPECTIONS:
+        start, excluded = 1, "--pre" if program == "rg" else None
+    else:
+        return len(words)
+    for arg in words[start:]:
+        if arg == "--":
+            break
+        if arg.partition("=")[0] == excluded:
+            return len(words)
+    return start
+
+
 def _has_bbx_operand(source, cwd, home):
-    return any(
-        _BBX_SCRIPT_NAME.search(word)
-        or os.path.basename(os.path.realpath(os.path.join(cwd, home_path(word, home)))) == "bbx.py"
-        for _, operands in split_flat_commands(source) for word in operands
-    )
+    for words, operands in _flat_command_operands(source):
+        inspection_start = _inspection_operand_start(words)
+        for word, index, raw in operands:
+            path = home_path(word, home)
+            names_bbx = os.path.basename(path) == "bbx.py" or (
+                os.path.basename(os.path.realpath(os.path.join(cwd, path))) == "bbx.py"
+            )
+            if not names_bbx and not _BBX_SCRIPT_NAME.search(word):
+                continue
+            if index is not None and index >= inspection_start and names_bbx and not (
+                word.startswith("-") or re.search(r"[$\x60]", raw)
+            ):
+                continue
+            return True
+    return False
 
 
 def _matches_locked_slice(repo, run_id, slice_id, task, wt):
@@ -292,8 +333,10 @@ def locked_bbx_command_denial(source, cwd, lock, *, home=None):
     if len(argv) < 2 or not lock or lock.get("role") not in {"worker", "reviewer", "squad_lead"}:
         return "BBX execution requires a trusted direct command and an authenticated role."
     subcommand, args = argv[1], argv[2:]
-    if subcommand in BBX_ASK_SUBCMDS or (subcommand == "gc" and _gc_applies(args)):
-        return "Batch initialization, spec changes, child merges and applied GC require the coordinator."
+    if (argv[0], subcommand) in COORDINATOR_ONLY_SUBCMDS or subcommand in BBX_ASK_SUBCMDS or (
+        subcommand == "gc" and _gc_applies(args)
+    ):
+        return "This BBX subcommand requires the coordinator."
     if subcommand not in BBX_AUTO_ALLOW_SUBCMDS or (
         subcommand not in BBX_READ_ONLY_SUBCMDS and lock["role"] != "squad_lead"
     ):
@@ -329,14 +372,19 @@ def locked_bbx_command_denial(source, cwd, lock, *, home=None):
     return ""
 
 
-def git_subcommand(args: list[str]) -> str:
-    options = iter(args)
-    for arg in options:
+def _git_subcommand_index(args):
+    options = iter(enumerate(args))
+    for index, arg in options:
         if arg in _GIT_VALUE_OPTIONS:
             next(options, None)
         elif not arg.startswith("-"):
-            return arg
-    return ""
+            return index
+    return None
+
+
+def git_subcommand(args: list[str]) -> str:
+    index = _git_subcommand_index(args)
+    return args[index] if index is not None else ""
 
 
 def _path_operands(args):
@@ -404,5 +452,5 @@ def host_command_denial(source, raw_cwd, protected, non_root, *, home=None) -> s
             return "Host escalation or destructive removal requires the coordinator."
         first = next(_path_operands(args), "")
         if exe in COORDINATOR_ONLY_SINGLE or (exe, first) in COORDINATOR_ONLY_SUBCMDS:
-            return "Release, ticket resolution or child merge requires the coordinator."
+            return "Release, ticket resolution, batch landing and child merge require the coordinator."
     return ""
