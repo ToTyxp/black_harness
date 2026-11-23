@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -223,8 +224,16 @@ class LedgerTests(RepoFixture):
 
 
 class SeatbeltTests(RepoFixture):
+    def require_seatbelt(self):
+        probe = subprocess.run(["/usr/bin/sandbox-exec", "-p", "(version 1) (allow default)", "/usr/bin/true"],
+                               capture_output=True, text=True)
+        if probe.returncode == 71 and "sandbox_apply: Operation not permitted" in probe.stderr:
+            self.skipTest("The runner cannot apply a nested Seatbelt profile")
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
     @unittest.skipUnless(sys.platform == "darwin", "macOS Seatbelt is required")
     def test_real_seatbelt_denies_credentials_and_network_and_only_tmp_is_writable(self):
+        self.require_seatbelt()
         fake_home = self.root / "home"
         credentials = fake_home / ".aws/credentials"
         credentials.parent.mkdir(parents=True)
@@ -237,7 +246,11 @@ class SeatbeltTests(RepoFixture):
         netrc.write_text("synthetic netrc")
         other_netrc = self.root / ".netrc"
         other_netrc.write_text("synthetic alternate netrc")
-        child = Path(bbx_git.child_create(self.repo, "feat/seatbelt")["child_wt"])
+        child_data = bbx_git.child_create(self.repo, "feat/seatbelt")
+        child = Path(child_data["child_wt"])
+        worker = bbx_git.create_slice_clone(self.repo, run_id="run", slice_id="worker", base_sha=self.base,
+                                            target_ref=child_data["target_ref"], scope=self.scope)
+        (worker / "source.txt").write_text("uncommitted worker content")
         (self.repo / "source.txt").write_text("dirty caller content")
         script = """
 import errno, os, pathlib, socket, subprocess, sys
@@ -266,7 +279,7 @@ print('source readable, TMPDIR writable, and protected operations denied')
         with patch.dict(os.environ, {"HOME": str(fake_home)}):
             command = shlex.join([sys.executable, "-B", "-c", script, str(credentials),
                                   str(config_secret), str(named_secret), str(netrc), str(other_netrc),
-                                  str(self.repo / "source.txt"), str(child / "source.txt")])
+                                  str(self.repo / "source.txt"), str(child / "source.txt"), str(worker / "source.txt")])
             outcome = bbx_git.run_verified_sandbox_cmd(
                 str(self.repo), pinned_oid=self.base, verify_cmd=f"printf hello >/dev/null && {command}",
             )
@@ -276,6 +289,7 @@ print('source readable, TMPDIR writable, and protected operations denied')
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS Seatbelt is required")
     def test_zero_test_results_are_rejected_even_with_zero_exit(self):
+        self.require_seatbelt()
         commands = [
             shlex.join([sys.executable, "-B", "-c",
                         "import unittest; unittest.TextTestRunner().run(unittest.TestSuite())"]),
@@ -292,11 +306,21 @@ print('source readable, TMPDIR writable, and protected operations denied')
         self.assertTrue(grep["ok"], grep)
 
     def test_zero_test_output_recognition(self):
-        for line in (b"Ran 0 tests in 0.001s\n", b"\x1b[1mcollected 0 items\x1b[0m\n", b"1..0\n", b"# tests 0\n"):
+        for line in (b"Ran 0 tests in 0.001s\n", b"\x1b[1mcollected 0 items\x1b[0m\n", b"1..0\n",
+                     b"# tests 0\n", "ℹ tests 0\n".encode(), b"i tests 0\n"):
             self.assertTrue(bbx_git._verify_was_vacuous(0, [line]))
             self.assertFalse(bbx_git._verify_was_vacuous(1, [line]))
         self.assertFalse(bbx_git._verify_was_vacuous(0, [b"Ran 1 test in 0.001s\n"]))
         self.assertFalse(bbx_git._verify_was_vacuous(0, [b"TAP version 13\n", b"1..1\n", b"# tests 1\n"]))
+        self.assertFalse(bbx_git._verify_was_vacuous(0, ["ℹ tests 1\n".encode()]))
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required")
+    def test_real_node_default_reporter_without_tests_is_vacuous(self):
+        empty = self.root / "empty"
+        empty.mkdir()
+        result = subprocess.run(["node", "--test"], cwd=empty, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(bbx_git._verify_was_vacuous(result.returncode, result.stdout.splitlines()), result.stdout)
 
     def test_checkout_checks_the_final_target_of_every_symlink(self):
         (self.repo / "first").symlink_to("second")
@@ -389,6 +413,29 @@ class GitFenceTests(RepoFixture):
         check_denied("invalid scope")
         scope_path.write_text(json.dumps(self.scope))
         self.assertEqual(retry(), wt)
+
+    def test_clone_is_published_only_after_step_initialization(self):
+        wt = bbx_git._repo_runs(self.repo) / "run/wt-slice"
+        init_step_repo = bbx_git._init_step_repo
+
+        def fail_after_init(repo, clone, step_git, *args):
+            self.assertEqual(clone.parent, wt.parent)
+            self.assertFalse(wt.exists())
+            self.assertEqual((clone / "source.txt").read_text(), "pinned content\n")
+            init_step_repo(repo, clone, step_git, *args)
+            self.assertFalse(wt.exists())
+            raise OSError("initialization interrupted")
+
+        with patch.object(bbx_git, "_init_step_repo", side_effect=fail_after_init):
+            with self.assertRaisesRegex(OSError, "initialization interrupted"):
+                self.make_clone()
+        self.assertEqual(list(wt.parent.iterdir()), [])
+        retry = bbx_git.create_slice_clone(self.repo, run_id="run", slice_id="slice", base_sha=self.base,
+                                          target_ref="refs/heads/feat/clone", scope=self.scope)
+        self.assertEqual(retry, wt)
+        self.assertEqual(list(wt.parent.iterdir()), [wt])
+        self.assertEqual(bbx_git.step_tip(wt / bbx_git.STEP_DIR), self.base)
+        self.assertTrue((wt / ".task-tmp/bbx-step-git").is_file())
 
     def test_clone_removal_preserves_unique_branch_and_stash_commits(self):
         wt = self.make_clone()
@@ -522,7 +569,7 @@ class GitFenceTests(RepoFixture):
         with patch.dict(os.environ, {"HOME": str(self.root)}):
             profile = bbx_git._verify_profile(child, writable)
         self.assertIn("(deny network*)", profile)
-        for denied in (self.repo, child, self.root / ".netrc"):
+        for denied in (self.repo, child, bbx_git._repo_runs(self.repo), self.root / ".netrc"):
             self.assertIn(f'(deny file-read* (subpath "{denied}"))', profile)
         self.assertIn('[.]netrc', profile)
         rules = profile.partition("(deny file-write*)")[2]

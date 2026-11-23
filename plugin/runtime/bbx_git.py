@@ -39,7 +39,10 @@ RUNTIME = Path(__file__).resolve().parent
 STEP_DIR = ".task-tmp/step-repo.git"
 STEP_REF = "refs/heads/step"
 VERIFY_TAIL_BYTES = 16 * 1024
-ZERO_TESTS = re.compile(rb"^(?:[ \t]*(?:Ran\s+0\s+tests\b|collected\s+0\s+items\b)|(?:1\.\.0|# tests 0)[ \t\r]*$)")
+ZERO_TESTS = re.compile(
+    rb"^(?:[ \t]*(?:Ran\s+0\s+tests\b|collected\s+0\s+items\b)"
+    rb"|(?:1\.\.0|# tests 0|(?:\xe2\x84\xb9|i)[ \t]+tests[ \t]+0)[ \t\r]*$)"
+)
 ANSI_ESCAPE = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
@@ -277,24 +280,26 @@ def create_slice_clone(
     branch = f"work/{run_id}/{slice_id}"
     branch_ref(repo, branch)
     wt.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        wt.mkdir(mode=0o700)
-    except FileExistsError:
+    if wt.exists():
         _resume_slice_clone(repo, wt, branch, base_sha, run_id, slice_id, scope)
         return wt
-    try:
+    with tempfile.TemporaryDirectory(prefix=".slice-init-", dir=wt.parent) as scratch:
+        clone = Path(scratch)
         _git(repo, "clone", "--no-local", "--no-checkout", "--quiet", "--template=",
-             *(f"--config={key}={value}" for key, value in _worker_config().items()), str(repo), str(wt))
-        _check_object_store(wt / ".git")
-        _ensure_commit(wt, repo, base_sha)
-        _git(wt, "-c", "core.hooksPath=" + os.devnull, "checkout", "--quiet", "-B", branch, base_sha)
-        (wt / ".task-tmp").mkdir(mode=0o700)
-        schema._atomic_write_json(str(wt / ".task-tmp" / "scope.json"), scope if scope is not None else {})
-        _init_step_repo(repo, wt, wt / STEP_DIR, base_sha, run_id, slice_id)
-        _install_wrapper(wt)
-    except Exception:
-        shutil.rmtree(wt)
-        raise
+             *(f"--config={key}={value}" for key, value in _worker_config().items()), str(repo), str(clone))
+        _check_object_store(clone / ".git")
+        _ensure_commit(clone, repo, base_sha)
+        _git(clone, "-c", "core.hooksPath=" + os.devnull, "checkout", "--quiet", "-B", branch, base_sha)
+        (clone / ".task-tmp").mkdir(mode=0o700)
+        schema._atomic_write_json(str(clone / ".task-tmp" / "scope.json"), scope if scope is not None else {})
+        _init_step_repo(repo, clone, clone / STEP_DIR, base_sha, run_id, slice_id)
+        _install_wrapper(clone)
+        try:
+            os.rename(clone, wt)
+        except OSError as exc:
+            if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                raise
+            _resume_slice_clone(repo, wt, branch, base_sha, run_id, slice_id, scope)
     return wt
 
 
@@ -509,7 +514,9 @@ def _verify_profile(repo, writable):
     if common:
         denied.add(Path(common))
     denied.add(repo)
-    denied.update(Path(path) for path, _ in schema._worktree_records(str(repo)))
+    worktrees = schema._worktree_records(str(repo))
+    denied.update(Path(path) for path, _ in worktrees)
+    denied.add(_repo_runs(worktrees[0][0] if worktrees else repo))
     paths = "\n".join(f"(deny file-read* (subpath {json.dumps(str(path), ensure_ascii=False)}))" for path in sorted(denied))
     basenames = "|".join(re.escape(name) for name in sorted(git_fence.VERIFY_CREDENTIAL_BASENAMES)).replace(r"\.", "[.]")
     return (
