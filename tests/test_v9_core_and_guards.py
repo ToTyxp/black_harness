@@ -458,6 +458,13 @@ class PreToolUseTests(unittest.TestCase):
         self.repo, self.wt, self.other = (self.root / name for name in ("repo", "wt", "other"))
         for path in (self.repo, self.wt, self.other):
             path.mkdir()
+        git(self.repo, "init", "-q", "-b", "main", "--template=")
+        for run_id, paths in (("run", {"v9": self.wt, "other": self.other}), ("other", {"v9": self.other})):
+            bbx_ledger.append_event(self.repo, run_id, dict(
+                type="run_created", planned_slices=list(paths), target_ref="refs/heads/feat/hook", base_sha="a" * 40,
+            ))
+            for slice_id, path in paths.items():
+                bbx_ledger.append_event(self.repo, run_id, dict(type="slice_created", slice_id=slice_id, wt_real=str(path)))
         script = self.root / policy.BBX_INSTALLED_PLUGIN.removeprefix("~/") / "runtime/bbx.py"
         script.parent.mkdir(parents=True)
         script.write_text("# fixture for realpath checks\n")
@@ -494,28 +501,41 @@ class PreToolUseTests(unittest.TestCase):
         self.assertEqual(self.decision(f"env {self.command} run"), "ask")
 
     def test_locked_agent_cannot_change_specs_or_cross_boundaries(self):
-        bound = f"--repo={self.repo} --wt {self.wt}"
-        self.assertEqual(self.decision(f"{self.command} run {bound}", identity=self.lock), "allow")
+        bound = f"{self.repo} run v9"
+        for operation in ("run", "stage", "recast"):
+            self.assertEqual(self.decision(f"{self.command} {operation} {bound}", identity=self.lock), "allow")
+            for run_id, slice_id in (("run", "other"), ("other", "v9"), ("missing", "v9")):
+                with self.subTest(operation=operation, run_id=run_id, slice_id=slice_id):
+                    self.assertEqual(self.decision(f"{self.command} {operation} {self.repo} {run_id} {slice_id}",
+                                                   identity=self.lock), "deny")
         for invocation in (
-            f"run --repo={self.other}", f"stage --wt={self.other}", f"run --re {self.other}",
+            f"run --repo={self.repo} run v9", f"stage {bound} --wt={self.wt}", f"run --re {self.other}",
             f"run {self.other}", f"update-spec {bound}", "batch-init", "merge-main", "gc --ap",
         ):
             with self.subTest(invocation=invocation):
                 self.assertEqual(self.decision(f"{self.command} {invocation}", identity=self.lock), "deny")
-        self.assertEqual(self.decision(f"{self.command} run", identity=self.lock, cwd=self.other), "deny")
-        self.assertEqual(self.decision(f"{self.command} run", identity=self.lock.replace("squad_lead", "worker")), "deny")
+        self.assertEqual(self.decision(f"{self.command} run {bound}", identity=self.lock, cwd=self.other), "deny")
+        self.assertEqual(self.decision(f"{self.command} run {bound}",
+                                       identity=self.lock.replace("squad_lead", "worker")), "deny")
         for wrapped in (f"true & {self.command} update-spec", f"sh -c '{self.command} update-spec'"):
             self.assertEqual(self.decision(wrapped, identity=self.lock), "deny")
 
+    def test_non_root_cannot_pass_bbx_script_to_an_indirect_command(self):
+        identity = f"[SUBAGENT_LOCK role=squad_lead task=v9 wt={self.wt} repo={self.repo}]"
+        for command in ("printf '%s' bbx.py", "printf '%s' script=runtime/bbx.py", "true > runtime/bbx.py"):
+            with self.subTest(command=command):
+                self.assertEqual(self.decision(command, identity=identity), "deny")
+        self.assertEqual(self.decision("true # mentions bbx.py", identity=identity), "allow")
+
     def test_bbx_json_and_repo_position_are_parsed_literally(self):
         (self.repo / "orders").mkdir()
-        cmd = f"{self.command} run {self.repo} orders orders"
+        cmd = f"{self.command} run {self.repo} run v9"
         findings = shlex.quote('[{"id":"f1"}]')
         self.assertEqual(self.decision(f"{cmd} --findings {findings}"), "allow")
         self.assertEqual(self.decision(f"{cmd} --findings={findings}", identity=self.lock), "allow")
-        self.assertEqual(self.decision(f"{self.command} run --note {self.other} {self.repo} run orders",
+        self.assertEqual(self.decision(f"{self.command} run --note {self.other} {self.repo} run v9",
                                        identity=self.lock), "allow")
-        self.assertEqual(self.decision(f"{self.command} run {self.wt} run orders", identity=self.lock), "deny")
+        self.assertEqual(self.decision(f"{self.command} run {self.wt} run v9", identity=self.lock), "deny")
         self.assertEqual(self.decision(f"{self.command} probe --backend codex", identity=self.lock), "allow")
         for source in ('[{"id":"f1"}]', '"\'"[abc]"\'"', "'[$VAR]'", "'[`true`]'", r"'[\\]'"):
             with self.subTest(source=source):

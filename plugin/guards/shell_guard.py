@@ -6,6 +6,7 @@ import re
 import shlex
 import shutil
 
+from .bbx_cli_spec import BBX_FILE_OPTIONS, BBX_SUBCOMMANDS, parse_bbx_subcommand_args
 from .policy import (
     BBX_ASK_SUBCMDS, BBX_AUTO_ALLOW_SUBCMDS, BBX_READ_ONLY_SUBCMDS, COORDINATOR_ONLY_SINGLE,
     COORDINATOR_ONLY_SUBCMDS, CREDENTIAL_BASENAMES, HOST_COMMANDS, home_path, trusted_bbx_scripts,
@@ -26,13 +27,7 @@ _WRAPPERS = {"env", "command", "exec", "time", "nohup"}
 _GIT_VALUE_OPTIONS = {
     "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
 }
-_BBX_FILE_OPTIONS = {"--prompt", "--out", "--slices-file"}
-_BBX_PATH_OPTIONS = {"--repo", "--wt"} | _BBX_FILE_OPTIONS
-_BBX_OPTION_ALIASES = {"--repo-dir": "--repo", "--wt-dir": "--wt", "--worktree": "--wt"}
-_BBX_VALUE_OPTIONS = _BBX_PATH_OPTIONS | _BBX_OPTION_ALIASES.keys() | {
-    "--note", "--findings", "--reason", "--backend", "--tier", "--mode", "--model", "--effort",
-    "--session", "--expect-round", "--branch", "--goal", "--run-id", "--slices", "--patch",
-}
+_BBX_SCRIPT_NAME = re.compile(r"(?<![\w.])bbx\.py(?![\w.])")
 _BBX_PLAN_FLAGS = {"--plan", "--plan-audit"}
 
 
@@ -234,56 +229,54 @@ def is_trusted_coordinator_bbx_command(source: str, cwd: str, *, home=None) -> b
     )
 
 
-def bbx_command_operands(args, *, allow_abbreviations=False):
-    """Read BBX long options and leave only positional operands."""
-    selected = {}
-    positionals = []
-    tokens = iter(args)
-    for arg in tokens:
-        option, equal, value = arg.partition("=")
-        if arg == "--":
-            positionals.extend(tokens)
+def bbx_command_operands(args, *, allow_abbreviations=False, extra_value_options=(), option_aliases=None):
+    """Parse recorded invocations whose caller may only have the argument tail."""
+    value_options = {opt.flag for spec in BBX_SUBCOMMANDS.values() for opt in spec.options if opt.takes_value}
+    value_options.update({"--model", *_BBX_PLAN_FLAGS, *extra_value_options})
+    aliases = dict(option_aliases or {})
+    tokens = list(args)
+    for index, word in enumerate(tokens):
+        if word == "--":
             break
-        if not option.startswith("--"):
-            if not option.startswith("-"):
-                positionals.append(arg)
-            continue
-        if option in _BBX_PLAN_FLAGS and not equal:
-            selected[option] = True
-            continue
-        slot = _BBX_OPTION_ALIASES.get(option, option) if option in _BBX_VALUE_OPTIONS else None
-        if slot is None and allow_abbreviations:
-            matches = {_BBX_OPTION_ALIASES.get(flag, flag) for flag in _BBX_VALUE_OPTIONS if flag.startswith(option)}
+        flag = word.partition("=")[0]
+        if flag in _BBX_PLAN_FLAGS and word == flag:
+            tokens[index] = flag + "="
+        if allow_abbreviations and flag.startswith("--") and flag not in value_options and flag not in aliases:
+            matches = {aliases.get(name, name) for name in value_options | aliases.keys() if name.startswith(flag)}
             if len(matches) > 1:
                 return None, []
-            slot = next(iter(matches), None)
-        if slot is None:
-            continue
-        value = value if equal else next(tokens, None)
-        if value is None or (not equal and value.startswith("--")):
-            return None, []
-        if slot in _BBX_PATH_OPTIONS and (slot in selected or not value or value.startswith("-")):
-            return None, []
-        selected[slot] = value
+            if matches:
+                aliases[flag] = matches.pop()
+    selected, positionals = parse_bbx_subcommand_args(
+        "probe", tokens, allow_unknown=True, extra_value_options=value_options, option_aliases=aliases,
+    )
+    if selected is not None:
+        selected.update((flag, True) for flag in _BBX_PLAN_FLAGS & selected.keys() if selected[flag] == "")
     return selected, positionals
 
 
 def _has_bbx_operand(source, cwd, home):
-    visible = re.search(r"(?<![\w.])bbx\.py(?![\w.])", source)
-    if visible and not _literal_words(source, home):
-        return True
-    for argv, operands in split_flat_commands(source):
-        if any(os.path.basename(os.path.join(cwd, word)) == "bbx.py"
-               or os.path.basename(os.path.realpath(os.path.join(cwd, word))) == "bbx.py"
-               for word in argv[:1]):
-            return True
-        # Compound forms and interpreters with inline commands are ineligible for locked execution.
-        if visible and operands and (
-            not argv or os.path.basename(argv[0]) in _SHELLS | _WRAPPERS | {"!"}
-            or _PYTHON.fullmatch(os.path.basename(argv[0]))
-        ):
-            return True
-    return False
+    return any(
+        _BBX_SCRIPT_NAME.search(word)
+        or os.path.basename(os.path.realpath(os.path.join(cwd, home_path(word, home)))) == "bbx.py"
+        for _, operands in split_flat_commands(source) for word in operands
+    )
+
+
+def _matches_locked_slice(repo, run_id, slice_id, task, wt):
+    if slice_id != task:
+        return False
+    from runtime import bbx_ledger as ledger
+
+    try:
+        path = ledger.run_log_path(repo, run_id)
+        if path.parent.resolve() != path.parent:
+            return False
+        with ledger._open_log(path) as stream:
+            state = ledger.project_run(ledger._read_lines(stream)[0])
+        return state.get("run_id") == run_id and state["slices"][slice_id]["wt_real"] == wt
+    except (OSError, RuntimeError, KeyError, ledger.LedgerError):
+        return False
 
 
 def locked_bbx_command_denial(source, cwd, lock, *, home=None):
@@ -306,21 +299,25 @@ def locked_bbx_command_denial(source, cwd, lock, *, home=None):
     repo, wt, cwd = map(os.path.realpath, (repo, wt, cwd))
     if cwd not in {repo, wt}:
         return "BBX command cwd differs from the locked repository and worktree."
-    selected, positionals = bbx_command_operands(args, allow_abbreviations=True)
-    if selected is None:
-        return "BBX command has ambiguous or missing option values."
+    spec = BBX_SUBCOMMANDS[subcommand]
+    selected, positionals = parse_bbx_subcommand_args(subcommand, args)
+    required = int(spec.repo) + sum(required for _, required in spec.positionals)
+    maximum = int(spec.repo) + len(spec.positionals)
+    if selected is None or not required <= len(positionals) <= maximum or any(
+        opt.required and opt.flag not in selected for opt in spec.options
+    ):
+        return "BBX command does not match the CLI arguments."
 
     def resolve(path):
         return os.path.realpath(os.path.join(cwd, home_path(path, home)))
 
-    supplied_repo = selected.get("--repo")
-    if supplied_repo is None and subcommand != "probe":
-        supplied_repo = positionals[0] if positionals else ""
-    if (supplied_repo is not None and (not supplied_repo or resolve(supplied_repo) != repo)) or (
-        "--wt" in selected and resolve(selected["--wt"]) != wt
+    if spec.repo and (not positionals[0] or resolve(positionals[0]) != repo):
+        return "BBX repository argument differs from the lock."
+    if subcommand in {"run", "stage", "recast"} and not _matches_locked_slice(
+        repo, *positionals[1:], lock.get("task"), wt,
     ):
-        return "BBX repository or worktree argument differs from the lock."
-    for option in _BBX_FILE_OPTIONS & selected.keys():
+        return "BBX run and slice do not match the locked worktree."
+    for option in BBX_FILE_OPTIONS & selected.keys():
         path = resolve(selected[option])
         if not any(within(path, root) for root in (repo, wt)):
             return "BBX file argument leaves the locked repository and worktree."

@@ -109,10 +109,10 @@ def handle_pre_tool_use(payload: dict) -> None:
         )
         emit_json_and_exit({"decision": "deny", "reason": reason})
 
-    auto_allow = tool_name in COORDINATOR_AUTO_ALLOW_TOOLS or (
+    auto_allow = non_root or tool_name in COORDINATOR_AUTO_ALLOW_TOOLS or (
         tool_name == "run_command" and is_trusted_coordinator_bbx_command(command, raw_cwd)
     )
-    decision = "allow" if non_root or auto_allow else "ask"
+    decision = "allow" if auto_allow else "ask"
     emit_json_and_exit({"decision": decision})
 
 
