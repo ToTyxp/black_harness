@@ -15,7 +15,7 @@ description: BBX V8.0 runbook for the Chief Architect to dispatch isolated squad
 
 所有安全围栏、路径红线、命令守卫与权限判断统一收敛至唯一安全真理源 `guards/`（母仓为 `plugin/guards/`）。业务与钩子脚本统一复用该目录的守卫与解析器，严禁分散复制路径黑名单或守卫、重复手写命令解析器、堆叠对抗式假沙箱。
 
-1. **宿主主目录留在 `main`**。接到已确认方向的改码任务，立即用 `worktree.sh child-create <repo> feat/<slug>` 建独立子工作区，支持多个对话窗口并行。按宪章在子工作区直接提交薄接口骨架、类型/Schema 契约、目录结构与少量共享入口桩。≤ 2 个文件的确定性同步或收尾可直通，多轮排障或核心业务、算法、状态机改动转派编队。
+1. **宿主主目录留在 `main`**。收到用户明确的改码或执行指令后，用 `worktree.sh child-create <repo> feat/<slug>` 建独立子工作区，支持多个对话窗口并行。按宪章在子工作区直接提交薄接口骨架、类型/Schema 契约、目录结构与少量共享入口桩。≤ 2 个文件的确定性同步或收尾可直通，多轮排障或核心业务、算法、状态机改动转派编队。
 2. **由子分支基准创建孙克隆**。在薄桩提交后取子分支 HEAD 作为 `child_base_sha`，按模块执行下列命令。
    ```text
    worktree.sh create <repo> <run_id> <mod> <child_base_sha> --target-branch feat/<slug> --goal "<一句话总目标>"
@@ -43,5 +43,5 @@ description: BBX V8.0 runbook for the Chief Architect to dispatch isolated squad
 - **Astra 单席**。`reviewer` 和 `plan-audit` 均只运行一次，禁止自动多轮追 `PASS`。`reviewer` 省略 `--effort` 时底层桥接沿用默认 `medium`，重度跨系统架构演进可显式提高审查档位。
   - 仅用户显式要求 `/bbx-plan-max` 或在 `/plan` 中明确要求核验时审计划。用户显式指定 `low`、`medium`、`high`、`xhigh` 或 `max` 时按该档执行。未指定时，主控按模块规模、跨模块耦合度与风险面自动选档。启动时用一句话告知所选档位及原因，无需追问。调用时显式传 `--effort <level>`。
   - `low` 用于边界清晰的单文件、文档或配置微改。`medium` 用于契约稳定的常规 1~2 个模块开发。`high` 用于跨多编队并行切片、公开接口或状态结构演进。`xhigh` 用于高风险并发锁竞态、沙箱隔离边界、底层协议或复杂核心算法重构。`max` 用于极端全域重构。
-  - 🔴 `feasibility_gaps` 由主控直接修正，涉及编码时按动码边界执行。🔵 `horizon_tradeoffs` 附「未来收益 vs 当下代价」交用户拍板。
+  - 🔴 `feasibility_gaps` 由主控直接修正计划中的硬伤。实际改码须等用户明确放行，再按动码边界执行。🔵 `horizon_tradeoffs` 附「未来收益 vs 当下代价」交用户拍板。
 - **手工 Astra × Carbon 双席盲审**。日常零自动触发。用户显式手工触发后，主控报出待审范围与两席思考档位，经用户二次确认才在目标工作树外的 `scratch/` 并发启动两席。各自的输入和输出也放在 `scratch/`，两席独立只读审阅同一范围，互不读取对方结果。主控汇总「共同硬伤（🔴）+ 独立演进期权（🔵）」精简对比表交用户拍板。

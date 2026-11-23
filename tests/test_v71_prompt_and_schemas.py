@@ -260,7 +260,8 @@ class TestV8Rules(unittest.TestCase):
         plan = gemini.split("## 2. 计划与自然交互\n", 1)[1].split("\n## ", 1)[0]
         skill = (PLUGIN_ROOT / "skills" / "bbx-plan-max" / "SKILL.md").read_text(encoding="utf-8")
         audit = skill.split("## 核验后派工\n", 1)[0]
-        self.assertIn("≤ 120 行的滚动薄计划", plan)
+        self.assertIn("滚动薄计划", plan)
+        self.assertNotIn("120", plan)
         for path, section in (("GEMINI.md", plan), ("SKILL.md", audit)):
             with self.subTest(path=path):
                 self.assertRegex(section, r"立方案前[^。]*优先[^。]*删减冗余[^。]*收敛边界[^。]*替代叠加补丁")
@@ -271,6 +272,43 @@ class TestV8Rules(unittest.TestCase):
                     r"[^。]*避免[^。]*常规先验",
                 )
         self.assertRegex(audit, r"(?s)计划工件一并传入核验.*run-plan-audit.*\$plan_artifact_path")
+
+    def test_read_only_planning_waits_for_explicit_execution_approval(self):
+        gemini = (PLUGIN_ROOT / "rules" / "GEMINI.md").read_text(encoding="utf-8")
+        workflows = (PLUGIN_ROOT / "rules" / "WORKFLOWS.md").read_text(encoding="utf-8")
+        skill = (PLUGIN_ROOT / "skills" / "bbx-plan-max" / "SKILL.md").read_text(encoding="utf-8")
+        for path, text in (("GEMINI.md", gemini), ("WORKFLOWS.md", workflows), ("SKILL.md", skill)):
+            with self.subTest(path=path):
+                self.assertNotRegex(text, r"已确认方向直接执行|接到已确认方向的改码任务")
+
+        plan = gemini.split("## 2. 计划与自然交互\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("`/grill-me`、`/plan`、`/bbx-plan-max` 默认属于只读规划态", plan)
+        self.assertRegex(
+            plan,
+            r"访谈收敛[^。]*计划落盘[^。]*`RequestFeedback: true`[^。]*核验修订完成后"
+            r"[^。]*停手等待用户明确放行[^。]*`Proceed`",
+        )
+        self.assertRegex(
+            plan,
+            r"严禁把[^。]*回答完提问[^。]*认可设计方向[^。]*动工授权[^。]*建子工作区、改代码或派编队",
+        )
+
+        dispatch = workflows.split("## 2. 主 → 子 → 孙\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn(
+            "收到用户明确的改码或执行指令后，用 `worktree.sh child-create <repo> feat/<slug>` 建独立子工作区",
+            dispatch,
+        )
+
+        audited_dispatch = skill.split("## 核验后派工\n", 1)[1]
+        self.assertRegex(
+            audited_dispatch,
+            r"核验与计划修订完成后[^。]*停手呈报结论[^。]*等待用户明确放行[^。]*建子工作区并派工",
+        )
+        self.assertIn("写计划工件时开启 `RequestFeedback: true`", audited_dispatch)
+        self.assertRegex(
+            audited_dispatch,
+            r"没有 `horizon_tradeoffs`[^。]*修完 `feasibility_gaps`[^。]*仍须等待用户明确放行",
+        )
 
     def test_two_dispatch_tiers_preserve_prepared_envelopes_and_exact_context(self):
         for path in ("rules/GEMINI.md", "rules/WORKFLOWS.md", "agents/bbx-squad-lead.md"):

@@ -29,7 +29,9 @@ description: >-
 
 ## 核验后派工
 
-- 依 `WORKFLOWS.md` 先用 `worktree.sh child-create` 建独立子工作区。用户确认的计划能拆出 ≥ 2 个无重叠 `Allowed Scope` 时，正交默认齐发。同一回合批量 `worktree.sh create ... --goal "<一句话总目标>"` 并并发唤起 `bbx-squad-lead`，各孙克隆用 `--target-branch` 指定子分支。共享入口胶水先打薄桩或整批合入后收尾。队长默认用 `stage-agile` 暂存，目标子分支指针保持原位。独立单切片兼容 `land-agile` 直合。
+写计划工件时开启 `RequestFeedback: true`。核验与计划修订完成后，必须先停手呈报结论，等待用户明确放行（如点击 `Proceed` 或明确下达开工指令），获准后才能建子工作区并派工。即使没有 `horizon_tradeoffs`，或已修完 `feasibility_gaps`，仍须等待用户明确放行。
+
+- 获准后，依 `WORKFLOWS.md` 先用 `worktree.sh child-create` 建独立子工作区。计划能拆出 ≥ 2 个无重叠 `Allowed Scope` 时，正交默认齐发。同一回合批量 `worktree.sh create ... --goal "<一句话总目标>"` 并并发唤起 `bbx-squad-lead`，各孙克隆用 `--target-branch` 指定子分支。共享入口胶水先打薄桩或整批合入后收尾。队长默认用 `stage-agile` 暂存，目标子分支指针保持原位。独立单切片兼容 `land-agile` 直合。
 - 主控接收 `{status, evidence, assumptions}` + 脚本合成的 3 秒追踪看板 `board`（🎯 发信冻结、📦 Git 真值、⚠️ 中文暗礁）+ 交付 SHA。暂存为 `STAGED_AGILE=<sha>`，单切片直合为 `LANDED_AGILE=<sha>`，受控导入步进链为 `PINNED_OID=<sha>`。未取得 SHA 时仅回三字段与可用看板。
 - 同一 `run_id` 与 `child_base_sha` 的本批子智能体未全部交卷收回前，主控严禁提前合流、直接改写子分支或执行 `git rebase main`。本批子智能体全部交卷收回并拿到各自的 `STAGED_AGILE=<sha>` 后，主控调用 1 次 `worktree.sh land-batch <repo> feat/<slug> --run-id <run_id> --cleanup`，将全批无重叠提交一次性原子合入子分支并同步子工作区，禁推 `main`。
 - `completed` 的 `evidence` 留空 `""` 或用简短一句补充看板外的关键实测。`failed`、`input-required`、`rejected` 用简明中文直指真根因，严禁附带原始堆栈。
