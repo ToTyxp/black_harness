@@ -9,12 +9,10 @@ ENABLE_TIMER=0
 ENABLE_GATEWAY=0
 RELEASES_ROOT="$HOME/.gemini-codex-runs/releases"
 PLUGIN_LINK="$HOME/.gemini/config/plugins/codex-blackbox"
-GW_LABEL="com.codex-blackbox.net-gateway"
-TIMER_LABEL="com.gemini-codex.triage-mailer"
+GW_LABEL=""
 PLIST_DIR="$HOME/Library/LaunchAgents"
 TARGET_B0=""
 ROLLBACK_SHA=""
-DRAIN_SEC="${BBX_RELEASE_DRAIN_SEC:-600}"
 
 usage() {
   echo "Usage: $0 [--enable-gateway] [--enable-timer] [--releases-root <dir>] [--plugin-link <path>] [B0_sha | --rollback <sha>]"
@@ -56,24 +54,6 @@ parse_options() {
   done
 }
 parse_options "$@"
-
-case "$DRAIN_SEC" in
-  ""|*[!0-9]*)
-    echo "PUBLISH_REJECT: BBX_RELEASE_DRAIN_SEC 必须是正整数" >&2
-    exit 64
-    ;;
-esac
-if ! [ "$DRAIN_SEC" -gt 0 ]; then
-  echo "PUBLISH_REJECT: BBX_RELEASE_DRAIN_SEC 必须是正整数" >&2
-  exit 64
-fi
-
-case "$GW_LABEL" in
-  ""|*[!A-Za-z0-9_.-]*|"$TIMER_LABEL")
-    echo "PUBLISH_REJECT: 网关 launchd 标签无效" >&2
-    exit 64
-    ;;
-esac
 
 if [ -n "$ROLLBACK_SHA" ]; then
   [ -z "$TARGET_B0" ] || { usage >&2; exit 64; }
@@ -130,6 +110,46 @@ os.execv("/bin/sh", ["sh", script, *args])
 ' "$PLUGIN_LINK" "$0" "$@"
 fi
 unset BBX_RELEASE_LOCK_FD
+
+# Load all three defaults once, after the lock launcher has re-executed this script.
+DEFAULTS_FILE="$REPO_ROOT/plugin/guards/defaults.py"
+if [ -f "$DEFAULTS_FILE" ]; then
+  RELEASE_DEFAULTS=$(python3 -B -c '
+from runpy import run_path
+import sys
+
+defaults = run_path(sys.argv[1])
+print(defaults["GATEWAY_LAUNCHD_LABEL"], defaults["TRIAGE_TIMER_LAUNCHD_LABEL"], defaults["DEFAULT_RELEASE_DRAIN_SEC"])
+' "$DEFAULTS_FILE")
+  IFS=' ' read -r DEFAULT_GW_LABEL TIMER_LABEL DEFAULT_DRAIN_SEC <<EOF
+$RELEASE_DEFAULTS
+EOF
+else
+  DEFAULT_GW_LABEL="com.codex-blackbox.net-gateway"
+  TIMER_LABEL="com.gemini-codex.triage-mailer"
+  DEFAULT_DRAIN_SEC=600
+fi
+GW_LABEL="${GW_LABEL:-$DEFAULT_GW_LABEL}"
+DRAIN_SEC="${BBX_RELEASE_DRAIN_SEC:-$DEFAULT_DRAIN_SEC}"
+
+case "$DRAIN_SEC" in
+  ""|*[!0-9]*)
+    echo "PUBLISH_REJECT: BBX_RELEASE_DRAIN_SEC 必须是正整数" >&2
+    exit 64
+    ;;
+esac
+if ! [ "$DRAIN_SEC" -gt 0 ]; then
+  echo "PUBLISH_REJECT: BBX_RELEASE_DRAIN_SEC 必须是正整数" >&2
+  exit 64
+fi
+
+case "$GW_LABEL" in
+  ""|*[!A-Za-z0-9_.-]*|"$TIMER_LABEL")
+    echo "PUBLISH_REJECT: 网关 launchd 标签无效" >&2
+    exit 64
+    ;;
+esac
+
 SNAP_DIR="$RELEASES_REAL/$TARGET_B0"
 if [ -z "$ROLLBACK_SHA" ]; then
   mkdir -p "$RELEASES_REAL"
