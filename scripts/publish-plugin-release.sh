@@ -1,13 +1,6 @@
 #!/usr/bin/env sh
-# 母仓只读插件快照发布器 (V8.0):
-# 1. 仅允许从母仓已提交的绿色主线基线 B0 (refs/heads/main) 导出 plugin/ 快照；
-# 2. 快照落盘于 ~/.gemini-codex-runs/releases/<B0_sha>/ 并执行 chmod -R a-w 锁死只读；
-# 3. 原子替换全局插件软链 ~/.gemini/config/plugins/codex-blackbox，并校验软链实指；
-# 4. 唯一拥有本机新/澳智能网关 launchd 服务的版本交接权（失败自动回滚软链与旧 plist）；
-# 5. 初始化 ~/.config/codex-blackbox/triage.env (0600) 模板，可选启用 launchd 定时巡检。
-#
-# 用法:
-#   ./scripts/publish-plugin-release.sh [--enable-gateway] [--enable-timer] [--releases-root <dir>] [--plugin-link <path>] [B0_sha]
+# 发布母仓 main 的只读插件快照，或切回已有的只读快照。
+# Usage: publish-plugin-release.sh [options] [B0_sha | --rollback <sha>]
 
 set -eu
 
@@ -17,74 +10,113 @@ ENABLE_GATEWAY=0
 RELEASES_ROOT="$HOME/.gemini-codex-runs/releases"
 PLUGIN_LINK="$HOME/.gemini/config/plugins/codex-blackbox"
 GW_LABEL="com.codex-blackbox.net-gateway"
+TIMER_LABEL="com.gemini-codex.triage-mailer"
 PLIST_DIR="$HOME/Library/LaunchAgents"
 TARGET_B0=""
+ROLLBACK_SHA=""
+DRAIN_SEC="${BBX_RELEASE_DRAIN_SEC:-600}"
 
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --enable-timer)
-      ENABLE_TIMER=1
-      shift
-      ;;
-    --enable-gateway)
-      ENABLE_GATEWAY=1
-      shift
-      ;;
-    --releases-root)
-      RELEASES_ROOT="${2:-}"
-      shift 2
-      ;;
-    --plugin-link)
-      PLUGIN_LINK="${2:-}"
-      shift 2
-      ;;
-    --gateway-label)
-      GW_LABEL="${2:-}"
-      shift 2
-      ;;
-    --plist-dir)
-      PLIST_DIR="${2:-}"
-      shift 2
-      ;;
-    -h|--help)
-      echo "Usage: $0 [--enable-gateway] [--enable-timer] [--releases-root <dir>] [--plugin-link <path>] [B0_sha]"
-      exit 0
-      ;;
-    *)
-      TARGET_B0="$1"
-      shift
-      ;;
-  esac
-done
-
-MAIN_SHA=$(git -C "$REPO_ROOT" rev-parse --verify refs/heads/main)
-if [ -z "$TARGET_B0" ]; then
-  TARGET_B0="$MAIN_SHA"
-fi
-
-printf '%s' "$TARGET_B0" | grep -Eq '^[0-9a-f]{40}$' || {
-  echo "PUBLISH_REJECT: B0_sha 必须是 40 位固定 Commit SHA，收到 '$TARGET_B0'" >&2
-  exit 64
+usage() {
+  echo "Usage: $0 [--enable-gateway] [--enable-timer] [--releases-root <dir>] [--plugin-link <path>] [B0_sha | --rollback <sha>]"
 }
 
-if [ "$TARGET_B0" != "$MAIN_SHA" ]; then
-  echo "PUBLISH_REJECT: 传入 SHA ($TARGET_B0) 不等于母仓当前批准主线 refs/heads/main ($MAIN_SHA)！" >&2
-  exit 70
+parse_options() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --enable-timer) ENABLE_TIMER=1; shift ;;
+      --enable-gateway) ENABLE_GATEWAY=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      --releases-root|--plugin-link|--gateway-label|--plist-dir|--rollback)
+        if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+          usage >&2
+          exit 64
+        fi
+        case "$1" in
+          --releases-root) RELEASES_ROOT="$2" ;;
+          --plugin-link) PLUGIN_LINK="$2" ;;
+          --gateway-label) GW_LABEL="$2" ;;
+          --plist-dir) PLIST_DIR="$2" ;;
+          --rollback)
+            [ -z "$ROLLBACK_SHA" ] || { usage >&2; exit 64; }
+            ROLLBACK_SHA="$2"
+            ;;
+        esac
+        shift 2
+        ;;
+      -*)
+        usage >&2
+        exit 64
+        ;;
+      *)
+        [ -z "$TARGET_B0" ] || { usage >&2; exit 64; }
+        TARGET_B0="$1"
+        shift
+        ;;
+    esac
+  done
+}
+parse_options "$@"
+
+case "$GW_LABEL" in
+  ""|*[!A-Za-z0-9_.-]*|"$TIMER_LABEL")
+    echo "PUBLISH_REJECT: 网关 launchd 标签无效" >&2
+    exit 64
+    ;;
+esac
+
+if [ -n "$ROLLBACK_SHA" ]; then
+  [ -z "$TARGET_B0" ] || { usage >&2; exit 64; }
+  TARGET_B0="$ROLLBACK_SHA"
+else
+  MAIN_SHA=$(git -C "$REPO_ROOT" rev-parse --verify refs/heads/main)
+  TARGET_B0="${TARGET_B0:-$MAIN_SHA}"
 fi
 
-DIRTY_PLUGIN=$(git -C "$REPO_ROOT" status --porcelain --untracked-files=all -- plugin)
-if [ -n "$DIRTY_PLUGIN" ]; then
-  echo "PUBLISH_REJECT: 母仓 plugin/ 存在未提交改动，严禁绕过 B0 基线直接发布：" >&2
-  printf '%s\n' "$DIRTY_PLUGIN" >&2
-  exit 71
+if ! printf '%s\n' "$TARGET_B0" | grep -Eq '^[0-9a-f]{40}$'; then
+  echo "PUBLISH_REJECT: 快照名必须是 40 位固定 Commit SHA" >&2
+  exit 64
 fi
 
-RELEASES_REAL=$(python3 -c 'import os, sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$RELEASES_ROOT")
-mkdir -p "$RELEASES_REAL"
+if [ -z "$ROLLBACK_SHA" ]; then
+  if [ "$TARGET_B0" != "$MAIN_SHA" ]; then
+    echo "PUBLISH_REJECT: SHA ($TARGET_B0) 必须等于母仓 refs/heads/main ($MAIN_SHA)" >&2
+    exit 70
+  fi
+  DIRTY_PLUGIN=$(git -C "$REPO_ROOT" status --porcelain --untracked-files=all -- plugin)
+  if [ -n "$DIRTY_PLUGIN" ]; then
+    echo "PUBLISH_REJECT: 母仓 plugin/ 存在未提交改动" >&2
+    printf '%s\n' "$DIRTY_PLUGIN" >&2
+    exit 71
+  fi
+fi
+
+RELEASES_REAL=$(python3 -B -c 'import os, sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$RELEASES_ROOT")
+PLUGIN_LINK=$(python3 -B -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$PLUGIN_LINK")
+# Hold one lock for the active link across the flip and the launchd handoff.
+if [ -z "${BBX_RELEASE_LOCK_FD:-}" ]; then
+  exec python3 -B -c '
+import fcntl, os, stat, sys
+
+link, script, *args = sys.argv[1:]
+os.makedirs(os.path.dirname(link), exist_ok=True)
+fd = os.open(link + ".publish.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+metadata = os.fstat(fd)
+if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
+    sys.exit("PUBLISH_REJECT: 发布锁必须是当前用户的普通文件")
+fcntl.flock(fd, fcntl.LOCK_EX)
+os.set_inheritable(fd, True)
+os.environ["BBX_RELEASE_LOCK_FD"] = str(fd)
+os.execv("/bin/sh", ["sh", script, *args])
+' "$PLUGIN_LINK" "$0" "$@"
+fi
+unset BBX_RELEASE_LOCK_FD
 SNAP_DIR="$RELEASES_REAL/$TARGET_B0"
+if [ -z "$ROLLBACK_SHA" ]; then
+  mkdir -p "$RELEASES_REAL"
+fi
 
 verify_rules() {
-  python3 -B - "$1/rules" <<'PY_RULES'
+  python3 -B -c '
 from pathlib import Path
 import sys
 
@@ -92,140 +124,214 @@ rules = Path(sys.argv[1])
 expected = {"GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md"}
 if (rules.is_symlink() or not rules.is_dir() or {entry.name for entry in rules.iterdir()} != expected
         or any((rules / name).is_symlink() or not (rules / name).is_file() for name in expected)):
-    sys.exit(f"PUBLISH_REJECT: plugin/rules must contain only {', '.join(sorted(expected))}")
-PY_RULES
+    names = ", ".join(sorted(expected))
+    sys.exit(f"PUBLISH_REJECT: plugin/rules must contain only {names}")
+' "$1/rules"
 }
 
-if [ ! -d "$SNAP_DIR" ]; then
-  STAGE_DIR="$RELEASES_REAL/.staging-${TARGET_B0}-$$"
-  rm -rf "$STAGE_DIR"
-  mkdir -p "$STAGE_DIR"
-  git -C "$REPO_ROOT" archive "${TARGET_B0}:plugin" | tar -x -C "$STAGE_DIR"
-  if ! verify_rules "$STAGE_DIR"; then
-    rm -rf "$STAGE_DIR"
-    exit 72
-  fi
-  chmod +x "$STAGE_DIR"/runtime/*.py
-  chmod +x "$STAGE_DIR"/scripts/*.py \
-    "$STAGE_DIR"/switcher/*.py \
-    "$STAGE_DIR"/runtime/*.sh 2>/dev/null || true
-  if [ -d "$STAGE_DIR/runtime/hooks" ]; then
-    chmod +x "$STAGE_DIR"/runtime/hooks/*
-  fi
-  mv "$STAGE_DIR" "$SNAP_DIR"
-fi
+verify_snapshot() {
+  verify_rules "$1" || return 1
+  python3 -B -c '
+import os
+from pathlib import Path
+import sys
 
-verify_rules "$SNAP_DIR" || exit 72
-chmod -R a-w "$SNAP_DIR"
-
-[ -f "$SNAP_DIR/plugin.json" ] && [ -f "$SNAP_DIR/hooks.json" ] || {
-  echo "PUBLISH_REJECT: 导出的快照缺失 plugin.json 或 hooks.json ($SNAP_DIR)" >&2
-  exit 72
+root = Path(sys.argv[1])
+for name in ("plugin.json", "hooks.json", "runtime/bbx_codex_pool.py"):
+    path = root / name
+    if path.is_symlink() or not path.is_file():
+        sys.exit(f"PUBLISH_REJECT: 快照缺少普通文件 {name}")
+def fail_walk(error):
+    raise error
+for directory, dirs, files in os.walk(root, onerror=fail_walk):
+    for path in (Path(directory), *(Path(directory) / name for name in dirs + files)):
+        if path.is_symlink() or path.stat().st_mode & 0o222:
+            sys.exit(f"PUBLISH_REJECT: 快照必须为只读目录树: {path}")
+' "$1"
 }
-
-# 记录切换前状态以便交接失败时完整回滚
-PREV_LINK_TARGET=""
-if [ -L "$PLUGIN_LINK" ]; then
-  PREV_LINK_TARGET=$(readlink "$PLUGIN_LINK" || true)
-fi
-
-GW_PLIST_PATH="$PLIST_DIR/${GW_LABEL}.plist"
-WAS_GW_LOADED=0
-if launchctl print "gui/$(id -u)/$GW_LABEL" >/dev/null 2>&1; then
-  WAS_GW_LOADED=1
-fi
-ROLLBACK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/pub-rollback.XXXXXX")
-cleanup_pub() {
-  rm -rf "$ROLLBACK_TMP"
-}
-trap cleanup_pub EXIT INT TERM
-
-HAD_GW_PLIST=0
-if [ -f "$GW_PLIST_PATH" ]; then
-  HAD_GW_PLIST=1
-  cp "$GW_PLIST_PATH" "$ROLLBACK_TMP/prev_gw.plist"
-fi
 
 atomic_swap_symlink() {
-  python3 - "$1" "$2" <<'PY'
+  python3 -B -c '
 import os, sys
 
-snap_dir = sys.argv[1]
-plugin_link = os.path.abspath(os.path.expanduser(sys.argv[2]))
-os.makedirs(os.path.dirname(plugin_link), exist_ok=True)
-tmp_link = f"{plugin_link}.tmp.{os.getpid()}"
-try:
-    if os.path.lexists(tmp_link):
-        os.unlink(tmp_link)
-    os.symlink(snap_dir, tmp_link)
-    os.replace(tmp_link, plugin_link)
-finally:
-    if os.path.lexists(tmp_link):
-        os.unlink(tmp_link)
-PY
+target, link, expected = sys.argv[1:]
+os.makedirs(os.path.dirname(link), exist_ok=True)
+actual = os.readlink(link) if os.path.lexists(link) else ""
+if actual != expected:
+    sys.exit("PUBLISH_REJECT: 插件软链已被其他进程修改")
+if target:
+    tmp_link = f"{link}.tmp.{os.getpid()}"
+    os.symlink(target, tmp_link)
+    try:
+        os.replace(tmp_link, link)
+    finally:
+        if os.path.lexists(tmp_link):
+            os.unlink(tmp_link)
+elif actual:
+    os.unlink(link)
+' "$1" "$PLUGIN_LINK" "$2"
 }
 
-atomic_swap_symlink "$SNAP_DIR" "$PLUGIN_LINK"
+LAUNCH_DOMAIN="gui/$(id -u)"
+SWAP_STARTED=0
+PUBLISH_DONE=0
+GW_TOUCHED=0
+TIMER_TOUCHED=0
+STAGE_DIR=""
+ROLLBACK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/pub-rollback.XXXXXX")
 
-ACTUAL_LINK_TARGET=$(readlink "$PLUGIN_LINK")
-if [ "$ACTUAL_LINK_TARGET" != "$SNAP_DIR" ]; then
-  echo "PUBLISH_REJECT: 软链切换后实指 ($ACTUAL_LINK_TARGET) 不等于目标快照 ($SNAP_DIR)！" >&2
+snapshot_agent() {
+  agent="$1"
+  if launchctl print "$LAUNCH_DOMAIN/$agent" >/dev/null 2>&1; then
+    touch "$ROLLBACK_TMP/$agent.loaded"
+    if [ ! -f "$PLIST_DIR/$agent.plist" ]; then
+      echo "PUBLISH_REJECT: 缺少运行中的 $agent 的 plist，无法恢复服务" >&2
+      return 1
+    fi
+  fi
+  if [ -f "$PLIST_DIR/$agent.plist" ]; then
+    cp -p "$PLIST_DIR/$agent.plist" "$ROLLBACK_TMP/$agent.plist"
+  fi
+}
+
+restore_agent() {
+  agent="$1"
+  service="$LAUNCH_DOMAIN/$agent"
+  launchctl bootout "$service" >/dev/null 2>&1 || true
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    if ! launchctl print "$service" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.1
+  done
+  if launchctl print "$service" >/dev/null 2>&1; then
+    return 1
+  fi
+  if [ -f "$ROLLBACK_TMP/$agent.plist" ]; then
+    cp -p "$ROLLBACK_TMP/$agent.plist" "$PLIST_DIR/$agent.plist" || return 1
+  else
+    rm -f "$PLIST_DIR/$agent.plist" || return 1
+  fi
+  if [ -f "$ROLLBACK_TMP/$agent.loaded" ]; then
+    launchctl bootstrap "$LAUNCH_DOMAIN" "$PLIST_DIR/$agent.plist" >/dev/null 2>&1 &&
+      launchctl print "$service" >/dev/null 2>&1
+  fi
+}
+
+rollback_publish() {
+  echo "PUBLISH_ROLLBACK: 正在恢复上一快照与 launchd 状态" >&2
+  if [ "$(readlink "$PLUGIN_LINK" 2>/dev/null || true)" = "$SNAP_DIR" ]; then
+    atomic_swap_symlink "$PREV_LINK_TARGET" "$SNAP_DIR" ||
+      echo "PUBLISH_ROLLBACK_FAILED: 插件软链恢复失败" >&2
+  fi
+  if [ "$GW_TOUCHED" -eq 1 ]; then
+    restore_agent "$GW_LABEL" || echo "PUBLISH_ROLLBACK_FAILED: $GW_LABEL 恢复失败" >&2
+  fi
+  if [ "$TIMER_TOUCHED" -eq 1 ]; then
+    restore_agent "$TIMER_LABEL" || echo "PUBLISH_ROLLBACK_FAILED: $TIMER_LABEL 恢复失败" >&2
+  fi
+}
+
+finish_publish() {
+  result="$?"
+  trap - EXIT INT TERM
+  if [ "$SWAP_STARTED" -eq 1 ] && [ "$PUBLISH_DONE" -eq 0 ]; then
+    rollback_publish
+  fi
+  if [ -n "$STAGE_DIR" ]; then
+    chmod -R u+w "$STAGE_DIR" 2>/dev/null || true
+    rm -rf "$STAGE_DIR"
+  fi
+  rm -rf "$ROLLBACK_TMP"
+  exit "$result"
+}
+
+trap finish_publish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [ -L "$SNAP_DIR" ]; then
+  echo "PUBLISH_REJECT: 快照目录必须是实际目录 ($SNAP_DIR)" >&2
+  exit 72
+fi
+if [ ! -d "$SNAP_DIR" ]; then
+  if [ -n "$ROLLBACK_SHA" ] || [ -e "$SNAP_DIR" ]; then
+    echo "PUBLISH_REJECT: 找不到现有快照 ($SNAP_DIR)" >&2
+    exit 72
+  fi
+  STAGE_DIR=$(mktemp -d "$RELEASES_REAL/.staging-$TARGET_B0.XXXXXX")
+  git -C "$REPO_ROOT" archive --output="$ROLLBACK_TMP/plugin.tar" "$TARGET_B0:plugin"
+  tar -xf "$ROLLBACK_TMP/plugin.tar" -C "$STAGE_DIR"
+  for script in "$STAGE_DIR"/runtime/*.py "$STAGE_DIR"/runtime/*.sh "$STAGE_DIR"/runtime/hooks/* \
+      "$STAGE_DIR"/scripts/*.py "$STAGE_DIR"/switcher/*.py; do
+    if [ -f "$script" ] && [ ! -L "$script" ]; then
+      chmod +x "$script"
+    fi
+  done
+  chmod -R a-w "$STAGE_DIR"
+  verify_snapshot "$STAGE_DIR" || exit 72
+  python3 -B -c 'import os, sys; os.rename(*sys.argv[1:])' "$STAGE_DIR" "$SNAP_DIR"
+  STAGE_DIR=""
+fi
+verify_snapshot "$SNAP_DIR" || exit 72
+
+PREV_LINK_TARGET=""
+DRAIN_SNAPSHOT="$SNAP_DIR"
+if [ -L "$PLUGIN_LINK" ]; then
+  PREV_LINK_TARGET=$(readlink "$PLUGIN_LINK")
+  if [ -d "$PLUGIN_LINK" ]; then
+    DRAIN_SNAPSHOT=$(python3 -B -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$PLUGIN_LINK")
+  fi
+elif [ -e "$PLUGIN_LINK" ]; then
+  echo "PUBLISH_REJECT: 当前插件路径必须是软链 ($PLUGIN_LINK)" >&2
   exit 73
 fi
 
-# Stop admitting turns to the old release and let its active turns finish.
-python3 -B "$PLUGIN_LINK/runtime/bbx_codex_pool.py" stop >/dev/null
+snapshot_agent "$GW_LABEL" || exit 74
+snapshot_agent "$TIMER_LABEL" || exit 77
 
-# 串行交接网关服务（若指定 --enable-gateway 或原先已安装运行）
-if [ "$ENABLE_GATEWAY" -eq 1 ] || [ "$WAS_GW_LOADED" -eq 1 ]; then
-  set +e
-  GW_INSTALL_OUT=$(python3 -B "$PLUGIN_LINK/scripts/codex_net_gateway.py" install-agent \
-    --script-path "$PLUGIN_LINK/scripts/codex_net_gateway.py" \
-    --label "$GW_LABEL" \
-    --plist-dir "$PLIST_DIR" 2>&1)
-  GW_RC=$?
-  set -e
-  if [ "$GW_RC" -ne 0 ]; then
-    echo "PUBLISH_ROLLBACK: 新网关实例启动核验失败，正在回滚插件软链与 launchd 状态..." >&2
-    if [ -n "$PREV_LINK_TARGET" ]; then
-      atomic_swap_symlink "$PREV_LINK_TARGET" "$PLUGIN_LINK"
-    else
-      rm -f "$PLUGIN_LINK"
-    fi
-    if [ "$HAD_GW_PLIST" -eq 1 ] && [ "$WAS_GW_LOADED" -eq 1 ]; then
-      cp "$ROLLBACK_TMP/prev_gw.plist" "$GW_PLIST_PATH"
-      launchctl bootout "gui/$(id -u)/$GW_LABEL" >/dev/null 2>&1 || true
-      for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-        launchctl print "gui/$(id -u)/$GW_LABEL" >/dev/null 2>&1 || break
-        sleep 0.1
-      done
-      launchctl bootstrap "gui/$(id -u)" "$GW_PLIST_PATH" >/dev/null 2>&1 || true
-    else
-      launchctl bootout "gui/$(id -u)/$GW_LABEL" >/dev/null 2>&1 || true
-      [ "$HAD_GW_PLIST" -eq 0 ] && rm -f "$GW_PLIST_PATH"
-    fi
-    printf '%s\n' "$GW_INSTALL_OUT" >&2
-    exit 74
-  fi
+if ! python3 -B "$DRAIN_SNAPSHOT/runtime/bbx_codex_pool.py" stop --wait "$DRAIN_SEC" >/dev/null; then
+  echo "PUBLISH_REJECT: 旧池排空失败 ($DRAIN_SNAPSHOT)" >&2
+  exit 75
 fi
 
-ENV_FILE=$(python3 -B - "$PLUGIN_LINK" <<'PY'
-import os, sys
-p_link = os.path.abspath(os.path.expanduser(sys.argv[1]))
-sys.path.insert(0, os.path.join(p_link, "scripts"))
-import triage_mailer
-print(triage_mailer.ensure_triage_env_template(triage_mailer.get_config_dir()))
-PY
-)
+SWAP_STARTED=1
+atomic_swap_symlink "$SNAP_DIR" "$PREV_LINK_TARGET" || exit 73
+if [ "$(readlink "$PLUGIN_LINK")" != "$SNAP_DIR" ]; then
+  echo "PUBLISH_REJECT: 插件软链未指向目标快照 ($SNAP_DIR)" >&2
+  exit 73
+fi
 
+if [ "$ENABLE_GATEWAY" -eq 1 ] || [ -f "$ROLLBACK_TMP/$GW_LABEL.loaded" ]; then
+  GW_TOUCHED=1
+  python3 -B "$PLUGIN_LINK/scripts/codex_net_gateway.py" install-agent \
+    --script-path "$PLUGIN_LINK/scripts/codex_net_gateway.py" \
+    --label "$GW_LABEL" --plist-dir "$PLIST_DIR" >&2 || exit 74
+fi
+
+ENV_FILE=$(python3 -B -c '
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(sys.argv[1]) / "scripts"))
+import triage_mailer
+
+print(triage_mailer.ensure_triage_env_template(triage_mailer.get_config_dir()))
+' "$PLUGIN_LINK") || exit 76
+
+if [ "$ENABLE_TIMER" -eq 1 ] || [ -f "$ROLLBACK_TMP/$TIMER_LABEL.loaded" ]; then
+  TIMER_TOUCHED=1
+  TIMER_OUT=$(python3 -B "$PLUGIN_LINK/scripts/triage_mailer.py" --install-timer \
+    --label "$TIMER_LABEL" --plist-dir "$PLIST_DIR") || exit 77
+fi
+
+PUBLISH_DONE=1
 echo "PUBLISHED_SNAPSHOT=$SNAP_DIR"
-echo "ACTIVE_PLUGIN_SYMLINK=$PLUGIN_LINK -> $(readlink "$PLUGIN_LINK")"
+echo "ACTIVE_PLUGIN_SYMLINK=$PLUGIN_LINK -> $SNAP_DIR"
 echo "TRIAGE_ENV_TEMPLATE=$ENV_FILE"
-if [ "$ENABLE_GATEWAY" -eq 1 ] || [ "$WAS_GW_LOADED" -eq 1 ]; then
+if [ "$GW_TOUCHED" -eq 1 ]; then
   echo "GATEWAY_AGENT_STATUS=ACTIVE ($GW_LABEL)"
 fi
-
-if [ "$ENABLE_TIMER" -eq 1 ]; then
-  TIMER_OUT=$(python3 -B "$PLUGIN_LINK/scripts/triage_mailer.py" --install-timer)
+if [ "$TIMER_TOUCHED" -eq 1 ]; then
   printf 'TIMER_STATUS=%s\n' "$(printf '%s' "$TIMER_OUT" | tr -d '\n')"
 fi
