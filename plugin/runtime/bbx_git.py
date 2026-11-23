@@ -944,7 +944,8 @@ def _copy_review_git(repo, work):
     index = Path(os.fsdecode(read("rev-parse", "--path-format=absolute", "--git-path", "index")))
     shared_index = read("rev-parse", "--path-format=absolute", "--shared-index-path")
     obj_format = read("rev-parse", "--show-object-format").decode("ascii")
-    refs = read("for-each-ref", "--format=update %(refname) %(objectname)", "refs/heads/", "refs/tags/").splitlines()
+    refs = read("for-each-ref", "--format=update %(refname) %(objectname)",
+                "refs/heads/", "refs/tags/", "refs/remotes/").splitlines()
     head = subprocess.run(["git", "-C", repo, "symbolic-ref", "-q", "HEAD"], env=env, capture_output=True)
     if head.returncode == 1:
         refs.append(b"update HEAD " + read("rev-parse", "--verify", "HEAD"))
@@ -1032,6 +1033,10 @@ def review_cow_sandbox(repo_dir, *, config_dir, session_id=None):
             shutil.copytree(repo, work, symlinks=True, ignore=shutil.ignore_patterns(".git", ".task-tmp"),
                             copy_function=_review_copy_file)
             work.chmod(work.stat().st_mode | stat.S_IRWXU)
+            try:
+                git_fence.check_checkout_symlinks(work)
+            except git_fence.SchemaError as exc:
+                raise ValueError(str(exc)) from exc
             _copy_review_git(repo, work)
             yield work
         finally:

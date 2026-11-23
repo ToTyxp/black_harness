@@ -578,6 +578,9 @@ class GitFenceTests(RepoFixture):
         alternate = self.repo.parent / "alternate-checkout"
         git(self.repo, "clone", "--shared", "--quiet", str(self.repo), str(alternate))
         git(alternate, "checkout", "--quiet", "--detach", self.base)
+        git(self.repo, "commit", "--allow-empty", "-qm", "remote-only tip")
+        remote_tip = git(self.repo, "rev-parse", "HEAD")
+        git(alternate, "update-ref", "refs/remotes/origin/main", remote_tip)
         (alternate / "source.txt").write_text("staged in alternate\n")
         git(alternate, "add", "source.txt")
         git(alternate, "update-index", "--split-index")
@@ -585,9 +588,27 @@ class GitFenceTests(RepoFixture):
             self.assertFalse((work / ".git/objects/info/alternates").exists())
             self.assertEqual(git(work, "branch", "--show-current"), "")
             self.assertEqual(git(work, "rev-parse", "HEAD"), self.base)
+            self.assertEqual(git(work, "rev-parse", "origin/main"), remote_tip)
+            self.assertEqual(git(work, "log", "--format=%H", "HEAD..origin/main"), remote_tip)
             self.assertEqual(git(work, "show", "HEAD:source.txt"), git(self.repo, "show", "HEAD:source.txt"))
             self.assertEqual(git(work, "show", ":source.txt"), "staged in alternate")
         self.assertFalse(work.parent.exists())
+
+    def test_review_copy_rejects_outside_symlinks_and_removes_the_copy(self):
+        link = self.repo / "source-link"
+        with patch.object(tempfile, "gettempdir", return_value=str(self.root)):
+            for target in (self.repo / "source.txt", self.repo / "missing.txt"):
+                with self.subTest(target=target):
+                    link.symlink_to(target)
+                    with self.assertRaisesRegex(ValueError, "Checkout symlink leaves the tree: source-link"):
+                        with bbx_git.review_cow_sandbox(self.repo, config_dir=self.config):
+                            self.fail("review received a checkout with an outside symlink")
+                    self.assertFalse(list(self.root.glob(f"{policy.REVIEW_SANDBOX_PREFIX}*")))
+                    link.unlink()
+            link.symlink_to("source.txt")
+            with bbx_git.review_cow_sandbox(self.repo, config_dir=self.config) as work:
+                self.assertEqual((work / link.name).resolve(), work / "source.txt")
+            self.assertFalse(work.parent.exists())
 
     def test_commit_msg_accepts_v9_card_and_stamps_round_trailers_once(self):
         path = self.root / "message"
