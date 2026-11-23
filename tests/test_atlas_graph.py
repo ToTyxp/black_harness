@@ -552,6 +552,55 @@ execFile('python', [pathForScript()]);
             self.assertEqual(self.graph()["layers"][0]["label"], "模块")
         self.assertEqual(list(config.iterdir()), [])
 
+    def test_live_metadata_reads_v9_inflight_jsonl_runs_and_skips_landed(self):
+        self.track({"src/entry.py": "", "util/engine.py": ""})
+        runs = self.workspace / ".git/bbx/runs"
+        runs.mkdir(parents=True)
+        active_wt = self.temp / "wt-active"
+        active_wt.mkdir()
+        done_wt = self.temp / "wt-done"
+        done_wt.mkdir()
+        (runs / "active.jsonl").write_text(
+            "\n".join([
+                json.dumps({"type": "run_created", "run_id": "active", "goal": "V9在途目标"}),
+                json.dumps({"type": "slice_created", "run_id": "active", "slice_id": "s1",
+                            "wt_real": str(active_wt), "spec": {"scope": {"allowed": ["src/**"]}}}),
+            ]) + "\n{\"type\":\"partial",
+            encoding="utf-8",
+        )
+        (runs / "landed.jsonl").write_text(
+            "\n".join([
+                json.dumps({"type": "run_created", "run_id": "landed", "goal": "已合流目标"}),
+                json.dumps({"type": "slice_created", "run_id": "landed", "slice_id": "s2",
+                            "wt_real": str(done_wt), "spec": {"scope": {"allowed": ["util/**"]}}}),
+                json.dumps({"type": "batch_landed", "run_id": "landed"}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        nodes = self.nodes(self.graph())
+        self.assertEqual(nodes["src"]["active_goal"], "V9在途目标")
+        self.assertEqual(nodes["util"]["active_goal"], "")
+
+    def test_bridge_labels_defaults_to_v9_run_review_adapter(self):
+        self.track({"a.py": ""})
+        runtime_dir = str(SCRIPTS.parent / "runtime")
+        if runtime_dir not in sys.path:
+            sys.path.insert(0, runtime_dir)
+        import bbx_adapters
+        reply = bbx_adapters.TurnResult(
+            True, 0, "codex",
+            raw_text='{"layers":{"L0":{"name":"核心","why":"负责核心计算"}},"tags":{"n0":"核心模块"}}',
+        )
+        cache_path = self.cache()
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        with patch.object(bbx_adapters, "run_review", return_value=reply) as mock_review:
+            payload = bbx_atlas._bridge_labels(cache_path, {"layers": ["L0"], "nodes": [], "edges": []})
+        self.assertEqual(payload["layers"]["L0"]["name"], "核心")
+        self.assertEqual(payload["tags"]["n0"], "核心模块")
+        mock_review.assert_called_once()
+        self.assertEqual(mock_review.call_args.kwargs["role"], "reviewer")
+        self.assertEqual(mock_review.call_args.kwargs["effort"], "low")
+
 
 if __name__ == "__main__":
     unittest.main()

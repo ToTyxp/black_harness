@@ -15,6 +15,7 @@ import re
 import shlex
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Dict, List
@@ -22,7 +23,7 @@ from urllib.parse import quote
 
 import bbx_schema
 import telemetry_store
-from guards import policy
+from guards import git_fence, policy
 
 
 CODE_SUFFIXES = frozenset(".py .sh .js .mjs .cjs .ts .tsx .jsx .go .rs .java .rb .applescript".split())
@@ -792,12 +793,70 @@ def _read_json(path):
         return {}
 
 
+def _v9_live_goals(common, root):
+    runs_dir = Path(common) / "bbx" / "runs"
+    goals = []
+    try:
+        logs = sorted(runs_dir.glob("*.jsonl"))
+    except OSError:
+        return goals
+    for path in logs:
+        try:
+            with _open_regular(path) as stream:
+                raw = stream.read().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        complete = raw[: raw.rfind("\n") + 1]
+        goal = ""
+        active = True
+        slices = {}
+        for line in complete.splitlines():
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            kind = event.get("type")
+            if kind == "run_created":
+                goal = _safe_text(event.get("goal"), 60, root)
+            elif kind in ("batch_landed", "run_abandoned"):
+                active = False
+            elif kind == "slice_created":
+                sid = event.get("slice_id")
+                if isinstance(sid, str) and sid:
+                    slices[sid] = (event.get("wt_real"), event.get("spec"))
+            elif kind == "spec_updated":
+                sid = event.get("slice_id")
+                if isinstance(sid, str) and sid in slices:
+                    slices[sid] = (slices[sid][0], event.get("spec"))
+            elif kind == "slice_recast":
+                sid = event.get("slice_id")
+                if isinstance(sid, str) and sid in slices and "wt_real" in event:
+                    slices[sid] = (event.get("wt_real"), slices[sid][1])
+        if not active or not goal:
+            continue
+        for wt, spec in slices.values():
+            if not isinstance(wt, str) or not Path(wt).is_absolute() or not Path(wt).is_dir():
+                continue
+            allowed = spec.get("scope", {}).get("allowed") if isinstance(spec, dict) and isinstance(spec.get("scope"), dict) else None
+            if not isinstance(allowed, list) or any(not isinstance(pattern, str) for pattern in allowed):
+                continue
+            if allowed and set(allowed) != {"**"}:
+                goals.append((allowed, goal))
+    return goals
+
+
 def _live_metadata(root):
     recent = _git(root, "log", "-n", "15", "--name-only", "--format=", "--relative", "-z") or b""
     hot = {os.fsdecode(entry) for entry in recent.split(b"\0") if entry}
     goals = []
     try:
         common = bbx_schema._repo_common_git(str(root))
+        if common:
+            goals.extend(_v9_live_goals(common, root))
         receipts = sorted((Path(common) / "gate-receipts" / "worktrees").glob("*.json")) if common else []
     except (OSError, ValueError):
         return hot, goals
@@ -816,7 +875,7 @@ def _live_metadata(root):
 
 
 def _add_metadata(nodes, members, hot, goals):
-    matches = bbx_schema.match_scope_pattern
+    matches = git_fence.match_scope_pattern
     for mid, paths in members.items():
         node = nodes[mid]
         node["hot"] = not hot.isdisjoint(paths)
@@ -1232,14 +1291,27 @@ def _bridge_labels(path, topology):
     with tempfile.TemporaryDirectory(dir=path.parent) as temporary:
         work = Path(temporary) / "work"
         work.mkdir()
-        prompt = Path(temporary) / "request"
-        prompt.write_text(request, encoding="utf-8")
-        output = subprocess.check_output(
-            ["sh", os.environ.get("BBX_ATLAS_BRIDGE") or Path(__file__).resolve().parents[1] / "runtime" / "codex-bridge.sh",
-             "run-reviewer", "--effort", "low", str(work), str(prompt)],
-            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=NAME_TIMEOUT,
-            encoding="utf-8", errors="replace",
-        )
+        override = os.environ.get("BBX_ATLAS_BRIDGE")
+        if override:
+            prompt = Path(temporary) / "request"
+            prompt.write_text(request, encoding="utf-8")
+            output = subprocess.check_output(
+                ["sh", override, "run-reviewer", "--effort", "low", str(work), str(prompt)],
+                stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=NAME_TIMEOUT,
+                encoding="utf-8", errors="replace",
+            )
+        else:
+            runtime_dir = str(Path(__file__).resolve().parents[1] / "runtime")
+            if runtime_dir not in sys.path:
+                sys.path.insert(0, runtime_dir)
+            import bbx_adapters
+            turn = bbx_adapters.run_review(
+                backend="codex", repo_dir=str(work), prompt_text=request,
+                role="reviewer", effort="low",
+            )
+            if not turn.ok or not turn.raw_text:
+                return {}
+            output = turn.raw_text
     payload = json.loads(output[output.index("{"):output.rindex("}") + 1])
     return payload if isinstance(payload, dict) else {}
 
