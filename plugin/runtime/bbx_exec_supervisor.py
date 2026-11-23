@@ -117,13 +117,13 @@ class _Compactions:
         if is_item and kind != "item.completed" and not isinstance(item_id, str):
             return
 
-        key = source if source == "stdout" else (source, "item" if is_item else kind)
+        key = (source, "item" if is_item else kind)
         if isinstance(item_id, str):
             if (key, item_id) in self.items:
                 return
             self.items.add((key, item_id))
 
-        # CLI events and rollout entries may report the same completed compaction.
+        # Different signal types and sources can report the same compaction.
         self.signals[key] = self.signals.get(key, 0) + 1
         self.flush(session_id)
 
