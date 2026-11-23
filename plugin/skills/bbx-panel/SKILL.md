@@ -6,6 +6,8 @@ description: >-
 
 # BBX Control（`/bbx-panel`）
 
+面板可查看当前工作区的 `Autopilot` 状态。用 `/bbx-auto [on|off]` 控制全自动推荐模式。
+
 ## 执行步骤
 
 1. 按用户请求执行对应的控制动作。`<workspace>` 为当前工作区根目录。

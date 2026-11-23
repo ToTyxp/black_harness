@@ -1,6 +1,6 @@
 ---
 trigger: model_decision
-description: BBX V9.0 runbook for optimistic batch dispatch, on-demand recovery, and verified delivery to main. Also covers read-only review.
+description: BBX V9.0 runbook for optimistic batch dispatch, on-demand recovery, verified delivery to main, review, and the black-box atlas.
 ---
 
 # BBX V9.0 派工与合流手册
@@ -15,13 +15,17 @@ description: BBX V9.0 runbook for optimistic batch dispatch, on-demand recovery,
 
 `/learn` 和会话纠偏先记入工作区本地 `LEARNINGS.md`，与 `TODO.md`、`IDEAS.md` 一起用 `.git/info/exclude` 隔离，平时按需读取。经用户明确授权才提炼合入项目根 `AGENTS.md` 或更新规则，合入后清理已吸收条目。细则见 `GEMINI.md`。
 
+`/bbx-auto [on|off]` 控制当前工作区的全自动推荐模式，保留首尾双锚点。开工前等用户明确放行，验收总结后等用户确认 `verified_sha`。两次确认之间，开启时可自动采纳中间提问中唯一标有 `(Recommended)` 的选项，其他提问仍交用户判断。
+
+在立方案或拆片前用 `bbx.py atlas` 查看轻量拓扑接口地图，按任务范围提示可复用的公开接口。已有接口的复用提醒仅在此时及 Code Review 的 `Horizon Tradeoffs` 兜底点给出。跨盒复用提问不挂 `(Recommended)`，交用户二次判断，严禁自动强推可执行复用。
+
 ## 2. 冻结批次并发直发
 
 1. 宿主主目录留在 `main`。用下列命令建独立子工作区。需要共享接口薄桩时，在冻结子分支基准前提交。
    ```text
    python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py child-create <repo> feat/<slug>
    ```
-2. 按无重叠的写入范围组织切片。每个切片带标识、意图、`scope.allowed`、`scope.protected`、仓内 `context_refs` 和可直接执行的 `verify_cmd`。用一次 `ask` 让用户批准全批切片和各自的验测命令，再调用一次 `batch-init` 冻结批次。
+2. 按无重叠的写入范围组织切片。每个切片带标识、意图、`scope.allowed`、`scope.protected`、仓内 `context_refs` 和可直接执行的 `verify_cmd`。用一次 `ask` 让用户批准全批切片和各自的验测命令（全自动推荐模式按规划放行章节的规则处理），再调用一次 `batch-init` 冻结批次。
    ```text
    python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py batch-init <repo> --branch feat/<slug> --goal "<goal>" --slices-file <slices_file>
    ```
@@ -68,15 +72,19 @@ python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py update-spec <r
    ```
    收口期间主干不加锁。主干有推进或快进被拒时，在已合流的子工作区 `git rebase main`，解决冲突后重跑全仓验收和漂移对账，重新总结并请用户批准新的 `verified_sha`。
 
-## 5. 只读审查
+## 5. 计划核验与代码审查
 
-Astra 单席审查每次只运行一轮，禁止自动多轮追 `PASS`。整批审查的 `<repo>` 填实际子工作区路径，常规审查用 `medium`，重度跨系统演进可提高档位。计划核验仅在用户显式触发 `/bbx-plan-max` 或明确要求核验时执行，按技能选档并告知理由。
+单席核验与审查各运行一次，禁止自动多轮追 `PASS`。`reviewer` 在目标仓库的一次性隔离副本中实跑验证，支持盒内子代理并行执行。整批审查的 `<repo>` 填实际子工作区路径。用 `--model <astra|sol|model>` 按任务复杂度选择预设或任意 Codex 模型，常规审查用 `medium`，重度跨系统演进可提高档位。`plan-audit` 仅在用户显式触发 `/bbx-plan-max` 或明确要求核验时执行只读计划核验，按技能选档并告知理由。
 
 ```text
-python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py review <repo> --mode reviewer --prompt <review_prompt> --out <review_out> --effort <level>
+python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py review <repo> --mode reviewer --prompt <review_prompt> --out <review_out> --effort <level> --model <astra|sol|model>
 python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py review <repo> --mode plan-audit --prompt <plan> --out <out> --effort <level>
 ```
 
-主控在计划中修正 `feasibility_gaps`，实际改码须等用户明确放行。`horizon_tradeoffs` 带上未来收益和当下代价交用户拍板。
+代码审查用标准 Issue 卡片报告实证缺陷，在 `Horizon Tradeoffs` 附未来收益和当下代价供用户决定。计划核验的 `feasibility_gaps` 由主控修正计划，实际改码须等用户明确放行。`horizon_tradeoffs` 带上未来收益和当下代价交用户拍板。
 
 **手工 Astra × Carbon 双席盲审**仅由用户显式触发。主控报出范围与两席档位，用户二次确认后才在目标工作树外的 `scratch/` 并发启动。两席将输入和输出放在 `scratch/`，独立只读审阅同一范围，互不读取对方结果。主控用精简对比表呈交共同硬伤和独立演进期权。
+
+## 6. 旧仓地图升级
+
+`/bbx-map` 先用 `bbx.py atlas "<workspace>" --diagnose` 核对真实代码拓扑、公开接口和文档漂移。缺少 `ARCHITECTURE.md`、有旧版 `openspec/atlas.md`、`unmapped` 模块或失效登记时，说明拟改内容，等用户明确确认后按分支规程在子工作区同步精简的 `ARCHITECTURE.md`。用 `bbx.py atlas "<workspace>" --refresh` 强刷标签，再用 `bbx_ctl.py render-ui` 内嵌展示地图。

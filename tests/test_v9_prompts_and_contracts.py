@@ -11,6 +11,7 @@ PROMPTS = {
     "lead": "plugin/agents/bbx-squad-lead.md",
     "worker": "plugin/runtime/prompts/WORKER_AGENTS.md",
     "plan": "plugin/skills/bbx-plan-max/SKILL.md",
+    "code_review": "plugin/runtime/prompts/CODE_REVIEW_PROMPT.md",
 }
 
 
@@ -81,6 +82,36 @@ class V9PromptContractTests(unittest.TestCase):
                 self.assertRegex(gate, r"派(?:工|编队)")
                 for token in ("`/learn`", "LEARNINGS.md", "TODO.md", "IDEAS.md", ".git/info/exclude", "AGENTS.md"):
                     self.assertIn(token, doc)
+
+    def test_reviews_and_autopilot_use_the_v9_contracts(self):
+        for name in ("charter", "workflows"):
+            doc = self.docs[name]
+            with self.subTest(prompt=PROMPTS[name]):
+                for token in (
+                    "`plan-audit`", "只读计划核验", "`reviewer`", "一次性隔离副本", "盒内子代理",
+                    "--model <astra|sol|model>", "Issue 卡片", "Horizon Tradeoffs", "bbx.py atlas",
+                    "立方案或拆片前", "跨盒复用提问不挂 `(Recommended)`", "严禁自动强推可执行复用",
+                    "/bbx-auto", "首尾双锚点", "verified_sha", "/bbx-map", "ARCHITECTURE.md",
+                ):
+                    self.assertIn(token, doc)
+
+    def test_new_slash_skills_are_registered_and_use_the_public_cli(self):
+        manifest = json.loads((ROOT / "plugin/plugin.json").read_text(encoding="utf-8"))
+        actions = {
+            "bbx-auto": ('bbx.py autopilot "<workspace>" --state <toggle|on|off|status>',),
+            "bbx-map": ('bbx.py atlas "<workspace>" --diagnose', '等待用户',
+                        'bbx.py atlas "<workspace>" --refresh', 'bbx_ctl.py render-ui', '<agent-embed'),
+        }
+        for name, steps in actions.items():
+            with self.subTest(skill=name):
+                self.assertTrue(any(prompt.split()[0] == f"/{name}" for prompt in manifest["suggestedPrompts"]))
+                skill = (ROOT / "plugin/skills" / name / "SKILL.md").read_text(encoding="utf-8")
+                self.assertRegex(skill, rf"\A---\nname: {name}\ndescription: >-\n(?:  [^\n]+\n)+---\n")
+                positions = [skill.index(step) for step in steps]
+                self.assertEqual(positions, sorted(positions))
+        panel = (ROOT / "plugin/skills/bbx-panel/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("Autopilot", panel)
+        self.assertIn("/bbx-auto", panel)
 
     def test_lead_recovers_from_status_and_reports_staged_truth(self):
         lead = self.docs["lead"]

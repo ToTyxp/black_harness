@@ -3,9 +3,11 @@
   "displayName": "BBX · Gemini × Codex 编队总控",
   "version": "9.0.0",
   "logo": "assets/logo.svg",
-  "description": "BBX V9.0 通过后端适配器调度工兵与只读评审，以统一 JSON 命令、追加事件台账和宿主验证管理隔离切片与线性合流。",
+  "description": "BBX V9.0 通过后端适配器调度工兵、隔离代码审查与只读计划核验，以统一 JSON 命令、追加事件台账和宿主验证管理隔离切片与线性合流。",
   "suggestedPrompts": [
     "/bbx-panel 打开 BBX Control，在 active / paused 间启停或用 scan 刷新扫描",
-    "/bbx-plan-max 请 Astra 对当前实施计划做一次只读双栏核验"
+    "/bbx-plan-max 请 Astra 对当前实施计划做一次只读双栏核验",
+    "/bbx-auto 切换当前工作区的全自动推荐模式",
+    "/bbx-map 诊断并升级当前仓库的黑盒地图"
   ]
 }
