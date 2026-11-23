@@ -5,7 +5,7 @@
   const ACTION_LABELS = {
     sol_worker_run: 'Sol',
     astra_worker_run: 'Astra',
-    reviewer_run: 'Review',
+    reviewer_run: 'Astra Review',
     plan_audit_run: 'Plan',
     pool_probe: 'Probe',
   };
@@ -306,19 +306,20 @@
   }
 
   // ---- Live turns folded into model groups ----
-  const LIVE_ROLE_GROUP = {
-    sol: { key: 'codex:Codex Sol', label: 'Codex Sol' },
-    astra: { key: 'codex:Codex Astra', label: 'Codex Astra' },
-    reviewer: { key: 'codex:Astra Review', label: 'Astra Review' },
-    'plan-audit': { key: 'codex:Astra Plan', label: 'Astra Plan' },
+  const LIVE_ROLE_LABELS = {
+    sol: 'Codex Sol',
+    astra: 'Codex Astra',
+    reviewer: 'Astra Review',
+    'plan-audit': 'Astra Plan',
   };
 
   function liveByGroup(liveTurns) {
     const byKey = new Map();
     (Array.isArray(liveTurns) ? liveTurns : []).forEach((t) => {
-      const target = LIVE_ROLE_GROUP[t.role];
-      if (!target) return;
-      const slot = byKey.get(target.key) || { label: target.label, count: 0, sum: 0, measured: 0, inTool: 0 };
+      const label = t.role === 'reviewer' && t.model ? `${t.model} Review` : LIVE_ROLE_LABELS[t.role];
+      if (!label) return;
+      const key = `codex:${label}`;
+      const slot = byKey.get(key) || { label, count: 0, sum: 0, measured: 0, inTool: 0 };
       const v = Number(t.tok_per_sec) || 0;
       slot.count += 1;
       if (v > 0) {
@@ -326,7 +327,7 @@
         slot.measured += 1;
       }
       if (t.in_tool) slot.inTool += 1;
-      byKey.set(target.key, slot);
+      byKey.set(key, slot);
     });
     byKey.forEach((slot) => {
       slot.value = slot.measured ? Math.round((slot.sum / slot.measured) * 10) / 10 : 0;

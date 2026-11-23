@@ -39,9 +39,14 @@ PROBE_ENUMS = {
     "resolved_tier": {"fast", "ultrafast", "default", "flex", "unknown"},
     "effort": {"low", "medium", "high", "xhigh", "max"},
 }
+MODEL_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 
-def project_probe_metrics(metrics: object) -> dict:
+def safe_model_name(value: object) -> str:
+    return value if isinstance(value, str) and MODEL_NAME_RE.fullmatch(value) else ""
+
+
+def project_probe_metrics(metrics: object, *, include_model: bool = True) -> dict:
     if not isinstance(metrics, dict):
         return {}
     result = {}
@@ -59,6 +64,8 @@ def project_probe_metrics(metrics: object) -> dict:
             result[key] = value
     if type(metrics.get("pool_hit")) is bool:
         result["pool_hit"] = metrics["pool_hit"]
+    if include_model and (model := safe_model_name(metrics.get("model"))):
+        result["model"] = model
     return result
 
 
@@ -87,7 +94,7 @@ def to_outbound_allowlist_record(event: dict) -> dict:
         "duration_ms": integer("duration_ms"),
     }
     if "metrics" in event:
-        projected["metrics"] = project_probe_metrics(event["metrics"])
+        projected["metrics"] = project_probe_metrics(event["metrics"], include_model=False)
     return projected
 
 

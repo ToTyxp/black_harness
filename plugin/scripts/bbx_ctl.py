@@ -25,6 +25,7 @@ import bbx_codex_pool  # noqa: E402
 import bbx_schema  # noqa: E402
 import telemetry_store  # noqa: E402
 import triage_mailer  # noqa: E402
+from bbx_hook_events import safe_model_name  # noqa: E402
 
 try:
     from atlas_interfaces import parse_architecture_rows
@@ -182,7 +183,6 @@ ACTION_MODEL_LABELS = {
     "pool_probe": "Pool Probe",
 }
 CONV_ID_RE = re.compile(r"^[0-9a-fA-F-]{8,64}$")
-MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 NET_SPEED_DEFAULT_BYTES = 1000000
 NET_SPEED_DEFAULT_RTT_URL = "https://speed.cloudflare.com/__down?bytes=0"
 NET_SPEED_DEFAULT_URL = f"https://speed.cloudflare.com/__down?bytes={NET_SPEED_DEFAULT_BYTES}"
@@ -399,8 +399,8 @@ def _parse_agy_transcript(t_path: Path, max_bytes: int = EVENT_TAIL_MAX_BYTES) -
     for idx, step in enumerate(steps):
         if step.get("type") != "PLANNER_RESPONSE":
             continue
-        raw_model = step.get("model")
-        if not isinstance(raw_model, str) or not MODEL_NAME_RE.fullmatch(raw_model):
+        model = safe_model_name(step.get("model"))
+        if not model:
             continue
         out_tok = _safe_int(step.get("output_tokens"))
         in_tok = _safe_int(step.get("input_tokens"))
@@ -426,7 +426,7 @@ def _parse_agy_transcript(t_path: Path, max_bytes: int = EVENT_TAIL_MAX_BYTES) -
         sort_key = t0.isoformat() if t0 is not None else ""
         parsed.append((sort_key, {
             "source": "antigravity",
-            "model": raw_model,
+            "model": model,
             "tok_per_sec": tps,
             "output_tokens": out_tok,
             "cache_hit_rate": cache_hit,
@@ -515,7 +515,7 @@ def _query_pool_live_turns(timeout: float = 0.3) -> Tuple[str, int, float, List[
     for item in raw_turns:
         if not isinstance(item, dict):
             continue
-        turns.append({
+        turn = {
             "role": _safe_enum(item.get("role"), LIVE_ROLES, "worker"),
             "effort": _safe_enum(item.get("effort"), efforts),
             "tier": _safe_enum(item.get("tier"), tiers),
@@ -526,7 +526,15 @@ def _query_pool_live_turns(timeout: float = 0.3) -> Tuple[str, int, float, List[
             "output_tokens": _safe_int(item.get("output_tokens")),
             "tok_per_sec": round(_safe_float(item.get("tok_per_sec")), 2),
             "cache_hit_rate": _safe_cache_pct(item.get("cache_hit_rate")),
-        })
+        }
+        if turn["role"] == "reviewer":
+            probe = item.get("metrics")
+            model = safe_model_name(item.get("model"))
+            if not model and isinstance(probe, dict):
+                model = safe_model_name(probe.get("model"))
+            if model:
+                turn["model"] = model
+        turns.append(turn)
     live_count = len(turns)
     live_tok_per_sec = round(sum(t["tok_per_sec"] for t in turns), 2)
     return "ready", live_count, live_tok_per_sec, turns[:8]
@@ -585,11 +593,12 @@ def _collect_recent_codex_runs(
             metrics = ev.get("metrics")
             if not isinstance(action, str) or action not in SPEED_ACTIONS or not isinstance(metrics, dict):
                 continue
-            label = ACTION_MODEL_LABELS.get(action, action)
+            safe_m = telemetry_store.project_probe_metrics(metrics)
+            model = safe_m.get("model") if action == "reviewer_run" else None
+            label = f"{model} Review" if model else ACTION_MODEL_LABELS[action]
             if per_model.get(label, 0) >= per_model_cap:
                 continue
             per_model[label] = per_model.get(label, 0) + 1
-            safe_m = telemetry_store.project_probe_metrics(metrics)
             resolved_tier = safe_m.get("resolved_tier", "")
             requested_tier = safe_m.get("requested_tier", "")
             tier = resolved_tier if resolved_tier and resolved_tier != "unknown" else requested_tier
