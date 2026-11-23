@@ -299,6 +299,14 @@ execFile('python', [pathForScript()]);
         self.assertEqual(nodes["many"]["path"], "many/")
         self.assertTrue(all(n["path"] not in ("/", "./", "") and not Path(n["path"]).is_absolute() for n in nodes.values()))
 
+    def test_limit_preserves_registered_uids_when_one_free_cluster_remains(self):
+        packages = {f"pkg{i}": [] for i in range(24)}
+        rows = self.modules(packages)
+        self.track({"pkg7/extra/loose.py": ""})
+        graph = self.graph(rows)
+        self.assertEqual({n["path"] for n in graph["nodes"]}, {p + "/" for p in packages})
+        self.assertTrue(all(not n["unmapped"] for n in graph["nodes"]))
+
     def test_doc_only_preserves_rows_and_sanitizes_all_text(self):
         outside_git = self.temp / "documents"
         outside_git.mkdir()

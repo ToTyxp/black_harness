@@ -687,12 +687,12 @@ def _limit_units(units, claimed):
     # Promote small siblings to their nearest common directory; the root has no display UID.
     while len(units) > MAX_NODES:
         free = units.keys() - claimed
-        if len(free) < 2:
+        if not free:
             break
         def smallest(uid):
             return len(units[uid]), -uid.rstrip("/").count("/"), uid
         uid = min(free, key=smallest)
-        peers = free - {uid}
+        peers = (free if len(free) > 1 else units.keys()) - {uid}
         directory = posixpath.dirname(uid.rstrip("/"))
         while directory and not any(p.startswith(directory + "/") for p in peers):
             directory = posixpath.dirname(directory)
@@ -700,7 +700,8 @@ def _limit_units(units, claimed):
         candidates = [p for p in peers if p.startswith(parent)]
         peer = parent if parent in candidates else min(candidates, key=smallest)
         merged = units.pop(uid) | units.pop(peer)
-        units[parent if parent and parent not in claimed else peer] = merged
+        destination = parent if parent and parent not in claimed and peer not in claimed else peer
+        units[destination] = merged
 
 
 def _attach_rows(units, rows, tracked):
@@ -1302,4 +1303,9 @@ def main():
 
 
 if __name__ == "__main__":
+    # bbx_ctl imports this module to serve status. Bind its normal import name
+    # before loading the shared table parser so the CLI initializes Atlas once.
+    import sys
+
+    sys.modules["bbx_atlas"] = sys.modules[__name__]
     main()
