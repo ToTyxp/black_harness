@@ -353,6 +353,114 @@ execFile('python', [pathForScript()]);
         self.assertEqual(graph["source_mode"], "doc_only")
         self.assertEqual(len(graph["nodes"]), bbx_atlas.MAX_NODES)
 
+    def test_interface_inventory_uses_uncapped_ownership_and_unreduced_edges(self):
+        adjacency = {"front": ["middle", "end"], "middle": ["end"], "end": ["deep"], "deep": []}
+        adjacency.update({f"extra{i:02}": [] for i in range(24)})
+        rows = self.modules(adjacency)
+        self.track({"front/impl.py": "import end\ndef launch(): pass\n",
+                    "middle/impl.py": "def route(): pass\n",
+                    "end/impl.py": "def store(): pass\n",
+                    "deep/impl.py": "def persist(): pass\n"})
+        self.write("ARCHITECTURE.md", "\n".join(f"| {name} | `{name}/` | none | local |" for name in adjacency))
+        workspace = str(self.workspace)
+        with patch.object(bbx_atlas, "_live_metadata") as live, patch.object(bbx_atlas, "_label") as label:
+            result = atlas_interfaces.inspect_workspace_atlas(workspace, scopes=("./front*",))
+        live.assert_not_called()
+        label.assert_not_called()
+        self.assertFalse(self.config.exists())
+        self.assertEqual(len(self.graph(rows)["nodes"]), bbx_atlas.MAX_NODES)
+        self.assertEqual(len(result["modules"]), len(adjacency))
+        self.assertEqual(self.edges({"nodes": result["modules"], "edges": result["edges"]}), {
+            ("front", "middle"), ("front", "end"), ("middle", "end"), ("end", "deep"),
+        })
+        modules = {module["id"]: module for module in result["modules"]}
+        self.assertEqual(modules["end"]["fan_in"], 2)
+        self.assertEqual({item["module_id"] for item in result["reuse_reminders"]}, {"front", "middle", "end"})
+        self.assertIn("## 复用提醒", result["markdown"])
+        self.assertIn("front/impl.py:2", result["markdown"])
+
+        missed = atlas_interfaces.inspect_workspace_atlas(workspace, scopes=("missing/**/*.py",))
+        self.assertEqual(missed["reuse_reminders"], [])
+        self.assertNotIn("复用提醒", missed["markdown"])
+
+    def test_interfaces_extract_public_python_js_and_cli_without_absolute_paths(self):
+        absolute = str(self.temp / "private")
+        self.track({
+            "api/model.py": rf'''def lookup(item: str, /, *, limit: int = 1) -> str:
+    def hidden(): pass
+    pass
+async def load(path={absolute!r}, home=r"C:\private\drop") -> None: pass
+def _private(): pass
+class Item(Base, metaclass=Meta):
+    def method(self): pass
+''',
+            "api/web.ts": '''// export function fake() {}
+const sample = `export class Template {}`;
+export
+async function fetchData() {}
+export default class Handler {}
+export const limit = 42;
+function privateHelper() {}
+export abstract class Renderer {}
+''',
+            "api/cli.py": '''BBX_SUBCOMMANDS: dict = {
+    "scan": SubcommandSpec("scan", positionals=(("target", True),), options=(
+        OptionSpec("--mode", required=True), OptionSpec("--dry-run", takes_value=False),
+    )),
+    "probe": SubcommandSpec("probe", repo=False),
+}
+raise RuntimeError("source must never execute")
+''',
+            "broken/bad.py": "def broken(\n",
+        })
+        result = atlas_interfaces.inspect_workspace_atlas(str(self.workspace), scopes=("api/",))
+        signatures = {interface["name"]: (interface["signature"], interface["path"], interface["line"])
+                      for module in result["modules"] for interface in module["interfaces"]}
+        self.assertEqual(signatures, {
+            "lookup": ("def lookup(item: str, /, *, limit: int=1) -> str", "api/model.py", 1),
+            "load": ("async def load(path='', home='') -> None", "api/model.py", 4),
+            "Item": ("class Item(Base, metaclass=Meta)", "api/model.py", 6),
+            "fetchData": ("export async function fetchData", "api/web.ts", 3),
+            "Handler": ("export default class Handler", "api/web.ts", 5),
+            "limit": ("export const limit", "api/web.ts", 6),
+            "Renderer": ("export abstract class Renderer", "api/web.ts", 8),
+            "scan": ("bbx.py scan <repo> <target> --mode <mode> [--dry-run]", "api/cli.py", 2),
+            "probe": ("bbx.py probe", "api/cli.py", 5),
+        })
+        raw = json.dumps(result, ensure_ascii=False)
+        self.assertNotIn(absolute, raw)
+        self.assertNotIn(r"C:\\private", raw)
+
+    def test_legacy_diagnostics_and_explicit_refresh(self):
+        self.track({"known/api.py": "def run(): pass", "other/help.py": "def help_text(): pass"})
+        self.write("openspec/atlas.md", "| known | `known/` | none | local |\n"
+                   "| stale | `retired/old.py` | none | local |\n")
+        rows = atlas_interfaces.parse_architecture_rows(str(self.workspace))
+        with patch.object(bbx_atlas, "_label") as label:
+            result = atlas_interfaces.inspect_workspace_atlas(str(self.workspace), diagnose=True, refresh=True)
+        label.assert_called_once_with(self.workspace, rows, force=True)
+        self.assertEqual(result["source_mode"], "hybrid")
+        self.assertEqual(result["diagnostics"], {
+            "has_architecture_md": False, "legacy_atlas_md": True,
+            "unmapped_modules": ["unmapped:other/"], "pruned_count": 1,
+        })
+        self.assertEqual(result["reuse_reminders"], [])
+        self.assertIn("失效登记 1 个", result["markdown"])
+        self.write("ARCHITECTURE.md", "| other | `other/` | none | local |\n")
+        result = atlas_interfaces.inspect_workspace_atlas(str(self.workspace), diagnose=True)
+        self.assertEqual(result["diagnostics"], {
+            "has_architecture_md": True, "legacy_atlas_md": True,
+            "unmapped_modules": ["unmapped:known/"], "pruned_count": 0,
+        })
+
+    def test_interface_refresh_applies_the_shared_label_cache(self):
+        self.track({"api/service.py": "def start(): pass\n"})
+        self.fake_bridge("""echo '{"layers":{"L0":{"name":"服务","why":"接收请求"}},"tags":{"n0":"入口"}}'\n""")
+        result = atlas_interfaces.inspect_workspace_atlas(str(self.workspace), refresh=True)
+        self.assertEqual(result["layers"][0]["label"], "服务")
+        self.assertEqual(result["modules"][0]["tag"], "入口")
+        self.assertTrue(self.cache().is_file())
+
     def test_doc_only_preserves_rows_and_sanitizes_all_text(self):
         outside_git = self.temp / "documents"
         outside_git.mkdir()

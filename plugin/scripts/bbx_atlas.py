@@ -1093,9 +1093,13 @@ def _build_graph(root, parsed_rows, scan):
     return graph, {mid: len(paths) for mid, paths in members.items()}
 
 
-def _cache_path(root):
+def _cache_path(root, *, read_only=False):
     try:
-        config = Path(bbx_schema.get_config_dir()).resolve()
+        if read_only:
+            location = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip() or policy.BBX_CONFIG_ROOT
+            config = Path(location).expanduser().resolve()
+        else:
+            config = Path(bbx_schema.get_config_dir()).resolve()
         directory = config / "atlas_names"
         if config.is_relative_to(root) or directory.resolve() != directory:
             return None
