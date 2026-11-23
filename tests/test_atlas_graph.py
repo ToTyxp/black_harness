@@ -56,124 +56,95 @@ class AtlasGraphTests(unittest.TestCase):
         labels = {node["id"]: node["label"] for node in graph["nodes"]}
         return {(labels[edge["from"]], labels[edge["to"]]) for edge in graph["edges"]}
 
-    def test_hybrid_prunes_unstaged_deletion_and_discovers_unregistered_directory(self):
+    def modules(self, adjacency):
+        """Multi-file packages keep the given module graph intact through contraction."""
+        sources = {}
+        for module, calls in adjacency.items():
+            sources[module + "/__init__.py"] = "".join(f"import {target}\n" for target in calls)
+            sources[module + "/impl.py"] = ""
+        self.track(sources)
+        return [{"module_id": name, "only_does": f"`{name}/`"} for name in adjacency]
+
+    def test_only_live_code_or_explicit_owned_files_attach_to_rows(self):
         self.track({
-            "src/dispatch.py": "import sink\n",
-            "lib/sink.py": "",
-            "forgotten/engine.py": "",
-            "extra/sibling.py": "import dispatch\n",
-            "src/sibling.py": "import dispatch\n",
-            "old/gone.py": "",
+            "engine/triage_mailer.py": "", "billing/resolve_ticket.py": "",
+            "extra/logger.py": "", "old/gone.py": "", "docs/manual.md": "",
         })
         (self.workspace / "old/gone.py").unlink()
         self.write("untracked/code.py")
         rows = [
-            {"module_id": "dispatch-main", "only_does": "启动 `src/`", "never_does": "读取 `forgotten/`"},
-            {"module_id": "storage", "flow": "调用 `sink.py`"},
-            {"module_id": "obsolete", "only_does": "调用 `old/gone.py`"},
+            {"module_id": "scheduled-triage-mailer", "only_does": "分诊 `engine/` 并用 `resolve_ticket.py` 销账"},
+            {"module_id": "router", "only_does": "向 `extra/logger.py` 转发", "flow": "调用 `extra/`"},
+            {"module_id": "retired", "only_does": "调用 `old/gone.py`", "flow": "存活 `extra/`"},
+            {"module_id": "ghost", "only_does": "读取 `deleted/`", "never_does": "`docs/manual.md`"},
+            {"module_id": "guide", "only_does": "读取 `docs/manual.md`"},
         ]
         graph = self.graph(rows)
         nodes = self.nodes(graph)
         self.assertEqual(graph["source_mode"], "hybrid")
-        self.assertEqual(graph["pruned_count"], 1)
-        self.assertEqual(set(nodes), {"dispatch-main", "storage", "forgotten", "extra"})
-        self.assertEqual(nodes["dispatch-main"]["path"], "src/")
-        self.assertEqual(nodes["storage"]["path"], "lib/sink.py")
-        self.assertEqual(nodes["forgotten"]["path"], "forgotten/")
-        self.assertTrue(nodes["forgotten"]["unmapped"])
-        self.assertEqual(nodes["forgotten"]["tag"], "未登记")
-        self.assertEqual(self.edges(graph), {("dispatch-main", "storage"), ("extra", "dispatch-main")})
+        self.assertEqual(graph["pruned_count"], 2)
+        self.assertEqual(set(nodes), {"scheduled-triage-mailer", "extra"})
+        self.assertEqual(nodes["scheduled-triage-mailer"]["path"], "engine/")
+        self.assertEqual(nodes["extra"]["tag"], "未登记")
 
-    def test_recognition_prioritizes_directory_and_uses_name_fallback(self):
-        self.track({
-            "actual/data_checks.py": "",
-            "fresh/record_store.py": "",
-            "fresh/record_other.py": "",
-            "misc/worker_init.py": "import worker\n",
-            "misc/worker.py": "",
-            "src/reference.md": "",
-        })
+    def test_bipartite_match_uses_weights_and_unique_basenames(self):
+        self.track({"pkg/alpha.py": "", "pkg/beta.py": "", "other/beta.py": "",
+                    "loose/lone.py": ""})
         rows = [
-            {"module_id": "filesystem", "only_does": "`actual/`"},
-            {"module_id": "other", "only_does": "`actual/data_checks.py`"},
-            {"module_id": "bbx-record-store", "only_does": "调用 `stale/record.py`"},
-            {"module_id": "runner", "only_does": "调用 `misc/worker.py`"},
-            {"module_id": "manual", "only_does": "参考 `src/reference.md`"},
-            {"module_id": "unknown", "never_does": "调用 `archive/old.py`"},
+            {"module_id": "first", "only_does": "在 `pkg/` 工作"},
+            {"module_id": "runner", "only_does": "执行 `alpha.py`"},
+            {"module_id": "ambiguous", "only_does": "执行 `beta.py`"},
+            {"module_id": "lone", "only_does": "引用 `gone.py`"},
         ]
         graph = self.graph(rows)
         nodes = self.nodes(graph)
+        self.assertEqual(set(nodes), {"first", "lone", "other"})
+        self.assertEqual(nodes["first"]["path"], "pkg/")
+        self.assertEqual(nodes["lone"]["path"], "loose/")
+        self.assertTrue(nodes["other"]["unmapped"])
         self.assertEqual(graph["pruned_count"], 0)
-        self.assertEqual(nodes["filesystem"]["path"], "actual/data_checks.py")
-        self.assertEqual(nodes["other"]["path"], "")
-        self.assertEqual(nodes["bbx-record-store"]["path"], "fresh/record_store.py")
-        self.assertEqual(nodes["fresh"]["path"], "fresh/")
-        self.assertEqual(nodes["runner"]["path"], "misc/")
-        self.assertFalse(nodes["manual"]["unmapped"])
-        self.assertEqual(nodes["unknown"]["path"], "")
 
-    def test_name_matching_requires_a_complete_filename_or_two_hits(self):
+    def test_private_subdirectory_and_external_script_roots(self):
         self.track({
-            "lib/bbx_schema.py": "",
-            "tools/capture_schema.py": "",
-            "plugin/plugin_hook.py": "",
-            "plugin/proxy_switcher.py": "",
-            "tools/install-desktop-switcher.sh": "",
+            "llm/__init__.py": "from .providers import client",
+            "llm/providers/client.py": "", "llm/entry.py": "",
+            "ui/a.py": "import first, second", "ui/b.py": "",
+            "job/a.py": "import first, second", "job/b.py": "",
+            "bag/first.sh": "python3 helper.py\n", "bag/second.sh": "python3 helper.py\n",
+            "bag/helper.py": "", "bag/alone.sh": "",
         })
-        rows = [{"module_id": name} for name in (
-            "x-schema", "lifecycle-telemetry-hook", "desktop-proxy-switcher",
-        )]
-        nodes = self.nodes(self.graph(rows))
-        self.assertEqual(nodes["x-schema"]["path"], "lib/bbx_schema.py")
-        self.assertTrue(nodes["tools"]["unmapped"])
-        self.assertEqual(nodes["lifecycle-telemetry-hook"]["path"], "plugin/plugin_hook.py")
-        self.assertEqual(nodes["desktop-proxy-switcher"]["path"], "./")
-
-    def test_same_directory_references_must_agree_on_an_owner(self):
-        self.track({
-            "lib/first.py": "import shared\nimport solo\n",
-            "lib/second.py": "import shared\n",
-            "lib/second_extra.py": "import shared\n",
-            "lib/shared.py": "",
-            "lib/solo.py": "",
-        })
-        graph = self.graph([
-            {"module_id": "first", "only_does": "`lib/first.py`"},
-            {"module_id": "second", "only_does": "入口 `lib/second.py` 和 `lib/second_extra.py`"},
-        ])
-        nodes = self.nodes(graph)
-        self.assertEqual(nodes["first"]["path"], "lib/")
-        self.assertIn("lib", nodes)
-        self.assertTrue(nodes["lib"]["unmapped"])
-        self.assertEqual(self.edges(graph), {("first", "lib"), ("second", "lib")})
-
-    def test_registered_tags_use_status_or_the_short_description(self):
-        self.track({"lib/internal.py": ""})
-        self.write(
-            "ARCHITECTURE.md",
-            "| Module | Scope | Exclusions | Flow |\n"
-            "| --- | --- | --- | --- |\n"
-            "| schema | 统一负责 `内部代号，略`（补充(细节)）数据模型注册与状态校验，后续说明 | | |\n"
-            "| review | `Sol` 队长驱动 `Carbon` 自治、校验 `Astra` | | |\n"
-            "| clipped | 处理方案校验项 进度 | | |\n"
-            "| empty | 负责（补充）、说明 | | |\n"
-            "| internal | `lib/internal.py` | | |\n"
-            "| Module | Status | Scope | Exclusions | Flow |\n"
-            "| --- | --- | --- | --- | --- |\n"
-            "| reviewer | active | 审验交付结果 | | |\n",
-        )
-        rows = bbx_ctl.parse_workspace_atlas(str(self.workspace))
-        nodes = self.nodes(self.graph(rows))
-        self.assertEqual({label: node["tag"] for label, node in nodes.items()}, {
-            "schema": "数据模型注册与状", "review": "队长驱动 自治", "clipped": "处理方案校验项",
-            "empty": "", "internal": "", "reviewer": "active",
-        })
-
-    def test_unregistered_directory_labels_include_the_relative_path(self):
-        self.track({"plugin/scripts/first.py": "", "scripts/second.py": "", "工具/scripts/third.py": ""})
+        self.track({"ui/a.py": "subprocess.run(['sh', 'first.sh'])\nsubprocess.run(['sh', 'second.sh'])",
+                    "job/a.py": "subprocess.run(['sh', 'first.sh'])\nsubprocess.run(['sh', 'second.sh'])"})
         nodes = self.nodes(self.graph())
-        self.assertEqual({label: node["path"] for label, node in nodes.items()}, {
-            "plugin/scripts": "plugin/scripts/", "scripts": "scripts/", "工具/scripts": "工具/scripts/",
+        self.assertIn("llm", nodes)
+        self.assertNotIn("llm/providers", nodes)
+        self.assertTrue({"bag/first", "bag/second", "bag/alone"} <= nodes.keys())
+        self.assertNotIn("bag/helper", nodes)
+
+    def test_proxy_and_thin_entry_contraction_preserve_package_uid(self):
+        self.track({
+            "ui/index.mjs": "import '../proxy/ask.mjs'", "ui/render.mjs": "",
+            "proxy/ask.mjs": "import '../engine/index.mjs'",
+            "engine/index.mjs": "", "engine/model.mjs": "",
+            "bin/start.mjs": "import '../engine/index.mjs'",
+        })
+        graph = self.graph()
+        self.assertEqual({n["path"] for n in graph["nodes"]}, {"ui/", "engine/"})
+        self.assertEqual(self.edges(graph), {("ui", "engine")})
+
+    def test_registered_tags_use_status_or_a_complete_short_phrase(self):
+        rows = [
+            {"module_id": "status", "only_does": "跳过", "status": "active"},
+            {"module_id": "short", "only_does": "调度任务，随后跟踪"},
+            {"module_id": "code", "only_does": "由`x`驱动、跟踪"},
+            {"module_id": "long", "only_does": "这是超过六个字的职责说明"},
+            {"module_id": "path", "only_does": "src/x.py"},
+        ]
+        with patch.dict(os.environ, GIT_CEILING_DIRECTORIES=str(self.temp.parent)):
+            with patch.object(bbx_atlas, "_tracked_files", return_value=None):
+                nodes = self.nodes(self.graph(rows))
+        self.assertEqual({n: item["tag"] for n, item in nodes.items()}, {
+            "status": "active", "short": "调度任务", "code": "", "long": "", "path": "",
         })
 
     def references(self, sources):
@@ -250,59 +221,49 @@ function launch() {
         self.assertEqual(graph["source_mode"], "code_only")
         self.assertEqual([n["path"] for n in graph["nodes"]], ["keep.py"])
 
-    def test_relative_python_import_disambiguates_packages_and_cyclic_edges_remain(self):
-        self.track({
-            "first/main.py": "from .nested import work\n",
-            "first/nested/work.py": "from .. import main\n",
-            "second/nested/work.py": "",
+    def test_relative_imports_remain_unambiguous(self):
+        edges = self.references({
+            "first/main.py": "from .nested import work",
+            "first/nested/work.py": "from .. import main",
+            "second/nested/work.py": "", "orphan.py": "import work",
         })
-        graph = self.graph([
-            {"module_id": "caller", "only_does": "`first/main.py`"},
-            {"module_id": "callee", "only_does": "`first/nested/work.py`"},
-            {"module_id": "other", "only_does": "`second/nested/work.py`"},
-        ])
-        self.assertEqual(self.edges(graph), {("caller", "callee"), ("callee", "caller")})
-        self.assertEqual([layer["label"] for layer in graph["layers"]], ["入口", "底座"])
-        self.assertNotEqual(self.nodes(graph)["caller"]["layer"], self.nodes(graph)["callee"]["layer"])
+        self.assertEqual(edges, {("first/main.py", "first/nested/work.py"): 2,
+                                 ("first/nested/work.py", "first/main.py"): 2})
 
-    def test_layering_leaf_alignment_and_six_layer_limit(self):
-        self.track({
-            "a.py": "import b\nimport leaf\n", "b.py": "import c\n", "c.py": "import d\n",
-            "d.py": "", "leaf.py": "",
-        })
-        four = self.graph()
-        self.assertEqual([layer["label"] for layer in four["layers"]], ["入口", "核心1", "核心2", "底座"])
-        self.assertEqual([node["layer"] for node in four["nodes"]], ["L0", "L1", "L2", "L3", "L3"])
-        self.assertEqual(self.nodes(four)["leaf"]["layer"], "L3")
-        self.track({"c.py": "", "d.py": ""})
-        self.assertEqual([layer["label"] for layer in self.graph()["layers"]], ["入口", "核心", "底座"])
-        self.track({
-            "d.py": "import m0\n",
-            **{f"m{index}.py": f"import m{index + 1}\n" for index in range(10)},
-            "m10.py": "",
-        })
-        deep = self.graph()
-        self.assertEqual(len(deep["layers"]), 6)
-        self.assertEqual(self.nodes(deep)["leaf"]["layer"], "L5")
-        self.assertEqual(self.nodes(deep)["m10"]["layer"], "L5")
+    def test_scc_keeps_mutual_calls_and_reduces_only_the_condensation(self):
+        rows = self.modules({"a": ["b", "c", "d"], "b": ["a", "c"], "c": ["d"], "d": []})
+        graph = self.graph(rows)
+        self.assertEqual(self.edges(graph), {("a", "b"), ("b", "a"), ("a", "c"), ("c", "d")})
+        nodes = self.nodes(graph)
+        self.assertNotEqual(nodes["a"]["layer"], nodes["b"]["layer"])
+        self.assertEqual(nodes["d"]["layer"], graph["layers"][-1]["id"])
+        self.assertEqual(bbx_atlas._eades_order("ab", {("a", "b"): 1, ("b", "a"): 5}), ["b", "a"])
 
-    def test_layer_order_follows_shared_neighbors(self):
-        self.track({"a.py": "import z\n", "b.py": "import y\n", "y.py": "", "z.py": ""})
-        graph = self.graph()
-        self.assertEqual([node["label"] for node in graph["nodes"]], ["a", "b", "z", "y"])
+    def test_layering_sinks_compression_and_barycentric_order(self):
+        adj = {f"m{i}": [f"m{i+1}"] for i in range(8)}
+        adj.update(m8=[], leaf=[])
+        adj["m0"].append("leaf")
+        graph = self.graph(self.modules(adj))
+        nodes = self.nodes(graph)
+        self.assertEqual(len(graph["layers"]), 6)
+        self.assertEqual([nodes[f"m{i}"]["layer"] for i in range(9)], [f"L{round(i*5/8)}" for i in range(9)])
+        self.assertEqual(nodes["leaf"]["layer"], "L5")
+        ordered = bbx_atlas._layout({n: {} for n in "abzy"},
+                                    {("a", "z"): 2, ("b", "y"): 2})
+        self.assertEqual(ordered, [["a", "b"], ["z", "y"]])
 
-    def test_discovery_folds_smallest_groups_and_keeps_root_files_separate_when_possible(self):
-        self.track({
-            "a.py": "", "b.py": "",
-            **{f"many/d{index:02d}/entry.py": "" for index in range(28)},
-            **{f"larger/f{index}.py": "" for index in range(3)},
-        })
-        nodes = self.nodes(self.graph())
-        self.assertLessEqual(len(nodes), 24)
+    def test_local_role_names_are_distinct(self):
+        rows = self.modules({"ui": ["router"], "router": ["store"], "store": ["model"], "model": ["end"], "end": []})
+        self.assertEqual([l["label"] for l in self.graph(rows)["layers"]], ["入口", "编排", "数据", "核心", "底座"])
+
+    def test_limit_folds_smallest_unregistered_units_with_relative_paths(self):
+        self.track({"a.py": "", "b.py": "", **{f"many/d{i:02}/entry.py": "" for i in range(32)}})
+        graph = self.graph([{"module_id": "a", "only_does": "`a.py`"}])
+        nodes = self.nodes(graph)
+        self.assertEqual(len(nodes), 24)
         self.assertEqual(nodes["a"]["path"], "a.py")
-        self.assertEqual(nodes["b"]["path"], "b.py")
         self.assertEqual(nodes["many"]["path"], "many/")
-        self.assertEqual(nodes["larger"]["path"], "larger/")
+        self.assertTrue(all(n["path"] not in ("/", "./", "") and not Path(n["path"]).is_absolute() for n in nodes.values()))
 
     def test_doc_only_preserves_rows_and_sanitizes_all_text(self):
         outside_git = self.temp / "documents"
@@ -344,6 +305,14 @@ function launch() {
         self.assertNotIn(str(worker), nodes["src"]["active_goal"])
         self.assertEqual(nodes["fresh"]["active_goal"], nodes["src"]["active_goal"])
         self.assertEqual(nodes["util"]["active_goal"], "")
+        scope.write_text(json.dumps({"allowed": ["util/**"]}))
+        linked = self.temp / "linked"
+        self.git("worktree", "add", "--quiet", "--detach", str(linked), "HEAD")
+        self.assertTrue((linked / ".git").is_file())
+        linked_nodes = self.nodes(bbx_atlas.build_atlas_graph(str(linked), []))
+        self.assertEqual(linked_nodes["src"]["active_goal"], "")
+        self.assertEqual(linked_nodes["util"]["active_goal"], nodes["src"]["active_goal"])
+        self.assertTrue(self.nodes(self.graph())["util"]["active_goal"])
         scope.write_text(json.dumps({"allowed": ["**"]}))
         self.assertTrue(all(not node["active_goal"] for node in self.graph()["nodes"]))
 
@@ -356,8 +325,7 @@ function launch() {
         path.write_text(json.dumps({"names": names, "fail_until": fail_until}), encoding="utf-8")
 
     def test_exact_cache_and_jaccard_threshold(self):
-        self.track({"a.py": "import e\n", "b.py": "", "c.py": "", "d.py": "", "e.py": ""})
-        rows = [{"module_id": name, "only_does": f"`{name}.py`"} for name in "abcde"]
+        rows = self.modules({"a": ["e"], "b": [], "c": [], "d": [], "e": []})
         self.set_cache({
             "a,b,c,retired": {"name": "调度", "why": "处理来件"},
             "e": {"name": "内核", "why": "处理下游"},
@@ -369,8 +337,7 @@ function launch() {
         self.assertEqual([layer["label"] for layer in self.graph(rows)["layers"]], ["入口", "底座"])
 
     def test_duplicate_or_invalid_cached_names_fall_back(self):
-        self.track({"a.py": "import b\n", "b.py": ""})
-        rows = [{"module_id": "a"}, {"module_id": "b"}]
+        rows = self.modules({"a": ["b"], "b": []})
         self.set_cache({"a": {"name": "分派", "why": ""}, "b": {"name": "分派", "why": ""}})
         self.assertEqual([layer["label"] for layer in self.graph(rows)["layers"]], ["分派", "底座"])
         self.set_cache({"a": {"name": "底座", "why": ""}, "b": {"name": "latin", "why": ""}})

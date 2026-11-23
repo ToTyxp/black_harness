@@ -3,7 +3,7 @@
 
 import argparse
 import ast
-from collections import Counter, defaultdict, deque
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 import fcntl
 import json
@@ -26,17 +26,16 @@ from guards import policy
 CODE_SUFFIXES = frozenset(".py .sh .js .mjs .cjs .ts .tsx .jsx .go .rs .java .rb .applescript".split())
 JS_SUFFIXES = tuple(".js .mjs .cjs .ts .tsx .jsx".split())
 EXCLUDED_DIRS = frozenset("test tests __tests__ fixtures archive archived node_modules dist build .git".split())
-GENERIC_WORDS = frozenset("agent bbx control global isolation js module plugin py sh squad".split())
+GENERIC_WORDS = frozenset("bbx plugin src lib pkg app main index".split()) | {ext[1:] for ext in CODE_SUFFIXES}
+PACKAGE_MARKERS = {"__init__.py", "index.js", "index.mjs", "index.ts", "main.mjs", "app.js"}
 MAX_NODES = 24
 MAX_DEPTH = 5
 NAME_TIMEOUT = 180
 NAME_BACKOFF = 1800
 WORDS = re.compile(r"[/_.-]+")
 TICKS = re.compile(r"`([^`\n]+)`")
-TAG_LEADING_CODE = re.compile(r"^[^\s`]+`(?=\s)")
-TAG_PARENS = re.compile(r"\([^()（）]*\)|（[^()（）]*）")
 TAG_SEPARATOR = re.compile(r"[，,、；;：:（(]")
-TAG_PREFIX = re.compile(r"^(?:(?:统一|负责)\s*)+")
+FORWARDED = re.compile(r"向\s*`[^`\n]+`\s*转发")
 BOUNDARY_PATH = re.compile(r"[^\s`，。；：、（）《》“”]+")
 ABSOLUTE_PATH = re.compile(
     r"""(?<![A-Za-z0-9_./\\])(?:~?/|[A-Za-z]:[/\\]|\\\\)[^\s`"'<>|,;()\[\]{}，。；：、（）《》“”]*"""
@@ -123,127 +122,31 @@ def _path_like(fragment):
 
 
 def _fragments(text):
-    # The table parser strips Markdown ticks at cell boundaries.
-    parts = text.split("`")
-    if len(parts) == 1:
-        candidate = text.strip()
-        return [candidate] if candidate and BOUNDARY_PATH.fullmatch(candidate) else []
-    if BOUNDARY_PATH.fullmatch(parts[0].strip()) and _path_like(parts[0]):
+    # parse_workspace_atlas strips backticks at the two cell boundaries.
+    first, *rest = text.split("`")
+    if not rest:
+        return [text] if BOUNDARY_PATH.fullmatch(text) and _path_like(text) else []
+    if BOUNDARY_PATH.fullmatch(first) and (_path_like(first) or (len(rest) % 2 and first.isascii() and rest[0].startswith(" "))):
         text = "`" + text
-    tail = parts[-1].strip()
-    if BOUNDARY_PATH.fullmatch(tail) and _path_like(tail):
+    if text.count("`") % 2:
         text += "`"
-    return [fragment.strip() for fragment in TICKS.findall(text)]
-
-
-def _term(word):
-    # Match role nouns such as publisher to the same term in a command name.
-    if len(word) >= 7 and word.endswith("er"):
-        return word[:-2]
-    return word
+    return [part.strip() for part in TICKS.findall(FORWARDED.sub("", text))]
 
 
 def _words(path):
-    return {_term(word) for word in WORDS.split(path.casefold()) if word}
+    return {word for word in WORDS.split(path.casefold()) if word} - GENERIC_WORDS
 
 
-def _registered_tag(row, root):
-    status = row.get("status", row.get("tag"))
-    if status:
-        return _safe_text(status, 8, root)
-    description = row.get("only_does")
-    if not isinstance(description, str):
-        return ""
-    description = description.strip()
-    # The table parser strips backticks at cell boundaries, including around a path-only cell.
-    if BOUNDARY_PATH.fullmatch(description) and _path_like(description):
-        return ""
-    description = TAG_LEADING_CODE.sub("", description)
-    if description.count("`") % 2:
-        description += "`"
-    description = TICKS.sub("", description)
-    while (without_parens := TAG_PARENS.sub("", description)) != description:
-        description = without_parens
-    first_phrase = TAG_SEPARATOR.split(description, maxsplit=1)[0]
-    first_phrase = TAG_PREFIX.sub("", first_phrase.lstrip())
-    safe_phrase = _safe_text(first_phrase, len(first_phrase), root)
-    return " ".join(safe_phrase.split())[:8].rstrip()
-
-
-def _registered(rows, root, tracked, files):
-    nodes = {}
-    fields = {}
-    for row in rows:
-        label = _safe_text(row.get("module_id"), 64, root)
-        node_id = quote(label, safe="._-/", errors="surrogatepass")
-        if not node_id or node_id in nodes:
-            continue
-        nodes[node_id] = _node(
-            node_id, label, _registered_tag(row, root),
-            _safe_text(row.get("only_does"), 160, root),
-            _safe_text(row.get("never_does"), 160, root),
-        )
-        fields[node_id] = row
-    if tracked is None:
-        return nodes, {}, 0
-
-    basenames = defaultdict(list)
-    code_dirs = defaultdict(list)
-    all_dirs = set()
-    for path in tracked:
-        basenames[posixpath.basename(path)].append(path)
-        parent = posixpath.dirname(path)
-        while parent:
-            all_dirs.add(parent)
-            if path in files:
-                code_dirs[parent].append(path)
-            parent = posixpath.dirname(parent)
-
-    claims = {}
-    missing = set()
-    for node_id, row in fields.items():
-        saw_path = found_path = False
-        for field in ("only_does", "flow"):
-            for fragment in _fragments(row.get(field, "") or ""):
-                saw_path |= _path_like(fragment)
-                fragment = fragment.removeprefix("./").rstrip("/")
-                if fragment in tracked:
-                    candidates = [fragment] if fragment in files else []
-                    rank = (2, 0, node_id)
-                elif fragment in all_dirs:
-                    candidates = code_dirs[fragment]
-                    rank = (3, fragment.count("/"), node_id)
-                elif len(basenames.get(fragment, ())) == 1:
-                    candidates = [path for path in basenames[fragment] if path in files]
-                    rank = (2, 0, node_id)
-                else:
-                    continue
-                found_path = True
-                for path in candidates:
-                    if path not in claims or rank > claims[path]:
-                        claims[path] = rank
-        if saw_path and not found_path:
-            missing.add(node_id)
-
-    terms = {
-        node_id: _words(nodes[node_id]["label"]) - GENERIC_WORDS
-        for node_id in nodes
-    }
-    for path in files.keys() - claims.keys():
-        stem = posixpath.splitext(path)[0]
-        file_terms = _words(posixpath.basename(stem)) - GENERIC_WORDS
-        path_terms = _words(stem) - GENERIC_WORDS
-        for node_id, words in terms.items():
-            hits = len(words & path_terms)
-            if hits >= 2 or (file_terms and file_terms <= words):
-                rank = (1, hits, node_id)
-                if path not in claims or rank > claims[path]:
-                    claims[path] = rank
-    owners = {path: rank[2] for path, rank in claims.items()}
-    pruned = missing - set(owners.values())
-    for node_id in pruned:
-        del nodes[node_id]
-    return nodes, owners, len(pruned)
+def _row_node(row, root):
+    label = _safe_text(row.get("module_id"), 64, root)
+    node_id = quote(label, safe="._-/", errors="surrogatepass")
+    only = _safe_text(row.get("only_does"), 160, root)
+    tag = _safe_text(row.get("status") or row.get("tag"), 8, root)
+    if not tag:
+        phrase = TAG_SEPARATOR.split(only, maxsplit=1)[0].strip()
+        if 2 <= len(phrase) <= 6 and "`" not in phrase and not _path_like(phrase):
+            tag = phrase
+    return _node(node_id, label, tag, only, _safe_text(row.get("never_does"), 160, root))
 
 
 def _python_names(path):
@@ -290,7 +193,7 @@ def _python_refs(source, path, modules, files, script_refs):
                 args = node.args[1:2]
                 keywords = {"location"}
             else:
-                args = node.args[:1]
+                args = node.args
                 keywords = {"name"} if name == "import_module" else {"args", "executable"}
             pending = args + [kw.value for kw in node.keywords if kw.arg in keywords]
             while pending:
@@ -475,11 +378,13 @@ def _shell_refs(source, python_refs, script_refs):
                 if marker:
                     heredocs.append((marker, command))
             elif not command:
-                if word in {"if", "then", "elif", "else", "do", "while", "!", "exec", "env", "command"} or "=" in word:
+                if re.match(r"[A-Za-z_]\w*=", word):
+                    continue
+                if word in {"if", "then", "elif", "else", "do", "while", "!", "exec", "env", "command"}:
                     continue
                 command = posixpath.basename(word)
                 yield from script_refs(word)
-            elif command in {"python", "python3", "sh", "bash", "zsh", "node", "source", "."}:
+            elif command not in {"echo", "printf", ":", "test", "[", "[["}:
                 yield from script_refs(word)
         for marker, interpreter in heredocs:
             body = []
@@ -544,40 +449,239 @@ def _references(root, files):
     return edges, executables
 
 
-def _discover(nodes, owners, files, refs):
-    related = defaultdict(set)
-    for source, targets in refs.items():
-        for target in targets:
-            if posixpath.dirname(source) != posixpath.dirname(target):
-                continue
-            if source in owners and target not in owners:
-                related[target].add(owners[source])
-            elif target in owners and source not in owners:
-                related[source].add(owners[target])
-    for path, votes in related.items():
-        if len(votes) == 1:
-            owners[path], = votes
+def _neighbors(edges):
+    incoming, outgoing = defaultdict(set), defaultdict(set)
+    for source, target in edges:
+        outgoing[source].add(target)
+        incoming[target].add(source)
+    return incoming, outgoing
 
-    groups = defaultdict(list)
-    for path in sorted(files.keys() - owners.keys()):
-        directory = posixpath.dirname(path)
-        groups[directory + "/" if directory else path].append(path)
-    while len(nodes) + len(groups) > MAX_NODES and len(groups) > 1:
-        smallest = min(
-            (path for path in groups if path != "./"),
-            key=lambda path: (len(groups[path]), -path.count("/"), path),
-        )
-        parent = posixpath.dirname(smallest.rstrip("/"))
-        groups[parent + "/" if parent else "./"].extend(groups.pop(smallest))
-    for path, members in sorted(groups.items()):
-        if path.endswith("/"):
-            label = "根目录" if path == "./" else path.rstrip("/")[:64]
+
+def _is_bag(members, executables, incoming, outgoing):
+    if len(members) <= 2 or any(posixpath.basename(p) in PACKAGE_MARKERS for p in members):
+        return False
+    if len(members & executables) >= 3:
+        return True
+    seen, todo = set(), [next(iter(members))]
+    while todo:
+        path = todo.pop()
+        if path not in seen:
+            seen.add(path)
+            todo.extend(((incoming[path] | outgoing[path]) & members) - seen)
+    return seen != members
+
+
+def _bag_units(members, edges, incoming, outgoing):
+    parent = {path: path for path in members}
+
+    def root(path):
+        while path != parent[path]:
+            parent[path] = parent[parent[path]]
+            path = parent[path]
+        return path
+
+    entries = {p for p in members if incoming[p] - members}
+    anchored = entries.copy()
+    for path in sorted(members):
+        for peer in sorted(incoming[path] & outgoing[path] & members):
+            a, b = root(path), root(peer)
+            if a == b or (a in anchored and b in anchored and not {path, peer} <= entries):
+                continue
+            parent[b] = a
+            if b in anchored:
+                anchored.add(a)
+
+    mutual = defaultdict(set)
+    for path in members:
+        mutual[root(path)].add(path)
+    # Settle caller groups first, so votes for a shared dependency reflect whole groups.
+    callers = defaultdict(Counter)
+    for leader, group in mutual.items():
+        for target in group:
+            for caller in incoming[target] & members:
+                source = root(caller)
+                if source != leader:
+                    callers[leader][source] += edges[caller, target]
+    pending = {g for g in mutual if g not in anchored and callers[g]}
+    while pending:
+        assignments = {}
+        for leader in pending:
+            votes = Counter()
+            for caller, weight in callers[leader].items():
+                if caller not in pending:
+                    votes[root(caller)] += weight
+            if votes:
+                assignments[leader] = max(sorted(votes), key=votes.get)
+        if assignments:
+            parent.update(assignments)
+            pending.difference_update(assignments)
         else:
-            label = _safe_text(posixpath.splitext(path)[0], 64, None)
-        node_id = "unmapped:" + quote(path, safe="/", errors="surrogatepass")
-        nodes[node_id] = _node(node_id, label, "未登记", unmapped=True)
-        nodes[node_id]["path"] = path
-        owners.update(dict.fromkeys(members, node_id))
+            # A component with no incoming entry supplies its own root.
+            pending.remove(min(pending))
+
+    groups = defaultdict(set)
+    for path in members:
+        groups[root(path)].add(path)
+    units = {}
+    for group in groups.values():
+        representative = max(sorted(group & entries or group), key=lambda p: (
+            len(incoming[p] - group), len(outgoing[p] & group), -len(p),
+        ))
+        units[representative] = group
+    return units
+
+
+def _ownership(units):
+    return {path: uid for uid, members in units.items() for path in members}
+
+
+def _unit_edges(edges, owners):
+    weights = Counter()
+    for (source, target), weight in edges.items():
+        a, b = owners[source], owners[target]
+        if a != b:
+            weights[a, b] += weight
+    return weights
+
+
+def _contract_wrappers(units, edges):
+    for _ in range(5):
+        incoming, outgoing = _neighbors(_unit_edges(edges, _ownership(units)))
+        proposals = []
+        for uid, members in sorted(units.items()):
+            if len(members) != 1:
+                continue
+            if len(incoming[uid]) == 1 and outgoing[uid]:
+                proposals.append((0, uid, next(iter(incoming[uid]))))
+            elif not incoming[uid] and len(outgoing[uid]) == 1:
+                target, = outgoing[uid]
+                directory = posixpath.dirname(next(iter(members)))
+                if len(units[target]) > 1 or any(posixpath.dirname(p) == directory for p in units[target]):
+                    proposals.append((1, uid, target))
+        if not proposals:
+            break
+        for _, uid, target in sorted(proposals):
+            if uid in units and len(units[uid]) == 1 and target in units:
+                units[target].update(units.pop(uid))
+
+
+def _code_units(files, edges, executables):
+    by_dir = defaultdict(set)
+    for path in files:
+        by_dir[posixpath.dirname(path)].add(path)
+    incoming, outgoing = _neighbors(edges)
+    bags = {d for d, members in by_dir.items() if _is_bag(members, executables, incoming, outgoing)}
+    for directory in sorted(by_dir, key=lambda d: (-d.count("/"), d)):
+        parent = posixpath.dirname(directory)
+        if not parent or parent not in by_dir or parent in bags:
+            continue
+        members = by_dir[directory]
+        callers = set().union(*(incoming[p] for p in members)) - members
+        if callers and all(p.startswith(parent + "/") for p in callers):
+            by_dir[parent].update(by_dir.pop(directory))
+
+    units = {}
+    for directory, members in by_dir.items():
+        if not directory:
+            units.update({p: {p} for p in members})
+        elif directory in bags:
+            units.update(_bag_units(members, edges, incoming, outgoing))
+        else:
+            units[directory + "/"] = members
+    _contract_wrappers(units, edges)
+    return units
+
+
+def _limit_units(units, claimed):
+    # Promote small siblings to their nearest common directory; the root has no display UID.
+    while len(units) > MAX_NODES:
+        free = units.keys() - claimed
+        if len(free) < 2:
+            break
+        def smallest(uid):
+            return len(units[uid]), -uid.rstrip("/").count("/"), uid
+        uid = min(free, key=smallest)
+        peers = free - {uid}
+        directory = posixpath.dirname(uid.rstrip("/"))
+        while directory and not any(p.startswith(directory + "/") for p in peers):
+            directory = posixpath.dirname(directory)
+        parent = directory + "/" if directory else ""
+        candidates = [p for p in peers if p.startswith(parent)]
+        peer = parent if parent in candidates else min(candidates, key=smallest)
+        merged = units.pop(uid) | units.pop(peer)
+        units[parent if parent and parent not in claimed else peer] = merged
+
+
+def _attach_rows(units, rows, tracked):
+    by_name = defaultdict(list)
+    directories = set()
+    for path in tracked:
+        by_name[posixpath.basename(path)].append(path)
+        directory = posixpath.dirname(path)
+        while directory and directory not in directories:
+            directories.add(directory)
+            directory = posixpath.dirname(directory)
+
+    owners = _ownership(units)
+    primary = {uid: _words(posixpath.basename(uid.rstrip("/"))) for uid in units}
+    terms = {uid: set().union(*(_words(p) for p in members)) for uid, members in units.items()}
+    explicit = defaultdict(set)
+    dead, candidates = set(), []
+    for mid, node in rows.items():
+        words = _words(node["label"])
+        path_refs, alive = False, False
+        scores = Counter()
+        for raw in set(_fragments(node["only_does"])):
+            fragment = raw.removeprefix("./").rstrip("/")
+            path_refs |= _path_like(raw) or fragment in directories
+            path = fragment
+            if path not in tracked and len(by_name[fragment]) == 1:
+                path, = by_name[fragment]
+            if by_name.get(fragment):
+                alive = True
+            if path in tracked:
+                alive = True
+                if path in owners:
+                    explicit[mid].add(owners[path])
+                    scores[owners[path]] += 100
+            elif fragment in directories:
+                alive = True
+                for uid in {owner for p, owner in owners.items() if p.startswith(fragment + "/")}:
+                    scores[uid] += 120
+        if path_refs and not alive:
+            dead.add(mid)
+        for uid in units:
+            overlap = words & primary[uid]
+            score = scores[uid] + 40 * len(overlap) + 12 * len(words & (terms[uid] - primary[uid]))
+            if overlap and primary[uid] <= words:
+                score += 30
+            if score:
+                candidates.append((score + 5 * uid.endswith("/"), len(units[uid]), mid, uid))
+
+    matches, claimed = {}, set()
+    for _, _, mid, uid in sorted(candidates, reverse=True):
+        if mid not in matches and uid not in claimed:
+            matches[mid] = uid
+            claimed.add(uid)
+    for mid, uid in matches.items():
+        for other in sorted(explicit[mid] - claimed):
+            units[uid].update(units.pop(other))
+            claimed.add(other)
+    _limit_units(units, claimed)
+
+    nodes, members = {}, {}
+    registered = {uid: mid for mid, uid in matches.items()}
+    for uid, paths in units.items():
+        if uid in registered:
+            node = rows[registered[uid]]
+        else:
+            label = uid.rstrip("/") if uid.endswith("/") else posixpath.splitext(uid)[0]
+            node_id = "unmapped:" + quote(uid, safe="/", errors="surrogatepass")
+            node = _node(node_id, label, "未登记", unmapped=True)
+        node["path"] = uid
+        nodes[node["id"]] = node
+        members[node["id"]] = paths
+    return nodes, members, len(dead - matches.keys())
 
 
 def _read_json(path):
@@ -589,24 +693,13 @@ def _read_json(path):
         return {}
 
 
-def _add_metadata(root, nodes, owners):
+def _add_metadata(root, nodes, members):
+    owners = _ownership(members)
     recent = _git(root, "log", "-n", "15", "--name-only", "--format=", "--relative", "-z") or b""
     for entry in recent.split(b"\0"):
         path = os.fsdecode(entry)
         if path in owners:
             nodes[owners[path]]["hot"] = True
-
-    members = defaultdict(list)
-    for path, owner in owners.items():
-        members[owner].append(path)
-    for node_id, paths in members.items():
-        if nodes[node_id]["unmapped"]:
-            continue
-        if len(paths) == 1:
-            nodes[node_id]["path"] = paths[0]
-        else:
-            common = posixpath.commonpath(paths)
-            nodes[node_id]["path"] = common + "/" if common else "./"
 
     try:
         common = bbx_schema._repo_common_git(str(root))
@@ -630,59 +723,111 @@ def _add_metadata(root, nodes, owners):
             display_path = node["path"]
             if not node["active_goal"] and any(
                 any(matches(member, pattern) for member in paths)
-                or (display_path.endswith("/") and (
-                    matches(display_path.rstrip("/"), pattern) or matches(pattern, display_path)
-                ))
+                or matches(display_path.rstrip("/"), pattern)
+                or (display_path.endswith("/") and matches(pattern, display_path))
                 for pattern in allowed
             ):
                 node["active_goal"] = goal
 
 
+def _components(nodes, outgoing):
+    """Tarjan components, numbered in reverse topological order."""
+    number, low, component = {}, {}, {}
+    active = []
+    count = 0
+
+    def enter(node):
+        number[node] = low[node] = len(number)
+        active.append(node)
+        return node, iter(outgoing[node])
+
+    for start in sorted(nodes):
+        if start in number:
+            continue
+        stack = [enter(start)]
+        while stack:
+            node, children = stack[-1]
+            child = next(children, None)
+            if child is not None:
+                if child not in number:
+                    stack.append(enter(child))
+                elif child not in component:
+                    low[node] = min(low[node], number[child])
+                continue
+            stack.pop()
+            if stack:
+                parent = stack[-1][0]
+                low[parent] = min(low[parent], low[node])
+            if low[node] == number[node]:
+                while True:
+                    peer = active.pop()
+                    component[peer] = count
+                    if peer == node:
+                        break
+                count += 1
+    return component
+
+
+def _reduce_edges(nodes, weights):
+    _, outgoing = _neighbors(weights)
+    component = _components(nodes, outgoing)
+    representatives = defaultdict(dict)
+    kept = {}
+    for edge in sorted(weights):
+        a, b = (component[n] for n in edge)
+        if a == b:
+            kept[edge] = weights[edge]
+        else:
+            representatives[a].setdefault(b, edge)
+    # A nearer successor precedes every successor it can reach in this order.
+    reachable = defaultdict(set)
+    for a in sorted(representatives):
+        for b, edge in sorted(representatives[a].items(), reverse=True):
+            if b not in reachable[a]:
+                kept[edge] = weights[edge]
+                reachable[a].add(b)
+                reachable[a].update(reachable[b])
+    return kept
+
+
+def _eades_order(nodes, edges):
+    incoming, outgoing = _neighbors(edges)
+    in_weight = Counter()
+    out_weight = Counter()
+    for (source, target), weight in edges.items():
+        in_weight[target] += weight
+        out_weight[source] += weight
+    remaining = set(nodes)
+    left, right = [], []
+    while remaining:
+        sinks = sorted(n for n in remaining if not out_weight[n])
+        if sinks:
+            batch = sinks
+            right.extend(batch)
+        else:
+            batch = sorted(n for n in remaining if not in_weight[n])
+            if not batch:
+                batch = [max(sorted(remaining), key=lambda n: out_weight[n] - in_weight[n])]
+            left.extend(batch)
+        remaining.difference_update(batch)
+        for node in batch:
+            for target in outgoing[node] & remaining:
+                in_weight[target] -= edges[node, target]
+            for source in incoming[node] & remaining:
+                out_weight[source] -= edges[source, node]
+    return left + right[::-1]
+
+
 def _layout(nodes, edges):
     if not nodes:
         return []
-    outgoing = {node_id: [] for node_id in nodes}
-    for source, target in sorted(edges):
-        outgoing[source].append(target)
-
-    # Reverse DFS back edges for layout while preserving the actual call direction in the graph.
-    dag = {node_id: set() for node_id in nodes}
-    active, visited = set(), set()
-    for start in sorted(nodes):
-        if start in visited:
-            continue
-        visited.add(start)
-        active.add(start)
-        stack = [(start, iter(outgoing[start]))]
-        while stack:
-            source, children = stack[-1]
-            target = next(children, None)
-            if target is None:
-                active.remove(source)
-                stack.pop()
-            elif target in active:
-                dag[target].add(source)
-            else:
-                dag[source].add(target)
-                if target not in visited:
-                    visited.add(target)
-                    active.add(target)
-                    stack.append((target, iter(outgoing[target])))
-
-    incoming = {node_id: set() for node_id in nodes}
-    for source, targets in dag.items():
-        for target in targets:
-            incoming[target].add(source)
-    degrees = {node_id: len(parents) for node_id, parents in incoming.items()}
-    queue = deque(sorted(node_id for node_id in degrees if not degrees[node_id]))
+    order = _eades_order(nodes, edges)
+    rank = {n: i for i, n in enumerate(order)}
+    incoming, dag = _neighbors((u, v) for u, v in edges if rank[u] < rank[v])
     depths = dict.fromkeys(nodes, 0)
-    while queue:
-        source = queue.popleft()
+    for source in order:
         for target in dag[source]:
             depths[target] = max(depths[target], depths[source] + 1)
-            degrees[target] -= 1
-            if not degrees[target]:
-                queue.append(target)
     bottom = max(depths.values())
     layers = [[] for _ in range(min(bottom, MAX_DEPTH) + 1)]
     for node_id in sorted(nodes):
@@ -711,38 +856,63 @@ def _layout(nodes, edges):
     return layers
 
 
+ROLE_WORDS = {
+    "交互": "界面 面板 交互 展示 输入 ui panel view frontend",
+    "编排": "编排 调度 派工 路由 协调 orchestrator dispatch dispatcher router scheduler",
+    "数据": "数据 存储 持久化 模型 记录 data database store storage schema model",
+    "安全": "安全 守卫 权限 围栏 审批 校验 guard guards security policy auth",
+    "工具": "工具 辅助 通用 命令 tool tools util utils helper cli",
+}
+
+
+def _layer_labels(ordered, nodes):
+    if len(ordered) < 2:
+        return ["模块"] if ordered else []
+    labels = ["入口"]
+    for members in ordered[1:-1]:
+        text = " ".join(nodes[n]["label"] + " " + nodes[n]["only_does"] for n in members).casefold()
+        words = set(re.findall(r"[a-z]+", text))
+        scores = {role: sum((w in words if w.isascii() else w in text) for w in terms.split())
+                  for role, terms in ROLE_WORDS.items()}
+        role = max(scores, key=scores.get)
+        labels.append(role if scores[role] and role not in labels else "")
+    missing = labels.count("")
+    index = 0
+    for i, label in enumerate(labels):
+        if not label:
+            index += 1
+            labels[i] = "核心" if missing == 1 else f"核心{index}"
+    return [*labels, "底座"]
+
+
 def _build_graph(root, parsed_rows):
+    rows = {}
+    for row in parsed_rows:
+        node = _row_node(row, root)
+        if node["id"]:
+            rows.setdefault(node["id"], node)
     tracked = _tracked_files(root)
-    files = {path: posixpath.splitext(path)[1].lower() for path in tracked or () if _is_code(path)}
-    nodes, owners, pruned = _registered(parsed_rows, root, tracked, files)
-    file_edges, _ = _references(root, files)
-    refs = defaultdict(set)
-    for source, target in file_edges:
-        refs[source].add(target)
-    _discover(nodes, owners, files, refs)
-    edges = {
-        (owners[source], owners[target])
-        for source, targets in refs.items()
-        for target in targets
-        if owners[source] != owners[target]
-    }
-    if owners:
-        _add_metadata(root, nodes, owners)
-    ordered = _layout(nodes, edges)
-    count = len(ordered)
-    if count <= 1:
-        labels = ["模块"] if count else []
+    if tracked is None:
+        nodes, members, edges, pruned = rows, {}, {}, 0
     else:
-        middle = ["核心"] if count == 3 else [f"核心{index}" for index in range(1, count - 1)]
-        labels = ["入口", *middle, "底座"]
-    return {
+        files = {p: posixpath.splitext(p)[1].lower() for p in tracked if _is_code(p)}
+        file_edges, executables = _references(root, files)
+        units = _code_units(files, file_edges, executables)
+        nodes, members, pruned = _attach_rows(units, rows, tracked)
+        edges = _reduce_edges(nodes, _unit_edges(file_edges, _ownership(members)))
+        if nodes:
+            _add_metadata(root, nodes, members)
+    ordered = _layout(nodes, edges)
+    labels = _layer_labels(ordered, nodes)
+    graph = {
         "layers": [{"id": f"L{index}", "label": label, "why": "", "ai_named": False}
                    for index, label in enumerate(labels)],
-        "nodes": [nodes[node_id] for layer in ordered for node_id in layer],
+        "nodes": [nodes[n] for layer in ordered for n in layer],
         "edges": [{"from": source, "to": target} for source, target in sorted(edges)],
         "pruned_count": pruned,
         "source_mode": "doc_only" if tracked is None else "hybrid" if parsed_rows else "code_only",
     }
+    return graph, {mid: len(paths) for mid, paths in members.items()}
 
 
 def _cache_path(root):
@@ -886,8 +1056,9 @@ def build_atlas_graph(workspace: str, parsed_rows: List[Dict[str, str]]) -> Dict
     if not workspace:
         return empty_graph()
     root = Path(workspace).expanduser().resolve()
-    graph = _build_graph(root, parsed_rows)
-    _apply_names(graph, root)
+    graph, _ = _build_graph(root, parsed_rows)
+    if graph["source_mode"] != "doc_only":
+        _apply_names(graph, root)
     return graph
 
 
@@ -953,7 +1124,7 @@ def _name_layers(root, rows, inherited=None):
     with _name_lock(path.with_suffix(".lock"), inherited) as fd:
         if fd is None or policy.is_workspace_paused_fast(str(root)):
             return
-        graph = _build_graph(root, rows)
+        graph, _ = _build_graph(root, rows)
         signatures = _layer_signatures(graph)
         cache = _read_cache(path, root)
         entries, reused = _resolve_names(graph, cache["names"], signatures)
