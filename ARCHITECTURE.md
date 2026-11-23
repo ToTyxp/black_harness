@@ -21,7 +21,7 @@ flowchart LR
 
 | 黑盒模块 | 一句话只管什么 | 明确不管什么 | 上游 -> 下游 |
 | :--- | :--- | :--- | :--- |
-| `unified-security-guards` | 统一收拢于 `plugin/guards/` 的全仓安全围栏（路径与命令红线、实路径防混淆代理人校验、Codex RPC 审批与 Git `Protected>Allowed`/2 MB/软链/Commit Trailer 交付围栏） | 不承接出站网络代理选路、不堆叠对抗式假沙箱解析 | `钩子 / 审批 / 提交链 -> 确定性放行或拦截` |
+| `unified-security-guards` | 统一收拢于 `plugin/guards/` 的全仓安全围栏与 `defaults.py` 扁平默认参数表（工作区默认开关/模型档位/地域端口阈值 SSOT、路径与命令红线、实路径防混淆代理人校验、Codex RPC 审批与 Git `Protected>Allowed`/2 MB/软链/Commit Trailer 交付围栏） | 不承接出站网络代理选路、不堆叠对抗式假沙箱解析 | `钩子 / 审批 / 提交链 -> 确定性放行或拦截 + 共享默认契约` |
 | `bbx-global-schema` | 二态工作区状态（母仓暂停键归一化）、原子 JSON 写入、微卡片与 `BBX-Run/Slice/Round` Trailer 钩子入口，并向 `plugin/guards/git_fence.py` 转发暂存围栏 | 不发外部网络请求、不维护旧版 `v1` 双向信封自证校验 | `暂存区 / 提交信息 / 工作区状态 -> 确定性裁决` |
 | `bbx-core-runtime` | 纯 Python 控制面（`bbx.py` 编排与 `atlas`/`autopilot`/`review --model` CLI、`bbx_git.py` 克隆重放/`bbx-step-git.sh`/一次性 CoW 审查副本与 `sandbox-exec` 验测、`bbx_ledger.py` 追加式账本、`bbx_adapters.py` 与 `CODE_REVIEW_PROMPT.md`） | 严禁直推 `refs/heads/main`、不把协议字段焊死在单一工兵上 | `切片规约 -> 单行 JSON / 看板 / 不可变账本 / 隔离审查与主干快进` |
 | `codex-pool-probe` | 按需常驻 `app-server` 复用会话、工具感知空闲看门狗与盒内验证子代理审批继承，支持 `sol / astra / reviewer / plan-audit` 及自由 `--model` 选模 | 不接管代理出站选路、不因静默单测误杀在途工具 | `适配器回合请求 -> 结构化回执/审查正文与本轮模型指标` |
