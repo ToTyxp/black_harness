@@ -550,6 +550,12 @@ def _land(args):
                 git.advance_target_branch(repo, target, old, new)
             landed = {key: prepared[key] for key in ("target_ref", "current_tip", "landed_oid", "commit_map", "slice_heads")}
             _event(repo, run_id, "batch_landed", **landed)
+        else:
+            landed = {
+                key: landed[key]
+                for key in ("target_ref", "current_tip", "landed_oid", "commit_map", "slice_heads")
+                if key in landed
+            }
     result = {**landed, "run_id": run_id}
     if args.cleanup:
         if warnings := _cleanup_landed(repo, run):
