@@ -40,18 +40,37 @@ def review_sandbox_cwd(cwd):
 
 def review_approval_paths_within_checkout(cwd, operation, *, home):
     from .pool_approval import _requested_paths
-    from .shell_guard import path_forms, split_flat_commands, within
+    from .shell_guard import (
+        cd_destination, dynamic_cd_target, has_command_substitution, is_and_chain, path_forms, split_flat_commands,
+        within,
+    )
 
     def contained(path, base):
         return all(within(form, cwd) for form in path_forms(home_path(path, home), base))
 
     initial = os.path.join(cwd, home_path(operation["cwd"], home))
-    return contained(initial, cwd) and all(
-        contained(path, initial) for path in _requested_paths(operation)
-    ) and all(
-        contained(path, initial) for _, operands in split_flat_commands(operation["command"])
-        for path in operands if path and "://" not in path
-    )
+    if not contained(initial, cwd) or any(not contained(path, initial) for path in _requested_paths(operation)):
+        return False
+    command = operation["command"]
+    if has_command_substitution(command):
+        return False
+
+    locations = set(path_forms(initial, cwd))
+    and_chain = is_and_chain(command)
+    for argv, operands in split_flat_commands(command):
+        if any(not contained(path, current)
+               for path in operands if path and "://" not in path for current in locations):
+            return False
+        if argv and os.path.basename(argv[0]) == "cd":
+            target = home_path(cd_destination(argv[1:], home=home), home)
+            if dynamic_cd_target(target):
+                return False
+            destinations = {path for current in locations for path in path_forms(target, current)}
+            if any(not contained(path, cwd) for path in destinations):
+                return False
+            # Outside a flat && chain a later segment can run after a skipped or failed cd.
+            locations = destinations if and_chain else locations | destinations
+    return True
 
 
 def home_path(path, home):

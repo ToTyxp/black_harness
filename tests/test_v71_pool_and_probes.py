@@ -26,6 +26,7 @@ from bbx_pool_bridge import receipt_git_stat, record
 from bbx_pool_home import prepare_home, worker_tmpdir
 from bbx_pool_policy import ApprovalPolicy, operation
 from bbx_pool_turn import Turn
+from guards.policy import REVIEW_SANDBOX_PREFIX
 from telemetry_store import to_outbound_allowlist_record
 
 POOL_LAUNCHER = """
@@ -965,6 +966,27 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
                 with self.subTest(command=command):
                     self.assertEqual(policy.classify(operation(APPROVAL, {"command": command}, cwd)), "red")
         self.assertEqual(policy.classify(operation(APPROVAL, {"command": "rm -rf -- -folder"}, cwd)), "green")
+
+    def test_review_approval_checks_paths_from_each_cd_destination(self):
+        work = self.root / f"{REVIEW_SANDBOX_PREFIX}paths" / "work"
+        nested = work / "one" / "two"
+        nested.mkdir(parents=True)
+        (work / "link").symlink_to(nested, target_is_directory=True)
+        with patch.object(tempfile, "gettempdir", return_value=str(self.root)):
+            policy = ApprovalPolicy(self.config, work, self.host_repo, False)
+            for cwd, command, expected in (
+                (work, "cd one && cd two && cat ../../README.md", "green"),
+                (nested, "cd .. && cd .. && cat ../outside.txt", "red"),
+                (work, "cd missing; cat ../outside.txt", "red"),
+                (work, "cd link && cd .. && cat ../outside.txt", "red"),
+                (work, "cd one/* && ls", "red"),
+                (work, 'cd "$DIRECTORY" && ls', "red"),
+                (work, "cat $(pwd)", "red"),
+                (work, "cat `pwd`", "red"),
+            ):
+                with self.subTest(command=command):
+                    op = operation(APPROVAL, {"cwd": str(cwd), "command": command}, work)
+                    self.assertEqual(policy.classify(op, home=self.root / "home"), expected)
 
     def test_worker_tmpdir_rejects_symlinks_at_both_levels(self):
         scratch = self.target / ".task-tmp"

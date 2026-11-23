@@ -177,6 +177,11 @@ def split_flat_commands(source: str):
         yield _command_arguments(words), [word for word, _, _ in operands]
 
 
+def is_and_chain(source: str) -> bool:
+    return all(token[0] == "&&" for token in _TOKEN.finditer(source.strip())
+               if token.lastgroup in {"boundary", "other"})
+
+
 def extract_script_command(cmd: str, script_names) -> list[str]:
     words = []
     for token in _TOKEN.finditer(cmd):
