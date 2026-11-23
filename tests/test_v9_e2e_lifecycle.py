@@ -236,6 +236,15 @@ class LifecycleFixture(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "darwin", "macOS Seatbelt is required")
 class SeatbeltLifecycleTests(LifecycleFixture):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        probe = subprocess.run(["/usr/bin/sandbox-exec", "-p", "(version 1) (allow default)", "/usr/bin/true"],
+                               capture_output=True, text=True)
+        if probe.returncode == 71 and "sandbox_apply: Operation not permitted" in probe.stderr:
+            raise unittest.SkipTest("The runner cannot apply a nested Seatbelt profile")
+        probe.check_returncode()
+
     def test_parallel_batches_land_and_merge_with_commit_attribution(self):
         child = Path(self.cli("child-create", BRANCH)["child_wt"])
         first = self.batch("batch-one", "left", "right")
