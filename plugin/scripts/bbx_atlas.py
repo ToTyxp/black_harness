@@ -786,20 +786,15 @@ def _read_json(path):
         return {}
 
 
-def _add_metadata(root, nodes, members):
-    owners = _ownership(members)
+def _live_metadata(root):
     recent = _git(root, "log", "-n", "15", "--name-only", "--format=", "--relative", "-z") or b""
-    for entry in recent.split(b"\0"):
-        path = os.fsdecode(entry)
-        if path in owners:
-            nodes[owners[path]]["hot"] = True
-
+    hot = {os.fsdecode(entry) for entry in recent.split(b"\0") if entry}
+    goals = []
     try:
         common = bbx_schema._repo_common_git(str(root))
         receipts = sorted((Path(common) / "gate-receipts" / "worktrees").glob("*.json")) if common else []
     except (OSError, ValueError):
-        return
-    matches = bbx_schema.match_scope_pattern
+        return hot, goals
     for path in receipts:
         receipt = _read_json(path)
         wt = receipt.get("wt_real")
@@ -809,18 +804,24 @@ def _add_metadata(root, nodes, members):
         allowed = _read_json(Path(wt) / ".task-tmp" / "scope.json").get("allowed")
         if not isinstance(allowed, list) or any(not isinstance(pattern, str) for pattern in allowed):
             continue
-        if set(allowed) == {"**"}:
-            continue
-        for node_id, paths in members.items():
-            node = nodes[node_id]
-            display_path = node["path"]
-            if not node["active_goal"] and any(
-                any(matches(member, pattern) for member in paths)
-                or matches(display_path.rstrip("/"), pattern)
-                or (display_path.endswith("/") and matches(pattern, display_path))
-                for pattern in allowed
-            ):
+        if allowed and set(allowed) != {"**"}:
+            goals.append((allowed, goal))
+    return hot, goals
+
+
+def _add_metadata(nodes, members, hot, goals):
+    matches = bbx_schema.match_scope_pattern
+    for mid, paths in members.items():
+        node = nodes[mid]
+        node["hot"] = not hot.isdisjoint(paths)
+        display = node["path"]
+        for allowed, goal in goals:
+            if any(matches(display.rstrip("/"), pattern)
+                   or (display.endswith("/") and matches(pattern, display))
+                   or any(matches(p, pattern) for p in paths)
+                   for pattern in allowed):
                 node["active_goal"] = goal
+                break
 
 
 def _components(nodes, outgoing):
@@ -978,23 +979,30 @@ def _layer_labels(ordered, nodes):
     return [*labels, "底座"]
 
 
-def _build_graph(root, parsed_rows):
+def _scan_code(root):
+    tracked = _tracked_files(root)
+    if tracked is None:
+        return None
+    files = {p: posixpath.splitext(p)[1].lower() for p in tracked if _is_code(p)}
+    file_edges, executables = _references(root, files)
+    units = _code_units(files, file_edges, executables)
+    metadata = _live_metadata(root) if units else (set(), [])
+    return tracked, units, file_edges, metadata
+
+
+def _build_graph(root, parsed_rows, scan):
     rows = {}
     for row in parsed_rows:
         node = _row_node(row, root)
         if node["id"]:
             rows.setdefault(node["id"], node)
-    tracked = _tracked_files(root)
-    if tracked is None:
+    if scan is None:
         nodes, members, edges, pruned = rows, {}, {}, 0
     else:
-        files = {p: posixpath.splitext(p)[1].lower() for p in tracked if _is_code(p)}
-        file_edges, executables = _references(root, files)
-        units = _code_units(files, file_edges, executables)
+        tracked, units, file_edges, metadata = scan
         nodes, members, pruned = _attach_rows(units, rows, tracked)
         edges = _reduce_edges(nodes, _unit_edges(file_edges, _ownership(members)))
-        if nodes:
-            _add_metadata(root, nodes, members)
+        _add_metadata(nodes, members, *metadata)
     ordered = _layout(nodes, edges)
     labels = _layer_labels(ordered, nodes)
     graph = {
@@ -1003,7 +1011,7 @@ def _build_graph(root, parsed_rows):
         "nodes": [nodes[n] for layer in ordered for n in layer],
         "edges": [{"from": source, "to": target} for source, target in sorted(edges)],
         "pruned_count": pruned,
-        "source_mode": "doc_only" if tracked is None else "hybrid" if parsed_rows else "code_only",
+        "source_mode": "doc_only" if scan is None else "hybrid" if parsed_rows else "code_only",
     }
     return graph, {mid: len(paths) for mid, paths in members.items()}
 
@@ -1160,6 +1168,13 @@ def _apply_names(graph, root):
     labels.apply(graph)
 
 
+def _panel_graph(root, rows, scan):
+    graph, _ = _build_graph(root, rows, scan)
+    if graph["source_mode"] != "doc_only":
+        _apply_names(graph, root)
+    return graph
+
+
 def build_atlas_graph(workspace: str, parsed_rows: List[Dict[str, str]]) -> Dict[str, Any]:
     """Return the atlas graph contract for the panel.
 
@@ -1173,10 +1188,7 @@ def build_atlas_graph(workspace: str, parsed_rows: List[Dict[str, str]]) -> Dict
     if not workspace:
         return empty_graph()
     root = Path(workspace).expanduser().resolve()
-    graph, _ = _build_graph(root, parsed_rows)
-    if graph["source_mode"] != "doc_only":
-        _apply_names(graph, root)
-    return graph
+    return _panel_graph(root, parsed_rows, _scan_code(root))
 
 
 def _semantic_words(text):
@@ -1233,7 +1245,7 @@ def _label(root, rows, force=False, inherited=None):
     with _name_lock(path.with_suffix(".lock"), inherited) as fd:
         if fd is None or policy.is_workspace_paused_fast(str(root)):
             return
-        graph, counts = _build_graph(root, rows)
+        graph, counts = _build_graph(root, rows, _scan_code(root))
         if graph["source_mode"] == "doc_only" or not graph["nodes"]:
             return
         cache = _read_cache(path, root)
@@ -1282,10 +1294,13 @@ def _label(root, rows, force=False, inherited=None):
         bbx_schema._atomic_write_json(str(path), cache)
 
 
-def main():
-    # Use the same optional Markdown table parser as status.
+def _workspace_rows(root):
     from bbx_ctl import parse_workspace_atlas
 
+    return parse_workspace_atlas(str(root))
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("graph").add_argument("--workspace", required=True)
@@ -1294,10 +1309,18 @@ def main():
     label.add_argument("--force", action="store_true")
     args = parser.parse_args()
     root = Path(args.workspace).expanduser().resolve()
-    rows = parse_workspace_atlas(str(root))
     if args.command == "graph":
-        print(json.dumps(build_atlas_graph(str(root), rows), ensure_ascii=True))
+        # The CLI imports the status table parser from a cold interpreter. Git I/O
+        # and source discovery can proceed independently until row matching.
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            scan = pool.submit(_scan_code, root)
+            rows = _workspace_rows(root)
+        graph = _panel_graph(root, rows, scan.result())
+        print(json.dumps(graph, ensure_ascii=True))
     else:
+        rows = _workspace_rows(root)
         inherited = os.environ.pop(LOCK_FD_ENV, "")
         _label(root, rows, args.force, int(inherited) if inherited.isdecimal() else None)
 

@@ -451,6 +451,7 @@ execFile('python', [pathForScript()]);
             self.assertEqual(len(children), 1)
         self.assertEqual([l["label"] for l in first["layers"]], ["入口", "底座"])
         named = self.graph(rows)
+        self.assertEqual(json.loads(self.cli("graph")), named)
         self.assertEqual([l["label"] for l in named["layers"]], ["请求", "存储"])
         self.assertEqual([n["tag"] for n in named["nodes"]], ["调度", "落库"])
         prompt = request.read_text()
