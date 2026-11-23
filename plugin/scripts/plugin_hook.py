@@ -14,13 +14,12 @@ for source_dir in (PLUGIN_DIR, PLUGIN_DIR / "scripts", PLUGIN_DIR / "runtime"):
         sys.path.insert(0, str(source_dir))
 
 from guards.policy import (
-    CODEX_SENSITIVE_PATHS, COORDINATOR_ONLY_SINGLE, HOST_COMMANDS, authenticate_session, host_protected_roots,
+    CODEX_SENSITIVE_PATHS, authenticate_session, host_protected_roots,
     is_workspace_autopilot_fast, is_workspace_paused_fast,
 )
 from guards.shell_guard import (
-    _SHELLS, _gc_applies, _path_operands, cd_destination, expand_path, host_command_denial,
+    autopilot_command_policy, expand_path, host_command_denial,
     is_trusted_coordinator_bbx_command, locked_bbx_command_denial, path_forms, sensitive_path,
-    split_flat_commands,
 )
 from guards.shell_guard import host_removal as _host_removal
 
@@ -95,29 +94,6 @@ def recommended_answers(questions: object) -> list[str]:
             return []
         answers.append(answer)
     return answers
-
-
-def autopilot_command_policy(command: str, cwd: str) -> tuple[str, bool]:
-    """Keep host escalations denied and landing commands subject to confirmation."""
-    confirm = False
-    for argv, operands in split_flat_commands(command):
-        words = [expand_path(word) for word in operands]
-        names = {os.path.basename(word) for word in words}
-        if names & (COORDINATOR_ONLY_SINGLE | {"merge-main"}) or ("gc" in words and _gc_applies(words)):
-            confirm = True
-        if not argv:
-            # Inline shell code is opaque to the flat command guard.
-            confirm |= bool(names & _SHELLS)
-            continue
-        program, *args = map(expand_path, argv)
-        program = os.path.basename(program)
-        if program in HOST_COMMANDS or (
-            program == "rm" and any(host_removal(path, cwd) for path in _path_operands(args))
-        ):
-            return "Host escalation or destructive removal requires manual execution.", False
-        if program == "cd":
-            cwd = os.path.join(cwd, cd_destination(args))
-    return "", confirm
 
 
 def handle_pre_tool_use(payload: dict) -> None:

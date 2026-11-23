@@ -454,3 +454,31 @@ def host_command_denial(source, raw_cwd, protected, non_root, *, home=None) -> s
         if exe in COORDINATOR_ONLY_SINGLE or (exe, first) in COORDINATOR_ONLY_SUBCMDS:
             return "Release, ticket resolution, batch landing and child merge require the coordinator."
     return ""
+
+
+def autopilot_command_policy(source: str, raw_cwd: str, *, home=None) -> tuple[str, bool]:
+    """Keep host escalations denied and landing/push commands subject to human confirmation."""
+    def expand(path):
+        path = os.path.expandvars(path)
+        return os.path.expanduser(path) if home is None else home_path(path, home)
+
+    confirm = False
+    for argv, operands in split_flat_commands(source):
+        words = [expand(word) for word in operands]
+        names = {os.path.basename(word) for word in words}
+        if names & (COORDINATOR_ONLY_SINGLE | {"merge-main"}) or ("gc" in words and _gc_applies(words)):
+            confirm = True
+        if not argv:
+            confirm |= bool(names & _SHELLS)
+            continue
+        program, *args = map(expand, argv)
+        program = os.path.basename(program)
+        if program == "git" and git_subcommand(args) == "push":
+            confirm = True
+        if program in HOST_COMMANDS or (
+            program == "rm" and any(host_removal(path, raw_cwd, home=home) for path in _path_operands(args))
+        ):
+            return "Host escalation or destructive removal requires manual execution.", False
+        if program == "cd":
+            raw_cwd = os.path.join(raw_cwd, cd_destination(args, home=home))
+    return "", confirm
