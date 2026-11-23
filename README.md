@@ -12,8 +12,13 @@
 
 | 命令 | 用途 | 入口 |
 | :--- | :--- | :--- |
-| **`/bbx-panel`** | 打开 `BBX Control` 面板，切换 `pause / resume` 或触发 `scan` 巡检 | [SKILL.md](plugin/skills/bbx-panel/SKILL.md) · [bbx_ctl.py](plugin/scripts/bbx_ctl.py) |
+| **`/bbx-panel`** | 打开 `BBX Control` 面板（兼容口令「启动/打开 BBX」），切换 `pause / resume` 或触发 `scan` 巡检 | [SKILL.md](plugin/skills/bbx-panel/SKILL.md) · [bbx_ctl.py](plugin/scripts/bbx_ctl.py) |
 | **`/bbx-plan-max`** | 按需唤醒只读 Astra 单席核验实施计划（`🔴 feasibility_gaps` + `🔵 horizon_tradeoffs`） | [SKILL.md](plugin/skills/bbx-plan-max/SKILL.md) · [codex-bridge.sh](plugin/runtime/codex-bridge.sh) |
+
+## 模型继承机制
+
+- **`bbx-squad-lead` 继承主会话模型**：规程中将隔离孙克隆的编队队长角色统称为「Carbon 队长」，但 Antigravity 自定义子智能体（`agents/*.md`）不支持在 Frontmatter 中锁定具体模型名，`invoke_subagent` 默认按 `Model: "inherit"` 继承主会话当前选中的模型（如 Carbon、Neon 等）。
+- **非 Carbon 主控同样正常启动与派工**：底层编码与只读审查始终由桥接脚本固定调度后台常驻池中的 Codex Sol 与 Astra，不受主会话模型限制；差异仅在于 `bbx-squad-lead` 队长自身的派工组装与 diff 审验回合会消耗当前主会话所选模型的额度。
 
 ## 目录速查
 

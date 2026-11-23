@@ -1,14 +1,16 @@
 ---
 name: bbx-panel
 description: >-
-  当用户输入 /bbx-panel，或要求打开 BBX Control、暂停或恢复当前项目、巡检异常日志时使用此技能。
+  当用户输入 /bbx-panel，或口头要求启动 BBX、打开 BBX、打开 BBX Control、暂停或恢复当前项目、巡检异常日志时使用此技能。优先指代 codex-blackbox 控制台，勿与工作区内 BBX 前缀业务仓库的本地服务混淆。
 ---
 
 # BBX Control（`/bbx-panel`）
 
 ## 执行步骤
 
-1. 按用户请求执行对应的控制动作。`<workspace>` 为当前工作区根目录。直接输入 `/bbx-panel` 时跳到第 2 步。
+1. 按用户请求执行对应的控制动作。`<workspace>` 为当前工作区根目录。
+   - 直接输入 `/bbx-panel` 或要求「打开 BBX / 打开 BBX Control」时，直接跳到第 2 步渲染控制台（即使当前已是 `active` 也必须展示面板，不得因状态已启用而静默跳过）。
+   - 口头要求「启动 BBX / 恢复 BBX」时，先执行 `resume` 确保处于 `active`，再继续执行第 2、3 步展示面板；除非用户明确指定某个本地端口或业务 Web 服务，否则一律按 `BBX Control` 处理，不探查同名业务仓库进程。
 
    | 命令 | 动作 |
    | --- | --- |
