@@ -87,7 +87,7 @@ class AtlasGraphTests(unittest.TestCase):
         self.track({
             "actual/data_checks.py": "",
             "fresh/record_store.py": "",
-            "fresh/record.py": "",
+            "fresh/record_other.py": "",
             "misc/worker_init.py": "import worker\n",
             "misc/worker.py": "",
             "src/reference.md": "",
@@ -110,6 +110,69 @@ class AtlasGraphTests(unittest.TestCase):
         self.assertEqual(nodes["runner"]["path"], "misc/")
         self.assertFalse(nodes["manual"]["unmapped"])
         self.assertEqual(nodes["unknown"]["path"], "")
+
+    def test_name_matching_requires_a_complete_filename_or_two_hits(self):
+        self.track({
+            "lib/bbx_schema.py": "",
+            "tools/capture_schema.py": "",
+            "plugin/plugin_hook.py": "",
+            "plugin/proxy_switcher.py": "",
+            "tools/install-desktop-switcher.sh": "",
+        })
+        rows = [{"module_id": name} for name in (
+            "x-schema", "lifecycle-telemetry-hook", "desktop-proxy-switcher",
+        )]
+        nodes = self.nodes(self.graph(rows))
+        self.assertEqual(nodes["x-schema"]["path"], "lib/bbx_schema.py")
+        self.assertTrue(nodes["tools"]["unmapped"])
+        self.assertEqual(nodes["lifecycle-telemetry-hook"]["path"], "plugin/plugin_hook.py")
+        self.assertEqual(nodes["desktop-proxy-switcher"]["path"], "./")
+
+    def test_same_directory_references_must_agree_on_an_owner(self):
+        self.track({
+            "lib/first.py": "import shared\nimport solo\n",
+            "lib/second.py": "import shared\n",
+            "lib/second_extra.py": "import shared\n",
+            "lib/shared.py": "",
+            "lib/solo.py": "",
+        })
+        graph = self.graph([
+            {"module_id": "first", "only_does": "`lib/first.py`"},
+            {"module_id": "second", "only_does": "入口 `lib/second.py` 和 `lib/second_extra.py`"},
+        ])
+        nodes = self.nodes(graph)
+        self.assertEqual(nodes["first"]["path"], "lib/")
+        self.assertIn("lib", nodes)
+        self.assertTrue(nodes["lib"]["unmapped"])
+        self.assertEqual(self.edges(graph), {("first", "lib"), ("second", "lib")})
+
+    def test_registered_tags_use_status_or_the_short_description(self):
+        self.track({"lib/internal.py": ""})
+        self.write(
+            "ARCHITECTURE.md",
+            "| Module | Scope | Exclusions | Flow |\n"
+            "| --- | --- | --- | --- |\n"
+            "| schema | 统一负责 `内部代号，略`（补充(细节)）数据模型注册与状态校验，后续说明 | | |\n"
+            "| review | `Sol` 队长驱动 `Carbon` 自治、校验 `Astra` | | |\n"
+            "| empty | 负责（补充）、说明 | | |\n"
+            "| internal | `lib/internal.py` | | |\n"
+            "| Module | Status | Scope | Exclusions | Flow |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| reviewer | active | 审验交付结果 | | |\n",
+        )
+        rows = bbx_ctl.parse_workspace_atlas(str(self.workspace))
+        nodes = self.nodes(self.graph(rows))
+        self.assertEqual({label: node["tag"] for label, node in nodes.items()}, {
+            "schema": "数据模型注册与状", "review": "队长驱动  自治",
+            "empty": "", "internal": "", "reviewer": "active",
+        })
+
+    def test_unregistered_directory_labels_include_the_relative_path(self):
+        self.track({"plugin/scripts/first.py": "", "scripts/second.py": "", "工具/scripts/third.py": ""})
+        nodes = self.nodes(self.graph())
+        self.assertEqual({label: node["path"] for label, node in nodes.items()}, {
+            "plugin/scripts": "plugin/scripts/", "scripts": "scripts/", "工具/scripts": "工具/scripts/",
+        })
 
     def test_code_only_filters_and_connects_python_js_and_shell(self):
         self.track({

@@ -34,6 +34,10 @@ NAME_TIMEOUT = 180
 NAME_BACKOFF = 1800
 WORDS = re.compile(r"[/_.-]+")
 TICKS = re.compile(r"`([^`\n]+)`")
+TAG_LEADING_CODE = re.compile(r"^[^\s`]+`(?=\s)")
+TAG_PARENS = re.compile(r"\([^()（）]*\)|（[^()（）]*）")
+TAG_SEPARATOR = re.compile(r"[，,、；;：:（(]")
+TAG_PREFIX = re.compile(r"^(?:(?:统一|负责)\s*)+")
 BOUNDARY_PATH = re.compile(r"[^\s`，。；：、（）《》“”]+")
 ABSOLUTE_PATH = re.compile(
     r"""(?<![A-Za-z0-9_./\\])(?:~?/|[A-Za-z]:[/\\]|\\\\)[^\s`"'<>|,;()\[\]{}，。；：、（）《》“”]*"""
@@ -138,6 +142,27 @@ def _words(path):
     return {_term(word) for word in WORDS.split(path.casefold()) if word}
 
 
+def _registered_tag(row, root):
+    status = row.get("status", row.get("tag"))
+    if status:
+        return _safe_text(status, 8, root)
+    description = row.get("only_does")
+    if not isinstance(description, str):
+        return ""
+    description = description.strip()
+    # The table parser strips backticks at cell boundaries, including around a path-only cell.
+    if BOUNDARY_PATH.fullmatch(description) and _path_like(description):
+        return ""
+    description = TAG_LEADING_CODE.sub("", description)
+    if description.count("`") % 2:
+        description += "`"
+    description = TICKS.sub("", description)
+    while (without_parens := TAG_PARENS.sub("", description)) != description:
+        description = without_parens
+    first_phrase = TAG_SEPARATOR.split(description, maxsplit=1)[0]
+    return _safe_text(TAG_PREFIX.sub("", first_phrase.lstrip()), 8, root)
+
+
 def _registered(rows, root, tracked, files):
     nodes = {}
     fields = {}
@@ -147,7 +172,7 @@ def _registered(rows, root, tracked, files):
         if not node_id or node_id in nodes:
             continue
         nodes[node_id] = _node(
-            node_id, label, _safe_text(row.get("status", row.get("tag")), 8, root),
+            node_id, label, _registered_tag(row, root),
             _safe_text(row.get("only_does"), 160, root),
             _safe_text(row.get("never_does"), 160, root),
         )
@@ -193,16 +218,17 @@ def _registered(rows, root, tracked, files):
         if saw_path and not found_path:
             missing.add(node_id)
 
-    strong = {rank[2] for rank in claims.values()}
     terms = {
         node_id: _words(nodes[node_id]["label"]) - GENERIC_WORDS
-        for node_id in nodes.keys() - strong
+        for node_id in nodes
     }
     for path in files.keys() - claims.keys():
-        path_terms = _words(path)
+        stem = posixpath.splitext(path)[0]
+        file_terms = _words(posixpath.basename(stem)) - GENERIC_WORDS
+        path_terms = _words(stem) - GENERIC_WORDS
         for node_id, words in terms.items():
             hits = len(words & path_terms)
-            if hits >= (1 if len(words) == 1 else 2):
+            if hits >= 2 or (file_terms and file_terms <= words):
                 rank = (1, hits, node_id)
                 if path not in claims or rank > claims[path]:
                     claims[path] = rank
@@ -331,17 +357,18 @@ def _references(root, files):
 
 
 def _discover(nodes, owners, files, refs):
-    related = defaultdict(Counter)
+    related = defaultdict(set)
     for source, targets in refs.items():
         for target in targets:
             if posixpath.dirname(source) != posixpath.dirname(target):
                 continue
             if source in owners and target not in owners:
-                related[target][owners[source]] += 1
+                related[target].add(owners[source])
             elif target in owners and source not in owners:
-                related[source][owners[target]] += 1
+                related[source].add(owners[target])
     for path, votes in related.items():
-        owners[path] = min(votes, key=lambda node_id: (-votes[node_id], node_id))
+        if len(votes) == 1:
+            owners[path], = votes
 
     groups = defaultdict(list)
     for path in sorted(files.keys() - owners.keys()):
@@ -355,9 +382,12 @@ def _discover(nodes, owners, files, refs):
         parent = posixpath.dirname(smallest.rstrip("/"))
         groups[parent + "/" if parent else "./"].extend(groups.pop(smallest))
     for path, members in sorted(groups.items()):
-        label = posixpath.basename(path.rstrip("/")) if path.endswith("/") else posixpath.splitext(path)[0]
+        if path.endswith("/"):
+            label = "根目录" if path == "./" else path.rstrip("/")[:64]
+        else:
+            label = _safe_text(posixpath.splitext(path)[0], 64, None)
         node_id = "unmapped:" + quote(path, safe="/", errors="surrogatepass")
-        nodes[node_id] = _node(node_id, _safe_text(label, 64, None) if path != "./" else "根目录", "未登记", unmapped=True)
+        nodes[node_id] = _node(node_id, label, "未登记", unmapped=True)
         nodes[node_id]["path"] = path
         owners.update(dict.fromkeys(members, node_id))
 
