@@ -129,11 +129,53 @@ class LedgerTests(RepoFixture):
         spec, missing = bbx_ledger.validate_slice_spec({"intent": " x ", "context_refs": [], "mode": "legacy"})
         self.assertEqual(spec, {"intent": "x", "context_refs": []})
         self.assertEqual(set(missing), {"scope", "verify_cmd"})
+        self.assertEqual(bbx_ledger.validate_slice_spec({**spec, "scope": {}}), (spec, missing))
         complete, missing = bbx_ledger.validate_slice_spec(
             {**spec, "scope": self.scope, "verify_cmd": "true"}, require_runnable=True,
         )
         self.assertFalse(missing)
         self.assertEqual(complete["scope"], self.scope)
+
+    def test_append_and_replay_compact_rounds_without_copying_history(self):
+        def append(kind, **fields):
+            return bbx_ledger.append_event(self.repo, "run", {"type": kind, **fields})
+
+        append("run_created", base_sha=self.base, target_ref="refs/heads/feat/test", planned_slices=["slice"])
+        append("slice_created", slice_id="slice", wt_real=str(self.root / "wt"))
+        receipt = {"state": "completed", "summary": "Delivered", "assumptions": ["fixture"]}
+        raw = json.dumps(receipt, indent=2)
+        spec = {"intent": "test", "scope": self.scope, "verify_cmd": "true"}
+        round_fields = dict(spec=spec, spec_version=2, expected_head_sha=self.base)
+        for round_id, stored_receipt in (("r1", receipt), ("r2", raw)):
+            with self.subTest(round_id=round_id):
+                append("round_started", slice_id="slice", round_id=round_id, backend="started", **round_fields)
+                active = bbx_ledger.load_run_state(self.repo, "run")["slices"]["slice"]
+                self.assertEqual(active["backend"], "started")
+                turn = {"raw_text": raw, "worker_state": "completed", "summary": receipt["summary"],
+                        "assumptions": receipt["assumptions"], "metrics": {"duration_ms": 3}}
+                with patch.object(bbx_ledger, "deepcopy", side_effect=AssertionError("copied history")):
+                    append("round_finished", slice_id="slice", round_id=round_id, backend="finished",
+                           **round_fields, worker_receipt=stored_receipt, worker_state="completed", turn=turn)
+                self.assertEqual(turn["raw_text"], raw)
+                events = bbx_ledger.read_events(self.repo, "run")
+                written = events[-1]
+                self.assertEqual(written["worker_receipt"], stored_receipt)
+                self.assertTrue({*round_fields, "worker_state"}.isdisjoint(written))
+                self.assertEqual(written["turn"], {"metrics": {"duration_ms": 3}})
+                state = bbx_ledger.project_run(events)["slices"]["slice"]
+                self.assertEqual(state["backend"], "finished")
+                self.assertEqual(state["rounds"][-1]["worker_state"], "completed")
+                self.assertEqual(state["rounds"][-1]["summary"], "Delivered")
+                self.assertEqual(state["rounds"][-1]["turn"]["assumptions"], ["fixture"])
+                for key, value in round_fields.items():
+                    self.assertEqual(state["rounds"][-1][key], value)
+
+        events = bbx_ledger.read_events(self.repo, "run")
+        events[-1] = {**events[-1], "spec_version": 3, "worker_state": "failed",
+                      "turn": {**turn, "summary": "Legacy summary"}}
+        old = bbx_ledger.project_run(events)["slices"]["slice"]["rounds"][-1]
+        self.assertEqual((old["spec_version"], old["worker_state"], old["summary"]), (3, "failed", "Legacy summary"))
+        self.assertEqual(old["turn"]["raw_text"], raw)
 
     def test_failed_round_preserves_slice_head_and_session(self):
         rows = [

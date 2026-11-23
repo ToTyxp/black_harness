@@ -40,6 +40,8 @@ EVENT_TYPES = frozenset({
 })
 
 LEDGER_SCHEMA_VERSION = "bbx.run.v9"
+_ROUND_START_FIELDS = ("spec", "spec_version", "expected_head_sha")
+_RECEIPT_FIELDS = {"worker_state": "state", "summary": "summary", "assumptions": "assumptions"}
 
 
 class LedgerError(Exception):
@@ -180,13 +182,17 @@ def _open_log(path: Path, *, append: bool = False):
         yield stream
 
 
+def _serialize_event(record: dict) -> bytes:
+    return (json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+
+
 def append_event(repo_dir: str | Path, run_id: str, event: Dict[str, Any]) -> Dict[str, Any]:
     """Repair any torn trailing line under run_lock, append one JSONL event with fsync, and return it."""
     kind = _event_type(event)
     if event.get("run_id", run_id) != run_id:
         raise LedgerError("BAD_EVENT", "Event run_id does not match its ledger")
     record = {**event, "run_id": run_id}
-    serialized = (json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    serialized = None if kind == "round_finished" else _serialize_event(record)
     path = run_log_path(repo_dir, run_id)
     with run_lock(repo_dir, run_id):
         created = not path.exists()
@@ -195,7 +201,9 @@ def append_event(repo_dir: str | Path, run_id: str, event: Dict[str, Any]) -> Di
             events, end = _read_lines(stream)
             if kind == "run_created" and events:
                 raise LedgerError("RUN_ALREADY_CREATED", f"Run {run_id} already exists")
-            project_run([*events, record])
+            _apply_event(_project_events(events), record, compact_finish=True)
+            if serialized is None:
+                serialized = _serialize_event(record)
             if stream.seek(0, os.SEEK_END) != end:
                 stream.truncate(end)
                 os.fsync(stream.fileno())
@@ -244,7 +252,59 @@ def _clear_staged(slice_state: dict) -> None:
     slice_state.update(staged_oid=None, staged_round_id=None, touched_paths=[])
 
 
-def _apply_slice_event(run: dict, kind: str, event: dict) -> None:
+def _decoded_receipt(receipt):
+    if isinstance(receipt, str):
+        try:
+            return json.loads(receipt)
+        except ValueError:
+            pass
+    return receipt
+
+
+def _receipt_fields(receipt):
+    payload = _decoded_receipt(receipt)
+    if not isinstance(payload, dict):
+        return {}
+    return {field: payload[key] for field, key in _RECEIPT_FIELDS.items() if key in payload}
+
+
+def _compact_round_finish(record, started):
+    for key in _ROUND_START_FIELDS:
+        if key in record and key in started and record[key] == started[key]:
+            del record[key]
+    expanded = [record]
+    if isinstance(record.get("turn"), dict):
+        record["turn"] = record["turn"].copy()
+        expanded.append(record["turn"])
+    for fields in expanded:
+        raw = fields.get("raw_text")
+        if isinstance(raw, str):
+            if raw and record.get("worker_receipt") is None:
+                record["worker_receipt"] = raw
+            if not raw or _decoded_receipt(raw) == _decoded_receipt(record.get("worker_receipt")):
+                del fields["raw_text"]
+    for key, value in _receipt_fields(record.get("worker_receipt")).items():
+        if all(fields.get(key, value) == value for fields in expanded):
+            for fields in expanded:
+                fields.pop(key, None)
+
+
+def _merge_round_finish(started, finished):
+    started.update((key, value) for key, value in finished.items() if key != "type")
+    turn = started.get("turn")
+    derived = _receipt_fields(started.get("worker_receipt"))
+    if isinstance(turn, dict):
+        turn = turn.copy()
+        started["turn"] = turn
+        derived.update((key, turn[key]) for key in _RECEIPT_FIELDS if key in turn)
+    for key, value in derived.items():
+        started.setdefault(key, value)
+    if isinstance(turn, dict):
+        for key in _RECEIPT_FIELDS.keys() & started.keys():
+            turn.setdefault(key, started[key])
+
+
+def _apply_slice_event(run: dict, kind: str, event: dict, *, compact_finish: bool) -> None:
     slice_id = _identifier(event.get("slice_id"))
     slices = run["slices"]
     if kind == "slice_created":
@@ -268,19 +328,25 @@ def _apply_slice_event(run: dict, kind: str, event: dict) -> None:
         round_id = _identifier(event.get("round_id"))
         if state["active_round_id"] is not None or any(row["round_id"] == round_id for row in state["rounds"]):
             raise LedgerError("BAD_EVENT", f"Cannot start round {round_id} for slice {slice_id}")
-        state["rounds"].append(event)
+        state["rounds"].append(event.copy())
         state["active_round_id"] = round_id
+        if event.get("backend") is not None:
+            state["backend"] = event["backend"]
     elif kind == "round_finished":
         round_id = _identifier(event.get("round_id"))
         if state["active_round_id"] != round_id:
             raise LedgerError("BAD_EVENT", f"Round {round_id} is not active for slice {slice_id}")
-        state["rounds"][-1].update((key, value) for key, value in event.items() if key != "type")
+        started = state["rounds"][-1]
+        if compact_finish:
+            _compact_round_finish(event, started)
+        _merge_round_finish(started, event)
         state["active_round_id"] = None
         head = event.get("head_sha")
         if isinstance(head, str) and head and head != state["head_sha"]:
             _clear_staged(state)
             state["head_sha"] = head
-        state.update((key, event[key]) for key in ("session_id", "compaction_extensions") if event.get(key) is not None)
+        state.update((key, event[key]) for key in ("backend", "session_id", "compaction_extensions")
+                     if event.get(key) is not None)
     elif kind == "slice_staged":
         state.update(
             staged_oid=event["staged_oid"] if "staged_oid" in event else event["pinned_oid"],
@@ -293,6 +359,35 @@ def _apply_slice_event(run: dict, kind: str, event: dict) -> None:
                      active_round_id=None, compaction_extensions=0)
         if "wt_real" in event:
             state["wt_real"] = event["wt_real"]
+
+
+def _apply_event(run: dict, event: dict, *, compact_finish: bool = False) -> Dict[str, Any]:
+    kind = _event_type(event)
+    try:
+        if kind == "run_created" and not run:
+            return _created_run(event)
+        if not run or kind == "run_created" or event.get("run_id", run["run_id"]) != run["run_id"]:
+            raise LedgerError("BAD_EVENT", "Events must follow exactly one matching run_created")
+        if kind == "run_abandoned":
+            run["abandoned"] = True
+        elif kind == "batch_landing_prepared":
+            run["pending_landing"] = event
+        elif kind == "batch_landed":
+            run["landed"] = event
+            run["pending_landing"] = None
+        else:
+            _apply_slice_event(run, kind, event, compact_finish=compact_finish)
+    except KeyError as exc:
+        raise LedgerError("BAD_EVENT", f"{kind} is missing field {exc.args[0]}") from exc
+    return run
+
+
+def _project_events(events: List[Dict[str, Any]]) -> Dict[str, Any]:
+    # Keep event payloads shared during validation. Only projection-owned containers are mutated.
+    run: Dict[str, Any] = {}
+    for event in events:
+        run = _apply_event(run, event)
+    return run
 
 
 def project_run(events: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -328,27 +423,7 @@ def project_run(events: List[Dict[str, Any]]) -> Dict[str, Any]:
       }
     }
     """
-    run: Dict[str, Any] = {}
-    for raw_event in events:
-        kind = _event_type(raw_event)
-        event = deepcopy(raw_event)
-        try:
-            if kind == "run_created" and not run:
-                run = _created_run(event)
-            elif not run or kind == "run_created" or event.get("run_id", run["run_id"]) != run["run_id"]:
-                raise LedgerError("BAD_EVENT", "Events must follow exactly one matching run_created")
-            elif kind == "run_abandoned":
-                run["abandoned"] = True
-            elif kind == "batch_landing_prepared":
-                run["pending_landing"] = event
-            elif kind == "batch_landed":
-                run["landed"] = event
-                run["pending_landing"] = None
-            else:
-                _apply_slice_event(run, kind, event)
-        except KeyError as exc:
-            raise LedgerError("BAD_EVENT", f"{kind} is missing field {exc.args[0]}") from exc
-    return run
+    return deepcopy(_project_events(events))
 
 
 def load_run_state(repo_dir: str | Path, run_id: str) -> Dict[str, Any]:
@@ -361,7 +436,7 @@ def load_run_state(repo_dir: str | Path, run_id: str) -> Dict[str, Any]:
             events = []
         if not events:
             raise LedgerError("RUN_NOT_FOUND", f"No run ledger for {run_id}")
-        return project_run(events)
+        return _project_events(events)
 
 
 def validate_slice_spec(spec: Any, *, require_runnable: bool = False) -> tuple[Dict[str, Any], List[str]]:
@@ -390,10 +465,12 @@ def validate_slice_spec(spec: Any, *, require_runnable: bool = False) -> tuple[D
             raise LedgerError("BAD_SLICE_SPEC", f"{key} must be a list of non-empty strings")
     if "scope" in normalized and not isinstance(normalized["scope"], dict):
         raise LedgerError("BAD_SLICE_SPEC", "scope must be a JSON object")
+    if normalized.get("scope") == {}:
+        del normalized["scope"]
     try:
         if "context_refs" in normalized:
             normalized["context_refs"] = [normalize_rel_repo_path(path) for path in normalized["context_refs"]]
-        if normalized.get("scope"):
+        if "scope" in normalized:
             validate_scope(normalized["scope"])
     except schema.SchemaError as exc:
         raise LedgerError("BAD_SLICE_SPEC", exc.message) from exc
