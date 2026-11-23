@@ -657,7 +657,8 @@ def build_atlas_graph(workspace: str, parsed_rows: List[Dict[str, str]]) -> Dict
     """Return the atlas graph contract for the panel.
 
     Contract (all paths repository-relative, never absolute):
-      layers: [{id: "L0".."L5", label, why, ai_named}]  2~6 layers when there are edges
+      layers: [{id: "L0".."L5", label, why, ai_named}]  top = entry, bottom = leaves
+        2~6 layers when there are edges. A nonempty graph without edges uses one layer.
       nodes:  [{id, label, tag, layer, only_does, never_does, path, hot, active_goal, unmapped}]
       edges:  [{from, to}]  caller -> callee
       pruned_count: int, source_mode: "hybrid" | "code_only" | "doc_only"
