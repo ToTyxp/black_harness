@@ -1,18 +1,21 @@
 """Inspect visible shell words without evaluating shell or interpreter code."""
 
 import os
+from pathlib import Path
 import re
 import shlex
+import shutil
 
 from .policy import (
-    COORDINATOR_ONLY_SINGLE, COORDINATOR_ONLY_SUBCMDS, CREDENTIAL_BASENAMES, HOST_COMMANDS, home_path,
+    BBX_ASK_SUBCMDS, BBX_AUTO_ALLOW_SUBCMDS, BBX_READ_ONLY_SUBCMDS, COORDINATOR_ONLY_SINGLE,
+    COORDINATOR_ONLY_SUBCMDS, CREDENTIAL_BASENAMES, HOST_COMMANDS, home_path, trusted_bbx_scripts,
 )
 
 # Complete quotes are atomic. A stray quote does not hide later separators.
 _TOKEN = re.compile(
     r"(?P<comment>(?<![^\s;&|()\n])#[^\n]*)"
     r"|(?P<redirect>&>>?|\d*(?:<<<|<<-?|<>|>>|>\||[<>]&|[<>]))"
-    r"|(?P<boundary>&&|\|\||[;|\n])"
+    r"|(?P<boundary>&&|\|\||[;&|()\n])"
     r"""|(?P<word>(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\x60[^\x60]*\x60|\\[\s\S]|[^\s;|&<>()'"\x60\\])+)"""
     r"""|(?P<other>[&()'"\x60\\])"""
 )
@@ -164,6 +167,134 @@ def extract_script_command(cmd: str, script_names) -> list[str]:
     argv = _command_arguments(words)
     name = os.path.basename(argv[0]) if argv else ""
     return [name, *argv[1:]] if name in script_names else []
+
+
+def _literal_words(source, home):
+    if re.search(r"[\x00-\x08\x0a-\x1f\x7f]", source):
+        return []
+    words = []
+    for token in _TOKEN.finditer(source):
+        raw = token[0]
+        if token.lastgroup != "word" or re.search(r"[$`\\*?\[\]{}]", raw):
+            return []
+        value = _word(raw)
+        words.append(home_path(value, home) if raw.startswith("~/") else value)
+    return words
+
+
+def _trusted_bbx_argv(source, cwd, home):
+    words = _literal_words(source, home)
+    if not words:
+        return []
+    program = Path(words[0])
+    if _PYTHON.fullmatch(program.name):
+        if "/" in words[0] and os.path.realpath(os.path.join(cwd, words[0])) not in {
+            os.path.realpath(path) for path in ("/usr/bin/python3", shutil.which(program.name) or "/usr/bin/python3")
+        }:
+            return []
+        words = words[1:]
+        while words and re.fullmatch(r"-[BEISs]+", words[0]):
+            words = words[1:]
+        if words[:1] == ["--"]:
+            words = words[1:]
+    elif "/" not in words[0]:
+        return []
+    if not words or not words[0] or words[0].startswith("-"):
+        return []
+    try:
+        script = Path(cwd, words[0]).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return []
+    if script.is_file() and script in trusted_bbx_scripts(home):
+        return ["bbx.py", *words[1:]]
+    return []
+
+
+def _gc_applies(args):
+    return any(len(option) > 2 and "--apply".startswith(option)
+               for word in args for option in [word.partition("=")[0]])
+
+
+def is_trusted_coordinator_bbx_command(source: str, cwd: str, *, home=None) -> bool:
+    argv = _trusted_bbx_argv(source, cwd, Path.home() if home is None else home)
+    return len(argv) > 1 and argv[1] in BBX_AUTO_ALLOW_SUBCMDS and (
+        argv[1] != "gc" or not _gc_applies(argv[2:])
+    )
+
+
+def _bbx_path_options(args):
+    """Read both long-option forms, including prefixes argparse may accept."""
+    known = {"repo": ("--repo", "--repo-dir"), "wt": ("--wt", "--wt-dir", "--worktree")}
+    selected = {}
+    positionals = []
+    tokens = iter(args)
+    for arg in tokens:
+        option, equal, value = arg.partition("=")
+        if arg == "--":
+            positionals.extend(tokens)
+            break
+        if not option.startswith("--"):
+            if not option.startswith("-"):
+                positionals.append(arg)
+            continue
+        slot = next((key for key, flags in known.items() if any(flag.startswith(option) for flag in flags)), None)
+        if slot is not None:
+            value = value if equal else next(tokens, "")
+            if slot in selected or not value or value.startswith("-"):
+                return None, []
+            selected[slot] = value
+    return selected, positionals
+
+
+def _has_bbx_operand(source, cwd, home):
+    visible = re.search(r"(?<![\w.])bbx\.py(?![\w.])", source)
+    if visible and not _literal_words(source, home):
+        return True
+    for argv, operands in split_flat_commands(source):
+        if any(os.path.basename(os.path.join(cwd, word)) == "bbx.py"
+               or os.path.basename(os.path.realpath(os.path.join(cwd, word))) == "bbx.py"
+               for word in argv[:1]):
+            return True
+        # Compound forms and interpreters with inline commands are ineligible for locked execution.
+        if visible and operands and (
+            not argv or os.path.basename(argv[0]) in _SHELLS | _WRAPPERS | {"!"}
+            or _PYTHON.fullmatch(os.path.basename(argv[0]))
+        ):
+            return True
+    return False
+
+
+def locked_bbx_command_denial(source, cwd, lock, *, home=None):
+    home = Path.home() if home is None else home
+    argv = _trusted_bbx_argv(source, cwd, home)
+    if not argv and not _has_bbx_operand(source, cwd, home):
+        return ""
+    if len(argv) < 2 or not lock or lock.get("role") not in {"worker", "reviewer", "squad_lead"}:
+        return "BBX execution requires a trusted direct command and an authenticated role."
+    subcommand, args = argv[1], argv[2:]
+    if subcommand in BBX_ASK_SUBCMDS or (subcommand == "gc" and _gc_applies(args)):
+        return "Batch initialization, spec changes, child merges and applied GC require the coordinator."
+    if subcommand not in BBX_AUTO_ALLOW_SUBCMDS or (
+        subcommand not in BBX_READ_ONLY_SUBCMDS and lock["role"] != "squad_lead"
+    ):
+        return "The locked role cannot execute this BBX subcommand."
+    repo, wt = (lock.get(key) for key in ("repo", "wt"))
+    if not repo or not wt or not all(os.path.isabs(path) and os.path.isdir(path) for path in (repo, wt)):
+        return "BBX execution requires both repository and worktree in the lock."
+    repo, wt, cwd = map(os.path.realpath, (repo, wt, cwd))
+    if cwd not in {repo, wt}:
+        return "BBX command cwd differs from the locked repository and worktree."
+    selected, positionals = _bbx_path_options(args)
+    if selected is None or any(
+        os.path.realpath(os.path.join(cwd, path)) != {"repo": repo, "wt": wt}[slot]
+        for slot, path in selected.items()
+    ):
+        return "BBX repository or worktree argument differs from the lock."
+    for item in positionals:
+        resolved = os.path.realpath(os.path.join(cwd, item))
+        if (os.path.isabs(item) or os.path.isdir(resolved)) and resolved not in {repo, wt}:
+            return "BBX positional path differs from the locked repository and worktree."
+    return ""
 
 
 def git_subcommand(args: list[str]) -> str:

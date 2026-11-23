@@ -25,7 +25,7 @@ VALID_ACTIONS = {
     "run_command", "read_tool", "edit_tool", "subagent_tool", "deny_locked_tool",
     "recast_notes_written", "recast_worktree", "sol_worker_run", "astra_worker_run",
     "reviewer_run", "plan_audit_run", "pool_probe", "render_receipt", "squad_lead_run", "agile_land",
-    "child_create", "stage_agile", "land_batch", "child_merge", "salvage_steps",
+    "child_create", "stage_agile", "land_batch", "child_merge", "salvage_steps", "batch_init",
     "stop_no_tool_call", "stop_error", "stop_user_canceled", "stop_max_invocations", "stop_other", "other_tool",
 }
 
@@ -151,6 +151,7 @@ def _map_stop_reason_to_enum_action(term_reason: str) -> str:
 
 
 SCRIPT_COMPONENTS = {
+    "bbx.py": "worktree",
     "codex-bridge.sh": "codex_bridge",
     "worktree.sh": "worktree",
     "verify-module.sh": "verify_module",
@@ -185,6 +186,29 @@ def post_tool_diagnostic(response):
     return next((text[:4096] for value in values if isinstance(value, str) and (text := value.strip())), "")
 
 
+def _classify_bbx_command(argv):
+    subcommand = argv[1] if len(argv) > 1 else ""
+    options = argv[2:]
+    if subcommand == "run":
+        backend = next((arg for arg in options if arg in ("sol", "astra")), "sol")
+        for index, arg in enumerate(options):
+            option, equal, value = arg.partition("=")
+            if option in ("--backend", "--model"):
+                backend = value if equal else next(iter(options[index + 1:index + 2]), "")
+                break
+        if backend in ("sol", "astra"):
+            return "codex_bridge", f"{backend}_worker_run"
+    if subcommand in ("review", "plan-audit", "run-plan-audit"):
+        action = "plan_audit_run" if subcommand != "review" or {"--plan", "--plan-audit"} & set(options) else "reviewer_run"
+        return "codex_bridge", action
+    if subcommand == "probe":
+        return "codex_bridge", "pool_probe"
+    return "worktree", {
+        "child-create": "child_create", "stage": "stage_agile", "land-batch": "land_batch",
+        "merge-main": "child_merge", "recast": "recast_worktree", "batch-init": "batch_init",
+    }.get(subcommand, "run_command")
+
+
 def classify_post_tool(tool_name: str, args: dict, err_str: str, reported_exit=None) -> tuple[str, str, int, bool, str]:
     err_str = err_str or ""
     if type(reported_exit) is int:
@@ -201,11 +225,13 @@ def classify_post_tool(tool_name: str, args: dict, err_str: str, reported_exit=N
         act = "squad_lead_run"
 
     if tool_name == "run_command":
-        argv = extract_script_command(str(args.get("CommandLine") or ""), SCRIPT_COMPONENTS)
+        argv = extract_script_command(str(args.get("CommandLine") or args.get("commandline") or ""), SCRIPT_COMPONENTS)
         if argv:
             comp = SCRIPT_COMPONENTS[argv[0]]
             subcommand = argv[1] if len(argv) > 1 else ""
-            if comp == "codex_bridge":
+            if argv[0] == "bbx.py":
+                comp, act = _classify_bbx_command(argv)
+            elif comp == "codex_bridge":
                 if subcommand in ("run-worker", "resume-worker") and argv[2:3] in (["sol"], ["astra"]):
                     act = f"{argv[2]}_worker_run"
                 elif subcommand in ("run-reviewer", "resume-reviewer"):

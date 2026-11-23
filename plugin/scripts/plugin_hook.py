@@ -14,7 +14,10 @@ for source_dir in (PLUGIN_DIR, PLUGIN_DIR / "scripts", PLUGIN_DIR / "runtime"):
         sys.path.insert(0, str(source_dir))
 
 from guards.policy import authenticate_session, host_protected_roots, is_workspace_paused_fast
-from guards.shell_guard import expand_path, host_command_denial, path_forms, sensitive_path
+from guards.shell_guard import (
+    expand_path, host_command_denial, is_trusted_coordinator_bbx_command, locked_bbx_command_denial,
+    path_forms, sensitive_path,
+)
 from guards.shell_guard import host_removal as _host_removal
 
 from bbx_hook_events import (
@@ -68,7 +71,7 @@ def handle_pre_tool_use(payload: dict) -> None:
     tool_name = str(tool_call.get("name") or "")
     args = {key.lower(): value for key, value in (tool_call.get("args") or {}).items()}
     ws = primary_workspace(payload)
-    auth_kind, _, _ = authenticate_session(payload)
+    auth_kind, lock, _ = authenticate_session(payload)
     non_root = auth_kind != "coordinator"
 
     base_cwd = os.path.join(os.getcwd(), expand_path(str(payload.get("cwd") or ws or ".")))
@@ -82,12 +85,14 @@ def handle_pre_tool_use(payload: dict) -> None:
         paths.extend(expand_path(value.strip()) for value in values if isinstance(value, str) and value.strip())
 
     reason = ""
+    command = str(args.get("commandline") or "")
     if sensitive_path(raw_cwd, "", protected) or any(sensitive_path(p, raw_cwd, protected) for p in paths):
         reason = "Tool touches a protected path."
     elif tool_name == "run_command":
-        reason = host_command_denial(
-            str(args.get("commandline") or ""), raw_cwd, protected, non_root, home=os.path.expanduser("~")
-        )
+        if non_root:
+            reason = locked_bbx_command_denial(command, raw_cwd, lock)
+        if not reason:
+            reason = host_command_denial(command, raw_cwd, protected, non_root, home=os.path.expanduser("~"))
 
     if reason:
         reason = f"SUBAGENT_GUARD_DENY: {reason}"
@@ -104,7 +109,10 @@ def handle_pre_tool_use(payload: dict) -> None:
         )
         emit_json_and_exit({"decision": "deny", "reason": reason})
 
-    decision = "allow" if non_root or tool_name in COORDINATOR_AUTO_ALLOW_TOOLS else "ask"
+    auto_allow = tool_name in COORDINATOR_AUTO_ALLOW_TOOLS or (
+        tool_name == "run_command" and is_trusted_coordinator_bbx_command(command, raw_cwd)
+    )
+    decision = "allow" if non_root or auto_allow else "ask"
     emit_json_and_exit({"decision": decision})
 
 
