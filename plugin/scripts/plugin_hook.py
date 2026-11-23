@@ -13,10 +13,14 @@ for source_dir in (PLUGIN_DIR, PLUGIN_DIR / "scripts", PLUGIN_DIR / "runtime"):
     if str(source_dir) not in sys.path:
         sys.path.insert(0, str(source_dir))
 
-from guards.policy import authenticate_session, host_protected_roots, is_workspace_paused_fast
+from guards.policy import (
+    COORDINATOR_ONLY_SINGLE, HOST_COMMANDS, authenticate_session, host_protected_roots,
+    is_workspace_autopilot_fast, is_workspace_paused_fast,
+)
 from guards.shell_guard import (
-    expand_path, host_command_denial, is_trusted_coordinator_bbx_command, locked_bbx_command_denial,
-    path_forms, sensitive_path,
+    _SHELLS, _gc_applies, _path_operands, cd_destination, expand_path, host_command_denial,
+    is_trusted_coordinator_bbx_command, locked_bbx_command_denial, path_forms, sensitive_path,
+    split_flat_commands,
 )
 from guards.shell_guard import host_removal as _host_removal
 
@@ -26,6 +30,11 @@ from bbx_hook_events import (
 )
 
 QUOTA_ERROR = re.compile(r"\b(?:RESOURCE_EXHAUSTED|code\s*[:=]?\s*429)\b", re.I)
+AUTOPILOT_PROMPT = (
+    "[BBX Autopilot ON] 保留计划 Proceed 首锚点与 merge-main 尾锚点；"
+    "对带明确推荐倾向的常规中间决策，请直接在正文说明所选推荐方案并继续推进；"
+    "无推荐倾向的跨盒复用抉择正常调用 ask_question 交用户拍板。"
+)
 
 
 COORDINATOR_AUTO_ALLOW_TOOLS = SUBAGENT_READONLY_TOOLS | DIRECT_EDIT_TOOLS | {
@@ -66,6 +75,51 @@ PATH_ARGS = {
 }
 
 
+def handle_pre_invocation(payload: dict) -> None:
+    if authenticate_session(payload)[0] == "coordinator" and is_workspace_autopilot_fast(primary_workspace(payload)):
+        emit_json_and_exit({"injectSteps": [{"systemMessage": {"systemMessage": AUTOPILOT_PROMPT}}]})
+    emit_json_and_exit({})
+
+
+def recommended_answers(questions: object) -> list[str]:
+    if not isinstance(questions, list) or not questions:
+        return []
+    answers = []
+    for question in questions:
+        options = question.get("options") if isinstance(question, dict) else None
+        if not isinstance(options, list):
+            return []
+        answer = next((option for option in options if isinstance(option, str)
+                       and option.casefold().startswith("(recommended)")), None)
+        if answer is None:
+            return []
+        answers.append(answer)
+    return answers
+
+
+def autopilot_command_policy(command: str, cwd: str) -> tuple[str, bool]:
+    """Keep host escalations denied and landing commands subject to confirmation."""
+    confirm = False
+    for argv, operands in split_flat_commands(command):
+        words = [expand_path(word) for word in operands]
+        names = {os.path.basename(word) for word in words}
+        if names & (COORDINATOR_ONLY_SINGLE | {"merge-main"}) or ("gc" in words and _gc_applies(words)):
+            confirm = True
+        if not argv:
+            # Inline shell code is opaque to the flat command guard.
+            confirm |= bool(names & _SHELLS)
+            continue
+        program, *args = map(expand_path, argv)
+        program = os.path.basename(program)
+        if program in HOST_COMMANDS or (
+            program == "rm" and any(host_removal(path, cwd) for path in _path_operands(args))
+        ):
+            return "Host escalation or destructive removal requires manual execution.", False
+        if program == "cd":
+            cwd = os.path.join(cwd, cd_destination(args))
+    return "", confirm
+
+
 def handle_pre_tool_use(payload: dict) -> None:
     tool_call = payload.get("toolCall") or {}
     tool_name = str(tool_call.get("name") or "")
@@ -94,6 +148,12 @@ def handle_pre_tool_use(payload: dict) -> None:
         if not reason:
             reason = host_command_denial(command, raw_cwd, protected, non_root, home=os.path.expanduser("~"))
 
+    autopilot = (not reason and not non_root and tool_name in {"ask_question", "run_command"}
+                 and is_workspace_autopilot_fast(ws))
+    confirm = False
+    if autopilot and tool_name == "run_command":
+        reason, confirm = autopilot_command_policy(command, raw_cwd)
+
     if reason:
         reason = f"SUBAGENT_GUARD_DENY: {reason}"
         safe_emit(
@@ -108,6 +168,25 @@ def handle_pre_tool_use(payload: dict) -> None:
             raw_diag=f"[{tool_name}] {reason}",
         )
         emit_json_and_exit({"decision": "deny", "reason": reason})
+
+    if autopilot:
+        if tool_name == "run_command":
+            emit_json_and_exit({"decision": "ask" if confirm else "allow"})
+        answers = recommended_answers(args.get("questions"))
+        if answers:
+            safe_emit(
+                component="plugin_hook", action="autopilot_recommended", exit_code=0,
+                is_anomaly=False, anomaly_type="NONE", workspace=ws,
+                conversation_id=str(payload.get("conversationId") or ""),
+                transcript_path=str(payload.get("transcriptPath") or ""),
+            )
+            summary = "；".join(answers)
+            emit_json_and_exit({
+                "decision": "deny",
+                "reason": ("BBX_AUTOPILOT_RECOMMENDED: 全自动推荐模式已启用，已自动选择推荐项："
+                           f"{summary}。请在回复中简述所采纳项并直接继续执行。"),
+            })
+        emit_json_and_exit({"decision": "allow"})
 
     auto_allow = non_root or tool_name in COORDINATOR_AUTO_ALLOW_TOOLS or (
         tool_name == "run_command" and is_trusted_coordinator_bbx_command(command, raw_cwd)
@@ -177,7 +256,9 @@ def main() -> None:
         emit_json_and_exit({"decision": "allow"})
 
     event = str(payload.get("hookEventName") or "")
-    if event == "PreToolUse":
+    if event == "PreInvocation":
+        handle_pre_invocation(payload)
+    elif event == "PreToolUse":
         handle_pre_tool_use(payload)
     elif event == "PostToolUse":
         handle_post_tool_use(payload)

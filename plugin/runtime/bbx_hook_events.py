@@ -22,7 +22,7 @@ VALID_ANOMALY_TYPES = {
 }
 
 VALID_ACTIONS = {
-    "run_command", "read_tool", "edit_tool", "subagent_tool", "deny_locked_tool",
+    "run_command", "read_tool", "edit_tool", "subagent_tool", "deny_locked_tool", "autopilot_recommended",
     "recast_notes_written", "recast_worktree", "sol_worker_run", "astra_worker_run",
     "reviewer_run", "plan_audit_run", "pool_probe", "render_receipt", "squad_lead_run", "agile_land",
     "child_create", "stage_agile", "land_batch", "child_merge", "salvage_steps", "batch_init",

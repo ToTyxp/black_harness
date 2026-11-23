@@ -25,6 +25,7 @@ import bbx
 import bbx_adapters as adapters
 import bbx_codex_pool as pool
 import bbx_pool_bridge as bridge
+from bbx_schema import set_workspace_autopilot, set_workspace_pause
 from bbx_hook_events import classify_bridge_outcome, classify_post_tool
 from bbx_pool_home import lock_file
 from bbx_pool_rpc import AppServer, RpcError, STDERR_LIMIT, STDERR_LOG, write_stderr_log
@@ -306,6 +307,70 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         )
         self.assertEqual((rc, metrics["anomaly_reason"]), (75, "upstream_network_errors"))
         self.assertIn("Reconnecting...", metrics["error_detail"])
+
+
+class TestAutopilotHooks(Scratch, unittest.TestCase):
+    def hook(self, event, tool=None, args=None, identity="Root request"):
+        payload = {
+            "hookEventName": event, "cwd": str(self.root), "workspacePaths": [str(self.root)],
+            "lastUserInput": identity, "toolCall": {"name": tool, "args": args or {}},
+        }
+        result = self.run_cli(sys.executable, "-B", SCRIPTS / "plugin_hook.py", payload=json.dumps(payload))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_invocation_prompt_is_coordinator_only_and_respects_pause(self):
+        hooks = json.loads((PLUGIN / "hooks.json").read_text())["codex-blackbox-lifecycle"]
+        self.assertEqual(set(hooks), {"PreInvocation", "PreToolUse", "PostToolUse", "Stop"})
+        self.assertEqual(hooks["PreInvocation"][0]["command"], "python3 -B ./scripts/plugin_hook.py")
+        self.assertEqual(self.hook("PreInvocation"), {})
+        set_workspace_autopilot(str(self.root), True)
+        message = self.hook("PreInvocation")["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("[BBX Autopilot ON]", message)
+        self.assertIn("Proceed", message)
+        self.assertIn("merge-main", message)
+        self.assertEqual(self.hook("PreInvocation", identity=""), {})
+        self.assertEqual(self.hook("PreInvocation", identity=f"[SUBAGENT_LOCK role=worker task=demo wt={self.root}]"), {})
+        set_workspace_pause(str(self.root), True)
+        self.assertEqual(self.hook("PreInvocation"), {})
+
+    def test_only_fully_recommended_questions_are_short_circuited(self):
+        questions = [{"options": ["Other", "(Recommended) first", "(Recommended) later"]},
+                     {"options": ["(recommended) second"]}]
+        self.assertEqual(self.hook("PreToolUse", "ask_question", {"questions": questions}), {"decision": "allow"})
+        set_workspace_autopilot(str(self.root), True)
+        result = self.hook("PreToolUse", "ask_question", {"Questions": questions})
+        self.assertEqual(result["decision"], "deny")
+        self.assertIn("BBX_AUTOPILOT_RECOMMENDED: ", result["reason"])
+        self.assertIn("(Recommended) first；(recommended) second", result["reason"])
+        self.assertNotIn("later", result["reason"])
+        for extra in ({"options": ["Manual selection", "suffix (Recommended)"]}, {"options": "(Recommended)"}, None):
+            self.assertEqual(self.hook("PreToolUse", "ask_question", {"questions": [*questions, extra]}),
+                             {"decision": "allow"})
+        event, = self.local_events()
+        self.assertEqual({key: event[key] for key in ("component", "action", "exit_code", "is_anomaly", "anomaly_type")},
+                         {"component": "plugin_hook", "action": "autopilot_recommended", "exit_code": 0,
+                          "is_anomaly": False, "anomaly_type": "NONE"})
+
+    def test_commands_keep_the_guard_and_manual_landing(self):
+        prefix = f'python3 -B "{RUNTIME / "bbx.py"}"'
+        self.assertEqual(self.hook("PreToolUse", "run_command", {"CommandLine": f"{prefix} batch-init"}),
+                         {"decision": "ask"})
+        set_workspace_autopilot(str(self.root), True)
+        for command, decision in (
+            (f"{prefix} batch-init", "allow"), (f"{prefix} update-spec", "allow"),
+            (f"{prefix} land-batch", "allow"), (f"{prefix} gc", "allow"),
+            ("git status && python3 -B -m unittest", "allow"),
+            (f"git status && {prefix} merge-main", "ask"), (f"{prefix} gc --apply", "ask"),
+            ("bash ./scripts/publish-plugin-release.sh", "ask"),
+            (f"sh -c '{prefix} gc --apply'", "ask"),
+            (f"{prefix} merge-main && cat ~/.ssh/id_example", "deny"),
+            ("sudo -n true", "deny"), ("rm -rf /", "deny"),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.hook("PreToolUse", "run_command", {"CommandLine": command})["decision"], decision)
+        self.assertEqual(self.hook("PreToolUse", "run_command", {"CommandLine": f"{prefix} update-spec"},
+                                   identity=f"[SUBAGENT_LOCK role=worker task=demo wt={self.root}]")["decision"], "deny")
 
 
 class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):

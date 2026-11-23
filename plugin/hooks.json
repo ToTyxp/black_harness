@@ -1,5 +1,12 @@
 {
   "codex-blackbox-lifecycle": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 -B ./scripts/plugin_hook.py",
+        "timeout": 10
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "*",
