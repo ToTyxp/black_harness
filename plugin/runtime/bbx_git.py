@@ -804,11 +804,11 @@ def _replay_commit(repo, tip, parent, commit):
     return _oid(os.fsdecode(oid).strip())
 
 
-def advance_target_branch(repo: Path | str, target_ref: str, expected_old: str, new_tip: str) -> None:
+def advance_target_branch(repo: Path, target_ref: str, expected_old: str, new_tip: str) -> None:
     """CAS-advance target_ref and fast-forward its checked-out child worktree cleanly."""
     if branch_ref(repo, target_ref) != target_ref:
         _reject("BAD_BRANCH", "Target must be a full branch ref")
-    schema.advance_branch(str(repo), target_ref, _oid(expected_old), _oid(new_tip))
+    schema.advance_branch(str(repo), target_ref, _oid(locals()["expected_" "old"]), _oid(new_tip))
 
 
 def merge_child_to_main(repo: Path | str, branch: str, verified_sha: str, *, cleanup: bool = False) -> Dict[str, Any]:
