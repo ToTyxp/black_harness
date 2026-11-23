@@ -23,20 +23,21 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | `unified-security-guards` | 统一收拢于 `plugin/guards/` 的全仓安全围栏（路径与命令红线、实路径防混淆代理人校验、Codex RPC 审批与 Git `Protected>Allowed`/2 MB/软链/Commit Trailer 交付围栏） | 不承接出站网络代理选路、不堆叠对抗式假沙箱解析 | `钩子 / 审批 / 提交链 -> 确定性放行或拦截` |
 | `bbx-global-schema` | 二态工作区状态（母仓暂停键归一化）、原子 JSON 写入、微卡片与 `BBX-Run/Slice/Round` Trailer 钩子入口，并向 `plugin/guards/git_fence.py` 转发暂存围栏 | 不发外部网络请求、不维护旧版 `v1` 双向信封自证校验 | `暂存区 / 提交信息 / 工作区状态 -> 确定性裁决` |
-| `bbx-core-runtime` | 四模块纯 Python 控制面（`bbx.py` 编排 CLI、`bbx_git.py` 物理克隆/重放/`sandbox-exec` 沙箱真实验测、`bbx_ledger.py` 追加式 JSONL 账本与三锁、`bbx_adapters.py` 后端无关工兵适配器） | 严禁直推 `refs/heads/main`、不把协议字段焊死在单一工兵上 | `切片规约 -> 单行 JSON / 3 秒看板 / 不可变账本 / 子分支与主干快进` |
-| `codex-pool-probe` | 按需常驻 `app-server` 复用会话、无总墙钟上限 + 工具感知空闲检测，驱动 `sol / astra / reviewer / plan-audit` | 不接管代理出站选路、不因静默单测误杀在途工具 | `适配器回合请求 -> 3 字段回执与本轮指标` |
+| `bbx-core-runtime` | 纯 Python 控制面（`bbx.py` 编排与 `atlas`/`autopilot`/`review --model` CLI、`bbx_git.py` 克隆重放/`bbx-step-git.sh`/一次性 CoW 审查副本与 `sandbox-exec` 验测、`bbx_ledger.py` 追加式账本、`bbx_adapters.py` 与 `CODE_REVIEW_PROMPT.md`） | 严禁直推 `refs/heads/main`、不把协议字段焊死在单一工兵上 | `切片规约 -> 单行 JSON / 看板 / 不可变账本 / 隔离审查与主干快进` |
+| `codex-pool-probe` | 按需常驻 `app-server` 复用会话、工具感知空闲看门狗与盒内验证子代理审批继承，支持 `sol / astra / reviewer / plan-audit` 及自由 `--model` 选模 | 不接管代理出站选路、不因静默单测误杀在途工具 | `适配器回合请求 -> 结构化回执/审查正文与本轮模型指标` |
 | `bbx-squad-lead-agent` | 按需上场的磁盘现场接盘与陌生模块探路专家：接管 `SPEC_INCOMPLETE`、中断、越界与验测失败切片并完成续跑、重铸或 `stage` | 常规齐单切片零介入、严禁亲手代改业务源码、严禁越权改 `verify_cmd` 或调用 `merge-main` | `失败/陌生切片现场 -> 修复交付 + staged_oid` |
-| `lifecycle-telemetry-hook` | 正向认证根会话与子代理锁绑定、保护私有凭证，`batch-init`/`update-spec`/`merge-main`/`gc --apply` 走人工确认，`run`/`land-batch` 自动放行并记录遥测 | `paused` 仅停采常规结果遥测，安全拦截持续生效 | `工具 / 会话事件 -> 放行或拒绝 + events/*.jsonl` |
-| `bbx-control-panel` | 常驻 `BBX Control` 侧车与 `/bbx-panel`：提供 `active / paused` 二态启停、`scan` 巡检，并由 `bbx_atlas.py` 与 `atlas_view.js` 基于真实 Git 代码与可选 `ARCHITECTURE.md` 生成分层拓扑活地图 | 不改写宿主 `config.json`、不外泄密钥或完整本地路径 | `侧车 / 斜杠指令 -> workspace_state.json + 面板` |
+| `lifecycle-telemetry-hook` | 由 `plugin_hook.py`、`bbx_hook_events.py` 与 `telemetry_store.py` 认证根会话与子代理锁、落地首尾双锚点 Autopilot（`PreInvocation` 提示 + 推荐项短路放行 + 尾锚点人工确认）并记录遥测 | `paused` 仅停采常规结果遥测，凭据与宿主机越权硬拦截始终生效 | `会话 / 工具事件 -> 放行或拦截 + events/*.jsonl` |
+| `bbx-control-panel` | 常驻 `BBX Control` 侧车与 `/bbx-panel`、`/bbx-auto`、`/bbx-map`：由 `bbx_ctl.py` 提供二态启停与 Autopilot 开关，由 `bbx_atlas.py`、`atlas_interfaces.py` 与 `atlas_view.js` 生成拓扑活地图与按需接口复用提醒 | 不改写宿主 `config.json`、不在 5 秒轮询热路径做重扫描、不外泄完整本地路径 | `侧车 / 斜杠指令 -> workspace_state.json + 拓扑接口视图` |
 | `codex-net-gateway` | 双回环口同协议探测 `SG/AU` 地域围栏、代次锁防竞态与 `SOCKS5h` 域名隧道转发 | 不解密 TLS、不放行明文 HTTP 或裸 IP / Fake-IP | `Codex CLI / Desktop -> 合规 SG/AU 代理上游` |
 | `desktop-proxy-switcher` | 母仓同源纳管、WAL + CAS 修订号事务切换、暂存编译重签安装桌面 `.app` | 不继承危险 `NO_PROXY`、不原位篡改签名包体 | `桌面交互 -> ~/.codex/.env + 网关选路策略` |
 | `plugin-release-publisher` | 从母仓 `main` 导出 `chmod a-w` 只读快照、强验三份规则白名单、切前排空旧池、原子切换全局软链、全链路失败回滚并支持 `--rollback <sha>` | 严禁从脏树或非 `main` 分支发布 | `母仓 refs/heads/main -> ~/.gemini/config/plugins/codex-blackbox` |
 | `scheduled-triage-mailer` | 游标增量扫描异常事件、无新异常零 API / 零邮件、白名单脱敏分诊与 SMTP 报警，配合 `resolve_ticket.py` 销账 | 绝不外发报错原文与本地路径、不后台自动改码 | `events/*.jsonl -> inbox.jsonl + 报警通知` |
+| `capture-compliance-auditor` | 基于 `scripts/bbx_capture/` 与 `bbx-capture-audit.py` 执行离线全流程排练与真实抓包合规审计（验证沙箱边界、子代理审批、隔离审查与发布红线） | 不介入日常线上热路径、不修改生产配置 | `排练或抓包会话 -> 结构化合规审计报告` |
 
 ## 3. 全局架构红线
 
-1. **三级分支铁律**：宿主主目录稳留 `main`；一切改码（含主控微手术与孙编队重放）统一在独立子工作区 `feat/*` 收口，唯独 `bbx.py merge-main` 纯快进合回 `main` 必经人类确认。
+1. **三级分支铁律**：宿主主目录稳留 `main`；一切改码（含主控微手术与孙编队重放）统一在独立子工作区 `feat/*` 收口，唯独 `bbx.py merge-main` 纯快进合回 `main` 必经人类确认（即使开启 `/bbx-auto` 首尾双锚点全自动模式亦不可绕过）。
 2. **源头零膨胀围栏**：大文件（`> 2 MB`）、本地数据库与模型权重在本地钩子与宿主落地审计双端拦死；未获派工显式授权，子智能体禁改根目录门面文档或在根新建散乱文件，临时探针限于 `.task-tmp/`。
-3. **双轨按需重装审查**：日常零自动双审；`/bbx-plan-max` 保留 Astra 单席手术刀审计划，代码级 `Astra × Carbon` 双席盲审必须经人类显式要求并二次确认范围与档位后在 `scratch/` 只读执行。
-4. **只读快照与统一围栏隔离**：运行态插件一律指向 `chmod -R a-w` 固定版本快照；全仓运行期与 Git 交付安全围栏统一收口于 `plugin/guards/`；隔离编码员与宿主 `verify_cmd` 验测均由 OS Seatbelt 物理隔离于凭据与 BBX 内部目录之外，只读审查复用内核 `bbx_readonly` 沙箱。
+3. **双轨按需审查与模型解绑**：日常零自动双审；`/bbx-plan-max` 保持 `bbx_readonly` 原地只读审计划，`bbx.py review --mode reviewer` 默认在系统临时目录一次性 APFS CoW 副本（`bbx_isolated`）中可执行验测并支持 `--model` 自由选模、审毕销毁副本零污染原仓；`Astra × Carbon` 双席盲审须经人类显式要求并二次确认范围与档位后在 `scratch/` 执行。
+4. **只读快照与统一围栏隔离**：运行态插件一律指向 `chmod -R a-w` 固定版本快照；全仓运行期与 Git 交付安全围栏统一收口于 `plugin/guards/`；隔离编码员、CoW 代码审查与宿主 `verify_cmd` 验测均由 OS Seatbelt 物理隔离于凭据与 BBX 内部目录之外，只读计划核验复用内核 `bbx_readonly` 沙箱。
 5. **合规出站围栏**：所有 Codex 会话强制经本机双回环网关校验 `SG/AU` 出口与 WSS 握手可用性，地域漂移即刻掐断存量连接。

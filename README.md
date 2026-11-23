@@ -6,14 +6,16 @@
 
 - **三级分支零污染并行与 OCC 乐观直发**：宿主机主目录稳留 `main` 支持多窗口并发；主控一次 `bbx.py batch-init`（经人工确认冻结切片与 `verify_cmd`）后后台并发 `bbx.py run --auto-stage`，先过 `git_fence` 再于 macOS `sandbox-exec` 断网只读沙箱真跑 `verify_cmd`，真绿直接落票清理（零子智能体开销），异常或陌生探路才按需唤起 `bbx-squad-lead` 接盘；仅最终 `bbx.py merge-main` 纯快进合回 `main` 需人工确认。
 - **不可变 JSONL 账本 + Commit Trailers + 薄工兵适配器**：以 `.git/bbx/runs/<run_id>.jsonl` 与 `BBX-Run / BBX-Slice / BBX-Round` 提交尾部标签取代碎片账本与官僚回执；协议层去 Codex 硬绑定（`backend` + 不透明 `session_id`），工兵实现隔离在 `bbx_adapters.py`。
-- **极简二态面板与按需审查**：常驻 `BBX Control` 侧车聚焦 `active / paused` 二态启停与模块总图；保留 `/bbx-plan-max` 单席手术刀审计划与人工二次确认 `Astra × Carbon` 双席盲审。
+- **极简控制面、轻量拓扑接口地图与灵活审查**：常驻 `BBX Control` 侧车聚焦 `active / paused` 二态启停、首尾双锚点 `Autopilot` 开关与分层黑盒总图；`bbx.py atlas` 按需投影跨盒拓扑与公开接口签名生成非强制复用提醒；`/bbx-plan-max` 保持原地只读审计划，`bbx.py review --mode reviewer` 支持在一次性 APFS CoW 隔离副本中真跑验测并通过 `--model` 自由选用任意 Codex 模型。
 
 ## 人工斜杠入口
 
 | 命令 | 用途 | 入口 |
 | :--- | :--- | :--- |
-| **`/bbx-panel`** | 打开 `BBX Control` 面板（兼容口令「启动/打开 BBX」），切换 `pause / resume` 或触发 `scan` 巡检 | [SKILL.md](plugin/skills/bbx-panel/SKILL.md) · [bbx_ctl.py](plugin/scripts/bbx_ctl.py) |
-| **`/bbx-plan-max`** | 按需唤醒只读 Astra 单席核验实施计划（`🔴 feasibility_gaps` + `🔵 horizon_tradeoffs`） | [SKILL.md](plugin/skills/bbx-plan-max/SKILL.md) · [bbx.py](plugin/runtime/bbx.py) |
+| **`/bbx-panel`** | 打开 `BBX Control` 面板（兼容口令「启动/打开 BBX」），切换 `pause / resume`、`Autopilot` 或触发 `scan` 巡检 | [SKILL.md](plugin/skills/bbx-panel/SKILL.md) · [bbx_ctl.py](plugin/scripts/bbx_ctl.py) |
+| **`/bbx-auto`** | 开启/关闭工作区首尾双锚点全自动推荐模式（保留计划 `Proceed` 与 `merge-main` 确认，中间推荐决策自动推进） | [SKILL.md](plugin/skills/bbx-auto/SKILL.md) · [plugin_hook.py](plugin/scripts/plugin_hook.py) |
+| **`/bbx-map`** | 诊断并将旧仓库一键升级对齐至新版黑盒拓扑与公开接口地图（同步 `ARCHITECTURE.md` 与面板缓存） | [SKILL.md](plugin/skills/bbx-map/SKILL.md) · [atlas_interfaces.py](plugin/scripts/atlas_interfaces.py) |
+| **`/bbx-plan-max`** | 按需唤醒只读单席核验实施计划（`🔴 feasibility_gaps` + `🔵 horizon_tradeoffs`） | [SKILL.md](plugin/skills/bbx-plan-max/SKILL.md) · [bbx.py](plugin/runtime/bbx.py) |
 
 ## 模型继承机制
 
