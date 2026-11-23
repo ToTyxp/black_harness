@@ -347,19 +347,21 @@ print('source readable, TMPDIR writable, and protected operations denied')
     def test_checkout_checks_the_final_target_of_every_symlink(self):
         (self.repo / "first").symlink_to("second")
         (self.repo / "second").symlink_to("source.txt")
-        git(self.repo, "add", "first", "second")
+        (self.repo / "root-link").symlink_to("./")
+        git(self.repo, "add", "first", "second", "root-link")
         git(self.repo, "commit", "-qm", "internal symlink chain")
         valid = self.root / "valid"
         valid.mkdir()
         bbx_git._write_checkout(self.repo, "HEAD", valid)
         self.assertEqual((valid / "first").read_text(), "pinned content\n")
+        self.assertEqual((valid / "root-link").resolve(strict=True), valid)
 
         (self.repo / "second").unlink()
         (self.repo / "second").symlink_to("../outside")
         git(self.repo, "commit", "-qam", "change final symlink target")
         invalid = self.root / "invalid"
         invalid.mkdir()
-        with self.assertRaises(bbx_schema.SchemaError) as raised:
+        with self.assertRaisesRegex(bbx_schema.SchemaError, r"leaves the tree: (first|second)$") as raised:
             bbx_git._write_checkout(self.repo, "HEAD", invalid)
         self.assertEqual(raised.exception.code, "VERIFY_CHECKOUT_REJECT")
 

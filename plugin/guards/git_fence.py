@@ -85,7 +85,7 @@ def check_checkout_symlinks(checkout: Path) -> None:
                 target = path.resolve()
         except (OSError, RuntimeError) as exc:
             raise SchemaError("VERIFY_CHECKOUT_REJECT", f"Unresolvable checkout symlink: {path.relative_to(checkout)}") from exc
-        if target == root or not target.is_relative_to(root):
+        if not target.is_relative_to(root):
             raise SchemaError("VERIFY_CHECKOUT_REJECT", f"Checkout symlink leaves the tree: {path.relative_to(checkout)}")
 
 
