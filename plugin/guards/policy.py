@@ -41,8 +41,8 @@ def review_sandbox_cwd(cwd):
 def review_approval_paths_within_checkout(cwd, operation, *, home):
     from .pool_approval import _requested_paths
     from .shell_guard import (
-        cd_destination, dynamic_cd_target, has_command_substitution, is_and_chain, path_forms, split_flat_commands,
-        within,
+        cd_destination, dynamic_cd_target, has_command_substitution, has_direct_cd_chain, path_forms,
+        split_flat_commands, within,
     )
 
     def contained(path, base):
@@ -56,7 +56,7 @@ def review_approval_paths_within_checkout(cwd, operation, *, home):
         return False
 
     locations = set(path_forms(initial, cwd))
-    and_chain = is_and_chain(command)
+    direct_chain = has_direct_cd_chain(command)
     for argv, operands in split_flat_commands(command):
         if any(not contained(path, current)
                for path in operands if path and "://" not in path for current in locations):
@@ -68,8 +68,8 @@ def review_approval_paths_within_checkout(cwd, operation, *, home):
             destinations = {path for current in locations for path in path_forms(target, current)}
             if any(not contained(path, cwd) for path in destinations):
                 return False
-            # Outside a flat && chain a later segment can run after a skipped or failed cd.
-            locations = destinations if and_chain else locations | destinations
+            # An indirect or skipped cd can leave the shell in its previous directory.
+            locations = destinations if direct_chain else locations | destinations
     return True
 
 

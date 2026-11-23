@@ -978,6 +978,7 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
                 (work, "cd one && cd two && cat ../../README.md", "green"),
                 (nested, "cd .. && cd .. && cat ../outside.txt", "red"),
                 (work, "cd missing; cat ../outside.txt", "red"),
+                (work, "python3 tool/cd one && cat ../outside.txt", "red"),
                 (work, "cd link && cd .. && cat ../outside.txt", "red"),
                 (work, "cd one/* && ls", "red"),
                 (work, 'cd "$DIRECTORY" && ls', "red"),
