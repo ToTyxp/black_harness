@@ -33,7 +33,7 @@ python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py review <repo> 
 
 1. 明确放行后用 `bbx.py child-create` 建独立子工作区。按无重叠的写入范围组织切片，由用户通过一次 `ask` 批准切片与 `verify_cmd`，再调用一次 `bbx.py batch-init` 冻结批次。
 2. 每片后台并发执行 `bbx.py run --auto-stage`，全程自动 `allow`。引擎先过 `git_fence` 再经 `sandbox-exec` 实跑冻结的验测命令，实测通过自动落票并清理。仅在 `SPEC_INCOMPLETE`、陌生模块需探路、异常中断、门禁或验测失败时唤 `bbx-squad-lead`。
-3. 全批取得 `staged_oid` 后调用一次 `bbx.py land-batch`。审全局 diff、跑全仓验收和漂移对账，高风险批次加一次整批 `bbx.py review`。
+3. 全批取得 `staged_oid` 后调用一次 `bbx.py land-batch`。依 `WORKFLOWS.md` 的合流规则审全局 diff、清理冗余，再按变更面做相称验收并核对主干漂移。
 4. 在聊天正文直白总结改动、清理内容与实测结果，再请用户确认 `verified_sha`，获批后调用 `bbx.py merge-main` 快进合回主干。
 
 `/learn` 和会话纠偏先记入工作区本地 `LEARNINGS.md`，与 `TODO.md`、`IDEAS.md` 一起用 `.git/info/exclude` 隔离，平时按需读取。获用户明确授权才提炼合入项目根 `AGENTS.md` 或更新规则，合入后清理已吸收条目。细则见 `GEMINI.md`。

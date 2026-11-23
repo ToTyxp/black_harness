@@ -71,6 +71,30 @@ class V9PromptContractTests(unittest.TestCase):
                 self.assertEqual(positions, sorted(positions), "OCC steps must appear in execution order")
                 self.assertLess(doc.index("git_fence"), doc.index("sandbox-exec"))
 
+    def test_batch_acceptance_is_proportionate_to_the_changes(self):
+        for name in ("charter", "workflows"):
+            doc = self.docs[name]
+            with self.subTest(prompt=PROMPTS[name]):
+                self.assertIn("按变更面做相称验收", doc)
+                local = next((line for line in doc.splitlines() if "单切片或局部改动" in line), "")
+                for token in (
+                    "未跨模块", "未涉及公开契约、共享接口、依赖或构建配置",
+                    "变更文件增量检查", "类型检查", "受影响单测", "适用的 E2E", "沿用宿主刚通过且仍适用",
+                ):
+                    self.assertIn(token, local)
+                full = next((line for line in doc.splitlines() if "跨模块改动" in line), "")
+                for token in ("公开契约", "共享接口", "依赖", "构建配置", "多切片合流", "全仓单测、门禁、构建"):
+                    self.assertIn(token, full)
+                self.assertIn("高风险批次加一次整批 `bbx.py review`", doc)
+                after_merge = doc.partition("bbx.py merge-main")[2]
+                self.assertRegex(after_merge, r"`git rebase main`[^\n]+重跑全仓单测、门禁、构建[^\n]+核对主干漂移")
+
+    def test_plan_delegates_batch_acceptance_to_workflows(self):
+        plan = self.docs["plan"]
+        step = next((line for line in plan.splitlines() if line.startswith("3. 全批")), "")
+        for token in ("`bbx.py land-batch`", "`WORKFLOWS.md`", "变更面做相称验收", "核对主干漂移"):
+            self.assertIn(token, step)
+
     def test_planning_stays_read_only_until_explicit_release(self):
         for name in ("charter", "workflows", "plan"):
             doc = self.docs[name]

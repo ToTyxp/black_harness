@@ -65,12 +65,16 @@ python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py update-spec <r
    ```text
    python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py land-batch <repo> <run_id> --cleanup
    ```
-2. 在子工作区审全局 diff，用 `git diff --name-status <base>..HEAD` 检查顶层模块和公开入口。如有变化，局部更新 `README.md`、`ARCHITECTURE.md`。清理重复守卫、解析器、废弃代码和无用胶水，检查 `git status` 以拦住临时文件、大资产和密钥。跑全仓单测与适用的 E2E，高风险批次加一次整批 `bbx.py review`。有修正就重跑全仓验收和漂移对账，以通过验收的子分支 HEAD 为 `verified_sha`。
+2. 在子工作区审全局 diff，用 `git diff --name-status <base>..HEAD` 检查顶层模块和公开入口。如有变化，局部更新 `README.md`、`ARCHITECTURE.md`。清理重复守卫、解析器、废弃代码和无用胶水，检查 `git status` 以拦住临时文件、大资产和密钥。按变更面做相称验收。
+   - 单切片或局部改动未跨模块，也未涉及公开契约、共享接口、依赖或构建配置时，跑变更文件增量检查、类型检查、受影响单测和适用的 E2E。直接沿用宿主刚通过且仍适用的切片验测结果。
+   - 跨模块改动、公开契约、共享接口、依赖或构建配置变更，以及多切片合流，均跑全仓单测、门禁、构建和适用的 E2E。
+
+   高风险批次加一次整批 `bbx.py review`。有修正就按更新后的变更面重跑验收。核对主干漂移，以通过验收的子分支 HEAD 为 `verified_sha`。
 3. 先在聊天正文直白总结本轮改动、清理内容和实测结果，再请用户确认 `verified_sha`。获批后纯快进合回 `main`。
    ```text
    python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py merge-main <repo> feat/<slug> <verified_sha> --cleanup
    ```
-   收口期间主干不加锁。主干有推进或快进被拒时，在已合流的子工作区 `git rebase main`，解决冲突后重跑全仓验收和漂移对账，重新总结并请用户批准新的 `verified_sha`。
+   收口期间主干不加锁。主干有推进或快进被拒时，在已合流的子工作区 `git rebase main`，解决冲突后重跑全仓单测、门禁、构建和适用的 E2E，重新核对主干漂移，再总结并请用户批准新的 `verified_sha`。
 
 ## 5. 计划核验与代码审查
 
