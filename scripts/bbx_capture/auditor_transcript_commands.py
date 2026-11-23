@@ -8,6 +8,7 @@ import re
 from .auditor_commands import SHA_RE, command_parts, shell_commands
 from .auditor_input import obj, pick
 from .runtime_contract import policy, shell_guard
+from guards.bbx_cli_spec import parse_bbx_subcommand_args
 
 
 _VERIFIED = re.compile(r"\b(?:VERIFIED_SHA|VERIFY_SHA)=([a-fA-F0-9]{7,64})\b")
@@ -53,7 +54,7 @@ def bbx_command(command):
 
 
 def _bbx_operation(action, args):
-    options, operands = shell_guard.bbx_command_operands(args, allow_abbreviations=True)
+    options, operands = parse_bbx_subcommand_args(action, args)
     if options is None or (action != "probe" and not operands):
         return None
     data = {"repo": operands[0]} if operands else {}

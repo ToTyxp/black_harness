@@ -1,22 +1,5 @@
 #!/usr/bin/env python3
-"""BBX V9.0 unified control-plane CLI (single-line JSON stdout, exit 0/1).
-
-Subcommands:
-  child-create <repo> <branch>
-  batch-init   <repo> --branch <feat/*> --goal <str> [--run-id <id>] (--slices <json_or_-> | --slices-file <path>)
-  run          <repo> <run_id> <slice_id> [--backend codex] [--tier sol|astra] [--auto-stage]
-               [--continue] [--note <str>] [--findings <json_or_->] [--expect-round <rN>]
-  update-spec  <repo> <run_id> <slice_id> --patch <json_or_->
-  stage        <repo> <run_id> <slice_id> [--cleanup]
-  recast       <repo> <run_id> <slice_id> [--reason <str>]
-  land-batch   <repo> <run_id> [--cleanup]
-  merge-main   <repo> <branch> <verified_sha> [--cleanup]
-  review       <repo> --prompt <file> [--out <file>] [--mode reviewer|plan-audit]
-               [--effort low|medium|high|xhigh|max] [--session <sid>] [--backend codex]
-  probe        [--backend codex] [--stats]
-  status       <repo> [run_id]
-  gc           <repo> [--apply]
-"""
+"""BBX V9.0 unified control-plane CLI (single-line JSON stdout, exit 0/1)."""
 
 from __future__ import annotations
 
@@ -43,6 +26,7 @@ from bbx_adapters import DEFAULT_BACKEND, TurnRequest, TurnResult, format_board,
 from bbx_pool_bridge import receipt_git_stat
 from bbx_pool_home import write_private
 from bbx_schema import MODULE_ID_RE
+from guards.bbx_cli_spec import build_bbx_parser
 
 _WORKER_RULES = Path(__file__).resolve().parent / "prompts" / "WORKER_AGENTS.md"
 
@@ -632,54 +616,20 @@ def _status(args):
 
 
 def _parser():
-    parser = JsonParser(description=__doc__.splitlines()[0])
-    commands = parser.add_subparsers(dest="command", required=True)
-
-    def sub(name, handler, *positionals, repo=True):
-        child = commands.add_parser(name)
-        child.set_defaults(handler=handler)
-        if repo:
-            child.add_argument("repo", type=lambda value: Path(value).expanduser().resolve())
-        for positional in positionals:
-            child.add_argument(positional)
-        return child
-
-    sub("child-create", _child_create, "branch")
-    init = sub("batch-init", _batch_init)
-    init.add_argument("--branch", required=True)
-    init.add_argument("--goal", required=True)
-    init.add_argument("--run-id")
-    slices = init.add_mutually_exclusive_group(required=True)
-    slices.add_argument("--slices")
-    slices.add_argument("--slices-file")
-
-    run = sub("run", _run, "run_id", "slice_id")
-    run.add_argument("--backend")
-    run.add_argument("--tier", default="sol")
-    run.add_argument("--auto-stage", action="store_true")
-    run.add_argument("--continue", dest="continue_turn", action="store_true")
-    run.add_argument("--note", default="")
-    run.add_argument("--findings")
-    run.add_argument("--expect-round")
-    sub("update-spec", _update_spec, "run_id", "slice_id").add_argument("--patch", required=True)
-    sub("stage", _stage, "run_id", "slice_id").add_argument("--cleanup", action="store_true")
-    sub("recast", _recast, "run_id", "slice_id").add_argument("--reason", default="")
-    sub("land-batch", _land, "run_id").add_argument("--cleanup", action="store_true")
-    sub("merge-main", _merge_main, "branch", "verified_sha").add_argument("--cleanup", action="store_true")
-
-    review = sub("review", _review)
-    review.add_argument("--prompt", required=True)
-    review.add_argument("--out")
-    review.add_argument("--mode", default="reviewer")
-    review.add_argument("--effort")
-    review.add_argument("--session")
-    review.add_argument("--backend", default=DEFAULT_BACKEND)
-    probe = sub("probe", lambda args: probe_backend(args.backend, include_stats=args.stats), repo=False)
-    probe.add_argument("--backend", default=DEFAULT_BACKEND)
-    probe.add_argument("--stats", action="store_true")
-    sub("status", _status).add_argument("run_id", nargs="?")
-    sub("gc", lambda args: git.gc_repo(args.repo, apply=args.apply)).add_argument("--apply", action="store_true")
-    return parser
+    return build_bbx_parser(JsonParser, {
+        "child-create": _child_create,
+        "batch-init": _batch_init,
+        "run": _run,
+        "update-spec": _update_spec,
+        "stage": _stage,
+        "recast": _recast,
+        "land-batch": _land,
+        "merge-main": _merge_main,
+        "review": _review,
+        "probe": lambda args: probe_backend(args.backend, include_stats=args.stats),
+        "status": _status,
+        "gc": lambda args: git.gc_repo(args.repo, apply=args.apply),
+    }, description=__doc__)
 
 
 def main(argv: list[str] | None = None) -> int:

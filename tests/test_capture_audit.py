@@ -12,6 +12,7 @@ import unittest
 
 from scripts.bbx_capture.audit_contract import FAIL, INSUFFICIENT, PASS, RULE_SPECS
 from scripts.bbx_capture.auditor import audit_bundle, audit_session
+from scripts.bbx_capture.auditor_transcript_commands import operations
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "scripts/bbx-capture-audit.py"
@@ -22,6 +23,16 @@ DOCS = "c" * 40
 AUDIT = "d" * 40
 WORKER = "Worker fixture prompt"
 REVIEWER = "Reviewer fixture prompt"
+
+
+class TranscriptCommandTests(unittest.TestCase):
+    def test_reads_v9_run_options_and_rejects_unknown_flags(self):
+        tool = {"cwd": "/source", "command": "python3 -B /plugin/bbx.py run project batch docs "
+                "--backend=codex --continue --expect-round r1 --auto-stage"}
+        self.assertEqual(operations(tool), [
+            ("bbx_run", {"repo": "/source/project", "run_id": "batch", "slice_id": "docs"}),
+        ])
+        self.assertEqual(operations({**tool, "command": tool["command"] + " --unknown"}), [])
 
 
 def write_jsonl(path, records):
