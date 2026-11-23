@@ -105,6 +105,26 @@ class AtlasGraphTests(unittest.TestCase):
         self.assertNotIn("/bbx-panel", panel["only_does"])
         self.assertNotIn("/private/elsewhere.py", panel["never_does"])
 
+    def test_ownership_reads_claims_beyond_the_display_limit(self):
+        self.track({"engine/worker.py": ""})
+        description = "Dispatch jobs. " * 12
+        self.write("ARCHITECTURE.md", (
+            f"| dispatch | {description}`worker.py` " + "details " * 600
+            + " | " + "excluded " * 500 + " | " + "flow " * 1000 + " |\n"
+        ))
+
+        rows = bbx_ctl.parse_workspace_atlas(str(self.workspace))
+        self.assertIn("`worker.py`", rows[0]["only_does"][160:])
+        for field in ("only_does", "never_does", "flow"):
+            self.assertEqual(len(rows[0][field]), 4096)
+        nodes = self.nodes(self.graph(rows))
+        self.assertEqual(set(nodes), {"dispatch"})
+        node = nodes["dispatch"]
+        self.assertFalse(node["unmapped"])
+        self.assertEqual(node["path"], "engine/")
+        self.assertEqual(node["only_does"], description[:160])
+        self.assertEqual(len(node["never_does"]), 160)
+
     def test_bipartite_match_uses_weights_and_unique_basenames(self):
         self.track({"pkg/alpha.py": "", "pkg/beta.py": "", "other/beta.py": "",
                     "loose/lone.py": ""})
@@ -187,6 +207,34 @@ class AtlasGraphTests(unittest.TestCase):
         rows = atlas_interfaces.parse_architecture_rows(workspace)
         self.assertEqual(rows, bbx_ctl.parse_workspace_atlas(workspace))
         self.assertEqual([(row["module_id"], row["status"]) for row in rows], [("current", "active")])
+
+    def test_empty_architecture_is_read_once_without_legacy_fallback(self):
+        atlas = self.write("ARCHITECTURE.md")
+        self.write("openspec/atlas.md", "| legacy | none | none | local |\n")
+        with (
+            patch("atlas_rows.open", wraps=open, create=True) as open_document,
+            patch.object(Path, "open", side_effect=AssertionError("Unexpected atlas reread")),
+        ):
+            self.assertEqual(bbx_ctl.parse_workspace_atlas(str(self.workspace)), [])
+        self.assertEqual(open_document.call_count, 1)
+        self.assertEqual(open_document.call_args.args[0], atlas)
+
+    def test_architecture_parser_rejects_linked_documents(self):
+        legacy = self.write("openspec/atlas.md", "| legacy | none | none | local |\n")
+        external = self.temp / "outside.md"
+        external.write_text("| outside | none | none | local |\n", encoding="utf-8")
+        atlas = self.workspace / "ARCHITECTURE.md"
+        atlas.symlink_to(external)
+        workspace = str(self.workspace)
+        self.assertEqual(bbx_ctl.parse_workspace_atlas(workspace), [])
+        external.unlink()
+        self.assertEqual(bbx_ctl.parse_workspace_atlas(workspace), [])
+
+        atlas.unlink()
+        outside_dir = self.temp / "outside"
+        legacy.parent.rename(outside_dir)
+        legacy.parent.symlink_to(outside_dir, target_is_directory=True)
+        self.assertEqual(bbx_ctl.parse_workspace_atlas(workspace), [])
 
     def references(self, sources):
         self.track(sources)

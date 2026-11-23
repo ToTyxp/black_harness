@@ -133,7 +133,7 @@ def _path_like(fragment):
 
 
 def _fragments(text):
-    # parse_workspace_atlas strips backticks at the two cell boundaries.
+    # The row parser strips backticks at the two cell boundaries.
     first, *rest = text.split("`")
     if not rest and BOUNDARY_PATH.fullmatch(text) and _path_like(text):
         return {text}, set()

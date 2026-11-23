@@ -25,12 +25,8 @@ import bbx_codex_pool  # noqa: E402
 import bbx_schema  # noqa: E402
 import telemetry_store  # noqa: E402
 import triage_mailer  # noqa: E402
+from atlas_rows import parse_architecture_rows  # noqa: E402
 from bbx_hook_events import safe_model_name  # noqa: E402
-
-try:
-    from atlas_interfaces import parse_architecture_rows
-except ImportError:
-    parse_architecture_rows = None
 
 # 注：原 /bbx-doctor 技能已归档至 plugin/skills_archived/bbx-doctor/SKILL.md.disabled（不再随全局插件加载）
 SLASH_COMMANDS = [
@@ -86,69 +82,8 @@ def set_workspace_mode(workspace: str, mode: str) -> Dict[str, Any]:
     return bbx_schema.set_workspace_pause(workspace, mode == "paused")
 
 
-ATLAS_FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
-ATLAS_SEPARATOR = re.compile(r":?-+:?")
-ATLAS_HEADERS = {"module", "模块", "模块 id"}
-
-
 def parse_workspace_atlas(workspace: str) -> List[Dict[str, str]]:
-    if not workspace:
-        return []
-    if parse_architecture_rows is not None and (rows := parse_architecture_rows(workspace)):
-        return rows
-    root = Path(workspace).expanduser().resolve()
-    atlas_path = root / "ARCHITECTURE.md"
-    if not atlas_path.exists():
-        atlas_path = root / "openspec" / "atlas.md"
-
-    modules: List[Dict[str, str]] = []
-    fence = ""
-    last_module_line = None
-    try:
-        with atlas_path.open(encoding="utf-8", errors="replace") as atlas:
-            for line_number, raw_line in enumerate(atlas, start=1):
-                line = raw_line.strip()
-                marker = ATLAS_FENCE.fullmatch(line)
-                if fence:
-                    if marker and marker[1].startswith(fence) and not marker[2]:
-                        fence = ""
-                    continue
-                if raw_line.startswith(("    ", "\t")):
-                    continue
-                if marker:
-                    fence = marker[1]
-                    continue
-                if not line.startswith("|"):
-                    continue
-
-                cells = [cell.strip() for cell in line[1:].removesuffix("|").split("|")]
-                if len(cells) not in (4, 5):
-                    continue
-                if all(ATLAS_SEPARATOR.fullmatch(cell) for cell in cells):
-                    # A Markdown separator identifies the immediately preceding row as a header.
-                    if last_module_line == line_number - 1:
-                        modules.pop()
-                    continue
-                columns = [cell.strip("`_*").strip() for cell in cells]
-                module_id = columns[0]
-                label = module_id.casefold()
-                if not module_id or label in ATLAS_HEADERS or module_id.startswith("示例"):
-                    continue
-                if "module id" in label or "黑盒模块" in label:
-                    continue
-                status = columns[1] if len(columns) == 5 else ""
-                only_does, never_does, flow = columns[-3:]
-                modules.append({
-                    "module_id": module_id[:64],
-                    "status": status[:32],
-                    "only_does": only_does[:160],
-                    "never_does": never_does[:160],
-                    "flow": flow[:160],
-                })
-                last_module_line = line_number
-    except OSError:
-        return []
-    return modules
+    return parse_architecture_rows(workspace)
 
 
 def detect_release_sha() -> str:

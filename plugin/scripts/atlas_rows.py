@@ -1,7 +1,9 @@
 """Markdown architecture table rows shared by the Atlas views."""
 
+import os
 from pathlib import Path
 import re
+import stat
 from typing import Dict, List
 
 
@@ -10,24 +12,39 @@ LEGACY_ATLAS = Path("openspec/atlas.md")
 ATLAS_FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
 ATLAS_SEPARATOR = re.compile(r":?-+:?")
 ATLAS_HEADERS = {"module", "模块", "模块 id"}
+MAX_CELL_LENGTH = 4096
+
+
+def _open_no_symlinks(path, flags):
+    path = Path(path)
+    # Open the parent as well to reject a symlinked openspec directory.
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        return os.open(path.name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def _open_architecture(root):
+    options = {"encoding": "utf-8", "errors": "replace", "opener": _open_no_symlinks}
+    try:
+        return open(root / ARCHITECTURE, **options)
+    except FileNotFoundError:
+        return open(root / LEGACY_ATLAS, **options)
 
 
 def parse_architecture_rows(workspace: str) -> List[Dict[str, str]]:
-    """Parse module rows in the same format as the panel status table."""
+    """Parse module rows with full descriptions up to the safety limit."""
     if not workspace:
         return []
-    root = Path(workspace).expanduser().resolve()
-    atlas_path = root / ARCHITECTURE
-    if not atlas_path.exists():
-        atlas_path = root / LEGACY_ATLAS
-
     modules = []
     fence = ""
     last_module_line = None
     try:
-        if atlas_path.resolve() != atlas_path or not atlas_path.is_file():
-            return []
-        with atlas_path.open(encoding="utf-8", errors="replace") as atlas:
+        root = Path(workspace).expanduser().resolve()
+        with _open_architecture(root) as atlas:
+            if not stat.S_ISREG(os.fstat(atlas.fileno()).st_mode):
+                return []
             for line_number, raw_line in enumerate(atlas, start=1):
                 line = raw_line.strip()
                 marker = ATLAS_FENCE.fullmatch(line)
@@ -62,9 +79,9 @@ def parse_architecture_rows(workspace: str) -> List[Dict[str, str]]:
                 modules.append({
                     "module_id": module_id[:64],
                     "status": columns[1][:32] if len(columns) == 5 else "",
-                    "only_does": only_does[:160],
-                    "never_does": never_does[:160],
-                    "flow": flow[:160],
+                    "only_does": only_does[:MAX_CELL_LENGTH],
+                    "never_does": never_does[:MAX_CELL_LENGTH],
+                    "flow": flow[:MAX_CELL_LENGTH],
                 })
                 last_module_line = line_number
     except (OSError, RuntimeError):
