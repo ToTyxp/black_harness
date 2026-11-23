@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import stat
 import sys
+import threading
 from typing import Any, Dict, Iterator, List
 
 for source_dir in (Path(__file__).resolve().parents[1], Path(__file__).resolve().parents[1] / "scripts"):
@@ -113,13 +114,37 @@ def slice_lock(repo_dir: str | Path, run_id: str, slice_id: str, *, blocking: bo
         yield
 
 
+_RUN_LOCK_GUARD = threading.Lock()
+_HELD_RUN_LOCKS: Dict[tuple[int, str], int] = {}
+
+
 @contextmanager
 def run_lock(repo_dir: str | Path, run_id: str) -> Iterator[None]:
-    """Short-lived exclusive flock guarding read/repair/append on <run_id>.jsonl."""
+    """Short-lived exclusive flock guarding read/repair/append on <run_id>.jsonl (thread-reentrant)."""
     path = run_log_path(repo_dir, run_id).with_suffix(".lock")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    key = (threading.get_ident(), str(path.resolve()))
+    with _RUN_LOCK_GUARD:
+        depth = _HELD_RUN_LOCKS.get(key, 0)
+        if depth > 0:
+            _HELD_RUN_LOCKS[key] = depth + 1
+    if depth > 0:
+        try:
+            yield
+        finally:
+            with _RUN_LOCK_GUARD:
+                _HELD_RUN_LOCKS[key] -= 1
+                if _HELD_RUN_LOCKS[key] <= 0:
+                    _HELD_RUN_LOCKS.pop(key, None)
+        return
     with _file_lock(path):
-        yield
+        with _RUN_LOCK_GUARD:
+            _HELD_RUN_LOCKS[key] = 1
+        try:
+            yield
+        finally:
+            with _RUN_LOCK_GUARD:
+                _HELD_RUN_LOCKS.pop(key, None)
 
 
 def _event_type(event: Any) -> str:

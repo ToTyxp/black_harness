@@ -31,6 +31,12 @@ import subprocess
 import sys
 from uuid import uuid4
 
+_RUNTIME_DIR = Path(__file__).resolve().parent
+_PLUGIN_ROOT = _RUNTIME_DIR.parent
+for _entry in (str(_PLUGIN_ROOT), str(_RUNTIME_DIR), str(_PLUGIN_ROOT / "scripts")):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
 import bbx_git as git
 import bbx_ledger as ledger
 from bbx_adapters import DEFAULT_BACKEND, TurnRequest, TurnResult, format_board, probe_backend, run_review, run_turn
@@ -279,7 +285,7 @@ def _selected_round(args, run, state):
     backend = args.backend if args.backend is not None else state["backend"]
     if args.continue_turn and backend != state["backend"]:
         raise CommandError("round", "BACKEND_CONFLICT", "A continuation uses the backend of its current session")
-    spec, missing = ledger.validate_slice_spec(state["spec"], require_runnable=True)
+    spec, missing = ledger.validate_slice_spec(state["spec"], require_runnable=False)
     if missing:
         raise CommandError("spec", "SPEC_INCOMPLETE", missing=missing)
     if state["active_round_id"] and not args.continue_turn:
@@ -555,7 +561,7 @@ def _merge_main(args):
     repo = args.repo
     target = git.branch_ref(repo, args.branch)
     records = ledger.read_merge_records(repo)
-    recorded = {run_id for record in records for run_id in record.get("run_ids", ())}
+    recorded = {run_id for record in records for run_id in record.get("runs", record.get("run_ids", ()))}
     run_ids = []
     for run_id in ledger.list_run_ids(repo):
         if run_id in recorded:
@@ -568,7 +574,7 @@ def _merge_main(args):
     # A retry writes to the same record key. Retain its existing attribution.
     prior = next((record for record in records if record.get("verified_sha") == args.verified_sha), {})
     record = ledger.write_merge_record(repo, verified_sha=args.verified_sha,
-                                       run_ids=[*prior.get("run_ids", ()), *run_ids],
+                                       run_ids=[*prior.get("runs", prior.get("run_ids", ())), *run_ids],
                                        **{key: prior.get(key, merged[key])
                                           for key in ("target_ref", "main_before", "main_after")})
     return {**merged, "run_ids": run_ids, "merge_record": str(record)}
