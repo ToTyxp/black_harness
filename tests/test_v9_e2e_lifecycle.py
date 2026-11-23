@@ -298,6 +298,72 @@ class SeatbeltLifecycleTests(LifecycleFixture):
 
 
 class GitAndReviewLifecycleTests(LifecycleFixture):
+    def test_merge_records_rebased_batch_before_cleanup_and_retries(self):
+        child = Path(self.cli("child-create", BRANCH)["child_wt"])
+        self.batch("rebased", "left")
+        (child / "src" / "left.txt").write_text("landed change\n")
+        self.git("add", "src/left.txt", cwd=child)
+        self.git("commit", "-qm", "Land batch", "-m", "BBX-Run: rebased", cwd=child)
+        landed = self.git("rev-parse", "HEAD", cwd=child)
+        subprocess.run(
+            [sys.executable, "-B", "-c",
+             "import sys; from bbx_ledger import append_event; "
+             "append_event(sys.argv[1], 'rebased', {'type': 'batch_landed', 'landed_oid': sys.argv[2]})",
+             str(self.repo), landed],
+            env=dict(self.env, PYTHONPATH=os.pathsep.join(map(str, (PLUGIN, CLI.parent, PLUGIN / "scripts")))),
+            capture_output=True, check=True, timeout=20,
+        )
+        self.git("commit", "--allow-empty", "-qm", "Advance main")
+        main_before = self.git("rev-parse", "HEAD")
+        self.git("rebase", "main", cwd=child)
+        verified = self.git("rev-parse", "HEAD", cwd=child)
+        self.assertNotEqual(verified, landed)
+        dirty = child / "pending.txt"
+        dirty.write_text("preserve me")
+        self.cli("merge-main", BRANCH, verified, "--cleanup", ok=False)
+        self.assertEqual(self.git("rev-parse", "main"), verified)
+        record, = self.cli("status")["merges"]
+        self.assertEqual((record["main_before"], record["runs"]), (main_before, ["rebased"]))
+        self.assertTrue(dirty.exists())
+        dirty.unlink()
+        for _ in range(2):
+            merged = self.cli("merge-main", BRANCH, verified, "--cleanup")
+            self.assertEqual(merged["main_before"], main_before)
+            self.assertFalse(child.exists())
+            self.assertEqual(self.cli("status")["merges"], [record])
+
+    def test_review_disallows_output_in_any_worktree_or_common_git(self):
+        child = Path(self.cli("child-create", BRANCH)["child_wt"])
+        prompt = self.root / "review.md"
+        prompt.write_text("Review the checkout.")
+        for out in (self.repo / ".git" / "out.md", child / "out.md", self.repo / "out.md"):
+            with self.subTest(out=out):
+                result = self.cli("review", "--prompt", prompt, "--out", out, ok=False)
+                self.assertEqual(result["reason"], "OUTPUT_INSIDE_REVIEW_TREE")
+                self.assertFalse(out.exists())
+
+    def test_review_detects_head_changes_and_equal_length_edits(self):
+        runtime = os.pathsep.join(map(str, (PLUGIN, CLI.parent, PLUGIN / "scripts")))
+        subprocess.run(
+            [sys.executable, "-B", "-c",
+             "from pathlib import Path\n"
+             "import subprocess, sys, bbx\n"
+             "repo = Path(sys.argv[1])\n"
+             "file = repo / 'src/left.txt'\n"
+             "file.write_text('first edit\\n')\n"
+             "before = bbx._review_snapshot(repo)\n"
+             "file.write_text('other edit\\n')\n"
+             "after = bbx._review_snapshot(repo)\n"
+             "assert bbx._changed_paths(repo, before, after) == ['src/left.txt']\n"
+             "subprocess.run(['git', '-C', str(repo), 'commit', '-qam', 'First change'], check=True)\n"
+             "before = bbx._review_snapshot(repo)\n"
+             "(repo / 'src/right.txt').write_text('second edit\\n')\n"
+             "subprocess.run(['git', '-C', str(repo), 'commit', '-qam', 'Second change'], check=True)\n"
+             "assert bbx._changed_paths(repo, before, bbx._review_snapshot(repo)) == ['src/right.txt']",
+             str(self.repo)],
+            env=dict(self.env, PYTHONPATH=runtime), capture_output=True, check=True, timeout=20,
+        )
+
     def test_hook_bypassing_amend_is_rejected(self):
         state = self.batch("rewrite", "left")["left"]
         first = self.turn("rewrite", "left", action="interrupt", ok=False)

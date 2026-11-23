@@ -11,7 +11,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / "plugin" / "runtime"
@@ -270,7 +270,7 @@ class LedgerFixture:
         return deepcopy(self.logs.get(run_id, []))
 
     def load_run_state(self, repo_dir, run_id):
-        return self.project_run(self.read_events(repo_dir, run_id))
+        return bbx_ledger.project_run(self.read_events(repo_dir, run_id))
 
     def list_run_ids(self, repo_dir):
         return sorted(self.logs)
@@ -281,47 +281,6 @@ class LedgerFixture:
             raise bbx_ledger.LedgerError("INVALID_SPEC", "bad spec")
         required = ("intent", "scope", "verify_cmd", "context_refs")
         return deepcopy(spec), [field for field in required if field not in spec]
-
-    def project_run(self, events):
-        run = {}
-        for event in events:
-            kind = event["type"]
-            if kind == "run_created":
-                run = {key: event[key] for key in ("run_id", "base_sha", "target_ref", "goal", "planned_slices")}
-                run.update(schema="bbx.run.v9", slices={}, pending_landing=None, landed=None, abandoned=False)
-                continue
-            if kind == "batch_landing_prepared":
-                run["pending_landing"] = event
-                continue
-            if kind == "batch_landed":
-                run.update(pending_landing=None, landed=event)
-                continue
-            slice_id = event["slice_id"]
-            if kind == "slice_created":
-                run["slices"][slice_id] = {key: event[key] for key in (
-                    "slice_id", "wt_real", "backend", "spec", "spec_version", "head_sha",
-                )}
-                run["slices"][slice_id].update(
-                    session_id=None, staged_oid=None, staged_round_id=None, touched_paths=[],
-                    active_round_id=None, compaction_extensions=0, rounds=[],
-                )
-                continue
-            state = run["slices"][slice_id]
-            if kind == "spec_updated":
-                state.update(spec=event["spec"], spec_version=event["spec_version"])
-            elif kind == "round_started":
-                state["rounds"].append(event)
-                state.update(active_round_id=event["round_id"], backend=event.get("backend", state["backend"]),
-                             session_id=event.get("session_id", state["session_id"]))
-            elif kind == "round_finished":
-                state["rounds"][-1] = event
-                state.update(active_round_id=None, head_sha=event["head_sha"], session_id=event["session_id"],
-                             compaction_extensions=event["compaction_extensions"], touched_paths=event["touched_paths"])
-            elif kind == "slice_staged":
-                state.update(staged_oid=event["staged_oid"], staged_round_id=event["round_id"])
-            elif kind == "slice_recast":
-                state.update(active_round_id=None, head_sha=event["head_sha"], session_id=None, compaction_extensions=0)
-        return run
 
 
 class EngineTests(unittest.TestCase):
@@ -334,7 +293,7 @@ class EngineTests(unittest.TestCase):
         self.db = LedgerFixture()
         resources = self.enterContext(ExitStack())
         for name in ("append_event", "read_events", "load_run_state", "list_run_ids", "run_lock", "slice_lock",
-                     "project_run", "validate_slice_spec"):
+                     "validate_slice_spec"):
             resources.enter_context(patch.object(bbx_ledger, name, autospec=True, side_effect=getattr(self.db, name)))
         self.merge_records = resources.enter_context(patch.object(bbx_ledger, "read_merge_records", autospec=True,
                                                                  return_value=[]))
@@ -361,6 +320,7 @@ class EngineTests(unittest.TestCase):
                                                          return_value=[]))
         self.turn = resources.enter_context(patch.object(bbx, "run_turn", autospec=True))
         self.turn.return_value = adapters.TurnResult(True, 0, "codex", "opaque-session", "completed",
+                                                      summary=RECEIPT["summary"], assumptions=RECEIPT["assumptions"],
                                                       raw_text=json.dumps(RECEIPT), metrics={"tok_per_sec": 12})
         self.audit.return_value = {"ok": True, "pinned_oid": TIP, "delta_commits": [TIP], "full_commits": [TIP],
                                    "touched_paths": ["src/order.py"], "dirty_paths": [], "violations": [],
@@ -438,8 +398,14 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(result["staged"])
         self.assertEqual(result["staged_oid"], TIP)
         self.assertIn("tok_per_sec=12", result["board"])
-        self.assertEqual(self.events()[-2]["worker_receipt"], RECEIPT)
-        self.assertEqual(self.events()[-2]["spec"], SPEC)
+        finished = self.events()[-2]
+        self.assertEqual(finished["worker_receipt"], RECEIPT)
+        self.assertEqual(finished["turn"], {"ok": True, "exit_code": 0})
+        self.assertEqual(finished["metrics"], {"tok_per_sec": 12})
+        self.assertNotIn("spec", finished)
+        self.assertEqual(self.events()[-3]["spec"], SPEC)
+        self.assertEqual(result["spec"], SPEC)
+        self.assertEqual(result["turn"]["raw_text"], json.dumps(RECEIPT))
         self.verify.assert_called_once_with(self.repo, pinned_oid=TIP, verify_cmd=SPEC["verify_cmd"])
         self.config.assert_called_once_with(self.wt, run_id=RUN_ID, slice_id="orders", round_id="r1", scope=SCOPE)
         prompt = self.turn.call_args.args[0].prompt
@@ -459,7 +425,8 @@ class EngineTests(unittest.TestCase):
         self.turn.side_effect = change_spec
         result = self.cli("run", RUN_ID, "orders", "--auto-stage", ok=False)
         self.assertEqual(result["reason"], "SPEC_VERSION_CONFLICT")
-        self.assertEqual(self.events()[-1]["spec"]["intent"], "Fix orders")
+        started = next(event for event in self.events() if event["type"] == "round_started")
+        self.assertEqual(started["spec"]["intent"], "Fix orders")
         self.assertEqual(self.cli("stage", RUN_ID, "orders", ok=False)["reason"], "SPEC_VERSION_CONFLICT")
         self.pin.assert_not_called()
         self.remove.assert_not_called()
@@ -542,7 +509,7 @@ class EngineTests(unittest.TestCase):
 
     def test_blocked_worker_with_no_commits_keeps_worker_reason(self):
         self.init({"slice_id": "orders", "spec": SPEC})
-        self.audit.return_value = {"ok": True, "pinned_oid": BASE, "full_commits": [], "delta_commits": []}
+        self.salvage.return_value = {"salvaged_count": 0, "salvaged_head_sha": BASE}
         receipt = {**RECEIPT, "state": "blocked", "summary": "Need interface contract"}
         self.turn.return_value = adapters.TurnResult(
             True, 0, "codex", worker_state="blocked", raw_text=json.dumps(receipt), summary=receipt["summary"],
@@ -551,6 +518,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual((result["phase"], result["reason"], result["detail"]),
                          ("worker", "WORKER_NOT_COMPLETED", receipt["summary"]))
         self.assertEqual(result["worker_receipt"], receipt)
+        self.assertEqual(result["head_sha"], BASE)
         self.audit.assert_not_called()
         self.verify.assert_not_called()
 
@@ -583,9 +551,42 @@ class EngineTests(unittest.TestCase):
         self.salvage.assert_called_once_with(self.repo, self.wt, run_id=RUN_ID, slice_id="orders", round_id="r1",
                                              base_sha=BASE, expected_head_sha=BASE, scope=SCOPE)
         recovered = next(event for event in self.events() if event["type"] == "round_finished")
-        self.assertEqual((recovered["spec"], recovered["backend"], recovered["session_id"], recovered["reason"]),
-                         (SPEC, "acp", "session/crashed", "TURN_INTERRUPTED"))
+        self.assertEqual((recovered["backend"], recovered["session_id"], recovered["reason"]),
+                         ("acp", "session/crashed", "TURN_INTERRUPTED"))
         self.assertEqual(self.turn.call_args.args[0].session_id, "session/crashed")
+
+    def test_empty_scope_is_deferred_until_spec_is_populated(self):
+        self.init({"slice_id": "orders", "scope": {}})
+        self.assertIsNone(self.create.call_args.kwargs["scope"])
+
+    def test_blocked_override_salvages_without_staging_and_resumes_same_backend(self):
+        self.init({"slice_id": "orders", "spec": SPEC})
+        self.turn.return_value = adapters.TurnResult(
+            True, 0, "acp", "session/override", "blocked", summary="Need a contract",
+        )
+        blocked = self.cli("run", RUN_ID, "orders", "--backend", "acp", "--auto-stage", ok=False)
+        self.assertEqual((blocked["reason"], blocked["head_sha"]), ("WORKER_NOT_COMPLETED", TIP))
+        self.assertFalse(blocked["staged"])
+        self.pin.assert_not_called()
+        self.verify.assert_not_called()
+        self.assertEqual(self.cli("stage", RUN_ID, "orders", ok=False)["reason"], "NO_VERIFIED_ROUND")
+        self.assertEqual(self.cli("run", RUN_ID, "orders", "--continue", "--backend", "codex", ok=False)["reason"],
+                         "BACKEND_CONFLICT")
+        self.turn.return_value = adapters.TurnResult(True, 0, "acp", "session/override", "completed")
+        self.audit.return_value["delta_commits"] = []
+        resumed = self.cli("run", RUN_ID, "orders", "--continue", "--auto-stage")
+        self.assertEqual((resumed["round_id"], resumed["staged_oid"]), ("r2", TIP))
+        request = self.turn.call_args.args[0]
+        self.assertEqual((request.backend, request.session_id), ("acp", "session/override"))
+        self.assertEqual(self.audit.call_args.kwargs["expected_head_sha"], TIP)
+
+    def test_unimported_cleanup_refs_warn_after_staging(self):
+        self.init({"slice_id": "orders", "spec": SPEC})
+        self.remove.side_effect = bbx.SchemaError("UNIMPORTED_STEP_REFS", "Step refs retained for recovery", 64)
+        result = self.cli("run", RUN_ID, "orders", "--auto-stage")
+        self.assertEqual((result["staged"], result["staged_oid"]), (True, TIP))
+        self.assertEqual(result["warnings"][0]["reason"], "UNIMPORTED_STEP_REFS")
+        self.assertTrue(self.wt.is_dir())
 
     def test_raised_interrupt_records_host_salvage(self):
         self.init({"slice_id": "orders", "spec": SPEC})
@@ -614,18 +615,53 @@ class EngineTests(unittest.TestCase):
                                                     "touched_paths": ["src/order.py"]}])
             advance.assert_called_once_with(self.repo, REF, BASE, LANDED)
 
+    def test_pending_landing_replays_on_competing_tip_or_reconciles_ancestor(self):
+        other, replayed = "d" * 40, "e" * 40
+        for already_ancestor in (False, True):
+            with self.subTest(already_ancestor=already_ancestor):
+                self.db.logs.clear()
+                self.init({"slice_id": "orders", "spec": SPEC})
+                self.cli("run", RUN_ID, "orders")
+                self.cli("stage", RUN_ID, "orders")
+                prior = {"current_tip": BASE, "landed_oid": LANDED, "slice_heads": {"orders": LANDED},
+                         "commit_map": [{"slice_id": "orders", "source_oid": TIP, "landed_oid": LANDED}]}
+                replacement = {**prior, "current_tip": other, "landed_oid": replayed,
+                               "slice_heads": {"orders": replayed},
+                               "commit_map": [{**prior["commit_map"][0], "landed_oid": replayed}]}
+                with self.db.run_lock(self.repo, RUN_ID):
+                    bbx._event(self.repo, RUN_ID, "batch_landing_prepared", target_ref=REF, **prior)
+                with (patch.object(bbx, "_branch_tip", return_value=other),
+                      patch.object(bbx, "_is_ancestor", return_value=already_ancestor),
+                      patch.object(bbx_git, "prepare_and_replay_batch", return_value=replacement) as replay,
+                      patch.object(bbx_git, "advance_target_branch") as advance):
+                    result = self.cli("land-batch", RUN_ID)
+                self.assertEqual(result["landed_oid"], LANDED if already_ancestor else replayed)
+                self.assertEqual([e["type"] for e in self.events()].count("batch_landing_prepared"),
+                                 1 if already_ancestor else 2)
+                if already_ancestor:
+                    replay.assert_not_called()
+                    advance.assert_not_called()
+                else:
+                    replay.assert_called_once()
+                    advance.assert_called_once_with(self.repo, REF, other, replayed)
+
     def test_merge_main_includes_all_ancestral_landed_runs(self):
         for run_id, ref in (("first", REF), ("second", REF), ("different-branch", "refs/heads/feat/other")):
             self.init("orders", run_id=run_id)
             self.db.logs[run_id][0]["target_ref"] = ref
             with self.db.run_lock(self.repo, run_id):
                 self.db.append_event(self.repo, run_id, {"type": "batch_landed", "landed_oid": TIP})
+        def merge_main(repo, branch, oid, *, cleanup):
+            self.assertEqual(self.write_merge.call_count, int(cleanup))
+            return {"target_ref": REF, "main_before": BASE, "main_after": LANDED}
+
         with (patch.object(bbx, "_is_ancestor", return_value=True),
-              patch.object(bbx_git, "merge_child_to_main", autospec=True,
-                           return_value={"target_ref": REF, "main_before": BASE, "main_after": LANDED}) as merge):
+              patch.object(bbx, "_merge_run_trailers", return_value=set()),
+              patch.object(bbx_git, "merge_child_to_main", autospec=True, side_effect=merge_main) as merge):
             result = self.cli("merge-main", "feat/demo", LANDED, "--cleanup")
         self.assertEqual(result["run_ids"], ["first", "second"])
-        merge.assert_called_once_with(self.repo, "feat/demo", LANDED, cleanup=True)
+        self.assertEqual(merge.call_args_list, [call(self.repo, "feat/demo", LANDED, cleanup=False),
+                                               call(self.repo, "feat/demo", LANDED, cleanup=True)])
         self.write_merge.assert_called_once_with(self.repo, verified_sha=LANDED, target_ref=REF,
                                                 main_before=BASE, main_after=LANDED, run_ids=["first", "second"])
 
@@ -645,6 +681,7 @@ class EngineTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, 128 if command[-2] == pruned_oid else 0)
 
         with (patch.object(bbx.subprocess, "run", side_effect=merge_base) as ancestry,
+              patch.object(bbx, "_merge_run_trailers", return_value=set()),
               patch.object(bbx_git, "merge_child_to_main", autospec=True,
                            return_value={"target_ref": REF, "main_before": LANDED, "main_after": LANDED})):
             result = self.cli("merge-main", "feat/demo", LANDED)
@@ -658,8 +695,11 @@ class EngineTests(unittest.TestCase):
         prompt.write_text("audit this", encoding="utf-8")
         out = self.root / "new" / "reports" / "review.md"
         turn = adapters.TurnResult(True, 0, "acp", "session/opaque", raw_text="review\ncomplete")
-        with (patch.object(bbx_git, "review_tracked_snapshot", autospec=True,
-                           side_effect=[("", ""), (" M file.txt\n?? .DS_Store", " file.txt | 1 +")]),
+        with (patch.object(bbx, "_review_snapshot", autospec=True,
+                           side_effect=[(BASE, {"file.txt": (b" M", b"a")}),
+                                        (BASE, {"file.txt": (b" M", b"b")})]),
+              patch.object(bbx, "_worktree_records", return_value=[(str(self.repo), "")]),
+              patch.object(bbx, "_repo_common_git", return_value=str(self.repo / ".git")),
               patch.object(bbx, "run_review", autospec=True, return_value=turn) as review):
             result = self.cli("review", "--prompt", str(prompt), "--out", str(out), "--backend", "acp",
                               "--mode", "plan-audit", "--session", "session/old")

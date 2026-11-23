@@ -3,8 +3,20 @@
 from collections import defaultdict
 import json
 
-from .auditor_input import Frame, jsonl, obj
+from .auditor_input import Frame, _finite_float, _invalid_constant, obj
 from .runtime_contract import SchemaError, git_fence, ledger
+
+
+def _complete_rows(path):
+    with path.open("rb") as stream:
+        for line_number, line in enumerate(stream, 1):
+            if not line.endswith(b"\n"):
+                break
+            try:
+                raw = json.loads(line.decode("utf-8"), parse_constant=_invalid_constant, parse_float=_finite_float)
+            except (ValueError, RecursionError):
+                raw = None
+            yield line_number, raw if isinstance(raw, dict) else None
 
 
 def load_artifacts(ev, directory):
@@ -17,10 +29,10 @@ def load_artifacts(ev, directory):
     ev.artifacts["run_ledgers"] = len(files)
     for path in files:
         source = f"runs/{path.name}"
-        rows = list(jsonl(path))
+        rows = list(_complete_rows(path))
         if not rows:
             ev.add(Frame("ledger_error", "worktree_promote", {}, {"artifact": source}))
-        for line, raw, _ in rows:
+        for line, raw in rows:
             ref = {"artifact": source, "line": line}
             if raw is None or raw.get("run_id") != path.stem:
                 ev.add(Frame("ledger_error", "worktree_promote", {}, ref))
@@ -44,15 +56,18 @@ def _oid(value):
 def _worker_verified(turn, start, base):
     receipt = obj(turn.get("worker_receipt"))
     response = obj(turn.get("turn"))
-    try:
-        raw = json.loads(response.get("raw_text", ""))
-    except (ValueError, TypeError):
-        raw = None
+    if "raw_text" in response or "spec" in turn:
+        try:
+            raw = json.loads(response.get("raw_text", ""))
+        except (ValueError, TypeError):
+            raw = None
+        _require(raw == receipt and response.get("worker_state") == turn.get("worker_state"),
+                 "旧版轮次的 V9 工兵原回执不一致")
     _require(receipt.keys() == {"state", "summary", "assumptions"}
-             and receipt["state"] == turn.get("worker_state") == response.get("worker_state") == "completed"
+             and receipt["state"] == turn.get("worker_state") == "completed"
              and isinstance(receipt["summary"], str) and isinstance(receipt["assumptions"], list)
              and all(isinstance(item, str) for item in receipt["assumptions"])
-             and raw == receipt and response.get("ok") is True and type(response.get("exit_code")) is int
+             and response.get("ok") is True and type(response.get("exit_code")) is int
              and response["exit_code"] == 0, "成功轮次缺少匹配的 V9 工兵原回执")
     verify = obj(turn.get("verify"))
     audit = obj(turn.get("audit"))
@@ -117,7 +132,8 @@ def _validate(rows):
     for row in rows[1:]:
         kind = row["type"]
         slice_id = row.get("slice_id")
-        _require(not closed and (prepared is None or kind == "batch_landed"), "已封闭批次出现额外事件")
+        _require(not closed and (prepared is None or kind in {"batch_landing_prepared", "batch_landed"}),
+                 "已封闭批次出现额外事件")
         if kind in {"spec_updated", "round_started", "slice_recast", "slice_staged"}:
             _require(slice_id not in staged, "已暂存切片被重复暂存或改写")
         if kind in {"slice_created", "spec_updated"}:
@@ -140,14 +156,15 @@ def _validate(rows):
             started[slice_id] = row
         elif kind == "round_finished":
             start = started.pop(slice_id)
-            _require(all(row.get(key) == start[key] for key in ("round_id", "spec", "spec_version",
-                      "expected_head_sha", "backend", "tier", "continuation")) and _oid(row.get("head_sha")),
+            _require(row["round_id"] == start["round_id"] and _oid(row.get("head_sha"))
+                     and all(row[key] == start[key] for key in ("spec", "spec_version", "expected_head_sha",
+                             "backend", "tier", "continuation") if key in row),
                      "轮次起止记录的冻结 spec、身份或 HEAD 不一致")
             if row.get("ok") is True:
                 _worker_verified(row, start, base)
                 verified[slice_id, row["round_id"]] = row
             heads[slice_id] = row["head_sha"]
-            finished[slice_id] = row
+            finished[slice_id] = {**start, **row}
         elif kind == "slice_staged":
             turn = finished.get(slice_id, {})
             _require(slice_id not in started and turn.get("ok") is True

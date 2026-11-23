@@ -301,6 +301,31 @@ class CaptureAuditTest(unittest.TestCase):
         _, code = self.run_bundle()
         self.assertEqual(code, 0)
 
+    def test_archived_compact_rounds_and_landing_replay_ignore_crash_tail(self):
+        events = [deepcopy(row["payload"]) for row in self.rows if row["event"] == "ledger_event"]
+        self.rows = [row for row in self.rows if row["event"] != "ledger_event"]
+        for event in events:
+            if event["type"] == "round_finished":
+                for key in ("spec", "spec_version", "expected_head_sha", "tier", "continuation"):
+                    event.pop(key)
+                event["turn"] = {"ok": True, "exit_code": 0}
+                event["metrics"] = {}
+        events.insert(-2, {**events[-2], "current_tip": DOCS})
+        directory = self.bundle / "artifacts" / "runs"
+        directory.mkdir(parents=True)
+        self.manifest["artifacts_dir"] = "artifacts"
+        path = directory / "alpha.jsonl"
+        write_jsonl(path, events)
+        complete = path.read_bytes()
+        tail = b'{"type":"run_abandoned","run_id":"alpha"}'
+        for trailing, expected in ((tail, PASS), (b'{"type":', PASS), (tail + b"\n", FAIL), (b'{"type":\n', FAIL)):
+            with self.subTest(trailing=trailing):
+                path.write_bytes(complete + trailing)
+                result = self.run_bundle()[0]["G4.2"]
+                self.assertEqual(result["status"], expected, result)
+                if trailing == b'{"type":\n':
+                    self.assertIn({"artifact": "runs/alpha.jsonl", "line": len(events) + 1}, result["refs"])
+
     def test_coordinator_direct_run_and_attributable_squad_handoff(self):
         self.rows = [row for row in self.rows if row["event"] not in {"invoke_subagent", "transcript_tool"}]
         self.assertEqual(self.run_bundle()[0]["G1.3"]["status"], PASS)

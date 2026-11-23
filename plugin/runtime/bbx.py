@@ -6,8 +6,10 @@ from __future__ import annotations
 from argparse import ArgumentParser
 from contextlib import redirect_stdout
 from dataclasses import asdict
+from hashlib import sha256
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -25,7 +27,7 @@ import bbx_ledger as ledger
 from bbx_adapters import DEFAULT_BACKEND, TurnRequest, TurnResult, format_board, probe_backend, run_review, run_turn
 from bbx_pool_bridge import receipt_git_stat
 from bbx_pool_home import write_private
-from bbx_schema import MODULE_ID_RE
+from bbx_schema import MODULE_ID_RE, SchemaError, _git_ref_oid, _repo_common_git, _worktree_records
 from guards.bbx_cli_spec import build_bbx_parser
 
 _WORKER_RULES = Path(__file__).resolve().parent / "prompts" / "WORKER_AGENTS.md"
@@ -164,8 +166,9 @@ def _batch_init(args):
         with ledger.slice_lock(repo, run_id, slice_id, blocking=True):
             if slice_id in ledger.load_run_state(repo, run_id)["slices"]:
                 continue
+            scope = item["spec"].get("scope")
             wt = git.create_slice_clone(repo, run_id=run_id, slice_id=slice_id, base_sha=base_sha,
-                                        target_ref=target_ref, scope=item["spec"].get("scope"))
+                                        target_ref=target_ref, scope=scope if isinstance(scope, dict) and scope else None)
             _event(repo, run_id, "slice_created", **item, wt_real=str(wt), head_sha=base_sha, spec_version=1)
     return {"run_id": run_id, "run": ledger.load_run_state(repo, run_id)}
 
@@ -242,10 +245,21 @@ def _finish_fields(started, turn, *, head, audit=None, verify=None, salvage=None
 
 
 def _record_finished(repo, run_id, finished):
-    _event(repo, run_id, "round_finished", **finished)
+    # The start event already holds the frozen spec and dispatch parameters.
+    fields = {key: finished[key] for key in (
+        "slice_id", "round_id", "backend", "session_id", "worker_state", "head_sha", "compaction_extensions",
+        "pinned_oid", "fence_ok", "touched_paths", "full_commits", "audit", "verify", "salvage",
+        "ok", "phase", "reason", "detail",
+    )}
+    turn = finished["turn"]
+    receipt = None
+    if turn["ok"] and turn["worker_state"] is not None:
+        receipt = {"state": turn["worker_state"], "summary": turn["summary"], "assumptions": turn["assumptions"]}
+    _event(repo, run_id, "round_finished", **fields, worker_receipt=receipt,
+           turn={"ok": turn["ok"], "exit_code": turn["exit_code"]}, metrics=turn["metrics"])
 
 
-def _salvage(repo, run, state, started, turn):
+def _salvage(repo, run, state, started, turn, *, failure=None):
     wt = Path(state["wt_real"])
     params = _round_params(run, state, started)
     try:
@@ -253,21 +267,23 @@ def _salvage(repo, run, state, started, turn):
     except Exception as exc:
         salvaged = {"salvaged_count": 0, "rejected_reason": str(exc)}
     head = salvaged.get("salvaged_head_sha") or params["expected_head_sha"]
-    failure = _failure(turn.phase, turn.reason or "TURN_INTERRUPTED", turn.detail)
+    if failure is None:
+        failure = _failure(turn.phase, turn.reason or "TURN_INTERRUPTED", turn.detail)
     finished = _finish_fields(started, turn, head=head, salvage=salvaged, failure=failure)
     _record_finished(repo, run["run_id"], finished)
     return finished
 
 
-def _selected_round(args, run, state):
+def _selected_round(args, state):
     latest = _latest_round(state)
     actual = state["active_round_id"] or latest.get("round_id")
     if args.expect_round is not None and args.expect_round != actual:
         raise CommandError("round", "ROUND_CONFLICT", expected=args.expect_round, actual=actual)
     if args.continue_turn and not actual:
         raise CommandError("round", "NO_ROUND_TO_CONTINUE")
-    backend = args.backend if args.backend is not None else state["backend"]
-    if args.continue_turn and backend != state["backend"]:
+    default_backend = latest.get("backend", state["backend"]) if args.continue_turn else state["backend"]
+    backend = args.backend if args.backend is not None else default_backend
+    if args.continue_turn and backend != default_backend:
         raise CommandError("round", "BACKEND_CONFLICT", "A continuation uses the backend of its current session")
     spec, missing = ledger.validate_slice_spec(state["spec"], require_runnable=False)
     if missing:
@@ -283,7 +299,7 @@ def _start_round(args):
         run = _read_run(repo, run_id)
         state = _slice(run, slice_id)
         _require_unstaged(run, state, "run")
-        _selected_round(args, run, state)
+        _selected_round(args, state)
         active = state["active_round_id"]
     if active:
         previous = _latest_round(state)
@@ -300,20 +316,20 @@ def _start_round(args):
             "expected_head_sha": previous.get("expected_head_sha", state["head_sha"]),
             "compaction_extensions": previous.get("compaction_extensions", state["compaction_extensions"]),
         }
-        interrupted = TurnResult(False, 75, recovered["backend"], state["session_id"],
+        interrupted = TurnResult(False, 75, recovered["backend"], previous.get("session_id", state["session_id"]),
                                  reason="TURN_INTERRUPTED", can_retry_salvage=True)
         _salvage(repo, run, state, recovered, interrupted)
 
     with ledger.run_lock(repo, run_id):
         run = _read_run(repo, run_id)
         state = _slice(run, slice_id)
-        backend, spec = _selected_round(args, run, state)
+        backend, spec = _selected_round(args, state)
         latest = _latest_round(state)
         seq = int(latest["round_id"][1:]) if latest else 0
         started = {
             "slice_id": slice_id, "round_id": f"r{seq + 1}", "spec": spec, "spec_version": state["spec_version"],
             "backend": backend, "tier": args.tier, "expected_head_sha": state["head_sha"],
-            "session_id": state["session_id"] if args.continue_turn else None,
+            "session_id": latest.get("session_id", state["session_id"]) if args.continue_turn else None,
             "compaction_extensions": state["compaction_extensions"] if args.continue_turn else 0,
             "continuation": args.continue_turn,
         }
@@ -331,6 +347,7 @@ def _normal_finish(repo, run, state, started, turn):
     elif turn.worker_state != "completed":
         phase = "worker" if turn.phase == "turn" and not turn.reason else turn.phase
         failure = _failure(phase, turn.reason or "WORKER_NOT_COMPLETED", turn.detail or turn.summary)
+        return _salvage(repo, run, state, started, turn, failure=failure)
     else:
         failure = None
     if failure:
@@ -368,11 +385,10 @@ def _normal_finish(repo, run, state, started, turn):
     return finished
 
 
-def _round_board(repo, run, state, finished):
-    stat = receipt_git_stat(str(repo), state["wt_real"], run["base_sha"], finished["head_sha"])
-    turn = finished["turn"]
-    return format_board(goal=run["goal"], intent=finished["spec"]["intent"], git_stat=stat, metrics=turn["metrics"],
-                        assumptions=turn["assumptions"], summary=turn["summary"])
+def _round_board(repo, run, state, started, turn, head):
+    stat = receipt_git_stat(str(repo), state["wt_real"], run["base_sha"], head)
+    return format_board(goal=run["goal"], intent=started["spec"]["intent"], git_stat=stat, metrics=turn.metrics,
+                        assumptions=turn.assumptions, summary=turn.summary)
 
 
 def _run(args):
@@ -399,7 +415,8 @@ def _run(args):
         else:
             finished = _normal_finish(repo, run, state, started, turn)
 
-        result = {"run_id": run_id, **finished, "board": _round_board(repo, run, state, finished), "staged": False}
+        board = _round_board(repo, run, state, started, turn, finished["head_sha"])
+        result = {"run_id": run_id, **finished, "board": board, "staged": False}
         if args.auto_stage and finished["ok"]:
             try:
                 staged = _stage_slice(repo, run_id, slice_id, cleanup=True, expected_round=started["round_id"])
@@ -459,8 +476,11 @@ def _stage_slice(repo, run_id, slice_id, *, cleanup, expected_round=None):
         try:
             _cleanup_clone(repo, wt, pinned)
         except Exception as exc:
-            detail = exc.result["reason"] if isinstance(exc, CommandError) else str(exc)
-            result.update(_failure("cleanup", "CLONE_CLEANUP_FAILED", detail))
+            if isinstance(exc, (SchemaError, ledger.LedgerError)) and exc.code == "UNIMPORTED_STEP_REFS":
+                result["warnings"] = [{"reason": exc.code, "detail": exc.message}]
+            else:
+                detail = exc.result["reason"] if isinstance(exc, CommandError) else str(exc)
+                result.update(_failure("cleanup", "CLONE_CLEANUP_FAILED", detail))
     return result
 
 
@@ -520,18 +540,30 @@ def _land(args):
         if landed is None:
             slices = _landing_slices(run)
             prepared = run["pending_landing"]
-            if prepared is None:
-                prepared = git.prepare_and_replay_batch(repo, run_id=run_id, target_ref=target,
-                                                        base_sha=run["base_sha"], slices=slices)
-                prepared = {**prepared, "target_ref": target}
-                _event(repo, run_id, "batch_landing_prepared", **prepared)
-            actual = _branch_tip(repo, target)
-            new = prepared["landed_oid"]
-            old = prepared["current_tip"]
-            if actual != new:
+            while True:
+                if prepared is None:
+                    replay = git.prepare_and_replay_batch(repo, run_id=run_id, target_ref=target,
+                                                          base_sha=run["base_sha"], slices=slices)
+                    prepared = {**replay, "target_ref": target}
+                    _event(repo, run_id, "batch_landing_prepared", **prepared)
+                actual = _branch_tip(repo, target)
+                old, new = prepared["current_tip"], prepared["landed_oid"]
+                if actual == new:
+                    break
                 if actual != old:
-                    raise CommandError("land", "TARGET_REF_CONFLICT", expected=old, actual=actual, landed_oid=new)
-                git.advance_target_branch(repo, target, old, new)
+                    if _is_ancestor(repo, new, actual):
+                        break
+                    prepared = None
+                    continue
+                try:
+                    git.advance_target_branch(repo, target, old, new)
+                except (SchemaError, subprocess.CalledProcessError) as exc:
+                    if isinstance(exc, SchemaError) and exc.code != "BRANCH_CAS_FAILED":
+                        raise
+                    if _branch_tip(repo, target) == old:
+                        raise
+                    continue
+                break
             landed = {key: prepared[key] for key in ("target_ref", "current_tip", "landed_oid", "commit_map", "slice_heads")}
             _event(repo, run_id, "batch_landed", **landed)
         else:
@@ -547,10 +579,28 @@ def _land(args):
     return result
 
 
+def _merge_run_trailers(repo, main_before, verified_sha):
+    trailers = subprocess.check_output(
+        ["git", "--no-replace-objects", "-C", str(repo), "log", "--format=%(trailers:key=BBX-Run,valueonly,unfold)",
+         f"{main_before}..{verified_sha}", "--"],
+        text=True,
+    )
+    return set(trailers.splitlines())
+
+
 def _merge_main(args):
     repo = args.repo
     target = git.branch_ref(repo, args.branch)
     records = ledger.read_merge_records(repo)
+    prior = next((record for record in records if record.get("verified_sha") == args.verified_sha), {})
+    keys = ("target_ref", "main_before", "main_after")
+    if prior:
+        if prior["target_ref"] != target:
+            raise CommandError("merge", "MERGE_RECORD_CONFLICT", args.verified_sha)
+        merged = {key: prior[key] for key in keys}
+    else:
+        merged = git.merge_child_to_main(repo, args.branch, args.verified_sha, cleanup=False)
+    trailers = _merge_run_trailers(repo, merged["main_before"], args.verified_sha)
     recorded = {run_id for record in records for run_id in record.get("runs", record.get("run_ids", ()))}
     run_ids = []
     for run_id in ledger.list_run_ids(repo):
@@ -558,26 +608,48 @@ def _merge_main(args):
             continue
         run = ledger.load_run_state(repo, run_id)
         landed = run["landed"]
-        if landed and run["target_ref"] == target and _is_ancestor(repo, landed["landed_oid"], args.verified_sha):
+        if landed and run["target_ref"] == target and (
+            run_id in trailers or _is_ancestor(repo, landed["landed_oid"], args.verified_sha)
+        ):
             run_ids.append(run_id)
-    merged = git.merge_child_to_main(repo, args.branch, args.verified_sha, cleanup=args.cleanup)
-    # A retry writes to the same record key. Retain its existing attribution.
-    prior = next((record for record in records if record.get("verified_sha") == args.verified_sha), {})
     record = ledger.write_merge_record(repo, verified_sha=args.verified_sha,
                                        run_ids=[*prior.get("runs", prior.get("run_ids", ())), *run_ids],
-                                       **{key: prior.get(key, merged[key])
-                                          for key in ("target_ref", "main_before", "main_after")})
+                                       **merged)
+    if args.cleanup and (not prior or _git_ref_oid(str(repo), target) == args.verified_sha):
+        git.merge_child_to_main(repo, args.branch, args.verified_sha, cleanup=True)
     return {**merged, "run_ids": run_ids, "merge_record": str(record)}
 
 
-def _changed_paths(before, after):
-    old_status, old_stat = before
-    status, stat = after
-    paths = {
-        line[3:] for line in set(old_status.splitlines()) ^ set(status.splitlines()) if len(line) > 3
-    }
-    paths.update(line.rsplit(" | ", 1)[0].strip() for line in set(old_stat.splitlines()) ^ set(stat.splitlines())
-                 if " | " in line)
+def _review_git(repo, *args):
+    return subprocess.check_output(
+        ["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(repo), "-c", "core.fsmonitor=false", *args]
+    )
+
+
+def _review_snapshot(repo):
+    head = _branch_tip(repo, "HEAD")
+    status = _review_git(repo, "--no-optional-locks", "status", "--porcelain", "-z", "--no-renames")
+    paths = {}
+    for entry in status.split(b"\0"):
+        if not entry:
+            continue
+        code, path = entry[:2], os.fsdecode(entry[3:])
+        digest = ()
+        if code != b"??":
+            flags = ("--binary", "--no-ext-diff", "--no-textconv", "--no-renames")
+            digest = tuple(sha256(_review_git(repo, "diff", *flags, *opts, "--", path)).digest()
+                           for opts in ((), ("--cached", head)))
+        paths[path] = (code, digest)
+    return head, paths
+
+
+def _changed_paths(repo, before, after):
+    old_head, old_paths = before
+    head, new_paths = after
+    paths = {path for path in old_paths.keys() | new_paths.keys() if old_paths.get(path) != new_paths.get(path)}
+    if head != old_head:
+        names = _review_git(repo, "diff", "--name-only", "--no-renames", "-z", old_head, head, "--")
+        paths.update(os.fsdecode(name) for name in names.split(b"\0") if name)
     return sorted(paths)
 
 
@@ -585,16 +657,20 @@ def _review(args):
     repo = args.repo
     prompt = Path(args.prompt).expanduser().read_text(encoding="utf-8")
     out = Path(args.out).expanduser().resolve() if args.out else None
-    if out is not None and out.is_relative_to(repo):
-        raise CommandError("review", "OUTPUT_INSIDE_REVIEW_TREE", str(out))
-    before = git.review_tracked_snapshot(repo)
+    if out is not None:
+        worktrees = [Path(path) for path, _ in _worktree_records(str(repo))]
+        if common := _repo_common_git(str(repo)):
+            worktrees.append(Path(common))
+        if any(out.is_relative_to(path) for path in worktrees):
+            raise CommandError("review", "OUTPUT_INSIDE_REVIEW_TREE", str(out))
+    before = _review_snapshot(repo)
     turn = run_review(backend=args.backend, repo_dir=str(repo), prompt_text=prompt,
                       role=args.mode, effort=args.effort, session_id=args.session)
     result = asdict(turn)
     try:
-        after = git.review_tracked_snapshot(repo)
+        after = _review_snapshot(repo)
         if after != before:
-            result["warning"] = {"reason": "REVIEW_TREE_CHANGED", "paths": _changed_paths(before, after)}
+            result["warning"] = {"reason": "REVIEW_TREE_CHANGED", "paths": _changed_paths(repo, before, after)}
     except Exception as exc:
         result["warning"] = {"reason": "REVIEW_SNAPSHOT_FAILED", "detail": str(exc)}
     if out is not None and turn.ok:
