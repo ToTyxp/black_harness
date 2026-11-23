@@ -812,9 +812,7 @@ def manage_launchd(action: str, label: str, interval_sec: int, plist_dir: str, e
         return {"installed": False, "label": label}
 
     script_entry = script_entry or os.path.abspath(__file__)
-    loaded = action == "refresh" or subprocess.run(["launchctl", "print", service_target],
-                                                    capture_output=True).returncode == 0
-    if loaded:
+    if action == "refresh":
         with open(plist_path, "rb") as stream:
             plist_data = plistlib.load(stream)
         argv = plist_data["ProgramArguments"]
@@ -823,10 +821,13 @@ def manage_launchd(action: str, label: str, interval_sec: int, plist_dir: str, e
             raise ValueError("Loaded timer must name one triage_mailer.py entry")
         argv[entries[0]] = script_entry
     else:
+        interval = int(interval_sec)
+        if interval <= 0:
+            raise ValueError("Timer interval must be positive")
         plist_data = {
             "Label": label,
             "ProgramArguments": [sys.executable or "/usr/bin/python3", "-B", script_entry, "--run-once"],
-            "StartInterval": max(10, int(interval_sec)),
+            "StartInterval": interval,
             "RunAtLoad": True,
             "EnvironmentVariables": {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", **extra_env},
         }
@@ -849,12 +850,15 @@ def manage_launchd(action: str, label: str, interval_sec: int, plist_dir: str, e
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--run-once", action="store_true")
-    ap.add_argument("--install-timer", action="store_true")
-    ap.add_argument("--uninstall-timer", action="store_true")
+    actions = ap.add_mutually_exclusive_group()
+    actions.add_argument("--run-once", action="store_true")
+    actions.add_argument("--install-timer", action="store_true")
+    actions.add_argument("--refresh-timer", action="store_true")
+    actions.add_argument("--uninstall-timer", action="store_true")
     ap.add_argument("--label", default="com.gemini-codex.triage-mailer")
     ap.add_argument("--interval-sec", type=int, default=7200)
     ap.add_argument("--plist-dir", default=os.path.expanduser("~/Library/LaunchAgents"))
+    ap.add_argument("--script-entry")
     args = ap.parse_args()
 
     extra_env = {}
@@ -862,9 +866,13 @@ def main() -> None:
         if os.environ.get(k):
             extra_env[k] = os.environ[k]
 
-    if args.install_timer:
-        ensure_triage_env_template(get_config_dir())
-        print(json.dumps(manage_launchd("install", args.label, args.interval_sec, args.plist_dir, extra_env), indent=2))
+    if args.install_timer or args.refresh_timer:
+        if args.install_timer:
+            ensure_triage_env_template(get_config_dir())
+        action = "install" if args.install_timer else "refresh"
+        timer = manage_launchd(action, args.label, args.interval_sec, args.plist_dir, extra_env,
+                               script_entry=args.script_entry)
+        print(json.dumps(timer, indent=2))
     elif args.uninstall_timer:
         print(json.dumps(manage_launchd("uninstall", args.label, args.interval_sec, args.plist_dir, extra_env), indent=2))
     else:

@@ -341,15 +341,9 @@ print(triage_mailer.ensure_triage_env_template(triage_mailer.get_config_dir()))
 
 if [ -f "$ROLLBACK_TMP/$TIMER_LABEL.loaded" ]; then
   TIMER_TOUCHED=1
-  TIMER_OUT=$(python3 -B -c '
-import json, sys
-
-scripts, label, plist_dir, script_entry = sys.argv[1:]
-sys.path.insert(0, scripts)
-from triage_mailer import manage_launchd
-
-print(json.dumps(manage_launchd("refresh", label, 0, plist_dir, {}, script_entry=script_entry)))
-' "$REPO_ROOT/plugin/scripts" "$TIMER_LABEL" "$PLIST_DIR" "$PLUGIN_LINK/scripts/triage_mailer.py") || exit 77
+  # A rollback target may predate the refresh command.
+  TIMER_OUT=$(python3 -B "$REPO_ROOT/plugin/scripts/triage_mailer.py" --refresh-timer \
+    --label "$TIMER_LABEL" --plist-dir "$PLIST_DIR" --script-entry "$PLUGIN_LINK/scripts/triage_mailer.py") || exit 77
 elif [ "$ENABLE_TIMER" -eq 1 ]; then
   TIMER_TOUCHED=1
   TIMER_OUT=$(python3 -B "$PLUGIN_LINK/scripts/triage_mailer.py" --install-timer \

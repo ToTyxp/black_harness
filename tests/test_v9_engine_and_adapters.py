@@ -1123,19 +1123,23 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(plistlib.loads(path.read_bytes()), expected)
         self.assertEqual([row["step"] for row in self.events()], ["drain", "triage", "bootstrap"])
 
-    def test_timer_install_preserves_loaded_service_configuration(self):
+    def test_timer_install_replaces_loaded_interval_and_environment(self):
         self.launch_state(TIMER_LABEL, loaded=True)
         path = self.plists / (TIMER_LABEL + ".plist")
-        expected = plistlib.loads(path.read_bytes())
         script = ROOT / "plugin/scripts/triage_mailer.py"
-        expected["ProgramArguments"][2] = str(script)
+        log_dir = str(self.root / "override-logs")
         result = subprocess.run(
             [sys.executable, "-B", str(script), "--install-timer", "--plist-dir", str(self.plists),
-             "--interval-sec", "999"],
-            env=self.env, capture_output=True, text=True, timeout=10,
+             "--interval-sec", "7"],
+            env=dict(self.env, CODEX_BLACKBOX_LOG_DIR=log_dir), capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(plistlib.loads(path.read_bytes()), expected)
+        installed = plistlib.loads(path.read_bytes())
+        self.assertEqual(installed["StartInterval"], 7)
+        self.assertEqual(installed["ProgramArguments"], [sys.executable, "-B", str(script), "--run-once"])
+        self.assertTrue(installed["RunAtLoad"])
+        self.assertEqual(installed["EnvironmentVariables"]["CODEX_BLACKBOX_LOG_DIR"], log_dir)
+        self.assertNotIn("ALERT_COOLDOWN_SEC", installed["EnvironmentVariables"])
 
     def test_rollback_restores_existing_unloaded_plist_and_removes_first_link(self):
         self.link.unlink()
