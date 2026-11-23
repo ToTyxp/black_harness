@@ -6,6 +6,7 @@ import ast
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import re
 import shlex
 import stat
 import subprocess
+import tempfile
 import time
 from typing import Any, Dict, List
 from urllib.parse import quote
@@ -51,7 +53,9 @@ JS_TOKEN = re.compile(
     r'''|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`'''
     r"""|/(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\n])+/[a-z]*|[A-Za-z_$][\w$]*|=>|[^\s]"""
 )
-HAN_NAME = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U000323af]{1,4}")
+HAN = r"[\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U000323af]"
+HAN_NAME = re.compile(HAN + "{1,4}")
+HAN_TAG = re.compile(HAN + "{2,6}")
 LOCK_FD_ENV = "BBX_ATLAS_LOCK_FD"
 
 
@@ -937,15 +941,19 @@ def _valid_name(entry, root):
     return {"name": name, "why": _safe_text(why, 20, root)}
 
 
+def _valid_tag(value):
+    return isinstance(value, str) and HAN_TAG.fullmatch(value) is not None
+
+
 def _read_cache(path, root):
     cache = _read_json(path)
-    names = cache.get("names")
+    names, tags = cache.get("names"), cache.get("tags")
     names = {
-        signature: entry for signature, value in names.items()
-        if (entry := _valid_name(value, root))
+        sig: entry for sig, value in names.items() if (entry := _valid_name(value, root))
     } if isinstance(names, dict) else {}
+    tags = {key: tag for key, tag in tags.items() if _valid_tag(tag)} if isinstance(tags, dict) else {}
     fail_until = cache.get("fail_until")
-    return {"names": names, "fail_until": fail_until if isinstance(fail_until, (int, float)) else 0}
+    return {"names": names, "tags": tags, "fail_until": fail_until if isinstance(fail_until, (int, float)) else 0}
 
 
 def _layer_signatures(graph):
@@ -958,7 +966,6 @@ def _layer_signatures(graph):
 def _resolve_names(graph, names, signatures):
     entries = {}
     used = set()
-    reused = {}
     for layer in graph["layers"]:
         layer_id = layer["id"]
         signature = signatures[layer_id]
@@ -971,8 +978,6 @@ def _resolve_names(graph, names, signatures):
                 similarity = len(members & previous) / len(members | previous)
                 if similarity > best or (similarity == best and entry is None):
                     best, entry = similarity, names[old_signature]
-            if entry is not None:
-                reused[signature] = entry
         if entry and entry["name"] not in used:
             entries[layer_id] = entry
             used.add(entry["name"])
@@ -985,7 +990,35 @@ def _resolve_names(graph, names, signatures):
             break
         for layer_id in demoted:
             del entries[layer_id]
-    return entries, reused
+    return entries
+
+
+class _CachedLabels:
+    def __init__(self, graph, cache):
+        self.signatures = _layer_signatures(graph)
+        self.layers = _resolve_names(graph, cache["names"], self.signatures)
+        self.reused = {self.signatures[lid]: entry for lid, entry in self.layers.items()
+                       if self.signatures[lid] not in cache["names"]}
+        self.tag_keys = {}
+        self.tags = {}
+        for node in graph["nodes"]:
+            role = node["only_does"] or node["path"]
+            digest = hashlib.sha1(role.encode("utf-8", errors="surrogatepass")).hexdigest()[:8]
+            key = self.tag_keys[node["id"]] = node["id"] + ":" + digest
+            if key in cache["tags"]:
+                self.tags[node["id"]] = cache["tags"][key]
+
+    @property
+    def missing(self):
+        return len(self.layers) < len(self.signatures) or len(self.tags) < len(self.tag_keys)
+
+    def apply(self, graph):
+        for layer in graph["layers"]:
+            if entry := self.layers.get(layer["id"]):
+                layer.update(label=entry["name"], why=entry["why"], ai_named=True)
+        for node in graph["nodes"]:
+            if node["id"] in self.tags:
+                node["tag"] = self.tags[node["id"]]
 
 
 @contextmanager
@@ -1012,35 +1045,30 @@ def _name_lock(path, inherited=None):
 def _apply_names(graph, root):
     if not graph["layers"] or (path := _cache_path(root)) is None:
         return
-    signatures = _layer_signatures(graph)
     cache = _read_cache(path, root)
-    entries, reused = _resolve_names(graph, cache["names"], signatures)
-    allow_spawn = not os.environ.get("CODEX_BLACKBOX_CONFIG_DIR") or bool(os.environ.get("BBX_ATLAS_BRIDGE"))
-    should_spawn = (
-        allow_spawn and len(entries) < len(signatures) and cache["fail_until"] <= time.time()
-        and not policy.is_workspace_paused_fast(str(root))
-    )
-    if reused or should_spawn:
+    labels = _CachedLabels(graph, cache)
+    allow_spawn = "CODEX_BLACKBOX_CONFIG_DIR" not in os.environ or bool(os.environ.get("BBX_ATLAS_BRIDGE"))
+    should_spawn = (labels.missing and allow_spawn and cache["fail_until"] <= time.time()
+                    and not policy.is_workspace_paused_fast(str(root)))
+    if labels.reused or should_spawn:
         try:
             with _name_lock(path.with_suffix(".lock")) as fd:
                 if fd is not None:
                     cache = _read_cache(path, root)
-                    entries, reused = _resolve_names(graph, cache["names"], signatures)
-                    if reused:
-                        cache["names"].update(reused)
+                    labels = _CachedLabels(graph, cache)
+                    if labels.reused:
+                        cache["names"].update(labels.reused)
                         bbx_schema._atomic_write_json(str(path), cache)
-                    if should_spawn and len(entries) < len(signatures) and cache["fail_until"] <= time.time():
-                        # The worker inherits the held lock, covering process start as well as inference.
+                    if should_spawn and labels.missing and cache["fail_until"] <= time.time():
+                        # Carry the lock through exec so concurrent status calls share one worker.
                         subprocess.Popen(
-                            ["python3", "-B", str(Path(__file__).resolve()), "name-layers", "--workspace", str(root)],
+                            ["python3", "-B", str(Path(__file__).resolve()), "label", "--workspace", str(root)],
                             env={**os.environ, LOCK_FD_ENV: str(fd)}, pass_fds=(fd,), start_new_session=True,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                         )
         except (OSError, ValueError):
             pass
-    for layer in graph["layers"]:
-        if entry := entries.get(layer["id"]):
-            layer.update(label=entry["name"], why=entry["why"], ai_named=True)
+    labels.apply(graph)
 
 
 def build_atlas_graph(workspace: str, parsed_rows: List[Dict[str, str]]) -> Dict[str, Any]:
@@ -1062,93 +1090,106 @@ def build_atlas_graph(workspace: str, parsed_rows: List[Dict[str, str]]) -> Dict
     return graph
 
 
-def _prompt(graph):
-    directories = {
-        part.casefold()
-        for node in graph["nodes"] for part in posixpath.dirname(node["path"]).split("/") if part
+def _semantic_words(text):
+    # Drop complete path-like spans, including unquoted filenames in prose.
+    return " ".join(word for word in re.findall(r"[\w./\\~-]+", TICKS.sub(" ", text))
+                    if not any(c in word for c in "/\\.~"))
+
+
+def _topology(graph, counts, aliases):
+    nodes = []
+    for node in graph["nodes"]:
+        label = posixpath.basename(node["label"].replace("\\", "/").rstrip("/"))
+        stem, suffix = posixpath.splitext(label)
+        name = _semantic_words(stem if suffix.lower() in CODE_SUFFIXES else label)
+        item = {"id": aliases[node["id"]], "layer": node["layer"], "name": name or "模块"}
+        if node["unmapped"]:
+            item["files"] = counts[node["id"]]
+        else:
+            item["role"] = _semantic_words(node["only_does"])[:40]
+        nodes.append(item)
+    return {
+        "layers": [layer["id"] for layer in graph["layers"]],
+        "nodes": nodes,
+        "edges": [{"from": aliases[e["from"]], "to": aliases[e["to"]]} for e in graph["edges"]],
     }
 
-    def semantic(text, fallback):
-        if text.casefold() in directories or not re.fullmatch(r"[\w -]+", text):
-            return fallback
-        return text
 
-    layers = defaultdict(list)
-    membership = {}
-    for node in graph["nodes"]:
-        layer = node["layer"]
-        membership[node["id"]] = layer
-        label = "未登记模块" if node["unmapped"] else semantic(node["label"], "已登记模块")
-        tag = semantic(node["tag"], "")
-        layers[layer].append(f"{label}（{tag}）" if tag else label)
-    links = Counter(
-        (membership[edge["from"]], membership[edge["to"]])
-        for edge in graph["edges"] if membership[edge["from"]] != membership[edge["to"]]
+def _bridge_labels(path, topology):
+    request = (
+        "根据节点职责和调用拓扑，给每层起不同的中文名，给每个节点写中文短签。"
+        "层名一至四个汉字，why 最多二十字，短签二至六个汉字。仅返回 JSON。"
+        '格式为 {"layers":{"L0":{"name":"入口","why":"接收请求"}},"tags":{"n0":"调度"}}。\n'
+        + json.dumps(topology, ensure_ascii=False, separators=(",", ":"))
     )
-    return "\n".join([
-        "根据各层的模块语义和层间调用，为每层起一个不同的中文概括名。",
-        '只输出 JSON，格式为 {"layers":[{"id":"L0","name":"入口","why":"负责接受请求"}]}。',
-        "name 使用一至四个汉字，why 最多二十字。",
-        "",
-        *(f"{layer} {'、'.join(labels)}" for layer, labels in layers.items()),
-        *(f"{source} → {target}（{count}）" for (source, target), count in sorted(links.items())),
-        "",
-    ])
-
-
-def _bridge_names(root, cache_path, graph):
-    prompt = cache_path.with_suffix(".prompt.md")
-    work = cache_path.parent / "work" / cache_path.stem
-    if work.resolve() != work:
-        return []
-    work.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if any(work.iterdir()):
-        return []
-    fd = os.open(prompt, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        stream.write(_prompt(graph))
-    bridge = os.environ.get("BBX_ATLAS_BRIDGE") or Path(__file__).resolve().parents[1] / "runtime" / "codex-bridge.sh"
-    output = subprocess.check_output(
-        ["sh", str(bridge), "run-reviewer", "--effort", "low", str(work), str(prompt)],
-        stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=NAME_TIMEOUT,
-        encoding="utf-8", errors="replace",
-    )
+    with tempfile.TemporaryDirectory(dir=path.parent) as temporary:
+        work = Path(temporary) / "work"
+        work.mkdir()
+        prompt = Path(temporary) / "request"
+        prompt.write_text(request, encoding="utf-8")
+        output = subprocess.check_output(
+            ["sh", os.environ.get("BBX_ATLAS_BRIDGE") or Path(__file__).resolve().parents[1] / "runtime" / "codex-bridge.sh",
+             "run-reviewer", "--effort", "low", str(work), str(prompt)],
+            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=NAME_TIMEOUT,
+            encoding="utf-8", errors="replace",
+        )
     payload = json.loads(output[output.index("{"):output.rindex("}") + 1])
-    return payload["layers"] if isinstance(payload, dict) and isinstance(payload.get("layers"), list) else []
+    return payload if isinstance(payload, dict) else {}
 
 
-def _name_layers(root, rows, inherited=None):
+def _label(root, rows, force=False, inherited=None):
     path = _cache_path(root)
     if path is None:
         return
     with _name_lock(path.with_suffix(".lock"), inherited) as fd:
         if fd is None or policy.is_workspace_paused_fast(str(root)):
             return
-        graph, _ = _build_graph(root, rows)
-        signatures = _layer_signatures(graph)
+        graph, counts = _build_graph(root, rows)
+        if graph["source_mode"] == "doc_only" or not graph["nodes"]:
+            return
         cache = _read_cache(path, root)
-        entries, reused = _resolve_names(graph, cache["names"], signatures)
-        cache["names"].update(reused)
-        if len(entries) == len(signatures) or cache["fail_until"] > time.time():
-            if reused:
+        labels = _CachedLabels(graph, cache)
+        cache["names"].update(labels.reused)
+        if not force and (not labels.missing or cache["fail_until"] > time.time()):
+            if labels.reused:
                 bbx_schema._atomic_write_json(str(path), cache)
             return
+        aliases = {node["id"]: f"n{i}" for i, node in enumerate(graph["nodes"])}
         try:
-            reply = _bridge_names(root, path, graph)
+            reply = _bridge_labels(path, _topology(graph, counts, aliases))
         except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
-            reply = []
-        pending = set(signatures) - entries.keys()
-        used = {entry["name"] for entry in entries.values()}
-        accepted = {}
-        for value in reply:
-            if entry := _valid_name(value, root):
-                layer_id = value.get("id")
-                if isinstance(layer_id, str) and layer_id in pending and entry["name"] not in used:
-                    accepted[signatures[layer_id]] = entry
-                    pending.remove(layer_id)
-                    used.add(entry["name"])
-        cache["names"].update(accepted)
-        cache["fail_until"] = 0 if accepted else time.time() + NAME_BACKOFF
+            reply = {}
+        layers = reply.get("layers")
+        changes = {}
+        if isinstance(layers, dict):
+            for lid in labels.signatures:
+                if (force or lid not in labels.layers) and (entry := _valid_name(layers.get(lid), root)):
+                    changes[lid] = entry
+        # Keep valid cached and local labels when a partial reply would displace them.
+        while changes:
+            used = {labels.layers.get(layer["id"], {}).get("name", layer["label"])
+                    for layer in graph["layers"] if layer["id"] not in changes}
+            collisions = []
+            for lid, entry in changes.items():
+                if entry["name"] in used:
+                    collisions.append(lid)
+                used.add(entry["name"])
+            if not collisions:
+                break
+            for lid in collisions:
+                del changes[lid]
+        for lid, entry in changes.items():
+            cache["names"][labels.signatures[lid]] = entry
+
+        tags = reply.get("tags")
+        received = bool(changes)
+        if isinstance(tags, dict):
+            for mid, alias in aliases.items():
+                if (force or mid not in labels.tags) and _valid_tag(tags.get(alias)):
+                    cache["tags"][labels.tag_keys[mid]] = tags[alias]
+                    received = True
+        incomplete = _CachedLabels(graph, cache).missing
+        cache["fail_until"] = time.time() + NAME_BACKOFF if incomplete or not received else 0
         bbx_schema._atomic_write_json(str(path), cache)
 
 
@@ -1158,8 +1199,10 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("graph", "name-layers"):
-        commands.add_parser(command).add_argument("--workspace", required=True)
+    commands.add_parser("graph").add_argument("--workspace", required=True)
+    label = commands.add_parser("label", aliases=["name-layers"])
+    label.add_argument("--workspace", required=True)
+    label.add_argument("--force", action="store_true")
     args = parser.parse_args()
     root = Path(args.workspace).expanduser().resolve()
     rows = parse_workspace_atlas(str(root))
@@ -1167,7 +1210,7 @@ def main():
         print(json.dumps(build_atlas_graph(str(root), rows), ensure_ascii=True))
     else:
         inherited = os.environ.pop(LOCK_FD_ENV, "")
-        _name_layers(root, rows, int(inherited) if inherited.isdecimal() else None)
+        _label(root, rows, args.force, int(inherited) if inherited.isdecimal() else None)
 
 
 if __name__ == "__main__":

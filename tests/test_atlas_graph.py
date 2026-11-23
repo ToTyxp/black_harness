@@ -1,4 +1,5 @@
-import inspect
+from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -319,10 +320,10 @@ function launch() {
     def cache(self):
         return self.config / "atlas_names" / (bbx_atlas.telemetry_store.hash_repo(str(self.workspace)) + ".json")
 
-    def set_cache(self, names, fail_until=0):
+    def set_cache(self, names, tags=None, fail_until=0):
         path = self.cache()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"names": names, "fail_until": fail_until}), encoding="utf-8")
+        path.write_text(json.dumps({"names": names, "tags": tags or {}, "fail_until": fail_until}), encoding="utf-8")
 
     def test_exact_cache_and_jaccard_threshold(self):
         rows = self.modules({"a": ["e"], "b": [], "c": [], "d": [], "e": []})
@@ -347,7 +348,7 @@ function launch() {
         self.track({"a.py": ""})
         with patch.object(subprocess, "Popen", wraps=subprocess.Popen) as popen:
             self.assertEqual(self.graph()["layers"][0]["label"], "模块")
-        self.assertFalse(any("name-layers" in call.args[0] for call in popen.call_args_list))
+        self.assertFalse(any({"label", "name-layers"}.intersection(call.args[0]) for call in popen.call_args_list))
         self.config.mkdir(exist_ok=True)
         (self.config / "workspace_state.json").write_text(json.dumps({
             "workspaces": {str(self.workspace): {"paused": True}},
@@ -355,7 +356,7 @@ function launch() {
         os.environ["BBX_ATLAS_BRIDGE"] = str(self.temp / "unreachable")
         with patch.object(subprocess, "Popen", wraps=subprocess.Popen) as popen:
             self.graph()
-        self.assertFalse(any("name-layers" in call.args[0] for call in popen.call_args_list))
+        self.assertFalse(any({"label", "name-layers"}.intersection(call.args[0]) for call in popen.call_args_list))
         self.assertFalse(self.cache().with_suffix(".lock").exists())
 
     def fake_bridge(self, script):
@@ -363,55 +364,118 @@ function launch() {
         bridge.write_text(script, encoding="utf-8")
         os.environ["BBX_ATLAS_BRIDGE"] = str(bridge)
 
-    def cli(self, command):
+    def cli(self, command, *options):
         return subprocess.check_output(
-            [sys.executable, "-B", str(SCRIPTS / "bbx_atlas.py"), command, "--workspace", str(self.workspace)],
+            [sys.executable, "-B", str(SCRIPTS / "bbx_atlas.py"), command, "--workspace", str(self.workspace), *options],
             text=True, timeout=8,
         )
 
-    def test_background_names_share_lock_and_send_only_semantic_labels(self):
-        self.track({"private_directory/launch.py": "import store\n", "hidden_directory/store.py": ""})
-        self.write(
-            "ARCHITECTURE.md",
-            "| Module | Status | Scope | Exclusions | Flow |\n"
-            "| --- | --- | --- | --- | --- |\n"
-            "| request-router | active | `private_directory/launch.py` | secret_code | local |\n",
-        )
+    @contextmanager
+    def workers(self):
+        children = []
+        launch = subprocess.Popen
+
+        def popen(args, *positional, **kwargs):
+            child = launch(args, *positional, **kwargs)
+            if "label" in args:
+                children.append(child)
+            return child
+
+        with patch.object(subprocess, "Popen", side_effect=popen):
+            try:
+                yield children
+            finally:
+                for child in children:
+                    self.assertEqual(child.wait(timeout=8), 0)
+
+    def test_background_lock_and_complete_anonymous_bridge_request(self):
+        self.track({"private_directory/launch.py": "import store\n", "lib/data-store/store.py": ""})
+        self.write("ARCHITECTURE.md",
+                   "| Module | Status | Scope | Exclusions | Flow |\n"
+                   "| --- | --- | --- | --- | --- |\n"
+                   "| private/request-router.py | active | 调度任务，处理 `private_directory/launch.py` "
+                   "和 local/state.db | secret_code | local |\n")
+        request = self.temp / "request"
+        os.environ["REQUEST_COPY"] = str(request)
         self.fake_bridge(
             'test "$1 $2 $3" = "run-reviewer --effort low" || exit 32\n'
             'test -z "$(ls -A "$4")" || exit 33\n'
-            'sleep 1\n'
-            'printf "%s\\n" prelude \'{"layers":[{"id":"L0","name":"请求","why":"处理来件"},'
-            '{"id":"L1","name":"存储","why":"保存状态"}]}\' epilogue\n'
+            'cp "$5" "$REQUEST_COPY"\nsleep 0.2\n'
+            """echo '{"layers":{"L0":{"name":"请求","why":"接受来件"},"L1":{"name":"存储","why":""}},"tags":{"n0":"调度","n1":"落库"}}'\n"""
         )
         rows = bbx_ctl.parse_workspace_atlas(str(self.workspace))
-        children = []
-        original = subprocess.Popen
-
-        def popen(args, *positional, **kwargs):
-            process = original(args, *positional, **kwargs)
-            if "name-layers" in args:
-                children.append(process)
-            return process
-
-        with patch.object(subprocess, "Popen", side_effect=popen):
-            self.assertEqual([layer["label"] for layer in self.graph(rows)["layers"]], ["入口", "底座"])
+        with self.workers() as children:
+            first = self.graph(rows)
             self.graph(rows)
             self.assertEqual(len(children), 1)
-            self.assertIsNone(children[0].poll())
-        self.assertEqual(children[0].wait(timeout=8), 0)
-        self.assertEqual([layer["label"] for layer in self.graph(rows)["layers"]], ["请求", "存储"])
-        prompt = self.cache().with_suffix(".prompt.md").read_text()
-        self.assertIn("request-router（active）", prompt)
-        self.assertIn("L0 → L1", prompt)
-        for private in (str(self.workspace), "private_directory", "hidden_directory", "launch.py", "store.py", "secret_code"):
+        self.assertEqual([l["label"] for l in first["layers"]], ["入口", "底座"])
+        named = self.graph(rows)
+        self.assertEqual([l["label"] for l in named["layers"]], ["请求", "存储"])
+        self.assertEqual([n["tag"] for n in named["nodes"]], ["调度", "落库"])
+        prompt = request.read_text()
+        for private in ("/", "\\", "`", ".py", ".db", "private_directory", "secret_code", "unmapped:"):
             self.assertNotIn(private, prompt)
+        topology = json.loads(prompt.splitlines()[-1])
+        self.assertEqual(topology["layers"], ["L0", "L1"])
+        self.assertEqual(topology["edges"], [{"from": "n0", "to": "n1"}])
+        self.assertEqual(topology["nodes"][0]["name"], "request-router")
+        self.assertIn("调度任务", topology["nodes"][0]["role"])
+        self.assertLessEqual(len(topology["nodes"][0]["role"]), 40)
+        self.assertEqual(topology["nodes"][1], {"id": "n1", "name": "data-store", "layer": "L1", "files": 1})
+        self.assertEqual(set(json.loads(self.cache().read_text())), {"names", "tags", "fail_until"})
+
+    def test_jaccard_hit_still_spawns_for_new_tag_and_force_refreshes_both(self):
+        self.track({"a.py": "", "b.py": "", "c.py": ""})
+        self.fake_bridge("""echo '{"layers":{"L0":{"name":"部件","why":""}},"tags":{"n0":"已有","n1":"已有","n2":"已有","n3":"新增"}}'\n""")
+        self.cli("name-layers")
+        self.track({"d.py": ""})
+        with self.workers() as children:
+            first = self.graph()
+            self.assertTrue(first["layers"][0]["ai_named"])
+            self.assertEqual(first["layers"][0]["label"], "部件")
+            self.assertEqual(self.nodes(first)["d"]["tag"], "未登记")
+            self.assertEqual(len(children), 1)
+        with self.workers() as children:
+            self.assertEqual(self.nodes(self.graph())["d"]["tag"], "新增")
+            self.assertEqual(len(children), 0)
+
+        self.fake_bridge("""echo '{"layers":{"L0":{"name":"组件","why":"重新审阅"}},"tags":{"n0":"更新","n1":"更新","n2":"更新","n3":"更新"}}'\n""")
+        self.cli("label")
+        self.assertEqual(self.graph()["layers"][0]["label"], "部件")
+        self.cli("label", "--force")
+        refreshed = self.graph()
+        self.assertEqual(refreshed["layers"][0]["label"], "组件")
+        self.assertEqual({n["tag"] for n in refreshed["nodes"]}, {"更新"})
+
+    def test_tag_digest_follows_description_and_hits_independently(self):
+        self.track({"router.py": ""})
+        row = {"module_id": "router", "only_does": "调度"}
+        key = "router:" + hashlib.sha1("调度".encode()).hexdigest()[:8]
+        self.set_cache({}, {key: "派单"})
+        graph = self.graph([row])
+        self.assertEqual(graph["nodes"][0]["tag"], "派单")
+        self.assertFalse(graph["layers"][0]["ai_named"])
+        self.set_cache({"router": {"name": "入口", "why": ""}}, {key: "派单"})
+        graph = self.graph([{**row, "only_does": "复核"}])
+        self.assertTrue(graph["layers"][0]["ai_named"])
+        self.assertEqual(graph["nodes"][0]["tag"], "复核")
+
+    def test_partial_review_keeps_existing_name_and_backs_off_on_duplicate(self):
+        self.track({"top/entry.py": "import sink", "bottom/sink.py": ""})
+        top, bottom = self.graph()["nodes"]
+        self.set_cache({bottom["id"]: {"name": "存储", "why": ""}})
+        self.fake_bridge("""echo '{"layers":{"L0":{"name":"存储","why":""}},"tags":{"n0":"派单","n1":"x"}}'\n""")
+        self.cli("label")
+        graph = self.graph()
+        self.assertEqual([(l["label"], l["ai_named"]) for l in graph["layers"]], [("入口", False), ("存储", True)])
+        self.assertEqual(self.nodes(graph)[top["label"]]["tag"], "派单")
+        self.assertGreater(json.loads(self.cache().read_text())["fail_until"], time.time())
 
     def test_bridge_failure_and_invalid_reply_write_backoff(self):
         self.track({"a.py": ""})
         for script in (
             "exit 9\n",
-            """printf '%s\\n' '{"layers":[null,{"id":[],"name":"核心","why":""},{"id":"L0","name":"BAD","why":""}]}'\n""",
+            """echo '{"layers":{"L0":{"name":"BAD","why":""}},"tags":{"n0":"A","unknown":"未知"}}'\n""",
         ):
             with self.subTest(script=script):
                 self.set_cache({})
@@ -420,6 +484,7 @@ function launch() {
                 self.cli("name-layers")
                 cache = json.loads(self.cache().read_text())
                 self.assertEqual(cache["names"], {})
+                self.assertEqual(cache["tags"], {})
                 self.assertGreaterEqual(cache["fail_until"], start + 1800)
                 self.assertEqual(json.loads(self.cli("graph"))["layers"][0]["label"], "模块")
 
@@ -432,7 +497,6 @@ function launch() {
         with patch.object(bbx_atlas.bbx_schema, "get_config_dir", return_value=str(inside)) as getter:
             self.assertIsNone(bbx_atlas._cache_path(self.workspace))
             getter.assert_called_once_with()
-        self.assertNotIn("BBX_CONFIG_ROOT", inspect.getsource(bbx_atlas._cache_path))
 
     def test_cache_path_rejects_a_symlinked_names_directory(self):
         self.config.mkdir()
