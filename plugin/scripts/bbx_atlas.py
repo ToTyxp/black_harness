@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import shlex
 import stat
 import subprocess
 import time
@@ -24,10 +25,8 @@ from guards import policy
 
 CODE_SUFFIXES = frozenset(".py .sh .js .mjs .cjs .ts .tsx .jsx .go .rs .java .rb .applescript".split())
 JS_SUFFIXES = tuple(".js .mjs .cjs .ts .tsx .jsx".split())
-EXCLUDED_DIRS = frozenset("test tests __tests__ fixtures archive archived node_modules".split())
+EXCLUDED_DIRS = frozenset("test tests __tests__ fixtures archive archived node_modules dist build .git".split())
 GENERIC_WORDS = frozenset("agent bbx control global isolation js module plugin py sh squad".split())
-MAX_FILE_BYTES = 256 * 1024
-MAX_FILES = 3000
 MAX_NODES = 24
 MAX_DEPTH = 5
 NAME_TIMEOUT = 180
@@ -45,8 +44,14 @@ ABSOLUTE_PATH = re.compile(
 FILE_NAME = re.compile(
     r"(?<![\w.-])[\w.-]+\.(?:" + "|".join(sorted(suffix[1:] for suffix in CODE_SUFFIXES)) + r")(?![\w.-])"
 )
-QUOTED = re.compile(r"""(['"`])([^'"`\r\n]+)\1""")
-JS_IMPORT = re.compile(r"""\b(?:from\s*|import\s*(?:\(\s*)?|require\s*\(\s*)(['"])(\.{1,2}/[^'"\r\n]+)\1""")
+PYTHON_CALLS = {"run", "Popen", "check_output", "check_call", "call", "spec_from_file_location", "import_module"}
+JS_EXEC = {"execFile", "execFileSync", "spawn", "spawnSync", "fork"}
+JS_PATH_CALLS = {"join", "resolve", "realpathSync", "fileURLToPath", "URL"}
+JS_TOKEN = re.compile(
+    r"""//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|'(?:\\.|[^'\\])*'"""
+    r'''|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`'''
+    r"""|/(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\n])+/[a-z]*|[A-Za-z_$][\w$]*|=>|[^\s]"""
+)
 HAN_NAME = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U000323af]{1,4}")
 LOCK_FD_ENV = "BBX_ATLAS_LOCK_FD"
 
@@ -89,8 +94,8 @@ def _is_code(path):
     stem, suffix = posixpath.splitext(name)
     return (
         suffix in CODE_SUFFIXES
-        and not name.startswith("test_")
-        and not stem.endswith((".test", ".spec"))
+        and not name.startswith(("test_", "selftest"))
+        and not stem.endswith((".test", ".spec", "_test"))
         and "_archived" not in path.lower()
         and not EXCLUDED_DIRS.intersection(path.lower().split("/")[:-1])
     )
@@ -248,41 +253,54 @@ def _python_names(path):
     return (".".join(parts[index:]) for index in range(len(parts)))
 
 
-def _python_refs(tree, path, files, modules):
-    def python_file(directory, name):
-        stem = posixpath.join(directory, name.replace(".", "/")).rstrip("/")
-        return next(
-            (candidate for candidate in (stem + ".py", posixpath.join(stem, "__init__.py"))
-             if candidate in files),
-            None,
-        )
+def _python_refs(source, path, modules, files, script_refs):
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return
 
     def resolve(name, level):
+        if not level:
+            return modules.get(name)
         directory = posixpath.dirname(path)
-        if level:
-            for _ in range(1, level):
-                if not directory:
-                    return None
-                directory = posixpath.dirname(directory)
-            return python_file(directory, name)
-        candidates = modules.get(name, ())
-        if len(candidates) <= 1:
-            return candidates[0] if candidates else None
-        while directory:
-            if candidate := python_file(directory, name):
-                return candidate
+        for _ in range(level - 1):
+            if not directory:
+                return None
             directory = posixpath.dirname(directory)
-        return python_file(directory, name)
+        stem = posixpath.join(directory, name.replace(".", "/")).rstrip("/")
+        for candidate in (stem + ".py", posixpath.join(stem, "__init__.py")):
+            if candidate in files:
+                return candidate
+        return None
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                yield resolve(alias.name, 0)
+                yield resolve(alias.name, 0), 2
         elif isinstance(node, ast.ImportFrom):
             base = node.module or ""
-            yield resolve(base, node.level)
+            yield resolve(base, node.level), 2
             for alias in node.names:
-                yield resolve(".".join(filter(None, (base, alias.name))), node.level)
+                yield resolve(".".join(filter(None, (base, alias.name))), node.level), 2
+        elif isinstance(node, ast.Call):
+            name = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+            if name not in PYTHON_CALLS:
+                continue
+            if name == "spec_from_file_location":
+                args = node.args[1:2]
+                keywords = {"location"}
+            else:
+                args = node.args[:1]
+                keywords = {"name"} if name == "import_module" else {"args", "executable"}
+            pending = args + [kw.value for kw in node.keywords if kw.arg in keywords]
+            while pending:
+                expr = pending.pop()
+                if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+                    yield from script_refs(expr.value)
+                elif isinstance(expr, (ast.List, ast.Tuple, ast.BinOp, ast.JoinedStr, ast.Starred)):
+                    pending.extend(ast.iter_child_nodes(expr))
+                elif isinstance(expr, ast.Call):
+                    pending.extend(expr.args)
 
 
 def _relative_js(origin, target, files):
@@ -305,57 +323,225 @@ def _open_regular(path):
         yield stream
 
 
+class _JavaScript:
+    """Index lexical bindings, then follow only expressions used by a process call."""
+
+    def __init__(self, source):
+        self.tokens = []
+        self.newlines = set()
+        self.close = {}
+        self.scope = []
+        stack = []
+        scope = -1
+        end = 0
+        for match in JS_TOKEN.finditer(source):
+            token = match[0]
+            if token.startswith(("//", "/*")):
+                continue
+            i = len(self.tokens)
+            if "\n" in source[end:match.start()]:
+                self.newlines.add(i)
+            end = match.end()
+            self.tokens.append(token)
+            self.scope.append(scope)
+            if token in ("(", "[", "{"):
+                stack.append(i)
+                if token == "{":
+                    scope = i
+            elif token in (")", "]", "}") and stack:
+                opening = stack.pop()
+                self.close[opening] = i
+                if token == "}":
+                    scope = self.scope[opening]
+        self.bindings = {}
+        self._index_bindings()
+
+    def _top(self, start, end):
+        while start < end:
+            yield start
+            start = self.close.get(start, start) + 1
+
+    def _end(self, start):
+        # End of an initializer or return, including automatic semicolon insertion.
+        t = self.tokens
+        for i in self._top(start, len(t)):
+            if t[i] in (",", ";", ")", "]", "}"):
+                return i
+            if i > start and i in self.newlines and t[i] not in (".", "(", "[", "+", "?", ":") and t[i-1] not in (".", "+", "?", ":", "=>"):
+                return i
+        return len(t)
+
+    def _index_bindings(self):
+        t = self.tokens
+        bodies = {}
+        for i, token in enumerate(t):
+            if token in ("const", "let", "var"):
+                j = i + 1
+                while j + 2 < len(t) and t[j+1] == "=":
+                    start = j + 2
+                    end = self._end(start)
+                    key = self.scope[i], t[j]
+                    if t[start:start+3] == ["(", ")", "=>"]:
+                        start += 3
+                        if t[start:start+1] == ["{"]:
+                            bodies[start] = []
+                            self.bindings[key] = True, bodies[start]
+                        else:
+                            self.bindings[key] = True, [(start, end)]
+                    else:
+                        self.bindings[key] = False, [(start, end)]
+                    if t[end:end+1] != [","]:
+                        break
+                    j = end + 1
+            elif token == "function" and i + 2 < len(t):
+                args = i + 1 if t[i+1] == "(" else i + 2
+                body = self.close.get(args, -1) + 1
+                if body and t[body:body+1] == ["{"]:
+                    bodies[body] = []
+                    if args == i + 2 and body == args + 2:
+                        self.bindings[self.scope[i], t[i+1]] = True, bodies[body]
+            elif token == "return" and i + 1 not in self.newlines:
+                scope = self.scope[i]
+                while scope >= 0 and scope not in bodies:
+                    scope = self.scope[scope]
+                if scope in bodies:
+                    bodies[scope].append((i+1, self._end(i+1)))
+
+    def _scripts(self, start, end, unique):
+        t = self.tokens
+        pending, visited = [(start, end)], set()
+        while pending:
+            i, end = pending.pop()
+            while i < end:
+                token = t[i]
+                if token[0] in "'\"`":
+                    name = posixpath.basename(token[1:-1])
+                    if name.endswith((".py", ".sh")) and name in unique:
+                        yield unique[name], 1
+                elif token in ("(", "[") and i in self.close:
+                    pending.append((i+1, self.close[i]))
+                elif token.isidentifier():
+                    call = t[i+1:i+2] == ["("] and i+1 in self.close
+                    if call and token in JS_PATH_CALLS:
+                        pending.append((i+2, self.close[i+1]))
+                    elif t[i-1:i] != ["."] and t[i+1:i+2] != ["."]:
+                        scope = self.scope[i]
+                        while scope >= 0 and (scope, token) not in self.bindings:
+                            scope = self.scope[scope]
+                        key = scope, token
+                        binding = self.bindings.get(key)
+                        if binding and key not in visited and binding[0] == call and (not call or t[i+2] == ")"):
+                            visited.add(key)
+                            pending.extend(binding[1])
+                    if call:
+                        i += 1
+                i = self.close.get(i, i) + 1
+
+    def references(self, path, files, unique):
+        t = self.tokens
+        for i, token in enumerate(t):
+            if token in ("from", "import", "require"):
+                j = i + 1 + (t[i+1:i+2] == ["("])
+                if j < len(t) and t[j][0] in "'\"" and t[j][1:].startswith(("./", "../")):
+                    yield _relative_js(path, t[j][1:-1], files), 2
+            if token in JS_EXEC and t[i+1:i+2] == ["("] and i+1 in self.close:
+                start, end = i+2, self.close[i+1]
+                # Only the executable and argv can name scripts. Options and callbacks cannot.
+                commas = (j for j in self._top(start, end) if t[j] == ",")
+                next(commas, None)
+                yield from self._scripts(start, next(commas, end), unique)
+
+
+def _shell_refs(source, python_refs, script_refs):
+    lines = iter(source.splitlines(keepends=True))
+    for line in lines:
+        while line.endswith("\\\n"):
+            line = line[:-2] + next(lines, "")
+        if line.lstrip().startswith("#") or not ("<<" in line or FILE_NAME.search(line)):
+            continue
+        lexer = shlex.shlex(line, posix=True, punctuation_chars="();&|<>")
+        lexer.whitespace_split = True
+        try:
+            words = list(lexer)
+        except ValueError:
+            continue
+        command = ""
+        heredocs = []
+        for i, word in enumerate(words):
+            if re.fullmatch(r"[();&|]+", word):
+                command = ""
+            elif word == "<<" and i+1 < len(words):
+                marker = re.fullmatch(r"(-?)([A-Za-z_]\w*)", words[i+1])
+                if marker:
+                    heredocs.append((marker, command))
+            elif not command:
+                if word in {"if", "then", "elif", "else", "do", "while", "!", "exec", "env", "command"} or "=" in word:
+                    continue
+                command = posixpath.basename(word)
+                yield from script_refs(word)
+            elif command in {"python", "python3", "sh", "bash", "zsh", "node", "source", "."}:
+                yield from script_refs(word)
+        for marker, interpreter in heredocs:
+            body = []
+            for line in lines:
+                if marker[1]:
+                    line = line.lstrip("\t")
+                if line.rstrip("\r\n") == marker[2]:
+                    break
+                body.append(line)
+            if interpreter in {"python", "python3"}:
+                yield from python_refs("".join(body))
+
+
 def _references(root, files):
-    basenames = defaultdict(list)
-    modules = defaultdict(list)
+    names = defaultdict(list)
+    imports = defaultdict(list)
     for path, suffix in files.items():
-        basenames[posixpath.basename(path)].append(path)
+        names[posixpath.basename(path)].append(path)
         if suffix == ".py":
             for name in _python_names(path):
-                modules[name].append(path)
-    refs = {}
-    for path in sorted(files)[:MAX_FILES]:
+                imports[name].append(path)
+    unique = {name: paths[0] for name, paths in names.items() if len(paths) == 1}
+    modules = {name: paths[0] for name, paths in imports.items() if len(paths) == 1}
+
+    def script_refs(literal):
+        basename = posixpath.basename(literal)
+        if basename in unique:
+            yield unique[basename], 1
+        else:
+            for match in FILE_NAME.finditer(literal):
+                if match[0] in unique:
+                    yield unique[match[0]], 1
+
+    edges, executables = {}, set()
+    for path, suffix in files.items():
         try:
             with _open_regular(root / path) as stream:
-                raw = stream.read(MAX_FILE_BYTES)
+                raw = stream.read() if suffix in (".py", ".sh", *JS_SUFFIXES) else stream.read(2)
         except OSError:
             continue
+        if raw.startswith(b"#!") or suffix == ".sh":
+            executables.add(path)
         if b"\0" in raw:
             continue
         source = raw.decode("utf-8", errors="replace")
-        suffix = files[path]
-        targets = set()
-        if suffix == ".py":
-            try:
-                targets.update(_python_refs(ast.parse(source), path, files, modules))
-            except (SyntaxError, RecursionError):
-                pass
-        elif suffix in JS_SUFFIXES:
-            targets.update(_relative_js(path, match[2], files) for match in JS_IMPORT.finditer(source))
 
-        # Bare shell arguments and quoted basenames are both common cross-language references.
-        names = {match[0] for match in FILE_NAME.finditer(source)}
-        for match in QUOTED.finditer(source):
-            literal = match[2]
-            candidate = posixpath.normpath(posixpath.join(posixpath.dirname(path), literal))
-            if literal in files:
-                targets.add(literal)
-            elif candidate in files:
-                targets.add(candidate)
-            elif (name := posixpath.basename(literal)) in basenames:
-                names.add(name)
-        for name in names:
-            candidates = basenames.get(name, ())
-            sibling = posixpath.join(posixpath.dirname(path), name)
-            if sibling in files:
-                targets.add(sibling)
-            elif len(candidates) == 1:
-                targets.add(candidates[0])
-        targets.discard(None)
-        targets.discard(path)
-        if targets:
-            refs[path] = targets
-    return refs
+        def python_refs(text):
+            return _python_refs(text, path, modules, files, script_refs)
+
+        if suffix == ".py":
+            refs = python_refs(source)
+        elif suffix == ".sh":
+            refs = _shell_refs(source, python_refs, script_refs)
+        elif suffix in JS_SUFFIXES:
+            refs = _JavaScript(source).references(path, files, unique)
+        else:
+            continue
+        for target, weight in refs:
+            if target and target != path:
+                pair = path, target
+                edges[pair] = max(edges.get(pair, 0), weight)
+    return edges, executables
 
 
 def _discover(nodes, owners, files, refs):
@@ -529,7 +715,10 @@ def _build_graph(root, parsed_rows):
     tracked = _tracked_files(root)
     files = {path: posixpath.splitext(path)[1].lower() for path in tracked or () if _is_code(path)}
     nodes, owners, pruned = _registered(parsed_rows, root, tracked, files)
-    refs = _references(root, files)
+    file_edges, _ = _references(root, files)
+    refs = defaultdict(set)
+    for source, target in file_edges:
+        refs[source].add(target)
     _discover(nodes, owners, files, refs)
     edges = {
         (owners[source], owners[target])

@@ -176,26 +176,79 @@ class AtlasGraphTests(unittest.TestCase):
             "plugin/scripts": "plugin/scripts/", "scripts": "scripts/", "工具/scripts": "工具/scripts/",
         })
 
-    def test_code_only_filters_and_connects_python_js_and_shell(self):
-        self.track({
-            "entry.mjs": 'export { start } from "./ui/page";\n',
-            "ui/page.js": "const helper = 'boot.sh';\n",
-            "bin/boot.sh": "python worker.py\n",
-            "engines/worker.py": "from lib import storage\n",
-            "lib/storage.py": "",
-            "unused.mjs": "",
-            "test/hidden.py": "", "tests/hidden.py": "", "src/__tests__/hidden.py": "",
-            "fixtures/hidden.py": "", "archive/hidden.py": "", "archived/hidden.py": "",
-            "skills_archived/hidden.py": "", "node_modules/hidden.js": "",
-            "src/test_hidden.py": "", "src/hidden.test.js": "", "src/hidden.spec.tsx": "",
-            "src/hidden.py.disabled": "",
+    def references(self, sources):
+        self.track(sources)
+        files = {p: Path(p).suffix for p in sources if bbx_atlas._is_code(p)}
+        return bbx_atlas._references(self.workspace, files)[0]
+
+    def test_python_and_shell_only_link_execution_and_imports(self):
+        edges = self.references({
+            "entry.py": """
+import guards.policy
+from . import local
+DENIED = {'dead.py'}
+config = {'script': 'dead.py'}
+log('dead.py')
+subprocess.run(['sh', 'bin/run.sh'], env={'UNUSED': 'dead.py'})
+spec_from_file_location('ignored', Path('dynamic.py'))
+subprocess.call(['sh', 'not-run.sh'])
+""",
+            "bin/run.sh": """# python3 dead.py
+cat <<'TEXT'
+python3 dead.py
+TEXT
+exec python3 -B - "$@" <<'PY'
+from guards import policy
+import local
+dead = "dead.py"
+PY
+python3 dynamic.py # dead.py
+""",
+            "pkg/guards/policy.py": "", "local.py": "", "dynamic.py": "", "dead.py": "",
         })
+        self.assertEqual(edges, {
+            ("entry.py", "pkg/guards/policy.py"): 2, ("entry.py", "local.py"): 2,
+            ("entry.py", "bin/run.sh"): 1, ("entry.py", "dynamic.py"): 1,
+            ("bin/run.sh", "pkg/guards/policy.py"): 2, ("bin/run.sh", "local.py"): 2,
+            ("bin/run.sh", "dynamic.py"): 1,
+        })
+
+    def test_js_follows_only_used_arguments_bindings_and_helper_returns(self):
+        edges = self.references({
+            "ui/entry.mjs": """
+import { render } from './view';
+const a = 'a.py', b = 'b.sh';
+const text = "spawn('python', ['a.py'])";
+function resolvePath() {
+  const ignored = 'b.sh';
+  const live = path.join(base, 'live.py');
+  return realpathSync(live);
+}
+function unused() { const ctl = 'a.py'; }
+function launch() {
+  const ctl = resolvePath()
+  const argv = ['-B', ctl]
+  execFileSync(python, argv, {env: {OTHER: 'a.py'}});
+}
+// require('./ghost.js'); fork('b.sh');
+""",
+            "ui/view/index.ts": "require('../../dep.cjs');", "dep.cjs": "",
+            "ui/ghost.js": "", "live.py": "", "a.py": "", "b.sh": "",
+        })
+        self.assertEqual(edges, {("ui/entry.mjs", "ui/view/index.ts"): 2,
+                                 ("ui/entry.mjs", "live.py"): 1,
+                                 ("ui/view/index.ts", "dep.cjs"): 2})
+
+    def test_code_only_filters(self):
+        excluded = ["test/hidden.py", "tests/hidden.py", "src/__tests__/hidden.py",
+                    "fixtures/hidden.py", "archive/hidden.py", "archived/hidden.py",
+                    "skills_archived/hidden.py", "node_modules/hidden.js", "dist/a.ts",
+                    "build/a.py", "src/test_hidden.py", "src/hidden.test.js", "src/hidden.spec.tsx",
+                    "src/hidden_test.go", "src/selftest-v6.sh", "src/hidden.py.disabled"]
+        self.track(dict.fromkeys(["keep.py", *excluded], ""))
         graph = self.graph()
         self.assertEqual(graph["source_mode"], "code_only")
-        self.assertEqual(set(self.nodes(graph)), {"entry", "ui", "bin", "engines", "lib", "unused"})
-        self.assertEqual(self.edges(graph), {
-            ("entry", "ui"), ("ui", "bin"), ("bin", "engines"), ("engines", "lib"),
-        })
+        self.assertEqual([n["path"] for n in graph["nodes"]], ["keep.py"])
 
     def test_relative_python_import_disambiguates_packages_and_cyclic_edges_remain(self):
         self.track({
