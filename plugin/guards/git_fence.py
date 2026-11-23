@@ -6,11 +6,15 @@ import argparse
 import fnmatch
 import json
 import os
+from pathlib import Path
 import posixpath
 import re
+import stat
 import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from .policy import CREDENTIAL_BASENAMES, home_path, worker_seatbelt_denied_paths
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -28,6 +32,7 @@ LARGE_ASSET_SUFFIXES = (
     ".ckpt", ".gguf", ".h5", ".parquet", ".mp4", ".mov", ".zip",
 )
 ROUND_TRAILER_KEYS = ("BBX-Run", "BBX-Slice", "BBX-Round")
+VERIFY_CREDENTIAL_BASENAMES = CREDENTIAL_BASENAMES | {".netrc"}
 
 
 class SchemaError(Exception):
@@ -36,6 +41,52 @@ class SchemaError(Exception):
         self.code = code
         self.message = message
         self.exit_code = exit_code
+
+
+def check_local_git_directory(directory: Path) -> None:
+    """Require the selected Git directory to own its configuration and common state."""
+    try:
+        local = directory.resolve(strict=True)
+        config = directory / "config"
+        common_file = directory / "commondir"
+        if directory.is_symlink() or not stat.S_ISREG(config.lstat().st_mode):
+            raise ValueError("Git config must be a local regular file")
+        if os.path.lexists(common_file):
+            if not stat.S_ISREG(common_file.lstat().st_mode):
+                raise ValueError("commondir must be a regular file")
+            common = os.fsdecode(common_file.read_bytes()).removesuffix("\n")
+            if (local / common).resolve(strict=True) != local:
+                raise ValueError("commondir leaves the selected Git directory")
+        raw = subprocess.check_output(
+            ["git", "-C", str(local), "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
+            stderr=subprocess.PIPE,
+        )
+        paths = os.fsdecode(raw).removesuffix("\n").split("\n")
+        if len(paths) != 2 or any(Path(path).resolve(strict=True) != local for path in paths):
+            raise ValueError("Git directory and common directory must both match the selected directory")
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+        raise SchemaError("GIT_DIRECTORY_DENY", f"Unsafe local Git directory: {directory}") from exc
+
+
+def verification_denied_paths(home: Path) -> set[Path]:
+    paths = worker_seatbelt_denied_paths(None, home=home) | {home / ".netrc"}
+    return {Path(home_path(path, home)).resolve() for path in paths}
+
+
+def check_checkout_symlinks(checkout: Path) -> None:
+    root = checkout.resolve(strict=True)
+    for path in checkout.rglob("*"):
+        if not path.is_symlink():
+            continue
+        try:
+            try:
+                target = path.resolve(strict=True)
+            except FileNotFoundError:
+                target = path.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise SchemaError("VERIFY_CHECKOUT_REJECT", f"Unresolvable checkout symlink: {path.relative_to(checkout)}") from exc
+        if target == root or not target.is_relative_to(root):
+            raise SchemaError("VERIFY_CHECKOUT_REJECT", f"Checkout symlink leaves the tree: {path.relative_to(checkout)}")
 
 
 # Match the literal markers without embedding them in the audited source.

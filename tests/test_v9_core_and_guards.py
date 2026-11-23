@@ -179,6 +179,11 @@ class SeatbeltTests(RepoFixture):
         config_secret.write_text("synthetic BBX configuration")
         named_secret = self.root / "auth.json"
         named_secret.write_text("synthetic auth")
+        netrc = fake_home / ".netrc"
+        netrc.write_text("synthetic netrc")
+        other_netrc = self.root / ".netrc"
+        other_netrc.write_text("synthetic alternate netrc")
+        child = Path(bbx_git.child_create(self.repo, "feat/seatbelt")["child_wt"])
         (self.repo / "source.txt").write_text("dirty caller content")
         script = """
 import errno, os, pathlib, socket, subprocess, sys
@@ -206,7 +211,8 @@ print('source readable, TMPDIR writable, and protected operations denied')
 """
         with patch.dict(os.environ, {"HOME": str(fake_home)}):
             command = shlex.join([sys.executable, "-B", "-c", script, str(credentials),
-                                  str(config_secret), str(named_secret)])
+                                  str(config_secret), str(named_secret), str(netrc), str(other_netrc),
+                                  str(self.repo / "source.txt"), str(child / "source.txt")])
             outcome = bbx_git.run_verified_sandbox_cmd(
                 str(self.repo), pinned_oid=self.base, verify_cmd=f"printf hello >/dev/null && {command}",
             )
@@ -220,6 +226,7 @@ print('source readable, TMPDIR writable, and protected operations denied')
             shlex.join([sys.executable, "-B", "-c",
                         "import unittest; unittest.TextTestRunner().run(unittest.TestSuite())"]),
             shlex.join(["printf", "%s\n", "collected 0 items"]),
+            shlex.join(["printf", "%s\n", "TAP version 13", "1..0", "# tests 0"]),
         ]
         for command in commands:
             with self.subTest(command=command):
@@ -227,15 +234,143 @@ print('source readable, TMPDIR writable, and protected operations denied')
                 self.assertEqual(outcome["exit_code"], 0, outcome)
                 self.assertTrue(outcome["vacuous"], outcome)
                 self.assertFalse(outcome["ok"])
+        grep = bbx_git.run_verified_sandbox_cmd(self.repo, pinned_oid=self.base, verify_cmd="grep pinned source.txt")
+        self.assertTrue(grep["ok"], grep)
 
     def test_zero_test_output_recognition(self):
-        for line in (b"Ran 0 tests in 0.001s\n", b"\x1b[1mcollected 0 items\x1b[0m\n"):
+        for line in (b"Ran 0 tests in 0.001s\n", b"\x1b[1mcollected 0 items\x1b[0m\n", b"1..0\n", b"# tests 0\n"):
             self.assertTrue(bbx_git._verify_was_vacuous(0, [line]))
             self.assertFalse(bbx_git._verify_was_vacuous(1, [line]))
         self.assertFalse(bbx_git._verify_was_vacuous(0, [b"Ran 1 test in 0.001s\n"]))
+        self.assertFalse(bbx_git._verify_was_vacuous(0, [b"TAP version 13\n", b"1..1\n", b"# tests 1\n"]))
+
+    def test_checkout_checks_the_final_target_of_every_symlink(self):
+        (self.repo / "first").symlink_to("second")
+        (self.repo / "second").symlink_to("source.txt")
+        git(self.repo, "add", "first", "second")
+        git(self.repo, "commit", "-qm", "internal symlink chain")
+        valid = self.root / "valid"
+        valid.mkdir()
+        bbx_git._write_checkout(self.repo, "HEAD", valid)
+        self.assertEqual((valid / "first").read_text(), "pinned content\n")
+
+        (self.repo / "second").unlink()
+        (self.repo / "second").symlink_to("../outside")
+        git(self.repo, "commit", "-qam", "change final symlink target")
+        invalid = self.root / "invalid"
+        invalid.mkdir()
+        with self.assertRaises(bbx_schema.SchemaError) as raised:
+            bbx_git._write_checkout(self.repo, "HEAD", invalid)
+        self.assertEqual(raised.exception.code, "VERIFY_CHECKOUT_REJECT")
 
 
 class GitFenceTests(RepoFixture):
+    def make_clone(self):
+        git(self.repo, "branch", "feat/clone")
+        return bbx_git.create_slice_clone(self.repo, run_id="run", slice_id="slice", base_sha=self.base,
+                                          target_ref="refs/heads/feat/clone", scope=self.scope)
+
+    def test_step_repo_checks_common_directory_and_config_before_writes(self):
+        wt = self.make_clone()
+        step = wt / bbx_git.STEP_DIR
+        original = (step / "config").read_bytes()
+        common = self.repo / ".git"
+        host_config = (common / "config").read_bytes()
+        (step / "commondir").write_text(str(common) + "\n")
+
+        def check_denied():
+            with self.assertRaises(bbx_schema.SchemaError) as raised:
+                bbx_git.update_step_round_config(wt, run_id="run", slice_id="slice", round_id="r1", scope=self.scope)
+            self.assertEqual(raised.exception.code, "GIT_DIRECTORY_DENY")
+            self.assertEqual((common / "config").read_bytes(), host_config)
+
+        check_denied()
+        (step / "commondir").unlink()
+        with patch.dict(os.environ, {"GIT_DIR": str(common)}):
+            check_denied()
+        with patch.dict(os.environ, {"GIT_COMMON_DIR": str(common)}):
+            check_denied()
+        (step / "config").unlink()
+        (step / "config").symlink_to(common / "config")
+        check_denied()
+        (step / "config").unlink()
+        (step / "config").write_bytes(original)
+        bbx_git.update_step_round_config(wt, run_id="run", slice_id="slice", round_id="r1", scope=self.scope)
+        self.assertEqual(git(step, "config", "--local", "--get", "bbx.roundId"), "r1")
+
+    def test_clone_creation_resumes_only_a_bound_clone(self):
+        wt = self.make_clone()
+        wrapper = wt / ".task-tmp/bbx-step-git"
+        wrapper.unlink()
+
+        def retry():
+            return bbx_git.create_slice_clone(self.repo, run_id="run", slice_id="slice", base_sha=self.base,
+                                              target_ref="refs/heads/feat/clone", scope=self.scope)
+
+        self.assertEqual(retry(), wt)
+        self.assertTrue(wrapper.is_file())
+        step = wt / bbx_git.STEP_DIR
+        git(step, "config", "bbx.sliceId", "other")
+        with self.assertRaises(bbx_schema.SchemaError) as raised:
+            retry()
+        self.assertEqual(raised.exception.code, "CLONE_BINDING_MISMATCH")
+        self.assertTrue(wt.is_dir())
+
+    def test_clone_removal_preserves_unique_branch_and_stash_commits(self):
+        wt = self.make_clone()
+        step = wt / bbx_git.STEP_DIR
+        spare = git(step, "commit-tree", f"{self.base}^{{tree}}", "-p", self.base, "-m", "spare work")
+        git(step, "update-ref", "refs/heads/spare", spare)
+        with self.assertRaises(bbx_schema.SchemaError) as raised:
+            bbx_git.remove_clone(self.repo, wt)
+        self.assertEqual(raised.exception.code, "UNIMPORTED_STEP_REFS")
+        self.assertTrue(wt.exists())
+
+        git(step, "update-ref", "-d", "refs/heads/spare", spare)
+        git(step, "update-ref", "--create-reflog", "refs/stash", spare)
+        git(step, "update-ref", "refs/stash", self.base)
+        with self.assertRaisesRegex(bbx_schema.SchemaError, "refs/stash"):
+            bbx_git.remove_clone(self.repo, wt)
+        git(self.repo, "fetch", str(step), f"{spare}:refs/bbx/test/preserved")
+        bbx_git.remove_clone(self.repo, wt)
+        self.assertFalse(wt.exists())
+
+    def test_merge_main_retry_cleans_up_remaining_child_and_accepts_complete_cleanup(self):
+        data = bbx_git.child_create(self.repo, "feat/retry")
+        child = Path(data["child_wt"])
+        (child / "source.txt").write_text("verified\n")
+        git(child, "commit", "-qam", "verified")
+        tip = git(child, "rev-parse", "HEAD")
+        self.assertEqual(bbx_git.merge_child_to_main(self.repo, "feat/retry", tip)["main_before"], self.base)
+        self.assertTrue(child.is_dir())
+
+        (child / "untracked").touch()
+        with self.assertRaisesRegex(bbx_schema.SchemaError, "edited child"):
+            bbx_git.merge_child_to_main(self.repo, "feat/retry", tip, cleanup=True)
+        (child / "untracked").unlink()
+        for _ in range(2):
+            merged = bbx_git.merge_child_to_main(self.repo, "feat/retry", tip, cleanup=True)
+            self.assertEqual((merged["main_before"], merged["main_after"]), (tip, tip))
+            self.assertFalse(child.exists())
+            self.assertEqual(git(self.repo, "branch", "--list", "feat/retry"), "")
+
+    def test_review_snapshot_detects_clean_head_and_same_size_tracked_changes(self):
+        before = bbx_git.review_tracked_snapshot(self.repo)
+        git(self.repo, "commit", "--allow-empty", "-qm", "advance")
+        advanced = bbx_git.review_tracked_snapshot(self.repo)
+        self.assertNotEqual(advanced[0], before[0])
+        self.assertEqual(len(advanced), 2)
+        source = self.repo / "source.txt"
+        for staged in (False, True):
+            snapshots = []
+            for value in ("aaaa\n", "bbbb\n"):
+                source.write_text(value)
+                if staged:
+                    git(self.repo, "add", source.name)
+                snapshots.append(bbx_git.review_tracked_snapshot(self.repo))
+            self.assertEqual(snapshots[0][0], snapshots[1][0])
+            self.assertNotEqual(snapshots[0][1], snapshots[1][1])
+
     def test_commit_msg_accepts_v9_card_and_stamps_round_trailers_once(self):
         path = self.root / "message"
         message = card("slice").split("\nBBX-Mode:", 1)[0]
@@ -289,8 +424,13 @@ class GitFenceTests(RepoFixture):
 
     def test_verify_profile_keeps_write_exceptions_narrow(self):
         writable = self.root / "verify-tmp"
-        profile = bbx_git._verify_profile(self.repo, writable)
+        child = Path(bbx_git.child_create(self.repo, "feat/profile")["child_wt"])
+        with patch.dict(os.environ, {"HOME": str(self.root)}):
+            profile = bbx_git._verify_profile(child, writable)
         self.assertIn("(deny network*)", profile)
+        for denied in (self.repo, child, self.root / ".netrc"):
+            self.assertIn(f'(deny file-read* (subpath "{denied}"))', profile)
+        self.assertIn('[.]netrc', profile)
         rules = profile.partition("(deny file-write*)")[2]
         self.assertEqual(
             [line for line in rules.splitlines() if line.startswith("(allow file-write*")],
@@ -405,7 +545,7 @@ class GitFenceTests(RepoFixture):
             bbx_git.advance_target_branch(self.repo, ref, self.base, tip)
         merged = bbx_git.merge_child_to_main(self.repo, "feat/batch", tip)
         self.assertEqual(merged["main_after"], tip)
-        self.assertEqual(bbx_git.review_tracked_snapshot(self.repo), ("", ""))
+        self.assertEqual(bbx_git.review_tracked_snapshot(self.repo), (f"HEAD={tip}\n", ""))
 
         notes = left / ".task-tmp/recast-notes.md"
         notes.write_text("retained")

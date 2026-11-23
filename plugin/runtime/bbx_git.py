@@ -29,7 +29,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import bbx_ledger as ledger
 import bbx_schema as schema
 from guards import git_fence
-from guards.policy import BBX_RUNS_ROOT, CREDENTIAL_BASENAMES, home_path, worker_seatbelt_denied_paths
+from guards.policy import BBX_RUNS_ROOT
 
 STAGED_REF_PREFIX = "refs/bbx/v9/staged"
 IMPORTED_REF_PREFIX = "refs/bbx/v9/imported"
@@ -39,7 +39,7 @@ RUNTIME = Path(__file__).resolve().parent
 STEP_DIR = ".task-tmp/step-repo.git"
 STEP_REF = "refs/heads/step"
 VERIFY_TAIL_BYTES = 16 * 1024
-ZERO_TESTS = re.compile(rb"^[ \t]*(?:Ran\s+0\s+tests\b|collected\s+0\s+items\b)")
+ZERO_TESTS = re.compile(rb"^(?:[ \t]*(?:Ran\s+0\s+tests\b|collected\s+0\s+items\b)|(?:1\.\.0|# tests 0)[ \t\r]*$)")
 ANSI_ESCAPE = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
@@ -173,6 +173,7 @@ def _ensure_commit(repo, source, base):
 
 
 def _check_object_store(repo_git):
+    git_fence.check_local_git_directory(repo_git)
     objects = repo_git / "objects"
     if objects.is_symlink() or not objects.is_dir() or (objects / "info").is_symlink() or any(
         os.path.lexists(objects / "info" / name) for name in ("alternates", "http-alternates")
@@ -229,6 +230,25 @@ def _install_wrapper(wt):
     wrapper.chmod(0o755)
 
 
+def _resume_slice_clone(repo, wt, branch, base, run_id, slice_id, scope):
+    _require_clone_origin(repo, wt)
+    if (_git_text(wt, "symbolic-ref", "--no-recurse", "HEAD") != f"refs/heads/{branch}"
+            or schema._git_ref_oid(str(wt), "HEAD") != base):
+        _reject("CLONE_BINDING_MISMATCH", f"Existing clone does not match the slice branch and base: {wt}")
+    with locked_step_repo(wt) as step_git:
+        config = {"moduleId": slice_id, "runId": run_id, "sliceId": slice_id, "mode": "agile"}
+        if (_git_text(step_git, "symbolic-ref", "--no-recurse", "HEAD") != STEP_REF
+                or step_tip(step_git) != base or any(
+                    _git_text(step_git, "config", "--local", "--get", f"bbx.{key}") != value
+                    for key, value in config.items()
+                )):
+            _reject("CLONE_BINDING_MISMATCH", f"Existing step repository does not belong to the slice: {wt}")
+        scope_path = wt / ".task-tmp" / "scope.json"
+        if not stat.S_ISREG(scope_path.lstat().st_mode) or json.loads(scope_path.read_bytes()) != (scope or {}):
+            _reject("CLONE_BINDING_MISMATCH", f"Existing clone scope differs from the requested scope: {wt}")
+        _install_wrapper(wt)
+
+
 def create_slice_clone(
     repo: Path | str,
     *,
@@ -254,7 +274,11 @@ def create_slice_clone(
     branch = f"work/{run_id}/{slice_id}"
     branch_ref(repo, branch)
     wt.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    wt.mkdir(mode=0o700)
+    try:
+        wt.mkdir(mode=0o700)
+    except FileExistsError:
+        _resume_slice_clone(repo, wt, branch, base_sha, run_id, slice_id, scope)
+        return wt
     try:
         _git(repo, "clone", "--no-local", "--no-checkout", "--quiet", "--template=",
              *(f"--config={key}={value}" for key, value in _worker_config().items()), str(repo), str(wt))
@@ -307,6 +331,7 @@ def _locked_step_repo(wt, *, blocking=True, create=True):
             stack.enter_context(ledger._file_lock(step_git / ".bbx-step.lock", blocking=blocking, create=create))
         except OSError as exc:
             raise schema.SchemaError("STEP_REPO_UNAVAILABLE", f"Cannot lock {step_git}") from exc
+        _check_object_store(step_git)
         yield step_git
 
 
@@ -471,17 +496,19 @@ def _write_checkout(repo, oid, checkout):
         blobs.stdin.close()
     if blobs.returncode:
         raise subprocess.CalledProcessError(blobs.returncode, command)
+    git_fence.check_checkout_symlinks(checkout)
 
 
 def _verify_profile(repo, writable):
-    home = Path.home()
-    denied = {Path(home_path(path, home)).resolve() for path in worker_seatbelt_denied_paths(None, home=home)}
-    common = schema._repo_common_git(str(repo.resolve()))
+    denied = git_fence.verification_denied_paths(Path.home())
+    repo = repo.resolve()
+    common = schema._repo_common_git(str(repo))
     if common:
         denied.add(Path(common))
-    denied.add(repo.resolve() / ".git")
+    denied.add(repo)
+    denied.update(Path(path) for path, _ in schema._worktree_records(str(repo)))
     paths = "\n".join(f"(deny file-read* (subpath {json.dumps(str(path), ensure_ascii=False)}))" for path in sorted(denied))
-    basenames = "|".join(re.escape(name) for name in sorted(CREDENTIAL_BASENAMES)).replace(r"\.", "[.]")
+    basenames = "|".join(re.escape(name) for name in sorted(git_fence.VERIFY_CREDENTIAL_BASENAMES)).replace(r"\.", "[.]")
     return (
         "(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n"
         f'(allow file-write* (subpath {json.dumps(str(writable), ensure_ascii=False)}) (literal "/dev/null"))\n'
@@ -594,7 +621,21 @@ def remove_clone(repo: Path | str, wt: Path | str) -> None:
     _clone_binding(repo, wt)
     if not wt.exists():
         return
-    _require_clone_origin(repo, wt)
+    with locked_step_repo(wt) as step_git:
+        _require_clone_origin(repo, wt)
+
+        def reachable(oid):
+            return bool(schema._git_ref_oid(str(repo), f"{oid}^{{commit}}") and _git_text(
+                repo, "for-each-ref", f"--contains={oid}", "--count=1", "--format=%(refname)",
+            ))
+
+        blocked = _unimported_step_refs(step_git, step_tip(step_git), reachable)
+        if blocked:
+            _reject("UNIMPORTED_STEP_REFS", f"Step refs still have unimported commits: {', '.join(blocked)}")
+        _remove_clone_directory(wt)
+
+
+def _remove_clone_directory(wt):
     shutil.rmtree(wt)
     try:
         wt.parent.rmdir()
@@ -605,9 +646,8 @@ def remove_clone(repo: Path | str, wt: Path | str) -> None:
 
 def _require_clone_origin(repo, wt):
     git_dir = wt / ".git"
-    if git_dir.is_symlink() or not git_dir.is_dir() or _git_text(
-        wt, "config", "--local", "--get", "remote.origin.url",
-    ) != str(_primary(repo)):
+    _check_object_store(git_dir)
+    if _git_text(wt, "config", "--local", "--get", "remote.origin.url") != str(_primary(repo)):
         _reject("WORKER_PATH_DENY", f"Clone origin does not match this repository: {wt}")
 
 
@@ -819,26 +859,33 @@ def merge_child_to_main(repo: Path | str, branch: str, verified_sha: str, *, cle
     path = _child_path(repo, ref)
     with schema.acquire_shared_locks(str(repo)):
         schema.require_direct_branch(str(repo), ref)
-        if schema._git_ref_oid(str(repo), ref) != verified:
-            _reject("CHILD_SHA_MISMATCH", f"{ref} no longer points to {verified}")
         current = _oid(schema._git_ref_oid(str(repo), schema.MAIN_REF))
+        child_tip = schema._git_ref_oid(str(repo), ref)
+        if child_tip != verified and (child_tip or current != verified):
+            _reject("CHILD_SHA_MISMATCH", f"{ref} no longer points to {verified}")
         child = _managed_child(repo, ref, path) if cleanup else None
         if child and _git_bytes(child, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"):
             _reject("DIRTY_CHILD_WORKTREE", f"Cannot clean up edited child checkout: {child}")
-        schema.advance_branch(str(repo), schema.MAIN_REF, current, verified)
+        if current != verified:
+            schema.advance_branch(str(repo), schema.MAIN_REF, current, verified)
         if cleanup:
             if child:
                 _git(repo, "worktree", "remove", "--", str(child))
-            _git(repo, "update-ref", "--no-deref", "-d", ref, verified)
+            if child_tip:
+                _git(repo, "update-ref", "--no-deref", "-d", ref, verified)
     return {"main_before": current, "main_after": verified, "target_ref": ref}
 
 
 def review_tracked_snapshot(repo: Path | str) -> Tuple[str, str]:
-    """Return lightweight (git status --porcelain --untracked-files=normal, git diff --stat) snapshot."""
-    return (
-        os.fsdecode(_git_bytes(repo, "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal")),
-        os.fsdecode(_git_bytes(repo, "diff", "--no-ext-diff", "--stat")),
-    )
+    """Return HEAD and status, plus diff statistics and a tracked patch digest."""
+    head = _git_text(repo, "rev-parse", "HEAD")
+    status = _git_bytes(repo, "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal")
+    options = ("--no-ext-diff", "--no-textconv", "--binary", "--full-index", "--no-renames")
+    unstaged = _git_bytes(repo, "diff", *options, "--patch-with-stat", "--")
+    staged = _git_bytes(repo, "diff", *options, "--cached", "--")
+    stat_output, _, _ = unstaged.partition(b"\ndiff --git ")
+    digest = hashlib.sha256(staged + b"\0" + unstaged).hexdigest() if staged or unstaged else ""
+    return f"HEAD={head}\n{os.fsdecode(status)}", f"{os.fsdecode(stat_output)}\n{digest}" if digest else ""
 
 
 def _landed_source(run, slice_id, oid):
@@ -855,12 +902,28 @@ def _clean_reclaimable_clone(repo, wt, step_git, state, reachable):
     pinned = step_tip(step_git)
     if pinned != state["head_sha"] or check_clean_against_step_tip(wt, step_git):
         return False
-    for row in _git_text(step_git, "for-each-ref", "--format=%(objectname) %(symref)").splitlines():
-        oid, _, symref = row.partition(" ")
-        if symref or (not reachable(oid) and not git_fence._is_ancestor(str(step_git), oid, pinned)):
-            return False
+    if _unimported_step_refs(step_git, pinned, reachable):
+        return False
     clone_head = schema._git_ref_oid(str(wt), "HEAD")
     return clone_head == pinned or reachable(clone_head)
+
+
+def _unimported_step_refs(step_git, pinned, reachable):
+    def preserved(oid):
+        return git_fence._is_ancestor(str(step_git), oid, pinned) or reachable(oid)
+
+    blocked = []
+    has_stash = False
+    for row in _git_text(step_git, "for-each-ref", "--format=%(refname) %(objectname) %(symref)").splitlines():
+        ref, oid, symref = row.split(" ", 2)
+        has_stash = has_stash or ref == "refs/stash"
+        if ref != STEP_REF and (symref or not preserved(oid)):
+            blocked.append(ref)
+    if has_stash and "refs/stash" not in blocked and any(
+        not preserved(oid) for oid in _git_text(step_git, "reflog", "show", "--format=%H", "refs/stash", "--").splitlines()
+    ):
+        blocked.append("refs/stash")
+    return blocked
 
 
 def gc_repo(repo: Path | str, *, apply: bool = False) -> Dict[str, Any]:
@@ -924,7 +987,7 @@ def gc_repo(repo: Path | str, *, apply: bool = False) -> Dict[str, Any]:
                                 repo, wt, step_git, state, reachable,
                             )
                             if apply and clone["reclaimable"]:
-                                remove_clone(repo, wt)
+                                _remove_clone_directory(wt)
                                 inventory["removed_clones"].append(str(wt))
                     archive_prefix = f"{RECAST_REF_PREFIX}/{run_id}/{slice_id}/"
                     for ref in (staged_ref(run_id, slice_id), imported_ref(run_id, slice_id),
