@@ -139,31 +139,57 @@ assert.ok(rendered);
 
 
 class PaneSnapshotTests(unittest.TestCase):
-    def test_render_ui_inlines_renderer_without_workspace_paths(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            workspace = root / "fixture workspace"
-            subprocess.run(["git", "init", "-q", str(workspace)], check=True, capture_output=True)
-            pane = root / "pane.html"
-            result = subprocess.run(
-                [
-                    sys.executable, "-B", str(CTL), "render-ui", "--workspace", str(workspace),
-                    "--inline-out", str(root / "inline.html"), "--pane-out", str(pane),
-                ],
-                env={
-                    **os.environ,
-                    "CODEX_BLACKBOX_CONFIG_DIR": str(root / "config"),
-                    "CODEX_BLACKBOX_LOG_DIR": str(root / "logs"),
-                },
-                capture_output=True, text=True,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            html = pane.read_text(encoding="utf-8")
-            renderer = RENDERER.read_text(encoding="utf-8").replace("</", "<\\/")
-            self.assertIn(f"<script>{renderer}</script>", html)
-            self.assertIn("S.atlas_graph", html)
-            self.assertNotIn("__BBX_ATLAS_VIEW_JS__", html)
-            self.assertNotIn(str(workspace), html)
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.workspace = self.root / "fixture workspace"
+        subprocess.run(["git", "init", "-q", str(self.workspace)], check=True, capture_output=True)
+        self.env = {
+            **os.environ,
+            "CODEX_BLACKBOX_CONFIG_DIR": str(self.root / "config"),
+            "CODEX_BLACKBOX_LOG_DIR": str(self.root / "logs"),
+            "CODEX_BLACKBOX_SELFTEST": "1",
+            "BBX_AGY_DATA_DIR": str(self.root / "host"),
+        }
+
+    def ctl(self, command, *args):
+        result = subprocess.run(
+            [sys.executable, "-B", str(CTL), command, "--workspace", str(self.workspace), *args],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_autopilot_cli_persists_and_reports_state(self):
+        for args, expected in (
+            (("--state", "status"), False), (("--state", "on"), True), (("--state", "on"), True),
+            (("--state", "status"), True), (("--state", "toggle"), False), ((), True),
+            (("--state", "off"), False), (("--state", "status"), False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(self.ctl("autopilot", *args)["autopilot"], expected)
+        self.assertIs(self.ctl("status")["autopilot"], False)
+
+    def test_render_ui_inlines_renderer_without_workspace_paths_or_redundant_data(self):
+        (self.workspace / "ARCHITECTURE.md").write_text("| demo | ready | Parses files | Publishes nothing | Input |\n")
+        self.ctl("autopilot", "--state", "on")
+        inline, pane = (self.root / name for name in ("inline.html", "pane.html"))
+        status = self.ctl("render-ui", "--inline-out", str(inline), "--pane-out", str(pane))["status"]
+        self.assertEqual(status["atlas_modules"][0]["module_id"], "demo")
+        self.assertIs(status["autopilot"], True)
+
+        html = pane.read_text(encoding="utf-8")
+        renderer = RENDERER.read_text(encoding="utf-8").replace("</", "<\\/")
+        self.assertIn(f"<script>{renderer}</script>", html)
+        self.assertIn("S.atlas_graph", html)
+        self.assertNotIn("__BBX_ATLAS_VIEW_JS__", html)
+        for snapshot in (html, inline.read_text(encoding="utf-8")):
+            self.assertNotIn(str(self.workspace), snapshot)
+            data = json.loads(snapshot.split("const S = ", 1)[1].splitlines()[0].removesuffix(";"))
+            self.assertIs(data["autopilot"], True)
+            self.assertNotIn("atlas_modules", data)
+            self.assertNotIn("open_tickets", data)
+        self.assertNotIn("atlas_graph", data)
+        self.assertEqual(data["atlas_summary"]["node_count"], len(status["atlas_graph"]["nodes"]))
 
 
 if __name__ == "__main__":

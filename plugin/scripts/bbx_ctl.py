@@ -26,6 +26,11 @@ import bbx_schema  # noqa: E402
 import telemetry_store  # noqa: E402
 import triage_mailer  # noqa: E402
 
+try:
+    from atlas_interfaces import parse_architecture_rows
+except ImportError:
+    parse_architecture_rows = None
+
 # 注：原 /bbx-doctor 技能已归档至 plugin/skills_archived/bbx-doctor/SKILL.md.disabled（不再随全局插件加载）
 SLASH_COMMANDS = [
     {
@@ -88,6 +93,8 @@ ATLAS_HEADERS = {"module", "模块", "模块 id"}
 def parse_workspace_atlas(workspace: str) -> List[Dict[str, str]]:
     if not workspace:
         return []
+    if parse_architecture_rows is not None and (rows := parse_architecture_rows(workspace)):
+        return rows
     root = Path(workspace).expanduser().resolve()
     atlas_path = root / "ARCHITECTURE.md"
     if not atlas_path.exists():
@@ -820,6 +827,7 @@ def collect_status(
         "repo_hash": telemetry_store.hash_repo(ws_real) if has_ws else "unscoped",
         "workspace_mode": mode,
         "paused": paused,
+        "autopilot": ws_state.get("autopilot") is True,
         "effective_mode": mode,
         "paused_workspaces_count": _count_paused_workspaces(),
         "release_sha": detect_release_sha(),
@@ -851,7 +859,18 @@ def _safe_script_json(obj: Any, indent: Optional[int] = None) -> str:
 
 def _render_html(filename: str, status: Dict[str, Any]) -> str:
     panel_dir = Path(SCRIPT_DIR).parent / "sidecars" / "bbx_panel"
-    exported = {k: v for k, v in status.items() if k not in ("speed_metrics", "ui_prefs")}
+    common_fields = ("workspace_name", "has_workspace", "release_sha", "paused", "autopilot", "slash_commands")
+    fields = ("timer_installed", "smtp_configured", "api_configured") if filename == "inline.html" else (
+        "generated_at", "atlas_graph",
+    )
+    exported = {key: status[key] for key in (*common_fields, *fields) if key in status}
+    if filename == "inline.html":
+        atlas = status.get("atlas_graph") or {}
+        exported["atlas_summary"] = {
+            "layer_count": len(atlas.get("layers", ())),
+            "node_count": len(atlas.get("nodes", ())),
+            "pruned_count": atlas.get("pruned_count", 0),
+        }
     html = (panel_dir / filename).read_text(encoding="utf-8")
     if "__BBX_ATLAS_VIEW_JS__" in html:
         view_js = (panel_dir / "atlas_view.js").read_text(encoding="utf-8").replace("</", "<\\/")
@@ -878,6 +897,10 @@ def build_parser() -> argparse.ArgumentParser:
         if name in ("status", "scan"):
             p.add_argument("--no-workspace", action="store_true")
 
+    p_auto = sub.add_parser("autopilot")
+    p_auto.add_argument("--workspace", default=os.getcwd())
+    p_auto.add_argument("--state", choices=("on", "off", "toggle", "status"), default="toggle")
+
     p_ui = sub.add_parser("render-ui")
     p_ui.add_argument("--workspace", default=os.getcwd())
     p_ui.add_argument("--inline-out", required=True)
@@ -903,6 +926,11 @@ def main() -> None:
         elif args.cmd in ("pause", "resume"):
             state = set_workspace_mode(ws, "paused" if args.cmd == "pause" else "active")
             result = collect_status(ws, ws_state=state, conversation_id=conv_id)
+        elif args.cmd == "autopilot":
+            if args.state == "status":
+                result = bbx_schema.get_workspace_state(ws, persist_migration=False)
+            else:
+                result = bbx_schema.set_workspace_autopilot(ws, {"on": True, "off": False, "toggle": None}[args.state])
         elif args.cmd == "scan":
             scan_res = triage_mailer.run_once()
             result = {"scan_result": scan_res, "status": collect_status(ws, conversation_id=conv_id)}

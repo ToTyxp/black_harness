@@ -11,6 +11,7 @@
         <span class="font-semibold truncate" id="wsTitle"></span>
         <span class="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[var(--secondary)] text-[var(--secondary-foreground)]" id="shaTag"></span>
       </div>
+      <span id="autopilotStatus" class="shrink-0 text-[11px] text-[var(--muted-foreground)]" hidden></span>
     </div>
 
     <div class="grid grid-cols-3 gap-2">
@@ -43,6 +44,9 @@
     const S = __BBX_STATUS_JSON__;
     document.getElementById('wsTitle').textContent = 'BBX Control · ' + S.workspace_name;
     document.getElementById('shaTag').textContent = 'B0:' + S.release_sha;
+    const autopilotStatus = document.getElementById('autopilotStatus');
+    autopilotStatus.hidden = !S.has_workspace;
+    autopilotStatus.textContent = S.autopilot ? (S.paused ? 'Autopilot 已暂停' : 'Autopilot 已开启') : 'Autopilot 已关闭';
 
     const modeText = document.getElementById('modeText');
     const modeHint = document.getElementById('modeHint');
@@ -57,9 +61,9 @@
     document.getElementById('cfgHint').textContent = 'SMTP: ' + (S.smtp_configured ? '已配' : '待填') + ' · API: ' + (S.api_configured ? '已配' : '本地兜底');
 
     // Pruning reports stale descriptions from ARCHITECTURE.md.
-    const atlas = S.atlas_graph;
-    document.getElementById('atlasText').textContent = `${atlas?.layers.length ?? 0} 层 · ${atlas?.nodes.length ?? 0} 个模块`;
-    if (atlas?.pruned_count > 0) {
+    const atlas = S.atlas_summary;
+    document.getElementById('atlasText').textContent = `${atlas.layer_count} 层 · ${atlas.node_count} 个模块`;
+    if (atlas.pruned_count > 0) {
       document.getElementById('atlasHint').textContent = `已自动剪除 ${atlas.pruned_count} 条失效登记`;
     }
 

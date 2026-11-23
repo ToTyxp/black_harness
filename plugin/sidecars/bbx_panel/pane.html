@@ -11,7 +11,10 @@
         <div class="text-sm font-semibold" id="hdrTitle"></div>
         <div class="text-[11px] text-[var(--muted-foreground)] font-mono" id="hdrSub"></div>
       </div>
-      <span id="hdrMode" class="px-2.5 py-1 rounded font-mono text-xs"></span>
+      <div class="text-right shrink-0">
+        <span id="hdrMode" class="px-2.5 py-1 rounded font-mono text-xs"></span>
+        <div id="autopilotStatus" class="text-[11px] text-[var(--muted-foreground)]" hidden></div>
+      </div>
     </div>
 
     <div class="flex gap-1.5 pt-2 border-t border-[var(--border)]">
@@ -34,6 +37,9 @@
     if (S.has_workspace) {
       hdrMode.classList.add(S.paused ? 'text-[var(--warning)]' : 'text-[var(--success)]');
     }
+    const autopilotStatus = document.getElementById('autopilotStatus');
+    autopilotStatus.hidden = !S.has_workspace;
+    autopilotStatus.textContent = S.autopilot ? (S.paused ? 'Autopilot 已暂停' : 'Autopilot 已开启') : 'Autopilot 已关闭';
 
     document.getElementById('tab-atlas').textContent = '黑盒活地图 (' + (S.atlas_graph?.nodes.length ?? 0) + ')';
     document.getElementById('tab-cmds').textContent = '人工指令 (' + S.slash_commands.length + ')';
