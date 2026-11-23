@@ -627,7 +627,7 @@ def _review_git(repo, *args):
 
 
 def _review_snapshot(repo):
-    head = _branch_tip(repo, "HEAD")
+    head = _git_ref_oid(str(repo), "HEAD")
     status = _review_git(repo, "--no-optional-locks", "status", "--porcelain", "-z", "--no-renames")
     paths = {}
     for entry in status.split(b"\0"):
@@ -637,8 +637,9 @@ def _review_snapshot(repo):
         digest = ()
         if code != b"??":
             flags = ("--binary", "--no-ext-diff", "--no-textconv", "--no-renames")
+            staged = ("--cached", head) if head else ("--cached",)
             digest = tuple(sha256(_review_git(repo, "diff", *flags, *opts, "--", path)).digest()
-                           for opts in ((), ("--cached", head)))
+                           for opts in ((), staged))
         paths[path] = (code, digest)
     return head, paths
 
@@ -648,7 +649,10 @@ def _changed_paths(repo, before, after):
     head, new_paths = after
     paths = {path for path in old_paths.keys() | new_paths.keys() if old_paths.get(path) != new_paths.get(path)}
     if head != old_head:
-        names = _review_git(repo, "diff", "--name-only", "--no-renames", "-z", old_head, head, "--")
+        if head and old_head:
+            names = _review_git(repo, "diff", "--name-only", "--no-renames", "-z", old_head, head, "--")
+        else:
+            names = _review_git(repo, "ls-tree", "-rz", "--name-only", head or old_head)
         paths.update(os.fsdecode(name) for name in names.split(b"\0") if name)
     return sorted(paths)
 
