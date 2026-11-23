@@ -11,6 +11,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 RENDERER = ROOT / "plugin" / "sidecars" / "bbx_panel" / "atlas_view.js"
+PANEL_CORE = RENDERER.with_name("core.mjs")
 CTL = ROOT / "plugin" / "scripts" / "bbx_ctl.py"
 
 SAMPLE = {
@@ -148,7 +149,9 @@ class PaneSnapshotTests(unittest.TestCase):
             "CODEX_BLACKBOX_CONFIG_DIR": str(self.root / "config"),
             "CODEX_BLACKBOX_LOG_DIR": str(self.root / "logs"),
             "CODEX_BLACKBOX_SELFTEST": "1",
+            "CODEX_BLACKBOX_PLUGIN_LINK": str(CTL.parents[1]),
             "BBX_AGY_DATA_DIR": str(self.root / "host"),
+            "ANTIGRAVITY_CONVERSATION_ID": "",
         }
 
     def ctl(self, command, *args):
@@ -168,6 +171,25 @@ class PaneSnapshotTests(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertIs(self.ctl("autopilot", *args)["autopilot"], expected)
         self.assertIs(self.ctl("status")["autopilot"], False)
+
+    def test_live_toggle_calls_the_workspace_cli(self):
+        script = """
+import assert from 'node:assert/strict';
+const { handleToggle } = await import(process.argv[1]);
+const input = { workspaceUri: process.argv[2], target: 'autopilot' };
+assert.deepEqual(handleToggle({ ...input, state: 'bad' }), { ok: false, error: 'INVALID_AUTOPILOT_STATE' });
+assert.deepEqual(handleToggle({ target: 'autopilot' }), { ok: false, error: 'NO_ACTIVE_WORKSPACE' });
+assert.deepEqual(handleToggle({ ...input, state: 'on' }), { ok: true, autopilot: true, paused: false });
+const paused = handleToggle({ workspaceUri: input.workspaceUri, mode: 'paused' });
+assert.equal(paused.status.paused, true);
+assert.deepEqual(handleToggle({ ...input, state: 'status' }), { ok: true, autopilot: true, paused: true });
+"""
+        result = subprocess.run(
+            ["node", "--input-type=module", "-e", script, PANEL_CORE.as_uri(), self.workspace.as_uri()],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIs(self.ctl("status")["autopilot"], True)
 
     def test_render_ui_inlines_renderer_without_workspace_paths_or_redundant_data(self):
         (self.workspace / "ARCHITECTURE.md").write_text("| demo | ready | Parses files | Publishes nothing | Input |\n")

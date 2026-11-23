@@ -216,6 +216,16 @@ body {
   cursor: wait;
 }
 
+.autopilot-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.autopilot-btn.on {
+  border-color: var(--bbx-green);
+  color: var(--bbx-green);
+}
+
 .icon-btn {
   display: inline-flex;
   align-items: center;

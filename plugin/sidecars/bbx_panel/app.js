@@ -968,6 +968,13 @@
     toggle.classList.toggle('on', isActive);
     toggle.setAttribute('aria-checked', String(isActive));
 
+    const autopilot = $('autopilot-toggle');
+    const autopilotOn = hasWs && s.autopilot === true;
+    autopilot.disabled = !hasWs || state.busy;
+    autopilot.classList.toggle('on', isActive && autopilotOn);
+    autopilot.setAttribute('aria-pressed', String(autopilotOn));
+    autopilot.textContent = autopilotOn ? (s.paused ? 'Autopilot · 暂停' : 'Autopilot · 开启') : 'Autopilot';
+
     $('sha-pill').textContent = 'B0:' + (s.release_sha || '--');
 
     const timerPill = $('timer-pill');
@@ -1045,6 +1052,7 @@
     state.busy = busy;
     $('scan-btn').disabled = busy;
     $('ws-toggle').disabled = busy || !state.status?.has_workspace;
+    $('autopilot-toggle').disabled = busy || !state.status?.has_workspace;
     $('refresh-btn').disabled = busy;
   }
 
@@ -1070,6 +1078,23 @@
   $('ws-toggle').addEventListener('click', () => {
     const nextMode = state.status?.paused ? 'active' : 'paused';
     switchMode(nextMode, nextMode === 'paused' ? '已暂停当前项目' : '已恢复当前项目');
+  });
+
+  $('autopilot-toggle').addEventListener('click', async () => {
+    if (state.busy || !state.status?.has_workspace) return;
+    const target = state.status.autopilot ? 'off' : 'on';
+    setBusy(true);
+    state.statusSeq += 1;
+    try {
+      const res = await postApi('/api/toggle', { target: 'autopilot', state: target });
+      if (!res?.ok) throw new Error('AUTOPILOT_FAILED');
+      renderStatus({ ...state.status, autopilot: res.autopilot, paused: res.paused });
+      showToast(res.autopilot ? (res.paused ? 'Autopilot 将在项目恢复后启用' : 'Autopilot 已开启') : 'Autopilot 已关闭');
+    } catch {
+      showToast('Autopilot 更新失败');
+    } finally {
+      setBusy(false);
+    }
   });
 
   $('scan-btn').addEventListener('click', async () => {

@@ -128,6 +128,7 @@ export function handleStatus(data = {}, fallbackConv = '') {
 }
 
 export function handleToggle(data = {}, fallbackConv = '') {
+  if (data?.target === 'autopilot') return handleAutopilot(data, fallbackConv);
   const mode = String(data?.mode || '').trim();
   if (mode !== 'paused' && mode !== 'active') {
     return { ok: false, error: 'INVALID_MODE' };
@@ -146,6 +147,22 @@ export function handleToggle(data = {}, fallbackConv = '') {
     return { ok: true, status };
   } catch {
     return { ok: false, error: 'TOGGLE_FAILED' };
+  }
+}
+
+export function handleAutopilot(data = {}, fallbackConv = '') {
+  const state = data?.state ?? 'toggle';
+  if (!['on', 'off', 'toggle', 'status'].includes(state)) {
+    return { ok: false, error: 'INVALID_AUTOPILOT_STATE' };
+  }
+  const ws = resolveWorkspace(data, fallbackConv);
+  if (!ws) return { ok: false, error: 'NO_ACTIVE_WORKSPACE' };
+
+  try {
+    const result = runBbxCtl(['autopilot', '--workspace', ws, '--state', state]);
+    return { ok: true, autopilot: result.autopilot === true, paused: result.paused === true };
+  } catch {
+    return { ok: false, error: 'AUTOPILOT_FAILED' };
   }
 }
 
