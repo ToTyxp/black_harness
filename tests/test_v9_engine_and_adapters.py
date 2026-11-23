@@ -1,0 +1,742 @@
+"""V9 orchestration tests with frozen host seams and isolated release fixtures."""
+
+from contextlib import ExitStack, contextmanager, redirect_stdout
+from copy import deepcopy
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNTIME = ROOT / "plugin" / "runtime"
+sys.path.insert(0, str(RUNTIME))
+
+import bbx
+import bbx_adapters as adapters
+import bbx_git
+import bbx_ledger
+
+BASE = "a" * 40
+TIP = "b" * 40
+LANDED = "c" * 40
+SESSION = "12345678-1234-1234-1234-123456789abc"
+REF = "refs/heads/feat/demo"
+RUN_ID = "demo-run"
+SCOPE = {"allowed": ["src/**"], "protected": ["src/internal/**"]}
+SPEC = {
+    "intent": "Fix orders", "objective": "Correct totals", "scope": SCOPE, "verify_cmd": "python3 -m unittest",
+    "context_refs": ["src/order.py"], "disambiguation": "Totals exclude tax",
+    "tradeoff_bias": "Simplicity > speed", "acceptance": ["Totals match"],
+}
+RECEIPT = {"state": "completed", "summary": "Fixed orders", "assumptions": ["Totals are rounded"]}
+
+
+class AdaptersTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.repo = root / "repo"
+        self.repo.mkdir()
+        self.wt = root / "worker"
+        self.wt.mkdir()
+        self.config = root / "config"
+        self.home = root / "home"
+        self.req = adapters.TurnRequest("codex", "sol", str(self.wt), str(self.repo), "do work")
+        self.preflight = self.enterContext(patch.object(adapters, "_codex_executable", return_value="/test/codex"))
+        self.gateway = self.enterContext(patch.object(adapters, "_gateway_preflight", return_value={"bridge_port": 1}))
+        self.enterContext(patch.object(adapters, "get_config_dir", return_value=str(self.config)))
+        self.prepare = self.enterContext(patch.object(adapters, "prepare_home", return_value=self.home))
+        self.pool = self.enterContext(patch.object(adapters.bbx_codex_pool, "run_request"))
+        self.record = self.enterContext(patch.object(adapters, "record"))
+
+    def test_default_backend_uses_gateway_home_schema_and_turn_metrics(self):
+        self.pool.return_value = {"status": 0, "session_id": SESSION, "final": json.dumps(RECEIPT),
+                                  "metrics": {"tok_per_sec": 17}, "rollout": "rollout"}
+        turn = adapters.run_turn(self.req)
+        self.assertTrue(turn.ok)
+        self.assertEqual((turn.session_id, turn.worker_state, turn.assumptions), (SESSION, "completed", RECEIPT["assumptions"]))
+        config, binary, home, request = self.pool.call_args.args
+        self.assertEqual((config, binary, home), (self.config, "/test/codex", self.home))
+        self.assertIs(request["output_schema"], adapters.WORKER_RECEIPT_SCHEMA)
+        self.prepare.assert_called_once()
+        self.assertEqual(self.record.call_args.args[:2], ("sol_worker_run", 0))
+        self.assertEqual(self.record.call_args.args[4], "rollout")
+        for speed in (17, 42):
+            board = adapters.format_board(goal="goal\nnext", intent="intent", git_stat="1 file changed",
+                                          metrics={"tok_per_sec": speed}, assumptions=turn.assumptions, summary=turn.summary)
+            self.assertEqual(len(board.splitlines()), 3)
+            self.assertIn(f"tok_per_sec={speed}", board)
+        self.assertEqual(turn.metrics["tok_per_sec"], 17)
+
+    def test_transport_exit_zero_does_not_mask_inner_failure_or_trigger_implicit_fallback(self):
+        for status, fallback, reason in ((75, False, "idle_timeout"), (0, 1, "session_busy"), (74, None, "session_busy")):
+            with self.subTest(status=status, fallback=fallback):
+                self.pool.return_value = {"status": status, "session_id": SESSION, "anomaly_reason": reason,
+                                          "fallback": fallback}
+                with patch.object(adapters.bbx_exec_supervisor, "fallback") as supervisor:
+                    result = adapters.run_turn(self.req)
+                self.assertFalse(result.ok)
+                self.assertEqual((result.session_id, result.reason, result.exit_code), (SESSION, reason, status))
+                supervisor.assert_not_called()
+
+    def test_explicit_fallback_uses_supervisor_and_preserves_outputs(self):
+        self.pool.return_value = {"status": 69, "fallback": True}
+
+        def fallback(args, home):
+            self.assertEqual(home, self.home)
+            self.assertEqual(os.environ["CODEX_HOME"], str(home))
+            self.assertEqual(args.prompt.read_text(), "do work")
+            self.assertEqual(json.loads(args.schema.read_text()), adapters.WORKER_RECEIPT_SCHEMA)
+            args.output.write_text(json.dumps(RECEIPT))
+            args.sid_out.write_text(SESSION)
+            return 0, "fallback-rollout", {"tok_per_sec": 9}
+
+        before = os.environ.get("CODEX_HOME")
+        with patch.object(adapters.bbx_exec_supervisor, "fallback", side_effect=fallback) as supervisor:
+            result = adapters.run_turn(self.req)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.session_id, SESSION)
+        self.assertEqual(os.environ.get("CODEX_HOME"), before)
+        supervisor.assert_called_once()
+
+    def test_missing_and_extra_receipt_fields_are_failures(self):
+        for text in ("", json.dumps({**RECEIPT, "head_sha": TIP}), json.dumps({**RECEIPT, "assumptions": "wrong"})):
+            self.pool.return_value = {"status": 0, "final": text}
+            result = adapters.run_turn(self.req)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.phase, "receipt")
+            self.assertIsNone(result.worker_state)
+
+    def test_compaction_extension_is_recorded_once_and_retry_is_capped(self):
+        self.req.session_id = SESSION
+        self.pool.return_value = {"status": 79, "session_id": SESSION}
+        with patch.object(adapters, "SessionState") as state:
+            state.side_effect = [
+                type("State", (), {"data": {"allowed_compactions": n, "compaction_escalated": True}})()
+                for n in (1, 2, 2)
+            ]
+            result = adapters.run_turn(self.req)
+            self.assertTrue(result.compaction_exhausted)
+            self.assertTrue(result.can_retry_salvage)
+            self.assertEqual(result.metrics["compaction_extensions"], 1)
+            self.req.compaction_extensions = 1
+            result = adapters.run_turn(self.req)
+        self.assertEqual(result.reason, "compaction_escalation")
+        self.assertEqual(result.metrics["compaction_extensions"], 1)
+        self.pool.assert_called_once()
+
+    def test_backend_and_session_are_opaque_at_dispatch_boundary(self):
+        self.req.backend, self.req.session_id = "acp-provider", "opaque/non-uuid"
+        turn = adapters.run_turn(self.req)
+        self.assertEqual((turn.backend, turn.session_id, turn.reason),
+                         ("acp-provider", "opaque/non-uuid", "backend_unsupported"))
+        self.req.backend = "codex"
+        self.assertEqual(adapters.run_turn(self.req).reason, "invalid_codex_request")
+        self.preflight.assert_not_called()
+
+    def test_codex_rejects_cross_role_resume_even_if_pool_would_fallback(self):
+        with patch.object(adapters, "SessionState") as state:
+            state.return_value.data = {"family": "worker"}
+            turn = adapters.run_review(backend="codex", repo_dir=str(self.repo), prompt_text="review",
+                                       role="reviewer", session_id=SESSION)
+        self.assertEqual(turn.reason, "invalid_codex_session")
+        self.pool.assert_not_called()
+
+    def test_review_and_probe_keep_telemetry_actions(self):
+        self.pool.return_value = {"status": 0, "final": "review result", "session_id": SESSION}
+        for role, action in (("reviewer", "reviewer_run"), ("plan-audit", "plan_audit_run")):
+            turn = adapters.run_review(backend="codex", repo_dir=str(self.repo), prompt_text="plan",
+                                       role=role, effort="max")
+            self.assertTrue(turn.ok)
+            request = self.pool.call_args.args[-1]
+            self.assertIsNone(request["output_schema"])
+            self.assertEqual(request["role"], role)
+            self.assertEqual(self.record.call_args.args[0], action)
+        with (patch.object(adapters, "probe_status", return_value={"running": False}),
+              patch.object(adapters, "summarize_probe_stats", return_value={"samples": 2})):
+            result = adapters.probe_backend(include_stats=True)
+        self.assertEqual(result["health"], {"cli": True, "gateway": True})
+        self.assertEqual(result["samples"], 2)
+        self.assertEqual(self.record.call_args.args[0], "pool_probe")
+
+
+class LedgerFixture:
+    """In-memory event log with the frozen signatures and the projected public shape."""
+
+    def __init__(self):
+        self.logs = {}
+        self.busy = False
+        self.locks = 0
+
+    @contextmanager
+    def run_lock(self, repo_dir, run_id):
+        self.locks += 1
+        try:
+            yield
+        finally:
+            self.locks -= 1
+
+    @contextmanager
+    def slice_lock(self, repo_dir, run_id, slice_id, *, blocking=False):
+        if self.busy:
+            raise bbx_ledger.LedgerError("SLICE_LOCK_BUSY", slice_id)
+        yield
+
+    def append_event(self, repo_dir, run_id, event):
+        if event["type"] in {"run_created", "round_started", "slice_staged", "batch_landing_prepared", "batch_landed"}:
+            if not self.locks:
+                raise AssertionError("compare and append need one run lock")
+        self.logs.setdefault(run_id, []).append(deepcopy(event))
+        return event
+
+    def read_events(self, repo_dir, run_id):
+        return deepcopy(self.logs.get(run_id, []))
+
+    def load_run_state(self, repo_dir, run_id):
+        return self.project_run(self.read_events(repo_dir, run_id))
+
+    def list_run_ids(self, repo_dir):
+        return sorted(self.logs)
+
+    def validate_slice_spec(self, spec, *, require_runnable=False):
+        allowed = set(SPEC)
+        if not isinstance(spec, dict) or set(spec) - allowed:
+            raise bbx_ledger.LedgerError("INVALID_SPEC", "bad spec")
+        required = ("intent", "scope", "verify_cmd", "context_refs")
+        return deepcopy(spec), [field for field in required if field not in spec]
+
+    def project_run(self, events):
+        run = {}
+        for event in events:
+            kind = event["type"]
+            if kind == "run_created":
+                run = {key: event[key] for key in ("run_id", "base_sha", "target_ref", "goal", "planned_slices")}
+                run.update(schema="bbx.run.v9", slices={}, pending_landing=None, landed=None, abandoned=False)
+                continue
+            if kind == "batch_landing_prepared":
+                run["pending_landing"] = event
+                continue
+            if kind == "batch_landed":
+                run.update(pending_landing=None, landed=event)
+                continue
+            slice_id = event["slice_id"]
+            if kind == "slice_created":
+                run["slices"][slice_id] = {key: event[key] for key in (
+                    "slice_id", "wt_real", "backend", "spec", "spec_version", "head_sha",
+                )}
+                run["slices"][slice_id].update(
+                    session_id=None, staged_oid=None, staged_round_id=None, touched_paths=[],
+                    active_round_id=None, compaction_extensions=0, rounds=[],
+                )
+                continue
+            state = run["slices"][slice_id]
+            if kind == "spec_updated":
+                state.update(spec=event["spec"], spec_version=event["spec_version"])
+            elif kind == "round_started":
+                state["rounds"].append(event)
+                state.update(active_round_id=event["round_id"], backend=event["backend"], session_id=event["session_id"])
+            elif kind == "round_finished":
+                state["rounds"][-1] = event
+                state.update(active_round_id=None, head_sha=event["head_sha"], session_id=event["session_id"],
+                             compaction_extensions=event["compaction_extensions"], touched_paths=event["touched_paths"])
+            elif kind == "slice_staged":
+                state.update(staged_oid=event["staged_oid"], staged_round_id=event["round_id"])
+            elif kind == "slice_recast":
+                state.update(active_round_id=None, head_sha=event["head_sha"], session_id=None, compaction_extensions=0)
+        return run
+
+
+class EngineTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.wt = self.root / "slice"
+        self.wt.mkdir()
+        self.db = LedgerFixture()
+        resources = self.enterContext(ExitStack())
+        for name in ("append_event", "read_events", "load_run_state", "list_run_ids", "run_lock", "slice_lock",
+                     "project_run", "validate_slice_spec"):
+            resources.enter_context(patch.object(bbx_ledger, name, autospec=True, side_effect=getattr(self.db, name)))
+        self.merge_records = resources.enter_context(patch.object(bbx_ledger, "read_merge_records", autospec=True,
+                                                                 return_value=[]))
+        self.write_merge = resources.enter_context(patch.object(bbx_ledger, "write_merge_record", autospec=True,
+                                                               return_value=self.root / "merge.json"))
+        self.child = resources.enter_context(patch.object(bbx_git, "child_create", autospec=True,
+            return_value={"base_sha": BASE, "branch": "feat/demo", "target_ref": REF, "child_wt": str(self.root / "child")}))
+        resources.enter_context(patch.object(bbx_git, "branch_ref", autospec=True, return_value=REF))
+        self.create = resources.enter_context(patch.object(bbx_git, "create_slice_clone", autospec=True, return_value=self.wt))
+        self.config = resources.enter_context(patch.object(bbx_git, "update_step_round_config", autospec=True))
+        self.audit = resources.enter_context(patch.object(bbx_git, "import_and_audit_round", autospec=True))
+        self.verify = resources.enter_context(patch.object(bbx_git, "run_verified_sandbox_cmd", autospec=True,
+                                                          return_value={"ok": True, "exit_code": 0, "vacuous": False}))
+        self.pin = resources.enter_context(patch.object(bbx_git, "pin_staged_ref", autospec=True))
+        self.remove = resources.enter_context(patch.object(bbx_git, "remove_clone", autospec=True))
+        self.salvage = resources.enter_context(patch.object(bbx_git, "salvage_step_commits", autospec=True,
+                                                           return_value={"salvaged_count": 1, "salvaged_head_sha": TIP}))
+        self.recast = resources.enter_context(patch.object(bbx_git, "recast_slice_clone", autospec=True,
+                                                          return_value="refs/bbx/v9/recast/demo"))
+        resources.enter_context(patch.object(bbx_git, "locked_step_repo", autospec=True,
+                                             side_effect=lambda wt, blocking=True: self.step_repo(wt)))
+        self.step_tip = resources.enter_context(patch.object(bbx_git, "step_tip", autospec=True, return_value=TIP))
+        self.clean = resources.enter_context(patch.object(bbx_git, "check_clean_against_step_tip", autospec=True,
+                                                         return_value=[]))
+        self.turn = resources.enter_context(patch.object(bbx, "run_turn", autospec=True))
+        self.turn.return_value = adapters.TurnResult(True, 0, "codex", "opaque-session", "completed",
+                                                      raw_text=json.dumps(RECEIPT), metrics={"tok_per_sec": 12})
+        self.audit.return_value = {"ok": True, "pinned_oid": TIP, "delta_commits": [TIP], "full_commits": [TIP],
+                                   "touched_paths": ["src/order.py"], "dirty_paths": [], "violations": [],
+                                   "smell_warnings": []}
+        resources.enter_context(patch.object(bbx, "receipt_git_stat", return_value="1 file changed"))
+
+    @contextmanager
+    def step_repo(self, wt):
+        yield wt / ".task-tmp" / "step-repo.git"
+
+    def cli(self, command, *args, ok=True, repo=True, stdin=""):
+        output = StringIO()
+        with redirect_stdout(output), patch("sys.stdin", StringIO(stdin)):
+            code = bbx.main([command, *([str(self.repo)] if repo else []), *args])
+        lines = output.getvalue().splitlines()
+        self.assertEqual(len(lines), 1, output.getvalue())
+        result = json.loads(lines[0])
+        self.assertIs(result["ok"], ok, result)
+        self.assertEqual(code, 0 if ok else 1, result)
+        return result
+
+    def init(self, *slices, run_id=RUN_ID, ok=True):
+        return self.cli("batch-init", "--branch", "feat/demo", "--goal", "Fix totals", "--run-id", run_id,
+                        "--slices", "-", stdin=json.dumps(slices), ok=ok)
+
+    def events(self):
+        return self.db.read_events(self.repo, RUN_ID)
+
+    def test_manifest_retry_after_partial_creation_and_conflict(self):
+        def create(repo, *, run_id, slice_id, base_sha, target_ref, scope=None):
+            self.assertEqual([event["type"] for event in self.events()][0], "run_created")
+            if slice_id == "billing":
+                raise OSError("early clone failure")
+            return self.wt
+
+        manifest = ({"slice_id": "orders", "spec": SPEC}, "billing")
+        self.create.side_effect = create
+        self.init(*manifest, ok=False)
+        self.assertEqual([event["type"] for event in self.events()], ["run_created", "slice_created"])
+        self.create.side_effect = None
+        path = self.root / "slices.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        result = self.cli("batch-init", "--branch", "feat/demo", "--goal", "Fix totals", "--run-id", RUN_ID,
+                          "--slices-file", str(path))
+        self.assertEqual(result["run"]["planned_slices"], ["orders", "billing"])
+        self.assertEqual(self.create.call_count, 3)
+        self.init(*manifest)
+        self.assertEqual(self.create.call_count, 3)
+        conflict = self.init(*reversed(manifest), ok=False)
+        self.assertEqual(conflict["reason"], "RUN_MANIFEST_CONFLICT")
+
+    def test_busy_lock_and_missing_spec_write_no_round(self):
+        self.init("orders")
+        before = self.events()
+        self.db.busy = True
+        busy = self.cli("run", RUN_ID, "orders", ok=False)
+        self.assertEqual((busy["phase"], busy["reason"]), ("lock", "SLICE_LOCK_BUSY"))
+        self.db.busy = False
+        invalid = self.cli("run", RUN_ID, "orders", ok=False)
+        self.assertEqual((invalid["phase"], invalid["reason"]), ("spec", "SPEC_INCOMPLETE"))
+        self.assertEqual(invalid["missing"], ["intent", "scope", "verify_cmd", "context_refs"])
+        self.assertEqual(self.events(), before)
+        self.turn.assert_not_called()
+
+    def test_full_run_freezes_spec_verifies_pinned_oid_and_stages_before_cleanup(self):
+        self.init({"slice_id": "orders", **SPEC})
+
+        def remove(repo, wt):
+            self.assertEqual(self.events()[-1]["type"], "slice_staged")
+            self.pin.assert_called_once_with(self.repo, RUN_ID, "orders", TIP)
+
+        self.remove.side_effect = remove
+        result = self.cli("run", RUN_ID, "orders", "--auto-stage", "--note", "first round",
+                          "--findings", '[{"issue":"tax rounding"}]')
+        self.assertTrue(result["staged"])
+        self.assertEqual(result["staged_oid"], TIP)
+        self.assertIn("tok_per_sec=12", result["board"])
+        self.assertEqual(self.events()[-2]["worker_receipt"], RECEIPT)
+        self.assertEqual(self.events()[-2]["spec"], SPEC)
+        self.verify.assert_called_once_with(self.repo, pinned_oid=TIP, verify_cmd=SPEC["verify_cmd"])
+        self.config.assert_called_once_with(self.wt, run_id=RUN_ID, slice_id="orders", round_id="r1", scope=SCOPE)
+        prompt = self.turn.call_args.args[0].prompt
+        for value in ("first round", "tax rounding", "Totals match", "Totals exclude tax", "Simplicity > speed",
+                      "Correct totals", "先拆后改", "src/order.py"):
+            self.assertIn(value, prompt)
+
+    def test_manual_and_automatic_stage_reject_spec_or_head_changes(self):
+        self.init({"slice_id": "orders", "spec": SPEC})
+
+        def change_spec(req):
+            self.assertEqual(self.db.locks, 0)
+            result = self.cli("update-spec", RUN_ID, "orders", "--patch", '{"intent":"Updated"}')
+            self.assertEqual(result["spec_version"], 2)
+            return adapters.TurnResult(True, 0, "codex", worker_state="completed")
+
+        self.turn.side_effect = change_spec
+        result = self.cli("run", RUN_ID, "orders", "--auto-stage", ok=False)
+        self.assertEqual(result["reason"], "SPEC_VERSION_CONFLICT")
+        self.assertEqual(self.events()[-1]["spec"]["intent"], "Fix orders")
+        self.assertEqual(self.cli("stage", RUN_ID, "orders", ok=False)["reason"], "SPEC_VERSION_CONFLICT")
+        self.pin.assert_not_called()
+        self.remove.assert_not_called()
+        self.turn.side_effect = None
+        self.cli("run", RUN_ID, "orders")
+        self.step_tip.return_value = "d" * 40
+        stale = self.cli("stage", RUN_ID, "orders", ok=False)
+        self.assertEqual(stale["reason"], "STEP_HEAD_CONFLICT")
+        self.step_tip.return_value = TIP
+        self.assertTrue(self.cli("stage", RUN_ID, "orders")["staged"])
+
+    def test_base_only_fake_green_or_zero_test_verification_cannot_stage(self):
+        self.init({"slice_id": "orders", "spec": SPEC})
+        audit = self.audit.return_value
+        self.audit.return_value = {**audit, "pinned_oid": BASE, "delta_commits": [], "full_commits": []}
+        empty = self.cli("run", RUN_ID, "orders", "--auto-stage", ok=False)
+        self.assertEqual(empty["reason"], "NO_STEP_PROGRESS")
+        self.verify.assert_not_called()
+        self.audit.return_value = audit
+        self.verify.return_value = {"ok": True, "vacuous": True, "exit_code": 0}
+        bad = self.cli("run", RUN_ID, "orders", "--auto-stage", ok=False)
+        self.assertEqual(bad["reason"], "VERIFY_VACUOUS")
+        self.assertTrue(bad["verify"]["vacuous"])
+        self.pin.assert_not_called()
+        self.remove.assert_not_called()
+
+    def test_nonzero_host_exit_cannot_stage_even_if_verify_ok_is_true(self):
+        self.init({"slice_id": "orders", "spec": SPEC})
+        self.verify.return_value = {"ok": True, "vacuous": False, "exit_code": 2}
+        result = self.cli("run", RUN_ID, "orders", "--auto-stage", ok=False)
+        self.assertEqual(result["reason"], "VERIFY_FAILED")
+        self.pin.assert_not_called()
+
+    def test_worker_completion_alone_does_not_override_fence(self):
+        self.init({"slice_id": "orders", "spec": SPEC})
+        self.audit.return_value = {"ok": False, "pinned_oid": TIP, "violations": ["protected path"]}
+        result = self.cli("run", RUN_ID, "orders", "--auto-stage", ok=False)
+        self.assertEqual(result["reason"], "FENCE_REJECTED")
+        self.assertEqual(result["head_sha"], BASE)
+        self.verify.assert_not_called()
+        self.pin.assert_not_called()
+
+    def test_interruption_salvages_and_continuation_can_verify_existing_commits(self):
+        self.init({"slice_id": "orders", "backend": "acp", "spec": SPEC})
+        self.turn.return_value = adapters.TurnResult(False, 75, "acp", "opaque/non-uuid", reason="idle_timeout",
+                                                      can_retry_salvage=True)
+        interrupted = self.cli("run", RUN_ID, "orders", "--auto-stage", ok=False)
+        self.assertEqual((interrupted["reason"], interrupted["head_sha"]), ("idle_timeout", TIP))
+        self.salvage.assert_called_once_with(self.repo, self.wt, run_id=RUN_ID, slice_id="orders", round_id="r1",
+                                             base_sha=BASE, expected_head_sha=BASE, scope=SCOPE)
+        self.audit.assert_not_called()
+        self.remove.assert_not_called()
+        self.audit.return_value["delta_commits"] = []
+        self.turn.return_value = adapters.TurnResult(True, 0, "acp", "opaque/non-uuid", worker_state="completed")
+        result = self.cli("run", RUN_ID, "orders", "--continue", "--expect-round", "r1", "--auto-stage")
+        self.assertEqual((result["round_id"], result["staged_oid"]), ("r2", TIP))
+        self.assertTrue(self.audit.call_args.kwargs["allow_zero_delta"])
+        self.assertEqual(self.audit.call_args.kwargs["expected_head_sha"], TIP)
+        self.assertEqual(self.turn.call_args.args[0].session_id, "opaque/non-uuid")
+
+    def test_raised_interrupt_records_host_salvage(self):
+        self.init({"slice_id": "orders", "spec": SPEC})
+        self.turn.side_effect = KeyboardInterrupt
+        result = self.cli("run", RUN_ID, "orders", ok=False)
+        self.assertEqual((result["reason"], result["salvage"]["salvaged_count"]), ("TURN_INTERRUPTED", 1))
+        self.assertEqual(self.events()[-1]["type"], "round_finished")
+
+    def test_landing_reconciles_real_ref_after_crash_without_second_replay(self):
+        self.init({"slice_id": "orders", "spec": SPEC})
+        self.assertEqual(self.cli("land-batch", RUN_ID, ok=False)["missing"], ["orders"])
+        self.cli("run", RUN_ID, "orders")
+        self.cli("stage", RUN_ID, "orders")
+        plan = {"current_tip": BASE, "landed_oid": LANDED, "slice_heads": {"orders": LANDED},
+                "commit_map": [{"slice_id": "orders", "source_oid": TIP, "landed_oid": LANDED}]}
+        with (patch.object(bbx_git, "prepare_and_replay_batch", autospec=True, return_value=plan) as replay,
+              patch.object(bbx, "_branch_tip", side_effect=[BASE, LANDED]),
+              patch.object(bbx_git, "advance_target_branch", autospec=True, side_effect=OSError("crash")) as advance):
+            self.cli("land-batch", RUN_ID, ok=False)
+            self.assertEqual(self.events()[-1]["type"], "batch_landing_prepared")
+            landed = self.cli("land-batch", RUN_ID)
+            self.assertEqual(landed["commit_map"], plan["commit_map"])
+            self.assertEqual(self.events()[-1]["type"], "batch_landed")
+            replay.assert_called_once_with(self.repo, run_id=RUN_ID, target_ref=REF, base_sha=BASE,
+                                           slices=[{"slice_id": "orders", "staged_oid": TIP, "commits": [TIP],
+                                                    "touched_paths": ["src/order.py"]}])
+            advance.assert_called_once_with(self.repo, REF, BASE, LANDED)
+
+    def test_merge_main_includes_all_ancestral_landed_runs(self):
+        for run_id, ref in (("first", REF), ("second", REF), ("different-branch", "refs/heads/feat/other")):
+            self.init("orders", run_id=run_id)
+            self.db.logs[run_id][0]["target_ref"] = ref
+            with self.db.run_lock(self.repo, run_id):
+                self.db.append_event(self.repo, run_id, {"type": "batch_landed", "landed_oid": TIP})
+        with (patch.object(bbx, "_is_ancestor", return_value=True),
+              patch.object(bbx_git, "merge_child_to_main", autospec=True,
+                           return_value={"target_ref": REF, "main_before": BASE, "main_after": LANDED}) as merge):
+            result = self.cli("merge-main", "feat/demo", LANDED, "--cleanup")
+        self.assertEqual(result["run_ids"], ["first", "second"])
+        merge.assert_called_once_with(self.repo, "feat/demo", LANDED, cleanup=True)
+        self.write_merge.assert_called_once_with(self.repo, verified_sha=LANDED, target_ref=REF,
+                                                main_before=BASE, main_after=LANDED, run_ids=["first", "second"])
+
+    def test_review_keeps_output_and_opaque_session_on_concurrent_changes(self):
+        prompt = self.root / "prompt.md"
+        prompt.write_text("audit this", encoding="utf-8")
+        out = self.root / "review.md"
+        turn = adapters.TurnResult(True, 0, "acp", "session/opaque", raw_text="review\ncomplete")
+        with (patch.object(bbx_git, "review_tracked_snapshot", autospec=True,
+                           side_effect=[("", ""), (" M file.txt\n?? .DS_Store", " file.txt | 1 +")]),
+              patch.object(bbx, "run_review", autospec=True, return_value=turn) as review):
+            result = self.cli("review", "--prompt", str(prompt), "--out", str(out), "--backend", "acp",
+                              "--mode", "plan-audit", "--session", "session/old")
+        review.assert_called_once_with(backend="acp", repo_dir=str(self.repo), prompt_text="audit this",
+                                       role="plan-audit", effort=None, session_id="session/old")
+        self.assertEqual(result["warning"]["reason"], "REVIEW_TREE_CHANGED")
+        self.assertIn("file.txt", result["warning"]["paths"])
+        self.assertEqual((out.read_text(), result["raw_text"], result["session_id"]),
+                         (turn.raw_text, turn.raw_text, turn.session_id))
+
+    def test_recast_status_gc_probe_and_cli_errors(self):
+        self.assertEqual(self.cli("child-create", "feat/demo")["target_ref"], REF)
+        self.init({"slice_id": "orders", "spec": SPEC})
+        self.cli("run", RUN_ID, "orders")
+        recast = self.cli("recast", RUN_ID, "orders", "--reason", "retry")
+        self.assertEqual(recast["head_sha"], BASE)
+        self.assertEqual(self.cli("status", RUN_ID)["run"]["slices"]["orders"]["head_sha"], BASE)
+        self.assertEqual(len(self.cli("status")["runs"]), 1)
+        with (patch.object(bbx_git, "gc_repo", autospec=True, return_value={"removed": []}) as gc,
+              patch.object(bbx, "probe_backend", autospec=True, return_value={"ok": True}) as probe):
+            self.cli("gc", "--apply")
+            self.cli("probe", "--stats", repo=False)
+        gc.assert_called_once_with(self.repo, apply=True)
+        probe.assert_called_once_with("codex", include_stats=True)
+        self.assertEqual(self.cli("made-up", repo=False, ok=False)["phase"], "arguments")
+        self.assertIn("usage:", self.cli("--help", repo=False)["help"])
+        with patch.object(bbx_git, "gc_repo", side_effect=SystemExit(0)):
+            self.assertEqual(self.cli("gc", ok=False)["reason"], "UNEXPECTED_EXIT")
+
+
+GW_LABEL = "com.codex-blackbox.net-gateway"
+TIMER_LABEL = "com.gemini-codex.triage-mailer"
+
+RELEASE_HELPERS = '''
+import json
+import os
+from pathlib import Path
+import sys
+
+root = Path(os.environ["PUBLISH_FIXTURE"])
+release = Path(__file__).resolve().parents[1].name
+def record(step, **fields):
+    with (root / "events.jsonl").open("a") as stream:
+        print(json.dumps({"step": step, "release": release, **fields}), file=stream)
+
+def install(label, directory, step):
+    record(step, link=os.readlink(root / "active"))
+    (directory / (label + ".plist")).write_text("new:" + release)
+    (root / "loaded" / label).touch()
+    if os.environ.get("PUBLISH_FAIL") == step:
+        sys.exit(1)
+'''
+
+POOL_SCRIPT = RELEASE_HELPERS + '''
+record("drain", args=sys.argv[1:], link=os.readlink(root / "active") if (root / "active").is_symlink() else None)
+if sys.argv[1:3] != ["stop", "--wait"] or os.environ.get("PUBLISH_FAIL") == "drain":
+    sys.exit(75)
+'''
+
+GATEWAY_SCRIPT = RELEASE_HELPERS + '''
+install(sys.argv[sys.argv.index("--label") + 1], Path(sys.argv[sys.argv.index("--plist-dir") + 1]), "gateway")
+'''
+
+TIMER_SCRIPT = RELEASE_HELPERS + '''
+def get_config_dir():
+    return root / "config"
+
+def ensure_triage_env_template(config):
+    record("triage", link=os.readlink(root / "active"))
+    if os.environ.get("PUBLISH_FAIL") == "triage":
+        raise RuntimeError("triage fixture failure")
+    return config / "triage.env"
+
+if __name__ == "__main__":
+    install(sys.argv[sys.argv.index("--label") + 1], Path(sys.argv[sys.argv.index("--plist-dir") + 1]), "timer")
+    print("installed")
+'''
+
+LAUNCHCTL = "#!/usr/bin/env python3\n" + RELEASE_HELPERS + '''
+action, *args = sys.argv[1:]
+if action == "bootstrap":
+    label = Path(args[1]).stem
+    record("bootstrap", label=label, plist=Path(args[1]).read_text())
+    (root / "loaded" / label).touch()
+else:
+    label = args[0].split("/")[-1]
+    state = root / "loaded" / label
+    if action == "bootout":
+        state.unlink(missing_ok=True)
+    elif action == "print":
+        sys.exit(0 if state.exists() else 1)
+    else:
+        sys.exit(1)
+'''
+
+
+class PublisherTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.releases = self.root / "releases"
+        self.releases.mkdir()
+        self.plists = self.root / "plists"
+        self.plists.mkdir()
+        self.loaded = self.root / "loaded"
+        self.loaded.mkdir()
+        self.link = self.root / "active"
+        self.old = self.release(BASE)
+        self.new = self.release(TIP)
+        self.previous_link = f"releases/{BASE}"
+        self.link.symlink_to(self.previous_link)
+        launchctl = self.root / "launchctl"
+        launchctl.write_text(LAUNCHCTL, encoding="utf-8")
+        launchctl.chmod(0o700)
+        self.env = dict(os.environ, PATH=f"{self.root}{os.pathsep}{os.environ['PATH']}",
+                        PUBLISH_FIXTURE=str(self.root), TMPDIR=str(self.root), BBX_RELEASE_DRAIN_SEC="30")
+        self.env.pop("BBX_RELEASE_LOCK_FD", None)
+        self.script = ROOT / "scripts" / "publish-plugin-release.sh"
+
+    def release(self, sha):
+        path = self.releases / sha
+        for subdir in ("runtime", "rules", "scripts"):
+            (path / subdir).mkdir(parents=True)
+        for metadata in ("plugin.json", "hooks.json"):
+            (path / metadata).write_text("{}", encoding="utf-8")
+        for rule in ("GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md"):
+            (path / "rules" / rule).touch()
+        for name, script in (("runtime/bbx_codex_pool.py", POOL_SCRIPT),
+                             ("scripts/codex_net_gateway.py", GATEWAY_SCRIPT),
+                             ("scripts/triage_mailer.py", TIMER_SCRIPT)):
+            (path / name).write_text(script, encoding="utf-8")
+        for entry in [*path.rglob("*"), path]:
+            entry.chmod(entry.stat().st_mode & ~0o222)
+        self.addCleanup(self.make_writable, path)
+        return path
+
+    @staticmethod
+    def make_writable(path):
+        if path.is_dir():
+            path.chmod(0o700)
+            for entry in path.rglob("*"):
+                entry.chmod(0o700 if entry.is_dir() else 0o600)
+
+    def events(self):
+        path = self.root / "events.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def launch_state(self, label, *, loaded):
+        (self.plists / (label + ".plist")).write_text("old:" + label, encoding="utf-8")
+        if loaded:
+            (self.loaded / label).touch()
+
+    def publish(self, *args, fail="", script=None, drain_sec="30"):
+        return subprocess.run(["sh", str(script or self.script), "--releases-root", str(self.releases),
+                               "--plugin-link", str(self.link), "--plist-dir", str(self.plists), *args],
+                              env=dict(self.env, PUBLISH_FAIL=fail, BBX_RELEASE_DRAIN_SEC=drain_sec),
+                              capture_output=True, text=True, timeout=15)
+
+    def test_explicit_rollback_drains_old_snapshot_before_switch_and_reuses_read_only_target(self):
+        result = self.publish("--rollback", TIP, "--enable-timer")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.link.resolve(), self.new)
+        drain, triage, timer = self.events()
+        self.assertEqual(drain, {"step": "drain", "release": BASE, "args": ["stop", "--wait", "30"],
+                                 "link": self.previous_link})
+        self.assertEqual((triage["link"], timer["link"]), (str(self.new), str(self.new)))
+        self.assertIn(f"PUBLISHED_SNAPSHOT={self.new}", result.stdout)
+        self.assertIn("TIMER_STATUS=installed", result.stdout)
+
+    def test_transaction_rolls_back_gateway_triage_and_timer_failures(self):
+        self.launch_state(GW_LABEL, loaded=True)
+        self.launch_state(TIMER_LABEL, loaded=True)
+        for step, code in (("gateway", 74), ("triage", 76), ("timer", 77)):
+            with self.subTest(step=step):
+                result = self.publish("--rollback", TIP, fail=step)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn("PUBLISH_ROLLBACK:", result.stderr)
+                self.assertNotIn("PUBLISHED_SNAPSHOT", result.stdout)
+                self.assertEqual(os.readlink(self.link), self.previous_link)
+                for label in (GW_LABEL, TIMER_LABEL):
+                    self.assertEqual((self.plists / (label + ".plist")).read_text(), "old:" + label)
+                    self.assertTrue((self.loaded / label).is_file())
+
+    def test_rollback_restores_existing_unloaded_plist_and_removes_first_link(self):
+        self.link.unlink()
+        self.launch_state(GW_LABEL, loaded=False)
+        result = self.publish("--rollback", TIP, "--enable-gateway", fail="triage")
+        self.assertEqual(result.returncode, 76, result.stderr)
+        self.assertFalse(self.link.is_symlink())
+        self.assertEqual((self.plists / (GW_LABEL + ".plist")).read_text(), "old:" + GW_LABEL)
+        self.assertFalse((self.loaded / GW_LABEL).exists())
+
+    def test_drain_failure_leaves_link_and_services_as_they_were(self):
+        self.launch_state(GW_LABEL, loaded=True)
+        result = self.publish("--rollback", TIP, fail="drain")
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertEqual(os.readlink(self.link), self.previous_link)
+        self.assertEqual([row["step"] for row in self.events()], ["drain"])
+        self.assertNotIn("PUBLISHED_SNAPSHOT", result.stdout)
+        self.assertEqual(self.publish("--rollback", TIP, drain_sec="0").returncode, 64)
+        self.assertEqual(len(self.events()), 1)
+
+    def test_rejects_unsafe_explicit_rollback_targets_before_draining(self):
+        (self.releases / LANDED).symlink_to(self.new)
+        self.assertEqual(self.publish("--rollback", LANDED).returncode, 72)
+        self.assertEqual(self.publish("--rollback", "d" * 40).returncode, 72)
+        self.assertEqual(self.publish("--rollback", "../wrong").returncode, 64)
+        (self.new / "plugin.json").chmod(0o600)
+        self.assertEqual(self.publish("--rollback", TIP).returncode, 72)
+        self.assertEqual(os.readlink(self.link), self.previous_link)
+        self.assertEqual(self.events(), [])
+
+    def test_normal_publish_exports_only_main_snapshot_then_drains_old_release(self):
+        checkout = self.root / "checkout"
+        scripts = checkout / "scripts"
+        scripts.mkdir(parents=True)
+        script = scripts / self.script.name
+        shutil.copyfile(self.script, script)
+        plugin = checkout / "plugin"
+        shutil.copytree(self.new, plugin)
+        self.make_writable(plugin)
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(checkout), *args], stderr=subprocess.PIPE,
+                                           text=True).strip()
+
+        git("init", "-b", "main")
+        git("add", "plugin")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "release")
+        sha = git("rev-parse", "HEAD")
+        snapshot = self.releases / sha
+        self.addCleanup(self.make_writable, snapshot)
+        rejected = self.publish(BASE, script=script)
+        self.assertEqual(rejected.returncode, 70, rejected.stderr)
+        result = self.publish(script=script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.link.resolve(), snapshot)
+        self.assertFalse(snapshot.stat().st_mode & 0o222)
+        self.assertTrue((snapshot / "runtime" / "bbx_codex_pool.py").stat().st_mode & 0o100)
+        self.assertEqual(self.events()[0]["release"], BASE)
+        self.assertEqual(self.events()[1]["release"], sha)
+
+
+if __name__ == "__main__":
+    unittest.main()

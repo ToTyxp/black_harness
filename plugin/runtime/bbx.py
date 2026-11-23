@@ -61,6 +61,8 @@ def _json_arg(raw):
 
 
 def _event(repo, run_id, kind, **fields):
+    # Mutations that compare projected state and append rely on the ledger's
+    # run lock being reentrant when append_event takes the same lock.
     return ledger.append_event(repo, run_id, {"type": kind, "run_id": run_id, **fields})
 
 
@@ -315,6 +317,10 @@ def _start_round(args):
     return run, state, started
 
 
+def _verify_passed(verify):
+    return verify.get("ok") is True and verify.get("exit_code") == 0 and verify.get("vacuous") is not True
+
+
 def _normal_finish(repo, run, state, started, turn):
     wt = Path(state["wt_real"])
     params = _round_params(run, state, started)
@@ -343,7 +349,7 @@ def _normal_finish(repo, run, state, started, turn):
             failure = _failure("worker", "WORKER_NOT_COMPLETED", turn.summary)
         elif audit.get("ok") is not True:
             failure = _failure("audit", audit.get("reason") or "FENCE_REJECTED")
-        elif verify.get("ok") is not True or verify.get("vacuous") is True:
+        elif not _verify_passed(verify):
             code = "VERIFY_VACUOUS" if verify.get("vacuous") is True else "VERIFY_FAILED"
             failure = _failure("verify", verify.get("reason") or code)
     finished = _finish_fields(started, turn, head=head, audit=audit, verify=verify, failure=failure)
@@ -403,7 +409,7 @@ def _verified_round(state, expected_round):
     pinned = latest.get("pinned_oid")
     if (not pinned or pinned != state["head_sha"] or latest.get("worker_state") != "completed"
             or latest.get("ok") is not True or latest.get("fence_ok") is not True
-            or verify.get("ok") is not True or verify.get("vacuous") is True):
+            or not _verify_passed(verify)):
         raise CommandError("stage", "NO_VERIFIED_ROUND")
     return latest
 
@@ -637,12 +643,16 @@ def _parser():
 def main(argv: list[str] | None = None) -> int:
     output = StringIO()
     try:
-        with redirect_stdout(output):
-            args = _parser().parse_args(argv)
-        with redirect_stdout(sys.stderr):
-            result = {"ok": True, **args.handler(args)}
+        try:
+            with redirect_stdout(output):
+                args = _parser().parse_args(argv)
+        except SystemExit as exc:
+            result = {"ok": True, "help": output.getvalue()} if exc.code == 0 else _failure("arguments", "INVALID_ARGUMENTS")
+        else:
+            with redirect_stdout(sys.stderr):
+                result = {"ok": True, **args.handler(args)}
     except SystemExit as exc:
-        result = {"ok": True, "help": output.getvalue()} if exc.code == 0 else _failure("arguments", "INVALID_ARGUMENTS")
+        result = _failure("command", "UNEXPECTED_EXIT", str(exc.code))
     except CommandError as exc:
         result = exc.result
     except ledger.LedgerError as exc:

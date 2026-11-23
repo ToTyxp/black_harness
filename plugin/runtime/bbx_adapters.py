@@ -191,7 +191,8 @@ def _codex_response(req, response, *, worker, extensions):
     if not isinstance(response, dict) or type(response.get("status")) is not int:
         response = {"status": 75, "anomaly_reason": "app_server_disconnect"}
     status = response["status"]
-    reason = response.get("anomaly_reason") or ("turn_failed" if status else "")
+    default_reason = {74: "session_busy", 79: "compaction_escalation"}.get(status, "turn_failed" if status else "")
+    reason = response.get("anomaly_reason") or default_reason
     detail = response.get("anomaly_detail") or response.get("pool_error_detail") or ""
     session = response.get("session_id") or req.session_id
     raw = response.get("final")
@@ -265,15 +266,19 @@ def _dispatch_codex(req, worker, config, executable, home):
                "session_id": req.session_id or "", "effort": req.effort, "prompt": req.prompt,
                "output_schema": WORKER_RECEIPT_SCHEMA if worker else None, **watchdog_limits()}
     extensions = max(0, min(req.compaction_extensions, _MAX_COMPACTION_EXTENSIONS))
-    if req.tier == "sol" and req.session_id:
+    if req.session_id:
         try:
             state = SessionState(config, req.session_id, cwd).data
+            family = "worker" if worker else "reader"
+            if state.get("family", family) != family:
+                raise ValueError("Codex session belongs to a different role")
         except (OSError, ValueError) as exc:
             return TurnResult(False, 64, req.backend, req.session_id, phase="preflight",
                               reason="invalid_codex_session", detail=str(exc)), ""
-        extensions = min(_MAX_COMPACTION_EXTENSIONS, max(extensions, state.get("allowed_compactions", 1) - 1))
-        if state.get("compaction_escalated") and extensions == _MAX_COMPACTION_EXTENSIONS:
-            return _codex_response(req, {"status": 79}, worker=worker, extensions=extensions), ""
+        if req.tier == "sol":
+            extensions = min(_MAX_COMPACTION_EXTENSIONS, max(extensions, state.get("allowed_compactions", 1) - 1))
+            if state.get("compaction_escalated") and extensions == _MAX_COMPACTION_EXTENSIONS:
+                return _codex_response(req, {"status": 79}, worker=worker, extensions=extensions), ""
 
     try:
         response = bbx_codex_pool.run_request(config, executable, home, request)

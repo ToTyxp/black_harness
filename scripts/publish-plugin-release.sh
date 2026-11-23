@@ -57,6 +57,17 @@ parse_options() {
 }
 parse_options "$@"
 
+case "$DRAIN_SEC" in
+  ""|*[!0-9]*)
+    echo "PUBLISH_REJECT: BBX_RELEASE_DRAIN_SEC 必须是正整数" >&2
+    exit 64
+    ;;
+esac
+if ! [ "$DRAIN_SEC" -gt 0 ]; then
+  echo "PUBLISH_REJECT: BBX_RELEASE_DRAIN_SEC 必须是正整数" >&2
+  exit 64
+fi
+
 case "$GW_LABEL" in
   ""|*[!A-Za-z0-9_.-]*|"$TIMER_LABEL")
     echo "PUBLISH_REJECT: 网关 launchd 标签无效" >&2
