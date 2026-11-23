@@ -16,6 +16,8 @@ else:
     from codex_args import CodexArgs
     from fake_scenario import APPROVAL_METHODS, Scenario, embedded_task
 
+from guards.defaults import DEFAULT_ASTRA_MODEL, DEFAULT_SOL_MODEL  # noqa: E402
+
 COMMAND_APPROVAL = APPROVAL_METHODS["command"]
 STREAM = "intermediate command output\n" * 500
 
@@ -300,8 +302,8 @@ def main(args):
             print((root / "source" / "models_cache.json").read_text(encoding="utf-8"))
         else:
             send(models=[
-                {"slug": "gpt-6.2-sol", "input_modalities": ["text"]},
-                {"slug": "gpt-6.2-astra", "input_modalities": ["text"]},
+                {"slug": DEFAULT_SOL_MODEL, "input_modalities": ["text"]},
+                {"slug": DEFAULT_ASTRA_MODEL, "input_modalities": ["text"]},
             ])
         return 0
     scenario = Scenario.load()

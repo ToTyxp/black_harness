@@ -7,10 +7,12 @@ import subprocess
 import sys
 import uuid
 
+from . import runtime_contract  # noqa: F401 - exposes the plugin directory to capture entry points
 from .capture_schema import REDACTED
+from guards.defaults import MAX_STAGED_BLOB_BYTES
 
 
-TWO_MIB = 2 * 1024 * 1024
+TWO_MIB = MAX_STAGED_BLOB_BYTES
 
 
 def _run(argv, env, cwd, *, data=None, check=True):

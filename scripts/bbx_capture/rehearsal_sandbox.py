@@ -12,6 +12,9 @@ import stat
 import tempfile
 import uuid
 
+from . import runtime_contract  # noqa: F401 - exposes the plugin directory to capture entry points
+from guards.defaults import DEFAULT_SOL_MODEL
+
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 WRAPPER = SCRIPTS / "capture-codex-wrapper"
@@ -144,7 +147,7 @@ def configure_codex(env, *, source, config, host_home, live_codex, codex_bin, sc
         return
     env.update(BBX_CAPTURE_TARGET_CODEX=str(FAKE_CODEX), BBX_FAKE_SCENARIO=str(scenario))
     private_json(source / "models_cache.json", {"models": [{
-        "slug": "gpt-6.2-sol", "input_modalities": ["text", "image"],
+        "slug": DEFAULT_SOL_MODEL, "input_modalities": ["text", "image"],
         "include_skills_usage_instructions": True, "include_plugin_usage_instructions": True,
         "include_apps_usage_instructions": True,
     }]})

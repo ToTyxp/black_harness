@@ -9,10 +9,13 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
+from scripts.bbx_capture import auditor_checks
 from scripts.bbx_capture.audit_contract import FAIL, INSUFFICIENT, PASS, RULE_SPECS
 from scripts.bbx_capture.auditor import audit_bundle, audit_session
 from scripts.bbx_capture.auditor_transcript_commands import operations
+from guards.defaults import ALLOWED_EXIT_COUNTRIES
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "scripts/bbx-capture-audit.py"
@@ -211,6 +214,13 @@ class CaptureAuditTest(unittest.TestCase):
         self.assertEqual((report["schema"], len(report["groups"]), report["metrics"]["output_tokens"]),
                          ("bbx.audit.report.v1", 7, 314))
         self.assertNotIn("## 违规与缺证诊断", (self.bundle / "report.md").read_text())
+
+    def test_gateway_audit_uses_shared_countries(self):
+        self.assertIs(auditor_checks.ALLOWED_EXIT_COUNTRIES, ALLOWED_EXIT_COUNTRIES)
+        self.row("gateway_probe_result")["upstreams"][0]["loc"] = "NZ"
+        with patch.object(auditor_checks, "ALLOWED_EXIT_COUNTRIES", frozenset({"NZ"})):
+            rules, _ = self.run_bundle()
+        self.assertEqual(rules["G6.1"]["status"], PASS)
 
     def test_adversarial_rule_failures_have_source_locations(self):
         def remove(event):

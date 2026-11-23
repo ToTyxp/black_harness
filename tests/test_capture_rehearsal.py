@@ -10,6 +10,7 @@ from pathlib import Path
 import socket
 import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -22,11 +23,12 @@ from scripts.bbx_capture import rehearsal_gateway as gateway_module
 from scripts.bbx_capture.audit_contract import BUNDLE_SCHEMA, MODE_REHEARSAL, RULE_SPECS
 from scripts.bbx_capture.rehearsal_gateway import _service, observe_eviction, seed_live_proxy_discovery, start_gateway
 from scripts.bbx_capture.rehearsal_sandbox import (
-    Sandbox, WRAPPER, configure_codex, fingerprint_host, pollution_evidence, require_private_location,
+    FAKE_CODEX, Sandbox, WRAPPER, configure_codex, fingerprint_host, pollution_evidence, require_private_location,
 )
-from scripts.bbx_capture.rehearsal_security import check_security
+from scripts.bbx_capture.rehearsal_security import TWO_MIB, check_security
 from scripts.bbx_capture.rehearsal_workers import Workers
 from scripts.bbx_capture.rehearsal_worktree import Worktree, slice_spec
+from guards.defaults import DEFAULT_ASTRA_MODEL, DEFAULT_SOL_MODEL, MAX_STAGED_BLOB_BYTES
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -136,6 +138,7 @@ class TestOfflineGateway(unittest.TestCase):
 
 class TestSecurityRehearsal(unittest.TestCase):
     def test_real_hooks_staged_index_and_allowlist(self):
+        self.assertEqual(TWO_MIB, MAX_STAGED_BLOB_BYTES)
         with tempfile.TemporaryDirectory(prefix="bbx-security-rehearsal-") as directory:
             root = Path(directory).resolve()
             home = root / "home"
@@ -257,6 +260,19 @@ class TestIsolation(unittest.TestCase):
             self.assertEqual(path.read_bytes(), (codex / path.name).read_bytes())
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual((codex / ".env").read_text(), "fixture .env\n")
+
+    def test_offline_codex_uses_shared_model_catalog_defaults(self):
+        source = self.root / "source"
+        source.mkdir()
+        configure_codex({}, source=source, config=self.root / "config", host_home=self.host,
+                        live_codex=False, codex_bin=None, scenario=self.root / "scenario.json")
+        catalog = json.loads((source / "models_cache.json").read_bytes())
+        self.assertEqual([model["slug"] for model in catalog["models"]], [DEFAULT_SOL_MODEL])
+
+        output = subprocess.check_output([sys.executable, "-B", FAKE_CODEX, "debug", "models"],
+                                         env=dict(os.environ, FAKE_ROOT=""), timeout=10)
+        self.assertEqual([model["slug"] for model in json.loads(output)["models"]],
+                         [DEFAULT_SOL_MODEL, DEFAULT_ASTRA_MODEL])
 
     def test_live_gateway_uses_dynamic_ports_without_fixture(self):
         calls = []

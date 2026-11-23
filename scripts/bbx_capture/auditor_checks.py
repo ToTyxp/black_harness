@@ -5,6 +5,7 @@ from .auditor_commands import (
 )
 from .auditor_input import obj, pick, sanitize, sequence
 from .auditor_orchestration import HOOK_EVENTS, _args
+from guards.defaults import ALLOWED_EXIT_COUNTRIES
 
 _RULE_FILES = {"GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md"}
 
@@ -232,7 +233,7 @@ def gateway_probe(ev, check):
                 ws = ws_status == 101
             status = pick(data, "http_status", "status_code", "http_code", "http_status_code", "probe_http_status",
                           "https_status", "trace_status")
-            if eligible is True and isinstance(loc, str) and loc.upper() not in {"SG", "AU"}:
+            if eligible is True and isinstance(loc, str) and loc.upper() not in ALLOWED_EXIT_COUNTRIES:
                 check.fail("非 SG/AU 上游被判定可用", [row])
             if type(ws_status) is int and ws is True and ws_status != 101:
                 check.fail("网关 WS 握手标志与实际状态码不一致", [row])
@@ -245,7 +246,7 @@ def gateway_probe(ev, check):
             if type(status) is not int or not 100 <= status <= 599:
                 check.fail("网关探针的独立 HTTP 状态码无效", [row])
             definitive = True
-            if eligible and loc.upper() in {"SG", "AU"} and ws:
+            if eligible and loc.upper() in ALLOWED_EXIT_COUNTRIES and ws:
                 verified = True
                 check.cover(key, [row])
     if definitive and not incomplete and not verified:
