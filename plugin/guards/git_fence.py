@@ -27,6 +27,7 @@ LARGE_ASSET_SUFFIXES = (
     ".sqlite", ".sqlite3", ".db", ".pt", ".pth", ".onnx", ".safetensors",
     ".ckpt", ".gguf", ".h5", ".parquet", ".mp4", ".mov", ".zip",
 )
+ROUND_TRAILER_KEYS = ("BBX-Run", "BBX-Slice", "BBX-Round")
 
 
 class SchemaError(Exception):
@@ -44,7 +45,8 @@ RESIDUAL_DEBT_RE = re.compile(r"@coupling\-debt")
 
 def _is_ancestor(repo: str, ancestor: str, tip: str) -> bool:
     return subprocess.run(
-        ["git", "-C", repo, "merge-base", "--is-ancestor", ancestor, tip],
+        ["git", "--no-replace-objects", "-C", repo, "merge-base", "--is-ancestor", ancestor, tip],
+        env={**os.environ, "GIT_GRAFT_FILE": ""},
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     ).returncode == 0
 
@@ -185,9 +187,9 @@ def verify_single_parent_chain(repo_dir: str, base_sha: str, tip_sha: str, allow
 
     limit = 5000
     result = subprocess.run(
-        ["git", "-C", repo_dir, "rev-list", "--first-parent", "--parents",
+        ["git", "--no-replace-objects", "-C", repo_dir, "rev-list", "--first-parent", "--parents",
          f"--max-count={limit + 2}", f"{base_sha}..{tip_sha}"],
-        capture_output=True, text=True,
+        env={**os.environ, "GIT_GRAFT_FILE": ""}, capture_output=True, text=True,
     )
     rows = result.stdout.splitlines() if result.returncode == 0 else []
     try:
@@ -231,6 +233,7 @@ def _diff_trees_all_entries_with_oid(repo_dir: str, parent_sha: str, child_sha: 
     raw = subprocess.check_output(
         [
             "git",
+            "--no-replace-objects",
             "-C",
             repo_dir,
             "-c",
@@ -241,6 +244,7 @@ def _diff_trees_all_entries_with_oid(repo_dir: str, parent_sha: str, child_sha: 
             "-C",
             "--no-commit-id",
             "--raw",
+            "--no-abbrev",
             "-z",
             f"{parent_sha}^{{tree}}",
             f"{child_sha}^{{tree}}",
@@ -319,7 +323,9 @@ def _audit_tip_entries(
     repo_dir: str, tip_sha: str, allowed_patterns: Sequence[str], protected_patterns: Sequence[str],
     touched_paths: set[str], allow_root_files: bool,
 ) -> List[Tuple[str, str]]:
-    raw = subprocess.check_output(["git", "-C", repo_dir, "-c", "core.quotepath=false", "ls-tree", "-r", "-z", tip_sha])
+    raw = subprocess.check_output(
+        ["git", "--no-replace-objects", "-C", repo_dir, "ls-tree", "-r", "-z", tip_sha]
+    )
     entries = []
     for record in raw.split(b"\x00"):
         if not record:
@@ -342,7 +348,7 @@ def _audit_object_contents(
         return [check for check in checks if isinstance(check, str)]
 
     violations = []
-    cmd = ["git", "-C", repo_dir, "cat-file", "--batch"]
+    cmd = ["git", "--no-replace-objects", "-C", repo_dir, "cat-file", "--batch"]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         for check in checks:
             if isinstance(check, str):
@@ -364,6 +370,83 @@ def _audit_object_contents(
     return violations
 
 
+def _large_asset_violations(git, entries, allowed_patterns):
+    """Check new object versions in one batch, with identical hook and host rules."""
+    candidates = [
+        (path, mode, oid) for path, mode, oid in entries
+        if mode != "000000" and not any(match_scope_pattern(path, pattern) for pattern in allowed_patterns)
+    ]
+    oids = dict.fromkeys(oid for _, mode, oid in candidates if mode != "160000")
+    if oids:
+        sizes = subprocess.check_output(
+            [*git, "cat-file", "--batch-check=%(objectsize)"],
+            input="".join(oid + "\n" for oid in oids), text=True,
+        ).splitlines()
+        oids = dict(zip(oids, map(int, sizes), strict=True))
+    for path, mode, oid in candidates:
+        if path.lower().endswith(LARGE_ASSET_SUFFIXES):
+            yield path, f"LARGE_ASSET: '{path}' has a restricted suffix"
+        elif mode != "160000" and oids[oid] > MAX_STAGED_BLOB_BYTES:
+            yield path, f"LARGE_ASSET: '{path}' exceeds {MAX_STAGED_BLOB_BYTES} bytes"
+
+
+def _parse_trailers(message: str) -> list[tuple[str, str]]:
+    # Run outside the inspected Git repository so its local trailer config has no effect.
+    parsed = subprocess.check_output(
+        ["git", "-C", os.path.abspath(os.sep), "-c", "trailer.separators=:",
+         "interpret-trailers", "--parse", "--no-divider"],
+        env={**os.environ, "GIT_DIR": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_COUNT": "0"},
+        input=message.encode("utf-8", errors="surrogateescape"),
+    ).decode("utf-8", errors="surrogateescape")
+    return [(key, value.lstrip(" ")) for key, _, value in (
+        line.partition(":") for line in parsed.split("\n") if line
+    )]
+
+
+def _missing_round_trailers(trailers, run_id, slice_id, round_id):
+    missing = []
+    for key, expected in zip(ROUND_TRAILER_KEYS, (run_id, slice_id, round_id), strict=True):
+        if not isinstance(expected, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", expected):
+            raise SchemaError("BAD_ROUND_TRAILER", f"Invalid {key} value", 69)
+        matches = [(tag, value) for tag, value in trailers if tag.casefold() == key.casefold()]
+        if not matches:
+            missing.append(f"{key}: {expected}")
+        elif matches != [(key, expected)]:
+            raise SchemaError("BAD_ROUND_TRAILER", f"{key} must appear once and match {expected}", 69)
+    return missing
+
+
+def stamp_round_trailers(message: str, *, run_id: str, slice_id: str, round_id: str) -> str:
+    lines = message.splitlines(keepends=True)
+    end = len(lines)
+    while end and (not lines[end - 1].strip() or lines[end - 1].lstrip().startswith("#")):
+        end -= 1
+    body = "".join(lines[:end])
+    trailers = _parse_trailers(body)
+    missing = _missing_round_trailers(trailers, run_id, slice_id, round_id)
+    if not missing:
+        return message
+    newline = "\r\n" if body.endswith("\r\n") else "\n"
+    separator = newline * (1 if trailers else 2)
+    return body.rstrip("\r\n") + separator + newline.join(missing) + newline + "".join(lines[end:])
+
+
+def verify_round_trailers(
+    repo_dir: str, commits: Sequence[str], *, run_id: str, slice_id: str, round_id: str,
+) -> None:
+    for sha in commits:
+        if not HEX40_RE.fullmatch(sha):
+            raise SchemaError("BAD_SHA", f"Invalid commit SHA {sha!r}", 69)
+        raw = subprocess.check_output(
+            ["git", "--no-replace-objects", "-C", repo_dir, "cat-file", "commit", sha]
+        )
+        message = raw.partition(b"\n\n")[2].decode("utf-8", errors="surrogateescape")
+        missing = _missing_round_trailers(_parse_trailers(message), run_id, slice_id, round_id)
+        if missing:
+            raise SchemaError("BAD_ROUND_TRAILER", f"Commit {sha[:10]} lacks {', '.join(missing)}", 69)
+
+
 def audit_commit_chain(
     repo_dir: str,
     base_sha: str,
@@ -373,6 +456,7 @@ def audit_commit_chain(
     *,
     fail_on_smells: bool = False,
     allow_root_files: bool = False,
+    allow_large_assets: Sequence[str] = (),
     commits: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     if not allowed_patterns:
@@ -384,17 +468,26 @@ def audit_commit_chain(
     # Keep pending symlink checks in the same order as the diagnostics found during the diff walk.
     checks: List[str | Tuple[str, str, str]] = []
     touched_paths: set[str] = set()
+    oversized_paths: set[str] = set()
+    git = ["git", "--no-replace-objects", "-C", repo_dir]
 
     prev = base_sha
     for csha in chain:
         entries = _diff_trees_all_entries_with_oid(repo_dir, prev, csha)
         if not entries:
             checks.append(f"EMPTY_COMMIT_DIFF: commit {csha[:10]} has zero tree changes relative to parent")
+        assets = dict(_large_asset_violations(
+            git, ((path, mode, oid) for _, mode, path, oid in entries), allow_large_assets,
+        ))
+        oversized_paths.update(assets)
         for st_code, new_mode, rel_p, new_oid in entries:
             touched_paths.add(rel_p)
             ok, reason = check_path_scope(rel_p, allowed_patterns, protected_patterns, allow_root_files=allow_root_files)
             if not ok:
                 checks.append(f"[{csha[:10]}:{st_code}] {reason}")
+                continue
+            if rel_p in assets and new_mode != "000000":
+                checks.append(f"[{csha[:10]}] {assets[rel_p]}")
                 continue
             if new_mode == "120000" and st_code != "D":
                 checks.append((csha, rel_p, new_oid))
@@ -403,10 +496,12 @@ def audit_commit_chain(
         prev = csha
 
     tip_entries = _audit_tip_entries(repo_dir, tip_sha, allowed_patterns, protected_patterns, touched_paths, allow_root_files)
-    violations = _audit_object_contents(repo_dir, checks, tip_entries)
+    violations = _audit_object_contents(repo_dir, checks, [
+        (path, oid) for path, oid in tip_entries if path not in oversized_paths
+    ])
 
-    added_lines = subprocess.check_output(
-        ["git", "-C", repo_dir, "-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv",
+    added_lines = [] if oversized_paths else subprocess.check_output(
+        [*git, "-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv",
          "--no-renames", "-U0", base_sha, tip_sha],
         text=True,
         errors="replace",
@@ -467,26 +562,12 @@ def _cmd_check_staged(args: argparse.Namespace) -> int:
         if not ok:
             rejection = reason
             break
-        if status == "D" or any(
-            match_scope_pattern(rel_path, pattern) for pattern in scope.get("allow_large_assets", [])
-        ):
-            continue
-        if rel_path.lower().endswith(LARGE_ASSET_SUFFIXES):
-            rejection = f"LARGE_ASSET: '{rel_path}' has a restricted suffix"
-            break
-        if mode != "160000":
-            pending.append((rel_path, oid))
+        if status != "D":
+            pending.append((rel_path, mode, oid))
 
-    if pending:
-        # Earlier entries' size checks take precedence over the first scope or suffix rejection.
-        sizes = subprocess.check_output(
-            [*git, "cat-file", "--batch-check=%(objectsize)"],
-            input="".join(oid + "\n" for _, oid in pending), text=True,
-        ).splitlines()
-        for (rel_path, _), size in zip(pending, sizes, strict=True):
-            if int(size) > MAX_STAGED_BLOB_BYTES:
-                rejection = f"LARGE_ASSET: staged '{rel_path}' exceeds {MAX_STAGED_BLOB_BYTES} bytes"
-                break
+    for _, asset_rejection in _large_asset_violations(git, pending, scope.get("allow_large_assets", [])):
+        rejection = asset_rejection
+        break
     if rejection:
         sys.stderr.write(f"BBX_PRECOMMIT_REJECT: {rejection}\n")
         return 1

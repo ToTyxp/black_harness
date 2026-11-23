@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""BBX workspace state, dispatch and receipt schemas, and validator CLI."""
+"""BBX workspace state, branch coordination, and commit validation."""
 
 from __future__ import annotations
 
@@ -24,15 +24,8 @@ PLUGIN_ROOT = str(Path(__file__).resolve().parents[1])
 if PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, PLUGIN_ROOT)
 
-from guards.git_fence import (
-    HARD_PROTECTED_EXACT, HARD_PROTECTED_PREFIXES, HEX40_RE, LARGE_ASSET_SUFFIXES,
-    MAX_STAGED_BLOB_BYTES, RESIDUAL_DEBT_RE, RESIDUAL_TODO_RE, SMELL_RE, SchemaError,
-    _audit_object_contents, _audit_tip_entries, _cmd_check_staged, _diff_trees_all_entries,
-    _diff_trees_all_entries_with_oid, _is_ancestor, _parse_first_parent_chain, _read_batch_blob,
-    _symlink_target_error, _verify_safe_symlink_in_commit, audit_commit_chain, check_path_scope,
-    fetch_step_tip, match_scope_pattern, normalize_rel_repo_path, validate_scope,
-    verify_single_parent_chain, verify_step_ancestry,
-)
+from guards.git_fence import HEX40_RE, SchemaError, _cmd_check_staged, stamp_round_trailers
+from guards.policy import BBX_CONFIG_ROOT
 
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -53,7 +46,7 @@ def get_config_dir() -> str:
     if override:
         p = os.path.realpath(os.path.expanduser(override))
     else:
-        p = os.path.realpath(os.path.expanduser("~/.config/codex-blackbox"))
+        p = os.path.realpath(os.path.expanduser(BBX_CONFIG_ROOT))
     os.makedirs(p, mode=0o700, exist_ok=True)
     try:
         os.chmod(p, 0o700)
@@ -394,421 +387,37 @@ def validate_commit_range_schema(
     return parsed_list
 
 
-# ---------------------------------------------------------------------------
-# Inter-Agent Dispatch & Receipt Envelope Validators + Frozen Context Refs
-# ---------------------------------------------------------------------------
-
-def validate_and_resolve_context_refs(repo_dir: str, base_sha: str, context_refs: Sequence[str]) -> List[Dict[str, str]]:
-    """Resolve context_refs strictly from frozen git tree BASE_SHA:<path> (zero live worktree TOCTOU!)."""
-    resolved: List[Dict[str, str]] = []
-    for ref in context_refs:
-        norm = normalize_rel_repo_path(ref)
-        if norm in HARD_PROTECTED_EXACT or any(norm.startswith(p) for p in HARD_PROTECTED_PREFIXES):
-            raise SchemaError("FORBIDDEN_CONTEXT_REF", f"context_ref cannot target protected dir: {norm}", 68)
-        # Check mode in BASE_SHA tree (must be regular file 100644/100755, NOT symlink 120000!)
-        ls_out = subprocess.check_output(
-            ["git", "-C", repo_dir, "ls-tree", base_sha, "--", norm], text=True
-        ).strip()
-        if not ls_out:
-            raise SchemaError("MISSING_CONTEXT_REF", f"context_ref '{norm}' does not exist in frozen base {base_sha[:10]}", 68)
-        mode = ls_out.split()[0]
-        if mode not in ("100644", "100755"):
-            raise SchemaError("SYMLINK_CONTEXT_REF", f"context_ref '{norm}' has non-regular git mode {mode} in {base_sha[:10]}", 68)
-        blob_sha = ls_out.split()[2]
-        resolved.append({"path": norm, "blob_sha": blob_sha})
-    return resolved
-
-
-def validate_dispatch_envelope(
-    payload: Any,
-    *,
-    repo_dir: str = "",
-    expected_session_id: Optional[str] = None,
-) -> Dict[str, Any]:
-    if not isinstance(payload, dict):
-        raise SchemaError("BAD_DISPATCH", "Dispatch payload must be a JSON object", 64)
-    req_keys = {
-        "schema",
-        "dispatch_id",
-        "task_id",
-        "codex_session_id",
-        "kind",
-        "module_id",
-        "base_sha",
-        "expected_head_sha",
-        "scope",
-        "context_refs",
-        "acceptance_checks",
-        "findings",
-    }
-    optional_keys = {"mode", "objective", "intent", "verify_cmd", "disambiguation", "tradeoff_bias"}
-    extra = payload.keys() - req_keys - optional_keys
-    missing = req_keys - payload.keys()
-    if missing or extra:
-        raise SchemaError("BAD_DISPATCH_KEYS", f"Dispatch keys mismatch: missing={sorted(missing)} extra={sorted(extra)}", 64)
-    if payload["schema"] != "bbx.dispatch.v1":
-        raise SchemaError("BAD_DISPATCH_SCHEMA", f"Unsupported dispatch schema: {payload['schema']!r}", 64)
-    if not UUID_RE.match(str(payload["dispatch_id"])):
-        raise SchemaError("BAD_DISPATCH_ID", "dispatch_id must be a canonical UUID", 64)
-    if not isinstance(payload["task_id"], str) or not payload["task_id"].strip():
-        raise SchemaError("BAD_TASK_ID", "task_id must be a non-empty string", 64)
-    if payload.get("mode", "agile") != "agile":
-        raise SchemaError("BAD_DISPATCH_MODE", f"Invalid mode: {payload['mode']!r}", 64)
-    kind = payload["kind"]
-    if kind not in ("initial", "continuation", "review_delta"):
-        raise SchemaError("BAD_DISPATCH_KIND", f"Invalid kind: {payload['kind']!r}", 64)
-    if not MODULE_ID_RE.match(str(payload["module_id"])):
-        raise SchemaError("BAD_MODULE_ID", f"Invalid module_id: {payload['module_id']!r}", 64)
-    if not HEX40_RE.match(str(payload["base_sha"])) or not HEX40_RE.match(str(payload["expected_head_sha"])):
-        raise SchemaError("BAD_DISPATCH_SHA", "base_sha and expected_head_sha must be 40-char hex SHAs", 64)
-
-    csid = payload["codex_session_id"]
-    if kind == "initial":
-        if csid is not None:
-            raise SchemaError("BAD_INITIAL_SESSION", "initial dispatch must have codex_session_id=null", 64)
-    else:
-        if not isinstance(csid, str) or not UUID_RE.fullmatch(csid):
-            raise SchemaError("BAD_RESUME_SESSION", f"{kind} dispatch requires valid UUID codex_session_id", 64)
-        if expected_session_id and csid.lower() != expected_session_id.lower():
-            raise SchemaError(
-                "SESSION_MISMATCH",
-                f"Dispatch codex_session_id ({csid}) does not match bound clone session ({expected_session_id})",
-                64,
-            )
-
-    scope = payload["scope"]
-    validate_scope(scope)
-
-    if "objective" in payload:
-        objective = payload["objective"]
-        if not isinstance(objective, str) or not objective.strip():
-            raise SchemaError("BAD_OBJECTIVE", "objective must be a non-empty string", 64)
-    elif "intent" in payload:
-        objective = payload["intent"]
-    else:
-        raise SchemaError("BAD_DISPATCH_KEYS", "Dispatch requires intent or objective", 64)
-
-    if "intent" in payload:
-        intent = payload["intent"]
-        if not isinstance(intent, str) or not intent.strip():
-            raise SchemaError("BAD_INTENT", "intent must be a non-empty string", 64)
-    else:
-        intent = objective.lstrip()
-    if "verify_cmd" in payload and not isinstance(payload["verify_cmd"], str):
-        raise SchemaError("BAD_VERIFY_CMD", "verify_cmd must be a string", 64)
-    for key in ("disambiguation", "tradeoff_bias"):
-        value = payload.get(key)
-        if value is not None and not isinstance(value, str):
-            raise SchemaError("BAD_DISPATCH_HINT", f"{key} must be null or a string", 64)
-    if not isinstance(payload["context_refs"], list) or not all(isinstance(x, str) for x in payload["context_refs"]):
-        raise SchemaError("BAD_CONTEXT_REFS", "context_refs must be an array of paths", 64)
-
-    seen_check_ids: set[str] = set()
-    if not isinstance(payload["acceptance_checks"], list):
-        raise SchemaError("BAD_CHECKS", "acceptance_checks must be an array", 64)
-    for chk in payload["acceptance_checks"]:
-        if not isinstance(chk, dict) or set(chk.keys()) != {"id", "criterion", "expected"}:
-            raise SchemaError("BAD_CHECKS", f"Invalid acceptance_check item: {chk!r}", 64)
-        cid = str(chk["id"]).strip()
-        if not cid or cid in seen_check_ids:
-            raise SchemaError("DUPLICATE_CHECK_ID", f"Empty or duplicate acceptance_check id: {cid!r}", 64)
-        seen_check_ids.add(cid)
-
-    if not isinstance(payload["findings"], list):
-        raise SchemaError("BAD_FINDINGS", "findings must be an array", 64)
-    if kind == "review_delta" and not payload["findings"]:
-        raise SchemaError("EMPTY_DELTA_FINDINGS", "review_delta dispatch must specify at least 1 finding", 64)
-    for fd_item in payload["findings"]:
-        if not isinstance(fd_item, dict) or set(fd_item.keys()) != {"id", "file", "expected", "actual"}:
-            raise SchemaError("BAD_FINDINGS", f"Invalid finding item: {fd_item!r}", 64)
-
-    if repo_dir:
-        validate_and_resolve_context_refs(repo_dir, payload["base_sha"], payload["context_refs"])
-
-    return {**payload, "mode": "agile", "intent": intent, "objective": objective}
-
-
-def _validate_receipt_checks(checks: list, acceptance_checks: list) -> None:
-    req_ids = [str(c["id"]) for c in acceptance_checks]
-    got_ids = [c.get("id") if isinstance(c, dict) else None for c in checks]
-    if (
-        any(not isinstance(cid, str) or not cid.strip() for cid in got_ids)
-        or len(got_ids) != len(set(got_ids))
-        or not set(req_ids).issubset(got_ids)
-    ):
-        raise SchemaError(
-            "ACCEPTANCE_ID_MISMATCH",
-            f"Receipt check IDs {got_ids} must be non-empty unique strings and include {req_ids}",
-            72,
-        )
-    if not all(bool(c.get("passed")) for c in checks):
-        raise SchemaError("ACCEPTANCE_CHECK_FAILED", "Completed receipt contains failed acceptance check", 72)
-
-
-def _validate_receipt_text(payload: dict) -> dict:
-    diff_summary = payload.get("diff_summary", "")
-    if not isinstance(diff_summary, str):
-        raise SchemaError("BAD_DIFF_SUMMARY", "diff_summary must be a string", 70)
-
-    completed = payload["state"] == "completed"
-    evidence = payload.get("evidence", "" if completed else str(payload["reason_code"]))
-    if not isinstance(evidence, str) or (not completed and not evidence.strip()):
-        requirement = "a string" if completed else "a non-blank string"
-        raise SchemaError("BAD_EVIDENCE", f"evidence must be {requirement}", 70)
-    if "Traceback (most recent call last):" in evidence:
-        raise SchemaError("BAD_EVIDENCE", "evidence must omit raw Python tracebacks", 70)
-
-    risks = payload.get("risks", [])
-    if not isinstance(risks, list) or not all(isinstance(item, str) for item in risks):
-        raise SchemaError("BAD_RECEIPT_ARRAYS", "risks must be an array of strings", 70)
-    assumptions = payload["assumptions"] if "assumptions" in payload else [
-        item.strip() for item in risks if item.strip()
-    ]
-    if not isinstance(assumptions, list) or not all(
-        isinstance(item, str) and item.strip() for item in assumptions
-    ):
-        raise SchemaError("BAD_ASSUMPTIONS", "assumptions must be a list of non-blank strings", 70)
-    return {"evidence": evidence, "assumptions": assumptions}
-
-
-def is_zero_delta_continuation(dispatch: Dict[str, Any], receipt: Any, pinned: str) -> bool:
-    """Match a completed receipt to the pinned head of a previously advanced continuation."""
-    return (
-        dispatch.get("kind") == "continuation"
-        and bool(pinned)
-        and pinned == dispatch.get("expected_head_sha")
-        and pinned != dispatch.get("base_sha")
-        and isinstance(receipt, dict)
-        and receipt.get("state") == "completed"
-        and receipt.get("commits") == []
-        and receipt.get("head_sha") == pinned
-    )
-
-
-def validate_receipt_envelope(
-    payload: Any,
-    *,
-    expected_dispatch: Optional[Dict[str, Any]] = None,
-    pinned_tip_oid: str = "",
-    actual_new_commits: Optional[Sequence[str]] = None,
-) -> Dict[str, Any]:
-    if not isinstance(payload, dict):
-        raise SchemaError("BAD_RECEIPT", "Receipt must be a JSON object", 70)
-    req_keys = {
-        "schema",
-        "dispatch_id",
-        "module_id",
-        "base_sha",
-        "head_sha",
-        "state",
-        "reason_code",
-        "commits",
-        "regression_tests",
-        "verification",
-        "evidence",
-        "assumptions",
-    }
-    legacy_keys = {"diff_summary", "risks"}
-    missing = req_keys - payload.keys()
-    if "risks" in payload:
-        missing.difference_update(("evidence", "assumptions"))
-    extra = payload.keys() - req_keys - legacy_keys
-    if missing or extra:
-        raise SchemaError(
-            "BAD_RECEIPT_KEYS",
-            f"Receipt keys mismatch: missing={sorted(missing)} extra={sorted(extra)}",
-            70,
-        )
-    if payload["schema"] != "bbx.receipt.v1":
-        raise SchemaError("BAD_RECEIPT_SCHEMA", f"Unsupported receipt schema: {payload['schema']!r}", 70)
-    if payload["state"] not in ("completed", "input-required", "rejected", "failed"):
-        raise SchemaError("BAD_RECEIPT_STATE", f"Invalid state: {payload['state']!r}", 70)
-    if payload["reason_code"] not in (
-        "NONE",
-        "BLOCKED_ON_DEPENDENCY",
-        "SCOPE_CONFLICT",
-        "VERIFICATION_FAILED",
-        "INTERNAL_ERROR",
-    ):
-        raise SchemaError("BAD_REASON_CODE", f"Invalid reason_code: {payload['reason_code']!r}", 70)
-
-    receipt_text = _validate_receipt_text(payload)
-
-    ver = payload["verification"]
-    if not isinstance(ver, dict) or set(ver.keys()) != {"executed", "command", "exit_code", "checks"}:
-        raise SchemaError("BAD_RECEIPT_VERIFICATION", "Invalid verification block in receipt", 70)
-    if not isinstance(ver["executed"], bool) or not isinstance(ver["exit_code"], int) or not isinstance(ver["checks"], list):
-        raise SchemaError("BAD_RECEIPT_VERIFICATION", "Invalid types in receipt.verification", 70)
-
-    if not isinstance(payload["commits"], list) or not isinstance(payload["regression_tests"], list):
-        raise SchemaError("BAD_RECEIPT_ARRAYS", "commits and regression_tests must be arrays", 70)
-
-    for rt in payload["regression_tests"]:
-        if not isinstance(rt, dict) or set(rt.keys()) != {"test_file", "caught_failure"}:
-            raise SchemaError("BAD_REGRESSION_ENTRY", f"Invalid regression_tests entry: {rt!r}", 70)
-        norm_tf = normalize_rel_repo_path(str(rt["test_file"]))
-        if norm_tf.startswith(".task-tmp/") or not str(rt["caught_failure"]).strip():
-            raise SchemaError("BAD_REGRESSION_ENTRY", f"Regression test must be outside .task-tmp and describe caught failure: {rt!r}", 70)
-
-    if expected_dispatch is not None:
-        for k in ("dispatch_id", "module_id", "base_sha"):
-            if str(payload[k]) != str(expected_dispatch[k]):
-                raise SchemaError(
-                    "RECEIPT_BINDING_MISMATCH",
-                    f"Receipt {k}={payload[k]!r} != expected {expected_dispatch[k]!r}",
-                    71,
-                )
-
-    if payload["state"] == "completed":
-        _validate_receipt_checks(ver["checks"], (expected_dispatch or {}).get("acceptance_checks") or [])
-        if not HEX40_RE.match(str(payload["head_sha"])):
-            raise SchemaError("BAD_HEAD_SHA", f"Completed receipt requires 40-char head_sha, got {payload['head_sha']!r}", 71)
-        if pinned_tip_oid and payload["head_sha"] != pinned_tip_oid:
-            raise SchemaError(
-                "HEAD_OID_MISMATCH",
-                f"Receipt head_sha ({payload['head_sha']}) != quarantined imported tip OID ({pinned_tip_oid})",
-                71,
-            )
-        if actual_new_commits is not None:
-            if not actual_new_commits and expected_dispatch is not None and not is_zero_delta_continuation(
-                expected_dispatch, payload, pinned_tip_oid,
-            ):
-                raise SchemaError("EMPTY_STEP_DELTA", "Empty completed receipt requires an advanced continuation head", 66)
-            rec_shas = [str(c.get("sha")) for c in payload["commits"] if isinstance(c, dict)]
-            if rec_shas != list(actual_new_commits):
-                raise SchemaError(
-                    "COMMIT_SEQUENCE_MISMATCH",
-                    f"Receipt commits {rec_shas} != actual single-parent chain from expected_head_sha {list(actual_new_commits)}",
-                    71,
-                )
-
-    return {**{key: value for key, value in payload.items() if key not in legacy_keys}, **receipt_text}
-
-
-# ---------------------------------------------------------------------------
-# CLI Entrypoint for Git Hooks & Runtime Shell Scripts
-# ---------------------------------------------------------------------------
-
 def _cmd_check_commit_msg(args: argparse.Namespace) -> int:
-    with open(args.msg_file, encoding="utf-8", errors="replace") as msg_file:
-        raw = msg_file.read()
+    path = Path(args.msg_file)
+    raw = path.read_bytes().decode("utf-8", errors="surrogateescape")
     validate_commit_message(raw, expected_module=args.module_id, expected_mode=args.mode)
+    ids = (args.run_id, args.slice_id, args.round_id)
+    if any(ids):
+        stamped = stamp_round_trailers(raw, run_id=args.run_id, slice_id=args.slice_id, round_id=args.round_id)
+        if stamped != raw:
+            path.write_bytes(stamped.encode("utf-8", errors="surrogateescape"))
     return 0
-
-
-def _cmd_audit_chain(args: argparse.Namespace) -> int:
-    with open(args.scope_json, encoding="utf-8") as scope_file:
-        scope = json.load(scope_file)
-
-    res = audit_commit_chain(
-        args.repo,
-        args.base_sha,
-        args.tip_sha,
-        scope["allowed"],
-        scope["protected"],
-        fail_on_smells=args.fail_on_smells,
-        allow_root_files=scope.get("allow_root_files") is True,
-    )
-    if not res["ok"]:
-        for v in res["violations"]:
-            sys.stderr.write(f"❌ {v}\n")
-        return 1
-    if args.require_v7_commits:
-        validate_commit_range_schema(
-            args.repo,
-            res["commits"],
-            expected_module=args.module_id,
-            expected_mode=args.mode,
-            require_agent_author=True,
-        )
-    print(json.dumps(res, ensure_ascii=False))
-    return 0
-
-
-def _build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="BBX V7 Unified Schema & Security Validator")
-    sub = ap.add_subparsers(dest="subcmd", required=True)
-
-    p_stg = sub.add_parser("check-staged")
-    p_stg.add_argument("--git-dir", required=True)
-    p_stg.add_argument("--work-tree", required=True)
-    p_stg.add_argument("--scope-json", required=True)
-
-    p_msg = sub.add_parser("check-commit-msg")
-    p_msg.add_argument("--msg-file", required=True)
-    p_msg.add_argument("--module-id", default="")
-    p_msg.add_argument("--mode", default="agile")
-
-    p_aud = sub.add_parser("audit-chain")
-    p_aud.add_argument("--repo", required=True)
-    p_aud.add_argument("--base-sha", required=True)
-    p_aud.add_argument("--tip-sha", required=True)
-    p_aud.add_argument("--scope-json", required=True)
-    p_aud.add_argument("--fail-on-smells", action="store_true")
-    p_aud.add_argument("--require-v7-commits", action="store_true")
-    p_aud.add_argument("--module-id", default="")
-    p_aud.add_argument("--mode", default="agile")
-
-    p_dsp = sub.add_parser("validate-dispatch")
-    p_dsp.add_argument("--file", required=True)
-    p_dsp.add_argument("--repo", default="")
-    p_dsp.add_argument("--expected-session-id", default="")
-
-    p_rcp = sub.add_parser("validate-receipt")
-    p_rcp.add_argument("--file", required=True)
-    p_rcp.add_argument("--dispatch-file", default="")
-    p_rcp.add_argument("--pinned-tip-oid", default="")
-    p_rcp.add_argument("--commits-json", default="")
-
-    return ap
-
-
-def _parse_commit_msg_fast(argv: Sequence[str]) -> Optional[argparse.Namespace]:
-    options = {"--msg-file": "msg_file", "--module-id": "module_id", "--mode": "mode"}
-    args = argparse.Namespace(subcmd="check-commit-msg", module_id="", mode="agile")
-    tokens = iter(argv)
-    for token in tokens:
-        option, separator, value = token.partition("=")
-        if option not in options:
-            return None
-        if not separator:
-            value = next(tokens, None)
-            if value is None or value.startswith("-"):
-                return None
-        setattr(args, options[option], value)
-    return args if hasattr(args, "msg_file") else None
 
 
 def main() -> None:
-    args = _parse_commit_msg_fast(sys.argv[2:]) if sys.argv[1:2] == ["check-commit-msg"] else None
-    if args is None:
-        args = _build_parser().parse_args()
+    parser = argparse.ArgumentParser(description="BBX commit and staged-path guards")
+    commands = parser.add_subparsers(dest="subcmd", required=True)
+
+    staged = commands.add_parser("check-staged")
+    staged.add_argument("--git-dir", required=True)
+    staged.add_argument("--work-tree", required=True)
+    staged.add_argument("--scope-json", required=True)
+
+    message = commands.add_parser("check-commit-msg")
+    message.add_argument("--msg-file", required=True)
+    message.add_argument("--module-id", default="")
+    message.add_argument("--mode", default="agile")
+    for key in ("run", "slice", "round"):
+        message.add_argument(f"--{key}-id", default="")
+
+    args = parser.parse_args()
     try:
-        if args.subcmd == "check-staged":
-            sys.exit(_cmd_check_staged(args))
-        elif args.subcmd == "check-commit-msg":
-            sys.exit(_cmd_check_commit_msg(args))
-        elif args.subcmd == "audit-chain":
-            sys.exit(_cmd_audit_chain(args))
-        elif args.subcmd == "validate-dispatch":
-            payload = json.load(open(args.file, encoding="utf-8"))
-            out = validate_dispatch_envelope(
-                payload,
-                repo_dir=args.repo,
-                expected_session_id=args.expected_session_id or None,
-            )
-            print(json.dumps(out, ensure_ascii=False))
-        elif args.subcmd == "validate-receipt":
-            payload = json.load(open(args.file, encoding="utf-8"))
-            disp = json.load(open(args.dispatch_file, encoding="utf-8")) if args.dispatch_file else None
-            c_list = json.loads(args.commits_json) if args.commits_json else None
-            out = validate_receipt_envelope(
-                payload,
-                expected_dispatch=disp,
-                pinned_tip_oid=args.pinned_tip_oid,
-                actual_new_commits=c_list,
-            )
-            print(json.dumps(out, ensure_ascii=False))
+        sys.exit(_cmd_check_staged(args) if args.subcmd == "check-staged" else _cmd_check_commit_msg(args))
     except SchemaError as exc:
         sys.stderr.write(f"{exc.code}: {exc.message}\n")
         sys.exit(exc.exit_code)
