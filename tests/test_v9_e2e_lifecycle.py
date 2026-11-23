@@ -1,6 +1,7 @@
 """V9 CLI integration against real Git repositories and macOS Seatbelt."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -64,13 +65,16 @@ def worker_turn(request, *, action, name, rendezvous):
                       summary=receipt["summary"], raw_text=json.dumps(receipt))
 
 
-def review_turn(*, backend, repo_dir, prompt_text, role, effort, session_id):
+def review_turn(*, backend, repo_dir, prompt_text, role, effort, session_id, edit=None, commit=False):
     from bbx_adapters import TurnResult
 
     assert prompt_text == "Review the checkout." and session_id == REVIEW_SESSION
-    subprocess.run([sys.executable, "-B", "-c",
-                    "from pathlib import Path; Path('.DS_Store').write_bytes(b'refreshed')"],
-                   cwd=repo_dir, check=True)
+    if edit:
+        (Path(repo_dir) / edit).write_text("other edit\n")
+        if commit:
+            subprocess.run(["git", "commit", "-qam", "Concurrent edit"], cwd=repo_dir, check=True)
+    else:
+        (Path(repo_dir) / ".DS_Store").write_bytes(b"refreshed")
     return TurnResult(True, 0, backend, session_id, raw_text=REVIEW_OUTPUT)
 
 
@@ -80,14 +84,31 @@ def model_fixture_main(argv):
     import bbx_adapters
 
     scenario = json.loads(argv[0])
+    if scenario.get("interrupt_merge"):
+        import bbx
+
+        write = bbx.ledger.write_merge_record
+
+        def interrupt_final_write(repo, **fields):
+            if bbx._branch_tip(repo, bbx.MAIN_REF) == fields["verified_sha"]:
+                raise KeyboardInterrupt
+            return write(repo, **fields)
+
+        with patch.object(bbx.ledger, "write_merge_record", side_effect=interrupt_final_write):
+            return bbx.main(argv[1:])
+    verify_fixture = scenario.pop("verify_fixture", False)
     if scenario.get("review"):
-        replacements = {"run_review": review_turn}
+        replacements = {"run_review": lambda **kwargs: review_turn(
+            **kwargs, edit=scenario.get("edit"), commit=scenario.get("commit", False),
+        )}
     else:
         replacements = {"run_turn": lambda request: worker_turn(request, **scenario)}
     with patch.multiple(bbx_adapters, **replacements):
         import bbx
 
-        return bbx.main(argv[1:])
+        verify = patch.object(bbx.git, "run_verified_sandbox_cmd", return_value={"ok": True, "exit_code": 0})
+        with verify if verify_fixture else nullcontext():
+            return bbx.main(argv[1:])
 
 
 class LifecycleFixture(unittest.TestCase):
@@ -142,9 +163,10 @@ class LifecycleFixture(unittest.TestCase):
                           "--run-id", run_id, "--slices", json.dumps(manifest))
         return result["run"]["slices"]
 
-    def turn(self, run_id, name, *args, action="commit", ok=True, rendezvous=None):
+    def turn(self, run_id, name, *args, action="commit", ok=True, rendezvous=None, verify_fixture=False):
         return self.cli("run", run_id, name, *args, ok=ok, model={
             "action": action, "name": name, "rendezvous": str(rendezvous) if rendezvous else None,
+            "verify_fixture": verify_fixture,
         })
 
     def trailers(self, commit):
@@ -296,7 +318,18 @@ class SeatbeltLifecycleTests(LifecycleFixture):
 
 
 class GitAndReviewLifecycleTests(LifecycleFixture):
-    def test_merge_records_rebased_batch_before_cleanup_and_retries(self):
+    def test_two_batches_land_concurrently_on_one_child(self):
+        for name in ("left", "right"):
+            self.batch(name, name)
+            self.turn(name, name, "--auto-stage", verify_fixture=True)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(self.cli, "land-batch", name) for name in ("left", "right")]
+            tips = {job.result()["landed_oid"] for job in jobs}
+        self.assertEqual(set(self.git("rev-list", f"{self.base}..{REF}").splitlines()), tips)
+        for name in ("left", "right"):
+            self.assertEqual(self.git("show", f"{REF}:src/{name}.txt"), f"updated {name}")
+
+    def rebased_landed_child(self):
         child = Path(self.cli("child-create", BRANCH)["child_wt"])
         self.batch("rebased", "left")
         (child / "src" / "left.txt").write_text("landed change\n")
@@ -316,6 +349,10 @@ class GitAndReviewLifecycleTests(LifecycleFixture):
         self.git("rebase", "main", cwd=child)
         verified = self.git("rev-parse", "HEAD", cwd=child)
         self.assertNotEqual(verified, landed)
+        return child, main_before, verified
+
+    def test_merge_records_rebased_batch_before_cleanup_and_retries(self):
+        child, main_before, verified = self.rebased_landed_child()
         dirty = child / "pending.txt"
         dirty.write_text("preserve me")
         self.cli("merge-main", BRANCH, verified, "--cleanup", ok=False)
@@ -330,11 +367,33 @@ class GitAndReviewLifecycleTests(LifecycleFixture):
             self.assertFalse(child.exists())
             self.assertEqual(self.cli("status")["merges"], [record])
 
+    def test_merge_retry_after_interrupted_final_write_and_further_main_advance(self):
+        child, main_before, verified = self.rebased_landed_child()
+        stopped = self.cli("merge-main", BRANCH, verified, "--cleanup", model={"interrupt_merge": True}, ok=False)
+        self.assertEqual(stopped["reason"], "INTERRUPTED")
+        self.assertEqual(self.git("rev-parse", "main"), verified)
+        self.assertTrue(child.is_dir())
+        record, = self.cli("status")["merges"]
+        self.assertEqual((record["main_before"], record["runs"]), (main_before, ["rebased"]))
+        self.git("commit", "--allow-empty", "-qm", "Main advances beyond verified child")
+        later = self.git("rev-parse", "main")
+        self.assertNotEqual(later, verified)
+
+        for _ in range(2):
+            merged = self.cli("merge-main", BRANCH, verified, "--cleanup")
+            self.assertEqual((merged["main_before"], merged["main_after"]), (main_before, verified))
+            self.assertEqual(self.git("rev-parse", "main"), later)
+            self.assertEqual(self.git("for-each-ref", "--format=%(refname)", REF), "")
+            self.assertFalse(child.exists())
+            self.assertEqual(self.cli("status")["merges"], [record])
+
     def test_review_disallows_output_in_any_worktree_or_common_git(self):
         child = Path(self.cli("child-create", BRANCH)["child_wt"])
         prompt = self.root / "review.md"
         prompt.write_text("Review the checkout.")
-        for out in (self.repo / ".git" / "out.md", child / "out.md", self.repo / "out.md"):
+        primary = self.repo
+        self.repo = primary / "src"
+        for out in (primary / ".git" / "out.md", child / "out.md", primary / "out.md"):
             with self.subTest(out=out):
                 result = self.cli("review", "--prompt", prompt, "--out", out, ok=False)
                 self.assertEqual(result["reason"], "OUTPUT_INSIDE_REVIEW_TREE")
@@ -349,26 +408,21 @@ class GitAndReviewLifecycleTests(LifecycleFixture):
         self.assertFalse(out.exists())
 
     def test_review_detects_head_changes_and_equal_length_edits(self):
-        runtime = os.pathsep.join(map(str, (PLUGIN, CLI.parent, PLUGIN / "scripts")))
-        subprocess.run(
-            [sys.executable, "-B", "-c",
-             "from pathlib import Path\n"
-             "import subprocess, sys, bbx\n"
-             "repo = Path(sys.argv[1])\n"
-             "file = repo / 'src/left.txt'\n"
-             "file.write_text('first edit\\n')\n"
-             "before = bbx._review_snapshot(repo)\n"
-             "file.write_text('other edit\\n')\n"
-             "after = bbx._review_snapshot(repo)\n"
-             "assert bbx._changed_paths(repo, before, after) == ['src/left.txt']\n"
-             "subprocess.run(['git', '-C', str(repo), 'commit', '-qam', 'First change'], check=True)\n"
-             "before = bbx._review_snapshot(repo)\n"
-             "(repo / 'src/right.txt').write_text('second edit\\n')\n"
-             "subprocess.run(['git', '-C', str(repo), 'commit', '-qam', 'Second change'], check=True)\n"
-             "assert bbx._changed_paths(repo, before, bbx._review_snapshot(repo)) == ['src/right.txt']",
-             str(self.repo)],
-            env=dict(self.env, PYTHONPATH=runtime), capture_output=True, check=True, timeout=20,
-        )
+        (self.repo / "src/left.txt").write_text("first edit\n")
+        prompt = self.root / "review.md"
+        prompt.write_text("Review the checkout.")
+        subdir = self.repo / "docs"
+        subdir.mkdir()
+        for path, commit in (("src/left.txt", False), ("src/right.txt", True)):
+            with self.subTest(path=path):
+                root = self.repo
+                self.repo = subdir
+                result = self.cli("review", "--prompt", prompt, "--session", REVIEW_SESSION,
+                                  model={"review": True, "edit": path, "commit": commit})
+                self.repo = root
+                self.assertEqual(result["warning"], {"reason": "REVIEW_TREE_CHANGED", "paths": [path]})
+                if not commit:
+                    self.git("commit", "-qam", "First review edit")
 
     def test_hook_bypassing_amend_is_rejected(self):
         state = self.batch("rewrite", "left")["left"]

@@ -6,7 +6,7 @@ from __future__ import annotations
 from argparse import ArgumentParser
 from contextlib import redirect_stdout
 from dataclasses import asdict
-from hashlib import sha256
+from inspect import signature
 from io import StringIO
 import json
 import os
@@ -14,6 +14,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import time
 from uuid import uuid4
 
 _RUNTIME_DIR = Path(__file__).resolve().parent
@@ -27,10 +28,15 @@ import bbx_ledger as ledger
 from bbx_adapters import DEFAULT_BACKEND, TurnRequest, TurnResult, format_board, probe_backend, run_review, run_turn
 from bbx_pool_bridge import receipt_git_stat
 from bbx_pool_home import write_private
-from bbx_schema import MODULE_ID_RE, SchemaError, _git_ref_oid, _repo_common_git, _worktree_records
+from bbx_schema import (
+    MAIN_REF, MODULE_ID_RE, SchemaError, _git_ref_oid, _repo_common_git, _worktree_records,
+    acquire_shared_locks, require_direct_branch,
+)
 from guards.bbx_cli_spec import build_bbx_parser
+from guards.git_fence import _is_ancestor as _git_is_ancestor
 
 _WORKER_RULES = Path(__file__).resolve().parent / "prompts" / "WORKER_AGENTS.md"
+_LAND_RETRY_DELAYS = (0.05, 0.1, 0.2)
 
 
 class CommandError(Exception):
@@ -91,12 +97,8 @@ def _branch_tip(repo, target_ref):
 
 
 def _is_ancestor(repo, ancestor, tip):
-    result = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", ancestor, tip],
-                            capture_output=True, text=True)
     # A historical landed commit can be pruned after its branch is removed.
-    if result.returncode not in (0, 1, 128):
-        result.check_returncode()
-    return result.returncode == 0
+    return _git_is_ancestor(str(repo), ancestor, tip)
 
 
 def _manifest(items):
@@ -147,7 +149,8 @@ def _batch_init(args):
         events = ledger.read_events(repo, run_id)
         if events:
             first = events[0]
-            if (first.get("slice_manifest") != manifest or first.get("goal") != args.goal
+            recorded = first.get("slice_manifest")
+            if (not recorded or _manifest(recorded) != manifest or first.get("goal") != args.goal
                     or first.get("target_ref") != target_ref):
                 raise CommandError("batch-init", "RUN_MANIFEST_CONFLICT", run_id)
             run = ledger.project_run(events)
@@ -255,6 +258,8 @@ def _record_finished(repo, run_id, finished):
     receipt = None
     if turn["ok"] and turn["worker_state"] is not None:
         receipt = {"state": turn["worker_state"], "summary": turn["summary"], "assumptions": turn["assumptions"]}
+    elif turn["reason"] == "receipt_invalid":
+        receipt = turn["raw_text"]
     _event(repo, run_id, "round_finished", **fields, worker_receipt=receipt,
            turn={"ok": turn["ok"], "exit_code": turn["exit_code"]}, metrics=turn["metrics"])
 
@@ -455,8 +460,17 @@ def _check_clone_head(wt, oid):
 
 def _cleanup_clone(repo, wt, oid):
     if wt.exists() or wt.is_symlink():
-        _check_clone_head(wt, oid)
-        git.remove_clone(repo, wt)
+        try:
+            git.remove_clone(repo, wt, expected_tip=oid)
+        except TypeError:
+            try:
+                signature(git.remove_clone).bind(repo, wt, expected_tip=oid)
+            except TypeError:
+                # The old Git API only checks reachability under its removal lock.
+                _check_clone_head(wt, oid)
+                git.remove_clone(repo, wt)
+            else:
+                raise
 
 
 def _stage_slice(repo, run_id, slice_id, *, cleanup, expected_round=None):
@@ -480,11 +494,13 @@ def _stage_slice(repo, run_id, slice_id, *, cleanup, expected_round=None):
         try:
             _cleanup_clone(repo, wt, pinned)
         except Exception as exc:
-            if isinstance(exc, (SchemaError, ledger.LedgerError)) and exc.code == "UNIMPORTED_STEP_REFS":
-                result["warnings"] = [{"reason": exc.code, "detail": exc.message}]
+            if isinstance(exc, (SchemaError, ledger.LedgerError)):
+                warning = {"reason": exc.code, "detail": exc.message}
+            elif isinstance(exc, CommandError):
+                warning = {key: value for key, value in exc.result.items() if key not in ("ok", "phase")}
             else:
-                detail = exc.result["reason"] if isinstance(exc, CommandError) else str(exc)
-                result.update(_failure("cleanup", "CLONE_CLEANUP_FAILED", detail))
+                warning = {"reason": "CLONE_CLEANUP_FAILED", "detail": str(exc)}
+            result["warnings"] = [warning]
     return result
 
 
@@ -533,6 +549,15 @@ def _cleanup_landed(repo, run):
     return warnings
 
 
+def _retryable_landing_error(exc):
+    if isinstance(exc, SchemaError):
+        return exc.code == "BRANCH_CAS_FAILED"
+    stderr = exc.stderr or b""
+    if isinstance(stderr, bytes):
+        stderr = os.fsdecode(stderr)
+    return "cannot lock ref" in stderr or "unable to create" in stderr and ".lock" in stderr
+
+
 def _land(args):
     repo, run_id = args.repo, args.run_id
     with ledger.run_lock(repo, run_id):
@@ -544,30 +569,34 @@ def _land(args):
         if landed is None:
             slices = _landing_slices(run)
             prepared = run["pending_landing"]
+            retries = iter(_LAND_RETRY_DELAYS)
             while True:
+                if prepared is not None:
+                    actual = _branch_tip(repo, target)
+                    old, new = prepared["current_tip"], prepared["landed_oid"]
+                    if actual != old:
+                        if actual == new or _is_ancestor(repo, new, actual):
+                            break
+                        prepared = None
                 if prepared is None:
                     replay = git.prepare_and_replay_batch(repo, run_id=run_id, target_ref=target,
                                                           base_sha=run["base_sha"], slices=slices)
                     prepared = {**replay, "target_ref": target}
                     _event(repo, run_id, "batch_landing_prepared", **prepared)
-                actual = _branch_tip(repo, target)
                 old, new = prepared["current_tip"], prepared["landed_oid"]
-                if actual == new:
-                    break
-                if actual != old:
-                    if _is_ancestor(repo, new, actual):
-                        break
-                    prepared = None
-                    continue
                 try:
                     git.advance_target_branch(repo, target, old, new)
                 except (SchemaError, subprocess.CalledProcessError) as exc:
-                    if isinstance(exc, SchemaError) and exc.code != "BRANCH_CAS_FAILED":
+                    if not _retryable_landing_error(exc):
                         raise
-                    if _branch_tip(repo, target) == old:
+                    if (delay := next(retries, None)) is None:
+                        actual = _branch_tip(repo, target)
+                        if actual == new or _is_ancestor(repo, new, actual):
+                            break
                         raise
-                    continue
-                break
+                    time.sleep(delay)
+                else:
+                    break
             landed = {key: prepared[key] for key in ("target_ref", "current_tip", "landed_oid", "commit_map", "slice_heads")}
             _event(repo, run_id, "batch_landed", **landed)
         else:
@@ -584,28 +613,48 @@ def _land(args):
 
 
 def _merge_run_trailers(repo, main_before, verified_sha):
-    trailers = subprocess.check_output(
-        ["git", "--no-replace-objects", "-C", str(repo), "log", "--format=%(trailers:key=BBX-Run,valueonly,unfold)",
-         f"{main_before}..{verified_sha}", "--"],
-        text=True,
-    )
+    trailers = git._git_text(repo, "log", "--format=%(trailers:key=BBX-Run,valueonly,unfold)",
+                            f"{main_before}..{verified_sha}", "--")
     return set(trailers.splitlines())
 
 
 def _merge_main(args):
-    repo = args.repo
+    repo = git._primary(args.repo)
     target = git.branch_ref(repo, args.branch)
+    child_path = git._child_path(repo, target)
+    verified = git._oid(args.verified_sha)
+    directory = ledger.merges_dir(repo)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with ledger._file_lock(directory / ".merge-main.lock"):
+        result = _merge_verified(repo, args.branch, target, verified)
+        if args.cleanup:
+            _cleanup_merged_child(repo, target, verified, child_path)
+        return result
+
+
+def _merge_verified(repo, branch, target, verified):
+    require_direct_branch(str(repo), MAIN_REF)
+    current = _branch_tip(repo, MAIN_REF)
     records = ledger.read_merge_records(repo)
-    prior = next((record for record in records if record.get("verified_sha") == args.verified_sha), {})
-    keys = ("target_ref", "main_before", "main_after")
-    if prior:
-        if prior["target_ref"] != target:
-            raise CommandError("merge", "MERGE_RECORD_CONFLICT", args.verified_sha)
-        merged = {key: prior[key] for key in keys}
-    else:
-        merged = git.merge_child_to_main(repo, args.branch, args.verified_sha, cleanup=False)
-    trailers = _merge_run_trailers(repo, merged["main_before"], args.verified_sha)
-    recorded = {run_id for record in records for run_id in record.get("runs", record.get("run_ids", ()))}
+    prior = next((record for record in records if record.get("verified_sha") == verified), {})
+    if prior and (prior["target_ref"], prior["main_after"]) != (target, verified):
+        raise CommandError("merge", "MERGE_RECORD_CONFLICT", verified)
+    included = current == verified or _is_ancestor(repo, verified, current)
+    if not (prior and included):
+        require_direct_branch(str(repo), target)
+        child_tip = _git_ref_oid(str(repo), target)
+        if child_tip != verified and (child_tip or not included):
+            raise CommandError("merge", "CHILD_SHA_MISMATCH", f"{target} no longer points to {verified}")
+    if not included and not _is_ancestor(repo, current, verified):
+        raise CommandError("merge", "NON_FAST_FORWARD", f"{current} is not an ancestor of {verified}")
+
+    merged = {"target_ref": target, "main_before": prior.get("main_before", current), "main_after": verified}
+    trailers = _merge_run_trailers(repo, merged["main_before"], verified)
+    recorded = {
+        run_id for record in records
+        if record is prior or record["main_after"] == current or _is_ancestor(repo, record["main_after"], current)
+        for run_id in record.get("runs", record.get("run_ids", ()))
+    }
     run_ids = []
     for run_id in ledger.list_run_ids(repo):
         if run_id in recorded:
@@ -613,15 +662,32 @@ def _merge_main(args):
         run = ledger.load_run_state(repo, run_id)
         landed = run["landed"]
         if landed and run["target_ref"] == target and (
-            run_id in trailers or _is_ancestor(repo, landed["landed_oid"], args.verified_sha)
+            run_id in trailers or _is_ancestor(repo, landed["landed_oid"], verified)
         ):
             run_ids.append(run_id)
-    record = ledger.write_merge_record(repo, verified_sha=args.verified_sha,
-                                       run_ids=[*prior.get("runs", prior.get("run_ids", ())), *run_ids],
-                                       **merged)
-    if args.cleanup and (not prior or _git_ref_oid(str(repo), target) == args.verified_sha):
-        git.merge_child_to_main(repo, args.branch, args.verified_sha, cleanup=True)
+    record_fields = {"verified_sha": verified, **merged,
+                     "run_ids": [*prior.get("runs", prior.get("run_ids", ())), *run_ids]}
+    if not included:
+        ledger.write_merge_record(repo, **record_fields)
+        git.merge_child_to_main(repo, branch, verified, cleanup=False)
+    record = ledger.write_merge_record(repo, **record_fields)
     return {**merged, "run_ids": run_ids, "merge_record": str(record)}
+
+
+def _cleanup_merged_child(repo, target, verified, child_path):
+    with acquire_shared_locks(str(repo)):
+        require_direct_branch(str(repo), MAIN_REF)
+        if not _is_ancestor(repo, verified, _branch_tip(repo, MAIN_REF)):
+            raise CommandError("merge", "MAIN_MOVED", f"Main no longer contains {verified}")
+        require_direct_branch(str(repo), target)
+        if _git_ref_oid(str(repo), target) != verified:
+            return
+        child = git._managed_child(repo, target, child_path)
+        if child:
+            if git._git_bytes(child, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"):
+                raise CommandError("merge", "DIRTY_CHILD_WORKTREE", f"Cannot clean up edited child checkout: {child}")
+            git._git(repo, "worktree", "remove", "--", str(child))
+        git._git(repo, "update-ref", "--no-deref", "-d", target, verified)
 
 
 def _review_git(repo, *args):
@@ -630,28 +696,17 @@ def _review_git(repo, *args):
     )
 
 
-def _review_snapshot(repo):
-    head = _git_ref_oid(str(repo), "HEAD")
+def _review_status(repo):
     status = _review_git(repo, "--no-optional-locks", "status", "--porcelain", "-z", "--no-renames")
-    paths = {}
-    for entry in status.split(b"\0"):
-        if not entry:
-            continue
-        code, path = entry[:2], os.fsdecode(entry[3:])
-        digest = ()
-        if code != b"??":
-            flags = ("--binary", "--no-ext-diff", "--no-textconv", "--no-renames")
-            staged = ("--cached", head) if head else ("--cached",)
-            digest = tuple(sha256(_review_git(repo, "diff", *flags, *opts, "--", path)).digest()
-                           for opts in ((), staged))
-        paths[path] = (code, digest)
-    return head, paths
+    return {os.fsdecode(entry[3:]): entry[:2] for entry in status.split(b"\0") if entry}
 
 
-def _changed_paths(repo, before, after):
+def _changed_paths(repo, before, after, patch_changed):
     old_head, old_paths = before
     head, new_paths = after
     paths = {path for path in old_paths.keys() | new_paths.keys() if old_paths.get(path) != new_paths.get(path)}
+    if patch_changed:
+        paths.update(path for status in (old_paths, new_paths) for path, code in status.items() if code != b"??")
     if head != old_head:
         if head and old_head:
             names = _review_git(repo, "diff", "--name-only", "--no-renames", "-z", old_head, head, "--")
@@ -662,7 +717,7 @@ def _changed_paths(repo, before, after):
 
 
 def _review(args):
-    repo = args.repo
+    repo = Path(os.fsdecode(_review_git(args.repo, "rev-parse", "--show-toplevel")).removesuffix("\n"))
     prompt = Path(args.prompt).expanduser().read_text(encoding="utf-8")
     out = Path(args.out).expanduser().resolve() if args.out else None
     if out is not None:
@@ -671,14 +726,18 @@ def _review(args):
             worktrees.append(Path(common))
         if any(out.is_relative_to(path) for path in worktrees):
             raise CommandError("review", "OUTPUT_INSIDE_REVIEW_TREE", str(out))
-    before = _review_snapshot(repo)
+    before = git.review_tracked_snapshot(repo)
+    status_before = (_git_ref_oid(str(repo), "HEAD"), _review_status(repo))
     turn = run_review(backend=args.backend, repo_dir=str(repo), prompt_text=prompt,
                       role=args.mode, effort=args.effort, session_id=args.session)
     result = asdict(turn)
     try:
-        after = _review_snapshot(repo)
+        after = git.review_tracked_snapshot(repo)
         if after != before:
-            result["warning"] = {"reason": "REVIEW_TREE_CHANGED", "paths": _changed_paths(repo, before, after)}
+            status_after = (_git_ref_oid(str(repo), "HEAD"), _review_status(repo))
+            result["warning"] = {"reason": "REVIEW_TREE_CHANGED", "paths": _changed_paths(
+                repo, status_before, status_after, before[1] != after[1],
+            )}
     except Exception as exc:
         result["warning"] = {"reason": "REVIEW_SNAPSHOT_FAILED", "detail": str(exc)}
     if out is not None and turn.ok:

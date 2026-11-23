@@ -349,6 +349,8 @@ class LedgerFixture:
         allowed = set(SPEC)
         if not isinstance(spec, dict) or set(spec) - allowed:
             raise bbx_ledger.LedgerError("INVALID_SPEC", "bad spec")
+        if spec.get("scope") == {}:
+            spec = {key: value for key, value in spec.items() if key != "scope"}
         required = ("intent", "scope", "verify_cmd", "context_refs")
         return deepcopy(spec), [field for field in required if field not in spec]
 
@@ -378,7 +380,7 @@ class EngineTests(unittest.TestCase):
         self.verify = resources.enter_context(patch.object(bbx_git, "run_verified_sandbox_cmd", autospec=True,
                                                           return_value={"ok": True, "exit_code": 0, "vacuous": False}))
         self.pin = resources.enter_context(patch.object(bbx_git, "pin_staged_ref", autospec=True))
-        self.remove = resources.enter_context(patch.object(bbx_git, "remove_clone", autospec=True))
+        self.remove = resources.enter_context(patch.object(bbx_git, "remove_clone"))
         self.salvage = resources.enter_context(patch.object(bbx_git, "salvage_step_commits", autospec=True,
                                                            return_value={"salvaged_count": 1, "salvaged_head_sha": TIP}))
         self.recast = resources.enter_context(patch.object(bbx_git, "recast_slice_clone", autospec=True,
@@ -442,6 +444,12 @@ class EngineTests(unittest.TestCase):
         conflict = self.init(*reversed(manifest), ok=False)
         self.assertEqual(conflict["reason"], "RUN_MANIFEST_CONFLICT")
 
+    def test_manifest_retry_normalizes_legacy_empty_scope(self):
+        self.init("orders")
+        self.db.logs[RUN_ID][0]["slice_manifest"][0]["spec"] = {"scope": {}}
+        self.init("orders")
+        self.create.assert_called_once()
+
     def test_busy_lock_and_missing_spec_write_no_round(self):
         self.init("orders")
         before = self.events()
@@ -458,9 +466,11 @@ class EngineTests(unittest.TestCase):
     def test_full_run_freezes_spec_verifies_pinned_oid_and_stages_before_cleanup(self):
         self.init({"slice_id": "orders", **SPEC})
 
-        def remove(repo, wt):
+        def remove(repo, wt, *, expected_tip):
             self.assertEqual(self.events()[-1]["type"], "slice_staged")
             self.pin.assert_called_once_with(self.repo, RUN_ID, "orders", TIP)
+            self.clean.assert_called_once()
+            self.assertEqual(expected_tip, TIP)
 
         self.remove.side_effect = remove
         result = self.cli("run", RUN_ID, "orders", "--auto-stage", "--note", "first round",
@@ -658,6 +668,25 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(result["warnings"][0]["reason"], "UNIMPORTED_STEP_REFS")
         self.assertTrue(self.wt.is_dir())
 
+    def test_cleanup_error_keeps_staged_result_and_does_not_retry_internal_type_error(self):
+        self.init({"slice_id": "orders", "spec": SPEC})
+        self.remove.side_effect = TypeError("cleanup implementation failed")
+        result = self.cli("run", RUN_ID, "orders", "--auto-stage")
+        self.remove.assert_called_once_with(self.repo, self.wt, expected_tip=TIP)
+        self.assertEqual(result["warnings"], [{"reason": "CLONE_CLEANUP_FAILED", "detail": "cleanup implementation failed"}])
+        self.assertEqual((result["staged"], result["staged_oid"]), (True, TIP))
+        self.assertTrue(self.wt.is_dir())
+
+    def test_invalid_receipt_is_saved_once_in_round_finished(self):
+        self.init({"slice_id": "orders", "spec": SPEC})
+        raw = '{"state":"completed","summary":"Missing assumptions"}'
+        self.turn.return_value = adapters.TurnResult(False, 70, "codex", raw_text=raw,
+                                                     phase="receipt", reason="receipt_invalid")
+        self.cli("run", RUN_ID, "orders", ok=False)
+        finished = self.events()[-1]
+        self.assertEqual((finished["reason"], finished["worker_receipt"]), ("receipt_invalid", raw))
+        self.assertEqual(finished["turn"], {"ok": False, "exit_code": 70})
+
     def test_raised_interrupt_records_host_salvage(self):
         self.init({"slice_id": "orders", "spec": SPEC})
         self.turn.side_effect = KeyboardInterrupt
@@ -673,7 +702,7 @@ class EngineTests(unittest.TestCase):
         plan = {"current_tip": BASE, "landed_oid": LANDED, "slice_heads": {"orders": LANDED},
                 "commit_map": [{"slice_id": "orders", "source_oid": TIP, "landed_oid": LANDED}]}
         with (patch.object(bbx_git, "prepare_and_replay_batch", autospec=True, return_value=plan) as replay,
-              patch.object(bbx, "_branch_tip", side_effect=[BASE, LANDED]),
+              patch.object(bbx, "_branch_tip", return_value=LANDED),
               patch.object(bbx_git, "advance_target_branch", autospec=True, side_effect=OSError("crash")) as advance):
             self.cli("land-batch", RUN_ID, ok=False)
             self.assertEqual(self.events()[-1]["type"], "batch_landing_prepared")
@@ -684,6 +713,35 @@ class EngineTests(unittest.TestCase):
                                            slices=[{"slice_id": "orders", "staged_oid": TIP, "commits": [TIP],
                                                     "touched_paths": ["src/order.py"]}])
             advance.assert_called_once_with(self.repo, REF, BASE, LANDED)
+
+    def test_landing_retries_lock_contention_and_replays_after_competing_advance(self):
+        self.init({"slice_id": "orders", "spec": SPEC})
+        self.cli("run", RUN_ID, "orders")
+        self.cli("stage", RUN_ID, "orders")
+        competing, replayed = "d" * 40, "e" * 40
+
+        def plan(old, new):
+            return {"current_tip": old, "landed_oid": new, "slice_heads": {"orders": new},
+                    "commit_map": [{"slice_id": "orders", "source_oid": TIP, "landed_oid": new}]}
+
+        locked = subprocess.CalledProcessError(128, ["git", "update-ref"], stderr=b"fatal: cannot lock ref")
+        race = bbx.SchemaError("BRANCH_CAS_FAILED", "Cannot advance ref")
+        with (patch.object(bbx_git, "prepare_and_replay_batch", side_effect=[plan(BASE, LANDED), plan(competing, replayed)]),
+              patch.object(bbx_git, "advance_target_branch", side_effect=[locked, race, None]) as advance,
+              patch.object(bbx, "_branch_tip", side_effect=[BASE, competing]),
+              patch.object(bbx, "_is_ancestor", return_value=False), patch.object(bbx.time, "sleep")):
+            result = self.cli("land-batch", RUN_ID)
+        self.assertEqual(result["landed_oid"], replayed)
+        self.assertEqual(advance.call_args_list, [call(self.repo, REF, BASE, LANDED)] * 2
+                         + [call(self.repo, REF, competing, replayed)])
+
+        self.db.logs[RUN_ID].pop()  # Retry the prepared update with a persistent lock.
+        with (patch.object(bbx, "_branch_tip", return_value=competing),
+              patch.object(bbx, "_is_ancestor", return_value=False), patch.object(bbx.time, "sleep") as sleep,
+              patch.object(bbx_git, "advance_target_branch", side_effect=locked) as advance):
+            self.cli("land-batch", RUN_ID, ok=False)
+        self.assertEqual((advance.call_count, sleep.call_count), (4, 3))
+        self.assertEqual(self.events()[-1]["type"], "batch_landing_prepared")
 
     def test_pending_landing_replays_on_competing_tip_or_reconciles_ancestor(self):
         other, replayed = "d" * 40, "e" * 40
@@ -721,19 +779,21 @@ class EngineTests(unittest.TestCase):
             self.db.logs[run_id][0]["target_ref"] = ref
             with self.db.run_lock(self.repo, run_id):
                 self.db.append_event(self.repo, run_id, {"type": "batch_landed", "landed_oid": TIP})
-        def merge_main(repo, branch, oid, *, cleanup):
-            self.assertEqual(self.write_merge.call_count, int(cleanup))
-            return {"target_ref": REF, "main_before": BASE, "main_after": LANDED}
-
-        with (patch.object(bbx, "_is_ancestor", return_value=True),
+        order = []
+        self.write_merge.side_effect = lambda *args, **kwargs: order.append("record") or self.root / "merge.json"
+        with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
+              patch.object(bbx, "_branch_tip", return_value=BASE),
+              patch.object(bbx, "require_direct_branch"), patch.object(bbx, "_git_ref_oid", return_value=LANDED),
+              patch.object(bbx, "_is_ancestor", side_effect=lambda repo, ancestor, tip: tip == LANDED),
               patch.object(bbx, "_merge_run_trailers", return_value=set()),
-              patch.object(bbx_git, "merge_child_to_main", autospec=True, side_effect=merge_main) as merge):
+              patch.object(bbx_git, "merge_child_to_main", side_effect=lambda *args, **kwargs: order.append("advance")) as merge,
+              patch.object(bbx, "_cleanup_merged_child", side_effect=lambda *args: order.append("cleanup"))):
             result = self.cli("merge-main", "feat/demo", LANDED, "--cleanup")
         self.assertEqual(result["run_ids"], ["first", "second"])
-        self.assertEqual(merge.call_args_list, [call(self.repo, "feat/demo", LANDED, cleanup=False),
-                                               call(self.repo, "feat/demo", LANDED, cleanup=True)])
-        self.write_merge.assert_called_once_with(self.repo, verified_sha=LANDED, target_ref=REF,
-                                                main_before=BASE, main_after=LANDED, run_ids=["first", "second"])
+        self.assertEqual(order, ["record", "advance", "record", "cleanup"])
+        merge.assert_called_once_with(self.repo, "feat/demo", LANDED, cleanup=False)
+        self.assertEqual(self.write_merge.call_args_list, [call(self.repo, verified_sha=LANDED, target_ref=REF,
+            main_before=BASE, main_after=LANDED, run_ids=["first", "second"])] * 2)
 
     def test_merge_main_skips_recorded_runs_and_pruned_commits(self):
         pruned_oid = "d" * 40
@@ -745,16 +805,13 @@ class EngineTests(unittest.TestCase):
             with self.db.run_lock(self.repo, run_id):
                 self.db.append_event(self.repo, run_id, {"type": "batch_landed", "landed_oid": oid})
 
-        def merge_base(command, **kwargs):
-            self.assertEqual(command[3:5], ["merge-base", "--is-ancestor"])
-            self.assertIn(command[-2], {TIP, pruned_oid})
-            return subprocess.CompletedProcess(command, 128 if command[-2] == pruned_oid else 0)
-
-        with (patch.object(bbx.subprocess, "run", side_effect=merge_base) as ancestry,
+        with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
+              patch.object(bbx, "_branch_tip", return_value=LANDED), patch.object(bbx, "require_direct_branch"),
+              patch.object(bbx, "_git_is_ancestor", side_effect=lambda repo, ancestor, tip: ancestor != pruned_oid) as ancestry,
               patch.object(bbx, "_merge_run_trailers", return_value=set()),
-              patch.object(bbx_git, "merge_child_to_main", autospec=True,
-                           return_value={"target_ref": REF, "main_before": LANDED, "main_after": LANDED})):
+              patch.object(bbx_git, "merge_child_to_main", autospec=True) as merge):
             result = self.cli("merge-main", "feat/demo", LANDED)
+        merge.assert_not_called()
         self.assertEqual(result["run_ids"], ["eligible"])
         self.assertEqual(ancestry.call_count, 2)
         self.write_merge.assert_called_once_with(self.repo, verified_sha=LANDED, target_ref=REF, main_before=BASE,
@@ -765,9 +822,9 @@ class EngineTests(unittest.TestCase):
         prompt.write_text("audit this", encoding="utf-8")
         out = self.root / "new" / "reports" / "review.md"
         turn = adapters.TurnResult(True, 0, "acp", "session/opaque", raw_text="review\ncomplete")
-        with (patch.object(bbx, "_review_snapshot", autospec=True,
-                           side_effect=[(BASE, {"file.txt": (b" M", b"a")}),
-                                        (BASE, {"file.txt": (b" M", b"b")})]),
+        with (patch.object(bbx_git, "review_tracked_snapshot", side_effect=[(BASE, "a"), (BASE, "b")]),
+              patch.object(bbx, "_review_git", return_value=os.fsencode(self.repo) + b"\n"),
+              patch.object(bbx, "_review_status", return_value={"file.txt": b" M"}),
               patch.object(bbx, "_worktree_records", return_value=[(str(self.repo), "")]),
               patch.object(bbx, "_repo_common_git", return_value=str(self.repo / ".git")),
               patch.object(bbx, "run_review", autospec=True, return_value=turn) as review):
