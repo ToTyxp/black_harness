@@ -14,6 +14,7 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .defaults import MAX_STAGED_BLOB_BYTES
 from .policy import CREDENTIAL_BASENAMES, home_path, worker_seatbelt_denied_paths
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -26,7 +27,6 @@ SMELL_RE = re.compile(
 
 HARD_PROTECTED_PREFIXES = (".git/", ".agents/", ".task-tmp/")
 HARD_PROTECTED_EXACT = {".git", ".agents", ".task-tmp"}
-MAX_STAGED_BLOB_BYTES = 2 * 1024 * 1024
 LARGE_ASSET_SUFFIXES = (
     ".sqlite", ".sqlite3", ".db", ".pt", ".pth", ".onnx", ".safetensors",
     ".ckpt", ".gguf", ".h5", ".parquet", ".mp4", ".mov", ".zip",

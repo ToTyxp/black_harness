@@ -27,6 +27,7 @@ from bbx_pool_home import get_config_dir, prepare_home, read_json, write_json
 from bbx_pool_policy import MAX_SOL_EXTENSIONS, SessionState
 from bbx_pool_turn import ACTIONS, role_settings, watchdog_limits
 from bbx_schema import UUID_RE, workspace_root
+from guards.defaults import DEFAULT_ADAPTER_GATEWAY_BUDGET_MS
 from telemetry_store import compact_line, summarize_probe_stats
 
 from pathlib import Path
@@ -186,7 +187,7 @@ def _codex_executable(*, resume=False):
 
 
 def _gateway_preflight():
-    budget = os.environ.get("CODEX_GATEWAY_BUDGET_MS", "8000")
+    budget = os.environ.get("CODEX_GATEWAY_BUDGET_MS", str(DEFAULT_ADAPTER_GATEWAY_BUDGET_MS))
     script = _RUNTIME.parent / "scripts" / "codex_net_gateway.py"
     try:
         command = [sys.executable, "-B", str(script), "ensure-running",

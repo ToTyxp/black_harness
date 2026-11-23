@@ -31,6 +31,7 @@ import bbx_ledger as ledger
 from bbx_pool_home import lock_file, private_dir, read_json
 import bbx_schema as schema
 from guards import git_fence
+from guards.defaults import DEFAULT_VERIFY_TIMEOUT_SEC
 from guards.policy import BBX_RUNS_ROOT, REVIEW_SANDBOX_PREFIX, review_sandbox_cwd
 
 STAGED_REF_PREFIX = "refs/bbx/v9/staged"
@@ -537,7 +538,7 @@ def run_verified_sandbox_cmd(
     *,
     pinned_oid: str,
     verify_cmd: str,
-    timeout_sec: int = 600,
+    timeout_sec: int = DEFAULT_VERIFY_TIMEOUT_SEC,
 ) -> Dict[str, Any]:
     """Check out pinned_oid cleanly read-only and execute verify_cmd inside macOS sandbox-exec Seatbelt.
 

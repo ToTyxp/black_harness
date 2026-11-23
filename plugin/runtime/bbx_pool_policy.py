@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from guards.defaults import DEFAULT_BASE_COMPACTIONS, DEFAULT_MAX_SOL_EXTENSIONS
 from guards.pool_approval import APPROVAL_METHODS, LEGACY, PERMISSIONS, approval_response, operation
 from guards.pool_approval import ApprovalPolicy as _ApprovalPolicy
 from guards.policy import review_approval_paths_within_checkout, review_sandbox_cwd
@@ -14,8 +15,8 @@ from bbx_schema import UUID_RE
 
 COMPACTION_FILE = "compaction-escalation.json"
 COMPACTION_ESCALATION = 79
-BASE_COMPACTIONS = 1
-MAX_SOL_EXTENSIONS = 1
+BASE_COMPACTIONS = DEFAULT_BASE_COMPACTIONS
+MAX_SOL_EXTENSIONS = DEFAULT_MAX_SOL_EXTENSIONS
 
 
 class CompactionEscalation(Exception):

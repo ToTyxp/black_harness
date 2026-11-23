@@ -22,6 +22,7 @@ from bbx_pool_home import get_config_dir, lock_file, read_json, write_json
 from bbx_pool_policy import COMPACTION_ESCALATION, CompactionEscalation
 from bbx_pool_rpc import AppServer, MESSAGE_LIMIT, RpcError, STDERR_LOG, error_summary, write_stderr_log
 from bbx_pool_turn import Turn, watchdog_limits
+from guards.defaults import DEFAULT_POOL_IDLE_SEC
 
 STATE = "pool_state.json"
 LAUNCH_LOCK = ".pool-launch.lock"
@@ -192,7 +193,7 @@ class Broker:
         self.home = home
         self.rpc = AppServer()
         self.token = secrets.token_urlsafe(32)
-        self.idle = float(os.environ.get("BBX_POOL_IDLE_SEC", "1800"))
+        self.idle = float(os.environ.get("BBX_POOL_IDLE_SEC", DEFAULT_POOL_IDLE_SEC))
         self.revision = config_revision(home)
         self.last_activity = time.monotonic()
         self.active = 0
