@@ -39,7 +39,7 @@ RECEIPT = {"state": "completed", "summary": "Fixed orders", "assumptions": ["Tot
 
 class AdaptersTests(unittest.TestCase):
     def setUp(self):
-        root = Path(self.enterContext(TemporaryDirectory()))
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.repo = root / "repo"
         self.repo.mkdir()
         self.wt = root / "worker"
@@ -104,6 +104,18 @@ class AdaptersTests(unittest.TestCase):
         self.assertEqual(os.environ.get("CODEX_HOME"), before)
         supervisor.assert_called_once()
 
+    def test_explicit_output_schema_reaches_pool_and_fallback(self):
+        schema = {**adapters.WORKER_RECEIPT_SCHEMA, "description": "Custom worker receipt"}
+        self.req.output_schema = schema
+        self.pool.return_value = {"status": 0, "final": json.dumps(RECEIPT)}
+        self.assertTrue(adapters.run_turn(self.req).ok)
+        self.assertIs(self.pool.call_args.args[-1]["output_schema"], schema)
+
+        self.pool.return_value = {"status": 69, "fallback": True}
+        with patch.object(adapters, "_fallback", return_value={"status": 0, "final": json.dumps(RECEIPT)}) as fallback:
+            self.assertTrue(adapters.run_turn(self.req).ok)
+        self.assertIs(fallback.call_args.args[-1]["output_schema"], schema)
+
     def test_missing_and_extra_receipt_fields_are_failures(self):
         for text in ("", json.dumps({**RECEIPT, "head_sha": TIP}), json.dumps({**RECEIPT, "assumptions": "wrong"})):
             self.pool.return_value = {"status": 0, "final": text}
@@ -163,6 +175,66 @@ class AdaptersTests(unittest.TestCase):
         self.assertEqual(result["health"], {"cli": True, "gateway": True})
         self.assertEqual(result["samples"], 2)
         self.assertEqual(self.record.call_args.args[0], "pool_probe")
+
+
+class PreflightTests(unittest.TestCase):
+    def test_explicit_codex_path_does_not_fall_back_to_path_or_standard_directories(self):
+        with (patch.dict(os.environ, {"CODEX_BIN": "missing-codex"}),
+              patch.object(adapters.shutil, "which", return_value=None) as which):
+            with self.assertRaises(adapters._PreflightError) as err:
+                adapters._codex_executable()
+        self.assertEqual(err.exception.reason, "codex_cli_missing")
+        which.assert_called_once_with(str(Path("missing-codex").absolute()))
+
+    def test_non_login_search_covers_standard_bin_directories(self):
+        with (patch.dict(os.environ), patch.object(adapters.Path, "home", return_value=Path("/fixture-home")),
+              patch.object(adapters.shutil, "which", side_effect=[None, "/fixture-home/Library/pnpm/codex"]) as which):
+            os.environ.pop("CODEX_BIN", None)
+            self.assertEqual(adapters._find_codex(), "/fixture-home/Library/pnpm/codex")
+        self.assertEqual(which.call_args_list[0].args, ("codex",))
+        self.assertEqual(which.call_args_list[1].kwargs["path"].split(os.pathsep),
+                         ["/opt/homebrew/bin", "/usr/local/bin", "/fixture-home/.volta/bin",
+                          "/fixture-home/.bun/bin", "/fixture-home/.local/bin", "/fixture-home/Library/pnpm"])
+
+    def test_nvm_and_fnm_find_newest_executable_with_sibling_bin_on_path(self):
+        home = Path(self.enterContext(TemporaryDirectory())).resolve()
+        managers = (
+            (home / ".nvm/versions/node", "bin"),
+            (home / "Library/Application Support/fnm/node-versions", "installation/bin"),
+            (home / ".local/share/fnm/node-versions", "installation/bin"),
+        )
+        which = shutil.which
+        with (patch.dict(os.environ, {"PATH": os.defpath}, clear=True),
+              patch.object(adapters.Path, "home", return_value=home),
+              patch.object(adapters.shutil, "which", side_effect=lambda name, **kw: (
+                  None if name == "codex" else which(name, **kw)
+              ))):
+            for root, layout in managers:
+                with self.subTest(root=root):
+                    for version in ("v22.9.0", "v22.10.0", "v23.0.0"):
+                        binary = root / version / layout / "codex"
+                        binary.parent.mkdir(parents=True)
+                        binary.write_text("#!/usr/bin/env bbx-fixture-node\n", encoding="utf-8")
+                        binary.chmod(0o600 if version == "v23.0.0" else 0o700)
+                        node = binary.with_name("bbx-fixture-node")
+                        node.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                        node.chmod(0o700)
+                    self.assertEqual(adapters._codex_executable(), str(root / "v22.10.0" / layout / "codex"))
+                    shutil.rmtree(root)
+
+    def test_gateway_parses_pretty_json_and_json_after_diagnostics(self):
+        gateway = {"ok": True, "bind_host": "localhost", "bridge_port": 9876}
+        for output in (json.dumps(gateway, indent=2), "startup notice\n" + json.dumps(gateway) + "\n\n"):
+            with self.subTest(output=output), patch.object(adapters.subprocess, "run",
+                    return_value=subprocess.CompletedProcess([], 0, stdout=output, stderr="")):
+                self.assertEqual(adapters._gateway_preflight(), gateway)
+
+        error = {"ok": False, "error_code": "no_eligible_gateway", "error": "temporary outage"}
+        with patch.object(adapters.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 75, stdout="{}", stderr="startup notice\n" + json.dumps(error))):
+            with self.assertRaises(adapters._PreflightError) as err:
+                adapters._gateway_preflight()
+        self.assertEqual((err.exception.reason, str(err.exception)), ("no_eligible_gateway", "temporary outage"))
 
 
 class LedgerFixture:
@@ -239,7 +311,8 @@ class LedgerFixture:
                 state.update(spec=event["spec"], spec_version=event["spec_version"])
             elif kind == "round_started":
                 state["rounds"].append(event)
-                state.update(active_round_id=event["round_id"], backend=event["backend"], session_id=event["session_id"])
+                state.update(active_round_id=event["round_id"], backend=event.get("backend", state["backend"]),
+                             session_id=event.get("session_id", state["session_id"]))
             elif kind == "round_finished":
                 state["rounds"][-1] = event
                 state.update(active_round_id=None, head_sha=event["head_sha"], session_id=event["session_id"],
@@ -447,6 +520,73 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.audit.call_args.kwargs["expected_head_sha"], TIP)
         self.assertEqual(self.turn.call_args.args[0].session_id, "opaque/non-uuid")
 
+    def test_failed_turns_preserve_backend_diagnostics_without_host_checks(self):
+        self.init({"slice_id": "orders", "spec": SPEC})
+        for status, phase, reason in ((75, "preflight", "no_eligible_gateway"),
+                                      (74, "turn", "session_busy"), (70, "receipt", "receipt_invalid")):
+            with self.subTest(reason=reason):
+                self.turn.return_value = adapters.TurnResult(
+                    False, status, "codex", phase=phase, reason=reason, detail="backend explanation",
+                    can_retry_salvage=status in (74, 75),
+                )
+                result = self.cli("run", RUN_ID, "orders", "--auto-stage", ok=False)
+                self.assertEqual((result["phase"], result["reason"], result["detail"]),
+                                 (phase, reason, "backend explanation"))
+                self.assertIsNone(result["audit"])
+                self.assertIsNone(result["verify"])
+                self.assertEqual(self.events()[-1]["reason"], reason)
+        self.audit.assert_not_called()
+        self.salvage.assert_not_called()
+        self.verify.assert_not_called()
+        self.pin.assert_not_called()
+
+    def test_blocked_worker_with_no_commits_keeps_worker_reason(self):
+        self.init({"slice_id": "orders", "spec": SPEC})
+        self.audit.return_value = {"ok": True, "pinned_oid": BASE, "full_commits": [], "delta_commits": []}
+        receipt = {**RECEIPT, "state": "blocked", "summary": "Need interface contract"}
+        self.turn.return_value = adapters.TurnResult(
+            True, 0, "codex", worker_state="blocked", raw_text=json.dumps(receipt), summary=receipt["summary"],
+        )
+        result = self.cli("run", RUN_ID, "orders", "--auto-stage", ok=False)
+        self.assertEqual((result["phase"], result["reason"], result["detail"]),
+                         ("worker", "WORKER_NOT_COMPLETED", receipt["summary"]))
+        self.assertEqual(result["worker_receipt"], receipt)
+        self.audit.assert_not_called()
+        self.verify.assert_not_called()
+
+    def test_continuation_preflight_failure_does_not_reverify_existing_head(self):
+        self.init({"slice_id": "orders", "spec": SPEC})
+        self.cli("run", RUN_ID, "orders")
+        self.audit.reset_mock()
+        self.verify.reset_mock()
+        self.turn.return_value = adapters.TurnResult(
+            False, 75, "codex", "opaque-session", phase="preflight", reason="gateway_preflight_failed",
+            detail="gateway unreachable",
+        )
+        result = self.cli("run", RUN_ID, "orders", "--continue", "--auto-stage", ok=False)
+        self.assertEqual((result["phase"], result["reason"], result["head_sha"], result["session_id"]),
+                         ("preflight", "gateway_preflight_failed", TIP, "opaque-session"))
+        self.audit.assert_not_called()
+        self.verify.assert_not_called()
+        self.pin.assert_not_called()
+
+    def test_continuation_recovers_crashed_round_using_missing_fields_from_slice(self):
+        self.init({"slice_id": "orders", "backend": "acp", "spec": SPEC})
+        with self.db.run_lock(self.repo, RUN_ID):
+            self.db.append_event(self.repo, RUN_ID, {"type": "round_started", "slice_id": "orders", "round_id": "r1",
+                                                    "session_id": "session/crashed"})
+        self.audit.return_value["delta_commits"] = []
+        self.turn.return_value = adapters.TurnResult(True, 0, "acp", "session/crashed", worker_state="completed")
+
+        result = self.cli("run", RUN_ID, "orders", "--continue", "--expect-round", "r1")
+        self.assertEqual(result["round_id"], "r2")
+        self.salvage.assert_called_once_with(self.repo, self.wt, run_id=RUN_ID, slice_id="orders", round_id="r1",
+                                             base_sha=BASE, expected_head_sha=BASE, scope=SCOPE)
+        recovered = next(event for event in self.events() if event["type"] == "round_finished")
+        self.assertEqual((recovered["spec"], recovered["backend"], recovered["session_id"], recovered["reason"]),
+                         (SPEC, "acp", "session/crashed", "TURN_INTERRUPTED"))
+        self.assertEqual(self.turn.call_args.args[0].session_id, "session/crashed")
+
     def test_raised_interrupt_records_host_salvage(self):
         self.init({"slice_id": "orders", "spec": SPEC})
         self.turn.side_effect = KeyboardInterrupt
@@ -489,10 +629,34 @@ class EngineTests(unittest.TestCase):
         self.write_merge.assert_called_once_with(self.repo, verified_sha=LANDED, target_ref=REF,
                                                 main_before=BASE, main_after=LANDED, run_ids=["first", "second"])
 
+    def test_merge_main_skips_recorded_runs_and_pruned_commits(self):
+        pruned_oid = "d" * 40
+        prior = {"verified_sha": LANDED, "target_ref": REF, "main_before": BASE, "main_after": LANDED,
+                 "run_ids": ["recorded"]}
+        self.merge_records.return_value = [prior]
+        for run_id, oid in (("recorded", BASE), ("pruned", pruned_oid), ("eligible", TIP)):
+            self.init("orders", run_id=run_id)
+            with self.db.run_lock(self.repo, run_id):
+                self.db.append_event(self.repo, run_id, {"type": "batch_landed", "landed_oid": oid})
+
+        def merge_base(command, **kwargs):
+            self.assertEqual(command[3:5], ["merge-base", "--is-ancestor"])
+            self.assertIn(command[-2], {TIP, pruned_oid})
+            return subprocess.CompletedProcess(command, 128 if command[-2] == pruned_oid else 0)
+
+        with (patch.object(bbx.subprocess, "run", side_effect=merge_base) as ancestry,
+              patch.object(bbx_git, "merge_child_to_main", autospec=True,
+                           return_value={"target_ref": REF, "main_before": LANDED, "main_after": LANDED})):
+            result = self.cli("merge-main", "feat/demo", LANDED)
+        self.assertEqual(result["run_ids"], ["eligible"])
+        self.assertEqual(ancestry.call_count, 2)
+        self.write_merge.assert_called_once_with(self.repo, verified_sha=LANDED, target_ref=REF, main_before=BASE,
+                                                main_after=LANDED, run_ids=["recorded", "eligible"])
+
     def test_review_keeps_output_and_opaque_session_on_concurrent_changes(self):
         prompt = self.root / "prompt.md"
         prompt.write_text("audit this", encoding="utf-8")
-        out = self.root / "review.md"
+        out = self.root / "new" / "reports" / "review.md"
         turn = adapters.TurnResult(True, 0, "acp", "session/opaque", raw_text="review\ncomplete")
         with (patch.object(bbx_git, "review_tracked_snapshot", autospec=True,
                            side_effect=[("", ""), (" M file.txt\n?? .DS_Store", " file.txt | 1 +")]),
@@ -663,6 +827,19 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual((triage["link"], timer["link"]), (str(self.new), str(self.new)))
         self.assertIn(f"PUBLISHED_SNAPSHOT={self.new}", result.stdout)
         self.assertIn("TIMER_STATUS=installed", result.stdout)
+
+    def test_drain_falls_back_to_target_if_previous_snapshot_has_no_pool_script(self):
+        runtime = self.old / "runtime"
+        mode = runtime.stat().st_mode
+        runtime.chmod(0o700)
+        (runtime / "bbx_codex_pool.py").unlink()
+        runtime.chmod(mode)
+
+        result = self.publish("--rollback", TIP)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.link.resolve(), self.new)
+        self.assertEqual(self.events()[0], {"step": "drain", "release": TIP, "args": ["stop", "--wait", "30"],
+                                            "link": self.previous_link})
 
     def test_transaction_rolls_back_gateway_triage_and_timer_failures(self):
         self.launch_state(GW_LABEL, loaded=True)

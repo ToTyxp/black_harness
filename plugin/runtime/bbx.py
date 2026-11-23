@@ -101,7 +101,8 @@ def _branch_tip(repo, target_ref):
 def _is_ancestor(repo, ancestor, tip):
     result = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", ancestor, tip],
                             capture_output=True, text=True)
-    if result.returncode not in (0, 1):
+    # A historical landed commit can be pruned after its branch is removed.
+    if result.returncode not in (0, 1, 128):
         result.check_returncode()
     return result.returncode == 0
 
@@ -273,7 +274,7 @@ def _selected_round(args, run, state):
     actual = state["active_round_id"] or latest.get("round_id")
     if args.expect_round is not None and args.expect_round != actual:
         raise CommandError("round", "ROUND_CONFLICT", expected=args.expect_round, actual=actual)
-    if args.continue_turn and not latest:
+    if args.continue_turn and not actual:
         raise CommandError("round", "NO_ROUND_TO_CONTINUE")
     backend = args.backend if args.backend is not None else state["backend"]
     if args.continue_turn and backend != state["backend"]:
@@ -296,9 +297,22 @@ def _start_round(args):
         active = state["active_round_id"]
     if active:
         previous = _latest_round(state)
-        interrupted = TurnResult(False, 75, previous["backend"], state["session_id"],
+        if previous.get("round_id", active) != active:
+            previous = {}
+        recovered = {
+            "slice_id": slice_id,
+            "round_id": active,
+            "backend": previous.get("backend", state["backend"]),
+            "tier": previous.get("tier", args.tier),
+            "continuation": previous.get("continuation", False),
+            "spec": previous.get("spec", state["spec"]),
+            "spec_version": previous.get("spec_version", state["spec_version"]),
+            "expected_head_sha": previous.get("expected_head_sha", state["head_sha"]),
+            "compaction_extensions": previous.get("compaction_extensions", state["compaction_extensions"]),
+        }
+        interrupted = TurnResult(False, 75, recovered["backend"], state["session_id"],
                                  reason="TURN_INTERRUPTED", can_retry_salvage=True)
-        _salvage(repo, run, state, previous, interrupted)
+        _salvage(repo, run, state, recovered, interrupted)
 
     with ledger.run_lock(repo, run_id):
         run = _read_run(repo, run_id)
@@ -322,13 +336,24 @@ def _verify_passed(verify):
 
 
 def _normal_finish(repo, run, state, started, turn):
+    if not turn.ok:
+        failure = _failure(turn.phase, turn.reason or "TURN_FAILED", turn.detail)
+    elif turn.worker_state != "completed":
+        phase = "worker" if turn.phase == "turn" and not turn.reason else turn.phase
+        failure = _failure(phase, turn.reason or "WORKER_NOT_COMPLETED", turn.detail or turn.summary)
+    else:
+        failure = None
+    if failure:
+        finished = _finish_fields(started, turn, head=started["expected_head_sha"], failure=failure)
+        _record_finished(repo, run["run_id"], finished)
+        return finished
+
     wt = Path(state["wt_real"])
     params = _round_params(run, state, started)
     expected = params["expected_head_sha"]
     allow_zero = started["continuation"] and expected != run["base_sha"]
     audit = verify = None
     head = expected
-    failure = None
     try:
         audit = git.import_and_audit_round(repo, wt, **params, allow_zero_delta=allow_zero)
         if audit.get("ok") is True:
@@ -343,11 +368,7 @@ def _normal_finish(repo, run, state, started, turn):
     except (Exception, KeyboardInterrupt) as exc:
         failure = _failure("verify" if head != expected or audit else "audit", "HOST_CHECK_INTERRUPTED", str(exc))
     if not failure:
-        if not turn.ok:
-            failure = _failure(turn.phase, turn.reason or "TURN_FAILED", turn.detail)
-        elif turn.worker_state != "completed":
-            failure = _failure("worker", "WORKER_NOT_COMPLETED", turn.summary)
-        elif audit.get("ok") is not True:
+        if audit.get("ok") is not True:
             failure = _failure("audit", audit.get("reason") or "FENCE_REJECTED")
         elif not _verify_passed(verify):
             code = "VERIFY_VACUOUS" if verify.get("vacuous") is True else "VERIFY_FAILED"
@@ -383,7 +404,7 @@ def _run(args):
         except (Exception, KeyboardInterrupt) as exc:
             turn = TurnResult(False, 75, started["backend"], started["session_id"], reason="TURN_INTERRUPTED",
                               detail=str(exc), can_retry_salvage=True)
-        if not turn.ok and turn.can_retry_salvage:
+        if not turn.ok and turn.can_retry_salvage and turn.phase != "preflight" and turn.exit_code != 74:
             finished = _salvage(repo, run, state, started, turn)
         else:
             finished = _normal_finish(repo, run, state, started, turn)
@@ -533,15 +554,23 @@ def _land(args):
 def _merge_main(args):
     repo = args.repo
     target = git.branch_ref(repo, args.branch)
+    records = ledger.read_merge_records(repo)
+    recorded = {run_id for record in records for run_id in record.get("run_ids", ())}
     run_ids = []
     for run_id in ledger.list_run_ids(repo):
+        if run_id in recorded:
+            continue
         run = ledger.load_run_state(repo, run_id)
         landed = run["landed"]
         if landed and run["target_ref"] == target and _is_ancestor(repo, landed["landed_oid"], args.verified_sha):
             run_ids.append(run_id)
     merged = git.merge_child_to_main(repo, args.branch, args.verified_sha, cleanup=args.cleanup)
-    record = ledger.write_merge_record(repo, verified_sha=args.verified_sha, run_ids=run_ids,
-                                       **{key: merged[key] for key in ("target_ref", "main_before", "main_after")})
+    # A retry writes to the same record key. Retain its existing attribution.
+    prior = next((record for record in records if record.get("verified_sha") == args.verified_sha), {})
+    record = ledger.write_merge_record(repo, verified_sha=args.verified_sha,
+                                       run_ids=[*prior.get("run_ids", ()), *run_ids],
+                                       **{key: prior.get(key, merged[key])
+                                          for key in ("target_ref", "main_before", "main_after")})
     return {**merged, "run_ids": run_ids, "merge_record": str(record)}
 
 
@@ -574,6 +603,7 @@ def _review(args):
         result["warning"] = {"reason": "REVIEW_SNAPSHOT_FAILED", "detail": str(exc)}
     if out is not None and turn.ok:
         try:
+            out.parent.mkdir(parents=True, exist_ok=True)
             write_private(out, turn.raw_text.encode("utf-8"))
         except OSError as exc:
             result.update(_failure("output", "REVIEW_OUTPUT_WRITE_FAILED", str(exc), out=str(out)))

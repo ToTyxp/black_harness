@@ -9,11 +9,12 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Lock
+from threading import RLock
 import time
 from types import SimpleNamespace
 
@@ -78,7 +79,7 @@ class TurnResult:
 _RUNTIME = Path(__file__).resolve().parent
 _WORKER_ROLES = frozenset(("sol", "astra"))
 _MAX_COMPACTION_EXTENSIONS = 1
-_FALLBACK_ENV_LOCK = Lock()
+_CODEX_ENV_LOCK = RLock()
 _BOARD_METRICS = {
     "resolved_tier": "unknown", "spawn_ms": "-", "tok_per_sec": "-",
     "compaction_count": "-", "suppressed_output_bytes": "-",
@@ -92,18 +93,76 @@ class _PreflightError(Exception):
         self.exit_code = exit_code
 
 
+def _find_codex():
+    if "CODEX_BIN" in os.environ:
+        configured = os.environ["CODEX_BIN"]
+        return shutil.which(str(Path(configured).expanduser().absolute())) if configured else None
+    if executable := shutil.which("codex"):
+        return executable
+
+    home = Path.home()
+    standard = ("/opt/homebrew/bin", "/usr/local/bin", home / ".volta/bin", home / ".bun/bin",
+                home / ".local/bin", home / "Library/pnpm")
+    if executable := shutil.which("codex", path=os.pathsep.join(map(str, standard))):
+        return executable
+
+    def version_key(candidate, root):
+        version = candidate.relative_to(root).parts[0]
+        return tuple(int(part) if index % 2 else part for index, part in enumerate(re.split(r"(\d+)", version)))
+
+    nvm = Path(os.environ.get("NVM_DIR") or home / ".nvm").expanduser()
+    for root, pattern in (
+        (nvm / "versions/node", "*/bin/codex"),
+        (home / "Library/Application Support/fnm/node-versions", "*/installation/bin/codex"),
+        (home / ".local/share/fnm/node-versions", "*/installation/bin/codex"),
+    ):
+        candidates = sorted(root.glob(pattern), key=lambda candidate: version_key(candidate, root), reverse=True)
+        for candidate in candidates:
+            if executable := shutil.which(str(candidate.absolute())):
+                return executable
+    return None
+
+
+def _codex_path(executable):
+    directory = str(Path(executable).parent)
+    search = os.get_exec_path()
+    return None if directory in search else os.pathsep.join((directory, *search))
+
+
+@contextmanager
+def _codex_environment(**updates):
+    updates = {name: value for name, value in updates.items() if value is not None}
+    if not updates:
+        yield
+        return
+    with _CODEX_ENV_LOCK:
+        previous = {name: os.environ.get(name) for name in updates}
+        os.environ.update(updates)
+        try:
+            yield
+        finally:
+            for name, value in previous.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+
+
 def _codex_executable(*, resume=False):
-    executable = shutil.which(os.environ.get("CODEX_BIN") or "codex")
+    executable = _find_codex()
     if not executable:
         raise _PreflightError("codex_cli_missing", "Codex CLI is unavailable", 127)
-    executable = str(Path(executable).resolve())
+    # Keep the bin directory of an npm shim available to its env-based shebang.
+    executable = str(Path(executable).absolute())
     args = [executable, "--no-daemon", "-a", "never", "exec"]
     if resume:
         args.append("resume")
     args.extend(("--ignore-user-config", "--skip-git-repo-check", "--disable", "plugins",
                  "--disable", "remote_plugin", "--disable", "system_proxy_fallback", "--help"))
     try:
-        result = subprocess.run(args, capture_output=True, text=True, timeout=15)
+        search = _codex_path(executable)
+        env = dict(os.environ, PATH=search) if search is not None else None
+        result = subprocess.run(args, capture_output=True, text=True, timeout=15, env=env)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise _PreflightError("codex_cli_incompatible", str(exc), 77) from exc
     if result.returncode:
@@ -121,34 +180,25 @@ def _gateway_preflight():
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         raise _PreflightError("gateway_preflight_failed", str(exc)) from exc
 
-    response = {}
-    for output in (result.stdout, result.stderr):
-        try:
-            parsed = json.loads(output)
-        except ValueError:
-            continue
-        if isinstance(parsed, dict):
-            response = parsed
-            break
+    outputs = (result.stderr, result.stdout) if result.returncode else (result.stdout, result.stderr)
+    response = _gateway_response(outputs)
     if result.returncode or response.get("ok") is False or not {"bind_host", "bridge_port"} <= response.keys():
         raise _PreflightError(response.get("error_code") or "gateway_preflight_failed",
                               response.get("error") or result.stderr or result.stdout)
     return response
 
 
-@contextmanager
-def _fallback_home(home):
-    # The legacy supervisor reads the effective home from its inherited environment.
-    with _FALLBACK_ENV_LOCK:
-        previous = os.environ.get("CODEX_HOME")
-        os.environ["CODEX_HOME"] = str(home)
-        try:
-            yield
-        finally:
-            if previous is None:
-                os.environ.pop("CODEX_HOME", None)
-            else:
-                os.environ["CODEX_HOME"] = previous
+def _gateway_response(outputs):
+    for output in outputs:
+        if output := output.strip():
+            for candidate in (output, output.rsplit("\n", 1)[-1]):
+                try:
+                    parsed = json.loads(candidate)
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict):
+                    return parsed
+    return {}
 
 
 def _fallback(executable, home, request):
@@ -162,7 +212,7 @@ def _fallback(executable, home, request):
         if request["output_schema"] is not None:
             args.schema = root / "schema.json"
             write_json(args.schema, request["output_schema"])
-        with _fallback_home(home):
+        with _codex_environment(CODEX_HOME=str(home)):
             status, rollout, metrics = bbx_exec_supervisor.fallback(args, home)
         metrics = dict(metrics)
         return {
@@ -243,7 +293,9 @@ def _codex_turn(req, *, worker):
         gateway = _gateway_preflight()
         config = Path(get_config_dir())
         source = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
-        home = prepare_home(config, source, executable, gateway).resolve()
+        search = _codex_path(executable)
+        with _codex_environment(PATH=search):
+            home = prepare_home(config, source, executable, gateway).resolve()
     except _PreflightError as exc:
         result = TurnResult(False, exc.exit_code, req.backend, req.session_id, phase="preflight",
                             reason=exc.reason, detail=str(exc))
@@ -251,7 +303,8 @@ def _codex_turn(req, *, worker):
         result = TurnResult(False, 75, req.backend, req.session_id, phase="preflight",
                             reason="codex_home_preflight_failed", detail=str(exc))
     else:
-        result, rollout = _dispatch_codex(req, worker, config, executable, home)
+        with _codex_environment(PATH=search):
+            result, rollout = _dispatch_codex(req, worker, config, executable, home)
         record(action, result.exit_code or int(not result.ok), time.monotonic() - start,
                req.cwd, rollout, result.metrics, raw_diag=compact_line(
                    " | ".join(str(value) for value in (result.reason, result.detail) if value), 4096))
@@ -262,9 +315,12 @@ def _codex_turn(req, *, worker):
 
 def _dispatch_codex(req, worker, config, executable, home):
     cwd = str(Path(req.cwd).resolve())
+    schema = req.output_schema
+    if schema is None and worker:
+        schema = WORKER_RECEIPT_SCHEMA
     request = {"role": req.tier, "cwd": cwd, "repo": str(Path(req.repo).resolve()),
                "session_id": req.session_id or "", "effort": req.effort, "prompt": req.prompt,
-               "output_schema": WORKER_RECEIPT_SCHEMA if worker else None, **watchdog_limits()}
+               "output_schema": schema, **watchdog_limits()}
     extensions = max(0, min(req.compaction_extensions, _MAX_COMPACTION_EXTENSIONS))
     if req.session_id:
         try:

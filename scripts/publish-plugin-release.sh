@@ -290,7 +290,7 @@ PREV_LINK_TARGET=""
 DRAIN_SNAPSHOT="$SNAP_DIR"
 if [ -L "$PLUGIN_LINK" ]; then
   PREV_LINK_TARGET=$(readlink "$PLUGIN_LINK")
-  if [ -d "$PLUGIN_LINK" ]; then
+  if [ -f "$PLUGIN_LINK/runtime/bbx_codex_pool.py" ]; then
     DRAIN_SNAPSHOT=$(python3 -B -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$PLUGIN_LINK")
   fi
 elif [ -e "$PLUGIN_LINK" ]; then
