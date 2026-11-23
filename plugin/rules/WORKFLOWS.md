@@ -41,7 +41,19 @@ python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py status <repo> 
 python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py probe --backend codex --stats
 ```
 
-仅在 `SPEC_INCOMPLETE`、陌生模块探路、异常中断、门禁或验测失败时唤 `bbx-squad-lead`。交接仓库、`run_id`、切片标识、引擎报出的阶段与原因，以及影响取舍的用户原话。队长按其规程从磁盘定位现场，补齐规约、续跑、打回或重铸。接收 `{status, summary, assumptions}`、`board` 和已有的 `staged_oid`。主控收口处理跨切片假设和上游决策。
+仅在 `SPEC_INCOMPLETE`、陌生模块探路、异常中断、门禁或验测失败时唤 `bbx-squad-lead`。唤起消息首行填入切片标识及两个实际绝对路径。
+
+```text
+[SUBAGENT_LOCK role=squad_lead task=<slice_id> wt=<wt_real> repo=<repo_real>]
+```
+
+后续行交接 `run_id`、失败阶段与原因，以及影响取舍的用户原话。队长探路后回报规约补丁提案，主控用人工 `ask` 确认后执行下列命令，队长按最新状态续跑、打回或重铸。
+
+```text
+python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py update-spec <repo> <run_id> <slice_id> --patch '<spec_patch_json>'
+```
+
+接收 `{status, summary, assumptions}`、`board` 和已有的 `staged_oid`。主控收口处理跨切片假设和上游决策。
 
 ## 4. 整批合流与主干确认
 

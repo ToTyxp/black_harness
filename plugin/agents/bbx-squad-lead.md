@@ -12,6 +12,12 @@ tools: [read_file, run_command, manage_task, send_message]
 
 ## 从磁盘定位
 
+主控唤起消息首行必须包含切片标识及两个实际绝对路径。
+
+```text
+[SUBAGENT_LOCK role=squad_lead task=<slice_id> wt=<wt_real> repo=<repo_real>]
+```
+
 拿到 `<repo>`、`<run_id>` 和 `<slice_id>` 后先查状态，找该切片的 `phase`、失败原因和已记录的现场。若已落票，直接回报引擎结果。只读派工引用和定位故障所需的最少文件。
 
 ```text
@@ -20,12 +26,11 @@ python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py status <repo> 
 
 ## 补项与恢复
 
-- **缺项或陌生模块**。定点查公开接口、相邻契约与测试，提出可验证的最小规约并与主控同步。保留用户对设计取舍的原话。已确认的补充用 `update-spec` 写回引擎。若需修改已批准的范围或验测命令，交主控重新确认。上游契约仍有冲突时回报具体缺项。
+- **缺项或陌生模块**。定点查公开接口、相邻契约与测试，保留用户对设计取舍的原话。向主控回报可验证的最小 JSON 规约补丁。仅由主控经人工 `ask` 确认后执行 `bbx.py update-spec <repo> <run_id> <slice_id> --patch '<spec_patch_json>'`。主控写入后按最新状态续跑。上游契约仍有冲突时回报具体缺项。
 - **异常中断**。根据现场原因确认可恢复后，用 `run --continue` 延续绑定会话。用 `--note` 补充恢复所需的上下文。
 - **门禁或验测失败**。将确认的失败原因、实测与修正要求整理成 `--findings` 打回。历史越界直接 `recast`，隔离无效提交链。两轮修补仍未通过时先判断是否需要厘清规约、拆小切片或重铸。仅在确认高耦合并发或复杂算法死结时对恢复命令显式加 `--tier astra`，常规续跑使用 Sol。
 
 ```text
-python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py update-spec <repo> <run_id> <slice_id> --patch '<spec_patch_json>'
 python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py run <repo> <run_id> <slice_id> --continue
 python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py run <repo> <run_id> <slice_id> --findings '<findings_json>'
 python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py recast <repo> <run_id> <slice_id> --reason "<reason>"
