@@ -123,8 +123,10 @@ def _node(node_id, label, tag="", only_does="", never_does="", unmapped=False):
 
 
 def _path_like(fragment):
+    if not fragment or any(ch.isspace() for ch in fragment):
+        return False
     return posixpath.splitext(fragment)[1].lower() in CODE_SUFFIXES or (
-        "/" in fragment and not re.search(r"\s/|/\s", fragment)
+        "/" in fragment and any(ch.isalpha() for ch in fragment)
     )
 
 
@@ -639,7 +641,11 @@ def _contract_wrappers(units, edges):
             if len(members) != 1:
                 continue
             if len(incoming[uid]) == 1 and outgoing[uid]:
-                proposals.append((0, uid, next(iter(incoming[uid]))))
+                caller = next(iter(incoming[uid]))
+                uid_root = uid.split("/", 1)[0] if "/" in uid else ""
+                caller_root = caller.split("/", 1)[0] if "/" in caller else ""
+                if uid.endswith("/") or not uid_root or not caller_root or uid_root == caller_root:
+                    proposals.append((0, uid, caller))
             elif not incoming[uid] and len(outgoing[uid]) == 1:
                 target, = outgoing[uid]
                 directory = posixpath.dirname(next(iter(members)))

@@ -27,7 +27,7 @@ flowchart LR
 | `codex-pool-probe` | 按需常驻 `app-server` 复用会话、无总墙钟上限 + 工具感知空闲检测，驱动 `sol / astra / reviewer / plan-audit` | 不接管代理出站选路、不因静默单测误杀在途工具 | `适配器回合请求 -> 3 字段回执与本轮指标` |
 | `bbx-squad-lead-agent` | 按需上场的磁盘现场接盘与陌生模块探路专家：接管 `SPEC_INCOMPLETE`、中断、越界与验测失败切片并完成续跑、重铸或 `stage` | 常规齐单切片零介入、严禁亲手代改业务源码、严禁越权改 `verify_cmd` 或调用 `merge-main` | `失败/陌生切片现场 -> 修复交付 + staged_oid` |
 | `lifecycle-telemetry-hook` | 正向认证根会话与子代理锁绑定、保护私有凭证，`batch-init`/`update-spec`/`merge-main`/`gc --apply` 走人工确认，`run`/`land-batch` 自动放行并记录遥测 | `paused` 仅停采常规结果遥测，安全拦截持续生效 | `工具 / 会话事件 -> 放行或拒绝 + events/*.jsonl` |
-| `bbx-control-panel` | 常驻 `BBX Control` 侧车与 `/bbx-panel`：提供 `active / paused` 二态启停、`scan` 巡检，优先解析 `ARCHITECTURE.md`（兜底 `openspec/atlas.md`） | 不改写宿主 `config.json`、不外泄密钥或完整本地路径 | `侧车 / 斜杠指令 -> workspace_state.json + 面板` |
+| `bbx-control-panel` | 常驻 `BBX Control` 侧车与 `/bbx-panel`：提供 `active / paused` 二态启停、`scan` 巡检，并由 `bbx_atlas.py` 与 `atlas_view.js` 基于真实 Git 代码与可选 `ARCHITECTURE.md` 生成分层拓扑活地图 | 不改写宿主 `config.json`、不外泄密钥或完整本地路径 | `侧车 / 斜杠指令 -> workspace_state.json + 面板` |
 | `codex-net-gateway` | 双回环口同协议探测 `SG/AU` 地域围栏、代次锁防竞态与 `SOCKS5h` 域名隧道转发 | 不解密 TLS、不放行明文 HTTP 或裸 IP / Fake-IP | `Codex CLI / Desktop -> 合规 SG/AU 代理上游` |
 | `desktop-proxy-switcher` | 母仓同源纳管、WAL + CAS 修订号事务切换、暂存编译重签安装桌面 `.app` | 不继承危险 `NO_PROXY`、不原位篡改签名包体 | `桌面交互 -> ~/.codex/.env + 网关选路策略` |
 | `plugin-release-publisher` | 从母仓 `main` 导出 `chmod a-w` 只读快照、强验三份规则白名单、切前排空旧池、原子切换全局软链、全链路失败回滚并支持 `--rollback <sha>` | 严禁从脏树或非 `main` 分支发布 | `母仓 refs/heads/main -> ~/.gemini/config/plugins/codex-blackbox` |

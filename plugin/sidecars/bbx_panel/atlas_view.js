@@ -410,7 +410,10 @@ function bbxAtlasModule() {
       pill.classList.toggle('unmapped', node.unmapped);
       pill.classList.toggle('bbx-atlas-pulse', Boolean(node.active_goal));
       const sub = el('span', 'bbx-atlas-sub');
-      sub.append(el('span', 'bbx-atlas-tag bbx-atlas-clip', node.unmapped ? '未登记' : node.tag));
+      const tagText = node.unmapped
+        ? (node.tag && node.tag !== '未登记' ? `${node.tag} · 未登记` : '未登记')
+        : node.tag;
+      sub.append(el('span', 'bbx-atlas-tag bbx-atlas-clip', tagText));
       if (node.active_goal || node.hot) {
         const marks = el('span', 'bbx-atlas-marks');
         if (node.active_goal) marks.append(mark('squad'));
