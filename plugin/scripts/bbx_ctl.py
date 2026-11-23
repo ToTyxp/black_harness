@@ -289,14 +289,11 @@ def _extract_rollout_cache_hit(rollout_path: object) -> Optional[float]:
     return None
 
 
-def _find_agy_transcript(conv_id: str) -> Optional[Path]:
-    if not conv_id or not CONV_ID_RE.fullmatch(conv_id):
-        return None
-    candidates: List[Path] = []
+def _find_agy_data_dirs() -> List[Path]:
     if os.environ.get("CODEX_BLACKBOX_SELFTEST") == "1":
         override = os.environ.get("BBX_AGY_DATA_DIR", "").strip()
-        if override:
-            candidates.append(Path(override))
+        return [Path(override)] if override else []
+    candidates: List[Path] = []
     data_dir = os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR", "").strip()
     if data_dir:
         cur = Path(data_dir)
@@ -305,8 +302,16 @@ def _find_agy_transcript(conv_id: str) -> Optional[Path]:
                 candidates.append(cur.parent)
                 break
             cur = cur.parent
-    candidates.append(Path.home() / ".gemini" / "antigravity")
-    for app_data in candidates:
+    default_dir = Path.home() / ".gemini" / "antigravity"
+    if default_dir not in candidates:
+        candidates.append(default_dir)
+    return candidates
+
+
+def _find_agy_transcript(conv_id: str) -> Optional[Path]:
+    if not conv_id or not CONV_ID_RE.fullmatch(conv_id):
+        return None
+    for app_data in _find_agy_data_dirs():
         t_path = app_data / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
         try:
             if t_path.is_file():
@@ -314,6 +319,35 @@ def _find_agy_transcript(conv_id: str) -> Optional[Path]:
         except OSError:
             continue
     return None
+
+
+def _find_recent_agy_transcripts(limit: int = 5) -> List[Path]:
+    found: List[Tuple[float, Path]] = []
+    seen: set = set()
+    for app_data in _find_agy_data_dirs():
+        brain_dir = app_data / "brain"
+        try:
+            if not brain_dir.is_dir():
+                continue
+            for entry in brain_dir.iterdir():
+                if not CONV_ID_RE.fullmatch(entry.name):
+                    continue
+                t_path = entry / ".system_generated" / "logs" / "transcript.jsonl"
+                try:
+                    st = t_path.stat()
+                except OSError:
+                    continue
+                if st.st_size <= 0:
+                    continue
+                real = str(t_path.resolve())
+                if real in seen:
+                    continue
+                seen.add(real)
+                found.append((st.st_mtime, t_path))
+        except OSError:
+            continue
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [p for _, p in found[:limit]]
 
 
 def _read_tail_lines_forward(path: Path, max_bytes: int = EVENT_TAIL_MAX_BYTES) -> List[str]:
@@ -341,17 +375,9 @@ def _parse_iso_dt(value: object) -> Optional[dt.datetime]:
         return None
 
 
-def collect_antigravity_session(conv_id: str) -> Dict[str, Any]:
-    t_path = _find_agy_transcript(conv_id)
-    if t_path is None:
-        return {
-            "available": False,
-            "active_model": "",
-            "runs": [],
-            "summary": {"sample_count": 0, "avg_tok_per_sec": 0.0, "avg_cache_hit_rate": None, "total_output_tokens": 0},
-        }
+def _parse_agy_transcript(t_path: Path, max_bytes: int = EVENT_TAIL_MAX_BYTES) -> List[Tuple[str, Dict[str, Any]]]:
     steps: List[Dict[str, Any]] = []
-    for raw_line in _read_tail_lines_forward(t_path, max_bytes=EVENT_TAIL_MAX_BYTES):
+    for raw_line in _read_tail_lines_forward(t_path, max_bytes=max_bytes):
         if not raw_line.strip():
             continue
         try:
@@ -361,7 +387,7 @@ def collect_antigravity_session(conv_id: str) -> Dict[str, Any]:
         if isinstance(obj, dict):
             steps.append(obj)
 
-    runs: List[Dict[str, Any]] = []
+    parsed: List[Tuple[str, Dict[str, Any]]] = []
     for idx, step in enumerate(steps):
         if step.get("type") != "PLANNER_RESPONSE":
             continue
@@ -379,26 +405,58 @@ def collect_antigravity_session(conv_id: str) -> Dict[str, Any]:
         tps = 0.0
         tool_calls = step.get("tool_calls")
         has_tools = isinstance(tool_calls, list) and len(tool_calls) > 0
+        t0 = _parse_iso_dt(step.get("created_at"))
         if out_tok > 0 and has_tools and idx + 1 < len(steps):
             nxt = steps[idx + 1]
             if nxt.get("type") != "USER_INPUT":
-                t0 = _parse_iso_dt(step.get("created_at"))
                 t1 = _parse_iso_dt(nxt.get("created_at"))
                 if t0 is not None and t1 is not None:
                     dur = (t1 - t0).total_seconds()
                     if 0.5 <= dur <= 300.0:
                         tps = round(out_tok / dur, 2)
 
-        runs.append({
+        sort_key = t0.isoformat() if t0 is not None else ""
+        parsed.append((sort_key, {
             "source": "antigravity",
             "model": raw_model,
             "tok_per_sec": tps,
             "output_tokens": out_tok,
             "cache_hit_rate": cache_hit,
             "ok": step.get("status") == "DONE",
-        })
+        }))
+    return parsed
 
-    runs.reverse()
+
+def collect_antigravity_session(conv_id: str) -> Dict[str, Any]:
+    empty = {
+        "available": False,
+        "scope": "none",
+        "active_model": "",
+        "runs": [],
+        "summary": {"sample_count": 0, "avg_tok_per_sec": 0.0, "avg_cache_hit_rate": None, "total_output_tokens": 0},
+    }
+    raw_conv = (conv_id or "").strip()
+    if raw_conv:
+        t_path = _find_agy_transcript(raw_conv)
+        if t_path is None:
+            return empty
+        pairs = _parse_agy_transcript(t_path, max_bytes=EVENT_TAIL_MAX_BYTES)
+        runs = [run for _, run in reversed(pairs)]
+        scope = "session"
+    else:
+        paths = _find_recent_agy_transcripts(limit=5)
+        if not paths:
+            return empty
+        all_pairs: List[Tuple[str, int, Dict[str, Any]]] = []
+        seq = 0
+        for t_path in paths:
+            for sort_key, run in _parse_agy_transcript(t_path, max_bytes=512 * 1024):
+                seq += 1
+                all_pairs.append((sort_key, seq, run))
+        all_pairs.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        runs = [run for _, _, run in all_pairs]
+        scope = "recent_local"
+
     recent = runs[:SUMMARY_SAMPLES]
     per_model: Dict[str, int] = {}
     sampled: List[Dict[str, Any]] = []
@@ -412,7 +470,8 @@ def collect_antigravity_session(conv_id: str) -> Dict[str, Any]:
     tps_vals = [r["tok_per_sec"] for r in recent if r["tok_per_sec"] > 0]
     hit_vals = [r["cache_hit_rate"] for r in recent if r["cache_hit_rate"] is not None]
     return {
-        "available": True,
+        "available": bool(runs),
+        "scope": scope,
         "active_model": recent[0]["model"] if recent else "",
         "runs": sampled,
         "summary": {

@@ -725,10 +725,16 @@ try {
         env = {**self.env, "CODEX_BLACKBOX_SELFTEST": "1", "BBX_AGY_DATA_DIR": str(self.root / "agy")}
         with patch.dict(os.environ, env, clear=False):
             agy = bbx_ctl.collect_antigravity_session(conv_id)
+            fallback = bbx_ctl.collect_antigravity_session("")
             bad = bbx_ctl.collect_antigravity_session("../escape")
         self.assertFalse(bad["available"])
         self.assertTrue(agy["available"])
+        self.assertEqual(agy["scope"], "session")
         self.assertEqual(agy["active_model"], "gemini-4-neon-high")
+        self.assertTrue(fallback["available"])
+        self.assertEqual(fallback["scope"], "recent_local")
+        self.assertEqual(fallback["active_model"], "gemini-4-neon-high")
+        self.assertEqual(len(fallback["runs"]), 2)
         self.assertEqual(len(agy["runs"]), 2)
         # Newest first: final response had no tool_calls -> tok_per_sec must stay 0.0 (not polluted by 5m user wait)
         self.assertEqual(agy["runs"][0]["tok_per_sec"], 0.0)

@@ -706,7 +706,7 @@
         if (g.source === 'antigravity') {
           const srcPill = document.createElement('span');
           srcPill.className = 'pill agy';
-          srcPill.textContent = '本会话';
+          srcPill.textContent = m.agy_session?.scope === 'session' ? '本会话' : 'AGY';
           sumTags.appendChild(srcPill);
         }
 
