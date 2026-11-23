@@ -1,0 +1,124 @@
+import json
+import re
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PROMPTS = {
+    "charter": "plugin/rules/GEMINI.md",
+    "workflows": "plugin/rules/WORKFLOWS.md",
+    "lead": "plugin/agents/bbx-squad-lead.md",
+    "worker": "plugin/runtime/prompts/WORKER_AGENTS.md",
+    "plan": "plugin/skills/bbx-plan-max/SKILL.md",
+}
+
+
+class V9PromptContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.docs = {
+            name: (ROOT / path).read_text(encoding="utf-8")
+            for name, path in PROMPTS.items()
+        }
+
+    def test_prompts_drop_legacy_entry_points_and_envelopes(self):
+        legacy = (
+            "worktree.sh", "codex-bridge.sh", "直通档", "探路档",
+            "dispatch.json", "scope.json", "pending-approval.json", "exit 73", "exit 75", "exit 79",
+            "bbx.dispatch.v1", "bbx.receipt.v1", "stage-agile", "land-agile",
+        )
+        for name, doc in self.docs.items():
+            with self.subTest(prompt=PROMPTS[name]):
+                self.assertIn("V9.0", doc)
+                self.assertEqual([token for token in legacy if token in doc], [])
+
+    def test_workflows_publish_frozen_cli_command_templates(self):
+        for command in (
+            "child-create <repo> feat/<slug>",
+            'batch-init <repo> --branch feat/<slug> --goal "<goal>" --slices-file <slices_file>',
+            "run <repo> <run_id> <slice_id> --auto-stage",
+            "land-batch <repo> <run_id> --cleanup",
+            "merge-main <repo> feat/<slug> <verified_sha> --cleanup",
+            "review <repo> --mode reviewer --prompt <review_prompt> --out <review_out>",
+            "probe --backend codex --stats",
+            "status <repo> <run_id>",
+        ):
+            with self.subTest(command=command):
+                self.assertIn(f"bbx.py {command}", self.docs["workflows"])
+        self.assertIn(
+            "bbx.py review <repo> --mode plan-audit --prompt <plan> --out <out> --effort <level>",
+            self.docs["plan"],
+        )
+
+    def test_optimistic_dispatch_requires_one_batch_approval_and_real_verification(self):
+        steps = (
+            "child-create", "batch-init", "--auto-stage", "SPEC_INCOMPLETE", "land-batch", "merge-main",
+        )
+        controls = ("一次 `ask`", "verify_cmd", "`allow`", "git_fence", "sandbox-exec", "bbx-squad-lead", "verified_sha")
+        for name in ("charter", "workflows", "plan"):
+            doc = self.docs[name]
+            with self.subTest(prompt=PROMPTS[name]):
+                for token in (*steps, *controls):
+                    self.assertTrue(token in doc, f"Missing OCC contract term {token!r}")
+                positions = [doc.index(step) for step in steps]
+                self.assertEqual(positions, sorted(positions), "OCC steps must appear in execution order")
+                self.assertLess(doc.index("git_fence"), doc.index("sandbox-exec"))
+
+    def test_planning_stays_read_only_until_explicit_release(self):
+        for name in ("charter", "workflows", "plan"):
+            doc = self.docs[name]
+            with self.subTest(prompt=PROMPTS[name]):
+                gate = next(
+                    (paragraph for paragraph in doc.split("\n\n") if "`Proceed`" in paragraph), ""
+                )
+                for token in (
+                    "`/grill-me`", "`/plan`", "`/bbx-plan-max`", "只读规划态",
+                    "RequestFeedback: true", "等待用户明确放行", "明确下达开工指令",
+                    "回答完提问", "认可设计方向", "建子工作区", "改代码",
+                ):
+                    self.assertIn(token, gate)
+                self.assertRegex(gate, r"派(?:工|编队)")
+                for token in ("`/learn`", "LEARNINGS.md", "TODO.md", "IDEAS.md", ".git/info/exclude", "AGENTS.md"):
+                    self.assertIn(token, doc)
+
+    def test_lead_recovers_from_status_and_reports_staged_truth(self):
+        lead = self.docs["lead"]
+        for token in (
+            "bbx.py status <repo> <run_id>", "SPEC_INCOMPLETE",
+            "bbx.py update-spec <repo> <run_id> <slice_id> --patch",
+            "bbx.py run <repo> <run_id> <slice_id> --continue",
+            "bbx.py run <repo> <run_id> <slice_id> --findings",
+            "bbx.py recast <repo> <run_id> <slice_id>", "--tier astra",
+            "bbx.py stage <repo> <run_id> <slice_id> --cleanup",
+            "{status, summary, assumptions}", "`board`", "`staged_oid`",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, lead)
+
+    def test_worker_reads_explicit_context_without_expanding_write_scope(self):
+        worker = self.docs["worker"]
+        boundary = next((line for line in worker.splitlines() if "仅约束业务写入" in line), "")
+        for token in ("scope.allowed", "scope.protected", "显式列入 `context_refs`", "仓内", "只读"):
+            self.assertIn(token, boundary)
+        self.assertIn("保护契约优先", boundary)
+
+    def test_worker_uses_three_field_receipt_and_automatic_trailers(self):
+        worker = self.docs["worker"]
+        example = re.search(r"```json\s*(.*?)\s*```", worker, re.DOTALL)
+        self.assertIsNotNone(example)
+        receipt = json.loads(example.group(1))
+        self.assertEqual(set(receipt), {"state", "summary", "assumptions"})
+        self.assertIn(receipt["state"], {"completed", "blocked", "failed"})
+        self.assertIsInstance(receipt["summary"], str)
+        self.assertIsInstance(receipt["assumptions"], list)
+        self.assertTrue(all(isinstance(item, str) for item in receipt["assumptions"]))
+        self.assertRegex(worker, r"`completed`[^\n]+`blocked`[^\n]+`failed`")
+        for token in ("commit-msg", "BBX-Run", "BBX-Slice", "BBX-Round", "自动", "未提交"):
+            self.assertIn(token, worker)
+        for legacy in ("reason_code", "regression_tests", "BBX-Mode", "BBX-Module", "BBX-Role"):
+            self.assertNotIn(legacy, worker)
+
+
+if __name__ == "__main__":
+    unittest.main()
