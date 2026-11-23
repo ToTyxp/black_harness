@@ -91,6 +91,20 @@ class AtlasGraphTests(unittest.TestCase):
         self.assertEqual(nodes["scheduled-triage-mailer"]["path"], "engine/")
         self.assertEqual(nodes["extra"]["tag"], "未登记")
 
+    def test_ownership_uses_unredacted_cells_and_keeps_display_sanitized(self):
+        self.track({"graph/bbx_atlas.py": "", "cli/bbx_ctl.py": "", "extra/worker.py": ""})
+        self.write("ARCHITECTURE.md", (
+            "| `bbx-control-panel` | 常驻侧车与 `/bbx-panel`：由 `bbx_atlas.py` 与 `bbx_ctl.py` 生成地图 "
+            "| 不调用 `extra/worker.py` 或 `/private/elsewhere.py` | local |\n"
+        ))
+        rows = bbx_ctl.parse_workspace_atlas(str(self.workspace))
+        nodes = self.nodes(self.graph(rows))
+        self.assertEqual(set(nodes), {"bbx-control-panel", "extra"})
+        self.assertTrue(nodes["extra"]["unmapped"])
+        panel = nodes["bbx-control-panel"]
+        self.assertNotIn("/bbx-panel", panel["only_does"])
+        self.assertNotIn("/private/elsewhere.py", panel["never_does"])
+
     def test_bipartite_match_uses_weights_and_unique_basenames(self):
         self.track({"pkg/alpha.py": "", "pkg/beta.py": "", "other/beta.py": "",
                     "loose/lone.py": ""})
@@ -325,6 +339,19 @@ execFile('python', [pathForScript()]);
         graph = self.graph(rows)
         self.assertEqual({n["path"] for n in graph["nodes"]}, {p + "/" for p in packages})
         self.assertTrue(all(not n["unmapped"] for n in graph["nodes"]))
+
+    def test_limit_folds_registered_units_when_no_free_cluster_remains(self):
+        rows = self.modules({f"pkg{i:02}": [] for i in range(27)})
+        graph = self.graph(rows)
+        self.assertEqual(len(graph["nodes"]), bbx_atlas.MAX_NODES)
+        self.assertTrue(all(not n["unmapped"] for n in graph["nodes"]))
+
+    def test_doc_only_limits_registered_rows(self):
+        rows = [{"module_id": f"module{i:02}"} for i in range(25)]
+        with patch.object(bbx_atlas, "_tracked_files", return_value=None):
+            graph = self.graph(rows)
+        self.assertEqual(graph["source_mode"], "doc_only")
+        self.assertEqual(len(graph["nodes"]), bbx_atlas.MAX_NODES)
 
     def test_doc_only_preserves_rows_and_sanitizes_all_text(self):
         outside_git = self.temp / "documents"
@@ -619,6 +646,7 @@ execFile('python', [pathForScript()]);
         mock_review.assert_called_once()
         self.assertEqual(mock_review.call_args.kwargs["role"], "reviewer")
         self.assertEqual(mock_review.call_args.kwargs["effort"], "low")
+        self.assertIs(mock_review.call_args.kwargs["readonly"], True)
 
 
 if __name__ == "__main__":

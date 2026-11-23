@@ -144,7 +144,7 @@ def _fragments(text):
         text += "`"
     text = FORWARDED.sub("", text)
     claims = {part.strip() for part in TICKS.findall(text)}
-    prose = TICKS.sub(" ", text)
+    prose = ABSOLUTE_PATH.sub(" ", TICKS.sub(" ", text))
     mentions = {part for part in re.findall(r"[\w./-]+", prose, re.ASCII)
                 if part.strip("./-") and _path_like(part)}
     return claims, mentions
@@ -692,13 +692,12 @@ def _code_units(files, edges, executables):
 
 def _limit_units(units, claimed):
     # Promote small siblings to their nearest common directory; the root has no display UID.
+    def smallest(uid):
+        return len(units[uid]), -uid.rstrip("/").count("/"), uid
+
     while len(units) > MAX_NODES:
         free = units.keys() - claimed
-        if not free:
-            break
-        def smallest(uid):
-            return len(units[uid]), -uid.rstrip("/").count("/"), uid
-        uid = min(free, key=smallest)
+        uid = min(free or units, key=smallest)
         peers = (free if len(free) > 1 else units.keys()) - {uid}
         directory = posixpath.dirname(uid.rstrip("/"))
         while directory and not any(p.startswith(directory + "/") for p in peers):
@@ -711,7 +710,7 @@ def _limit_units(units, claimed):
         units[destination] = merged
 
 
-def _attach_rows(units, rows, tracked):
+def _attach_rows(units, rows, tracked, *, limit=False):
     by_name = defaultdict(list)
     directories = set()
     for path in tracked:
@@ -726,12 +725,16 @@ def _attach_rows(units, rows, tracked):
     terms = {uid: set().union(*(_words(p) for p in members)) for uid, members in units.items()}
     explicit = defaultdict(set)
     dead, candidates = set(), []
-    for mid, node in rows.items():
+    for mid, (node, row) in rows.items():
         words = _words(node["label"])
         path_refs, alive = False, False
         scores = Counter()
-        claims, mentions = _fragments(node["only_does"])
+        # Parse the original cell before display redaction can unbalance code spans.
+        only = row.get("only_does")
+        claims, mentions = _fragments(only if isinstance(only, str) else "")
         for raw in claims | mentions:
+            if ABSOLUTE_PATH.match(raw):
+                continue
             fragment = raw.removeprefix("./").rstrip("/")
             path_refs |= _path_like(raw) or fragment in directories
             if fragment in directories:
@@ -767,13 +770,14 @@ def _attach_rows(units, rows, tracked):
         for other in sorted(explicit[mid] - claimed):
             units[uid].update(units.pop(other))
             claimed.add(other)
-    _limit_units(units, claimed)
+    if limit:
+        _limit_units(units, claimed)
 
     nodes, members = {}, {}
     registered = {uid: mid for mid, uid in matches.items()}
     for uid, paths in units.items():
         if uid in registered:
-            node = rows[registered[uid]]
+            node, _ = rows[registered[uid]]
         else:
             label = uid.rstrip("/") if uid.endswith("/") else posixpath.splitext(uid)[0]
             node_id = "unmapped:" + quote(uid, safe="/", errors="surrogatepass")
@@ -1044,30 +1048,38 @@ def _layer_labels(ordered, nodes):
     return [*labels, "底座"]
 
 
-def _scan_code(root):
+def _scan_code(root, *, include_metadata=True):
     tracked = _tracked_files(root)
     if tracked is None:
         return None
     files = {p: posixpath.splitext(p)[1].lower() for p in tracked if _is_code(p)}
     file_edges, executables = _references(root, files)
     units = _code_units(files, file_edges, executables)
-    metadata = _live_metadata(root) if units else (set(), [])
+    metadata = _live_metadata(root) if units and include_metadata else (set(), [])
     return tracked, units, file_edges, metadata
 
 
-def _build_graph(root, parsed_rows, scan):
+def _atlas_topology(root, parsed_rows, scan, *, limit=False):
+    """Return nodes, memberships, direct unit and file edges, and stale row count."""
     rows = {}
     for row in parsed_rows:
         node = _row_node(row, root)
         if node["id"]:
-            rows.setdefault(node["id"], node)
+            rows.setdefault(node["id"], (node, row))
     if scan is None:
-        nodes, members, edges, pruned = rows, {}, {}, 0
-    else:
-        tracked, units, file_edges, metadata = scan
-        nodes, members, pruned = _attach_rows(units, rows, tracked)
-        edges = _reduce_edges(nodes, _unit_edges(file_edges, _ownership(members)))
-        _add_metadata(nodes, members, *metadata)
+        entries = list(rows.values())[:MAX_NODES] if limit else rows.values()
+        return {node["id"]: node for node, _ in entries}, {}, {}, {}, 0
+    tracked, units, file_edges, _ = scan
+    nodes, members, pruned = _attach_rows(units, rows, tracked, limit=limit)
+    return nodes, members, _unit_edges(file_edges, _ownership(members)), file_edges, pruned
+
+
+def _build_graph(root, parsed_rows, scan):
+    nodes, members, raw_edges, _, pruned = _atlas_topology(root, parsed_rows, scan, limit=True)
+    edges = {}
+    if scan is not None:
+        edges = _reduce_edges(nodes, raw_edges)
+        _add_metadata(nodes, members, *scan[3])
     ordered = _layout(nodes, edges)
     labels = _layer_labels(ordered, nodes)
     graph = {
@@ -1307,7 +1319,7 @@ def _bridge_labels(path, topology):
             import bbx_adapters
             turn = bbx_adapters.run_review(
                 backend="codex", repo_dir=str(work), prompt_text=request,
-                role="reviewer", effort="low",
+                role="reviewer", effort="low", readonly=True,
             )
             if not turn.ok or not turn.raw_text:
                 return {}
