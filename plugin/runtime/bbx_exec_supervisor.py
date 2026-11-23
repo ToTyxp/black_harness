@@ -23,7 +23,8 @@ STDERR_LINE_LIMIT = ERROR_DETAIL_LIMIT // (2 * STDERR_LINES)
 UPSTREAM_DETAIL_LIMIT = ERROR_DETAIL_LIMIT // 2
 STDERR_PENDING_LIMIT = 16 * 1024
 COMPACTION_KINDS = {"compacted", "compaction", "context_compaction", "context_compacted", "contextCompaction",
-                    "thread.compacted", "thread/compacted"}
+                    "ContextCompaction", "thread.compacted", "thread/compacted"}
+ITEM_EVENTS = {"item.started", "item.updated", "item.completed"}
 
 
 def exec_arguments(codex, home, cwd, role, effort, session, output, schema):
@@ -101,17 +102,23 @@ class _Compactions:
         kind = event.get("type")
         if not isinstance(kind, str):
             return
-        if kind in ("event_msg", "item.completed"):
-            message = event.get("payload" if kind == "event_msg" else "item")
-            if not isinstance(message, dict) or not isinstance(message.get("type"), str) or message["type"] not in COMPACTION_KINDS:
-                return
-        elif kind not in COMPACTION_KINDS:
+        is_item = kind in ITEM_EVENTS
+        message = event
+        if is_item:
+            message = event.get("item")
+        elif kind == "event_msg":
+            message = event.get("payload")
+        if not isinstance(message, dict):
             return
-        else:
-            message = event
+        signal_type = message.get("type")
+        if not isinstance(signal_type, str) or signal_type not in COMPACTION_KINDS:
+            return
+        item_id = message.get("id")
+        if is_item and kind != "item.completed" and not isinstance(item_id, str):
+            return
 
-        key = source if source == "stdout" else (source, kind)
-        if isinstance((item_id := message.get("id")), str):
+        key = source if source == "stdout" else (source, "item" if is_item else kind)
+        if isinstance(item_id, str):
             if (key, item_id) in self.items:
                 return
             self.items.add((key, item_id))
@@ -290,7 +297,7 @@ def main():
                     compactions.flush(session_id)
                 elif kind == "turn.completed":
                     output_tokens = (event.get("usage") or {}).get("output_tokens", 0)
-                elif kind in ("item.started", "item.updated", "item.completed"):
+                elif isinstance(kind, str) and kind in ITEM_EVENTS:
                     track_tool(active_tools, event.get("item") or {}, kind == "item.completed", time.monotonic())
                 elif kind in ("error", "turn.failed"):
                     details = event.get("error") if kind == "turn.failed" else event

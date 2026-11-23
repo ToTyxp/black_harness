@@ -180,7 +180,7 @@ Path(output).write_text(receipt)
         rollout = ("rollout", {"type": "compacted", "payload": {"message": "Compacted"}})
         mirror = ("rollout", {"type": "event_msg", "payload": {"type": "context_compacted"}})
         turns = iter([
-            [("stdout", item), ("stdout", item), rollout, mirror],
+            [("stdout", {**item, "type": "item.started"}), ("stdout", item), rollout, mirror],
             [rollout, mirror],
             [("stdout", {"type": "context_compaction"})],
             [],
