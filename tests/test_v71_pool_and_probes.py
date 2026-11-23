@@ -1,4 +1,4 @@
-"""Offline V7.1 contract tests using a multiplexed app-server subprocess."""
+"""Offline V9 adapter and multiplexed app-server tests."""
 
 import asyncio
 import io
@@ -15,15 +15,10 @@ import time
 import unittest
 from unittest.mock import call, patch
 
-if __package__:
-    from .test_v71_prompt_and_schemas import BASE_SHA, legacy_dispatch, legacy_receipt, prepare_publisher_checkout
-else:
-    from test_v71_prompt_and_schemas import BASE_SHA, legacy_dispatch, legacy_receipt, prepare_publisher_checkout
-
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugin"
 RUNTIME = PLUGIN / "runtime"
-sys.path.insert(0, str(RUNTIME))
+sys.path[:0] = [str(PLUGIN), str(PLUGIN / "scripts"), str(RUNTIME)]
 
 import bbx_codex_pool
 from bbx_hook_events import classify_bridge_outcome, classify_post_tool
@@ -54,7 +49,7 @@ install(pool)
 transport_root = Path(os.environ["TMPDIR_HOST"])
 file_exchange = pool.socket_exchange
 
-def fixture_socket_exchange(config, request, timeout):
+def fixture_socket_exchange(config, request, timeout, connect_timeout=None):
     return file_exchange(config, request, float("inf") if timeout is None else timeout)
 
 def fixture_socket_location(config):
@@ -77,9 +72,85 @@ run_request = pool.run_request
 if __name__ == "__main__":
     sys.exit(pool.main())
 """
+FAKE_CLI = """
+import os, sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(os.environ["TEST_FAKE_CODEX"]).parent))
+import fake_codex as fake
+
+def receipt(summary):
+    return fake.json.dumps({"state": "completed", "summary": summary, "assumptions": []})
+
+class WorkerReceiptServer(fake.FakeServer):
+    def finish(self, ctx, status="completed"):
+        if self.threads[ctx["sid"]].get("permissions") == "bbx_isolated" and status == "completed":
+            ctx["final"] = receipt(ctx["final"])
+        super().finish(ctx, status)
+
+original_fallback = fake.exec_fallback
+def fallback(args, cli, root, scenario):
+    rc = original_fallback(args, cli, root, scenario)
+    if rc == 0 and cli.value("--output-schema"):
+        output = Path(cli.value("-o", "--output-last-message"))
+        output.write_text(receipt(output.read_text()))
+    return rc
+
+fake.FakeServer = WorkerReceiptServer
+fake.exec_fallback = fallback
+sys.exit(fake.main(sys.argv[1:]))
+"""
+
+GATEWAY_FIXTURE = """
+import json, os
+from pathlib import Path
+
+root = Path(os.environ["FAKE_ROOT"])
+(root / "gateway-health").touch()
+if (root / "gateway-unhealthy").exists():
+    print(json.dumps({"ok": False, "error": "fixture gateway unavailable"}))
+    raise SystemExit(1)
+print(os.environ["TEST_GATEWAY"])
+"""
+
+ADAPTER_ENTRY = """
+from dataclasses import asdict
+import json, os, sys
+from pathlib import Path
+
+plugin = Path(os.environ["TEST_PLUGIN"])
+runtime = Path(os.environ["TEST_RUNTIME"])
+sys.path[:0] = [str(runtime), str(plugin), str(plugin / "runtime"), str(plugin / "scripts")]
+import bbx_adapters as adapters
+
+adapters._RUNTIME = runtime  # Route gateway preflight to the offline fixture.
+if sys.argv[1] == "worker":
+    _, tier, cwd, repo, prompt, session = sys.argv[1:]
+    turn = adapters.run_turn(adapters.TurnRequest(
+        "codex", tier, cwd, repo, Path(prompt).read_text(), session or None))
+    print(json.dumps(asdict(turn)))
+else:
+    import bbx
+    sys.exit(bbx.main(sys.argv[1:]))
+"""
+
 APPROVAL = "item/commandExecution/requestApproval"
 PERMISSIONS = "item/permissions/requestApproval"
 STREAM = "intermediate command output\n" * 500
+
+
+def copy_pool_release(release, pool_script):
+    runtime = release / "runtime"
+    runtime.mkdir(parents=True)
+    for source in RUNTIME.glob("bbx_pool*.py"):
+        shutil.copyfile(source, runtime / source.name)
+    shutil.copyfile(pool_script, runtime / "bbx_codex_pool.py")
+    scripts = release / "scripts"
+    scripts.mkdir()
+    shutil.copyfile(PLUGIN / "scripts" / "bbx_schema.py", scripts / "bbx_schema.py")
+    shutil.copytree(PLUGIN / "guards", release / "guards")
+    return runtime
 
 
 class TestTurnMetrics(unittest.TestCase):
@@ -137,8 +208,7 @@ class TestPoolClientWatchdog(unittest.TestCase):
     def test_pool_stop_runs_in_release_without_exec_supervisor(self):
         with tempfile.TemporaryDirectory(prefix="bbx-pool-release-") as directory:
             root = Path(directory)
-            release = prepare_publisher_checkout(root / "publisher", RUNTIME / "bbx_codex_pool.py")
-            runtime = release / "runtime"
+            runtime = copy_pool_release(root / "plugin", RUNTIME / "bbx_codex_pool.py")
             self.assertFalse((runtime / "bbx_exec_supervisor.py").exists())
             config = root / "config"
             config.mkdir()
@@ -282,15 +352,15 @@ if __name__ == "__main__":
         short = "6 files changed, 6 insertions(+)"
         names = ["余量.txt", "a | b.txt", "c.txt", "d.txt", "e.txt"]
         rows = "".join(f" {name} | 1 +\n" for name in names)
-        head = "b" * 40
+        base, head = "a" * 40, "b" * 40
         for diff, expected in (
             (f"{rows} ...\n {short}\n", f"{short} ({', '.join(names)}, …)"),
             ("", "0 files changed"),
         ):
             with self.subTest(diff=diff), patch("bbx_pool_bridge.subprocess.check_output", return_value=diff) as git:
-                self.assertEqual(receipt_git_stat(str(ROOT), "", BASE_SHA, head), expected)
+                self.assertEqual(receipt_git_stat(str(ROOT), "", base, head), expected)
                 git.assert_called_once()
-                self.assertEqual(git.call_args.args[0][-3:], ["--stat=120,80,5", f"{BASE_SHA}..{head}", "--"])
+                self.assertEqual(git.call_args.args[0][-3:], ["--stat=120,80,5", f"{base}..{head}", "--"])
 
     def test_pool_home_exports_gateway_helper_without_eager_import(self):
         code = '''
@@ -463,26 +533,22 @@ class PoolFixture:
         self.gateway = {
             "bind_host": socket.gethostbyname("localhost"), "bridge_port": 1, "desktop_port": 2, "desktop_mode": "auto",
         }
-        self.reg = self.root / "worker-meta.json"
-        self.reg.write_text("{}")
+        home = self.root / "home"
+        home.mkdir()
+        self.fake_cli = self.root / "codex"
+        self.fake_cli.write_text(f"#!{sys.executable}\n" + FAKE_CLI)
+        self.fake_cli.chmod(0o700)
         self.env = dict(
-            os.environ, CODEX_BIN=str(self.fake), CODEX_HOME=str(self.source),
+            os.environ, HOME=str(home), CODEX_BIN=str(self.fake_cli), CODEX_HOME=str(self.source),
             TMPDIR=str(self.root), TMPDIR_HOST=str(self.root),
             CODEX_BLACKBOX_CONFIG_DIR=str(self.config), CODEX_BLACKBOX_LOG_DIR=str(self.root / "logs"),
-            FAKE_ROOT=str(self.root), CODEX_MAX_WALL_SEC="5", CODEX_IDLE_TIMEOUT_SEC="3",
-            TEST_WT_META=json.dumps({"repo_real": str(self.host_repo), "common_git": str(self.root),
-                                     "module_id": "orders", "k_sha": BASE_SHA, "meta_file": str(self.reg)}),
-            TEST_GATEWAY=json.dumps(self.gateway),
+            FAKE_ROOT=str(self.root), CODEX_MAX_WALL_SEC="8", CODEX_IDLE_TIMEOUT_SEC="4",
+            TEST_GATEWAY=json.dumps(self.gateway), TEST_FAKE_CODEX=str(self.fake),
         )
-        fixture_plugin = self.root / "plugin"
-        runtime = fixture_plugin / "runtime"
-        runtime.mkdir(parents=True)
-        self.pool_script = runtime / "bbx_codex_pool.py"
-        for path in RUNTIME.glob("*.py"):
-            if path.name in ("bbx_pool_bridge.py", "bbx_exec_supervisor.py"):
-                shutil.copyfile(path, runtime / path.name)
-            elif path.name != self.pool_script.name:
-                (runtime / path.name).symlink_to(path)
+        self.env.pop("BBX_FAKE_SCENARIO", None)
+        self.runtime = self.root / "plugin" / "runtime"
+        self.runtime.mkdir(parents=True)
+        self.pool_script = self.runtime / "bbx_codex_pool.py"
         self.native_transport = self.check_socket_bind()
         if self.native_transport:
             self.pool_script.symlink_to(RUNTIME / self.pool_script.name)
@@ -491,24 +557,12 @@ class PoolFixture:
             self.env.update(TEST_REAL_POOL=str(RUNTIME / self.pool_script.name),
                             TEST_FIXTURES=str(Path(__file__).resolve().parent),
                             TEST_POOL_INBOX=str(self.root / "inbox"))
-        for name in ("scripts", "schemas"):
-            (fixture_plugin / name).symlink_to(PLUGIN / name)
-        gateway = self.root / "mock-gateway.py"
-        gateway.write_text(
-            'import os\nfrom pathlib import Path\nroot = Path(os.environ["FAKE_ROOT"])\n'
-            '(root / "gateway-health").touch()\n'
-            'anomaly = root / "wt-worker" / ".task-tmp" / "worker-anomaly.json"\n'
-            '(root / "anomaly-at-gateway").write_text(str(anomaly.exists()))\n'
-            'print(os.environ["TEST_GATEWAY"])\n'
-            'raise SystemExit(1 if (root / "gateway-unhealthy").exists() else 0)\n'
-        )
-        self.bridge = runtime / "codex-bridge.sh"
-        source = (RUNTIME / self.bridge.name).read_text()
-        injection = '''
-GATEWAY_PY="$(dirname "$SCRIPT_DIR")/../mock-gateway.py"
-resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
-'''
-        self.bridge.write_text(source.replace('\ncase "$MODE" in\n', injection + '\ncase "$MODE" in\n', 1))
+        self.env.update(TEST_PLUGIN=str(PLUGIN), TEST_RUNTIME=str(self.runtime))
+        gateway = self.runtime.parent / "scripts" / "codex_net_gateway.py"
+        gateway.parent.mkdir()
+        gateway.write_text(GATEWAY_FIXTURE)
+        subprocess.run(["git", "init", "--quiet", "--template=", str(self.reader_target)],
+                       env=self.env, check=True, capture_output=True)
         self.addCleanup(self.stop_pool)
 
     def check_socket_bind(self):
@@ -532,31 +586,40 @@ resolve_verified_wt_meta() { printf '%s\\n' "$TEST_WT_META"; }
             prompt.write(text)
         return prompt.name
 
-    def bridge_command(self, *args):
-        return subprocess.run(["sh", str(self.bridge), *map(str, args)], env=self.env,
-                              text=True, capture_output=True, timeout=28)
+    def command(self, *args):
+        return [sys.executable, "-B", "-c", ADAPTER_ENTRY, *map(str, args)]
+
+    def invoke(self, *args):
+        return subprocess.run(self.command(*args), env=self.env, text=True, capture_output=True, timeout=28)
 
     def worker(self, text, session="", tier="sol"):
-        args = ("resume-worker", tier, session) if session else ("run-worker", tier)
-        return self.bridge_command(*args, self.target, self.task(text))
+        result = self.invoke("worker", tier, self.target, self.host_repo, self.task(text), session)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def review_command(self, text, *options):
+        return self.command("review", self.reader_target, "--prompt", self.task(text), *options)
+
+    def review(self, text, *options):
+        result = subprocess.run(self.review_command(text, *options), env=self.env, text=True,
+                                capture_output=True, timeout=28)
+        self.assertEqual(result.returncode, 0, result)
+        return json.loads(result.stdout)
 
     def rpc(self, method):
         return [message for line in (self.root / "rpc.jsonl").read_text().splitlines()
                 if (message := json.loads(line)).get("method") == method]
 
     def stats(self):
-        result = self.bridge_command("probe", "--stats")
-        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.invoke("probe", "--stats")
+        self.assertEqual(result.returncode, 0, result)
         return json.loads(result.stdout)
-
-    def session(self):
-        return json.loads(self.reg.read_text())["codex_session_id"]
 
 
 class TestPoolAndProbes(PoolFixture, unittest.TestCase):
     def test_warm_pool_uses_changed_watchdog_limits_on_each_request(self):
         first = self.worker("hello")
-        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertTrue(first["ok"], first)
         pid = json.loads(self.pool_command("status").stdout)["pid"]
         self.env.update(CODEX_MAX_WALL_SEC="", CODEX_IDLE_TIMEOUT_SEC="0.14",
                         CODEX_TOOL_MAX_SEC="0.8", CODEX_MAX_CONSEC_NET_ERRS="2")
@@ -593,16 +656,16 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
 
     def test_multiplex_tiers_silence_and_probe_metrics(self):
         first = self.worker("stream")
-        self.assertEqual((first.returncode, first.stdout), (0, "final stream"), first.stderr)
-        self.assertNotIn("intermediate", first.stderr)
+        self.assertEqual((first["ok"], first["summary"]), (True, "final stream"), first)
+        self.assertNotIn("intermediate", first["raw_text"])
         jobs = []
         try:
-            for args in (
-                ("run-worker", "astra", self.target, self.task("paired astra")),
-                ("run-reviewer", "--effort", "medium", self.reader_target, self.task("paired review")),
+            for argv in (
+                self.command("worker", "astra", self.target, self.host_repo, self.task("paired astra"), ""),
+                self.review_command("paired review", "--effort", "medium"),
             ):
-                jobs.append(subprocess.Popen(["sh", str(self.bridge), *map(str, args)], env=self.env,
-                                             text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+                jobs.append(subprocess.Popen(argv, env=self.env, text=True,
+                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE))
             results = [job.communicate(timeout=12) for job in jobs]
         finally:
             for job in jobs:
@@ -610,7 +673,9 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
                     job.kill()
                     job.communicate()
         self.assertEqual([job.returncode for job in jobs], [0, 0], results)
-        self.assertEqual([output for output, _ in results], ["final paired astra", "final paired review"])
+        worker, review_result = [json.loads(output) for output, _ in results]
+        self.assertTrue(worker["ok"], worker)
+        self.assertEqual((worker["summary"], review_result["raw_text"]), ("final paired astra", "final paired review"))
         self.assertTrue(all("intermediate" not in error for _, error in results))
         self.assertEqual(len(self.rpc("initialize")), 1)
         starts = [entry["params"] for entry in self.rpc("thread/start")]
@@ -630,8 +695,8 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
             "model_reasoning_effort": "medium", "project_doc_max_bytes": 0,
             "features": {"multi_agent": False},
         })
-        self.assertIn("BBX V8.0", sol["developerInstructions"])
-        self.assertIn("严格复用既有依赖，未获派工明示不新增外部包", sol["developerInstructions"])
+        self.assertIn("BBX V9.0", sol["developerInstructions"])
+        self.assertIn("仅在派工明确授权时新增外部依赖", sol["developerInstructions"])
         self.assertIn("只读", review["developerInstructions"])
         self.assertTrue(all(msg["params"]["input"][0]["type"] == "text" for msg in self.rpc("turn/start")))
         stats = self.stats()
@@ -649,16 +714,13 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
         self.assertNotEqual(path.parent, self.config)
-        review_turn = next(msg["params"] for msg in self.rpc("turn/start")
-                           if msg["params"]["input"][0]["text"] == "paired review")
-        resumed = self.bridge_command("resume-reviewer", review_turn["threadId"], self.reader_target,
-                                      self.task("review again"))
-        self.assertEqual((resumed.returncode, resumed.stdout), (0, "final review again"), resumed.stderr)
+        resumed = self.review("review again", "--session", review_result["session_id"], "--effort", "medium")
+        self.assertEqual(resumed["raw_text"], "final review again")
         resume = self.rpc("thread/resume")[-1]["params"]
         self.assertEqual((resume["permissions"], resume["approvalPolicy"]), ("bbx_readonly", "never"))
         self.assertEqual(resume["config"], review["config"])
-        audit = self.bridge_command("run-plan-audit", self.reader_target, self.task("plan audit"))
-        self.assertEqual(audit.returncode, 0, audit.stderr)
+        audit = self.review("plan audit", "--mode", "plan-audit", "--effort", "medium")
+        self.assertIn("Target Plan Document", audit["raw_text"])
         starts_after_audit = self.rpc("thread/start")
         self.assertEqual(len(starts_after_audit), len(starts) + 1)
         self.assertEqual(starts_after_audit[-1]["params"]["config"], review["config"])
@@ -694,18 +756,19 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
             return "approvals " + json.dumps([(method, request) for method, request, _ in cases])
 
         def assert_decisions(result, cases):
-            self.assertEqual(result.returncode, 0, result.stderr)
-            decisions = json.loads(result.stdout)
+            self.assertTrue(result["ok"], result)
+            decisions = json.loads(result.get("summary") or result["raw_text"])
             self.assertEqual(len(decisions), len(cases))
             for (method, request, expected), decision in zip(cases, decisions):
                 with self.subTest(method=method, request=request):
                     self.assertEqual(decision, expected)
 
-        assert_decisions(self.worker(prompt(initial)), initial)
-        sid = self.session()
+        started = self.worker(prompt(initial))
+        assert_decisions(started, initial)
+        sid = started["session_id"]
         assert_decisions(self.worker(prompt(resumed), sid), resumed)
         (self.reader_target / "link").symlink_to("file.txt")
-        assert_decisions(self.bridge_command("run-reviewer", self.reader_target, self.task(prompt(reviewer))), reviewer)
+        assert_decisions(self.review(prompt(reviewer)), reviewer)
 
         stats = self.stats()
         self.assertEqual((stats["approval_green"], stats["approval_red"]), (4, len(red_commands) + 4))
@@ -723,14 +786,14 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
 
     def test_legacy_pending_session_resumes_in_pool_and_fallback(self):
         first = self.worker("hello")
-        self.assertEqual(first.returncode, 0, first.stderr)
-        sid = self.session()
+        self.assertTrue(first["ok"], first)
+        sid = first["session_id"]
         state = self.config / "pool-sessions" / f"{sid}.json"
         original = json.loads(state.read_text())
         legacy = {**original, "pending": {"request_id": "old"}, "grant": {"decision": "deny"}}
         state.write_text(json.dumps(legacy))
         resumed = self.worker("approval python3 lint.py", sid)
-        self.assertEqual((resumed.returncode, resumed.stdout), (0, "accepted"), resumed.stderr)
+        self.assertEqual((resumed["ok"], resumed["summary"]), (True, "accepted"), resumed)
         self.assertEqual(json.loads(state.read_text()), original)
 
         state.write_text(json.dumps(legacy))
@@ -739,7 +802,7 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         tmp = self.target / ".task-tmp" / ".tmp"
         tmp.rmdir()
         resumed = self.worker("hello", sid)
-        self.assertEqual((resumed.returncode, resumed.stdout), (0, "fallback-final"), resumed.stderr)
+        self.assertEqual((resumed["ok"], resumed["summary"]), (True, "fallback-final"), resumed)
         argv = json.loads((self.root / "exec_args.json").read_text())
         self.assertIn("resume", argv)
         self.assertIn(sid, argv)
@@ -751,8 +814,8 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         self.assertEqual(cold["health"], {"cli": True, "gateway": True})
         self.assertEqual(cold["pool"], {"running": False, "stopping": False, "active_turns": 0, "pid": None})
         self.assertTrue((self.root / "gateway-health").exists())
-        self.assertEqual((self.root / "cli-health").read_text().splitlines(), ["--version", "--help"])
-        self.assertEqual(self.worker("stream").returncode, 0)
+        self.assertEqual((self.root / "cli-health").read_text().splitlines(), ["--help"])
+        self.assertTrue(self.worker("stream")["ok"])
         warm = self.stats()
         daemon = json.loads(self.pool_command("status").stdout)
         self.assertEqual(warm["pool"], {key: daemon[key] for key in ("running", "stopping", "active_turns", "pid")})
@@ -760,9 +823,11 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         for name in ("cli-unhealthy", "gateway-unhealthy"):
             marker = self.root / name
             marker.touch()
-            result = self.bridge_command("probe", "--stats")
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(result.stdout, "")
+            result = self.invoke("probe", "--stats")
+            self.assertEqual(result.returncode, 1, result)
+            payload = json.loads(result.stdout)
+            self.assertEqual(payload["phase"], "preflight")
+            self.assertEqual(payload["health"], {"cli": name == "gateway-unhealthy", "gateway": False})
             marker.unlink()
 
     def test_policy_reloads_deny_roots_and_checks_destructive_rm_targets(self):
@@ -831,24 +896,26 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
 
     def test_sol_second_compaction_interrupts_and_resume_raises_budget(self):
         first = self.worker("compact 1")
-        self.assertEqual(first.returncode, 0, first.stderr)
-        sid = self.session()
+        self.assertTrue(first["ok"], first)
+        sid = first["session_id"]
         second = self.worker("compact 1", sid)
-        self.assertEqual(second.returncode, 79, second.stderr)
+        self.assertEqual(second["exit_code"], 79, second)
+        self.assertTrue(second["compaction_exhausted"])
         escalation = json.loads((self.target / ".task-tmp" / "compaction-escalation.json").read_text())
         self.assertEqual((escalation["compaction_count"], escalation["allowed_compactions"]), (2, 1))
         self.assertEqual(escalation["session_id"], sid)
         resumed = self.worker("hello", sid)
-        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertTrue(resumed["ok"], resumed)
+        self.assertEqual(resumed["metrics"]["compaction_extensions"], 1)
         state = json.loads((self.config / "pool-sessions" / f"{sid}.json").read_text())
         self.assertEqual(state["allowed_compactions"], 2)
         self.assertEqual(state["compaction_count"], 2)
         still_sol = self.worker("compact 1", sid)
-        self.assertEqual(still_sol.returncode, 79, still_sol.stderr)
+        self.assertEqual(still_sol["exit_code"], 79, still_sol)
         self.assertEqual(len(self.rpc("turn/interrupt")), 2)
 
     def test_restart_and_idle_exit_release_the_socket(self):
-        self.assertEqual(self.worker("hello").returncode, 0)
+        self.assertTrue(self.worker("hello")["ok"])
         first = json.loads(self.pool_command("status").stdout)
         original_socket = Path(json.loads((self.config / "pool_state.json").read_text())["socket_path"])
         self.env["BBX_POOL_IDLE_SEC"] = "0.6"
@@ -861,42 +928,30 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
             time.sleep(.02)
         self.assertFalse(json.loads(self.pool_command("status").stdout)["running"])
 
-    def test_worker_lock_and_dispatch_summary(self):
-        running = subprocess.Popen(
-            ["sh", str(self.bridge), "run-worker", "sol", str(self.target), self.task("paired held")],
-            env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
+    def test_worker_session_stays_locked_while_reviewer_runs(self):
+        first = self.worker("hello")
+        sid = first["session_id"]
+        running = subprocess.Popen(self.command("worker", "sol", self.target, self.host_repo,
+                                               self.task("paired held"), sid),
+                                   env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            deadline = time.monotonic() + 3
+            deadline = time.monotonic() + 5
             log = self.root / "rpc.jsonl"
-            while time.monotonic() < deadline and not (log.exists() and "paired held" in log.read_text()):
+            while time.monotonic() < deadline and "paired held" not in log.read_text():
                 time.sleep(.02)
-            self.assertEqual(self.worker("must be locked").returncode, 74)
-            other = self.bridge_command("run-reviewer", self.reader_target, self.task("paired release"))
-            self.assertEqual(other.returncode, 0, other.stderr)
-            self.assertEqual(running.communicate(timeout=5)[0], "final paired held")
-            self.assertEqual(running.returncode, 0)
+            self.assertIn("paired held", log.read_text())
+            self.assertEqual(self.worker("must be locked", sid)["exit_code"], 74)
+            self.assertTrue(self.review("paired release")["ok"])
+            output, stderr = running.communicate(timeout=5)
+            self.assertEqual(running.returncode, 0, stderr)
+            result = json.loads(output)
+            self.assertEqual((result["summary"], result["session_id"]), ("final paired held", sid))
+            schema = self.rpc("turn/start")[-2]["params"]["outputSchema"]
+            self.assertEqual(set(schema["required"]), {"state", "summary", "assumptions"})
         finally:
             if running.poll() is None:
                 running.kill()
                 running.communicate()
-
-        dispatch_path = self.root / "dispatch.json"
-        dispatch_path.write_text(json.dumps(legacy_dispatch()))
-        receipt = {**legacy_receipt(), "state": "input-required", "head_sha": BASE_SHA, "commits": [],
-                   "reason_code": "BLOCKED_ON_DEPENDENCY"}
-        (self.root / "receipt-fixture.json").write_text(json.dumps(receipt))
-        result = self.bridge_command("run-worker", "astra", self.target, dispatch_path)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        worker_prompt = self.rpc("turn/start")[-1]["params"]["input"][0]["text"]
-        self.assertIn("When the index is empty and committing only explicitly named tracked files", worker_prompt)
-        self.assertIn("`./.task-tmp/bbx-step-git commit -m ... -- <paths>`", worker_prompt)
-        summary = json.loads(result.stdout)
-        self.assertEqual(set(summary), {"status", "head_sha", "session_id", "git_stat", "evidence", "assumptions", "board"})
-        self.assertEqual(summary["status"], "input-required")
-        self.assertEqual(summary["git_stat"], "0 files changed")
-        self.assertEqual(summary["board"].splitlines()[2], "⚠️ 中文暗礁: 无；BLOCKED_ON_DEPENDENCY")
-        self.assertEqual(json.loads((self.target / ".task-tmp" / "receipt.json").read_text()), receipt)
 
     def test_review_delta_native_exec_and_resume_help(self):
         from bbx_pool_bridge import exec_arguments
@@ -932,231 +987,93 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         self.assertNotIn(secret, json.dumps(projected))
         self.assertEqual(projected["metrics"], {"pool_hit": True, "spawn_ms": 3.1})
 
-    def test_publisher_rules_permissions_and_daemon_rotation(self):
-        self.assertEqual(self.worker("hello").returncode, 0)
+    def test_publisher_validates_rules_before_draining_the_warm_pool(self):
+        self.assertTrue(self.worker("hello")["ok"])
         checkout = self.root / "publisher"
-        release = prepare_publisher_checkout(checkout, self.pool_script)
+        release = checkout / "plugin"
+        copy_pool_release(release, self.pool_script)
+        (release / "scripts/triage_mailer.py").write_text(
+            "from bbx_schema import get_config_dir\ndef ensure_triage_env_template(path): return path\n")
+        for name in ("plugin.json", "hooks.json"):
+            (release / name).write_text("{}")
         rules = release / "rules"
-        for name in ("GEMINI.md", "WORKFLOWS.md"):
+        rules.mkdir()
+        for name in ("GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md", "extra.md"):
             (rules / name).touch()
-        ctl = self.root / "launchctl"
-        ctl.write_text("#!/bin/sh\nexit 1\n")
-        ctl.chmod(0o700)
-        env = dict(self.env, PATH=f"{self.root}{os.pathsep}{self.env['PATH']}")
+        publisher = checkout / "scripts/publish-plugin-release.sh"
+        publisher.parent.mkdir()
+        shutil.copyfile(ROOT / "scripts" / publisher.name, publisher)
+        launchctl = self.root / "launchctl"
+        launchctl.write_text("#!/bin/sh\nexit 1\n")
+        launchctl.chmod(0o700)
+        env = dict(self.env, PATH=f"{self.root}{os.pathsep}{self.env['PATH']}", GIT_CONFIG_GLOBAL=os.devnull)
+        link = self.root / "active-plugin"
+        publish = ["/bin/sh", publisher, "--plugin-link", link, "--releases-root", self.root / "releases",
+                   "--plist-dir", self.root / "plists"]
 
         def git(*args):
-            return subprocess.run(["git", "-C", str(checkout), *args], env=env, capture_output=True, check=True)
+            subprocess.run(["git", "-C", checkout, "-c", "user.name=Fixture", "-c",
+                            "user.email=fixture@example.test", *args], env=env, check=True, capture_output=True)
 
-        def commit():
-            git("add", "plugin")
-            git("-c", "user.name=Release Test", "-c", "user.email=release@example.test", "commit", "-m", "fixture")
+        git("init", "--template=", "--initial-branch=main")
+        git("add", "plugin")
+        git("commit", "-qm", "Invalid rules")
+        rejected = subprocess.run(publish, env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(rejected.returncode, 72, rejected)
+        self.assertIn("plugin/rules", rejected.stderr)
+        self.assertFalse(link.is_symlink())
+        self.assertTrue(self.stats()["pool"]["running"])
 
-        git("init", "-b", "main")
-        commit()
-        link = self.root / "active-plugin"
-        publish = ["sh", str(checkout / "scripts" / "publish-plugin-release.sh"),
-                   "--plugin-link", str(link), "--releases-root", str(self.root / "releases"),
-                   "--plist-dir", str(self.root / "plists")]
-
-        def assert_rejected():
-            rejected = subprocess.run(publish, env=env, text=True, capture_output=True)
-            self.assertEqual(rejected.returncode, 72, rejected.stderr)
-            self.assertIn("PUBLISH_REJECT: plugin/rules", rejected.stderr)
-            self.assertFalse(link.exists())
-
-        assert_rejected()
-        (rules / "REPO_HYGIENE.md").touch()
-        (rules / "extra.md").touch()
-        commit()
-        assert_rejected()
         (rules / "extra.md").unlink()
-        commit()
-        success = subprocess.run(publish, env=env, text=True, capture_output=True)
-        self.assertEqual(success.returncode, 0, success.stderr)
-        self.addCleanup(self.writable_release, link.resolve())
-        self.assertEqual(
-            {path.name for path in (link / "rules").iterdir()}, {"GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md"},
-        )
-        installed = link / "runtime" / "bbx_codex_pool.py"
+        git("commit", "-qam", "Keep the three V9 rules")
+        published = subprocess.run(publish, env=env, text=True, capture_output=True, timeout=15)
+        if link.is_symlink():
+            self.addCleanup(self.make_release_writable, link.resolve())
+        self.assertEqual(published.returncode, 0, published)
+        installed = link / "runtime/bbx_codex_pool.py"
         self.assertTrue(os.access(installed, os.X_OK))
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and (self.config / "pool_state.json").exists():
-            time.sleep(.02)
-        self.assertFalse(json.loads(self.pool_command("status").stdout)["running"])
+        self.assertFalse(installed.stat().st_mode & 0o222)
+        self.assertFalse(self.stats()["pool"]["running"])
 
     @staticmethod
-    def writable_release(root):
-        for directory, directories, files in os.walk(root):
-            Path(directory).chmod(0o700)
-            for name in files:
-                (Path(directory) / name).chmod(0o600)
+    def make_release_writable(root):
+        root.chmod(0o700)
+        for entry in root.rglob("*"):
+            entry.chmod(0o700 if entry.is_dir() else 0o600)
 
 
 class TestWorkerAnomaly(PoolFixture, unittest.TestCase):
-    def setUp(self):
-        super().setUp()
-        self.task_tmp = self.target / ".task-tmp"
-        self.task_tmp.mkdir()
-        self.anomaly = self.task_tmp / "worker-anomaly.json"
-        self.worktree_calls = self.root / "worktree-calls.jsonl"
-        stub = self.bridge.with_name("worktree.sh")
-        stub.write_text(r'''#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-
-root = Path(os.environ["FAKE_ROOT"])
-action, repo, wt, tail = sys.argv[1:]
-with (root / "worktree-calls.jsonl").open("a") as log:
-    row = {"action": action, "repo": repo, "wt": wt}
-    if action == "salvage-steps":
-        row["dispatch"] = json.loads(Path(tail).read_text())
-        row["session"] = json.loads((root / "worker-meta.json").read_text()).get("codex_session_id")
-    log.write(json.dumps(row) + "\n")
-if action == "salvage-steps":
-    print(os.environ.get("TEST_SALVAGE_RESULT", "USAGE"))
-    rc = int(os.environ.get("TEST_SALVAGE_RC", "64"))
-    if rc == 64:
-        print("USAGE: old worktree helper", file=sys.stderr)
-    sys.exit(rc)
-if action == "import-steps" and "TEST_IMPORT_TIP" in os.environ:
-    print(os.environ["TEST_IMPORT_TIP"])
-    sys.exit(0)
-sys.exit(64)
-''')
-        stub.chmod(0o700)
-
-    def dispatch(self, **change):
-        dispatch = {**legacy_dispatch(), "intent": "Recover worker progress", "verify_cmd": "true", **change}
-        path = self.root / "dispatch.json"
-        path.write_text(json.dumps(dispatch))
-        return path, dispatch
-
-    def assert_anomaly(self, dispatch_id="", phase="turn", reason="upstream_network_errors", sid=None, **salvage):
-        self.assertEqual(json.loads(self.anomaly.read_text()), {
-            "dispatch_id": dispatch_id, "phase": phase, "exit_code": 75, "anomaly_reason": reason,
-            "codex_session_id": sid, "previous_head_sha": BASE_SHA, "salvaged_head_sha": BASE_SHA,
-            "salvaged_commit_count": 0, "salvage_rejected_reason": "", **salvage,
-        })
-        self.assertFalse(self.anomaly.is_symlink())
-
-    def test_preflight_removes_stale_record_before_running_and_binds_dispatch(self):
-        old = self.root / "old-anomaly"
-        old.write_text("stale")
-        self.anomaly.symlink_to(old)
-        path, dispatch = self.dispatch()
+    def test_resume_preflight_returns_bound_session_without_starting_turn(self):
+        first = self.worker("hello")
+        self.assertTrue(first["ok"], first)
+        sid = first["session_id"]
         (self.root / "gateway-unhealthy").touch()
-        run = self.bridge_command("run-worker", "sol", self.target, path)
-        self.assertEqual(run.returncode, 75, run.stderr)
-        self.assertEqual((self.root / "anomaly-at-gateway").read_text(), "False")
-        self.assert_anomaly(dispatch["dispatch_id"], "preflight", "gateway_preflight_failed")
-        self.assertEqual(old.read_text(), "stale")
-        self.assertFalse(self.worktree_calls.exists())
-        reviewer = self.bridge_command("run-reviewer", self.reader_target, self.task("Check"))
-        self.assertEqual(reviewer.returncode, 75, reviewer.stderr)
-        self.assertFalse((self.reader_target / ".task-tmp").exists())
+        result = self.worker("unavailable", sid)
+        self.assertEqual((result["phase"], result["exit_code"], result["reason"], result["session_id"]),
+                         ("preflight", 75, "gateway_preflight_failed", sid))
+        self.assertFalse(result["can_retry_salvage"])
+        self.assertEqual(len(self.rpc("turn/start")), 1)
 
-    def test_resume_preflight_records_bound_session_and_previous_head(self):
-        sid = "04b1b4bd-6f40-47e5-a1f7-462a0f2678dc"
-        expected = "b" * 40
-        self.env["TEST_WT_META"] = json.dumps({
-            **json.loads(self.env["TEST_WT_META"]), "expected_head_sha": expected, "codex_session_id": sid,
-        })
-        path, dispatch = self.dispatch(kind="continuation", codex_session_id=sid, expected_head_sha=expected)
-        (self.root / "gateway-unhealthy").touch()
-        run = self.bridge_command("resume-worker", "sol", sid, self.target, path)
-        self.assertEqual(run.returncode, 75, run.stderr)
-        self.assert_anomaly(dispatch["dispatch_id"], "preflight", "gateway_preflight_failed", sid,
-                            previous_head_sha=expected, salvaged_head_sha=expected)
-
-    def test_turn_persists_session_before_salvaging_and_accepts_both_output_contracts(self):
-        path, dispatch = self.dispatch()
-        (self.root / "structured-network").touch()
-        self.env["CODEX_MAX_CONSEC_NET_ERRS"] = "2"
-        head = "b" * 40
-        for rc, payload, count, rejected in (
-            (64, "USAGE", 0, "salvage_not_available"),
-            (0, {"salvaged_count": 2, "salvaged_head_sha": head, "rejected_reason": ""}, 2, ""),
-            (0, {"salvaged_commit_count": 1, "salvaged_head_sha": head, "salvage_rejected_reason": "scope"}, 1, "scope"),
-        ):
-            with self.subTest(rc=rc, payload=payload):
-                self.env.update(TEST_SALVAGE_RC=str(rc), TEST_SALVAGE_RESULT=json.dumps(payload))
-                run = self.bridge_command("run-worker", "sol", self.target, path)
-                self.assertEqual(run.returncode, 75, run.stderr)
-                self.assertNotIn("USAGE: old worktree helper", run.stderr)
-                sid = self.session()
-                self.assert_anomaly(dispatch["dispatch_id"], sid=sid, salvaged_commit_count=count,
-                                    salvaged_head_sha=head if count else BASE_SHA, salvage_rejected_reason=rejected)
-                invoked = json.loads(self.worktree_calls.read_text().splitlines()[-1])
-                self.assertEqual((invoked["action"], invoked["session"]), ("salvage-steps", sid))
-                self.assertEqual((invoked["repo"], invoked["wt"]), (str(self.host_repo), str(self.target)))
-                self.assertEqual(invoked["dispatch"]["dispatch_id"], dispatch["dispatch_id"])
-
-    def test_plain_turn_records_anomaly_without_salvage_and_success_clears_it(self):
-        self.env["CODEX_IDLE_TIMEOUT_SEC"] = "0.2"
+    def test_pool_interruption_preserves_session_and_allows_resume(self):
+        self.env.update(CODEX_IDLE_TIMEOUT_SEC="0.3")
         run = self.worker("watchdog idle")
-        self.assertEqual(run.returncode, 75, run.stderr)
-        self.assert_anomaly(reason="idle_timeout", sid=self.session())
-        self.assertFalse(self.worktree_calls.exists())
-        run = self.worker("hello")
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertFalse(self.anomaly.exists())
+        self.assertEqual((run["exit_code"], run["reason"]), (75, "idle_timeout"), run)
+        self.assertTrue(run["can_retry_salvage"])
+        sid = run["session_id"]
+        self.assertTrue(sid)
+        self.env["CODEX_IDLE_TIMEOUT_SEC"] = "4"
+        resumed = self.worker("hello", sid)
+        self.assertTrue(resumed["ok"], resumed)
+        self.assertEqual(resumed["session_id"], sid)
 
     def test_fallback_turn_propagates_supervisor_reason(self):
         (self.root / "rpc-disabled").touch()
         (self.root / "exec-network").touch()
         self.env["CODEX_MAX_CONSEC_NET_ERRS"] = "2"
         run = self.worker("check")
-        self.assertEqual(run.returncode, 75, run.stderr)
-        self.assert_anomaly(sid=self.session())
-        self.assertFalse(self.worktree_calls.exists())
-
-    def test_salvaged_tip_accepts_zero_delta_continuation_through_receipt_validation(self):
-        repo = self.task_tmp / "step-repo.git"
-        subprocess.run(["git", "init", "--bare", str(repo)], check=True, capture_output=True)
-
-        def git(*args, input=None):
-            return subprocess.check_output(
-                ["git", f"--git-dir={repo}", "-c", "user.name=BBX Test", "-c", "user.email=bbx@example.test", *args],
-                input=input, text=True,
-            ).strip()
-
-        tree = git("mktree", input="")
-        expected = git("commit-tree", tree, "-m", "Salvaged step")
-        git("update-ref", "refs/heads/step", expected)
-        sid = "04b1b4bd-6f40-47e5-a1f7-462a0f2678dc"
-        self.env["TEST_WT_META"] = json.dumps({
-            **json.loads(self.env["TEST_WT_META"]), "expected_head_sha": expected, "codex_session_id": sid,
-        })
-        path, _ = self.dispatch(kind="continuation", codex_session_id=sid, expected_head_sha=expected)
-        receipt = {**legacy_receipt(), "head_sha": expected, "commits": [], "evidence": "", "assumptions": []}
-        del receipt["risks"]
-        (self.root / "receipt-fixture.json").write_text(json.dumps(receipt))
-        run = self.bridge_command("resume-worker", "sol", sid, self.target, path)
-        self.assertEqual(run.returncode, 0, run.stderr)
-        summary = json.loads(run.stdout)
-        self.assertEqual((summary["status"], summary["head_sha"], summary["git_stat"]),
-                         ("completed", expected, "0 files changed"))
-        self.assertEqual(json.loads((self.task_tmp / "receipt.json").read_text()), receipt)
-        self.assertFalse(self.worktree_calls.exists())
-
-        git("update-ref", "-d", "refs/heads/step")
-        run = self.bridge_command("resume-worker", "sol", sid, self.target, path)
-        self.assertEqual(run.returncode, 64, run.stderr)
-        self.assertEqual(json.loads(self.worktree_calls.read_text())["action"], "import-steps")
-
-        advanced = git("commit-tree", tree, "-p", expected, "-m", "Complete remaining work")
-        git("update-ref", "refs/heads/step", advanced)
-        subprocess.run(["git", "-C", str(self.host_repo), "init", "--bare"], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(self.host_repo), "fetch", str(repo), "refs/heads/step"],
-                       check=True, capture_output=True)
-        self.env["TEST_IMPORT_TIP"] = advanced
-        receipt.update(head_sha=advanced, commits=[{"sha": advanced, "role": "worker", "summary": "Complete work"}])
-        (self.root / "receipt-fixture.json").write_text(json.dumps(receipt))
-        run = self.bridge_command("resume-worker", "sol", sid, self.target, path)
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(json.loads(run.stdout)["head_sha"], advanced)
-        self.assertEqual([json.loads(line)["action"] for line in self.worktree_calls.read_text().splitlines()],
-                         ["import-steps", "import-steps"])
+        self.assertEqual((run["exit_code"], run["reason"]), (75, "upstream_network_errors"), run)
+        self.assertTrue(run["session_id"])
+        self.assertTrue(run["can_retry_salvage"])
 
 
 class TestBridgeLineBudget(unittest.TestCase):

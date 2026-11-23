@@ -1,7 +1,7 @@
 """Offline tests for bounded, local-only V8 runtime diagnostics."""
 
 import asyncio
-from contextlib import asynccontextmanager, redirect_stderr
+from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -21,6 +21,8 @@ RUNTIME = PLUGIN / "runtime"
 SCRIPTS = PLUGIN / "scripts"
 sys.path[:0] = [str(RUNTIME), str(SCRIPTS)]
 
+import bbx
+import bbx_adapters as adapters
 import bbx_codex_pool as pool
 import bbx_pool_bridge as bridge
 from bbx_hook_events import classify_bridge_outcome, classify_post_tool
@@ -386,56 +388,75 @@ class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
             if expected:
                 self.assert_local_only(event, expected)
 
-    def test_shell_logs_worker_reviewer_plan_preflight_and_review_isolation(self):
-        plugin_dir = self.root / "plugin"
-        runtime = plugin_dir / "runtime"
-        runtime.mkdir(parents=True)
-        (plugin_dir / "scripts").symlink_to(SCRIPTS)
-        (runtime / "bbx_flock.py").symlink_to(RUNTIME / "bbx_flock.py")
-        target, prompt = self.root / "target", self.root / "prompt.md"
-        target.mkdir()
-        prompt.write_text("review this")
-        fake_bridge = self.script("fake-bridge", (
-            "import os, runpy, sys\n"
-            "from pathlib import Path\n"
-            "if sys.argv[1] == '--codex':\n"
-            "    Path(sys.argv[sys.argv.index('--cwd') + 1], 'changed').touch()\n"
-            "else:\n"
-            "    if os.environ.get('TEST_LOG_FAIL'): sys.exit(99)\n"
-            f"    path = {str(RUNTIME / 'bbx_pool_bridge.py')!r}\n"
-            "    sys.path.insert(0, str(Path(path).parent))\n"
-            "    runpy.run_path(path, run_name='__main__')\n"
-        ))
-        fixture = runtime / "codex-bridge.sh"
-        injection = '''
-require_codex_exe() { CODEX_EXE=unused; }
-resolve_verified_wt_meta() { printf '%s\\n' '{}'; }
-prepare_gateway_and_codex_home() {
-  PREFLIGHT_REASON="private-preflight-root"
-  return "${TEST_PREFLIGHT_RC:-0}"
-}
-'''
-        source = (RUNTIME / fixture.name).read_text()
-        source = source.replace('POOL_BRIDGE="$SCRIPT_DIR/bbx_pool_bridge.py"', f'POOL_BRIDGE="{fake_bridge}"')
-        fixture.write_text(source.replace('\ncase "$MODE" in\n', injection + '\ncase "$MODE" in\n', 1))
-        with patch.dict(os.environ, {"TEST_PREFLIGHT_RC": "75"}):
-            for command in (("run-worker", "sol"), ("run-reviewer",), ("run-plan-audit",)):
-                process = self.run_cli("sh", fixture, *command, target, prompt)
-                self.assertEqual(process.returncode, 75, process.stderr)
-        process = self.run_cli("sh", fixture, "run-reviewer", target, prompt)
-        self.assertEqual(process.returncode, 78, process.stderr)
-        self.assertIn("REVIEW_BLOCKED", process.stderr)
+    def review_cli(self, repo, prompt, *options):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            rc = bbx.main(["review", str(repo), "--prompt", str(prompt), *map(str, options)])
+        return rc, json.loads(output.getvalue())
+
+    def init_review_repo(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        tracked, prompt = repo / "tracked.txt", self.root / "prompt.md"
+        tracked.write_text("original\n")
+        prompt.write_text("Review the tracked file.")
+        for args in (("init", "--template="), ("add", tracked.name),
+                     ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                      "commit", "-qm", "Baseline")):
+            result = self.run_cli("git", "-C", str(repo), *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        return repo, tracked, prompt
+
+    def test_v9_logs_worker_reviewer_and_plan_preflight(self):
+        repo, _, prompt = self.init_review_repo()
+        worker = self.root / "worker"
+        worker.mkdir()
+        executable = self.script("codex", "raise SystemExit(0)\n")
+        failure = adapters._PreflightError("gateway_preflight_failed", "private-preflight-root")
+        with (patch.dict(os.environ, CODEX_BIN=str(executable)),
+              patch.object(adapters, "_gateway_preflight", side_effect=failure),
+              patch.object(adapters.bbx_codex_pool, "run_request") as dispatch):
+            turn = adapters.run_turn(adapters.TurnRequest("codex", "sol", str(worker), str(repo), "Check"))
+            self.assertEqual((turn.ok, turn.phase, turn.exit_code), (False, "preflight", 75))
+            self.assertEqual(turn.detail, "private-preflight-root")
+            for role in ("reviewer", "plan-audit"):
+                with self.subTest(role=role):
+                    rc, outcome = self.review_cli(repo, prompt, "--mode", role)
+                    self.assertEqual((rc, outcome["phase"], outcome["exit_code"]), (1, "preflight", 75))
+                    self.assertEqual(outcome["detail"], "private-preflight-root")
+            dispatch.assert_not_called()
         events = self.local_events()
-        self.assertEqual([(e["action"], e["exit_code"]) for e in events], [
-            ("sol_worker_run", 75), ("reviewer_run", 75), ("plan_audit_run", 75), ("reviewer_run", 78),
-        ])
-        for event in events[:3]:
-            self.assert_local_only(event, "preflight: private-preflight-root")
-        self.assert_local_only(events[-1], "REVIEW_BLOCKED")
-        with patch.dict(os.environ, {"TEST_PREFLIGHT_RC": "71", "TEST_LOG_FAIL": "1"}):
-            process = self.run_cli("sh", fixture, "run-plan-audit", target, prompt)
-        self.assertEqual(process.returncode, 71, process.stderr)
-        self.assertEqual(self.local_events(), events)
+        self.assertEqual([(e["action"], e["exit_code"]) for e in events],
+                         [("sol_worker_run", 75), ("reviewer_run", 75), ("plan_audit_run", 75)])
+        for event in events:
+            self.assert_local_only(event, "gateway_preflight_failed")
+
+    def test_v9_review_warns_on_concurrent_tracked_change_and_preserves_output(self):
+        repo, tracked, prompt = self.init_review_repo()
+        executable = self.script("codex", "raise SystemExit(0)\n")
+        out = self.root / "review.md"
+        session = "04b1b4bd-6f40-47e5-a1f7-462a0f2678dc"
+        final = "The review completed.\n"
+
+        def respond(config, codex, home, request):
+            self.assertEqual(request["role"], "reviewer")
+            self.assertEqual(request["cwd"], str(repo))
+            changed = self.run_cli(sys.executable, "-B", "-c",
+                                   "import sys; from pathlib import Path; Path(sys.argv[1]).write_text('edited')",
+                                   tracked)
+            self.assertEqual(changed.returncode, 0, changed.stderr)
+            return {"status": 0, "session_id": session, "final": final}
+
+        with (patch.dict(os.environ, CODEX_BIN=str(executable)),
+              patch.object(adapters, "_gateway_preflight", return_value={}),
+              patch.object(adapters, "prepare_home", return_value=self.home),
+              patch.object(adapters.bbx_codex_pool, "run_request", side_effect=respond)):
+            rc, result = self.review_cli(repo, prompt, "--out", out)
+        self.assertEqual((rc, result["exit_code"], result["session_id"]), (0, 0, session))
+        self.assertEqual(result["warning"], {"reason": "REVIEW_TREE_CHANGED", "paths": [tracked.name]})
+        self.assertEqual(result["raw_text"], final)
+        self.assertEqual(out.read_text(), final)
+        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
 
 
 class TestGatewayDiagnostics(Scratch, unittest.IsolatedAsyncioTestCase):
