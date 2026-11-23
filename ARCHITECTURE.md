@@ -27,7 +27,7 @@ flowchart LR
 | `codex-pool-probe` | 按需常驻 `app-server` 复用会话、工具感知空闲看门狗与盒内验证子代理审批继承，支持 `sol / astra / reviewer / plan-audit` 及自由 `--model` 选模 | 不接管代理出站选路、不因静默单测误杀在途工具 | `适配器回合请求 -> 结构化回执/审查正文与本轮模型指标` |
 | `bbx-squad-lead-agent` | 按需上场的磁盘现场接盘与陌生模块探路专家：接管 `SPEC_INCOMPLETE`、中断、越界与验测失败切片并完成续跑、重铸或 `stage` | 常规齐单切片零介入、严禁亲手代改业务源码、严禁越权改 `verify_cmd` 或调用 `merge-main` | `失败/陌生切片现场 -> 修复交付 + staged_oid` |
 | `lifecycle-telemetry-hook` | 由 `plugin_hook.py`、`bbx_hook_events.py` 与 `telemetry_store.py` 认证根会话与子代理锁、落地首尾双锚点 Autopilot（`PreInvocation` 提示 + 推荐项短路放行 + 尾锚点人工确认）并记录遥测 | `paused` 仅停采常规结果遥测，凭据与宿主机越权硬拦截始终生效 | `会话 / 工具事件 -> 放行或拦截 + events/*.jsonl` |
-| `bbx-control-panel` | 常驻 `BBX Control` 侧车与 `/bbx-panel`、`/bbx-auto`、`/bbx-map`：由 `bbx_ctl.py` 提供二态启停与 Autopilot 开关，由 `bbx_atlas.py`、`atlas_interfaces.py` 与 `atlas_view.js` 生成拓扑活地图与按需接口复用提醒 | 不改写宿主 `config.json`、不在 5 秒轮询热路径做重扫描、不外泄完整本地路径 | `侧车 / 斜杠指令 -> workspace_state.json + 拓扑接口视图` |
+| `bbx-control-panel` | 常驻 `BBX Control` 侧车与 `/bbx-panel`、`/bbx-auto`、`/bbx-map`：由 `bbx_ctl.py` 提供二态启停与 Autopilot 开关，由 `atlas_rows.py`、`bbx_atlas.py`、`atlas_interfaces.py` 与 `atlas_view.js` 生成拓扑活地图与按需接口复用提醒 | 不改写宿主 `config.json`、不在 5 秒轮询热路径做重扫描、不外泄完整本地路径 | `侧车 / 斜杠指令 -> workspace_state.json + 拓扑接口视图` |
 | `codex-net-gateway` | 双回环口同协议探测 `SG/AU` 地域围栏、代次锁防竞态与 `SOCKS5h` 域名隧道转发 | 不解密 TLS、不放行明文 HTTP 或裸 IP / Fake-IP | `Codex CLI / Desktop -> 合规 SG/AU 代理上游` |
 | `desktop-proxy-switcher` | 母仓同源纳管、WAL + CAS 修订号事务切换、暂存编译重签安装桌面 `.app` | 不继承危险 `NO_PROXY`、不原位篡改签名包体 | `桌面交互 -> ~/.codex/.env + 网关选路策略` |
 | `plugin-release-publisher` | 从母仓 `main` 导出 `chmod a-w` 只读快照、强验三份规则白名单、切前排空旧池、原子切换全局软链、全链路失败回滚并支持 `--rollback <sha>` | 严禁从脏树或非 `main` 分支发布 | `母仓 refs/heads/main -> ~/.gemini/config/plugins/codex-blackbox` |
