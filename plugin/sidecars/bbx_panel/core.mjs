@@ -121,7 +121,9 @@ export function handleStatus(data = {}, fallbackConv = '') {
     const convId = resolveConvId(data, fallbackConv);
     const args = ws ? ['status', '--workspace', ws] : ['status', '--no-workspace'];
     if (convId) args.push('--conversation-id', convId);
-    return { ok: true, status: runBbxCtl(args) };
+    const status = runBbxCtl(args);
+    delete status.atlas_modules;
+    return { ok: true, status };
   } catch {
     return { ok: false, error: 'STATUS_QUERY_FAILED' };
   }

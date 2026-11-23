@@ -764,7 +764,18 @@ def collect_status(
     smtp_ready = bool((cfg.get("SMTP_HOST") or "").strip() and (cfg.get("ALERT_TO_EMAIL") or "").strip())
 
     # UI 全面静默：异常工单不再暴露到日常面板，由后台邮件通知 + 专用排障会话/自动化集中处理
-    atlas_modules = parse_workspace_atlas(ws_real) if has_ws else []
+    raw_modules = parse_workspace_atlas(ws_real)
+    atlas_graph = bbx_atlas.build_atlas_graph(ws_real, raw_modules) if has_ws else bbx_atlas.empty_graph()
+    atlas_modules = [
+        {
+            "module_id": bbx_atlas._safe_text(row["module_id"], 64, ws_real),
+            "status": bbx_atlas._safe_text(row["status"], 32, ws_real),
+            "only_does": bbx_atlas._safe_text(row["only_does"], 160, ws_real),
+            "never_does": bbx_atlas._safe_text(row["never_does"], 160, ws_real),
+            "flow": bbx_atlas._safe_text(row["flow"], 160, ws_real),
+        }
+        for row in raw_modules
+    ]
     status: Dict[str, Any] = {
         "has_workspace": has_ws,
         "workspace_name": (os.path.basename(ws_real) or "workspace") if has_ws else "未绑定项目文件夹",
@@ -782,7 +793,7 @@ def collect_status(
         "uncertain_count": 0,
         "open_tickets": [],
         "atlas_modules": atlas_modules,
-        "atlas_graph": bbx_atlas.build_atlas_graph(ws_real, atlas_modules) if has_ws else bbx_atlas.empty_graph(),
+        "atlas_graph": atlas_graph,
         "slash_commands": SLASH_COMMANDS,
         "ui_prefs": load_ui_prefs(),
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),

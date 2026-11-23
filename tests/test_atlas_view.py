@@ -173,6 +173,12 @@ class PaneSnapshotTests(unittest.TestCase):
         self.assertIs(self.ctl("status")["autopilot"], False)
 
     def test_autopilot_route_and_live_switch(self):
+        private_path = str(self.root / "live-atlas-input")
+        (self.workspace / "worker.py").touch()
+        subprocess.run(["git", "-C", str(self.workspace), "add", "worker.py"], check=True, capture_output=True)
+        (self.workspace / "ARCHITECTURE.md").write_text(
+            f"| demo | ready | Reads `{private_path}` using `worker.py` | none | local |\n", encoding="utf-8",
+        )
         script = r"""
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -205,6 +211,12 @@ function post(path, body) {
   return routes.get(path).handler(body);
 }
 const workspaceUri = process.argv[2];
+const status = post('/api/status', { workspaceUri });
+assert.equal(status.ok, true);
+assert.deepEqual(status.status.atlas_graph.nodes.map(({ label }) => label), ['demo']);
+assert.equal(Object.hasOwn(status.status, 'atlas_modules'), false);
+assert.ok(!JSON.stringify(status).includes(process.argv[3]));
+
 const autopilot = (state) => post('/api/autopilot', { workspaceUri, state });
 assert.deepEqual(autopilot('bad'), { ok: false, error: 'INVALID_AUTOPILOT_STATE' });
 assert.deepEqual(post('/api/autopilot', {}), { ok: false, error: 'NO_ACTIVE_WORKSPACE' });
@@ -277,7 +289,7 @@ assert.deepEqual(requests.filter(({ path }) => path === '/api/autopilot'), ['on'
 """
         result = subprocess.run(
             ["node", "--experimental-vm-modules", "--input-type=module", "-e", script,
-             PANEL_MAIN.as_uri(), self.workspace.as_uri()],
+             PANEL_MAIN.as_uri(), self.workspace.as_uri(), private_path],
             env=self.env, capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -286,11 +298,31 @@ assert.deepEqual(requests.filter(({ path }) => path === '/api/autopilot'), ['on'
         self.assertIs(status["paused"], True)
 
     def test_render_ui_inlines_renderer_without_workspace_paths_or_redundant_data(self):
-        (self.workspace / "ARCHITECTURE.md").write_text("| demo | ready | Parses files | Publishes nothing | Input |\n")
+        private_input = str(self.root / "private-input")
+        private_output = r"C:\private\atlas-output"
+        private_flow = str(self.workspace / "private-flow")
+        private_label = "/local/module-label"
+        private_status = "/local/module-status"
+        description = f"Parses `{private_input}`. " + "Dispatches jobs. " * 12
+        (self.workspace / "worker.py").write_text("", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.workspace), "add", "worker.py"], check=True, capture_output=True)
+        (self.workspace / "ARCHITECTURE.md").write_text(
+            f"| demo | ready | {description}`worker.py` | Publishes nothing to `{private_output}` | "
+            f"Input `{private_flow}` |\n| auxiliary {private_label} | {private_status} | none | none | local |\n",
+            encoding="utf-8",
+        )
         self.ctl("autopilot", "--state", "on")
         inline, pane = (self.root / name for name in ("inline.html", "pane.html"))
         status = self.ctl("render-ui", "--inline-out", str(inline), "--pane-out", str(pane))["status"]
-        self.assertEqual(status["atlas_modules"][0]["module_id"], "demo")
+        primary, auxiliary = status["atlas_modules"]
+        self.assertEqual((primary["module_id"], primary["status"]), ("demo", "ready"))
+        self.assertEqual(len(primary["only_does"]), 160)
+        self.assertEqual((auxiliary["module_id"], auxiliary["status"]), ("auxiliary", ""))
+        node, = status["atlas_graph"]["nodes"]
+        self.assertEqual(node["label"], "demo")
+        self.assertFalse(node["unmapped"])
+        for path in (private_input, private_output, private_flow, private_label, private_status):
+            self.assertNotIn(json.dumps(path)[1:-1], json.dumps(status))
         self.assertIs(status["autopilot"], True)
 
         html = pane.read_text(encoding="utf-8")
@@ -301,6 +333,8 @@ assert.deepEqual(requests.filter(({ path }) => path === '/api/autopilot'), ['on'
         for snapshot in (html, inline.read_text(encoding="utf-8")):
             self.assertNotIn(str(self.workspace), snapshot)
             data = json.loads(snapshot.split("const S = ", 1)[1].splitlines()[0].removesuffix(";"))
+            for path in (private_input, private_output):
+                self.assertNotIn(json.dumps(path)[1:-1], json.dumps(data))
             self.assertIs(data["autopilot"], True)
             self.assertNotIn("atlas_modules", data)
             self.assertNotIn("open_tickets", data)
