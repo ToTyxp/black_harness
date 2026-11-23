@@ -240,6 +240,11 @@ class TestIsolation(unittest.TestCase):
         codex.mkdir()
         for name in ("auth.json", "version.json", "models_cache.json", ".env"):
             (codex / name).write_text(f"fixture {name}\n")
+        try:
+            (codex / "auth.json").read_bytes()
+        except PermissionError:
+            self.skipTest("当前沙箱禁止读取临时 auth.json 测试文件")
+
         source = self.root / "source"
         source.mkdir()
         env = {"BBX_FAKE_SCENARIO": "inherited"}
