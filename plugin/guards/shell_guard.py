@@ -26,6 +26,14 @@ _WRAPPERS = {"env", "command", "exec", "time", "nohup"}
 _GIT_VALUE_OPTIONS = {
     "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
 }
+_BBX_FILE_OPTIONS = {"--prompt", "--out", "--slices-file"}
+_BBX_PATH_OPTIONS = {"--repo", "--wt"} | _BBX_FILE_OPTIONS
+_BBX_OPTION_ALIASES = {"--repo-dir": "--repo", "--wt-dir": "--wt", "--worktree": "--wt"}
+_BBX_VALUE_OPTIONS = _BBX_PATH_OPTIONS | _BBX_OPTION_ALIASES.keys() | {
+    "--note", "--findings", "--reason", "--backend", "--tier", "--mode", "--model", "--effort",
+    "--session", "--expect-round", "--branch", "--goal", "--run-id", "--slices", "--patch",
+}
+_BBX_PLAN_FLAGS = {"--plan", "--plan-audit"}
 
 
 def expand_path(path: str) -> str:
@@ -175,7 +183,11 @@ def _literal_words(source, home):
     words = []
     for token in _TOKEN.finditer(source):
         raw = token[0]
-        if token.lastgroup != "word" or re.search(r"[$`\\*?\[\]{}]", raw):
+        if token.lastgroup != "word" or re.search(r"[$`\\]", raw):
+            return []
+        # Preserve double-quoted fragments so embedded apostrophes cannot mask shell metacharacters.
+        outside_single_quotes = re.sub(r"('[^']*')|\"[^\"]*\"", lambda m: "" if m[1] else m[0], raw)
+        if re.search(r"[*?\[\]{}]", outside_single_quotes):
             return []
         value = _word(raw)
         words.append(home_path(value, home) if raw.startswith("~/") else value)
@@ -222,9 +234,8 @@ def is_trusted_coordinator_bbx_command(source: str, cwd: str, *, home=None) -> b
     )
 
 
-def _bbx_path_options(args):
-    """Read both long-option forms, including prefixes argparse may accept."""
-    known = {"repo": ("--repo", "--repo-dir"), "wt": ("--wt", "--wt-dir", "--worktree")}
+def bbx_command_operands(args, *, allow_abbreviations=False):
+    """Read BBX long options and leave only positional operands."""
     selected = {}
     positionals = []
     tokens = iter(args)
@@ -237,12 +248,23 @@ def _bbx_path_options(args):
             if not option.startswith("-"):
                 positionals.append(arg)
             continue
-        slot = next((key for key, flags in known.items() if any(flag.startswith(option) for flag in flags)), None)
-        if slot is not None:
-            value = value if equal else next(tokens, "")
-            if slot in selected or not value or value.startswith("-"):
+        if option in _BBX_PLAN_FLAGS and not equal:
+            selected[option] = True
+            continue
+        slot = _BBX_OPTION_ALIASES.get(option, option) if option in _BBX_VALUE_OPTIONS else None
+        if slot is None and allow_abbreviations:
+            matches = {_BBX_OPTION_ALIASES.get(flag, flag) for flag in _BBX_VALUE_OPTIONS if flag.startswith(option)}
+            if len(matches) > 1:
                 return None, []
-            selected[slot] = value
+            slot = next(iter(matches), None)
+        if slot is None:
+            continue
+        value = value if equal else next(tokens, None)
+        if value is None or (not equal and value.startswith("--")):
+            return None, []
+        if slot in _BBX_PATH_OPTIONS and (slot in selected or not value or value.startswith("-")):
+            return None, []
+        selected[slot] = value
     return selected, positionals
 
 
@@ -284,16 +306,24 @@ def locked_bbx_command_denial(source, cwd, lock, *, home=None):
     repo, wt, cwd = map(os.path.realpath, (repo, wt, cwd))
     if cwd not in {repo, wt}:
         return "BBX command cwd differs from the locked repository and worktree."
-    selected, positionals = _bbx_path_options(args)
-    if selected is None or any(
-        os.path.realpath(os.path.join(cwd, path)) != {"repo": repo, "wt": wt}[slot]
-        for slot, path in selected.items()
+    selected, positionals = bbx_command_operands(args, allow_abbreviations=True)
+    if selected is None:
+        return "BBX command has ambiguous or missing option values."
+
+    def resolve(path):
+        return os.path.realpath(os.path.join(cwd, home_path(path, home)))
+
+    supplied_repo = selected.get("--repo")
+    if supplied_repo is None and subcommand != "probe":
+        supplied_repo = positionals[0] if positionals else ""
+    if (supplied_repo is not None and (not supplied_repo or resolve(supplied_repo) != repo)) or (
+        "--wt" in selected and resolve(selected["--wt"]) != wt
     ):
         return "BBX repository or worktree argument differs from the lock."
-    for item in positionals:
-        resolved = os.path.realpath(os.path.join(cwd, item))
-        if (os.path.isabs(item) or os.path.isdir(resolved)) and resolved not in {repo, wt}:
-            return "BBX positional path differs from the locked repository and worktree."
+    for option in _BBX_FILE_OPTIONS & selected.keys():
+        path = resolve(selected[option])
+        if not any(within(path, root) for root in (repo, wt)):
+            return "BBX file argument leaves the locked repository and worktree."
     return ""
 
 

@@ -7,7 +7,7 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from guards.shell_guard import extract_script_command
+from guards.shell_guard import bbx_command_operands, extract_script_command
 
 VALID_COMPONENTS = {
     "plugin_hook", "codex_bridge", "worktree", "verify_module", "assemble_candidate",
@@ -188,19 +188,17 @@ def post_tool_diagnostic(response):
 
 def _classify_bbx_command(argv):
     subcommand = argv[1] if len(argv) > 1 else ""
-    options = argv[2:]
+    options, _ = bbx_command_operands(argv[2:])
+    options = options or {}
     if subcommand == "run":
-        backend = next((arg for arg in options if arg in ("sol", "astra")), "sol")
-        for index, arg in enumerate(options):
-            option, equal, value = arg.partition("=")
-            if option in ("--backend", "--model"):
-                backend = value if equal else next(iter(options[index + 1:index + 2]), "")
-                break
-        if backend in ("sol", "astra"):
-            return "codex_bridge", f"{backend}_worker_run"
+        backend = options.get("--backend", options.get("--model", "codex"))
+        tier = options.get("--tier", "sol" if backend == "codex" else backend)
+        if backend in ("codex", "sol", "astra") and tier in ("sol", "astra"):
+            return "codex_bridge", f"{tier}_worker_run"
     if subcommand in ("review", "plan-audit", "run-plan-audit"):
-        action = "plan_audit_run" if subcommand != "review" or {"--plan", "--plan-audit"} & set(options) else "reviewer_run"
-        return "codex_bridge", action
+        if subcommand != "review" or options.get("--mode") == "plan-audit" or {"--plan", "--plan-audit"} & options.keys():
+            return "codex_bridge", "plan_audit_run"
+        return "codex_bridge", "reviewer_run"
     if subcommand == "probe":
         return "codex_bridge", "pool_probe"
     return "worktree", {

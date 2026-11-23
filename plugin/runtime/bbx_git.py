@@ -101,7 +101,7 @@ def imported_ref(run_id: str, slice_id: str) -> str:
     return f"{IMPORTED_REF_PREFIX}/{ledger._identifier(run_id)}/{ledger._identifier(slice_id)}"
 
 
-def branch_ref(repo: Path, branch: str) -> str:
+def branch_ref(repo: Path | str, branch: str) -> str:
     short = branch.removeprefix("refs/heads/")
     if short.casefold() == "main":
         _reject("MAIN_BRANCH_DENY", "A child or worker target must be a branch other than main")
@@ -138,7 +138,7 @@ def _managed_child(repo, ref, path):
     return None
 
 
-def child_create(repo: Path, branch: str) -> Dict[str, Any]:
+def child_create(repo: Path | str, branch: str) -> Dict[str, Any]:
     """Create or reuse isolated child worktree on feat/*; returns {child_wt, branch, target_ref, base_sha}."""
     repo = _primary(repo)
     ref = branch_ref(repo, branch)
@@ -230,7 +230,7 @@ def _install_wrapper(wt):
 
 
 def create_slice_clone(
-    repo: Path,
+    repo: Path | str,
     *,
     run_id: str,
     slice_id: str,
@@ -272,7 +272,7 @@ def create_slice_clone(
 
 
 def update_step_round_config(
-    wt: Path,
+    wt: Path | str,
     *,
     run_id: str,
     slice_id: str,
@@ -280,6 +280,7 @@ def update_step_round_config(
     scope: Dict[str, Any],
 ) -> None:
     """Write active round metadata into step-repo.git/config and atomically sync .task-tmp/scope.json."""
+    wt = Path(wt)
     for value in (run_id, slice_id, round_id):
         ledger._identifier(value)
     git_fence.validate_scope(scope)
@@ -290,9 +291,9 @@ def update_step_round_config(
 
 
 @contextmanager
-def locked_step_repo(wt: Path, *, blocking: bool = True) -> Iterator[Path]:
+def locked_step_repo(wt: Path | str, *, blocking: bool = True) -> Iterator[Path]:
     """Short-lived exclusive flock over <wt>/.task-tmp/step-repo.git."""
-    with _locked_step_repo(wt, blocking=blocking) as step_git:
+    with _locked_step_repo(Path(wt), blocking=blocking) as step_git:
         yield step_git
 
 
@@ -309,7 +310,8 @@ def _locked_step_repo(wt, *, blocking=True, create=True):
         yield step_git
 
 
-def step_tip(step_git: Path) -> str:
+def step_tip(step_git: Path | str) -> str:
+    step_git = Path(step_git)
     _check_object_store(step_git)
     tip = schema._git_ref_oid(str(step_git), STEP_REF, is_bare=True)
     if not schema.HEX40_RE.fullmatch(tip) or _git_text(step_git, "cat-file", "-t", tip) != "commit":
@@ -317,8 +319,9 @@ def step_tip(step_git: Path) -> str:
     return tip
 
 
-def check_clean_against_step_tip(wt: Path, step_git: Path) -> List[str]:
+def check_clean_against_step_tip(wt: Path | str, step_git: Path | str) -> List[str]:
     """Verify no uncommitted tracked or untracked source changes exist relative to step_tip."""
+    wt, step_git = Path(wt), Path(step_git)
     if (wt / ".git").is_symlink() or not (wt / ".git").is_dir():
         _reject("WORKER_PATH_DENY", "Worker clone must have its own Git directory")
     flags = ("--no-optional-locks", "-c", "core.fsmonitor=false")
@@ -338,8 +341,8 @@ def check_clean_against_step_tip(wt: Path, step_git: Path) -> List[str]:
 
 
 def import_and_audit_round(
-    repo: Path,
-    wt: Path,
+    repo: Path | str,
+    wt: Path | str,
     *,
     run_id: str,
     slice_id: str,
@@ -363,6 +366,7 @@ def _audit_round(repo, wt, run_id, slice_id, round_id, base, expected, scope, *,
     result = dict(ok=False, pinned_oid=None, delta_commits=[], full_commits=[], touched_paths=[],
                   violations=[], dirty_paths=[], smell_warnings=[])
     try:
+        repo, wt = Path(repo), Path(wt)
         _oid(base)
         _oid(expected)
         git_fence.validate_scope(scope)
@@ -398,8 +402,8 @@ def _audit_round(repo, wt, run_id, slice_id, round_id, base, expected, scope, *,
 
 
 def salvage_step_commits(
-    repo: Path,
-    wt: Path,
+    repo: Path | str,
+    wt: Path | str,
     *,
     run_id: str,
     slice_id: str,
@@ -480,7 +484,7 @@ def _verify_profile(repo, writable):
     basenames = "|".join(re.escape(name) for name in sorted(CREDENTIAL_BASENAMES)).replace(r"\.", "[.]")
     return (
         "(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n"
-        f"(allow file-write* (subpath {json.dumps(str(writable), ensure_ascii=False)}))\n"
+        f'(allow file-write* (subpath {json.dumps(str(writable), ensure_ascii=False)}) (literal "/dev/null"))\n'
         f'{paths}\n(deny file-read* (regex #"/({basenames})$"))\n'
     )
 
@@ -490,7 +494,7 @@ def _verify_was_vacuous(exit_code, output):
 
 
 def run_verified_sandbox_cmd(
-    repo: Path,
+    repo: Path | str,
     *,
     pinned_oid: str,
     verify_cmd: str,
@@ -498,8 +502,8 @@ def run_verified_sandbox_cmd(
 ) -> Dict[str, Any]:
     """Check out pinned_oid cleanly read-only and execute verify_cmd inside macOS sandbox-exec Seatbelt.
 
-    Denies host credentials & BBX internal roots, denies network, mounts checkout read-only with private writable TMPDIR,
-    and detects vacuous 0-test runs (e.g. unittest collecting 0 tests with rc=0).
+    Denies host credential, BBX internal and network access. The checkout is read-only.
+    Writes are allowed to private TMPDIR and /dev/null. Detects successful zero-test runs.
     Returns {ok, exit_code, vacuous, command, output_tail, reason}.
     """
     result = dict(ok=False, exit_code=1, vacuous=False, command=verify_cmd, output_tail="", reason="")
@@ -509,6 +513,7 @@ def run_verified_sandbox_cmd(
     if not isinstance(verify_cmd, str) or not verify_cmd.strip():
         return {**result, "reason": "EMPTY_VERIFY_COMMAND"}
     try:
+        repo = Path(repo)
         _oid(pinned_oid)
         if _git_text(repo, "cat-file", "-t", pinned_oid) != "commit":
             _reject("BAD_SHA", "Pinned verification object is not a commit")
@@ -564,7 +569,7 @@ def run_verified_sandbox_cmd(
     return result
 
 
-def pin_staged_ref(repo: Path, run_id: str, slice_id: str, pinned_oid: str) -> str:
+def pin_staged_ref(repo: Path | str, run_id: str, slice_id: str, pinned_oid: str) -> str:
     """Update refs/bbx/v9/staged/<run_id>/<slice_id> to pinned_oid and delete obsolete imported ref."""
     ref = staged_ref(run_id, slice_id)
     imported = imported_ref(run_id, slice_id)
@@ -583,8 +588,9 @@ def pin_staged_ref(repo: Path, run_id: str, slice_id: str, pinned_oid: str) -> s
     return ref
 
 
-def remove_clone(repo: Path, wt: Path) -> None:
+def remove_clone(repo: Path | str, wt: Path | str) -> None:
     """Safely remove managed worker clone directory."""
+    wt = Path(wt)
     _clone_binding(repo, wt)
     if not wt.exists():
         return
@@ -626,8 +632,9 @@ def _recast_notes(wt, base):
     return notes
 
 
-def recast_slice_clone(repo: Path, wt: Path, *, slice_id: str, base_sha: str) -> str:
+def recast_slice_clone(repo: Path | str, wt: Path | str, *, slice_id: str, base_sha: str) -> str:
     """Archive old step tip, reset clone cleanly to base_sha while preserving recast-notes.md & scope.json."""
+    wt = Path(wt)
     run_id, bound_slice = _clone_binding(repo, wt)
     if slice_id != bound_slice:
         _reject("WORKER_PATH_DENY", "Slice ID does not match clone")
@@ -678,7 +685,7 @@ def recast_slice_clone(repo: Path, wt: Path, *, slice_id: str, base_sha: str) ->
 
 
 def prepare_and_replay_batch(
-    repo: Path,
+    repo: Path | str,
     *,
     run_id: str,
     target_ref: str,
@@ -690,6 +697,8 @@ def prepare_and_replay_batch(
     Each slice item provides {slice_id, staged_oid, commits, touched_paths}.
     Returns {current_tip, landed_oid, commit_map: [{slice_id, source_oid, landed_oid}], slice_heads: {slice_id: oid}}.
     """
+    if not slices:
+        _reject("EMPTY_BATCH", "At least one staged slice is required to land a batch")
     ledger._identifier(run_id)
     _oid(base_sha)
     if branch_ref(repo, target_ref) != target_ref:
@@ -795,14 +804,14 @@ def _replay_commit(repo, tip, parent, commit):
     return _oid(os.fsdecode(oid).strip())
 
 
-def advance_target_branch(repo: Path, target_ref: str, expected_old: str, new_tip: str) -> None:
+def advance_target_branch(repo: Path | str, target_ref: str, expected_old: str, new_tip: str) -> None:
     """CAS-advance target_ref and fast-forward its checked-out child worktree cleanly."""
     if branch_ref(repo, target_ref) != target_ref:
         _reject("BAD_BRANCH", "Target must be a full branch ref")
     schema.advance_branch(str(repo), target_ref, _oid(expected_old), _oid(new_tip))
 
 
-def merge_child_to_main(repo: Path, branch: str, verified_sha: str, *, cleanup: bool = False) -> Dict[str, Any]:
+def merge_child_to_main(repo: Path | str, branch: str, verified_sha: str, *, cleanup: bool = False) -> Dict[str, Any]:
     """Pure fast-forward merge of verified_sha on feat/* into main; returns {main_before, main_after, target_ref}."""
     repo = _primary(repo)
     verified = _oid(verified_sha)
@@ -824,7 +833,7 @@ def merge_child_to_main(repo: Path, branch: str, verified_sha: str, *, cleanup: 
     return {"main_before": current, "main_after": verified, "target_ref": ref}
 
 
-def review_tracked_snapshot(repo: Path) -> Tuple[str, str]:
+def review_tracked_snapshot(repo: Path | str) -> Tuple[str, str]:
     """Return lightweight (git status --porcelain --untracked-files=normal, git diff --stat) snapshot."""
     return (
         os.fsdecode(_git_bytes(repo, "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal")),
@@ -854,7 +863,7 @@ def _clean_reclaimable_clone(repo, wt, step_git, state, reachable):
     return clone_head == pinned or reachable(clone_head)
 
 
-def gc_repo(repo: Path, *, apply: bool = False) -> Dict[str, Any]:
+def gc_repo(repo: Path | str, *, apply: bool = False) -> Dict[str, Any]:
     """Inventory (and optionally prune with --apply) idle, clean, safely reachable V9 clones and refs."""
     inventory = {"clones": [], "refs": [], "removed_clones": [], "removed_refs": []}
     heads = {

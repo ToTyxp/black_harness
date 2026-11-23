@@ -135,6 +135,38 @@ class LedgerTests(RepoFixture):
         self.assertFalse(missing)
         self.assertEqual(complete["scope"], self.scope)
 
+    def test_failed_round_preserves_slice_head_and_session(self):
+        rows = [
+            dict(type="run_created", run_id="run", planned_slices=["slice"], base_sha=self.base,
+                 target_ref="refs/heads/feat/test"),
+            dict(type="slice_created", slice_id="slice", wt_real=str(self.root / "wt"), session_id="session"),
+            dict(type="round_started", slice_id="slice", round_id="r1"),
+            dict(type="round_finished", slice_id="slice", round_id="r1", compaction_extensions=2),
+            dict(type="slice_staged", slice_id="slice", round_id="r1", staged_oid=self.base, touched_paths=[]),
+            dict(type="round_started", slice_id="slice", round_id="r2"),
+        ]
+        for empty_head in (None, ""):
+            with self.subTest(head_sha=empty_head):
+                failed = dict(type="round_finished", slice_id="slice", round_id="r2", head_sha=empty_head,
+                              session_id=None, compaction_extensions=None)
+                state = bbx_ledger.project_run([*rows, failed])["slices"]["slice"]
+                self.assertEqual(state["backend"], "codex")
+                self.assertEqual(state["head_sha"], self.base)
+                self.assertEqual(state["session_id"], "session")
+                self.assertEqual(state["compaction_extensions"], 2)
+                self.assertEqual(state["staged_oid"], self.base)
+                self.assertIsNone(state["active_round_id"])
+
+    def test_spec_omits_null_optional_fields_and_wraps_schema_errors(self):
+        spec = dict(intent="inspect", scope=self.scope, verify_cmd="true")
+        optional = dict.fromkeys(("context_refs", "objective", "acceptance", "disambiguation", "tradeoff_bias"))
+        self.assertEqual(bbx_ledger.validate_slice_spec({**spec, **optional}, require_runnable=True), (spec, []))
+        self.assertEqual(bbx_ledger.validate_slice_spec({})[1], ["intent", "scope", "verify_cmd"])
+        for invalid in ({"scope": []}, {"scope": None}, {"scope": {"allowed": []}}, {"context_refs": ["../repo"]}):
+            with self.subTest(invalid=invalid), self.assertRaises(bbx_ledger.LedgerError) as raised:
+                bbx_ledger.validate_slice_spec({**spec, **invalid})
+            self.assertEqual(raised.exception.code, "BAD_SLICE_SPEC")
+
 
 class SeatbeltTests(RepoFixture):
     @unittest.skipUnless(sys.platform == "darwin", "macOS Seatbelt is required")
@@ -149,7 +181,7 @@ class SeatbeltTests(RepoFixture):
         named_secret.write_text("synthetic auth")
         (self.repo / "source.txt").write_text("dirty caller content")
         script = """
-import errno, os, pathlib, socket, sys
+import errno, os, pathlib, socket, subprocess, sys
 def denied(action):
     try:
         action()
@@ -166,15 +198,17 @@ denied(lambda: source.write_text('edited'))
 tmp = pathlib.Path(os.environ['TMPDIR']) / 'probe'
 tmp.write_text('writable')
 assert tmp.read_text() == 'writable'
+subprocess.run([sys.executable, '-B', '-c', 'print("discarded")'],
+               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
     denied(lambda: listener.bind(('127.0.0.1', 0)))
 print('source readable, TMPDIR writable, and protected operations denied')
 """
         with patch.dict(os.environ, {"HOME": str(fake_home)}):
+            command = shlex.join([sys.executable, "-B", "-c", script, str(credentials),
+                                  str(config_secret), str(named_secret)])
             outcome = bbx_git.run_verified_sandbox_cmd(
-                self.repo, pinned_oid=self.base,
-                verify_cmd=shlex.join([sys.executable, "-B", "-c", script, str(credentials),
-                                       str(config_secret), str(named_secret)]),
+                str(self.repo), pinned_oid=self.base, verify_cmd=f"printf hello >/dev/null && {command}",
             )
         self.assertTrue(outcome["ok"], outcome)
         self.assertIn("protected operations denied", outcome["output_tail"])
@@ -202,6 +236,16 @@ print('source readable, TMPDIR writable, and protected operations denied')
 
 
 class GitFenceTests(RepoFixture):
+    def test_verify_profile_keeps_write_exceptions_narrow(self):
+        writable = self.root / "verify-tmp"
+        profile = bbx_git._verify_profile(self.repo, writable)
+        self.assertIn("(deny network*)", profile)
+        rules = profile.partition("(deny file-write*)")[2]
+        self.assertEqual(
+            [line for line in rules.splitlines() if line.startswith("(allow file-write*")],
+            [f'(allow file-write* (subpath "{writable}") (literal "/dev/null"))'],
+        )
+
     def test_large_object_is_rejected_in_intermediate_commit_and_allowlist_is_shared(self):
         blob = self.repo / "large.bin"
         blob.write_bytes(b"\0" * (git_fence.MAX_STAGED_BLOB_BYTES + 1))
@@ -245,24 +289,25 @@ class GitFenceTests(RepoFixture):
                 git_fence.stamp_round_trailers(bad, **ids)
 
     def test_round_audit_replay_cas_and_recast(self):
-        child = bbx_git.child_create(self.repo, "feat/batch")
+        repo = str(self.repo)
+        child = bbx_git.child_create(repo, "feat/batch")
         self.assertEqual(child, bbx_git.child_create(self.repo, "feat/batch"))
         ref = child["target_ref"]
         run = "batch"
 
         def clone(name):
             return bbx_git.create_slice_clone(
-                self.repo, run_id=run, slice_id=name, base_sha=self.base, target_ref=ref, scope=self.scope,
+                repo, run_id=run, slice_id=name, base_sha=self.base, target_ref=ref, scope=self.scope,
             )
 
         def commit_round(wt, name, round_id, prev, filename):
-            bbx_git.update_step_round_config(wt, run_id=run, slice_id=name, round_id=round_id, scope=self.scope)
+            bbx_git.update_step_round_config(str(wt), run_id=run, slice_id=name, round_id=round_id, scope=self.scope)
             (wt / filename).write_text(f"change in {round_id}\n")
             wrapper = str(wt / ".task-tmp/bbx-step-git")
             subprocess.run([wrapper, "add", filename], cwd=wt, check=True)
             subprocess.run([wrapper, "commit", "-qm", card(name)], cwd=wt, check=True)
             audited = bbx_git.import_and_audit_round(
-                self.repo, wt, run_id=run, slice_id=name, round_id=round_id, base_sha=self.base,
+                repo, str(wt), run_id=run, slice_id=name, round_id=round_id, base_sha=self.base,
                 expected_head_sha=prev, scope=self.scope,
             )
             self.assertTrue(audited["ok"], audited)
@@ -270,6 +315,9 @@ class GitFenceTests(RepoFixture):
             return audited
 
         left = clone("left")
+        with bbx_git.locked_step_repo(str(left)) as step_git:
+            self.assertEqual(bbx_git.step_tip(str(step_git)), self.base)
+            self.assertEqual(bbx_git.check_clean_against_step_tip(str(left), str(step_git)), [])
         first = commit_round(left, "left", "r1", self.base, "source.txt")
         second = commit_round(left, "left", "r2", first["pinned_oid"], "second.txt")
         self.assertEqual(second["full_commits"], [first["pinned_oid"], second["pinned_oid"]])
@@ -285,7 +333,7 @@ class GitFenceTests(RepoFixture):
                  touched_paths=audit["touched_paths"])
             for name, audit in (("left", second), ("right", third))
         ]
-        replayed = bbx_git.prepare_and_replay_batch(self.repo, run_id=run, target_ref=ref,
+        replayed = bbx_git.prepare_and_replay_batch(repo, run_id=run, target_ref=ref,
                                                     base_sha=self.base, slices=slices)
         mapping = replayed["commit_map"]
         self.assertEqual([row["source_oid"] for row in mapping],
@@ -312,7 +360,7 @@ class GitFenceTests(RepoFixture):
         notes.write_text("retained")
         scope_path = left / ".task-tmp/scope.json"
         before = scope_path.read_bytes()
-        self.assertEqual(bbx_git.recast_slice_clone(self.repo, left, slice_id="left", base_sha=self.base),
+        self.assertEqual(bbx_git.recast_slice_clone(repo, str(left), slice_id="left", base_sha=self.base),
                          second["pinned_oid"])
         self.assertEqual(notes.read_text(), "retained")
         self.assertEqual(scope_path.read_bytes(), before)
@@ -335,6 +383,13 @@ class GitFenceTests(RepoFixture):
         self.assertEqual(applied["removed_clones"], [str(right)])
         self.assertIn(bbx_git.staged_ref(run, "right"), applied["removed_refs"])
         self.assertTrue(left.is_dir())
+
+    def test_empty_batch_cannot_land(self):
+        git(self.repo, "branch", "feat/empty")
+        with self.assertRaises(bbx_schema.SchemaError) as raised:
+            bbx_git.prepare_and_replay_batch(str(self.repo), run_id="run", target_ref="refs/heads/feat/empty",
+                                             base_sha=self.base, slices=[])
+        self.assertEqual(raised.exception.code, "EMPTY_BATCH")
 
     def test_paths_conflict_across_case_folds_and_file_directory_boundaries(self):
         for first, second in (("Module.py", "module.py"), ("Dir/a", "dir/b"), ("folder", "folder/a")):
@@ -401,13 +456,49 @@ class PreToolUseTests(unittest.TestCase):
         for wrapped in (f"true & {self.command} update-spec", f"sh -c '{self.command} update-spec'"):
             self.assertEqual(self.decision(wrapped, identity=self.lock), "deny")
 
+    def test_bbx_json_and_repo_position_are_parsed_literally(self):
+        (self.repo / "orders").mkdir()
+        cmd = f"{self.command} run {self.repo} orders orders"
+        findings = shlex.quote('[{"id":"f1"}]')
+        self.assertEqual(self.decision(f"{cmd} --findings {findings}"), "allow")
+        self.assertEqual(self.decision(f"{cmd} --findings={findings}", identity=self.lock), "allow")
+        self.assertEqual(self.decision(f"{self.command} run --note {self.other} {self.repo} run orders",
+                                       identity=self.lock), "allow")
+        self.assertEqual(self.decision(f"{self.command} run {self.wt} run orders", identity=self.lock), "deny")
+        self.assertEqual(self.decision(f"{self.command} probe --backend codex", identity=self.lock), "allow")
+        for source in ('[{"id":"f1"}]', '"\'"[abc]"\'"', "'[$VAR]'", "'[`true`]'", r"'[\\]'"):
+            with self.subTest(source=source):
+                self.assertEqual(self.decision(f"{cmd} --findings {source}"), "ask")
+
+    def test_bbx_review_file_operands_must_stay_in_repo_or_wt(self):
+        (self.wt / "alias").symlink_to(self.other, target_is_directory=True)
+        cmd = f"{self.command} review {self.repo}"
+        inside = f"{self.wt}/.task-tmp/prompt.md"
+        self.assertEqual(self.decision(f"{cmd} --prompt {inside} --out={self.repo}/review.md",
+                                       identity=self.lock), "allow")
+        for operands in (
+            f"--prompt={self.other}/prompt.md", f"--prompt {self.other}/prompt.md",
+            f"--prompt {inside} --out={self.other}/review.md", f"--prompt {self.wt}/alias/prompt.md",
+        ):
+            with self.subTest(operands=operands):
+                self.assertEqual(self.decision(f"{cmd} {operands}", identity=self.lock), "deny")
+
     def test_telemetry_uses_existing_action_names(self):
         for invocation, action in {
             "run --backend sol": "sol_worker_run", "run --backend=astra": "astra_worker_run",
+            f"run {self.repo} run astra --backend codex": "sol_worker_run",
+            f"run {self.repo} run slice --backend codex --tier astra": "astra_worker_run",
+            f"run {self.repo} run slice --tier=sol --backend=codex": "sol_worker_run",
+            f"run {self.repo} run slice --tier=astra": "astra_worker_run",
+            f"review {self.repo} --prompt prompt.md --mode plan-audit": "plan_audit_run",
+            f"review {self.repo} --prompt=prompt.md --mode=plan-audit": "plan_audit_run",
             "review": "reviewer_run", "review --plan": "plan_audit_run", "probe": "pool_probe",
             "child-create": "child_create", "stage": "stage_agile", "land-batch": "land_batch",
             "merge-main": "child_merge", "recast": "recast_worktree", "batch-init": "batch_init",
         }.items():
             with self.subTest(invocation=invocation):
                 args = {"CommandLine": f"{self.command} {invocation}"}
-                self.assertEqual(classify_post_tool("run_command", args, "", 0)[1], action)
+                comp, actual, _, _, _ = classify_post_tool("run_command", args, "", 0)
+                self.assertEqual(actual, action)
+                if invocation.partition(" ")[0] in {"run", "review", "probe"}:
+                    self.assertEqual(comp, "codex_bridge")

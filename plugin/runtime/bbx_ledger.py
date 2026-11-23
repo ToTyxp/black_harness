@@ -226,7 +226,7 @@ def _apply_slice_event(run: dict, kind: str, event: dict) -> None:
         if slice_id in slices or slice_id not in run["planned_slices"]:
             raise LedgerError("BAD_EVENT", f"Unexpected or duplicate slice creation: {slice_id}")
         slices[slice_id] = {
-            "slice_id": slice_id, "wt_real": event["wt_real"], "backend": event["backend"],
+            "slice_id": slice_id, "wt_real": event["wt_real"], "backend": event.get("backend", "codex"),
             "spec_version": event.get("spec_version", 1), "spec": event.get("spec", {}),
             "session_id": event.get("session_id"), "head_sha": event.get("head_sha", run["base_sha"]),
             "staged_oid": None, "staged_round_id": None, "touched_paths": [], "active_round_id": None,
@@ -251,9 +251,11 @@ def _apply_slice_event(run: dict, kind: str, event: dict) -> None:
             raise LedgerError("BAD_EVENT", f"Round {round_id} is not active for slice {slice_id}")
         state["rounds"][-1].update((key, value) for key, value in event.items() if key != "type")
         state["active_round_id"] = None
-        if event.get("head_sha", state["head_sha"]) != state["head_sha"]:
+        head = event.get("head_sha")
+        if isinstance(head, str) and head and head != state["head_sha"]:
             _clear_staged(state)
-        state.update((key, event[key]) for key in ("head_sha", "session_id", "compaction_extensions") if key in event)
+            state["head_sha"] = head
+        state.update((key, event[key]) for key in ("session_id", "compaction_extensions") if event.get(key) is not None)
     elif kind == "slice_staged":
         state.update(
             staged_oid=event["staged_oid"] if "staged_oid" in event else event["pinned_oid"],
@@ -346,9 +348,10 @@ def validate_slice_spec(spec: Any, *, require_runnable: bool = False) -> tuple[D
     """
     if not isinstance(spec, dict):
         raise LedgerError("BAD_SLICE_SPEC", "Slice spec must be a JSON object")
-    allowed = ("intent", "objective", "scope", "verify_cmd", "context_refs",
-               "disambiguation", "tradeoff_bias", "acceptance")
-    normalized = {key: deepcopy(spec[key]) for key in allowed if key in spec}
+    required = ("intent", "scope", "verify_cmd")
+    optional = ("objective", "context_refs", "disambiguation", "tradeoff_bias", "acceptance")
+    normalized = {key: deepcopy(spec[key]) for key in required if key in spec}
+    normalized.update((key, deepcopy(spec[key])) for key in optional if spec.get(key) is not None)
     for key in ("intent", "objective", "verify_cmd", "disambiguation", "tradeoff_bias"):
         if key in normalized:
             if not isinstance(normalized[key], str):
@@ -360,13 +363,16 @@ def validate_slice_spec(spec: Any, *, require_runnable: bool = False) -> tuple[D
             or any(not isinstance(item, str) or not item.strip() for item in normalized[key])
         ):
             raise LedgerError("BAD_SLICE_SPEC", f"{key} must be a list of non-empty strings")
-    if "context_refs" in normalized:
-        normalized["context_refs"] = [normalize_rel_repo_path(path) for path in normalized["context_refs"]]
-    if "scope" in normalized and normalized["scope"]:
-        validate_scope(normalized["scope"])
-    missing = [key for key in ("intent", "scope", "verify_cmd") if not normalized.get(key)]
-    if "context_refs" not in normalized:
-        missing.append("context_refs")
+    if "scope" in normalized and not isinstance(normalized["scope"], dict):
+        raise LedgerError("BAD_SLICE_SPEC", "scope must be a JSON object")
+    try:
+        if "context_refs" in normalized:
+            normalized["context_refs"] = [normalize_rel_repo_path(path) for path in normalized["context_refs"]]
+        if normalized.get("scope"):
+            validate_scope(normalized["scope"])
+    except schema.SchemaError as exc:
+        raise LedgerError("BAD_SLICE_SPEC", exc.message) from exc
+    missing = [key for key in required if not normalized.get(key)]
     if require_runnable and missing:
         raise LedgerError("SLICE_SPEC_INCOMPLETE", f"Missing slice spec fields: {', '.join(missing)}")
     return normalized, missing
