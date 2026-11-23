@@ -1,5 +1,6 @@
-"""Adjustable defaults shared by BBX hooks, runtime, and workspace tooling."""
+"""Adjustable defaults shared by BBX hooks, runtime, gateway, and workspace tooling."""
 
+# 1. Workspace Mode & Autopilot Gate Knobs
 DEFAULT_WORKSPACE_PAUSED = False
 DEFAULT_WORKSPACE_AUTOPILOT = True
 
@@ -7,23 +8,75 @@ AUTOPILOT_CONFIRM_SUBCMDS = frozenset({"merge-main"})
 AUTOPILOT_CONFIRM_SCRIPTS = frozenset({"publish-plugin-release.sh"})
 AUTOPILOT_CONFIRM_GIT_SUBCMDS = frozenset({"push"})
 
+# 2. Models, Role Defaults & Runtime Thresholds
 DEFAULT_SOL_MODEL = "gpt-6.2-sol"
 DEFAULT_ASTRA_MODEL = "gpt-6.2-astra"
+DEFAULT_TRIAGE_MODEL = DEFAULT_SOL_MODEL
+MODEL_NAME_PATTERN = r"[A-Za-z0-9._:-]{1,64}"
+
 ROLE_DEFAULTS = {
     "sol": (DEFAULT_SOL_MODEL, "xhigh", "ultrafast"),
     "astra": (DEFAULT_ASTRA_MODEL, "max", "fast"),
     "reviewer": (DEFAULT_ASTRA_MODEL, "medium", "fast"),
     "plan-audit": (DEFAULT_ASTRA_MODEL, "medium", "fast"),
 }
+DEFAULT_BASE_COMPACTIONS = 1
+DEFAULT_MAX_SOL_EXTENSIONS = 1
+DEFAULT_POOL_IDLE_SEC = 1800
+DEFAULT_VERIFY_TIMEOUT_SEC = 600
+MAX_STAGED_BLOB_BYTES = 2 * 1024 * 1024
+
 DEFAULT_MAX_WALL_SEC = 0.0
 DEFAULT_IDLE_TIMEOUT_SEC = 300.0
 DEFAULT_TOOL_MAX_SEC = 3600.0
 DEFAULT_MAX_CONSEC_NET_ERRS = 5
 
+# 3. Network Gateway, Geo-Fence & Launchd Service Labels
+ALLOWED_EXIT_COUNTRIES = frozenset({"SG", "AU"})
+GATEWAY_MODES = ("auto", "xingyun", "clash", "system")
+DEFAULT_DESKTOP_PORT = 17890
+DEFAULT_BRIDGE_PORT = 17891
+DEFAULT_GATEWAY_PROBE_BUDGET_MS = 5000
+DEFAULT_ADAPTER_GATEWAY_BUDGET_MS = 8000
+GATEWAY_LAUNCHD_LABEL = "com.codex-blackbox.net-gateway"
+TRIAGE_TIMER_LAUNCHD_LABEL = "com.gemini-codex.triage-mailer"
+DEFAULT_RELEASE_DRAIN_SEC = 600
+
+DEFAULT_ALERT_COOLDOWN_SEC = 86400
+DEFAULT_ALERT_MAX_RETRIES = 5
+DEFAULT_TELEMETRY_RETENTION_DAYS = 30
+
+# 4. Black-Box Atlas & Control Panel Defaults
 ATLAS_MAX_NODES = 24
 ATLAS_DISPLAY_TEXT_LIMIT = 160
 ATLAS_RAW_CELL_LIMIT = 4096
 ATLAS_SIGNATURE_PREVIEW_LIMIT = 2
+
+UI_FONT_SIZE_MIN = 11
+UI_FONT_SIZE_MAX = 16
+UI_FONT_SIZE_DEFAULT = 13
+SLASH_COMMANDS = (
+    {
+        "cmd": "/bbx-panel",
+        "label": "项目控制台",
+        "desc": "打开实时控制台，使用 pause / resume 暂停或恢复项目流程，或用 scan 刷新状态",
+    },
+    {
+        "cmd": "/bbx-auto",
+        "label": "全自动推荐模式",
+        "desc": "查询或切换当前工作区首尾双锚点全自动推荐模式（默认 on，支持 /bbx-auto off 关闭）",
+    },
+    {
+        "cmd": "/bbx-map",
+        "label": "黑盒地图升级",
+        "desc": "诊断旧仓模块漂移，同步 ARCHITECTURE.md 并刷新拓扑与公开接口地图",
+    },
+    {
+        "cmd": "/bbx-plan-max",
+        "label": "只读计划核验",
+        "desc": "按需调用只读单席核验实施计划（feasibility_gaps + horizon_tradeoffs）",
+    },
+)
 
 
 def resolve_entry_paused(entry):
@@ -45,4 +98,5 @@ def resolve_entry_autopilot(entry, *, has_workspace=True):
         return False
     if not isinstance(entry, dict):
         return DEFAULT_WORKSPACE_AUTOPILOT
-    return entry.get("autopilot", DEFAULT_WORKSPACE_AUTOPILOT) is True
+    autopilot = entry.get("autopilot")
+    return autopilot if isinstance(autopilot, bool) else DEFAULT_WORKSPACE_AUTOPILOT
