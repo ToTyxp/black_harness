@@ -128,7 +128,6 @@ export function handleStatus(data = {}, fallbackConv = '') {
 }
 
 export function handleToggle(data = {}, fallbackConv = '') {
-  if (data?.target === 'autopilot') return handleAutopilot(data, fallbackConv);
   const mode = String(data?.mode || '').trim();
   if (mode !== 'paused' && mode !== 'active') {
     return { ok: false, error: 'INVALID_MODE' };

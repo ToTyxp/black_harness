@@ -2,14 +2,15 @@
  * Codex-Blackbox side pane entry point.
  *
  * Uses Antigravity's built-in sidecar_sdk (no npm dependencies).
- * All state-reading and state-mutating routes (/api/status, /api/toggle, /api/scan)
- * are registered as POST endpoints so SidecarApp enforces automatic token verification.
+ * All /api endpoints use POST so SidecarApp enforces automatic token verification.
  */
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
-import { handleNetSpeed, handlePrefs, handleScan, handleSpeedLive, handleStatus, handleToggle } from './core.mjs';
+import {
+  handleAutopilot, handleNetSpeed, handlePrefs, handleScan, handleSpeedLive, handleStatus, handleToggle,
+} from './core.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = new SidecarApp();
@@ -36,6 +37,7 @@ app.api(
 
 app.api('/api/status', (data) => handleStatus(data, app.config?.conversationId || ''));
 app.api('/api/toggle', (data) => handleToggle(data, app.config?.conversationId || ''));
+app.api('/api/autopilot', (data) => handleAutopilot(data, app.config?.conversationId || ''), 'POST');
 app.api('/api/scan', (data) => handleScan(data, app.config?.conversationId || ''));
 app.api('/api/speed-live', () => handleSpeedLive());
 app.api('/api/net-speed', () => handleNetSpeed());

@@ -1,4 +1,4 @@
-"""Contract checks for the shared atlas renderer and pane snapshot."""
+"""Contract checks for the shared atlas renderer, pane snapshot and live panel."""
 
 import json
 import os
@@ -11,7 +11,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 RENDERER = ROOT / "plugin" / "sidecars" / "bbx_panel" / "atlas_view.js"
-PANEL_CORE = RENDERER.with_name("core.mjs")
+PANEL_MAIN = RENDERER.with_name("main.mjs")
 CTL = ROOT / "plugin" / "scripts" / "bbx_ctl.py"
 
 SAMPLE = {
@@ -172,24 +172,118 @@ class PaneSnapshotTests(unittest.TestCase):
                 self.assertIs(self.ctl("autopilot", *args)["autopilot"], expected)
         self.assertIs(self.ctl("status")["autopilot"], False)
 
-    def test_live_toggle_calls_the_workspace_cli(self):
-        script = """
+    def test_autopilot_route_and_live_switch(self):
+        script = r"""
 import assert from 'node:assert/strict';
-const { handleToggle } = await import(process.argv[1]);
-const input = { workspaceUri: process.argv[2], target: 'autopilot' };
-assert.deepEqual(handleToggle({ ...input, state: 'bad' }), { ok: false, error: 'INVALID_AUTOPILOT_STATE' });
-assert.deepEqual(handleToggle({ target: 'autopilot' }), { ok: false, error: 'NO_ACTIVE_WORKSPACE' });
-assert.deepEqual(handleToggle({ ...input, state: 'on' }), { ok: true, autopilot: true, paused: false });
-const paused = handleToggle({ workspaceUri: input.workspaceUri, mode: 'paused' });
-assert.equal(paused.status.paused, true);
-assert.deepEqual(handleToggle({ ...input, state: 'status' }), { ok: true, autopilot: true, paused: true });
+import { readFileSync } from 'node:fs';
+import { SourceTextModule, SyntheticModule, runInNewContext } from 'node:vm';
+
+const pages = new Map();
+const routes = new Map();
+const sdk = {
+  SidecarApp: class {
+    page(path, handler) { pages.set(path, handler); }
+    api(path, handler, method = 'POST') { routes.set(path, { handler, method }); }
+    run() {}
+  },
+  Response: class { constructor(body) { this.body = body; } },
+};
+const mainUrl = new URL(process.argv[1]);
+const main = new SourceTextModule(readFileSync(mainUrl, 'utf8'), {
+  initializeImportMeta(meta) { meta.url = mainUrl.href; },
+});
+await main.link(async (specifier) => {
+  const exports = specifier === 'sidecar_sdk' ? sdk : await import(new URL(specifier, mainUrl).href);
+  return new SyntheticModule(Object.keys(exports), function () {
+    for (const [name, value] of Object.entries(exports)) this.setExport(name, value);
+  });
+});
+await main.evaluate();
+
+function post(path, body) {
+  assert.equal(routes.get(path)?.method, 'POST', path);
+  return routes.get(path).handler(body);
+}
+const workspaceUri = process.argv[2];
+const autopilot = (state) => post('/api/autopilot', { workspaceUri, state });
+assert.deepEqual(autopilot('bad'), { ok: false, error: 'INVALID_AUTOPILOT_STATE' });
+assert.deepEqual(post('/api/autopilot', {}), { ok: false, error: 'NO_ACTIVE_WORKSPACE' });
+assert.deepEqual(post('/api/toggle', { workspaceUri, target: 'autopilot', state: 'on' }),
+                 { ok: false, error: 'INVALID_MODE' });
+
+const elements = new Map();
+function createElement() {
+  const classes = new Set();
+  return {
+    attributes: new Map(), events: new Map(), children: [], style: { setProperty() {} },
+    set id(id) { elements.set(id, this); },
+    get childElementCount() { return this.children.length; },
+    setAttribute(name, value) { this.attributes.set(name, value); },
+    addEventListener(name, callback) { this.events.set(name, callback); },
+    append(...children) { this.children.push(...children); },
+    appendChild(child) { this.append(child); },
+    replaceChildren() { this.children = []; },
+    classList: {
+      add(name) { classes.add(name); },
+      remove(name) { classes.delete(name); },
+      contains(name) { return classes.has(name); },
+      toggle(name, force = !classes.has(name)) {
+        if (force) classes.add(name);
+        else classes.delete(name);
+        return force;
+      },
+    },
+  };
+}
+for (const [, id] of pages.get('/')().matchAll(/\bid="([^"]+)"/g)) elements.set(id, createElement());
+const requests = [];
+runInNewContext(routes.get('/app.js').handler().body, {
+  document: { documentElement: createElement(), getElementById: (id) => elements.get(id), createElement },
+  location: { search: '' }, URLSearchParams, setTimeout() {}, clearTimeout() {},
+  window: {
+    BBXAtlas: { render() {} },
+    sidecar: {
+      workspaceUris: [workspaceUri],
+      async fetch(path, options) {
+        const body = JSON.parse(options.body);
+        requests.push({ path, method: options.method, body });
+        return { ok: true, json: async () => post(path, body) };
+      },
+    },
+  },
+});
+await new Promise(setImmediate);
+const button = elements.get('autopilot-toggle');
+assert.equal(button.disabled, false);
+assert.equal(button.attributes.get('aria-pressed'), 'false');
+const click = button.events.get('click');
+const enabling = click();
+assert.equal(button.disabled, true);
+await enabling;
+assert.equal(button.disabled, false);
+assert.equal(button.attributes.get('aria-pressed'), 'true');
+assert.ok(button.classList.contains('on'));
+assert.deepEqual(autopilot('status'), { ok: true, autopilot: true, paused: false });
+
+assert.equal(post('/api/toggle', { workspaceUri, mode: 'paused' }).status.paused, true);
+await elements.get('refresh-btn').events.get('click')();
+assert.equal(button.attributes.get('aria-pressed'), 'true');
+assert.ok(!button.classList.contains('on'));
+await click();
+assert.equal(button.attributes.get('aria-pressed'), 'false');
+assert.deepEqual(requests.filter(({ path }) => path === '/api/autopilot'), ['on', 'off'].map((state) => ({
+  path: '/api/autopilot', method: 'POST', body: { workspaceUri, conversationId: '', state },
+})));
 """
         result = subprocess.run(
-            ["node", "--input-type=module", "-e", script, PANEL_CORE.as_uri(), self.workspace.as_uri()],
-            env=self.env, capture_output=True, text=True,
+            ["node", "--experimental-vm-modules", "--input-type=module", "-e", script,
+             PANEL_MAIN.as_uri(), self.workspace.as_uri()],
+            env=self.env, capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIs(self.ctl("status")["autopilot"], True)
+        status = self.ctl("status")
+        self.assertIs(status["autopilot"], False)
+        self.assertIs(status["paused"], True)
 
     def test_render_ui_inlines_renderer_without_workspace_paths_or_redundant_data(self):
         (self.workspace / "ARCHITECTURE.md").write_text("| demo | ready | Parses files | Publishes nothing | Input |\n")

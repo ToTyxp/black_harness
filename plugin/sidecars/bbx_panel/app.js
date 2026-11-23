@@ -1083,11 +1083,11 @@
 
   $('autopilot-toggle').addEventListener('click', async () => {
     if (state.busy || !state.status?.has_workspace) return;
-    const target = state.status.autopilot ? 'off' : 'on';
+    const nextState = state.status.autopilot ? 'off' : 'on';
     setBusy(true);
     state.statusSeq += 1;
     try {
-      const res = await postApi('/api/toggle', { target: 'autopilot', state: target });
+      const res = await postApi('/api/autopilot', { state: nextState });
       if (!res?.ok) throw new Error('AUTOPILOT_FAILED');
       renderStatus({ ...state.status, autopilot: res.autopilot, paused: res.paused });
       showToast(res.autopilot ? (res.paused ? 'Autopilot 将在项目恢复后启用' : 'Autopilot 已开启') : 'Autopilot 已关闭');
