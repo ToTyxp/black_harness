@@ -25,6 +25,7 @@ import bbx_schema
 import telemetry_store
 from atlas_rows import parse_architecture_rows
 from guards import git_fence, policy
+from guards.defaults import ATLAS_DISPLAY_TEXT_LIMIT, ATLAS_MAX_NODES as MAX_NODES
 
 
 CODE_SUFFIXES = frozenset(".py .sh .js .mjs .cjs .ts .tsx .jsx .go .rs .java .rb .applescript".split())
@@ -32,7 +33,6 @@ JS_SUFFIXES = tuple(".js .mjs .cjs .ts .tsx .jsx".split())
 EXCLUDED_DIRS = frozenset("test tests __tests__ fixtures archive archived node_modules dist build .git".split())
 GENERIC_WORDS = frozenset("bbx plugin src lib pkg app main index".split()) | {ext[1:] for ext in CODE_SUFFIXES}
 PACKAGE_MARKERS = {"__init__.py", "index.js", "index.mjs", "index.ts", "main.mjs", "app.js"}
-MAX_NODES = 24
 MAX_DEPTH = 5
 NAME_TIMEOUT = 180
 NAME_BACKOFF = 1800
@@ -158,13 +158,14 @@ def _words(path):
 def _row_node(row, root):
     label = _safe_text(row.get("module_id"), 64, root)
     node_id = quote(label, safe="._-/", errors="surrogatepass")
-    only = _safe_text(row.get("only_does"), 160, root)
+    only = _safe_text(row.get("only_does"), ATLAS_DISPLAY_TEXT_LIMIT, root)
     tag = _safe_text(row.get("status"), 8, root)
     if not tag:
         phrase = TAG_SEPARATOR.split(only, maxsplit=1)[0].strip()
         if 2 <= len(phrase) <= 6 and "`" not in phrase and not _path_like(phrase):
             tag = phrase
-    return _node(node_id, label, tag, only, _safe_text(row.get("never_does"), 160, root))
+    never = _safe_text(row.get("never_does"), ATLAS_DISPLAY_TEXT_LIMIT, root)
+    return _node(node_id, label, tag, only, never)
 
 
 def _python_names(path):

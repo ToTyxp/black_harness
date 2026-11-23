@@ -13,15 +13,12 @@ import time
 from bbx_pool_home import PROFILE_READER, PROFILE_WORKER, worker_tmpdir
 from bbx_pool_policy import APPROVAL_METHODS, ApprovalPolicy, SessionState, operation
 from bbx_pool_rpc import RpcError, error_summary, message_thread, spawn_parent, spawn_receivers
+from guards.defaults import (
+    DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_MAX_CONSEC_NET_ERRS, DEFAULT_MAX_WALL_SEC, DEFAULT_TOOL_MAX_SEC, ROLE_DEFAULTS,
+)
 from guards.policy import review_sandbox_cwd
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
-ROLES = {
-    "sol": ("gpt-6.2-sol", "xhigh", "ultrafast"),
-    "astra": ("gpt-6.2-astra", "max", "fast"),
-    "reviewer": ("gpt-6.2-astra", "medium", "fast"),
-    "plan-audit": ("gpt-6.2-astra", "medium", "fast"),
-}
 ACTIONS = {
     "sol": "sol_worker_run", "astra": "astra_worker_run",
     "reviewer": "reviewer_run", "plan-audit": "plan_audit_run",
@@ -57,10 +54,10 @@ def watchdog_limits(request=None, *, legacy_network=False):
     request = request or {}
     limits = {}
     for key, name, default in (
-        ("max_wall_sec", "CODEX_MAX_WALL_SEC", 0.0),
-        ("idle_timeout_sec", "CODEX_IDLE_TIMEOUT_SEC", 300.0),
-        ("tool_max_sec", "CODEX_TOOL_MAX_SEC", 3600.0),
-        ("max_consec_net_errs", "CODEX_MAX_CONSEC_NET_ERRS", 5),
+        ("max_wall_sec", "CODEX_MAX_WALL_SEC", DEFAULT_MAX_WALL_SEC),
+        ("idle_timeout_sec", "CODEX_IDLE_TIMEOUT_SEC", DEFAULT_IDLE_TIMEOUT_SEC),
+        ("tool_max_sec", "CODEX_TOOL_MAX_SEC", DEFAULT_TOOL_MAX_SEC),
+        ("max_consec_net_errs", "CODEX_MAX_CONSEC_NET_ERRS", DEFAULT_MAX_CONSEC_NET_ERRS),
     ):
         raw = request.get(key, os.environ.get(name))
         if key == "max_consec_net_errs" and legacy_network and raw in (None, ""):
@@ -100,16 +97,18 @@ def is_network_error(message, info=None):
 
 
 def role_settings(role, effort, model=None, readonly=None):
-    _, default_effort, default_tier = ROLES[role]
+    default_model, default_effort, tier = ROLE_DEFAULTS[role]
     is_readonly = role == "plan-audit" or readonly is True
     if model not in (None, "") and (not isinstance(model, str) or not MODEL_NAME.fullmatch(model)):
         raise ValueError("Invalid Codex model name")
-    selected = model or ("sol" if default_tier == "ultrafast" else "astra")
-    if selected in ("sol", "astra"):
-        default_model, _, tier = ROLES[selected]
-        model = os.environ.get(f"CODEX_{selected.upper()}_MODEL") or default_model
+    if not model:
+        alias = "sol" if role == "sol" else "astra"
+        model = os.environ.get(f"CODEX_{alias.upper()}_MODEL") or default_model
+    elif model in ("sol", "astra"):
+        default_model, _, tier = ROLE_DEFAULTS[model]
+        model = os.environ.get(f"CODEX_{model.upper()}_MODEL") or default_model
     else:
-        model, tier = selected, "ultrafast" if "sol" in selected.lower() else "fast"
+        tier = ROLE_DEFAULTS["sol" if "sol" in model.lower() else "astra"][2]
     if effort is not None and (role not in ("reviewer", "plan-audit") or effort not in EFFORTS):
         raise ValueError("Unsupported reasoning effort")
     return model, effort or default_effort, tier, is_readonly

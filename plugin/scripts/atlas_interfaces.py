@@ -10,6 +10,7 @@ import re
 from typing import Any, Dict, Sequence
 
 from atlas_rows import ARCHITECTURE, LEGACY_ATLAS, parse_architecture_rows
+from guards.defaults import ATLAS_SIGNATURE_PREVIEW_LIMIT
 
 
 def _signature_text(node):
@@ -182,7 +183,8 @@ def _render_markdown(layers, modules, outgoing, reminders, diagnostics):
             if outgoing[module["id"]]:
                 targets = ", ".join(_code_span(labels[mid]) for mid in sorted(outgoing[module["id"]]))
                 lines.append(f"  - 依赖 {targets}")
-            lines.extend(_interface_line(interface) for interface in module["interfaces"][:2])
+            lines.extend(_interface_line(interface)
+                         for interface in module["interfaces"][:ATLAS_SIGNATURE_PREVIEW_LIMIT])
     if reminders:
         lines.extend(("", "## 复用提醒", ""))
         for reminder in reminders:

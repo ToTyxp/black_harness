@@ -16,6 +16,7 @@ with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
     import atlas_interfaces
     import bbx_atlas
     import bbx_ctl
+    from guards.defaults import ATLAS_DISPLAY_TEXT_LIMIT, ATLAS_MAX_NODES, ATLAS_RAW_CELL_LIMIT
 
 
 class AtlasGraphTests(unittest.TestCase):
@@ -107,23 +108,23 @@ class AtlasGraphTests(unittest.TestCase):
 
     def test_ownership_reads_claims_beyond_the_display_limit(self):
         self.track({"engine/worker.py": ""})
-        description = "Dispatch jobs. " * 12
+        description = "Dispatch jobs. " * (ATLAS_DISPLAY_TEXT_LIMIT // 15 + 1)
         self.write("ARCHITECTURE.md", (
-            f"| dispatch | {description}`worker.py` " + "details " * 600
-            + " | " + "excluded " * 500 + " | " + "flow " * 1000 + " |\n"
+            f"| dispatch | {description}`worker.py` " + "d" * ATLAS_RAW_CELL_LIMIT
+            + " | " + "n" * ATLAS_RAW_CELL_LIMIT + " | " + "f" * ATLAS_RAW_CELL_LIMIT + " |\n"
         ))
 
         rows = bbx_ctl.parse_workspace_atlas(str(self.workspace))
-        self.assertIn("`worker.py`", rows[0]["only_does"][160:])
+        self.assertIn("`worker.py`", rows[0]["only_does"][ATLAS_DISPLAY_TEXT_LIMIT:])
         for field in ("only_does", "never_does", "flow"):
-            self.assertEqual(len(rows[0][field]), 4096)
+            self.assertEqual(len(rows[0][field]), ATLAS_RAW_CELL_LIMIT)
         nodes = self.nodes(self.graph(rows))
         self.assertEqual(set(nodes), {"dispatch"})
         node = nodes["dispatch"]
         self.assertFalse(node["unmapped"])
         self.assertEqual(node["path"], "engine/")
-        self.assertEqual(node["only_does"], description[:160])
-        self.assertEqual(len(node["never_does"]), 160)
+        self.assertEqual(node["only_does"], description[:ATLAS_DISPLAY_TEXT_LIMIT])
+        self.assertEqual(len(node["never_does"]), ATLAS_DISPLAY_TEXT_LIMIT)
 
     def test_bipartite_match_uses_weights_and_unique_basenames(self):
         self.track({"pkg/alpha.py": "", "pkg/beta.py": "", "other/beta.py": "",
@@ -372,30 +373,30 @@ execFile('python', [pathForScript()]);
         self.assertEqual([n["path"] for n in self.graph()["nodes"]], ["index.mjs"])
 
     def test_limit_folds_smallest_unregistered_units_with_relative_paths(self):
-        self.track({"a.py": "", "b.py": "", **{f"many/d{i:02}/entry.py": "" for i in range(32)}})
+        self.track({"a.py": "", "b.py": "", **{f"many/d{i:02}/entry.py": "" for i in range(ATLAS_MAX_NODES + 8)}})
         graph = self.graph([{"module_id": "a", "only_does": "`a.py`"}])
         nodes = self.nodes(graph)
-        self.assertEqual(len(nodes), 24)
+        self.assertEqual(len(nodes), ATLAS_MAX_NODES)
         self.assertEqual(nodes["a"]["path"], "a.py")
         self.assertEqual(nodes["many"]["path"], "many/")
         self.assertTrue(all(n["path"] not in ("/", "./", "") and not Path(n["path"]).is_absolute() for n in nodes.values()))
 
     def test_limit_preserves_registered_uids_when_one_free_cluster_remains(self):
-        packages = {f"pkg{i}": [] for i in range(24)}
+        packages = {f"pkg{i}": [] for i in range(ATLAS_MAX_NODES)}
         rows = self.modules(packages)
-        self.track({"pkg7/extra/loose.py": ""})
+        self.track({"pkg0/extra/loose.py": ""})
         graph = self.graph(rows)
         self.assertEqual({n["path"] for n in graph["nodes"]}, {p + "/" for p in packages})
         self.assertTrue(all(not n["unmapped"] for n in graph["nodes"]))
 
     def test_limit_folds_registered_units_when_no_free_cluster_remains(self):
-        rows = self.modules({f"pkg{i:02}": [] for i in range(27)})
+        rows = self.modules({f"pkg{i:02}": [] for i in range(ATLAS_MAX_NODES + 3)})
         graph = self.graph(rows)
         self.assertEqual(len(graph["nodes"]), bbx_atlas.MAX_NODES)
         self.assertTrue(all(not n["unmapped"] for n in graph["nodes"]))
 
     def test_doc_only_limits_registered_rows(self):
-        rows = [{"module_id": f"module{i:02}"} for i in range(25)]
+        rows = [{"module_id": f"module{i:02}"} for i in range(ATLAS_MAX_NODES + 1)]
         with patch.object(bbx_atlas, "_tracked_files", return_value=None):
             graph = self.graph(rows)
         self.assertEqual(graph["source_mode"], "doc_only")
@@ -403,7 +404,7 @@ execFile('python', [pathForScript()]);
 
     def test_interface_inventory_uses_uncapped_ownership_and_unreduced_edges(self):
         adjacency = {"front": ["middle", "end"], "middle": ["end"], "end": ["deep"], "deep": []}
-        adjacency.update({f"extra{i:02}": [] for i in range(24)})
+        adjacency.update({f"extra{i:02}": [] for i in range(ATLAS_MAX_NODES)})
         rows = self.modules(adjacency)
         self.track({"front/impl.py": "import end\ndef launch(): pass\n",
                     "middle/impl.py": "def route(): pass\n",
@@ -516,7 +517,7 @@ raise RuntimeError("source must never execute")
         with patch.dict(os.environ, GIT_CEILING_DIRECTORIES=str(self.temp)):
             graph = bbx_atlas.build_atlas_graph(str(outside_git), [{
                 "module_id": "module", "status": "常规状态说明很长字符",
-                "only_does": f"进程{absolute}/gone.py 与 /another/private.py " + "a" * 160,
+                "only_does": f"进程{absolute}/gone.py 与 /another/private.py " + "a" * ATLAS_DISPLAY_TEXT_LIMIT,
                 "never_does": r"外泄 C:\private\file.py 或 \\server\share\secret",
             }])
         self.assertEqual(graph["source_mode"], "doc_only")
@@ -524,7 +525,7 @@ raise RuntimeError("source must never execute")
         self.assertEqual(graph["layers"], [{"id": "L0", "label": "模块", "why": "", "ai_named": False}])
         self.assertEqual(graph["nodes"][0]["path"], "")
         self.assertEqual(len(graph["nodes"][0]["tag"]), 8)
-        self.assertEqual(len(graph["nodes"][0]["only_does"]), 160)
+        self.assertEqual(len(graph["nodes"][0]["only_does"]), ATLAS_DISPLAY_TEXT_LIMIT)
         raw = json.dumps(graph, ensure_ascii=False)
         for private in (absolute, "/another/private.py", "private\\", "server\\"):
             self.assertNotIn(private, raw)

@@ -4,7 +4,14 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 from typing import Dict, List
+
+PLUGIN_ROOT = str(Path(__file__).resolve().parents[1])
+if PLUGIN_ROOT not in sys.path:
+    sys.path.insert(0, PLUGIN_ROOT)
+
+from guards.defaults import ATLAS_RAW_CELL_LIMIT
 
 
 ARCHITECTURE = Path("ARCHITECTURE.md")
@@ -12,7 +19,6 @@ LEGACY_ATLAS = Path("openspec/atlas.md")
 ATLAS_FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
 ATLAS_SEPARATOR = re.compile(r":?-+:?")
 ATLAS_HEADERS = {"module", "模块", "模块 id"}
-MAX_CELL_LENGTH = 4096
 
 
 def _open_no_symlinks(path, flags):
@@ -79,9 +85,9 @@ def parse_architecture_rows(workspace: str) -> List[Dict[str, str]]:
                 modules.append({
                     "module_id": module_id[:64],
                     "status": columns[1][:32] if len(columns) == 5 else "",
-                    "only_does": only_does[:MAX_CELL_LENGTH],
-                    "never_does": never_does[:MAX_CELL_LENGTH],
-                    "flow": flow[:MAX_CELL_LENGTH],
+                    "only_does": only_does[:ATLAS_RAW_CELL_LIMIT],
+                    "never_does": never_does[:ATLAS_RAW_CELL_LIMIT],
+                    "flow": flow[:ATLAS_RAW_CELL_LIMIT],
                 })
                 last_module_line = line_number
     except (OSError, RuntimeError):

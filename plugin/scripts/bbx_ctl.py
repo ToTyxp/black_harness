@@ -27,6 +27,7 @@ import telemetry_store  # noqa: E402
 import triage_mailer  # noqa: E402
 from atlas_rows import parse_architecture_rows  # noqa: E402
 from bbx_hook_events import safe_model_name  # noqa: E402
+from guards.defaults import ATLAS_DISPLAY_TEXT_LIMIT  # noqa: E402
 
 # 注：原 /bbx-doctor 技能已归档至 plugin/skills_archived/bbx-doctor/SKILL.md.disabled（不再随全局插件加载）
 SLASH_COMMANDS = [
@@ -770,9 +771,9 @@ def collect_status(
         {
             "module_id": bbx_atlas._safe_text(row["module_id"], 64, ws_real),
             "status": bbx_atlas._safe_text(row["status"], 32, ws_real),
-            "only_does": bbx_atlas._safe_text(row["only_does"], 160, ws_real),
-            "never_does": bbx_atlas._safe_text(row["never_does"], 160, ws_real),
-            "flow": bbx_atlas._safe_text(row["flow"], 160, ws_real),
+            "only_does": bbx_atlas._safe_text(row["only_does"], ATLAS_DISPLAY_TEXT_LIMIT, ws_real),
+            "never_does": bbx_atlas._safe_text(row["never_does"], ATLAS_DISPLAY_TEXT_LIMIT, ws_real),
+            "flow": bbx_atlas._safe_text(row["flow"], ATLAS_DISPLAY_TEXT_LIMIT, ws_real),
         }
         for row in raw_modules
     ]
