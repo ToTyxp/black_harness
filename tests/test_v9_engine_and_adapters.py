@@ -355,6 +355,51 @@ class PreflightTests(unittest.TestCase):
                     self.assertEqual(adapters._codex_executable(), str(root / "v22.10.0" / layout / "codex"))
                     shutil.rmtree(root)
 
+    def test_symlinked_codex_resolves_realpath_while_keeping_shim_bin_on_path(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        target = root / "pkg/releases/0.170.0/bin/codex"
+        target.parent.mkdir(parents=True)
+        target.write_text("#!/usr/bin/env bbx-fixture-node\n", encoding="utf-8")
+        target.chmod(0o700)
+        shim_dir = root / "shim/bin"
+        shim_dir.mkdir(parents=True)
+        shim = shim_dir / "codex"
+        shim.symlink_to(target)
+        node = shim_dir / "bbx-fixture-node"
+        node.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        node.chmod(0o700)
+
+        repo = root / "repo"
+        wt = root / "worker"
+        repo.mkdir()
+        wt.mkdir()
+        seen_paths = []
+
+        def fake_prepare(config, source, executable, gateway):
+            self.assertEqual(executable, str(target))
+            seen_paths.append(os.environ.get("PATH", "").split(os.pathsep))
+            return root / "home"
+
+        def fake_pool(config, executable, home, request):
+            self.assertEqual(executable, str(target))
+            seen_paths.append(os.environ.get("PATH", "").split(os.pathsep))
+            return {"status": 0, "session_id": SESSION, "final": json.dumps(RECEIPT)}
+
+        with (patch.dict(os.environ, {"PATH": os.defpath, "CODEX_BIN": str(shim)}, clear=True),
+              patch.object(adapters, "_gateway_preflight", return_value={"bridge_port": 1}),
+              patch.object(adapters, "get_config_dir", return_value=str(root / "config")),
+              patch.object(adapters, "prepare_home", side_effect=fake_prepare),
+              patch.object(adapters.bbx_codex_pool, "run_request", side_effect=fake_pool),
+              patch.object(adapters, "record")):
+            resolved = adapters._codex_executable()
+            self.assertEqual(resolved, str(target))
+            turn = adapters.run_turn(adapters.TurnRequest("codex", "sol", str(wt), str(repo), "do work"))
+        self.assertTrue(turn.ok)
+        self.assertEqual(len(seen_paths), 2)
+        for entries in seen_paths:
+            self.assertIn(str(target.parent), entries)
+            self.assertIn(str(shim_dir), entries)
+
     def test_gateway_parses_pretty_json_and_json_after_diagnostics(self):
         gateway = {"ok": True, "bind_host": "localhost", "bridge_port": 9876}
         for output in (json.dumps(gateway, indent=2), "startup notice\n" + json.dumps(gateway) + "\n\n"):

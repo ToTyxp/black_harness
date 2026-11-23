@@ -79,6 +79,7 @@ class TurnResult:
 _RUNTIME = Path(__file__).resolve().parent
 _WORKER_ROLES = frozenset(("sol", "astra"))
 _CODEX_ENV_LOCK = RLock()
+_CODEX_SHIM_SOURCES: Dict[str, str] = {}
 _BOARD_METRICS = {
     "resolved_tier": "unknown", "spawn_ms": "-", "tok_per_sec": "-",
     "compaction_count": "-", "suppressed_output_bytes": "-",
@@ -122,10 +123,16 @@ def _find_codex():
     return None
 
 
-def _codex_path(executable):
-    directory = str(Path(executable).parent)
+def _codex_path(*executables):
     search = os.get_exec_path()
-    return None if directory in search else os.pathsep.join((directory, *search))
+    prefix = []
+    for item in executables:
+        if not item:
+            continue
+        directory = str(Path(item).parent)
+        if directory not in search and directory not in prefix:
+            prefix.append(directory)
+    return os.pathsep.join((*prefix, *search)) if prefix else None
 
 
 @contextmanager
@@ -151,22 +158,28 @@ def _codex_executable(*, resume=False):
     executable = _find_codex()
     if not executable:
         raise _PreflightError("codex_cli_missing", "Codex CLI is unavailable", 127)
-    # Keep the bin directory of an npm shim available to its env-based shebang.
-    executable = str(Path(executable).absolute())
-    args = [executable, "--no-daemon", "-a", "never", "exec"]
+    # Resolve symlinks so Codex Seatbelt helpers exec the canonical binary path while
+    # keeping any npm shim bin directory on PATH for env-based shebangs.
+    raw = str(Path(executable).absolute())
+    resolved = os.path.realpath(raw)
+    args = [resolved, "--no-daemon", "-a", "never", "exec"]
     if resume:
         args.append("resume")
     args.extend(("--ignore-user-config", "--skip-git-repo-check", "--disable", "plugins",
                  "--disable", "remote_plugin", "--disable", "system_proxy_fallback", "--help"))
     try:
-        search = _codex_path(executable)
+        search = _codex_path(resolved, raw)
         env = dict(os.environ, PATH=search) if search is not None else None
         result = subprocess.run(args, capture_output=True, text=True, timeout=15, env=env)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise _PreflightError("codex_cli_incompatible", str(exc), 77) from exc
     if result.returncode:
         raise _PreflightError("codex_cli_incompatible", result.stderr, 77)
-    return executable
+    if Path(raw).parent != Path(resolved).parent:
+        _CODEX_SHIM_SOURCES[resolved] = raw
+    else:
+        _CODEX_SHIM_SOURCES.pop(resolved, None)
+    return resolved
 
 
 def _gateway_preflight():
@@ -292,7 +305,7 @@ def _codex_turn(req, *, worker):
         gateway = _gateway_preflight()
         config = Path(get_config_dir())
         source = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
-        search = _codex_path(executable)
+        search = _codex_path(executable, _CODEX_SHIM_SOURCES.get(executable))
         with _codex_environment(PATH=search):
             home = prepare_home(config, source, executable, gateway).resolve()
     except _PreflightError as exc:
