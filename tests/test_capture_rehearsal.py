@@ -295,22 +295,53 @@ class TestIsolation(unittest.TestCase):
     def _sandbox_fixture(self):
         return sandbox_fixture(self.root)
 
-    def test_review_digests_nonempty_target_without_loopback(self):
-        sandbox = self._sandbox_fixture()
-        target = sandbox.root / "child"
-        target.mkdir()
-        (target / "fixture.py").write_text("VALUE = 1\n")
-        repo = Mock(sandbox=sandbox, env=sandbox.environment(), child=target)
+    def test_review_checks_profiles_and_isolated_checkout_without_loopback(self):
+        plugin = ROOT / "plugin"
+        prompts = plugin / "runtime" / "prompts"
+        for code_cwd, code_profile, plan_agents, passed in (
+            ("copy", "bbx_isolated", False, True),
+            ("main", "bbx_isolated", False, False),
+            ("child", "bbx_isolated", False, False),
+            ("copy", "bbx_readonly", False, False),
+            ("copy", "bbx_isolated", True, False),
+        ):
+            with self.subTest(cwd=code_cwd, profile=code_profile, plan_agents=plan_agents), \
+                    tempfile.TemporaryDirectory(dir=self.root) as directory:
+                sandbox = sandbox_fixture(Path(directory))
+                target = sandbox.root / "child"
+                target.mkdir()
+                (target / "fixture.py").write_text("VALUE = 1\n")
+                repo = Mock(sandbox=sandbox, env=sandbox.environment(), child=target,
+                            repo=sandbox.root / "main", plugin_root=plugin)
+                record = CaptureWriter(repo.env["BBX_CAPTURE_LOG"]).write
 
-        def review(*args, **kwargs):
-            args[args.index("--out") + 1].write_text("Fixture review completed.\n")
-            return {"ok": True}
+                def thread(filename, cwd, profile, config=None):
+                    record("codex_rpc", "rpc_in", {"method": "thread/start", "message": {"params": {
+                        "developerInstructions": (prompts / filename).read_text(encoding="utf-8"),
+                        "permissions": profile, "cwd": str(cwd), "config": config or {},
+                    }}})
 
-        repo.command.side_effect = review
-        workers = Workers(repo, Mock())
-        with patch.object(workers, "_check_prompt_isolation", return_value=True):
-            self.assertTrue(workers.review(live_codex=False))
-        self.assertIs(repo.event.call_args.kwargs["target_unchanged"], True)
+                record("codex_rpc", "rpc_in", {"method": "initialize"})
+                record("codex_rpc", "codex_home_snapshot", {"has_skills_dir": False, "has_memories_dir": False,
+                       "catalog_sanitized": dict.fromkeys(("all_text_only", "skills_usage_disabled",
+                                                           "plugin_usage_disabled", "apps_usage_disabled"), True)})
+                for worker in ("worker-a", "worker-b"):
+                    thread("WORKER_AGENTS.md", sandbox.root / worker, "bbx_isolated")
+
+                def review(*args, checkout, **kwargs):
+                    self.assertEqual(checkout, target)
+                    mode = args[args.index("--mode") + 1]
+                    if mode == "reviewer":
+                        thread("CODE_REVIEW_PROMPT.md", sandbox.root / code_cwd, code_profile)
+                    elif mode == "plan-audit":
+                        thread("REVIEWER_PROMPT.md", target, "bbx_readonly",
+                               {"project_doc_max_bytes": 0, "features": {"multi_agent": plan_agents}})
+                    args[args.index("--out") + 1].write_text("Fixture review completed.\n")
+                    return {"ok": True}
+
+                repo.command.side_effect = review
+                self.assertIs(Workers(repo, Mock()).review(live_codex=False), passed)
+                self.assertIs(repo.event.call_args.kwargs["target_unchanged"], True)
 
     def test_manifest_and_clean_up_with_fixture_workflow(self):
         sandbox = self._sandbox_fixture()
@@ -325,6 +356,10 @@ class TestIsolation(unittest.TestCase):
         for name in ("manifest.json", "capture.jsonl"):
             self.assertEqual(stat.S_IMODE((sandbox.bundle / name).stat().st_mode), 0o600)
         self.assertEqual(json.loads((sandbox.bundle / "manifest.json").read_text()), result["manifest"])
+        prompts = result["manifest"]["expected_prompts"]
+        self.assertEqual(set(prompts), {"worker_sha256", "reviewer_sha256", "code_reviewer_sha256"})
+        path = ROOT / "plugin/runtime/prompts/CODE_REVIEW_PROMPT.md"
+        self.assertEqual(prompts["code_reviewer_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
         pollution = result["manifest"]["host_zero_pollution"]
         self.assertEqual(pollution, {"logs_before": "ABSENT", "logs_after": "ABSENT", "logs_clean": True,
                                     "codex_env_before": "ABSENT", "codex_env_after": "ABSENT",
@@ -490,7 +525,8 @@ class TestOfflineRehearsal(unittest.TestCase):
             with self.subTest(rule=rule.id):
                 for evidence in rule.required_evidence:
                     if evidence == "expected_prompts":
-                        self.assertEqual(set(manifest[evidence]), {"worker_sha256", "reviewer_sha256"})
+                        self.assertEqual(set(manifest[evidence]),
+                                         {"worker_sha256", "reviewer_sha256", "code_reviewer_sha256"})
                     else:
                         for event in aliases.get(evidence, (evidence,)):
                             self.assertIn(event, frames)
@@ -514,6 +550,8 @@ class TestOfflineRehearsal(unittest.TestCase):
                     for field in fields:
                         self.assertIs(frame["payload"][field], True, field)
         self.assertEqual(len(frames["check_staged_case"]), 5)
+        prompt_check = frames["prompt_isolation_check"][0]["payload"]
+        self.assertEqual((prompt_check["worker"], prompt_check["reviewer"], prompt_check["code_reviewer"]), (2, 1, 1))
         self.assertTrue(any(frame["payload"]["method"] == "thread/start" for frame in frames["rpc_in"]))
         probe = frames["gateway_probe_result"][0]["payload"]
         self.assertEqual((probe["selected_bridge"], probe["websocket_status_code"]), ("xingyun", 101))

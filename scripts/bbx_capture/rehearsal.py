@@ -50,7 +50,8 @@ def _host_before(home):
 def _expected_prompts(plugin_root):
     prompts = plugin_root / "runtime" / "prompts"
     return {f"{role}_sha256": hashlib.sha256((prompts / name).read_bytes()).hexdigest()
-            for role, name in (("worker", "WORKER_AGENTS.md"), ("reviewer", "REVIEWER_PROMPT.md"))}
+            for role, name in (("worker", "WORKER_AGENTS.md"), ("reviewer", "REVIEWER_PROMPT.md"),
+                               ("code_reviewer", "CODE_REVIEW_PROMPT.md"))}
 
 
 def _archive_events(sandbox, plugin_root, env):

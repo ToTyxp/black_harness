@@ -29,7 +29,7 @@ def write_offline_scenario(path):
     private_json(path, {"counter_file": "turn-counter", "turns": [
         {"events": [{"type": "approval", "command": command} for command in APPROVALS] + [mod_a]},
         {"events": [mod_b]},
-        {"final": "读审完成"},
+        {"final": "代码审查完成"},
         {"final": "计划审查完成"},
         {"events": [recovery, {"type": "network_error", "retries": 5}]},
         {"events": []},
@@ -131,8 +131,8 @@ class Workers:
         pairs = {name: (self.scratch / f"{name}_in.md", self.scratch / f"{name}_out.md")
                  for name in ("astra", "carbon")}
         if not live_codex:
-            self._read_only("reviewer", target, pairs["astra"], "检查演练模块是否符合范围")
-        self._read_only("plan-audit", target, pairs["carbon"], "审查演练验证计划", "--effort", "medium")
+            self._run_review("reviewer", target, pairs["astra"], "验证演练模块实现和测试")
+        self._run_review("plan-audit", target, pairs["carbon"], "核验演练验证计划", "--effort", "medium")
         unchanged = before == _directory_digest(target)
         if live_codex:
             return unchanged
@@ -148,7 +148,7 @@ class Workers:
                         outside_target=outside, no_cross_reference=isolated, target_unchanged=unchanged)
         return outside and isolated and unchanged and self._check_prompt_isolation()
 
-    def _read_only(self, mode, target, pair, text, *options):
+    def _run_review(self, mode, target, pair, text, *options):
         prompt, output = pair
         private_bytes(prompt, (text + "\n").encode())
         result = self.repo.command("review", "--prompt", prompt, "--out", output, "--mode", mode,
@@ -164,17 +164,28 @@ class Workers:
         prompts = self.repo.plugin_root / "runtime" / "prompts"
         worker = (prompts / "WORKER_AGENTS.md").read_text(encoding="utf-8").strip()
         reviewer = (prompts / "REVIEWER_PROMPT.md").read_text(encoding="utf-8").strip()
-        matches = {"worker": 0, "reviewer": 0}
+        code_reviewer = (prompts / "CODE_REVIEW_PROMPT.md").read_text(encoding="utf-8").strip()
+        target = self.repo.child.resolve()
+        main = self.repo.repo.resolve()
+        matches = {"worker": 0, "reviewer": 0, "code_reviewer": 0}
         for frame in _requests(frames, "thread/start"):
             params = frame["payload"]["message"]["params"]
             instructions = (params.get("developerInstructions") or "").strip()
+            profile = params.get("permissions")
+            cwd = params.get("cwd")
+            cwd = Path(cwd).resolve() if isinstance(cwd, str) and Path(cwd).is_absolute() else None
             if instructions == worker:
-                matches["worker"] += 1
-            if instructions == reviewer:
+                matches["worker"] += profile == "bbx_isolated"
+            elif instructions == code_reviewer:
+                matches["code_reviewer"] += (profile == "bbx_isolated" and cwd is not None
+                                             and not cwd.is_relative_to(target) and not cwd.is_relative_to(main))
+            elif instructions == reviewer:
                 config = params.get("config") or {}
                 features = config.get("features") or {}
                 multi_agent = config.get("features.multi_agent", features.get("multi_agent"))
-                matches["reviewer"] += config.get("project_doc_max_bytes") == 0 and multi_agent is False
+                size = config.get("project_doc_max_bytes")
+                matches["reviewer"] += (profile == "bbx_readonly" and cwd == target
+                                        and type(size) is int and size == 0 and multi_agent is False)
         prepared = [frame["payload"] for frame in frames if frame["event"] == "codex_home_snapshot"]
         catalog_clean = any(not snapshot["has_skills_dir"] and not snapshot["has_memories_dir"]
                             and all((snapshot["catalog_sanitized"] or {}).get(key) is True for key in (
@@ -183,7 +194,7 @@ class Workers:
         pool_reused = len(_requests(frames, "initialize")) == 1
         self.record("codex_rpc", "prompt_isolation_check", {**matches, "catalog_clean": catalog_clean,
                     "pool_reused": pool_reused})
-        return catalog_clean and pool_reused and matches == {"worker": 2, "reviewer": 2}
+        return catalog_clean and pool_reused and matches == {"worker": 2, "reviewer": 1, "code_reviewer": 1}
 
     def salvage(self):
         slice_id = "recover"
