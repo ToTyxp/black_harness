@@ -3,13 +3,13 @@
 
 Guarantees:
 1. Loopback-only dual data listeners sharing one probe cache:
-   - desktop_port (default 17890): honors CAS-versioned `desktop_mode` (auto|xingyun|clash|system);
+   - desktop_port: honors CAS-versioned `desktop_mode`;
      locked modes fail-closed when the chosen upstream is unavailable or outside SG/AU.
-   - bridge_port (default 17891): hardwired to `auto` so background plugin runs stay unaffected by desktop locks.
+   - bridge_port: hardwired to `auto` so background plugin runs stay unaffected by desktop locks.
 2. Strict entry surface: accepts ONLY domain-based `HTTP CONNECT` and `SOCKS5 CONNECT (ATYP=0x03)`;
    explicitly rejects plain HTTP proxy requests (405) and raw IP / Fake-IP literals (198.18.0.0/15, loopback, etc.).
 3. Clean-room same-protocol probing: child `/usr/bin/curl` runs with a 2-key env allowlist (`PATH`, `LANG`)
-   verifying both `chatgpt.com/cdn-cgi/trace` (`loc` subset of immutable `HARD_ALLOWED_COUNTRIES = {"SG", "AU"}`)
+   verifying both `chatgpt.com/cdn-cgi/trace` (`loc` in the immutable `HARD_ALLOWED_COUNTRIES`)
    and `chatgpt.com/backend-api/codex/responses` WebSocket Upgrade reachability over the exact upstream dial scheme.
 4. Epoch-locked commit boundary & active tunnel refresh: in-flight dials and active tunnels are tracked by generation;
    revocation or staleness (>15s without fresh SG/AU confirmation while active; 0 polling when idle) immediately
@@ -44,13 +44,24 @@ import time
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlsplit
 
+PLUGIN_ROOT = str(Path(__file__).resolve().parents[1])
+if PLUGIN_ROOT not in sys.path:
+    sys.path.insert(0, PLUGIN_ROOT)
+
+from guards.defaults import (  # noqa: E402
+    ALLOWED_EXIT_COUNTRIES,
+    DEFAULT_BRIDGE_PORT,
+    DEFAULT_DESKTOP_PORT,
+    DEFAULT_GATEWAY_PROBE_BUDGET_MS,
+    GATEWAY_LAUNCHD_LABEL,
+    GATEWAY_MODES,
+)
+
 LOOPBACK_IPV4 = "127.0.0.1"
 LOOPBACK_IPV6 = "::1"
-DEFAULT_DESKTOP_PORT = 17890
-DEFAULT_BRIDGE_PORT = 17891
-HARD_ALLOWED_COUNTRIES: FrozenSet[str] = frozenset({"SG", "AU"})
-VALID_MODES: Tuple[str, ...] = ("auto", "xingyun", "clash", "system")
-LAUNCHD_LABEL = "com.codex-blackbox.net-gateway"
+HARD_ALLOWED_COUNTRIES = ALLOWED_EXIT_COUNTRIES
+VALID_MODES = GATEWAY_MODES
+LAUNCHD_LABEL = GATEWAY_LAUNCHD_LABEL
 SELFCHECK_HOST = "gateway-selfcheck.invalid"
 SELFCHECK_PORT = 443
 TRACE_URL = "https://chatgpt.com/cdn-cgi/trace"
@@ -137,7 +148,8 @@ def normalize_allowed_countries(raw: Any) -> Tuple[str, ...]:
     elif isinstance(raw, (list, tuple, set, frozenset)):
         items = [str(x).strip().upper() for x in raw if str(x).strip()]
     else:
-        raise GatewayError("invalid_allow_countries", "allow_countries must be a non-empty subset of SG,AU")
+        allowed = ",".join(sorted(HARD_ALLOWED_COUNTRIES))
+        raise GatewayError("invalid_allow_countries", f"allow_countries must be a non-empty subset of {allowed}")
     unique = tuple(sorted(set(items)))
     if not unique:
         raise GatewayError("invalid_allow_countries", "allow_countries cannot be empty")
@@ -885,7 +897,8 @@ class GatewayEngine:
             rev = data.get("mode_revision", 1)
             if isinstance(rev, int) and rev >= 1:
                 self.mode_revision = rev
-            self.allow_countries = frozenset(normalize_allowed_countries(data.get("allow_countries", ["SG", "AU"])))
+            countries = data.get("allow_countries", sorted(HARD_ALLOWED_COUNTRIES))
+            self.allow_countries = frozenset(normalize_allowed_countries(countries))
         except (OSError, ValueError, GatewayError):
             self.desktop_mode = "auto"
             self.allow_countries = HARD_ALLOWED_COUNTRIES
@@ -1717,7 +1730,7 @@ def spawn_detached_gateway(
 
 def ensure_running_and_ready(
     gw_dir: Path,
-    budget_ms: int = 5000,
+    budget_ms: int = DEFAULT_GATEWAY_PROBE_BUDGET_MS,
     require_ready_port: Optional[str] = None,
     desktop_port: int = DEFAULT_DESKTOP_PORT,
     bridge_port: int = DEFAULT_BRIDGE_PORT,
@@ -1898,10 +1911,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     subs.add_parser("status", help="Verify and print live gateway status.")
 
     probe = subs.add_parser("probe", help="Probe upstreams and print SG/AU eligibility.")
-    probe.add_argument("--budget-ms", type=int, default=5000)
+    probe.add_argument("--budget-ms", type=int, default=DEFAULT_GATEWAY_PROBE_BUDGET_MS)
 
     ens = subs.add_parser("ensure-running", help="Ensure verified gateway is running and optionally ready.")
-    ens.add_argument("--budget-ms", type=int, default=5000)
+    ens.add_argument("--budget-ms", type=int, default=DEFAULT_GATEWAY_PROBE_BUDGET_MS)
     ens.add_argument("--require-ready-port", choices=("bridge", "desktop"), default=None)
     ens.add_argument("--desktop-port", type=int, default=DEFAULT_DESKTOP_PORT)
     ens.add_argument("--bridge-port", type=int, default=DEFAULT_BRIDGE_PORT)

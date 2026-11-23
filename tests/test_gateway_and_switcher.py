@@ -6,11 +6,18 @@ Runs 100% deterministically under `run-readonly-check.sh` (`deny network*` + def
 
 from __future__ import annotations
 
+import inspect
+import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "plugin" / "scripts"))
@@ -18,6 +25,8 @@ sys.path.insert(0, str(REPO_ROOT / "plugin" / "switcher"))
 
 import codex_net_gateway as gw  # noqa: E402
 import proxy_switcher as sw  # noqa: E402
+import triage_mailer as triage  # noqa: E402
+from guards import defaults  # noqa: E402
 
 
 class DummyWriter:
@@ -33,6 +42,81 @@ class DummyWriter:
 
 
 class TestGatewayAndSwitcherOffline(unittest.TestCase):
+    def test_gateway_uses_shared_defaults(self) -> None:
+        self.assertIs(gw.HARD_ALLOWED_COUNTRIES, defaults.ALLOWED_EXIT_COUNTRIES)
+        self.assertIs(gw.VALID_MODES, defaults.GATEWAY_MODES)
+        self.assertEqual(gw.LAUNCHD_LABEL, defaults.GATEWAY_LAUNCHD_LABEL)
+        parser = gw.build_arg_parser()
+        for command in ("serve", "ensure-running", "install-agent"):
+            args = parser.parse_args([command])
+            self.assertEqual(args.desktop_port, defaults.DEFAULT_DESKTOP_PORT)
+            self.assertEqual(args.bridge_port, defaults.DEFAULT_BRIDGE_PORT)
+        for command in ("probe", "ensure-running"):
+            self.assertEqual(parser.parse_args([command]).budget_ms, defaults.DEFAULT_GATEWAY_PROBE_BUDGET_MS)
+        for command in ("install-agent", "uninstall-agent"):
+            self.assertEqual(parser.parse_args([command]).label, defaults.GATEWAY_LAUNCHD_LABEL)
+        budget = inspect.signature(gw.ensure_running_and_ready).parameters["budget_ms"]
+        self.assertEqual(budget.default, defaults.DEFAULT_GATEWAY_PROBE_BUDGET_MS)
+        with tempfile.TemporaryDirectory() as tmp:
+            gw_dir = Path(tmp)
+            (gw_dir / "state.json").write_text('{"desktop_mode": "clash", "mode_revision": 3}')
+            engine = gw.GatewayEngine(gw_dir)
+            self.assertEqual(engine.allow_countries, defaults.ALLOWED_EXIT_COUNTRIES)
+            self.assertEqual((engine.desktop_mode, engine.mode_revision), ("clash", 3))
+            self.assertEqual((engine.req_desktop_port, engine.req_bridge_port),
+                             (defaults.DEFAULT_DESKTOP_PORT, defaults.DEFAULT_BRIDGE_PORT))
+
+    def test_isolated_entry_points(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_scripts = Path(tmp) / "Switcher.app" / "Contents" / "Resources"
+            app_scripts.mkdir(parents=True)
+            switcher = shutil.copyfile(sw.__file__, app_scripts / "proxy_switcher.py")
+            for script in (gw.__file__, triage.__file__, switcher):
+                with self.subTest(script=Path(script).name):
+                    result = subprocess.run([sys.executable, "-IB", script, "--help"],
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("usage:", result.stdout)
+
+    def test_switcher_uses_loaded_gateway_budget_with_legacy_fallback(self) -> None:
+        gw_dir = Path("fake-gateway")
+        module = SimpleNamespace(
+            resolve_gateway_dir=lambda: gw_dir,
+            ensure_running_and_ready=Mock(return_value={"instance_id": "fixture", "script_sha256": "fixture"}),
+            control_rpc=Mock(return_value={}),
+        )
+        with patch.dict(sys.modules), patch.dict(os.environ, {"CODEX_NET_GATEWAY_PY": ""}):
+            loaded = sw.load_gateway_module()
+        self.assertIs(loaded.HARD_ALLOWED_COUNTRIES, defaults.ALLOWED_EXIT_COUNTRIES)
+        self.assertEqual(loaded.DEFAULT_GATEWAY_PROBE_BUDGET_MS, defaults.DEFAULT_GATEWAY_PROBE_BUDGET_MS)
+
+        module.DEFAULT_GATEWAY_PROBE_BUDGET_MS = 5250
+        sw.ensure_verified_gateway_status(Path("fake-home"), module)
+        module.ensure_running_and_ready.assert_called_with(gw_dir, budget_ms=module.DEFAULT_GATEWAY_PROBE_BUDGET_MS)
+        module.control_rpc.assert_called_with(gw_dir, {"cmd": "probe", "budget_sec": 5.25}, timeout=6.25)
+        sw.ensure_verified_gateway_status(Path("fake-home"), module, probe_now=False, budget_ms=4100)
+        module.ensure_running_and_ready.assert_called_with(gw_dir, budget_ms=4100)
+        del module.DEFAULT_GATEWAY_PROBE_BUDGET_MS
+        sw.ensure_verified_gateway_status(Path("fake-home"), module, probe_now=False)
+        module.ensure_running_and_ready.assert_called_with(gw_dir, budget_ms=5000)
+
+    def test_triage_uses_shared_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = triage.load_env_file(triage.ensure_triage_env_template(tmp))
+        self.assertEqual(config["TRIAGE_MODEL"], defaults.DEFAULT_TRIAGE_MODEL)
+        self.assertEqual(int(config["ALERT_COOLDOWN_SEC"]), defaults.DEFAULT_ALERT_COOLDOWN_SEC)
+        self.assertEqual(int(config["ALERT_MAX_RETRIES"]), defaults.DEFAULT_ALERT_MAX_RETRIES)
+        self.assertEqual(int(config["TELEMETRY_RETENTION_DAYS"]), defaults.DEFAULT_TELEMETRY_RETENTION_DAYS)
+
+        config = {"TRIAGE_API_BASE": "https://example.invalid/v1", "TRIAGE_API_KEY": "fixture", "TRIAGE_MODEL": ""}
+        with patch.object(triage.urllib.request, "urlopen", side_effect=OSError) as request:
+            triage.call_triage_api([], config)
+        self.assertEqual(json.loads(request.call_args.args[0].data)["model"], defaults.DEFAULT_TRIAGE_MODEL)
+        with patch.object(sys, "argv", ["triage_mailer.py", "--uninstall-timer"]), \
+                patch.object(triage, "manage_launchd", return_value={}) as manage, patch("builtins.print"):
+            triage.main()
+        self.assertEqual(manage.call_args.args[:2], ("uninstall", defaults.TRIAGE_TIMER_LAUNCHD_LABEL))
+
     def test_hard_allowed_countries_immutable_subset(self) -> None:
         self.assertEqual(gw.normalize_allowed_countries("sg,au"), ("AU", "SG"))
         self.assertEqual(gw.normalize_allowed_countries(["SG"]), ("SG",))
@@ -73,9 +157,7 @@ class TestGatewayAndSwitcherOffline(unittest.TestCase):
 
     def test_epoch_commit_barrier_blocks_revoked_inflight_dial(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            cfg_dir = Path(tmp) / "cfg"
-            gw_dir = gw.resolve_gateway_dir(str(cfg_dir))
-            engine = gw.GatewayEngine(gw_dir=gw_dir, desktop_port=0, bridge_port=0)
+            engine = gw.GatewayEngine(gw_dir=Path(tmp), desktop_port=0, bridge_port=0)
 
             cand = gw.UpstreamCandidate("xingyun", "星云", gw.LOOPBACK_IPV4, 7897, "socks5h", "unit")
             engine.health_map["xingyun"] = gw.UpstreamHealth(
@@ -116,8 +198,7 @@ class TestGatewayAndSwitcherOffline(unittest.TestCase):
 
     def test_stale_active_long_connection_evicted_on_ttl_expiry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            gw_dir = gw.resolve_gateway_dir(str(Path(tmp) / "cfg"))
-            engine = gw.GatewayEngine(gw_dir=gw_dir, desktop_port=0, bridge_port=0)
+            engine = gw.GatewayEngine(gw_dir=Path(tmp), desktop_port=0, bridge_port=0)
             cand = gw.UpstreamCandidate("clash", "Clash", gw.LOOPBACK_IPV4, 7879, "socks5h", "unit")
             engine.health_map["clash"] = gw.UpstreamHealth(
                 candidate=cand,

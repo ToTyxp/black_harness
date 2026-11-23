@@ -13,6 +13,7 @@ import fcntl
 import hashlib
 import json
 import os
+from pathlib import Path
 import plistlib
 import re
 import smtplib
@@ -27,13 +28,23 @@ from typing import Optional
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
+PLUGIN_ROOT = str(Path(__file__).resolve().parents[1])
+if PLUGIN_ROOT not in sys.path:
+    sys.path.insert(0, PLUGIN_ROOT)
 
 import telemetry_store  # noqa: E402
+from guards.defaults import (  # noqa: E402
+    DEFAULT_ALERT_COOLDOWN_SEC,
+    DEFAULT_ALERT_MAX_RETRIES,
+    DEFAULT_TELEMETRY_RETENTION_DAYS,
+    DEFAULT_TRIAGE_MODEL,
+    TRIAGE_TIMER_LAUNCHD_LABEL,
+)
 
 
-DEFAULT_COOLDOWN_SEC = 86400
-DEFAULT_MAX_RETRIES = 5
-DEFAULT_RETENTION_DAYS = 30
+DEFAULT_COOLDOWN_SEC = DEFAULT_ALERT_COOLDOWN_SEC
+DEFAULT_MAX_RETRIES = DEFAULT_ALERT_MAX_RETRIES
+DEFAULT_RETENTION_DAYS = DEFAULT_TELEMETRY_RETENTION_DAYS
 LOCAL_DIAGNOSTIC_GUIDANCE = (
     "请在母仓会话中运行 resolve_ticket.py list 查看本机详细诊断并销账，或在 /bbx-panel 点击 scan 巡检。"
 )
@@ -73,7 +84,7 @@ def ensure_triage_env_template(config_dir: str) -> str:
                     "# Codex-Blackbox Scheduled Triage & Email Alert Configuration (mode 0600)\n"
                     "TRIAGE_API_BASE=https://api.openai.com/v1\n"
                     "TRIAGE_API_KEY=\n"
-                    "TRIAGE_MODEL=gpt-6.2-sol\n"
+                    f"TRIAGE_MODEL={DEFAULT_TRIAGE_MODEL}\n"
                     "SMTP_HOST=\n"
                     "SMTP_PORT=465\n"
                     "SMTP_MODE=ssl\n"
@@ -102,7 +113,7 @@ def sanitize_zh_text(val: object, default: str = "", max_len: int = 120) -> str:
 def call_triage_api(outbound_events: list[dict], cfg: dict[str, str]) -> list[dict]:
     api_base = (cfg.get("TRIAGE_API_BASE") or "").rstrip("/")
     api_key = cfg.get("TRIAGE_API_KEY") or ""
-    model = cfg.get("TRIAGE_MODEL") or "gpt-6.2-sol"
+    model = cfg.get("TRIAGE_MODEL") or DEFAULT_TRIAGE_MODEL
     if not api_base or not api_key:
         return []
 
@@ -855,7 +866,7 @@ def main() -> None:
     actions.add_argument("--install-timer", action="store_true")
     actions.add_argument("--refresh-timer", action="store_true")
     actions.add_argument("--uninstall-timer", action="store_true")
-    ap.add_argument("--label", default="com.gemini-codex.triage-mailer")
+    ap.add_argument("--label", default=TRIAGE_TIMER_LAUNCHD_LABEL)
     ap.add_argument("--interval-sec", type=int, default=7200)
     ap.add_argument("--plist-dir", default=os.path.expanduser("~/Library/LaunchAgents"))
     ap.add_argument("--script-entry")

@@ -713,8 +713,10 @@ def safe_proxy_value(value: str) -> str:
 
 
 def ensure_verified_gateway_status(
-    home: Path, gw_mod: Any, probe_now: bool = True, budget_ms: int = 5000
+    home: Path, gw_mod: Any, probe_now: bool = True, budget_ms: Optional[int] = None
 ) -> Tuple[Path, Dict[str, Any]]:
+    if budget_ms is None:
+        budget_ms = getattr(gw_mod, "DEFAULT_GATEWAY_PROBE_BUDGET_MS", 5000)
     gw_dir = gw_mod.resolve_gateway_dir()
     try:
         info = gw_mod.ensure_running_and_ready(gw_dir, budget_ms=budget_ms)
