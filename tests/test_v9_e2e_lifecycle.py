@@ -373,8 +373,11 @@ class GitAndReviewLifecycleTests(LifecycleFixture):
         self.assertEqual(stopped["reason"], "INTERRUPTED")
         self.assertEqual(self.git("rev-parse", "main"), verified)
         self.assertTrue(child.is_dir())
-        record, = self.cli("status")["merges"]
-        self.assertEqual((record["main_before"], record["runs"]), (main_before, ["rebased"]))
+        self.assertEqual(self.cli("status")["merges"], [])
+        pending = self.repo / ".git" / "bbx" / "merges" / f".{verified}.pending"
+        intent = {"verified_sha": verified, "target_ref": REF, "main_before": main_before,
+                  "main_after": verified, "runs": ["rebased"]}
+        self.assertEqual(json.loads(pending.read_text()), intent)
         self.git("commit", "--allow-empty", "-qm", "Main advances beyond verified child")
         later = self.git("rev-parse", "main")
         self.assertNotEqual(later, verified)
@@ -385,7 +388,22 @@ class GitAndReviewLifecycleTests(LifecycleFixture):
             self.assertEqual(self.git("rev-parse", "main"), later)
             self.assertEqual(self.git("for-each-ref", "--format=%(refname)", REF), "")
             self.assertFalse(child.exists())
-            self.assertEqual(self.cli("status")["merges"], [record])
+            self.assertFalse(pending.exists())
+            self.assertEqual(self.cli("status")["merges"], [intent])
+
+    def test_failed_main_fast_forward_clears_pending_without_recording_merge(self):
+        child, main_before, verified = self.rebased_landed_child()
+        edited = self.repo / "src" / "left.txt"
+        edited.write_text("local main edit\n")
+
+        result = self.cli("merge-main", BRANCH, verified, "--cleanup", ok=False)
+        self.assertIn("tracked edits", result["detail"])
+        self.assertEqual(self.git("rev-parse", "main"), main_before)
+        self.assertEqual(self.cli("status")["merges"], [])
+        self.assertFalse((self.repo / ".git" / "bbx" / "merges" / f".{verified}.pending").exists())
+        self.assertEqual(self.git("rev-parse", REF), verified)
+        self.assertTrue(child.is_dir())
+        self.assertEqual(edited.read_text(), "local main edit\n")
 
     def test_review_disallows_output_in_any_worktree_or_common_git(self):
         child = Path(self.cli("child-create", BRANCH)["child_wt"])

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from argparse import ArgumentParser
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, suppress
 from dataclasses import asdict
 from inspect import signature
 from io import StringIO
@@ -29,7 +29,7 @@ from bbx_adapters import DEFAULT_BACKEND, TurnRequest, TurnResult, format_board,
 from bbx_pool_bridge import receipt_git_stat
 from bbx_pool_home import write_private
 from bbx_schema import (
-    MAIN_REF, MODULE_ID_RE, SchemaError, _git_ref_oid, _repo_common_git, _worktree_records,
+    MAIN_REF, MODULE_ID_RE, SchemaError, _atomic_write_json, _git_ref_oid, _repo_common_git, _worktree_records,
     acquire_shared_locks, require_direct_branch,
 )
 from guards.bbx_cli_spec import build_bbx_parser
@@ -626,21 +626,27 @@ def _merge_main(args):
     directory = ledger.merges_dir(repo)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with ledger._file_lock(directory / ".merge-main.lock"):
-        result = _merge_verified(repo, args.branch, target, verified)
+        result = _merge_verified(repo, args.branch, target, verified, directory / f".{verified}.pending")
         if args.cleanup:
             _cleanup_merged_child(repo, target, verified, child_path)
         return result
 
 
-def _merge_verified(repo, branch, target, verified):
+def _merge_verified(repo, branch, target, verified, pending_path):
     require_direct_branch(str(repo), MAIN_REF)
     current = _branch_tip(repo, MAIN_REF)
     records = ledger.read_merge_records(repo)
     prior = next((record for record in records if record.get("verified_sha") == verified), {})
-    if prior and (prior["target_ref"], prior["main_after"]) != (target, verified):
-        raise CommandError("merge", "MERGE_RECORD_CONFLICT", verified)
+    try:
+        pending = json.loads(pending_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        pending = {}
+    for record in (prior, pending):
+        if record and (record.get("target_ref"), record.get("main_after")) != (target, verified):
+            raise CommandError("merge", "MERGE_RECORD_CONFLICT", verified)
+    intent = prior or pending
     included = current == verified or _is_ancestor(repo, verified, current)
-    if not (prior and included):
+    if not (intent and included):
         require_direct_branch(str(repo), target)
         child_tip = _git_ref_oid(str(repo), target)
         if child_tip != verified and (child_tip or not included):
@@ -648,11 +654,12 @@ def _merge_verified(repo, branch, target, verified):
     if not included and not _is_ancestor(repo, current, verified):
         raise CommandError("merge", "NON_FAST_FORWARD", f"{current} is not an ancestor of {verified}")
 
-    merged = {"target_ref": target, "main_before": prior.get("main_before", current), "main_after": verified}
+    merged = {"target_ref": target, "main_before": intent.get("main_before", current), "main_after": verified}
+    intent_runs = intent.get("runs", intent.get("run_ids", ()))
     trailers = _merge_run_trailers(repo, merged["main_before"], verified)
-    recorded = {
+    recorded = set(intent_runs) | {
         run_id for record in records
-        if record is prior or record["main_after"] == current or _is_ancestor(repo, record["main_after"], current)
+        if record is not prior and (record["main_after"] == current or _is_ancestor(repo, record["main_after"], current))
         for run_id in record.get("runs", record.get("run_ids", ()))
     }
     run_ids = []
@@ -665,13 +672,24 @@ def _merge_verified(repo, branch, target, verified):
             run_id in trailers or _is_ancestor(repo, landed["landed_oid"], verified)
         ):
             run_ids.append(run_id)
-    record_fields = {"verified_sha": verified, **merged,
-                     "run_ids": [*prior.get("runs", prior.get("run_ids", ())), *run_ids]}
+    all_runs = [*intent_runs, *run_ids]
     if not included:
-        ledger.write_merge_record(repo, **record_fields)
-        git.merge_child_to_main(repo, branch, verified, cleanup=False)
-    record = ledger.write_merge_record(repo, **record_fields)
-    return {**merged, "run_ids": run_ids, "merge_record": str(record)}
+        _atomic_write_json(str(pending_path), {"verified_sha": verified, **merged, "runs": all_runs})
+        try:
+            git.merge_child_to_main(repo, branch, verified, cleanup=False)
+            actual = _branch_tip(repo, MAIN_REF)
+            if actual != verified and not _is_ancestor(repo, verified, actual):
+                raise CommandError("merge", "MAIN_MOVED", f"Main no longer contains {verified}")
+        except (Exception, KeyboardInterrupt):
+            # Keep the intent when Git advanced main or its tip cannot be confirmed.
+            with suppress(OSError, subprocess.SubprocessError):
+                actual = _branch_tip(repo, MAIN_REF)
+                if actual != verified and not _is_ancestor(repo, verified, actual):
+                    pending_path.unlink(missing_ok=True)
+            raise
+    record = ledger.write_merge_record(repo, verified_sha=verified, **merged, run_ids=all_runs)
+    pending_path.unlink(missing_ok=True)
+    return {**merged, "run_ids": run_ids if prior else all_runs, "merge_record": str(record)}
 
 
 def _cleanup_merged_child(repo, target, verified, child_path):

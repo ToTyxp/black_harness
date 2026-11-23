@@ -843,20 +843,59 @@ class EngineTests(unittest.TestCase):
             with self.db.run_lock(self.repo, run_id):
                 self.db.append_event(self.repo, run_id, {"type": "batch_landed", "landed_oid": TIP})
         order = []
-        self.write_merge.side_effect = lambda *args, **kwargs: order.append("record") or self.root / "merge.json"
+        pending = self.root / f".{LANDED}.pending"
+
+        def advance(*args, **kwargs):
+            self.assertEqual(json.loads(pending.read_text()), {
+                "verified_sha": LANDED, "target_ref": REF, "main_before": BASE, "main_after": LANDED,
+                "runs": ["first", "second"],
+            })
+            self.write_merge.assert_not_called()
+            order.append("advance")
+
+        def record(*args, **kwargs):
+            self.assertTrue(pending.is_file())
+            order.append("record")
+            return self.root / "merge.json"
+
+        def cleanup(*args):
+            self.assertFalse(pending.exists())
+            order.append("cleanup")
+
+        self.write_merge.side_effect = record
         with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
-              patch.object(bbx, "_branch_tip", return_value=BASE),
+              patch.object(bbx, "_branch_tip", side_effect=[BASE, LANDED]),
               patch.object(bbx, "require_direct_branch"), patch.object(bbx, "_git_ref_oid", return_value=LANDED),
               patch.object(bbx, "_is_ancestor", side_effect=lambda repo, ancestor, tip: tip == LANDED),
               patch.object(bbx, "_merge_run_trailers", return_value=set()),
-              patch.object(bbx_git, "merge_child_to_main", side_effect=lambda *args, **kwargs: order.append("advance")) as merge,
-              patch.object(bbx, "_cleanup_merged_child", side_effect=lambda *args: order.append("cleanup"))):
+              patch.object(bbx_git, "merge_child_to_main", side_effect=advance) as merge,
+              patch.object(bbx, "_cleanup_merged_child", side_effect=cleanup)):
             result = self.cli("merge-main", "feat/demo", LANDED, "--cleanup")
         self.assertEqual(result["run_ids"], ["first", "second"])
-        self.assertEqual(order, ["record", "advance", "record", "cleanup"])
+        self.assertEqual(order, ["advance", "record", "cleanup"])
         merge.assert_called_once_with(self.repo, "feat/demo", LANDED, cleanup=False)
-        self.assertEqual(self.write_merge.call_args_list, [call(self.repo, verified_sha=LANDED, target_ref=REF,
-            main_before=BASE, main_after=LANDED, run_ids=["first", "second"])] * 2)
+        self.write_merge.assert_called_once_with(self.repo, verified_sha=LANDED, target_ref=REF,
+                                                main_before=BASE, main_after=LANDED, run_ids=["first", "second"])
+
+    def test_merge_main_recovers_pending_runs_even_if_child_ref_is_gone(self):
+        pending = self.root / f".{LANDED}.pending"
+        pending.write_text(json.dumps({"verified_sha": LANDED, "target_ref": REF, "main_before": BASE,
+                                       "main_after": LANDED, "runs": ["recorded"]}))
+        with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
+              patch.object(bbx, "_branch_tip", return_value=TIP),
+              patch.object(bbx, "_is_ancestor", return_value=True),
+              patch.object(bbx, "require_direct_branch") as require_direct,
+              patch.object(bbx, "_git_ref_oid", return_value="") as child_tip,
+              patch.object(bbx, "_merge_run_trailers", return_value=set()),
+              patch.object(bbx_git, "merge_child_to_main") as merge):
+            result = self.cli("merge-main", "feat/demo", LANDED)
+        require_direct.assert_called_once_with(str(self.repo), bbx.MAIN_REF)
+        child_tip.assert_not_called()
+        merge.assert_not_called()
+        self.write_merge.assert_called_once_with(self.repo, verified_sha=LANDED, target_ref=REF,
+                                                main_before=BASE, main_after=LANDED, run_ids=["recorded"])
+        self.assertEqual(result["run_ids"], ["recorded"])
+        self.assertFalse(pending.exists())
 
     def test_merge_main_skips_recorded_runs_and_pruned_commits(self):
         pruned_oid = "d" * 40
