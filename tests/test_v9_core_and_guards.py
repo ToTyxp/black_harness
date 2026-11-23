@@ -910,9 +910,9 @@ assert _matches_locked_slice(sys.argv[2], 'run', 'v9', 'v9', sys.argv[3])
 
     def test_cli_and_guards_require_full_option_names(self):
         positionals = [str(self.repo), "run", "v9"]
-        for flag in ("--auto-st", "--unknown"):
-            with self.subTest(flag=flag):
-                args = [*positionals, flag]
+        for flags in (("--auto-st",), ("--unknown",), ("--note", "--auto-st")):
+            with self.subTest(flags=flags):
+                args = [*positionals, *flags]
                 result = subprocess.run([sys.executable, "-B", str(PLUGIN / "runtime/bbx.py"), "run", *args],
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 1, result.stderr)
@@ -923,6 +923,7 @@ assert _matches_locked_slice(sys.argv[2], 'run', 'v9', 'v9', sys.argv[3])
                 self.assertEqual(self.decision(command), "ask")
         command = shlex.join([*shlex.split(self.command), "run", *positionals, "--auto-stage"])
         self.assertEqual(self.decision(command, identity=self.lock), "allow")
+        self.assertEqual(self.decision(f"{command} --note=--auto-st", identity=self.lock), "allow")
 
     def test_quoted_paths_bind_the_same_way_as_legacy_locks(self):
         wt, repo = self.root / "work tree", self.root / "source repo"

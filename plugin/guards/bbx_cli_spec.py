@@ -188,6 +188,8 @@ def parse_bbx_subcommand_args(
                 if index + 1 >= len(args):
                     return None, []
                 value = args[index + 1]
+                if not allow_unknown and value.startswith("--") and " " not in value:
+                    return None, []
                 index += 2
             options[canonical] = value
             continue
