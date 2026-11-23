@@ -326,10 +326,13 @@ def _start_round(args):
         backend, spec = _selected_round(args, state)
         latest = _latest_round(state)
         seq = int(latest["round_id"][1:]) if latest else 0
+        session_id = state["session_id"]
+        if args.continue_turn and session_id is not None:
+            session_id = latest.get("session_id", session_id)
         started = {
             "slice_id": slice_id, "round_id": f"r{seq + 1}", "spec": spec, "spec_version": state["spec_version"],
             "backend": backend, "tier": args.tier, "expected_head_sha": state["head_sha"],
-            "session_id": latest.get("session_id", state["session_id"]) if args.continue_turn else None,
+            "session_id": session_id if args.continue_turn else None,
             "compaction_extensions": state["compaction_extensions"] if args.continue_turn else 0,
             "continuation": args.continue_turn,
         }
@@ -471,7 +474,8 @@ def _stage_slice(repo, run_id, slice_id, *, cleanup, expected_round=None):
             git.pin_staged_ref(repo, run_id, slice_id, pinned)
             _event(repo, run_id, "slice_staged", slice_id=slice_id, round_id=round_id, staged_oid=pinned,
                    spec_version=state["spec_version"], touched_paths=latest["touched_paths"])
-    result = {"run_id": run_id, "slice_id": slice_id, "staged": True, "staged_oid": pinned, "round_id": round_id}
+    result = {"ok": True, "run_id": run_id, "slice_id": slice_id, "staged": True,
+              "staged_oid": pinned, "round_id": round_id}
     if cleanup:
         try:
             _cleanup_clone(repo, wt, pinned)

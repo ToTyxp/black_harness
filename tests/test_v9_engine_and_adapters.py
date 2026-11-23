@@ -787,6 +787,8 @@ class EngineTests(unittest.TestCase):
         recast = self.cli("recast", RUN_ID, "orders", "--reason", "retry")
         self.assertEqual(recast["head_sha"], BASE)
         self.assertEqual(self.cli("status", RUN_ID)["run"]["slices"]["orders"]["head_sha"], BASE)
+        self.cli("run", RUN_ID, "orders", "--continue")
+        self.assertIsNone(self.turn.call_args.args[0].session_id)
         self.assertEqual(len(self.cli("status")["runs"]), 1)
         with (patch.object(bbx_git, "gc_repo", autospec=True, return_value={"removed": []}) as gc,
               patch.object(bbx, "probe_backend", autospec=True, return_value={"ok": True}) as probe):
