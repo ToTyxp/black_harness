@@ -28,6 +28,12 @@ app.api(
   'GET',
 );
 
+app.api(
+  '/atlas_view.js',
+  () => new Response(readFileSync(join(__dirname, 'atlas_view.js'), 'utf-8'), { contentType: 'application/javascript; charset=utf-8' }),
+  'GET',
+);
+
 app.api('/api/status', (data) => handleStatus(data, app.config?.conversationId || ''));
 app.api('/api/toggle', (data) => handleToggle(data, app.config?.conversationId || ''));
 app.api('/api/scan', (data) => handleScan(data, app.config?.conversationId || ''));

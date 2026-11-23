@@ -20,6 +20,7 @@ for _dir in (SCRIPT_DIR, RUNTIME_DIR):
     if _dir not in sys.path:
         sys.path.insert(0, _dir)
 
+import bbx_atlas  # noqa: E402
 import bbx_codex_pool  # noqa: E402
 import bbx_schema  # noqa: E402
 import telemetry_store  # noqa: E402
@@ -812,6 +813,7 @@ def collect_status(
     smtp_ready = bool((cfg.get("SMTP_HOST") or "").strip() and (cfg.get("ALERT_TO_EMAIL") or "").strip())
 
     # UI 全面静默：异常工单不再暴露到日常面板，由后台邮件通知 + 专用排障会话/自动化集中处理
+    atlas_modules = parse_workspace_atlas(ws_real) if has_ws else []
     status: Dict[str, Any] = {
         "has_workspace": has_ws,
         "workspace_name": (os.path.basename(ws_real) or "workspace") if has_ws else "未绑定项目文件夹",
@@ -827,7 +829,8 @@ def collect_status(
         "open_count": 0,
         "uncertain_count": 0,
         "open_tickets": [],
-        "atlas_modules": parse_workspace_atlas(ws_real) if has_ws else [],
+        "atlas_modules": atlas_modules,
+        "atlas_graph": bbx_atlas.build_atlas_graph(ws_real, atlas_modules) if has_ws else bbx_atlas.empty_graph(),
         "slash_commands": SLASH_COMMANDS,
         "ui_prefs": load_ui_prefs(),
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
@@ -847,9 +850,13 @@ def _safe_script_json(obj: Any, indent: Optional[int] = None) -> str:
 
 
 def _render_html(filename: str, status: Dict[str, Any]) -> str:
-    template = Path(SCRIPT_DIR).parent / "sidecars" / "bbx_panel" / filename
+    panel_dir = Path(SCRIPT_DIR).parent / "sidecars" / "bbx_panel"
     exported = {k: v for k, v in status.items() if k not in ("speed_metrics", "ui_prefs")}
-    return template.read_text(encoding="utf-8").replace("__BBX_STATUS_JSON__", _safe_script_json(exported), 1)
+    html = (panel_dir / filename).read_text(encoding="utf-8")
+    if "__BBX_ATLAS_VIEW_JS__" in html:
+        view_js = (panel_dir / "atlas_view.js").read_text(encoding="utf-8").replace("</", "<\\/")
+        html = html.replace("__BBX_ATLAS_VIEW_JS__", view_js, 1)
+    return html.replace("__BBX_STATUS_JSON__", _safe_script_json(exported), 1)
 
 
 def build_inline_html(status: Dict[str, Any]) -> str:
