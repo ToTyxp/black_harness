@@ -19,10 +19,13 @@ import tempfile
 import time
 
 from bbx_pool_home import get_config_dir, lock_file, read_json, write_json
+from bbx_pool_policy import COMPACTION_ESCALATION, CompactionEscalation
 from bbx_pool_rpc import AppServer, MESSAGE_LIMIT, RpcError, STDERR_LOG, error_summary, write_stderr_log
 from bbx_pool_turn import Turn, watchdog_limits
 
 STATE = "pool_state.json"
+LAUNCH_LOCK = ".pool-launch.lock"
+SNAPSHOT_ROOT = str(Path(__file__).resolve().parents[1])
 SOCKET_NAME = "pool.sock"
 SOCKET_LIMIT = 90
 STARTUP_SEC = 22
@@ -59,6 +62,8 @@ def socket_exchange(config, request, timeout, connect_timeout=HANDSHAKE_SEC):
         client.settimeout(connect_timeout)
         try:
             state = read_json(config / STATE, {})
+            if request.get("action") == "run" and state.get("snapshot_root", SNAPSHOT_ROOT) != SNAPSHOT_ROOT:
+                raise PoolUnavailable("The Codex pool belongs to a different plugin snapshot")
             path = Path(state["socket_path"])
             metadata = path.lstat()
             if (metadata.st_uid != os.getuid() or not stat.S_ISSOCK(metadata.st_mode)
@@ -67,6 +72,8 @@ def socket_exchange(config, request, timeout, connect_timeout=HANDSHAKE_SEC):
             client.connect(str(path))
         except (OSError, KeyError, TypeError) as exc:
             raise PoolUnavailable("Codex pool is offline") from exc
+        if request.get("action") == "run":
+            request = {**request, "snapshot_root": SNAPSHOT_ROOT}
         client.sendall((json.dumps({**request, "token": state["token"]}, ensure_ascii=False) + "\n").encode())
         if timeout != connect_timeout:
             client.settimeout(timeout)
@@ -101,7 +108,7 @@ def _startup_log_detail(path, previous):
 def start_pool(config, executable, home):
     _startup_error.set("")
     try:
-        with lock_file(config / ".pool-launch.lock"):
+        with lock_file(config / LAUNCH_LOCK):
             return _start_locked(config, executable, home)
     except (OSError, RpcError) as exc:
         _startup_error.set(error_summary(exc))
@@ -109,14 +116,19 @@ def start_pool(config, executable, home):
 
 
 def _start_locked(config, executable, home):
+    entry = Path(sys.argv[0]).absolute()
+    if (entry.name in {"bbx.py", "bbx_codex_pool.py"} and entry.parent.resolve() != entry.parent
+            and str(entry.resolve().parent.parent) != SNAPSHOT_ROOT):
+        raise PoolUnavailable("The active plugin snapshot changed while starting the pool")
     status = control(config, "status")
-    if status["running"] and not status["stopping"]:
-        if status["config_revision"] == config_revision(home):
+    if status["running"]:
+        if (not status["stopping"] and status.get("snapshot_root") == SNAPSHOT_ROOT
+                and (status["config_revision"] == config_revision(home) or status["active_turns"])):
             return True
-        if status["active_turns"]:
-            return True
-        control(config, "stop")
-        wait_for_exit(config, STARTUP_SEC)
+        if not status["stopping"]:
+            control(config, "stop")
+        if not wait_for_exit(config, STARTUP_SEC):
+            raise PoolUnavailable("Previous Codex pool did not finish draining")
     log_path = config / STDERR_LOG
     previous = None
     with suppress(OSError):
@@ -131,7 +143,7 @@ def _start_locked(config, executable, home):
     rc = None
     while time.monotonic() < deadline:
         status = control(config, "status")
-        if status["running"] and not status["stopping"]:
+        if status["running"] and not status["stopping"] and status.get("snapshot_root") == SNAPSHOT_ROOT:
             return False
         rc = process.poll()
         if rc is not None:
@@ -183,9 +195,9 @@ class Broker:
                 if action == "stop":
                     self.request_stop()
                 response = {"running": True, "active_turns": self.active, "stopping": self.stopping,
-                            "pid": os.getpid(), "config_revision": self.revision,
+                            "pid": os.getpid(), "config_revision": self.revision, "snapshot_root": SNAPSHOT_ROOT,
                             "live_turns": [turn.snapshot() for turn in list(self.turns)]}
-            elif action == "run" and not self.stopping:
+            elif action == "run" and not self.stopping and request.get("snapshot_root", SNAPSHOT_ROOT) == SNAPSHOT_ROOT:
                 response = await self.run_turn(request, reader)
             else:
                 response = {"status": 69, "fallback": True, "anomaly_reason": "app_server_unavailable"}
@@ -214,6 +226,8 @@ class Broker:
             with suppress(asyncio.CancelledError):
                 await task
             return {"status": 75, "anomaly_reason": "client_disconnect"}
+        except CompactionEscalation:
+            return {"status": COMPACTION_ESCALATION, "anomaly_reason": "compaction_escalation"}
         except (OSError, TypeError, ValueError, KeyError):
             return {"status": 64, "anomaly_reason": "turn_failed"}
         finally:
@@ -263,7 +277,7 @@ class Broker:
             async with await asyncio.start_unix_server(self.session, path, limit=MESSAGE_LIMIT):
                 path.chmod(0o600)
                 write_json(state_path, {"socket_path": str(path), "pid": os.getpid(),
-                                        "token": self.token, "codex": self.executable})
+                                        "token": self.token, "codex": self.executable, "snapshot_root": SNAPSHOT_ROOT})
                 while self.active or not self.stopping:
                     self.changed.clear()
                     remaining = self.idle - (time.monotonic() - self.last_activity)

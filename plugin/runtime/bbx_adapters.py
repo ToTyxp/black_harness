@@ -22,7 +22,7 @@ import bbx_codex_pool
 import bbx_exec_supervisor
 from bbx_pool_bridge import probe_status, record
 from bbx_pool_home import get_config_dir, prepare_home, write_json
-from bbx_pool_policy import SessionState
+from bbx_pool_policy import MAX_SOL_EXTENSIONS, SessionState
 from bbx_pool_turn import ACTIONS, role_settings, watchdog_limits
 from bbx_schema import UUID_RE
 from telemetry_store import compact_line, summarize_probe_stats
@@ -78,7 +78,6 @@ class TurnResult:
 
 _RUNTIME = Path(__file__).resolve().parent
 _WORKER_ROLES = frozenset(("sol", "astra"))
-_MAX_COMPACTION_EXTENSIONS = 1
 _CODEX_ENV_LOCK = RLock()
 _BOARD_METRICS = {
     "resolved_tier": "unknown", "spawn_ms": "-", "tok_per_sec": "-",
@@ -321,28 +320,24 @@ def _dispatch_codex(req, worker, config, executable, home):
     request = {"role": req.tier, "cwd": cwd, "repo": str(Path(req.repo).resolve()),
                "session_id": req.session_id or "", "effort": req.effort, "prompt": req.prompt,
                "output_schema": schema, **watchdog_limits()}
-    extensions = max(0, min(req.compaction_extensions, _MAX_COMPACTION_EXTENSIONS))
+    extensions = max(0, min(req.compaction_extensions, MAX_SOL_EXTENSIONS))
+    state = None
     if req.session_id:
         try:
-            state = SessionState(config, req.session_id, cwd).data
-            family = "worker" if worker else "reader"
-            if state.get("family", family) != family:
-                raise ValueError("Codex session belongs to a different role")
+            state = SessionState(config, req.session_id, cwd)
+            status, extensions = state.resume_status(req.tier, extensions)
         except (OSError, ValueError) as exc:
             return TurnResult(False, 64, req.backend, req.session_id, phase="preflight",
                               reason="invalid_codex_session", detail=str(exc)), ""
-        if req.tier == "sol":
-            extensions = min(_MAX_COMPACTION_EXTENSIONS, max(extensions, state.get("allowed_compactions", 1) - 1))
-            if state.get("compaction_escalated") and extensions == _MAX_COMPACTION_EXTENSIONS:
-                return _codex_response(req, {"status": 79}, worker=worker, extensions=extensions), ""
+        if status:
+            return _codex_response(req, {"status": status}, worker=worker, extensions=extensions), ""
 
     try:
         response = bbx_codex_pool.run_request(config, executable, home, request)
         if isinstance(response, dict) and response.get("fallback") is True:
             response = _fallback(executable, home, request)
-        elif req.tier == "sol" and req.session_id:
-            state = SessionState(config, req.session_id, cwd).data
-            extensions = min(_MAX_COMPACTION_EXTENSIONS, max(extensions, state.get("allowed_compactions", 1) - 1))
+        if state is not None:
+            _, extensions = state.resume_status(req.tier, extensions)
     except Exception as exc:
         response = {"status": 75, "anomaly_reason": "app_server_disconnect", "anomaly_detail": str(exc)}
     rollout = response.get("rollout", "") if isinstance(response, dict) else ""

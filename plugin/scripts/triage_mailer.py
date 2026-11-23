@@ -19,6 +19,7 @@ import smtplib
 import ssl
 import subprocess
 import sys
+from tempfile import NamedTemporaryFile
 import urllib.parse
 import urllib.request
 from typing import Optional
@@ -796,7 +797,8 @@ def run_once() -> dict:
         return _run_locked(log_dir, cfg)
 
 
-def manage_launchd(action: str, label: str, interval_sec: int, plist_dir: str, extra_env: dict[str, str]) -> dict:
+def manage_launchd(action: str, label: str, interval_sec: int, plist_dir: str, extra_env: dict[str, str],
+                   *, script_entry: Optional[str] = None) -> dict:
     os.makedirs(plist_dir, exist_ok=True)
     plist_path = os.path.join(plist_dir, f"{label}.plist")
     uid = os.getuid()
@@ -809,21 +811,33 @@ def manage_launchd(action: str, label: str, interval_sec: int, plist_dir: str, e
             os.remove(plist_path)
         return {"installed": False, "label": label}
 
-    script_entry = os.path.abspath(__file__)
-    py_exe = sys.executable or "/usr/bin/python3"
-    env_vars = {
-        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-        **extra_env,
-    }
-    plist_data = {
-        "Label": label,
-        "ProgramArguments": [py_exe, "-B", script_entry, "--run-once"],
-        "StartInterval": max(10, int(interval_sec)),
-        "RunAtLoad": True,
-        "EnvironmentVariables": env_vars,
-    }
-    with open(plist_path, "wb") as f:
-        plistlib.dump(plist_data, f)
+    script_entry = script_entry or os.path.abspath(__file__)
+    loaded = action == "refresh" or subprocess.run(["launchctl", "print", service_target],
+                                                    capture_output=True).returncode == 0
+    if loaded:
+        with open(plist_path, "rb") as stream:
+            plist_data = plistlib.load(stream)
+        argv = plist_data["ProgramArguments"]
+        entries = [i for i, arg in enumerate(argv) if os.path.basename(arg) == "triage_mailer.py"]
+        if len(entries) != 1:
+            raise ValueError("Loaded timer must name one triage_mailer.py entry")
+        argv[entries[0]] = script_entry
+    else:
+        plist_data = {
+            "Label": label,
+            "ProgramArguments": [sys.executable or "/usr/bin/python3", "-B", script_entry, "--run-once"],
+            "StartInterval": max(10, int(interval_sec)),
+            "RunAtLoad": True,
+            "EnvironmentVariables": {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", **extra_env},
+        }
+    pending = NamedTemporaryFile(dir=plist_dir, prefix=f".{label}.", delete=False)
+    try:
+        with pending as stream:
+            plistlib.dump(plist_data, stream)
+        os.replace(pending.name, plist_path)
+    finally:
+        if os.path.exists(pending.name):
+            os.unlink(pending.name)
 
     subprocess.run(["launchctl", "bootout", service_target], capture_output=True)
     subprocess.run(["launchctl", "bootstrap", domain_target, plist_path], check=True)

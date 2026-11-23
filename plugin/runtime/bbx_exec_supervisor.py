@@ -8,7 +8,7 @@ from pathlib import Path
 from bbx_pool_home import (
     PROFILE_READER, PROFILE_WORKER, child_environment, codex_flags, get_config_dir, read_json, worker_tmpdir, write_json,
 )
-from bbx_pool_policy import SessionState
+from bbx_pool_policy import COMPACTION_ESCALATION, CompactionEscalation, SessionState
 from bbx_pool_rpc import error_summary
 from bbx_pool_turn import instructions, is_network_error, role_settings, track_tool, watchdog_deadline, watchdog_limits
 
@@ -53,8 +53,10 @@ def fallback(args, home):
     metrics = {"pool_hit": False, "requested_tier": tier, "effort": effort, "resolved_tier": "unknown"}
     if args.session:
         state = SessionState(Path(get_config_dir()), args.session, args.cwd)
-        if state.data.get("compaction_escalated"):
-            return 79, "", {**metrics, "anomaly_reason": "compaction_escalation"}
+        try:
+            state.begin(args.role, resume=True)
+        except CompactionEscalation:
+            return COMPACTION_ESCALATION, "", {**metrics, "anomaly_reason": "compaction_escalation"}
     measured = args.output.with_name("fallback_metrics.json")
     env = dict(os.environ, CODEX_INITIAL_SESSION_ID=args.session, BBX_FALLBACK_METRICS=str(measured))
     command = exec_arguments(args.codex, home, args.cwd, args.role, args.effort, args.session, args.output, args.schema)

@@ -103,19 +103,28 @@ fi
 
 RELEASES_REAL=$(python3 -B -c 'import os, sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$RELEASES_ROOT")
 PLUGIN_LINK=$(python3 -B -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$PLUGIN_LINK")
-# Hold one lock for the active link across the flip and the launchd handoff.
+# Keep pool startup blocked across drain, link replacement, launchd and rollback.
 if [ -z "${BBX_RELEASE_LOCK_FD:-}" ]; then
   exec python3 -B -c '
 import fcntl, os, stat, sys
+from pathlib import Path
 
 link, script, *args = sys.argv[1:]
 os.makedirs(os.path.dirname(link), exist_ok=True)
-fd = os.open(link + ".publish.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-metadata = os.fstat(fd)
-if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
-    sys.exit("PUBLISH_REJECT: 发布锁必须是当前用户的普通文件")
-fcntl.flock(fd, fcntl.LOCK_EX)
-os.set_inheritable(fd, True)
+config = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
+if not config:
+    sys.path.insert(0, str(Path(script).resolve().parents[1] / "plugin"))
+    from guards.policy import BBX_CONFIG_ROOT
+    config = BBX_CONFIG_ROOT
+config = os.path.realpath(os.path.expanduser(config))
+os.makedirs(config, mode=0o700, exist_ok=True)
+for path in (link + ".publish.lock", os.path.join(config, ".pool-launch.lock")):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    metadata = os.fstat(fd)
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
+        sys.exit("PUBLISH_REJECT: 发布锁必须是当前用户的普通文件")
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    os.set_inheritable(fd, True)
 os.environ["BBX_RELEASE_LOCK_FD"] = str(fd)
 os.execv("/bin/sh", ["sh", script, *args])
 ' "$PLUGIN_LINK" "$0" "$@"
@@ -330,7 +339,18 @@ import triage_mailer
 print(triage_mailer.ensure_triage_env_template(triage_mailer.get_config_dir()))
 ' "$PLUGIN_LINK") || exit 76
 
-if [ "$ENABLE_TIMER" -eq 1 ] || [ -f "$ROLLBACK_TMP/$TIMER_LABEL.loaded" ]; then
+if [ -f "$ROLLBACK_TMP/$TIMER_LABEL.loaded" ]; then
+  TIMER_TOUCHED=1
+  TIMER_OUT=$(python3 -B -c '
+import json, sys
+
+scripts, label, plist_dir, script_entry = sys.argv[1:]
+sys.path.insert(0, scripts)
+from triage_mailer import manage_launchd
+
+print(json.dumps(manage_launchd("refresh", label, 0, plist_dir, {}, script_entry=script_entry)))
+' "$REPO_ROOT/plugin/scripts" "$TIMER_LABEL" "$PLIST_DIR" "$PLUGIN_LINK/scripts/triage_mailer.py") || exit 77
+elif [ "$ENABLE_TIMER" -eq 1 ]; then
   TIMER_TOUCHED=1
   TIMER_OUT=$(python3 -B "$PLUGIN_LINK/scripts/triage_mailer.py" --install-timer \
     --label "$TIMER_LABEL" --plist-dir "$PLIST_DIR") || exit 77

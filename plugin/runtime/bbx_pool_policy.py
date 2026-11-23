@@ -12,6 +12,13 @@ from bbx_pool_home import lock_file, private_dir, read_json, write_json
 from bbx_schema import UUID_RE
 
 COMPACTION_FILE = "compaction-escalation.json"
+COMPACTION_ESCALATION = 79
+BASE_COMPACTIONS = 1
+MAX_SOL_EXTENSIONS = 1
+
+
+class CompactionEscalation(Exception):
+    """A resumed Sol session has consumed its extra compaction."""
 
 
 class ApprovalPolicy(_ApprovalPolicy):
@@ -40,33 +47,56 @@ class SessionState:
     def save(self):
         write_json(self.path, self.data)
 
+    def _load_role(self, role):
+        self.data = read_json(self.path, {})
+        if self.data.get("cwd", self.cwd) != self.cwd:
+            raise ValueError("Codex session belongs to a different workspace")
+        self.data.setdefault("cwd", self.cwd)
+        family = "worker" if role in ("sol", "astra") else "reader"
+        if self.data.get("family", family) != family:
+            raise ValueError("Codex session belongs to a different role")
+        return family
+
+    def _resume_compaction(self, role, extensions):
+        allowed = self.data.get("allowed_compactions", BASE_COMPACTIONS)
+        extensions = min(MAX_SOL_EXTENSIONS, max(0, extensions, allowed - BASE_COMPACTIONS))
+        blocked = role == "sol" and self.data.get("compaction_escalated") and extensions >= MAX_SOL_EXTENSIONS
+        return COMPACTION_ESCALATION if blocked else 0, extensions
+
+    def resume_status(self, role, extensions=0):
+        """Read the current decision without spending the Sol extension."""
+        with lock_file(self.path.with_suffix(".lock")):
+            self._load_role(role)
+            return self._resume_compaction(role, extensions)
+
     def begin(self, role, resume):
         with lock_file(self.path.with_suffix(".lock")):
-            self.data.update(read_json(self.path, {}))
-            family = "worker" if role in ("sol", "astra") else "reader"
-            if self.data.get("family", family) != family:
-                raise ValueError("Codex session belongs to a different role")
+            family = self._load_role(role)
+            if resume and self._resume_compaction(role, 0)[0]:
+                raise CompactionEscalation
             self.data["family"] = family
             self.data.pop("pending", None)
             self.data.pop("grant", None)
-            if resume and self.data.get("compaction_escalated"):
+            escalated = resume and self.data.pop("compaction_escalated", False)
+            if escalated:
                 if role == "sol":
-                    self.data["allowed_compactions"] = self.data.get("allowed_compactions", 1) + 1
-                self.data.pop("compaction_escalated")
-                (task_tmp(self.cwd) / COMPACTION_FILE).unlink(missing_ok=True)
+                    self.data["allowed_compactions"] = BASE_COMPACTIONS + MAX_SOL_EXTENSIONS
             self.save()
-            return 0
+            if escalated:
+                (task_tmp(self.cwd) / COMPACTION_FILE).unlink(missing_ok=True)
 
     def compact(self, role):
-        count = self.data.get("compaction_count", 0) + 1
-        self.data["compaction_count"] = count
-        allowed = self.data.get("allowed_compactions", 1)
-        if role == "sol" and count > allowed:
-            self.data["compaction_escalated"] = True
+        with lock_file(self.path.with_suffix(".lock")):
+            self._load_role(role)
+            count = self.data.get("compaction_count", 0) + 1
+            self.data["compaction_count"] = count
+            allowed = self.data.get("allowed_compactions", BASE_COMPACTIONS)
+            if role == "sol" and count > allowed:
+                self.data["compaction_escalated"] = True
+                self.save()
+                write_json(task_tmp(self.cwd) / COMPACTION_FILE, {
+                    "session_id": self.session_id, "compaction_count": count, "allowed_compactions": allowed,
+                })
+                return COMPACTION_ESCALATION
             self.save()
-            write_json(task_tmp(self.cwd) / COMPACTION_FILE, {
-                "session_id": self.session_id, "compaction_count": count, "allowed_compactions": allowed,
-            })
-            return 79
-        self.save()
-        return 0
+            return 0

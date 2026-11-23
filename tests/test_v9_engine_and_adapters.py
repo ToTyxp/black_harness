@@ -6,10 +6,12 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import call, patch
 
@@ -126,21 +128,57 @@ class AdaptersTests(unittest.TestCase):
 
     def test_compaction_extension_is_recorded_once_and_retry_is_capped(self):
         self.req.session_id = SESSION
-        self.pool.return_value = {"status": 79, "session_id": SESSION}
-        with patch.object(adapters, "SessionState") as state:
-            state.side_effect = [
-                type("State", (), {"data": {"allowed_compactions": n, "compaction_escalated": True}})()
-                for n in (1, 2, 2)
-            ]
-            result = adapters.run_turn(self.req)
-            self.assertTrue(result.compaction_exhausted)
-            self.assertTrue(result.can_retry_salvage)
-            self.assertEqual(result.metrics["compaction_extensions"], 1)
-            self.req.compaction_extensions = 1
-            result = adapters.run_turn(self.req)
+        state = adapters.SessionState(self.config, SESSION, self.wt)
+        state.begin("sol", resume=False)
+        self.assertEqual([state.compact("sol"), state.compact("sol")], [0, 79])
+
+        def pool_turn(*args):
+            state.begin("sol", resume=True)
+            return {"status": state.compact("sol"), "session_id": SESSION}
+
+        self.pool.side_effect = pool_turn
+        first = adapters.run_turn(self.req)
+        self.assertTrue(first.compaction_exhausted)
+        self.assertTrue(first.can_retry_salvage)
+        self.assertEqual(first.metrics["compaction_extensions"], 1)
+        self.req.compaction_extensions = 1
+        result = adapters.run_turn(self.req)
         self.assertEqual(result.reason, "compaction_escalation")
         self.assertEqual(result.metrics["compaction_extensions"], 1)
         self.pool.assert_called_once()
+
+    def test_fallback_spends_one_sol_extension_and_allows_astra_takeover(self):
+        supervisor = adapters.bbx_exec_supervisor
+        state = adapters.SessionState(self.config, SESSION, self.wt)
+        state.begin("sol", resume=False)
+        state.compact("sol")
+        self.assertEqual(state.compact("sol"), 79)
+        marker = self.wt / ".task-tmp" / "compaction-escalation.json"
+        args = SimpleNamespace(role="sol", effort=None, session=SESSION, cwd=str(self.wt),
+                               codex="codex", output=self.wt / "output", schema=None,
+                               prompt=self.wt / "prompt", sid_out=self.wt / "session")
+        self.req.session_id = SESSION
+        self.pool.return_value = {"status": 69, "fallback": True}
+
+        def run_fallback(command, **kwargs):
+            Path(command[command.index("-o") + 1]).write_text(json.dumps(RECEIPT))
+            return subprocess.CompletedProcess(command, 0)
+
+        with (patch.object(supervisor, "get_config_dir", return_value=str(self.config)),
+              patch.object(supervisor.subprocess, "run", side_effect=run_fallback) as proc):
+            first = adapters.run_turn(self.req)
+            self.assertTrue(first.ok, first)
+            self.assertEqual(first.metrics["compaction_extensions"], 1)
+            self.assertFalse(marker.exists())
+            self.assertEqual(state.compact("sol"), 79)
+            self.assertEqual(supervisor.fallback(args, self.home)[0], 79)
+            self.assertTrue(marker.exists())
+            self.assertEqual(proc.call_count, 1)
+            args.role = "astra"
+            self.assertEqual(supervisor.fallback(args, self.home)[0], 0)
+            self.assertEqual(proc.call_count, 2)
+            self.assertFalse(marker.exists())
+            self.assertEqual(state.resume_status("sol"), (0, 1))
 
     def test_backend_and_session_are_opaque_at_dispatch_boundary(self):
         self.req.backend, self.req.session_id = "acp-provider", "opaque/non-uuid"
@@ -152,10 +190,9 @@ class AdaptersTests(unittest.TestCase):
         self.preflight.assert_not_called()
 
     def test_codex_rejects_cross_role_resume_even_if_pool_would_fallback(self):
-        with patch.object(adapters, "SessionState") as state:
-            state.return_value.data = {"family": "worker"}
-            turn = adapters.run_review(backend="codex", repo_dir=str(self.repo), prompt_text="review",
-                                       role="reviewer", session_id=SESSION)
+        adapters.SessionState(self.config, SESSION, self.repo).begin("sol", resume=False)
+        turn = adapters.run_review(backend="codex", repo_dir=str(self.repo), prompt_text="review",
+                                   role="reviewer", session_id=SESSION)
         self.assertEqual(turn.reason, "invalid_codex_session")
         self.pool.assert_not_called()
 
@@ -175,6 +212,39 @@ class AdaptersTests(unittest.TestCase):
         self.assertEqual(result["health"], {"cli": True, "gateway": True})
         self.assertEqual(result["samples"], 2)
         self.assertEqual(self.record.call_args.args[0], "pool_probe")
+
+
+class PoolSnapshotTests(unittest.TestCase):
+    def test_same_config_from_another_plugin_snapshot_drains_and_restarts(self):
+        pool = adapters.bbx_codex_pool
+        with TemporaryDirectory() as directory:
+            config = Path(directory)
+            status = {"running": True, "stopping": False, "active_turns": 1, "config_revision": [1, 2, 3]}
+            old = {**status, "snapshot_root": str(config / "previous")}
+            current = {**status, "snapshot_root": pool.SNAPSHOT_ROOT, "active_turns": 0}
+            with (patch.object(pool, "control", side_effect=[old, old, current, current]) as control,
+                  patch.object(pool, "config_revision", return_value=status["config_revision"]),
+                  patch.object(pool, "wait_for_exit", return_value=True) as wait,
+                  patch.object(pool.subprocess, "Popen") as start):
+                self.assertIs(pool.start_pool(config, "codex", config), False)
+                self.assertIs(pool.start_pool(config, "codex", config), True)
+            self.assertEqual(control.call_args_list, [
+                call(config, "status"), call(config, "stop"), call(config, "status"), call(config, "status"),
+            ])
+            wait.assert_called_once_with(config, pool.STARTUP_SEC)
+            start.assert_called_once()
+
+
+class HandoffPromptTests(unittest.TestCase):
+    def test_squad_lead_invocation_starts_with_lock_and_coordinator_approves_patch(self):
+        marker = "[SUBAGENT_LOCK role=squad_lead task=<slice_id> wt=<wt_real> repo=<repo_real>]"
+        for name in ("rules/WORKFLOWS.md", "agents/bbx-squad-lead.md"):
+            with self.subTest(name=name):
+                prompt = (ROOT / "plugin" / name).read_text(encoding="utf-8")
+                self.assertIn(f"```text\n{marker}\n```", prompt)
+                self.assertRegex(prompt, r"主控[^。]*人工 `ask`[^。]*执行")
+        lead = (ROOT / "plugin/agents/bbx-squad-lead.md").read_text(encoding="utf-8")
+        self.assertNotRegex(lead, r"(?m)^python3 .*bbx\.py update-spec")
 
 
 class PreflightTests(unittest.TestCase):
@@ -734,6 +804,7 @@ GW_LABEL = "com.codex-blackbox.net-gateway"
 TIMER_LABEL = "com.gemini-codex.triage-mailer"
 
 RELEASE_HELPERS = '''
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -742,6 +813,14 @@ import sys
 root = Path(os.environ["PUBLISH_FIXTURE"])
 release = Path(__file__).resolve().parents[1].name
 def record(step, **fields):
+    if os.environ.get("PUBLISH_CHECK_LOCK") == "1":
+        with (root / "config" / ".pool-launch.lock").open("rb+") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("Publish released the pool launch lock")
     with (root / "events.jsonl").open("a") as stream:
         print(json.dumps({"step": step, "release": release, **fields}), file=stream)
 
@@ -782,7 +861,10 @@ LAUNCHCTL = "#!/usr/bin/env python3\n" + RELEASE_HELPERS + '''
 action, *args = sys.argv[1:]
 if action == "bootstrap":
     label = Path(args[1]).stem
-    record("bootstrap", label=label, plist=Path(args[1]).read_text())
+    plist = Path(args[1]).read_text()
+    record("bootstrap", label=label, plist=plist)
+    if os.environ.get("PUBLISH_FAIL") == "timer" and str(root / "active" / "scripts") in plist:
+        sys.exit(1)
     (root / "loaded" / label).touch()
 else:
     label = args[0].split("/")[-1]
@@ -805,6 +887,7 @@ class PublisherTests(unittest.TestCase):
         self.plists.mkdir()
         self.loaded = self.root / "loaded"
         self.loaded.mkdir()
+        self.config = self.root / "config"
         self.link = self.root / "active"
         self.old = self.release(BASE)
         self.new = self.release(TIP)
@@ -814,7 +897,8 @@ class PublisherTests(unittest.TestCase):
         launchctl.write_text(LAUNCHCTL, encoding="utf-8")
         launchctl.chmod(0o700)
         self.env = dict(os.environ, PATH=f"{self.root}{os.pathsep}{os.environ['PATH']}",
-                        PUBLISH_FIXTURE=str(self.root), TMPDIR=str(self.root), BBX_RELEASE_DRAIN_SEC="30")
+                        PUBLISH_FIXTURE=str(self.root), TMPDIR=str(self.root), BBX_RELEASE_DRAIN_SEC="30",
+                        CODEX_BLACKBOX_CONFIG_DIR=str(self.config))
         self.env.pop("BBX_RELEASE_LOCK_FD", None)
         self.script = ROOT / "scripts" / "publish-plugin-release.sh"
 
@@ -847,7 +931,15 @@ class PublisherTests(unittest.TestCase):
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def launch_state(self, label, *, loaded):
-        (self.plists / (label + ".plist")).write_text("old:" + label, encoding="utf-8")
+        path = self.plists / (label + ".plist")
+        if label == TIMER_LABEL:
+            path.write_bytes(plistlib.dumps({
+                "Label": label, "StartInterval": 413, "RunAtLoad": False,
+                "ProgramArguments": ["/usr/bin/python3", "-B", str(self.old / "scripts/triage_mailer.py"), "--run-once"],
+                "EnvironmentVariables": {"PATH": "/usr/bin", "ALERT_COOLDOWN_SEC": "42"},
+            }))
+        else:
+            path.write_text("old:" + label, encoding="utf-8")
         if loaded:
             (self.loaded / label).touch()
 
@@ -884,6 +976,8 @@ class PublisherTests(unittest.TestCase):
     def test_transaction_rolls_back_gateway_triage_and_timer_failures(self):
         self.launch_state(GW_LABEL, loaded=True)
         self.launch_state(TIMER_LABEL, loaded=True)
+        originals = {path: path.read_bytes() for path in self.plists.iterdir()}
+        self.env["PUBLISH_CHECK_LOCK"] = "1"
         for step, code in (("gateway", 74), ("triage", 76), ("timer", 77)):
             with self.subTest(step=step):
                 result = self.publish("--rollback", TIP, fail=step)
@@ -892,8 +986,34 @@ class PublisherTests(unittest.TestCase):
                 self.assertNotIn("PUBLISHED_SNAPSHOT", result.stdout)
                 self.assertEqual(os.readlink(self.link), self.previous_link)
                 for label in (GW_LABEL, TIMER_LABEL):
-                    self.assertEqual((self.plists / (label + ".plist")).read_text(), "old:" + label)
+                    path = self.plists / (label + ".plist")
+                    self.assertEqual(path.read_bytes(), originals[path])
                     self.assertTrue((self.loaded / label).is_file())
+
+    def test_rollback_updates_loaded_timer_entry_under_pool_launch_lock(self):
+        self.launch_state(TIMER_LABEL, loaded=True)
+        path = self.plists / (TIMER_LABEL + ".plist")
+        expected = plistlib.loads(path.read_bytes())
+        expected["ProgramArguments"][2] = str(self.link / "scripts/triage_mailer.py")
+        self.env["PUBLISH_CHECK_LOCK"] = "1"
+        result = self.publish("--rollback", TIP)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(plistlib.loads(path.read_bytes()), expected)
+        self.assertEqual([row["step"] for row in self.events()], ["drain", "triage", "bootstrap"])
+
+    def test_timer_install_preserves_loaded_service_configuration(self):
+        self.launch_state(TIMER_LABEL, loaded=True)
+        path = self.plists / (TIMER_LABEL + ".plist")
+        expected = plistlib.loads(path.read_bytes())
+        script = ROOT / "plugin/scripts/triage_mailer.py"
+        expected["ProgramArguments"][2] = str(script)
+        result = subprocess.run(
+            [sys.executable, "-B", str(script), "--install-timer", "--plist-dir", str(self.plists),
+             "--interval-sec", "999"],
+            env=self.env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(plistlib.loads(path.read_bytes()), expected)
 
     def test_rollback_restores_existing_unloaded_plist_and_removes_first_link(self):
         self.link.unlink()
