@@ -153,6 +153,20 @@ class V9PromptContractTests(unittest.TestCase):
             self.assertIn(token, boundary)
         self.assertIn("保护契约优先", boundary)
 
+    def test_worker_verification_is_bounded_by_the_frozen_command(self):
+        verification = self.docs["worker"].split("## 切片与验证\n", 1)[1].split("\n## ", 1)[0]
+        self.assertRegex(verification, r"冻结的 `verify_cmd`[^\n]+验证上限[^\n]+Seatbelt 沙箱中复验")
+        self.assertRegex(
+            verification, r"`AGENTS.md` 仅作领域与代码规范参考[^\n]+全仓门禁、全量构建和 E2E 由主控在合流阶段负责",
+        )
+        self.assertRegex(verification, r"按需自检[^\n]+最小回归测试")
+        self.assertRegex(verification, r"沙箱限制[^\n]+立即停止[^\n]+轮询")
+        self.assertRegex(verification, r"可选自检受阻[^\n]+`assumptions`[^\n]+继续切片交付")
+        self.assertRegex(
+            verification, r"冻结的 `verify_cmd` 受阻[^\n]+立即中止[^\n]+`state`[^\n]+`blocked`"
+            r"[^\n]+`summary`[^\n]+命令、报错与所需的上游调整",
+        )
+
     def test_worker_uses_three_field_receipt_and_automatic_trailers(self):
         worker = self.docs["worker"]
         example = re.search(r"```json\s*(.*?)\s*```", worker, re.DOTALL)
