@@ -187,7 +187,7 @@ Path(output).write_text(receipt)
             [],
         ])
 
-        def exec_fixture(codex, home, cwd, role, effort, session, output, schema):
+        def exec_fixture(codex, home, cwd, role, effort, session, output, schema, **_):
             return [sys.executable, "-B", str(program), str(home), str(output), SESSION,
                     json.dumps(RECEIPT), json.dumps(next(turns))]
 
@@ -229,6 +229,31 @@ Path(output).write_text(receipt)
                                    role="reviewer", session_id=SESSION)
         self.assertEqual(turn.reason, "invalid_codex_session")
         self.pool.assert_not_called()
+
+    def test_review_model_aliases_validate_and_preserve_readonly_role(self):
+        with patch.dict(os.environ, CODEX_SOL_MODEL="sol-alias", CODEX_ASTRA_MODEL="astra-alias"):
+            for model, requested, tier, readonly in (
+                (None, "astra-alias", "fast", False), ("sol", "sol-alias", "ultrafast", False),
+                ("astra", "astra-alias", "fast", False), ("custom-sol:rev.1", "custom-sol:rev.1", "ultrafast", True),
+            ):
+                with self.subTest(model=model):
+                    self.assertEqual(adapters.role_settings("reviewer", "high", model, readonly),
+                                     (requested, "high", tier, readonly))
+            self.assertTrue(adapters.role_settings("plan-audit", None, "sol", False)[-1])
+        result = adapters.run_review(backend="codex", repo_dir=str(self.repo), prompt_text="review",
+                                     role="reviewer", model="model with spaces")
+        self.assertEqual(result.reason, "invalid_codex_request")
+        self.preflight.assert_not_called()
+
+    def test_readonly_review_stays_in_place_and_uses_reader_sessions(self):
+        adapters.SessionState(self.config, SESSION, self.repo).begin("reviewer", resume=False, readonly=True)
+        self.pool.return_value = {"status": 0, "final": "read-only review result", "session_id": SESSION}
+        turn = adapters.run_review(backend="codex", repo_dir=str(self.repo), prompt_text="review",
+                                   session_id=SESSION, readonly=True)
+        self.assertTrue(turn.ok, turn)
+        request = self.pool.call_args.args[-1]
+        self.assertEqual((request["cwd"], request["readonly"]), (str(self.repo), True))
+        self.assertFalse((self.repo / ".task-tmp").exists())
 
     def test_review_and_probe_keep_telemetry_actions(self):
         self.pool.return_value = {"status": 0, "final": "review result", "session_id": SESSION}

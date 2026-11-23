@@ -22,14 +22,16 @@ import sys
 import tempfile
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 import unicodedata
+from uuid import uuid4
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import bbx_ledger as ledger
+from bbx_pool_home import lock_file, private_dir, read_json
 import bbx_schema as schema
 from guards import git_fence
-from guards.policy import BBX_RUNS_ROOT
+from guards.policy import BBX_RUNS_ROOT, REVIEW_SANDBOX_PREFIX, review_sandbox_cwd
 
 STAGED_REF_PREFIX = "refs/bbx/v9/staged"
 IMPORTED_REF_PREFIX = "refs/bbx/v9/imported"
@@ -915,6 +917,125 @@ def merge_child_to_main(repo: Path | str, branch: str, verified_sha: str, *, cle
         if cleanup:
             _delete_child_branch(repo, ref, child, child_tip)
     return {"main_before": current, "main_after": current if already_merged else verified, "target_ref": ref}
+
+
+def _review_copy_file(source, dest):
+    if sys.platform == "darwin":
+        cloned = subprocess.run(["/bin/cp", "-cRP", source, dest], capture_output=True)
+        if not cloned.returncode:
+            return dest
+    return shutil.copy2(source, dest, follow_symlinks=False)
+
+
+def _copy_review_git(repo, work):
+    if not os.path.lexists(repo / ".git"):
+        return
+    # Git plumbing must use these checkouts even when the caller has Git overrides.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_LAZY_FETCH="1")
+
+    def run(cwd, *args, **kwargs):
+        return _git(cwd, *args, env=env, **kwargs)
+
+    def read(*args):
+        return run(repo, *args, stdout=subprocess.PIPE).stdout.removesuffix(b"\n")
+
+    common = Path(os.fsdecode(read("rev-parse", "--path-format=absolute", "--git-common-dir")))
+    index = Path(os.fsdecode(read("rev-parse", "--path-format=absolute", "--git-path", "index")))
+    shared_index = read("rev-parse", "--path-format=absolute", "--shared-index-path")
+    obj_format = read("rev-parse", "--show-object-format").decode("ascii")
+    refs = read("for-each-ref", "--format=update %(refname) %(objectname)", "refs/heads/", "refs/tags/").splitlines()
+    head = subprocess.run(["git", "-C", repo, "symbolic-ref", "-q", "HEAD"], env=env, capture_output=True)
+    if head.returncode == 1:
+        refs.append(b"update HEAD " + read("rev-parse", "--verify", "HEAD"))
+    elif head.returncode:
+        head.check_returncode()
+
+    run(work, "init", "--quiet", "--template=", f"--object-format={obj_format}")
+    git_dir = work / ".git"
+    objects = common / "objects"
+
+    def skip_objects(directory, names):
+        return {name for name in names if name in ("alternates", "http-alternates")
+                or (Path(directory) / name).is_symlink()}
+
+    shutil.copytree(objects, git_dir / "objects", dirs_exist_ok=True,
+                    ignore=skip_objects, copy_function=_review_copy_file)
+    if (shallow := common / "shallow").is_file():
+        _review_copy_file(shallow.resolve(), git_dir / "shallow")
+    if index.is_file():
+        _review_copy_file(index.resolve(), git_dir / "index")
+    if shared_index:
+        path = Path(os.fsdecode(shared_index))
+        _review_copy_file(path.resolve(strict=True), git_dir / path.name)
+    if any((objects / "info" / name).exists() for name in ("alternates", "http-alternates")):
+        # Materialize objects reachable only through a source alternate without retaining its path.
+        with tempfile.TemporaryFile(dir=work.parent) as pack:
+            run(repo, "pack-objects", "--stdout", "--revs", "--indexed-objects",
+                input=b"".join(ref.rsplit(b" ", 1)[-1] + b"\n" for ref in refs), stdout=pack)
+            pack.seek(0)
+            run(work, "index-pack", "--stdin", stdin=pack, stdout=subprocess.DEVNULL)
+    if refs:
+        run(work, "update-ref", "--no-deref", "--stdin", input=b"\n".join(refs) + b"\n")
+    if not head.returncode:
+        run(work, "symbolic-ref", "HEAD", os.fsdecode(head.stdout.removesuffix(b"\n")))
+    if shared_index:
+        run(work, "update-index", "--no-split-index")
+
+
+def _remove_review_sandbox(root):
+    # Copytree preserves directory modes. Enable deletion without following worktree symlinks.
+    root.chmod(root.stat().st_mode | stat.S_IRWXU)
+    for directory, children, _ in os.walk(root, followlinks=False):
+        for name in children:
+            path = Path(directory) / name
+            mode = path.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                path.chmod(mode | stat.S_IRWXU)
+    shutil.rmtree(root)
+
+
+@contextmanager
+def review_cow_sandbox(repo_dir, *, config_dir, session_id=None):
+    """Rebuild and remove a private review checkout, preserving its cwd across resumed turns."""
+    repo = Path(repo_dir).resolve(strict=True)
+    config = Path(config_dir)
+    temporary = Path(tempfile.gettempdir()).resolve()
+    root = temporary / f"{REVIEW_SANDBOX_PREFIX}{uuid4()}"
+    if isinstance(session_id, str) and schema.UUID_RE.fullmatch(session_id):
+        state = read_json(config / "pool-sessions" / f"{session_id.lower()}.json", {})
+        if isinstance(state, dict) and isinstance(state.get("cwd"), str):
+            work = Path(state["cwd"])
+            if review_sandbox_cwd(work):
+                root = work.parent
+    if root.is_relative_to(repo):
+        raise ValueError("The review sandbox must be outside the source checkout")
+
+    locks = private_dir(config / "review-locks")
+    with lock_file(locks / f"{root.name}.lock") as lock:
+        binding = lock.read()
+        if binding and binding != os.fsencode(repo):
+            raise ValueError("Codex review session belongs to a different checkout")
+        if root.is_symlink():
+            raise ValueError("Invalid review sandbox path")
+        if root.exists():
+            info = root.stat()
+            if not binding or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError("Invalid review sandbox directory")
+            _remove_review_sandbox(root)
+        if not binding:
+            lock.write(os.fsencode(repo))
+            lock.flush()
+        root.mkdir(mode=0o700)
+        try:
+            work = root / "work"
+            shutil.copytree(repo, work, symlinks=True, ignore=shutil.ignore_patterns(".git", ".task-tmp"),
+                            copy_function=_review_copy_file)
+            work.chmod(work.stat().st_mode | stat.S_IRWXU)
+            _copy_review_git(repo, work)
+            yield work
+        finally:
+            _remove_review_sandbox(root)
 
 
 def review_tracked_snapshot(repo: Path | str) -> Tuple[str, str]:

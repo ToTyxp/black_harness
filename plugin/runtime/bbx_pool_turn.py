@@ -13,6 +13,7 @@ import time
 from bbx_pool_home import PROFILE_READER, PROFILE_WORKER, worker_tmpdir
 from bbx_pool_policy import APPROVAL_METHODS, ApprovalPolicy, SessionState, operation
 from bbx_pool_rpc import RpcError, error_summary
+from guards.policy import review_sandbox_cwd
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 ROLES = {
@@ -26,6 +27,7 @@ ACTIONS = {
     "reviewer": "reviewer_run", "plan-audit": "plan_audit_run",
 }
 PROMPTS = Path(__file__).resolve().parent / "prompts"
+MODEL_NAME = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 OUTPUT_EVENTS = {
     "item/commandExecution/outputDelta", "item/fileChange/outputDelta",
     "command/exec/outputDelta", "process/outputDelta",
@@ -97,17 +99,29 @@ def is_network_error(message, info=None):
     return bool(NETWORK_ERROR_TYPES.intersection(info_types) or NET_ERR_PAT.search(message))
 
 
-def role_settings(role, effort):
-    model, default, tier = ROLES[role]
-    readonly = role in ("reviewer", "plan-audit")
-    model = os.environ.get("CODEX_SOL_MODEL" if role == "sol" else "CODEX_ASTRA_MODEL") or model
-    if effort is not None and (not readonly or effort not in EFFORTS):
+def role_settings(role, effort, model=None, readonly=None):
+    _, default_effort, default_tier = ROLES[role]
+    is_readonly = role == "plan-audit" or readonly is True
+    if model not in (None, "") and (not isinstance(model, str) or not MODEL_NAME.fullmatch(model)):
+        raise ValueError("Invalid Codex model name")
+    selected = model or ("sol" if default_tier == "ultrafast" else "astra")
+    if selected in ("sol", "astra"):
+        default_model, _, tier = ROLES[selected]
+        model = os.environ.get(f"CODEX_{selected.upper()}_MODEL") or default_model
+    else:
+        model, tier = selected, "ultrafast" if "sol" in selected.lower() else "fast"
+    if effort is not None and (role not in ("reviewer", "plan-audit") or effort not in EFFORTS):
         raise ValueError("Unsupported reasoning effort")
-    return model, effort or default, tier, readonly
+    return model, effort or default_effort, tier, is_readonly
 
 
-def instructions(readonly):
-    return (PROMPTS / ("REVIEWER_PROMPT.md" if readonly else "WORKER_AGENTS.md")).read_text(encoding="utf-8")
+def instructions(readonly, role=None):
+    name = "WORKER_AGENTS.md"
+    if readonly:
+        name = "REVIEWER_PROMPT.md"
+    elif role == "reviewer":
+        name = "CODE_REVIEW_PROMPT.md"
+    return (PROMPTS / name).read_text(encoding="utf-8")
 
 
 def resolved_tier(tier):
@@ -126,7 +140,11 @@ class Turn:
         self.schema = request.get("output_schema")
         if not isinstance(self.prompt, str) or (self.schema is not None and not isinstance(self.schema, dict)):
             raise ValueError("Turn requires a text prompt and an optional output schema")
-        self.model, self.effort, self.tier, self.readonly = role_settings(self.role, request.get("effort"))
+        self.model, self.effort, self.tier, self.readonly = role_settings(
+            self.role, request.get("effort"), request.get("model"), request.get("readonly"),
+        )
+        if self.role == "reviewer" and not self.readonly and not review_sandbox_cwd(self.cwd):
+            raise ValueError("Executable review requires a managed review checkout")
         self.profile = PROFILE_READER if self.readonly else PROFILE_WORKER
         self.policy = ApprovalPolicy(config, self.cwd, request.get("repo"), self.readonly)
         self.queue = asyncio.Queue()
@@ -155,7 +173,7 @@ class Turn:
             "output_tokens", "input_tokens", "cached_input_tokens", "compaction_count",
             "subagent_spawns", "approval_green", "approval_red", "suppressed_output_bytes",
         ), 0)
-        self.metrics.update(requested_tier=self.tier, resolved_tier="unknown", effort=self.effort)
+        self.metrics.update(requested_tier=self.tier, resolved_tier="unknown", effort=self.effort, model=self.model)
         self.started = time.monotonic()
         self.last_progress = self.started
 
@@ -223,13 +241,15 @@ class Turn:
                     "model": self.model, "cwd": self.cwd, "serviceTier": self.tier,
                     "approvalPolicy": "never" if self.readonly else "on-request",
                     # Codex 0.170.0 accepts one selector. Named profiles retain filesystem deny rules.
-                    "permissions": self.profile, "developerInstructions": instructions(self.readonly),
+                    "permissions": self.profile, "developerInstructions": instructions(self.readonly, self.role),
                     "config": {"model_reasoning_effort": self.effort},
                 }
                 if self.readonly:
                     params["config"].update(project_doc_max_bytes=0, features={"multi_agent": False})
                 else:
                     params["config"]["shell_environment_policy"] = {"set": {"TMPDIR": str(worker_tmpdir(self.cwd))}}
+                    if self.role == "reviewer":
+                        params["config"]["project_doc_max_bytes"] = 0
                 if resume:
                     params.update(threadId=self.sid, excludeTurns=True)
                     if self.sid in self.rpc.routes:
@@ -250,7 +270,7 @@ class Turn:
                 self.rpc.routes[self.sid] = self.queue
                 attached = True
                 self.state = self.state or SessionState(self.config, self.sid, self.cwd)
-                self.state.begin(self.role, resume)
+                self.state.begin(self.role, resume, readonly=self.readonly)
                 self.metrics["compaction_count"] = self.state.data.get("compaction_count", 0)
                 params = {
                     "threadId": self.sid, "input": [{"type": "text", "text": self.prompt}],
@@ -406,7 +426,7 @@ class Turn:
         seen = max(len(self.compaction_items), self.compacted)
         while seen > self.counted and not self.rc:
             self.counted += 1
-            self.rc = self.state.compact(self.role)
+            self.rc = self.state.compact(self.role, readonly=self.readonly)
             self.metrics["compaction_count"] = self.state.data["compaction_count"]
 
     def approval(self, message, params):

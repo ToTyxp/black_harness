@@ -7,6 +7,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from guards.pool_approval import APPROVAL_METHODS, LEGACY, PERMISSIONS, approval_response, operation
 from guards.pool_approval import ApprovalPolicy as _ApprovalPolicy
+from guards.policy import review_approval_paths_within_checkout, review_sandbox_cwd
 
 from bbx_pool_home import lock_file, private_dir, read_json, write_json
 from bbx_schema import UUID_RE
@@ -23,7 +24,12 @@ class CompactionEscalation(Exception):
 
 class ApprovalPolicy(_ApprovalPolicy):
     def classify(self, op, *, home=None):
-        return super().classify(op, home=Path.home() if home is None else home)
+        home = Path.home() if home is None else home
+        tier = super().classify(op, home=home)
+        if tier == "green" and review_sandbox_cwd(self.cwd):
+            if not review_approval_paths_within_checkout(self.cwd, op, home=home):
+                return "red"
+        return tier
 
 
 def task_tmp(cwd):
@@ -47,12 +53,15 @@ class SessionState:
     def save(self):
         write_json(self.path, self.data)
 
-    def _load_role(self, role):
+    def _load_role(self, role, readonly=None):
         self.data = read_json(self.path, {})
         if self.data.get("cwd", self.cwd) != self.cwd:
             raise ValueError("Codex session belongs to a different workspace")
         self.data.setdefault("cwd", self.cwd)
-        family = "worker" if role in ("sol", "astra") else "reader"
+        if role == "plan-audit" or readonly is True:
+            family = "reader"
+        else:
+            family = "reviewer" if role == "reviewer" else "worker"
         if self.data.get("family", family) != family:
             raise ValueError("Codex session belongs to a different role")
         return family
@@ -63,15 +72,15 @@ class SessionState:
         blocked = role == "sol" and self.data.get("compaction_escalated") and extensions >= MAX_SOL_EXTENSIONS
         return COMPACTION_ESCALATION if blocked else 0, extensions
 
-    def resume_status(self, role, extensions=0):
+    def resume_status(self, role, extensions=0, *, readonly=None):
         """Read the current decision without spending the Sol extension."""
         with lock_file(self.path.with_suffix(".lock")):
-            self._load_role(role)
+            self._load_role(role, readonly)
             return self._resume_compaction(role, extensions)
 
-    def begin(self, role, resume):
+    def begin(self, role, resume, *, readonly=None):
         with lock_file(self.path.with_suffix(".lock")):
-            family = self._load_role(role)
+            family = self._load_role(role, readonly)
             if resume and self._resume_compaction(role, 0)[0]:
                 raise CompactionEscalation
             self.data["family"] = family
@@ -85,9 +94,9 @@ class SessionState:
             if escalated:
                 (task_tmp(self.cwd) / COMPACTION_FILE).unlink(missing_ok=True)
 
-    def compact(self, role):
+    def compact(self, role, *, readonly=None):
         with lock_file(self.path.with_suffix(".lock")):
-            self._load_role(role)
+            self._load_role(role, readonly)
             count = self.data.get("compaction_count", 0) + 1
             self.data["compaction_count"] = count
             allowed = self.data.get("allowed_compactions", BASE_COMPACTIONS)

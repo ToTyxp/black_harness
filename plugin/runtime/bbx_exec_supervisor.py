@@ -12,6 +12,7 @@ from bbx_pool_policy import COMPACTION_ESCALATION, CompactionEscalation, Session
 from bbx_pool_rpc import error_summary
 from bbx_pool_turn import instructions, is_network_error, role_settings, track_tool, watchdog_deadline, watchdog_limits
 from bbx_schema import UUID_RE
+from guards.policy import review_sandbox_cwd
 
 RUNTIME = Path(__file__).resolve().parent
 
@@ -27,8 +28,8 @@ COMPACTION_KINDS = {"compacted", "compaction", "context_compaction", "context_co
 ITEM_EVENTS = {"item.started", "item.updated", "item.completed"}
 
 
-def exec_arguments(codex, home, cwd, role, effort, session, output, schema):
-    model, level, tier, readonly = role_settings(role, effort)
+def exec_arguments(codex, home, cwd, role, effort, session, output, schema, *, model=None, readonly=None):
+    model, level, tier, readonly = role_settings(role, effort, model, readonly)
     profile = PROFILE_READER if readonly else PROFILE_WORKER
     command = [codex, "--no-daemon", "-a", "never", "exec", "--cd", cwd]
     if session:
@@ -38,11 +39,13 @@ def exec_arguments(codex, home, cwd, role, effort, session, output, schema):
         "-c", "default_permissions=" + json.dumps(profile),
         "-c", "model_reasoning_effort=" + json.dumps(level),
         "-c", "service_tier=" + json.dumps(tier),
-        "-c", "developer_instructions=" + json.dumps(instructions(readonly), ensure_ascii=False),
+        "-c", "developer_instructions=" + json.dumps(instructions(readonly, role), ensure_ascii=False),
         *codex_flags(home), "-o", str(output),
     ]
+    if readonly or role == "reviewer":
+        command += ["-c", "project_doc_max_bytes=0"]
     if readonly:
-        command += ["-c", "project_doc_max_bytes=0", "--disable", "multi_agent"]
+        command += ["--disable", "multi_agent"]
     else:
         command += ["-c", "shell_environment_policy.set.TMPDIR=" + json.dumps(str(worker_tmpdir(cwd)), ensure_ascii=False)]
     if schema:
@@ -53,20 +56,27 @@ def exec_arguments(codex, home, cwd, role, effort, session, output, schema):
 
 
 def fallback(args, home):
-    _, effort, tier, _ = role_settings(args.role, args.effort)
-    metrics = {"pool_hit": False, "requested_tier": tier, "effort": effort, "resolved_tier": "unknown"}
+    overrides = {"model": getattr(args, "model", None), "readonly": getattr(args, "readonly", None)}
+    model, effort, tier, readonly = role_settings(args.role, args.effort, **overrides)
+    metrics = {"pool_hit": False, "requested_tier": tier, "effort": effort, "resolved_tier": "unknown", "model": model}
+    if args.role == "reviewer" and not readonly and not review_sandbox_cwd(args.cwd):
+        return 64, "", {**metrics, "anomaly_reason": "invalid_codex_request",
+                        "error_detail": "Executable review requires a managed review checkout"}
     config = Path(get_config_dir())
     if args.session:
         state = SessionState(config, args.session, args.cwd)
         try:
-            state.begin(args.role, resume=True)
+            state.begin(args.role, resume=True, readonly=readonly)
         except CompactionEscalation:
             return COMPACTION_ESCALATION, "", {**metrics, "anomaly_reason": "compaction_escalation"}
     measured = args.output.with_name("fallback_metrics.json")
     env = dict(os.environ, CODEX_HOME=str(home), CODEX_BLACKBOX_CONFIG_DIR=str(config),
                CODEX_INITIAL_SESSION_ID=args.session or "", BBX_POOL_FALLBACK_ROLE=args.role,
+               BBX_POOL_FALLBACK_READONLY=str(int(readonly)),
                BBX_FALLBACK_METRICS=str(measured))
-    command = exec_arguments(args.codex, home, args.cwd, args.role, args.effort, args.session, args.output, args.schema)
+    command = exec_arguments(
+        args.codex, home, args.cwd, args.role, args.effort, args.session, args.output, args.schema, **overrides,
+    )
     result = subprocess.run(
         [sys.executable, "-B", str(RUNTIME / "bbx_exec_supervisor.py"), str(args.prompt), args.cwd, str(args.sid_out),
          str(RUNTIME.parent / "scripts" / "codex_net_gateway.py"), *command],
@@ -86,11 +96,12 @@ def _find_rollout(home, session_id):
 
 
 class _Compactions:
-    def __init__(self, role, config, cwd, resumed):
+    def __init__(self, role, config, cwd, resumed, readonly=None):
         self.role = role
         self.config = config
         self.cwd = cwd
         self.resumed = resumed
+        self.readonly = readonly
         self.state = None
         self.items = set()
         self.signals = {}
@@ -133,11 +144,11 @@ class _Compactions:
         if self.state is None:
             self.state = SessionState(Path(self.config), session_id, self.cwd)
             if session_id != self.resumed:
-                self.state.begin(self.role, resume=False)
+                self.state.begin(self.role, resume=False, readonly=self.readonly)
         seen = max(self.signals.values(), default=0)
         while self.counted < seen:
             self.counted += 1
-            if self.state.compact(self.role) == COMPACTION_ESCALATION:
+            if self.state.compact(self.role, readonly=self.readonly) == COMPACTION_ESCALATION:
                 raise CompactionEscalation
 
 
@@ -152,7 +163,8 @@ def main():
     supervisor_cfg_dir = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "")
     codex_home = os.path.expanduser(os.environ["CODEX_HOME"])
     session_id = os.environ.get("CODEX_INITIAL_SESSION_ID", "").strip()
-    compactions = _Compactions(os.environ.get("BBX_POOL_FALLBACK_ROLE"), supervisor_cfg_dir, run_cwd, session_id)
+    compactions = _Compactions(os.environ.get("BBX_POOL_FALLBACK_ROLE"), supervisor_cfg_dir, run_cwd, session_id,
+                               readonly=os.environ.get("BBX_POOL_FALLBACK_READONLY") == "1")
     rollout_path = _find_rollout(codex_home, session_id)
     rollout_offset = 0
     if rollout_path:

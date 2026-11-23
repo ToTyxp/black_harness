@@ -65,7 +65,7 @@ def worker_turn(request, *, action, name, rendezvous):
                       summary=receipt["summary"], raw_text=json.dumps(receipt))
 
 
-def review_turn(*, backend, repo_dir, prompt_text, role, effort, session_id, edit=None, commit=False):
+def review_turn(*, backend, repo_dir, prompt_text, role, effort, session_id, edit=None, commit=False, model=None):
     from bbx_adapters import TurnResult
 
     assert prompt_text == "Review the checkout." and session_id == REVIEW_SESSION
@@ -76,6 +76,34 @@ def review_turn(*, backend, repo_dir, prompt_text, role, effort, session_id, edi
     else:
         (Path(repo_dir) / ".DS_Store").write_bytes(b"refreshed")
     return TurnResult(True, 0, backend, session_id, raw_text=REVIEW_OUTPUT)
+
+
+def isolated_review_turn(request, worker, config, executable, home):
+    from bbx_adapters import TurnResult
+
+    cwd = Path(request.cwd)
+    assert not worker and request.tier == "reviewer" and request.model == "sol"
+    assert cwd != Path(request.repo) and cwd.parent.name.startswith("bbx-review-")
+    assert not (cwd / ".task-tmp").exists()
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    assert git("rev-parse", "--git-common-dir") == ".git"
+    assert git("show", "HEAD:src/left.txt") == "baseline"
+    assert git("show", ":src/left.txt") == "staged edit"
+    assert git("branch", "--show-current") == "review-source"
+    assert git("rev-parse", "review-tag") == git("rev-parse", "HEAD")
+    assert (cwd / "src/left.txt").read_text() == "unstaged edit\n"
+    assert (cwd / "untracked.txt").read_text() == "untracked\n"
+    probe = cwd / ".task-tmp"
+    probe.mkdir()
+    subprocess.run([sys.executable, "-B", "-c", "from pathlib import Path; Path('probe').touch()"],
+                   cwd=probe, check=True)
+    probe.chmod(0o500)
+    (cwd / "src/left.txt").write_text("changed only in review\n")
+    git("add", "src/left.txt")
+    return TurnResult(True, 0, request.backend, raw_text=str(cwd)), ""
 
 
 def model_fixture_main(argv):
@@ -97,7 +125,14 @@ def model_fixture_main(argv):
         with patch.object(bbx.ledger, "write_merge_record", side_effect=interrupt_final_write):
             return bbx.main(argv[1:])
     verify_fixture = scenario.pop("verify_fixture", False)
-    if scenario.get("review"):
+    if scenario.get("isolated_review"):
+        replacements = {
+            "_codex_executable": lambda **_: "offline",
+            "_gateway_preflight": dict,
+            "prepare_home": lambda config, *_: config,
+            "_dispatch_codex": isolated_review_turn,
+        }
+    elif scenario.get("review"):
         replacements = {"run_review": lambda **kwargs: review_turn(
             **kwargs, edit=scenario.get("edit"), commit=scenario.get("commit", False),
         )}
@@ -424,6 +459,27 @@ class GitAndReviewLifecycleTests(LifecycleFixture):
         result = self.cli("review", "--prompt", prompt, "--out", out, ok=False)
         self.assertEqual(result["reason"], "OUTPUT_INSIDE_REVIEW_TREE")
         self.assertFalse(out.exists())
+
+    def test_executable_review_runs_in_a_disposable_copy_of_a_linked_worktree(self):
+        prompt = self.root / "review.md"
+        prompt.write_text("Review the checkout.")
+        worktree = self.root / "linked-worktree"
+        self.git("tag", "review-tag")
+        self.git("worktree", "add", "-b", "review-source", str(worktree))
+        self.repo = worktree
+        tracked = worktree / "src/left.txt"
+        tracked.write_text("staged edit\n")
+        self.git("add", "src/left.txt")
+        tracked.write_text("unstaged edit\n")
+        (worktree / "untracked.txt").write_text("untracked\n")
+        before = self.git("status", "--short", "--branch")
+        result = self.cli("review", "--prompt", prompt, "--model", "sol", model={"isolated_review": True})
+        self.assertNotIn("warning", result)
+        self.assertFalse(Path(result["raw_text"]).parent.exists())
+        self.assertFalse((worktree / ".task-tmp").exists())
+        self.assertEqual(tracked.read_text(), "unstaged edit\n")
+        self.assertEqual(self.git("show", ":src/left.txt"), "staged edit")
+        self.assertEqual(self.git("status", "--short", "--branch"), before)
 
     def test_review_detects_head_changes_and_equal_length_edits(self):
         (self.repo / "src/left.txt").write_text("first edit\n")

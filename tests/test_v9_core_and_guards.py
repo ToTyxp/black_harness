@@ -574,6 +574,21 @@ class GitFenceTests(RepoFixture):
             self.assertEqual(snapshots[0][0], snapshots[1][0])
             self.assertNotEqual(snapshots[0][1], snapshots[1][1])
 
+    def test_review_copy_materializes_alternate_objects_for_detached_head(self):
+        alternate = self.repo.parent / "alternate-checkout"
+        git(self.repo, "clone", "--shared", "--quiet", str(self.repo), str(alternate))
+        git(alternate, "checkout", "--quiet", "--detach", self.base)
+        (alternate / "source.txt").write_text("staged in alternate\n")
+        git(alternate, "add", "source.txt")
+        git(alternate, "update-index", "--split-index")
+        with bbx_git.review_cow_sandbox(alternate, config_dir=self.repo.parent / "review-config") as work:
+            self.assertFalse((work / ".git/objects/info/alternates").exists())
+            self.assertEqual(git(work, "branch", "--show-current"), "")
+            self.assertEqual(git(work, "rev-parse", "HEAD"), self.base)
+            self.assertEqual(git(work, "show", "HEAD:source.txt"), git(self.repo, "show", "HEAD:source.txt"))
+            self.assertEqual(git(work, "show", ":source.txt"), "staged in alternate")
+        self.assertFalse(work.parent.exists())
+
     def test_commit_msg_accepts_v9_card_and_stamps_round_trailers_once(self):
         path = self.root / "message"
         message = card("slice").split("\nBBX-Mode:", 1)[0]

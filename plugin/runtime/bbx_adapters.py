@@ -6,7 +6,8 @@ Separates orchestration from specific CLI/pool backends (default: codex; ready f
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 import json
 import os
 import re
@@ -20,14 +21,14 @@ from types import SimpleNamespace
 
 import bbx_codex_pool
 import bbx_exec_supervisor
+from bbx_git import review_cow_sandbox
 from bbx_pool_bridge import probe_status, record
 from bbx_pool_home import get_config_dir, prepare_home, write_json
 from bbx_pool_policy import MAX_SOL_EXTENSIONS, SessionState
 from bbx_pool_turn import ACTIONS, role_settings, watchdog_limits
-from bbx_schema import UUID_RE
+from bbx_schema import UUID_RE, workspace_root
 from telemetry_store import compact_line, summarize_probe_stats
 
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -221,7 +222,7 @@ def _fallback(executable, home, request):
         args = SimpleNamespace(codex=executable, role=request["role"], cwd=request["cwd"],
                                effort=request["effort"], session=request["session_id"],
                                prompt=root / "prompt", output=root / "output", sid_out=root / "session",
-                               schema=None)
+                               schema=None, model=request.get("model"), readonly=request.get("readonly"))
         args.prompt.write_text(request["prompt"], encoding="utf-8")
         if request["output_schema"] is not None:
             args.schema = root / "schema.json"
@@ -291,7 +292,7 @@ def _codex_turn(req, *, worker):
     try:
         if role not in (_WORKER_ROLES if worker else {"reviewer", "plan-audit"}):
             raise ValueError("Unsupported Codex role")
-        role_settings(role, req.effort)
+        _, _, _, readonly = role_settings(role, req.effort, req.model, req.readonly)
         if req.session_id is not None and not UUID_RE.fullmatch(req.session_id):
             raise ValueError("Invalid Codex session ID")
         if not req.cwd or not Path(req.cwd).is_dir() or not req.repo or not Path(req.repo).is_dir():
@@ -317,12 +318,24 @@ def _codex_turn(req, *, worker):
         result = TurnResult(False, 75, req.backend, req.session_id, phase="preflight",
                             reason="codex_home_preflight_failed", detail=str(exc))
     else:
-        with _codex_environment(PATH=search):
-            result, rollout = _dispatch_codex(req, worker, config, executable, home)
-        record(action, result.exit_code or int(not result.ok), time.monotonic() - start,
-               req.cwd, rollout, result.metrics, raw_diag=compact_line(
-                   " | ".join(str(value) for value in (result.reason, result.detail) if value), 4096))
-        return result
+        isolated_review = role == "reviewer" and not readonly
+        sandbox = (review_cow_sandbox(req.cwd, config_dir=config, session_id=req.session_id)
+                   if isolated_review else nullcontext(req.cwd))
+        try:
+            with sandbox as cwd:
+                dispatch = replace(req, cwd=str(cwd), repo=workspace_root(req.repo)) if isolated_review else req
+                with _codex_environment(PATH=search):
+                    result, rollout = _dispatch_codex(dispatch, worker, config, executable, home)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            if not isolated_review:
+                raise
+            result = TurnResult(False, 75, req.backend, req.session_id, phase="preflight",
+                                reason="review_sandbox_failed", detail=str(exc))
+        else:
+            record(action, result.exit_code or int(not result.ok), time.monotonic() - start,
+                   req.cwd, rollout, result.metrics, raw_diag=compact_line(
+                       " | ".join(str(value) for value in (result.reason, result.detail) if value), 4096))
+            return result
     record(action, result.exit_code, time.monotonic() - start, req.cwd, raw_diag=result.reason)
     return result
 
@@ -334,13 +347,13 @@ def _dispatch_codex(req, worker, config, executable, home):
         schema = WORKER_RECEIPT_SCHEMA
     request = {"role": req.tier, "cwd": cwd, "repo": str(Path(req.repo).resolve()),
                "session_id": req.session_id or "", "effort": req.effort, "prompt": req.prompt,
-               "output_schema": schema, **watchdog_limits()}
+               "output_schema": schema, "model": req.model, "readonly": req.readonly, **watchdog_limits()}
     extensions = max(0, min(req.compaction_extensions, MAX_SOL_EXTENSIONS))
     state = None
     if req.session_id:
         try:
             state = SessionState(config, req.session_id, cwd)
-            status, extensions = state.resume_status(req.tier, extensions)
+            status, extensions = state.resume_status(req.tier, extensions, readonly=req.readonly)
         except (OSError, ValueError) as exc:
             return TurnResult(False, 64, req.backend, req.session_id, phase="preflight",
                               reason="invalid_codex_session", detail=str(exc)), ""
@@ -352,7 +365,7 @@ def _dispatch_codex(req, worker, config, executable, home):
         if isinstance(response, dict) and response.get("fallback") is True:
             response = _fallback(executable, home, request)
         if state is not None:
-            _, extensions = state.resume_status(req.tier, extensions)
+            _, extensions = state.resume_status(req.tier, extensions, readonly=req.readonly)
     except Exception as exc:
         response = {"status": 75, "anomaly_reason": "app_server_disconnect", "anomaly_detail": str(exc)}
     rollout = response.get("rollout", "") if isinstance(response, dict) else ""

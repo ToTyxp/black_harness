@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 from typing import Optional, Tuple
 
 CREDENTIAL_ROOTS = ("~/.ssh", "~/.aws")
@@ -28,6 +29,29 @@ BBX_ASK_SUBCMDS = frozenset({"batch-init", "update-spec", "merge-main"})
 BBX_READ_ONLY_SUBCMDS = frozenset({"status", "probe", "gc", "atlas"})
 BBX_INSTALLED_PLUGIN = "~/.gemini/config/plugins/codex-blackbox"
 MOTHER_REPO_MARKER = os.path.join("scripts", "publish-plugin-release.sh")
+REVIEW_SANDBOX_PREFIX = "bbx-review-"
+
+
+def review_sandbox_cwd(cwd):
+    path = Path(cwd)
+    return (path.name == "work" and path.parent.name.startswith(REVIEW_SANDBOX_PREFIX)
+            and path.parent.parent == Path(tempfile.gettempdir()).resolve() and path.resolve() == path)
+
+
+def review_approval_paths_within_checkout(cwd, operation, *, home):
+    from .pool_approval import _requested_paths
+    from .shell_guard import path_forms, split_flat_commands, within
+
+    def contained(path, base):
+        return all(within(form, cwd) for form in path_forms(home_path(path, home), base))
+
+    initial = os.path.join(cwd, home_path(operation["cwd"], home))
+    return contained(initial, cwd) and all(
+        contained(path, initial) for path in _requested_paths(operation)
+    ) and all(
+        contained(path, initial) for _, operands in split_flat_commands(operation["command"])
+        for path in operands if path and "://" not in path
+    )
 
 
 def home_path(path, home):

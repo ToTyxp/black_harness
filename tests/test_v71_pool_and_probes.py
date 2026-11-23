@@ -72,7 +72,7 @@ run_request = pool.run_request
 if __name__ == "__main__":
     sys.exit(pool.main())
 """
-FAKE_CLI = """
+FAKE_CLI = r"""
 import os, sys
 from pathlib import Path
 
@@ -84,8 +84,20 @@ def receipt(summary):
     return fake.json.dumps({"state": "completed", "summary": summary, "assumptions": []})
 
 class WorkerReceiptServer(fake.FakeServer):
+    def dispatch(self, msg):
+        if msg.get("method") == "turn/start":
+            params = msg["params"]
+            self.threads[params["threadId"]]["fixtureOutputSchema"] = params.get("outputSchema")
+        super().dispatch(msg)
+
+    def legacy_turn(self, ctx, prompt, params):
+        plan = "# Target Plan Document for Review\n\n"
+        if prompt.startswith(plan + "approvals "):
+            prompt = prompt.removeprefix(plan)
+        super().legacy_turn(ctx, prompt, params)
+
     def finish(self, ctx, status="completed"):
-        if self.threads[ctx["sid"]].get("permissions") == "bbx_isolated" and status == "completed":
+        if self.threads[ctx["sid"]].get("fixtureOutputSchema") is not None and status == "completed":
             ctx["final"] = receipt(ctx["final"])
         super().finish(ctx, status)
 
@@ -662,7 +674,7 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         try:
             for argv in (
                 self.command("worker", "astra", self.target, self.host_repo, self.task("paired astra"), ""),
-                self.review_command("paired review", "--effort", "medium"),
+                self.review_command("paired review", "--effort", "medium", "--model", "sol"),
             ):
                 jobs.append(subprocess.Popen(argv, env=self.env, text=True,
                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE))
@@ -679,25 +691,28 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         self.assertTrue(all("intermediate" not in error for _, error in results))
         self.assertEqual(len(self.rpc("initialize")), 1)
         starts = [entry["params"] for entry in self.rpc("thread/start")]
-        sol = next(item for item in starts if item["model"] == "gpt-6.2-sol")
-        astra = next(item for item in starts if item["model"] == "gpt-6.2-astra" and item["approvalPolicy"] == "on-request")
-        review = next(item for item in starts if item["approvalPolicy"] == "never")
+        sol, astra = (next(item for item in starts if item["cwd"] == str(self.target) and item["model"] == model)
+                      for model in ("gpt-6.2-sol", "gpt-6.2-astra"))
+        review = next(item for item in starts if item["cwd"] != str(self.target))
         self.assertEqual((sol["serviceTier"], sol["permissions"]), ("ultrafast", "bbx_isolated"))
         self.assertEqual((astra["serviceTier"], astra["config"]["model_reasoning_effort"]), ("fast", "max"))
         tmp = self.target / ".task-tmp" / ".tmp"
-        for worker in (sol, astra):
+        for worker in (sol, astra, review):
             self.assertEqual(worker["approvalPolicy"], "on-request")
-            self.assertEqual(worker["config"]["shell_environment_policy"], {"set": {"TMPDIR": str(tmp)}})
+            worker_tmp = Path(worker["cwd"]) / ".task-tmp" / ".tmp"
+            self.assertEqual(worker["config"]["shell_environment_policy"], {"set": {"TMPDIR": str(worker_tmp)}})
             self.assertIsNot(worker["config"].get("features", {}).get("multi_agent"), False)
         self.assertEqual(stat.S_IMODE(tmp.stat().st_mode), 0o700)
-        self.assertEqual(review["permissions"], "bbx_readonly")
-        self.assertEqual(review["config"], {
-            "model_reasoning_effort": "medium", "project_doc_max_bytes": 0,
-            "features": {"multi_agent": False},
-        })
+        self.assertEqual((review["model"], review["serviceTier"], review["permissions"]),
+                         ("gpt-6.2-sol", "ultrafast", "bbx_isolated"))
+        self.assertEqual(review_result["metrics"]["model"], "gpt-6.2-sol")
+        self.assertEqual(review["config"]["project_doc_max_bytes"], 0)
+        review_path = Path(review["cwd"])
+        self.assertEqual(review_path.parent.parent, self.root)
+        self.assertFalse(review_path.parent.exists())
         self.assertIn("BBX V9.0", sol["developerInstructions"])
         self.assertIn("仅在派工明确授权时新增外部依赖", sol["developerInstructions"])
-        self.assertIn("只读", review["developerInstructions"])
+        self.assertIn("一次性隔离副本", review["developerInstructions"])
         self.assertTrue(all(msg["params"]["input"][0]["type"] == "text" for msg in self.rpc("turn/start")))
         stats = self.stats()
         self.assertEqual(stats["pool_hits"], 2)
@@ -714,16 +729,27 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
         self.assertNotEqual(path.parent, self.config)
-        resumed = self.review("review again", "--session", review_result["session_id"], "--effort", "medium")
+        resumed = self.review("review again", "--session", review_result["session_id"],
+                              "--effort", "medium", "--model", "custom:review-v1")
         self.assertEqual(resumed["raw_text"], "final review again")
         resume = self.rpc("thread/resume")[-1]["params"]
-        self.assertEqual((resume["permissions"], resume["approvalPolicy"]), ("bbx_readonly", "never"))
+        self.assertEqual((resume["permissions"], resume["approvalPolicy"]), ("bbx_isolated", "on-request"))
+        self.assertEqual(resume["cwd"], review["cwd"])
         self.assertEqual(resume["config"], review["config"])
+        self.assertEqual((resume["model"], resume["serviceTier"], resumed["metrics"]["model"]),
+                         ("custom:review-v1", "fast", "custom:review-v1"))
+        self.assertFalse(review_path.parent.exists())
         audit = self.review("plan audit", "--mode", "plan-audit", "--effort", "medium")
         self.assertIn("Target Plan Document", audit["raw_text"])
         starts_after_audit = self.rpc("thread/start")
         self.assertEqual(len(starts_after_audit), len(starts) + 1)
-        self.assertEqual(starts_after_audit[-1]["params"]["config"], review["config"])
+        audit_start = starts_after_audit[-1]["params"]
+        self.assertEqual((audit_start["cwd"], audit_start["permissions"], audit_start["approvalPolicy"]),
+                         (str(self.reader_target), "bbx_readonly", "never"))
+        self.assertIn("只读", audit_start["developerInstructions"])
+        self.assertEqual(audit_start["config"], {
+            "model_reasoning_effort": "medium", "project_doc_max_bytes": 0, "features": {"multi_agent": False},
+        })
         self.assertFalse((self.reader_target / ".task-tmp").exists())
 
     def test_approval_matrix_batches_worker_start_resume_and_reviewer(self):
@@ -768,7 +794,7 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         sid = started["session_id"]
         assert_decisions(self.worker(prompt(resumed), sid), resumed)
         (self.reader_target / "link").symlink_to("file.txt")
-        assert_decisions(self.review(prompt(reviewer)), reviewer)
+        assert_decisions(self.review(prompt(reviewer), "--mode", "plan-audit"), reviewer)
 
         stats = self.stats()
         self.assertEqual((stats["approval_green"], stats["approval_red"]), (4, len(red_commands) + 4))
@@ -829,6 +855,23 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
             self.assertEqual(payload["phase"], "preflight")
             self.assertEqual(payload["health"], {"cli": name == "gateway-unhealthy", "gateway": False})
             marker.unlink()
+
+    def test_executable_review_fallback_uses_selected_model_and_disposable_checkout(self):
+        (self.root / "rpc-disabled").touch()
+        result = self.review("fallback review", "--model", "custom-sol:local")
+        self.assertEqual(result["raw_text"], "fallback-final")
+        self.assertEqual((result["metrics"]["model"], result["metrics"]["requested_tier"]),
+                         ("custom-sol:local", "ultrafast"))
+        argv = json.loads((self.root / "exec_args.json").read_text())
+        cwd = Path(argv[argv.index("--cd") + 1])
+        self.assertEqual(cwd.parent.parent, self.root)
+        self.assertFalse(cwd.parent.exists())
+        self.assertFalse((self.reader_target / ".task-tmp").exists())
+        self.assertEqual(argv[argv.index("-m") + 1], "custom-sol:local")
+        self.assertIn('default_permissions="bbx_isolated"', argv)
+        self.assertIn("project_doc_max_bytes=0", argv)
+        self.assertNotIn("--output-schema", argv)
+        self.assertNotIn("multi_agent", argv)
 
     def test_policy_reloads_deny_roots_and_checks_destructive_rm_targets(self):
         self.enterContext(patch("bbx_pool_policy.Path.home", return_value=self.root / "home"))
