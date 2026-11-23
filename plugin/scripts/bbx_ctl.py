@@ -27,21 +27,19 @@ import telemetry_store  # noqa: E402
 import triage_mailer  # noqa: E402
 from atlas_rows import parse_architecture_rows  # noqa: E402
 from bbx_hook_events import safe_model_name  # noqa: E402
-from guards.defaults import ATLAS_DISPLAY_TEXT_LIMIT, resolve_entry_autopilot, resolve_entry_paused  # noqa: E402
+from guards.defaults import (  # noqa: E402
+    ATLAS_DISPLAY_TEXT_LIMIT,
+    SLASH_COMMANDS as DEFAULT_SLASH_COMMANDS,
+    TRIAGE_TIMER_LAUNCHD_LABEL,
+    UI_FONT_SIZE_DEFAULT,
+    UI_FONT_SIZE_MAX,
+    UI_FONT_SIZE_MIN,
+    resolve_entry_autopilot,
+    resolve_entry_paused,
+)
 
 # 注：原 /bbx-doctor 技能已归档至 plugin/skills_archived/bbx-doctor/SKILL.md.disabled（不再随全局插件加载）
-SLASH_COMMANDS = [
-    {
-        "cmd": "/bbx-panel",
-        "label": "项目控制台",
-        "desc": "打开实时控制台，使用 pause / resume 暂停或恢复当前项目，使用 scan 巡检日志",
-    },
-    {
-        "cmd": "/bbx-plan-max",
-        "label": "Astra 计划审查",
-        "desc": "按需调用只读 Astra Max 审查实施计划",
-    },
-]
+SLASH_COMMANDS = list(DEFAULT_SLASH_COMMANDS)
 
 
 def is_workspace_paused(workspace: str) -> bool:
@@ -84,7 +82,7 @@ def detect_release_sha() -> str:
     return "source"
 
 
-def check_timer_installed(label: str = "com.gemini-codex.triage-mailer") -> bool:
+def check_timer_installed(label: str = TRIAGE_TIMER_LAUNCHD_LABEL) -> bool:
     if os.environ.get("CODEX_BLACKBOX_CONFIG_DIR"):
         return False
     uid = os.getuid()
@@ -689,9 +687,6 @@ def run_net_speed(url: Optional[str] = None, timeout_sec: float = 10.0) -> Dict[
 
 UI_PREFS_FILE = "panel_prefs.json"
 UI_FONT_PRESETS = ("system", "sf", "pingfang", "helvetica", "mono", "custom")
-UI_FONT_SIZE_MIN = 11
-UI_FONT_SIZE_MAX = 16
-UI_FONT_SIZE_DEFAULT = 13
 UI_FONT_CUSTOM_RE = re.compile(r"^[A-Za-z0-9 _\-,.'\"\u4e00-\u9fff]{0,80}$")
 UI_PREFS_DEFAULT: Dict[str, Any] = {"font": "system", "font_custom": "", "font_size": UI_FONT_SIZE_DEFAULT}
 

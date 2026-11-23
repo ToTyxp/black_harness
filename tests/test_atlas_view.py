@@ -166,6 +166,13 @@ class PaneSnapshotTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    def test_status_returns_all_slash_commands(self):
+        commands = self.ctl("status")["slash_commands"]
+        self.assertEqual(
+            [entry["cmd"] for entry in commands],
+            ["/bbx-panel", "/bbx-auto", "/bbx-map", "/bbx-plan-max"],
+        )
+
     def test_autopilot_cli_persists_and_reports_state(self):
         self.assertIs(self.ctl("status")["autopilot"], DEFAULT_WORKSPACE_AUTOPILOT)
         self.ctl("autopilot", "--state", "off")

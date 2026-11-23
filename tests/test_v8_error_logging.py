@@ -32,7 +32,9 @@ from bbx_pool_home import lock_file
 from bbx_pool_rpc import AppServer, RpcError, STDERR_LIMIT, STDERR_LOG, write_stderr_log
 from bbx_pool_turn import Turn
 import codex_net_gateway as gateway
-from guards.defaults import DEFAULT_SOL_MODEL, DEFAULT_WORKSPACE_AUTOPILOT, DEFAULT_WORKSPACE_PAUSED
+from guards.defaults import (
+    DEFAULT_SOL_MODEL, DEFAULT_WORKSPACE_AUTOPILOT, DEFAULT_WORKSPACE_PAUSED, resolve_entry_autopilot,
+)
 import telemetry_store
 
 
@@ -330,6 +332,9 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
     def test_new_workspace_invocation_uses_the_configured_default(self):
         result = self.hook("PreInvocation")
         self.assertIs(bool(result.get("injectSteps")), DEFAULT_WORKSPACE_AUTOPILOT and not DEFAULT_WORKSPACE_PAUSED)
+
+    def test_autopilot_resolver_uses_the_configured_default_for_null(self):
+        self.assertIs(resolve_entry_autopilot({"autopilot": None}), DEFAULT_WORKSPACE_AUTOPILOT)
 
     def test_invocation_prompt_is_coordinator_only_and_respects_pause(self):
         hooks = json.loads((PLUGIN / "hooks.json").read_text())["codex-blackbox-lifecycle"]
