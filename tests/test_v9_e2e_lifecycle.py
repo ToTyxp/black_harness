@@ -1,0 +1,354 @@
+"""V9 CLI integration against real Git repositories and macOS Seatbelt."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+import unittest
+from unittest.mock import patch
+
+PLUGIN = Path(__file__).resolve().parents[1] / "plugin"
+CLI = PLUGIN / "runtime" / "bbx.py"
+BRANCH = "feat/lifecycle"
+REF = f"refs/heads/{BRANCH}"
+SESSION = "offline:worker-session"
+REVIEW_SESSION = "offline:review-session"
+REVIEW_OUTPUT = "Review complete.\n"
+
+
+def worker_turn(request, *, action, name, rendezvous):
+    from bbx_adapters import TurnResult
+
+    cwd = Path(request.cwd)
+    if rendezvous:
+        barrier = Path(rendezvous)
+        (barrier / name).touch()
+        deadline = time.monotonic() + 15
+        while len(list(barrier.iterdir())) < 2:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Both slices must enter their turns concurrently")
+            time.sleep(0.02)
+    if action in {"resume", "next", "amend"} and request.session_id != SESSION:
+        raise AssertionError(f"Worker session was not reused: {request.session_id!r}")
+
+    def step(*args):
+        result = subprocess.run(["./.task-tmp/bbx-step-git", *args], cwd=cwd, capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError(result.stderr)
+        return result.stdout.strip()
+
+    if action != "resume":
+        path = f"src/{name}.txt"
+        content = "next" if action == "next" else "updated"
+        if action == "amend":
+            content = "amended"
+        (cwd / path).write_text(f"{content} {name}\n", encoding="utf-8")
+        step("add", path)
+        if action == "amend":
+            step("-c", f"core.hooksPath={os.devnull}", "commit", "--amend", "--no-verify", "-qm", "Amended")
+        else:
+            msg = (f"fix({name}): Update fixture\n\n"
+                   "Intent: Exercise the real step hook\nApproach: Update the tracked file\n"
+                   "Verify: Read the pinned file\n\nSigned-off-by: Fixture <fixture@example.test>\n"
+                   f"BBX-Mode: agile\nBBX-Module: {name}\nBBX-Role: worker")
+            step("commit", "-qm", msg)
+    if action == "interrupt":
+        return TurnResult(False, 75, request.backend, SESSION, reason="idle_timeout", can_retry_salvage=True)
+    receipt = {"state": "completed", "summary": "Fixture complete", "assumptions": []}
+    return TurnResult(True, 0, request.backend, SESSION, worker_state=receipt["state"],
+                      summary=receipt["summary"], raw_text=json.dumps(receipt))
+
+
+def review_turn(*, backend, repo_dir, prompt_text, role, effort, session_id):
+    from bbx_adapters import TurnResult
+
+    assert prompt_text == "Review the checkout." and session_id == REVIEW_SESSION
+    subprocess.run([sys.executable, "-B", "-c",
+                    "from pathlib import Path; Path('.DS_Store').write_bytes(b'refreshed')"],
+                   cwd=repo_dir, check=True)
+    return TurnResult(True, 0, backend, session_id, raw_text=REVIEW_OUTPUT)
+
+
+def model_fixture_main(argv):
+    """Install the offline adapter before the fresh CLI process imports it."""
+    sys.path[:0] = [str(PLUGIN), str(PLUGIN / "scripts"), str(CLI.parent)]
+    import bbx_adapters
+
+    scenario = json.loads(argv[0])
+    if scenario.get("review"):
+        replacements = {"run_review": review_turn}
+    else:
+        replacements = {"run_turn": lambda request: worker_turn(request, **scenario)}
+    with patch.multiple(bbx_adapters, **replacements):
+        import bbx
+
+        return bbx.main(argv[1:])
+
+
+class LifecycleFixture(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory(prefix="bbx-lifecycle-"))).resolve()
+        home, config = self.root / "home", self.root / "config"
+        home.mkdir()
+        config.mkdir()
+        self.env = dict(os.environ, HOME=str(home), CODEX_BLACKBOX_CONFIG_DIR=str(config),
+                        CODEX_BLACKBOX_LOG_DIR=str(self.root / "logs"), GIT_CONFIG_NOSYSTEM="1",
+                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_COUNT="0", GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+        self.repo = self.root / "project"
+        self.repo.mkdir()
+        self.git("init", "--template=", "--initial-branch=main")
+        self.git("config", "user.name", "Lifecycle Fixture")
+        self.git("config", "user.email", "fixture@example.test")
+        (self.repo / "src").mkdir()
+        for name in ("left", "right", "followup"):
+            (self.repo / "src" / f"{name}.txt").write_text("baseline\n", encoding="utf-8")
+        self.git("add", "src")
+        self.git("commit", "-qm", "Baseline")
+        self.base = self.git("rev-parse", "HEAD")
+
+    def git(self, *args, cwd=None):
+        result = subprocess.run(["git", *args], cwd=cwd or self.repo, env=self.env,
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def cli(self, command, *args, model=None, ok=True, crash=False):
+        runner = [str(CLI)] if model is None else [__file__, "--offline-model", json.dumps(model)]
+        invocation = [sys.executable, "-B", *runner, command, str(self.repo), *map(str, args)]
+        if crash:
+            invocation = ["/bin/sh", "-c", 'export BBX_TEST_LAND_PID=$$; exec "$@"', "land", *invocation]
+        result = subprocess.run(invocation, env=self.env, capture_output=True, text=True, timeout=45)
+        if crash:
+            self.assertEqual(result.returncode, -signal.SIGKILL, result)
+            return
+        self.assertEqual(result.returncode, 0 if ok else 1, result)
+        payload = json.loads(result.stdout)
+        self.assertIs(payload["ok"], ok, payload)
+        return payload
+
+    def batch(self, run_id, *slices, verify=None):
+        manifest = []
+        for name in slices:
+            path = f"src/{name}.txt"
+            command = shlex.join(["grep", "-Fx", f"updated {name}", path])
+            manifest.append({"slice_id": name, "intent": f"Update {name}",
+                             "scope": {"allowed": [path], "protected": []}, "verify_cmd": verify or command})
+        result = self.cli("batch-init", "--branch", BRANCH, "--goal", "Verify staged changes",
+                          "--run-id", run_id, "--slices", json.dumps(manifest))
+        return result["run"]["slices"]
+
+    def turn(self, run_id, name, *args, action="commit", ok=True, rendezvous=None):
+        return self.cli("run", run_id, name, *args, ok=ok, model={
+            "action": action, "name": name, "rendezvous": str(rendezvous) if rendezvous else None,
+        })
+
+    def trailers(self, commit):
+        raw = self.git("show", "-s", "--format=%(trailers:unfold=true)", commit)
+        return dict(line.split(": ", 1) for line in raw.splitlines())
+
+    def assert_trailers(self, commit, run_id, name, round_id):
+        expected = {"BBX-Run": run_id, "BBX-Slice": name, "BBX-Round": round_id,
+                    "BBX-Role": "worker", "Signed-off-by": "Fixture <fixture@example.test>"}
+        trailers = self.trailers(commit)
+        self.assertEqual({tag: trailers.get(tag) for tag in expected}, expected)
+
+    def assert_staged(self, result, run_id, name, clone):
+        verify = result["verify"]
+        self.assertEqual((verify["ok"], verify["exit_code"], verify["vacuous"]), (True, 0, False))
+        self.assertTrue(result["staged"])
+        oid = result["pinned_oid"]
+        self.assertEqual(result["staged_oid"], oid)
+        self.assertEqual(self.git("rev-parse", f"refs/bbx/v9/staged/{run_id}/{name}"), oid)
+        self.assertFalse(Path(clone).exists())
+        return oid
+
+    def events(self, run_id):
+        output = subprocess.run(
+            [sys.executable, "-B", "-c",
+             "import json, sys; from bbx_ledger import read_events; print(json.dumps(read_events(*sys.argv[1:])))",
+             str(self.repo), run_id],
+            env=dict(self.env, PYTHONPATH=os.pathsep.join(map(str, (PLUGIN, CLI.parent, PLUGIN / "scripts")))),
+            capture_output=True, text=True, check=True, timeout=20,
+        )
+        return json.loads(output.stdout)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "macOS Seatbelt is required")
+class SeatbeltLifecycleTests(LifecycleFixture):
+    def test_parallel_batches_land_and_merge_with_commit_attribution(self):
+        child = Path(self.cli("child-create", BRANCH)["child_wt"])
+        first = self.batch("batch-one", "left", "right")
+        barrier = self.root / "parallel-turns"
+        barrier.mkdir()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = {name: pool.submit(self.turn, "batch-one", name, "--auto-stage", rendezvous=barrier)
+                    for name in first}
+            sources = {name: self.assert_staged(jobs[name].result(), "batch-one", name, first[name]["wt_real"])
+                       for name in first}
+        landed = self.cli("land-batch", "batch-one")
+        mapping = landed["commit_map"]
+        self.assertEqual([(row["slice_id"], row["source_oid"]) for row in mapping], list(sources.items()))
+        self.assertEqual(landed["slice_heads"], {row["slice_id"]: row["landed_oid"] for row in mapping})
+        self.assertNotEqual(mapping[-1]["source_oid"], mapping[-1]["landed_oid"])
+        self.assertEqual(self.git("rev-list", "--reverse", f"{self.base}..{REF}").splitlines(),
+                         [row["landed_oid"] for row in mapping])
+        for row in mapping:
+            self.assert_trailers(row["source_oid"], "batch-one", row["slice_id"], "r1")
+            self.assertEqual(self.trailers(row["landed_oid"]), self.trailers(row["source_oid"]))
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=child), landed["landed_oid"])
+        self.assertEqual(self.git("rev-parse", "main"), self.base)
+
+        second = self.batch("batch-two", "followup")
+        later = self.turn("batch-two", "followup", "--auto-stage")
+        self.assert_staged(later, "batch-two", "followup", second["followup"]["wt_real"])
+        tip = self.cli("land-batch", "batch-two")["landed_oid"]
+        merged = self.cli("merge-main", BRANCH, tip, "--cleanup")
+        self.assertEqual(self.git("rev-parse", "HEAD"), tip)
+        for name in ("left", "right", "followup"):
+            self.assertEqual(self.git("show", f"HEAD:src/{name}.txt"), f"updated {name}")
+        self.assertFalse(child.exists())
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        record_path = Path(merged["merge_record"])
+        self.assertEqual(record_path.parts[-2:], ("merges", f"{tip}.json"))
+        self.assertEqual(json.loads(record_path.read_text()), {
+            "verified_sha": tip, "target_ref": REF, "main_before": self.base,
+            "main_after": tip, "runs": ["batch-one", "batch-two"],
+        })
+
+    def test_r2_keeps_r1_trailers_and_lands_both_commits(self):
+        state = self.batch("rounds", "left")["left"]
+        first = self.turn("rounds", "left")
+        self.cli("update-spec", "rounds", "left", "--patch",
+                 json.dumps({"verify_cmd": "grep -Fx 'next left' src/left.txt"}))
+        second = self.turn("rounds", "left", "--continue", "--expect-round", "r1", "--auto-stage", action="next")
+        tip = self.assert_staged(second, "rounds", "left", state["wt_real"])
+        self.assertEqual(second["audit"]["delta_commits"], [tip])
+        self.assertEqual(second["full_commits"], [first["head_sha"], tip])
+        result = self.cli("land-batch", "rounds")
+        self.assertEqual([row["source_oid"] for row in result["commit_map"]], second["full_commits"])
+        for index, row in enumerate(result["commit_map"], start=1):
+            self.assert_trailers(row["landed_oid"], "rounds", "left", f"r{index}")
+
+    def test_exit_75_salvages_then_zero_delta_resume_verifies_and_stages(self):
+        state = self.batch("recovery", "left")["left"]
+        interrupted = self.turn("recovery", "left", "--auto-stage", action="interrupt", ok=False)
+        self.assertEqual(interrupted["turn"]["exit_code"], 75)
+        self.assertEqual(interrupted["session_id"], SESSION)
+        self.assertEqual(interrupted["salvage"], {
+            "salvaged_count": 1, "previous_head_sha": self.base,
+            "salvaged_head_sha": interrupted["head_sha"], "rejected_reason": None,
+        })
+        self.assertFalse(interrupted["staged"])
+        self.assertIsNone(interrupted["verify"])
+        resumed = self.turn("recovery", "left", "--continue", "--expect-round", "r1", "--auto-stage", action="resume")
+        tip = self.assert_staged(resumed, "recovery", "left", state["wt_real"])
+        self.assertEqual(resumed["audit"]["delta_commits"], [])
+        self.assertEqual(tip, interrupted["head_sha"])
+        self.assert_trailers(tip, "recovery", "left", "r1")
+
+    def test_landing_recovers_after_process_dies_between_ref_and_ledger(self):
+        self.batch("crash", "left")
+        self.turn("crash", "left", "--auto-stage")
+        # Kill the CLI after Git commits the child ref but before batch_landed.
+        hook = self.repo / ".git/hooks/reference-transaction"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(
+            '#!/bin/sh\n'
+            '[ "$1" = committed ] && [ -n "${BBX_TEST_LAND_PID:-}" ] || exit 0\n'
+            'while read -r old new ref; do\n'
+            f'  [ "$ref" != {REF} ] || kill -KILL "$BBX_TEST_LAND_PID"\n'
+            'done\n'
+        )
+        hook.chmod(0o700)
+        self.cli("land-batch", "crash", crash=True)
+        prepared = self.events("crash")[-1]
+        self.assertEqual(prepared["type"], "batch_landing_prepared")
+        self.assertEqual(self.git("rev-parse", REF), prepared["landed_oid"])
+        recovered = self.cli("land-batch", "crash")
+        self.assertEqual(recovered["commit_map"], prepared["commit_map"])
+        self.assertEqual(recovered["landed_oid"], prepared["landed_oid"])
+        kinds = [event["type"] for event in self.events("crash")]
+        self.assertEqual(kinds[-2:], ["batch_landing_prepared", "batch_landed"])
+        self.assertEqual(kinds.count("batch_landing_prepared"), 1)
+        self.assertEqual(self.cli("land-batch", "crash"), recovered)
+        self.assertEqual([event["type"] for event in self.events("crash")], kinds)
+
+    def test_verify_rejects_nonzero_and_empty_tests(self):
+        for name, verify, exit_code, reason, vacuous in (
+            ("left", "exit 5", 5, "VERIFY_NONZERO_EXIT", False),
+            ("right", "printf 'Ran 0 tests\\n'", 0, "VERIFY_VACUOUS", True),
+        ):
+            with self.subTest(name=name):
+                state = self.batch(f"verify-{name}", name, verify=verify)[name]
+                result = self.turn(f"verify-{name}", name, "--auto-stage", ok=False)
+                self.assertEqual(result["reason"], reason, result)
+                self.assertEqual(result["verify"]["exit_code"], exit_code)
+                self.assertIs(result["verify"]["vacuous"], vacuous)
+                self.assertFalse(result["staged"])
+                self.assertEqual(self.git("for-each-ref", "--format=%(refname)", "refs/bbx/v9/staged"), "")
+                self.assertTrue(Path(state["wt_real"]).exists())
+
+
+class GitAndReviewLifecycleTests(LifecycleFixture):
+    def test_hook_bypassing_amend_is_rejected(self):
+        state = self.batch("rewrite", "left")["left"]
+        first = self.turn("rewrite", "left", action="interrupt", ok=False)
+        original = first["salvage"]["salvaged_head_sha"]
+        self.assertNotEqual(original, self.base)
+        result = self.turn("rewrite", "left", "--continue", "--auto-stage", action="amend", ok=False)
+        self.assertEqual((result["phase"], result["reason"]), ("audit", "FENCE_REJECTED"), result)
+        self.assertIn(f"does not descend from {original}", " ".join(result["audit"]["violations"]))
+        self.assertFalse(result["staged"])
+        self.assertIsNone(result["verify"])
+        self.assertEqual(result["head_sha"], original)
+        step_repo = Path(state["wt_real"]) / ".task-tmp/step-repo.git"
+        self.assertNotEqual(self.git("rev-parse", "refs/heads/step", cwd=step_repo), original)
+
+    def test_recast_archives_step_commits_and_preserves_notes(self):
+        state = self.batch("recast", "left")["left"]
+        interrupted = self.turn("recast", "left", action="interrupt", ok=False)
+        clone = Path(state["wt_real"])
+        notes = clone / ".task-tmp/recast-notes.md"
+        notes.write_text("Keep this diagnosis.\n")
+        scope = notes.with_name("scope.json").read_bytes()
+        (clone / "src/left.txt").write_text("Uncommitted state")
+        recast = self.cli("recast", "recast", "left", "--reason", "Retry from baseline")
+        self.assertEqual(recast["archive_ref"], interrupted["head_sha"])
+        refs = self.git("for-each-ref", "--format=%(objectname)", "refs/bbx/v9/recast/recast/left/")
+        self.assertEqual(refs, interrupted["head_sha"])
+        self.assertEqual(notes.read_text(), "Keep this diagnosis.\n")
+        self.assertEqual(notes.with_name("scope.json").read_bytes(), scope)
+        self.assertEqual((clone / "src/left.txt").read_text(), "baseline\n")
+        state = self.cli("status", "recast")["run"]["slices"]["left"]
+        self.assertEqual(state["head_sha"], self.base)
+        self.assertIsNone(state["session_id"])
+
+    def test_review_preserves_output_and_session_when_finder_refreshes_ds_store(self):
+        metadata = self.repo / ".DS_Store"
+        prompt = self.root / "review.md"
+        prompt.write_text("Review the checkout.")
+        for already_exists in (False, True):
+            with self.subTest(already_exists=already_exists):
+                if already_exists:
+                    metadata.write_bytes(b"old")
+                out = self.root / f"review-output-{already_exists}.md"
+                result = self.cli("review", "--prompt", prompt, "--out", out, "--session", REVIEW_SESSION,
+                                  model={"review": True})
+                self.assertEqual((result["exit_code"], result["session_id"]), (0, REVIEW_SESSION))
+                if already_exists:
+                    self.assertNotIn("warning", result)
+                self.assertEqual(metadata.read_bytes(), b"refreshed")
+                self.assertEqual(result["out"], str(out))
+                self.assertEqual(out.read_text(), REVIEW_OUTPUT)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--offline-model"]:
+        sys.exit(model_fixture_main(sys.argv[2:]))
+    unittest.main()
