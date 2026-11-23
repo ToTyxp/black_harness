@@ -24,6 +24,8 @@ import bbx
 import bbx_adapters as adapters
 import bbx_git
 import bbx_ledger
+from bbx_schema import set_workspace_autopilot
+from guards.defaults import DEFAULT_WORKSPACE_AUTOPILOT
 
 BASE = "a" * 40
 TIP = "b" * 40
@@ -1016,6 +1018,11 @@ class EngineTests(unittest.TestCase):
 
     def test_autopilot_sets_toggles_and_reads_workspace_state(self):
         with patch.dict(os.environ, CODEX_BLACKBOX_CONFIG_DIR=str(self.root / "config")):
+            self.assertIs(self.cli("autopilot", "--state", "status")["autopilot"], DEFAULT_WORKSPACE_AUTOPILOT)
+            expected = not DEFAULT_WORKSPACE_AUTOPILOT
+            self.assertIs(self.cli("autopilot", "--state", "toggle")["autopilot"], expected)
+            self.assertIs(self.cli("autopilot", "--state", "status")["autopilot"], expected)
+            set_workspace_autopilot(str(self.repo), False)
             for flags, enabled in ((("--state", "status"), False), (("--state", "on"), True), ((), False),
                                    (("--state", "toggle"), True), (("--state", "off"), False)):
                 with self.subTest(flags=flags):

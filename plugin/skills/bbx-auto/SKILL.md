@@ -6,6 +6,8 @@ description: >-
 
 # BBX 全自动推荐（`/bbx-auto`）
 
+工作区的 `Autopilot` 默认开启，统一由 `guards/defaults.py` 配置。可用 `/bbx-auto off` 或 `BBX Control` 面板关闭当前工作区的 `Autopilot`。
+
 1. 将 `<workspace>` 替换为当前工作区根目录。`/bbx-auto` 无参数时用 `toggle`，`/bbx-auto on` 用 `on`，`/bbx-auto off` 用 `off`。仅查询状态时用 `status`。
 
    ```bash

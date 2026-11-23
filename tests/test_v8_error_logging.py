@@ -32,6 +32,7 @@ from bbx_pool_home import lock_file
 from bbx_pool_rpc import AppServer, RpcError, STDERR_LIMIT, STDERR_LOG, write_stderr_log
 from bbx_pool_turn import Turn
 import codex_net_gateway as gateway
+from guards.defaults import DEFAULT_WORKSPACE_AUTOPILOT, DEFAULT_WORKSPACE_PAUSED
 import telemetry_store
 
 
@@ -326,11 +327,17 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    def test_new_workspace_invocation_uses_the_configured_default(self):
+        result = self.hook("PreInvocation")
+        self.assertIs(bool(result.get("injectSteps")), DEFAULT_WORKSPACE_AUTOPILOT and not DEFAULT_WORKSPACE_PAUSED)
+
     def test_invocation_prompt_is_coordinator_only_and_respects_pause(self):
         hooks = json.loads((PLUGIN / "hooks.json").read_text())["codex-blackbox-lifecycle"]
         self.assertEqual(set(hooks), {"PreInvocation", "PreToolUse", "PostToolUse", "Stop"})
         self.assertEqual(hooks["PreInvocation"][0]["command"], "python3 -B ./scripts/plugin_hook.py")
+        set_workspace_autopilot(str(self.root), False)
         self.assertEqual(self.hook("PreInvocation"), {})
+        set_workspace_pause(str(self.root), False)
         set_workspace_autopilot(str(self.root), True)
         message = self.hook("PreInvocation")["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("[BBX Autopilot ON]", message)
@@ -344,7 +351,9 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
     def test_only_fully_recommended_questions_are_short_circuited(self):
         questions = [{"options": ["Other", "(Recommended) first"]},
                      {"options": ["(recommended) second"]}]
+        set_workspace_autopilot(str(self.root), False)
         self.assertEqual(self.hook("PreToolUse", "ask_question", {"questions": questions}), {"decision": "allow"})
+        set_workspace_pause(str(self.root), False)
         set_workspace_autopilot(str(self.root), True)
         result = self.hook("PreToolUse", "ask_question", {"Questions": questions})
         self.assertEqual(result["decision"], "deny")
@@ -365,18 +374,21 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
 
     def test_commands_keep_the_guard_and_manual_landing(self):
         prefix = f'python3 -B "{RUNTIME / "bbx.py"}"'
-        self.assertEqual(self.hook("PreToolUse", "run_command", {"CommandLine": f"{prefix} batch-init"}),
+        batch = f"{prefix} batch-init . --branch feat/demo --goal demo --slices '[]'"
+        set_workspace_autopilot(str(self.root), False)
+        self.assertEqual(self.hook("PreToolUse", "run_command", {"CommandLine": batch}),
                          {"decision": "ask"})
         self.assertEqual(self.hook("PreToolUse", "run_command", {"CommandLine": "cat ~/.codex/.env"}),
                          {"decision": "ask"})
+        set_workspace_pause(str(self.root), False)
         set_workspace_autopilot(str(self.root), True)
         for command, decision in (
-            (f"{prefix} batch-init", "allow"), (f"{prefix} update-spec", "allow"),
-            (f"{prefix} land-batch", "allow"), (f"{prefix} gc", "allow"),
+            (batch, "allow"), (f"{prefix} update-spec . demo test --patch '{{}}'", "allow"),
+            (f"{prefix} land-batch . demo", "allow"), (f"{prefix} gc .", "allow"),
             ("git status && python3 -B tests/test_example.py", "allow"),
             ("git -C . rev-parse HEAD | cat", "allow"),
             ("cd plugin && git diff", "allow"),
-            (f"git status && {prefix} merge-main", "ask"), (f"{prefix} gc --apply", "ask"),
+            (f"git status && {prefix} merge-main", "ask"), (f"{prefix} gc . --apply", "ask"),
             ("bash ./scripts/publish-plugin-release.sh", "ask"),
             (f"sh -c '{prefix} gc --apply'", "ask"),
             ("python3 -B -c 'print(1)'", "ask"), ("python3 -B -m unittest", "ask"),

@@ -4,9 +4,14 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tempfile
 from typing import Optional, Tuple
+
+from .defaults import (
+    DEFAULT_WORKSPACE_AUTOPILOT, DEFAULT_WORKSPACE_PAUSED, resolve_entry_autopilot, resolve_entry_paused,
+)
 
 CREDENTIAL_ROOTS = ("~/.ssh", "~/.aws")
 CREDENTIAL_BASENAMES = frozenset({"auth.json"})
@@ -145,72 +150,67 @@ SUBAGENT_ENVELOPE_RE = re.compile(r"<SYSTEM_MESSAGE>\s*\[Message\][^\n]*?\bsende
 def _common_workspace(workspace: str) -> str:
     try:
         result = subprocess.run(
-            ["git", "-C", workspace, "rev-parse", "--git-common-dir"],
-            capture_output=True, text=True, check=True, timeout=1,
+            ["git", "-C", workspace, "worktree", "list", "--porcelain", "-z"],
+            capture_output=True, check=True, timeout=1,
         )
     except (OSError, subprocess.SubprocessError):
         return workspace
-    common_dir = os.path.normpath(os.path.join(workspace, result.stdout.rstrip("\n")))
-    if os.path.basename(common_dir) == ".git":
-        return os.path.realpath(os.path.dirname(common_dir))
-    return workspace
+    first = result.stdout.partition(b"\x00")[0]
+    prefix = b"worktree "
+    return os.path.realpath(os.fsdecode(first[len(prefix):])) if first.startswith(prefix) else workspace
 
 
-def _entry_is_paused(entry: object) -> bool:
-    if not isinstance(entry, dict):
-        return False
-    paused = entry.get("paused")
-    return paused if isinstance(paused, bool) else entry.get("mode") == "paused"
-
-
-def _entry_is_autopilot(entry: object) -> bool:
-    return isinstance(entry, dict) and not _entry_is_paused(entry) and entry.get("autopilot") is True
-
-
-def _read_workspace_entries() -> object:
+def _read_workspace_entries() -> dict:
     cfg_override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
     cfg_dir = os.path.realpath(os.path.expanduser(cfg_override or BBX_CONFIG_ROOT))
     st_path = os.path.join(cfg_dir, "workspace_state.json")
-    if not os.path.isfile(st_path):
+    try:
+        if not stat.S_ISREG(os.stat(st_path).st_mode):
+            raise ValueError("Workspace state is not a regular file")
+        with open(st_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
         return {}
-    with open(st_path, "r", encoding="utf-8") as f:
-        return json.load(f).get("workspaces") or {}
+    workspaces = data.get("workspaces", {}) if isinstance(data, dict) else None
+    if not isinstance(workspaces, dict) or any(not isinstance(entry, dict) for entry in workspaces.values()):
+        raise ValueError("Invalid workspace state entries")
+    return workspaces
+
+
+def _resolve_workspace_flag(workspace, key_check, resolver, default):
+    """Consult the primary worktree only when some entry overrides the default."""
+    if not workspace:
+        return False
+    try:
+        workspaces = _read_workspace_entries()
+    except (OSError, ValueError, RecursionError):
+        return False
+    if not any(resolver(entry) != default for entry in workspaces.values()):
+        return default
+    ws_real = os.path.realpath(os.path.expanduser(workspace))
+    entry = workspaces.get(ws_real)
+    if entry is not None and key_check(entry):
+        return resolver(entry)
+    return resolver(workspaces.get(_common_workspace(ws_real), entry))
 
 
 def is_workspace_paused_fast(workspace: str) -> bool:
-    if not workspace:
-        return False
-    try:
-        workspaces = _read_workspace_entries()
-        ws_real = os.path.realpath(os.path.expanduser(workspace))
-        if not isinstance(workspaces, dict):
-            return False
-        if _entry_is_paused(workspaces.get(ws_real)):
-            return True
-        if not any(_entry_is_paused(entry) for entry in workspaces.values()):
-            return False
-        return _entry_is_paused(workspaces.get(_common_workspace(ws_real)))
-    except Exception:
-        return False
+    return _resolve_workspace_flag(workspace, resolve_entry_paused, resolve_entry_paused, DEFAULT_WORKSPACE_PAUSED)
+
+
+def _entry_disables_autopilot(entry):
+    return resolve_entry_paused(entry) or ("autopilot" in entry and not resolve_entry_autopilot(entry))
+
+
+def _resolve_active_autopilot(entry):
+    return not resolve_entry_paused(entry) and resolve_entry_autopilot(entry)
 
 
 def is_workspace_autopilot_fast(workspace: str) -> bool:
-    if not workspace:
-        return False
-    try:
-        workspaces = _read_workspace_entries()
-        ws_real = os.path.realpath(os.path.expanduser(workspace))
-        if not isinstance(workspaces, dict):
-            return False
-        if _entry_is_paused(workspaces.get(ws_real)):
-            return False
-        if _entry_is_autopilot(workspaces.get(ws_real)):
-            return True
-        if not any(_entry_is_autopilot(entry) for entry in workspaces.values()):
-            return False
-        return _entry_is_autopilot(workspaces.get(_common_workspace(ws_real)))
-    except Exception:
-        return False
+    return _resolve_workspace_flag(
+        workspace, _entry_disables_autopilot, _resolve_active_autopilot,
+        DEFAULT_WORKSPACE_AUTOPILOT and not DEFAULT_WORKSPACE_PAUSED,
+    )
 
 
 def parse_lock_from_entry_text(text: str) -> Optional[dict]:

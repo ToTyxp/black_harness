@@ -1,12 +1,14 @@
 """Inspect visible shell words without evaluating shell or interpreter code."""
 
+from argparse import ArgumentError, ArgumentParser
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
 
-from .bbx_cli_spec import BBX_FILE_OPTIONS, BBX_SUBCOMMANDS, parse_bbx_subcommand_args
+from .bbx_cli_spec import BBX_FILE_OPTIONS, BBX_SUBCOMMANDS, build_bbx_parser, parse_bbx_subcommand_args
+from .defaults import AUTOPILOT_CONFIRM_GIT_SUBCMDS, AUTOPILOT_CONFIRM_SCRIPTS, AUTOPILOT_CONFIRM_SUBCMDS
 from .policy import (
     BBX_ASK_SUBCMDS, BBX_AUTO_ALLOW_SUBCMDS, BBX_READ_ONLY_SUBCMDS, COORDINATOR_ONLY_SINGLE,
     COORDINATOR_ONLY_SUBCMDS, CREDENTIAL_BASENAMES, HOST_COMMANDS, home_path, trusted_bbx_scripts,
@@ -488,17 +490,45 @@ def host_command_denial(source, raw_cwd, protected, non_root, *, home=None) -> s
     return ""
 
 
+class _GuardArgumentParser(ArgumentParser):
+    def error(self, message):
+        raise ArgumentError(None, message)
+
+
+def _autopilot_bbx_requires_confirmation(source, cwd, home):
+    argv = _trusted_bbx_argv(source, cwd, home)
+    if len(argv) < 2:
+        return True
+    subcommand, args = argv[1], argv[2:]
+    if (
+        subcommand in AUTOPILOT_CONFIRM_SUBCMDS
+        or (subcommand == "gc" and _gc_applies(args))
+        or parse_bbx_subcommand_args(subcommand, args)[0] is None
+    ):
+        return True
+    # Let the CLI parser enforce argument counts, groups, and option value syntax.
+    parser = build_bbx_parser(_GuardArgumentParser, dict.fromkeys(BBX_SUBCOMMANDS), description="BBX")
+    try:
+        parser.parse_args(argv[1:])
+    except (ArgumentError, OSError, RuntimeError, ValueError):
+        return True
+    return False
+
+
 def autopilot_command_policy(source: str, raw_cwd: str, *, home=None) -> tuple[str, bool]:
     """Require confirmation for opaque operations and keep host escalations denied."""
+    home = Path.home() if home is None else home
+
     def expand(path):
-        path = os.path.expandvars(path)
-        return os.path.expanduser(path) if home is None else home_path(path, home)
+        return home_path(os.path.expandvars(path), home)
 
     confirm = not source.strip() or has_command_substitution(source)
+    if _has_bbx_operand(source, raw_cwd, home):
+        confirm |= _autopilot_bbx_requires_confirmation(source, raw_cwd, home)
     for argv, operands in split_flat_commands(source):
         words = [expand(word) for word in operands]
         names = {os.path.basename(word) for word in words}
-        if names & (COORDINATOR_ONLY_SINGLE | {"merge-main"}) or ("gc" in words and _gc_applies(words)):
+        if names & (AUTOPILOT_CONFIRM_SCRIPTS | AUTOPILOT_CONFIRM_SUBCMDS) or ("gc" in words and _gc_applies(words)):
             confirm = True
         if not argv:
             confirm = True
@@ -509,7 +539,10 @@ def autopilot_command_policy(source: str, raw_cwd: str, *, home=None) -> tuple[s
             program == "rm" and any(host_removal(path, raw_cwd, home=home) for path in _path_operands(args))
         ):
             return "Host escalation or destructive removal requires manual execution.", False
-        if "$" in argv[0] or (program == "git" and git_subcommand(argv[1:]) not in _LOCAL_GIT_SUBCOMMANDS):
+        git_cmd = git_subcommand(argv[1:]) if program == "git" else None
+        if "$" in argv[0] or (git_cmd is not None and (
+            git_cmd in AUTOPILOT_CONFIRM_GIT_SUBCMDS or git_cmd not in _LOCAL_GIT_SUBCOMMANDS
+        )):
             confirm = True
         inline_eval = _INLINE_EVAL.get(program)
         if inline_eval and any(inline_eval.match(arg) for arg in argv[1:]):

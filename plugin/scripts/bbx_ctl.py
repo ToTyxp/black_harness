@@ -27,7 +27,7 @@ import telemetry_store  # noqa: E402
 import triage_mailer  # noqa: E402
 from atlas_rows import parse_architecture_rows  # noqa: E402
 from bbx_hook_events import safe_model_name  # noqa: E402
-from guards.defaults import ATLAS_DISPLAY_TEXT_LIMIT  # noqa: E402
+from guards.defaults import ATLAS_DISPLAY_TEXT_LIMIT, resolve_entry_autopilot, resolve_entry_paused  # noqa: E402
 
 # 注：原 /bbx-doctor 技能已归档至 plugin/skills_archived/bbx-doctor/SKILL.md.disabled（不再随全局插件加载）
 SLASH_COMMANDS = [
@@ -44,17 +44,10 @@ SLASH_COMMANDS = [
 ]
 
 
-def _state_is_paused(state: Dict[str, Any]) -> bool:
-    paused = state.get("paused")
-    if isinstance(paused, bool):
-        return paused
-    return "paused" in (state.get("workspace_mode"), state.get("effective_mode"), state.get("mode"))
-
-
 def is_workspace_paused(workspace: str) -> bool:
     if not workspace:
         return False
-    return _state_is_paused(bbx_schema.get_workspace_state(workspace, persist_migration=False))
+    return resolve_entry_paused(bbx_schema.get_workspace_state(workspace, persist_migration=False))
 
 
 def _count_paused_workspaces() -> int:
@@ -68,11 +61,7 @@ def _count_paused_workspaces() -> int:
         workspaces = data.get("workspaces") or {}
         if not isinstance(workspaces, dict):
             return 0
-        count = 0
-        for v in workspaces.values():
-            if isinstance(v, dict) and _state_is_paused(v):
-                count += 1
-        return count
+        return sum(resolve_entry_paused(entry) for entry in workspaces.values() if isinstance(entry, dict))
     except Exception:
         return 0
 
@@ -755,7 +744,7 @@ def collect_status(
         ws_state = {}
     elif ws_state is None:
         ws_state = bbx_schema.get_workspace_state(ws_real, persist_migration=True)
-    paused = _state_is_paused(ws_state)
+    paused = has_ws and resolve_entry_paused(ws_state)
     mode = ("paused" if paused else "active") if has_ws else "unscoped"
 
     cfg_dir = triage_mailer.get_config_dir()
@@ -783,7 +772,7 @@ def collect_status(
         "repo_hash": telemetry_store.hash_repo(ws_real) if has_ws else "unscoped",
         "workspace_mode": mode,
         "paused": paused,
-        "autopilot": ws_state.get("autopilot") is True,
+        "autopilot": resolve_entry_autopilot(ws_state, has_workspace=has_ws),
         "effective_mode": mode,
         "paused_workspaces_count": _count_paused_workspaces(),
         "release_sha": detect_release_sha(),

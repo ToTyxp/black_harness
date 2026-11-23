@@ -22,6 +22,7 @@ import plugin_hook
 from bbx_hook_events import classify_post_tool
 from guards import git_fence, policy
 from guards.bbx_cli_spec import parse_bbx_subcommand_args
+from guards.defaults import DEFAULT_WORKSPACE_AUTOPILOT, DEFAULT_WORKSPACE_PAUSED
 
 
 def git(repo, *args):
@@ -865,6 +866,54 @@ class GitFenceTests(RepoFixture):
                 bbx_git._check_path_group(used, [second])
 
 
+class WorkspaceFlagTests(RepoFixture):
+    def test_implicit_defaults_avoid_git_even_after_migration(self):
+        path = self.config / "workspace_state.json"
+        workspace = str(self.repo)
+        for entry in (None, {}, {"paused": DEFAULT_WORKSPACE_PAUSED, "autopilot": DEFAULT_WORKSPACE_AUTOPILOT}):
+            with self.subTest(entry=entry):
+                if entry is not None:
+                    path.write_text(json.dumps({"workspaces": {workspace: entry}}))
+                state = bbx_schema.get_workspace_state(workspace)
+                self.assertIs(state["autopilot"], DEFAULT_WORKSPACE_AUTOPILOT)
+                self.assertIs(state["paused"], DEFAULT_WORKSPACE_PAUSED)
+                if entry == {}:
+                    self.assertNotIn("autopilot", json.loads(path.read_text())["workspaces"][workspace])
+                with patch.object(policy.subprocess, "run") as run:
+                    self.assertIs(policy.is_workspace_paused_fast(workspace), DEFAULT_WORKSPACE_PAUSED)
+                    self.assertIs(policy.is_workspace_autopilot_fast(workspace),
+                                  DEFAULT_WORKSPACE_AUTOPILOT and not DEFAULT_WORKSPACE_PAUSED)
+                    self.assertFalse(policy.is_workspace_autopilot_fast(""))
+                run.assert_not_called()
+        self.assertFalse(bbx_schema.get_workspace_state("")["autopilot"])
+
+    def test_linked_worktree_inherits_off_and_pause(self):
+        workspace = str(self.repo)
+        child = str(self.root / "linked child")
+        git(self.repo, "worktree", "add", "--detach", child)
+        bbx_schema.set_workspace_pause(workspace, False)
+        bbx_schema.set_workspace_autopilot(workspace, False)
+        self.assertFalse(bbx_schema.get_workspace_state(child)["autopilot"])
+        self.assertFalse(policy.is_workspace_autopilot_fast(child))
+        bbx_schema.set_workspace_autopilot(child, True)
+        self.assertTrue(policy.is_workspace_autopilot_fast(child))
+        bbx_schema.set_workspace_pause(workspace, True)
+        self.assertTrue(bbx_schema.get_workspace_state(child)["autopilot"])
+        self.assertTrue(policy.is_workspace_paused_fast(child))
+        self.assertFalse(policy.is_workspace_autopilot_fast(child))
+        bbx_schema.set_workspace_pause(child, False)
+        self.assertTrue(policy.is_workspace_autopilot_fast(child))
+
+    def test_corrupt_state_disables_fast_flags_without_git(self):
+        path = self.config / "workspace_state.json"
+        for content in ("{", "[]", '{"workspaces": []}', '{"workspaces": {"entry": null}}'):
+            with self.subTest(content=content), patch.object(policy.subprocess, "run") as run:
+                path.write_text(content)
+                self.assertFalse(policy.is_workspace_paused_fast(str(self.repo)))
+                self.assertFalse(policy.is_workspace_autopilot_fast(str(self.repo)))
+                run.assert_not_called()
+
+
 class PreToolUseTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(prefix="bbx-hook-v9-")
@@ -883,7 +932,8 @@ class PreToolUseTests(unittest.TestCase):
         script = self.root / policy.BBX_INSTALLED_PLUGIN.removeprefix("~/") / "runtime/bbx.py"
         script.parent.mkdir(parents=True)
         script.write_text("# fixture for realpath checks\n")
-        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
+        self.enterContext(patch.dict(os.environ, HOME=str(self.root), CODEX_BLACKBOX_CONFIG_DIR=str(self.root / "config")))
+        bbx_schema.set_workspace_autopilot(str(self.repo), False)
         self.enterContext(patch.object(plugin_hook, "safe_emit"))
         self.command = f"python3 -B {shlex.quote(str(script))}"
         self.lock = f"[SUBAGENT_LOCK role=squad_lead task=v9 wt={self.wt} repo={self.repo}]"
@@ -914,6 +964,28 @@ class PreToolUseTests(unittest.TestCase):
         counterfeit.touch()
         self.assertEqual(self.decision(f"python3 {counterfeit} run"), "ask")
         self.assertEqual(self.decision(f"env {self.command} run"), "ask")
+
+    def test_autopilot_requires_trusted_valid_bbx_commands_and_confirms_tail_anchors(self):
+        bbx_schema.set_workspace_pause(str(self.repo), False)
+        bbx_schema.set_workspace_autopilot(str(self.repo), True)
+        counterfeit = self.other / "bbx.py"
+        counterfeit.touch()
+        run = f"{self.command} run {self.repo} run v9"
+        autopilot = f"{self.command} autopilot {self.repo} --state"
+        for command in (
+            f"python3 {counterfeit} run {self.repo} run v9", f"env {run}", f"{run} > output", f"true && {run}",
+            f"{run} --auto-st", f"{run} --note -x", f"{autopilot} invalid",
+            f"{self.command} run {self.repo} run", f"{run} extra",
+            f"{self.command} review {self.repo}", f"{self.command} batch-init {self.repo} --branch feat/x --goal x",
+            f"{self.command} merge-main {self.repo} feat/x {'a' * 40}", f"{self.command} gc {self.repo} --apply",
+            "bash ./scripts/publish-plugin-release.sh", "git -C . push origin main",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.decision(command), "ask")
+        for command in (run, f"{run} --auto-stage", f"{run} --note=-x", f"{autopilot} status",
+                        f"{self.command} gc {self.repo}"):
+            with self.subTest(command=command):
+                self.assertEqual(self.decision(command), "allow")
 
     def test_locked_agent_cannot_change_specs_or_cross_boundaries(self):
         bound = f"{self.repo} run v9"

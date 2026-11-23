@@ -8,8 +8,12 @@ import sys
 import tempfile
 import unittest
 
-
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "plugin"))
+
+from guards.defaults import ATLAS_DISPLAY_TEXT_LIMIT, DEFAULT_WORKSPACE_AUTOPILOT, DEFAULT_WORKSPACE_PAUSED
+
+
 RENDERER = ROOT / "plugin" / "sidecars" / "bbx_panel" / "atlas_view.js"
 PANEL_MAIN = RENDERER.with_name("main.mjs")
 CTL = ROOT / "plugin" / "scripts" / "bbx_ctl.py"
@@ -163,6 +167,8 @@ class PaneSnapshotTests(unittest.TestCase):
         return json.loads(result.stdout)
 
     def test_autopilot_cli_persists_and_reports_state(self):
+        self.assertIs(self.ctl("status")["autopilot"], DEFAULT_WORKSPACE_AUTOPILOT)
+        self.ctl("autopilot", "--state", "off")
         for args, expected in (
             (("--state", "status"), False), (("--state", "on"), True), (("--state", "on"), True),
             (("--state", "status"), True), (("--state", "toggle"), False), ((), True),
@@ -213,6 +219,9 @@ function post(path, body) {
 const workspaceUri = process.argv[2];
 const status = post('/api/status', { workspaceUri });
 assert.equal(status.ok, true);
+const [defaultAutopilot, defaultPaused] = JSON.parse(process.argv[4]);
+assert.equal(status.status.autopilot, defaultAutopilot);
+assert.equal(status.status.paused, defaultPaused);
 assert.deepEqual(status.status.atlas_graph.nodes.map(({ label }) => label), ['demo']);
 assert.equal(Object.hasOwn(status.status, 'atlas_modules'), false);
 assert.ok(!JSON.stringify(status).includes(process.argv[3]));
@@ -267,6 +276,11 @@ runInNewContext(routes.get('/app.js').handler().body, {
 await new Promise(setImmediate);
 const button = elements.get('autopilot-toggle');
 assert.equal(button.disabled, false);
+assert.equal(button.attributes.get('aria-pressed'), String(defaultAutopilot));
+assert.equal(button.classList.contains('on'), defaultAutopilot && !defaultPaused);
+assert.equal(autopilot('off').autopilot, false);
+assert.equal(post('/api/toggle', { workspaceUri, mode: 'active' }).status.paused, false);
+await elements.get('refresh-btn').events.get('click')();
 assert.equal(button.attributes.get('aria-pressed'), 'false');
 const click = button.events.get('click');
 const enabling = click();
@@ -289,7 +303,8 @@ assert.deepEqual(requests.filter(({ path }) => path === '/api/autopilot'), ['on'
 """
         result = subprocess.run(
             ["node", "--experimental-vm-modules", "--input-type=module", "-e", script,
-             PANEL_MAIN.as_uri(), self.workspace.as_uri(), private_path],
+             PANEL_MAIN.as_uri(), self.workspace.as_uri(), private_path,
+             json.dumps([DEFAULT_WORKSPACE_AUTOPILOT, DEFAULT_WORKSPACE_PAUSED])],
             env=self.env, capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -303,7 +318,7 @@ assert.deepEqual(requests.filter(({ path }) => path === '/api/autopilot'), ['on'
         private_flow = str(self.workspace / "private-flow")
         private_label = "/local/module-label"
         private_status = "/local/module-status"
-        description = f"Parses `{private_input}`. " + "Dispatches jobs. " * 12
+        description = f"Parses `{private_input}`. " + "Dispatches jobs. " * (ATLAS_DISPLAY_TEXT_LIMIT // 17 + 1)
         (self.workspace / "worker.py").write_text("", encoding="utf-8")
         subprocess.run(["git", "-C", str(self.workspace), "add", "worker.py"], check=True, capture_output=True)
         (self.workspace / "ARCHITECTURE.md").write_text(
@@ -316,7 +331,7 @@ assert.deepEqual(requests.filter(({ path }) => path === '/api/autopilot'), ['on'
         status = self.ctl("render-ui", "--inline-out", str(inline), "--pane-out", str(pane))["status"]
         primary, auxiliary = status["atlas_modules"]
         self.assertEqual((primary["module_id"], primary["status"]), ("demo", "ready"))
-        self.assertEqual(len(primary["only_does"]), 160)
+        self.assertEqual(len(primary["only_does"]), ATLAS_DISPLAY_TEXT_LIMIT)
         self.assertEqual((auxiliary["module_id"], auxiliary["status"]), ("auxiliary", ""))
         node, = status["atlas_graph"]["nodes"]
         self.assertEqual(node["label"], "demo")

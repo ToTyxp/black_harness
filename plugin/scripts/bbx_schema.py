@@ -24,6 +24,7 @@ PLUGIN_ROOT = str(Path(__file__).resolve().parents[1])
 if PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, PLUGIN_ROOT)
 
+from guards.defaults import resolve_entry_autopilot, resolve_entry_paused
 from guards.git_fence import HEX40_RE, SchemaError, _cmd_check_staged, _is_ancestor, stamp_round_trailers
 from guards.policy import BBX_CONFIG_ROOT
 
@@ -192,10 +193,8 @@ def advance_branch(repo_dir: str, ref: str, current: str, tip: str) -> None:
 
 def normalize_workspace_entry(raw_entry: Optional[dict], ws_real: str) -> Dict[str, Any]:
     entry = raw_entry if isinstance(raw_entry, dict) else {}
-    paused = entry.get("paused")
-    if not isinstance(paused, bool):
-        paused = entry.get("mode") == "paused"
-    autopilot = entry.get("autopilot") is True
+    paused = resolve_entry_paused(entry)
+    autopilot = resolve_entry_autopilot(entry, has_workspace=bool(ws_real))
     mode = "paused" if paused else "active"
     return {
         "schema_version": 3,
@@ -279,9 +278,13 @@ def _workspace_state_unlocked(
         state.update(paused=paused, workspace_mode=mode, effective_mode=mode)
     if autopilot is not None:
         state["autopilot"] = bool(autopilot)
-    if paused is not None or autopilot is not None or (persist and raw is not None and raw != state):
-        state["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
-        data["workspaces"][ws_real] = state
+    stored = state.copy()
+    # Pause changes and migrations keep an implicit Autopilot setting tied to the default.
+    if autopilot is None and (not isinstance(raw, dict) or "autopilot" not in raw):
+        del stored["autopilot"]
+    if paused is not None or autopilot is not None or (persist and raw is not None and raw != stored):
+        state["updated_at"] = stored["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        data["workspaces"][ws_real] = stored
         _save_state_unlocked(data)
     return state
 

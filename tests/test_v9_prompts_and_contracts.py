@@ -1,10 +1,15 @@
 import json
 import re
+import sys
 import unittest
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "plugin"))
+
+from guards import defaults
+
+
 PROMPTS = {
     "charter": "plugin/rules/GEMINI.md",
     "workflows": "plugin/rules/WORKFLOWS.md",
@@ -94,6 +99,20 @@ class V9PromptContractTests(unittest.TestCase):
                     "/bbx-auto", "首尾双锚点", "verified_sha", "/bbx-map", "ARCHITECTURE.md",
                 ):
                     self.assertIn(token, doc)
+
+    def test_workspace_and_runtime_defaults_are_exposed(self):
+        self.assertIs(defaults.resolve_entry_autopilot({}), defaults.DEFAULT_WORKSPACE_AUTOPILOT)
+        self.assertIs(defaults.resolve_entry_paused({}), defaults.DEFAULT_WORKSPACE_PAUSED)
+        self.assertFalse(defaults.resolve_entry_autopilot({}, has_workspace=False))
+        self.assertEqual(defaults.AUTOPILOT_CONFIRM_SUBCMDS, frozenset({"merge-main"}))
+        self.assertEqual(defaults.AUTOPILOT_CONFIRM_SCRIPTS, frozenset({"publish-plugin-release.sh"}))
+        self.assertEqual(defaults.AUTOPILOT_CONFIRM_GIT_SUBCMDS, frozenset({"push"}))
+        self.assertEqual(defaults.ROLE_DEFAULTS["sol"][0], defaults.DEFAULT_SOL_MODEL)
+        for role in ("astra", "reviewer", "plan-audit"):
+            self.assertEqual(defaults.ROLE_DEFAULTS[role][0], defaults.DEFAULT_ASTRA_MODEL)
+        for limit in (defaults.ATLAS_MAX_NODES, defaults.ATLAS_DISPLAY_TEXT_LIMIT,
+                      defaults.ATLAS_RAW_CELL_LIMIT, defaults.ATLAS_SIGNATURE_PREVIEW_LIMIT):
+            self.assertGreater(limit, 0)
 
     def test_new_slash_skills_are_registered_and_use_the_public_cli(self):
         manifest = json.loads((ROOT / "plugin/plugin.json").read_text(encoding="utf-8"))
