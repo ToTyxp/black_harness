@@ -74,7 +74,8 @@ def audit_bundle(bundle_dir: Path, *, out_dir: Path | None = None, strict: bool 
 def _expected_prompts(plugin_root):
     expected = {}
     if plugin_root is not None:
-        for role, name in (("worker", "WORKER_AGENTS.md"), ("reviewer", "REVIEWER_PROMPT.md")):
+        for role, name in (("worker", "WORKER_AGENTS.md"), ("reviewer", "REVIEWER_PROMPT.md"),
+                           ("code_reviewer", "CODE_REVIEW_PROMPT.md")):
             for location in ("runtime/prompts", "prompts", ""):
                 path = Path(plugin_root) / location / name
                 if path.is_file():

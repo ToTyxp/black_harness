@@ -11,7 +11,8 @@ from .auditor_input import obj, pick
 from .rpc_capture import identifiers
 
 THREAD_METHODS = {"thread/start", "thread/resume"}
-PROMPT_HASH = {"bbx_isolated": "worker_sha256", "bbx_readonly": "reviewer_sha256"}
+PROMPT_HASHES = {"bbx_isolated": ("worker_sha256", "code_reviewer_sha256"),
+                 "bbx_readonly": ("reviewer_sha256",)}
 PERMISSION_METHOD = "item/permissions/requestApproval"
 LEGACY_APPROVALS = {"execCommandApproval", "applyPatchApproval"}
 APPROVAL_METHODS = LEGACY_APPROVALS | {PERMISSION_METHOD, "item/commandExecution/requestApproval",
@@ -104,6 +105,29 @@ def _thread_setup(ev):
             yield msg
 
 
+def _thread_parents(messages):
+    parents = {}
+    for msg in messages:
+        if msg.frame.event != "rpc_out" or msg.method != "thread/started" or msg.response:
+            continue
+        thread = obj(msg.params.get("thread"))
+        source = obj(pick(thread, "source") or msg.params.get("source"))
+        spawn = obj(pick(obj(source.get("subAgent")), "thread_spawn", "threadSpawn"))
+        parent = _id(pick(spawn, "parent_thread_id", "parentThreadId"))
+        child = _id(thread.get("id")) or msg.thread
+        if child is not None and parent is not None and child != parent:
+            parents[child] = parent
+    return parents
+
+
+def _lineage(thread, parents):
+    seen = set()
+    while thread is not None and thread not in seen:
+        yield thread
+        seen.add(thread)
+        thread = parents.get(thread)
+
+
 def _profile(params):
     profile = pick(params, "permissions", "permissionProfile", "permission_profile", "profile")
     if isinstance(profile, dict):
@@ -127,16 +151,17 @@ def developer_prompt(ev, check):
         if profile is None:
             check.need("RPC 线程权限角色", [msg.frame])
             continue
-        if profile not in PROMPT_HASH:
+        if profile not in PROMPT_HASHES:
             continue
         if not isinstance(instructions, str) or not instructions:
             check.fail("角色线程的 developerInstructions 缺失或为空", [msg.frame])
             continue
         check.cover("rpc_thread_start", [msg.frame])
-        expected = prompts.get(PROMPT_HASH[profile])
-        if not isinstance(expected, str) or not expected.strip():
-            check.need(PROMPT_HASH[profile], [msg.frame])
-        elif expected.lower() not in _prompt_hashes(instructions):
+        keys = PROMPT_HASHES[profile]
+        expected = {value.lower() for key in keys if isinstance(value := prompts.get(key), str) and value.strip()}
+        if not expected:
+            check.need(keys[0], [msg.frame])
+        elif expected.isdisjoint(_prompt_hashes(instructions)):
             check.fail("RPC developerInstructions 的 SHA-256 与角色提示词不一致", [msg.frame])
         else:
             check.cover("expected_prompts", [msg.frame])
@@ -160,6 +185,7 @@ def routing(ev, check):
     pairs = list(_exchange(messages))
     replies = {request.frame.order: response for request, response in pairs if response is not None}
     resp_methods = {response.frame.order: request.method for request, response in pairs if response is not None}
+    parents = _thread_parents(messages)
     routes = defaultdict(set)
     for msg in messages:
         response = replies.get(msg.frame.order)
@@ -182,6 +208,7 @@ def routing(ev, check):
             else:
                 routes[response.turn].add(response.thread)
                 check.cover("rpc_turns", [msg.frame, response.frame])
+    started_threads = {thread for threads in routes.values() for thread in threads}
     for msg in messages:
         method = msg.method or resp_methods.get(msg.frame.order) or ""
         if not isinstance(method, str):
@@ -194,10 +221,16 @@ def routing(ev, check):
             needs_rpc_id = msg.response or method.endswith("/requestApproval")
             if msg.thread is None or msg.turn is None or needs_rpc_id and msg.rpc_id is None:
                 check.fail("并发 RPC 帧缺少线程、轮次或请求响应 ID", [msg.frame])
-            elif msg.turn in routes and msg.thread not in routes[msg.turn]:
+                continue
+            lineage = set(_lineage(msg.thread, parents))
+            if msg.turn in routes and lineage.isdisjoint(routes[msg.turn]):
                 check.fail("并发 RPC 帧与 turn/start 分配的线程不一致", [msg.frame])
             elif msg.turn not in routes:
-                check.need("并发帧对应的 turn/start", [msg.frame])
+                # App-server starts spawned turns internally, without a client turn/start.
+                if (lineage - {msg.thread}) & started_threads:
+                    routes[msg.turn].add(msg.thread)
+                else:
+                    check.need("并发帧对应的 turn/start", [msg.frame])
 
 
 def _path(path, cwd=""):
@@ -304,25 +337,34 @@ def _repo_for(ev, msg, root):
 def approvals(ev, check):
     messages = list(_messages(ev))
     pairs = list(_exchange(messages))
+    parents = _thread_parents(messages)
+    replies = {request.frame.order: response for request, response in pairs if response is not None}
     threads = {}
     for request, response in pairs:
-        if request.method in THREAD_METHODS and request.frame.event == "rpc_in":
+        if request.method in THREAD_METHODS and request.frame.event == "rpc_in" and not (response and response.error):
             thread = (response.thread if response else None) or request.thread
             if thread is not None:
-                threads[thread] = (_profile(request.params), request.params.get("cwd"))
+                profile, cwd = threads.get(thread, (None, None))
+                threads[thread] = (_profile(request.params) or profile, request.params.get("cwd") or cwd)
     for msg in messages:
         method = msg.method
         if msg.response or msg.frame.event != "rpc_out" or not isinstance(method, str):
             continue
         if method not in LEGACY_APPROVALS and not (method.startswith("item/") and method.endswith("/requestApproval")):
             continue
-        response = next((reply for request, reply in pairs if msg is request), None)
+        response = replies.get(msg.frame.order)
         if response is None:
             check.need("审批请求对应响应", [msg.frame])
             continue
-        profile, root = threads.get(msg.thread, (None, None))
-        profile = _profile(msg.params) or profile
-        root = pick(msg.params, "worktree", "worktree_dir") or root or pick(ev.manifest, "worktree", "worktree_dir")
+        profile, root = next((threads[thread] for thread in _lineage(msg.thread, parents) if thread in threads),
+                             (None, None))
+        if msg.thread in parents:
+            if not profile or not isinstance(root, str) or not root:
+                check.need("子代理审批对应的父线程权限角色与工作树", [msg.frame, response.frame])
+                continue
+        else:
+            profile = _profile(msg.params) or profile
+            root = pick(msg.params, "worktree", "worktree_dir") or root or pick(ev.manifest, "worktree", "worktree_dir")
         root = root if isinstance(root, str) and root else None
         repo = _repo_for(ev, msg, root)
         expected = _expected(msg, profile, root, repo) if method in APPROVAL_METHODS else False

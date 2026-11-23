@@ -23,6 +23,7 @@ DOCS = "c" * 40
 AUDIT = "d" * 40
 WORKER = "Worker fixture prompt"
 REVIEWER = "Reviewer fixture prompt"
+CODE_REVIEWER = "Code reviewer fixture prompt"
 
 
 class TranscriptCommandTests(unittest.TestCase):
@@ -382,6 +383,52 @@ class CaptureAuditTest(unittest.TestCase):
         self.rows[2]["payload"]["message"]["params"]["developerInstructions"] = WORKER + "\nmodified\n"
         self.assertEqual(self.run_bundle()[0]["G2.2"]["status"], FAIL)
 
+    def test_code_review_and_plan_audit_require_their_own_profiles(self):
+        self.manifest["expected_prompts"]["code_reviewer_sha256"] = hashlib.sha256(CODE_REVIEWER.encode()).hexdigest()
+        code_review = {"permissions": "bbx_isolated", "developerInstructions": CODE_REVIEWER + "\n",
+                       "config": {"features": {"multi_agent": True}}}
+        self.rows.append(rpc("rpc_in", "thread/start", 21, params=code_review))
+        plan = next(row["payload"]["message"]["params"] for row in self.rows
+                    if row["event"] == "rpc_in" and row.get("rpc_id") == 2)
+        self.assertEqual(self.run_bundle()[1], 0)
+        plan["config"]["features"]["multi_agent"] = True
+        self.assertEqual(self.run_bundle()[0]["G2.3"]["status"], FAIL)
+        plan["config"]["features"]["multi_agent"] = False
+        plan["developerInstructions"] = CODE_REVIEWER
+        self.assertEqual(self.run_bundle()[0]["G2.2"]["status"], FAIL)
+        plan["developerInstructions"] = REVIEWER
+        code_review["developerInstructions"] = REVIEWER
+        self.assertEqual(self.run_bundle()[0]["G2.2"]["status"], FAIL)
+
+    def test_spawned_approvals_inherit_parent_profile_and_worktree(self):
+        change = "item/fileChange/requestApproval"
+        plan = next(row["payload"]["message"]["params"] for row in self.rows
+                    if row["event"] == "rpc_in" and row.get("rpc_id") == 2)
+        plan["cwd"] = "/example/target"
+        for child, parent in (("worker-child", "worker"), ("readonly-child", "reviewer")):
+            self.rows.append(rpc("rpc_out", "thread/started", params={"thread": {
+                "id": child, "source": {"subAgent": {"thread_spawn": {"parent_thread_id": parent}}},
+            }}))
+
+        def approval(child, turn, path, decision):
+            request = rpc("rpc_out", change, 21, thread=child, turn=turn, params={"fileChanges": {path: {}}})
+            result = {"decision": decision}
+            self.rows.extend((request, rpc("rpc_in", change, 21, thread=child, turn=turn, result=result)))
+            return request, result
+
+        approval("worker-child", "w", ".task-tmp/probe.py", "accept")
+        request, result = approval("worker-child", "child-turn", "../outside.py", "decline")
+        approval("readonly-child", "r", "probe.py", "decline")
+        rules, code = self.run_bundle()
+        self.assertEqual((rules["G4.1"]["status"], rules["G4.3"]["status"], code), (PASS, PASS, 0))
+
+        request["payload"]["message"]["params"]["worktree"] = "/example/worktrees"
+        result["decision"] = "accept"
+        self.assertEqual(self.run_bundle()[0]["G4.3"]["status"], FAIL)
+        result["decision"] = "decline"
+        request["turn_id"] = "r"
+        self.assertEqual(self.run_bundle()[0]["G4.1"]["status"], FAIL)
+
     def test_macos_approval_paths_and_outside_writes(self):
         host = "/private/var/bbx/host"
         worktree = "/private/tmp/bbx/wt-audit"
@@ -513,7 +560,7 @@ class CaptureAuditTest(unittest.TestCase):
         command = [sys.executable, "-B", str(CLI), "audit-session", "--transcript",
                    str(FIXTURES / "sample_parent_transcript.jsonl"), "--subagent-transcript",
                    str(FIXTURES / "sample_squad_transcript.jsonl"), "--events-dir", str(FIXTURES),
-                   "--out-dir", str(out)]
+                   "--out-dir", str(out), "--plugin-root", str(ROOT / "plugin")]
         self.assertEqual(subprocess.run(command, check=False).returncode, 0)
         report = json.loads((out / "report.json").read_text())
         rules = verdicts(report)
@@ -523,6 +570,9 @@ class CaptureAuditTest(unittest.TestCase):
         for key in ("G2.2", "G4.1", "G6.1"):
             self.assertEqual(rules[key]["status"], INSUFFICIENT)
         self.assert_private(out, "capture.jsonl", "manifest.json", "report.json", "report.md")
+        prompts = json.loads((out / "manifest.json").read_text())["expected_prompts"]
+        path = ROOT / "plugin/runtime/prompts/CODE_REVIEW_PROMPT.md"
+        self.assertEqual(prompts["code_reviewer_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
         self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o700)
         markdown = (out / "report.md").read_text()
         self.assertLess(markdown.index("## 违规与缺证诊断"), markdown.index("## 规则明细"))
