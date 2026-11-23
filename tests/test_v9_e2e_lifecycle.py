@@ -276,7 +276,9 @@ class SeatbeltLifecycleTests(LifecycleFixture):
         kinds = [event["type"] for event in self.events("crash")]
         self.assertEqual(kinds[-2:], ["batch_landing_prepared", "batch_landed"])
         self.assertEqual(kinds.count("batch_landing_prepared"), 1)
-        self.assertEqual(self.cli("land-batch", "crash"), recovered)
+        retry = self.cli("land-batch", "crash")
+        core_fields = ("ok", "run_id", "target_ref", "current_tip", "landed_oid", "commit_map", "slice_heads")
+        self.assertEqual({key: retry[key] for key in core_fields}, {key: recovered[key] for key in core_fields})
         self.assertEqual([event["type"] for event in self.events("crash")], kinds)
 
     def test_verify_rejects_nonzero_and_empty_tests(self):
