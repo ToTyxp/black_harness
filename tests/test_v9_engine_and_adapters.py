@@ -885,6 +885,7 @@ class EngineTests(unittest.TestCase):
         out = self.root / "new" / "reports" / "review.md"
         turn = adapters.TurnResult(True, 0, "acp", "session/opaque", raw_text="review\ncomplete")
         with (patch.object(bbx_git, "review_tracked_snapshot", side_effect=[(BASE, "a"), (BASE, "b")]),
+              patch.object(bbx, "_git_ref_oid", return_value=BASE),
               patch.object(bbx, "_review_git", return_value=os.fsencode(self.repo) + b"\n"),
               patch.object(bbx, "_review_status", return_value={"file.txt": b" M"}),
               patch.object(bbx, "_worktree_records", return_value=[(str(self.repo), "")]),

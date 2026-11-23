@@ -424,6 +424,20 @@ class GitAndReviewLifecycleTests(LifecycleFixture):
                 if not commit:
                     self.git("commit", "-qam", "First review edit")
 
+    def test_review_detects_edits_before_the_first_commit(self):
+        self.repo = self.root / "unborn"
+        self.repo.mkdir()
+        self.git("init", "--template=")
+        file = self.repo / "file.txt"
+        file.write_text("baseline\n")
+        self.git("add", file.name)
+        file.write_text("first edit\n")
+        prompt = self.root / "review.md"
+        prompt.write_text("Review the checkout.")
+        result = self.cli("review", "--prompt", prompt, "--session", REVIEW_SESSION,
+                          model={"review": True, "edit": file.name})
+        self.assertEqual(result["warning"], {"reason": "REVIEW_TREE_CHANGED", "paths": [file.name]})
+
     def test_hook_bypassing_amend_is_rejected(self):
         state = self.batch("rewrite", "left")["left"]
         first = self.turn("rewrite", "left", action="interrupt", ok=False)

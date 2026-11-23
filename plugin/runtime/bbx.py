@@ -701,6 +701,12 @@ def _review_status(repo):
     return {os.fsdecode(entry[3:]): entry[:2] for entry in status.split(b"\0") if entry}
 
 
+def _review_unborn_patch(repo):
+    # The shared snapshot requires HEAD. Git can diff an unborn index against the empty tree.
+    flags = ("--binary", "--no-ext-diff", "--no-textconv", "--no-renames")
+    return None, tuple(_review_git(repo, "diff", *flags, *index, "--") for index in ((), ("--cached",)))
+
+
 def _changed_paths(repo, before, after, patch_changed):
     old_head, old_paths = before
     head, new_paths = after
@@ -726,15 +732,15 @@ def _review(args):
             worktrees.append(Path(common))
         if any(out.is_relative_to(path) for path in worktrees):
             raise CommandError("review", "OUTPUT_INSIDE_REVIEW_TREE", str(out))
-    before = git.review_tracked_snapshot(repo)
     status_before = (_git_ref_oid(str(repo), "HEAD"), _review_status(repo))
+    before = git.review_tracked_snapshot(repo) if status_before[0] else _review_unborn_patch(repo)
     turn = run_review(backend=args.backend, repo_dir=str(repo), prompt_text=prompt,
                       role=args.mode, effort=args.effort, session_id=args.session)
     result = asdict(turn)
     try:
-        after = git.review_tracked_snapshot(repo)
-        if after != before:
-            status_after = (_git_ref_oid(str(repo), "HEAD"), _review_status(repo))
+        status_after = (_git_ref_oid(str(repo), "HEAD"), _review_status(repo))
+        after = git.review_tracked_snapshot(repo) if status_after[0] else _review_unborn_patch(repo)
+        if after != before or status_after != status_before:
             result["warning"] = {"reason": "REVIEW_TREE_CHANGED", "paths": _changed_paths(
                 repo, status_before, status_after, before[1] != after[1],
             )}
