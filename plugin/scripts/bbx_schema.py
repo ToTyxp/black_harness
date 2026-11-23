@@ -24,7 +24,7 @@ PLUGIN_ROOT = str(Path(__file__).resolve().parents[1])
 if PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, PLUGIN_ROOT)
 
-from guards.git_fence import HEX40_RE, SchemaError, _cmd_check_staged, stamp_round_trailers
+from guards.git_fence import HEX40_RE, SchemaError, _cmd_check_staged, _is_ancestor, stamp_round_trailers
 from guards.policy import BBX_CONFIG_ROOT
 
 UUID_RE = re.compile(
@@ -117,9 +117,17 @@ def require_direct_branch(repo_dir: str, ref: str) -> None:
 
 def advance_branch(repo_dir: str, ref: str, current: str, tip: str) -> None:
     """Fast-forward a branch and its checkout, or compare-and-swap an unchecked ref."""
+    if (
+        not HEX40_RE.fullmatch(current) or not HEX40_RE.fullmatch(tip)
+        or not ref.startswith("refs/heads/")
+        or subprocess.run(["git", "check-ref-format", ref], capture_output=True).returncode
+    ):
+        raise SchemaError("BAD_BRANCH_ADVANCE", "Expected a branch ref and two full commit IDs", 78)
+    if not _is_ancestor(repo_dir, current, tip):
+        raise SchemaError("NON_FAST_FORWARD", f"{current} is not an ancestor of {tip}", 78)
+    require_direct_branch(repo_dir, ref)
     checkouts = [path for path, branch in _worktree_records(repo_dir) if branch == ref]
     if not checkouts:
-        require_direct_branch(repo_dir, ref)
         subprocess.run(
             ["git", "-C", repo_dir, "update-ref", "--no-deref", ref, tip, current],
             check=True, capture_output=True,
@@ -127,20 +135,38 @@ def advance_branch(repo_dir: str, ref: str, current: str, tip: str) -> None:
         return
     if len(checkouts) != 1:
         raise SchemaError("MULTIPLE_CHECKOUTS", f"{ref} has multiple worktree checkouts", 78)
-    git = ["git", "-C", checkouts[0]]
-    status = subprocess.check_output(
-        [*git, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no"]
-    )
-    require_direct_branch(repo_dir, ref)
-    head = subprocess.run(
-        [*git, "symbolic-ref", "--no-recurse", "-q", "HEAD"], check=True, capture_output=True, text=True,
-    ).stdout.strip()
-    if head != ref or _git_ref_oid(checkouts[0], "HEAD") != current or status:
-        raise SchemaError("DIRTY_OR_MOVED_WORKTREE", f"Checkout of {ref} has tracked edits or changed HEAD", 78)
-    subprocess.run(
-        [*git, "merge", "--ff-only", "--quiet", "--no-autostash", "--no-overwrite-ignore", tip],
-        check=True, capture_output=True,
-    )
+    git = ["git", "--no-replace-objects", "-C", checkouts[0], "-c", "core.fsmonitor=false"]
+    with subprocess.Popen(
+        [*git, "update-ref", "--no-deref", "--stdin"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as transaction:
+        def request(command, response):
+            transaction.stdin.write(command)
+            transaction.stdin.flush()
+            if transaction.stdout.readline().strip() != response:
+                raise SchemaError("BRANCH_CAS_FAILED", f"Cannot advance {ref} from {current}", 78)
+
+        try:
+            request("start\n", "start: ok")
+            request(f"update {ref} {tip} {current}\nprepare\n", "prepare: ok")
+            status = subprocess.check_output(
+                [*git, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no"]
+            )
+            head = subprocess.run(
+                [*git, "symbolic-ref", "--no-recurse", "-q", "HEAD"], capture_output=True, text=True,
+            ).stdout.strip()
+            if head != ref or status:
+                raise SchemaError("DIRTY_OR_MOVED_WORKTREE", f"Checkout of {ref} has tracked edits or changed HEAD", 78)
+            if tip != current:
+                subprocess.run([*git, "read-tree", "-m", "-u", current, tip], check=True, capture_output=True)
+            try:
+                request("commit\n", "commit: ok")
+            except (OSError, SchemaError):
+                if tip != current and _git_ref_oid(checkouts[0], "HEAD") == current:
+                    subprocess.run([*git, "read-tree", "-m", "-u", tip, current], check=True, capture_output=True)
+                raise
+        finally:
+            transaction.stdin.close()
 
 
 def normalize_workspace_entry(raw_entry: Optional[dict], ws_real: str) -> Dict[str, Any]:

@@ -23,6 +23,7 @@ for source_dir in (Path(__file__).resolve().parents[1], Path(__file__).resolve()
 
 import bbx_schema as schema
 from guards.git_fence import normalize_rel_repo_path, validate_scope
+from guards.policy import BBX_CONFIG_ROOT
 
 EVENT_TYPES = frozenset({
     "run_created",
@@ -88,10 +89,13 @@ def _file_lock(path: Path, *, blocking: bool = True, create: bool = True) -> Ite
         os.close(fd)
 
 
-def _slice_lock_path(repo_dir: str | Path, run_id: str, slice_id: str) -> Path:
+def _slice_lock_path(repo_dir: str | Path, run_id: str, slice_id: str, *, create_config: bool = True) -> Path:
     identity = (bbx_dir(repo_dir), _identifier(run_id), _identifier(slice_id))
     key = hashlib.sha256(b"\0".join(map(os.fsencode, identity))).hexdigest()
-    return Path(schema.get_config_dir()) / "wt-locks" / f"{key}.lock"
+    config = schema.get_config_dir() if create_config else (
+        os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip() or BBX_CONFIG_ROOT
+    )
+    return Path(config).expanduser().resolve() / "wt-locks" / f"{key}.lock"
 
 
 @contextmanager

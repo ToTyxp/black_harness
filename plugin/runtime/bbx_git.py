@@ -6,30 +6,226 @@ Frozen interface contract shared by bbx.py, bbx_ledger.py, and V9 tests.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
+from datetime import datetime, timezone
+import errno
+import hashlib
+import json
+import os
 from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+import unicodedata
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import bbx_ledger as ledger
+import bbx_schema as schema
+from guards import git_fence
+from guards.policy import BBX_RUNS_ROOT, CREDENTIAL_BASENAMES, home_path, worker_seatbelt_denied_paths
 
 STAGED_REF_PREFIX = "refs/bbx/v9/staged"
 IMPORTED_REF_PREFIX = "refs/bbx/v9/imported"
 RECAST_REF_PREFIX = "refs/bbx/v9/recast"
+RUNS = Path(BBX_RUNS_ROOT).expanduser().resolve()
+RUNTIME = Path(__file__).resolve().parent
+STEP_DIR = ".task-tmp/step-repo.git"
+STEP_REF = "refs/heads/step"
+VERIFY_TAIL_BYTES = 16 * 1024
+ZERO_TESTS = re.compile(rb"(?m)^(?:Ran\s+0\s+tests\b|collected\s+0\s+items\b)")
+
+
+def _reject(code, message):
+    raise schema.SchemaError(code, message)
+
+
+def _git(repo, *args, env=None, **kwargs):
+    return subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(repo), *args], check=True,
+        env={**(os.environ if env is None else env), "GIT_GRAFT_FILE": ""}, **kwargs,
+    )
+
+
+def _git_bytes(repo, *args):
+    return _git(repo, *args, stdout=subprocess.PIPE).stdout
+
+
+def _git_text(repo, *args):
+    return os.fsdecode(_git_bytes(repo, *args)).removesuffix("\n")
+
+
+def _oid(oid):
+    if not isinstance(oid, str) or not schema.HEX40_RE.fullmatch(oid):
+        _reject("BAD_SHA", f"Expected a full commit OID, got {oid!r}")
+    return oid
+
+
+def _primary(repo):
+    return Path(schema.workspace_root(str(repo)))
+
+
+def _repo_runs(repo):
+    root = _primary(repo)
+    key = hashlib.sha1(os.fsencode(root)).hexdigest()[:8]
+    return RUNS / f"{root.name}-{key}"
+
+
+def _managed_path(repo, path):
+    root = _repo_runs(repo)
+    if path.resolve() != path or path == root or not path.is_relative_to(root) or _primary(repo).is_relative_to(path):
+        _reject("MANAGED_PATH_DENY", f"Unsafe managed path: {path}")
+    return path
+
+
+def _clone_binding(repo, wt):
+    relative = _managed_path(repo, wt).relative_to(_repo_runs(repo))
+    if len(relative.parts) != 2 or not relative.name.startswith("wt-"):
+        _reject("WORKER_PATH_DENY", f"Unrecognized slice clone path: {wt}")
+    run_id, name = relative.parts
+    return ledger._identifier(run_id), ledger._identifier(name.removeprefix("wt-"))
 
 
 def staged_ref(run_id: str, slice_id: str) -> str:
-    return f"{STAGED_REF_PREFIX}/{run_id}/{slice_id}"
+    return f"{STAGED_REF_PREFIX}/{ledger._identifier(run_id)}/{ledger._identifier(slice_id)}"
 
 
 def imported_ref(run_id: str, slice_id: str) -> str:
-    return f"{IMPORTED_REF_PREFIX}/{run_id}/{slice_id}"
+    return f"{IMPORTED_REF_PREFIX}/{ledger._identifier(run_id)}/{ledger._identifier(slice_id)}"
 
 
 def branch_ref(repo: Path, branch: str) -> str:
-    raise NotImplementedError
+    short = branch.removeprefix("refs/heads/")
+    if short.casefold() == "main":
+        _reject("MAIN_BRANCH_DENY", "A child or worker target must be a branch other than main")
+    ref = f"refs/heads/{short}"
+    if not short or short.startswith(("-", "refs/")) or short == "HEAD" or subprocess.run(
+        ["git", "-C", str(repo), "check-ref-format", ref], capture_output=True,
+    ).returncode:
+        _reject("BAD_BRANCH", f"Invalid branch name: {branch!r}")
+    return ref
+
+
+def _child_path(repo, ref):
+    short = ref.removeprefix("refs/heads/feat/")
+    if not ref.startswith("refs/heads/feat/"):
+        _reject("BAD_CHILD_BRANCH", "Child operations require a feat/* branch")
+    if len(short) > 80 or short.casefold().startswith("child-") or short in (".", "..") or not re.fullmatch(
+        r"[A-Za-z0-9._-]+", short,
+    ):
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "-", short).strip("._-") or "branch"
+        digest = hashlib.sha256(os.fsencode(ref)).hexdigest()[:16]
+        short = f"child-{stem[:57]}-{digest}"
+    return _managed_path(repo, _repo_runs(repo) / "children" / short)
+
+
+def _managed_child(repo, ref, path):
+    for checkout, branch in schema._worktree_records(str(repo)):
+        existing = Path(checkout)
+        if branch == ref:
+            if existing.parent != path.parent or not existing.is_dir():
+                _reject("CHILD_PATH_OCCUPIED", f"Branch {ref} is checked out outside the managed child directory")
+            return _managed_path(repo, existing)
+    if path.exists():
+        _reject("CHILD_PATH_OCCUPIED", f"Managed child path is occupied: {path}")
+    return None
 
 
 def child_create(repo: Path, branch: str) -> Dict[str, Any]:
     """Create or reuse isolated child worktree on feat/*; returns {child_wt, branch, target_ref, base_sha}."""
-    raise NotImplementedError
+    repo = _primary(repo)
+    ref = branch_ref(repo, branch)
+    path = _child_path(repo, ref)
+    short = ref.removeprefix("refs/heads/")
+    with schema.acquire_shared_locks(str(repo)):
+        schema.require_direct_branch(str(repo), ref)
+        existing = _managed_child(repo, ref, path)
+        if existing is None:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if schema._git_ref_oid(str(repo), ref):
+                _git(repo, "worktree", "add", "--quiet", "--", str(path), short)
+            else:
+                _git(repo, "worktree", "add", "--quiet", "-b", short, "--", str(path), schema.MAIN_REF)
+        else:
+            path = existing
+        return {"child_wt": str(path), "branch": short, "target_ref": ref,
+                "base_sha": _git_text(repo, "rev-parse", "--verify", ref)}
+
+
+def _worker_config():
+    return {
+        "user.name": os.environ.get("BBX_WORKER_GIT_NAME", schema.DEFAULT_WORKER_NAME),
+        "user.email": os.environ.get("BBX_WORKER_GIT_EMAIL", schema.DEFAULT_WORKER_EMAIL),
+        "commit.gpgsign": "false", "maintenance.auto": "false", "gc.auto": "0",
+    }
+
+
+def _ensure_commit(repo, source, base):
+    if not schema._git_ref_oid(str(repo), f"{base}^{{commit}}"):
+        _git(repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", str(source), base)
+
+
+def _check_object_store(repo_git):
+    objects = repo_git / "objects"
+    if objects.is_symlink() or not objects.is_dir() or (objects / "info").is_symlink() or any(
+        os.path.lexists(objects / "info" / name) for name in ("alternates", "http-alternates")
+    ):
+        _reject("ALTERNATES_DENY", f"Git objects must be self-contained: {objects}")
+    if os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES") or os.environ.get("GIT_OBJECT_DIRECTORY"):
+        _reject("ALTERNATES_DENY", "Git object store overrides must be unset")
+    return objects
+
+
+def _clone_step_objects(wt, step_git, base):
+    source = _check_object_store(wt / ".git")
+    _git(wt, "init", "--bare", "--quiet", "--template=", str(step_git))
+    objects = _check_object_store(step_git)
+    if source.stat().st_dev != objects.stat().st_dev:
+        raise OSError("CoW step objects must be on the same volume")
+    for src in source.rglob("*"):
+        if not stat.S_ISREG(src.lstat().st_mode):
+            continue
+        dest = objects / src.relative_to(source)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["/bin/cp", "-c", src, dest], check=True, capture_output=True)
+        if dest.stat().st_nlink != 1:
+            raise OSError("CoW step objects must be independent files")
+    _git(step_git, "rev-list", "--objects", "-n", "1", base,
+         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+def _init_step_repo(repo, wt, step_git, base, run_id, slice_id):
+    if sys.platform == "darwin":
+        try:
+            _clone_step_objects(wt, step_git, base)
+        except (OSError, subprocess.CalledProcessError):
+            if step_git.is_dir():
+                shutil.rmtree(step_git)
+    if not step_git.is_dir():
+        _git(repo, "clone", "--bare", "--no-local", "--quiet", "--template=", str(repo), str(step_git))
+        _ensure_commit(step_git, repo, base)
+    _check_object_store(step_git)
+    _git(step_git, "update-ref", "--no-deref", STEP_REF, base)
+    _git(step_git, "symbolic-ref", "HEAD", STEP_REF)
+    _git(step_git, f"--work-tree={wt}", "read-tree", base)
+    for key, value in {
+        **_worker_config(), "core.hooksPath": str(RUNTIME / "hooks"),
+        "bbx.moduleId": slice_id, "bbx.mode": "agile", "bbx.runId": run_id, "bbx.sliceId": slice_id,
+    }.items():
+        _git(step_git, "config", "--local", key, value)
+
+
+def _install_wrapper(wt):
+    wrapper = wt / ".task-tmp" / "bbx-step-git"
+    wrapper.unlink(missing_ok=True)
+    shutil.copyfile(RUNTIME / "bbx-step-git.sh", wrapper)
+    wrapper.chmod(0o755)
 
 
 def create_slice_clone(
@@ -42,7 +238,36 @@ def create_slice_clone(
     scope: Optional[Dict[str, Any]] = None,
 ) -> Path:
     """Create isolated slice clone with APFS CoW step-repo.git and hooks; returns wt_real Path."""
-    raise NotImplementedError
+    repo = _primary(repo)
+    _oid(base_sha)
+    run_id, slice_id = map(ledger._identifier, (run_id, slice_id))
+    target_ref = branch_ref(repo, target_ref)
+    schema.require_direct_branch(str(repo), target_ref)
+    if _git_text(repo, "cat-file", "-t", base_sha) != "commit":
+        _reject("BAD_SHA", f"Slice base is not a commit: {base_sha}")
+    if scope is not None:
+        git_fence.validate_scope(scope)
+    wt = _managed_path(repo, _repo_runs(repo) / run_id / f"wt-{slice_id}")
+    if run_id == "children":
+        _reject("BAD_ID", "Run ID collides with the managed children directory")
+    branch = f"work/{run_id}/{slice_id}"
+    branch_ref(repo, branch)
+    wt.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    wt.mkdir(mode=0o700)
+    try:
+        _git(repo, "clone", "--no-local", "--no-checkout", "--quiet", "--template=",
+             *(f"--config={key}={value}" for key, value in _worker_config().items()), str(repo), str(wt))
+        _check_object_store(wt / ".git")
+        _ensure_commit(wt, repo, base_sha)
+        _git(wt, "-c", "core.hooksPath=" + os.devnull, "checkout", "--quiet", "-B", branch, base_sha)
+        (wt / ".task-tmp").mkdir(mode=0o700)
+        schema._atomic_write_json(str(wt / ".task-tmp" / "scope.json"), scope if scope is not None else {})
+        _init_step_repo(repo, wt, wt / STEP_DIR, base_sha, run_id, slice_id)
+        _install_wrapper(wt)
+    except Exception:
+        shutil.rmtree(wt)
+        raise
+    return wt
 
 
 def update_step_round_config(
@@ -54,23 +279,61 @@ def update_step_round_config(
     scope: Dict[str, Any],
 ) -> None:
     """Write active round metadata into step-repo.git/config and atomically sync .task-tmp/scope.json."""
-    raise NotImplementedError
+    for value in (run_id, slice_id, round_id):
+        ledger._identifier(value)
+    git_fence.validate_scope(scope)
+    with locked_step_repo(wt) as step_git:
+        for key, value in (("moduleId", slice_id), ("runId", run_id), ("sliceId", slice_id), ("roundId", round_id)):
+            _git(step_git, "config", "--local", "--replace-all", f"bbx.{key}", value)
+        schema._atomic_write_json(str(wt / ".task-tmp" / "scope.json"), scope)
 
 
 @contextmanager
 def locked_step_repo(wt: Path, *, blocking: bool = True) -> Iterator[Path]:
     """Short-lived exclusive flock over <wt>/.task-tmp/step-repo.git."""
-    raise NotImplementedError
-    yield Path()
+    with _locked_step_repo(wt, blocking=blocking) as step_git:
+        yield step_git
+
+
+@contextmanager
+def _locked_step_repo(wt, *, blocking=True, create=True):
+    step_git = wt / STEP_DIR
+    if step_git.is_symlink() or step_git.parent.is_symlink() or not step_git.is_dir():
+        _reject("STEP_REPO_UNAVAILABLE", f"Missing or unsafe step repository: {step_git}")
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(ledger._file_lock(step_git / ".bbx-step.lock", blocking=blocking, create=create))
+        except OSError as exc:
+            raise schema.SchemaError("STEP_REPO_UNAVAILABLE", f"Cannot lock {step_git}") from exc
+        yield step_git
 
 
 def step_tip(step_git: Path) -> str:
-    raise NotImplementedError
+    _check_object_store(step_git)
+    tip = schema._git_ref_oid(str(step_git), STEP_REF, is_bare=True)
+    if not schema.HEX40_RE.fullmatch(tip) or _git_text(step_git, "cat-file", "-t", tip) != "commit":
+        _reject("IMPORT_REJECT", "Missing refs/heads/step commit")
+    return tip
 
 
 def check_clean_against_step_tip(wt: Path, step_git: Path) -> List[str]:
     """Verify no uncommitted tracked or untracked source changes exist relative to step_tip."""
-    raise NotImplementedError
+    if (wt / ".git").is_symlink() or not (wt / ".git").is_dir():
+        _reject("WORKER_PATH_DENY", "Worker clone must have its own Git directory")
+    flags = ("--no-optional-locks", "-c", "core.fsmonitor=false")
+    step = (*flags, f"--git-dir={step_git}", f"--work-tree={wt}")
+    diffs = ("--name-only", "--no-ext-diff", "--ignore-submodules=none", "--no-renames", "-z")
+    outputs = (
+        _git_bytes(wt, *flags, "diff", "--cached", *diffs, "HEAD", "--"),
+        _git_bytes(wt, *step, "diff", "--cached", *diffs, step_tip(step_git), "--"),
+        _git_bytes(wt, *step, "diff", *diffs, "--"),
+        _git_bytes(wt, *step, "ls-files", "--others", "-z", "--", ".", ":(top,exclude).task-tmp"),
+    )
+    dirty = {os.fsdecode(path) for output in outputs for path in output.split(b"\0") if path}
+    for entry in _git_bytes(wt, *step, "ls-files", "-v", "-z").split(b"\0"):
+        if entry.startswith(b"S ") or entry[:1].islower():
+            dirty.add(os.fsdecode(entry[2:]))
+    return sorted(dirty)
 
 
 def import_and_audit_round(
@@ -89,7 +352,48 @@ def import_and_audit_round(
 
     Returns {ok, pinned_oid, delta_commits, full_commits, touched_paths, violations, dirty_paths, smell_warnings}.
     """
-    raise NotImplementedError
+    return _audit_round(
+        repo, wt, run_id, slice_id, round_id, base_sha, expected_head_sha, scope,
+        allow_zero_delta=allow_zero_delta, require_clean=True,
+    )
+
+
+def _audit_round(repo, wt, run_id, slice_id, round_id, base, expected, scope, *, allow_zero_delta, require_clean):
+    result = dict(ok=False, pinned_oid=None, delta_commits=[], full_commits=[], touched_paths=[],
+                  violations=[], dirty_paths=[], smell_warnings=[])
+    try:
+        _oid(base)
+        _oid(expected)
+        git_fence.validate_scope(scope)
+        ref = imported_ref(run_id, slice_id)
+        with locked_step_repo(wt) as step_git:
+            tip = step_tip(step_git)
+            result["pinned_oid"] = tip
+            git_fence.verify_step_ancestry(str(step_git), expected, tip)
+            if require_clean:
+                result["dirty_paths"] = check_clean_against_step_tip(wt, step_git)
+            git_fence.fetch_step_tip(str(repo), str(step_git), tip)
+            full = git_fence.verify_single_parent_chain(str(repo), base, tip, allow_empty=True)
+            delta = git_fence.verify_single_parent_chain(str(repo), expected, tip, allow_empty=allow_zero_delta)
+            if not git_fence._is_ancestor(str(repo), base, expected):
+                _reject("ROUND_BASE_MISMATCH", f"Expected head {expected} is outside slice base {base}")
+            result.update(delta_commits=delta, full_commits=full)
+            if full:
+                audit = git_fence.audit_commit_chain(
+                    str(repo), base, tip, scope["allowed"], scope["protected"], commits=full,
+                    allow_root_files=scope.get("allow_root_files", False),
+                    allow_large_assets=scope.get("allow_large_assets", []),
+                )
+                result.update((key, audit[key]) for key in ("touched_paths", "violations", "smell_warnings"))
+            git_fence.verify_round_trailers(str(repo), delta, run_id=run_id, slice_id=slice_id, round_id=round_id)
+            if not (result["violations"] or result["dirty_paths"]):
+                _git(repo, "update-ref", "--no-deref", ref, tip)
+                result["ok"] = True
+    except (schema.SchemaError, ledger.LedgerError) as exc:
+        result["violations"].append(f"{exc.code}: {exc.message}")
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        result["violations"].append(f"IMPORT_REJECT: {exc}")
+    return result
 
 
 def salvage_step_commits(
@@ -107,7 +411,77 @@ def salvage_step_commits(
 
     Returns {salvaged_count, previous_head_sha, salvaged_head_sha, rejected_reason}.
     """
-    raise NotImplementedError
+    audit = _audit_round(
+        repo, wt, run_id, slice_id, round_id, base_sha, expected_head_sha, scope,
+        allow_zero_delta=True, require_clean=False,
+    )
+    return {
+        "salvaged_count": len(audit["delta_commits"]) if audit["ok"] else 0,
+        "previous_head_sha": expected_head_sha,
+        "salvaged_head_sha": audit["pinned_oid"] if audit["ok"] else expected_head_sha,
+        "rejected_reason": "; ".join(audit["violations"]) if not audit["ok"] else None,
+    }
+
+
+def _write_checkout(repo, oid, checkout):
+    """Materialize Git objects without running checkout filters or repository hooks."""
+    tree = _git_bytes(repo, "ls-tree", "-r", "-z", oid)
+    command = ["git", "--no-replace-objects", "-C", str(repo), "cat-file", "--batch"]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as blobs:
+        for entry in tree.split(b"\0"):
+            if not entry:
+                continue
+            meta, name = entry.split(b"\t", 1)
+            mode, _, blob = meta.split()
+            rel = os.fsdecode(name)
+            if git_fence.normalize_rel_repo_path(rel) != rel:
+                _reject("VERIFY_CHECKOUT_REJECT", f"Unsafe checkout path: {rel!r}")
+            path = checkout / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if mode == b"160000":
+                path.mkdir()
+                continue
+            blobs.stdin.write(blob + b"\n")
+            blobs.stdin.flush()
+            header = blobs.stdout.readline().split()
+            if header[:2] != [blob, b"blob"] or len(header) != 3:
+                _reject("VERIFY_CHECKOUT_REJECT", f"Missing blob for {rel!r}")
+            size = int(header[2])
+            if mode == b"120000":
+                target = blobs.stdout.read(size)
+                path.symlink_to(os.fsdecode(target))
+            else:
+                with path.open("xb") as output:
+                    remaining = size
+                    while remaining:
+                        chunk = blobs.stdout.read(min(remaining, 64 * 1024))
+                        if not chunk:
+                            _reject("VERIFY_CHECKOUT_REJECT", f"Short object for {rel!r}")
+                        output.write(chunk)
+                        remaining -= len(chunk)
+                if mode == b"100755":
+                    path.chmod(0o755)
+            if blobs.stdout.read(1) != b"\n":
+                _reject("VERIFY_CHECKOUT_REJECT", f"Invalid object for {rel!r}")
+        blobs.stdin.close()
+    if blobs.returncode:
+        raise subprocess.CalledProcessError(blobs.returncode, command)
+
+
+def _verify_profile(repo, writable):
+    home = Path.home()
+    denied = {Path(home_path(path, home)).resolve() for path in worker_seatbelt_denied_paths(None, home=home)}
+    common = schema._repo_common_git(str(repo.resolve()))
+    if common:
+        denied.add(Path(common))
+    denied.add(repo.resolve() / ".git")
+    paths = "\n".join(f"(deny file-read* (subpath {json.dumps(str(path), ensure_ascii=False)}))" for path in sorted(denied))
+    basenames = "|".join(re.escape(name) for name in sorted(CREDENTIAL_BASENAMES)).replace(r"\.", "[.]")
+    return (
+        "(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n"
+        f"(allow file-write* (subpath {json.dumps(str(writable), ensure_ascii=False)}))\n"
+        f'{paths}\n(deny file-read* (regex #"/({basenames})$"))\n'
+    )
 
 
 def run_verified_sandbox_cmd(
@@ -123,22 +497,177 @@ def run_verified_sandbox_cmd(
     and detects vacuous 0-test runs (e.g. unittest collecting 0 tests with rc=0).
     Returns {ok, exit_code, vacuous, command, output_tail, reason}.
     """
-    raise NotImplementedError
+    result = dict(ok=False, exit_code=1, vacuous=False, command=verify_cmd, output_tail="", reason="")
+    sandbox = Path("/usr/bin/sandbox-exec")
+    if sys.platform != "darwin" or not sandbox.is_file():
+        return {**result, "reason": "SEATBELT_UNAVAILABLE"}
+    if not isinstance(verify_cmd, str) or not verify_cmd.strip():
+        return {**result, "reason": "EMPTY_VERIFY_COMMAND"}
+    try:
+        _oid(pinned_oid)
+        if _git_text(repo, "cat-file", "-t", pinned_oid) != "commit":
+            _reject("BAD_SHA", "Pinned verification object is not a commit")
+        _check_casefold_tree(repo, pinned_oid)
+        with tempfile.TemporaryDirectory(prefix="bbx-verify-") as scratch:
+            root = Path(scratch).resolve()
+            checkout, writable = root / "checkout", root / "tmp"
+            checkout.mkdir()
+            writable.mkdir(mode=0o700)
+            _write_checkout(repo, pinned_oid, checkout)
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "LANG": os.environ.get("LANG", "en_US.UTF-8"),
+                "HOME": str(writable),
+                "TMPDIR": str(writable),
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "GIT_CEILING_DIRECTORIES": str(root),
+            }
+            profile = _verify_profile(repo, writable)
+            timed_out = False
+            with (root / "verify-output").open("w+b") as output:
+                with subprocess.Popen(
+                    [str(sandbox), "-p", profile, "/bin/sh", "-c", verify_cmd],
+                    cwd=checkout, env=env, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                ) as proc:
+                    try:
+                        rc = proc.wait(timeout=timeout_sec)
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        proc.wait()
+                        rc = 124
+                output.seek(0)
+                vacuous = rc == 0 and any(ZERO_TESTS.search(line) for line in output)
+                length = output.seek(0, os.SEEK_END)
+                output.seek(max(0, length - VERIFY_TAIL_BYTES))
+                tail = output.read().decode("utf-8", errors="replace")
+            if timed_out:
+                reason = "VERIFY_TIMEOUT"
+            elif rc == 71 and "sandbox-exec:" in tail:
+                reason = "SEATBELT_UNAVAILABLE"
+            elif rc != 0:
+                reason = "VERIFY_NONZERO_EXIT"
+            else:
+                reason = "VERIFY_VACUOUS" if vacuous else ""
+            result.update(ok=rc == 0 and not vacuous, exit_code=rc, vacuous=vacuous, output_tail=tail, reason=reason)
+    except (OSError, ValueError, subprocess.CalledProcessError, schema.SchemaError) as exc:
+        result.update(reason="VERIFY_SETUP_FAILED", output_tail=str(exc))
+    return result
 
 
 def pin_staged_ref(repo: Path, run_id: str, slice_id: str, pinned_oid: str) -> str:
     """Update refs/bbx/v9/staged/<run_id>/<slice_id> to pinned_oid and delete obsolete imported ref."""
-    raise NotImplementedError
+    ref = staged_ref(run_id, slice_id)
+    imported = imported_ref(run_id, slice_id)
+    _oid(pinned_oid)
+    current = schema._git_ref_oid(str(repo), imported)
+    if current and current != pinned_oid:
+        _reject("STAGE_SHA_MISMATCH", "Imported ref no longer points to the verified commit")
+    transaction = f"update {ref} {pinned_oid}\n"
+    if current:
+        transaction += f"delete {imported} {pinned_oid}\n"
+    else:
+        transaction += f"verify {imported} {'0' * 40}\n"
+    _git(repo, "update-ref", "--no-deref", "--stdin", input=transaction.encode("ascii"))
+    return ref
 
 
 def remove_clone(repo: Path, wt: Path) -> None:
     """Safely remove managed worker clone directory."""
-    raise NotImplementedError
+    _clone_binding(repo, wt)
+    if not wt.exists():
+        return
+    _require_clone_origin(repo, wt)
+    shutil.rmtree(wt)
+    try:
+        wt.parent.rmdir()
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+            raise
+
+
+def _require_clone_origin(repo, wt):
+    git_dir = wt / ".git"
+    if git_dir.is_symlink() or not git_dir.is_dir() or _git_text(
+        wt, "config", "--local", "--get", "remote.origin.url",
+    ) != str(_primary(repo)):
+        _reject("WORKER_PATH_DENY", f"Clone origin does not match this repository: {wt}")
+
+
+def _recast_notes(wt, base):
+    notes = {}
+    for root, directories, files in os.walk(wt):
+        parent = Path(root)
+        directories[:] = [name for name in directories if name != ".git" and parent / name != wt / STEP_DIR]
+        if "recast-notes.md" in files:
+            path = parent / "recast-notes.md"
+            if not stat.S_ISREG(path.lstat().st_mode):
+                _reject("RECAST_NOTES_DENY", f"Recast notes must be a regular file: {path}")
+            notes[path.relative_to(wt)] = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+    tree = {}
+    for entry in _git_bytes(wt, "ls-tree", "-r", "-t", "-z", base).split(b"\0"):
+        if entry:
+            meta, name = entry.split(b"\t", 1)
+            tree[Path(os.fsdecode(name))] = meta.split()[1]
+    for rel in notes:
+        if tree.get(rel) == b"tree" or any(tree.get(parent, b"tree") != b"tree" for parent in rel.parents):
+            _reject("RECAST_NOTES_DENY", f"Baseline cannot restore notes at {rel}")
+    return notes
 
 
 def recast_slice_clone(repo: Path, wt: Path, *, slice_id: str, base_sha: str) -> str:
     """Archive old step tip, reset clone cleanly to base_sha while preserving recast-notes.md & scope.json."""
-    raise NotImplementedError
+    run_id, bound_slice = _clone_binding(repo, wt)
+    if slice_id != bound_slice:
+        _reject("WORKER_PATH_DENY", "Slice ID does not match clone")
+    _require_clone_origin(repo, wt)
+    _oid(base_sha)
+    _ensure_commit(wt, repo, base_sha)
+    task_tmp = wt / ".task-tmp"
+    scope_path = task_tmp / "scope.json"
+    with locked_step_repo(wt) as step_git:
+        if not stat.S_ISREG(scope_path.lstat().st_mode):
+            _reject("RECAST_SCOPE_DENY", "Scope must be a regular file")
+        scope = json.loads(scope_path.read_bytes())
+        if scope:
+            git_fence.validate_scope(scope)
+        archived = step_tip(step_git)
+        if archived != base_sha:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            git_fence.fetch_step_tip(str(repo), str(step_git), archived, f"{RECAST_REF_PREFIX}/{run_id}/{slice_id}/{stamp}")
+        notes = _recast_notes(wt, base_sha)
+        with tempfile.TemporaryDirectory(prefix="recast-", dir=task_tmp) as scratch:
+            new_step = Path(scratch) / step_git.name
+            _init_step_repo(_primary(repo), wt, new_step, base_sha, run_id, slice_id)
+            _git(wt, "-c", "core.hooksPath=" + os.devnull, "reset", "--hard", "--quiet", base_sha)
+            _git(wt, "clean", "-ffdx", "--quiet", "-e", "/.task-tmp/")
+            for path in task_tmp.iterdir():
+                if path not in (step_git, scope_path, Path(scratch)):
+                    if path.is_dir() and not path.is_symlink():
+                        shutil.rmtree(path)
+                    else:
+                        path.unlink()
+            _install_wrapper(wt)
+            for rel, (data, mode) in notes.items():
+                dest = wt / rel
+                if dest.parent.resolve() != dest.parent:
+                    _reject("RECAST_NOTES_DENY", f"Cannot restore notes through a symlink: {rel}")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.unlink(missing_ok=True)
+                dest.write_bytes(data)
+                dest.chmod(mode)
+            old_step = Path(scratch) / "old-step.git"
+            step_git.rename(old_step)
+            try:
+                new_step.rename(step_git)
+            except OSError:
+                old_step.rename(step_git)
+                raise
+    return archived
 
 
 def prepare_and_replay_batch(
@@ -154,24 +683,238 @@ def prepare_and_replay_batch(
     Each slice item provides {slice_id, staged_oid, commits, touched_paths}.
     Returns {current_tip, landed_oid, commit_map: [{slice_id, source_oid, landed_oid}], slice_heads: {slice_id: oid}}.
     """
-    raise NotImplementedError
+    ledger._identifier(run_id)
+    _oid(base_sha)
+    if branch_ref(repo, target_ref) != target_ref:
+        _reject("BAD_BRANCH", "Batch target must be a full branch ref")
+    schema.require_direct_branch(str(repo), target_ref)
+    current = _oid(schema._git_ref_oid(str(repo), target_ref))
+    if not git_fence._is_ancestor(str(repo), base_sha, current):
+        _reject("BATCH_CONFLICT", f"Batch base {base_sha} is not an ancestor of {target_ref}")
+
+    used = {}
+    _check_path_group(used, (path for _, _, path in git_fence._diff_trees_all_entries(str(repo), base_sha, current)))
+    members = {}
+    for item in slices:
+        slice_id = ledger._identifier(item["slice_id"])
+        pinned = _oid(item["staged_oid"])
+        if slice_id in members or schema._git_ref_oid(str(repo), staged_ref(run_id, slice_id)) != pinned:
+            _reject("STAGE_SHA_MISMATCH", f"Missing, changed or repeated staged slice {slice_id}")
+        chain = git_fence.verify_single_parent_chain(str(repo), base_sha, pinned)
+        if chain != item["commits"]:
+            _reject("STAGED_CHAIN_MISMATCH", f"Staged history differs for slice {slice_id}")
+        paths = set(item["touched_paths"])
+        for parent, commit in zip([base_sha, *chain], chain):
+            paths.update(path for _, _, path in git_fence._diff_trees_all_entries(str(repo), parent, commit))
+        _check_path_group(used, paths)
+        members[slice_id] = chain
+
+    tip = current
+    commit_map = []
+    heads = {}
+    for slice_id, chain in members.items():
+        source_parent = base_sha
+        for commit in chain:
+            tip = commit if tip == source_parent else _replay_commit(repo, tip, source_parent, commit)
+            _check_casefold_tree(repo, tip)
+            commit_map.append({"slice_id": slice_id, "source_oid": commit, "landed_oid": tip})
+            source_parent = commit
+        heads[slice_id] = tip
+    return {"current_tip": current, "landed_oid": tip, "commit_map": commit_map, "slice_heads": heads}
+
+
+def _fold_path(path):
+    return unicodedata.normalize("NFD", path).casefold()
+
+
+def _check_path_group(used, paths):
+    files = {_fold_path(path): path for path in sorted(paths)}
+    directories = {
+        _fold_path(str(parent)): str(parent) for path in files.values()
+        for parent in Path(path).parents if parent != Path(".")
+    }
+    for path, spelling in files.items():
+        if path in used:
+            _reject("BATCH_CONFLICT", f"Overlapping file or directory {used[path]!r} and {spelling!r}")
+    for path, spelling in directories.items():
+        if path in used and (used[path][0] != "dir" or used[path][1] != spelling):
+            _reject("BATCH_CONFLICT", f"Conflicting directory spelling or file {used[path][1]!r} and {spelling!r}")
+    used.update((path, ("dir", name)) for path, name in directories.items())
+    used.update((path, ("file", name)) for path, name in files.items())
+
+
+def _check_casefold_tree(repo, tip):
+    raw = _git_bytes(repo, "ls-tree", "-r", "-t", "--name-only", "-z", tip)
+    seen = {}
+    for name in raw.split(b"\0"):
+        if not name:
+            continue
+        path = os.fsdecode(name)
+        key = _fold_path(path)
+        if key in seen:
+            _reject("BATCH_CONFLICT", f"Case-folded path collision: {seen[key]!r}, {path!r}")
+        seen[key] = path
+
+
+def _replay_commit(repo, tip, parent, commit):
+    merged = subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(repo), "merge-tree", "--write-tree",
+         f"--merge-base={parent}", "--name-only", "--no-messages", "-z", tip, commit],
+        env={**os.environ, "GIT_GRAFT_FILE": ""}, capture_output=True,
+    )
+    tree, _, conflicts = merged.stdout.partition(b"\0")
+    if merged.returncode == 1:
+        names = ", ".join(os.fsdecode(path) for path in conflicts.split(b"\0") if path)
+        _reject("BATCH_CONFLICT", f"Could not replay {commit}: {names or 'tree conflict'}")
+    merged.check_returncode()
+    headers, _, message = _git_bytes(repo, "cat-file", "commit", commit).partition(b"\n\n")
+    fields = dict(line.split(b" ", 1) for line in headers.split(b"\n") if not line.startswith(b" "))
+    author, ident = fields[b"author"].rsplit(b" <", 1)
+    email, date = ident.rsplit(b"> ", 1)
+    encoding = os.fsdecode(fields.get(b"encoding", b"UTF-8"))
+    git_ident = {
+        "GIT_AUTHOR_NAME": os.fsdecode(author),
+        "GIT_AUTHOR_EMAIL": os.fsdecode(email),
+        "GIT_AUTHOR_DATE": os.fsdecode(date),
+        "GIT_COMMITTER_NAME": _worker_config()["user.name"],
+        "GIT_COMMITTER_EMAIL": _worker_config()["user.email"],
+        "GIT_COMMITTER_DATE": os.fsdecode(fields[b"committer"].rsplit(b"> ", 1)[1]),
+    }
+    oid = _git(
+        repo, "-c", f"i18n.commitEncoding={encoding}", "commit-tree", "--no-gpg-sign",
+        _oid(os.fsdecode(tree).strip()), "-p", tip, input=message,
+        stdout=subprocess.PIPE, env={**os.environ, **git_ident},
+    ).stdout
+    return _oid(os.fsdecode(oid).strip())
 
 
 def advance_target_branch(repo: Path, target_ref: str, expected_old: str, new_tip: str) -> None:
     """CAS-advance target_ref and fast-forward its checked-out child worktree cleanly."""
-    raise NotImplementedError
+    if branch_ref(repo, target_ref) != target_ref:
+        _reject("BAD_BRANCH", "Target must be a full branch ref")
+    schema.advance_branch(str(repo), target_ref, _oid(expected_old), _oid(new_tip))
 
 
 def merge_child_to_main(repo: Path, branch: str, verified_sha: str, *, cleanup: bool = False) -> Dict[str, Any]:
     """Pure fast-forward merge of verified_sha on feat/* into main; returns {main_before, main_after, target_ref}."""
-    raise NotImplementedError
+    repo = _primary(repo)
+    verified = _oid(verified_sha)
+    ref = branch_ref(repo, branch)
+    path = _child_path(repo, ref)
+    with schema.acquire_shared_locks(str(repo)):
+        schema.require_direct_branch(str(repo), ref)
+        if schema._git_ref_oid(str(repo), ref) != verified:
+            _reject("CHILD_SHA_MISMATCH", f"{ref} no longer points to {verified}")
+        current = _oid(schema._git_ref_oid(str(repo), schema.MAIN_REF))
+        child = _managed_child(repo, ref, path) if cleanup else None
+        if child and _git_bytes(child, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"):
+            _reject("DIRTY_CHILD_WORKTREE", f"Cannot clean up edited child checkout: {child}")
+        schema.advance_branch(str(repo), schema.MAIN_REF, current, verified)
+        if cleanup:
+            if child:
+                _git(repo, "worktree", "remove", "--", str(child))
+            _git(repo, "update-ref", "--no-deref", "-d", ref, verified)
+    return {"main_before": current, "main_after": verified, "target_ref": ref}
 
 
 def review_tracked_snapshot(repo: Path) -> Tuple[str, str]:
     """Return lightweight (git status --porcelain --untracked-files=normal, git diff --stat) snapshot."""
-    raise NotImplementedError
+    return (
+        os.fsdecode(_git_bytes(repo, "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal")),
+        os.fsdecode(_git_bytes(repo, "diff", "--no-ext-diff", "--stat")),
+    )
+
+
+def _landed_source(run, slice_id, oid):
+    landed = run["landed"]
+    if landed:
+        for entry in landed.get("commit_map", []):
+            if entry.get("slice_id") == slice_id and entry.get("source_oid") == oid:
+                return entry.get("landed_oid")
+    return None
+
+
+def _clean_reclaimable_clone(repo, wt, step_git, state, reachable):
+    _require_clone_origin(repo, wt)
+    pinned = step_tip(step_git)
+    if pinned != state["head_sha"] or check_clean_against_step_tip(wt, step_git):
+        return False
+    for row in _git_text(step_git, "for-each-ref", "--format=%(objectname) %(symref)").splitlines():
+        oid, _, symref = row.partition(" ")
+        if symref or (not reachable(oid) and not git_fence._is_ancestor(str(step_git), oid, pinned)):
+            return False
+    clone_head = schema._git_ref_oid(str(wt), "HEAD")
+    return clone_head == pinned or reachable(clone_head)
 
 
 def gc_repo(repo: Path, *, apply: bool = False) -> Dict[str, Any]:
     """Inventory (and optionally prune with --apply) idle, clean, safely reachable V9 clones and refs."""
-    raise NotImplementedError
+    inventory = {"clones": [], "refs": [], "removed_clones": [], "removed_refs": []}
+    heads = {
+        oid for oid, _, symref in (row.partition(" ") for row in _git_text(
+            repo, "for-each-ref", "--format=%(objectname) %(symref)", "refs/heads/",
+        ).splitlines()) if not symref
+    }
+
+    def reachable(oid):
+        return isinstance(oid, str) and schema.HEX40_RE.fullmatch(oid) and any(
+            git_fence._is_ancestor(str(repo), oid, tip) for tip in heads
+        )
+
+    refs = {}
+    for row in _git_text(repo, "for-each-ref", "--format=%(refname) %(objectname) %(symref)",
+                         STAGED_REF_PREFIX, IMPORTED_REF_PREFIX, RECAST_REF_PREFIX).splitlines():
+        ref, oid, symref = row.split(" ", 2)
+        entry = {"ref": ref, "oid": oid, "reclaimable": False}
+        inventory["refs"].append(entry)
+        if not symref:
+            refs[ref] = entry
+    for run_id in ledger.list_run_ids(repo):
+        try:
+            with ledger._open_log(ledger.run_log_path(repo, run_id)) as stream:
+                run = ledger.project_run(ledger._read_lines(stream)[0])
+        except (OSError, ledger.LedgerError):
+            continue
+        if not run:
+            continue
+        for slice_id, state in run["slices"].items():
+            wt = Path(state["wt_real"])
+            clone = {"wt_real": str(wt), "reclaimable": False}
+            if wt.is_dir():
+                inventory["clones"].append(clone)
+            if not (run["landed"] or run["abandoned"]) or run["pending_landing"] or state["active_round_id"]:
+                continue
+
+            def preserved(oid):
+                return reachable(oid) or reachable(_landed_source(run, slice_id, oid))
+
+            lock_path = ledger._slice_lock_path(repo, run_id, slice_id, create_config=False)
+            lock = ledger.slice_lock(repo, run_id, slice_id) if apply else (
+                ledger._file_lock(lock_path, blocking=False, create=False) if lock_path.exists() else nullcontext()
+            )
+            try:
+                with lock:
+                    if wt.is_dir():
+                        if _clone_binding(repo, wt) != (run_id, slice_id):
+                            continue
+                        step_lock = _locked_step_repo(wt, blocking=False, create=apply)
+                        if not apply and not (wt / STEP_DIR / ".bbx-step.lock").exists():
+                            # Inventory is read-only even before the first step operation.
+                            step_lock = nullcontext(wt / STEP_DIR)
+                        with step_lock as step_git:
+                            clone["reclaimable"] = preserved(step_tip(step_git)) and _clean_reclaimable_clone(
+                                repo, wt, step_git, state, reachable,
+                            )
+                            if apply and clone["reclaimable"]:
+                                remove_clone(repo, wt)
+                                inventory["removed_clones"].append(str(wt))
+                    for ref in (staged_ref(run_id, slice_id), imported_ref(run_id, slice_id)):
+                        entry = refs.get(ref)
+                        if entry and preserved(entry["oid"]):
+                            entry["reclaimable"] = True
+                            if apply:
+                                _git(repo, "update-ref", "--no-deref", "-d", ref, entry["oid"])
+                                inventory["removed_refs"].append(ref)
+            except (OSError, subprocess.CalledProcessError, schema.SchemaError, ledger.LedgerError):
+                continue
+    return inventory
