@@ -57,8 +57,7 @@ unset BBX_RELEASE_LOCK_FD
 
 printf 'Candidate snapshot %s\n' "$target"
 git -C "$repo" archive "$target:plugin" | tar -xf - -C "$fixture/plugin"
-git -C "$repo" archive "$target" scripts/publish-plugin-release.sh scripts/bbx_capture/fake_codex.py \
-  scripts/bbx_capture/codex_args.py scripts/bbx_capture/fake_scenario.py | tar -xf - -C "$fixture"
+git -C "$repo" archive "$target" scripts/publish-plugin-release.sh scripts/bbx_capture | tar -xf - -C "$fixture"
 cp "$repo"/tests/test_v9*.py "$repo"/tests/test_v71_pool_and_probes.py "$repo"/tests/test_v8*.py \
   "$repo"/tests/test_gateway_and_switcher.py "$repo"/tests/pool_transport_fixture.py "$fixture/tests/"
 
