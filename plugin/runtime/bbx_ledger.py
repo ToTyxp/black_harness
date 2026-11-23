@@ -6,9 +6,23 @@ Frozen interface contract shared by bbx.py, bbx_git.py, and downstream readers.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from copy import deepcopy
+import fcntl
+import hashlib
+import json
+import os
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+import stat
+import sys
+from typing import Any, Dict, Iterator, List
+
+for source_dir in (Path(__file__).resolve().parents[1], Path(__file__).resolve().parents[1] / "scripts"):
+    if str(source_dir) not in sys.path:
+        sys.path.insert(0, str(source_dir))
+
+import bbx_schema as schema
+from guards.git_fence import normalize_rel_repo_path, validate_scope
 
 EVENT_TYPES = frozenset({
     "run_created",
@@ -34,47 +48,220 @@ class LedgerError(Exception):
 
 
 def bbx_dir(repo_dir: str | Path) -> Path:
-    raise NotImplementedError
+    common = schema._repo_common_git(str(Path(repo_dir).resolve()))
+    if not common:
+        raise LedgerError("NOT_GIT_REPO", f"No common Git directory for {repo_dir}")
+    return Path(common) / "bbx"
 
 
 def runs_dir(repo_dir: str | Path) -> Path:
-    raise NotImplementedError
+    return bbx_dir(repo_dir) / "runs"
 
 
 def merges_dir(repo_dir: str | Path) -> Path:
-    raise NotImplementedError
+    return bbx_dir(repo_dir) / "merges"
+
+
+def _identifier(value: str) -> str:
+    if not isinstance(value, str) or not schema.MODULE_ID_RE.fullmatch(value) or value in (".", ".."):
+        raise LedgerError("BAD_ID", f"Invalid ledger identifier: {value!r}")
+    return value
 
 
 def run_log_path(repo_dir: str | Path, run_id: str) -> Path:
-    raise NotImplementedError
+    return runs_dir(repo_dir) / f"{_identifier(run_id)}.jsonl"
+
+
+@contextmanager
+def _file_lock(path: Path, *, blocking: bool = True, create: bool = True) -> Iterator[None]:
+    flags = os.O_CREAT if create else 0
+    fd = os.open(path, flags | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise OSError(f"Lock must be a regular file: {path}")
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        if not os.path.samestat(opened, path.lstat()):
+            raise OSError(f"Lock changed while waiting: {path}")
+        yield
+    finally:
+        os.close(fd)
+
+
+def _slice_lock_path(repo_dir: str | Path, run_id: str, slice_id: str) -> Path:
+    identity = (bbx_dir(repo_dir), _identifier(run_id), _identifier(slice_id))
+    key = hashlib.sha256(b"\0".join(map(os.fsencode, identity))).hexdigest()
+    return Path(schema.get_config_dir()) / "wt-locks" / f"{key}.lock"
 
 
 @contextmanager
 def slice_lock(repo_dir: str | Path, run_id: str, slice_id: str, *, blocking: bool = False) -> Iterator[None]:
     """Per-slice execution lock (non-blocking by default; raises LedgerError('SLICE_LOCK_BUSY', ...))."""
-    raise NotImplementedError
-    yield
+    path = _slice_lock_path(repo_dir, run_id, slice_id)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    if path.parent.is_symlink():
+        raise LedgerError("BAD_LOCK_PATH", f"Slice lock directory is a symlink: {path.parent}")
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(_file_lock(path, blocking=blocking))
+        except BlockingIOError as exc:
+            raise LedgerError("SLICE_LOCK_BUSY", f"Slice {slice_id} in run {run_id} is busy") from exc
+        yield
 
 
 @contextmanager
 def run_lock(repo_dir: str | Path, run_id: str) -> Iterator[None]:
     """Short-lived exclusive flock guarding read/repair/append on <run_id>.jsonl."""
-    raise NotImplementedError
-    yield
+    path = run_log_path(repo_dir, run_id).with_suffix(".lock")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with _file_lock(path):
+        yield
+
+
+def _event_type(event: Any) -> str:
+    kind = event.get("type") if isinstance(event, dict) else None
+    if not isinstance(kind, str) or kind not in EVENT_TYPES:
+        raise LedgerError("BAD_EVENT", f"Unknown ledger event type: {kind!r}")
+    return kind
+
+
+def _read_lines(stream) -> tuple[List[Dict[str, Any]], int]:
+    events = []
+    end = 0
+    for line_number, line in enumerate(stream, start=1):
+        if not line.endswith(b"\n"):
+            break
+        try:
+            record = json.loads(line.decode("utf-8"))
+            _event_type(record)
+        except (ValueError, LedgerError) as exc:
+            raise LedgerError("LEDGER_CORRUPT", f"Invalid ledger event on line {line_number}") from exc
+        end += len(line)
+        events.append(record)
+    return events, end
+
+
+@contextmanager
+def _open_log(path: Path, *, append: bool = False):
+    flags = os.O_CREAT | os.O_APPEND | os.O_RDWR if append else os.O_RDONLY
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "a+b" if append else "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise LedgerError("LEDGER_CORRUPT", f"Not a regular run ledger: {path}")
+        yield stream
 
 
 def append_event(repo_dir: str | Path, run_id: str, event: Dict[str, Any]) -> Dict[str, Any]:
     """Repair any torn trailing line under run_lock, append one JSONL event with fsync, and return it."""
-    raise NotImplementedError
+    kind = _event_type(event)
+    if event.get("run_id", run_id) != run_id:
+        raise LedgerError("BAD_EVENT", "Event run_id does not match its ledger")
+    record = {**event, "run_id": run_id}
+    serialized = (json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    path = run_log_path(repo_dir, run_id)
+    with run_lock(repo_dir, run_id):
+        created = not path.exists()
+        with _open_log(path, append=True) as stream:
+            stream.seek(0)
+            events, end = _read_lines(stream)
+            if kind == "run_created" and events:
+                raise LedgerError("RUN_ALREADY_CREATED", f"Run {run_id} already exists")
+            project_run([*events, record])
+            if stream.seek(0, os.SEEK_END) != end:
+                stream.truncate(end)
+                os.fsync(stream.fileno())
+            stream.write(serialized)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if created:
+            dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+    return record
 
 
 def read_events(repo_dir: str | Path, run_id: str) -> List[Dict[str, Any]]:
     """Read complete JSONL lines; raise LedgerError('LEDGER_CORRUPT', ...) on mid-file corruption."""
-    raise NotImplementedError
+    path = run_log_path(repo_dir, run_id)
+    with run_lock(repo_dir, run_id):
+        try:
+            with _open_log(path) as stream:
+                return _read_lines(stream)[0]
+        except FileNotFoundError:
+            return []
 
 
 def list_run_ids(repo_dir: str | Path) -> List[str]:
-    raise NotImplementedError
+    return sorted(path.stem for path in runs_dir(repo_dir).glob("*.jsonl") if path.is_file() and not path.is_symlink())
+
+
+def _created_run(event: dict) -> dict:
+    planned = event.get("planned_slices")
+    if not isinstance(planned, list) or any(not isinstance(item, str) for item in planned):
+        raise LedgerError("BAD_EVENT", "run_created requires a list of planned slice IDs")
+    if len(set(map(_identifier, planned))) != len(planned):
+        raise LedgerError("BAD_EVENT", "Planned slice IDs must be unique")
+    return {
+        "schema": LEDGER_SCHEMA_VERSION, "run_id": _identifier(event.get("run_id")),
+        "target_ref": event["target_ref"], "base_sha": event["base_sha"], "goal": event.get("goal", ""),
+        "planned_slices": planned, "abandoned": False, "pending_landing": None,
+        "landed": None, "slices": {},
+    }
+
+
+def _clear_staged(slice_state: dict) -> None:
+    slice_state.update(staged_oid=None, staged_round_id=None, touched_paths=[])
+
+
+def _apply_slice_event(run: dict, kind: str, event: dict) -> None:
+    slice_id = _identifier(event.get("slice_id"))
+    slices = run["slices"]
+    if kind == "slice_created":
+        if slice_id in slices or slice_id not in run["planned_slices"]:
+            raise LedgerError("BAD_EVENT", f"Unexpected or duplicate slice creation: {slice_id}")
+        slices[slice_id] = {
+            "slice_id": slice_id, "wt_real": event["wt_real"], "backend": event["backend"],
+            "spec_version": event.get("spec_version", 1), "spec": event.get("spec", {}),
+            "session_id": event.get("session_id"), "head_sha": event.get("head_sha", run["base_sha"]),
+            "staged_oid": None, "staged_round_id": None, "touched_paths": [], "active_round_id": None,
+            "compaction_extensions": 0, "rounds": [],
+        }
+        return
+    if slice_id not in slices:
+        raise LedgerError("BAD_EVENT", f"Slice {slice_id} has not been created")
+    state = slices[slice_id]
+    if kind == "spec_updated":
+        state.update(spec=event["spec"], spec_version=event.get("spec_version", state["spec_version"] + 1))
+        _clear_staged(state)
+    elif kind == "round_started":
+        round_id = _identifier(event.get("round_id"))
+        if state["active_round_id"] is not None or any(row["round_id"] == round_id for row in state["rounds"]):
+            raise LedgerError("BAD_EVENT", f"Cannot start round {round_id} for slice {slice_id}")
+        state["rounds"].append(event)
+        state["active_round_id"] = round_id
+    elif kind == "round_finished":
+        round_id = _identifier(event.get("round_id"))
+        if state["active_round_id"] != round_id:
+            raise LedgerError("BAD_EVENT", f"Round {round_id} is not active for slice {slice_id}")
+        state["rounds"][-1].update((key, value) for key, value in event.items() if key != "type")
+        state["active_round_id"] = None
+        if event.get("head_sha", state["head_sha"]) != state["head_sha"]:
+            _clear_staged(state)
+        state.update((key, event[key]) for key in ("head_sha", "session_id", "compaction_extensions") if key in event)
+    elif kind == "slice_staged":
+        state.update(
+            staged_oid=event["staged_oid"] if "staged_oid" in event else event["pinned_oid"],
+            staged_round_id=event.get("staged_round_id", event.get("round_id")),
+            touched_paths=event["touched_paths"],
+        )
+    elif kind == "slice_recast":
+        _clear_staged(state)
+        state.update(head_sha=event.get("head_sha", run["base_sha"]), session_id=None,
+                     active_round_id=None, compaction_extensions=0)
+        if "wt_real" in event:
+            state["wt_real"] = event["wt_real"]
 
 
 def project_run(events: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -110,12 +297,40 @@ def project_run(events: List[Dict[str, Any]]) -> Dict[str, Any]:
       }
     }
     """
-    raise NotImplementedError
+    run: Dict[str, Any] = {}
+    for raw_event in events:
+        kind = _event_type(raw_event)
+        event = deepcopy(raw_event)
+        try:
+            if kind == "run_created" and not run:
+                run = _created_run(event)
+            elif not run or kind == "run_created" or event.get("run_id", run["run_id"]) != run["run_id"]:
+                raise LedgerError("BAD_EVENT", "Events must follow exactly one matching run_created")
+            elif kind == "run_abandoned":
+                run["abandoned"] = True
+            elif kind == "batch_landing_prepared":
+                run["pending_landing"] = event
+            elif kind == "batch_landed":
+                run["landed"] = event
+                run["pending_landing"] = None
+            else:
+                _apply_slice_event(run, kind, event)
+        except KeyError as exc:
+            raise LedgerError("BAD_EVENT", f"{kind} is missing field {exc.args[0]}") from exc
+    return run
 
 
 def load_run_state(repo_dir: str | Path, run_id: str) -> Dict[str, Any]:
     """Read and fold current run state under short run_lock."""
-    raise NotImplementedError
+    with run_lock(repo_dir, run_id):
+        try:
+            with _open_log(run_log_path(repo_dir, run_id)) as stream:
+                events = _read_lines(stream)[0]
+        except FileNotFoundError:
+            events = []
+        if not events:
+            raise LedgerError("RUN_NOT_FOUND", f"No run ledger for {run_id}")
+        return project_run(events)
 
 
 def validate_slice_spec(spec: Any, *, require_runnable: bool = False) -> tuple[Dict[str, Any], List[str]]:
@@ -125,7 +340,32 @@ def validate_slice_spec(spec: Any, *, require_runnable: bool = False) -> tuple[D
           disambiguation, tradeoff_bias, acceptance (optional list[str]).
     Returns (normalized_spec, missing_fields).
     """
-    raise NotImplementedError
+    if not isinstance(spec, dict):
+        raise LedgerError("BAD_SLICE_SPEC", "Slice spec must be a JSON object")
+    allowed = ("intent", "objective", "scope", "verify_cmd", "context_refs",
+               "disambiguation", "tradeoff_bias", "acceptance")
+    normalized = {key: deepcopy(spec[key]) for key in allowed if key in spec}
+    for key in ("intent", "objective", "verify_cmd", "disambiguation", "tradeoff_bias"):
+        if key in normalized:
+            if not isinstance(normalized[key], str):
+                raise LedgerError("BAD_SLICE_SPEC", f"{key} must be a string")
+            normalized[key] = normalized[key].strip()
+    for key in ("context_refs", "acceptance"):
+        if key in normalized and (
+            not isinstance(normalized[key], list)
+            or any(not isinstance(item, str) or not item.strip() for item in normalized[key])
+        ):
+            raise LedgerError("BAD_SLICE_SPEC", f"{key} must be a list of non-empty strings")
+    if "context_refs" in normalized:
+        normalized["context_refs"] = [normalize_rel_repo_path(path) for path in normalized["context_refs"]]
+    if "scope" in normalized and normalized["scope"]:
+        validate_scope(normalized["scope"])
+    missing = [key for key in ("intent", "scope", "verify_cmd") if not normalized.get(key)]
+    if "context_refs" not in normalized:
+        missing.append("context_refs")
+    if require_runnable and missing:
+        raise LedgerError("SLICE_SPEC_INCOMPLETE", f"Missing slice spec fields: {', '.join(missing)}")
+    return normalized, missing
 
 
 def write_merge_record(
@@ -138,8 +378,22 @@ def write_merge_record(
     run_ids: List[str],
 ) -> Path:
     """Atomically record one child-to-main merge keyed by verified_sha."""
-    raise NotImplementedError
+    if not schema.HEX40_RE.fullmatch(verified_sha):
+        raise LedgerError("BAD_SHA", f"Invalid verified SHA: {verified_sha!r}")
+    path = merges_dir(repo_dir) / f"{verified_sha}.json"
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with _file_lock(path.with_suffix(".lock")):
+        existing = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        if existing and (existing["target_ref"], existing["main_after"]) != (target_ref, main_after):
+            raise LedgerError("MERGE_RECORD_CONFLICT", f"Conflicting merge record for {verified_sha}")
+        schema._atomic_write_json(str(path), {
+            "verified_sha": verified_sha, "target_ref": target_ref,
+            "main_before": existing.get("main_before", main_before), "main_after": main_after,
+            "runs": list(dict.fromkeys([*existing.get("runs", []), *map(_identifier, run_ids)])),
+        })
+    return path
 
 
 def read_merge_records(repo_dir: str | Path) -> List[Dict[str, Any]]:
-    raise NotImplementedError
+    return [json.loads(path.read_text(encoding="utf-8"))
+            for path in sorted(merges_dir(repo_dir).glob("*.json")) if not path.is_symlink()]
