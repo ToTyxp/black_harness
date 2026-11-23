@@ -39,7 +39,8 @@ RUNTIME = Path(__file__).resolve().parent
 STEP_DIR = ".task-tmp/step-repo.git"
 STEP_REF = "refs/heads/step"
 VERIFY_TAIL_BYTES = 16 * 1024
-ZERO_TESTS = re.compile(rb"(?m)^(?:Ran\s+0\s+tests\b|collected\s+0\s+items\b)")
+ZERO_TESTS = re.compile(rb"^[ \t]*(?:Ran\s+0\s+tests\b|collected\s+0\s+items\b)")
+ANSI_ESCAPE = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 def _reject(code, message):
@@ -484,6 +485,10 @@ def _verify_profile(repo, writable):
     )
 
 
+def _verify_was_vacuous(exit_code, output):
+    return exit_code == 0 and any(ZERO_TESTS.search(ANSI_ESCAPE.sub(b"", line)) for line in output)
+
+
 def run_verified_sandbox_cmd(
     repo: Path,
     *,
@@ -541,7 +546,7 @@ def run_verified_sandbox_cmd(
                         proc.wait()
                         rc = 124
                 output.seek(0)
-                vacuous = rc == 0 and any(ZERO_TESTS.search(line) for line in output)
+                vacuous = _verify_was_vacuous(rc, output)
                 length = output.seek(0, os.SEEK_END)
                 output.seek(max(0, length - VERIFY_TAIL_BYTES))
                 tail = output.read().decode("utf-8", errors="replace")
@@ -564,6 +569,8 @@ def pin_staged_ref(repo: Path, run_id: str, slice_id: str, pinned_oid: str) -> s
     ref = staged_ref(run_id, slice_id)
     imported = imported_ref(run_id, slice_id)
     _oid(pinned_oid)
+    if _git_text(repo, "cat-file", "-t", pinned_oid) != "commit":
+        _reject("BAD_SHA", "Staged verification object is not a commit")
     current = schema._git_ref_oid(str(repo), imported)
     if current and current != pinned_oid:
         _reject("STAGE_SHA_MISMATCH", "Imported ref no longer points to the verified commit")
@@ -894,6 +901,8 @@ def gc_repo(repo: Path, *, apply: bool = False) -> Dict[str, Any]:
             )
             try:
                 with lock:
+                    if apply and ledger.load_run_state(repo, run_id) != run:
+                        continue
                     if wt.is_dir():
                         if _clone_binding(repo, wt) != (run_id, slice_id):
                             continue
@@ -908,7 +917,9 @@ def gc_repo(repo: Path, *, apply: bool = False) -> Dict[str, Any]:
                             if apply and clone["reclaimable"]:
                                 remove_clone(repo, wt)
                                 inventory["removed_clones"].append(str(wt))
-                    for ref in (staged_ref(run_id, slice_id), imported_ref(run_id, slice_id)):
+                    archive_prefix = f"{RECAST_REF_PREFIX}/{run_id}/{slice_id}/"
+                    for ref in (staged_ref(run_id, slice_id), imported_ref(run_id, slice_id),
+                                *(name for name in refs if name.startswith(archive_prefix))):
                         entry = refs.get(ref)
                         if entry and preserved(entry["oid"]):
                             entry["reclaimable"] = True

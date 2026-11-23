@@ -395,7 +395,8 @@ def _parse_trailers(message: str) -> list[tuple[str, str]]:
     parsed = subprocess.check_output(
         ["git", "-C", os.path.abspath(os.sep), "-c", "trailer.separators=:",
          "interpret-trailers", "--parse", "--no-divider"],
-        env={**os.environ, "GIT_DIR": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+        env={**{key: value for key, value in os.environ.items() if not key.startswith("GIT_CONFIG")},
+             "GIT_DIR": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
              "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_COUNT": "0"},
         input=message.encode("utf-8", errors="surrogateescape"),
     ).decode("utf-8", errors="surrogateescape")

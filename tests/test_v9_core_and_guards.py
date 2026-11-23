@@ -1,0 +1,413 @@
+"""Exercise V9 ledger, Git object flow, Seatbelt verification, and host approval."""
+
+import copy
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+PLUGIN = Path(__file__).resolve().parents[1] / "plugin"
+sys.path[:0] = [str(PLUGIN), str(PLUGIN / "scripts"), str(PLUGIN / "runtime")]
+
+import bbx_git
+import bbx_ledger
+import bbx_schema
+import plugin_hook
+from bbx_hook_events import classify_post_tool
+from guards import git_fence, policy
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.PIPE).decode().strip()
+
+
+def card(slice_id, body=""):
+    return (
+        f"fix({slice_id}): Change source\n\nIntent: Track the change\n"
+        f"Approach: Update the fixture\nVerify: Smoke check\n{body}\n"
+        f"BBX-Mode: agile\nBBX-Module: {slice_id}\nBBX-Role: worker\n"
+    )
+
+
+class RepoFixture(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="bbx-v9-")
+        self.addCleanup(scratch.cleanup)
+        root = self.root = Path(scratch.name).resolve()
+        self.repo = root / "repo"
+        self.repo.mkdir()
+        self.config = root / "config"
+        self.config.mkdir()
+        self.enterContext(patch.dict(os.environ, {"CODEX_BLACKBOX_CONFIG_DIR": str(self.config)}))
+        self.enterContext(patch.object(bbx_git, "RUNS", root / "managed"))
+        git(self.repo, "init", "-q", "-b", "main", "--template=")
+        git(self.repo, "config", "user.name", "BBX Sol")
+        git(self.repo, "config", "user.email", "sol@bbx.local")
+        (self.repo / "source.txt").write_text("pinned content\n")
+        git(self.repo, "add", "source.txt")
+        git(self.repo, "commit", "-qm", "base")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        self.scope = {"allowed": ["source.txt", "second.txt", "third.txt"], "protected": []}
+
+
+class LedgerTests(RepoFixture):
+    def test_torn_jsonl_is_repaired_and_projection_is_pure(self):
+        repo, run_id, slice_id = self.repo, "run123", "slice"
+        ref = "refs/heads/feat/child"
+
+        def append(kind, **payload):
+            return bbx_ledger.append_event(repo, run_id, {"type": kind, **payload})
+
+        append("run_created", planned_slices=[slice_id, "pending"], base_sha=self.base,
+               target_ref=ref, goal="deliver")
+        path = bbx_ledger.run_log_path(repo, run_id)
+        self.assertEqual(path.parent, self.repo / ".git/bbx/runs")
+        with path.open("ab") as log:
+            log.write(b'{"type":"slice_created","wt_real":"\xf0\x9f')
+        self.assertEqual(len(bbx_ledger.read_events(repo, run_id)), 1)
+        append("slice_created", slice_id=slice_id, wt_real=str(self.root / "wt"), backend="sol")
+        append("spec_updated", slice_id=slice_id, spec={"scope": self.scope})
+        append("round_started", slice_id=slice_id, round_id="r1", expected_head_sha=self.base)
+        head = "b" * 40
+        append("round_finished", slice_id=slice_id, round_id="r1", head_sha=head, session_id="session",
+               compaction_extensions=1)
+        append("slice_staged", slice_id=slice_id, round_id="r1", staged_oid=head, touched_paths=["source.txt"])
+        append("batch_landing_prepared", landed_oid=head)
+        self.assertEqual(bbx_ledger.load_run_state(repo, run_id)["pending_landing"]["landed_oid"], head)
+        append("batch_landed", landed_oid=head, commit_map=[])
+
+        events = bbx_ledger.read_events(repo, run_id)
+        before = copy.deepcopy(events)
+        state = bbx_ledger.project_run(events)
+        projected = state["slices"][slice_id]
+        self.assertEqual(state["planned_slices"], [slice_id, "pending"])
+        self.assertEqual(state["landed"]["landed_oid"], head)
+        self.assertIsNone(state["pending_landing"])
+        self.assertEqual(projected["rounds"][0]["head_sha"], head)
+        self.assertEqual(projected["staged_round_id"], "r1")
+        self.assertEqual(projected["compaction_extensions"], 1)
+        self.assertEqual(projected["spec_version"], 2)
+        self.assertIsNone(projected["active_round_id"])
+        projected["spec"]["scope"]["allowed"].clear()
+        self.assertEqual(events, before)
+
+        with self.assertRaisesRegex(bbx_ledger.LedgerError, "already exists"):
+            append("run_created", planned_slices=[], base_sha=self.base, target_ref=ref)
+        append("slice_recast", slice_id=slice_id)
+        append("run_abandoned")
+        state = bbx_ledger.load_run_state(repo, run_id)
+        self.assertTrue(state["abandoned"])
+        self.assertIsNone(state["slices"][slice_id]["staged_oid"])
+        self.assertEqual(state["slices"][slice_id]["head_sha"], self.base)
+
+        for ids in ([run_id], ["second-run", run_id]):
+            bbx_ledger.write_merge_record(
+                repo, verified_sha=head, target_ref=ref, main_before=self.base, main_after=head, run_ids=ids,
+            )
+        self.assertEqual(bbx_ledger.read_merge_records(repo)[0]["runs"], [run_id, "second-run"])
+
+    def test_slice_lock_and_corrupt_complete_line(self):
+        with bbx_ledger.slice_lock(self.repo, "run", "slice"):
+            with self.assertRaises(bbx_ledger.LedgerError) as raised:
+                with bbx_ledger.slice_lock(self.repo, "run", "slice"):
+                    self.fail("The second slice lock should be busy")
+            self.assertEqual(raised.exception.code, "SLICE_LOCK_BUSY")
+            with bbx_ledger.run_lock(self.repo, "run"):
+                pass
+        path = bbx_ledger.run_log_path(self.repo, "run")
+        path.write_bytes(b'invalid\n{"type":"run_abandoned"}\n')
+        with self.assertRaises(bbx_ledger.LedgerError) as raised:
+            bbx_ledger.read_events(self.repo, "run")
+        self.assertEqual(raised.exception.code, "LEDGER_CORRUPT")
+
+    def test_spec_whitelist_has_no_scope_default(self):
+        spec, missing = bbx_ledger.validate_slice_spec({"intent": " x ", "context_refs": [], "mode": "legacy"})
+        self.assertEqual(spec, {"intent": "x", "context_refs": []})
+        self.assertEqual(set(missing), {"scope", "verify_cmd"})
+        complete, missing = bbx_ledger.validate_slice_spec(
+            {**spec, "scope": self.scope, "verify_cmd": "true"}, require_runnable=True,
+        )
+        self.assertFalse(missing)
+        self.assertEqual(complete["scope"], self.scope)
+
+
+class SeatbeltTests(RepoFixture):
+    @unittest.skipUnless(sys.platform == "darwin", "macOS Seatbelt is required")
+    def test_real_seatbelt_denies_credentials_and_network_and_only_tmp_is_writable(self):
+        fake_home = self.root / "home"
+        credentials = fake_home / ".aws/credentials"
+        credentials.parent.mkdir(parents=True)
+        credentials.write_text("synthetic credentials")
+        config_secret = self.config / "private.txt"
+        config_secret.write_text("synthetic BBX configuration")
+        named_secret = self.root / "auth.json"
+        named_secret.write_text("synthetic auth")
+        (self.repo / "source.txt").write_text("dirty caller content")
+        script = """
+import errno, os, pathlib, socket, sys
+def denied(action):
+    try:
+        action()
+    except OSError as error:
+        assert error.errno in (errno.EPERM, errno.EACCES), error
+    else:
+        raise AssertionError('Seatbelt allowed a forbidden operation')
+
+for path in sys.argv[1:]:
+    denied(pathlib.Path(path).read_bytes)
+source = pathlib.Path('source.txt')
+assert source.read_text() == 'pinned content\\n'
+denied(lambda: source.write_text('edited'))
+tmp = pathlib.Path(os.environ['TMPDIR']) / 'probe'
+tmp.write_text('writable')
+assert tmp.read_text() == 'writable'
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+    denied(lambda: listener.bind(('127.0.0.1', 0)))
+print('source readable, TMPDIR writable, and protected operations denied')
+"""
+        with patch.dict(os.environ, {"HOME": str(fake_home)}):
+            outcome = bbx_git.run_verified_sandbox_cmd(
+                self.repo, pinned_oid=self.base,
+                verify_cmd=shlex.join([sys.executable, "-B", "-c", script, str(credentials),
+                                       str(config_secret), str(named_secret)]),
+            )
+        self.assertTrue(outcome["ok"], outcome)
+        self.assertIn("protected operations denied", outcome["output_tail"])
+        self.assertEqual((self.repo / "source.txt").read_text(), "dirty caller content")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS Seatbelt is required")
+    def test_zero_test_results_are_rejected_even_with_zero_exit(self):
+        commands = [
+            shlex.join([sys.executable, "-B", "-c",
+                        "import unittest; unittest.TextTestRunner().run(unittest.TestSuite())"]),
+            shlex.join(["printf", "%s\n", "collected 0 items"]),
+        ]
+        for command in commands:
+            with self.subTest(command=command):
+                outcome = bbx_git.run_verified_sandbox_cmd(self.repo, pinned_oid=self.base, verify_cmd=command)
+                self.assertEqual(outcome["exit_code"], 0, outcome)
+                self.assertTrue(outcome["vacuous"], outcome)
+                self.assertFalse(outcome["ok"])
+
+    def test_zero_test_output_recognition(self):
+        for line in (b"Ran 0 tests in 0.001s\n", b"\x1b[1mcollected 0 items\x1b[0m\n"):
+            self.assertTrue(bbx_git._verify_was_vacuous(0, [line]))
+            self.assertFalse(bbx_git._verify_was_vacuous(1, [line]))
+        self.assertFalse(bbx_git._verify_was_vacuous(0, [b"Ran 1 test in 0.001s\n"]))
+
+
+class GitFenceTests(RepoFixture):
+    def test_large_object_is_rejected_in_intermediate_commit_and_allowlist_is_shared(self):
+        blob = self.repo / "large.bin"
+        blob.write_bytes(b"\0" * (git_fence.MAX_STAGED_BLOB_BYTES + 1))
+        git(self.repo, "add", "large.bin")
+        scope_path = self.root / "scope.json"
+        check = [
+            sys.executable, "-B", str(PLUGIN / "scripts/bbx_schema.py"), "check-staged",
+            "--git-dir", str(self.repo / ".git"), "--work-tree", str(self.repo), "--scope-json", str(scope_path),
+        ]
+        scope_path.write_text(json.dumps({"allowed": ["large.bin"], "protected": []}))
+        rejected = subprocess.run(check, capture_output=True, text=True)
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("LARGE_ASSET:", rejected.stderr)
+        scope_path.write_text(json.dumps({"allowed": ["large.bin"], "protected": [], "allow_large_assets": ["large.bin"]}))
+        subprocess.run(check, check=True, capture_output=True)
+        git(self.repo, "commit", "-qm", "temporarily add a large file")
+        git(self.repo, "rm", "large.bin")
+        git(self.repo, "commit", "-qm", "remove it again")
+        archive = self.repo / "movie.MP4"
+        archive.write_bytes(b"small")
+        git(self.repo, "add", archive.name)
+        git(self.repo, "commit", "-qm", "restricted suffix")
+        tip = git(self.repo, "rev-parse", "HEAD")
+        scope = ["large.bin", archive.name]
+
+        result = git_fence.audit_commit_chain(str(self.repo), self.base, tip, scope, [])
+        self.assertEqual(sum("LARGE_ASSET:" in message for message in result["violations"]), 2)
+        allowed = git_fence.audit_commit_chain(
+            str(self.repo), self.base, tip, scope, [], allow_large_assets=scope,
+        )
+        self.assertTrue(allowed["ok"], allowed)
+
+    def test_trailer_block_idempotence_and_duplicates(self):
+        ids = {"run_id": "run123", "slice_id": "slice", "round_id": "r2"}
+        body = card("slice", "BBX-Round: quoted from r1\n")
+        stamped = git_fence.stamp_round_trailers(body, **ids)
+        self.assertTrue(stamped.startswith(body))
+        self.assertEqual(git_fence.stamp_round_trailers(stamped, **ids), stamped)
+        for bad in (stamped.replace("BBX-Round: r2", "BBX-Round: r1"), stamped + "bbx-round: r2\n"):
+            with self.assertRaises(bbx_schema.SchemaError):
+                git_fence.stamp_round_trailers(bad, **ids)
+
+    def test_round_audit_replay_cas_and_recast(self):
+        child = bbx_git.child_create(self.repo, "feat/batch")
+        self.assertEqual(child, bbx_git.child_create(self.repo, "feat/batch"))
+        ref = child["target_ref"]
+        run = "batch"
+
+        def clone(name):
+            return bbx_git.create_slice_clone(
+                self.repo, run_id=run, slice_id=name, base_sha=self.base, target_ref=ref, scope=self.scope,
+            )
+
+        def commit_round(wt, name, round_id, prev, filename):
+            bbx_git.update_step_round_config(wt, run_id=run, slice_id=name, round_id=round_id, scope=self.scope)
+            (wt / filename).write_text(f"change in {round_id}\n")
+            wrapper = str(wt / ".task-tmp/bbx-step-git")
+            subprocess.run([wrapper, "add", filename], cwd=wt, check=True)
+            subprocess.run([wrapper, "commit", "-qm", card(name)], cwd=wt, check=True)
+            audited = bbx_git.import_and_audit_round(
+                self.repo, wt, run_id=run, slice_id=name, round_id=round_id, base_sha=self.base,
+                expected_head_sha=prev, scope=self.scope,
+            )
+            self.assertTrue(audited["ok"], audited)
+            self.assertEqual(len(audited["delta_commits"]), 1)
+            return audited
+
+        left = clone("left")
+        first = commit_round(left, "left", "r1", self.base, "source.txt")
+        second = commit_round(left, "left", "r2", first["pinned_oid"], "second.txt")
+        self.assertEqual(second["full_commits"], [first["pinned_oid"], second["pinned_oid"]])
+        right = clone("right")
+        third = commit_round(right, "right", "r1", self.base, "third.txt")
+        self.assertEqual(
+            bbx_git.pin_staged_ref(self.repo, run, "left", second["pinned_oid"]),
+            "refs/bbx/v9/staged/batch/left",
+        )
+        bbx_git.pin_staged_ref(self.repo, run, "right", third["pinned_oid"])
+        slices = [
+            dict(slice_id=name, staged_oid=audit["pinned_oid"], commits=audit["full_commits"],
+                 touched_paths=audit["touched_paths"])
+            for name, audit in (("left", second), ("right", third))
+        ]
+        replayed = bbx_git.prepare_and_replay_batch(self.repo, run_id=run, target_ref=ref,
+                                                    base_sha=self.base, slices=slices)
+        mapping = replayed["commit_map"]
+        self.assertEqual([row["source_oid"] for row in mapping],
+                         [first["pinned_oid"], second["pinned_oid"], third["pinned_oid"]])
+        self.assertNotEqual(mapping[-1]["landed_oid"], mapping[-1]["source_oid"])
+        self.assertEqual(set(replayed["slice_heads"]), {"left", "right"})
+        tip = replayed["landed_oid"]
+        child_wt = Path(child["child_wt"])
+        (child_wt / "second.txt").write_text("locally edited")
+        with self.assertRaises((bbx_schema.SchemaError, subprocess.CalledProcessError)):
+            bbx_git.advance_target_branch(self.repo, ref, self.base, tip)
+        self.assertEqual(git(self.repo, "rev-parse", ref), self.base)
+        self.assertEqual((child_wt / "second.txt").read_text(), "locally edited")
+        (child_wt / "second.txt").unlink()
+        bbx_git.advance_target_branch(self.repo, ref, self.base, tip)
+        self.assertTrue((child_wt / "third.txt").is_file())
+        with self.assertRaises(bbx_schema.SchemaError):
+            bbx_git.advance_target_branch(self.repo, ref, self.base, tip)
+        merged = bbx_git.merge_child_to_main(self.repo, "feat/batch", tip)
+        self.assertEqual(merged["main_after"], tip)
+        self.assertEqual(bbx_git.review_tracked_snapshot(self.repo), ("", ""))
+
+        notes = left / ".task-tmp/recast-notes.md"
+        notes.write_text("retained")
+        scope_path = left / ".task-tmp/scope.json"
+        before = scope_path.read_bytes()
+        self.assertEqual(bbx_git.recast_slice_clone(self.repo, left, slice_id="left", base_sha=self.base),
+                         second["pinned_oid"])
+        self.assertEqual(notes.read_text(), "retained")
+        self.assertEqual(scope_path.read_bytes(), before)
+        self.assertEqual(bbx_git.step_tip(left / bbx_git.STEP_DIR), self.base)
+
+        def append(kind, **payload):
+            bbx_ledger.append_event(self.repo, run, {"type": kind, **payload})
+
+        append("run_created", base_sha=self.base, target_ref=ref, planned_slices=["right"])
+        append("slice_created", slice_id="right", wt_real=str(right), backend="sol", head_sha=third["pinned_oid"])
+        append("slice_staged", slice_id="right", staged_oid=third["pinned_oid"], touched_paths=["third.txt"])
+        append("batch_landed", commit_map=mapping, landed_oid=tip)
+        with bbx_ledger.slice_lock(self.repo, run, "right"):
+            locked = bbx_git.gc_repo(self.repo)
+            self.assertFalse(locked["clones"][0]["reclaimable"])
+        inventory = bbx_git.gc_repo(self.repo)
+        self.assertTrue(inventory["clones"][0]["reclaimable"])
+        self.assertTrue(right.is_dir())
+        applied = bbx_git.gc_repo(self.repo, apply=True)
+        self.assertEqual(applied["removed_clones"], [str(right)])
+        self.assertIn(bbx_git.staged_ref(run, "right"), applied["removed_refs"])
+        self.assertTrue(left.is_dir())
+
+    def test_paths_conflict_across_case_folds_and_file_directory_boundaries(self):
+        for first, second in (("Module.py", "module.py"), ("Dir/a", "dir/b"), ("folder", "folder/a")):
+            used = {}
+            bbx_git._check_path_group(used, [first])
+            with self.subTest(first=first, second=second), self.assertRaises(bbx_schema.SchemaError):
+                bbx_git._check_path_group(used, [second])
+
+
+class PreToolUseTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="bbx-hook-v9-")
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.repo, self.wt, self.other = (self.root / name for name in ("repo", "wt", "other"))
+        for path in (self.repo, self.wt, self.other):
+            path.mkdir()
+        script = self.root / policy.BBX_INSTALLED_PLUGIN.removeprefix("~/") / "runtime/bbx.py"
+        script.parent.mkdir(parents=True)
+        script.write_text("# fixture for realpath checks\n")
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
+        self.enterContext(patch.object(plugin_hook, "safe_emit"))
+        self.command = f"python3 -B {shlex.quote(str(script))}"
+        self.lock = f"[SUBAGENT_LOCK role=squad_lead task=v9 wt={self.wt} repo={self.repo}]"
+
+    def decision(self, command, *, identity="Root request", cwd=None):
+        result = []
+
+        def emit(value):
+            result.append(value["decision"])
+            raise SystemExit(0)
+
+        with patch.object(plugin_hook, "emit_json_and_exit", side_effect=emit), self.assertRaises(SystemExit):
+            plugin_hook.handle_pre_tool_use({
+                "cwd": str(cwd or self.repo), "lastUserInput": identity,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": command}},
+            })
+        return result[0]
+
+    def test_coordinator_trust_requires_literal_command_and_real_path(self):
+        for invocation in ("run", "land-batch", "gc", "child-create", "review", "probe", "stage", "recast", "status"):
+            with self.subTest(invocation=invocation):
+                self.assertEqual(self.decision(f"{self.command} {invocation}"), "allow")
+        for invocation in ("batch-init", "update-spec", "merge-main", "gc --apply", "gc --app",
+                           "run > output", "run && true", "run `true`", "run ${TARGET}"):
+            with self.subTest(invocation=invocation):
+                self.assertEqual(self.decision(f"{self.command} {invocation}"), "ask")
+        counterfeit = self.other / "bbx.py"
+        counterfeit.touch()
+        self.assertEqual(self.decision(f"python3 {counterfeit} run"), "ask")
+        self.assertEqual(self.decision(f"env {self.command} run"), "ask")
+
+    def test_locked_agent_cannot_change_specs_or_cross_boundaries(self):
+        bound = f"--repo={self.repo} --wt {self.wt}"
+        self.assertEqual(self.decision(f"{self.command} run {bound}", identity=self.lock), "allow")
+        for invocation in (
+            f"run --repo={self.other}", f"stage --wt={self.other}", f"run --re {self.other}",
+            f"run {self.other}", f"update-spec {bound}", "batch-init", "merge-main", "gc --ap",
+        ):
+            with self.subTest(invocation=invocation):
+                self.assertEqual(self.decision(f"{self.command} {invocation}", identity=self.lock), "deny")
+        self.assertEqual(self.decision(f"{self.command} run", identity=self.lock, cwd=self.other), "deny")
+        self.assertEqual(self.decision(f"{self.command} run", identity=self.lock.replace("squad_lead", "worker")), "deny")
+        for wrapped in (f"true & {self.command} update-spec", f"sh -c '{self.command} update-spec'"):
+            self.assertEqual(self.decision(wrapped, identity=self.lock), "deny")
+
+    def test_telemetry_uses_existing_action_names(self):
+        for invocation, action in {
+            "run --backend sol": "sol_worker_run", "run --backend=astra": "astra_worker_run",
+            "review": "reviewer_run", "review --plan": "plan_audit_run", "probe": "pool_probe",
+            "child-create": "child_create", "stage": "stage_agile", "land-batch": "land_batch",
+            "merge-main": "child_merge", "recast": "recast_worktree", "batch-init": "batch_init",
+        }.items():
+            with self.subTest(invocation=invocation):
+                args = {"CommandLine": f"{self.command} {invocation}"}
+                self.assertEqual(classify_post_tool("run_command", args, "", 0)[1], action)
