@@ -602,26 +602,30 @@ body {
 }
 
 .spark {
-  --spark-c: #38bdf8;
+  --spark-c: #0284c7;
   position: relative;
   flex: 1;
   min-width: 0;
   height: 40px;
-  border-radius: 6px;
+  border-radius: 7px;
   color: var(--spark-c);
-  border: 1px solid #cbd5e1;
-  background: radial-gradient(130% 160% at 50% 0%, #101d32 0%, #080e1a 100%);
-  box-shadow: inset 0 0 12px rgba(0, 0, 0, 0.45);
+  border: 1px solid color-mix(in srgb, var(--spark-c) 16%, #e2e7f0);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--spark-c) 7%, #ffffff) 0%,
+    color-mix(in srgb, var(--spark-c) 2%, #ffffff) 100%
+  );
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
   overflow: hidden;
 }
 
 .spark.agy {
-  --spark-c: #34d399;
+  --spark-c: #059669;
 }
 
 .spark.live {
-  border-color: rgba(74, 222, 128, 0.7);
-  box-shadow: inset 0 0 14px rgba(0, 0, 0, 0.6), 0 0 10px rgba(74, 222, 128, 0.25);
+  border-color: color-mix(in srgb, #10b981 60%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 0 0 3px rgba(16, 185, 129, 0.12);
 }
 
 .spark::after {
@@ -634,8 +638,8 @@ body {
   background: linear-gradient(
     90deg,
     transparent,
-    color-mix(in srgb, var(--spark-c) 10%, transparent) 70%,
-    color-mix(in srgb, var(--spark-c) 32%, transparent) 96%,
+    color-mix(in srgb, var(--spark-c) 6%, transparent) 70%,
+    color-mix(in srgb, var(--spark-c) 16%, transparent) 96%,
     transparent
   );
   transform: translateX(-100%);
@@ -653,7 +657,7 @@ body {
   width: 100%;
   height: 100%;
   overflow: visible;
-  filter: drop-shadow(0 0 2px var(--spark-c)) drop-shadow(0 0 6px color-mix(in srgb, var(--spark-c) 45%, transparent));
+  filter: drop-shadow(0 1px 2px color-mix(in srgb, var(--spark-c) 35%, transparent));
 }
 
 .spark-line {
@@ -666,7 +670,7 @@ body {
 }
 
 .spark-live-line {
-  stroke: #4ade80;
+  stroke: #059669;
   stroke-dasharray: 3 2;
 }
 
@@ -676,7 +680,7 @@ body {
 
 .spark-avg-line {
   fill: none;
-  stroke: color-mix(in srgb, var(--spark-c) 45%, transparent);
+  stroke: color-mix(in srgb, var(--spark-c) 35%, transparent);
   stroke-width: 1;
   stroke-dasharray: 2 3;
   vector-effect: non-scaling-stroke;
@@ -688,8 +692,8 @@ body {
   top: 0;
   bottom: 0;
   width: 50px;
-  border-right: 1px solid color-mix(in srgb, var(--spark-c) 18%, transparent);
-  background: rgba(4, 9, 18, 0.35);
+  border-right: 1px solid color-mix(in srgb, var(--spark-c) 14%, transparent);
+  background: color-mix(in srgb, var(--spark-c) 5%, #ffffff);
 }
 
 .spark-plot {
@@ -717,14 +721,13 @@ body {
   height: 10px;
   flex-shrink: 0;
   color: var(--spark-c);
-  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--spark-c) 60%, transparent));
 }
 
 .spark-axis-val {
   font-size: calc(10.5px * var(--bbx-fs-scale));
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  color: rgba(255, 255, 255, 0.9);
+  color: var(--bbx-fg);
 }
 
 .spark-axis.top {
@@ -745,10 +748,10 @@ body {
 }
 
 .spark-dot {
-  width: 6px;
-  height: 6px;
-  background: #ffffff;
-  box-shadow: 0 0 4px 1px var(--spark-c), 0 0 10px 2px color-mix(in srgb, var(--spark-c) 60%, transparent);
+  width: 7px;
+  height: 7px;
+  background: var(--spark-c);
+  box-shadow: 0 0 0 2px #ffffff, 0 0 0 3px color-mix(in srgb, var(--spark-c) 25%, transparent);
 }
 
 .spark-dot::after {
@@ -761,7 +764,7 @@ body {
 }
 
 .spark-dot.live {
-  --spark-c: #4ade80;
+  --spark-c: #10b981;
 }
 
 .spark-dot.live::after {
@@ -769,10 +772,10 @@ body {
 }
 
 .spark-fail {
-  width: 5px;
-  height: 5px;
-  background: #f87171;
-  box-shadow: 0 0 6px #f87171;
+  width: 6px;
+  height: 6px;
+  background: #dc2626;
+  box-shadow: 0 0 0 2px #ffffff;
 }
 
 .spark.empty {
@@ -785,7 +788,7 @@ body {
   font-size: calc(10.5px * var(--bbx-fs-scale));
   font-weight: 600;
   letter-spacing: 0.14em;
-  color: color-mix(in srgb, var(--spark-c) 55%, transparent);
+  color: color-mix(in srgb, var(--spark-c) 70%, transparent);
 }
 
 .spark-nums {

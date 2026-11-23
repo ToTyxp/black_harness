@@ -487,7 +487,7 @@
       const defs = svgEl('defs', {});
       const grad = svgEl('linearGradient', { id: gradId, x1: '0', y1: '0', x2: '0', y2: '1' });
       grad.append(
-        svgEl('stop', { offset: '0', 'stop-color': 'currentColor', 'stop-opacity': '0.42' }),
+        svgEl('stop', { offset: '0', 'stop-color': 'currentColor', 'stop-opacity': '0.22' }),
         svgEl('stop', { offset: '1', 'stop-color': 'currentColor', 'stop-opacity': '0' }),
       );
       defs.appendChild(grad);
