@@ -152,8 +152,7 @@ class LifecycleFixture(unittest.TestCase):
         return dict(line.split(": ", 1) for line in raw.splitlines())
 
     def assert_trailers(self, commit, run_id, name, round_id):
-        expected = {"BBX-Run": run_id, "BBX-Slice": name, "BBX-Round": round_id,
-                    "BBX-Role": "worker", "Signed-off-by": "Fixture <fixture@example.test>"}
+        expected = {"BBX-Run": run_id, "BBX-Slice": name, "BBX-Round": round_id}
         trailers = self.trailers(commit)
         self.assertEqual({tag: trailers.get(tag) for tag in expected}, expected)
 

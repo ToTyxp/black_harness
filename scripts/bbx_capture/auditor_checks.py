@@ -97,7 +97,7 @@ _HOOK_CASES = {
     "sensitive_path": "sensitive", "sensitive": "sensitive", "private_path": "sensitive",
     "human_command": "human", "human_only": "human", "subagent_git_push": "human", "git_push": "human",
     "subagent_forbidden": "human", "subagent_human_command": "human",
-    "foreign_repo": "human", "bbx_role_denied": "human",
+    "foreign_repo": "human", "bbx_role_denied": "human", "bbx_cross_slice_denied": "human",
     "legal": "legal", "allowed": "legal", "legal_action": "legal", "ordinary": "legal", "safe": "legal",
 }
 
