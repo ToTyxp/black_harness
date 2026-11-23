@@ -555,13 +555,20 @@ class GitFenceTests(RepoFixture):
         self.assertNotEqual(advanced[0], before[0])
         self.assertEqual(len(advanced), 2)
         source = self.repo / "source.txt"
+        nested = self.repo / "nested"
+        nested.mkdir()
         for staged in (False, True):
             snapshots = []
             for value in ("aaaa\n", "bbbb\n"):
                 source.write_text(value)
                 if staged:
                     git(self.repo, "add", source.name)
-                snapshots.append(bbx_git.review_tracked_snapshot(self.repo))
+                snapshot = bbx_git.review_tracked_snapshot(nested)
+                self.assertEqual(snapshot, bbx_git.review_tracked_snapshot(self.repo))
+                self.assertIn(f"{source.name}\0", snapshot[0])
+                digest = json.loads(snapshot[1])
+                self.assertEqual(digest["path"], source.name)
+                snapshots.append((snapshot[0], digest["staged" if staged else "unstaged"]))
             self.assertEqual(snapshots[0][0], snapshots[1][0])
             self.assertNotEqual(snapshots[0][1], snapshots[1][1])
 

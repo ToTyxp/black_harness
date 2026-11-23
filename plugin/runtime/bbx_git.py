@@ -918,15 +918,23 @@ def merge_child_to_main(repo: Path | str, branch: str, verified_sha: str, *, cle
 
 
 def review_tracked_snapshot(repo: Path | str) -> Tuple[str, str]:
-    """Return HEAD and status, plus diff statistics and a tracked patch digest."""
-    head = _git_text(repo, "rev-parse", "HEAD")
-    status = _git_bytes(repo, "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal")
+    """Return HEAD and NUL-delimited status, then JSON lines with path, staged and unstaged digests."""
+    root = _git_text(repo, "rev-parse", "--show-toplevel")
+    head = schema._git_ref_oid(root, "HEAD")
+    flags = ("--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false")
+    status = _git_bytes(root, *flags, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=normal")
     options = ("--no-ext-diff", "--no-textconv", "--binary", "--full-index", "--no-renames")
-    unstaged = _git_bytes(repo, "diff", *options, "--patch-with-stat", "--")
-    staged = _git_bytes(repo, "diff", *options, "--cached", "--")
-    stat_output, _, _ = unstaged.partition(b"\ndiff --git ")
-    digest = hashlib.sha256(staged + b"\0" + unstaged).hexdigest() if staged or unstaged else ""
-    return f"HEAD={head}\n{os.fsdecode(status)}", f"{os.fsdecode(stat_output)}\n{digest}" if digest else ""
+    cached = ("--cached", head) if head else ("--cached",)
+    digests = []
+    for entry in status.split(b"\0"):
+        if not entry or entry.startswith(b"?? "):
+            continue
+        path = os.fsdecode(entry[3:])
+        staged = _git_bytes(root, *flags, "diff", *options, *cached, "--", path)
+        unstaged = _git_bytes(root, *flags, "diff", *options, "--", path)
+        digests.append(json.dumps({"path": path, "staged": hashlib.sha256(staged).hexdigest(),
+                                   "unstaged": hashlib.sha256(unstaged).hexdigest()}))
+    return f"HEAD={head}\n{os.fsdecode(status)}", "\n".join(digests)
 
 
 def _landed_source(run, slice_id, oid):
