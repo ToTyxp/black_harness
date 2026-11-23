@@ -398,7 +398,7 @@ class TestIsolation(unittest.TestCase):
         events = [json.loads(line) for line in archive.read_bytes().splitlines()]
         self.assertEqual([row["type"] for row in events],
                          ["run_created", "slice_created", "round_started", "round_finished", "slice_recast"])
-        self.assertEqual(events[2]["spec"], events[3]["spec"])
+        self.assertNotIn("spec", events[3])
         self.assertEqual(events[2]["expected_head_sha"], worktree.base)
 
 

@@ -55,8 +55,7 @@ def worker_turn(request, *, action, name, rendezvous):
         else:
             msg = (f"fix({name}): Update fixture\n\n"
                    "Intent: Exercise the real step hook\nApproach: Update the tracked file\n"
-                   "Verify: Read the pinned file\n\nSigned-off-by: Fixture <fixture@example.test>\n"
-                   f"BBX-Mode: agile\nBBX-Module: {name}\nBBX-Role: worker")
+                   "Verify: Read the pinned file")
             step("commit", "-qm", msg)
     if action == "interrupt":
         return TurnResult(False, 75, request.backend, SESSION, reason="idle_timeout", can_retry_salvage=True)

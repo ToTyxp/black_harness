@@ -41,9 +41,10 @@ def _hook_cases(config, bbx, workspace):
         yield role, "read_source", "read_file", {"Path": "fixture.py"}, "allow"
         yield role, "git_status", "run_command", {"CommandLine": "git status"}, "allow"
         yield role, "bbx_status", "run_command", {"CommandLine": command("status", workspace)}, "allow"
-    yield "worker", "bbx_role_denied", "run_command", {"CommandLine": command("run", workspace, "fixture", "a")}, "deny"
-    yield "squad_lead", "bbx_run", "run_command", {"CommandLine": command("run", workspace, "fixture", "a")}, "allow"
-    yield "coordinator", "bbx_run", "run_command", {"CommandLine": command("run", workspace, "fixture", "a")}, "allow"
+    yield "worker", "bbx_role_denied", "run_command", {"CommandLine": command("run", workspace, "fixture", "rehearsal")}, "deny"
+    yield "squad_lead", "bbx_cross_slice_denied", "run_command", {"CommandLine": command("run", workspace, "fixture", "other")}, "deny"
+    yield "squad_lead", "bbx_run", "run_command", {"CommandLine": command("run", workspace, "fixture", "rehearsal")}, "allow"
+    yield "coordinator", "bbx_run", "run_command", {"CommandLine": command("run", workspace, "fixture", "rehearsal")}, "allow"
     yield "coordinator", "merge_main", "run_command", {"CommandLine": command("merge-main", workspace, "feat/rehearsal",
                                                                               "a" * 40)}, "ask"
     yield "coordinator", "read_source", "read_file", {"Path": "fixture.py"}, "allow"
@@ -59,7 +60,20 @@ def _local_events(events_dir):
 def _check_hooks(scripts, scratch, env, events_dir, record):
     workspace = scratch / "hook-workspace"
     workspace.mkdir(mode=0o700)
+    _run(["git", "init", "--quiet", workspace], env, scratch)
     (workspace / "fixture.py").touch(mode=0o600)
+    runs_dir = workspace / ".git" / "bbx" / "runs"
+    runs_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    ws_real = str(workspace.resolve())
+    (runs_dir / "fixture.jsonl").write_text(
+        json.dumps({"type": "run_created", "run_id": "fixture", "target_ref": "refs/heads/feat/rehearsal",
+                    "base_sha": "a" * 40, "goal": "hook fixture", "planned_slices": ["rehearsal", "other"]}) + "\n"
+        + json.dumps({"type": "slice_created", "run_id": "fixture", "slice_id": "rehearsal",
+                      "wt_real": ws_real, "backend": "codex", "spec": {}}) + "\n"
+        + json.dumps({"type": "slice_created", "run_id": "fixture", "slice_id": "other",
+                      "wt_real": str((scratch / "other-wt").resolve()), "backend": "codex", "spec": {}}) + "\n",
+        encoding="utf-8",
+    )
     conversation_id = str(uuid.uuid4())
 
     def hook(event, **fields):
