@@ -552,9 +552,7 @@ def _cleanup_landed(repo, run):
 def _retryable_landing_error(exc):
     if isinstance(exc, SchemaError):
         return exc.code == "BRANCH_CAS_FAILED"
-    stderr = exc.stderr or b""
-    if isinstance(stderr, bytes):
-        stderr = os.fsdecode(stderr)
+    stderr = os.fsdecode(exc.stderr or b"").lower()
     return "cannot lock ref" in stderr or "unable to create" in stderr and ".lock" in stderr
 
 
@@ -587,7 +585,9 @@ def _land(args):
                 try:
                     git.advance_target_branch(repo, target, old, new)
                 except (SchemaError, subprocess.CalledProcessError) as exc:
-                    if not _retryable_landing_error(exc):
+                    if not (_retryable_landing_error(exc) or (
+                        isinstance(exc, subprocess.CalledProcessError) and _branch_tip(repo, target) != old
+                    )):
                         raise
                     if (delay := next(retries, None)) is None:
                         actual = _branch_tip(repo, target)

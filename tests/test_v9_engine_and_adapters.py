@@ -787,10 +787,10 @@ class EngineTests(unittest.TestCase):
                     "commit_map": [{"slice_id": "orders", "source_oid": TIP, "landed_oid": new}]}
 
         locked = subprocess.CalledProcessError(128, ["git", "update-ref"], stderr=b"fatal: cannot lock ref")
-        race = bbx.SchemaError("BRANCH_CAS_FAILED", "Cannot advance ref")
+        race = subprocess.CalledProcessError(128, ["git", "update-ref"])
         with (patch.object(bbx_git, "prepare_and_replay_batch", side_effect=[plan(BASE, LANDED), plan(competing, replayed)]),
               patch.object(bbx_git, "advance_target_branch", side_effect=[locked, race, None]) as advance,
-              patch.object(bbx, "_branch_tip", side_effect=[BASE, competing]),
+              patch.object(bbx, "_branch_tip", side_effect=[BASE, competing, competing]),
               patch.object(bbx, "_is_ancestor", return_value=False), patch.object(bbx.time, "sleep")):
             result = self.cli("land-batch", RUN_ID)
         self.assertEqual(result["landed_oid"], replayed)
