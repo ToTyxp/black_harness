@@ -625,21 +625,26 @@ def pin_staged_ref(repo: Path | str, run_id: str, slice_id: str, pinned_oid: str
     return ref
 
 
-def remove_clone(repo: Path | str, wt: Path | str) -> None:
-    """Safely remove managed worker clone directory."""
+def remove_clone(repo: Path | str, wt: Path | str, *, expected_tip: str | None = None) -> None:
+    """Remove a clean managed clone under the step lock, optionally requiring a specific tip."""
     wt = Path(wt)
     _clone_binding(repo, wt)
     if not wt.exists():
         return
     with locked_step_repo(wt) as step_git:
         _require_clone_origin(repo, wt)
+        tip = step_tip(step_git)
+        if expected_tip is not None and tip != expected_tip:
+            _reject("STEP_HEAD_CONFLICT", f"Expected step tip {expected_tip}, found {tip} in {wt}")
+        if dirty := check_clean_against_step_tip(wt, step_git):
+            _reject("CLONE_DIRTY", f"Clone has uncommitted changes: {', '.join(dirty)}")
 
         def reachable(oid):
             return bool(schema._git_ref_oid(str(repo), f"{oid}^{{commit}}") and _git_text(
                 repo, "for-each-ref", f"--contains={oid}", "--count=1", "--format=%(refname)",
             ))
 
-        blocked = _unimported_step_refs(step_git, step_tip(step_git), reachable)
+        blocked = _unimported_step_refs(step_git, tip, reachable)
         if blocked:
             _reject("UNIMPORTED_STEP_REFS", f"Step refs still have unimported commits: {', '.join(blocked)}")
         _remove_clone_directory(wt)
@@ -861,6 +866,36 @@ def advance_target_branch(repo: Path, target_ref: str, expected_old: str, new_ti
     schema.advance_branch(str(repo), target_ref, _oid(locals()["expected_" "old"]), _oid(new_tip))
 
 
+def _clean_child_checkout(repo, ref, path):
+    child = _managed_child(repo, ref, path)
+    if child and _git_bytes(child, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"):
+        _reject("DIRTY_CHILD_WORKTREE", f"Cannot clean up edited child checkout: {child}")
+    return child
+
+
+def _delete_child_branch(repo, ref, child, tip):
+    if child:
+        _git(repo, "worktree", "remove", "--", str(child))
+    if tip:
+        _git(repo, "update-ref", "--no-deref", "-d", ref, tip)
+
+
+def cleanup_child_branch(repo: Path | str, branch: str) -> None:
+    """Remove a clean managed child once its tip is part of main."""
+    repo = _primary(repo)
+    ref = branch_ref(repo, branch)
+    path = _child_path(repo, ref)
+    with schema.acquire_shared_locks(str(repo)):
+        schema.require_direct_branch(str(repo), ref)
+        schema.require_direct_branch(str(repo), schema.MAIN_REF)
+        tip = schema._git_ref_oid(str(repo), ref)
+        main = _oid(schema._git_ref_oid(str(repo), schema.MAIN_REF))
+        if tip and not git_fence._is_ancestor(str(repo), tip, main):
+            _reject("UNMERGED_CHILD_BRANCH", f"{ref} is not fully merged into main")
+        child = _clean_child_checkout(repo, ref, path)
+        _delete_child_branch(repo, ref, child, tip)
+
+
 def merge_child_to_main(repo: Path | str, branch: str, verified_sha: str, *, cleanup: bool = False) -> Dict[str, Any]:
     """Pure fast-forward merge of verified_sha on feat/* into main; returns {main_before, main_after, target_ref}."""
     repo = _primary(repo)
@@ -871,19 +906,15 @@ def merge_child_to_main(repo: Path | str, branch: str, verified_sha: str, *, cle
         schema.require_direct_branch(str(repo), ref)
         current = _oid(schema._git_ref_oid(str(repo), schema.MAIN_REF))
         child_tip = schema._git_ref_oid(str(repo), ref)
-        if child_tip != verified and (child_tip or current != verified):
+        already_merged = git_fence._is_ancestor(str(repo), verified, current)
+        if child_tip != verified and (child_tip or not already_merged):
             _reject("CHILD_SHA_MISMATCH", f"{ref} no longer points to {verified}")
-        child = _managed_child(repo, ref, path) if cleanup else None
-        if child and _git_bytes(child, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"):
-            _reject("DIRTY_CHILD_WORKTREE", f"Cannot clean up edited child checkout: {child}")
-        if current != verified:
+        child = _clean_child_checkout(repo, ref, path) if cleanup else None
+        if not already_merged:
             schema.advance_branch(str(repo), schema.MAIN_REF, current, verified)
         if cleanup:
-            if child:
-                _git(repo, "worktree", "remove", "--", str(child))
-            if child_tip:
-                _git(repo, "update-ref", "--no-deref", "-d", ref, verified)
-    return {"main_before": current, "main_after": verified, "target_ref": ref}
+            _delete_child_branch(repo, ref, child, child_tip)
+    return {"main_before": current, "main_after": current if already_merged else verified, "target_ref": ref}
 
 
 def review_tracked_snapshot(repo: Path | str) -> Tuple[str, str]:

@@ -456,6 +456,36 @@ class GitFenceTests(RepoFixture):
         bbx_git.remove_clone(self.repo, wt)
         self.assertFalse(wt.exists())
 
+    def test_clone_removal_checks_tip_and_cleanliness_under_one_lock(self):
+        wt = self.make_clone()
+        with self.assertRaises(bbx_schema.SchemaError) as stale:
+            bbx_git.remove_clone(self.repo, wt, expected_tip="f" * 40)
+        self.assertEqual(stale.exception.code, "STEP_HEAD_CONFLICT")
+        dirty_path = wt / "source.txt"
+        dirty_path.write_text("uncommitted changes")
+        with self.assertRaises(bbx_schema.SchemaError) as dirty:
+            bbx_git.remove_clone(self.repo, wt, expected_tip=self.base)
+        self.assertEqual(dirty.exception.code, "CLONE_DIRTY")
+        self.assertEqual(dirty_path.read_text(), "uncommitted changes")
+        dirty_path.write_text("pinned content\n")
+
+        step_lock = wt / bbx_git.STEP_DIR / ".bbx-step.lock"
+        remove = bbx_git._remove_clone_directory
+
+        def remove_while_locked(clone):
+            with self.assertRaises(BlockingIOError):
+                with bbx_ledger._file_lock(step_lock, blocking=False, create=False):
+                    self.fail("Deletion must hold the same step lock as validation")
+            remove(clone)
+
+        with (
+            patch.object(bbx_git, "locked_step_repo", wraps=bbx_git.locked_step_repo) as lock,
+            patch.object(bbx_git, "_remove_clone_directory", side_effect=remove_while_locked),
+        ):
+            bbx_git.remove_clone(self.repo, wt, expected_tip=self.base)
+            lock.assert_called_once_with(wt)
+        self.assertFalse(wt.exists())
+
     def test_merge_main_retry_cleans_up_remaining_child_and_accepts_complete_cleanup(self):
         data = bbx_git.child_create(self.repo, "feat/retry")
         child = Path(data["child_wt"])
@@ -474,6 +504,27 @@ class GitFenceTests(RepoFixture):
             self.assertEqual((merged["main_before"], merged["main_after"]), (tip, tip))
             self.assertFalse(child.exists())
             self.assertEqual(git(self.repo, "branch", "--list", "feat/retry"), "")
+
+    def test_merge_main_retry_keeps_newer_main_and_child_cleanup_is_independent(self):
+        branch = "feat/advance"
+        data = bbx_git.child_create(self.repo, branch)
+        child = Path(data["child_wt"])
+        git(child, "commit", "--allow-empty", "-qm", "verified")
+        verified = git(child, "rev-parse", "HEAD")
+        with self.assertRaises(bbx_schema.SchemaError) as unmerged:
+            bbx_git.cleanup_child_branch(self.repo, branch)
+        self.assertEqual(unmerged.exception.code, "UNMERGED_CHILD_BRANCH")
+        self.assertTrue(child.is_dir())
+        bbx_git.merge_child_to_main(self.repo, branch, verified)
+        git(self.repo, "commit", "--allow-empty", "-qm", "advance main")
+        newer_main = git(self.repo, "rev-parse", "HEAD")
+        for _ in range(2):
+            merged = bbx_git.merge_child_to_main(self.repo, branch, verified)
+            self.assertEqual((merged["main_before"], merged["main_after"]), (newer_main, newer_main))
+            self.assertEqual(git(self.repo, "rev-parse", "HEAD"), newer_main)
+            bbx_git.cleanup_child_branch(self.repo, branch)
+            self.assertFalse(child.exists())
+            self.assertEqual(git(self.repo, "branch", "--list", branch), "")
 
     def test_review_snapshot_detects_clean_head_and_same_size_tracked_changes(self):
         before = bbx_git.review_tracked_snapshot(self.repo)
@@ -562,6 +613,22 @@ class GitFenceTests(RepoFixture):
         self.assertEqual(git(self.repo, "rev-parse", ref), tip)
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         self.assertTrue(ignored.is_file())
+
+    def test_advance_branch_recovers_when_a_file_becomes_a_directory(self):
+        git(self.repo, "switch", "-qc", "candidate")
+        git(self.repo, "rm", "-q", "source.txt")
+        nested = self.repo / "source.txt/nested.txt"
+        nested.parent.mkdir()
+        nested.write_text("verified content\n")
+        git(self.repo, "add", "source.txt")
+        git(self.repo, "commit", "-qm", "replace file with directory")
+        tip = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "switch", "-q", "main")
+        git(self.repo, "read-tree", "-m", "-u", self.base, tip)
+        bbx_schema.advance_branch(str(self.repo), "refs/heads/main", self.base, tip)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), tip)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual(nested.read_text(), "verified content\n")
 
     def test_verify_profile_keeps_write_exceptions_narrow(self):
         writable = self.root / "verify-tmp"

@@ -126,7 +126,11 @@ def _checkout_matches_tip(git: List[str], checkout: str, current: str, tip: str)
     deleted = subprocess.check_output(
         [*git, "diff-tree", "-r", "--name-only", "--no-renames", "--diff-filter=D", "-z", current, tip, "--"]
     )
-    return not any(os.path.lexists(os.path.join(checkout, os.fsdecode(path))) for path in deleted.split(b"\0") if path)
+    if not deleted:
+        return True
+    tip_paths = subprocess.check_output([*git, "ls-tree", "-r", "-t", "--name-only", "-z", tip])
+    removed = set(deleted.split(b"\0")) - set(tip_paths.split(b"\0")) - {b""}
+    return not any(os.path.lexists(os.path.join(checkout, os.fsdecode(path))) for path in removed)
 
 
 def advance_branch(repo_dir: str, ref: str, current: str, tip: str) -> None:
