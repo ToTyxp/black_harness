@@ -78,12 +78,14 @@ class AtlasGraphTests(unittest.TestCase):
             {"module_id": "router", "only_does": "向 `extra/logger.py` 转发", "flow": "调用 `extra/`"},
             {"module_id": "retired", "only_does": "调用 `old/gone.py`", "flow": "存活 `extra/`"},
             {"module_id": "ghost", "only_does": "读取 `deleted/`", "never_does": "`docs/manual.md`"},
+            {"module_id": "former", "only_does": "加载 old/missing.py"},
+            {"module_id": "reader", "only_does": "读取 extra/logger.py 内容"},
             {"module_id": "guide", "only_does": "读取 `docs/manual.md`"},
         ]
         graph = self.graph(rows)
         nodes = self.nodes(graph)
         self.assertEqual(graph["source_mode"], "hybrid")
-        self.assertEqual(graph["pruned_count"], 2)
+        self.assertEqual(graph["pruned_count"], 3)
         self.assertEqual(set(nodes), {"scheduled-triage-mailer", "extra"})
         self.assertEqual(nodes["scheduled-triage-mailer"]["path"], "engine/")
         self.assertEqual(nodes["extra"]["tag"], "未登记")
@@ -106,21 +108,27 @@ class AtlasGraphTests(unittest.TestCase):
         self.assertEqual(graph["pruned_count"], 0)
 
     def test_private_subdirectory_and_external_script_roots(self):
+        launch = "subprocess.run(['sh', 'first.sh'])\nsubprocess.run(['sh', 'second.sh'])"
         self.track({
             "llm/__init__.py": "from .providers import client",
             "llm/providers/client.py": "", "llm/entry.py": "",
-            "ui/a.py": "import first, second", "ui/b.py": "",
-            "job/a.py": "import first, second", "job/b.py": "",
+            "ui/a.py": launch, "ui/b.py": "", "job/a.py": launch, "job/b.py": "",
             "bag/first.sh": "python3 helper.py\n", "bag/second.sh": "python3 helper.py\n",
             "bag/helper.py": "", "bag/alone.sh": "",
         })
-        self.track({"ui/a.py": "subprocess.run(['sh', 'first.sh'])\nsubprocess.run(['sh', 'second.sh'])",
-                    "job/a.py": "subprocess.run(['sh', 'first.sh'])\nsubprocess.run(['sh', 'second.sh'])"})
         nodes = self.nodes(self.graph())
         self.assertIn("llm", nodes)
         self.assertNotIn("llm/providers", nodes)
         self.assertTrue({"bag/first", "bag/second", "bag/alone"} <= nodes.keys())
         self.assertNotIn("bag/helper", nodes)
+
+    def test_bag_recounts_callers_after_helpers_join_groups(self):
+        members = {"bag/a.py", "bag/z.py", "bag/shared.py"}
+        edges = {("outside.py", "bag/z.py"): 2, ("bag/z.py", "bag/shared.py"): 2,
+                 ("bag/a.py", "bag/shared.py"): 2}
+        incoming, outgoing = bbx_atlas._neighbors(edges)
+        self.assertEqual(bbx_atlas._bag_units(members, edges, incoming, outgoing),
+                         {"bag/z.py": members})
 
     def test_proxy_and_thin_entry_contraction_preserve_package_uid(self):
         self.track({
@@ -141,9 +149,8 @@ class AtlasGraphTests(unittest.TestCase):
             {"module_id": "long", "only_does": "这是超过六个字的职责说明"},
             {"module_id": "path", "only_does": "src/x.py"},
         ]
-        with patch.dict(os.environ, GIT_CEILING_DIRECTORIES=str(self.temp.parent)):
-            with patch.object(bbx_atlas, "_tracked_files", return_value=None):
-                nodes = self.nodes(self.graph(rows))
+        with patch.object(bbx_atlas, "_tracked_files", return_value=None):
+            nodes = self.nodes(self.graph(rows))
         self.assertEqual({n: item["tag"] for n, item in nodes.items()}, {
             "status": "active", "short": "调度任务", "code": "", "long": "", "path": "",
         })
@@ -169,6 +176,9 @@ subprocess.call(['sh', 'not-run.sh'])
 cat <<'TEXT'
 python3 dead.py
 TEXT
+python3 dynamic.py <<DATA
+import dead
+DATA
 exec python3 -B - "$@" <<'PY'
 from guards import policy
 import local
@@ -199,7 +209,7 @@ function resolvePath() {
 function unused() { const ctl = 'a.py'; }
 function launch() {
   const ctl = resolvePath()
-  const argv = ['-B', ctl]
+  const argv = ['-B', a === 'a.py' ? ctl : ctl]
   execFileSync(python, argv, {env: {OTHER: 'a.py'}});
 }
 // require('./ghost.js'); fork('b.sh');
@@ -210,6 +220,25 @@ function launch() {
         self.assertEqual(edges, {("ui/entry.mjs", "ui/view/index.ts"): 2,
                                  ("ui/entry.mjs", "live.py"): 1,
                                  ("ui/view/index.ts", "dep.cjs"): 2})
+
+    def test_typed_js_binding_and_parameter_shadowing(self):
+        edges = self.references({
+            "typed.ts": """import /* dependency */ './dep';
+const shadowed = 'dead.py';
+let outer = 'live.py';
+function dormant() { outer = 'dead.py'; }
+spawn('python', [outer]);
+function invoke(shadowed: string) { spawn('python', [shadowed]); }
+function pathForScript(): string {
+  let chosen: string = 'dead.py';
+  chosen = 'live.py';
+  return chosen;
+}
+execFile('python', [pathForScript()]);
+""",
+            "dep.ts": "", "live.py": "", "dead.py": "",
+        })
+        self.assertEqual(edges, {("typed.ts", "dep.ts"): 2, ("typed.ts", "live.py"): 1})
 
     def test_code_only_filters(self):
         excluded = ["test/hidden.py", "tests/hidden.py", "src/__tests__/hidden.py",
@@ -256,6 +285,10 @@ function launch() {
     def test_local_role_names_are_distinct(self):
         rows = self.modules({"ui": ["router"], "router": ["store"], "store": ["model"], "model": ["end"], "end": []})
         self.assertEqual([l["label"] for l in self.graph(rows)["layers"]], ["入口", "编排", "数据", "核心", "底座"])
+
+    def test_cohesive_checkout_root_uses_a_real_entry_file_as_uid(self):
+        self.track({"index.mjs": "import './render.mjs'", "render.mjs": ""})
+        self.assertEqual([n["path"] for n in self.graph()["nodes"]], ["index.mjs"])
 
     def test_limit_folds_smallest_unregistered_units_with_relative_paths(self):
         self.track({"a.py": "", "b.py": "", **{f"many/d{i:02}/entry.py": "" for i in range(32)}})

@@ -48,11 +48,14 @@ FILE_NAME = re.compile(
 PYTHON_CALLS = {"run", "Popen", "check_output", "check_call", "call", "spec_from_file_location", "import_module"}
 JS_EXEC = {"execFile", "execFileSync", "spawn", "spawnSync", "fork"}
 JS_PATH_CALLS = {"join", "resolve", "realpathSync", "fileURLToPath", "URL"}
-JS_TOKEN = re.compile(
-    r"""//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|'(?:\\.|[^'\\])*'"""
-    r'''|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`'''
-    r"""|/(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\n])+/[a-z]*|[A-Za-z_$][\w$]*|=>|[^\s]"""
-)
+JS_COMMENT = r"//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)"
+JS_ATOM = (JS_COMMENT + r"""|'(?:\\.|[^'\\])*'""" + r'''|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`'''
+           + r"|/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/[\\\n])+/[a-z]*")
+JS_TOKEN = re.compile(JS_ATOM + r"|[A-Za-z_$][\w$]*|=>|===?|!==?|\?\.|\?\?|[^\s]")
+JS_SPACE = rf"(?:\s|{JS_COMMENT})*"
+JS_IMPORT = re.compile(JS_ATOM + rf"""|(?<![\w$])(?:import|from|require)\b{JS_SPACE}(?:\({JS_SPACE})?"""
+                       + r"""(?P<quote>['"])(?P<relative>\.{1,2}/[^'"\r\n]+)(?P=quote)""")
+JS_PROCESS = re.compile(r"\b(?:" + "|".join(sorted(JS_EXEC)) + r")\b")
 HAN = r"[\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U000323af]"
 HAN_NAME = re.compile(HAN + "{1,4}")
 HAN_TAG = re.compile(HAN + "{2,6}")
@@ -128,13 +131,20 @@ def _path_like(fragment):
 def _fragments(text):
     # parse_workspace_atlas strips backticks at the two cell boundaries.
     first, *rest = text.split("`")
-    if not rest:
-        return [text] if BOUNDARY_PATH.fullmatch(text) and _path_like(text) else []
-    if BOUNDARY_PATH.fullmatch(first) and (_path_like(first) or (len(rest) % 2 and first.isascii() and rest[0].startswith(" "))):
-        text = "`" + text
+    if not rest and BOUNDARY_PATH.fullmatch(text) and _path_like(text):
+        return {text}, set()
+    if rest and BOUNDARY_PATH.fullmatch(first):
+        leading_code = len(rest) % 2 and first.isascii() and rest[0].startswith(" ")
+        if _path_like(first) or leading_code:
+            text = "`" + text
     if text.count("`") % 2:
         text += "`"
-    return [part.strip() for part in TICKS.findall(FORWARDED.sub("", text))]
+    text = FORWARDED.sub("", text)
+    claims = {part.strip() for part in TICKS.findall(text)}
+    prose = TICKS.sub(" ", text)
+    mentions = {part for part in re.findall(r"[\w./-]+", prose, re.ASCII)
+                if part.strip("./-") and _path_like(part)}
+    return claims, mentions
 
 
 def _words(path):
@@ -145,7 +155,7 @@ def _row_node(row, root):
     label = _safe_text(row.get("module_id"), 64, root)
     node_id = quote(label, safe="._-/", errors="surrogatepass")
     only = _safe_text(row.get("only_does"), 160, root)
-    tag = _safe_text(row.get("status") or row.get("tag"), 8, root)
+    tag = _safe_text(row.get("status"), 8, root)
     if not tag:
         phrase = TAG_SEPARATOR.split(only, maxsplit=1)[0].strip()
         if 2 <= len(phrase) <= 6 and "`" not in phrase and not _path_like(phrase):
@@ -204,8 +214,10 @@ def _python_refs(source, path, modules, files, script_refs):
                 expr = pending.pop()
                 if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
                     yield from script_refs(expr.value)
-                elif isinstance(expr, (ast.List, ast.Tuple, ast.BinOp, ast.JoinedStr, ast.Starred)):
+                elif isinstance(expr, (ast.List, ast.Tuple, ast.BinOp, ast.BoolOp, ast.JoinedStr, ast.Starred)):
                     pending.extend(ast.iter_child_nodes(expr))
+                elif isinstance(expr, ast.IfExp):
+                    pending.extend((expr.body, expr.orelse))
                 elif isinstance(expr, ast.Call):
                     pending.extend(expr.args)
 
@@ -260,7 +272,7 @@ class _JavaScript:
                 self.close[opening] = i
                 if token == "}":
                     scope = self.scope[opening]
-        self.bindings = {}
+        self.bindings = defaultdict(list)
         self._index_bindings()
 
     def _top(self, start, end):
@@ -278,47 +290,102 @@ class _JavaScript:
                 return i
         return len(t)
 
+    def _key(self, at, name):
+        scope = self.scope[at]
+        while scope >= 0 and (scope, name) not in self.bindings:
+            scope = self.scope[scope]
+        return scope, name
+
+    def _after_type(self, start, delimiter):
+        t = self.tokens
+        if t[start:start+1] == [":"]:
+            for i in self._top(start+1, len(t)):
+                if t[i] in (delimiter, ";", ",", "}", "=>"):
+                    return i
+            return len(t)
+        return start
+
     def _index_bindings(self):
         t = self.tokens
-        bodies = {}
+        bodies, initializers = {}, set()
         for i, token in enumerate(t):
             if token in ("const", "let", "var"):
                 j = i + 1
-                while j + 2 < len(t) and t[j+1] == "=":
-                    start = j + 2
+                while j < len(t):
+                    equals = self._after_type(j+1, "=")
+                    if t[equals:equals+1] != ["="]:
+                        break
+                    initializers.add(equals)
+                    start = equals + 1
                     end = self._end(start)
-                    key = self.scope[i], t[j]
-                    if t[start:start+3] == ["(", ")", "=>"]:
+                    helper = t[start:start+3] == ["(", ")", "=>"]
+                    if helper:
                         start += 3
-                        if t[start:start+1] == ["{"]:
-                            bodies[start] = []
-                            self.bindings[key] = True, bodies[start]
-                        else:
-                            self.bindings[key] = True, [(start, end)]
-                    else:
-                        self.bindings[key] = False, [(start, end)]
+                    spans = [(start, end)]
+                    if helper and t[start:start+1] == ["{"]:
+                        spans = bodies.setdefault(start, [])
+                    scope = self.scope[i]
+                    if token == "var":
+                        while scope >= 0 and scope not in bodies:
+                            scope = self.scope[scope]
+                    self.bindings[scope, t[j]].append((equals, helper, spans))
                     if t[end:end+1] != [","]:
                         break
                     j = end + 1
-            elif token == "function" and i + 2 < len(t):
-                args = i + 1 if t[i+1] == "(" else i + 2
-                body = self.close.get(args, -1) + 1
-                if body and t[body:body+1] == ["{"]:
-                    bodies[body] = []
-                    if args == i + 2 and body == args + 2:
-                        self.bindings[self.scope[i], t[i+1]] = True, bodies[body]
-            elif token == "return" and i + 1 not in self.newlines:
+            elif token == "=" and i not in initializers and i and t[i-2:i-1] != ["."]:
+                key = self._key(i, t[i-1])
+                if key in self.bindings:
+                    # A write in a nested function is not an assignment at its declaration site.
+                    self.bindings[self.scope[i], t[i-1]].append((i, False, [(i+1, self._end(i+1))]))
+            elif token == "function" and i+2 < len(t):
+                args = i+1 if t[i+1] == "(" else i+2
+                close = self.close.get(args)
+                if close is None:
+                    continue
+                body = self._after_type(close+1, "{")
+                if t[body:body+1] == ["{"]:
+                    spans = bodies.setdefault(body, [])
+                    if args == i+2:
+                        self.bindings[self.scope[i], t[i+1]].append((-1, True, spans if close == args+1 else []))
+                    for j in self._top(args+1, close):
+                        if t[j-1] in ("(", ","):
+                            self.bindings[body, t[j]].append((-1, False, []))
+            elif token == "=>" and t[i+1:i+2] == ["{"]:
+                bodies.setdefault(i+1, [])
+            elif token == "return" and i+1 not in self.newlines:
                 scope = self.scope[i]
                 while scope >= 0 and scope not in bodies:
                     scope = self.scope[scope]
                 if scope in bodies:
                     bodies[scope].append((i+1, self._end(i+1)))
 
+    def _arguments(self, start, end):
+        for j in self._top(start, end):
+            if self.tokens[j] == ",":
+                yield start, j
+                start = j + 1
+        yield start, end
+
     def _scripts(self, start, end, unique):
         t = self.tokens
-        pending, visited = [(start, end)], set()
+        pending, visited = list(self._arguments(start, end)), set()
         while pending:
             i, end = pending.pop()
+            # Only the value arms of a conditional can supply an executable or argv.
+            question = None
+            nesting = 0
+            for j in self._top(i, end):
+                if t[j] == "?":
+                    if question is None:
+                        question = j
+                    nesting += 1
+                elif t[j] == ":" and nesting:
+                    nesting -= 1
+                    if not nesting:
+                        pending.extend(((question+1, j), (j+1, end)))
+                        break
+            if question is not None:
+                continue
             while i < end:
                 token = t[i]
                 if token[0] in "'\"`":
@@ -326,37 +393,58 @@ class _JavaScript:
                     if name.endswith((".py", ".sh")) and name in unique:
                         yield unique[name], 1
                 elif token in ("(", "[") and i in self.close:
-                    pending.append((i+1, self.close[i]))
-                elif token.isidentifier():
+                    pending.extend(self._arguments(i+1, self.close[i]))
+                elif token.isidentifier() or token.startswith("$"):
                     call = t[i+1:i+2] == ["("] and i+1 in self.close
                     if call and token in JS_PATH_CALLS:
-                        pending.append((i+2, self.close[i+1]))
-                    elif t[i-1:i] != ["."] and t[i+1:i+2] != ["."]:
-                        scope = self.scope[i]
-                        while scope >= 0 and (scope, token) not in self.bindings:
-                            scope = self.scope[scope]
-                        key = scope, token
-                        binding = self.bindings.get(key)
-                        if binding and key not in visited and binding[0] == call and (not call or t[i+2] == ")"):
-                            visited.add(key)
-                            pending.extend(binding[1])
+                        pending.extend(self._arguments(i+2, self.close[i+1]))
+                    elif t[i+1:i+2] == ["["] and i+1 in self.close:
+                        i = self.close[i+1]  # A computed property is not the entire bound array.
+                    elif t[i-1:i] not in (["."], ["?."]) and t[i+1:i+2] not in (["."], ["?."]):
+                        key = self._key(i, token)
+                        for offset, helper, spans in reversed(self.bindings.get(key, ())):
+                            if offset <= i:
+                                binding = (*key, offset)
+                                if binding not in visited and helper == call and (not call or t[i+2] == ")"):
+                                    visited.add(binding)
+                                    pending.extend(spans)
+                                break
                     if call:
                         i += 1
                 i = self.close.get(i, i) + 1
 
-    def references(self, path, files, unique):
+    def executions(self, unique):
         t = self.tokens
         for i, token in enumerate(t):
-            if token in ("from", "import", "require"):
-                j = i + 1 + (t[i+1:i+2] == ["("])
-                if j < len(t) and t[j][0] in "'\"" and t[j][1:].startswith(("./", "../")):
-                    yield _relative_js(path, t[j][1:-1], files), 2
             if token in JS_EXEC and t[i+1:i+2] == ["("] and i+1 in self.close:
                 start, end = i+2, self.close[i+1]
                 # Only the executable and argv can name scripts. Options and callbacks cannot.
                 commas = (j for j in self._top(start, end) if t[j] == ",")
                 next(commas, None)
                 yield from self._scripts(start, next(commas, end), unique)
+
+
+def _js_refs(source, path, files, unique):
+    # The lexer consumes comments, strings and regex literals before looking for imports.
+    for match in JS_IMPORT.finditer(source):
+        if match["relative"]:
+            yield _relative_js(path, match["relative"], files), 2
+    if JS_PROCESS.search(source):
+        yield from _JavaScript(source).executions(unique)
+
+
+def _python_stdin(arguments):
+    args = iter(arguments)
+    for arg in args:
+        if arg == "-":
+            return True
+        if arg == "--":
+            return next(args, "-") == "-"
+        if not arg.startswith("-") or arg.startswith(("-m", "-c")):
+            return False
+        if arg in ("-W", "-X", "--check-hash-based-pycs"):
+            next(args, None)
+    return True
 
 
 def _shell_refs(source, python_refs, script_refs):
@@ -373,24 +461,29 @@ def _shell_refs(source, python_refs, script_refs):
         except ValueError:
             continue
         command = ""
+        start = 0
         heredocs = []
         for i, word in enumerate(words):
             if re.fullmatch(r"[();&|]+", word):
                 command = ""
             elif word == "<<" and i+1 < len(words):
-                marker = re.fullmatch(r"(-?)([A-Za-z_]\w*)", words[i+1])
+                delimiter = words[i+1]
+                if delimiter == "-" and i+2 < len(words):
+                    delimiter += words[i+2]
+                marker = re.fullmatch(r"(-?)(.+)", delimiter)
                 if marker:
-                    heredocs.append((marker, command))
+                    python = command in {"python", "python3"} and _python_stdin(words[start+1:i])
+                    heredocs.append((marker, python))
             elif not command:
                 if re.match(r"[A-Za-z_]\w*=", word):
                     continue
                 if word in {"if", "then", "elif", "else", "do", "while", "!", "exec", "env", "command"}:
                     continue
-                command = posixpath.basename(word)
+                command, start = posixpath.basename(word), i
                 yield from script_refs(word)
             elif command not in {"echo", "printf", ":", "test", "[", "[["}:
                 yield from script_refs(word)
-        for marker, interpreter in heredocs:
+        for marker, python in heredocs:
             body = []
             for line in lines:
                 if marker[1]:
@@ -398,7 +491,7 @@ def _shell_refs(source, python_refs, script_refs):
                 if line.rstrip("\r\n") == marker[2]:
                     break
                 body.append(line)
-            if interpreter in {"python", "python3"}:
+            if python:
                 yield from python_refs("".join(body))
 
 
@@ -443,7 +536,7 @@ def _references(root, files):
         elif suffix == ".sh":
             refs = _shell_refs(source, python_refs, script_refs)
         elif suffix in JS_SUFFIXES:
-            refs = _JavaScript(source).references(path, files, unique)
+            refs = _js_refs(source, path, files, unique)
         else:
             continue
         for target, weight in refs:
@@ -495,33 +588,23 @@ def _bag_units(members, edges, incoming, outgoing):
             if b in anchored:
                 anchored.add(a)
 
-    mutual = defaultdict(set)
-    for path in members:
-        mutual[root(path)].add(path)
-    # Settle caller groups first, so votes for a shared dependency reflect whole groups.
-    callers = defaultdict(Counter)
-    for leader, group in mutual.items():
-        for target in group:
-            for caller in incoming[target] & members:
-                source = root(caller)
-                if source != leader:
-                    callers[leader][source] += edges[caller, target]
-    pending = {g for g in mutual if g not in anchored and callers[g]}
-    while pending:
-        assignments = {}
-        for leader in pending:
-            votes = Counter()
-            for caller, weight in callers[leader].items():
-                if caller not in pending:
-                    votes[root(caller)] += weight
-            if votes:
-                assignments[leader] = max(sorted(votes), key=votes.get)
-        if assignments:
-            parent.update(assignments)
-            pending.difference_update(assignments)
-        else:
-            # A component with no incoming entry supplies its own root.
-            pending.remove(min(pending))
+    # Recount callers after each round. A group that owns an external entry
+    # is never moved through one of its helpers into another entry's group.
+    while True:
+        votes = defaultdict(Counter)
+        for path in members:
+            target = root(path)
+            if target not in anchored:
+                for caller in incoming[path] & members:
+                    source = root(caller)
+                    if source != target:
+                        votes[target][source] += edges[caller, path]
+        if not votes:
+            break
+        for target, callers in sorted(votes.items()):
+            source = max(sorted(callers), key=callers.get)
+            if root(target) == target and root(source) != target:
+                parent[target] = root(source)
 
     groups = defaultdict(set)
     for path in members:
@@ -586,12 +669,16 @@ def _code_units(files, edges, executables):
 
     units = {}
     for directory, members in by_dir.items():
-        if not directory:
-            units.update({p: {p} for p in members})
-        elif directory in bags:
+        if directory in bags:
             units.update(_bag_units(members, edges, incoming, outgoing))
-        else:
+        elif directory:
             units[directory + "/"] = members
+        else:
+            # A cohesive checkout root has no relative directory UID. Use its entry file.
+            uid = max(sorted(members), key=lambda p: (
+                p in PACKAGE_MARKERS, len(incoming[p] - members), len(outgoing[p] & members),
+            ))
+            units[uid] = members
     _contract_wrappers(units, edges)
     return units
 
@@ -635,23 +722,24 @@ def _attach_rows(units, rows, tracked):
         words = _words(node["label"])
         path_refs, alive = False, False
         scores = Counter()
-        for raw in set(_fragments(node["only_does"])):
+        claims, mentions = _fragments(node["only_does"])
+        for raw in claims | mentions:
             fragment = raw.removeprefix("./").rstrip("/")
             path_refs |= _path_like(raw) or fragment in directories
+            if fragment in directories:
+                alive = True
+                if raw in claims:
+                    for uid in {owner for p, owner in owners.items() if p.startswith(fragment + "/")}:
+                        scores[uid] += 120
+                continue
+            same_name = by_name.get(fragment, ())
+            alive |= fragment in tracked or bool(same_name)
             path = fragment
-            if path not in tracked and len(by_name[fragment]) == 1:
-                path, = by_name[fragment]
-            if by_name.get(fragment):
-                alive = True
-            if path in tracked:
-                alive = True
-                if path in owners:
-                    explicit[mid].add(owners[path])
-                    scores[owners[path]] += 100
-            elif fragment in directories:
-                alive = True
-                for uid in {owner for p, owner in owners.items() if p.startswith(fragment + "/")}:
-                    scores[uid] += 120
+            if path not in tracked and len(same_name) == 1:
+                path, = same_name
+            if raw in claims and path in owners:
+                explicit[mid].add(owners[path])
+                scores[owners[path]] += 100
         if path_refs and not alive:
             dead.add(mid)
         for uid in units:
@@ -660,10 +748,10 @@ def _attach_rows(units, rows, tracked):
             if overlap and primary[uid] <= words:
                 score += 30
             if score:
-                candidates.append((score + 5 * uid.endswith("/"), len(units[uid]), mid, uid))
+                candidates.append((score + 5 * uid.endswith("/"), len(units[uid]), node["label"], uid, mid))
 
     matches, claimed = {}, set()
-    for _, _, mid, uid in sorted(candidates, reverse=True):
+    for _, _, _, uid, mid in sorted(candidates, reverse=True):
         if mid not in matches and uid not in claimed:
             matches[mid] = uid
             claimed.add(uid)
