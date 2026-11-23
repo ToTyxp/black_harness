@@ -40,7 +40,6 @@ EVENT_TYPES = frozenset({
 })
 
 LEDGER_SCHEMA_VERSION = "bbx.run.v9"
-_ROUND_START_FIELDS = ("spec", "spec_version", "expected_head_sha")
 _RECEIPT_FIELDS = {"worker_state": "state", "summary": "summary", "assumptions": "assumptions"}
 
 
@@ -192,7 +191,7 @@ def append_event(repo_dir: str | Path, run_id: str, event: Dict[str, Any]) -> Di
     if event.get("run_id", run_id) != run_id:
         raise LedgerError("BAD_EVENT", "Event run_id does not match its ledger")
     record = {**event, "run_id": run_id}
-    serialized = None if kind == "round_finished" else _serialize_event(record)
+    serialized = _serialize_event(record)
     path = run_log_path(repo_dir, run_id)
     with run_lock(repo_dir, run_id):
         created = not path.exists()
@@ -201,9 +200,7 @@ def append_event(repo_dir: str | Path, run_id: str, event: Dict[str, Any]) -> Di
             events, end = _read_lines(stream)
             if kind == "run_created" and events:
                 raise LedgerError("RUN_ALREADY_CREATED", f"Run {run_id} already exists")
-            _apply_event(_project_events(events), record, compact_finish=True)
-            if serialized is None:
-                serialized = _serialize_event(record)
+            _apply_event(_project_events(events), record)
             if stream.seek(0, os.SEEK_END) != end:
                 stream.truncate(end)
                 os.fsync(stream.fileno())
@@ -268,27 +265,6 @@ def _receipt_fields(receipt):
     return {field: payload[key] for field, key in _RECEIPT_FIELDS.items() if key in payload}
 
 
-def _compact_round_finish(record, started):
-    for key in _ROUND_START_FIELDS:
-        if key in record and key in started and record[key] == started[key]:
-            del record[key]
-    expanded = [record]
-    if isinstance(record.get("turn"), dict):
-        record["turn"] = record["turn"].copy()
-        expanded.append(record["turn"])
-    for fields in expanded:
-        raw = fields.get("raw_text")
-        if isinstance(raw, str):
-            if raw and record.get("worker_receipt") is None:
-                record["worker_receipt"] = raw
-            if not raw or _decoded_receipt(raw) == _decoded_receipt(record.get("worker_receipt")):
-                del fields["raw_text"]
-    for key, value in _receipt_fields(record.get("worker_receipt")).items():
-        if all(fields.get(key, value) == value for fields in expanded):
-            for fields in expanded:
-                fields.pop(key, None)
-
-
 def _merge_round_finish(started, finished):
     started.update((key, value) for key, value in finished.items() if key != "type")
     turn = started.get("turn")
@@ -298,13 +274,15 @@ def _merge_round_finish(started, finished):
         started["turn"] = turn
         derived.update((key, turn[key]) for key in _RECEIPT_FIELDS if key in turn)
     for key, value in derived.items():
-        started.setdefault(key, value)
+        if key not in started:
+            started[key] = value.copy() if isinstance(value, list) else value
     if isinstance(turn, dict):
-        for key in _RECEIPT_FIELDS.keys() & started.keys():
-            turn.setdefault(key, started[key])
+        for key in (_RECEIPT_FIELDS.keys() & started.keys()) - turn.keys():
+            value = started[key]
+            turn[key] = value.copy() if isinstance(value, list) else value
 
 
-def _apply_slice_event(run: dict, kind: str, event: dict, *, compact_finish: bool) -> None:
+def _apply_slice_event(run: dict, kind: str, event: dict) -> None:
     slice_id = _identifier(event.get("slice_id"))
     slices = run["slices"]
     if kind == "slice_created":
@@ -336,10 +314,7 @@ def _apply_slice_event(run: dict, kind: str, event: dict, *, compact_finish: boo
         round_id = _identifier(event.get("round_id"))
         if state["active_round_id"] != round_id:
             raise LedgerError("BAD_EVENT", f"Round {round_id} is not active for slice {slice_id}")
-        started = state["rounds"][-1]
-        if compact_finish:
-            _compact_round_finish(event, started)
-        _merge_round_finish(started, event)
+        _merge_round_finish(state["rounds"][-1], event)
         state["active_round_id"] = None
         head = event.get("head_sha")
         if isinstance(head, str) and head and head != state["head_sha"]:
@@ -361,7 +336,7 @@ def _apply_slice_event(run: dict, kind: str, event: dict, *, compact_finish: boo
             state["wt_real"] = event["wt_real"]
 
 
-def _apply_event(run: dict, event: dict, *, compact_finish: bool = False) -> Dict[str, Any]:
+def _apply_event(run: dict, event: dict) -> Dict[str, Any]:
     kind = _event_type(event)
     try:
         if kind == "run_created" and not run:
@@ -376,7 +351,7 @@ def _apply_event(run: dict, event: dict, *, compact_finish: bool = False) -> Dic
             run["landed"] = event
             run["pending_landing"] = None
         else:
-            _apply_slice_event(run, kind, event, compact_finish=compact_finish)
+            _apply_slice_event(run, kind, event)
     except KeyError as exc:
         raise LedgerError("BAD_EVENT", f"{kind} is missing field {exc.args[0]}") from exc
     return run

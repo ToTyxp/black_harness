@@ -266,14 +266,19 @@ def _has_bbx_operand(source, cwd, home):
 def _matches_locked_slice(repo, run_id, slice_id, task, wt):
     if slice_id != task:
         return False
-    from runtime import bbx_ledger as ledger
+    try:
+        from runtime import bbx_ledger as ledger
+    except ModuleNotFoundError as exc:
+        if exc.name != "runtime":
+            raise
+        from ..runtime import bbx_ledger as ledger
 
     try:
         path = ledger.run_log_path(repo, run_id)
         if path.parent.resolve() != path.parent:
             return False
         with ledger._open_log(path) as stream:
-            state = ledger.project_run(ledger._read_lines(stream)[0])
+            state = ledger._project_events(ledger._read_lines(stream)[0])
         return state.get("run_id") == run_id and state["slices"][slice_id]["wt_real"] == wt
     except (OSError, RuntimeError, KeyError, ledger.LedgerError):
         return False

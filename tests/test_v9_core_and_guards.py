@@ -146,36 +146,47 @@ class LedgerTests(RepoFixture):
         raw = json.dumps(receipt, indent=2)
         spec = {"intent": "test", "scope": self.scope, "verify_cmd": "true"}
         round_fields = dict(spec=spec, spec_version=2, expected_head_sha=self.base)
-        for round_id, stored_receipt in (("r1", receipt), ("r2", raw)):
+        metrics = {"duration_ms": 3}
+        expanded = dict(**round_fields, raw_text=raw, worker_state="completed", summary="Legacy summary",
+                        turn=dict(metrics=metrics, raw_text=raw, worker_state="completed",
+                                  summary=receipt["summary"], assumptions=receipt["assumptions"]))
+        serialize = bbx_ledger._serialize_event
+
+        def serialize_before_lock(record):
+            self.assertFalse(bbx_ledger._HELD_RUN_LOCKS)
+            return serialize(record)
+
+        for round_id, stored_receipt in (("r1", receipt), ("r2", raw), ("r3", receipt)):
             with self.subTest(round_id=round_id):
                 append("round_started", slice_id="slice", round_id=round_id, backend="started", **round_fields)
                 active = bbx_ledger.load_run_state(self.repo, "run")["slices"]["slice"]
                 self.assertEqual(active["backend"], "started")
-                turn = {"raw_text": raw, "worker_state": "completed", "summary": receipt["summary"],
-                        "assumptions": receipt["assumptions"], "metrics": {"duration_ms": 3}}
-                with patch.object(bbx_ledger, "deepcopy", side_effect=AssertionError("copied history")):
-                    append("round_finished", slice_id="slice", round_id=round_id, backend="finished",
-                           **round_fields, worker_receipt=stored_receipt, worker_state="completed", turn=turn)
-                self.assertEqual(turn["raw_text"], raw)
+                finished = dict(slice_id="slice", round_id=round_id, backend="finished",
+                                worker_receipt=stored_receipt, turn={"metrics": metrics})
+                if round_id == "r3":
+                    finished.update(expanded)
+                expected = copy.deepcopy(dict(type="round_finished", run_id="run", **finished))
+                with (
+                    patch.object(bbx_ledger, "deepcopy", side_effect=AssertionError("copied history")),
+                    patch.object(bbx_ledger, "_serialize_event", side_effect=serialize_before_lock) as encoder,
+                ):
+                    self.assertEqual(append("round_finished", **finished), expected)
+                    encoder.assert_called_once()
                 events = bbx_ledger.read_events(self.repo, "run")
-                written = events[-1]
-                self.assertEqual(written["worker_receipt"], stored_receipt)
-                self.assertTrue({*round_fields, "worker_state"}.isdisjoint(written))
-                self.assertEqual(written["turn"], {"metrics": {"duration_ms": 3}})
+                self.assertEqual(events[-1], expected)
                 state = bbx_ledger.project_run(events)["slices"]["slice"]
                 self.assertEqual(state["backend"], "finished")
-                self.assertEqual(state["rounds"][-1]["worker_state"], "completed")
-                self.assertEqual(state["rounds"][-1]["summary"], "Delivered")
-                self.assertEqual(state["rounds"][-1]["turn"]["assumptions"], ["fixture"])
+                projected = state["rounds"][-1]
+                self.assertEqual(projected["worker_state"], "completed")
+                self.assertEqual(projected["summary"], finished.get("summary", receipt["summary"]))
                 for key, value in round_fields.items():
-                    self.assertEqual(state["rounds"][-1][key], value)
-
-        events = bbx_ledger.read_events(self.repo, "run")
-        events[-1] = {**events[-1], "spec_version": 3, "worker_state": "failed",
-                      "turn": {**turn, "summary": "Legacy summary"}}
-        old = bbx_ledger.project_run(events)["slices"]["slice"]["rounds"][-1]
-        self.assertEqual((old["spec_version"], old["worker_state"], old["summary"]), (3, "failed", "Legacy summary"))
-        self.assertEqual(old["turn"]["raw_text"], raw)
+                    self.assertEqual(projected[key], value)
+                self.assertEqual(projected["assumptions"], ["fixture"])
+                projected["assumptions"].append("edited projection")
+                self.assertEqual(projected["turn"]["assumptions"], ["fixture"])
+                projected["turn"]["assumptions"].append("edited turn")
+                if isinstance(stored_receipt, dict):
+                    self.assertEqual(projected["worker_receipt"]["assumptions"], ["fixture"])
 
     def test_failed_round_preserves_slice_head_and_session(self):
         rows = [
@@ -352,11 +363,31 @@ class GitFenceTests(RepoFixture):
         self.assertEqual(retry(), wt)
         self.assertTrue(wrapper.is_file())
         step = wt / bbx_git.STEP_DIR
+
+        def check_denied(state):
+            with self.subTest(state=state):
+                with self.assertRaises(bbx_schema.SchemaError) as raised:
+                    retry()
+                self.assertEqual(raised.exception.code, "CLONE_BINDING_MISMATCH")
+                self.assertTrue(wt.is_dir())
+
         git(step, "config", "bbx.sliceId", "other")
-        with self.assertRaises(bbx_schema.SchemaError) as raised:
-            retry()
-        self.assertEqual(raised.exception.code, "CLONE_BINDING_MISMATCH")
-        self.assertTrue(wt.is_dir())
+        check_denied("wrong slice")
+        git(step, "config", "--unset", "bbx.sliceId")
+        check_denied("missing slice config")
+        git(step, "config", "bbx.sliceId", "slice")
+
+        git(wt, "switch", "-q", "--detach", self.base)
+        check_denied("detached HEAD")
+        git(wt, "switch", "-q", "work/run/slice")
+
+        scope_path = wt / ".task-tmp/scope.json"
+        scope_path.unlink()
+        check_denied("missing scope")
+        scope_path.write_text("{")
+        check_denied("invalid scope")
+        scope_path.write_text(json.dumps(self.scope))
+        self.assertEqual(retry(), wt)
 
     def test_clone_removal_preserves_unique_branch_and_stash_commits(self):
         wt = self.make_clone()
@@ -446,23 +477,43 @@ class GitFenceTests(RepoFixture):
                 self.assertEqual(git_fence.match_scope_pattern(path, pattern), expected)
 
     def test_advance_branch_recovers_only_from_exact_tip_checkout(self):
+        obsolete = self.repo / "obsolete.txt"
+        obsolete.write_text("original\n")
+        git(self.repo, "add", obsolete.name)
+        git(self.repo, "commit", "-qm", "add obsolete file")
+        base = git(self.repo, "rev-parse", "HEAD")
         git(self.repo, "switch", "-qc", "candidate")
         source = self.repo / "source.txt"
         source.write_text("verified content\n")
+        git(self.repo, "rm", "-q", obsolete.name)
         git(self.repo, "commit", "-qam", "verified")
         tip = git(self.repo, "rev-parse", "HEAD")
         git(self.repo, "switch", "-q", "main")
         ref = "refs/heads/main"
-        git(self.repo, "read-tree", "-m", "-u", self.base, tip)
+        git(self.repo, "read-tree", "-m", "-u", base, tip)
+        git(self.repo, "restore", "--source=HEAD", "--staged", "--worktree", "--", obsolete.name)
+        git(self.repo, "rm", "--cached", "-q", "--", obsolete.name)
+        with self.assertRaisesRegex(bbx_schema.SchemaError, "tracked edits"):
+            bbx_schema.advance_branch(str(self.repo), ref, base, tip)
+        self.assertEqual(git(self.repo, "rev-parse", ref), base)
+        self.assertTrue(obsolete.is_file())
+        obsolete.unlink()
+
         source.write_text("local content\n")
         with self.assertRaises(bbx_schema.SchemaError):
-            bbx_schema.advance_branch(str(self.repo), ref, self.base, tip)
-        self.assertEqual(git(self.repo, "rev-parse", ref), self.base)
+            bbx_schema.advance_branch(str(self.repo), ref, base, tip)
+        self.assertEqual(git(self.repo, "rev-parse", ref), base)
         self.assertEqual(source.read_text(), "local content\n")
         git(self.repo, "checkout-index", "-f", "--", source.name)
-        bbx_schema.advance_branch(str(self.repo), ref, self.base, tip)
+        ignored = self.repo / "generated.tmp"
+        excludes = self.repo / ".git/info/exclude"
+        excludes.parent.mkdir(exist_ok=True)
+        excludes.write_text(f"/{ignored.name}\n")
+        ignored.touch()
+        bbx_schema.advance_branch(str(self.repo), ref, base, tip)
         self.assertEqual(git(self.repo, "rev-parse", ref), tip)
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertTrue(ignored.is_file())
 
     def test_verify_profile_keeps_write_exceptions_narrow(self):
         writable = self.root / "verify-tmp"
@@ -701,6 +752,16 @@ class PreToolUseTests(unittest.TestCase):
                                        identity=self.lock.replace("squad_lead", "worker")), "deny")
         for wrapped in (f"true & {self.command} update-spec", f"sh -c '{self.command} update-spec'"):
             self.assertEqual(self.decision(wrapped, identity=self.lock), "deny")
+
+        package_check = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from plugin.guards.shell_guard import _matches_locked_slice
+assert _matches_locked_slice(sys.argv[2], 'run', 'v9', 'v9', sys.argv[3])
+"""
+        completed = subprocess.run([sys.executable, "-I", "-B", "-c", package_check,
+                                    str(PLUGIN.parent), str(self.repo), str(self.wt)], capture_output=True, text=True)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
 
     def test_non_root_cannot_pass_bbx_script_to_an_indirect_command(self):
         identity = f"[SUBAGENT_LOCK role=squad_lead task=v9 wt={self.wt} repo={self.repo}]"

@@ -231,22 +231,25 @@ def _install_wrapper(wt):
 
 
 def _resume_slice_clone(repo, wt, branch, base, run_id, slice_id, scope):
-    _require_clone_origin(repo, wt)
-    if (_git_text(wt, "symbolic-ref", "--no-recurse", "HEAD") != f"refs/heads/{branch}"
-            or schema._git_ref_oid(str(wt), "HEAD") != base):
-        _reject("CLONE_BINDING_MISMATCH", f"Existing clone does not match the slice branch and base: {wt}")
-    with locked_step_repo(wt) as step_git:
-        config = {"moduleId": slice_id, "runId": run_id, "sliceId": slice_id, "mode": "agile"}
-        if (_git_text(step_git, "symbolic-ref", "--no-recurse", "HEAD") != STEP_REF
-                or step_tip(step_git) != base or any(
-                    _git_text(step_git, "config", "--local", "--get", f"bbx.{key}") != value
-                    for key, value in config.items()
-                )):
-            _reject("CLONE_BINDING_MISMATCH", f"Existing step repository does not belong to the slice: {wt}")
-        scope_path = wt / ".task-tmp" / "scope.json"
-        if not stat.S_ISREG(scope_path.lstat().st_mode) or json.loads(scope_path.read_bytes()) != (scope or {}):
-            _reject("CLONE_BINDING_MISMATCH", f"Existing clone scope differs from the requested scope: {wt}")
-        _install_wrapper(wt)
+    try:
+        _require_clone_origin(repo, wt)
+        if (_git_text(wt, "symbolic-ref", "--no-recurse", "-q", "HEAD") != f"refs/heads/{branch}"
+                or schema._git_ref_oid(str(wt), "HEAD") != base):
+            _reject("CLONE_BINDING_MISMATCH", f"Existing clone does not match the slice branch and base: {wt}")
+        with locked_step_repo(wt) as step_git:
+            config = {"moduleId": slice_id, "runId": run_id, "sliceId": slice_id, "mode": "agile"}
+            if (_git_text(step_git, "symbolic-ref", "--no-recurse", "-q", "HEAD") != STEP_REF
+                    or step_tip(step_git) != base or any(
+                        _git_text(step_git, "config", "--local", "--get", f"bbx.{key}") != value
+                        for key, value in config.items()
+                    )):
+                _reject("CLONE_BINDING_MISMATCH", f"Existing step repository does not belong to the slice: {wt}")
+            scope_path = wt / ".task-tmp" / "scope.json"
+            if not stat.S_ISREG(scope_path.lstat().st_mode) or json.loads(scope_path.read_bytes()) != (scope or {}):
+                _reject("CLONE_BINDING_MISMATCH", f"Existing clone scope differs from the requested scope: {wt}")
+            _install_wrapper(wt)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        raise schema.SchemaError("CLONE_BINDING_MISMATCH", f"Cannot resume existing slice clone: {wt}") from exc
 
 
 def create_slice_clone(

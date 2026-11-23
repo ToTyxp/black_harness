@@ -115,16 +115,18 @@ def require_direct_branch(repo_dir: str, ref: str) -> None:
         raise SchemaError("SYMBOLIC_BRANCH_DENY", f"{ref} must directly name a commit", 64)
 
 
-def _checkout_matches_tip(git: List[str], tip: str) -> bool:
+def _checkout_matches_tip(git: List[str], checkout: str, current: str, tip: str) -> bool:
     flags = ("--quiet", "--no-ext-diff", "--ignore-submodules=none")
     tracked = subprocess.check_output([*git, "ls-files", "-v", "-z"])
     if any(entry.startswith(b"S ") or entry[:1].islower() for entry in tracked.split(b"\0")):
         return False
-    return not (
-        subprocess.run([*git, "diff-index", "--cached", *flags, tip, "--"]).returncode
-        or subprocess.run([*git, "diff", *flags, "--"]).returncode
-        or subprocess.check_output([*git, "ls-files", "--others", "-z"])
+    for args in (("diff-index", "--cached", *flags, tip, "--"), ("diff", *flags, "--")):
+        if subprocess.run([*git, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+            return False
+    deleted = subprocess.check_output(
+        [*git, "diff-tree", "-r", "--name-only", "--no-renames", "--diff-filter=D", "-z", current, tip, "--"]
     )
+    return not any(os.path.lexists(os.path.join(checkout, os.fsdecode(path))) for path in deleted.split(b"\0") if path)
 
 
 def advance_branch(repo_dir: str, ref: str, current: str, tip: str) -> None:
@@ -147,7 +149,8 @@ def advance_branch(repo_dir: str, ref: str, current: str, tip: str) -> None:
         return
     if len(checkouts) != 1:
         raise SchemaError("MULTIPLE_CHECKOUTS", f"{ref} has multiple worktree checkouts", 78)
-    git = ["git", "--no-replace-objects", "--no-optional-locks", "-C", checkouts[0], "-c", "core.fsmonitor=false"]
+    checkout = checkouts[0]
+    git = ["git", "--no-replace-objects", "--no-optional-locks", "-C", checkout, "-c", "core.fsmonitor=false"]
     with subprocess.Popen(
         [*git, "update-ref", "--no-deref", "--stdin"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -167,7 +170,8 @@ def advance_branch(repo_dir: str, ref: str, current: str, tip: str) -> None:
             head = subprocess.run(
                 [*git, "symbolic-ref", "--no-recurse", "-q", "HEAD"], capture_output=True, text=True,
             ).stdout.strip()
-            recovered = bool(head == ref and status and tip != current and _checkout_matches_tip(git, tip))
+            recovered = bool(head == ref and status and tip != current
+                             and _checkout_matches_tip(git, checkout, current, tip))
             if head != ref or (status and not recovered):
                 raise SchemaError("DIRTY_OR_MOVED_WORKTREE", f"Checkout of {ref} has tracked edits or changed HEAD", 78)
             if tip != current and not recovered:
@@ -175,7 +179,7 @@ def advance_branch(repo_dir: str, ref: str, current: str, tip: str) -> None:
             try:
                 request("commit\n", "commit: ok")
             except (OSError, SchemaError):
-                if tip != current and _git_ref_oid(checkouts[0], "HEAD") == current:
+                if tip != current and _git_ref_oid(checkout, "HEAD") == current:
                     subprocess.run([*git, "read-tree", "-m", "-u", tip, current], check=True, capture_output=True)
                 raise
         finally:
