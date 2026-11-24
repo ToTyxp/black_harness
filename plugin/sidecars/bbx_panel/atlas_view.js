@@ -84,6 +84,12 @@ function bbxAtlasModule() {
     .bbx-atlas-tag { color: var(--muted-foreground); font-size: 12px; line-height: 1.2; min-height: 1.2em; }
     .bbx-atlas-marks { display: flex; flex: none; gap: 4px; }
     .bbx-atlas-clip { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .bbx-atlas-standalone {
+      display: flex; flex-direction: column; gap: 6px; padding: 8px 10px;
+      border: 1px solid var(--border); border-radius: 8px; background: var(--secondary);
+    }
+    .bbx-atlas-standalone-title { color: var(--muted-foreground); font-weight: 600; }
+    .bbx-atlas-standalone-pills { display: flex; flex-wrap: wrap; gap: 6px 8px; }
     .bbx-atlas-hud { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
     .bbx-atlas-summary, .bbx-atlas-empty, .bbx-atlas-meta { color: var(--muted-foreground); }
     .bbx-atlas-details { display: flex; justify-content: space-between; align-items: baseline; gap: 4px 12px; }
@@ -138,6 +144,21 @@ function bbxAtlasModule() {
       for (let i = Math.min(a, b); i < Math.max(a, b); i++) counts[i]++;
     }
     return counts;
+  }
+
+  function partitionStage(graph) {
+    if (!graph.edges.length) return { stageGraph: graph, standalone: [] };
+    const connected = new Set(graph.edges.flatMap(({ from, to }) => [from, to]));
+    const wired = [];
+    const standalone = [];
+    for (const node of graph.nodes) {
+      (connected.has(node.id) ? wired : standalone).push(node);
+    }
+    if (!wired.length || !standalone.length) return { stageGraph: graph, standalone: [] };
+
+    const visible = new Set(wired.map((node) => node.layer));
+    const layers = graph.layers.filter((layer) => visible.has(layer.id));
+    return { stageGraph: { layers, nodes: wired, edges: graph.edges }, standalone };
   }
 
   function roundedPath(points) {
@@ -361,6 +382,7 @@ function bbxAtlasModule() {
       return;
     }
 
+    const { stageGraph, standalone } = partitionStage(graph);
     const stage = el('div', 'bbx-atlas-stage');
     const lanes = el('div', 'bbx-atlas-lanes');
     const wires = svg('svg', { class: 'bbx-atlas-wires', 'aria-hidden': 'true' });
@@ -381,13 +403,13 @@ function bbxAtlasModule() {
     const layers = el('div', 'bbx-atlas-layers');
     const hud = el('div', 'bbx-atlas-hud');
     stage.append(lanes, wires, layers);
-    shell.append(stage, hud);
+    shell.append(stage);
 
     const byId = new Map(nodes.map((node) => [node.id, node]));
     const pills = new Map();
-    const indices = layerIndex(graph);
-    const counts = corridorCounts(graph);
-    const rows = graph.layers.map((layer, i) => {
+    const indices = layerIndex(stageGraph);
+    const counts = corridorCounts(stageGraph);
+    const rows = stageGraph.layers.map((layer, i) => {
       const row = el('div', 'bbx-atlas-row');
       if (i > 0) row.style.marginTop = Math.max(30, 12 + 5 * counts[i - 1]) + 'px';
       const label = el('div', `bbx-atlas-layer-label${layer.ai_named ? ' named' : ''}`, layer.label);
@@ -438,8 +460,20 @@ function bbxAtlasModule() {
         apply();
       });
       pills.set(node.id, pill);
-      rows[indices.get(node.layer)].wrap.append(pill);
     }
+
+    for (const { id, layer } of stageGraph.nodes) {
+      rows[indices.get(layer)].wrap.append(pills.get(id));
+    }
+    if (standalone.length) {
+      const section = el('div', 'bbx-atlas-standalone');
+      const title = el('div', 'bbx-atlas-standalone-title', `独立模块 · ${standalone.length} 个（无静态调用连线）`);
+      const list = el('div', 'bbx-atlas-standalone-pills');
+      for (const { id } of standalone) list.append(pills.get(id));
+      section.append(title, list);
+      shell.append(section);
+    }
+    shell.append(hud);
 
     const visibleLayers = rows.length;
     let summary;
@@ -544,9 +578,9 @@ function bbxAtlasModule() {
         ...relative(row.getBoundingClientRect()), wrapLeft: relative(wrap.getBoundingClientRect()).left, boxes: [],
       }));
       const boxes = new Map();
-      for (const [id, pill] of pills) {
-        const layer = indices.get(byId.get(id).layer);
-        const box = { ...relative(pill.getBoundingClientRect()), layer };
+      for (const { id, layer: layerId } of stageGraph.nodes) {
+        const layer = indices.get(layerId);
+        const box = { ...relative(pills.get(id).getBoundingClientRect()), layer };
         boxes.set(id, box);
         rowBoxes[layer].boxes.push(box);
       }
@@ -555,7 +589,7 @@ function bbxAtlasModule() {
         lane.style.top = top + 'px';
         lane.style.height = bottom - top + 'px';
       });
-      routes = routeEdges(graph, rowBoxes, boxes, stageRect.width);
+      routes = routeEdges(stageGraph, rowBoxes, boxes, stageRect.width);
       const focus = hovered ?? mount.selected;
       draw(focus, trace(graph, focus));
     }

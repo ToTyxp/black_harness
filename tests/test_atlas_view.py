@@ -289,6 +289,7 @@ atlas.render(host, graph);
 assert.equal(byClass('bbx-atlas-legend').length, 1);
 assert.equal(byClass('bbx-atlas-outline').length, 0);
 assert.equal(byClass('unmapped').length, 0);
+assert.equal(byClass('bbx-atlas-standalone').length, 0);
 assert.deepEqual(renderedText('bbx-atlas-tag', pillFor(graph.nodes[0].label)), ['采集']);
 assert.equal(summary(), '4 层 · 已登记 12 个 · 未登记 0 个 · 15 条连线');
 """)
@@ -364,6 +365,85 @@ assert.equal(summary(), '1 层 · 已登记 3 个 · 仅文档视图');
 
 pillFor(publisher.label).dispatch('click');
 assert.match(renderedText('bbx-atlas-details')[0], /只管：打包插件 ｜ 不管：修改模块/);
+""")
+
+    def test_standalone_modules_share_stage_interactions_and_use_visible_layers(self):
+        self.dom(r"""
+const senders = ['panel', 'worktree', 'hook'];
+const receivers = ['gateway', 'guards'];
+graph.edges = senders.flatMap((from) => receivers.map((to) => ({ from, to })));
+const nodeIds = ['capture', 'pool', ...senders, ...receivers];
+graph.nodes = graph.nodes.filter(({ id }) => nodeIds.includes(id));
+const capture = graph.nodes.find(({ id }) => id === 'capture');
+capture.path = 'capture/';
+capture.active_goal = '采集地图样例';
+atlas.render(host, graph);
+
+const [stage] = byClass('bbx-atlas-stage');
+const [section] = byClass('bbx-atlas-standalone');
+const [hud] = byClass('bbx-atlas-hud');
+assert.deepEqual(stage.parent.children.slice(-3), [stage, section, hud]);
+assert.deepEqual(renderedText('bbx-atlas-standalone-title', section), ['独立模块 · 2 个（无静态调用连线）']);
+assert.deepEqual(renderedText('bbx-atlas-name', section), ['bbx-capture', 'codex-pool-probe']);
+assert.deepEqual(renderedText('bbx-atlas-layer-label', stage), ['控制编排', '安全出站']);
+assert.equal(byClass('bbx-atlas-lane', stage).length, 2);
+assert.equal(byClass('bbx-atlas-pill', stage).length, 5);
+assert.ok(!byClass('bbx-atlas-pill', stage).includes(pillFor(capture.label)));
+assert.deepEqual(atlas.corridorCounts(graph), [0, 6, 6]);
+assert.equal(byClass('bbx-atlas-row', stage)[1].style.marginTop, '42px');
+
+const wires = stage.children.find((element) => element.tagName === 'svg');
+const paths = wires.children.find((element) => element.tagName === 'g').children
+  .filter((element) => element.tagName === 'path');
+assert.equal(paths.length, graph.edges.length);
+for (const path of paths) assert.match(path.attributes.get('d'), /^M [-\d.]+ [-\d.]+ [LQ][-\d. LQ]+$/);
+const overview = '2 层 · 已登记 6 个 · 未登记 1 个 · 6 条连线 · 已剪除 1 条失效登记';
+assert.equal(summary(), overview);
+
+const standalonePill = pillFor(capture.label);
+const wiredPill = pillFor('bbx-control-panel');
+wiredPill.dispatch('click');
+assert.ok(wiredPill.classList.contains('focus'));
+assert.ok(standalonePill.classList.contains('dim'));
+standalonePill.dispatch('mouseenter');
+assert.ok(standalonePill.classList.contains('focus'));
+assert.ok(wiredPill.classList.contains('dim'));
+assert.equal(standalonePill.attributes.get('aria-pressed'), 'false');
+standalonePill.dispatch('mouseleave');
+assert.ok(wiredPill.classList.contains('focus'));
+assert.ok(standalonePill.classList.contains('dim'));
+
+standalonePill.dispatch('click');
+assert.ok(standalonePill.classList.contains('focus'));
+assert.ok(!standalonePill.classList.contains('dim'));
+assert.ok(wiredPill.classList.contains('dim'));
+assert.equal(standalonePill.attributes.get('aria-pressed'), 'true');
+assert.equal(wiredPill.attributes.get('aria-pressed'), 'false');
+assert.deepEqual(renderedText('bbx-atlas-focus-name'), [capture.label]);
+assert.match(renderedText('bbx-atlas-details')[0], /未登记新模块 · 尚未登记职责边界/);
+assert.deepEqual(renderedText('bbx-atlas-meta'), ['↑0 ↓0· capture/']);
+assert.deepEqual(renderedText('bbx-atlas-goal'), ['编队在途：采集地图样例']);
+
+atlas.render(host, graph);
+assert.ok(pillFor(capture.label).classList.contains('focus'));
+byClass('bbx-atlas')[0].dispatch('click');
+assert.equal(byClass('focus').length, 0);
+assert.equal(byClass('dim').length, 0);
+assert.equal(summary(), overview);
+""")
+
+    def test_graph_without_edges_keeps_every_module_in_its_single_layer(self):
+        self.dom("""
+graph.layers = graph.layers.slice(0, 1);
+graph.nodes = graph.nodes.filter(({ layer }) => layer === 'L0');
+graph.edges = [];
+atlas.render(host, graph);
+
+assert.equal(byClass('bbx-atlas-standalone').length, 0);
+const [stage] = byClass('bbx-atlas-stage');
+assert.equal(byClass('bbx-atlas-row', stage).length, 1);
+assert.deepEqual(renderedText('bbx-atlas-name', stage), graph.nodes.map(({ label }) => label));
+assert.match(summary(), /^1 层 · 已登记 3 个 · 未登记 1 个 · 0 条连线/);
 """)
 
 
