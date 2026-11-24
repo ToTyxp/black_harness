@@ -7,7 +7,9 @@ import re
 import shlex
 import shutil
 
-from .bbx_cli_spec import BBX_FILE_OPTIONS, BBX_SUBCOMMANDS, build_bbx_parser, parse_bbx_subcommand_args
+from .bbx_cli_spec import (
+    BBX_FILE_OPTIONS, BBX_SUBCOMMANDS, build_bbx_parser, is_bbx_help_argv, parse_bbx_subcommand_args,
+)
 from .defaults import AUTOPILOT_CONFIRM_GIT_SUBCMDS, AUTOPILOT_CONFIRM_SCRIPTS, AUTOPILOT_CONFIRM_SUBCMDS
 from .policy import (
     BBX_ASK_SUBCMDS, BBX_AUTO_ALLOW_SUBCMDS, BBX_READ_ONLY_SUBCMDS, COORDINATOR_ONLY_SINGLE,
@@ -22,6 +24,7 @@ _TOKEN = re.compile(
     r"""|(?P<word>(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\x60[^\x60]*\x60|\\[\s\S]|[^\s;|&<>()'"\x60\\])+)"""
     r"""|(?P<other>[&()'"\x60\\])"""
 )
+_LITERAL_ATOM = re.compile(r"""'([^']*)'|"([^"\\$`]*)"|([^\s;&|<>()'"$`\\*?\[\]{}#]+)""")
 _ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
 _PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?)?")
 _SHELLS = {"sh", "bash", "zsh"}
@@ -208,16 +211,25 @@ def _literal_words(source, home):
     if re.search(r"[\x00-\x08\x0a-\x1f\x7f]", source):
         return []
     words = []
-    for token in _TOKEN.finditer(source):
-        raw = token[0]
-        if token.lastgroup != "word" or re.search(r"[$`\\]", raw):
+    index = 0
+    while index < len(source):
+        if source[index] in " \t":
+            index += 1
+            continue
+        start = index
+        parts = []
+        while index < len(source) and source[index] not in " \t":
+            atom = _LITERAL_ATOM.match(source, index)
+            if atom is None:
+                return []
+            parts.append(atom[atom.lastindex])
+            index = atom.end()
+        raw = source[start:index]
+        tilde_path = raw.startswith("~/")
+        if raw.startswith("=") or (raw.startswith("~") and not tilde_path):
             return []
-        # Preserve double-quoted fragments so embedded apostrophes cannot mask shell metacharacters.
-        outside_single_quotes = re.sub(r"('[^']*')|\"[^\"]*\"", lambda m: "" if m[1] else m[0], raw)
-        if re.search(r"[*?\[\]{}]", outside_single_quotes):
-            return []
-        value = _word(raw)
-        words.append(home_path(value, home) if raw.startswith("~/") else value)
+        value = "".join(parts)
+        words.append(home_path(value, home) if tilde_path else value)
     return words
 
 
@@ -254,8 +266,14 @@ def _gc_applies(args):
                for word in args for option in [word.partition("=")[0]])
 
 
+def is_trusted_bbx_help_command(source: str, cwd: str, *, home=None) -> bool:
+    return is_bbx_help_argv(_trusted_bbx_argv(source, cwd, Path.home() if home is None else home))
+
+
 def is_trusted_coordinator_bbx_command(source: str, cwd: str, *, home=None) -> bool:
     argv = _trusted_bbx_argv(source, cwd, Path.home() if home is None else home)
+    if is_bbx_help_argv(argv):
+        return True
     return len(argv) > 1 and argv[1] in BBX_AUTO_ALLOW_SUBCMDS and (
         (argv[1] != "gc" or not _gc_applies(argv[2:]))
         and parse_bbx_subcommand_args(argv[1], argv[2:])[0] is not None
@@ -356,6 +374,8 @@ def locked_bbx_command_denial(source, cwd, lock, *, home=None):
         return ""
     if len(argv) < 2 or not lock or lock.get("role") not in {"worker", "reviewer", "squad_lead"}:
         return "BBX execution requires a trusted direct command and an authenticated role."
+    if is_bbx_help_argv(argv):
+        return ""
     subcommand, args = argv[1], argv[2:]
     if (argv[0], subcommand) in COORDINATOR_ONLY_SUBCMDS or subcommand in BBX_ASK_SUBCMDS or (
         subcommand == "gc" and _gc_applies(args)
@@ -366,11 +386,9 @@ def locked_bbx_command_denial(source, cwd, lock, *, home=None):
     ):
         return "The locked role cannot execute this BBX subcommand."
     repo, wt = (lock.get(key) for key in ("repo", "wt"))
-    if not repo or not wt or not all(os.path.isabs(path) and os.path.isdir(path) for path in (repo, wt)):
-        return "BBX execution requires both repository and worktree in the lock."
+    if not repo or not wt or not os.path.isabs(repo) or not os.path.isabs(wt) or not os.path.isdir(repo):
+        return "BBX execution requires an existing repository and an absolute worktree path in the lock."
     repo, wt, cwd = map(os.path.realpath, (repo, wt, cwd))
-    if cwd not in {repo, wt}:
-        return "BBX command cwd differs from the locked repository and worktree."
     spec = BBX_SUBCOMMANDS[subcommand]
     selected, positionals = parse_bbx_subcommand_args(subcommand, args)
     required = int(spec.repo) + sum(required for _, required in spec.positionals)
@@ -391,9 +409,10 @@ def locked_bbx_command_denial(source, cwd, lock, *, home=None):
         repo, *positionals[1:], lock.get("task"), wt,
     ):
         return "BBX run and slice do not match the locked worktree."
+    allowed_roots = (repo, wt) if os.path.isdir(wt) else (repo,)
     for option in BBX_FILE_OPTIONS & selected.keys():
         path = resolve(selected[option])
-        if not any(within(path, root) for root in (repo, wt)):
+        if not any(within(path, root) for root in allowed_roots):
             return "BBX file argument leaves the locked repository and worktree."
     return ""
 
@@ -460,6 +479,23 @@ def unsafe_rm(args, cwd, root) -> bool:
 
 
 def host_command_denial(source, raw_cwd, protected, non_root, *, home=None) -> str:
+    resolved_home = Path.home() if home is None else home
+    trusted_argv = _trusted_bbx_argv(source, raw_cwd, resolved_home)
+    if is_bbx_help_argv(trusted_argv):
+        return ""
+    if len(trusted_argv) > 1:
+        script, subcommand, *args = trusted_argv
+        selected, positionals = parse_bbx_subcommand_args(subcommand, args)
+        if selected is not None:
+            paths = [selected[opt] for opt in BBX_FILE_OPTIONS & selected.keys()]
+            if BBX_SUBCOMMANDS[subcommand].repo and positionals:
+                paths.append(positionals[0])
+            if any(sensitive_path(home_path(path, resolved_home), raw_cwd, protected) for path in paths):
+                return "Command touches a protected path."
+            if non_root and (script, subcommand) in COORDINATOR_ONLY_SUBCMDS:
+                return "Release, ticket resolution, batch landing and child merge require the coordinator."
+            return ""
+
     def expand(path):
         path = os.path.expandvars(path)
         return os.path.expanduser(path) if home is None else home_path(path, home)
@@ -497,6 +533,8 @@ class _GuardArgumentParser(ArgumentParser):
 
 def _autopilot_bbx_requires_confirmation(source, cwd, home):
     argv = _trusted_bbx_argv(source, cwd, home)
+    if is_bbx_help_argv(argv):
+        return False
     if len(argv) < 2:
         return True
     subcommand, args = argv[1], argv[2:]
@@ -522,9 +560,12 @@ def autopilot_command_policy(source: str, raw_cwd: str, *, home=None) -> tuple[s
     def expand(path):
         return home_path(os.path.expandvars(path), home)
 
-    confirm = not source.strip() or has_command_substitution(source)
     if _has_bbx_operand(source, raw_cwd, home):
-        confirm |= _autopilot_bbx_requires_confirmation(source, raw_cwd, home)
+        if not _autopilot_bbx_requires_confirmation(source, raw_cwd, home):
+            return "", False
+        confirm = True
+    else:
+        confirm = not source.strip() or has_command_substitution(source)
     for argv, operands in split_flat_commands(source):
         words = [expand(word) for word in operands]
         names = {os.path.basename(word) for word in words}

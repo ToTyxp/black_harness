@@ -997,12 +997,20 @@ class PreToolUseTests(unittest.TestCase):
                                                    identity=self.lock), "deny")
         for invocation in (
             f"run --repo={self.repo} run v9", f"stage {bound} --wt={self.wt}", f"run --re {self.other}",
-            f"run {self.other}", f"update-spec {bound}", f"land-batch {self.repo} run",
+            f"run {self.other} run v9", f"update-spec {bound}", f"land-batch {self.repo} run",
             "batch-init", "merge-main", "gc --ap",
         ):
             with self.subTest(invocation=invocation):
                 self.assertEqual(self.decision(f"{self.command} {invocation}", identity=self.lock), "deny")
-        self.assertEqual(self.decision(f"{self.command} run {bound}", identity=self.lock, cwd=self.other), "deny")
+        nested = self.repo / "nested"
+        nested.mkdir()
+        for cwd, repo in ((self.other, self.repo), (nested, ".."), (self.repo.parent, self.repo.name)):
+            with self.subTest(cwd=cwd, repo=repo):
+                self.assertEqual(self.decision(f"{self.command} run {repo} run v9", identity=self.lock, cwd=cwd),
+                                 "allow")
+        self.assertEqual(self.decision(f"{self.command} run . run v9", identity=self.lock, cwd=self.other), "deny")
+        self.assertEqual(self.decision(f"{self.command} review {self.repo} --prompt prompt.md",
+                                       identity=self.lock, cwd=self.other), "deny")
         self.assertEqual(self.decision(f"{self.command} run {bound}",
                                        identity=self.lock.replace("squad_lead", "worker")), "deny")
         for wrapped in (f"true & {self.command} update-spec", f"sh -c '{self.command} update-spec'"):
@@ -1081,9 +1089,40 @@ assert _matches_locked_slice(sys.argv[2], 'run', 'v9', 'v9', sys.argv[3])
                                        identity=self.lock), "allow")
         self.assertEqual(self.decision(f"{self.command} run {self.wt} run v9", identity=self.lock), "deny")
         self.assertEqual(self.decision(f"{self.command} probe --backend codex", identity=self.lock), "allow")
-        for source in ('[{"id":"f1"}]', '"\'"[abc]"\'"', "'[$VAR]'", "'[`true`]'", r"'[\\]'"):
+        full_findings = shlex.quote(json.dumps([
+            {"id": "f1", "message": 'Keep "quoted" text, `true`, $TMPDIR and an apostrophe (\').'},
+        ]))
+        for options in (
+            "--findings '[$VAR]'", "--findings '[`true`]'", r"--findings '[\\]'",
+            f"--findings {full_findings}", '--note "clean __pycache__/*.pyc"', "--note ''", '--note ""',
+        ):
+            with self.subTest(options=options):
+                self.assertEqual(self.decision(f"{cmd} {options}"), "allow")
+                self.assertEqual(self.decision(f"{cmd} {options}", identity=self.lock), "allow")
+        for source in ('[{"id":"f1"}]', '"\'"[abc]"\'"', '"[$VAR]"', '"[`true`]"', r'"[\\]"', "~root/x", "=cmd"):
             with self.subTest(source=source):
                 self.assertEqual(self.decision(f"{cmd} --findings {source}"), "ask")
+                self.assertEqual(self.decision(f"{cmd} --findings {source}", identity=self.lock), "deny")
+
+    def test_home_path_preserves_repeated_slashes(self):
+        self.assertEqual(policy.home_path("~//docs", self.root), f"{self.root}//docs")
+
+    def test_bbx_host_guard_checks_paths_without_expanding_literal_values(self):
+        run = f"{self.command} run {self.repo} run v9"
+        review = f"{self.command} review {self.repo}"
+        with patch.dict(os.environ, SECRET_DIR=str(self.root / ".ssh")):
+            self.assertEqual(self.decision(f"{run} --note '$SECRET_DIR/x'"), "allow")
+            self.assertEqual(self.decision(f"{run} --note '$SECRET_DIR/x'", identity=self.lock), "allow")
+            self.assertEqual(self.decision(f"{review} --prompt '$SECRET_DIR/x'"), "allow")
+            self.assertEqual(self.decision(f"{review} --prompt ~/.ssh/id_rsa"), "deny")
+
+    def test_locked_bbx_keeps_only_existing_file_operand_roots(self):
+        self.wt.rmdir()
+        status = f"{self.command} status {self.repo}"
+        atlas = f"{self.command} atlas {self.repo}"
+        self.assertEqual(self.decision(status, identity=self.lock), "allow")
+        self.assertEqual(self.decision(f"{atlas} --out={self.wt}/atlas.json", identity=self.lock), "deny")
+        self.assertEqual(self.decision(f"{atlas} --out={self.repo}/atlas.json", identity=self.lock), "allow")
 
     def test_bbx_review_file_operands_must_stay_in_repo_or_wt(self):
         (self.wt / "alias").symlink_to(self.other, target_is_directory=True)

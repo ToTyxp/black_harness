@@ -126,6 +126,14 @@ BBX_FILE_OPTIONS = frozenset(
 )
 
 
+def is_bbx_help_argv(argv: Sequence[str]) -> bool:
+    """Recognize top-level help or help for a known BBX subcommand."""
+    return (
+        len(argv) == 2 and argv[1] in ("-h", "--help")
+        or len(argv) == 3 and argv[1] in BBX_SUBCOMMANDS and argv[2] in ("-h", "--help")
+    )
+
+
 def build_bbx_parser(parser_cls: Any, handlers: Mapping[str, Callable[..., Any]], *, description: str) -> Any:
     """Build an ArgumentParser for bbx.py directly from BBX_SUBCOMMANDS."""
     parser = parser_cls(description=description, allow_abbrev=False)

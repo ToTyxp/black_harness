@@ -487,6 +487,7 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
         set_workspace_autopilot(str(self.root), True)
         for command, decision in (
             (batch, "allow"), (f"{prefix} update-spec . demo test --patch '{{}}'", "allow"),
+            (f"""{prefix} run . demo test --findings '[{{"message":"`pwd` $(pwd)"}}]'""", "allow"),
             (f"{prefix} land-batch . demo", "allow"), (f"{prefix} gc .", "allow"),
             ("git status && python3 -B tests/test_example.py", "allow"),
             ("git -C . rev-parse HEAD | cat", "allow"),

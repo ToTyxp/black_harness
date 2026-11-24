@@ -83,7 +83,7 @@ def home_path(path, home):
     if path == "~":
         return os.fspath(home)
     if path.startswith("~/"):
-        return os.path.join(home, path[2:])
+        return os.fspath(home).rstrip(os.sep) + path[1:]
     return os.path.expanduser(path)
 
 
