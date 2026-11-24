@@ -929,7 +929,7 @@ class PreToolUseTests(unittest.TestCase):
             ))
             for slice_id, path in paths.items():
                 bbx_ledger.append_event(self.repo, run_id, dict(type="slice_created", slice_id=slice_id, wt_real=str(path)))
-        script = self.root / policy.BBX_INSTALLED_PLUGIN.removeprefix("~/") / "runtime/bbx.py"
+        script = self.script = self.root / policy.BBX_INSTALLED_PLUGIN.removeprefix("~/") / "runtime/bbx.py"
         script.parent.mkdir(parents=True)
         script.write_text("# fixture for realpath checks\n")
         self.enterContext(patch.dict(os.environ, HOME=str(self.root), CODEX_BLACKBOX_CONFIG_DIR=str(self.root / "config")))
@@ -938,11 +938,11 @@ class PreToolUseTests(unittest.TestCase):
         self.command = f"python3 -B {shlex.quote(str(script))}"
         self.lock = f"[SUBAGENT_LOCK role=squad_lead task=v9 wt={self.wt} repo={self.repo}]"
 
-    def decision(self, command, *, identity="Root request", cwd=None):
+    def pre_tool_use(self, command, *, identity="Root request", cwd=None):
         result = []
 
         def emit(value):
-            result.append(value["decision"])
+            result.append(value)
             raise SystemExit(0)
 
         with patch.object(plugin_hook, "emit_json_and_exit", side_effect=emit), self.assertRaises(SystemExit):
@@ -951,6 +951,9 @@ class PreToolUseTests(unittest.TestCase):
                 "toolCall": {"name": "run_command", "args": {"CommandLine": command}},
             })
         return result[0]
+
+    def decision(self, command, **kwargs):
+        return self.pre_tool_use(command, **kwargs)["decision"]
 
     def test_coordinator_trust_requires_literal_command_and_real_path(self):
         for invocation in ("run", "land-batch", "gc", "child-create", "review", "probe", "stage", "recast", "status"):
@@ -1115,6 +1118,23 @@ assert _matches_locked_slice(sys.argv[2], 'run', 'v9', 'v9', sys.argv[3])
             self.assertEqual(self.decision(f"{run} --note '$SECRET_DIR/x'", identity=self.lock), "allow")
             self.assertEqual(self.decision(f"{review} --prompt '$SECRET_DIR/x'"), "allow")
             self.assertEqual(self.decision(f"{review} --prompt ~/.ssh/id_rsa"), "deny")
+
+    def test_bbx_host_guard_checks_interpreter_and_script_entry_paths(self):
+        (self.root / ".ssh").mkdir()
+        (self.root / "python3").symlink_to(shutil.which("python3") or "/usr/bin/python3")
+        traversing_script = f"~/.ssh/../{self.script.relative_to(self.root)}"
+        for invocation in (f"status {shlex.quote(str(self.repo))}", "run --help", "merge-main --help"):
+            for identity in ("Root request", self.lock):
+                self.assertEqual(self.decision(f"{self.command} {invocation}", identity=identity), "allow")
+                for prefix in (
+                    traversing_script,
+                    f"python3 -B {traversing_script}",
+                    f"~/.ssh/../python3 -B {shlex.quote(str(self.script))}",
+                ):
+                    with self.subTest(prefix=prefix, invocation=invocation, identity=identity):
+                        self.assertEqual(self.pre_tool_use(f"{prefix} {invocation}", identity=identity), {
+                            "decision": "deny", "reason": "SUBAGENT_GUARD_DENY: Command touches a protected path.",
+                        })
 
     def test_locked_bbx_keeps_only_existing_file_operand_roots(self):
         self.wt.rmdir()

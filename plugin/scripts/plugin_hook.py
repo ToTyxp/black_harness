@@ -20,7 +20,7 @@ from guards.policy import (
 )
 from guards.shell_guard import (
     autopilot_command_policy, expand_path, host_command_denial,
-    is_trusted_bbx_help_command, is_trusted_coordinator_bbx_command, locked_bbx_command_denial,
+    is_trusted_coordinator_bbx_command, locked_bbx_command_denial,
     path_forms, sensitive_path,
 )
 from guards.shell_guard import host_removal as _host_removal
@@ -180,10 +180,6 @@ def handle_pre_tool_use(payload: dict) -> None:
     if sensitive_path(raw_cwd, "", protected) or any(sensitive_path(p, raw_cwd, protected) for p in paths):
         reason = "Tool touches a protected path."
     elif tool_name == "run_command":
-        if (not non_root or (lock and lock.get("role") in {"worker", "reviewer", "squad_lead"})) and (
-            is_trusted_bbx_help_command(command, raw_cwd)
-        ):
-            emit_json_and_exit({"decision": "allow"})
         if non_root:
             reason = locked_bbx_command_denial(command, raw_cwd, lock)
         if not reason:

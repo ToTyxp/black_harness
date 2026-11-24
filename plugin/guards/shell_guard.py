@@ -233,32 +233,38 @@ def _literal_words(source, home):
     return words
 
 
-def _trusted_bbx_argv(source, cwd, home):
+def _trusted_bbx_invocation(source, cwd, home) -> tuple[list[str], list[str]]:
     words = _literal_words(source, home)
     if not words:
-        return []
+        return [], []
+    entry_paths = []
     program = Path(words[0])
     if _PYTHON.fullmatch(program.name):
         if "/" in words[0] and os.path.realpath(os.path.join(cwd, words[0])) not in {
             os.path.realpath(path) for path in ("/usr/bin/python3", shutil.which(program.name) or "/usr/bin/python3")
         }:
-            return []
+            return [], []
+        entry_paths.append(words[0])
         words = words[1:]
         while words and re.fullmatch(r"-[BEISs]+", words[0]):
             words = words[1:]
         if words[:1] == ["--"]:
             words = words[1:]
     elif "/" not in words[0]:
-        return []
+        return [], []
     if not words or not words[0] or words[0].startswith("-"):
-        return []
+        return [], []
     try:
         script = Path(cwd, words[0]).resolve(strict=True)
     except (OSError, RuntimeError):
-        return []
+        return [], []
     if script.is_file() and script in trusted_bbx_scripts(home):
-        return ["bbx.py", *words[1:]]
-    return []
+        return ["bbx.py", *words[1:]], [*entry_paths, words[0]]
+    return [], []
+
+
+def _trusted_bbx_argv(source, cwd, home):
+    return _trusted_bbx_invocation(source, cwd, home)[0]
 
 
 def _gc_applies(args):
@@ -480,14 +486,16 @@ def unsafe_rm(args, cwd, root) -> bool:
 
 def host_command_denial(source, raw_cwd, protected, non_root, *, home=None) -> str:
     resolved_home = Path.home() if home is None else home
-    trusted_argv = _trusted_bbx_argv(source, raw_cwd, resolved_home)
+    trusted_argv, entry_paths = _trusted_bbx_invocation(source, raw_cwd, resolved_home)
     if is_bbx_help_argv(trusted_argv):
+        if any(sensitive_path(home_path(path, resolved_home), raw_cwd, protected) for path in entry_paths):
+            return "Command touches a protected path."
         return ""
     if len(trusted_argv) > 1:
         script, subcommand, *args = trusted_argv
         selected, positionals = parse_bbx_subcommand_args(subcommand, args)
         if selected is not None:
-            paths = [selected[opt] for opt in BBX_FILE_OPTIONS & selected.keys()]
+            paths = entry_paths + [selected[opt] for opt in BBX_FILE_OPTIONS & selected.keys()]
             if BBX_SUBCOMMANDS[subcommand].repo and positionals:
                 paths.append(positionals[0])
             if any(sensitive_path(home_path(path, resolved_home), raw_cwd, protected) for path in paths):
