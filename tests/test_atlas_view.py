@@ -70,6 +70,109 @@ vm.runInThisContext(fs.readFileSync(process.argv[1], 'utf8'));
 const atlas = window.BBXAtlas;
 """
 
+ATLAS_DOM = r"""
+function rect(left, top, width, height) {
+  return { left, top, width, height, right: left + width, bottom: top + height };
+}
+
+class Element {
+  constructor(tagName) {
+    this.tagName = tagName;
+    this.className = '';
+    this.attributes = new Map();
+    this.children = [];
+    this.listeners = new Map();
+    this.style = {};
+    this.ownerDocument = doc;
+    this.classList = {
+      contains: (name) => this.className.split(' ').includes(name),
+      toggle: (name, force) => {
+        const classes = new Set(this.className.split(' ').filter(Boolean));
+        if (force) classes.add(name);
+        else classes.delete(name);
+        this.className = [...classes].join(' ');
+      },
+    };
+  }
+
+  append(...children) {
+    for (const child of children) {
+      if (child instanceof Element) {
+        if (child.tagName === '#fragment') {
+          this.append(...child.children);
+          continue;
+        }
+        child.parent = this;
+      }
+      this.children.push(child);
+    }
+  }
+
+  replaceChildren(...children) {
+    this.children = [];
+    this.append(...children);
+  }
+
+  get childElementCount() {
+    return this.children.filter((child) => child instanceof Element).length;
+  }
+
+  get textContent() {
+    return this.children.map((child) => child instanceof Element ? child.textContent : child).join('');
+  }
+
+  set textContent(value) { this.replaceChildren(String(value)); }
+  setAttribute(name, value) { this.attributes.set(name, String(value)); }
+  addEventListener(name, listener) { this.listeners.set(name, listener); }
+
+  dispatch(name) {
+    let stopped = false;
+    const event = { stopPropagation() { stopped = true; } };
+    for (let element = this; element; element = element.parent) {
+      element.listeners.get(name)?.(event);
+      if (stopped || name !== 'click') break;
+    }
+  }
+
+  getBoundingClientRect() {
+    if (this.classList.contains('bbx-atlas-row')) {
+      const rows = this.parent.children;
+      const index = rows.indexOf(this);
+      const top = rows.slice(0, index + 1).reduce(
+        (y, row) => y + (parseInt(row.style.marginTop, 10) || 0), index * 48,
+      );
+      return rect(0, top, 600, 48);
+    }
+    if (this.classList.contains('bbx-atlas-wrap')) {
+      return rect(48, this.parent.getBoundingClientRect().top, 542, 48);
+    }
+    if (this.tagName === 'button') {
+      const { left, top } = this.parent.getBoundingClientRect();
+      return rect(left + this.parent.children.indexOf(this) * 110, top + 8, 95, 32);
+    }
+    return rect(0, 0, 600, 480);
+  }
+}
+
+const doc = {
+  createElement: (tag) => new Element(tag),
+  createElementNS: (_, tag) => new Element(tag),
+  createDocumentFragment: () => new Element('#fragment'),
+};
+
+function byClass(name, root = host) {
+  return root.children.filter((child) => child instanceof Element).flatMap((child) => [
+    ...(child.classList.contains(name) ? [child] : []), ...byClass(name, child),
+  ]);
+}
+
+const host = new Element('div');
+const renderedText = (name, root) => byClass(name, root).map((element) => element.textContent);
+const summary = () => renderedText('bbx-atlas-summary').join('');
+const pillFor = (label) => byClass('bbx-atlas-pill').find((pill) =>
+  renderedText('bbx-atlas-name', pill)[0] === label);
+"""
+
 
 class RendererTests(unittest.TestCase):
     def node(self, script):
@@ -78,6 +181,9 @@ class RendererTests(unittest.TestCase):
             input=json.dumps(SAMPLE), capture_output=True, text=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def dom(self, script):
+        self.node(ATLAS_DOM + script)
 
     def test_renderer_loads_without_document(self):
         self.node("""
@@ -140,6 +246,124 @@ Object.defineProperty(window, 'BBXAtlas', {
 globalThis.document = { getElementById: (id) => id };
 vm.runInThisContext(scripts[0][1]);
 assert.ok(rendered);
+""")
+
+    def test_hybrid_drift_uses_legacy_node_counts_when_totals_are_missing(self):
+        self.dom(r"""
+delete graph.source_mode;
+const [capture, publisher, lead] = graph.nodes;
+publisher.unmapped = true;
+publisher.tag = '发布组件';
+atlas.render(host, graph);
+
+const outline = byClass('bbx-atlas-outline');
+assert.equal(outline.length, 1);
+assert.equal(outline[0].parent.textContent, '未登记');
+assert.match(host.children[0].textContent, /\.bbx-atlas-pill\.unmapped\s*\{\s*border-style:\s*dashed/);
+const capturePill = pillFor(capture.label);
+const publisherPill = pillFor(publisher.label);
+assert.ok(capturePill.classList.contains('unmapped'));
+assert.ok(publisherPill.classList.contains('unmapped'));
+assert.ok(!pillFor(lead.label).classList.contains('unmapped'));
+assert.deepEqual(renderedText('bbx-atlas-tag', capturePill), ['未登记']);
+assert.deepEqual(renderedText('bbx-atlas-tag', publisherPill), ['发布组件 · 未登记']);
+const overview = '4 层 · 已登记 10 个 · 未登记 2 个 · 15 条连线 · 已剪除 1 条失效登记';
+assert.equal(summary(), overview);
+
+publisherPill.dispatch('mouseenter');
+assert.equal(byClass('bbx-atlas-focus-name')[0].textContent, publisher.label);
+assert.match(renderedText('bbx-atlas-details')[0], /未登记新模块 · 尚未登记职责边界/);
+publisherPill.dispatch('mouseleave');
+assert.equal(summary(), overview);
+""")
+
+    def test_hybrid_without_drift_hides_legend_item(self):
+        self.dom("""
+graph.nodes[0].unmapped = false;
+graph.nodes[0].tag = '采集';
+graph.registered_count = '20';
+graph.unmapped_count = 0;
+graph.pruned_count = 0;
+atlas.render(host, graph);
+
+assert.equal(byClass('bbx-atlas-legend').length, 1);
+assert.equal(byClass('bbx-atlas-outline').length, 0);
+assert.equal(byClass('unmapped').length, 0);
+assert.deepEqual(renderedText('bbx-atlas-tag', pillFor(graph.nodes[0].label)), ['采集']);
+assert.equal(summary(), '4 层 · 已登记 12 个 · 未登记 0 个 · 15 条连线');
+""")
+
+    def test_hybrid_reports_totals_and_folded_modules_on_a_capped_graph(self):
+        self.dom("""
+graph.layers = graph.layers.slice(0, 1);
+graph.nodes = Array.from({ length: 24 }, (_, index) => ({
+  id: String(index), label: '模块 ' + index, layer: 'L0',
+  tag: index >= 7 ? '未登记' : '', unmapped: index >= 7,
+}));
+graph.edges = [];
+graph.registered_count = 9;
+graph.unmapped_count = 22;
+atlas.render(host, graph);
+
+assert.equal(byClass('bbx-atlas-pill').length, 24);
+assert.equal(byClass('unmapped').length, 17);
+assert.equal(byClass('bbx-atlas-outline').length, 1);
+assert.deepEqual(renderedText('bbx-atlas-tag', pillFor('模块 7')), ['未登记']);
+assert.equal(summary(), '1 层 · 已登记 9 个 · 未登记 22 个 · 0 条连线 · 已剪除 1 条失效登记' +
+  ' · 另有 5 个未登记已折叠（可运行 /bbx-map 查看）（图内展示 24 个）');
+""")
+
+    def test_code_only_describes_discovery_without_drift_styling(self):
+        self.dom(r"""
+graph.source_mode = 'code_only';
+graph.nodes.forEach((node) => { node.unmapped = true; });
+const [capture, publisher, lead] = graph.nodes;
+publisher.tag = '未登记';
+lead.tag = '编队入口';
+lead.only_does = '仅登记时展示的职责';
+graph.unmapped_count = 27;
+atlas.render(host, graph);
+
+assert.equal(byClass('bbx-atlas-outline').length, 0);
+assert.equal(byClass('unmapped').length, 0);
+assert.deepEqual(renderedText('bbx-atlas-tag', pillFor(capture.label)), ['自动发现']);
+assert.deepEqual(renderedText('bbx-atlas-tag', pillFor(publisher.label)), ['自动发现']);
+assert.equal(pillFor(publisher.label).title, publisher.label + ' · 自动发现');
+assert.deepEqual(renderedText('bbx-atlas-tag', pillFor(lead.label)), ['编队入口']);
+assert.equal(summary(), '4 层 · 自动发现 27 个 · 15 条连线 · 未读取到模块登记');
+
+pillFor(lead.label).dispatch('click');
+assert.equal(byClass('bbx-atlas-focus-name')[0].textContent, lead.label);
+assert.match(renderedText('bbx-atlas-details')[0], /自动发现模块 · 尚未登记职责边界/);
+assert.doesNotMatch(renderedText('bbx-atlas-details')[0], /仅登记时展示的职责/);
+pillFor(lead.label).dispatch('click');
+
+graph.unmapped_count = 0;
+atlas.render(host, graph);
+assert.equal(summary(), '4 层 · 自动发现 12 个 · 15 条连线 · 未读取到模块登记');
+""")
+
+    def test_doc_only_shows_registration_and_documented_responsibilities(self):
+        self.dom(r"""
+graph.source_mode = 'doc_only';
+graph.edges = [];
+graph.layers = graph.layers.slice(0, 1);
+graph.nodes = graph.nodes.slice(0, 2);
+const [capture, publisher] = graph.nodes;
+capture.tag = '采集';
+publisher.only_does = '打包插件';
+publisher.never_does = '修改模块';
+graph.registered_count = 3;
+graph.unmapped_count = 1;
+atlas.render(host, graph);
+
+assert.equal(byClass('bbx-atlas-outline').length, 0);
+assert.equal(byClass('unmapped').length, 0);
+assert.deepEqual(renderedText('bbx-atlas-tag', pillFor(capture.label)), ['采集']);
+assert.equal(summary(), '1 层 · 已登记 3 个 · 仅文档视图');
+
+pillFor(publisher.label).dispatch('click');
+assert.match(renderedText('bbx-atlas-details')[0], /只管：打包插件 ｜ 不管：修改模块/);
 """)
 
 

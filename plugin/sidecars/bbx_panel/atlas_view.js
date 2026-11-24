@@ -313,21 +313,30 @@ function bbxAtlasModule() {
     const mark = (kind, pulse = false) =>
       el('span', `bbx-atlas-dot bbx-atlas-${kind}${pulse ? ' bbx-atlas-pulse' : ''}`);
 
+    const nodes = graph?.nodes || [];
+    const sourceMode = graph?.source_mode || 'hybrid';
+    const isCodeOnly = sourceMode === 'code_only';
+    const isDocOnly = sourceMode === 'doc_only';
+    const isHybrid = !isCodeOnly && !isDocOnly;
+    const shownUnmapped = nodes.filter((node) => node.unmapped).length;
+    const shownRegistered = nodes.length - shownUnmapped;
+    const registeredCount = Number.isInteger(graph?.registered_count) ? graph.registered_count : shownRegistered;
+    const unmappedCount = Number.isInteger(graph?.unmapped_count) ? graph.unmapped_count : shownUnmapped;
+
     const style = doc.createElement('style');
     style.textContent = css;
     const shell = el('div', 'bbx-atlas');
     root.replaceChildren(style, shell);
     const header = el('div', 'bbx-atlas-header');
-    const hasNodes = Boolean(graph?.nodes?.length);
-    if (hasNodes) {
+    if (nodes.length) {
       const legend = el('div', 'bbx-atlas-legend');
       const keys = [
         ['上游', el('i', 'bbx-atlas-line bbx-atlas-up')],
         ['下游', el('i', 'bbx-atlas-line bbx-atlas-down')],
         ['近期改动', mark('hot')],
         ['编队在途', mark('squad', true)],
-        ['未登记', el('i', 'bbx-atlas-outline')],
       ];
+      if (isHybrid && unmappedCount > 0) keys.push(['未登记', el('i', 'bbx-atlas-outline')]);
       for (const [label, symbol] of keys) {
         const item = doc.createElement('span');
         item.append(symbol, label);
@@ -347,7 +356,7 @@ function bbxAtlasModule() {
       header.append(button);
     }
     if (header.childElementCount) shell.append(header);
-    if (!hasNodes) {
+    if (!nodes.length) {
       shell.append(el('div', 'bbx-atlas-empty', '当前仓库没有可识别的代码模块'));
       return;
     }
@@ -374,7 +383,7 @@ function bbxAtlasModule() {
     stage.append(lanes, wires, layers);
     shell.append(stage, hud);
 
-    const byId = new Map(graph.nodes.map((node) => [node.id, node]));
+    const byId = new Map(nodes.map((node) => [node.id, node]));
     const pills = new Map();
     const indices = layerIndex(graph);
     const counts = corridorCounts(graph);
@@ -403,16 +412,16 @@ function bbxAtlasModule() {
     };
     mounts.set(root, mount);
 
-    for (const node of graph.nodes) {
+    for (const node of nodes) {
       const pill = el('button', 'bbx-atlas-pill');
       pill.type = 'button';
-      pill.title = node.tag && node.tag !== node.label ? `${node.label} · ${node.tag}` : node.label;
-      pill.classList.toggle('unmapped', node.unmapped);
+      const tag = isCodeOnly && (!node.tag || node.tag === '未登记') ? '自动发现' : node.tag;
+      const unmapped = isHybrid && node.unmapped;
+      pill.title = tag && tag !== node.label ? `${node.label} · ${tag}` : node.label;
+      pill.classList.toggle('unmapped', unmapped);
       pill.classList.toggle('bbx-atlas-pulse', Boolean(node.active_goal));
       const sub = el('span', 'bbx-atlas-sub');
-      const tagText = node.unmapped
-        ? (node.tag && node.tag !== '未登记' ? `${node.tag} · 未登记` : '未登记')
-        : node.tag;
+      const tagText = unmapped ? (tag && tag !== '未登记' ? `${tag} · 未登记` : '未登记') : tag;
       sub.append(el('span', 'bbx-atlas-tag bbx-atlas-clip', tagText));
       if (node.active_goal || node.hot) {
         const marks = el('span', 'bbx-atlas-marks');
@@ -432,17 +441,32 @@ function bbxAtlasModule() {
       rows[indices.get(node.layer)].wrap.append(pill);
     }
 
+    const visibleLayers = rows.length;
+    let summary;
+    if (isCodeOnly) {
+      summary = `${visibleLayers} 层 · 自动发现 ${unmappedCount || byId.size} 个 · ${graph.edges.length} 条连线 · 未读取到模块登记`;
+    } else if (isDocOnly) {
+      summary = `${visibleLayers} 层 · 已登记 ${registeredCount} 个 · 仅文档视图`;
+    } else {
+      summary = `${visibleLayers} 层 · 已登记 ${registeredCount} 个 · 未登记 ${unmappedCount} 个 · ${graph.edges.length} 条连线`;
+      if (graph.pruned_count > 0) summary += ` · 已剪除 ${graph.pruned_count} 条失效登记`;
+      if (unmappedCount > shownUnmapped) {
+        summary += ` · 另有 ${unmappedCount - shownUnmapped} 个未登记已折叠（可运行 /bbx-map 查看）`;
+      }
+      if (registeredCount > shownRegistered) summary += `（图内展示 ${byId.size} 个）`;
+    }
+
     function renderHud(focus, traced) {
       if (!focus) {
-        hud.replaceChildren(el('div', 'bbx-atlas-summary',
-          `${rows.length} 层 · ${byId.size} 个存活模块 · ${graph.edges.length} 条连线 · 已自动剪除 ${graph.pruned_count} 条失效登记`));
+        hud.replaceChildren(el('div', 'bbx-atlas-summary', summary));
         return;
       }
       const node = byId.get(focus);
       const details = el('div', 'bbx-atlas-details');
       const scope = el('div', 'bbx-atlas-clip');
-      const responsibilities = node.unmapped ? '未登记新目录 · 已按目录与引用自动纳入地图'
-        : `只管：${node.only_does || '—'} ｜ 不管：${node.never_does || '—'}`;
+      let responsibilities = `只管：${node.only_does || '—'} ｜ 不管：${node.never_does || '—'}`;
+      if (isCodeOnly) responsibilities = '自动发现模块 · 尚未登记职责边界';
+      else if (isHybrid && node.unmapped) responsibilities = '未登记新模块 · 尚未登记职责边界';
       scope.title = node.label + ' · ' + responsibilities;
       scope.append(el('span', 'bbx-atlas-focus-name', node.label), responsibilities);
       const meta = el('div', 'bbx-atlas-meta');
