@@ -73,14 +73,24 @@ class V9PromptContractTests(unittest.TestCase):
 
     def test_batch_acceptance_is_proportionate_to_the_changes(self):
         principle = "影响面决定验收范围，仓库门禁决定执行方式"
+        full_repo_triggers = (
+            "改动全局依赖或锁文件、构建或工具链配置、测试框架配置、核心运行时基础设施，"
+            "或影响面无法按模块或调用方收敛"
+        )
         for name in ("charter", "workflows"):
             doc = self.docs[name]
             with self.subTest(prompt=PROMPTS[name]):
                 self.assertIn("按变更面做相称验收", doc)
                 self.assertIn(principle, doc)
                 self.assertIn("高风险批次加一次整批 `bbx.py review`", doc)
+                self.assertIn(
+                    "整批基线通过验收后，审查修正或后续局部补丁只重跑本次修补的增量 diff 所影响的测试",
+                    doc,
+                )
                 self.assertNotRegex(
-                    doc, r"多切片合流(?:时)?[，、 ]*(?:均|一律|都|必须|须|要|需|应)*(?:跑|运行|执行|做)?全仓",
+                    doc,
+                    r"(?:顶层公共守卫|多切片合流)(?:时)?[，、 ]*(?:均|一律|都|必须|须|要|需|应)*"
+                    r"(?:跑|运行|执行|做)?全仓",
                 )
                 after_merge = doc.partition("bbx.py merge-main")[2]
                 self.assertRegex(
@@ -90,7 +100,7 @@ class V9PromptContractTests(unittest.TestCase):
                 )
 
         workflows = self.docs["workflows"]
-        self.assertIn("在最终子分支 HEAD 验收", workflows)
+        self.assertIn("在最终子分支 HEAD 验收，同时符合多档判据时选覆盖范围最大的一档", workflows)
         self.assertRegex(workflows, r"`git rebase main`[^\n]+与主干新提交的重叠影响[^\n]+重跑相称验收")
         tiers = (
             ("第一档（局部 / 增量验收）", (
@@ -99,12 +109,13 @@ class V9PromptContractTests(unittest.TestCase):
                 "单切片且合流后 HEAD 未再改动", "沿用宿主刚通过且仍适用的切片验测结果",
             )),
             ("第二档（受影响子域验收）", (
-                "业务域内共享契约", "模块间接口", "跨模块调用", "受影响子域与上游调用方",
-                "相关单测、类型检查、门禁、构建和适用的 E2E", "按依赖关系筛选测试时须覆盖受影响调用方",
+                "业务域内共享契约", "模块间接口", "跨模块调用",
+                "公共目录或守卫模块的改动，能界定实际调用方和受影响测试时归本档",
+                "仅运行受影响子域与上游调用方的相关单测、类型检查、门禁、构建和适用的 E2E",
             )),
             ("第三档（全仓验收）", (
-                "全局公共底层包", "全局依赖", "构建或工具链配置", "顶层公共守卫", "影响面无法按模块收敛",
-                "全仓单测、门禁、构建和适用的 E2E", "即使仓库提供增量门禁，也须升级到全仓覆盖",
+                f"仅在{full_repo_triggers}时，运行全仓单测、门禁、构建和适用的 E2E",
+                "即使仓库提供增量门禁，也须升级到全仓覆盖",
             )),
         )
         for title, tokens in tiers:
@@ -115,11 +126,24 @@ class V9PromptContractTests(unittest.TestCase):
 
         charter = self.docs["charter"]
         self.assertIn(f"{principle}，完整判据见 `WORKFLOWS.md`", charter)
-        self.assertRegex(
+        self.assertIn("局部改动走增量验收", charter)
+        self.assertIn(
+            "共享契约、公共目录、守卫模块或跨模块改动，能界定实际调用方和受影响测试时，"
+            "验收受影响子域与上游调用方",
             charter,
-            r"局部改动走增量验收[^。\n]*验收受影响子域。[^。\n]*全局公共底层包、全局依赖、"
-            r"构建或工具链配置、顶层公共守卫[^。\n]*影响面无法收敛时才跑全仓",
         )
+        self.assertIn(f"仅在{full_repo_triggers}时跑全仓", charter)
+
+    def test_code_review_verification_follows_the_reviewed_diff(self):
+        review = self.docs["code_review"]
+        rule = next((line for line in review.splitlines() if line.startswith("1. **实证优先**")), "")
+        for token in (
+            "默认仅运行与待审差异直接相关的测试、CLI 或构建检查",
+            "在 `.task-tmp/` 编写并运行与待审差异直接相关的最小复现探针",
+            "仅当待审差异触及全局依赖、构建或工具链配置、发布脚本，或影响面无法按模块或调用方收敛时，"
+            "才可扩大到全仓测试套件或完整自检脚本",
+        ):
+            self.assertIn(token, rule)
 
     def test_plan_delegates_batch_acceptance_to_workflows(self):
         plan = self.docs["plan"]
