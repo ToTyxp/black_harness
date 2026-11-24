@@ -169,7 +169,7 @@ def _interface_line(interface):
     return f"  - {_code_span(interface['signature'])} · {_code_span(location)}"
 
 
-def _render_markdown(layers, modules, outgoing, reminders, diagnostics):
+def _render_markdown(layers, modules, outgoing, reminders, diagnostics, *, source_mode):
     lines = ["# 黑盒拓扑与公开接口"]
     labels = {module["id"]: module["label"] for module in modules}
     by_layer = defaultdict(list)
@@ -197,7 +197,8 @@ def _render_markdown(layers, modules, outgoing, reminders, diagnostics):
         lines.append(f"- `openspec/atlas.md` {present[diagnostics['legacy_atlas_md']]}")
         lines.append(f"- 失效登记 {diagnostics['pruned_count']} 个")
         unmapped = ", ".join(_code_span(labels[mid]) for mid in diagnostics["unmapped_modules"])
-        lines.append(f"- 未登记模块 {unmapped or '无'}")
+        label = "自动发现模块（未登记）" if source_mode == "code_only" else "未登记模块"
+        lines.append(f"- {label} {unmapped or '无'}")
     return "\n".join(lines) + "\n"
 
 
@@ -220,7 +221,7 @@ def inspect_workspace_atlas(
     if refresh and root is not None:
         atlas._label(root, rows, force=True)
     scan = atlas._scan_code(root, include_metadata=False) if root is not None else None
-    nodes, members, raw_edges, _, pruned_count = atlas._atlas_topology(root, rows, scan)
+    nodes, members, raw_edges, _, pruned_count, _ = atlas._atlas_topology(root, rows, scan)
     incoming, outgoing = atlas._neighbors(raw_edges)
     ordered = atlas._layout(nodes, raw_edges)
     layers = [{"id": f"L{index}", "label": label, "why": "", "ai_named": False}
@@ -244,13 +245,15 @@ def inspect_workspace_atlas(
         "unmapped_modules": sorted(mid for mid, node in nodes.items() if node["unmapped"]) if diagnose else [],
         "pruned_count": pruned_count if diagnose else 0,
     }
+    source_mode = "doc_only" if scan is None else "hybrid" if rows else "code_only"
     return {
         "ok": True,
-        "source_mode": "doc_only" if scan is None else "hybrid" if rows else "code_only",
+        "source_mode": source_mode,
         "layers": layers,
         "modules": modules,
         "edges": edges,
         "reuse_reminders": reminders,
         "diagnostics": diagnostics,
-        "markdown": _render_markdown(layers, modules, outgoing, reminders, diagnostics if diagnose else None),
+        "markdown": _render_markdown(layers, modules, outgoing, reminders, diagnostics if diagnose else None,
+                                     source_mode=source_mode),
     }

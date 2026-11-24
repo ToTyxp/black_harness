@@ -280,6 +280,13 @@ class AtlasGraphTests(unittest.TestCase):
         self.assertEqual({label: node["path"] for label, node in self.nodes(graph).items()},
                          {"portal": "app/", "billing": "app/billing/"})
 
+    def test_mixed_unit_split_preserves_existing_keys_and_unclaimed_members(self):
+        units = {"outside/": {"outside/entry.py", "pkg/worker.py"}, "pkg/": {"pkg/core.py"}}
+        boundaries = bbx_atlas._split_mixed_units(units, {"pkg": "registered"})
+        self.assertEqual(units, {"outside/": {"outside/entry.py"}, "pkg/": {"pkg/core.py"},
+                                 "pkg/worker.py": {"pkg/worker.py"}})
+        self.assertEqual(boundaries, {"outside/": None, "pkg/": "pkg", "pkg/worker.py": "pkg"})
+
     def test_deepest_exclusive_claim_beats_matching_words_in_child_paths(self):
         billing = {"app/api/billing/orders/handler.py", "app/api/billing/reports/summary.py"}
         self.track(dict.fromkeys({"app/layout/start.py"} | billing, "def run(): pass\n"))
@@ -300,6 +307,13 @@ class AtlasGraphTests(unittest.TestCase):
         self.assertEqual(graph["pruned_count"], 0)
         self.assertEqual({node["path"] for node in graph["nodes"]}, {"src/a/", "src/b/", "src/z/"})
         self.assertTrue(all(node["unmapped"] for node in graph["nodes"]))
+
+        self.track({"isolated/owner.py": ""})
+        rows[0]["only_does"] = "`isolated/owner.py`"
+        graph = self.graph(rows)
+        self.assertEqual(self.nodes(graph)["writer"]["path"], "isolated/")
+        self.assertEqual({node["path"] for node in graph["nodes"] if node["unmapped"]},
+                         {"src/a/", "src/b/", "src/z/"})
 
     def test_promoted_parent_path_does_not_activate_for_child_module_files(self):
         self.track({"app/dashboard/screen.ts": "", "app/settings/page.ts": "", "app/api/billing/route.ts": ""})
@@ -465,6 +479,46 @@ execFile('python', [pathForScript()]);
         self.track({"index.mjs": "import './render.mjs'", "render.mjs": ""})
         self.assertEqual([n["path"] for n in self.graph()["nodes"]], ["index.mjs"])
 
+    def test_unmapped_routes_and_nested_packages_fold_to_local_roots(self):
+        expected = {
+            "features": {"features/[runId]/route.py", "features/(group)/details/page.py",
+                         "features/(group)/(nested)/audit/route.py"},
+            "[root]": {"[root]/entry.py"},
+            "pkg": {"pkg/core/worker.py", "pkg/utils/format.py"},
+            "pkg/nested": {"pkg/nested/api/one.py", "pkg/nested/storage/two.py"},
+            "rust": {"rust/bin/main.rs", "rust/src/lib.rs"},
+            "go": {"go/server/main.go", "go/worker/tool.go"},
+            "loose": {"loose/one.py"},
+            "outside": {"outside/two.py"},
+            "root": {"root.py"},
+        }
+        sources = dict.fromkeys(set().union(*expected.values()), "")
+        sources.update({"package.json": "{}", "pkg/package.json": "{}", "pkg/nested/pyproject.toml": "",
+                        "rust/Cargo.toml": "", "go/go.mod": ""})
+        self.track(sources)
+        graph = self.graph()
+        self.assertEqual({node["label"] for node in graph["nodes"]}, expected.keys())
+        self.assertEqual(graph["registered_count"], 0)
+        self.assertEqual(graph["unmapped_count"], len(expected))
+        scan = bbx_atlas._scan_code(self.workspace, include_metadata=False)
+        nodes, members, *_ = bbx_atlas._atlas_topology(self.workspace, [], scan)
+        self.assertEqual({nodes[mid]["label"]: paths for mid, paths in members.items()}, expected)
+
+    def test_unmapped_folds_do_not_merge_into_claimed_directory_keys(self):
+        expected = {"known": {"pkg/entry.py"}, "pkg/(group)": {"pkg/(group)/route.py"},
+                    "pkg/isolated": {"pkg/isolated/work.py"},
+                    "pkg/nested": {"pkg/nested/src/tool.py", "pkg/nested/bin/main.py"}}
+        sources = dict.fromkeys(set().union(*expected.values()), "def run(): pass\n")
+        sources.update({"pkg/package.json": "{}", "pkg/nested/package.json": "{}"})
+        self.track(sources)
+        self.write("ARCHITECTURE.md", "| known | `pkg/entry.py` | none | local |\n")
+        rows = bbx_ctl.parse_workspace_atlas(str(self.workspace))
+        graph = self.graph(rows)
+        self.assertEqual(self.nodes(graph)["known"]["path"], "pkg/")
+        self.assertEqual(graph["registered_count"], 1)
+        self.assertEqual(graph["unmapped_count"], 3)
+        self.assertEqual(self.module_files(), expected)
+
     def test_limit_folds_smallest_unregistered_units_with_relative_paths(self):
         self.track({"a.py": "", "b.py": "", **{f"many/d{i:02}/entry.py": "" for i in range(ATLAS_MAX_NODES + 8)}})
         graph = self.graph([{"module_id": "a", "only_does": "`a.py`"}])
@@ -482,11 +536,27 @@ execFile('python', [pathForScript()]);
         self.assertEqual({n["path"] for n in graph["nodes"]}, {p + "/" for p in packages})
         self.assertTrue(all(not n["unmapped"] for n in graph["nodes"]))
 
+    def test_panel_totals_and_cli_diagnostics_preserve_unmapped_units_beyond_limit(self):
+        packages = {f"pkg{i}": [] for i in range(ATLAS_MAX_NODES)}
+        rows = self.modules(packages)
+        self.track({"outside/loose.py": ""})
+        self.write("ARCHITECTURE.md", "\n".join(f"| {name} | `{name}/` | none | local |" for name in packages))
+        graph = self.graph(rows)
+        self.assertEqual(len(graph["nodes"]), ATLAS_MAX_NODES)
+        self.assertTrue(all(not node["unmapped"] for node in graph["nodes"]))
+        self.assertEqual(graph["registered_count"], ATLAS_MAX_NODES)
+        self.assertEqual(graph["unmapped_count"], 1)
+        diagnose = self.cli_diagnose()
+        self.assertEqual(diagnose["diagnostics"]["unmapped_modules"], ["unmapped:outside/"])
+        self.assertIn("- 未登记模块 `outside`", diagnose["markdown"])
+
     def test_limit_folds_registered_units_when_no_free_cluster_remains(self):
         rows = self.modules({f"pkg{i:02}": [] for i in range(ATLAS_MAX_NODES + 3)})
         graph = self.graph(rows)
         self.assertEqual(len(graph["nodes"]), bbx_atlas.MAX_NODES)
         self.assertTrue(all(not n["unmapped"] for n in graph["nodes"]))
+        self.assertEqual(graph["registered_count"], len(rows))
+        self.assertEqual(graph["unmapped_count"], 0)
 
     def test_doc_only_limits_registered_rows(self):
         rows = [{"module_id": f"module{i:02}"} for i in range(ATLAS_MAX_NODES + 1)]
@@ -494,6 +564,20 @@ execFile('python', [pathForScript()]);
             graph = self.graph(rows)
         self.assertEqual(graph["source_mode"], "doc_only")
         self.assertEqual(len(graph["nodes"]), bbx_atlas.MAX_NODES)
+        self.assertEqual(graph["registered_count"], len(rows))
+        self.assertEqual(graph["unmapped_count"], 0)
+
+    def test_empty_graph_has_zero_ownership_counts(self):
+        graph = bbx_atlas.build_atlas_graph("", [])
+        self.assertEqual(graph["registered_count"], 0)
+        self.assertEqual(graph["unmapped_count"], 0)
+
+    def test_code_only_cli_diagnostics_describe_automatic_discovery(self):
+        self.track({"outside/loose.py": ""})
+        result = self.cli_diagnose("--json")
+        self.assertEqual(result["source_mode"], "code_only")
+        self.assertEqual(result["diagnostics"]["unmapped_modules"], ["unmapped:outside/"])
+        self.assertIn("- 自动发现模块（未登记） `outside`", result["markdown"])
 
     def test_interface_inventory_uses_uncapped_ownership_and_unreduced_edges(self):
         adjacency = {"front": ["middle", "end"], "middle": ["end"], "end": ["deep"], "deep": []}
@@ -706,6 +790,13 @@ raise RuntimeError("source must never execute")
             [sys.executable, "-B", str(SCRIPTS / "bbx_atlas.py"), command, "--workspace", str(self.workspace), *options],
             text=True, timeout=8,
         )
+
+    def cli_diagnose(self, *options):
+        runtime = SCRIPTS.parent / "runtime" / "bbx.py"
+        return json.loads(subprocess.check_output(
+            [sys.executable, "-B", str(runtime), "atlas", str(self.workspace), "--diagnose", *options],
+            text=True, timeout=8,
+        ))
 
     @contextmanager
     def workers(self):

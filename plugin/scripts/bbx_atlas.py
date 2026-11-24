@@ -32,12 +32,14 @@ JS_SUFFIXES = tuple(".js .mjs .cjs .ts .tsx .jsx".split())
 EXCLUDED_DIRS = frozenset("test tests __tests__ fixtures archive archived node_modules dist build .git".split())
 GENERIC_WORDS = frozenset("bbx plugin src lib pkg app main index".split()) | {ext[1:] for ext in CODE_SUFFIXES}
 PACKAGE_MARKERS = {"__init__.py", "index.js", "index.mjs", "index.ts", "main.mjs", "app.js"}
+SUBPACKAGE_MANIFESTS = {"package.json", "pyproject.toml", "Cargo.toml", "go.mod"}
 MAX_DEPTH = 5
 NAME_TIMEOUT = 180
 NAME_BACKOFF = 1800
 WORDS = re.compile(r"[/_.-]+")
 TICKS = re.compile(r"`([^`\n]+)`")
 HINT_SEPARATOR = re.compile(r"[\s,，、;；]+")
+ROUTE_SEGMENT = re.compile(r"\[.+\]|\(.+\)")
 TAG_SEPARATOR = re.compile(r"[，,、；;：:（(]")
 FORWARDED = re.compile(r"向\s*`[^`\n]+`\s*转发")
 BOUNDARY_PATH = re.compile(r"[^\s`，。；：、（）《》“”]+")
@@ -65,7 +67,10 @@ LOCK_FD_ENV = "BBX_ATLAS_LOCK_FD"
 
 
 def empty_graph(source_mode: str = "doc_only") -> Dict[str, Any]:
-    return {"layers": [], "nodes": [], "edges": [], "pruned_count": 0, "source_mode": source_mode}
+    return {
+        "layers": [], "nodes": [], "edges": [], "pruned_count": 0,
+        "registered_count": 0, "unmapped_count": 0, "source_mode": source_mode,
+    }
 
 
 def _git(workspace, *args):
@@ -794,8 +799,7 @@ def _row_claims(rows, tracked, by_name, directories):
     return exclusive_dirs, files, basenames, dead
 
 
-def _deepest_directory(path, directories):
-    directory = posixpath.dirname(path)
+def _deepest_directory(directory, directories):
     while directory and directory not in directories:
         directory = posixpath.dirname(directory)
     return directory or None
@@ -808,7 +812,7 @@ def _split_mixed_units(units, exclusive_dirs):
     for uid, paths in sorted(units.items()):
         groups = defaultdict(set)
         for path in paths:
-            groups[_deepest_directory(path, exclusive_dirs)].add(path)
+            groups[_deepest_directory(posixpath.dirname(path), exclusive_dirs)].add(path)
         if len(groups) == 1:
             unit_dirs[uid] = next(iter(groups))
             continue
@@ -818,8 +822,10 @@ def _split_mixed_units(units, exclusive_dirs):
             members = groups[directory]
             if directory:
                 key = directory + "/"
+            elif not _deepest_directory(posixpath.dirname(uid), exclusive_dirs):
+                key = uid
             else:
-                key = uid if _deepest_directory(uid, exclusive_dirs) is None else min(members)
+                key = min(members)
             if key in units:
                 key = min(members)
             units[key] = members
@@ -828,6 +834,8 @@ def _split_mixed_units(units, exclusive_dirs):
 
 
 def _match_rows(units, rows, exclusive_dirs, unit_dirs, explicit, fallback):
+    if not rows:
+        return {}, set()
     primary = {uid: _words(posixpath.basename(uid.rstrip("/"))) for uid in units}
     terms = {uid: set().union(*(_words(p) for p in members)) for uid, members in units.items()}
     candidates = []
@@ -862,8 +870,37 @@ def _match_rows(units, rows, exclusive_dirs, unit_dirs, explicit, fallback):
     return matches, claimed
 
 
-def _attach_rows(units, rows, tracked, *, limit=False):
-    units = {uid: paths.copy() for uid, paths in units.items()}
+def _consolidate_unmapped(units, claimed, tracked):
+    """Fold free route groups and subpackages without reusing claimed keys."""
+    free = units.keys() - claimed
+    if not free:
+        return
+    for uid in sorted(free):
+        parts = posixpath.dirname(uid).split("/")
+        group = next((i for i, part in enumerate(parts) if ROUTE_SEGMENT.fullmatch(part)), 0)
+        if not group:
+            continue
+        target = "/".join(parts[:group]) + "/"
+        if target not in claimed and all(path.startswith(target) for path in units[uid]):
+            units.setdefault(target, set()).update(units.pop(uid))
+
+    packages = set()
+    for path in tracked:
+        directory, filename = posixpath.split(path)
+        if directory and filename in SUBPACKAGE_MANIFESTS:
+            packages.add(directory)
+    if not packages:
+        return
+    for uid in sorted(units.keys() - claimed):
+        directory = posixpath.commonpath([posixpath.dirname(path) for path in units[uid]])
+        package = _deepest_directory(directory, packages)
+        if package:
+            target = package + "/"
+            if target != uid and target not in claimed:
+                units.setdefault(target, set()).update(units.pop(uid))
+
+
+def _attach_rows(units, rows, tracked):
     by_name, directories = _tracked_locations(tracked)
     exclusive_dirs, files, basenames, dead = _row_claims(rows, tracked, by_name, directories)
     unit_dirs = _split_mixed_units(units, exclusive_dirs)
@@ -890,11 +927,7 @@ def _attach_rows(units, rows, tracked, *, limit=False):
         display = display_paths.get(mid, uid)
         if display.endswith("/") and display != prefix and display.startswith(prefix):
             display_paths[mid] = prefix
-    if limit:
-        _limit_units(units, claimed)
-
-    nodes, members = _attached_nodes(units, rows, matches, display_paths)
-    return nodes, members, len(dead - matches.keys())
+    return matches, claimed, display_paths, len(dead - matches.keys())
 
 
 def _read_json(path):
@@ -1172,7 +1205,7 @@ def _scan_code(root, *, include_metadata=True):
 
 
 def _atlas_topology(root, parsed_rows, scan, *, limit=False):
-    """Return nodes, memberships, direct unit and file edges, and stale row count."""
+    """Return the topology, stale registration count, and totals before limiting."""
     rows = {}
     for row in parsed_rows:
         node = _row_node(row, root)
@@ -1183,14 +1216,21 @@ def _atlas_topology(root, parsed_rows, scan, *, limit=False):
             rows[mid][1].append(row)
     if scan is None:
         entries = list(rows.values())[:MAX_NODES] if limit else rows.values()
-        return {node["id"]: node for node, _ in entries}, {}, {}, {}, 0
-    tracked, units, file_edges, _ = scan
-    nodes, members, pruned = _attach_rows(units, rows, tracked, limit=limit)
-    return nodes, members, _unit_edges(file_edges, _ownership(members)), file_edges, pruned
+        counts = {"registered_count": len(rows), "unmapped_count": 0}
+        return {node["id"]: node for node, _ in entries}, {}, {}, {}, 0, counts
+    tracked, scanned_units, file_edges, _ = scan
+    units = {uid: paths.copy() for uid, paths in scanned_units.items()}
+    matches, claimed, display_paths, pruned = _attach_rows(units, rows, tracked)
+    _consolidate_unmapped(units, claimed, tracked)
+    counts = {"registered_count": len(matches), "unmapped_count": len(units) - len(matches)}
+    if limit:
+        _limit_units(units, claimed)
+    nodes, members = _attached_nodes(units, rows, matches, display_paths)
+    return nodes, members, _unit_edges(file_edges, _ownership(members)), file_edges, pruned, counts
 
 
 def _build_graph(root, parsed_rows, scan):
-    nodes, members, raw_edges, _, pruned = _atlas_topology(root, parsed_rows, scan, limit=True)
+    nodes, members, raw_edges, _, pruned, counts = _atlas_topology(root, parsed_rows, scan, limit=True)
     edges = {}
     if scan is not None:
         edges = _reduce_edges(nodes, raw_edges)
@@ -1204,6 +1244,7 @@ def _build_graph(root, parsed_rows, scan):
         "edges": [{"from": source, "to": target} for source, target in sorted(edges)],
         "pruned_count": pruned,
         "source_mode": "doc_only" if scan is None else "hybrid" if parsed_rows else "code_only",
+        **counts,
     }
     return graph, {mid: len(paths) for mid, paths in members.items()}
 
@@ -1380,6 +1421,7 @@ def build_atlas_graph(workspace: str, parsed_rows: List[Dict[str, str]]) -> Dict
       nodes:  [{id, label, tag, layer, only_does, never_does, path, hot, active_goal, unmapped}]
       edges:  [{from, to}]  caller -> callee
       pruned_count: int, source_mode: "hybrid" | "code_only" | "doc_only"
+      registered_count, unmapped_count: int totals before the panel node limit
     """
     if not workspace:
         return empty_graph()
