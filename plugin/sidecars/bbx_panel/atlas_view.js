@@ -477,18 +477,23 @@ function bbxAtlasModule() {
 
     const visibleLayers = rows.length;
     let summary;
+    let showNodeCount;
     if (isCodeOnly) {
-      summary = `${visibleLayers} 层 · 自动发现 ${unmappedCount || byId.size} 个 · ${graph.edges.length} 条连线 · 未读取到模块登记`;
+      const discoveredCount = unmappedCount || byId.size;
+      summary = `${visibleLayers} 层 · 自动发现 ${discoveredCount} 个 · ${graph.edges.length} 条连线 · 未读取到模块登记`;
+      showNodeCount = discoveredCount > byId.size;
     } else if (isDocOnly) {
       summary = `${visibleLayers} 层 · 已登记 ${registeredCount} 个 · 仅文档视图`;
+      showNodeCount = registeredCount > byId.size;
     } else {
       summary = `${visibleLayers} 层 · 已登记 ${registeredCount} 个 · 未登记 ${unmappedCount} 个 · ${graph.edges.length} 条连线`;
       if (graph.pruned_count > 0) summary += ` · 已剪除 ${graph.pruned_count} 条失效登记`;
       if (unmappedCount > shownUnmapped) {
         summary += ` · 另有 ${unmappedCount - shownUnmapped} 个未登记已折叠（可运行 /bbx-map 查看）`;
       }
-      if (registeredCount > shownRegistered) summary += `（图内展示 ${byId.size} 个）`;
+      showNodeCount = registeredCount > shownRegistered;
     }
+    if (showNodeCount) summary += `（图内展示 ${byId.size} 个）`;
 
     function renderHud(focus, traced) {
       if (!focus) {

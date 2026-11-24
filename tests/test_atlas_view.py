@@ -331,7 +331,7 @@ assert.deepEqual(renderedText('bbx-atlas-tag', pillFor(capture.label)), ['自动
 assert.deepEqual(renderedText('bbx-atlas-tag', pillFor(publisher.label)), ['自动发现']);
 assert.equal(pillFor(publisher.label).title, publisher.label + ' · 自动发现');
 assert.deepEqual(renderedText('bbx-atlas-tag', pillFor(lead.label)), ['编队入口']);
-assert.equal(summary(), '4 层 · 自动发现 27 个 · 15 条连线 · 未读取到模块登记');
+assert.equal(summary(), '4 层 · 自动发现 27 个 · 15 条连线 · 未读取到模块登记（图内展示 12 个）');
 
 pillFor(lead.label).dispatch('click');
 assert.equal(byClass('bbx-atlas-focus-name')[0].textContent, lead.label);
@@ -354,17 +354,40 @@ const [capture, publisher] = graph.nodes;
 capture.tag = '采集';
 publisher.only_does = '打包插件';
 publisher.never_does = '修改模块';
-graph.registered_count = 3;
+graph.registered_count = 2;
 graph.unmapped_count = 1;
 atlas.render(host, graph);
 
 assert.equal(byClass('bbx-atlas-outline').length, 0);
 assert.equal(byClass('unmapped').length, 0);
 assert.deepEqual(renderedText('bbx-atlas-tag', pillFor(capture.label)), ['采集']);
-assert.equal(summary(), '1 层 · 已登记 3 个 · 仅文档视图');
+assert.equal(summary(), '1 层 · 已登记 2 个 · 仅文档视图');
 
 pillFor(publisher.label).dispatch('click');
 assert.match(renderedText('bbx-atlas-details')[0], /只管：打包插件 ｜ 不管：修改模块/);
+""")
+
+    def test_code_and_doc_only_report_totals_on_a_capped_graph(self):
+        self.dom("""
+graph.layers = graph.layers.slice(0, 1);
+graph.edges = [];
+const cases = [
+  ['code_only', '1 层 · 自动发现 27 个 · 0 条连线 · 未读取到模块登记（图内展示 24 个）'],
+  ['doc_only', '1 层 · 已登记 27 个 · 仅文档视图（图内展示 24 个）'],
+];
+for (const [mode, expected] of cases) {
+  const isCodeOnly = mode === 'code_only';
+  graph.source_mode = mode;
+  graph.nodes = Array.from({ length: 24 }, (_, index) => ({
+    id: String(index), label: '模块 ' + index, layer: 'L0', unmapped: isCodeOnly,
+  }));
+  graph.registered_count = isCodeOnly ? 0 : 27;
+  graph.unmapped_count = isCodeOnly ? 27 : 0;
+  atlas.render(host, graph);
+
+  assert.equal(byClass('bbx-atlas-pill').length, 24, mode);
+  assert.equal(summary(), expected, mode);
+}
 """)
 
     def test_standalone_modules_share_stage_interactions_and_use_visible_layers(self):
