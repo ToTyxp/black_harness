@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host lifecycle telemetry and explicit PreToolUse denials."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ for source_dir in (PLUGIN_DIR, PLUGIN_DIR / "scripts", PLUGIN_DIR / "runtime"):
         sys.path.insert(0, str(source_dir))
 
 from guards.policy import (
-    CODEX_SENSITIVE_PATHS, authenticate_session, host_protected_roots,
+    BBX_CONFIG_ROOT, CODEX_SENSITIVE_PATHS, authenticate_session, host_protected_roots,
     is_workspace_autopilot_fast, is_workspace_paused_fast,
 )
 from guards.shell_guard import (
@@ -27,6 +28,7 @@ from bbx_hook_events import (
     DIRECT_EDIT_TOOLS, SUBAGENT_READONLY_TOOLS, _map_stop_reason_to_enum_action, classify_post_tool,
     post_tool_diagnostic, post_tool_exit,
 )
+from bbx_schema import _atomic_write_json
 
 QUOTA_ERROR = re.compile(r"\b(?:RESOURCE_EXHAUSTED|code\s*[:=]?\s*429)\b", re.I)
 AUTOPILOT_PROMPT = (
@@ -34,6 +36,10 @@ AUTOPILOT_PROMPT = (
     "对带明确推荐倾向的常规中间决策，请直接在正文说明所选推荐方案并继续推进；"
     "无推荐倾向的跨盒复用抉择正常调用 ask_question 交用户拍板。"
 )
+AUTOPILOT_OFF_PROMPT = (
+    "[BBX Autopilot OFF] 全自动推荐模式已关闭；中间决策请正常调用 ask_question 交用户拍板。"
+)
+PRE_INVOCATION_STATE_LIMIT = 64
 
 
 COORDINATOR_AUTO_ALLOW_TOOLS = SUBAGENT_READONLY_TOOLS | DIRECT_EDIT_TOOLS | {
@@ -74,9 +80,59 @@ PATH_ARGS = {
 }
 
 
+def _read_pre_invocation_state(path: str) -> dict[str, bool]:
+    try:
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as stream:
+                state = json.load(stream)
+            if isinstance(state, dict) and all(isinstance(value, bool) for value in state.values()):
+                return state
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
+
+
+def _record_pre_invocation_state(session_key: str, autopilot: bool) -> bool:
+    previous = False
+    try:
+        override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
+        config_dir = os.path.realpath(os.path.expanduser(override or BBX_CONFIG_ROOT))
+        os.makedirs(config_dir, mode=0o700, exist_ok=True)
+        path = os.path.join(config_dir, "pre_invocation_state.json")
+        # Keep the lock on a separate inode because the cache is replaced on write.
+        lock_path = os.path.join(config_dir, ".pre_invocation_state.lock")
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(lock_fd, "r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            state = _read_pre_invocation_state(path)
+            previous = state.get(session_key, False)
+            if (previous == autopilot and len(state) <= PRE_INVOCATION_STATE_LIMIT
+                    and next(reversed(state), None) == session_key):
+                return previous
+            state.pop(session_key, None)
+            state[session_key] = autopilot
+            if len(state) > PRE_INVOCATION_STATE_LIMIT:
+                state = dict(list(state.items())[-PRE_INVOCATION_STATE_LIMIT:])
+            _atomic_write_json(path, state)
+    except (OSError, ValueError):
+        pass
+    return previous
+
+
 def handle_pre_invocation(payload: dict) -> None:
-    if authenticate_session(payload)[0] == "coordinator" and is_workspace_autopilot_fast(primary_workspace(payload)):
-        emit_json_and_exit({"injectSteps": [{"systemMessage": {"systemMessage": AUTOPILOT_PROMPT}}]})
+    if authenticate_session(payload)[0] != "coordinator":
+        emit_json_and_exit({})
+
+    workspace = primary_workspace(payload)
+    session_key = (str(payload.get("conversationId") or "").strip()
+                   or str(payload.get("transcriptPath") or "").strip())
+    paused = bool(session_key) and is_workspace_paused_fast(workspace)
+    autopilot = not paused and is_workspace_autopilot_fast(workspace)
+    previous = _record_pre_invocation_state(session_key, autopilot) if session_key else False
+
+    if not paused and autopilot != previous:
+        message = AUTOPILOT_PROMPT if autopilot else AUTOPILOT_OFF_PROMPT
+        emit_json_and_exit({"injectSteps": [{"systemMessage": {"systemMessage": message}}]})
     emit_json_and_exit({})
 
 

@@ -320,14 +320,25 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
         host_home.mkdir()
         self.enterContext(patch.dict(os.environ, {"HOME": str(host_home)}))
 
-    def hook(self, event, tool=None, args=None, identity="Root request"):
+    def hook(self, event, tool=None, args=None, identity="Root request", **session):
         payload = {
             "hookEventName": event, "cwd": str(self.root), "workspacePaths": [str(self.root)],
             "lastUserInput": identity, "toolCall": {"name": tool, "args": args or {}},
+            **session,
         }
         result = self.run_cli(sys.executable, "-B", SCRIPTS / "plugin_hook.py", payload=json.dumps(payload))
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
+
+    def enable_autopilot(self):
+        set_workspace_pause(str(self.root), False)
+        set_workspace_autopilot(str(self.root), True)
+
+    def assert_autopilot_on(self, **session):
+        result = self.hook("PreInvocation", **session)
+        self.assertIn("injectSteps", result)
+        message = result["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertTrue(message.startswith("[BBX Autopilot ON]"), message)
 
     def test_new_workspace_invocation_uses_the_configured_default(self):
         result = self.hook("PreInvocation")
@@ -352,6 +363,93 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
         self.assertEqual(self.hook("PreInvocation", identity=f"[SUBAGENT_LOCK role=worker task=demo wt={self.root}]"), {})
         set_workspace_pause(str(self.root), True)
         self.assertEqual(self.hook("PreInvocation"), {})
+
+    def test_invocation_deduplicates_a_conversation_across_hook_processes(self):
+        self.enable_autopilot()
+        session = {"conversationId": "session-one"}
+        self.assertEqual(self.hook("PreInvocation", identity="", **session), {})
+        self.assertFalse((self.root / "pre_invocation_state.json").exists())
+        self.assert_autopilot_on(**session)
+        self.assertEqual(self.hook("PreInvocation", **session), {})
+
+    def test_invocation_injects_only_once_per_autopilot_transition(self):
+        set_workspace_pause(str(self.root), False)
+        set_workspace_autopilot(str(self.root), False)
+        session = {"conversationId": "session-one"}
+        self.assertEqual(self.hook("PreInvocation", **session), {})
+        set_workspace_autopilot(str(self.root), True)
+        self.assert_autopilot_on(**session)
+        set_workspace_autopilot(str(self.root), False)
+        self.assertEqual(self.hook("PreInvocation", **session), {
+            "injectSteps": [{"systemMessage": {"systemMessage": (
+                "[BBX Autopilot OFF] 全自动推荐模式已关闭；中间决策请正常调用 ask_question 交用户拍板。"
+            )}}],
+        })
+        self.assertEqual(self.hook("PreInvocation", **session), {})
+        set_workspace_autopilot(str(self.root), True)
+        self.assert_autopilot_on(**session)
+        self.assertEqual(self.hook("PreInvocation", **session), {})
+
+    def test_invocation_pause_resets_the_cached_state(self):
+        self.enable_autopilot()
+        session = {"conversationId": "session-one"}
+        self.assert_autopilot_on(**session)
+        set_workspace_pause(str(self.root), True)
+        self.assertEqual(self.hook("PreInvocation", **session), {})
+        set_workspace_pause(str(self.root), False)
+        self.assert_autopilot_on(**session)
+        self.assertEqual(self.hook("PreInvocation", **session), {})
+
+    def test_invocation_tracks_conversations_independently(self):
+        self.enable_autopilot()
+        self.assert_autopilot_on(conversationId="session-one")
+        self.assert_autopilot_on(conversationId="session-two")
+        self.assertEqual(self.hook("PreInvocation", conversationId="session-one"), {})
+        self.assertEqual(self.hook("PreInvocation", conversationId="session-two"), {})
+
+    def test_invocation_uses_transcript_path_when_conversation_id_is_missing(self):
+        self.enable_autopilot()
+        transcript = self.root / "session.jsonl"
+        transcript.write_text(json.dumps({"type": "USER_INPUT", "content": "Root request"}) + "\n")
+        session = {"transcriptPath": str(transcript)}
+        self.assert_autopilot_on(**session)
+        self.assertEqual(self.hook("PreInvocation", **session), {})
+        self.assert_autopilot_on(conversationId="session-one", **session)
+        self.assertEqual(self.hook("PreInvocation", conversationId="session-one", **session), {})
+
+    def test_invocation_stays_stateless_without_a_session_key(self):
+        self.enable_autopilot()
+        self.assert_autopilot_on()
+        self.assert_autopilot_on(conversationId="", transcriptPath="")
+        set_workspace_autopilot(str(self.root), False)
+        self.assertEqual(self.hook("PreInvocation"), {})
+        self.assertFalse((self.root / "pre_invocation_state.json").exists())
+
+    def test_invocation_evicts_the_least_recently_used_session(self):
+        self.enable_autopilot()
+        cache_path = self.root / "pre_invocation_state.json"
+        cache_path.write_text(json.dumps({f"session-{index}": True for index in range(64)}))
+        self.assertEqual(self.hook("PreInvocation", conversationId="session-0"), {})
+        self.assert_autopilot_on(conversationId="new-session")
+
+        state = json.loads(cache_path.read_text())
+        self.assertEqual(len(state), 64)
+        self.assertEqual(list(state)[-2:], ["session-0", "new-session"])
+        self.assertNotIn("session-1", state)
+        self.assert_autopilot_on(conversationId="session-1")
+
+    def test_invocation_recovers_from_invalid_cache_json(self):
+        self.enable_autopilot()
+        cache_path = self.root / "pre_invocation_state.json"
+        cache_path.write_text("{")
+        self.assert_autopilot_on(conversationId="session-one")
+        self.assertEqual(self.hook("PreInvocation", conversationId="session-one"), {})
+
+    def test_invocation_falls_back_when_cache_cannot_be_replaced(self):
+        self.enable_autopilot()
+        (self.root / "pre_invocation_state.json").mkdir()
+        self.assert_autopilot_on(conversationId="session-one")
+        self.assert_autopilot_on(conversationId="session-one")
 
     def test_only_fully_recommended_questions_are_short_circuited(self):
         questions = [{"options": ["Other", "(Recommended) first"]},
