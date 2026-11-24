@@ -16,6 +16,7 @@ with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
     import atlas_interfaces
     import bbx_atlas
     import bbx_ctl
+    from atlas_rows import _module_scope
     from guards.defaults import ATLAS_DISPLAY_TEXT_LIMIT, ATLAS_MAX_NODES, ATLAS_RAW_CELL_LIMIT
 
 
@@ -239,6 +240,30 @@ class AtlasGraphTests(unittest.TestCase):
             ("任务（旧版）", ""), ("long", long_hint[:ATLAS_RAW_CELL_LIMIT]),
         ])
 
+    def test_architecture_parser_keeps_route_ids_and_matches_the_final_brackets(self):
+        route = "app/(admin)/(settings)"
+        page = route + "/page.py"
+        worker = "app/(admin)/elsewhere/worker.py"
+        public = "app/public/page.py"
+        self.track(dict.fromkeys([page, worker, public], "def run(): pass\n"))
+        self.write("ARCHITECTURE.md",
+                   f"| {route} | local | none | local |\n"
+                   f"| `{route}` | local | none | local |\n"
+                   "| web (legacy) (app/(admin)/) | local | none | local |\n")
+        rows = bbx_ctl.parse_workspace_atlas(str(self.workspace))
+        self.assertEqual([(row["module_id"], row["scope_hint"]) for row in rows], [
+            (route, ""), (route, ""), ("web (legacy)", "app/(admin)/"),
+        ])
+        self.assertEqual({node["path"]: node["unmapped"] for node in self.graph(rows)["nodes"]}, {
+            route + "/": False, "app/(admin)/elsewhere/": False, "app/public/": True,
+        })
+        self.assertEqual(_module_scope("web（`app/(open/`）"), ("web", "`app/(open/`"))
+
+        unclosed = "broken " + "(" * (ATLAS_RAW_CELL_LIMIT * 4) + "/"
+        unmatched = "broken (/" + ")" * (ATLAS_RAW_CELL_LIMIT * 4)
+        for cell in (unclosed, unmatched):
+            self.assertTrue(_module_scope(cell) == (cell, ""))
+
     def test_duplicate_rows_merge_scope_and_file_claims_using_first_display(self):
         paths = {"app/main.py", "components/render.py", "space folder/logic.py", "ops/runner.py"}
         self.track(dict.fromkeys(paths, "def run(): pass\n"))
@@ -265,6 +290,18 @@ class AtlasGraphTests(unittest.TestCase):
         inventory = self.module_files()
         self.assertEqual(inventory.pop("web"), owned)
         self.assertEqual(set().union(*inventory.values()), unowned)
+
+    def test_scope_hints_keep_spaces_inside_matching_quotes(self):
+        owned = "space folder/logic.py"
+        unowned = {"space/other.py", "folder/other.py"}
+        self.track(dict.fromkeys({owned} | unowned, "def run(): pass\n"))
+        for opening, closing in (('`', '`'), ("'", "'"), ('"', '"'), ('“', '”'), ('‘', '’')):
+            with self.subTest(opening=opening):
+                self.write("ARCHITECTURE.md",
+                           f"| owner ({opening}space folder/{closing}) | local | none | local |\n")
+                inventory = self.module_files()
+                self.assertEqual(inventory.pop("owner"), {owned})
+                self.assertEqual(set().union(*inventory.values()), unowned)
 
     def test_nested_declarations_split_import_connected_units_and_retain_edges(self):
         self.track({"app/main.py": "from .billing import route\ndef start(): pass\n",

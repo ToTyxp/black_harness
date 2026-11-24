@@ -20,7 +20,7 @@ ATLAS_FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
 ATLAS_SEPARATOR = re.compile(r":?-+:?")
 ATLAS_HEADERS = {"module", "模块", "模块 id"}
 CODE_SUFFIXES = frozenset(".py .sh .js .mjs .cjs .ts .tsx .jsx .go .rs .java .rb .applescript".split())
-MODULE_SCOPE = re.compile(r"^(.*?)\s*[（(](.+)[）)]$")
+SCOPE_BRACKETS = {")": "(", "）": "（"}
 CODE_SUFFIX = re.compile(r"(?:" + "|".join(map(re.escape, sorted(CODE_SUFFIXES))) + r")(?![\w.-])", re.I)
 
 
@@ -42,12 +42,33 @@ def _open_architecture(root):
         return open(root / LEGACY_ATLAS, **options)
 
 
+def _scope_opening(text):
+    expected = [SCOPE_BRACKETS[text[-1]]]
+    in_ticks = False
+    for index in range(len(text) - 2, -1, -1):
+        char = text[index]
+        if char == "`":
+            in_ticks = not in_ticks
+        elif not in_ticks:
+            if char in SCOPE_BRACKETS:
+                expected.append(SCOPE_BRACKETS[char])
+            elif char in SCOPE_BRACKETS.values():
+                if char != expected.pop():
+                    return None
+                if not expected:
+                    return index
+    return None
+
+
 def _module_scope(cell):
-    match = MODULE_SCOPE.fullmatch(cell.strip("_* \t"))
-    if match:
-        module_id, hint = match.groups()
-        if "`" in hint or "/" in hint or CODE_SUFFIX.search(hint):
-            return module_id.strip("`_* \t"), hint[:ATLAS_RAW_CELL_LIMIT]
+    text = cell.strip("_* \t")
+    if text.endswith(tuple(SCOPE_BRACKETS)):
+        opening = _scope_opening(text)
+        if opening and text[opening - 1] != "/":
+            module_id = text[:opening].strip("`_* \t")
+            hint = text[opening + 1:-1]
+            if module_id and ("`" in hint or "/" in hint or CODE_SUFFIX.search(hint)):
+                return module_id, hint[:ATLAS_RAW_CELL_LIMIT]
     return cell.strip("`_*").strip(), ""
 
 

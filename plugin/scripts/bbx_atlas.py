@@ -38,6 +38,7 @@ NAME_TIMEOUT = 180
 NAME_BACKOFF = 1800
 WORDS = re.compile(r"[/_.-]+")
 TICKS = re.compile(r"`([^`\n]+)`")
+HINT_QUOTE = re.compile(r"""`[^`\n]*`|'[^'\n]*'|"[^"\n]*"|“[^“”\n]*”|‘[^‘’\n]*’""")
 HINT_SEPARATOR = re.compile(r"[\s,，、;；]+")
 ROUTE_SEGMENT = re.compile(r"\[.+\]|\(.+\)")
 TAG_SEPARATOR = re.compile(r"[，,、；;：:（(]")
@@ -157,8 +158,15 @@ def _fragments(text):
 
 
 def _scope_hint_paths(text):
-    fragments = TICKS.findall(text) + HINT_SEPARATOR.split(TICKS.sub(" ", text))
-    paths = {fragment.strip().strip("\"'“”‘’") for fragment in fragments}
+    fragments = []
+
+    def collect(match):
+        fragments.append(match[0][1:-1])
+        return " "
+
+    unquoted = HINT_QUOTE.sub(collect, text)
+    fragments.extend(part.strip("\"'“”‘’") for part in HINT_SEPARATOR.split(unquoted))
+    paths = {fragment.strip() for fragment in fragments}
     return {path for path in paths if path and not ABSOLUTE_PATH.match(path)}
 
 
