@@ -278,10 +278,6 @@ def _gc_applies(args):
                for word in args for option in [word.partition("=")[0]])
 
 
-def is_trusted_bbx_help_command(source: str, cwd: str, *, home=None) -> bool:
-    return is_bbx_help_argv(_trusted_bbx_argv(source, cwd, Path.home() if home is None else home))
-
-
 def is_trusted_coordinator_bbx_command(source: str, cwd: str, *, home=None) -> bool:
     argv = _trusted_bbx_argv(source, cwd, Path.home() if home is None else home)
     if is_bbx_help_argv(argv):
