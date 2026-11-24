@@ -841,6 +841,35 @@ def _split_mixed_units(units, exclusive_dirs):
     return unit_dirs
 
 
+def _split_exact_files(units, unit_dirs, exclusive_dirs, files):
+    owners = _ownership(units)
+    declarations = defaultdict(list)
+    for mid, paths in files.items():
+        for path in paths & owners.keys():
+            declarations[owners[path]].append((mid, path))
+
+    for uid, claims in declarations.items():
+        if len(units[uid]) == 1:
+            continue
+        directory = unit_dirs[uid]
+        claimants = {mid for mid, _ in claims}
+        if directory:
+            claimants.add(exclusive_dirs[directory])
+        if len(claimants) == 1:
+            continue
+
+        paths = {path for _, path in claims}
+        remaining = units.pop(uid) - paths
+        del unit_dirs[uid]
+        if remaining:
+            key = min(remaining) if uid in paths else uid
+            units[key] = remaining
+            unit_dirs[key] = directory
+        for path in paths:
+            units[path] = {path}
+            unit_dirs[path] = None
+
+
 def _match_rows(units, rows, exclusive_dirs, unit_dirs, explicit, fallback):
     if not rows:
         return {}, set()
@@ -912,6 +941,8 @@ def _attach_rows(units, rows, tracked):
     by_name, directories = _tracked_locations(tracked)
     exclusive_dirs, files, basenames, dead = _row_claims(rows, tracked, by_name, directories)
     unit_dirs = _split_mixed_units(units, exclusive_dirs)
+    if files:
+        _split_exact_files(units, unit_dirs, exclusive_dirs, files)
     owners = _ownership(units)
     explicit = {mid: {owners[p] for p in files[mid] if p in owners} for mid in rows}
     fallback = {mid: Counter(owners[p] for p in basenames[mid] if p in owners) for mid in rows}

@@ -337,6 +337,17 @@ class AtlasGraphTests(unittest.TestCase):
                    "| src/sub/api.py | local | none | local |\n")
         self.assertEqual(self.module_files(), {"src": {"src/other/worker.py"}, "src/sub/api.py": {"src/sub/api.py"}})
 
+    def test_exact_file_claim_splits_a_directory_unit_when_rows_compete(self):
+        remaining = {"src/__init__.py", "src/worker.py"}
+        api = "src/api.py"
+        paths = remaining | {api}
+        self.track(dict.fromkeys(paths, "def run(): pass\n"))
+        scan = bbx_atlas._scan_code(self.workspace, include_metadata=False)
+        self.assertEqual(scan[1], {"src/": paths})
+        self.write("ARCHITECTURE.md", "| src | local | none | local |\n"
+                   "| src/api.py | local | none | local |\n")
+        self.assertEqual(self.module_files(), {"src": remaining, api: {api}})
+
     def test_shared_directory_keeps_rows_live_without_granting_ownership(self):
         self.track({"src/a/entry.py": "", "src/b/entry.py": "", "src/z/entry.py": ""})
         rows = [{"module_id": "writer", "scope_hint": "src/"}, {"module_id": "reader", "only_does": "`src/`"}]
