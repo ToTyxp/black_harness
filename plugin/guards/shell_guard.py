@@ -195,13 +195,14 @@ def has_direct_cd_chain(source: str) -> bool:
 
 
 def extract_script_command(cmd: str, script_names) -> list[str]:
-    words = []
-    for token in _TOKEN.finditer(cmd):
-        if token.lastgroup == "comment":
-            continue
-        if token.lastgroup != "word" or "\x60" in token[0] or "$(" in token[0]:
-            return []
-        words.append(_word(token[0]))
+    words = _literal_words(cmd, Path.home())
+    if not words:
+        for token in _TOKEN.finditer(cmd):
+            if token.lastgroup == "comment":
+                continue
+            if token.lastgroup != "word" or "\x60" in token[0] or "$(" in token[0]:
+                return []
+            words.append(_word(token[0]))
     argv = _command_arguments(words)
     name = os.path.basename(argv[0]) if argv else ""
     return [name, *argv[1:]] if name in script_names else []
@@ -265,6 +266,11 @@ def _trusted_bbx_invocation(source, cwd, home) -> tuple[list[str], list[str]]:
 
 def _trusted_bbx_argv(source, cwd, home):
     return _trusted_bbx_invocation(source, cwd, home)[0]
+
+
+def trusted_bbx_argv(source: str, cwd: str, *, home=None) -> list[str]:
+    """Return canonical arguments for a trusted direct BBX invocation."""
+    return _trusted_bbx_argv(source, cwd, Path.home() if home is None else home)
 
 
 def _gc_applies(args):

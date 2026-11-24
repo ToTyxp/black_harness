@@ -237,11 +237,14 @@ def handle_post_tool_use(payload: dict) -> None:
     tool_call = payload.get("toolCall") or {}
     tool_name = str(tool_call.get("name") or "tool")
     args = tool_call.get("args") or {}
+    base_cwd = os.path.join(os.getcwd(), expand_path(str(payload.get("cwd") or ws or ".")))
+    lower_args = {key.lower(): value for key, value in args.items()}
+    raw_cwd = os.path.join(base_cwd, expand_path(str(lower_args.get("cwd") or ".")))
     err_str = str(payload.get("error") or "").strip()
 
     response = payload.get("toolResponse")
     reported_exit = post_tool_exit(response, payload.get("exitCode"))
-    comp, act, rc, is_anom, atype = classify_post_tool(tool_name, args, err_str, reported_exit)
+    comp, act, rc, is_anom, atype = classify_post_tool(tool_name, args, err_str, reported_exit, cwd=raw_cwd)
     safe_emit(
         component=comp,
         action=act,

@@ -9,7 +9,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from guards.bbx_cli_spec import is_bbx_help_argv
 from guards.defaults import MODEL_NAME_PATTERN
-from guards.shell_guard import bbx_command_operands, extract_script_command
+from guards.shell_guard import bbx_command_operands, extract_script_command, trusted_bbx_argv
 
 VALID_COMPONENTS = {
     "plugin_hook", "codex_bridge", "worktree", "verify_module", "assemble_candidate",
@@ -218,7 +218,9 @@ def _classify_bbx_command(argv):
     }.get(subcommand, "run_command")
 
 
-def classify_post_tool(tool_name: str, args: dict, err_str: str, reported_exit=None) -> tuple[str, str, int, bool, str]:
+def classify_post_tool(
+    tool_name: str, args: dict, err_str: str, reported_exit=None, *, cwd: str | None = None,
+) -> tuple[str, str, int, bool, str]:
     err_str = err_str or ""
     if type(reported_exit) is int:
         rc = reported_exit
@@ -234,7 +236,10 @@ def classify_post_tool(tool_name: str, args: dict, err_str: str, reported_exit=N
         act = "squad_lead_run"
 
     if tool_name == "run_command":
-        argv = extract_script_command(str(args.get("CommandLine") or args.get("commandline") or ""), SCRIPT_COMPONENTS)
+        cmd = str(args.get("CommandLine") or args.get("commandline") or "")
+        argv = trusted_bbx_argv(cmd, cwd) if cwd is not None else []
+        if not argv:
+            argv = extract_script_command(cmd, SCRIPT_COMPONENTS)
         if argv:
             comp = SCRIPT_COMPONENTS[argv[0]]
             subcommand = argv[1] if len(argv) > 1 else ""

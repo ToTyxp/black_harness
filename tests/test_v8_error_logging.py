@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import stat
 import subprocess
 import sys
@@ -632,6 +633,33 @@ class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
         ]}):
             live = bbx_ctl.collect_live_throughput()
         self.assertEqual([turn.get("model") for turn in live["live_turns"]], [DEFAULT_SOL_MODEL, custom_model, None, None])
+
+    def test_post_tool_classifies_literal_findings_and_trusted_alias(self):
+        command_cwd = self.root / "checkout" / "tools"
+        command_cwd.mkdir(parents=True)
+        script = RUNTIME / "bbx.py"
+        (command_cwd / "bbx-alias").symlink_to(script)
+        findings = shlex.quote('[{"detail":"use `mktemp -d` $(sample)"}]')
+        run = shlex.join(["python3", "-B", str(script), "run", str(self.root), "run", "v9", "--findings"])
+        set_workspace_pause(str(self.root), False)
+
+        for command, cwd, expected in (
+            (f"{run} {findings}", None, ("codex_bridge", "sol_worker_run", 75, True, "CODEX_UPSTREAM_TIMEOUT")),
+            ("python3 -B ./bbx-alias --help", str(command_cwd), ("worktree", "run_command", 0, False, "NONE")),
+        ):
+            with self.subTest(command=command):
+                args = {"CommandLine": command, "CwD": "tools"}
+                rc = expected[2]
+                self.assertEqual(classify_post_tool("run_command", args, "", rc, cwd=cwd), expected)
+
+                payload = {"hookEventName": "PostToolUse", "exitCode": rc, "cwd": "checkout",
+                           "workspacePaths": [str(self.root)], "toolCall": {"name": "run_command", "args": args}}
+                process = self.run_cli(sys.executable, "-B", SCRIPTS / "plugin_hook.py", payload=json.dumps(payload))
+                self.assertEqual(process.returncode, 0, process.stderr)
+                event = self.local_events()[-1]
+                self.assertEqual(tuple(event[key] for key in (
+                    "component", "action", "exit_code", "is_anomaly", "anomaly_type",
+                )), expected)
 
     def test_post_tool_fallback_precedence_and_no_success_payload(self):
         for response, rc, error, expected in (
