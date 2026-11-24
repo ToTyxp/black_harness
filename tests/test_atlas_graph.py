@@ -579,6 +579,20 @@ execFile('python', [pathForScript()]);
         nodes, members, *_ = bbx_atlas._atlas_topology(self.workspace, [], scan)
         self.assertEqual({nodes[mid]["label"]: paths for mid, paths in members.items()}, expected)
 
+    def test_unmapped_route_folding_preserves_a_nested_go_package(self):
+        expected = {
+            "app/": {"app/(tenant)/page.ts", "app/(tenant)/layout/entry.ts"},
+            "app/(tenant)/service/": {"app/(tenant)/service/cmd/main.go", "app/(tenant)/service/internal/handler.go"},
+        }
+        sources = dict.fromkeys(set().union(*expected.values()), "")
+        sources.update({"app/package.json": "{}", "app/(tenant)/service/go.mod": "module service\n"})
+        self.track(sources)
+
+        scan = bbx_atlas._scan_code(self.workspace, include_metadata=False)
+        nodes, members, _, _, _, counts = bbx_atlas._atlas_topology(self.workspace, [], scan)
+        self.assertEqual({nodes[mid]["path"]: paths for mid, paths in members.items()}, expected)
+        self.assertEqual(counts, {"registered_count": 0, "unmapped_count": 2})
+
     def test_unmapped_folds_do_not_merge_into_claimed_directory_keys(self):
         expected = {"known": {"pkg/entry.py"}, "pkg/(group)": {"pkg/(group)/route.py"},
                     "pkg/isolated": {"pkg/isolated/work.py"},

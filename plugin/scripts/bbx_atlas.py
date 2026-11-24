@@ -911,25 +911,33 @@ def _consolidate_unmapped(units, claimed, tracked):
     free = units.keys() - claimed
     if not free:
         return
+    packages = set()
+    for path in tracked:
+        directory, filename = posixpath.split(path)
+        if directory and filename in SUBPACKAGE_MANIFESTS:
+            packages.add(directory)
+
+    def containing_package(paths):
+        directory = posixpath.commonpath([posixpath.dirname(path) for path in paths])
+        return _deepest_directory(directory, packages)
+
     for uid in sorted(free):
         parts = posixpath.dirname(uid).split("/")
         group = next((i for i, part in enumerate(parts) if ROUTE_SEGMENT.fullmatch(part)), 0)
         if not group:
             continue
         target = "/".join(parts[:group]) + "/"
-        if target not in claimed and all(path.startswith(target) for path in units[uid]):
-            units.setdefault(target, set()).update(units.pop(uid))
+        if target in claimed or not all(path.startswith(target) for path in units[uid]):
+            continue
+        package = containing_package(units[uid]) if packages else None
+        if package and not target.startswith(package + "/"):
+            continue
+        units.setdefault(target, set()).update(units.pop(uid))
 
-    packages = set()
-    for path in tracked:
-        directory, filename = posixpath.split(path)
-        if directory and filename in SUBPACKAGE_MANIFESTS:
-            packages.add(directory)
     if not packages:
         return
     for uid in sorted(units.keys() - claimed):
-        directory = posixpath.commonpath([posixpath.dirname(path) for path in units[uid]])
-        package = _deepest_directory(directory, packages)
+        package = containing_package(units[uid])
         if package:
             target = package + "/"
             if target != uid and target not in claimed:
