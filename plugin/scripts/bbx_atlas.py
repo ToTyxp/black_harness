@@ -712,7 +712,7 @@ def _limit_units(units, claimed):
         units[destination] = merged
 
 
-def _attach_rows(units, rows, tracked, *, limit=False):
+def _tracked_locations(tracked):
     by_name = defaultdict(list)
     directories = set()
     for path in tracked:
@@ -721,7 +721,27 @@ def _attach_rows(units, rows, tracked, *, limit=False):
         while directory and directory not in directories:
             directories.add(directory)
             directory = posixpath.dirname(directory)
+    return by_name, directories
 
+
+def _attached_nodes(units, rows, matches):
+    nodes, members = {}, {}
+    registered = {uid: mid for mid, uid in matches.items()}
+    for uid, paths in units.items():
+        if uid in registered:
+            node, _ = rows[registered[uid]]
+        else:
+            label = uid.rstrip("/") if uid.endswith("/") else posixpath.splitext(uid)[0]
+            node_id = "unmapped:" + quote(uid, safe="/", errors="surrogatepass")
+            node = _node(node_id, label, "未登记", unmapped=True)
+        node["path"] = uid
+        nodes[node["id"]] = node
+        members[node["id"]] = paths
+    return nodes, members
+
+
+def _attach_rows(units, rows, tracked, *, limit=False):
+    by_name, directories = _tracked_locations(tracked)
     owners = _ownership(units)
     primary = {uid: _words(posixpath.basename(uid.rstrip("/"))) for uid in units}
     terms = {uid: set().union(*(_words(p) for p in members)) for uid, members in units.items()}
@@ -775,18 +795,7 @@ def _attach_rows(units, rows, tracked, *, limit=False):
     if limit:
         _limit_units(units, claimed)
 
-    nodes, members = {}, {}
-    registered = {uid: mid for mid, uid in matches.items()}
-    for uid, paths in units.items():
-        if uid in registered:
-            node, _ = rows[registered[uid]]
-        else:
-            label = uid.rstrip("/") if uid.endswith("/") else posixpath.splitext(uid)[0]
-            node_id = "unmapped:" + quote(uid, safe="/", errors="surrogatepass")
-            node = _node(node_id, label, "未登记", unmapped=True)
-        node["path"] = uid
-        nodes[node["id"]] = node
-        members[node["id"]] = paths
+    nodes, members = _attached_nodes(units, rows, matches)
     return nodes, members, len(dead - matches.keys())
 
 
