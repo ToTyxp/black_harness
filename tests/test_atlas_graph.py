@@ -68,6 +68,11 @@ class AtlasGraphTests(unittest.TestCase):
         self.track(sources)
         return [{"module_id": name, "only_does": f"`{name}/`"} for name in adjacency]
 
+    def module_files(self):
+        inventory = atlas_interfaces.inspect_workspace_atlas(str(self.workspace))
+        return {module["label"]: {interface["path"] for interface in module["interfaces"]}
+                for module in inventory["modules"]}
+
     def test_only_live_code_or_explicit_owned_files_attach_to_rows(self):
         self.track({
             "engine/triage_mailer.py": "", "billing/resolve_ticket.py": "",
@@ -219,6 +224,94 @@ class AtlasGraphTests(unittest.TestCase):
             self.assertEqual(bbx_ctl.parse_workspace_atlas(str(self.workspace)), [])
         self.assertEqual(open_document.call_count, 1)
         self.assertEqual(open_document.call_args.args[0], atlas)
+
+    def test_architecture_parser_extracts_only_path_qualifiers(self):
+        long_hint = "deep/" * ATLAS_RAW_CELL_LIMIT
+        self.write("ARCHITECTURE.md",
+                   "| **`web` (`app/`)** | live | first | none | local |\n"
+                   "| _router（entry.tsx）_ | live | first | none | local |\n"
+                   "| **worker (legacy)** | live | first | none | local |\n"
+                   "| 任务（旧版） | local | none | local |\n"
+                   f"| long ({long_hint}) | local | none | local |\n")
+        rows = bbx_ctl.parse_workspace_atlas(str(self.workspace))
+        self.assertEqual([(row["module_id"], row["scope_hint"]) for row in rows], [
+            ("web", "`app/`"), ("router", "entry.tsx"), ("worker (legacy)", ""),
+            ("任务（旧版）", ""), ("long", long_hint[:ATLAS_RAW_CELL_LIMIT]),
+        ])
+
+    def test_duplicate_rows_merge_scope_and_file_claims_using_first_display(self):
+        paths = {"app/main.py", "components/render.py", "space folder/logic.py", "ops/runner.py"}
+        self.track(dict.fromkeys(paths, "def run(): pass\n"))
+        self.write("ARCHITECTURE.md",
+                   "| web (app/) | live | First role | First boundary | local |\n"
+                   "| web（components/、`space folder/`，runner.py） | retired | Uses `ops/runner.py` | other | local |\n")
+        rows = bbx_ctl.parse_workspace_atlas(str(self.workspace))
+        nodes = self.nodes(self.graph(rows))
+        self.assertEqual(set(nodes), {"web"})
+        self.assertEqual(nodes["web"]["tag"], "live")
+        self.assertEqual(nodes["web"]["only_does"], "First role")
+        self.assertEqual(nodes["web"]["never_does"], "First boundary")
+        self.assertEqual(nodes["web"]["path"], "ops/")
+        self.assertEqual(self.module_files(), {"web": paths})
+
+    def test_scope_hints_preserve_scoped_packages_and_route_groups(self):
+        owned = {"packages/@openmaic/classroom/task.py", "lib/engine.py", "app/(admin)/console.py"}
+        unowned = {"packages/@openmaic/editor/view.py", "packages/other/store.py",
+                   "library/bookshelf.py", "app/public/home.py", "loose/unqualified.py"}
+        self.track(dict.fromkeys(owned | unowned, "def run(): pass\n"))
+        self.write("ARCHITECTURE.md",
+                   "| web (packages/@openmaic/classroom/; 'lib/'；app/(admin)/，unqualified.py, "
+                   "`/packages/`, `/library/`) | local | none | local |\n")
+        inventory = self.module_files()
+        self.assertEqual(inventory.pop("web"), owned)
+        self.assertEqual(set().union(*inventory.values()), unowned)
+
+    def test_nested_declarations_split_import_connected_units_and_retain_edges(self):
+        self.track({"app/main.py": "from .billing import route\ndef start(): pass\n",
+                    "app/billing/route.py": "from .. import main\ndef bill(): pass\n"})
+        self.assertEqual(bbx_atlas._scan_code(self.workspace, include_metadata=False)[1],
+                         {"app/": {"app/main.py", "app/billing/route.py"}})
+        self.write("ARCHITECTURE.md", "| portal (app/) | local | none | local |\n"
+                   "| billing (app/billing/) | local | none | local |\n")
+        rows = bbx_ctl.parse_workspace_atlas(str(self.workspace))
+        graph = self.graph(rows)
+        self.assertEqual(self.module_files(), {"portal": {"app/main.py"}, "billing": {"app/billing/route.py"}})
+        self.assertEqual(self.edges(graph), {("portal", "billing"), ("billing", "portal")})
+        self.assertEqual({label: node["path"] for label, node in self.nodes(graph).items()},
+                         {"portal": "app/", "billing": "app/billing/"})
+
+    def test_deepest_exclusive_claim_beats_matching_words_in_child_paths(self):
+        billing = {"app/api/billing/orders/handler.py", "app/api/billing/reports/summary.py"}
+        self.track(dict.fromkeys({"app/layout/start.py"} | billing, "def run(): pass\n"))
+        self.write("ARCHITECTURE.md", "| orders (app/) | local | none | local |\n"
+                   "| payments (app/api/billing/) | local | none | local |\n")
+        self.assertEqual(self.module_files(), {"orders": {"app/layout/start.py"}, "payments": billing})
+
+    def test_live_module_ids_claim_directories_and_exact_files(self):
+        self.track({"src/other/worker.py": "def work(): pass\n", "src/sub/api.py": "def call(): pass\n"})
+        self.write("ARCHITECTURE.md", "| src | local | none | local |\n"
+                   "| src/sub/api.py | local | none | local |\n")
+        self.assertEqual(self.module_files(), {"src": {"src/other/worker.py"}, "src/sub/api.py": {"src/sub/api.py"}})
+
+    def test_shared_directory_keeps_rows_live_without_granting_ownership(self):
+        self.track({"src/a/entry.py": "", "src/b/entry.py": "", "src/z/entry.py": ""})
+        rows = [{"module_id": "writer", "scope_hint": "src/"}, {"module_id": "reader", "only_does": "`src/`"}]
+        graph = self.graph(rows)
+        self.assertEqual(graph["pruned_count"], 0)
+        self.assertEqual({node["path"] for node in graph["nodes"]}, {"src/a/", "src/b/", "src/z/"})
+        self.assertTrue(all(node["unmapped"] for node in graph["nodes"]))
+
+    def test_promoted_parent_path_does_not_activate_for_child_module_files(self):
+        self.track({"app/dashboard/screen.ts": "", "app/settings/page.ts": "", "app/api/billing/route.ts": ""})
+        rows = [{"module_id": "portal", "scope_hint": "app/"},
+                {"module_id": "billing", "scope_hint": "app/api/billing/"}]
+        with patch.object(bbx_atlas, "_live_metadata", return_value=(set(), [
+            (["app/api/billing/route.ts"], "更新账单"),
+        ])):
+            nodes = self.nodes(self.graph(rows))
+        self.assertEqual(nodes["portal"]["path"], "app/")
+        self.assertEqual(nodes["portal"]["active_goal"], "")
+        self.assertEqual(nodes["billing"]["active_goal"], "更新账单")
 
     def test_architecture_parser_rejects_linked_documents(self):
         legacy = self.write("openspec/atlas.md", "| legacy | none | none | local |\n")

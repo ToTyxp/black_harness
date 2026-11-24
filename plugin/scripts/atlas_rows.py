@@ -19,6 +19,9 @@ LEGACY_ATLAS = Path("openspec/atlas.md")
 ATLAS_FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
 ATLAS_SEPARATOR = re.compile(r":?-+:?")
 ATLAS_HEADERS = {"module", "模块", "模块 id"}
+CODE_SUFFIXES = frozenset(".py .sh .js .mjs .cjs .ts .tsx .jsx .go .rs .java .rb .applescript".split())
+MODULE_SCOPE = re.compile(r"^(.*?)\s*[（(](.+)[）)]$")
+CODE_SUFFIX = re.compile(r"(?:" + "|".join(map(re.escape, sorted(CODE_SUFFIXES))) + r")(?![\w.-])", re.I)
 
 
 def _open_no_symlinks(path, flags):
@@ -37,6 +40,15 @@ def _open_architecture(root):
         return open(root / ARCHITECTURE, **options)
     except FileNotFoundError:
         return open(root / LEGACY_ATLAS, **options)
+
+
+def _module_scope(cell):
+    match = MODULE_SCOPE.fullmatch(cell.strip("_* \t"))
+    if match:
+        module_id, hint = match.groups()
+        if "`" in hint or "/" in hint or CODE_SUFFIX.search(hint):
+            return module_id.strip("`_* \t"), hint[:ATLAS_RAW_CELL_LIMIT]
+    return cell.strip("`_*").strip(), ""
 
 
 def parse_architecture_rows(workspace: str) -> List[Dict[str, str]]:
@@ -75,7 +87,7 @@ def parse_architecture_rows(workspace: str) -> List[Dict[str, str]]:
                         modules.pop()
                     continue
                 columns = [cell.strip("`_*").strip() for cell in cells]
-                module_id = columns[0]
+                module_id, scope_hint = _module_scope(cells[0])
                 label = module_id.casefold()
                 if not module_id or label in ATLAS_HEADERS or module_id.startswith("示例"):
                     continue
@@ -84,6 +96,7 @@ def parse_architecture_rows(workspace: str) -> List[Dict[str, str]]:
                 only_does, never_does, flow = columns[-3:]
                 modules.append({
                     "module_id": module_id[:64],
+                    "scope_hint": scope_hint,
                     "status": columns[1][:32] if len(columns) == 5 else "",
                     "only_does": only_does[:ATLAS_RAW_CELL_LIMIT],
                     "never_does": never_does[:ATLAS_RAW_CELL_LIMIT],

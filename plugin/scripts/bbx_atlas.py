@@ -23,12 +23,11 @@ from urllib.parse import quote
 
 import bbx_schema
 import telemetry_store
-from atlas_rows import parse_architecture_rows
+from atlas_rows import CODE_SUFFIXES, parse_architecture_rows
 from guards import git_fence, policy
 from guards.defaults import ATLAS_DISPLAY_TEXT_LIMIT, ATLAS_MAX_NODES as MAX_NODES
 
 
-CODE_SUFFIXES = frozenset(".py .sh .js .mjs .cjs .ts .tsx .jsx .go .rs .java .rb .applescript".split())
 JS_SUFFIXES = tuple(".js .mjs .cjs .ts .tsx .jsx".split())
 EXCLUDED_DIRS = frozenset("test tests __tests__ fixtures archive archived node_modules dist build .git".split())
 GENERIC_WORDS = frozenset("bbx plugin src lib pkg app main index".split()) | {ext[1:] for ext in CODE_SUFFIXES}
@@ -38,6 +37,7 @@ NAME_TIMEOUT = 180
 NAME_BACKOFF = 1800
 WORDS = re.compile(r"[/_.-]+")
 TICKS = re.compile(r"`([^`\n]+)`")
+HINT_SEPARATOR = re.compile(r"[\s,，、;；]+")
 TAG_SEPARATOR = re.compile(r"[，,、；;：:（(]")
 FORWARDED = re.compile(r"向\s*`[^`\n]+`\s*转发")
 BOUNDARY_PATH = re.compile(r"[^\s`，。；：、（）《》“”]+")
@@ -149,6 +149,12 @@ def _fragments(text):
     mentions = {part for part in re.findall(r"[\w./-]+", prose, re.ASCII)
                 if part.strip("./-") and _path_like(part)}
     return claims, mentions
+
+
+def _scope_hint_paths(text):
+    fragments = TICKS.findall(text) + HINT_SEPARATOR.split(TICKS.sub(" ", text))
+    paths = {fragment.strip().strip("\"'“”‘’") for fragment in fragments}
+    return {path for path in paths if path and not ABSOLUTE_PATH.match(path)}
 
 
 def _words(path):
@@ -724,7 +730,7 @@ def _tracked_locations(tracked):
     return by_name, directories
 
 
-def _attached_nodes(units, rows, matches):
+def _attached_nodes(units, rows, matches, display_paths):
     nodes, members = {}, {}
     registered = {uid: mid for mid, uid in matches.items()}
     for uid, paths in units.items():
@@ -734,68 +740,160 @@ def _attached_nodes(units, rows, matches):
             label = uid.rstrip("/") if uid.endswith("/") else posixpath.splitext(uid)[0]
             node_id = "unmapped:" + quote(uid, safe="/", errors="surrogatepass")
             node = _node(node_id, label, "未登记", unmapped=True)
-        node["path"] = uid
+        node["path"] = display_paths.get(node["id"], uid)
         nodes[node["id"]] = node
         members[node["id"]] = paths
     return nodes, members
 
 
-def _attach_rows(units, rows, tracked, *, limit=False):
-    by_name, directories = _tracked_locations(tracked)
-    owners = _ownership(units)
-    primary = {uid: _words(posixpath.basename(uid.rstrip("/"))) for uid in units}
-    terms = {uid: set().union(*(_words(p) for p in members)) for uid, members in units.items()}
-    explicit = defaultdict(set)
-    dead, candidates = set(), []
-    for mid, (node, row) in rows.items():
-        words = _words(node["label"])
+def _row_claims(rows, tracked, by_name, directories):
+    dir_claimants = defaultdict(set)
+    files, basenames = defaultdict(set), defaultdict(set)
+    dead = set()
+    for mid, (_, records) in rows.items():
+        claims, mentions, exact = set(), set(), set()
+        for row in records:
+            # Parse the original cells before display redaction can unbalance code spans.
+            only, hint = row.get("only_does"), row.get("scope_hint")
+            row_claims, row_mentions = _fragments(only if isinstance(only, str) else "")
+            claims.update(row_claims)
+            mentions.update(row_mentions)
+            if isinstance(hint, str):
+                exact.update(_scope_hint_paths(hint))
+            module_id = row["module_id"]
+            path = module_id.removeprefix("./").rstrip("/")
+            if path in tracked or path in directories:
+                exact.add(module_id)
+
         path_refs, alive = False, False
-        scores = Counter()
-        # Parse the original cell before display redaction can unbalance code spans.
-        only = row.get("only_does")
-        claims, mentions = _fragments(only if isinstance(only, str) else "")
-        for raw in claims | mentions:
+        descriptive = claims | mentions
+        for raw in descriptive | exact:
             if ABSOLUTE_PATH.match(raw):
                 continue
             fragment = raw.removeprefix("./").rstrip("/")
-            path_refs |= _path_like(raw) or fragment in directories
+            path_refs |= raw in exact or _path_like(raw) or fragment in directories
+            claimed = raw in claims or raw in exact
             if fragment in directories:
                 alive = True
-                if raw in claims:
-                    for uid in {owner for p, owner in owners.items() if p.startswith(fragment + "/")}:
-                        scores[uid] += 120
-                continue
-            same_name = by_name.get(fragment, ())
-            alive |= fragment in tracked or bool(same_name)
-            path = fragment
-            if path not in tracked and len(same_name) == 1:
-                path, = same_name
-            if raw in claims and path in owners:
-                explicit[mid].add(owners[path])
-                scores[owners[path]] += 100
+                if claimed:
+                    dir_claimants[fragment].add(mid)
+            elif fragment in tracked:
+                alive = True
+                if claimed:
+                    files[mid].add(fragment)
+            elif raw in descriptive:
+                same_name = by_name.get(fragment, ())
+                alive |= bool(same_name)
+                if raw in claims and len(same_name) == 1:
+                    basenames[mid].add(same_name[0])
         if path_refs and not alive:
             dead.add(mid)
+
+    exclusive_dirs = {directory: next(iter(claimants)) for directory, claimants in dir_claimants.items()
+                      if len(claimants) == 1}
+    return exclusive_dirs, files, basenames, dead
+
+
+def _deepest_directory(path, directories):
+    directory = posixpath.dirname(path)
+    while directory and directory not in directories:
+        directory = posixpath.dirname(directory)
+    return directory or None
+
+
+def _split_mixed_units(units, exclusive_dirs):
+    unit_dirs = {}
+    if not exclusive_dirs:
+        return dict.fromkeys(units)
+    for uid, paths in sorted(units.items()):
+        groups = defaultdict(set)
+        for path in paths:
+            groups[_deepest_directory(path, exclusive_dirs)].add(path)
+        if len(groups) == 1:
+            unit_dirs[uid] = next(iter(groups))
+            continue
+
+        del units[uid]
+        for directory in sorted(groups, key=lambda path: path or ""):
+            members = groups[directory]
+            if directory:
+                key = directory + "/"
+            else:
+                key = uid if _deepest_directory(uid, exclusive_dirs) is None else min(members)
+            if key in units:
+                key = min(members)
+            units[key] = members
+            unit_dirs[key] = directory
+    return unit_dirs
+
+
+def _match_rows(units, rows, exclusive_dirs, unit_dirs, explicit, fallback):
+    primary = {uid: _words(posixpath.basename(uid.rstrip("/"))) for uid in units}
+    terms = {uid: set().union(*(_words(p) for p in members)) for uid, members in units.items()}
+    candidates = []
+    for mid, (node, _) in rows.items():
+        words = _words(node["label"])
         for uid in units:
+            directory = unit_dirs[uid]
+            rank, depth, exact_dir = 0, 0, False
+            if uid in explicit[mid]:
+                rank = 2
+            elif directory:
+                if exclusive_dirs[directory] != mid:
+                    continue
+                rank, depth, exact_dir = 1, directory.count("/") + 1, uid == directory + "/"
+
             overlap = words & primary[uid]
-            score = scores[uid] + 40 * len(overlap) + 12 * len(words & (terms[uid] - primary[uid]))
+            score = 40 * len(overlap) + 12 * len(words & (terms[uid] - primary[uid]))
             if overlap and primary[uid] <= words:
                 score += 30
-            if score:
-                candidates.append((score + 5 * uid.endswith("/"), len(units[uid]), node["label"], uid, mid))
+            if not rank:
+                # A basename lookup is weaker than a repository-relative declaration.
+                score += 100 * fallback[mid][uid]
+            if rank or score:
+                priority = (rank, depth, exact_dir, score, uid.endswith("/"), len(units[uid]), node["label"])
+                candidates.append((priority, uid, mid))
 
     matches, claimed = {}, set()
-    for _, _, _, uid, mid in sorted(candidates, reverse=True):
+    for _, uid, mid in sorted(candidates, reverse=True):
         if mid not in matches and uid not in claimed:
             matches[mid] = uid
             claimed.add(uid)
+    return matches, claimed
+
+
+def _attach_rows(units, rows, tracked, *, limit=False):
+    units = {uid: paths.copy() for uid, paths in units.items()}
+    by_name, directories = _tracked_locations(tracked)
+    exclusive_dirs, files, basenames, dead = _row_claims(rows, tracked, by_name, directories)
+    unit_dirs = _split_mixed_units(units, exclusive_dirs)
+    owners = _ownership(units)
+    explicit = {mid: {owners[p] for p in files[mid] if p in owners} for mid in rows}
+    fallback = {mid: Counter(owners[p] for p in basenames[mid] if p in owners) for mid in rows}
+    matches, claimed = _match_rows(units, rows, exclusive_dirs, unit_dirs, explicit, fallback)
     for mid, uid in matches.items():
-        for other in sorted(explicit[mid] - claimed):
+        legacy = {other for other in fallback[mid] if exclusive_dirs.get(unit_dirs[other], mid) == mid}
+        for other in sorted((explicit[mid] | legacy) - claimed):
             units[uid].update(units.pop(other))
             claimed.add(other)
+
+    display_paths = {}
+    for other in sorted(units.keys() - claimed):
+        directory = unit_dirs[other]
+        mid = exclusive_dirs.get(directory)
+        if mid not in matches:
+            continue
+        uid = matches[mid]
+        units[uid].update(units.pop(other))
+        claimed.add(other)
+        prefix = directory + "/"
+        display = display_paths.get(mid, uid)
+        if display.endswith("/") and display != prefix and display.startswith(prefix):
+            display_paths[mid] = prefix
     if limit:
         _limit_units(units, claimed)
 
-    nodes, members = _attached_nodes(units, rows, matches)
+    nodes, members = _attached_nodes(units, rows, matches, display_paths)
     return nodes, members, len(dead - matches.keys())
 
 
@@ -895,11 +993,14 @@ def _add_metadata(nodes, members, hot, goals):
         node = nodes[mid]
         node["hot"] = not hot.isdisjoint(paths)
         display = node["path"]
+        if paths:
+            scope_paths = paths
+        else:
+            scope_paths = (display.rstrip("/"),)
         for allowed, goal in goals:
-            if any(matches(display.rstrip("/"), pattern)
-                   or (display.endswith("/") and matches(pattern, display))
-                   or any(matches(p, pattern) for p in paths)
-                   for pattern in allowed):
+            if any(matches(path, pattern) for path in scope_paths for pattern in allowed) or (
+                not paths and display.endswith("/") and any(matches(pattern, display) for pattern in allowed)
+            ):
                 node["active_goal"] = goal
                 break
 
@@ -1075,8 +1176,11 @@ def _atlas_topology(root, parsed_rows, scan, *, limit=False):
     rows = {}
     for row in parsed_rows:
         node = _row_node(row, root)
-        if node["id"]:
-            rows.setdefault(node["id"], (node, row))
+        mid = node["id"]
+        if mid:
+            if mid not in rows:
+                rows[mid] = (node, [])
+            rows[mid][1].append(row)
     if scan is None:
         entries = list(rows.values())[:MAX_NODES] if limit else rows.values()
         return {node["id"]: node for node, _ in entries}, {}, {}, {}, 0
