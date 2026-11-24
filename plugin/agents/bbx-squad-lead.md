@@ -31,8 +31,8 @@ python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py status <repo> 
 - **门禁或验测失败**。将确认的失败原因、实测与修正要求整理成 `--findings` 打回。历史越界直接 `recast`，隔离无效提交链。两轮修补仍未通过时先判断是否需要厘清规约、拆小切片或重铸。仅在确认高耦合并发或复杂算法死结时对恢复命令显式加 `--tier astra`，常规续跑使用 Sol。
 
 ```text
-python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py run <repo> <run_id> <slice_id> --continue
-python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py run <repo> <run_id> <slice_id> --findings '<findings_json>'
+python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py run <repo> <run_id> <slice_id> --continue --note "<note>" --auto-stage
+python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py run <repo> <run_id> <slice_id> --findings '<findings_json>' --auto-stage
 python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py recast <repo> <run_id> <slice_id> --reason "<reason>"
 ```
 
