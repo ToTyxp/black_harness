@@ -279,6 +279,33 @@ class AtlasGraphTests(unittest.TestCase):
         self.assertEqual(nodes["web"]["path"], "ops/")
         self.assertEqual(self.module_files(), {"web": paths})
 
+    def test_tracked_ids_and_colliding_display_labels_keep_separate_modules(self):
+        routes = [f"app/{segment}/{name}.ts" for segment in ("(admin)", "[id]") for name in ("a", "b")]
+        long_prefix = "long/" + "x" * 64
+        long_paths = [long_prefix + name + ".ts" for name in ("a", "b")]
+        private_paths = [f"handlers/{name}/file.ts" for name in ("a", "b")]
+        paths = routes + long_paths + private_paths
+        self.track(dict.fromkeys(paths, "export function run() {}\n"))
+        document = [f"| {path} | local | none | local |\n" for path in routes + long_paths]
+        document.extend(f"| private[/private/{name}.ts] | owns `{path}` | none | local |\n"
+                        for name, path in zip(("a", "b"), private_paths))
+        self.write("ARCHITECTURE.md", "".join(document))
+
+        inventory = atlas_interfaces.inspect_workspace_atlas(str(self.workspace))["modules"]
+        self.assertEqual(len(inventory), len(paths))
+        self.assertEqual(len({module["id"] for module in inventory}), len(paths))
+        by_path = {}
+        for module in inventory:
+            self.assertFalse(module["unmapped"])
+            self.assertEqual(len(module["interfaces"]), 1)
+            by_path[module["interfaces"][0]["path"]] = module["label"]
+        self.assertEqual(by_path, {
+            **{path: path for path in routes},
+            **dict.fromkeys(long_paths, long_prefix[:64]),
+            **dict.fromkeys(private_paths, "private[]"),
+        })
+        self.assertNotIn("/private/", json.dumps(inventory))
+
     def test_scope_hints_preserve_scoped_packages_and_route_groups(self):
         owned = {"packages/@openmaic/classroom/task.py", "lib/engine.py", "app/(admin)/console.py"}
         unowned = {"packages/@openmaic/editor/view.py", "packages/other/store.py",

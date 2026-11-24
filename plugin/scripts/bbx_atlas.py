@@ -174,8 +174,7 @@ def _words(path):
     return {word for word in WORDS.split(path.casefold()) if word} - GENERIC_WORDS
 
 
-def _row_node(row, root):
-    label = _safe_text(row.get("module_id"), 64, root)
+def _row_node(row, label, root):
     node_id = quote(label, safe="._-/", errors="surrogatepass")
     only = _safe_text(row.get("only_does"), ATLAS_DISPLAY_TEXT_LIMIT, root)
     tag = _safe_text(row.get("status"), 8, root)
@@ -773,7 +772,7 @@ def _row_claims(rows, tracked, by_name, directories):
             mentions.update(row_mentions)
             if isinstance(hint, str):
                 exact.update(_scope_hint_paths(hint))
-            module_id = row["module_id"]
+            module_id = row["module_id"].strip()
             path = module_id.removeprefix("./").rstrip("/")
             if path in tracked or path in directories:
                 exact.add(module_id)
@@ -937,8 +936,7 @@ def _consolidate_unmapped(units, claimed, tracked):
                 units.setdefault(target, set()).update(units.pop(uid))
 
 
-def _attach_rows(units, rows, tracked):
-    by_name, directories = _tracked_locations(tracked)
+def _attach_rows(units, rows, tracked, by_name, directories):
     exclusive_dirs, files, basenames, dead = _row_claims(rows, tracked, by_name, directories)
     unit_dirs = _split_mixed_units(units, exclusive_dirs)
     if files:
@@ -1243,23 +1241,48 @@ def _scan_code(root, *, include_metadata=True):
     return tracked, units, file_edges, metadata
 
 
+def _registered_rows(root, parsed_rows, tracked, directories):
+    rows, records_by_raw_id = {}, {}
+    suffixes = Counter()
+    for row in parsed_rows:
+        raw_id = row.get("module_id")
+        if not isinstance(raw_id, str) or not (raw_id := raw_id.strip()):
+            continue
+        if raw_id in records_by_raw_id:
+            records_by_raw_id[raw_id].append(row)
+            continue
+
+        path = raw_id.removeprefix("./").rstrip("/")
+        if (path in tracked or path in directories) and not ABSOLUTE_PATH.match(raw_id):
+            label = raw_id.removeprefix(str(root) + os.sep)[:64]
+        else:
+            label = _safe_text(raw_id, 64, root)
+        if not label:
+            continue
+
+        node = _row_node(row, label, root)
+        base = mid = node["id"]
+        while mid in rows:
+            suffixes[base] += 1
+            mid = f"{base}~{suffixes[base] + 1}"
+        node["id"] = mid
+        records = records_by_raw_id[raw_id] = [row]
+        rows[mid] = node, records
+    return rows
+
+
 def _atlas_topology(root, parsed_rows, scan, *, limit=False):
     """Return the topology, stale registration count, and totals before limiting."""
-    rows = {}
-    for row in parsed_rows:
-        node = _row_node(row, root)
-        mid = node["id"]
-        if mid:
-            if mid not in rows:
-                rows[mid] = (node, [])
-            rows[mid][1].append(row)
+    tracked = scan[0] if scan is not None else ()
+    by_name, directories = _tracked_locations(tracked)
+    rows = _registered_rows(root, parsed_rows, tracked, directories)
     if scan is None:
         entries = list(rows.values())[:MAX_NODES] if limit else rows.values()
         counts = {"registered_count": len(rows), "unmapped_count": 0}
         return {node["id"]: node for node, _ in entries}, {}, {}, {}, 0, counts
-    tracked, scanned_units, file_edges, _ = scan
+    _, scanned_units, file_edges, _ = scan
     units = {uid: paths.copy() for uid, paths in scanned_units.items()}
-    matches, claimed, display_paths, pruned = _attach_rows(units, rows, tracked)
+    matches, claimed, display_paths, pruned = _attach_rows(units, rows, tracked, by_name, directories)
     _consolidate_unmapped(units, claimed, tracked)
     counts = {"registered_count": len(matches), "unmapped_count": len(units) - len(matches)}
     if limit:

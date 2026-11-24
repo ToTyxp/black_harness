@@ -73,7 +73,7 @@ def _module_scope(cell):
 
 
 def parse_architecture_rows(workspace: str) -> List[Dict[str, str]]:
-    """Parse module rows with full descriptions up to the safety limit."""
+    """Parse full module IDs and descriptions bounded by the safety limit."""
     if not workspace:
         return []
     modules = []
@@ -116,7 +116,7 @@ def parse_architecture_rows(workspace: str) -> List[Dict[str, str]]:
                     continue
                 only_does, never_does, flow = columns[-3:]
                 modules.append({
-                    "module_id": module_id[:64],
+                    "module_id": module_id,
                     "scope_hint": scope_hint,
                     "status": columns[1][:32] if len(columns) == 5 else "",
                     "only_does": only_does[:ATLAS_RAW_CELL_LIMIT],
