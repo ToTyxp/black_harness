@@ -7,6 +7,7 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from guards.bbx_cli_spec import is_bbx_help_argv
 from guards.defaults import MODEL_NAME_PATTERN
 from guards.shell_guard import bbx_command_operands, extract_script_command
 
@@ -195,6 +196,8 @@ def post_tool_diagnostic(response):
 
 
 def _classify_bbx_command(argv):
+    if is_bbx_help_argv(argv):
+        return "worktree", "run_command"
     subcommand = argv[1] if len(argv) > 1 else ""
     options, _ = bbx_command_operands(argv[2:])
     options = options or {}

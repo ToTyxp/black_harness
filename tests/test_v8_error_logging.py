@@ -475,6 +475,37 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
                          {"component": "plugin_hook", "action": "autopilot_recommended", "exit_code": 0,
                           "is_anomaly": False, "anomaly_type": "NONE"})
 
+    def test_bbx_help_returns_a_json_decision_for_authenticated_sessions(self):
+        self.enterContext(patch.dict(os.environ, CODEX_BLACKBOX_CONFIG_DIR=str(self.root / "config")))
+        prefix = f'python3 -B "{RUNTIME / "bbx.py"}"'
+        root_identity = "Root request"
+        locks = [
+            f"[SUBAGENT_LOCK role={role} task=demo wt={self.root / 'removed'}]"
+            for role in ("worker", "reviewer", "squad_lead")
+        ]
+        help_args = ("--help", "run -h", "run --help", "merge-main --help")
+        invalid_args = ("--help --extra", "run --help --extra", "unknown --help")
+        set_workspace_pause(str(self.root), False)
+        for autopilot in (False, True):
+            set_workspace_autopilot(str(self.root), autopilot)
+            identities = (root_identity, *locks, "") if autopilot else (root_identity,)
+            for identity in identities:
+                for invocation in (*help_args, *invalid_args):
+                    with self.subTest(autopilot=autopilot, identity=identity, invocation=invocation):
+                        result = self.hook("PreToolUse", "run_command", {"CommandLine": f"{prefix} {invocation}"},
+                                           identity=identity)
+                        if identity and invocation in help_args:
+                            self.assertEqual(result, {"decision": "allow"})
+                        else:
+                            self.assertEqual(result["decision"], "ask" if identity == root_identity else "deny")
+
+    def test_bbx_help_still_checks_protected_tool_paths(self):
+        command = f'python3 -B "{RUNTIME / "bbx.py"}" --help'
+        for tool_args in ({"cwd": "~/.ssh"}, {"path": "~/.ssh/id_rsa"}):
+            with self.subTest(tool_args=tool_args):
+                result = self.hook("PreToolUse", "run_command", {"CommandLine": command, **tool_args})
+                self.assertEqual(result["decision"], "deny")
+
     def test_commands_keep_the_guard_and_manual_landing(self):
         prefix = f'python3 -B "{RUNTIME / "bbx.py"}"'
         batch = f"{prefix} batch-init . --branch feat/demo --goal demo --slices '[]'"

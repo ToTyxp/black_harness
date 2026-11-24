@@ -1153,6 +1153,11 @@ assert _matches_locked_slice(sys.argv[2], 'run', 'v9', 'v9', sys.argv[3])
         for identity in (worker, self.lock):
             self.assertEqual(self.decision(f"{autopilot} toggle", identity=identity), "deny")
 
+    def test_bbx_help_telemetry_is_a_generic_worktree_command(self):
+        args = {"CommandLine": f"{self.command} run --help"}
+        self.assertEqual(classify_post_tool("run_command", args, "", 0),
+                         ("worktree", "run_command", 0, False, "NONE"))
+
     def test_telemetry_uses_existing_action_names(self):
         for invocation, action in {
             "run --backend sol": "sol_worker_run", "run --backend=astra": "astra_worker_run",
