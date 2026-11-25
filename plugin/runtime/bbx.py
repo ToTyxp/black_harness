@@ -6,6 +6,7 @@ from __future__ import annotations
 from argparse import ArgumentParser
 from contextlib import redirect_stdout, suppress
 from dataclasses import asdict
+from hashlib import sha256
 from inspect import signature
 from io import StringIO
 import json
@@ -39,6 +40,7 @@ from guards.git_fence import _is_ancestor as _git_is_ancestor
 
 _WORKER_RULES = Path(__file__).resolve().parent / "prompts" / "WORKER_AGENTS.md"
 _LAND_RETRY_DELAYS = (0.05, 0.1, 0.2)
+_REVIEW_EXCERPT_LIMIT = 600
 
 
 class CommandError(Exception):
@@ -157,14 +159,20 @@ def _batch_init(args):
                 raise CommandError("batch-init", "RUN_MANIFEST_CONFLICT", run_id)
             run = ledger.project_run(events)
             base_sha = run["base_sha"]
-            if all(item["slice_id"] in run["slices"] for item in manifest):
+            complete = all(item["slice_id"] in run["slices"] for item in manifest)
+            if (instance_id := run["instance_id"]) is not None:
+                current = ledger.read_branch_instance(repo, target_ref)
+                if current != instance_id and (current is not None or not complete):
+                    raise CommandError("batch-init", "BRANCH_INSTANCE_MISMATCH", target_ref)
+            if complete:
                 return {"run_id": run_id, "run": run}
             _require_open(run, "batch-init")
         else:
             child = git.child_create(repo, args.branch)
             base_sha = child["base_sha"]
             _event(repo, run_id, "run_created", target_ref=target_ref, base_sha=base_sha,
-                   goal=args.goal, planned_slices=[item["slice_id"] for item in manifest], slice_manifest=manifest)
+                   instance_id=child["instance_id"], goal=args.goal,
+                   planned_slices=[item["slice_id"] for item in manifest], slice_manifest=manifest)
 
     for item in manifest:
         slice_id = item["slice_id"]
@@ -303,7 +311,7 @@ def _selected_round(args, state):
     return backend, spec
 
 
-def _start_round(args):
+def _start_round(args, *, findings, note):
     repo, run_id, slice_id = args.repo, args.run_id, args.slice_id
     with ledger.run_lock(repo, run_id):
         run = _read_run(repo, run_id)
@@ -346,7 +354,7 @@ def _start_round(args):
             "compaction_extensions": state["compaction_extensions"] if args.continue_turn else 0,
             "continuation": args.continue_turn,
         }
-        _event(repo, run_id, "round_started", **started)
+        _event(repo, run_id, "round_started", **started, findings=findings, note=note)
     return run, state, started
 
 
@@ -410,7 +418,7 @@ def _run(args):
     if not isinstance(findings, list):
         raise CommandError("arguments", "INVALID_FINDINGS", "Expected a JSON array")
     with ledger.slice_lock(repo, run_id, slice_id, blocking=False):
-        run, state, started = _start_round(args)
+        run, state, started = _start_round(args, findings=findings, note=args.note)
         wt = Path(state["wt_real"])
         try:
             git.update_step_round_config(wt, run_id=run_id, slice_id=slice_id,
@@ -521,9 +529,13 @@ def _recast(args):
         state = _slice(run, slice_id)
         _require_unstaged(run, state, "recast")
         base_sha = run["base_sha"]
-        archive = git.recast_slice_clone(repo, Path(state["wt_real"]), slice_id=slice_id, base_sha=base_sha)
+        wt = Path(state["wt_real"])
+        archive = git.recast_slice_clone(repo, wt, slice_id=slice_id, base_sha=base_sha)
+        audit = {}
+        if not args.reason.strip() and (excerpt := git.read_recast_notes_excerpt(wt)):
+            audit["recast_notes_excerpt"] = excerpt
         _event(repo, run_id, "slice_recast", slice_id=slice_id, head_sha=base_sha, base_sha=base_sha,
-               archive_ref=archive, reason=args.reason, session_id=None, compaction_extensions=0)
+               archive_ref=archive, reason=args.reason, session_id=None, compaction_extensions=0, **audit)
     return {"run_id": run_id, "slice_id": slice_id, "archive_ref": archive, "head_sha": base_sha}
 
 
@@ -566,6 +578,7 @@ def _land(args):
     with ledger.run_lock(repo, run_id):
         run = _read_run(repo, run_id)
         target = run["target_ref"]
+        instance_id = run.get("instance_id")
         if run["abandoned"]:
             raise CommandError("land", "RUN_CLOSED")
         landed = run["landed"]
@@ -583,12 +596,13 @@ def _land(args):
                         prepared = None
                 if prepared is None:
                     replay = git.prepare_and_replay_batch(repo, run_id=run_id, target_ref=target,
-                                                          base_sha=run["base_sha"], slices=slices)
+                                                          base_sha=run["base_sha"], slices=slices,
+                                                          expected_instance_id=instance_id)
                     prepared = {**replay, "target_ref": target}
                     _event(repo, run_id, "batch_landing_prepared", **prepared)
                 old, new = prepared["current_tip"], prepared["landed_oid"]
                 try:
-                    git.advance_target_branch(repo, target, old, new)
+                    git.advance_target_branch(repo, target, old, new, expected_instance_id=instance_id)
                 except (SchemaError, subprocess.CalledProcessError) as exc:
                     if not (_retryable_landing_error(exc) or (
                         isinstance(exc, subprocess.CalledProcessError) and _branch_tip(repo, target) != old
@@ -745,6 +759,25 @@ def _changed_paths(repo, before, after, patch_changed):
     return sorted(paths)
 
 
+def _review_target(repo):
+    with suppress(subprocess.CalledProcessError):
+        ref = os.fsdecode(_review_git(repo, "symbolic-ref", "-q", "HEAD")).removesuffix("\n")
+        if ref.startswith("refs/heads/"):
+            return ref
+    return None
+
+
+def _write_review_ref(repo, target, instance_id, head, mode, result, prompt, output):
+    with suppress(OSError, ledger.LedgerError, SchemaError):
+        ledger.write_review_record(repo, {
+            "schema": "bbx.review_ref.v1", "review_id": f"rev_{uuid4().hex[:12]}", "ts": ledger._utc_now(),
+            "target_ref": target, "instance_id": instance_id, "head_sha": head or None,
+            "mode": mode, "ok": result["ok"], "warning": result.get("warning"),
+            "prompt_digest": sha256(prompt.encode("utf-8")).hexdigest(), "prompt_excerpt": prompt[:_REVIEW_EXCERPT_LIMIT],
+            "output_digest": sha256(output.encode("utf-8")).hexdigest(), "output_excerpt": output[:_REVIEW_EXCERPT_LIMIT],
+        })
+
+
 def _review(args):
     repo = Path(os.fsdecode(_review_git(args.repo, "rev-parse", "--show-toplevel")).removesuffix("\n"))
     prompt = Path(args.prompt).expanduser().read_text(encoding="utf-8")
@@ -756,6 +789,11 @@ def _review(args):
         if any(out.is_relative_to(path) for path in worktrees):
             raise CommandError("review", "OUTPUT_INSIDE_REVIEW_TREE", str(out))
     status_before = (_git_ref_oid(str(repo), "HEAD"), _review_status(repo))
+    target = _review_target(repo)
+    instance_id = None
+    if target is not None:
+        with suppress(OSError, ledger.LedgerError, SchemaError):
+            instance_id = ledger.read_branch_instance(repo, target)
     before = git.review_tracked_snapshot(repo) if status_before[0] else _review_unborn_patch(repo)
     turn = run_review(backend=args.backend, repo_dir=str(repo), prompt_text=prompt,
                       role=args.mode, effort=args.effort, session_id=args.session,
@@ -778,14 +816,33 @@ def _review(args):
             result.update(_failure("output", "REVIEW_OUTPUT_WRITE_FAILED", str(exc), out=str(out)))
         else:
             result["out"] = str(out)
+    _write_review_ref(repo, target, instance_id, status_before[0], args.mode, result, prompt, turn.raw_text)
     return result
+
+
+def _status_run(run):
+    slices = {}
+    for slice_id, state in run["slices"].items():
+        view = {key: value for key, value in state.items() if key != "recast_notes_excerpt"}
+        if isinstance(recast := view.get("recast"), dict):
+            view["recast"] = {key: value for key, value in recast.items() if key != "recast_notes_excerpt"}
+        view["rounds"] = [
+            {key: value for key, value in entry.items() if key not in ("findings", "note")}
+            for entry in state["rounds"]
+        ]
+        slices[slice_id] = view
+    return {**run, "slices": slices}
 
 
 def _status(args):
     if args.run_id:
-        return {"run": ledger.load_run_state(args.repo, args.run_id)}
-    return {"runs": [ledger.load_run_state(args.repo, run_id) for run_id in ledger.list_run_ids(args.repo)],
-            "merges": ledger.read_merge_records(args.repo)}
+        return {"run": _status_run(ledger.load_run_state(args.repo, args.run_id))}
+    runs = [_status_run(ledger.load_run_state(args.repo, run_id)) for run_id in ledger.list_run_ids(args.repo)]
+    merges = [
+        {key: value for key, value in record.items() if key != "intent_source"}
+        for record in ledger.read_merge_records(args.repo)
+    ]
+    return {"runs": runs, "merges": merges}
 
 
 def _atlas(args):

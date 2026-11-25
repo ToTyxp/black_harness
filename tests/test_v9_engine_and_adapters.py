@@ -3,6 +3,8 @@
 from contextlib import ExitStack, contextmanager, redirect_stdout
 from copy import deepcopy
 import asyncio
+from datetime import datetime, timedelta
+from hashlib import sha256
 from io import StringIO
 import json
 import os
@@ -32,6 +34,8 @@ TIP = "b" * 40
 LANDED = "c" * 40
 SESSION = "12345678-1234-1234-1234-123456789abc"
 REF = "refs/heads/feat/demo"
+INSTANCE = "inst_" + "a" * 16
+OTHER_INSTANCE = "inst_" + "b" * 16
 RUN_ID = "demo-run"
 SCOPE = {"allowed": ["src/**"], "protected": ["src/internal/**"]}
 SPEC = {
@@ -516,8 +520,12 @@ class EngineTests(unittest.TestCase):
                                                                  return_value=[]))
         self.write_merge = resources.enter_context(patch.object(bbx_ledger, "write_merge_record", autospec=True,
                                                                return_value=self.root / "merge.json"))
+        self.instance = resources.enter_context(patch.object(bbx_ledger, "read_branch_instance", autospec=True,
+                                                              return_value=INSTANCE))
+        self.write_review = resources.enter_context(patch.object(bbx_ledger, "write_review_record", autospec=True))
         self.child = resources.enter_context(patch.object(bbx_git, "child_create", autospec=True,
-            return_value={"base_sha": BASE, "branch": "feat/demo", "target_ref": REF, "child_wt": str(self.root / "child")}))
+            return_value={"base_sha": BASE, "branch": "feat/demo", "target_ref": REF, "instance_id": INSTANCE,
+                          "child_wt": str(self.root / "child")}))
         resources.enter_context(patch.object(bbx_git, "branch_ref", autospec=True, return_value=REF))
         self.create = resources.enter_context(patch.object(bbx_git, "create_slice_clone", autospec=True, return_value=self.wt))
         self.config = resources.enter_context(patch.object(bbx_git, "update_step_round_config", autospec=True))
@@ -530,6 +538,8 @@ class EngineTests(unittest.TestCase):
                                                            return_value={"salvaged_count": 1, "salvaged_head_sha": TIP}))
         self.recast = resources.enter_context(patch.object(bbx_git, "recast_slice_clone", autospec=True,
                                                           return_value="refs/bbx/v9/recast/demo"))
+        self.recast_notes = resources.enter_context(patch.object(bbx_git, "read_recast_notes_excerpt", autospec=True,
+                                                                return_value=""))
         resources.enter_context(patch.object(bbx_git, "locked_step_repo", autospec=True,
                                              side_effect=lambda wt, blocking=True: self.step_repo(wt)))
         self.step_tip = resources.enter_context(patch.object(bbx_git, "step_tip", autospec=True, return_value=TIP))
@@ -577,6 +587,10 @@ class EngineTests(unittest.TestCase):
         self.create.side_effect = create
         self.init(*manifest, ok=False)
         self.assertEqual([event["type"] for event in self.events()], ["run_created", "slice_created"])
+        self.assertEqual(self.events()[0]["instance_id"], INSTANCE)
+        self.instance.return_value = OTHER_INSTANCE
+        self.assertEqual(self.init(*manifest, ok=False)["reason"], "BRANCH_INSTANCE_MISMATCH")
+        self.instance.return_value = INSTANCE
         self.create.side_effect = None
         path = self.root / "slices.json"
         path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -592,7 +606,9 @@ class EngineTests(unittest.TestCase):
     def test_manifest_retry_normalizes_legacy_empty_scope(self):
         self.init("orders")
         self.db.logs[RUN_ID][0]["slice_manifest"][0]["spec"] = {"scope": {}}
-        self.init("orders")
+        self.db.logs[RUN_ID][0].pop("instance_id")
+        self.assertIsNone(self.init("orders")["run"]["instance_id"])
+        self.instance.assert_not_called()
         self.create.assert_called_once()
 
     def test_busy_lock_and_missing_spec_write_no_round(self):
@@ -628,13 +644,21 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(finished["turn"], {"ok": True, "exit_code": 0})
         self.assertEqual(finished["metrics"], {"tok_per_sec": 12})
         self.assertNotIn("spec", finished)
-        self.assertEqual(self.events()[-3]["spec"], SPEC)
+        started = self.events()[-3]
+        self.assertEqual(started["spec"], SPEC)
+        self.assertEqual(started["findings"], [{"issue": "tax rounding"}])
+        self.assertEqual(started["note"], "first round")
         self.assertEqual(result["spec"], SPEC)
         self.assertEqual(result["turn"]["raw_text"], json.dumps(RECEIPT))
         self.verify.assert_called_once_with(self.repo, pinned_oid=TIP, verify_cmd=SPEC["verify_cmd"])
         self.config.assert_called_once_with(self.wt, run_id=RUN_ID, slice_id="orders", round_id="r1", scope=SCOPE)
         request = self.turn.call_args.args[0]
         self.assertEqual(request.backend, adapters.DEFAULT_BACKEND)
+        self.assertEqual(json.loads(request.prompt.split("\n\n", 1)[1]), {
+            "run_id": RUN_ID, "slice_id": "orders", "round_id": "r1", "goal": "Fix totals",
+            "base_sha": BASE, "expected_head_sha": BASE, "spec_version": 1, **SPEC,
+            "findings": [{"issue": "tax rounding"}], "note": "first round",
+        })
         for value in ("first round", "tax rounding", "Totals match", "Totals exclude tax", "Simplicity > speed",
                       "Correct totals", "src/order.py", "The frozen verify_cmd is the verification ceiling for this slice",
                       "independently reruns verify_cmd against the imported commit"):
@@ -869,8 +893,8 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(self.events()[-1]["type"], "batch_landed")
             replay.assert_called_once_with(self.repo, run_id=RUN_ID, target_ref=REF, base_sha=BASE,
                                            slices=[{"slice_id": "orders", "staged_oid": TIP, "commits": [TIP],
-                                                    "touched_paths": ["src/order.py"]}])
-            advance.assert_called_once_with(self.repo, REF, BASE, LANDED)
+                                                    "touched_paths": ["src/order.py"]}], expected_instance_id=INSTANCE)
+            advance.assert_called_once_with(self.repo, REF, BASE, LANDED, expected_instance_id=INSTANCE)
 
     def test_landing_retries_lock_contention_and_replays_after_competing_advance(self):
         self.init({"slice_id": "orders", "spec": SPEC})
@@ -890,8 +914,8 @@ class EngineTests(unittest.TestCase):
               patch.object(bbx, "_is_ancestor", return_value=False), patch.object(bbx.time, "sleep")):
             result = self.cli("land-batch", RUN_ID)
         self.assertEqual(result["landed_oid"], replayed)
-        self.assertEqual(advance.call_args_list, [call(self.repo, REF, BASE, LANDED)] * 2
-                         + [call(self.repo, REF, competing, replayed)])
+        self.assertEqual(advance.call_args_list, [call(self.repo, REF, BASE, LANDED, expected_instance_id=INSTANCE)] * 2
+                         + [call(self.repo, REF, competing, replayed, expected_instance_id=INSTANCE)])
 
         self.db.logs[RUN_ID].pop()  # Retry the prepared update with a persistent lock.
         with (patch.object(bbx, "_branch_tip", return_value=competing),
@@ -929,7 +953,7 @@ class EngineTests(unittest.TestCase):
                     advance.assert_not_called()
                 else:
                     replay.assert_called_once()
-                    advance.assert_called_once_with(self.repo, REF, other, replayed)
+                    advance.assert_called_once_with(self.repo, REF, other, replayed, expected_instance_id=INSTANCE)
 
     def test_merge_main_includes_all_ancestral_landed_runs(self):
         for run_id, ref in (("first", REF), ("second", REF), ("different-branch", "refs/heads/feat/other")):
@@ -1044,24 +1068,101 @@ class EngineTests(unittest.TestCase):
 
     def test_review_keeps_output_and_opaque_session_on_concurrent_changes(self):
         prompt = self.root / "prompt.md"
-        prompt.write_text("audit this", encoding="utf-8")
+        prompt_text = "审" * 601
+        prompt.write_text(prompt_text, encoding="utf-8")
         out = self.root / "new" / "reports" / "review.md"
-        turn = adapters.TurnResult(True, 0, "acp", "session/opaque", raw_text="review\ncomplete")
+        turn = adapters.TurnResult(True, 0, "acp", "session/opaque", raw_text="复" * 601)
         with (patch.object(bbx_git, "review_tracked_snapshot", side_effect=[(BASE, "a"), (BASE, "b")]),
               patch.object(bbx, "_git_ref_oid", return_value=BASE),
-              patch.object(bbx, "_review_git", return_value=os.fsencode(self.repo) + b"\n"),
+              patch.object(bbx, "_review_git", side_effect=[os.fsencode(self.repo) + b"\n", REF.encode() + b"\n"]),
               patch.object(bbx, "_review_status", return_value={"file.txt": b" M"}),
               patch.object(bbx, "_worktree_records", return_value=[(str(self.repo), "")]),
               patch.object(bbx, "_repo_common_git", return_value=str(self.repo / ".git")),
               patch.object(bbx, "run_review", autospec=True, return_value=turn) as review):
             result = self.cli("review", "--prompt", str(prompt), "--out", str(out), "--backend", "acp",
                               "--mode", "plan-audit", "--session", "session/old")
-        review.assert_called_once_with(backend="acp", repo_dir=str(self.repo), prompt_text="audit this",
+        review.assert_called_once_with(backend="acp", repo_dir=str(self.repo), prompt_text=prompt_text,
                                        role="plan-audit", effort=None, session_id="session/old")
         self.assertEqual(result["warning"]["reason"], "REVIEW_TREE_CHANGED")
         self.assertIn("file.txt", result["warning"]["paths"])
         self.assertEqual((out.read_text(), result["raw_text"], result["session_id"]),
                          (turn.raw_text, turn.raw_text, turn.session_id))
+        self.instance.assert_called_once_with(self.repo, REF)
+        repo, record = self.write_review.call_args.args
+        self.assertEqual(repo, self.repo)
+        self.assertRegex(record.pop("review_id"), r"^rev_[0-9a-f]{12}$")
+        self.assertEqual(datetime.fromisoformat(record.pop("ts")).utcoffset(), timedelta(0))
+        self.assertEqual(record, {
+            "schema": "bbx.review_ref.v1", "target_ref": REF, "instance_id": INSTANCE, "head_sha": BASE,
+            "mode": "plan-audit", "ok": True, "warning": result["warning"],
+            "prompt_digest": sha256(prompt_text.encode()).hexdigest(), "prompt_excerpt": prompt_text[:600],
+            "output_digest": sha256(turn.raw_text.encode()).hexdigest(), "output_excerpt": turn.raw_text[:600],
+        })
+
+    def test_detached_failed_review_uses_this_turn_with_stale_out_and_read_only_ledger(self):
+        prompt = self.root / "prompt.md"
+        prompt.write_text("current prompt", encoding="utf-8")
+        out = self.root / "review.md"
+        out.write_text("previous review", encoding="utf-8")
+        turn = adapters.TurnResult(False, 70, "acp", raw_text="current failure", reason="review_failed")
+        failures = (
+            PermissionError("read-only workspace"),
+            bbx_ledger.LedgerError("BAD_LEDGER_PATH", "read-only ledger"),
+            bbx.SchemaError("BAD_LEDGER_PATH", "read-only metadata", 64),
+        )
+        for failure in failures:
+            with self.subTest(failure=failure):
+                self.write_review.side_effect = failure
+                with (patch.object(bbx_git, "review_tracked_snapshot", return_value=(BASE, "patch")),
+                      patch.object(bbx, "_git_ref_oid", return_value=BASE),
+                      patch.object(bbx, "_review_git", side_effect=[
+                          os.fsencode(self.repo) + b"\n", subprocess.CalledProcessError(1, "symbolic-ref"),
+                      ]),
+                      patch.object(bbx, "_review_status", return_value={}),
+                      patch.object(bbx, "_worktree_records", return_value=[]),
+                      patch.object(bbx, "_repo_common_git", return_value=None),
+                      patch.object(bbx, "run_review", autospec=True, return_value=turn)):
+                    result = self.cli("review", "--prompt", str(prompt), "--out", str(out), ok=False)
+                self.assertEqual((result["reason"], result["raw_text"]), (turn.reason, turn.raw_text))
+                record = self.write_review.call_args.args[1]
+                self.assertEqual((record["target_ref"], record["instance_id"], record["head_sha"]), (None, None, BASE))
+                self.assertFalse(record["ok"])
+                self.assertEqual(record["output_excerpt"], turn.raw_text)
+                self.assertEqual(record["output_digest"], sha256(turn.raw_text.encode()).hexdigest())
+                self.assertEqual(out.read_text(), "previous review")
+        self.instance.assert_not_called()
+
+    def test_recast_audit_uses_notes_only_for_blank_reason_and_status_omits_audit_body(self):
+        self.init({"slice_id": "orders", "spec": SPEC})
+        self.cli("run", RUN_ID, "orders", "--note", "private note", "--findings", '["private finding"]')
+        self.recast_notes.return_value = "private recast notes"
+        self.cli("recast", RUN_ID, "orders", "--reason", "explicit")
+        self.recast_notes.assert_not_called()
+        self.assertEqual(self.events()[-1]["reason"], "explicit")
+        self.assertNotIn("recast_notes_excerpt", self.events()[-1])
+        self.cli("recast", RUN_ID, "orders", "--reason", "  ")
+        self.recast_notes.assert_called_once_with(self.wt)
+        self.assertEqual(self.events()[-1]["recast_notes_excerpt"], "private recast notes")
+        self.recast_notes.return_value = ""
+        self.cli("recast", RUN_ID, "orders")
+        self.assertNotIn("recast_notes_excerpt", self.events()[-1])
+
+        run = self.db.load_run_state(self.repo, RUN_ID)
+        state = run["slices"]["orders"]
+        state.update(recast_notes_excerpt="private recast notes",
+                     recast={"archive_ref": "archive", "recast_notes_excerpt": "private recast notes"})
+        self.merge_records.return_value = [{"verified_sha": LANDED, "intent_source": {"excerpt": "private intent"}}]
+        with patch.object(bbx_ledger, "load_run_state", return_value=run):
+            for status in (self.cli("status", RUN_ID), self.cli("status")):
+                view = (status["run"] if "run" in status else status["runs"][0])["slices"]["orders"]
+                self.assertEqual(view["recast"], {"archive_ref": "archive"})
+                self.assertNotIn("recast_notes_excerpt", view)
+                self.assertNotIn("note", view["rounds"][0])
+                self.assertNotIn("findings", view["rounds"][0])
+            self.assertEqual(status["merges"], [{"verified_sha": LANDED}])
+        self.assertEqual(state["rounds"][0]["note"], "private note")
+        self.assertEqual(state["recast"]["recast_notes_excerpt"], "private recast notes")
+        self.assertIn("intent_source", self.merge_records.return_value[0])
 
     def test_recast_status_gc_probe_and_cli_errors(self):
         self.assertEqual(self.cli("child-create", "feat/demo")["target_ref"], REF)
