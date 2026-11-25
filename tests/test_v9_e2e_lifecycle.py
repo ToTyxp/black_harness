@@ -280,10 +280,18 @@ class SeatbeltLifecycleTests(LifecycleFixture):
         self.assertEqual(self.git("status", "--porcelain"), "")
         record_path = Path(merged["merge_record"])
         self.assertEqual(record_path.parts[-2:], ("merges", f"{tip}.json"))
-        self.assertEqual(json.loads(record_path.read_text()), {
-            "verified_sha": tip, "target_ref": REF, "main_before": self.base,
-            "main_after": tip, "runs": ["batch-one", "batch-two"],
-        })
+        record = json.loads(record_path.read_text())
+        self.assertEqual(record["schema"], "bbx.merge.v2")
+        self.assertEqual(
+            {key: record[key] for key in ("verified_sha", "target_ref", "main_before", "main_after", "runs")},
+            {"verified_sha": tip, "target_ref": REF, "main_before": self.base,
+             "main_after": tip, "runs": ["batch-one", "batch-two"]},
+        )
+        self.assertRegex(record["instance_id"], r"^inst_[0-9a-f]{16}$")
+        self.assertTrue(record["merged_at"])
+        self.assertEqual([entry["run_id"] for entry in record["run_entries"]], ["batch-one", "batch-two"])
+        self.assertTrue(all(entry["has_merged_evidence"] and entry["ledger_offset"] > 0 for entry in record["run_entries"]))
+        self.assertEqual(record["reviews"], [])
 
     def test_r2_keeps_r1_trailers_and_lands_both_commits(self):
         state = self.batch("rounds", "left")["left"]
@@ -419,9 +427,12 @@ class GitAndReviewLifecycleTests(LifecycleFixture):
         self.assertTrue(child.is_dir())
         self.assertEqual(self.cli("status")["merges"], [])
         pending = self.repo / ".git" / "bbx" / "merges" / f".{verified}.pending"
+        pending_data = json.loads(pending.read_text())
         intent = {"verified_sha": verified, "target_ref": REF, "main_before": main_before,
                   "main_after": verified, "runs": ["rebased"]}
-        self.assertEqual(json.loads(pending.read_text()), intent)
+        self.assertEqual({key: pending_data[key] for key in intent}, intent)
+        self.assertRegex(pending_data["instance_id"], r"^inst_[0-9a-f]{16}$")
+        self.assertTrue(pending_data["merged_at"])
         self.git("commit", "--allow-empty", "-qm", "Main advances beyond verified child")
         later = self.git("rev-parse", "main")
         self.assertNotEqual(later, verified)
@@ -433,7 +444,12 @@ class GitAndReviewLifecycleTests(LifecycleFixture):
             self.assertEqual(self.git("for-each-ref", "--format=%(refname)", REF), "")
             self.assertFalse(child.exists())
             self.assertFalse(pending.exists())
-            self.assertEqual(self.cli("status")["merges"], [intent])
+            recorded, = self.cli("status")["merges"]
+            self.assertEqual(recorded["schema"], "bbx.merge.v2")
+            self.assertEqual({key: recorded[key] for key in intent}, intent)
+            self.assertEqual(recorded["instance_id"], pending_data["instance_id"])
+            self.assertEqual(recorded["merged_at"], pending_data["merged_at"])
+            self.assertNotIn("intent_source", recorded)
 
     def test_failed_main_fast_forward_clears_pending_without_recording_merge(self):
         child, main_before, verified = self.rebased_landed_child()

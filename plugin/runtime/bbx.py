@@ -792,13 +792,23 @@ def _merge_verified(repo, branch, target, verified, pending_path):
         try:
             advanced = git.merge_child_to_main(repo, branch, verified, cleanup=False,
                                                expected_main_before=before, expected_instance_id=instance_id)
-        except (SchemaError, subprocess.CalledProcessError) as exc:
+        except (Exception, KeyboardInterrupt) as exc:
+            actual = None
+            with suppress(OSError, subprocess.SubprocessError):
+                actual = _branch_tip(repo, MAIN_REF)
+            if actual is not None and _merge_contains(repo, verified, actual):
+                if isinstance(exc, (SchemaError, subprocess.CalledProcessError)):
+                    merged = _merge_snapshot(repo, metadata, before, merged, earlier)
+                    break
+                raise
+            if actual is not None:
+                pending_path.unlink(missing_ok=True)
+            if not isinstance(exc, (SchemaError, subprocess.CalledProcessError)):
+                raise
             if isinstance(exc, SchemaError) and exc.code not in ("MAIN_MOVED", "BRANCH_CAS_FAILED"):
                 raise
-            actual = _branch_tip(repo, MAIN_REF)
-            if _merge_contains(repo, verified, actual):
-                merged = _merge_snapshot(repo, metadata, before, merged, earlier)
-                break
+            if actual is None:
+                raise
             if attempt:
                 _check_merge_boundary(repo, target, verified, actual, included=False, recovering=False)
                 if isinstance(exc, SchemaError):
