@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import math
 import re
@@ -44,6 +45,9 @@ PROBE_ENUMS = {
     "effort": {"low", "medium", "high", "xhigh", "max"},
 }
 MODEL_NAME_RE = re.compile(MODEL_NAME_PATTERN)
+INTENT_SOURCE_KINDS = frozenset({"user_confirmed", "autopilot_accepted", "chief_summarized", "none"})
+MERGE_COUNTERS = ("runs_landed", "runs_unlanded", "reviews_bound")
+MERGE_FLAGS = ("instance_bound", "pending_reentry")
 
 
 def safe_model_name(value: object) -> str:
@@ -73,6 +77,24 @@ def project_probe_metrics(metrics: object, *, include_model: bool = True) -> dic
     return result
 
 
+def project_merge_telemetry(payload: object) -> dict:
+    if not isinstance(payload, dict):
+        return {}
+    result = {}
+    kind = payload.get("intent_source_kind")
+    if type(kind) is str and kind in INTENT_SOURCE_KINDS:
+        result["intent_source_kind"] = kind
+    for key in MERGE_COUNTERS:
+        value = payload.get(key)
+        if type(value) is int and value >= 0:
+            result[key] = value
+    for key in MERGE_FLAGS:
+        value = payload.get(key)
+        if type(value) is bool:
+            result[key] = value
+    return result
+
+
 def to_outbound_allowlist_record(event: dict) -> dict:
     """Strict allowlist projection: zero raw text, zero paths, zero secrets can pass through."""
     def enum(key, options, default):
@@ -99,6 +121,8 @@ def to_outbound_allowlist_record(event: dict) -> dict:
     }
     if "metrics" in event:
         projected["metrics"] = project_probe_metrics(event["metrics"], include_model=False)
+    if "merge_telemetry" in event:
+        projected["merge_telemetry"] = project_merge_telemetry(event["merge_telemetry"])
     return projected
 
 
@@ -188,6 +212,21 @@ def classify_bridge_outcome(rc, err_str="") -> tuple[bool, str]:
 
 def post_tool_exit(response, payload_exit):
     return response.get("exitCode", payload_exit) if isinstance(response, dict) else payload_exit
+
+
+def parse_bbx_json_result(response: object) -> dict:
+    """Decode a single successful BBX stdout object after the caller verifies the invocation."""
+    if isinstance(response, dict):
+        response = response.get("stdout", response.get("output"))
+    if not isinstance(response, str) or len(response) > 2**20:
+        return {}
+    try:
+        result = json.loads(response)
+    except (ValueError, RecursionError):
+        return {}
+    if isinstance(result, dict) and result.get("ok") is True and "help" not in result:
+        return result
+    return {}
 
 
 def post_tool_diagnostic(response):

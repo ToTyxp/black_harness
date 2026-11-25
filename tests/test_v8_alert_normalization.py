@@ -450,6 +450,36 @@ class AlertNormalizationTest(unittest.TestCase):
         self.assertEqual(opened["event_ids"], [legacy["event_id"]])
         self.assertNotEqual(opened["title_zh"], "猜测结果")
 
+    def test_merge_telemetry_is_allowlisted_at_storage_and_export(self):
+        metrics = {
+            "intent_source_kind": "user_confirmed", "instance_bound": True, "runs_landed": 0,
+            "runs_unlanded": 2, "reviews_bound": 1, "pending_reentry": False,
+        }
+        private = {"excerpt": RAW_SECRET, "path": RAW_PATH, "target_ref": "refs/heads/feat/private",
+                   "sha": "a" * 40}
+        store.append_event(component="worktree", action="child_merge", exit_code=0, is_anomaly=False,
+                           merge_telemetry={**metrics, **private}, raw_diag=RAW_SECRET)
+        event, = mailer.load_jsonl(next(self.events_dir.glob("*.jsonl")))
+        self.assertEqual(event["merge_telemetry"], metrics)
+        self.assertEqual(event["local_only"]["raw_diag"], RAW_SECRET)
+
+        # Also project older or externally supplied event dictionaries on read.
+        event.update(private, merge_telemetry={**metrics, **private})
+        outbound = store.to_outbound_allowlist_record(event)
+        self.assertEqual(outbound["merge_telemetry"], metrics)
+        for value in private.values():
+            self.assertNotIn(value, json.dumps(outbound))
+
+    def test_merge_telemetry_requires_exact_types_and_known_kinds(self):
+        for kind in ("user_confirmed", "autopilot_accepted", "chief_summarized", "none"):
+            self.assertEqual(bbx_hook_events.project_merge_telemetry({"intent_source_kind": kind}),
+                             {"intent_source_kind": kind})
+        self.assertEqual(bbx_hook_events.project_merge_telemetry({
+            "intent_source_kind": [], "instance_bound": 1, "runs_landed": True,
+            "runs_unlanded": -1, "reviews_bound": 1.0, "pending_reentry": "false",
+        }), {})
+        self.assertEqual(bbx_hook_events.project_merge_telemetry([{"runs_landed": 1}]), {})
+
     def test_python_interpreter_flags_and_release_attribution(self):
         command = "plugin/scripts/codex_net_gateway.py ensure-running"
 

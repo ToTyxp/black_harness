@@ -26,7 +26,8 @@ if RUNTIME_DIR not in sys.path:
 
 from bbx_hook_events import (  # noqa: E402
     PROBE_COUNTERS, PROBE_ENUMS, PROBE_NUMBERS, VALID_ACTIONS, VALID_ANOMALY_TYPES, VALID_COMPONENTS,
-    canonical_alert_code, compact_line, default_severity, project_probe_metrics, to_outbound_allowlist_record,
+    canonical_alert_code, compact_line, default_severity, project_merge_telemetry, project_probe_metrics,
+    to_outbound_allowlist_record,
 )
 
 
@@ -69,6 +70,7 @@ def append_event(
     git_stat: Optional[str] = None,
     goal: Optional[str] = None,
     intent: Optional[str] = None,
+    merge_telemetry: Optional[dict] = None,
 ) -> str:
     log_dir = get_log_dir()
     events_dir = os.path.join(log_dir, "events")
@@ -114,6 +116,8 @@ def append_event(
 
     if metrics is not None:
         record["metrics"] = project_probe_metrics(metrics)
+    if merge_telemetry is not None:
+        record["merge_telemetry"] = project_merge_telemetry(merge_telemetry)
 
     lock_path = os.path.join(log_dir, ".events.lock")
     event_file = os.path.join(events_dir, f"{day_str}.jsonl")
