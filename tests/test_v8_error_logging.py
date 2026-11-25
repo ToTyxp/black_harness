@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
+import hashlib
 import io
 import json
 import os
@@ -28,7 +29,7 @@ import bbx_codex_pool as pool
 import bbx_ctl
 import bbx_pool_bridge as bridge
 from bbx_schema import set_workspace_autopilot, set_workspace_pause
-from bbx_hook_events import classify_bridge_outcome, classify_post_tool, safe_model_name
+from bbx_hook_events import classify_bridge_outcome, classify_post_tool, parse_bbx_json_result, safe_model_name
 from bbx_pool_home import lock_file
 from bbx_pool_rpc import AppServer, RpcError, STDERR_LIMIT, STDERR_LOG, write_stderr_log
 from bbx_pool_turn import Turn
@@ -543,6 +544,191 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
         self.assertEqual(self.hook("PreToolUse", "read_file", {"path": "~/.codex/.env"})["decision"], "deny")
         self.assertEqual(self.hook("PreToolUse", "run_command", {"CommandLine": f"{prefix} update-spec"},
                                    identity=f"[SUBAGENT_LOCK role=worker task=demo wt={self.root}]")["decision"], "deny")
+
+
+class TestHookIntentAndMergeTelemetry(Scratch, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, {"CODEX_BLACKBOX_CONFIG_DIR": str(self.root / "config")}))
+        set_workspace_pause(str(self.root), False)
+        set_workspace_autopilot(str(self.root), False)
+        self.repo = self.root / "repo"
+        result = self.run_cli("git", "init", "--template=", self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.branch = "feat/passive-intent"
+        self.target = f"refs/heads/{self.branch}"
+        self.key = hashlib.sha256(self.target.encode()).hexdigest()[:16]
+        self.instances = self.repo / ".git" / "bbx" / "instances"
+        self.marker = self.instances / self.key
+        self.sidecar = self.instances / f"{self.key}.intent.json"
+        self.instance = "b4b5a807-4c51-41f2-8c11-b4137387d2c7"
+
+    def hook(self, event, **fields):
+        data = {"hookEventName": event, "conversationId": "coordinator-session", "cwd": str(self.root),
+                "lastUserInput": "Root request", **fields}
+        result = self.run_cli(sys.executable, "-B", SCRIPTS / "plugin_hook.py", payload=json.dumps(data))
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(json.loads(result.stdout), {})
+
+    def post(self, subcommand, result, *, rc=0, script=RUNTIME / "bbx.py", extra=(), **fields):
+        command = shlex.join(["python3", "-B", str(script), subcommand, str(self.repo), *extra])
+        self.hook("PostToolUse", toolCall={"name": "run_command", "args": {"CommandLine": command}},
+                  toolResponse={"exitCode": rc, "stdout": json.dumps(result)}, **fields)
+
+    def create(self, *, instance=None, **fields):
+        result = {"ok": True, "target_ref": self.target, "base_sha": "a" * 40}
+        if instance is not None:
+            result["instance_id"] = instance
+        self.post("child-create", result, extra=(self.branch,), **fields)
+
+    def test_zero_run_binds_approval_and_records_an_explicit_revision(self):
+        first = "Proceed with the direct change. " + "界" * 1200
+        self.hook("PreInvocation", lastUserInput=first)
+        self.create(instance=self.instance, lastUserInput=None)
+        original = json.loads(self.sidecar.read_text())
+        self.assertEqual(original, {
+            "schema": "bbx.intent_source.v1", "target_ref": self.target, "instance_id": self.instance,
+            "kind": "user_confirmed", "ref": "user_input", "digest": hashlib.sha256(first.encode()).hexdigest(),
+            "excerpt": first[:1200], "updated_at": original["updated_at"], "revisions": [],
+        })
+        self.assertEqual(stat.S_IMODE(self.sidecar.stat().st_mode), 0o600)
+        self.assertFalse((self.repo / ".git" / "bbx" / "runs").exists())
+
+        self.hook("PreInvocation", userConfirmation={"approved": True, "message": "Use the revised plan"})
+        self.create(instance=self.instance)
+        revised = json.loads(self.sidecar.read_text())
+        self.assertEqual(revised["excerpt"], "Use the revised plan")
+        self.assertEqual(revised["revisions"], [{key: original[key] for key in (
+            "kind", "ref", "digest", "excerpt", "updated_at",
+        )}])
+        self.hook("PreInvocation", userConfirmationMessage="Use the revised plan")
+        self.create(instance=self.instance)
+        self.assertEqual(json.loads(self.sidecar.read_text()), revised)
+
+    def test_batch_uses_worktree_common_marker_and_latest_transcript_user_turn(self):
+        git = ("git", "-C", self.repo)
+        worktree = self.root / "linked"
+        for args in (("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit",
+                      "--allow-empty", "-qm", "Initial"), ("worktree", "add", "-qb", self.branch, worktree)):
+            result = self.run_cli(*git, *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.instances.mkdir(parents=True)
+        self.marker.write_text(json.dumps({"target_ref": self.target, "instance_id": self.instance}))
+        transcript = self.root / "session.jsonl"
+        confirmation = "批准按修订方案执行"
+        earlier = {"type": "USER_INPUT", "content": "Proceed with the original plan"}
+        later = {"type": "message", "message": {"role": "user", "content": [
+            {"type": "text", "text": confirmation},
+        ]}}
+        assistant = {"role": "assistant", "content": "Proceed with a third plan"}
+        first_line = json.dumps(earlier) + "\n"
+        transcript.write_text(first_line + "\n".join(map(json.dumps, (later, assistant))) + "\n")
+        session = {"conversationId": "", "transcriptPath": str(transcript)}
+        self.hook("PreInvocation", **session)
+        self.repo = worktree
+        self.post("batch-init", {"ok": True, "run": {"target_ref": self.target}},
+                  extra=("--branch", self.branch, "--goal", "Fixture", "--slices", '["code"]'), **session)
+        record = json.loads(self.sidecar.read_text())
+        self.assertEqual(record["ref"], f"{transcript}#{len(first_line.encode())}")
+        self.assertEqual(record["excerpt"], confirmation)
+        self.assertEqual(record["instance_id"], self.instance)
+
+    def test_explicit_artifact_is_read_only_evidence(self):
+        artifact = self.root / "approved plan.md"
+        content = b"# Plan\nApproved integration details\n"
+        artifact.write_bytes(content)
+        self.hook("PreInvocation", approvalArtifactPath=artifact.name)
+        self.create(instance=self.instance)
+        record = json.loads(self.sidecar.read_text())
+        self.assertEqual((record["ref"], record["digest"], record["excerpt"]),
+                         (str(artifact), hashlib.sha256(content).hexdigest(), content.decode().strip()))
+        self.assertEqual(artifact.read_bytes(), content)
+
+    def test_missing_or_untrusted_source_is_silent(self):
+        self.hook("PreInvocation", lastUserInput="Proceed if the plan is approved")
+        self.create(instance=self.instance)
+        self.assertFalse(self.sidecar.exists())
+        self.hook("PreInvocation", lastUserInput="Proceed")
+        self.create(instance=self.instance, conversationId="another-session")
+        self.create(instance=self.instance, lastUserInput="[SUBAGENT_LOCK role=worker task=test wt=/tmp/worker]")
+        imitation = self.root / "bbx.py"
+        imitation.touch()
+        self.create(instance=self.instance, script=imitation)
+        self.create(instance=self.instance, rc=1)
+        self.create()  # Neither the successful result nor Git supplies an instance ID.
+        self.assertFalse(self.sidecar.exists())
+
+    def test_mismatched_instance_does_not_reuse_prior_evidence(self):
+        self.instances.mkdir(parents=True)
+        self.marker.write_text(self.instance + "\n")
+        self.hook("PreInvocation", lastUserInput="Proceed with plan A")
+        self.create(instance="old-instance")
+        self.assertFalse(self.sidecar.exists())
+        self.create(instance=self.instance)
+        original = self.sidecar.read_bytes()
+
+        self.marker.write_text("new-instance\n")
+        self.create(instance="new-instance")
+        self.assertEqual(self.sidecar.read_bytes(), original)
+        self.hook("PreInvocation", lastUserInput="Proceed with plan B")
+        self.create(instance=self.instance)
+        self.assertEqual(self.sidecar.read_bytes(), original)
+        self.create(instance="new-instance")
+        record = json.loads(self.sidecar.read_text())
+        self.assertEqual((record["instance_id"], record["excerpt"], record["revisions"]),
+                         ("new-instance", "Proceed with plan B", []))
+
+    def test_symlinked_instance_metadata_is_silently_refused(self):
+        self.instances.parent.mkdir()
+        outside = self.root / "outside"
+        outside.mkdir()
+        self.instances.symlink_to(outside, target_is_directory=True)
+        self.hook("PreInvocation", lastUserInput="Proceed")
+        self.create(instance=self.instance)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.instances.unlink()
+        self.instances.mkdir()
+        external_marker = outside / "marker"
+        external_marker.write_text(self.instance)
+        self.marker.symlink_to(external_marker)
+        self.create(instance=self.instance)
+        self.assertFalse(self.sidecar.exists())
+        self.marker.unlink()
+        external_sidecar = outside / "sidecar"
+        self.sidecar.symlink_to(external_sidecar)
+        self.create(instance=self.instance)
+        self.assertTrue(self.sidecar.is_symlink())
+        self.assertFalse(external_sidecar.exists())
+
+    def test_successful_merge_uses_only_verified_allowlisted_metadata(self):
+        metrics = {"intent_source_kind": "chief_summarized", "instance_bound": True, "runs_landed": 1,
+                   "runs_unlanded": 0, "reviews_bound": 2, "pending_reentry": False}
+        sha = "a" * 40
+        merge_path = self.repo / ".git" / "bbx" / "merges" / f"{sha}.json"
+        merge_path.parent.mkdir(parents=True)
+        merge_path.write_text(json.dumps({"target_ref": self.target, "verified_sha": sha, "merge_telemetry": {
+            **metrics, "runs_landed": 5, "verified_sha": sha, "path": str(merge_path),
+        }}))
+        data = {"ok": True, "target_ref": self.target, "merge_record": str(merge_path),
+                "merge_telemetry": {"runs_landed": 1, "excerpt": "private approved plan", "target_ref": self.target}}
+        self.post("merge-main", data, extra=(self.branch, sha))
+        self.post("merge-main", data, extra=(self.branch, sha), rc=1)
+        self.post("merge-main", data | {"ok": False}, extra=(self.branch, sha))
+        self.post("merge-main", data | {"merge_record": str(merge_path.with_name("unrelated.json"))},
+                  extra=(self.branch, sha))
+        merged, failure, unsuccessful, unrelated = self.local_events()
+        self.assertEqual((merged["action"], merged["merge_telemetry"]), ("child_merge", metrics))
+        self.assertEqual(telemetry_store.to_outbound_allowlist_record(merged)["merge_telemetry"], metrics)
+        for event in (failure, unsuccessful):
+            self.assertNotIn("merge_telemetry", event)
+        self.assertEqual(unrelated["merge_telemetry"], {"runs_landed": 1})
+
+    def test_bbx_stdout_parser_requires_one_success_object(self):
+        valid = '{"ok":true,"runs_landed":0}'
+        self.assertEqual(parse_bbx_json_result({"output": valid}), {"ok": True, "runs_landed": 0})
+        for response in ({"stderr": valid}, {"stdout": "", "output": valid}, {"ok": True},
+                         "{" * 1500, valid + "\n" + valid, "true", '{"ok":1}', '{"ok":true,"help":"text"}'):
+            self.assertEqual(parse_bbx_json_result(response), {})
 
 
 class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):

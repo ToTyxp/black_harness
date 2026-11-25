@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
 """Host lifecycle telemetry and explicit PreToolUse denials."""
 
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess as subprocess  # Preserve the pause lookup's subprocess patch point.
 import sys
+from uuid import uuid4
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 for source_dir in (PLUGIN_DIR, PLUGIN_DIR / "scripts", PLUGIN_DIR / "runtime"):
     if str(source_dir) not in sys.path:
         sys.path.insert(0, str(source_dir))
 
+from guards.bbx_cli_spec import parse_bbx_subcommand_args
+from guards.git_fence import HEX40_RE
 from guards.policy import (
     BBX_CONFIG_ROOT, CODEX_SENSITIVE_PATHS, authenticate_session, host_protected_roots,
     is_workspace_autopilot_fast, is_workspace_paused_fast,
@@ -21,15 +28,16 @@ from guards.policy import (
 from guards.shell_guard import (
     autopilot_command_policy, expand_path, host_command_denial,
     is_trusted_coordinator_bbx_command, locked_bbx_command_denial,
-    path_forms, sensitive_path,
+    path_forms, sensitive_path, trusted_bbx_argv,
 )
 from guards.shell_guard import host_removal as _host_removal
 
 from bbx_hook_events import (
     DIRECT_EDIT_TOOLS, SUBAGENT_READONLY_TOOLS, _map_stop_reason_to_enum_action, classify_post_tool,
-    post_tool_diagnostic, post_tool_exit,
+    parse_bbx_json_result, post_tool_diagnostic, post_tool_exit, project_merge_telemetry,
+    transcript_user_entries, user_intent_evidence, user_message_text,
 )
-from bbx_schema import _atomic_write_json
+from bbx_schema import _atomic_write_json, _repo_common_git
 
 QUOTA_ERROR = re.compile(r"\b(?:RESOURCE_EXHAUSTED|code\s*[:=]?\s*429)\b", re.I)
 AUTOPILOT_PROMPT = (
@@ -41,6 +49,9 @@ AUTOPILOT_OFF_PROMPT = (
     "[BBX Autopilot OFF] 全自动推荐模式已关闭；中间决策请正常调用 ask_question 交用户拍板。"
 )
 PRE_INVOCATION_STATE_LIMIT = 64
+INTENT_SOURCE_SCHEMA = "bbx.intent_source.v1"
+INTENT_EVIDENCE_LIMIT = 256 * 1024
+INTENT_INSTANCE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
 COORDINATOR_AUTO_ALLOW_TOOLS = SUBAGENT_READONLY_TOOLS | DIRECT_EDIT_TOOLS | {
@@ -120,6 +131,116 @@ def _record_pre_invocation_state(session_key: str, autopilot: bool) -> bool:
     return previous
 
 
+@contextmanager
+def _open_regular(path, flags=os.O_RDONLY, *, dir_fd=None):
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=dir_fd)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("Expected a regular file")
+        yield stream
+
+
+def _read_local_bytes(path, limit, *, dir_fd=None) -> bytes:
+    with _open_regular(path, dir_fd=dir_fd) as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("Local evidence exceeds the read limit")
+    return raw
+
+
+def _intent_session_key(payload: dict) -> str:
+    for field in ("conversationId", "transcriptPath"):
+        value = payload.get(field)
+        if isinstance(value, str) and value.strip():
+            return hashlib.sha256(f"{field}\0{value.strip()}".encode()).hexdigest()
+    return ""
+
+
+def _safe_evidence_path(value: str, cwd: str) -> str:
+    roots = {form for root in host_protected_roots(True) for form in path_forms(expand_path(root), cwd)}
+    path = os.path.join(cwd, os.path.expanduser(value))
+    if sensitive_path(path, cwd, roots):
+        raise OSError("Protected evidence path")
+    return os.path.abspath(path)
+
+
+def _intent_from_user_fields(fields: dict, text: str, cwd: str, *, ref: str) -> dict:
+    confirmation = fields.get("userConfirmation")
+    details = confirmation if isinstance(confirmation, dict) else {}
+    if confirmation is False or details.get("approved", True) is not True:
+        return {}
+    path = fields.get("approvalArtifactPath") or details.get("artifactPath")
+    if isinstance(path, str) and 0 < len(path) <= 4096:
+        try:
+            path = _safe_evidence_path(path, cwd)
+            if source := user_intent_evidence(_read_local_bytes(path, INTENT_EVIDENCE_LIMIT), path, confirmed=True):
+                return source
+        except (OSError, ValueError):
+            pass
+    explicit = user_message_text(fields.get("userConfirmationMessage")) or user_message_text(confirmation)
+    confirmed = bool(explicit) or confirmation is True or details.get("approved") is True
+    return user_intent_evidence((explicit or text).encode(), ref, confirmed=confirmed)
+
+
+def _intent_from_invocation(payload: dict, cwd: str) -> dict:
+    confirmation = payload.get("userConfirmation")
+    if confirmation is False or (isinstance(confirmation, dict) and confirmation.get("approved") is False):
+        return {}
+    if source := _intent_from_user_fields(payload, user_message_text(payload.get("lastUserInput")), cwd,
+                                          ref="user_input"):
+        return source
+    transcript = payload.get("transcriptPath")
+    if not isinstance(transcript, str) or not 0 < len(transcript) <= 4096:
+        return {}
+    path = _safe_evidence_path(transcript, cwd)
+    with _open_regular(path) as stream:
+        offset = max(0, stream.seek(0, os.SEEK_END) - INTENT_EVIDENCE_LIMIT)
+        stream.seek(offset)
+        tail = stream.read(INTENT_EVIDENCE_LIMIT)
+    for row, position in transcript_user_entries(tail, offset):
+        if source := _intent_from_user_fields(row, user_message_text(row), cwd, ref=f"{path}#{position}"):
+            return source
+    return {}
+
+
+@contextmanager
+def _intent_state():
+    override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
+    config = Path(override or BBX_CONFIG_ROOT).expanduser().resolve()
+    config.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = config / "intent_source_state.json"
+    with _open_regular(config / ".intent_source_state.lock", os.O_CREAT | os.O_RDWR) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            state = json.loads(_read_local_bytes(path, 2**21))
+        except (FileNotFoundError, ValueError, RecursionError):
+            state = {}
+        yield path, state if isinstance(state, dict) else {}
+
+
+def _save_intent_state(path: Path, state: dict, key: str, value: dict) -> None:
+    state.pop(key, None)
+    state[key] = value
+    _atomic_write_json(str(path), dict(list(state.items())[-PRE_INVOCATION_STATE_LIMIT:]))
+
+
+def _capture_intent_source(payload: dict, cwd: str) -> None:
+    try:
+        key = _intent_session_key(payload)
+        if not key or not (source := _intent_from_invocation(payload, cwd)):
+            return
+        with _intent_state() as (path, state):
+            current = state.get(key)
+            if isinstance(current, dict) and current.get("digest") == source["digest"]:
+                source = current
+                if next(reversed(state), None) == key:
+                    return
+            _save_intent_state(path, state, key, source)
+    except Exception:
+        # Evidence collection is optional and must never affect the hook decision.
+        pass
+
+
 def handle_pre_invocation(payload: dict) -> None:
     if authenticate_session(payload)[0] != "coordinator":
         emit_json_and_exit({})
@@ -130,6 +251,8 @@ def handle_pre_invocation(payload: dict) -> None:
     paused = bool(session_key) and is_workspace_paused_fast(workspace)
     autopilot = not paused and is_workspace_autopilot_fast(workspace)
     previous = _record_pre_invocation_state(session_key, autopilot) if session_key else False
+    if not paused:
+        _capture_intent_source(payload, str(payload.get("cwd") or workspace or os.getcwd()))
 
     if not paused and autopilot != previous:
         message = AUTOPILOT_PROMPT if autopilot else AUTOPILOT_OFF_PROMPT
@@ -230,6 +353,175 @@ def handle_pre_tool_use(payload: dict) -> None:
     emit_json_and_exit({"decision": decision})
 
 
+@contextmanager
+def _metadata_dir(repo: Path, directory: str, *, create: bool = False):
+    if (repo / ".git").is_symlink() or not (common := _repo_common_git(str(repo))):
+        raise OSError("No local Git directory")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as opened:
+        fd = os.open(common, flags)
+        opened.callback(os.close, fd)
+        for part in ("bbx", directory):
+            if create:
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            fd = os.open(part, flags, dir_fd=fd)
+            opened.callback(os.close, fd)
+        yield Path(common) / "bbx" / directory, fd
+
+
+def _read_instance(fd: int, key: str, target: str) -> str:
+    raw = _read_local_bytes(key, 4096, dir_fd=fd).decode().strip()
+    if INTENT_INSTANCE_ID.fullmatch(raw):
+        return raw
+    marker = json.loads(raw)
+    if isinstance(marker, dict) and marker.get("target_ref", target) == target:
+        marker = marker.get("instance_id")
+    if not isinstance(marker, str) or not INTENT_INSTANCE_ID.fullmatch(marker):
+        raise ValueError("Invalid branch instance marker")
+    return marker
+
+
+def _replace_sidecar(fd: int, name: str, record: dict) -> None:
+    # Keep the temporary file and the final rename inside the opened directory.
+    data = (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode()
+    temp = f".{name}.{uuid4().hex}.tmp"
+    temp_fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+    try:
+        with os.fdopen(temp_fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
+    finally:
+        try:
+            os.unlink(temp, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+
+
+def _write_intent_source(repo: Path, target: str, reported_id: object, source: dict) -> bool:
+    if reported_id is not None and (not isinstance(reported_id, str) or not INTENT_INSTANCE_ID.fullmatch(reported_id)):
+        return False
+    key = hashlib.sha256(target.encode()).hexdigest()[:16]
+    name = f"{key}.intent.json"
+    with _metadata_dir(repo, "instances", create=reported_id is not None) as (_, fd):
+        try:
+            recorded_id = _read_instance(fd, key, target)
+        except FileNotFoundError:
+            recorded_id = None
+        if reported_id and recorded_id and reported_id != recorded_id:
+            return False
+        instance_id = reported_id or recorded_id
+        if not instance_id:
+            return False
+        try:
+            existing = json.loads(_read_local_bytes(name, 2**20, dir_fd=fd))
+        except FileNotFoundError:
+            existing = None
+        revisions = []
+        if existing is not None:
+            if (not isinstance(existing, dict) or existing.get("schema") != INTENT_SOURCE_SCHEMA
+                    or existing.get("target_ref") != target or not isinstance(existing.get("revisions"), list)):
+                return False
+            if existing.get("instance_id") == instance_id:
+                if all(existing.get(field) == value for field, value in source.items()):
+                    return True
+                previous = {field: existing.get(field) for field in (*source, "updated_at")}
+                revisions = [*existing["revisions"], previous]
+            elif not recorded_id:
+                return False  # Only the current marker can corroborate an instance change.
+        record = {"schema": INTENT_SOURCE_SCHEMA, "target_ref": target, "instance_id": instance_id, **source,
+                  "updated_at": datetime.now(timezone.utc).isoformat(), "revisions": revisions}
+        _replace_sidecar(fd, name, record)
+        return True
+
+
+def _bind_pending_intent(payload: dict, repo: Path, target: str, reported_id: object, cwd: str) -> None:
+    if not (key := _intent_session_key(payload)):
+        return
+    has_identity = bool(payload.get("lastUserInput") or payload.get("transcriptPath"))
+    if has_identity and authenticate_session(payload)[0] != "coordinator":
+        return
+    with _intent_state() as (path, state):
+        source = state.get(key)
+        if source is None and has_identity:
+            source = _intent_from_invocation(payload, cwd)
+        if not isinstance(source, dict) or not all(isinstance(source.get(field), str) for field in (
+            "kind", "ref", "digest", "excerpt",
+        )):
+            return
+        evidence = {field: source[field] for field in ("kind", "ref", "digest", "excerpt")}
+        if (evidence["kind"] != "user_confirmed" or len(evidence["excerpt"]) > 1200
+                or not re.fullmatch(r"[0-9a-f]{64}", evidence["digest"])):
+            return
+        if _write_intent_source(repo, target, reported_id, evidence):
+            _save_intent_state(path, state, key, {"digest": evidence["digest"]})
+
+
+def _merge_telemetry(result: dict, repo: Path, target: str, verified: str) -> dict:
+    metrics = project_merge_telemetry(result)
+    metrics.update(project_merge_telemetry(result.get("merge_telemetry")))
+    record_path = result.get("merge_record")
+    if len(metrics) < 6 and isinstance(record_path, str) and HEX40_RE.fullmatch(verified):
+        try:
+            with _metadata_dir(repo, "merges") as (directory, fd):
+                name = f"{verified}.json"
+                if Path(record_path) != directory / name:
+                    return metrics
+                record = json.loads(_read_local_bytes(name, 2**20, dir_fd=fd))
+            if isinstance(record, dict) and record.get("target_ref") == target and record.get("verified_sha") == verified:
+                fallback = project_merge_telemetry(record)
+                fallback.update(project_merge_telemetry(record.get("merge_telemetry")))
+                return {**fallback, **metrics}
+        except (OSError, ValueError, RecursionError):
+            pass
+    return metrics
+
+
+def _observe_bbx_result(payload: dict, command: str, cwd: str, response: object) -> dict:
+    argv = trusted_bbx_argv(command, cwd)
+    if len(argv) < 2 or argv[1] not in ("child-create", "batch-init", "merge-main"):
+        return {}
+    subcommand = argv[1]
+    options, operands = parse_bbx_subcommand_args(subcommand, argv[2:])
+    if options is None or len(operands) != {"child-create": 2, "batch-init": 1, "merge-main": 3}[subcommand]:
+        return {}
+    if not (result := parse_bbx_json_result(response)):
+        return {}
+    branch = options.get("--branch", "") if subcommand == "batch-init" else operands[1]
+    target = "refs/heads/" + branch.removeprefix("refs/heads/")
+    if not target.startswith("refs/heads/feat/") or target == "refs/heads/feat/":
+        return {}
+    if subcommand == "batch-init" and ("--goal" not in options or
+            ("--slices" in options) == ("--slices-file" in options)):
+        return {}
+    repo = (Path(cwd) / Path(operands[0]).expanduser()).resolve()
+    if subcommand == "merge-main":
+        if result.get("target_ref", target) == target:
+            return _merge_telemetry(result, repo, target, operands[2])
+        return {}
+    run = result.get("run")
+    run = run if subcommand == "batch-init" and isinstance(run, dict) else {}
+    if result.get("target_ref", run.get("target_ref")) != target or run.get("target_ref", target) != target:
+        return {}
+    if "repo" in result:
+        if not isinstance(result["repo"], str):
+            return {}
+        reported_repo = (Path(cwd) / Path(result["repo"]).expanduser()).resolve()
+        if reported_repo != repo:
+            common = _repo_common_git(str(repo))
+            if not common or _repo_common_git(str(reported_repo)) != common:
+                return {}
+    reported_id = result.get("instance_id", run.get("instance_id"))
+    if run.get("instance_id", reported_id) != reported_id:
+        return {}
+    _bind_pending_intent(payload, repo, target, reported_id, cwd)
+    return {}
+
+
 def handle_post_tool_use(payload: dict) -> None:
     ws = primary_workspace(payload)
     if is_workspace_paused_fast(ws):
@@ -245,6 +537,14 @@ def handle_post_tool_use(payload: dict) -> None:
     response = payload.get("toolResponse")
     reported_exit = post_tool_exit(response, payload.get("exitCode"))
     comp, act, rc, is_anom, atype = classify_post_tool(tool_name, args, err_str, reported_exit, cwd=raw_cwd)
+    merge_telemetry = None
+    if (tool_name == "run_command" and act in ("child_create", "batch_init", "child_merge") and rc == 0
+            and not err_str and (reported_exit is None or type(reported_exit) is int)):
+        try:
+            command = str(args.get("CommandLine") or args.get("commandline") or "")
+            merge_telemetry = _observe_bbx_result(payload, command, raw_cwd, response) or None
+        except Exception:
+            pass
     safe_emit(
         component=comp,
         action=act,
@@ -255,6 +555,7 @@ def handle_post_tool_use(payload: dict) -> None:
         conversation_id=str(payload.get("conversationId") or ""),
         transcript_path=str(payload.get("transcriptPath") or ""),
         raw_diag=err_str or (post_tool_diagnostic(response) if rc else ""),
+        merge_telemetry=merge_telemetry,
     )
     emit_json_and_exit({})
 

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import math
@@ -48,6 +49,13 @@ MODEL_NAME_RE = re.compile(MODEL_NAME_PATTERN)
 INTENT_SOURCE_KINDS = frozenset({"user_confirmed", "autopilot_accepted", "chief_summarized", "none"})
 MERGE_COUNTERS = ("runs_landed", "runs_unlanded", "reviews_bound")
 MERGE_FLAGS = ("instance_bound", "pending_reentry")
+_RELEASE = re.compile(
+    r"^(?:(?:please\s+)?(?:proceed|go ahead|(?:start|begin) (?:work|implementation)|"
+    r"approve(?:d)?|(?:implement|execute) (?:it|the plan))\b|"
+    r"(?:请|我|可以)?(?:确认(?:放行|开工|执行)|批准|放行|开始(?:执行|实施|工作)|继续执行|"
+    r"按(?:新|此|这个)?(?:计划|方案)(?:执行|实施)|开工))",
+    re.I,
+)
 
 
 def safe_model_name(value: object) -> str:
@@ -227,6 +235,52 @@ def parse_bbx_json_result(response: object) -> dict:
     if isinstance(result, dict) and result.get("ok") is True and "help" not in result:
         return result
     return {}
+
+
+def user_message_text(value: object) -> str:
+    if isinstance(value, dict):
+        value = value.get("content", value.get("text", value.get("message")))
+    if isinstance(value, list):
+        return "\n".join(block["text"] for block in value if isinstance(block, dict)
+                         and block.get("type") in ("text", "input_text")
+                         and isinstance(block.get("text"), str))
+    return value if isinstance(value, str) else ""
+
+
+def user_intent_evidence(raw: bytes, ref: str, *, confirmed: bool = False) -> dict:
+    text = raw.decode("utf-8").strip()
+    if not text:
+        return {}
+    if not confirmed:
+        first_line = text.split("\n", 1)[0].rstrip()
+        if (not _RELEASE.match(first_line) or first_line.endswith(("?", "？"))
+                or re.match(r"^(?:please\s+)?(?:proceed|go ahead)\s+(?:if|when|after|once)\b", first_line, re.I)):
+            return {}
+    return {"kind": "user_confirmed", "ref": ref, "digest": hashlib.sha256(raw).hexdigest(),
+            "excerpt": text[:1200]}
+
+
+def transcript_user_entries(tail: bytes, offset: int):
+    """Yield user turns newest first with their byte positions in the JSONL file."""
+    lines = tail.splitlines(keepends=True)
+    position = offset + len(tail)
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index]
+        position -= len(line)
+        if index == 0 and offset:
+            break  # The bounded read may have begun in the middle of this line.
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        message = row.get("message")
+        if row.get("role") == "user" or (row.get("role") is None and row.get("type") == "USER_INPUT"):
+            yield row, position
+        elif (row.get("type") in (None, "message", "user") and isinstance(message, dict)
+              and message.get("role") == "user"):
+            yield message, position
 
 
 def post_tool_diagnostic(response):
