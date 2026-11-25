@@ -494,6 +494,11 @@ class LedgerFixture:
     def list_run_ids(self, repo_dir):
         return sorted(self.logs)
 
+    def run_log_complete_offset(self, repo_dir, run_id):
+        if not self.locks:
+            raise AssertionError("the run state and its cursor need one run lock")
+        return sum(len((json.dumps(event, ensure_ascii=False) + "\n").encode()) for event in self.logs[run_id])
+
     def validate_slice_spec(self, spec, *, require_runnable=False):
         allowed = set(SPEC)
         if not isinstance(spec, dict) or set(spec) - allowed:
@@ -514,14 +519,20 @@ class EngineTests(unittest.TestCase):
         self.db = LedgerFixture()
         resources = self.enterContext(ExitStack())
         for name in ("append_event", "read_events", "load_run_state", "list_run_ids", "run_lock", "slice_lock",
-                     "validate_slice_spec"):
+                     "validate_slice_spec", "run_log_complete_offset"):
             resources.enter_context(patch.object(bbx_ledger, name, autospec=True, side_effect=getattr(self.db, name)))
+        self.read_merge_from_disk = bbx_ledger.read_merge_records
+        self.write_merge_to_disk = bbx_ledger.write_merge_record
         self.merge_records = resources.enter_context(patch.object(bbx_ledger, "read_merge_records", autospec=True,
                                                                  return_value=[]))
         self.write_merge = resources.enter_context(patch.object(bbx_ledger, "write_merge_record", autospec=True,
                                                                return_value=self.root / "merge.json"))
         self.instance = resources.enter_context(patch.object(bbx_ledger, "read_branch_instance", autospec=True,
                                                               return_value=INSTANCE))
+        self.intent_source = resources.enter_context(patch.object(bbx_ledger, "read_intent_source", autospec=True,
+                                                                   return_value=None))
+        self.read_reviews = resources.enter_context(patch.object(bbx_ledger, "read_review_records", autospec=True,
+                                                                  return_value=[]))
         self.write_review = resources.enter_context(patch.object(bbx_ledger, "write_review_record", autospec=True))
         self.child = resources.enter_context(patch.object(bbx_git, "child_create", autospec=True,
             return_value={"base_sha": BASE, "branch": "feat/demo", "target_ref": REF, "instance_id": INSTANCE,
@@ -575,6 +586,20 @@ class EngineTests(unittest.TestCase):
 
     def events(self):
         return self.db.read_events(self.repo, RUN_ID)
+
+    def merge_run(self, run_id, created_at, *, instance=INSTANCE, target=REF, landed=None):
+        self.db.logs[run_id] = [{
+            "type": "run_created", "run_id": run_id, "ts": created_at, "target_ref": target,
+            "instance_id": instance, "base_sha": BASE, "planned_slices": [],
+        }]
+        if landed is not None:
+            self.db.logs[run_id].append({"type": "batch_landed", "landed_oid": landed})
+
+    def merge_entry(self, run_id, evidence):
+        with self.db.run_lock(self.repo, run_id):
+            return {"run_id": run_id, "created_at": self.db.logs[run_id][0]["ts"],
+                    "ledger_offset": self.db.run_log_complete_offset(self.repo, run_id),
+                    "has_merged_evidence": evidence}
 
     def test_manifest_retry_after_partial_creation_and_conflict(self):
         def create(repo, *, run_id, slice_id, base_sha, target_ref, scope=None):
@@ -883,9 +908,18 @@ class EngineTests(unittest.TestCase):
         self.cli("stage", RUN_ID, "orders")
         plan = {"current_tip": BASE, "landed_oid": LANDED, "slice_heads": {"orders": LANDED},
                 "commit_map": [{"slice_id": "orders", "source_oid": TIP, "landed_oid": LANDED}]}
-        with (patch.object(bbx_git, "prepare_and_replay_batch", autospec=True, return_value=plan) as replay,
+
+        def replay_locked(*args, **kwargs):
+            self.assertGreater(self.db.locks, 0)
+            return plan
+
+        def advance_locked(*args, **kwargs):
+            self.assertGreater(self.db.locks, 0)
+            raise OSError("crash")
+
+        with (patch.object(bbx_git, "prepare_and_replay_batch", autospec=True, side_effect=replay_locked) as replay,
               patch.object(bbx, "_branch_tip", return_value=LANDED),
-              patch.object(bbx_git, "advance_target_branch", autospec=True, side_effect=OSError("crash")) as advance):
+              patch.object(bbx_git, "advance_target_branch", autospec=True, side_effect=advance_locked) as advance):
             self.cli("land-batch", RUN_ID, ok=False)
             self.assertEqual(self.events()[-1]["type"], "batch_landing_prepared")
             landed = self.cli("land-batch", RUN_ID)
@@ -956,51 +990,77 @@ class EngineTests(unittest.TestCase):
                     advance.assert_called_once_with(self.repo, REF, other, replayed, expected_instance_id=INSTANCE)
 
     def test_merge_main_includes_all_ancestral_landed_runs(self):
-        for run_id, ref in (("first", REF), ("second", REF), ("different-branch", "refs/heads/feat/other")):
-            self.init("orders", run_id=run_id)
-            self.db.logs[run_id][0]["target_ref"] = ref
-            with self.db.run_lock(self.repo, run_id):
-                self.db.append_event(self.repo, run_id, {"type": "batch_landed", "landed_oid": TIP})
+        self.merge_run("z-first", "2026-11-25T03:00:00Z", landed=TIP)
+        self.merge_run("a-second", "2026-11-25T05:00:00+01:00", landed=TIP)
+        self.merge_run("different-branch", "2026-11-25T02:00:00Z", target="refs/heads/feat/other", landed=TIP)
+        self.merge_run("different-instance", "2026-11-25T02:00:00Z", instance=OTHER_INSTANCE, landed=TIP)
+        self.merge_run("unlanded", "2026-11-25T06:00:00Z")
+        entries = [self.merge_entry("z-first", True), self.merge_entry("a-second", True),
+                   self.merge_entry("unlanded", False)]
+        runs = [entry["run_id"] for entry in entries]
+        intent = {"kind": "user_confirmed", "excerpt": "audit text"}
+        self.intent_source.return_value = intent
+        reviews = [{"review_id": "rev_a", "instance_id": INSTANCE, "ts": "2026-11-25T04:00:00Z"},
+                   {"review_id": "rev_z", "instance_id": INSTANCE, "ts": "2026-11-25T03:00:00Z"}]
+        self.read_reviews.return_value = [*reviews, reviews[0]]
+        merged_at = "2026-11-25T07:00:00+00:00"
         order = []
         pending = self.root / f".{LANDED}.pending"
 
         def advance(*args, **kwargs):
+            self.assertEqual(self.db.locks, 0)
             self.assertEqual(json.loads(pending.read_text()), {
                 "verified_sha": LANDED, "target_ref": REF, "main_before": BASE, "main_after": LANDED,
-                "runs": ["first", "second"],
+                "instance_id": INSTANCE, "merged_at": merged_at, "intent_source": intent,
+                "runs": runs, "run_entries": entries, "reviews": ["rev_z", "rev_a"],
             })
             self.write_merge.assert_not_called()
             order.append("advance")
+            return {"main_before": BASE, "main_after": LANDED, "target_ref": REF}
 
         def record(*args, **kwargs):
             self.assertTrue(pending.is_file())
             order.append("record")
             return self.root / "merge.json"
 
-        def cleanup(*args):
+        def cleanup(*args, **kwargs):
             self.assertFalse(pending.exists())
+            self.assertEqual(kwargs["expected_instance_id"], INSTANCE)
             order.append("cleanup")
 
         self.write_merge.side_effect = record
         with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
+              patch.object(bbx_ledger, "_utc_now", return_value=merged_at),
               patch.object(bbx, "_branch_tip", side_effect=[BASE, LANDED]),
               patch.object(bbx, "require_direct_branch"), patch.object(bbx, "_git_ref_oid", return_value=LANDED),
               patch.object(bbx, "_is_ancestor", side_effect=lambda repo, ancestor, tip: tip == LANDED),
               patch.object(bbx, "_merge_run_trailers", return_value=set()),
-              patch.object(bbx_git, "merge_child_to_main", side_effect=advance) as merge,
+              patch.object(bbx_git, "merge_child_to_main", autospec=True, side_effect=advance) as merge,
               patch.object(bbx, "_cleanup_merged_child", side_effect=cleanup)):
             result = self.cli("merge-main", "feat/demo", LANDED, "--cleanup")
-        self.assertEqual(result["run_ids"], ["first", "second"])
+        self.assertEqual(result["run_ids"], runs)
+        self.assertEqual(result["merge_telemetry"], {
+            "intent_source_kind": "user_confirmed", "instance_bound": True, "runs_landed": 2,
+            "runs_unlanded": 1, "reviews_bound": 2, "pending_reentry": False,
+        })
         self.assertEqual(order, ["advance", "record", "cleanup"])
-        merge.assert_called_once_with(self.repo, "feat/demo", LANDED, cleanup=False)
+        merge.assert_called_once_with(self.repo, "feat/demo", LANDED, cleanup=False,
+                                      expected_main_before=BASE, expected_instance_id=INSTANCE)
+        self.intent_source.assert_called_once_with(self.repo, REF, expected_instance_id=INSTANCE)
+        self.read_reviews.assert_called_once_with(self.repo, target_ref=REF, instance_id=INSTANCE)
         self.write_merge.assert_called_once_with(self.repo, verified_sha=LANDED, target_ref=REF,
-                                                main_before=BASE, main_after=LANDED, run_ids=["first", "second"])
+                                                main_before=BASE, main_after=LANDED, run_ids=runs, run_entries=entries,
+                                                instance_id=INSTANCE, merged_at=merged_at, intent_source=intent,
+                                                reviews=["rev_z", "rev_a"])
 
     def test_merge_main_recovers_pending_runs_even_if_child_ref_is_gone(self):
+        self.intent_source.return_value = {"instance_id": OTHER_INSTANCE, "kind": "chief_summarized"}
         pending = self.root / f".{LANDED}.pending"
         pending.write_text(json.dumps({"verified_sha": LANDED, "target_ref": REF, "main_before": BASE,
                                        "main_after": LANDED, "runs": ["recorded"]}))
+        merged_at = "2026-11-25T07:00:00+00:00"
         with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
+              patch.object(bbx_ledger, "_utc_now", return_value=merged_at),
               patch.object(bbx, "_branch_tip", return_value=TIP),
               patch.object(bbx, "_is_ancestor", return_value=True),
               patch.object(bbx, "require_direct_branch") as require_direct,
@@ -1009,24 +1069,28 @@ class EngineTests(unittest.TestCase):
               patch.object(bbx_git, "merge_child_to_main") as merge):
             result = self.cli("merge-main", "feat/demo", LANDED)
         require_direct.assert_called_once_with(str(self.repo), bbx.MAIN_REF)
+        self.instance.assert_not_called()
         child_tip.assert_not_called()
         merge.assert_not_called()
         self.write_merge.assert_called_once_with(self.repo, verified_sha=LANDED, target_ref=REF,
-                                                main_before=BASE, main_after=LANDED, run_ids=["recorded"])
+                                                main_before=BASE, main_after=LANDED, run_ids=["recorded"], run_entries=[],
+                                                instance_id=None, merged_at=merged_at, intent_source=None, reviews=[])
         self.assertEqual(result["run_ids"], ["recorded"])
+        self.assertTrue(result["merge_telemetry"]["pending_reentry"])
         self.assertFalse(pending.exists())
 
     def test_merge_main_skips_recorded_runs_and_pruned_commits(self):
+        self.instance.return_value = None
         pruned_oid = "d" * 40
         prior = {"verified_sha": LANDED, "target_ref": REF, "main_before": BASE, "main_after": LANDED,
                  "run_ids": ["recorded"]}
         self.merge_records.return_value = [prior]
-        for run_id, oid in (("recorded", BASE), ("pruned", pruned_oid), ("eligible", TIP)):
-            self.init("orders", run_id=run_id)
-            with self.db.run_lock(self.repo, run_id):
-                self.db.append_event(self.repo, run_id, {"type": "batch_landed", "landed_oid": oid})
+        for index, (run_id, oid) in enumerate((("recorded", BASE), ("pruned", pruned_oid), ("eligible", TIP))):
+            self.merge_run(run_id, f"2026-11-25T0{index}:00:00Z", instance=None, landed=oid)
 
+        merged_at = "2026-11-25T07:00:00+00:00"
         with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
+              patch.object(bbx_ledger, "_utc_now", return_value=merged_at),
               patch.object(bbx, "_branch_tip", return_value=LANDED), patch.object(bbx, "require_direct_branch"),
               patch.object(bbx, "_git_is_ancestor", side_effect=lambda repo, ancestor, tip: ancestor != pruned_oid) as ancestry,
               patch.object(bbx, "_merge_run_trailers", return_value=set()),
@@ -1036,7 +1100,226 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(result["run_ids"], ["eligible"])
         self.assertEqual(ancestry.call_count, 2)
         self.write_merge.assert_called_once_with(self.repo, verified_sha=LANDED, target_ref=REF, main_before=BASE,
-                                                main_after=LANDED, run_ids=["recorded", "eligible"])
+                                                main_after=LANDED, run_ids=["recorded", "eligible"],
+                                                run_entries=[self.merge_entry("recorded", True),
+                                                             self.merge_entry("eligible", True)],
+                                                instance_id=None, merged_at=merged_at, intent_source=None, reviews=[])
+
+    def test_merge_cas_rewrites_pending_interval_once_before_fast_forward(self):
+        for error in ("MAIN_MOVED", "BRANCH_CAS_FAILED"):
+            with self.subTest(error=error):
+                self.merge_run("trailer", "2026-11-25T03:00:00Z")
+                pending = self.root / f".{LANDED}.pending"
+                attempts = []
+
+                def advance(repo, branch, verified_sha, *, cleanup, expected_main_before, expected_instance_id):
+                    snapshot = json.loads(pending.read_text())
+                    attempts.append(snapshot)
+                    self.assertEqual(snapshot["main_before"], expected_main_before)
+                    self.assertEqual(expected_instance_id, INSTANCE)
+                    if len(attempts) == 1:
+                        raise bbx.SchemaError(error, "concurrent main advance", 78)
+                    return {"main_before": expected_main_before, "main_after": verified_sha, "target_ref": REF}
+
+                with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
+                      patch.object(bbx, "_branch_tip", side_effect=[BASE, TIP, LANDED]),
+                      patch.object(bbx, "require_direct_branch"), patch.object(bbx, "_git_ref_oid", return_value=LANDED),
+                      patch.object(bbx, "_is_ancestor",
+                                   side_effect=lambda repo, ancestor, tip: ancestor in (BASE, TIP) and tip == LANDED),
+                      patch.object(bbx, "_merge_run_trailers",
+                                   side_effect=lambda repo, before, verified: {"trailer"} if before == BASE else set()),
+                      patch.object(bbx_git, "merge_child_to_main", autospec=True, side_effect=advance) as merge):
+                    result = self.cli("merge-main", "feat/demo", LANDED)
+                self.assertEqual([snapshot["main_before"] for snapshot in attempts], [BASE, TIP])
+                self.assertEqual([snapshot["run_entries"][0]["has_merged_evidence"] for snapshot in attempts],
+                                 [True, False])
+                self.assertEqual(attempts[0]["merged_at"], attempts[1]["merged_at"])
+                self.assertEqual((result["main_before"], merge.call_count), (TIP, 2))
+                self.assertEqual(result["merge_telemetry"]["runs_unlanded"], 1)
+                self.assertEqual(self.write_merge.call_args.kwargs["main_before"], TIP)
+                self.assertFalse(pending.exists())
+
+    def test_merge_cas_refuses_divergent_main_and_stops_after_one_retry(self):
+        diverged = "d" * 40
+        for actual, reason, attempts in ((diverged, "NON_FAST_FORWARD", 1), (TIP, "BRANCH_CAS_FAILED", 2)):
+            with self.subTest(reason=reason):
+                with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
+                      patch.object(bbx, "_branch_tip", side_effect=[BASE, actual, actual]),
+                      patch.object(bbx, "require_direct_branch"), patch.object(bbx, "_git_ref_oid", return_value=LANDED),
+                      patch.object(bbx, "_is_ancestor",
+                                   side_effect=lambda repo, ancestor, tip: ancestor in (BASE, TIP) and tip == LANDED),
+                      patch.object(bbx, "_merge_run_trailers", return_value=set()),
+                      patch.object(bbx_git, "merge_child_to_main", autospec=True,
+                                   side_effect=bbx.SchemaError("BRANCH_CAS_FAILED", "CAS lost", 78)) as merge):
+                    failure = self.cli("merge-main", "feat/demo", LANDED, ok=False)
+                self.assertEqual((failure["reason"], merge.call_count), (reason, attempts))
+                self.write_merge.assert_not_called()
+
+    def test_merge_cas_recovers_original_interval_when_main_already_contains_verified(self):
+        subsequent = "d" * 40
+        intent = {"kind": "chief_summarized", "excerpt": "frozen"}
+        self.intent_source.return_value = intent
+        pending = self.root / f".{LANDED}.pending"
+
+        def race(*args, **kwargs):
+            frozen.update(json.loads(pending.read_text()))
+            self.merge_run("late", "2026-11-25T03:00:00Z")
+            raise bbx.SchemaError("MAIN_MOVED", "another actor sped ahead", 78)
+
+        frozen = {}
+        with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
+              patch.object(bbx, "_branch_tip", side_effect=[BASE, subsequent]),
+              patch.object(bbx, "require_direct_branch"), patch.object(bbx, "_git_ref_oid", return_value=LANDED),
+              patch.object(bbx, "_is_ancestor",
+                           side_effect=lambda repo, ancestor, tip: (ancestor, tip) in
+                           [(BASE, LANDED), (LANDED, subsequent)]),
+              patch.object(bbx, "_merge_run_trailers", return_value={"late"}),
+              patch.object(bbx_git, "merge_child_to_main", autospec=True, side_effect=race) as merge):
+            result = self.cli("merge-main", "feat/demo", LANDED)
+        merge.assert_called_once()
+        saved = self.write_merge.call_args.kwargs
+        self.assertEqual((result["main_before"], saved["merged_at"], saved["intent_source"]),
+                         (BASE, frozen["merged_at"], intent))
+        self.assertEqual(saved["run_entries"], [self.merge_entry("late", True)])
+        self.assertFalse(pending.exists())
+
+    def test_merge_reentry_after_record_failure_uses_pending_identity_intent_and_late_evidence(self):
+        self.merge_run("late-land", "2026-11-25T03:00:00Z")
+        source = {"kind": "autopilot_accepted", "excerpt": "first intent"}
+        self.intent_source.return_value = source
+        self.write_merge.side_effect = OSError("record interrupted")
+        pending = self.root / f".{LANDED}.pending"
+        with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
+              patch.object(bbx, "_branch_tip", side_effect=[BASE, LANDED, LANDED]),
+              patch.object(bbx, "require_direct_branch"), patch.object(bbx, "_git_ref_oid", return_value=LANDED),
+              patch.object(bbx, "_is_ancestor", side_effect=lambda repo, a, b: (a, b) in ((BASE, LANDED), (TIP, LANDED))),
+              patch.object(bbx, "_merge_run_trailers", return_value=set()),
+              patch.object(bbx_git, "merge_child_to_main", autospec=True,
+                           return_value={"main_before": BASE, "main_after": LANDED, "target_ref": REF}) as merge):
+            self.cli("merge-main", "feat/demo", LANDED, ok=False)
+            frozen = json.loads(pending.read_text())
+            self.assertFalse(frozen["run_entries"][0]["has_merged_evidence"])
+            self.db.logs["late-land"].append({"type": "batch_landed", "landed_oid": TIP})
+            self.instance.return_value = OTHER_INSTANCE
+            self.intent_source.return_value = {"kind": "none"}
+            self.write_merge.side_effect = self.write_merge_to_disk
+            recovered = self.cli("merge-main", "feat/demo", LANDED)
+        merge.assert_called_once()
+        self.instance.assert_called_once_with(self.repo, REF)
+        self.intent_source.assert_called_once_with(self.repo, REF, expected_instance_id=INSTANCE)
+        self.assertFalse(pending.exists())
+        record = json.loads(Path(recovered["merge_record"]).read_text())
+        self.assertEqual((record["instance_id"], record["intent_source"], record["main_before"], record["merged_at"]),
+                         (INSTANCE, source, BASE, frozen["merged_at"]))
+        self.assertEqual(record["run_entries"], [self.merge_entry("late-land", True)])
+        self.assertEqual(recovered["merge_telemetry"], {
+            "intent_source_kind": "autopilot_accepted", "instance_bound": True, "runs_landed": 1,
+            "runs_unlanded": 0, "reviews_bound": 0, "pending_reentry": True,
+        })
+
+    def test_merge_snapshot_uses_cursors_from_earlier_merges_and_sorts_late_additions(self):
+        old_tip = "d" * 40
+        later = "e" * 40
+        for run_id in ("unchanged", "progressed", "promoted", "already-merged"):
+            self.merge_run(run_id, "2026-11-25T02:00:00Z")
+        earlier_entries = [self.merge_entry(run_id, run_id == "already-merged") for run_id in self.db.logs]
+        stale_cursor = {**self.merge_entry("unchanged", False), "ledger_offset": 0}
+        self.db.logs["progressed"].append({"type": "run_abandoned"})
+        self.merge_run("new", "2026-11-25T04:00:00Z", landed=later)
+        self.merge_run("other-instance", "2026-11-25T05:00:00Z", instance=OTHER_INSTANCE)
+        self.read_reviews.return_value = [
+            {"review_id": "recorded", "instance_id": INSTANCE, "ts": "2026-11-25T01:00:00Z"},
+            {"review_id": "z-review", "instance_id": INSTANCE, "ts": "2026-11-25T03:00:00Z"},
+            {"review_id": "foreign", "instance_id": OTHER_INSTANCE, "ts": "2026-11-25T04:00:00Z"},
+        ]
+        chain = [BASE, old_tip, TIP, LANDED, later]
+        self.merge_records.side_effect = self.read_merge_from_disk
+        self.write_merge.side_effect = self.write_merge_to_disk
+        with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
+              patch.object(bbx, "_branch_tip", side_effect=[TIP, LANDED, later, later]),
+              patch.object(bbx, "require_direct_branch"), patch.object(bbx, "_git_ref_oid", return_value=LANDED),
+              patch.object(bbx, "_is_ancestor",
+                           side_effect=lambda repo, ancestor, tip: chain.index(ancestor) <= chain.index(tip)),
+              patch.object(bbx, "_merge_run_trailers", return_value={"promoted", "already-merged"}),
+              patch.object(bbx_git, "merge_child_to_main", autospec=True,
+                           return_value={"main_before": TIP, "main_after": LANDED, "target_ref": REF}) as merge):
+            self.write_merge_to_disk(
+                self.repo, verified_sha=old_tip, target_ref=REF, main_before=BASE, main_after=old_tip,
+                instance_id=INSTANCE, run_entries=earlier_entries, reviews=["recorded"],
+            )
+            self.write_merge_to_disk(
+                self.repo, verified_sha=TIP, target_ref=REF, main_before=old_tip, main_after=TIP,
+                instance_id=INSTANCE, run_entries=[stale_cursor],
+            )
+            first = self.cli("merge-main", "feat/demo", LANDED)
+            self.assertEqual(first["run_ids"], ["progressed", "promoted", "new"])
+            self.assertEqual(first["merge_telemetry"]["runs_landed"], 1)
+            record = Path(first["merge_record"])
+            frozen = json.loads(record.read_text())
+            self.assertEqual(frozen["schema"], "bbx.merge.v2")
+            self.assertEqual(frozen["run_entries"], [self.merge_entry("progressed", False),
+                                                     self.merge_entry("promoted", True), self.merge_entry("new", False)])
+            self.assertEqual(frozen["reviews"], ["z-review"])
+            self.merge_run("late-ledger", "2026-11-25T01:30:00Z", landed=LANDED)
+            self.read_reviews.return_value.append(
+                {"review_id": "a-late-review", "instance_id": INSTANCE, "ts": "2026-11-25T02:00:00Z"}
+            )
+            late = self.cli("merge-main", "feat/demo", LANDED)
+            again = self.cli("merge-main", "feat/demo", LANDED)
+        merge.assert_called_once()
+        self.assertEqual((late["run_ids"], again["run_ids"]), (["late-ledger"], []))
+        updated = json.loads(record.read_text())
+        self.assertEqual((updated["main_before"], updated["merged_at"]), (TIP, frozen["merged_at"]))
+        self.assertEqual(updated["runs"], ["late-ledger", "progressed", "promoted", "new"])
+        self.assertEqual(updated["run_entries"], [self.merge_entry("late-ledger", True), *frozen["run_entries"]])
+        self.assertEqual(updated["reviews"], ["a-late-review", "z-review"])
+
+    def test_merge_cleanup_checks_identity_under_lock_and_preserves_reused_branch(self):
+        child_path = self.root / "child"
+        order = []
+
+        @contextmanager
+        def shared(repo):
+            order.append("lock")
+            yield
+            order.append("unlock")
+
+        def delete(repo, *args):
+            self.assertEqual(order, ["lock"])
+            self.assertEqual(args, ("update-ref", "--no-deref", "-d", REF, LANDED))
+            order.append("delete")
+
+        def remove_instance(repo, target_ref, *, expected_instance_id):
+            self.assertEqual(order, ["lock", "delete"])
+            self.assertEqual((repo, target_ref, expected_instance_id), (self.repo, REF, INSTANCE))
+            order.append("remove-instance")
+
+        with (patch.object(bbx, "acquire_shared_locks", side_effect=shared),
+              patch.object(bbx, "require_direct_branch"), patch.object(bbx, "_branch_tip", return_value=LANDED),
+              patch.object(bbx, "_git_ref_oid", return_value=LANDED), patch.object(bbx, "_is_ancestor", return_value=True),
+              patch.object(bbx_git, "_managed_child", return_value=None),
+              patch.object(bbx_git, "_git", autospec=True, side_effect=delete) as git,
+              patch.object(bbx_ledger, "remove_branch_instance", autospec=True, side_effect=remove_instance) as remove):
+            self.instance.return_value = OTHER_INSTANCE
+            with self.assertRaises(bbx_ledger.LedgerError) as mismatch:
+                bbx._cleanup_merged_child(self.repo, REF, LANDED, child_path, expected_instance_id=INSTANCE)
+            self.assertEqual(mismatch.exception.code, "BRANCH_INSTANCE_MISMATCH")
+            order.clear()
+            bbx._cleanup_merged_child(self.repo, REF, LANDED, child_path, expected_instance_id=None)
+            self.assertEqual(order, ["lock", "unlock"])
+            git.assert_not_called()
+            remove.assert_not_called()
+
+            self.instance.return_value = None
+            order.clear()
+            bbx._cleanup_merged_child(self.repo, REF, LANDED, child_path, expected_instance_id=None)
+            self.assertEqual(order, ["lock", "delete", "unlock"])
+            remove.assert_not_called()
+
+            self.instance.return_value = INSTANCE
+            order.clear()
+            bbx._cleanup_merged_child(self.repo, REF, LANDED, child_path, expected_instance_id=INSTANCE)
+            self.assertEqual(order, ["lock", "delete", "remove-instance", "unlock"])
 
     def test_atlas_exports_the_public_projection_and_passes_scope(self):
         out = self.root / "atlas.json"
