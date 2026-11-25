@@ -531,10 +531,10 @@ def _recast(args):
         _require_unstaged(run, state, "recast")
         base_sha = run["base_sha"]
         wt = Path(state["wt_real"])
-        archive = git.recast_slice_clone(repo, wt, slice_id=slice_id, base_sha=base_sha)
         audit = {}
         if not args.reason.strip() and (excerpt := git.read_recast_notes_excerpt(wt)):
             audit["recast_notes_excerpt"] = excerpt
+        archive = git.recast_slice_clone(repo, wt, slice_id=slice_id, base_sha=base_sha)
         _event(repo, run_id, "slice_recast", slice_id=slice_id, head_sha=base_sha, base_sha=base_sha,
                archive_ref=archive, reason=args.reason, session_id=None, compaction_extensions=0, **audit)
     return {"run_id": run_id, "slice_id": slice_id, "archive_ref": archive, "head_sha": base_sha}

@@ -1418,15 +1418,20 @@ class EngineTests(unittest.TestCase):
     def test_recast_audit_uses_notes_only_for_blank_reason_and_status_omits_audit_body(self):
         self.init({"slice_id": "orders", "spec": SPEC})
         self.cli("run", RUN_ID, "orders", "--note", "private note", "--findings", '["private finding"]')
-        self.recast_notes.return_value = "private recast notes"
         self.cli("recast", RUN_ID, "orders", "--reason", "explicit")
         self.recast_notes.assert_not_called()
         self.assertEqual(self.events()[-1]["reason"], "explicit")
         self.assertNotIn("recast_notes_excerpt", self.events()[-1])
+
+        def worker_notes(wt, limit=600):
+            self.assertEqual(self.recast.call_count, 1)
+            return "private recast notes"
+
+        self.recast_notes.side_effect = worker_notes
         self.cli("recast", RUN_ID, "orders", "--reason", "  ")
         self.recast_notes.assert_called_once_with(self.wt)
         self.assertEqual(self.events()[-1]["recast_notes_excerpt"], "private recast notes")
-        self.recast_notes.return_value = ""
+        self.recast_notes.side_effect = None
         self.cli("recast", RUN_ID, "orders")
         self.assertNotIn("recast_notes_excerpt", self.events()[-1])
 
