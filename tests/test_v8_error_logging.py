@@ -730,6 +730,22 @@ class TestHookIntentAndMergeTelemetry(Scratch, unittest.TestCase):
                          "{" * 1500, valid + "\n" + valid, "true", '{"ok":1}', '{"ok":true,"help":"text"}'):
             self.assertEqual(parse_bbx_json_result(response), {})
 
+    def test_native_antigravity_artifact_approval_binds_plan_file(self):
+        plan = self.root / "implementation_plan.md"
+        plan.write_text("# Plan\n\nI1: Capture native Proceed approvals.\n", encoding="utf-8")
+        transcript = self.root / "native_proceed.jsonl"
+        transcript.write_text(json.dumps({
+            "type": "USER_INPUT",
+            "content": f"Comments on artifact URI: file://{plan}\n\nThe user has approved this document.\n",
+        }) + "\n", encoding="utf-8")
+        self.hook("PreInvocation", lastUserInput=None, transcriptPath=str(transcript))
+        self.create(instance=self.instance, lastUserInput=None, transcriptPath=str(transcript))
+        bound = json.loads(self.sidecar.read_text(encoding="utf-8"))
+        self.assertEqual(bound["kind"], "user_confirmed")
+        self.assertEqual(bound["ref"], str(plan.resolve()))
+        self.assertIn("Capture native Proceed approvals.", bound["excerpt"])
+        self.assertEqual(bound["digest"], hashlib.sha256(plan.read_bytes()).hexdigest())
+
 
 class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
     def assert_local_only(self, event, *messages):

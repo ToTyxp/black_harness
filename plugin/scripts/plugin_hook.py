@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess as subprocess  # Preserve the pause lookup's subprocess patch point.
 import sys
+from urllib.parse import unquote, urlparse
 from uuid import uuid4
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
@@ -164,12 +165,28 @@ def _safe_evidence_path(value: str, cwd: str) -> str:
     return os.path.abspath(path)
 
 
+ARTIFACT_APPROVAL_URI = re.compile(r"^Comments on artifact URI:\s*(file://\S+)", re.M)
+ARTIFACT_APPROVED_LINE = re.compile(r"^The user has approved this document\.\s*$", re.M)
+
+
+def _approved_artifact_path_from_text(text: str) -> str:
+    if not text or not ARTIFACT_APPROVED_LINE.search(text):
+        return ""
+    match = ARTIFACT_APPROVAL_URI.search(text)
+    if not match:
+        return ""
+    parsed = urlparse(match.group(1))
+    if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
+        return ""
+    return unquote(parsed.path)
+
+
 def _intent_from_user_fields(fields: dict, text: str, cwd: str, *, ref: str) -> dict:
     confirmation = fields.get("userConfirmation")
     details = confirmation if isinstance(confirmation, dict) else {}
     if confirmation is False or details.get("approved", True) is not True:
         return {}
-    path = fields.get("approvalArtifactPath") or details.get("artifactPath")
+    path = fields.get("approvalArtifactPath") or details.get("artifactPath") or _approved_artifact_path_from_text(text)
     if isinstance(path, str) and 0 < len(path) <= 4096:
         try:
             path = _safe_evidence_path(path, cwd)
