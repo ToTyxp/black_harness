@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Classify host lifecycle events and project safe telemetry metadata."""
 
+from __future__ import annotations
+
 from pathlib import Path
 import math
 import re

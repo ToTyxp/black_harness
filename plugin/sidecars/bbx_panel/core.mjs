@@ -22,7 +22,16 @@ const CONV_ID_RE = /^[0-9a-f-]{8,64}$/i;
 const TRANSCRIPT_HEAD_BYTES = 32 * 1024;
 
 function resolvePythonBin() {
-  return existsSync('/usr/bin/python3') ? '/usr/bin/python3' : 'python3';
+  const candidates = [
+    join(homedir(), '.local', 'bin', 'python3'),
+    '/opt/homebrew/bin/python3',
+    '/usr/local/bin/python3',
+    '/usr/bin/python3',
+  ];
+  for (const bin of candidates) {
+    if (existsSync(bin)) return bin;
+  }
+  return 'python3';
 }
 
 export function resolveBbxCtlPath() {
