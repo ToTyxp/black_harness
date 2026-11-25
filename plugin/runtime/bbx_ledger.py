@@ -8,15 +8,20 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
+from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import secrets
 import stat
 import sys
+import tempfile
 import threading
-from typing import Any, Dict, Iterator, List
+from typing import Any, Dict, Iterable, Iterator, List
 
 for source_dir in (Path(__file__).resolve().parents[1], Path(__file__).resolve().parents[1] / "scripts"):
     if str(source_dir) not in sys.path:
@@ -40,6 +45,9 @@ EVENT_TYPES = frozenset({
 })
 
 LEDGER_SCHEMA_VERSION = "bbx.run.v9"
+INSTANCE_ID_RE = re.compile(r"^inst_[0-9a-f]{16}$")
+_INTENT_SOURCE_SCHEMA = "bbx.intent_source.v1"
+_REVIEW_REF_SCHEMA = "bbx.review_ref.v1"
 _RECEIPT_FIELDS = {"worker_state": "state", "summary": "summary", "assumptions": "assumptions"}
 
 
@@ -63,6 +71,84 @@ def runs_dir(repo_dir: str | Path) -> Path:
 
 def merges_dir(repo_dir: str | Path) -> Path:
     return bbx_dir(repo_dir) / "merges"
+
+
+def instances_dir(repo_dir: str | Path) -> Path:
+    return bbx_dir(repo_dir) / "instances"
+
+
+def reviews_dir(repo_dir: str | Path) -> Path:
+    return bbx_dir(repo_dir) / "reviews"
+
+
+def instance_key(target_ref: str) -> str:
+    return hashlib.sha256(os.fsencode(target_ref)).hexdigest()[:16]
+
+
+def instance_path(repo_dir: str | Path, target_ref: str) -> Path:
+    return instances_dir(repo_dir) / instance_key(target_ref)
+
+
+def intent_source_path(repo_dir: str | Path, target_ref: str) -> Path:
+    return instance_path(repo_dir, target_ref).with_suffix(".intent.json")
+
+
+def _metadata_directory(directory: Path, *, create: bool = False) -> bool:
+    for path in (directory.parent, directory):
+        if create:
+            try:
+                path.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+        try:
+            if stat.S_ISDIR(path.lstat().st_mode):
+                continue
+        except FileNotFoundError:
+            if not create:
+                return False
+            raise
+        if not create:
+            return False
+        raise LedgerError("BAD_LEDGER_PATH", f"Expected a metadata directory at {path}")
+    return True
+
+
+def _require_regular_or_missing(path: Path) -> None:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(mode):
+        raise LedgerError("BAD_LEDGER_PATH", f"Expected a regular file at {path}")
+
+
+def _read_metadata(path: Path, *, limit: int = -1) -> bytes | None:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None
+        raise
+    with os.fdopen(fd, "rb") as stream:
+        if stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            return stream.read(limit)
+    return None
+
+
+def _read_json_record(path: Path) -> dict | None:
+    data = _read_metadata(path)
+    if data is None:
+        return None
+    record = json.loads(data)
+    if not isinstance(record, dict):
+        raise LedgerError("LEDGER_CORRUPT", f"Expected an object in {path}")
+    return record
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _identifier(value: str) -> str:
@@ -89,6 +175,115 @@ def _file_lock(path: Path, *, blocking: bool = True, create: bool = True) -> Ite
         yield
     finally:
         os.close(fd)
+
+
+def _read_instance(path: Path) -> str | None:
+    data = _read_metadata(path, limit=len("inst_") + 16 + 2)
+    if data is not None:
+        value = data.decode("ascii", errors="replace").removesuffix("\n")
+        if INSTANCE_ID_RE.fullmatch(value):
+            return value
+    return None
+
+
+def read_branch_instance(repo_dir: str | Path, target_ref: str) -> str | None:
+    path = instance_path(repo_dir, target_ref)
+    return _read_instance(path) if _metadata_directory(path.parent) else None
+
+
+def ensure_branch_instance(
+    repo_dir: str | Path, target_ref: str, *, create_if_missing: bool = True,
+) -> str | None:
+    path = instance_path(repo_dir, target_ref)
+    if not _metadata_directory(path.parent, create=create_if_missing):
+        return None
+    with _file_lock(path.with_suffix(".lock")):
+        current = _read_instance(path)
+        if current or not create_if_missing:
+            return current
+        if os.path.lexists(path):
+            raise LedgerError("BAD_LEDGER_PATH", f"Invalid branch instance file at {path}")
+        current = f"inst_{secrets.token_hex(8)}"
+        fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(f"{current}\n".encode("ascii"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+        return current
+
+
+def _check_instance(target_ref: str, current: str | None, expected: str | None) -> str | None:
+    if expected and current != expected:
+        raise LedgerError(
+            "BRANCH_INSTANCE_MISMATCH", f"{target_ref} has instance {current!r}, expected {expected!r}",
+        )
+    return current
+
+
+def verify_branch_instance(
+    repo_dir: str | Path, target_ref: str, expected_instance_id: str | None,
+) -> str | None:
+    return _check_instance(target_ref, read_branch_instance(repo_dir, target_ref), expected_instance_id)
+
+
+def remove_branch_instance(
+    repo_dir: str | Path, target_ref: str, *, expected_instance_id: str | None = None,
+) -> bool:
+    path = instance_path(repo_dir, target_ref)
+    if not _metadata_directory(path.parent):
+        return False
+    with _file_lock(path.with_suffix(".lock")):
+        current = _read_instance(path)
+        if current is None or (expected_instance_id is not None and current != expected_instance_id):
+            return False
+        path.with_suffix(".intent.json").unlink(missing_ok=True)
+        path.unlink()
+        return True
+
+
+def _intent_record(path: Path, target_ref: str, instance_id: str) -> dict | None:
+    record = _read_json_record(path)
+    if (record and record.get("schema") == _INTENT_SOURCE_SCHEMA
+            and record.get("target_ref") == target_ref and record.get("instance_id") == instance_id):
+        return record
+    return None
+
+
+def write_intent_source(repo_dir: str | Path, target_ref: str, instance_id: str, entry: dict) -> Path:
+    instance = instance_path(repo_dir, target_ref)
+    path = instance.with_suffix(".intent.json")
+    _metadata_directory(path.parent, create=True)
+    with _file_lock(instance.with_suffix(".lock")):
+        current = _read_instance(instance)
+        if current is None or current != instance_id:
+            raise LedgerError("BRANCH_INSTANCE_MISMATCH", f"{target_ref} has no matching instance {instance_id!r}")
+        _require_regular_or_missing(path)
+        previous = _intent_record(path, target_ref, instance_id) or {}
+        revision = {key: entry.get(key) for key in ("kind", "ref", "digest", "excerpt")}
+        if previous and all(previous.get(key) == revision[key] for key in ("digest", "excerpt")):
+            return path
+        revision["updated_at"] = entry.get("updated_at") or _utc_now()
+        schema._atomic_write_json(str(path), {
+            "schema": _INTENT_SOURCE_SCHEMA, "target_ref": target_ref, "instance_id": instance_id,
+            **revision, "revisions": [*previous.get("revisions", []), revision],
+        })
+    return path
+
+
+def read_intent_source(
+    repo_dir: str | Path, target_ref: str, *, expected_instance_id: str | None = None,
+) -> dict | None:
+    instance = instance_path(repo_dir, target_ref)
+    if not _metadata_directory(instance.parent):
+        return None
+    current = _read_instance(instance)
+    if current is None or (expected_instance_id is not None and expected_instance_id != current):
+        return None
+    return _intent_record(instance.with_suffix(".intent.json"), target_ref, current)
 
 
 def _slice_lock_path(repo_dir: str | Path, run_id: str, slice_id: str, *, create_config: bool = True) -> Path:
@@ -191,6 +386,8 @@ def append_event(repo_dir: str | Path, run_id: str, event: Dict[str, Any]) -> Di
     if event.get("run_id", run_id) != run_id:
         raise LedgerError("BAD_EVENT", "Event run_id does not match its ledger")
     record = {**event, "run_id": run_id}
+    if kind == "run_created" and "ts" not in record:
+        record["ts"] = _utc_now()
     serialized = _serialize_event(record)
     path = run_log_path(repo_dir, run_id)
     with run_lock(repo_dir, run_id):
@@ -218,13 +415,22 @@ def append_event(repo_dir: str | Path, run_id: str, event: Dict[str, Any]) -> Di
 
 def read_events(repo_dir: str | Path, run_id: str) -> List[Dict[str, Any]]:
     """Read complete JSONL lines; raise LedgerError('LEDGER_CORRUPT', ...) on mid-file corruption."""
+    return _read_run_log(repo_dir, run_id)[0]
+
+
+def run_log_complete_offset(repo_dir: str | Path, run_id: str) -> int:
+    """Return the byte offset after the last complete JSONL event."""
+    return _read_run_log(repo_dir, run_id)[1]
+
+
+def _read_run_log(repo_dir: str | Path, run_id: str) -> tuple[List[Dict[str, Any]], int]:
     path = run_log_path(repo_dir, run_id)
     with run_lock(repo_dir, run_id):
         try:
             with _open_log(path) as stream:
-                return _read_lines(stream)[0]
+                return _read_lines(stream)
         except FileNotFoundError:
-            return []
+            return [], 0
 
 
 def list_run_ids(repo_dir: str | Path) -> List[str]:
@@ -240,6 +446,7 @@ def _created_run(event: dict) -> dict:
     return {
         "schema": LEDGER_SCHEMA_VERSION, "run_id": _identifier(event.get("run_id")),
         "target_ref": event["target_ref"], "base_sha": event["base_sha"], "goal": event.get("goal", ""),
+        "ts": event.get("ts"), "instance_id": event.get("instance_id"),
         "planned_slices": planned, "abandoned": False, "pending_landing": None,
         "landed": None, "slices": {},
     }
@@ -378,6 +585,8 @@ def project_run(events: List[Dict[str, Any]]) -> Dict[str, Any]:
       "target_ref": str,
       "base_sha": str,
       "goal": str,
+      "ts": str | None,
+      "instance_id": str | None,
       "planned_slices": [str, ...],
       "abandoned": bool,
       "pending_landing": dict | None,
@@ -458,6 +667,57 @@ def validate_slice_spec(spec: Any, *, require_runnable: bool = False) -> tuple[D
     return normalized, missing
 
 
+def write_review_record(repo_dir: str | Path, record: dict) -> Path:
+    review_id = _identifier(record.get("review_id"))
+    path = reviews_dir(repo_dir) / f"{review_id}.json"
+    _metadata_directory(path.parent, create=True)
+    _require_regular_or_missing(path)
+    schema._atomic_write_json(str(path), {**record, "schema": _REVIEW_REF_SCHEMA})
+    return path
+
+
+def _read_records(directory: Path) -> Iterator[dict]:
+    if _metadata_directory(directory):
+        for path in sorted(directory.glob("*.json")):
+            record = _read_json_record(path)
+            if record is not None:
+                yield record
+
+
+def read_review_records(
+    repo_dir: str | Path, *, target_ref: str | None = None, instance_id: str | None = None,
+) -> List[Dict[str, Any]]:
+    return [
+        record for record in _read_records(reviews_dir(repo_dir))
+        if record.get("schema") == _REVIEW_REF_SCHEMA
+        and (target_ref is None or record.get("target_ref") == target_ref)
+        and (instance_id is None or record.get("instance_id") == instance_id)
+    ]
+
+
+def _run_entry_order(entry: dict) -> tuple:
+    value = entry["created_at"]
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return (1, value or "", entry["run_id"])
+    return (0, timestamp.replace(tzinfo=timestamp.tzinfo or timezone.utc), entry["run_id"])
+
+
+def _merge_run_entries(entries: Iterable[dict]) -> List[dict]:
+    by_id: Dict[str, dict] = {}
+    for entry in entries:
+        run_id = _identifier(entry["run_id"])
+        previous = by_id.get(run_id, {})
+        by_id[run_id] = {
+            "run_id": run_id,
+            "created_at": previous.get("created_at") or entry.get("created_at"),
+            "ledger_offset": max(previous.get("ledger_offset", 0), entry.get("ledger_offset") or 0),
+            "has_merged_evidence": bool(previous.get("has_merged_evidence") or entry.get("has_merged_evidence")),
+        }
+    return sorted(by_id.values(), key=_run_entry_order)
+
+
 def write_merge_record(
     repo_dir: str | Path,
     *,
@@ -465,25 +725,47 @@ def write_merge_record(
     target_ref: str,
     main_before: str,
     main_after: str,
-    run_ids: List[str],
+    run_ids: Iterable[str] = (),
+    run_entries: Iterable[dict] | None = None,
+    instance_id: str | None = None,
+    merged_at: str | None = None,
+    intent_source: dict | None = None,
+    reviews: Iterable[Any] | None = None,
 ) -> Path:
     """Atomically record one child-to-main merge keyed by verified_sha."""
     if not schema.HEX40_RE.fullmatch(verified_sha):
         raise LedgerError("BAD_SHA", f"Invalid verified SHA: {verified_sha!r}")
     path = merges_dir(repo_dir) / f"{verified_sha}.json"
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _metadata_directory(path.parent, create=True)
     with _file_lock(path.with_suffix(".lock")):
-        existing = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-        if existing and (existing["target_ref"], existing["main_after"]) != (target_ref, main_after):
+        _require_regular_or_missing(path)
+        existing = _read_json_record(path) or {}
+        previous_instance = existing.get("instance_id")
+        if existing and (
+            (existing["target_ref"], existing["main_after"]) != (target_ref, main_after)
+            or (previous_instance is not None and instance_id is not None and previous_instance != instance_id)
+        ):
             raise LedgerError("MERGE_RECORD_CONFLICT", f"Conflicting merge record for {verified_sha}")
+        entries = [*existing.get("run_entries", []), *(run_entries or ())]
+        runs = list(dict.fromkeys([
+            *existing.get("runs", existing.get("run_ids", [])),
+            *map(_identifier, run_ids), *(entry["run_id"] for entry in entries),
+        ]))
+        all_reviews = []
+        for review in [*existing.get("reviews", []), *(reviews or ())]:
+            if review not in all_reviews:
+                all_reviews.append(review)
         schema._atomic_write_json(str(path), {
+            "schema": "bbx.merge.v2",
             "verified_sha": verified_sha, "target_ref": target_ref,
             "main_before": existing.get("main_before", main_before), "main_after": main_after,
-            "runs": list(dict.fromkeys([*existing.get("runs", []), *map(_identifier, run_ids)])),
+            "instance_id": previous_instance if instance_id is None else instance_id,
+            "merged_at": existing.get("merged_at") or merged_at or _utc_now(),
+            "intent_source": existing.get("intent_source") if intent_source is None else intent_source,
+            "runs": runs, "run_entries": _merge_run_entries(entries), "reviews": all_reviews,
         })
     return path
 
 
 def read_merge_records(repo_dir: str | Path) -> List[Dict[str, Any]]:
-    return [json.loads(path.read_text(encoding="utf-8"))
-            for path in sorted(merges_dir(repo_dir).glob("*.json")) if not path.is_symlink()]
+    return list(_read_records(merges_dir(repo_dir)))
