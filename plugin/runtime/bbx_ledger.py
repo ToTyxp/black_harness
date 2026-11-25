@@ -425,6 +425,8 @@ def run_log_complete_offset(repo_dir: str | Path, run_id: str) -> int:
 
 def _read_run_log(repo_dir: str | Path, run_id: str) -> tuple[List[Dict[str, Any]], int]:
     path = run_log_path(repo_dir, run_id)
+    if not _metadata_directory(path.parent):
+        return [], 0
     with run_lock(repo_dir, run_id):
         try:
             with _open_log(path) as stream:
@@ -696,11 +698,11 @@ def read_review_records(
 
 
 def _run_entry_order(entry: dict) -> tuple:
-    value = entry["created_at"]
+    value = str(entry["created_at"] or "")
     try:
-        timestamp = datetime.fromisoformat(value)
-    except (TypeError, ValueError):
-        return (1, value or "", entry["run_id"])
+        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return (1, value, entry["run_id"])
     return (0, timestamp.replace(tzinfo=timestamp.tzinfo or timezone.utc), entry["run_id"])
 
 
@@ -748,8 +750,7 @@ def write_merge_record(
             raise LedgerError("MERGE_RECORD_CONFLICT", f"Conflicting merge record for {verified_sha}")
         entries = [*existing.get("run_entries", []), *(run_entries or ())]
         runs = list(dict.fromkeys([
-            *existing.get("runs", existing.get("run_ids", [])),
-            *map(_identifier, run_ids), *(entry["run_id"] for entry in entries),
+            *existing.get("runs", existing.get("run_ids", [])), *map(_identifier, run_ids),
         ]))
         all_reviews = []
         for review in [*existing.get("reviews", []), *(reviews or ())]:

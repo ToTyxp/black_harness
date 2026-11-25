@@ -73,6 +73,15 @@ class IntentLedgerTests(core.RepoFixture):
             ledger.write_review_record(self.repo, {"review_id": "one"})
         self.assertEqual(list(elsewhere.iterdir()), [])
 
+    def test_new_instance_is_unpublished_when_atomic_replace_fails(self):
+        path = ledger.instance_path(self.repo, self.ref)
+        with patch.object(os, "replace", side_effect=OSError("failed publish")):
+            with self.assertRaisesRegex(OSError, "failed publish"):
+                ledger.ensure_branch_instance(self.repo, self.ref)
+        self.assertFalse(path.exists())
+        self.assertEqual(list(path.parent.glob(f".{path.name}.*")), [])
+        self.assertRegex(ledger.ensure_branch_instance(self.repo, self.ref), ledger.INSTANCE_ID_RE)
+
     def test_intent_source_revisions_are_idempotent_scoped_and_atomic(self):
         instance = ledger.ensure_branch_instance(self.repo, self.ref)
         entry = {"kind": "file", "ref": "notes.md", "digest": "first", "excerpt": "目标"}
@@ -141,6 +150,17 @@ class IntentLedgerTests(core.RepoFixture):
         with self.assertRaises(OSError):
             ledger.run_log_complete_offset(self.repo, "symlink")
 
+    def test_offset_refuses_a_redirected_run_directory(self):
+        directory = ledger.runs_dir(self.repo)
+        directory.parent.mkdir()
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        data = {"type": "run_created", "run_id": "foreign"}
+        (elsewhere / "foreign.jsonl").write_text(json.dumps(data) + "\n")
+        directory.symlink_to(elsewhere, target_is_directory=True)
+        self.assertEqual(ledger.run_log_complete_offset(self.repo, "foreign"), 0)
+        self.assertFalse((elsewhere / "foreign.lock").exists())
+
     def test_review_records_filter_and_publish_atomically(self):
         record = {"review_id": "review-01", "target_ref": self.ref, "instance_id": "inst_" + "a" * 16}
         path = ledger.write_review_record(self.repo, record)
@@ -193,10 +213,20 @@ class IntentLedgerTests(core.RepoFixture):
         ledger.write_merge_record(self.repo, **metadata)
         self.assertEqual(ledger.read_merge_records(self.repo), [{
             **metadata, "schema": "bbx.merge.v2", "instance_id": instance, "merged_at": merged_at,
-            "intent_source": source, "runs": ["legacy", "late", "early", "new"],
+            "intent_source": source, "runs": ["legacy", "late", "new"],
             "run_entries": [early, {**late, "ledger_offset": 51, "has_merged_evidence": True}],
             "reviews": ["r1", "r2"],
         }])
+
+        before = path.read_bytes()
+        with patch.object(os, "replace", side_effect=OSError("failed publish")):
+            with self.assertRaisesRegex(OSError, "failed publish"):
+                ledger.write_merge_record(self.repo, **metadata, run_ids=["unpublished"])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(list(path.parent.glob(f".{path.name}.*")), [])
+        with self.assertRaises(ledger.LedgerError) as conflict:
+            ledger.write_merge_record(self.repo, **metadata, instance_id="different")
+        self.assertEqual(conflict.exception.code, "MERGE_RECORD_CONFLICT")
 
 
 class BranchInstanceTests(core.RepoFixture):
