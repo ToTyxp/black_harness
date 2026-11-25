@@ -145,7 +145,7 @@ def _managed_child(repo, ref, path):
 
 
 def child_create(repo: Path | str, branch: str) -> Dict[str, Any]:
-    """Create or reuse isolated child worktree on feat/*; returns {child_wt, branch, target_ref, base_sha}."""
+    """Create or reuse a managed feat/* child with an identity in the common Git directory."""
     repo = _primary(repo)
     ref = branch_ref(repo, branch)
     path = _child_path(repo, ref)
@@ -158,11 +158,14 @@ def child_create(repo: Path | str, branch: str) -> Dict[str, Any]:
             if schema._git_ref_oid(str(repo), ref):
                 _git(repo, "worktree", "add", "--quiet", "--", str(path), short)
             else:
+                # A missing ref can leave metadata behind after an interrupted or external deletion.
+                ledger.remove_branch_instance(repo, ref)
                 _git(repo, "worktree", "add", "--quiet", "-b", short, "--", str(path), schema.MAIN_REF)
         else:
             path = existing
         return {"child_wt": str(path), "branch": short, "target_ref": ref,
-                "base_sha": _git_text(repo, "rev-parse", "--verify", ref)}
+                "base_sha": _git_text(repo, "rev-parse", "--verify", ref),
+                "instance_id": ledger.ensure_branch_instance(repo, ref)}
 
 
 def _worker_config():
@@ -669,6 +672,29 @@ def _require_clone_origin(repo, wt):
         _reject("WORKER_PATH_DENY", f"Clone origin does not match this repository: {wt}")
 
 
+def read_recast_notes_excerpt(wt: Path | str, limit: int = 600) -> str:
+    """Read a bounded excerpt from the task notes or checkout-root notes."""
+    wt = Path(wt)
+    if limit <= 0 or wt.is_symlink():
+        return ""
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    for directory in (wt / ".task-tmp", wt):
+        try:
+            directory_fd = os.open(directory, flags | os.O_DIRECTORY)
+            try:
+                fd = os.open("recast-notes.md", flags | os.O_NONBLOCK, dir_fd=directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                continue
+            raise
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as stream:
+            if stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return stream.read(limit).strip()
+    return ""
+
+
 def _recast_notes(wt, base):
     notes = {}
     for root, directories, files in os.walk(wt):
@@ -749,6 +775,7 @@ def prepare_and_replay_batch(
     target_ref: str,
     base_sha: str,
     slices: List[Dict[str, Any]],
+    expected_instance_id: str | None = None,
 ) -> Dict[str, Any]:
     """Check cross-slice path/case-fold/dir-file conflicts and replay commits onto target_ref.
 
@@ -761,8 +788,11 @@ def prepare_and_replay_batch(
     _oid(base_sha)
     if branch_ref(repo, target_ref) != target_ref:
         _reject("BAD_BRANCH", "Batch target must be a full branch ref")
-    schema.require_direct_branch(str(repo), target_ref)
-    current = _oid(schema._git_ref_oid(str(repo), target_ref))
+    with ledger.run_lock(repo, run_id), schema.acquire_shared_locks(str(repo)):
+        schema.require_direct_branch(str(repo), target_ref)
+        if expected_instance_id is not None:
+            ledger.verify_branch_instance(repo, target_ref, expected_instance_id)
+        current = _oid(schema._git_ref_oid(str(repo), target_ref))
     if not git_fence._is_ancestor(str(repo), base_sha, current):
         _reject("BATCH_CONFLICT", f"Batch base {base_sha} is not an ancestor of {target_ref}")
 
@@ -862,11 +892,16 @@ def _replay_commit(repo, tip, parent, commit):
     return _oid(os.fsdecode(oid).strip())
 
 
-def advance_target_branch(repo: Path, target_ref: str, expected_old: str, new_tip: str) -> None:
-    """CAS-advance target_ref and fast-forward its checked-out child worktree cleanly."""
+def advance_target_branch(
+    repo: Path, target_ref: str, expected_old: str, new_tip: str, *, expected_instance_id: str | None = None,
+) -> None:
+    """CAS-advance a child and its checkout. Landing callers hold run_lock before entering."""
     if branch_ref(repo, target_ref) != target_ref:
         _reject("BAD_BRANCH", "Target must be a full branch ref")
-    schema.advance_branch(str(repo), target_ref, _oid(locals()["expected_" "old"]), _oid(new_tip))
+    with schema.acquire_shared_locks(str(repo)):
+        if expected_instance_id is not None:
+            ledger.verify_branch_instance(repo, target_ref, expected_instance_id)
+        schema.advance_branch(str(repo), target_ref, _oid(locals()["expected_" "old"]), _oid(new_tip))
 
 
 def _clean_child_checkout(repo, ref, path):
@@ -876,14 +911,16 @@ def _clean_child_checkout(repo, ref, path):
     return child
 
 
-def _delete_child_branch(repo, ref, child, tip):
+def _delete_child_branch(repo, ref, child, tip, instance_id):
     if child:
         _git(repo, "worktree", "remove", "--", str(child))
     if tip:
         _git(repo, "update-ref", "--no-deref", "-d", ref, tip)
+        if instance_id is not None:
+            ledger.remove_branch_instance(repo, ref, expected_instance_id=instance_id)
 
 
-def cleanup_child_branch(repo: Path | str, branch: str) -> None:
+def cleanup_child_branch(repo: Path | str, branch: str, *, expected_instance_id: str | None = None) -> None:
     """Remove a clean managed child once its tip is part of main."""
     repo = _primary(repo)
     ref = branch_ref(repo, branch)
@@ -891,15 +928,19 @@ def cleanup_child_branch(repo: Path | str, branch: str) -> None:
     with schema.acquire_shared_locks(str(repo)):
         schema.require_direct_branch(str(repo), ref)
         schema.require_direct_branch(str(repo), schema.MAIN_REF)
+        instance_id = ledger.verify_branch_instance(repo, ref, expected_instance_id)
         tip = schema._git_ref_oid(str(repo), ref)
         main = _oid(schema._git_ref_oid(str(repo), schema.MAIN_REF))
         if tip and not git_fence._is_ancestor(str(repo), tip, main):
             _reject("UNMERGED_CHILD_BRANCH", f"{ref} is not fully merged into main")
         child = _clean_child_checkout(repo, ref, path)
-        _delete_child_branch(repo, ref, child, tip)
+        _delete_child_branch(repo, ref, child, tip, instance_id)
 
 
-def merge_child_to_main(repo: Path | str, branch: str, verified_sha: str, *, cleanup: bool = False) -> Dict[str, Any]:
+def merge_child_to_main(
+    repo: Path | str, branch: str, verified_sha: str, *, cleanup: bool = False,
+    expected_main_before: str | None = None, expected_instance_id: str | None = None,
+) -> Dict[str, Any]:
     """Pure fast-forward merge of verified_sha on feat/* into main; returns {main_before, main_after, target_ref}."""
     repo = _primary(repo)
     verified = _oid(verified_sha)
@@ -907,16 +948,19 @@ def merge_child_to_main(repo: Path | str, branch: str, verified_sha: str, *, cle
     path = _child_path(repo, ref)
     with schema.acquire_shared_locks(str(repo)):
         schema.require_direct_branch(str(repo), ref)
+        instance_id = ledger.verify_branch_instance(repo, ref, expected_instance_id)
         current = _oid(schema._git_ref_oid(str(repo), schema.MAIN_REF))
         child_tip = schema._git_ref_oid(str(repo), ref)
         already_merged = git_fence._is_ancestor(str(repo), verified, current)
+        if not already_merged and expected_main_before is not None and current != expected_main_before:
+            _reject("MAIN_MOVED", f"main is at {current}, expected {expected_main_before}")
         if child_tip != verified and (child_tip or not already_merged):
             _reject("CHILD_SHA_MISMATCH", f"{ref} no longer points to {verified}")
         child = _clean_child_checkout(repo, ref, path) if cleanup else None
         if not already_merged:
             schema.advance_branch(str(repo), schema.MAIN_REF, current, verified)
         if cleanup:
-            _delete_child_branch(repo, ref, child, child_tip)
+            _delete_child_branch(repo, ref, child, child_tip, instance_id)
     return {"main_before": current, "main_after": current if already_merged else verified, "target_ref": ref}
 
 

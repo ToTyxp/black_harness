@@ -1,15 +1,19 @@
 """Exercise branch identity and passive ledger snapshots."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 import hashlib
 import json
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 from tests import test_v9_core_and_guards as core
 
+import bbx_git
 import bbx_ledger as ledger
+import bbx_schema
 
 
 class IntentLedgerTests(core.RepoFixture):
@@ -193,3 +197,156 @@ class IntentLedgerTests(core.RepoFixture):
             "run_entries": [early, {**late, "ledger_offset": 51, "has_merged_evidence": True}],
             "reviews": ["r1", "r2"],
         }])
+
+
+class BranchInstanceTests(core.RepoFixture):
+    branch = "feat/instance"
+    ref = f"refs/heads/{branch}"
+
+    def test_child_identity_survives_checkout_removal_and_changes_after_deletion(self):
+        core.git(self.repo, "branch", self.branch)
+        self.assertIsNone(ledger.read_branch_instance(self.repo, self.ref))
+        child = bbx_git.child_create(self.repo, self.branch)
+        wt = Path(child["child_wt"])
+        instance = child["instance_id"]
+        self.assertEqual(child["base_sha"], self.base)
+        self.assertEqual(ledger.read_branch_instance(wt, self.ref), instance)
+        ledger.write_intent_source(self.repo, self.ref, instance, {"digest": "one", "excerpt": "intent"})
+
+        core.git(self.repo, "worktree", "remove", str(wt))
+        self.assertEqual(ledger.read_branch_instance(self.repo, self.ref), instance)
+        self.assertEqual(bbx_git.child_create(self.repo, self.branch), child)
+        bbx_git.cleanup_child_branch(self.repo, self.branch, expected_instance_id=instance)
+        self.assertIsNone(ledger.read_branch_instance(self.repo, self.ref))
+        self.assertFalse(ledger.intent_source_path(self.repo, self.ref).exists())
+
+        recreated = bbx_git.child_create(self.repo, self.branch)
+        self.assertEqual(recreated["base_sha"], child["base_sha"])
+        self.assertNotEqual(recreated["instance_id"], instance)
+        with self.assertRaises(ledger.LedgerError) as stale:
+            bbx_git.cleanup_child_branch(self.repo, self.branch, expected_instance_id=instance)
+        self.assertEqual(stale.exception.code, "BRANCH_INSTANCE_MISMATCH")
+        self.assertTrue(wt.is_dir())
+        self.assertEqual(core.git(self.repo, "rev-parse", self.ref), self.base)
+
+    def test_child_create_rotates_stale_metadata_for_a_missing_branch(self):
+        child = bbx_git.child_create(self.repo, self.branch)
+        instance = child["instance_id"]
+        path = ledger.write_intent_source(self.repo, self.ref, instance, {"digest": "one", "excerpt": "old"})
+        core.git(self.repo, "worktree", "remove", child["child_wt"])
+        core.git(self.repo, "branch", "-d", self.branch)
+        recreated = bbx_git.child_create(self.repo, self.branch)
+        self.assertEqual(recreated["base_sha"], child["base_sha"])
+        self.assertNotEqual(recreated["instance_id"], instance)
+        self.assertFalse(path.exists())
+
+    def test_replay_and_advance_check_identity_in_run_then_shared_lock_order(self):
+        child = bbx_git.child_create(self.repo, self.branch)
+        wt = Path(child["child_wt"])
+        instance = child["instance_id"]
+        (wt / "source.txt").write_text("staged\n")
+        core.git(wt, "commit", "-qam", "stage")
+        tip = core.git(wt, "rev-parse", "HEAD")
+        core.git(wt, "reset", "--hard", self.base)
+        bbx_git.pin_staged_ref(self.repo, "run", "slice", tip)
+        request = {
+            "run_id": "run", "target_ref": self.ref, "base_sha": self.base,
+            "slices": [{"slice_id": "slice", "staged_oid": tip, "commits": [tip], "touched_paths": ["source.txt"]}],
+        }
+        shared_locks = bbx_schema.acquire_shared_locks
+
+        @contextmanager
+        def verify_lock_order(repo):
+            self.assertTrue(ledger._HELD_RUN_LOCKS)
+            with shared_locks(repo):
+                yield
+
+        with patch.object(bbx_schema, "acquire_shared_locks", verify_lock_order):
+            with self.assertRaises(ledger.LedgerError) as stale:
+                bbx_git.prepare_and_replay_batch(self.repo, **request, expected_instance_id="stale")
+            self.assertEqual(stale.exception.code, "BRANCH_INSTANCE_MISMATCH")
+            replay = bbx_git.prepare_and_replay_batch(self.repo, **request, expected_instance_id=instance)
+            self.assertEqual(replay["landed_oid"], tip)
+            with ledger.run_lock(self.repo, "run"):
+                with self.assertRaises(ledger.LedgerError) as mismatch:
+                    bbx_git.advance_target_branch(self.repo, self.ref, self.base, tip, expected_instance_id="stale")
+                self.assertEqual(mismatch.exception.code, "BRANCH_INSTANCE_MISMATCH")
+                self.assertEqual(core.git(self.repo, "rev-parse", self.ref), self.base)
+                bbx_git.advance_target_branch(self.repo, self.ref, self.base, tip, expected_instance_id=instance)
+        self.assertEqual(core.git(self.repo, "rev-parse", self.ref), tip)
+        self.assertEqual((wt / "source.txt").read_text(), "staged\n")
+
+    def test_merge_rejects_main_drift_and_wrong_identity_then_allows_cleanup_retry(self):
+        child = bbx_git.child_create(self.repo, self.branch)
+        wt = Path(child["child_wt"])
+        instance = child["instance_id"]
+        core.git(wt, "commit", "--allow-empty", "-qm", "intermediate")
+        intermediate = core.git(wt, "rev-parse", "HEAD")
+        core.git(wt, "commit", "--allow-empty", "-qm", "verified")
+        verified = core.git(wt, "rev-parse", "HEAD")
+        core.git(self.repo, "merge", "--ff-only", intermediate)
+        source = ledger.write_intent_source(self.repo, self.ref, instance, {"digest": "one", "excerpt": "merge"})
+
+        with self.assertRaises(bbx_schema.SchemaError) as moved:
+            bbx_git.merge_child_to_main(self.repo, self.branch, verified, cleanup=True,
+                                       expected_main_before=self.base, expected_instance_id=instance)
+        self.assertEqual(moved.exception.code, "MAIN_MOVED")
+        with self.assertRaises(ledger.LedgerError) as mismatch:
+            bbx_git.merge_child_to_main(self.repo, self.branch, verified, cleanup=True,
+                                       expected_main_before=intermediate, expected_instance_id="stale")
+        self.assertEqual(mismatch.exception.code, "BRANCH_INSTANCE_MISMATCH")
+        self.assertEqual(core.git(self.repo, "rev-parse", "main"), intermediate)
+        self.assertTrue(wt.is_dir())
+        self.assertTrue(source.exists())
+
+        merged = bbx_git.merge_child_to_main(self.repo, self.branch, verified,
+                                            expected_main_before=intermediate, expected_instance_id=instance)
+        self.assertEqual(merged, {"target_ref": self.ref, "main_before": intermediate, "main_after": verified})
+        self.assertEqual(ledger.read_branch_instance(self.repo, self.ref), instance)
+        bbx_git.merge_child_to_main(self.repo, self.branch, verified, cleanup=True,
+                                   expected_main_before=intermediate, expected_instance_id=instance)
+        self.assertFalse(wt.exists())
+        self.assertFalse(source.exists())
+        self.assertIsNone(ledger.read_branch_instance(self.repo, self.ref))
+        self.assertEqual(core.git(self.repo, "branch", "--list", self.branch), "")
+
+    def test_legacy_merge_cleanup_leaves_unbound_intent_in_place(self):
+        child = bbx_git.child_create(self.repo, self.branch)
+        wt = Path(child["child_wt"])
+        core.git(wt, "commit", "--allow-empty", "-qm", "legacy")
+        verified = core.git(wt, "rev-parse", "HEAD")
+        ledger.instance_path(self.repo, self.ref).unlink()
+        source = ledger.intent_source_path(self.repo, self.ref)
+        source.write_text("{}")
+
+        with self.assertRaises(ledger.LedgerError) as missing:
+            bbx_git.merge_child_to_main(self.repo, self.branch, verified, expected_instance_id=child["instance_id"])
+        self.assertEqual(missing.exception.code, "BRANCH_INSTANCE_MISMATCH")
+        merged = bbx_git.merge_child_to_main(self.repo, self.branch, verified, cleanup=True,
+                                            expected_main_before=self.base)
+        self.assertEqual(merged["main_after"], verified)
+        self.assertFalse(wt.exists())
+        self.assertEqual(core.git(self.repo, "branch", "--list", self.branch), "")
+        self.assertTrue(source.exists())
+
+    def test_recast_excerpt_is_bounded_and_refuses_symlinks(self):
+        wt = self.repo
+        directory = wt / ".task-tmp"
+        directory.mkdir()
+        self.assertEqual(bbx_git.read_recast_notes_excerpt(wt), "")
+        notes = directory / "recast-notes.md"
+        notes.write_text("目标 Example")
+        self.assertEqual(bbx_git.read_recast_notes_excerpt(wt, limit=2), "目标")
+        self.assertEqual(bbx_git.read_recast_notes_excerpt(wt, limit=0), "")
+        external = self.root / "external-notes"
+        external.write_text("outside")
+        notes.unlink()
+        notes.symlink_to(external)
+        self.assertEqual(bbx_git.read_recast_notes_excerpt(wt), "")
+        notes.unlink()
+        directory.rmdir()
+        directory.symlink_to(self.root, target_is_directory=True)
+        (self.root / "recast-notes.md").write_text("outside via directory")
+        self.assertEqual(bbx_git.read_recast_notes_excerpt(wt), "")
+        (wt / "recast-notes.md").write_text("root fallback")
+        self.assertEqual(bbx_git.read_recast_notes_excerpt(wt), "root fallback")
