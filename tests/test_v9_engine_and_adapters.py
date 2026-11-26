@@ -100,25 +100,77 @@ class AdaptersTests(unittest.TestCase):
                 self.assertEqual((result.session_id, result.reason, result.exit_code), (SESSION, reason, status))
                 supervisor.assert_not_called()
 
+    def test_pool_request_carries_client_model_and_alias_tier(self):
+        self.pool.return_value = {"status": 0, "final": json.dumps(RECEIPT)}
+        with patch.dict(os.environ, CODEX_SOL_MODEL="client-model-v2", CODEX_ASTRA_MODEL="client-sol-preview"):
+            for model, effective, tier in (
+                (None, "client-model-v2", "ultrafast"),
+                ("sol", "client-model-v2", "ultrafast"),
+                ("astra", "client-sol-preview", "fast"),
+                ("explicit-model", "explicit-model", "fast"),
+            ):
+                with self.subTest(model=model):
+                    self.req.model = model
+                    self.assertTrue(adapters.run_turn(self.req).ok)
+                    request = self.pool.call_args.args[-1]
+                    self.assertEqual((request["model"], request["service_tier"]), (effective, tier))
+
     def test_explicit_fallback_uses_supervisor_and_preserves_outputs(self):
-        self.pool.return_value = {"status": 69, "fallback": True}
+        self.pool.return_value = {"status": 69, "fallback": True, "anomaly_reason": "app_server_unavailable",
+                                  "anomaly_detail": "pool startup failed"}
+        parent_home = str(self.repo / "original-codex-home")
 
         def fallback(args, home):
             self.assertEqual(home, self.home)
-            self.assertEqual(os.environ["CODEX_HOME"], str(home))
+            self.assertEqual(os.environ.get("CODEX_HOME"), parent_home)
             self.assertEqual(args.prompt.read_text(), "do work")
             self.assertEqual(json.loads(args.schema.read_text()), adapters.WORKER_RECEIPT_SCHEMA)
             args.output.write_text(json.dumps(RECEIPT))
             args.sid_out.write_text(SESSION)
             return 0, "fallback-rollout", {"tok_per_sec": 9}
 
-        before = os.environ.get("CODEX_HOME")
-        with patch.object(adapters.bbx_exec_supervisor, "fallback", side_effect=fallback) as supervisor:
+        with (patch.dict(os.environ, CODEX_HOME=parent_home),
+              patch.object(adapters.bbx_exec_supervisor, "fallback", side_effect=fallback) as supervisor):
             result = adapters.run_turn(self.req)
+            self.assertEqual(os.environ.get("CODEX_HOME"), parent_home)
         self.assertTrue(result.ok)
         self.assertEqual(result.session_id, SESSION)
-        self.assertEqual(os.environ.get("CODEX_HOME"), before)
+        self.assertEqual(self.record.call_args.kwargs["raw_diag"], "")
         supervisor.assert_called_once()
+
+    def test_exec_fallback_rejects_a_different_resume_session(self):
+        self.req.session_id = SESSION
+        self.pool.return_value = {"status": 69, "fallback": True}
+        for reported, status, reason in (
+            ("87654321-4321-4321-4321-cba987654321", 75, "session_id_mismatch"),
+            (None, 75, "session_id_unconfirmed"),
+            (SESSION.upper(), 0, ""),
+        ):
+            with self.subTest(reported=reported):
+                def fallback(args, home):
+                    if reported is not None:
+                        args.sid_out.write_text(reported)
+                    args.output.write_text(json.dumps(RECEIPT))
+                    return 0, "exec-rollout", {}
+
+                with patch.object(adapters.bbx_exec_supervisor, "fallback", side_effect=fallback):
+                    result = adapters.run_turn(self.req)
+                self.assertEqual((result.exit_code, result.reason), (status, reason))
+                self.assertEqual(result.session_id.lower(), SESSION)
+                if status:
+                    self.assertEqual((result.raw_text, self.record.call_args.args[4]), ("", ""))
+
+    def test_failed_exec_fallback_retains_both_diagnostics_within_telemetry_limit(self):
+        self.pool.return_value = {"status": 69, "fallback": True, "anomaly_reason": "app_server_unavailable",
+                                  "anomaly_detail": "pool startup failed", "pool_error_detail": "pool\nstartup failed"}
+        metrics = {"anomaly_reason": "idle_timeout", "error_detail": "exec watchdog expired " + "x" * 5000}
+        with patch.object(adapters.bbx_exec_supervisor, "fallback", return_value=(75, "", metrics)):
+            result = adapters.run_turn(self.req)
+        self.assertEqual((result.exit_code, result.reason), (75, "idle_timeout"))
+        raw_diag = self.record.call_args.kwargs["raw_diag"]
+        for detail in ("app_server_unavailable", "pool startup failed", "idle_timeout", "exec watchdog expired"):
+            self.assertEqual(raw_diag.count(detail), 1)
+        self.assertLessEqual(len(raw_diag), 4096)
 
     def test_explicit_output_schema_reaches_pool_and_fallback(self):
         schema = {**adapters.WORKER_RECEIPT_SCHEMA, "description": "Custom worker receipt"}
