@@ -223,15 +223,19 @@ class LifecycleFixture(unittest.TestCase):
         self.assertFalse(Path(clone).exists())
         return oid
 
-    def events(self, run_id):
+    def runtime_json(self, code, *args):
         output = subprocess.run(
-            [sys.executable, "-B", "-c",
-             "import json, sys; from bbx_ledger import read_events; print(json.dumps(read_events(*sys.argv[1:])))",
-             str(self.repo), run_id],
+            [sys.executable, "-B", "-c", code, str(self.repo), *map(str, args)],
             env=dict(self.env, PYTHONPATH=os.pathsep.join(map(str, (PLUGIN, CLI.parent, PLUGIN / "scripts")))),
             capture_output=True, text=True, check=True, timeout=20,
         )
         return json.loads(output.stdout)
+
+    def events(self, run_id):
+        return self.runtime_json(
+            "import json, sys; from bbx_ledger import read_events; print(json.dumps(read_events(*sys.argv[1:])))",
+            run_id,
+        )
 
 
 @unittest.skipUnless(sys.platform == "darwin", "macOS Seatbelt is required")
@@ -341,6 +345,38 @@ class SeatbeltLifecycleTests(LifecycleFixture):
 
 
 class GitAndReviewLifecycleTests(LifecycleFixture):
+    def test_clone_rejects_case_aliases_for_run_and_slice_directories(self):
+        clone = Path(self.batch("case-path", "left")["left"]["wt_real"])
+        rejected = self.runtime_json("""
+import json
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+import bbx_git
+
+repo, checkout, base, ref = sys.argv[1:]
+clone = Path(checkout)
+scope = json.loads((clone / ".task-tmp/scope.json").read_bytes())
+original_listdir = os.listdir
+rejected = []
+for component in (clone.parent, clone):
+    def listdir(directory):
+        return [name.upper() if directory == component.parent and name == component.name else name
+                for name in original_listdir(directory)]
+
+    with patch.object(os, "listdir", side_effect=listdir):
+        try:
+            bbx_git.create_slice_clone(repo, run_id="case-path", slice_id="left", base_sha=base,
+                                       target_ref=ref, scope=scope)
+        except bbx_git.schema.SchemaError as exc:
+            rejected.append([exc.code, exc.message])
+print(json.dumps(rejected))
+""", clone, self.base, REF)
+        self.assertEqual([code for code, _ in rejected], ["CLONE_BINDING_MISMATCH"] * 2)
+        for (_, detail), component in zip(rejected, (clone.parent, clone)):
+            self.assertTrue(detail.endswith(str(component)), detail)
+
     def test_landing_recovers_after_process_dies_between_ref_and_ledger(self):
         self.batch("crash", "left")
         self.turn("crash", "left", "--auto-stage", verify_fixture=True)

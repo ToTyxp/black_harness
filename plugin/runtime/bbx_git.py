@@ -240,8 +240,15 @@ def _install_wrapper(wt):
     wrapper.chmod(0o755)
 
 
+def _require_exact_clone_entry(path):
+    if path.name not in os.listdir(path.parent):
+        _reject("CLONE_BINDING_MISMATCH", f"Managed clone path spelling differs from its directory entry: {path}")
+
+
 def _resume_slice_clone(repo, wt, branch, base, run_id, slice_id, scope):
     try:
+        _require_exact_clone_entry(wt.parent)
+        _require_exact_clone_entry(wt)
         _require_clone_origin(repo, wt)
         if (_git_text(wt, "symbolic-ref", "--no-recurse", "-q", "HEAD") != f"refs/heads/{branch}"
                 or schema._git_ref_oid(str(wt), "HEAD") != base):
@@ -287,6 +294,7 @@ def create_slice_clone(
     branch = f"work/{run_id}/{slice_id}"
     branch_ref(repo, branch)
     wt.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _require_exact_clone_entry(wt.parent)
     if wt.exists():
         _resume_slice_clone(repo, wt, branch, base_sha, run_id, slice_id, scope)
         return wt
