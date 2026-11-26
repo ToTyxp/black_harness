@@ -913,7 +913,7 @@ class GatewayEngine:
                 self.mode_revision = rev
             self.allow_countries = frozenset(normalize_allowed_countries(data.get("allow_countries", HARD_ALLOWED_COUNTRIES)))
             self.desktop_mode = mode if mode in VALID_MODES else "auto"
-            self.tx_id = validate_tx_id(data.get("tx_id"))
+            self.tx_id = validate_tx_id(data.get("last_tx_id", data.get("tx_id")))
         except (OSError, ValueError, GatewayError):
             self.desktop_mode = "auto"
             self.allow_countries = HARD_ALLOWED_COUNTRIES
@@ -1243,6 +1243,7 @@ class GatewayEngine:
             "desktop_mode": self.desktop_mode,
             "mode_revision": self.mode_revision,
             "tx_id": self.tx_id,
+            "last_tx_id": self.tx_id,
             "allow_countries": sorted(self.allow_countries),
             "epoch": self.epoch,
             "active_tunnels": len(self.active_tunnels),

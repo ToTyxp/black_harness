@@ -144,7 +144,7 @@ if ! [ "$DRAIN_SEC" -gt 0 ]; then
 fi
 
 case "$GW_LABEL" in
-  ""|*[!A-Za-z0-9_.-]*|"$TIMER_LABEL")
+  ""|.*|*..*|*[!A-Za-z0-9_.-]*|"$TIMER_LABEL")
     echo "PUBLISH_REJECT: 网关 launchd 标签无效" >&2
     exit 64
     ;;

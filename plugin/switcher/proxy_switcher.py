@@ -55,7 +55,9 @@ NAMES: Dict[str, str] = {
 MARKER = "# Codex Proxy Switcher (managed smart gateway variables)"
 ASSIGN = re.compile(r"^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*")
 LOCKED_LOOPBACK_BYPASS = ",".join(("localhost", "127.0.0.1", "::1"))
-CAS_REJECTIONS = frozenset(("instance_mismatch", "revision_conflict", "invalid_mode", "invalid_tx_id"))
+CAS_REJECTIONS = frozenset((
+    "instance_mismatch", "revision_conflict", "tx_id_conflict", "tx_mismatch", "invalid_mode", "invalid_tx_id",
+))
 
 
 class SwitchError(Exception):
@@ -694,6 +696,7 @@ def rollback_gateway(mod: Any, gw_dir: Optional[Path], tx: Dict[str, Any]) -> bo
             "desktop_mode": tx["prev_desktop_mode"],
             "expected_instance_id": current["instance_id"],
             "expected_revision": current["mode_revision"],
+            "expected_tx_id": tx["tx_id"],
             "tx_id": rollback_id,
         },
         timeout=2.0,

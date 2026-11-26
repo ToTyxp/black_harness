@@ -815,6 +815,69 @@ class TestSwitcherTransactions(unittest.TestCase):
         self.runtime.launch_desktop.assert_called_with(self.old_desktop_values)
         self.assertFalse(self.pending.exists())
 
+    def test_real_gateway_engine_and_switcher_share_tx_ownership_contract(self):
+        gw_dir = self.home / "real-gw"
+        gw_dir.mkdir()
+        engine = gw.GatewayEngine(gw_dir=gw_dir, desktop_port=17890, bridge_port=17891)
+        self.addCleanup(engine._executor.shutdown)
+        now = time.monotonic()
+        for name, label, port in (("xingyun", "星云", 7897), ("clash", "Clash", 7879)):
+            cand = gw.UpstreamCandidate(name, label, gw.LOOPBACK_IPV4, port, "socks5h", "unit")
+            engine.health_map[name] = gw.UpstreamHealth(
+                candidate=cand, eligible=True, loc="SG", colo="SIN", latency_ms=20.0, wss_ok=True,
+                reason="ok", verified_at=now,
+            )
+
+        def real_rpc(_dir, payload, *, timeout=2.0):
+            cmd = payload["cmd"]
+            if cmd in ("status", "probe"):
+                return engine.status_dict()
+            if cmd == "set_mode":
+                try:
+                    kwargs = {
+                        "desktop_mode": payload.get("desktop_mode"),
+                        "expected_instance_id": payload.get("expected_instance_id"),
+                        "expected_revision": payload.get("expected_revision"),
+                        "tx_id": payload.get("tx_id"),
+                    }
+                    if "expected_tx_id" in payload:
+                        kwargs["expected_tx_id"] = payload["expected_tx_id"]
+                    return engine.set_policy(**kwargs)
+                except gw.GatewayError as exc:
+                    return {"ok": False, "error_code": exc.code, "error": exc.message}
+            raise AssertionError(cmd)
+
+        live_mod = SimpleNamespace(
+            VALID_MODES=gw.VALID_MODES,
+            GatewayError=gw.GatewayError,
+            DEFAULT_GATEWAY_PROBE_BUDGET_MS=gw.DEFAULT_GATEWAY_PROBE_BUDGET_MS,
+            resolve_gateway_dir=lambda: gw_dir,
+            ensure_running_and_ready=lambda *_a, **_kw: engine.status_dict(),
+            verify_live_gateway=lambda *_a, **_kw: engine.status_dict(),
+            control_rpc=real_rpc,
+        )
+        checked = sw.check_profile("gateway_xingyun", home=self.home, runtime=self.runtime, gw_mod=live_mod)
+        result = sw.apply_profile(
+            "gateway_xingyun", sw.encode_snapshot(checked), "ui-v1",
+            home=self.home, runtime=self.runtime, gw_mod=live_mod,
+        )
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(engine.desktop_mode, "xingyun")
+        self.assertIsNotNone(engine.tx_id)
+        self.assertEqual(engine.status_dict()["last_tx_id"], engine.tx_id)
+
+        # Simulate crash right after forward set_mode; recovery must roll back using expected_tx_id.
+        hot_checked = sw.check_profile("gateway_clash", home=self.home, runtime=self.runtime, gw_mod=live_mod)
+        self.runtime.quit_desktop.side_effect = None
+        engine.health_map["clash"].eligible = False
+        failed = sw.apply_profile(
+            "gateway_clash", sw.encode_snapshot(hot_checked), "ui-v1",
+            home=self.home, runtime=self.runtime, gw_mod=live_mod,
+        )
+        self.assertFalse(failed["ok"])
+        self.assertEqual(engine.desktop_mode, "xingyun")
+        self.assertFalse(self.pending.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
