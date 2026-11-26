@@ -28,6 +28,8 @@ import bbx
 import bbx_adapters as adapters
 import bbx_git
 import bbx_ledger
+import bbx_pool_bridge
+import telemetry_store
 from bbx_schema import set_workspace_autopilot
 from guards import defaults
 from guards.defaults import (
@@ -395,6 +397,43 @@ Path(output).write_text(receipt)
         self.assertEqual(result["health"], {"cli": True, "gateway": True})
         self.assertEqual(result["samples"], 2)
         self.assertEqual(self.record.call_args.args[0], "pool_probe")
+
+    def test_worker_and_reviewer_telemetry_share_primary_repo_hash(self):
+        linked = self.repo.parent / "linked"
+        for args in (
+            ("init", "--quiet", "--template="),
+            ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+             "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "Baseline"),
+            ("worktree", "add", "--quiet", "--detach", str(linked), "HEAD"),
+        ):
+            subprocess.run(["git", *args], cwd=self.repo, check=True)
+        self.req.repo = str(linked)
+        self.record.side_effect = bbx_pool_bridge.record
+        self.pool.side_effect = [
+            {"status": 0, "final": json.dumps(RECEIPT)},
+            {"status": 0, "final": "review result"},
+        ]
+        log_dir = self.repo.parent / "logs"
+        with patch.dict(os.environ, CODEX_BLACKBOX_LOG_DIR=str(log_dir)):
+            self.assertTrue(adapters.run_turn(self.req).ok)
+            self.assertTrue(adapters.run_review(
+                backend="codex", repo_dir=str(linked), prompt_text="review", readonly=True,
+            ).ok)
+            self.gateway.side_effect = adapters._PreflightError("no_eligible_gateway", "Gateway unavailable")
+            failed = adapters.run_turn(self.req)
+
+        events = [json.loads(line) for path in (log_dir / "events").glob("*.jsonl")
+                  for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertCountEqual([(event["action"], event["exit_code"]) for event in events],
+                              [("sol_worker_run", 0), ("reviewer_run", 0), ("sol_worker_run", 75)])
+        for event in events:
+            with self.subTest(action=event["action"], exit_code=event["exit_code"]):
+                workspace = linked if event["action"] == "reviewer_run" else self.wt
+                self.assertEqual(event["repo_hash"], telemetry_store.hash_repo(str(self.repo)))
+                self.assertEqual(event["local_only"]["workspace"], str(workspace))
+                if event["exit_code"]:
+                    self.assertEqual(event["event_id"], failed.preflight_event_id)
+        self.assertEqual((failed.phase, failed.reason), ("preflight", "no_eligible_gateway"))
 
 
 class ExecSupervisorTests(unittest.TestCase):

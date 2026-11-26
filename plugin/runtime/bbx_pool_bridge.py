@@ -7,12 +7,12 @@ from bbx_pool_home import get_config_dir
 from telemetry_store import append_event
 
 
-def record(action, rc, elapsed, workspace="", rollout="", metrics=None, err_str="", raw_diag=""):
+def record(action, rc, elapsed, workspace="", rollout="", metrics=None, err_str="", raw_diag="", *, repo: str = ""):
     is_anomaly, anomaly = classify_bridge_outcome(rc, err_str)
     try:
         return append_event(
             component="codex_bridge", action=action, exit_code=rc, is_anomaly=is_anomaly,
-            anomaly_type=anomaly, workspace=workspace, codex_rollout=rollout,
+            anomaly_type=anomaly, workspace=workspace, repo=repo, codex_rollout=rollout,
             duration_ms=round(elapsed * 1000), metrics=metrics, raw_diag=raw_diag,
         )
     except OSError:

@@ -331,6 +331,7 @@ def _codex_turn(req, *, worker):
         return TurnResult(False, 64, req.backend, req.session_id, phase="preflight",
                           reason="invalid_codex_request", detail=str(exc))
 
+    repo = workspace_root(req.repo)
     try:
         executable = _codex_executable(resume=bool(req.session_id))
         gateway = _gateway_preflight()
@@ -357,7 +358,7 @@ def _codex_turn(req, *, worker):
                    if isolated_review else nullcontext(req.cwd))
         try:
             with sandbox as cwd:
-                dispatch = replace(req, cwd=str(cwd), repo=workspace_root(req.repo)) if isolated_review else req
+                dispatch = replace(req, cwd=str(cwd), repo=repo) if isolated_review else req
                 with _codex_environment(PATH=search):
                     result, rollout, pool_failure = _dispatch_codex(
                         dispatch, worker, config, executable, home, model, service_tier,
@@ -369,12 +370,13 @@ def _codex_turn(req, *, worker):
                                 reason="review_sandbox_failed", detail=str(exc))
         else:
             event_id = record(action, result.exit_code or int(not result.ok), time.monotonic() - start,
-                              req.cwd, rollout, result.metrics, raw_diag=_turn_diagnostic(result, pool_failure))
+                              req.cwd, rollout, result.metrics, raw_diag=_turn_diagnostic(result, pool_failure),
+                              repo=repo)
             if result.phase == "preflight":
                 result.preflight_event_id = event_id
             return result
     result.preflight_event_id = record(action, result.exit_code, time.monotonic() - start,
-                                       req.cwd, raw_diag=result.reason)
+                                       req.cwd, raw_diag=result.reason, repo=repo)
     return result
 
 
