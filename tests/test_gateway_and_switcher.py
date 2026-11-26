@@ -171,9 +171,10 @@ osadecompile() { cat "$1"; }
     def _load_replacement(self):
         # Exercise the installer implementation without compiling or signing an app.
         script = self.script.read_text(encoding="utf-8")
-        _, opening, body = script.partition("<<'PY_REPLACE_APP'\n")
-        source, closing, _ = body.partition("\nPY_REPLACE_APP\n")
+        _, opening, body = script.partition("\n# PY_REPLACE_APP_BEGIN\n")
+        source, closing, _ = body.partition("\n# PY_REPLACE_APP_END\n")
         self.assertTrue(opening and closing)
+        self.assertNotIn("'", source)
         namespace = {"__name__": "desktop_switcher_replacement"}
         exec(compile(source, str(self.script), "exec"), namespace)
         return namespace["replace_app"]

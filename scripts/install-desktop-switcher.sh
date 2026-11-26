@@ -58,7 +58,9 @@ TARGET_APP=${TARGET_APP:-"$HOME/Desktop/Codex Proxy Switcher.app"}
 BACKUP_DIR=${BACKUP_DIR:-"$HOME/.codex/proxy-switcher-backups"}
 
 replace_app() {
-  python3 - "$1" "$2" <<'PY_REPLACE_APP'
+  # Pass the code as an argument to avoid macOS sh writing a here-document to /tmp.
+  python3 -c '
+# PY_REPLACE_APP_BEGIN
 import ctypes
 import errno
 import os
@@ -123,7 +125,8 @@ def replace_app(stage_app, target_app):
 
 if __name__ == "__main__":
     replace_app(*sys.argv[1:])
-PY_REPLACE_APP
+# PY_REPLACE_APP_END
+' "$1" "$2"
 }
 
 git -C "$REPO_ROOT" cat-file -e "${COMMIT_SHA}:plugin/switcher/proxy_switcher.py" || {
