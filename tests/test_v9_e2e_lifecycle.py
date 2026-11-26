@@ -324,9 +324,26 @@ class SeatbeltLifecycleTests(LifecycleFixture):
         self.assertEqual(tip, interrupted["head_sha"])
         self.assert_trailers(tip, "recovery", "left", "r1")
 
+    def test_verify_rejects_nonzero_and_empty_tests(self):
+        for name, verify, exit_code, reason, vacuous in (
+            ("left", "exit 5", 5, "VERIFY_NONZERO_EXIT", False),
+            ("right", "printf 'Ran 0 tests\\n'", 0, "VERIFY_VACUOUS", True),
+        ):
+            with self.subTest(name=name):
+                state = self.batch(f"verify-{name}", name, verify=verify)[name]
+                result = self.turn(f"verify-{name}", name, "--auto-stage", ok=False)
+                self.assertEqual(result["reason"], reason, result)
+                self.assertEqual(result["verify"]["exit_code"], exit_code)
+                self.assertIs(result["verify"]["vacuous"], vacuous)
+                self.assertFalse(result["staged"])
+                self.assertEqual(self.git("for-each-ref", "--format=%(refname)", "refs/bbx/v9/staged"), "")
+                self.assertTrue(Path(state["wt_real"]).exists())
+
+
+class GitAndReviewLifecycleTests(LifecycleFixture):
     def test_landing_recovers_after_process_dies_between_ref_and_ledger(self):
         self.batch("crash", "left")
-        self.turn("crash", "left", "--auto-stage")
+        self.turn("crash", "left", "--auto-stage", verify_fixture=True)
         # Kill the CLI after Git commits the child ref but before batch_landed.
         hook = self.repo / ".git/hooks/reference-transaction"
         hook.parent.mkdir(exist_ok=True)
@@ -353,23 +370,6 @@ class SeatbeltLifecycleTests(LifecycleFixture):
         self.assertEqual({key: retry[key] for key in core_fields}, {key: recovered[key] for key in core_fields})
         self.assertEqual([event["type"] for event in self.events("crash")], kinds)
 
-    def test_verify_rejects_nonzero_and_empty_tests(self):
-        for name, verify, exit_code, reason, vacuous in (
-            ("left", "exit 5", 5, "VERIFY_NONZERO_EXIT", False),
-            ("right", "printf 'Ran 0 tests\\n'", 0, "VERIFY_VACUOUS", True),
-        ):
-            with self.subTest(name=name):
-                state = self.batch(f"verify-{name}", name, verify=verify)[name]
-                result = self.turn(f"verify-{name}", name, "--auto-stage", ok=False)
-                self.assertEqual(result["reason"], reason, result)
-                self.assertEqual(result["verify"]["exit_code"], exit_code)
-                self.assertIs(result["verify"]["vacuous"], vacuous)
-                self.assertFalse(result["staged"])
-                self.assertEqual(self.git("for-each-ref", "--format=%(refname)", "refs/bbx/v9/staged"), "")
-                self.assertTrue(Path(state["wt_real"]).exists())
-
-
-class GitAndReviewLifecycleTests(LifecycleFixture):
     def test_two_batches_land_concurrently_on_one_child(self):
         for name in ("left", "right"):
             self.batch(name, name)
