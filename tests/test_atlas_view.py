@@ -294,12 +294,15 @@ function post(path, body) {
 }
 const workspaceUri = process.argv[2];
 const status = post('/api/status', { workspaceUri });
+const lightStatus = () => post('/api/status', { workspaceUri, include_atlas: false, include_speed: false });
+const retiredFields = ['atlas_modules', 'open_count', 'uncertain_count', 'open_tickets', 'paused_workspaces_count'];
 assert.equal(status.ok, true);
 const [defaultAutopilot, defaultPaused] = JSON.parse(process.argv[4]);
 assert.equal(status.status.autopilot, defaultAutopilot);
 assert.equal(status.status.paused, defaultPaused);
 assert.deepEqual(status.status.atlas_graph.nodes.map(({ label }) => label), ['demo']);
-assert.equal(Object.hasOwn(status.status, 'atlas_modules'), false);
+assert.ok(Object.hasOwn(status.status, 'speed_metrics'));
+for (const field of retiredFields) assert.equal(Object.hasOwn(status.status, field), false, field);
 assert.ok(!JSON.stringify(status).includes(process.argv[3]));
 
 const repo_hash = status.status.repo_hash;
@@ -418,7 +421,7 @@ assert.equal(requests.at(-1).body.include_atlas, true);
 assert.equal(graphs.at(-1).nodes[0].label, 'updated');
 assert.ok(stale.classList.contains('hidden'));
 
-const light = post('/api/status', { workspaceUri, include_atlas: false, include_speed: false }).status;
+const light = lightStatus().status;
 assert.equal(Object.hasOwn(light, 'atlas_graph'), false);
 assert.equal(Object.hasOwn(light, 'speed_metrics'), false);
 assert.equal(typeof light.atlas_fingerprint, 'string');
@@ -442,7 +445,13 @@ assert.deepEqual(prefsWrites().map(({ body }) => body.prefs.font_size), [15, 16]
 assert.equal(post('/api/prefs', {}).prefs.font_size, 16);
 
 assert.equal(autopilot('off').autopilot, false);
-assert.equal(post('/api/toggle', { workspaceUri, mode: 'active', repo_hash }).status.paused, false);
+const resumed = post('/api/toggle', { workspaceUri, mode: 'active', repo_hash });
+const current = lightStatus();
+assert.equal(resumed.ok, true);
+assert.equal(current.ok, true);
+assert.equal(resumed.status.paused, false);
+assert.deepEqual(Object.keys(resumed.status).sort(), Object.keys(current.status).sort());
+for (const field of retiredFields) assert.equal(Object.hasOwn(resumed.status, field), false, field);
 await elements.get('refresh-btn').events.get('click')();
 assert.equal(button.attributes.get('aria-pressed'), 'false');
 const click = button.events.get('click');
@@ -486,28 +495,21 @@ assert.equal(atlasBadge.textContent, String(other.atlas_graph.nodes.length));
     def test_render_ui_inlines_renderer_without_workspace_paths_or_redundant_data(self):
         private_input = str(self.root / "private-input")
         private_output = r"C:\private\atlas-output"
-        private_flow = str(self.workspace / "private-flow")
-        private_label = "/local/module-label"
-        private_status = "/local/module-status"
         description = f"Parses `{private_input}`. " + "Dispatches jobs. " * (ATLAS_DISPLAY_TEXT_LIMIT // 17 + 1)
         (self.workspace / "worker.py").write_text("", encoding="utf-8")
         subprocess.run(["git", "-C", str(self.workspace), "add", "worker.py"], check=True, capture_output=True)
         (self.workspace / "ARCHITECTURE.md").write_text(
-            f"| demo | ready | {description}`worker.py` | Publishes nothing to `{private_output}` | "
-            f"Input `{private_flow}` |\n| auxiliary {private_label} | {private_status} | none | none | local |\n",
+            f"| demo | ready | {description}`worker.py` | Publishes nothing to `{private_output}` | local |\n",
             encoding="utf-8",
         )
         self.ctl("autopilot", "--state", "on")
         inline, pane = (self.root / name for name in ("inline.html", "pane.html"))
         status = self.ctl("render-ui", "--inline-out", str(inline), "--pane-out", str(pane))["status"]
-        primary, auxiliary = status["atlas_modules"]
-        self.assertEqual((primary["module_id"], primary["status"]), ("demo", "ready"))
-        self.assertEqual(len(primary["only_does"]), ATLAS_DISPLAY_TEXT_LIMIT)
-        self.assertEqual((auxiliary["module_id"], auxiliary["status"]), ("auxiliary", ""))
         node, = status["atlas_graph"]["nodes"]
-        self.assertEqual(node["label"], "demo")
+        self.assertEqual((node["label"], node["tag"]), ("demo", "ready"))
+        self.assertEqual(len(node["only_does"]), ATLAS_DISPLAY_TEXT_LIMIT)
         self.assertFalse(node["unmapped"])
-        for path in (private_input, private_output, private_flow, private_label, private_status):
+        for path in (private_input, private_output):
             self.assertNotIn(json.dumps(path)[1:-1], json.dumps(status))
         self.assertIs(status["autopilot"], True)
 

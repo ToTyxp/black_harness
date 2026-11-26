@@ -28,7 +28,6 @@ import triage_mailer  # noqa: E402
 from atlas_rows import parse_architecture_rows  # noqa: E402
 from bbx_hook_events import safe_model_name  # noqa: E402
 from guards.defaults import (  # noqa: E402
-    ATLAS_DISPLAY_TEXT_LIMIT,
     SLASH_COMMANDS as DEFAULT_SLASH_COMMANDS,
     TRIAGE_TIMER_LAUNCHD_LABEL,
     UI_FONT_SIZE_DEFAULT,
@@ -40,30 +39,7 @@ from guards.defaults import (  # noqa: E402
 )
 from guards.policy import workspace_config_dir  # noqa: E402
 
-# 注：原 /bbx-doctor 技能已归档至 plugin/skills_archived/bbx-doctor/SKILL.md.disabled（不再随全局插件加载）
 SLASH_COMMANDS = list(DEFAULT_SLASH_COMMANDS)
-
-
-def is_workspace_paused(workspace: str) -> bool:
-    if not workspace:
-        return False
-    return resolve_entry_paused(bbx_schema.get_workspace_state(workspace, persist_migration=False))
-
-
-def _count_paused_workspaces() -> int:
-    cfg_dir = triage_mailer.get_config_dir()
-    st_path = os.path.join(cfg_dir, "workspace_state.json")
-    if not os.path.isfile(st_path):
-        return 0
-    try:
-        with open(st_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        workspaces = data.get("workspaces") or {}
-        if not isinstance(workspaces, dict):
-            return 0
-        return sum(resolve_entry_paused(entry) for entry in workspaces.values() if isinstance(entry, dict))
-    except Exception:
-        return 0
 
 
 def set_workspace_mode(workspace: str, mode: str) -> Dict[str, Any]:
@@ -757,7 +733,6 @@ def collect_status(
     except (RuntimeError, ValueError):
         smtp_ready = False
 
-    # UI 全面静默：异常工单不再暴露到日常面板，由后台邮件通知 + 专用排障会话/自动化集中处理
     status: Dict[str, Any] = {
         "has_workspace": has_ws,
         "workspace_name": (os.path.basename(ws_real) or "workspace") if has_ws else "未绑定项目文件夹",
@@ -766,14 +741,10 @@ def collect_status(
         "paused": paused,
         "autopilot": resolve_entry_autopilot(ws_state, has_workspace=has_ws),
         "effective_mode": mode,
-        "paused_workspaces_count": _count_paused_workspaces(),
         "release_sha": detect_release_sha(),
         "timer_installed": check_timer_installed(),
         "api_configured": triage_mailer.is_api_configured(cfg),
         "smtp_configured": smtp_ready,
-        "open_count": 0,
-        "uncertain_count": 0,
-        "open_tickets": [],
         "atlas_fingerprint": bbx_atlas.atlas_fingerprint(ws_real),
         "slash_commands": SLASH_COMMANDS,
         "ui_prefs": load_ui_prefs(),
@@ -782,16 +753,6 @@ def collect_status(
     if include_atlas:
         raw_modules = parse_workspace_atlas(ws_real)
         status["atlas_graph"] = bbx_atlas.build_atlas_graph(ws_real, raw_modules, read_only=True)
-        status["atlas_modules"] = [
-            {
-                "module_id": bbx_atlas._safe_text(row["module_id"], 64, ws_real),
-                "status": bbx_atlas._safe_text(row["status"], 32, ws_real),
-                "only_does": bbx_atlas._safe_text(row["only_does"], ATLAS_DISPLAY_TEXT_LIMIT, ws_real),
-                "never_does": bbx_atlas._safe_text(row["never_does"], ATLAS_DISPLAY_TEXT_LIMIT, ws_real),
-                "flow": bbx_atlas._safe_text(row["flow"], ATLAS_DISPLAY_TEXT_LIMIT, ws_real),
-            }
-            for row in raw_modules
-        ]
     if include_speed:
         status["speed_metrics"] = collect_throughput(ws_real, conversation_id=conversation_id)
     return status

@@ -848,6 +848,14 @@ raise RuntimeError("source must never execute")
         self.assertEqual(self.cache().read_bytes(), original)
         self.assertFalse(self.cache().with_suffix(".lock").exists())
 
+    def test_panel_status_omits_retired_fields_and_helpers(self):
+        with patch.object(bbx_ctl, "check_timer_installed", return_value=False):
+            status = bbx_ctl.collect_status(str(self.workspace), include_speed=False)
+        for field in ("atlas_modules", "open_count", "uncertain_count", "open_tickets", "paused_workspaces_count"):
+            self.assertNotIn(field, status)
+        self.assertFalse(hasattr(bbx_ctl, "is_workspace_paused"))
+        self.assertFalse(hasattr(bbx_ctl, "_count_paused_workspaces"))
+
     def test_lightweight_status_fingerprints_head_and_mtimes_without_building_atlas(self):
         workspace = str(self.workspace)
         with patch.object(bbx_ctl, "check_timer_installed", return_value=False), \
@@ -858,7 +866,6 @@ raise RuntimeError("source must never execute")
 
             initial = status()
             self.assertNotIn("atlas_graph", initial)
-            self.assertNotIn("atlas_modules", initial)
             self.assertNotIn("speed_metrics", initial)
             self.assertEqual(status()["atlas_fingerprint"], initial["atlas_fingerprint"])
 

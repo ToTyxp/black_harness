@@ -128,9 +128,7 @@ export function handleStatus(data = {}, fallbackConv = '') {
     if (convId) args.push('--conversation-id', convId);
     if (data?.include_atlas === false) args.push('--no-atlas');
     if (data?.include_speed === false) args.push('--no-speed');
-    const status = runBbxCtl(args);
-    delete status.atlas_modules;
-    return { ok: true, status };
+    return { ok: true, status: runBbxCtl(args) };
   } catch {
     return { ok: false, error: 'STATUS_QUERY_FAILED' };
   }
