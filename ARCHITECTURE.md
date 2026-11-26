@@ -21,7 +21,7 @@ flowchart LR
 
 | 黑盒模块 | 一句话只管什么 | 明确不管什么 | 上游 -> 下游 |
 | :--- | :--- | :--- | :--- |
-| `unified-security-guards` | 统一收拢于 `plugin/guards/` 的全仓安全围栏与 `defaults.py` 扁平默认参数表（工作区默认开关/模型档位/地域端口阈值 SSOT、路径与命令红线、实路径防混淆代理人校验、Codex RPC 审批与 Git `Protected>Allowed`/2 MB/软链/Commit Trailer 交付围栏） | 不承接出站网络代理选路、不堆叠对抗式假沙箱解析 | `钩子 / 审批 / 提交链 -> 确定性放行或拦截 + 共享默认契约` |
+| `unified-security-guards` | 统一收拢于 `plugin/guards/` 的全仓安全围栏与 `defaults.py` 扁平默认参数表（工作区默认开关/模型档位/地域端口阈值 SSOT、路径与命令红线、实路径防混淆代理人校验、Codex RPC 审批与 Git `Protected>Allowed`/软链/Commit Trailer 交付围栏）。本地提交钩子与宿主落地审计默认拦截 `> 2 MB` 的 Git blob 和受限数据库、模型权重及资产后缀，共用经显式批准的 `scope.allow_large_assets` 路径豁免 | 不承接出站网络代理选路、不堆叠对抗式假沙箱解析 | `钩子 / 审批 / 提交链 -> 确定性放行或拦截 + 共享默认契约` |
 | `bbx-global-schema` | `bbx_schema.py` 负责二态工作区状态（母仓暂停键归一化）、原子 JSON 写入、微卡片与 `BBX-Run/Slice/Round` Trailer 钩子入口，并向 `plugin/guards/git_fence.py` 转发暂存围栏；`bbx_ledger.py` 管理追加式账本 | 不发外部网络请求、不维护旧版 `v1` 双向信封自证校验 | `暂存区 / 提交信息 / 工作区状态 -> 确定性裁决` |
 | `bbx-core-runtime` | 纯 Python 控制面（`bbx.py` 编排与 `atlas`/`autopilot`/`review --model` CLI、`bbx_git.py` 克隆重放/`bbx-step-git.sh`/一次性 CoW 审查副本与 `sandbox-exec` 验测、`plugin/runtime/hooks/` 提交钩子、`bbx_adapters.py` 与 `CODE_REVIEW_PROMPT.md`）；`bbx_atlas.py`、`atlas_rows.py` 和 `atlas_interfaces.py` 生成 Atlas | 严禁直推 `refs/heads/main`、不把协议字段焊死在单一工兵上 | `切片规约 -> 单行 JSON / 看板 / 不可变账本 / 隔离审查与主干快进` |
 | `codex-pool-probe` | 按需常驻 `app-server` 复用会话、工具感知空闲看门狗与盒内验证子代理审批继承，支持 `sol / astra / reviewer / plan-audit` 及自由 `--model` 选模（`bbx_codex_pool.py`、`bbx_pool_rpc.py`、`bbx_pool_turn.py`、`bbx_pool_policy.py`、`bbx_pool_home.py`、`bbx_pool_bridge.py`、`bbx_exec_supervisor.py`） | 不接管代理出站选路、不因静默单测误杀在途工具 | `适配器回合请求 -> 结构化回执/审查正文与本轮模型指标` |
@@ -37,7 +37,7 @@ flowchart LR
 ## 3. 全局架构红线
 
 1. **正交隔离与编队三级分支铁律**：BBX 底座默认常驻，文档（含 `/bbx-map`）、配置、规则与主控单线常规小需求在当前工作区原地直改、不建子工作区；仅当派 Codex 隔离编队（无须预提交骨架时可直调 `batch-init` 自动建/复用子工作区）或主控按需单独用零切片子工作区避让并窗冲突时，进入「主 → 子（`feat/*`）→ 孙（`wt-*`）」三级分支隔离，且 `bbx.py merge-main` 纯快进合回 `main` 必经人类确认（即使开启 `/bbx-auto` 亦不可绕过）。
-2. **源头零膨胀围栏**：大文件（`> 2 MB`）、本地数据库与模型权重在本地钩子与宿主落地审计双端拦死；未获派工显式授权，子智能体禁改根目录门面文档或在根新建散乱文件，临时探针限于 `.task-tmp/`。
+2. **源头零膨胀围栏**。本地提交钩子和宿主落地审计默认拦截 `> 2 MB`（2,097,152 字节）的 Git blob。数据库、模型权重及资产的受限后缀（`.sqlite`、`.sqlite3`、`.db`、`.pt`、`.pth`、`.onnx`、`.safetensors`、`.ckpt`、`.gguf`、`.h5`、`.parquet`、`.mp4`、`.mov`、`.zip`）按不区分大小写匹配，任意大小均受限。经显式批准写入 `scope.allow_large_assets` 的路径模式可在两端豁免大小和后缀检查，仍受允许范围与保护契约约束。根目录门面文档改动及根目录新建文件须经派工显式授权，临时探针限于 `.task-tmp/`。
 3. **双轨按需审查与模型解绑**：日常零自动双审；`/bbx-plan-max` 保持 `bbx_readonly` 原地只读审计划，`bbx.py review --mode reviewer` 默认在系统临时目录一次性 APFS CoW 副本（`bbx_isolated`）中可执行验测并支持 `--model` 自由选模、审毕销毁副本零污染原仓；`Astra × Carbon` 双席盲审须经人类显式要求并二次确认范围与档位后在 `scratch/` 执行。
 4. **只读快照与统一围栏隔离**：运行态插件一律指向 `chmod -R a-w` 固定版本快照；全仓运行期与 Git 交付安全围栏统一收口于 `plugin/guards/`；隔离编码员、CoW 代码审查与宿主 `verify_cmd` 验测均由 OS Seatbelt 物理隔离于凭据与 BBX 内部目录之外，只读计划核验复用内核 `bbx_readonly` 沙箱。
 5. **合规出站围栏**：所有 Codex 会话强制经本机双回环网关校验 `SG/AU` 出口与 WSS 握手可用性，地域漂移即刻掐断存量连接。
