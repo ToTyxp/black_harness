@@ -23,7 +23,9 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+import uuid
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 KEYS: Tuple[str, ...] = (
@@ -53,6 +55,7 @@ NAMES: Dict[str, str] = {
 MARKER = "# Codex Proxy Switcher (managed smart gateway variables)"
 ASSIGN = re.compile(r"^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*")
 LOCKED_LOOPBACK_BYPASS = ",".join(("localhost", "127.0.0.1", "::1"))
+CAS_REJECTIONS = frozenset(("instance_mismatch", "revision_conflict", "invalid_mode", "invalid_tx_id"))
 
 
 class SwitchError(Exception):
@@ -592,7 +595,8 @@ class MacRuntime:
                 problems.append("共享服务恢复失败：" + str(error))
         try:
             current_desk = next((p for p in processes() if p.executable == self.desktop_exe), None)
-            if current_desk != before.get("desktop"):
+            current_identity = {"pid": current_desk.pid, "start": current_desk.start} if current_desk else None
+            if current_identity != before["desktop"]:
                 self.quit_desktop({"desktop": current_desk})
                 if before.get("desktop"):
                     self.launch_desktop(before.get("desktop_env") or {})
@@ -638,65 +642,194 @@ def write_pending_tx(home: Path, tx: Dict[str, Any]) -> Path:
     return p
 
 
-def recover_pending_tx_if_any(home: Path, gw_mod: Optional[Any] = None, gw_dir: Optional[Path] = None) -> List[str]:
-    """Replay or clean up interrupted write-ahead transaction using CAS revision guards."""
-    p = pending_tx_path(home)
-    if not p.exists():
-        return []
-    notes: List[str] = []
+@contextmanager
+def switcher_lock(home: Path) -> Iterator[None]:
+    codex_home = home / ".codex"
+    if codex_home.is_symlink() or not codex_home.is_dir() or codex_home.stat().st_uid != os.getuid():
+        raise SwitchError("找不到安全的 ~/.codex 目录。")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(codex_home / "proxy-switcher.lock"), flags, 0o600)
     try:
-        tx = json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        p.unlink(missing_ok=True)
-        return ["清理了损坏的未完成切换事务记录。"]
-
-    # 1. Conditional CAS rollback of gateway mode ONLY if instance_id & revision still match our interrupted write
-    try:
-        mod = gw_mod or load_gateway_module(home)
-        gdir = gw_dir or mod.resolve_gateway_dir()
-        target_rev = tx.get("target_revision_after_set")
-        inst_id = tx.get("gateway_instance_id")
-        prev_mode = tx.get("prev_desktop_mode")
-        if inst_id and isinstance(target_rev, int) and prev_mode in mod.VALID_MODES:
-            res = mod.control_rpc(
-                gdir,
-                {
-                    "cmd": "set_mode",
-                    "desktop_mode": prev_mode,
-                    "expected_instance_id": inst_id,
-                    "expected_revision": target_rev,
-                },
-                timeout=2.0,
-            )
-            if res.get("ok"):
-                notes.append(f"已恢复中断前的网关策略：{prev_mode}")
-    except Exception:
-        pass
-
-    # 2. Conditional rollback of ~/.codex/.env ONLY if current bytes equal what the interrupted tx wrote
-    env_path = home / ".codex/.env"
-    expected_written_sha = tx.get("expected_updated_env_sha256")
-    backup_file = tx.get("backup_path")
-    if expected_written_sha and backup_file and Path(backup_file).is_file():
         try:
-            cur_bytes, _ = read_original(env_path)
-            if bytes_sha256(cur_bytes) == expected_written_sha:
-                if tx.get("original_existed"):
-                    orig_bytes = Path(backup_file).read_bytes()
-                    orig_mode = int(tx.get("original_mode") or 0o600)
-                    atomic_write(env_path, orig_bytes, orig_mode)
-                else:
-                    env_path.unlink(missing_ok=True)
-                notes.append("已从预写日志恢复中断前的 .env 配置。")
-        except Exception:
-            notes.append("检测到中断事务，但原 .env 自动恢复未完成。")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise SwitchError("另一个代理切换正在进行。") from exc
+        yield
+    finally:
+        os.close(fd)
 
-    archived = p.parent / f"recovered-tx-{int(time.time())}.json"
+
+def gateway_tx_status(info: Dict[str, Any]) -> None:
+    if (
+        not isinstance(info, dict)
+        or info.get("ok") is not True
+        or not isinstance(info.get("instance_id"), str)
+        or not info.get("instance_id")
+        or type(info.get("mode_revision")) is not int
+        or info["mode_revision"] < 1
+        or "last_tx_id" not in info
+        or (info["last_tx_id"] is not None and not isinstance(info["last_tx_id"], str))
+    ):
+        raise SwitchError("无法确认网关事务所有权，请检查网关版本及运行状态。")
+
+
+def rollback_gateway(mod: Any, gw_dir: Optional[Path], tx: Dict[str, Any]) -> bool:
+    if tx.get("prev_desktop_mode") not in mod.VALID_MODES:
+        raise SwitchError("预写日志中的原网关策略无效。")
     try:
-        os.replace(str(p), str(archived))
-    except OSError:
-        p.unlink(missing_ok=True)
-    return notes
+        current = mod.control_rpc(gw_dir, {"cmd": "status"}, timeout=2.0)
+    except mod.GatewayError as exc:
+        if exc.code != "not_running":
+            raise
+        current = mod.ensure_running_and_ready(gw_dir)
+    gateway_tx_status(current)
+    if current["last_tx_id"] != tx["tx_id"]:
+        return False
+    # The owner survives a gateway restart. CAS against the instance and revision we just read.
+    rollback_id = uuid.uuid4().hex
+    restored = mod.control_rpc(
+        gw_dir,
+        {
+            "cmd": "set_mode",
+            "desktop_mode": tx["prev_desktop_mode"],
+            "expected_instance_id": current["instance_id"],
+            "expected_revision": current["mode_revision"],
+            "tx_id": rollback_id,
+        },
+        timeout=2.0,
+    )
+    gateway_tx_status(restored)
+    if restored["last_tx_id"] != rollback_id or restored.get("desktop_mode") != tx["prev_desktop_mode"]:
+        raise SwitchError("无法确认网关原策略已恢复。")
+    return True
+
+
+def rollback_env(home: Path, tx: Dict[str, Any]) -> str:
+    env_path = home / ".codex/.env"
+    current, mode = read_original(env_path)
+    current_sha = bytes_sha256(current)
+    original_sha = tx.get("original_env_sha256")
+    if current_sha == original_sha and mode == tx.get("original_mode"):
+        return "unchanged"
+    may_have_written = tx["version"] == 1 or tx.get("bind_stage") in ("write", "restart_daemon")
+    if not may_have_written or current_sha != tx["expected_updated_env_sha256"]:
+        return "unchanged" if original_sha is None else "external_change"
+    if tx["original_existed"]:
+        backup = Path(tx["backup_path"])
+        if backup.parent != pending_tx_path(home).parent:
+            raise SwitchError("原 .env 备份路径不安全。")
+        original, _ = read_original(backup)
+        if original is None or (original_sha is not None and bytes_sha256(original) != original_sha):
+            raise SwitchError("原 .env 备份缺失或已改动。")
+        original_mode = tx.get("original_mode")
+        atomic_write(env_path, original, original_mode if original_mode is not None else 0o600)
+    else:
+        env_path.unlink(missing_ok=True)
+    return "restored"
+
+
+def runtime_before_bind(before: Dict[str, Any]) -> Dict[str, Any]:
+    saved: Dict[str, Any] = {}
+    for kind in ("desktop", "daemon"):
+        process = before.get(kind)
+        saved[kind] = {"pid": process.pid, "start": process.start} if process is not None else None
+        saved[kind + "_env"] = {k: v for k, v in (before.get(kind + "_env") or {}).items() if k in KEYS}
+    return saved
+
+
+@dataclasses.dataclass
+class RollbackResult:
+    configuration_status: str = "unchanged"
+    notes: List[str] = dataclasses.field(default_factory=list)
+    problems: List[str] = dataclasses.field(default_factory=list)
+
+
+def rollback_transaction(
+    home: Path, tx: Dict[str, Any], mod: Any, gw_dir: Optional[Path], runtime: Optional[Any],
+) -> RollbackResult:
+    result = RollbackResult()
+    if tx["version"] == 1:
+        result.notes.append("旧版事务没有网关所有权标识，已保留当前网关策略。")
+    else:
+        try:
+            if rollback_gateway(mod, gw_dir, tx):
+                result.notes.append(f"已恢复中断前的网关策略：{tx['prev_desktop_mode']}")
+        except Exception:
+            result.problems.append("网关原策略恢复待确认。")
+
+    if tx["requires_restart"]:
+        try:
+            result.configuration_status = rollback_env(home, tx)
+            if result.configuration_status == "restored":
+                result.notes.append("已从预写日志恢复中断前的 .env 配置。")
+            elif result.configuration_status == "external_change":
+                result.notes.append(".env 已被其他程序修改；已保留外部改动。")
+        except Exception:
+            result.configuration_status = "restore_failed"
+            result.problems.append("原 .env 恢复未完成。")
+
+    bind_stage = tx.get("bind_stage")
+    if bind_stage and not tx.get("runtime_restored") and result.configuration_status != "restore_failed":
+        try:
+            rt = runtime or MacRuntime(home)
+            runtime_problems = rt.recover(tx["before"], restore_daemon=bind_stage == "restart_daemon")
+            if runtime_problems:
+                result.problems.extend(runtime_problems)
+            else:
+                result.notes.append("已恢复绑定前的桌面和共享服务运行状态。")
+                write_pending_tx(home, {**tx, "runtime_restored": True})
+        except Exception:
+            result.problems.append("绑定前的进程状态恢复未完成。")
+
+    if not result.problems:
+        p = pending_tx_path(home)
+        try:
+            os.replace(p, p.parent / f"recovered-tx-{uuid.uuid4().hex}.json")
+        except OSError:
+            result.problems.append("无法归档已恢复的切换事务。")
+    return result
+
+
+def _recover_pending_tx_locked(
+    home: Path, gw_mod: Optional[Any], gw_dir: Optional[Path], runtime: Optional[Any],
+) -> List[str]:
+    p = pending_tx_path(home)
+    try:
+        if p.parent.is_symlink():
+            raise SwitchError("预写日志目录不安全。")
+        data, _ = read_original(p)
+        if data is None:
+            return []
+        tx = json.loads(data)
+        if (
+            not isinstance(tx, dict)
+            or tx.get("version") not in (1, 2)
+            or type(tx.get("requires_restart")) is not bool
+            or (tx["version"] == 2 and (not isinstance(tx.get("tx_id"), str) or not tx["tx_id"]))
+        ):
+            raise ValueError()
+    except (OSError, ValueError) as exc:
+        raise SwitchError("无法读取未完成的切换事务，已保留预写日志。") from exc
+
+    mod = None
+    if tx["version"] == 2:
+        mod = gw_mod or load_gateway_module(home)
+        if gw_dir is None:
+            gw_dir = mod.resolve_gateway_dir()
+    recovery = rollback_transaction(home, tx, mod, gw_dir, runtime)
+    if recovery.problems:
+        raise SwitchError("未完成的切换事务仍待恢复：" + "；".join(recovery.problems))
+    return recovery.notes
+
+
+def recover_pending_tx_if_any(
+    home: Path, gw_mod: Optional[Any] = None, gw_dir: Optional[Path] = None, runtime: Optional[Any] = None,
+) -> List[str]:
+    codex_home = home / ".codex"
+    if not codex_home.exists() and not codex_home.is_symlink():
+        return []
+    with switcher_lock(home):
+        return _recover_pending_tx_locked(home, gw_mod, gw_dir, runtime)
 
 
 def safe_proxy_value(value: str) -> str:
@@ -712,6 +845,23 @@ def safe_proxy_value(value: str) -> str:
     return "[configured; value hidden]"
 
 
+def probe_verified_gateway(mod: Any, gw_dir: Path, verified: Dict[str, Any], budget_sec: float) -> Dict[str, Any]:
+    try:
+        probed = mod.control_rpc(gw_dir, {"cmd": "probe", "budget_sec": budget_sec}, timeout=budget_sec + 1.0)
+    except mod.GatewayError as exc:
+        raise SwitchError(f"本机智能网关不可用（{exc.code}）：{exc.message}") from exc
+    if not isinstance(probed, dict) or probed.get("ok") is not True:
+        raise SwitchError("网关上游探测失败。")
+    check_gateway_identity(verified, probed)
+    return probed
+
+
+def check_gateway_identity(verified: Dict[str, Any], observed: Dict[str, Any]) -> None:
+    for key in ("instance_id", "script_sha256"):
+        if not verified.get(key) or observed.get(key) != verified[key]:
+            raise IdentityError("网关在身份验证和上游探测之间发生变化，请重新检查。")
+
+
 def ensure_verified_gateway_status(
     home: Path, gw_mod: Any, probe_now: bool = True, budget_ms: Optional[int] = None
 ) -> Tuple[Path, Dict[str, Any]]:
@@ -720,15 +870,11 @@ def ensure_verified_gateway_status(
     gw_dir = gw_mod.resolve_gateway_dir()
     try:
         info = gw_mod.ensure_running_and_ready(gw_dir, budget_ms=budget_ms)
-        if probe_now:
-            rem = max(1.0, budget_ms / 1000.0)
-            probed = gw_mod.control_rpc(gw_dir, {"cmd": "probe", "budget_sec": rem}, timeout=rem + 1.0)
-            probed["instance_id"] = info["instance_id"]
-            probed["script_sha256"] = info["script_sha256"]
-            return gw_dir, probed
-        return gw_dir, info
     except gw_mod.GatewayError as exc:
         raise SwitchError(f"本机智能网关不可用（{exc.code}）：{exc.message}") from exc
+    if probe_now:
+        info = probe_verified_gateway(gw_mod, gw_dir, info, max(1.0, budget_ms / 1000.0))
+    return gw_dir, info
 
 
 def format_upstream_line(u: Dict[str, Any]) -> str:
@@ -759,7 +905,7 @@ def check_profile(
         raise SwitchError("未知代理配置。")
     user_home = Path(home or Path.home())
     mod = gw_mod or load_gateway_module(user_home)
-    recover_pending_tx_if_any(user_home, gw_mod=mod)
+    recover_pending_tx_if_any(user_home, gw_mod=mod, runtime=runtime)
     _, gw_status = ensure_verified_gateway_status(user_home, mod, probe_now=True, budget_ms=8000)
 
     target_mode = PROFILE_TO_MODE[profile_name]
@@ -936,6 +1082,111 @@ def apply_profile(
     return result
 
 
+def set_transaction_mode(
+    home: Path, mod: Any, gw_dir: Path, live: Dict[str, Any], tx_id: str, target_mode: str,
+) -> None:
+    try:
+        response = mod.control_rpc(
+            gw_dir,
+            {
+                "cmd": "set_mode",
+                "desktop_mode": target_mode,
+                "expected_instance_id": live["instance_id"],
+                "expected_revision": live["mode_revision"],
+                "tx_id": tx_id,
+            },
+            timeout=3.0,
+        )
+    except Exception as exc:
+        raise SwitchError("网关未确认切换结果，已保留预写日志以便恢复。") from exc
+
+    if isinstance(response, dict) and response.get("ok") is False and response.get("error_code") in CAS_REJECTIONS:
+        pending_tx_path(home).unlink()
+        raise SwitchError("网关拒绝切换，请重新检查并确认。")
+
+    try:
+        check_transaction_owner(live, response, tx_id, target_mode)
+    except SwitchError as exc:
+        raise SwitchError("网关未确认切换结果，已保留预写日志以便恢复。") from exc
+
+
+def check_transaction_owner(
+    live: Dict[str, Any], status: Dict[str, Any], tx_id: str, target_mode: str,
+) -> None:
+    gateway_tx_status(status)
+    check_gateway_identity(live, status)
+    if status["last_tx_id"] != tx_id or status.get("desktop_mode") != target_mode:
+        raise SwitchError("网关策略已被其他操作更改，请重新检查。")
+
+
+def bind_desktop(
+    home: Path, rt: Any, before: Dict[str, Any], tx: Dict[str, Any], updated: bytes,
+    values: Dict[str, str], record: Dict[str, Any],
+) -> Dict[str, Any]:
+    env_path = home / ".codex/.env"
+
+    record["last_stage"] = "quit"
+    check_bind_env(env_path, tx)
+    write_pending_tx(home, {**tx, "bind_stage": "quit"})
+    tx["bind_stage"] = "quit"
+    rt.quit_desktop(before)
+    check_bind_env(env_path, tx)
+    record["success_stage"] = "quit"
+
+    record["last_stage"] = "write"
+    write_pending_tx(home, {**tx, "bind_stage": "write"})
+    tx["bind_stage"] = "write"
+    atomic_write(env_path, updated)
+    record["success_stage"] = "write"
+
+    record["last_stage"] = "restart_daemon"
+    write_pending_tx(home, {**tx, "bind_stage": "restart_daemon"})
+    tx["bind_stage"] = "restart_daemon"
+    rt.restart_daemon(values)
+    record["success_stage"] = "restart_daemon"
+
+    record["last_stage"] = "launch_desktop"
+    rt.launch_desktop(values)
+    record["success_stage"] = "launch_desktop"
+
+    record["last_stage"] = "verify_replacements"
+    verification = rt.verify_replacements(before, values)
+    record["processes"] = verification
+    record["success_stage"] = "verify_replacements"
+
+    record["last_stage"] = "verify_env_loaders"
+    loaders = rt.verify_env_loaders(values, env_path, verification["daemon_native"])
+    record["env_loader_binaries"] = loaders
+    record["success_stage"] = "verify_env_loaders"
+    return {
+        "values": values,
+        "processes": verification,
+        "env_loader_binaries": loaders,
+    }
+
+
+def check_bind_env(env_path: Path, tx: Dict[str, Any]) -> None:
+    current, mode = read_original(env_path)
+    if bytes_sha256(current) != tx["original_env_sha256"] or mode != tx["original_mode"]:
+        raise SwitchError(".env 在预检后被其他程序修改，已停止。")
+
+
+def failed_bind(
+    profile_name: str, error: Exception, tx: Dict[str, Any], recovery: RollbackResult,
+) -> Dict[str, Any]:
+    status = recovery.configuration_status
+    return {
+        "ok": False,
+        "profile": profile_name,
+        "error": str(error) if isinstance(error, SwitchError) else "切换发生内部错误。",
+        "configuration_status": status,
+        "configuration_restored": status in ("unchanged", "restored"),
+        "runtime_recovery_requested": bool(tx.get("bind_stage")),
+        "recovery_problems": recovery.problems,
+        "backup": tx["backup_path"],
+    }
+
+
 def _apply_profile(
     profile_name: str,
     token: str,
@@ -945,257 +1196,114 @@ def _apply_profile(
     record: Dict[str, Any],
 ) -> Dict[str, Any]:
     expected = decode_snapshot(token, profile_name)
-    codex_home = home / ".codex"
-    if not codex_home.is_dir() or codex_home.is_symlink():
-        raise SwitchError("找不到安全的 ~/.codex 目录。")
-
-    mod = gw_mod or load_gateway_module(home)
-    rt = runtime or MacRuntime(home)
-    lock_path = codex_home / "proxy-switcher.lock"
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(lock_path), flags, 0o600)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise SwitchError("另一个代理切换正在进行。") from exc
-
-        recover_pending_tx_if_any(home, gw_mod=mod)
+    with switcher_lock(home):
+        mod = gw_mod or load_gateway_module(home)
         gw_dir = mod.resolve_gateway_dir()
+        _recover_pending_tx_locked(home, mod, gw_dir, runtime)
         try:
-            live_gw = mod.verify_live_gateway(
+            live = mod.verify_live_gateway(
                 gw_dir,
                 deadline_mono=time.monotonic() + 3.0,
                 expected_sha256=str(expected["gateway_script_sha256"]),
             )
         except mod.GatewayError as exc:
             raise SwitchError(f"网关实例在预检后发生变化或端口异常（{exc.code}），请重新检查确认。") from exc
+        gateway_tx_status(live)
 
-        env_path = codex_home / ".env"
-        original, original_mode = read_original(env_path)
+        rt = runtime or MacRuntime(home)
+        original, original_mode = read_original(home / ".codex/.env")
         before = rt.snapshot()
-        cur_desk_pid = before["desktop"].pid if before.get("desktop") else None
-        cur_desk_start = before["desktop"].start if before.get("desktop") else None
-        cur_daemon_pid = before["daemon"].pid if before.get("daemon") else None
-        cur_daemon_start = before["daemon"].start if before.get("daemon") else None
-
-        values = gateway_proxy_values(str(live_gw["bind_host"]), int(live_gw["desktop_port"]))
+        saved_runtime = runtime_before_bind(before)
+        values = gateway_proxy_values(str(live["bind_host"]), int(live["desktop_port"]))
         now_bound = is_already_bound_to_gateway(original, before, values)
 
-        # Strict snapshot transaction boundary checks:
         if (
-            live_gw["instance_id"] != expected["gateway_instance_id"]
-            or int(live_gw["mode_revision"]) != int(expected["mode_revision"])
+            live["instance_id"] != expected["gateway_instance_id"]
+            or live["script_sha256"] != expected["gateway_script_sha256"]
+            or live["mode_revision"] != expected["mode_revision"]
+            or live["bind_host"] != expected["bind_host"]
+            or live["desktop_port"] != expected["desktop_port"]
             or bytes_sha256(original) != expected["env_sha256"]
-            or cur_desk_pid != expected["desktop_pid"]
-            or cur_desk_start != expected["desktop_start"]
-            or cur_daemon_pid != expected["daemon_pid"]
-            or cur_daemon_start != expected["daemon_start"]
+            or any(
+                saved_runtime[kind] != (
+                    {"pid": expected[kind + "_pid"], "start": expected[kind + "_start"]}
+                    if expected[kind + "_pid"] is not None else None
+                )
+                for kind in ("desktop", "daemon")
+            )
         ):
             raise SwitchError("运行状态或网关版本在确认前已变化；未执行任何改动，请重新检查并确认。")
 
-        if not expected["requires_restart"] and not now_bound:
+        requires_restart = expected["requires_restart"]
+        if not requires_restart and not now_bound:
             raise SwitchError("当前配置已不再处于免重启绑定态；为避免未经确认关闭桌面，已取消执行，请重新操作。")
 
-        target_mode = str(expected["desktop_mode"])
-        prev_mode = str(live_gw["desktop_mode"])
-        expected_rev = int(live_gw["mode_revision"])
-
-        # Fast path: Already bound to verified gateway -> <0.1s CAS mode switch without quitting Desktop!
-        if not expected["requires_restart"] and now_bound:
-            record["last_stage"] = "hot_set_mode"
-            write_pending_tx(
-                home,
-                {
-                    "version": 1,
-                    "requires_restart": False,
-                    "gateway_instance_id": live_gw["instance_id"],
-                    "prev_desktop_mode": prev_mode,
-                    "target_revision_after_set": expected_rev + 1,
-                },
+        target_mode = PROFILE_TO_MODE[profile_name]
+        tx_id = uuid.uuid4().hex
+        tx = {
+            "version": 2,
+            "tx_id": tx_id,
+            "requires_restart": requires_restart,
+            "prev_desktop_mode": live["desktop_mode"],
+        }
+        updated = b""
+        if requires_restart:
+            updated = serialize_env(original or b"", values)
+            tx.update(
+                original_existed=original is not None,
+                original_mode=original_mode,
+                original_env_sha256=bytes_sha256(original),
+                backup_path=backup_original(pending_tx_path(home).parent, original),
+                expected_updated_env_sha256=bytes_sha256(updated),
+                before=saved_runtime,
             )
-            res = mod.control_rpc(
-                gw_dir,
-                {
-                    "cmd": "set_mode",
-                    "desktop_mode": target_mode,
-                    "expected_instance_id": live_gw["instance_id"],
-                    "expected_revision": expected_rev,
-                    "probe_now": True,
-                    "budget_sec": 4.0,
-                },
-                timeout=5.0,
-            )
-            if not res.get("ok"):
-                pending_tx_path(home).unlink(missing_ok=True)
-                raise SwitchError(f"网关模式切换未通过校验：{res.get('error', '未知错误')}")
-            # Re-verify target mode still has an eligible SG/AU upstream; rollback immediately if it just died!
-            now_elig = [u for u in (res.get("upstreams") or []) if u.get("eligible")]
-            mode_ok = bool(now_elig) if target_mode == "auto" else any(u.get("name") == target_mode for u in now_elig)
-            if not mode_ok:
-                mod.control_rpc(
-                    gw_dir,
-                    {
-                        "cmd": "set_mode",
-                        "desktop_mode": prev_mode,
-                        "expected_instance_id": live_gw["instance_id"],
-                        "expected_revision": expected_rev + 1,
-                    },
-                    timeout=2.0,
-                )
-                pending_tx_path(home).unlink(missing_ok=True)
-                raise SwitchError("所选通道在切换瞬间失去新/澳合规连通性；已自动保持原网关策略。")
+        write_pending_tx(home, tx)
 
-            pending_tx_path(home).unlink(missing_ok=True)
-            record["success_stage"] = "hot_set_mode"
-            return {
-                "ok": True,
-                "profile": profile_name,
-                "desktop_mode": target_mode,
-                "hot_switched": True,
-                "backup": None,
-                "configuration_status": "hot_switched",
-                "gateway_port": live_gw["desktop_port"],
-            }
-
-        # First-time bind path: WAL journal -> CAS set_mode -> quit desktop -> write .env -> restart & verify
-        updated = serialize_env(original or b"", values)
-        backup = backup_original(codex_home / "proxy-switcher-backups", original)
-        write_pending_tx(
-            home,
-            {
-                "version": 1,
-                "requires_restart": True,
-                "gateway_instance_id": live_gw["instance_id"],
-                "prev_desktop_mode": prev_mode,
-                "target_revision_after_set": expected_rev + 1,
-                "original_existed": original is not None,
-                "original_mode": original_mode,
-                "backup_path": backup,
-                "expected_updated_env_sha256": bytes_sha256(updated),
-            },
-        )
-
-        wrote = False
-        mode_applied = False
-        new_rev = expected_rev
+        record["last_stage"] = "set_gateway_mode" if requires_restart else "hot_set_mode"
         try:
-            record["last_stage"] = "set_gateway_mode"
-            res_m = mod.control_rpc(
-                gw_dir,
-                {
-                    "cmd": "set_mode",
-                    "desktop_mode": target_mode,
-                    "expected_instance_id": live_gw["instance_id"],
-                    "expected_revision": expected_rev,
-                },
-                timeout=3.0,
-            )
-            if not res_m.get("ok"):
-                raise SwitchError("无法锁定网关目标模式：" + str(res_m.get("error", "")))
-            mode_applied = True
-            new_rev = int(res_m["mode_revision"])
+            set_transaction_mode(home, mod, gw_dir, live, tx_id, target_mode)
+        except SwitchError as error:
+            if requires_restart:
+                return failed_bind(profile_name, error, tx, RollbackResult())
+            raise
+        if requires_restart:
             record["success_stage"] = "set_gateway_mode"
 
-            record["last_stage"] = "quit"
-            rt.quit_desktop(before)
-            if read_original(env_path)[0] != original:
-                raise SwitchError(".env 在预检后被其他程序修改，已停止。")
-            record["success_stage"] = "quit"
+        try:
+            probed = probe_verified_gateway(mod, gw_dir, live, budget_sec=4.0)
+            check_transaction_owner(live, probed, tx_id, target_mode)
+            selected = probed.get("selected_desktop")
+            if not selected or (target_mode != "auto" and selected != target_mode):
+                raise SwitchError("所选通道在切换时失去新/澳合规连通性。")
 
-            record["last_stage"] = "write"
-            atomic_write(env_path, updated)
-            wrote = True
-            record["success_stage"] = "write"
+            details = {}
+            if requires_restart:
+                details = bind_desktop(home, rt, before, tx, updated, values, record)
+                current = mod.control_rpc(gw_dir, {"cmd": "status"}, timeout=2.0)
+                check_transaction_owner(live, current, tx_id, target_mode)
 
-            record["last_stage"] = "restart_daemon"
-            rt.restart_daemon(values)
-            record["success_stage"] = "restart_daemon"
-
-            record["last_stage"] = "launch_desktop"
-            rt.launch_desktop(values)
-            record["success_stage"] = "launch_desktop"
-
-            record["last_stage"] = "verify_replacements"
-            verification = rt.verify_replacements(before, values)
-            record["processes"] = verification
-            record["success_stage"] = "verify_replacements"
-
-            record["last_stage"] = "verify_env_loaders"
-            loaders = rt.verify_env_loaders(values, env_path, verification["daemon_native"])
-            record["env_loader_binaries"] = loaders
-            record["success_stage"] = "verify_env_loaders"
-
-            pending_tx_path(home).unlink(missing_ok=True)
-            return {
-                "ok": True,
-                "profile": profile_name,
-                "desktop_mode": target_mode,
-                "hot_switched": False,
-                "values": values,
-                "backup": backup,
-                "processes": verification,
-                "env_loader_binaries": loaders,
-                "configuration_status": "applied",
-                "gateway_port": live_gw["desktop_port"],
-            }
+            pending_tx_path(home).unlink()
         except Exception as error:
-            restoration: List[str] = []
-            configuration_status = "unchanged"
-            if mode_applied:
-                try:
-                    mod.control_rpc(
-                        gw_dir,
-                        {
-                            "cmd": "set_mode",
-                            "desktop_mode": prev_mode,
-                            "expected_instance_id": live_gw["instance_id"],
-                            "expected_revision": new_rev,
-                        },
-                        timeout=2.0,
-                    )
-                except Exception:
-                    restoration.append("网关原策略回滚失败。")
+            recovery = rollback_transaction(home, tx, mod, gw_dir, rt)
+            if requires_restart:
+                return failed_bind(profile_name, error, tx, recovery)
+            message = str(error) if isinstance(error, SwitchError) else "切换发生内部错误。"
+            if recovery.problems:
+                message += "；" + "；".join(recovery.problems)
+            raise SwitchError(message) from error
 
-            try:
-                current_data = read_original(env_path)[0]
-            except Exception:
-                current_data = b"__READ_ERR__"
-
-            if isinstance(error, AtomicWriteError) and error.committed:
-                wrote = True
-            if wrote:
-                try:
-                    if current_data != updated:
-                        configuration_status = "external_change"
-                        raise SwitchError(".env 已被其他程序再次修改，未覆盖外部改动。")
-                    if original is None:
-                        env_path.unlink(missing_ok=True)
-                    else:
-                        atomic_write(env_path, original, original_mode or 0o600)
-                    configuration_status = "restored"
-                except Exception:
-                    if configuration_status != "external_change":
-                        configuration_status = "restore_failed"
-                    restoration.append("原 .env 恢复失败，需要人工处理。")
-            elif current_data != original:
-                configuration_status = "external_change"
-                restoration.append(".env 已被其他程序修改；已保留外部改动。")
-
-            restoration += rt.recover(before, restore_daemon=wrote)
-            pending_tx_path(home).unlink(missing_ok=True)
-            return {
-                "ok": False,
-                "profile": profile_name,
-                "error": str(error) if isinstance(error, SwitchError) else "切换发生内部错误。",
-                "configuration_status": configuration_status,
-                "configuration_restored": configuration_status in ("unchanged", "restored"),
-                "runtime_recovery_requested": not restoration,
-                "recovery_problems": restoration,
-                "backup": backup,
-            }
-    finally:
-        os.close(fd)
+        if not requires_restart:
+            record["success_stage"] = "hot_set_mode"
+        return {
+            "ok": True,
+            "profile": profile_name,
+            "desktop_mode": target_mode,
+            "hot_switched": not requires_restart,
+            "backup": tx.get("backup_path"),
+            "configuration_status": "applied" if requires_restart else "hot_switched",
+            "gateway_port": live["desktop_port"],
+            **details,
+        }
 
 
 def inspect_profiles(home: Optional[Path] = None, gw_mod: Optional[Any] = None) -> Dict[str, Any]:
