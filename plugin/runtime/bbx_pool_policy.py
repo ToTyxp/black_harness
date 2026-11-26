@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """App-server approval entry point and persisted session compaction limits."""
 
+import json
 from pathlib import Path
 import sys
 
@@ -54,7 +55,7 @@ class SessionState:
         self.path = self.directory / f"{session_id.lower()}.json"
         self.cwd = str(Path(cwd).resolve())
         self.session_id = session_id
-        self.data = read_json(self.path, {})
+        self.data = self._read()
         if self.data and self.data.get("cwd") != self.cwd:
             raise ValueError("Codex session belongs to a different workspace")
         self.data.setdefault("cwd", self.cwd)
@@ -62,8 +63,20 @@ class SessionState:
     def save(self):
         write_json(self.path, self.data)
 
+    def _read(self):
+        try:
+            with self.path.open(encoding="utf-8") as stream:
+                data = json.load(stream)
+        except FileNotFoundError:
+            return {}
+        except ValueError as exc:
+            raise ValueError("Invalid Codex session JSON") from exc
+        if not isinstance(data, dict):
+            raise ValueError("Codex session JSON must be an object")
+        return data
+
     def _load_role(self, role, readonly=None):
-        self.data = read_json(self.path, {})
+        self.data = self._read()
         if self.data.get("cwd", self.cwd) != self.cwd:
             raise ValueError("Codex session belongs to a different workspace")
         self.data.setdefault("cwd", self.cwd)
@@ -87,6 +100,23 @@ class SessionState:
             self._load_role(role, readonly)
             return self._resume_compaction(role, extensions)
 
+    def _update_escalation_marker(self, data=None):
+        directory = task_tmp(self.cwd)
+        sid = self.session_id.lower()
+        marker = directory / f"compaction-escalation-{sid}.json"
+        legacy = directory / COMPACTION_FILE
+        # Older readers still look up the latest escalation by its shared filename.
+        with lock_file(legacy.with_suffix(".lock")):
+            if data is not None:
+                write_json(marker, data)
+                write_json(legacy, data)
+            else:
+                marker.unlink(missing_ok=True)
+                previous = read_json(legacy)
+                owner = previous.get("session_id") if isinstance(previous, dict) else None
+                if isinstance(owner, str) and owner.lower() == sid:
+                    legacy.unlink(missing_ok=True)
+
     def begin(self, role, resume, *, readonly=None):
         with lock_file(self.path.with_suffix(".lock")):
             family = self._load_role(role, readonly)
@@ -101,7 +131,7 @@ class SessionState:
                     self.data["allowed_compactions"] = BASE_COMPACTIONS + MAX_SOL_EXTENSIONS
             self.save()
             if escalated:
-                (task_tmp(self.cwd) / COMPACTION_FILE).unlink(missing_ok=True)
+                self._update_escalation_marker()
 
     def compact(self, role, *, readonly=None):
         with lock_file(self.path.with_suffix(".lock")):
@@ -112,7 +142,7 @@ class SessionState:
             if role == "sol" and count > allowed:
                 self.data["compaction_escalated"] = True
                 self.save()
-                write_json(task_tmp(self.cwd) / COMPACTION_FILE, {
+                self._update_escalation_marker({
                     "session_id": self.session_id, "compaction_count": count, "allowed_compactions": allowed,
                 })
                 return COMPACTION_ESCALATION

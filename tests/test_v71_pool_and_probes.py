@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import call, patch
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugin"
@@ -24,7 +25,7 @@ import bbx_codex_pool
 from bbx_hook_events import classify_bridge_outcome, classify_post_tool
 from bbx_pool_bridge import receipt_git_stat, record
 from bbx_pool_home import prepare_home, worker_tmpdir
-from bbx_pool_policy import ApprovalPolicy, operation
+from bbx_pool_policy import ApprovalPolicy, SessionState, operation
 from bbx_pool_turn import Turn
 from guards.defaults import RELEASE_EXECUTABLE_FILES, RELEASE_REQUIRED_FILES, RELEASE_RULE_FILES
 from guards.policy import REVIEW_SANDBOX_PREFIX
@@ -266,6 +267,47 @@ class TestTurnMetrics(unittest.TestCase):
 
         self.assertEqual(result["duration_ms"], 2_000)
         self.assertEqual(result["metrics"]["tok_per_sec"], 2_000.0)
+
+
+class TestSessionState(unittest.TestCase):
+    def test_corrupt_json_is_rejected_without_overwriting_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = cwd = Path(directory)
+            for corrupt in ("null", "[]", "{"):
+                with self.subTest(content=corrupt):
+                    sid = str(uuid4())
+                    state = SessionState(config, sid, cwd)
+                    state.begin("sol", resume=False)
+                    self.assertEqual(state.compact("sol"), 0)
+                    state.path.write_text(corrupt)
+                    with self.assertRaises(ValueError):
+                        SessionState(config, sid, cwd)
+                    for action, args in ((state.begin, ("sol", True)),
+                                         (state.compact, ("sol",)), (state.resume_status, ("sol",))):
+                        with self.assertRaises(ValueError):
+                            action(*args)
+                    self.assertEqual(state.path.read_text(), corrupt)
+
+    def test_resuming_one_session_keeps_another_sessions_escalation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = cwd = Path(directory)
+            first, second = (SessionState(config, str(uuid4()), cwd) for _ in range(2))
+            scratch = cwd / ".task-tmp"
+            markers = [scratch / f"compaction-escalation-{state.session_id}.json" for state in (first, second)]
+            for state in (first, second):
+                state.begin("sol", resume=False)
+                self.assertEqual([state.compact("sol"), state.compact("sol")], [0, 79])
+            self.assertTrue(all(marker.is_file() for marker in markers))
+
+            first.begin("sol", resume=True)
+            self.assertFalse(markers[0].exists())
+            self.assertEqual(json.loads(markers[1].read_text())["session_id"], second.session_id)
+            legacy = scratch / "compaction-escalation.json"
+            self.assertEqual(json.loads(legacy.read_text())["session_id"], second.session_id)
+
+            second.begin("sol", resume=True)
+            self.assertFalse(markers[1].exists())
+            self.assertFalse(legacy.exists())
 
 
 class TestPoolClientWatchdog(unittest.TestCase):
@@ -1033,11 +1075,13 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         second = self.worker("compact 1", sid)
         self.assertEqual(second["exit_code"], 79, second)
         self.assertTrue(second["compaction_exhausted"])
-        escalation = json.loads((self.target / ".task-tmp" / "compaction-escalation.json").read_text())
+        marker = self.target / ".task-tmp" / f"compaction-escalation-{sid}.json"
+        escalation = json.loads(marker.read_text())
         self.assertEqual((escalation["compaction_count"], escalation["allowed_compactions"]), (2, 1))
         self.assertEqual(escalation["session_id"], sid)
         resumed = self.worker("hello", sid)
         self.assertTrue(resumed["ok"], resumed)
+        self.assertFalse(marker.exists())
         self.assertEqual(resumed["metrics"]["compaction_extensions"], 1)
         state = json.loads((self.config / "pool-sessions" / f"{sid}.json").read_text())
         self.assertEqual(state["allowed_compactions"], 2)
