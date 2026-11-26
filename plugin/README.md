@@ -1,7 +1,7 @@
-# Codex Blackbox Plugin (`codex-blackbox` · V8.0)
+# Codex Blackbox Plugin (`codex-blackbox` · V9.0)
 
-BBX V8.0 采用极简敏捷内核。Chief Architect 统筹，Carbon 队长在隔离孙克隆中派遣 Sol。Sol 用原子提交交付，按错留测，队长审验后自动线性合入目标子分支。
+BBX V9.0 采用纯 Python 统一内核（`bbx.py`）与正交轻重分流：BBX 安全围栏、地图与遥测底座常驻，常规文档、配置与主控单线小需求默认在当前工作区原地直改；仅派 Codex 编队（或主控按需零切片避让并窗冲突）时启用「主 → 子 → 孙」三级分支隔离与 OCC 乐观直发，异常才按需唤起 `bbx-squad-lead` 接盘。
 
-- **主 → 子 → 孙三级分支隔离**。宿主主目录稳留 `main`，每个对话使用独立的 `feat/<slug>` 子工作区。孙克隆合入子分支后，主控在子工作区完成全仓验收和漂移对账。用户确认后纯快进到 `main`。
-- **`/bbx-panel`** 打开 `BBX Control`，在 `active` 与 `paused` 间启停项目流程。`scan` 刷新扫描结果。
-- **`/bbx-plan-max`** 显式请求 Astra 做一次只读计划核验，分别列出 🔴 `feasibility_gaps` 与 🔵 `horizon_tradeoffs`。
+- **正交隔离与编队交付**。日常直改免建子工作区；派 Codex 编队时（无须预提交骨架可直调 `batch-init` 自动建/复用 `feat/<slug>` 子工作区），孙克隆经 `git_fence` 与 `sandbox-exec` 实测后原子合入子分支，最终经人类确认 `verified_sha` 纯快进到 `main`。
+- **`/bbx-panel` / `/bbx-auto` / `/bbx-map`**。分别提供 `BBX Control` 二态启停、首尾双锚点 `Autopilot` 开关与旧仓黑盒地图原地升级。
+- **`/bbx-plan-max`**。显式请求 Astra 做一次只读计划核验，分别列出 🔴 `feasibility_gaps` 与 🔵 `horizon_tradeoffs`。

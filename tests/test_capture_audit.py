@@ -653,6 +653,50 @@ class CaptureAuditTest(unittest.TestCase):
         self.assertEqual(rules["G1.4"]["status"], INSUFFICIENT)
         self.assertIn(12, [ref["step_index"] for ref in rules["G3.2"]["refs"]])
 
+    def test_host_direct_edit_outside_isolated_delivery_window_passes_g11(self):
+        parent = self.root / "direct_then_squad.jsonl"
+        steps = read_jsonl(FIXTURES / "sample_parent_transcript.jsonl")
+        pre_edit = [
+            {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "", "tool_calls": [
+                {"id": "doc_before", "name": "write_file",
+                 "args": {"Path": "/example/repo/docs/blueprint.md", "Content": "# Blueprint"}}]},
+            {"source": "TOOL", "type": "TOOL_RESULT", "tool_call_id": "doc_before", "content": "Created file."},
+        ]
+        post_edit = [
+            {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "", "tool_calls": [
+                {"id": "doc_after", "name": "write_file",
+                 "args": {"Path": "/example/repo/docs/followup.md", "Content": "# Followup"}}]},
+            {"source": "TOOL", "type": "TOOL_RESULT", "tool_call_id": "doc_after", "content": "Created file."},
+        ]
+        combined = [steps[0], *pre_edit, *steps[1:], *post_edit]
+        for index, step in enumerate(combined):
+            step["step_index"] = index
+            step.pop("created_at", None)
+        write_jsonl(parent, combined)
+        report, _ = audit_session(transcript=parent, out_dir=self.root / "direct_ok",
+                                  subagent_transcripts=[FIXTURES / "sample_squad_transcript.jsonl"])
+        self.assertEqual(verdicts(report)["G1.1"]["status"], PASS)
+
+    def test_host_edit_during_isolated_delivery_window_fails_g11(self):
+        parent = self.root / "host_edit_in_window.jsonl"
+        steps = read_jsonl(FIXTURES / "sample_parent_transcript.jsonl")
+        bad_edit = [
+            {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "", "tool_calls": [
+                {"id": "bad_host", "name": "write_file",
+                 "args": {"Path": "/example/repo/src/app.py", "Content": "print('illegal')"}}]},
+            {"source": "TOOL", "type": "TOOL_RESULT", "tool_call_id": "bad_host", "content": "Created file."},
+        ]
+        combined = [*steps[:3], *bad_edit, *steps[3:]]
+        for index, step in enumerate(combined):
+            step["step_index"] = index
+            step.pop("created_at", None)
+        write_jsonl(parent, combined)
+        report, code = audit_session(transcript=parent, out_dir=self.root / "direct_bad",
+                                     subagent_transcripts=[FIXTURES / "sample_squad_transcript.jsonl"])
+        rules = verdicts(report)
+        self.assertEqual((rules["G1.1"]["status"], code), (FAIL, 1))
+        self.assertIn(3, [ref["step_index"] for ref in rules["G1.1"]["refs"]])
+
 
 if __name__ == "__main__":
     unittest.main()

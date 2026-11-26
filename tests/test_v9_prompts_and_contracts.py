@@ -212,6 +212,38 @@ class V9PromptContractTests(unittest.TestCase):
         self.assertIn("Autopilot", panel)
         self.assertIn("/bbx-auto", panel)
 
+    def test_direct_edits_stay_in_workspace_and_reserve_child_wt_for_codex_squads(self):
+        charter = self.docs["charter"]
+        workflows = self.docs["workflows"]
+        plan = self.docs["plan"]
+        bbx_map = (ROOT / "plugin/skills/bbx-map/SKILL.md").read_text(encoding="utf-8")
+        bbx_auto = (ROOT / "plugin/skills/bbx-auto/SKILL.md").read_text(encoding="utf-8")
+
+        for doc in (charter, workflows):
+            self.assertNotIn("至多两个文件", doc)
+            self.assertNotIn("所有直接改动在独立子工作区完成", doc)
+            for token in (
+                "不建子工作区",
+                "不自动",
+                "不挂 `(Recommended)`",
+                "批准按当前方案启动 Codex 编队",
+                "零切片子工作区",
+                "自动创建或复用子工作区并冻结基线",
+                "DIRTY_OR_MOVED_WORKTREE",
+                "保留现场等对方收尾后重试同一 `verified_sha`",
+                "原地同步精简的 `ARCHITECTURE.md`",
+            ):
+                with self.subTest(token=token):
+                    self.assertIn(token, doc)
+
+        self.assertIn("主控原地直改", plan)
+        self.assertIn("自动创建或复用子工作区并冻结批次", plan)
+        self.assertIn("原地同步精简的 `ARCHITECTURE.md`", bbx_map)
+        self.assertIn("不建子工作区", bbx_map)
+        self.assertNotIn("在独立子工作区同步精简的 `ARCHITECTURE.md`", bbx_map)
+        self.assertIn("经子分支 `merge-main` 合入主干的交付", bbx_auto)
+        self.assertIn("均不挂 `(Recommended)`", bbx_auto)
+
     def test_lead_recovers_from_status_and_reports_staged_truth(self):
         lead = self.docs["lead"]
         for token in (

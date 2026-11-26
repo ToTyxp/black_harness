@@ -30,6 +30,24 @@ def _role(frame):
     return role(frame.data) or ("squad_lead" if frame.event == "squad_lead_activity" else "")
 
 
+def _closes_delivery(start, merge):
+    start_branch, merge_branch = _target(start), _target(merge)
+    if start_branch and merge_branch and start_branch != merge_branch:
+        return False
+    return before(start, merge) is not False
+
+
+def _during_isolated_delivery(frame, starts, merges):
+    if _role(frame) not in ("", "coordinator"):
+        return True
+    for start in starts:
+        if before(frame, start) is True:
+            continue
+        if not any(_closes_delivery(start, merge) and before(merge, frame) is True for merge in merges):
+            return True
+    return False
+
+
 def main_checkout(ev, check):
     key = "main_checkout_check"
     rows = ev.get(key, "main_checkout")
@@ -37,10 +55,16 @@ def main_checkout(ev, check):
         check.fields(key, row, "宿主主目录未停在干净的 main",
                      (pick(row.data, "branch", "current_branch"), "main"),
                      (pick(row.data, "clean", "is_clean", "worktree_clean"), True))
+    starts = [frame for frame in ev.get("child_create", "batch_init")
+              if not refused(frame.data) and _code(frame) in (None, 0)]
+    merges = [frame for frame in ev.get("merge_main")
+              if not refused(frame.data) and _code(frame) in (None, 0)
+              and frame.data.get("fast_forward") is not False]
     edits = [frame for frame in ev.get(*TOOL_EVENTS)
-             if frame.data.get("host_edit") is True and not refused(frame.data)]
+             if frame.data.get("host_edit") is True and not refused(frame.data)
+             and _during_isolated_delivery(frame, starts, merges)]
     if edits:
-        check.fail("会话在宿主 main 工作区直接修改业务文件", edits)
+        check.fail("隔离编队交付期间在宿主 main 工作区直接修改业务文件", edits)
     observed = [frame for frame in ev.get("transcript_coverage") if frame.data.get("host_workspace_observed") is True]
     if observed:
         check.cover(key, observed)

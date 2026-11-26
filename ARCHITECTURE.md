@@ -6,7 +6,7 @@
 
 ```mermaid
 flowchart LR
-  Main["宿主主干 main<br/>（稳留只读，支持多窗口并行）"] -->|"bbx.py child-create"| Child["独立子工作区 feat/slug<br/>（主控立骨架 / 微手术 / E2E 收口）"]
+  Main["宿主主干 main<br/>（常规小改原地直改；编队时稳留只读）"] -->|"按需 child-create / 直接 batch-init"| Child["独立子工作区 feat/slug<br/>（编队交付收口 / 按需零切片避让）"]
   Child -->|"bbx.py batch-init (1次 ask 冻结 spec)"| Squad["隔离孙克隆 wt-slice<br/>（bbx.py run --auto-stage 乐观直发 / 异常按需唤队长）"]
   Squad -->|"git_fence + sandbox-exec 验测 -> land-batch 原子重放"| Child
   Child ==>|"bbx.py merge-main 纯快进（人工确认）"| Main
@@ -36,7 +36,7 @@ flowchart LR
 
 ## 3. 全局架构红线
 
-1. **三级分支铁律**：宿主主目录稳留 `main`；一切改码（含主控微手术与孙编队重放）统一在独立子工作区 `feat/*` 收口，唯独 `bbx.py merge-main` 纯快进合回 `main` 必经人类确认（即使开启 `/bbx-auto` 首尾双锚点全自动模式亦不可绕过）。
+1. **正交隔离与编队三级分支铁律**：BBX 底座默认常驻，文档（含 `/bbx-map`）、配置、规则与主控单线常规小需求在当前工作区原地直改、不建子工作区；仅当派 Codex 隔离编队（无须预提交骨架时可直调 `batch-init` 自动建/复用子工作区）或主控按需单独用零切片子工作区避让并窗冲突时，进入「主 → 子（`feat/*`）→ 孙（`wt-*`）」三级分支隔离，且 `bbx.py merge-main` 纯快进合回 `main` 必经人类确认（即使开启 `/bbx-auto` 亦不可绕过）。
 2. **源头零膨胀围栏**：大文件（`> 2 MB`）、本地数据库与模型权重在本地钩子与宿主落地审计双端拦死；未获派工显式授权，子智能体禁改根目录门面文档或在根新建散乱文件，临时探针限于 `.task-tmp/`。
 3. **双轨按需审查与模型解绑**：日常零自动双审；`/bbx-plan-max` 保持 `bbx_readonly` 原地只读审计划，`bbx.py review --mode reviewer` 默认在系统临时目录一次性 APFS CoW 副本（`bbx_isolated`）中可执行验测并支持 `--model` 自由选模、审毕销毁副本零污染原仓；`Astra × Carbon` 双席盲审须经人类显式要求并二次确认范围与档位后在 `scratch/` 执行。
 4. **只读快照与统一围栏隔离**：运行态插件一律指向 `chmod -R a-w` 固定版本快照；全仓运行期与 Git 交付安全围栏统一收口于 `plugin/guards/`；隔离编码员、CoW 代码审查与宿主 `verify_cmd` 验测均由 OS Seatbelt 物理隔离于凭据与 BBX 内部目录之外，只读计划核验复用内核 `bbx_readonly` 沙箱。

@@ -4,7 +4,7 @@
 
 ## 核心特性
 
-- **三级分支零污染并行与 OCC 乐观直发**：宿主机主目录稳留 `main` 支持多窗口并发；主控一次 `bbx.py batch-init`（经人工确认冻结切片与 `verify_cmd`）后后台并发 `bbx.py run --auto-stage`，先过 `git_fence` 再于 macOS `sandbox-exec` 断网只读沙箱真跑 `verify_cmd`，真绿直接落票清理（零子智能体开销），异常或陌生探路才按需唤起 `bbx-squad-lead` 接盘；仅最终 `bbx.py merge-main` 纯快进合回 `main` 需人工确认。
+- **正交轻重分流与 OCC 乐观直发**：BBX 安全围栏、地图与遥测底座常驻，主控单线常规小需求、文档（含 `/bbx-map`）与配置默认原地直改免建子工作区；仅在派 Codex 编队（或按需零切片避让并窗同文件冲突）时启用「主 → 子 → 孙」三级分支隔离。无须预提交骨架的批次获批后可直接 `bbx.py batch-init` 自动建/复用子工作区并冻结切片与 `verify_cmd`，随后后台并发 `bbx.py run --auto-stage`，先过 `git_fence` 再于 macOS `sandbox-exec` 断网只读沙箱真跑 `verify_cmd`，真绿直接落票清理（零子智能体开销），异常或陌生探路才按需唤起 `bbx-squad-lead` 接盘；经子分支合回主干的 `bbx.py merge-main` 纯快进必经人工确认。
 - **不可变 JSONL 账本 + Commit Trailers + 薄工兵适配器**：以 `.git/bbx/runs/<run_id>.jsonl` 与 `BBX-Run / BBX-Slice / BBX-Round` 提交尾部标签取代碎片账本与官僚回执；协议层去 Codex 硬绑定（`backend` + 不透明 `session_id`），工兵实现隔离在 `bbx_adapters.py`。
 - **极简控制面、轻量拓扑接口地图与灵活审查**：常驻 `BBX Control` 侧车聚焦 `active / paused` 二态启停、首尾双锚点 `Autopilot` 开关与分层黑盒总图；`bbx.py atlas` 按需投影跨盒拓扑与公开接口签名生成非强制复用提醒；`/bbx-plan-max` 保持原地只读审计划，`bbx.py review --mode reviewer` 支持在一次性 APFS CoW 隔离副本中真跑验测并通过 `--model` 自由选用任意 Codex 模型。
 

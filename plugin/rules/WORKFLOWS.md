@@ -7,6 +7,8 @@ description: BBX V9.0 runbook for optimistic batch dispatch, on-demand recovery,
 
 主控统一用 Python 引擎 `~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py`。参考 `BBX Control` 的状态，`active` 执行本手册，`paused` 回到常规对话并暂停遥测。`/bbx-panel` 用于启停，`scan` 仅刷新扫描结果。
 
+**双车道与正交隔离**：文档（含 `/bbx-map` 同步）、配置、规则与主控单线即可快速完成的常规小需求默认在当前工作区原地直改，不建子工作区（仅改文档/配置时不自动提交；动到业务源码时做相称局部验测，并在收尾以不挂 `(Recommended)` 的真人选择主动询问是否顺手提交本次明确改动的文件，暂存区有无关内容或共享文件归属不清时保留修改交用户串行收尾）。本手册第 2–4 节的独立子工作区与 OCC 隔离编队流程，仅在派 Codex 编队（或主控按需单独用零切片子工作区避让并窗同文件冲突）时执行。
+
 所有安全围栏、路径红线、命令守卫与权限判断统一由 `guards/`（母仓为 `plugin/guards/`）提供。业务与钩子复用该目录的守卫和解析器。严禁为编码调用 `invoke_subagent` 并选择 `self`。
 
 ## 1. 规划放行
@@ -15,17 +17,19 @@ description: BBX V9.0 runbook for optimistic batch dispatch, on-demand recovery,
 
 `/learn` 和会话纠偏先记入工作区本地 `LEARNINGS.md`，与 `TODO.md`、`IDEAS.md` 一起用 `.git/info/exclude` 隔离，平时按需读取。经用户明确授权才提炼合入项目根 `AGENTS.md` 或更新规则，合入后清理已吸收条目。细则见 `GEMINI.md`。
 
-`/bbx-auto [on|off]` 控制当前工作区的全自动推荐模式，保留首尾双锚点。开工前等用户明确放行，验收总结后等用户确认 `verified_sha`。两次确认之间，开启时可自动采纳中间提问中唯一标有 `(Recommended)` 的选项，其他提问仍交用户判断。
+`/bbx-auto [on|off]` 控制当前工作区的全自动推荐模式，保留首尾双锚点。开工前等用户明确放行，经子分支快进合回主干前在验收总结后等用户确认 `verified_sha`。两次确认之间，开启时可自动采纳中间提问中唯一标有 `(Recommended)` 的选项。是否启动 Codex 编队的分流确认、`/bbx-map` 同步确认、业务源码原地直改的可选 commit 询问，以及跨盒复用提问均不挂 `(Recommended)`，一律交用户本人判断。
+
+启动 Codex 编队前核对当前用户授权是否已明确包含本次编队：已走 `/plan` 且获批计划包含本次编队时直接推进（切片与 `verify_cmd` 的一次 `ask` 批准契约仍适用）；未走 `/plan` 或获批原计划为直改后临时升级为编队时，启动前先发一次不挂 `(Recommended)` 的轻确认，选项使用明确批准措辞（如「批准按当前方案启动 Codex 编队」）。
 
 在立方案或拆片前用 `bbx.py atlas` 查看轻量拓扑接口地图，按任务范围提示可复用的公开接口。已有接口的复用提醒仅在此时及 Code Review 的 `Horizon Tradeoffs` 兜底点给出。跨盒复用提问不挂 `(Recommended)`，交用户二次判断，严禁自动强推可执行复用。
 
 ## 2. 冻结批次并发直发
 
-1. 宿主主目录留在 `main`。用下列命令建独立子工作区。需要共享接口薄桩时，在冻结子分支基准前提交。
+1. 宿主主目录留在 `main`。起手前先确认本批编队依赖的改动已进入 `main` 基线（未提交、`git add` 暂存或 `stash` 的内容均不会进入子分支；被 `.git/info/exclude` 排除的 `TODO.md` 等无需清理）。需要预先提交共享接口薄桩，或主控按需单独使用零切片子工作区避让并窗同文件冲突时，用 `child-create` 建独立子工作区；若切片已定且无须预提交骨架，获批后可直接跳到第 2 步由 `batch-init` 自动创建或复用子工作区并冻结基线。
    ```text
    python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py child-create <repo> feat/<slug>
    ```
-2. 按无重叠的写入范围组织切片。每个切片带标识、意图、`scope.allowed`、`scope.protected`、仓内 `context_refs` 和可直接执行的 `verify_cmd`。用一次 `ask` 让用户批准全批切片和各自的验测命令（全自动推荐模式按规划放行章节的规则处理），再调用一次 `batch-init` 冻结批次。
+2. 按无重叠的写入范围组织切片。每个切片带标识、意图、`scope.allowed`、`scope.protected`、仓内 `context_refs` 和可直接执行的 `verify_cmd`。用一次 `ask` 让用户批准全批切片和各自的验测命令（全自动推荐模式按规划放行章节的规则处理），再调用一次 `batch-init` 冻结批次（无须预提交骨架时可一步自动创建/复用子工作区）。
    ```text
    python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py batch-init <repo> --branch feat/<slug> --goal "<goal>" --slices-file <slices_file>
    ```
@@ -75,7 +79,7 @@ python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py update-spec <r
    ```text
    python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py merge-main <repo> feat/<slug> <verified_sha> --cleanup
    ```
-   收口期间主干不加锁。主干有推进或快进被拒时，在已合流的子工作区 `git rebase main`，解决冲突后按更新后的变更面（含与主干新提交的重叠影响）在最终 HEAD 重跑相称验收，重新核对主干漂移，再总结并请用户确认新的 `verified_sha`。
+   收口期间主干不加锁。合回前须确保主工作树可快进：若因其他窗口未提交改动触发 `DIRTY_OR_MOVED_WORKTREE`，保留现场等对方收尾后重试同一 `verified_sha`（勿用 `git add` 硬清）；仅当主干提交实际推进发生分叉或快进被拒时，在已合流的子工作区 `git rebase main`，解决冲突后按更新后的变更面（含与主干新提交的重叠影响）在最终 HEAD 重跑相称验收，重新核对主干漂移，再总结并请用户确认新的 `verified_sha`。
 
 ## 5. 计划核验与代码审查
 
@@ -92,4 +96,4 @@ python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py review <repo> 
 
 ## 6. 旧仓地图升级
 
-`/bbx-map` 先用 `bbx.py atlas "<workspace>" --diagnose` 核对真实代码拓扑、公开接口和文档漂移。缺少 `ARCHITECTURE.md`、有旧版 `openspec/atlas.md`、`unmapped` 模块或失效登记时，说明拟改内容，等用户明确确认后按分支规程在子工作区同步精简的 `ARCHITECTURE.md`。用 `bbx.py atlas "<workspace>" --refresh` 强刷标签，再用 `bbx_ctl.py render-ui` 内嵌展示地图。
+`/bbx-map` 先用 `bbx.py atlas "<workspace>" --diagnose` 核对真实代码拓扑、公开接口和文档漂移。缺少 `ARCHITECTURE.md`、有旧版 `openspec/atlas.md`、`unmapped` 模块或失效登记时，说明拟改内容并以不挂 `(Recommended)` 的提问等待用户明确确认；获准后直接在当前工作区原地同步精简的 `ARCHITECTURE.md`（不建子工作区、不自动提交），再用 `bbx.py atlas "<workspace>" --refresh` 强刷标签并用 `bbx_ctl.py render-ui` 内嵌展示地图。

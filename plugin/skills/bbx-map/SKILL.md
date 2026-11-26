@@ -12,8 +12,8 @@ description: >-
    python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py atlas "<workspace>" --diagnose
    ```
 
-2. 若缺少 `ARCHITECTURE.md`、存在旧版 `openspec/atlas.md`、发现 `unmapped` 模块或失效条目，先说明拟同步的模块职责、接口和条目，按 `WORKFLOWS.md` 的 BBX 分支规程等待用户明确确认。获准后在独立子工作区同步精简的 `ARCHITECTURE.md`。保留仍有效的职责边界，用实际公开入口校准接口表，清理失效登记，并按分支规程验收交付。地图无漂移时直接刷新。
-3. 对要展示的工作区（已同步文档时为对应的子工作区）强刷标签并渲染地图。
+2. 若缺少 `ARCHITECTURE.md`、存在旧版 `openspec/atlas.md`、发现 `unmapped` 模块或失效条目，先说明拟同步的模块职责、接口和条目，以不挂 `(Recommended)` 的提问等待用户明确确认。获准后直接在当前工作区原地同步精简的 `ARCHITECTURE.md`（不建子工作区、不自动 `git commit`），保留仍有效的职责边界，用实际公开入口校准接口表并清理失效登记。地图无漂移时直接刷新。
+3. 对 `<workspace>` 强刷标签并渲染地图。
 
    ```bash
    python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py atlas "<workspace>" --refresh
