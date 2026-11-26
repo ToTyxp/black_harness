@@ -214,7 +214,8 @@ class TestCodexTap(CaptureFixture):
         models = self.invoke("--no-daemon", "debug", "models", "-c", "exec")
         self.assertTrue(json.loads(models.stdout)["models"])
         output = self.root / "result.md"
-        for command in (("exec",), ("exec", "resume", "previous-session")):
+        resume_id = "12345678-1234-1234-1234-123456789abc"
+        for command in (("exec",), ("exec", "resume", resume_id)):
             result = self.invoke(*command, "-o", output, "-", data=b"ordinary\xff prompt\n")
             self.assert_ok(result)
             self.assertIn(b"single-shot intermediate", result.stdout)
@@ -227,6 +228,7 @@ class TestCodexTap(CaptureFixture):
             self.assertEqual(fallback["payload"]["output"], "fallback-final")
             self.assertEqual(fallback["thread_id"], fallback["session_id"])
             self.assertEqual(fallback["dispatch_id"], "dispatch")
+        self.assertEqual((captured[-1]["thread_id"], captured[-1]["session_id"]), (resume_id, resume_id))
         before = self.log.read_bytes()
         del self.env["BBX_CAPTURE_LOG"]
         self.assert_ok(self.invoke("--version"))
@@ -317,6 +319,15 @@ class TestCodexTap(CaptureFixture):
 
 
 class TestFakeScenario(CaptureFixture):
+    def test_resume_preserves_the_requested_session_in_capture(self):
+        resume_id = "12345678-1234-1234-1234-123456789abc"
+        self.env["BBX_FAKE_SCENARIO"] = json.dumps({"events": []})
+        result = self.invoke("exec", "resume", resume_id, "-o", self.root / "result", "-", data=b"fixture")
+        self.assert_ok(result)
+        capture = frames(self.log)[-1]
+        self.assertEqual((capture["event"], capture["thread_id"], capture["session_id"]),
+                         ("fallback_exec", resume_id, resume_id))
+
     def test_single_shot_compaction_budget_and_network_failure(self):
         output = self.root / "fallback.txt"
         for events, status in (([{"type": "compact", "count": 1}], 0),

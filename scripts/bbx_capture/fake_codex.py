@@ -270,7 +270,7 @@ def exec_fallback(args, cli, root, scenario):
     elif cli.command != "exec":
         print(f"Unknown fake Codex command: {cli.command}", file=sys.stderr)
         return 2
-    sid = cli.resume_id if scenario else None
+    sid = cli.resume_id
     send(type="thread.started", thread_id=sid or str(uuid.uuid4()))
     if scenario:
         return exec_scenario(cli, scenario, args)
