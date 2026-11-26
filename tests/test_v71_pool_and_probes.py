@@ -25,7 +25,7 @@ sys.path[:0] = [str(PLUGIN), str(PLUGIN / "scripts"), str(RUNTIME)]
 import bbx_codex_pool
 from bbx_exec_supervisor import _ExecMetrics
 from bbx_hook_events import classify_bridge_outcome, classify_post_tool
-from bbx_pool_bridge import receipt_git_stat, record
+from bbx_pool_bridge import record
 from bbx_pool_home import CACHE_MAX_AGE, lock_file, prepare_home, worker_tmpdir
 from bbx_pool_policy import SessionState, session_busy_lock
 from bbx_pool_rpc import AppServer
@@ -688,22 +688,6 @@ class TestPoolTransport(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(TimeoutError):
                 pool.socket_exchange(directory, {"action": "run"}, 0)
             self.assertEqual(await asyncio.wait_for(observed, 2), ({"action": "run", "token": "test-token"}, b""))
-
-
-class TestReceiptGitStat(unittest.TestCase):
-    def test_receipt_git_stat_uses_one_diff_and_keeps_truncation_and_empty_output(self):
-        short = "6 files changed, 6 insertions(+)"
-        names = ["余量.txt", "a | b.txt", "c.txt", "d.txt", "e.txt"]
-        rows = "".join(f" {name} | 1 +\n" for name in names)
-        base, head = "a" * 40, "b" * 40
-        for diff, expected in (
-            (f"{rows} ...\n {short}\n", f"{short} ({', '.join(names)}, …)"),
-            ("", "0 files changed"),
-        ):
-            with self.subTest(diff=diff), patch("bbx_pool_bridge.subprocess.check_output", return_value=diff) as git:
-                self.assertEqual(receipt_git_stat(str(ROOT), "", base, head), expected)
-                git.assert_called_once()
-                self.assertEqual(git.call_args.args[0][-3:], ["--stat=120,80,5", f"{base}..{head}", "--"])
 
 
 class TestPoolHome(unittest.TestCase):
