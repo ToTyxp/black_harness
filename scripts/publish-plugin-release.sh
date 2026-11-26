@@ -124,9 +124,11 @@ import sys
 defaults = run_path(sys.argv[1])
 print(defaults["GATEWAY_LAUNCHD_LABEL"], defaults["TRIAGE_TIMER_LAUNCHD_LABEL"], defaults["DEFAULT_RELEASE_DRAIN_SEC"])
 ' "$DEFAULTS_FILE")
-IFS=' ' read -r DEFAULT_GW_LABEL TIMER_LABEL DEFAULT_DRAIN_SEC <<EOF
-$RELEASE_DEFAULTS
-EOF
+# Parse the three space-separated values without shell temporary files.
+DEFAULT_GW_LABEL=${RELEASE_DEFAULTS%% *}
+RELEASE_DEFAULTS=${RELEASE_DEFAULTS#* }
+TIMER_LABEL=${RELEASE_DEFAULTS% *}
+DEFAULT_DRAIN_SEC=${RELEASE_DEFAULTS##* }
 GW_LABEL="${GW_LABEL:-$DEFAULT_GW_LABEL}"
 DRAIN_SEC="${BBX_RELEASE_DRAIN_SEC:-$DEFAULT_DRAIN_SEC}"
 
@@ -219,7 +221,14 @@ GW_TOUCHED=0
 TIMER_TOUCHED=0
 STAGE_DIR=""
 ROLLBACK_OK=1
-ROLLBACK_TMP=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/pub-rollback.XXXXXX")
+ROLLBACK_TMP=$(
+  umask 077
+  if [ -n "${TMPDIR:-}" ]; then
+    mktemp -d "$TMPDIR/pub-rollback.XXXXXX"
+  else
+    mktemp -d -t pub-rollback.XXXXXX
+  fi
+)
 
 snapshot_agent() {
   agent="$1"

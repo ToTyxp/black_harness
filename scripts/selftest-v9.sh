@@ -40,7 +40,11 @@ if [[ $(git -C "$repo" rev-parse --verify "$target^{commit}") != "$target" ]]; t
   exit 65
 fi
 
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/bbx-v9-selftest.XXXXXX")
+if [[ -n ${TMPDIR:-} ]]; then
+  scratch=$(mktemp -d "$TMPDIR/bbx-v9-selftest.XXXXXX")
+else
+  scratch=$(mktemp -d -t bbx-v9-selftest.XXXXXX)
+fi
 scratch=$(cd -- "$scratch" && pwd -P)
 cleanup() {
   chmod -R u+w "$scratch"
