@@ -175,7 +175,9 @@ async function startPanel(status, { navigator = {}, localPrefs = null, apis = {}
     sidecar: {
       async fetch(path, options) {
         const body = JSON.parse(options.body);
-        const reply = path === '/api/status' ? { ok: true, status } : apis[path](body);
+        const reply = path === '/api/status'
+          ? { ok: true, status: { repo_hash: 'repo_fixture', ...status } }
+          : apis[path](body);
         return { ok: true, json: async () => reply };
       },
     },
@@ -195,7 +197,7 @@ async function startPanel(status, { navigator = {}, localPrefs = null, apis = {}
 class RendererTests(unittest.TestCase):
     def node(self, script):
         result = subprocess.run(
-            ["node", "-e", NODE_SETUP + script, str(RENDERER)],
+            ["node", "-e", NODE_SETUP + NODE_DOM + script, str(RENDERER)],
             input=json.dumps(SAMPLE), capture_output=True, text=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -203,6 +205,8 @@ class RendererTests(unittest.TestCase):
     def test_renderer_loads_without_document(self):
         self.node("""
 assert.deepEqual(Object.keys(window), ['BBXAtlas']);
+assert.equal(typeof bbxAtlasModule, 'undefined');
+assert.equal(Object.hasOwn(globalThis, 'bbxAtlasModule'), false);
 assert.deepEqual(Object.keys(atlas).sort(), ['corridorCounts', 'exportHtml', 'render', 'trace']);
 assert.ok(Object.values(atlas).every((value) => typeof value === 'function'));
 """)
@@ -242,25 +246,7 @@ assert.deepEqual(atlas.corridorCounts({ layers: [], nodes: [], edges: [] }), [])
 
     def test_summary_reports_liveness_according_to_source_mode(self):
         self.node("""
-function createElement() {
-  return {
-    children: [], style: {}, classList: { toggle() {} },
-    get childElementCount() { return this.children.length; },
-    append(...children) { this.children.push(...children); },
-    replaceChildren(...children) { this.children = children; },
-    setAttribute() {}, addEventListener() {},
-  };
-}
-
-const root = createElement();
-root.ownerDocument = { createElement, createElementNS: createElement, createDocumentFragment: createElement };
-root.getBoundingClientRect = () => ({ width: 0 });
-
-function findSummary(element) {
-  if (element.className === 'bbx-atlas-summary') return element;
-  return element.children?.map(findSummary).find(Boolean);
-}
-
+const root = makeDocument().createElement('main');
 const verified = '4 层 · 12 个存活模块 · 15 条连线 · 已自动剪除 1 条失效登记';
 for (const [source_mode, expected] of [
   ['doc_only', '4 层 · 12 个文档登记（存活未核验） · 15 条连线'],
@@ -268,8 +254,116 @@ for (const [source_mode, expected] of [
   ['code_only', verified],
 ]) {
   atlas.render(root, { ...graph, source_mode });
-  assert.equal(findSummary(root)?.textContent, expected, source_mode);
+  const [summary] = findAll(root, (el) => el.className === 'bbx-atlas-summary');
+  assert.equal(summary?.textContent, expected, source_mode);
 }
+""")
+
+    def test_renderer_routes_wires_and_redraws_in_a_browser_like_vm(self):
+        self.node(r"""
+function atlasPage() {
+  let width = 680;
+  let observer;
+  const frames = new Map();
+  let nextFrame = 0;
+  const view = {
+    ResizeObserver: class {
+      constructor(callback) { observer = this; this.callback = callback; this.targets = []; }
+      observe(target) { this.targets.push(target); }
+      disconnect() { this.targets = []; }
+    },
+    requestAnimationFrame(callback) { frames.set(++nextFrame, callback); return nextFrame; },
+    cancelAnimationFrame(id) { frames.delete(id); },
+  };
+  const rect = (left, top, width, height) => ({ left, top, width, height, right: left + width, bottom: top + height });
+  function geometry(el) {
+    if (el === root || el.className === 'bbx-atlas-stage') return rect(20, 10, width, 310);
+    const isPill = el.classList.contains('bbx-atlas-pill');
+    const wrap = isPill ? el.parentElement : el;
+    const row = wrap.classList.contains('bbx-atlas-wrap') ? wrap.parentElement : wrap;
+    const layer = row.parentElement.children.indexOf(row);
+    const top = 10 + layer * 80;
+    if (isPill) {
+      const col = wrap.children.indexOf(el);
+      return rect(75 + col * (width - 64) / 4, top + 4, 84, 34);
+    }
+    if (el === row) return rect(20, top, width, 42);
+    return rect(66, top, width - 46, 42);
+  }
+  const document = makeDocument('<main id="atlas"></main>', view, geometry);
+  const root = document.getElementById('atlas');
+  const context = vm.createContext(view);
+  view.window = view;
+  view.document = document;
+  return {
+    context, root,
+    resize(nextWidth) {
+      width = nextWidth;
+      assert.deepEqual(observer.targets.map((el) => el.tagName), ['main', 'div']);
+      observer.callback();
+      observer.callback();
+      const [frame] = frames.values();
+      assert.equal(frames.size, 1);
+      frames.clear();
+      frame();
+    },
+  };
+}
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const page = atlasPage();
+vm.runInContext(source, page.context);
+assert.equal(vm.runInContext('window === globalThis', page.context), true);
+assert.equal(vm.runInContext('typeof bbxAtlasModule', page.context), 'undefined');
+assert.equal(Object.hasOwn(page.context, 'bbxAtlasModule'), false);
+const api = page.context.window.BBXAtlas;
+api.render(page.root, graph);
+
+const withClass = (root, cls) => findAll(root, (el) => el.classList.contains(cls));
+const wires = (root) => {
+  const [svg] = withClass(root, 'bbx-atlas-wires');
+  assert.equal(svg.namespaceURI, 'http://www.w3.org/2000/svg');
+  return findAll(svg.children[1], (el) => el.tagName === 'path');
+};
+const paths = (root) => wires(root).map((el) => el.getAttribute('d'));
+const initial = paths(page.root);
+assert.equal(initial.length, graph.edges.length);
+assert.ok(initial.every((d) => /^M [\d.]+ [\d.]+.* L [\d.]+ [\d.]+$/.test(d) && !d.includes('NaN')));
+assert.ok(initial.some((d) => d.includes(' Q ')));
+assert.ok(wires(page.root).every((el) => /url\(#bbx-atlas-marker-\d+-base\)/.test(el.getAttribute('marker-end'))));
+
+const pill = (label) => withClass(page.root, 'bbx-atlas-pill').find((el) => el.children[0].textContent === label);
+const panel = pill('bbx-control-panel');
+const switcher = pill('desktop-proxy-switcher');
+panel.events.get('click')({ stopPropagation() {} });
+assert.equal(panel.getAttribute('aria-pressed'), 'true');
+assert.ok(panel.classList.contains('focus'));
+assert.ok(switcher.classList.contains('dim'));
+assert.equal(withClass(page.root, 'bbx-atlas-focus-name')[0].textContent, 'bbx-control-panel');
+assert.ok(wires(page.root).some((el) => el.classList.contains('bbx-atlas-flow')));
+assert.ok(wires(page.root).some((el) => el.getAttribute('stroke') === 'var(--success)'));
+assert.ok(wires(page.root).some((el) => el.getAttribute('stroke') === 'var(--primary)'));
+
+switcher.events.get('mouseenter')();
+assert.ok(switcher.classList.contains('focus'));
+assert.equal(panel.getAttribute('aria-pressed'), 'true');
+switcher.events.get('mouseleave')();
+assert.ok(panel.classList.contains('focus'));
+const [shell] = withClass(page.root, 'bbx-atlas');
+shell.events.get('click')();
+assert.equal(panel.getAttribute('aria-pressed'), 'false');
+assert.deepEqual(paths(page.root), initial);
+
+page.resize(430);
+assert.ok(shell.classList.contains('bbx-atlas-narrow'));
+assert.equal(paths(page.root).length, initial.length);
+assert.notDeepEqual(paths(page.root), initial);
+
+const offline = atlasPage();
+const exportedScript = api.exportHtml(graph).match(/<script>([\s\S]*?)<\/script>/)[1];
+vm.runInContext(exportedScript, offline.context);
+assert.equal(vm.runInContext('typeof bbxAtlasModule', offline.context), 'undefined');
+assert.deepEqual(paths(offline.root), initial);
+assert.match(offline.root.children[0].textContent, /var\(--bbx-fs-scale, 1\)/);
 """)
 
     def test_export_is_self_contained_and_escapes_script_data(self):
@@ -277,7 +371,7 @@ for (const [source_mode, expected] of [
 const payload = '</script><script>throw "injected"</script> & <';
 graph.nodes[0].label = payload;
 const html = atlas.exportHtml(graph);
-assert.ok(html.includes('(' + bbxAtlasModule.toString() + ')()'));
+assert.match(html, /<script>\s*\(function bbxAtlasModule\(\) \{/);
 assert.ok(!html.includes(payload));
 assert.ok(html.includes('\\u003c/script>\\u003cscript>'));
 assert.match(html, /\\u003c"/);
@@ -447,6 +541,7 @@ async function liveClipboard(label, navigator) {
   const { document, timers } = await startPanel(status, { navigator });
   const [button] = findAll(document.getElementById('panel-cmds'),
     (el) => el.tagName === 'button' && el.textContent === label);
+  assert.ok(button, label);
   const toast = document.getElementById('toast');
   assert.match(readPanel('styles.css'), /\.toast\s*\{[^}]*user-select:\s*text/);
   return {
@@ -560,7 +655,13 @@ assert.match(document.getElementById('toast').textContent, /热请求首字节�
     def test_autopilot_route_and_live_switch(self):
         private_path = str(self.root / "live-atlas-input")
         other_workspace = self.root / "other workspace"
-        other_workspace.mkdir()
+        subprocess.run(["git", "init", "-q", str(other_workspace)], check=True, capture_output=True)
+        (other_workspace / "other.py").touch()
+        subprocess.run(["git", "-C", str(other_workspace), "add", "other.py"], check=True, capture_output=True)
+        (other_workspace / "ARCHITECTURE.md").write_text(
+            "| other | ready | Reads `other.py` | none | local |\n",
+            encoding="utf-8",
+        )
         other_plugin = self.root / "other-plugin"
         (other_plugin / "scripts").mkdir(parents=True)
         (other_plugin / "scripts" / "bbx_ctl.py").touch()
@@ -634,6 +735,7 @@ for (const [path, body] of [
 const other = post('/api/status', { workspaceUri: process.argv[5] }).status;
 assert.equal(other.paused, defaultPaused);
 assert.equal(other.autopilot, defaultAutopilot);
+assert.deepEqual(other.atlas_graph.nodes.map(({ label }) => label), ['other']);
 
 const elements = new Map();
 function createElement() {
@@ -790,8 +892,33 @@ assert.deepEqual(requests.find(({ path }) => path === '/api/toggle'), {
 workspaceUris[0] = process.argv[5];
 await tick(5000);
 assert.equal(atlasBadge.textContent, '--');
+assert.equal(graphs.at(-1), null);
+assert.equal(button.attributes.get('aria-pressed'), String(defaultAutopilot));
 await elements.get('refresh-btn').events.get('click')();
 assert.equal(atlasBadge.textContent, String(other.atlas_graph.nodes.length));
+assert.equal(graphs.at(-1).nodes[0].label, 'other');
+await elements.get('ws-toggle').events.get('click')();
+await click();
+const otherControls = requests.filter(({ path, body }) =>
+  ['/api/toggle', '/api/autopilot'].includes(path) && body.workspaceUri === process.argv[5]);
+assert.equal(otherControls.length, 2);
+assert.ok(otherControls.every(({ body }) => body.repo_hash === other.repo_hash));
+const toggledOther = post('/api/status', { workspaceUri: process.argv[5], include_atlas: false, include_speed: false });
+assert.equal(toggledOther.status.paused, !defaultPaused);
+assert.equal(toggledOther.status.autopilot, !defaultAutopilot);
+await elements.get('ws-toggle').events.get('click')();
+await click();
+const restoredOther = post('/api/status', { workspaceUri: process.argv[5], include_atlas: false, include_speed: false });
+assert.equal(restoredOther.status.paused, defaultPaused);
+assert.equal(restoredOther.status.autopilot, defaultAutopilot);
+assert.equal(lightStatus().status.paused, true);
+assert.equal(lightStatus().status.autopilot, false);
+
+workspaceUris[0] = workspaceUri;
+await tick(5000);
+assert.equal(atlasBadge.textContent, '--');
+await elements.get('refresh-btn').events.get('click')();
+assert.equal(graphs.at(-1).nodes[0].label, 'updated');
 """
         result = subprocess.run(
             ["node", "--experimental-vm-modules", "--input-type=module", "-e", script,

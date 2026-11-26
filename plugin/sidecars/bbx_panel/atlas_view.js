@@ -2,7 +2,7 @@
  * Blackbox atlas shared by the BBX Control sidecar, pane and standalone export.
  * Keep the implementation inside bbxAtlasModule so exportHtml can embed it.
  */
-function bbxAtlasModule() {
+(function bbxAtlasModule() {
   const svgNS = 'http://www.w3.org/2000/svg';
   const mounts = new WeakMap();
   let nextMarkerId = 0;
@@ -54,7 +54,7 @@ function bbxAtlasModule() {
       display: flex; flex: 0 0 auto; flex-direction: column; gap: 2px;
       min-width: 84px; max-width: min(200px, 100%); padding: 6px 10px;
       border-radius: 7px; border: 1px solid var(--border); background: var(--card);
-      text-align: left; color: var(--foreground);
+      font-family: inherit; text-align: left; color: var(--foreground);
       transition: opacity .16s ease, border-color .16s ease, box-shadow .16s ease;
     }
     .bbx-atlas-narrow .bbx-atlas-pill { padding-inline: 8px; }
@@ -587,5 +587,4 @@ window.BBXAtlas.render(document.getElementById('atlas'), ${data});
   }
 
   window.BBXAtlas = { render, exportHtml, trace, corridorCounts };
-}
-bbxAtlasModule();
+})();
