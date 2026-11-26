@@ -36,6 +36,7 @@ from guards.defaults import (
 from guards.policy import BBX_LOG_ROOT, REVIEW_SANDBOX_PREFIX, workspace_log_dir
 from guards.pool_approval import ApprovalPolicy, operation
 from telemetry_store import get_log_dir, to_outbound_allowlist_record
+from tests.pool_transport_fixture import Inbox, install
 
 POOL_LAUNCHER = """
 from contextlib import suppress
@@ -579,6 +580,42 @@ class TestPoolExecutableIdentity(unittest.TestCase):
 
 
 class TestPoolDrain(unittest.IsolatedAsyncioTestCase):
+    async def test_client_eof_interrupts_the_turn_and_releases_broker_state(self):
+        pool = bbx_codex_pool
+        config = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.object(pool, "config_revision", return_value=[]):
+            broker = pool.Broker(config, "codex", config)
+        sid, turn_id = str(uuid4()), "turn-1"
+        request = {"cwd": config, "role": "sol", "prompt": "Check disconnect", "session_id": sid}
+        turn_started = asyncio.Event()
+
+        async def rpc_call(method, params, **_):
+            if method == "thread/resume":
+                return {"thread": {"id": sid}}
+            if method == "turn/start":
+                turn_started.set()
+                return {"turn": {"id": turn_id}}
+            if method == "turn/interrupt":
+                broker.rpc.dispatch({"method": "turn/completed", "params": {
+                    "threadId": sid, "turn": {"id": turn_id, "status": "interrupted"},
+                }})
+            return {}
+
+        broker.rpc.call = AsyncMock(side_effect=rpc_call)
+        reader = asyncio.StreamReader()
+        running = asyncio.create_task(broker.run_turn(request, reader))
+        try:
+            await asyncio.wait_for(turn_started.wait(), 2)
+            self.assertEqual(broker.active, 1)
+        finally:
+            reader.feed_eof()
+            response = await asyncio.wait_for(running, 2)
+        self.assertEqual(response, {"status": 75, "anomaly_reason": "client_disconnect"})
+        self.assertEqual([entry.args[0] for entry in broker.rpc.call.await_args_list],
+                         ["thread/resume", "turn/start", "turn/interrupt", "thread/unsubscribe"])
+        with session_busy_lock(config, sid):
+            self.assertEqual((broker.active, broker.turns, broker.rpc.routes), (0, set(), {}))
+
     async def test_status_stop_run_does_not_fall_back_while_active_turns_drain(self):
         pool = bbx_codex_pool
         with tempfile.TemporaryDirectory() as directory:
@@ -611,6 +648,43 @@ class TestPoolDrain(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(pool.run_request(config, "codex", config, {}), response)
                 control.assert_called_once_with(config, "status")
                 connect.assert_not_called()
+
+
+class TestPoolTransport(unittest.IsolatedAsyncioTestCase):
+    async def test_inbox_exit_cancels_pending_handlers(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        started, cleaned = asyncio.Event(), asyncio.Event()
+
+        async def handler(reader, _):
+            await reader.readline()
+            try:
+                started.set()
+                await asyncio.Future()
+            finally:
+                cleaned.set()
+
+        async with asyncio.timeout(2):
+            async with Inbox(directory, handler):
+                (directory / "pending.request").write_text("{}\n")
+                await started.wait()
+        self.assertTrue(cleaned.is_set())
+
+    async def test_file_exchange_timeout_feeds_eof_to_the_handler(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        pool = Mock(STATE="state.json")
+        pool.read_json.return_value = {"token": "test-token"}
+        with patch.dict(os.environ, TEST_POOL_INBOX=str(directory)):
+            install(pool)
+        observed = asyncio.get_running_loop().create_future()
+
+        async def handler(reader, _):
+            request = json.loads(await reader.readline())
+            observed.set_result((request, await reader.read()))
+
+        async with Inbox(directory, handler):
+            with self.assertRaises(TimeoutError):
+                pool.socket_exchange(directory, {"action": "run"}, 0)
+            self.assertEqual(await asyncio.wait_for(observed, 2), ({"action": "run", "token": "test-token"}, b""))
 
 
 class TestReceiptGitStat(unittest.TestCase):
