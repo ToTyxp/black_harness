@@ -18,6 +18,7 @@
     statusSeq: 0,
     inFlightRefresh: null,
     inFlightLive: null,
+    atlasSnapshot: null,
     cache: {
       atlas: '',
       cmds: '',
@@ -218,7 +219,7 @@
       $('panel-' + k).classList.toggle('hidden', !active);
     });
     if (tab === 'speed') {
-      refreshSpeedLive().finally(scheduleLivePoll);
+      pollStatus().finally(scheduleLivePoll);
     } else {
       scheduleLivePoll();
     }
@@ -887,7 +888,7 @@
     const root = $('panel-atlas');
     const key = JSON.stringify(graph ?? null);
     if (key === state.cache.atlas && root.childElementCount > 0) return;
-    window.BBXAtlas.render(root, graph, { onExport: () => downloadAtlas(graph) });
+    window.BBXAtlas.render(root, graph, { onExport: graph ? () => downloadAtlas(graph) : undefined });
     state.cache.atlas = key;
   }
 
@@ -948,6 +949,9 @@
 
   function renderStatus(s) {
     if (!s) return;
+    if (!s.speed_metrics && state.status?.repo_hash === s.repo_hash) {
+      s = { ...s, speed_metrics: state.status.speed_metrics };
+    }
     state.status = s;
     const hasWs = Boolean(s.has_workspace);
     const isActive = hasWs && !s.paused;
@@ -984,10 +988,19 @@
     timerPill.className = 'pill ' + (s.timer_installed ? 'ok' : '');
     timerPill.title = 'SMTP: ' + (s.smtp_configured ? '已配' : '待填') + ' · API: ' + (s.api_configured ? '已配' : '本地兜底');
 
-    $('count-atlas').textContent = String(s.atlas_graph?.nodes.length ?? 0);
+    if (s.atlas_graph) {
+      state.atlasSnapshot = { repoHash: s.repo_hash, fingerprint: s.atlas_fingerprint };
+      $('count-atlas').textContent = String(s.atlas_graph.nodes.length);
+      renderAtlas(s.atlas_graph);
+    } else if (state.atlasSnapshot && state.atlasSnapshot.repoHash !== s.repo_hash) {
+      state.atlasSnapshot = null;
+      $('count-atlas').textContent = '0';
+      renderAtlas(null);
+    }
+    const atlasStale = hasWs && state.atlasSnapshot?.fingerprint !== s.atlas_fingerprint;
+    $('atlas-stale').classList.toggle('hidden', !atlasStale);
     $('count-cmds').textContent = String((s.slash_commands || []).length);
 
-    renderAtlas(s.atlas_graph);
     renderCommands(s.slash_commands || []);
     renderSpeed(s.speed_metrics);
     scheduleLivePoll();
@@ -1009,7 +1022,7 @@
           renderSpeedHistoryCard(merged);
           updateSparkLive(merged.live_turns);
           if (prevCount > 0 && Number(res.live.live_count) === 0) {
-            refreshStatus();
+            pollStatus();
           }
           return true;
         }
@@ -1026,13 +1039,19 @@
     return p;
   }
 
-  function refreshStatus() {
-    if (state.inFlightRefresh) return state.inFlightRefresh;
+  function refreshStatus({ includeAtlas = true, includeSpeed = true } = {}) {
+    const pending = state.inFlightRefresh;
+    if (pending) {
+      if ((includeAtlas && !pending.includeAtlas) || (includeSpeed && !pending.includeSpeed)) {
+        return pending.promise.then(() => refreshStatus({ includeAtlas, includeSpeed }));
+      }
+      return pending.promise;
+    }
     const reqSeq = ++state.statusSeq;
     const prefsSeq = state.prefsPending ? null : state.prefsSeq;
     const p = (async () => {
       try {
-        const res = await postApi('/api/status');
+        const res = await postApi('/api/status', { include_atlas: includeAtlas, include_speed: includeSpeed });
         if (!state.busy && state.statusSeq === reqSeq && res?.ok && res.status) {
           if (prefsSeq === state.prefsSeq) adoptServerPrefs(res.status.ui_prefs);
           renderStatus(res.status);
@@ -1043,14 +1062,17 @@
           $('ws-desc').textContent = '连接本地侧车失败，正在自动重试…';
         }
       } finally {
-        if (state.inFlightRefresh === p) {
-          state.inFlightRefresh = null;
-        }
+        state.inFlightRefresh = null;
       }
       return false;
     })();
-    state.inFlightRefresh = p;
+    state.inFlightRefresh = { promise: p, includeAtlas, includeSpeed };
     return p;
+  }
+
+  function pollStatus() {
+    if (!state.status) return refreshStatus();
+    return refreshStatus({ includeAtlas: false, includeSpeed: state.activeTab === 'speed' });
   }
 
   function setBusy(busy) {
@@ -1058,6 +1080,7 @@
     $('ws-toggle').disabled = busy || !state.status?.has_workspace;
     $('autopilot-toggle').disabled = busy || !state.status?.has_workspace;
     $('refresh-btn').disabled = busy;
+    $('atlas-stale').disabled = busy;
   }
 
   function showWorkspaceControlError(res, fallback) {
@@ -1111,6 +1134,10 @@
   $('refresh-btn').addEventListener('click', async () => {
     if (await refreshStatus()) showToast('已刷新实时状态');
   });
+  $('atlas-stale').addEventListener('click', async () => {
+    if (await refreshStatus()) showToast('已刷新黑盒地图');
+    else showToast('黑盒地图刷新失败');
+  });
 
   $('prefs-btn').addEventListener('click', () => {
     const panel = $('prefs-panel');
@@ -1151,7 +1178,7 @@
     if (state.statusTimer) clearTimeout(state.statusTimer);
     state.statusTimer = setTimeout(async () => {
       if (!document.hidden && !state.busy && !state.netTesting) {
-        await refreshStatus();
+        await pollStatus();
       }
       scheduleStatusPoll();
     }, POLL_MS);

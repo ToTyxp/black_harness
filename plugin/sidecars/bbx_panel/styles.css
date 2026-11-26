@@ -507,6 +507,14 @@ body {
   color: var(--bbx-amber);
 }
 
+.atlas-stale:not(:disabled) {
+  cursor: pointer;
+}
+
+.atlas-stale:hover:not(:disabled) {
+  background: var(--bbx-secondary);
+}
+
 .pill.fail {
   color: var(--bbx-red);
 }

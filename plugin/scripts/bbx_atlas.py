@@ -23,7 +23,7 @@ from urllib.parse import quote
 
 import bbx_schema
 import telemetry_store
-from atlas_rows import parse_architecture_rows
+from atlas_rows import ARCHITECTURE, LEGACY_ATLAS, parse_architecture_rows
 from guards import git_fence, policy
 from guards.defaults import ATLAS_DISPLAY_TEXT_LIMIT, ATLAS_MAX_NODES as MAX_NODES
 
@@ -1098,8 +1098,7 @@ def _build_graph(root, parsed_rows, scan):
 def _cache_path(root, *, read_only=False):
     try:
         if read_only:
-            location = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip() or policy.BBX_CONFIG_ROOT
-            config = Path(location).expanduser().resolve()
+            config = Path(policy.workspace_config_dir())
         else:
             config = Path(bbx_schema.get_config_dir()).resolve()
         directory = config / "atlas_names"
@@ -1108,6 +1107,34 @@ def _cache_path(root, *, read_only=False):
         return directory / (telemetry_store.hash_repo(str(root)) + ".json")
     except (OSError, RuntimeError, ValueError):
         return None
+
+
+def _regular_mtime(path):
+    if path is not None:
+        try:
+            metadata = path.lstat()
+            if stat.S_ISREG(metadata.st_mode):
+                return metadata.st_mtime_ns
+        except OSError:
+            pass
+    return None
+
+
+def atlas_fingerprint(workspace: str) -> str:
+    """Fingerprint Atlas inputs visible without reading the graph or scanning source."""
+    if not workspace:
+        return ""
+    root = Path(workspace).expanduser().resolve()
+    head = _git(root, "rev-parse", "--verify", "HEAD") or b""
+    index_name = _git(root, "rev-parse", "--git-path", "index")
+    index = root / os.fsdecode(index_name.removesuffix(b"\n")) if index_name else None
+    legacy = root / LEGACY_ATLAS
+    paths = (
+        root / ARCHITECTURE, None if legacy.parent.is_symlink() else legacy, index,
+        _cache_path(root, read_only=True),
+    )
+    mtimes = [_regular_mtime(path) for path in paths]
+    return hashlib.sha256(head + json.dumps(mtimes).encode("ascii")).hexdigest()
 
 
 def _valid_name(entry, root):

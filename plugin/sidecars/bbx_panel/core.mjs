@@ -126,6 +126,8 @@ export function handleStatus(data = {}, fallbackConv = '') {
     const convId = resolveConvId(data, fallbackConv);
     const args = ws ? ['status', '--workspace', ws] : ['status', '--no-workspace'];
     if (convId) args.push('--conversation-id', convId);
+    if (data?.include_atlas === false) args.push('--no-atlas');
+    if (data?.include_speed === false) args.push('--no-speed');
     const status = runBbxCtl(args);
     delete status.atlas_modules;
     return { ok: true, status };
@@ -150,12 +152,9 @@ function runWorkspaceControl(data, fallbackConv, args, failureCode) {
 export function handleToggle(data = {}, fallbackConv = '') {
   const mode = String(data?.mode || '').trim();
   if (mode !== 'paused' && mode !== 'active') return { ok: false, error: 'INVALID_MODE' };
-  const args = [mode === 'paused' ? 'pause' : 'resume'];
-  const convId = resolveConvId(data, fallbackConv);
-  if (convId) args.push('--conversation-id', convId);
+  const args = [mode === 'paused' ? 'pause' : 'resume', '--no-atlas', '--no-speed'];
   const reply = runWorkspaceControl(data, fallbackConv, args, 'TOGGLE_FAILED');
   if (!reply.ok) return reply;
-  delete reply.result.atlas_modules;
   return { ok: true, status: reply.result };
 }
 

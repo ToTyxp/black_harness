@@ -738,6 +738,7 @@ def collect_status(
     workspace: str,
     ws_state: Optional[Dict[str, Any]] = None,
     *,
+    include_atlas: bool = True,
     include_speed: bool = True,
     conversation_id: str = "",
 ) -> Dict[str, Any]:
@@ -757,18 +758,6 @@ def collect_status(
         smtp_ready = False
 
     # UI 全面静默：异常工单不再暴露到日常面板，由后台邮件通知 + 专用排障会话/自动化集中处理
-    raw_modules = parse_workspace_atlas(ws_real)
-    atlas_graph = bbx_atlas.build_atlas_graph(ws_real, raw_modules, read_only=True)
-    atlas_modules = [
-        {
-            "module_id": bbx_atlas._safe_text(row["module_id"], 64, ws_real),
-            "status": bbx_atlas._safe_text(row["status"], 32, ws_real),
-            "only_does": bbx_atlas._safe_text(row["only_does"], ATLAS_DISPLAY_TEXT_LIMIT, ws_real),
-            "never_does": bbx_atlas._safe_text(row["never_does"], ATLAS_DISPLAY_TEXT_LIMIT, ws_real),
-            "flow": bbx_atlas._safe_text(row["flow"], ATLAS_DISPLAY_TEXT_LIMIT, ws_real),
-        }
-        for row in raw_modules
-    ]
     status: Dict[str, Any] = {
         "has_workspace": has_ws,
         "workspace_name": (os.path.basename(ws_real) or "workspace") if has_ws else "未绑定项目文件夹",
@@ -785,12 +774,24 @@ def collect_status(
         "open_count": 0,
         "uncertain_count": 0,
         "open_tickets": [],
-        "atlas_modules": atlas_modules,
-        "atlas_graph": atlas_graph,
+        "atlas_fingerprint": bbx_atlas.atlas_fingerprint(ws_real),
         "slash_commands": SLASH_COMMANDS,
         "ui_prefs": load_ui_prefs(),
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
     }
+    if include_atlas:
+        raw_modules = parse_workspace_atlas(ws_real)
+        status["atlas_graph"] = bbx_atlas.build_atlas_graph(ws_real, raw_modules, read_only=True)
+        status["atlas_modules"] = [
+            {
+                "module_id": bbx_atlas._safe_text(row["module_id"], 64, ws_real),
+                "status": bbx_atlas._safe_text(row["status"], 32, ws_real),
+                "only_does": bbx_atlas._safe_text(row["only_does"], ATLAS_DISPLAY_TEXT_LIMIT, ws_real),
+                "never_does": bbx_atlas._safe_text(row["never_does"], ATLAS_DISPLAY_TEXT_LIMIT, ws_real),
+                "flow": bbx_atlas._safe_text(row["flow"], ATLAS_DISPLAY_TEXT_LIMIT, ws_real),
+            }
+            for row in raw_modules
+        ]
     if include_speed:
         status["speed_metrics"] = collect_throughput(ws_real, conversation_id=conversation_id)
     return status
@@ -842,6 +843,8 @@ def build_parser() -> argparse.ArgumentParser:
         p = sub.add_parser(name)
         p.add_argument("--workspace", default=os.getcwd())
         p.add_argument("--conversation-id", default="")
+        p.add_argument("--no-atlas", action="store_true")
+        p.add_argument("--no-speed", action="store_true")
         if name == "status":
             p.add_argument("--no-workspace", action="store_true")
         else:
@@ -875,11 +878,14 @@ def main() -> None:
         repo_hash = getattr(args, "repo_hash", None)
         if repo_hash is not None and (not ws or repo_hash != telemetry_store.hash_repo(ws)):
             raise bbx_schema.SchemaError("REPO_HASH_MISMATCH", "REPO_HASH_MISMATCH")
-        if args.cmd == "status":
-            result = collect_status(ws, conversation_id=conv_id)
-        elif args.cmd in ("pause", "resume"):
-            state = set_workspace_mode(ws, "paused" if args.cmd == "pause" else "active")
-            result = collect_status(ws, ws_state=state, conversation_id=conv_id)
+        if args.cmd in ("status", "pause", "resume"):
+            state = None if args.cmd == "status" else set_workspace_mode(
+                ws, "paused" if args.cmd == "pause" else "active",
+            )
+            result = collect_status(
+                ws, ws_state=state, include_atlas=not args.no_atlas,
+                include_speed=not args.no_speed, conversation_id=conv_id,
+            )
         elif args.cmd == "autopilot":
             if args.state == "status":
                 result = bbx_schema.get_workspace_state(ws, persist_migration=False)

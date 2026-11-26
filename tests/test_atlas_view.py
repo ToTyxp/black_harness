@@ -228,7 +228,7 @@ class PaneSnapshotTests(unittest.TestCase):
         )
         script = r"""
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { SourceTextModule, SyntheticModule, runInNewContext } from 'node:vm';
 
 const pages = new Map();
@@ -313,16 +313,30 @@ function createElement() {
 }
 for (const [, id] of pages.get('/')().matchAll(/\bid="([^"]+)"/g)) elements.set(id, createElement());
 const requests = [];
+const timers = new Map();
+const graphs = [];
+let releasePrefs;
+function tick(delay) {
+  const callback = timers.get(delay);
+  assert.equal(typeof callback, 'function');
+  timers.delete(delay);
+  return callback();
+}
 runInNewContext(routes.get('/app.js').handler().body, {
   document: { documentElement: createElement(), getElementById: (id) => elements.get(id), createElement },
-  location: { search: '' }, URLSearchParams, setTimeout() {}, clearTimeout() {},
+  location: { search: '' }, URLSearchParams,
+  setTimeout(callback, delay) { timers.set(delay, callback); return delay; },
+  clearTimeout(delay) { timers.delete(delay); },
   window: {
-    BBXAtlas: { render() {} },
+    BBXAtlas: { render(_root, graph) { graphs.push(graph); } },
     sidecar: {
       workspaceUris: [workspaceUri],
       async fetch(path, options) {
         const body = JSON.parse(options.body);
         requests.push({ path, method: options.method, body });
+        if (path === '/api/prefs' && body.prefs.font_size === 15) {
+          await new Promise((resolve) => { releasePrefs = resolve; });
+        }
         return { ok: true, json: async () => post(path, body) };
       },
     },
@@ -333,6 +347,46 @@ const button = elements.get('autopilot-toggle');
 assert.equal(button.disabled, false);
 assert.equal(button.attributes.get('aria-pressed'), String(defaultAutopilot));
 assert.equal(button.classList.contains('on'), defaultAutopilot && !defaultPaused);
+const stale = elements.get('atlas-stale');
+assert.ok(stale.classList.contains('hidden'));
+const initialGraphCount = graphs.length;
+await tick(5000);
+assert.equal(requests.at(-1).body.include_atlas, false);
+assert.equal(requests.at(-1).body.include_speed, false);
+assert.ok(stale.classList.contains('hidden'));
+writeFileSync(new URL('ARCHITECTURE.md', workspaceUri + '/'),
+              '| updated | ready | Reads `worker.py` | none | local |\n');
+await tick(5000);
+assert.equal(graphs.length, initialGraphCount);
+assert.ok(!stale.classList.contains('hidden'));
+await stale.events.get('click')();
+assert.equal(requests.at(-1).body.include_atlas, true);
+assert.equal(graphs.at(-1).nodes[0].label, 'updated');
+assert.ok(stale.classList.contains('hidden'));
+
+const light = post('/api/status', { workspaceUri, include_atlas: false, include_speed: false }).status;
+assert.equal(Object.hasOwn(light, 'atlas_graph'), false);
+assert.equal(Object.hasOwn(light, 'speed_metrics'), false);
+assert.equal(typeof light.atlas_fingerprint, 'string');
+
+const size = elements.get('prefs-size');
+const saveSize = size.events.get('input');
+size.value = '15';
+saveSize();
+tick(400);
+await new Promise(setImmediate);
+assert.equal(typeof releasePrefs, 'function');
+size.value = '16';
+saveSize();
+tick(400);
+await new Promise(setImmediate);
+const prefsWrites = () => requests.filter(({ path }) => path === '/api/prefs');
+assert.equal(prefsWrites().length, 1);
+releasePrefs();
+await new Promise(setImmediate);
+assert.deepEqual(prefsWrites().map(({ body }) => body.prefs.font_size), [15, 16]);
+assert.equal(post('/api/prefs', {}).prefs.font_size, 16);
+
 assert.equal(autopilot('off').autopilot, false);
 assert.equal(post('/api/toggle', { workspaceUri, mode: 'active', repo_hash }).status.paused, false);
 await elements.get('refresh-btn').events.get('click')();

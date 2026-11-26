@@ -616,6 +616,42 @@ raise RuntimeError("source must never execute")
         self.assertEqual(self.cache().read_bytes(), original)
         self.assertFalse(self.cache().with_suffix(".lock").exists())
 
+    def test_lightweight_status_fingerprints_head_and_mtimes_without_building_atlas(self):
+        workspace = str(self.workspace)
+        with patch.object(bbx_ctl, "check_timer_installed", return_value=False), \
+             patch.object(bbx_ctl, "parse_workspace_atlas") as parse_rows, \
+             patch.object(bbx_atlas, "build_atlas_graph") as build_graph:
+            def status():
+                return bbx_ctl.collect_status(workspace, include_atlas=False, include_speed=False)
+
+            initial = status()
+            self.assertNotIn("atlas_graph", initial)
+            self.assertNotIn("atlas_modules", initial)
+            self.assertNotIn("speed_metrics", initial)
+            self.assertEqual(status()["atlas_fingerprint"], initial["atlas_fingerprint"])
+
+            self.track({"worker.py": ""})
+            staged = status()["atlas_fingerprint"]
+            self.assertNotEqual(staged, initial["atlas_fingerprint"])
+            tree = self.git("write-tree").decode().strip()
+            before_commit = status()["atlas_fingerprint"]
+            commit = self.git(
+                "-c", "user.name=Atlas Test", "-c", "user.email=atlas@example.invalid",
+                "commit-tree", tree, "-m", "Atlas fixture",
+            ).decode().strip()
+            self.git("update-ref", "HEAD", commit)
+            committed = status()["atlas_fingerprint"]
+            self.assertNotEqual(committed, before_commit)
+
+            doc = self.write("ARCHITECTURE.md", "| fixture | code | none | local |\n")
+            with_doc = status()["atlas_fingerprint"]
+            self.assertNotEqual(with_doc, committed)
+            mtime = doc.stat().st_mtime_ns + 1_000_000_000
+            os.utime(doc, ns=(mtime, mtime))
+            self.assertNotEqual(status()["atlas_fingerprint"], with_doc)
+            parse_rows.assert_not_called()
+            build_graph.assert_not_called()
+
     def test_timer_probe_accepts_an_overridden_config_directory(self):
         with patch.dict(os.environ, CODEX_BLACKBOX_SELFTEST="0"), \
              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
