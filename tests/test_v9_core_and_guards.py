@@ -745,6 +745,23 @@ class GitFenceTests(RepoFixture):
         )
         self.assertTrue(allowed["ok"], allowed)
 
+    def test_check_staged_rejects_scope_without_protected(self):
+        (self.repo / "source.txt").write_text("staged change\n")
+        git(self.repo, "add", "source.txt")
+        scope = {"allowed": ["source.txt"]}
+        scope_path = self.root / "scope.json"
+        scope_path.write_text(json.dumps(scope))
+        with self.assertRaises(git_fence.SchemaError) as raised:
+            git_fence.validate_scope(scope)
+        self.assertEqual(raised.exception.code, "BAD_DISPATCH_SCOPE")
+
+        result = subprocess.run([
+            sys.executable, "-B", str(PLUGIN / "scripts/bbx_schema.py"), "check-staged",
+            "--git-dir", str(self.repo / ".git"), "--work-tree", str(self.repo), "--scope-json", str(scope_path),
+        ], capture_output=True, text=True)
+        self.assertEqual(result.returncode, raised.exception.exit_code, result.stderr)
+        self.assertIn("BAD_DISPATCH_SCOPE:", result.stderr)
+
     def test_trailer_block_idempotence_and_duplicates(self):
         ids = {"run_id": "run123", "slice_id": "slice", "round_id": "r2"}
         body = card("slice", "BBX-Round: quoted from r1\n")

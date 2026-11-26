@@ -577,8 +577,6 @@ def _cmd_check_staged(args: argparse.Namespace) -> int:
     git = ["git", f"--git-dir={args.git_dir}", f"--work-tree={args.work_tree}"]
     with open(args.scope_json, encoding="utf-8") as scope_file:
         scope = json.load(scope_file)
-    if isinstance(scope, dict):
-        scope.setdefault("protected", [])
     validate_scope(scope)
     raw = subprocess.check_output([*git, "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z"])
     if not raw:
