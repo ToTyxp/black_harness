@@ -1,6 +1,7 @@
 """Exercise V9 ledger, Git object flow, Seatbelt verification, and host approval."""
 
 import copy
+import errno
 import json
 import os
 from pathlib import Path
@@ -884,6 +885,18 @@ class GitFenceTests(RepoFixture):
 
 
 class WorkspaceFlagTests(RepoFixture):
+    def run_autopilot(self, workspace, state):
+        return subprocess.run([
+            sys.executable, "-B", str(PLUGIN / "runtime/bbx.py"), "autopilot", str(workspace), "--state", state,
+        ], capture_output=True, text=True)
+
+    def state_with_two_workspaces(self):
+        other = self.root / "other"
+        other.mkdir()
+        bbx_schema.set_workspace_autopilot(str(self.repo), True)
+        bbx_schema.set_workspace_autopilot(str(other), False)
+        return self.config / "workspace_state.json"
+
     def test_implicit_defaults_avoid_git_even_after_migration(self):
         path = self.config / "workspace_state.json"
         workspace = str(self.repo)
@@ -921,9 +934,114 @@ class WorkspaceFlagTests(RepoFixture):
         bbx_schema.set_workspace_pause(child, False)
         self.assertTrue(policy.is_workspace_autopilot_fast(child))
 
+    def test_primary_entry_wins_over_conflicting_subdirectory_and_linked_entries(self):
+        linked = self.root / "linked checkout"
+        git(self.repo, "worktree", "add", "--detach", str(linked))
+        subdir, linked_subdir = self.repo / "src", linked / "src"
+        subdir.mkdir()
+        linked_subdir.mkdir()
+        paths = [str(path) for path in (subdir, linked, linked_subdir)]
+        snapshot = self.config / "workspace_state.json"
+        for primary, legacy in (
+            ({"paused": False, "autopilot": True}, {"paused": True, "autopilot": False}),
+            ({"paused": True, "autopilot": True}, {"paused": False, "autopilot": True}),
+            ({"paused": False, "autopilot": False}, {"paused": False, "autopilot": True}),
+        ):
+            entries = dict.fromkeys(paths, legacy)
+            entries[str(self.repo)] = primary
+            snapshot.write_text(json.dumps({"workspaces": entries}))
+            for workspace in paths:
+                with self.subTest(workspace=workspace, primary=primary):
+                    self.assertEqual(bbx_schema.workspace_root(workspace), str(self.repo))
+                    result = self.run_autopilot(workspace, "status")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    state = json.loads(result.stdout)
+                    self.assertIs(state["paused"], primary["paused"])
+                    self.assertIs(state["autopilot"], primary["autopilot"])
+                    self.assertIs(policy.is_workspace_paused_fast(workspace), state["paused"])
+                    self.assertIs(policy.is_workspace_autopilot_fast(workspace),
+                                  state["autopilot"] and not state["paused"])
+            self.assertEqual(json.loads(snapshot.read_text())["workspaces"], entries)
+
+    def test_legacy_subdirectory_setting_is_preserved_when_updating_primary(self):
+        subdir = self.repo / "src"
+        subdir.mkdir()
+        path = self.config / "workspace_state.json"
+        entry = {"mode": "paused", "autopilot": False}
+        path.write_text(json.dumps({"workspaces": {str(subdir): entry}}))
+        state = bbx_schema.get_workspace_state(str(subdir), persist_migration=False)
+        self.assertTrue(state["paused"])
+        self.assertFalse(state["autopilot"])
+        self.assertTrue(policy.is_workspace_paused_fast(str(subdir)))
+        self.assertFalse(policy.is_workspace_autopilot_fast(str(subdir)))
+
+        bbx_schema.set_workspace_pause(str(subdir), False)
+        entries = json.loads(path.read_text())["workspaces"]
+        self.assertEqual(entries[str(subdir)], entry)
+        self.assertFalse(entries[str(self.repo)]["paused"])
+        self.assertIs(entries[str(self.repo)]["autopilot"], False)
+        self.assertFalse(policy.is_workspace_autopilot_fast(str(subdir)))
+
+    def test_corrupt_snapshot_rejects_autopilot_off_and_preserves_bytes(self):
+        path = self.state_with_two_workspaces()
+        original = path.read_bytes()
+        invalid_entry = json.loads(original)
+        invalid_entry["workspaces"][str(self.root / "other")] = None
+        for content in (original[:-2], json.dumps(invalid_entry).encode()):
+            with self.subTest(content=content):
+                path.write_bytes(content)
+                result = self.run_autopilot(self.repo, "off")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("WORKSPACE_STATE_CORRUPT:", json.loads(result.stdout)["detail"])
+                self.assertEqual(path.read_bytes(), content)
+
+    def test_unreadable_snapshot_rejects_autopilot_off_and_preserves_both_workspaces(self):
+        path = self.state_with_two_workspaces()
+        original = path.read_bytes()
+        path.chmod(0o000)
+        self.addCleanup(path.chmod, 0o600)
+        if os.access(path, os.R_OK):
+            # A privileged test process can read mode 000. Force the same open error there.
+            open_file = os.open
+
+            def open_denied(name, *args, **kwargs):
+                if name == str(path):
+                    raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), name)
+                return open_file(name, *args, **kwargs)
+
+            self.enterContext(patch.object(policy.os, "open", side_effect=open_denied))
+        with self.assertRaises(bbx_schema.SchemaError) as raised:
+            bbx_schema.set_workspace_autopilot(str(self.repo), False)
+        self.assertEqual(raised.exception.code, "WORKSPACE_STATE_UNREADABLE")
+        self.assertFalse(policy.is_workspace_paused_fast(str(self.repo)))
+        self.assertFalse(policy.is_workspace_autopilot_fast(str(self.repo)))
+        path.chmod(0o600)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_autopilot_status_reads_snapshot_without_locks_in_read_only_repo(self):
+        git_dir = self.repo / ".git"
+        mode = git_dir.stat().st_mode & 0o777
+        git_dir.chmod(0o555)
+        self.addCleanup(git_dir.chmod, mode)
+        path = self.config / "workspace_state.json"
+        path.write_text(json.dumps({"workspaces": {str(self.repo): {"autopilot": False}}}))
+        original = path.read_bytes()
+
+        result = self.run_autopilot(self.repo, "status")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIs(json.loads(result.stdout)["autopilot"], False)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse((self.config / ".workspace_state.lock").exists())
+        self.assertFalse((git_dir / "gate-receipts").exists())
+
+        bbx_schema.get_workspace_state(str(self.repo), persist_migration=True)
+        bbx_schema.set_workspace_autopilot(str(self.repo), True)
+        self.assertTrue((self.config / ".workspace_state.lock").is_file())
+        self.assertFalse((git_dir / "gate-receipts").exists())
+
     def test_corrupt_state_disables_fast_flags_without_git(self):
         path = self.config / "workspace_state.json"
-        for content in ("{", "[]", '{"workspaces": []}', '{"workspaces": {"entry": null}}'):
+        for content in ("{", "[]", "{}", '{"workspaces": []}', '{"workspaces": {"entry": null}}'):
             with self.subTest(content=content), patch.object(policy.subprocess, "run") as run:
                 path.write_text(content)
                 self.assertFalse(policy.is_workspace_paused_fast(str(self.repo)))

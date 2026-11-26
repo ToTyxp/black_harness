@@ -26,7 +26,7 @@ if PLUGIN_ROOT not in sys.path:
 
 from guards.defaults import resolve_entry_autopilot, resolve_entry_paused
 from guards.git_fence import HEX40_RE, SchemaError, _cmd_check_staged, _is_ancestor, stamp_round_trailers
-from guards.policy import BBX_CONFIG_ROOT
+from guards.policy import read_workspace_state, resolve_workspace_entry, workspace_config_dir, workspace_root
 
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -43,11 +43,7 @@ DEFAULT_CARBON_NAME = "BBX Carbon"
 DEFAULT_CARBON_EMAIL = "carbon@bbx.local"
 
 def get_config_dir() -> str:
-    override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
-    if override:
-        p = os.path.realpath(os.path.expanduser(override))
-    else:
-        p = os.path.realpath(os.path.expanduser(BBX_CONFIG_ROOT))
+    p = workspace_config_dir()
     os.makedirs(p, mode=0o700, exist_ok=True)
     try:
         os.chmod(p, 0o700)
@@ -95,16 +91,6 @@ def _worktree_records(repo_dir: str) -> List[Tuple[str, str]]:
         if b"worktree" in fields:
             records.append((os.path.realpath(os.fsdecode(fields[b"worktree"])), os.fsdecode(fields.get(b"branch", b""))))
     return records
-
-
-def workspace_root(workspace: str) -> str:
-    """Identify the primary worktree for a checkout, or resolve a plain folder."""
-    ws_real = os.path.realpath(os.path.expanduser(workspace))
-    if _repo_common_git(ws_real):
-        records = _worktree_records(ws_real)
-        if records:
-            return records[0][0]
-    return ws_real
 
 
 def require_direct_branch(repo_dir: str, ref: str) -> None:
@@ -240,21 +226,19 @@ def acquire_shared_locks(workspace_or_repo: str = "") -> Iterator[None]:
 
 
 def _load_state_unlocked() -> Dict[str, Any]:
-    st_path = os.path.join(get_config_dir(), "workspace_state.json")
-    if not os.path.isfile(st_path):
-        return {"workspaces": {}}
+    path = os.path.join(workspace_config_dir(), "workspace_state.json")
     try:
-        with open(st_path, "r", encoding="utf-8") as f:
-            loaded = json.load(f)
-        if isinstance(loaded, dict) and isinstance(loaded.get("workspaces"), dict):
-            return loaded
-    except Exception:
-        pass
-    return {"workspaces": {}}
+        return read_workspace_state(path)
+    except OSError as exc:
+        code = "WORKSPACE_STATE_UNREADABLE"
+        raise SchemaError(code, f"{code}: {exc}") from exc
+    except (ValueError, RecursionError) as exc:
+        code = "WORKSPACE_STATE_CORRUPT"
+        raise SchemaError(code, f"{code}: {path}: {exc}") from exc
 
 
 def _save_state_unlocked(data: Dict[str, Any]) -> None:
-    st_path = os.path.join(get_config_dir(), "workspace_state.json")
+    st_path = os.path.join(workspace_config_dir(), "workspace_state.json")
     _atomic_write_json(st_path, data)
 
 
@@ -268,23 +252,29 @@ def _git_ref_oid(git_target: str, ref: str, is_bare: bool = False) -> str:
 
 
 def _workspace_state_unlocked(
-    ws_real: str, *, paused: Optional[bool] = None, autopilot: Optional[bool] = None, persist: bool = False,
+    workspace: str, *, paused: Optional[bool] = None, autopilot: Optional[bool] = None,
+    toggle_autopilot: bool = False, persist: bool = False,
 ) -> Dict[str, Any]:
     data = _load_state_unlocked()
-    raw = data["workspaces"].get(ws_real)
+    workspaces = data["workspaces"]
+    if not workspaces and paused is None and autopilot is None and not toggle_autopilot:
+        return normalize_workspace_entry(None, workspace)
+    ws_real, raw = resolve_workspace_entry(workspace, workspaces)
     state = normalize_workspace_entry(raw, ws_real)
     if paused is not None:
         mode = "paused" if paused else "active"
         state.update(paused=paused, workspace_mode=mode, effective_mode=mode)
+    if toggle_autopilot:
+        autopilot = not state["autopilot"]
     if autopilot is not None:
         state["autopilot"] = bool(autopilot)
     stored = state.copy()
     # Pause changes and migrations keep an implicit Autopilot setting tied to the default.
     if autopilot is None and (not isinstance(raw, dict) or "autopilot" not in raw):
         del stored["autopilot"]
-    if paused is not None or autopilot is not None or (persist and raw is not None and raw != stored):
+    if paused is not None or autopilot is not None or (persist and raw is not None and workspaces.get(ws_real) != stored):
         state["updated_at"] = stored["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
-        data["workspaces"][ws_real] = stored
+        workspaces[ws_real] = stored
         _save_state_unlocked(data)
     return state
 
@@ -294,27 +284,24 @@ def get_workspace_state(workspace: str, persist_migration: bool = True) -> Dict[
         state = normalize_workspace_entry(None, "")
         state.update(workspace_mode="unscoped", effective_mode="unscoped", governance_mode="unscoped")
         return state
-    ws_real = workspace_root(workspace)
-    with acquire_shared_locks(ws_real):
-        return _workspace_state_unlocked(ws_real, persist=persist_migration)
+    if not persist_migration:
+        return _workspace_state_unlocked(workspace)
+    with acquire_shared_locks():
+        return _workspace_state_unlocked(workspace, persist=True)
 
 
 def set_workspace_pause(workspace: str, paused: bool) -> Dict[str, Any]:
     if not workspace:
         return get_workspace_state("")
-    ws_real = workspace_root(workspace)
-    with acquire_shared_locks(ws_real):
-        return _workspace_state_unlocked(ws_real, paused=bool(paused))
+    with acquire_shared_locks():
+        return _workspace_state_unlocked(workspace, paused=bool(paused))
 
 
 def set_workspace_autopilot(workspace: str, autopilot: Optional[bool] = None) -> Dict[str, Any]:
     if not workspace:
         return get_workspace_state("")
-    ws_real = workspace_root(workspace)
-    with acquire_shared_locks(ws_real):
-        current = _workspace_state_unlocked(ws_real, persist=False)
-        target = (not current["autopilot"]) if autopilot is None else bool(autopilot)
-        return _workspace_state_unlocked(ws_real, autopilot=target)
+    with acquire_shared_locks():
+        return _workspace_state_unlocked(workspace, autopilot=autopilot, toggle_autopilot=autopilot is None)
 
 
 # ---------------------------------------------------------------------------

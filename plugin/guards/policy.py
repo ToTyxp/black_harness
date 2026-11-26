@@ -160,46 +160,59 @@ def _common_workspace(workspace: str) -> str:
     return os.path.realpath(os.fsdecode(first[len(prefix):])) if first.startswith(prefix) else workspace
 
 
-def _read_workspace_entries() -> dict:
+def workspace_root(workspace: str) -> str:
+    """Identify the primary worktree for a checkout, or resolve a plain folder."""
+    return _common_workspace(os.path.realpath(os.path.expanduser(workspace)))
+
+
+def resolve_workspace_entry(workspace: str, workspaces: dict) -> Tuple[str, Optional[dict]]:
+    ws_real = os.path.realpath(os.path.expanduser(workspace))
+    primary = _common_workspace(ws_real)
+    # The exact path can still carry a legacy setting if the primary has no entry.
+    return primary, workspaces.get(primary, workspaces.get(ws_real))
+
+
+def workspace_config_dir() -> str:
     cfg_override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
-    cfg_dir = os.path.realpath(os.path.expanduser(cfg_override or BBX_CONFIG_ROOT))
-    st_path = os.path.join(cfg_dir, "workspace_state.json")
+    return os.path.realpath(os.path.expanduser(cfg_override or BBX_CONFIG_ROOT))
+
+
+def read_workspace_state(path: str) -> dict:
+    """Read one atomic snapshot and validate its envelope and entries."""
     try:
-        if not stat.S_ISREG(os.stat(st_path).st_mode):
-            raise ValueError("Workspace state is not a regular file")
-        with open(st_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except FileNotFoundError:
-        return {}
-    workspaces = data.get("workspaces", {}) if isinstance(data, dict) else None
+        return {"workspaces": {}}
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Workspace state is not a regular file")
+        with open(fd, encoding="utf-8", closefd=False) as stream:
+            data = json.load(stream)
+    finally:
+        os.close(fd)
+    workspaces = data.get("workspaces") if isinstance(data, dict) else None
     if not isinstance(workspaces, dict) or any(not isinstance(entry, dict) for entry in workspaces.values()):
         raise ValueError("Invalid workspace state entries")
-    return workspaces
+    return data
 
 
-def _resolve_workspace_flag(workspace, key_check, resolver, default):
+def _resolve_workspace_flag(workspace, resolver, default):
     """Consult the primary worktree only when some entry overrides the default."""
     if not workspace:
         return False
     try:
-        workspaces = _read_workspace_entries()
+        path = os.path.join(workspace_config_dir(), "workspace_state.json")
+        workspaces = read_workspace_state(path)["workspaces"]
     except (OSError, ValueError, RecursionError):
         return False
     if not any(resolver(entry) != default for entry in workspaces.values()):
         return default
-    ws_real = os.path.realpath(os.path.expanduser(workspace))
-    entry = workspaces.get(ws_real)
-    if entry is not None and key_check(entry):
-        return resolver(entry)
-    return resolver(workspaces.get(_common_workspace(ws_real), entry))
+    _, entry = resolve_workspace_entry(workspace, workspaces)
+    return resolver(entry)
 
 
 def is_workspace_paused_fast(workspace: str) -> bool:
-    return _resolve_workspace_flag(workspace, resolve_entry_paused, resolve_entry_paused, DEFAULT_WORKSPACE_PAUSED)
-
-
-def _entry_disables_autopilot(entry):
-    return resolve_entry_paused(entry) or ("autopilot" in entry and not resolve_entry_autopilot(entry))
+    return _resolve_workspace_flag(workspace, resolve_entry_paused, DEFAULT_WORKSPACE_PAUSED)
 
 
 def _resolve_active_autopilot(entry):
@@ -208,8 +221,7 @@ def _resolve_active_autopilot(entry):
 
 def is_workspace_autopilot_fast(workspace: str) -> bool:
     return _resolve_workspace_flag(
-        workspace, _entry_disables_autopilot, _resolve_active_autopilot,
-        DEFAULT_WORKSPACE_AUTOPILOT and not DEFAULT_WORKSPACE_PAUSED,
+        workspace, _resolve_active_autopilot, DEFAULT_WORKSPACE_AUTOPILOT and not DEFAULT_WORKSPACE_PAUSED,
     )
 
 
