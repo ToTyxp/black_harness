@@ -211,9 +211,11 @@ def prepare_home(config_dir, source, executable, gateway):
         source_cache = source / "models_cache.json"
         refreshed = home / "catalog_refreshed.json"
         catalog = None
+        selected_path = None
         for path in sorted((source_cache, refreshed), key=age):
             catalog = sanitized_catalog(read_json(path))
             if catalog:
+                selected_path = path
                 break
         destination = home / "catalog_sanitized.json"
         if not catalog:
@@ -221,7 +223,7 @@ def prepare_home(config_dir, source, executable, gateway):
         if not catalog:
             raise ValueError("No valid Codex model catalog")
         update_text(destination, (json.dumps(catalog, ensure_ascii=False) + "\n").encode())
-        if min(age(source_cache), age(refreshed)) > CACHE_MAX_AGE:
+        if selected_path is None or age(selected_path) > CACHE_MAX_AGE:
             request_refresh(config_dir, executable, home)
         return home
 

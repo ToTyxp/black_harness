@@ -26,7 +26,7 @@ import bbx_codex_pool
 from bbx_exec_supervisor import _ExecMetrics
 from bbx_hook_events import classify_bridge_outcome, classify_post_tool
 from bbx_pool_bridge import receipt_git_stat, record
-from bbx_pool_home import lock_file, prepare_home, worker_tmpdir
+from bbx_pool_home import CACHE_MAX_AGE, lock_file, prepare_home, worker_tmpdir
 from bbx_pool_policy import SessionState, session_busy_lock
 from bbx_pool_rpc import AppServer
 from bbx_pool_turn import Turn
@@ -630,6 +630,27 @@ class TestReceiptGitStat(unittest.TestCase):
 
 
 class TestPoolHome(unittest.TestCase):
+    def test_fresh_invalid_source_does_not_hide_stale_valid_catalog(self):
+        for catalog_name in ("catalog_refreshed.json", "catalog_sanitized.json"):
+            with self.subTest(catalog=catalog_name), tempfile.TemporaryDirectory() as directory:
+                config = Path(directory)
+                source, home = config / "source", config / "codex-home"
+                source.mkdir()
+                home.mkdir()
+                (source / "models_cache.json").write_text('{"models": []}')
+                catalog = home / catalog_name
+                expected = {"models": [{"slug": "test-model", "input_modalities": ["text"]}]}
+                catalog.write_text(json.dumps(expected) + "\n")
+                stale = time.time() - CACHE_MAX_AGE - 60
+                os.utime(catalog, (stale, stale))
+
+                with patch("bbx_pool_home.request_refresh") as refresh:
+                    self.assertEqual(prepare_home(config, source, "test-codex", {
+                        "bind_host": "127.0.0.1", "bridge_port": 1,
+                    }), home)
+                refresh.assert_called_once_with(config, "test-codex", home)
+                self.assertEqual(json.loads((home / "catalog_sanitized.json").read_text()), expected)
+
     def test_pool_home_import_does_not_load_or_forward_gateway_helper(self):
         code = '''
 import sys
