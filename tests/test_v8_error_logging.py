@@ -14,7 +14,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -960,32 +959,7 @@ class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
             self.assertNotIn(message, json.dumps(outbound))
         self.assertNotIn(str(self.root), json.dumps(outbound))
 
-    def test_bridge_keeps_all_failure_sources_through_fallback_and_success_is_quiet(self):
-        prompt, target, sid, anomaly = (self.root / name for name in ("prompt", "output", "sid", "anomaly"))
-        prompt.write_text("test")
-        args = SimpleNamespace(cwd=str(self.root), role="sol", repo="", session="", codex="unused",
-                               effort=None, prompt=prompt, schema=None, output=target,
-                               sid_out=sid, anomaly_out=anomaly)
-        result = {"status": 69, "fallback": True, "pool_error_detail": "private-pool-root\nnext",
-                  "anomaly_detail": "private-turn-root"}
-        metrics = {"anomaly_reason": "turn_failed", "error_detail": "private-fallback-root\n" + "x" * 5000}
-        module = SimpleNamespace(run_request=Mock(return_value=result))
-        with (patch.object(bridge.importlib.util, "spec_from_file_location"),
-              patch.object(bridge.importlib.util, "module_from_spec", return_value=module),
-              patch.object(bridge, "fallback", side_effect=[(7, "", metrics.copy()), (0, "", metrics.copy())]),
-              redirect_stderr(io.StringIO()) as stderr):
-            self.assertEqual(bridge.run(args), 7)
-            self.assertEqual(bridge.run(args), 0)
-        self.assertEqual(stderr.getvalue(), "[CODEX_RUN_FAILED] exit 7\n")
-        error, success = self.local_events()
-        self.assert_local_only(error, "turn_failed", "private-pool-root next", "private-turn-root", "private-fallback-root")
-        raw = error["local_only"]["raw_diag"]
-        self.assertNotIn("\n", raw)
-        self.assertLessEqual(len(raw), 4096)
-        self.assertEqual(error["metrics"], {})
-        self.assertEqual(success["local_only"]["raw_diag"], "")
-
-    def test_bridge_cli_and_worktree_actions_classify_rc_73_separately(self):
+    def test_bridge_and_worktree_actions_classify_rc_73_separately(self):
         self.assertEqual(classify_bridge_outcome(73, "CODEX_UPSTREAM_TIMEOUT"), (True, "APPROVAL_GRAYZONE_ESCALATION"))
         for subcommand, action in (
             ("child-create", "child_create"), ("stage-agile", "stage_agile"), ("land-batch", "land_batch"),
@@ -998,11 +972,9 @@ class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
                     cmd = {"CommandLine": f"sh worktree.sh {subcommand} checkout"}
                     event = classify_post_tool("run_command", cmd, "", rc)
                     self.assertEqual(event, ("worktree", action, rc, bool(rc), "GATE_NONZERO_EXIT" if rc else "NONE"))
-        process = self.run_cli(sys.executable, "-B", RUNTIME / "bbx_pool_bridge.py", "bridge-event",
-                               "--action", "reviewer_run", "--rc", "73", "--workspace", self.root,
-                               "--diag", "private-approval\nroot")
-        self.assertEqual((process.returncode, process.stdout, process.stderr), (0, "", ""))
+        event_id = bridge.record("reviewer_run", 73, 0, str(self.root), raw_diag="private-approval root")
         event, = self.local_events()
+        self.assertEqual(event["event_id"], event_id)
         self.assertEqual(event["anomaly_type"], "APPROVAL_GRAYZONE_ESCALATION")
         self.assert_local_only(event, "private-approval root")
 

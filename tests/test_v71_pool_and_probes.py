@@ -578,52 +578,7 @@ class TestPoolDrain(unittest.IsolatedAsyncioTestCase):
                 connect.assert_not_called()
 
 
-class TestPoolBridgeDispatch(unittest.TestCase):
-    def test_published_bridge_prefers_its_local_request_entry_and_supports_legacy_cli(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="bbx-bridge-release-"))).resolve()
-        runtime = root / "release" / "runtime"
-        runtime.mkdir(parents=True)
-        bridge = runtime / "bbx_pool_bridge.py"
-        shutil.copyfile(RUNTIME / bridge.name, bridge)
-        prompt, output, sid_out, anomaly = (root / name for name in ("prompt", "output", "sid", "anomaly"))
-        prompt.write_text("余量")
-        env = dict(os.environ, PYTHONPATH=str(RUNTIME), CODEX_HOME=str(root), CODEX_BLACKBOX_CONFIG_DIR=str(root),
-                   CODEX_BLACKBOX_LOG_DIR=str(root / "logs"), CODEX_MAX_WALL_SEC="4")
-        pool_script = runtime / "bbx_codex_pool.py"
-        common = '''import json, os, sys
-
-def response(config, executable, home, request):
-    assert str(config) == str(home) == os.environ["CODEX_HOME"]
-    assert executable == "test-codex"
-    assert (request["role"], request["prompt"], request["max_wall_sec"]) == ("sol", "余量", 4)
-    return {"status": 0, "session_id": "fixture-session", "final": "release response"}
-'''
-        direct = '''
-run_request = response
-
-if __name__ == "__main__":
-    raise SystemExit(1)
-'''
-        legacy = '''
-if __name__ == "__main__":
-    _, action, codex_flag, executable, home_flag, home = sys.argv
-    assert (action, codex_flag, home_flag) == ("run", "--codex", "--home")
-    print(json.dumps(response(os.environ["CODEX_BLACKBOX_CONFIG_DIR"], executable, home, json.load(sys.stdin))))
-'''
-        for entry in (direct, legacy):
-            with self.subTest(in_process=entry == direct):
-                pool_script.write_text(common + entry)
-                result = subprocess.run(
-                    [sys.executable, "-B", str(bridge), "--codex", "test-codex", "--role", "sol", "--cwd", str(root),
-                     "--prompt", str(prompt), "--output", str(output), "--sid-out", str(sid_out),
-                     "--anomaly-out", str(anomaly)],
-                    env=env, capture_output=True, text=True, timeout=5,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(output.read_text(), "release response")
-                self.assertEqual(sid_out.read_text(), "fixture-session\n")
-                self.assertEqual(json.loads(anomaly.read_text()), {"exit_code": 0, "anomaly_reason": ""})
-
+class TestReceiptGitStat(unittest.TestCase):
     def test_receipt_git_stat_uses_one_diff_and_keeps_truncation_and_empty_output(self):
         short = "6 files changed, 6 insertions(+)"
         names = ["余量.txt", "a | b.txt", "c.txt", "d.txt", "e.txt"]
@@ -1399,7 +1354,7 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
                 running.communicate()
 
     def test_review_delta_native_exec_and_resume_help(self):
-        from bbx_pool_bridge import exec_arguments
+        from bbx_exec_supervisor import exec_arguments
 
         codex = shutil.which("codex")
         if not codex:
@@ -1524,12 +1479,6 @@ class TestWorkerAnomaly(PoolFixture, unittest.TestCase):
         self.assertEqual((run["exit_code"], run["reason"]), (75, "upstream_network_errors"), run)
         self.assertTrue(run["session_id"])
         self.assertTrue(run["can_retry_salvage"])
-
-
-class TestBridgeLineBudget(unittest.TestCase):
-    def test_pool_bridge_stays_within_300_lines(self):
-        bridge = (RUNTIME / "bbx_pool_bridge.py").read_text(encoding="utf-8")
-        self.assertLessEqual(len(bridge.splitlines()), 300)
 
 
 class TestSocketProbe(unittest.TestCase):
