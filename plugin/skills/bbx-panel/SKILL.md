@@ -1,7 +1,7 @@
 ---
 name: bbx-panel
 description: >-
-  当用户输入 /bbx-panel，或口头要求启动 BBX、打开 BBX、打开 BBX Control、暂停或恢复当前项目、巡检异常日志时使用此技能。优先指代 codex-blackbox 控制台，勿与工作区内 BBX 前缀业务仓库的本地服务混淆。
+  当用户输入 /bbx-panel，或口头要求启动 BBX、打开 BBX、打开 BBX Control、暂停或恢复当前项目时使用此技能。优先指代 codex-blackbox 控制台，勿与工作区内 BBX 前缀业务仓库的本地服务混淆。
 ---
 
 # BBX Control（`/bbx-panel`）
@@ -18,9 +18,8 @@ description: >-
    | --- | --- |
    | `/bbx-panel pause` | 暂停当前项目 |
    | `/bbx-panel resume` | 恢复当前项目 |
-   | `/bbx-panel scan` | 立即巡检异常日志 |
 
-   将 `<action>` 替换为 `pause`、`resume` 或 `scan`。
+   将 `<action>` 替换为 `pause` 或 `resume`。
 
    ```bash
    python3 -B ~/.gemini/config/plugins/codex-blackbox/scripts/bbx_ctl.py <action> --workspace "<workspace>"

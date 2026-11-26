@@ -5,7 +5,7 @@ description: BBX V9.0 runbook for optimistic batch dispatch, on-demand recovery,
 
 # BBX V9.0 派工与合流手册
 
-主控统一用 Python 引擎 `~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py`。参考 `BBX Control` 的状态，`active` 执行本手册，`paused` 回到常规对话并暂停遥测。`/bbx-panel` 用于启停，`scan` 仅刷新扫描结果。
+主控统一用 Python 引擎 `~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py`。用 `/bbx-panel` 打开 `BBX Control` 并启停项目流程。`active` 执行本手册，`paused` 回到常规对话并暂停遥测。
 
 **双车道与正交隔离**：文档（含 `/bbx-map` 同步）、配置、规则与主控单线即可快速完成的常规小需求默认在当前工作区原地直改，不建子工作区（仅改文档/配置时不自动提交；动到业务源码时做相称局部验测，并在收尾以不挂 `(Recommended)` 的真人选择主动询问是否顺手提交本次明确改动的文件，暂存区有无关内容或共享文件归属不清时保留修改交用户串行收尾）。本手册第 2–4 节的独立子工作区与 OCC 隔离编队流程，仅在派 Codex 编队（或主控按需单独用零切片子工作区避让并窗同文件冲突）时执行。
 
@@ -17,7 +17,7 @@ description: BBX V9.0 runbook for optimistic batch dispatch, on-demand recovery,
 
 `/learn` 和会话纠偏先记入工作区本地 `LEARNINGS.md`，与 `TODO.md`、`IDEAS.md` 一起用 `.git/info/exclude` 隔离，平时按需读取。经用户明确授权才提炼合入项目根 `AGENTS.md` 或更新规则，合入后清理已吸收条目。细则见 `GEMINI.md`。
 
-`/bbx-auto [on|off]` 控制当前工作区的全自动推荐模式，保留首尾双锚点。开工前等用户明确放行，经子分支快进合回主干前在验收总结后等用户确认 `verified_sha`。两次确认之间，开启时可自动采纳中间提问中唯一标有 `(Recommended)` 的选项。是否启动 Codex 编队的分流确认、`/bbx-map` 同步确认、业务源码原地直改的可选 commit 询问，以及跨盒复用提问均不挂 `(Recommended)`，一律交用户本人判断。
+`/bbx-auto [on|off]` 控制当前工作区的全自动推荐模式，保留首尾双锚点。开启后，当前用户轮次须收到 `Proceed` 或明确开工指令，才自动放行执行工具、采纳唯一标有 `(Recommended)` 的选项。经子分支快进合回主干前，在验收总结后等用户确认 `verified_sha`。是否启动 Codex 编队的分流确认、`/bbx-map` 同步确认、业务源码原地直改的可选 commit 询问，以及跨盒复用提问均不挂 `(Recommended)`，一律交用户本人判断。
 
 启动 Codex 编队前核对当前用户授权是否已明确包含本次编队：已走 `/plan` 且获批计划包含本次编队时直接推进（切片与 `verify_cmd` 的一次 `ask` 批准契约仍适用）；未走 `/plan` 或获批原计划为直改后临时升级为编队时，启动前先发一次不挂 `(Recommended)` 的轻确认，选项使用明确批准措辞（如「批准按当前方案启动 Codex 编队」）。
 
@@ -34,7 +34,7 @@ description: BBX V9.0 runbook for optimistic batch dispatch, on-demand recovery,
    python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py batch-init <repo> --branch feat/<slug> --goal "<goal>" --slices-file <slices_file>
    ```
    切片数据也可用 `--slices '<slices_json>'` 传入，或用 `--slices -` 从标准输入读取。需要指定批次标识时可传 `--run-id <run_id>`。以引擎实际返回的 `run_id` 和切片标识为准。
-3. 按切片在后台并发执行，每次调用全自动 `allow`，无需逐切片提问或唤子智能体。引擎先过 `git_fence`，再用 `sandbox-exec` 真跑冻结的 `verify_cmd`。通过后自动落票并清理现场，以引擎记录的 `staged_oid` 为准。
+3. 按切片在后台并发执行。Autopilot 获得开工放行后，每次调用自动 `allow`，无需逐切片提问或唤子智能体。引擎先过 `git_fence`，再用 `sandbox-exec` 真跑冻结的 `verify_cmd`。通过后自动落票并清理现场，以引擎记录的 `staged_oid` 为准。
    ```text
    python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py run <repo> <run_id> <slice_id> --auto-stage
    ```
