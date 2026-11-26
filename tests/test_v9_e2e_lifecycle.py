@@ -379,6 +379,16 @@ class GitAndReviewLifecycleTests(LifecycleFixture):
         self.assertEqual(round_config(), {**expected, "bbx.roundid": "r1"})
         self.assert_trailers(head, run_id, name, "r1")
 
+    def test_step_wrapper_no_longer_exports_bundles(self):
+        clone = Path(self.batch("step-wrapper", "left")["left"]["wt_real"])
+        wrapper = clone / ".task-tmp/bbx-step-git"
+        output = self.root / "step.bundle"
+        result = subprocess.run([wrapper, "export-bundle", output], env=self.env, cwd=clone,
+                                capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertIn("is not a git command", result.stderr)
+        self.assertFalse(output.exists())
+
     def test_clone_rejects_case_aliases_for_run_and_slice_directories(self):
         clone = Path(self.batch("case-path", "left")["left"]["wt_real"])
         rejected = self.runtime_json("""
