@@ -22,7 +22,66 @@ with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
     import bbx_adapters
     import bbx_ctl
     import bbx_ledger
+    import telemetry_store
     from guards.defaults import ATLAS_DISPLAY_TEXT_LIMIT, ATLAS_MAX_NODES, ATLAS_RAW_CELL_LIMIT
+
+
+class PanelTranscriptTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    @staticmethod
+    def planner(model, created_at):
+        return {
+            "type": "PLANNER_RESPONSE", "model": model, "created_at": created_at,
+            "output_tokens": 20, "tool_calls": [{}], "status": "DONE",
+        }
+
+    def transcript(self, name, records):
+        path = self.temp / name
+        path.write_bytes(b"".join(json.dumps(record, ensure_ascii=False).encode("utf-8") + b"\r\n"
+                                  for record in records))
+        return path
+
+    def test_recent_transcripts_order_utc_and_measure_mixed_timestamps(self):
+        earlier = self.transcript("earlier.jsonl", [
+            self.planner("offset-model", "2026-11-26T08:00:00+08:00"),
+            {"type": "TOOL_RESULT", "created_at": "2026-11-26T00:00:02"},
+            self.planner("invalid-model", "invalid"),
+        ])
+        later = self.transcript("later.jsonl", [
+            self.planner("utc-model", "2026-11-26T03:00:00Z"),
+            {"type": "TOOL_RESULT", "created_at": "2026-11-26T11:00:04+08:00"},
+            self.planner("fractional-model", "2026-11-26T03:00:00.1"),
+            {"type": "TOOL_RESULT", "created_at": None},
+        ])
+        with patch.object(bbx_ctl, "_find_recent_agy_transcripts", return_value=[earlier, later]):
+            result = bbx_ctl.collect_antigravity_session("")
+        self.assertEqual(result["active_model"], "fractional-model")
+        self.assertEqual([(run["model"], run["tok_per_sec"]) for run in result["runs"]],
+                         [("fractional-model", 0), ("utc-model", 5), ("offset-model", 10)])
+
+    def test_tail_jsonl_preserves_unicode_separators_at_the_byte_limit(self):
+        text = "first\u2028second\u2029third"
+        record = {**self.planner("unicode-model", "2026-11-26T03:00:00Z"), "text": text}
+        path = self.transcript("unicode.jsonl", [{"text": text}, record])
+        tail_size = len(json.dumps(record, ensure_ascii=False).encode("utf-8")) + len(b"\r\n")
+        for extra in (0, 10):
+            with self.subTest(extra=extra):
+                raw, = bbx_ctl._read_tail_lines_forward(path, max_bytes=tail_size + extra)
+                self.assertFalse(raw.endswith("\r"))
+                self.assertEqual(json.loads(raw), record)
+                (_, run), = bbx_ctl._parse_agy_transcript(path, max_bytes=tail_size + extra)
+                self.assertEqual(run["model"], "unicode-model")
+
+    def test_telemetry_lookup_preserves_unicode_separators(self):
+        diagnostic = "first\u2028second\u2029third"
+        with patch.object(telemetry_store, "get_log_dir", return_value=str(self.temp / "logs")):
+            event_id = telemetry_store.append_event(
+                component="other", action="other_tool", exit_code=1, is_anomaly=True, raw_diag=diagnostic,
+            )
+            events = telemetry_store.lookup_local_events({event_id})
+        self.assertEqual(events[event_id]["local_only"]["raw_diag"], diagnostic)
 
 
 class AtlasGraphTests(unittest.TestCase):

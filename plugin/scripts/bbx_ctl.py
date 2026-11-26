@@ -270,26 +270,22 @@ def _read_tail_lines_forward(path: Path, max_bytes: int = EVENT_TAIL_MAX_BYTES) 
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
             start = max(0, size - max_bytes)
-            fh.seek(start)
+            fh.seek(max(0, start - 1))
+            partial = start > 0 and fh.read(1) != b"\n"
             data = fh.read()
     except OSError:
         return []
-    lines = data.decode("utf-8", errors="replace").splitlines()
-    if start > 0 and lines:
-        lines = lines[1:]
-    return lines
+    if partial:
+        data = data.partition(b"\n")[2]
+    lines = data.split(b"\n")
+    if lines[-1] == b"":
+        lines.pop()
+    return [line.removesuffix(b"\r").decode("utf-8", errors="replace") for line in lines]
 
 
-def _parse_iso_dt(value: object) -> Optional[dt.datetime]:
-    if not isinstance(value, str) or not value or len(value) > 40:
-        return None
-    try:
-        return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-
-
-def _parse_agy_transcript(t_path: Path, max_bytes: int = EVENT_TAIL_MAX_BYTES) -> List[Tuple[str, Dict[str, Any]]]:
+def _parse_agy_transcript(
+    t_path: Path, max_bytes: int = EVENT_TAIL_MAX_BYTES,
+) -> List[Tuple[dt.datetime, Dict[str, Any]]]:
     steps: List[Dict[str, Any]] = []
     for raw_line in _read_tail_lines_forward(t_path, max_bytes=max_bytes):
         if not raw_line.strip():
@@ -301,7 +297,7 @@ def _parse_agy_transcript(t_path: Path, max_bytes: int = EVENT_TAIL_MAX_BYTES) -
         if isinstance(obj, dict):
             steps.append(obj)
 
-    parsed: List[Tuple[str, Dict[str, Any]]] = []
+    parsed: List[Tuple[dt.datetime, Dict[str, Any]]] = []
     for idx, step in enumerate(steps):
         if step.get("type") != "PLANNER_RESPONSE":
             continue
@@ -319,18 +315,19 @@ def _parse_agy_transcript(t_path: Path, max_bytes: int = EVENT_TAIL_MAX_BYTES) -
         tps = 0.0
         tool_calls = step.get("tool_calls")
         has_tools = isinstance(tool_calls, list) and len(tool_calls) > 0
-        t0 = _parse_iso_dt(step.get("created_at"))
+        t0 = triage_mailer.parse_utc_timestamp(step.get("created_at"))
+        if t0 is None:
+            continue
         if out_tok > 0 and has_tools and idx + 1 < len(steps):
             nxt = steps[idx + 1]
             if nxt.get("type") != "USER_INPUT":
-                t1 = _parse_iso_dt(nxt.get("created_at"))
-                if t0 is not None and t1 is not None:
+                t1 = triage_mailer.parse_utc_timestamp(nxt.get("created_at"))
+                if t1 is not None:
                     dur = (t1 - t0).total_seconds()
                     if 0.5 <= dur <= 300.0:
                         tps = round(out_tok / dur, 2)
 
-        sort_key = t0.isoformat() if t0 is not None else ""
-        parsed.append((sort_key, {
+        parsed.append((t0, {
             "source": "antigravity",
             "model": model,
             "tok_per_sec": tps,
@@ -361,7 +358,7 @@ def collect_antigravity_session(conv_id: str) -> Dict[str, Any]:
         paths = _find_recent_agy_transcripts(limit=5)
         if not paths:
             return empty
-        all_pairs: List[Tuple[str, int, Dict[str, Any]]] = []
+        all_pairs: List[Tuple[dt.datetime, int, Dict[str, Any]]] = []
         seq = 0
         for t_path in paths:
             for sort_key, run in _parse_agy_transcript(t_path, max_bytes=512 * 1024):
