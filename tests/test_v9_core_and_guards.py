@@ -60,6 +60,12 @@ class RepoFixture(unittest.TestCase):
         self.scope = {"allowed": ["source.txt", "second.txt", "third.txt"], "protected": []}
 
 
+class ReleasePayloadTests(unittest.TestCase):
+    def test_archived_doctor_skill_is_absent(self):
+        path = PLUGIN / "skills_archived/bbx-doctor/SKILL.md.disabled"
+        self.assertFalse(os.path.lexists(path))
+
+
 class LedgerTests(RepoFixture):
     def test_torn_jsonl_is_repaired_and_projection_is_pure(self):
         repo, run_id, slice_id = self.repo, "run123", "slice"
