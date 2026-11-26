@@ -1558,7 +1558,7 @@ class EngineTests(unittest.TestCase):
     def test_atlas_exports_the_public_projection_and_passes_scope(self):
         out = self.root / "atlas.json"
         projection = {"ok": True, "modules": [{"id": "orders"}], "markdown": "# Interfaces",
-                      "diagnostics": {"pruned_count": 1}}
+                      "diagnostics": {"pruned_count": 1}, "refresh_status": "refreshed"}
         with patch.object(bbx, "inspect_workspace_atlas", return_value=projection) as inspect_atlas:
             result = self.cli("atlas", "--scope", "src, tests docs", "--diagnose", "--refresh",
                               "--json", "--out", str(out))
@@ -1569,6 +1569,8 @@ class EngineTests(unittest.TestCase):
             )
             result = self.cli("atlas", "--diagnose")
             self.assertEqual(result, {"ok": True, "markdown": "# Interfaces", "diagnostics": {"pruned_count": 1}})
+            result = self.cli("atlas", "--refresh")
+            self.assertEqual(result, {"ok": True, "markdown": "# Interfaces", "refresh_status": "refreshed"})
 
     def test_autopilot_sets_toggles_and_reads_workspace_state(self):
         with patch.dict(os.environ, CODEX_BLACKBOX_CONFIG_DIR=str(self.root / "config")):

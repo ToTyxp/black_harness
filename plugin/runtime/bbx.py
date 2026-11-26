@@ -997,10 +997,10 @@ def _atlas(args):
     atlas = inspect_workspace_atlas(str(args.repo), scopes=scopes, diagnose=args.diagnose, refresh=args.refresh)
     if not atlas["ok"]:
         return atlas
-    result = atlas if args.as_json else {"markdown": atlas["markdown"]}
+    result = dict(atlas) if args.as_json else {"markdown": atlas["markdown"]}
     if args.diagnose:
         result["diagnostics"] = atlas["diagnostics"]
-    if args.refresh:
+    if args.refresh and "refresh_status" in atlas:
         result["refresh_status"] = atlas["refresh_status"]
     if args.out:
         out = Path(args.out).expanduser().resolve()
