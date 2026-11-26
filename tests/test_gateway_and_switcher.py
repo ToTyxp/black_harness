@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import hashlib
 import inspect
 import json
 import os
@@ -82,13 +83,6 @@ class TestDesktopSwitcherInstaller(unittest.TestCase):
                     self.assertEqual(list(Path(tmp).iterdir()), [target_app])
 
     def test_fresh_install_and_upgrade_build_clean_bundle_from_pinned_source(self) -> None:
-        git = ["git", "-C", REPO_ROOT]
-        git_dir, sha = subprocess.check_output(
-            [*git, "rev-parse", "--absolute-git-dir", "HEAD"], text=True,
-        ).splitlines()
-        pinned_script = subprocess.check_output([*git, "show", f"{sha}:plugin/switcher/main.applescript"])
-        pinned_python = subprocess.check_output([*git, "show", f"{sha}:plugin/switcher/proxy_switcher.py"])
-
         # Exercise the installer in Seatbelt with local substitutes for the macOS tools.
         tools = """
 osacompile() {
@@ -106,21 +100,52 @@ ditto() { cp -R "$1" "$2"; }
 codesign() { :; }
 osadecompile() { cat "$1"; }
 """
-        script = self.script.read_text(encoding="utf-8")
-        for tool in ("osacompile", "plutil", "ditto", "codesign", "osadecompile", "python3"):
-            script = script.replace(f"/usr/bin/{tool} ", f"{tool} ")
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            installer = root / "scripts" / self.script.name
-            installer.parent.mkdir()
+            repo = root / "repo"
+            installer_path = self.script.relative_to(REPO_ROOT)
+            apple_source = Path("plugin/switcher/main.applescript")
+            python_source = Path("plugin/switcher/proxy_switcher.py")
+            paths = (installer_path, apple_source, python_source)
+            for path in paths:
+                destination = repo / path
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / path, destination)
+
+            # The verification checkout may contain only the files from git archive.
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "HOME": tmp,
+                "TMPDIR": tmp,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+            }
+            git = [
+                "git", "-C", repo,
+                "-c", "user.name=Test",
+                "-c", "user.email=test@example.com",
+                "-c", "commit.gpgsign=false",
+                "-c", "core.hooksPath=/dev/null",
+            ]
+            subprocess.run([*git, "init", "-q"], env=env, check=True, timeout=10)
+            subprocess.run([*git, "add", "--", *paths], env=env, check=True, timeout=10)
+            subprocess.run([*git, "commit", "-qm", "Pin switcher sources"], env=env, check=True, timeout=10)
+            sha = subprocess.check_output([*git, "rev-parse", "HEAD"], env=env, text=True, timeout=10).strip()
+            pinned_script = (repo / apple_source).read_bytes()
+            pinned_python = (repo / python_source).read_bytes()
+            pinned_python_sha = hashlib.sha256(pinned_python).hexdigest()
+
+            installer = repo / installer_path
+            script = installer.read_text(encoding="utf-8")
+            for tool in ("osacompile", "plutil", "ditto", "codesign", "osadecompile", "python3"):
+                script = script.replace(f"/usr/bin/{tool} ", f"{tool} ")
             installer.write_text(tools + script, encoding="utf-8")
             target_app = root / "Switcher.app"
             resources = target_app / "Contents" / "Resources"
             info = target_app / "Contents" / "Info.plist"
             stale_path = Path("Contents/Resources/stale-resource")
             backup_dir = root / "backups"
-            env = {**os.environ, "HOME": tmp, "TMPDIR": tmp, "GIT_DIR": git_dir}
 
             for upgrading in (False, True):
                 with self.subTest(upgrading=upgrading):
@@ -133,6 +158,7 @@ osadecompile() { cat "$1"; }
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn(f"VERIFIED_SOURCE_SHA={sha}", result.stdout)
+                    self.assertIn(f"PROXY_SWITCHER_PY_SHA256={pinned_python_sha}", result.stdout)
                     self.assertFalse((target_app / stale_path).exists())
                     self.assertEqual(info.read_text().strip(), "local.yxp.codex-proxy-switcher")
                     self.assertEqual((resources / "Scripts/main.scpt").read_bytes(), pinned_script)
