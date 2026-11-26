@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import AsyncMock, call, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,7 +24,7 @@ sys.path[:0] = [str(PLUGIN), str(PLUGIN / "scripts"), str(RUNTIME)]
 import bbx_codex_pool
 from bbx_hook_events import classify_bridge_outcome, classify_post_tool
 from bbx_pool_bridge import receipt_git_stat, record
-from bbx_pool_home import prepare_home, worker_tmpdir
+from bbx_pool_home import lock_file, prepare_home, worker_tmpdir
 from bbx_pool_policy import ApprovalPolicy, SessionState, operation, session_busy_lock
 from bbx_pool_rpc import AppServer
 from bbx_pool_turn import Turn
@@ -428,7 +428,7 @@ class TestPoolClientWatchdog(unittest.TestCase):
     def test_run_request_classifies_pool_failures_and_preserves_hit_metrics(self):
         request = {"prompt": "check", "max_wall_sec": 0}
         for error, status, fallback, reason in (
-            (bbx_codex_pool.PoolUnavailable, 69, True, "app_server_unavailable"),
+            (bbx_codex_pool.PoolUnavailable, 75, False, "app_server_disconnect"),
             (TimeoutError, 75, False, "pool_response_timeout"),
             (OSError, 75, False, "app_server_disconnect"),
             (ValueError, 75, False, "app_server_disconnect"),
@@ -436,10 +436,11 @@ class TestPoolClientWatchdog(unittest.TestCase):
         ):
             with (
                 self.subTest(error=error),
+                tempfile.TemporaryDirectory() as directory,
                 patch.object(bbx_codex_pool, "start_pool", return_value=True),
                 patch.object(bbx_codex_pool, "socket_exchange", side_effect=error),
             ):
-                self.assertEqual(bbx_codex_pool.run_request(ROOT, "codex", ROOT, request), {
+                self.assertEqual(bbx_codex_pool.run_request(Path(directory), "codex", ROOT, request), {
                     "status": status, "fallback": fallback, "anomaly_reason": reason, "metrics": {"pool_hit": True},
                 })
 
@@ -455,6 +456,25 @@ class TestPoolClientWatchdog(unittest.TestCase):
             self.assertEqual(bbx_codex_pool.run_request(ROOT, "codex", ROOT, request), {
                 "status": 0, "metrics": {"spawn_ms": 3, "pool_hit": False},
             })
+
+    def test_endpoint_disappearing_rechecks_launch_lock_stop_state_and_snapshot(self):
+        pool = bbx_codex_pool
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(pool, "start_pool", return_value=True),
+              patch.object(pool, "socket_exchange", side_effect=pool.PoolUnavailable),
+              patch.object(pool, "control", return_value={"running": False}) as control):
+            config = Path(directory)
+
+            def assert_retry(reason):
+                result = pool.run_request(config, "codex", config, {})
+                self.assertEqual((result["status"], result["fallback"], result["anomaly_reason"]), (75, False, reason))
+
+            with lock_file(config / pool.LAUNCH_LOCK):
+                assert_retry("pool_draining")
+            control.return_value = {"running": True, "stopping": True, "snapshot_root": pool.SNAPSHOT_ROOT}
+            assert_retry("pool_draining")
+            (config / pool.STATE).write_text(json.dumps({"snapshot_root": "/releases/previous"}))
+            assert_retry("pool_snapshot_stale")
 
     def test_socket_keeps_a_short_handshake_for_unlimited_runs_and_control(self):
         for action, timeout, calls in (
@@ -477,6 +497,39 @@ class TestPoolClientWatchdog(unittest.TestCase):
                 self.assertEqual(client.settimeout.call_args_list, calls)
                 self.assertEqual(client.mock_calls[1], call.connect("/pool"))
                 self.assertEqual(client.mock_calls[2][0], "sendall")
+
+
+class TestPoolDrain(unittest.IsolatedAsyncioTestCase):
+    async def test_status_stop_run_does_not_fall_back_while_active_turns_drain(self):
+        pool = bbx_codex_pool
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory)
+            with patch.object(pool, "config_revision", return_value=[]):
+                broker = pool.Broker(config, "codex", config)
+            broker.active = 1
+
+            async def exchange(action):
+                reader = asyncio.StreamReader()
+                reader.feed_data(json.dumps({"token": broker.token, "action": action}).encode() + b"\n")
+                writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+                await broker.session(reader, writer)
+                return json.loads(writer.write.call_args.args[0])
+
+            status = await exchange("status")
+            self.assertEqual((status["stopping"], status["active_turns"]), (False, 1))
+            stopping = await exchange("stop")
+            self.assertEqual((stopping["stopping"], stopping["active_turns"]), (True, 1))
+            broker.run_turn = AsyncMock()
+            response = await exchange("run")
+            broker.run_turn.assert_not_awaited()
+            self.assertEqual((response["status"], response["fallback"], response["anomaly_reason"]),
+                             (75, False, "pool_draining"))
+
+            with (patch.object(pool, "control", return_value=stopping) as control,
+                  patch.object(pool, "socket_exchange") as connect):
+                self.assertEqual(pool.run_request(config, "codex", config, {}), response)
+                control.assert_called_once_with(config, "status")
+                connect.assert_not_called()
 
 
 class TestPoolBridgeDispatch(unittest.TestCase):
