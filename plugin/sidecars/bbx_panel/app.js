@@ -116,7 +116,7 @@
         try {
           const res = await postApi('/api/prefs', { prefs });
           if (!res?.ok) throw new Error('PREFS_FAILED');
-          if (state.prefsSeq === seq) adoptServerPrefs(res.prefs, res.prefs_spec);
+          if (state.prefsSeq === seq) adoptServerPrefs(res.prefs, res.prefs_spec, { force: true });
         } catch {
           if (state.prefsSeq === seq) showToast('外观设置保存失败');
         } finally {
@@ -144,7 +144,8 @@
     schedulePrefsSave();
   }
 
-  function adoptServerPrefs(raw, spec) {
+  function adoptServerPrefs(raw, spec, { force = false } = {}) {
+    if (!force && state.prefsPending) return;
     let boundsChanged = false;
     if (spec && [spec.min, spec.max, spec.default].every(Number.isInteger) &&
         spec.min <= spec.default && spec.default <= spec.max) {
@@ -152,8 +153,9 @@
         spec.default !== fontSizeSpec.default;
       fontSizeSpec = spec;
     }
+    if (!raw && !boundsChanged) return;
     const p = normalizePrefs(raw ?? state.prefs);
-    if (boundsChanged || !samePrefs(p, state.prefs)) applyPrefs(p);
+    if (boundsChanged || !state.prefs || !samePrefs(p, state.prefs)) applyPrefs(p);
   }
 
   try {
