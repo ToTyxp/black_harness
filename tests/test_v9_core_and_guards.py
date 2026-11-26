@@ -65,6 +65,48 @@ class ReleasePayloadTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(path))
 
 
+class CoreLogicTests(unittest.TestCase):
+    def test_zero_test_output_recognition(self):
+        for line in (b"Ran 0 tests in 0.001s\n", b"\x1b[1mcollected 0 items\x1b[0m\n", b"1..0\n",
+                     b"# tests 0\n", "ℹ tests 0\n".encode(), b"i tests 0\n"):
+            self.assertTrue(bbx_git._verify_was_vacuous(0, [line]))
+            self.assertFalse(bbx_git._verify_was_vacuous(1, [line]))
+        self.assertFalse(bbx_git._verify_was_vacuous(0, [b"Ran 1 test in 0.001s\n"]))
+        self.assertFalse(bbx_git._verify_was_vacuous(0, [b"TAP version 13\n", b"1..1\n", b"# tests 1\n"]))
+        self.assertFalse(bbx_git._verify_was_vacuous(0, ["ℹ tests 1\n".encode()]))
+
+    def test_scope_globs_match_path_components(self):
+        for path, pattern, expected in (
+            ("packages/api/generated/file.py", "packages/*/generated/**", True),
+            ("packages/api/generated", "packages/*/generated/**", True),
+            ("packages/api/more/generated/file.py", "packages/*/generated/**", False),
+            ("packages/api/nested/file.py", "packages/*/file.py", False),
+            ("packages/x.py", "packages/**/[xy].py", True),
+            ("packages/api/nested/y.py", "packages/**/[xy].py", True),
+            ("packages/api/nested/file.py", "packages/api/", True),
+            ("packages-other/file.py", "packages/", False),
+        ):
+            with self.subTest(path=path, pattern=pattern):
+                self.assertEqual(git_fence.match_scope_pattern(path, pattern), expected)
+
+    def test_trailer_block_idempotence_and_duplicates(self):
+        ids = {"run_id": "run123", "slice_id": "slice", "round_id": "r2"}
+        body = card("slice", "\nBBX-Round: quoted from r1\nThis line is part of the body.\n")
+        stamped = git_fence.stamp_round_trailers(body, **ids)
+        self.assertTrue(stamped.startswith(body))
+        self.assertEqual(git_fence.stamp_round_trailers(stamped, **ids), stamped)
+        for bad in (stamped.replace("BBX-Round: r2", "BBX-Round: r1"), stamped + "bbx-round: r2\n"):
+            with self.assertRaises(bbx_schema.SchemaError):
+                git_fence.stamp_round_trailers(bad, **ids)
+
+    def test_paths_conflict_across_case_folds_and_file_directory_boundaries(self):
+        for first, second in (("Module.py", "module.py"), ("Dir/a", "dir/b"), ("folder", "folder/a")):
+            used = {}
+            bbx_git._check_path_group(used, [first])
+            with self.subTest(first=first, second=second), self.assertRaises(bbx_schema.SchemaError):
+                bbx_git._check_path_group(used, [second])
+
+
 class LedgerTests(RepoFixture):
     def test_torn_jsonl_is_repaired_and_projection_is_pure(self):
         repo, run_id, slice_id = self.repo, "run123", "slice"
@@ -334,15 +376,6 @@ print('source readable, TMPDIR writable, and protected operations denied')
                 self.assertFalse(outcome["ok"])
         grep = bbx_git.run_verified_sandbox_cmd(self.repo, pinned_oid=self.base, verify_cmd="grep pinned source.txt")
         self.assertTrue(grep["ok"], grep)
-
-    def test_zero_test_output_recognition(self):
-        for line in (b"Ran 0 tests in 0.001s\n", b"\x1b[1mcollected 0 items\x1b[0m\n", b"1..0\n",
-                     b"# tests 0\n", "ℹ tests 0\n".encode(), b"i tests 0\n"):
-            self.assertTrue(bbx_git._verify_was_vacuous(0, [line]))
-            self.assertFalse(bbx_git._verify_was_vacuous(1, [line]))
-        self.assertFalse(bbx_git._verify_was_vacuous(0, [b"Ran 1 test in 0.001s\n"]))
-        self.assertFalse(bbx_git._verify_was_vacuous(0, [b"TAP version 13\n", b"1..1\n", b"# tests 1\n"]))
-        self.assertFalse(bbx_git._verify_was_vacuous(0, ["ℹ tests 1\n".encode()]))
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required")
     def test_real_node_default_reporter_without_tests_is_vacuous(self):
@@ -658,20 +691,6 @@ class GitFenceTests(RepoFixture):
                 self.assertIn(diagnostic, rejected.stderr)
                 self.assertEqual(path.read_text(), invalid)
 
-    def test_scope_globs_match_path_components(self):
-        for path, pattern, expected in (
-            ("packages/api/generated/file.py", "packages/*/generated/**", True),
-            ("packages/api/generated", "packages/*/generated/**", True),
-            ("packages/api/more/generated/file.py", "packages/*/generated/**", False),
-            ("packages/api/nested/file.py", "packages/*/file.py", False),
-            ("packages/x.py", "packages/**/[xy].py", True),
-            ("packages/api/nested/y.py", "packages/**/[xy].py", True),
-            ("packages/api/nested/file.py", "packages/api/", True),
-            ("packages-other/file.py", "packages/", False),
-        ):
-            with self.subTest(path=path, pattern=pattern):
-                self.assertEqual(git_fence.match_scope_pattern(path, pattern), expected)
-
     def test_advance_branch_recovers_only_from_exact_tip_checkout(self):
         obsolete = self.repo / "obsolete.txt"
         obsolete.write_text("original\n")
@@ -791,16 +810,6 @@ class GitFenceTests(RepoFixture):
         self.assertEqual(result.returncode, raised.exception.exit_code, result.stderr)
         self.assertIn("BAD_DISPATCH_SCOPE:", result.stderr)
 
-    def test_trailer_block_idempotence_and_duplicates(self):
-        ids = {"run_id": "run123", "slice_id": "slice", "round_id": "r2"}
-        body = card("slice", "\nBBX-Round: quoted from r1\nThis line is part of the body.\n")
-        stamped = git_fence.stamp_round_trailers(body, **ids)
-        self.assertTrue(stamped.startswith(body))
-        self.assertEqual(git_fence.stamp_round_trailers(stamped, **ids), stamped)
-        for bad in (stamped.replace("BBX-Round: r2", "BBX-Round: r1"), stamped + "bbx-round: r2\n"):
-            with self.assertRaises(bbx_schema.SchemaError):
-                git_fence.stamp_round_trailers(bad, **ids)
-
     def test_round_audit_replay_cas_and_recast(self):
         repo = str(self.repo)
         child = bbx_git.child_create(repo, "feat/batch")
@@ -903,13 +912,6 @@ class GitFenceTests(RepoFixture):
             bbx_git.prepare_and_replay_batch(str(self.repo), run_id="run", target_ref="refs/heads/feat/empty",
                                              base_sha=self.base, slices=[])
         self.assertEqual(raised.exception.code, "EMPTY_BATCH")
-
-    def test_paths_conflict_across_case_folds_and_file_directory_boundaries(self):
-        for first, second in (("Module.py", "module.py"), ("Dir/a", "dir/b"), ("folder", "folder/a")):
-            used = {}
-            bbx_git._check_path_group(used, [first])
-            with self.subTest(first=first, second=second), self.assertRaises(bbx_schema.SchemaError):
-                bbx_git._check_path_group(used, [second])
 
 
 class WorkspaceFlagTests(RepoFixture):
