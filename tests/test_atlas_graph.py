@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ SCRIPTS = REPO_ROOT / "plugin" / "scripts"
 with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
     import atlas_interfaces
     import bbx_atlas
+    import bbx_adapters
     import bbx_ctl
     import bbx_ledger
     from guards.defaults import ATLAS_DISPLAY_TEXT_LIMIT, ATLAS_MAX_NODES, ATLAS_RAW_CELL_LIMIT
@@ -30,7 +32,6 @@ class AtlasGraphTests(unittest.TestCase):
         self.workspace.mkdir()
         self.config = self.temp / "config"
         self.enterContext(patch.dict(os.environ, CODEX_BLACKBOX_CONFIG_DIR=str(self.config)))
-        os.environ.pop("BBX_ATLAS_BRIDGE", None)
         os.environ.pop(bbx_atlas.LOCK_FD_ENV, None)
         self.git("init", "-q")
 
@@ -595,19 +596,33 @@ raise RuntimeError("source must never execute")
             "api/server.py": "import client\ndef listen(): pass\n",
             "client.py": "def dispatch(): pass\n",
             "broken.py": "def broken(",
+            "bin/worker": "#!/usr/bin/env python3\ndef process(): pass\n",
             "web/view.js": "export function render() {}\n",
+            "bin/cli": "#!/usr/bin/env node\nexport function start() {}\n",
         }
         self.track(sources)
-        with (patch.object(bbx_atlas, "_open_regular", wraps=bbx_atlas._open_regular) as open_source,
-              patch.object(bbx_atlas.ast, "parse", wraps=bbx_atlas.ast.parse) as parse):
-            result = atlas_interfaces.inspect_workspace_atlas(str(self.workspace))
-        self.assertEqual(Counter(call.args[0] for call in open_source.call_args_list
-                                 if call.args[0].is_relative_to(self.workspace)),
-                         Counter(self.workspace / path for path in sources))
-        self.assertEqual(Counter(call.args[0] for call in parse.call_args_list),
-                         Counter(source.encode() for path, source in sources.items() if path.endswith(".py")))
-        self.assertEqual({item["name"] for module in result["modules"] for item in module["interfaces"]},
-                         {"listen", "dispatch", "render"})
+        for executable in ("bin/worker", "bin/cli"):
+            (self.workspace / executable).chmod(0o755)
+        for refresh in (False, True):
+            with (self.subTest(refresh=refresh), self.review({}),
+                  patch.object(bbx_atlas, "_open_regular", wraps=bbx_atlas._open_regular) as open_source,
+                  patch.object(bbx_atlas.ast, "parse", wraps=bbx_atlas.ast.parse) as parse,
+                  patch.object(bbx_atlas, "_js_refs", wraps=bbx_atlas._js_refs) as js_refs,
+                  patch.object(atlas_interfaces, "_js_interfaces",
+                               wraps=atlas_interfaces._js_interfaces) as js_interfaces):
+                result = atlas_interfaces.inspect_workspace_atlas(str(self.workspace), refresh=refresh)
+                self.assertEqual(Counter(call.args[0] for call in open_source.call_args_list
+                                         if call.args[0].is_relative_to(self.workspace)),
+                                 Counter(self.workspace / path for path in sources))
+                self.assertEqual(Counter(call.args[0] for call in parse.call_args_list),
+                                 Counter(source.encode() for path, source in sources.items()
+                                         if path.endswith(".py") or path == "bin/worker"))
+                self.assertEqual(js_refs.call_count, 2)
+                self.assertEqual(js_interfaces.call_count, 2)
+                for refs, symbols in zip(js_refs.call_args_list, js_interfaces.call_args_list):
+                    self.assertIs(refs.args[0], symbols.args[0])
+                self.assertEqual({item["name"] for module in result["modules"] for item in module["interfaces"]},
+                                 {"listen", "dispatch", "process", "render", "start"})
         with (patch.object(atlas_interfaces, "_python_interfaces_from_tree") as py_interfaces,
               patch.object(atlas_interfaces, "_js_interfaces") as js_interfaces):
             self.graph()
@@ -619,9 +634,12 @@ raise RuntimeError("source must never execute")
         self.write("openspec/atlas.md", "| known | `known/` | none | local |\n"
                    "| stale | `retired/old.py` | none | local |\n")
         rows = atlas_interfaces.parse_architecture_rows(str(self.workspace))
-        with patch.object(bbx_atlas, "_label") as label:
+        with patch.object(bbx_atlas, "_label", return_value="busy") as label:
             result = atlas_interfaces.inspect_workspace_atlas(str(self.workspace), diagnose=True, refresh=True)
-        label.assert_called_once_with(self.workspace, rows, force=True)
+        self.assertEqual(label.call_args.args, (self.workspace, rows))
+        self.assertTrue(label.call_args.kwargs["force"])
+        self.assertEqual(result["refresh_status"], "busy")
+        self.assertTrue(result["ok"])
         self.assertEqual(result["source_mode"], "code_only")
         self.assertEqual(result["diagnostics"], {
             "has_architecture_md": False, "legacy_atlas_md": True,
@@ -632,6 +650,7 @@ raise RuntimeError("source must never execute")
         self.assertIn("`openspec/atlas.md` 存在", result["markdown"])
         self.write("ARCHITECTURE.md", "| other | `other/` | none | local |\n")
         result = atlas_interfaces.inspect_workspace_atlas(str(self.workspace), diagnose=True)
+        self.assertNotIn("refresh_status", result)
         self.assertEqual(result["diagnostics"], {
             "has_architecture_md": True, "legacy_atlas_md": True,
             "unmapped_modules": ["unmapped:known/"], "pruned_count": 0,
@@ -640,11 +659,49 @@ raise RuntimeError("source must never execute")
 
     def test_interface_refresh_applies_the_shared_label_cache(self):
         self.track({"api/service.py": "def start(): pass\n"})
-        self.fake_bridge("""echo '{"layers":{"L0":{"name":"服务","why":"接收请求"}},"tags":{"n0":"入口"}}'\n""")
-        result = atlas_interfaces.inspect_workspace_atlas(str(self.workspace), refresh=True)
+        with self.review({"layers": {"L0": {"name": "服务", "why": "接收请求"}}, "tags": {"n0": "入口"}}):
+            result = atlas_interfaces.inspect_workspace_atlas(str(self.workspace), refresh=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["refresh_status"], "refreshed")
         self.assertEqual(result["layers"][0]["label"], "服务")
         self.assertEqual(result["modules"][0]["tag"], "入口")
         self.assertTrue(self.cache().is_file())
+
+    def test_refresh_status_keeps_readable_map_when_paused_or_failed(self):
+        self.track({"api/service.py": "def start(): pass\n"})
+        with (patch.object(bbx_atlas.policy, "is_workspace_paused_fast", return_value=True),
+              self.review(None) as review):
+            paused = atlas_interfaces.inspect_workspace_atlas(str(self.workspace), refresh=True)
+            review.assert_not_called()
+        self.assertEqual(paused["refresh_status"], "paused")
+        self.assertTrue(paused["ok"])
+        self.assertEqual(paused["modules"][0]["interfaces"][0]["name"], "start")
+        with patch.object(bbx_atlas, "_cache_path", return_value=None):
+            failed = atlas_interfaces.inspect_workspace_atlas(str(self.workspace), refresh=True)
+        self.assertEqual(failed["refresh_status"], "failed")
+        self.assertTrue(failed["ok"])
+        self.assertEqual(failed["modules"], paused["modules"])
+
+    def test_refresh_fails_for_doc_only_and_empty_graphs_in_cli(self):
+        documents = self.temp / "documents"
+        documents.mkdir()
+        (documents / "ARCHITECTURE.md").write_text("| notes | role | none | local |\n")
+        self.enterContext(patch.dict(os.environ, GIT_CEILING_DIRECTORIES=str(self.temp)))
+        self.assertEqual(bbx_atlas._label(documents, [{"module_id": "notes"}], force=True), "failed")
+        self.assertEqual(bbx_atlas._label(self.workspace, [], force=True), "failed")
+        for repo, mode in ((documents, "doc_only"), (self.workspace, "code_only")):
+            for options in ([], ["--json"]):
+                with self.subTest(mode=mode, options=options):
+                    result = json.loads(subprocess.check_output([
+                        sys.executable, "-B", str(SCRIPTS.parent / "runtime" / "bbx.py"),
+                        "atlas", str(repo), "--refresh", *options,
+                    ], timeout=8))
+                    self.assertTrue(result["ok"])
+                    self.assertEqual(result["refresh_status"], "failed")
+                    if options:
+                        self.assertEqual(result["source_mode"], mode)
+                    else:
+                        self.assertIn("# 黑盒拓扑与公开接口", result["markdown"])
 
     def test_doc_only_preserves_rows_and_sanitizes_all_text(self):
         outside_git = self.temp / "documents"
@@ -666,7 +723,7 @@ raise RuntimeError("source must never execute")
         for private in (absolute, "/another/private.py", "private\\", "server\\"):
             self.assertNotIn(private, raw)
 
-    def test_hot_and_active_goals_use_live_registration_and_shared_scope(self):
+    def test_hot_and_active_goals_use_ledger_scope_and_ignore_legacy_receipts(self):
         self.track({"src/entry.py": "", "util/engine.py": ""})
         self.git("-c", "user.name=Atlas", "-c", "user.email=atlas@example.invalid", "commit", "-qm", "initial")
         self.track({"fresh/new.py": ""})
@@ -675,9 +732,9 @@ raise RuntimeError("source must never execute")
         worker = self.temp / "worker"
         (worker / ".task-tmp").mkdir(parents=True)
         scope = worker / ".task-tmp/scope.json"
-        scope.write_text(json.dumps({"allowed": ["src/**", "fresh/*.py"]}))
-        (receipts / "work.json").write_text(json.dumps({"wt_real": str(worker), "goal": f"处理 {worker}/entry.py " + "a" * 80}))
-        (receipts / "gone.json").write_text(json.dumps({"wt_real": str(self.temp / "gone"), "goal": "旧任务"}))
+        scope.write_text(json.dumps({"allowed": ["util/**"]}))
+        (receipts / "work.json").write_text(json.dumps({"wt_real": str(worker), "goal": "旧任务"}))
+        self.create_v9_run("current", f"处理 {worker}/entry.py " + "a" * 80, ["src/**", "fresh/*.py"])
         nodes = self.nodes(self.graph())
         self.assertTrue(nodes["src"]["hot"])
         self.assertTrue(nodes["util"]["hot"])
@@ -686,15 +743,13 @@ raise RuntimeError("source must never execute")
         self.assertNotIn(str(worker), nodes["src"]["active_goal"])
         self.assertEqual(nodes["fresh"]["active_goal"], nodes["src"]["active_goal"])
         self.assertEqual(nodes["util"]["active_goal"], "")
-        scope.write_text(json.dumps({"allowed": ["util/**"]}))
         linked = self.temp / "linked"
         self.git("worktree", "add", "--quiet", "--detach", str(linked), "HEAD")
         self.assertTrue((linked / ".git").is_file())
         linked_nodes = self.nodes(bbx_atlas.build_atlas_graph(str(linked), []))
-        self.assertEqual(linked_nodes["src"]["active_goal"], "")
-        self.assertEqual(linked_nodes["util"]["active_goal"], nodes["src"]["active_goal"])
-        self.assertTrue(self.nodes(self.graph())["util"]["active_goal"])
-        scope.write_text(json.dumps({"allowed": ["**"]}))
+        self.assertEqual(linked_nodes["src"]["active_goal"], nodes["src"]["active_goal"])
+        self.assertEqual(linked_nodes["util"]["active_goal"], "")
+        bbx_ledger.append_event(self.workspace, "current", {"type": "batch_landed"})
         self.assertTrue(all(not node["active_goal"] for node in self.graph()["nodes"]))
 
     def cache(self):
@@ -726,17 +781,17 @@ raise RuntimeError("source must never execute")
 
     def test_config_override_and_pause_suppress_worker(self):
         self.track({"a.py": ""})
+        os.environ["BBX_ATLAS_BRIDGE"] = str(self.temp / "unreachable")
         with patch.object(subprocess, "Popen", wraps=subprocess.Popen) as popen:
             self.assertEqual(self.graph()["layers"][0]["label"], "模块")
-        self.assertFalse(any({"label", "name-layers"}.intersection(call.args[0]) for call in popen.call_args_list))
+        self.assertFalse(any("label" in call.args[0] for call in popen.call_args_list))
         self.config.mkdir(exist_ok=True)
         (self.config / "workspace_state.json").write_text(json.dumps({
             "workspaces": {str(self.workspace): {"paused": True}},
         }))
-        os.environ["BBX_ATLAS_BRIDGE"] = str(self.temp / "unreachable")
-        with patch.object(subprocess, "Popen", wraps=subprocess.Popen) as popen:
+        with self.allow_background_labels(), patch.object(subprocess, "Popen", wraps=subprocess.Popen) as popen:
             self.graph()
-        self.assertFalse(any({"label", "name-layers"}.intersection(call.args[0]) for call in popen.call_args_list))
+        self.assertFalse(any("label" in call.args[0] for call in popen.call_args_list))
         self.assertFalse(self.cache().with_suffix(".lock").exists())
 
     def test_panel_status_reads_cached_names_without_rewriting_them(self):
@@ -801,10 +856,12 @@ raise RuntimeError("source must never execute")
             run.side_effect = FileNotFoundError
             self.assertFalse(bbx_ctl.check_timer_installed())
 
-    def fake_bridge(self, script):
-        bridge = self.temp / "fake-bridge.sh"
-        bridge.write_text(script, encoding="utf-8")
-        os.environ["BBX_ATLAS_BRIDGE"] = str(bridge)
+    def review(self, reply):
+        turn = bbx_adapters.TurnResult(
+            reply is not None, 0 if reply is not None else 1, "codex",
+            raw_text=json.dumps(reply) if reply is not None else "",
+        )
+        return patch.object(bbx_adapters, "run_review", return_value=turn)
 
     def cli(self, command, *options):
         return subprocess.check_output(
@@ -813,24 +870,71 @@ raise RuntimeError("source must never execute")
         )
 
     @contextmanager
-    def workers(self):
+    def allow_background_labels(self):
+        with (patch.dict(os.environ),
+              patch.object(bbx_atlas.bbx_schema, "get_config_dir", return_value=str(self.config)),
+              patch.object(bbx_atlas.policy, "workspace_config_dir", return_value=str(self.config))):
+            os.environ.pop("CODEX_BLACKBOX_CONFIG_DIR")
+            yield
+
+    @contextmanager
+    def workers(self, reply, *, request=None):
         children = []
         launch = subprocess.Popen
+        worker = """
+import runpy
+import sys
+from pathlib import Path
+
+runtime, response, request, *argv = sys.argv[1:]
+sys.path[:0] = [str(Path(argv[0]).parent), runtime, str(Path(runtime).parent)]
+import bbx_adapters
+
+def review(**kwargs):
+    assert kwargs["backend"] == "codex" and kwargs["role"] == "reviewer"
+    assert kwargs["readonly"] and kwargs["effort"] == "low"
+    assert not any(Path(kwargs["repo_dir"]).iterdir())
+    if request:
+        Path(request).write_text(kwargs["prompt_text"], encoding="utf-8")
+        sys.stdout.write("R")
+        sys.stdout.flush()
+        sys.stdin.buffer.read(1)
+    return bbx_adapters.TurnResult(True, 0, "codex", raw_text=response)
+
+bbx_adapters.run_review = review
+sys.argv = argv
+runpy.run_path(argv[0], run_name="__main__")
+"""
 
         def popen(args, *positional, **kwargs):
-            child = launch(args, *positional, **kwargs)
-            if "label" in args:
-                children.append(child)
+            if args[2:4] != [str(SCRIPTS / "bbx_atlas.py"), "label"]:
+                return launch(args, *positional, **kwargs)
+            kwargs["env"]["CODEX_BLACKBOX_CONFIG_DIR"] = str(self.config)
+            if request is not None:
+                kwargs.update(stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            child = launch([
+                sys.executable, "-B", "-c", worker, str(SCRIPTS.parent / "runtime"),
+                json.dumps(reply), str(request) if request is not None else "", *args[2:],
+            ], *positional, **kwargs)
+            children.append(child)
             return child
 
-        with patch.object(subprocess, "Popen", side_effect=popen):
+        with self.allow_background_labels(), patch.object(subprocess, "Popen", side_effect=popen):
             try:
                 yield children
             finally:
                 for child in children:
-                    self.assertEqual(child.wait(timeout=8), 0)
+                    if child.stdin is not None:
+                        child.stdin.close()
+                for child in children:
+                    with child:
+                        try:
+                            self.assertEqual(child.wait(timeout=8), 0)
+                        except subprocess.TimeoutExpired:
+                            child.kill()
+                            raise
 
-    def test_background_lock_and_complete_anonymous_bridge_request(self):
+    def test_background_lock_deduplicates_workers_and_reports_busy_to_refresh(self):
         self.track({"private_directory/launch.py": "import store\n", "lib/data-store/store.py": ""})
         self.write("ARCHITECTURE.md",
                    "| Module | Status | Scope | Exclusions | Flow |\n"
@@ -838,18 +942,25 @@ raise RuntimeError("source must never execute")
                    "| private/request-router.py | active | 调度任务，处理 `private_directory/launch.py` "
                    "和 local/state.db | secret_code | local |\n")
         request = self.temp / "request"
-        os.environ["REQUEST_COPY"] = str(request)
-        self.fake_bridge(
-            'test "$1 $2 $3" = "run-reviewer --effort low" || exit 32\n'
-            'test -z "$(ls -A "$4")" || exit 33\n'
-            'cp "$5" "$REQUEST_COPY"\nsleep 0.2\n'
-            """echo '{"layers":{"L0":{"name":"请求","why":"接受来件"},"L1":{"name":"存储","why":""}},"tags":{"n0":"调度","n1":"落库"}}'\n"""
-        )
+        reply = {"layers": {"L0": {"name": "请求", "why": "接受来件"}, "L1": {"name": "存储", "why": ""}},
+                 "tags": {"n0": "调度", "n1": "落库"}}
         rows = bbx_ctl.parse_workspace_atlas(str(self.workspace))
-        with self.workers() as children:
+        with self.workers(reply, request=request) as children:
             first = self.graph(rows)
-            self.graph(rows)
             self.assertEqual(len(children), 1)
+            child, = children
+            ready, _, _ = select.select([child.stdout], [], [], 8)
+            self.assertTrue(ready, "Atlas worker did not signal that it held the naming lock")
+            self.assertEqual(child.stdout.read(1), b"R")
+            self.assertEqual(self.graph(rows), first)
+            with self.review(None) as review:
+                result = atlas_interfaces.inspect_workspace_atlas(str(self.workspace), refresh=True)
+                review.assert_not_called()
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["refresh_status"], "busy")
+            self.assertEqual(len(result["modules"]), 2)
+            self.assertEqual(len(children), 1)
+            self.assertIsNone(child.poll())
         self.assertEqual([l["label"] for l in first["layers"]], ["入口", "底座"])
         named = self.graph(rows)
         self.assertEqual(json.loads(self.cli("graph")), named)
@@ -869,23 +980,28 @@ raise RuntimeError("source must never execute")
 
     def test_jaccard_hit_still_spawns_for_new_tag_and_force_refreshes_both(self):
         self.track({"a.py": "", "b.py": "", "c.py": ""})
-        self.fake_bridge("""echo '{"layers":{"L0":{"name":"部件","why":""}},"tags":{"n0":"已有","n1":"已有","n2":"已有","n3":"新增"}}'\n""")
-        self.cli("name-layers")
+        reply = {"layers": {"L0": {"name": "部件", "why": ""}},
+                 "tags": {"n0": "已有", "n1": "已有", "n2": "已有", "n3": "新增"}}
+        with self.review(reply):
+            self.assertEqual(bbx_atlas._label(self.workspace, []), "refreshed")
         self.track({"d.py": ""})
-        with self.workers() as children:
+        with self.workers(reply) as children:
             first = self.graph()
             self.assertTrue(first["layers"][0]["ai_named"])
             self.assertEqual(first["layers"][0]["label"], "部件")
             self.assertEqual(self.nodes(first)["d"]["tag"], "未登记")
             self.assertEqual(len(children), 1)
-        with self.workers() as children:
+        with self.workers(reply) as children:
             self.assertEqual(self.nodes(self.graph())["d"]["tag"], "新增")
             self.assertEqual(len(children), 0)
 
-        self.fake_bridge("""echo '{"layers":{"L0":{"name":"组件","why":"重新审阅"}},"tags":{"n0":"更新","n1":"更新","n2":"更新","n3":"更新"}}'\n""")
-        self.cli("label")
-        self.assertEqual(self.graph()["layers"][0]["label"], "部件")
-        self.cli("label", "--force")
+        reply = {"layers": {"L0": {"name": "组件", "why": "重新审阅"}},
+                 "tags": {f"n{index}": "更新" for index in range(4)}}
+        with self.review(reply) as review:
+            self.assertEqual(bbx_atlas._label(self.workspace, []), "refreshed")
+            review.assert_not_called()
+            self.assertEqual(self.graph()["layers"][0]["label"], "部件")
+            self.assertEqual(bbx_atlas._label(self.workspace, [], force=True), "refreshed")
         refreshed = self.graph()
         self.assertEqual(refreshed["layers"][0]["label"], "组件")
         self.assertEqual({n["tag"] for n in refreshed["nodes"]}, {"更新"})
@@ -907,29 +1023,43 @@ raise RuntimeError("source must never execute")
         self.track({"top/entry.py": "import sink", "bottom/sink.py": ""})
         top, bottom = self.graph()["nodes"]
         self.set_cache({bottom["id"]: {"name": "存储", "why": ""}})
-        self.fake_bridge("""echo '{"layers":{"L0":{"name":"存储","why":""}},"tags":{"n0":"派单","n1":"x"}}'\n""")
-        self.cli("label")
+        with self.review({"layers": {"L0": {"name": "存储", "why": ""}}, "tags": {"n0": "派单", "n1": "x"}}):
+            self.assertEqual(bbx_atlas._label(self.workspace, []), "refreshed")
         graph = self.graph()
         self.assertEqual([(l["label"], l["ai_named"]) for l in graph["layers"]], [("入口", False), ("存储", True)])
         self.assertEqual(self.nodes(graph)[top["label"]]["tag"], "派单")
         self.assertGreater(json.loads(self.cache().read_text())["fail_until"], time.time())
 
-    def test_bridge_failure_and_invalid_reply_write_backoff(self):
+    def test_reviewer_failure_empty_and_invalid_replies_write_backoff(self):
         self.track({"a.py": ""})
-        for script in (
-            "exit 9\n",
-            """echo '{"layers":{"L0":{"name":"BAD","why":""}},"tags":{"n0":"A","unknown":"未知"}}'\n""",
+        for reply in (
+            None,
+            {},
+            {"layers": {"L0": {"name": "BAD", "why": ""}}, "tags": {"n0": "A", "unknown": "未知"}},
         ):
-            with self.subTest(script=script):
+            with self.subTest(reply=reply), self.review(reply) as review:
                 self.set_cache({})
-                self.fake_bridge(script)
                 start = time.time()
-                self.cli("name-layers")
+                result = atlas_interfaces.inspect_workspace_atlas(str(self.workspace), refresh=True)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["refresh_status"], "failed")
+                self.assertEqual(result["layers"][0]["label"], "模块")
                 cache = json.loads(self.cache().read_text())
                 self.assertEqual(cache["names"], {})
                 self.assertEqual(cache["tags"], {})
-                self.assertGreaterEqual(cache["fail_until"], start + 1800)
+                self.assertGreaterEqual(cache["fail_until"], start + bbx_atlas.NAME_BACKOFF)
+                self.assertEqual(bbx_atlas._label(self.workspace, []), "failed")
+                review.assert_called_once()
                 self.assertEqual(json.loads(self.cli("graph"))["layers"][0]["label"], "模块")
+
+    def test_name_layers_alias_is_retired(self):
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            subprocess.check_output([
+                sys.executable, "-B", str(SCRIPTS / "bbx_atlas.py"),
+                "name-layers", "--workspace", str(self.workspace),
+            ], stderr=subprocess.PIPE, text=True, timeout=8)
+        self.assertEqual(error.exception.returncode, 2)
+        self.assertIn("invalid choice", error.exception.stderr)
 
     def test_cache_path_uses_only_the_shared_config_directory(self):
         inside = self.workspace / "config"
@@ -989,19 +1119,12 @@ raise RuntimeError("source must never execute")
         self.assertEqual(nodes["src"]["active_goal"], "有效账本目标")
         self.assertEqual(nodes["util"]["active_goal"], "")
 
-    def test_bridge_labels_defaults_to_v9_run_review_adapter(self):
-        self.track({"a.py": ""})
-        runtime_dir = str(SCRIPTS.parent / "runtime")
-        if runtime_dir not in sys.path:
-            sys.path.insert(0, runtime_dir)
-        import bbx_adapters
-        reply = bbx_adapters.TurnResult(
-            True, 0, "codex",
-            raw_text='{"layers":{"L0":{"name":"核心","why":"负责核心计算"}},"tags":{"n0":"核心模块"}}',
-        )
+    def test_bridge_labels_use_only_v9_run_review_adapter(self):
+        os.environ["BBX_ATLAS_BRIDGE"] = str(self.temp / "unreachable")
         cache_path = self.cache()
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        with patch.object(bbx_adapters, "run_review", return_value=reply) as mock_review:
+        reply = {"layers": {"L0": {"name": "核心", "why": "负责核心计算"}}, "tags": {"n0": "核心模块"}}
+        with self.review(reply) as mock_review:
             payload = bbx_atlas._bridge_labels(cache_path, {"layers": ["L0"], "nodes": [], "edges": []})
         self.assertEqual(payload["layers"]["L0"]["name"], "核心")
         self.assertEqual(payload["tags"]["n0"], "核心模块")

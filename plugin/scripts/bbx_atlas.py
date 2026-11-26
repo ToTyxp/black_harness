@@ -42,7 +42,6 @@ EXCLUDED_DIRS = frozenset("test tests __tests__ fixtures archive archived node_m
 GENERIC_WORDS = frozenset("bbx plugin src lib pkg app main index".split()) | {ext[1:] for ext in CODE_SUFFIXES}
 PACKAGE_MARKERS = {"__init__.py", "index.js", "index.mjs", "index.ts", "main.mjs", "app.js"}
 MAX_DEPTH = 5
-NAME_TIMEOUT = 180
 NAME_BACKOFF = 1800
 WORDS = re.compile(r"[/_.-]+")
 TICKS = re.compile(r"`([^`\n]+)`")
@@ -548,10 +547,10 @@ def _shell_refs(source, python_refs, script_refs, resolve_script):
         except ValueError:
             continue
         heredocs = []
-        for words, delimiters in _shell_commands(words):
-            command, arguments = _shell_invocation(words)
+        for argv, delimiters in _shell_commands(words):
+            command, arguments = _shell_invocation(argv)
             if not command:
-                for word in words:
+                for word in argv:
                     if assignment := SHELL_ASSIGNMENT.fullmatch(word):
                         variables[assignment[1]] = expand(assignment[2])
             command = expand(command)
@@ -586,10 +585,10 @@ def _references(root, tracked, *, collect_interfaces=False):
         if suffix == "":
             try:
                 with _open_regular(root / path) as stream:
-                    header = stream.readline(4096)
+                    header = stream.peek(4096)[:4096].partition(b"\n")[0]
                     suffix = _shebang_suffix(header)
                     if suffix:
-                        extensionless[path] = header + stream.read()
+                        extensionless[path] = stream.read()
             except OSError:
                 continue
         if suffix:
@@ -994,26 +993,7 @@ def _v9_live_goals(root):
 def _live_metadata(root):
     recent = _git(root, "log", "-n", "15", "--name-only", "--format=", "--relative", "-z") or b""
     hot = {os.fsdecode(entry) for entry in recent.split(b"\0") if entry}
-    goals = []
-    try:
-        common = bbx_schema._repo_common_git(str(root))
-        if common:
-            goals.extend(_v9_live_goals(root))
-        receipts = sorted((Path(common) / "gate-receipts" / "worktrees").glob("*.json")) if common else []
-    except (OSError, ValueError):
-        return hot, goals
-    for path in receipts:
-        receipt = _read_json(path)
-        wt = receipt.get("wt_real")
-        goal = _safe_text(receipt.get("goal"), 60, root)
-        if not goal or not isinstance(wt, str) or not Path(wt).is_absolute() or not Path(wt).is_dir():
-            continue
-        allowed = _read_json(Path(wt) / ".task-tmp" / "scope.json").get("allowed")
-        if not isinstance(allowed, list) or any(not isinstance(pattern, str) for pattern in allowed):
-            continue
-        if allowed and set(allowed) != {"**"}:
-            goals.append((allowed, goal))
-    return hot, goals
+    return hot, _v9_live_goals(root)
 
 
 def _add_metadata(nodes, members, hot, goals):
@@ -1397,7 +1377,7 @@ def _apply_names(graph, root, *, read_only=False):
     if read_only:
         labels.apply(graph)
         return
-    allow_spawn = "CODEX_BLACKBOX_CONFIG_DIR" not in os.environ or bool(os.environ.get("BBX_ATLAS_BRIDGE"))
+    allow_spawn = "CODEX_BLACKBOX_CONFIG_DIR" not in os.environ
     should_spawn = (labels.missing and allow_spawn and cache["fail_until"] <= time.time()
                     and not policy.is_workspace_paused_fast(str(root)))
     if labels.reused or should_spawn:
@@ -1470,6 +1450,8 @@ def _topology(graph, counts, aliases):
 
 
 def _bridge_labels(path, topology):
+    import bbx_adapters
+
     request = (
         "根据节点职责和调用拓扑，给每层起不同的中文名，给每个节点写中文短签。"
         "层名一至四个汉字，why 最多二十字，短签二至六个汉字。仅返回 JSON。"
@@ -1479,49 +1461,51 @@ def _bridge_labels(path, topology):
     with tempfile.TemporaryDirectory(dir=path.parent) as temporary:
         work = Path(temporary) / "work"
         work.mkdir()
-        override = os.environ.get("BBX_ATLAS_BRIDGE")
-        if override:
-            prompt = Path(temporary) / "request"
-            prompt.write_text(request, encoding="utf-8")
-            output = subprocess.check_output(
-                ["sh", override, "run-reviewer", "--effort", "low", str(work), str(prompt)],
-                stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=NAME_TIMEOUT,
-                encoding="utf-8", errors="replace",
-            )
-        else:
-            import bbx_adapters
-            turn = bbx_adapters.run_review(
-                backend="codex", repo_dir=str(work), prompt_text=request,
-                role="reviewer", effort="low", readonly=True,
-            )
-            if not turn.ok or not turn.raw_text:
-                return {}
-            output = turn.raw_text
+        turn = bbx_adapters.run_review(
+            backend="codex", repo_dir=str(work), prompt_text=request,
+            role="reviewer", effort="low", readonly=True,
+        )
+        if not turn.ok or not turn.raw_text:
+            return {}
+        output = turn.raw_text
     payload = json.loads(output[output.index("{"):output.rindex("}") + 1])
     return payload if isinstance(payload, dict) else {}
 
 
-def _label(root, rows, force=False, inherited=None):
+def _save_label_status(path, cache, status):
+    try:
+        bbx_schema._atomic_write_json(str(path), cache)
+    except (OSError, ValueError):
+        return "failed"
+    return status
+
+
+def _label(root, rows, force=False, inherited=None, *, scan=None):
     path = _cache_path(root)
     if path is None:
-        return
+        return "failed"
     with _name_lock(path.with_suffix(".lock"), inherited) as fd:
-        if fd is None or policy.is_workspace_paused_fast(str(root)):
-            return
-        graph, counts = _build_graph(root, rows, _scan_code(root))
+        if fd is None:
+            return "busy"
+        if policy.is_workspace_paused_fast(str(root)):
+            return "paused"
+        if scan is None:
+            scan = _scan_code(root, include_metadata=False)
+        graph, counts = _build_graph(root, rows, scan)
         if graph["source_mode"] == "doc_only" or not graph["nodes"]:
-            return
+            return "failed"
         cache = _read_cache(path, root)
         labels = _CachedLabels(graph, cache)
         cache["names"].update(labels.reused)
         if not force and (not labels.missing or cache["fail_until"] > time.time()):
+            status = "failed" if labels.missing else "refreshed"
             if labels.reused:
-                bbx_schema._atomic_write_json(str(path), cache)
-            return
+                return _save_label_status(path, cache, status)
+            return status
         aliases = {node["id"]: f"n{i}" for i, node in enumerate(graph["nodes"])}
         try:
             reply = _bridge_labels(path, _topology(graph, counts, aliases))
-        except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
             reply = {}
         layers = reply.get("layers")
         changes = {}
@@ -1554,14 +1538,14 @@ def _label(root, rows, force=False, inherited=None):
                     received = True
         incomplete = _CachedLabels(graph, cache).missing
         cache["fail_until"] = time.time() + NAME_BACKOFF if incomplete or not received else 0
-        bbx_schema._atomic_write_json(str(path), cache)
+        return _save_label_status(path, cache, "refreshed" if received else "failed")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("graph").add_argument("--workspace", required=True)
-    label = commands.add_parser("label", aliases=["name-layers"])
+    label = commands.add_parser("label")
     label.add_argument("--workspace", required=True)
     label.add_argument("--force", action="store_true")
     args = parser.parse_args()

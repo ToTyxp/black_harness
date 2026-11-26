@@ -1000,6 +1000,8 @@ def _atlas(args):
     result = atlas if args.as_json else {"markdown": atlas["markdown"]}
     if args.diagnose:
         result["diagnostics"] = atlas["diagnostics"]
+    if args.refresh:
+        result["refresh_status"] = atlas["refresh_status"]
     if args.out:
         out = Path(args.out).expanduser().resolve()
         content = json.dumps(atlas, ensure_ascii=False, indent=2) + "\n" if args.as_json else atlas["markdown"]

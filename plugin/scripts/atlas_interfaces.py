@@ -103,12 +103,13 @@ def _js_named_exports(source, offset, line):
         if token.startswith(("//", "/*")):
             continue
         if token not in (",", "}"):
+            if len(specifier) == 3 or not JS_IDENTIFIER.fullmatch(token):
+                return
             specifier.append(token)
             continue
-        if len(specifier) == 1 and JS_IDENTIFIER.fullmatch(specifier[0]):
+        if len(specifier) == 1:
             exports.append((specifier[0], "export", "export { " + specifier[0] + " }", line))
-        elif (len(specifier) == 3 and specifier[1] == "as"
-              and all(JS_IDENTIFIER.fullmatch(name) for name in specifier[::2])):
+        elif len(specifier) == 3 and specifier[1] == "as":
             exports.append((specifier[2], "export", "export { " + " ".join(specifier) + " }", line))
         elif specifier or token == ",":
             return
@@ -220,9 +221,11 @@ def inspect_workspace_atlas(
 
     root = Path(workspace).expanduser().resolve() if workspace else None
     rows = parse_architecture_rows(str(root)) if root is not None else []
-    if refresh and root is not None:
-        atlas._label(root, rows, force=True)
     scan = atlas._scan_code(root, include_metadata=False, collect_interfaces=True) if root is not None else None
+    refresh_fields = {}
+    if refresh:
+        status = atlas._label(root, rows, force=True, scan=scan) if scan is not None else "failed"
+        refresh_fields["refresh_status"] = status
     nodes, members, raw_edges, pruned_count, declarative = atlas._atlas_topology(root, rows, scan)
     incoming, outgoing = atlas._neighbors(raw_edges)
     ordered = atlas._layout(nodes, raw_edges)
@@ -265,4 +268,5 @@ def inspect_workspace_atlas(
         "reuse_reminders": reminders,
         "diagnostics": diagnostics,
         "markdown": _render_markdown(layers, modules, outgoing, reminders, diagnostics if diagnose else None),
+        **refresh_fields,
     }
