@@ -829,7 +829,7 @@ def manage_launchd(action: str, label: str, interval_sec: int, plist_dir: str, e
     service_target = f"{domain_target}/{label}"
 
     if action == "uninstall":
-        bootout_launchd_service(service_target)
+        bootout_launchd_service(service_target, launchctl="launchctl")
         plist_path.unlink(missing_ok=True)
         return {"installed": False, "label": label}
 
@@ -855,7 +855,7 @@ def manage_launchd(action: str, label: str, interval_sec: int, plist_dir: str, e
             "RunAtLoad": True,
             "EnvironmentVariables": {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", **extra_env},
         }
-    bootout_launchd_service(service_target)
+    bootout_launchd_service(service_target, launchctl="launchctl")
     plist_path = launchd_plist_path(label, plist_path.parent, create_dir=True)
     pending = NamedTemporaryFile(dir=plist_path.parent, prefix=f".{label}.", delete=False)
     try:
@@ -866,8 +866,8 @@ def manage_launchd(action: str, label: str, interval_sec: int, plist_dir: str, e
         if os.path.exists(pending.name):
             os.unlink(pending.name)
 
-    subprocess.run(["/bin/launchctl", "bootstrap", domain_target, str(plist_path)], check=True)
-    chk = subprocess.run(["/bin/launchctl", "print", service_target], capture_output=True, text=True)
+    subprocess.run(["launchctl", "bootstrap", domain_target, str(plist_path)], check=True)
+    chk = subprocess.run(["launchctl", "print", service_target], capture_output=True, text=True)
     if chk.returncode != 0:
         raise RuntimeError(f"launchd service failed verification: {chk.stderr}")
     return {"installed": True, "label": label, "plist": str(plist_path)}

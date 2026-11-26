@@ -1924,11 +1924,11 @@ def launchd_plist_path(label: str, plist_dir: Path, *, create_dir: bool = False)
     return plist_path
 
 
-def bootout_launchd_service(service_target: str) -> None:
+def bootout_launchd_service(service_target: str, *, launchctl: str = "/bin/launchctl") -> None:
     try:
-        bootout = subprocess.run(["/bin/launchctl", "bootout", service_target], capture_output=True, text=True, timeout=10)
+        bootout = subprocess.run([launchctl, "bootout", service_target], capture_output=True, text=True, timeout=10)
         for attempt in range(30):
-            check = subprocess.run(["/bin/launchctl", "print", service_target], capture_output=True, text=True, timeout=5)
+            check = subprocess.run([launchctl, "print", service_target], capture_output=True, text=True, timeout=5)
             if check.returncode != 0:
                 detail = check.stderr.strip()
                 if bootout.returncode == 0 or any(line.startswith(("Could not find service ", "Could not find domain "))
