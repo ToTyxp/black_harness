@@ -994,14 +994,15 @@
       renderAtlas(s.atlas_graph);
     } else if (state.atlasSnapshot && state.atlasSnapshot.repoHash !== s.repo_hash) {
       state.atlasSnapshot = null;
-      $('count-atlas').textContent = '0';
+      $('count-atlas').textContent = '--';
       renderAtlas(null);
     }
     const atlasStale = hasWs && state.atlasSnapshot?.fingerprint !== s.atlas_fingerprint;
     $('atlas-stale').classList.toggle('hidden', !atlasStale);
-    $('count-cmds').textContent = String((s.slash_commands || []).length);
+    const commands = Array.isArray(s.slash_commands) ? s.slash_commands : null;
+    $('count-cmds').textContent = String(commands?.length ?? '--');
 
-    renderCommands(s.slash_commands || []);
+    renderCommands(commands ?? []);
     renderSpeed(s.speed_metrics);
     scheduleLivePoll();
   }
