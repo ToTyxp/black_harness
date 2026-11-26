@@ -699,7 +699,7 @@ class EngineTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.repo = self.root / "repo"
-        self.repo.mkdir()
+        subprocess.run(["git", "init", "--quiet", "--template=", str(self.repo)], check=True)
         self.wt = self.root / "slice"
         self.wt.mkdir()
         self.db = LedgerFixture()
