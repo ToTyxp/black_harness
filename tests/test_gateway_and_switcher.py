@@ -41,6 +41,44 @@ class DummyWriter:
         self.closed = True
 
 
+class TestDesktopSwitcherInstaller(unittest.TestCase):
+    script = REPO_ROOT / "scripts" / "install-desktop-switcher.sh"
+
+    def test_rejects_invalid_arguments_before_touching_target(self) -> None:
+        # A well-formed SHA that cannot reach the compiler even if parsing regresses.
+        sha = "0" * 40
+        invalid_args = [
+            ("--build_only", sha),
+            ("--buildonly", sha),
+            ("--unknown", sha),
+            ("--help", "--unknown", sha),
+            ("--backup-dir", "--unknown", sha),
+            ("extra", sha),
+            (sha, "extra"),
+        ]
+        for option in ("--build-only", "--target-app", "--backup-dir"):
+            invalid_args.extend([(sha, option), (option, "", sha)])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target_app = Path(tmp) / "Existing Switcher.app"
+            target_app.mkdir()
+            marker = target_app / "existing"
+            marker.write_text("original bundle")
+            target_inode = target_app.stat().st_ino
+            env = {**os.environ, "HOME": tmp, "TMPDIR": tmp}
+            for args in invalid_args:
+                with self.subTest(args=args):
+                    result = subprocess.run(
+                        [self.script, "--target-app", str(target_app), *args],
+                        env=env, capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 64, result.stderr)
+                    self.assertIn("SWITCHER_INSTALL_REJECT", result.stderr)
+                    self.assertEqual(target_app.stat().st_ino, target_inode)
+                    self.assertEqual(marker.read_text(), "original bundle")
+                    self.assertEqual(list(Path(tmp).iterdir()), [target_app])
+
+
 class TestGatewayAndSwitcherOffline(unittest.TestCase):
     def test_gateway_uses_shared_defaults(self) -> None:
         self.assertIs(gw.HARD_ALLOWED_COUNTRIES, defaults.ALLOWED_EXIT_COUNTRIES)

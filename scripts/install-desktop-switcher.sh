@@ -5,41 +5,57 @@
 
 set -eu
 
-REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-TARGET_APP="$HOME/Desktop/Codex Proxy Switcher.app"
-BACKUP_DIR="$HOME/.codex/proxy-switcher-backups"
+TARGET_APP=""
+BACKUP_DIR=""
 BUILD_ONLY_OUT=""
 COMMIT_SHA=""
+SHOW_HELP=""
+
+reject_args() {
+  printf 'SWITCHER_INSTALL_REJECT: %s\n' "$1" >&2
+  exit 64
+}
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --target-app)
-      TARGET_APP="${2:-}"
-      shift 2
-      ;;
-    --backup-dir)
-      BACKUP_DIR="${2:-}"
-      shift 2
-      ;;
-    --build-only)
-      BUILD_ONLY_OUT="${2:-}"
+    --target-app|--backup-dir|--build-only)
+      case "${2:-}" in
+        ''|-*) reject_args "选项 $1 需要非空路径参数" ;;
+      esac
+      case "$1" in
+        --target-app) TARGET_APP="$2" ;;
+        --backup-dir) BACKUP_DIR="$2" ;;
+        --build-only) BUILD_ONLY_OUT="$2" ;;
+      esac
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 [--target-app <path>] [--backup-dir <dir>] [--build-only <out_app>] <40-char-SHA>"
-      exit 0
+      SHOW_HELP=1
+      shift
+      ;;
+    -*)
+      reject_args "未知选项 '$1'"
       ;;
     *)
+      [ -z "$COMMIT_SHA" ] || reject_args "多余的位置参数 '$1'"
+      [ -n "$1" ] || reject_args "Commit SHA 不能为空"
       COMMIT_SHA="$1"
       shift
       ;;
   esac
 done
 
-printf '%s' "$COMMIT_SHA" | grep -Eq '^[0-9a-f]{40}$' || {
-  echo "SWITCHER_INSTALL_REJECT: 必须显式传入 40 位固定 Commit SHA，收到 '$COMMIT_SHA'" >&2
-  exit 64
-}
+if [ -n "$SHOW_HELP" ]; then
+  echo "Usage: $0 [--target-app <path>] [--backup-dir <dir>] [--build-only <out_app>] <40-char-SHA>"
+  exit 0
+fi
+
+printf '%s' "$COMMIT_SHA" | grep -Eq '^[0-9a-f]{40}$' ||
+  reject_args "必须显式传入 40 位固定 Commit SHA，收到 '$COMMIT_SHA'"
+
+REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+TARGET_APP=${TARGET_APP:-"$HOME/Desktop/Codex Proxy Switcher.app"}
+BACKUP_DIR=${BACKUP_DIR:-"$HOME/.codex/proxy-switcher-backups"}
 
 git -C "$REPO_ROOT" cat-file -e "${COMMIT_SHA}:plugin/switcher/proxy_switcher.py" || {
   echo "SWITCHER_INSTALL_REJECT: 提交 ($COMMIT_SHA) 中不存在 plugin/switcher/proxy_switcher.py" >&2
