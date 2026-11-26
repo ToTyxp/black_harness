@@ -497,38 +497,101 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
         self.enterContext(patch.dict(os.environ, CODEX_BLACKBOX_CONFIG_DIR=str(self.root / "config")))
         self.enable_autopilot()
         prefix = shlex.join(["python3", "-B", str(RUNTIME / "bbx.py")])
-        run = {"CommandLine": f"{prefix} run . demo test"}
+        questions = {"questions": [{"options": ["(Recommended) Markdown", "Plain text"]}]}
         transcript = self.root / "planning.jsonl"
         approval = {"type": "USER_INPUT", "content": "Proceed with the previous plan"}
-        planning = {"type": "USER_INPUT", "content": "The new plan looks good"}
+        planning = {"type": "USER_INPUT", "content": "/grill-me 讨论新需求"}
         transcript.write_text(json.dumps(approval) + "\n" + json.dumps(planning) + "\n")
-        session = {"transcriptPath": str(transcript)}
-        for identity in (None, "The new plan looks good", "I approve the design", "Proceed with planning",
-                         "Proceed with the plan only if approved"):
-            with self.subTest(identity=identity):
-                self.assertEqual(self.hook("PreToolUse", "run_command", run, identity=identity, **session),
-                                 {"decision": "ask"})
+        session = {"conversationId": "conv-plan", "transcriptPath": str(transcript)}
+
+        # Before entering BBX execution (initial, planning prompts, deferred release, rejection),
+        # ask_question must never be short-circuited by Autopilot.
+        for identity in (
+            None, "/grill-me 请问报告格式", "/plan 梳理架构", "/bbx-plan-max 核验计划",
+            "The new plan looks good", "I approve the design", "Proceed with planning",
+            "Proceed with the plan only if approved",
+        ):
+            with self.subTest(locked_identity=identity):
+                self.assertEqual(
+                    self.hook("PreToolUse", "ask_question", questions, identity=identity, **session),
+                    {"decision": "allow"},
+                )
+
+        # Normal read/edit/subagent/run_command autopilot behavior remains intact.
         for tool in ("write_file", "invoke_subagent", "swarm"):
-            self.assertEqual(self.hook("PreToolUse", tool), {"decision": "ask"})
-            self.assertEqual(self.hook("PreToolUse", tool, identity="Proceed"), {"decision": "allow"})
-        for command in (f"{prefix} atlas . --diagnose", f"{prefix} review . --mode plan-audit --prompt plan.md"):
-            self.assertEqual(self.hook("PreToolUse", "run_command", {"CommandLine": command}), {"decision": "allow"})
-        for command in (f"{prefix} atlas . --refresh", f"{prefix} review . --prompt plan.md"):
-            self.assertEqual(self.hook("PreToolUse", "run_command", {"CommandLine": command}), {"decision": "ask"})
-        self.assertEqual(self.hook("PreToolUse", "run_command", run, identity="Proceed", **session),
-                         {"decision": "allow"})
-        self.assertEqual(self.hook("PreToolUse", "run_command", run, userConfirmation={"approved": True}),
-                         {"decision": "allow"})
-        self.assertEqual(self.hook("PreToolUse", "run_command", run, identity="Proceed", userConfirmation=False),
-                         {"decision": "ask"})
+            self.assertEqual(self.hook("PreToolUse", tool, **session), {"decision": "allow"})
+        self.assertEqual(
+            self.hook("PreToolUse", "run_command", {"CommandLine": f"{prefix} run . demo test"}, **session),
+            {"decision": "allow"},
+        )
+
+        # Multi-turn planning interview after /grill-me stays locked on follow-up answers.
+        self.hook("PreInvocation", identity="/grill-me 讨论接口", **session)
+        self.assertEqual(
+            self.hook("PreToolUse", "ask_question", questions, identity="用 Markdown 格式", **session),
+            {"decision": "allow"},
+        )
+
+        # Explicit Proceed / userConfirmation unlocks (Recommended) auto-adoption and persists across turns.
+        self.hook("PreInvocation", identity="Proceed", **session)
+        denied = self.hook("PreToolUse", "ask_question", questions, identity="顺便处理剩余清理", **session)
+        self.assertEqual(denied["decision"], "deny")
+        self.assertIn("BBX_AUTOPILOT_RECOMMENDED: ", denied["reason"])
+        self.assertEqual(
+            self.hook("PreToolUse", "ask_question", questions, userConfirmation={"approved": True})["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            self.hook("PreToolUse", "ask_question", questions, identity="Proceed", userConfirmation=False),
+            {"decision": "allow"},
+        )
+
+        # Tail anchor merge-main completion re-locks the session even though transcript has older Proceed.
+        self.hook(
+            "PostToolUse", "run_command",
+            {"CommandLine": f"{prefix} merge-main . feat/demo {'a' * 40}"},
+            identity="确认合并", exitCode=0, toolResponse={"exitCode": 0, "stdout": "{}"}, **session,
+        )
+        self.assertEqual(
+            self.hook("PreToolUse", "ask_question", questions, identity=None, **session),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            self.hook("PreToolUse", "ask_question", questions, identity="顺便看看文档", **session),
+            {"decision": "allow"},
+        )
+
+        # Explicit BBX squad execution (e.g., child-create / batch-init) unlocks mid-execution auto-adoption.
+        self.hook(
+            "PostToolUse", "run_command",
+            {"CommandLine": f"{prefix} child-create . feat/demo"},
+            identity="开始编队", exitCode=0, toolResponse={"exitCode": 0, "stdout": "{}"}, **session,
+        )
+        self.assertEqual(
+            self.hook("PreToolUse", "ask_question", questions, identity="继续执行", **session)["decision"],
+            "deny",
+        )
+
+        # Re-entering /plan locks the session again.
+        self.hook("PreInvocation", identity="/plan 规划下一阶段", **session)
+        self.assertEqual(
+            self.hook("PreToolUse", "ask_question", questions, identity="回答澄清问题", **session),
+            {"decision": "allow"},
+        )
+
+        # Native artifact approval in transcript unlocks a fresh session.
         plan = self.root / "implementation_plan.md"
         plan.write_text("# Implementation plan\n")
+        fresh_transcript = self.root / "approved.jsonl"
         native = {"type": "USER_INPUT", "content": (
             f"Comments on artifact URI: {plan.as_uri()}\nThe user has approved this document.\n"
         )}
-        with transcript.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(native) + "\n")
-        self.assertEqual(self.hook("PreToolUse", "run_command", run, identity=None, **session), {"decision": "allow"})
+        fresh_transcript.write_text(json.dumps(native) + "\n", encoding="utf-8")
+        self.assertEqual(
+            self.hook("PreToolUse", "ask_question", questions, identity=None,
+                      conversationId="conv-approved", transcriptPath=str(fresh_transcript))["decision"],
+            "deny",
+        )
 
     def test_bbx_help_returns_a_json_decision_for_authenticated_sessions(self):
         self.enterContext(patch.dict(os.environ, CODEX_BLACKBOX_CONFIG_DIR=str(self.root / "config")))

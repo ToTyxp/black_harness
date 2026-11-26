@@ -17,7 +17,7 @@ description: BBX V9.0 runbook for optimistic batch dispatch, on-demand recovery,
 
 `/learn` 和会话纠偏先记入工作区本地 `LEARNINGS.md`，与 `TODO.md`、`IDEAS.md` 一起用 `.git/info/exclude` 隔离，平时按需读取。经用户明确授权才提炼合入项目根 `AGENTS.md` 或更新规则，合入后清理已吸收条目。细则见 `GEMINI.md`。
 
-`/bbx-auto [on|off]` 控制当前工作区的全自动推荐模式，保留首尾双锚点。开启后，当前用户轮次须收到 `Proceed` 或明确开工指令，才自动放行执行工具、采纳唯一标有 `(Recommended)` 的选项。经子分支快进合回主干前，在验收总结后等用户确认 `verified_sha`。是否启动 Codex 编队的分流确认、`/bbx-map` 同步确认、业务源码原地直改的可选 commit 询问，以及跨盒复用提问均不挂 `(Recommended)`，一律交用户本人判断。
+`/bbx-auto [on|off]` 控制当前工作区的全自动推荐模式，保留首尾双锚点。开工前等用户明确放行，开启时仅在进入 BBX 执行过程（计划 `Proceed` 或显式进入 BBX 编队）后至尾锚点合回主干确认前自动采纳唯一标有 `(Recommended)` 的选项，规划态与未进 BBX 前绝不抢答；经子分支快进合回主干前，在验收总结后等用户确认 `verified_sha`。是否启动 Codex 编队的分流确认、`/bbx-map` 同步确认、业务源码原地直改的可选 commit 询问，以及跨盒复用提问均不挂 `(Recommended)`，一律交用户本人判断。
 
 启动 Codex 编队前核对当前用户授权是否已明确包含本次编队：已走 `/plan` 且获批计划包含本次编队时直接推进（切片与 `verify_cmd` 的一次 `ask` 批准契约仍适用）；未走 `/plan` 或获批原计划为直改后临时升级为编队时，启动前先发一次不挂 `(Recommended)` 的轻确认，选项使用明确批准措辞（如「批准按当前方案启动 Codex 编队」）。
 
@@ -34,7 +34,7 @@ description: BBX V9.0 runbook for optimistic batch dispatch, on-demand recovery,
    python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py batch-init <repo> --branch feat/<slug> --goal "<goal>" --slices-file <slices_file>
    ```
    切片数据也可用 `--slices '<slices_json>'` 传入，或用 `--slices -` 从标准输入读取。需要指定批次标识时可传 `--run-id <run_id>`。以引擎实际返回的 `run_id` 和切片标识为准。
-3. 按切片在后台并发执行。Autopilot 获得开工放行后，每次调用自动 `allow`，无需逐切片提问或唤子智能体。引擎先过 `git_fence`，再用 `sandbox-exec` 真跑冻结的 `verify_cmd`。通过后自动落票并清理现场，以引擎记录的 `staged_oid` 为准。
+3. 按切片在后台并发执行，每次调用全自动 `allow`，无需逐切片提问或唤子智能体。引擎先过 `git_fence`，再用 `sandbox-exec` 真跑冻结的 `verify_cmd`。通过后自动落票并清理现场，以引擎记录的 `staged_oid` 为准。
    ```text
    python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py run <repo> <run_id> <slice_id> --auto-stage
    ```

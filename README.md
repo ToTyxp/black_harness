@@ -12,7 +12,7 @@
 
 | 命令 | 用途 | 入口 |
 | :--- | :--- | :--- |
-| **`/bbx-panel`** | 打开 `BBX Control` 面板（兼容口令「启动/打开 BBX」），切换 `pause / resume`、`Autopilot` 或触发 `scan` 巡检 | [SKILL.md](plugin/skills/bbx-panel/SKILL.md) · [bbx_ctl.py](plugin/scripts/bbx_ctl.py) |
+| **`/bbx-panel`** | 打开 `BBX Control` 面板（兼容口令「启动/打开 BBX」），切换 `pause / resume`、`Autopilot` 并只读查看状态 | [SKILL.md](plugin/skills/bbx-panel/SKILL.md) · [bbx_ctl.py](plugin/scripts/bbx_ctl.py) |
 | **`/bbx-auto`** | 查询或切换工作区首尾双锚点全自动推荐模式（**默认 `on`**，可用 `/bbx-auto off` 按工作区关闭；保留计划 `Proceed` 与 `merge-main` 确认） | [SKILL.md](plugin/skills/bbx-auto/SKILL.md) · [defaults.py](plugin/guards/defaults.py) |
 | **`/bbx-map`** | 诊断并将旧仓库一键升级对齐至新版黑盒拓扑与公开接口地图（同步 `ARCHITECTURE.md` 与面板缓存） | [SKILL.md](plugin/skills/bbx-map/SKILL.md) · [atlas_interfaces.py](plugin/scripts/atlas_interfaces.py) |
 | **`/bbx-plan-max`** | 按需唤醒只读单席核验实施计划（`🔴 feasibility_gaps` + `🔵 horizon_tradeoffs`） | [SKILL.md](plugin/skills/bbx-plan-max/SKILL.md) · [bbx.py](plugin/runtime/bbx.py) |

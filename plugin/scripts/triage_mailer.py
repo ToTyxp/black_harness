@@ -335,9 +335,11 @@ def _render_alert(tickets: list[dict], *, is_reminder: bool) -> tuple[str, str]:
     return subject, "\n".join(lines)
 
 
-def send_alert_email_strict_metadata(tickets: list[dict], cfg: dict[str, str], *, is_reminder=False) -> str:
+def send_alert_email_strict_metadata(
+    tickets: list[dict], cfg: dict[str, str], *, is_reminder=False, _endpoint=None,
+) -> str:
     """Deliver only canonical metadata and classify the SMTP outcome."""
-    endpoint = _smtp_endpoint(cfg)
+    endpoint = _smtp_endpoint(cfg) if _endpoint is None else _endpoint
     if endpoint is None:
         return "SKIPPED_UNCONFIGURED"
     host, port, mode, to_addr = endpoint
@@ -699,13 +701,16 @@ def _deliver_notifications(notif_path, state, cfg, max_retries, email_state) -> 
         outcomes.append("FAILED_EXHAUSTED")
     retried = 0
     queue = state["retry_queue"]
-    if queue and not validate_smtp_config(cfg):
+    endpoint = _smtp_endpoint(cfg) if queue else None
+    if queue and endpoint is None:
         outcomes.append("SKIPPED_UNCONFIGURED")
         queue = []
     for item in queue:
         nid, tids, kind = item["notification_id"], item["ticket_ids"], item["kind"]
         append_jsonl_fsync(notif_path, [_notification_record(nid, "PENDING", tids, kind)])
-        outcome = send_alert_email_strict_metadata(item["tickets"], cfg, is_reminder=kind == "reminder")
+        outcome = send_alert_email_strict_metadata(
+            item["tickets"], cfg, is_reminder=kind == "reminder", _endpoint=endpoint,
+        )
         if item["fail_count"]:
             retried += 1
         results = [_notification_record(nid, outcome, tids, kind)]

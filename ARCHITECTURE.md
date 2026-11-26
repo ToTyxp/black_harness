@@ -31,7 +31,7 @@ flowchart LR
 | `codex-net-gateway` | 双回环口同协议探测 `SG/AU` 地域围栏、代次锁防竞态与 `SOCKS5h` 域名隧道转发 | 不解密 TLS、不放行明文 HTTP 或裸 IP / Fake-IP | `Codex CLI / Desktop -> 合规 SG/AU 代理上游` |
 | `desktop-proxy-switcher` | 母仓同源纳管、WAL + CAS 修订号事务切换、暂存编译重签安装桌面 `.app` | 不继承危险 `NO_PROXY`、不原位篡改签名包体 | `桌面交互 -> ~/.codex/.env + 网关选路策略` |
 | `plugin-release-publisher` | 从母仓 `main` 导出 `chmod a-w` 只读快照、强验三份规则白名单、切前排空旧池、原子切换全局软链、全链路失败回滚并支持 `--rollback <sha>` | 严禁从 `plugin/` 脏树或非 `main` 分支发布 | `母仓 refs/heads/main -> ~/.gemini/config/plugins/codex-blackbox` |
-| `scheduled-triage-mailer` | 游标增量扫描异常事件、无新异常零 API / 零邮件、白名单脱敏分诊与 SMTP 报警，配合 `resolve_ticket.py` 销账 | 绝不外发报错原文与本地路径、不后台自动改码 | `events/*.jsonl -> inbox.jsonl + 报警通知` |
+| `scheduled-triage-mailer` | 后台 `launchd` 定时游标增量扫描异常事件、无新异常且无待重试通知零 API / 零邮件、白名单脱敏分诊与 SMTP 报警，配合 `resolve_ticket.py` 销账 | 绝不外发报错原文与本地路径、不后台自动改码 | `events/*.jsonl -> inbox.jsonl + 报警通知` |
 | `capture-compliance-auditor` | 基于 `scripts/bbx_capture/` 与 `bbx-capture-audit.py` 执行离线全流程排练与真实抓包合规审计（验证沙箱边界、子代理审批、隔离审查与发布红线） | 不介入日常线上热路径、不修改生产配置 | `排练或抓包会话 -> 结构化合规审计报告` |
 
 ## 3. 全局架构红线

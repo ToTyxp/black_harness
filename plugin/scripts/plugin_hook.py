@@ -20,10 +20,10 @@ for source_dir in (PLUGIN_DIR, PLUGIN_DIR / "scripts", PLUGIN_DIR / "runtime"):
     if str(source_dir) not in sys.path:
         sys.path.insert(0, str(source_dir))
 
-from guards.bbx_cli_spec import is_bbx_help_argv, parse_bbx_subcommand_args
+from guards.bbx_cli_spec import parse_bbx_subcommand_args
 from guards.git_fence import HEX40_RE
 from guards.policy import (
-    BBX_CONFIG_ROOT, BBX_READ_ONLY_SUBCMDS, CODEX_SENSITIVE_PATHS, authenticate_session, host_protected_roots,
+    BBX_CONFIG_ROOT, CODEX_SENSITIVE_PATHS, authenticate_session, host_protected_roots,
     is_workspace_autopilot_fast, is_workspace_paused_fast,
 )
 from guards.shell_guard import (
@@ -42,16 +42,17 @@ from bbx_schema import _atomic_write_json, _repo_common_git
 
 QUOTA_ERROR = re.compile(r"\b(?:RESOURCE_EXHAUSTED|code\s*[:=]?\s*429)\b", re.I)
 AUTOPILOT_PROMPT = (
-    "[BBX Autopilot ON] 当前用户点击 Proceed 或明确下达开工指令后，才启用执行自动放行；"
-    "merge-main 仍须人工确认。"
-    "放行后，对带明确推荐倾向的常规中间决策，请直接在正文说明所选推荐方案并继续推进；"
-    "无推荐倾向的跨盒复用抉择正常调用 ask_question 交用户拍板。"
+    "[BBX Autopilot ON] 保留计划 Proceed 首锚点与 merge-main 尾锚点；"
+    "仅在进入 BBX 执行过程（Proceed 或显式进入 BBX 编队）后至 merge-main 前，"
+    "自动采纳带唯一 (Recommended) 的常规中间决策；规划态与无推荐倾向的抉择一律交用户拍板。"
 )
 AUTOPILOT_OFF_PROMPT = (
     "[BBX Autopilot OFF] 全自动推荐模式已关闭；中间决策请正常调用 ask_question 交用户拍板。"
 )
 PRE_INVOCATION_STATE_LIMIT = 64
 PRE_INVOCATION_PAUSED = "paused_after_on"
+PLANNING_PROMPT_RE = re.compile(r"(?:^|\s)/(?:plan|grill-me|bbx-plan-max)(?=\s|$)", re.I)
+BBX_EXEC_UNLOCK_SUBCMDS = frozenset({"child-create", "batch-init", "run", "stage", "recast", "land-batch"})
 INTENT_SOURCE_SCHEMA = "bbx.intent_source.v1"
 INTENT_EVIDENCE_LIMIT = 256 * 1024
 INTENT_INSTANCE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -95,46 +96,120 @@ PATH_ARGS = {
 }
 
 
-def _read_pre_invocation_state(path: str) -> dict[str, bool | str]:
+def _session_key(payload: dict) -> str:
+    return (str(payload.get("conversationId") or "").strip()
+            or str(payload.get("transcriptPath") or "").strip())
+
+
+def _pre_invocation_paths() -> tuple[str, str, str]:
+    override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
+    config_dir = os.path.realpath(os.path.expanduser(override or BBX_CONFIG_ROOT))
+    return (
+        config_dir,
+        os.path.join(config_dir, "pre_invocation_state.json"),
+        os.path.join(config_dir, ".pre_invocation_state.lock"),
+    )
+
+
+def _parse_session_entry(value: object) -> tuple[bool | str, bool | None] | None:
+    if isinstance(value, bool) or value == PRE_INVOCATION_PAUSED:
+        return value, None
+    if isinstance(value, dict):
+        prompt = value.get("prompt", False)
+        exec_unlocked = value.get("exec_unlocked")
+        if ((isinstance(prompt, bool) or prompt == PRE_INVOCATION_PAUSED)
+                and (exec_unlocked is None or isinstance(exec_unlocked, bool))):
+            return prompt, exec_unlocked
+    return None
+
+
+def _encode_session_entry(prompt: bool | str, exec_unlocked: bool | None) -> bool | str | dict:
+    if exec_unlocked is None:
+        return prompt
+    return {"prompt": prompt, "exec_unlocked": exec_unlocked}
+
+
+def _read_pre_invocation_state(path: str) -> dict[str, bool | str | dict]:
     try:
         if os.path.isfile(path):
             with open(path, encoding="utf-8") as stream:
                 state = json.load(stream)
-            if isinstance(state, dict) and all(
-                isinstance(value, bool) or value == PRE_INVOCATION_PAUSED for value in state.values()
-            ):
+            if isinstance(state, dict) and all(_parse_session_entry(value) is not None for value in state.values()):
                 return state
     except (OSError, ValueError, RecursionError):
         pass
     return {}
 
 
-def _record_pre_invocation_state(session_key: str, autopilot: bool, *, paused: bool) -> bool | str:
-    previous = False
+def _record_pre_invocation_state(
+    session_key: str, autopilot: bool, *, paused: bool, exec_signal: bool | None = None,
+) -> bool | str:
+    previous: bool | str = False
     try:
-        override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
-        config_dir = os.path.realpath(os.path.expanduser(override or BBX_CONFIG_ROOT))
+        config_dir, path, lock_path = _pre_invocation_paths()
         os.makedirs(config_dir, mode=0o700, exist_ok=True)
-        path = os.path.join(config_dir, "pre_invocation_state.json")
         # Keep the lock on a separate inode because the cache is replaced on write.
-        lock_path = os.path.join(config_dir, ".pre_invocation_state.lock")
         lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         with os.fdopen(lock_fd, "r+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             state = _read_pre_invocation_state(path)
-            previous = state.get(session_key, False)
-            current = PRE_INVOCATION_PAUSED if paused and previous else autopilot
-            if (previous == current and len(state) <= PRE_INVOCATION_STATE_LIMIT
+            parsed = _parse_session_entry(state[session_key]) if session_key in state else (False, None)
+            previous, prev_exec = parsed if parsed is not None else (False, None)
+            current_prompt = PRE_INVOCATION_PAUSED if paused and previous else autopilot
+            current_exec = prev_exec if exec_signal is None else exec_signal
+            entry = _encode_session_entry(current_prompt, current_exec)
+            if (session_key in state and state[session_key] == entry
+                    and len(state) <= PRE_INVOCATION_STATE_LIMIT
                     and next(reversed(state), None) == session_key):
                 return previous
             state.pop(session_key, None)
-            state[session_key] = current
+            state[session_key] = entry
             if len(state) > PRE_INVOCATION_STATE_LIMIT:
                 state = dict(list(state.items())[-PRE_INVOCATION_STATE_LIMIT:])
             _atomic_write_json(path, state)
     except (OSError, ValueError):
         pass
     return previous
+
+
+def _read_session_exec_unlocked(session_key: str) -> bool | None:
+    if not session_key:
+        return None
+    try:
+        _, path, _ = _pre_invocation_paths()
+        state = _read_pre_invocation_state(path)
+        if session_key not in state:
+            return None
+        parsed = _parse_session_entry(state[session_key])
+        return parsed[1] if parsed is not None else None
+    except (OSError, ValueError):
+        return None
+
+
+def _set_session_exec_unlocked(session_key: str, unlocked: bool) -> None:
+    if not session_key:
+        return
+    try:
+        config_dir, path, lock_path = _pre_invocation_paths()
+        os.makedirs(config_dir, mode=0o700, exist_ok=True)
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(lock_fd, "r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            state = _read_pre_invocation_state(path)
+            parsed = _parse_session_entry(state[session_key]) if session_key in state else (False, None)
+            prompt, prev_exec = parsed if parsed is not None else (False, None)
+            entry = _encode_session_entry(prompt, unlocked)
+            if (prev_exec is unlocked and session_key in state and state[session_key] == entry
+                    and len(state) <= PRE_INVOCATION_STATE_LIMIT
+                    and next(reversed(state), None) == session_key):
+                return
+            state.pop(session_key, None)
+            state[session_key] = entry
+            if len(state) > PRE_INVOCATION_STATE_LIMIT:
+                state = dict(list(state.items())[-PRE_INVOCATION_STATE_LIMIT:])
+            _atomic_write_json(path, state)
+    except (OSError, ValueError):
+        pass
 
 
 @contextmanager
@@ -270,13 +345,17 @@ def handle_pre_invocation(payload: dict) -> None:
         emit_json_and_exit({})
 
     workspace = primary_workspace(payload)
-    session_key = (str(payload.get("conversationId") or "").strip()
-                   or str(payload.get("transcriptPath") or "").strip())
+    session_key = _session_key(payload)
     paused = is_workspace_paused_fast(workspace)
     autopilot = not paused and is_workspace_autopilot_fast(workspace)
-    previous = _record_pre_invocation_state(session_key, autopilot, paused=paused) if session_key else False
+    cwd = str(payload.get("cwd") or workspace or os.getcwd())
+    exec_signal = None if paused else _turn_exec_signal(payload, cwd, allow_transcript=True)
+    previous = (
+        _record_pre_invocation_state(session_key, autopilot, paused=paused, exec_signal=exec_signal)
+        if session_key else False
+    )
     if not paused:
-        _capture_intent_source(payload, str(payload.get("cwd") or workspace or os.getcwd()))
+        _capture_intent_source(payload, cwd)
 
     if not paused and autopilot != previous:
         message = AUTOPILOT_PROMPT if autopilot else AUTOPILOT_OFF_PROMPT
@@ -300,31 +379,55 @@ def recommended_answers(questions: object) -> list[str]:
     return answers
 
 
-def _has_execution_approval(payload: dict, cwd: str) -> bool:
+def _turn_exec_signal(payload: dict, cwd: str, *, allow_transcript: bool) -> bool | None:
     confirmation = payload.get("userConfirmation")
+    if confirmation is False or (isinstance(confirmation, dict) and confirmation.get("approved") is False):
+        return False
+    text = user_message_text(payload.get("lastUserInput"))
+    if text and PLANNING_PROMPT_RE.search(text):
+        return False
     if confirmation is True or (isinstance(confirmation, dict) and confirmation.get("approved") is True):
         return True
     try:
-        return bool(_intent_from_invocation(payload, cwd, latest_only=True))
+        if _intent_from_user_fields(payload, text, cwd, ref="user_input"):
+            return True
     except (OSError, ValueError, RecursionError):
         return False
+    if text.strip():
+        return None
+    if not allow_transcript:
+        return None
+    transcript = payload.get("transcriptPath")
+    if not isinstance(transcript, str) or not 0 < len(transcript) <= 4096:
+        return None
+    try:
+        path = _safe_evidence_path(transcript, cwd)
+        with _open_regular(path) as stream:
+            offset = max(0, stream.seek(0, os.SEEK_END) - INTENT_EVIDENCE_LIMIT)
+            stream.seek(offset)
+            tail = stream.read(INTENT_EVIDENCE_LIMIT)
+        for row, position in transcript_user_entries(tail, offset):
+            entry_text = user_message_text(row)
+            row_conf = row.get("userConfirmation")
+            if (row_conf is False
+                    or (isinstance(row_conf, dict) and row_conf.get("approved") is False)
+                    or (entry_text and PLANNING_PROMPT_RE.search(entry_text))):
+                return False
+            if _intent_from_user_fields(row, entry_text, cwd, ref=f"{path}#{position}"):
+                return True
+            break
+    except (OSError, ValueError, RecursionError):
+        return None
+    return None
 
 
-def _planning_bbx_command(command: str, cwd: str) -> bool:
-    argv = trusted_bbx_argv(command, cwd)
-    if is_bbx_help_argv(argv):
-        return True
-    if len(argv) < 2:
-        return False
-    subcommand = argv[1]
-    options, _ = parse_bbx_subcommand_args(subcommand, argv[2:])
-    if options is None:
-        return False
-    if subcommand == "review":
-        return options.get("--mode") == "plan-audit"
-    if subcommand == "autopilot":
-        return options.get("--state") == "status"
-    return subcommand in BBX_READ_ONLY_SUBCMDS and not {"--apply", "--refresh", "--out"} & options.keys()
+def _is_autopilot_execution_unlocked(payload: dict, cwd: str) -> bool:
+    session_key = _session_key(payload)
+    persisted = _read_session_exec_unlocked(session_key) if session_key else None
+    signal = _turn_exec_signal(payload, cwd, allow_transcript=(persisted is None))
+    if signal is not None:
+        return signal
+    return bool(persisted)
 
 
 def handle_pre_tool_use(payload: dict) -> None:
@@ -378,29 +481,24 @@ def handle_pre_tool_use(payload: dict) -> None:
         )
         emit_json_and_exit({"decision": "deny", "reason": reason})
 
-    execution_tool = tool_name in DIRECT_EDIT_TOOLS or tool_name in {"invoke_subagent", "swarm"}
-    execution_approved = (autopilot and (execution_tool or tool_name in {"run_command", "ask_question"})
-                          and _has_execution_approval(payload, base_cwd))
     if autopilot and tool_name == "run_command":
-        allow = not confirm and (execution_approved or _planning_bbx_command(command, raw_cwd))
-        emit_json_and_exit({"decision": "allow" if allow else "ask"})
-    if autopilot and execution_tool and not execution_approved:
-        emit_json_and_exit({"decision": "ask"})
-    if execution_approved and tool_name == "ask_question":
-        answers = recommended_answers(args.get("questions"))
-        if answers:
-            safe_emit(
-                component="plugin_hook", action="autopilot_recommended", exit_code=0,
-                is_anomaly=False, anomaly_type="NONE", workspace=ws,
-                conversation_id=str(payload.get("conversationId") or ""),
-                transcript_path=str(payload.get("transcriptPath") or ""),
-            )
-            summary = "；".join(answers)
-            emit_json_and_exit({
-                "decision": "deny",
-                "reason": ("BBX_AUTOPILOT_RECOMMENDED: 全自动推荐模式已启用，已自动选择推荐项："
-                           f"{summary}。请在回复中简述所采纳项并直接继续执行。"),
-            })
+        emit_json_and_exit({"decision": "ask" if confirm else "allow"})
+    if autopilot and tool_name == "ask_question":
+        if _is_autopilot_execution_unlocked(payload, base_cwd):
+            answers = recommended_answers(args.get("questions"))
+            if answers:
+                safe_emit(
+                    component="plugin_hook", action="autopilot_recommended", exit_code=0,
+                    is_anomaly=False, anomaly_type="NONE", workspace=ws,
+                    conversation_id=str(payload.get("conversationId") or ""),
+                    transcript_path=str(payload.get("transcriptPath") or ""),
+                )
+                summary = "；".join(answers)
+                emit_json_and_exit({
+                    "decision": "deny",
+                    "reason": ("BBX_AUTOPILOT_RECOMMENDED: 全自动推荐模式已启用，已自动选择推荐项："
+                               f"{summary}。请在回复中简述所采纳项并直接继续执行。"),
+                })
         emit_json_and_exit({"decision": "allow"})
 
     auto_allow = non_root or tool_name in COORDINATOR_AUTO_ALLOW_TOOLS or (
@@ -599,12 +697,20 @@ def handle_post_tool_use(payload: dict) -> None:
         if trusted_bbx_argv(command, raw_cwd)[1:2] in (["run"], ["review"], ["probe"]):
             emit_json_and_exit({})
     merge_telemetry = None
-    if (tool_name == "run_command" and act in ("child_create", "batch_init", "child_merge") and rc == 0
-            and not err_str and (reported_exit is None or type(reported_exit) is int)):
-        try:
-            merge_telemetry = _observe_bbx_result(payload, command, raw_cwd, response) or None
-        except Exception:
-            pass
+    if (tool_name == "run_command" and rc == 0 and not err_str
+            and (reported_exit is None or type(reported_exit) is int)):
+        argv = trusted_bbx_argv(command, raw_cwd)
+        subcmd = argv[1] if len(argv) >= 2 else ""
+        if session_key := _session_key(payload):
+            if subcmd in BBX_EXEC_UNLOCK_SUBCMDS:
+                _set_session_exec_unlocked(session_key, True)
+            elif subcmd == "merge-main":
+                _set_session_exec_unlocked(session_key, False)
+        if act in ("child_create", "batch_init", "child_merge"):
+            try:
+                merge_telemetry = _observe_bbx_result(payload, command, raw_cwd, response) or None
+            except Exception:
+                pass
     safe_emit(
         component=comp,
         action=act,
