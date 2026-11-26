@@ -417,11 +417,14 @@ class TestPoolClientWatchdog(unittest.TestCase):
                 patch.object(sys, "stdout", io.StringIO()),
                 patch.object(bbx_codex_pool, "get_config_dir", return_value=str(ROOT)),
                 patch.object(bbx_codex_pool, "read_json", return_value={}),
+                patch.object(bbx_codex_pool, "_canonical_executable", return_value="/bin/codex"),
                 patch.object(bbx_codex_pool, "start_pool", return_value=True),
                 patch.object(bbx_codex_pool, "socket_exchange", return_value={"status": 0}) as exchange,
             ):
                 self.assertEqual(bbx_codex_pool.main(), 0)
-                exchange.assert_called_once_with(ROOT, {"action": "run", "prompt": "check", **wanted}, timeout)
+                exchange.assert_called_once_with(ROOT, {
+                    "action": "run", "prompt": "check", "codex": "/bin/codex", **wanted,
+                }, timeout)
                 turn = Turn(None, ROOT, {"cwd": ROOT, "role": "sol", "prompt": "check"})
                 self.assertEqual(turn.limits, wanted)
 
@@ -499,6 +502,32 @@ class TestPoolClientWatchdog(unittest.TestCase):
                 self.assertEqual(client.mock_calls[2][0], "sendall")
 
 
+class TestPoolExecutableIdentity(unittest.TestCase):
+    def test_legacy_status_uses_the_executable_from_the_state_file(self):
+        pool = bbx_codex_pool
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory)
+            original = str(config / "codex-old")
+            replacement = str(config / "codex-new")
+            active = {"running": True, "stopping": False, "active_turns": 1,
+                      "snapshot_root": pool.SNAPSHOT_ROOT, "config_revision": [1, 2, 3]}
+            started = {**active, "active_turns": 0, "codex": replacement}
+            (config / pool.STATE).write_text(json.dumps({"codex": original}))
+            with (patch.object(pool, "control", side_effect=[active, active, active, started]) as control,
+                  patch.object(pool, "config_revision", return_value=active["config_revision"]),
+                  patch.object(pool, "wait_for_exit", return_value=True) as drained,
+                  patch.object(pool.subprocess, "Popen") as spawn):
+                self.assertIs(pool.start_pool(config, original, config), True)
+                spawn.assert_not_called()
+                self.assertIs(pool.start_pool(config, replacement, config), False)
+                drained.assert_called_once_with(config, pool.STARTUP_SEC)
+                spawn.assert_called_once()
+                self.assertEqual(spawn.call_args.args[0][-4:], ["--codex", replacement, "--home", str(config)])
+                self.assertEqual(control.call_args_list, [
+                    call(config, "status"), call(config, "status"), call(config, "stop"), call(config, "status"),
+                ])
+
+
 class TestPoolDrain(unittest.IsolatedAsyncioTestCase):
     async def test_status_stop_run_does_not_fall_back_while_active_turns_drain(self):
         pool = bbx_codex_pool
@@ -508,18 +537,20 @@ class TestPoolDrain(unittest.IsolatedAsyncioTestCase):
                 broker = pool.Broker(config, "codex", config)
             broker.active = 1
 
-            async def exchange(action):
+            async def exchange(action, **params):
                 reader = asyncio.StreamReader()
-                reader.feed_data(json.dumps({"token": broker.token, "action": action}).encode() + b"\n")
+                reader.feed_data(json.dumps({"token": broker.token, "action": action, **params}).encode() + b"\n")
                 writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
                 await broker.session(reader, writer)
                 return json.loads(writer.write.call_args.args[0])
 
             status = await exchange("status")
             self.assertEqual((status["stopping"], status["active_turns"]), (False, 1))
+            broker.run_turn = AsyncMock()
+            replaced = await exchange("run", codex=broker.executable + "-previous")
+            self.assertEqual((replaced["status"], replaced["fallback"]), (75, False))
             stopping = await exchange("stop")
             self.assertEqual((stopping["stopping"], stopping["active_turns"]), (True, 1))
-            broker.run_turn = AsyncMock()
             response = await exchange("run")
             broker.run_turn.assert_not_awaited()
             self.assertEqual((response["status"], response["fallback"], response["anomaly_reason"]),
@@ -847,6 +878,48 @@ class PoolFixture:
 
 
 class TestPoolAndProbes(PoolFixture, unittest.TestCase):
+    def test_warm_pool_restarts_for_a_different_canonical_executable(self):
+        self.assertTrue(self.worker("warm up")["ok"])
+        first = json.loads(self.pool_command("status").stdout)
+        self.assertEqual(first["codex"], str(self.fake_cli.resolve()))
+
+        alias = self.root / "codex-alias"
+        alias.symlink_to(self.fake_cli)
+        self.env["CODEX_BIN"] = str(alias)
+        self.assertTrue(self.worker("same executable")["metrics"]["pool_hit"])
+
+        replacement = self.root / "codex-replacement"
+        shutil.copy2(self.fake_cli, replacement)
+        alias.unlink()
+        alias.symlink_to(replacement)
+        result = self.worker("different executable")
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["metrics"]["pool_hit"])
+        second = json.loads(self.pool_command("status").stdout)
+        self.assertEqual(second["codex"], str(replacement.resolve()))
+        self.assertNotEqual(first["pid"], second["pid"])
+        self.assertEqual(len(self.rpc("initialize")), 2)
+
+    def test_warm_pool_uses_client_models_and_tiers(self):
+        self.assertTrue(self.worker("warm up")["ok"])
+        self.env.update(CODEX_SOL_MODEL="custom-worker", CODEX_ASTRA_MODEL="custom-sol-preview")
+        astra = self.worker("astra override", tier="astra")
+        sol = self.review("sol alias override", "--model", "sol")
+        explicit_request = {"role": "reviewer", "cwd": str(self.reader_target), "readonly": True,
+                            "prompt": "explicit tier", "model": "custom-model", "service_tier": "flex"}
+        explicit = json.loads(self.pool_command("run", input=json.dumps(explicit_request)).stdout)
+        self.assertEqual(explicit["status"], 0, explicit)
+        for result, thread, turn, model, tier in zip(
+            (astra, sol, explicit), self.rpc("thread/start")[-3:], self.rpc("turn/start")[-3:],
+            ("custom-sol-preview", "custom-worker", "custom-model"), ("fast", "ultrafast", "flex"), strict=True,
+        ):
+            metrics = result["metrics"]
+            self.assertTrue(metrics["pool_hit"], result)
+            self.assertEqual((metrics["model"], metrics["requested_tier"]), (model, tier))
+            self.assertEqual((thread["params"]["model"], thread["params"]["serviceTier"]), (model, tier))
+            self.assertEqual(turn["params"]["serviceTier"], tier)
+        self.assertEqual(len(self.rpc("initialize")), 1)
+
     def test_rejected_turn_start_keeps_a_concurrent_turn_and_server_alive(self):
         self.assertTrue(self.worker("warm up")["ok"])
         before = json.loads(self.pool_command("status").stdout)

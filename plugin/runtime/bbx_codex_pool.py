@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import signal
 import socket
 import stat
@@ -21,7 +22,7 @@ import time
 from bbx_pool_home import get_config_dir, lock_file, read_json, write_json
 from bbx_pool_policy import COMPACTION_ESCALATION, CompactionEscalation
 from bbx_pool_rpc import AppServer, MESSAGE_LIMIT, RpcError, STDERR_LOG, error_summary, write_stderr_log
-from bbx_pool_turn import Turn, watchdog_limits
+from bbx_pool_turn import Turn, role_settings, watchdog_limits
 from guards.defaults import DEFAULT_POOL_IDLE_SEC
 
 STATE = "pool_state.json"
@@ -162,9 +163,15 @@ def _pool_transition(config):
     return None
 
 
+def _canonical_executable(executable):
+    executable = os.path.expanduser(executable)
+    return os.path.realpath(shutil.which(executable) or executable)
+
+
 def _start_locked(config, executable, home):
     if _snapshot_changed():
         raise PoolSnapshotStale("The active plugin snapshot changed while starting the pool")
+    executable = _canonical_executable(executable)
     status = control(config, "status")
     if status["running"]:
         stale = status.get("snapshot_root") != SNAPSHOT_ROOT
@@ -172,7 +179,15 @@ def _start_locked(config, executable, home):
             if stale:
                 raise PoolSnapshotStale("The previous plugin snapshot is still draining its Codex pool")
             raise PoolDraining("The Codex pool is draining")
-        if not stale and (status["config_revision"] == config_revision(home) or status["active_turns"]):
+        previous_executable = status.get("codex")
+        if previous_executable is None and not stale:
+            # Older brokers only recorded this identity in the state file. Keep the
+            # stored path as written in case a symlink now points to a different binary.
+            state = read_json(config / STATE, {})
+            if isinstance(state, dict):
+                previous_executable = state.get("codex")
+        if (not stale and previous_executable in (None, executable)
+                and (status["config_revision"] == config_revision(home) or status["active_turns"])):
             return True
         control(config, "stop")
         if not wait_for_exit(config, STARTUP_SEC):
@@ -193,7 +208,8 @@ def _start_locked(config, executable, home):
     rc = None
     while time.monotonic() < deadline:
         status = control(config, "status")
-        if status["running"] and not status["stopping"] and status.get("snapshot_root") == SNAPSHOT_ROOT:
+        if (status["running"] and not status["stopping"] and status.get("snapshot_root") == SNAPSHOT_ROOT
+                and status.get("codex", executable) == executable):
             return False
         rc = process.poll()
         if rc is not None:
@@ -223,7 +239,7 @@ def wait_for_exit(config, timeout):
 class Broker:
     def __init__(self, config, executable, home):
         self.config = config
-        self.executable = executable
+        self.executable = _canonical_executable(executable)
         self.home = home
         self.rpc = AppServer()
         self.token = secrets.token_urlsafe(32)
@@ -246,12 +262,15 @@ class Broker:
                     self.request_stop()
                 response = {"running": True, "active_turns": self.active, "stopping": self.stopping,
                             "pid": os.getpid(), "config_revision": self.revision, "snapshot_root": SNAPSHOT_ROOT,
+                            "codex": self.executable,
                             "live_turns": [turn.snapshot() for turn in list(self.turns)]}
             elif action == "run" and request.get("snapshot_root", SNAPSHOT_ROOT) != SNAPSHOT_ROOT:
                 response = _retry_response(PoolSnapshotStale("The request belongs to a different plugin snapshot"))
             elif action == "run":
                 if self.stopping:
                     response = _retry_response(PoolDraining("The Codex pool is draining"))
+                elif request.get("codex") is not None and request["codex"] != self.executable:
+                    response = _retry_response(PoolDraining("The Codex pool executable changed before dispatch"))
                 else:
                     response = await self.run_turn(request, reader)
             else:
@@ -356,6 +375,17 @@ class Broker:
 
 def run_request(config, executable, home, request):
     limits = watchdog_limits(request)
+    if "role" in request:
+        try:
+            model, _, tier, _ = role_settings(
+                request["role"], request.get("effort"), request.get("model"), request.get("readonly"),
+                service_tier=request.get("service_tier"),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            return {"status": 64, "fallback": False, "anomaly_reason": "turn_failed",
+                    "anomaly_detail": error_summary(exc)}
+        request = {**request, "model": model, "service_tier": tier}
+    executable = _canonical_executable(executable)
     token = _startup_error.set("")
     try:
         hit = start_pool(config, executable, home)
@@ -372,7 +402,7 @@ def run_request(config, executable, home, request):
     try:
         wall = limits["max_wall_sec"]
         timeout = wall + RUN_TIMEOUT_GRACE_SEC if wall else None
-        result = socket_exchange(config, {**request, **limits, "action": "run"}, timeout)
+        result = socket_exchange(config, {**request, **limits, "action": "run", "codex": executable}, timeout)
     except (PoolSnapshotStale, PoolDraining) as exc:
         result = _retry_response(exc)
     except PoolUnavailable as exc:
@@ -395,7 +425,8 @@ def main():
     config = Path(get_config_dir())
     home = (args.home or config / "codex-home").resolve()
     state = read_json(config / STATE, {})
-    executable = args.codex or state.get("codex") or "codex"
+    requested_codex = os.environ.get("CODEX_BIN") if args.action == "run" else None
+    executable = args.codex or requested_codex or state.get("codex") or "codex"
     if args.action == "serve":
         os.umask(0o077)
         try:

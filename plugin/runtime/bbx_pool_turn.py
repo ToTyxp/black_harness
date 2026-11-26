@@ -97,22 +97,26 @@ def is_network_error(message, info=None):
     return bool(NETWORK_ERROR_TYPES.intersection(info_types) or NET_ERR_PAT.search(message))
 
 
-def role_settings(role, effort, model=None, readonly=None):
+def role_settings(role, effort, model=None, readonly=None, *, service_tier=None):
+    """Resolve role defaults or use the model and tier paired by the client."""
     default_model, default_effort, tier = ROLE_DEFAULTS[role]
     is_readonly = role == "plan-audit" or readonly is True
     if model not in (None, "") and (not isinstance(model, str) or not MODEL_NAME.fullmatch(model)):
         raise ValueError("Invalid Codex model name")
+    if service_tier is not None and (not isinstance(service_tier, str) or not service_tier):
+        raise ValueError("Invalid Codex service tier")
     if not model:
         alias = "sol" if role == "sol" else "astra"
         model = os.environ.get(f"CODEX_{alias.upper()}_MODEL") or default_model
-    elif model in ("sol", "astra"):
-        default_model, _, tier = ROLE_DEFAULTS[model]
-        model = os.environ.get(f"CODEX_{model.upper()}_MODEL") or default_model
-    else:
-        tier = ROLE_DEFAULTS["sol" if "sol" in model.lower() else "astra"][2]
+    elif service_tier is None:
+        if model in ("sol", "astra"):
+            default_model, _, tier = ROLE_DEFAULTS[model]
+            model = os.environ.get(f"CODEX_{model.upper()}_MODEL") or default_model
+        else:
+            tier = ROLE_DEFAULTS["sol" if "sol" in model.lower() else "astra"][2]
     if effort is not None and (role not in ("reviewer", "plan-audit") or effort not in EFFORTS):
         raise ValueError("Unsupported reasoning effort")
-    return model, effort or default_effort, tier, is_readonly
+    return model, effort or default_effort, service_tier or tier, is_readonly
 
 
 def instructions(readonly, role=None):
@@ -145,6 +149,7 @@ class Turn:
             readonly = True
         self.model, self.effort, self.tier, self.readonly = role_settings(
             self.role, request.get("effort"), request.get("model"), readonly,
+            service_tier=request.get("service_tier"),
         )
         if self.role == "reviewer" and not self.readonly and not review_sandbox_cwd(self.cwd):
             raise ValueError("Executable review requires a managed review checkout")
