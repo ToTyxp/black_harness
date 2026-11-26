@@ -1456,6 +1456,26 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(out.read_text(), "previous review")
         self.instance.assert_not_called()
 
+    def test_recast_clears_pending_marker_only_after_the_ledger_append(self):
+        self.init("orders")
+        pending = self.wt / ".task-tmp" / bbx_git.RECAST_PENDING_FILE
+        pending.parent.mkdir()
+        pending.write_text("{}")
+
+        with patch.object(bbx_ledger, "append_event", side_effect=OSError("append interrupted")):
+            self.cli("recast", RUN_ID, "orders", ok=False)
+        self.assertTrue(pending.is_file())
+        self.assertEqual(self.events()[-1]["type"], "slice_created")
+
+        def append(repo, run_id, event):
+            self.assertTrue(pending.is_file())
+            return self.db.append_event(repo, run_id, event)
+
+        with patch.object(bbx_ledger, "append_event", side_effect=append):
+            self.cli("recast", RUN_ID, "orders")
+        self.assertEqual(self.events()[-1]["type"], "slice_recast")
+        self.assertFalse(pending.exists())
+
     def test_recast_audit_uses_notes_only_for_blank_reason_and_status_omits_audit_body(self):
         self.init({"slice_id": "orders", "spec": SPEC})
         self.cli("run", RUN_ID, "orders", "--note", "private note", "--findings", '["private finding"]')

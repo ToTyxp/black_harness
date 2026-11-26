@@ -555,6 +555,7 @@ def _recast(args):
         archive = git.recast_slice_clone(repo, wt, slice_id=slice_id, base_sha=base_sha)
         _event(repo, run_id, "slice_recast", slice_id=slice_id, head_sha=base_sha, base_sha=base_sha,
                archive_ref=archive, reason=args.reason, session_id=None, compaction_extensions=0, **audit)
+        git.clear_pending_recast(wt)
     return {"run_id": run_id, "slice_id": slice_id, "archive_ref": archive, "head_sha": base_sha}
 
 
