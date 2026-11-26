@@ -3,6 +3,13 @@
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+TEST_PATTERNS=(
+  'test_v9*.py'
+  'test_v71_pool_and_probes.py'
+  'test_gateway_and_switcher.py'
+  'test_v8*.py'
+  'test_atlas_*.py'
+)
 
 usage() {
   printf 'Usage: %s [--target-sha <40-character commit SHA>]\n' "$0"
@@ -58,27 +65,45 @@ unset BBX_RELEASE_LOCK_FD
 printf 'Candidate snapshot %s\n' "$target"
 git -C "$repo" archive "$target:plugin" | tar -xf - -C "$fixture/plugin"
 git -C "$repo" archive "$target" scripts/publish-plugin-release.sh scripts/bbx_capture | tar -xf - -C "$fixture"
-cp "$repo"/tests/test_v9*.py "$repo"/tests/test_v71_pool_and_probes.py "$repo"/tests/test_v8*.py \
-  "$repo"/tests/test_gateway_and_switcher.py "$repo"/tests/pool_transport_fixture.py "$fixture/tests/"
+for pattern in "${TEST_PATTERNS[@]}"; do
+  cp "$repo"/tests/$pattern "$fixture/tests/"
+done
+cp "$repo/tests/pool_transport_fixture.py" "$fixture/tests/"
 
 assert_snapshot() {
   python3 -B -c '
+import os
 from pathlib import Path
+from runpy import run_path
+import stat
 import sys
 
 root = Path(sys.argv[1])
-required = ("plugin.json", "hooks.json", "runtime/bbx.py", "runtime/bbx_git.py",
-            "runtime/bbx_ledger.py", "runtime/bbx_adapters.py", "runtime/hooks/commit-msg")
-for name in required:
+defaults = run_path(sys.argv[2])
+rules = root / "rules"
+expected = defaults["RELEASE_RULE_FILES"]
+if (rules.is_symlink() or not rules.is_dir() or {entry.name for entry in rules.iterdir()} != set(expected)
+        or any((rules / name).is_symlink() or not (rules / name).is_file() for name in expected)):
+    names = ", ".join(sorted(expected))
+    sys.exit(f"plugin/rules must contain only {names}")
+
+executables = set(defaults["RELEASE_EXECUTABLE_FILES"])
+for name in dict.fromkeys((*defaults["RELEASE_REQUIRED_FILES"], *executables)):
     path = root / name
-    if not path.is_file() or path.is_symlink():
+    if path.is_symlink() or not path.is_file():
         sys.exit(f"Missing release file {name}")
-for path in (root, *root.rglob("*")):
-    if path.is_symlink() or path.stat().st_mode & 0o222:
-        sys.exit(f"Expected a read-only release entry: {path}")
-if not (root / required[-1]).stat().st_mode & 0o111:
-    sys.exit("commit-msg is not executable")
-' "$1"
+    if name in executables and not path.stat().st_mode & 0o111:
+        sys.exit(f"Release file is not executable: {name}")
+
+def fail_walk(error):
+    raise error
+
+for directory, dirs, files in os.walk(root, onerror=fail_walk):
+    for path in (Path(directory), *(Path(directory) / name for name in dirs + files)):
+        mode = path.lstat().st_mode
+        if mode & 0o222 or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            sys.exit(f"Expected a read-only release entry: {path}")
+' "$1" "$repo/plugin/guards/defaults.py"
 }
 
 chmod -R a-w "$fixture/plugin"
@@ -114,7 +139,7 @@ if [[ $(uname -s) != Darwin || ! -x /usr/bin/sandbox-exec ]]; then
   printf 'The lifecycle verification requires macOS sandbox-exec.\n' >&2
   status=1
 fi
-for pattern in 'test_v9*.py' 'test_v71_pool_and_probes.py' 'test_gateway_and_switcher.py' 'test_v8*.py'; do
+for pattern in "${TEST_PATTERNS[@]}"; do
   python3 -B -m unittest discover -s tests -p "$pattern" || status=1
 done
 exit "$status"
