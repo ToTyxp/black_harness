@@ -215,6 +215,12 @@ class PaneSnapshotTests(unittest.TestCase):
 
     def test_autopilot_route_and_live_switch(self):
         private_path = str(self.root / "live-atlas-input")
+        other_workspace = self.root / "other workspace"
+        other_workspace.mkdir()
+        other_plugin = self.root / "other-plugin"
+        (other_plugin / "scripts").mkdir(parents=True)
+        (other_plugin / "scripts" / "bbx_ctl.py").touch()
+        self.env["CODEX_BLACKBOX_PLUGIN_LINK"] = str(other_plugin)
         (self.workspace / "worker.py").touch()
         subprocess.run(["git", "-C", str(self.workspace), "add", "worker.py"], check=True, capture_output=True)
         (self.workspace / "ARCHITECTURE.md").write_text(
@@ -263,11 +269,23 @@ assert.deepEqual(status.status.atlas_graph.nodes.map(({ label }) => label), ['de
 assert.equal(Object.hasOwn(status.status, 'atlas_modules'), false);
 assert.ok(!JSON.stringify(status).includes(process.argv[3]));
 
-const autopilot = (state) => post('/api/autopilot', { workspaceUri, state });
+const repo_hash = status.status.repo_hash;
+const autopilot = (state) => post('/api/autopilot', { workspaceUri, state, repo_hash });
 assert.deepEqual(autopilot('bad'), { ok: false, error: 'INVALID_AUTOPILOT_STATE' });
 assert.deepEqual(post('/api/autopilot', {}), { ok: false, error: 'NO_ACTIVE_WORKSPACE' });
 assert.deepEqual(post('/api/toggle', { workspaceUri, target: 'autopilot', state: 'on' }),
                  { ok: false, error: 'INVALID_MODE' });
+for (const [path, body] of [
+  ['/api/toggle', { mode: 'paused' }],
+  ['/api/autopilot', { state: 'off' }],
+]) {
+  assert.deepEqual(post(path, { ...body, workspaceUri }), { ok: false, error: 'REPO_HASH_REQUIRED' });
+  assert.deepEqual(post(path, { ...body, workspaceUri: process.argv[5], repo_hash }),
+                   { ok: false, error: 'REPO_HASH_MISMATCH' });
+}
+const other = post('/api/status', { workspaceUri: process.argv[5] }).status;
+assert.equal(other.paused, defaultPaused);
+assert.equal(other.autopilot, defaultAutopilot);
 
 const elements = new Map();
 function createElement() {
@@ -316,7 +334,7 @@ assert.equal(button.disabled, false);
 assert.equal(button.attributes.get('aria-pressed'), String(defaultAutopilot));
 assert.equal(button.classList.contains('on'), defaultAutopilot && !defaultPaused);
 assert.equal(autopilot('off').autopilot, false);
-assert.equal(post('/api/toggle', { workspaceUri, mode: 'active' }).status.paused, false);
+assert.equal(post('/api/toggle', { workspaceUri, mode: 'active', repo_hash }).status.paused, false);
 await elements.get('refresh-btn').events.get('click')();
 assert.equal(button.attributes.get('aria-pressed'), 'false');
 const click = button.events.get('click');
@@ -328,20 +346,22 @@ assert.equal(button.attributes.get('aria-pressed'), 'true');
 assert.ok(button.classList.contains('on'));
 assert.deepEqual(autopilot('status'), { ok: true, autopilot: true, paused: false });
 
-assert.equal(post('/api/toggle', { workspaceUri, mode: 'paused' }).status.paused, true);
-await elements.get('refresh-btn').events.get('click')();
+await elements.get('ws-toggle').events.get('click')();
 assert.equal(button.attributes.get('aria-pressed'), 'true');
 assert.ok(!button.classList.contains('on'));
 await click();
 assert.equal(button.attributes.get('aria-pressed'), 'false');
 assert.deepEqual(requests.filter(({ path }) => path === '/api/autopilot'), ['on', 'off'].map((state) => ({
-  path: '/api/autopilot', method: 'POST', body: { workspaceUri, conversationId: '', state },
+  path: '/api/autopilot', method: 'POST', body: { workspaceUri, conversationId: '', state, repo_hash },
 })));
+assert.deepEqual(requests.find(({ path }) => path === '/api/toggle'), {
+  path: '/api/toggle', method: 'POST', body: { workspaceUri, conversationId: '', mode: 'paused', repo_hash },
+});
 """
         result = subprocess.run(
             ["node", "--experimental-vm-modules", "--input-type=module", "-e", script,
              PANEL_MAIN.as_uri(), self.workspace.as_uri(), private_path,
-             json.dumps([DEFAULT_WORKSPACE_AUTOPILOT, DEFAULT_WORKSPACE_PAUSED])],
+             json.dumps([DEFAULT_WORKSPACE_AUTOPILOT, DEFAULT_WORKSPACE_PAUSED]), other_workspace.as_uri()],
             env=self.env, capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stderr)

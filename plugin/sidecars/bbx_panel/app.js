@@ -1060,17 +1060,21 @@
     $('refresh-btn').disabled = busy;
   }
 
+  function showWorkspaceControlError(res, fallback) {
+    showToast(res?.error === 'REPO_HASH_MISMATCH' ? '当前项目已切换，请刷新后重试' : fallback);
+  }
+
   async function switchMode(targetMode, msg) {
     if (state.busy || !state.status?.has_workspace) return;
     setBusy(true);
     state.statusSeq += 1;
     try {
-      const res = await postApi('/api/toggle', { mode: targetMode });
+      const res = await postApi('/api/toggle', { mode: targetMode, repo_hash: state.status.repo_hash });
       if (res?.ok && res.status) {
         renderStatus(res.status);
         showToast(msg);
       } else {
-        showToast('项目开关更新失败');
+        showWorkspaceControlError(res, '项目开关更新失败');
       }
     } catch {
       showToast('请求侧车切换失败');
@@ -1081,7 +1085,7 @@
 
   $('ws-toggle').addEventListener('click', () => {
     const nextMode = state.status?.paused ? 'active' : 'paused';
-    switchMode(nextMode, nextMode === 'paused' ? '已暂停当前项目' : '已恢复当前项目');
+    return switchMode(nextMode, nextMode === 'paused' ? '已暂停当前项目' : '已恢复当前项目');
   });
 
   $('autopilot-toggle').addEventListener('click', async () => {
@@ -1090,8 +1094,11 @@
     setBusy(true);
     state.statusSeq += 1;
     try {
-      const res = await postApi('/api/autopilot', { state: nextState });
-      if (!res?.ok) throw new Error('AUTOPILOT_FAILED');
+      const res = await postApi('/api/autopilot', { state: nextState, repo_hash: state.status.repo_hash });
+      if (!res?.ok) {
+        showWorkspaceControlError(res, 'Autopilot 更新失败');
+        return;
+      }
       renderStatus({ ...state.status, autopilot: res.autopilot, paused: res.paused });
       showToast(res.autopilot ? (res.paused ? 'Autopilot 将在项目恢复后启用' : 'Autopilot 已开启') : 'Autopilot 已关闭');
     } catch {

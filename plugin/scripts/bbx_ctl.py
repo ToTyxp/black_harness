@@ -844,9 +844,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--conversation-id", default="")
         if name == "status":
             p.add_argument("--no-workspace", action="store_true")
+        else:
+            p.add_argument("--repo-hash")
 
     p_auto = sub.add_parser("autopilot")
     p_auto.add_argument("--workspace", default=os.getcwd())
+    p_auto.add_argument("--repo-hash")
     p_auto.add_argument("--state", choices=("on", "off", "toggle", "status"), default="toggle")
 
     p_ui = sub.add_parser("render-ui")
@@ -869,6 +872,9 @@ def main() -> None:
     conv_id = str(getattr(args, "conversation_id", "") or "").strip()
 
     try:
+        repo_hash = getattr(args, "repo_hash", None)
+        if repo_hash is not None and (not ws or repo_hash != telemetry_store.hash_repo(ws)):
+            raise bbx_schema.SchemaError("REPO_HASH_MISMATCH", "REPO_HASH_MISMATCH")
         if args.cmd == "status":
             result = collect_status(ws, conversation_id=conv_id)
         elif args.cmd in ("pause", "resume"):

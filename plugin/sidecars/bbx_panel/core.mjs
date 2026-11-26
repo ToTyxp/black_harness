@@ -35,19 +35,14 @@ function resolvePythonBin() {
 }
 
 export function resolveBbxCtlPath() {
+  const bundled = join(__dirname, '..', '..', 'scripts', 'bbx_ctl.py');
+  if (existsSync(bundled)) return realpathSync(bundled);
   if (process.env.CODEX_BLACKBOX_SELFTEST === '1' && process.env.CODEX_BLACKBOX_PLUGIN_LINK) {
     const custom = join(process.env.CODEX_BLACKBOX_PLUGIN_LINK, 'scripts', 'bbx_ctl.py');
     if (existsSync(custom)) return realpathSync(custom);
   }
   const activeLinkCtl = join(homedir(), '.gemini', 'config', 'plugins', 'codex-blackbox', 'scripts', 'bbx_ctl.py');
-  if (existsSync(activeLinkCtl)) {
-    try {
-      return realpathSync(activeLinkCtl);
-    } catch {
-      // fall through to bundled sibling script
-    }
-  }
-  return realpathSync(join(__dirname, '..', '..', 'scripts', 'bbx_ctl.py'));
+  return realpathSync(activeLinkCtl);
 }
 
 function findAppDataDirs() {
@@ -110,6 +105,7 @@ function runBbxCtl(args) {
   const ctl = resolveBbxCtlPath();
   const out = execFileSync(py, ['-B', ctl, ...args], {
     encoding: 'utf-8',
+    stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 15000,
     env: {
       ...process.env,
@@ -138,26 +134,29 @@ export function handleStatus(data = {}, fallbackConv = '') {
   }
 }
 
+function runWorkspaceControl(data, fallbackConv, args, failureCode) {
+  const ws = resolveWorkspace(data, fallbackConv);
+  if (!ws) return { ok: false, error: 'NO_ACTIVE_WORKSPACE' };
+  const repoHash = data?.repo_hash;
+  if (typeof repoHash !== 'string' || !repoHash) return { ok: false, error: 'REPO_HASH_REQUIRED' };
+  try {
+    return { ok: true, result: runBbxCtl([...args, '--workspace', ws, `--repo-hash=${repoHash}`]) };
+  } catch (err) {
+    const error = err?.stderr?.trim() === 'BBX_CTL_ERR: REPO_HASH_MISMATCH' ? 'REPO_HASH_MISMATCH' : failureCode;
+    return { ok: false, error };
+  }
+}
+
 export function handleToggle(data = {}, fallbackConv = '') {
   const mode = String(data?.mode || '').trim();
-  if (mode !== 'paused' && mode !== 'active') {
-    return { ok: false, error: 'INVALID_MODE' };
-  }
-
-  const ws = resolveWorkspace(data, fallbackConv);
-  if (!ws) {
-    return { ok: false, error: 'NO_ACTIVE_WORKSPACE' };
-  }
-  try {
-    const action = mode === 'paused' ? 'pause' : 'resume';
-    const convId = resolveConvId(data, fallbackConv);
-    const args = [action, '--workspace', ws];
-    if (convId) args.push('--conversation-id', convId);
-    const status = runBbxCtl(args);
-    return { ok: true, status };
-  } catch {
-    return { ok: false, error: 'TOGGLE_FAILED' };
-  }
+  if (mode !== 'paused' && mode !== 'active') return { ok: false, error: 'INVALID_MODE' };
+  const args = [mode === 'paused' ? 'pause' : 'resume'];
+  const convId = resolveConvId(data, fallbackConv);
+  if (convId) args.push('--conversation-id', convId);
+  const reply = runWorkspaceControl(data, fallbackConv, args, 'TOGGLE_FAILED');
+  if (!reply.ok) return reply;
+  delete reply.result.atlas_modules;
+  return { ok: true, status: reply.result };
 }
 
 export function handleAutopilot(data = {}, fallbackConv = '') {
@@ -165,15 +164,9 @@ export function handleAutopilot(data = {}, fallbackConv = '') {
   if (!['on', 'off', 'toggle', 'status'].includes(state)) {
     return { ok: false, error: 'INVALID_AUTOPILOT_STATE' };
   }
-  const ws = resolveWorkspace(data, fallbackConv);
-  if (!ws) return { ok: false, error: 'NO_ACTIVE_WORKSPACE' };
-
-  try {
-    const result = runBbxCtl(['autopilot', '--workspace', ws, '--state', state]);
-    return { ok: true, autopilot: result.autopilot === true, paused: result.paused === true };
-  } catch {
-    return { ok: false, error: 'AUTOPILOT_FAILED' };
-  }
+  const reply = runWorkspaceControl(data, fallbackConv, ['autopilot', '--state', state], 'AUTOPILOT_FAILED');
+  if (!reply.ok) return reply;
+  return { ok: true, autopilot: reply.result.autopilot === true, paused: reply.result.paused === true };
 }
 
 async function runBbxCtlAsync(args, timeout = 12000) {
