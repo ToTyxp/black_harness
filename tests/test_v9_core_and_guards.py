@@ -924,6 +924,31 @@ class WorkspaceFlagTests(RepoFixture):
                 run.assert_not_called()
         self.assertFalse(bbx_schema.get_workspace_state("")["autopilot"])
 
+    def test_legacy_effective_mode_migrates_to_canonical_workspace_state(self):
+        path = self.config / "workspace_state.json"
+        workspace = str(self.repo)
+        legacy = {"workspace_mode": "active", "effective_mode": "paused", "governance_mode": "agile"}
+        path.write_text(json.dumps({"workspaces": {workspace: legacy}}))
+        original = path.read_bytes()
+
+        state = bbx_schema.get_workspace_state(workspace, persist_migration=False)
+        self.assertIs(state["paused"], True)
+        self.assertEqual(state["workspace_mode"], "paused")
+        self.assertEqual(state["effective_mode"], "paused")
+        self.assertEqual(path.read_bytes(), original)
+
+        state = bbx_schema.get_workspace_state(workspace)
+        self.assertEqual(state["workspace_mode"], "paused")
+        self.assertEqual(state["effective_mode"], "paused")
+        self.assertEqual(state["governance_mode"], "agile")
+        self.assertTrue(state["updated_at"])
+        stored = json.loads(path.read_text())["workspaces"][workspace]
+        self.assertEqual(stored, {"schema_version": 3, "paused": True, "updated_at": state["updated_at"]})
+        self.assertTrue(policy.is_workspace_paused_fast(workspace))
+        snapshot = path.read_bytes()
+        self.assertEqual(bbx_schema.get_workspace_state(workspace), state)
+        self.assertEqual(path.read_bytes(), snapshot)
+
     def test_linked_worktree_inherits_off_and_pause(self):
         workspace = str(self.repo)
         child = str(self.root / "linked child")
@@ -985,6 +1010,7 @@ class WorkspaceFlagTests(RepoFixture):
         bbx_schema.set_workspace_pause(str(subdir), False)
         entries = json.loads(path.read_text())["workspaces"]
         self.assertEqual(entries[str(subdir)], entry)
+        self.assertEqual(set(entries[str(self.repo)]), {"schema_version", "paused", "autopilot", "updated_at"})
         self.assertFalse(entries[str(self.repo)]["paused"])
         self.assertIs(entries[str(self.repo)]["autopilot"], False)
         self.assertFalse(policy.is_workspace_autopilot_fast(str(subdir)))

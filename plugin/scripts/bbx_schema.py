@@ -268,10 +268,10 @@ def _workspace_state_unlocked(
         autopilot = not state["autopilot"]
     if autopilot is not None:
         state["autopilot"] = bool(autopilot)
-    stored = state.copy()
+    stored = {key: state[key] for key in ("schema_version", "paused", "updated_at")}
     # Pause changes and migrations keep an implicit Autopilot setting tied to the default.
-    if autopilot is None and (not isinstance(raw, dict) or "autopilot" not in raw):
-        del stored["autopilot"]
+    if autopilot is not None or (isinstance(raw, dict) and "autopilot" in raw):
+        stored["autopilot"] = state["autopilot"]
     if paused is not None or autopilot is not None or (persist and raw is not None and workspaces.get(ws_real) != stored):
         state["updated_at"] = stored["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
         workspaces[ws_real] = stored
