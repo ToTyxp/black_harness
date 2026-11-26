@@ -3,8 +3,9 @@
 
 import argparse
 import ast
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from contextlib import contextmanager
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
@@ -29,7 +30,7 @@ if RUNTIME_DIR not in sys.path:
 import bbx_ledger
 import bbx_schema
 import telemetry_store
-from atlas_rows import ARCHITECTURE, LEGACY_ATLAS, parse_architecture_rows
+from atlas_rows import ARCHITECTURE, parse_architecture_rows
 from guards import git_fence, policy
 from guards.defaults import ATLAS_DISPLAY_TEXT_LIMIT, ATLAS_MAX_NODES as MAX_NODES
 
@@ -46,7 +47,6 @@ WORDS = re.compile(r"[/_.-]+")
 TICKS = re.compile(r"`([^`\n]+)`")
 TAG_SEPARATOR = re.compile(r"[，,、；;：:（(]")
 FORWARDED = re.compile(r"向\s*`[^`\n]+`\s*转发")
-BOUNDARY_PATH = re.compile(r"[^\s`，。；：、（）《》“”]+")
 ABSOLUTE_PATH = re.compile(
     r"""(?<![A-Za-z0-9_./\\])(?:~?/|[A-Za-z]:[/\\]|\\\\)[^\s`"'<>|,;()\[\]{}，。；：、（）《》“”]*"""
 )
@@ -54,6 +54,20 @@ FILE_NAME = re.compile(
     r"(?<![\w.-])[\w.-]+\.(?:" + "|".join(sorted(suffix[1:] for suffix in CODE_SUFFIXES)) + r")(?![\w.-])"
 )
 PYTHON_CALLS = {"run", "Popen", "check_output", "check_call", "call", "spec_from_file_location", "import_module"}
+SHEBANG_SUFFIXES = dict.fromkeys(("sh", "bash", "zsh", "dash", "ksh"), ".sh")
+SHEBANG_SUFFIXES.update(python=".py", python3=".py", node=".js")
+SHELL_RUNNERS = SHEBANG_SUFFIXES.keys() | {".", "source", "osascript"}
+SHELL_PREFIXES = {"!", "if", "then", "elif", "else", "do", "while", "until", "time"}
+SHELL_WRAPPERS = {"command", "exec", "env", "nohup", "timeout", "xargs"}
+SHELL_WRAPPER_OPTIONS = {
+    "env": {"-u", "--unset", "-C", "--chdir"},
+    "exec": {"-a"},
+    "timeout": {"-k", "--kill-after", "-s", "--signal"},
+    "xargs": {"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--max-args", "--max-procs"},
+}
+SHELL_ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)=(.*)")
+SHELL_VARIABLE = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
+SHELL_BOUNDARY = re.compile(r"[();&|]+")
 JS_EXEC = {"execFile", "execFileSync", "spawn", "spawnSync", "fork"}
 JS_PATH_CALLS = {"join", "resolve", "realpathSync", "fileURLToPath", "URL"}
 JS_COMMENT = r"//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)"
@@ -89,30 +103,33 @@ def _tracked_files(root):
     if raw is None:
         return None
     directories = {}
-    files = set()
+    files = {}
     for entry in filter(None, raw.split(b"\0")):
         relative = os.fsdecode(entry)
         path = root / relative
         try:
             if path.parent not in directories:
                 directories[path.parent] = path.parent.resolve() == path.parent
-            if directories[path.parent] and stat.S_ISREG(path.lstat().st_mode):
-                files.add(relative)
+            if directories[path.parent]:
+                mode = path.lstat().st_mode
+                if stat.S_ISREG(mode):
+                    files[relative] = mode
         except (OSError, RuntimeError):
             continue
     return files
 
 
-def _is_code(path):
+def _code_suffix(path, mode):
     name = posixpath.basename(path).lower()
     stem, suffix = posixpath.splitext(name)
-    return (
-        suffix in CODE_SUFFIXES
-        and not name.startswith(("test_", "selftest"))
-        and not stem.endswith((".test", ".spec", "_test"))
-        and "_archived" not in path.lower()
-        and not EXCLUDED_DIRS.intersection(path.lower().split("/")[:-1])
-    )
+    if name.startswith(("test_", "selftest")) or stem.endswith((".test", ".spec", "_test")):
+        return None
+    if any(part in EXCLUDED_DIRS or part.endswith("_archived") or part.startswith("archived_")
+           for part in path.lower().split("/")[:-1]):
+        return None
+    if suffix in CODE_SUFFIXES or (not suffix and mode & 0o111):
+        return suffix
+    return None
 
 
 def _safe_text(value, limit, workspace):
@@ -139,16 +156,6 @@ def _path_like(fragment):
 
 
 def _fragments(text):
-    # The row parser strips backticks at the two cell boundaries.
-    first, *rest = text.split("`")
-    if not rest and BOUNDARY_PATH.fullmatch(text) and _path_like(text):
-        return {text}, set()
-    if rest and BOUNDARY_PATH.fullmatch(first):
-        leading_code = len(rest) % 2 and first.isascii() and rest[0].startswith(" ")
-        if _path_like(first) or leading_code:
-            text = "`" + text
-    if text.count("`") % 2:
-        text += "`"
     text = FORWARDED.sub("", text)
     claims = {part.strip() for part in TICKS.findall(text)}
     prose = ABSOLUTE_PATH.sub(" ", TICKS.sub(" ", text))
@@ -181,12 +188,14 @@ def _python_names(path):
     return (".".join(parts[index:]) for index in range(len(parts)))
 
 
-def _python_refs(source, path, modules, files, script_refs):
+def _python_tree(source):
     try:
-        tree = ast.parse(source)
+        return ast.parse(source)
     except (SyntaxError, ValueError, RecursionError):
-        return
+        return None
 
+
+def _python_refs(tree, path, modules, files, script_refs):
     def resolve(name, level):
         if not level:
             return modules.get(name)
@@ -217,10 +226,17 @@ def _python_refs(source, path, modules, files, script_refs):
             if name == "spec_from_file_location":
                 args = node.args[1:2]
                 keywords = {"location"}
+            elif name == "import_module":
+                args = node.args[:1]
+                keywords = {"name"}
             else:
                 args = node.args
-                keywords = {"name"} if name == "import_module" else {"args", "executable"}
+                keywords = {"args", "executable"}
             pending = args + [kw.value for kw in node.keywords if kw.arg in keywords]
+            if name == "import_module":
+                for arg in pending:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        yield resolve(arg.value, 0), 2
             while pending:
                 expr = pending.pop()
                 if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
@@ -251,6 +267,20 @@ def _open_regular(path):
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise OSError("Atlas input must be a regular file")
         yield stream
+
+
+def _shebang_suffix(header):
+    if not header.startswith(b"#!"):
+        return None
+    try:
+        words = shlex.split(os.fsdecode(header[2:]))
+    except ValueError:
+        return None
+    command = next((posixpath.basename(word) for word in words), "")
+    if command == "env":
+        command = next((posixpath.basename(word) for word in words[1:]
+                        if not word.startswith("-") and not SHELL_ASSIGNMENT.fullmatch(word)), "")
+    return SHEBANG_SUFFIXES.get(command)
 
 
 class _JavaScript:
@@ -458,103 +488,180 @@ def _python_stdin(arguments):
     return True
 
 
-def _shell_refs(source, python_refs, script_refs):
+def _shell_invocation(words):
+    args = deque(words)
+    while args:
+        word = args.popleft()
+        if word in SHELL_PREFIXES or SHELL_ASSIGNMENT.fullmatch(word):
+            continue
+        program = posixpath.basename(word)
+        if program not in SHELL_WRAPPERS or "/" in word and not word.startswith("/"):
+            return word, list(args)
+
+        while args and args[0].startswith("-"):
+            option = args.popleft()
+            if program == "command" and option in {"-v", "-V"}:
+                return "", []
+            if option in SHELL_WRAPPER_OPTIONS.get(program, ()) and args:
+                args.popleft()
+            if option == "--":
+                break
+        if program == "timeout" and args:
+            args.popleft()
+    return "", []
+
+
+def _shell_commands(words):
+    command, redirects = [], []
+    words = iter(words)
+    for word in words:
+        if SHELL_BOUNDARY.fullmatch(word):
+            yield command, redirects
+            command, redirects = [], []
+        elif word.startswith(("<", ">")):
+            operand = next(words, "")
+            if word == "<<" and operand == "-":
+                operand += next(words, "")
+            if word == "<<" and operand:
+                redirects.append(operand)
+        else:
+            command.append(word)
+    yield command, redirects
+
+
+def _shell_refs(source, python_refs, script_refs, resolve_script):
     lines = iter(source.splitlines(keepends=True))
+    variables = {}
+
+    def expand(word):
+        return SHELL_VARIABLE.sub(lambda ref: variables.get(ref[1] or ref[2], ref[0]), word)
+
     for line in lines:
         while line.endswith("\\\n"):
             line = line[:-2] + next(lines, "")
-        if line.lstrip().startswith("#") or not ("<<" in line or FILE_NAME.search(line)):
-            continue
         lexer = shlex.shlex(line, posix=True, punctuation_chars="();&|<>")
         lexer.whitespace_split = True
         try:
             words = list(lexer)
         except ValueError:
             continue
-        command = ""
-        start = 0
         heredocs = []
-        for i, word in enumerate(words):
-            if re.fullmatch(r"[();&|]+", word):
-                command = ""
-            elif word == "<<" and i+1 < len(words):
-                delimiter = words[i+1]
-                if delimiter == "-" and i+2 < len(words):
-                    delimiter += words[i+2]
-                marker = re.fullmatch(r"(-?)(.+)", delimiter)
-                if marker:
-                    python = command in {"python", "python3"} and _python_stdin(words[start+1:i])
-                    heredocs.append((marker, python))
-            elif not command:
-                if re.match(r"[A-Za-z_]\w*=", word):
-                    continue
-                if word in {"if", "then", "elif", "else", "do", "while", "!", "exec", "env", "command"}:
-                    continue
-                command, start = posixpath.basename(word), i
-                yield from script_refs(word)
-            elif command not in {"echo", "printf", ":", "test", "[", "[["}:
-                yield from script_refs(word)
-        for marker, python in heredocs:
+        for words, delimiters in _shell_commands(words):
+            command, arguments = _shell_invocation(words)
+            if not command:
+                for word in words:
+                    if assignment := SHELL_ASSIGNMENT.fullmatch(word):
+                        variables[assignment[1]] = expand(assignment[2])
+            command = expand(command)
+            target = resolve_script(command)
+            if target:
+                yield target, 1
+            interpreter = posixpath.basename(command)
+            if target or interpreter in SHELL_RUNNERS:
+                for arg in arguments:
+                    yield from script_refs(expand(arg))
+            python = interpreter in {"python", "python3"} and _python_stdin(arguments)
+            heredocs.extend((delimiter, python) for delimiter in delimiters)
+        for delimiter, python in heredocs:
             body = []
+            strip_tabs = delimiter.startswith("-")
+            if strip_tabs:
+                delimiter = delimiter[1:]
             for line in lines:
-                if marker[1]:
+                if strip_tabs:
                     line = line.lstrip("\t")
-                if line.rstrip("\r\n") == marker[2]:
+                if line.rstrip("\r\n") == delimiter:
                     break
                 body.append(line)
             if python:
                 yield from python_refs("".join(body))
 
 
-def _references(root, files):
+def _references(root, tracked, *, collect_interfaces=False):
+    files, extensionless = {}, {}
+    for path, mode in sorted(tracked.items()):
+        suffix = _code_suffix(path, mode)
+        if suffix == "":
+            try:
+                with _open_regular(root / path) as stream:
+                    header = stream.readline(4096)
+                    suffix = _shebang_suffix(header)
+                    if suffix:
+                        extensionless[path] = header + stream.read()
+            except OSError:
+                continue
+        if suffix:
+            files[path] = suffix
+
     names = defaultdict(list)
     imports = defaultdict(list)
     for path, suffix in files.items():
         names[posixpath.basename(path)].append(path)
-        if suffix == ".py":
+        if suffix == ".py" and path not in extensionless:
             for name in _python_names(path):
                 imports[name].append(path)
     unique = {name: paths[0] for name, paths in names.items() if len(paths) == 1}
     modules = {name: paths[0] for name, paths in imports.items() if len(paths) == 1}
 
+    def resolve_script(literal):
+        path = literal.removeprefix("./")
+        return path if path in files else unique.get(posixpath.basename(path))
+
     def script_refs(literal):
-        basename = posixpath.basename(literal)
-        if basename in unique:
-            yield unique[basename], 1
+        if target := resolve_script(literal):
+            yield target, 1
         else:
             for match in FILE_NAME.finditer(literal):
                 if match[0] in unique:
                     yield unique[match[0]], 1
 
-    edges, executables = {}, set()
+    if collect_interfaces:
+        from atlas_interfaces import _js_interfaces, _python_interfaces_from_tree
+
+    edges, executables, interfaces = {}, set(), {}
     for path, suffix in files.items():
-        try:
-            with _open_regular(root / path) as stream:
-                raw = stream.read() if suffix in (".py", ".sh", *JS_SUFFIXES) else stream.read(2)
-        except OSError:
-            continue
-        if raw.startswith(b"#!") or suffix == ".sh":
+        if path in extensionless:
+            raw = extensionless[path]
+        else:
+            try:
+                with _open_regular(root / path) as stream:
+                    raw = stream.read() if suffix in (".py", ".sh", *JS_SUFFIXES) else stream.read(2)
+            except OSError:
+                continue
+        if tracked[path] & 0o111 or raw.startswith(b"#!") or suffix == ".sh":
             executables.add(path)
         if b"\0" in raw:
             continue
-        source = raw.decode("utf-8", errors="replace")
 
-        def python_refs(text):
-            return _python_refs(text, path, modules, files, script_refs)
-
+        symbols = ()
         if suffix == ".py":
-            refs = python_refs(source)
+            tree = _python_tree(raw)
+            if tree is None:
+                continue
+            refs = _python_refs(tree, path, modules, files, script_refs)
+            if collect_interfaces:
+                symbols = _python_interfaces_from_tree(tree)
         elif suffix == ".sh":
-            refs = _shell_refs(source, python_refs, script_refs)
+            def python_refs(text):
+                tree = _python_tree(text)
+                return () if tree is None else _python_refs(tree, path, modules, files, script_refs)
+
+            refs = _shell_refs(raw.decode("utf-8", errors="replace"), python_refs, script_refs, resolve_script)
         elif suffix in JS_SUFFIXES:
+            source = raw.decode("utf-8", errors="replace")
             refs = _js_refs(source, path, files, unique)
+            if collect_interfaces:
+                symbols = _js_interfaces(source)
         else:
             continue
         for target, weight in refs:
             if target and target != path:
                 pair = path, target
                 edges[pair] = max(edges.get(pair, 0), weight)
-    return edges, executables
+        if collect_interfaces:
+            interfaces[path] = [{"name": name, "kind": kind, "signature": signature, "path": path, "line": line}
+                                for name, kind, signature, line in symbols]
+    return files, edges, executables, interfaces
 
 
 def _neighbors(edges):
@@ -1028,15 +1135,23 @@ def _layer_labels(ordered, nodes):
     return [*labels, "底座"]
 
 
-def _scan_code(root, *, include_metadata=True):
+@dataclass
+class _CodeScan:
+    tracked: dict
+    units: dict
+    edges: dict
+    metadata: tuple
+    interfaces: dict
+
+
+def _scan_code(root, *, include_metadata=True, collect_interfaces=False):
     tracked = _tracked_files(root)
     if tracked is None:
         return None
-    files = {p: posixpath.splitext(p)[1].lower() for p in tracked if _is_code(p)}
-    file_edges, executables = _references(root, files)
+    files, file_edges, executables, interfaces = _references(root, tracked, collect_interfaces=collect_interfaces)
     units = _code_units(files, file_edges, executables)
     metadata = _live_metadata(root) if units and include_metadata else (set(), [])
-    return tracked, units, file_edges, metadata
+    return _CodeScan(tracked, units, file_edges, metadata, interfaces)
 
 
 def _atlas_topology(root, parsed_rows, scan, *, limit=False):
@@ -1049,9 +1164,9 @@ def _atlas_topology(root, parsed_rows, scan, *, limit=False):
     if scan is None:
         entries = list(rows.values())[:MAX_NODES] if limit else rows.values()
         return {node["id"]: node for node, _ in entries}, {}, {}, {}, 0
-    tracked, units, file_edges, _ = scan
-    nodes, members, pruned = _attach_rows(units, rows, tracked, limit=limit)
-    return nodes, members, _unit_edges(file_edges, _ownership(members)), file_edges, pruned
+    units = {uid: paths.copy() for uid, paths in scan.units.items()}
+    nodes, members, pruned = _attach_rows(units, rows, scan.tracked, limit=limit)
+    return nodes, members, _unit_edges(scan.edges, _ownership(members)), scan.edges, pruned
 
 
 def _build_graph(root, parsed_rows, scan):
@@ -1059,7 +1174,7 @@ def _build_graph(root, parsed_rows, scan):
     edges = {}
     if scan is not None:
         edges = _reduce_edges(nodes, raw_edges)
-        _add_metadata(nodes, members, *scan[3])
+        _add_metadata(nodes, members, *scan.metadata)
     ordered = _layout(nodes, edges)
     labels = _layer_labels(ordered, nodes)
     graph = {
@@ -1106,11 +1221,7 @@ def atlas_fingerprint(workspace: str) -> str:
     head = _git(root, "rev-parse", "--verify", "HEAD") or b""
     index_name = _git(root, "rev-parse", "--git-path", "index")
     index = root / os.fsdecode(index_name.removesuffix(b"\n")) if index_name else None
-    legacy = root / LEGACY_ATLAS
-    paths = (
-        root / ARCHITECTURE, None if legacy.parent.is_symlink() else legacy, index,
-        _cache_path(root, read_only=True),
-    )
+    paths = (root / ARCHITECTURE, index, _cache_path(root, read_only=True))
     mtimes = [_regular_mtime(path) for path in paths]
     return hashlib.sha256(head + json.dumps(mtimes).encode("ascii")).hexdigest()
 

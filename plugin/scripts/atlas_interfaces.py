@@ -74,11 +74,7 @@ def _cli_signature(name, spec):
     return " ".join(words)
 
 
-def _python_interfaces(source):
-    try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError, RecursionError):
-        return
+def _python_interfaces_from_tree(tree):
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and not node.name.startswith("_"):
             try:
@@ -95,53 +91,56 @@ def _python_interfaces(source):
                         yield name, "cli", _cli_signature(name, spec), key.lineno
 
 
+JS_IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*")
+
+
+def _js_named_exports(source, offset, line):
+    from bbx_atlas import JS_TOKEN
+
+    specifier, exports = [], []
+    for match in JS_TOKEN.finditer(source, offset):
+        token = match[0]
+        if token.startswith(("//", "/*")):
+            continue
+        if token not in (",", "}"):
+            specifier.append(token)
+            continue
+        if len(specifier) == 1 and JS_IDENTIFIER.fullmatch(specifier[0]):
+            exports.append((specifier[0], "export", "export { " + specifier[0] + " }", line))
+        elif (len(specifier) == 3 and specifier[1] == "as"
+              and all(JS_IDENTIFIER.fullmatch(name) for name in specifier[::2])):
+            exports.append((specifier[2], "export", "export { " + " ".join(specifier) + " }", line))
+        elif specifier or token == ",":
+            return
+        if token == "}":
+            yield from exports
+            return
+        specifier.clear()
+
+
 def _js_interfaces(source):
     from bbx_atlas import JS_ATOM, JS_SPACE
-
     declarations = re.compile(
         JS_ATOM + rf"|(?<![\w$.])(?P<export>export\b{JS_SPACE}"
-        rf"(?:(?P<modifier>default|declare)\b{JS_SPACE})?(?:(?P<qualifier>abstract|async)\b{JS_SPACE})?"
-        rf"(?P<kind>function|class|const)\b{JS_SPACE}(?:(?P<star>\*){JS_SPACE})?"
-        r"(?P<name>[A-Za-z_$][\w$]*))"
+        rf"(?:(?P<names>\{{)|"
+        rf"(?:(?P<modifier>default|declare)\b{JS_SPACE})?"
+        rf"(?:(?P<qualifier>abstract|async)\b{JS_SPACE})?"
+        rf"(?P<kind>function|class|const|let|var)\b{JS_SPACE}(?:(?P<star>\*){JS_SPACE})?"
+        rf"(?P<name>{JS_IDENTIFIER.pattern})))"
     )
     offset, line = 0, 1
     for match in declarations.finditer(source):
         if match["export"]:
             line += source.count("\n", offset, match.start())
             offset = match.start()
+            if match["names"]:
+                yield from _js_named_exports(source, match.end(), line)
+                continue
             kind, name = match["kind"], match["name"]
             if kind == "class" and name == "extends":
                 continue
             prefix = ["export", match["modifier"], match["qualifier"], kind + (match["star"] or ""), name]
             yield name, kind, " ".join(filter(None, prefix)), line
-
-
-def _public_interfaces(root, paths):
-    from bbx_atlas import JS_SUFFIXES, _open_regular
-
-    interfaces = []
-    for path in sorted(paths):
-        suffix = Path(path).suffix.lower()
-        if suffix not in (".py", *JS_SUFFIXES):
-            continue
-        file = root / path
-        try:
-            if file.parent.resolve() != file.parent:
-                continue
-            with _open_regular(file) as stream:
-                source = stream.read()
-        except (OSError, RuntimeError):
-            continue
-        if b"\0" in source:
-            continue
-        if suffix == ".py":
-            symbols = _python_interfaces(source)
-        else:
-            symbols = _js_interfaces(source.decode("utf-8", errors="replace"))
-        interfaces.extend({"name": name, "kind": kind, "signature": signature, "path": path, "line": line}
-                          for name, kind, signature, line in symbols)
-    return interfaces
-
 
 def _reuse_reminders(modules, members, outgoing, scopes):
     from guards.git_fence import match_scope_pattern
@@ -219,7 +218,7 @@ def inspect_workspace_atlas(
     rows = parse_architecture_rows(str(root)) if root is not None else []
     if refresh and root is not None:
         atlas._label(root, rows, force=True)
-    scan = atlas._scan_code(root, include_metadata=False) if root is not None else None
+    scan = atlas._scan_code(root, include_metadata=False, collect_interfaces=True) if root is not None else None
     nodes, members, raw_edges, _, pruned_count = atlas._atlas_topology(root, rows, scan)
     incoming, outgoing = atlas._neighbors(raw_edges)
     ordered = atlas._layout(nodes, raw_edges)
@@ -231,10 +230,13 @@ def inspect_workspace_atlas(
         atlas._CachedLabels(graph, atlas._read_cache(cache_path, root)).apply(graph)
 
     modules = []
+    interfaces = scan.interfaces if scan is not None else {}
     for node in ordered_nodes:
         mid = node["id"]
         module = {key: value for key, value in node.items() if key not in ("hot", "active_goal")}
-        module.update(fan_in=len(incoming[mid]), interfaces=_public_interfaces(root, members.get(mid, ())))
+        module.update(fan_in=len(incoming[mid]), interfaces=[
+            interface for path in sorted(members.get(mid, ())) for interface in interfaces.get(path, ())
+        ])
         modules.append(module)
     edges = [{"from": source, "to": target} for source, target in sorted(raw_edges)]
     reminders = _reuse_reminders(modules, members, outgoing, scopes) if scopes else []

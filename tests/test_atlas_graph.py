@@ -1,3 +1,4 @@
+from collections import Counter
 from contextlib import contextmanager
 import hashlib
 import json
@@ -192,23 +193,31 @@ class AtlasGraphTests(unittest.TestCase):
             "status": "active", "short": "调度任务", "code": "", "long": "", "path": "",
         })
 
-    def test_architecture_parser_matches_panel_table_and_prefers_current_doc(self):
+    def test_architecture_parser_uses_current_doc_and_preserves_inline_markdown(self):
         self.write("openspec/atlas.md", "| `legacy` | owns `old.py` | none | local |\n")
         workspace = str(self.workspace)
         rows = atlas_interfaces.parse_architecture_rows(workspace)
         self.assertEqual(rows, bbx_ctl.parse_workspace_atlas(workspace))
-        self.assertEqual([row["module_id"] for row in rows], ["legacy"])
-        self.write("ARCHITECTURE.md", """~~~markdown
+        self.assertEqual(rows, [])
+        self.write("ARCHITECTURE.md", r"""~~~markdown
 | fenced | none | none | local |
 ~~~
     | indented | none | none | local |
 | Name | Status | Owns | Excludes | Flow |
 | :--- | --- | --- | --- | ---: |
-| `current` | **active** | owns `current.py` | none | local |
+| `__svc__` | **active** | `_worker.py` \| `other.py` | `skip.py` | `a\|b` |
+| `_worker.py` | __ready__ | owns | none | local |
+| *public* | _pending_ | owns | none | local |
+| _implicit | unpaired_ | owns | none | local |
 """)
         rows = atlas_interfaces.parse_architecture_rows(workspace)
         self.assertEqual(rows, bbx_ctl.parse_workspace_atlas(workspace))
-        self.assertEqual([(row["module_id"], row["status"]) for row in rows], [("current", "active")])
+        self.assertEqual([(row["module_id"], row["status"]) for row in rows], [
+            ("__svc__", "active"), ("_worker.py", "ready"), ("public", "pending"), ("_implicit", "unpaired_"),
+        ])
+        self.assertEqual(rows[0]["only_does"], "`_worker.py` | `other.py`")
+        self.assertEqual(rows[0]["never_does"], "`skip.py`")
+        self.assertEqual(rows[0]["flow"], "`a|b`")
 
     def test_empty_architecture_is_read_once_without_legacy_fallback(self):
         atlas = self.write("ARCHITECTURE.md")
@@ -240,8 +249,7 @@ class AtlasGraphTests(unittest.TestCase):
 
     def references(self, sources):
         self.track(sources)
-        files = {p: Path(p).suffix for p in sources if bbx_atlas._is_code(p)}
-        return bbx_atlas._references(self.workspace, files)[0]
+        return bbx_atlas._scan_code(self.workspace, include_metadata=False).edges
 
     def test_python_and_shell_only_link_execution_and_imports(self):
         edges = self.references({
@@ -253,6 +261,9 @@ config = {'script': 'dead.py'}
 log('dead.py')
 subprocess.run(['sh', 'bin/run.sh'], env={'UNUSED': 'dead.py'})
 spec_from_file_location('ignored', Path('dynamic.py'))
+importlib.import_module('pkg.guards.policy')
+import_module(name='pkg.feature')
+import_module('dynamic.py')
 subprocess.call(['sh', 'not-run.sh'])
 """,
             "bin/run.sh": """# python3 dead.py
@@ -268,14 +279,26 @@ import local
 dead = "dead.py"
 PY
 python3 dynamic.py # dead.py
+cat ./dead.py; head dead.py; tail dead.py; grep x dead.py; rg x dead.py
+sed -n p dead.py; awk '{ print }' dead.py; wc dead.py; ls dead.py; stat dead.py
+cp dead.py dead.py; mv dead.py dead.py; rm dead.py; chmod +x dead.py
+diff dead.py dead.py; echo dead.py; printf '%s' dead.py
+env cat dead.py; exec cat dead.py; nohup cat dead.py; timeout 1 cat dead.py
+xargs -n 1 cat dead.py
+env FLAG=yes python3 feature.py
+timeout -s TERM 10 sh ./run.sh
+exec source ./more.sh
 """,
             "pkg/guards/policy.py": "", "local.py": "", "dynamic.py": "", "dead.py": "",
+            "pkg/feature.py": "", "more.sh": "",
         })
         self.assertEqual(edges, {
             ("entry.py", "pkg/guards/policy.py"): 2, ("entry.py", "local.py"): 2,
             ("entry.py", "bin/run.sh"): 1, ("entry.py", "dynamic.py"): 1,
+            ("entry.py", "pkg/feature.py"): 2,
             ("bin/run.sh", "pkg/guards/policy.py"): 2, ("bin/run.sh", "local.py"): 2,
-            ("bin/run.sh", "dynamic.py"): 1,
+            ("bin/run.sh", "dynamic.py"): 1, ("bin/run.sh", "pkg/feature.py"): 1,
+            ("bin/run.sh", "more.sh"): 1,
         })
 
     def test_js_follows_only_used_arguments_bindings_and_helper_returns(self):
@@ -326,13 +349,37 @@ execFile('python', [pathForScript()]);
     def test_code_only_filters(self):
         excluded = ["test/hidden.py", "tests/hidden.py", "src/__tests__/hidden.py",
                     "fixtures/hidden.py", "archive/hidden.py", "archived/hidden.py",
-                    "skills_archived/hidden.py", "node_modules/hidden.js", "dist/a.ts",
+                    "skills_archived/hidden.py", "archived_old/hidden.py", "node_modules/hidden.js", "dist/a.ts",
                     "build/a.py", "src/test_hidden.py", "src/hidden.test.js", "src/hidden.spec.tsx",
                     "src/hidden_test.go", "src/selftest-v6.sh", "src/hidden.py.disabled"]
-        self.track(dict.fromkeys(["keep.py", *excluded], ""))
+        self.track(dict.fromkeys(["keep.py", "src/read_archived_state.py", *excluded], ""))
         graph = self.graph()
         self.assertEqual(graph["source_mode"], "code_only")
-        self.assertEqual([n["path"] for n in graph["nodes"]], ["keep.py"])
+        self.assertEqual({n["path"] for n in graph["nodes"]}, {"keep.py", "src/"})
+
+    def test_extensionless_executables_use_the_shebang_scanner(self):
+        self.track({
+            "hooks/pre-commit": "#!/usr/bin/env sh\nSCRIPT=$DIR/worker.py\nexec python3 \"$SCRIPT\"\n",
+            "hooks/commit-msg": "#!/bin/dash\n./pre-commit helper.py\ncat ./nonexec\n",
+            "bin/run-py": "#!/usr/bin/env -S python3 -B\nimport worker\n",
+            "bin/run-js": "#!/usr/bin/node\nimport '../js/model.js'\n",
+            "bin/unsupported": "#!/usr/bin/perl\n", "bin/no-header": "python3 worker.py\n",
+            "hooks/nonexec": "#!/bin/sh\npython3 worker.py\n", "worker.py": "", "helper.py": "",
+            "js/model.js": "",
+        })
+        for path in ("hooks/pre-commit", "hooks/commit-msg", "bin/run-py", "bin/run-js",
+                     "bin/unsupported", "bin/no-header"):
+            (self.workspace / path).chmod(0o755)
+        scan = bbx_atlas._scan_code(self.workspace, include_metadata=False)
+        self.assertEqual(set(bbx_atlas._ownership(scan.units)), {
+            "hooks/pre-commit", "hooks/commit-msg", "bin/run-py", "bin/run-js",
+            "js/model.js", "worker.py", "helper.py",
+        })
+        self.assertEqual(scan.edges, {
+            ("hooks/pre-commit", "worker.py"): 1, ("hooks/commit-msg", "hooks/pre-commit"): 1,
+            ("hooks/commit-msg", "helper.py"): 1, ("bin/run-py", "worker.py"): 2,
+            ("bin/run-js", "js/model.js"): 2,
+        })
 
     def test_relative_imports_remain_unambiguous(self):
         edges = self.references({
@@ -452,6 +499,12 @@ export default class Handler {}
 export const limit = 42;
 function privateHelper() {}
 export abstract class Renderer {}
+export let count = 1;
+export var legacy = 2;
+export { privateHelper, limit as bounded, };
+export /* re-export */ { local, other /* comma, brace } */ as alias } from './other.js';
+const names = 'export { stringOnly }';
+// export { notExported };
 ''',
             "api/cli.py": '''BBX_SUBCOMMANDS: dict = {
     "scan": SubcommandSpec("scan", positionals=(("target", True),), options=(
@@ -474,12 +527,42 @@ raise RuntimeError("source must never execute")
             "Handler": ("export default class Handler", "api/web.ts", 5),
             "limit": ("export const limit", "api/web.ts", 6),
             "Renderer": ("export abstract class Renderer", "api/web.ts", 8),
+            "count": ("export let count", "api/web.ts", 9),
+            "legacy": ("export var legacy", "api/web.ts", 10),
+            "privateHelper": ("export { privateHelper }", "api/web.ts", 11),
+            "bounded": ("export { limit as bounded }", "api/web.ts", 11),
+            "local": ("export { local }", "api/web.ts", 12),
+            "alias": ("export { other as alias }", "api/web.ts", 12),
             "scan": ("bbx.py scan <repo> <target> --mode <mode> [--dry-run]", "api/cli.py", 2),
             "probe": ("bbx.py probe", "api/cli.py", 5),
         })
         raw = json.dumps(result, ensure_ascii=False)
         self.assertNotIn(absolute, raw)
         self.assertNotIn(r"C:\\private", raw)
+
+    def test_interface_inventory_opens_sources_and_parses_python_once(self):
+        sources = {
+            "api/server.py": "import client\ndef listen(): pass\n",
+            "client.py": "def dispatch(): pass\n",
+            "broken.py": "def broken(",
+            "web/view.js": "export function render() {}\n",
+        }
+        self.track(sources)
+        with (patch.object(bbx_atlas, "_open_regular", wraps=bbx_atlas._open_regular) as open_source,
+              patch.object(bbx_atlas.ast, "parse", wraps=bbx_atlas.ast.parse) as parse):
+            result = atlas_interfaces.inspect_workspace_atlas(str(self.workspace))
+        self.assertEqual(Counter(call.args[0] for call in open_source.call_args_list
+                                 if call.args[0].is_relative_to(self.workspace)),
+                         Counter(self.workspace / path for path in sources))
+        self.assertEqual(Counter(call.args[0] for call in parse.call_args_list),
+                         Counter(source.encode() for path, source in sources.items() if path.endswith(".py")))
+        self.assertEqual({item["name"] for module in result["modules"] for item in module["interfaces"]},
+                         {"listen", "dispatch", "render"})
+        with (patch.object(atlas_interfaces, "_python_interfaces_from_tree") as py_interfaces,
+              patch.object(atlas_interfaces, "_js_interfaces") as js_interfaces):
+            self.graph()
+        py_interfaces.assert_not_called()
+        js_interfaces.assert_not_called()
 
     def test_legacy_diagnostics_and_explicit_refresh(self):
         self.track({"known/api.py": "def run(): pass", "other/help.py": "def help_text(): pass"})
@@ -489,13 +572,13 @@ raise RuntimeError("source must never execute")
         with patch.object(bbx_atlas, "_label") as label:
             result = atlas_interfaces.inspect_workspace_atlas(str(self.workspace), diagnose=True, refresh=True)
         label.assert_called_once_with(self.workspace, rows, force=True)
-        self.assertEqual(result["source_mode"], "hybrid")
+        self.assertEqual(result["source_mode"], "code_only")
         self.assertEqual(result["diagnostics"], {
             "has_architecture_md": False, "legacy_atlas_md": True,
-            "unmapped_modules": ["unmapped:other/"], "pruned_count": 1,
+            "unmapped_modules": ["unmapped:known/", "unmapped:other/"], "pruned_count": 0,
         })
         self.assertEqual(result["reuse_reminders"], [])
-        self.assertIn("失效登记 1 个", result["markdown"])
+        self.assertIn("`openspec/atlas.md` 存在", result["markdown"])
         self.write("ARCHITECTURE.md", "| other | `other/` | none | local |\n")
         result = atlas_interfaces.inspect_workspace_atlas(str(self.workspace), diagnose=True)
         self.assertEqual(result["diagnostics"], {
@@ -649,7 +732,10 @@ raise RuntimeError("source must never execute")
             self.assertNotEqual(with_doc, committed)
             mtime = doc.stat().st_mtime_ns + 1_000_000_000
             os.utime(doc, ns=(mtime, mtime))
-            self.assertNotEqual(status()["atlas_fingerprint"], with_doc)
+            changed_doc = status()["atlas_fingerprint"]
+            self.assertNotEqual(changed_doc, with_doc)
+            self.write("openspec/atlas.md", "| legacy | code | none | local |")
+            self.assertEqual(status()["atlas_fingerprint"], changed_doc)
             parse_rows.assert_not_called()
             build_graph.assert_not_called()
 
