@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""App-server approval entry point and persisted session compaction limits."""
+"""Persist pool session state and compaction limits."""
 
 import json
 from pathlib import Path
@@ -7,9 +7,6 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from guards.defaults import DEFAULT_BASE_COMPACTIONS, DEFAULT_MAX_SOL_EXTENSIONS
-from guards.pool_approval import APPROVAL_METHODS, LEGACY, PERMISSIONS, approval_response, operation
-from guards.pool_approval import ApprovalPolicy as _ApprovalPolicy
-from guards.policy import review_approval_paths_within_checkout, review_sandbox_cwd
 
 from bbx_pool_home import lock_file, private_dir, read_json, write_json
 from bbx_schema import UUID_RE
@@ -22,16 +19,6 @@ MAX_SOL_EXTENSIONS = DEFAULT_MAX_SOL_EXTENSIONS
 
 class CompactionEscalation(Exception):
     """A resumed Sol session has consumed its extra compaction."""
-
-
-class ApprovalPolicy(_ApprovalPolicy):
-    def classify(self, op, *, home=None):
-        home = Path.home() if home is None else home
-        tier = super().classify(op, home=home)
-        if tier == "green" and review_sandbox_cwd(self.cwd):
-            if not review_approval_paths_within_checkout(self.cwd, op, home=home):
-                return "red"
-        return tier
 
 
 def task_tmp(cwd):

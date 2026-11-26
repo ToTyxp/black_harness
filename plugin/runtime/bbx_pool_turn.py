@@ -11,13 +11,14 @@ import re
 import time
 
 from bbx_pool_home import PROFILE_READER, PROFILE_WORKER, worker_tmpdir
-from bbx_pool_policy import APPROVAL_METHODS, ApprovalPolicy, SessionState, operation, session_busy_lock
+from bbx_pool_policy import SessionState, session_busy_lock
 from bbx_pool_rpc import RpcError, RpcRejected, error_summary, message_thread, spawn_parent, spawn_receivers
 from guards.defaults import (
     DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_MAX_CONSEC_NET_ERRS, DEFAULT_MAX_WALL_SEC, DEFAULT_TOOL_MAX_SEC,
     MODEL_NAME_PATTERN, ROLE_DEFAULTS,
 )
 from guards.policy import review_sandbox_cwd
+from guards.pool_approval import APPROVAL_METHODS, ApprovalPolicy, operation
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 ACTIONS = {

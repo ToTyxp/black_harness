@@ -8,7 +8,7 @@ import json
 import stat
 
 from bbx_pool_home import child_environment, codex_flags, write_private
-from bbx_pool_policy import APPROVAL_METHODS, PERMISSIONS, approval_response
+from guards.pool_approval import APPROVAL_METHODS, PERMISSIONS, approval_response
 
 MESSAGE_LIMIT = 16 * 1024 * 1024
 RPC_TIMEOUT = 20

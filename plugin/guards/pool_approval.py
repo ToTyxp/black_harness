@@ -6,10 +6,12 @@ from pathlib import Path
 import shlex
 
 from .policy import (
-    BBX_RUNS_ROOT, WORKER_DENIED_PATH_PARTS, WORKER_DENIED_PROGRAMS, home_path, worker_seatbelt_denied_paths,
+    BBX_RUNS_ROOT, WORKER_DENIED_PATH_PARTS, WORKER_DENIED_PROGRAMS, home_path,
+    review_sandbox_cwd, worker_seatbelt_denied_paths,
 )
 from .shell_guard import (
-    cd_destination, git_subcommand, path_forms, sensitive_path_forms, split_flat_commands, unsafe_rm, within,
+    cd_destination, dynamic_cd_target, git_subcommand, has_command_substitution, has_direct_cd_chain,
+    path_forms, sensitive_path_forms, split_flat_commands, unsafe_rm, within,
 )
 
 LEGACY = {"execCommandApproval", "applyPatchApproval"}
@@ -57,6 +59,35 @@ def _requested_paths(op):
             yield path
     for key in ("read", "write"):
         yield from filesystem.get(key) or ()
+
+
+def review_approval_paths_within_checkout(cwd, operation, *, home):
+    def contained(path, base):
+        return all(within(form, cwd) for form in path_forms(home_path(path, home), base))
+
+    initial = os.path.join(cwd, home_path(operation["cwd"], home))
+    if not contained(initial, cwd) or any(not contained(path, initial) for path in _requested_paths(operation)):
+        return False
+    command = operation["command"]
+    if has_command_substitution(command):
+        return False
+
+    locations = set(path_forms(initial, cwd))
+    direct_chain = has_direct_cd_chain(command)
+    for argv, operands in split_flat_commands(command):
+        if any(not contained(path, current)
+               for path in operands if path and "://" not in path for current in locations):
+            return False
+        if argv and os.path.basename(argv[0]) == "cd":
+            target = home_path(cd_destination(argv[1:], home=home), home)
+            if dynamic_cd_target(target):
+                return False
+            destinations = {path for current in locations for path in path_forms(target, current)}
+            if any(not contained(path, cwd) for path in destinations):
+                return False
+            # An indirect or skipped cd can leave the shell in its previous directory.
+            locations = destinations if direct_chain else locations | destinations
+    return True
 
 
 class ApprovalPolicy:
@@ -136,6 +167,8 @@ class ApprovalPolicy:
                             locations.add(os.path.join(initial, target))
                         else:
                             locations.add(None)
+            if review_sandbox_cwd(self.cwd) and not review_approval_paths_within_checkout(self.cwd, op, home=home):
+                return "red"
         except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
             return "red"
         return "green"

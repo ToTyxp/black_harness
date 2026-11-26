@@ -1,5 +1,6 @@
 """Offline V9 adapter and multiplexed app-server tests."""
 
+import ast
 import asyncio
 import io
 import json
@@ -25,11 +26,12 @@ import bbx_codex_pool
 from bbx_hook_events import classify_bridge_outcome, classify_post_tool
 from bbx_pool_bridge import receipt_git_stat, record
 from bbx_pool_home import lock_file, prepare_home, worker_tmpdir
-from bbx_pool_policy import ApprovalPolicy, SessionState, operation, session_busy_lock
+from bbx_pool_policy import SessionState, session_busy_lock
 from bbx_pool_rpc import AppServer
 from bbx_pool_turn import Turn
 from guards.defaults import RELEASE_EXECUTABLE_FILES, RELEASE_REQUIRED_FILES, RELEASE_RULE_FILES
 from guards.policy import REVIEW_SANDBOX_PREFIX
+from guards.pool_approval import ApprovalPolicy, operation
 from telemetry_store import to_outbound_allowlist_record
 
 POOL_LAUNCHER = """
@@ -220,6 +222,19 @@ def copy_pool_release(release, pool_script):
     shutil.copyfile(PLUGIN / "scripts" / "bbx_schema.py", scripts / "bbx_schema.py")
     shutil.copytree(PLUGIN / "guards", release / "guards")
     return runtime
+
+
+class TestGuardPolicy(unittest.TestCase):
+    def test_policy_has_no_approval_or_shell_guard_imports(self):
+        source = PLUGIN / "guards" / "policy.py"
+        imported = set()
+        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.rsplit(".", 1)[-1] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imported.add((node.module or "").rsplit(".", 1)[-1])
+                imported.update(alias.name for alias in node.names)
+        self.assertFalse(imported & {"pool_approval", "shell_guard"})
 
 
 class TestTurnMetrics(unittest.TestCase):
@@ -1208,7 +1223,7 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         self.assertIn(result["session_id"], unsubscribed)
 
     def test_policy_reloads_deny_roots_and_checks_destructive_rm_targets(self):
-        self.enterContext(patch("bbx_pool_policy.Path.home", return_value=self.root / "home"))
+        self.enterContext(patch("guards.pool_approval.Path.home", return_value=self.root / "home"))
         policy = ApprovalPolicy(self.config, self.target, self.host_repo, False)
         cwd = str(self.target)
         outside = self.root / "cache"
@@ -1257,6 +1272,16 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
                     op = operation(APPROVAL, {"cwd": str(cwd), "command": command}, work)
                     self.assertEqual(policy.classify(op, home=self.root / "home"), expected)
 
+    def test_review_approval_checks_requested_file_change_paths(self):
+        work = self.root / f"{REVIEW_SANDBOX_PREFIX}files" / "work"
+        work.mkdir(parents=True)
+        policy = ApprovalPolicy(self.config, work, self.host_repo, False)
+        with patch.object(tempfile, "gettempdir", return_value=str(self.root)):
+            for path, expected in (("local.txt", "green"), ("../outside.txt", "red")):
+                with self.subTest(path=path):
+                    op = operation("item/fileChange/requestApproval", {"fileChanges": {path: {}}}, work)
+                    self.assertEqual(policy.classify(op, home=self.root / "home"), expected)
+
     def test_worker_tmpdir_rejects_symlinks_at_both_levels(self):
         scratch = self.target / ".task-tmp"
         scratch.symlink_to(self.reader_target, target_is_directory=True)
@@ -1270,7 +1295,7 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
             worker_tmpdir(self.target)
 
     def test_rm_policy_checks_wrapped_commands(self):
-        self.enterContext(patch("bbx_pool_policy.Path.home", return_value=self.root / "home"))
+        self.enterContext(patch("guards.pool_approval.Path.home", return_value=self.root / "home"))
         policy = ApprovalPolicy(self.config, self.target, self.host_repo, False)
         red_commands = (
             "env -u FOO rm -rf ../escape",
