@@ -27,7 +27,12 @@ import bbx_adapters as adapters
 import bbx_git
 import bbx_ledger
 from bbx_schema import set_workspace_autopilot
-from guards.defaults import DEFAULT_WORKSPACE_AUTOPILOT
+from guards.defaults import (
+    DEFAULT_WORKSPACE_AUTOPILOT,
+    RELEASE_EXECUTABLE_FILES,
+    RELEASE_REQUIRED_FILES,
+    RELEASE_RULE_FILES,
+)
 
 BASE = "a" * 40
 TIP = "b" * 40
@@ -1498,8 +1503,8 @@ def record(step, **fields):
     with (root / "events.jsonl").open("a") as stream:
         print(json.dumps({"step": step, "release": release, **fields}), file=stream)
 
-def install(label, directory, step):
-    record(step, link=os.readlink(root / "active"))
+def install(label, directory, step, **fields):
+    record(step, link=os.readlink(root / "active"), **fields)
     (directory / (label + ".plist")).write_text("new:" + release)
     (root / "loaded" / label).touch()
     if os.environ.get("PUBLISH_FAIL") == step:
@@ -1514,6 +1519,19 @@ if sys.argv[1:3] != ["stop", "--wait"] or os.environ.get("PUBLISH_FAIL") == "dra
 
 GATEWAY_SCRIPT = RELEASE_HELPERS + '''
 install(sys.argv[sys.argv.index("--label") + 1], Path(sys.argv[sys.argv.index("--plist-dir") + 1]), "gateway")
+'''
+
+GATEWAY_REFRESH_SCRIPT = RELEASE_HELPERS + '''
+from runpy import run_path
+
+gateway = run_path(os.environ["PUBLISH_GATEWAY_IMPL"])
+launchd_bind_arguments = gateway["launchd_bind_arguments"]
+
+def main(argv):
+    args = gateway["build_arg_parser"]().parse_args(argv)
+    install(args.label, Path(args.plist_dir), "gateway", script_path=args.script_path, host=args.host,
+            desktop_port=args.desktop_port, bridge_port=args.bridge_port)
+    return 0
 '''
 
 TIMER_SCRIPT = RELEASE_HELPERS + '''
@@ -1538,6 +1556,8 @@ if action == "bootstrap":
     plist = Path(args[1]).read_text()
     record("bootstrap", label=label, plist=plist)
     if os.environ.get("PUBLISH_FAIL") == "timer" and str(root / "active" / "scripts") in plist:
+        sys.exit(1)
+    if os.environ.get("PUBLISH_FAIL_RESTORE") == label:
         sys.exit(1)
     (root / "loaded" / label).touch()
 else:
@@ -1572,17 +1592,35 @@ class PublisherTests(unittest.TestCase):
         launchctl.chmod(0o700)
         self.env = dict(os.environ, PATH=f"{self.root}{os.pathsep}{os.environ['PATH']}",
                         PUBLISH_FIXTURE=str(self.root), TMPDIR=str(self.root), BBX_RELEASE_DRAIN_SEC="30",
+                        PUBLISH_GATEWAY_IMPL=str(ROOT / "plugin/scripts/codex_net_gateway.py"),
                         CODEX_BLACKBOX_CONFIG_DIR=str(self.config))
         self.env.pop("BBX_RELEASE_LOCK_FD", None)
-        self.script = ROOT / "scripts" / "publish-plugin-release.sh"
+        control = self.root / "control"
+        self.script = self.copy_publisher(control)
+        shutil.copytree(ROOT / "plugin" / "guards", control / "plugin" / "guards")
+        scripts = control / "plugin" / "scripts"
+        scripts.mkdir()
+        (scripts / "codex_net_gateway.py").write_text(GATEWAY_REFRESH_SCRIPT, encoding="utf-8")
+        (scripts / "triage_mailer.py").symlink_to(ROOT / "plugin/scripts/triage_mailer.py")
+
+    @staticmethod
+    def copy_publisher(checkout):
+        script = checkout / "scripts" / "publish-plugin-release.sh"
+        script.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / "scripts" / script.name, script)
+        return script
 
     def release(self, sha):
         path = self.releases / sha
         for subdir in ("runtime", "rules", "scripts"):
             (path / subdir).mkdir(parents=True)
-        for metadata in ("plugin.json", "hooks.json"):
-            (path / metadata).write_text("{}", encoding="utf-8")
-        for rule in ("GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md"):
+        for name in RELEASE_REQUIRED_FILES:
+            entry = path / name
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            entry.write_text("{}" if entry.suffix == ".json" else "", encoding="utf-8")
+        for name in RELEASE_EXECUTABLE_FILES:
+            (path / name).chmod(0o700)
+        for rule in RELEASE_RULE_FILES:
             (path / "rules" / rule).touch()
         for name, script in (("runtime/bbx_codex_pool.py", POOL_SCRIPT),
                              ("scripts/codex_net_gateway.py", GATEWAY_SCRIPT),
@@ -1596,9 +1634,29 @@ class PublisherTests(unittest.TestCase):
     @staticmethod
     def make_writable(path):
         if path.is_dir():
-            path.chmod(0o700)
+            path.chmod(path.stat().st_mode | 0o700)
             for entry in path.rglob("*"):
-                entry.chmod(0o700 if entry.is_dir() else 0o600)
+                entry.chmod(entry.stat().st_mode | (0o700 if entry.is_dir() else 0o600))
+
+    @staticmethod
+    def git(checkout, *args):
+        return subprocess.check_output(
+            ["git", "-C", str(checkout), "-c", "user.name=Fixture", "-c",
+             "user.email=fixture@example.test", *args], stderr=subprocess.PIPE, text=True,
+        ).strip()
+
+    def init_checkout(self):
+        checkout = self.root / "checkout"
+        self.copy_publisher(checkout)
+        plugin = checkout / "plugin"
+        shutil.copytree(self.new, plugin)
+        self.make_writable(plugin)
+        (plugin / "guards").mkdir()
+        shutil.copyfile(ROOT / "plugin/guards/defaults.py", plugin / "guards/defaults.py")
+        self.git(checkout, "init", "--template=", "--initial-branch=main")
+        self.git(checkout, "add", "plugin")
+        self.git(checkout, "commit", "-m", "release")
+        return checkout
 
     def events(self):
         path = self.root / "events.jsonl"
@@ -1633,6 +1691,7 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual((triage["link"], timer["link"]), (str(self.new), str(self.new)))
         self.assertIn(f"PUBLISHED_SNAPSHOT={self.new}", result.stdout)
         self.assertIn("TIMER_STATUS=installed", result.stdout)
+        self.assertEqual(list(self.root.glob("pub-rollback.*")), [])
 
     def test_drain_falls_back_to_target_if_previous_snapshot_has_no_pool_script(self):
         runtime = self.old / "runtime"
@@ -1658,11 +1717,45 @@ class PublisherTests(unittest.TestCase):
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertIn("PUBLISH_ROLLBACK:", result.stderr)
                 self.assertNotIn("PUBLISHED_SNAPSHOT", result.stdout)
+                self.assertEqual(list(self.root.glob("pub-rollback.*")), [])
                 self.assertEqual(os.readlink(self.link), self.previous_link)
                 for label in (GW_LABEL, TIMER_LABEL):
                     path = self.plists / (label + ".plist")
                     self.assertEqual(path.read_bytes(), originals[path])
                     self.assertTrue((self.loaded / label).is_file())
+
+    def test_failed_gateway_restore_retains_private_backup_and_original_exit_code(self):
+        self.launch_state(GW_LABEL, loaded=True)
+        self.launch_state(TIMER_LABEL, loaded=True)
+        originals = {path.name: path.read_bytes() for path in self.plists.iterdir()}
+        self.env["PUBLISH_FAIL_RESTORE"] = GW_LABEL
+
+        result = self.publish("--rollback", TIP, fail="timer")
+        self.assertEqual(result.returncode, 77, result.stderr)
+        self.assertIn(f"PUBLISH_ROLLBACK_FAILED: {GW_LABEL}", result.stderr)
+        backup, = self.root.glob("pub-rollback.*")
+        self.assertIn(f"PUBLISH_ROLLBACK_BACKUP={backup}\n", result.stderr)
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o700)
+        for name, original in originals.items():
+            self.assertEqual((backup / name).read_bytes(), original)
+        self.assertEqual(os.readlink(self.link), self.previous_link)
+        self.assertTrue((self.loaded / TIMER_LABEL).is_file())
+        self.assertFalse((self.loaded / GW_LABEL).exists())
+
+    def test_loaded_gateway_refresh_passes_saved_bind_options_for_legacy_target(self):
+        self.launch_state(GW_LABEL, loaded=True)
+        path = self.plists / (GW_LABEL + ".plist")
+        path.write_bytes(plistlib.dumps({
+            "ProgramArguments": ["/usr/bin/python3", "-B", "codex_net_gateway.py", "serve",
+                                 "--host", "[::1]", "--desktop-port", "28890", "--bridge-port=28891"],
+        }, fmt=plistlib.FMT_BINARY))
+
+        result = self.publish("--rollback", TIP)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, gateway, _ = self.events()
+        self.assertEqual(gateway["step"], "gateway")
+        self.assertEqual(gateway["script_path"], str(self.link / "scripts/codex_net_gateway.py"))
+        self.assertEqual((gateway["host"], gateway["desktop_port"], gateway["bridge_port"]), ("::1", 28890, 28891))
 
     def test_rollback_updates_loaded_timer_entry_under_pool_launch_lock(self):
         self.launch_state(TIMER_LABEL, loaded=True)
@@ -1723,23 +1816,9 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(self.events(), [])
 
     def test_normal_publish_exports_only_main_snapshot_then_drains_old_release(self):
-        checkout = self.root / "checkout"
-        scripts = checkout / "scripts"
-        scripts.mkdir(parents=True)
-        script = scripts / self.script.name
-        shutil.copyfile(self.script, script)
-        plugin = checkout / "plugin"
-        shutil.copytree(self.new, plugin)
-        self.make_writable(plugin)
-
-        def git(*args):
-            return subprocess.check_output(["git", "-C", str(checkout), *args], stderr=subprocess.PIPE,
-                                           text=True).strip()
-
-        git("init", "-b", "main")
-        git("add", "plugin")
-        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "release")
-        sha = git("rev-parse", "HEAD")
+        checkout = self.init_checkout()
+        script = checkout / "scripts" / self.script.name
+        sha = self.git(checkout, "rev-parse", "HEAD")
         snapshot = self.releases / sha
         self.addCleanup(self.make_writable, snapshot)
         rejected = self.publish(BASE, script=script)
@@ -1751,6 +1830,50 @@ class PublisherTests(unittest.TestCase):
         self.assertTrue((snapshot / "runtime" / "bbx_codex_pool.py").stat().st_mode & 0o100)
         self.assertEqual(self.events()[0]["release"], BASE)
         self.assertEqual(self.events()[1]["release"], sha)
+
+    def test_only_main_checkout_can_publish_and_rollback_still_works(self):
+        checkout = self.init_checkout()
+        script = checkout / "scripts" / self.script.name
+        self.git(checkout, "checkout", "-b", "other")
+        for ref in ("other", "detached"):
+            with self.subTest(ref=ref):
+                if ref == "detached":
+                    self.git(checkout, "checkout", "--detach")
+                rejected = self.publish(script=script)
+                self.assertEqual(rejected.returncode, 70, rejected.stderr)
+                self.assertIn("PUBLISH_REJECT:", rejected.stderr)
+                self.assertIn("refs/heads/main", rejected.stderr)
+        self.assertEqual(self.events(), [])
+        result = self.publish("--rollback", TIP, script=script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.link.resolve(), self.new)
+
+    def test_missing_v9_entry_is_rejected_for_publish_and_rollback(self):
+        checkout = self.init_checkout()
+        script = checkout / "scripts" / self.script.name
+        entry = "runtime/bbx_ledger.py"
+        self.git(checkout, "rm", "plugin/" + entry)
+        self.git(checkout, "commit", "-m", "Remove V9 entry")
+        self.new.joinpath("runtime").chmod(0o700)
+        (self.new / entry).unlink()
+        self.new.joinpath("runtime").chmod(0o500)
+        for result in (self.publish(script=script), self.publish("--rollback", TIP)):
+            self.assertEqual(result.returncode, 72, result.stderr)
+            self.assertIn(entry, result.stderr)
+        self.assertEqual(self.events(), [])
+
+    def test_nonexecutable_commit_hook_is_rejected_for_publish_and_rollback(self):
+        checkout = self.init_checkout()
+        script = checkout / "scripts" / self.script.name
+        hook = "runtime/hooks/commit-msg"
+        self.git(checkout, "update-index", "--chmod=-x", "plugin/" + hook)
+        (checkout / "plugin" / hook).chmod(0o600)
+        self.git(checkout, "commit", "-m", "Remove commit hook execute bit")
+        (self.new / hook).chmod(0o400)
+        for result in (self.publish(script=script), self.publish("--rollback", TIP)):
+            self.assertEqual(result.returncode, 72, result.stderr)
+            self.assertIn(hook, result.stderr)
+        self.assertEqual(self.events(), [])
 
 
 if __name__ == "__main__":

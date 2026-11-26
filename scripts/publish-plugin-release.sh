@@ -59,7 +59,12 @@ if [ -n "$ROLLBACK_SHA" ]; then
   [ -z "$TARGET_B0" ] || { usage >&2; exit 64; }
   TARGET_B0="$ROLLBACK_SHA"
 else
-  MAIN_SHA=$(git -C "$REPO_ROOT" rev-parse --verify refs/heads/main)
+  if ! MAIN_SHA=$(git -C "$REPO_ROOT" rev-parse --verify refs/heads/main 2>/dev/null) ||
+      [ "$(git -C "$REPO_ROOT" symbolic-ref --quiet HEAD)" != "refs/heads/main" ] ||
+      [ "$(git -C "$REPO_ROOT" rev-parse --verify HEAD 2>/dev/null)" != "$MAIN_SHA" ]; then
+    echo "PUBLISH_REJECT: 普通发布必须从母仓 refs/heads/main 的当前 checkout 执行" >&2
+    exit 70
+  fi
   TARGET_B0="${TARGET_B0:-$MAIN_SHA}"
 fi
 
@@ -111,24 +116,17 @@ os.execv("/bin/sh", ["sh", script, *args])
 fi
 unset BBX_RELEASE_LOCK_FD
 
-# Load all three defaults once, after the lock launcher has re-executed this script.
 DEFAULTS_FILE="$REPO_ROOT/plugin/guards/defaults.py"
-if [ -f "$DEFAULTS_FILE" ]; then
-  RELEASE_DEFAULTS=$(python3 -B -c '
+RELEASE_DEFAULTS=$(python3 -B -c '
 from runpy import run_path
 import sys
 
 defaults = run_path(sys.argv[1])
 print(defaults["GATEWAY_LAUNCHD_LABEL"], defaults["TRIAGE_TIMER_LAUNCHD_LABEL"], defaults["DEFAULT_RELEASE_DRAIN_SEC"])
 ' "$DEFAULTS_FILE")
-  IFS=' ' read -r DEFAULT_GW_LABEL TIMER_LABEL DEFAULT_DRAIN_SEC <<EOF
+IFS=' ' read -r DEFAULT_GW_LABEL TIMER_LABEL DEFAULT_DRAIN_SEC <<EOF
 $RELEASE_DEFAULTS
 EOF
-else
-  DEFAULT_GW_LABEL="com.codex-blackbox.net-gateway"
-  TIMER_LABEL="com.gemini-codex.triage-mailer"
-  DEFAULT_DRAIN_SEC=600
-fi
 GW_LABEL="${GW_LABEL:-$DEFAULT_GW_LABEL}"
 DRAIN_SEC="${BBX_RELEASE_DRAIN_SEC:-$DEFAULT_DRAIN_SEC}"
 
@@ -155,39 +153,41 @@ if [ -z "$ROLLBACK_SHA" ]; then
   mkdir -p "$RELEASES_REAL"
 fi
 
-verify_rules() {
-  python3 -B -c '
-from pathlib import Path
-import sys
-
-rules = Path(sys.argv[1])
-expected = {"GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md"}
-if (rules.is_symlink() or not rules.is_dir() or {entry.name for entry in rules.iterdir()} != expected
-        or any((rules / name).is_symlink() or not (rules / name).is_file() for name in expected)):
-    names = ", ".join(sorted(expected))
-    sys.exit(f"PUBLISH_REJECT: plugin/rules must contain only {names}")
-' "$1/rules"
-}
-
 verify_snapshot() {
-  verify_rules "$1" || return 1
   python3 -B -c '
 import os
 from pathlib import Path
+from runpy import run_path
+import stat
 import sys
 
 root = Path(sys.argv[1])
-for name in ("plugin.json", "hooks.json", "runtime/bbx_codex_pool.py"):
+defaults = run_path(sys.argv[2])
+
+def verify_rules(rules, expected):
+    if (rules.is_symlink() or not rules.is_dir() or {entry.name for entry in rules.iterdir()} != set(expected)
+            or any((rules / name).is_symlink() or not (rules / name).is_file() for name in expected)):
+        names = ", ".join(sorted(expected))
+        sys.exit(f"PUBLISH_REJECT: plugin/rules must contain only {names}")
+
+verify_rules(root / "rules", defaults["RELEASE_RULE_FILES"])
+executables = set(defaults["RELEASE_EXECUTABLE_FILES"])
+for name in dict.fromkeys((*defaults["RELEASE_REQUIRED_FILES"], *executables)):
     path = root / name
     if path.is_symlink() or not path.is_file():
         sys.exit(f"PUBLISH_REJECT: 快照缺少普通文件 {name}")
+    if name in executables and not path.stat().st_mode & 0o111:
+        sys.exit(f"PUBLISH_REJECT: 快照文件必须可执行 {name}")
+
 def fail_walk(error):
     raise error
+
 for directory, dirs, files in os.walk(root, onerror=fail_walk):
     for path in (Path(directory), *(Path(directory) / name for name in dirs + files)):
-        if path.is_symlink() or path.stat().st_mode & 0o222:
+        mode = path.lstat().st_mode
+        if mode & 0o222 or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
             sys.exit(f"PUBLISH_REJECT: 快照必须为只读目录树: {path}")
-' "$1"
+' "$1" "$DEFAULTS_FILE"
 }
 
 atomic_swap_symlink() {
@@ -218,7 +218,8 @@ PUBLISH_DONE=0
 GW_TOUCHED=0
 TIMER_TOUCHED=0
 STAGE_DIR=""
-ROLLBACK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/pub-rollback.XXXXXX")
+ROLLBACK_OK=1
+ROLLBACK_TMP=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/pub-rollback.XXXXXX")
 
 snapshot_agent() {
   agent="$1"
@@ -232,6 +233,22 @@ snapshot_agent() {
   if [ -f "$PLIST_DIR/$agent.plist" ]; then
     cp -p "$PLIST_DIR/$agent.plist" "$ROLLBACK_TMP/$agent.plist"
   fi
+}
+
+refresh_gateway() {
+  # Run the current installer against the selected serve script, including older snapshots.
+  python3 -B -c '
+from pathlib import Path
+import sys
+
+scripts, backup, target, label, plist_dir = sys.argv[1:]
+sys.path.insert(0, scripts)
+from codex_net_gateway import launchd_bind_arguments, main
+
+sys.exit(main(["install-agent", "--script-path", target, "--label", label, "--plist-dir", plist_dir,
+               *launchd_bind_arguments(Path(backup))]))
+' "$REPO_ROOT/plugin/scripts" "$ROLLBACK_TMP/$GW_LABEL.plist" \
+    "$PLUGIN_LINK/scripts/codex_net_gateway.py" "$GW_LABEL" "$PLIST_DIR"
 }
 
 restore_agent() {
@@ -260,15 +277,20 @@ restore_agent() {
 
 rollback_publish() {
   echo "PUBLISH_ROLLBACK: 正在恢复上一快照与 launchd 状态" >&2
-  if [ "$(readlink "$PLUGIN_LINK" 2>/dev/null || true)" = "$SNAP_DIR" ]; then
-    atomic_swap_symlink "$PREV_LINK_TARGET" "$SNAP_DIR" ||
+  if [ "$(readlink "$PLUGIN_LINK" 2>/dev/null || true)" != "$PREV_LINK_TARGET" ] ||
+      { [ -z "$PREV_LINK_TARGET" ] && [ -e "$PLUGIN_LINK" ]; }; then
+    if ! atomic_swap_symlink "$PREV_LINK_TARGET" "$SNAP_DIR"; then
+      ROLLBACK_OK=0
       echo "PUBLISH_ROLLBACK_FAILED: 插件软链恢复失败" >&2
+    fi
   fi
-  if [ "$GW_TOUCHED" -eq 1 ]; then
-    restore_agent "$GW_LABEL" || echo "PUBLISH_ROLLBACK_FAILED: $GW_LABEL 恢复失败" >&2
+  if [ "$GW_TOUCHED" -eq 1 ] && ! restore_agent "$GW_LABEL"; then
+    ROLLBACK_OK=0
+    echo "PUBLISH_ROLLBACK_FAILED: $GW_LABEL 恢复失败" >&2
   fi
-  if [ "$TIMER_TOUCHED" -eq 1 ]; then
-    restore_agent "$TIMER_LABEL" || echo "PUBLISH_ROLLBACK_FAILED: $TIMER_LABEL 恢复失败" >&2
+  if [ "$TIMER_TOUCHED" -eq 1 ] && ! restore_agent "$TIMER_LABEL"; then
+    ROLLBACK_OK=0
+    echo "PUBLISH_ROLLBACK_FAILED: $TIMER_LABEL 恢复失败" >&2
   fi
 }
 
@@ -280,9 +302,13 @@ finish_publish() {
   fi
   if [ -n "$STAGE_DIR" ]; then
     chmod -R u+w "$STAGE_DIR" 2>/dev/null || true
-    rm -rf "$STAGE_DIR"
+    rm -rf "$STAGE_DIR" || true
   fi
-  rm -rf "$ROLLBACK_TMP"
+  if [ "$ROLLBACK_OK" -eq 1 ]; then
+    rm -rf "$ROLLBACK_TMP" || true
+  else
+    printf 'PUBLISH_ROLLBACK_BACKUP=%s\n' "$ROLLBACK_TMP" >&2
+  fi
   exit "$result"
 }
 
@@ -302,14 +328,14 @@ if [ ! -d "$SNAP_DIR" ]; then
   STAGE_DIR=$(mktemp -d "$RELEASES_REAL/.staging-$TARGET_B0.XXXXXX")
   git -C "$REPO_ROOT" archive --output="$ROLLBACK_TMP/plugin.tar" "$TARGET_B0:plugin"
   tar -xf "$ROLLBACK_TMP/plugin.tar" -C "$STAGE_DIR"
+  chmod -R a-w "$STAGE_DIR"
+  verify_snapshot "$STAGE_DIR" || exit 72
   for script in "$STAGE_DIR"/runtime/*.py "$STAGE_DIR"/runtime/*.sh "$STAGE_DIR"/runtime/hooks/* \
       "$STAGE_DIR"/scripts/*.py "$STAGE_DIR"/switcher/*.py; do
     if [ -f "$script" ] && [ ! -L "$script" ]; then
       chmod +x "$script"
     fi
   done
-  chmod -R a-w "$STAGE_DIR"
-  verify_snapshot "$STAGE_DIR" || exit 72
   python3 -B -c 'import os, sys; os.rename(*sys.argv[1:])' "$STAGE_DIR" "$SNAP_DIR"
   STAGE_DIR=""
 fi
@@ -342,7 +368,10 @@ if [ "$(readlink "$PLUGIN_LINK")" != "$SNAP_DIR" ]; then
   exit 73
 fi
 
-if [ "$ENABLE_GATEWAY" -eq 1 ] || [ -f "$ROLLBACK_TMP/$GW_LABEL.loaded" ]; then
+if [ -f "$ROLLBACK_TMP/$GW_LABEL.loaded" ]; then
+  GW_TOUCHED=1
+  refresh_gateway >&2 || exit 74
+elif [ "$ENABLE_GATEWAY" -eq 1 ]; then
   GW_TOUCHED=1
   python3 -B "$PLUGIN_LINK/scripts/codex_net_gateway.py" install-agent \
     --script-path "$PLUGIN_LINK/scripts/codex_net_gateway.py" \

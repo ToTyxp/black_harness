@@ -43,6 +43,7 @@ import tempfile
 import time
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlsplit
+from xml.parsers.expat import ExpatError
 
 PLUGIN_ROOT = str(Path(__file__).resolve().parents[1])
 if PLUGIN_ROOT not in sys.path:
@@ -1785,6 +1786,35 @@ def ensure_running_and_ready(
     return verified
 
 
+def launchd_bind_arguments(plist_path: Path) -> List[str]:
+    try:
+        with plist_path.open("rb") as stream:
+            config = plistlib.load(stream)
+    except (OSError, ValueError, ExpatError):
+        return []
+    argv = config.get("ProgramArguments") if isinstance(config, dict) else None
+    if not isinstance(argv, list):
+        return []
+
+    options: Dict[str, str] = {}
+    for arg, next_arg in zip(argv, [*argv[1:], None]):
+        if not isinstance(arg, str):
+            continue
+        option, separator, value = arg.partition("=")
+        if not separator:
+            value = next_arg
+        if option not in ("--host", "--desktop-port", "--bridge-port") or not isinstance(value, str):
+            continue
+        try:
+            if option == "--host":
+                options[option] = validate_bind_loopback(value)
+            elif 0 <= (port := int(value)) <= 65535:
+                options[option] = str(port)
+        except (GatewayError, ValueError):
+            continue
+    return [arg for pair in options.items() for arg in pair]
+
+
 def install_launchd_agent(
     gw_dir: Path,
     script_path: Optional[str] = None,
@@ -1792,7 +1822,10 @@ def install_launchd_agent(
     plist_dir: Optional[Path] = None,
     desktop_port: int = DEFAULT_DESKTOP_PORT,
     bridge_port: int = DEFAULT_BRIDGE_PORT,
+    *,
+    bind_host: str = LOOPBACK_IPV4,
 ) -> Dict[str, Any]:
+    bind_host = validate_bind_loopback(bind_host)
     target_script = os.path.abspath(os.path.expanduser(script_path or __file__))
     expected_sha = script_sha256(target_script)
     agents_dir = Path(plist_dir or (Path.home() / "Library/LaunchAgents"))
@@ -1813,7 +1846,7 @@ def install_launchd_agent(
             target_script,
             "serve",
             "--host",
-            LOOPBACK_IPV4,
+            bind_host,
             "--desktop-port",
             str(desktop_port),
             "--bridge-port",
@@ -1846,7 +1879,7 @@ def install_launchd_agent(
         for p in (desktop_port, bridge_port):
             if p > 0:
                 try:
-                    with socket.create_connection((LOOPBACK_IPV4, p), timeout=0.15):
+                    with socket.create_connection((bind_host, p), timeout=0.15):
                         busy = True
                 except OSError:
                     pass
@@ -1936,6 +1969,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     inst.add_argument("--script-path", default=None)
     inst.add_argument("--label", default=LAUNCHD_LABEL)
     inst.add_argument("--plist-dir", default=None)
+    inst.add_argument("--host", default=LOOPBACK_IPV4)
     inst.add_argument("--desktop-port", type=int, default=DEFAULT_DESKTOP_PORT)
     inst.add_argument("--bridge-port", type=int, default=DEFAULT_BRIDGE_PORT)
 
@@ -2007,6 +2041,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 plist_dir=Path(args.plist_dir) if args.plist_dir else None,
                 desktop_port=args.desktop_port,
                 bridge_port=args.bridge_port,
+                bind_host=args.host,
             )
         elif args.command == "uninstall-agent":
             res = uninstall_launchd_agent(

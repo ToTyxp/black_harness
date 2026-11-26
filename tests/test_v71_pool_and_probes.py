@@ -26,6 +26,7 @@ from bbx_pool_bridge import receipt_git_stat, record
 from bbx_pool_home import prepare_home, worker_tmpdir
 from bbx_pool_policy import ApprovalPolicy, operation
 from bbx_pool_turn import Turn
+from guards.defaults import RELEASE_EXECUTABLE_FILES, RELEASE_REQUIRED_FILES, RELEASE_RULE_FILES
 from guards.policy import REVIEW_SANDBOX_PREFIX
 from telemetry_store import to_outbound_allowlist_record
 
@@ -1125,11 +1126,16 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         copy_pool_release(release, self.pool_script)
         (release / "scripts/triage_mailer.py").write_text(
             "from bbx_schema import get_config_dir\ndef ensure_triage_env_template(path): return path\n")
-        for name in ("plugin.json", "hooks.json"):
-            (release / name).write_text("{}")
+        for name in RELEASE_REQUIRED_FILES:
+            entry = release / name
+            if not entry.exists():
+                entry.parent.mkdir(parents=True, exist_ok=True)
+                entry.write_text("{}" if entry.suffix == ".json" else "")
+        for name in RELEASE_EXECUTABLE_FILES:
+            (release / name).chmod(0o700)
         rules = release / "rules"
         rules.mkdir()
-        for name in ("GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md", "extra.md"):
+        for name in (*RELEASE_RULE_FILES, "extra.md"):
             (rules / name).touch()
         publisher = checkout / "scripts/publish-plugin-release.sh"
         publisher.parent.mkdir()
