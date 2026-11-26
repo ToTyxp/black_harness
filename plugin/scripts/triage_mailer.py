@@ -52,7 +52,6 @@ DEFAULT_MAX_RETRIES = DEFAULT_ALERT_MAX_RETRIES
 DEFAULT_RETENTION_DAYS = DEFAULT_TELEMETRY_RETENTION_DAYS
 DEFAULT_TRIAGE_API_BASE = "https://api.openai.com/v1"
 LOCAL_DIAGNOSTIC_GUIDANCE = "请在母仓会话中运行 resolve_ticket.py list 查看本机详细诊断并销账。"
-TERMINATED_NOTIFICATION_STATES = {"SENT", "DELIVERY_UNCERTAIN", "PENDING", "FAILED_EXHAUSTED"}
 CANONICAL_EMAIL_CODES = frozenset(
     telemetry_store.canonical_alert_code(component, anomaly_type)
     for component in telemetry_store.VALID_COMPONENTS
@@ -471,11 +470,10 @@ def parse_utc_timestamp(value: object) -> Optional[dt.datetime]:
         return None
 
 
-def _replay_ticket_records(inbox_records, *, log_dir=None, local_events=None) -> dict:
+def _replay_ticket_records(inbox_records) -> dict:
     active = {}
     ticket_event_ids = {}
     seen_event_ids: set[str] = set()
-    legacy_tids = set()
     for record in inbox_records:
         if not isinstance(record, dict) or not (tid := record.get("ticket_id")):
             continue
@@ -483,7 +481,6 @@ def _replay_ticket_records(inbox_records, *, log_dir=None, local_events=None) ->
         if op == "RESOLVE":
             active.pop(tid, None)
             ticket_event_ids.pop(tid, None)
-            legacy_tids.discard(tid)
             continue
         if op not in ("OPEN", "UPDATE"):
             continue
@@ -491,16 +488,14 @@ def _replay_ticket_records(inbox_records, *, log_dir=None, local_events=None) ->
         key = "event_ids" if op == "OPEN" else "added_event_ids"
         added = [str(eid) for eid in (record.get(key) or []) if eid is not None and str(eid)]
         seen_event_ids.update(added)
-        fingerprint = record.get("fingerprint") or ""
         if op == "OPEN":
             created_at = record.get("created_at") or ""
             first_seen_at = record.get("first_seen_at") or created_at
             active[tid] = {
                 "ticket_id": tid,
-                "canonical_code": record.get("canonical_code") or record.get("summary_code") or "",
+                "canonical_code": record.get("canonical_code") or "",
                 "severity": record.get("severity") or "MEDIUM",
-                "fingerprint": fingerprint,
-                "fingerprints": set(),
+                "fingerprint": record.get("fingerprint") or "",
                 "event_ids": [],
                 "first_seen_at": first_seen_at,
                 "last_seen_at": record.get("last_seen_at") or first_seen_at,
@@ -510,16 +505,10 @@ def _replay_ticket_records(inbox_records, *, log_dir=None, local_events=None) ->
                 "pending_notifications": [],
             }
             ticket_event_ids[tid] = set()
-            if fingerprint:
-                legacy_tids.discard(tid)
-            else:
-                legacy_tids.add(tid)
         if tid not in active:
             continue
 
         ticket = active[tid]
-        if fingerprint:
-            ticket["fingerprints"].add(fingerprint)
         for eid in added:
             if eid not in ticket_event_ids[tid]:
                 ticket_event_ids[tid].add(eid)
@@ -540,32 +529,19 @@ def _replay_ticket_records(inbox_records, *, log_dir=None, local_events=None) ->
                 "kind": "initial" if op == "OPEN" else "reminder",
             })
 
-    needed = {eid for tid in legacy_tids for eid in ticket_event_ids[tid]}
-    if local_events is None:
-        local_events = telemetry_store.lookup_local_events(needed, log_dir=log_dir) if needed and log_dir is not None else {}
-    for tid in legacy_tids:
-        active[tid]["fingerprints"].update(
-            telemetry_store.alert_fingerprint(local_events[eid]) for eid in ticket_event_ids[tid] if eid in local_events
-        )
-
-    by_fingerprint = {}
-    for tid, ticket in active.items():
-        fingerprints = ticket["fingerprints"]
-        ticket["fingerprint"] = next(iter(fingerprints)) if len(fingerprints) == 1 else ""
-        by_fingerprint.update(dict.fromkeys(fingerprints, tid))
     return {
         "active_tickets": active,
         "active_open_event_ids": {eid for ticket_ids in ticket_event_ids.values() for eid in ticket_ids},
-        "active_by_fingerprint": by_fingerprint,
+        "active_by_fingerprint": {
+            ticket["fingerprint"]: tid for tid, ticket in active.items() if ticket["fingerprint"]
+        },
         "seen_event_ids": seen_event_ids,
     }
 
 
-def replay_inbox_state(
-    inbox_records, notif_records, *, log_dir=None, local_events=None, max_retries=DEFAULT_MAX_RETRIES,
-) -> dict:
+def replay_inbox_state(inbox_records, notif_records, *, max_retries=DEFAULT_MAX_RETRIES) -> dict:
     """Derive the active inbox and delivery state from the two append-only journals."""
-    state = _replay_ticket_records(inbox_records, log_dir=log_dir, local_events=local_events)
+    state = _replay_ticket_records(inbox_records)
     active = state["active_tickets"]
     persisted = {}
     for tid, ticket in active.items():
@@ -577,7 +553,6 @@ def replay_inbox_state(
 
     latest_notif, pending_at, retry_counts = {}, {}, {}
     associated_tids, last_notified = {}, {}
-    ever_notified_tids = set()
 
     def remember_delivery(tids, timestamp):
         if timestamp is not None:
@@ -591,7 +566,6 @@ def replay_inbox_state(
         latest_notif[nid] = record
         tids = record.get("ticket_ids") or associated_tids.get(nid) or persisted.get(nid, {}).get("ticket_ids", [])
         associated_tids[nid] = tids
-        ever_notified_tids.update(tids)
         status = record.get("state")
         timestamp = parse_utc_timestamp(record.get("ts"))
         if status == "PENDING":
@@ -612,12 +586,10 @@ def replay_inbox_state(
             "fail_count": retry_counts.get(nid, 0),
         }
 
-    terminated, uncertain, exhausted = set(), [], []
+    uncertain, exhausted = [], []
     retry_queue, exhaustable = [], []
     for nid, record in latest_notif.items():
         status = record.get("state")
-        if status in TERMINATED_NOTIFICATION_STATES:
-            terminated.add(nid)
         if status in ("PENDING", "DELIVERY_UNCERTAIN"):
             uncertain.append(record)
             if status == "PENDING":
@@ -635,20 +607,9 @@ def replay_inbox_state(
     for nid, item in persisted.items():
         if nid not in latest_notif:
             retry_queue.append(notification_item(nid, item["ticket_ids"], item["kind"]))
-    legacy = sorted(
-        tid for tid, ticket in active.items()
-        if not ticket["pending_notifications"] and tid not in ever_notified_tids
-    )
-    if legacy:
-        nid = _digest_id("ntf_", ",".join(legacy))
-        if nid not in latest_notif and nid not in persisted:
-            retry_queue.append(notification_item(nid, legacy, "initial"))
-
     return {
         **state,
         "latest_notif": latest_notif,
-        "retry_counts": retry_counts,
-        "terminated_nids": terminated,
         "last_notified_at": {tid: timestamp.isoformat() for tid, timestamp in last_notified.items()},
         "uncertain_notifications": uncertain,
         "exhausted_notifications": exhausted,
@@ -767,7 +728,7 @@ def _run_locked(log_dir, cfg):
 
     batch, next_files = read_incremental_complete_events(os.path.join(log_dir, "events"), cursor_files)
     inbox, notifications = load_jsonl(inbox_path), load_jsonl(notif_path)
-    state = replay_inbox_state(inbox, notifications, log_dir=log_dir, max_retries=max_retries)
+    state = replay_inbox_state(inbox, notifications, max_retries=max_retries)
     anomalies = {}
     for event in batch:
         if event.get("is_anomaly") is True and event.get("event_id") is not None:
@@ -792,7 +753,7 @@ def _run_locked(log_dir, cfg):
         candidates = build_verified_tickets(list(anomalies.values()), notes, now=now)
         ops, suppressed = _plan_inbox_ops(candidates, state, now, cooldown_sec)
         append_jsonl_fsync(inbox_path, ops)
-        state = replay_inbox_state(inbox + ops, notifications, log_dir=log_dir, max_retries=max_retries)
+        state = replay_inbox_state(inbox + ops, notifications, max_retries=max_retries)
 
     if repair_cursor or next_files != cursor_files:
         _write_cursor(cursor_path, next_files)

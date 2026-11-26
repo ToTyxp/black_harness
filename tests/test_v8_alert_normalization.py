@@ -155,7 +155,7 @@ class AlertNormalizationTest(unittest.TestCase):
         self.replace_notifications([dict(row, ts=ts) for row in self.notifications()])
 
     def replay(self):
-        return mailer.replay_inbox_state(self.inbox(), self.notifications(), log_dir=self.logs)
+        return mailer.replay_inbox_state(self.inbox(), self.notifications())
 
     def cli(self, *args):
         result = subprocess.run(
@@ -271,6 +271,9 @@ class AlertNormalizationTest(unittest.TestCase):
         self.assertEqual(update["notification_id"], "ntf_rem_" + reminder_digest)
         self.assertEqual(json.loads(self.cursor_path.read_text())["files"][event_file.name], event_file.stat().st_size)
         self.assertEqual({r["notification_id"] for r in self.notifications()}, {opened["notification_id"]})
+        reminder, = self.replay()["retry_queue"]
+        self.assertEqual((reminder["notification_id"], reminder["kind"], reminder["fail_count"]),
+                         (update["notification_id"], "reminder", 0))
         result = mailer.run_once()
         self.assertEqual((result["anomalies"], result["email_state"]), (0, "SENT"))
         self.assertEqual(result["retried_notifications"], 0)
@@ -310,6 +313,8 @@ class AlertNormalizationTest(unittest.TestCase):
             self.append_events(self.event(2))
             self.assertEqual(mailer.run_once()["email_state"], "FAILED_RETRYABLE")
         reminder_id = self.inbox()[-1]["notification_id"]
+        pending_retry, = self.replay()["retry_queue"]
+        self.assertEqual((pending_retry["notification_id"], pending_retry["fail_count"]), (reminder_id, 1))
         self.append_events(self.event(3))
         self.assertEqual(mailer.run_once()["email_state"], "SENT")
         self.assertNotIn("notification_id", self.inbox()[-1])
@@ -320,10 +325,10 @@ class AlertNormalizationTest(unittest.TestCase):
         self.assertIn("事件数：3", wire.messages[-1].get_content())
 
     def test_replay_uses_chronological_utc_max_and_orphaned_pending(self):
-        tid = "tkt_a"
-        opened = {"op": "OPEN", "ticket_id": tid, "last_notified_at": "2100-01-01T00:00:00Z"}
+        opened, = mailer.build_verified_tickets([self.event(1)], [])
+        tid = opened["ticket_id"]
         rows = [
-            {"state": "SENT", "notification_id": "ntf_1", "ts": "2025-01-01T12:00:00Z"},
+            {"state": "SENT", "notification_id": opened["notification_id"], "ts": "2025-01-01T12:00:00Z"},
             {"state": "SENT", "notification_id": "ntf_2", "ts": "2025-01-01T15:00:00+05:00"},
             {"state": "DELIVERY_UNCERTAIN", "notification_id": "ntf_3", "ts": "2025-01-01T11:00:00Z"},
             {"state": "PENDING", "notification_id": "ntf_4", "ts": "2025-01-01T09:00:00-05:00"},
@@ -331,10 +336,8 @@ class AlertNormalizationTest(unittest.TestCase):
         rows = [{**row, "ticket_ids": [tid]} for row in rows]
         result = mailer.replay_inbox_state([opened], rows)
         self.assertEqual(result["last_notified_at"], {tid: "2025-01-01T14:00:00+00:00"})
-        self.assertEqual(result["terminated_nids"], {r["notification_id"] for r in rows})
         self.assertEqual(result["uncertain_notifications"], rows[-2:])
         self.assertFalse(result["retry_queue"])
-        self.assertEqual(opened["last_notified_at"], "2100-01-01T00:00:00Z")
 
     def test_interrupted_pending_delivery_is_visible_in_role_b(self):
         wire = self.protocols()
@@ -420,32 +423,6 @@ class AlertNormalizationTest(unittest.TestCase):
         self.assertEqual(len(wire.messages), 2)
         self.assertNotEqual(self.inbox()[-1]["ticket_id"], opened["ticket_id"])
 
-    def test_legacy_recovery_preserves_repo_and_action_fingerprints(self):
-        old_events = [self.event(1), self.event(2, repo=REPO_B), self.event(3, action="stage_agile")]
-        old_events[0]["event_id"] = "evt_20261117_dayone000001"
-        self.append_events(*old_events)
-        legacy = {
-            "op": "OPEN", "ticket_id": "tkt_bbbbbbbbbbbb", "summary_code": "LEGACY",
-            "event_ids": [e["event_id"] for e in old_events], "anomaly_types": ["GATE_NONZERO_EXIT"],
-        }
-        missing = dict(legacy, ticket_id="tkt_cccccccccccc", event_ids=["missing"])
-        mailer.append_jsonl_fsync(self.inbox_path, [legacy, missing])
-        mailer.append_jsonl_fsync(self.notif_path, [{
-            "notification_id": "ntf_bbbbbbbbbbbb", "state": "SENT", "ticket_ids": [legacy["ticket_id"]], "ts": self.now.isoformat(),
-        }])
-        state = self.replay()
-        fingerprints = {store.alert_fingerprint(e) for e in old_events}
-        self.assertEqual(len(fingerprints), 3)
-        self.assertEqual(state["active_by_fingerprint"], dict.fromkeys(fingerprints, legacy["ticket_id"]))
-        self.assertEqual(state["active_tickets"][legacy["ticket_id"]]["fingerprint"], "")
-        self.assertEqual(state["active_tickets"][missing["ticket_id"]]["fingerprints"], set())
-        self.assertEqual(self.cli("resolve", "--ticket-id", missing["ticket_id"])["ticket_id"], missing["ticket_id"])
-        self.append_events(self.event(4, repo=REPO_B))
-        self.assertEqual(mailer.run_once()["email_state"], "SUPPRESSED_COOLDOWN")
-        self.assertEqual(self.inbox()[-1]["occurrence_count"], 4)
-        self.assertEqual(self.inbox()[-1]["ticket_id"], legacy["ticket_id"])
-        self.assertEqual(self.cli("resolve", "--fingerprint", store.alert_fingerprint(old_events[1]))["resolved_count"], 1)
-
     def test_smtp_451_is_exhausted_at_default_cap(self):
         wire = self.protocols()
         wire.smtp_results.extend([451] * 5)
@@ -518,9 +495,9 @@ class AlertNormalizationTest(unittest.TestCase):
         self.append_events(self.event(2))
         self.assertEqual(mailer.run_once()["email_state"], "SENT")
 
+        another, = mailer.build_verified_tickets([self.event(3, atype="TOOL_EXEC_ERROR")], [])
         mailer.append_jsonl_fsync(self.inbox_path, [{
-            "op": "OPEN", "ticket_id": "tkt_dddddddddddd", "summary_code": "LEGACY_ALERT",
-            "event_ids": [self.event(3)["event_id"]], "severity": "HIGH",
+            **another, "canonical_code": "WORKTREE__PRIVATE_TOKEN",
             "components": ["worktree", RAW_PATH], "anomaly_types": ["TOOL_EXEC_ERROR"],
             "title_zh": RAW_PATH, "reason_zh": RAW_SECRET, "suggestion_zh": "/bbx-doctor",
         }])
@@ -536,9 +513,7 @@ class AlertNormalizationTest(unittest.TestCase):
         self.assertIn(opened["fingerprint"][:11], wire.messages[0].get_content())
         self.assertIn("提醒", wire.messages[1]["Subject"])
         self.assertIn("ANOMALY_CLUSTER", wire.messages[-1].get_content())
-        self.assertNotIn("LEGACY_ALERT", wire.messages[-1].get_content())
-        _, body = mailer._render_alert([{"canonical_code": "WORKTREE__PRIVATE_TOKEN"}], is_reminder=False)
-        self.assertNotIn("PRIVATE_TOKEN", body)
+        self.assertNotIn("PRIVATE_TOKEN", wire.messages[-1].get_content())
 
     def test_all_anomalies_open_and_model_cannot_merge_fingerprints(self):
         wire = self.protocols(http=True)
@@ -747,7 +722,7 @@ class AlertNormalizationTest(unittest.TestCase):
         opened, = self.inbox()
         for ticket_id in ("tkt_000000000000", opened["ticket_id"]):
             if ticket_id == opened["ticket_id"]:
-                self.cli("resolve", "--ticket-id", ticket_id)
+                self.assertEqual(self.cli("resolve", "--ticket-id", ticket_id)["ticket_id"], ticket_id)
             before = self.inbox_path.read_bytes()
             with self.assertRaises(subprocess.CalledProcessError) as exc:
                 self.cli("resolve", "--ticket-id", ticket_id)

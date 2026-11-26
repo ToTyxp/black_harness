@@ -37,7 +37,6 @@ def _load_inbox_state(log_dir: str) -> dict:
     return triage_mailer.replay_inbox_state(
         triage_mailer.load_jsonl(os.path.join(log_dir, "inbox.jsonl")),
         triage_mailer.load_jsonl(os.path.join(log_dir, "notifications.jsonl")),
-        log_dir=log_dir,
     )
 
 
@@ -83,7 +82,11 @@ def _resolve(commit_sha: str, note: str, *, ticket_id=None, fingerprint=None, an
         else:
             ticket_ids = [
                 tid for tid, ticket in active.items()
-                if all_open or fingerprint in ticket["fingerprints"] or anomaly_type in ticket["anomaly_types"]
+                if (
+                    all_open
+                    or (fingerprint and fingerprint == ticket["fingerprint"])
+                    or anomaly_type in ticket["anomaly_types"]
+                )
             ]
         resolved_at = dt.datetime.now(dt.timezone.utc).isoformat()
         records = [
