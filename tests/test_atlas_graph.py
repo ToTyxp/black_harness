@@ -16,6 +16,7 @@ with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
     import atlas_interfaces
     import bbx_atlas
     import bbx_ctl
+    import bbx_ledger
     from guards.defaults import ATLAS_DISPLAY_TEXT_LIMIT, ATLAS_MAX_NODES, ATLAS_RAW_CELL_LIMIT
 
 
@@ -814,33 +815,40 @@ raise RuntimeError("source must never execute")
             self.assertEqual(self.graph()["layers"][0]["label"], "模块")
         self.assertEqual(list(config.iterdir()), [])
 
+    def create_v9_run(self, run_id, goal, allowed):
+        worktree = self.temp / f"wt-{run_id}"
+        worktree.mkdir()
+        bbx_ledger.append_event(self.workspace, run_id, {
+            "type": "run_created", "goal": goal, "planned_slices": ["s1"],
+            "base_sha": "a" * 40, "target_ref": "refs/heads/feat/atlas",
+        })
+        bbx_ledger.append_event(self.workspace, run_id, {
+            "type": "slice_created", "slice_id": "s1", "wt_real": str(worktree),
+            "spec": {"scope": {"allowed": allowed, "protected": []}},
+        })
+        return bbx_ledger.run_log_path(self.workspace, run_id)
+
     def test_live_metadata_reads_v9_inflight_jsonl_runs_and_skips_landed(self):
         self.track({"src/entry.py": "", "util/engine.py": ""})
-        runs = self.workspace / ".git/bbx/runs"
-        runs.mkdir(parents=True)
-        active_wt = self.temp / "wt-active"
-        active_wt.mkdir()
-        done_wt = self.temp / "wt-done"
-        done_wt.mkdir()
-        (runs / "active.jsonl").write_text(
-            "\n".join([
-                json.dumps({"type": "run_created", "run_id": "active", "goal": "V9在途目标"}),
-                json.dumps({"type": "slice_created", "run_id": "active", "slice_id": "s1",
-                            "wt_real": str(active_wt), "spec": {"scope": {"allowed": ["src/**"]}}}),
-            ]) + "\n{\"type\":\"partial",
-            encoding="utf-8",
-        )
-        (runs / "landed.jsonl").write_text(
-            "\n".join([
-                json.dumps({"type": "run_created", "run_id": "landed", "goal": "已合流目标"}),
-                json.dumps({"type": "slice_created", "run_id": "landed", "slice_id": "s2",
-                            "wt_real": str(done_wt), "spec": {"scope": {"allowed": ["util/**"]}}}),
-                json.dumps({"type": "batch_landed", "run_id": "landed"}),
-            ]) + "\n",
-            encoding="utf-8",
-        )
+        active = self.create_v9_run("active", "V9在途目标", ["src/**"])
+        with active.open("ab") as stream:
+            stream.write(b'{"type":"partial')
+        self.create_v9_run("landed", "已合流目标", ["util/**"])
+        bbx_ledger.append_event(self.workspace, "landed", {"type": "batch_landed"})
+
         nodes = self.nodes(self.graph())
         self.assertEqual(nodes["src"]["active_goal"], "V9在途目标")
+        self.assertEqual(nodes["util"]["active_goal"], "")
+
+    def test_live_metadata_skips_corrupt_v9_run_and_keeps_valid_sibling(self):
+        self.track({"src/entry.py": "", "util/engine.py": ""})
+        corrupt = self.create_v9_run("corrupt", "损坏账本目标", ["util/**"])
+        run_created, slice_created = corrupt.read_bytes().splitlines(keepends=True)
+        corrupt.write_bytes(run_created + b'{"type":\n' + slice_created)
+        self.create_v9_run("valid", "有效账本目标", ["src/**"])
+
+        nodes = self.nodes(self.graph())
+        self.assertEqual(nodes["src"]["active_goal"], "有效账本目标")
         self.assertEqual(nodes["util"]["active_goal"], "")
 
     def test_bridge_labels_defaults_to_v9_run_review_adapter(self):

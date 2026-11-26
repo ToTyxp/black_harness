@@ -21,6 +21,12 @@ import time
 from typing import Any, Dict, List
 from urllib.parse import quote
 
+PLUGIN_DIR = Path(__file__).resolve().parents[1]
+RUNTIME_DIR = str(PLUGIN_DIR / "runtime")
+if RUNTIME_DIR not in sys.path:
+    sys.path.insert(0, RUNTIME_DIR)
+
+import bbx_ledger
 import bbx_schema
 import telemetry_store
 from atlas_rows import ARCHITECTURE, LEGACY_ATLAS, parse_architecture_rows
@@ -799,52 +805,24 @@ def _read_json(path):
         return {}
 
 
-def _v9_live_goals(common, root):
-    runs_dir = Path(common) / "bbx" / "runs"
+def _v9_live_goals(root):
     goals = []
     try:
-        logs = sorted(runs_dir.glob("*.jsonl"))
-    except OSError:
+        run_ids = bbx_ledger.list_run_ids(root)
+    except (bbx_ledger.LedgerError, OSError):
         return goals
-    for path in logs:
+    for run_id in run_ids:
         try:
-            with _open_regular(path) as stream:
-                raw = stream.read().decode("utf-8", errors="replace")
-        except OSError:
+            run = bbx_ledger.load_run_state(root, run_id, readonly=True)
+        except (bbx_ledger.LedgerError, OSError):
             continue
-        complete = raw[: raw.rfind("\n") + 1]
-        goal = ""
-        active = True
-        slices = {}
-        for line in complete.splitlines():
-            if not line.strip():
-                continue
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            kind = event.get("type")
-            if kind == "run_created":
-                goal = _safe_text(event.get("goal"), 60, root)
-            elif kind in ("batch_landed", "run_abandoned"):
-                active = False
-            elif kind == "slice_created":
-                sid = event.get("slice_id")
-                if isinstance(sid, str) and sid:
-                    slices[sid] = (event.get("wt_real"), event.get("spec"))
-            elif kind == "spec_updated":
-                sid = event.get("slice_id")
-                if isinstance(sid, str) and sid in slices:
-                    slices[sid] = (slices[sid][0], event.get("spec"))
-            elif kind == "slice_recast":
-                sid = event.get("slice_id")
-                if isinstance(sid, str) and sid in slices and "wt_real" in event:
-                    slices[sid] = (event.get("wt_real"), slices[sid][1])
-        if not active or not goal:
+        if run["landed"] or run["abandoned"]:
             continue
-        for wt, spec in slices.values():
+        goal = _safe_text(run["goal"], 60, root)
+        if not goal:
+            continue
+        for slice_state in run["slices"].values():
+            wt, spec = slice_state["wt_real"], slice_state["spec"]
             if not isinstance(wt, str) or not Path(wt).is_absolute() or not Path(wt).is_dir():
                 continue
             allowed = spec.get("scope", {}).get("allowed") if isinstance(spec, dict) and isinstance(spec.get("scope"), dict) else None
@@ -862,7 +840,7 @@ def _live_metadata(root):
     try:
         common = bbx_schema._repo_common_git(str(root))
         if common:
-            goals.extend(_v9_live_goals(common, root))
+            goals.extend(_v9_live_goals(root))
         receipts = sorted((Path(common) / "gate-receipts" / "worktrees").glob("*.json")) if common else []
     except (OSError, ValueError):
         return hot, goals
@@ -1349,9 +1327,6 @@ def _bridge_labels(path, topology):
                 encoding="utf-8", errors="replace",
             )
         else:
-            runtime_dir = str(Path(__file__).resolve().parents[1] / "runtime")
-            if runtime_dir not in sys.path:
-                sys.path.insert(0, runtime_dir)
             import bbx_adapters
             turn = bbx_adapters.run_review(
                 backend="codex", repo_dir=str(work), prompt_text=request,
