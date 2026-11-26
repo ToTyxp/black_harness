@@ -6,6 +6,8 @@ Runs 100% deterministically under `run-readonly-check.sh` (`deny network*` + def
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import inspect
 import json
 import os
@@ -77,6 +79,93 @@ class TestDesktopSwitcherInstaller(unittest.TestCase):
                     self.assertEqual(target_app.stat().st_ino, target_inode)
                     self.assertEqual(marker.read_text(), "original bundle")
                     self.assertEqual(list(Path(tmp).iterdir()), [target_app])
+
+    def _load_replacement(self):
+        # Exercise the installer implementation without compiling or signing an app.
+        script = self.script.read_text(encoding="utf-8")
+        _, opening, body = script.partition("<<'PY_REPLACE_APP'\n")
+        source, closing, _ = body.partition("\nPY_REPLACE_APP\n")
+        self.assertTrue(opening and closing)
+        namespace = {"__name__": "desktop_switcher_replacement"}
+        exec(compile(source, str(self.script), "exec"), namespace)
+        return namespace["replace_app"]
+
+    @staticmethod
+    def _make_app(path: Path, contents: str) -> Path:
+        path.mkdir(parents=True)
+        (path / "payload").write_text(contents)
+        return path
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS renamex_np")
+    def test_replaces_existing_app_with_native_swap(self) -> None:
+        replace_app = self._load_replacement()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target_app = self._make_app(root / "Switcher.app", "original bundle")
+            stage_app = self._make_app(root / ".staging" / "Switcher.app", "new bundle")
+            previous_inode = target_app.stat().st_ino
+            staged_inode = stage_app.stat().st_ino
+            rmtree = shutil.rmtree
+
+            def remove_previous_app(path):
+                self.assertEqual(path, stage_app)
+                self.assertEqual(stage_app.stat().st_ino, previous_inode)
+                self.assertEqual((stage_app / "payload").read_text(), "original bundle")
+                self.assertEqual(target_app.stat().st_ino, staged_inode)
+                self.assertEqual((target_app / "payload").read_text(), "new bundle")
+                rmtree(path)
+
+            with patch.object(os, "rename", side_effect=AssertionError("expected a single native swap")), \
+                    patch.object(shutil, "rmtree", side_effect=remove_previous_app) as remove:
+                replace_app(stage_app, target_app)
+            remove.assert_called_once_with(stage_app)
+            self.assertEqual((target_app / "payload").read_text(), "new bundle")
+            self.assertEqual(list(stage_app.parent.iterdir()), [])
+
+    def test_moves_staged_app_into_missing_target(self) -> None:
+        replace_app = self._load_replacement()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target_app = root / "Switcher.app"
+            stage_app = self._make_app(root / ".staged Switcher.app", "new bundle")
+            staged_inode = stage_app.stat().st_ino
+            with patch.object(os, "rename", wraps=os.rename) as rename:
+                replace_app(stage_app, target_app)
+            rename.assert_called_once_with(stage_app, str(target_app))
+            self.assertEqual(target_app.stat().st_ino, staged_inode)
+            self.assertEqual((target_app / "payload").read_text(), "new bundle")
+            self.assertEqual(list(root.iterdir()), [target_app])
+
+    def test_fallback_recovers_existing_app_after_failed_rename(self) -> None:
+        replace_app = self._load_replacement()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target_app = self._make_app(root / "Switcher.app", "original bundle")
+            stage_app = self._make_app(root / ".staged Switcher.app", "new bundle")
+            previous_inode = target_app.stat().st_ino
+            rename = os.rename
+
+            def fail_promotion(source, destination):
+                if source == stage_app:
+                    raise OSError(errno.EIO, "simulated rename failure")
+                rename(source, destination)
+
+            libc = SimpleNamespace(renamex_np=Mock(return_value=-1))
+            with patch.object(sys, "platform", "darwin"), \
+                    patch.object(ctypes, "CDLL", return_value=libc), \
+                    patch.object(ctypes, "get_errno", return_value=errno.ENOTSUP):
+                with patch.object(os, "rename", side_effect=fail_promotion):
+                    with self.assertRaisesRegex(OSError, "simulated rename failure"):
+                        replace_app(stage_app, target_app)
+
+                self.assertEqual(target_app.stat().st_ino, previous_inode)
+                self.assertEqual((target_app / "payload").read_text(), "original bundle")
+                self.assertEqual((stage_app / "payload").read_text(), "new bundle")
+                self.assertCountEqual(root.iterdir(), [stage_app, target_app])
+
+                replace_app(stage_app, target_app)
+            self.assertEqual((target_app / "payload").read_text(), "new bundle")
+            self.assertEqual(list(root.iterdir()), [target_app])
 
 
 class TestGatewayAndSwitcherOffline(unittest.TestCase):

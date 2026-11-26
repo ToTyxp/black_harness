@@ -57,6 +57,75 @@ REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 TARGET_APP=${TARGET_APP:-"$HOME/Desktop/Codex Proxy Switcher.app"}
 BACKUP_DIR=${BACKUP_DIR:-"$HOME/.codex/proxy-switcher-backups"}
 
+replace_app() {
+  python3 - "$1" "$2" <<'PY_REPLACE_APP'
+import ctypes
+import errno
+import os
+import shutil
+import sys
+import tempfile
+
+RENAME_SWAP = 0x00000002
+
+
+def swap_existing_app(stage_app, target_app):
+    if sys.platform != "darwin":
+        return False
+
+    renamex_np = ctypes.CDLL(None, use_errno=True).renamex_np
+    renamex_np.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    renamex_np.restype = ctypes.c_int
+    if renamex_np(os.fsencode(stage_app), os.fsencode(target_app), RENAME_SWAP) == 0:
+        return True
+
+    error = ctypes.get_errno()
+    if error in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
+        return False
+    raise OSError(error, os.strerror(error), stage_app, None, target_app)
+
+
+def replace_with_rollback(stage_app, target_app):
+    # Keep the copy outside the staging directory so shell cleanup preserves it
+    # if the previous app cannot be moved back into place.
+    rollback_dir = tempfile.mkdtemp(
+        prefix=".Codex Proxy Switcher.rollback.", dir=os.path.dirname(target_app) or ".",
+    )
+    previous_app = os.path.join(rollback_dir, "previous.app")
+    try:
+        os.rename(target_app, previous_app)
+        os.rename(stage_app, target_app)
+    except BaseException:
+        try:
+            if os.path.lexists(previous_app) and not os.path.lexists(target_app):
+                os.rename(previous_app, target_app)
+        finally:
+            if os.path.lexists(previous_app):
+                print(f"无法恢复到 {target_app}，原应用保留在 {previous_app}", file=sys.stderr)
+            else:
+                os.rmdir(rollback_dir)
+        raise
+    shutil.rmtree(rollback_dir)
+
+
+def replace_app(stage_app, target_app):
+    target_app = os.fspath(target_app).rstrip(os.sep) or os.sep
+    if not os.path.lexists(target_app):
+        os.rename(stage_app, target_app)
+    elif swap_existing_app(stage_app, target_app):
+        if os.path.islink(stage_app) or not os.path.isdir(stage_app):
+            os.unlink(stage_app)
+        else:
+            shutil.rmtree(stage_app)
+    else:
+        replace_with_rollback(stage_app, target_app)
+
+
+if __name__ == "__main__":
+    replace_app(*sys.argv[1:])
+PY_REPLACE_APP
+}
+
 git -C "$REPO_ROOT" cat-file -e "${COMMIT_SHA}:plugin/switcher/proxy_switcher.py" || {
   echo "SWITCHER_INSTALL_REJECT: 提交 ($COMMIT_SHA) 中不存在 plugin/switcher/proxy_switcher.py" >&2
   exit 65
@@ -67,10 +136,16 @@ git -C "$REPO_ROOT" cat-file -e "${COMMIT_SHA}:plugin/switcher/main.applescript"
 }
 
 WORK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/switcher-build.XXXXXX")
+DEST_STAGE_DIR=""
 cleanup() {
+  if [ -n "$DEST_STAGE_DIR" ]; then
+    rm -rf "$DEST_STAGE_DIR"
+  fi
   rm -rf "$WORK_TMP"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 SRC_EXPORT="$WORK_TMP/src"
 mkdir -p "$SRC_EXPORT"
@@ -104,55 +179,34 @@ fi
 
 /usr/bin/python3 "$STAGE_APP/Contents/Resources/proxy_switcher.py" --help >/dev/null
 
-if [ -n "$BUILD_ONLY_OUT" ]; then
-  rm -rf "$BUILD_ONLY_OUT"
-  /usr/bin/ditto "$STAGE_APP" "$BUILD_ONLY_OUT"
-  /usr/bin/codesign --verify --deep --strict "$BUILD_ONLY_OUT"
-  echo "BUILT_SWITCHER_APP=$BUILD_ONLY_OUT"
-  echo "VERIFIED_SOURCE_SHA=$COMMIT_SHA"
-  echo "PROXY_SWITCHER_PY_SHA256=$ACTUAL_PY_SHA"
-  exit 0
-fi
-
-mkdir -p "$BACKUP_DIR"
-chmod 700 "$BACKUP_DIR"
-BACKUP_PATH=""
-if [ -d "$TARGET_APP" ]; then
-  TS=$(date +%Y%m%d-%H%M%S)
-  BACKUP_PATH="$BACKUP_DIR/Codex Proxy Switcher.app.bak-$TS"
-  /usr/bin/ditto "$TARGET_APP" "$BACKUP_PATH"
-  /usr/bin/codesign --verify --deep --strict "$BACKUP_PATH"
-fi
-
-DEST_DIR=$(dirname "$TARGET_APP")
-STAGE_IN_DEST="$DEST_DIR/.Codex Proxy Switcher.staging.$$.app"
-rm -rf "$STAGE_IN_DEST"
+DEST_APP=${BUILD_ONLY_OUT:-$TARGET_APP}
+DEST_DIR=$(dirname -- "$DEST_APP")
+mkdir -p -- "$DEST_DIR"
+DEST_STAGE_DIR=$(mktemp -d "$DEST_DIR/.Codex Proxy Switcher.staging.XXXXXX")
+STAGE_IN_DEST="$DEST_STAGE_DIR/Codex Proxy Switcher.app"
 /usr/bin/ditto "$STAGE_APP" "$STAGE_IN_DEST"
 /usr/bin/codesign --verify --deep --strict "$STAGE_IN_DEST"
 
-python3 - "$STAGE_IN_DEST" "$TARGET_APP" <<'PY'
-import os, shutil, sys
+BACKUP_PATH=""
+if [ -z "$BUILD_ONLY_OUT" ]; then
+  mkdir -p "$BACKUP_DIR"
+  chmod 700 "$BACKUP_DIR"
+  if [ -d "$TARGET_APP" ]; then
+    TS=$(date +%Y%m%d-%H%M%S)
+    BACKUP_PATH="$BACKUP_DIR/Codex Proxy Switcher.app.bak-$TS"
+    /usr/bin/ditto "$TARGET_APP" "$BACKUP_PATH"
+    /usr/bin/codesign --verify --deep --strict "$BACKUP_PATH"
+  fi
+fi
 
-stage_app, target_app = sys.argv[1], sys.argv[2]
-old_trash = f"{target_app}.replacing.{os.getpid()}"
-if os.path.exists(old_trash):
-    shutil.rmtree(old_trash)
-if os.path.exists(target_app):
-    os.rename(target_app, old_trash)
-try:
-    os.rename(stage_app, target_app)
-except Exception:
-    if os.path.exists(old_trash) and not os.path.exists(target_app):
-        os.rename(old_trash, target_app)
-    raise
-finally:
-    if os.path.exists(old_trash):
-        shutil.rmtree(old_trash)
-PY
+replace_app "$STAGE_IN_DEST" "$DEST_APP"
+/usr/bin/codesign --verify --deep --strict "$DEST_APP"
 
-/usr/bin/codesign --verify --deep --strict "$TARGET_APP"
-
-echo "INSTALLED_SWITCHER_APP=$TARGET_APP"
+if [ -n "$BUILD_ONLY_OUT" ]; then
+  echo "BUILT_SWITCHER_APP=$DEST_APP"
+else
+  echo "INSTALLED_SWITCHER_APP=$DEST_APP"
+fi
 echo "VERIFIED_SOURCE_SHA=$COMMIT_SHA"
 echo "PROXY_SWITCHER_PY_SHA256=$ACTUAL_PY_SHA"
 if [ -n "$BACKUP_PATH" ]; then
