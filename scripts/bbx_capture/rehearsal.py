@@ -120,7 +120,9 @@ def _normalize_for_audit(event, payload):
             sha = Path(data["snapshot_dir"]).name
             data.setdefault("target_sha", sha)
             data.setdefault("main_sha", sha)
-        if "main_clean" in data:
+        if "plugin_clean" in data:
+            data["plugin_dirty"] = not data["plugin_clean"]
+        elif "main_clean" in data:
             data.setdefault("plugin_dirty", not data["main_clean"])
         if "readonly_locked" in data:
             data.setdefault("snapshot_readonly", data["readonly_locked"])

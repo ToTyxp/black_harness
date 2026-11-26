@@ -227,7 +227,8 @@ class Worktree:
         publisher = scripts / "publish-plugin-release.sh"
         shutil.copy2(SCRIPTS / publisher.name, publisher)
         sha = _commit_main(repo, self.env)
-        main_clean = not _git(repo, self.env, "status", "--porcelain", "--untracked-files=all")
+        plugin_clean = not _git(repo, self.env, "status", "--porcelain", "--untracked-files=all", "--", "plugin")
+        cleanliness = {"plugin_clean": plugin_clean, "plugin_dirty": not plugin_clean}
         label = f"com.codex-blackbox.capture-test.{os.getpid()}.{uuid.uuid4().hex[:12]}"
         plist, releases, link = root / "LaunchAgents", root / "releases", root / "published-plugin"
         plist.mkdir(mode=0o700)
@@ -239,8 +240,12 @@ class Worktree:
         private_bytes(launchctl, b"#!/bin/sh\nexit 1\n")
         launchctl.chmod(0o700)
         env = {**self.env, "PATH": os.pathsep.join((str(commands), *os.get_exec_path(self.env)))}
-        result = run([publisher, "--gateway-label", label, "--plist-dir", plist,
-                      "--releases-root", releases, "--plugin-link", link, sha], env=env, cwd=repo)
+        try:
+            result = run([publisher, "--gateway-label", label, "--plist-dir", plist,
+                          "--releases-root", releases, "--plugin-link", link, sha], env=env, cwd=repo)
+        except subprocess.CalledProcessError as error:
+            self.event("publish_release", **cleanliness, exit_code=error.returncode)
+            raise
         snapshot = releases / sha
         locked = all(not path.lstat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
                      for path in (snapshot, *snapshot.rglob("*")) if not path.is_symlink())
@@ -248,7 +253,7 @@ class Worktree:
         exact = set(rules) == set(RELEASE_RULE_FILES)
         matches = link.is_symlink() and link.resolve() == snapshot
         self.event("publish_release", gateway_label=label, plist_dir=str(plist), releases_root=str(releases),
-                   plugin_link=str(link), snapshot_dir=str(snapshot), main_clean=main_clean,
+                   plugin_link=str(link), snapshot_dir=str(snapshot), **cleanliness,
                    readonly_locked=locked, rules_files=rules, rules_whitelist_exact=exact,
                    link_matches=matches, exit_code=result.returncode)
-        return main_clean and locked and exact and matches and not any(plist.iterdir())
+        return plugin_clean and locked and exact and matches and not any(plist.iterdir())

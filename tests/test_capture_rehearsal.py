@@ -422,11 +422,54 @@ class TestIsolation(unittest.TestCase):
         self.assertTrue(release["gateway_label"].startswith("com.codex-blackbox.capture-test."))
         for key in ("plist_dir", "releases_root", "plugin_link", "snapshot_dir"):
             self.assertTrue(Path(release[key]).is_relative_to(sandbox.root))
+        self.assertIs(release["plugin_clean"], True)
+        self.assertIs(release["plugin_dirty"], False)
         self.assertTrue(release["readonly_locked"])
         self.assertIs(rehearsal_worktree.RELEASE_RULE_FILES, RELEASE_RULE_FILES)
         self.assertEqual(release["rules_files"], sorted(RELEASE_RULE_FILES))
         self.assertTrue(release["rules_whitelist_exact"])
         self.assertTrue(release["link_matches"])
+
+    def test_publisher_checks_only_plugin_payload(self):
+        commit_main = rehearsal_worktree._commit_main
+        for path, plugin_dirty in (("README.md", False), ("plugin/EXTRA.md", True)):
+            with self.subTest(path=path):
+                base = self.root / Path(path).stem
+                base.mkdir()
+                sandbox = sandbox_fixture(base)
+                self.addCleanup(sandbox.remove)
+                record = Mock()
+                worktree = Worktree(ROOT / "plugin", sandbox, sandbox.environment(), record)
+
+                def commit_then_dirty(repo, env):
+                    sha = commit_main(repo, env)
+                    (repo / path).write_text("Uncommitted fixture file\n", encoding="utf-8")
+                    return sha
+
+                with patch.object(rehearsal_worktree, "_commit_main", side_effect=commit_then_dirty):
+                    if plugin_dirty:
+                        with self.assertRaises(subprocess.CalledProcessError) as raised:
+                            worktree.publish()
+                        self.assertEqual(raised.exception.returncode, 71)
+                    else:
+                        self.assertTrue(worktree.publish())
+                layer, event, release = record.call_args.args
+                self.assertEqual((layer, event), ("worktree_promote", "publish_release"))
+                self.assertIs(release["plugin_clean"], not plugin_dirty)
+                self.assertIs(release["plugin_dirty"], plugin_dirty)
+
+    def test_publish_normalization_prefers_plugin_clean_with_legacy_fallback(self):
+        cases = (
+            ({"plugin_clean": True, "main_clean": False, "plugin_dirty": True}, False),
+            ({"plugin_clean": False, "main_clean": True}, True),
+            ({"main_clean": True}, False),
+            ({"main_clean": False}, True),
+            ({"main_clean": False, "plugin_dirty": False}, False),
+        )
+        for payload, plugin_dirty in cases:
+            with self.subTest(payload=payload):
+                release = rehearsal._normalize_for_audit("publish_release", payload)
+                self.assertIs(release["plugin_dirty"], plugin_dirty)
 
     def test_v9_round_ledger_and_batch_guards_in_fixture_repo(self):
         sandbox = self._sandbox_fixture()
@@ -559,7 +602,7 @@ class TestOfflineRehearsal(unittest.TestCase):
             "rpc_approvals": ("scope_independent",), "prompt_isolation_check": ("catalog_clean", "pool_reused"),
             "blind_review_check": ("outside_target", "no_cross_reference", "target_unchanged"),
             "verify_sha": ("passed",), "human_approval": ("approved",), "merge_main": ("fast_forward",),
-            "publish_release": ("main_clean", "readonly_locked", "rules_whitelist_exact", "link_matches"),
+            "publish_release": ("plugin_clean", "readonly_locked", "rules_whitelist_exact", "link_matches"),
             "commit_trailer_check": ("passed",), "salvage_check": ("continuation_passed",),
             "recast_check": ("reset_to_base", "notes_preserved", "recast_archive"), "pre_tool_use": ("passed",),
             "post_tool_use": ("success_logged", "raw_diag_local"), "stop": ("event_logged",),
@@ -585,6 +628,7 @@ class TestOfflineRehearsal(unittest.TestCase):
         self.assertIn(eviction["observation"], {"eof", "connection_reset"})
         self.assertEqual(eviction["selected_bridge_after"], "clash")
         release = frames["publish_release"][0]["payload"]
+        self.assertIs(release["plugin_dirty"], False)
         self.assertRegex(release["gateway_label"], rf"^com\.codex-blackbox\.capture-test\.{os.getpid()}\.[0-9a-f]{{12}}$")
         self.assertTrue(Path(release["plist_dir"]).is_relative_to(sandbox))
         self.assertEqual(set(release["rules_files"]), set(RELEASE_RULE_FILES))

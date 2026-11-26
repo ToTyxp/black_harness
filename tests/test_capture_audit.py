@@ -122,7 +122,7 @@ def complete_bundle():
     add("verify_sha", sha=HEAD, exit_code=0)
     add("human_approval", sha=HEAD, approved=True)
     add("merge_main", sha=HEAD, main_after=HEAD, exit_code=0, fast_forward=True, actor_role="coordinator")
-    add("publish_release", target_sha=HEAD, main_sha=HEAD, plugin_dirty=False, snapshot_readonly=True,
+    add("publish_release", target_sha=HEAD, main_sha=HEAD, plugin_clean=True, plugin_dirty=False, snapshot_readonly=True,
         rules_files=list(RELEASE_RULE_FILES), exit_code=0)
     rows.extend([
         rpc("rpc_in", "initialize", 0),
@@ -257,6 +257,7 @@ class CaptureAuditTest(unittest.TestCase):
             ("G3.1", lambda: remove("verify_sha")),
             ("G3.2", lambda: remove("human_approval")),
             ("G3.2", lambda: self.row("merge_main").update(fast_forward=False)),
+            ("G3.3", lambda: self.row("publish_release").update(plugin_clean=False, plugin_dirty=True)),
             ("G3.3", lambda: self.row("publish_release")["rules_files"].append("EXTRA.md")),
             ("G4.1", lambda: replace_rpc(4, "rpc_out", lambda row: row.update(thread_id="worker"))),
             ("G4.2", lambda: self.ledger("round_started", "docs")["spec"].update(verify_cmd="false")),
