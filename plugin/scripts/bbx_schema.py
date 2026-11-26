@@ -14,7 +14,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -37,10 +37,6 @@ COMMIT_HEADER_RE = re.compile(
 )
 DEFAULT_WORKER_NAME = "BBX Sol"
 DEFAULT_WORKER_EMAIL = "sol@bbx.local"
-DEFAULT_ASTRA_NAME = "BBX Astra"
-DEFAULT_ASTRA_EMAIL = "astra@bbx.local"
-DEFAULT_CARBON_NAME = "BBX Carbon"
-DEFAULT_CARBON_EMAIL = "carbon@bbx.local"
 
 def get_config_dir() -> str:
     p = workspace_config_dir()
@@ -304,30 +300,7 @@ def set_workspace_autopilot(workspace: str, autopilot: Optional[bool] = None) ->
         return _workspace_state_unlocked(workspace, autopilot=autopilot, toggle_autopilot=autopilot is None)
 
 
-# ---------------------------------------------------------------------------
-# All-Mode Git Commit Micro-Card & Agent Identity Validator
-# ---------------------------------------------------------------------------
-
-def allowed_agent_emails() -> set[str]:
-    base = {DEFAULT_WORKER_EMAIL, DEFAULT_ASTRA_EMAIL, DEFAULT_CARBON_EMAIL}
-    extra = os.environ.get("BBX_ALLOWED_AGENT_EMAILS", "").strip()
-    for item in extra.split(","):
-        if item.strip():
-            base.add(item.strip().lower())
-    for k in ("BBX_WORKER_GIT_EMAIL", "BBX_CARBON_GIT_EMAIL"):
-        v = os.environ.get(k, "").strip()
-        if v:
-            base.add(v.lower())
-    return base
-
-
-def validate_commit_message(
-    raw_msg: str,
-    *,
-    expected_module: str = "",
-    expected_mode: str = "agile",
-    v9: bool = False,
-) -> Dict[str, str]:
+def validate_commit_message(raw_msg: str, *, slice_id: str) -> Dict[str, str]:
     lines = [ln.rstrip("\r") for ln in raw_msg.splitlines() if not ln.lstrip().startswith("#")]
     while lines and not lines[0].strip():
         lines.pop(0)
@@ -340,122 +313,44 @@ def validate_commit_message(
     if not m_hdr:
         raise SchemaError(
             "BAD_COMMIT_HEADER",
-            f"Header must match '<feat|fix|refactor|test|docs|chore>(<module-id>): <summary>', got: {lines[0]!r}",
+            f"Header must match '<feat|fix|refactor|test|docs|chore>(<slice-id>): <summary>', got: {lines[0]!r}",
             69,
         )
     ctype = m_hdr.group("type")
     cscope = m_hdr.group("scope")
-    if expected_module and cscope != expected_module:
+    if cscope != slice_id:
         raise SchemaError(
             "COMMIT_SCOPE_MISMATCH",
-            f"Commit scope '{cscope}' does not match expected module '{expected_module}'",
+            f"Commit scope '{cscope}' does not match expected slice '{slice_id}'",
             69,
         )
 
-    kv: Dict[str, str] = {"BBX-Mode": "agile"}
-    for ln in lines[1:]:
-        s = ln.strip()
-        if not s or ":" not in s:
-            continue
-        k, v = s.split(":", 1)
-        key = k.strip()
-        val = v.strip()
-        if v9 and key not in ("Intent", "Approach", "Verify"):
-            continue
-        if key == "BBX-Mode" and val != "agile":
-            raise SchemaError("BAD_BBX_MODE", f"Invalid BBX-Mode: {val!r}", 69)
-        if key in (
-            "Intent",
-            "Approach",
-            "Verify",
-            "Review-Delta",
-            "BBX-Mode",
-            "BBX-Module",
-            "BBX-Role",
-            "Reviewed-By",
-        ):
-            kv[key] = val
-
     required = ("Intent", "Approach", "Verify")
-    if not v9:
-        required += ("BBX-Module", "BBX-Role")
-    for req_k in required:
-        if not kv.get(req_k):
+    fields: Dict[str, str] = {}
+    for line in lines[1:]:
+        key, separator, value = line.partition(":")
+        key = key.strip()
+        if separator and key in required:
+            fields[key] = value.strip()
+
+    for key in required:
+        if not fields.get(key):
             raise SchemaError(
                 "MISSING_COMMIT_FIELD",
-                f"Commit message missing required field '{req_k}: <value>'",
+                f"Commit message missing required field '{key}: <value>'",
                 69,
             )
 
-    if v9:
-        return {"type": ctype, "scope": cscope}
-    if kv["BBX-Mode"] != expected_mode:
-        raise SchemaError("MODE_MISMATCH", f"BBX-Mode '{kv['BBX-Mode']}' != expected '{expected_mode}'", 69)
-    if expected_module and kv["BBX-Module"] != expected_module:
-        raise SchemaError("MODULE_MISMATCH", f"BBX-Module '{kv['BBX-Module']}' != expected '{expected_module}'", 69)
-    if kv["BBX-Role"] not in ("refactor-split", "worker", "review-fix", "contract"):
-        raise SchemaError("BAD_BBX_ROLE", f"Invalid BBX-Role: {kv['BBX-Role']!r}", 69)
-    if kv["BBX-Role"] == "review-fix" and not kv.get("Review-Delta"):
-        raise SchemaError("MISSING_REVIEW_DELTA", "BBX-Role: review-fix requires non-empty 'Review-Delta:' line", 69)
-
-    return {
-        "type": ctype,
-        "scope": cscope,
-        "role": kv["BBX-Role"],
-        "mode": kv["BBX-Mode"],
-        "module": kv["BBX-Module"],
-    }
-
-
-def validate_commit_range_schema(
-    repo_dir: str,
-    commits: Sequence[str],
-    *,
-    expected_module: str = "",
-    expected_mode: str = "agile",
-    require_agent_author: bool = True,
-) -> List[Dict[str, str]]:
-    if not commits:
-        return []
-    raw_meta = subprocess.check_output(
-        ["git", "-C", repo_dir, "log", "--no-walk=unsorted", "--stdin", "-z", "--format=%H%x00%an%x00%ae%x00%B"],
-        input="".join(csha + "\n" for csha in commits), text=True,
-    )
-    fields = iter(raw_meta.removesuffix("\x00").split("\x00"))
-    records = {sha: (name, email, body) for sha, name, email, body in zip(fields, fields, fields, fields, strict=True)}
-    valid_emails = allowed_agent_emails()
-    parsed_list: List[Dict[str, str]] = []
-    for csha in commits:
-        key = csha.lower()
-        if len(key) < 40 and re.fullmatch(r"[0-9a-f]{4,39}", key):
-            # Git accepts unambiguous abbreviated object IDs and emits their full IDs.
-            key = next((sha for sha in records if sha.startswith(key)), key)
-        aname, aemail, body = records[key]
-        if require_agent_author:
-            em_low = aemail.strip().lower()
-            if not (em_low in valid_emails or em_low.endswith("@bbx.local")):
-                raise SchemaError(
-                    "PERSONAL_AUTHOR_FORBIDDEN",
-                    f"Commit {csha[:10]} authored by non-agent identity '{aname} <{aemail}>'; dedicated BBX agent identity required",
-                    69,
-                )
-        parsed = validate_commit_message(body, expected_module=expected_module, expected_mode=expected_mode)
-        parsed["sha"] = csha
-        parsed["author_email"] = aemail.strip()
-        parsed_list.append(parsed)
-    return parsed_list
+    return {"type": ctype, "scope": cscope}
 
 
 def _cmd_check_commit_msg(args: argparse.Namespace) -> int:
     path = Path(args.msg_file)
     raw = path.read_bytes().decode("utf-8", errors="surrogateescape")
-    ids = (args.run_id, args.slice_id, args.round_id)
-    validate_commit_message(raw, expected_module=args.slice_id or args.module_id,
-                            expected_mode=args.mode, v9=any(ids))
-    if any(ids):
-        stamped = stamp_round_trailers(raw, run_id=args.run_id, slice_id=args.slice_id, round_id=args.round_id)
-        if stamped != raw:
-            path.write_bytes(stamped.encode("utf-8", errors="surrogateescape"))
+    validate_commit_message(raw, slice_id=args.slice_id)
+    stamped = stamp_round_trailers(raw, run_id=args.run_id, slice_id=args.slice_id, round_id=args.round_id)
+    if stamped != raw:
+        path.write_bytes(stamped.encode("utf-8", errors="surrogateescape"))
     return 0
 
 
@@ -470,10 +365,8 @@ def main() -> None:
 
     message = commands.add_parser("check-commit-msg")
     message.add_argument("--msg-file", required=True)
-    message.add_argument("--module-id", default="")
-    message.add_argument("--mode", default="agile")
     for key in ("run", "slice", "round"):
-        message.add_argument(f"--{key}-id", default="")
+        message.add_argument(f"--{key}-id", required=True)
 
     args = parser.parse_args()
     try:

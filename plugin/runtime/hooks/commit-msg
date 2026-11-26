@@ -5,11 +5,9 @@ HOOKS_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 SCHEMA_PY=$HOOKS_DIR/../../scripts/bbx_schema.py
 STEP_GIT=${GIT_DIR:-$(git rev-parse --git-dir)}
 STEP_GIT=$(CDPATH= cd -- "$STEP_GIT" && pwd -P)
-MOD=$(git --git-dir="$STEP_GIT" config --get bbx.moduleId)
-MODE=$(git --git-dir="$STEP_GIT" config --get bbx.mode || printf '%s\n' agile)
-RUN=$(git --git-dir="$STEP_GIT" config --get bbx.runId || :)
-SLICE=$(git --git-dir="$STEP_GIT" config --get bbx.sliceId || :)
-ROUND=$(git --git-dir="$STEP_GIT" config --get bbx.roundId || :)
+RUN=$(git --git-dir="$STEP_GIT" config --local --get bbx.runId || :)
+SLICE=$(git --git-dir="$STEP_GIT" config --local --get bbx.sliceId || :)
+ROUND=$(git --git-dir="$STEP_GIT" config --local --get bbx.roundId || :)
 
-exec python3 -B "$SCHEMA_PY" check-commit-msg --module-id "$MOD" --mode "$MODE" \
+exec python3 -B "$SCHEMA_PY" check-commit-msg \
   --run-id="$RUN" --slice-id="$SLICE" --round-id="$ROUND" --msg-file "$1"

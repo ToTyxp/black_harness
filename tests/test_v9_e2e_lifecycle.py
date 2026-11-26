@@ -361,6 +361,24 @@ class SeatbeltLifecycleTests(LifecycleFixture):
 
 
 class GitAndReviewLifecycleTests(LifecycleFixture):
+    def test_step_commit_uses_canonical_round_config(self):
+        run_id, name = "step-config", "left"
+        state = self.batch(run_id, name)[name]
+        step_repo = Path(state["wt_real"]) / ".task-tmp/step-repo.git"
+
+        def round_config():
+            output = self.git("config", "--local", "--get-regexp", r"^bbx\.", cwd=step_repo)
+            return dict(line.split(" ", 1) for line in output.splitlines())
+
+        expected = {"bbx.runid": run_id, "bbx.sliceid": name}
+        self.assertEqual(round_config(), expected)
+
+        interrupted = self.turn(run_id, name, action="interrupt", ok=False)
+        head = interrupted["salvage"]["salvaged_head_sha"]
+        self.assertNotEqual(head, self.base)
+        self.assertEqual(round_config(), {**expected, "bbx.roundid": "r1"})
+        self.assert_trailers(head, run_id, name, "r1")
+
     def test_clone_rejects_case_aliases_for_run_and_slice_directories(self):
         clone = Path(self.batch("case-path", "left")["left"]["wt_real"])
         rejected = self.runtime_json("""

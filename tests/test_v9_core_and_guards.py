@@ -34,8 +34,7 @@ def git(repo, *args):
 def card(slice_id, body=""):
     return (
         f"fix({slice_id}): Change source\n\nIntent: Track the change\n"
-        f"Approach: Update the fixture\nVerify: Smoke check\n{body}\n"
-        f"BBX-Mode: agile\nBBX-Module: {slice_id}\nBBX-Role: worker\n"
+        f"Approach: Update the fixture\nVerify: Smoke check\n{body}"
     )
 
 
@@ -621,21 +620,43 @@ class GitFenceTests(RepoFixture):
 
     def test_commit_msg_accepts_v9_card_and_stamps_round_trailers_once(self):
         path = self.root / "message"
-        message = card("slice").split("\nBBX-Mode:", 1)[0]
+        message = card("slice")
         command = [sys.executable, "-B", str(PLUGIN / "scripts/bbx_schema.py"), "check-commit-msg",
-                   "--module-id", "slice", "--msg-file", str(path)]
+                   "--msg-file", str(path)]
         path.write_text(message)
-        self.assertIn(b"MISSING_COMMIT_FIELD", subprocess.run(command, capture_output=True).stderr)
-        command += ["--run-id", "run", "--slice-id", "slice", "--round-id", "r1"]
+        ids = ["--run-id=run", "--slice-id=slice", "--round-id=r1"]
+        for option in ids:
+            with self.subTest(missing=option):
+                rejected = subprocess.run(command + [arg for arg in ids if arg != option],
+                                          capture_output=True, text=True)
+                self.assertEqual(rejected.returncode, 2, rejected.stderr)
+                self.assertIn(f"required: {option.split('=', 1)[0]}", rejected.stderr)
+                self.assertEqual(path.read_text(), message)
+        command += ids
+        for option in ("--module-id=slice", "--mode=agile"):
+            with self.subTest(retired=option):
+                rejected = subprocess.run([*command, option], capture_output=True, text=True)
+                self.assertEqual(rejected.returncode, 2, rejected.stderr)
+                self.assertIn(f"unrecognized arguments: {option}", rejected.stderr)
+
         subprocess.run(command, check=True, capture_output=True)
         stamped = path.read_bytes()
         self.assertTrue(stamped.endswith(b"\nBBX-Run: run\nBBX-Slice: slice\nBBX-Round: r1\n"))
         subprocess.run(command, check=True, capture_output=True)
         self.assertEqual(path.read_bytes(), stamped)
-        for invalid, code in ((message.replace("(slice)", "(other)"), b"COMMIT_SCOPE_MISMATCH"),
-                              (message.replace("Verify: Smoke check", ""), b"MISSING_COMMIT_FIELD")):
-            path.write_text(invalid)
-            self.assertIn(code, subprocess.run(command, capture_output=True).stderr)
+        for invalid, diagnostic in (
+            (message.replace("(slice)", "(other)"), "COMMIT_SCOPE_MISMATCH"),
+            (message.replace("Intent:", "BBX-Role:"), "MISSING_COMMIT_FIELD"),
+            (message.replace("Approach: Update the fixture", "Approach: "), "MISSING_COMMIT_FIELD"),
+            (message.replace("Verify: Smoke check\n", ""), "MISSING_COMMIT_FIELD"),
+            (stamped.decode().replace("BBX-Round: r1", "BBX-Round: r2"), "BAD_ROUND_TRAILER"),
+        ):
+            with self.subTest(diagnostic=diagnostic, message=invalid):
+                path.write_text(invalid)
+                rejected = subprocess.run(command, capture_output=True, text=True)
+                self.assertEqual(rejected.returncode, 69, rejected.stderr)
+                self.assertIn(diagnostic, rejected.stderr)
+                self.assertEqual(path.read_text(), invalid)
 
     def test_scope_globs_match_path_components(self):
         for path, pattern, expected in (
@@ -772,7 +793,7 @@ class GitFenceTests(RepoFixture):
 
     def test_trailer_block_idempotence_and_duplicates(self):
         ids = {"run_id": "run123", "slice_id": "slice", "round_id": "r2"}
-        body = card("slice", "BBX-Round: quoted from r1\n")
+        body = card("slice", "\nBBX-Round: quoted from r1\nThis line is part of the body.\n")
         stamped = git_fence.stamp_round_trailers(body, **ids)
         self.assertTrue(stamped.startswith(body))
         self.assertEqual(git_fence.stamp_round_trailers(stamped, **ids), stamped)

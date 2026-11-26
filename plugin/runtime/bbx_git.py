@@ -230,7 +230,7 @@ def _init_step_repo(repo, wt, step_git, base, run_id, slice_id):
     _git(step_git, f"--work-tree={wt}", "read-tree", base)
     for key, value in {
         **_worker_config(), "core.hooksPath": str(RUNTIME / "hooks"),
-        "bbx.moduleId": slice_id, "bbx.mode": "agile", "bbx.runId": run_id, "bbx.sliceId": slice_id,
+        "bbx.runId": run_id, "bbx.sliceId": slice_id,
     }.items():
         _git(step_git, "config", "--local", key, value)
 
@@ -256,7 +256,7 @@ def _resume_slice_clone(repo, wt, branch, base, run_id, slice_id, scope):
                 or schema._git_ref_oid(str(wt), "HEAD") != base):
             _reject("CLONE_BINDING_MISMATCH", f"Existing clone does not match the slice branch and base: {wt}")
         with locked_step_repo(wt) as step_git:
-            config = {"moduleId": slice_id, "runId": run_id, "sliceId": slice_id, "mode": "agile"}
+            config = {"runId": run_id, "sliceId": slice_id}
             if (_git_text(step_git, "symbolic-ref", "--no-recurse", "-q", "HEAD") != STEP_REF
                     or step_tip(step_git) != base or any(
                         _git_text(step_git, "config", "--local", "--get", f"bbx.{key}") != value
@@ -334,7 +334,7 @@ def update_step_round_config(
         ledger._identifier(value)
     git_fence.validate_scope(scope)
     with locked_step_repo(wt) as step_git:
-        for key, value in (("moduleId", slice_id), ("runId", run_id), ("sliceId", slice_id), ("roundId", round_id)):
+        for key, value in (("runId", run_id), ("sliceId", slice_id), ("roundId", round_id)):
             _git(step_git, "config", "--local", "--replace-all", f"bbx.{key}", value)
         schema._atomic_write_json(str(wt / ".task-tmp" / "scope.json"), scope)
 

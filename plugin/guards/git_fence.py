@@ -309,13 +309,6 @@ def _diff_trees_all_entries_with_oid(repo_dir: str, parent_sha: str, child_sha: 
     return entries
 
 
-def _verify_safe_symlink_in_commit(repo_dir: str, commit_sha: str, rel_path: str) -> Optional[str]:
-    target = subprocess.check_output(
-        ["git", "-C", repo_dir, "show", f"{commit_sha}:{rel_path}"], text=True, errors="replace"
-    )
-    return _symlink_target_error(rel_path, target)
-
-
 def _symlink_target_error(rel_path: str, target: str) -> Optional[str]:
     if not target or target.startswith("/") or target.startswith("~"):
         return f"SYMLINK_ESCAPE: symlink '{rel_path}' points to absolute/home target {target!r}"
