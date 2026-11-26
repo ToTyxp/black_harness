@@ -3,12 +3,13 @@
 
 import glob, json, os, re, selectors, signal, subprocess, sys, time
 from collections import deque
+from contextlib import nullcontext
 from pathlib import Path
 
 from bbx_pool_home import (
     PROFILE_READER, PROFILE_WORKER, child_environment, codex_flags, get_config_dir, read_json, worker_tmpdir, write_json,
 )
-from bbx_pool_policy import COMPACTION_ESCALATION, CompactionEscalation, SessionState
+from bbx_pool_policy import COMPACTION_ESCALATION, CompactionEscalation, SessionState, session_busy_lock
 from bbx_pool_rpc import error_summary
 from bbx_pool_turn import instructions, is_network_error, role_settings, track_tool, watchdog_deadline, watchdog_limits
 from bbx_schema import UUID_RE
@@ -17,7 +18,7 @@ from guards.policy import review_sandbox_cwd
 RUNTIME = Path(__file__).resolve().parent
 
 WS_ERR_PAT = re.compile(r"failed to connect to Responses WebSocket", re.I)
-SESS_PAT = re.compile(r"^session id:\s*([0-9a-fA-F-]{8,})\s*$")
+SESS_PAT = re.compile(r"^session id:\s*(.*)$", re.I)
 ERROR_DETAIL_LIMIT = 2 * 1024
 STDERR_LINES = 4
 STDERR_LINE_LIMIT = ERROR_DETAIL_LIMIT // (2 * STDERR_LINES)
@@ -26,6 +27,10 @@ STDERR_PENDING_LIMIT = 16 * 1024
 COMPACTION_KINDS = {"compacted", "compaction", "context_compaction", "context_compacted", "contextCompaction",
                     "ContextCompaction", "thread.compacted", "thread/compacted"}
 ITEM_EVENTS = {"item.started", "item.updated", "item.completed"}
+
+
+class _SessionIdMismatch(ValueError):
+    pass
 
 
 def exec_arguments(codex, home, cwd, role, effort, session, output, schema, *, model=None, readonly=None):
@@ -63,12 +68,23 @@ def fallback(args, home):
         return 64, "", {**metrics, "anomaly_reason": "invalid_codex_request",
                         "error_detail": "Executable review requires a managed review checkout"}
     config = Path(get_config_dir())
+    lock = nullcontext()
     if args.session:
-        state = SessionState(config, args.session, args.cwd)
         try:
-            state.begin(args.role, resume=True, readonly=readonly)
-        except CompactionEscalation:
-            return COMPACTION_ESCALATION, "", {**metrics, "anomaly_reason": "compaction_escalation"}
+            lock = session_busy_lock(config, args.session)
+        except BlockingIOError:
+            return 74, "", {**metrics, "anomaly_reason": "session_busy"}
+    with lock:
+        if args.session:
+            state = SessionState(config, args.session, args.cwd)
+            status, _ = state.resume_status(args.role, readonly=readonly)
+            if status == COMPACTION_ESCALATION:
+                return status, "", {**metrics, "anomaly_reason": "compaction_escalation"}
+        status, rollout, measured_data = _run_fallback(args, home, config, readonly, overrides)
+    return status, rollout, {**metrics, **measured_data}
+
+
+def _run_fallback(args, home, config, readonly, overrides):
     measured = args.output.with_name("fallback_metrics.json")
     env = dict(os.environ, CODEX_HOME=str(home), CODEX_BLACKBOX_CONFIG_DIR=str(config),
                CODEX_INITIAL_SESSION_ID=args.session or "", BBX_POOL_FALLBACK_ROLE=args.role,
@@ -84,30 +100,65 @@ def fallback(args, home):
     )
     measured_data = read_json(measured, {})
     rollout = measured_data.pop("rollout", "")
-    return result.returncode, rollout, {**metrics, **measured_data}
+    return result.returncode, rollout, measured_data
 
 
 def _find_rollout(home, session_id):
     if UUID_RE.fullmatch(session_id):
-        matches = glob.glob(os.path.join(home, "sessions", "*", "*", "*", f"rollout-*{session_id}.jsonl"))
+        suffix = re.sub(r"[a-f]", lambda match: f"[{match[0]}{match[0].upper()}]", session_id.lower())
+        matches = glob.glob(os.path.join(home, "sessions", "*", "*", "*", f"rollout-*{suffix}.jsonl"))
         if matches:
             return matches[-1]
     return ""
 
 
+def _terminate_process_group(proc):
+    def wait_for_group(timeout):
+        deadline = time.monotonic() + timeout
+        while True:
+            proc.poll()  # Reap the group leader so its exit is visible to killpg.
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(remaining, 0.05))
+
+    for signum, grace in ((signal.SIGTERM, 1.5), (signal.SIGKILL, 0.5)):
+        try:
+            os.killpg(proc.pid, signum)
+        except ProcessLookupError:
+            proc.poll()
+            return True
+        except PermissionError:
+            proc.send_signal(signum)
+        if wait_for_group(grace):
+            return True
+    return False
+
+
 class _Compactions:
-    def __init__(self, role, config, cwd, resumed, readonly=None):
+    def __init__(self, role, config, cwd, readonly=None):
         self.role = role
         self.config = config
         self.cwd = cwd
-        self.resumed = resumed
         self.readonly = readonly
         self.state = None
         self.items = set()
         self.signals = {}
         self.counted = 0
 
-    def observe(self, event, source, session_id):
+    def bind(self, session_id, *, resume):
+        if self.role:
+            state = SessionState(Path(self.config), session_id, self.cwd)
+            state.begin(self.role, resume=resume, readonly=self.readonly)
+            self.state = state
+
+    def observe(self, event, source):
         if not self.role or not isinstance(event, dict):
             return
         kind = event.get("type")
@@ -136,15 +187,11 @@ class _Compactions:
 
         # Different signal types and sources can report the same compaction.
         self.signals[key] = self.signals.get(key, 0) + 1
-        self.flush(session_id)
+        self.flush()
 
-    def flush(self, session_id):
-        if not self.role or not UUID_RE.fullmatch(session_id):
-            return
+    def flush(self):
         if self.state is None:
-            self.state = SessionState(Path(self.config), session_id, self.cwd)
-            if session_id != self.resumed:
-                self.state.begin(self.role, resume=False, readonly=self.readonly)
+            return
         seen = max(self.signals.values(), default=0)
         while self.counted < seen:
             self.counted += 1
@@ -162,10 +209,11 @@ def main():
     limits = watchdog_limits(legacy_network=True)
     supervisor_cfg_dir = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "")
     codex_home = os.path.expanduser(os.environ["CODEX_HOME"])
-    session_id = os.environ.get("CODEX_INITIAL_SESSION_ID", "").strip()
-    compactions = _Compactions(os.environ.get("BBX_POOL_FALLBACK_ROLE"), supervisor_cfg_dir, run_cwd, session_id,
+    initial_sid = os.environ.get("CODEX_INITIAL_SESSION_ID", "").strip()
+    session_id = ""
+    compactions = _Compactions(os.environ.get("BBX_POOL_FALLBACK_ROLE"), supervisor_cfg_dir, run_cwd,
                                readonly=os.environ.get("BBX_POOL_FALLBACK_READONLY") == "1")
-    rollout_path = _find_rollout(codex_home, session_id)
+    rollout_path = _find_rollout(codex_home, initial_sid)
     rollout_offset = 0
     if rollout_path:
         try:
@@ -212,30 +260,11 @@ def main():
         if stripped := line.strip():
             stderr_details.append(stripped.encode()[-(STDERR_LINE_LIMIT - 1):])
 
-    def signal_group(signum):
-        try:
-            os.killpg(proc.pid, signum)
-        except PermissionError:
-            # A child exiting concurrently may leave a group we cannot signal.
-            # Popen.send_signal polls first and tolerates a child that has exited.
-            proc.send_signal(signum)
-
-    def kill_pg():
-        try:
-            signal_group(signal.SIGTERM)
-        except ProcessLookupError:
-            return
-        for _ in range(15):
-            if proc.poll() is not None:
-                return
-            time.sleep(0.1)
-        try:
-            signal_group(signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    residual_group = "Codex process group still exists after SIGKILL"
 
     def _on_term_signal(signum, _frame):
-        kill_pg()
+        if not _terminate_process_group(proc):
+            write_json(metrics_path, {"anomaly_reason": "turn_failed", "error_detail": residual_group})
         sys.exit(128 + signum)
 
     signal.signal(signal.SIGTERM, _on_term_signal)
@@ -262,10 +291,11 @@ def main():
 
     def check_rollout_heartbeat() -> None:
         nonlocal rollout_path, prev_rollout_size, last_progress_ts, rollout_offset
-        if not session_id:
+        known_sid = session_id or initial_sid
+        if not known_sid:
             return
         if not rollout_path:
-            rollout_path = _find_rollout(codex_home, session_id)
+            rollout_path = _find_rollout(codex_home, known_sid)
         if not rollout_path:
             return
         try:
@@ -275,7 +305,7 @@ def main():
         if prev_rollout_size >= 0 and cur_sz > prev_rollout_size:
             last_progress_ts = time.monotonic()
         prev_rollout_size = cur_sz
-        if compactions.role and cur_sz > rollout_offset:
+        if compactions.state is not None and cur_sz > rollout_offset:
             try:
                 stream = open(rollout_path, "rb")
             except OSError:
@@ -290,10 +320,22 @@ def main():
                         event = json.loads(raw)
                     except ValueError:
                         continue
-                    compactions.observe(event, "rollout", session_id)
+                    compactions.observe(event, "rollout")
+
+    def confirm_session(reported_sid):
+        nonlocal session_id
+        if not isinstance(reported_sid, str) or not UUID_RE.fullmatch(reported_sid):
+            raise _SessionIdMismatch("Codex reported an invalid session UUID")
+        expected = initial_sid or session_id
+        if expected and reported_sid.lower() != expected.lower():
+            raise _SessionIdMismatch(f"Codex reported a session UUID different from {expected}")
+        if not session_id:
+            compactions.bind(reported_sid, resume=bool(initial_sid))
+            session_id = reported_sid
+            compactions.flush()
 
     def handle_line(stream_name, line, size):
-        nonlocal last_progress_ts, consec_net_errs, session_id, output_bytes, output_tokens, upstream_detail
+        nonlocal last_progress_ts, consec_net_errs, output_bytes, output_tokens, upstream_detail
         output_bytes += size
         error = line if stream_name == "stderr" else ""
         info = None
@@ -304,9 +346,8 @@ def main():
                 event = None
             if isinstance(event, dict):
                 kind = event.get("type")
-                if kind == "thread.started" and isinstance(event.get("thread_id"), str):
-                    session_id = event["thread_id"] or session_id
-                    compactions.flush(session_id)
+                if kind == "thread.started":
+                    confirm_session(event.get("thread_id"))
                 elif kind == "turn.completed":
                     output_tokens = (event.get("usage") or {}).get("output_tokens", 0)
                 elif isinstance(kind, str) and kind in ITEM_EVENTS:
@@ -320,12 +361,11 @@ def main():
                         error = details
                     if detail := error_summary(details or event, include_info=True):
                         upstream_detail = detail.encode()[:UPSTREAM_DETAIL_LIMIT]
-                compactions.observe(event, "stdout", session_id)
+                compactions.observe(event, "stdout")
         else:
             remember_stderr(line)
             if match := SESS_PAT.match(line.strip()):
-                session_id = match.group(1)
-                compactions.flush(session_id)
+                confirm_session(match.group(1))
 
         if is_network_error(error, info):
             consec_net_errs += 1
@@ -385,13 +425,16 @@ def main():
                 break
     except CompactionEscalation:
         anomaly_reason = "compaction_escalation"
+    except _SessionIdMismatch as exc:
+        anomaly_reason = "session_id_mismatch"
+        upstream_detail = str(exc).encode()[:UPSTREAM_DETAIL_LIMIT]
     except (OSError, ValueError) as exc:
         anomaly_reason = "turn_failed"
         remember_stderr(error_summary(exc))
     finally:
         sel.close()
 
-    if sid_out_file and session_id:
+    if sid_out_file and session_id and anomaly_reason != "session_id_mismatch":
         try:
             with open(sid_out_file, "w", encoding="utf-8") as sf:
                 sf.write(session_id + "\n")
@@ -399,9 +442,14 @@ def main():
             pass
 
     if anomaly_reason:
-        kill_pg()
-    rc = proc.wait()
-    if anomaly_reason != "compaction_escalation":
+        if not _terminate_process_group(proc):
+            remember_stderr(residual_group)
+        rc = proc.poll()
+    else:
+        rc = proc.wait()
+        if initial_sid and not session_id and not rc:
+            anomaly_reason = "session_id_unconfirmed"
+    if anomaly_reason not in ("compaction_escalation", "session_id_mismatch"):
         try:
             check_rollout_heartbeat()
         except CompactionEscalation:

@@ -1,5 +1,6 @@
 """V9 orchestration tests with frozen host seams and isolated release fixtures."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, redirect_stdout
 from copy import deepcopy
 import asyncio
@@ -15,6 +16,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+import time
 import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
 
@@ -292,6 +294,133 @@ Path(output).write_text(receipt)
         self.assertEqual(result["health"], {"cli": True, "gateway": True})
         self.assertEqual(result["samples"], 2)
         self.assertEqual(self.record.call_args.args[0], "pool_probe")
+
+
+class ExecSupervisorTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        (self.home / ".env").touch()
+        self.config = self.root / "config"
+        self.prompt = self.root / "prompt"
+        self.prompt.write_text("run")
+        self.supervisor = adapters.bbx_exec_supervisor
+        self.enterContext(patch.object(self.supervisor, "get_config_dir", return_value=str(self.config)))
+        self.enterContext(patch.object(self.supervisor, "exec_arguments", side_effect=self.exec_fixture))
+
+    @staticmethod
+    def exec_fixture(program, *_args, **_options):
+        return [sys.executable, "-B", "-c", program]
+
+    def args(self, program, *, session=SESSION, name="turn"):
+        directory = self.root / name
+        directory.mkdir(exist_ok=True)
+        return SimpleNamespace(codex=program, role="sol", effort=None, session=session, cwd=str(self.root),
+                               output=directory / "output", schema=None, prompt=self.prompt,
+                               sid_out=directory / "sid")
+
+    def test_resume_exit_before_confirmation_does_not_create_binding(self):
+        for rc in (1, 0):
+            with self.subTest(rc=rc):
+                event = json.dumps({"type": "thread.compacted"})
+                args = self.args(f"print({event!r}); raise SystemExit({rc})")
+                status, _, metrics = self.supervisor.fallback(args, self.home)
+                self.assertEqual((status, metrics["anomaly_reason"]),
+                                 (1, "turn_failed") if rc else (75, "session_id_unconfirmed"))
+                self.assertFalse(args.sid_out.exists())
+                self.assertEqual(list((self.config / "pool-sessions").glob("*.json")), [])
+
+    def test_resume_rejects_invalid_or_wrong_ids_without_spending_extension(self):
+        state = adapters.SessionState(self.config, SESSION, self.root)
+        state.begin("sol", resume=False)
+        self.assertEqual([state.compact("sol"), state.compact("sol")], [0, 79])
+        state.data.update(pending={"request_id": "old"}, grant={"decision": "deny"})
+        state.save()
+        before = state.path.read_bytes()
+        marker = self.root / ".task-tmp" / "compaction-escalation.json"
+        before_marker = marker.read_bytes()
+        other = "87654321-4321-4321-4321-cba987654321"
+        for reported in (other, "bad-id"):
+            event = json.dumps({"type": "thread.started", "thread_id": reported})
+            for program in (f"print({event!r})", f"import sys; print('session id: {reported}', file=sys.stderr)"):
+                with self.subTest(program=program):
+                    args = self.args(program)
+                    status, _, metrics = self.supervisor.fallback(args, self.home)
+                    self.assertEqual((status, metrics["anomaly_reason"]), (75, "session_id_mismatch"))
+                    self.assertFalse(args.sid_out.exists())
+                    self.assertEqual(state.path.read_bytes(), before)
+                    self.assertEqual(marker.read_bytes(), before_marker)
+                    self.assertEqual(list(state.directory.glob("*.json")), [state.path])
+
+        event = json.dumps({"type": "thread.started", "thread_id": SESSION})
+        program = f"import sys; print('session id: {SESSION.upper()}', file=sys.stderr); print({event!r})"
+        args = self.args(program, session=SESSION.upper())
+        self.assertEqual(self.supervisor.fallback(args, self.home)[0], 0)
+        self.assertEqual(args.sid_out.read_text().strip().lower(), SESSION)
+        self.assertEqual(state.resume_status("sol"), (0, 1))
+        self.assertFalse(marker.exists())
+
+    def test_concurrent_exec_resume_uses_case_insensitive_session_lock(self):
+        ready = self.root / "ready"
+        release = self.root / "release"
+        event = json.dumps({"type": "thread.started", "thread_id": SESSION})
+        first = self.args(f"""
+from pathlib import Path
+import time
+Path({str(ready)!r}).touch()
+while not Path({str(release)!r}).exists():
+    time.sleep(0.02)
+print({event!r})
+""")
+        second = self.args(f"print({event!r})", session=SESSION.upper(), name="other-turn")
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            running = executor.submit(self.supervisor.fallback, first, self.home)
+            try:
+                deadline = time.monotonic() + 5
+                while not ready.exists() and time.monotonic() < deadline and not running.done():
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists())
+                concurrent = executor.submit(self.supervisor.fallback, second, self.home)
+                status, rollout, metrics = concurrent.result(timeout=5)
+                self.assertEqual((status, rollout, metrics["anomaly_reason"]), (74, "", "session_busy"))
+                self.assertFalse(second.sid_out.exists())
+            finally:
+                release.touch()
+            self.assertEqual(running.result(timeout=5)[0], 0)
+        self.assertEqual(self.supervisor.fallback(second, self.home)[0], 0)
+
+    def test_watchdog_waits_for_tool_cleanup_after_group_leader_exits(self):
+        ready = self.root / "tool-ready"
+        cleaned = self.root / "tool-cleaned"
+        tool = f"""
+from pathlib import Path
+import signal
+import time
+
+def terminate(*_):
+    time.sleep(0.25)
+    Path({str(cleaned)!r}).touch()
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, terminate)
+Path({str(ready)!r}).touch()
+time.sleep(4)
+"""
+        args = self.args(f"""
+from pathlib import Path
+import subprocess
+import sys
+import time
+subprocess.Popen([sys.executable, "-B", "-c", {tool!r}])
+while not Path({str(ready)!r}).exists():
+    time.sleep(0.02)
+print("tool ready", flush=True)
+""", session=None)
+        with patch.dict(os.environ, CODEX_IDLE_TIMEOUT_SEC="1", CODEX_MAX_WALL_SEC="3"):
+            status, _, metrics = self.supervisor.fallback(args, self.home)
+        self.assertEqual((status, metrics["anomaly_reason"]), (75, "idle_timeout"))
+        self.assertTrue(cleaned.is_file())
 
 
 class PoolSnapshotTests(unittest.TestCase):
