@@ -78,6 +78,20 @@ SLASH_COMMANDS = (
     },
 )
 
+# 5. Release Snapshot Contract SSOT
+RELEASE_RULE_FILES = ("GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md")
+RELEASE_REQUIRED_FILES = (
+    "plugin.json",
+    "hooks.json",
+    "runtime/bbx.py",
+    "runtime/bbx_git.py",
+    "runtime/bbx_ledger.py",
+    "runtime/bbx_adapters.py",
+    "runtime/bbx_codex_pool.py",
+    "runtime/hooks/commit-msg",
+)
+RELEASE_EXECUTABLE_FILES = ("runtime/hooks/commit-msg",)
+
 
 def resolve_entry_paused(entry):
     if not isinstance(entry, dict):
