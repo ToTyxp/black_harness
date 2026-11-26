@@ -68,7 +68,7 @@ unset BBX_RELEASE_LOCK_FD
 
 printf 'Candidate snapshot %s\n' "$target"
 git -C "$repo" archive "$target:plugin" | tar -xf - -C "$fixture/plugin"
-git -C "$repo" archive "$target" scripts/publish-plugin-release.sh scripts/bbx_capture | tar -xf - -C "$fixture"
+git -C "$repo" archive "$target" scripts/publish-plugin-release.sh scripts/install-desktop-switcher.sh scripts/bbx_capture | tar -xf - -C "$fixture"
 for pattern in "${TEST_PATTERNS[@]}"; do
   cp "$repo"/tests/$pattern "$fixture/tests/"
 done
