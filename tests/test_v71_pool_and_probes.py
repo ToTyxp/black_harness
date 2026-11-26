@@ -638,23 +638,42 @@ if __name__ == "__main__":
                 git.assert_called_once()
                 self.assertEqual(git.call_args.args[0][-3:], ["--stat=120,80,5", f"{base}..{head}", "--"])
 
-    def test_pool_home_exports_gateway_helper_without_eager_import(self):
+
+class TestPoolHome(unittest.TestCase):
+    def test_pool_home_import_does_not_load_or_forward_gateway_helper(self):
         code = '''
 import sys
 sys.path.insert(0, sys.argv[1])
 import bbx_pool_home
+assert "clean_gateway_proxy_env" not in dir(bbx_pool_home)
+assert not hasattr(bbx_pool_home, "clean_gateway_proxy_env")
 assert "codex_net_gateway" not in sys.modules
-assert "clean_gateway_proxy_env" in dir(bbx_pool_home)
-from bbx_pool_home import clean_gateway_proxy_env
-from codex_net_gateway import clean_gateway_proxy_env as original
-assert clean_gateway_proxy_env is original
-exports = {}
-exec("from bbx_pool_home import *", exports)
-assert exports["clean_gateway_proxy_env"] is original
 '''
         result = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(RUNTIME)],
                                 capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_gateway_builds_proxy_environment(self):
+        from codex_net_gateway import clean_gateway_proxy_env
+
+        port = 12345
+        http = f"http://[::1]:{port}"
+        socks = f"socks5h://[::1]:{port}"
+        bypass = "localhost,127.0.0.1,::1"
+        self.assertEqual(clean_gateway_proxy_env("::1", port), {
+            "HTTP_PROXY": http, "http_proxy": http,
+            "HTTPS_PROXY": http, "https_proxy": http,
+            "ALL_PROXY": socks, "all_proxy": socks,
+            "NO_PROXY": bypass, "no_proxy": bypass,
+        })
+
+    def test_pool_home_cli_rejects_prepare(self):
+        config = self.enterContext(tempfile.TemporaryDirectory())
+        result = subprocess.run(
+            [sys.executable, "-B", str(RUNTIME / "bbx_pool_home.py"), "prepare", "test-codex", config, "{}"],
+            env=dict(os.environ, CODEX_BLACKBOX_CONFIG_DIR=config), capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 64, result.stderr)
 
 
 class TestTurnWatchdog(unittest.IsolatedAsyncioTestCase):

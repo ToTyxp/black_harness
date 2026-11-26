@@ -30,18 +30,6 @@ PROFILE_WORKER = "bbx_isolated"
 PROFILE_READER = "bbx_readonly"
 
 
-def __getattr__(name):
-    if name == "clean_gateway_proxy_env":
-        from codex_net_gateway import clean_gateway_proxy_env
-
-        return clean_gateway_proxy_env
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def __dir__():
-    return [*globals(), "clean_gateway_proxy_env"]
-
-
 def read_json(path, default=None):
     try:
         with path.open(encoding="utf-8") as stream:
@@ -238,15 +226,9 @@ def prepare_home(config_dir, source, executable, gateway):
         return home
 
 
-__all__ = [name for name in globals() if not name.startswith("_")] + ["clean_gateway_proxy_env"]
-
-
 if __name__ == "__main__":
-    action, executable, arg, *rest = sys.argv[1:]
+    action, executable, arg, *_ = sys.argv[1:]
     if action == "refresh":
         refresh_catalog(executable, Path(arg))
-    elif action == "prepare":
-        source = Path(arg).expanduser().resolve() if arg else Path.home() / ".codex"
-        print(prepare_home(Path(get_config_dir()), source, executable, json.loads(rest[0])))
     else:
         raise SystemExit(64)
