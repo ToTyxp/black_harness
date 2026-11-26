@@ -16,6 +16,7 @@ import bbx
 import bbx_git
 import bbx_ledger as ledger
 import bbx_schema
+from plugin_hook import _write_intent_source
 
 
 class IntentLedgerTests(core.RepoFixture):
@@ -95,45 +96,55 @@ class IntentLedgerTests(core.RepoFixture):
 
     def test_intent_source_revisions_are_idempotent_scoped_and_atomic(self):
         instance = ledger.ensure_branch_instance(self.repo, self.ref)
-        entry = {"kind": "file", "ref": "notes.md", "digest": "first", "excerpt": "目标"}
-        path = ledger.write_intent_source(self.repo, self.ref, instance, entry)
-        self.assertEqual(path, ledger.intent_source_path(self.repo, self.ref))
+        entry = {"kind": "user_confirmed", "ref": "notes.md", "digest": "first", "excerpt": "目标"}
+        path = ledger.intent_source_path(self.repo, self.ref)
+        self.assertTrue(_write_intent_source(self.repo, self.ref, instance, entry))
         before = path.read_bytes()
-        ledger.write_intent_source(self.repo, self.ref, instance, {**entry, "updated_at": "later"})
+        self.assertTrue(_write_intent_source(self.repo, self.ref, instance, entry))
         self.assertEqual(path.read_bytes(), before)
         with patch.object(os, "replace", side_effect=OSError("failed publish")):
             with self.assertRaisesRegex(OSError, "failed publish"):
-                ledger.write_intent_source(self.repo, self.ref, instance, {**entry, "excerpt": "updated"})
+                _write_intent_source(self.repo, self.ref, instance, {**entry, "excerpt": "updated"})
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(list(path.parent.glob(f".{path.name}.*")), [])
 
-        ledger.write_intent_source(self.repo, self.ref, instance, {**entry, "excerpt": "updated"})
-        ledger.write_intent_source(self.repo, self.ref, instance, {**entry, "digest": "second", "excerpt": "updated"})
+        self.assertTrue(_write_intent_source(self.repo, self.ref, instance, {**entry, "excerpt": "updated"}))
+        latest = {**entry, "digest": "second", "excerpt": "updated"}
+        self.assertTrue(_write_intent_source(self.repo, self.ref, instance, latest))
         record = ledger.read_intent_source(self.repo, self.ref, expected_instance_id=instance)
         self.assertEqual(record["schema"], "bbx.intent_source.v1")
         self.assertEqual(record["instance_id"], instance)
         self.assertEqual(record["target_ref"], self.ref)
         self.assertEqual(
-            [(rev["digest"], rev["excerpt"]) for rev in record["revisions"]],
-            [("first", "目标"), ("first", "updated"), ("second", "updated")],
+            [{key: rev[key] for key in entry} for rev in record["revisions"]],
+            [entry, {**entry, "excerpt": "updated"}],
         )
-        self.assertEqual(record["updated_at"], record["revisions"][-1]["updated_at"])
-        self.assertEqual(record["kind"], entry["kind"])
-        self.assertEqual(record["ref"], entry["ref"])
+        self.assertEqual({key: record[key] for key in entry}, latest)
+        self.assertEqual(record["revisions"][0]["updated_at"], json.loads(before)["updated_at"])
         self.assertIsNone(ledger.read_intent_source(self.repo, self.ref, expected_instance_id="stale"))
-        with self.assertRaises(ledger.LedgerError) as stale:
-            ledger.write_intent_source(self.repo, self.ref, "stale", entry)
-        self.assertEqual(stale.exception.code, "BRANCH_INSTANCE_MISMATCH")
+        self.assertFalse(_write_intent_source(self.repo, self.ref, "stale", entry))
+        self.assertEqual(ledger.read_intent_source(self.repo, self.ref), record)
 
         path.unlink()
         external = self.root / "external-source"
         external.write_bytes(before)
         path.symlink_to(external)
         self.assertIsNone(ledger.read_intent_source(self.repo, self.ref))
-        with self.assertRaises(ledger.LedgerError):
-            ledger.write_intent_source(self.repo, self.ref, instance, entry)
+        with self.assertRaises(OSError):
+            _write_intent_source(self.repo, self.ref, instance, entry)
         self.assertEqual(external.read_bytes(), before)
         self.assertTrue(path.is_symlink())
+
+    def test_intent_source_reads_legacy_revisions_that_include_the_current_entry(self):
+        instance = ledger.ensure_branch_instance(self.repo, self.ref)
+        entry = {"kind": "user_confirmed", "ref": "notes.md", "digest": "legacy", "excerpt": "Proceed",
+                 "updated_at": "2025-01-01T00:00:00+00:00"}
+        record = {"schema": "bbx.intent_source.v1", "target_ref": self.ref, "instance_id": instance,
+                  **entry, "revisions": [entry]}
+        ledger.intent_source_path(self.repo, self.ref).write_text(json.dumps(record))
+        self.assertEqual(ledger.read_intent_source(self.repo, self.ref, expected_instance_id=instance), record)
+        ledger.instance_path(self.repo, self.ref).write_text(f"inst_{'0' * 16}\n")
+        self.assertIsNone(ledger.read_intent_source(self.repo, self.ref))
 
     def test_run_projection_and_complete_offset_include_only_complete_bytes(self):
         created = {"type": "run_created", "planned_slices": [], "base_sha": self.base, "target_ref": self.ref}
@@ -408,7 +419,7 @@ class BranchInstanceTests(core.RepoFixture):
         instance = child["instance_id"]
         self.assertEqual(child["base_sha"], self.base)
         self.assertEqual(ledger.read_branch_instance(wt, self.ref), instance)
-        ledger.write_intent_source(self.repo, self.ref, instance, {"digest": "one", "excerpt": "intent"})
+        self.assertTrue(_write_intent_source(self.repo, self.ref, instance, {"digest": "one", "excerpt": "intent"}))
 
         core.git(self.repo, "worktree", "remove", str(wt))
         self.assertEqual(ledger.read_branch_instance(self.repo, self.ref), instance)
@@ -429,7 +440,8 @@ class BranchInstanceTests(core.RepoFixture):
     def test_child_create_rotates_stale_metadata_for_a_missing_branch(self):
         child = bbx_git.child_create(self.repo, self.branch)
         instance = child["instance_id"]
-        path = ledger.write_intent_source(self.repo, self.ref, instance, {"digest": "one", "excerpt": "old"})
+        path = ledger.intent_source_path(self.repo, self.ref)
+        self.assertTrue(_write_intent_source(self.repo, self.ref, instance, {"digest": "one", "excerpt": "old"}))
         core.git(self.repo, "worktree", "remove", child["child_wt"])
         core.git(self.repo, "branch", "-d", self.branch)
         recreated = bbx_git.child_create(self.repo, self.branch)
@@ -482,7 +494,8 @@ class BranchInstanceTests(core.RepoFixture):
         core.git(wt, "commit", "--allow-empty", "-qm", "verified")
         verified = core.git(wt, "rev-parse", "HEAD")
         core.git(self.repo, "merge", "--ff-only", intermediate)
-        source = ledger.write_intent_source(self.repo, self.ref, instance, {"digest": "one", "excerpt": "merge"})
+        source = ledger.intent_source_path(self.repo, self.ref)
+        self.assertTrue(_write_intent_source(self.repo, self.ref, instance, {"digest": "one", "excerpt": "merge"}))
 
         with self.assertRaises(bbx_schema.SchemaError) as moved:
             bbx_git.merge_child_to_main(self.repo, self.branch, verified, cleanup=True,

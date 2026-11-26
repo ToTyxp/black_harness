@@ -256,30 +256,10 @@ def _intent_record(path: Path, target_ref: str, instance_id: str) -> dict | None
     return None
 
 
-def write_intent_source(repo_dir: str | Path, target_ref: str, instance_id: str, entry: dict) -> Path:
-    instance = instance_path(repo_dir, target_ref)
-    path = instance.with_suffix(".intent.json")
-    _metadata_directory(path.parent, create=True)
-    with _file_lock(instance.with_suffix(".lock")):
-        current = _read_instance(instance)
-        if current is None or current != instance_id:
-            raise LedgerError("BRANCH_INSTANCE_MISMATCH", f"{target_ref} has no matching instance {instance_id!r}")
-        _require_regular_or_missing(path)
-        previous = _intent_record(path, target_ref, instance_id) or {}
-        revision = {key: entry.get(key) for key in ("kind", "ref", "digest", "excerpt")}
-        if previous and all(previous.get(key) == revision[key] for key in ("digest", "excerpt")):
-            return path
-        revision["updated_at"] = entry.get("updated_at") or _utc_now()
-        schema._atomic_write_json(str(path), {
-            "schema": _INTENT_SOURCE_SCHEMA, "target_ref": target_ref, "instance_id": instance_id,
-            **revision, "revisions": [*previous.get("revisions", []), revision],
-        })
-    return path
-
-
 def read_intent_source(
     repo_dir: str | Path, target_ref: str, *, expected_instance_id: str | None = None,
 ) -> dict | None:
+    """Read the current instance's evidence, retaining its stored revision format."""
     instance = instance_path(repo_dir, target_ref)
     if not _metadata_directory(instance.parent):
         return None
