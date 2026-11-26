@@ -112,6 +112,21 @@ def model_fixture_main(argv):
     import bbx_adapters
 
     scenario = json.loads(argv[0])
+    if fault := scenario.get("recast_fault"):
+        import bbx
+
+        if fault == "install_wrapper":
+            with patch.object(bbx.git, "_install_wrapper", side_effect=OSError("wrapper install failed")):
+                return bbx.main(argv[1:])
+        append_event = bbx.ledger.append_event
+
+        def fail_recast_event(repo, run_id, event):
+            if event["type"] == "slice_recast":
+                raise OSError("recast ledger write failed")
+            return append_event(repo, run_id, event)
+
+        with patch.object(bbx.ledger, "append_event", side_effect=fail_recast_event):
+            return bbx.main(argv[1:])
     if scenario.get("interrupt_merge"):
         import bbx
 
@@ -605,6 +620,89 @@ print(json.dumps(rejected))
         state = self.cli("status", "recast")["run"]["slices"]["left"]
         self.assertEqual(state["head_sha"], self.base)
         self.assertIsNone(state["session_id"])
+
+    def test_recast_restores_notes_after_wrapper_install_fails(self):
+        clone = Path(self.batch("recast-io", "left")["left"]["wt_real"])
+        task_tmp = clone / ".task-tmp"
+        (task_tmp / "recovery").mkdir()
+        notes = {
+            task_tmp / "recast-notes.md": b"Keep these exact bytes.\n\xff\n",
+            task_tmp / "recovery/recast-notes.md": b"Keep nested notes too.\n",
+        }
+        for path, data in notes.items():
+            path.write_bytes(data)
+            path.chmod(0o640)
+
+        failed = self.cli("recast", "recast-io", "left", model={"recast_fault": "install_wrapper"}, ok=False)
+        self.assertEqual(failed["detail"], "wrapper install failed")
+        self.assertTrue(all(not path.exists() for path in notes))
+
+        self.cli("recast", "recast-io", "left")
+        for path, data in notes.items():
+            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        self.assertFalse((task_tmp / ".recast-notes-backup").exists())
+
+    def test_recast_reuses_archive_after_ledger_write_fails(self):
+        run_id = "recast-ledger"
+        clone = Path(self.batch(run_id, "left")["left"]["wt_real"])
+        tip = self.turn(run_id, "left", action="interrupt", ok=False)["head_sha"]
+        self.assertNotEqual(tip, self.base)
+
+        failed = self.cli("recast", run_id, "left", model={"recast_fault": "append_event"}, ok=False)
+        self.assertEqual(failed["detail"], "recast ledger write failed")
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=clone), self.base)
+        self.assertEqual(self.git("rev-parse", "refs/heads/step", cwd=clone / ".task-tmp/step-repo.git"), self.base)
+        self.assertNotIn("slice_recast", [event["type"] for event in self.events(run_id)])
+        pending = json.loads((clone / ".task-tmp/.recast-pending.json").read_text())
+        self.assertEqual((pending["base_sha"], pending["archived"]), (self.base, tip))
+        self.assertEqual(self.git("rev-parse", pending["archive_ref"]), tip)
+
+        result = self.cli("recast", run_id, "left")
+        self.assertEqual(result["archive_ref"], tip)
+        event = self.events(run_id)[-1]
+        self.assertEqual((event["type"], event["archive_ref"]), ("slice_recast", tip))
+        self.assertEqual(self.git("for-each-ref", "--format=%(refname)", f"refs/bbx/v9/recast/{run_id}/left/"),
+                         pending["archive_ref"])
+
+    def test_recast_moves_untracked_root_notes_into_task_directory(self):
+        root_data = b"Diagnosis from the original checkout root.\n"
+        task_data = b"Diagnosis from task storage.\n"
+        for has_task_note in (False, True):
+            with self.subTest(has_task_note=has_task_note):
+                run_id = "recast-two-notes" if has_task_note else "recast-root-note"
+                clone = Path(self.batch(run_id, "left")["left"]["wt_real"])
+                root_note = clone / "recast-notes.md"
+                task_note = clone / ".task-tmp/recast-notes.md"
+                root_note.write_bytes(root_data)
+                if has_task_note:
+                    task_note.write_bytes(task_data)
+
+                self.cli("recast", run_id, "left")
+                self.assertFalse(root_note.exists())
+                self.assertIn(root_data, task_note.read_bytes())
+                if has_task_note:
+                    self.assertIn(task_data, task_note.read_bytes())
+                excerpt, dirty = self.runtime_json(
+                    "import json, sys; from pathlib import Path; import bbx_git; wt = Path(sys.argv[2]); "
+                    "print(json.dumps([bbx_git.read_recast_notes_excerpt(wt), "
+                    "bbx_git.check_clean_against_step_tip(wt, wt / bbx_git.STEP_DIR)]))", clone,
+                )
+                self.assertIn(root_data.decode().strip(), excerpt)
+                self.assertEqual(dirty, [])
+
+    def test_recast_keeps_root_notes_tracked_by_baseline(self):
+        content = "Baseline notes.\n"
+        (self.repo / "recast-notes.md").write_text(content)
+        self.git("add", "recast-notes.md")
+        self.git("commit", "-qm", "Track baseline notes")
+        clone = Path(self.batch("recast-tracked-note", "left")["left"]["wt_real"])
+
+        self.cli("recast", "recast-tracked-note", "left")
+
+        self.assertEqual((clone / "recast-notes.md").read_text(), content)
+        self.assertFalse((clone / ".task-tmp/recast-notes.md").exists())
+        self.assertEqual(self.git("diff", "HEAD", "--", "recast-notes.md", cwd=clone), "")
 
     def test_review_preserves_output_and_session_when_finder_refreshes_ds_store(self):
         metadata = self.repo / ".DS_Store"

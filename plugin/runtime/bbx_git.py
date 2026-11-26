@@ -42,6 +42,8 @@ RUNTIME = Path(__file__).resolve().parent
 STEP_DIR = ".task-tmp/step-repo.git"
 STEP_REF = "refs/heads/step"
 RECAST_PENDING_FILE = ".recast-pending.json"
+RECAST_NOTES_FILE = "recast-notes.md"
+RECAST_NOTES_BACKUP = ".recast-notes-backup"
 VERIFY_TAIL_BYTES = 16 * 1024
 ZERO_TESTS = re.compile(
     rb"^(?:[ \t]*(?:Ran\s+0\s+tests\b|collected\s+0\s+items\b)"
@@ -691,7 +693,7 @@ def read_recast_notes_excerpt(wt: Path | str, limit: int = 600) -> str:
         try:
             directory_fd = os.open(directory, flags | os.O_DIRECTORY)
             try:
-                fd = os.open("recast-notes.md", flags | os.O_NONBLOCK, dir_fd=directory_fd)
+                fd = os.open(RECAST_NOTES_FILE, flags | os.O_NONBLOCK, dir_fd=directory_fd)
             finally:
                 os.close(directory_fd)
         except OSError as exc:
@@ -704,25 +706,89 @@ def read_recast_notes_excerpt(wt: Path | str, limit: int = 600) -> str:
     return ""
 
 
-def _recast_notes(wt, base):
+def _recast_notes(root):
+    def raise_walk_error(exc):
+        raise exc
+
     notes = {}
-    for root, directories, files in os.walk(wt):
-        parent = Path(root)
-        directories[:] = [name for name in directories if name != ".git" and parent / name != wt / STEP_DIR]
-        if "recast-notes.md" in files:
-            path = parent / "recast-notes.md"
-            if not stat.S_ISREG(path.lstat().st_mode):
+    excluded = {root / STEP_DIR, root / ".task-tmp" / RECAST_NOTES_BACKUP}
+    for directory, directories, files in os.walk(root, onerror=raise_walk_error):
+        parent = Path(directory)
+        directories[:] = [name for name in directories if name != ".git" and parent / name not in excluded]
+        if RECAST_NOTES_FILE in files:
+            path = parent / RECAST_NOTES_FILE
+            mode = path.lstat().st_mode
+            data = ledger._read_metadata(path)
+            if not stat.S_ISREG(mode) or data is None:
                 _reject("RECAST_NOTES_DENY", f"Recast notes must be a regular file: {path}")
-            notes[path.relative_to(wt)] = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+            notes[path.relative_to(root)] = (data, stat.S_IMODE(mode))
+    return notes
+
+
+def _recast_note_destinations(wt, base, notes):
     tree = {}
     for entry in _git_bytes(wt, "ls-tree", "-r", "-t", "-z", base).split(b"\0"):
         if entry:
             meta, name = entry.split(b"\t", 1)
             tree[Path(os.fsdecode(name))] = meta.split()[1]
+    root_note = Path(RECAST_NOTES_FILE)
+    if root_note in notes and root_note not in tree:
+        root_data, root_mode = notes.pop(root_note)
+        task_note = Path(".task-tmp") / RECAST_NOTES_FILE
+        task_data, mode = notes.get(task_note, (root_data, root_mode))
+        if task_data != root_data:
+            task_data += b"\n\n" + root_data
+        notes[task_note] = (task_data, mode)
     for rel in notes:
         if tree.get(rel) == b"tree" or any(tree.get(parent, b"tree") != b"tree" for parent in rel.parents):
             _reject("RECAST_NOTES_DENY", f"Baseline cannot restore notes at {rel}")
     return notes
+
+
+def _write_recast_note(root, rel, data, mode):
+    dest = root / rel
+    if dest.parent.resolve() != dest.parent:
+        _reject("RECAST_NOTES_DENY", f"Cannot restore notes through a symlink: {rel}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=dest.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), mode)
+            os.fsync(stream.fileno())
+        os.replace(temporary, dest)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _backup_recast_notes(wt, base, backup):
+    saved = _recast_notes(private_dir(backup))
+    current = _recast_notes(wt)
+    # A partial reset can replace a note with its baseline contents.
+    destinations = _recast_note_destinations(wt, base, current | saved)
+    for rel, (data, mode) in current.items():
+        if rel not in saved:
+            _write_recast_note(backup, rel, data, mode)
+    return destinations
+
+
+def _pending_recast_archive(repo, path, base, tip, ref_prefix):
+    pending = ledger._read_json_record(path)
+    if not pending or pending.get("base_sha") != base:
+        return None
+    archived = pending.get("archived")
+    if tip != base and tip != archived:
+        return None
+    _oid(archived)
+    archive_ref = pending.get("archive_ref")
+    if archived != base and (
+        not isinstance(archive_ref, str) or not archive_ref.startswith(ref_prefix)
+        or not re.fullmatch(r"[0-9]{8}T[0-9]{12}Z", archive_ref.removeprefix(ref_prefix))
+        or schema._git_ref_oid(str(repo), archive_ref) != archived
+    ):
+        _reject("RECAST_ARCHIVE_DENY", f"Pending recast archive does not match its ref: {path}")
+    return archived
 
 
 def recast_slice_clone(repo: Path | str, wt: Path | str, *, slice_id: str, base_sha: str) -> str:
@@ -736,37 +802,43 @@ def recast_slice_clone(repo: Path | str, wt: Path | str, *, slice_id: str, base_
     _ensure_commit(wt, repo, base_sha)
     task_tmp = wt / ".task-tmp"
     scope_path = task_tmp / "scope.json"
+    notes_backup = task_tmp / RECAST_NOTES_BACKUP
+    pending_path = task_tmp / RECAST_PENDING_FILE
+    ref_prefix = f"{RECAST_REF_PREFIX}/{run_id}/{slice_id}/"
     with locked_step_repo(wt) as step_git:
         if not stat.S_ISREG(scope_path.lstat().st_mode):
             _reject("RECAST_SCOPE_DENY", "Scope must be a regular file")
         scope = json.loads(scope_path.read_bytes())
         if scope:
             git_fence.validate_scope(scope)
-        archived = step_tip(step_git)
-        if archived != base_sha:
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-            git_fence.fetch_step_tip(str(repo), str(step_git), archived, f"{RECAST_REF_PREFIX}/{run_id}/{slice_id}/{stamp}")
-        notes = _recast_notes(wt, base_sha)
+        tip = step_tip(step_git)
+        archived = _pending_recast_archive(repo, pending_path, base_sha, tip, ref_prefix)
+        if archived is not None and tip == base_sha and not os.path.lexists(notes_backup):
+            return archived
+        notes = _backup_recast_notes(wt, base_sha, notes_backup)
+        if archived is None:
+            archived, archive_ref = tip, None
+            if tip != base_sha:
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+                archive_ref = ref_prefix + stamp
+                git_fence.fetch_step_tip(str(repo), str(step_git), tip, archive_ref)
+            schema._atomic_write_json(str(pending_path), {
+                "base_sha": base_sha, "archived": archived, "archive_ref": archive_ref,
+            })
         with tempfile.TemporaryDirectory(prefix="recast-", dir=task_tmp) as scratch:
             new_step = Path(scratch) / step_git.name
             _init_step_repo(_primary(repo), wt, new_step, base_sha, run_id, slice_id)
             _git(wt, "-c", "core.hooksPath=" + os.devnull, "reset", "--hard", "--quiet", base_sha)
             _git(wt, "clean", "-ffdx", "--quiet", "-e", "/.task-tmp/")
             for path in task_tmp.iterdir():
-                if path not in (step_git, scope_path, Path(scratch)):
+                if path not in (step_git, scope_path, notes_backup, pending_path, Path(scratch)):
                     if path.is_dir() and not path.is_symlink():
                         shutil.rmtree(path)
                     else:
                         path.unlink()
             _install_wrapper(wt)
             for rel, (data, mode) in notes.items():
-                dest = wt / rel
-                if dest.parent.resolve() != dest.parent:
-                    _reject("RECAST_NOTES_DENY", f"Cannot restore notes through a symlink: {rel}")
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.unlink(missing_ok=True)
-                dest.write_bytes(data)
-                dest.chmod(mode)
+                _write_recast_note(wt, rel, data, mode)
             old_step = Path(scratch) / "old-step.git"
             step_git.rename(old_step)
             try:
@@ -774,6 +846,7 @@ def recast_slice_clone(repo: Path | str, wt: Path | str, *, slice_id: str, base_
             except OSError:
                 old_step.rename(step_git)
                 raise
+            notes_backup.rename(Path(scratch) / notes_backup.name)
     return archived
 
 
