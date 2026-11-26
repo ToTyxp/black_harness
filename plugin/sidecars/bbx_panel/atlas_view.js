@@ -434,8 +434,10 @@ function bbxAtlasModule() {
 
     function renderHud(focus, traced) {
       if (!focus) {
-        hud.replaceChildren(el('div', 'bbx-atlas-summary',
-          `${rows.length} 层 · ${byId.size} 个存活模块 · ${graph.edges.length} 条连线 · 已自动剪除 ${graph.pruned_count} 条失效登记`));
+        const summary = graph.source_mode === 'doc_only'
+          ? `${rows.length} 层 · ${byId.size} 个文档登记（存活未核验） · ${graph.edges.length} 条连线`
+          : `${rows.length} 层 · ${byId.size} 个存活模块 · ${graph.edges.length} 条连线 · 已自动剪除 ${graph.pruned_count} 条失效登记`;
+        hud.replaceChildren(el('div', 'bbx-atlas-summary', summary));
         return;
       }
       const node = byId.get(focus);

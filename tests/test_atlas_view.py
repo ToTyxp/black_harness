@@ -111,6 +111,38 @@ assert.deepEqual(atlas.corridorCounts(graph), [7, 10, 8]);
 assert.deepEqual(atlas.corridorCounts({ layers: [], nodes: [], edges: [] }), []);
 """)
 
+    def test_summary_reports_liveness_according_to_source_mode(self):
+        self.node("""
+function createElement() {
+  return {
+    children: [], style: {}, classList: { toggle() {} },
+    get childElementCount() { return this.children.length; },
+    append(...children) { this.children.push(...children); },
+    replaceChildren(...children) { this.children = children; },
+    setAttribute() {}, addEventListener() {},
+  };
+}
+
+const root = createElement();
+root.ownerDocument = { createElement, createElementNS: createElement, createDocumentFragment: createElement };
+root.getBoundingClientRect = () => ({ width: 0 });
+
+function findSummary(element) {
+  if (element.className === 'bbx-atlas-summary') return element;
+  return element.children?.map(findSummary).find(Boolean);
+}
+
+const verified = '4 层 · 12 个存活模块 · 15 条连线 · 已自动剪除 1 条失效登记';
+for (const [source_mode, expected] of [
+  ['doc_only', '4 层 · 12 个文档登记（存活未核验） · 15 条连线'],
+  ['hybrid', verified],
+  ['code_only', verified],
+]) {
+  atlas.render(root, { ...graph, source_mode });
+  assert.equal(findSummary(root)?.textContent, expected, source_mode);
+}
+""")
+
     def test_export_is_self_contained_and_escapes_script_data(self):
         self.node(r"""
 const payload = '</script><script>throw "injected"</script> & <';
