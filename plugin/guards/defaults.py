@@ -60,28 +60,39 @@ ATLAS_SIGNATURE_PREVIEW_LIMIT = 2
 UI_FONT_SIZE_MIN = 11
 UI_FONT_SIZE_MAX = 16
 UI_FONT_SIZE_DEFAULT = 13
-SLASH_COMMANDS = (
-    {
-        "cmd": "/bbx-panel",
-        "label": "项目控制台",
-        "desc": "打开实时控制台，使用 pause / resume 暂停或恢复项目流程并只读查看状态",
-    },
-    {
-        "cmd": "/bbx-auto",
-        "label": "全自动推荐模式",
-        "desc": "查询或切换当前工作区首尾双锚点全自动推荐模式（默认 on，支持 /bbx-auto off 关闭）",
-    },
-    {
-        "cmd": "/bbx-map",
-        "label": "黑盒地图升级",
-        "desc": "诊断旧仓模块漂移，同步 ARCHITECTURE.md 并刷新拓扑与公开接口地图",
-    },
-    {
-        "cmd": "/bbx-plan-max",
-        "label": "只读计划核验",
-        "desc": "按需调用只读单席核验实施计划（feasibility_gaps + horizon_tradeoffs）",
-    },
-)
+
+
+def default_slash_commands(autopilot_default=None):
+    if autopilot_default is None:
+        autopilot_default = DEFAULT_WORKSPACE_AUTOPILOT
+    autopilot_hint = (
+        "默认 on，支持 /bbx-auto off 关闭" if autopilot_default else "默认 off，支持 /bbx-auto on 开启"
+    )
+    return (
+        {
+            "cmd": "/bbx-panel",
+            "label": "项目控制台",
+            "desc": "打开实时控制台，使用 pause / resume 暂停或恢复项目流程并只读查看状态",
+        },
+        {
+            "cmd": "/bbx-auto",
+            "label": "全自动推荐模式",
+            "desc": f"查询或切换当前工作区首尾双锚点全自动推荐模式（{autopilot_hint}）",
+        },
+        {
+            "cmd": "/bbx-map",
+            "label": "黑盒地图升级",
+            "desc": "诊断旧仓模块漂移，同步 ARCHITECTURE.md 并刷新拓扑与公开接口地图",
+        },
+        {
+            "cmd": "/bbx-plan-max",
+            "label": "只读计划核验",
+            "desc": "按需调用只读单席核验实施计划（feasibility_gaps + horizon_tradeoffs）",
+        },
+    )
+
+
+SLASH_COMMANDS = default_slash_commands()
 
 # 5. Release Snapshot Contract SSOT
 RELEASE_RULE_FILES = ("GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md")

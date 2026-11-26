@@ -3,6 +3,7 @@ import re
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugin"
@@ -212,6 +213,14 @@ class V9PromptContractTests(unittest.TestCase):
         for limit in (defaults.ATLAS_MAX_NODES, defaults.ATLAS_DISPLAY_TEXT_LIMIT,
                       defaults.ATLAS_RAW_CELL_LIMIT, defaults.ATLAS_SIGNATURE_PREVIEW_LIMIT):
             self.assertGreater(limit, 0)
+
+    def test_bbx_auto_description_uses_the_workspace_autopilot_default(self):
+        self.assertEqual(defaults.SLASH_COMMANDS, defaults.default_slash_commands())
+        with patch.object(defaults, "DEFAULT_WORKSPACE_AUTOPILOT", False):
+            description = next(command["desc"] for command in defaults.default_slash_commands()
+                               if command["cmd"] == "/bbx-auto")
+        self.assertIn("默认 off，支持 /bbx-auto on 开启", description)
+        self.assertNotIn("默认 on", description)
 
     def test_new_slash_skills_are_registered_and_use_the_public_cli(self):
         manifest = json.loads((ROOT / "plugin/plugin.json").read_text(encoding="utf-8"))
