@@ -5,9 +5,10 @@ import asyncio
 from contextlib import suppress
 import itertools
 import json
+from pathlib import Path
 import stat
 
-from bbx_pool_home import child_environment, codex_flags, write_private
+from bbx_pool_home import child_environment, codex_flags, read_json, write_private
 from guards.pool_approval import APPROVAL_METHODS, PERMISSIONS, approval_response
 
 MESSAGE_LIMIT = 16 * 1024 * 1024
@@ -90,6 +91,10 @@ class AppServer:
         self.ids = itertools.count(1)
 
     async def start(self, executable, home):
+        manifest = read_json(Path(__file__).resolve().parent.parent / "plugin.json")
+        version = manifest.get("version") if isinstance(manifest, dict) else None
+        if not isinstance(version, str) or not version:
+            version = "9.0.0"
         self.process = await asyncio.create_subprocess_exec(
             executable, "--no-daemon", "app-server", "--stdio", *codex_flags(home),
             cwd=home, env=child_environment(home),
@@ -99,7 +104,7 @@ class AppServer:
         self.stderr_reader = asyncio.create_task(self.read_stderr())
         self.reader = asyncio.create_task(self.read_messages())
         await self.call("initialize", {
-            "clientInfo": {"name": "bbx-pool", "version": "7.1"},
+            "clientInfo": {"name": "bbx-pool", "version": version},
             "capabilities": {"experimentalApi": True},
         })
         self.send({"method": "initialized"})

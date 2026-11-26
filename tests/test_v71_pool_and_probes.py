@@ -1093,7 +1093,10 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         self.assertTrue(worker["ok"], worker)
         self.assertEqual((worker["summary"], review_result["raw_text"]), ("final paired astra", "final paired review"))
         self.assertTrue(all("intermediate" not in error for _, error in results))
-        self.assertEqual(len(self.rpc("initialize")), 1)
+        initializes = self.rpc("initialize")
+        self.assertEqual(len(initializes), 1)
+        version = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))["version"]
+        self.assertEqual(initializes[0]["params"]["clientInfo"]["version"], version)
         starts = [entry["params"] for entry in self.rpc("thread/start")]
         sol, astra = (next(item for item in starts if item["cwd"] == str(self.target) and item["model"] == model)
                       for model in ("gpt-6.2-sol", "gpt-6.2-astra"))
