@@ -354,28 +354,7 @@ def _has_bbx_operand(source, cwd, home):
     return False
 
 
-def _matches_locked_slice(repo, run_id, slice_id, task, wt):
-    if slice_id != task:
-        return False
-    try:
-        from runtime import bbx_ledger as ledger
-    except ModuleNotFoundError as exc:
-        if exc.name != "runtime":
-            raise
-        from ..runtime import bbx_ledger as ledger
-
-    try:
-        path = ledger.run_log_path(repo, run_id)
-        if path.parent.resolve() != path.parent:
-            return False
-        with ledger._open_log(path) as stream:
-            state = ledger._project_events(ledger._read_lines(stream)[0])
-        return state.get("run_id") == run_id and state["slices"][slice_id]["wt_real"] == wt
-    except (OSError, RuntimeError, KeyError, ledger.LedgerError):
-        return False
-
-
-def locked_bbx_command_denial(source, cwd, lock, *, home=None):
+def locked_bbx_command_denial(source, cwd, lock, *, home=None, slice_matcher=None):
     home = Path.home() if home is None else home
     argv = _trusted_bbx_argv(source, cwd, home)
     if not argv and not _has_bbx_operand(source, cwd, home):
@@ -413,10 +392,15 @@ def locked_bbx_command_denial(source, cwd, lock, *, home=None):
 
     if spec.repo and (not positionals[0] or resolve(positionals[0]) != repo):
         return "BBX repository argument differs from the lock."
-    if subcommand in {"run", "stage", "recast"} and not _matches_locked_slice(
-        repo, *positionals[1:], lock.get("task"), wt,
-    ):
-        return "BBX run and slice do not match the locked worktree."
+    if subcommand in {"run", "stage", "recast"}:
+        matches = False
+        if slice_matcher is not None and positionals[2] == lock.get("task"):
+            try:
+                matches = bool(slice_matcher(repo, positionals[1], positionals[2], wt))
+            except Exception:
+                pass
+        if not matches:
+            return "BBX run and slice do not match the locked worktree."
     allowed_roots = (repo, wt) if os.path.isdir(wt) else (repo,)
     for option in BBX_FILE_OPTIONS & selected.keys():
         path = resolve(selected[option])

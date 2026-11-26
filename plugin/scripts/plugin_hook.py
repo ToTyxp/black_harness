@@ -38,6 +38,7 @@ from bbx_hook_events import (
     has_bbx_preflight_event, parse_bbx_json_result, post_tool_diagnostic, post_tool_exit, project_merge_telemetry,
     transcript_user_entries, user_intent_evidence, user_message_text,
 )
+from bbx_ledger import matches_locked_slice
 from bbx_schema import _atomic_write_json, _repo_common_git
 
 QUOTA_ERROR = re.compile(r"\b(?:RESOURCE_EXHAUSTED|code\s*[:=]?\s*429)\b", re.I)
@@ -458,7 +459,7 @@ def handle_pre_tool_use(payload: dict) -> None:
         reason = "Tool touches a protected path."
     elif tool_name == "run_command":
         if non_root:
-            reason = locked_bbx_command_denial(command, raw_cwd, lock)
+            reason = locked_bbx_command_denial(command, raw_cwd, lock, slice_matcher=matches_locked_slice)
         if not reason:
             reason = host_command_denial(command, raw_cwd, protected, non_root, home=os.path.expanduser("~"))
 

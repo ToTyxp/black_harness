@@ -712,6 +712,15 @@ def load_run_state(repo_dir: str | Path, run_id: str, *, readonly: bool = False)
     return _project_events(events)
 
 
+def matches_locked_slice(repo_dir: str | Path, run_id: str, slice_id: str, wt_real: str) -> bool:
+    """Check a worktree binding from complete events without locks or metadata writes."""
+    try:
+        state = load_run_state(repo_dir, run_id, readonly=True)
+        return state["run_id"] == run_id and state["slices"][slice_id]["wt_real"] == wt_real
+    except (OSError, RuntimeError, KeyError, LedgerError):
+        return False
+
+
 def validate_slice_spec(spec: Any, *, require_runnable: bool = False) -> tuple[Dict[str, Any], List[str]]:
     """Validate and project allowlisted semantic spec keys.
 

@@ -8,6 +8,7 @@ Used as the single grammar truth by:
 
 from __future__ import annotations
 
+from argparse import ArgumentParser
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
@@ -125,6 +126,9 @@ BBX_FILE_OPTIONS = frozenset(
     opt.flag for spec in BBX_SUBCOMMANDS.values() for opt in spec.options if opt.file_operand
 )
 
+# Keep negative positional recognition aligned with the host's argparse version.
+_NEGATIVE_NUMBER_MATCHER = ArgumentParser(add_help=False)._negative_number_matcher
+
 
 def is_bbx_help_argv(argv: Sequence[str]) -> bool:
     """Recognize top-level help or help for a known BBX subcommand."""
@@ -228,7 +232,9 @@ def parse_bbx_subcommand_args(
             options[canonical] = ""
             index += 1
             continue
-        if not allow_unknown:
+        if _NEGATIVE_NUMBER_MATCHER.match(arg):
+            positionals.append(arg)
+        elif not allow_unknown:
             return None, []
         index += 1
     return options, positionals

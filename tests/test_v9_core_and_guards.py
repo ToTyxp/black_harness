@@ -1,5 +1,6 @@
 """Exercise V9 ledger, Git object flow, Seatbelt verification, and host approval."""
 
+import ast
 import copy
 import errno
 import json
@@ -21,7 +22,7 @@ import bbx_ledger
 import bbx_schema
 import plugin_hook
 from bbx_hook_events import classify_post_tool
-from guards import git_fence, policy
+from guards import git_fence, policy, shell_guard
 from guards.bbx_cli_spec import parse_bbx_subcommand_args
 from guards.defaults import DEFAULT_WORKSPACE_AUTOPILOT, DEFAULT_WORKSPACE_PAUSED
 
@@ -1154,15 +1155,78 @@ class PreToolUseTests(unittest.TestCase):
         for wrapped in (f"true & {self.command} update-spec", f"sh -c '{self.command} update-spec'"):
             self.assertEqual(self.decision(wrapped, identity=self.lock), "deny")
 
-        package_check = """
-import sys
-sys.path.insert(0, sys.argv[1])
-from plugin.guards.shell_guard import _matches_locked_slice
-assert _matches_locked_slice(sys.argv[2], 'run', 'v9', 'v9', sys.argv[3])
-"""
-        completed = subprocess.run([sys.executable, "-I", "-B", "-c", package_check,
-                                    str(PLUGIN.parent), str(self.repo), str(self.wt)], capture_output=True, text=True)
-        self.assertEqual(completed.returncode, 0, completed.stderr)
+    def test_locked_mutation_requires_a_slice_matcher_and_matching_task(self):
+        lock = policy.parse_lock_from_entry_text(self.lock)
+        command = f"{self.command} run {self.repo} run v9"
+        denied = "BBX run and slice do not match the locked worktree."
+        self.assertEqual(shell_guard.locked_bbx_command_denial(command, str(self.repo), lock), denied)
+        with patch.object(plugin_hook, "matches_locked_slice", side_effect=RuntimeError) as matcher:
+            self.assertEqual(self.decision(command, identity=self.lock.replace("task=v9", "task=other")), "deny")
+            matcher.assert_not_called()
+            self.assertEqual(self.decision(command, identity=self.lock), "deny")
+            matcher.assert_called_once_with(str(self.repo), "run", "v9", str(self.wt))
+
+    def test_shell_guard_has_no_runtime_imports(self):
+        tree = ast.parse((PLUGIN / "guards/shell_guard.py").read_text(encoding="utf-8"))
+        imports = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                imports.append(node.module)
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                imports.extend(alias.name for alias in node.names)
+        self.assertFalse({part for name in imports for part in name.split(".")} & {"bbx_ledger", "runtime"})
+
+    def test_ledger_slice_matcher_uses_read_only_complete_events(self):
+        log = bbx_ledger.run_log_path(self.repo, "run")
+        log.with_suffix(".lock").unlink()
+        empty_repo = self.root / "empty"
+        empty_repo.mkdir()
+        git(empty_repo, "init", "-q", "-b", "main", "--template=")
+        with log.open("ab") as stream:
+            stream.write(b'{"type":"slice_created"}')  # Unpublished trailing event.
+        matches = bbx_ledger.matches_locked_slice
+        with patch.object(bbx_ledger, "_file_lock", side_effect=AssertionError("read-only lookup locked")):
+            self.assertTrue(matches(self.repo, "run", "v9", str(self.wt)))
+            self.assertFalse(matches(self.repo, "run", "missing", str(self.wt)))
+            self.assertFalse(matches(self.repo, "run", "v9", str(self.other)))
+            self.assertFalse(matches(self.repo, "missing", "v9", str(self.wt)))
+            self.assertFalse(matches(empty_repo, "run", "v9", str(self.wt)))
+            self.assertFalse((empty_repo / ".git/bbx").exists())
+            self.assertFalse(log.with_suffix(".lock").exists())
+            self.assertFalse(log.with_name("missing.lock").exists())
+
+            moved = log.with_suffix(".saved")
+            log.rename(moved)
+            log.symlink_to(moved)
+            self.assertFalse(matches(self.repo, "run", "v9", str(self.wt)))
+            log.unlink()
+            moved.rename(log)
+            with log.open("ab") as stream:
+                stream.write(b"\n")  # Now the malformed event is complete and must fail closed.
+            self.assertFalse(matches(self.repo, "run", "v9", str(self.wt)))
+
+    def test_ledger_slice_matcher_rejects_symlinked_runs_directory(self):
+        runs = bbx_ledger.runs_dir(self.repo)
+        relocated = self.root / "relocated-runs"
+        runs.rename(relocated)
+        runs.symlink_to(relocated, target_is_directory=True)
+        self.assertFalse(bbx_ledger.matches_locked_slice(self.repo, "run", "v9", str(self.wt)))
+
+    def test_cli_and_locked_reviewer_accept_negative_run_ids(self):
+        reviewer = self.lock.replace("squad_lead", "reviewer")
+        for run_id in ("-1", "-1.5"):
+            with self.subTest(run_id=run_id):
+                bbx_ledger.append_event(self.repo, run_id, dict(
+                    type="run_created", planned_slices=[], target_ref="refs/heads/feat/hook", base_sha="a" * 40,
+                ))
+                args = [str(self.repo), run_id]
+                result = subprocess.run([sys.executable, "-B", str(PLUGIN / "runtime/bbx.py"), "status", *args],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(json.loads(result.stdout)["run"]["run_id"], run_id)
+                self.assertEqual(parse_bbx_subcommand_args("status", args), ({}, args))
+                command = shlex.join([*shlex.split(self.command), "status", *args])
+                self.assertEqual(self.decision(command, identity=reviewer), "allow")
 
     def test_cli_and_guards_require_full_option_names(self):
         positionals = [str(self.repo), "run", "v9"]
