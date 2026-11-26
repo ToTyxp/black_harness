@@ -231,9 +231,12 @@ class V9PromptContractTests(unittest.TestCase):
         self.assertIn("Autopilot", panel)
         self.assertIn("/bbx-auto", panel)
 
-        for doc in (panel, self.docs["charter"], self.docs["workflows"],
-                    (ROOT / "ARCHITECTURE.md").read_text(encoding="utf-8")):
-            self.assertNotRegex(doc, r"`scan`|/bbx-panel\s+scan\b|巡检异常日志")
+        docs = [panel, self.docs["charter"], self.docs["workflows"], *(cmd["desc"] for cmd in defaults.SLASH_COMMANDS)]
+        for extra in ("ARCHITECTURE.md", "README.md"):
+            if (ROOT / extra).is_file():
+                docs.append((ROOT / extra).read_text(encoding="utf-8"))
+        for doc in docs:
+            self.assertNotRegex(doc, r"`scan`|/bbx-panel\s+scan\b|巡检异常日志|\bscan\b")
 
     def test_direct_edits_stay_in_workspace_and_reserve_child_wt_for_codex_squads(self):
         charter = self.docs["charter"]
