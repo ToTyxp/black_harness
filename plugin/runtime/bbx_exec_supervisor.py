@@ -206,7 +206,7 @@ def main():
     gateway_py = sys.argv[4]
     cmd = sys.argv[5:]
 
-    limits = watchdog_limits(legacy_network=True)
+    limits = watchdog_limits()
     supervisor_cfg_dir = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "")
     codex_home = os.path.expanduser(os.environ["CODEX_HOME"])
     initial_sid = os.environ.get("CODEX_INITIAL_SESSION_ID", "").strip()

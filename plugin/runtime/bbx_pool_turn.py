@@ -52,7 +52,7 @@ TOOL_TYPES = {
 }
 
 
-def watchdog_limits(request=None, *, legacy_network=False):
+def watchdog_limits(request=None):
     request = request or {}
     limits = {}
     for key, name, default in (
@@ -62,8 +62,6 @@ def watchdog_limits(request=None, *, legacy_network=False):
         ("max_consec_net_errs", "CODEX_MAX_CONSEC_NET_ERRS", DEFAULT_MAX_CONSEC_NET_ERRS),
     ):
         raw = request.get(key, os.environ.get(name))
-        if key == "max_consec_net_errs" and legacy_network and raw in (None, ""):
-            raw = os.environ.get("CODEX_MAX_NET_ERRS")
         try:
             value = type(default)(raw)
         except (TypeError, ValueError, OverflowError):

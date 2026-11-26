@@ -29,7 +29,9 @@ from bbx_pool_home import lock_file, prepare_home, worker_tmpdir
 from bbx_pool_policy import SessionState, session_busy_lock
 from bbx_pool_rpc import AppServer
 from bbx_pool_turn import Turn
-from guards.defaults import RELEASE_EXECUTABLE_FILES, RELEASE_REQUIRED_FILES, RELEASE_RULE_FILES
+from guards.defaults import (
+    DEFAULT_MAX_CONSEC_NET_ERRS, RELEASE_EXECUTABLE_FILES, RELEASE_REQUIRED_FILES, RELEASE_RULE_FILES,
+)
 from guards.policy import BBX_LOG_ROOT, REVIEW_SANDBOX_PREFIX, workspace_log_dir
 from guards.pool_approval import ApprovalPolicy, operation
 from telemetry_store import get_log_dir, to_outbound_allowlist_record
@@ -413,19 +415,24 @@ class TestPoolClientWatchdog(unittest.TestCase):
             self.assertEqual(json.loads(result.stdout), {"running": False})
 
     def test_each_run_sends_current_thresholds_and_sets_response_timeout(self):
-        defaults = {"max_wall_sec": 0, "idle_timeout_sec": 300, "tool_max_sec": 3600, "max_consec_net_errs": 5}
-        for value, wanted, timeout in (
-            (None, defaults, None),
-            ("", defaults, None),
-            ("-1", defaults, None),
-            ("0", defaults, None),
-            ("7.5", {"max_wall_sec": 7.5, "idle_timeout_sec": 4, "tool_max_sec": 10, "max_consec_net_errs": 2}, 52.5),
+        defaults = {"max_wall_sec": 0, "idle_timeout_sec": 300, "tool_max_sec": 3600,
+                    "max_consec_net_errs": DEFAULT_MAX_CONSEC_NET_ERRS}
+        for env, wanted, timeout in (
+            ({}, defaults, None),
+            ({"CODEX_MAX_WALL_SEC": ""}, defaults, None),
+            ({"CODEX_MAX_WALL_SEC": "-1"}, defaults, None),
+            ({"CODEX_MAX_WALL_SEC": "0"}, defaults, None),
+            ({"CODEX_MAX_NET_ERRS": "2"}, defaults, None),
+            ({"CODEX_MAX_CONSEC_NET_ERRS": "", "CODEX_MAX_NET_ERRS": "2"}, defaults, None),
+            (
+                {"CODEX_MAX_WALL_SEC": "7.5", "CODEX_IDLE_TIMEOUT_SEC": "4", "CODEX_TOOL_MAX_SEC": "10",
+                 "CODEX_MAX_CONSEC_NET_ERRS": "2", "CODEX_MAX_NET_ERRS": "9"},
+                {"max_wall_sec": 7.5, "idle_timeout_sec": 4, "tool_max_sec": 10, "max_consec_net_errs": 2},
+                52.5,
+            ),
         ):
-            env = {} if value is None else {"CODEX_MAX_WALL_SEC": value}
-            if timeout is not None:
-                env.update(CODEX_IDLE_TIMEOUT_SEC="4", CODEX_TOOL_MAX_SEC="10", CODEX_MAX_CONSEC_NET_ERRS="2")
             with (
-                self.subTest(value=value),
+                self.subTest(env=env),
                 patch.dict(os.environ, env, clear=True),
                 patch.object(sys, "argv", ["bbx_codex_pool.py", "run", "--home", str(ROOT)]),
                 patch.object(sys, "stdin", io.StringIO('{"prompt":"check"}')),
@@ -725,19 +732,27 @@ class TestExecSupervisorWatchdog(unittest.TestCase):
                 self.assertEqual(self.supervise(program, **limits), (0, ""))
         self.assertEqual(self.supervise(program + "; time.sleep(2)", **limits), (75, "idle_timeout"))
 
-    def test_watchdog_reasons_and_legacy_network_threshold(self):
+    def test_distinct_watchdog_deadlines(self):
         active = 'import time; print(\'{"type":"item.started","item":{"type":"mcp_tool_call","id":"test"}}\', flush=True); time.sleep(2)'
         for program, limits, reason in (
             ("import time; time.sleep(2)", {"CODEX_IDLE_TIMEOUT_SEC": "0.10"}, "idle_timeout"),
             (active, {"CODEX_TOOL_MAX_SEC": "0.25"}, "tool_deadlock_timeout"),
             (active, {"CODEX_MAX_WALL_SEC": "0.25"}, "wall_clock_exceeded"),
-            ("import sys; print('ERROR: Reconnecting...\\n' * 2 + 'later progress', file=sys.stderr)",
-             {"CODEX_MAX_NET_ERRS": "2"}, "upstream_network_errors"),
-            ("import sys; print('ERROR: Reconnecting...\\n' * 2, file=sys.stderr)",
-             {"CODEX_MAX_CONSEC_NET_ERRS": "2", "CODEX_MAX_NET_ERRS": "9"}, "upstream_network_errors"),
         ):
             with self.subTest(reason=reason, limits=limits):
                 self.assertEqual(self.supervise(program, **limits), (75, reason))
+
+    def test_network_watchdog_uses_only_the_consecutive_error_limit(self):
+        program = "import sys; print('ERROR: Reconnecting...\\n' * 2 + 'later progress', file=sys.stderr)"
+        aborted = (75, "upstream_network_errors")
+        for limits, expected in (
+            ({"CODEX_MAX_NET_ERRS": "2"}, (0, "")),
+            ({"CODEX_MAX_CONSEC_NET_ERRS": "", "CODEX_MAX_NET_ERRS": "2"}, (0, "")),
+            ({"CODEX_MAX_CONSEC_NET_ERRS": "2"}, aborted),
+            ({"CODEX_MAX_CONSEC_NET_ERRS": "2", "CODEX_MAX_NET_ERRS": "9"}, aborted),
+        ):
+            with self.subTest(limits=limits):
+                self.assertEqual(self.supervise(program, **limits), expected)
 
     def test_rollout_growth_keeps_a_turn_alive_without_stdout(self):
         program = """
