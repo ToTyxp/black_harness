@@ -52,10 +52,17 @@ MERGE_COUNTERS = ("runs_landed", "runs_unlanded", "reviews_bound")
 MERGE_FLAGS = ("instance_bound", "pending_reentry")
 _RELEASE = re.compile(
     r"^(?:(?:please\s+)?(?:proceed|go ahead|(?:start|begin) (?:work|implementation)|"
-    r"approve(?:d)?|(?:implement|execute) (?:it|the plan))\b|"
-    r"(?:请|我|可以)?(?:确认(?:放行|开工|执行)|批准|放行|开始(?:执行|实施|工作)|继续执行|"
-    r"按(?:新|此|这个)?(?:计划|方案)(?:执行|实施)|开工))",
+    r"(?:implement|execute) (?:it|the plan))\b|"
+    r"(?:i )?approve(?:d)?(?: (?:the|this) (?:implementation )?plan)?[.!]?$|"
+    r"(?:请|我|可以)?(?:确认(?:放行|开工|执行)|放行|开始(?:执行|实施|工作)|继续执行|"
+    r"按(?:新|此|这个)?(?:计划|方案)(?:执行|实施)|开工)|"
+    r"(?:我)?批准(?:(?:(?:此|该|这个)?(?:实施)?(?:计划|方案))?[。！]?$|"
+    r"按(?:新|此|该|这个|修订(?:的)?)?(?:计划|方案)(?:执行|实施)))",
     re.I,
+)
+_DEFERRED_RELEASE = re.compile(
+    r"^(?:please\s+)?(?:proceed|go ahead)\b.*(?:\b(?:if|when|after|once)\b|"
+    r"\bwith (?:the )?(?:planning|design|discussion)\b)", re.I,
 )
 
 
@@ -266,7 +273,7 @@ def user_intent_evidence(raw: bytes, ref: str, *, confirmed: bool = False) -> di
     if not confirmed:
         first_line = text.split("\n", 1)[0].rstrip()
         if (not _RELEASE.match(first_line) or first_line.endswith(("?", "？"))
-                or re.match(r"^(?:please\s+)?(?:proceed|go ahead)\s+(?:if|when|after|once)\b", first_line, re.I)):
+                or _DEFERRED_RELEASE.match(first_line)):
             return {}
     return {"kind": "user_confirmed", "ref": ref, "digest": hashlib.sha256(raw).hexdigest(),
             "excerpt": text[:1200]}

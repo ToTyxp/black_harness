@@ -20,10 +20,10 @@ for source_dir in (PLUGIN_DIR, PLUGIN_DIR / "scripts", PLUGIN_DIR / "runtime"):
     if str(source_dir) not in sys.path:
         sys.path.insert(0, str(source_dir))
 
-from guards.bbx_cli_spec import parse_bbx_subcommand_args
+from guards.bbx_cli_spec import is_bbx_help_argv, parse_bbx_subcommand_args
 from guards.git_fence import HEX40_RE
 from guards.policy import (
-    BBX_CONFIG_ROOT, CODEX_SENSITIVE_PATHS, authenticate_session, host_protected_roots,
+    BBX_CONFIG_ROOT, BBX_READ_ONLY_SUBCMDS, CODEX_SENSITIVE_PATHS, authenticate_session, host_protected_roots,
     is_workspace_autopilot_fast, is_workspace_paused_fast,
 )
 from guards.shell_guard import (
@@ -42,14 +42,16 @@ from bbx_schema import _atomic_write_json, _repo_common_git
 
 QUOTA_ERROR = re.compile(r"\b(?:RESOURCE_EXHAUSTED|code\s*[:=]?\s*429)\b", re.I)
 AUTOPILOT_PROMPT = (
-    "[BBX Autopilot ON] 保留计划 Proceed 首锚点与 merge-main 尾锚点；"
-    "对带明确推荐倾向的常规中间决策，请直接在正文说明所选推荐方案并继续推进；"
+    "[BBX Autopilot ON] 当前用户点击 Proceed 或明确下达开工指令后，才启用执行自动放行；"
+    "merge-main 仍须人工确认。"
+    "放行后，对带明确推荐倾向的常规中间决策，请直接在正文说明所选推荐方案并继续推进；"
     "无推荐倾向的跨盒复用抉择正常调用 ask_question 交用户拍板。"
 )
 AUTOPILOT_OFF_PROMPT = (
     "[BBX Autopilot OFF] 全自动推荐模式已关闭；中间决策请正常调用 ask_question 交用户拍板。"
 )
 PRE_INVOCATION_STATE_LIMIT = 64
+PRE_INVOCATION_PAUSED = "paused_after_on"
 INTENT_SOURCE_SCHEMA = "bbx.intent_source.v1"
 INTENT_EVIDENCE_LIMIT = 256 * 1024
 INTENT_INSTANCE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -93,19 +95,21 @@ PATH_ARGS = {
 }
 
 
-def _read_pre_invocation_state(path: str) -> dict[str, bool]:
+def _read_pre_invocation_state(path: str) -> dict[str, bool | str]:
     try:
         if os.path.isfile(path):
             with open(path, encoding="utf-8") as stream:
                 state = json.load(stream)
-            if isinstance(state, dict) and all(isinstance(value, bool) for value in state.values()):
+            if isinstance(state, dict) and all(
+                isinstance(value, bool) or value == PRE_INVOCATION_PAUSED for value in state.values()
+            ):
                 return state
     except (OSError, ValueError, RecursionError):
         pass
     return {}
 
 
-def _record_pre_invocation_state(session_key: str, autopilot: bool) -> bool:
+def _record_pre_invocation_state(session_key: str, autopilot: bool, *, paused: bool) -> bool | str:
     previous = False
     try:
         override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
@@ -119,11 +123,12 @@ def _record_pre_invocation_state(session_key: str, autopilot: bool) -> bool:
             fcntl.flock(lock, fcntl.LOCK_EX)
             state = _read_pre_invocation_state(path)
             previous = state.get(session_key, False)
-            if (previous == autopilot and len(state) <= PRE_INVOCATION_STATE_LIMIT
+            current = PRE_INVOCATION_PAUSED if paused and previous else autopilot
+            if (previous == current and len(state) <= PRE_INVOCATION_STATE_LIMIT
                     and next(reversed(state), None) == session_key):
                 return previous
             state.pop(session_key, None)
-            state[session_key] = autopilot
+            state[session_key] = current
             if len(state) > PRE_INVOCATION_STATE_LIMIT:
                 state = dict(list(state.items())[-PRE_INVOCATION_STATE_LIMIT:])
             _atomic_write_json(path, state)
@@ -199,12 +204,13 @@ def _intent_from_user_fields(fields: dict, text: str, cwd: str, *, ref: str) -> 
     return user_intent_evidence((explicit or text).encode(), ref, confirmed=confirmed)
 
 
-def _intent_from_invocation(payload: dict, cwd: str) -> dict:
+def _intent_from_invocation(payload: dict, cwd: str, *, latest_only: bool = False) -> dict:
     confirmation = payload.get("userConfirmation")
     if confirmation is False or (isinstance(confirmation, dict) and confirmation.get("approved") is False):
         return {}
-    if source := _intent_from_user_fields(payload, user_message_text(payload.get("lastUserInput")), cwd,
-                                          ref="user_input"):
+    text = user_message_text(payload.get("lastUserInput"))
+    source = _intent_from_user_fields(payload, text, cwd, ref="user_input")
+    if source or (latest_only and text.strip()):
         return source
     transcript = payload.get("transcriptPath")
     if not isinstance(transcript, str) or not 0 < len(transcript) <= 4096:
@@ -215,7 +221,8 @@ def _intent_from_invocation(payload: dict, cwd: str) -> dict:
         stream.seek(offset)
         tail = stream.read(INTENT_EVIDENCE_LIMIT)
     for row, position in transcript_user_entries(tail, offset):
-        if source := _intent_from_user_fields(row, user_message_text(row), cwd, ref=f"{path}#{position}"):
+        source = _intent_from_user_fields(row, user_message_text(row), cwd, ref=f"{path}#{position}")
+        if source or latest_only:
             return source
     return {}
 
@@ -265,9 +272,9 @@ def handle_pre_invocation(payload: dict) -> None:
     workspace = primary_workspace(payload)
     session_key = (str(payload.get("conversationId") or "").strip()
                    or str(payload.get("transcriptPath") or "").strip())
-    paused = bool(session_key) and is_workspace_paused_fast(workspace)
+    paused = is_workspace_paused_fast(workspace)
     autopilot = not paused and is_workspace_autopilot_fast(workspace)
-    previous = _record_pre_invocation_state(session_key, autopilot) if session_key else False
+    previous = _record_pre_invocation_state(session_key, autopilot, paused=paused) if session_key else False
     if not paused:
         _capture_intent_source(payload, str(payload.get("cwd") or workspace or os.getcwd()))
 
@@ -291,6 +298,33 @@ def recommended_answers(questions: object) -> list[str]:
             return []
         answers.append(recommended[0])
     return answers
+
+
+def _has_execution_approval(payload: dict, cwd: str) -> bool:
+    confirmation = payload.get("userConfirmation")
+    if confirmation is True or (isinstance(confirmation, dict) and confirmation.get("approved") is True):
+        return True
+    try:
+        return bool(_intent_from_invocation(payload, cwd, latest_only=True))
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
+def _planning_bbx_command(command: str, cwd: str) -> bool:
+    argv = trusted_bbx_argv(command, cwd)
+    if is_bbx_help_argv(argv):
+        return True
+    if len(argv) < 2:
+        return False
+    subcommand = argv[1]
+    options, _ = parse_bbx_subcommand_args(subcommand, argv[2:])
+    if options is None:
+        return False
+    if subcommand == "review":
+        return options.get("--mode") == "plan-audit"
+    if subcommand == "autopilot":
+        return options.get("--state") == "status"
+    return subcommand in BBX_READ_ONLY_SUBCMDS and not {"--apply", "--refresh", "--out"} & options.keys()
 
 
 def handle_pre_tool_use(payload: dict) -> None:
@@ -344,9 +378,15 @@ def handle_pre_tool_use(payload: dict) -> None:
         )
         emit_json_and_exit({"decision": "deny", "reason": reason})
 
+    execution_tool = tool_name in DIRECT_EDIT_TOOLS or tool_name in {"invoke_subagent", "swarm"}
+    execution_approved = (autopilot and (execution_tool or tool_name in {"run_command", "ask_question"})
+                          and _has_execution_approval(payload, base_cwd))
     if autopilot and tool_name == "run_command":
-        emit_json_and_exit({"decision": "ask" if confirm else "allow"})
-    if autopilot and tool_name == "ask_question":
+        allow = not confirm and (execution_approved or _planning_bbx_command(command, raw_cwd))
+        emit_json_and_exit({"decision": "allow" if allow else "ask"})
+    if autopilot and execution_tool and not execution_approved:
+        emit_json_and_exit({"decision": "ask"})
+    if execution_approved and tool_name == "ask_question":
         answers = recommended_answers(args.get("questions"))
         if answers:
             safe_emit(

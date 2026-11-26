@@ -403,6 +403,19 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
         self.assert_autopilot_on(**session)
         self.assertEqual(self.hook("PreInvocation", **session), {})
 
+    def test_invocation_announces_off_after_pausing_an_on_session(self):
+        self.enable_autopilot()
+        session = {"conversationId": "session-one"}
+        self.assert_autopilot_on(**session)
+        set_workspace_pause(str(self.root), True)
+        self.assertEqual(self.hook("PreInvocation", **session), {})
+        set_workspace_autopilot(str(self.root), False)
+        self.assertEqual(self.hook("PreInvocation", **session), {})
+        set_workspace_pause(str(self.root), False)
+        message = self.hook("PreInvocation", **session)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertTrue(message.startswith("[BBX Autopilot OFF]"), message)
+        self.assertEqual(self.hook("PreInvocation", **session), {})
+
     def test_invocation_tracks_conversations_independently(self):
         self.enable_autopilot()
         self.assert_autopilot_on(conversationId="session-one")
@@ -461,7 +474,8 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
         self.assertEqual(self.hook("PreToolUse", "ask_question", {"questions": questions}), {"decision": "allow"})
         set_workspace_pause(str(self.root), False)
         set_workspace_autopilot(str(self.root), True)
-        result = self.hook("PreToolUse", "ask_question", {"Questions": questions})
+        self.assertEqual(self.hook("PreToolUse", "ask_question", {"questions": questions}), {"decision": "allow"})
+        result = self.hook("PreToolUse", "ask_question", {"Questions": questions}, identity="Proceed")
         self.assertEqual(result["decision"], "deny")
         self.assertIn("BBX_AUTOPILOT_RECOMMENDED: ", result["reason"])
         self.assertIn("(Recommended) first；(recommended) second", result["reason"])
@@ -471,12 +485,50 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
             {"options": "(Recommended)"},
             None,
         ):
-            self.assertEqual(self.hook("PreToolUse", "ask_question", {"questions": [*questions, extra]}),
+            self.assertEqual(self.hook("PreToolUse", "ask_question", {"questions": [*questions, extra]},
+                                       identity="Proceed"),
                              {"decision": "allow"})
         event, = self.local_events()
         self.assertEqual({key: event[key] for key in ("component", "action", "exit_code", "is_anomaly", "anomaly_type")},
                          {"component": "plugin_hook", "action": "autopilot_recommended", "exit_code": 0,
                           "is_anomaly": False, "anomaly_type": "NONE"})
+
+    def test_autopilot_waits_for_current_execution_approval(self):
+        self.enterContext(patch.dict(os.environ, CODEX_BLACKBOX_CONFIG_DIR=str(self.root / "config")))
+        self.enable_autopilot()
+        prefix = shlex.join(["python3", "-B", str(RUNTIME / "bbx.py")])
+        run = {"CommandLine": f"{prefix} run . demo test"}
+        transcript = self.root / "planning.jsonl"
+        approval = {"type": "USER_INPUT", "content": "Proceed with the previous plan"}
+        planning = {"type": "USER_INPUT", "content": "The new plan looks good"}
+        transcript.write_text(json.dumps(approval) + "\n" + json.dumps(planning) + "\n")
+        session = {"transcriptPath": str(transcript)}
+        for identity in (None, "The new plan looks good", "I approve the design", "Proceed with planning",
+                         "Proceed with the plan only if approved"):
+            with self.subTest(identity=identity):
+                self.assertEqual(self.hook("PreToolUse", "run_command", run, identity=identity, **session),
+                                 {"decision": "ask"})
+        for tool in ("write_file", "invoke_subagent", "swarm"):
+            self.assertEqual(self.hook("PreToolUse", tool), {"decision": "ask"})
+            self.assertEqual(self.hook("PreToolUse", tool, identity="Proceed"), {"decision": "allow"})
+        for command in (f"{prefix} atlas . --diagnose", f"{prefix} review . --mode plan-audit --prompt plan.md"):
+            self.assertEqual(self.hook("PreToolUse", "run_command", {"CommandLine": command}), {"decision": "allow"})
+        for command in (f"{prefix} atlas . --refresh", f"{prefix} review . --prompt plan.md"):
+            self.assertEqual(self.hook("PreToolUse", "run_command", {"CommandLine": command}), {"decision": "ask"})
+        self.assertEqual(self.hook("PreToolUse", "run_command", run, identity="Proceed", **session),
+                         {"decision": "allow"})
+        self.assertEqual(self.hook("PreToolUse", "run_command", run, userConfirmation={"approved": True}),
+                         {"decision": "allow"})
+        self.assertEqual(self.hook("PreToolUse", "run_command", run, identity="Proceed", userConfirmation=False),
+                         {"decision": "ask"})
+        plan = self.root / "implementation_plan.md"
+        plan.write_text("# Implementation plan\n")
+        native = {"type": "USER_INPUT", "content": (
+            f"Comments on artifact URI: {plan.as_uri()}\nThe user has approved this document.\n"
+        )}
+        with transcript.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(native) + "\n")
+        self.assertEqual(self.hook("PreToolUse", "run_command", run, identity=None, **session), {"decision": "allow"})
 
     def test_bbx_help_returns_a_json_decision_for_authenticated_sessions(self):
         self.enterContext(patch.dict(os.environ, CODEX_BLACKBOX_CONFIG_DIR=str(self.root / "config")))
@@ -541,7 +593,8 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
             ("echo $(pwd) && sudo -n true", "deny"), ("rm -rf /", "deny"),
         ):
             with self.subTest(command=command):
-                self.assertEqual(self.hook("PreToolUse", "run_command", {"CommandLine": command})["decision"], decision)
+                self.assertEqual(self.hook("PreToolUse", "run_command", {"CommandLine": command},
+                                           identity="Proceed")["decision"], decision)
         self.assertEqual(self.hook("PreToolUse", "read_file", {"path": "~/.codex/.env"})["decision"], "deny")
         self.assertEqual(self.hook("PreToolUse", "run_command", {"CommandLine": f"{prefix} update-spec"},
                                    identity=f"[SUBAGENT_LOCK role=worker task=demo wt={self.root}]")["decision"], "deny")
