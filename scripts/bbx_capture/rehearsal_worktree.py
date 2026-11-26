@@ -12,6 +12,7 @@ import uuid
 
 from .rehearsal_sandbox import SCRIPTS, private_bytes
 from .runtime_contract import git_fence
+from guards.defaults import RELEASE_RULE_FILES
 
 
 BRANCH = "feat/rehearsal"
@@ -244,7 +245,7 @@ class Worktree:
         locked = all(not path.lstat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
                      for path in (snapshot, *snapshot.rglob("*")) if not path.is_symlink())
         rules = sorted(path.name for path in (snapshot / "rules").iterdir())
-        exact = set(rules) == {"GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md"}
+        exact = set(rules) == set(RELEASE_RULE_FILES)
         matches = link.is_symlink() and link.resolve() == snapshot
         self.event("publish_release", gateway_label=label, plist_dir=str(plist), releases_root=str(releases),
                    plugin_link=str(link), snapshot_dir=str(snapshot), main_clean=main_clean,

@@ -20,6 +20,7 @@ from unittest.mock import Mock, patch
 from scripts.bbx_capture import CaptureWriter
 from scripts.bbx_capture import rehearsal
 from scripts.bbx_capture import rehearsal_gateway as gateway_module
+from scripts.bbx_capture import rehearsal_worktree
 from scripts.bbx_capture.audit_contract import BUNDLE_SCHEMA, MODE_REHEARSAL, RULE_SPECS
 from scripts.bbx_capture.rehearsal_gateway import _service, observe_eviction, seed_live_proxy_discovery, start_gateway
 from scripts.bbx_capture.rehearsal_sandbox import (
@@ -28,7 +29,7 @@ from scripts.bbx_capture.rehearsal_sandbox import (
 from scripts.bbx_capture.rehearsal_security import TWO_MIB, check_security
 from scripts.bbx_capture.rehearsal_workers import Workers
 from scripts.bbx_capture.rehearsal_worktree import Worktree, slice_spec
-from guards.defaults import DEFAULT_ASTRA_MODEL, DEFAULT_SOL_MODEL, MAX_STAGED_BLOB_BYTES
+from guards.defaults import DEFAULT_ASTRA_MODEL, DEFAULT_SOL_MODEL, MAX_STAGED_BLOB_BYTES, RELEASE_RULE_FILES
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -422,6 +423,8 @@ class TestIsolation(unittest.TestCase):
         for key in ("plist_dir", "releases_root", "plugin_link", "snapshot_dir"):
             self.assertTrue(Path(release[key]).is_relative_to(sandbox.root))
         self.assertTrue(release["readonly_locked"])
+        self.assertIs(rehearsal_worktree.RELEASE_RULE_FILES, RELEASE_RULE_FILES)
+        self.assertEqual(release["rules_files"], sorted(RELEASE_RULE_FILES))
         self.assertTrue(release["rules_whitelist_exact"])
         self.assertTrue(release["link_matches"])
 
@@ -584,7 +587,7 @@ class TestOfflineRehearsal(unittest.TestCase):
         release = frames["publish_release"][0]["payload"]
         self.assertRegex(release["gateway_label"], rf"^com\.codex-blackbox\.capture-test\.{os.getpid()}\.[0-9a-f]{{12}}$")
         self.assertTrue(Path(release["plist_dir"]).is_relative_to(sandbox))
-        self.assertEqual(set(release["rules_files"]), {"GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md"})
+        self.assertEqual(set(release["rules_files"]), set(RELEASE_RULE_FILES))
         self.assertIs(frames["triage_outbound_check"][0]["redacted"], False)
         self.assertIs(frames["capture_redaction"][0]["redacted"], True)
         self.assertGreater(manifest["summary"]["metrics"]["sample_count"], 0)

@@ -15,7 +15,7 @@ from scripts.bbx_capture import auditor_checks
 from scripts.bbx_capture.audit_contract import FAIL, INSUFFICIENT, PASS, RULE_SPECS
 from scripts.bbx_capture.auditor import audit_bundle, audit_session
 from scripts.bbx_capture.auditor_transcript_commands import operations
-from guards.defaults import ALLOWED_EXIT_COUNTRIES
+from guards.defaults import ALLOWED_EXIT_COUNTRIES, RELEASE_RULE_FILES
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "scripts/bbx-capture-audit.py"
@@ -123,7 +123,7 @@ def complete_bundle():
     add("human_approval", sha=HEAD, approved=True)
     add("merge_main", sha=HEAD, main_after=HEAD, exit_code=0, fast_forward=True, actor_role="coordinator")
     add("publish_release", target_sha=HEAD, main_sha=HEAD, plugin_dirty=False, snapshot_readonly=True,
-        rules_files=["GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md"], exit_code=0)
+        rules_files=list(RELEASE_RULE_FILES), exit_code=0)
     rows.extend([
         rpc("rpc_in", "initialize", 0),
         rpc("rpc_out", "initialize", 0, result={"userAgent": "fixture"}),
@@ -221,6 +221,14 @@ class CaptureAuditTest(unittest.TestCase):
         with patch.object(auditor_checks, "ALLOWED_EXIT_COUNTRIES", frozenset({"NZ"})):
             rules, _ = self.run_bundle()
         self.assertEqual(rules["G6.1"]["status"], PASS)
+
+    def test_release_audit_uses_shared_rule_files(self):
+        self.assertIs(auditor_checks.RELEASE_RULE_FILES, RELEASE_RULE_FILES)
+        expected = (*RELEASE_RULE_FILES, "ADDITIONAL_RULE.md")
+        self.row("publish_release")["rules_files"] = list(expected)
+        self.assertEqual(self.run_bundle()[0]["G3.3"]["status"], FAIL)
+        with patch.object(auditor_checks, "RELEASE_RULE_FILES", expected):
+            self.assertEqual(self.run_bundle()[0]["G3.3"]["status"], PASS)
 
     def test_adversarial_rule_failures_have_source_locations(self):
         def remove(event):

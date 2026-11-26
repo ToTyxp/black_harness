@@ -5,9 +5,7 @@ from .auditor_commands import (
 )
 from .auditor_input import obj, pick, sanitize, sequence
 from .auditor_orchestration import HOOK_EVENTS, _args
-from guards.defaults import ALLOWED_EXIT_COUNTRIES
-
-_RULE_FILES = {"GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md"}
+from guards.defaults import ALLOWED_EXIT_COUNTRIES, RELEASE_RULE_FILES
 
 
 def codex_home(ev, check):
@@ -42,6 +40,7 @@ def blind_review(ev, check):
 
 def release(ev, check):
     key = "publish_release"
+    expected_rules = set(RELEASE_RULE_FILES)
     for frame in ev.get(key, "release_snapshot", "publish_plugin_release"):
         data = frame.data
         target = pick(data, "target_sha", "snapshot_sha", "sha")
@@ -51,7 +50,7 @@ def release(ev, check):
                      (pick(data, "plugin_dirty", "dirty"), False),
                      (pick(data, "snapshot_readonly", "snapshot_read_only", "readonly"), True),
                      (pick(data, "rules_files", "rule_files", "rules"), lambda value: isinstance(value, list) and
-                      all(isinstance(name, str) for name in value) and set(value) == _RULE_FILES),
+                      all(isinstance(name, str) for name in value) and set(value) == expected_rules),
                      (pick(data, "exit_code", "rc"), 0))
 
 
