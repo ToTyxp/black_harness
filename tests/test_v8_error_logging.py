@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
+from dataclasses import replace
 import hashlib
 import io
 import json
@@ -1172,6 +1173,81 @@ class TestGatewayDiagnostics(Scratch, unittest.IsolatedAsyncioTestCase):
             "epoch": evicted["detail"]["epoch"], "evicted": 1, "cancelled_dials": 1, "geo_revoked": True,
         })
 
+    async def test_endpoint_replacement_evicts_active_tunnel_and_rejects_late_dial(self):
+        changed = replace(self.a, port=self.a.port + 1)
+        await self.refresh(self.health(self.a))
+        client, upstream = Mock(), Mock()
+        self.engine.inflight_dials[3] = gateway.InflightDial(3, "bridge", self.a.name, self.engine.epoch,
+                                                            endpoint=self.a.endpoint)
+        with patch.object(self.engine, "_ensure_active_refresh_loop"):
+            tid = self.engine.register_and_commit_tunnel_sync(3, "bridge", self.a.name, client, upstream, b"OK")
+        self.assertIsNotNone(tid)
+
+        async def finish_dial(*args, **kwargs):
+            await self.refresh(self.health(changed))
+            return asyncio.StreamReader(), late_upstream
+
+        late_upstream = Mock()
+        with patch.object(gateway, "dial_upstream_tunnel", side_effect=finish_dial):
+            reply = await self.request(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+        self.assertIn(b"502 Bad Gateway", reply)
+        self.assertNotIn(tid, self.engine.active_tunnels)
+        client.close.assert_called_once()
+        upstream.close.assert_called_once()
+        late_upstream.close.assert_called_once()
+        self.assertEqual(self.engine.ordered_eligible_upstreams("bridge", time.monotonic())[0].candidate, changed)
+
+    async def test_transient_probe_reuses_health_and_degradation_only_for_same_endpoint(self):
+        previous = self.health(self.a)
+        await self.refresh(previous)
+        previous.degraded_until = time.monotonic() + gateway.WS_DEGRADE_TTL_SEC
+        cosmetic_change = replace(self.a, label="Updated label", source="another source")
+        await self.refresh(self.health(cosmetic_change, eligible=False, reason="trace_curl_rc_28"))
+        self.assertIs(self.engine.health_map[self.a.name], previous)
+        for endpoint_change in (replace(self.a, host="127.0.0.2"), replace(self.a, port=self.a.port + 1),
+                                replace(self.a, dial_scheme="http")):
+            with self.subTest(candidate=endpoint_change):
+                await self.refresh(previous)
+                failed = self.health(endpoint_change, eligible=False, reason="trace_curl_rc_28")
+                await self.refresh(failed)
+                self.assertIs(self.engine.health_map[self.a.name], failed)
+                self.assertEqual(failed.degraded_until, 0)
+                self.assertEqual(self.engine.ordered_eligible_upstreams("bridge", time.monotonic()), [])
+
+    async def test_policy_validation_and_failed_replace_preserve_state_and_tunnels(self):
+        await self.refresh(self.health(self.a, loc="AU"))
+        self.engine.set_policy(tx_id="initial-owner")
+        writer = Mock()
+        self.engine.active_tunnels[4] = gateway.ActiveTunnel(4, "bridge", self.a.name, writer, writer, self.a.endpoint)
+        state = self.engine.state_path.read_bytes()
+        fields = (self.engine.epoch, self.engine.mode_revision, self.engine.desktop_mode,
+                  self.engine.allow_countries, self.engine.tx_id)
+        with self.assertRaises(gateway.GatewayError):
+            self.engine.set_policy(desktop_mode="clash", allow_countries=["US"], tx_id="next-owner")
+        with (patch.object(gateway.os, "replace", side_effect=OSError("state write failed")),
+              self.assertRaisesRegex(OSError, "state write failed")):
+            self.engine.set_policy(desktop_mode="clash", allow_countries=["SG"], tx_id="next-owner")
+        self.assertEqual(fields, (self.engine.epoch, self.engine.mode_revision, self.engine.desktop_mode,
+                                  self.engine.allow_countries, self.engine.tx_id))
+        self.assertEqual(self.engine.state_path.read_bytes(), state)
+        self.assertIn(4, self.engine.active_tunnels)
+        writer.close.assert_not_called()
+        self.assertFalse(self.log.exists())
+
+    async def test_policy_tx_owner_persists_and_cas_distinguishes_null_from_omitted(self):
+        self.assertIsNone(self.engine.status_dict()["tx_id"])
+        result = self.engine.set_policy(desktop_mode="clash", tx_id="switch-1", expected_tx_id=None)
+        self.assertEqual(result["tx_id"], "switch-1")
+        reloaded = gateway.GatewayEngine(self.root)
+        self.addCleanup(reloaded._executor.shutdown)
+        self.assertEqual((reloaded.mode_revision, reloaded.tx_id), (result["mode_revision"], "switch-1"))
+        with self.assertRaises(gateway.GatewayError) as caught:
+            reloaded.set_policy(expected_revision=reloaded.mode_revision, expected_tx_id=None)
+        self.assertEqual(caught.exception.code, "tx_id_conflict")
+        self.assertIsNone(reloaded.set_policy(desktop_mode="auto", expected_tx_id="switch-1")["tx_id"])
+        reloaded.set_policy(tx_id="switch-2")
+        self.assertIsNone(reloaded.set_policy(desktop_mode="system")["tx_id"])
+
     async def request(self, wire):
         reader = asyncio.StreamReader()
         reader.feed_data(wire)
@@ -1234,6 +1310,84 @@ class TestGatewayDiagnostics(Scratch, unittest.IsolatedAsyncioTestCase):
         gateway.append_gateway_error_log(self.root, "should_not_write")
         self.assertTrue(self.log.is_symlink())
         self.assertEqual(victim.read_text(), "untouched")
+
+
+class TestGatewayCommands(Scratch, unittest.TestCase):
+    def test_production_serve_rejects_moved_probe_urls(self):
+        parser = gateway.build_arg_parser()
+        for option in ("--test-trace-url", "--test-ws-url"):
+            with self.subTest(option=option), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parser.parse_args(["serve", "--allow-test-upstreams", option, "https://example.invalid"])
+
+    def test_probe_rejects_replaced_or_missing_identity_in_both_entry_points(self):
+        verified = {"ok": True, "instance_id": "verified-instance", "script_sha256": "verified-sha"}
+        for change, code in (({"instance_id": "other"}, "instance_mismatch"),
+                             ({"script_sha256": "other"}, "version_mismatch"),
+                             ({"script_sha256": None}, "version_mismatch"), ({}, None)):
+            probed = {**verified, "ready": True, **change}
+            with (self.subTest(change=change), patch.object(gateway, "verify_live_gateway", return_value=verified),
+                  patch.object(gateway, "resolve_gateway_dir", return_value=self.root),
+                  patch.object(gateway, "control_rpc", return_value=probed),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                if code is None:
+                    self.assertIs(gateway.ensure_running_and_ready(self.root, require_ready_port="bridge"), probed)
+                    self.assertEqual(gateway.main(["probe"]), 0)
+                    self.assertEqual(json.loads(output.getvalue()), probed)
+                else:
+                    with self.assertRaises(gateway.GatewayError) as caught:
+                        gateway.ensure_running_and_ready(self.root, require_ready_port="bridge")
+                    self.assertEqual(caught.exception.code, code)
+                    self.assertEqual(gateway.main(["probe"]), 1)
+                    self.assertEqual(json.loads(errors.getvalue())["error_code"], code)
+                    self.assertEqual(probed, {**verified, "ready": True, **change})
+
+    def launchd_operations(self, label, directory):
+        return (
+            lambda: gateway.install_launchd_agent(self.root, label=label, plist_dir=directory,
+                                                  desktop_port=0, bridge_port=0),
+            lambda: gateway.uninstall_launchd_agent(self.root, label=label, plist_dir=directory),
+            *(lambda action=action: triage_mailer.manage_launchd(action, label, 7200, str(directory), {})
+              for action in ("install", "uninstall")),
+        )
+
+    def test_launchd_rejects_unsafe_labels_directories_and_plists_before_bootout(self):
+        symlink_dir = self.root / "redirected"
+        symlink_dir.symlink_to(self.root)
+        writable_dir = self.root / "shared"
+        writable_dir.mkdir()
+        writable_dir.chmod(0o777)
+        victim = self.root / "victim"
+        victim.write_bytes(b"preserve me")
+        (self.root / "redirected.plist").symlink_to(victim)
+        for label, directory in (("../victim", self.root), ("agent..timer", self.root), ("agent", symlink_dir),
+                                 ("agent", writable_dir), ("redirected", self.root)):
+            with self.subTest(label=label, directory=directory), patch.object(gateway.subprocess, "run") as run:
+                for operate in self.launchd_operations(label, directory):
+                    with self.assertRaises(gateway.GatewayError):
+                        operate()
+                run.assert_not_called()
+        self.assertEqual(victim.read_bytes(), b"preserve me")
+
+    def test_launchd_plists_stay_intact_until_service_is_unloaded(self):
+        label = "com.example.fixture"
+        plist = self.root / f"{label}.plist"
+        plist.write_bytes(b"loaded service configuration")
+        operations = self.launchd_operations(label, self.root)
+        loaded = subprocess.CompletedProcess([], 0, stderr="")
+        with (patch.object(gateway.subprocess, "run", return_value=loaded) as run,
+              patch.object(gateway.time, "sleep"), patch.object(gateway, "control_rpc") as rpc):
+            for operate in operations:
+                with self.assertRaisesRegex(gateway.GatewayError, "still loaded"):
+                    operate()
+                self.assertEqual(plist.read_bytes(), b"loaded service configuration")
+            self.assertEqual({call.args[0][1] for call in run.call_args_list}, {"bootout", "print"})
+            rpc.assert_not_called()
+
+        absent = subprocess.CompletedProcess([], 113, stderr=f'Could not find service "{label}" in domain')
+        with (patch.object(gateway.subprocess, "run", side_effect=[absent, absent]),
+              patch.object(gateway, "control_rpc", side_effect=gateway.GatewayError("not_running", "offline"))):
+            operations[1]()
+        self.assertFalse(plist.exists())
 
 
 if __name__ == "__main__":

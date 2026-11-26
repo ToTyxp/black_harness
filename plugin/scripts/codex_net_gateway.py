@@ -29,6 +29,7 @@ import fcntl
 import hashlib
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -56,6 +57,7 @@ from guards.defaults import (  # noqa: E402
     DEFAULT_GATEWAY_PROBE_BUDGET_MS,
     GATEWAY_LAUNCHD_LABEL,
     GATEWAY_MODES,
+    validate_launchd_label,
 )
 
 LOOPBACK_IPV4 = "127.0.0.1"
@@ -82,6 +84,7 @@ DOMAIN_RE = re.compile(
 LOOPBACK_NAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"})
 FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 ACCEPTABLE_WS_HTTP_CODES = frozenset({101, 200, 204, 400, 401, 403, 404, 405, 426})
+_TX_ID_UNSET = object()
 
 
 class GatewayError(Exception):
@@ -161,6 +164,12 @@ def normalize_allowed_countries(raw: Any) -> Tuple[str, ...]:
             f"Requested countries {sorted(illegal)} violate immutable cap {sorted(HARD_ALLOWED_COUNTRIES)}",
         )
     return unique
+
+
+def validate_tx_id(tx_id: Any) -> Optional[str]:
+    if tx_id is not None and (not isinstance(tx_id, str) or not tx_id.strip()):
+        raise GatewayError("invalid_tx_id", "Transaction ID must be a non-empty string or null")
+    return tx_id
 
 
 def validate_target_domain_port(raw_host: str, raw_port: Any) -> Tuple[str, int]:
@@ -406,6 +415,10 @@ class UpstreamCandidate:
     source: str
 
     @property
+    def endpoint(self) -> Tuple[str, int, str]:
+        return self.host, self.port, self.dial_scheme
+
+    @property
     def proxy_url(self) -> str:
         return format_proxy_url(self.dial_scheme, self.host, self.port)
 
@@ -426,13 +439,13 @@ class UpstreamHealth:
     def is_fresh(self, now: float, ttl: float = HARD_TTL_SEC) -> bool:
         return self.verified_at > 0.0 and (now - self.verified_at) <= ttl
 
-    def to_public_dict(self, now: float) -> Dict[str, Any]:
+    def to_public_dict(self, now: float, allow_countries: FrozenSet[str] = HARD_ALLOWED_COUNTRIES) -> Dict[str, Any]:
         return {
             "name": self.candidate.name,
             "label": self.candidate.label,
             "endpoint": format_host_port(self.candidate.host, self.candidate.port),
             "dial_scheme": self.candidate.dial_scheme,
-            "eligible": bool(self.eligible and self.is_fresh(now, HARD_TTL_SEC)),
+            "eligible": self.eligible and self.loc in allow_countries and self.is_fresh(now, HARD_TTL_SEC),
             "loc": self.loc,
             "colo": self.colo,
             "latency_ms": round(self.latency_ms, 1) if self.latency_ms < 90000 else None,
@@ -764,6 +777,7 @@ class InflightDial:
     snapshot_epoch: int
     cancelled: bool = False
     upstream_writer: Optional[asyncio.StreamWriter] = None
+    endpoint: Optional[Tuple[str, int, str]] = None
 
 
 @dataclasses.dataclass
@@ -773,6 +787,7 @@ class ActiveTunnel:
     upstream_name: str
     client_writer: asyncio.StreamWriter
     upstream_writer: asyncio.StreamWriter
+    endpoint: Optional[Tuple[str, int, str]] = None
 
 
 async def dial_upstream_tunnel(
@@ -866,6 +881,7 @@ class GatewayEngine:
         self.desktop_mode = "auto"
         self.mode_revision = 1
         self.allow_countries: FrozenSet[str] = HARD_ALLOWED_COUNTRIES
+        self.tx_id: Optional[str] = None
         self._load_persisted_state()
 
         self.epoch = 1
@@ -887,32 +903,34 @@ class GatewayEngine:
         return self._seq
 
     def _load_persisted_state(self) -> None:
-        if not self.state_path.is_file():
-            self._save_persisted_state()
-            return
         try:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("Gateway state must be a JSON object")
             mode = str(data.get("desktop_mode", "auto"))
-            if mode in VALID_MODES:
-                self.desktop_mode = mode
             rev = data.get("mode_revision", 1)
-            if isinstance(rev, int) and rev >= 1:
+            if type(rev) is int and rev >= 1:
                 self.mode_revision = rev
-            countries = data.get("allow_countries", sorted(HARD_ALLOWED_COUNTRIES))
-            self.allow_countries = frozenset(normalize_allowed_countries(countries))
+            self.allow_countries = frozenset(normalize_allowed_countries(data.get("allow_countries", HARD_ALLOWED_COUNTRIES)))
+            self.desktop_mode = mode if mode in VALID_MODES else "auto"
+            self.tx_id = validate_tx_id(data.get("tx_id"))
         except (OSError, ValueError, GatewayError):
             self.desktop_mode = "auto"
             self.allow_countries = HARD_ALLOWED_COUNTRIES
-            self._save_persisted_state()
+            self.tx_id = None
+            self._save_persisted_state(self.desktop_mode, self.mode_revision, self.allow_countries, self.tx_id)
 
-    def _save_persisted_state(self) -> None:
+    def _save_persisted_state(
+        self, desktop_mode: str, mode_revision: int, allow_countries: FrozenSet[str], tx_id: Optional[str]
+    ) -> None:
         atomic_write_json(
             self.state_path,
             {
                 "version": 1,
-                "desktop_mode": self.desktop_mode,
-                "mode_revision": self.mode_revision,
-                "allow_countries": sorted(self.allow_countries),
+                "desktop_mode": desktop_mode,
+                "mode_revision": mode_revision,
+                "allow_countries": sorted(allow_countries),
+                "tx_id": tx_id,
                 "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             },
         )
@@ -939,11 +957,15 @@ class GatewayEngine:
         expected_role, exp = entry
         return expected_role == actual_role and time.monotonic() <= exp
 
-    def is_upstream_currently_valid(self, role: str, upstream_name: str, now: float) -> bool:
+    def is_upstream_currently_valid(
+        self, role: str, upstream_name: str, now: float, endpoint: Optional[Tuple[str, int, str]] = None
+    ) -> bool:
         if role == "desktop" and self.desktop_mode != "auto" and upstream_name != self.desktop_mode:
             return False
         h = self.health_map.get(upstream_name)
         if h is None or not h.eligible:
+            return False
+        if endpoint is not None and h.candidate.endpoint != endpoint:
             return False
         if h.loc not in self.allow_countries:
             return False
@@ -955,7 +977,7 @@ class GatewayEngine:
         now = time.monotonic()
         cancelled = 0
         for dial in list(self.inflight_dials.values()):
-            if not self.is_upstream_currently_valid(dial.role, dial.upstream_name, now):
+            if not self.is_upstream_currently_valid(dial.role, dial.upstream_name, now, dial.endpoint):
                 if not dial.cancelled:
                     cancelled += 1
                 dial.cancelled = True
@@ -964,7 +986,7 @@ class GatewayEngine:
 
         closed_count = 0
         for tid, tun in list(self.active_tunnels.items()):
-            if not self.is_upstream_currently_valid(tun.role, tun.upstream_name, now):
+            if not self.is_upstream_currently_valid(tun.role, tun.upstream_name, now, tun.endpoint):
                 self.active_tunnels.pop(tid, None)
                 tun.client_writer.close()
                 tun.upstream_writer.close()
@@ -1013,6 +1035,15 @@ class GatewayEngine:
                 self._bump_epoch_and_evict_locked()
                 return {}
 
+            discovered = {cand.name: cand.endpoint for cand in candidates}
+            retired = [name for name, health in self.health_map.items()
+                       if discovered.get(name) != health.candidate.endpoint]
+            if retired:
+                for name in retired:
+                    del self.health_map[name]
+                    self._probe_outcomes.pop(name, None)
+                self._bump_epoch_and_evict_locked()
+
             tasks = [
                 loop.run_in_executor(
                     self._executor,
@@ -1035,6 +1066,8 @@ class GatewayEngine:
             for res in results:
                 name = res.candidate.name
                 prev = self.health_map.get(name)
+                if prev and prev.candidate.endpoint != res.candidate.endpoint:
+                    prev = None
                 outcomes[name] = (res.eligible, res.reason, res.loc)
                 if prev and prev.eligible and not res.eligible and res.reason.startswith("geo_blocked_"):
                     geo_revoked = True
@@ -1045,7 +1078,7 @@ class GatewayEngine:
                     not res.eligible
                     and prev is not None
                     and prev.eligible
-                    and prev.loc in allow_snap
+                    and prev.loc in self.allow_countries
                     and prev.is_fresh(now_m, HARD_TTL_SEC)
                     and res.reason in ("probe_deadline_exceeded", "trace_curl_rc_28")
                 ):
@@ -1110,12 +1143,14 @@ class GatewayEngine:
         if (
             inflight is None
             or inflight.cancelled
-            or not self.is_upstream_currently_valid(role, upstream_name, now)
+            or (inflight.role, inflight.upstream_name) != (role, upstream_name)
+            or not self.is_upstream_currently_valid(role, upstream_name, now, inflight.endpoint)
         ):
             upstream_writer.close()
             return None
         tid = self._next_id()
-        self.active_tunnels[tid] = ActiveTunnel(tid, role, upstream_name, client_writer, upstream_writer)
+        endpoint = self.health_map[upstream_name].candidate.endpoint
+        self.active_tunnels[tid] = ActiveTunnel(tid, role, upstream_name, client_writer, upstream_writer, endpoint)
         client_writer.write(reply_bytes)
         self._ensure_active_refresh_loop()
         return tid
@@ -1126,21 +1161,34 @@ class GatewayEngine:
         allow_countries: Optional[Any] = None,
         expected_instance_id: Optional[str] = None,
         expected_revision: Optional[int] = None,
+        tx_id: Optional[str] = None,
+        expected_tx_id: Any = _TX_ID_UNSET,
     ) -> Dict[str, Any]:
-        if expected_instance_id and expected_instance_id != self.instance_id:
+        if expected_instance_id is not None and expected_instance_id != self.instance_id:
             raise GatewayError("instance_mismatch", "Gateway restarted since preflight; please re-check")
-        if expected_revision is not None and int(expected_revision) != self.mode_revision:
-            raise GatewayError("revision_conflict", "Gateway mode changed concurrently; please re-check")
-        if desktop_mode is not None:
-            if desktop_mode not in VALID_MODES:
-                raise GatewayError("invalid_mode", f"Mode must be one of {VALID_MODES}")
-            self.desktop_mode = desktop_mode
         previous_countries = self.allow_countries
-        if allow_countries is not None:
-            self.allow_countries = frozenset(normalize_allowed_countries(allow_countries))
-        self.mode_revision += 1
-        self._save_persisted_state()
-        evicted = self._bump_epoch_and_evict_locked(geo_revoked=bool(previous_countries - self.allow_countries))
+        if expected_revision is not None:
+            try:
+                if type(expected_revision) not in (int, str):
+                    raise ValueError("Expected an integer")
+                revision = int(expected_revision)
+            except ValueError as exc:
+                raise GatewayError("invalid_revision", "Expected revision must be an integer") from exc
+            if revision != self.mode_revision:
+                raise GatewayError("revision_conflict", "Gateway mode changed concurrently; please re-check")
+        if expected_tx_id is not _TX_ID_UNSET and validate_tx_id(expected_tx_id) != self.tx_id:
+            raise GatewayError("tx_id_conflict", "Gateway policy is owned by a different transaction; please re-check")
+
+        mode = self.desktop_mode if desktop_mode is None else desktop_mode
+        if mode not in VALID_MODES:
+            raise GatewayError("invalid_mode", f"Mode must be one of {VALID_MODES}")
+        countries = previous_countries if allow_countries is None else frozenset(normalize_allowed_countries(allow_countries))
+        owner = validate_tx_id(tx_id)
+        revision = self.mode_revision + 1
+        # Publish the complete policy only after the atomic state file replacement succeeds.
+        self._save_persisted_state(mode, revision, countries, owner)
+        self.desktop_mode, self.mode_revision, self.allow_countries, self.tx_id = mode, revision, countries, owner
+        evicted = self._bump_epoch_and_evict_locked(geo_revoked=bool(previous_countries - countries))
         return self.status_dict(evicted_tunnels=evicted)
 
     def mark_ws_degraded(self, upstream_name: Optional[str] = None) -> Dict[str, Any]:
@@ -1194,13 +1242,14 @@ class GatewayEngine:
             "bridge_port": self.actual_bridge_port,
             "desktop_mode": self.desktop_mode,
             "mode_revision": self.mode_revision,
+            "tx_id": self.tx_id,
             "allow_countries": sorted(self.allow_countries),
             "epoch": self.epoch,
             "active_tunnels": len(self.active_tunnels),
             "evicted_tunnels": evicted_tunnels,
             "selected_bridge": bridge_win[0].candidate.name if bridge_win else None,
             "selected_desktop": desk_win[0].candidate.name if desk_win else None,
-            "upstreams": [h.to_public_dict(now) for h in self.health_map.values()],
+            "upstreams": [h.to_public_dict(now, self.allow_countries) for h in self.health_map.values()],
         }
 
     async def handle_data_client(
@@ -1261,16 +1310,20 @@ class GatewayEngine:
         up_writer: Optional[asyncio.StreamWriter] = None
 
         for idx, health in enumerate(candidates):
+            candidate = health.candidate
+            if not self.is_upstream_currently_valid(role, candidate.name, time.monotonic(), candidate.endpoint):
+                continue
             dial_id = self._next_id()
             inflight = InflightDial(
                 dial_id=dial_id,
                 role=role,
-                upstream_name=health.candidate.name,
+                upstream_name=candidate.name,
                 snapshot_epoch=self.epoch,
+                endpoint=candidate.endpoint,
             )
             self.inflight_dials[dial_id] = inflight
             try:
-                r, w = await dial_upstream_tunnel(health.candidate, target_host, target_port, timeout=DIAL_TIMEOUT_SEC)
+                r, w = await dial_upstream_tunnel(candidate, target_host, target_port, timeout=DIAL_TIMEOUT_SEC)
                 inflight.upstream_writer = w
             except Exception:
                 self.inflight_dials.pop(dial_id, None)
@@ -1283,7 +1336,7 @@ class GatewayEngine:
             committed_tid = self.register_and_commit_tunnel_sync(
                 dial_id=dial_id,
                 role=role,
-                upstream_name=health.candidate.name,
+                upstream_name=candidate.name,
                 client_writer=client_writer,
                 upstream_writer=w,
                 reply_bytes=success_reply_fn(),
@@ -1490,15 +1543,28 @@ class GatewayEngine:
                         res["ok"] = False
                         res["error_code"] = self.failure_diagnosis(role)
             elif cmd == "set_mode":
+                probe_budget = None
+                if req.get("probe_now"):
+                    try:
+                        probe_budget = float(req.get("budget_sec", 4.0))
+                        if not math.isfinite(probe_budget) or probe_budget <= 0:
+                            raise ValueError("Expected a positive budget")
+                    except (TypeError, ValueError, OverflowError) as exc:
+                        raise GatewayError("invalid_probe_budget", "Probe budget must be a positive number") from exc
                 res = self.set_policy(
                     desktop_mode=req.get("desktop_mode"),
                     allow_countries=req.get("allow_countries"),
                     expected_instance_id=req.get("expected_instance_id"),
                     expected_revision=req.get("expected_revision"),
+                    tx_id=req.get("tx_id"),
+                    expected_tx_id=req.get("expected_tx_id", _TX_ID_UNSET),
                 )
-                if req.get("probe_now"):
-                    await self.refresh_probes(budget_sec=float(req.get("budget_sec", 4.0)))
-                    res = self.status_dict(evicted_tunnels=res.get("evicted_tunnels", 0))
+                if probe_budget is not None:
+                    await self.refresh_probes(budget_sec=probe_budget)
+                    if res["mode_revision"] == self.mode_revision:
+                        res = self.status_dict(evicted_tunnels=res["evicted_tunnels"])
+                    else:
+                        res["upstreams"] = []
             elif cmd == "mark_ws_degraded":
                 res = self.mark_ws_degraded(req.get("upstream"))
             elif cmd == "shutdown":
@@ -1695,6 +1761,13 @@ def verify_live_gateway(
     return ping
 
 
+def verify_probe_identity(verified: Dict[str, Any], probed: Dict[str, Any]) -> None:
+    for field, code in (("instance_id", "instance_mismatch"), ("script_sha256", "version_mismatch")):
+        value = verified.get(field)
+        if not isinstance(value, str) or not value or probed.get(field) != value:
+            raise GatewayError(code, f"Gateway probe {field} differs from the verified gateway identity")
+
+
 def spawn_detached_gateway(
     gw_dir: Path,
     bind_host: str = LOOPBACK_IPV4,
@@ -1778,10 +1851,10 @@ def ensure_running_and_ready(
             {"cmd": "probe", "budget_sec": max(0.3, rem - 0.1), "require_ready_port": require_ready_port},
             timeout=max(0.35, rem),
         )
+        verify_probe_identity(verified, probe_res)
         if not probe_res.get("ok") or not probe_res.get("ready", True):
             code = str(probe_res.get("error_code") or "no_eligible_sg_au_upstream")
             raise GatewayError(code, f"No verified SG/AU upstream ready on {require_ready_port}: {code}")
-        probe_res["instance_id"] = verified["instance_id"]
         return probe_res
     return verified
 
@@ -1815,6 +1888,59 @@ def launchd_bind_arguments(plist_path: Path) -> List[str]:
     return [arg for pair in options.items() for arg in pair]
 
 
+def launchd_plist_path(label: str, plist_dir: Path, *, create_dir: bool = False) -> Path:
+    try:
+        validate_launchd_label(label)
+    except ValueError as exc:
+        raise GatewayError("invalid_launchd_label", str(exc)) from exc
+
+    agents_dir = plist_dir.expanduser().absolute()
+    if ".." in agents_dir.parts:
+        raise GatewayError("unsafe_launchd_plist", f"LaunchAgents directory contains parent traversal: {agents_dir}")
+    agents_dir = agents_dir.parent.resolve() / agents_dir.name
+    try:
+        if create_dir:
+            agents_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+        directory_stat = agents_dir.lstat()
+    except FileNotFoundError:
+        if create_dir:
+            raise
+        return agents_dir / f"{label}.plist"
+    except OSError as exc:
+        raise GatewayError("unsafe_launchd_plist", f"Cannot open LaunchAgents directory: {agents_dir}") from exc
+    if (not stat.S_ISDIR(directory_stat.st_mode) or directory_stat.st_uid != os.getuid()
+            or directory_stat.st_mode & 0o022):
+        raise GatewayError("unsafe_launchd_plist", f"LaunchAgents directory must be user-owned and protected: {agents_dir}")
+
+    plist_path = agents_dir / f"{label}.plist"
+    try:
+        plist_stat = plist_path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(plist_stat.st_mode) or plist_stat.st_uid != os.getuid():
+            raise GatewayError("unsafe_launchd_plist", f"Launchd plist must be a user-owned regular file: {plist_path}")
+    return plist_path
+
+
+def bootout_launchd_service(service_target: str) -> None:
+    try:
+        bootout = subprocess.run(["/bin/launchctl", "bootout", service_target], capture_output=True, text=True, timeout=10)
+        for attempt in range(30):
+            check = subprocess.run(["/bin/launchctl", "print", service_target], capture_output=True, text=True, timeout=5)
+            if check.returncode != 0:
+                detail = check.stderr.strip()
+                if bootout.returncode == 0 or any(line.startswith(("Could not find service ", "Could not find domain "))
+                                                  for line in detail.splitlines()):
+                    return
+                raise GatewayError("launchd_bootout_failed", f"Cannot establish that {service_target} is unloaded: {detail}")
+            if attempt < 29:
+                time.sleep(0.1)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GatewayError("launchd_bootout_failed", f"Cannot unload {service_target}: {exc}") from exc
+    raise GatewayError("launchd_bootout_failed", f"Launchd service {service_target} is still loaded after bootout")
+
+
 def install_launchd_agent(
     gw_dir: Path,
     script_path: Optional[str] = None,
@@ -1825,12 +1951,11 @@ def install_launchd_agent(
     *,
     bind_host: str = LOOPBACK_IPV4,
 ) -> Dict[str, Any]:
+    agents_dir = Path(plist_dir or (Path.home() / "Library/LaunchAgents"))
+    plist_path = launchd_plist_path(label, agents_dir)
     bind_host = validate_bind_loopback(bind_host)
     target_script = os.path.abspath(os.path.expanduser(script_path or __file__))
     expected_sha = script_sha256(target_script)
-    agents_dir = Path(plist_dir or (Path.home() / "Library/LaunchAgents"))
-    agents_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
-    plist_path = agents_dir / f"{label}.plist"
     log_path = gw_dir / "launchd.log"
 
     env_vars: Dict[str, str] = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C.UTF-8"}
@@ -1861,12 +1986,7 @@ def install_launchd_agent(
 
     domain = f"gui/{os.getuid()}"
     svc_target = f"{domain}/{label}"
-    subprocess.run(["/bin/launchctl", "bootout", svc_target], capture_output=True, timeout=10)
-    for _ in range(30):
-        chk = subprocess.run(["/bin/launchctl", "print", svc_target], capture_output=True, timeout=5)
-        if chk.returncode != 0:
-            break
-        time.sleep(0.1)
+    bootout_launchd_service(svc_target)
 
     try:
         control_rpc(gw_dir, {"cmd": "shutdown"}, timeout=1.5)
@@ -1887,8 +2007,8 @@ def install_launchd_agent(
             break
         time.sleep(0.08)
 
-    with open(plist_path, "wb") as handle:
-        plistlib.dump(plist_obj, handle)
+    plist_path = launchd_plist_path(label, plist_path.parent, create_dir=True)
+    _atomic_write_bytes(plist_path, plistlib.dumps(plist_obj), mode=0o644)
 
     boot = subprocess.run(["/bin/launchctl", "bootstrap", domain, str(plist_path)], capture_output=True, text=True, timeout=10)
     if boot.returncode != 0:
@@ -1908,22 +2028,16 @@ def uninstall_launchd_agent(
     gw_dir: Path, label: str = LAUNCHD_LABEL, plist_dir: Optional[Path] = None
 ) -> Dict[str, Any]:
     agents_dir = Path(plist_dir or (Path.home() / "Library/LaunchAgents"))
-    plist_path = agents_dir / f"{label}.plist"
+    plist_path = launchd_plist_path(label, agents_dir)
     domain = f"gui/{os.getuid()}"
     svc_target = f"{domain}/{label}"
-    subprocess.run(["/bin/launchctl", "bootout", svc_target], capture_output=True, timeout=10)
-    for _ in range(30):
-        chk = subprocess.run(["/bin/launchctl", "print", svc_target], capture_output=True, timeout=5)
-        if chk.returncode != 0:
-            break
-        time.sleep(0.1)
+    bootout_launchd_service(svc_target)
 
     try:
         control_rpc(gw_dir, {"cmd": "shutdown"}, timeout=1.5)
     except GatewayError:
         pass
-    if plist_path.exists():
-        plist_path.unlink()
+    plist_path.unlink(missing_ok=True)
     return {"ok": True, "uninstalled": label, "plist_path": str(plist_path)}
 
 
@@ -1938,8 +2052,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     serve.add_argument("--allow-test-upstreams", action="store_true", help=argparse.SUPPRESS)
     serve.add_argument("--test-upstreams-json", default=None, help=argparse.SUPPRESS)
     serve.add_argument("--test-ca-bundle", default=None, help=argparse.SUPPRESS)
-    serve.add_argument("--test-trace-url", default=TRACE_URL, help=argparse.SUPPRESS)
-    serve.add_argument("--test-ws-url", default=WS_PROBE_URL, help=argparse.SUPPRESS)
 
     subs.add_parser("status", help="Verify and print live gateway status.")
 
@@ -1958,6 +2070,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     sm.add_argument("--allow-countries", default=None)
     sm.add_argument("--expected-instance-id", default=None)
     sm.add_argument("--expected-revision", type=int, default=None)
+    sm.add_argument("--tx-id", default=None, help="Assign the updated policy to this transaction.")
+    sm.add_argument("--expected-tx-id", default=argparse.SUPPRESS, help="Require the current policy owner to match.")
     sm.add_argument("--probe-now", action="store_true")
 
     deg = subs.add_parser("mark-ws-degraded", help="Mark an upstream temporarily degraded for WebSocket.")
@@ -1992,8 +2106,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 allow_test_upstreams=args.allow_test_upstreams,
                 test_upstreams_spec=args.test_upstreams_json,
                 test_ca_bundle=args.test_ca_bundle,
-                trace_url=args.test_trace_url,
-                ws_probe_url=args.test_ws_url,
             )
             return asyncio.run(engine.serve_forever())
 
@@ -2003,7 +2115,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ens = ensure_running_and_ready(gw_dir, budget_ms=args.budget_ms)
             rem = max(0.5, args.budget_ms / 1000.0)
             res = control_rpc(gw_dir, {"cmd": "probe", "budget_sec": rem}, timeout=rem + 0.5)
-            res["instance_id"] = ens["instance_id"]
+            verify_probe_identity(ens, res)
         elif args.command == "ensure-running":
             res = ensure_running_and_ready(
                 gw_dir,
@@ -2023,6 +2135,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "allow_countries": args.allow_countries,
                     "expected_instance_id": args.expected_instance_id,
                     "expected_revision": args.expected_revision,
+                    "tx_id": args.tx_id,
+                    **({"expected_tx_id": args.expected_tx_id} if hasattr(args, "expected_tx_id") else {}),
                     "probe_now": bool(args.probe_now),
                 },
                 timeout=5.0,

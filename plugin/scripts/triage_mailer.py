@@ -34,6 +34,7 @@ if PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, PLUGIN_ROOT)
 
 import telemetry_store  # noqa: E402
+from codex_net_gateway import bootout_launchd_service, launchd_plist_path  # noqa: E402
 from guards.defaults import (  # noqa: E402
     DEFAULT_ALERT_COOLDOWN_SEC,
     DEFAULT_ALERT_MAX_RETRIES,
@@ -822,22 +823,22 @@ def run_once() -> dict:
 
 def manage_launchd(action: str, label: str, interval_sec: int, plist_dir: str, extra_env: dict[str, str],
                    *, script_entry: Optional[str] = None) -> dict:
-    os.makedirs(plist_dir, exist_ok=True)
-    plist_path = os.path.join(plist_dir, f"{label}.plist")
+    plist_path = launchd_plist_path(label, Path(plist_dir))
     uid = os.getuid()
     domain_target = f"gui/{uid}"
     service_target = f"{domain_target}/{label}"
 
     if action == "uninstall":
-        subprocess.run(["launchctl", "bootout", service_target], capture_output=True)
-        if os.path.exists(plist_path):
-            os.remove(plist_path)
+        bootout_launchd_service(service_target)
+        plist_path.unlink(missing_ok=True)
         return {"installed": False, "label": label}
 
     script_entry = script_entry or os.path.abspath(__file__)
     if action == "refresh":
         with open(plist_path, "rb") as stream:
             plist_data = plistlib.load(stream)
+        if plist_data.get("Label") != label:
+            raise ValueError("Timer plist label must match the selected launchd service")
         argv = plist_data["ProgramArguments"]
         entries = [i for i, arg in enumerate(argv) if os.path.basename(arg) == "triage_mailer.py"]
         if len(entries) != 1:
@@ -854,7 +855,9 @@ def manage_launchd(action: str, label: str, interval_sec: int, plist_dir: str, e
             "RunAtLoad": True,
             "EnvironmentVariables": {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", **extra_env},
         }
-    pending = NamedTemporaryFile(dir=plist_dir, prefix=f".{label}.", delete=False)
+    bootout_launchd_service(service_target)
+    plist_path = launchd_plist_path(label, plist_path.parent, create_dir=True)
+    pending = NamedTemporaryFile(dir=plist_path.parent, prefix=f".{label}.", delete=False)
     try:
         with pending as stream:
             plistlib.dump(plist_data, stream)
@@ -863,12 +866,11 @@ def manage_launchd(action: str, label: str, interval_sec: int, plist_dir: str, e
         if os.path.exists(pending.name):
             os.unlink(pending.name)
 
-    subprocess.run(["launchctl", "bootout", service_target], capture_output=True)
-    subprocess.run(["launchctl", "bootstrap", domain_target, plist_path], check=True)
-    chk = subprocess.run(["launchctl", "print", service_target], capture_output=True, text=True)
+    subprocess.run(["/bin/launchctl", "bootstrap", domain_target, str(plist_path)], check=True)
+    chk = subprocess.run(["/bin/launchctl", "print", service_target], capture_output=True, text=True)
     if chk.returncode != 0:
         raise RuntimeError(f"launchd service failed verification: {chk.stderr}")
-    return {"installed": True, "label": label, "plist": plist_path}
+    return {"installed": True, "label": label, "plist": str(plist_path)}
 
 
 def main() -> None:
