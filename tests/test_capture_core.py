@@ -120,6 +120,34 @@ class TestCaptureSchema(CaptureFixture):
         self.assertEqual(clean_env, {**dict.fromkeys(names, REDACTED), "MODE": "dev"})
         self.assertEqual(redact_secrets(source["protocol"]), (source["protocol"], False))
 
+    def test_writer_redacts_credentials_in_fields_keys_and_embedded_text(self):
+        metadata = {"auth_json_content": False, "auth_json_raw": {}, "has_auth_json": True}
+        written = CaptureWriter(self.log).write("codex_rpc", "request", {
+            **metadata,
+            "headers": {"AUTHORIZATION": "Basic dGVzdDpmaXh0dXJl", "Content-Type": "text/plain"},
+            "Auth_JSON": {"credential": "auth-object-fixture"},
+            "Authorization: Basic dGVzdDprZXk=": "header name in evidence",
+            "diagnostic": (
+                'Authorization: basic dGVzdDp0ZXh0\r\n'
+                'login password="quoted \\"password fixture" accepted\n'
+                '-----BEGIN RSA PRIVATE KEY-----\nprivate-key-fixture\n-----END RSA PRIVATE KEY-----\n'
+            ),
+            "stream": 'before\n{"auth_raw":"raw-fixture","apiKey":"embedded-key-fixture"}\nafter\n',
+        })
+        self.assertTrue(written["redacted"])
+        captured = frames(self.log)[0]["payload"]
+        before, embedded, after = captured["stream"].splitlines()
+        self.assertEqual((before, after), ("before", "after"))
+        self.assertEqual(json.loads(embedded), {"auth_raw": REDACTED, "apiKey": REDACTED})
+        self.assertEqual({key: value for key, value in captured.items() if key != "stream"}, {
+            **metadata,
+            "headers": {"AUTHORIZATION": f"Basic {REDACTED}", "Content-Type": "text/plain"},
+            "Auth_JSON": REDACTED,
+            f"Authorization: Basic {REDACTED}": "header name in evidence",
+            "diagnostic": f"Authorization: basic {REDACTED}\r\nlogin password={REDACTED} accepted\n{REDACTED}\n",
+        })
+        self.assertEqual(redact_secrets(captured)[0], captured)
+
     def test_file_permissions_symlinks_and_shared_parent(self):
         self.log.parent.mkdir(mode=0o755)
         self.log.touch(mode=0o644)
@@ -207,6 +235,48 @@ class TestCaptureSchema(CaptureFixture):
 
 
 class TestCodexTap(CaptureFixture):
+    def test_rpc_stderr_redacts_streamed_private_keys_before_writing(self):
+        start = b"diagnostic \xfe\r\n-----BEGIN OPENSSH PRIVATE KEY-----\r\npem-first-fixture\r\n"
+        rest = (b"pem-second-fixture\n-----END OPENSSH PRIVATE KEY----- done\n"
+                b"-----BEGIN PRIVATE KEY-----\ntruncated-pem-fixture")
+        split = start.index(b"PRIVATE KEY")
+        target = self.root / "target"
+        target.write_text(f"#!{sys.executable}\n"
+                          "import os, sys\n"
+                          f"os.write(2, {start[:split]!r})\n"
+                          f"os.write(2, {start[split:]!r})\n"
+                          "sys.stdin.buffer.read(1)\n"
+                          f"os.write(2, {rest!r})\n")
+        target.chmod(0o700)
+        self.env["BBX_CAPTURE_TARGET_CODEX"] = str(target)
+
+        def stderr_frames():
+            return [(f["payload"]["text"], f["redacted"]) for f in frames(self.log) if f["event"] == "rpc_stderr"]
+
+        with self.start("app-server", "--stdio") as process:
+            self.assertEqual(receive(process.stderr, len(start)), start)
+            first = [("diagnostic \udcfe\r", False), (REDACTED, True), (REDACTED, True)]
+            self.assertEqual(stderr_frames(), first)
+            self.assertEqual(process.communicate(b"\n", timeout=8), (b"", rest))
+            self.assertEqual(process.returncode, 0)
+
+        self.assertEqual(stderr_frames(), first + [
+            (REDACTED, True), (f"{REDACTED} done", True), (REDACTED, True), (REDACTED, True),
+        ])
+
+    def test_rpc_stderr_relay_survives_deep_json_redaction(self):
+        stderr = b"[" * 750 + b'{"auth_json":"deep-credential-fixture"}' + b"]" * 750 + b"\nnext diagnostic\n"
+        target = self.root / "target"
+        target.write_text(f"#!{sys.executable}\nimport os\nos.write(2, {stderr!r})\n")
+        target.chmod(0o700)
+        self.env["BBX_CAPTURE_TARGET_CODEX"] = str(target)
+
+        result = self.invoke("app-server", "--stdio")
+        self.assert_ok(result)
+        self.assertEqual(result.stderr, stderr)
+        self.assertEqual(frames(self.log)[-1]["payload"]["text"], "next diagnostic")
+        self.assertNotIn(b"deep-credential-fixture", self.log.read_bytes())
+
     def test_probe_debug_fallback_resume_and_no_capture(self):
         for argv in (("--version",), ("--help",), ("--no-daemon", "-a", "never", "exec", "--help"),
                      ("--no-daemon", "-a", "never", "exec", "resume", "--help")):

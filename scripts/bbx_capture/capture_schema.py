@@ -16,19 +16,32 @@ LAYERS = frozenset({
     "git_hook", "transcript", "rehearsal",
 })
 REDACTED = "[REDACTED]"
-_SECRET_KEYS = {"ACCESS_TOKEN", "REFRESH_TOKEN", "ID_TOKEN", "TOKENS", "API_KEY", "SMTP_PASS"}
+_SECRET_KEYS = {"TOKENS", "SMTP_PASS", "PASSWORD", "APIKEY", "ACCESSTOKEN", "REFRESHTOKEN", "IDTOKEN"}
 _SECRET_SUFFIXES = ("_TOKEN", "_SECRET", "_KEY", "_PASSWORD")
+_AUTH_FIELDS = {"auth_json", "auth_json_content", "auth_json_raw", "auth_contents", "auth_raw"}
+_AUTH_HEADERS = {"authorization", "proxy-authorization"}
 _ASSIGNMENT = re.compile(r"^([ \t]*(?:export[ \t]+)?)([a-z_][\w]*)([ \t]*=[ \t]*)([^\r\n]*)",
                          re.IGNORECASE | re.MULTILINE)
+_INLINE_SECRET = re.compile(
+    r"""(?<![\w-])(["']?(?:api[_-]?key|(?:access|refresh|id)[_-]?token|password|smtp[_-]pass|"""
+    r"""[\w-]+[_-](?:key|token|secret|password))["']?\s*[:=]\s*)"""
+    r"""(?:"(?!\[REDACTED\]")(?:\\[^\r\n]|[^"\\\r\n])*"|'(?!\[REDACTED\]')(?:\\[^\r\n]|[^'\\\r\n])*'"""
+    r"""|(?!\[REDACTED\])[^\s"',;}\]]+)""", re.IGNORECASE,
+)
+_BASIC_PREFIX = r"Basic\s+"
+_BASIC_TOKEN = r"[a-z0-9._~+/-]+=*"
+_BASIC_VALUE = re.compile(rf"(^\s*{_BASIC_PREFIX}){_BASIC_TOKEN}", re.IGNORECASE)
+_BASIC_HEADER = re.compile(rf"(\bAuthorization[\"']?\s*:\s*[\"']?{_BASIC_PREFIX}){_BASIC_TOKEN}", re.IGNORECASE)
 _BEARER = re.compile(r"(\bBearer[ \t]+)[^\s\"',;<>\\]+", re.IGNORECASE)
 _SK_TOKEN = re.compile(r"\bsk-[a-zA-Z0-9_-]+")
+_PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----")
 _JSON_LINE = re.compile(r"^[ \t]*[\[{][^\r\n]*", re.MULTILINE)
 _SYSTEM_PATHS = {Path(p) for p in ("/", "/tmp", "/var/tmp", "/dev/shm")}
 _SHARED_DIRECTORIES = _SYSTEM_PATHS | {p.resolve() for p in _SYSTEM_PATHS}
 
 
 def _secret_key(key):
-    normalized = key.upper()
+    normalized = key.upper().replace("-", "_")
     return normalized in _SECRET_KEYS or normalized.endswith(_SECRET_SUFFIXES)
 
 
@@ -36,30 +49,77 @@ def _redact_json_text(value):
     try:
         decoded = json.loads(value)
     except (ValueError, RecursionError):
-        return value
+        return None
     sanitized, changed = redact_secrets(decoded)
-    if changed:
+    if changed and sanitized != decoded:
         return json.dumps(sanitized, ensure_ascii=False)
     return value
 
 
-def _redact_text(value):
+def _redact_private_keys(text, end):
+    parts = []
+    offset = 0
+    while True:
+        if end is None:
+            begin = _PRIVATE_KEY_BEGIN.search(text, offset)
+            if begin is None:
+                parts.append(text[offset:])
+                return "".join(parts), None
+            parts.append(text[offset:begin.start()])
+            offset = begin.end()
+            end = f"-----END {begin[1]}-----"
+        parts.append(REDACTED)
+        stop = text.find(end, offset)
+        if stop == -1:
+            return "".join(parts), end
+        offset = stop + len(end)
+        end = None
+
+
+def _mask_value(match):
+    return match[1] + REDACTED
+
+
+def _redact_plain_text(value):
     def assignment(match):
-        prefix, key, separator, original = match.groups()
+        prefix, key, separator, _ = match.groups()
         if _secret_key(key):
             return prefix + key + separator + REDACTED
-        return prefix + key + separator + original
+        return match[0]
 
+    value = _ASSIGNMENT.sub(assignment, value)
+    value = _INLINE_SECRET.sub(_mask_value, value)
+    value = _BASIC_HEADER.sub(_mask_value, value)
+    value = _BEARER.sub(_mask_value, value)
+    return _SK_TOKEN.sub(REDACTED, value)
+
+
+def redact_text(value, private_key_end=None):
+    """Redact text and return any PEM closing delimiter pending for the next frame."""
     # Raw fallback streams and output files can embed serialized protocol objects.
-    sanitized = value
-    if value.lstrip().startswith(("{", "[")):
-        sanitized = _redact_json_text(value)
-    if sanitized == value:
-        sanitized = _JSON_LINE.sub(lambda match: _redact_json_text(match[0]), value)
-    sanitized = _ASSIGNMENT.sub(assignment, sanitized)
-    sanitized = _BEARER.sub(lambda match: match[1] + REDACTED, sanitized)
-    sanitized = _SK_TOKEN.sub(REDACTED, sanitized)
-    return sanitized, sanitized != value
+    if private_key_end is None and value.lstrip().startswith(("{", "[")):
+        if (sanitized := _redact_json_text(value)) is not None:
+            return sanitized, None
+    text, private_key_end = _redact_private_keys(value, private_key_end)
+    parts = []
+    offset = 0
+    for match in _JSON_LINE.finditer(text):
+        if (sanitized := _redact_json_text(match[0])) is not None:
+            parts.append(_redact_plain_text(text[offset:match.start()]))
+            parts.append(sanitized)
+            offset = match.end()
+    parts.append(_redact_plain_text(text[offset:]))
+    return "".join(parts), private_key_end
+
+
+def _redact_field(key, value):
+    name = key.lower()
+    if _secret_key(key) or (name in _AUTH_FIELDS and value not in (None, False, True, "", {})):
+        return REDACTED, True
+    if name in _AUTH_HEADERS and isinstance(value, str):
+        cleaned, _ = redact_text(_BASIC_VALUE.sub(_mask_value, value))
+        return cleaned, cleaned != value
+    return redact_secrets(value)
 
 
 def redact_secrets(value):
@@ -68,7 +128,13 @@ def redact_secrets(value):
         sanitized = {}
         changed = False
         for key, item in value.items():
-            cleaned, hidden = (REDACTED, True) if isinstance(key, str) and _secret_key(key) else redact_secrets(item)
+            if isinstance(key, str):
+                cleaned, hidden = _redact_field(key, item)
+                clean_key, _ = redact_text(key)
+                hidden |= clean_key != key
+                key = clean_key
+            else:
+                cleaned, hidden = redact_secrets(item)
             sanitized[key] = cleaned
             changed |= hidden
         return sanitized, changed
@@ -76,7 +142,8 @@ def redact_secrets(value):
         items = [redact_secrets(item) for item in value]
         return [item for item, _ in items], any(hidden for _, hidden in items)
     if isinstance(value, str):
-        return _redact_text(value)
+        cleaned, _ = redact_text(value)
+        return cleaned, cleaned != value
     return value, False
 
 

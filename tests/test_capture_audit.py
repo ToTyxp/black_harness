@@ -15,6 +15,7 @@ from scripts.bbx_capture import auditor_checks
 from scripts.bbx_capture.audit_contract import FAIL, INSUFFICIENT, PASS, RULE_SPECS
 from scripts.bbx_capture.auditor import audit_bundle, audit_session
 from scripts.bbx_capture.auditor_transcript_commands import operations
+from scripts.bbx_capture.capture_schema import REDACTED
 from guards.defaults import ALLOWED_EXIT_COUNTRIES, RELEASE_RULE_FILES
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -646,6 +647,29 @@ class CaptureAuditTest(unittest.TestCase):
         diagnostics = markdown.split("## 违规与缺证诊断", 1)[1].split("## 规则明细", 1)[0]
         self.assertIn("原始 capture.jsonl 存在未脱敏凭据", diagnostics)
         self.assertIn("定位", diagnostics)
+
+    def test_legacy_rpc_stderr_private_key_fragments_are_detected_and_masked(self):
+        capture = self.root / "original.jsonl"
+        write_jsonl(capture, [
+            {"event": "rpc_stderr", "layer": "codex_rpc", "seq": seq,
+             "dispatch_id": dispatch, "payload": {"text": text}}
+            for seq, (dispatch, text) in enumerate([
+                ("first", "-----BEGIN PRIVATE KEY-----"),
+                ("second", "unrelated diagnostic"),
+                ("first", "legacy-pem-body-fixture"),
+                ("first", "-----END PRIVATE KEY-----"),
+                ("first", "after the key"),
+            ], 1)
+        ])
+        out = self.root / "output"
+        report, code = audit_session(transcript=FIXTURES / "sample_parent_transcript.jsonl",
+                                     capture_log=capture, out_dir=out)
+        self.assertEqual((verdicts(report)["G5.3"]["status"], code), (FAIL, 1))
+        normalized = [frame for frame in read_jsonl(out / "capture.jsonl") if frame["event"] == "rpc_stderr"]
+        self.assertEqual([(frame["payload"]["text"], frame["redacted"]) for frame in normalized], [
+            (REDACTED, True), ("unrelated diagnostic", False), (REDACTED, True), (REDACTED, True),
+            ("after the key", False),
+        ])
 
     def test_approval_between_merge_call_and_result_is_too_late(self):
         parent = self.root / "parent.jsonl"

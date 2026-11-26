@@ -11,11 +11,11 @@ import sys
 import threading
 
 if __package__:
-    from .capture_schema import CaptureWriter, capture_ids, record_codex_home
+    from .capture_schema import CaptureWriter, capture_ids, record_codex_home, redact_text
     from .codex_args import CodexArgs
     from .rpc_capture import LineFramer, RpcCapture, text_bytes
 else:
-    from capture_schema import CaptureWriter, capture_ids, record_codex_home
+    from capture_schema import CaptureWriter, capture_ids, record_codex_home, redact_text
     from codex_args import CodexArgs
     from rpc_capture import LineFramer, RpcCapture, text_bytes
 
@@ -139,7 +139,17 @@ def record_rpc(command, record):
     rpc = RpcCapture(record)
     incoming = LineFramer(lambda line: rpc.line("in", line))
     outgoing = LineFramer(lambda line: rpc.line("out", line))
-    stderr = LineFramer(lambda line: record("rpc_stderr", {"text": text_bytes(line)}))
+    private_key_end = None
+
+    def capture_stderr(line):
+        nonlocal private_key_end
+        text = text_bytes(line)
+        with suppress(*_CAPTURE_ERRORS):
+            # Keep only the delimiter between frames, so key material never reaches storage.
+            cleaned, private_key_end = redact_text(text, private_key_end)
+            record("rpc_stderr", {"text": cleaned}, redacted=cleaned != text)
+
+    stderr = LineFramer(capture_stderr)
     return run_relay(command, outgoing.feed, stderr.feed, incoming.feed,
                      out_eof=outgoing.finish, err_eof=stderr.finish, in_eof=incoming.finish)
 

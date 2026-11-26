@@ -5,36 +5,13 @@ from dataclasses import dataclass
 from datetime import datetime
 import json
 import math
-import re
 
-from .capture_schema import LAYERS, REDACTED, redact_secrets
-
-_INLINE_SECRET = re.compile(
-    r"""(?i)(["']?(?:api[_-]?key|(?:access|refresh|id)[_-]?token|password|smtp_pass|[\w-]+[_-]secret)["']?\s*[:=]\s*)"""
-    r"""(?:"(?!\[REDACTED\]")[^"\r\n]*"|'(?!\[REDACTED\]')[^'\r\n]*'|(?!\[REDACTED\])[^\s"',;}\]]+)"""
-)
-_PEM = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S)
-_AUTH_FIELDS = {"auth_json", "auth_json_content", "auth_json_raw", "auth_contents", "auth_raw"}
-_AUTH_HEADER = re.compile(r"(?i)(\bAuthorization\s*:\s*Basic\s+)(?!\[REDACTED\])[a-z0-9+/=]+")
+from .capture_schema import LAYERS, redact_secrets, redact_text
 
 
 def sanitize(value):
-    """Apply the capture redactor and handle credentials embedded in prose or keys."""
-    clean, _ = redact_secrets(value)
-    return _sanitize_inline(clean)
-
-
-def _sanitize_inline(value):
-    if isinstance(value, dict):
-        return {_sanitize_inline(key): (REDACTED if key.lower() in _AUTH_FIELDS
-                and item not in (None, False, True, "", {}) else _sanitize_inline(item))
-                for key, item in value.items()}
-    if isinstance(value, list):
-        return [_sanitize_inline(item) for item in value]
-    if isinstance(value, str):
-        text = _INLINE_SECRET.sub(lambda match: match[1] + REDACTED, redact_secrets(value)[0])
-        return _PEM.sub(REDACTED, _AUTH_HEADER.sub(lambda match: match[1] + REDACTED, text))
-    return value
+    """Return the capture redactor's sanitized value."""
+    return redact_secrets(value)[0]
 
 
 def obj(value):
@@ -51,6 +28,21 @@ def pick(data, *keys):
 
 def reference(data, *keys):
     return {key: data[key] for key in keys if type(data.get(key)) in (str, int)}
+
+
+def _redact_stderr(frame, private_key_ends):
+    if frame.event != "rpc_stderr" or not isinstance(text := frame.data.get("text"), str):
+        return False
+    stream = tuple(reference(frame.data, "run_id", "dispatch_id", "session_id").items())
+    cleaned, end = redact_text(text, private_key_ends.get(stream))
+    if end is None:
+        private_key_ends.pop(stream, None)
+    else:
+        private_key_ends[stream] = end
+    if cleaned != text:
+        frame.data.update(text=cleaned, redacted=True)
+        return True
+    return False
 
 
 def timestamp(value):
@@ -136,6 +128,7 @@ class Evidence:
             return
         self.capture_complete = True
         self.artifacts["source_capture"] = True
+        private_key_ends = {}
         for line, raw, text in jsonl(path):
             if raw is None:
                 self.capture_complete = False
@@ -143,7 +136,7 @@ class Evidence:
                     self.capture_leaks.append({"line": line})
                 continue
             frame = capture_frame(raw, line)
-            if sanitize(raw) != raw:
+            if _redact_stderr(frame, private_key_ends) or sanitize(raw) != raw:
                 self.capture_leaks.append(frame.ref)
             if frame.event:
                 self.add(frame)
