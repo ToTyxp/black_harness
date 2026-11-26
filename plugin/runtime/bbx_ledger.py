@@ -408,9 +408,11 @@ def _read_lines(stream, *, run_id: str | None = None) -> tuple[List[Dict[str, An
 
 
 @contextmanager
-def _open_log(path: Path, *, append: bool = False, dir_fd: int | None = None):
-    flags = os.O_CREAT | os.O_APPEND | os.O_RDWR if append else os.O_RDONLY
-    directory = _run_directory(path.parent, create=append) if dir_fd is None else nullcontext(dir_fd)
+def _open_log(path: Path, *, append: bool = False, create: bool = False, dir_fd: int | None = None):
+    flags = os.O_APPEND | os.O_RDWR if append else os.O_RDONLY
+    if create:
+        flags |= os.O_CREAT | os.O_EXCL
+    directory = _run_directory(path.parent, create=create) if dir_fd is None else nullcontext(dir_fd)
     with directory as opened_dir:
         if opened_dir is None:
             raise FileNotFoundError(path)
@@ -425,6 +427,13 @@ def _serialize_event(record: dict) -> bytes:
     return (json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
 
 
+def _check_run_log_alias(path: Path, dir_fd: int) -> None:
+    expected = path.name.casefold()
+    for name in os.listdir(dir_fd):
+        if name != path.name and name.casefold() == expected:
+            raise LedgerError("RUN_ID_CASE_CONFLICT", f"Run {path.stem!r} conflicts with {name!r}")
+
+
 def _read_log(path: Path, dir_fd: int) -> tuple[List[Dict[str, Any]], int]:
     try:
         with _open_log(path, dir_fd=dir_fd) as stream:
@@ -432,10 +441,7 @@ def _read_log(path: Path, dir_fd: int) -> tuple[List[Dict[str, Any]], int]:
     except FileNotFoundError:
         events, end = [], 0
     if not events:
-        names = {path.name.casefold(): path.name, path.stem.casefold(): path.stem}
-        for name in os.listdir(dir_fd):
-            if (expected := names.get(name.casefold())) is not None and name != expected:
-                raise LedgerError("RUN_ID_CASE_CONFLICT", f"Run {path.stem!r} conflicts with {name!r}")
+        _check_run_log_alias(path, dir_fd)
     return events, end
 
 
@@ -449,18 +455,27 @@ def append_event(repo_dir: str | Path, run_id: str, event: Dict[str, Any]) -> Di
         record["ts"] = _utc_now()
     serialized = _serialize_event(record)
     path = run_log_path(repo_dir, run_id)
-    with _run_directory(path.parent, create=True) as dir_fd, _run_lock(path, dir_fd):
-        events, end = _read_log(path, dir_fd)
+    with _run_directory(path.parent, create=True) as dir_fd, _run_lock(path, dir_fd), ExitStack() as stack:
+        try:
+            stream = stack.enter_context(_open_log(path, append=True, dir_fd=dir_fd))
+        except FileNotFoundError:
+            stream, events, end = None, [], 0
+        else:
+            stream.seek(0)
+            events, end = _read_lines(stream, run_id=run_id)
+        if not events:
+            _check_run_log_alias(path, dir_fd)
         if kind == "run_created" and events:
             raise LedgerError("RUN_ALREADY_CREATED", f"Run {run_id} already exists")
         _apply_event(_project_events(events), record)
-        with _open_log(path, append=True, dir_fd=dir_fd) as stream:
-            if stream.seek(0, os.SEEK_END) != end:
-                stream.truncate(end)
-                os.fsync(stream.fileno())
-            stream.write(serialized)
-            stream.flush()
+        if stream is None:
+            stream = stack.enter_context(_open_log(path, append=True, create=True, dir_fd=dir_fd))
+        if stream.seek(0, os.SEEK_END) != end:
+            stream.truncate(end)
             os.fsync(stream.fileno())
+        stream.write(serialized)
+        stream.flush()
+        os.fsync(stream.fileno())
         if not events:
             os.fsync(dir_fd)
     return record

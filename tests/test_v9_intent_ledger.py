@@ -284,6 +284,12 @@ class IntentLedgerTests(core.RepoFixture):
         self.assertEqual(ledger.list_run_ids(self.repo), ["OWNER"])
         self.assertEqual(ledger.read_events(self.repo, "OWNER"), [event])
 
+    def test_run_id_may_share_its_spelling_with_another_runs_log_filename(self):
+        created = {"type": "run_created", "base_sha": self.base, "target_ref": self.ref, "planned_slices": []}
+        ledger.append_event(self.repo, "owner", created)
+        ledger.append_event(self.repo, "OWNER.JSONL", created)
+        self.assertEqual(ledger.list_run_ids(self.repo), ["OWNER.JSONL", "owner"])
+
     def test_batch_init_rejects_invalid_runs_and_slices_before_creating_anything(self):
         for run_id, slices, reason in (
             ("children", ["left"], "BAD_ID"),
