@@ -7,7 +7,6 @@ from argparse import ArgumentParser
 from contextlib import redirect_stdout, suppress
 from dataclasses import asdict
 from hashlib import sha256
-from inspect import signature
 from io import StringIO
 import json
 import os
@@ -498,17 +497,7 @@ def _check_clone_head(wt, oid):
 
 def _cleanup_clone(repo, wt, oid):
     if wt.exists() or wt.is_symlink():
-        try:
-            git.remove_clone(repo, wt, expected_tip=oid)
-        except TypeError:
-            try:
-                signature(git.remove_clone).bind(repo, wt, expected_tip=oid)
-            except TypeError:
-                # The old Git API only checks reachability under its removal lock.
-                _check_clone_head(wt, oid)
-                git.remove_clone(repo, wt)
-            else:
-                raise
+        git.remove_clone(repo, wt, expected_tip=oid)
 
 
 def _stage_slice(repo, run_id, slice_id, *, cleanup, expected_round=None):

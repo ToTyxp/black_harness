@@ -732,7 +732,7 @@ class EngineTests(unittest.TestCase):
         self.verify = resources.enter_context(patch.object(bbx_git, "run_verified_sandbox_cmd", autospec=True,
                                                           return_value={"ok": True, "exit_code": 0, "vacuous": False}))
         self.pin = resources.enter_context(patch.object(bbx_git, "pin_staged_ref", autospec=True))
-        self.remove = resources.enter_context(patch.object(bbx_git, "remove_clone"))
+        self.remove = resources.enter_context(patch.object(bbx_git, "remove_clone", autospec=True))
         self.salvage = resources.enter_context(patch.object(bbx_git, "salvage_step_commits", autospec=True,
                                                            return_value={"salvaged_count": 1, "salvaged_head_sha": TIP}))
         self.recast = resources.enter_context(patch.object(bbx_git, "recast_slice_clone", autospec=True,
