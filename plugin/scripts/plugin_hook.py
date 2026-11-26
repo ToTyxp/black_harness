@@ -23,8 +23,8 @@ for source_dir in (PLUGIN_DIR, PLUGIN_DIR / "scripts", PLUGIN_DIR / "runtime"):
 from guards.bbx_cli_spec import parse_bbx_subcommand_args
 from guards.git_fence import HEX40_RE
 from guards.policy import (
-    BBX_CONFIG_ROOT, CODEX_SENSITIVE_PATHS, authenticate_session, host_protected_roots,
-    is_workspace_autopilot_fast, is_workspace_paused_fast,
+    CODEX_SENSITIVE_PATHS, authenticate_session, host_protected_roots,
+    is_workspace_autopilot_fast, is_workspace_paused_fast, workspace_config_dir,
 )
 from guards.shell_guard import (
     autopilot_command_policy, expand_path, host_command_denial,
@@ -103,8 +103,7 @@ def _session_key(payload: dict) -> str:
 
 
 def _pre_invocation_paths() -> tuple[str, str, str]:
-    override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
-    config_dir = os.path.realpath(os.path.expanduser(override or BBX_CONFIG_ROOT))
+    config_dir = workspace_config_dir()
     return (
         config_dir,
         os.path.join(config_dir, "pre_invocation_state.json"),
@@ -305,8 +304,7 @@ def _intent_from_invocation(payload: dict, cwd: str, *, latest_only: bool = Fals
 
 @contextmanager
 def _intent_state():
-    override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
-    config = Path(override or BBX_CONFIG_ROOT).expanduser().resolve()
+    config = Path(workspace_config_dir())
     config.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = config / "intent_source_state.json"
     with _open_regular(config / ".intent_source_state.lock", os.O_CREAT | os.O_RDWR) as lock:
