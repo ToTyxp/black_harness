@@ -181,20 +181,61 @@ class AtlasGraphTests(unittest.TestCase):
         self.assertEqual(result["edges"], [])
         self.assertIn("声明式代理 `agent` · `plugin/agents/lead.md`", result["markdown"])
 
-    def test_repository_atlas_has_no_cycles_unmapped_modules_or_pruned_rows(self):
-        result = atlas_interfaces.inspect_workspace_atlas(str(REPO_ROOT), diagnose=True)
+    def assert_registered_dag(self, result):
         self.assertEqual(result["source_mode"], "hybrid")
         diagnostics = result["diagnostics"]
         self.assertEqual(diagnostics["unmapped_modules"], [])
         self.assertEqual(diagnostics["pruned_count"], 0)
         self.assertEqual(diagnostics["cycles"], [])
-        self.assertIn("bbx-squad-lead-agent", {agent["id"] for agent in diagnostics["declarative_agents"]})
         sorter = TopologicalSorter()
         for module in result["modules"]:
             sorter.add(module["id"])
         for edge in result["edges"]:
             sorter.add(edge["from"], edge["to"])
         self.assertEqual(len(tuple(sorter.static_order())), len(result["modules"]))
+
+    def test_repository_atlas_has_no_cycles_unmapped_modules_or_pruned_rows(self):
+        if not ((REPO_ROOT / ".git").exists() and (REPO_ROOT / "ARCHITECTURE.md").is_file()):
+            self.skipTest("Requires full Git mother repo checkout")
+        result = atlas_interfaces.inspect_workspace_atlas(str(REPO_ROOT), diagnose=True)
+        self.assert_registered_dag(result)
+        self.assertIn("bbx-squad-lead-agent",
+                      {agent["id"] for agent in result["diagnostics"]["declarative_agents"]})
+
+    def test_explicit_ownership_resolves_cycle_and_diagnoses_declarative_agent_in_fixture_repo(self):
+        manifest = "plugin/agents/supervisor.md"
+        self.track({
+            "engine/__init__.py": "",
+            "engine/dispatch.py": "import pool.worker\ndef dispatch(): pass\n",
+            "engine/storage.py": "def persist(): pass\n",
+            "pool/__init__.py": "",
+            "pool/worker.py": "import engine.storage\ndef work(): pass\n",
+            manifest: "---\nname: supervisor\n---\n",
+        })
+        workspace = str(self.workspace)
+        clustered = atlas_interfaces.inspect_workspace_atlas(workspace, diagnose=True)
+        self.assertEqual(clustered["diagnostics"]["cycles"], [["unmapped:engine/", "unmapped:pool/"]])
+
+        role = f"`{manifest}` coordinates workers"
+        self.track({"ARCHITECTURE.md": "\n".join((
+            "| runtime | `engine/` dispatches via `dispatch.py` | none | local |",
+            "| workers | `pool/` runs `worker.py` | none | local |",
+            "| ledger | `storage.py` persists results | none | local |",
+            f"| supervisor | {role} | none | local |",
+        ))})
+        result = atlas_interfaces.inspect_workspace_atlas(workspace, diagnose=True)
+        self.assert_registered_dag(result)
+        self.assertEqual({
+            module["id"]: [interface["path"] for interface in module["interfaces"]]
+            for module in result["modules"]
+        }, {
+            "runtime": ["engine/dispatch.py"], "workers": ["pool/worker.py"], "ledger": ["engine/storage.py"],
+        })
+        self.assertEqual({(edge["from"], edge["to"]) for edge in result["edges"]},
+                         {("runtime", "workers"), ("workers", "ledger")})
+        self.assertEqual(result["diagnostics"]["declarative_agents"], [{
+            "id": "supervisor", "label": "supervisor", "paths": [manifest], "only_does": role,
+        }])
 
     def test_private_subdirectory_and_external_script_roots(self):
         launch = "subprocess.run(['sh', 'first.sh'])\nsubprocess.run(['sh', 'second.sh'])"
