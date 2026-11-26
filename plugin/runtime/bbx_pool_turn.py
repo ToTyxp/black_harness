@@ -239,6 +239,7 @@ class Turn:
         tier = resolved_tier if resolved_tier != "unknown" else self.tier
         return {
             "role": self.role,
+            "model": self.model,
             "effort": self.effort,
             "tier": tier,
             "readonly": bool(self.readonly),

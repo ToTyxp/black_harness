@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "plugin"))
@@ -68,6 +69,120 @@ const graph = JSON.parse(fs.readFileSync(0, 'utf8'));
 globalThis.window = {};
 vm.runInThisContext(fs.readFileSync(process.argv[1], 'utf8'));
 const atlas = window.BBXAtlas;
+"""
+
+NODE_DOM = r"""
+function makeDocument(html = '', view = {}, geometry = () => ({ width: 0 })) {
+  const ids = new Map();
+  class Element {
+    constructor(tagName, namespaceURI) {
+      this.tagName = tagName;
+      this.namespaceURI = namespaceURI;
+      this.ownerDocument = document;
+      this.children = [];
+      this.attributes = new Map();
+      this.events = new Map();
+      this.className = '';
+      this.hidden = false;
+      this.value = '';
+      this.text = '';
+      this.style = { setProperty(name, value) { this[name] = value; } };
+      this.classList = {
+        contains: (name) => this.className.split(/\s+/).includes(name),
+        toggle: (name, force = !this.classList.contains(name)) => {
+          const classes = new Set(this.className.split(/\s+/).filter(Boolean));
+          if (force) classes.add(name);
+          else classes.delete(name);
+          this.className = [...classes].join(' ');
+          return force;
+        },
+        add: (name) => this.classList.toggle(name, true),
+        remove: (name) => this.classList.toggle(name, false),
+      };
+    }
+    set id(value) { ids.set(value, this); }
+    get childElementCount() { return this.children.filter((child) => child instanceof Element).length; }
+    get textContent() {
+      return this.text + this.children.map((child) => child.textContent ?? child).join('');
+    }
+    set textContent(value) { this.text = String(value ?? ''); this.children = []; }
+    setAttribute(name, value) {
+      this.attributes.set(name, String(value));
+      if (name === 'class') this.className = value;
+    }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    addEventListener(name, callback) { this.events.set(name, callback); }
+    append(...children) {
+      for (const child of children) {
+        if (child.tagName === '#fragment') {
+          this.append(...child.children);
+          child.children = [];
+        } else {
+          this.children.push(child);
+          if (child instanceof Element) child.parentElement = this;
+        }
+      }
+    }
+    appendChild(child) { this.append(child); }
+    replaceChildren(...children) { this.textContent = ''; this.append(...children); }
+    getBoundingClientRect() { return geometry(this); }
+  }
+  const document = {
+    defaultView: view,
+    createElement: (tag) => new Element(tag),
+    createElementNS: (namespace, tag) => new Element(tag, namespace),
+    createDocumentFragment: () => new Element('#fragment'),
+    getElementById: (id) => ids.get(id),
+  };
+  document.documentElement = document.createElement('html');
+  for (const [, tag, attrs, id, rest] of html.matchAll(/<(\w+)\b([^<>]*?)\bid="([^"]+)"([^<>]*)>/g)) {
+    const el = document.createElement(tag);
+    el.id = id;
+    el.className = (attrs + rest).match(/\bclass="([^"]*)"/)?.[1] ?? '';
+    el.hidden = /(?:^|\s)hidden(?:\s|$)/.test((attrs + rest).replace(/"[^"]*"/g, ''));
+    const tail = html.slice(html.indexOf('id="' + id + '"') + id.length + 5);
+    el.textContent = tail.match(/^[^>]*>([^<]*)<\/\w+>/)?.[1] ?? '';
+  }
+  return document;
+}
+
+function findAll(root, predicate) {
+  if (!root?.children) return [];
+  return [...(predicate(root) ? [root] : []), ...root.children.flatMap((child) => findAll(child, predicate))];
+}
+"""
+
+PANEL_SETUP = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const fixture = JSON.parse(fs.readFileSync(0, 'utf8'));
+const panelDir = process.argv[1];
+const readPanel = (name) => fs.readFileSync(path.join(panelDir, name), 'utf8');
+
+async function startPanel(status, { navigator = {}, localPrefs = null, apis = {} } = {}) {
+  const document = makeDocument(readPanel('index.html'));
+  const timers = new Map();
+  const window = {
+    BBXAtlas: { render() {} },
+    sidecar: {
+      async fetch(path, options) {
+        const body = JSON.parse(options.body);
+        const reply = path === '/api/status' ? { ok: true, status } : apis[path](body);
+        return { ok: true, json: async () => reply };
+      },
+    },
+  };
+  vm.runInNewContext(readPanel('app.js'), {
+    document, window, navigator, location: { search: '' }, URLSearchParams,
+    localStorage: { getItem: () => JSON.stringify(localPrefs), setItem() {} },
+    setTimeout(callback, delay) { timers.set(delay, callback); return delay; },
+    clearTimeout(delay) { timers.delete(delay); },
+  });
+  await new Promise(setImmediate);
+  return { document, timers };
+}
 """
 
 
@@ -197,6 +312,44 @@ class PaneSnapshotTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
+
+    def node(self, script, fixture=None):
+        result = subprocess.run(
+            ["node", "-e", NODE_DOM + PANEL_SETUP + "\n(async () => {\n" + script
+             + "\n})().catch((error) => { console.error(error); process.exitCode = 1; });",
+             str(RENDERER.parent)],
+            env=self.env, input=json.dumps(fixture), capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_live_turn_snapshot_reaches_the_reviewer_model_group(self):
+        with patch.object(sys, "path", [str(CTL.parent), str(ROOT / "plugin" / "runtime"), *sys.path]):
+            import bbx_ctl
+            from bbx_pool_turn import Turn
+
+        config = self.root / "config"
+        config.mkdir()
+        (config / bbx_ctl.bbx_codex_pool.STATE).touch()
+        turn = Turn(None, config, {
+            "cwd": str(self.workspace), "role": "reviewer", "model": "custom-review-v1",
+            "prompt": "review fixture", "readonly": True,
+        })
+        snapshot = turn.snapshot()
+        self.assertEqual(snapshot["model"], "custom-review-v1")
+        payload = {"running": True, "live_turns": [
+            {**snapshot, "metrics": {"model": "ignored-legacy-model"}},
+            {"role": "reviewer", "metrics": {"model": "legacy-model"}},
+            {"role": "reviewer"},
+        ]}
+        with patch.object(bbx_ctl.triage_mailer, "get_config_dir", return_value=config), \
+             patch.object(bbx_ctl.bbx_codex_pool, "control", return_value=payload):
+            metrics = bbx_ctl.collect_live_throughput()
+        self.node("""
+const { document } = await startPanel({ speed_metrics: fixture });
+const groups = findAll(document.getElementById('panel-speed'), (el) => el.className === 'model-group');
+const labels = groups.map((group) => findAll(group, (el) => el.className === 'mono-title')[0].textContent);
+assert.deepEqual(labels, ['custom-review-v1 Review', 'legacy-model Review', 'Astra Review']);
+""", metrics)
 
     def test_status_returns_all_slash_commands(self):
         commands = self.ctl("status")["slash_commands"]
