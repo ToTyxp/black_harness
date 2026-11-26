@@ -726,15 +726,15 @@ class TestExecSupervisorWatchdog(unittest.TestCase):
             return proc.returncode, json.loads(metrics.read_text())["anomaly_reason"]
 
     def test_silent_tools_outlast_idle_and_release_it_when_completed(self):
+        limits = {"CODEX_IDLE_TIMEOUT_SEC": "0.50", "CODEX_TOOL_MAX_SEC": "3"}
         for kind in ("command_execution", "commandExecution", "mcp_tool_call", "collab_tool_call"):
             item = {"id": "test", "type": kind}
             start = json.dumps({"type": "item.started", "item": item})
             end = json.dumps({"type": "item.completed", "item": item})
-            program = f"import time; print({start!r}, flush=True); time.sleep(0.25); print({end!r}, flush=True)"
+            program = f"import time; print({start!r}, flush=True); time.sleep(0.8); print({end!r}, flush=True)"
             with self.subTest(kind=kind):
-                self.assertEqual(self.supervise(program, CODEX_IDLE_TIMEOUT_SEC="0.12", CODEX_TOOL_MAX_SEC="1"), (0, ""))
-        self.assertEqual(self.supervise(program + "; time.sleep(2)", CODEX_IDLE_TIMEOUT_SEC="0.12",
-                                        CODEX_TOOL_MAX_SEC="1"), (75, "idle_timeout"))
+                self.assertEqual(self.supervise(program, **limits), (0, ""))
+        self.assertEqual(self.supervise(program + "; time.sleep(2)", **limits), (75, "idle_timeout"))
 
     def test_watchdog_reasons_and_legacy_network_threshold(self):
         active = 'import time; print(\'{"type":"item.started","item":{"type":"mcp_tool_call","id":"test"}}\', flush=True); time.sleep(2)'
