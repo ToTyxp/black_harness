@@ -91,6 +91,44 @@ def track_tool(active_tools, item, completed, now, *, thread=None):
             active_tools.setdefault(key, now)
 
 
+def generation_speed(output_tokens, elapsed, tool_exec_sec):
+    return round(output_tokens / max(elapsed - tool_exec_sec, 0.001), 2)
+
+
+def token_counts(usage):
+    return {
+        "output_tokens": int(usage.get("outputTokens") or usage.get("output_tokens") or 0),
+        "input_tokens": int(usage.get("inputTokens") or usage.get("input_tokens") or 0),
+        "cached_input_tokens": int(usage.get("cachedInputTokens") or usage.get("cached_input_tokens") or 0),
+    }
+
+
+def cache_hit_rate(input_tokens, cached_tokens):
+    if input_tokens > 0:
+        return round(100.0 * min(cached_tokens, input_tokens) / input_tokens, 1)
+    return None
+
+
+class ToolOutput:
+    def __init__(self):
+        self.deltas = defaultdict(int)
+        self.aggregated = defaultdict(int)
+
+    def add_delta(self, key, output):
+        if isinstance(output, str):
+            self.deltas[key] += len(output.encode("utf-8", "replace"))
+
+    def observe_item(self, key, item):
+        if item.get("type") in ("commandExecution", "command_execution"):
+            output = item.get("aggregatedOutput") or item.get("aggregated_output")
+            if isinstance(output, str):
+                self.aggregated[key] = max(self.aggregated[key], len(output.encode("utf-8", "replace")))
+
+    def total(self):
+        return sum(max(self.deltas.get(key, 0), self.aggregated.get(key, 0))
+                   for key in self.deltas.keys() | self.aggregated.keys())
+
+
 def is_network_error(message, info=None):
     info_types = info if isinstance(info, dict) else (info,) if isinstance(info, str) else ()
     return bool(NETWORK_ERROR_TYPES.intersection(info_types) or NET_ERR_PAT.search(message))
@@ -164,7 +202,7 @@ class Turn:
         self.anomaly_detail = ""
         self.rollout = ""
         self.final = ""
-        self.output_bytes = defaultdict(int)
+        self.tool_output = ToolOutput()
         self.message_deltas = defaultdict(list)
         self.compaction_items = set()
         self.compacted = 0
@@ -195,7 +233,7 @@ class Turn:
         out_tokens = int(self.metrics.get("output_tokens") or 0)
         in_tokens = int(self.metrics.get("input_tokens") or 0)
         cached_tokens = int(self.metrics.get("cached_input_tokens") or 0)
-        cache_hit = round(100.0 * min(cached_tokens, in_tokens) / in_tokens, 1) if in_tokens > 0 else None
+        cache_hit = cache_hit_rate(in_tokens, cached_tokens)
         tok_per_sec = round(out_tokens / gen_raw, 2) if (out_tokens > 0 and gen_raw >= 0.25) else 0.0
         resolved_tier = self.metrics.get("resolved_tier") or "unknown"
         tier = resolved_tier if resolved_tier != "unknown" else self.tier
@@ -218,13 +256,12 @@ class Turn:
         tool_exec_sec = self.tool_exec_sec
         if self.command_exec_started is not None:
             tool_exec_sec += now - self.command_exec_started
-        gen_sec = max(elapsed - tool_exec_sec, 0.001)
-        self.metrics["tok_per_sec"] = round(self.metrics["output_tokens"] / gen_sec, 2)
+        self.metrics["tok_per_sec"] = generation_speed(self.metrics["output_tokens"], elapsed, tool_exec_sec)
         in_tokens = int(self.metrics.get("input_tokens") or 0)
         cached_tokens = int(self.metrics.get("cached_input_tokens") or 0)
-        if in_tokens > 0:
-            self.metrics["cache_hit_rate"] = round(100.0 * min(cached_tokens, in_tokens) / in_tokens, 1)
-        self.metrics["suppressed_output_bytes"] = sum(self.output_bytes.values())
+        if (hit_rate := cache_hit_rate(in_tokens, cached_tokens)) is not None:
+            self.metrics["cache_hit_rate"] = hit_rate
+        self.metrics["suppressed_output_bytes"] = self.tool_output.total()
         anomaly = self.anomaly_reason or {74: "session_busy", 79: "compaction_escalation"}.get(
             self.rc, "turn_failed" if self.rc else "",
         )
@@ -417,8 +454,8 @@ class Turn:
         if "id" in message:
             self.approval(message, params)
         elif method in OUTPUT_EVENTS:
-            output = params.get("delta") or params.get("chunk") or ""
-            self.output_bytes[thread, params.get("itemId") or params.get("processId")] += len(output.encode())
+            key = (thread, params.get("itemId") or params.get("processId"))
+            self.tool_output.add_delta(key, params.get("delta") or params.get("chunk"))
         elif method == "item/agentMessage/delta" and not is_child:
             self.message_deltas[params.get("itemId")].append(params.get("delta") or "")
         elif method == "thread/tokenUsage/updated":
@@ -459,10 +496,8 @@ class Turn:
         if key in self.usage_events:
             return
         self.usage_events.add(key)
-        last = usage.get("last") or {}
-        self.metrics["output_tokens"] += int(last.get("outputTokens") or 0)
-        self.metrics["input_tokens"] += int(last.get("inputTokens") or last.get("input_tokens") or 0)
-        self.metrics["cached_input_tokens"] += int(last.get("cachedInputTokens") or last.get("cached_input_tokens") or 0)
+        for name, value in token_counts(usage.get("last") or {}).items():
+            self.metrics[name] += value
 
     def update_tool_time(self, now):
         if self.active_commands:
@@ -480,10 +515,8 @@ class Turn:
         self.update_tool_time(now)
         for receiver in spawn_receivers(item):
             self.register_child(receiver)
-        if kind == "commandExecution" and completed:
-            size = len((item.get("aggregatedOutput") or "").encode())
-            key = (thread, item_id)
-            self.output_bytes[key] = max(self.output_bytes[key], size)
+        if completed:
+            self.tool_output.observe_item((thread, item_id), item)
         if child is not None:
             return
         if kind in ("contextCompaction", "ContextCompaction"):

@@ -23,6 +23,7 @@ RUNTIME = PLUGIN / "runtime"
 sys.path[:0] = [str(PLUGIN), str(PLUGIN / "scripts"), str(RUNTIME)]
 
 import bbx_codex_pool
+from bbx_exec_supervisor import _ExecMetrics
 from bbx_hook_events import classify_bridge_outcome, classify_post_tool
 from bbx_pool_bridge import receipt_git_stat, record
 from bbx_pool_home import lock_file, prepare_home, worker_tmpdir
@@ -260,24 +261,40 @@ class TestTurnMetrics(unittest.TestCase):
         self.notify(16, "item/completed", item={**item, "phase": "commentary", "text": "comment"})
         self.assertEqual(self.turn.result()["final"], "完整余量")
 
-    def test_throughput_excludes_overlapping_and_replayed_command_intervals(self):
+    def test_pool_and_exec_metrics_match_for_overlapping_and_replayed_tools(self):
         first, second, third = (
             {"id": item_id, "type": "commandExecution"} for item_id in ("first", "second", "third")
         )
-        self.notify(11, "item/started", item=first)
-        self.notify(12, "item/started", item=second)
-        self.notify(14, "item/completed", item=first)
-        self.notify(15, "item/completed", item=second)
-        self.notify(16, "item/started", item=third)
-        self.notify(17, "thread/tokenUsage/updated", tokenUsage={"last": {"outputTokens": 30}})
+        first = {**first, "aggregatedOutput": "余量"}
+        second = {**second, "aggregatedOutput": "a"}
+        measured = _ExecMetrics()
+        for at, phase, item in (
+            (11, "started", first), (12, "started", second), (14, "completed", first),
+            (15, "completed", second), (16, "started", third),
+        ):
+            self.notify(at, f"item/{phase}", item=item)
+            measured.observe({"type": f"item.{phase}", "item": item}, at)
+        for item, delta in ((first, "余"), (second, "ab"), (second, "cd")):
+            self.notify(16, "item/commandExecution/outputDelta", itemId=item["id"], delta=delta)
+            measured.observe({"type": "item.command_execution.output_delta", "item_id": item["id"], "delta": delta}, 16)
+        usage = {"outputTokens": 30, "inputTokens": 80, "cachedInputTokens": 50}
+        self.notify(17, "thread/tokenUsage/updated", tokenUsage={"last": usage})
         self.notify(17, "turn/completed", turn={
             "id": self.turn.turn_id, "status": "completed", "items": [first, second, third],
         })
+        for item in (first, second, third):
+            measured.observe({"type": "item.completed", "item": item}, 17)
+        measured.observe({"type": "turn.completed", "usage": usage}, 17)
         self.clock.monotonic.return_value = 20
         result = self.turn.result()
 
         self.assertEqual(result["duration_ms"], 10_000)
-        self.assertEqual(result["metrics"]["tok_per_sec"], 6.0)
+        expected = {
+            "tok_per_sec": 6.0, "output_tokens": 30, "input_tokens": 80, "cached_input_tokens": 50,
+            "cache_hit_rate": 62.5, "suppressed_output_bytes": len("余量abcd".encode()),
+        }
+        self.assertEqual(measured.result(10, 20), expected)
+        self.assertEqual({key: result["metrics"][key] for key in expected}, expected)
 
     def test_throughput_floors_generation_time_when_command_fills_turn(self):
         item = {"id": "command", "type": "commandExecution"}
@@ -288,6 +305,17 @@ class TestTurnMetrics(unittest.TestCase):
 
         self.assertEqual(result["duration_ms"], 2_000)
         self.assertEqual(result["metrics"]["tok_per_sec"], 2_000.0)
+
+    def test_live_throughput_waits_for_quarter_second_of_generation(self):
+        item = {"id": "command", "type": "commandExecution"}
+        self.notify(10.125, "item/started", item=item)
+        self.notify(11, "thread/tokenUsage/updated", tokenUsage={"last": {"outputTokens": 2}})
+        snapshot = self.turn.snapshot()
+        self.assertTrue(snapshot["in_tool"])
+        self.assertEqual(snapshot["tok_per_sec"], 0.0)
+        self.notify(11, "item/completed", item=item)
+        self.clock.monotonic.return_value = 11.125
+        self.assertEqual(self.turn.snapshot()["tok_per_sec"], 8.0)
 
 
 class TestSessionState(unittest.TestCase):
@@ -706,6 +734,10 @@ class TestTurnWatchdog(unittest.IsolatedAsyncioTestCase):
 
 class TestExecSupervisorWatchdog(unittest.TestCase):
     def supervise(self, program, **limits):
+        status, metrics = self.supervise_metrics(program, **limits)
+        return status, metrics["anomaly_reason"]
+
+    def supervise_metrics(self, program, **limits):
         with tempfile.TemporaryDirectory(prefix="bbx-supervisor-test-") as directory:
             root = Path(directory)
             prompt, metrics = root / "prompt", root / "metrics.json"
@@ -719,7 +751,35 @@ class TestExecSupervisorWatchdog(unittest.TestCase):
                 env=env, capture_output=True, text=True, timeout=5,
             )
             self.assertTrue(metrics.is_file(), proc.stderr)
-            return proc.returncode, json.loads(metrics.read_text())["anomaly_reason"]
+            return proc.returncode, json.loads(metrics.read_text())
+
+    def test_only_tool_output_bytes_are_counted_and_usage_accepts_both_casings(self):
+        agent = {"type": "agent_message", "id": "agent", "text": "answer", "aggregated_output": "answer"}
+        command = {"type": "command_execution", "id": "cmd", "aggregated_output": "余量"}
+        for items, usage, size in (
+            ([agent], {"output_tokens": 2}, 0),
+            ([agent, command, command], {"output_tokens": 2, "input_tokens": 10, "cached_input_tokens": 9},
+             len("余量".encode())),
+            ([agent, {"type": "commandExecution", "id": "cmd", "aggregatedOutput": "余量"}],
+             {"outputTokens": 2, "inputTokens": 10, "cachedInputTokens": 9}, len("余量".encode())),
+        ):
+            with self.subTest(usage=usage):
+                events = [{"type": "item.completed", "item": item} for item in items]
+                events.append({"type": "turn.completed", "usage": usage})
+                program = (
+                    "import json, sys\n"
+                    "print('plain stdout')\n"
+                    "print('stderr diagnostic ' * 2048, file=sys.stderr, end='')\n"
+                    f"for event in {events!r}: print(json.dumps(event))\n"
+                )
+                status, metrics = self.supervise_metrics(program)
+                self.assertEqual((status, metrics["output_tokens"], metrics["suppressed_output_bytes"]), (0, 2, size))
+                if len(usage) == 1:
+                    self.assertEqual((metrics["input_tokens"], metrics["cached_input_tokens"]), (0, 0))
+                    self.assertNotIn("cache_hit_rate", metrics)
+                else:
+                    self.assertEqual((metrics["input_tokens"], metrics["cached_input_tokens"], metrics["cache_hit_rate"]),
+                                     (10, 9, 90.0))
 
     def test_silent_tools_outlast_idle_and_release_it_when_completed(self):
         limits = {"CODEX_IDLE_TIMEOUT_SEC": "0.50", "CODEX_TOOL_MAX_SEC": "3"}

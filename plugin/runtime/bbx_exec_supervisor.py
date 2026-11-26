@@ -11,7 +11,10 @@ from bbx_pool_home import (
 )
 from bbx_pool_policy import COMPACTION_ESCALATION, CompactionEscalation, SessionState, session_busy_lock
 from bbx_pool_rpc import error_summary
-from bbx_pool_turn import instructions, is_network_error, role_settings, track_tool, watchdog_deadline, watchdog_limits
+from bbx_pool_turn import (
+    OUTPUT_EVENTS, ToolOutput, cache_hit_rate, generation_speed, instructions, is_network_error, role_settings,
+    token_counts, track_tool, watchdog_deadline, watchdog_limits,
+)
 from bbx_schema import UUID_RE
 from guards.policy import review_sandbox_cwd
 
@@ -27,10 +30,59 @@ STDERR_PENDING_LIMIT = 16 * 1024
 COMPACTION_KINDS = {"compacted", "compaction", "context_compaction", "context_compacted", "contextCompaction",
                     "ContextCompaction", "thread.compacted", "thread/compacted"}
 ITEM_EVENTS = {"item.started", "item.updated", "item.completed"}
+TOOL_OUTPUT_EVENTS = OUTPUT_EVENTS | {
+    "item.command_execution.output_delta", "item.commandExecution.outputDelta", "item.file_change.output_delta",
+    "command.exec.output_delta", "process.output_delta",
+}
 
 
 class _SessionIdMismatch(ValueError):
     pass
+
+
+class _ExecMetrics:
+    def __init__(self):
+        self.active_tools = {}
+        self.tool_started = None
+        self.tool_exec_sec = 0.0
+        self.tool_output = ToolOutput()
+        self.tokens = token_counts({})
+
+    def observe(self, event, now):
+        kind = event.get("type")
+        if not isinstance(kind, str):
+            return
+        if kind == "turn.completed":
+            self.tokens = token_counts(event.get("usage") or {})
+        elif kind in ITEM_EVENTS:
+            item = event.get("item") or {}
+            track_tool(self.active_tools, item, kind == "item.completed", now)
+            if self.active_tools:
+                if self.tool_started is None:
+                    self.tool_started = now
+            elif self.tool_started is not None:
+                self.tool_exec_sec += now - self.tool_started
+                self.tool_started = None
+            if (item_id := item.get("id")) is not None:
+                self.tool_output.observe_item(item_id, item)
+        elif kind in TOOL_OUTPUT_EVENTS:
+            params = event.get("params") or event
+            item_id = params.get("item_id") or params.get("itemId") or params.get("process_id") or params.get("processId")
+            if item_id is not None:
+                self.tool_output.add_delta(item_id, params.get("delta") or params.get("chunk"))
+
+    def result(self, started, finished):
+        tool_exec_sec = self.tool_exec_sec
+        if self.tool_started is not None:
+            tool_exec_sec += finished - self.tool_started
+        metrics = {
+            **self.tokens,
+            "tok_per_sec": generation_speed(self.tokens["output_tokens"], finished - started, tool_exec_sec),
+            "suppressed_output_bytes": self.tool_output.total(),
+        }
+        if (hit_rate := cache_hit_rate(metrics["input_tokens"], metrics["cached_input_tokens"])) is not None:
+            metrics["cache_hit_rate"] = hit_rate
+        return metrics
 
 
 def exec_arguments(codex, home, cwd, role, effort, session, output, schema, *, model=None, readonly=None):
@@ -222,8 +274,7 @@ def main():
             pass
 
     metrics_path = Path(os.environ["BBX_FALLBACK_METRICS"])
-    output_bytes = 0
-    output_tokens = 0
+    measured = _ExecMetrics()
 
     try:
         child_env = child_environment(Path(codex_home))
@@ -249,7 +300,6 @@ def main():
     start_ts = time.monotonic()
     last_progress_ts = start_ts
     consec_net_errs = 0
-    active_tools = {}
     ws_degrade_reported = False
     prev_rollout_size = rollout_offset if rollout_path else -1
     bufs = {"stdout": b"", "stderr": b""}
@@ -334,9 +384,8 @@ def main():
             session_id = reported_sid
             compactions.flush()
 
-    def handle_line(stream_name, line, size):
-        nonlocal last_progress_ts, consec_net_errs, output_bytes, output_tokens, upstream_detail
-        output_bytes += size
+    def handle_line(stream_name, line):
+        nonlocal last_progress_ts, consec_net_errs, upstream_detail
         error = line if stream_name == "stderr" else ""
         info = None
         if stream_name == "stdout":
@@ -345,13 +394,10 @@ def main():
             except ValueError:
                 event = None
             if isinstance(event, dict):
+                measured.observe(event, time.monotonic())
                 kind = event.get("type")
                 if kind == "thread.started":
                     confirm_session(event.get("thread_id"))
-                elif kind == "turn.completed":
-                    output_tokens = (event.get("usage") or {}).get("output_tokens", 0)
-                elif isinstance(kind, str) and kind in ITEM_EVENTS:
-                    track_tool(active_tools, event.get("item") or {}, kind == "item.completed", time.monotonic())
                 elif kind in ("error", "turn.failed"):
                     details = event.get("error") if kind == "turn.failed" else event
                     if isinstance(details, dict):
@@ -378,22 +424,20 @@ def main():
 
 
     def consume(key):
-        nonlocal output_bytes
         sname = key.data
         chunk = os.read(key.fileobj.fileno(), 4096)
         if not chunk:
             if bufs[sname]:
-                handle_line(sname, bufs[sname].decode("utf-8", errors="replace"), len(bufs[sname]))
+                handle_line(sname, bufs[sname].decode("utf-8", errors="replace"))
             sel.unregister(key.fileobj)
             return
         bufs[sname] += chunk
         while b"\n" in bufs[sname]:
             raw_ln, bufs[sname] = bufs[sname].split(b"\n", 1)
-            handle_line(sname, raw_ln.decode("utf-8", errors="replace") + "\n", len(raw_ln) + 1)
+            handle_line(sname, raw_ln.decode("utf-8", errors="replace"))
             if consec_net_errs >= limits["max_consec_net_errs"]:
                 break
         if sname == "stderr" and len(bufs[sname]) > STDERR_PENDING_LIMIT:
-            output_bytes += len(bufs[sname]) - STDERR_PENDING_LIMIT
             bufs[sname] = bufs[sname][-STDERR_PENDING_LIMIT:]
 
 
@@ -405,7 +449,7 @@ def main():
                 anomaly_reason = "upstream_network_errors"
                 break
             check_rollout_heartbeat()
-            deadline, reason = watchdog_deadline(limits, start_ts, last_progress_ts, active_tools)
+            deadline, reason = watchdog_deadline(limits, start_ts, last_progress_ts, measured.active_tools)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 anomaly_reason = reason
@@ -432,6 +476,7 @@ def main():
         anomaly_reason = "turn_failed"
         remember_stderr(error_summary(exc))
     finally:
+        finished_ts = time.monotonic()
         sel.close()
 
     if sid_out_file and session_id and anomaly_reason != "session_id_mismatch":
@@ -457,11 +502,8 @@ def main():
         except (OSError, ValueError) as exc:
             anomaly_reason = anomaly_reason or "turn_failed"
             remember_stderr(error_summary(exc))
-    elapsed = time.monotonic() - start_ts
     metrics = {
-        "output_tokens": output_tokens,
-        "tok_per_sec": round(output_tokens / max(elapsed, 0.001), 2),
-        "suppressed_output_bytes": output_bytes,
+        **measured.result(start_ts, finished_ts),
         "rollout": rollout_path,
         "anomaly_reason": anomaly_reason or ("turn_failed" if rc else ""),
     }
