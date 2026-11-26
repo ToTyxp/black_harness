@@ -11,9 +11,9 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from guards.bbx_cli_spec import is_bbx_help_argv
+from guards.bbx_cli_spec import BBX_SUBCOMMANDS, is_bbx_help_argv, parse_bbx_subcommand_args
 from guards.defaults import MODEL_NAME_PATTERN
-from guards.shell_guard import bbx_command_operands, extract_script_command, trusted_bbx_argv
+from guards.shell_guard import extract_script_command, trusted_bbx_argv
 
 VALID_COMPONENTS = {
     "plugin_hook", "codex_bridge", "worktree", "verify_module", "assemble_candidate",
@@ -203,12 +203,6 @@ def _map_stop_reason_to_enum_action(term_reason: str) -> str:
 
 SCRIPT_COMPONENTS = {
     "bbx.py": "worktree",
-    "codex-bridge.sh": "codex_bridge",
-    "worktree.sh": "worktree",
-    "verify-module.sh": "verify_module",
-    "assemble-candidate.sh": "assemble_candidate",
-    "prepare-candidate.sh": "prepare_candidate",
-    "promote-candidate.sh": "promote_candidate",
     "codex_net_gateway.py": "codex_net_gateway",
     "publish-plugin-release.sh": "publish_release",
 }
@@ -310,18 +304,32 @@ def post_tool_diagnostic(response):
 
 
 def _classify_bbx_command(argv):
-    if is_bbx_help_argv(argv):
+    if len(argv) < 2 or is_bbx_help_argv(argv):
         return "worktree", "run_command"
-    subcommand = argv[1] if len(argv) > 1 else ""
-    options, _ = bbx_command_operands(argv[2:])
-    options = options or {}
+    subcommand = argv[1]
+    spec = BBX_SUBCOMMANDS.get(subcommand)
+    if spec is None:
+        return "worktree", "run_command"
+    options, operands = parse_bbx_subcommand_args(subcommand, argv[2:])
+    required = int(spec.repo) + sum(required for _, required in spec.positionals)
+    maximum = int(spec.repo) + len(spec.positionals)
+    if options is None or not required <= len(operands) <= maximum or any(
+        opt.required and opt.flag not in options for opt in spec.options
+    ):
+        return "worktree", "run_command"
+    groups = {opt.mutex_group for opt in spec.options if opt.mutex_group}
+    if any(
+        sum(opt.mutex_group == group and opt.flag in options for opt in spec.options) != 1
+        for group in groups
+    ):
+        return "worktree", "run_command"
     if subcommand == "run":
-        backend = options.get("--backend", options.get("--model", "codex"))
+        backend = options.get("--backend", "codex")
         tier = options.get("--tier", "sol" if backend == "codex" else backend)
         if backend in ("codex", "sol", "astra") and tier in ("sol", "astra"):
             return "codex_bridge", f"{tier}_worker_run"
-    if subcommand in ("review", "plan-audit", "run-plan-audit"):
-        if subcommand != "review" or options.get("--mode") == "plan-audit" or {"--plan", "--plan-audit"} & options.keys():
+    if subcommand == "review":
+        if options.get("--mode") == "plan-audit":
             return "codex_bridge", "plan_audit_run"
         return "codex_bridge", "reviewer_run"
     if subcommand == "probe":
@@ -356,24 +364,8 @@ def classify_post_tool(
             argv = extract_script_command(cmd, SCRIPT_COMPONENTS)
         if argv:
             comp = SCRIPT_COMPONENTS[argv[0]]
-            subcommand = argv[1] if len(argv) > 1 else ""
             if argv[0] == "bbx.py":
                 comp, act = _classify_bbx_command(argv)
-            elif comp == "codex_bridge":
-                if subcommand in ("run-worker", "resume-worker") and argv[2:3] in (["sol"], ["astra"]):
-                    act = f"{argv[2]}_worker_run"
-                elif subcommand in ("run-reviewer", "resume-reviewer"):
-                    act = "reviewer_run"
-                elif subcommand == "run-plan-audit":
-                    act = "plan_audit_run"
-                elif subcommand == "probe":
-                    act = "pool_probe"
-            elif comp == "worktree":
-                act = {
-                    "child-create": "child_create", "stage-agile": "stage_agile", "land-batch": "land_batch",
-                    "child-merge": "child_merge", "salvage-steps": "salvage_steps",
-                    "recast": "recast_worktree", "land-agile": "agile_land",
-                }.get(subcommand, act)
 
     if rc == 0 and tool_name in DIRECT_EDIT_TOOLS:
         path_arg = str(args.get("Path") or args.get("TargetFile") or "")

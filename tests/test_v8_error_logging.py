@@ -29,7 +29,7 @@ import bbx_codex_pool as pool
 import bbx_ctl
 import bbx_pool_bridge as bridge
 from bbx_schema import set_workspace_autopilot, set_workspace_pause
-from bbx_hook_events import classify_bridge_outcome, classify_post_tool, parse_bbx_json_result, safe_model_name
+from bbx_hook_events import SCRIPT_COMPONENTS, classify_bridge_outcome, classify_post_tool, parse_bbx_json_result, safe_model_name
 from bbx_pool_home import lock_file
 from bbx_pool_rpc import AppServer, RpcError, STDERR_LIMIT, STDERR_LOG, write_stderr_log
 from bbx_pool_turn import Turn
@@ -37,6 +37,7 @@ import codex_net_gateway as gateway
 from guards.defaults import (
     DEFAULT_SOL_MODEL, DEFAULT_WORKSPACE_AUTOPILOT, DEFAULT_WORKSPACE_PAUSED, resolve_entry_autopilot,
 )
+import plugin_hook
 import telemetry_store
 import triage_mailer
 
@@ -900,28 +901,38 @@ class TestHookIntentAndMergeTelemetry(Scratch, unittest.TestCase):
         self.assertTrue(self.sidecar.is_symlink())
         self.assertFalse(external_sidecar.exists())
 
-    def test_successful_merge_uses_only_verified_allowlisted_metadata(self):
-        metrics = {"intent_source_kind": "chief_summarized", "instance_bound": True, "runs_landed": 1,
-                   "runs_unlanded": 0, "reviews_bound": 2, "pending_reentry": False}
-        sha = "a" * 40
-        merge_path = self.repo / ".git" / "bbx" / "merges" / f"{sha}.json"
-        merge_path.parent.mkdir(parents=True)
-        merge_path.write_text(json.dumps({"target_ref": self.target, "verified_sha": sha, "merge_telemetry": {
-            **metrics, "runs_landed": 5, "verified_sha": sha, "path": str(merge_path),
-        }}))
-        data = {"ok": True, "target_ref": self.target, "merge_record": str(merge_path),
-                "merge_telemetry": {"runs_landed": 1, "excerpt": "private approved plan", "target_ref": self.target}}
+    def test_successful_merge_uses_nested_allowlisted_metadata(self):
+        git = ("git", "-C", str(self.repo))
+        commit = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm")
+        for args in (
+            ("symbolic-ref", "HEAD", "refs/heads/main"),
+            (*commit, "Baseline", "--allow-empty"),
+            ("checkout", "-qb", self.branch),
+            (*commit, "Child change", "--allow-empty"),
+            ("checkout", "-q", "main"),
+        ):
+            result = self.run_cli(*git, *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        sha = self.run_cli(*git, "rev-parse", self.target).stdout.strip()
+        result = self.run_cli(sys.executable, "-B", RUNTIME / "bbx.py", "merge-main", self.repo, self.branch, sha)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        data = json.loads(result.stdout)
+        metrics = {"intent_source_kind": "none", "instance_bound": False, "runs_landed": 0,
+                   "runs_unlanded": 0, "reviews_bound": 0, "pending_reentry": False}
+        self.assertEqual(data["merge_telemetry"], metrics)
+
         self.post("merge-main", data, extra=(self.branch, sha))
         self.post("merge-main", data, extra=(self.branch, sha), rc=1)
         self.post("merge-main", data | {"ok": False}, extra=(self.branch, sha))
-        self.post("merge-main", data | {"merge_record": str(merge_path.with_name("unrelated.json"))},
+        self.post("merge-main", data | {"target_ref": "refs/heads/feat/unrelated"}, extra=(self.branch, sha))
+        self.post("merge-main", data | {"reviews_bound": 2, "merge_telemetry": {"runs_landed": 0, "excerpt": "private"}},
                   extra=(self.branch, sha))
-        merged, failure, unsuccessful, unrelated = self.local_events()
+        merged, failure, unsuccessful, unrelated, partial = self.local_events()
         self.assertEqual((merged["action"], merged["merge_telemetry"]), ("child_merge", metrics))
         self.assertEqual(telemetry_store.to_outbound_allowlist_record(merged)["merge_telemetry"], metrics)
-        for event in (failure, unsuccessful):
+        for event in (failure, unsuccessful, unrelated):
             self.assertNotIn("merge_telemetry", event)
-        self.assertEqual(unrelated["merge_telemetry"], {"runs_landed": 1})
+        self.assertEqual(partial["merge_telemetry"], {"runs_landed": 0})
 
     def test_bbx_stdout_parser_requires_one_success_object(self):
         valid = '{"ok":true,"runs_landed":0}'
@@ -959,24 +970,53 @@ class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
             self.assertNotIn(message, json.dumps(outbound))
         self.assertNotIn(str(self.root), json.dumps(outbound))
 
-    def test_bridge_and_worktree_actions_classify_rc_73_separately(self):
+    def test_bbx_bridge_and_worktree_actions_classify_rc_73_separately(self):
         self.assertEqual(classify_bridge_outcome(73, "CODEX_UPSTREAM_TIMEOUT"), (True, "APPROVAL_GRAYZONE_ESCALATION"))
-        for subcommand, action in (
-            ("child-create", "child_create"), ("stage-agile", "stage_agile"), ("land-batch", "land_batch"),
-            ("child-merge", "child_merge"), ("salvage-steps", "salvage_steps"), ("recast", "recast_worktree"),
-            ("land-agile", "agile_land"),
+        for operands, component, action in (
+            ("run checkout batch slice --backend=codex", "codex_bridge", "sol_worker_run"),
+            ("run checkout batch slice --tier astra --backend codex", "codex_bridge", "astra_worker_run"),
+            ("review checkout --prompt prompt.md", "codex_bridge", "reviewer_run"),
+            ("review checkout --prompt=prompt.md --mode=plan-audit", "codex_bridge", "plan_audit_run"),
+            ("probe --backend codex --stats", "codex_bridge", "pool_probe"),
+            ("child-create checkout feat/child", "worktree", "child_create"),
+            ("batch-init checkout --branch feat/child --goal check --slices-file slices.json", "worktree", "batch_init"),
+            ("stage checkout batch slice --cleanup", "worktree", "stage_agile"),
+            ("recast checkout batch slice", "worktree", "recast_worktree"),
+            ("land-batch checkout batch", "worktree", "land_batch"),
+            (f"merge-main checkout feat/child {'a' * 40}", "worktree", "child_merge"),
         ):
             self.assertIn(action, telemetry_store.VALID_ACTIONS)
+            anomaly = "APPROVAL_GRAYZONE_ESCALATION" if component == "codex_bridge" else "GATE_NONZERO_EXIT"
             for rc in (0, 73):
                 with self.subTest(action=action, rc=rc):
-                    cmd = {"CommandLine": f"sh worktree.sh {subcommand} checkout"}
+                    cmd = {"CommandLine": f"python3 -B bbx.py {operands}"}
                     event = classify_post_tool("run_command", cmd, "", rc)
-                    self.assertEqual(event, ("worktree", action, rc, bool(rc), "GATE_NONZERO_EXIT" if rc else "NONE"))
+                    self.assertEqual(event, (component, action, rc, bool(rc), anomaly if rc else "NONE"))
         event_id = bridge.record("reviewer_run", 73, 0, str(self.root), raw_diag="private-approval root")
         event, = self.local_events()
         self.assertEqual(event["event_id"], event_id)
         self.assertEqual(event["anomaly_type"], "APPROVAL_GRAYZONE_ESCALATION")
         self.assert_local_only(event, "private-approval root")
+
+    def test_bbx_malformed_arguments_use_generic_worktree_classification(self):
+        for operands in (
+            "run checkout batch",
+            "run checkout batch slice --stats",
+            "review checkout --mode plan-audit",
+            "probe --backend",
+            "batch-init checkout --branch feat/child --goal check",
+            "batch-init checkout --branch feat/child --goal check --slices '[]' --slices-file slices.json",
+        ):
+            with self.subTest(operands=operands):
+                args = {"CommandLine": f"python3 -B bbx.py {operands}"}
+                self.assertEqual(classify_post_tool("run_command", args, "", 2),
+                                 ("worktree", "run_command", 2, True, "GATE_NONZERO_EXIT"))
+
+    def test_retired_telemetry_wrappers_and_script_attribution_are_absent(self):
+        self.assertFalse(hasattr(telemetry_store, "latest_probe_metrics"))
+        self.assertFalse(hasattr(telemetry_store, "PROBE_NUMBERS"))
+        self.assertFalse(hasattr(plugin_hook, "host_removal"))
+        self.assertEqual(set(SCRIPT_COMPONENTS), {"bbx.py", "codex_net_gateway.py", "publish-plugin-release.sh"})
 
     def test_review_speed_uses_valid_local_model_names(self):
         custom_model = "custom:review-v1"
@@ -1037,6 +1077,7 @@ class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
                 )), expected)
 
     def test_post_tool_fallback_precedence_and_no_success_payload(self):
+        command = "python3 -B bbx.py child-create checkout feat/child"
         for response, rc, error, expected in (
             ({"stderr": "private-stderr", "error": "ignored"}, 2, "", "private-stderr"),
             ({"stderr": " ", "error": "private-error", "output": "ignored"}, 2, "", "private-error"),
@@ -1048,7 +1089,7 @@ class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
         ):
             payload = {"hookEventName": "PostToolUse", "exitCode": rc, "toolResponse": response,
                        "error": error, "cwd": str(self.root), "toolCall": {
-                           "name": "run_command", "args": {"CommandLine": "worktree.sh child-create checkout"},
+                           "name": "run_command", "args": {"CommandLine": command},
                        }}
             process = self.run_cli(sys.executable, "-B", SCRIPTS / "plugin_hook.py", payload=json.dumps(payload))
             self.assertEqual(process.returncode, 0, process.stderr)

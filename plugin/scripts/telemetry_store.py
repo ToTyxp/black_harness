@@ -26,7 +26,7 @@ if RUNTIME_DIR not in sys.path:
     sys.path.insert(0, RUNTIME_DIR)
 
 from bbx_hook_events import (  # noqa: E402
-    PROBE_COUNTERS, PROBE_ENUMS, PROBE_NUMBERS, VALID_ACTIONS, VALID_ANOMALY_TYPES, VALID_COMPONENTS,
+    PROBE_COUNTERS, PROBE_ENUMS, VALID_ACTIONS, VALID_ANOMALY_TYPES, VALID_COMPONENTS,
     canonical_alert_code, compact_line, default_severity, project_merge_telemetry, project_probe_metrics,
     to_outbound_allowlist_record,
 )
@@ -299,23 +299,6 @@ def _read_events(stream):
                 yield event
     except OSError:
         return
-
-
-def latest_probe_metrics(workspace: str = "") -> dict:
-    """Prefer the latest measured turn in this workspace, with a global fallback."""
-    repo_hash = hash_repo(workspace)
-    fallback = {}
-    for _, stream in _event_files(newest_first=True):
-        latest = matching = {}
-        for event in _read_events(stream):
-            if metrics := project_probe_metrics(event.get("metrics")):
-                latest = metrics
-                if event.get("repo_hash") == repo_hash:
-                    matching = metrics
-        if matching or (not workspace and latest):
-            return matching or latest
-        fallback = fallback or latest
-    return fallback
 
 
 def summarize_probe_stats(limit: int = 20) -> dict:

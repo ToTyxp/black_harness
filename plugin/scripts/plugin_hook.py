@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import re
 import stat
-import subprocess as subprocess  # Preserve the pause lookup's subprocess patch point.
 import sys
 from urllib.parse import unquote, urlparse
 from uuid import uuid4
@@ -21,7 +20,6 @@ for source_dir in (PLUGIN_DIR, PLUGIN_DIR / "scripts", PLUGIN_DIR / "runtime"):
         sys.path.insert(0, str(source_dir))
 
 from guards.bbx_cli_spec import parse_bbx_subcommand_args
-from guards.git_fence import HEX40_RE
 from guards.policy import (
     CODEX_SENSITIVE_PATHS, authenticate_session, host_protected_roots,
     is_workspace_autopilot_fast, is_workspace_paused_fast, workspace_config_dir,
@@ -31,7 +29,6 @@ from guards.shell_guard import (
     is_trusted_coordinator_bbx_command, locked_bbx_command_denial,
     path_forms, sensitive_path, trusted_bbx_argv,
 )
-from guards.shell_guard import host_removal as _host_removal
 
 from bbx_hook_events import (
     DIRECT_EDIT_TOOLS, SUBAGENT_READONLY_TOOLS, _map_stop_reason_to_enum_action, classify_post_tool,
@@ -69,10 +66,6 @@ COORDINATOR_AUTO_ALLOW_TOOLS = SUBAGENT_READONLY_TOOLS | DIRECT_EDIT_TOOLS | {
     "ask_question", "search_web", "search_marketplace", "list_plugin_accounts",
     "schedule", "run_workflow", "swarm",
 }
-
-
-def host_removal(path: str, cwd: str) -> bool:
-    return _host_removal(path, cwd, home=os.path.expanduser("~"))
 
 
 def safe_emit(**kwargs) -> None:
@@ -670,24 +663,8 @@ def _bind_pending_intent(payload: dict, repo: Path, target: str, reported_id: ob
             _save_intent_state(path, state, key, {"digest": evidence["digest"], "turn": source.get("turn", "")})
 
 
-def _merge_telemetry(result: dict, repo: Path, target: str, verified: str) -> dict:
-    metrics = project_merge_telemetry(result)
-    metrics.update(project_merge_telemetry(result.get("merge_telemetry")))
-    record_path = result.get("merge_record")
-    if len(metrics) < 6 and isinstance(record_path, str) and HEX40_RE.fullmatch(verified):
-        try:
-            with _metadata_dir(repo, "merges") as (directory, fd):
-                name = f"{verified}.json"
-                if Path(record_path) != directory / name:
-                    return metrics
-                record = json.loads(_read_local_bytes(name, 2**20, dir_fd=fd))
-            if isinstance(record, dict) and record.get("target_ref") == target and record.get("verified_sha") == verified:
-                fallback = project_merge_telemetry(record)
-                fallback.update(project_merge_telemetry(record.get("merge_telemetry")))
-                return {**fallback, **metrics}
-        except (OSError, ValueError, RecursionError):
-            pass
-    return metrics
+def _merge_telemetry(result: dict) -> dict:
+    return project_merge_telemetry(result.get("merge_telemetry"))
 
 
 def _observe_bbx_result(payload: dict, command: str, cwd: str, response: object) -> dict:
@@ -707,11 +684,11 @@ def _observe_bbx_result(payload: dict, command: str, cwd: str, response: object)
     if subcommand == "batch-init" and ("--goal" not in options or
             ("--slices" in options) == ("--slices-file" in options)):
         return {}
-    repo = (Path(cwd) / Path(operands[0]).expanduser()).resolve()
     if subcommand == "merge-main":
         if result.get("target_ref", target) == target:
-            return _merge_telemetry(result, repo, target, operands[2])
+            return _merge_telemetry(result)
         return {}
+    repo = (Path(cwd) / Path(operands[0]).expanduser()).resolve()
     run = result.get("run")
     run = run if subcommand == "batch-init" and isinstance(run, dict) else {}
     if result.get("target_ref", run.get("target_ref")) != target or run.get("target_ref", target) != target:
