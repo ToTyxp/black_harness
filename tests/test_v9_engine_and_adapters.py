@@ -523,6 +523,7 @@ class EngineTests(unittest.TestCase):
         self.wt.mkdir()
         self.db = LedgerFixture()
         resources = self.enterContext(ExitStack())
+        resources.enter_context(patch.object(bbx_git, "RUNS", self.root / "managed"))
         for name in ("append_event", "read_events", "load_run_state", "list_run_ids", "run_lock", "slice_lock",
                      "validate_slice_spec", "run_log_complete_offset"):
             resources.enter_context(patch.object(bbx_ledger, name, autospec=True, side_effect=getattr(self.db, name)))

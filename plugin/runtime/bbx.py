@@ -122,7 +122,8 @@ def _manifest(items):
                 or slice_id.startswith(".") or slice_id.endswith(".lock") or ".." in slice_id
                 or not isinstance(backend, str) or not backend.strip()):
             raise CommandError("batch-init", "INVALID_SLICE", "Invalid slice ID or backend")
-        if slice_id in seen:
+        key = slice_id.casefold()
+        if key in seen:
             raise CommandError("batch-init", "DUPLICATE_SLICE", slice_id)
         fields = {key: value for key, value in item.items() if key not in ("slice_id", "backend")}
         if "spec" in fields:
@@ -130,13 +131,21 @@ def _manifest(items):
                 raise CommandError("batch-init", "AMBIGUOUS_SPEC", slice_id)
             fields = fields["spec"]
         spec, _ = ledger.validate_slice_spec(fields)
-        seen.add(slice_id)
+        seen.add(key)
         manifest.append({"slice_id": slice_id, "backend": backend, "spec": spec})
     return manifest
 
 
 def _child_create(args):
     return git.child_create(args.repo, args.branch)
+
+
+def _check_managed_run_id(repo, run_id):
+    path = git._managed_path(repo, git._repo_runs(repo) / run_id)
+    with suppress(FileNotFoundError):
+        for sibling in path.parent.iterdir():
+            if sibling.name != run_id and sibling.name.casefold() == run_id.casefold():
+                raise CommandError("batch-init", "RUN_ID_CASE_CONFLICT", f"{run_id!r} conflicts with {sibling.name!r}")
 
 
 def _batch_init(args):
@@ -147,8 +156,16 @@ def _batch_init(args):
     else:
         items = _json_arg(args.slices)
     manifest = _manifest(items)
-    run_id = args.run_id or uuid4().hex
-    target_ref = git.branch_ref(repo, args.branch)
+    planned_slices = [item["slice_id"] for item in manifest]
+    run_id = ledger._identifier(args.run_id or uuid4().hex)
+    if run_id.casefold() == "children":
+        raise CommandError("batch-init", "BAD_ID", "Run ID collides with the managed children directory")
+    try:
+        target_ref = git.branch_ref(repo, args.branch)
+        for slice_id in planned_slices:
+            git.branch_ref(repo, f"work/{run_id}/{slice_id}")
+    except SchemaError as exc:
+        raise CommandError("batch-init", exc.code, exc.message) from exc
 
     with ledger.run_lock(repo, run_id):
         events = ledger.read_events(repo, run_id)
@@ -169,11 +186,12 @@ def _batch_init(args):
                 return {"run_id": run_id, "run": run}
             _require_open(run, "batch-init")
         else:
+            _check_managed_run_id(repo, run_id)
             child = git.child_create(repo, args.branch)
             base_sha = child["base_sha"]
             _event(repo, run_id, "run_created", target_ref=target_ref, base_sha=base_sha,
                    instance_id=child["instance_id"], goal=args.goal,
-                   planned_slices=[item["slice_id"] for item in manifest], slice_manifest=manifest)
+                   planned_slices=planned_slices, slice_manifest=manifest)
 
     for item in manifest:
         slice_id = item["slice_id"]

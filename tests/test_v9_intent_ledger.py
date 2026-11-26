@@ -264,6 +264,44 @@ class IntentLedgerTests(core.RepoFixture):
         self.assertEqual(ledger.list_run_ids(self.repo), ["OWNER"])
         self.assertEqual(ledger.read_events(self.repo, "OWNER"), [event])
 
+    def test_batch_init_rejects_invalid_runs_and_slices_before_creating_anything(self):
+        for run_id, slices, reason in (
+            ("children", ["left"], "BAD_ID"),
+            ("CHILDREN", ["left"], "BAD_ID"),
+            ("sprint..2", ["left"], "BAD_BRANCH"),
+            ("valid", ["left", "right."], "BAD_BRANCH"),
+            ("valid", ["Left", "left"], "DUPLICATE_SLICE"),
+        ):
+            with self.subTest(run_id=run_id, slices=slices):
+                result = self.cli("batch-init", "--branch", "feat/intent", "--goal", "deliver",
+                                  "--run-id", run_id, "--slices", json.dumps(slices), ok=False)
+                self.assertEqual(result["reason"], reason)
+                self.assertFalse(ledger.runs_dir(self.repo).exists())
+                self.assertFalse(bbx_git._repo_runs(self.repo).exists())
+                self.assertEqual(core.git(self.repo, "branch", "--list", "feat/intent"), "")
+
+    def test_batch_init_rejects_existing_run_id_aliases_on_reentry(self):
+        args = ("--branch", "feat/intent", "--goal", "deliver", "--slices", '["left"]', "--run-id")
+        original = self.cli("batch-init", *args, "OWNER")
+        existing = self.cli("batch-init", *args, "OWNER")
+        self.assertEqual(existing["run"], original["run"])
+        alias = self.cli("batch-init", *args, "owner", ok=False)
+        self.assertEqual(alias["reason"], "RUN_ID_CASE_CONFLICT")
+        self.assertEqual(ledger.list_run_ids(self.repo), ["OWNER"])
+
+    def test_batch_init_rejects_managed_run_aliases_without_an_existing_ledger(self):
+        directory = bbx_git._repo_runs(self.repo)
+        (directory / "OWNER").mkdir(parents=True)
+        (directory / "OTHER").touch()
+        for run_id in ("owner", "other"):
+            with self.subTest(run_id=run_id):
+                result = self.cli("batch-init", "--branch", "feat/intent", "--goal", "deliver",
+                                  "--run-id", run_id, "--slices", '["left"]', ok=False)
+                self.assertEqual(result["reason"], "RUN_ID_CASE_CONFLICT")
+                self.assertEqual(core.git(self.repo, "branch", "--list", "feat/intent"), "")
+                self.assertEqual(ledger.list_run_ids(self.repo), [])
+        self.assertEqual({path.name for path in directory.iterdir()}, {"OWNER", "OTHER"})
+
     def test_review_records_filter_and_publish_atomically(self):
         record = {"review_id": "review-01", "target_ref": self.ref, "instance_id": "inst_" + "a" * 16}
         path = ledger.write_review_record(self.repo, record)
