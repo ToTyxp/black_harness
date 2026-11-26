@@ -28,8 +28,8 @@ from atlas_interfaces import inspect_workspace_atlas
 import bbx_git as git
 import bbx_ledger as ledger
 from bbx_adapters import DEFAULT_BACKEND, TurnRequest, TurnResult, format_board, probe_backend, run_review, run_turn
+from bbx_git import receipt_git_stat
 from bbx_hook_events import project_merge_telemetry
-from bbx_pool_bridge import receipt_git_stat
 from bbx_pool_home import write_private
 from bbx_schema import (
     MAIN_REF, MODULE_ID_RE, SchemaError, _atomic_write_json, _git_ref_oid, _repo_common_git, _worktree_records,

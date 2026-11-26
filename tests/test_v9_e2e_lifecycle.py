@@ -370,6 +370,14 @@ class SeatbeltLifecycleTests(LifecycleFixture):
 
 
 class GitAndReviewLifecycleTests(LifecycleFixture):
+    def test_receipt_git_stat_reports_a_missing_object(self):
+        stat = self.runtime_json(
+            "import json, sys; from bbx_git import receipt_git_stat; "
+            "repo, base, missing = sys.argv[1:]; print(json.dumps(receipt_git_stat(repo, '', base, missing)))",
+            self.base, "f" * 40,
+        )
+        self.assertEqual(stat, "Git 统计不可用")
+
     def test_step_commit_uses_canonical_round_config(self):
         run_id, name = "step-config", "left"
         state = self.batch(run_id, name)[name]

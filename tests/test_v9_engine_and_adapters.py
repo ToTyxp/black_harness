@@ -54,6 +54,54 @@ SPEC = {
 RECEIPT = {"state": "completed", "summary": "Fixed orders", "assumptions": ["Totals are rounded"]}
 
 
+class ReceiptGitStatTests(unittest.TestCase):
+    def setUp(self):
+        self.workspace = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.step_repo = self.workspace / bbx_git.STEP_DIR
+        self.step_repo.mkdir(parents=True)
+
+    def test_invalid_shas_and_identical_valid_shas_skip_git(self):
+        with patch.object(bbx_git, "_git") as git:
+            for expected, head in (("", ""), (None, TIP), (BASE, "HEAD"), ("g" * 40, TIP), (BASE, TIP[:-1])):
+                with self.subTest(expected=expected, head=head):
+                    self.assertEqual(bbx_git.receipt_git_stat("host", self.workspace, expected, head),
+                                     "Git 统计不可用")
+            self.assertEqual(bbx_git.receipt_git_stat("host", self.workspace, BASE, BASE), "0 files changed")
+            self.assertEqual(bbx_git.receipt_git_stat("host", self.workspace, BASE.upper(), BASE), "0 files changed")
+        git.assert_not_called()
+
+    def test_prefers_host_and_formats_reported_and_omitted_paths(self):
+        output = " src/订单.py | 3 +++\n src/a | b.py | 1 -\n ...\n 6 files changed, 3 insertions(+), 1 deletion(-)\n"
+        with patch.object(bbx_git, "_git", return_value=SimpleNamespace(stdout=output)) as git:
+            self.assertEqual(bbx_git.receipt_git_stat("host", self.workspace, BASE, TIP),
+                             "6 files changed, 3 insertions(+), 1 deletion(-) (src/订单.py, src/a | b.py, …)")
+        git.assert_called_once()
+        self.assertEqual(git.call_args.args[0], "host")
+        self.assertIn(f"{BASE}..{TIP}", git.call_args.args)
+
+    def test_successful_empty_diff_returns_zero_without_retry(self):
+        with patch.object(bbx_git, "_git", return_value=SimpleNamespace(stdout="")) as git:
+            self.assertEqual(bbx_git.receipt_git_stat("host", self.workspace, BASE, TIP), "0 files changed")
+        git.assert_called_once()
+
+    def test_falls_back_to_step_repo_after_host_diff_fails(self):
+        missing = subprocess.CalledProcessError(128, "git diff")
+        output = SimpleNamespace(stdout=" src/order.py | 1 +\n 1 file changed, 1 insertion(+)\n")
+        with patch.object(bbx_git, "_git", side_effect=[missing, output]) as git:
+            self.assertEqual(bbx_git.receipt_git_stat("host", self.workspace, BASE, TIP),
+                             "1 file changed, 1 insertion(+) (src/order.py)")
+        self.assertEqual(git.call_count, 2)
+        self.assertEqual(git.call_args.args[:2], (self.workspace, f"--git-dir={self.step_repo}"))
+
+    def test_unavailable_when_no_diff_attempt_succeeds(self):
+        errors = [subprocess.CalledProcessError(128, "git diff"), OSError("git unavailable")]
+        with patch.object(bbx_git, "_git", side_effect=errors) as git:
+            self.assertEqual(bbx_git.receipt_git_stat("host", self.workspace, BASE, TIP), "Git 统计不可用")
+            self.assertEqual(git.call_count, 2)
+            self.assertEqual(bbx_git.receipt_git_stat("", "", BASE, TIP), "Git 统计不可用")
+            self.assertEqual(git.call_count, 2)
+
+
 class AdaptersTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()

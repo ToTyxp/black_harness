@@ -28,6 +28,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import bbx_ledger as ledger
+from bbx_hook_events import compact_line
 from bbx_pool_home import lock_file, private_dir, read_json
 import bbx_schema as schema
 from guards import git_fence
@@ -41,6 +42,8 @@ RUNS = Path(BBX_RUNS_ROOT).expanduser().resolve()
 RUNTIME = Path(__file__).resolve().parent
 STEP_DIR = ".task-tmp/step-repo.git"
 STEP_REF = "refs/heads/step"
+EMPTY_GIT_STAT = "0 files changed"
+UNAVAILABLE_GIT_STAT = "Git 统计不可用"
 RECAST_PENDING_FILE = ".recast-pending.json"
 RECAST_NOTES_FILE = "recast-notes.md"
 RECAST_NOTES_BACKUP = ".recast-notes-backup"
@@ -75,6 +78,39 @@ def _oid(oid):
     if not isinstance(oid, str) or not schema.HEX40_RE.fullmatch(oid):
         _reject("BAD_SHA", f"Expected a full commit OID, got {oid!r}")
     return oid
+
+
+def receipt_git_stat(repo, workspace, expected, head):
+    """Summarize the round's diff from the host or the worker's step repository."""
+    if not all(isinstance(sha, str) and schema.HEX40_RE.fullmatch(sha.lower()) for sha in (expected, head)):
+        return UNAVAILABLE_GIT_STAT
+    expected, head = expected.lower(), head.lower()
+    if expected == head:
+        return EMPTY_GIT_STAT
+
+    targets = [(repo, ())] if repo else []
+    if workspace:
+        step_repo = Path(workspace).resolve() / STEP_DIR
+        if step_repo.is_dir():
+            targets.append((workspace, (f"--git-dir={step_repo}",)))
+    for cwd, target in targets:
+        try:
+            output = _git(
+                cwd, *target, "-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv",
+                "--no-color", "--no-relative", "--stat=120,80,5", f"{expected}..{head}", "--",
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace",
+            ).stdout
+        except (OSError, subprocess.CalledProcessError):
+            continue
+        if not (lines := output.splitlines()):
+            return EMPTY_GIT_STAT
+        *rows, short = lines
+        files = [line.rsplit(" | ", 1)[0].strip() for line in rows if " | " in line]
+        if any(line.strip() == "..." for line in rows):
+            files.append("…")
+        short = short.strip()
+        return compact_line(f"{short} ({', '.join(files)})" if files else short) or EMPTY_GIT_STAT
+    return UNAVAILABLE_GIT_STAT
 
 
 def _primary(repo):
