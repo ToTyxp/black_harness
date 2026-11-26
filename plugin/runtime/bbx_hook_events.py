@@ -46,6 +46,7 @@ PROBE_ENUMS = {
     "effort": {"low", "medium", "high", "xhigh", "max"},
 }
 MODEL_NAME_RE = re.compile(MODEL_NAME_PATTERN)
+EVENT_ID_PATTERN = r"evt_[0-9]{8}_[a-f0-9]{12}"
 INTENT_SOURCE_KINDS = frozenset({"user_confirmed", "autopilot_accepted", "chief_summarized", "none"})
 MERGE_COUNTERS = ("runs_landed", "runs_unlanded", "reviews_bound")
 MERGE_FLAGS = ("instance_bound", "pending_reentry")
@@ -118,7 +119,7 @@ def to_outbound_allowlist_record(event: dict) -> dict:
         return value if type(value) is int and -(2**63) <= value < 2**63 else 0
 
     projected = {
-        "event_id": pattern("event_id", r"evt_[0-9]{8}_[a-f0-9]{12}"),
+        "event_id": pattern("event_id", EVENT_ID_PATTERN),
         "ts_minute": pattern("ts_minute", r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z"),
         "repo_hash": pattern("repo_hash", r"repo_[a-f0-9]{12}", "unknown"),
         "component": enum("component", VALID_COMPONENTS, "other"),
@@ -222,8 +223,7 @@ def post_tool_exit(response, payload_exit):
     return response.get("exitCode", payload_exit) if isinstance(response, dict) else payload_exit
 
 
-def parse_bbx_json_result(response: object) -> dict:
-    """Decode a single successful BBX stdout object after the caller verifies the invocation."""
+def _decode_bbx_json_result(response: object) -> dict:
     if isinstance(response, dict):
         response = response.get("stdout", response.get("output"))
     if not isinstance(response, str) or len(response) > 2**20:
@@ -232,9 +232,21 @@ def parse_bbx_json_result(response: object) -> dict:
         result = json.loads(response)
     except (ValueError, RecursionError):
         return {}
-    if isinstance(result, dict) and result.get("ok") is True and "help" not in result:
-        return result
-    return {}
+    return result if isinstance(result, dict) else {}
+
+
+def parse_bbx_json_result(response: object) -> dict:
+    """Decode a single successful BBX stdout object after the caller verifies the invocation."""
+    result = _decode_bbx_json_result(response)
+    return result if result.get("ok") is True and "help" not in result else {}
+
+
+def has_bbx_preflight_event(response: object) -> bool:
+    """Recognize the event ID returned by a trusted BBX command's failed preflight."""
+    result = _decode_bbx_json_result(response)
+    event_id = result.get("preflight_event_id")
+    return (result.get("ok") is False and result.get("phase") == "preflight"
+            and isinstance(event_id, str) and re.fullmatch(EVENT_ID_PATTERN, event_id) is not None)
 
 
 def user_message_text(value: object) -> str:

@@ -37,13 +37,13 @@ def fallback(args, home):
 def record(action, rc, elapsed, workspace="", rollout="", metrics=None, err_str="", raw_diag=""):
     is_anomaly, anomaly = classify_bridge_outcome(rc, err_str)
     try:
-        append_event(
+        return append_event(
             component="codex_bridge", action=action, exit_code=rc, is_anomaly=is_anomaly,
             anomaly_type=anomaly, workspace=workspace, codex_rollout=rollout,
             duration_ms=round(elapsed * 1000), metrics=metrics, raw_diag=raw_diag,
         )
     except OSError:
-        pass
+        return None
 
 
 def write_run_anomaly(path, rc, reason):

@@ -258,9 +258,11 @@ def _turn_event(turn):
             receipt = json.loads(turn.raw_text)
         except ValueError:
             receipt = turn.raw_text
+    turn_data = asdict(turn)
+    turn_data.pop("preflight_event_id")
     return {
         "backend": turn.backend, "session_id": turn.session_id, "worker_state": turn.worker_state,
-        "worker_receipt": receipt, "turn": asdict(turn),
+        "worker_receipt": receipt, "turn": turn_data,
     }
 
 
@@ -457,6 +459,8 @@ def _run(args):
 
         board = _round_board(repo, run, state, started, turn, finished["head_sha"])
         result = {"run_id": run_id, **finished, "board": board, "staged": False}
+        if turn.preflight_event_id:
+            result["preflight_event_id"] = turn.preflight_event_id
         if args.auto_stage and finished["ok"]:
             try:
                 staged = _stage_slice(repo, run_id, slice_id, cleanup=True, expected_round=started["round_id"])
@@ -937,6 +941,8 @@ def _review(args):
                       role=args.mode, effort=args.effort, session_id=args.session,
                       **({"model": args.model} if args.model else {}))
     result = asdict(turn)
+    if not turn.preflight_event_id:
+        result.pop("preflight_event_id")
     try:
         status_after = (_git_ref_oid(str(repo), "HEAD"), _review_status(repo))
         after = git.review_tracked_snapshot(repo) if status_after[0] else _review_unborn_patch(repo)

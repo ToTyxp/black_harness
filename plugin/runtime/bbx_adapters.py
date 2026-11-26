@@ -79,6 +79,7 @@ class TurnResult:
     can_retry_salvage: bool = False
     compaction_exhausted: bool = False
     metrics: Dict[str, Any] = field(default_factory=dict)
+    preflight_event_id: Optional[str] = None
 
 
 _RUNTIME = Path(__file__).resolve().parent
@@ -367,10 +368,13 @@ def _codex_turn(req, *, worker):
             result = TurnResult(False, 75, req.backend, req.session_id, phase="preflight",
                                 reason="review_sandbox_failed", detail=str(exc))
         else:
-            record(action, result.exit_code or int(not result.ok), time.monotonic() - start,
-                   req.cwd, rollout, result.metrics, raw_diag=_turn_diagnostic(result, pool_failure))
+            event_id = record(action, result.exit_code or int(not result.ok), time.monotonic() - start,
+                              req.cwd, rollout, result.metrics, raw_diag=_turn_diagnostic(result, pool_failure))
+            if result.phase == "preflight":
+                result.preflight_event_id = event_id
             return result
-    record(action, result.exit_code, time.monotonic() - start, req.cwd, raw_diag=result.reason)
+    result.preflight_event_id = record(action, result.exit_code, time.monotonic() - start,
+                                       req.cwd, raw_diag=result.reason)
     return result
 
 
@@ -452,9 +456,12 @@ def probe_backend(backend: str = DEFAULT_BACKEND, *, include_stats: bool = False
         health["gateway"] = True
         pool = probe_status()
     except _PreflightError as exc:
-        record("pool_probe", exc.exit_code, time.monotonic() - start, raw_diag=exc.reason)
-        return {"ok": False, "backend": backend, "phase": "preflight", "reason": exc.reason,
-                "detail": str(exc), "health": health}
+        event_id = record("pool_probe", exc.exit_code, time.monotonic() - start, raw_diag=exc.reason)
+        result = {"ok": False, "backend": backend, "phase": "preflight", "reason": exc.reason,
+                  "detail": str(exc), "health": health}
+        if event_id:
+            result["preflight_event_id"] = event_id
+        return result
     record("pool_probe", 0, time.monotonic() - start)
     stats = summarize_probe_stats() if include_stats else {}
     return {**stats, "ok": True, "backend": backend, "health": health, "pool": pool}

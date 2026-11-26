@@ -35,7 +35,7 @@ from guards.shell_guard import host_removal as _host_removal
 
 from bbx_hook_events import (
     DIRECT_EDIT_TOOLS, SUBAGENT_READONLY_TOOLS, _map_stop_reason_to_enum_action, classify_post_tool,
-    parse_bbx_json_result, post_tool_diagnostic, post_tool_exit, project_merge_telemetry,
+    has_bbx_preflight_event, parse_bbx_json_result, post_tool_diagnostic, post_tool_exit, project_merge_telemetry,
     transcript_user_entries, user_intent_evidence, user_message_text,
 )
 from bbx_schema import _atomic_write_json, _repo_common_git
@@ -554,11 +554,14 @@ def handle_post_tool_use(payload: dict) -> None:
     response = payload.get("toolResponse")
     reported_exit = post_tool_exit(response, payload.get("exitCode"))
     comp, act, rc, is_anom, atype = classify_post_tool(tool_name, args, err_str, reported_exit, cwd=raw_cwd)
+    command = str(lower_args.get("commandline") or "")
+    if comp == "codex_bridge" and rc == 1 and has_bbx_preflight_event(response):
+        if trusted_bbx_argv(command, raw_cwd)[1:2] in (["run"], ["review"], ["probe"]):
+            emit_json_and_exit({})
     merge_telemetry = None
     if (tool_name == "run_command" and act in ("child_create", "batch_init", "child_merge") and rc == 0
             and not err_str and (reported_exit is None or type(reported_exit) is int)):
         try:
-            command = str(args.get("CommandLine") or args.get("commandline") or "")
             merge_telemetry = _observe_bbx_result(payload, command, raw_cwd, response) or None
         except Exception:
             pass

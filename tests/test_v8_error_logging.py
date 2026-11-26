@@ -38,6 +38,7 @@ from guards.defaults import (
     DEFAULT_SOL_MODEL, DEFAULT_WORKSPACE_AUTOPILOT, DEFAULT_WORKSPACE_PAUSED, resolve_entry_autopilot,
 )
 import telemetry_store
+import triage_mailer
 
 
 class Scratch:
@@ -885,11 +886,22 @@ class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
             if expected:
                 self.assert_local_only(event, expected)
 
-    def review_cli(self, repo, prompt, *options):
+    def bbx_cli(self, *argv):
         output = io.StringIO()
         with redirect_stdout(output):
-            rc = bbx.main(["review", str(repo), "--prompt", str(prompt), *map(str, options)])
+            rc = bbx.main(list(map(str, argv)))
         return rc, json.loads(output.getvalue())
+
+    def review_cli(self, repo, prompt, *options):
+        return self.bbx_cli("review", repo, "--prompt", prompt, *options)
+
+    def post_bbx_result(self, argv, exit_code, result, *, script=RUNTIME / "bbx.py"):
+        command = shlex.join(["python3", "-B", str(script), *map(str, argv)])
+        payload = {"hookEventName": "PostToolUse", "cwd": str(self.root), "exitCode": exit_code,
+                   "toolCall": {"name": "run_command", "args": {"CommandLine": command}},
+                   "toolResponse": {"stdout": json.dumps(result)}}
+        process = self.run_cli(sys.executable, "-B", SCRIPTS / "plugin_hook.py", payload=json.dumps(payload))
+        self.assertEqual((process.returncode, process.stdout.strip()), (0, "{}"), process.stderr)
 
     def init_review_repo(self):
         repo = self.root / "repo"
@@ -897,36 +909,60 @@ class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
         tracked, prompt = repo / "tracked.txt", self.root / "prompt.md"
         tracked.write_text("original\n")
         prompt.write_text("Review the tracked file.")
-        for args in (("init", "--template="), ("add", tracked.name),
+        for args in (("init", "-b", "main", "--template="), ("add", tracked.name),
                      ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
                       "commit", "-qm", "Baseline")):
             result = self.run_cli("git", "-C", str(repo), *args)
             self.assertEqual(result.returncode, 0, result.stderr)
         return repo, tracked, prompt
 
-    def test_v9_logs_worker_reviewer_and_plan_preflight(self):
+    def test_v9_preflight_opens_one_ticket_per_failure(self):
         repo, _, prompt = self.init_review_repo()
-        worker = self.root / "worker"
-        worker.mkdir()
         executable = self.script("codex", "raise SystemExit(0)\n")
         failure = adapters._PreflightError("gateway_preflight_failed", "private-preflight-root")
+        spec = {"slice_id": "test", "intent": "Check", "objective": "Check", "verify_cmd": "true",
+                "scope": {"allowed": ["tracked.txt"], "protected": []}, "context_refs": []}
+        set_workspace_pause(str(self.root), False)
         with (patch.dict(os.environ, CODEX_BIN=str(executable)),
+              patch.object(bbx.git, "RUNS", self.root / "managed"),
               patch.object(adapters, "_gateway_preflight", side_effect=failure),
               patch.object(adapters.bbx_codex_pool, "run_request") as dispatch):
-            turn = adapters.run_turn(adapters.TurnRequest("codex", "sol", str(worker), str(repo), "Check"))
-            self.assertEqual((turn.ok, turn.phase, turn.exit_code), (False, "preflight", 75))
-            self.assertEqual(turn.detail, "private-preflight-root")
-            for role in ("reviewer", "plan-audit"):
-                with self.subTest(role=role):
-                    rc, outcome = self.review_cli(repo, prompt, "--mode", role)
-                    self.assertEqual((rc, outcome["phase"], outcome["exit_code"]), (1, "preflight", 75))
-                    self.assertEqual(outcome["detail"], "private-preflight-root")
+            rc, batch = self.bbx_cli("batch-init", repo, "--branch", "feat/test", "--goal", "Check",
+                                     "--slices", json.dumps([spec]))
+            self.assertEqual(rc, 0, batch)
+            commands = (("run", repo, batch["run_id"], "test"), ("review", repo, "--prompt", prompt),
+                        ("review", repo, "--prompt", prompt, "--mode", "plan-audit"), ("probe",))
+            for argv in commands:
+                with self.subTest(argv=argv):
+                    rc, outcome = self.bbx_cli(*argv)
+                    self.assertEqual((rc, outcome["phase"], outcome["detail"]),
+                                     (1, "preflight", "private-preflight-root"))
+                    self.assertEqual(outcome["preflight_event_id"], self.local_events()[-1]["event_id"])
+                    self.post_bbx_result(argv, rc, outcome)
             dispatch.assert_not_called()
         events = self.local_events()
         self.assertEqual([(e["action"], e["exit_code"]) for e in events],
-                         [("sol_worker_run", 75), ("reviewer_run", 75), ("plan_audit_run", 75)])
+                         [("sol_worker_run", 75), ("reviewer_run", 75), ("plan_audit_run", 75), ("pool_probe", 75)])
+        tickets = triage_mailer.build_verified_tickets(events, [])
+        self.assertCountEqual([ticket["event_ids"] for ticket in tickets], [[e["event_id"]] for e in events])
         for event in events:
             self.assert_local_only(event, "gateway_preflight_failed")
+
+    def test_post_tool_keeps_unrecorded_and_untrusted_preflight_anomalies(self):
+        set_workspace_pause(str(self.root), False)
+        args = ("probe",)
+        with (patch.object(adapters, "_codex_executable", side_effect=adapters._PreflightError("test", "test")),
+              patch.object(bridge, "append_event", side_effect=OSError("write failed"))):
+            rc, result = self.bbx_cli(*args)
+        self.assertEqual(rc, 1)
+        self.assertNotIn("preflight_event_id", result)
+        self.post_bbx_result(args, rc, result)
+
+        script = self.root / "bbx.py"
+        script.touch()
+        self.post_bbx_result(args, rc, {**result, "preflight_event_id": self.local_events()[0]["event_id"]}, script=script)
+        self.assertEqual([(e["action"], e["exit_code"], e["is_anomaly"]) for e in self.local_events()],
+                         [("pool_probe", 1, True), ("pool_probe", 1, True)])
 
     def test_v9_review_warns_on_concurrent_tracked_change_and_preserves_output(self):
         repo, tracked, prompt = self.init_review_repo()
