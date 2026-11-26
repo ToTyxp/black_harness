@@ -5,17 +5,21 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "plugin"))
+PLUGIN = ROOT / "plugin"
+sys.path[:0] = [str(PLUGIN), str(PLUGIN / "runtime")]
 
+import bbx_pool_turn
 from guards import defaults
 
 
 PROMPTS = {
     "charter": "plugin/rules/GEMINI.md",
     "workflows": "plugin/rules/WORKFLOWS.md",
+    "repo_hygiene": "plugin/rules/REPO_HYGIENE.md",
     "lead": "plugin/agents/bbx-squad-lead.md",
     "worker": "plugin/runtime/prompts/WORKER_AGENTS.md",
     "plan": "plugin/skills/bbx-plan-max/SKILL.md",
+    "reviewer": "plugin/runtime/prompts/REVIEWER_PROMPT.md",
     "code_review": "plugin/runtime/prompts/CODE_REVIEW_PROMPT.md",
 }
 
@@ -36,8 +40,23 @@ class V9PromptContractTests(unittest.TestCase):
         )
         for name, doc in self.docs.items():
             with self.subTest(prompt=PROMPTS[name]):
-                self.assertIn("V9.0", doc)
+                title = next((line for line in doc.splitlines() if line.startswith("# ")), "")
+                self.assertRegex(title, r"\bV9\.0\b")
+                self.assertNotRegex(title, r"\bV(?:7\.2|8\.0)\b")
                 self.assertEqual([token for token in legacy if token in doc], [])
+
+    def test_loaded_prompt_titles_use_v9(self):
+        for role, readonly, prompt in (
+            ("plan-audit", True, "reviewer"),
+            ("reviewer", False, "code_review"),
+            ("sol", False, "worker"),
+            ("astra", False, "worker"),
+        ):
+            with self.subTest(role=role, readonly=readonly):
+                title = bbx_pool_turn.instructions(readonly=readonly, role=role).partition("\n")[0]
+                self.assertRegex(title, r"\bV9\.0\b")
+                self.assertNotRegex(title, r"\bV(?:7\.2|8\.0)\b")
+                self.assertEqual(title, self.docs[prompt].partition("\n")[0])
 
     def test_workflows_publish_frozen_cli_command_templates(self):
         for command in (
