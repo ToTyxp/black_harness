@@ -78,11 +78,12 @@ def review_turn(*, backend, repo_dir, prompt_text, role, effort, session_id, edi
     return TurnResult(True, 0, backend, session_id, raw_text=REVIEW_OUTPUT)
 
 
-def isolated_review_turn(request, worker, config, executable, home):
+def isolated_review_turn(request, worker, config, executable, home, model=None, service_tier=None):
     from bbx_adapters import TurnResult
 
     cwd = Path(request.cwd)
     assert not worker and request.tier == "reviewer" and request.model == "sol"
+    assert model and service_tier == "ultrafast"
     assert cwd != Path(request.repo) and cwd.parent.name.startswith("bbx-review-")
     assert not (cwd / ".task-tmp").exists()
 
@@ -103,7 +104,7 @@ def isolated_review_turn(request, worker, config, executable, home):
     probe.chmod(0o500)
     (cwd / "src/left.txt").write_text("changed only in review\n")
     git("add", "src/left.txt")
-    return TurnResult(True, 0, request.backend, raw_text=str(cwd)), ""
+    return TurnResult(True, 0, request.backend, raw_text=str(cwd)), "", None
 
 
 def model_fixture_main(argv):
