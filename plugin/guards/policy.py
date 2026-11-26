@@ -142,6 +142,12 @@ def workspace_config_dir() -> str:
     return os.path.realpath(os.path.expanduser(cfg_override or BBX_CONFIG_ROOT))
 
 
+def workspace_log_dir() -> str:
+    """Resolve the workspace log directory without creating it."""
+    override = os.environ.get("CODEX_BLACKBOX_LOG_DIR", "").strip()
+    return os.path.abspath(os.path.expanduser(override or BBX_LOG_ROOT))
+
+
 def read_workspace_state(path: str) -> dict:
     """Read one atomic snapshot and validate its envelope and entries."""
     try:

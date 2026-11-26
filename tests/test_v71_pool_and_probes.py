@@ -30,9 +30,9 @@ from bbx_pool_policy import SessionState, session_busy_lock
 from bbx_pool_rpc import AppServer
 from bbx_pool_turn import Turn
 from guards.defaults import RELEASE_EXECUTABLE_FILES, RELEASE_REQUIRED_FILES, RELEASE_RULE_FILES
-from guards.policy import REVIEW_SANDBOX_PREFIX
+from guards.policy import BBX_LOG_ROOT, REVIEW_SANDBOX_PREFIX, workspace_log_dir
 from guards.pool_approval import ApprovalPolicy, operation
-from telemetry_store import to_outbound_allowlist_record
+from telemetry_store import get_log_dir, to_outbound_allowlist_record
 
 POOL_LAUNCHER = """
 from contextlib import suppress
@@ -1535,6 +1535,19 @@ class TestSocketProbe(unittest.TestCase):
 
 
 class TestTelemetryClassification(unittest.TestCase):
+    def test_telemetry_log_dir_matches_workspace_policy(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        logs = root / "logs"
+        for override, expected in (
+            ("  ", os.path.expanduser(BBX_LOG_ROOT)),
+            (f"  {logs}  ", str(logs)),
+            (os.path.relpath(logs), str(logs)),
+        ):
+            with self.subTest(override=override), patch.dict(os.environ, CODEX_BLACKBOX_LOG_DIR=override):
+                self.assertEqual(workspace_log_dir(), expected)
+                self.assertEqual(get_log_dir(), expected)
+        self.assertFalse(logs.exists())
+
     def test_bridge_outcomes_match_hook_events(self):
         bridge = 'TAG="audit run" env TAG2=verify sh "/opt/BBX Plugin/codex-bridge.sh"'
         cases = (

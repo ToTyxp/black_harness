@@ -30,12 +30,11 @@ from bbx_hook_events import (  # noqa: E402
     canonical_alert_code, compact_line, default_severity, project_merge_telemetry, project_probe_metrics,
     to_outbound_allowlist_record,
 )
-from guards.policy import BBX_LOG_ROOT  # noqa: E402
+from guards.policy import workspace_log_dir  # noqa: E402
 
 
 def get_log_dir() -> str:
-    override = os.environ.get("CODEX_BLACKBOX_LOG_DIR", "").strip()
-    return os.path.abspath(os.path.expanduser(override or BBX_LOG_ROOT))
+    return workspace_log_dir()
 
 
 def ensure_private_dir(path: str) -> None:
