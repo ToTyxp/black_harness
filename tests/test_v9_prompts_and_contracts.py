@@ -25,6 +25,13 @@ PROMPTS = {
 }
 
 
+def command_examples(markdown):
+    return "\n".join(re.findall(
+        r"^[ \t]*```(?:bash|sh|text)[ \t]*\n(.*?)^[ \t]*```[ \t]*$",
+        markdown, re.MULTILINE | re.DOTALL,
+    ))
+
+
 class V9PromptContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -32,6 +39,14 @@ class V9PromptContractTests(unittest.TestCase):
             name: (ROOT / path).read_text(encoding="utf-8")
             for name, path in PROMPTS.items()
         }
+
+    def section(self, name, heading):
+        match = re.search(
+            rf"^## {re.escape(heading)}[^\n]*\n(.*?)(?=^## |\Z)",
+            self.docs[name], re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(match, f"Missing section {heading!r} in {PROMPTS[name]}")
+        return match.group(1)
 
     def test_prompts_drop_legacy_entry_points_and_envelopes(self):
         legacy = (
@@ -60,68 +75,92 @@ class V9PromptContractTests(unittest.TestCase):
                 self.assertEqual(title, self.docs[prompt].partition("\n")[0])
 
     def test_workflows_publish_frozen_cli_command_templates(self):
-        for command in (
-            "child-create <repo> feat/<slug>",
-            'batch-init <repo> --branch feat/<slug> --goal "<goal>" --slices-file <slices_file>',
-            "run <repo> <run_id> <slice_id> --auto-stage",
-            "land-batch <repo> <run_id> --cleanup",
-            "merge-main <repo> feat/<slug> <verified_sha> --cleanup",
-            "review <repo> --mode reviewer --prompt <review_prompt> --out <review_out>",
-            "probe --backend codex --stats",
-            "status <repo> <run_id>",
+        for section, commands in (
+            ("2. ", (
+                "child-create <repo> feat/<slug>",
+                'batch-init <repo> --branch feat/<slug> --goal "<goal>" --slices-file <slices_file>',
+                "run <repo> <run_id> <slice_id> --auto-stage",
+            )),
+            ("3. ", ("status <repo> <run_id>", "probe --backend codex --stats")),
+            ("4. ", (
+                "land-batch <repo> <run_id> --cleanup",
+                "merge-main <repo> feat/<slug> <verified_sha> --cleanup",
+            )),
+            ("5. ", ("review <repo> --mode reviewer --prompt <review_prompt> --out <review_out>",)),
         ):
-            with self.subTest(command=command):
-                self.assertIn(f"bbx.py {command}", self.docs["workflows"])
+            with self.subTest(section=section):
+                examples = command_examples(self.section("workflows", section))
+                positions = []
+                for command in commands:
+                    template = f"bbx.py {command}"
+                    self.assertIn(template, examples)
+                    positions.append(examples.index(template))
+                self.assertEqual(positions, sorted(positions), "CLI examples must follow execution order")
+
+    def test_plan_publishes_read_only_review_command_template(self):
         self.assertIn(
             "bbx.py review <repo> --mode plan-audit --prompt <plan> --out <out> --effort <level>",
-            self.docs["plan"],
+            command_examples(self.docs["plan"]),
         )
 
     def test_optimistic_dispatch_requires_one_batch_approval_and_real_verification(self):
-        steps = (
-            "child-create", "batch-init", "--auto-stage", "SPEC_INCOMPLETE", "land-batch", "merge-main",
+        dispatch = self.section("workflows", "2. ")
+        for token in ("`scope.allowed`", "`scope.protected`", "`context_refs`", "`allow`", "`staged_oid`"):
+            self.assertIn(token, dispatch)
+        self.assertRegex(
+            dispatch,
+            r"`verify_cmd`[^\n]+一次\s*`ask`[^\n]+用户[^\n]*批准[^\n]+`batch-init`[^\n]+冻结",
         )
-        controls = ("一次 `ask`", "verify_cmd", "`allow`", "git_fence", "sandbox-exec", "bbx-squad-lead", "verified_sha")
-        for name in ("charter", "workflows", "plan"):
-            doc = self.docs[name]
+        self.assertRegex(
+            dispatch, r"`git_fence`[^\n]+`sandbox-exec`[^\n]+冻结的\s*`verify_cmd`[^\n]+`staged_oid`",
+        )
+        recovery = self.section("workflows", "3. ")
+        self.assertRegex(recovery, r"`SPEC_INCOMPLETE`[^\n]+`bbx-squad-lead`")
+        self.assertRegex(recovery, r"人工\s*`ask`[^\n]+确认")
+        self.assertIn(
+            "bbx.py update-spec <repo> <run_id> <slice_id> --patch", command_examples(recovery),
+        )
+        landing = self.section("workflows", "4. ")
+        self.assertRegex(landing, r"`staged_oid`[^\n]+禁止提前合流[^\n]+`land-batch`")
+        self.assertRegex(
+            landing, r"用户确认\s*`verified_sha`[^\n]+获批后[^\n]+快进[\s\S]*?bbx\.py merge-main",
+        )
+
+    def test_entrypoints_reference_runbook_and_require_batch_and_merge_approval(self):
+        for name, heading in (("charter", "3. "), ("plan", "核验后派工")):
             with self.subTest(prompt=PROMPTS[name]):
-                for token in (*steps, *controls):
-                    self.assertTrue(token in doc, f"Missing OCC contract term {token!r}")
-                positions = [doc.index(step) for step in steps]
-                self.assertEqual(positions, sorted(positions), "OCC steps must appear in execution order")
-                self.assertLess(doc.index("git_fence"), doc.index("sandbox-exec"))
+                delivery = self.section(name, heading)
+                self.assertIn("`WORKFLOWS.md`", delivery)
+                self.assertRegex(
+                    delivery,
+                    r"(?m)^(?=[^\n]*`verify_cmd`)(?=[^\n]*一次\s*`ask`)"
+                    r"[^\n]*用户[^\n]*(?:批准|确认|同意)[^\n]*`bbx\.py batch-init`[^\n]*(?:冻结|锁定)",
+                )
+                self.assertRegex(
+                    delivery,
+                    r"用户\s*(?:明确\s*)?(?:确认|批准|同意)\s*`verified_sha`[^\n]*"
+                    r"(?:获批|确认|同意)后[^\n]*`bbx\.py merge-main`",
+                )
 
     def test_batch_acceptance_is_proportionate_to_the_changes(self):
-        principle = "影响面决定验收范围，仓库门禁决定执行方式"
-        full_repo_triggers = (
-            "改动全局依赖或锁文件、构建或工具链配置、测试框架配置、核心运行时基础设施，"
-            "或影响面无法按模块或调用方收敛"
+        landing = self.section("workflows", "4. ")
+        for token in (
+            "影响面决定验收范围，仓库门禁决定执行方式",
+            "在最终子分支 HEAD 验收，同时符合多档判据时选覆盖范围最大的一档",
+            "高风险批次加一次整批 `bbx.py review`",
+            "整批基线通过验收后，审查修正或后续局部补丁只重跑本次修补的增量 diff 所影响的测试",
+        ):
+            self.assertIn(token, landing)
+        self.assertNotRegex(
+            landing,
+            r"(?:顶层公共守卫|多切片合流)(?:时)?[，、 ]*(?:均|一律|都|必须|须|要|需|应)*"
+            r"(?:跑|运行|执行|做)?全仓",
         )
-        for name in ("charter", "workflows"):
-            doc = self.docs[name]
-            with self.subTest(prompt=PROMPTS[name]):
-                self.assertIn("按变更面做相称验收", doc)
-                self.assertIn(principle, doc)
-                self.assertIn("高风险批次加一次整批 `bbx.py review`", doc)
-                self.assertIn(
-                    "整批基线通过验收后，审查修正或后续局部补丁只重跑本次修补的增量 diff 所影响的测试",
-                    doc,
-                )
-                self.assertNotRegex(
-                    doc,
-                    r"(?:顶层公共守卫|多切片合流)(?:时)?[，、 ]*(?:均|一律|都|必须|须|要|需|应)*"
-                    r"(?:跑|运行|执行|做)?全仓",
-                )
-                after_merge = doc.partition("bbx.py merge-main")[2]
-                self.assertRegex(
-                    after_merge,
-                    r"`git rebase main`[^\n]+解决冲突后按更新后的变更面[^\n]*在最终 HEAD 重跑相称验收"
-                    r"[^\n]+核对主干漂移[^\n]+总结[^\n]+请用户确认新的 `verified_sha`",
-                )
-
-        workflows = self.docs["workflows"]
-        self.assertIn("在最终子分支 HEAD 验收，同时符合多档判据时选覆盖范围最大的一档", workflows)
-        self.assertRegex(workflows, r"`git rebase main`[^\n]+与主干新提交的重叠影响[^\n]+重跑相称验收")
+        self.assertRegex(
+            landing,
+            r"`git rebase main`[^\n]+与主干新提交的重叠影响[^\n]+在最终 HEAD 重跑相称验收"
+            r"[^\n]+核对主干漂移[^\n]+总结[^\n]+请用户确认新的\s*`verified_sha`",
+        )
         tiers = (
             ("第一档（局部 / 增量验收）", (
                 "局部改动", "未触及跨子域契约", "单切片或多切片合流",
@@ -134,25 +173,16 @@ class V9PromptContractTests(unittest.TestCase):
                 "仅运行受影响子域与上游调用方的相关单测、类型检查、门禁、构建和适用的 E2E",
             )),
             ("第三档（全仓验收）", (
-                f"仅在{full_repo_triggers}时，运行全仓单测、门禁、构建和适用的 E2E",
+                "全局依赖或锁文件", "构建或工具链配置", "测试框架配置", "核心运行时基础设施",
+                "影响面无法按模块或调用方收敛", "运行全仓单测、门禁、构建和适用的 E2E",
                 "即使仓库提供增量门禁，也须升级到全仓覆盖",
             )),
         )
         for title, tokens in tiers:
             with self.subTest(tier=title):
-                rule = next((line for line in workflows.splitlines() if title in line), "")
+                rule = next((line for line in landing.splitlines() if title in line), "")
                 for token in tokens:
                     self.assertIn(token, rule)
-
-        charter = self.docs["charter"]
-        self.assertIn(f"{principle}，完整判据见 `WORKFLOWS.md`", charter)
-        self.assertIn("局部改动走增量验收", charter)
-        self.assertIn(
-            "共享契约、公共目录、守卫模块或跨模块改动，能界定实际调用方和受影响测试时，"
-            "验收受影响子域与上游调用方",
-            charter,
-        )
-        self.assertIn(f"仅在{full_repo_triggers}时跑全仓", charter)
 
     def test_code_review_verification_follows_the_reviewed_diff(self):
         review = self.docs["code_review"]
@@ -165,40 +195,43 @@ class V9PromptContractTests(unittest.TestCase):
         ):
             self.assertIn(token, rule)
 
-    def test_plan_delegates_batch_acceptance_to_workflows(self):
-        plan = self.docs["plan"]
-        step = next((line for line in plan.splitlines() if line.startswith("3. 全批")), "")
-        for token in ("`bbx.py land-batch`", "`WORKFLOWS.md`", "变更面做相称验收", "核对主干漂移"):
-            self.assertIn(token, step)
-
     def test_planning_stays_read_only_until_explicit_release(self):
-        for name in ("charter", "workflows", "plan"):
-            doc = self.docs[name]
+        planning = self.section("workflows", "1. ")
+        gate = next((paragraph for paragraph in planning.split("\n\n") if "`Proceed`" in paragraph), "")
+        for token in (
+            "`/grill-me`", "`/plan`", "`/bbx-plan-max`", "只读规划态",
+            "RequestFeedback: true", "等待用户明确放行", "明确下达开工指令",
+            "回答完提问", "认可设计方向", "建子工作区", "改代码", "派工",
+        ):
+            self.assertIn(token, gate)
+        for token in ("`/learn`", "LEARNINGS.md", "TODO.md", "IDEAS.md", ".git/info/exclude", "AGENTS.md"):
+            self.assertIn(token, planning)
+        self.assertIn("`GEMINI.md`", planning)
+
+        for name, heading in (("charter", "2. "), ("plan", "核验后派工")):
             with self.subTest(prompt=PROMPTS[name]):
-                gate = next(
-                    (paragraph for paragraph in doc.split("\n\n") if "`Proceed`" in paragraph), ""
-                )
-                for token in (
-                    "`/grill-me`", "`/plan`", "`/bbx-plan-max`", "只读规划态",
-                    "RequestFeedback: true", "等待用户明确放行", "明确下达开工指令",
-                    "回答完提问", "认可设计方向", "建子工作区", "改代码",
-                ):
-                    self.assertIn(token, gate)
-                self.assertRegex(gate, r"派(?:工|编队)")
-                for token in ("`/learn`", "LEARNINGS.md", "TODO.md", "IDEAS.md", ".git/info/exclude", "AGENTS.md"):
-                    self.assertIn(token, doc)
+                entrypoint = self.section(name, heading)
+                self.assertIn("RequestFeedback: true", entrypoint)
+                self.assertRegex(entrypoint, r"(?:等|待)[^\n]*用户[^\n]*放行[^\n]*`Proceed`")
 
     def test_reviews_and_autopilot_use_the_v9_contracts(self):
-        for name in ("charter", "workflows"):
-            doc = self.docs[name]
-            with self.subTest(prompt=PROMPTS[name]):
-                for token in (
-                    "`plan-audit`", "只读计划核验", "`reviewer`", "一次性隔离副本", "盒内子代理",
-                    "--model <astra|sol|model>", "Issue 卡片", "Horizon Tradeoffs", "bbx.py atlas",
-                    "立方案或拆片前", "跨盒复用提问不挂 `(Recommended)`", "严禁自动强推可执行复用",
-                    "/bbx-auto", "首尾双锚点", "verified_sha", "/bbx-map", "ARCHITECTURE.md",
-                ):
-                    self.assertIn(token, doc)
+        for section, tokens in (
+            ("1. ", (
+                "/bbx-auto", "首尾双锚点", "verified_sha", "bbx.py atlas",
+                "立方案或拆片前", "跨盒复用提问不挂 `(Recommended)`", "严禁自动强推可执行复用",
+            )),
+            ("5. ", (
+                "`plan-audit`", "只读计划核验", "`reviewer`", "一次性隔离副本", "盒内子代理",
+                "--model <astra|sol|model>", "Issue 卡片", "Horizon Tradeoffs",
+            )),
+            ("6. ", ("/bbx-map", "ARCHITECTURE.md", "--diagnose", "--refresh")),
+        ):
+            with self.subTest(section=section):
+                for token in tokens:
+                    self.assertIn(token, self.section("workflows", section))
+        self.assertIn("`WORKFLOWS.md`", self.section("charter", "4. "))
+        self.assertIn("`guards/defaults.py`", self.section("charter", "2. "))
+        self.assertIn("`GEMINI.md`", self.section("plan", "核验后派工"))
 
     def test_workspace_and_runtime_defaults_are_exposed(self):
         self.assertIs(defaults.resolve_entry_autopilot({}), defaults.DEFAULT_WORKSPACE_AUTOPILOT)
@@ -224,18 +257,36 @@ class V9PromptContractTests(unittest.TestCase):
 
     def test_new_slash_skills_are_registered_and_use_the_public_cli(self):
         manifest = json.loads((ROOT / "plugin/plugin.json").read_text(encoding="utf-8"))
-        actions = {
-            "bbx-auto": ('bbx.py autopilot "<workspace>" --state <toggle|on|off|status>',),
-            "bbx-map": ('bbx.py atlas "<workspace>" --diagnose', '等待用户',
-                        'bbx.py atlas "<workspace>" --refresh', 'bbx_ctl.py render-ui', '<agent-embed'),
-        }
-        for name, steps in actions.items():
+        skills = {}
+        for name in ("bbx-auto", "bbx-map"):
             with self.subTest(skill=name):
                 self.assertTrue(any(prompt.split()[0] == f"/{name}" for prompt in manifest["suggestedPrompts"]))
                 skill = (ROOT / "plugin/skills" / name / "SKILL.md").read_text(encoding="utf-8")
                 self.assertRegex(skill, rf"\A---\nname: {name}\ndescription: >-\n(?:  [^\n]+\n)+---\n")
-                positions = [skill.index(step) for step in steps]
-                self.assertEqual(positions, sorted(positions))
+                skills[name] = skill
+
+        auto = skills["bbx-auto"]
+        self.assertIn('bbx.py autopilot "<workspace>" --state <toggle|on|off|status>', command_examples(auto))
+        self.assertRegex(auto, r"`merge-main`[^\n]*用户[^\n]*(?:确认|批准)\s*`verified_sha`")
+        self.assertRegex(auto, r"(?:等|待)用户[^\n]*`Proceed`")
+        self.assertIn("`/bbx-panel`", auto)
+
+        bbx_map = skills["bbx-map"]
+        diagnose = 'bbx.py atlas "<workspace>" --diagnose'
+        refresh = 'bbx.py atlas "<workspace>" --refresh'
+        steps = re.split(r"(?m)^\d+\. ", bbx_map)[1:]
+        self.assertGreaterEqual(len(steps), 4)
+        diagnose_step, approval_step, refresh_step, display_step = steps[:4]
+        self.assertIn(diagnose, command_examples(diagnose_step))
+        self.assertRegex(
+            approval_step, r"`\(Recommended\)`[^\n]*(?:等|待)用户[^\n]*(?:确认|批准)[^\n]*`ARCHITECTURE\.md`",
+        )
+        examples = command_examples(refresh_step)
+        self.assertIn(refresh, examples)
+        self.assertIn("bbx_ctl.py render-ui", examples)
+        self.assertLess(examples.index(refresh), examples.index("bbx_ctl.py render-ui"))
+        self.assertIn("<agent-embed", display_step)
+
         panel = (ROOT / "plugin/skills/bbx-panel/SKILL.md").read_text(encoding="utf-8")
         self.assertIn("Autopilot", panel)
         self.assertIn("/bbx-auto", panel)
@@ -248,36 +299,19 @@ class V9PromptContractTests(unittest.TestCase):
             self.assertNotRegex(doc, r"`scan`|/bbx-panel\s+scan\b|巡检异常日志|\bscan\b")
 
     def test_direct_edits_stay_in_workspace_and_reserve_child_wt_for_codex_squads(self):
-        charter = self.docs["charter"]
-        workflows = self.docs["workflows"]
-        plan = self.docs["plan"]
-        bbx_map = (ROOT / "plugin/skills/bbx-map/SKILL.md").read_text(encoding="utf-8")
-        bbx_auto = (ROOT / "plugin/skills/bbx-auto/SKILL.md").read_text(encoding="utf-8")
-
-        for doc in (charter, workflows):
-            self.assertNotIn("至多两个文件", doc)
-            self.assertNotIn("所有直接改动在独立子工作区完成", doc)
-            for token in (
-                "不建子工作区",
-                "不自动",
-                "不挂 `(Recommended)`",
-                "批准按当前方案启动 Codex 编队",
-                "零切片子工作区",
-                "自动创建或复用子工作区并冻结基线",
-                "DIRTY_OR_MOVED_WORKTREE",
-                "保留现场等对方收尾后重试同一 `verified_sha`",
-                "原地同步精简的 `ARCHITECTURE.md`",
-            ):
-                with self.subTest(token=token):
-                    self.assertIn(token, doc)
-
-        self.assertIn("主控原地直改", plan)
-        self.assertIn("自动创建或复用子工作区并冻结批次", plan)
-        self.assertIn("原地同步精简的 `ARCHITECTURE.md`", bbx_map)
-        self.assertIn("不建子工作区", bbx_map)
-        self.assertNotIn("在独立子工作区同步精简的 `ARCHITECTURE.md`", bbx_map)
-        self.assertIn("经子分支 `merge-main` 合入主干的交付", bbx_auto)
-        self.assertIn("均不挂 `(Recommended)`", bbx_auto)
+        intro = self.docs["workflows"].partition("\n## 1. ")[0]
+        for token in ("原地直改", "不建子工作区", "不自动提交", "不挂 `(Recommended)`", "零切片子工作区"):
+            self.assertIn(token, intro)
+        self.assertNotIn("至多两个文件", intro)
+        self.assertNotIn("所有直接改动在独立子工作区完成", intro)
+        planning = self.section("workflows", "1. ")
+        self.assertRegex(planning, r"不挂\s*`\(Recommended\)`[^\n]+批准按当前方案启动 Codex 编队")
+        self.assertIn("自动创建或复用子工作区并冻结基线", self.section("workflows", "2. "))
+        self.assertRegex(
+            self.section("workflows", "4. "),
+            r"`DIRTY_OR_MOVED_WORKTREE`[^\n]+保留现场[^\n]+重试同一\s*`verified_sha`",
+        )
+        self.assertIn("当前工作区原地同步精简的 `ARCHITECTURE.md`", self.section("workflows", "6. "))
 
     def test_lead_recovers_from_status_and_reports_staged_truth(self):
         lead = self.docs["lead"]
