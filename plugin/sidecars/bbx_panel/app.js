@@ -2,13 +2,6 @@
   const POLL_MS = 5000;
   const LIVE_POLL_MS = 2000;
   const TABS = ['atlas', 'cmds', 'speed'];
-  const ACTION_LABELS = {
-    sol_worker_run: 'Sol',
-    astra_worker_run: 'Astra',
-    reviewer_run: 'Astra Review',
-    plan_audit_run: 'Plan',
-    pool_probe: 'Probe',
-  };
   const $ = (id) => document.getElementById(id);
 
   const state = {
@@ -608,7 +601,7 @@
     const groupsMap = new Map();
     allRuns.forEach((r) => {
       const source = r.source === 'antigravity' ? 'antigravity' : 'codex';
-      const rawName = r.model || ACTION_LABELS[r.action] || r.action || 'Unknown';
+      const rawName = r.model || r.action || 'Unknown';
       const key = `${source}:${rawName}`;
       if (!groupsMap.has(key)) {
         groupsMap.set(key, {
@@ -840,11 +833,11 @@
     if (ns && ns.ok) {
       const nGrid = document.createElement('div');
       nGrid.className = 'metric-grid';
-      const jitterSub = ns.rtt_jitter_ms != null ? `抖动 ±${ns.rtt_jitter_ms} ms` : '';
+      const rangeSub = ns.rtt_jitter_ms != null ? `样本极差 ${ns.rtt_jitter_ms} ms` : '';
       const connSub = ns.connect_ms ? `建连 ${ns.connect_ms} ms` : '';
       nGrid.append(
-        makeMetricBox('真 RTT', `${ns.rtt_ms} ms`, jitterSub),
-        makeMetricBox('首字节 TTFB', `${ns.ttfb_ms} ms`, connSub),
+        makeMetricBox('热请求首字节中位数', `${ns.rtt_ms} ms`, rangeSub),
+        makeMetricBox('冷请求首字节 TTFB', `${ns.ttfb_ms} ms`, connSub),
         makeMetricBox('下行速率', `${ns.down_mbps} Mbps`, ns.tested_at || ''),
         makeMetricBox('测速目标', ns.target || 'cloudflare', formatBytes(ns.bytes)),
       );
@@ -857,7 +850,7 @@
     } else {
       const tip = document.createElement('div');
       tip.className = 'muted-line';
-      tip.textContent = '点击「开始测速」手动检测真 RTT（3 次热连接中位）、首字节 TTFB 与下行速率（平时零流量）。';
+      tip.textContent = '点击「开始测速」测量热请求首字节中位数、冷请求首字节（TTFB）与下行速率。';
       netCard.appendChild(tip);
     }
     netSlot.appendChild(netCard);
@@ -871,7 +864,7 @@
       const res = await postApi('/api/net-speed');
       if (res?.ok && res.net_speed) {
         state.netSpeed = { ok: true, ...res.net_speed };
-        showToast(`测速完成：RTT ${res.net_speed.rtt_ms} ms · ${res.net_speed.down_mbps} Mbps`);
+        showToast(`测速完成：热请求首字节中位数 ${res.net_speed.rtt_ms} ms · ${res.net_speed.down_mbps} Mbps`);
       } else {
         state.netSpeed = { ok: false, error: res?.error || 'NET_SPEED_FAILED' };
         showToast('网络测速失败，请检查网络连接');

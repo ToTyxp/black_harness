@@ -496,6 +496,27 @@ for (const view of ['inline', 'pane', '发入对话', '复制']) {
             ["/bbx-panel", "/bbx-auto", "/bbx-map", "/bbx-plan-max"],
         )
 
+    def test_speed_panel_labels_warm_and_cold_metrics_and_uses_raw_history_action(self):
+        self.node("""
+const recent_runs = [
+  { model: 'custom-model', action: 'reviewer_run' }, { action: 'sol_worker_run' }, {},
+];
+const net_speed = { rtt_ms: 12.3, rtt_jitter_ms: 4, ttfb_ms: 39, connect_ms: 10, down_mbps: 42 };
+const { document } = await startPanel({ speed_metrics: { recent_runs } }, {
+  apis: { '/api/net-speed': () => ({ ok: true, net_speed }) },
+});
+const history = document.getElementById('speed-history-slot');
+const names = findAll(history, (el) => el.className === 'mono-title').map((el) => el.textContent);
+assert.deepEqual(names, ['各模型速率', 'custom-model', 'sol_worker_run', 'Unknown']);
+const net = document.getElementById('speed-net-slot');
+assert.match(net.textContent, /热请求首字节中位数、冷请求首字节（TTFB）/);
+const [button] = findAll(net, (el) => el.textContent === '开始测速');
+await button.events.get('click')();
+assert.match(net.textContent, /热请求首字节中位数12.3 ms样本极差 4 ms/);
+assert.match(net.textContent, /冷请求首字节 TTFB39 ms建连 10 ms/);
+assert.match(document.getElementById('toast').textContent, /热请求首字节中位数 12.3 ms/);
+""")
+
     def test_status_reads_triage_environment_without_creating_config(self):
         config = self.root / "config"
         self.env.update(
