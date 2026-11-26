@@ -751,6 +751,89 @@ class TestHookIntentAndMergeTelemetry(Scratch, unittest.TestCase):
         self.assertEqual(record["excerpt"], confirmation)
         self.assertEqual(record["instance_id"], self.instance)
 
+    def test_identical_proceed_text_in_distinct_turns_binds_distinct_branch_instances(self):
+        transcript = self.root / "session.jsonl"
+        proceed = json.dumps({"type": "USER_INPUT", "content": "Proceed"}) + "\n"
+        transcript.write_text(proceed)
+        turn = {"lastUserInput": "Proceed", "transcriptPath": str(transcript)}
+        self.hook("PreInvocation", **turn)
+        self.create(instance=self.instance, **turn)
+        first = json.loads(self.sidecar.read_text())
+        self.assertEqual(first["instance_id"], self.instance)
+
+        next_instance = "replacement-instance"
+        self.marker.write_text(next_instance + "\n")
+        self.hook("PreInvocation", **turn)
+        self.create(instance=next_instance, **turn)
+        self.assertEqual(json.loads(self.sidecar.read_text()), first)
+
+        with transcript.open("a") as stream:
+            stream.write(proceed)
+        self.hook("PreInvocation", **turn)
+        self.create(instance=next_instance, **turn)
+        second = json.loads(self.sidecar.read_text())
+        self.assertEqual((second["instance_id"], second["digest"], second["revisions"]),
+                         (next_instance, first["digest"], []))
+
+    def test_withdrawal_clears_pending_intent_without_replaying_transcript(self):
+        proceed = json.dumps({"type": "USER_INPUT", "content": "Proceed"}) + "\n"
+        for index, withdrawal in enumerate((
+            {"userConfirmation": False}, {"approved": False}, {"userConfirmation": {"approved": False}},
+            {"lastUserInput": "/plan Revise the plan"}, {"lastUserInput": "Do not proceed"},
+        )):
+            with self.subTest(withdrawal=withdrawal):
+                transcript = self.root / f"withdrawal-{index}.jsonl"
+                transcript.write_text(proceed)
+                session = {"conversationId": f"withdrawal-{index}", "transcriptPath": str(transcript)}
+                self.hook("PreInvocation", lastUserInput="Proceed", **session)
+                self.hook("PreInvocation", **({"lastUserInput": "Proceed"} | session | withdrawal))
+                self.create(instance=self.instance, **session)
+                self.hook("PreInvocation", **session)
+                self.hook("PreInvocation", lastUserInput="Proceed", **session)
+                self.create(instance=self.instance, **session)
+                self.assertFalse(self.sidecar.exists())
+
+        with transcript.open("a") as stream:
+            stream.write(proceed)
+        self.hook("PreInvocation", **session)
+        self.create(instance=self.instance, **session)
+        record = json.loads(self.sidecar.read_text())
+        self.assertEqual(record["ref"], f"{transcript}#{len(proceed.encode())}")
+
+    def test_post_tool_rejection_discards_cached_confirmation(self):
+        self.hook("PreInvocation", lastUserInput="Proceed")
+        self.create(instance=self.instance, lastUserInput=None, userConfirmation=False)
+        self.create(instance=self.instance)
+        self.assertFalse(self.sidecar.exists())
+
+    def test_transcript_planning_turn_stops_search_for_older_approval(self):
+        transcript = self.root / "planning.jsonl"
+        turns = [{"type": "USER_INPUT", "content": content}
+                 for content in ("Proceed", "/plan Revise the plan", "Use Markdown")]
+        transcript.write_text("".join(json.dumps(turn) + "\n" for turn in turns))
+        self.hook("PreInvocation", lastUserInput=None, transcriptPath=str(transcript))
+        self.create(instance=self.instance, transcriptPath=str(transcript))
+        self.assertFalse(self.sidecar.exists())
+
+    def test_legacy_digest_only_cache_waits_for_fresh_confirmation(self):
+        transcript = self.root / "legacy.jsonl"
+        proceed = json.dumps({"type": "USER_INPUT", "content": "Proceed"}) + "\n"
+        transcript.write_text(proceed)
+        key = hashlib.sha256(b"conversationId\0coordinator-session").hexdigest()
+        cache = Path(os.environ["CODEX_BLACKBOX_CONFIG_DIR"]) / "intent_source_state.json"
+        cache.write_text(json.dumps({key: {"digest": hashlib.sha256(b"Proceed").hexdigest()}}))
+        session = {"transcriptPath": str(transcript)}
+        self.hook("PreInvocation", **session)
+        self.create(instance=self.instance, **session)
+        self.assertFalse(self.sidecar.exists())
+
+        with transcript.open("a") as stream:
+            stream.write(proceed)
+        self.hook("PreInvocation", **session)
+        self.create(instance=self.instance, **session)
+        record = json.loads(self.sidecar.read_text())
+        self.assertEqual(record["ref"], f"{transcript}#{len(proceed.encode())}")
+
     def test_explicit_artifact_is_read_only_evidence(self):
         artifact = self.root / "approved plan.md"
         content = b"# Plan\nApproved integration details\n"

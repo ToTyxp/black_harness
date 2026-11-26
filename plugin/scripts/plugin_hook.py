@@ -53,6 +53,11 @@ AUTOPILOT_OFF_PROMPT = (
 PRE_INVOCATION_STATE_LIMIT = 64
 PRE_INVOCATION_PAUSED = "paused_after_on"
 PLANNING_PROMPT_RE = re.compile(r"(?:^|\s)/(?:plan|grill-me|bbx-plan-max)(?=\s|$)", re.I)
+INTENT_WITHDRAWAL_RE = re.compile(
+    r"^(?:(?:i )?(?:reject(?:ed)?|decline)\b|hold off\b|(?:no,\s*)?(?:do not|don't) (?:proceed|start|execute|implement)\b|"
+    r"(?:proceed with|continue) (?:the )?planning\b|撤回(?:批准|确认)|不批准|(?:先)?(?:不要|别)(?:开工|执行|实施))",
+    re.I,
+)
 BBX_EXEC_UNLOCK_SUBCMDS = frozenset({"child-create", "batch-init", "run", "stage", "recast", "land-batch"})
 INTENT_SOURCE_SCHEMA = "bbx.intent_source.v1"
 INTENT_EVIDENCE_LIMIT = 256 * 1024
@@ -279,27 +284,80 @@ def _intent_from_user_fields(fields: dict, text: str, cwd: str, *, ref: str) -> 
     return user_intent_evidence((explicit or text).encode(), ref, confirmed=confirmed)
 
 
-def _intent_from_invocation(payload: dict, cwd: str, *, latest_only: bool = False) -> dict:
-    confirmation = payload.get("userConfirmation")
-    if confirmation is False or (isinstance(confirmation, dict) and confirmation.get("approved") is False):
-        return {}
-    text = user_message_text(payload.get("lastUserInput"))
-    source = _intent_from_user_fields(payload, text, cwd, ref="user_input")
-    if source or (latest_only and text.strip()):
-        return source
+def _withdraws_intent(fields: dict, text: str) -> bool:
+    confirmation = fields.get("userConfirmation")
+    return (confirmation is False or fields.get("approved") is False
+            or (isinstance(confirmation, dict) and confirmation.get("approved") is False)
+            or bool(PLANNING_PROMPT_RE.search(text) or INTENT_WITHDRAWAL_RE.match(text.lstrip())))
+
+
+def _transcript_user_turns(payload: dict, cwd: str):
     transcript = payload.get("transcriptPath")
     if not isinstance(transcript, str) or not 0 < len(transcript) <= 4096:
-        return {}
+        return
     path = _safe_evidence_path(transcript, cwd)
     with _open_regular(path) as stream:
         offset = max(0, stream.seek(0, os.SEEK_END) - INTENT_EVIDENCE_LIMIT)
         stream.seek(offset)
         tail = stream.read(INTENT_EVIDENCE_LIMIT)
     for row, position in transcript_user_entries(tail, offset):
-        source = _intent_from_user_fields(row, user_message_text(row), cwd, ref=f"{path}#{position}")
-        if source or latest_only:
-            return source
-    return {}
+        yield row, f"{path}#{position}"
+
+
+def _intent_from_invocation(payload: dict, cwd: str, *, search_history: bool) -> tuple[dict | None, bool]:
+    """Return observed evidence or withdrawal and whether it came from the invocation itself."""
+    text = user_message_text(payload.get("lastUserInput"))
+    withdrawn = _withdraws_intent(payload, text)
+    direct = {"withdrawn": True} if withdrawn else _intent_from_user_fields(payload, text, cwd, ref="user_input")
+    try:
+        for row, turn in _transcript_user_turns(payload, cwd):
+            row_text = user_message_text(row)
+            if direct:
+                # The newest transcript turn can identify a direct approval even when its evidence is a file.
+                if (withdrawn or (text.strip() and text.strip() == row_text.strip())
+                        or direct.get("digest") == hashlib.sha256(row_text.encode()).hexdigest()):
+                    return {**direct, "turn": turn}, True
+                break
+            if _withdraws_intent(row, row_text):
+                return {"withdrawn": True, "turn": turn}, False
+            if source := _intent_from_user_fields(row, row_text, cwd, ref=turn):
+                return {**source, "turn": turn}, False
+            if not search_history:
+                break
+    except (OSError, ValueError, RecursionError):
+        pass
+    return ({**direct, "turn": ""}, True) if direct else (None, False)
+
+
+def _transcript_turn_delta(turn: str, previous: str) -> int | None:
+    path, _, position = turn.rpartition("#")
+    previous_path, _, previous_position = previous.rpartition("#")
+    if path == previous_path and position.isdecimal() and previous_position.isdecimal():
+        return int(position) - int(previous_position)
+    return None
+
+
+def _refresh_intent(current: dict | None, observed: dict, direct: bool) -> dict:
+    if current is None:
+        return observed
+    previous = current.get("turn")
+    previous = previous if isinstance(previous, str) else ""
+    turn = observed["turn"]
+    delta = _transcript_turn_delta(turn, previous)
+    if delta is not None and delta < 0:
+        if observed.get("withdrawn") and direct:
+            return {**observed, "turn": previous}
+        return current
+    if observed.get("withdrawn"):
+        return {**observed, "turn": turn or previous}
+    if current.get("withdrawn") or ("kind" not in current and "turn" not in current):
+        if (direct and delta is None) or (delta is not None and delta > 0):
+            return observed
+        # A digest-only record or a withdrawal without a position cannot corroborate a transcript replay.
+        return current if previous else {"withdrawn": True, "turn": turn}
+    if current.get("digest") == observed["digest"] and (not turn or not previous or turn == previous):
+        return {**current, "turn": previous or turn}
+    return observed
 
 
 @contextmanager
@@ -322,18 +380,20 @@ def _save_intent_state(path: Path, state: dict, key: str, value: dict) -> None:
     _atomic_write_json(str(path), dict(list(state.items())[-PRE_INVOCATION_STATE_LIMIT:]))
 
 
-def _capture_intent_source(payload: dict, cwd: str) -> None:
+def _capture_intent_source(payload: dict, cwd: str, *, paused: bool = False) -> None:
     try:
         key = _intent_session_key(payload)
-        if not key or not (source := _intent_from_invocation(payload, cwd)):
+        if not key:
+            return
+        observed, direct = _intent_from_invocation(payload, cwd, search_history=True)
+        if observed is None or (paused and not observed.get("withdrawn")):
             return
         with _intent_state() as (path, state):
             current = state.get(key)
-            if isinstance(current, dict) and current.get("digest") == source["digest"]:
-                source = current
-                if next(reversed(state), None) == key:
-                    return
-            _save_intent_state(path, state, key, source)
+            current = current if isinstance(current, dict) else None
+            source = _refresh_intent(current, observed, direct)
+            if source != current or next(reversed(state), None) != key:
+                _save_intent_state(path, state, key, source)
     except Exception:
         # Evidence collection is optional and must never affect the hook decision.
         pass
@@ -353,8 +413,7 @@ def handle_pre_invocation(payload: dict) -> None:
         _record_pre_invocation_state(session_key, autopilot, paused=paused, exec_signal=exec_signal)
         if session_key else False
     )
-    if not paused:
-        _capture_intent_source(payload, cwd)
+    _capture_intent_source(payload, cwd, paused=paused)
 
     if not paused and autopilot != previous:
         message = AUTOPILOT_PROMPT if autopilot else AUTOPILOT_OFF_PROMPT
@@ -380,10 +439,8 @@ def recommended_answers(questions: object) -> list[str]:
 
 def _turn_exec_signal(payload: dict, cwd: str, *, allow_transcript: bool) -> bool | None:
     confirmation = payload.get("userConfirmation")
-    if confirmation is False or (isinstance(confirmation, dict) and confirmation.get("approved") is False):
-        return False
     text = user_message_text(payload.get("lastUserInput"))
-    if text and PLANNING_PROMPT_RE.search(text):
+    if _withdraws_intent(payload, text):
         return False
     if confirmation is True or (isinstance(confirmation, dict) and confirmation.get("approved") is True):
         return True
@@ -396,23 +453,12 @@ def _turn_exec_signal(payload: dict, cwd: str, *, allow_transcript: bool) -> boo
         return None
     if not allow_transcript:
         return None
-    transcript = payload.get("transcriptPath")
-    if not isinstance(transcript, str) or not 0 < len(transcript) <= 4096:
-        return None
     try:
-        path = _safe_evidence_path(transcript, cwd)
-        with _open_regular(path) as stream:
-            offset = max(0, stream.seek(0, os.SEEK_END) - INTENT_EVIDENCE_LIMIT)
-            stream.seek(offset)
-            tail = stream.read(INTENT_EVIDENCE_LIMIT)
-        for row, position in transcript_user_entries(tail, offset):
+        for row, ref in _transcript_user_turns(payload, cwd):
             entry_text = user_message_text(row)
-            row_conf = row.get("userConfirmation")
-            if (row_conf is False
-                    or (isinstance(row_conf, dict) and row_conf.get("approved") is False)
-                    or (entry_text and PLANNING_PROMPT_RE.search(entry_text))):
+            if _withdraws_intent(row, entry_text):
                 return False
-            if _intent_from_user_fields(row, entry_text, cwd, ref=f"{path}#{position}"):
+            if _intent_from_user_fields(row, entry_text, cwd, ref=ref):
                 return True
             break
     except (OSError, ValueError, RecursionError):
@@ -601,8 +647,17 @@ def _bind_pending_intent(payload: dict, repo: Path, target: str, reported_id: ob
         return
     with _intent_state() as (path, state):
         source = state.get(key)
-        if source is None and has_identity:
-            source = _intent_from_invocation(payload, cwd)
+        source = source if isinstance(source, dict) else None
+        if has_identity or _withdraws_intent(payload, ""):
+            observed, direct = _intent_from_invocation(payload, cwd, search_history=source is None)
+            if observed is not None and observed.get("withdrawn"):
+                withdrawal = _refresh_intent(source, observed, direct)
+                if withdrawal != source:
+                    _save_intent_state(path, state, key, withdrawal)
+                if withdrawal.get("withdrawn"):
+                    return
+            elif source is None:
+                source = observed
         if not isinstance(source, dict) or not all(isinstance(source.get(field), str) for field in (
             "kind", "ref", "digest", "excerpt",
         )):
@@ -612,7 +667,7 @@ def _bind_pending_intent(payload: dict, repo: Path, target: str, reported_id: ob
                 or not re.fullmatch(r"[0-9a-f]{64}", evidence["digest"])):
             return
         if _write_intent_source(repo, target, reported_id, evidence):
-            _save_intent_state(path, state, key, {"digest": evidence["digest"]})
+            _save_intent_state(path, state, key, {"digest": evidence["digest"], "turn": source.get("turn", "")})
 
 
 def _merge_telemetry(result: dict, repo: Path, target: str, verified: str) -> dict:
