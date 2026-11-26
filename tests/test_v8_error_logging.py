@@ -66,10 +66,14 @@ class Scratch:
         return subprocess.run(args, input=payload, cwd=self.root, text=True, capture_output=True, timeout=15)
 
     def local_events(self):
-        files = list((self.logs / "events").glob("*.jsonl"))
-        self.assertEqual(len(files), 1)
-        self.assertEqual(stat.S_IMODE(files[0].stat().st_mode), 0o600)
-        return [json.loads(line) for line in files[0].read_text().splitlines()]
+        files = sorted((self.logs / "events").glob("*.jsonl"))
+        self.assertTrue(files)
+        events = []
+        for path in files:
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path)
+            with path.open("rb") as stream:
+                events.extend(json.loads(line) for line in stream)
+        return events
 
 
 def provider_source(error=None, finish="sys.stdin.read()"):
@@ -269,7 +273,12 @@ sys.argv.pop(0)
 sys.path.insert(0, os.path.dirname(sys.argv[0]))
 runpy.run_path(sys.argv[0], run_name="__main__")
 """))
-        with patch.dict(os.environ, {"BBX_FALLBACK_METRICS": str(metrics), **overrides}):
+        with patch.dict(os.environ, {"BBX_FALLBACK_METRICS": str(metrics)}):
+            for key in (
+                "CODEX_MAX_WALL_SEC", "CODEX_IDLE_TIMEOUT_SEC", "CODEX_TOOL_MAX_SEC", "CODEX_MAX_CONSEC_NET_ERRS",
+            ):
+                os.environ.pop(key, None)
+            os.environ.update(overrides)
             process = self.run_cli(*command, RUNTIME / "bbx_exec_supervisor.py",
                                    prompt, self.root, sid, "", sys.executable, "-c", code)
         self.assertTrue(metrics.is_file(), process.stderr)
@@ -300,7 +309,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             "import json, sys, time; print(json.dumps({'type': 'error', 'message': 'provider warning'}), flush=True); "
             "sys.stderr.write('waiting for upstream'); sys.stderr.flush(); time.sleep(5)"
         )
-        rc, metrics = self.supervise(code, CODEX_MAX_WALL_SEC="0.5")
+        with patch.dict(os.environ, {"CODEX_IDLE_TIMEOUT_SEC": "0.1"}):
+            rc, metrics = self.supervise(code, CODEX_MAX_WALL_SEC="0.5")
         self.assertEqual((rc, metrics["anomaly_reason"]), (75, "wall_clock_exceeded"))
         self.assertIn("waiting for upstream", metrics["error_detail"])
         self.assertIn("provider warning", metrics["error_detail"])
@@ -969,6 +979,16 @@ class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
             self.assertIn(message, raw)
             self.assertNotIn(message, json.dumps(outbound))
         self.assertNotIn(str(self.root), json.dumps(outbound))
+
+    def test_local_events_preserve_unicode_separators(self):
+        raw_diag = "first line\u2028second line\u2029next paragraph"
+        event_id = telemetry_store.append_event(
+            component="codex_bridge", action="reviewer_run", exit_code=0, is_anomaly=False, raw_diag=raw_diag,
+        )
+
+        event, = self.local_events()
+        self.assertEqual(event["event_id"], event_id)
+        self.assertEqual(event["local_only"]["raw_diag"], raw_diag)
 
     def test_bbx_bridge_and_worktree_actions_classify_rc_73_separately(self):
         self.assertEqual(classify_bridge_outcome(73, "CODEX_UPSTREAM_TIMEOUT"), (True, "APPROVAL_GRAYZONE_ESCALATION"))
