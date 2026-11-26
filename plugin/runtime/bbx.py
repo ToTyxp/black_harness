@@ -36,6 +36,7 @@ from bbx_schema import (
     MAIN_REF, MODULE_ID_RE, SchemaError, _atomic_write_json, _git_ref_oid, _repo_common_git, _worktree_records,
     acquire_shared_locks, get_workspace_state, require_direct_branch, set_workspace_autopilot,
 )
+from guards import defaults
 from guards.bbx_cli_spec import build_bbx_parser
 from guards.git_fence import _is_ancestor as _git_is_ancestor
 
@@ -268,7 +269,8 @@ def _turn_event(turn):
 
 def _finish_fields(started, turn, *, head, audit=None, verify=None, salvage=None, failure=None):
     extensions = turn.metrics.get("compaction_extensions", started["compaction_extensions"])
-    extensions = min(1, max(0, extensions)) if type(extensions) is int else started["compaction_extensions"]
+    max_extensions = defaults.DEFAULT_MAX_SOL_EXTENSIONS
+    extensions = min(max_extensions, max(0, extensions)) if type(extensions) is int else started["compaction_extensions"]
     return {
         **started, **_turn_event(turn), "head_sha": head, "compaction_extensions": extensions,
         "pinned_oid": audit.get("pinned_oid") if audit else None,

@@ -29,6 +29,7 @@ import bbx_adapters as adapters
 import bbx_git
 import bbx_ledger
 from bbx_schema import set_workspace_autopilot
+from guards import defaults
 from guards.defaults import (
     DEFAULT_WORKSPACE_AUTOPILOT,
     RELEASE_EXECUTABLE_FILES,
@@ -876,6 +877,17 @@ class EngineTests(unittest.TestCase):
                       "independently reruns verify_cmd against the imported commit"):
             self.assertIn(value, request.prompt)
         self.assertNotIn("先拆后改", request.prompt)
+
+    def test_round_finished_uses_shared_compaction_extension_cap(self):
+        self.init({"slice_id": "orders", **SPEC})
+        self.turn.return_value.metrics["compaction_extensions"] = 3
+
+        with patch.object(defaults, "DEFAULT_MAX_SOL_EXTENSIONS", 2):
+            self.cli("run", RUN_ID, "orders")
+
+        finished = self.events()[-1]
+        self.assertEqual(finished["type"], "round_finished")
+        self.assertEqual(finished["compaction_extensions"], 2)
 
     def test_non_codex_turn_request_keeps_inline_worker_rules(self):
         self.init({"slice_id": "orders", "backend": "acp", "spec": SPEC})
