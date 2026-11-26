@@ -407,6 +407,88 @@ document.getElementById('prefs-reset').events.get('click')();
 assert.equal(slider.value, '14');
 """, {"values": values, "expected": expected, "spec": status_spec})
 
+    def test_clipboard_feedback_and_snapshot_tab_visibility(self):
+        self.node(r"""
+const command = { cmd: '/bbx-panel', label: '控制台', desc: '打开面板' };
+const status = { slash_commands: [command], atlas_summary: { layer_count: 0, node_count: 0 } };
+
+function snapshotClipboard(view, navigator) {
+  const html = readPanel(view + '.html');
+  const document = makeDocument(html);
+  const get = (id) => document.getElementById(id);
+  const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].at(-1)[1]
+    .replace('__BBX_STATUS_JSON__', JSON.stringify(status));
+  const sandbox = {
+    document, navigator, window: { BBXAtlas: { render() {} } }, setTimeout() {}, clearTimeout() {},
+  };
+  if (view === 'pane') assert.equal(get('view-cmds').hidden, true);
+  vm.runInNewContext(script, sandbox);
+  if (view === 'inline') {
+    const notice = get('copyNotice');
+    assert.match(html, /id="copyNotice"[^>]*style="user-select:\s*text"/);
+    return { click: get('cmdGrid').children[0].onclick, feedback: () => notice.textContent };
+  }
+  const atlas = get('view-atlas');
+  const cmds = get('view-cmds');
+  assert.equal(atlas.hidden, false);
+  assert.equal(cmds.hidden, true);
+  sandbox.showTab('cmds');
+  assert.equal(atlas.hidden, true);
+  assert.equal(cmds.hidden, false);
+  assert.ok(cmds.classList.contains('space-y-2'));
+  assert.ok(!cmds.classList.contains('hidden'));
+  const [left, button] = cmds.children[0].children;
+  const [notice] = findAll(left, (el) => el.getAttribute('role') === 'status');
+  assert.equal(notice.style.userSelect, 'text');
+  return { click: button.onclick, feedback: () => button.textContent + notice.textContent };
+}
+
+async function liveClipboard(label, navigator) {
+  const { document, timers } = await startPanel(status, { navigator });
+  const [button] = findAll(document.getElementById('panel-cmds'),
+    (el) => el.tagName === 'button' && el.textContent === label);
+  const toast = document.getElementById('toast');
+  assert.match(readPanel('styles.css'), /\.toast\s*\{[^}]*user-select:\s*text/);
+  return {
+    click: button.events.get('click'),
+    feedback: () => toast.classList.contains('hidden') ? '' : toast.textContent,
+    persistent: () => !timers.has(2400),
+  };
+}
+
+for (const view of ['inline', 'pane', '发入对话', '复制']) {
+  for (const outcome of ['resolved', 'rejected', 'missing']) {
+    let finish;
+    const navigator = outcome === 'missing' ? {} : { clipboard: {
+      writeText(cmd) {
+        assert.equal(cmd, command.cmd);
+        return new Promise((resolve, reject) => {
+          finish = outcome === 'resolved' ? resolve : () => reject(new Error('denied'));
+        });
+      },
+    } };
+    const ui = ['inline', 'pane'].includes(view)
+      ? snapshotClipboard(view, navigator) : await liveClipboard(view, navigator);
+    const pending = ui.click();
+    if (finish) {
+      await new Promise(setImmediate);
+      assert.doesNotMatch(ui.feedback(), /已复制/, view + ' while pending');
+      finish();
+    } else {
+      assert.equal(outcome, 'missing');
+    }
+    await pending;
+    if (outcome === 'resolved') {
+      assert.match(ui.feedback(), /已复制/, view);
+    } else {
+      assert.doesNotMatch(ui.feedback(), /已复制/, view);
+      assert.ok(ui.feedback().includes('请手动复制：' + command.cmd), view);
+      if (ui.persistent) assert.ok(ui.persistent(), view);
+    }
+  }
+}
+""")
+
     def test_status_returns_all_slash_commands(self):
         commands = self.ctl("status")["slash_commands"]
         self.assertEqual(

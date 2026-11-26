@@ -40,14 +40,14 @@
     toastTimer: null,
   };
 
-  function showToast(msg) {
+  function showToast(msg, autoHide = true) {
     const el = $('toast');
     el.textContent = msg;
     el.classList.remove('hidden');
     if (state.toastTimer) clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => {
+    state.toastTimer = autoHide ? setTimeout(() => {
       el.classList.add('hidden');
-    }, 2400);
+    }, 2400) : null;
   }
 
   // ---- Appearance prefs (font family + size) ----
@@ -208,18 +208,16 @@
     } catch {
       // fall back to clipboard
     }
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(cmd);
-      showToast('已复制指令: ' + cmd);
-    } else {
-      showToast('指令: ' + cmd);
-    }
+    return copyCommandOnly(cmd);
   }
 
   async function copyCommandOnly(cmd) {
-    if (navigator.clipboard?.writeText) {
+    $('toast').classList.add('hidden');
+    try {
       await navigator.clipboard.writeText(cmd);
-      showToast('已复制到剪贴板: ' + cmd);
+      showToast('已复制到剪贴板：' + cmd);
+    } catch {
+      showToast('请手动复制：' + cmd, false);
     }
   }
 
