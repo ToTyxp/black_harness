@@ -1,5 +1,7 @@
 """Adjustable defaults shared by BBX hooks, runtime, gateway, and workspace tooling."""
 
+import re
+
 # 1. Workspace Mode & Autopilot Gate Knobs
 DEFAULT_WORKSPACE_PAUSED = False
 DEFAULT_WORKSPACE_AUTOPILOT = True
@@ -40,6 +42,7 @@ DEFAULT_GATEWAY_PROBE_BUDGET_MS = 5000
 DEFAULT_ADAPTER_GATEWAY_BUDGET_MS = 8000
 GATEWAY_LAUNCHD_LABEL = "com.codex-blackbox.net-gateway"
 TRIAGE_TIMER_LAUNCHD_LABEL = "com.gemini-codex.triage-mailer"
+LAUNCHD_LABEL_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"
 DEFAULT_RELEASE_DRAIN_SEC = 600
 
 DEFAULT_ALERT_COOLDOWN_SEC = 86400
@@ -116,3 +119,10 @@ def resolve_entry_autopilot(entry, *, has_workspace=True):
         return DEFAULT_WORKSPACE_AUTOPILOT
     autopilot = entry.get("autopilot")
     return autopilot if isinstance(autopilot, bool) else DEFAULT_WORKSPACE_AUTOPILOT
+
+
+def validate_launchd_label(label) -> str:
+    if (not isinstance(label, str) or not re.fullmatch(LAUNCHD_LABEL_PATTERN, label)
+            or ".." in label or "/" in label or "\\" in label):
+        raise ValueError(f"Invalid launchd label: {label!r}")
+    return label
