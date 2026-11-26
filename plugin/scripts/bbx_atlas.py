@@ -36,6 +36,7 @@ from guards.defaults import ATLAS_DISPLAY_TEXT_LIMIT, ATLAS_MAX_NODES as MAX_NOD
 
 
 CODE_SUFFIXES = frozenset(".py .sh .js .mjs .cjs .ts .tsx .jsx .go .rs .java .rb .applescript".split())
+MANIFEST_SUFFIXES = frozenset((".md", ".json", ".toml", ".yaml", ".yml"))
 JS_SUFFIXES = tuple(".js .mjs .cjs .ts .tsx .jsx".split())
 EXCLUDED_DIRS = frozenset("test tests __tests__ fixtures archive archived node_modules dist build .git".split())
 GENERIC_WORDS = frozenset("bbx plugin src lib pkg app main index".split()) | {ext[1:] for ext in CODE_SUFFIXES}
@@ -150,7 +151,8 @@ def _node(node_id, label, tag="", only_does="", never_does="", unmapped=False):
 def _path_like(fragment):
     if not fragment or any(ch.isspace() for ch in fragment):
         return False
-    return posixpath.splitext(fragment)[1].lower() in CODE_SUFFIXES or (
+    suffix = posixpath.splitext(fragment)[1].lower()
+    return suffix in CODE_SUFFIXES or suffix in MANIFEST_SUFFIXES or (
         "/" in fragment and any(ch.isalpha() for ch in fragment)
     )
 
@@ -825,7 +827,7 @@ def _limit_units(units, claimed):
         units[destination] = merged
 
 
-def _attach_rows(units, rows, tracked, *, limit=False):
+def _row_claims(rows, tracked, owners):
     by_name = defaultdict(list)
     directories = set()
     for path in tracked:
@@ -835,15 +837,11 @@ def _attach_rows(units, rows, tracked, *, limit=False):
             directories.add(directory)
             directory = posixpath.dirname(directory)
 
-    owners = _ownership(units)
-    primary = {uid: _words(posixpath.basename(uid.rstrip("/"))) for uid in units}
-    terms = {uid: set().union(*(_words(p) for p in members)) for uid, members in units.items()}
-    explicit = defaultdict(set)
-    dead, candidates = set(), []
+    file_claims, directory_claims = defaultdict(set), defaultdict(set)
+    dead, declarative = set(), {}
     for mid, (node, row) in rows.items():
-        words = _words(node["label"])
         path_refs, alive = False, False
-        scores = Counter()
+        code_claims, manifests = set(), set()
         # Parse the original cell before display redaction can unbalance code spans.
         only = row.get("only_does")
         claims, mentions = _fragments(only if isinstance(only, str) else "")
@@ -856,40 +854,92 @@ def _attach_rows(units, rows, tracked, *, limit=False):
                 alive = True
                 if raw in claims:
                     for uid in {owner for p, owner in owners.items() if p.startswith(fragment + "/")}:
-                        scores[uid] += 120
+                        directory_claims[mid].add(uid)
                 continue
             same_name = by_name.get(fragment, ())
             alive |= fragment in tracked or bool(same_name)
             path = fragment
             if path not in tracked and len(same_name) == 1:
                 path, = same_name
-            if raw in claims and path in owners:
-                explicit[mid].add(owners[path])
-                scores[owners[path]] += 100
+            if raw in claims:
+                if path in owners:
+                    code_claims.add(path)
+                elif path in tracked and posixpath.splitext(path)[1].lower() in MANIFEST_SUFFIXES:
+                    manifests.add(path)
         if path_refs and not alive:
             dead.add(mid)
+        for path in code_claims:
+            file_claims[path].add(mid)
+        if manifests and not (code_claims or directory_claims[mid]):
+            declarative[mid] = {"id": mid, "label": node["label"], "paths": sorted(manifests),
+                                "only_does": node["only_does"]}
+    return file_claims, directory_claims, dead, declarative
+
+
+def _match_units(units, rows, file_scores, directory_claims, declarative):
+    primary = {uid: _words(posixpath.basename(uid.rstrip("/"))) for uid in units}
+    terms = {uid: set().union(*(_words(p) for p in members)) for uid, members in units.items()}
+    candidates = []
+    for mid, (node, _) in rows.items():
+        if mid in declarative:
+            continue
+        words = _words(node["label"])
         for uid in units:
             overlap = words & primary[uid]
-            score = scores[uid] + 40 * len(overlap) + 12 * len(words & (terms[uid] - primary[uid]))
+            directory = uid in directory_claims[mid]
+            score = file_scores[mid][uid] + 40 * len(overlap) + 12 * len(words & (terms[uid] - primary[uid]))
             if overlap and primary[uid] <= words:
                 score += 30
-            if score:
-                candidates.append((score + 5 * uid.endswith("/"), len(units[uid]), node["label"], uid, mid))
+            if directory or score:
+                candidates.append((directory, score + 5 * uid.endswith("/"), len(units[uid]), node["label"], uid, mid))
 
-    matches, claimed = {}, set()
-    for _, _, _, uid, mid in sorted(candidates, reverse=True):
-        if mid not in matches and uid not in claimed:
+    matches, registered = {}, {}
+    for directory, _, _, _, uid, mid in sorted(candidates, reverse=True):
+        if uid in registered or uid not in units:
+            continue
+        if mid not in matches:
             matches[mid] = uid
-            claimed.add(uid)
+            registered[uid] = mid
+        elif directory:
+            # A directory claim can cover multiple clusters of independent scripts.
+            units[matches[mid]].update(units.pop(uid))
+    return matches, registered
+
+
+def _attach_rows(units, rows, tracked, *, limit=False):
+    owners = _ownership(units)
+    file_claims, directory_claims, dead, declarative = _row_claims(rows, tracked, owners)
+    detached, file_scores = defaultdict(set), defaultdict(Counter)
+    for path, claimants in file_claims.items():
+        uid = owners[path]
+        if len(claimants) == 1:
+            mid, = claimants
+            detached[mid].add(path)
+            units[uid].remove(path)
+        for mid in claimants:
+            file_scores[mid][uid] += 100
+    units = {uid: paths for uid, paths in units.items() if paths}
+    matches, registered = _match_units(units, rows, file_scores, directory_claims, declarative)
     for mid, uid in matches.items():
-        for other in sorted(explicit[mid] - claimed):
-            units[uid].update(units.pop(other))
-            claimed.add(other)
+        units[uid].update(detached.pop(mid, ()))
+
+    # A file UID must still point to a member of its unit after detachment.
+    for uid, paths in list(units.items()):
+        if uid not in paths and not uid.endswith("/"):
+            representative = min(paths)
+            units[representative] = units.pop(uid)
+            if uid in registered:
+                registered[representative] = registered.pop(uid)
+    for mid, paths in sorted(detached.items()):
+        origins = {owners[path] for path in paths}
+        available = {uid for uid in origins - units.keys() if uid.endswith("/") or uid in paths}
+        uid = min(available or paths)
+        units[uid] = paths
+        registered[uid] = mid
     if limit:
-        _limit_units(units, claimed)
+        _limit_units(units, set(registered))
 
     nodes, members = {}, {}
-    registered = {uid: mid for mid, uid in matches.items()}
     for uid, paths in units.items():
         if uid in registered:
             node, _ = rows[registered[uid]]
@@ -900,7 +950,8 @@ def _attach_rows(units, rows, tracked, *, limit=False):
         node["path"] = uid
         nodes[node["id"]] = node
         members[node["id"]] = paths
-    return nodes, members, len(dead - matches.keys())
+    pruned = len(dead - set(registered.values()))
+    return nodes, members, pruned, [declarative[mid] for mid in sorted(declarative)]
 
 
 def _read_json(path):
@@ -1155,7 +1206,7 @@ def _scan_code(root, *, include_metadata=True, collect_interfaces=False):
 
 
 def _atlas_topology(root, parsed_rows, scan, *, limit=False):
-    """Return nodes, memberships, direct unit and file edges, and stale row count."""
+    """Return nodes, memberships, direct edges, and documentation diagnostics."""
     rows = {}
     for row in parsed_rows:
         node = _row_node(row, root)
@@ -1163,14 +1214,14 @@ def _atlas_topology(root, parsed_rows, scan, *, limit=False):
             rows.setdefault(node["id"], (node, row))
     if scan is None:
         entries = list(rows.values())[:MAX_NODES] if limit else rows.values()
-        return {node["id"]: node for node, _ in entries}, {}, {}, {}, 0
+        return {node["id"]: node for node, _ in entries}, {}, {}, 0, []
     units = {uid: paths.copy() for uid, paths in scan.units.items()}
-    nodes, members, pruned = _attach_rows(units, rows, scan.tracked, limit=limit)
-    return nodes, members, _unit_edges(scan.edges, _ownership(members)), scan.edges, pruned
+    nodes, members, pruned, declarative = _attach_rows(units, rows, scan.tracked, limit=limit)
+    return nodes, members, _unit_edges(scan.edges, _ownership(members)), pruned, declarative
 
 
 def _build_graph(root, parsed_rows, scan):
-    nodes, members, raw_edges, _, pruned = _atlas_topology(root, parsed_rows, scan, limit=True)
+    nodes, members, raw_edges, pruned, _ = _atlas_topology(root, parsed_rows, scan, limit=True)
     edges = {}
     if scan is not None:
         edges = _reduce_edges(nodes, raw_edges)

@@ -1,5 +1,6 @@
 from collections import Counter
 from contextlib import contextmanager
+from graphlib import TopologicalSorter
 import hashlib
 import json
 import os
@@ -12,7 +13,8 @@ import unittest
 from unittest.mock import patch
 
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "plugin" / "scripts"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = REPO_ROOT / "plugin" / "scripts"
 with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
     import atlas_interfaces
     import bbx_atlas
@@ -139,11 +141,59 @@ class AtlasGraphTests(unittest.TestCase):
         ]
         graph = self.graph(rows)
         nodes = self.nodes(graph)
-        self.assertEqual(set(nodes), {"first", "lone", "other"})
+        self.assertEqual(set(nodes), {"first", "runner", "lone", "other"})
         self.assertEqual(nodes["first"]["path"], "pkg/")
+        self.assertEqual(nodes["runner"]["path"], "pkg/alpha.py")
         self.assertEqual(nodes["lone"]["path"], "loose/")
         self.assertTrue(nodes["other"]["unmapped"])
         self.assertEqual(graph["pruned_count"], 0)
+
+    def test_unique_claims_split_clusters_without_stealing_shared_or_unclaimed_files(self):
+        self.track({
+            "engine/__init__.py": "", "engine/entry.py": "from . import tools, shared",
+            "engine/tools.py": "def tools(): pass", "engine/shared.py": "def shared(): pass",
+        })
+        self.write("ARCHITECTURE.md", "\n".join((
+            "| runtime | `engine/` uses `entry.py` and `shared.py` | none | local |",
+            "| utilities | `tools.py` uses `shared.py` | none | local |",
+        )))
+        result = atlas_interfaces.inspect_workspace_atlas(str(self.workspace), diagnose=True)
+        modules = {module["id"]: module for module in result["modules"]}
+        self.assertEqual(set(modules), {"runtime", "utilities"})
+        self.assertEqual([item["path"] for item in modules["runtime"]["interfaces"]], ["engine/shared.py"])
+        self.assertEqual([item["path"] for item in modules["utilities"]["interfaces"]], ["engine/tools.py"])
+        self.assertEqual(result["edges"], [{"from": "runtime", "to": "utilities"}])
+
+    def test_declarative_agents_do_not_attach_to_code_or_count_as_pruned(self):
+        self.track({"agent/module.py": "def start(): pass", "plugin/agents/lead.md": "---\nname: lead\n---"})
+        self.write("ARCHITECTURE.md", "\n".join((
+            "| agent | `plugin/agents/lead.md` coordinates | none | local |",
+            "| retired | `plugin/agents/missing.md` | none | local |",
+        )))
+        result = atlas_interfaces.inspect_workspace_atlas(str(self.workspace), diagnose=True)
+        self.assertEqual(result["diagnostics"]["pruned_count"], 1)
+        self.assertEqual(result["diagnostics"]["declarative_agents"], [{
+            "id": "agent", "label": "agent", "paths": ["plugin/agents/lead.md"],
+            "only_does": "`plugin/agents/lead.md` coordinates",
+        }])
+        self.assertEqual({module["id"] for module in result["modules"]}, {"unmapped:agent/"})
+        self.assertEqual(result["edges"], [])
+        self.assertIn("声明式代理 `agent` · `plugin/agents/lead.md`", result["markdown"])
+
+    def test_repository_atlas_has_no_cycles_unmapped_modules_or_pruned_rows(self):
+        result = atlas_interfaces.inspect_workspace_atlas(str(REPO_ROOT), diagnose=True)
+        self.assertEqual(result["source_mode"], "hybrid")
+        diagnostics = result["diagnostics"]
+        self.assertEqual(diagnostics["unmapped_modules"], [])
+        self.assertEqual(diagnostics["pruned_count"], 0)
+        self.assertEqual(diagnostics["cycles"], [])
+        self.assertIn("bbx-squad-lead-agent", {agent["id"] for agent in diagnostics["declarative_agents"]})
+        sorter = TopologicalSorter()
+        for module in result["modules"]:
+            sorter.add(module["id"])
+        for edge in result["edges"]:
+            sorter.add(edge["from"], edge["to"])
+        self.assertEqual(len(tuple(sorter.static_order())), len(result["modules"]))
 
     def test_private_subdirectory_and_external_script_roots(self):
         launch = "subprocess.run(['sh', 'first.sh'])\nsubprocess.run(['sh', 'second.sh'])"
@@ -576,6 +626,7 @@ raise RuntimeError("source must never execute")
         self.assertEqual(result["diagnostics"], {
             "has_architecture_md": False, "legacy_atlas_md": True,
             "unmapped_modules": ["unmapped:known/", "unmapped:other/"], "pruned_count": 0,
+            "declarative_agents": [], "cycles": [],
         })
         self.assertEqual(result["reuse_reminders"], [])
         self.assertIn("`openspec/atlas.md` 存在", result["markdown"])
@@ -584,6 +635,7 @@ raise RuntimeError("source must never execute")
         self.assertEqual(result["diagnostics"], {
             "has_architecture_md": True, "legacy_atlas_md": True,
             "unmapped_modules": ["unmapped:known/"], "pruned_count": 0,
+            "declarative_agents": [], "cycles": [],
         })
 
     def test_interface_refresh_applies_the_shared_label_cache(self):

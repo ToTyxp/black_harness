@@ -197,6 +197,10 @@ def _render_markdown(layers, modules, outgoing, reminders, diagnostics):
         lines.append(f"- 失效登记 {diagnostics['pruned_count']} 个")
         unmapped = ", ".join(_code_span(labels[mid]) for mid in diagnostics["unmapped_modules"])
         lines.append(f"- 未登记模块 {unmapped or '无'}")
+        lines.append(f"- 循环依赖 {len(diagnostics['cycles'])} 组")
+        for agent in diagnostics["declarative_agents"]:
+            paths = ", ".join(_code_span(path) for path in agent["paths"])
+            lines.append(f"- 声明式代理 {_code_span(agent['label'])} · {paths} · {agent['only_does']}")
     return "\n".join(lines) + "\n"
 
 
@@ -219,7 +223,7 @@ def inspect_workspace_atlas(
     if refresh and root is not None:
         atlas._label(root, rows, force=True)
     scan = atlas._scan_code(root, include_metadata=False, collect_interfaces=True) if root is not None else None
-    nodes, members, raw_edges, _, pruned_count = atlas._atlas_topology(root, rows, scan)
+    nodes, members, raw_edges, pruned_count, declarative = atlas._atlas_topology(root, rows, scan)
     incoming, outgoing = atlas._neighbors(raw_edges)
     ordered = atlas._layout(nodes, raw_edges)
     layers = [{"id": f"L{index}", "label": label, "why": "", "ai_named": False}
@@ -240,11 +244,17 @@ def inspect_workspace_atlas(
         modules.append(module)
     edges = [{"from": source, "to": target} for source, target in sorted(raw_edges)]
     reminders = _reuse_reminders(modules, members, outgoing, scopes) if scopes else []
+    components = defaultdict(list)
+    if diagnose:
+        for mid, component in atlas._components(nodes, outgoing).items():
+            components[component].append(mid)
     diagnostics = {
         "has_architecture_md": bool(diagnose and root is not None and (root / ARCHITECTURE).is_file()),
         "legacy_atlas_md": bool(diagnose and root is not None and (root / LEGACY_ATLAS).is_file()),
         "unmapped_modules": sorted(mid for mid, node in nodes.items() if node["unmapped"]) if diagnose else [],
         "pruned_count": pruned_count if diagnose else 0,
+        "declarative_agents": declarative if diagnose else [],
+        "cycles": sorted(sorted(group) for group in components.values() if len(group) > 1),
     }
     return {
         "ok": True,
