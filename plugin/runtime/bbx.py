@@ -968,8 +968,9 @@ def _status_run(run):
 
 def _status(args):
     if args.run_id:
-        return {"run": _status_run(ledger.load_run_state(args.repo, args.run_id))}
-    runs = [_status_run(ledger.load_run_state(args.repo, run_id)) for run_id in ledger.list_run_ids(args.repo)]
+        return {"run": _status_run(ledger.load_run_state(args.repo, args.run_id, readonly=True))}
+    runs = [_status_run(ledger.load_run_state(args.repo, run_id, readonly=True))
+            for run_id in ledger.list_run_ids(args.repo)]
     merges = [
         {key: value for key, value in record.items() if key != "intent_source"}
         for record in ledger.read_merge_records(args.repo)

@@ -493,7 +493,7 @@ class LedgerFixture:
     def read_events(self, repo_dir, run_id):
         return deepcopy(self.logs.get(run_id, []))
 
-    def load_run_state(self, repo_dir, run_id):
+    def load_run_state(self, repo_dir, run_id, *, readonly=False):
         return bbx_ledger.project_run(self.read_events(repo_dir, run_id))
 
     def list_run_ids(self, repo_dir):

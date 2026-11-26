@@ -6,7 +6,7 @@ Frozen interface contract shared by bbx.py, bbx_git.py, and downstream readers.
 
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
 import errno
@@ -93,7 +93,7 @@ def intent_source_path(repo_dir: str | Path, target_ref: str) -> Path:
     return instance_path(repo_dir, target_ref).with_suffix(".intent.json")
 
 
-def _metadata_directory(directory: Path, *, create: bool = False) -> bool:
+def _metadata_directory(directory: Path, *, create: bool = False, strict: bool = False) -> bool:
     for path in (directory.parent, directory):
         if create:
             try:
@@ -107,7 +107,7 @@ def _metadata_directory(directory: Path, *, create: bool = False) -> bool:
             if not create:
                 return False
             raise
-        if not create:
+        if not create and not strict:
             return False
         raise LedgerError("BAD_LEDGER_PATH", f"Expected a metadata directory at {path}")
     return True
@@ -162,15 +162,18 @@ def run_log_path(repo_dir: str | Path, run_id: str) -> Path:
 
 
 @contextmanager
-def _file_lock(path: Path, *, blocking: bool = True, create: bool = True) -> Iterator[None]:
+def _file_lock(
+    path: Path, *, blocking: bool = True, create: bool = True, dir_fd: int | None = None,
+) -> Iterator[None]:
     flags = os.O_CREAT if create else 0
-    fd = os.open(path, flags | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    name = path.name if dir_fd is not None else path
+    fd = os.open(name, flags | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=dir_fd)
     try:
         opened = os.fstat(fd)
         if not stat.S_ISREG(opened.st_mode):
             raise OSError(f"Lock must be a regular file: {path}")
         fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
-        if not os.path.samestat(opened, path.lstat()):
+        if not os.path.samestat(opened, os.stat(name, dir_fd=dir_fd, follow_symlinks=False)):
             raise OSError(f"Lock changed while waiting: {path}")
         yield
     finally:
@@ -311,36 +314,61 @@ def slice_lock(repo_dir: str | Path, run_id: str, slice_id: str, *, blocking: bo
 
 
 _RUN_LOCK_GUARD = threading.Lock()
-_HELD_RUN_LOCKS: Dict[tuple[int, str], int] = {}
+_HELD_RUN_LOCKS: set[tuple[int, int, int, str]] = set()
+
+
+@contextmanager
+def _run_directory(directory: Path, *, create: bool = False) -> Iterator[int | None]:
+    exists = _metadata_directory(directory, strict=True)
+    if not exists:
+        if not create:
+            yield None
+            return
+        try:
+            directory.parent.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        parent_fd = os.open(directory.parent, flags)
+        stack.callback(os.close, parent_fd)
+        if not exists:
+            try:
+                os.mkdir(directory.name, mode=0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+        dir_fd = os.open(directory.name, flags, dir_fd=parent_fd)
+        stack.callback(os.close, dir_fd)
+        yield dir_fd
 
 
 @contextmanager
 def run_lock(repo_dir: str | Path, run_id: str) -> Iterator[None]:
-    """Short-lived exclusive flock guarding read/repair/append on <run_id>.jsonl (thread-reentrant)."""
-    path = run_log_path(repo_dir, run_id).with_suffix(".lock")
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    key = (threading.get_ident(), str(path.resolve()))
+    """Short-lived, thread-reentrant flock guarding read/repair/append on a run ledger."""
+    path = run_log_path(repo_dir, run_id)
+    with _run_directory(path.parent, create=True) as dir_fd, _run_lock(path, dir_fd):
+        yield
+
+
+@contextmanager
+def _run_lock(path: Path, dir_fd: int) -> Iterator[None]:
+    # Serialize first publication of case aliases on case-sensitive volumes, too.
+    lock = path.with_name(f"{path.stem.casefold()}.lock")
+    directory = os.fstat(dir_fd)
+    key = (threading.get_ident(), directory.st_dev, directory.st_ino, lock.name)
     with _RUN_LOCK_GUARD:
-        depth = _HELD_RUN_LOCKS.get(key, 0)
-        if depth > 0:
-            _HELD_RUN_LOCKS[key] = depth + 1
-    if depth > 0:
-        try:
-            yield
-        finally:
-            with _RUN_LOCK_GUARD:
-                _HELD_RUN_LOCKS[key] -= 1
-                if _HELD_RUN_LOCKS[key] <= 0:
-                    _HELD_RUN_LOCKS.pop(key, None)
+        held = key in _HELD_RUN_LOCKS
+    if held:
+        yield
         return
-    with _file_lock(path):
+    with _file_lock(lock, dir_fd=dir_fd):
         with _RUN_LOCK_GUARD:
-            _HELD_RUN_LOCKS[key] = 1
+            _HELD_RUN_LOCKS.add(key)
         try:
             yield
         finally:
             with _RUN_LOCK_GUARD:
-                _HELD_RUN_LOCKS.pop(key, None)
+                _HELD_RUN_LOCKS.remove(key)
 
 
 def _event_type(event: Any) -> str:
@@ -350,34 +378,65 @@ def _event_type(event: Any) -> str:
     return kind
 
 
-def _read_lines(stream) -> tuple[List[Dict[str, Any]], int]:
+def _decode_event(line: bytes, line_number: int) -> dict:
+    try:
+        record = json.loads(line.decode("utf-8"))
+        _event_type(record)
+    except (ValueError, LedgerError) as exc:
+        raise LedgerError("LEDGER_CORRUPT", f"Invalid ledger event on line {line_number}") from exc
+    return record
+
+
+def _validate_run_start(event: dict, run_id: str) -> None:
+    if event.get("run_id") != run_id:
+        raise LedgerError("RUN_ID_CASE_CONFLICT", f"Run {run_id!r} contains ledger for {event.get('run_id')!r}")
+    _apply_event({}, event)
+
+
+def _read_lines(stream, *, run_id: str | None = None) -> tuple[List[Dict[str, Any]], int]:
     events = []
     end = 0
     for line_number, line in enumerate(stream, start=1):
         if not line.endswith(b"\n"):
             break
-        try:
-            record = json.loads(line.decode("utf-8"))
-            _event_type(record)
-        except (ValueError, LedgerError) as exc:
-            raise LedgerError("LEDGER_CORRUPT", f"Invalid ledger event on line {line_number}") from exc
+        record = _decode_event(line, line_number)
+        if line_number == 1 and run_id is not None:
+            _validate_run_start(record, run_id)
         end += len(line)
         events.append(record)
     return events, end
 
 
 @contextmanager
-def _open_log(path: Path, *, append: bool = False):
+def _open_log(path: Path, *, append: bool = False, dir_fd: int | None = None):
     flags = os.O_CREAT | os.O_APPEND | os.O_RDWR if append else os.O_RDONLY
-    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    with os.fdopen(fd, "a+b" if append else "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise LedgerError("LEDGER_CORRUPT", f"Not a regular run ledger: {path}")
-        yield stream
+    directory = _run_directory(path.parent, create=append) if dir_fd is None else nullcontext(dir_fd)
+    with directory as opened_dir:
+        if opened_dir is None:
+            raise FileNotFoundError(path)
+        fd = os.open(path.name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=opened_dir)
+        with os.fdopen(fd, "a+b" if append else "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise LedgerError("LEDGER_CORRUPT", f"Not a regular run ledger: {path}")
+            yield stream
 
 
 def _serialize_event(record: dict) -> bytes:
     return (json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+
+
+def _read_log(path: Path, dir_fd: int) -> tuple[List[Dict[str, Any]], int]:
+    try:
+        with _open_log(path, dir_fd=dir_fd) as stream:
+            events, end = _read_lines(stream, run_id=path.stem)
+    except FileNotFoundError:
+        events, end = [], 0
+    if not events:
+        names = {path.name.casefold(): path.name, path.stem.casefold(): path.stem}
+        for name in os.listdir(dir_fd):
+            if (expected := names.get(name.casefold())) is not None and name != expected:
+                raise LedgerError("RUN_ID_CASE_CONFLICT", f"Run {path.stem!r} conflicts with {name!r}")
+    return events, end
 
 
 def append_event(repo_dir: str | Path, run_id: str, event: Dict[str, Any]) -> Dict[str, Any]:
@@ -390,26 +449,20 @@ def append_event(repo_dir: str | Path, run_id: str, event: Dict[str, Any]) -> Di
         record["ts"] = _utc_now()
     serialized = _serialize_event(record)
     path = run_log_path(repo_dir, run_id)
-    with run_lock(repo_dir, run_id):
-        created = not path.exists()
-        with _open_log(path, append=True) as stream:
-            stream.seek(0)
-            events, end = _read_lines(stream)
-            if kind == "run_created" and events:
-                raise LedgerError("RUN_ALREADY_CREATED", f"Run {run_id} already exists")
-            _apply_event(_project_events(events), record)
+    with _run_directory(path.parent, create=True) as dir_fd, _run_lock(path, dir_fd):
+        events, end = _read_log(path, dir_fd)
+        if kind == "run_created" and events:
+            raise LedgerError("RUN_ALREADY_CREATED", f"Run {run_id} already exists")
+        _apply_event(_project_events(events), record)
+        with _open_log(path, append=True, dir_fd=dir_fd) as stream:
             if stream.seek(0, os.SEEK_END) != end:
                 stream.truncate(end)
                 os.fsync(stream.fileno())
             stream.write(serialized)
             stream.flush()
             os.fsync(stream.fileno())
-        if created:
-            dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+        if not events:
+            os.fsync(dir_fd)
     return record
 
 
@@ -423,20 +476,41 @@ def run_log_complete_offset(repo_dir: str | Path, run_id: str) -> int:
     return _read_run_log(repo_dir, run_id)[1]
 
 
-def _read_run_log(repo_dir: str | Path, run_id: str) -> tuple[List[Dict[str, Any]], int]:
+def _read_run_log(
+    repo_dir: str | Path, run_id: str, *, readonly: bool = False,
+) -> tuple[List[Dict[str, Any]], int]:
     path = run_log_path(repo_dir, run_id)
-    if not _metadata_directory(path.parent):
-        return [], 0
-    with run_lock(repo_dir, run_id):
-        try:
-            with _open_log(path) as stream:
-                return _read_lines(stream)
-        except FileNotFoundError:
+    with _run_directory(path.parent) as dir_fd:
+        if dir_fd is None:
             return [], 0
+        if readonly:
+            return _read_log(path, dir_fd)
+        with _run_lock(path, dir_fd):
+            return _read_log(path, dir_fd)
 
 
 def list_run_ids(repo_dir: str | Path) -> List[str]:
-    return sorted(path.stem for path in runs_dir(repo_dir).glob("*.jsonl") if path.is_file() and not path.is_symlink())
+    """List runs whose ledger begins with a complete, valid run_created event."""
+    directory = runs_dir(repo_dir)
+    run_ids = []
+    with _run_directory(directory) as dir_fd:
+        if dir_fd is None:
+            return []
+        with os.scandir(dir_fd) as entries:
+            for entry in entries:
+                if not (entry.name.endswith(".jsonl") and entry.is_file(follow_symlinks=False)):
+                    continue
+                path = directory / entry.name
+                try:
+                    with _open_log(path, dir_fd=dir_fd) as stream:
+                        line = stream.readline()
+                    if not line.endswith(b"\n"):
+                        continue
+                    _validate_run_start(_decode_event(line, 1), path.stem)
+                except (FileNotFoundError, LedgerError):
+                    continue
+                run_ids.append(path.stem)
+    return sorted(run_ids)
 
 
 def _created_run(event: dict) -> dict:
@@ -615,17 +689,12 @@ def project_run(events: List[Dict[str, Any]]) -> Dict[str, Any]:
     return deepcopy(_project_events(events))
 
 
-def load_run_state(repo_dir: str | Path, run_id: str) -> Dict[str, Any]:
-    """Read and fold current run state under short run_lock."""
-    with run_lock(repo_dir, run_id):
-        try:
-            with _open_log(run_log_path(repo_dir, run_id)) as stream:
-                events = _read_lines(stream)[0]
-        except FileNotFoundError:
-            events = []
-        if not events:
-            raise LedgerError("RUN_NOT_FOUND", f"No run ledger for {run_id}")
-        return _project_events(events)
+def load_run_state(repo_dir: str | Path, run_id: str, *, readonly: bool = False) -> Dict[str, Any]:
+    """Fold complete events, optionally without taking a lock or creating metadata."""
+    events, _ = _read_run_log(repo_dir, run_id, readonly=readonly)
+    if not events:
+        raise LedgerError("RUN_NOT_FOUND", f"No run ledger for {run_id}")
+    return _project_events(events)
 
 
 def validate_slice_spec(spec: Any, *, require_runnable: bool = False) -> tuple[Dict[str, Any], List[str]]:

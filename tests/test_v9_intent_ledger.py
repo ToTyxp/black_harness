@@ -1,9 +1,10 @@
 """Exercise branch identity and passive ledger snapshots."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timedelta
 import hashlib
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 from tests import test_v9_core_and_guards as core
 
+import bbx
 import bbx_git
 import bbx_ledger as ledger
 import bbx_schema
@@ -18,6 +20,15 @@ import bbx_schema
 
 class IntentLedgerTests(core.RepoFixture):
     ref = "refs/heads/feat/intent"
+
+    def cli(self, command, *args, ok=True):
+        output = StringIO()
+        with redirect_stdout(output):
+            code = bbx.main([command, str(self.repo), *args])
+        result = json.loads(output.getvalue())
+        self.assertIs(result["ok"], ok, result)
+        self.assertEqual(code, 0 if ok else 1, result)
+        return result
 
     def test_instance_create_is_serialized_and_removal_is_conditional(self):
         self.assertEqual(ledger.instance_key(self.ref), hashlib.sha256(os.fsencode(self.ref)).hexdigest()[:16])
@@ -150,16 +161,108 @@ class IntentLedgerTests(core.RepoFixture):
         with self.assertRaises(OSError):
             ledger.run_log_complete_offset(self.repo, "symlink")
 
-    def test_offset_refuses_a_redirected_run_directory(self):
+    def test_run_entry_points_refuse_a_redirected_run_directory(self):
         directory = ledger.runs_dir(self.repo)
         directory.parent.mkdir()
         elsewhere = self.root / "elsewhere"
         elsewhere.mkdir()
-        data = {"type": "run_created", "run_id": "foreign"}
-        (elsewhere / "foreign.jsonl").write_text(json.dumps(data) + "\n")
+        data = {"type": "run_created", "run_id": "foreign", "target_ref": self.ref,
+                "base_sha": self.base, "planned_slices": []}
+        foreign = elsewhere / "foreign.jsonl"
+        foreign.write_text(json.dumps(data) + "\n")
         directory.symlink_to(elsewhere, target_is_directory=True)
-        self.assertEqual(ledger.run_log_complete_offset(self.repo, "foreign"), 0)
-        self.assertFalse((elsewhere / "foreign.lock").exists())
+        for operation, args, kwargs in (
+            (ledger.append_event, ("foreign", {"type": "run_abandoned"}), {}),
+            (ledger.load_run_state, ("foreign",), {}),
+            (ledger.load_run_state, ("foreign",), {"readonly": True}),
+            (ledger.list_run_ids, (), {}),
+            (ledger.read_events, ("foreign",), {}),
+            (ledger.run_log_complete_offset, ("foreign",), {}),
+        ):
+            with self.subTest(operation=operation.__name__, kwargs=kwargs):
+                with self.assertRaises(ledger.LedgerError) as denied:
+                    operation(self.repo, *args, **kwargs)
+                self.assertEqual(denied.exception.code, "BAD_LEDGER_PATH")
+        with self.assertRaises(ledger.LedgerError) as denied:
+            with ledger.run_lock(self.repo, "foreign"):
+                self.fail("Locked a redirected run ledger")
+        self.assertEqual(denied.exception.code, "BAD_LEDGER_PATH")
+        self.assertEqual(list(elsewhere.iterdir()), [foreign])
+        self.assertEqual(json.loads(foreign.read_text()), data)
+
+    def test_run_directory_creation_refuses_a_parent_replaced_during_validation(self):
+        parent = ledger.bbx_dir(self.repo)
+        parent.mkdir()
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        lstat = Path.lstat
+
+        def redirect_parent(path, *args, **kwargs):
+            info = lstat(path, *args, **kwargs)
+            if path == parent:
+                parent.rename(self.root / "displaced-bbx")
+                parent.symlink_to(elsewhere, target_is_directory=True)
+            return info
+
+        with patch.object(Path, "lstat", redirect_parent):
+            with self.assertRaises(OSError):
+                with ledger.run_lock(self.repo, "foreign"):
+                    self.fail("Locked a redirected run ledger")
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_listing_skips_unpublished_runs_but_status_reports_later_corruption(self):
+        created = {"type": "run_created", "base_sha": self.base, "target_ref": self.ref}
+        with self.assertRaises(ledger.LedgerError) as invalid:
+            ledger.append_event(self.repo, "invalid", created)
+        self.assertEqual(invalid.exception.code, "BAD_EVENT")
+        self.assertFalse(ledger.run_log_path(self.repo, "invalid").exists())
+
+        event = ledger.append_event(self.repo, "complete", {**created, "planned_slices": []})
+        ledger.run_log_path(self.repo, "empty").touch()
+        ledger.run_log_path(self.repo, "torn").write_bytes(b'{"type":"run_crea')
+        ledger.run_log_path(self.repo, "malformed").write_text(json.dumps({**created, "run_id": "malformed"}) + "\n")
+        self.assertEqual(ledger.list_run_ids(self.repo), ["complete"])
+        self.assertEqual([run["run_id"] for run in self.cli("status")["runs"]], ["complete"])
+
+        path = ledger.run_log_path(self.repo, "complete")
+        path.write_bytes(path.read_bytes() + b"bad event\n")
+        self.assertEqual(ledger.list_run_ids(self.repo), ["complete"])
+        self.assertEqual(self.cli("status", ok=False)["reason"], "LEDGER_CORRUPT")
+        with self.assertRaises(ledger.LedgerError) as corrupt:
+            ledger.append_event(self.repo, "complete", {"type": "run_abandoned"})
+        self.assertEqual(corrupt.exception.code, "LEDGER_CORRUPT")
+        self.assertEqual(json.loads(path.read_bytes().splitlines()[0]), event)
+
+    def test_status_reads_archived_ledgers_without_locks_or_directory_creation(self):
+        directory = ledger.runs_dir(self.repo)
+        self.assertEqual(self.cli("status", "missing", ok=False)["reason"], "RUN_NOT_FOUND")
+        self.assertFalse(directory.exists())
+
+        created = {"type": "run_created", "base_sha": self.base, "target_ref": self.ref, "planned_slices": []}
+        ledger.append_event(self.repo, "archive", created)
+        path = ledger.run_log_path(self.repo, "archive")
+        path.with_suffix(".lock").unlink()
+        directory.chmod(0o555)
+        try:
+            self.assertEqual(self.cli("status", "missing", ok=False)["reason"], "RUN_NOT_FOUND")
+            self.assertEqual(self.cli("status", "archive")["run"]["run_id"], "archive")
+            self.assertEqual([run["run_id"] for run in self.cli("status")["runs"]], ["archive"])
+            self.assertEqual(list(directory.iterdir()), [path])
+        finally:
+            directory.chmod(0o700)
+
+    def test_run_readers_reject_case_aliases_and_mismatched_first_event(self):
+        created = {"type": "run_created", "base_sha": self.base, "target_ref": self.ref, "planned_slices": []}
+        event = ledger.append_event(self.repo, "OWNER", created)
+        ledger.run_log_path(self.repo, "forged").write_text(json.dumps(event) + "\n")
+        for run_id in ("owner", "forged"):
+            for read in (ledger.read_events, ledger.load_run_state):
+                with self.subTest(run_id=run_id, read=read.__name__):
+                    with self.assertRaises(ledger.LedgerError) as conflict:
+                        read(self.repo, run_id)
+                    self.assertEqual(conflict.exception.code, "RUN_ID_CASE_CONFLICT")
+        self.assertEqual(ledger.list_run_ids(self.repo), ["OWNER"])
+        self.assertEqual(ledger.read_events(self.repo, "OWNER"), [event])
 
     def test_review_records_filter_and_publish_atomically(self):
         record = {"review_id": "review-01", "target_ref": self.ref, "instance_id": "inst_" + "a" * 16}
