@@ -528,7 +528,7 @@ class TestPoolExecutableIdentity(unittest.TestCase):
     def test_legacy_status_uses_the_executable_from_the_state_file(self):
         pool = bbx_codex_pool
         with tempfile.TemporaryDirectory() as directory:
-            config = Path(directory)
+            config = Path(directory).resolve()
             original = str(config / "codex-old")
             replacement = str(config / "codex-new")
             active = {"running": True, "stopping": False, "active_turns": 1,
@@ -1532,29 +1532,29 @@ class TestTelemetryClassification(unittest.TestCase):
         self.assertFalse(logs.exists())
 
     def test_bridge_outcomes_match_hook_events(self):
-        bridge = 'TAG="audit run" env TAG2=verify sh "/opt/BBX Plugin/codex-bridge.sh"'
+        cli = 'TAG="audit run" env TAG2=verify python3 -B "/opt/BBX Plugin/bbx.py"'
         cases = (
-            ("run-worker sol", "sol_worker_run", 70, "exit status 70", "GATE_NONZERO_EXIT"),
-            ("resume-worker sol", "sol_worker_run", 78, "exit code 78", "GATE_NONZERO_EXIT"),
-            ("run-worker sol", "sol_worker_run", 1, "exit 1", "GATE_NONZERO_EXIT"),
-            ("run-worker sol", "sol_worker_run", 75, "exit status 75", "CODEX_UPSTREAM_TIMEOUT"),
-            ("run-worker sol", "sol_worker_run", 1, "CODEX_UPSTREAM_TIMEOUT", "CODEX_UPSTREAM_TIMEOUT"),
-            ("resume-worker sol", "sol_worker_run", 79, "exit 79", "SOL_COMPACTION_ESCALATION"),
-            ("run-worker astra", "astra_worker_run", 0, "exit 79 CODEX_UPSTREAM_TIMEOUT", "NONE"),
-            ("resume-worker sol", "sol_worker_run", 0, "", "NONE"),
-            ("resume-reviewer", "reviewer_run", 0, "", "NONE"),
-            ("run-plan-audit", "plan_audit_run", 0, "", "NONE"),
+            ("run repo r1 s1", "sol_worker_run", 70, "exit status 70", "GATE_NONZERO_EXIT"),
+            ("run repo r1 s1 --continue", "sol_worker_run", 78, "exit code 78", "GATE_NONZERO_EXIT"),
+            ("run repo r1 s1 --tier sol", "sol_worker_run", 1, "exit 1", "GATE_NONZERO_EXIT"),
+            ("run repo r1 s1 --backend codex", "sol_worker_run", 75, "exit status 75", "CODEX_UPSTREAM_TIMEOUT"),
+            ("run repo r1 s1", "sol_worker_run", 1, "CODEX_UPSTREAM_TIMEOUT", "CODEX_UPSTREAM_TIMEOUT"),
+            ("run repo r1 s1 --continue", "sol_worker_run", 79, "exit 79", "SOL_COMPACTION_ESCALATION"),
+            ("run repo r1 s1 --tier astra", "astra_worker_run", 0, "exit 79 CODEX_UPSTREAM_TIMEOUT", "NONE"),
+            ("run repo r1 s1 --continue", "sol_worker_run", 0, "", "NONE"),
+            ("review repo --prompt p.md", "reviewer_run", 0, "", "NONE"),
+            ("review repo --prompt p.md --mode plan-audit", "plan_audit_run", 0, "", "NONE"),
             ("probe", "pool_probe", 0, "", "NONE"),
-            ("probe", "pool_probe", 78, "last result was exit 0", "GATE_NONZERO_EXIT"),
+            ("probe --stats", "pool_probe", 78, "last result was exit 0", "GATE_NONZERO_EXIT"),
         )
         with patch("bbx_pool_bridge.append_event") as append:
             for subcommand, action, rc, error, kind in cases:
                 with self.subTest(subcommand=subcommand, rc=rc, error=error):
-                    args = {"CommandLine": f"{bridge} {subcommand} task"}
+                    args = {"CommandLine": f"{cli} {subcommand}"}
                     event = classify_post_tool("run_command", args, error, reported_exit=rc)
                     expected = ("codex_bridge", action, rc, rc != 0, kind)
                     self.assertEqual(event, expected)
-                    if error and rc and subcommand != "probe":
+                    if error and rc and not subcommand.startswith("probe"):
                         self.assertEqual(classify_post_tool("run_command", args, error), expected)
                     record(action, rc, 0, err_str=error)
                     row = append.call_args.kwargs
@@ -1565,22 +1565,24 @@ class TestTelemetryClassification(unittest.TestCase):
 
     def test_shell_target_and_immediate_subcommand_control_classification(self):
         cases = (
-            ("grep recast worktree.sh", "other", "run_command"),
-            ('python3 -c "print(\'worktree.sh recast\')"', "other", "run_command"),
-            ('sh -c "worktree.sh recast"', "other", "run_command"),
-            ("echo recast && worktree.sh recast", "other", "run_command"),
-            ("worktree.sh recast | cat", "other", "run_command"),
-            ("worktree.sh recast\nprintf done", "other", "run_command"),
-            ("bash worktree.sh recast", "worktree", "recast_worktree"),
-            ("zsh worktree.sh land-agile", "worktree", "agile_land"),
-            ("env -u FOO sh /path/codex-bridge.sh run-worker sol", "codex_bridge", "sol_worker_run"),
-            ("env --unset=FOO sh /path/codex-bridge.sh run-worker sol", "codex_bridge", "sol_worker_run"),
-            ('worktree.sh create "recast later"', "worktree", "run_command"),
-            ('codex-bridge.sh run-worker other "run-worker sol"', "codex_bridge", "run_command"),
-            ("verify-module.sh orders", "verify_module", "run_command"),
-            ("assemble-candidate.sh orders", "assemble_candidate", "run_command"),
-            ("prepare-candidate.sh orders", "prepare_candidate", "run_command"),
-            ("promote-candidate.sh orders", "promote_candidate", "run_command"),
+            ("grep recast bbx.py", "other", "run_command"),
+            ('python3 -c "print(\'bbx.py recast repo r1 s1\')"', "other", "run_command"),
+            ('sh -c "python3 -B bbx.py recast repo r1 s1"', "other", "run_command"),
+            ("echo recast && python3 -B bbx.py recast repo r1 s1", "other", "run_command"),
+            ("python3 -B bbx.py recast repo r1 s1 | cat", "other", "run_command"),
+            ("python3 -B bbx.py recast repo r1 s1\nprintf done", "other", "run_command"),
+            ("python3 -B bbx.py recast repo r1 s1", "worktree", "recast_worktree"),
+            ("env -u FOO python3 -B /path/bbx.py run repo r1 s1 --tier sol", "codex_bridge", "sol_worker_run"),
+            ("env --unset=FOO python3 -B /path/bbx.py run repo r1 s1 --tier astra", "codex_bridge", "astra_worker_run"),
+            ('python3 -B bbx.py status repo "recast later"', "worktree", "run_command"),
+            ("sh publish-plugin-release.sh", "publish_release", "run_command"),
+            ("python3 -B codex_net_gateway.py status", "codex_net_gateway", "run_command"),
+            ("bash worktree.sh recast", "other", "run_command"),
+            ("sh /path/codex-bridge.sh run-worker sol", "other", "run_command"),
+            ("verify-module.sh orders", "other", "run_command"),
+            ("assemble-candidate.sh orders", "other", "run_command"),
+            ("prepare-candidate.sh orders", "other", "run_command"),
+            ("promote-candidate.sh orders", "other", "run_command"),
         )
         for cmd, component, action in cases:
             with self.subTest(command=cmd):
@@ -1590,7 +1592,7 @@ class TestTelemetryClassification(unittest.TestCase):
         self.assertEqual(notes, ("worktree", "recast_notes_written", 0, False, "NONE"))
 
     def test_error_text_with_exit_zero_requires_explicit_success(self):
-        args = {"CommandLine": "sh codex-bridge.sh run-worker sol"}
+        args = {"CommandLine": "python3 -B bbx.py run repo r1 s1 --tier sol"}
         for error in ("expected exit 0, got crash", "expected exit code 0, got crash"):
             with self.subTest(error=error):
                 self.assertEqual(
@@ -1616,6 +1618,6 @@ class TestTelemetryClassification(unittest.TestCase):
                     ("other", action, expected_exit, False, "NONE"),
                 )
         self.assertEqual(
-            classify_post_tool("run_command", {"CommandLine": "verify-module.sh orders"}, "file does not exist"),
-            ("verify_module", "run_command", 1, True, "GATE_NONZERO_EXIT"),
+            classify_post_tool("run_command", {"CommandLine": "sh publish-plugin-release.sh"}, "file does not exist"),
+            ("publish_release", "run_command", 1, True, "GATE_NONZERO_EXIT"),
         )

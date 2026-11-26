@@ -1431,17 +1431,24 @@ class PreToolUseTests(unittest.TestCase):
                          ("worktree", "run_command", 0, False, "NONE"))
 
     def test_telemetry_uses_existing_action_names(self):
+        sha = "a" * 40
         for invocation, action in {
-            "run --backend sol": "sol_worker_run", "run --backend=astra": "astra_worker_run",
+            f"run {self.repo} run slice --backend sol": "sol_worker_run",
+            f"run {self.repo} run slice --backend=astra": "astra_worker_run",
             f"run {self.repo} run astra --backend codex": "sol_worker_run",
             f"run {self.repo} run slice --backend codex --tier astra": "astra_worker_run",
             f"run {self.repo} run slice --tier=sol --backend=codex": "sol_worker_run",
             f"run {self.repo} run slice --tier=astra": "astra_worker_run",
             f"review {self.repo} --prompt prompt.md --mode plan-audit": "plan_audit_run",
             f"review {self.repo} --prompt=prompt.md --mode=plan-audit": "plan_audit_run",
-            "review": "reviewer_run", "review --plan": "plan_audit_run", "probe": "pool_probe",
-            "child-create": "child_create", "stage": "stage_agile", "land-batch": "land_batch",
-            "merge-main": "child_merge", "recast": "recast_worktree", "batch-init": "batch_init",
+            f"review {self.repo} --prompt prompt.md": "reviewer_run",
+            "probe": "pool_probe",
+            f"child-create {self.repo} feat/child": "child_create",
+            f"stage {self.repo} run slice": "stage_agile",
+            f"land-batch {self.repo} run": "land_batch",
+            f"merge-main {self.repo} feat/child {sha}": "child_merge",
+            f"recast {self.repo} run slice": "recast_worktree",
+            f"batch-init {self.repo} --branch feat/child --goal check --slices '[]'": "batch_init",
         }.items():
             with self.subTest(invocation=invocation):
                 args = {"CommandLine": f"{self.command} {invocation}"}
@@ -1449,3 +1456,14 @@ class PreToolUseTests(unittest.TestCase):
                 self.assertEqual(actual, action)
                 if invocation.partition(" ")[0] in {"run", "review", "probe"}:
                     self.assertEqual(comp, "codex_bridge")
+        for retired in (
+            f"review {self.repo} --prompt prompt.md --plan",
+            f"review {self.repo} --prompt prompt.md --plan-audit",
+            f"run {self.repo} run slice --model astra",
+            f"plan-audit {self.repo}",
+            f"run-plan-audit {self.repo}",
+        ):
+            with self.subTest(retired=retired):
+                args = {"CommandLine": f"{self.command} {retired}"}
+                self.assertEqual(classify_post_tool("run_command", args, "", 0),
+                                 ("worktree", "run_command", 0, False, "NONE"))
