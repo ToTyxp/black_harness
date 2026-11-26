@@ -233,6 +233,26 @@ class IntentLedgerTests(core.RepoFixture):
         self.assertEqual(corrupt.exception.code, "LEDGER_CORRUPT")
         self.assertEqual(json.loads(path.read_bytes().splitlines()[0]), event)
 
+    def test_unrelated_child_merge_ignores_unpublished_run_ledgers(self):
+        directory = ledger.runs_dir(self.repo)
+        directory.mkdir(parents=True)
+        empty = ledger.run_log_path(self.repo, "empty")
+        empty.touch()
+        torn = ledger.run_log_path(self.repo, "torn")
+        partial = b'{"type":"run_created","run_id":"torn"'
+        torn.write_bytes(partial)
+        branch = "feat/unrelated"
+        child = bbx_git.child_create(self.repo, branch)
+        wt = Path(child["child_wt"])
+        core.git(wt, "commit", "--allow-empty", "-qm", "verified change")
+        verified = core.git(wt, "rev-parse", "HEAD")
+
+        merged = self.cli("merge-main", branch, verified)
+        self.assertEqual((merged["main_after"], merged["run_ids"]), (verified, []))
+        self.assertEqual(core.git(self.repo, "rev-parse", "main"), verified)
+        self.assertEqual((empty.read_bytes(), torn.read_bytes()), (b"", partial))
+        self.assertEqual({path.name for path in directory.iterdir()}, {empty.name, torn.name})
+
     def test_status_reads_archived_ledgers_without_locks_or_directory_creation(self):
         directory = ledger.runs_dir(self.repo)
         self.assertEqual(self.cli("status", "missing", ok=False)["reason"], "RUN_NOT_FOUND")

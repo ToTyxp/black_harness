@@ -789,6 +789,10 @@ def _merge_run_entries(entries: Iterable[dict]) -> List[dict]:
     return sorted(by_id.values(), key=_run_entry_order)
 
 
+def _ordered_merge_runs(entries: Iterable[dict], run_ids: Iterable[str]) -> List[str]:
+    return list(dict.fromkeys([*(entry["run_id"] for entry in entries), *run_ids]))
+
+
 def write_merge_record(
     repo_dir: str | Path,
     *,
@@ -802,8 +806,9 @@ def write_merge_record(
     merged_at: str | None = None,
     intent_source: dict | None = None,
     reviews: Iterable[Any] | None = None,
+    canonical_order: bool = False,
 ) -> Path:
-    """Atomically record one child-to-main merge keyed by verified_sha."""
+    """Atomically upsert a merge, optionally ordering runs by entry and reviews by snapshot."""
     if not schema.HEX40_RE.fullmatch(verified_sha):
         raise LedgerError("BAD_SHA", f"Invalid verified SHA: {verified_sha!r}")
     path = merges_dir(repo_dir) / f"{verified_sha}.json"
@@ -817,12 +822,19 @@ def write_merge_record(
             or (previous_instance is not None and instance_id is not None and previous_instance != instance_id)
         ):
             raise LedgerError("MERGE_RECORD_CONFLICT", f"Conflicting merge record for {verified_sha}")
-        entries = [*existing.get("run_entries", []), *(run_entries or ())]
+        entries = _merge_run_entries([*existing.get("run_entries", []), *(run_entries or ())])
         runs = list(dict.fromkeys([
             *existing.get("runs", existing.get("run_ids", [])), *map(_identifier, run_ids),
         ]))
+        previous_reviews = existing.get("reviews", [])
+        snapshot_reviews = list(reviews or ())
+        if canonical_order:
+            runs = _ordered_merge_runs(entries, runs)
+            review_order = [*snapshot_reviews, *previous_reviews]
+        else:
+            review_order = [*previous_reviews, *snapshot_reviews]
         all_reviews = []
-        for review in [*existing.get("reviews", []), *(reviews or ())]:
+        for review in review_order:
             if review not in all_reviews:
                 all_reviews.append(review)
         schema._atomic_write_json(str(path), {
@@ -832,7 +844,7 @@ def write_merge_record(
             "instance_id": previous_instance if instance_id is None else instance_id,
             "merged_at": existing.get("merged_at") or merged_at or _utc_now(),
             "intent_source": existing.get("intent_source") if intent_source is None else intent_source,
-            "runs": runs, "run_entries": _merge_run_entries(entries), "reviews": all_reviews,
+            "runs": runs, "run_entries": entries, "reviews": all_reviews,
         })
     return path
 

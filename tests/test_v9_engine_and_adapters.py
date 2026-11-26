@@ -1057,7 +1057,7 @@ class EngineTests(unittest.TestCase):
         self.write_merge.assert_called_once_with(self.repo, verified_sha=LANDED, target_ref=REF,
                                                 main_before=BASE, main_after=LANDED, run_ids=runs, run_entries=entries,
                                                 instance_id=INSTANCE, merged_at=merged_at, intent_source=intent,
-                                                reviews=["rev_z", "rev_a"])
+                                                reviews=["rev_z", "rev_a"], canonical_order=True)
 
     def test_merge_main_recovers_pending_runs_even_if_child_ref_is_gone(self):
         self.intent_source.return_value = {"instance_id": OTHER_INSTANCE, "kind": "chief_summarized"}
@@ -1080,7 +1080,8 @@ class EngineTests(unittest.TestCase):
         merge.assert_not_called()
         self.write_merge.assert_called_once_with(self.repo, verified_sha=LANDED, target_ref=REF,
                                                 main_before=BASE, main_after=LANDED, run_ids=["recorded"], run_entries=[],
-                                                instance_id=None, merged_at=merged_at, intent_source=None, reviews=[])
+                                                instance_id=None, merged_at=merged_at, intent_source=None, reviews=[],
+                                                canonical_order=True)
         self.assertEqual(result["run_ids"], ["recorded"])
         self.assertTrue(result["merge_telemetry"]["pending_reentry"])
         self.assertFalse(pending.exists())
@@ -1109,7 +1110,34 @@ class EngineTests(unittest.TestCase):
                                                 main_after=LANDED, run_ids=["recorded", "eligible"],
                                                 run_entries=[self.merge_entry("recorded", True),
                                                              self.merge_entry("eligible", True)],
-                                                instance_id=None, merged_at=merged_at, intent_source=None, reviews=[])
+                                                instance_id=None, merged_at=merged_at, intent_source=None, reviews=[],
+                                                canonical_order=True)
+
+    def test_merge_main_preserves_legacy_membership_when_the_run_ledger_is_restored(self):
+        self.instance.return_value = None
+        self.merge_records.side_effect = self.read_merge_from_disk
+        self.write_merge.side_effect = self.write_merge_to_disk
+        historical = self.root / f"{TIP}.json"
+        historical.write_text(json.dumps({"verified_sha": TIP, "target_ref": REF,
+                                          "main_before": BASE, "main_after": TIP, "run_ids": ["restored"]}))
+        with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
+              patch.object(bbx, "_branch_tip", side_effect=[TIP, TIP, LANDED]),
+              patch.object(bbx, "require_direct_branch"), patch.object(bbx, "_git_ref_oid", return_value=LANDED),
+              patch.object(bbx, "_is_ancestor", side_effect=lambda repo, a, b: a == TIP and b == LANDED),
+              patch.object(bbx, "_merge_run_trailers", return_value=set()),
+              patch.object(bbx_git, "merge_child_to_main", autospec=True,
+                           return_value={"main_before": TIP, "main_after": LANDED, "target_ref": REF})):
+            self.cli("merge-main", "feat/demo", TIP)
+            upgraded = json.loads(historical.read_text())
+            self.assertEqual((upgraded["schema"], upgraded["runs"], upgraded["run_entries"]),
+                             ("bbx.merge.v2", ["restored"], []))
+
+            self.merge_run("restored", "2026-11-25T02:00:00Z", instance=None, landed=TIP)
+            self.merge_run("new", "2026-11-25T03:00:00Z", instance=None, landed=LANDED)
+            later = self.cli("merge-main", "feat/demo", LANDED)
+        self.assertEqual(later["run_ids"], ["new"])
+        self.assertEqual(json.loads(Path(later["merge_record"]).read_text())["run_entries"],
+                         [self.merge_entry("new", True)])
 
     def test_merge_cas_rewrites_pending_interval_once_before_fast_forward(self):
         for error in ("MAIN_MOVED", "BRANCH_CAS_FAILED"):
@@ -1251,7 +1279,8 @@ class EngineTests(unittest.TestCase):
                            return_value={"main_before": TIP, "main_after": LANDED, "target_ref": REF}) as merge):
             self.write_merge_to_disk(
                 self.repo, verified_sha=old_tip, target_ref=REF, main_before=BASE, main_after=old_tip,
-                instance_id=INSTANCE, run_entries=earlier_entries, reviews=["recorded"],
+                instance_id=INSTANCE, run_ids=[entry["run_id"] for entry in earlier_entries],
+                run_entries=earlier_entries, reviews=["recorded"],
             )
             self.write_merge_to_disk(
                 self.repo, verified_sha=TIP, target_ref=REF, main_before=old_tip, main_after=TIP,
@@ -1270,15 +1299,21 @@ class EngineTests(unittest.TestCase):
             self.read_reviews.return_value.append(
                 {"review_id": "a-late-review", "instance_id": INSTANCE, "ts": "2026-11-25T02:00:00Z"}
             )
-            late = self.cli("merge-main", "feat/demo", LANDED)
+            with (patch.object(os, "replace", wraps=os.replace) as replace,
+                  patch.object(bbx_ledger, "_file_lock", wraps=bbx_ledger._file_lock) as locks):
+                late = self.cli("merge-main", "feat/demo", LANDED)
+            replace.assert_called_once()
+            self.assertEqual(Path(replace.call_args.args[1]), record)
+            self.assertEqual(locks.call_args_list.count(call(record.with_suffix(".lock"))), 1)
+            updated = json.loads(record.read_text())
             again = self.cli("merge-main", "feat/demo", LANDED)
         merge.assert_called_once()
         self.assertEqual((late["run_ids"], again["run_ids"]), (["late-ledger"], []))
-        updated = json.loads(record.read_text())
         self.assertEqual((updated["main_before"], updated["merged_at"]), (TIP, frozen["merged_at"]))
         self.assertEqual(updated["runs"], ["late-ledger", "progressed", "promoted", "new"])
         self.assertEqual(updated["run_entries"], [self.merge_entry("late-ledger", True), *frozen["run_entries"]])
         self.assertEqual(updated["reviews"], ["a-late-review", "z-review"])
+        self.assertEqual(json.loads(record.read_text()), updated)
 
     def test_merge_cleanup_checks_identity_under_lock_and_preserves_reused_branch(self):
         child_path = self.root / "child"

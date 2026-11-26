@@ -664,10 +664,6 @@ def _merge_run_ids(record):
     return record.get("runs", record.get("run_ids", ()))
 
 
-def _ordered_merge_runs(entries, run_ids):
-    return list(dict.fromkeys([*(entry["run_id"] for entry in entries), *run_ids]))
-
-
 def _merge_runs(repo, snapshot, seed, earlier):
     target, instance_id = snapshot["target_ref"], snapshot["instance_id"]
     verified = snapshot["verified_sha"]
@@ -679,10 +675,11 @@ def _merge_runs(repo, snapshot, seed, earlier):
         for entry in ledger._merge_run_entries(entry for record in history for entry in record.get("run_entries", ()))
     }
     previously_merged = {run_id for run_id, entry in previous_entries.items() if entry["has_merged_evidence"]}
-    previously_merged.update(run_id for record in history if "run_entries" not in record
-                             for run_id in _merge_run_ids(record))
+    for record in history:
+        represented = {entry["run_id"] for entry in record.get("run_entries", ())}
+        previously_merged.update(set(_merge_run_ids(record)) - represented)
     entries = list(seed.get("run_entries", ()))
-    seeded = _ordered_merge_runs(entries, _merge_run_ids(seed))
+    seeded = ledger._ordered_merge_runs(entries, _merge_run_ids(seed))
     seeded_ids = set(seeded)
     legacy_seed = seeded_ids - {entry["run_id"] for entry in entries}
     for run_id in ledger.list_run_ids(repo):
@@ -707,7 +704,7 @@ def _merge_runs(repo, snapshot, seed, earlier):
         entries.append({"run_id": run_id, "created_at": run["ts"], "ledger_offset": offset,
                         "has_merged_evidence": evidence})
     entries = ledger._merge_run_entries(entries)
-    return _ordered_merge_runs(entries, seeded), entries
+    return ledger._ordered_merge_runs(entries, seeded), entries
 
 
 def _merge_reviews(repo, snapshot, seed, earlier):
@@ -734,18 +731,8 @@ def _merge_snapshot(repo, metadata, main_before, seed, earlier_records):
 
 
 def _publish_merge(repo, snapshot):
-    runs, reviews = snapshot["runs"], snapshot["reviews"]
-    record = ledger.write_merge_record(repo, run_ids=runs, **{k: v for k, v in snapshot.items() if k != "runs"})
-    # The ledger upserts append IDs to existing arrays. Apply the snapshot
-    # order under the same record lock when late entries sort before them.
-    with ledger._file_lock(record.with_suffix(".lock")):
-        saved = ledger._read_json_record(record)
-        if saved:
-            ordered_runs = _ordered_merge_runs(saved["run_entries"], saved["runs"])
-            ordered_reviews = [*reviews, *(review_id for review_id in saved["reviews"] if review_id not in reviews)]
-            if (ordered_runs, ordered_reviews) != (saved["runs"], saved["reviews"]):
-                _atomic_write_json(str(record), {**saved, "runs": ordered_runs, "reviews": ordered_reviews})
-    return record
+    return ledger.write_merge_record(repo, run_ids=snapshot["runs"], canonical_order=True,
+                                     **{key: value for key, value in snapshot.items() if key != "runs"})
 
 
 def _merge_main(args):
