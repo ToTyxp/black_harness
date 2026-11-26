@@ -38,6 +38,14 @@ def task_tmp(cwd):
     return private_dir(directory)
 
 
+def session_busy_lock(config, session_id):
+    """Acquire a non-blocking exclusive turn lock for session_id separate from SessionState metadata locks."""
+    if not isinstance(session_id, str) or not UUID_RE.fullmatch(session_id):
+        raise ValueError("Invalid Codex session ID")
+    directory = private_dir(Path(config) / "pool-sessions")
+    return lock_file(directory / f"{session_id.lower()}.busy.lock", nonblocking=True)
+
+
 class SessionState:
     def __init__(self, config, session_id, cwd):
         if not UUID_RE.fullmatch(session_id):
