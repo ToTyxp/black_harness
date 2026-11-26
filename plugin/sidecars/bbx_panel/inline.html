@@ -57,7 +57,7 @@
       modeText.textContent = '未绑定项目';
     }
 
-    document.getElementById('timerText').textContent = S.timer_installed ? 'launchd 定时已激活' : '手动按需巡检模式';
+    document.getElementById('timerText').textContent = S.timer_installed ? 'launchd 定时已激活' : '定时巡检未启动';
     document.getElementById('cfgHint').textContent = 'SMTP: ' + (S.smtp_configured ? '已配' : '待填') + ' · API: ' + (S.api_configured ? '已配' : '本地兜底');
 
     // Pruning reports stale descriptions from ARCHITECTURE.md.

@@ -6,7 +6,7 @@
  * 2. Never writes inside the read-only plugin snapshot directory (__dirname).
  * 3. Resolves workspaces strictly from file:// URIs or host conversation transcripts,
  *    and invokes bbx_ctl.py via execFileSync array arguments (zero shell interpolation).
- * 4. Returns panel status and scan counts without raw tool errors or workspace paths.
+ * 4. Returns sanitized panel status.
  */
 import { execFile, execFileSync } from 'node:child_process';
 import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
@@ -173,31 +173,6 @@ export function handleAutopilot(data = {}, fallbackConv = '') {
     return { ok: true, autopilot: result.autopilot === true, paused: result.paused === true };
   } catch {
     return { ok: false, error: 'AUTOPILOT_FAILED' };
-  }
-}
-
-export function handleScan(data = {}, fallbackConv = '') {
-  try {
-    const ws = resolveWorkspace(data, fallbackConv);
-    const convId = resolveConvId(data, fallbackConv);
-    const args = ws ? ['scan', '--workspace', ws] : ['scan', '--no-workspace'];
-    if (convId) args.push('--conversation-id', convId);
-    const raw = runBbxCtl(args);
-    const sr = raw?.scan_result || {};
-    return {
-      ok: true,
-      scan_result: {
-        new_events: Number(sr.new_events) || 0,
-        anomalies: Number(sr.anomalies) || 0,
-        new_tickets: Number(sr.new_tickets) || 0,
-        retried_notifications: Number(sr.retried_notifications) || 0,
-        api_called: Boolean(sr.api_called),
-        email_state: String(sr.email_state || 'NONE').slice(0, 48),
-      },
-      status: raw?.status || null,
-    };
-  } catch {
-    return { ok: false, error: 'SCAN_FAILED' };
   }
 }
 

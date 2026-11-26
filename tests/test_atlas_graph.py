@@ -603,6 +603,29 @@ raise RuntimeError("source must never execute")
         self.assertFalse(any({"label", "name-layers"}.intersection(call.args[0]) for call in popen.call_args_list))
         self.assertFalse(self.cache().with_suffix(".lock").exists())
 
+    def test_panel_status_reads_cached_names_without_rewriting_them(self):
+        rows = self.modules({"a": ["e"], "b": [], "c": [], "d": [], "e": []})
+        self.write("ARCHITECTURE.md", "".join(
+            f"| {row['module_id']} | {row['only_does']} | none | local |\n" for row in rows
+        ))
+        self.set_cache({"a,b,c,retired": {"name": "调度", "why": "处理来件"}})
+        original = self.cache().read_bytes()
+        with patch.object(bbx_ctl, "check_timer_installed", return_value=False):
+            status = bbx_ctl.collect_status(str(self.workspace), include_speed=False)
+        self.assertEqual(status["atlas_graph"]["layers"][0]["label"], "调度")
+        self.assertEqual(self.cache().read_bytes(), original)
+        self.assertFalse(self.cache().with_suffix(".lock").exists())
+
+    def test_timer_probe_accepts_an_overridden_config_directory(self):
+        with patch.dict(os.environ, CODEX_BLACKBOX_SELFTEST="0"), \
+             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            self.assertTrue(bbx_ctl.check_timer_installed())
+            self.assertEqual(run.call_args.args[0], [
+                "launchctl", "print", f"gui/{os.getuid()}/{bbx_ctl.TRIAGE_TIMER_LAUNCHD_LABEL}",
+            ])
+            run.side_effect = FileNotFoundError
+            self.assertFalse(bbx_ctl.check_timer_installed())
+
     def fake_bridge(self, script):
         bridge = self.temp / "fake-bridge.sh"
         bridge.write_text(script, encoding="utf-8")

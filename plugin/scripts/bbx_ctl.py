@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Workspace pause, resume, scan and sanitized panel status."""
+"""Workspace controls and sanitized panel status."""
 
 import argparse
 import datetime as dt
@@ -36,7 +36,9 @@ from guards.defaults import (  # noqa: E402
     UI_FONT_SIZE_MIN,
     resolve_entry_autopilot,
     resolve_entry_paused,
+    validate_launchd_label,
 )
+from guards.policy import workspace_config_dir  # noqa: E402
 
 # 注：原 /bbx-doctor 技能已归档至 plugin/skills_archived/bbx-doctor/SKILL.md.disabled（不再随全局插件加载）
 SLASH_COMMANDS = list(DEFAULT_SLASH_COMMANDS)
@@ -83,11 +85,16 @@ def detect_release_sha() -> str:
 
 
 def check_timer_installed(label: str = TRIAGE_TIMER_LAUNCHD_LABEL) -> bool:
-    if os.environ.get("CODEX_BLACKBOX_CONFIG_DIR"):
+    if os.environ.get("CODEX_BLACKBOX_SELFTEST") == "1":
         return False
-    uid = os.getuid()
-    res = subprocess.run(["launchctl", "print", f"gui/{uid}/{label}"], capture_output=True)
-    return res.returncode == 0
+    try:
+        target = f"gui/{os.getuid()}/{validate_launchd_label(label)}"
+        res = subprocess.run(
+            ["launchctl", "print", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1,
+        )
+        return res.returncode == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
 
 
 SPEED_ACTIONS = frozenset({
@@ -712,7 +719,7 @@ def normalize_ui_prefs(raw: object) -> Dict[str, Any]:
 
 
 def load_ui_prefs() -> Dict[str, Any]:
-    path = Path(bbx_schema.get_config_dir()) / UI_PREFS_FILE
+    path = Path(workspace_config_dir()) / UI_PREFS_FILE
     try:
         return normalize_ui_prefs(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError):
@@ -721,8 +728,9 @@ def load_ui_prefs() -> Dict[str, Any]:
 
 def save_ui_prefs(raw: object) -> Dict[str, Any]:
     prefs = normalize_ui_prefs(raw)
-    path = os.path.join(bbx_schema.get_config_dir(), UI_PREFS_FILE)
-    bbx_schema._atomic_write_json(path, prefs)
+    path = os.path.join(workspace_config_dir(), UI_PREFS_FILE)
+    with bbx_schema.acquire_shared_locks():
+        bbx_schema._atomic_write_json(path, prefs)
     return prefs
 
 
@@ -738,19 +746,19 @@ def collect_status(
     if not has_ws:
         ws_state = {}
     elif ws_state is None:
-        ws_state = bbx_schema.get_workspace_state(ws_real, persist_migration=True)
+        ws_state = bbx_schema.get_workspace_state(ws_real, persist_migration=False)
     paused = has_ws and resolve_entry_paused(ws_state)
     mode = ("paused" if paused else "active") if has_ws else "unscoped"
 
-    cfg_dir = triage_mailer.get_config_dir()
-    env_path = triage_mailer.ensure_triage_env_template(cfg_dir)
-    cfg = triage_mailer.load_env_file(env_path)
-    api_ready = bool((cfg.get("TRIAGE_API_BASE") or "").strip() and (cfg.get("TRIAGE_API_KEY") or "").strip())
-    smtp_ready = bool((cfg.get("SMTP_HOST") or "").strip() and (cfg.get("ALERT_TO_EMAIL") or "").strip())
+    cfg = triage_mailer.load_triage_config(workspace_config_dir())
+    try:
+        smtp_ready = triage_mailer.validate_smtp_config(cfg)
+    except (RuntimeError, ValueError):
+        smtp_ready = False
 
     # UI 全面静默：异常工单不再暴露到日常面板，由后台邮件通知 + 专用排障会话/自动化集中处理
     raw_modules = parse_workspace_atlas(ws_real)
-    atlas_graph = bbx_atlas.build_atlas_graph(ws_real, raw_modules) if has_ws else bbx_atlas.empty_graph()
+    atlas_graph = bbx_atlas.build_atlas_graph(ws_real, raw_modules, read_only=True)
     atlas_modules = [
         {
             "module_id": bbx_atlas._safe_text(row["module_id"], 64, ws_real),
@@ -772,7 +780,7 @@ def collect_status(
         "paused_workspaces_count": _count_paused_workspaces(),
         "release_sha": detect_release_sha(),
         "timer_installed": check_timer_installed(),
-        "api_configured": api_ready,
+        "api_configured": triage_mailer.is_api_configured(cfg),
         "smtp_configured": smtp_ready,
         "open_count": 0,
         "uncertain_count": 0,
@@ -830,11 +838,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    for name in ("status", "pause", "resume", "scan"):
+    for name in ("status", "pause", "resume"):
         p = sub.add_parser(name)
         p.add_argument("--workspace", default=os.getcwd())
         p.add_argument("--conversation-id", default="")
-        if name in ("status", "scan"):
+        if name == "status":
             p.add_argument("--no-workspace", action="store_true")
 
     p_auto = sub.add_parser("autopilot")
@@ -871,9 +879,6 @@ def main() -> None:
                 result = bbx_schema.get_workspace_state(ws, persist_migration=False)
             else:
                 result = bbx_schema.set_workspace_autopilot(ws, {"on": True, "off": False, "toggle": None}[args.state])
-        elif args.cmd == "scan":
-            scan_res = triage_mailer.run_once()
-            result = {"scan_result": scan_res, "status": collect_status(ws, conversation_id=conv_id)}
         elif args.cmd == "net-speed":
             result = run_net_speed()
         elif args.cmd == "speed-live":

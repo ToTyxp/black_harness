@@ -173,6 +173,34 @@ class PaneSnapshotTests(unittest.TestCase):
             ["/bbx-panel", "/bbx-auto", "/bbx-map", "/bbx-plan-max"],
         )
 
+    def test_status_reads_triage_environment_without_creating_config(self):
+        config = self.root / "config"
+        self.env.update(
+            TRIAGE_API_BASE="https://triage.example.invalid/v1",
+            TRIAGE_API_KEY="fixture-key",
+            SMTP_HOST="smtp.example.invalid",
+            ALERT_TO_EMAIL="alerts@example.invalid",
+            SMTP_MODE="ssl",
+            SMTP_PORT="465",
+        )
+        status = self.ctl("status")
+        self.assertTrue(status["api_configured"])
+        self.assertTrue(status["smtp_configured"])
+        self.assertFalse(config.exists())
+        self.assertNotIn("fixture-key", json.dumps(status))
+
+        config.mkdir()
+        state_file = config / "workspace_state.json"
+        original = json.dumps({"workspaces": {str(self.workspace): {"mode": "paused"}}})
+        state_file.write_text(original, encoding="utf-8")
+        (config / "triage.env").write_text("TRIAGE_API_KEY=file-key\n", encoding="utf-8")
+        self.env.update(TRIAGE_API_KEY="", SMTP_PORT="invalid")
+        status = self.ctl("status")
+        self.assertTrue(status["paused"])
+        self.assertFalse(status["api_configured"])
+        self.assertFalse(status["smtp_configured"])
+        self.assertEqual(state_file.read_text(encoding="utf-8"), original)
+
     def test_autopilot_cli_persists_and_reports_state(self):
         self.assertIs(self.ctl("status")["autopilot"], DEFAULT_WORKSPACE_AUTOPILOT)
         self.ctl("autopilot", "--state", "off")
@@ -218,6 +246,8 @@ await main.link(async (specifier) => {
   });
 });
 await main.evaluate();
+assert.equal(routes.has('/api/scan'), false);
+assert.ok(!pages.get('/')().includes('scan-btn'));
 
 function post(path, body) {
   assert.equal(routes.get(path)?.method, 'POST', path);

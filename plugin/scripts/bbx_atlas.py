@@ -1222,11 +1222,14 @@ def _name_lock(path, inherited=None):
             os.close(fd)
 
 
-def _apply_names(graph, root):
-    if not graph["layers"] or (path := _cache_path(root)) is None:
+def _apply_names(graph, root, *, read_only=False):
+    if not graph["layers"] or (path := _cache_path(root, read_only=read_only)) is None:
         return
     cache = _read_cache(path, root)
     labels = _CachedLabels(graph, cache)
+    if read_only:
+        labels.apply(graph)
+        return
     allow_spawn = "CODEX_BLACKBOX_CONFIG_DIR" not in os.environ or bool(os.environ.get("BBX_ATLAS_BRIDGE"))
     should_spawn = (labels.missing and allow_spawn and cache["fail_until"] <= time.time()
                     and not policy.is_workspace_paused_fast(str(root)))
@@ -1251,14 +1254,14 @@ def _apply_names(graph, root):
     labels.apply(graph)
 
 
-def _panel_graph(root, rows, scan):
+def _panel_graph(root, rows, scan, *, read_only=False):
     graph, _ = _build_graph(root, rows, scan)
     if graph["source_mode"] != "doc_only":
-        _apply_names(graph, root)
+        _apply_names(graph, root, read_only=read_only)
     return graph
 
 
-def build_atlas_graph(workspace: str, parsed_rows: List[Dict[str, str]]) -> Dict[str, Any]:
+def build_atlas_graph(workspace: str, parsed_rows: List[Dict[str, str]], *, read_only=False) -> Dict[str, Any]:
     """Return the atlas graph contract for the panel.
 
     Contract (all paths repository-relative, never absolute):
@@ -1271,7 +1274,7 @@ def build_atlas_graph(workspace: str, parsed_rows: List[Dict[str, str]]) -> Dict
     if not workspace:
         return empty_graph()
     root = Path(workspace).expanduser().resolve()
-    return _panel_graph(root, parsed_rows, _scan_code(root))
+    return _panel_graph(root, parsed_rows, _scan_code(root), read_only=read_only)
 
 
 def _semantic_words(text):

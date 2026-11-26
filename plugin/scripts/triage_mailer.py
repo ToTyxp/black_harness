@@ -44,11 +44,13 @@ from guards.defaults import (  # noqa: E402
     DEFAULT_TRIAGE_MODEL,
     TRIAGE_TIMER_LAUNCHD_LABEL,
 )
+from guards.policy import workspace_config_dir  # noqa: E402
 
 
 DEFAULT_COOLDOWN_SEC = DEFAULT_ALERT_COOLDOWN_SEC
 DEFAULT_MAX_RETRIES = DEFAULT_ALERT_MAX_RETRIES
 DEFAULT_RETENTION_DAYS = DEFAULT_TELEMETRY_RETENTION_DAYS
+DEFAULT_TRIAGE_API_BASE = "https://api.openai.com/v1"
 LOCAL_DIAGNOSTIC_GUIDANCE = "请在母仓会话中运行 resolve_ticket.py list 查看本机详细诊断并销账。"
 TERMINATED_NOTIFICATION_STATES = {"SENT", "DELIVERY_UNCERTAIN", "PENDING", "FAILED_EXHAUSTED"}
 CANONICAL_EMAIL_CODES = frozenset(
@@ -66,10 +68,7 @@ EMAIL_STATE_PRIORITY = {
 
 
 def get_config_dir() -> str:
-    override = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip()
-    if override:
-        return os.path.realpath(os.path.expanduser(override))
-    return os.path.realpath(os.path.expanduser("~/.config/codex-blackbox"))
+    return workspace_config_dir()
 
 
 def load_env_file(path: str) -> dict[str, str]:
@@ -86,6 +85,19 @@ def load_env_file(path: str) -> dict[str, str]:
     return cfg
 
 
+def load_triage_config(config_dir: str) -> dict[str, str]:
+    """Read triage settings with process environment overrides."""
+    env_path = os.path.join(config_dir, "triage.env")
+    cfg = load_env_file(env_path) if os.path.isfile(env_path) else {"TRIAGE_API_BASE": DEFAULT_TRIAGE_API_BASE}
+    prefixes = ("TRIAGE_", "SMTP_", "ALERT_", "TELEMETRY_")
+    cfg.update({key: value for key, value in os.environ.items() if key.startswith(prefixes)})
+    return cfg
+
+
+def is_api_configured(cfg: dict[str, str]) -> bool:
+    return all((cfg.get(key) or "").strip() for key in ("TRIAGE_API_BASE", "TRIAGE_API_KEY"))
+
+
 def ensure_triage_env_template(config_dir: str) -> str:
     telemetry_store.ensure_private_dir(config_dir)
     env_path = os.path.join(config_dir, "triage.env")
@@ -96,7 +108,7 @@ def ensure_triage_env_template(config_dir: str) -> str:
                 fd,
                 (
                     "# Codex-Blackbox Scheduled Triage & Email Alert Configuration (mode 0600)\n"
-                    "TRIAGE_API_BASE=https://api.openai.com/v1\n"
+                    f"TRIAGE_API_BASE={DEFAULT_TRIAGE_API_BASE}\n"
                     "TRIAGE_API_KEY=\n"
                     f"TRIAGE_MODEL={DEFAULT_TRIAGE_MODEL}\n"
                     "SMTP_HOST=\n"
@@ -768,7 +780,7 @@ def _run_locked(log_dir, cfg):
     if anomalies:
         now = dt.datetime.now(dt.timezone.utc)
         notes = []
-        if (cfg.get("TRIAGE_API_BASE") or "").strip() and (cfg.get("TRIAGE_API_KEY") or "").strip():
+        if is_api_configured(cfg):
             outbound_events = [
                 telemetry_store.to_outbound_allowlist_record(event)
                 for event in anomalies.values()
@@ -813,9 +825,9 @@ def triage_lock(log_dir):
 
 def run_once() -> dict:
     log_dir = telemetry_store.get_log_dir()
-    env_path = ensure_triage_env_template(get_config_dir())
-    prefixes = ("TRIAGE_", "SMTP_", "ALERT_", "TELEMETRY_")
-    cfg = {**load_env_file(env_path), **{k: v for k, v in os.environ.items() if k.startswith(prefixes)}}
+    config_dir = get_config_dir()
+    ensure_triage_env_template(config_dir)
+    cfg = load_triage_config(config_dir)
 
     with triage_lock(log_dir):
         return _run_locked(log_dir, cfg)

@@ -33,6 +33,7 @@
     prefsPending: false,
     prefsSeq: 0,
     prefsTimer: null,
+    prefsSave: Promise.resolve(),
     statusTimer: null,
     liveTimer: null,
     toastTimer: null,
@@ -106,20 +107,21 @@
 
   function schedulePrefsSave() {
     const seq = ++state.prefsSeq;
+    const prefs = state.prefs;
     state.prefsPending = true;
-    state.statusSeq += 1;
     if (state.prefsTimer) clearTimeout(state.prefsTimer);
-    state.prefsTimer = setTimeout(async () => {
-      try {
-        const res = await postApi('/api/prefs', { prefs: state.prefs });
-        if (!res?.ok) showToast('外观设置保存失败');
-      } catch {
-        showToast('外观设置保存失败');
-      } finally {
-        if (state.prefsSeq === seq) {
-          state.prefsPending = false;
+    state.prefsTimer = setTimeout(() => {
+      state.prefsSave = state.prefsSave.then(async () => {
+        if (state.prefsSeq !== seq) return;
+        try {
+          const res = await postApi('/api/prefs', { prefs });
+          if (!res?.ok) throw new Error('PREFS_FAILED');
+        } catch {
+          if (state.prefsSeq === seq) showToast('外观设置保存失败');
+        } finally {
+          if (state.prefsSeq === seq) state.prefsPending = false;
         }
-      }
+      });
     }, 400);
   }
 
@@ -947,7 +949,6 @@
   function renderStatus(s) {
     if (!s) return;
     state.status = s;
-    adoptServerPrefs(s.ui_prefs);
     const hasWs = Boolean(s.has_workspace);
     const isActive = hasWs && !s.paused;
 
@@ -979,8 +980,9 @@
     $('sha-pill').textContent = 'B0:' + (s.release_sha || '--');
 
     const timerPill = $('timer-pill');
-    timerPill.textContent = s.timer_installed ? '定时巡检: 已开启' : '巡检: 手动模式';
+    timerPill.textContent = s.timer_installed ? '定时巡检: 已开启' : '定时巡检: 未启动';
     timerPill.className = 'pill ' + (s.timer_installed ? 'ok' : '');
+    timerPill.title = 'SMTP: ' + (s.smtp_configured ? '已配' : '待填') + ' · API: ' + (s.api_configured ? '已配' : '本地兜底');
 
     $('count-atlas').textContent = String(s.atlas_graph?.nodes.length ?? 0);
     $('count-cmds').textContent = String((s.slash_commands || []).length);
@@ -1027,10 +1029,12 @@
   function refreshStatus() {
     if (state.inFlightRefresh) return state.inFlightRefresh;
     const reqSeq = ++state.statusSeq;
+    const prefsSeq = state.prefsPending ? null : state.prefsSeq;
     const p = (async () => {
       try {
         const res = await postApi('/api/status');
         if (!state.busy && state.statusSeq === reqSeq && res?.ok && res.status) {
+          if (prefsSeq === state.prefsSeq) adoptServerPrefs(res.status.ui_prefs);
           renderStatus(res.status);
           return true;
         }
@@ -1051,7 +1055,6 @@
 
   function setBusy(busy) {
     state.busy = busy;
-    $('scan-btn').disabled = busy;
     $('ws-toggle').disabled = busy || !state.status?.has_workspace;
     $('autopilot-toggle').disabled = busy || !state.status?.has_workspace;
     $('refresh-btn').disabled = busy;
@@ -1095,30 +1098,6 @@
       showToast('Autopilot 更新失败');
     } finally {
       setBusy(false);
-    }
-  });
-
-  $('scan-btn').addEventListener('click', async () => {
-    if (state.busy) return;
-    setBusy(true);
-    state.statusSeq += 1;
-    const btn = $('scan-btn');
-    const orig = btn.textContent;
-    btn.textContent = '扫描中…';
-    try {
-      const res = await postApi('/api/scan');
-      if (res?.ok) {
-        if (res.status) renderStatus(res.status);
-        const sr = res.scan_result || {};
-        showToast(`扫描完成：新事件 ${sr.new_events || 0} · 新增工单 ${sr.new_tickets || 0}`);
-      } else {
-        showToast('扫描失败');
-      }
-    } catch {
-      showToast('请求日志扫描失败');
-    } finally {
-      setBusy(false);
-      btn.textContent = orig;
     }
   });
 
