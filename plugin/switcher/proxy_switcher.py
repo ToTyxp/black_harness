@@ -848,18 +848,16 @@ def check_gateway_identity(verified: Dict[str, Any], observed: Dict[str, Any]) -
 
 
 def ensure_verified_gateway_status(
-    home: Path, gw_mod: Any, probe_now: bool = True, budget_ms: Optional[int] = None
+    gw_mod: Any, budget_ms: Optional[int] = None
 ) -> Tuple[Path, Dict[str, Any]]:
     if budget_ms is None:
-        budget_ms = getattr(gw_mod, "DEFAULT_GATEWAY_PROBE_BUDGET_MS", 5000)
+        budget_ms = gw_mod.DEFAULT_DESKTOP_GATEWAY_BUDGET_MS
     gw_dir = gw_mod.resolve_gateway_dir()
     try:
         info = gw_mod.ensure_running_and_ready(gw_dir, budget_ms=budget_ms)
     except gw_mod.GatewayError as exc:
         raise SwitchError(f"本机智能网关不可用（{exc.code}）：{exc.message}") from exc
-    if probe_now:
-        info = probe_verified_gateway(gw_mod, gw_dir, info, max(1.0, budget_ms / 1000.0))
-    return gw_dir, info
+    return gw_dir, probe_verified_gateway(gw_mod, gw_dir, info, max(1.0, budget_ms / 1000.0))
 
 
 def format_upstream_line(u: Dict[str, Any]) -> str:
@@ -891,7 +889,7 @@ def check_profile(
     user_home = Path(home or Path.home())
     mod = gw_mod or load_gateway_module(user_home)
     recover_pending_tx_if_any(user_home, gw_mod=mod, runtime=runtime)
-    _, gw_status = ensure_verified_gateway_status(user_home, mod, probe_now=True, budget_ms=8000)
+    _, gw_status = ensure_verified_gateway_status(mod)
 
     target_mode = PROFILE_TO_MODE[profile_name]
     upstreams: List[Dict[str, Any]] = list(gw_status.get("upstreams") or [])
@@ -1295,7 +1293,7 @@ def inspect_profiles(home: Optional[Path] = None, gw_mod: Optional[Any] = None) 
     user_home = Path(home or Path.home())
     mod = gw_mod or load_gateway_module(user_home)
     recovery_notes = recover_pending_tx_if_any(user_home, gw_mod=mod)
-    _, gw_status = ensure_verified_gateway_status(user_home, mod, probe_now=True, budget_ms=8000)
+    _, gw_status = ensure_verified_gateway_status(mod)
 
     data, _ = read_original(user_home / ".codex/.env")
     current: Dict[str, str] = {}

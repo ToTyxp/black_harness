@@ -206,27 +206,28 @@ class TestGatewayAndSwitcherOffline(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn("usage:", result.stdout)
 
-    def test_switcher_uses_loaded_gateway_budget_with_legacy_fallback(self) -> None:
+    def test_switcher_uses_loaded_desktop_gateway_budget(self) -> None:
         gw_dir = Path("fake-gateway")
-        module = SimpleNamespace(
-            resolve_gateway_dir=lambda: gw_dir,
-            ensure_running_and_ready=Mock(return_value={"instance_id": "fixture", "script_sha256": "fixture"}),
-            control_rpc=Mock(return_value={"ok": True, "instance_id": "fixture", "script_sha256": "fixture"}),
-        )
+        verified = {"instance_id": "fixture", "script_sha256": "fixture"}
+        probed = {"ok": True, **verified}
         with patch.dict(sys.modules), patch.dict(os.environ, {"CODEX_NET_GATEWAY_PY": ""}):
-            loaded = sw.load_gateway_module()
-        self.assertIs(loaded.HARD_ALLOWED_COUNTRIES, defaults.ALLOWED_EXIT_COUNTRIES)
-        self.assertEqual(loaded.DEFAULT_GATEWAY_PROBE_BUDGET_MS, defaults.DEFAULT_GATEWAY_PROBE_BUDGET_MS)
+            gw_mod = sw.load_gateway_module()
+        self.assertIs(gw_mod.HARD_ALLOWED_COUNTRIES, defaults.ALLOWED_EXIT_COUNTRIES)
+        self.assertEqual(gw_mod.DEFAULT_DESKTOP_GATEWAY_BUDGET_MS, defaults.DEFAULT_DESKTOP_GATEWAY_BUDGET_MS)
 
-        module.DEFAULT_GATEWAY_PROBE_BUDGET_MS = 5250
-        sw.ensure_verified_gateway_status(Path("fake-home"), module)
-        module.ensure_running_and_ready.assert_called_with(gw_dir, budget_ms=module.DEFAULT_GATEWAY_PROBE_BUDGET_MS)
-        module.control_rpc.assert_called_with(gw_dir, {"cmd": "probe", "budget_sec": 5.25}, timeout=6.25)
-        sw.ensure_verified_gateway_status(Path("fake-home"), module, probe_now=False, budget_ms=4100)
-        module.ensure_running_and_ready.assert_called_with(gw_dir, budget_ms=4100)
-        del module.DEFAULT_GATEWAY_PROBE_BUDGET_MS
-        sw.ensure_verified_gateway_status(Path("fake-home"), module, probe_now=False)
-        module.ensure_running_and_ready.assert_called_with(gw_dir, budget_ms=5000)
+        with patch.object(gw_mod, "DEFAULT_DESKTOP_GATEWAY_BUDGET_MS", 5250), \
+                patch.object(gw_mod, "resolve_gateway_dir", return_value=gw_dir), \
+                patch.object(gw_mod, "ensure_running_and_ready", return_value=verified) as ensure, \
+                patch.object(gw_mod, "control_rpc", return_value=probed) as rpc:
+            self.assertEqual(sw.ensure_verified_gateway_status(gw_mod), (gw_dir, probed))
+            ensure.assert_called_once_with(gw_dir, budget_ms=5250)
+            rpc.assert_called_once_with(gw_dir, {"cmd": "probe", "budget_sec": 5.25}, timeout=6.25)
+
+            ensure.reset_mock()
+            rpc.reset_mock()
+            self.assertEqual(sw.ensure_verified_gateway_status(gw_mod, budget_ms=4100), (gw_dir, probed))
+            ensure.assert_called_once_with(gw_dir, budget_ms=4100)
+            rpc.assert_called_once_with(gw_dir, {"cmd": "probe", "budget_sec": 4.1}, timeout=5.1)
 
     def test_triage_uses_shared_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -450,6 +451,7 @@ class TestSwitcherTransactions(unittest.TestCase):
         self.gateway = SimpleNamespace(
             GatewayError=gw.GatewayError,
             VALID_MODES=gw.VALID_MODES,
+            DEFAULT_DESKTOP_GATEWAY_BUDGET_MS=gw.DEFAULT_DESKTOP_GATEWAY_BUDGET_MS,
             clean_gateway_proxy_env=Mock(wraps=gw.clean_gateway_proxy_env),
             resolve_gateway_dir=lambda: self.home / "gateway",
             ensure_running_and_ready=Mock(side_effect=self._gateway_status),
@@ -881,7 +883,7 @@ class TestSwitcherTransactions(unittest.TestCase):
         live_mod = SimpleNamespace(
             VALID_MODES=gw.VALID_MODES,
             GatewayError=gw.GatewayError,
-            DEFAULT_GATEWAY_PROBE_BUDGET_MS=gw.DEFAULT_GATEWAY_PROBE_BUDGET_MS,
+            DEFAULT_DESKTOP_GATEWAY_BUDGET_MS=gw.DEFAULT_DESKTOP_GATEWAY_BUDGET_MS,
             clean_gateway_proxy_env=gw.clean_gateway_proxy_env,
             resolve_gateway_dir=lambda: gw_dir,
             ensure_running_and_ready=lambda *_a, **_kw: engine.status_dict(),
