@@ -61,6 +61,13 @@ ATLAS_SIGNATURE_PREVIEW_LIMIT = 2
 UI_FONT_SIZE_MIN = 11
 UI_FONT_SIZE_MAX = 16
 UI_FONT_SIZE_DEFAULT = 13
+UI_FONT_SIZE_SPEC = {"min": UI_FONT_SIZE_MIN, "max": UI_FONT_SIZE_MAX, "default": UI_FONT_SIZE_DEFAULT}
+
+
+def normalize_ui_font_size(value: object) -> int:
+    if type(value) is not int:
+        return UI_FONT_SIZE_DEFAULT
+    return min(UI_FONT_SIZE_MAX, max(UI_FONT_SIZE_MIN, value))
 
 
 def default_slash_commands(autopilot_default=None):

@@ -12,7 +12,13 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "plugin"))
 
-from guards.defaults import ATLAS_DISPLAY_TEXT_LIMIT, DEFAULT_WORKSPACE_AUTOPILOT, DEFAULT_WORKSPACE_PAUSED
+from guards.defaults import (
+    ATLAS_DISPLAY_TEXT_LIMIT,
+    DEFAULT_WORKSPACE_AUTOPILOT,
+    DEFAULT_WORKSPACE_PAUSED,
+    UI_FONT_SIZE_SPEC,
+    normalize_ui_font_size,
+)
 
 
 RENDERER = ROOT / "plugin" / "sidecars" / "bbx_panel" / "atlas_view.js"
@@ -201,6 +207,14 @@ assert.deepEqual(Object.keys(atlas).sort(), ['corridorCounts', 'exportHtml', 're
 assert.ok(Object.values(atlas).every((value) => typeof value === 'function'));
 """)
 
+    def test_atlas_css_uses_panel_font_variables_with_offline_fallbacks(self):
+        css = RENDERER.read_text(encoding="utf-8")
+        for selector, size in ((".bbx-atlas", 12), (".bbx-atlas-name", 13), (".bbx-atlas-tag", 12)):
+            with self.subTest(selector=selector):
+                rule = css.split(f"{selector} {{", 1)[1].split("}", 1)[0]
+                self.assertIn("font-family: var(--bbx-font, ", rule)
+                self.assertIn(f"font-size: calc({size}px * var(--bbx-fs-scale, 1))", rule)
+
     def test_trace_uses_shortest_node_distances_and_edge_hops(self):
         self.node("""
 const trace = atlas.trace(graph, 'panel');
@@ -350,6 +364,48 @@ const groups = findAll(document.getElementById('panel-speed'), (el) => el.classN
 const labels = groups.map((group) => findAll(group, (el) => el.className === 'mono-title')[0].textContent);
 assert.deepEqual(labels, ['custom-review-v1 Review', 'legacy-model Review', 'Astra Review']);
 """, metrics)
+
+    def test_font_preferences_match_python_and_adopt_server_bounds(self):
+        values = [12.5, None, "16", 16, 10, 20, True]
+        expected = [normalize_ui_font_size(value) for value in values]
+        self.assertEqual(expected, [13, 13, 13, 16, 11, 16, 13])
+        status_spec = self.ctl("status", "--no-atlas", "--no-speed")["ui_prefs_spec"]
+        self.assertEqual(status_spec, UI_FONT_SIZE_SPEC)
+        self.node("""
+const { pathToFileURL } = require('node:url');
+const { handlePrefs } = await import(pathToFileURL(path.join(panelDir, 'core.mjs')));
+assert.deepEqual(handlePrefs().prefs_spec, fixture.spec);
+for (const [i, raw] of fixture.values.entries()) {
+  const prefs = { font_size: raw };
+  const reply = handlePrefs({ prefs });
+  assert.equal(reply.ok, true);
+  assert.deepEqual(reply.prefs_spec, fixture.spec);
+  assert.equal(reply.prefs.font_size, fixture.expected[i]);
+  const { document } = await startPanel({ ui_prefs: prefs, ui_prefs_spec: fixture.spec });
+  assert.equal(document.getElementById('prefs-size').value, String(fixture.expected[i]));
+}
+
+let saved;
+const customSpec = { min: 9, max: 18, default: 14 };
+const { document, timers } = await startPanel(
+  { ui_prefs: { font: 'mono', font_size: null }, ui_prefs_spec: customSpec },
+  { apis: { '/api/prefs': ({ prefs }) => {
+    saved = prefs;
+    return { ok: true, prefs, prefs_spec: customSpec };
+  } } },
+);
+const slider = document.getElementById('prefs-size');
+assert.deepEqual([slider.min, slider.max, slider.value], ['9', '18', '14']);
+assert.match(document.documentElement.style['--bbx-font'], /SF Mono/);
+assert.equal(document.documentElement.style['--bbx-fs-scale'], String(14 / 13));
+slider.value = '18';
+slider.events.get('input')();
+timers.get(400)();
+await new Promise(setImmediate);
+assert.equal(saved.font_size, 18);
+document.getElementById('prefs-reset').events.get('click')();
+assert.equal(slider.value, '14');
+""", {"values": values, "expected": expected, "spec": status_spec})
 
     def test_status_returns_all_slash_commands(self):
         commands = self.ctl("status")["slash_commands"]

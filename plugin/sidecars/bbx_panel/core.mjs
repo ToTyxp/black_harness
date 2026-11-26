@@ -189,11 +189,11 @@ export function handlePrefs(data = {}) {
       args.push('--set-json', JSON.stringify({
         font: typeof p.font === 'string' ? p.font.slice(0, 16) : undefined,
         font_custom: typeof p.font_custom === 'string' ? p.font_custom.slice(0, 80) : undefined,
-        font_size: Number(p.font_size),
+        font_size: p.font_size,
       }));
     }
     const raw = runBbxCtl(args);
-    return { ok: true, prefs: raw?.prefs || null };
+    return { ok: true, prefs: raw?.prefs || null, prefs_spec: raw?.ui_prefs_spec || null };
   } catch {
     return { ok: false, error: 'PREFS_FAILED' };
   }

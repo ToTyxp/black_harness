@@ -31,8 +31,8 @@ from guards.defaults import (  # noqa: E402
     SLASH_COMMANDS as DEFAULT_SLASH_COMMANDS,
     TRIAGE_TIMER_LAUNCHD_LABEL,
     UI_FONT_SIZE_DEFAULT,
-    UI_FONT_SIZE_MAX,
-    UI_FONT_SIZE_MIN,
+    UI_FONT_SIZE_SPEC,
+    normalize_ui_font_size,
     resolve_entry_autopilot,
     resolve_entry_paused,
     validate_launchd_label,
@@ -685,9 +685,7 @@ def normalize_ui_prefs(raw: object) -> Dict[str, Any]:
             prefs["font_custom"] = custom
     if prefs["font"] == "custom" and not prefs["font_custom"]:
         prefs["font"] = "system"
-    size = raw.get("font_size")
-    if type(size) in (int, float) and math.isfinite(size):
-        prefs["font_size"] = int(min(UI_FONT_SIZE_MAX, max(UI_FONT_SIZE_MIN, round(size))))
+    prefs["font_size"] = normalize_ui_font_size(raw.get("font_size"))
     return prefs
 
 
@@ -745,6 +743,7 @@ def collect_status(
         "atlas_fingerprint": bbx_atlas.atlas_fingerprint(ws_real),
         "slash_commands": SLASH_COMMANDS,
         "ui_prefs": load_ui_prefs(),
+        "ui_prefs_spec": UI_FONT_SIZE_SPEC.copy(),
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
     }
     if include_atlas:
@@ -855,13 +854,14 @@ def main() -> None:
             result = collect_live_throughput()
         elif args.cmd == "prefs":
             if args.set_json is None:
-                result = {"prefs": load_ui_prefs()}
+                prefs = load_ui_prefs()
             else:
                 try:
                     raw = json.loads(args.set_json)
                 except ValueError:
                     raise ValueError("Invalid prefs JSON")
-                result = {"prefs": save_ui_prefs(raw)}
+                prefs = save_ui_prefs(raw)
+            result = {"prefs": prefs, "ui_prefs_spec": UI_FONT_SIZE_SPEC}
         elif args.cmd == "render-ui":
             st = collect_status(ws, include_speed=False)
             for out_p, content in ((args.inline_out, build_inline_html(st)), (args.pane_out, build_side_pane_html(st))):

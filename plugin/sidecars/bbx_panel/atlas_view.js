@@ -12,7 +12,8 @@ function bbxAtlasModule() {
     .bbx-atlas {
       min-width: 0; padding: 10px 12px; border: 1px solid var(--border);
       border-radius: 8px; background: var(--card); color: var(--foreground);
-      font-size: 12px; line-height: 1.35;
+      font-family: var(--bbx-font, -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, "PingFang SC", sans-serif);
+      font-size: calc(12px * var(--bbx-fs-scale, 1)); line-height: 1.35;
     }
     .bbx-atlas-header {
       display: flex; align-items: center; justify-content: space-between; gap: 6px 8px;
@@ -77,11 +78,15 @@ function bbxAtlasModule() {
       .bbx-atlas .bbx-atlas-pill { transition: none; }
     }
     .bbx-atlas-name {
-      font: 600 13px/1.25 -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, "PingFang SC", sans-serif;
+      font-family: var(--bbx-font, inherit); font-size: calc(13px * var(--bbx-fs-scale, 1));
+      font-weight: 600; line-height: 1.25;
       letter-spacing: -.01em;
     }
     .bbx-atlas-sub { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-    .bbx-atlas-tag { color: var(--muted-foreground); font-size: 12px; line-height: 1.2; min-height: 1.2em; }
+    .bbx-atlas-tag {
+      color: var(--muted-foreground); font-family: var(--bbx-font, inherit);
+      font-size: calc(12px * var(--bbx-fs-scale, 1)); line-height: 1.2; min-height: 1.2em;
+    }
     .bbx-atlas-marks { display: flex; flex: none; gap: 4px; }
     .bbx-atlas-clip { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .bbx-atlas-hud { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }

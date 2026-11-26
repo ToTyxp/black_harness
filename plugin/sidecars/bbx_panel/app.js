@@ -60,19 +60,22 @@
     helvetica: '"Helvetica Neue", Helvetica, Arial, "PingFang SC", sans-serif',
     mono: '"SF Mono", "JetBrains Mono", ui-monospace, Menlo, "PingFang SC", monospace',
   };
-  const DEFAULT_PREFS = { font: 'system', font_custom: '', font_size: BASE_FONT_SIZE };
+  const DEFAULT_PREFS = { font: 'system', font_custom: '' };
   const CUSTOM_FONT_RE = /^[A-Za-z0-9 _\-,.'"\u4e00-\u9fff]{0,80}$/;
+  let fontSizeSpec = { min: 11, max: 16, default: BASE_FONT_SIZE };
 
   function normalizePrefs(raw) {
-    const p = { ...DEFAULT_PREFS };
+    const p = { ...DEFAULT_PREFS, font_size: fontSizeSpec.default };
     if (!raw || typeof raw !== 'object') return p;
     if (typeof raw.font === 'string' && (raw.font in FONT_STACKS || raw.font === 'custom')) p.font = raw.font;
     if (typeof raw.font_custom === 'string' && CUSTOM_FONT_RE.test(raw.font_custom.trim())) {
       p.font_custom = raw.font_custom.trim();
     }
     if (p.font === 'custom' && !p.font_custom) p.font = 'system';
-    const size = Math.round(Number(raw.font_size));
-    if (Number.isFinite(size)) p.font_size = Math.min(16, Math.max(11, size));
+    const size = raw.font_size;
+    if (typeof size === 'number' && Number.isInteger(size)) {
+      p.font_size = Math.min(fontSizeSpec.max, Math.max(fontSizeSpec.min, size));
+    }
     return p;
   }
 
@@ -86,7 +89,10 @@
     if (!keepCustomMode) fontSel.value = p.font;
     if (document.activeElement !== $('prefs-font-custom')) $('prefs-font-custom').value = p.font_custom;
     $('prefs-custom-row').classList.toggle('hidden', fontSel.value !== 'custom');
-    $('prefs-size').value = String(p.font_size);
+    const slider = $('prefs-size');
+    slider.min = String(fontSizeSpec.min);
+    slider.max = String(fontSizeSpec.max);
+    slider.value = String(p.font_size);
     $('prefs-size-val').textContent = `${p.font_size}px`;
   }
 
@@ -117,6 +123,7 @@
         try {
           const res = await postApi('/api/prefs', { prefs });
           if (!res?.ok) throw new Error('PREFS_FAILED');
+          if (state.prefsSeq === seq) adoptServerPrefs(res.prefs, res.prefs_spec);
         } catch {
           if (state.prefsSeq === seq) showToast('外观设置保存失败');
         } finally {
@@ -130,7 +137,7 @@
     const font = $('prefs-font').value;
     const customInput = $('prefs-font-custom');
     const custom = customInput.value.trim();
-    const size = Number($('prefs-size').value);
+    const size = Number.parseInt($('prefs-size').value, 10);
     $('prefs-custom-row').classList.toggle('hidden', font !== 'custom');
     const customOk = CUSTOM_FONT_RE.test(custom);
     customInput.classList.toggle('invalid', font === 'custom' && !customOk);
@@ -144,10 +151,16 @@
     schedulePrefsSave();
   }
 
-  function adoptServerPrefs(raw) {
-    if (!raw || state.prefsPending) return;
-    const p = normalizePrefs(raw);
-    if (!state.prefs || !samePrefs(p, state.prefs)) applyPrefs(p);
+  function adoptServerPrefs(raw, spec) {
+    let boundsChanged = false;
+    if (spec && [spec.min, spec.max, spec.default].every(Number.isInteger) &&
+        spec.min <= spec.default && spec.default <= spec.max) {
+      boundsChanged = spec.min !== fontSizeSpec.min || spec.max !== fontSizeSpec.max ||
+        spec.default !== fontSizeSpec.default;
+      fontSizeSpec = spec;
+    }
+    const p = normalizePrefs(raw ?? state.prefs);
+    if (boundsChanged || !samePrefs(p, state.prefs)) applyPrefs(p);
   }
 
   try {
@@ -1054,7 +1067,7 @@
       try {
         const res = await postApi('/api/status', { include_atlas: includeAtlas, include_speed: includeSpeed });
         if (!state.busy && state.statusSeq === reqSeq && res?.ok && res.status) {
-          if (prefsSeq === state.prefsSeq) adoptServerPrefs(res.status.ui_prefs);
+          if (prefsSeq === state.prefsSeq) adoptServerPrefs(res.status.ui_prefs, res.status.ui_prefs_spec);
           renderStatus(res.status);
           return true;
         }
