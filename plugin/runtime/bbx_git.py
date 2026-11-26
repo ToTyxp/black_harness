@@ -1090,6 +1090,11 @@ def _copy_review_git(repo, work):
     git_dir = work / ".git"
     objects = common / "objects"
 
+    exclude = common / "info" / "exclude"
+    if not exclude.is_symlink() and exclude.is_file():
+        (git_dir / "info").mkdir(exist_ok=True)
+        _review_copy_file(exclude, git_dir / "info" / "exclude")
+
     def skip_objects(directory, names):
         return {name for name in names if name in ("alternates", "http-alternates")
                 or (Path(directory) / name).is_symlink()}
@@ -1178,7 +1183,7 @@ def review_cow_sandbox(repo_dir, *, config_dir, session_id=None):
 
 
 def review_tracked_snapshot(repo: Path | str) -> Tuple[str, str]:
-    """Return HEAD and NUL-delimited status, then JSON lines with path, staged and unstaged digests."""
+    """Return HEAD (if present) and NUL-delimited status, plus JSON lines of per-path patch digests."""
     root = _git_text(repo, "rev-parse", "--show-toplevel")
     head = schema._git_ref_oid(root, "HEAD")
     flags = ("--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false")

@@ -686,15 +686,6 @@ class LedgerFixture:
             raise AssertionError("the run state and its cursor need one run lock")
         return sum(len((json.dumps(event, ensure_ascii=False) + "\n").encode()) for event in self.logs[run_id])
 
-    def validate_slice_spec(self, spec, *, require_runnable=False):
-        allowed = set(SPEC)
-        if not isinstance(spec, dict) or set(spec) - allowed:
-            raise bbx_ledger.LedgerError("INVALID_SPEC", "bad spec")
-        if spec.get("scope") == {}:
-            spec = {key: value for key, value in spec.items() if key != "scope"}
-        required = ("intent", "scope", "verify_cmd", "context_refs")
-        return deepcopy(spec), [field for field in required if field not in spec]
-
 
 class EngineTests(unittest.TestCase):
     def setUp(self):
@@ -707,7 +698,7 @@ class EngineTests(unittest.TestCase):
         resources = self.enterContext(ExitStack())
         resources.enter_context(patch.object(bbx_git, "RUNS", self.root / "managed"))
         for name in ("append_event", "read_events", "load_run_state", "list_run_ids", "run_lock", "slice_lock",
-                     "validate_slice_spec", "run_log_complete_offset"):
+                     "run_log_complete_offset"):
             resources.enter_context(patch.object(bbx_ledger, name, autospec=True, side_effect=getattr(self.db, name)))
         self.read_merge_from_disk = bbx_ledger.read_merge_records
         self.write_merge_to_disk = bbx_ledger.write_merge_record
@@ -833,7 +824,7 @@ class EngineTests(unittest.TestCase):
         self.db.busy = False
         invalid = self.cli("run", RUN_ID, "orders", ok=False)
         self.assertEqual((invalid["phase"], invalid["reason"]), ("spec", "SPEC_INCOMPLETE"))
-        self.assertEqual(invalid["missing"], ["intent", "scope", "verify_cmd", "context_refs"])
+        self.assertEqual(invalid["missing"], ["intent", "scope", "verify_cmd"])
         self.assertEqual(self.events(), before)
         self.turn.assert_not_called()
 
@@ -1591,7 +1582,9 @@ class EngineTests(unittest.TestCase):
         prompt.write_text(prompt_text, encoding="utf-8")
         out = self.root / "new" / "reports" / "review.md"
         turn = adapters.TurnResult(True, 0, "acp", "session/opaque", raw_text="复" * 601)
-        with (patch.object(bbx_git, "review_tracked_snapshot", side_effect=[(BASE, "a"), (BASE, "b")]),
+        snapshots = [(BASE, json.dumps({"path": "file.txt", "staged": "", "unstaged": digest}))
+                     for digest in ("a", "b")]
+        with (patch.object(bbx_git, "review_tracked_snapshot", side_effect=snapshots),
               patch.object(bbx, "_git_ref_oid", return_value=BASE),
               patch.object(bbx, "_review_git", side_effect=[os.fsencode(self.repo) + b"\n", REF.encode() + b"\n"]),
               patch.object(bbx, "_review_status", return_value={"file.txt": b" M"}),
@@ -1632,7 +1625,7 @@ class EngineTests(unittest.TestCase):
         for failure in failures:
             with self.subTest(failure=failure):
                 self.write_review.side_effect = failure
-                with (patch.object(bbx_git, "review_tracked_snapshot", return_value=(BASE, "patch")),
+                with (patch.object(bbx_git, "review_tracked_snapshot", return_value=(BASE, "")),
                       patch.object(bbx, "_git_ref_oid", return_value=BASE),
                       patch.object(bbx, "_review_git", side_effect=[
                           os.fsencode(self.repo) + b"\n", subprocess.CalledProcessError(1, "symbolic-ref"),

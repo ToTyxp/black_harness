@@ -65,7 +65,8 @@ def worker_turn(request, *, action, name, rendezvous):
                       summary=receipt["summary"], raw_text=json.dumps(receipt))
 
 
-def review_turn(*, backend, repo_dir, prompt_text, role, effort, session_id, edit=None, commit=False, model=None):
+def review_turn(*, backend, repo_dir, prompt_text, role, effort, session_id, edit=None, commit=False, stage=False,
+                model=None):
     from bbx_adapters import TurnResult
 
     assert prompt_text == "Review the checkout." and session_id == REVIEW_SESSION
@@ -73,6 +74,8 @@ def review_turn(*, backend, repo_dir, prompt_text, role, effort, session_id, edi
         (Path(repo_dir) / edit).write_text("other edit\n")
         if commit:
             subprocess.run(["git", "commit", "-qam", "Concurrent edit"], cwd=repo_dir, check=True)
+        elif stage:
+            subprocess.run(["git", "add", "--", edit], cwd=repo_dir, check=True)
     else:
         (Path(repo_dir) / ".DS_Store").write_bytes(b"refreshed")
     return TurnResult(True, 0, backend, session_id, raw_text=REVIEW_OUTPUT)
@@ -97,6 +100,11 @@ def isolated_review_turn(request, worker, config, executable, home, model=None, 
     assert git("rev-parse", "review-tag") == git("rev-parse", "HEAD")
     assert (cwd / "src/left.txt").read_text() == "unstaged edit\n"
     assert (cwd / "untracked.txt").read_text() == "untracked\n"
+    snapshot = {
+        "cwd": str(cwd),
+        "ignored": git("check-ignore", "--", "ignored.txt"),
+        "status": git("status", "--short", "--branch"),
+    }
     probe = cwd / ".task-tmp"
     probe.mkdir()
     subprocess.run([sys.executable, "-B", "-c", "from pathlib import Path; Path('probe').touch()"],
@@ -104,7 +112,7 @@ def isolated_review_turn(request, worker, config, executable, home, model=None, 
     probe.chmod(0o500)
     (cwd / "src/left.txt").write_text("changed only in review\n")
     git("add", "src/left.txt")
-    return TurnResult(True, 0, request.backend, raw_text=str(cwd)), "", None
+    return TurnResult(True, 0, request.backend, raw_text=json.dumps(snapshot)), "", None
 
 
 def model_fixture_main(argv):
@@ -151,6 +159,7 @@ def model_fixture_main(argv):
     elif scenario.get("review"):
         replacements = {"run_review": lambda **kwargs: review_turn(
             **kwargs, edit=scenario.get("edit"), commit=scenario.get("commit", False),
+            stage=scenario.get("stage", False),
         )}
     else:
         replacements = {"run_turn": lambda request: worker_turn(request, **scenario)}
@@ -537,6 +546,7 @@ print(json.dumps(rejected))
         edited.write_text("local main edit\n")
 
         result = self.cli("merge-main", BRANCH, verified, "--cleanup", ok=False)
+        self.assertEqual((result["phase"], result["reason"]), ("command", "DIRTY_OR_MOVED_WORKTREE"))
         self.assertIn("tracked edits", result["detail"])
         self.assertEqual(self.git("rev-parse", "main"), main_before)
         self.assertEqual(self.cli("status")["merges"], [])
@@ -544,6 +554,11 @@ print(json.dumps(rejected))
         self.assertEqual(self.git("rev-parse", REF), verified)
         self.assertTrue(child.is_dir())
         self.assertEqual(edited.read_text(), "local main edit\n")
+
+    def test_child_create_reports_main_branch_guard_reason(self):
+        result = self.cli("child-create", "main", ok=False)
+        self.assertEqual((result["phase"], result["reason"]), ("command", "MAIN_BRANCH_DENY"))
+        self.assertIn("branch other than main", result["detail"])
 
     def test_review_disallows_output_in_any_worktree_or_common_git(self):
         child = Path(self.cli("child-create", BRANCH)["child_wt"])
@@ -571,23 +586,49 @@ print(json.dumps(rejected))
         worktree = self.root / "linked-worktree"
         self.git("tag", "review-tag")
         self.git("worktree", "add", "-b", "review-source", str(worktree))
+        exclude = self.repo / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(exist_ok=True)
+        exclude.write_text("/ignored.txt\n")
         self.repo = worktree
         tracked = worktree / "src/left.txt"
         tracked.write_text("staged edit\n")
         self.git("add", "src/left.txt")
         tracked.write_text("unstaged edit\n")
         (worktree / "untracked.txt").write_text("untracked\n")
+        (worktree / "ignored.txt").write_text("ignored\n")
+        ignored = self.git("check-ignore", "--", "ignored.txt")
         before = self.git("status", "--short", "--branch")
         result = self.cli("review", "--prompt", prompt, "--model", "sol", model={"isolated_review": True})
         self.assertNotIn("warning", result)
-        self.assertFalse(Path(result["raw_text"]).parent.exists())
+        snapshot = json.loads(result["raw_text"])
+        self.assertEqual(snapshot["ignored"], ignored)
+        self.assertEqual(snapshot["status"], before)
+        self.assertFalse(Path(snapshot["cwd"]).parent.exists())
         self.assertFalse((worktree / ".task-tmp").exists())
         self.assertEqual(tracked.read_text(), "unstaged edit\n")
         self.assertEqual(self.git("show", ":src/left.txt"), "staged edit")
         self.assertEqual(self.git("status", "--short", "--branch"), before)
 
+    def test_review_git_does_not_copy_a_symlinked_exclude_file(self):
+        exclude = self.repo / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(exist_ok=True)
+        target = self.root / "external-exclude"
+        target.write_text("/ignored.txt\n")
+        exclude.symlink_to(target)
+        sandbox = self.root / "sandbox"
+        sandbox.mkdir()
+        self.runtime_json(
+            "import sys; from pathlib import Path; from bbx_git import _copy_review_git; "
+            "_copy_review_git(*map(Path, sys.argv[1:])); print('null')",
+            sandbox,
+        )
+        copied = sandbox / ".git" / "info" / "exclude"
+        self.assertFalse(copied.is_symlink())
+        self.assertFalse(copied.exists())
+
     def test_review_detects_head_changes_and_equal_length_edits(self):
         (self.repo / "src/left.txt").write_text("first edit\n")
+        (self.repo / "src/followup.txt").write_text("other local edit\n")
         prompt = self.root / "review.md"
         prompt.write_text("Review the checkout.")
         subdir = self.repo / "docs"
@@ -609,12 +650,13 @@ print(json.dumps(rejected))
         self.git("init", "--template=")
         file = self.repo / "file.txt"
         file.write_text("baseline\n")
-        self.git("add", file.name)
-        file.write_text("first edit\n")
+        unchanged = self.repo / "unchanged.txt"
+        unchanged.write_text("other local edit\n")
+        self.git("add", "--", file.name, unchanged.name)
         prompt = self.root / "review.md"
         prompt.write_text("Review the checkout.")
         result = self.cli("review", "--prompt", prompt, "--session", REVIEW_SESSION,
-                          model={"review": True, "edit": file.name})
+                          model={"review": True, "edit": file.name, "stage": True})
         self.assertEqual(result["warning"], {"reason": "REVIEW_TREE_CHANGED", "paths": [file.name]})
 
     def test_hook_bypassing_amend_is_rejected(self):

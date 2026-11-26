@@ -871,18 +871,20 @@ def _review_status(repo):
     return {os.fsdecode(entry[3:]): entry[:2] for entry in status.split(b"\0") if entry}
 
 
-def _review_unborn_patch(repo):
-    # The shared snapshot requires HEAD. Git can diff an unborn index against the empty tree.
-    flags = ("--binary", "--no-ext-diff", "--no-textconv", "--no-renames")
-    return None, tuple(_review_git(repo, "diff", *flags, *index, "--") for index in ((), ("--cached",)))
+def _review_patch_digests(patch):
+    entries = map(json.loads, patch.splitlines())
+    return {entry["path"]: (entry["staged"], entry["unstaged"]) for entry in entries}
 
 
-def _changed_paths(repo, before, after, patch_changed):
+def _changed_paths(repo, before, after, old_patch, new_patch):
     old_head, old_paths = before
     head, new_paths = after
     paths = {path for path in old_paths.keys() | new_paths.keys() if old_paths.get(path) != new_paths.get(path)}
-    if patch_changed:
-        paths.update(path for status in (old_paths, new_paths) for path, code in status.items() if code != b"??")
+    if old_patch != new_patch:
+        old_digests = _review_patch_digests(old_patch)
+        new_digests = _review_patch_digests(new_patch)
+        paths.update(path for path in old_digests.keys() | new_digests.keys()
+                     if old_digests.get(path) != new_digests.get(path))
     if head != old_head:
         if head and old_head:
             names = _review_git(repo, "diff", "--name-only", "--no-renames", "-z", old_head, head, "--")
@@ -927,7 +929,7 @@ def _review(args):
     if target is not None:
         with suppress(OSError, ledger.LedgerError, SchemaError):
             instance_id = ledger.read_branch_instance(repo, target)
-    before = git.review_tracked_snapshot(repo) if status_before[0] else _review_unborn_patch(repo)
+    before = git.review_tracked_snapshot(repo)
     turn = run_review(backend=args.backend, repo_dir=str(repo), prompt_text=prompt,
                       role=args.mode, effort=args.effort, session_id=args.session,
                       **({"model": args.model} if args.model else {}))
@@ -936,10 +938,10 @@ def _review(args):
         result.pop("preflight_event_id")
     try:
         status_after = (_git_ref_oid(str(repo), "HEAD"), _review_status(repo))
-        after = git.review_tracked_snapshot(repo) if status_after[0] else _review_unborn_patch(repo)
+        after = git.review_tracked_snapshot(repo)
         if after != before or status_after != status_before:
             result["warning"] = {"reason": "REVIEW_TREE_CHANGED", "paths": _changed_paths(
-                repo, status_before, status_after, before[1] != after[1],
+                repo, status_before, status_after, before[1], after[1],
             )}
     except Exception as exc:
         result["warning"] = {"reason": "REVIEW_SNAPSHOT_FAILED", "detail": str(exc)}
@@ -1043,6 +1045,8 @@ def main(argv: list[str] | None = None) -> int:
     except ledger.LedgerError as exc:
         phase = "lock" if exc.code == "SLICE_LOCK_BUSY" else "ledger"
         result = _failure(phase, exc.code, exc.message)
+    except SchemaError as exc:
+        result = _failure("command", exc.code, exc.message)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         result = _failure("command", "COMMAND_FAILED", str(exc))
     except KeyboardInterrupt:
