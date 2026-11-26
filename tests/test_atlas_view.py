@@ -193,6 +193,84 @@ async function startPanel(status, { navigator = {}, localPrefs = null, apis = {}
 }
 """
 
+PANEL_ROUTES_SETUP = r"""
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { SourceTextModule, SyntheticModule, runInNewContext } from 'node:vm';
+
+const fixture = JSON.parse(readFileSync(0, 'utf8'));
+const { workspaceUri, defaultAutopilot, defaultPaused } = fixture;
+const pages = new Map();
+const routes = new Map();
+const sdk = {
+  SidecarApp: class {
+    page(path, handler) { pages.set(path, handler); }
+    api(path, handler, method = 'POST') { routes.set(path, { handler, method }); }
+    run() {}
+  },
+  Response: class { constructor(body) { this.body = body; } },
+};
+const mainUrl = new URL(process.argv[1]);
+const main = new SourceTextModule(readFileSync(mainUrl, 'utf8'), {
+  initializeImportMeta(meta) { meta.url = mainUrl.href; },
+});
+await main.link(async (specifier) => {
+  const exports = specifier === 'sidecar_sdk' ? sdk : await import(new URL(specifier, mainUrl).href);
+  return new SyntheticModule(Object.keys(exports), function () {
+    for (const [name, value] of Object.entries(exports)) this.setExport(name, value);
+  });
+});
+await main.evaluate();
+const html = pages.get('/')();
+
+function post(path, body) {
+  assert.equal(routes.get(path)?.method, 'POST', path);
+  return routes.get(path).handler(body);
+}
+
+function lightStatus(uri) {
+  return post('/api/status', { workspaceUri: uri, include_atlas: false, include_speed: false });
+}
+
+function mountPanel(beforePost) {
+  const document = makeDocument(html);
+  const get = (id) => document.getElementById(id);
+  const timers = new Map();
+  const requests = [];
+  const replies = new Map();
+  const graphs = [];
+  const workspaceUris = [workspaceUri];
+  function tick(delay) {
+    const callback = timers.get(delay);
+    assert.equal(typeof callback, 'function');
+    timers.delete(delay);
+    return callback();
+  }
+  runInNewContext(routes.get('/app.js').handler().body, {
+    document, location: { search: '' }, URLSearchParams,
+    setTimeout(callback, delay) { timers.set(delay, callback); return delay; },
+    clearTimeout(delay) { timers.delete(delay); },
+    window: {
+      BBXAtlas: { render(_root, graph) { graphs.push(graph); } },
+      sidecar: {
+        workspaceUris,
+        async fetch(path, options) {
+          const body = JSON.parse(options.body);
+          requests.push({ path, method: options.method, body });
+          await beforePost?.(path, body);
+          return { ok: true, async json() {
+            const reply = post(path, body);
+            replies.set(path, reply);
+            return reply;
+          } };
+        },
+      },
+    },
+  });
+  return { get, graphs, replies, requests, tick, workspaceUris };
+}
+"""
+
 
 class RendererTests(unittest.TestCase):
     def node(self, script):
@@ -430,6 +508,24 @@ class PaneSnapshotTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def run_panel_routes(self, script, **fixture):
+        result = subprocess.run(
+            ["node", "--experimental-vm-modules", "--input-type=module", "-e",
+             PANEL_ROUTES_SETUP + NODE_DOM + script, PANEL_MAIN.as_uri()],
+            env=self.env, input=json.dumps({
+                "workspaceUri": self.workspace.as_uri(),
+                "defaultAutopilot": DEFAULT_WORKSPACE_AUTOPILOT,
+                "defaultPaused": DEFAULT_WORKSPACE_PAUSED,
+                **fixture,
+            }), capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def seed_workspace_atlas(self, workspace, source, row):
+        (workspace / source).touch()
+        subprocess.run(["git", "-C", str(workspace), "add", source], check=True, capture_output=True)
+        (workspace / "ARCHITECTURE.md").write_text(row + "\n", encoding="utf-8")
+
     def test_live_turn_snapshot_reaches_the_reviewer_model_group(self):
         with patch.object(sys, "path", [str(CTL.parent), str(ROOT / "plugin" / "runtime"), *sys.path]):
             import bbx_ctl
@@ -654,69 +750,48 @@ assert.match(document.getElementById('toast').textContent, /热请求首字节�
 
     def test_autopilot_route_and_live_switch(self):
         private_path = str(self.root / "live-atlas-input")
-        other_workspace = self.root / "other workspace"
-        subprocess.run(["git", "init", "-q", str(other_workspace)], check=True, capture_output=True)
-        (other_workspace / "other.py").touch()
-        subprocess.run(["git", "-C", str(other_workspace), "add", "other.py"], check=True, capture_output=True)
-        (other_workspace / "ARCHITECTURE.md").write_text(
-            "| other | ready | Reads `other.py` | none | local |\n",
-            encoding="utf-8",
-        )
         other_plugin = self.root / "other-plugin"
         (other_plugin / "scripts").mkdir(parents=True)
         (other_plugin / "scripts" / "bbx_ctl.py").touch()
         self.env["CODEX_BLACKBOX_PLUGIN_LINK"] = str(other_plugin)
-        (self.workspace / "worker.py").touch()
-        subprocess.run(["git", "-C", str(self.workspace), "add", "worker.py"], check=True, capture_output=True)
-        (self.workspace / "ARCHITECTURE.md").write_text(
-            f"| demo | ready | Reads `{private_path}` using `worker.py` | none | local |\n", encoding="utf-8",
+        self.seed_workspace_atlas(
+            self.workspace, "worker.py", f"| demo | ready | Reads `{private_path}` using `worker.py` | none | local |",
         )
-        script = r"""
-import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
-import { SourceTextModule, SyntheticModule, runInNewContext } from 'node:vm';
-
-const pages = new Map();
-const routes = new Map();
-const sdk = {
-  SidecarApp: class {
-    page(path, handler) { pages.set(path, handler); }
-    api(path, handler, method = 'POST') { routes.set(path, { handler, method }); }
-    run() {}
-  },
-  Response: class { constructor(body) { this.body = body; } },
-};
-const mainUrl = new URL(process.argv[1]);
-const main = new SourceTextModule(readFileSync(mainUrl, 'utf8'), {
-  initializeImportMeta(meta) { meta.url = mainUrl.href; },
-});
-await main.link(async (specifier) => {
-  const exports = specifier === 'sidecar_sdk' ? sdk : await import(new URL(specifier, mainUrl).href);
-  return new SyntheticModule(Object.keys(exports), function () {
-    for (const [name, value] of Object.entries(exports)) this.setExport(name, value);
-  });
-});
-await main.evaluate();
+        self.run_panel_routes(r"""
 assert.equal(routes.has('/api/scan'), false);
-const html = pages.get('/')();
 assert.ok(!html.includes('scan-btn'));
 
-function post(path, body) {
-  assert.equal(routes.get(path)?.method, 'POST', path);
-  return routes.get(path).handler(body);
-}
-const workspaceUri = process.argv[2];
-const status = post('/api/status', { workspaceUri });
-const lightStatus = () => post('/api/status', { workspaceUri, include_atlas: false, include_speed: false });
+let releasePrefs;
+let releaseStatus;
+const initialStatus = new Promise((resolve) => { releaseStatus = resolve; });
+const { get, graphs, replies, requests, tick } = mountPanel((path, body) => {
+  if (path === '/api/status') return initialStatus;
+  if (path === '/api/prefs' && body.prefs.font_size === 15) {
+    return new Promise((resolve) => { releasePrefs = resolve; });
+  }
+});
+const commandBadge = get('count-cmds');
+const atlasBadge = get('count-atlas');
+assert.equal(commandBadge.textContent, '--');
+assert.equal(atlasBadge.textContent, '--');
+await new Promise(setImmediate);
+assert.equal(requests.at(-1).path, '/api/status');
+assert.equal(commandBadge.textContent, '--');
+assert.equal(atlasBadge.textContent, '--');
+releaseStatus();
+await new Promise(setImmediate);
+
+const status = replies.get('/api/status');
 const retiredFields = ['atlas_modules', 'open_count', 'uncertain_count', 'open_tickets', 'paused_workspaces_count'];
 assert.equal(status.ok, true);
-const [defaultAutopilot, defaultPaused] = JSON.parse(process.argv[4]);
 assert.equal(status.status.autopilot, defaultAutopilot);
 assert.equal(status.status.paused, defaultPaused);
 assert.deepEqual(status.status.atlas_graph.nodes.map(({ label }) => label), ['demo']);
 assert.ok(Object.hasOwn(status.status, 'speed_metrics'));
 for (const field of retiredFields) assert.equal(Object.hasOwn(status.status, field), false, field);
-assert.ok(!JSON.stringify(status).includes(process.argv[3]));
+assert.ok(!JSON.stringify(status).includes(fixture.privatePath));
+assert.equal(commandBadge.textContent, String(status.status.slash_commands.length));
+assert.equal(atlasBadge.textContent, String(status.status.atlas_graph.nodes.length));
 
 const repo_hash = status.status.repo_hash;
 const autopilot = (state) => post('/api/autopilot', { workspaceUri, state, repo_hash });
@@ -724,100 +799,12 @@ assert.deepEqual(autopilot('bad'), { ok: false, error: 'INVALID_AUTOPILOT_STATE'
 assert.deepEqual(post('/api/autopilot', {}), { ok: false, error: 'NO_ACTIVE_WORKSPACE' });
 assert.deepEqual(post('/api/toggle', { workspaceUri, target: 'autopilot', state: 'on' }),
                  { ok: false, error: 'INVALID_MODE' });
-for (const [path, body] of [
-  ['/api/toggle', { mode: 'paused' }],
-  ['/api/autopilot', { state: 'off' }],
-]) {
-  assert.deepEqual(post(path, { ...body, workspaceUri }), { ok: false, error: 'REPO_HASH_REQUIRED' });
-  assert.deepEqual(post(path, { ...body, workspaceUri: process.argv[5], repo_hash }),
-                   { ok: false, error: 'REPO_HASH_MISMATCH' });
-}
-const other = post('/api/status', { workspaceUri: process.argv[5] }).status;
-assert.equal(other.paused, defaultPaused);
-assert.equal(other.autopilot, defaultAutopilot);
-assert.deepEqual(other.atlas_graph.nodes.map(({ label }) => label), ['other']);
 
-const elements = new Map();
-function createElement() {
-  const classes = new Set();
-  return {
-    attributes: new Map(), events: new Map(), children: [], style: { setProperty() {} },
-    set id(id) { elements.set(id, this); },
-    get childElementCount() { return this.children.length; },
-    setAttribute(name, value) { this.attributes.set(name, value); },
-    addEventListener(name, callback) { this.events.set(name, callback); },
-    append(...children) { this.children.push(...children); },
-    appendChild(child) { this.append(child); },
-    replaceChildren() { this.children = []; },
-    classList: {
-      add(name) { classes.add(name); },
-      remove(name) { classes.delete(name); },
-      contains(name) { return classes.has(name); },
-      toggle(name, force = !classes.has(name)) {
-        if (force) classes.add(name);
-        else classes.delete(name);
-        return force;
-      },
-    },
-  };
-}
-for (const [, id] of html.matchAll(/\bid="([^"]+)"/g)) elements.set(id, createElement());
-for (const [, id, label] of html.matchAll(/<span\b[^>]*\bid="(count-(?:cmds|atlas))"[^>]*>([^<]*)<\/span>/g)) {
-  elements.get(id).textContent = label;
-}
-const commandBadge = elements.get('count-cmds');
-const atlasBadge = elements.get('count-atlas');
-assert.equal(commandBadge.textContent, '--');
-assert.equal(atlasBadge.textContent, '--');
-
-const requests = [];
-const timers = new Map();
-const graphs = [];
-const workspaceUris = [workspaceUri];
-let releasePrefs;
-let releaseStatus;
-const initialStatus = new Promise((resolve) => { releaseStatus = resolve; });
-function tick(delay) {
-  const callback = timers.get(delay);
-  assert.equal(typeof callback, 'function');
-  timers.delete(delay);
-  return callback();
-}
-runInNewContext(routes.get('/app.js').handler().body, {
-  document: { documentElement: createElement(), getElementById: (id) => elements.get(id), createElement },
-  location: { search: '' }, URLSearchParams,
-  setTimeout(callback, delay) { timers.set(delay, callback); return delay; },
-  clearTimeout(delay) { timers.delete(delay); },
-  window: {
-    BBXAtlas: { render(_root, graph) { graphs.push(graph); } },
-    sidecar: {
-      workspaceUris,
-      async fetch(path, options) {
-        const body = JSON.parse(options.body);
-        requests.push({ path, method: options.method, body });
-        if (path === '/api/status') await initialStatus;
-        if (path === '/api/prefs' && body.prefs.font_size === 15) {
-          await new Promise((resolve) => { releasePrefs = resolve; });
-        }
-        return { ok: true, json: async () => post(path, body) };
-      },
-    },
-  },
-});
-await new Promise(setImmediate);
-assert.equal(requests.at(-1).path, '/api/status');
-assert.equal(commandBadge.textContent, '--');
-assert.equal(atlasBadge.textContent, '--');
-releaseStatus();
-await new Promise(setImmediate);
-assert.equal(commandBadge.textContent, String(status.status.slash_commands.length));
-assert.equal(atlasBadge.textContent, String(status.status.atlas_graph.nodes.length));
-
-const button = elements.get('autopilot-toggle');
+const button = get('autopilot-toggle');
 assert.equal(button.disabled, false);
-assert.equal(button.attributes.get('aria-pressed'), String(defaultAutopilot));
+assert.equal(button.getAttribute('aria-pressed'), String(defaultAutopilot));
 assert.equal(button.classList.contains('on'), defaultAutopilot && !defaultPaused);
-const stale = elements.get('atlas-stale');
+const stale = get('atlas-stale');
 assert.ok(stale.classList.contains('hidden'));
 const initialGraphCount = graphs.length;
 await tick(5000);
@@ -825,6 +812,11 @@ assert.equal(requests.at(-1).body.include_atlas, false);
 assert.equal(requests.at(-1).body.include_speed, false);
 assert.equal(atlasBadge.textContent, String(status.status.atlas_graph.nodes.length));
 assert.ok(stale.classList.contains('hidden'));
+const light = replies.get('/api/status').status;
+assert.equal(Object.hasOwn(light, 'atlas_graph'), false);
+assert.equal(Object.hasOwn(light, 'speed_metrics'), false);
+assert.equal(typeof light.atlas_fingerprint, 'string');
+
 writeFileSync(new URL('ARCHITECTURE.md', workspaceUri + '/'),
               '| updated | ready | Reads `worker.py` | none | local |\n');
 await tick(5000);
@@ -835,12 +827,7 @@ assert.equal(requests.at(-1).body.include_atlas, true);
 assert.equal(graphs.at(-1).nodes[0].label, 'updated');
 assert.ok(stale.classList.contains('hidden'));
 
-const light = lightStatus().status;
-assert.equal(Object.hasOwn(light, 'atlas_graph'), false);
-assert.equal(Object.hasOwn(light, 'speed_metrics'), false);
-assert.equal(typeof light.atlas_fingerprint, 'string');
-
-const size = elements.get('prefs-size');
+const size = get('prefs-size');
 const saveSize = size.events.get('input');
 size.value = '15';
 saveSize();
@@ -860,76 +847,113 @@ assert.equal(post('/api/prefs', {}).prefs.font_size, 16);
 
 assert.equal(autopilot('off').autopilot, false);
 const resumed = post('/api/toggle', { workspaceUri, mode: 'active', repo_hash });
-const current = lightStatus();
+const current = lightStatus(workspaceUri);
 assert.equal(resumed.ok, true);
 assert.equal(current.ok, true);
 assert.equal(resumed.status.paused, false);
 assert.deepEqual(Object.keys(resumed.status).sort(), Object.keys(current.status).sort());
 for (const field of retiredFields) assert.equal(Object.hasOwn(resumed.status, field), false, field);
-await elements.get('refresh-btn').events.get('click')();
-assert.equal(button.attributes.get('aria-pressed'), 'false');
+await get('refresh-btn').events.get('click')();
+assert.equal(button.getAttribute('aria-pressed'), 'false');
 const click = button.events.get('click');
 const enabling = click();
 assert.equal(button.disabled, true);
 await enabling;
 assert.equal(button.disabled, false);
-assert.equal(button.attributes.get('aria-pressed'), 'true');
+assert.equal(button.getAttribute('aria-pressed'), 'true');
 assert.ok(button.classList.contains('on'));
 assert.deepEqual(autopilot('status'), { ok: true, autopilot: true, paused: false });
 
-await elements.get('ws-toggle').events.get('click')();
-assert.equal(button.attributes.get('aria-pressed'), 'true');
+await get('ws-toggle').events.get('click')();
+assert.equal(button.getAttribute('aria-pressed'), 'true');
 assert.ok(!button.classList.contains('on'));
 await click();
-assert.equal(button.attributes.get('aria-pressed'), 'false');
+assert.equal(button.getAttribute('aria-pressed'), 'false');
 assert.deepEqual(requests.filter(({ path }) => path === '/api/autopilot'), ['on', 'off'].map((state) => ({
   path: '/api/autopilot', method: 'POST', body: { workspaceUri, conversationId: '', state, repo_hash },
 })));
 assert.deepEqual(requests.find(({ path }) => path === '/api/toggle'), {
   path: '/api/toggle', method: 'POST', body: { workspaceUri, conversationId: '', mode: 'paused', repo_hash },
 });
+""", privatePath=private_path)
+        status = self.ctl("status", "--no-atlas", "--no-speed")
+        self.assertIs(status["autopilot"], False)
+        self.assertIs(status["paused"], True)
 
-workspaceUris[0] = process.argv[5];
+    def test_dual_workspace_switch_and_toggle_isolation(self):
+        other_workspace = self.root / "other workspace"
+        subprocess.run(["git", "init", "-q", str(other_workspace)], check=True, capture_output=True)
+        self.seed_workspace_atlas(self.workspace, "worker.py", "| demo | ready | Reads `worker.py` | none | local |")
+        self.seed_workspace_atlas(other_workspace, "other.py", "| other | ready | Reads `other.py` | none | local |")
+        self.ctl("pause", "--no-atlas", "--no-speed")
+        self.ctl("autopilot", "--state", "off")
+        self.run_panel_routes(r"""
+const { otherUri } = fixture;
+const { get, graphs, replies, requests, tick, workspaceUris } = mountPanel();
+await new Promise(setImmediate);
+const primary = replies.get('/api/status').status;
+assert.equal(primary.paused, true);
+assert.equal(primary.autopilot, false);
+assert.deepEqual(primary.atlas_graph.nodes.map(({ label }) => label), ['demo']);
+assert.equal(graphs.at(-1).nodes[0].label, 'demo');
+
+for (const [path, body] of [
+  ['/api/toggle', { mode: 'paused' }],
+  ['/api/autopilot', { state: 'off' }],
+]) {
+  assert.deepEqual(post(path, { ...body, workspaceUri }), { ok: false, error: 'REPO_HASH_REQUIRED' });
+  assert.deepEqual(post(path, { ...body, workspaceUri: otherUri, repo_hash: primary.repo_hash }),
+                   { ok: false, error: 'REPO_HASH_MISMATCH' });
+}
+
+const atlasBadge = get('count-atlas');
+const button = get('autopilot-toggle');
+const refresh = get('refresh-btn').events.get('click');
+const toggleWorkspace = get('ws-toggle').events.get('click');
+const toggleAutopilot = button.events.get('click');
+workspaceUris[0] = otherUri;
 await tick(5000);
 assert.equal(atlasBadge.textContent, '--');
 assert.equal(graphs.at(-1), null);
-assert.equal(button.attributes.get('aria-pressed'), String(defaultAutopilot));
-await elements.get('refresh-btn').events.get('click')();
+assert.equal(button.getAttribute('aria-pressed'), String(defaultAutopilot));
+await refresh();
+const other = replies.get('/api/status').status;
+assert.equal(other.paused, defaultPaused);
+assert.equal(other.autopilot, defaultAutopilot);
+assert.deepEqual(other.atlas_graph.nodes.map(({ label }) => label), ['other']);
 assert.equal(atlasBadge.textContent, String(other.atlas_graph.nodes.length));
 assert.equal(graphs.at(-1).nodes[0].label, 'other');
-await elements.get('ws-toggle').events.get('click')();
-await click();
+
+await toggleWorkspace();
+await toggleAutopilot();
 const otherControls = requests.filter(({ path, body }) =>
-  ['/api/toggle', '/api/autopilot'].includes(path) && body.workspaceUri === process.argv[5]);
+  ['/api/toggle', '/api/autopilot'].includes(path) && body.workspaceUri === otherUri);
 assert.equal(otherControls.length, 2);
 assert.ok(otherControls.every(({ body }) => body.repo_hash === other.repo_hash));
-const toggledOther = post('/api/status', { workspaceUri: process.argv[5], include_atlas: false, include_speed: false });
+const toggledOther = lightStatus(otherUri);
 assert.equal(toggledOther.status.paused, !defaultPaused);
 assert.equal(toggledOther.status.autopilot, !defaultAutopilot);
-await elements.get('ws-toggle').events.get('click')();
-await click();
-const restoredOther = post('/api/status', { workspaceUri: process.argv[5], include_atlas: false, include_speed: false });
+const untouchedPrimary = lightStatus(workspaceUri).status;
+assert.equal(untouchedPrimary.paused, primary.paused);
+assert.equal(untouchedPrimary.autopilot, primary.autopilot);
+
+await toggleWorkspace();
+await toggleAutopilot();
+const restoredOther = lightStatus(otherUri);
 assert.equal(restoredOther.status.paused, defaultPaused);
 assert.equal(restoredOther.status.autopilot, defaultAutopilot);
-assert.equal(lightStatus().status.paused, true);
-assert.equal(lightStatus().status.autopilot, false);
 
+writeFileSync(new URL('ARCHITECTURE.md', workspaceUri + '/'),
+              '| updated | ready | Reads `worker.py` | none | local |\n');
 workspaceUris[0] = workspaceUri;
 await tick(5000);
 assert.equal(atlasBadge.textContent, '--');
-await elements.get('refresh-btn').events.get('click')();
+const primaryAfterRestore = replies.get('/api/status').status;
+assert.equal(primaryAfterRestore.paused, true);
+assert.equal(primaryAfterRestore.autopilot, false);
+await refresh();
 assert.equal(graphs.at(-1).nodes[0].label, 'updated');
-"""
-        result = subprocess.run(
-            ["node", "--experimental-vm-modules", "--input-type=module", "-e", script,
-             PANEL_MAIN.as_uri(), self.workspace.as_uri(), private_path,
-             json.dumps([DEFAULT_WORKSPACE_AUTOPILOT, DEFAULT_WORKSPACE_PAUSED]), other_workspace.as_uri()],
-            env=self.env, capture_output=True, text=True, timeout=30,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        status = self.ctl("status")
-        self.assertIs(status["autopilot"], False)
-        self.assertIs(status["paused"], True)
+""", otherUri=other_workspace.as_uri())
 
     def test_render_ui_inlines_renderer_without_workspace_paths_or_redundant_data(self):
         private_input = str(self.root / "private-input")
