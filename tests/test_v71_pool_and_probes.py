@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import AsyncMock, call, patch
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,7 +25,8 @@ import bbx_codex_pool
 from bbx_hook_events import classify_bridge_outcome, classify_post_tool
 from bbx_pool_bridge import receipt_git_stat, record
 from bbx_pool_home import prepare_home, worker_tmpdir
-from bbx_pool_policy import ApprovalPolicy, SessionState, operation
+from bbx_pool_policy import ApprovalPolicy, SessionState, operation, session_busy_lock
+from bbx_pool_rpc import AppServer
 from bbx_pool_turn import Turn
 from guards.defaults import RELEASE_EXECUTABLE_FILES, RELEASE_REQUIRED_FILES, RELEASE_RULE_FILES
 from guards.policy import REVIEW_SANDBOX_PREFIX
@@ -97,6 +98,9 @@ class WorkerReceiptServer(fake.FakeServer):
             return
         if msg.get("method") == "turn/start":
             params = msg["params"]
+            if params["input"][0]["text"] == "reject turn start":
+                fake.send(id=msg["id"], error={"code": -32602, "message": "Invalid turn parameters"})
+                return
             self.threads[params["threadId"]]["fixtureOutputSchema"] = params.get("outputSchema")
         super().dispatch(msg)
 
@@ -308,6 +312,73 @@ class TestSessionState(unittest.TestCase):
             second.begin("sol", resume=True)
             self.assertFalse(markers[1].exists())
             self.assertFalse(legacy.exists())
+
+
+class TestSessionBusyLock(unittest.IsolatedAsyncioTestCase):
+    async def test_resume_is_exclusive_before_the_reply_and_until_unsubscribed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory)
+            sid = str(uuid4())
+            request = {"cwd": config, "role": "sol", "prompt": "resume", "session_id": sid}
+            rpc = AppServer()
+            resume_started, reply_to_resume = asyncio.Event(), asyncio.Event()
+            unsubscribe_started, reply_to_unsubscribe = asyncio.Event(), asyncio.Event()
+
+            async def rpc_call(method, params, **_):
+                if method == "thread/resume":
+                    resume_started.set()
+                    await reply_to_resume.wait()
+                    return {"thread": {"id": sid}}
+                if method == "turn/start":
+                    rpc.dispatch({"method": "turn/completed", "params": {
+                        "threadId": sid, "turn": {"id": "turn-1", "status": "completed"},
+                    }})
+                    return {"turn": {"id": "turn-1"}}
+                self.assertEqual((method, params), ("thread/unsubscribe", {"threadId": sid}))
+                unsubscribe_started.set()
+                await reply_to_unsubscribe.wait()
+
+            rpc.call = AsyncMock(side_effect=rpc_call)
+            first = asyncio.create_task(Turn(rpc, config, request).run())
+            try:
+                for started, reply in ((resume_started, reply_to_resume),
+                                       (unsubscribe_started, reply_to_unsubscribe)):
+                    await asyncio.wait_for(started.wait(), 2)
+                    second = await asyncio.wait_for(Turn(rpc, config, request).run(), 1)
+                    self.assertEqual((second["status"], second["anomaly_reason"]), (74, "session_busy"))
+                    reply.set()
+            finally:
+                reply_to_resume.set()
+                reply_to_unsubscribe.set()
+                result = await asyncio.wait_for(first, 2)
+
+            self.assertEqual(result["status"], 0)
+            self.assertEqual([request.args[0] for request in rpc.call.await_args_list],
+                             ["thread/resume", "turn/start", "thread/unsubscribe"])
+            with session_busy_lock(config, sid):
+                self.assertEqual(rpc.routes, {})
+
+    async def test_lost_turn_start_reply_still_attempts_an_interrupt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory)
+            sid = str(uuid4())
+            request = {"cwd": config, "role": "sol", "prompt": "resume", "session_id": sid}
+            rpc = AppServer()
+
+            async def rpc_call(method, params, **_):
+                if method == "thread/resume":
+                    return {"thread": {"id": sid}}
+                if method == "turn/start":
+                    raise TimeoutError
+                if method == "turn/interrupt":
+                    rpc.routes[sid].put_nowait(None)
+
+            rpc.call = AsyncMock(side_effect=rpc_call)
+            result = await Turn(rpc, config, request).run()
+            self.assertEqual((result["status"], result["fallback"], result["anomaly_reason"]),
+                             (75, False, "app_server_timeout"))
+            self.assertIn(call("turn/interrupt", {"threadId": sid, "turnId": None}, timeout=5),
+                          rpc.call.await_args_list)
 
 
 class TestPoolClientWatchdog(unittest.TestCase):
@@ -723,6 +794,34 @@ class PoolFixture:
 
 
 class TestPoolAndProbes(PoolFixture, unittest.TestCase):
+    def test_rejected_turn_start_keeps_a_concurrent_turn_and_server_alive(self):
+        self.assertTrue(self.worker("warm up")["ok"])
+        before = json.loads(self.pool_command("status").stdout)
+        argv = self.command("worker", "sol", self.target, self.host_repo, self.task("paired healthy"), "")
+        with subprocess.Popen(argv, env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as job:
+            try:
+                log = self.root / "rpc.jsonl"
+                deadline = time.monotonic() + 4
+                while "paired healthy" not in log.read_text() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertIn("paired healthy", log.read_text())
+
+                rejected = self.worker("reject turn start")
+                self.assertEqual((rejected["exit_code"], rejected["reason"]), (75, "turn_failed"), rejected)
+                self.assertIn("-32602: Invalid turn parameters", rejected["detail"])
+                self.assertEqual(self.rpc("turn/interrupt"), [])
+                self.assertTrue(self.worker("paired release")["ok"])
+                output, stderr = job.communicate(timeout=5)
+                self.assertEqual(job.returncode, 0, stderr)
+                self.assertEqual(json.loads(output)["exit_code"], 0, output)
+            finally:
+                if job.poll() is None:
+                    job.kill()
+                    job.communicate()
+        after = json.loads(self.pool_command("status").stdout)
+        self.assertEqual(after["pid"], before["pid"])
+        self.assertEqual(len(self.rpc("initialize")), 1)
+
     def test_warm_pool_uses_changed_watchdog_limits_on_each_request(self):
         first = self.worker("hello")
         self.assertTrue(first["ok"], first)

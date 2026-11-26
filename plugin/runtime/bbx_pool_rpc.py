@@ -21,6 +21,10 @@ class RpcError(Exception):
     pass
 
 
+class RpcRejected(RpcError):
+    """An error response explicitly rejected this request."""
+
+
 def message_thread(params):
     return params.get("threadId") or params.get("conversationId") or (params.get("thread") or {}).get("id")
 
@@ -157,7 +161,7 @@ class AppServer:
             if future and not future.done():
                 if "error" in message:
                     detail = error_summary(message["error"])
-                    future.set_exception(RpcError(detail or "Codex app-server rejected RPC"))
+                    future.set_exception(RpcRejected(detail or "Codex app-server rejected RPC"))
                 else:
                     future.set_result(message.get("result") or {})
             return

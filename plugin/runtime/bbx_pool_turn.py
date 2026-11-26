@@ -3,7 +3,7 @@
 
 import asyncio
 from collections import defaultdict
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 import math
 import os
 from pathlib import Path
@@ -11,8 +11,8 @@ import re
 import time
 
 from bbx_pool_home import PROFILE_READER, PROFILE_WORKER, worker_tmpdir
-from bbx_pool_policy import APPROVAL_METHODS, ApprovalPolicy, SessionState, operation
-from bbx_pool_rpc import RpcError, error_summary, message_thread, spawn_parent, spawn_receivers
+from bbx_pool_policy import APPROVAL_METHODS, ApprovalPolicy, SessionState, operation, session_busy_lock
+from bbx_pool_rpc import RpcError, RpcRejected, error_summary, message_thread, spawn_parent, spawn_receivers
 from guards.defaults import (
     DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_MAX_CONSEC_NET_ERRS, DEFAULT_MAX_WALL_SEC, DEFAULT_TOOL_MAX_SEC,
     MODEL_NAME_PATTERN, ROLE_DEFAULTS,
@@ -231,14 +231,25 @@ class Turn:
             result["anomaly_detail"] = self.anomaly_detail
         return result
 
+    def claim_session(self):
+        if self.sid not in self.rpc.routes:
+            with suppress(BlockingIOError):
+                return session_busy_lock(self.config, self.sid)
+        self.rc = 74
+        return None
+
     async def run(self):
         resume = bool(self.sid)
+        session_lock = None
         attached = False
         wall = self.limits["max_wall_sec"]
         wall_budget = asyncio.timeout(wall - (time.monotonic() - self.started) if wall else None)
         try:
             async with wall_budget:
                 if resume:
+                    session_lock = self.claim_session()
+                    if session_lock is None:
+                        return self.result()
                     self.state = SessionState(self.config, self.sid, self.cwd)
                 params = {
                     "model": self.model, "cwd": self.cwd, "serviceTier": self.tier,
@@ -255,9 +266,8 @@ class Turn:
                         params["config"]["project_doc_max_bytes"] = 0
                 if resume:
                     params.update(threadId=self.sid, excludeTurns=True)
-                    if self.sid in self.rpc.routes:
-                        self.rc = 74
-                        return self.result()
+                    self.rpc.routes[self.sid] = self.queue
+                    attached = True
                 before = time.monotonic()
                 response = await self.rpc.call("thread/resume" if resume else "thread/start", params)
                 self.metrics["spawn_ms"] = round((time.monotonic() - before) * 1000, 3)
@@ -267,11 +277,12 @@ class Turn:
                     raise ValueError("Codex thread does not match the requested workspace or session")
                 self.sid = thread["id"]
                 self.rollout = thread.get("path") or ""
-                if self.sid in self.rpc.routes:
-                    self.rc = 74
-                    return self.result()
-                self.rpc.routes[self.sid] = self.queue
-                attached = True
+                if not resume:
+                    session_lock = self.claim_session()
+                    if session_lock is None:
+                        return self.result()
+                    self.rpc.routes[self.sid] = self.queue
+                    attached = True
                 self.state = self.state or SessionState(self.config, self.sid, self.cwd)
                 self.state.begin(self.role, resume, readonly=self.readonly)
                 self.metrics["compaction_count"] = self.state.data.get("compaction_count", 0)
@@ -282,7 +293,12 @@ class Turn:
                 if self.schema is not None:
                     params["outputSchema"] = self.schema
                 self.turn_sent = True
-                response = await self.rpc.call("turn/start", params)
+                try:
+                    response = await self.rpc.call("turn/start", params)
+                except RpcRejected as exc:
+                    self.turn_sent = False
+                    self.rc, self.anomaly_detail = 75, error_summary(exc)
+                    return self.result()
                 self.turn_id = response["turn"]["id"]
                 self.last_progress = time.monotonic()
                 await self.events()
@@ -306,8 +322,9 @@ class Turn:
                 if self.turn_sent and not self.terminal:
                     await self.interrupt()
             finally:
-                if attached:
-                    await self.detach()
+                with session_lock if session_lock is not None else nullcontext():
+                    if attached:
+                        await self.detach()
 
     async def detach(self):
         # The RPC reader can bind descendants before the Turn consumes their spawn events.
@@ -324,7 +341,12 @@ class Turn:
             with suppress(RpcError, TimeoutError, OSError):
                 await self.rpc.call("thread/unsubscribe", {"threadId": sid}, timeout=2)
 
-        await asyncio.gather(*(unsubscribe(sid) for sid in threads))
+        pending = asyncio.gather(*(unsubscribe(sid) for sid in threads))
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            await pending
+            raise
 
     async def events(self):
         while not self.terminal and not self.rc:
