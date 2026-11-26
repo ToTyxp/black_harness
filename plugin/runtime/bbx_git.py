@@ -41,6 +41,7 @@ RUNS = Path(BBX_RUNS_ROOT).expanduser().resolve()
 RUNTIME = Path(__file__).resolve().parent
 STEP_DIR = ".task-tmp/step-repo.git"
 STEP_REF = "refs/heads/step"
+RECAST_PENDING_FILE = ".recast-pending.json"
 VERIFY_TAIL_BYTES = 16 * 1024
 ZERO_TESTS = re.compile(
     rb"^(?:[ \t]*(?:Ran\s+0\s+tests\b|collected\s+0\s+items\b)"
@@ -766,6 +767,13 @@ def recast_slice_clone(repo: Path | str, wt: Path | str, *, slice_id: str, base_
                 old_step.rename(step_git)
                 raise
     return archived
+
+
+def clear_pending_recast(wt: Path | str) -> None:
+    """Remove durable pending-recast metadata once slice_recast is persisted to the ledger."""
+    path = Path(wt) / ".task-tmp" / RECAST_PENDING_FILE
+    if not path.is_symlink():
+        path.unlink(missing_ok=True)
 
 
 def prepare_and_replay_batch(
