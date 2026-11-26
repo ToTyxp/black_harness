@@ -7,6 +7,7 @@ event metadata, and SMTP receives canonical ticket metadata.
 """
 
 import argparse
+from contextlib import contextmanager
 import datetime as dt
 import email.message
 import fcntl
@@ -36,6 +37,8 @@ import telemetry_store  # noqa: E402
 from guards.defaults import (  # noqa: E402
     DEFAULT_ALERT_COOLDOWN_SEC,
     DEFAULT_ALERT_MAX_RETRIES,
+    DEFAULT_SMTP_MODE,
+    DEFAULT_SMTP_PORT,
     DEFAULT_TELEMETRY_RETENTION_DAYS,
     DEFAULT_TRIAGE_MODEL,
     TRIAGE_TIMER_LAUNCHD_LABEL,
@@ -45,10 +48,20 @@ from guards.defaults import (  # noqa: E402
 DEFAULT_COOLDOWN_SEC = DEFAULT_ALERT_COOLDOWN_SEC
 DEFAULT_MAX_RETRIES = DEFAULT_ALERT_MAX_RETRIES
 DEFAULT_RETENTION_DAYS = DEFAULT_TELEMETRY_RETENTION_DAYS
-LOCAL_DIAGNOSTIC_GUIDANCE = (
-    "请在母仓会话中运行 resolve_ticket.py list 查看本机详细诊断并销账，或在 /bbx-panel 点击 scan 巡检。"
-)
+LOCAL_DIAGNOSTIC_GUIDANCE = "请在母仓会话中运行 resolve_ticket.py list 查看本机详细诊断并销账。"
 TERMINATED_NOTIFICATION_STATES = {"SENT", "DELIVERY_UNCERTAIN", "PENDING", "FAILED_EXHAUSTED"}
+CANONICAL_EMAIL_CODES = frozenset(
+    telemetry_store.canonical_alert_code(component, anomaly_type)
+    for component in telemetry_store.VALID_COMPONENTS
+    for anomaly_type in telemetry_store.VALID_ANOMALY_TYPES
+)
+# Report the most severe delivery outcome across the run.
+EMAIL_STATE_PRIORITY = {
+    state: priority for priority, state in enumerate((
+        "NONE_SILENT", "SUPPRESSED_COOLDOWN", "SKIPPED_UNCONFIGURED", "SENT",
+        "FAILED_RETRYABLE", "DELIVERY_UNCERTAIN", "FAILED_EXHAUSTED",
+    ))
+}
 
 
 def get_config_dir() -> str:
@@ -86,8 +99,8 @@ def ensure_triage_env_template(config_dir: str) -> str:
                     "TRIAGE_API_KEY=\n"
                     f"TRIAGE_MODEL={DEFAULT_TRIAGE_MODEL}\n"
                     "SMTP_HOST=\n"
-                    "SMTP_PORT=465\n"
-                    "SMTP_MODE=ssl\n"
+                    f"SMTP_PORT={DEFAULT_SMTP_PORT}\n"
+                    f"SMTP_MODE={DEFAULT_SMTP_MODE}\n"
                     "SMTP_USER=\n"
                     "SMTP_PASS=\n"
                     "ALERT_FROM_EMAIL=\n"
@@ -260,21 +273,27 @@ class _PostDataDropTrackerSMTPSSL(_DataSentTrackingMixin, smtplib.SMTP_SSL):
     pass
 
 
-def validate_smtp_config(cfg: dict[str, str]) -> bool:
-    """Validates SMTP configuration BEFORE writing PENDING notifications so bad config never orphans PENDING state."""
+def _smtp_endpoint(cfg: dict[str, str]) -> Optional[tuple[str, int, str, str]]:
     host = (cfg.get("SMTP_HOST") or "").strip()
     to_addr = (cfg.get("ALERT_TO_EMAIL") or "").strip()
     if not host or not to_addr:
-        return False
-    int(cfg.get("SMTP_PORT") or "465")
-    mode = (cfg.get("SMTP_MODE") or "ssl").strip().lower()
+        return None
+    port = int(cfg.get("SMTP_PORT") or DEFAULT_SMTP_PORT)
+    if not 1 <= port <= 65535:
+        raise ValueError("SMTP_PORT must be between 1 and 65535.")
+    mode = (cfg.get("SMTP_MODE") or DEFAULT_SMTP_MODE).strip().lower()
     if mode not in ("ssl", "starttls", "plain"):
         raise RuntimeError(f"Unsupported SMTP_MODE {mode!r}: must be 'ssl', 'starttls', or 'plain'.")
     allow_mock = os.environ.get("CODEX_BLACKBOX_ALLOW_LOCAL_MOCK") == "1"
     is_local = host in ("127.0.0.1", "localhost")
     if mode == "plain" and not (allow_mock and is_local):
         raise RuntimeError("Plaintext SMTP is prohibited outside localhost selftest.")
-    return True
+    return host, port, mode, to_addr
+
+
+def validate_smtp_config(cfg: dict[str, str]) -> bool:
+    """Validate the SMTP endpoint before journaling an attempt."""
+    return _smtp_endpoint(cfg) is not None
 
 
 def _email_token(value: object, pattern: str, fallback: str = "") -> str:
@@ -289,9 +308,9 @@ def _render_alert(tickets: list[dict], *, is_reminder: bool) -> tuple[str, str]:
         severity = "HIGH" if ticket.get("severity") == "HIGH" else "MEDIUM"
         severity_zh = "严重" if severity == "HIGH" else "中等"
         tid = _email_token(ticket.get("ticket_id"), r"tkt_[a-f0-9]{12}", "legacy")
-        code = _email_token(
-            ticket.get("canonical_code") or ticket.get("summary_code"), r"[A-Za-z0-9_-]{1,48}", "ANOMALY_CLUSTER",
-        )
+        code = ticket.get("canonical_code")
+        if not isinstance(code, str) or code not in CANONICAL_EMAIL_CODES:
+            code = "ANOMALY_CLUSTER"
         fingerprint = _email_token(ticket.get("fingerprint"), r"fp_[a-f0-9]{16}", "legacy")[:11]
         components = [v for v in ticket.get("components", []) if isinstance(v, str) and v in telemetry_store.VALID_COMPONENTS]
         types = [v for v in ticket.get("anomaly_types", []) if isinstance(v, str) and v in telemetry_store.VALID_ANOMALY_TYPES]
@@ -318,12 +337,10 @@ def _render_alert(tickets: list[dict], *, is_reminder: bool) -> tuple[str, str]:
 
 def send_alert_email_strict_metadata(tickets: list[dict], cfg: dict[str, str], *, is_reminder=False) -> str:
     """Deliver only canonical metadata and classify the SMTP outcome."""
-    if not validate_smtp_config(cfg):
+    endpoint = _smtp_endpoint(cfg)
+    if endpoint is None:
         return "SKIPPED_UNCONFIGURED"
-    host = (cfg.get("SMTP_HOST") or "").strip()
-    to_addr = (cfg.get("ALERT_TO_EMAIL") or "").strip()
-    port = int(cfg.get("SMTP_PORT") or "465")
-    mode = (cfg.get("SMTP_MODE") or "ssl").strip().lower()
+    host, port, mode, to_addr = endpoint
     user = (cfg.get("SMTP_USER") or "").strip()
     pw = (cfg.get("SMTP_PASS") or "").strip()
     from_addr = (cfg.get("ALERT_FROM_EMAIL") or user or "noreply@localhost").strip()
@@ -368,94 +385,57 @@ def send_alert_email_strict_metadata(tickets: list[dict], cfg: dict[str, str], *
 
 
 def write_json_atomic(path: str, obj: dict) -> None:
-    tmp_path = f"{path}.tmp.{os.getpid()}"
-    fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-        stream.write((json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
-        stream.flush()
-        os.fsync(fd)
-    os.replace(tmp_path, path)
+    temporary = NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(path) or ".", delete=False)
+    try:
+        with temporary as stream:
+            stream.write(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary.name, path)
+    finally:
+        Path(temporary.name).unlink(missing_ok=True)
 
 
 def append_jsonl_fsync(path: str, records: list[dict]) -> None:
-    if not records:
-        return
-    payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records).encode("utf-8")
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
-    with os.fdopen(fd, "a+b") as stream:
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-        # Discard any incomplete last record left by a crash before appending.
-        size = end = stream.seek(0, os.SEEK_END)
-        while end:
-            start = max(0, end - 64 * 1024)
-            stream.seek(start)
-            newline = stream.read(end - start).rfind(b"\n")
-            end = start + newline + 1
-            if newline >= 0:
-                break
-        if end != size:
-            stream.truncate(end)
-        stream.write(payload)
-        stream.flush()
-        os.fsync(fd)
+    telemetry_store.append_jsonl_records(path, records)
 
 
 def load_jsonl(path: str) -> list[dict]:
-    if not os.path.isfile(path):
-        return []
     out = []
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        for ln in f:
-            if not ln.endswith("\n"):
-                continue
-            try:
-                out.append(json.loads(ln))
-            except json.JSONDecodeError:
-                continue
+    try:
+        with telemetry_store.open_regular(path) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    continue
+                try:
+                    row = json.loads(line.decode("utf-8", errors="replace"))
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(row, dict):
+                    out.append(row)
+    except FileNotFoundError:
+        return []
     return out
 
 
 def read_incremental_complete_events(events_dir: str, cursor_files: dict[str, int]) -> tuple[list[dict], dict[str, int]]:
     new_cursor = dict(cursor_files)
     events: list[dict] = []
-    if not os.path.isdir(events_dir):
-        return events, new_cursor
-
-    for fn in sorted(os.listdir(events_dir)):
-        if not fn.endswith(".jsonl"):
-            continue
-        fpath = os.path.join(events_dir, fn)
-        if not os.path.isfile(fpath):
-            continue
-        prev_off = int(new_cursor.get(fn, 0))
-        fsize = os.path.getsize(fpath)
-        if fsize < prev_off:
-            prev_off = 0
-            new_cursor[fn] = prev_off
-        if fsize == prev_off:
-            continue
-        with open(fpath, "rb") as f:
-            f.seek(prev_off)
-            chunk = f.read()
-        last_nl = chunk.rfind(b"\n")
-        if last_nl == -1:
-            # Trailing partial line without newline: leave untouched for next pass!
-            continue
-        complete_bytes = chunk[: last_nl + 1]
-        new_cursor[fn] = prev_off + last_nl + 1
-        for raw_ln in complete_bytes.decode("utf-8", errors="replace").split("\n"):
-            if not raw_ln.strip():
-                continue
+    for name, stream in telemetry_store.iter_event_files(events_dir):
+        offset = new_cursor.get(name, 0)
+        fd = stream.fileno()
+        if (type(offset) is not int or offset < 0 or offset > os.fstat(fd).st_size
+                or (offset and os.pread(fd, 1, offset - 1) != b"\n")):
+            new_cursor[name] = offset = 0
+        stream.seek(offset)
+        for line in stream:
+            if not line.endswith(b"\n"):
+                break
+            offset += len(line)
+            new_cursor[name] = offset
             try:
-                event = json.loads(raw_ln)
-            except json.JSONDecodeError:
+                event = json.loads(line.decode("utf-8", errors="replace"))
+            except (ValueError, RecursionError):
                 continue
             if isinstance(event, dict):
                 events.append(event)
@@ -531,9 +511,13 @@ def _replay_ticket_records(inbox_records, *, log_dir=None, local_events=None) ->
                 ticket["event_ids"].append(eid)
         ticket["occurrence_count"] = len(ticket["event_ids"])
         if op == "UPDATE":
+            first_seen = parse_utc_timestamp(record.get("first_seen_at"))
+            current_first = parse_utc_timestamp(ticket["first_seen_at"])
+            if first_seen is not None and (current_first is None or first_seen < current_first):
+                ticket["first_seen_at"] = record["first_seen_at"]
             last_seen = parse_utc_timestamp(record.get("last_seen_at"))
-            current = parse_utc_timestamp(ticket["last_seen_at"])
-            if last_seen is not None and (current is None or last_seen > current):
+            current_last = parse_utc_timestamp(ticket["last_seen_at"])
+            if last_seen is not None and (current_last is None or last_seen > current_last):
                 ticket["last_seen_at"] = record["last_seen_at"]
         if nid := record.get("notification_id"):
             ticket["pending_notifications"].append({
@@ -619,10 +603,10 @@ def replay_inbox_state(
         status = record.get("state")
         if status in TERMINATED_NOTIFICATION_STATES:
             terminated.add(nid)
-        if status == "PENDING":
-            remember_delivery(associated_tids[nid], pending_at[nid])
-        elif status == "DELIVERY_UNCERTAIN":
+        if status in ("PENDING", "DELIVERY_UNCERTAIN"):
             uncertain.append(record)
+            if status == "PENDING":
+                remember_delivery(associated_tids[nid], pending_at[nid])
         elif status == "FAILED_EXHAUSTED":
             exhausted.append(record)
         elif status == "FAILED_RETRYABLE":
@@ -679,6 +663,7 @@ def _plan_inbox_ops(candidates, state, now, cooldown_sec):
             "fingerprint": fingerprint,
             "added_event_ids": eids,
             "occurrence_count": count,
+            "first_seen_at": candidate["first_seen_at"],
             "last_seen_at": candidate["last_seen_at"],
         }
         if tid not in pending_tids:
@@ -702,30 +687,51 @@ def _notification_record(nid, state, ticket_ids, kind):
     }
 
 
-def _deliver_notifications(notif_path, state, cfg, max_retries, email_state):
+def _deliver_notifications(notif_path, state, cfg, max_retries, email_state) -> tuple[str, int]:
     exhausted = []
     for nid in state["exhaustable_nids"]:
         latest = state["latest_notif"][nid]
         kind = latest.get("kind") or ("reminder" if nid.startswith("ntf_rem_") else "initial")
         exhausted.append(_notification_record(nid, "FAILED_EXHAUSTED", latest.get("ticket_ids") or [], kind))
     append_jsonl_fsync(notif_path, exhausted)
+    outcomes = [email_state]
+    if exhausted:
+        outcomes.append("FAILED_EXHAUSTED")
+    retried = 0
     queue = state["retry_queue"]
-    if not queue:
-        return "FAILED_EXHAUSTED" if exhausted else email_state
-    if not validate_smtp_config(cfg):
-        return "FAILED_EXHAUSTED" if exhausted else "SKIPPED_UNCONFIGURED"
-
-    reached_cap = bool(exhausted)
+    if queue and not validate_smtp_config(cfg):
+        outcomes.append("SKIPPED_UNCONFIGURED")
+        queue = []
     for item in queue:
         nid, tids, kind = item["notification_id"], item["ticket_ids"], item["kind"]
         append_jsonl_fsync(notif_path, [_notification_record(nid, "PENDING", tids, kind)])
-        email_state = send_alert_email_strict_metadata(item["tickets"], cfg, is_reminder=kind == "reminder")
-        results = [_notification_record(nid, email_state, tids, kind)]
-        if email_state == "FAILED_RETRYABLE" and item["fail_count"] + 1 >= max_retries:
+        outcome = send_alert_email_strict_metadata(item["tickets"], cfg, is_reminder=kind == "reminder")
+        if item["fail_count"]:
+            retried += 1
+        results = [_notification_record(nid, outcome, tids, kind)]
+        if outcome == "FAILED_RETRYABLE" and item["fail_count"] + 1 >= max_retries:
             results.append(_notification_record(nid, "FAILED_EXHAUSTED", tids, kind))
-            reached_cap = True
         append_jsonl_fsync(notif_path, results)
-    return "FAILED_EXHAUSTED" if reached_cap else email_state
+        outcomes.append(results[-1]["state"])
+    return max(outcomes, key=EMAIL_STATE_PRIORITY.__getitem__), retried
+
+
+def _read_cursor(path) -> tuple[dict[str, int], bool]:
+    try:
+        with telemetry_store.open_regular(path) as fd, os.fdopen(fd, encoding="utf-8", closefd=False) as stream:
+            envelope = json.load(stream)
+    except FileNotFoundError:
+        return {}, False
+    except (OSError, ValueError, RecursionError):
+        return {}, True
+    files = envelope.get("files") if isinstance(envelope, dict) else None
+    if not isinstance(files, dict):
+        return {}, True
+    valid = {
+        name: offset for name, offset in files.items()
+        if name.endswith(".jsonl") and os.path.basename(name) == name and type(offset) is int and offset >= 0
+    }
+    return valid, len(valid) != len(files)
 
 
 def _write_cursor(path, files):
@@ -739,16 +745,11 @@ def _run_locked(log_dir, cfg):
     cooldown_sec = int(cfg.get("ALERT_COOLDOWN_SEC") or DEFAULT_COOLDOWN_SEC)
     max_retries = int(cfg.get("ALERT_MAX_RETRIES") or DEFAULT_MAX_RETRIES)
     retention_days = int(cfg.get("TELEMETRY_RETENTION_DAYS") or DEFAULT_RETENTION_DAYS)
-    try:
-        with open(cursor_path, encoding="utf-8") as stream:
-            cursor_files = json.load(stream).get("files") or {}
-    except (OSError, ValueError, AttributeError):
-        cursor_files = {}
+    cursor_files, repair_cursor = _read_cursor(cursor_path)
 
     batch, next_files = read_incremental_complete_events(os.path.join(log_dir, "events"), cursor_files)
     inbox, notifications = load_jsonl(inbox_path), load_jsonl(notif_path)
     state = replay_inbox_state(inbox, notifications, log_dir=log_dir, max_retries=max_retries)
-    retry_count = len(state["retry_queue"])
     anomalies = {}
     for event in batch:
         if event.get("is_anomaly") is True and event.get("event_id") is not None:
@@ -775,10 +776,10 @@ def _run_locked(log_dir, cfg):
         append_jsonl_fsync(inbox_path, ops)
         state = replay_inbox_state(inbox + ops, notifications, log_dir=log_dir, max_retries=max_retries)
 
-    if next_files != cursor_files:
+    if repair_cursor or next_files != cursor_files:
         _write_cursor(cursor_path, next_files)
     try:
-        email_state = _deliver_notifications(
+        email_state, retry_count = _deliver_notifications(
             notif_path, state, cfg, max_retries, "SUPPRESSED_COOLDOWN" if suppressed else "NONE_SILENT",
         )
     finally:
@@ -795,16 +796,22 @@ def _run_locked(log_dir, cfg):
     return result
 
 
+@contextmanager
+def triage_lock(log_dir):
+    telemetry_store.ensure_private_dir(log_dir)
+    lock_path = os.path.join(log_dir, ".triage.lock")
+    with telemetry_store.open_regular(lock_path, os.O_CREAT | os.O_RDWR) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+
+
 def run_once() -> dict:
     log_dir = telemetry_store.get_log_dir()
-    telemetry_store.ensure_private_dir(log_dir)
     env_path = ensure_triage_env_template(get_config_dir())
     prefixes = ("TRIAGE_", "SMTP_", "ALERT_", "TELEMETRY_")
     cfg = {**load_env_file(env_path), **{k: v for k, v in os.environ.items() if k.startswith(prefixes)}}
 
-    lock_path = os.path.join(log_dir, ".triage.lock")
-    with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600), "rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with triage_lock(log_dir):
         return _run_locked(log_dir, cfg)
 
 

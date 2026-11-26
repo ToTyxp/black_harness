@@ -21,6 +21,7 @@ PLUGIN = Path(__file__).resolve().parents[1] / "plugin"
 sys.path[:0] = [str(PLUGIN / "scripts"), str(PLUGIN / "runtime")]
 
 import bbx_hook_events
+from guards.defaults import DEFAULT_SMTP_MODE, DEFAULT_SMTP_PORT
 import telemetry_store as store
 import triage_mailer as mailer
 
@@ -272,6 +273,7 @@ class AlertNormalizationTest(unittest.TestCase):
         self.assertEqual({r["notification_id"] for r in self.notifications()}, {opened["notification_id"]})
         result = mailer.run_once()
         self.assertEqual((result["anomalies"], result["email_state"]), (0, "SENT"))
+        self.assertEqual(result["retried_notifications"], 0)
         self.assertEqual(self.notifications()[-1]["notification_id"], update["notification_id"])
         self.assertEqual(self.notifications()[-1]["kind"], "reminder")
         self.assertIn("提醒", wire.messages[-1]["Subject"])
@@ -330,8 +332,65 @@ class AlertNormalizationTest(unittest.TestCase):
         result = mailer.replay_inbox_state([opened], rows)
         self.assertEqual(result["last_notified_at"], {tid: "2025-01-01T14:00:00+00:00"})
         self.assertEqual(result["terminated_nids"], {r["notification_id"] for r in rows})
+        self.assertEqual(result["uncertain_notifications"], rows[-2:])
         self.assertFalse(result["retry_queue"])
         self.assertEqual(opened["last_notified_at"], "2100-01-01T00:00:00Z")
+
+    def test_interrupted_pending_delivery_is_visible_in_role_b(self):
+        wire = self.protocols()
+        self.append_events(self.event(1))
+        with mock.patch.object(mailer, "send_alert_email_strict_metadata", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                mailer.run_once()
+
+        pending, = self.notifications()
+        self.assertEqual(pending["state"], "PENDING")
+        self.assertEqual(self.cli("list")["uncertain_notifications"], [pending])
+        self.assertEqual(mailer.run_once()["email_state"], "NONE_SILENT")
+        self.append_events(self.event(2))
+        self.assertEqual(mailer.run_once()["email_state"], "SUPPRESSED_COOLDOWN")
+        self.assertEqual(wire.messages, [])
+
+    def test_older_event_updates_first_seen_without_regressing_last_seen(self):
+        initial = self.event(1)
+        self.append_events(initial)
+        mailer.run_once()
+        older = dict(self.event(2), ts=(self.now - dt.timedelta(days=1)).isoformat())
+        latest = self.event(3)
+        self.append_events(older, latest)
+        mailer.run_once()
+        self.append_events(dict(self.event(4), ts=(self.now - dt.timedelta(hours=3)).isoformat()))
+        mailer.run_once()
+
+        _, update, _ = self.inbox()
+        self.assertEqual(update["first_seen_at"], older["ts"])
+        ticket, = self.cli("list")["open_tickets"]
+        self.assertEqual(ticket["first_seen_at"], older["ts"])
+        self.assertEqual(ticket["last_seen_at"], latest["ts"])
+        self.assertEqual(ticket["occurrence_count"], 4)
+
+    def test_corrupt_cursor_rewinds_and_preserves_inbox_deduplication(self):
+        event_file = self.append_events(self.event(1))
+        other = self.append_events(self.event(2, anomaly=False), day=self.today - dt.timedelta(days=1))
+        self.protocols()
+        mailer.run_once()
+        self.append_events(self.event(3))
+
+        for saved, new_events, anomalies in (
+            ("{", 3, 1),
+            (json.dumps({"files": ["invalid"]}), 3, 0),
+            *[(json.dumps({"files": {event_file.name: offset, other.name: other.stat().st_size}}), 2, 0)
+              for offset in (None, "invalid", False, -1, 1, event_file.stat().st_size + 1)],
+        ):
+            with self.subTest(saved=saved):
+                self.cursor_path.write_text(saved)
+                result = mailer.run_once()
+                self.assertEqual(result["new_events"], new_events)
+                self.assertEqual(result["anomalies"], anomalies)
+                self.assertEqual(json.loads(self.cursor_path.read_text())["files"], {
+                    event_file.name: event_file.stat().st_size, other.name: other.stat().st_size,
+                })
+        self.assertEqual([row["op"] for row in self.inbox()], ["OPEN", "UPDATE"])
 
     def test_cursor_rescan_after_updates_and_resolution(self):
         wire = self.protocols(http=True)
@@ -400,12 +459,36 @@ class AlertNormalizationTest(unittest.TestCase):
         self.assertEqual({k: template[k] for k in ("ALERT_COOLDOWN_SEC", "ALERT_MAX_RETRIES", "TELEMETRY_RETENTION_DAYS")}, {
             "ALERT_COOLDOWN_SEC": "86400", "ALERT_MAX_RETRIES": "5", "TELEMETRY_RETENTION_DAYS": "30",
         })
+        self.assertEqual((template["SMTP_PORT"], template["SMTP_MODE"]), (str(DEFAULT_SMTP_PORT), DEFAULT_SMTP_MODE))
+
+    def test_delivery_rollup_reports_failure_and_counts_only_attempted_retries(self):
+        wire = self.protocols()
+        wire.smtp_results.extend([451, 250])
+        self.append_events(self.event(1), self.event(2, repo=REPO_B))
+        result = mailer.run_once()
+        self.assertEqual((result["email_state"], result["retried_notifications"]), ("FAILED_RETRYABLE", 0))
+
+        with mock.patch.dict(os.environ, {"SMTP_HOST": ""}):
+            result = mailer.run_once()
+        self.assertEqual((result["email_state"], result["retried_notifications"]), ("SKIPPED_UNCONFIGURED", 0))
+        self.assertEqual(len(wire.messages), 2)
+
+        self.append_events(self.event(3, action="child_merge"))
+        wire.smtp_results.extend([None, 250])
+        result = mailer.run_once()
+        self.assertEqual((result["email_state"], result["retried_notifications"]), ("DELIVERY_UNCERTAIN", 1))
+        self.assertEqual([r["state"] for r in self.notifications()[-4:]], [
+            "PENDING", "DELIVERY_UNCERTAIN", "PENDING", "SENT",
+        ])
 
     def test_already_at_cap_and_invalid_smtp_mode_recovery(self):
         wire = self.protocols()
         with mock.patch.dict(os.environ, {"SMTP_MODE": "invalid"}):
             self.append_events(self.event(1))
             with self.assertRaisesRegex(RuntimeError, "SMTP_MODE"):
+                mailer.run_once()
+        with mock.patch.dict(os.environ, {"SMTP_PORT": "65536"}):
+            with self.assertRaisesRegex(ValueError, "SMTP_PORT"):
                 mailer.run_once()
         self.assertEqual(self.notifications(), [])
         wire.smtp_results.append(451)
@@ -452,7 +535,10 @@ class AlertNormalizationTest(unittest.TestCase):
         self.assertIn("CODEX_NET_GATEWAY__GATE_NONZERO_EXIT", wire.messages[0].get_content())
         self.assertIn(opened["fingerprint"][:11], wire.messages[0].get_content())
         self.assertIn("提醒", wire.messages[1]["Subject"])
-        self.assertIn("LEGACY_ALERT", wire.messages[-1].get_content())
+        self.assertIn("ANOMALY_CLUSTER", wire.messages[-1].get_content())
+        self.assertNotIn("LEGACY_ALERT", wire.messages[-1].get_content())
+        _, body = mailer._render_alert([{"canonical_code": "WORKTREE__PRIVATE_TOKEN"}], is_reminder=False)
+        self.assertNotIn("PRIVATE_TOKEN", body)
 
     def test_all_anomalies_open_and_model_cannot_merge_fingerprints(self):
         wire = self.protocols(http=True)
@@ -654,6 +740,20 @@ class AlertNormalizationTest(unittest.TestCase):
         self.assertEqual(len({row["resolved_at"] for row in remaining["resolved_tickets"]}), 1)
         self.assertEqual(self.cli("resolve", "--all-open"), {"resolved_count": 0, "resolved_tickets": []})
         self.assertEqual(self.cli("list")["open_count"], 0)
+
+    def test_resolve_single_id_rejects_unknown_and_closed_tickets(self):
+        self.append_events(self.event(1))
+        mailer.run_once()
+        opened, = self.inbox()
+        for ticket_id in ("tkt_000000000000", opened["ticket_id"]):
+            if ticket_id == opened["ticket_id"]:
+                self.cli("resolve", "--ticket-id", ticket_id)
+            before = self.inbox_path.read_bytes()
+            with self.assertRaises(subprocess.CalledProcessError) as exc:
+                self.cli("resolve", "--ticket-id", ticket_id)
+            self.assertEqual(exc.exception.returncode, 2)
+            self.assertIn("No open ticket", exc.exception.stderr)
+            self.assertEqual(self.inbox_path.read_bytes(), before)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,6 @@ and append RESOLVE records under exclusive flock without clobbering concurrent R
 
 import argparse
 import datetime as dt
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -13,7 +12,7 @@ import sys
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN_DIR))
 
-from guards.policy import MOTHER_REPO_MARKER, is_doctor_authorized
+from guards.policy import is_doctor_authorized
 
 SCRIPT_DIR = str(PLUGIN_DIR / "scripts")
 if SCRIPT_DIR not in sys.path:
@@ -75,14 +74,13 @@ def list_inbox() -> dict:
 
 def _resolve(commit_sha: str, note: str, *, ticket_id=None, fingerprint=None, anomaly_type=None, all_open=False) -> list[dict]:
     log_dir = telemetry_store.get_log_dir()
-    telemetry_store.ensure_private_dir(log_dir)
-    lock_path = os.path.join(log_dir, ".triage.lock")
-    with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600), "rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with triage_mailer.triage_lock(log_dir):
+        active = _load_inbox_state(log_dir)["active_tickets"]
         if ticket_id is not None:
+            if ticket_id not in active:
+                raise ValueError(f"No open ticket with ID {ticket_id!r}")
             ticket_ids = [ticket_id]
         else:
-            active = _load_inbox_state(log_dir)["active_tickets"]
             ticket_ids = [
                 tid for tid, ticket in active.items()
                 if all_open or fingerprint in ticket["fingerprints"] or anomaly_type in ticket["anomaly_types"]
@@ -103,6 +101,8 @@ def _resolve(commit_sha: str, note: str, *, ticket_id=None, fingerprint=None, an
 
 
 def resolve_ticket(ticket_id: str, commit_sha: str, note: str) -> dict:
+    if not isinstance(ticket_id, str) or not ticket_id:
+        raise ValueError("Ticket ID must be a nonempty string")
     return _resolve(commit_sha, note, ticket_id=ticket_id)[0]
 
 
@@ -125,7 +125,10 @@ def main() -> None:
         print(json.dumps(list_inbox(), ensure_ascii=False, indent=2))
     else:
         if args.ticket_id is not None:
-            result = resolve_ticket(args.ticket_id, args.commit, args.note)
+            try:
+                result = resolve_ticket(args.ticket_id, args.commit, args.note)
+            except ValueError as exc:
+                p_res.error(str(exc))
         else:
             records = _resolve(
                 args.commit, args.note, fingerprint=args.fingerprint,
