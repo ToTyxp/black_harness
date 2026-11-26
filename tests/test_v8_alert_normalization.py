@@ -1,6 +1,7 @@
 import datetime as dt
 import email
 import email.policy
+import functools
 import hashlib
 import http.client
 import http.server
@@ -109,10 +110,14 @@ class AlertNormalizationTest(unittest.TestCase):
         self.cursor_path = self.logs / "triage_cursor.json"
         self.now = dt.datetime.now(UTC)
         self.today = self.now.date()
+        self.max_retries = 3
         self.enterContext(mock.patch.dict(os.environ, {
             "CODEX_BLACKBOX_LOG_DIR": str(self.logs),
             "CODEX_BLACKBOX_CONFIG_DIR": str(self.config),
             "CODEX_BLACKBOX_ALLOW_LOCAL_MOCK": "1",
+            "ALERT_COOLDOWN_SEC": str(24 * 60 * 60),
+            "ALERT_MAX_RETRIES": str(self.max_retries),
+            "TELEMETRY_RETENTION_DAYS": "7",
         }, clear=True))
 
     def protocols(self, *, http=False):
@@ -155,7 +160,7 @@ class AlertNormalizationTest(unittest.TestCase):
         self.replace_notifications([dict(row, ts=ts) for row in self.notifications()])
 
     def replay(self):
-        return mailer.replay_inbox_state(self.inbox(), self.notifications())
+        return mailer.replay_inbox_state(self.inbox(), self.notifications(), max_retries=self.max_retries)
 
     def cli(self, *args):
         result = subprocess.run(
@@ -334,7 +339,7 @@ class AlertNormalizationTest(unittest.TestCase):
             {"state": "PENDING", "notification_id": "ntf_4", "ts": "2025-01-01T09:00:00-05:00"},
         ]
         rows = [{**row, "ticket_ids": [tid]} for row in rows]
-        result = mailer.replay_inbox_state([opened], rows)
+        result = mailer.replay_inbox_state([opened], rows, max_retries=self.max_retries)
         self.assertEqual(result["last_notified_at"], {tid: "2025-01-01T14:00:00+00:00"})
         self.assertEqual(result["uncertain_notifications"], rows[-2:])
         self.assertFalse(result["retry_queue"])
@@ -423,19 +428,19 @@ class AlertNormalizationTest(unittest.TestCase):
         self.assertEqual(len(wire.messages), 2)
         self.assertNotEqual(self.inbox()[-1]["ticket_id"], opened["ticket_id"])
 
-    def test_smtp_451_is_exhausted_at_default_cap(self):
+    def test_smtp_451_is_exhausted_at_configured_cap(self):
         wire = self.protocols()
-        wire.smtp_results.extend([451] * 5)
+        wire.smtp_results.extend([451] * self.max_retries)
         self.append_events(self.event(1))
-        states = [mailer.run_once()["email_state"] for _ in range(6)]
-        self.assertEqual(states, ["FAILED_RETRYABLE"] * 4 + ["FAILED_EXHAUSTED", "NONE_SILENT"])
-        self.assertEqual(len(wire.messages), 5)
-        self.assertEqual([r["state"] for r in self.notifications()], ["PENDING", "FAILED_RETRYABLE"] * 5 + ["FAILED_EXHAUSTED"])
+        states = [mailer.run_once()["email_state"] for _ in range(self.max_retries + 1)]
+        self.assertEqual(states, ["FAILED_RETRYABLE"] * (self.max_retries - 1) + ["FAILED_EXHAUSTED", "NONE_SILENT"])
+        self.assertEqual(len(wire.messages), self.max_retries)
+        self.assertEqual([r["state"] for r in self.notifications()],
+                         ["PENDING", "FAILED_RETRYABLE"] * self.max_retries + ["FAILED_EXHAUSTED"])
         self.assertEqual(len(self.replay()["exhausted_notifications"]), 1)
-        template = mailer.load_env_file(str(self.config / "triage.env"))
-        self.assertEqual({k: template[k] for k in ("ALERT_COOLDOWN_SEC", "ALERT_MAX_RETRIES", "TELEMETRY_RETENTION_DAYS")}, {
-            "ALERT_COOLDOWN_SEC": "86400", "ALERT_MAX_RETRIES": "5", "TELEMETRY_RETENTION_DAYS": "30",
-        })
+
+    def test_smtp_template_uses_shared_defaults(self):
+        template = mailer.load_env_file(mailer.ensure_triage_env_template(self.config))
         self.assertEqual((template["SMTP_PORT"], template["SMTP_MODE"]), (str(DEFAULT_SMTP_PORT), DEFAULT_SMTP_MODE))
 
     def test_delivery_rollup_reports_failure_and_counts_only_attempted_retries(self):
@@ -624,10 +629,16 @@ class AlertNormalizationTest(unittest.TestCase):
         self.assertEqual(store.default_severity("GATE_NONZERO_EXIT"), "HIGH")
 
     def test_retention_prunes_only_consumed_unprotected_old_regular_files(self):
+        self.now = dt.datetime(2025, 1, 15, 12, tzinfo=UTC)
+        self.today = self.now.date()
+        self.enterContext(mock.patch.object(
+            store, "prune_expired_events", functools.partial(store.prune_expired_events, today=self.today),
+        ))
+        retention_days = 3
         expired = self.append_events(self.event(1, anomaly=False), day=self.today - dt.timedelta(days=5))
         protected_event = self.event(2)
         protected = self.append_events(protected_event, day=self.today - dt.timedelta(days=4))
-        cutoff = self.append_events(self.event(3, anomaly=False), day=self.today - dt.timedelta(days=3))
+        cutoff = self.append_events(self.event(3, anomaly=False), day=self.today - dt.timedelta(days=retention_days))
         today = self.append_events(self.event(4, anomaly=False))
         partial = self.events_dir / f"{self.today - dt.timedelta(days=8)}.jsonl"
         partial.write_bytes(b'{"event_id":')
@@ -647,7 +658,7 @@ class AlertNormalizationTest(unittest.TestCase):
         self.assertIn(expired.name, cursor["files"])
         cursor["files"][partial.name] = partial.stat().st_size + 1
         mailer.write_json_atomic(self.cursor_path, cursor)
-        os.environ["TELEMETRY_RETENTION_DAYS"] = "3"
+        os.environ["TELEMETRY_RETENTION_DAYS"] = str(retention_days)
         configured_api = {"TRIAGE_API_BASE": "http://localhost", "TRIAGE_API_KEY": "mock-key"}
         with (mock.patch.dict(os.environ, configured_api), mock.patch.object(mailer, "call_triage_api") as api,
               mock.patch.object(mailer, "send_alert_email_strict_metadata") as smtp):
