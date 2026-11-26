@@ -163,6 +163,64 @@ class AlertNormalizationTest(unittest.TestCase):
         )
         return json.loads(result.stdout)
 
+    def test_telemetry_replaces_incomplete_tail_and_retries_short_writes(self):
+        first = self.event(1)
+        event_file = self.append_events(first)
+        with event_file.open("ab") as stream:
+            stream.write(b'{"partial":"' + b"x" * (70 * 1024))
+
+        write = os.write
+        with mock.patch.object(store.os, "write", side_effect=lambda fd, data: write(fd, data[:11])) as short_write:
+            event_id = store.append_event(component="worktree", action="child_merge", exit_code=0,
+                                          is_anomaly=False, raw_diag="合流诊断")
+        self.assertGreater(short_write.call_count, 1)
+        previous, appended = mailer.load_jsonl(event_file)
+        self.assertEqual(previous, first)
+        self.assertEqual(appended["event_id"], event_id)
+        self.assertEqual(appended["local_only"]["raw_diag"], "合流诊断")
+
+    def test_telemetry_rejects_symlinked_and_nonregular_event_paths(self):
+        args = dict(component="worktree", action="child_merge", exit_code=0, is_anomaly=False)
+        source = self.event(1)
+        outside = self.root / "outside"
+        outside.mkdir()
+        target = outside / f"{self.today}.jsonl"
+        mailer.append_jsonl_fsync(target, [source])
+        saved = target.read_bytes()
+        event_file = self.events_dir / target.name
+        event_file.symlink_to(target)
+        with self.assertRaises(OSError):
+            store.append_event(**args)
+        self.assertEqual(store.lookup_local_events({source["event_id"]}), {})
+        self.assertEqual(target.read_bytes(), saved)
+
+        event_file.unlink()
+        os.mkfifo(event_file)
+        with self.assertRaises(OSError):
+            store.append_event(**args)
+        self.assertEqual(store.lookup_local_events({source["event_id"]}), {})
+        event_file.unlink()
+
+        lock = self.logs / ".events.lock"
+        lock.unlink()
+        lock.symlink_to(target)
+        with self.assertRaises(OSError):
+            store.append_event(**args)
+        self.assertEqual(target.read_bytes(), saved)
+        lock.unlink()
+
+        self.events_dir.rmdir()
+        self.events_dir.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(OSError):
+            store.append_event(**args)
+        self.assertEqual(store.lookup_local_events({source["event_id"]}), {})
+        self.assertEqual(target.read_bytes(), saved)
+
+    def test_empty_local_lookup_does_not_scan_event_files(self):
+        with mock.patch.object(store, "_event_files") as files:
+            self.assertEqual(store.lookup_local_events(set()), {})
+        files.assert_not_called()
+
     def test_fingerprint_and_cooldown_updates(self):
         wire = self.protocols()
         first, second, third = (self.event(i) for i in range(1, 4))

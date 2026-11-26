@@ -9,6 +9,7 @@ Security invariants:
 """
 
 from collections import deque
+from contextlib import contextmanager
 import datetime as dt
 import fcntl
 import hashlib
@@ -29,21 +30,91 @@ from bbx_hook_events import (  # noqa: E402
     canonical_alert_code, compact_line, default_severity, project_merge_telemetry, project_probe_metrics,
     to_outbound_allowlist_record,
 )
+from guards.policy import BBX_LOG_ROOT  # noqa: E402
 
 
 def get_log_dir() -> str:
     override = os.environ.get("CODEX_BLACKBOX_LOG_DIR", "").strip()
-    if override:
-        return os.path.realpath(os.path.expanduser(override))
-    return os.path.realpath(os.path.expanduser("~/.gemini-codex-runs/logs"))
+    return os.path.abspath(os.path.expanduser(override or BBX_LOG_ROOT))
 
 
 def ensure_private_dir(path: str) -> None:
-    os.makedirs(path, mode=0o700, exist_ok=True)
+    with _open_directory(path, create=True):
+        pass
+
+
+@contextmanager
+def _open_directory(path, *, dir_fd=None, create=False):
+    if create:
+        if dir_fd is None:
+            os.makedirs(path, mode=0o700, exist_ok=True)
+        else:
+            try:
+                os.mkdir(path, mode=0o700, dir_fd=dir_fd)
+            except FileExistsError:
+                pass
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
     try:
-        os.chmod(path, 0o700)
+        if create:
+            _set_mode(fd, 0o700)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def open_regular(name, flags=os.O_RDONLY, *, dir_fd=None):
+    fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=dir_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("Expected a regular file", name)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _set_mode(fd, mode):
+    try:
+        os.fchmod(fd, mode)
     except OSError:
         pass
+
+
+@contextmanager
+def _exclusive_lock(dir_fd, name):
+    with open_regular(name, os.O_CREAT | os.O_RDWR, dir_fd=dir_fd) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+
+
+def _truncate_incomplete_line(fd):
+    size = end = os.fstat(fd).st_size
+    while end:
+        start = max(0, end - 64 * 1024)
+        newline = os.pread(fd, end - start, start).rfind(b"\n")
+        if newline >= 0:
+            end = start + newline + 1
+            break
+        end = start
+    if end != size:
+        os.ftruncate(fd, end)
+
+
+def append_jsonl_records(name, records, *, dir_fd=None):
+    """Append complete JSONL records under the caller's exclusive lock."""
+    if not records:
+        return
+    payload = "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records).encode("utf-8")
+    with open_regular(name, os.O_CREAT | os.O_RDWR | os.O_APPEND, dir_fd=dir_fd) as fd:
+        _set_mode(fd, 0o600)
+        _truncate_incomplete_line(fd)
+        remaining = memoryview(payload)
+        while remaining:
+            written = os.write(fd, remaining)
+            if not written:
+                raise OSError("JSONL write made no progress")
+            remaining = remaining[written:]
+        os.fsync(fd)
 
 
 def hash_repo(workspace: str) -> str:
@@ -72,11 +143,6 @@ def append_event(
     intent: Optional[str] = None,
     merge_telemetry: Optional[dict] = None,
 ) -> str:
-    log_dir = get_log_dir()
-    events_dir = os.path.join(log_dir, "events")
-    ensure_private_dir(log_dir)
-    ensure_private_dir(events_dir)
-
     now = dt.datetime.now(dt.timezone.utc)
     day_str = now.strftime("%Y-%m-%d")
     ts_iso = now.isoformat()
@@ -119,26 +185,9 @@ def append_event(
     if merge_telemetry is not None:
         record["merge_telemetry"] = project_merge_telemetry(merge_telemetry)
 
-    lock_path = os.path.join(log_dir, ".events.lock")
-    event_file = os.path.join(events_dir, f"{day_str}.jsonl")
-
-    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        fd = os.open(event_file, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
-        try:
-            try:
-                os.fchmod(fd, 0o600)
-            except OSError:
-                pass
-            line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
-            os.write(fd, line)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    finally:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        os.close(lock_fd)
+    with _open_directory(get_log_dir(), create=True) as log_fd, _exclusive_lock(log_fd, ".events.lock"):
+        with _open_directory("events", dir_fd=log_fd, create=True) as events_fd:
+            append_jsonl_records(f"{day_str}.jsonl", [record], dir_fd=events_fd)
 
     return event_id
 
@@ -152,17 +201,18 @@ def alert_fingerprint(event: dict) -> str:
 
 def _can_prune_event_file(dir_fd: int, name: str, offset: int, protected_event_ids: set[str]) -> bool:
     entry = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    if not stat.S_ISREG(entry.st_mode) or offset < entry.st_size:
+    if not stat.S_ISREG(entry.st_mode) or offset != entry.st_size:
         return False
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(name, flags, dir_fd=dir_fd), "rb") as stream:
-        initial = os.fstat(stream.fileno())
-        if not os.path.samestat(entry, initial) or offset < initial.st_size:
+    with open_regular(name, dir_fd=dir_fd) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
+        initial = os.fstat(fd)
+        if not os.path.samestat(entry, initial) or offset != initial.st_size:
             return False
         for line in stream:
+            if not line.endswith(b"\n"):
+                return False
             try:
                 event = json.loads(line.decode("utf-8", errors="replace"))
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             event_id = event.get("event_id") if isinstance(event, dict) else None
             if event_id is not None and str(event_id) in protected_event_ids:
@@ -191,15 +241,9 @@ def prune_expired_events(
     today = today or dt.datetime.now(dt.timezone.utc).date()
     cutoff = today - dt.timedelta(days=retention_days)
     try:
-        dir_fd = os.open(os.path.join(log_dir, "events"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError:
-        return deleted, new_cursor
-    try:
-        lock_path = os.path.join(log_dir, ".events.lock")
-        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(lock_fd, "rb") as lock:
-            # Coordinate with append_event while checking offsets and removing files.
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with (_open_directory(log_dir) as log_fd,
+              _exclusive_lock(log_fd, ".events.lock"),
+              _open_directory("events", dir_fd=log_fd) as dir_fd):
             for name in sorted(os.listdir(dir_fd)):
                 match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\.jsonl", name, flags=re.ASCII)
                 if not match:
@@ -217,34 +261,43 @@ def prune_expired_events(
                     continue
     except OSError:
         pass
-    finally:
-        os.close(dir_fd)
     return deleted, new_cursor
 
 
-def _event_files(log_dir: Optional[str] = None, *, newest_first: bool = False):
-    events_dir = os.path.join(log_dir or get_log_dir(), "events")
+def iter_event_files(events_dir, *, newest_first=False):
+    """Yield each regular event file opened relative to its pinned directory."""
+    parent, directory = os.path.split(os.path.normpath(events_dir))
     try:
-        filenames = sorted(os.listdir(events_dir), reverse=newest_first)
-    except OSError:
-        return
-    for filename in filenames:
-        if filename.endswith(".jsonl"):
-            yield os.path.join(events_dir, filename)
-
-
-def _read_events(path: str):
-    try:
-        with open(path, encoding="utf-8", errors="replace") as stream:
-            for line in stream:
-                if not line.endswith("\n"):
+        with (_open_directory(parent or ".") as log_fd,
+              _open_directory(directory, dir_fd=log_fd) as events_fd):
+            for name in sorted(os.listdir(events_fd), reverse=newest_first):
+                if not name.endswith(".jsonl"):
                     continue
                 try:
-                    event = json.loads(line)
-                except ValueError:
+                    with open_regular(name, dir_fd=events_fd) as fd:
+                        with os.fdopen(fd, "rb", closefd=False) as stream:
+                            yield name, stream
+                except OSError:
                     continue
-                if isinstance(event, dict):
-                    yield event
+    except OSError:
+        return
+
+
+def _event_files(log_dir=None, *, newest_first=False):
+    return iter_event_files(os.path.join(log_dir or get_log_dir(), "events"), newest_first=newest_first)
+
+
+def _read_events(stream):
+    try:
+        for line in stream:
+            if not line.endswith(b"\n"):
+                continue
+            try:
+                event = json.loads(line.decode("utf-8", errors="replace"))
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(event, dict):
+                yield event
     except OSError:
         return
 
@@ -253,9 +306,9 @@ def latest_probe_metrics(workspace: str = "") -> dict:
     """Prefer the latest measured turn in this workspace, with a global fallback."""
     repo_hash = hash_repo(workspace)
     fallback = {}
-    for path in _event_files(newest_first=True):
+    for _, stream in _event_files(newest_first=True):
         latest = matching = {}
-        for event in _read_events(path):
+        for event in _read_events(stream):
             if metrics := project_probe_metrics(event.get("metrics")):
                 latest = metrics
                 if event.get("repo_hash") == repo_hash:
@@ -271,9 +324,9 @@ def summarize_probe_stats(limit: int = 20) -> dict:
     limit = max(0, limit)
     records = []
     if limit:
-        for path in _event_files(newest_first=True):
+        for _, stream in _event_files(newest_first=True):
             recent = deque(
-                (to_outbound_allowlist_record(event) for event in _read_events(path) if event.get("metrics")),
+                (to_outbound_allowlist_record(event) for event in _read_events(stream) if event.get("metrics")),
                 maxlen=limit - len(records),
             )
             records.extend(reversed(recent))
@@ -292,9 +345,11 @@ def summarize_probe_stats(limit: int = 20) -> dict:
 
 def lookup_local_events(event_ids: set[str], log_dir: Optional[str] = None) -> dict[str, dict]:
     """Trusted local lookup used exclusively by Role B inside local session."""
+    if not event_ids:
+        return {}
     found: dict[str, dict] = {}
-    for path in _event_files(log_dir):
-        for event in _read_events(path):
+    for _, stream in _event_files(log_dir):
+        for event in _read_events(stream):
             eid = event.get("event_id")
             if isinstance(eid, str) and eid in event_ids:
                 found[eid] = event
