@@ -81,6 +81,67 @@ class TestDesktopSwitcherInstaller(unittest.TestCase):
                     self.assertEqual(marker.read_text(), "original bundle")
                     self.assertEqual(list(Path(tmp).iterdir()), [target_app])
 
+    def test_fresh_install_and_upgrade_build_clean_bundle_from_pinned_source(self) -> None:
+        git = ["git", "-C", REPO_ROOT]
+        git_dir, sha = subprocess.check_output(
+            [*git, "rev-parse", "--absolute-git-dir", "HEAD"], text=True,
+        ).splitlines()
+        pinned_script = subprocess.check_output([*git, "show", f"{sha}:plugin/switcher/main.applescript"])
+        pinned_python = subprocess.check_output([*git, "show", f"{sha}:plugin/switcher/proxy_switcher.py"])
+
+        # Exercise the installer in Seatbelt with local substitutes for the macOS tools.
+        tools = """
+osacompile() {
+    case "$2" in
+        *.app)
+            mkdir -p "$2/Contents/Resources/Scripts"
+            cp "$3" "$2/Contents/Resources/Scripts/main.scpt"
+            ;;
+        *.scpt) cp "$3" "$2" ;;
+        *) return 1 ;;
+    esac
+}
+plutil() { printf '%s\\n' "$4" > "$5"; }
+ditto() { cp -R "$1" "$2"; }
+codesign() { :; }
+osadecompile() { cat "$1"; }
+"""
+        script = self.script.read_text(encoding="utf-8")
+        for tool in ("osacompile", "plutil", "ditto", "codesign", "osadecompile", "python3"):
+            script = script.replace(f"/usr/bin/{tool} ", f"{tool} ")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            installer = root / "scripts" / self.script.name
+            installer.parent.mkdir()
+            installer.write_text(tools + script, encoding="utf-8")
+            target_app = root / "Switcher.app"
+            resources = target_app / "Contents" / "Resources"
+            info = target_app / "Contents" / "Info.plist"
+            stale_path = Path("Contents/Resources/stale-resource")
+            backup_dir = root / "backups"
+            env = {**os.environ, "HOME": tmp, "TMPDIR": tmp, "GIT_DIR": git_dir}
+
+            for upgrading in (False, True):
+                with self.subTest(upgrading=upgrading):
+                    if upgrading:
+                        (target_app / stale_path).write_text("old resource")
+                        info.write_text("old bundle identifier")
+                    result = subprocess.run(
+                        ["sh", installer, "--target-app", target_app, "--backup-dir", backup_dir, sha],
+                        env=env, capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"VERIFIED_SOURCE_SHA={sha}", result.stdout)
+                    self.assertFalse((target_app / stale_path).exists())
+                    self.assertEqual(info.read_text().strip(), "local.yxp.codex-proxy-switcher")
+                    self.assertEqual((resources / "Scripts/main.scpt").read_bytes(), pinned_script)
+                    self.assertEqual((resources / "proxy_switcher.py").read_bytes(), pinned_python)
+                    backups = list(backup_dir.iterdir())
+                    self.assertEqual(len(backups), int(upgrading))
+                    if upgrading:
+                        self.assertEqual((backups[0] / stale_path).read_text(), "old resource")
+
     def _load_replacement(self):
         # Exercise the installer implementation without compiling or signing an app.
         script = self.script.read_text(encoding="utf-8")

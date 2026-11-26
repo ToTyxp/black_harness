@@ -153,14 +153,8 @@ git -C "$REPO_ROOT" archive "${COMMIT_SHA}:plugin/switcher" | tar -x -C "$SRC_EX
 
 STAGE_APP="$WORK_TMP/Codex Proxy Switcher.app"
 
-if [ -d "$TARGET_APP" ]; then
-  /usr/bin/ditto "$TARGET_APP" "$STAGE_APP"
-  rm -rf "$STAGE_APP/Contents/_CodeSignature"
-  /usr/bin/osacompile -o "$STAGE_APP/Contents/Resources/Scripts/main.scpt" "$SRC_EXPORT/main.applescript"
-else
-  /usr/bin/osacompile -o "$STAGE_APP" "$SRC_EXPORT/main.applescript"
-  /usr/bin/plutil -replace CFBundleIdentifier -string "local.yxp.codex-proxy-switcher" "$STAGE_APP/Contents/Info.plist"
-fi
+/usr/bin/osacompile -o "$STAGE_APP" "$SRC_EXPORT/main.applescript"
+/usr/bin/plutil -replace CFBundleIdentifier -string "local.yxp.codex-proxy-switcher" "$STAGE_APP/Contents/Info.plist"
 
 cp "$SRC_EXPORT/proxy_switcher.py" "$STAGE_APP/Contents/Resources/proxy_switcher.py"
 chmod 755 "$STAGE_APP/Contents/Resources/proxy_switcher.py"
