@@ -45,6 +45,8 @@ DEFAULT_RELEASE_DRAIN_SEC = 600
 DEFAULT_ALERT_COOLDOWN_SEC = 86400
 DEFAULT_ALERT_MAX_RETRIES = 5
 DEFAULT_TELEMETRY_RETENTION_DAYS = 30
+DEFAULT_SMTP_PORT = 465
+DEFAULT_SMTP_MODE = "ssl"
 
 # 4. Black-Box Atlas & Control Panel Defaults
 ATLAS_MAX_NODES = 24
@@ -59,7 +61,7 @@ SLASH_COMMANDS = (
     {
         "cmd": "/bbx-panel",
         "label": "项目控制台",
-        "desc": "打开实时控制台，使用 pause / resume 暂停或恢复项目流程，或用 scan 刷新状态",
+        "desc": "打开实时控制台，使用 pause / resume 暂停或恢复项目流程并只读查看状态",
     },
     {
         "cmd": "/bbx-auto",
