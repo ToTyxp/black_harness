@@ -54,7 +54,6 @@ NAMES: Dict[str, str] = {
 }
 MARKER = "# Codex Proxy Switcher (managed smart gateway variables)"
 ASSIGN = re.compile(r"^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*")
-LOCKED_LOOPBACK_BYPASS = ",".join(("localhost", "127.0.0.1", "::1"))
 CAS_REJECTIONS = frozenset((
     "instance_mismatch", "revision_conflict", "tx_id_conflict", "tx_mismatch", "invalid_mode", "invalid_tx_id",
 ))
@@ -203,23 +202,6 @@ def env_entries(data: bytes) -> Dict[str, List[str]]:
                 raise SwitchError(".env 代理变量含无效字符。")
             entries[record.key].append(value)
     return entries
-
-
-def gateway_proxy_values(bind_host: str, desktop_port: int) -> Dict[str, str]:
-    """Force all 8 proxy keys with fixed loopback NO_PROXY (never inherit wildcard/external bypasses)."""
-    authority = f"[{bind_host}]" if ":" in bind_host else bind_host
-    http_url = f"http://{authority}:{int(desktop_port)}"
-    socks_url = f"socks5h://{authority}:{int(desktop_port)}"
-    return {
-        "HTTP_PROXY": http_url,
-        "http_proxy": http_url,
-        "HTTPS_PROXY": http_url,
-        "https_proxy": http_url,
-        "ALL_PROXY": socks_url,
-        "all_proxy": socks_url,
-        "NO_PROXY": LOCKED_LOOPBACK_BYPASS,
-        "no_proxy": LOCKED_LOOPBACK_BYPASS,
-    }
 
 
 def serialize_env(original: bytes, values: Dict[str, str]) -> bytes:
@@ -932,7 +914,7 @@ def check_profile(
     env_bytes, _ = read_original(user_home / ".codex/.env")
     bind_host = str(gw_status["bind_host"])
     desktop_port = int(gw_status["desktop_port"])
-    expected_vals = gateway_proxy_values(bind_host, desktop_port)
+    expected_vals = mod.clean_gateway_proxy_env(bind_host, desktop_port)
     already_bound = is_already_bound_to_gateway(env_bytes, rt_snap, expected_vals)
 
     return {
@@ -1217,7 +1199,7 @@ def _apply_profile(
         original, original_mode = read_original(home / ".codex/.env")
         before = rt.snapshot()
         saved_runtime = runtime_before_bind(before)
-        values = gateway_proxy_values(str(live["bind_host"]), int(live["desktop_port"]))
+        values = mod.clean_gateway_proxy_env(str(live["bind_host"]), int(live["desktop_port"]))
         now_bound = is_already_bound_to_gateway(original, before, values)
 
         if (

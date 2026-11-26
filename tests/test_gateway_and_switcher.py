@@ -368,11 +368,11 @@ class TestGatewayAndSwitcherOffline(unittest.TestCase):
             b"no_proxy=*\n"
             b"HTTPS_PROXY=http://example.com\n"
         )
-        vals = sw.gateway_proxy_values(gw.LOOPBACK_IPV4, gw.DEFAULT_DESKTOP_PORT)
+        vals = gw.clean_gateway_proxy_env(gw.LOOPBACK_IPV4, gw.DEFAULT_DESKTOP_PORT)
         serialized = sw.serialize_env(hostile_env, vals)
         parsed = sw.env_entries(serialized)
-        self.assertEqual(parsed["NO_PROXY"], [sw.LOCKED_LOOPBACK_BYPASS])
-        self.assertEqual(parsed["no_proxy"], [sw.LOCKED_LOOPBACK_BYPASS])
+        self.assertEqual(parsed["NO_PROXY"], ["localhost,127.0.0.1,::1"])
+        self.assertEqual(parsed["no_proxy"], ["localhost,127.0.0.1,::1"])
         self.assertIn(b"OPENAI_CUSTOM=keep_me\n", serialized)
 
         # Test WAL recovery restores interrupted .env write iff SHA matches, without clobbering external edits
@@ -450,6 +450,7 @@ class TestSwitcherTransactions(unittest.TestCase):
         self.gateway = SimpleNamespace(
             GatewayError=gw.GatewayError,
             VALID_MODES=gw.VALID_MODES,
+            clean_gateway_proxy_env=Mock(wraps=gw.clean_gateway_proxy_env),
             resolve_gateway_dir=lambda: self.home / "gateway",
             ensure_running_and_ready=Mock(side_effect=self._gateway_status),
             verify_live_gateway=Mock(side_effect=self._gateway_status),
@@ -540,9 +541,39 @@ class TestSwitcherTransactions(unittest.TestCase):
         ]
 
     def _mark_bound(self):
-        vals = sw.gateway_proxy_values(gw.LOOPBACK_IPV4, defaults.DEFAULT_DESKTOP_PORT)
+        vals = gw.clean_gateway_proxy_env(gw.LOOPBACK_IPV4, defaults.DEFAULT_DESKTOP_PORT)
         self.old_daemon_values = self.old_desktop_values = vals
         self.env.write_bytes(sw.serialize_env(self.original, vals))
+
+    def test_check_and_apply_share_gateway_proxy_values(self):
+        port = self.gateway_status["desktop_port"]
+        builder = self.gateway.clean_gateway_proxy_env
+        for host, authority in (
+            (gw.LOOPBACK_IPV4, gw.LOOPBACK_IPV4),
+            (gw.LOOPBACK_IPV6, "[::1]"),
+            ("[::1]", "[::1]"),
+        ):
+            with self.subTest(host=host):
+                self.gateway_status["bind_host"] = host
+                self.env.write_bytes(self.original)
+                expected = gw.clean_gateway_proxy_env(authority, port)
+                self.assertCountEqual(expected, sw.KEYS)
+                self.assertEqual(expected["HTTP_PROXY"], f"http://{authority}:{port}")
+                self.assertEqual(expected["ALL_PROXY"], f"socks5h://{authority}:{port}")
+
+                builder.reset_mock()
+                checked = self._check()
+                builder.assert_called_once_with(host, port)
+                self.assertEqual(checked["expected_values"], expected)
+
+                builder.reset_mock()
+                result = self._apply(checked)
+                builder.assert_called_once_with(host, port)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["values"], expected)
+                self.assertEqual(
+                    sw.env_entries(self.env.read_bytes()), {key: [value] for key, value in expected.items()}
+                )
 
     def test_first_bind_and_subsequent_hot_switch(self):
         checked = self._check()
@@ -851,6 +882,7 @@ class TestSwitcherTransactions(unittest.TestCase):
             VALID_MODES=gw.VALID_MODES,
             GatewayError=gw.GatewayError,
             DEFAULT_GATEWAY_PROBE_BUDGET_MS=gw.DEFAULT_GATEWAY_PROBE_BUDGET_MS,
+            clean_gateway_proxy_env=gw.clean_gateway_proxy_env,
             resolve_gateway_dir=lambda: gw_dir,
             ensure_running_and_ready=lambda *_a, **_kw: engine.status_dict(),
             verify_live_gateway=lambda *_a, **_kw: engine.status_dict(),
