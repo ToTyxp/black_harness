@@ -21,8 +21,8 @@ import time
 
 from bbx_pool_home import get_config_dir, lock_file, read_json, write_json
 from bbx_pool_policy import COMPACTION_ESCALATION, CompactionEscalation
-from bbx_pool_rpc import AppServer, MESSAGE_LIMIT, RpcError, STDERR_LOG, error_summary, write_stderr_log
-from bbx_pool_turn import Turn, role_settings, watchdog_limits
+from bbx_pool_rpc import AppServer, MESSAGE_LIMIT, RpcError, STDERR_LOG, error_summary, spawn_parent, write_stderr_log
+from bbx_pool_turn import ITEM_EVENTS, Turn, event_params, role_settings, watchdog_limits
 from guards.defaults import DEFAULT_POOL_IDLE_SEC
 
 STATE = "pool_state.json"
@@ -74,11 +74,16 @@ def _retry_response(error):
     return result
 
 
+def _read_state(path):
+    state = read_json(path)
+    return state if isinstance(state, dict) else {}
+
+
 def socket_exchange(config, request, timeout, connect_timeout=HANDSHAKE_SEC):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(connect_timeout)
         try:
-            state = read_json(config / STATE, {})
+            state = _read_state(config / STATE)
             if request.get("action") == "run" and state.get("snapshot_root", SNAPSHOT_ROOT) != SNAPSHOT_ROOT:
                 raise PoolSnapshotStale("The Codex pool belongs to a different plugin snapshot")
             path = Path(state["socket_path"])
@@ -145,8 +150,7 @@ def _snapshot_changed():
 def _pool_transition(config):
     if _snapshot_changed():
         return PoolSnapshotStale("The active plugin snapshot changed before connecting to the pool")
-    state = read_json(config / STATE, {})
-    if isinstance(state, dict) and state.get("snapshot_root", SNAPSHOT_ROOT) != SNAPSHOT_ROOT:
+    if _read_state(config / STATE).get("snapshot_root", SNAPSHOT_ROOT) != SNAPSHOT_ROOT:
         return PoolSnapshotStale("The Codex pool belongs to a different plugin snapshot")
     try:
         with lock_file(config / LAUNCH_LOCK, nonblocking=True):
@@ -183,9 +187,7 @@ def _start_locked(config, executable, home):
         if previous_executable is None and not stale:
             # Older brokers only recorded this identity in the state file. Keep the
             # stored path as written in case a symlink now points to a different binary.
-            state = read_json(config / STATE, {})
-            if isinstance(state, dict):
-                previous_executable = state.get("codex")
+            previous_executable = _read_state(config / STATE).get("codex")
         if (not stale and previous_executable in (None, executable)
                 and (status["config_revision"] == config_revision(home) or status["active_turns"])):
             return True
@@ -236,12 +238,34 @@ def wait_for_exit(config, timeout):
     return False
 
 
+class _PoolAppServer(AppServer):
+    """Check notification shapes before the shared RPC router reads them."""
+
+    def dispatch(self, message):
+        if not isinstance(message, dict):
+            return
+        method = message.get("method")
+        if method is None:
+            if isinstance(message.get("id"), int):
+                super().dispatch(message)
+            return
+        params = event_params(message)
+        parent = spawn_parent(params) if params is not None and method == "thread/started" else None
+        if (params is None
+                or (method in ITEM_EVENTS and not isinstance(params.get("item"), dict))
+                or (parent is not None and not isinstance(parent, str))):
+            if isinstance(method, str) and "id" in message:
+                self.respond(message)
+            return
+        super().dispatch(message)
+
+
 class Broker:
     def __init__(self, config, executable, home):
         self.config = config
         self.executable = _canonical_executable(executable)
         self.home = home
-        self.rpc = AppServer()
+        self.rpc = _PoolAppServer()
         self.token = secrets.token_urlsafe(32)
         self.idle = float(os.environ.get("BBX_POOL_IDLE_SEC", DEFAULT_POOL_IDLE_SEC))
         self.revision = config_revision(home)
@@ -337,7 +361,7 @@ class Broker:
 
     async def serve(self):
         state_path = self.config / STATE
-        previous = read_json(state_path, {})
+        previous = _read_state(state_path)
         if previous.get("socket_path"):
             with suppress(OSError):
                 remove_socket(Path(previous["socket_path"]), self.config)
@@ -424,7 +448,7 @@ def main():
     args = parser.parse_args()
     config = Path(get_config_dir())
     home = (args.home or config / "codex-home").resolve()
-    state = read_json(config / STATE, {})
+    state = _read_state(config / STATE)
     requested_codex = os.environ.get("CODEX_BIN") if args.action == "run" else None
     executable = args.codex or requested_codex or state.get("codex") or "codex"
     if args.action == "serve":
