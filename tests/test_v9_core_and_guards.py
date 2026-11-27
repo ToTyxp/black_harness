@@ -25,6 +25,7 @@ from bbx_hook_events import classify_post_tool
 from guards import git_fence, policy, shell_guard
 from guards.bbx_cli_spec import parse_bbx_subcommand_args
 from guards.defaults import DEFAULT_WORKSPACE_AUTOPILOT, DEFAULT_WORKSPACE_PAUSED
+from guards.pool_approval import PERMISSIONS, ApprovalPolicy, operation
 
 
 def git(repo, *args):
@@ -1103,6 +1104,91 @@ class WorkspaceFlagTests(RepoFixture):
                 self.assertFalse(policy.is_workspace_paused_fast(str(self.repo)))
                 self.assertFalse(policy.is_workspace_autopilot_fast(str(self.repo)))
                 run.assert_not_called()
+
+
+class PoolApprovalTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.home = self.root / "home"
+        self.checkout = self.root / "wt-slice"
+        self.repo = self.root / "projects" / "main"
+        self.config = self.home / "config"
+        for directory in (self.checkout, self.repo, self.config):
+            directory.mkdir(parents=True)
+        self.enterContext(patch.dict(os.environ, CODEX_BLACKBOX_LOG_DIR=str(self.home / "logs")))
+        self.policy = ApprovalPolicy(self.config, self.checkout, self.repo, False)
+
+    def classify(self, method="item/commandExecution/requestApproval", **params):
+        return self.policy.classify(operation(method, params, self.checkout), home=self.home)
+
+    def test_shell_command_array_unwraps_combined_short_options(self):
+        for shell, flags in (("sh", "-c"), ("bash", "-ec"), ("/bin/zsh", "-lc"), ("bash", "-eluvxc")):
+            with self.subTest(shell=shell, flags=flags):
+                self.assertEqual(self.classify(command=[shell, flags, "echo ok && git status"]), "green")
+                self.assertEqual(self.classify(command=[shell, flags, "echo ok && git push"]), "red")
+        for command in (["sh", "-xc", "echo ok", "arg0"], ["bash", "-ce", "echo ok"]):
+            with self.subTest(command=command):
+                self.assertEqual(self.classify(command=command), "red")
+
+    def test_non_executing_and_visible_segments_stay_green(self):
+        for command in (
+            "", "# sudo true && git push", "FOO=1 BAR='sudo true'", "FOO=1; # comment\ntrue",
+            "command -v rm", "command -V rm", "FOO=1 command -p -v sudo",
+            'echo "sudo && git push"', "env -i -u FOO python3 -B lint.py",
+            "sh -e checks.sh", "python3 -m unittest",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.classify(command=command), "green")
+
+    def test_opaque_execution_and_command_substitutions_are_red(self):
+        for command in (
+            'env -S "echo ok"', "true && env --split-string='echo ok'", "env --unknown echo ok",
+            "command env --unknown echo ok", "sh -c 'echo ok'", "bash -ec 'echo ok'", "zsh -lc 'echo ok'",
+            "env -i sh -c 'echo ok'", "sh --opaque checks.sh", "sh", "python3",
+            'python -c "print(1)"', "python3 -B -m other_module", "python3 -m unittest other_module",
+            "python3 --unknown lint.py", "python3 -", "printf %s $(pwd)", 'printf "%s" "$(pwd)"',
+            'printf "%s" "`pwd`"', 'FOO="$(pwd)"', ["sh", "-lc", 'echo "$(pwd)"'],
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.classify(command=command), "red")
+
+    def test_cd_tracks_every_hop_and_possible_branch(self):
+        one = self.checkout / "one"
+        two = one / "two"
+        two.mkdir(parents=True)
+        (one / "escape").symlink_to(self.repo, target_is_directory=True)
+        (two / "settings").symlink_to(self.repo / "settings")
+        for command in (
+            "cd one && cd escape && true", "cd one && cd two && cat settings",
+            "cd one; rm -rf ../build", "(cd one) && rm -rf ../build",
+            "cd one || cd two; cat settings", "cd one && cd two && rm -rf ../../../build",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.classify(command=command), "red")
+        for command in ("cd one && cd two && rm -rf ../../build", "cd one && cd two && cat readme.txt"):
+            with self.subTest(command=command):
+                self.assertEqual(self.classify(command=command), "green")
+
+    def test_dynamic_cd_destinations_are_red(self):
+        for destination in ("-", '"$DEST"', '`pwd`', '"$(pwd)"', "one/*", "one/?", "one/[ab]", "one/{a,b}", '""'):
+            with self.subTest(destination=destination):
+                self.assertEqual(self.classify(command=f"cd {destination} && true"), "red")
+
+    def test_path_requests_cannot_encompass_a_denied_root(self):
+        restricted = self.root / "cache" / "private"
+        (self.config / "approval_policy.json").write_text(json.dumps({"deny_roots": [str(restricted)]}))
+        for path in ("/", str(self.home), str(self.repo.parent), str(restricted.parent),
+                     str(self.home / policy.BBX_RUNS_ROOT.removeprefix("~/"))):
+            with self.subTest(path=path):
+                self.assertEqual(self.classify(grantRoot=path), "red")
+        self.assertEqual(self.classify(PERMISSIONS, permissions={"fileSystem": {"write": ["/"]}}), "red")
+        self.assertEqual(self.classify(PERMISSIONS, permissions={
+            "fileSystem": {"entries": [{"path": {"path": str(self.repo.parent)}}]},
+        }), "red")
+        self.assertEqual(self.classify(PERMISSIONS, permissions={"network": {"enabled": True}}), "green")
+        self.assertEqual(self.classify(PERMISSIONS, permissions={
+            "fileSystem": {"write": ["/tmp/bbx/new.txt", str(self.checkout / "output")]},
+        }), "green")
 
 
 class PreToolUseTests(unittest.TestCase):

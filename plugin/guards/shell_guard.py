@@ -110,7 +110,8 @@ def _python_script(args: list[str]) -> list[str]:
     return []
 
 
-def _command_arguments(words: list[str]) -> list[str]:
+def _command_arguments(words: list[str]) -> list[str] | None:
+    """Return visible execution arguments, an empty list for no command, or None for opaque execution."""
     index = 0
     while index < len(words):
         word = words[index]
@@ -130,7 +131,7 @@ def _command_arguments(words: list[str]) -> list[str]:
                 if option in ("-u", "--unset"):
                     index += 1
                 elif option not in ("-i", "--ignore-environment") and not option.startswith("--unset="):
-                    return []
+                    return None
             elif program == "command" and option in ("-v", "-V"):
                 return []
             elif program == "exec" and re.fullmatch(r"-[cl]*a", option):
@@ -141,15 +142,15 @@ def _command_arguments(words: list[str]) -> list[str]:
     program = os.path.basename(args[0])
     if _PYTHON.fullmatch(program):
         script = _python_script(args[1:])
-        return script if script[:1] != ["-"] else []
+        return script if script and script[0] != "-" else None
     if program in _SHELLS:
         index = 1
         while index < len(args) and re.fullmatch(r"-[eluvx]+", args[index]):
             index += 1
         script = args[index:]
         if script[:1] == ["--"]:
-            return script[1:] if script[1:2] != ["-"] else []
-        return script if script and not script[0].startswith("-") else []
+            return script[1:] if len(script) > 1 and script[1] != "-" else None
+        return script if script and not script[0].startswith("-") else None
     return args
 
 
@@ -179,7 +180,15 @@ def _flat_command_operands(source: str):
 def split_flat_commands(source: str):
     """Yield executable arguments and visible path operands for each flat segment."""
     for words, operands in _flat_command_operands(source):
-        yield _command_arguments(words), [word for word, _, _ in operands]
+        yield _command_arguments(words) or [], [word for word, _, _ in operands]
+
+
+def split_approval_commands(source: str):
+    """Yield command arguments and path operands, retaining None for opaque execution."""
+    for words, operands in _flat_command_operands(source):
+        # Preserve the supported test entry point with its default discovery arguments.
+        argv = words if words == ["python3", "-m", "unittest"] else _command_arguments(words)
+        yield argv, [word for word, _, _ in operands]
 
 
 def has_direct_cd_chain(source: str) -> bool:

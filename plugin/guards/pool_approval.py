@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 
 from .policy import (
@@ -11,7 +12,7 @@ from .policy import (
 )
 from .shell_guard import (
     cd_destination, dynamic_cd_target, git_subcommand, has_command_substitution, has_direct_cd_chain,
-    path_forms, sensitive_path_forms, split_flat_commands, unsafe_rm, within,
+    path_forms, sensitive_path_forms, split_approval_commands, split_flat_commands, unsafe_rm, within,
 )
 
 LEGACY = {"execCommandApproval", "applyPatchApproval"}
@@ -31,7 +32,7 @@ def operation(method, params, cwd):
     command = params.get("command")
     if isinstance(command, list) and all(isinstance(arg, str) for arg in command):
         if (len(command) == 3 and os.path.basename(command[0]) in ("sh", "bash", "zsh")
-                and command[1] in ("-c", "-lc")):
+                and re.fullmatch(r"-[eluvx]*c", command[1])):
             command = command[2]
         else:
             command = shlex.join(command)
@@ -124,7 +125,7 @@ class ApprovalPolicy:
             for form in sensitive_path_forms(home_path(path, home), cwd):
                 if WORKER_DENIED_PATH_PARTS.intersection(form.split(os.sep)):
                     return True
-                if any(within(form, root) for root in blocked):
+                if any(within(form, root) or within(root, form) for root in blocked) or within(siblings, form):
                     return True
                 if not within(form, self.cwd) and (
                     within(form, siblings)
@@ -139,12 +140,17 @@ class ApprovalPolicy:
             if red_path(initial, "") or any(red_path(path, initial) for path in _requested_paths(op)):
                 return "red"
 
-            locations = {initial}
-            for argv, operands in split_flat_commands(op["command"]):
-                if any(
+            command = op["command"]
+            if has_command_substitution(command):
+                return "red"
+
+            locations = path_forms(initial, self.cwd)
+            direct_chain = has_direct_cd_chain(command)
+            for argv, operands in split_approval_commands(command):
+                if argv is None or any(
                     red_path(path, cwd)
                     for path in operands if path and "://" not in path
-                    for cwd in locations if cwd is not None
+                    for cwd in locations
                 ):
                     return "red"
                 if not argv:
@@ -156,17 +162,13 @@ class ApprovalPolicy:
                 if program == "rm" and any(unsafe_rm(args, cwd, self.cwd) for cwd in locations):
                     return "red"
                 if program == "cd":
-                    target = cd_destination(args, home=home)
-                    if target == "-" or "$" in target or "\x60" in target:
-                        locations.add(None)
-                    else:
-                        target = home_path(target, home)
-                        if os.path.isabs(target) or locations == {initial}:
-                            if red_path(target, initial):
-                                return "red"
-                            locations.add(os.path.join(initial, target))
-                        else:
-                            locations.add(None)
+                    target = home_path(cd_destination(args, home=home), home)
+                    if dynamic_cd_target(target):
+                        return "red"
+                    destinations = {path for cwd in locations for path in path_forms(target, cwd)}
+                    if any(red_path(path, "") for path in destinations):
+                        return "red"
+                    locations = destinations if direct_chain else locations | destinations
             if review_sandbox_cwd(self.cwd) and not review_approval_paths_within_checkout(self.cwd, op, home=home):
                 return "red"
         except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
