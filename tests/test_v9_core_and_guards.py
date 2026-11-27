@@ -1135,7 +1135,7 @@ class PoolApprovalTests(unittest.TestCase):
             "", "# sudo true && git push", "FOO=1 BAR='sudo true'", "FOO=1; # comment\ntrue",
             "command -v rm", "command -V rm", "FOO=1 command -p -v sudo",
             'echo "sudo && git push"', "env -i -u FOO python3 -B lint.py",
-            "sh -e checks.sh", "python3 -m unittest",
+            "sh -e checks.sh", "python3 -m unittest", "python3 -B -m unittest",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.classify(command=command), "green")
@@ -1146,6 +1146,7 @@ class PoolApprovalTests(unittest.TestCase):
             "command env --unknown echo ok", "sh -c 'echo ok'", "bash -ec 'echo ok'", "zsh -lc 'echo ok'",
             "env -i sh -c 'echo ok'", "sh --opaque checks.sh", "sh", "python3",
             'python -c "print(1)"', "python3 -B -m other_module", "python3 -m unittest other_module",
+            "python3 -B -m unittest other_module",
             "python3 --unknown lint.py", "python3 -", "printf %s $(pwd)", 'printf "%s" "$(pwd)"',
             'printf "%s" "`pwd`"', 'FOO="$(pwd)"', ["sh", "-lc", 'echo "$(pwd)"'],
         ):

@@ -187,7 +187,10 @@ def split_approval_commands(source: str):
     """Yield command arguments and path operands, retaining None for opaque execution."""
     for words, operands in _flat_command_operands(source):
         # Preserve the supported test entry point with its default discovery arguments.
-        argv = words if words == ["python3", "-m", "unittest"] else _command_arguments(words)
+        if words in (["python3", "-m", "unittest"], ["python3", "-B", "-m", "unittest"]):
+            argv = words
+        else:
+            argv = _command_arguments(words)
         yield argv, [word for word, _, _ in operands]
 
 
