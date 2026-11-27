@@ -1215,7 +1215,7 @@ class PreToolUseTests(unittest.TestCase):
         self.command = f"python3 -B {shlex.quote(str(script))}"
         self.lock = f"[SUBAGENT_LOCK role=squad_lead task=v9 wt={self.wt} repo={self.repo}]"
 
-    def pre_tool_use(self, command, *, identity="Root request", cwd=None):
+    def pre_tool_use(self, command="", *, identity="Root request", cwd=None, tool="run_command", args=None):
         result = []
 
         def emit(value):
@@ -1225,7 +1225,7 @@ class PreToolUseTests(unittest.TestCase):
         with patch.object(plugin_hook, "emit_json_and_exit", side_effect=emit), self.assertRaises(SystemExit):
             plugin_hook.handle_pre_tool_use({
                 "cwd": str(cwd or self.repo), "lastUserInput": identity,
-                "toolCall": {"name": "run_command", "args": {"CommandLine": command}},
+                "toolCall": {"name": tool, "args": {"CommandLine": command} if args is None else args},
             })
         return result[0]
 
@@ -1306,6 +1306,51 @@ class PreToolUseTests(unittest.TestCase):
             matcher.assert_not_called()
             self.assertEqual(self.decision(command, identity=self.lock), "deny")
             matcher.assert_called_once_with(str(self.repo), "run", "v9", str(self.wt))
+
+    def test_every_locked_direct_edit_tool_is_confined_to_the_worktree(self):
+        denied = {"decision": "deny", "reason": "SUBAGENT_GUARD_DENY: Tool edit target is outside the locked worktree."}
+        for tool in ("write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content"):
+            with self.subTest(tool=tool):
+                self.assertEqual(self.pre_tool_use(identity=self.lock, cwd=self.wt, tool=tool,
+                                                   args={"TargetFile": "new.txt"}), {"decision": "allow"})
+                self.assertEqual(self.pre_tool_use(identity=self.lock, cwd=self.wt, tool=tool,
+                                                   args={"TargetFile": str(self.repo / "new.txt")}), denied)
+        self.assertEqual(self.pre_tool_use(tool="write_file", args={"TargetFile": "new.txt"}), {"decision": "allow"})
+        self.assertEqual(self.pre_tool_use(identity=self.lock, tool="view_file",
+                                           args={"Path": str(self.repo / "new.txt")}), {"decision": "allow"})
+
+    def test_locked_edits_check_all_targets_and_both_path_forms(self):
+        (self.wt / "escape").symlink_to(self.repo, target_is_directory=True)
+        alias = self.other / "alias"
+        alias.symlink_to(self.wt, target_is_directory=True)
+        with patch.dict(os.environ, SLICE_WORKTREE=str(self.wt)):
+            for path in ("../other/new.txt", "escape/new.txt", str(self.other / "alias/new.txt"),
+                         str(self.root / "wt-prefix/new.txt")):
+                with self.subTest(path=path):
+                    result = self.pre_tool_use(identity=self.lock, cwd=self.wt, tool="multi_replace_file_content",
+                                               args={"FilePaths": ["local.txt", path]})
+                    self.assertEqual(result["decision"], "deny")
+                    self.assertTrue(result["reason"].startswith("SUBAGENT_GUARD_DENY:"))
+            result = self.pre_tool_use(identity=self.lock.replace(str(self.wt), "$SLICE_WORKTREE"),
+                                       cwd=self.repo, tool="edit_file", args={"Paths": ["$SLICE_WORKTREE/local.txt"]})
+            self.assertEqual(result, {"decision": "allow"})
+        self.assertEqual(self.pre_tool_use(identity=self.lock.replace(str(self.wt), str(alias)), tool="edit_file",
+                                           args={"Paths": [str(alias / "one.txt"), str(self.wt / "two.txt")]}),
+                         {"decision": "allow"})
+
+    def test_locked_edits_without_targets_check_the_tool_cwd(self):
+        for cwd, args, expected in (
+            (self.wt, {}, "allow"), (self.repo, {}, "deny"),
+            (self.repo, {"CwD": "../wt"}, "allow"), (self.wt, {"CwD": "../other"}, "deny"),
+        ):
+            with self.subTest(cwd=cwd, args=args):
+                self.assertEqual(self.pre_tool_use(identity=self.lock, cwd=cwd, tool="edit_file",
+                                                   args=args)["decision"], expected)
+
+    def test_coordinator_can_still_request_inline_interpreter_commands(self):
+        for command in ("python3 -c 'print(1)'", "sh -c 'echo ok'"):
+            with self.subTest(command=command):
+                self.assertEqual(self.pre_tool_use(command), {"decision": "ask"})
 
     def test_shell_guard_has_no_runtime_imports(self):
         tree = ast.parse((PLUGIN / "guards/shell_guard.py").read_text(encoding="utf-8"))

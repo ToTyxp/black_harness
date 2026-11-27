@@ -27,7 +27,7 @@ from guards.policy import (
 from guards.shell_guard import (
     autopilot_command_policy, expand_path, host_command_denial,
     is_trusted_coordinator_bbx_command, locked_bbx_command_denial,
-    path_forms, sensitive_path, trusted_bbx_argv,
+    path_forms, sensitive_path, trusted_bbx_argv, within,
 )
 
 from bbx_hook_events import (
@@ -494,6 +494,13 @@ def handle_pre_tool_use(payload: dict) -> None:
     command = str(args.get("commandline") or "")
     if sensitive_path(raw_cwd, "", protected) or any(sensitive_path(p, raw_cwd, protected) for p in paths):
         reason = "Tool touches a protected path."
+    elif non_root and tool_name in DIRECT_EDIT_TOOLS and isinstance(lock, dict) and lock.get("wt"):
+        wt_roots = path_forms(expand_path(str(lock["wt"])), base_cwd)
+        if any(
+            not any(within(form, root) for root in wt_roots)
+            for path in paths or [raw_cwd] for form in path_forms(path, raw_cwd)
+        ):
+            reason = "Tool edit target is outside the locked worktree."
     elif tool_name == "run_command":
         if non_root:
             reason = locked_bbx_command_denial(command, raw_cwd, lock, slice_matcher=matches_locked_slice)
