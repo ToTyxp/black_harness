@@ -29,9 +29,7 @@ _EVALUATORS = {
     "G5.1_PRETOOLUSE_GUARD_SENSITIVE_AND_HUMAN_COMMANDS": checks.guards,
     "G5.2_CHECK_STAGED_2MIB_BOUNDARY_AND_EXEMPTION": checks.staged_size,
     "G5.3_TRIAGE_OUTBOUND_ZERO_LEAKAGE_AND_CAPTURE_REDACTION": triage,
-    "G6.1_SG_AU_PROBE_AND_WS_101_HANDSHAKE": checks.gateway_probe,
-    "G6.2_REJECT_PLAIN_HTTP_405_RAW_AND_FAKE_IP": checks.gateway_reject,
-    "G6.3_GEO_DRIFT_EVICTION_REAL_EOF_OR_RESET": checks.gateway_eviction,
+    "G6.1_LOOPBACK_PROXY_PREFLIGHT_AND_ENV_ISOLATION": checks.proxy_isolation,
     "G7.1_TELEMETRY_AND_LATENCY_PROFILE_PRESENT": timeline,
     "G7.2_HOST_ZERO_POLLUTION": checks.host_pollution,
 }

@@ -73,17 +73,15 @@ def audit_bundle(bundle_dir: Path, *, out_dir: Path | None = None, strict: bool 
     evidence = Evidence(manifest)
     capture_log = bundle_path(bundle_dir, manifest, "capture.jsonl", "capture_log")
     evidence.load_capture(capture_log)
-    parent = gateway = pool = None
+    parent = pool = None
     children = []
     if manifest:
         parent = event_path(bundle_dir, manifest, "transcript_path", "transcript")
         children = [path for raw in sequence(manifest.get("subagent_transcripts"))
                     if (path := related(bundle_dir, raw)) is not None]
-        gateway = event_path(bundle_dir, manifest, "gateway_log")
         pool = event_path(bundle_dir, manifest, "pool_stderr_log")
     events = bundle_path(bundle_dir, manifest, "events", "events_dir", "event_dir")
-    evidence.load_events(events, (parent, *children, capture_log, gateway, pool))
-    _extra_log(evidence, gateway, "gateway_net", "gateway_log")
+    evidence.load_events(events, (parent, *children, capture_log, pool))
     _extra_log(evidence, pool, "codex_rpc", "pool_stderr_log")
     transcripts(evidence, parent, children)
     load_artifacts(evidence, bundle_path(bundle_dir, manifest, "artifacts", "artifacts_dir"))

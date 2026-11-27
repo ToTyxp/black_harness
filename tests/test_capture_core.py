@@ -5,12 +5,10 @@ import json
 import os
 from pathlib import Path
 import select
-import socket
 import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -18,9 +16,8 @@ from unittest.mock import patch
 import uuid
 
 from scripts.bbx_capture import CaptureWriter, LAYERS, SCHEMA_VERSION, redact_env, redact_secrets, snapshot_codex_home
-from scripts.bbx_capture.capture_schema import REDACTED, _open_parent
+from scripts.bbx_capture.capture_schema import REDACTED, _open_parent, loopback_proxy_env
 from scripts.bbx_capture.fake_codex import FakeServer
-from scripts.bbx_capture.fake_upstream import OriginHandler, SocksHandler, write_ports
 from scripts.bbx_capture.rpc_capture import RpcCapture
 from scripts.bbx_capture.runtime_contract import git_fence
 from bbx_exec_supervisor import fallback
@@ -671,79 +668,31 @@ class TestScenarioPool(CaptureFixture):
         self.assertEqual(len(errors), 2)
 
 
-class TestGatewayCapture(CaptureFixture):
-    def record(self, event, **payload):
-        CaptureWriter(self.log).write("gateway_net", event, payload)
+class TestProxyCapture(CaptureFixture):
+    def test_proxy_preflight_round_trips_in_gateway_net(self):
+        proxy_env = loopback_proxy_env("127.0.0.1", 18795)
+        payload = {"host": "127.0.0.1", "port": 18795, "proxy_env": proxy_env}
+        CaptureWriter(self.log).write("gateway_net", "proxy_preflight_check", payload)
+        [frame] = frames(self.log)
+        self.assertEqual((frame["layer"], frame["event"], frame["payload"]),
+                         ("gateway_net", "proxy_preflight_check", payload))
+        self.assertFalse(frame["redacted"])
 
-    def test_origin_upgrade_and_legacy_statuses_over_stream(self):
-        state = {"loc": "SG", "colo": "SIN", "ws_mode": "101"}
-        server = SimpleNamespace(port_to_proxy={42: "fixture"}, map_lock=threading.Lock(),
-                                 load_state=lambda: {"fixture": state}, record=self.record)
-        path = "/backend-api/codex/responses"
-
-        def request(extra, route=path):
-            server_socket, client = socket.socketpair()
-
-            def serve():
-                with server_socket:
-                    OriginHandler(server_socket, ("127.0.0.1", 42), server)
-
-            with server_socket, client:
-                peer = threading.Thread(target=serve, daemon=True)
-                peer.start()
-                client.settimeout(5)
-                client.sendall(f"GET {route} HTTP/1.1\r\nHost: example.invalid\r\n{extra}\r\n".encode())
-                response = bytearray()
-                while len(response) < 4096 and (data := client.recv(4096)):
-                    response.extend(data)
-                peer.join(timeout=5)
-                self.assertFalse(peer.is_alive(), "origin did not close the stream")
-                return response
-
-        upgrade = "Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-        response = request(upgrade + "Connection: keep-alive\r\n")
-        self.assertIn(b"101 Switching Protocols\r\n", response)
-        self.assertIn(b"Connection: Upgrade\r\n", response)
-        self.assertIn(b"Upgrade: websocket\r\n", response)
-        self.assertIn(b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n", response)
-        self.assertIn(b"400 Bad Request", request("Upgrade: websocket\r\n"))
-        del state["ws_mode"]
-        self.assertIn(b"401 Unauthorized", request(upgrade))
-        state["ws_broken"] = True
-        self.assertIn(b"502 Bad Gateway", request(upgrade))
-        self.assertIn(b"loc=SG", request("", "/cdn-cgi/trace"))
-        del state["loc"]
-        self.assertIn(b"502 Bad Gateway", request(upgrade))
-        captures = frames(self.log)
-        self.assertTrue(all(f["layer"] == "gateway_net" and f["event"] == "origin_request" for f in captures))
-        self.assertEqual(captures[0]["payload"],
-                         {"path": path, "upstream": "fixture", "loc": "SG", "status_code": 101, "ws_handshake_101": True})
-        self.assertEqual([f["payload"]["status_code"] for f in captures], [101, 400, 401, 502, 200, 502])
-
-    def test_socks_domain_port_drops_and_atomic_publish(self):
-        state = {"fixture": {"drop_dial": False}}
-        server = SimpleNamespace(upstream="fixture", load_state=lambda: state, record=self.record)
-        handler = object.__new__(SocksHandler)
-        handler.server = server
-        handler.request, client = socket.socketpair()
-        with handler.request, client:
-            # Stop after logging the requested destination; the test uses a local stream.
-            with patch("scripts.bbx_capture.fake_upstream.socket.create_connection", side_effect=OSError("test stop")):
-                server.origin_port = 111
-                client.sendall(b"\x05\x01\x00\x05\x01\x00\x03\x0fexample.invalid\x01\xbb")
-                with self.assertRaisesRegex(OSError, "test stop"):
-                    handler.handle()
-            self.assertEqual(client.recv(2), b"\x05\x00")
-            state["fixture"]["drop_dial"] = True
-            handler.handle()
-        self.assertEqual([f["payload"] for f in frames(self.log)], [
-            {"domain": "example.invalid", "port": 443, "upstream": "fixture", "drop_dial": False},
-            {"domain": None, "port": None, "upstream": "fixture", "drop_dial": True},
-        ])
-        output = self.root / "ports.json"
-        write_ports(output, 111, [])
-        write_ports(output, 222, [{"name": "fixture"}])
-        self.assertEqual(json.loads(output.read_text()), {"origin_port": 222, "upstreams": [{"name": "fixture"}]})
+    def test_proxy_values_are_exact_for_loopback_endpoints(self):
+        for host, authority in (("127.0.0.1", "127.0.0.1"), ("localhost", "localhost"),
+                                ("::1", "[::1]"), ("[::1]", "[::1]")):
+            with self.subTest(host=host):
+                http = f"http://{authority}:18795"
+                socks = f"socks5h://{authority}:18795"
+                bypass = "localhost,127.0.0.1,::1"
+                self.assertEqual(loopback_proxy_env(host, 18795), {
+                    "HTTP_PROXY": http, "http_proxy": http, "HTTPS_PROXY": http, "https_proxy": http,
+                    "ALL_PROXY": socks, "all_proxy": socks, "NO_PROXY": bypass, "no_proxy": bypass,
+                })
+        for host, port in (("example.invalid", 18795), ("192.0.2.1", 18795), ("127.0.0.1", 0),
+                           ("::1", 65536), ("::1", True)):
+            with self.subTest(host=host, port=port):
+                self.assertIsNone(loopback_proxy_env(host, port))
 
 
 if __name__ == "__main__":

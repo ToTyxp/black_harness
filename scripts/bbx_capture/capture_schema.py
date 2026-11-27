@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 import errno
 import fcntl
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -13,9 +14,12 @@ import uuid
 
 SCHEMA_VERSION = "bbx.capture.v1"
 LAYERS = frozenset({
+    # Keep gateway_net readable for existing bundles and proxy preflight evidence.
     "host_hook", "worktree_promote", "codex_rpc", "gateway_net",
     "git_hook", "transcript", "rehearsal",
 })
+CLOSED_PROXY_PROBE = {"exit_code": 1, "phase": "preflight", "reason": "proxy_port_unreachable",
+                      "telemetry_exit_code": 75}
 REDACTED = "[REDACTED]"
 _SECRET_KEYS = {"TOKENS", "SMTP_PASS", "PASSWORD", "APIKEY", "ACCESSTOKEN", "REFRESHTOKEN", "IDTOKEN"}
 _SECRET_SUFFIXES = ("_TOKEN", "_SECRET", "_KEY", "_PASSWORD")
@@ -39,6 +43,31 @@ _PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----")
 _JSON_LINE = re.compile(r"^[ \t]*[\[{][^\r\n]*", re.MULTILINE)
 _SYSTEM_PATHS = {Path(p) for p in ("/", "/tmp", "/var/tmp", "/dev/shm")}
 _SHARED_DIRECTORIES = _SYSTEM_PATHS | {p.resolve() for p in _SYSTEM_PATHS}
+
+
+def proxy_health_ok(value):
+    return (isinstance(value, dict) and value.keys() == {"cli", "proxy"}
+            and all(flag is True for flag in value.values()))
+
+
+def loopback_proxy_env(host, port):
+    """Return the capture contract's exact proxy map for a loopback endpoint."""
+    if not isinstance(host, str) or type(port) is not int or not 1 <= port <= 65535:
+        return None
+    if host.lower() == "localhost":
+        authority = host
+    else:
+        unbracketed = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+        try:
+            address = ipaddress.ip_address(unbracketed)
+        except ValueError:
+            return None
+        if not address.is_loopback:
+            return None
+        authority = f"[{unbracketed}]" if address.version == 6 else unbracketed
+    values = {"HTTP_PROXY": f"http://{authority}:{port}", "HTTPS_PROXY": f"http://{authority}:{port}",
+              "ALL_PROXY": f"socks5h://{authority}:{port}", "NO_PROXY": "localhost,127.0.0.1,::1"}
+    return {**values, **{key.lower(): value for key, value in values.items()}}
 
 
 def _secret_key(key):

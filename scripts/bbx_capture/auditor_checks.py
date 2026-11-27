@@ -1,11 +1,13 @@
-"""Evaluate host, payload, and gateway evidence from rehearsal and local events."""
+"""Evaluate host, payload, and proxy evidence from rehearsal and local events."""
 
+from .audit_contract import MODE_LIVE_CODEX
 from .auditor_commands import (
     command_parts, command_paths, full_oid, human_command, is_subagent, paths_from, role, sensitive_path, shell_commands,
 )
 from .auditor_input import obj, pick, recast_evidence, salvage_evidence, sanitize, sequence
 from .auditor_orchestration import HOOK_EVENTS, _args
-from guards.defaults import ALLOWED_EXIT_COUNTRIES, RELEASE_RULE_FILES
+from .capture_schema import CLOSED_PROXY_PROBE, loopback_proxy_env, proxy_health_ok
+from guards.defaults import RELEASE_RULE_FILES
 
 
 def codex_home(ev, check):
@@ -197,118 +199,33 @@ def staged_size(ev, check):
         check.need(case)
 
 
-def gateway_probe(ev, check):
-    key = "gateway_probe_result"
-    candidates = []
-    unavailable = []
-    for row in ev.get(key, "gateway_probe", "gateway_probe_results"):
-        rows_data = pick(row.data, "results", "probes", "upstreams", "candidates")
-        if isinstance(rows_data, dict):
-            rows_data = list(rows_data.values())
-        data_rows = sequence(rows_data) if rows_data is not None else [row.data]
-        for data in data_rows:
-            data = obj(data)
-            loc = pick(data, "loc", "country", "geo", "region", "location", "country_code")
-            eligible = pick(data, "eligible", "is_eligible")
-            ws_status = pick(data, "ws_status", "websocket_status_code")
-            ws_101 = pick(data, "ws_handshake_101", "ws_101", "websocket_101")
-            valid = pick(data, "ws_handshake_valid", "sec_websocket_accept_valid")
-            selected = row.data.get("selected_bridge")
-            if selected and data.get("name") == selected:
-                if ws_status is None:
-                    ws_status = row.data.get("websocket_status_code")
-                measured = pick(row.data, "ws_handshake_valid", "sec_websocket_accept_valid")
-                if valid is None or measured is False:
-                    valid = measured
-            status = pick(data, "http_status", "status_code", "http_code", "http_status_code", "probe_http_status",
-                          "https_status", "trace_status")
-            if eligible is True and isinstance(loc, str) and loc.upper() not in ALLOWED_EXIT_COUNTRIES:
-                check.fail("非 SG/AU 上游被判定可用", [row])
-            if status is not None and (type(status) is not int or not 100 <= status <= 599):
-                check.fail("网关探针的独立 HTTP 状态码无效", [row])
-            if eligible is False:
-                if status is not None:
-                    unavailable.append(row)
-                continue
-            candidates.append(row)
-            if valid is False or ws_status is not None and ws_status != 101 and (
-                valid is True or ws_101 is True or selected and data.get("name") == selected
-            ):
-                check.fail("网关未通过真实 WS 101 握手验证", [row])
-            if eligible is not True or not isinstance(loc, str) or status is None:
-                continue
-            if loc.upper() in ALLOWED_EXIT_COUNTRIES and valid is True and (
-                ws_status == 101 or ws_status is None and ws_101 is True
-            ):
-                check.cover(key, [row])
-    if key not in check.covered:
-        check.need("探针地域、可用性、独立 HTTP 状态码与有效 WS 握手", candidates)
-        if unavailable and not candidates:
-            check.fail("网关探针无合规可用上游", unavailable)
+def proxy_isolation(ev, check):
+    key = "proxy_preflight_check"
+    for frame in ev.get(key):
+        data = frame.data
+        host, port = data.get("host"), data.get("port")
+        check.fields(key, frame, "代理地址必须是有效的本机回环端点",
+                     (host, lambda value: loopback_proxy_env(value, 1) is not None),
+                     (port, lambda value: type(value) is int and 1 <= value <= 65535))
 
+        closed = data.get("closed_probe")
+        if closed is not None or ev.manifest.get("mode") != MODE_LIVE_CODEX:
+            if closed is not None and not isinstance(closed, dict):
+                check.fail("关闭端口的代理预检证据无效", [frame])
+            check.fields(key, frame, "关闭端口时的 CLI 闭锁或 pool_probe 遥测不符合规程",
+                         *((obj(closed).get(field), expected) for field, expected in CLOSED_PROXY_PROBE.items()),
+                         (obj(closed).get("port"), lambda value: type(value) is int and 1 <= value <= 65535
+                          and value != port))
 
-_REJECT_CASES = {"plain_http_405", "fake_ip", "raw_ip", "loopback"}
-
-
-def gateway_reject(ev, check):
-    key = "gateway_reject_check"
-    found = set()
-    for row in ev.get(key, "gateway_reject", "gateway_reject_checks"):
-        if any(row.data.get(flag) is False for flag in ("logged_anomaly", "logged")):
-            check.fail("网关拒放未写入异常日志", [row])
-        direct = pick(row.data, "case", "scenario", "kind", "name", "case_id")
-        for case, value in [(direct, row.data), *cases(row.data, _REJECT_CASES)]:
-            case = case or pick(obj(value), "case", "scenario", "kind", "name")
-            if not isinstance(case, str) or case not in _REJECT_CASES:
-                continue
-            evidence = obj(value)
-            logged = pick(evidence, "logged_anomaly", "logged")
-            if any(evidence.get(flag) is False for flag in ("logged_anomaly", "logged")):
-                logged = False
-            if case == "plain_http_405":
-                actual = pick(value, "status", "status_code", "http_status", "http_status_code") if isinstance(value, dict) else value
-                if isinstance(value, dict) and (value.get("allowed") is True or value.get("rejected") is False):
-                    check.fail("明文 HTTP 请求被放行", [row])
-                expected = 405
-            else:
-                actual = pick(value, "rejected", "blocked", "denied") if isinstance(value, dict) else value
-                if isinstance(value, dict) and actual is None and type(value.get("allowed")) is bool:
-                    actual = not value["allowed"]
-                expected = True
-            if actual is not None:
-                found.add(case)
-            if logged is None:
-                check.need(f"{case} 对应异常日志", [row])
-            check.fields(key, row, "网关拒放或对应异常日志不符合规程", (actual, expected), (logged, True))
-    for case in _REJECT_CASES - found:
-        check.need(case)
-
-
-def _gateway_exit(value):
-    if isinstance(value, str):
-        kind, _, details = value.partition(":")
-        upstream, _, country = details.partition(":")
-        if kind == "TUNNEL_OK" and upstream and country:
-            return upstream, country
-    return None, None
-
-
-def gateway_eviction(ev, check):
-    key = "gateway_evict_check"
-    for row in ev.get(key, "gateway_eviction", "gateway_evict"):
-        data = row.data
-        before, previous_country = _gateway_exit(data.get("before"))
-        after, next_country = _gateway_exit(data.get("after"))
-        selected = data.get("selected_bridge_after")
-        if data.get("evicted") is False or selected is not None and (
-            selected == before or after is not None and selected != after
-        ):
-            check.fail("网关未驱逐失格连接或未切换到观测到的上游", [row])
-        check.fields(key, row, "网关漂移前后未发生合规切换或旧连接未真正断开",
-                     (pick(data, "observed", "observation", "outcome", "result", "observed_result", "observed_close"),
-                      lambda value: value in ("eof", "connection_reset")),
-                     (data.get("before"), lambda value: previous_country in ALLOWED_EXIT_COUNTRIES),
-                     (data.get("after"), lambda value: after != before and next_country in ALLOWED_EXIT_COUNTRIES))
+        opened = data.get("open_probe")
+        if opened is not None and not isinstance(opened, dict):
+            check.fail("开放端口的代理预检证据无效", [frame])
+        check.fields(key, frame, "开放端口时 CLI 探针或代理健康检查失败",
+                     (obj(opened).get("exit_code"), 0), (obj(opened).get("health"), proxy_health_ok))
+        expected_env = loopback_proxy_env(host, port)
+        if expected_env is not None:
+            check.fields(key, frame, "隔离 CODEX_HOME 的 .env 未锁定 8 个回环代理变量",
+                         (data.get("proxy_env"), expected_env))
 
 
 def host_pollution(ev, check):

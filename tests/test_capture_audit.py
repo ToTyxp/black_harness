@@ -17,7 +17,7 @@ from scripts.bbx_capture.auditor import AuditInputError, audit_bundle, audit_ses
 from scripts.bbx_capture.auditor_transcript_commands import operations
 from scripts.bbx_capture.capture_schema import REDACTED
 from scripts.bbx_capture.runtime_contract import contract_provenance
-from guards.defaults import ALLOWED_EXIT_COUNTRIES, RELEASE_RULE_FILES
+from guards.defaults import RELEASE_RULE_FILES
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "scripts/bbx-capture-audit.py"
@@ -102,8 +102,8 @@ def rpc(event, method=None, rpc_id=None, *, params=None, result=None, thread=Non
 def complete_bundle():
     rows = []
 
-    def add(event, **data):
-        rows.append({"event": event, "layer": "rehearsal", "payload": data})
+    def add(event, *, layer="rehearsal", **data):
+        rows.append({"event": event, "layer": layer, "payload": data})
 
     add("main_checkout_check", branch="main", clean=True)
     add("invoke_subagent", TypeName="bbx-squad-lead")
@@ -165,15 +165,16 @@ def complete_bundle():
         notes_preserved=True, recast_archive=True)
     add("check_staged_case", cases={"exact_2mib_allow": 0, "over_2mib_1b_deny": 1, "allow_large_assets_exempt": 0})
     add("triage_outbound_check", raw_text_leaks=0, path_leaks=0, secret_leaks=0)
-    add("gateway_probe_result", upstreams=[
-        {"loc": "SG", "eligible": True, "http_status": 401, "ws_status": 101, "ws_handshake_valid": True},
-        {"loc": "US", "eligible": False, "http_status": 200, "ws_handshake_101": False}])
-    add("gateway_reject_check", cases={
-        "plain_http_405": {"status": 405, "logged": True},
-        **{name: {"rejected": True, "logged": True} for name in ("raw_ip", "fake_ip", "loopback")},
-    })
-    add("gateway_evict_check", observed="eof", before="TUNNEL_OK:primary:SG", after="TUNNEL_OK:backup:AU",
-        selected_bridge_after="backup")
+    add("proxy_preflight_check", layer="gateway_net", host="127.0.0.1", port=18795,
+        closed_probe={"port": 18796, "exit_code": 1, "phase": "preflight",
+                      "reason": "proxy_port_unreachable", "telemetry_exit_code": 75},
+        open_probe={"exit_code": 0, "health": {"cli": True, "proxy": True}},
+        proxy_env={
+            "HTTP_PROXY": "http://127.0.0.1:18795", "http_proxy": "http://127.0.0.1:18795",
+            "HTTPS_PROXY": "http://127.0.0.1:18795", "https_proxy": "http://127.0.0.1:18795",
+            "ALL_PROXY": "socks5h://127.0.0.1:18795", "all_proxy": "socks5h://127.0.0.1:18795",
+            "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1",
+        })
     add("timeline_metrics", duration_ms=1000, metrics={"spawn_ms": 25, "tok_per_sec": 30,
                                                       "output_tokens": 314, "compaction_count": 1})
     add("host_zero_pollution", clean=True)
@@ -228,12 +229,23 @@ class CaptureAuditTest(unittest.TestCase):
                          ("bbx.audit.report.v1", 7, 314))
         self.assertNotIn("## 违规与缺证诊断", (self.bundle / "report.md").read_text())
 
-    def test_gateway_audit_uses_shared_countries(self):
-        self.assertIs(auditor_checks.ALLOWED_EXIT_COUNTRIES, ALLOWED_EXIT_COUNTRIES)
-        self.row("gateway_probe_result")["upstreams"][0]["loc"] = "NZ"
-        with patch.object(auditor_checks, "ALLOWED_EXIT_COUNTRIES", frozenset({"NZ"})):
-            rules, _ = self.run_bundle()
-        self.assertEqual(rules["G6.1"]["status"], PASS)
+    def test_live_proxy_evidence_checks_the_configured_endpoint(self):
+        self.manifest["mode"] = MODE_LIVE_CODEX
+        frame = self.row("proxy_preflight_check")
+        closed = frame.pop("closed_probe")
+        frame.update(host="::1", port=20351)
+        frame["proxy_env"] = {
+            key: value.replace("127.0.0.1:18795", "[::1]:20351")
+            for key, value in frame["proxy_env"].items()
+        }
+        rules, code = self.run_bundle()
+        rule = rules["G6.1"]
+        self.assertEqual((rule["status"], code), (PASS, 0))
+        self.assertEqual(rule["id"], "G6.1_LOOPBACK_PROXY_PREFLIGHT_AND_ENV_ISOLATION")
+        self.assertEqual(rule["group"], "G6_PROXY_ISOLATION")
+        self.assertEqual(rule["required_evidence"], ["proxy_preflight_check"])
+        frame["closed_probe"] = dict(closed, telemetry_exit_code=0)
+        self.assertEqual(self.run_bundle()[0]["G6.1"]["status"], FAIL)
 
     def test_release_audit_uses_shared_rule_files(self):
         self.assertIs(auditor_checks.RELEASE_RULE_FILES, RELEASE_RULE_FILES)
@@ -331,9 +343,7 @@ class CaptureAuditTest(unittest.TestCase):
                                  == "sensitive_path").update(decision="allow")),
             ("G5.2", lambda: self.row("check_staged_case")["cases"].update(over_2mib_1b_deny=0)),
             ("G5.3", lambda: self.row("triage_outbound_check").update(secret_leaks=1)),
-            ("G6.1", lambda: self.row("gateway_probe_result")["upstreams"][1].update(eligible=True)),
-            ("G6.2", lambda: self.row("gateway_reject_check")["cases"].update(raw_ip=False)),
-            ("G6.3", lambda: self.row("gateway_evict_check").update(observed="timeout")),
+            ("G6.1", lambda: self.row("proxy_preflight_check")["closed_probe"].update(telemetry_exit_code=0)),
             ("G7.1", lambda: self.row("timeline_metrics")["metrics"].update(output_tokens=-1)),
             ("G7.2", lambda: self.row("host_zero_pollution").update(clean=False)),
         ]
@@ -373,9 +383,9 @@ class CaptureAuditTest(unittest.TestCase):
         self.rows = [{"event": "batch_init", "run_id": "other", "module_id": "docs"},
                      {"event": "slice_staged", "run_id": "other", "module_id": "docs", "exit_code": 0},
                      {"event": "batch_init", "run_id": "first", "module_id": "docs"},
-                     {"event": "land_batch", "run_id": "first"}, {"event": "gateway_evict_check"}]
+                     {"event": "land_batch", "run_id": "first"}, {"event": "proxy_preflight_check"}]
         rules, code = self.run_bundle()
-        self.assertEqual((rules["G1.4"]["status"], rules["G6.3"]["status"], code), (FAIL, INSUFFICIENT, 1))
+        self.assertEqual((rules["G1.4"]["status"], rules["G6.1"]["status"], code), (FAIL, INSUFFICIENT, 1))
         self.rows = [{"event": "triage_outbound_check", "secret_leaks": 0},
                      {"event": "timeline_metrics", "spawn_ms": 5}]
         rules, code = self.run_bundle()
@@ -396,18 +406,18 @@ class CaptureAuditTest(unittest.TestCase):
         write_jsonl(path, events)
         return path
 
-    def test_bundle_separate_event_and_artifact_sources(self):
+    def test_manifest_gateway_log_is_ignored(self):
         self.archive_alpha_run()
-        eviction = self.row("gateway_evict_check")
-        self.rows = [row for row in self.rows if row["event"] != "gateway_evict_check"]
-        write_jsonl(self.bundle / "gateway.jsonl", [{"event": "gateway_evict_check", **eviction, "observed": "connection_reset"}])
+        event = next(row for row in self.rows if row["event"] == "proxy_preflight_check")
+        self.rows.remove(event)
+        write_jsonl(self.bundle / "gateway.jsonl", [event])
         self.manifest["gateway_log"] = "gateway.jsonl"
-        _, code = self.run_bundle()
-        self.assertEqual(code, 0)
+        rules, code = self.run_bundle()
+        self.assertEqual((rules["G6.1"]["status"], code), (INSUFFICIENT, 2))
 
     def test_moved_bundle_recovers_legacy_events_and_ledgers(self):
         self.archive_alpha_run()
-        event = next(row for row in self.rows if row["event"] == "gateway_evict_check")
+        event = next(row for row in self.rows if row["event"] == "proxy_preflight_check")
         self.rows.remove(event)
         events = self.bundle / "events"
         events.mkdir()
@@ -425,7 +435,7 @@ class CaptureAuditTest(unittest.TestCase):
         self.assertEqual((report["artifacts"]["event_frames"], report["artifacts"]["run_ledgers"]), (1, 1))
 
     def test_explicit_external_event_directory_is_honored(self):
-        event = next(row for row in self.rows if row["event"] == "gateway_evict_check")
+        event = next(row for row in self.rows if row["event"] == "proxy_preflight_check")
         self.rows.remove(event)
         external = self.root / "external"
         external.mkdir()
@@ -734,10 +744,6 @@ class CaptureAuditTest(unittest.TestCase):
         triage = self.row("triage_outbound_check")
         triage.clear()
         triage.update(zero_raw_text=True, zero_paths=True, zero_secrets=True, outbound_record=public)
-        self.row("gateway_probe_result")["upstreams"] = [
-            {"loc": "AU", "eligible": True, "trace_status": 200, "ws_status": 101, "sec_websocket_accept_valid": True},
-            {"eligible": False, "http_status": None, "drop_dial": True},
-        ]
         legal = next(row["payload"] for row in self.rows if row.get("payload", {}).get("case") == "legal")
         legal.update(actor_role="coordinator", decision="ask")
         denied = next(row["payload"] for row in self.rows if row.get("payload", {}).get("case") == "sensitive_path")
@@ -756,11 +762,10 @@ class CaptureAuditTest(unittest.TestCase):
         salvage["second_exit75_stopped"] = False
         denied["decision"] = "ask"
         public["duration_ms"] = False
-        self.row("gateway_reject_check")["cases"]["raw_ip"] = {"rejected": True, "logged_anomaly": False}
         rules, code = self.run_bundle()
         self.assertEqual(code, 1)
         self.assertEqual({key for key in rules if rules[key]["status"] == FAIL},
-                         {"G1.2", "G1.3", "G4.4", "G5.1", "G5.3", "G6.2"})
+                         {"G1.2", "G1.3", "G4.4", "G5.1", "G5.3"})
 
     def test_performance_uses_rpc_counters_only_when_telemetry_is_missing(self):
         telemetry = self.row("timeline_metrics")["metrics"]
@@ -817,35 +822,52 @@ class CaptureAuditTest(unittest.TestCase):
                     data[field] = False
                     self.assertEqual(self.run_bundle()[0]["G4.4"]["status"], FAIL)
 
-    def test_gateway_requires_handshake_validation_and_each_logged_rejection(self):
-        handshake = self.row("gateway_probe_result")["upstreams"][0]
-        handshake.pop("ws_handshake_valid")
-        self.assertEqual(self.run_bundle()[0]["G6.1"]["status"], INSUFFICIENT)
-        handshake["ws_handshake_valid"] = False
-        self.assertEqual(self.run_bundle()[0]["G6.1"]["status"], FAIL)
-        handshake["ws_handshake_valid"] = True
-        rejection = self.row("gateway_reject_check")
-        rejection["logged"] = True
-        for case, evidence in rejection["cases"].items():
-            with self.subTest(case=case):
-                evidence.pop("logged")
-                self.assertEqual(self.run_bundle()[0]["G6.2"]["status"], INSUFFICIENT)
-                evidence["logged"] = False
-                self.assertEqual(self.run_bundle()[0]["G6.2"]["status"], FAIL)
-                evidence["logged"] = True
+    def test_proxy_audit_requires_complete_observations(self):
+        missing = {
+            None: ("host", "port", "closed_probe", "open_probe", "proxy_env"),
+            "closed_probe": ("port", "exit_code", "phase", "reason", "telemetry_exit_code"),
+            "open_probe": ("exit_code", "health"),
+        }
+        for section, fields in missing.items():
+            for field in fields:
+                with self.subTest(section=section, field=field):
+                    self.rows = complete_bundle()
+                    frame = self.row("proxy_preflight_check")
+                    (frame if section is None else frame[section]).pop(field)
+                    rule = self.run_bundle()[0]["G6.1"]
+                    self.assertEqual(rule["status"], INSUFFICIENT)
+                    self.assertTrue(rule["refs"])
 
-    def test_gateway_eviction_requires_observed_failover_and_disconnection(self):
-        for field in ("before", "after", "observed"):
-            with self.subTest(field=field):
+    def test_proxy_audit_rejects_fail_open_and_polluted_environment(self):
+        cases = {
+            None: {"host": "example.invalid", "port": 0},
+            "closed_probe": {"port": 18795, "exit_code": True, "phase": "run",
+                             "reason": "proxy_timeout", "telemetry_exit_code": 1},
+            "open_probe": {"exit_code": 1, "health": {"cli": True, "proxy": 1}},
+            "proxy_env": {"NO_PROXY": "*", "http_proxy": "http://polluted.invalid:9999",
+                          "HTTPS_PROXY": "http://127.0.0.1:18796", "ALL_PROXY": "socks5://127.0.0.1:18795",
+                          "FTP_PROXY": "http://polluted.invalid:9999"},
+        }
+        for section, fields in cases.items():
+            for field, value in fields.items():
+                with self.subTest(section=section, field=field):
+                    self.rows = complete_bundle()
+                    frame = self.row("proxy_preflight_check")
+                    (frame if section is None else frame[section])[field] = value
+                    rule = self.run_bundle()[0]["G6.1"]
+                    self.assertEqual(rule["status"], FAIL)
+                    self.assertTrue(rule["refs"])
+
+        for field in ("HTTP_PROXY", "https_proxy", "all_proxy", "no_proxy"):
+            with self.subTest(missing=field):
                 self.rows = complete_bundle()
-                self.row("gateway_evict_check").pop(field)
-                self.assertEqual(self.run_bundle()[0]["G6.3"]["status"], INSUFFICIENT)
-        for changes in ({"after": "TUNNEL_OK:primary:SG", "selected_bridge_after": "primary"},
-                        {"after": "TUNNEL_OK:backup:US"}, {"observed": "timeout"}, {"evicted": False}):
-            with self.subTest(changes=changes):
-                self.rows = complete_bundle()
-                self.row("gateway_evict_check").update(changes)
-                self.assertEqual(self.run_bundle()[0]["G6.3"]["status"], FAIL)
+                self.row("proxy_preflight_check")["proxy_env"].pop(field)
+                self.assertEqual(self.run_bundle()[0]["G6.1"]["status"], FAIL)
+
+    def test_legacy_gateway_frames_are_readable_without_satisfying_proxy_rule(self):
+        self.rows = [{"event": "gateway_probe_result", "layer": "gateway_net", "payload": {"passed": True}}]
+        rules, _ = self.run_bundle()
+        self.assertEqual(rules["G6.1"]["status"], INSUFFICIENT)
 
     def test_required_inputs_are_checked_before_output_creation(self):
         missing = self.root / "typo"

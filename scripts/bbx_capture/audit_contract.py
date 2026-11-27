@@ -22,7 +22,7 @@ GROUPS = (
     ("G3_PROMOTE_ISOLATION", "3. Promote 晋级与发布隔离"),
     ("G4_DISPATCH_POOL_RPC", "4. 轮次账本与池 RPC"),
     ("G5_SECURITY_LARGE_ASSETS", "5. 安全围栏与大资产门禁"),
-    ("G6_GATEWAY_GEOFENCE", "6. SG/AU 网络网关围栏"),
+    ("G6_PROXY_ISOLATION", "6. 本机代理预检与环境隔离"),
     ("G7_PAYLOAD_PERFORMANCE", "7. 载荷与性能画像"),
 )
 
@@ -56,9 +56,7 @@ RULE_SPECS: tuple[RuleSpec, ...] = (
     RuleSpec("G5.1_PRETOOLUSE_GUARD_SENSITIVE_AND_HUMAN_COMMANDS", "G5_SECURITY_LARGE_ASSETS", "PreToolUse 拦截敏感路径及子代理人类专属命令并放行合法操作", ("pre_tool_use",)),
     RuleSpec("G5.2_CHECK_STAGED_2MIB_BOUNDARY_AND_EXEMPTION", "G5_SECURITY_LARGE_ASSETS", "check-staged 精准校验 2 MiB 边界、超限 1 字节拦截与显式豁免", ("check_staged_case",)),
     RuleSpec("G5.3_TRIAGE_OUTBOUND_ZERO_LEAKAGE_AND_CAPTURE_REDACTION", "G5_SECURITY_LARGE_ASSETS", "triage 出站零原文/路径泄漏且抓包与报告对敏感凭据完整脱敏", ("triage_outbound_check", "capture_redaction")),
-    RuleSpec("G6.1_SG_AU_PROBE_AND_WS_101_HANDSHAKE", "G6_GATEWAY_GEOFENCE", "SG/AU 地域探针合规且分离记录 HTTP 码与真实 WS 101 握手", ("gateway_probe_result",)),
-    RuleSpec("G6.2_REJECT_PLAIN_HTTP_405_RAW_AND_FAKE_IP", "G6_GATEWAY_GEOFENCE", "硬拒明文 HTTP 405、裸 IP 与 Fake-IP 并写入异常日志", ("gateway_reject_check",)),
-    RuleSpec("G6.3_GEO_DRIFT_EVICTION_REAL_EOF_OR_RESET", "G6_GATEWAY_GEOFENCE", "SG->US 地域漂移驱逐仅接受真实 EOF/连接重置（超时判 FAIL）", ("gateway_evict_check",)),
+    RuleSpec("G6.1_LOOPBACK_PROXY_PREFLIGHT_AND_ENV_ISOLATION", "G6_PROXY_ISOLATION", "本机回环代理 TCP 预检闭锁生效且隔离 CODEX_HOME 锁定 8 键代理变量", ("proxy_preflight_check",)),
     RuleSpec("G7.1_TELEMETRY_AND_LATENCY_PROFILE_PRESENT", "G7_PAYLOAD_PERFORMANCE", "采集完整时间线与耗时/Token/压缩性能画像", ("timeline_metrics",)),
     RuleSpec("G7.2_HOST_ZERO_POLLUTION", "G7_PAYLOAD_PERFORMANCE", "演练全程不污染真实日志目录与宿主 ~/.codex/.env", ("host_zero_pollution",), modes=(MODE_REHEARSAL, MODE_LIVE_CODEX)),
 )
