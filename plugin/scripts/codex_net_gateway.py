@@ -249,22 +249,21 @@ def resolve_gateway_dir(config_dir_override: Optional[str] = None) -> Path:
     base = Path(os.path.expanduser(raw_cfg)) if raw_cfg else (Path(home_real) / ".config" / "codex-blackbox")
     if base.is_symlink():
         raise GatewayError("unsafe_config_dir", f"Config root cannot be a symlink: {base}")
-    base.mkdir(mode=0o700, parents=True, exist_ok=True)
     base_real = Path(os.path.realpath(str(base)))
-    st_base = base_real.lstat()
-    if st_base.st_uid != os.getuid() or not stat.S_ISDIR(st_base.st_mode):
-        raise GatewayError("unsafe_config_dir", f"Config root not owned by current user: {base_real}")
-    os.chmod(base_real, 0o700)
-    _check_not_in_worktree_or_runs(str(base_real), home_real)
-
     gw_dir = base_real / "gateway"
     if gw_dir.is_symlink():
         raise GatewayError("unsafe_config_dir", f"Gateway dir cannot be a symlink: {gw_dir}")
-    gw_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    st_gw = gw_dir.lstat()
-    if st_gw.st_uid != os.getuid() or not stat.S_ISDIR(st_gw.st_mode):
-        raise GatewayError("unsafe_config_dir", f"Gateway dir not owned by current user: {gw_dir}")
-    os.chmod(gw_dir, 0o700)
+    directories = (base_real, gw_dir)
+    for directory in directories:
+        _check_not_in_worktree_or_runs(str(directory), home_real)
+
+    for directory in directories:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = directory.lstat()
+        if info.st_uid != os.getuid() or not stat.S_ISDIR(info.st_mode):
+            raise GatewayError("unsafe_config_dir", f"Not a directory owned by current user: {directory}")
+    for directory in directories:
+        os.chmod(directory, 0o700)
     return gw_dir
 
 
@@ -910,21 +909,29 @@ class GatewayEngine:
 
     def _load_persisted_state(self) -> None:
         try:
-            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            raw = self.state_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            self._save_persisted_state(self.desktop_mode, self.mode_revision, self.allow_countries, self.tx_id)
+            return
+        except (OSError, UnicodeError) as exc:
+            raise GatewayError("invalid_gateway_state", f"Cannot read gateway state at {self.state_path}: {exc}") from exc
+
+        try:
+            data = json.loads(raw)
             if not isinstance(data, dict):
                 raise ValueError("Gateway state must be a JSON object")
-            mode = str(data.get("desktop_mode", "auto"))
-            rev = data.get("mode_revision", 1)
-            if type(rev) is int and rev >= 1:
-                self.mode_revision = rev
-            self.allow_countries = frozenset(normalize_allowed_countries(data.get("allow_countries", HARD_ALLOWED_COUNTRIES)))
-            self.desktop_mode = mode if mode in VALID_MODES else "auto"
-            self.tx_id = validate_tx_id(data.get("last_tx_id", data.get("tx_id")))
-        except (OSError, ValueError, GatewayError):
-            self.desktop_mode = "auto"
-            self.allow_countries = HARD_ALLOWED_COUNTRIES
-            self.tx_id = None
-            self._save_persisted_state(self.desktop_mode, self.mode_revision, self.allow_countries, self.tx_id)
+            countries = frozenset(normalize_allowed_countries(data.get("allow_countries", HARD_ALLOWED_COUNTRIES)))
+            tx_id = validate_tx_id(data.get("last_tx_id", data.get("tx_id")))
+        except (ValueError, GatewayError) as exc:
+            raise GatewayError("invalid_gateway_state", f"Invalid gateway state at {self.state_path}: {exc}") from exc
+
+        mode = str(data.get("desktop_mode", "auto"))
+        revision = data.get("mode_revision", 1)
+        if type(revision) is int and revision >= 1:
+            self.mode_revision = revision
+        self.desktop_mode = mode if mode in VALID_MODES else "auto"
+        self.allow_countries = countries
+        self.tx_id = tx_id
 
     def _save_persisted_state(
         self, desktop_mode: str, mode_revision: int, allow_countries: FrozenSet[str], tx_id: Optional[str]

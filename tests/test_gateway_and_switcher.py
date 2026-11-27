@@ -283,6 +283,80 @@ class TestGatewayAndSwitcherOffline(unittest.TestCase):
             self.assertEqual((engine.req_desktop_port, engine.req_bridge_port),
                              (defaults.DEFAULT_DESKTOP_PORT, defaults.DEFAULT_BRIDGE_PORT))
 
+    def test_gateway_state_initializes_only_when_file_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            state_path = directory / "state.json"
+            engine = gw.GatewayEngine(directory)
+            self.addCleanup(engine._executor.shutdown)
+            self.assertEqual(json.loads(state_path.read_bytes())["allow_countries"], sorted(gw.HARD_ALLOWED_COUNTRIES))
+
+            state_path.write_bytes(b"{}\n")
+            engine = gw.GatewayEngine(directory)
+            self.addCleanup(engine._executor.shutdown)
+            self.assertEqual((engine.desktop_mode, engine.mode_revision), ("auto", 1))
+            self.assertEqual(engine.allow_countries, gw.HARD_ALLOWED_COUNTRIES)
+            self.assertEqual(state_path.read_bytes(), b"{}\n")
+
+    def test_gateway_preserves_invalid_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            state_path = directory / "state.json"
+            for content in (b"{", b"[]", b'{"allow_countries":["US"]}', b'{"allow_countries":null}', b"\xff"):
+                with self.subTest(content=content):
+                    state_path.write_bytes(content)
+                    before = state_path.stat()
+                    with self.assertRaises(gw.GatewayError) as raised:
+                        gw.GatewayEngine(directory)
+                    self.assertEqual(raised.exception.code, "invalid_gateway_state")
+                    self.assertEqual(state_path.read_bytes(), content)
+                    self.assertEqual(state_path.stat().st_ino, before.st_ino)
+
+    def test_gateway_directory_rejects_worktree_and_runs_before_mutating(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"HOME": tmp}):
+            home = Path(tmp)
+            worktree = home / "worktree"
+            worktree.mkdir()
+            (worktree / ".git").write_text("gitdir: fixture\n", encoding="utf-8")
+            runs = home / ".gemini-codex-runs"
+            runs.mkdir()
+            for root in (worktree, runs):
+                existing = root / "existing"
+                existing.mkdir()
+                existing.chmod(0o755)
+                for base in (existing, root / "missing-parent" / "missing"):
+                    with self.subTest(base=base):
+                        with self.assertRaises(gw.GatewayError) as raised:
+                            gw.resolve_gateway_dir(str(base))
+                        self.assertEqual(raised.exception.code, "unsafe_config_dir")
+                        self.assertFalse((base / "gateway").exists())
+                self.assertEqual(stat.S_IMODE(existing.stat().st_mode), 0o755)
+                self.assertFalse((root / "missing-parent").exists())
+
+    def test_gateway_directory_validates_child_before_mutating_base(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "config"
+            base.mkdir()
+            base.chmod(0o755)
+            gateway = base / "gateway"
+            gateway.symlink_to(base / "missing")
+            with self.assertRaises(gw.GatewayError) as raised:
+                gw.resolve_gateway_dir(str(base))
+            self.assertEqual(raised.exception.code, "unsafe_config_dir")
+            self.assertTrue(gateway.is_symlink())
+            self.assertFalse((base / "missing").exists())
+            self.assertEqual(stat.S_IMODE(base.stat().st_mode), 0o755)
+
+            gateway.unlink()
+            gateway.mkdir()
+            gateway.chmod(0o755)
+            (gateway / ".git").mkdir()
+            with self.assertRaises(gw.GatewayError) as raised:
+                gw.resolve_gateway_dir(str(base))
+            self.assertEqual(raised.exception.code, "unsafe_config_dir")
+            for directory in (base, gateway):
+                self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
+
     def test_isolated_entry_points(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             app_scripts = Path(tmp) / "Switcher.app" / "Contents" / "Resources"
