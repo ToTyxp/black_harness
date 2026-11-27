@@ -1,4 +1,4 @@
-"""Adjustable defaults shared by BBX hooks, runtime, gateway, and workspace tooling."""
+"""Adjustable defaults shared by BBX hooks, runtime, and workspace tooling."""
 
 import re
 
@@ -33,18 +33,10 @@ DEFAULT_IDLE_TIMEOUT_SEC = 300.0
 DEFAULT_TOOL_MAX_SEC = 3600.0
 DEFAULT_MAX_CONSEC_NET_ERRS = 5
 
-# 3. Network Gateway, Geo-Fence & Launchd Service Labels
+# 3. Local Loopback Proxy & Launchd Service Labels
 DEFAULT_BBX_PROXY_HOST = "127.0.0.1"
 DEFAULT_BBX_PROXY_PORT = 18795
 DEFAULT_PROXY_TCP_TIMEOUT_MS = 1000
-ALLOWED_EXIT_COUNTRIES = frozenset({"SG", "AU"})
-GATEWAY_MODES = ("auto", "xingyun", "clash", "system")
-DEFAULT_DESKTOP_PORT = 17890
-DEFAULT_BRIDGE_PORT = 17891
-DEFAULT_GATEWAY_PROBE_BUDGET_MS = 5000
-DEFAULT_ADAPTER_GATEWAY_BUDGET_MS = 8000
-DEFAULT_DESKTOP_GATEWAY_BUDGET_MS = 8000
-GATEWAY_LAUNCHD_LABEL = "com.codex-blackbox.net-gateway"
 TRIAGE_TIMER_LAUNCHD_LABEL = "com.gemini-codex.triage-mailer"
 LAUNCHD_LABEL_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"
 DEFAULT_RELEASE_DRAIN_SEC = 600
