@@ -562,6 +562,56 @@ print("tool ready", flush=True)
         self.assertEqual((status, metrics["anomaly_reason"]), (75, "idle_timeout"))
         self.assertTrue(cleaned.is_file())
 
+    def test_malformed_jsonl_preserves_metrics_and_cleans_up_failed_process_group(self):
+        ready = self.root / "tool-ready"
+        cleaned = self.root / "tool-cleaned"
+        tool = f"""
+from pathlib import Path
+import signal
+import time
+
+def terminate(*_):
+    Path({str(cleaned)!r}).touch()
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, terminate)
+Path({str(ready)!r}).touch()
+time.sleep(5)
+"""
+        events = [
+            {"type": "turn.completed", "usage": {"output_tokens": 12, "input_tokens": 30}},
+            {"type": "item.completed", "item": ["invalid"]},
+            {"type": "item.started", "item": {"type": "command_execution", "id": ["invalid"]}},
+            {"type": "item.completed", "item": {
+                "type": "command_execution", "id": {"invalid": True}, "aggregated_output": "ignored",
+            }},
+            {"type": "process.output_delta", "params": ["invalid"]},
+            {"type": "process.output_delta", "params": {"item_id": ["invalid"], "delta": "ignored"}},
+            {"type": "turn.completed", "usage": ["invalid"]},
+            {"type": "process.output_delta", "process_id": "valid", "delta": "saved"},
+        ]
+        args = self.args(f"""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+subprocess.Popen([sys.executable, "-B", "-c", {tool!r}], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+while not Path({str(ready)!r}).exists():
+    time.sleep(0.02)
+for event in {events!r}:
+    print(json.dumps(event))
+raise SystemExit(7)
+""", session=None)
+        with patch.dict(os.environ, CODEX_IDLE_TIMEOUT_SEC="4", CODEX_MAX_WALL_SEC="5"):
+            status, _, metrics = self.supervisor.fallback(args, self.home)
+        self.assertEqual((status, metrics["anomaly_reason"]), (7, "turn_failed"))
+        self.assertEqual((metrics["output_tokens"], metrics["input_tokens"]), (12, 30))
+        self.assertEqual(metrics["suppressed_output_bytes"], len("saved"))
+        self.assertTrue(cleaned.is_file())
+        self.assertTrue(args.output.with_name("fallback_metrics.json").is_file())
+
 
 class PoolSnapshotTests(unittest.TestCase):
     def test_snapshot_replaced_before_launch_or_socket_connect_is_retryable_without_fallback(self):

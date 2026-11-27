@@ -49,13 +49,19 @@ class _ExecMetrics:
         self.tokens = token_counts({})
 
     def observe(self, event, now):
+        if not isinstance(event, dict):
+            return
         kind = event.get("type")
         if not isinstance(kind, str):
             return
         if kind == "turn.completed":
-            self.tokens = token_counts(event.get("usage") or {})
+            usage = event.get("usage")
+            if isinstance(usage, dict):
+                self.tokens = token_counts(usage)
         elif kind in ITEM_EVENTS:
-            item = event.get("item") or {}
+            item = event.get("item")
+            if not isinstance(item, dict):
+                return
             track_tool(self.active_tools, item, kind == "item.completed", now)
             if self.active_tools:
                 if self.tool_started is None:
@@ -66,7 +72,9 @@ class _ExecMetrics:
             if (item_id := item.get("id")) is not None:
                 self.tool_output.observe_item(item_id, item)
         elif kind in TOOL_OUTPUT_EVENTS:
-            params = event.get("params") or event
+            params = event.get("params", event)
+            if not isinstance(params, dict):
+                return
             item_id = params.get("item_id") or params.get("itemId") or params.get("process_id") or params.get("processId")
             if item_id is not None:
                 self.tool_output.add_delta(item_id, params.get("delta") or params.get("chunk"))
@@ -292,11 +300,6 @@ def main():
         write_json(metrics_path, {"anomaly_reason": "turn_failed", "error_detail": error_summary(exc)})
         return 1
 
-    sel = selectors.DefaultSelector()
-    assert proc.stdout is not None and proc.stderr is not None
-    sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
-    sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
-
     start_ts = time.monotonic()
     last_progress_ts = start_ts
     consec_net_errs = 0
@@ -312,13 +315,15 @@ def main():
 
     residual_group = "Codex process group still exists after SIGKILL"
 
-    def _on_term_signal(signum, _frame):
-        if not _terminate_process_group(proc):
-            write_json(metrics_path, {"anomaly_reason": "turn_failed", "error_detail": residual_group})
-        sys.exit(128 + signum)
+    def cleanup_group():
+        try:
+            if not _terminate_process_group(proc):
+                remember_stderr(residual_group)
+        except OSError as exc:
+            remember_stderr(error_summary(exc))
 
-    signal.signal(signal.SIGTERM, _on_term_signal)
-    signal.signal(signal.SIGINT, _on_term_signal)
+    def _on_term_signal(signum, _frame):
+        raise SystemExit(128 + signum)
 
     def report_ws_degraded() -> None:
         nonlocal ws_degrade_reported
@@ -440,44 +445,59 @@ def main():
         if sname == "stderr" and len(bufs[sname]) > STDERR_PENDING_LIMIT:
             bufs[sname] = bufs[sname][-STDERR_PENDING_LIMIT:]
 
-
     anomaly_reason = ""
+    rc = None
+    signal_status = None
     try:
-        # Poll the child even after EOF, since it may still be running without either pipe.
-        while sel.get_map() or proc.poll() is None:
-            if consec_net_errs >= limits["max_consec_net_errs"]:
-                anomaly_reason = "upstream_network_errors"
-                break
-            check_rollout_heartbeat()
-            deadline, reason = watchdog_deadline(limits, start_ts, last_progress_ts, measured.active_tools)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                anomaly_reason = reason
-                break
-            if not sel.get_map():
-                try:
-                    proc.wait(timeout=min(remaining, 1.0))
-                except subprocess.TimeoutExpired:
-                    continue
-                break
-            for key, _ in sel.select(timeout=min(remaining, 1.0)):
-                consume(key)
+        signal.signal(signal.SIGTERM, _on_term_signal)
+        signal.signal(signal.SIGINT, _on_term_signal)
+        with selectors.DefaultSelector() as sel:
+            sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+            sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+            # Poll the child even after EOF, since it may still be running without either pipe.
+            while sel.get_map() or proc.poll() is None:
                 if consec_net_errs >= limits["max_consec_net_errs"]:
                     anomaly_reason = "upstream_network_errors"
                     break
-            if anomaly_reason:
-                break
+                check_rollout_heartbeat()
+                deadline, reason = watchdog_deadline(limits, start_ts, last_progress_ts, measured.active_tools)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    anomaly_reason = reason
+                    break
+                if not sel.get_map():
+                    try:
+                        proc.wait(timeout=min(remaining, 1.0))
+                    except subprocess.TimeoutExpired:
+                        continue
+                    break
+                for key, _ in sel.select(timeout=min(remaining, 1.0)):
+                    consume(key)
+                    if consec_net_errs >= limits["max_consec_net_errs"]:
+                        anomaly_reason = "upstream_network_errors"
+                        break
+                if anomaly_reason:
+                    break
+        if not anomaly_reason:
+            rc = proc.wait()
+            if initial_sid and not session_id and not rc:
+                anomaly_reason = "session_id_unconfirmed"
     except CompactionEscalation:
         anomaly_reason = "compaction_escalation"
     except _SessionIdMismatch as exc:
         anomaly_reason = "session_id_mismatch"
         upstream_detail = str(exc).encode()[:UPSTREAM_DETAIL_LIMIT]
-    except (OSError, ValueError) as exc:
-        anomaly_reason = "turn_failed"
+    except SystemExit as exc:
+        signal_status = exc.code
+        anomaly_reason = anomaly_reason or "turn_failed"
+    except Exception as exc:
+        anomaly_reason = anomaly_reason or "turn_failed"
         remember_stderr(error_summary(exc))
     finally:
         finished_ts = time.monotonic()
-        sel.close()
+        needs_cleanup = bool(anomaly_reason) or rc != 0
+        if needs_cleanup:
+            cleanup_group()
 
     if sid_out_file and session_id and anomaly_reason != "session_id_mismatch":
         try:
@@ -486,22 +506,21 @@ def main():
         except OSError:
             pass
 
-    if anomaly_reason:
-        if not _terminate_process_group(proc):
-            remember_stderr(residual_group)
-        rc = proc.poll()
-    else:
-        rc = proc.wait()
-        if initial_sid and not session_id and not rc:
-            anomaly_reason = "session_id_unconfirmed"
-    if anomaly_reason not in ("compaction_escalation", "session_id_mismatch"):
+    if signal_status is None and anomaly_reason not in ("compaction_escalation", "session_id_mismatch"):
         try:
             check_rollout_heartbeat()
         except CompactionEscalation:
             anomaly_reason = "compaction_escalation"
-        except (OSError, ValueError) as exc:
+        except SystemExit as exc:
+            signal_status = exc.code
+            anomaly_reason = anomaly_reason or "turn_failed"
+        except Exception as exc:
             anomaly_reason = anomaly_reason or "turn_failed"
             remember_stderr(error_summary(exc))
+        finally:
+            if anomaly_reason and not needs_cleanup:
+                cleanup_group()
+
     metrics = {
         **measured.result(start_ts, finished_ts),
         "rollout": rollout_path,
@@ -515,6 +534,8 @@ def main():
         details = b"\n".join(part for part in (*stderr_details, upstream_detail) if part)
         metrics["error_detail"] = details.decode("utf-8", "ignore")
     write_json(metrics_path, metrics)
+    if signal_status is not None:
+        return signal_status
     if anomaly_reason == "compaction_escalation":
         return COMPACTION_ESCALATION
     return 75 if anomaly_reason else rc
