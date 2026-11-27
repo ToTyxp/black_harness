@@ -115,13 +115,18 @@ class AdaptersTests(unittest.TestCase):
         self.home = root / "home"
         self.req = adapters.TurnRequest("codex", "sol", str(self.wt), str(self.repo), "do work")
         self.preflight = self.enterContext(patch.object(adapters, "_codex_executable", return_value="/test/codex"))
-        self.gateway = self.enterContext(patch.object(adapters, "_gateway_preflight", return_value={"bridge_port": 1}))
+        self.enterContext(patch.dict(os.environ, {
+            "BBX_PROXY_HOST": defaults.DEFAULT_BBX_PROXY_HOST,
+            "BBX_PROXY_PORT": str(defaults.DEFAULT_BBX_PROXY_PORT),
+            "BBX_PROXY_TCP_TIMEOUT_MS": str(defaults.DEFAULT_PROXY_TCP_TIMEOUT_MS),
+        }))
+        self.proxy_connect = self.enterContext(patch.object(adapters.socket, "create_connection"))
         self.enterContext(patch.object(adapters, "get_config_dir", return_value=str(self.config)))
         self.prepare = self.enterContext(patch.object(adapters, "prepare_home", return_value=self.home))
         self.pool = self.enterContext(patch.object(adapters.bbx_codex_pool, "run_request"))
         self.record = self.enterContext(patch.object(adapters, "record"))
 
-    def test_default_backend_uses_gateway_home_schema_and_turn_metrics(self):
+    def test_default_backend_uses_proxy_home_schema_and_turn_metrics(self):
         self.pool.return_value = {"status": 0, "session_id": SESSION, "final": json.dumps(RECEIPT),
                                   "metrics": {"tok_per_sec": 17}, "rollout": "rollout"}
         turn = adapters.run_turn(self.req)
@@ -131,6 +136,9 @@ class AdaptersTests(unittest.TestCase):
         self.assertEqual((config, binary, home), (self.config, "/test/codex", self.home))
         self.assertIs(request["output_schema"], adapters.WORKER_RECEIPT_SCHEMA)
         self.prepare.assert_called_once()
+        self.assertEqual(self.prepare.call_args.args[-1], {
+            "bind_host": defaults.DEFAULT_BBX_PROXY_HOST, "proxy_port": defaults.DEFAULT_BBX_PROXY_PORT,
+        })
         self.assertEqual(self.record.call_args.args[:2], ("sol_worker_run", 0))
         self.assertEqual(self.record.call_args.args[4], "rollout")
         for speed in (17, 42):
@@ -394,7 +402,7 @@ Path(output).write_text(receipt)
         with (patch.object(adapters, "probe_status", return_value={"running": False}),
               patch.object(adapters, "summarize_probe_stats", return_value={"samples": 2})):
             result = adapters.probe_backend(include_stats=True)
-        self.assertEqual(result["health"], {"cli": True, "gateway": True})
+        self.assertEqual(result["health"], {"cli": True, "proxy": True})
         self.assertEqual(result["samples"], 2)
         self.assertEqual(self.record.call_args.args[0], "pool_probe")
 
@@ -419,7 +427,7 @@ Path(output).write_text(receipt)
             self.assertTrue(adapters.run_review(
                 backend="codex", repo_dir=str(linked), prompt_text="review", readonly=True,
             ).ok)
-            self.gateway.side_effect = adapters._PreflightError("no_eligible_gateway", "Gateway unavailable")
+            self.proxy_connect.side_effect = ConnectionRefusedError("Proxy unavailable")
             failed = adapters.run_turn(self.req)
 
         events = [json.loads(line) for path in (log_dir / "events").glob("*.jsonl")
@@ -433,7 +441,7 @@ Path(output).write_text(receipt)
                 self.assertEqual(event["local_only"]["workspace"], str(workspace))
                 if event["exit_code"]:
                     self.assertEqual(event["event_id"], failed.preflight_event_id)
-        self.assertEqual((failed.phase, failed.reason), ("preflight", "no_eligible_gateway"))
+        self.assertEqual((failed.phase, failed.reason), ("preflight", "proxy_port_unreachable"))
 
 
 class ExecSupervisorTests(unittest.TestCase):
@@ -740,7 +748,7 @@ class PreflightTests(unittest.TestCase):
         wt.mkdir()
         seen_paths = []
 
-        def fake_prepare(config, source, executable, gateway):
+        def fake_prepare(config, source, executable, proxy):
             self.assertEqual(executable, str(target))
             seen_paths.append(os.environ.get("PATH", "").split(os.pathsep))
             return root / "home"
@@ -751,7 +759,7 @@ class PreflightTests(unittest.TestCase):
             return {"status": 0, "session_id": SESSION, "final": json.dumps(RECEIPT)}
 
         with (patch.dict(os.environ, {"PATH": os.defpath, "CODEX_BIN": str(shim)}, clear=True),
-              patch.object(adapters, "_gateway_preflight", return_value={"bridge_port": 1}),
+              patch.object(adapters.socket, "create_connection"),
               patch.object(adapters, "get_config_dir", return_value=str(root / "config")),
               patch.object(adapters, "prepare_home", side_effect=fake_prepare),
               patch.object(adapters.bbx_codex_pool, "run_request", side_effect=fake_pool),
@@ -765,19 +773,45 @@ class PreflightTests(unittest.TestCase):
             self.assertIn(str(target.parent), entries)
             self.assertIn(str(shim_dir), entries)
 
-    def test_gateway_parses_pretty_json_and_json_after_diagnostics(self):
-        gateway = {"ok": True, "bind_host": "localhost", "bridge_port": 9876}
-        for output in (json.dumps(gateway, indent=2), "startup notice\n" + json.dumps(gateway) + "\n\n"):
-            with self.subTest(output=output), patch.object(adapters.subprocess, "run",
-                    return_value=subprocess.CompletedProcess([], 0, stdout=output, stderr="")):
-                self.assertEqual(adapters._gateway_preflight(), gateway)
 
-        error = {"ok": False, "error_code": "no_eligible_gateway", "error": "temporary outage"}
-        with patch.object(adapters.subprocess, "run", return_value=subprocess.CompletedProcess(
-                [], 75, stdout="{}", stderr="startup notice\n" + json.dumps(error))):
-            with self.assertRaises(adapters._PreflightError) as err:
-                adapters._gateway_preflight()
-        self.assertEqual((err.exception.reason, str(err.exception)), ("no_eligible_gateway", "temporary outage"))
+class ProxyPreflightTests(unittest.TestCase):
+    def test_uses_default_endpoint_and_closes_connection(self):
+        with (patch.dict(os.environ, clear=True),
+              patch.object(adapters.socket, "create_connection") as connect):
+            self.assertEqual(adapters._proxy_preflight(), {
+                "bind_host": defaults.DEFAULT_BBX_PROXY_HOST, "proxy_port": defaults.DEFAULT_BBX_PROXY_PORT,
+            })
+        connect.assert_called_once_with(
+            (defaults.DEFAULT_BBX_PROXY_HOST, defaults.DEFAULT_BBX_PROXY_PORT),
+            timeout=defaults.DEFAULT_PROXY_TCP_TIMEOUT_MS / 1000,
+        )
+        connect.return_value.__exit__.assert_called_once_with(None, None, None)
+
+    def test_uses_ipv6_overrides_and_minimum_probe_timeout(self):
+        with (patch.dict(os.environ, BBX_PROXY_HOST=" [::1] ", BBX_PROXY_PORT="65535", BBX_PROXY_TCP_TIMEOUT_MS="1"),
+              patch.object(adapters.socket, "create_connection") as connect):
+            self.assertEqual(adapters._proxy_preflight(), {"bind_host": "::1", "proxy_port": 65535})
+        connect.assert_called_once_with(("::1", 65535), timeout=0.05)
+
+    def test_rejects_invalid_proxy_config_before_connecting(self):
+        for key, value in (("BBX_PROXY_HOST", "localhost"), ("BBX_PROXY_HOST", "0.0.0.0"),
+                           ("BBX_PROXY_PORT", "0"), ("BBX_PROXY_PORT", "65536"), ("BBX_PROXY_PORT", "one"),
+                           ("BBX_PROXY_TCP_TIMEOUT_MS", "0"), ("BBX_PROXY_TCP_TIMEOUT_MS", "0.5"),
+                           ("BBX_PROXY_TCP_TIMEOUT_MS", "1" + "0" * 400)):
+            with (self.subTest(key=key, value=value), patch.dict(os.environ, {key: value}, clear=True),
+                  patch.object(adapters.socket, "create_connection") as connect,
+                  self.assertRaises(adapters._PreflightError) as err):
+                adapters._proxy_preflight()
+            self.assertEqual((err.exception.reason, err.exception.exit_code), ("invalid_proxy_config", 75))
+            connect.assert_not_called()
+
+    def test_unreachable_port_returns_retryable_preflight_error(self):
+        with (patch.dict(os.environ, clear=True),
+              patch.object(adapters.socket, "create_connection", side_effect=TimeoutError("timed out")),
+              self.assertRaises(adapters._PreflightError) as err):
+            adapters._proxy_preflight()
+        self.assertEqual((err.exception.reason, err.exception.exit_code), ("proxy_port_unreachable", 75))
+        self.assertIn("timed out", str(err.exception))
 
 
 class LedgerFixture:
@@ -1103,7 +1137,7 @@ class EngineTests(unittest.TestCase):
 
     def test_failed_turns_preserve_backend_diagnostics_without_host_checks(self):
         self.init({"slice_id": "orders", "spec": SPEC})
-        for status, phase, reason in ((75, "preflight", "no_eligible_gateway"),
+        for status, phase, reason in ((75, "preflight", "proxy_port_unreachable"),
                                       (74, "turn", "session_busy"), (70, "receipt", "receipt_invalid")):
             with self.subTest(reason=reason):
                 self.turn.return_value = adapters.TurnResult(
@@ -1142,12 +1176,12 @@ class EngineTests(unittest.TestCase):
         self.audit.reset_mock()
         self.verify.reset_mock()
         self.turn.return_value = adapters.TurnResult(
-            False, 75, "codex", "opaque-session", phase="preflight", reason="gateway_preflight_failed",
-            detail="gateway unreachable",
+            False, 75, "codex", "opaque-session", phase="preflight", reason="proxy_port_unreachable",
+            detail="proxy unreachable",
         )
         result = self.cli("run", RUN_ID, "orders", "--continue", "--auto-stage", ok=False)
         self.assertEqual((result["phase"], result["reason"], result["head_sha"], result["session_id"]),
-                         ("preflight", "gateway_preflight_failed", TIP, "opaque-session"))
+                         ("preflight", "proxy_port_unreachable", TIP, "opaque-session"))
         self.audit.assert_not_called()
         self.verify.assert_not_called()
         self.pin.assert_not_called()
@@ -1860,8 +1894,7 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(self.cli("gc", ok=False)["reason"], "UNEXPECTED_EXIT")
 
 
-GW_LABEL = "com.codex-blackbox.net-gateway"
-TIMER_LABEL = "com.gemini-codex.triage-mailer"
+TIMER_LABEL = defaults.TRIAGE_TIMER_LAUNCHD_LABEL
 
 RELEASE_HELPERS = '''
 import fcntl
@@ -1896,23 +1929,6 @@ POOL_SCRIPT = RELEASE_HELPERS + '''
 record("drain", args=sys.argv[1:], link=os.readlink(root / "active") if (root / "active").is_symlink() else None)
 if sys.argv[1:3] != ["stop", "--wait"] or os.environ.get("PUBLISH_FAIL") == "drain":
     sys.exit(75)
-'''
-
-GATEWAY_SCRIPT = RELEASE_HELPERS + '''
-install(sys.argv[sys.argv.index("--label") + 1], Path(sys.argv[sys.argv.index("--plist-dir") + 1]), "gateway")
-'''
-
-GATEWAY_REFRESH_SCRIPT = RELEASE_HELPERS + '''
-from runpy import run_path
-
-gateway = run_path(os.environ["PUBLISH_GATEWAY_IMPL"])
-launchd_bind_arguments = gateway["launchd_bind_arguments"]
-
-def main(argv):
-    args = gateway["build_arg_parser"]().parse_args(argv)
-    install(args.label, Path(args.plist_dir), "gateway", script_path=args.script_path, host=args.host,
-            desktop_port=args.desktop_port, bridge_port=args.bridge_port)
-    return 0
 '''
 
 TIMER_SCRIPT = RELEASE_HELPERS + '''
@@ -1973,7 +1989,6 @@ class PublisherTests(unittest.TestCase):
         launchctl.chmod(0o700)
         self.env = dict(os.environ, PATH=f"{self.root}{os.pathsep}{os.environ['PATH']}",
                         PUBLISH_FIXTURE=str(self.root), TMPDIR=str(self.root), BBX_RELEASE_DRAIN_SEC="30",
-                        PUBLISH_GATEWAY_IMPL=str(ROOT / "plugin/scripts/codex_net_gateway.py"),
                         CODEX_BLACKBOX_CONFIG_DIR=str(self.config))
         self.env.pop("BBX_RELEASE_LOCK_FD", None)
         control = self.root / "control"
@@ -1981,7 +1996,6 @@ class PublisherTests(unittest.TestCase):
         shutil.copytree(ROOT / "plugin" / "guards", control / "plugin" / "guards")
         scripts = control / "plugin" / "scripts"
         scripts.mkdir()
-        (scripts / "codex_net_gateway.py").write_text(GATEWAY_REFRESH_SCRIPT, encoding="utf-8")
         (scripts / "triage_mailer.py").symlink_to(ROOT / "plugin/scripts/triage_mailer.py")
 
     @staticmethod
@@ -2004,7 +2018,6 @@ class PublisherTests(unittest.TestCase):
         for rule in RELEASE_RULE_FILES:
             (path / "rules" / rule).touch()
         for name, script in (("runtime/bbx_codex_pool.py", POOL_SCRIPT),
-                             ("scripts/codex_net_gateway.py", GATEWAY_SCRIPT),
                              ("scripts/triage_mailer.py", TIMER_SCRIPT)):
             (path / name).write_text(script, encoding="utf-8")
         for entry in [*path.rglob("*"), path]:
@@ -2043,18 +2056,16 @@ class PublisherTests(unittest.TestCase):
         path = self.root / "events.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    def launch_state(self, label, *, loaded):
-        path = self.plists / (label + ".plist")
-        if label == TIMER_LABEL:
-            path.write_bytes(plistlib.dumps({
-                "Label": label, "StartInterval": 413, "RunAtLoad": False,
-                "ProgramArguments": ["/usr/bin/python3", "-B", str(self.old / "scripts/triage_mailer.py"), "--run-once"],
-                "EnvironmentVariables": {"PATH": "/usr/bin", "ALERT_COOLDOWN_SEC": "42"},
-            }))
-        else:
-            path.write_text("old:" + label, encoding="utf-8")
+    def timer_state(self, *, loaded):
+        path = self.plists / (TIMER_LABEL + ".plist")
+        path.write_bytes(plistlib.dumps({
+            "Label": TIMER_LABEL, "StartInterval": 413, "RunAtLoad": False,
+            "ProgramArguments": ["/usr/bin/python3", "-B", str(self.old / "scripts/triage_mailer.py"), "--run-once"],
+            "EnvironmentVariables": {"PATH": "/usr/bin", "ALERT_COOLDOWN_SEC": "42"},
+        }))
         if loaded:
-            (self.loaded / label).touch()
+            (self.loaded / TIMER_LABEL).touch()
+        return path
 
     def publish(self, *args, fail="", script=None, drain_sec="30"):
         return subprocess.run(["sh", str(script or self.script), "--releases-root", str(self.releases),
@@ -2087,12 +2098,11 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(self.events()[0], {"step": "drain", "release": TIP, "args": ["stop", "--wait", "30"],
                                             "link": self.previous_link})
 
-    def test_transaction_rolls_back_gateway_triage_and_timer_failures(self):
-        self.launch_state(GW_LABEL, loaded=True)
-        self.launch_state(TIMER_LABEL, loaded=True)
-        originals = {path: path.read_bytes() for path in self.plists.iterdir()}
+    def test_transaction_rolls_back_triage_and_timer_failures(self):
+        path = self.timer_state(loaded=True)
+        original = path.read_bytes()
         self.env["PUBLISH_CHECK_LOCK"] = "1"
-        for step, code in (("gateway", 74), ("triage", 76), ("timer", 77)):
+        for step, code in (("triage", 76), ("timer", 77)):
             with self.subTest(step=step):
                 result = self.publish("--rollback", TIP, fail=step)
                 self.assertEqual(result.returncode, code, result.stderr)
@@ -2100,47 +2110,35 @@ class PublisherTests(unittest.TestCase):
                 self.assertNotIn("PUBLISHED_SNAPSHOT", result.stdout)
                 self.assertEqual(list(self.root.glob("pub-rollback.*")), [])
                 self.assertEqual(os.readlink(self.link), self.previous_link)
-                for label in (GW_LABEL, TIMER_LABEL):
-                    path = self.plists / (label + ".plist")
-                    self.assertEqual(path.read_bytes(), originals[path])
-                    self.assertTrue((self.loaded / label).is_file())
+                self.assertEqual(path.read_bytes(), original)
+                self.assertTrue((self.loaded / TIMER_LABEL).is_file())
 
-    def test_failed_gateway_restore_retains_private_backup_and_original_exit_code(self):
-        self.launch_state(GW_LABEL, loaded=True)
-        self.launch_state(TIMER_LABEL, loaded=True)
-        originals = {path.name: path.read_bytes() for path in self.plists.iterdir()}
-        self.env["PUBLISH_FAIL_RESTORE"] = GW_LABEL
+    def test_failed_timer_restore_retains_private_backup_and_original_exit_code(self):
+        path = self.timer_state(loaded=True)
+        original = path.read_bytes()
+        self.env["PUBLISH_FAIL_RESTORE"] = TIMER_LABEL
 
         result = self.publish("--rollback", TIP, fail="timer")
         self.assertEqual(result.returncode, 77, result.stderr)
-        self.assertIn(f"PUBLISH_ROLLBACK_FAILED: {GW_LABEL}", result.stderr)
+        self.assertIn(f"PUBLISH_ROLLBACK_FAILED: {TIMER_LABEL}", result.stderr)
         backup, = self.root.glob("pub-rollback.*")
         self.assertIn(f"PUBLISH_ROLLBACK_BACKUP={backup}\n", result.stderr)
         self.assertEqual(backup.stat().st_mode & 0o777, 0o700)
-        for name, original in originals.items():
-            self.assertEqual((backup / name).read_bytes(), original)
+        self.assertEqual((backup / path.name).read_bytes(), original)
         self.assertEqual(os.readlink(self.link), self.previous_link)
-        self.assertTrue((self.loaded / TIMER_LABEL).is_file())
-        self.assertFalse((self.loaded / GW_LABEL).exists())
+        self.assertFalse((self.loaded / TIMER_LABEL).exists())
 
-    def test_loaded_gateway_refresh_passes_saved_bind_options_for_legacy_target(self):
-        self.launch_state(GW_LABEL, loaded=True)
-        path = self.plists / (GW_LABEL + ".plist")
-        path.write_bytes(plistlib.dumps({
-            "ProgramArguments": ["/usr/bin/python3", "-B", "codex_net_gateway.py", "serve",
-                                 "--host", "[::1]", "--desktop-port", "28890", "--bridge-port=28891"],
-        }, fmt=plistlib.FMT_BINARY))
-
+    def test_rollback_ignores_loaded_legacy_gateway(self):
+        loaded = self.loaded / "com.codex-blackbox.net-gateway"
+        loaded.touch()
         result = self.publish("--rollback", TIP)
         self.assertEqual(result.returncode, 0, result.stderr)
-        _, gateway, _ = self.events()
-        self.assertEqual(gateway["step"], "gateway")
-        self.assertEqual(gateway["script_path"], str(self.link / "scripts/codex_net_gateway.py"))
-        self.assertEqual((gateway["host"], gateway["desktop_port"], gateway["bridge_port"]), ("::1", 28890, 28891))
+        self.assertEqual(self.link.resolve(), self.new)
+        self.assertEqual([row["step"] for row in self.events()], ["drain", "triage"])
+        self.assertTrue(loaded.is_file())
 
     def test_rollback_updates_loaded_timer_entry_under_pool_launch_lock(self):
-        self.launch_state(TIMER_LABEL, loaded=True)
-        path = self.plists / (TIMER_LABEL + ".plist")
+        path = self.timer_state(loaded=True)
         expected = plistlib.loads(path.read_bytes())
         expected["ProgramArguments"][2] = str(self.link / "scripts/triage_mailer.py")
         self.env["PUBLISH_CHECK_LOCK"] = "1"
@@ -2150,8 +2148,7 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual([row["step"] for row in self.events()], ["drain", "triage", "bootstrap"])
 
     def test_timer_install_replaces_loaded_interval_and_environment(self):
-        self.launch_state(TIMER_LABEL, loaded=True)
-        path = self.plists / (TIMER_LABEL + ".plist")
+        path = self.timer_state(loaded=True)
         script = ROOT / "plugin/scripts/triage_mailer.py"
         log_dir = str(self.root / "override-logs")
         result = subprocess.run(
@@ -2169,19 +2166,23 @@ class PublisherTests(unittest.TestCase):
 
     def test_rollback_restores_existing_unloaded_plist_and_removes_first_link(self):
         self.link.unlink()
-        self.launch_state(GW_LABEL, loaded=False)
-        result = self.publish("--rollback", TIP, "--enable-gateway", fail="triage")
-        self.assertEqual(result.returncode, 76, result.stderr)
+        path = self.timer_state(loaded=False)
+        original = path.read_bytes()
+        result = self.publish("--rollback", TIP, "--enable-timer", fail="timer")
+        self.assertEqual(result.returncode, 77, result.stderr)
         self.assertFalse(self.link.is_symlink())
-        self.assertEqual((self.plists / (GW_LABEL + ".plist")).read_text(), "old:" + GW_LABEL)
-        self.assertFalse((self.loaded / GW_LABEL).exists())
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse((self.loaded / TIMER_LABEL).exists())
 
     def test_drain_failure_leaves_link_and_services_as_they_were(self):
-        self.launch_state(GW_LABEL, loaded=True)
+        path = self.timer_state(loaded=True)
+        original = path.read_bytes()
         result = self.publish("--rollback", TIP, fail="drain")
         self.assertEqual(result.returncode, 75, result.stderr)
         self.assertEqual(os.readlink(self.link), self.previous_link)
         self.assertEqual([row["step"] for row in self.events()], ["drain"])
+        self.assertEqual(path.read_bytes(), original)
+        self.assertTrue((self.loaded / TIMER_LABEL).is_file())
         self.assertNotIn("PUBLISHED_SNAPSHOT", result.stdout)
         self.assertEqual(self.publish("--rollback", TIP, drain_sec="0").returncode, 64)
         self.assertEqual(len(self.events()), 1)

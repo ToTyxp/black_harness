@@ -5,6 +5,7 @@ import argparse
 import asyncio
 from contextlib import suppress
 from contextvars import ContextVar
+from hashlib import sha256
 import hmac
 import json
 import os
@@ -19,7 +20,7 @@ import sys
 import tempfile
 import time
 
-from bbx_pool_home import get_config_dir, lock_file, read_json, write_json
+from bbx_pool_home import HOME_LOCK, get_config_dir, lock_file, read_json, write_json
 from bbx_pool_policy import COMPACTION_ESCALATION, CompactionEscalation
 from bbx_pool_rpc import AppServer, MESSAGE_LIMIT, RpcError, STDERR_LOG, error_summary, spawn_parent, write_stderr_log
 from bbx_pool_turn import ITEM_EVENTS, Turn, event_params, role_settings, watchdog_limits
@@ -188,9 +189,12 @@ def _start_locked(config, executable, home):
             # Older brokers only recorded this identity in the state file. Keep the
             # stored path as written in case a symlink now points to a different binary.
             previous_executable = _read_state(config / STATE).get("codex")
-        if (not stale and previous_executable in (None, executable)
-                and (status["config_revision"] == config_revision(home) or status["active_turns"])):
-            return True
+        if not stale and previous_executable in (None, executable):
+            if status.get("proxy_digest") not in (None, proxy_digest(home)):
+                if status["active_turns"]:
+                    raise PoolDraining("The Codex pool proxy endpoint changed while turns are active")
+            elif status["config_revision"] == config_revision(home) or status["active_turns"]:
+                return True
         control(config, "stop")
         if not wait_for_exit(config, STARTUP_SEC):
             if stale:
@@ -225,6 +229,13 @@ def _start_locked(config, executable, home):
 
 def config_revision(home):
     return [(home / name).stat().st_mtime_ns for name in (".env", "config.toml", "catalog_sanitized.json")]
+
+
+def proxy_digest(home):
+    try:
+        return sha256((home / ".env").read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return ""
 
 
 def wait_for_exit(config, timeout):
@@ -269,6 +280,7 @@ class Broker:
         self.token = secrets.token_urlsafe(32)
         self.idle = float(os.environ.get("BBX_POOL_IDLE_SEC", DEFAULT_POOL_IDLE_SEC))
         self.revision = config_revision(home)
+        self.proxy_digest = ""
         self.last_activity = time.monotonic()
         self.active = 0
         self.turns = set()
@@ -286,7 +298,7 @@ class Broker:
                     self.request_stop()
                 response = {"running": True, "active_turns": self.active, "stopping": self.stopping,
                             "pid": os.getpid(), "config_revision": self.revision, "snapshot_root": SNAPSHOT_ROOT,
-                            "codex": self.executable,
+                            "codex": self.executable, "proxy_digest": self.proxy_digest,
                             "live_turns": [turn.snapshot() for turn in list(self.turns)]}
             elif action == "run" and request.get("snapshot_root", SNAPSHOT_ROOT) != SNAPSHOT_ROOT:
                 response = _retry_response(PoolSnapshotStale("The request belongs to a different plugin snapshot"))
@@ -371,7 +383,10 @@ class Broker:
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, self.request_stop)
         try:
-            await self.rpc.start(self.executable, self.home)
+            # Keep the digest tied to the environment read by the app-server startup.
+            with lock_file(self.config / HOME_LOCK):
+                self.proxy_digest = proxy_digest(self.home)
+                await self.rpc.start(self.executable, self.home)
             async with await asyncio.start_unix_server(self.session, path, limit=MESSAGE_LIMIT):
                 path.chmod(0o600)
                 write_json(state_path, {"socket_path": str(path), "pid": os.getpid(),

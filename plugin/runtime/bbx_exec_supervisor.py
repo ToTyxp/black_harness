@@ -20,7 +20,6 @@ from guards.policy import review_sandbox_cwd
 
 RUNTIME = Path(__file__).resolve().parent
 
-WS_ERR_PAT = re.compile(r"failed to connect to Responses WebSocket", re.I)
 SESS_PAT = re.compile(r"^session id:\s*(.*)$", re.I)
 ERROR_DETAIL_LIMIT = 2 * 1024
 STDERR_LINES = 4
@@ -155,7 +154,7 @@ def _run_fallback(args, home, config, readonly, overrides):
     )
     result = subprocess.run(
         [sys.executable, "-B", str(RUNTIME / "bbx_exec_supervisor.py"), str(args.prompt), args.cwd, str(args.sid_out),
-         str(RUNTIME.parent / "scripts" / "codex_net_gateway.py"), *command],
+         *command],
         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     measured_data = read_json(measured, {})
@@ -263,8 +262,7 @@ def main():
     prompt_file = sys.argv[1]
     run_cwd = sys.argv[2]
     sid_out_file = sys.argv[3]
-    gateway_py = sys.argv[4]
-    cmd = sys.argv[5:]
+    cmd = sys.argv[4:]
 
     limits = watchdog_limits()
     supervisor_cfg_dir = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "")
@@ -303,7 +301,6 @@ def main():
     start_ts = time.monotonic()
     last_progress_ts = start_ts
     consec_net_errs = 0
-    ws_degrade_reported = False
     prev_rollout_size = rollout_offset if rollout_path else -1
     bufs = {"stdout": b"", "stderr": b""}
     stderr_details = deque(maxlen=STDERR_LINES)
@@ -324,25 +321,6 @@ def main():
 
     def _on_term_signal(signum, _frame):
         raise SystemExit(128 + signum)
-
-    def report_ws_degraded() -> None:
-        nonlocal ws_degrade_reported
-        if ws_degrade_reported or not os.path.isfile(gateway_py):
-            return
-        ws_degrade_reported = True
-        try:
-            fb_env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": os.path.expanduser("~")}
-            if supervisor_cfg_dir:
-                fb_env["CODEX_BLACKBOX_CONFIG_DIR"] = supervisor_cfg_dir
-            subprocess.Popen(
-                [sys.executable, "-B", gateway_py, "mark-ws-degraded"],
-                env=fb_env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except Exception:
-            pass
 
     def check_rollout_heartbeat() -> None:
         nonlocal rollout_path, prev_rollout_size, last_progress_ts, rollout_offset
@@ -420,8 +398,6 @@ def main():
 
         if is_network_error(error, info):
             consec_net_errs += 1
-            if WS_ERR_PAT.search(error):
-                report_ws_degraded()
             return
         if line.strip():
             consec_net_errs = 0

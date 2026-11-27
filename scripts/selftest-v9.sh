@@ -6,7 +6,6 @@ repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 TEST_PATTERNS=(
   'test_v9*.py'
   'test_v71_pool_and_probes.py'
-  'test_gateway_and_switcher.py'
   'test_v8*.py'
   'test_atlas_*.py'
 )
@@ -68,7 +67,7 @@ unset BBX_RELEASE_LOCK_FD
 
 printf 'Candidate snapshot %s\n' "$target"
 git -C "$repo" archive "$target:plugin" | tar -xf - -C "$fixture/plugin"
-git -C "$repo" archive "$target" scripts/publish-plugin-release.sh scripts/install-desktop-switcher.sh scripts/bbx_capture | tar -xf - -C "$fixture"
+git -C "$repo" archive "$target" scripts/publish-plugin-release.sh scripts/bbx_capture | tar -xf - -C "$fixture"
 for pattern in "${TEST_PATTERNS[@]}"; do
   cp "$repo"/tests/$pattern "$fixture/tests/"
 done
@@ -136,7 +135,7 @@ PATH="$scratch/bin:$PATH" "${publish[@]}" --rollback "$target"
 [[ $(readlink "$link") == "$snapshot" ]]
 assert_snapshot "$snapshot"
 
-printf 'Run lifecycle, Seatbelt, V9 contract, pool, gateway and alert tests\n'
+printf 'Run lifecycle, Seatbelt, V9 contract, pool, and alert tests\n'
 cd "$fixture"
 status=0
 if [[ $(uname -s) != Darwin || ! -x /usr/bin/sandbox-exec ]]; then

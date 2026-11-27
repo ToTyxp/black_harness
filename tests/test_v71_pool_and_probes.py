@@ -26,12 +26,13 @@ import bbx_codex_pool
 from bbx_exec_supervisor import _ExecMetrics
 from bbx_hook_events import classify_bridge_outcome, classify_post_tool
 from bbx_pool_bridge import record
-from bbx_pool_home import CACHE_MAX_AGE, lock_file, prepare_home, worker_tmpdir
+from bbx_pool_home import CACHE_MAX_AGE, clean_loopback_proxy_env, lock_file, prepare_home, worker_tmpdir
 from bbx_pool_policy import SessionState, session_busy_lock
 from bbx_pool_rpc import AppServer
 from bbx_pool_turn import Turn
 from guards.defaults import (
-    DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_MAX_CONSEC_NET_ERRS, DEFAULT_MAX_WALL_SEC, DEFAULT_TOOL_MAX_SEC,
+    DEFAULT_BBX_PROXY_HOST, DEFAULT_BBX_PROXY_PORT, DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_MAX_CONSEC_NET_ERRS,
+    DEFAULT_MAX_WALL_SEC, DEFAULT_PROXY_TCP_TIMEOUT_MS, DEFAULT_TOOL_MAX_SEC,
     RELEASE_EXECUTABLE_FILES, RELEASE_REQUIRED_FILES, RELEASE_RULE_FILES, ROLE_DEFAULTS,
 )
 from guards.policy import BBX_LOG_ROOT, REVIEW_SANDBOX_PREFIX, workspace_log_dir
@@ -193,37 +194,34 @@ fake.exec_fallback = fallback
 sys.exit(fake.main(sys.argv[1:]))
 """
 
-GATEWAY_FIXTURE = """
-import json, os
-from pathlib import Path
-
-root = Path(os.environ["FAKE_ROOT"])
-(root / "gateway-health").touch()
-if (root / "gateway-unhealthy").exists():
-    print(json.dumps({"ok": False, "error": "fixture gateway unavailable"}))
-    raise SystemExit(1)
-print(os.environ["TEST_GATEWAY"])
-"""
-
 ADAPTER_ENTRY = """
+from contextlib import nullcontext
 from dataclasses import asdict
 import json, os, sys
 from pathlib import Path
+from unittest.mock import patch
 
 plugin = Path(os.environ["TEST_PLUGIN"])
 runtime = Path(os.environ["TEST_RUNTIME"])
 sys.path[:0] = [str(runtime), str(plugin), str(plugin / "runtime"), str(plugin / "scripts")]
 import bbx_adapters as adapters
 
-adapters._RUNTIME = runtime  # Route gateway preflight to the offline fixture.
-if sys.argv[1] == "worker":
-    _, tier, cwd, repo, prompt, session = sys.argv[1:]
-    turn = adapters.run_turn(adapters.TurnRequest(
-        "codex", tier, cwd, repo, Path(prompt).read_text(), session or None))
-    print(json.dumps(asdict(turn)))
-else:
-    import bbx
-    sys.exit(bbx.main(sys.argv[1:]))
+def connect_proxy(address, *, timeout):
+    root = Path(os.environ["FAKE_ROOT"])
+    (root / "proxy-health").touch()
+    if (root / "proxy-unhealthy").exists():
+        raise ConnectionRefusedError("Fixture proxy unavailable")
+    return nullcontext()
+
+with patch.object(adapters.socket, "create_connection", side_effect=connect_proxy):
+    if sys.argv[1] == "worker":
+        _, tier, cwd, repo, prompt, session = sys.argv[1:]
+        turn = adapters.run_turn(adapters.TurnRequest(
+            "codex", tier, cwd, repo, Path(prompt).read_text(), session or None))
+        print(json.dumps(asdict(turn)))
+    else:
+        import bbx
+        sys.exit(bbx.main(sys.argv[1:]))
 """
 
 APPROVAL = "item/commandExecution/requestApproval"
@@ -719,6 +717,7 @@ class TestPoolDrain(unittest.IsolatedAsyncioTestCase):
 
             status = await exchange("status")
             self.assertEqual((status["stopping"], status["active_turns"]), (False, 1))
+            self.assertEqual(status["proxy_digest"], "")
             broker.run_turn = AsyncMock()
             replaced = await exchange("run", codex=broker.executable + "-previous")
             self.assertEqual((replaced["status"], replaced["fallback"]), (75, False))
@@ -793,34 +792,26 @@ class TestPoolHome(unittest.TestCase):
                         "bind_host": "127.0.0.1", "bridge_port": 1,
                     }), home)
                 refresh.assert_called_once_with(config, "test-codex", home)
+                self.assertIn("HTTP_PROXY=http://127.0.0.1:1\n", (home / ".env").read_text())
                 self.assertEqual(json.loads((home / "catalog_sanitized.json").read_text()), expected)
 
-    def test_pool_home_import_does_not_load_or_forward_gateway_helper(self):
-        code = '''
-import sys
-sys.path.insert(0, sys.argv[1])
-import bbx_pool_home
-assert "clean_gateway_proxy_env" not in dir(bbx_pool_home)
-assert not hasattr(bbx_pool_home, "clean_gateway_proxy_env")
-assert "codex_net_gateway" not in sys.modules
-'''
-        result = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(RUNTIME)],
-                                capture_output=True, text=True, timeout=5)
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_gateway_builds_proxy_environment(self):
-        from codex_net_gateway import clean_gateway_proxy_env
-
+    def test_loopback_proxy_environment_brackets_ipv6(self):
         port = 12345
         http = f"http://[::1]:{port}"
         socks = f"socks5h://[::1]:{port}"
         bypass = "localhost,127.0.0.1,::1"
-        self.assertEqual(clean_gateway_proxy_env("::1", port), {
+        self.assertEqual(clean_loopback_proxy_env(" [::1] ", port), {
             "HTTP_PROXY": http, "http_proxy": http,
             "HTTPS_PROXY": http, "https_proxy": http,
             "ALL_PROXY": socks, "all_proxy": socks,
             "NO_PROXY": bypass, "no_proxy": bypass,
         })
+
+    def test_loopback_proxy_environment_rejects_invalid_endpoints(self):
+        for host, port in (("localhost", 1), ("192.0.2.1", 1), ("::1%lo0", 1),
+                           ("127.0.0.1", True), ("127.0.0.1", 0), ("127.0.0.1", 65536)):
+            with self.subTest(host=host, port=port), self.assertRaises(ValueError):
+                clean_loopback_proxy_env(host, port)
 
     def test_pool_home_cli_rejects_prepare(self):
         config = self.enterContext(tempfile.TemporaryDirectory())
@@ -912,7 +903,7 @@ class TestExecSupervisorWatchdog(unittest.TestCase):
             env.update(CODEX_HOME=directory, BBX_FALLBACK_METRICS=str(metrics), **limits)
             proc = subprocess.run(
                 [sys.executable, "-B", str(RUNTIME / "bbx_exec_supervisor.py"), str(prompt), directory,
-                 str(root / "sid"), str(root / "gateway"), sys.executable, "-c", program],
+                 str(root / "sid"), sys.executable, "-c", program],
                 env=env, capture_output=True, text=True, timeout=5,
             )
             self.assertTrue(metrics.is_file(), proc.stderr)
@@ -1020,9 +1011,7 @@ class PoolFixture:
             "include_skills_usage_instructions": True, "include_plugin_usage_instructions": True,
             "include_apps_usage_instructions": True, "additional_speed_tiers": ["ultrafast", "fast"],
         }]}))
-        self.gateway = {
-            "bind_host": socket.gethostbyname("localhost"), "bridge_port": 1, "desktop_port": 2, "desktop_mode": "auto",
-        }
+        self.proxy = {"bind_host": DEFAULT_BBX_PROXY_HOST, "proxy_port": DEFAULT_BBX_PROXY_PORT}
         home = self.root / "home"
         home.mkdir()
         self.fake_cli = self.root / "codex"
@@ -1033,7 +1022,8 @@ class PoolFixture:
             TMPDIR=str(self.root), TMPDIR_HOST=str(self.root),
             CODEX_BLACKBOX_CONFIG_DIR=str(self.config), CODEX_BLACKBOX_LOG_DIR=str(self.root / "logs"),
             FAKE_ROOT=str(self.root), CODEX_MAX_WALL_SEC="8", CODEX_IDLE_TIMEOUT_SEC="4",
-            TEST_GATEWAY=json.dumps(self.gateway), TEST_FAKE_CODEX=str(self.fake),
+            BBX_PROXY_HOST=self.proxy["bind_host"], BBX_PROXY_PORT=str(self.proxy["proxy_port"]),
+            BBX_PROXY_TCP_TIMEOUT_MS=str(DEFAULT_PROXY_TCP_TIMEOUT_MS), TEST_FAKE_CODEX=str(self.fake),
         )
         for name in ("BBX_FAKE_SCENARIO", "CODEX_SOL_MODEL", "CODEX_ASTRA_MODEL"):
             self.env.pop(name, None)
@@ -1049,9 +1039,6 @@ class PoolFixture:
                             TEST_FIXTURES=str(Path(__file__).resolve().parent),
                             TEST_POOL_INBOX=str(self.root / "inbox"))
         self.env.update(TEST_PLUGIN=str(PLUGIN), TEST_RUNTIME=str(self.runtime))
-        gateway = self.runtime.parent / "scripts" / "codex_net_gateway.py"
-        gateway.parent.mkdir()
-        gateway.write_text(GATEWAY_FIXTURE)
         subprocess.run(["git", "init", "--quiet", "--template=", str(self.reader_target)],
                        env=self.env, check=True, capture_output=True)
         self.addCleanup(self.stop_pool)
@@ -1231,6 +1218,51 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         self.assertNotEqual(first["pid"], second["pid"])
         self.assertEqual(len(self.rpc("initialize")), 2)
 
+    def test_proxy_change_rejects_new_turn_while_active_and_restarts_when_idle(self):
+        self.assertTrue(self.worker("warm up")["ok"])
+        first = json.loads(self.pool_command("status").stdout)
+        home = self.config / "codex-home"
+        self.assertEqual(first["proxy_digest"], bbx_codex_pool.proxy_digest(home))
+        self.assertTrue(first["proxy_digest"])
+        old_port = self.env["BBX_PROXY_PORT"]
+        new_port = str(int(old_port) + 1)
+        argv = self.command("worker", "sol", self.target, self.host_repo, self.task("paired held"), "")
+        with subprocess.Popen(argv, env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as job:
+            try:
+                log = self.root / "rpc.jsonl"
+                deadline = time.monotonic() + 4
+                while "paired held" not in log.read_text() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertIn("paired held", log.read_text())
+
+                self.env["BBX_PROXY_PORT"] = new_port
+                result = self.worker("new proxy")
+                self.assertEqual((result["exit_code"], result["reason"]), (75, "pool_draining"), result)
+                self.assertIn("proxy endpoint changed", result["detail"])
+                active = json.loads(self.pool_command("status").stdout)
+                self.assertEqual((active["pid"], active["proxy_digest"], active["stopping"]),
+                                 (first["pid"], first["proxy_digest"], False))
+                self.assertNotEqual(active["proxy_digest"], bbx_codex_pool.proxy_digest(home))
+
+                self.env["BBX_PROXY_PORT"] = old_port
+                self.assertTrue(self.worker("paired release")["ok"])
+                output, stderr = job.communicate(timeout=5)
+                self.assertEqual(job.returncode, 0, stderr)
+                self.assertTrue(json.loads(output)["ok"])
+            finally:
+                if job.poll() is None:
+                    job.kill()
+                    job.communicate()
+
+        self.env["BBX_PROXY_PORT"] = new_port
+        restarted = self.worker("new proxy")
+        self.assertTrue(restarted["ok"], restarted)
+        self.assertFalse(restarted["metrics"]["pool_hit"])
+        second = json.loads(self.pool_command("status").stdout)
+        self.assertNotEqual(second["pid"], first["pid"])
+        self.assertEqual(second["proxy_digest"], bbx_codex_pool.proxy_digest(home))
+        self.assertNotEqual(second["proxy_digest"], first["proxy_digest"])
+
     def test_warm_pool_uses_client_models_and_tiers(self):
         self.assertTrue(self.worker("warm up")["ok"])
         self.env.update(CODEX_SOL_MODEL="custom-worker", CODEX_ASTRA_MODEL="custom-sol-preview")
@@ -1308,9 +1340,9 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         old = time.time() - CACHE_MAX_AGE - 60
         os.utime(self.cache, (old, old))
         with patch.dict(os.environ, self.env):
-            home = prepare_home(self.config, self.source, str(self.fake), self.gateway)
+            home = prepare_home(self.config, self.source, str(self.fake), self.proxy)
             stamp = (self.config / "catalog_refresh_attempt").stat().st_mtime_ns
-            prepare_home(self.config, self.source, str(self.fake), self.gateway)
+            prepare_home(self.config, self.source, str(self.fake), self.proxy)
         self.assertEqual((self.config / "catalog_refresh_attempt").stat().st_mtime_ns, stamp)
         deadline = time.monotonic() + 5
         while not (home / "catalog_refreshed.json").exists() and time.monotonic() < deadline:
@@ -1498,23 +1530,23 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
 
     def test_review_delta_probe_stats_checks_health_and_projects_pool(self):
         cold = self.stats()
-        self.assertEqual(cold["health"], {"cli": True, "gateway": True})
+        self.assertEqual(cold["health"], {"cli": True, "proxy": True})
         self.assertEqual(cold["pool"], {"running": False, "stopping": False, "active_turns": 0, "pid": None})
-        self.assertTrue((self.root / "gateway-health").exists())
+        self.assertTrue((self.root / "proxy-health").exists())
         self.assertEqual((self.root / "cli-health").read_text().splitlines(), ["--help"])
         self.assertTrue(self.worker("stream")["ok"])
         warm = self.stats()
         daemon = json.loads(self.pool_command("status").stdout)
         self.assertEqual(warm["pool"], {key: daemon[key] for key in ("running", "stopping", "active_turns", "pid")})
         self.assertNotIn(str(self.root), json.dumps(warm))
-        for name in ("cli-unhealthy", "gateway-unhealthy"):
+        for name in ("cli-unhealthy", "proxy-unhealthy"):
             marker = self.root / name
             marker.touch()
             result = self.invoke("probe", "--stats")
             self.assertEqual(result.returncode, 1, result)
             payload = json.loads(result.stdout)
             self.assertEqual(payload["phase"], "preflight")
-            self.assertEqual(payload["health"], {"cli": name == "gateway-unhealthy", "gateway": False})
+            self.assertEqual(payload["health"], {"cli": name == "proxy-unhealthy", "proxy": False})
             marker.unlink()
 
     def test_executable_review_fallback_uses_selected_model_and_disposable_checkout(self):
@@ -1805,10 +1837,10 @@ class TestWorkerAnomaly(PoolFixture, unittest.TestCase):
         first = self.worker("hello")
         self.assertTrue(first["ok"], first)
         sid = first["session_id"]
-        (self.root / "gateway-unhealthy").touch()
+        (self.root / "proxy-unhealthy").touch()
         result = self.worker("unavailable", sid)
         self.assertEqual((result["phase"], result["exit_code"], result["reason"], result["session_id"]),
-                         ("preflight", 75, "gateway_preflight_failed", sid))
+                         ("preflight", 75, "proxy_port_unreachable", sid))
         self.assertFalse(result["can_retry_salvage"])
         self.assertEqual(len(self.rpc("turn/start")), 1)
 
@@ -1914,7 +1946,6 @@ class TestTelemetryClassification(unittest.TestCase):
             ("env --unset=FOO python3 -B /path/bbx.py run repo r1 s1 --tier astra", "codex_bridge", "astra_worker_run"),
             ('python3 -B bbx.py status repo "recast later"', "worktree", "run_command"),
             ("sh publish-plugin-release.sh", "publish_release", "run_command"),
-            ("python3 -B codex_net_gateway.py status", "codex_net_gateway", "run_command"),
             ("bash worktree.sh recast", "other", "run_command"),
             ("sh /path/codex-bridge.sh run-worker sol", "other", "run_command"),
             ("verify-module.sh orders", "other", "run_command"),

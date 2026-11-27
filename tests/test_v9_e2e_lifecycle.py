@@ -152,7 +152,7 @@ def model_fixture_main(argv):
     if scenario.get("isolated_review"):
         replacements = {
             "_codex_executable": lambda **_: "offline",
-            "_gateway_preflight": dict,
+            "_proxy_preflight": dict,
             "prepare_home": lambda config, *_: config,
             "_dispatch_codex": isolated_review_turn,
         }

@@ -2,6 +2,7 @@
 """Build the isolated Codex environment shared by the pool and exec fallback."""
 
 import fcntl
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,7 @@ DISABLED = (
 )
 PROFILE_WORKER = "bbx_isolated"
 PROFILE_READER = "bbx_readonly"
+HOME_LOCK = ".pool-home.lock"
 
 
 def read_json(path, default=None):
@@ -89,6 +91,30 @@ def sanitized_catalog(catalog):
                 model[key] = False
         result.append(model)
     return {"models": result}
+
+
+def loopback_proxy_host(host: str) -> str:
+    address = ipaddress.ip_address(host.strip().strip("[]"))
+    clean_host = str(address)
+    if not address.is_loopback or "%" in clean_host:
+        raise ValueError("Proxy host must be a literal loopback IP address without a scope ID")
+    return clean_host
+
+
+def clean_loopback_proxy_env(host: str, port: int) -> dict[str, str]:
+    host = loopback_proxy_host(host)
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError("Proxy port must be an integer between 1 and 65535")
+    authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    http = f"http://{authority}"
+    socks = f"socks5h://{authority}"
+    bypass = "localhost,127.0.0.1,::1"
+    return {
+        "HTTP_PROXY": http, "http_proxy": http,
+        "HTTPS_PROXY": http, "https_proxy": http,
+        "ALL_PROXY": socks, "all_proxy": socks,
+        "NO_PROXY": bypass, "no_proxy": bypass,
+    }
 
 
 def child_environment(home, proxy=None):
@@ -179,10 +205,9 @@ def update_text(path, data):
         write_private(path, data)
 
 
-def prepare_home(config_dir, source, executable, gateway):
-    from codex_net_gateway import clean_gateway_proxy_env
-
-    with lock_file(config_dir / ".pool-home.lock"):
+def prepare_home(config_dir, source, executable, proxy):
+    proxy_env = clean_loopback_proxy_env(proxy["bind_host"], int(proxy.get("proxy_port", proxy.get("bridge_port"))))
+    with lock_file(config_dir / HOME_LOCK):
         home = private_dir(config_dir / "codex-home")
         private_dir(home / "sessions")
         for name in ("skills", "memories"):
@@ -205,8 +230,7 @@ def prepare_home(config_dir, source, executable, gateway):
             elif target.is_symlink():
                 target.unlink()
 
-        proxy = clean_gateway_proxy_env(str(gateway["bind_host"]), int(gateway["bridge_port"]))
-        update_text(home / ".env", "".join(f"{key}={value}\n" for key, value in proxy.items()).encode())
+        update_text(home / ".env", "".join(f"{key}={value}\n" for key, value in proxy_env.items()).encode())
         update_text(home / "config.toml", config_text(config_dir).encode())
         source_cache = source / "models_cache.json"
         refreshed = home / "catalog_refreshed.json"

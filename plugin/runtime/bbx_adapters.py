@@ -12,8 +12,8 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
 from threading import RLock
 import time
@@ -23,11 +23,11 @@ import bbx_codex_pool
 import bbx_exec_supervisor
 from bbx_git import review_cow_sandbox
 from bbx_pool_bridge import probe_status, record
-from bbx_pool_home import get_config_dir, prepare_home, read_json, write_json
+from bbx_pool_home import get_config_dir, loopback_proxy_host, prepare_home, read_json, write_json
 from bbx_pool_policy import MAX_SOL_EXTENSIONS, SessionState
 from bbx_pool_turn import ACTIONS, role_settings, watchdog_limits
 from bbx_schema import UUID_RE, workspace_root
-from guards.defaults import DEFAULT_ADAPTER_GATEWAY_BUDGET_MS
+from guards.defaults import DEFAULT_BBX_PROXY_HOST, DEFAULT_BBX_PROXY_PORT, DEFAULT_PROXY_TCP_TIMEOUT_MS
 from telemetry_store import compact_line, summarize_probe_stats
 
 from pathlib import Path
@@ -82,7 +82,6 @@ class TurnResult:
     preflight_event_id: Optional[str] = None
 
 
-_RUNTIME = Path(__file__).resolve().parent
 _WORKER_ROLES = frozenset(("sol", "astra"))
 _CODEX_ENV_LOCK = RLock()
 _CODEX_SHIM_SOURCES: Dict[str, str] = {}
@@ -188,35 +187,22 @@ def _codex_executable(*, resume=False):
     return resolved
 
 
-def _gateway_preflight():
-    budget = os.environ.get("CODEX_GATEWAY_BUDGET_MS", str(DEFAULT_ADAPTER_GATEWAY_BUDGET_MS))
-    script = _RUNTIME.parent / "scripts" / "codex_net_gateway.py"
+def _proxy_preflight():
     try:
-        command = [sys.executable, "-B", str(script), "ensure-running",
-                   "--budget-ms", budget, "--require-ready-port", "bridge"]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=max(1, int(budget) / 1000) + 5)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        raise _PreflightError("gateway_preflight_failed", str(exc)) from exc
-
-    outputs = (result.stderr, result.stdout) if result.returncode else (result.stdout, result.stderr)
-    response = _gateway_response(outputs)
-    if result.returncode or response.get("ok") is False or not {"bind_host", "bridge_port"} <= response.keys():
-        raise _PreflightError(response.get("error_code") or "gateway_preflight_failed",
-                              response.get("error") or result.stderr or result.stdout)
-    return response
-
-
-def _gateway_response(outputs):
-    for output in outputs:
-        if output := output.strip():
-            for candidate in (output, output.rsplit("\n", 1)[-1]):
-                try:
-                    parsed = json.loads(candidate)
-                except ValueError:
-                    continue
-                if isinstance(parsed, dict):
-                    return parsed
-    return {}
+        host = loopback_proxy_host(os.environ.get("BBX_PROXY_HOST", DEFAULT_BBX_PROXY_HOST))
+        port = int(os.environ.get("BBX_PROXY_PORT", str(DEFAULT_BBX_PROXY_PORT)))
+        if not 1 <= port <= 65535:
+            raise ValueError("BBX_PROXY_PORT must be between 1 and 65535")
+        timeout_ms = int(os.environ.get("BBX_PROXY_TCP_TIMEOUT_MS", str(DEFAULT_PROXY_TCP_TIMEOUT_MS)))
+        if timeout_ms <= 0:
+            raise ValueError("BBX_PROXY_TCP_TIMEOUT_MS must be positive")
+        with socket.create_connection((host, port), timeout=max(0.05, timeout_ms / 1000.0)):
+            pass
+    except (ValueError, OverflowError) as exc:
+        raise _PreflightError("invalid_proxy_config", str(exc), 75) from exc
+    except OSError as exc:
+        raise _PreflightError("proxy_port_unreachable", f"Proxy at {host} port {port} is unreachable: {exc}", 75) from exc
+    return {"bind_host": host, "proxy_port": port}
 
 
 def _fallback(executable, home, request):
@@ -334,7 +320,7 @@ def _codex_turn(req, *, worker):
     repo = workspace_root(req.repo)
     try:
         executable = _codex_executable(resume=bool(req.session_id))
-        gateway = _gateway_preflight()
+        proxy = _proxy_preflight()
         config = Path(get_config_dir())
         if role == "reviewer" and req.readonly is None and req.session_id:
             state = read_json(config / "pool-sessions" / f"{req.session_id.lower()}.json", {})
@@ -345,7 +331,7 @@ def _codex_turn(req, *, worker):
         source = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
         search = _codex_path(executable, _CODEX_SHIM_SOURCES.get(executable))
         with _codex_environment(PATH=search):
-            home = prepare_home(config, source, executable, gateway).resolve()
+            home = prepare_home(config, source, executable, proxy).resolve()
     except _PreflightError as exc:
         result = TurnResult(False, exc.exit_code, req.backend, req.session_id, phase="preflight",
                             reason=exc.reason, detail=str(exc))
@@ -446,16 +432,16 @@ def run_review(
 
 
 def probe_backend(backend: str = DEFAULT_BACKEND, *, include_stats: bool = False) -> Dict[str, Any]:
-    """Check CLI, gateway, and warm pool readiness for the backend."""
+    """Check CLI, local proxy, and warm pool readiness for the backend."""
     if backend != DEFAULT_BACKEND:
         return {"ok": False, "backend": backend, "phase": "preflight", "reason": "backend_unsupported"}
     start = time.monotonic()
-    health = {"cli": False, "gateway": False}
+    health = {"cli": False, "proxy": False}
     try:
         _codex_executable()
         health["cli"] = True
-        _gateway_preflight()
-        health["gateway"] = True
+        _proxy_preflight()
+        health["proxy"] = True
         pool = probe_status()
     except _PreflightError as exc:
         event_id = record("pool_probe", exc.exit_code, time.monotonic() - start, raw_diag=exc.reason)

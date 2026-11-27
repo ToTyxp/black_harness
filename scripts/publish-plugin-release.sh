@@ -6,25 +6,22 @@ set -eu
 
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 ENABLE_TIMER=0
-ENABLE_GATEWAY=0
 RELEASES_ROOT="$HOME/.gemini-codex-runs/releases"
 PLUGIN_LINK="$HOME/.gemini/config/plugins/codex-blackbox"
-GW_LABEL=""
 PLIST_DIR="$HOME/Library/LaunchAgents"
 TARGET_B0=""
 ROLLBACK_SHA=""
 
 usage() {
-  echo "Usage: $0 [--enable-gateway] [--enable-timer] [--releases-root <dir>] [--plugin-link <path>] [B0_sha | --rollback <sha>]"
+  echo "Usage: $0 [--enable-timer] [--releases-root <dir>] [--plugin-link <path>] [B0_sha | --rollback <sha>]"
 }
 
 parse_options() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --enable-timer) ENABLE_TIMER=1; shift ;;
-      --enable-gateway) ENABLE_GATEWAY=1; shift ;;
       -h|--help) usage; exit 0 ;;
-      --releases-root|--plugin-link|--gateway-label|--plist-dir|--rollback)
+      --releases-root|--plugin-link|--plist-dir|--rollback)
         if [ "$#" -lt 2 ] || [ -z "$2" ]; then
           usage >&2
           exit 64
@@ -32,7 +29,6 @@ parse_options() {
         case "$1" in
           --releases-root) RELEASES_ROOT="$2" ;;
           --plugin-link) PLUGIN_LINK="$2" ;;
-          --gateway-label) GW_LABEL="$2" ;;
           --plist-dir) PLIST_DIR="$2" ;;
           --rollback)
             [ -z "$ROLLBACK_SHA" ] || { usage >&2; exit 64; }
@@ -122,14 +118,10 @@ from runpy import run_path
 import sys
 
 defaults = run_path(sys.argv[1])
-print(defaults["GATEWAY_LAUNCHD_LABEL"], defaults["TRIAGE_TIMER_LAUNCHD_LABEL"], defaults["DEFAULT_RELEASE_DRAIN_SEC"])
+print(defaults["TRIAGE_TIMER_LAUNCHD_LABEL"], defaults["DEFAULT_RELEASE_DRAIN_SEC"])
 ' "$DEFAULTS_FILE")
-# Parse the three space-separated values without shell temporary files.
-DEFAULT_GW_LABEL=${RELEASE_DEFAULTS%% *}
-RELEASE_DEFAULTS=${RELEASE_DEFAULTS#* }
 TIMER_LABEL=${RELEASE_DEFAULTS% *}
 DEFAULT_DRAIN_SEC=${RELEASE_DEFAULTS##* }
-GW_LABEL="${GW_LABEL:-$DEFAULT_GW_LABEL}"
 DRAIN_SEC="${BBX_RELEASE_DRAIN_SEC:-$DEFAULT_DRAIN_SEC}"
 
 case "$DRAIN_SEC" in
@@ -142,13 +134,6 @@ if ! [ "$DRAIN_SEC" -gt 0 ]; then
   echo "PUBLISH_REJECT: BBX_RELEASE_DRAIN_SEC 必须是正整数" >&2
   exit 64
 fi
-
-case "$GW_LABEL" in
-  ""|.*|*..*|*[!A-Za-z0-9_.-]*|"$TIMER_LABEL")
-    echo "PUBLISH_REJECT: 网关 launchd 标签无效" >&2
-    exit 64
-    ;;
-esac
 
 SNAP_DIR="$RELEASES_REAL/$TARGET_B0"
 if [ -z "$ROLLBACK_SHA" ]; then
@@ -217,7 +202,6 @@ elif actual:
 LAUNCH_DOMAIN="gui/$(id -u)"
 SWAP_STARTED=0
 PUBLISH_DONE=0
-GW_TOUCHED=0
 TIMER_TOUCHED=0
 STAGE_DIR=""
 ROLLBACK_OK=1
@@ -242,22 +226,6 @@ snapshot_agent() {
   if [ -f "$PLIST_DIR/$agent.plist" ]; then
     cp -p "$PLIST_DIR/$agent.plist" "$ROLLBACK_TMP/$agent.plist"
   fi
-}
-
-refresh_gateway() {
-  # Run the current installer against the selected serve script, including older snapshots.
-  python3 -B -c '
-from pathlib import Path
-import sys
-
-scripts, backup, target, label, plist_dir = sys.argv[1:]
-sys.path.insert(0, scripts)
-from codex_net_gateway import launchd_bind_arguments, main
-
-sys.exit(main(["install-agent", "--script-path", target, "--label", label, "--plist-dir", plist_dir,
-               *launchd_bind_arguments(Path(backup))]))
-' "$REPO_ROOT/plugin/scripts" "$ROLLBACK_TMP/$GW_LABEL.plist" \
-    "$PLUGIN_LINK/scripts/codex_net_gateway.py" "$GW_LABEL" "$PLIST_DIR"
 }
 
 restore_agent() {
@@ -292,10 +260,6 @@ rollback_publish() {
       ROLLBACK_OK=0
       echo "PUBLISH_ROLLBACK_FAILED: 插件软链恢复失败" >&2
     fi
-  fi
-  if [ "$GW_TOUCHED" -eq 1 ] && ! restore_agent "$GW_LABEL"; then
-    ROLLBACK_OK=0
-    echo "PUBLISH_ROLLBACK_FAILED: $GW_LABEL 恢复失败" >&2
   fi
   if [ "$TIMER_TOUCHED" -eq 1 ] && ! restore_agent "$TIMER_LABEL"; then
     ROLLBACK_OK=0
@@ -340,7 +304,7 @@ if [ ! -d "$SNAP_DIR" ]; then
   chmod -R a-w "$STAGE_DIR"
   verify_snapshot "$STAGE_DIR" || exit 72
   for script in "$STAGE_DIR"/runtime/*.py "$STAGE_DIR"/runtime/*.sh "$STAGE_DIR"/runtime/hooks/* \
-      "$STAGE_DIR"/scripts/*.py "$STAGE_DIR"/switcher/*.py; do
+      "$STAGE_DIR"/scripts/*.py; do
     if [ -f "$script" ] && [ ! -L "$script" ]; then
       chmod +x "$script"
     fi
@@ -362,7 +326,6 @@ elif [ -e "$PLUGIN_LINK" ]; then
   exit 73
 fi
 
-snapshot_agent "$GW_LABEL" || exit 74
 snapshot_agent "$TIMER_LABEL" || exit 77
 
 if ! python3 -B "$DRAIN_SNAPSHOT/runtime/bbx_codex_pool.py" stop --wait "$DRAIN_SEC" >/dev/null; then
@@ -375,16 +338,6 @@ atomic_swap_symlink "$SNAP_DIR" "$PREV_LINK_TARGET" || exit 73
 if [ "$(readlink "$PLUGIN_LINK")" != "$SNAP_DIR" ]; then
   echo "PUBLISH_REJECT: 插件软链未指向目标快照 ($SNAP_DIR)" >&2
   exit 73
-fi
-
-if [ -f "$ROLLBACK_TMP/$GW_LABEL.loaded" ]; then
-  GW_TOUCHED=1
-  refresh_gateway >&2 || exit 74
-elif [ "$ENABLE_GATEWAY" -eq 1 ]; then
-  GW_TOUCHED=1
-  python3 -B "$PLUGIN_LINK/scripts/codex_net_gateway.py" install-agent \
-    --script-path "$PLUGIN_LINK/scripts/codex_net_gateway.py" \
-    --label "$GW_LABEL" --plist-dir "$PLIST_DIR" >&2 || exit 74
 fi
 
 ENV_FILE=$(python3 -B -c '
@@ -412,9 +365,6 @@ PUBLISH_DONE=1
 echo "PUBLISHED_SNAPSHOT=$SNAP_DIR"
 echo "ACTIVE_PLUGIN_SYMLINK=$PLUGIN_LINK -> $SNAP_DIR"
 echo "TRIAGE_ENV_TEMPLATE=$ENV_FILE"
-if [ "$GW_TOUCHED" -eq 1 ]; then
-  echo "GATEWAY_AGENT_STATUS=ACTIVE ($GW_LABEL)"
-fi
 if [ "$TIMER_TOUCHED" -eq 1 ]; then
   printf 'TIMER_STATUS=%s\n' "$(printf '%s' "$TIMER_OUT" | tr -d '\n')"
 fi
