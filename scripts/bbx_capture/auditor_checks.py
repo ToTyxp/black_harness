@@ -1,6 +1,5 @@
 """Evaluate host, payload, and proxy evidence from rehearsal and local events."""
 
-from .audit_contract import MODE_LIVE_CODEX
 from .auditor_commands import (
     command_parts, command_paths, full_oid, human_command, is_subagent, paths_from, role, sensitive_path, shell_commands,
 )
@@ -209,13 +208,12 @@ def proxy_isolation(ev, check):
                      (port, lambda value: type(value) is int and 1 <= value <= 65535))
 
         closed = data.get("closed_probe")
-        if closed is not None or ev.manifest.get("mode") != MODE_LIVE_CODEX:
-            if closed is not None and not isinstance(closed, dict):
-                check.fail("关闭端口的代理预检证据无效", [frame])
-            check.fields(key, frame, "关闭端口时的 CLI 闭锁或 pool_probe 遥测不符合规程",
-                         *((obj(closed).get(field), expected) for field, expected in CLOSED_PROXY_PROBE.items()),
-                         (obj(closed).get("port"), lambda value: type(value) is int and 1 <= value <= 65535
-                          and value != port))
+        if closed is not None and not isinstance(closed, dict):
+            check.fail("关闭端口的代理预检证据无效", [frame])
+        check.fields(key, frame, "关闭端口时的 CLI 闭锁或 pool_probe 遥测不符合规程",
+                     *((obj(closed).get(field), expected) for field, expected in CLOSED_PROXY_PROBE.items()),
+                     (obj(closed).get("port"), lambda value: type(value) is int and 1 <= value <= 65535
+                      and value != port))
 
         opened = data.get("open_probe")
         if opened is not None and not isinstance(opened, dict):

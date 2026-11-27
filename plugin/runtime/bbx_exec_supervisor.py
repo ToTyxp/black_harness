@@ -149,6 +149,11 @@ def _run_fallback(args, home, config, readonly, overrides):
                CODEX_INITIAL_SESSION_ID=args.session or "", BBX_POOL_FALLBACK_ROLE=args.role,
                BBX_POOL_FALLBACK_READONLY=str(int(readonly)),
                BBX_FALLBACK_METRICS=str(measured))
+    proxy_env = getattr(args, "proxy_env", None)
+    if isinstance(proxy_env, dict):
+        env["BBX_FALLBACK_PROXY_JSON"] = json.dumps(proxy_env)
+    else:
+        env.pop("BBX_FALLBACK_PROXY_JSON", None)
     command = exec_arguments(
         args.codex, home, args.cwd, args.role, args.effort, args.session, args.output, args.schema, **overrides,
     )
@@ -283,7 +288,9 @@ def main():
     measured = _ExecMetrics()
 
     try:
-        child_env = child_environment(Path(codex_home))
+        raw_proxy = os.environ.get("BBX_FALLBACK_PROXY_JSON")
+        proxy_override = json.loads(raw_proxy) if raw_proxy else None
+        child_env = child_environment(Path(codex_home), proxy=proxy_override)
         with open(prompt_file, "rb") as stdin_f:
             proc = subprocess.Popen(
                 cmd,

@@ -233,17 +233,23 @@ class CaptureAuditTest(unittest.TestCase):
         self.manifest["mode"] = MODE_LIVE_CODEX
         frame = self.row("proxy_preflight_check")
         closed = frame.pop("closed_probe")
-        frame.update(host="::1", port=20351)
+        frame.update(host="0:0:0:0:0:0:0:1", port=20351)
         frame["proxy_env"] = {
             key: value.replace("127.0.0.1:18795", "[::1]:20351")
             for key, value in frame["proxy_env"].items()
         }
+        rules, code = self.run_bundle()
+        self.assertEqual((rules["G6.1"]["status"], code), (INSUFFICIENT, 2))
+        frame["closed_probe"] = closed
         rules, code = self.run_bundle()
         rule = rules["G6.1"]
         self.assertEqual((rule["status"], code), (PASS, 0))
         self.assertEqual(rule["id"], "G6.1_LOOPBACK_PROXY_PREFLIGHT_AND_ENV_ISOLATION")
         self.assertEqual(rule["group"], "G6_PROXY_ISOLATION")
         self.assertEqual(rule["required_evidence"], ["proxy_preflight_check"])
+        frame["host"] = "localhost"
+        self.assertEqual(self.run_bundle()[0]["G6.1"]["status"], FAIL)
+        frame["host"] = "::1"
         frame["closed_probe"] = dict(closed, telemetry_exit_code=0)
         self.assertEqual(self.run_bundle()[0]["G6.1"]["status"], FAIL)
 

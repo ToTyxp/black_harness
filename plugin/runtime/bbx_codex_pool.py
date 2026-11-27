@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 
-from bbx_pool_home import HOME_LOCK, get_config_dir, lock_file, read_json, write_json
+from bbx_pool_home import HOME_LOCK, get_config_dir, lock_file, read_json, serialize_proxy_env, update_text, write_json
 from bbx_pool_policy import COMPACTION_ESCALATION, CompactionEscalation
 from bbx_pool_rpc import AppServer, MESSAGE_LIMIT, RpcError, STDERR_LOG, error_summary, spawn_parent, write_stderr_log
 from bbx_pool_turn import ITEM_EVENTS, Turn, event_params, role_settings, watchdog_limits
@@ -130,11 +130,13 @@ def _startup_log_detail(path, previous):
     return ""
 
 
-def start_pool(config, executable, home):
+def start_pool(config, executable, home, *, expected_proxy_digest=None, proxy_env=None):
     _startup_error.set("")
     try:
         with lock_file(config / LAUNCH_LOCK):
-            return _start_locked(config, executable, home)
+            return _start_locked(
+                config, executable, home, expected_proxy_digest=expected_proxy_digest, proxy_env=proxy_env,
+            )
     except PoolUnavailable:
         raise
     except (OSError, RpcError) as exc:
@@ -173,10 +175,11 @@ def _canonical_executable(executable):
     return os.path.realpath(shutil.which(executable) or executable)
 
 
-def _start_locked(config, executable, home):
+def _start_locked(config, executable, home, *, expected_proxy_digest=None, proxy_env=None):
     if _snapshot_changed():
         raise PoolSnapshotStale("The active plugin snapshot changed while starting the pool")
     executable = _canonical_executable(executable)
+    target_digest = expected_proxy_digest if expected_proxy_digest is not None else proxy_digest(home)
     status = control(config, "status")
     if status["running"]:
         stale = status.get("snapshot_root") != SNAPSHOT_ROOT
@@ -190,7 +193,7 @@ def _start_locked(config, executable, home):
             # stored path as written in case a symlink now points to a different binary.
             previous_executable = _read_state(config / STATE).get("codex")
         if not stale and previous_executable in (None, executable):
-            if status.get("proxy_digest") not in (None, proxy_digest(home)):
+            if status.get("proxy_digest") not in (None, target_digest):
                 if status["active_turns"]:
                     raise PoolDraining("The Codex pool proxy endpoint changed while turns are active")
             elif status["config_revision"] == config_revision(home) or status["active_turns"]:
@@ -200,6 +203,12 @@ def _start_locked(config, executable, home):
             if stale:
                 raise PoolSnapshotStale("The previous plugin snapshot is still draining its Codex pool")
             raise PoolDraining("The previous Codex pool is still draining")
+    if expected_proxy_digest is not None and proxy_digest(home) != expected_proxy_digest:
+        if isinstance(proxy_env, dict):
+            with lock_file(config / HOME_LOCK):
+                update_text(home / ".env", serialize_proxy_env(proxy_env))
+        else:
+            raise PoolDraining("The shared Codex proxy configuration changed before pool startup")
     log_path = config / STDERR_LOG
     previous = None
     with suppress(OSError):
@@ -216,6 +225,8 @@ def _start_locked(config, executable, home):
         status = control(config, "status")
         if (status["running"] and not status["stopping"] and status.get("snapshot_root") == SNAPSHOT_ROOT
                 and status.get("codex", executable) == executable):
+            if expected_proxy_digest is not None and status.get("proxy_digest") not in (None, expected_proxy_digest):
+                raise PoolDraining("The Codex pool started with a different proxy endpoint")
             return False
         rc = process.poll()
         if rc is not None:
@@ -307,6 +318,8 @@ class Broker:
                     response = _retry_response(PoolDraining("The Codex pool is draining"))
                 elif request.get("codex") is not None and request["codex"] != self.executable:
                     response = _retry_response(PoolDraining("The Codex pool executable changed before dispatch"))
+                elif request.get("proxy_digest") and self.proxy_digest and request["proxy_digest"] != self.proxy_digest:
+                    response = _retry_response(PoolDraining("The Codex pool proxy endpoint changed before dispatch"))
                 else:
                     response = await self.run_turn(request, reader)
             else:
@@ -425,9 +438,14 @@ def run_request(config, executable, home, request):
                     "anomaly_detail": error_summary(exc)}
         request = {**request, "model": model, "service_tier": tier}
     executable = _canonical_executable(executable)
+    proxy_env = request.get("proxy_env")
+    expected_proxy_digest = request.get("proxy_digest")
+    rpc_request = {key: value for key, value in request.items() if key != "proxy_env"}
     token = _startup_error.set("")
     try:
-        hit = start_pool(config, executable, home)
+        hit = start_pool(
+            config, executable, home, expected_proxy_digest=expected_proxy_digest, proxy_env=proxy_env,
+        )
         detail = _startup_error.get()
     except PoolUnavailable as exc:
         return _retry_response(exc)
@@ -441,7 +459,7 @@ def run_request(config, executable, home, request):
     try:
         wall = limits["max_wall_sec"]
         timeout = wall + RUN_TIMEOUT_GRACE_SEC if wall else None
-        result = socket_exchange(config, {**request, **limits, "action": "run", "codex": executable}, timeout)
+        result = socket_exchange(config, {**rpc_request, **limits, "action": "run", "codex": executable}, timeout)
     except (PoolSnapshotStale, PoolDraining) as exc:
         result = _retry_response(exc)
     except PoolUnavailable as exc:

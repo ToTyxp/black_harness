@@ -838,8 +838,8 @@ def launchd_plist_path(label: str, plist_dir: Path, *, create_dir: bool = False)
         return plist_path
     except OSError as exc:
         raise LaunchdError(f"Cannot open launchd plist: {plist_path}") from exc
-    if not stat.S_ISREG(plist_stat.st_mode) or plist_stat.st_uid != os.getuid():
-        raise LaunchdError(f"Launchd plist must be a user-owned regular file: {plist_path}")
+    if not stat.S_ISREG(plist_stat.st_mode) or plist_stat.st_uid != os.getuid() or plist_stat.st_mode & 0o022:
+        raise LaunchdError(f"Launchd plist must be a user-owned protected regular file: {plist_path}")
     return plist_path
 
 

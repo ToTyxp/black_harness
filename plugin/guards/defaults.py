@@ -1,5 +1,6 @@
 """Adjustable defaults shared by BBX hooks, runtime, and workspace tooling."""
 
+import ipaddress
 import re
 
 # 1. Workspace Mode & Autopilot Gate Knobs
@@ -140,3 +141,20 @@ def validate_launchd_label(label) -> str:
             or ".." in label or "/" in label or "\\" in label):
         raise ValueError(f"Invalid launchd label: {label!r}")
     return label
+
+
+def loopback_proxy_host(host: str) -> str:
+    if not isinstance(host, str):
+        raise ValueError("Proxy host must be a literal loopback IP address")
+    raw = host.strip()
+    if raw.startswith("[") or raw.endswith("]"):
+        if not (raw.startswith("[") and raw.endswith("]")):
+            raise ValueError("Bracketed IPv6 proxy host must have matching brackets")
+        raw = raw[1:-1]
+        if ":" not in raw:
+            raise ValueError("Brackets are only valid around IPv6 literal addresses")
+    address = ipaddress.ip_address(raw)
+    clean_host = str(address)
+    if not address.is_loopback or "%" in clean_host:
+        raise ValueError("Proxy host must be a literal loopback IP address without a scope ID")
+    return clean_host

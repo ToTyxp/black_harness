@@ -177,12 +177,18 @@ class WorkerReceiptServer(fake.FakeServer):
             self.note("turn/completed", ctx, turn={"id": ctx["tid"], "status": "completed", "items": []})
 
     def finish(self, ctx, status="completed"):
+        if self.root:
+            with (self.root / "proxy_turns.jsonl").open("a", encoding="utf-8") as log:
+                log.write(fake.json.dumps({"mode": "pool", "http_proxy": os.environ.get("HTTP_PROXY")}) + "\n")
         if self.threads[ctx["sid"]].get("fixtureOutputSchema") is not None and status == "completed":
             ctx["final"] = receipt(ctx["final"])
         super().finish(ctx, status)
 
 original_fallback = fake.exec_fallback
 def fallback(args, cli, root, scenario):
+    if root:
+        with (root / "proxy_turns.jsonl").open("a", encoding="utf-8") as log:
+            log.write(fake.json.dumps({"mode": "exec", "http_proxy": os.environ.get("HTTP_PROXY")}) + "\n")
     rc = original_fallback(args, cli, root, scenario)
     if rc == 0 and cli.value("--output-schema"):
         output = Path(cli.value("-o", "--output-last-message"))
@@ -213,12 +219,28 @@ def connect_proxy(address, *, timeout):
         raise ConnectionRefusedError("Fixture proxy unavailable")
     return nullcontext()
 
-with patch.object(adapters.socket, "create_connection", side_effect=connect_proxy):
+real_dispatch = adapters._dispatch_codex
+interleaved = []
+
+def maybe_interleave_dispatch(req, *args, **kwargs):
+    interleave_port = os.environ.pop("TEST_INTERLEAVE_PORT", "")
+    if interleave_port:
+        with patch.dict(os.environ, BBX_PROXY_PORT=interleave_port):
+            other = adapters.run_turn(adapters.TurnRequest(
+                "codex", req.tier, req.cwd, req.repo, "interleaved request B", None))
+        interleaved.append(asdict(other))
+        os.environ["BBX_PROXY_PORT"] = interleave_port
+    return real_dispatch(req, *args, **kwargs)
+
+with (patch.object(adapters.socket, "create_connection", side_effect=connect_proxy),
+      patch.object(adapters, "_dispatch_codex", side_effect=maybe_interleave_dispatch)):
     if sys.argv[1] == "worker":
         _, tier, cwd, repo, prompt, session = sys.argv[1:]
-        turn = adapters.run_turn(adapters.TurnRequest(
-            "codex", tier, cwd, repo, Path(prompt).read_text(), session or None))
-        print(json.dumps(asdict(turn)))
+        turn = asdict(adapters.run_turn(adapters.TurnRequest(
+            "codex", tier, cwd, repo, Path(prompt).read_text(), session or None)))
+        if interleaved:
+            turn["interleaved"] = interleaved
+        print(json.dumps(turn))
     else:
         import bbx
         sys.exit(bbx.main(sys.argv[1:]))
@@ -721,6 +743,10 @@ class TestPoolDrain(unittest.IsolatedAsyncioTestCase):
             broker.run_turn = AsyncMock()
             replaced = await exchange("run", codex=broker.executable + "-previous")
             self.assertEqual((replaced["status"], replaced["fallback"]), (75, False))
+            broker.proxy_digest = "digest-b"
+            mismatched_proxy = await exchange("run", proxy_digest="digest-a")
+            self.assertEqual((mismatched_proxy["status"], mismatched_proxy["fallback"],
+                              mismatched_proxy["anomaly_reason"]), (75, False, "pool_draining"))
             stopping = await exchange("stop")
             self.assertEqual((stopping["stopping"], stopping["active_turns"]), (True, 1))
             response = await exchange("run")
@@ -800,15 +826,19 @@ class TestPoolHome(unittest.TestCase):
         http = f"http://[::1]:{port}"
         socks = f"socks5h://[::1]:{port}"
         bypass = "localhost,127.0.0.1,::1"
-        self.assertEqual(clean_loopback_proxy_env(" [::1] ", port), {
+        expected = {
             "HTTP_PROXY": http, "http_proxy": http,
             "HTTPS_PROXY": http, "https_proxy": http,
             "ALL_PROXY": socks, "all_proxy": socks,
             "NO_PROXY": bypass, "no_proxy": bypass,
-        })
+        }
+        for host in (" [::1] ", "0:0:0:0:0:0:0:1", "[0:0:0:0:0:0:0:1]"):
+            with self.subTest(host=host):
+                self.assertEqual(clean_loopback_proxy_env(host, port), expected)
 
     def test_loopback_proxy_environment_rejects_invalid_endpoints(self):
         for host, port in (("localhost", 1), ("192.0.2.1", 1), ("::1%lo0", 1),
+                           ("[127.0.0.1]", 1), ("[::1", 1),
                            ("127.0.0.1", True), ("127.0.0.1", 0), ("127.0.0.1", 65536)):
             with self.subTest(host=host, port=port), self.assertRaises(ValueError):
                 clean_loopback_proxy_env(host, port)
@@ -1864,6 +1894,35 @@ class TestWorkerAnomaly(PoolFixture, unittest.TestCase):
         self.assertEqual((run["exit_code"], run["reason"]), (75, "upstream_network_errors"), run)
         self.assertTrue(run["session_id"])
         self.assertTrue(run["can_retry_salvage"])
+
+    def test_interleaved_proxy_port_requests_bind_preflight_endpoint_in_pool_and_fallback(self):
+        proxy_log = self.root / "proxy_turns.jsonl"
+        for mode in ("pool", "exec"):
+            with self.subTest(mode=mode):
+                self.stop_pool()
+                proxy_log.unlink(missing_ok=True)
+                rpc_disabled = self.root / "rpc-disabled"
+                if mode == "exec":
+                    rpc_disabled.touch()
+                else:
+                    rpc_disabled.unlink(missing_ok=True)
+                self.env["BBX_PROXY_PORT"] = "18795"
+                self.env["TEST_INTERLEAVE_PORT"] = "18796"
+                try:
+                    outer = self.worker("outer request A")
+                finally:
+                    self.env.pop("TEST_INTERLEAVE_PORT", None)
+                self.assertTrue(outer["ok"], outer)
+                self.assertEqual(len(outer.get("interleaved", [])), 1, outer)
+                inner = outer["interleaved"][0]
+                self.assertTrue(inner["ok"], inner)
+                self.assertIs(outer["metrics"]["pool_hit"], False)
+                self.assertIs(inner["metrics"]["pool_hit"], False)
+                observed = [json.loads(line) for line in proxy_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(observed, [
+                    {"mode": mode, "http_proxy": "http://127.0.0.1:18796"},
+                    {"mode": mode, "http_proxy": "http://127.0.0.1:18795"},
+                ])
 
 
 class TestSocketProbe(unittest.TestCase):

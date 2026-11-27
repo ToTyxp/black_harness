@@ -1308,10 +1308,17 @@ class TestTriageLaunchd(Scratch, unittest.TestCase):
         victim = self.root / "victim"
         victim.write_bytes(b"preserve me")
         (self.root / "redirected.plist").symlink_to(victim)
+        group_writable_plist = self.root / "group-writable.plist"
+        group_writable_plist.write_bytes(plistlib.dumps({"Label": "group-writable", "ProgramArguments": ["true"]}))
+        group_writable_plist.chmod(0o664)
+        world_writable_plist = self.root / "world-writable.plist"
+        world_writable_plist.write_bytes(plistlib.dumps({"Label": "world-writable", "ProgramArguments": ["true"]}))
+        world_writable_plist.chmod(0o666)
         for label, directory in (
             ("../victim", self.root), ("agent..timer", self.root),
             ("agent", writable_dir / ".."), ("agent", symlink_dir),
             ("agent", writable_dir), ("agent", group_writable_dir), ("redirected", self.root),
+            ("group-writable", self.root), ("world-writable", self.root),
         ):
             for action in ("install", "refresh", "uninstall"):
                 with (self.subTest(action=action, label=label, directory=directory),

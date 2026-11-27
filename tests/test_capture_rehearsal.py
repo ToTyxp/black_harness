@@ -158,7 +158,9 @@ class TestProxyRehearsal(unittest.TestCase):
             "proxy_env": loopback_proxy_env(host, open_port),
         })
 
-    def test_live_workflow_probes_the_configured_proxy_without_binding(self):
+    def test_live_workflow_probes_configured_proxy_and_separate_closed_port(self):
+        closed_expected = {"port": 21091, "exit_code": 1, "phase": "preflight",
+                           "reason": "proxy_port_unreachable", "telemetry_exit_code": 75}
         for config, endpoint in (
             ({}, (DEFAULT_BBX_PROXY_HOST, DEFAULT_BBX_PROXY_PORT)),
             ({"BBX_PROXY_HOST": "::1", "BBX_PROXY_PORT": "21090"}, ("::1", 21090)),
@@ -175,22 +177,28 @@ class TestProxyRehearsal(unittest.TestCase):
                     self._write_proxy_env()
                     return True
 
+                ephemeral = Mock()
+                ephemeral.__enter__ = Mock(return_value=Mock(getsockname=Mock(return_value=("127.0.0.1", 21091))))
+                ephemeral.__exit__ = Mock(return_value=False)
                 with (
                     patch.dict(os.environ, config, clear=True),
-                    patch.object(socket, "create_server") as bind,
-                    patch.object(rehearsal, "probe_closed_port") as closed_probe,
+                    patch.object(socket, "create_server", return_value=ephemeral) as bind,
+                    patch.object(rehearsal, "probe_closed_port", return_value=closed_expected) as closed_probe,
                     patch.object(Workers, "review", side_effect=review),
                     patch.object(Workers, "stop") as stop,
                     rehearsal._proxy_environment(self.env, live_codex=True) as closed_port,
                 ):
+                    self.assertEqual(closed_port, 21091)
                     self.assertTrue(rehearsal._exercise_proxy(repo, self.record, live_codex=True,
                                                              closed_port=closed_port))
-                bind.assert_not_called()
-                closed_probe.assert_not_called()
+                bind.assert_called_once_with((DEFAULT_BBX_PROXY_HOST, 0))
+                closed_probe.assert_called_once_with(repo.plugin_root, self.env,
+                                                     repo.sandbox.root / "scratch", 21091)
                 repo.command.assert_called_once_with("probe", "--stats")
                 stop.assert_called_once_with()
                 self.record.assert_called_with("gateway_net", "proxy_preflight_check", {
                     "host": host, "port": port,
+                    "closed_probe": closed_expected,
                     "open_probe": {"exit_code": 0, "health": {"cli": True, "proxy": True}},
                     "proxy_env": loopback_proxy_env(host, port),
                 })

@@ -679,8 +679,9 @@ class TestProxyCapture(CaptureFixture):
         self.assertFalse(frame["redacted"])
 
     def test_proxy_values_are_exact_for_loopback_endpoints(self):
-        for host, authority in (("127.0.0.1", "127.0.0.1"), ("localhost", "localhost"),
-                                ("::1", "[::1]"), ("[::1]", "[::1]")):
+        for host, authority in (("127.0.0.1", "127.0.0.1"), ("127.0.0.2", "127.0.0.2"),
+                                ("::1", "[::1]"), ("[::1]", "[::1]"),
+                                ("0:0:0:0:0:0:0:1", "[::1]"), ("[0:0:0:0:0:0:0:1]", "[::1]")):
             with self.subTest(host=host):
                 http = f"http://{authority}:18795"
                 socks = f"socks5h://{authority}:18795"
@@ -689,10 +690,19 @@ class TestProxyCapture(CaptureFixture):
                     "HTTP_PROXY": http, "http_proxy": http, "HTTPS_PROXY": http, "https_proxy": http,
                     "ALL_PROXY": socks, "all_proxy": socks, "NO_PROXY": bypass, "no_proxy": bypass,
                 })
-        for host, port in (("example.invalid", 18795), ("192.0.2.1", 18795), ("127.0.0.1", 0),
+        for host, port in (("localhost", 18795), ("example.invalid", 18795), ("192.0.2.1", 18795),
+                           ("::1%lo0", 18795), ("[127.0.0.1]", 18795), ("127.0.0.1", 0),
                            ("::1", 65536), ("::1", True)):
             with self.subTest(host=host, port=port):
                 self.assertIsNone(loopback_proxy_env(host, port))
+
+    def test_rehearse_help_describes_configured_local_loopback_proxy(self):
+        result = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts" / "bbx-capture-audit.py"), "rehearse", "--help"],
+            capture_output=True, text=True, check=True, timeout=10,
+        )
+        self.assertIn("local loopback proxy", result.stdout)
+        self.assertNotIn("SG/AU gateway", result.stdout)
 
 
 if __name__ == "__main__":

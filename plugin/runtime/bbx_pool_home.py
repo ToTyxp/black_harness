@@ -2,7 +2,7 @@
 """Build the isolated Codex environment shared by the pool and exec fallback."""
 
 import fcntl
-import ipaddress
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +17,7 @@ PLUGIN_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN_DIR))
 sys.path.insert(0, str(PLUGIN_DIR / "scripts"))
 from bbx_schema import get_config_dir
+from guards.defaults import loopback_proxy_host
 from guards.policy import worker_seatbelt_denied_paths
 
 CACHE_MAX_AGE = 6 * 60 * 60
@@ -93,14 +94,6 @@ def sanitized_catalog(catalog):
     return {"models": result}
 
 
-def loopback_proxy_host(host: str) -> str:
-    address = ipaddress.ip_address(host.strip().strip("[]"))
-    clean_host = str(address)
-    if not address.is_loopback or "%" in clean_host:
-        raise ValueError("Proxy host must be a literal loopback IP address without a scope ID")
-    return clean_host
-
-
 def clean_loopback_proxy_env(host: str, port: int) -> dict[str, str]:
     host = loopback_proxy_host(host)
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
@@ -117,9 +110,17 @@ def clean_loopback_proxy_env(host: str, port: int) -> dict[str, str]:
     }
 
 
+def serialize_proxy_env(proxy: dict[str, str]) -> bytes:
+    return "".join(f"{key}={value}\n" for key, value in proxy.items()).encode("utf-8")
+
+
+def proxy_env_digest(proxy: dict[str, str]) -> str:
+    return hashlib.sha256(serialize_proxy_env(proxy)).hexdigest()
+
+
 def child_environment(home, proxy=None):
     env = {key: value for key, value in os.environ.items()
-           if not key.startswith(("CODEX_BLACKBOX_", "BBX_POOL_"))}
+           if not key.startswith(("CODEX_BLACKBOX_", "BBX_POOL_", "BBX_FALLBACK_"))}
     if proxy is None:
         proxy = dict(line.split("=", 1) for line in (home / ".env").read_text().splitlines() if line)
     for key in list(env):
@@ -230,7 +231,7 @@ def prepare_home(config_dir, source, executable, proxy):
             elif target.is_symlink():
                 target.unlink()
 
-        update_text(home / ".env", "".join(f"{key}={value}\n" for key, value in proxy_env.items()).encode())
+        update_text(home / ".env", serialize_proxy_env(proxy_env))
         update_text(home / "config.toml", config_text(config_dir).encode())
         source_cache = source / "models_cache.json"
         refreshed = home / "catalog_refreshed.json"

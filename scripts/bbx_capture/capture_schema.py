@@ -4,13 +4,18 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 import errno
 import fcntl
-import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import stat
+import sys
 import uuid
+
+_PLUGIN = Path(__file__).resolve().parents[2] / "plugin"
+if str(_PLUGIN) not in sys.path:
+    sys.path.insert(0, str(_PLUGIN))
+from guards.defaults import loopback_proxy_host
 
 SCHEMA_VERSION = "bbx.capture.v1"
 LAYERS = frozenset({
@@ -52,19 +57,13 @@ def proxy_health_ok(value):
 
 def loopback_proxy_env(host, port):
     """Return the capture contract's exact proxy map for a loopback endpoint."""
-    if not isinstance(host, str) or type(port) is not int or not 1 <= port <= 65535:
+    if type(port) is not int or not 1 <= port <= 65535:
         return None
-    if host.lower() == "localhost":
-        authority = host
-    else:
-        unbracketed = host[1:-1] if host.startswith("[") and host.endswith("]") else host
-        try:
-            address = ipaddress.ip_address(unbracketed)
-        except ValueError:
-            return None
-        if not address.is_loopback:
-            return None
-        authority = f"[{unbracketed}]" if address.version == 6 else unbracketed
+    try:
+        clean = loopback_proxy_host(host)
+    except ValueError:
+        return None
+    authority = f"[{clean}]" if ":" in clean else clean
     values = {"HTTP_PROXY": f"http://{authority}:{port}", "HTTPS_PROXY": f"http://{authority}:{port}",
               "ALL_PROXY": f"socks5h://{authority}:{port}", "NO_PROXY": "localhost,127.0.0.1,::1"}
     return {**values, **{key.lower(): value for key, value in values.items()}}

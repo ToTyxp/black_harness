@@ -23,7 +23,9 @@ import bbx_codex_pool
 import bbx_exec_supervisor
 from bbx_git import review_cow_sandbox
 from bbx_pool_bridge import probe_status, record
-from bbx_pool_home import get_config_dir, loopback_proxy_host, prepare_home, read_json, write_json
+from bbx_pool_home import (
+    clean_loopback_proxy_env, get_config_dir, loopback_proxy_host, prepare_home, proxy_env_digest, read_json, write_json,
+)
 from bbx_pool_policy import MAX_SOL_EXTENSIONS, SessionState
 from bbx_pool_turn import ACTIONS, role_settings, watchdog_limits
 from bbx_schema import UUID_RE, workspace_root
@@ -211,7 +213,8 @@ def _fallback(executable, home, request):
         args = SimpleNamespace(codex=executable, role=request["role"], cwd=request["cwd"],
                                effort=request["effort"], session=request["session_id"],
                                prompt=root / "prompt", output=root / "output", sid_out=root / "session",
-                               schema=None, model=request.get("model"), readonly=request.get("readonly"))
+                               schema=None, model=request.get("model"), readonly=request.get("readonly"),
+                               proxy_env=request.get("proxy_env"))
         args.prompt.write_text(request["prompt"], encoding="utf-8")
         if request["output_schema"] is not None:
             args.schema = root / "schema.json"
@@ -330,6 +333,13 @@ def _codex_turn(req, *, worker):
                 req = replace(req, readonly=True)
         source = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
         search = _codex_path(executable, _CODEX_SHIM_SOURCES.get(executable))
+        if isinstance(proxy, dict) and "bind_host" in proxy and ("proxy_port" in proxy or "bridge_port" in proxy):
+            proxy_env = clean_loopback_proxy_env(
+                str(proxy["bind_host"]), int(proxy.get("proxy_port", proxy.get("bridge_port"))),
+            )
+            expected_proxy_digest = proxy_env_digest(proxy_env)
+        else:
+            proxy_env = expected_proxy_digest = None
         with _codex_environment(PATH=search):
             home = prepare_home(config, source, executable, proxy).resolve()
     except _PreflightError as exc:
@@ -348,6 +358,7 @@ def _codex_turn(req, *, worker):
                 with _codex_environment(PATH=search):
                     result, rollout, pool_failure = _dispatch_codex(
                         dispatch, worker, config, executable, home, model, service_tier,
+                        proxy_env=proxy_env, expected_proxy_digest=expected_proxy_digest,
                     )
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             if not isolated_review:
@@ -366,7 +377,9 @@ def _codex_turn(req, *, worker):
     return result
 
 
-def _dispatch_codex(req, worker, config, executable, home, model, service_tier):
+def _dispatch_codex(
+    req, worker, config, executable, home, model, service_tier, *, proxy_env=None, expected_proxy_digest=None,
+):
     cwd = str(Path(req.cwd).resolve())
     schema = req.output_schema
     if schema is None and worker:
@@ -375,6 +388,10 @@ def _dispatch_codex(req, worker, config, executable, home, model, service_tier):
                "session_id": req.session_id or "", "effort": req.effort, "prompt": req.prompt,
                "output_schema": schema, "model": model, "service_tier": service_tier,
                "readonly": req.readonly, **watchdog_limits()}
+    if proxy_env is not None:
+        request["proxy_env"] = proxy_env
+    if expected_proxy_digest is not None:
+        request["proxy_digest"] = expected_proxy_digest
     extensions = max(0, min(req.compaction_extensions, MAX_SOL_EXTENSIONS))
     state = None
     if req.session_id:

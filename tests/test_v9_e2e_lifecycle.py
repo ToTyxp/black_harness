@@ -81,7 +81,7 @@ def review_turn(*, backend, repo_dir, prompt_text, role, effort, session_id, edi
     return TurnResult(True, 0, backend, session_id, raw_text=REVIEW_OUTPUT)
 
 
-def isolated_review_turn(request, worker, config, executable, home, model=None, service_tier=None):
+def isolated_review_turn(request, worker, config, executable, home, model=None, service_tier=None, **_kwargs):
     from bbx_adapters import TurnResult
 
     cwd = Path(request.cwd)

@@ -17,7 +17,7 @@ def build_parser():
     reh = sub.add_parser("rehearse", help="Run isolated full-flow capture rehearsal and audit.")
     reh.add_argument("--plugin-root", type=Path, default=SCRIPT_DIR.parent / "plugin")
     reh.add_argument("--out-dir", type=Path, default=None)
-    reh.add_argument("--live-codex", action="store_true", help="Transparently wrap real codex CLI over real SG/AU gateway.")
+    reh.add_argument("--live-codex", action="store_true", help="Transparently wrap real codex CLI over configured local loopback proxy.")
     reh.add_argument("--codex-bin", default="", help="Explicit real codex executable when --live-codex is set.")
     reh.add_argument("--strict", action=argparse.BooleanOptionalAction, default=True)
     reh.add_argument("--keep-sandbox", action="store_true")

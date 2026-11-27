@@ -78,9 +78,15 @@ def _approval_facts(sandbox, plugin_root, env):
 @contextmanager
 def _proxy_environment(env, *, live_codex):
     if live_codex:
-        env.update(BBX_PROXY_HOST=os.environ.get("BBX_PROXY_HOST", DEFAULT_BBX_PROXY_HOST),
-                   BBX_PROXY_PORT=os.environ.get("BBX_PROXY_PORT", str(DEFAULT_BBX_PROXY_PORT)))
-        yield None
+        host = os.environ.get("BBX_PROXY_HOST", DEFAULT_BBX_PROXY_HOST)
+        port = os.environ.get("BBX_PROXY_PORT", str(DEFAULT_BBX_PROXY_PORT))
+        env.update(BBX_PROXY_HOST=host, BBX_PROXY_PORT=port)
+        with socket.create_server((DEFAULT_BBX_PROXY_HOST, 0)) as first:
+            closed_port = first.getsockname()[1]
+            if str(closed_port) == str(port):
+                with socket.create_server((DEFAULT_BBX_PROXY_HOST, 0)) as second:
+                    closed_port = second.getsockname()[1]
+        yield closed_port
         return
 
     endpoint = (DEFAULT_BBX_PROXY_HOST, 0)
