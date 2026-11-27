@@ -55,8 +55,9 @@ def _hook_cases(config, bbx, workspace):
 
 def _local_events(events_dir):
     for path in sorted(events_dir.glob("*.jsonl")):
-        for line in path.read_text(encoding="utf-8").splitlines():
-            yield json.loads(line)
+        with path.open("rb") as stream:
+            for line in stream:
+                yield json.loads(line)
 
 
 def _check_hooks(scripts, scratch, env, events_dir, record):

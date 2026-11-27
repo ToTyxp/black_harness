@@ -26,7 +26,7 @@ from scripts.bbx_capture.rehearsal_gateway import _service, observe_eviction, se
 from scripts.bbx_capture.rehearsal_sandbox import (
     FAKE_CODEX, Sandbox, WRAPPER, configure_codex, fingerprint_host, pollution_evidence, require_private_location,
 )
-from scripts.bbx_capture.rehearsal_security import TWO_MIB, check_security
+from scripts.bbx_capture.rehearsal_security import TWO_MIB, _local_events, check_security
 from scripts.bbx_capture.rehearsal_workers import Workers
 from scripts.bbx_capture.rehearsal_worktree import Worktree, slice_spec
 from guards import defaults
@@ -139,6 +139,19 @@ class TestOfflineGateway(unittest.TestCase):
 
 
 class TestSecurityRehearsal(unittest.TestCase):
+    def test_local_events_preserve_unicode_line_separators(self):
+        events = [
+            {"local_only": {"raw_diag": "first\u2028second\u2029third"}},
+            {"event_id": "next"},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            events_dir = Path(directory)
+            (events_dir / "2026-01-02.jsonl").write_text(
+                "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events),
+                encoding="utf-8",
+            )
+            self.assertEqual(list(_local_events(events_dir)), events)
+
     def test_real_hooks_staged_index_and_allowlist(self):
         self.assertEqual(TWO_MIB, MAX_STAGED_BLOB_BYTES)
         with tempfile.TemporaryDirectory(prefix="bbx-security-rehearsal-") as directory:
