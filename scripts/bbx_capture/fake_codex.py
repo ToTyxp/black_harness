@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import time
 import uuid
@@ -16,6 +17,7 @@ else:
     from codex_args import CodexArgs
     from fake_scenario import APPROVAL_METHODS, Scenario, embedded_task
 
+from bbx_pool_turn import watchdog_limits  # noqa: E402
 from guards.defaults import DEFAULT_ASTRA_MODEL, DEFAULT_SOL_MODEL  # noqa: E402
 
 COMMAND_APPROVAL = APPROVAL_METHODS["command"]
@@ -27,9 +29,9 @@ def send(**message):
 
 
 def network_retries(event):
-    thresholds = (os.environ.get(name, "") for name in ("CODEX_MAX_NET_ERRS", "CODEX_MAX_CONSEC_NET_ERRS"))
-    default = max([3, *(int(value) for value in thresholds if value.isdecimal())])
-    return range(int(event.get("retries", default)))
+    if "retries" in event:
+        return range(int(event["retries"]))
+    return range(watchdog_limits()["max_consec_net_errs"])
 
 
 class FakeServer:
@@ -45,6 +47,7 @@ class FakeServer:
         send(method=method, params={"threadId": ctx["sid"], "turnId": ctx["tid"], **extra})
 
     def finish(self, ctx, status="completed"):
+        self.turns.pop((ctx["sid"], ctx["tid"]))
         if status == "completed":
             self.note("item/completed", ctx, item={
                 "type": "agentMessage", "id": "comment",
@@ -96,10 +99,7 @@ class FakeServer:
                 return
             elif kind == "compact":
                 self.compactions(ctx, int(event.get("count", 2)))
-                wait_interrupt = event.get("wait_interrupt")
-                if wait_interrupt is True or (
-                    wait_interrupt is not False and ctx["compactions"] >= 2 and not turn.events
-                ):
+                if event.get("wait_interrupt") is True:
                     return
             else:
                 raise ValueError(f"Unknown scenario event: {kind}")
@@ -138,8 +138,7 @@ class FakeServer:
         elif prompt.startswith("compact"):
             count = int(prompt.split()[-1])
             self.compactions(ctx, count)
-            if count == 1:
-                self.finish(ctx)
+            self.finish(ctx)
         elif prompt.startswith("watchdog "):
             action = prompt.split()[1]
             if action in ("command", "deadlock"):
@@ -208,11 +207,14 @@ class FakeServer:
                 self.legacy_turn(ctx, prompt, params)
         elif method == "turn/interrupt":
             send(id=request_id, result={})
-            ctx = self.turns[(params["threadId"], params["turnId"])]
+            ctx = self.turns.get((params["threadId"], params["turnId"]))
+            if ctx is None:
+                return  # A terminal notification may already be in flight.
             self.waiting = {rid: entry for rid, entry in self.waiting.items() if entry[0] is not ctx}
             self.paired = [pending for pending in self.paired if pending is not ctx]
             self.finish(ctx, "interrupted")
         elif method == "thread/unsubscribe":
+            self.threads.pop(params["threadId"], None)
             send(id=request_id, result={"status": "unsubscribed"})
         elif method is None and request_id in self.waiting:
             self.approval_response(msg)
@@ -251,9 +253,12 @@ def exec_scenario(cli, scenario, args):
                 print("ERROR: Reconnecting...", file=sys.stderr, flush=True)
             return 75
         elif kind == "compact":
-            compactions += int(event.get("count", 2))
-            if compactions > 1:
-                return 79
+            for _ in range(int(event.get("count", 2))):
+                send(type="item.completed", item={"type": "context_compaction", "id": f"compact-{compactions}"})
+                compactions += 1
+            if event.get("wait_interrupt") is True:
+                while True:
+                    signal.pause()
         elif kind != "approval":
             raise ValueError(f"Unknown scenario event: {kind}")
     final = turn.final()

@@ -19,9 +19,12 @@ import uuid
 
 from scripts.bbx_capture import CaptureWriter, LAYERS, SCHEMA_VERSION, redact_env, redact_secrets, snapshot_codex_home
 from scripts.bbx_capture.capture_schema import REDACTED, _open_parent
+from scripts.bbx_capture.fake_codex import FakeServer
 from scripts.bbx_capture.fake_upstream import OriginHandler, SocksHandler, write_ports
 from scripts.bbx_capture.rpc_capture import RpcCapture
 from scripts.bbx_capture.runtime_contract import git_fence
+from bbx_exec_supervisor import fallback
+from guards.defaults import DEFAULT_MAX_CONSEC_NET_ERRS
 
 ROOT = Path(__file__).resolve().parents[1]
 WRAPPER = ROOT / "scripts" / "capture-codex-wrapper"
@@ -398,17 +401,59 @@ class TestFakeScenario(CaptureFixture):
         self.assertEqual((capture["event"], capture["thread_id"], capture["session_id"]),
                          ("fallback_exec", resume_id, resume_id))
 
-    def test_single_shot_compaction_budget_and_network_failure(self):
-        output = self.root / "fallback.txt"
-        for events, status in (([{"type": "compact", "count": 1}], 0),
-                               ([{"type": "compact", "count": 1}] * 2, 79),
-                               ([{"type": "network_error", "retries": 2}], 75)):
-            with self.subTest(status=status):
-                self.env["BBX_FAKE_SCENARIO"] = json.dumps({"events": events})
-                run = self.invoke("exec", "-o", output, "-", data=b"fixture", executable=FAKE)
-                self.assertEqual(run.returncode, status, run.stderr)
-                if status == 75:
-                    self.assertEqual(run.stderr.count(b"Reconnecting"), 2)
+    def test_single_shot_explicit_network_retries_override_watchdog_default(self):
+        self.env["CODEX_MAX_CONSEC_NET_ERRS"] = "4"
+        self.env["BBX_FAKE_SCENARIO"] = json.dumps({"events": [{"type": "network_error", "retries": 2}]})
+        run = self.invoke("exec", "-", data=b"fixture", executable=FAKE)
+        self.assertEqual(run.returncode, 75, run.stderr)
+        self.assertEqual(run.stderr.count(b"Reconnecting"), 2)
+
+    def test_single_shot_compaction_budget_by_role(self):
+        self.env.update(CODEX_BLACKBOX_CONFIG_DIR=str(self.root / "cfg"), CODEX_MAX_WALL_SEC="8",
+                        BBX_FAKE_SCENARIO=json.dumps({"events": [{"type": "compact", "count": 1}] * 2}))
+        (self.home / ".env").touch(mode=0o600)
+        prompt = self.root / "prompt.txt"
+        prompt.write_text("fixture")
+        for role, expected in (("sol", (79, "compaction_escalation")), ("astra", (0, ""))):
+            with self.subTest(role=role):
+                args = SimpleNamespace(role=role, effort=None, cwd=str(self.root), session=None, schema=None,
+                                       codex=str(WRAPPER), prompt=prompt, output=self.root / f"{role}.txt",
+                                       sid_out=self.root / f"{role}.session")
+                with patch.dict(os.environ, self.env, clear=True):
+                    status, _, metrics = fallback(args, self.home)
+                self.assertEqual((status, metrics.get("anomaly_reason")), expected, metrics)
+                self.assertEqual(metrics["compaction_count"], 2)
+                if role == "astra":
+                    self.assertEqual(args.output.read_text(), "final fixture")
+
+    def test_server_releases_finished_turns_and_unsubscribed_threads(self):
+        server = FakeServer(None, None)
+        send = self.enterContext(patch("scripts.bbx_capture.fake_codex.send"))
+
+        def request(method, **params):
+            send.reset_mock()
+            server.dispatch({"id": 1, "method": method, "params": params})
+            return send.call_args_list[0].kwargs["result"]
+
+        threads = [request("thread/start")["thread"]["id"] for _ in range(3)]
+        self.assertEqual(set(server.threads), set(threads))
+        for idx, sid in enumerate(threads):
+            tid = request("turn/start", threadId=sid, input=[{"text": "fixture"}])["turn"]["id"]
+            self.assertEqual(server.turns, {})
+            self.assertEqual(request("turn/interrupt", threadId=sid, turnId=tid), {})
+            send.assert_called_once_with(id=1, result={})
+            self.assertEqual(request("thread/unsubscribe", threadId=sid), {"status": "unsubscribed"})
+            self.assertEqual(set(server.threads), set(threads[idx + 1:]))
+
+        sid = threads[0]
+        self.assertEqual(request("thread/resume", threadId=sid)["thread"]["id"], sid)
+        request("turn/start", threadId=sid, input=[{"text": "approval pwd"}])
+        [approval_id] = server.waiting
+        self.assertEqual(len(server.turns), 1)
+        server.dispatch({"id": approval_id, "result": {"decision": "accept"}})
+        self.assertEqual((server.turns, server.waiting), ({}, {}))
+        request("thread/unsubscribe", threadId=sid)
+        self.assertEqual(server.threads, {})
 
     def test_step_receipt_disconnect_and_counter_in_real_worker_cwd(self):
         worker = self.root / "worker"
@@ -504,13 +549,14 @@ class TestScenarioPool(CaptureFixture):
         self.reader_target.mkdir()
         self.env.update(HOME=str(self.home), CODEX_BLACKBOX_CONFIG_DIR=str(self.root / "cfg"),
                         CODEX_BLACKBOX_LOG_DIR=str(self.root / "logs"), TMPDIR=str(self.root),
-                        BBX_CAPTURE_TARGET_CODEX=str(FAKE), PYTHONDONTWRITEBYTECODE="1")
+                        BBX_CAPTURE_TARGET_CODEX=str(FAKE), PYTHONDONTWRITEBYTECODE="1",
+                        CODEX_IDLE_TIMEOUT_SEC="3")
         (self.home / ".env").touch(mode=0o600)
         (self.home / "config.toml").touch(mode=0o600)
         (self.home / "catalog_sanitized.json").write_text(json.dumps({"models": []}))
 
     def turns(self, *requests):
-        messages = [{"cwd": str(self.target if role == "sol" else self.reader_target), "repo": str(self.repo),
+        messages = [{"cwd": str(self.target if role in {"sol", "astra"} else self.reader_target), "repo": str(self.repo),
                      "role": role, "prompt": prompt, "output_schema": schema}
                     for role, prompt, schema in requests]
         command = [sys.executable, "-B", "-c", _POOL_TURNS, ROOT / "plugin/runtime",
@@ -525,6 +571,23 @@ class TestScenarioPool(CaptureFixture):
         return [frame["payload"]["message"] for frame in frames(self.log)
                 if frame["event"] == "rpc_in" and frame["payload"]["method"] == method]
 
+    def test_compaction_budget_by_role(self):
+        self.env["BBX_FAKE_SCENARIO"] = json.dumps({"events": [{"type": "compact", "count": 1}] * 2})
+        sol, astra = self.turns(("sol", "fixture", None), ("astra", "fixture", None))
+        self.assertEqual((sol["status"], sol["anomaly_reason"]), (79, "compaction_escalation"))
+        self.assertEqual((astra["status"], astra["anomaly_reason"], astra["final"]), (0, "", "final fixture"))
+        self.assertEqual([result["metrics"]["compaction_count"] for result in (sol, astra)], [2, 2])
+        self.assertEqual([msg["params"]["threadId"] for msg in self.rpc("turn/interrupt")], [sol["session_id"]])
+
+    def test_default_network_errors_trigger_pool_watchdog(self):
+        self.env.pop("CODEX_MAX_CONSEC_NET_ERRS", None)
+        self.env.pop("CODEX_MAX_NET_ERRS", None)
+        self.env["BBX_FAKE_SCENARIO"] = json.dumps({"events": [{"type": "network_error"}]})
+        [result] = self.turns(("sol", "reconnect", None))
+        self.assertEqual((result["status"], result["anomaly_reason"]), (75, "upstream_network_errors"))
+        errors = [f for f in frames(self.log) if f["event"] == "rpc_out" and f["payload"]["method"] == "error"]
+        self.assertEqual(len(errors), DEFAULT_MAX_CONSEC_NET_ERRS)
+
     def test_structured_compaction_waits_for_pool_interrupt(self):
         base = "a" * 40
         task = {"run_id": "compaction", "slice_id": "docs", "round_id": "r1", "spec_version": 1,
@@ -532,7 +595,7 @@ class TestScenarioPool(CaptureFixture):
                 "scope": {"allowed": ["docs/**"], "protected": []}, "verify_cmd": "true"}
         self.env["BBX_FAKE_SCENARIO"] = json.dumps({"turns": [
             {"final": "ready"},
-            {"events": [{"type": "compact", "count": 1}] * 2},
+            {"events": [{"type": "compact", "count": 2, "wait_interrupt": True}]},
             {"final": "still ready"},
         ]})
         warm, result, followup = self.turns(
@@ -543,6 +606,10 @@ class TestScenarioPool(CaptureFixture):
         self.assertEqual(warm["final"], "ready")
         self.assertEqual((result["status"], result["anomaly_reason"]), (79, "compaction_escalation"))
         self.assertEqual([msg["params"]["threadId"] for msg in self.rpc("turn/interrupt")], [result["session_id"]])
+        completions = [f["payload"]["message"]["params"]["turn"]["status"] for f in frames(self.log)
+                       if f["thread_id"] == result["session_id"] and f["event"] == "rpc_out"
+                       and f["payload"]["method"] == "turn/completed"]
+        self.assertEqual(completions, ["interrupted"])
         self.assertEqual(followup["final"], "still ready")
         self.assertEqual(len(self.rpc("initialize")), 1)
 
@@ -561,7 +628,7 @@ class TestScenarioPool(CaptureFixture):
             {"events": [{"type": "compact", "count": 1}] * 2},
             {"events": [{"type": "network_error"}]},
         ]})
-        self.env["CODEX_MAX_CONSEC_NET_ERRS"] = "4"
+        self.env["CODEX_MAX_CONSEC_NET_ERRS"] = "2"
         decisions, review, audit, blocked, compaction, reconnect = self.turns(
             ("sol", "exercise approvals", None),
             ("reviewer", "Inspect fixture", None),
@@ -581,6 +648,9 @@ class TestScenarioPool(CaptureFixture):
         self.assertEqual(json.loads(blocked["final"]), [{"decision": "decline"}])
         self.assertEqual(list(self.reader_target.iterdir()), [])
         self.assertEqual((compaction["status"], reconnect["status"]), (79, 75))
+        self.assertEqual(reconnect["anomaly_reason"], "upstream_network_errors")
+        errors = [f for f in frames(self.log) if f["event"] == "rpc_out" and f["payload"]["method"] == "error"]
+        self.assertEqual(len(errors), 2)
 
 
 class TestGatewayCapture(CaptureFixture):
