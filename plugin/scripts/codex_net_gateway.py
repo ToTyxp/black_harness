@@ -434,11 +434,17 @@ class UpstreamHealth:
     wss_ok: bool = False
     reason: str = "unprobed"
     verified_at: float = 0.0  # monotonic timestamp
-    checked_wall_iso: str = ""
+    checked_at: float = 0.0  # monotonic timestamp
     degraded_until: float = 0.0
 
     def is_fresh(self, now: float, ttl: float = HARD_TTL_SEC) -> bool:
         return self.verified_at > 0.0 and (now - self.verified_at) <= ttl
+
+    def is_checked_fresh(self, now: float, ttl: float = SOFT_TTL_SEC) -> bool:
+        return self.checked_at > 0.0 and (now - self.checked_at) <= ttl
+
+    def is_eligible(self, now: float, allow_countries: FrozenSet[str]) -> bool:
+        return self.eligible and self.loc in allow_countries and self.is_fresh(now)
 
     def to_public_dict(self, now: float, allow_countries: FrozenSet[str] = HARD_ALLOWED_COUNTRIES) -> Dict[str, Any]:
         return {
@@ -446,7 +452,7 @@ class UpstreamHealth:
             "label": self.candidate.label,
             "endpoint": format_host_port(self.candidate.host, self.candidate.port),
             "dial_scheme": self.candidate.dial_scheme,
-            "eligible": self.eligible and self.loc in allow_countries and self.is_fresh(now, HARD_TTL_SEC),
+            "eligible": self.is_eligible(now, allow_countries),
             "loc": self.loc,
             "colo": self.colo,
             "latency_ms": round(self.latency_ms, 1) if self.latency_ms < 90000 else None,
@@ -620,11 +626,9 @@ def probe_single_upstream_sync(
     ws_probe_url: str = WS_PROBE_URL,
 ) -> UpstreamHealth:
     """Clean-room 2-key env probe verifying both exit country (SG/AU) and WebSocket Upgrade over cand.proxy_url."""
-    now0 = time.monotonic()
-    wall_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    remaining = deadline_mono - now0
+    remaining = deadline_mono - time.monotonic()
     if remaining <= 0.25:
-        return UpstreamHealth(cand, eligible=False, reason="probe_deadline_exceeded", checked_wall_iso=wall_iso)
+        return UpstreamHealth(cand, reason="probe_deadline_exceeded", checked_at=time.monotonic())
 
     # Fast local TCP reachability precheck
     tcp_cap = min(1.2, max(0.2, remaining * 0.4))
@@ -632,7 +636,7 @@ def probe_single_upstream_sync(
         with socket.create_connection((cand.host, cand.port), timeout=tcp_cap):
             pass
     except OSError:
-        return UpstreamHealth(cand, eligible=False, reason="proxy_port_unreachable", checked_wall_iso=wall_iso)
+        return UpstreamHealth(cand, reason="proxy_port_unreachable", checked_at=time.monotonic())
 
     # Strict 2-key child environment: strips SSL_CERT_FILE, CURL_CA_BUNDLE, NO_PROXY, HOME, etc.
     clean_env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
@@ -699,9 +703,9 @@ def probe_single_upstream_sync(
     total_ms = (time.monotonic() - t_start) * 1000.0
 
     if rc_tr == -2:
-        return UpstreamHealth(cand, eligible=False, reason="probe_deadline_exceeded", checked_wall_iso=wall_iso)
+        return UpstreamHealth(cand, reason="probe_deadline_exceeded", checked_at=time.monotonic())
     if rc_tr != 0:
-        return UpstreamHealth(cand, eligible=False, reason=f"trace_curl_rc_{rc_tr}", checked_wall_iso=wall_iso)
+        return UpstreamHealth(cand, reason=f"trace_curl_rc_{rc_tr}", checked_at=time.monotonic())
 
     kv: Dict[str, str] = {}
     http_code = 0
@@ -725,7 +729,7 @@ def probe_single_upstream_sync(
             loc=loc,
             colo=colo,
             reason=f"trace_invalid_http_{http_code}",
-            checked_wall_iso=wall_iso,
+            checked_at=time.monotonic(),
         )
     if loc not in allow_countries:
         return UpstreamHealth(
@@ -735,12 +739,12 @@ def probe_single_upstream_sync(
             colo=colo,
             latency_ms=total_ms,
             reason=f"geo_blocked_loc_{loc}",
-            checked_wall_iso=wall_iso,
+            checked_at=time.monotonic(),
         )
 
     if rc_ws == -2:
         return UpstreamHealth(
-            cand, eligible=False, loc=loc, colo=colo, reason="probe_deadline_exceeded", checked_wall_iso=wall_iso
+            cand, loc=loc, colo=colo, reason="probe_deadline_exceeded", checked_at=time.monotonic()
         )
     ws_parts = out_ws.strip().split(":")
     ws_code = int(ws_parts[0]) if len(ws_parts) == 2 and ws_parts[0].isdigit() else 0
@@ -754,9 +758,10 @@ def probe_single_upstream_sync(
             latency_ms=total_ms,
             wss_ok=False,
             reason=f"wss_upgrade_failed_rc_{rc_ws}_http_{ws_code}",
-            checked_wall_iso=wall_iso,
+            checked_at=time.monotonic(),
         )
 
+    checked_at = time.monotonic()
     return UpstreamHealth(
         cand,
         eligible=True,
@@ -765,8 +770,8 @@ def probe_single_upstream_sync(
         latency_ms=total_ms,
         wss_ok=True,
         reason="ok",
-        verified_at=time.monotonic(),
-        checked_wall_iso=wall_iso,
+        verified_at=checked_at,
+        checked_at=checked_at,
     )
 
 
@@ -964,13 +969,9 @@ class GatewayEngine:
         if role == "desktop" and self.desktop_mode != "auto" and upstream_name != self.desktop_mode:
             return False
         h = self.health_map.get(upstream_name)
-        if h is None or not h.eligible:
+        if h is None or not h.is_eligible(now, self.allow_countries):
             return False
-        if endpoint is not None and h.candidate.endpoint != endpoint:
-            return False
-        if h.loc not in self.allow_countries:
-            return False
-        return h.is_fresh(now, HARD_TTL_SEC)
+        return endpoint is None or h.candidate.endpoint == endpoint
 
     def _bump_epoch_and_evict_locked(self, *, geo_revoked: bool = False) -> int:
         """Synchronous revocation barrier: increments epoch and closes any invalidated inflight/active tunnels."""
@@ -1016,7 +1017,7 @@ class GatewayEngine:
     def needs_soft_refresh(self, now: float) -> bool:
         if not self.health_map:
             return True
-        return any(not h.is_fresh(now, SOFT_TTL_SEC) for h in self.health_map.values())
+        return any(not h.is_checked_fresh(now) for h in self.health_map.values())
 
     async def refresh_probes(self, budget_sec: float = 6.5) -> Dict[str, UpstreamHealth]:
         assert self._probe_lock is not None
@@ -1083,6 +1084,7 @@ class GatewayEngine:
                     and prev.is_fresh(now_m, HARD_TTL_SEC)
                     and res.reason in ("probe_deadline_exceeded", "trace_curl_rc_28")
                 ):
+                    prev.checked_at = res.checked_at
                     new_map[name] = prev
                 else:
                     new_map[name] = res
@@ -1539,7 +1541,7 @@ class GatewayEngine:
                 res = self.status_dict()
                 role = str(req.get("require_ready_port") or "")
                 if role in ("bridge", "desktop"):
-                    ready = len(self.ordered_eligible_upstreams(role, time.monotonic())) > 0
+                    ready = res[f"selected_{role}"] is not None
                     res["ready"] = ready
                     if not ready:
                         res["ok"] = False

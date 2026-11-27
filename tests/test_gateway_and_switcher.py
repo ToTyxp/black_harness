@@ -6,6 +6,7 @@ Runs 100% deterministically under `run-readonly-check.sh` (`deny network*` + def
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
 import errno
 import hashlib
@@ -343,6 +344,72 @@ class TestGatewayAndSwitcherOffline(unittest.TestCase):
             gw.normalize_allowed_countries("*")
         with self.assertRaises(gw.GatewayError):
             gw.normalize_allowed_countries("")
+
+    def test_gateway_status_eligibility_agrees_with_routing_after_geo_narrowing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = gw.GatewayEngine(Path(tmp))
+            self.addCleanup(engine._executor.shutdown)
+            now = time.monotonic()
+            for name, country in (("xingyun", "AU"), ("clash", "SG")):
+                candidate = gw.UpstreamCandidate(name, name, gw.LOOPBACK_IPV4, 7000, "http", "unit")
+                engine.health_map[name] = gw.UpstreamHealth(
+                    candidate, eligible=True, loc=country, verified_at=now, checked_at=now,
+                )
+            self.assertTrue(engine.is_upstream_currently_valid("bridge", "xingyun", now))
+
+            status = engine.set_policy(allow_countries=["SG"])
+            self.assertEqual(status["selected_bridge"], "clash")
+            self.assertEqual(status["selected_desktop"], "clash")
+            for upstream in status["upstreams"]:
+                name = upstream["name"]
+                self.assertEqual(upstream["eligible"], name == "clash")
+                self.assertEqual(upstream["eligible"], engine.is_upstream_currently_valid("bridge", name, now))
+
+    def test_offline_check_is_soft_fresh_without_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = gw.GatewayEngine(Path(tmp))
+            self.addCleanup(engine._executor.shutdown)
+            candidate = gw.UpstreamCandidate("clash", "Clash", gw.LOOPBACK_IPV4, 7000, "http", "unit")
+            with patch.object(gw.socket, "create_connection", side_effect=ConnectionRefusedError), \
+                    patch.object(gw.time, "monotonic", side_effect=[100.0, 101.0]):
+                health = gw.probe_single_upstream_sync(candidate, engine.allow_countries, 105.0)
+
+            self.assertEqual(health.reason, "proxy_port_unreachable")
+            self.assertEqual(health.checked_at, 101.0)
+            self.assertEqual(health.verified_at, 0.0)
+            engine.health_map[candidate.name] = health
+            fresh_until = health.checked_at + gw.SOFT_TTL_SEC
+            self.assertFalse(engine.needs_soft_refresh(fresh_until))
+            self.assertTrue(engine.needs_soft_refresh(fresh_until + 0.01))
+            self.assertFalse(health.to_public_dict(fresh_until)["eligible"])
+
+    def test_transient_check_updates_soft_freshness_without_extending_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = gw.GatewayEngine(Path(tmp))
+            self.addCleanup(engine._executor.shutdown)
+            candidate = gw.UpstreamCandidate("clash", "Clash", gw.LOOPBACK_IPV4, 7000, "http", "unit")
+            now = time.monotonic()
+            verified_at = now - gw.SOFT_TTL_SEC - 1
+            engine.health_map[candidate.name] = gw.UpstreamHealth(
+                candidate, eligible=True, loc="SG", verified_at=verified_at, checked_at=verified_at,
+            )
+            timeout = gw.UpstreamHealth(candidate, reason="trace_curl_rc_28", checked_at=now)
+
+            async def refresh():
+                engine._probe_lock = asyncio.Lock()
+                return await engine.refresh_probes()
+
+            self.assertTrue(engine.needs_soft_refresh(now))
+            with patch.object(gw, "discover_upstreams", return_value=[candidate]), \
+                    patch.object(gw, "probe_single_upstream_sync", return_value=timeout):
+                health = asyncio.run(refresh())[candidate.name]
+            self.assertFalse(engine.needs_soft_refresh(now))
+            self.assertEqual(health.checked_at, now)
+            self.assertEqual(health.verified_at, verified_at)
+            self.assertTrue(health.to_public_dict(now)["eligible"])
+            expired = verified_at + gw.HARD_TTL_SEC + 0.01
+            self.assertFalse(health.to_public_dict(expired)["eligible"])
+            self.assertFalse(engine.is_upstream_currently_valid("bridge", candidate.name, expired))
 
     def test_loopback_normalization_and_self_loop_guard(self) -> None:
         for host in ("127.0.0.1", "127.0.1.25", "::1", "[::1]", "::ffff:127.0.0.1", "localhost", "LOCALHOST."):
