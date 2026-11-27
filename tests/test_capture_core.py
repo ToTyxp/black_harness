@@ -334,6 +334,20 @@ class TestCodexTap(CaptureFixture):
         self.assertTrue(capture["redacted"])
         self.assertNotIn("message-secret", self.log.read_text())
 
+    def test_fallback_does_not_capture_previous_output_after_disconnect(self):
+        self.env["BBX_FAKE_SCENARIO"] = json.dumps({"counter_file": "counter", "turns": [
+            {"final": "first answer"},
+            {"events": [{"type": "disconnect"}]},
+        ]})
+        output = self.root / "result.txt"
+        self.assert_ok(self.invoke("exec", "-o", output, "-", data=b"first prompt"))
+        failed = self.invoke("exec", "-o", output, "-", data=b"second prompt")
+        self.assertEqual(failed.returncode, 75, failed.stderr)
+        self.assertEqual(output.read_text(), "first answer")
+        first, second = (frame["payload"] for frame in frames(self.log))
+        self.assertEqual((first["exit_code"], first["output"]), (0, "first answer"))
+        self.assertEqual((second["exit_code"], second["output"]), (75, None))
+
     def test_rpc_interleaves_turns_and_approval_responses(self):
         with self.start("--no-daemon", "app-server", "--stdio") as process:
             def send(message):

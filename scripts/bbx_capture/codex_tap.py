@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -104,18 +105,32 @@ def cli_session(data):
     return None
 
 
-def output_text(cli):
+def output_paths(cli):
     output = cli.value("-o", "--output-last-message")
     if output is None:
-        return None
+        return ()
     path = Path(output)
-    if not path.is_absolute() and not path.exists() and (cwd := cli.value("-C", "--cd")):
-        path = Path(cwd) / path
+    if not path.is_absolute() and (cwd := cli.value("-C", "--cd")):
+        return path, Path(cwd) / path
+    return (path,)
+
+
+def output_state(path):
     try:
-        if path.is_file():
-            return text_bytes(path.read_bytes())
-    except OSError:
-        pass
+        current = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if stat.S_ISREG(current.st_mode):
+        return current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns
+    return None
+
+
+def output_text(before):
+    for path, previous in before.items():
+        with suppress(OSError):
+            current = output_state(path)
+            if current is not None and current != previous:
+                return text_bytes(path.read_bytes())
     return None
 
 
@@ -124,11 +139,16 @@ def record_cli(command, argv, cli, event, record):
     stderr = bytearray()
     stdin = bytearray()
     fallback = event == "fallback_exec"
+    before = {}
+    if fallback:
+        for path in output_paths(cli):
+            with suppress(OSError):
+                before[path] = output_state(path)
     status = run_relay(command, stdout.extend, stderr.extend, stdin.extend if fallback else None)
     payload = {"argv": argv, "exit_code": status, "stdout": text_bytes(stdout), "stderr": text_bytes(stderr)}
     if fallback:
         session = cli_session(stdout) or cli.resume_id
-        record(event, {**payload, "stdin": text_bytes(stdin), "output": output_text(cli)},
+        record(event, {**payload, "stdin": text_bytes(stdin), "output": output_text(before)},
                thread_id=session)
     else:
         record(event, payload)
