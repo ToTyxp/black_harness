@@ -279,7 +279,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 os.environ.pop(key, None)
             os.environ.update(overrides)
             process = self.run_cli(*command, RUNTIME / "bbx_exec_supervisor.py",
-                                   prompt, self.root, sid, "", sys.executable, "-c", code)
+                                   prompt, self.root, sid, sys.executable, "-c", code)
         self.assertTrue(metrics.is_file(), process.stderr)
         self.assertEqual(stat.S_IMODE(metrics.stat().st_mode), 0o600)
         return process.returncode, json.loads(metrics.read_text())
@@ -1221,13 +1221,13 @@ class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
     def test_v9_preflight_opens_one_ticket_per_failure(self):
         repo, _, prompt = self.init_review_repo()
         executable = self.script("codex", "raise SystemExit(0)\n")
-        failure = adapters._PreflightError("gateway_preflight_failed", "private-preflight-root")
+        failure = adapters._PreflightError("proxy_port_unreachable", "private-preflight-root")
         spec = {"slice_id": "test", "intent": "Check", "objective": "Check", "verify_cmd": "true",
                 "scope": {"allowed": ["tracked.txt"], "protected": []}, "context_refs": []}
         set_workspace_pause(str(self.root), False)
         with (patch.dict(os.environ, CODEX_BIN=str(executable)),
               patch.object(bbx.git, "RUNS", self.root / "managed"),
-              patch.object(adapters, "_gateway_preflight", side_effect=failure),
+              patch.object(adapters, "_proxy_preflight", side_effect=failure),
               patch.object(adapters.bbx_codex_pool, "run_request") as dispatch):
             rc, batch = self.bbx_cli("batch-init", repo, "--branch", "feat/test", "--goal", "Check",
                                      "--slices", json.dumps([spec]))
@@ -1248,7 +1248,7 @@ class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
         tickets = triage_mailer.build_verified_tickets(events, [])
         self.assertCountEqual([ticket["event_ids"] for ticket in tickets], [[e["event_id"]] for e in events])
         for event in events:
-            self.assert_local_only(event, "gateway_preflight_failed")
+            self.assert_local_only(event, "proxy_port_unreachable")
 
     def test_post_tool_keeps_unrecorded_and_untrusted_preflight_anomalies(self):
         set_workspace_pause(str(self.root), False)
@@ -1284,7 +1284,7 @@ class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
             return {"status": 0, "session_id": session, "final": final}
 
         with (patch.dict(os.environ, CODEX_BIN=str(executable)),
-              patch.object(adapters, "_gateway_preflight", return_value={}),
+              patch.object(adapters, "_proxy_preflight", return_value={"bind_host": "127.0.0.1", "proxy_port": 18795}),
               patch.object(adapters, "prepare_home", return_value=self.home),
               patch.object(adapters.bbx_codex_pool, "run_request", side_effect=respond)):
             rc, result = self.review_cli(repo, prompt, "--out", out)
