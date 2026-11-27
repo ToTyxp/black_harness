@@ -38,12 +38,28 @@ class DummyWriter:
     def __init__(self) -> None:
         self.buffer = bytearray()
         self.closed = False
+        self.transport = Mock()
 
     def write(self, data: bytes) -> None:
         self.buffer.extend(data)
 
     def close(self) -> None:
         self.closed = True
+
+
+class SpliceWriter(DummyWriter):
+    def __init__(self) -> None:
+        super().__init__()
+        self.eof = asyncio.Event()
+
+    async def drain(self) -> None:
+        pass
+
+    def can_write_eof(self) -> bool:
+        return True
+
+    def write_eof(self) -> None:
+        self.eof.set()
 
 
 class TestDesktopSwitcherInstaller(unittest.TestCase):
@@ -589,6 +605,8 @@ class TestGatewayAndSwitcherOffline(unittest.TestCase):
             self.assertEqual(evicted, 1)
             self.assertTrue(c_writer.closed)
             self.assertTrue(u_writer.closed)
+            c_writer.transport.abort.assert_called_once_with()
+            u_writer.transport.abort.assert_called_once_with()
             self.assertEqual(len(engine.active_tunnels), 0)
 
     def test_switcher_strips_hostile_no_proxy_and_recovers_legacy_env(self) -> None:
@@ -644,6 +662,66 @@ class TestGatewayAndSwitcherOffline(unittest.TestCase):
             self.assertEqual(env_file.read_bytes(), orig)
             self.assertFalse(sw.pending_tx_path(fake_home).exists())
             DummyGwMod.control_rpc.assert_not_called()
+
+
+class TestGatewaySplice(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.engine = gw.GatewayEngine(Path(directory.name))
+        self.addCleanup(self.engine._executor.shutdown)
+
+    async def asyncSetUp(self) -> None:
+        self.client_reader = asyncio.StreamReader()
+        self.upstream_reader = asyncio.StreamReader()
+        self.client_writer = SpliceWriter()
+        self.upstream_writer = SpliceWriter()
+
+    async def splice(self) -> None:
+        await self.engine._bidirectional_splice(
+            self.client_reader, self.client_writer, self.upstream_reader, self.upstream_writer,
+        )
+
+    async def test_client_half_close_allows_delayed_upstream_response(self) -> None:
+        self.client_reader.feed_data(b"request")
+        self.client_reader.feed_eof()
+
+        async def respond_after_request_eof():
+            await self.upstream_writer.eof.wait()
+            self.assertEqual(self.upstream_writer.buffer, b"request")
+            self.assertFalse(self.upstream_writer.closed)
+            self.upstream_reader.feed_data(b"delayed response")
+            self.upstream_reader.feed_eof()
+
+        await asyncio.wait_for(asyncio.gather(self.splice(), respond_after_request_eof()), timeout=2)
+        self.assertEqual(self.client_writer.buffer, b"delayed response")
+        self.assertTrue(self.client_writer.eof.is_set())
+        for writer in (self.client_writer, self.upstream_writer):
+            self.assertTrue(writer.closed)
+            writer.transport.abort.assert_not_called()
+
+    async def test_transport_error_aborts_both_sides(self) -> None:
+        self.upstream_reader.set_exception(ConnectionResetError("reset"))
+        with self.assertRaises(ConnectionResetError):
+            await asyncio.wait_for(self.splice(), timeout=2)
+        for writer in (self.client_writer, self.upstream_writer):
+            self.assertTrue(writer.closed)
+            writer.transport.abort.assert_called_once_with()
+
+    async def test_splice_cancellation_aborts_both_sides(self) -> None:
+        self.client_reader.feed_eof()
+        splice = asyncio.create_task(self.splice())
+        try:
+            await asyncio.wait_for(self.upstream_writer.eof.wait(), timeout=2)
+            splice.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await splice
+        finally:
+            splice.cancel()
+            await asyncio.gather(splice, return_exceptions=True)
+        for writer in (self.client_writer, self.upstream_writer):
+            self.assertTrue(writer.closed)
+            writer.transport.abort.assert_called_once_with()
 
 
 class WorkerCrash(BaseException):

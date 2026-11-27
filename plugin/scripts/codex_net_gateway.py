@@ -795,6 +795,12 @@ class ActiveTunnel:
     endpoint: Optional[Tuple[str, int, str]] = None
 
 
+def _abort_streams(*writers: asyncio.StreamWriter) -> None:
+    for writer in writers:
+        writer.transport.abort()
+        writer.close()
+
+
 async def dial_upstream_tunnel(
     cand: UpstreamCandidate, target_host: str, target_port: int, timeout: float = DIAL_TIMEOUT_SEC
 ) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
@@ -997,8 +1003,7 @@ class GatewayEngine:
         for tid, tun in list(self.active_tunnels.items()):
             if not self.is_upstream_currently_valid(tun.role, tun.upstream_name, now, tun.endpoint):
                 self.active_tunnels.pop(tid, None)
-                tun.client_writer.close()
-                tun.upstream_writer.close()
+                _abort_streams(tun.client_writer, tun.upstream_writer)
                 closed_count += 1
         if closed_count or cancelled or geo_revoked:
             append_gateway_error_log(self.gw_dir, "epoch_eviction", {
@@ -1266,8 +1271,6 @@ class GatewayEngine:
     async def handle_data_client(
         self, role: str, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter
     ) -> None:
-        tunnel_id: Optional[int] = None
-        up_writer: Optional[asyncio.StreamWriter] = None
         try:
             first = await asyncio.wait_for(client_reader.readexactly(1), timeout=5.0)
             try:
@@ -1280,10 +1283,6 @@ class GatewayEngine:
         except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError, OSError):
             pass
         finally:
-            if tunnel_id is not None:
-                self.active_tunnels.pop(tunnel_id, None)
-            if up_writer is not None:
-                up_writer.close()
             client_writer.close()
             try:
                 await client_writer.wait_closed()
@@ -1362,7 +1361,6 @@ class GatewayEngine:
             return
 
         try:
-            await client_writer.drain()
             await self._bidirectional_splice(client_reader, client_writer, up_reader, up_writer)
         finally:
             self.active_tunnels.pop(committed_tid, None)
@@ -1380,28 +1378,29 @@ class GatewayEngine:
         u_writer: asyncio.StreamWriter,
     ) -> None:
         async def _pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
-            try:
-                while True:
-                    data = await src.read(65536)
-                    if not data:
-                        break
-                    dst.write(data)
-                    await dst.drain()
-            except Exception:
-                pass
-            finally:
-                try:
-                    dst.close()
-                except Exception:
-                    pass
+            while data := await src.read(65536):
+                dst.write(data)
+                await dst.drain()
+            if dst.can_write_eof():
+                dst.write_eof()
 
-        t1 = asyncio.create_task(_pipe(c_reader, u_writer))
-        t2 = asyncio.create_task(_pipe(u_reader, c_writer))
-        await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
-        for t in (t1, t2):
-            if not t.done():
-                t.cancel()
-        await asyncio.gather(t1, t2, return_exceptions=True)
+        tasks: Tuple[asyncio.Task[None], ...] = ()
+        try:
+            await c_writer.drain()
+            tasks = (
+                asyncio.create_task(_pipe(c_reader, u_writer)),
+                asyncio.create_task(_pipe(u_reader, c_writer)),
+            )
+            await asyncio.gather(*tasks)
+        except BaseException:
+            _abort_streams(c_writer, u_writer)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        else:
+            c_writer.close()
+            u_writer.close()
 
     async def _handle_socks5(
         self, role: str, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -1676,8 +1675,7 @@ class GatewayEngine:
             bridge_srv.close()
             for tid, tun in list(self.active_tunnels.items()):
                 self.active_tunnels.pop(tid, None)
-                tun.client_writer.close()
-                tun.upstream_writer.close()
+                _abort_streams(tun.client_writer, tun.upstream_writer)
             await asyncio.gather(desk_srv.wait_closed(), bridge_srv.wait_closed(), return_exceptions=True)
             self._executor.shutdown(wait=False)
             os.close(lock_fd)
