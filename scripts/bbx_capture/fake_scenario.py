@@ -36,8 +36,6 @@ ROLES = {"refactor-split": "refactor", "worker": "feat", "review-fix": "fix"}
 
 
 _TASK_FIELDS = {"run_id", "slice_id", "round_id", "base_sha", "expected_head_sha", "spec_version"}
-_SPEC_FIELDS = {"intent", "scope", "verify_cmd", "context_refs", "objective",
-                "disambiguation", "tradeoff_bias", "acceptance"}
 
 
 def embedded_task(prompt):
@@ -48,9 +46,7 @@ def embedded_task(prompt):
         except ValueError:
             continue
         if isinstance(value, dict) and _TASK_FIELDS <= value.keys():
-            spec, _ = ledger.validate_slice_spec(
-                {key: value[key] for key in _SPEC_FIELDS & value.keys()}, require_runnable=True,
-            )
+            spec, _ = ledger.validate_slice_spec(value, require_runnable=True)
             return {**value, **spec}
     return None
 
