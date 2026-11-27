@@ -1,5 +1,7 @@
 """Inspect visible shell words without evaluating shell or interpreter code."""
 
+from __future__ import annotations
+
 from argparse import ArgumentError, ArgumentParser
 import os
 from pathlib import Path
