@@ -826,6 +826,7 @@ class TestSwitcherTransactions(unittest.TestCase):
             "allow_countries": sorted(defaults.ALLOWED_EXIT_COUNTRIES),
         }
         self.online = {"xingyun", "clash"}
+        self.latencies = {"xingyun": 30.0, "clash": 20.0}
         self.gateway = SimpleNamespace(
             GatewayError=gw.GatewayError,
             VALID_MODES=gw.VALID_MODES,
@@ -886,8 +887,9 @@ class TestSwitcherTransactions(unittest.TestCase):
             "selected_bridge": bridge_candidates[0] if bridge_candidates else None,
             "selected_desktop": desktop_candidates[0] if desktop_candidates else None,
             "upstreams": [
-                {"name": name, "label": label, "eligible": name in self.online, "loc": "SG", "latency_ms": latency}
-                for name, label, latency in (("xingyun", "星云", 30.0), ("clash", "Clash", 20.0))
+                {"name": name, "label": label, "eligible": name in self.online,
+                 "loc": "SG", "latency_ms": self.latencies[name]}
+                for name, label in (("xingyun", "星云"), ("clash", "Clash"))
             ],
         }
 
@@ -980,6 +982,27 @@ class TestSwitcherTransactions(unittest.TestCase):
                 with self.subTest(extra_args=extra_args), patch("sys.stdout", new_callable=io.StringIO) as output:
                     self.assertEqual(sw.main(["inspect", "--ui", *extra_args]), 0)
                     self.assertEqual(output.getvalue().splitlines(), expected)
+
+    def test_eligible_upstreams_show_connected_without_numeric_latency(self):
+        for latency in (None, True):
+            with self.subTest(latency=latency):
+                self.latencies.update(xingyun=latency, clash=latency)
+                items = sw.ui_profile_items(home=self.home, gw_mod=self.gateway)
+                labels = dict(items)
+                self.assertIn("可用 → Clash SG 已连通", labels["gateway_auto"])
+                self.assertIn("出口 SG · 已连通", labels["gateway_xingyun"])
+                self.assertIn("出口 SG · 已连通", labels["gateway_clash"])
+
+                details = sw.profile_text(self._check())
+                self.assertRegex(details, r"(?m)^当前命中：星云 .+ · 已连通$")
+                self.assertRegex(details, r"(?m)^  ✓ 星云 .+ · 已连通$")
+
+                with (
+                    patch.object(sw, "inspect_profiles", return_value=self._inspect()),
+                    patch("sys.stdout", new_callable=io.StringIO) as output,
+                ):
+                    self.assertEqual(sw.main(["inspect", "--ui", "--with-ids"]), 0)
+                self.assertEqual(output.getvalue().splitlines(), [f"{p}\t{label}" for p, label in items])
 
     def test_check_and_apply_share_gateway_proxy_values(self):
         port = self.gateway_status["desktop_port"]

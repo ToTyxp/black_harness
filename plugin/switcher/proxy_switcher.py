@@ -850,15 +850,20 @@ def ensure_verified_gateway_status(
     return gw_dir, probe_verified_gateway(gw_mod, gw_dir, info, max(1.0, budget_ms / 1000.0))
 
 
+def _format_latency_tag(ms: Any) -> str:
+    if isinstance(ms, (int, float)) and not isinstance(ms, bool):
+        return f"{int(round(ms))}ms"
+    return "已连通"
+
+
 def format_upstream_line(u: Dict[str, Any]) -> str:
     label = str(u.get("label") or u.get("name") or "未知")
     ep = str(u.get("endpoint") or "")
     loc = str(u.get("loc") or "")
     colo = str(u.get("colo") or "")
-    ms = u.get("latency_ms")
     if u.get("eligible"):
         loc_tag = f"{loc}" + (f"·{colo}" if colo else "")
-        ms_tag = f"{int(round(ms))}ms" if isinstance(ms, (int, float)) else "已连通"
+        ms_tag = _format_latency_tag(u.get("latency_ms"))
         return f"✓ {label} ({ep}) · 出口 {loc_tag} · {ms_tag}"
     reason = str(u.get("reason") or "不可用")
     if reason.startswith("geo_blocked_loc_"):
@@ -1327,13 +1332,15 @@ def ui_profile_items(home: Optional[Path] = None, gw_mod: Optional[Any] = None) 
         if mode == "auto":
             best = up_map.get(info["gateway"]["selected_bridge"])
             if best and best.get("eligible"):
-                summary = f"可用 → {best['label']} {best.get('loc','')} {int(round(best['latency_ms']))}ms"
+                ms_tag = _format_latency_tag(best.get("latency_ms"))
+                summary = f"可用 → {best['label']} {best.get('loc','')} {ms_tag}"
             else:
                 summary = "当前无自动选中的可用通道"
         else:
             u = up_map.get(mode)
             if u and u.get("eligible"):
-                summary = f"出口 {u.get('loc','')} · {int(round(u['latency_ms']))}ms"
+                ms_tag = _format_latency_tag(u.get("latency_ms"))
+                summary = f"出口 {u.get('loc','')} · {ms_tag}"
             elif u and str(u.get("reason", "")).startswith("geo_blocked_loc_"):
                 summary = f"出口 {u.get('loc','?')} 不在允许范围内"
             else:
@@ -1348,10 +1355,11 @@ def ui_list_lines(home: Optional[Path] = None, gw_mod: Optional[Any] = None) -> 
 
 def profile_text(checked: Dict[str, Any]) -> str:
     chosen = checked["chosen_upstream"]
+    ms_tag = _format_latency_tag(chosen.get("latency_ms"))
     lines = [
         f"目标模式：{checked['name']}",
         f"网关入口：{checked['bind_host']}:{checked['desktop_port']}（仅限新加坡 SG / 澳洲 AU 出口）",
-        f"当前命中：{chosen['label']} · 出口 {chosen.get('loc','')} ({chosen.get('colo','')}) · {int(round(chosen['latency_ms']))}ms",
+        f"当前命中：{chosen['label']} · 出口 {chosen.get('loc','')} ({chosen.get('colo','')}) · {ms_tag}",
         "",
         "通道实测明细（同域 TLS、地域围栏和未认证端点可达检测）",
     ]
