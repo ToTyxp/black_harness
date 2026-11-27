@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""BBX V8.0 external capture rehearsal and dual-source compliance auditor CLI."""
+"""BBX V9.0 external capture rehearsal and dual-source compliance auditor CLI."""
 
 import argparse
 from pathlib import Path
@@ -19,7 +19,7 @@ def build_parser():
     reh.add_argument("--out-dir", type=Path, default=None)
     reh.add_argument("--live-codex", action="store_true", help="Transparently wrap real codex CLI over real SG/AU gateway.")
     reh.add_argument("--codex-bin", default="", help="Explicit real codex executable when --live-codex is set.")
-    reh.add_argument("--strict", action="store_true", default=True)
+    reh.add_argument("--strict", action=argparse.BooleanOptionalAction, default=True)
     reh.add_argument("--keep-sandbox", action="store_true")
 
     aud = sub.add_parser("audit-bundle", help="Audit an existing capture bundle directory.")
@@ -39,17 +39,18 @@ def build_parser():
 
 
 def main(argv=None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     if args.command == "rehearse":
         from bbx_capture import rehearsal
         return rehearsal.run_cli(args)
-    if args.command == "audit-bundle":
-        from bbx_capture import auditor
-        return auditor.run_audit_bundle_cli(args)
-    if args.command == "audit-session":
-        from bbx_capture import auditor
+    from bbx_capture import auditor
+    try:
+        if args.command == "audit-bundle":
+            return auditor.run_audit_bundle_cli(args)
         return auditor.run_audit_session_cli(args)
-    return 64
+    except auditor.AuditInputError as error:
+        parser.error(str(error))
 
 
 if __name__ == "__main__":

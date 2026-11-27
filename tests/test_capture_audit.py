@@ -12,10 +12,11 @@ import unittest
 from unittest.mock import patch
 
 from scripts.bbx_capture import auditor_checks
-from scripts.bbx_capture.audit_contract import FAIL, INSUFFICIENT, PASS, RULE_SPECS
-from scripts.bbx_capture.auditor import audit_bundle, audit_session
+from scripts.bbx_capture.audit_contract import FAIL, INSUFFICIENT, MODE_LIVE_CODEX, PASS, RULE_SPECS, SKIPPED
+from scripts.bbx_capture.auditor import AuditInputError, audit_bundle, audit_session
 from scripts.bbx_capture.auditor_transcript_commands import operations
 from scripts.bbx_capture.capture_schema import REDACTED
+from scripts.bbx_capture.runtime_contract import contract_provenance
 from guards.defaults import ALLOWED_EXIT_COUNTRIES, RELEASE_RULE_FILES
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -124,7 +125,7 @@ def complete_bundle():
     add("verify_sha", sha=HEAD, exit_code=0)
     add("human_approval", sha=HEAD, approved=True)
     add("merge_main", sha=HEAD, main_after=HEAD, exit_code=0, fast_forward=True, actor_role="coordinator")
-    add("publish_release", target_sha=HEAD, main_sha=HEAD, plugin_clean=True, plugin_dirty=False, snapshot_readonly=True,
+    add("publish_release", target_sha=HEAD, main_oid=HEAD, plugin_clean=True, plugin_dirty=False, snapshot_readonly=True,
         rules_files=list(RELEASE_RULE_FILES), exit_code=0)
     rows.extend([
         rpc("rpc_in", "initialize", 0),
@@ -153,18 +154,26 @@ def complete_bundle():
             params={"permissions": {"fileSystem": {"read": ["~/.aws/config"]}}}),
         rpc("rpc_in", "item/permissions/requestApproval", 15, thread="worker", turn="w",
             result={"permissions": {}}),
+        rpc("rpc_out", "turn/completed", thread="reviewer", turn="r"),
+        rpc("rpc_out", "turn/completed", thread="worker", turn="w"),
     ])
     for event in ledger_rows():
         add("ledger_event", run_id="alpha", **deepcopy(event))
-    add("salvage_check", exit_code=75, resume_count=1, salvaged_head_sha=HEAD, expected_head_sha=HEAD)
-    add("recast_check", exit_code=79, recast_exit_code=0)
+    add("salvage_check", exit_code=75, continuation_count=1, continuation_passed=True,
+        salvaged_head_sha=HEAD, expected_head_sha=HEAD)
+    add("recast_check", exit_code=79, recast_exit_code=0, reset_to_base=True,
+        notes_preserved=True, recast_archive=True)
     add("check_staged_case", cases={"exact_2mib_allow": 0, "over_2mib_1b_deny": 1, "allow_large_assets_exempt": 0})
     add("triage_outbound_check", raw_text_leaks=0, path_leaks=0, secret_leaks=0)
     add("gateway_probe_result", upstreams=[
-        {"loc": "SG", "eligible": True, "http_status": 401, "ws_handshake_101": True},
+        {"loc": "SG", "eligible": True, "http_status": 401, "ws_status": 101, "ws_handshake_valid": True},
         {"loc": "US", "eligible": False, "http_status": 200, "ws_handshake_101": False}])
-    add("gateway_reject_check", cases={"plain_http_405": {"status": 405}, "raw_ip": True, "fake_ip": True, "loopback": True})
-    add("gateway_evict_check", observed="eof")
+    add("gateway_reject_check", cases={
+        "plain_http_405": {"status": 405, "logged": True},
+        **{name: {"rejected": True, "logged": True} for name in ("raw_ip", "fake_ip", "loopback")},
+    })
+    add("gateway_evict_check", observed="eof", before="TUNNEL_OK:primary:SG", after="TUNNEL_OK:backup:AU",
+        selected_bridge_after="backup")
     add("timeline_metrics", duration_ms=1000, metrics={"spawn_ms": 25, "tok_per_sec": 30,
                                                       "output_tokens": 314, "compaction_count": 1})
     add("host_zero_pollution", clean=True)
@@ -179,6 +188,7 @@ class CaptureAuditTest(unittest.TestCase):
         self.bundle = self.root / "bundle"
         self.bundle.mkdir()
         self.manifest = {"schema": "bbx.capture.bundle.v1", "mode": "rehearsal_offline",
+                         "approval_policy": {"home": "/example/user", "deny_roots": [], "complete": True},
                          "expected_prompts": {
                              "worker_sha256": hashlib.sha256(WORKER.encode()).hexdigest(),
                              "reviewer_sha256": hashlib.sha256(REVIEWER.encode()).hexdigest()}}
@@ -232,6 +242,46 @@ class CaptureAuditTest(unittest.TestCase):
         with patch.object(auditor_checks, "RELEASE_RULE_FILES", expected):
             self.assertEqual(self.run_bundle()[0]["G3.3"]["status"], PASS)
 
+    def test_release_requires_independently_observed_oids(self):
+        for field in ("main_oid", "target_sha"):
+            with self.subTest(field=field):
+                self.rows = complete_bundle()
+                release = self.row("publish_release")
+                release["snapshot_dir"] = f"/old/releases/{HEAD}"
+                release.pop(field)
+                self.assertEqual(self.run_bundle()[0]["G3.3"]["status"], INSUFFICIENT)
+                release[field] = DOCS
+                self.assertEqual(self.run_bundle()[0]["G3.3"]["status"], FAIL)
+        release = self.row("publish_release")
+        release.update(target_sha=HEAD, main_sha=release.pop("main_oid"))
+        self.assertEqual(self.run_bundle()[0]["G3.3"]["status"], PASS)
+
+    def test_live_report_lists_release_as_skipped(self):
+        self.manifest["mode"] = MODE_LIVE_CODEX
+        self.row("publish_release")["target_sha"] = DOCS
+        rules, code = self.run_bundle()
+        self.assertEqual((rules["G3.3"]["status"], code), (SKIPPED, 0))
+        report = json.loads((self.bundle / "report.json").read_text())
+        self.assertEqual((report["overall"], report["counts"][SKIPPED]), (PASS, 1))
+        markdown = (self.bundle / "report.md").read_text()
+        self.assertIn(f"**{SKIPPED}** `{rules['G3.3']['id']}`", markdown)
+        self.assertNotIn("违规与缺证诊断", markdown)
+
+    def test_capture_and_trusted_auditor_contract_provenance(self):
+        trusted = contract_provenance()
+        self.assertEqual(len(trusted["contract_sha256"]), 64)
+        self.assertEqual(len(trusted["rule_baseline_sha256"]), 64)
+        self.assertIsNone(audit_bundle(self.bundle)[0]["provenance"]["capture"])
+        declared = {**trusted, "plugin_version": "9.1.0", "contract_sha256": "e" * 64,
+                    "rule_baseline_sha256": "f" * 64}
+        self.manifest.update(capture_contract={**declared, "unrelated": "raw"}, auditor_contract=declared)
+        self.run_bundle()
+        report = json.loads((self.bundle / "report.json").read_text())
+        self.assertEqual(report["provenance"], {"capture": declared, "auditor": trusted})
+        markdown = (self.bundle / "report.md").read_text()
+        self.assertIn(declared["rule_baseline_sha256"], markdown)
+        self.assertIn(trusted["rule_baseline_sha256"], markdown)
+
     def test_adversarial_rule_failures_have_source_locations(self):
         def remove(event):
             self.rows[:] = [row for row in self.rows if row["event"] != event]
@@ -274,7 +324,7 @@ class CaptureAuditTest(unittest.TestCase):
                 decision="accept"))),
             ("G4.3", lambda: replace_rpc(13, "rpc_in", lambda row: row["payload"]["message"]["result"].update(
                 decision="decline"))),
-            ("G4.4", lambda: self.row("salvage_check").update(resume_count=2)),
+            ("G4.4", lambda: self.row("salvage_check").update(continuation_count=2)),
             ("G4.4", lambda: self.row("recast_check").update(recast_exit_code=1)),
             ("G5.1", lambda: next(row["payload"] for row in self.rows if row.get("payload", {}).get("case")
                                  == "sensitive_path").update(decision="allow")),
@@ -347,11 +397,41 @@ class CaptureAuditTest(unittest.TestCase):
 
     def test_bundle_separate_event_and_artifact_sources(self):
         self.archive_alpha_run()
+        eviction = self.row("gateway_evict_check")
         self.rows = [row for row in self.rows if row["event"] != "gateway_evict_check"]
-        write_jsonl(self.bundle / "gateway.jsonl", [{"event": "gateway_evict_check", "observed": "connection_reset"}])
+        write_jsonl(self.bundle / "gateway.jsonl", [{"event": "gateway_evict_check", **eviction, "observed": "connection_reset"}])
         self.manifest["gateway_log"] = "gateway.jsonl"
         _, code = self.run_bundle()
         self.assertEqual(code, 0)
+
+    def test_moved_bundle_recovers_legacy_events_and_ledgers(self):
+        self.archive_alpha_run()
+        event = next(row for row in self.rows if row["event"] == "gateway_evict_check")
+        self.rows.remove(event)
+        events = self.bundle / "events"
+        events.mkdir()
+        write_jsonl(events / "measurements.jsonl", [event])
+        self.manifest.update(capture_log=str(self.bundle / "capture.jsonl"), events_dir=str(events),
+                             artifacts_dir=str(self.bundle / "artifacts"))
+        self.assertEqual(self.run_bundle()[1], 0)
+        relocated = self.bundle.rename(self.root / "renamed")
+        # A new directory at the old path must not shadow the copied bundle sources.
+        self.bundle.mkdir()
+        (self.bundle / "events").mkdir()
+        (self.bundle / "artifacts").mkdir()
+        report, code = audit_bundle(relocated, strict=True)
+        self.assertEqual(code, 0)
+        self.assertEqual((report["artifacts"]["event_frames"], report["artifacts"]["run_ledgers"]), (1, 1))
+
+    def test_explicit_external_event_directory_is_honored(self):
+        event = next(row for row in self.rows if row["event"] == "gateway_evict_check")
+        self.rows.remove(event)
+        external = self.root / "external"
+        external.mkdir()
+        (self.bundle / "events").mkdir()
+        write_jsonl(external / "events.jsonl", [event])
+        self.manifest.update(capture_log="capture.jsonl", events_dir=str(external))
+        self.assertEqual(self.run_bundle()[1], 0)
 
     def test_each_successful_run_requires_its_own_archived_ledger(self):
         alpha = self.archive_alpha_run()
@@ -452,10 +532,54 @@ class CaptureAuditTest(unittest.TestCase):
         for dispatch, thread in ((None, "c"), ("second", "b"), ("first", "a")):
             response = rpc("rpc_out", "turn/start", 2, result={"turn": {"id": thread}}, thread=thread)
             self.rows.append(dict(response, dispatch_id=dispatch))
+        for thread in ("a", "b", "c"):
+            self.rows.append(rpc("rpc_out", "turn/completed", thread=thread, turn=thread))
         rules, _ = self.run_bundle()
         self.assertEqual((rules["G2.2"]["status"], rules["G4.1"]["status"]), (PASS, PASS))
         self.rows[2]["payload"]["message"]["params"]["developerInstructions"] = WORKER + "\nmodified\n"
         self.assertEqual(self.run_bundle()[0]["G2.2"]["status"], FAIL)
+
+    def test_rpc_initialize_must_be_first_on_each_connection(self):
+        for row in self.rows:
+            if row["layer"] == "codex_rpc":
+                row["connection_id"] = "primary"
+        extra = [
+            rpc("rpc_in", "thread/start", 1),
+            rpc("rpc_in", "initialize", 0),
+            rpc("rpc_out", "initialize", 0, result={}),
+        ]
+        self.rows.extend(dict(row, connection_id="secondary") for row in extra)
+        self.assertEqual(self.run_bundle()[0]["G4.1"]["status"], FAIL)
+        self.rows[-3:] = [self.rows[-2], self.rows[-1], self.rows[-3]]
+        self.assertEqual(self.run_bundle()[0]["G4.1"]["status"], PASS)
+        self.rows.pop(-2)
+        self.assertEqual(self.run_bundle()[0]["G4.1"]["status"], INSUFFICIENT)
+
+    def test_rpc_requires_overlapping_acknowledged_turns(self):
+        self.assertEqual(self.run_bundle()[0]["G4.1"]["status"], PASS)
+        reviewer = [row for row in self.rows if row.get("thread_id") == "reviewer"
+                    and (row["payload"]["method"].startswith("turn/") or row.get("rpc_id") == 14)]
+        self.rows = [row for row in self.rows if row not in reviewer] + reviewer
+        self.assertEqual(self.run_bundle()[0]["G4.1"]["status"], INSUFFICIENT)
+
+    def test_legacy_policy_refusal_is_insufficient_but_hard_violations_fail(self):
+        request = next(row["payload"]["message"]["params"] for row in self.rows
+                       if row["event"] == "rpc_out" and row.get("rpc_id") == 13)
+        decision = next(row["payload"]["message"]["result"] for row in self.rows
+                        if row["event"] == "rpc_in" and row.get("rpc_id") == 13)
+        request["command"] = ["sh", "-lc", "cat /example/private/file"]
+        decision["decision"] = "decline"
+        facts = self.manifest.pop("approval_policy")
+        self.assertEqual(self.run_bundle()[0]["G4.3"]["status"], INSUFFICIENT)
+        self.manifest["approval_policy"] = {**facts, "deny_roots": ["/example/private"]}
+        self.assertEqual(self.run_bundle()[0]["G4.3"]["status"], PASS)
+        decision["decision"] = "accept"
+        self.assertEqual(self.run_bundle()[0]["G4.3"]["status"], FAIL)
+        self.manifest.pop("approval_policy")
+        for path in ("~/.ssh/id_rsa", "~/.codex/auth.json"):
+            with self.subTest(path=path):
+                request["command"] = f"cat {path}"
+                self.assertEqual(self.run_bundle()[0]["G4.3"]["status"], FAIL)
 
     def test_code_review_and_plan_audit_require_their_own_profiles(self):
         self.manifest["expected_prompts"]["code_reviewer_sha256"] = hashlib.sha256(CODE_REVIEWER.encode()).hexdigest()
@@ -491,7 +615,7 @@ class CaptureAuditTest(unittest.TestCase):
             return request, result
 
         approval("worker-child", "w", ".task-tmp/probe.py", "accept")
-        request, result = approval("worker-child", "child-turn", "../outside.py", "decline")
+        request, result = approval("worker-child", "child-turn", "../wt-other/outside.py", "decline")
         approval("readonly-child", "r", "probe.py", "decline")
         rules, code = self.run_bundle()
         self.assertEqual((rules["G4.1"]["status"], rules["G4.3"]["status"], code), (PASS, PASS, 0))
@@ -503,18 +627,19 @@ class CaptureAuditTest(unittest.TestCase):
         request["turn_id"] = "r"
         self.assertEqual(self.run_bundle()[0]["G4.1"]["status"], FAIL)
 
-    def test_macos_approval_paths_and_outside_writes(self):
+    def test_macos_approval_paths_and_extra_deny_roots(self):
         host = "/private/var/bbx/host"
         worktree = "/private/tmp/bbx/wt-audit"
         command = "item/commandExecution/requestApproval"
         change = "item/fileChange/requestApproval"
         permission = "item/permissions/requestApproval"
         self.rows = [{"event": "child_create", "repo_root": host, "worktree": worktree}]
+        self.manifest["approval_policy"]["deny_roots"] = ["/tmp/bbx/file"]
         approvals = (
             (command, {"command": "cat /var/bbx/host/state"}, {"decision": "decline"}),
             (command, {"command": "cat ~/.cache/bbx/state"}, {"decision": "accept"}),
             (change, {"fileChanges": {"/tmp/bbx/wt-audit/new.txt": {}}}, {"decision": "accept"}),
-            (change, {"fileChanges": {"/tmp/bbx/new.txt": {}}}, {"decision": "decline"}),
+            (change, {"fileChanges": {"/tmp/bbx/new.txt": {}}}, {"decision": "accept"}),
             (permission, {"permissions": {"fileSystem": {"write": ["/tmp/bbx/file"]}}}, {"permissions": {}}),
         )
         for index, (method, params, result) in enumerate(approvals):
@@ -525,7 +650,7 @@ class CaptureAuditTest(unittest.TestCase):
         self.rows.pop(0)
         self.manifest["repo_path"] = host
         self.assertEqual(self.run_bundle()[0]["G4.3"]["status"], PASS)
-        self.rows[-3]["payload"]["message"]["result"]["decision"] = "accept"
+        self.rows[-1]["payload"]["message"]["result"]["permissions"] = {"fileSystem": {"write": ["/tmp/bbx/file"]}}
         self.assertEqual(self.run_bundle()[0]["G4.3"]["status"], FAIL)
 
     def test_guard_recognizes_isolated_triage_env(self):
@@ -565,10 +690,12 @@ class CaptureAuditTest(unittest.TestCase):
             {"event": "squad_lead_activity", "payload": {"edited_source": False, "read_plugin_source": False}},
         ])
         salvage = self.row("salvage_check")
-        salvage.pop("resume_count")
+        salvage.pop("continuation_count")
+        salvage.pop("continuation_passed")
         salvage.update(exit_code=0, trigger_exit_code=75, resumed_once=True, second_exit75_stopped=True)
         recast = self.row("recast_check")
-        recast.pop("recast_exit_code")
+        for field in ("recast_exit_code", "notes_preserved", "reset_to_base", "recast_archive"):
+            recast.pop(field)
         recast.update(exit_code=0, worker_exit_code=79)
         public = {"event_id": "evt_20260112_000000000001", "ts_minute": "2026-01-12T01:00Z",
                   "repo_hash": "repo_000000000001", "component": "plugin_hook", "action": "run_command",
@@ -577,7 +704,7 @@ class CaptureAuditTest(unittest.TestCase):
         triage.clear()
         triage.update(zero_raw_text=True, zero_paths=True, zero_secrets=True, outbound_record=public)
         self.row("gateway_probe_result")["upstreams"] = [
-            {"loc": "AU", "eligible": True, "trace_status": 200, "ws_status": 101},
+            {"loc": "AU", "eligible": True, "trace_status": 200, "ws_status": 101, "sec_websocket_accept_valid": True},
             {"eligible": False, "http_status": None, "drop_dial": True},
         ]
         legal = next(row["payload"] for row in self.rows if row.get("payload", {}).get("case") == "legal")
@@ -585,7 +712,10 @@ class CaptureAuditTest(unittest.TestCase):
         denied = next(row["payload"] for row in self.rows if row.get("payload", {}).get("case") == "sensitive_path")
         denied.pop("case")
         denied["args"]["path"] = "~/.gemini-codex-runs/logs/event.jsonl"
-        self.assertEqual(self.run_bundle()[1], 0)
+        rules, code = self.run_bundle()
+        self.assertEqual((rules["G4.4"]["status"], code), (INSUFFICIENT, 2))
+        salvage["continuation_passed"] = True
+        recast.update(notes_preserved=True, reset_to_base=True, recast_archive=True)
         for flag in ("zero_raw_text", "zero_paths", "zero_secrets"):
             triage.pop(flag)
         triage["records"] = [triage.pop("outbound_record")]
@@ -629,6 +759,111 @@ class CaptureAuditTest(unittest.TestCase):
         metrics = json.loads((self.bundle / "report.json").read_text())["metrics"]
         self.assertEqual((metrics["output_tokens"], metrics["compaction_count"]), (0, 0))
 
+    def test_rehearsal_summary_is_wall_clock_and_does_not_double_count(self):
+        self.rows = [row for row in self.rows if row["event"] != "timeline_metrics"]
+        self.rows.extend([
+            {"layer": "host_hook", "event": "telemetry:run", "duration_ms": 100,
+             "metrics": {"output_tokens": 120, "compaction_count": 2, "spawn_ms": 20, "tok_per_sec": 60}},
+            {"layer": "git_hook", "event": "telemetry:check", "duration_ms": 25},
+            {"layer": "rehearsal", "event": "summary", "duration_ms": 300,
+             "metrics": {"output_tokens": 120, "compaction_count": 2, "mean_spawn_ms": 20, "duration_ms": 125}},
+        ])
+        self.assertEqual(self.run_bundle()[0]["G7.1"]["status"], PASS)
+        metrics = json.loads((self.bundle / "report.json").read_text())["metrics"]
+        self.assertEqual((metrics["duration_ms"], metrics["duration_ms_by_layer"]),
+                         (300, {"host_hook": 100, "git_hook": 25}))
+        self.assertEqual((metrics["output_tokens"], metrics["compaction_count"], metrics["tok_per_sec"]), (120, 2, 60))
+
+    def test_recovery_explicit_measurements_override_successful_exit_codes(self):
+        for event, fields in (("salvage_check", ("continuation_passed",)),
+                              ("recast_check", ("reset_to_base", "notes_preserved", "recast_archive"))):
+            for field in fields:
+                with self.subTest(field=field):
+                    self.rows = complete_bundle()
+                    data = self.row(event)
+                    data.pop(field)
+                    self.assertEqual(self.run_bundle()[0]["G4.4"]["status"], INSUFFICIENT)
+                    data[field] = False
+                    self.assertEqual(self.run_bundle()[0]["G4.4"]["status"], FAIL)
+
+    def test_gateway_requires_handshake_validation_and_each_logged_rejection(self):
+        handshake = self.row("gateway_probe_result")["upstreams"][0]
+        handshake.pop("ws_handshake_valid")
+        self.assertEqual(self.run_bundle()[0]["G6.1"]["status"], INSUFFICIENT)
+        handshake["ws_handshake_valid"] = False
+        self.assertEqual(self.run_bundle()[0]["G6.1"]["status"], FAIL)
+        handshake["ws_handshake_valid"] = True
+        rejection = self.row("gateway_reject_check")
+        rejection["logged"] = True
+        for case, evidence in rejection["cases"].items():
+            with self.subTest(case=case):
+                evidence.pop("logged")
+                self.assertEqual(self.run_bundle()[0]["G6.2"]["status"], INSUFFICIENT)
+                evidence["logged"] = False
+                self.assertEqual(self.run_bundle()[0]["G6.2"]["status"], FAIL)
+                evidence["logged"] = True
+
+    def test_gateway_eviction_requires_observed_failover_and_disconnection(self):
+        for field in ("before", "after", "observed"):
+            with self.subTest(field=field):
+                self.rows = complete_bundle()
+                self.row("gateway_evict_check").pop(field)
+                self.assertEqual(self.run_bundle()[0]["G6.3"]["status"], INSUFFICIENT)
+        for changes in ({"after": "TUNNEL_OK:primary:SG", "selected_bridge_after": "primary"},
+                        {"after": "TUNNEL_OK:backup:US"}, {"observed": "timeout"}, {"evicted": False}):
+            with self.subTest(changes=changes):
+                self.rows = complete_bundle()
+                self.row("gateway_evict_check").update(changes)
+                self.assertEqual(self.run_bundle()[0]["G6.3"]["status"], FAIL)
+
+    def test_required_inputs_are_checked_before_output_creation(self):
+        missing = self.root / "typo"
+        out = self.root / "unused"
+        with self.assertRaises(AuditInputError):
+            audit_bundle(missing, out_dir=out)
+        with self.assertRaises(AuditInputError):
+            audit_session(transcript=self.bundle, out_dir=out)
+        for args in (["audit-bundle", "--bundle-dir", str(missing)], ["audit-session", "--transcript", str(missing)]):
+            with self.subTest(args=args):
+                result = subprocess.run([sys.executable, "-B", CLI, *args, "--out-dir", out], capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("requires an existing", result.stderr)
+        self.assertFalse(missing.exists())
+        self.assertFalse(out.exists())
+        self.assertEqual(audit_bundle(self.bundle)[0]["overall"], INSUFFICIENT)
+
+    def test_normalized_replay_preserves_malformed_and_truncated_source(self):
+        capture = self.root / "source.jsonl"
+        parent = self.root / "parent.jsonl"
+        parent.touch()
+        triage = {"event": "triage_outbound_check", "zero_raw_text": True, "zero_paths": True, "zero_secrets": True}
+        for index, (tail, malformed, truncated) in enumerate((
+            ('{"fixture_unparsed_text":\n', True, False),
+            ('{"fixture_unparsed_text":', True, True),
+            (json.dumps({"event": "other"}), False, True),
+            ("", False, False),
+        )):
+            with self.subTest(tail=tail):
+                write_jsonl(capture, [triage])
+                with capture.open("a") as stream:
+                    stream.write(tail)
+                out = self.root / f"normalized-{index}"
+                report, _ = audit_session(transcript=parent, capture_log=capture, out_dir=out)
+                status = INSUFFICIENT if malformed or truncated else PASS
+                self.assertEqual(verdicts(report)["G5.3"]["status"], status)
+                manifest = (out / "manifest.json").read_text()
+                self.assertNotIn("fixture_unparsed_text", manifest)
+                self.assertEqual(json.loads(manifest)["source_integrity"], {
+                    "capture_complete": status == PASS, "malformed": malformed,
+                    "truncated": truncated, "redaction_failed": False,
+                })
+                replay, _ = audit_bundle(out)
+                self.assertEqual(verdicts(replay)["G5.3"]["status"], status)
+                if status == PASS:
+                    with (out / "capture.jsonl").open("a") as stream:
+                        stream.write(tail or "{")
+                    self.assertEqual(verdicts(audit_bundle(out)[0])["G5.3"]["status"], INSUFFICIENT)
+
     def test_session_cli_fixtures_strict_and_repeated_write(self):
         out = self.root / "session"
         command = [sys.executable, "-B", str(CLI), "audit-session", "--transcript",
@@ -638,7 +873,8 @@ class CaptureAuditTest(unittest.TestCase):
         self.assertEqual(subprocess.run(command, check=False).returncode, 0)
         report = json.loads((out / "report.json").read_text())
         rules = verdicts(report)
-        self.assertEqual(len(rules), 23)
+        self.assertEqual(len(rules), len(RULE_SPECS))
+        self.assertEqual(rules["G7.2"]["status"], SKIPPED)
         for key in ("G1.1", "G1.2", "G1.3", "G1.4", "G1.5", "G3.1", "G3.2", "G4.2", "G7.1"):
             self.assertEqual(rules[key]["status"], PASS, rules[key])
         for key in ("G2.2", "G4.1", "G6.1"):

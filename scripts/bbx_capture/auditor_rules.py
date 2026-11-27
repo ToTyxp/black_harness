@@ -4,7 +4,7 @@ from . import auditor_artifacts as artifacts
 from . import auditor_checks as checks
 from . import auditor_orchestration as orchestration
 from . import auditor_rpc as rpc
-from .audit_contract import RULE_SPECS
+from .audit_contract import RULE_SPECS, SKIPPED
 from .auditor_metrics import timeline
 from .auditor_rule_result import Result
 from .auditor_triage import triage
@@ -40,8 +40,10 @@ _EVALUATORS = {
 def evaluate(evidence, mode):
     rules = []
     for spec in RULE_SPECS:
+        result = Result()
         if mode in spec.modes:
-            result = Result()
             _EVALUATORS[spec.id](evidence, result)
             rules.append(result.verdict(spec))
+        else:
+            rules.append({**result.verdict(spec), "status": SKIPPED, "reason": "当前审计模式不适用"})
     return rules

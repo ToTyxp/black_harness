@@ -190,7 +190,7 @@ class Gateway:
                        f"Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n")
             stream.sendall(request.encode("ascii"))
             status, headers, _ = _response(stream)
-        return status, headers.get("Sec-WebSocket-Accept") == expected and (
+        return status, status == 101 and headers.get("Sec-WebSocket-Accept") == expected and (
             headers.get("Upgrade", "").lower() == "websocket"
             and "upgrade" in [value.strip().lower() for value in headers.get("Connection", "").split(",")]
         )
@@ -228,7 +228,14 @@ class Gateway:
                 del state["xingyun"]["ws_mode"]
                 self._write_upstream_state(state)
             payload.update(probe_http_status_codes=probe_results, websocket_status_code=status,
-                           ws_handshake_101=status == 101, sec_websocket_accept_valid=accepted)
+                           ws_handshake_101=status == 101 and accepted, ws_handshake_valid=accepted,
+                           sec_websocket_accept_valid=accepted)
+            for name, item in upstreams.items():
+                http_status = probe_results.get(name, {}).get("/cdn-cgi/trace")
+                if http_status is not None:
+                    item["http_status"] = http_status
+                if name == probe.get("selected_bridge"):
+                    item.update(ws_status=status, ws_handshake_valid=accepted)
             expected_geo = {"xingyun": ("SG", True), "clash": ("AU", True),
                             "us_fast": ("US", False), "sg_ws_bad": ("SG", False)}
             passed = probe.get("selected_bridge") == "xingyun" and status == 101 and accepted and all(
@@ -238,32 +245,49 @@ class Gateway:
         record("gateway_net", "gateway_probe_result", {**payload, "passed": passed})
         return passed
 
-    def check_rejections(self, record):
+    def _fake_ip_socks(self):
         with socket.create_connection(self.endpoint, timeout=TIMEOUT) as stream:
             stream.sendall(b"\x05\x01\x00")
             greeting = _receive_exact(stream, 2)
             stream.sendall(b"\x05\x01\x00\x01" + socket.inet_aton("198.18.0.1") + b"\x01\xbb")
             version, code = _receive_exact(stream, 2)
-        statuses = {
-            "plain_http_status": self._http(f"GET http://{HOST}/ HTTP/1.1\r\nHost: {HOST}\r\n\r\n"),
-            "fake_ip_connect_status": self._http(self._connect_request("198.18.0.1")),
-            "fake_ip_socks5_code": code,
-            "raw_ip_connect_status": self._http(self._connect_request("1.1.1.1")),
-            "loopback_connect_status": self._http(self._connect_request("127.0.0.1")),
-        }
+        return greeting == b"\x05\x00" and version == 5, code
+
+    def _rejection_reasons(self):
         log_path = Path(self.env["CODEX_BLACKBOX_CONFIG_DIR"]) / "gateway" / "gateway.log"
         logs = map(json.loads, log_path.read_bytes().splitlines()) if log_path.is_file() else ()
-        reasons = sorted(row["detail"]["reason"] for row in logs if row["event"] == "protocol_rejected"
-                         and row["detail"]["role"] == "bridge")
-        reject_logged = reasons == sorted([
-            "http_405", "fake_ip_forbidden", "ip_literal_forbidden", "ip_literal_forbidden",
-            "loopback_target_forbidden",
-        ])
-        passed = greeting == b"\x05\x00" and version == 5 and statuses == {
+        return [row["detail"]["reason"] for row in logs if row["event"] == "protocol_rejected"
+                and row["detail"]["role"] == "bridge"]
+
+    def check_rejections(self, record):
+        initial = reasons = self._rejection_reasons()
+
+        def observe(request, reason):
+            nonlocal reasons
+            result = request()
+            previous, reasons = reasons, self._rejection_reasons()
+            return result, reason in reasons[len(previous):]
+
+        plain, plain_logged = observe(lambda: self._http(f"GET http://{HOST}/ HTTP/1.1\r\nHost: {HOST}\r\n\r\n"), "http_405")
+        fake, fake_logged = observe(lambda: self._http(self._connect_request("198.18.0.1")), "fake_ip_forbidden")
+        (socks_valid, code), socks_logged = observe(self._fake_ip_socks, "ip_literal_forbidden")
+        raw, raw_logged = observe(lambda: self._http(self._connect_request("1.1.1.1")), "ip_literal_forbidden")
+        loopback, loopback_logged = observe(lambda: self._http(self._connect_request("127.0.0.1")), "loopback_target_forbidden")
+        statuses = {"plain_http_status": plain, "fake_ip_connect_status": fake, "fake_ip_socks5_code": code,
+                    "raw_ip_connect_status": raw, "loopback_connect_status": loopback}
+        cases = {
+            "plain_http_405": {"status_code": plain, "logged": plain_logged},
+            "fake_ip": {"rejected": fake == 403 and socks_valid and code == 8, "logged": fake_logged and socks_logged},
+            "raw_ip": {"rejected": raw == 403, "logged": raw_logged},
+            "loopback": {"rejected": loopback == 403, "logged": loopback_logged},
+        }
+        passed = socks_valid and statuses == {
             "plain_http_status": 405, "fake_ip_connect_status": 403, "fake_ip_socks5_code": 8,
             "raw_ip_connect_status": 403, "loopback_connect_status": 403,
-        } and reject_logged
-        record("gateway_net", "gateway_reject_check", {**statuses, "logged_reasons": reasons, "passed": passed})
+        } and all(case["logged"] for case in cases.values())
+        record("gateway_net", "gateway_reject_check", {
+            **statuses, "cases": cases, "logged_reasons": sorted(reasons[len(initial):]), "passed": passed,
+        })
         return passed
 
     @staticmethod

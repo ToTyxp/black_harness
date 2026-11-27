@@ -1,12 +1,16 @@
 """Dispatch scoped fixture workers and check their pooled RPC evidence."""
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
+import shlex
+import sys
 import uuid
 
-from .rehearsal_sandbox import private_bytes, private_json, read_capture_frames
+from .rehearsal_sandbox import SCRIPTS, private_bytes, private_json, read_capture_frames
 from .rehearsal_worktree import MODULES, module_test, run, slice_spec
+from .runtime_contract import PROMPT_FILES, instruction_hashes, prompt_hashes
 
 
 APPROVALS = {
@@ -26,15 +30,68 @@ def write_offline_scenario(path):
     mod_b = _commit(**{"mods/b.py": "VALUE = 9\n", "tests/test_b.py": module_test("b", 9)})
     recovery = _commit(**{"mods/a.py": "VALUE = 7\n", "tests/test_a.py": module_test("a", 7)})
     recast = _commit(**{"mods/a.py": "VALUE = 8\n"})
-    private_json(path, {"counter_file": "turn-counter", "turns": [
-        {"events": [{"type": "approval", "command": command} for command in APPROVALS] + [mod_a]},
-        {"events": [mod_b]},
+    batch = {
+        MODULES[0]: {"events": [{"type": "approval", "command": command} for command in APPROVALS] + [mod_a]},
+        MODULES[1]: {"events": [mod_b]},
+    }
+    private_json(path, {"counter_file": "turn-counter", "batch_turns": batch, "turns": [
         {"final": "代码审查完成"},
         {"final": "计划审查完成"},
         {"events": [recovery, {"type": "network_error", "retries": 5}]},
         {"events": []},
         {"events": [recast, {"type": "compact", "count": 2}]},
     ]})
+
+
+def write_offline_launcher(path):
+    entry = ("import sys; sys.path.insert(0, sys.argv[1]); "
+             "from bbx_capture.rehearsal_workers import offline_codex; "
+             "raise SystemExit(offline_codex(sys.argv[2:]))")
+    command = shlex.join([sys.executable, "-B", "-c", entry, str(SCRIPTS)])
+    private_bytes(path, f'#!/bin/sh\nexec {command} "$@"\n'.encode())
+    path.chmod(0o700)
+
+
+def offline_codex(argv):
+    """Run the shared fake CLI with a deterministic two-turn barrier for the batch."""
+    from . import fake_codex
+    from .fake_scenario import Scenario, ScenarioTurn, embedded_task
+
+    cli = fake_codex.CodexArgs(argv)
+    if cli.probe or cli.command != "app-server":
+        return fake_codex.main(argv)
+
+    class BatchScenario(Scenario):
+        def __init__(self, settings, base):
+            super().__init__(settings, base)
+            self.batch = settings["batch_turns"]
+
+        def next_turn(self, prompt, cwd, readonly):
+            task = embedded_task(prompt) if not readonly else None
+            if task and task["slice_id"] in self.batch:
+                return ScenarioTurn(self.batch[task["slice_id"]], prompt, cwd, readonly)
+            return super().next_turn(prompt, cwd, readonly)
+
+    class BatchServer(fake_codex.FakeServer):
+        def __init__(self, scenario):
+            super().__init__(None, scenario)
+            self.pending_batch = []
+            self.batch_started = False
+
+        def drive_scenario(self, ctx):
+            task = ctx["scenario"].task
+            if self.batch_started or not task or task["slice_id"] not in self.scenario.batch:
+                super().drive_scenario(ctx)
+                return
+            self.pending_batch.append(ctx)
+            if len(self.pending_batch) == len(self.scenario.batch):
+                self.batch_started = True
+                for turn in self.pending_batch:
+                    super().drive_scenario(turn)
+                self.pending_batch.clear()
+
+    BatchServer(BatchScenario.load()).run()
+    return 0
 
 
 def _directory_digest(root):
@@ -82,20 +139,22 @@ class Workers:
         run_id = self.repo.sandbox.run_id
         clones = self.repo.init_batch(run_id, [slice_spec(module, letter)
                                                for module, letter in zip(MODULES, ("a", "b"), strict=True)])
-        self.repo.worker(run_id, MODULES[0], "--auto-stage")
-        frames_after_a = _rpc_frames(self.capture)
-        self.repo.worker(run_id, MODULES[1])
+        with ThreadPoolExecutor(max_workers=len(MODULES)) as batch:
+            first = batch.submit(self.repo.worker, run_id, MODULES[0], "--auto-stage")
+            second = batch.submit(self.repo.worker, run_id, MODULES[1])
+            first.result()
+            second.result()
         self.repo.stage(run_id, MODULES[1])
-        passed = self._check_batch_rpc(clones, frames_after_a, _rpc_frames(self.capture))
+        passed = self._check_batch_rpc(clones, _rpc_frames(self.capture))
         self.repo.land(run_id)
         self.repo.check_trailers(run_id)
         return passed
 
-    def _check_batch_rpc(self, clones, after_a, frames):
-        init_a, init_all = _requests(after_a, "initialize"), _requests(frames, "initialize")
+    def _check_batch_rpc(self, clones, frames):
+        init_all = _requests(frames, "initialize")
         responses = [_response(frames, frame, "rpc_out") for frame in init_all]
-        pool_reused = len(init_a) == len(init_all) == 1 and all(responses)
-        self.record("codex_rpc", "rpc_initialize", {"cold_initialize_count": len(init_a),
+        pool_reused = len(init_all) == 1 and all(responses)
+        self.record("codex_rpc", "rpc_initialize", {"cold_initialize_count": len(init_all),
                     "total_initialize_count": len(init_all), "pool_reused": pool_reused})
 
         turns = []
@@ -116,9 +175,10 @@ class Workers:
         approvals = [frame for frame in frames if frame["event"] == "rpc_out"
                      and frame["payload"]["method"] == APPROVAL_METHOD]
         observed = {}
+        approval_turn = next(turn for turn in turns if turn["slice_id"] == MODULES[0])
         for request in approvals:
             result = _response(frames, request, "rpc_in")
-            if not result or (result["thread_id"], result["turn_id"]) != (turns[0]["thread_id"], turns[0]["turn_id"]):
+            if not result or (result["thread_id"], result["turn_id"]) != (approval_turn["thread_id"], approval_turn["turn_id"]):
                 continue
             command = request["payload"]["message"]["params"]["command"]
             observed[command] = result["payload"]["message"]["result"]["decision"]
@@ -161,25 +221,22 @@ class Workers:
 
     def _check_prompt_isolation(self):
         frames = _rpc_frames(self.capture)
-        prompts = self.repo.plugin_root / "runtime" / "prompts"
-        worker = (prompts / "WORKER_AGENTS.md").read_text(encoding="utf-8").strip()
-        reviewer = (prompts / "REVIEWER_PROMPT.md").read_text(encoding="utf-8").strip()
-        code_reviewer = (prompts / "CODE_REVIEW_PROMPT.md").read_text(encoding="utf-8").strip()
+        prompts = prompt_hashes(self.repo.plugin_root, strict=True)
         target = self.repo.child.resolve()
         main = self.repo.repo.resolve()
-        matches = {"worker": 0, "reviewer": 0, "code_reviewer": 0}
+        matches = dict.fromkeys(PROMPT_FILES, 0)
         for frame in _requests(frames, "thread/start"):
             params = frame["payload"]["message"]["params"]
-            instructions = (params.get("developerInstructions") or "").strip()
+            hashes = instruction_hashes(params.get("developerInstructions") or "")
             profile = params.get("permissions")
             cwd = params.get("cwd")
             cwd = Path(cwd).resolve() if isinstance(cwd, str) and Path(cwd).is_absolute() else None
-            if instructions == worker:
+            if prompts["worker_sha256"] in hashes:
                 matches["worker"] += profile == "bbx_isolated"
-            elif instructions == code_reviewer:
+            elif prompts["code_reviewer_sha256"] in hashes:
                 matches["code_reviewer"] += (profile == "bbx_isolated" and cwd is not None
                                              and not cwd.is_relative_to(target) and not cwd.is_relative_to(main))
-            elif instructions == reviewer:
+            elif prompts["reviewer_sha256"] in hashes:
                 config = params.get("config") or {}
                 features = config.get("features") or {}
                 multi_agent = config.get("features.multi_agent", features.get("multi_agent"))

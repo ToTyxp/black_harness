@@ -2,7 +2,9 @@
 
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext, redirect_stdout
+from datetime import datetime, timedelta
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -13,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from threading import Barrier
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -27,8 +30,9 @@ from scripts.bbx_capture.rehearsal_sandbox import (
     FAKE_CODEX, Sandbox, WRAPPER, configure_codex, fingerprint_host, pollution_evidence, require_private_location,
 )
 from scripts.bbx_capture.rehearsal_security import TWO_MIB, _local_events, check_security
-from scripts.bbx_capture.rehearsal_workers import Workers
-from scripts.bbx_capture.rehearsal_worktree import Worktree, slice_spec
+from scripts.bbx_capture.rehearsal_workers import Workers, write_offline_launcher, write_offline_scenario
+from scripts.bbx_capture.rehearsal_worktree import MODULES, Worktree, slice_spec
+from scripts.bbx_capture.runtime_contract import contract_provenance, prompt_hashes
 from guards import defaults
 from guards.defaults import DEFAULT_ASTRA_MODEL, DEFAULT_SOL_MODEL, MAX_STAGED_BLOB_BYTES, RELEASE_RULE_FILES
 
@@ -82,6 +86,53 @@ class TestEvictionObservation(unittest.TestCase):
 
 
 class TestOfflineGateway(unittest.TestCase):
+    def test_upgrade_checks_status_accept_and_upgrade_headers(self):
+        gateway = gateway_module.Gateway([], None, {}, {"bind_host": "127.0.0.1", "bridge_port": 0})
+        stream = Mock()
+        expected = gateway_module.base64.b64encode(hashlib.sha1(
+            (gateway_module.base64.b64encode(b"a" * 16).decode() + gateway_module.WS_GUID).encode()
+        ).digest()).decode()
+        headers = {"Sec-WebSocket-Accept": expected, "Upgrade": "websocket", "Connection": "keep-alive, Upgrade"}
+        cases = [(101, headers, True), (200, headers, False), (101, {**headers, "Sec-WebSocket-Accept": "bad"}, False),
+                 (101, {**headers, "Upgrade": "http"}, False), (101, {**headers, "Connection": "keep-alive"}, False)]
+        for status, reply, valid in cases:
+            with (
+                self.subTest(status=status, headers=reply),
+                patch.object(gateway, "_connect_tls", return_value=nullcontext(stream)),
+                patch.object(gateway_module.os, "urandom", return_value=b"a" * 16),
+                patch.object(gateway_module, "_response", return_value=(status, reply, b"")),
+            ):
+                self.assertEqual(gateway._websocket_upgrade(), (status, valid))
+
+    def test_rejections_use_log_rows_from_each_probe(self):
+        gateway = gateway_module.Gateway([], None, {}, {"bind_host": "127.0.0.1", "bridge_port": 0})
+        reasons = ["ip_literal_forbidden"]
+        record = Mock()
+
+        def http(request):
+            if request.startswith("GET "):
+                reasons.append("http_405")
+                return 405
+            if "198.18.0.1" in request:
+                reasons.append("fake_ip_forbidden")
+            elif "127.0.0.1" in request:
+                reasons.append("loopback_target_forbidden")
+            return 403
+
+        def socks():
+            reasons.append("ip_literal_forbidden")
+            return True, 8
+
+        with (
+            patch.object(gateway, "_rejection_reasons", side_effect=lambda: reasons.copy()),
+            patch.object(gateway, "_http", side_effect=http),
+            patch.object(gateway, "_fake_ip_socks", side_effect=socks),
+        ):
+            self.assertFalse(gateway.check_rejections(record))
+        cases = record.call_args.args[2]["cases"]
+        self.assertEqual({name: case["logged"] for name, case in cases.items()},
+                         {"plain_http_405": True, "fake_ip": True, "raw_ip": False, "loopback": True})
+
     def test_fixture_starts_in_unauthenticated_probe_mode(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(gateway_module.subprocess, "run"), \
@@ -419,6 +470,12 @@ class TestIsolation(unittest.TestCase):
         for name in ("manifest.json", "capture.jsonl"):
             self.assertEqual(stat.S_IMODE((sandbox.bundle / name).stat().st_mode), 0o600)
         self.assertEqual(json.loads((sandbox.bundle / "manifest.json").read_text()), result["manifest"])
+        self.assertEqual({name: result["manifest"][name] for name in ("capture_log", "artifacts_dir", "events_dir")},
+                         {"capture_log": "capture.jsonl", "artifacts_dir": "artifacts", "events_dir": "events"})
+        self.assertEqual(result["manifest"]["capture_contract"], contract_provenance())
+        self.assertEqual(result["manifest"]["approval_policy"]["home"], str(sandbox.root / "home"))
+        self.assertTrue(result["manifest"]["approval_policy"]["complete"])
+        self.assertIn(str(sandbox.root / "cfg"), result["manifest"]["approval_policy"]["deny_roots"])
         prompts = result["manifest"]["expected_prompts"]
         self.assertEqual(set(prompts), {"worker_sha256", "reviewer_sha256", "code_reviewer_sha256"})
         path = ROOT / "plugin/runtime/prompts/CODE_REVIEW_PROMPT.md"
@@ -435,15 +492,35 @@ class TestIsolation(unittest.TestCase):
             self.assertEqual((bundle, out_dir, strict), (sandbox.bundle, sandbox.bundle, False))
             self.assertTrue((bundle / "manifest.json").is_file())
             self.assertTrue((bundle / "capture.jsonl").is_file())
-            return {"exit_code": 3}
+            return {"groups": []}, 3
 
         with patch.object(Path, "home", return_value=self.host), \
                 patch.object(Sandbox, "create", return_value=sandbox), \
                 patch.object(rehearsal, "_workflow", return_value=True), \
-                patch.object(rehearsal, "_find_auditor", return_value=audit):
+                patch.object(rehearsal, "audit_bundle", side_effect=audit):
             result = rehearsal.run_rehearsal(plugin_root=ROOT / "plugin", strict=False)
-        self.assertEqual(result["report"], {"exit_code": 3})
+        self.assertEqual(result["report"], {"groups": []})
         self.assertEqual(result["exit_code"], 3)
+
+    def test_missing_canonical_prompt_prevents_rehearsal(self):
+        plugin = self.root / "plugin"
+        plugin.mkdir()
+        self.assertEqual(prompt_hashes(plugin), {})
+        with patch.object(Path, "home", return_value=self.host), patch.object(Sandbox, "create") as create:
+            with self.assertRaisesRegex(FileNotFoundError, "WORKER_AGENTS.md"):
+                rehearsal.run_rehearsal(plugin_root=plugin, run_audit=False)
+        create.assert_not_called()
+
+    def test_policy_capture_keeps_only_sanitized_effective_roots(self):
+        sandbox = self._sandbox_fixture()
+        config = sandbox.root / "cfg"
+        blocked = sandbox.root / "blocked-cache"
+        (config / "approval_policy.json").write_text(json.dumps({
+            "deny_roots": [str(blocked)], "api_key": "fixture-only-policy-secret",
+        }))
+        facts = rehearsal._approval_facts(sandbox, ROOT / "plugin", sandbox.environment())
+        self.assertIn(str(blocked), facts["deny_roots"])
+        self.assertNotIn("fixture-only-policy-secret", json.dumps(facts))
 
     def test_real_child_and_publisher_use_fixture_repo(self):
         sandbox = self._sandbox_fixture()
@@ -470,6 +547,10 @@ class TestIsolation(unittest.TestCase):
         self.assertEqual(release["rules_files"], sorted(RELEASE_RULE_FILES))
         self.assertTrue(release["rules_whitelist_exact"])
         self.assertTrue(release["link_matches"])
+        publisher = sandbox.root / "publisher"
+        self.assertEqual(release["main_oid"], worktree.git(publisher, "rev-parse", "refs/heads/main"))
+        self.assertEqual(release["target_sha"], Path(release["plugin_link"]).resolve().name)
+        self.assertEqual(datetime.fromisoformat(release["observed_at"]).utcoffset(), timedelta(0))
 
     def test_publisher_checks_only_plugin_payload(self):
         commit_main = rehearsal_worktree._commit_main
@@ -509,8 +590,11 @@ class TestIsolation(unittest.TestCase):
         )
         for payload, plugin_dirty in cases:
             with self.subTest(payload=payload):
-                release = rehearsal._normalize_for_audit("publish_release", payload)
+                release = rehearsal._normalize_for_audit("publish_release", {**payload, "snapshot_dir": "/old/releases/sha"})
                 self.assertIs(release["plugin_dirty"], plugin_dirty)
+                self.assertNotIn("target_sha", release)
+                self.assertNotIn("main_sha", release)
+                self.assertNotIn("main_oid", release)
 
     def test_v9_round_ledger_and_batch_guards_in_fixture_repo(self):
         sandbox = self._sandbox_fixture()
@@ -546,25 +630,80 @@ class TestIsolation(unittest.TestCase):
 
 
 class TestRehearsalCLI(unittest.TestCase):
-    def test_missing_auditor_reports_dependency(self):
-        name = f"{rehearsal.__package__}.auditor"
-        with patch.dict(sys.modules, {name: None}):
-            with self.assertRaisesRegex(RuntimeError, "bbx_capture.auditor.audit_bundle"):
-                rehearsal.run_rehearsal(plugin_root=ROOT / "plugin")
+    def test_cli_rehearsal_supports_no_strict(self):
+        cli = ROOT / "scripts" / "bbx-capture-audit.py"
+        spec = importlib.util.spec_from_file_location("capture_cli", cli)
+        entry = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(entry)
+        parser = entry.build_parser()
+        self.assertTrue(parser.parse_args(["rehearse"]).strict)
+        self.assertTrue(parser.parse_args(["rehearse", "--strict"]).strict)
+        self.assertFalse(parser.parse_args(["rehearse", "--no-strict"]).strict)
+        self.assertIn("BBX V9.0", parser.description)
 
     def test_cli_passes_arguments_and_prints_audit_counts(self):
         args = SimpleNamespace(plugin_root=ROOT / "plugin", out_dir=None, live_codex=True,
                                codex_bin="codex", strict=True, keep_sandbox=False)
         result = {"bundle_dir": "fixture-bundle", "exit_code": 1,
                   "manifest": {"summary": {"layer_counts": {}}},
-                  "report": {"groups": {"G1_ORCHESTRATION": {"PASS": 2, "FAIL": 1}}}}
+                  "report": {"groups": [{"id": "G1_ORCHESTRATION", "title": "编排", "status": "FAIL",
+                                         "counts": {"PASS": 2, "FAIL": 1}}]}}
         output = io.StringIO()
         with patch.object(rehearsal, "run_rehearsal", return_value=result) as run, redirect_stdout(output):
             self.assertEqual(rehearsal.run_cli(args), 1)
         run.assert_called_once_with(**vars(args))
         self.assertIn("fixture-bundle", output.getvalue())
         self.assertIn("总状态 失败", output.getvalue())
-        self.assertIn("G1_ORCHESTRATION PASS=2, FAIL=1", output.getvalue())
+        self.assertIn("编排 [FAIL] PASS=2, FAIL=1", output.getvalue())
+
+
+class TestConcurrentWorkers(unittest.TestCase):
+    def test_two_worker_dispatches_are_concurrent(self):
+        together = Barrier(2, timeout=3)
+        repo = Mock(sandbox=SimpleNamespace(root=Path("."), run_id="run"), env={"BBX_CAPTURE_LOG": "capture.jsonl"})
+        workers = Workers(repo, Mock())
+        repo.worker.side_effect = lambda *args: together.wait()
+        with (
+            patch.object(workers, "_check_batch_rpc", return_value=True),
+            patch("scripts.bbx_capture.rehearsal_workers._rpc_frames", return_value=[]),
+        ):
+            self.assertTrue(workers.run_batch())
+        self.assertEqual({call.args for call in repo.worker.call_args_list},
+                         {("run", MODULES[0], "--auto-stage"), ("run", MODULES[1])})
+        repo.stage.assert_called_once_with("run", MODULES[1])
+        repo.land.assert_called_once_with("run")
+
+    def test_offline_launcher_keeps_both_turns_open_in_either_dispatch_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            launcher, scenario = base / "rehearsal-codex", base / "scenario.json"
+            write_offline_launcher(launcher)
+            write_offline_scenario(scenario)
+            settings = json.loads(scenario.read_bytes())
+            # Use harmless distinct receipts to exercise fixture selection without writing worker changes.
+            settings["batch_turns"] = {module: {"summary": module} for module in MODULES}
+            scenario.write_text(json.dumps(settings))
+            for modules in (MODULES, MODULES[::-1]):
+                with self.subTest(modules=modules):
+                    rows = []
+                    for number, module in enumerate(modules):
+                        task = {**slice_spec(module, "a"), "run_id": "run", "round_id": "r1",
+                                "base_sha": "a" * 40, "expected_head_sha": "a" * 40, "spec_version": 1}
+                        rows.extend([
+                            {"id": number, "method": "thread/resume", "params": {"threadId": module, "cwd": directory}},
+                            {"id": number + 2, "method": "turn/start",
+                             "params": {"threadId": module, "input": [{"text": json.dumps(task)}]}},
+                        ])
+                    run = subprocess.run([launcher, "app-server"], env={**os.environ, "BBX_FAKE_SCENARIO": str(scenario)},
+                                         input="".join(json.dumps(row) + "\n" for row in rows),
+                                         capture_output=True, text=True, check=True, timeout=10)
+                    messages = [json.loads(line) for line in run.stdout.splitlines()]
+                    first_completion = next(i for i, row in enumerate(messages) if row.get("method") == "turn/completed")
+                    self.assertLess(next(i for i, row in enumerate(messages) if row.get("id") == 3), first_completion)
+                    receipts = {row["params"]["threadId"]: json.loads(row["params"]["item"]["text"])["summary"]
+                                for row in messages if row.get("method") == "item/completed"
+                                and row["params"]["item"]["phase"] == "final_answer"}
+                    self.assertEqual(receipts, {module: module for module in MODULES})
 
 
 class TestOfflineRehearsal(unittest.TestCase):

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import uuid
 
 SCHEMA_VERSION = "bbx.capture.v1"
 LAYERS = frozenset({
@@ -205,19 +206,23 @@ def _open_parent(path):
 class CaptureWriter:
     """Append complete frames under an exclusive lock on the capture file."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, identify_rpc_connection=True):
         self.path = Path(path).absolute()
+        self.connection_id = uuid.uuid4().hex if identify_rpc_connection else None
 
     def write(self, layer, event, payload, *, run_id=None, dispatch_id=None,
               session_id=None, rpc_id=None, thread_id=None, turn_id=None, redacted=False):
         if layer not in LAYERS:
             raise ValueError(f"Unknown capture layer: {layer}")
-        frame, hidden = redact_secrets({
+        frame = {
             "schema": SCHEMA_VERSION, "layer": layer, "event": event,
             "run_id": run_id, "dispatch_id": dispatch_id, "session_id": session_id,
             "rpc_id": rpc_id, "thread_id": thread_id, "turn_id": turn_id,
             "payload": payload,
-        })
+        }
+        if self.connection_id and layer == "codex_rpc" and event in {"rpc_in", "rpc_out"}:
+            frame["connection_id"] = self.connection_id
+        frame, hidden = redact_secrets(frame)
         parent = _open_parent(self.path.parent)
         try:
             fd = os.open(self.path.name, os.O_RDWR | os.O_APPEND | os.O_CREAT |

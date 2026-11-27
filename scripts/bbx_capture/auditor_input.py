@@ -76,7 +76,7 @@ def load_json(path):
         return None
 
 
-def jsonl(path):
+def jsonl(path, *, keep_terminator=False):
     """Yield line locations even when a producer left a truncated or malformed record."""
     if path is None or not path.is_file():
         return
@@ -88,7 +88,7 @@ def jsonl(path):
                 record = json.loads(line, parse_constant=_invalid_constant, parse_float=_finite_float)
             except (ValueError, RecursionError):
                 record = None
-            yield line_number, record if isinstance(record, dict) else None, line.rstrip("\n")
+            yield line_number, record if isinstance(record, dict) else None, line if keep_terminator else line.rstrip("\n")
 
 
 def related(base, value):
@@ -112,6 +112,8 @@ class Evidence:
         self.by_event = defaultdict(list)
         self.capture_leaks = []
         self.capture_complete = False
+        self.capture_malformed = False
+        self.capture_truncated = False
         self.artifacts = {}
 
     def add(self, frame):
@@ -129,9 +131,13 @@ class Evidence:
         self.capture_complete = True
         self.artifacts["source_capture"] = True
         private_key_ends = {}
-        for line, raw, text in jsonl(path):
+        for line, raw, text in jsonl(path, keep_terminator=True):
+            if not text.endswith("\n"):
+                self.capture_complete = False
+                self.capture_truncated = True
             if raw is None:
                 self.capture_complete = False
+                self.capture_malformed = True
                 if sanitize(text) != text:
                     self.capture_leaks.append({"line": line})
                 continue
@@ -142,6 +148,19 @@ class Evidence:
                 self.add(frame)
             else:
                 self.capture_complete = False
+                self.capture_malformed = True
+
+    def source_integrity(self):
+        inherited = obj(self.manifest.get("source_integrity"))
+        malformed = self.capture_malformed or inherited.get("malformed") is True
+        truncated = self.capture_truncated or inherited.get("truncated") is True
+        return {
+            "capture_complete": (self.capture_complete and inherited.get("capture_complete") is not False
+                                 and not malformed and not truncated),
+            "malformed": malformed,
+            "truncated": truncated,
+            "redaction_failed": bool(self.capture_leaks) or inherited.get("redaction_failed") is True,
+        }
 
     def load_events(self, directory, exclude=()):
         if directory is None or not directory.is_dir():
@@ -167,7 +186,7 @@ def capture_frame(raw, line, default_layer="rehearsal"):
         # Local telemetry describes an operation but omits its audit-specific facts.
         event = f"telemetry:{raw['action']}"
     layer = raw.get("layer", default_layer)
-    metadata = reference(raw, "run_id", "session_id", "dispatch_id", "rpc_id", "thread_id", "turn_id")
+    metadata = reference(raw, "run_id", "session_id", "dispatch_id", "rpc_id", "thread_id", "turn_id", "connection_id")
     data = {**raw, **obj(raw.get("payload")), **metadata}
     data.pop("payload", None)
     ref = reference(data, "seq", "step_index", "event_id", "session_id")
@@ -194,3 +213,64 @@ def before(left, right):
 
 def event_path(directory, manifest, *keys):
     return related(directory, pick(manifest, *keys))
+
+
+def bundle_path(directory, manifest, standard, *keys):
+    """Recover moved bundle-owned paths while honoring explicit external inputs."""
+    local = directory / standard
+    recorded = event_path(directory, manifest, *keys)
+    if recorded is None:
+        return local
+    raw = pick(manifest, *keys)
+    if not raw.startswith("/"):
+        return recorded
+    capture = manifest.get("capture_log")
+    anchor = related(directory, capture) if isinstance(capture, str) and capture.startswith("/") else None
+    # Legacy producers stored all three conventional paths under the capture's parent.
+    relocated = recorded.name == standard and anchor is not None and recorded.parent == anchor.parent
+    if local.exists() and (relocated or not recorded.exists()):
+        return local
+    return recorded
+
+
+_RECOVERY_TRIGGERS = ("trigger_exit_code", "worker_exit_code", "initial_exit_code",
+                      "anomaly_exit_code", "original_exit_code")
+
+
+def recovery_cases(ev, name, exit_code):
+    for frame in ev.get(f"{name}_check", "salvage_recast_check", "salvage_or_recast_check"):
+        raw = frame.data
+        data = obj(pick(raw, f"{name}_check", name, f"exit_{exit_code}")) or raw
+        trigger = pick(data, *_RECOVERY_TRIGGERS)
+        if frame.event != f"{name}_check" and data is raw:
+            if any(isinstance(raw.get(key), dict) for key in
+                   ("salvage_check", "salvage", "exit_75", "recast_check", "recast", "exit_79")):
+                continue
+            if (trigger if trigger is not None else raw.get("exit_code")) != exit_code:
+                continue
+        yield frame, data, trigger if trigger is not None else data.get("exit_code"), trigger
+
+
+def salvage_evidence(ev):
+    for frame, data, trigger, _ in recovery_cases(ev, "salvage", 75):
+        count = pick(data, "continuation_count", "resume_count", "resume_attempts", "continuations", "resume_attempt_count")
+        if count is None and data.get("resumed_once") is True:
+            count = 1
+        yield frame, {
+            "trigger": trigger,
+            "continuation_count": count,
+            "continuation_passed": data.get("continuation_passed"),
+            "salvaged_head_sha": pick(data, "salvaged_head_sha", "salvaged_sha", "salvage_sha"),
+            "expected_head_sha": pick(data, "expected_head_sha", "continuation_head_sha", "resume_head_sha",
+                                      "resumed_head_sha", "continuation_expected_head_sha",
+                                      "resume_expected_head_sha", "expected_resume_head_sha"),
+            "legacy_violation": data.get("resumed_once") is False or data.get("second_exit75_stopped") is False,
+        }
+
+
+def recast_evidence(ev):
+    for frame, data, trigger, legacy_trigger in recovery_cases(ev, "recast", 79):
+        result = pick(data, "recast_exit_code", "recast_rc", "recast_succeeded", "recast_ok", "recast_success")
+        if result is None and legacy_trigger is not None:
+            result = data.get("exit_code")
+        yield frame, {**data, "trigger": trigger, "result": result}

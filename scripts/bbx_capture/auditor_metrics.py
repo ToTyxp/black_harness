@@ -71,6 +71,7 @@ def _rpc_counters(ev):
 def metrics_for(ev):
     layers = Counter(frame.layer for frame in ev.frames)
     durations = []
+    wall_clock = None
     layer_durations = defaultdict(list)
     moments = [frame.moment for frame in ev.frames if frame.moment is not None]
     observed = {key: [] for key in _FIELDS}
@@ -81,16 +82,20 @@ def metrics_for(ev):
         data = frame.data
         nested = obj(pick(data, "metrics", "probe_metrics", "profile", "latency"))
         values = {**data, **nested}
-        duration = pick(values, "duration_ms", "elapsed_ms", "wall_ms")
+        rehearsal_summary = frame.layer == "rehearsal" and frame.event == "summary"
+        duration = data.get("duration_ms") if rehearsal_summary else pick(values, "duration_ms", "elapsed_ms", "wall_ms")
         if _number(duration):
-            durations.append(duration)
-            layer_durations[frame.layer].append(duration)
+            if rehearsal_summary:
+                wall_clock = duration
+            else:
+                durations.append(duration)
+                layer_durations[frame.layer].append(duration)
         accepted = []
         rejected = type(duration) in (float, int) and duration < 0
         for key in _FIELDS:
             value = pick(values, key, *_ALIASES[key])
             if _number(value):
-                target = summary if frame.event in _METRICS_EVENTS else observed
+                target = summary if rehearsal_summary or frame.event in _METRICS_EVENTS else observed
                 target[key].append(value)
                 accepted.append(key)
             elif type(value) in (float, int) and value < 0:
@@ -101,8 +106,9 @@ def metrics_for(ev):
             refs.append(frame)
     if not durations and len(moments) > 1:
         durations.append(round((max(moments) - min(moments)) * 1000, 3))
+    duration = wall_clock if wall_clock is not None else sum(durations) if durations else None
     metrics = {"frames": len(ev.frames), "frames_by_layer": dict(sorted(layers.items())),
-               "duration_ms": round(sum(durations), 3) if durations else None,
+               "duration_ms": round(duration, 3) if duration is not None else None,
                "duration_ms_by_layer": {layer: round(sum(values), 3)
                                         for layer, values in sorted(layer_durations.items())}}
     for key in _FIELDS:

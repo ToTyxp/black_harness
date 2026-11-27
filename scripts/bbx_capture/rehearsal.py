@@ -1,7 +1,6 @@
 """Run the BBX capture rehearsal against isolated runtime components."""
 
 from collections import Counter
-import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -9,14 +8,16 @@ import sys
 import time
 
 from .audit_contract import BUNDLE_SCHEMA, MODE_LIVE_CODEX, MODE_REHEARSAL
-from .capture_schema import CaptureWriter
+from .auditor import audit_bundle
+from .capture_schema import CaptureWriter, redact_secrets
 from .rehearsal_gateway import seed_live_proxy_discovery, start_gateway
 from .rehearsal_sandbox import (
     Sandbox, configure_codex, fingerprint_host, pollution_evidence, private_bytes, private_json, read_capture_frames,
 )
 from .rehearsal_security import check_security
-from .rehearsal_workers import Workers, write_offline_scenario
+from .rehearsal_workers import Workers, write_offline_launcher, write_offline_scenario
 from .rehearsal_worktree import Worktree, run
+from .runtime_contract import contract_provenance, prompt_hashes
 
 
 _METRICS = """\
@@ -30,14 +31,19 @@ print(json.dumps(summarize_probe_stats(int(sys.argv[2]))))
 """
 
 
-def _find_auditor():
-    try:
-        from .auditor import audit_bundle
-    except ModuleNotFoundError as error:
-        if error.name != f"{__package__}.auditor":
-            raise
-        raise RuntimeError("演练审计需要 bbx_capture.auditor.audit_bundle，当前仓库尚未提供") from error
-    return audit_bundle
+_APPROVAL_FACTS = """\
+import json
+import os
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from guards.pool_approval import ApprovalPolicy
+
+home = Path.home()
+policy = ApprovalPolicy(os.environ["CODEX_BLACKBOX_CONFIG_DIR"], home, None, False)
+print(json.dumps({"home": str(home), "deny_roots": sorted(policy._deny_roots(home))}))
+"""
 
 
 def _host_before(home):
@@ -45,13 +51,6 @@ def _host_before(home):
         return fingerprint_host(home)
     except OSError as error:
         raise RuntimeError("无法在启动前读取宿主日志和 Codex .env 的零污染指纹") from error
-
-
-def _expected_prompts(plugin_root):
-    prompts = plugin_root / "runtime" / "prompts"
-    return {f"{role}_sha256": hashlib.sha256((prompts / name).read_bytes()).hexdigest()
-            for role, name in (("worker", "WORKER_AGENTS.md"), ("reviewer", "REVIEWER_PROMPT.md"),
-                               ("code_reviewer", "CODE_REVIEW_PROMPT.md"))}
 
 
 def _archive_events(sandbox, plugin_root, env):
@@ -67,6 +66,12 @@ def _archive_events(sandbox, plugin_root, env):
     return event_count, json.loads(result.stdout)
 
 
+def _approval_facts(sandbox, plugin_root, env):
+    result = run([sys.executable, "-B", "-c", _APPROVAL_FACTS, plugin_root], env=env, cwd=sandbox.root)
+    facts, redacted = redact_secrets(json.loads(result.stdout))
+    return {**facts, "complete": not redacted}
+
+
 def _workflow(plugin_root, sandbox, env, record, *, host_home, live_codex, codex_bin):
     root = sandbox.root
     scratch = root / "scratch"
@@ -77,6 +82,10 @@ def _workflow(plugin_root, sandbox, env, record, *, host_home, live_codex, codex
         seed_live_proxy_discovery(plugin_root, host_home, env)
     configure_codex(env, source=root / "src", config=root / "cfg", host_home=host_home,
                     live_codex=live_codex, codex_bin=codex_bin, scenario=scenario)
+    if not live_codex:
+        launcher = scratch / "rehearsal-codex"
+        write_offline_launcher(launcher)
+        env["BBX_CAPTURE_TARGET_CODEX"] = str(launcher)
     security = check_security(plugin_root, scratch / "security", env, record)
     worktree = Worktree(plugin_root, sandbox, env, record)
     workers = Workers(worktree, record)
@@ -116,10 +125,6 @@ def _normalize_for_audit(event, payload):
         if "target_unchanged" in data:
             data.setdefault("target_dir_unchanged", data["target_unchanged"])
     elif event == "publish_release":
-        if isinstance(data.get("snapshot_dir"), str) and data["snapshot_dir"]:
-            sha = Path(data["snapshot_dir"]).name
-            data.setdefault("target_sha", sha)
-            data.setdefault("main_sha", sha)
         if "plugin_clean" in data:
             data["plugin_dirty"] = not data["plugin_clean"]
         elif "main_clean" in data:
@@ -133,41 +138,6 @@ def _normalize_for_audit(event, payload):
             data.setdefault("zero_paths", data["no_local_paths"])
         if "synthetic_credential_absent" in data:
             data.setdefault("zero_secrets", data["synthetic_credential_absent"])
-    elif event == "gateway_probe_result" and isinstance(data.get("upstreams"), list):
-        codes = data.get("probe_http_status_codes") or {}
-        selected = data.get("selected_bridge")
-        ws_101 = bool(data.get("ws_handshake_101"))
-        enriched = []
-        for entry in data["upstreams"]:
-            item = dict(entry)
-            per_codes = codes.get(item.get("name"), {}) if isinstance(codes, dict) else {}
-            if "/cdn-cgi/trace" in per_codes:
-                item.setdefault("http_status", per_codes["/cdn-cgi/trace"])
-            if item.get("name") == selected and ws_101:
-                item.setdefault("ws_status", data.get("websocket_status_code", 101))
-                item.setdefault("ws_handshake_101", True)
-            else:
-                if "/backend-api/codex/responses" in per_codes:
-                    item.setdefault("ws_status", per_codes["/backend-api/codex/responses"])
-                item.setdefault("ws_handshake_101", False)
-            enriched.append(item)
-        data["upstreams"] = enriched
-    elif event == "gateway_reject_check" and "cases" not in data:
-        reasons = set(data.get("logged_reasons") or [])
-        data["cases"] = {
-            "plain_http_405": {"status_code": data.get("plain_http_status"), "logged": "http_405" in reasons},
-            "fake_ip": {
-                "rejected": data.get("fake_ip_connect_status") == 403 and data.get("fake_ip_socks5_code") == 8,
-                "logged": "fake_ip_forbidden" in reasons,
-            },
-            "raw_ip": {"rejected": data.get("raw_ip_connect_status") == 403, "logged": "ip_literal_forbidden" in reasons},
-            "loopback": {
-                "rejected": data.get("loopback_connect_status") == 403,
-                "logged": "loopback_target_forbidden" in reasons,
-            },
-        }
-    elif event == "gateway_evict_check" and "observation" in data:
-        data.setdefault("observed", data["observation"])
     return data
 
 
@@ -175,12 +145,12 @@ def run_rehearsal(*, plugin_root: Path, out_dir: Path | None = None, live_codex:
                   codex_bin: str = "", strict: bool = True, keep_sandbox: bool = False,
                   run_audit: bool = True) -> dict:
     """Run and optionally audit a rehearsal, leaving a private capture bundle."""
-    audit_bundle = _find_auditor() if run_audit else None
     started = time.monotonic()
     plugin_root = Path(plugin_root).resolve(strict=True)
     host_home = Path.home().resolve()
     before = _host_before(host_home)
-    prompts = _expected_prompts(plugin_root)
+    prompts = prompt_hashes(plugin_root, strict=True)
+    capture_contract = contract_provenance(plugin_root)
     sandbox = Sandbox.create(host_home, out_dir)
     env = sandbox.environment()
     capture = sandbox.bundle / "capture.jsonl"
@@ -195,6 +165,7 @@ def run_rehearsal(*, plugin_root: Path, out_dir: Path | None = None, live_codex:
     phase_ok = False
     error_message = None
     event_count, metrics = 0, {}
+    approval_facts = {}
     try:
         phase_ok = _workflow(plugin_root, sandbox, env, record, host_home=host_home,
                              live_codex=live_codex, codex_bin=codex_bin)
@@ -204,10 +175,11 @@ def run_rehearsal(*, plugin_root: Path, out_dir: Path | None = None, live_codex:
         error_message = str(error)
     finally:
         try:
+            approval_facts = _approval_facts(sandbox, plugin_root, env)
             event_count, metrics = _archive_events(sandbox, plugin_root, env)
         except (OSError, ValueError, subprocess.SubprocessError):
             phase_ok = False
-            error_message = error_message or "无法归档演练事件或汇总遥测指标"
+            error_message = error_message or "无法记录审批策略、归档演练事件或汇总遥测指标"
         finally:
             if not keep_sandbox:
                 sandbox.remove()
@@ -226,19 +198,14 @@ def run_rehearsal(*, plugin_root: Path, out_dir: Path | None = None, live_codex:
                "metrics": metrics, "layer_counts": dict(counts), "passed": phase_ok and pollution["clean"]}
     record("rehearsal", "summary", summary)
     manifest = {"schema": BUNDLE_SCHEMA, "mode": mode, "run_id": sandbox.run_id, "plugin_root": str(plugin_root),
-                "capture_log": str(capture), "artifacts_dir": str(sandbox.bundle / "artifacts"),
-                "events_dir": str(sandbox.bundle / "events"), "expected_prompts": prompts,
+                "capture_log": "capture.jsonl", "artifacts_dir": "artifacts", "events_dir": "events",
+                "capture_contract": capture_contract, "approval_policy": approval_facts, "expected_prompts": prompts,
                 "host_zero_pollution": pollution, "summary": summary,
                 "sandbox_meta": {"root": str(sandbox.root), "home": env["HOME"],
                                  "config_dir": env["CODEX_BLACKBOX_CONFIG_DIR"],
                                  "log_dir": env["CODEX_BLACKBOX_LOG_DIR"], "kept": keep_sandbox}}
     private_json(sandbox.bundle / "manifest.json", manifest)
-    audit_result = audit_bundle(sandbox.bundle, out_dir=sandbox.bundle, strict=strict) if audit_bundle else None
-    if isinstance(audit_result, tuple):
-        report, audit_code = audit_result
-    else:
-        report = audit_result
-        audit_code = report.get("exit_code", 0) if isinstance(report, dict) else 0
+    report, audit_code = audit_bundle(sandbox.bundle, out_dir=sandbox.bundle, strict=strict) if run_audit else (None, 0)
     return {"bundle_dir": str(sandbox.bundle), "manifest": manifest, "report": report,
             "exit_code": audit_code or int(not summary["passed"])}
 
@@ -248,16 +215,7 @@ def run_cli(args) -> int:
                            codex_bin=args.codex_bin, strict=args.strict, keep_sandbox=args.keep_sandbox)
     print(f"演练产物 {result['bundle_dir']}")
     print("总状态 通过" if result["exit_code"] == 0 else "总状态 失败")
-    report = result["report"] or {}
-    groups = report.get("groups", result["manifest"]["summary"]["layer_counts"])
-    if isinstance(groups, list):
-        for group in groups:
-            counts = group.get("counts") or {}
-            summary_text = ", ".join(f"{key}={value}" for key, value in counts.items())
-            print(f"{group.get('title') or group.get('id')} [{group.get('status')}] {summary_text}")
-    else:
-        for group, counts in groups.items():
-            if isinstance(counts, dict):
-                counts = ", ".join(f"{key}={value}" for key, value in counts.items())
-            print(f"{group} {counts}")
+    for group in result["report"]["groups"]:
+        summary_text = ", ".join(f"{key}={value}" for key, value in group["counts"].items())
+        print(f"{group['title']} [{group['status']}] {summary_text}")
     return result["exit_code"]

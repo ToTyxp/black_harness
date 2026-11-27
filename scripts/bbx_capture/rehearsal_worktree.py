@@ -1,5 +1,6 @@
 """Exercise worktree batch promotion and release publishing in fixture repos."""
 
+from datetime import datetime, timezone
 import json
 import os
 import shlex
@@ -246,14 +247,18 @@ class Worktree:
         except subprocess.CalledProcessError as error:
             self.event("publish_release", **cleanliness, exit_code=error.returncode)
             raise
+        main_oid = _git(repo, self.env, "rev-parse", "refs/heads/main")
+        target = link.resolve() if link.is_symlink() else None
+        observed_at = datetime.now(timezone.utc).isoformat()
         snapshot = releases / sha
         locked = all(not path.lstat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
                      for path in (snapshot, *snapshot.rglob("*")) if not path.is_symlink())
         rules = sorted(path.name for path in (snapshot / "rules").iterdir())
         exact = set(rules) == set(RELEASE_RULE_FILES)
-        matches = link.is_symlink() and link.resolve() == snapshot
+        matches = target == snapshot and main_oid == sha
         self.event("publish_release", gateway_label=label, plist_dir=str(plist), releases_root=str(releases),
                    plugin_link=str(link), snapshot_dir=str(snapshot), **cleanliness,
+                   main_oid=main_oid, target_sha=target.name if target is not None else None, observed_at=observed_at,
                    readonly_locked=locked, rules_files=rules, rules_whitelist_exact=exact,
                    link_matches=matches, exit_code=result.returncode)
         return plugin_clean and locked and exact and matches and not any(plist.iterdir())

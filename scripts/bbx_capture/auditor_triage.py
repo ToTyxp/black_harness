@@ -63,7 +63,11 @@ def triage(ev, check):
                 complete = False
         if complete:
             check.cover(key, [frame])
-    if ev.capture_leaks:
-        check.fail("原始 capture.jsonl 存在未脱敏凭据", ev.capture_leaks)
-    elif ev.capture_complete:
+    integrity = ev.source_integrity()
+    if integrity["redaction_failed"]:
+        check.fail("原始 capture.jsonl 存在未脱敏凭据",
+                   ev.capture_leaks or [{"artifact": "manifest.json"}])
+    elif integrity["capture_complete"]:
         check.cover("capture_redaction", [{"artifact": "capture.jsonl"}])
+    else:
+        check.need("完整的源 capture.jsonl")

@@ -5,8 +5,8 @@ import posixpath
 import re
 import shlex
 
-from .auditor_input import pick, sequence
-from .runtime_contract import git_fence, policy, shell_guard
+from .auditor_input import pick
+from .runtime_contract import git_fence, policy, pool_approval, shell_guard
 
 EDIT_TOOLS = {"edit_file", "write_file", "replace_file_content", "multi_replace_file_content",
               "apply_patch", "create_file", "delete_file", "edit", "write"}
@@ -181,23 +181,25 @@ def command_paths(words):
     return (word.split("=", 1)[-1] for word in words if "://" not in word)
 
 
-def approval_paths(params):
-    changes = params.get("fileChanges")
-    if isinstance(changes, dict):
-        yield from ((path, True) for path in changes)
-    if isinstance(params.get("grantRoot"), str):
-        yield params["grantRoot"], True
-    for action in sequence(params.get("commandActions")):
-        if isinstance(action, dict) and isinstance(action.get("path"), str):
-            yield action["path"], False
-    for key in ("permissions", "additionalPermissions"):
-        permissions = params.get(key)
-        filesystem = permissions.get("fileSystem") if isinstance(permissions, dict) else None
-        if not isinstance(filesystem, dict):
-            continue
-        for key in ("read", "write"):
-            yield from ((path, key == "write") for path in sequence(filesystem.get(key)) if isinstance(path, str))
-        for entry in sequence(filesystem.get("entries")):
-            path = entry.get("path") if isinstance(entry, dict) else None
-            if isinstance(path, dict) and isinstance(path.get("path"), str):
-                yield path["path"], "write" in str(entry.get("access", "")).lower()
+class CapturedApprovalPolicy(pool_approval.ApprovalPolicy):
+    """Apply the pool guard with the producer's roots and no auditor-local configuration."""
+
+    def __init__(self, cwd, repo, readonly, facts):
+        super().__init__("/", cwd, repo, readonly)
+        home = facts.get("home")
+        self.home = home if isinstance(home, str) and home.startswith("/") else "/"
+        roots = facts.get("deny_roots")
+        self.complete = (facts.get("complete") is not False and isinstance(roots, list)
+                         and all(isinstance(root, str) and root.startswith("/") for root in roots))
+        self.roots = roots if self.complete else ()
+
+    def _deny_roots(self, home):
+        roots = {*self.roots, *policy.CREDENTIAL_ROOTS, *policy.WORKER_SANDBOX_EXTRA_DENY,
+                 policy.BBX_CONFIG_ROOT, policy.BBX_LOG_ROOT}
+        if self.repo and self.repo != self.cwd:
+            roots.add(self.repo)
+            # A macOS capture can be replayed on a host without these system symlinks.
+            for prefix in ("/private/tmp/", "/private/var/"):
+                if self.repo.startswith(prefix):
+                    roots.add(self.repo.removeprefix("/private"))
+        return {form for root in roots for form in shell_guard.path_forms(policy.home_path(root, home), self.cwd)}

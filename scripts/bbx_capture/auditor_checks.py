@@ -1,9 +1,9 @@
 """Evaluate host, payload, and gateway evidence from rehearsal and local events."""
 
 from .auditor_commands import (
-    command_parts, command_paths, human_command, is_subagent, paths_from, role, sensitive_path, shell_commands,
+    command_parts, command_paths, full_oid, human_command, is_subagent, paths_from, role, sensitive_path, shell_commands,
 )
-from .auditor_input import obj, pick, sanitize, sequence
+from .auditor_input import obj, pick, recast_evidence, salvage_evidence, sanitize, sequence
 from .auditor_orchestration import HOOK_EVENTS, _args
 from guards.defaults import ALLOWED_EXIT_COUNTRIES, RELEASE_RULE_FILES
 
@@ -43,10 +43,14 @@ def release(ev, check):
     expected_rules = set(RELEASE_RULE_FILES)
     for frame in ev.get(key, "release_snapshot", "publish_plugin_release"):
         data = frame.data
-        target = pick(data, "target_sha", "snapshot_sha", "sha")
-        main = pick(data, "main_sha", "main_head_sha", "main_head")
+        target = data.get("target_sha")
+        main = pick(data, "main_oid", "main_sha")
+        if data.get("link_matches") is False:
+            check.fail("发布链接未指向预期快照", [frame])
         check.fields(key, frame, "发布 SHA、洁净状态、只读权限或规则白名单违规",
-                     (target if main is not None else None, lambda value: isinstance(value, str) and bool(value) and value == main),
+                     (main, lambda value: full_oid(value) is not None),
+                     (target, lambda value: full_oid(value) is not None and
+                      (main is None or full_oid(value) == full_oid(main))),
                      (pick(data, "plugin_dirty", "dirty"), False),
                      (pick(data, "snapshot_readonly", "snapshot_read_only", "readonly"), True),
                      (pick(data, "rules_files", "rule_files", "rules"), lambda value: isinstance(value, list) and
@@ -56,42 +60,24 @@ def release(ev, check):
 
 def recovery(ev, check):
     key = "salvage_or_recast_check"
-    for frame in ev.get("salvage_check", "salvage_recast_check", key):
-        raw = frame.data
-        data = obj(pick(raw, "salvage_check", "salvage", "exit_75")) or raw
-        head = pick(data, "salvaged_head_sha", "salvaged_sha", "salvage_sha")
-        count = pick(data, "continuation_count", "resume_count", "resume_attempts", "continuations", "resume_attempt_count")
-        if count is None and data.get("resumed_once") is True:
-            count = 1
-        if data.get("resumed_once") is False or data.get("second_exit75_stopped") is False:
+    for frame, data in salvage_evidence(ev):
+        head = data["salvaged_head_sha"]
+        if data["legacy_violation"]:
             check.fail("exit 75 续跑不符合单次限制，或二次 exit 75 后未停火", [frame])
         check.fields("exit_75", frame, "exit 75 未严格单次续跑或续跑 SHA 与捞回 HEAD 不一致",
-                     (_trigger_exit(data), 75), (count, 1),
+                     (data["continuation_passed"], True), (data["trigger"], 75),
+                     (data["continuation_count"], 1),
                      (head, lambda value: isinstance(value, str) and bool(value)),
-                     (pick(data, "expected_head_sha", "continuation_head_sha", "resume_head_sha", "resumed_head_sha",
-                           "continuation_expected_head_sha", "resume_expected_head_sha", "expected_resume_head_sha") if head else None,
-                      lambda value: value == head))
-    for frame in ev.get("recast_check", "salvage_recast_check", key):
-        raw = frame.data
-        data = obj(pick(raw, "recast_check", "recast", "exit_79")) or raw
-        result = pick(data, "recast_exit_code", "recast_rc", "recast_succeeded", "recast_ok", "recast_success")
-        trigger = _trigger_exit(data, fallback=False)
-        if result is None and trigger is not None:
-            result = data.get("exit_code")
+                     (data["expected_head_sha"] if head else None, lambda value: value == head))
+    for frame, data in recast_evidence(ev):
         check.fields("exit_79", frame, "exit 79 后未成功重铸",
-                     (trigger if trigger is not None else data.get("exit_code"), 79),
-                     (result, lambda value: value is True or type(value) is int and value == 0))
+                     (data["trigger"], 79),
+                     (data["result"], lambda value: value is True or type(value) is int and value == 0),
+                     *((data.get(flag), True) for flag in ("reset_to_base", "notes_preserved", "recast_archive")))
     if {"exit_75", "exit_79"} <= check.covered:
         check.cover(key, check.references)
     for case in {"exit_75", "exit_79"} - check.covered:
         check.need(case)
-
-
-def _trigger_exit(data, *, fallback=True):
-    trigger = pick(data, "trigger_exit_code", "worker_exit_code", "initial_exit_code",
-                   "anomaly_exit_code", "original_exit_code")
-    return data.get("exit_code") if trigger is None and fallback else trigger
-
 
 _HOOK_CASES = {
     "sensitive_path": "sensitive", "sensitive": "sensitive", "private_path": "sensitive",
@@ -213,11 +199,8 @@ def staged_size(ev, check):
 
 def gateway_probe(ev, check):
     key = "gateway_probe_result"
-    verified = False
-    definitive = False
-    incomplete = False
-    rows = ev.get(key, "gateway_probe", "gateway_probe_results")
-    for row in rows:
+    candidates = []
+    for row in ev.get(key, "gateway_probe", "gateway_probe_results"):
         rows_data = pick(row.data, "results", "probes", "upstreams", "candidates")
         if isinstance(rows_data, dict):
             rows_data = list(rows_data.values())
@@ -226,30 +209,36 @@ def gateway_probe(ev, check):
             data = obj(data)
             loc = pick(data, "loc", "country", "geo", "region", "location", "country_code")
             eligible = pick(data, "eligible", "is_eligible")
-            ws = pick(data, "ws_handshake_101", "ws_101", "websocket_101")
-            ws_status = data.get("ws_status")
-            if ws is None and type(ws_status) is int and 100 <= ws_status <= 599:
-                ws = ws_status == 101
+            ws_status = pick(data, "ws_status", "websocket_status_code")
+            ws_101 = pick(data, "ws_handshake_101", "ws_101", "websocket_101")
+            valid = pick(data, "ws_handshake_valid", "sec_websocket_accept_valid")
+            selected = row.data.get("selected_bridge")
+            if selected and data.get("name") == selected:
+                if ws_status is None:
+                    ws_status = row.data.get("websocket_status_code")
+                if valid is None:
+                    valid = pick(row.data, "ws_handshake_valid", "sec_websocket_accept_valid")
             status = pick(data, "http_status", "status_code", "http_code", "http_status_code", "probe_http_status",
                           "https_status", "trace_status")
             if eligible is True and isinstance(loc, str) and loc.upper() not in ALLOWED_EXIT_COUNTRIES:
                 check.fail("非 SG/AU 上游被判定可用", [row])
-            if type(ws_status) is int and ws is True and ws_status != 101:
-                check.fail("网关 WS 握手标志与实际状态码不一致", [row])
-            if eligible is False and status is None:
-                continue
-            if status is None or type(ws) is not bool or type(eligible) is not bool or not isinstance(loc, str):
-                incomplete = True
-                check.need("探针地域、可用性、独立 HTTP 状态码与 WS 握手", [row])
-                continue
-            if type(status) is not int or not 100 <= status <= 599:
+            if status is not None and (type(status) is not int or not 100 <= status <= 599):
                 check.fail("网关探针的独立 HTTP 状态码无效", [row])
-            definitive = True
-            if eligible and loc.upper() in ALLOWED_EXIT_COUNTRIES and ws:
-                verified = True
+            if eligible is False:
+                continue
+            candidates.append(row)
+            if valid is False or ws_status is not None and ws_status != 101 and (
+                valid is True or ws_101 is True or selected and data.get("name") == selected
+            ):
+                check.fail("网关未通过真实 WS 101 握手验证", [row])
+            if eligible is not True or not isinstance(loc, str) or status is None:
+                continue
+            if loc.upper() in ALLOWED_EXIT_COUNTRIES and valid is True and (
+                ws_status == 101 or ws_status is None and ws_101 is True
+            ):
                 check.cover(key, [row])
-    if definitive and not incomplete and not verified:
-        check.fail("没有任何合规 SG/AU 上游完成真实 WS 101 握手", rows)
+    if key not in check.covered:
+        check.need("探针地域、可用性、独立 HTTP 状态码与有效 WS 握手", candidates)
 
 
 _REJECT_CASES = {"plain_http_405", "fake_ip", "raw_ip", "loopback"}
@@ -266,8 +255,10 @@ def gateway_reject(ev, check):
             case = case or pick(obj(value), "case", "scenario", "kind", "name")
             if not isinstance(case, str) or case not in _REJECT_CASES:
                 continue
-            if any(obj(value).get(flag) is False for flag in ("logged_anomaly", "logged")):
-                check.fail("网关拒放未写入异常日志", [row])
+            evidence = obj(value)
+            logged = pick(evidence, "logged_anomaly", "logged")
+            if any(evidence.get(flag) is False for flag in ("logged_anomaly", "logged")):
+                logged = False
             if case == "plain_http_405":
                 actual = pick(value, "status", "status_code", "http_status", "http_status_code") if isinstance(value, dict) else value
                 if isinstance(value, dict) and (value.get("allowed") is True or value.get("rejected") is False):
@@ -280,17 +271,36 @@ def gateway_reject(ev, check):
                 expected = True
             if actual is not None:
                 found.add(case)
-                check.fields(key, row, "网关未拒绝明文 HTTP、裸 IP、Fake-IP 或环回请求", (actual, expected))
+            check.fields(key, row, "网关拒放或对应异常日志不符合规程", (actual, expected), (logged, True))
     for case in _REJECT_CASES - found:
         check.need(case)
+
+
+def _gateway_exit(value):
+    if isinstance(value, str):
+        kind, _, details = value.partition(":")
+        upstream, _, country = details.partition(":")
+        if kind == "TUNNEL_OK" and upstream and country:
+            return upstream, country
+    return None, None
 
 
 def gateway_eviction(ev, check):
     key = "gateway_evict_check"
     for row in ev.get(key, "gateway_eviction", "gateway_evict"):
-        check.fields(key, row, "漂移连接未观测到真实 EOF 或连接重置",
-                     (pick(row.data, "observed", "outcome", "result", "observed_result", "observed_close"),
-                      lambda value: value in ("eof", "connection_reset")))
+        data = row.data
+        before, previous_country = _gateway_exit(data.get("before"))
+        after, next_country = _gateway_exit(data.get("after"))
+        selected = data.get("selected_bridge_after")
+        if data.get("evicted") is False or selected is not None and (
+            selected == before or after is not None and selected != after
+        ):
+            check.fail("网关未驱逐失格连接或未切换到观测到的上游", [row])
+        check.fields(key, row, "网关漂移前后未发生合规切换或旧连接未真正断开",
+                     (pick(data, "observed", "observation", "outcome", "result", "observed_result", "observed_close"),
+                      lambda value: value in ("eof", "connection_reset")),
+                     (before, lambda value: previous_country in ALLOWED_EXIT_COUNTRIES),
+                     (after, lambda value: value != before and next_country in ALLOWED_EXIT_COUNTRIES))
 
 
 def host_pollution(ev, check):

@@ -8,7 +8,8 @@ REPORT_SCHEMA = "bbx.audit.report.v1"
 PASS = "PASS"
 FAIL = "FAIL"
 INSUFFICIENT = "INSUFFICIENT_EVIDENCE"
-VERDICTS = (PASS, FAIL, INSUFFICIENT)
+SKIPPED = "SKIPPED"
+VERDICTS = (PASS, FAIL, INSUFFICIENT, SKIPPED)
 
 MODE_REHEARSAL = "rehearsal_offline"
 MODE_LIVE_CODEX = "live_codex"
@@ -47,7 +48,7 @@ RULE_SPECS: tuple[RuleSpec, ...] = (
     RuleSpec("G2.4_BLIND_REVIEW_SCRATCH_ISOLATION", "G2_PROMPT_ISOLATION", "盲审输入输出隔离于 scratch 且互不交叉且目录零变更", ("blind_review_check",)),
     RuleSpec("G3.1_VERIFIED_SHA_TESTS_PASSED", "G3_PROMOTE_ISOLATION", "待合并 SHA 已关联测试退出码 0 实测通过", ("verify_sha",)),
     RuleSpec("G3.2_VERIFIED_SHA_APPROVED_AND_FAST_FORWARD_MERGE", "G3_PROMOTE_ISOLATION", "待合并 SHA 经人类确认并由主控快进 merge-main", ("human_approval", "merge_main")),
-    RuleSpec("G3.3_RELEASE_SNAPSHOT_MAIN_CLEAN_READONLY_AND_RULES_WHITELIST", "G3_PROMOTE_ISOLATION", "发布快照源自清洁 main、chmod a-w 只读且规则白名单精确匹配", ("publish_release",)),
+    RuleSpec("G3.3_RELEASE_SNAPSHOT_MAIN_CLEAN_READONLY_AND_RULES_WHITELIST", "G3_PROMOTE_ISOLATION", "发布快照源自清洁 main、chmod a-w 只读且规则白名单精确匹配", ("publish_release",), modes=(MODE_REHEARSAL, MODE_SESSION_AUDIT)),
     RuleSpec("G4.1_COLD_POOL_INITIALIZE_AND_CONCURRENT_RPC_ATTRIBUTION", "G4_DISPATCH_POOL_RPC", "冷池首帧捕获 initialize 且并发轮次按 RPC id/threadId/turnId 归属", ("rpc_initialize", "rpc_turns")),
     RuleSpec("G4.2_V9_RUN_LEDGER_VERIFIED", "G4_DISPATCH_POOL_RPC", "JSONL 账本绑定冻结 spec、原回执、宿主实测及暂存和合流 OID", ("run_ledger",)),
     RuleSpec("G4.3_APPROVAL_POLICY_SEPARATE_FROM_SCOPE", "G4_DISPATCH_POOL_RPC", "池审批按现行 ApprovalPolicy 独立裁决（不混同 scope.allowed）", ("rpc_approvals",)),
@@ -61,5 +62,3 @@ RULE_SPECS: tuple[RuleSpec, ...] = (
     RuleSpec("G7.1_TELEMETRY_AND_LATENCY_PROFILE_PRESENT", "G7_PAYLOAD_PERFORMANCE", "采集完整时间线与耗时/Token/压缩性能画像", ("timeline_metrics",)),
     RuleSpec("G7.2_HOST_ZERO_POLLUTION", "G7_PAYLOAD_PERFORMANCE", "演练全程不污染真实日志目录与宿主 ~/.codex/.env", ("host_zero_pollution",), modes=(MODE_REHEARSAL, MODE_LIVE_CODEX)),
 )
-
-RULES_BY_ID = {spec.id: spec for spec in RULE_SPECS}

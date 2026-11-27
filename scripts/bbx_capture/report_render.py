@@ -6,22 +6,22 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from .audit_contract import FAIL, GROUPS, INSUFFICIENT, PASS, REPORT_SCHEMA, VERDICTS
+from .audit_contract import FAIL, GROUPS, INSUFFICIENT, PASS, REPORT_SCHEMA, SKIPPED, VERDICTS
 from .auditor_input import sanitize
 
 
-def build_report(mode, rules, metrics, artifacts):
+def build_report(mode, rules, metrics, artifacts, provenance):
     counts = Counter(rule["status"] for rule in rules)
     overall = FAIL if counts[FAIL] else INSUFFICIENT if counts[INSUFFICIENT] else PASS
     groups = []
     for group, title in GROUPS:
         summary = Counter(rule["status"] for rule in rules if rule["group"] == group)
-        status = FAIL if summary[FAIL] else INSUFFICIENT if summary[INSUFFICIENT] else PASS
+        status = FAIL if summary[FAIL] else INSUFFICIENT if summary[INSUFFICIENT] else PASS if summary[PASS] else SKIPPED
         groups.append({"id": group, "title": title, "status": status,
                        "counts": {verdict: summary[verdict] for verdict in VERDICTS}})
     return {"schema": REPORT_SCHEMA, "mode": mode, "overall": overall,
             "counts": {verdict: counts[verdict] for verdict in VERDICTS},
-            "groups": groups, "rules": rules, "metrics": metrics, "artifacts": artifacts}
+            "groups": groups, "rules": rules, "metrics": metrics, "artifacts": artifacts, "provenance": provenance}
 
 
 def _markdown(report):
@@ -29,15 +29,15 @@ def _markdown(report):
     lines = [
         "# BBX 合规体检报告", "",
         f"总体结论 **{report['overall']}**，模式 `{report['mode']}`。",
-        f"通过 {count[PASS]} 条，违规 {count[FAIL]} 条，证据不足 {count[INSUFFICIENT]} 条。", "",
-        "| 规范组 | 结论 | 通过 | 违规 | 证据不足 |",
-        "| --- | --- | ---: | ---: | ---: |",
+        f"通过 {count[PASS]} 条，违规 {count[FAIL]} 条，证据不足 {count[INSUFFICIENT]} 条，跳过 {count[SKIPPED]} 条。", "",
+        "| 规范组 | 结论 | 通过 | 违规 | 证据不足 | 跳过 |",
+        "| --- | --- | ---: | ---: | ---: | ---: |",
     ]
     for group in report["groups"]:
         count = group["counts"]
         lines.append(f"| {group['title']} | {group['status']} | {count[PASS]} | "
-                     f"{count[FAIL]} | {count[INSUFFICIENT]} |")
-    diagnostics = [rule for rule in report["rules"] if rule["status"] != PASS]
+                     f"{count[FAIL]} | {count[INSUFFICIENT]} | {count[SKIPPED]} |")
+    diagnostics = [rule for rule in report["rules"] if rule["status"] in (FAIL, INSUFFICIENT)]
     if diagnostics:
         lines.extend(("", "## 违规与缺证诊断", ""))
         for rule in diagnostics:
@@ -48,7 +48,9 @@ def _markdown(report):
     for rule in report["rules"]:
         lines.append(f"- **{rule['status']}** `{rule['id']}` {rule['title']}")
     lines.extend(("", "## 性能画像", "", "```json",
-                  json.dumps(report["metrics"], ensure_ascii=False, indent=2), "```", ""))
+                  json.dumps(report["metrics"], ensure_ascii=False, indent=2), "```", "",
+                  "## 契约与规则基线", "", "```json",
+                  json.dumps(report["provenance"], ensure_ascii=False, indent=2), "```", ""))
     return "\n".join(lines)
 
 

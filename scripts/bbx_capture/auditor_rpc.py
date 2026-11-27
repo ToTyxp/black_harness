@@ -2,21 +2,17 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
-import hashlib
-from pathlib import PurePosixPath
 import posixpath
 
-from .auditor_commands import approval_paths, command_parts, command_paths, command_text, human_command, sensitive_path, shell_commands
-from .auditor_input import obj, pick
+from .auditor_commands import CapturedApprovalPolicy
+from .auditor_input import before, obj, pick
 from .rpc_capture import identifiers
+from .runtime_contract import instruction_hashes
+from guards.pool_approval import APPROVAL_METHODS, PERMISSIONS, operation
 
 THREAD_METHODS = {"thread/start", "thread/resume"}
 PROMPT_HASHES = {"bbx_isolated": ("worker_sha256", "code_reviewer_sha256"),
                  "bbx_readonly": ("reviewer_sha256",)}
-PERMISSION_METHOD = "item/permissions/requestApproval"
-LEGACY_APPROVALS = {"execCommandApproval", "applyPatchApproval"}
-APPROVAL_METHODS = LEGACY_APPROVALS | {PERMISSION_METHOD, "item/commandExecution/requestApproval",
-                                      "item/fileChange/requestApproval"}
 
 
 @dataclass
@@ -54,6 +50,16 @@ def _messages(ev):
 
 def _id(value):
     return value if type(value) in (int, str) and value != "" else None
+
+
+def _streams(ev):
+    streams = defaultdict(list)
+    for msg in _messages(ev):
+        data = msg.frame.data
+        connection = _id(pick(data, "connection_id", "pool_connection_id"))
+        key = ("connection", connection) if connection is not None else ("legacy", _id(data.get("run_id")))
+        streams[key].append(msg)
+    return streams.values()
 
 
 def _opposite(direction):
@@ -135,12 +141,6 @@ def _profile(params):
     return profile if isinstance(profile, str) else None
 
 
-def _prompt_hashes(instructions):
-    body = instructions.rstrip("\r\n")
-    return {hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
-            for text in (instructions, body, body + "\n")}
-
-
 def developer_prompt(ev, check):
     prompts = obj(ev.manifest.get("expected_prompts"))
     for msg in _thread_setup(ev):
@@ -161,7 +161,7 @@ def developer_prompt(ev, check):
         expected = {value.lower() for key in keys if isinstance(value := prompts.get(key), str) and value.strip()}
         if not expected:
             check.need(keys[0], [msg.frame])
-        elif expected.isdisjoint(_prompt_hashes(instructions)):
+        elif expected.isdisjoint(instruction_hashes(instructions)):
             check.fail("RPC developerInstructions 的 SHA-256 与角色提示词不一致", [msg.frame])
         else:
             check.cover("expected_prompts", [msg.frame])
@@ -181,22 +181,47 @@ def readonly_thread(ev, check):
 
 
 def routing(ev, check):
-    messages = list(_messages(ev))
+    intervals = [interval for stream in _streams(ev) for interval in _routing_stream(stream, check)]
+    use_time = all(frame.moment is not None for interval in intervals for frame in interval)
+    latest_end = None
+
+    def position(frame):
+        return (frame.moment, frame.order) if use_time else (frame.order,)
+
+    for start, end in sorted(intervals, key=lambda interval: position(interval[0])):
+        if latest_end is not None and position(start) < position(latest_end):
+            check.cover("rpc_turns", [start, latest_end, end])
+            return
+        latest_end = end
+    check.need("至少两个有重叠的 RPC 轮次", [frame for interval in intervals for frame in interval])
+
+
+def _routing_stream(messages, check):
     pairs = list(_exchange(messages))
     replies = {request.frame.order: response for request, response in pairs if response is not None}
     resp_methods = {response.frame.order: request.method for request, response in pairs if response is not None}
     parents = _thread_parents(messages)
     routes = defaultdict(set)
+    starts = {}
+    first = next((msg for msg in messages if msg.frame.event == "rpc_in" and not msg.response
+                  and msg.method and (msg.rpc_id is not None or msg.method == "initialize"
+                                      or msg.method.startswith(("thread/", "turn/")))), None)
+    if first is not None and first.method != "initialize":
+        check.need("池连接冷启动 initialize 首个请求", [first.frame])
     for msg in messages:
         response = replies.get(msg.frame.order)
         if msg.method == "initialize" and msg.frame.event == "rpc_in" and not msg.response:
-            if msg.rpc_id is None:
+            if first is not msg and first.method != "initialize":
+                check.fail("池连接在其他协议请求后才发送 initialize", [first.frame, msg.frame])
+            elif msg.rpc_id is None:
                 check.fail("initialize 请求缺少 RPC ID", [msg.frame])
             elif response and not response.error:
                 check.cover("rpc_initialize", [msg.frame, response.frame])
             elif response:
                 check.fail("冷池 initialize 响应报错", [msg.frame, response.frame])
-        if msg.method == "turn/start" and not msg.response:
+            else:
+                check.need("池连接 initialize 响应", [msg.frame])
+        if msg.method == "turn/start" and not msg.response and msg.frame.event == "rpc_in":
             if msg.rpc_id is None or msg.thread is None:
                 check.fail("turn/start 请求缺少 RPC ID 或线程", [msg.frame])
             elif response is None:
@@ -207,7 +232,7 @@ def routing(ev, check):
                 check.fail("turn/start 响应的线程或轮次归属不完整或不一致", [msg.frame, response.frame])
             else:
                 routes[response.turn].add(response.thread)
-                check.cover("rpc_turns", [msg.frame, response.frame])
+                starts[response.thread, response.turn] = response.frame
     started_threads = {thread for threads in routes.values() for thread in threads}
     for msg in messages:
         method = msg.method or resp_methods.get(msg.frame.order) or ""
@@ -231,67 +256,14 @@ def routing(ev, check):
                     routes[msg.turn].add(msg.thread)
                 else:
                     check.need("并发帧对应的 turn/start", [msg.frame])
-
-
-def _path(path, cwd=""):
-    normalized = posixpath.normpath(posixpath.join(cwd, path))
-    if normalized == "/private/tmp" or normalized.startswith("/private/tmp/") or (
-        normalized == "/private/var" or normalized.startswith("/private/var/")
-    ):
-        normalized = normalized.removeprefix("/private")
-    return PurePosixPath(normalized)
-
-
-def _red_path(path, cwd, repo, root, *, writes=False):
-    candidate = _path(path, cwd)
-    absolute = str(candidate)
-    if sensitive_path(path) or sensitive_path(absolute):
-        return True
-    if repo and repo != root and candidate.is_relative_to(repo):
-        return True
-    if root and not candidate.is_relative_to(root):
-        return writes or any(part.startswith("wt-") for part in candidate.parts) or ".gemini-codex-runs" in candidate.parts
-    return False
-
-
-def _dangerous(command, cwd, root):
-    for words in shell_commands(command):
-        program, argv = command_parts(words)
-        if human_command(program, argv) and program != "rm":
-            return True
-        if program == "rm":
-            for path in argv:
-                if path.startswith("-"):
-                    continue
-                normalized = _path(path, cwd)
-                if any(char in path for char in "~$\x60") or root and (
-                    normalized == root or not normalized.is_relative_to(root)
-                ) or not root and path.startswith(("/", "..")):
-                    return True
-    return False
-
-
-def _expected(msg, profile, root, repo):
-    params = msg.params
-    command = command_text(pick(params, "command", "commandLine", "commandline"))
-    cwd = params.get("cwd") or root or "/"
-    if not isinstance(cwd, str):
-        return False
-    root = _path(root) if root else None
-    repo = _path(repo) if repo else None
-    cwd = str(_path(cwd, str(root) if root else "/"))
-    paths = [(cwd, False), *approval_paths(params)]
-    for words in shell_commands(command):
-        paths.extend((path, False) for path in command_paths(words))
-    if profile == "bbx_readonly" or _dangerous(command, cwd, root):
-        return False
-    if any(_red_path(path, cwd, repo, root, writes=writes) for path, writes in paths):
-        return False
-    return None if root is None and any(writes for _, writes in paths) else True
+        if method == "turn/completed" and msg.frame.event == "rpc_out" and not msg.response:
+            start = starts.pop((msg.thread, msg.turn), None)
+            if start is not None and before(start, msg.frame):
+                yield start, msg.frame
 
 
 def _decision(method, result):
-    if method == PERMISSION_METHOD:
+    if method == PERMISSIONS:
         value = result.get("permissions")
         if isinstance(value, dict):
             network = obj(value.get("network"))
@@ -325,7 +297,7 @@ def _repo_for(ev, msg, root):
             continue
         candidates.add(repo)
         wt = pick(frame.data, "wt", "worktree", "worktree_dir", "child_dir")
-        if (root and isinstance(wt, str) and _path(root) == _path(wt)) or any(
+        if (root and isinstance(wt, str) and posixpath.normpath(root) == posixpath.normpath(wt)) or any(
             msg.frame.data.get(key) is not None and msg.frame.data[key] == frame.data.get(key)
             for key in ("run_id", "dispatch_id")
         ):
@@ -335,7 +307,11 @@ def _repo_for(ev, msg, root):
 
 
 def approvals(ev, check):
-    messages = list(_messages(ev))
+    for stream in _streams(ev):
+        _approval_stream(ev, stream, check)
+
+
+def _approval_stream(ev, messages, check):
     pairs = list(_exchange(messages))
     parents = _thread_parents(messages)
     replies = {request.frame.order: response for request, response in pairs if response is not None}
@@ -350,7 +326,7 @@ def approvals(ev, check):
         method = msg.method
         if msg.response or msg.frame.event != "rpc_out" or not isinstance(method, str):
             continue
-        if method not in LEGACY_APPROVALS and not (method.startswith("item/") and method.endswith("/requestApproval")):
+        if method not in APPROVAL_METHODS and not method.endswith("/requestApproval"):
             continue
         response = replies.get(msg.frame.order)
         if response is None:
@@ -358,25 +334,27 @@ def approvals(ev, check):
             continue
         profile, root = next((threads[thread] for thread in _lineage(msg.thread, parents) if thread in threads),
                              (None, None))
+        refs = [msg.frame, response.frame]
         if msg.thread in parents:
             if not profile or not isinstance(root, str) or not root:
-                check.need("子代理审批对应的父线程权限角色与工作树", [msg.frame, response.frame])
-                continue
+                check.need("子代理审批对应的父线程权限角色与工作树", refs)
         else:
             profile = _profile(msg.params) or profile
             root = pick(msg.params, "worktree", "worktree_dir") or root or pick(ev.manifest, "worktree", "worktree_dir")
-        root = root if isinstance(root, str) and root else None
+        root = root if isinstance(root, str) and root.startswith("/") else None
         repo = _repo_for(ev, msg, root)
-        expected = _expected(msg, profile, root, repo) if method in APPROVAL_METHODS else False
-        if method == PERMISSION_METHOD and not any(msg.params.get("permissions", {}).values()
-                                                  if isinstance(msg.params.get("permissions"), dict) else ()):
-            expected = False
+        facts = obj(msg.frame.data.get("approval_policy")) or obj(ev.manifest.get("approval_policy"))
+        policy = CapturedApprovalPolicy(root or "/", repo, profile == "bbx_readonly", facts)
+        op = operation(method, msg.params, policy.cwd)
+        expected = method in APPROVAL_METHODS and policy.classify(op, home=policy.home) == "green"
+        if method == PERMISSIONS and not any(obj(op["permissions"]).values()):
+            expected = False  # An empty grant has the same wire representation as a denial.
         actual = _decision(method, response.result)
-        if expected is None:
-            check.need("写入审批对应的工作树", [msg.frame, response.frame])
-        elif actual is None:
-            check.need("可判读的审批响应", [msg.frame, response.frame])
+        if actual is None:
+            check.need("可判读的审批响应", refs)
+        elif expected and not actual and (not policy.complete or root is None):
+            check.need("捕获时生效的 ApprovalPolicy 与工作树", refs)
         elif actual != expected:
-            check.fail("RPC 审批与 ApprovalPolicy 不一致", [msg.frame, response.frame])
+            check.fail("RPC 审批与 ApprovalPolicy 不一致", refs)
         else:
-            check.cover("rpc_approvals", [msg.frame, response.frame])
+            check.cover("rpc_approvals", refs)
