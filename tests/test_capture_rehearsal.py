@@ -1,7 +1,7 @@
 """Tests for the isolated capture rehearsal."""
 
 from collections import defaultdict
-from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timedelta
 import hashlib
 import importlib.util
@@ -10,7 +10,6 @@ import json
 import os
 from pathlib import Path
 import socket
-import ssl
 import stat
 import subprocess
 import sys
@@ -18,14 +17,13 @@ import tempfile
 from threading import Barrier
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from scripts.bbx_capture import CaptureWriter
 from scripts.bbx_capture import rehearsal
-from scripts.bbx_capture import rehearsal_gateway as gateway_module
 from scripts.bbx_capture import rehearsal_worktree
 from scripts.bbx_capture.audit_contract import BUNDLE_SCHEMA, MODE_REHEARSAL, RULE_SPECS
-from scripts.bbx_capture.rehearsal_gateway import _service, observe_eviction, seed_live_proxy_discovery, start_gateway
+from scripts.bbx_capture.capture_schema import loopback_proxy_env
 from scripts.bbx_capture.rehearsal_sandbox import (
     FAKE_CODEX, Sandbox, WRAPPER, configure_codex, fingerprint_host, pollution_evidence, require_private_location,
 )
@@ -33,8 +31,10 @@ from scripts.bbx_capture.rehearsal_security import TWO_MIB, _local_events, check
 from scripts.bbx_capture.rehearsal_workers import Workers, write_offline_launcher, write_offline_scenario
 from scripts.bbx_capture.rehearsal_worktree import MODULES, Worktree, slice_spec
 from scripts.bbx_capture.runtime_contract import contract_provenance, prompt_hashes
-from guards import defaults
-from guards.defaults import DEFAULT_ASTRA_MODEL, DEFAULT_SOL_MODEL, MAX_STAGED_BLOB_BYTES, RELEASE_RULE_FILES
+from guards.defaults import (
+    DEFAULT_ASTRA_MODEL, DEFAULT_BBX_PROXY_HOST, DEFAULT_BBX_PROXY_PORT, DEFAULT_SOL_MODEL,
+    MAX_STAGED_BLOB_BYTES, RELEASE_RULE_FILES,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,138 +55,178 @@ def sandbox_fixture(base):
     return Sandbox(root, bundle, "fixture-run")
 
 
-class TestEvictionObservation(unittest.TestCase):
-    def test_timeout_does_not_count_as_eviction(self):
-        reader, writer = socket.socketpair()
-        with reader, writer:
-            reader.settimeout(0.01)
-            self.assertEqual(observe_eviction(reader), {"observation": "timeout", "evicted": False})
-            writer.sendall(b"x")
-            self.assertEqual(observe_eviction(reader), {"observation": "data", "evicted": False})
-            writer.shutdown(socket.SHUT_WR)
-            self.assertEqual(observe_eviction(reader), {"observation": "eof", "evicted": True})
+class TestProxyRehearsal(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.sandbox = sandbox_fixture(self.root)
+        self.env = self.sandbox.environment()
+        self.scratch = self.sandbox.root / "scratch"
+        self.plugin = ROOT / "plugin"
+        self.dotenv = self.sandbox.root / "cfg" / "codex-home" / ".env"
+        self.events = self.sandbox.root / "logs" / "events"
+        self.events.mkdir()
+        self.telemetry = self.events / "2026-01-12.jsonl"
+        self.record = Mock()
 
-    def test_connection_reset_counts_as_eviction(self):
-        reader = Mock(spec=socket.socket)
-        reader.recv.side_effect = ConnectionResetError
-        self.assertEqual(observe_eviction(reader), {"observation": "connection_reset", "evicted": True})
+    def _repo(self):
+        repo = Mock(spec=Worktree, env=self.env, sandbox=self.sandbox, plugin_root=self.plugin)
+        repo.command.side_effect = lambda action, *args: rehearsal_worktree.bbx_command(
+            self.plugin, self.env, self.scratch, action, *args,
+        )
+        return repo
 
-    def test_tls_eof_and_broken_pipe_count_as_eviction(self):
-        for error, observation in ((ssl.SSLEOFError, "eof"), (BrokenPipeError, "connection_reset")):
-            with self.subTest(error=error):
-                reader = Mock(spec=socket.socket)
-                reader.recv.side_effect = error
-                self.assertEqual(observe_eviction(reader), {"observation": observation, "evicted": True})
+    def _write_proxy_env(self):
+        expected = loopback_proxy_env(self.env["BBX_PROXY_HOST"], int(self.env["BBX_PROXY_PORT"]))
+        self.dotenv.parent.mkdir(exist_ok=True)
+        self.dotenv.write_text("".join(f"{key}={value}\n" for key, value in expected.items()), encoding="utf-8")
+        return expected
 
-    def test_other_io_errors_propagate(self):
-        reader = Mock(spec=socket.socket)
-        reader.recv.side_effect = OSError
-        with self.assertRaises(OSError):
-            observe_eviction(reader)
+    def _write_event(self, event_id, exit_code, *, action="pool_probe"):
+        with self.telemetry.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"event_id": event_id, "action": action, "exit_code": exit_code}) + "\n")
 
+    def test_offline_workflow_probes_closed_port_and_keeps_listener_open(self):
+        host, open_port, closed_port = DEFAULT_BBX_PROXY_HOST, 21080, 21081
+        listening = set()
+        observed = []
 
-class TestOfflineGateway(unittest.TestCase):
-    def test_upgrade_checks_status_accept_and_upgrade_headers(self):
-        gateway = gateway_module.Gateway([], None, {}, {"bind_host": "127.0.0.1", "bridge_port": 0})
-        stream = Mock()
-        expected = gateway_module.base64.b64encode(hashlib.sha1(
-            (gateway_module.base64.b64encode(b"a" * 16).decode() + gateway_module.WS_GUID).encode()
-        ).digest()).decode()
-        headers = {"Sec-WebSocket-Accept": expected, "Upgrade": "websocket", "Connection": "keep-alive, Upgrade"}
-        cases = [(101, headers, True), (200, headers, False), (101, {**headers, "Sec-WebSocket-Accept": "bad"}, False),
-                 (101, {**headers, "Upgrade": "http"}, False), (101, {**headers, "Connection": "keep-alive"}, False)]
-        for status, reply, valid in cases:
-            with (
-                self.subTest(status=status, headers=reply),
-                patch.object(gateway, "_connect_tls", return_value=nullcontext(stream)),
-                patch.object(gateway_module.os, "urandom", return_value=b"a" * 16),
-                patch.object(gateway_module, "_response", return_value=(status, reply, b"")),
-            ):
-                self.assertEqual(gateway._websocket_upgrade(), (status, valid))
+        @contextmanager
+        def listener(port):
+            listening.add(port)
+            try:
+                yield Mock(getsockname=Mock(return_value=(host, port)))
+            finally:
+                listening.remove(port)
 
-    def test_rejections_use_log_rows_from_each_probe(self):
-        gateway = gateway_module.Gateway([], None, {}, {"bind_host": "127.0.0.1", "bridge_port": 0})
-        reasons = ["ip_literal_forbidden"]
-        record = Mock()
+        def workflow_step(name):
+            self.assertEqual(listening, {open_port})
+            self.assertEqual((self.env["BBX_PROXY_HOST"], self.env["BBX_PROXY_PORT"]), (host, str(open_port)))
+            self.assertEqual(self.env["HTTP_PROXY"], "http://polluted.invalid:9999")
+            observed.append(name)
+            return True
 
-        def http(request):
-            if request.startswith("GET "):
-                reasons.append("http_405")
-                return 405
-            if "198.18.0.1" in request:
-                reasons.append("fake_ip_forbidden")
-            elif "127.0.0.1" in request:
-                reasons.append("loopback_target_forbidden")
-            return 403
+        def run(argv, *, env, **kwargs):
+            self.assertEqual(listening, {open_port})
+            self.assertEqual(argv[2:4], [self.plugin / "runtime" / "bbx.py", "probe"])
+            self.assertEqual(env["BBX_PROXY_HOST"], host)
+            if env["BBX_PROXY_PORT"] == str(closed_port):
+                self.assertEqual(argv[4:], [])
+                self.assertEqual(env["HTTP_PROXY"], "http://polluted.invalid:9999")
+                observed.append("closed")
+                self._write_event("closed", 75)
+                self._write_event("other", 0, action="post_tool_use")
+                return subprocess.CompletedProcess(argv, 1, json.dumps({
+                    "ok": False, "phase": "preflight", "reason": "proxy_port_unreachable",
+                    "preflight_event_id": "closed",
+                }))
+            workflow_step("open")
+            self.assertEqual(env["BBX_PROXY_PORT"], str(open_port))
+            self.assertEqual(argv[4:], ["--stats"])
+            return subprocess.CompletedProcess(argv, 0, '{"ok": true, "health": {"cli": true, "proxy": true}}')
 
-        def socks():
-            reasons.append("ip_literal_forbidden")
-            return True, 8
+        def review(*, live_codex):
+            self.assertFalse(live_codex)
+            self._write_proxy_env()
+            return workflow_step("review")
 
+        repo = self._repo()
+        for name in ("promote", "gc", "publish"):
+            getattr(repo, name).side_effect = lambda name=name: workflow_step(name)
         with (
-            patch.object(gateway, "_rejection_reasons", side_effect=lambda: reasons.copy()),
-            patch.object(gateway, "_http", side_effect=http),
-            patch.object(gateway, "_fake_ip_socks", side_effect=socks),
+            patch.object(socket, "create_server", side_effect=[listener(open_port), listener(closed_port)]) as bind,
+            patch.object(rehearsal, "check_security", return_value=True),
+            patch.object(rehearsal, "Worktree", return_value=repo),
+            patch.object(subprocess, "run", side_effect=run),
+            patch.object(Workers, "run_batch", side_effect=lambda: workflow_step("batch")),
+            patch.object(Workers, "review", side_effect=review),
+            patch.object(Workers, "salvage", side_effect=lambda: workflow_step("salvage")),
+            patch.object(Workers, "recast", side_effect=lambda: workflow_step("recast")),
+            patch.object(Workers, "stop", side_effect=lambda: workflow_step("stop")),
         ):
-            self.assertFalse(gateway.check_rejections(record))
-        cases = record.call_args.args[2]["cases"]
-        self.assertEqual({name: case["logged"] for name, case in cases.items()},
-                         {"plain_http_405": True, "fake_ip": True, "raw_ip": False, "loopback": True})
+            self.assertTrue(rehearsal._workflow(self.plugin, self.sandbox, self.env, self.record,
+                                               host_home=self.root, live_codex=False, codex_bin=""))
+        self.assertEqual(bind.call_args_list, [call((host, 0)), call((host, 0))])
+        self.assertEqual(listening, set())
+        self.assertEqual(observed, ["closed", "open", "batch", "review", "salvage", "recast",
+                                    "promote", "gc", "publish", "stop"])
+        repo.archive_ledgers.assert_called_once_with()
+        self.record.assert_called_with("gateway_net", "proxy_preflight_check", {
+            "host": host, "port": open_port,
+            "closed_probe": {"port": closed_port, "exit_code": 1, "phase": "preflight",
+                             "reason": "proxy_port_unreachable", "telemetry_exit_code": 75},
+            "open_probe": {"exit_code": 0, "health": {"cli": True, "proxy": True}},
+            "proxy_env": loopback_proxy_env(host, open_port),
+        })
 
-    def test_fixture_starts_in_unauthenticated_probe_mode(self):
-        with tempfile.TemporaryDirectory() as directory, \
-                patch.object(gateway_module.subprocess, "run"), \
-                patch.object(gateway_module, "_service", return_value=nullcontext({"upstreams": []})):
-            scratch = Path(directory)
-            env = {"BBX_CAPTURE_LOG": str(scratch / "capture.jsonl")}
-            with gateway_module._offline_upstreams(scratch, env) as (state, _, _):
-                upstreams = json.loads(state.read_bytes())
-        self.assertTrue(all("ws_mode" not in item for item in upstreams.values()))
-        self.assertIs(upstreams["sg_ws_bad"]["ws_broken"], True)
+    def test_live_workflow_probes_the_configured_proxy_without_binding(self):
+        for config, endpoint in (
+            ({}, (DEFAULT_BBX_PROXY_HOST, DEFAULT_BBX_PROXY_PORT)),
+            ({"BBX_PROXY_HOST": "::1", "BBX_PROXY_PORT": "21090"}, ("::1", 21090)),
+        ):
+            with self.subTest(config=config):
+                host, port = endpoint
+                repo = self._repo()
+                repo.command.side_effect = None
+                repo.command.return_value = {"ok": True, "health": {"cli": True, "proxy": True}}
 
-    def test_probe_separates_upgrade_and_restores_fixture_even_on_error(self):
-        probe = {"upstreams": [
-            {"name": name, "loc": loc, "eligible": eligible}
-            for name, loc, eligible in (("xingyun", "SG", True), ("clash", "AU", True),
-                                        ("us_fast", "US", False), ("sg_ws_bad", "SG", False))
-        ]}
-        initial = {item["name"]: {"loc": item["loc"]} for item in probe["upstreams"]}
-        for selected, fails in (("xingyun", False), ("clash", False), ("xingyun", True)):
-            with self.subTest(selected=selected, fails=fails), tempfile.TemporaryDirectory() as directory:
-                scratch = Path(directory)
-                state = scratch / "upstream-state.json"
-                state.write_text(json.dumps(initial))
-                capture = scratch / "capture.jsonl"
-                record = CaptureWriter(capture).write
-                origin = {"upstream": "xingyun", "path": gateway_module.WS_PATH}
-                record("gateway_net", "origin_request", {**origin, "status_code": 401})
-                gateway = gateway_module.Gateway([], scratch, {"BBX_CAPTURE_LOG": str(capture)},
-                                                 {"bind_host": "127.0.0.1", "bridge_port": 0}, state=state)
+                def review(*, live_codex):
+                    self.assertTrue(live_codex)
+                    self.assertEqual((self.env["BBX_PROXY_HOST"], self.env["BBX_PROXY_PORT"]), (host, str(port)))
+                    self._write_proxy_env()
+                    return True
 
-                def command(action):
-                    self.assertEqual(action, "probe")
-                    self.assertEqual(json.loads(state.read_bytes()), initial)
-                    return {**probe, "selected_bridge": selected}
+                with (
+                    patch.dict(os.environ, config, clear=True),
+                    patch.object(socket, "create_server") as bind,
+                    patch.object(rehearsal, "probe_closed_port") as closed_probe,
+                    patch.object(Workers, "review", side_effect=review),
+                    patch.object(Workers, "stop") as stop,
+                    rehearsal._proxy_environment(self.env, live_codex=True) as closed_port,
+                ):
+                    self.assertTrue(rehearsal._exercise_proxy(repo, self.record, live_codex=True,
+                                                             closed_port=closed_port))
+                bind.assert_not_called()
+                closed_probe.assert_not_called()
+                repo.command.assert_called_once_with("probe", "--stats")
+                stop.assert_called_once_with()
+                self.record.assert_called_with("gateway_net", "proxy_preflight_check", {
+                    "host": host, "port": port,
+                    "open_probe": {"exit_code": 0, "health": {"cli": True, "proxy": True}},
+                    "proxy_env": loopback_proxy_env(host, port),
+                })
 
-                def upgrade():
-                    active = json.loads(state.read_bytes())
-                    self.assertEqual(active, {**initial, "xingyun": {"loc": "SG", "ws_mode": "101"}})
-                    record("gateway_net", "origin_request", {**origin, "status_code": 101})
-                    if fails:
-                        raise RuntimeError("fixture handshake failed")
-                    return 101, True
+    def test_closed_probe_requires_fresh_matching_telemetry(self):
+        self._write_event("stale", 75)
+        response = {"ok": False, "phase": "preflight", "reason": "proxy_port_unreachable",
+                    "preflight_event_id": "expected"}
+        result = subprocess.CompletedProcess([], 1, json.dumps(response))
 
-                with patch.object(gateway, "command", side_effect=command), \
-                        patch.object(gateway, "_websocket_upgrade", side_effect=upgrade):
-                    if fails:
-                        with self.assertRaisesRegex(RuntimeError, "fixture handshake failed"):
-                            gateway.check_probe(record)
-                    else:
-                        self.assertIs(gateway.check_probe(record), selected == "xingyun")
-                        payload = json.loads(capture.read_bytes().splitlines()[-1])["payload"]
-                        self.assertEqual(payload["probe_http_status_codes"]["xingyun"][gateway_module.WS_PATH], 401)
-                        self.assertEqual(payload["websocket_status_code"], 101)
-                self.assertEqual(json.loads(state.read_bytes()), initial)
+        def mismatched(*args, **kwargs):
+            self._write_event("expected", 75)
+            self._write_event("other-probe", 75)
+            return result
+
+        for run in (Mock(return_value=result), mismatched):
+            with self.subTest(run=run), patch.object(subprocess, "run", side_effect=run):
+                observed = rehearsal_worktree.probe_closed_port(self.plugin, self.env, self.scratch, 21081)
+                self.assertEqual(observed["exit_code"], 1)
+                self.assertIsNone(observed["telemetry_exit_code"])
+
+    def test_proxy_env_rejects_ambient_values_duplicates_and_missing_keys(self):
+        self.env.update(BBX_PROXY_HOST=DEFAULT_BBX_PROXY_HOST, BBX_PROXY_PORT="21080")
+        expected = loopback_proxy_env(DEFAULT_BBX_PROXY_HOST, 21080)
+        self.assertIsNone(rehearsal._read_proxy_env(self.dotenv, expected))
+        self._write_proxy_env()
+        original = self.dotenv.read_text(encoding="utf-8")
+        for dotenv in (
+            original + "FTP_PROXY=http://user:password@polluted.invalid\n",
+            original + "HTTP_PROXY=http://polluted.invalid:9999\n",
+            original.replace(expected["HTTP_PROXY"], "http://polluted.invalid:9999"),
+            original.replace(f"NO_PROXY={expected['NO_PROXY']}\n", ""),
+        ):
+            with self.subTest(dotenv=dotenv):
+                self.dotenv.write_text(dotenv, encoding="utf-8")
+                self.assertEqual(rehearsal._read_proxy_env(self.dotenv, expected), {})
 
 
 class TestSecurityRehearsal(unittest.TestCase):
@@ -356,56 +396,6 @@ class TestIsolation(unittest.TestCase):
         self.assertEqual([model["slug"] for model in json.loads(output)["models"]],
                          [DEFAULT_SOL_MODEL, DEFAULT_ASTRA_MODEL])
 
-    def test_live_gateway_uses_dynamic_ports_without_fixture(self):
-        calls = []
-
-        @contextmanager
-        def service(argv, **kwargs):
-            calls.append(argv)
-            yield {"bind_host": "127.0.0.1", "bridge_port": 20351}
-
-        with patch("scripts.bbx_capture.rehearsal_gateway._service", side_effect=service), \
-                patch("scripts.bbx_capture.rehearsal_gateway._offline_upstreams") as offline:
-            with start_gateway(ROOT / "plugin", self.root / "gateway", self.root / "cfg", {}, live_codex=True):
-                pass
-        offline.assert_not_called()
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][3:], ["serve", "--desktop-port", "0", "--bridge-port", "0"])
-
-    def test_live_gateway_probe_uses_shared_exit_countries(self):
-        gateway = gateway_module.Gateway([], self.root, {}, {"bind_host": "127.0.0.1", "bridge_port": 0})
-        with patch.object(defaults, "ALLOWED_EXIT_COUNTRIES", frozenset({"NZ"})):
-            for loc, wss_ok, passed in (("NZ", True, True), ("SG", True, False), ("NZ", False, False)):
-                with self.subTest(loc=loc, wss_ok=wss_ok):
-                    probe = {"selected_bridge": "fixture", "upstreams": [
-                        {"name": "fixture", "loc": loc, "wss_ok": wss_ok},
-                    ]}
-                    with patch.object(gateway, "command", return_value=probe):
-                        self.assertIs(gateway.check_probe(Mock()), passed)
-
-    def test_gateway_startup_error_retains_final_diagnostic(self):
-        script = self.root / "gateway-fixture.py"
-        script.write_text('raise PermissionError("loopback fixture refused")\n')
-        argv = [sys.executable, "-B", script]
-        with self.assertRaisesRegex(RuntimeError, "gateway-fixture.py.*PermissionError.*loopback fixture refused"):
-            with _service(argv, scratch=self.root, env={}, ready_file=self.root / "ready.json"):
-                self.fail("A failed process cannot become ready")
-
-    def test_live_gateway_retains_only_local_proxy_endpoints(self):
-        support = self.host / "Library" / "Application Support"
-        xingyun = support / "xingyun" / "vortex.json"
-        clash = support / "io.github.clash-verge-rev.clash-verge-rev" / "clash-verge.yaml"
-        for path in (xingyun, clash):
-            path.parent.mkdir(parents=True)
-        xingyun.write_text('{"proxy_port": 21080, "token": "fixture-only"}\n')
-        clash.write_text("mixed-port: 21090\nbind-address: 127.0.0.1\nsecret: fixture-only\n")
-        isolated = self.root / "isolated-home"
-        isolated.mkdir(mode=0o700)
-        seed_live_proxy_discovery(ROOT / "plugin", self.host, {"HOME": str(isolated)})
-        replicas = [isolated / path.relative_to(self.host) for path in (xingyun, clash)]
-        self.assertEqual(json.loads(replicas[0].read_text()), {"proxy_port": 21080})
-        self.assertEqual(replicas[1].read_text(), "mixed-port: 21090\nbind-address: 127.0.0.1\n")
-
     def _sandbox_fixture(self):
         return sandbox_fixture(self.root)
 
@@ -537,7 +527,7 @@ class TestIsolation(unittest.TestCase):
             "main_checkout_check", "child_create", "batch_init", "publish_release",
         ])
         release = frames[-1]["payload"]
-        self.assertTrue(release["gateway_label"].startswith("com.codex-blackbox.capture-test."))
+        self.assertNotIn("gateway_label", release)
         for key in ("plist_dir", "releases_root", "plugin_link", "snapshot_dir"):
             self.assertTrue(Path(release[key]).is_relative_to(sandbox.root))
         self.assertIs(release["plugin_clean"], True)
@@ -787,8 +777,7 @@ class TestOfflineRehearsal(unittest.TestCase):
             "recast_check": ("reset_to_base", "notes_preserved", "recast_archive"), "pre_tool_use": ("passed",),
             "post_tool_use": ("success_logged", "raw_diag_local"), "stop": ("event_logged",),
             "check_staged_case": ("passed",), "triage_outbound_check": tuple(OUTBOUND_CHECKS),
-            "gateway_probe_result": ("passed", "ws_handshake_101", "sec_websocket_accept_valid"),
-            "gateway_reject_check": ("passed",), "gateway_evict_check": ("passed", "evicted"), "summary": ("passed",),
+            "summary": ("passed",),
         }
         for event, fields in checks.items():
             self.assertIn(event, frames)
@@ -800,16 +789,19 @@ class TestOfflineRehearsal(unittest.TestCase):
         prompt_check = frames["prompt_isolation_check"][0]["payload"]
         self.assertEqual((prompt_check["worker"], prompt_check["reviewer"], prompt_check["code_reviewer"]), (2, 1, 1))
         self.assertTrue(any(frame["payload"]["method"] == "thread/start" for frame in frames["rpc_in"]))
-        probe = frames["gateway_probe_result"][0]["payload"]
-        self.assertEqual((probe["selected_bridge"], probe["websocket_status_code"]), ("xingyun", 101))
-        for upstream in ("xingyun", "clash"):
-            self.assertEqual(probe["probe_http_status_codes"][upstream][gateway_module.WS_PATH], 401)
-        eviction = frames["gateway_evict_check"][0]["payload"]
-        self.assertIn(eviction["observation"], {"eof", "connection_reset"})
-        self.assertEqual(eviction["selected_bridge_after"], "clash")
+        [frame] = frames["proxy_preflight_check"]
+        self.assertEqual(frame["layer"], "gateway_net")
+        probe = frame["payload"]
+        self.assertEqual(probe["host"], DEFAULT_BBX_PROXY_HOST)
+        self.assertNotEqual(probe["closed_probe"]["port"], probe["port"])
+        self.assertEqual(probe["closed_probe"], {"port": probe["closed_probe"]["port"], "exit_code": 1,
+                                                  "phase": "preflight", "reason": "proxy_port_unreachable",
+                                                  "telemetry_exit_code": 75})
+        self.assertEqual(probe["open_probe"], {"exit_code": 0, "health": {"cli": True, "proxy": True}})
+        self.assertEqual(probe["proxy_env"], loopback_proxy_env(probe["host"], probe["port"]))
         release = frames["publish_release"][0]["payload"]
         self.assertIs(release["plugin_dirty"], False)
-        self.assertRegex(release["gateway_label"], rf"^com\.codex-blackbox\.capture-test\.{os.getpid()}\.[0-9a-f]{{12}}$")
+        self.assertNotIn("gateway_label", release)
         self.assertTrue(Path(release["plist_dir"]).is_relative_to(sandbox))
         self.assertEqual(set(release["rules_files"]), set(RELEASE_RULE_FILES))
         self.assertIs(frames["triage_outbound_check"][0]["redacted"], False)

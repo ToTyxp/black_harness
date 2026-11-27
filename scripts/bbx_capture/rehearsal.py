@@ -1,23 +1,26 @@
 """Run the BBX capture rehearsal against isolated runtime components."""
 
 from collections import Counter
+from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import time
 
 from .audit_contract import BUNDLE_SCHEMA, MODE_LIVE_CODEX, MODE_REHEARSAL
 from .auditor import audit_bundle
-from .capture_schema import CaptureWriter, redact_secrets
-from .rehearsal_gateway import seed_live_proxy_discovery, start_gateway
+from .capture_schema import CLOSED_PROXY_PROBE, CaptureWriter, loopback_proxy_env, proxy_health_ok, redact_secrets
 from .rehearsal_sandbox import (
     Sandbox, configure_codex, fingerprint_host, pollution_evidence, private_bytes, private_json, read_capture_frames,
 )
 from .rehearsal_security import check_security
 from .rehearsal_workers import Workers, write_offline_launcher, write_offline_scenario
-from .rehearsal_worktree import Worktree, run
+from .rehearsal_worktree import Worktree, probe_closed_port, run
 from .runtime_contract import contract_provenance, prompt_hashes
+from guards.defaults import DEFAULT_BBX_PROXY_HOST, DEFAULT_BBX_PROXY_PORT
 
 
 _METRICS = """\
@@ -72,14 +75,84 @@ def _approval_facts(sandbox, plugin_root, env):
     return {**facts, "complete": not redacted}
 
 
+@contextmanager
+def _proxy_environment(env, *, live_codex):
+    if live_codex:
+        env.update(BBX_PROXY_HOST=os.environ.get("BBX_PROXY_HOST", DEFAULT_BBX_PROXY_HOST),
+                   BBX_PROXY_PORT=os.environ.get("BBX_PROXY_PORT", str(DEFAULT_BBX_PROXY_PORT)))
+        yield None
+        return
+
+    endpoint = (DEFAULT_BBX_PROXY_HOST, 0)
+    with socket.create_server(endpoint) as listener:
+        with socket.create_server(endpoint) as closed:
+            closed_port = closed.getsockname()[1]
+        env.update(BBX_PROXY_HOST=endpoint[0], BBX_PROXY_PORT=str(listener.getsockname()[1]),
+                   HTTP_PROXY="http://polluted.invalid:9999")
+        yield closed_port
+
+
+def _read_proxy_env(path, expected):
+    """Capture verified assignments while keeping unexpected file content private."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return None
+    except UnicodeDecodeError:
+        return {}
+    expected_lines = {f"{key}={value}" for key, value in expected.items()}
+    return expected if len(lines) == len(expected_lines) and set(lines) == expected_lines else {}
+
+
+def _exercise_proxy(worktree, record, *, live_codex, closed_port):
+    env = worktree.env
+    host, port = env["BBX_PROXY_HOST"], int(env["BBX_PROXY_PORT"])
+    expected_env = loopback_proxy_env(host, port)
+    if expected_env is None:
+        raise ValueError("BBX_PROXY_HOST 和 BBX_PROXY_PORT 必须指定有效的回环端点")
+    evidence = {"host": host, "port": port}
+    dotenv = Path(env["CODEX_BLACKBOX_CONFIG_DIR"]) / "codex-home" / ".env"
+
+    def record_worker(layer, event, payload):
+        if event == "bbx_probe":
+            evidence["open_probe"] = payload
+        record(layer, event, payload)
+
+    workers = Workers(worktree, record_worker)
+    try:
+        if closed_port is not None:
+            closed = probe_closed_port(worktree.plugin_root, env, workers.scratch, closed_port)
+            evidence["closed_probe"] = closed
+            if any(type(closed[key]) is not type(expected) or closed[key] != expected
+                   for key, expected in CLOSED_PROXY_PROBE.items()):
+                return False
+        workers.probe()
+        if not proxy_health_ok(evidence.get("open_probe", {}).get("health")):
+            return False
+        checks = []
+        if not live_codex:
+            checks.append(workers.run_batch())
+        checks.append(workers.review(live_codex=live_codex))
+        if not live_codex:
+            checks.extend([workers.salvage(), workers.recast()])
+            worktree.promote()
+            worktree.gc()
+            checks.append(worktree.publish())
+    finally:
+        try:
+            evidence["proxy_env"] = _read_proxy_env(dotenv, expected_env)
+            record("gateway_net", "proxy_preflight_check", evidence)
+        finally:
+            workers.stop()
+    return all(checks) and evidence["proxy_env"] == expected_env
+
+
 def _workflow(plugin_root, sandbox, env, record, *, host_home, live_codex, codex_bin):
     root = sandbox.root
     scratch = root / "scratch"
     scenario = scratch / "offline-scenario.json"
     if not live_codex:
         write_offline_scenario(scenario)
-    else:
-        seed_live_proxy_discovery(plugin_root, host_home, env)
     configure_codex(env, source=root / "src", config=root / "cfg", host_home=host_home,
                     live_codex=live_codex, codex_bin=codex_bin, scenario=scenario)
     if not live_codex:
@@ -88,23 +161,10 @@ def _workflow(plugin_root, sandbox, env, record, *, host_home, live_codex, codex
         env["BBX_CAPTURE_TARGET_CODEX"] = str(launcher)
     security = check_security(plugin_root, scratch / "security", env, record)
     worktree = Worktree(plugin_root, sandbox, env, record)
-    workers = Workers(worktree, record)
     try:
-        with start_gateway(plugin_root, scratch / "gateway", root / "cfg", env, live_codex=live_codex) as gateway:
-            try:
-                checks = [security, gateway.check_probe(record)]
-                workers.probe()
-                if not live_codex:
-                    checks.extend([gateway.check_rejections(record), workers.run_batch()])
-                checks.append(workers.review(live_codex=live_codex))
-                if not live_codex:
-                    checks.extend([workers.salvage(), workers.recast(), gateway.check_eviction(record)])
-                    worktree.promote()
-                    worktree.gc()
-                    checks.append(worktree.publish())
-                return all(checks)
-            finally:
-                workers.stop()
+        with _proxy_environment(env, live_codex=live_codex) as closed_port:
+            passed = _exercise_proxy(worktree, record, live_codex=live_codex, closed_port=closed_port)
+            return security and passed
     finally:
         if not live_codex:
             worktree.archive_ledgers()

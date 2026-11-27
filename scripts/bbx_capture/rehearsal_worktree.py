@@ -9,8 +9,8 @@ import shutil
 import stat
 import subprocess
 import sys
-import uuid
 
+from .auditor_input import jsonl, obj
 from .rehearsal_sandbox import SCRIPTS, private_bytes
 from .runtime_contract import git_fence
 from guards.defaults import RELEASE_RULE_FILES
@@ -62,6 +62,34 @@ def bbx_command(plugin_root, env, cwd, action, *args, expected=0, timeout=45):
         raise RuntimeError(f"bbx.py {action} exit {result.returncode}: {response.get('reason', '')} "
                            f"{response.get('detail', '')}")
     return response
+
+
+def _latest_pool_probe(events):
+    for path in sorted(events.glob("*.jsonl"), reverse=True):
+        latest = next(reversed([row for _, row, _ in jsonl(path)
+                                if row is not None and row.get("action") == "pool_probe"]), None)
+        if latest is not None:
+            return latest
+    return {}
+
+
+def probe_closed_port(plugin_root, env, cwd, port):
+    """Measure CLI failure and the telemetry written by this probe."""
+    events = Path(env["CODEX_BLACKBOX_LOG_DIR"]) / "events"
+    previous = _latest_pool_probe(events)
+    argv = [sys.executable, "-B", plugin_root / "runtime" / "bbx.py", "probe"]
+    result = subprocess.run(argv, cwd=cwd, env={**env, "BBX_PROXY_PORT": str(port)},
+                            text=True, capture_output=True, timeout=45)
+    try:
+        response = obj(json.loads(result.stdout))
+    except ValueError:
+        response = {}
+    latest = _latest_pool_probe(events)
+    event_id = response.get("preflight_event_id")
+    observed = latest != previous and (event_id is None or event_id == latest.get("event_id"))
+    return {"port": port, "exit_code": result.returncode, "phase": response.get("phase"),
+            "reason": response.get("reason"),
+            "telemetry_exit_code": latest.get("exit_code") if observed else None}
 
 
 def _git(repo, env, *args):
@@ -230,7 +258,6 @@ class Worktree:
         sha = _commit_main(repo, self.env)
         plugin_clean = not _git(repo, self.env, "status", "--porcelain", "--untracked-files=all", "--", "plugin")
         cleanliness = {"plugin_clean": plugin_clean, "plugin_dirty": not plugin_clean}
-        label = f"com.codex-blackbox.capture-test.{os.getpid()}.{uuid.uuid4().hex[:12]}"
         plist, releases, link = root / "LaunchAgents", root / "releases", root / "published-plugin"
         plist.mkdir(mode=0o700)
         # Publishing probes launchd across user domains. Keep the fixture detached
@@ -242,7 +269,7 @@ class Worktree:
         launchctl.chmod(0o700)
         env = {**self.env, "PATH": os.pathsep.join((str(commands), *os.get_exec_path(self.env)))}
         try:
-            result = run([publisher, "--gateway-label", label, "--plist-dir", plist,
+            result = run([publisher, "--plist-dir", plist,
                           "--releases-root", releases, "--plugin-link", link, sha], env=env, cwd=repo)
         except subprocess.CalledProcessError as error:
             self.event("publish_release", **cleanliness, exit_code=error.returncode)
@@ -256,7 +283,7 @@ class Worktree:
         rules = sorted(path.name for path in (snapshot / "rules").iterdir())
         exact = set(rules) == set(RELEASE_RULE_FILES)
         matches = target == snapshot and main_oid == sha
-        self.event("publish_release", gateway_label=label, plist_dir=str(plist), releases_root=str(releases),
+        self.event("publish_release", plist_dir=str(plist), releases_root=str(releases),
                    plugin_link=str(link), snapshot_dir=str(snapshot), **cleanliness,
                    main_oid=main_oid, target_sha=target.name if target is not None else None, observed_at=observed_at,
                    readonly_locked=locked, rules_files=rules, rules_whitelist_exact=exact,
