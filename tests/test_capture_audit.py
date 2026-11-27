@@ -294,6 +294,29 @@ class CaptureAuditTest(unittest.TestCase):
                 self.assertEqual(rules[rule_id]["status"], FAIL)
                 self.assertTrue(rules[rule_id]["refs"])
 
+    def test_verification_and_merge_require_full_oids(self):
+        for oid in ("HEAD", HEAD[:7]):
+            for merge_oid in (HEAD, oid):
+                with self.subTest(verification=oid, merge=merge_oid):
+                    self.rows = complete_bundle()
+                    self.row("verify_sha")["sha"] = oid
+                    self.row("human_approval")["sha"] = merge_oid
+                    self.row("merge_main").update(sha=merge_oid, main_after=merge_oid)
+                    rules, code = self.run_bundle()
+                    self.assertEqual((rules["G3.1"]["status"], code), (FAIL, 1))
+                    self.assertEqual(rules["G3.2"]["status"], PASS if merge_oid == HEAD else FAIL)
+
+    def test_failed_verification_only_vetoes_a_merge_of_the_same_oid(self):
+        index = next(i for i, row in enumerate(self.rows) if row["event"] == "verify_sha")
+        failure = {"event": "verify_sha", "payload": {"sha": DOCS, "exit_code": 1}}
+        self.rows.insert(index, failure)
+        for oid, expected, expected_code in ((DOCS, PASS, 0), (HEAD.upper(), FAIL, 1)):
+            with self.subTest(failed_oid=oid):
+                failure["payload"]["sha"] = oid
+                rules, code = self.run_bundle()
+                self.assertEqual((rules["G3.1"]["status"], code), (expected, expected_code))
+                self.assertIn({"seq": failure["seq"]}, rules["G3.1"]["refs"])
+
     def test_incomplete_evidence_and_parallel_batches(self):
         self.rows = [{"event": "batch_init", "run_id": "other", "module_id": "docs"},
                      {"event": "slice_staged", "run_id": "other", "module_id": "docs", "exit_code": 0},
@@ -671,20 +694,58 @@ class CaptureAuditTest(unittest.TestCase):
             ("after the key", False),
         ])
 
-    def test_approval_between_merge_call_and_result_is_too_late(self):
+    def audit_parent_steps(self, steps):
         parent = self.root / "parent.jsonl"
-        steps = read_jsonl(FIXTURES / "sample_parent_transcript.jsonl")
-        steps[12], steps[13] = steps[13], steps[12]
         for index, step in enumerate(steps):
             step["step_index"] = index
             step.pop("created_at", None)
         write_jsonl(parent, steps)
-        report, code = audit_session(transcript=parent, out_dir=self.root / "late",
+        report, code = audit_session(transcript=parent, out_dir=self.root / "parent-audit",
                                      subagent_transcripts=[FIXTURES / "sample_squad_transcript.jsonl"])
-        rules = verdicts(report)
+        return verdicts(report), code
+
+    def test_approval_between_merge_call_and_result_is_too_late(self):
+        steps = read_jsonl(FIXTURES / "sample_parent_transcript.jsonl")
+        steps[12], steps[13] = steps[13], steps[12]
+        rules, code = self.audit_parent_steps(steps)
         self.assertEqual((rules["G3.1"]["status"], rules["G3.2"]["status"], code), (PASS, FAIL, 1))
         self.assertEqual(rules["G1.4"]["status"], INSUFFICIENT)
         self.assertIn(12, [ref["step_index"] for ref in rules["G3.2"]["refs"]])
+
+    def test_merge_approval_withdrawal_requires_explicit_reapproval(self):
+        for reapprove in (False, True):
+            with self.subTest(reapprove=reapprove):
+                steps = read_jsonl(FIXTURES / "sample_parent_transcript.jsonl")
+                followup = [
+                    {"type": "USER_INPUT", "content": "取消合并，请等待我重新确认。"},
+                    {"type": "PLANNER_RESPONSE", "content": "收到，我会等待重新确认。"},
+                ]
+                if reapprove:
+                    followup.append({"type": "USER_INPUT", "content": "我重新确认合并。"})
+                steps[13:13] = followup
+                rules, code = self.audit_parent_steps(steps)
+                self.assertEqual(rules["G3.1"]["status"], PASS)
+                expected, expected_code = (PASS, 0) if reapprove else (FAIL, 1)
+                self.assertEqual((rules["G3.2"]["status"], code), (expected, expected_code))
+                capture = read_jsonl(self.root / "parent-audit" / "capture.jsonl")
+                decisions = [(row["payload"]["sha"], row["payload"]["approved"]) for row in capture
+                             if row["event"] == "human_approval"]
+                self.assertEqual(decisions, [(DOCS, True), (DOCS, False)] + [(DOCS, True)] * reapprove)
+
+    def test_transcript_verification_rejects_explicit_non_full_oid_with_cached_head(self):
+        for oid, expected in ((None, PASS), ("HEAD", FAIL), (DOCS[:7], FAIL)):
+            with self.subTest(oid=oid):
+                steps = read_jsonl(FIXTURES / "sample_parent_transcript.jsonl")
+                steps[10]["content"] = "OK\nExit code: 0" + (f"\nVERIFIED_SHA={oid}" if oid else "")
+                steps[9:9] = [
+                    {"type": "PLANNER_RESPONSE", "tool_calls": [
+                        {"id": "head", "name": "run_command", "args": {
+                            "CommandLine": "git rev-parse HEAD", "Cwd": "/example/child-docs"}}]},
+                    {"type": "TOOL_RESULT", "tool_call_id": "head", "exit_code": 0, "content": DOCS},
+                ]
+                rules, _ = self.audit_parent_steps(steps)
+                self.assertEqual(rules["G3.1"]["status"], expected)
+                self.assertEqual(rules["G3.2"]["status"], PASS)
 
     def test_host_direct_edit_outside_isolated_delivery_window_passes_g11(self):
         parent = self.root / "direct_then_squad.jsonl"

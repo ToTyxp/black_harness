@@ -5,13 +5,13 @@ import json
 import posixpath
 import re
 
-from .auditor_commands import SHA_RE, command_parts, shell_commands
+from .auditor_commands import SHA_RE, command_parts, full_oid, shell_commands
 from .auditor_input import obj, pick
 from .runtime_contract import policy, shell_guard
 from guards.bbx_cli_spec import parse_bbx_subcommand_args
 
 
-_VERIFIED = re.compile(r"\b(?:VERIFIED_SHA|VERIFY_SHA)=([a-fA-F0-9]{7,64})\b")
+_VERIFIED = re.compile(r"\b(?:VERIFIED_SHA|VERIFY_SHA)=(\S+)")
 
 
 def operations(tool):
@@ -141,8 +141,10 @@ def _completed_bbx(emit, event, data, result, branches):
             emit(event, {**details, "head_sha": value.get("head_sha")})
     elif event == "merge_main":
         after = value.get("main_after")
+        sha = full_oid(data["sha"])
         emit(event, {**data, "main_after": after, "exit_code": rc,
-                     "fast_forward": ok and after == data["sha"] and isinstance(value.get("main_before"), str)},
+                     "fast_forward": ok and sha is not None and full_oid(after) == sha
+                     and isinstance(value.get("main_before"), str)},
              start=True)
     elif event == "bbx_operation" and ok:
         emit(event, {**data, "exit_code": rc})
@@ -154,7 +156,7 @@ def completed(emit, operations, tool, result, shas, branches):
     text = result["text"]
     cwd = tool["cwd"]
     head = pick(result, "verified_sha", "head_sha", "sha")
-    if not head and (match := _VERIFIED.search(text)):
+    if head is None and (match := _VERIFIED.search(text)):
         head = match[1]
     host_observed = False
     for event, data in operations:
@@ -166,8 +168,10 @@ def completed(emit, operations, tool, result, shas, branches):
             if match:
                 dirty = bool(re.search(r"^(?:[ MADRCU?!]{2}|!!)\s+\S", text, re.M))
                 emit("main_checkout_check", {"branch": match[1], "clean": not dirty})
-        elif event == "read_head" and code == 0 and (match := SHA_RE.search(text)):
-            shas[data["cwd"]] = match[0]
-        elif event == "verify_sha" and (head or cwd in shas):
-            emit(event, {"sha": head or shas[cwd], "exit_code": code})
+        elif event == "read_head":
+            shas.pop(data["cwd"], None)
+            if code == 0 and (match := SHA_RE.search(text)) and (oid := full_oid(match[0])):
+                shas[data["cwd"]] = oid
+        elif event == "verify_sha" and (head is not None or cwd in shas):
+            emit(event, {"sha": head if head is not None else shas[cwd], "exit_code": code})
     return host_observed

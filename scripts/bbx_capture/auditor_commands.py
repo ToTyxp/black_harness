@@ -6,7 +6,7 @@ import re
 import shlex
 
 from .auditor_input import pick, sequence
-from .runtime_contract import policy, shell_guard
+from .runtime_contract import git_fence, policy, shell_guard
 
 EDIT_TOOLS = {"edit_file", "write_file", "replace_file_content", "multi_replace_file_content",
               "apply_patch", "create_file", "delete_file", "edit", "write"}
@@ -23,6 +23,14 @@ _SHA = r"[0-9a-fA-F]{7,64}"
 SHA_RE = re.compile(r"(?<![\w])" + _SHA + r"(?![\w])")
 SHELLS = {"sh", "bash", "zsh"}
 _HOST_PROGRAMS = policy.WORKER_DENIED_PROGRAMS | policy.COORDINATOR_ONLY_SINGLE | {"reboot", "shutdown", "systemctl"}
+
+
+def full_oid(value):
+    if isinstance(value, str):
+        oid = value.lower()
+        if git_fence.HEX40_RE.fullmatch(oid):
+            return oid
+    return None
 
 
 def tool_name(data):

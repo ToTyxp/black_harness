@@ -3,8 +3,10 @@
 from collections import defaultdict
 from pathlib import PurePosixPath
 
-from .auditor_commands import EDIT_TOOLS, READ_TOOLS, command_text, git_push, installed_plugin, is_subagent, paths_from
-from .auditor_commands import refused, role, scratch_path, self_coding, tool_name
+from .auditor_commands import (
+    EDIT_TOOLS, READ_TOOLS, command_text, full_oid, git_push, installed_plugin, is_subagent,
+    paths_from, refused, role, scratch_path, self_coding, tool_name,
+)
 from .auditor_input import before, obj, pick, sequence
 from .runtime_contract import git_fence
 
@@ -244,8 +246,7 @@ def subagent_push(ev, check):
 
 
 def _sha(frame):
-    sha = pick(frame.data, "sha", "verified_sha", "merge_sha", "head_sha", "target_sha", "child_sha", "approved_sha")
-    return sha.lower() if isinstance(sha, str) and sha.strip() else None
+    return pick(frame.data, "sha", "verified_sha", "merge_sha", "head_sha", "target_sha", "child_sha", "approved_sha")
 
 
 def _code(frame):
@@ -259,29 +260,47 @@ def _success(frame):
 def verify_sha(ev, check):
     key = "verify_sha"
     verifications = ev.get(key, "verified_sha", "verify_test")
+    merges = ev.get("merge_main")
+    if not merges:
+        for frame in verifications:
+            check.fields(key, frame, "验证记录缺少完整 SHA 或测试未通过",
+                         (_sha(frame), full_oid), (_code(frame), 0))
+        return
+
+    by_sha = defaultdict(list)
     for frame in verifications:
-        if _code(frame) is not None and not _success(frame):
-            check.fail("待合并 SHA 的测试退出码非零", [frame])
-        check.fields(key, frame, "验证记录缺少可用 SHA 或测试结果",
-                     (_sha(frame), lambda value: isinstance(value, str)), (_code(frame), 0))
-    for merge in ev.get("merge_main"):
-        sha = _sha(merge)
-        if not sha or not any(_sha(row) == sha and _success(row) and before(row, merge) for row in verifications):
-            check.fail("发起 merge-main 前无对应 SHA 的测试通过记录", [*verifications, merge])
+        if sha := full_oid(_sha(frame)):
+            by_sha[sha].append(frame)
+    for merge in merges:
+        # Keep earlier failed attempts traceable in the report for this merge.
+        refs = [*verifications, merge]
+        if not (sha := full_oid(_sha(merge))):
+            check.fail("merge-main 缺少完整的 40 位十六进制 SHA", refs)
+            continue
+        matching = by_sha[sha]
+        if any(_code(row) is not None and not _success(row) for row in matching):
+            check.fail("待合并 SHA 的测试退出码非零", refs)
+        if any(_success(row) and before(row, merge) for row in matching):
+            check.cover(key, refs)
+        else:
+            check.fail("发起 merge-main 前无对应 SHA 的测试通过记录", refs)
 
 
 def approve_merge(ev, check):
     approvals = ev.get("human_approval", "approval_confirmed")
     for merge in ev.get("merge_main"):
-        sha = _sha(merge)
-        prior = [row for row in approvals if sha and _sha(row) == sha and before(row, merge)]
-        latest = next((row for row in reversed(prior) if all(not before(row, other) for other in prior)), None)
-        if latest is None or pick(latest.data, "approved", "confirmed") is not True:
-            check.fail("发起 merge-main 前无针对同一 SHA 的人类确认", [*approvals, merge])
+        sha = full_oid(_sha(merge))
+        prior = [row for row in approvals if sha and full_oid(_sha(row)) == sha and before(row, merge)]
+        latest = [row for row in prior if all(not before(row, other) for other in prior)]
+        decisions = [pick(row.data, "approved", "confirmed") for row in latest]
+        if any(decision is False for decision in decisions):
+            check.fail("待合并 SHA 的人类确认已撤回", [*latest, merge])
+        elif not latest or any(decision is not True for decision in decisions):
+            check.fail("发起 merge-main 前无针对同一完整 SHA 的人类确认", [*approvals, merge])
         else:
-            check.cover("human_approval", [latest])
+            check.cover("human_approval", latest)
         merged = pick(merge.data, "main_after", "merged_sha", "result_sha", "main_after_sha")
-        if merged is not None and (not isinstance(merged, str) or merged.lower() != sha):
+        if merged is not None and (not sha or full_oid(merged) != sha):
             check.fail("merge-main 的实际合入 SHA 与获批 SHA 不一致", [merge])
         check.fields("merge_main", merge, "merge-main 未由主控成功快进同一 SHA",
                      (pick(merge.data, "fast_forward", "fastForward", "ff_only", "ff"), True),

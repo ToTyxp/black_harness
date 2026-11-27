@@ -6,14 +6,25 @@ import re
 
 from .auditor_commands import (
     COMMAND_TOOLS, EDIT_TOOLS, READ_TOOLS, SHA_RE, command_parts, command_text,
-    installed_plugin, paths_from, scratch_path, shell_commands,
+    full_oid, installed_plugin, paths_from, scratch_path, shell_commands,
 )
 from .auditor_transcript_commands import bbx_command, completed, operations as command_operations
 from .runtime_contract import policy
 from .auditor_input import Frame, jsonl, obj, pick, reference, sequence, timestamp
 
-_APPROVE = re.compile(r"^(?:我(?:已)?|可以[，, ]*)?(?:确认|同意|批准|授权|可以合并|可以快进|合入|合并|approve\b|approved\b|yes\b|go ahead\b|merge\b)", re.I)
-_REJECT = re.compile(r"不(?:同意|批准|合并|确认|要)|取消|暂缓|如果|条件|吗[？?]?|[？?]|\b(?:if|unless|pending|not|don't|reject)\b", re.I)
+_APPROVE = re.compile(
+    r"^(?:我(?:已)?|可以[，, ]*)?(?:(?:重新|再次)?(?:确认|同意|批准|授权)|可以合并|可以快进|合入|合并)"
+    r"|^(?:i\s+)?(?:(?:re-?)?approve\b|approved\b|yes\b|go ahead\b|merge\b)", re.I,
+)
+_QUESTION = re.compile(r"吗|[？?]")
+_CONDITIONAL = re.compile(r"如果|条件|除非|\b(?:if|unless|pending)\b", re.I)
+_REJECT = re.compile(r"不(?:同意|批准|合并|确认|要)|取消|暂缓|撤回|撤销|暂停|\b(?:not|don't|reject|cancel|withdraw|revoke)\b", re.I)
+_WITHDRAW = re.compile(
+    r"^(?:(?:我(?:现在)?|请|先|确认)\s*)*(?:取消|暂缓|暂停|停止|不要|别|不(?:再)?同意|撤回|撤销)"
+    r"(?:此次|这次|本次)?(?:合并|合入|快进|授权|批准|确认)"
+    r"|^(?:please\s+|i\s+)*(?:(?:cancel|stop|don't|do not|hold off on)\s+(?:(?:the|this)\s+)?merg(?:e|ing)\b"
+    r"|(?:withdraw|revoke)\s+(?:my\s+)?(?:merge\s+)?(?:approval|authorization)\b)", re.I,
+)
 _EXIT = re.compile(r"\b(?:exit(?:ed with)?(?:[ _-]+(?:status|code))?|returncode)\s*(?::|=|\s)\s*(-?\d+)\b", re.I)
 _UUID = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.I)
 
@@ -27,6 +38,13 @@ def text_of(value):
         return "\n".join(text_of(value[key]) for key in ("text", "content", "output", "stdout", "stderr", "message")
                          if key in value)
     return ""
+
+
+def _approval_target(text, pending):
+    refs = set(SHA_RE.findall(text.lower()))
+    if not refs:
+        return pending
+    return full_oid(refs.pop()) if len(refs) == 1 else None
 
 
 def _decode_arg(key, value):
@@ -204,15 +222,17 @@ def _session(evidence, rows, session, actor, lock, hosts):
         text = text_of(row.get("content"))
         emit("transcript_step", {"type": kind, "content": row.get("content"), "source": row.get("source"),
                                  "tool_calls": row.get("tool_calls")}, row, line)
-        if kind == "USER_INPUT" and actor == "coordinator":
-            refs = SHA_RE.findall(text)
-            if _APPROVE.search(text.strip()) and not _REJECT.search(text) and len(set(refs)) <= 1:
-                if sha := (refs[0] if refs else request_sha):
+        if kind == "USER_INPUT" and actor == "coordinator" and not _QUESTION.search(text):
+            statement = text.strip()
+            if sha := _approval_target(statement, request_sha):
+                if _WITHDRAW.match(statement):
+                    emit("human_approval", {"sha": sha, "approved": False}, row, line)
+                elif _APPROVE.match(statement) and not (_REJECT.search(statement) or _CONDITIONAL.search(statement)):
+                    request_sha = sha
                     emit("human_approval", {"sha": sha, "approved": True}, row, line)
-        if kind == "PLANNER_RESPONSE" and actor == "coordinator":
-            refs = SHA_RE.findall(text)
-            if re.search(r"确认|批准|同意|approve|confirm", text, re.I):
-                request_sha = refs[0] if len(set(refs)) == 1 else None
+        if kind == "PLANNER_RESPONSE" and actor == "coordinator" and re.search(r"确认|批准|同意|approve|confirm", text, re.I):
+            # Acknowledgments can omit the OID while the same decision is pending.
+            request_sha = _approval_target(text, request_sha)
         for name, args, call_id in tool_calls(row):
             if name == "invoke_subagent" and actor == "coordinator":
                 invitation = lock_of(text_of(pick(args, "Prompt", "prompt", "task")))
