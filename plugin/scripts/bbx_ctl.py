@@ -779,7 +779,8 @@ def _render_html(filename: str, status: Dict[str, Any]) -> str:
         }
     html = (panel_dir / filename).read_text(encoding="utf-8")
     if "__BBX_ATLAS_VIEW_JS__" in html:
-        view_js = (panel_dir / "atlas_view.js").read_text(encoding="utf-8").replace("</", "<\\/")
+        view_js = (panel_dir / "atlas_view.js").read_text(encoding="utf-8")
+        view_js = re.sub(r"</(?=script)", r"<\\/", view_js, flags=re.IGNORECASE)
         html = html.replace("__BBX_ATLAS_VIEW_JS__", view_js, 1)
     return html.replace("__BBX_STATUS_JSON__", _safe_script_json(exported), 1)
 

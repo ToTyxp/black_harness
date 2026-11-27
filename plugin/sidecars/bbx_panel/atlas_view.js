@@ -562,7 +562,7 @@
   }
 
   function exportHtml(graph) {
-    const data = JSON.stringify(graph ?? null).replace(/</g, '\\u003c');
+    const data = JSON.stringify(graph ?? null).replace(/\x3c/g, '\\u003c');
     return `<!doctype html>
 <html lang="zh-CN">
 <meta charset="utf-8">

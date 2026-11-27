@@ -977,7 +977,7 @@ assert.equal(graphs.at(-1).nodes[0].label, 'updated');
         self.assertIs(status["autopilot"], True)
 
         html = pane.read_text(encoding="utf-8")
-        renderer = RENDERER.read_text(encoding="utf-8").replace("</", "<\\/")
+        renderer = RENDERER.read_text(encoding="utf-8")
         self.assertIn(f"<script>{renderer}</script>", html)
         self.assertIn("S.atlas_graph", html)
         self.assertNotIn("__BBX_ATLAS_VIEW_JS__", html)
