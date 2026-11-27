@@ -204,6 +204,10 @@ class TestCaptureSchema(CaptureFixture):
     def test_snapshot_auth_metadata_and_catalog_summary(self):
         auth = self.home / "auth.json"
         auth.write_text('{"access_token":"AUTH_NEVER_READ"}', encoding="utf-8")
+        try:
+            auth.stat()
+        except PermissionError:
+            self.skipTest("Seatbelt sandbox forbids auth.json metadata reads")
         self.assertFalse(snapshot_codex_home(self.home)["prepared"])
         config = self.home / "config.toml"
         config.write_bytes(b"network = true\r\n")
