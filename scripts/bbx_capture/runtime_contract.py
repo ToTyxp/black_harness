@@ -22,6 +22,9 @@ import bbx_ledger as ledger
 from guards import git_fence, policy, pool_approval, shell_guard
 from bbx_schema import SchemaError
 
+__all__ = ["ledger", "git_fence", "policy", "pool_approval", "shell_guard", "SchemaError",
+           "PROMPT_FILES", "prompt_hashes", "instruction_hashes", "contract_provenance"]
+
 PROMPT_FILES = {
     "worker": "WORKER_AGENTS.md",
     "reviewer": "REVIEWER_PROMPT.md",

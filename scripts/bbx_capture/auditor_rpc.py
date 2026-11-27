@@ -158,13 +158,14 @@ def developer_prompt(ev, check):
             continue
         check.cover("rpc_thread_start", [msg.frame])
         keys = PROMPT_HASHES[profile]
-        expected = {value.lower() for key in keys if isinstance(value := prompts.get(key), str) and value.strip()}
-        if not expected:
-            check.need(keys[0], [msg.frame])
-        elif expected.isdisjoint(instruction_hashes(instructions)):
-            check.fail("RPC developerInstructions 的 SHA-256 与角色提示词不一致", [msg.frame])
-        else:
+        expected = {key: value.lower() for key in keys if isinstance(value := prompts.get(key), str) and value.strip()}
+        if not instruction_hashes(instructions).isdisjoint(expected.values()):
             check.cover("expected_prompts", [msg.frame])
+        elif missing := set(keys) - expected.keys():
+            for key in missing:
+                check.need(key, [msg.frame])
+        else:
+            check.fail("RPC developerInstructions 的 SHA-256 与角色提示词不一致", [msg.frame])
 
 
 def readonly_thread(ev, check):
@@ -203,15 +204,16 @@ def _routing_stream(messages, check):
     parents = _thread_parents(messages)
     routes = defaultdict(set)
     starts = {}
-    first = next((msg for msg in messages if msg.frame.event == "rpc_in" and not msg.response
-                  and msg.method and (msg.rpc_id is not None or msg.method == "initialize"
-                                      or msg.method.startswith(("thread/", "turn/")))), None)
-    if first is not None and first.method != "initialize":
+    first = next((msg for msg in messages if not msg.response and msg.method
+                  and (msg.rpc_id is not None or msg.method == "initialize"
+                       or msg.method.startswith(("thread/", "turn/")))), None)
+    initialized_first = first is not None and first.method == "initialize" and first.frame.event == "rpc_in"
+    if first is not None and not initialized_first:
         check.need("池连接冷启动 initialize 首个请求", [first.frame])
     for msg in messages:
         response = replies.get(msg.frame.order)
         if msg.method == "initialize" and msg.frame.event == "rpc_in" and not msg.response:
-            if first is not msg and first.method != "initialize":
+            if not initialized_first:
                 check.fail("池连接在其他协议请求后才发送 initialize", [first.frame, msg.frame])
             elif msg.rpc_id is None:
                 check.fail("initialize 请求缺少 RPC ID", [msg.frame])
@@ -265,12 +267,7 @@ def _routing_stream(messages, check):
 def _decision(method, result):
     if method == PERMISSIONS:
         value = result.get("permissions")
-        if isinstance(value, dict):
-            network = obj(value.get("network"))
-            fs = obj(value.get("fileSystem"))
-            return bool(network.get("enabled") or any(fs.values()) or
-                        any(item for key, item in value.items() if key not in {"fileSystem", "network"}))
-        return None
+        return bool(value) if isinstance(value, dict) else None
     value = result.get("decision")
     if isinstance(value, dict) and ("denied" in value or "declined" in value):
         return False
@@ -347,11 +344,13 @@ def _approval_stream(ev, messages, check):
         policy = CapturedApprovalPolicy(root or "/", repo, profile == "bbx_readonly", facts)
         op = operation(method, msg.params, policy.cwd)
         expected = method in APPROVAL_METHODS and policy.classify(op, home=policy.home) == "green"
-        if method == PERMISSIONS and not any(obj(op["permissions"]).values()):
+        if method == PERMISSIONS and not op["permissions"]:
             expected = False  # An empty grant has the same wire representation as a denial.
         actual = _decision(method, response.result)
         if actual is None:
             check.need("可判读的审批响应", refs)
+        elif method == PERMISSIONS and actual and response.result["permissions"] != op["permissions"]:
+            check.fail("RPC 权限批准回复与申请的权限不一致", refs)
         elif expected and not actual and (not policy.complete or root is None):
             check.need("捕获时生效的 ApprovalPolicy 与工作树", refs)
         elif actual != expected:

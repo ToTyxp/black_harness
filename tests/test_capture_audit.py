@@ -191,7 +191,8 @@ class CaptureAuditTest(unittest.TestCase):
                          "approval_policy": {"home": "/example/user", "deny_roots": [], "complete": True},
                          "expected_prompts": {
                              "worker_sha256": hashlib.sha256(WORKER.encode()).hexdigest(),
-                             "reviewer_sha256": hashlib.sha256(REVIEWER.encode()).hexdigest()}}
+                             "reviewer_sha256": hashlib.sha256(REVIEWER.encode()).hexdigest(),
+                             "code_reviewer_sha256": hashlib.sha256(CODE_REVIEWER.encode()).hexdigest()}}
         self.rows = complete_bundle()
 
     def run_bundle(self, strict=True):
@@ -582,7 +583,6 @@ class CaptureAuditTest(unittest.TestCase):
                 self.assertEqual(self.run_bundle()[0]["G4.3"]["status"], FAIL)
 
     def test_code_review_and_plan_audit_require_their_own_profiles(self):
-        self.manifest["expected_prompts"]["code_reviewer_sha256"] = hashlib.sha256(CODE_REVIEWER.encode()).hexdigest()
         code_review = {"permissions": "bbx_isolated", "developerInstructions": CODE_REVIEWER + "\n",
                        "config": {"features": {"multi_agent": True}}}
         self.rows.append(rpc("rpc_in", "thread/start", 21, params=code_review))
@@ -597,6 +597,25 @@ class CaptureAuditTest(unittest.TestCase):
         plan["developerInstructions"] = REVIEWER
         code_review["developerInstructions"] = REVIEWER
         self.assertEqual(self.run_bundle()[0]["G2.2"]["status"], FAIL)
+
+    def test_session_missing_one_isolated_role_prompt_is_insufficient(self):
+        plugin = self.root / "plugin"
+        prompts = plugin / "runtime" / "prompts"
+        prompts.mkdir(parents=True)
+        (prompts / "WORKER_AGENTS.md").write_text(WORKER)
+        parent = self.root / "parent.jsonl"
+        parent.touch()
+        capture = self.root / "source.jsonl"
+        write_jsonl(capture, [rpc("rpc_in", "thread/start", 1, params={
+            "permissions": "bbx_isolated", "developerInstructions": CODE_REVIEWER,
+        })])
+        out = self.root / "report"
+        report, _ = audit_session(transcript=parent, capture_log=capture, plugin_root=plugin, out_dir=out)
+        self.assertEqual(verdicts(report)["G2.2"]["status"], INSUFFICIENT)
+        self.assertIn("code_reviewer_sha256", verdicts(report)["G2.2"]["reason"])
+        (prompts / "CODE_REVIEW_PROMPT.md").write_text(CODE_REVIEWER)
+        report, _ = audit_session(transcript=parent, capture_log=capture, plugin_root=plugin, out_dir=out)
+        self.assertEqual(verdicts(report)["G2.2"]["status"], PASS)
 
     def test_spawned_approvals_inherit_parent_profile_and_worktree(self):
         change = "item/fileChange/requestApproval"
@@ -651,6 +670,18 @@ class CaptureAuditTest(unittest.TestCase):
         self.manifest["repo_path"] = host
         self.assertEqual(self.run_bundle()[0]["G4.3"]["status"], PASS)
         self.rows[-1]["payload"]["message"]["result"]["permissions"] = {"fileSystem": {"write": ["/tmp/bbx/file"]}}
+        self.assertEqual(self.run_bundle()[0]["G4.3"]["status"], FAIL)
+
+    def test_permission_approval_cannot_grant_more_than_requested(self):
+        method = "item/permissions/requestApproval"
+        requested = {"fileSystem": {"read": ["/example/cache/state"]}}
+        result = {"permissions": requested}
+        self.rows.extend([
+            rpc("rpc_out", method, 50, params={"permissions": requested}, thread="worker", turn="w"),
+            rpc("rpc_in", method, 50, result=result, thread="worker", turn="w"),
+        ])
+        self.assertEqual(self.run_bundle()[0]["G4.3"]["status"], PASS)
+        result["permissions"] = {"fileSystem": {"read": ["/example/cache/state", "~/.ssh/id_rsa"]}}
         self.assertEqual(self.run_bundle()[0]["G4.3"]["status"], FAIL)
 
     def test_guard_recognizes_isolated_triage_env(self):
@@ -860,8 +891,8 @@ class CaptureAuditTest(unittest.TestCase):
                 replay, _ = audit_bundle(out)
                 self.assertEqual(verdicts(replay)["G5.3"]["status"], status)
                 if status == PASS:
-                    with (out / "capture.jsonl").open("a") as stream:
-                        stream.write(tail or "{")
+                    with (out / "capture.jsonl").open("ab") as stream:
+                        stream.write(b'{"event":"\xff"}\n')
                     self.assertEqual(verdicts(audit_bundle(out)[0])["G5.3"]["status"], INSUFFICIENT)
 
     def test_session_cli_fixtures_strict_and_repeated_write(self):

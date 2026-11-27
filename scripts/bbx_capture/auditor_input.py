@@ -80,12 +80,15 @@ def jsonl(path, *, keep_terminator=False):
     """Yield line locations even when a producer left a truncated or malformed record."""
     if path is None or not path.is_file():
         return
-    with path.open(encoding="utf-8", errors="replace") as stream:
-        for line_number, line in enumerate(stream, 1):
-            if not line.strip():
+    with path.open("rb") as stream:
+        for line_number, binary in enumerate(stream, 1):
+            if not binary.strip() and (not keep_terminator or binary.endswith(b"\n")):
                 continue
             try:
+                line = binary.decode("utf-8")
                 record = json.loads(line, parse_constant=_invalid_constant, parse_float=_finite_float)
+            except UnicodeDecodeError:
+                line, record = binary.decode("utf-8", errors="replace"), None
             except (ValueError, RecursionError):
                 record = None
             yield line_number, record if isinstance(record, dict) else None, line if keep_terminator else line.rstrip("\n")
@@ -227,7 +230,8 @@ def bundle_path(directory, manifest, standard, *keys):
     capture = manifest.get("capture_log")
     anchor = related(directory, capture) if isinstance(capture, str) and capture.startswith("/") else None
     # Legacy producers stored all three conventional paths under the capture's parent.
-    relocated = recorded.name == standard and anchor is not None and recorded.parent == anchor.parent
+    relocated = (recorded.name == standard and anchor is not None and anchor.name == "capture.jsonl"
+                 and (directory / "capture.jsonl").is_file() and recorded.parent == anchor.parent)
     if local.exists() and (relocated or not recorded.exists()):
         return local
     return recorded
@@ -235,6 +239,8 @@ def bundle_path(directory, manifest, standard, *keys):
 
 _RECOVERY_TRIGGERS = ("trigger_exit_code", "worker_exit_code", "initial_exit_code",
                       "anomaly_exit_code", "original_exit_code")
+_RECOVERY_MEASUREMENTS = {"salvage": ("continuation_passed",),
+                          "recast": ("reset_to_base", "notes_preserved", "recast_archive")}
 
 
 def recovery_cases(ev, name, exit_code):
@@ -246,7 +252,9 @@ def recovery_cases(ev, name, exit_code):
             if any(isinstance(raw.get(key), dict) for key in
                    ("salvage_check", "salvage", "exit_75", "recast_check", "recast", "exit_79")):
                 continue
-            if (trigger if trigger is not None else raw.get("exit_code")) != exit_code:
+            if (trigger if trigger is not None else raw.get("exit_code")) != exit_code and not any(
+                field in raw for field in _RECOVERY_MEASUREMENTS[name]
+            ):
                 continue
         yield frame, data, trigger if trigger is not None else data.get("exit_code"), trigger
 

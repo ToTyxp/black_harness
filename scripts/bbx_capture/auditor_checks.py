@@ -200,6 +200,7 @@ def staged_size(ev, check):
 def gateway_probe(ev, check):
     key = "gateway_probe_result"
     candidates = []
+    unavailable = []
     for row in ev.get(key, "gateway_probe", "gateway_probe_results"):
         rows_data = pick(row.data, "results", "probes", "upstreams", "candidates")
         if isinstance(rows_data, dict):
@@ -216,8 +217,9 @@ def gateway_probe(ev, check):
             if selected and data.get("name") == selected:
                 if ws_status is None:
                     ws_status = row.data.get("websocket_status_code")
-                if valid is None:
-                    valid = pick(row.data, "ws_handshake_valid", "sec_websocket_accept_valid")
+                measured = pick(row.data, "ws_handshake_valid", "sec_websocket_accept_valid")
+                if valid is None or measured is False:
+                    valid = measured
             status = pick(data, "http_status", "status_code", "http_code", "http_status_code", "probe_http_status",
                           "https_status", "trace_status")
             if eligible is True and isinstance(loc, str) and loc.upper() not in ALLOWED_EXIT_COUNTRIES:
@@ -225,6 +227,8 @@ def gateway_probe(ev, check):
             if status is not None and (type(status) is not int or not 100 <= status <= 599):
                 check.fail("网关探针的独立 HTTP 状态码无效", [row])
             if eligible is False:
+                if status is not None:
+                    unavailable.append(row)
                 continue
             candidates.append(row)
             if valid is False or ws_status is not None and ws_status != 101 and (
@@ -239,6 +243,8 @@ def gateway_probe(ev, check):
                 check.cover(key, [row])
     if key not in check.covered:
         check.need("探针地域、可用性、独立 HTTP 状态码与有效 WS 握手", candidates)
+        if unavailable and not candidates:
+            check.fail("网关探针无合规可用上游", unavailable)
 
 
 _REJECT_CASES = {"plain_http_405", "fake_ip", "raw_ip", "loopback"}
@@ -271,6 +277,8 @@ def gateway_reject(ev, check):
                 expected = True
             if actual is not None:
                 found.add(case)
+            if logged is None:
+                check.need(f"{case} 对应异常日志", [row])
             check.fields(key, row, "网关拒放或对应异常日志不符合规程", (actual, expected), (logged, True))
     for case in _REJECT_CASES - found:
         check.need(case)
@@ -299,8 +307,8 @@ def gateway_eviction(ev, check):
         check.fields(key, row, "网关漂移前后未发生合规切换或旧连接未真正断开",
                      (pick(data, "observed", "observation", "outcome", "result", "observed_result", "observed_close"),
                       lambda value: value in ("eof", "connection_reset")),
-                     (before, lambda value: previous_country in ALLOWED_EXIT_COUNTRIES),
-                     (after, lambda value: value != before and next_country in ALLOWED_EXIT_COUNTRIES))
+                     (data.get("before"), lambda value: previous_country in ALLOWED_EXIT_COUNTRIES),
+                     (data.get("after"), lambda value: after != before and next_country in ALLOWED_EXIT_COUNTRIES))
 
 
 def host_pollution(ev, check):
