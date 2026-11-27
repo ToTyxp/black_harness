@@ -304,6 +304,10 @@ class TestGatewayAndSwitcherOffline(unittest.TestCase):
             self.assertEqual(parser.parse_args([command]).budget_ms, defaults.DEFAULT_GATEWAY_PROBE_BUDGET_MS)
         for command in ("install-agent", "uninstall-agent"):
             self.assertEqual(parser.parse_args([command]).label, defaults.GATEWAY_LAUNCHD_LABEL)
+        help_text = parser.format_help()
+        for limit in (gw.ACTIVE_REFRESH_INTERVAL_SEC, gw.SOFT_TTL_SEC, gw.HARD_TTL_SEC):
+            self.assertIn(f"{limit:g}s", help_text)
+        self.assertIn("unauthenticated HTTPS reachability", help_text)
         budget = inspect.signature(gw.ensure_running_and_ready).parameters["budget_ms"]
         self.assertEqual(budget.default, defaults.DEFAULT_GATEWAY_PROBE_BUDGET_MS)
         with tempfile.TemporaryDirectory() as tmp:
@@ -488,6 +492,26 @@ class TestGatewayAndSwitcherOffline(unittest.TestCase):
             self.assertFalse(engine.needs_soft_refresh(fresh_until))
             self.assertTrue(engine.needs_soft_refresh(fresh_until + 0.01))
             self.assertFalse(health.to_public_dict(fresh_until)["eligible"])
+
+    def test_unauthenticated_endpoint_response_still_verifies_reachability(self) -> None:
+        candidate = gw.UpstreamCandidate("clash", "Clash", gw.LOOPBACK_IPV4, 7000, "http", "unit")
+
+        def start_curl(argv, **_kwargs):
+            if argv[-1] == gw.TRACE_URL:
+                output = "loc=SG\ncolo=SIN\n__CURL_META__=200:0"
+            else:
+                self.assertEqual(argv[-1], gw.WS_PROBE_URL)
+                output = "401:0"
+            return Mock(returncode=0, communicate=Mock(return_value=(output, "")))
+
+        started = time.monotonic()
+        with patch.object(gw.socket, "create_connection"), patch.object(gw.subprocess, "Popen", side_effect=start_curl):
+            health = gw.probe_single_upstream_sync(candidate, gw.HARD_ALLOWED_COUNTRIES, started + 10)
+
+        self.assertGreaterEqual(health.checked_at, started)
+        self.assertEqual(health.checked_at, health.verified_at)
+        self.assertTrue(health.to_public_dict(time.monotonic())["eligible"])
+        self.assertTrue(health.wss_ok)
 
     def test_transient_check_updates_soft_freshness_without_extending_verification(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -678,6 +702,37 @@ class TestGatewayAndSwitcherOffline(unittest.TestCase):
             self.assertEqual(env_file.read_bytes(), orig)
             self.assertFalse(sw.pending_tx_path(fake_home).exists())
             DummyGwMod.control_rpc.assert_not_called()
+
+    def test_mac_runtime_keeps_process_and_env_loader_verification(self) -> None:
+        runtime = sw.MacRuntime.__new__(sw.MacRuntime)
+        runtime.desktop_native = "desktop"
+        runtime.standalone_native = "daemon"
+        values = gw.clean_gateway_proxy_env(gw.LOOPBACK_IPV4, gw.DEFAULT_DESKTOP_PORT)
+        before = {"desktop": None, "daemon": None}
+        runtime.snapshot = Mock(return_value={
+            "desktop": sw.Process(11, 1, "new-desktop", "desktop"),
+            "daemon": sw.Process(12, 1, "new-daemon", "daemon"),
+            "desktop_env": values,
+            "daemon_env": values,
+            "daemon_status": "running",
+            "daemon_native": "daemon",
+        })
+        with patch.object(sw, "processes", return_value=[]):
+            verified = runtime.verify_replacements(before, values)
+        self.assertEqual(verified["process_replacements"], "verified")
+        self.assertEqual(verified["desktop_pid"], 11)
+        self.assertEqual(verified["daemon_pid"], 12)
+        for kind in ("desktop", "daemon"):
+            self.assertEqual(verified["startup_env_observations"][kind]["status"], "observed")
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sw, "run") as loader:
+            env_path = Path(tmp) / ".env"
+            env_path.write_bytes(sw.serialize_env(b"", values))
+            loader.return_value = "PROXY_SWITCHER_PROBE=" + json.dumps(values)
+            self.assertEqual(runtime.verify_env_loaders(values, env_path, verified["daemon_native"]), ["desktop", "daemon"])
+            loader.return_value = "PROXY_SWITCHER_PROBE={}"
+            with self.assertRaisesRegex(sw.SwitchError, "未正确加载全部八个"):
+                runtime.verify_env_loaders(values, env_path, verified["daemon_native"])
 
 
 class TestGatewaySplice(unittest.IsolatedAsyncioTestCase):
@@ -895,9 +950,25 @@ class TestSwitcherTransactions(unittest.TestCase):
                     **self._rpc(*args, **kwargs), "selected_bridge": selected,
                 }
                 labels = dict(sw.ui_profile_items(home=self.home, gw_mod=self.gateway))
-                self.assertIn("当前无新/澳可用通道", labels["gateway_auto"])
-                with self.assertRaises(sw.SwitchError):
+                self.assertIn("当前无自动选中的可用通道", labels["gateway_auto"])
+                with self.assertRaisesRegex(sw.SwitchError, "未认证端点可达检测"):
                     sw.check_profile("gateway_auto", home=self.home, runtime=self.runtime, gw_mod=self.gateway)
+
+    def test_ui_check_describes_reachability_and_restart_free_switch(self):
+        self._mark_bound()
+        checked = self._check()
+        with patch.object(sw, "check_profile", return_value=checked), patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(sw.main(["check", "--profile", self.profile, "--ui"]), 0)
+        _, button, details = output.getvalue().split("\n", 2)
+        self.assertEqual(button, "免重启热切")
+        self.assertIn("未认证端点可达检测", details)
+        self.assertIn("确认后将免重启热切网关策略", details)
+        self.assertNotIn("0.1 秒", details)
+        self.assertNotIn("WebSocket 握手", details)
+
+        self.online.remove("xingyun")
+        with self.assertRaisesRegex(sw.SwitchError, "无法锁定.*未认证端点可达检测"):
+            self._check()
 
     def test_inspect_cli_adds_tab_separated_ids_only_when_requested(self):
         items = sw.ui_profile_items(home=self.home, gw_mod=self.gateway)

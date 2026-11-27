@@ -10,10 +10,10 @@ Guarantees:
    explicitly rejects plain HTTP proxy requests (405) and raw IP / Fake-IP literals (198.18.0.0/15, loopback, etc.).
 3. Clean-room same-protocol probing: child `/usr/bin/curl` runs with a 2-key env allowlist (`PATH`, `LANG`)
    verifying both `chatgpt.com/cdn-cgi/trace` (`loc` in the immutable `HARD_ALLOWED_COUNTRIES`)
-   and `chatgpt.com/backend-api/codex/responses` WebSocket Upgrade reachability over the exact upstream dial scheme.
-4. Epoch-locked commit boundary & active tunnel refresh: in-flight dials and active tunnels are tracked by generation;
-   revocation or staleness (>15s without fresh SG/AU confirmation while active; 0 polling when idle) immediately
-   closes invalidated connections and prevents late `200` / `0x00` responses.
+   and unauthenticated HTTPS reachability of `chatgpt.com/backend-api/codex/responses` over the same dial scheme.
+4. Active tunnels trigger periodic refreshes. Traffic can also trigger a background refresh after the
+   last check exceeds the soft TTL. New tunnels require successful verification within the hard TTL.
+   Policy changes and revalidation evict invalid tunnels and block invalid in-flight dials from committing.
 5. Control socket (`0600` AF_UNIX `ctl.sock`) verifies peer UID via BSD `getpeereid` and pairs with one-time
    data-port `probe_token` self-checks to prevent port-hijack or stale-instance confusion.
 """
@@ -624,7 +624,7 @@ def probe_single_upstream_sync(
     trace_url: str = TRACE_URL,
     ws_probe_url: str = WS_PROBE_URL,
 ) -> UpstreamHealth:
-    """Clean-room 2-key env probe verifying both exit country (SG/AU) and WebSocket Upgrade over cand.proxy_url."""
+    """Check exit country and unauthenticated HTTPS endpoint reachability through the candidate proxy."""
     remaining = deadline_mono - time.monotonic()
     if remaining <= 0.25:
         return UpstreamHealth(cand, reason="probe_deadline_exceeded", checked_at=time.monotonic())
@@ -677,7 +677,7 @@ def probe_single_upstream_sync(
             proc.communicate()
             return -2, ""
 
-    # Run trace (exit country loc) and HTTP/1.1 WebSocket Upgrade probes CONCURRENTLY to halve RTT!
+    # Check the trace and endpoint in parallel. The endpoint can return an HTTP error such as 401.
     t_start = time.monotonic()
     ws_args = [
         "--http1.1",
@@ -2051,7 +2051,15 @@ def uninstall_launchd_agent(
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            f"With active tunnels, wait {ACTIVE_REFRESH_INTERVAL_SEC:g}s before each refresh. "
+            f"Traffic can trigger background refresh after {SOFT_TTL_SEC:g}s since the last check. "
+            f"Successful verification expires after {HARD_TTL_SEC:g}s."
+        ),
+    )
     subs = p.add_subparsers(dest="command", required=True)
 
     serve = subs.add_parser("serve", help="Run dual-port loopback smart gateway.")
@@ -2064,7 +2072,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     subs.add_parser("status", help="Verify and print live gateway status.")
 
-    probe = subs.add_parser("probe", help="Probe upstreams and print SG/AU eligibility.")
+    probe = subs.add_parser(
+        "probe",
+        help="Check upstream exit country and unauthenticated endpoint reachability.",
+        description="Check upstream exit country and unauthenticated HTTPS endpoint reachability, then report eligibility.",
+    )
     probe.add_argument("--budget-ms", type=int, default=DEFAULT_GATEWAY_PROBE_BUDGET_MS)
 
     ens = subs.add_parser("ensure-running", help="Ensure verified gateway is running and optionally ready.")

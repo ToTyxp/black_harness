@@ -382,8 +382,6 @@ class MacRuntime:
         )
         self.standalone_native = native_binary(self.cli)
         self.desktop_native = native_binary(self.app / "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex")
-        self.replacement_observations: Dict[str, Any] = {}
-        self.env_loader_observations: List[Dict[str, Any]] = []
 
     def daemon_version(self) -> Dict[str, Any]:
         try:
@@ -456,16 +454,10 @@ class MacRuntime:
         run(argv, env=clean_env(values), timeout=15)
 
     def verify_replacements(self, before: Dict[str, Any], values: Dict[str, str]) -> Dict[str, Any]:
-        self.replacement_observations = {}
         deadline = time.monotonic() + 25
         while time.monotonic() < deadline:
             try:
                 now = self.snapshot()
-                self.replacement_observations = {
-                    kind: {"pid": now[kind].pid, "start": now[kind].start} if now[kind] else None
-                    for kind in ("desktop", "daemon")
-                }
-                self.replacement_observations["daemon_status"] = now["daemon_status"]
                 desktop_ok = now["desktop"] and (not before["desktop"] or now["desktop"].pid != before["desktop"].pid)
                 daemon_ok = (
                     now["daemon"]
@@ -516,7 +508,6 @@ class MacRuntime:
 
     def verify_env_loaders(self, values: Dict[str, str], env_path: Path, daemon_native: str) -> List[str]:
         verified: List[str] = []
-        self.env_loader_observations = []
         code = (
             'import os,json;print("PROXY_SWITCHER_PROBE="+json.dumps({k:os.environ.get(k) for k in '
             + repr(KEYS)
@@ -561,7 +552,6 @@ class MacRuntime:
                     loaded = json.loads(lines[0].split("=", 1)[1])
                 except ValueError as exc:
                     raise SwitchError("Codex .env 加载验证结果无效。") from exc
-                self.env_loader_observations.append(dict(binary=binary, **proxy_key_summary(loaded, values)))
                 if loaded != values:
                     raise SwitchError("Codex 二进制未正确加载全部八个代理变量。")
                 verified.append(binary)
@@ -872,9 +862,13 @@ def format_upstream_line(u: Dict[str, Any]) -> str:
         return f"✓ {label} ({ep}) · 出口 {loc_tag} · {ms_tag}"
     reason = str(u.get("reason") or "不可用")
     if reason.startswith("geo_blocked_loc_"):
-        return f"⛔ {label} ({ep}) · 当前出口 {loc} 非新/澳已拦截"
+        return f"⛔ {label} ({ep}) · 当前出口 {loc} 不在允许范围内，已拦截"
     if reason == "proxy_port_unreachable":
         return f"✗ {label} ({ep}) · 端口未开启"
+    if reason.startswith("wss_upgrade_failed_"):
+        return f"✗ {label} ({ep}) · 未通过端点可达检测"
+    if reason == "ok":
+        return f"✗ {label} ({ep}) · 当前不可用"
     return f"✗ {label} ({ep}) · 不可用 ({reason})"
 
 
@@ -899,9 +893,9 @@ def check_profile(
     if not chosen or not chosen.get("eligible"):
         if target_mode == "auto":
             details = "；".join(format_upstream_line(u) for u in upstreams) or "未发现可用本地代理"
-            raise SwitchError(f"当前无符合新/澳（SG/AU）要求的可用通道：{details}")
+            raise SwitchError(f"网关自动模式当前无可用通道。通道需符合出口规则并通过未认证端点可达检测。{details}")
         detail = format_upstream_line(chosen) if chosen else f"未检测到 {target_mode} 配置"
-        raise SwitchError(f"无法锁定该通道（需满足新/澳出口且 WebSocket 可达）：{detail}")
+        raise SwitchError(f"无法锁定该通道。通道需符合出口规则并通过未认证端点可达检测。{detail}")
 
     rt = runtime or MacRuntime(user_home)
     rt_snap = rt.snapshot()
@@ -1335,13 +1329,13 @@ def ui_profile_items(home: Optional[Path] = None, gw_mod: Optional[Any] = None) 
             if best and best.get("eligible"):
                 summary = f"可用 → {best['label']} {best.get('loc','')} {int(round(best['latency_ms']))}ms"
             else:
-                summary = "当前无新/澳可用通道"
+                summary = "当前无自动选中的可用通道"
         else:
             u = up_map.get(mode)
             if u and u.get("eligible"):
                 summary = f"出口 {u.get('loc','')} · {int(round(u['latency_ms']))}ms"
             elif u and str(u.get("reason", "")).startswith("geo_blocked_loc_"):
-                summary = f"非新/澳 ({u.get('loc','?')}) 已拦截"
+                summary = f"出口 {u.get('loc','?')} 不在允许范围内"
             else:
                 summary = "当前不可用"
         items.append((prof, f"{idx}. {NAMES[prof]} {active_mark}· {summary}"))
@@ -1359,16 +1353,16 @@ def profile_text(checked: Dict[str, Any]) -> str:
         f"网关入口：{checked['bind_host']}:{checked['desktop_port']}（仅限新加坡 SG / 澳洲 AU 出口）",
         f"当前命中：{chosen['label']} · 出口 {chosen.get('loc','')} ({chosen.get('colo','')}) · {int(round(chosen['latency_ms']))}ms",
         "",
-        "通道实测明细（同域 TLS + 地域围栏 + WebSocket 握手）：",
+        "通道实测明细（同域 TLS、地域围栏和未认证端点可达检测）",
     ]
     for u in checked["upstreams"]:
         lines.append("  " + format_upstream_line(u))
     lines.append("")
     if checked["requires_restart"]:
         lines.append("首次绑定智能网关：确认后将安全退出并重开一次 Codex 桌面及共享服务，写入固定回环网关与 NO_PROXY。")
-        lines.append("完成本次绑定后，后续切换通道将永久免重启即时生效（不影响 Antigravity 与系统全局代理）。")
+        lines.append("完成本次绑定后，保持网关绑定即可免重启热切通道（不影响 Antigravity 与系统全局代理）。")
     else:
-        lines.append("当前已处于智能网关绑定态：确认后将在 0.1 秒内即时热切网关策略，无需退出或重启 Codex 桌面！")
+        lines.append("当前已绑定智能网关。确认后将免重启热切网关策略。")
     return "\n".join(lines)
 
 
@@ -1376,13 +1370,13 @@ def show_result(result: Dict[str, Any]) -> None:
     if result.get("ok"):
         if result.get("hot_switched"):
             message = (
-                f"已即时切换至：{NAMES[result['profile']]}。\n"
-                "无需重启 Codex 桌面或共享服务，新策略已生效（旧非合规连接已自动清理）。"
+                f"已免重启热切至 {NAMES[result['profile']]}。\n"
+                "新策略已生效，网关已清理不再符合策略的连接。"
             )
         else:
             message = (
                 f"已完成智能网关首次绑定并切换至：{NAMES[result['profile']]}。\n"
-                "桌面/共享服务进程替换及 .env 加载验证均已通过；此后再次切换将免重启即时生效。\n"
+                "桌面和共享服务进程替换及 .env 加载验证均已通过。保持网关绑定即可免重启热切。\n"
                 f"备份：{result.get('backup')}"
             )
     else:
@@ -1444,7 +1438,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             checked = check_profile(args.profile)
             snap_tok = encode_snapshot(checked)
             if args.ui:
-                btn_label = "绑定并重启" if checked["requires_restart"] else "即时切换"
+                btn_label = "绑定并重启" if checked["requires_restart"] else "免重启热切"
                 print(snap_tok)
                 print(btn_label)
                 print(profile_text(checked))
