@@ -29,6 +29,7 @@ from scripts.bbx_capture.rehearsal_sandbox import (
 from scripts.bbx_capture.rehearsal_security import TWO_MIB, check_security
 from scripts.bbx_capture.rehearsal_workers import Workers
 from scripts.bbx_capture.rehearsal_worktree import Worktree, slice_spec
+from guards import defaults
 from guards.defaults import DEFAULT_ASTRA_MODEL, DEFAULT_SOL_MODEL, MAX_STAGED_BLOB_BYTES, RELEASE_RULE_FILES
 
 
@@ -290,6 +291,17 @@ class TestIsolation(unittest.TestCase):
         offline.assert_not_called()
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][3:], ["serve", "--desktop-port", "0", "--bridge-port", "0"])
+
+    def test_live_gateway_probe_uses_shared_exit_countries(self):
+        gateway = gateway_module.Gateway([], self.root, {}, {"bind_host": "127.0.0.1", "bridge_port": 0})
+        with patch.object(defaults, "ALLOWED_EXIT_COUNTRIES", frozenset({"NZ"})):
+            for loc, wss_ok, passed in (("NZ", True, True), ("SG", True, False), ("NZ", False, False)):
+                with self.subTest(loc=loc, wss_ok=wss_ok):
+                    probe = {"selected_bridge": "fixture", "upstreams": [
+                        {"name": "fixture", "loc": loc, "wss_ok": wss_ok},
+                    ]}
+                    with patch.object(gateway, "command", return_value=probe):
+                        self.assertIs(gateway.check_probe(Mock()), passed)
 
     def test_gateway_startup_error_retains_final_diagnostic(self):
         script = self.root / "gateway-fixture.py"

@@ -15,6 +15,7 @@ import tempfile
 import time
 
 from .rehearsal_sandbox import private_bytes, private_json, read_capture_frames
+from guards import defaults
 
 
 HOST = "chatgpt.com"
@@ -214,7 +215,7 @@ class Gateway:
         payload = {"selected_bridge": probe.get("selected_bridge"), "upstreams": list(upstreams.values())}
         if self.state is None:
             selected = upstreams.get(probe.get("selected_bridge"), {})
-            passed = selected.get("loc") in {"SG", "AU"} and selected.get("wss_ok") is True
+            passed = selected.get("loc") in defaults.ALLOWED_EXIT_COUNTRIES and selected.get("wss_ok") is True
         else:
             probe_results = self._probe_http_results()
             # The curl health probe expects the unauthenticated origin response.
