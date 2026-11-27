@@ -57,17 +57,13 @@ def list_inbox() -> dict:
         }
         for ticket in state["active_tickets"].values()
     ]
-    config_dir = triage_mailer.get_config_dir()
-    diagnostics = [
-        os.path.join(config_dir, "pool-stderr.log"),
-        os.path.join(config_dir, "gateway", "gateway.log"),
-    ]
+    pool_log = os.path.join(triage_mailer.get_config_dir(), "pool-stderr.log")
     return {
         "open_count": len(tickets),
         "open_tickets": tickets,
         "uncertain_notifications": state["uncertain_notifications"],
         "exhausted_notifications": state["exhausted_notifications"],
-        "local_diag_logs": [path for path in diagnostics if os.path.isfile(path) and not os.path.islink(path)],
+        "local_diag_logs": [pool_log] if os.path.isfile(pool_log) and not os.path.islink(pool_log) else [],
     }
 
 

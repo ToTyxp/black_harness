@@ -605,7 +605,9 @@ class AlertNormalizationTest(unittest.TestCase):
         self.assertEqual(bbx_hook_events.project_merge_telemetry([{"runs_landed": 1}]), {})
 
     def test_python_interpreter_flags_and_release_attribution(self):
-        command = "plugin/scripts/codex_net_gateway.py ensure-running"
+        command = "plugin/runtime/bbx.py"
+        retired_command = "plugin/scripts/codex_net_gateway.py ensure-running"
+        other = ("other", "run_command", 7, False, "NONE")
 
         def classify(line):
             return bbx_hook_events.classify_post_tool("run_command", {"CommandLine": line}, "", reported_exit=7)
@@ -616,15 +618,16 @@ class AlertNormalizationTest(unittest.TestCase):
             "python3 -Wignore -Xdev --check-hash-based-pycs=default",
         ):
             self.assertEqual(classify(f"{interpreter} {command}"), (
-                "codex_net_gateway", "run_command", 7, True, "GATE_NONZERO_EXIT",
+                "worktree", "run_command", 7, True, "GATE_NONZERO_EXIT",
             ))
+            self.assertEqual(classify(f"{interpreter} {retired_command}"), other)
         for option in ("-c", "-Bc", "-m", "-Bm", "-", "-W", "-X", "--check-hash-based-pycs"):
-            script = command if option in ("-c", "-Bc", "-m", "-Bm", "-") else command.split()[0]
-            self.assertEqual(classify(f"python3 {option} {script}")[0], "other")
+            self.assertEqual(classify(f"python3 {option} {command}"), other)
         self.assertEqual(classify("sh ./scripts/publish-plugin-release.sh")[0], "publish_release")
-        self.assertEqual(classify(f'python3 -B {command} "literal ; | &&"')[0], "codex_net_gateway")
+        self.assertEqual(classify(f'python3 -B {command} "literal ; | &&"')[0], "worktree")
+        self.assertEqual(classify(f'python3 -B {retired_command} "literal ; | &&"'), other)
         for suffix in ("> out", "&& true", "`printf x`"):
-            self.assertEqual(classify(f"python3 -B {command} {suffix}"), ("other", "run_command", 7, False, "NONE"))
+            self.assertEqual(classify(f"python3 -B {command} {suffix}"), other)
         self.assertEqual(store.canonical_alert_code(RAW_PATH, "unknown"), "OTHER__TOOL_EXEC_ERROR")
         self.assertEqual(store.default_severity("GATE_NONZERO_EXIT"), "HIGH")
 
@@ -709,7 +712,7 @@ class AlertNormalizationTest(unittest.TestCase):
         self.assertEqual(ticket["first_seen_at"], first["ts"])
         self.assertEqual(ticket["last_seen_at"], self.event(5)["ts"])
         self.assertEqual(len(ticket["local_events"]), 2)
-        self.assertEqual(listing["local_diag_logs"], [str(pool), str(gateway)])
+        self.assertEqual(listing["local_diag_logs"], [str(pool)])
         self.assertEqual(listing["exhausted_notifications"], self.notifications())
         self.assertEqual(listing["uncertain_notifications"], [])
 

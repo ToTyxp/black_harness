@@ -19,9 +19,11 @@ import plistlib
 import re
 import smtplib
 import ssl
+import stat
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
+import time
 import urllib.parse
 import urllib.request
 from typing import Optional
@@ -34,7 +36,6 @@ if PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, PLUGIN_ROOT)
 
 import telemetry_store  # noqa: E402
-from codex_net_gateway import bootout_launchd_service, launchd_plist_path  # noqa: E402
 from guards.defaults import (  # noqa: E402
     DEFAULT_ALERT_COOLDOWN_SEC,
     DEFAULT_ALERT_MAX_RETRIES,
@@ -43,6 +44,7 @@ from guards.defaults import (  # noqa: E402
     DEFAULT_TELEMETRY_RETENTION_DAYS,
     DEFAULT_TRIAGE_MODEL,
     TRIAGE_TIMER_LAUNCHD_LABEL,
+    validate_launchd_label,
 )
 from guards.policy import workspace_config_dir  # noqa: E402
 
@@ -792,6 +794,73 @@ def run_once() -> dict:
 
     with triage_lock(log_dir):
         return _run_locked(log_dir, cfg)
+
+
+class LaunchdError(RuntimeError):
+    """Launchd timer management could not proceed safely."""
+
+
+def launchd_plist_path(label: str, plist_dir: Path, *, create_dir: bool = False) -> Path:
+    try:
+        validate_launchd_label(label)
+    except ValueError as exc:
+        raise LaunchdError(str(exc)) from exc
+
+    try:
+        agents_dir = plist_dir.expanduser().absolute()
+        if ".." in agents_dir.parts:
+            raise LaunchdError(f"LaunchAgents directory contains parent traversal: {agents_dir}")
+        # Keep the final component unresolved so lstat can reject a symlink.
+        agents_dir = agents_dir.parent.resolve() / agents_dir.name
+    except LaunchdError:
+        raise
+    except (OSError, RuntimeError) as exc:
+        raise LaunchdError(f"Cannot resolve LaunchAgents directory: {plist_dir}") from exc
+
+    plist_path = agents_dir / f"{label}.plist"
+    try:
+        if create_dir:
+            agents_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+        directory_stat = agents_dir.lstat()
+    except FileNotFoundError as exc:
+        if not create_dir:
+            return plist_path
+        raise LaunchdError(f"Cannot open LaunchAgents directory: {agents_dir}") from exc
+    except OSError as exc:
+        raise LaunchdError(f"Cannot open LaunchAgents directory: {agents_dir}") from exc
+    if (not stat.S_ISDIR(directory_stat.st_mode) or directory_stat.st_uid != os.getuid()
+            or directory_stat.st_mode & 0o022):
+        raise LaunchdError(f"LaunchAgents directory must be user-owned and protected: {agents_dir}")
+
+    try:
+        plist_stat = plist_path.lstat()
+    except FileNotFoundError:
+        return plist_path
+    except OSError as exc:
+        raise LaunchdError(f"Cannot open launchd plist: {plist_path}") from exc
+    if not stat.S_ISREG(plist_stat.st_mode) or plist_stat.st_uid != os.getuid():
+        raise LaunchdError(f"Launchd plist must be a user-owned regular file: {plist_path}")
+    return plist_path
+
+
+def bootout_launchd_service(service_target: str, *, launchctl: str = "/bin/launchctl") -> None:
+    try:
+        bootout = subprocess.run([launchctl, "bootout", service_target], capture_output=True, text=True, timeout=10)
+        for attempt in range(30):
+            check = subprocess.run([launchctl, "print", service_target], capture_output=True, text=True, timeout=5)
+            if check.returncode != 0:
+                detail = check.stderr.strip()
+                if bootout.returncode == 0 or any(
+                    line.startswith(("Could not find service ", "Could not find domain "))
+                    for line in detail.splitlines()
+                ):
+                    return
+                raise LaunchdError(f"Cannot establish that {service_target} is unloaded: {detail}")
+            if attempt < 29:
+                time.sleep(0.1)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LaunchdError(f"Cannot unload {service_target}: {exc}") from exc
+    raise LaunchdError(f"Launchd service {service_target} is still loaded after bootout")
 
 
 def manage_launchd(action: str, label: str, interval_sec: int, plist_dir: str, extra_env: dict[str, str],

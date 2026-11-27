@@ -42,13 +42,11 @@ SAMPLE = {
             ("L0", "capture", "bbx-capture"),
             ("L0", "publisher", "plugin-release-publisher"),
             ("L0", "lead", "bbx-squad-lead-agent"),
-            ("L0", "switcher", "desktop-proxy-switcher"),
             ("L1", "panel", "bbx-control-panel"),
             ("L1", "worktree", "squad-isolation-runtime"),
             ("L1", "hook", "lifecycle-telemetry-hook"),
             ("L2", "pool", "codex-pool-probe"),
             ("L2", "schema", "bbx-global-schema"),
-            ("L3", "gateway", "codex-net-gateway"),
             ("L3", "guards", "unified-security-guards"),
             ("L3", "triage", "scheduled-triage-mailer"),
         ]
@@ -57,9 +55,9 @@ SAMPLE = {
         {"from": start, "to": end}
         for start, end in [
             ("capture", "pool"), ("publisher", "panel"), ("panel", "pool"),
-            ("panel", "schema"), ("publisher", "hook"), ("switcher", "gateway"),
+            ("panel", "schema"), ("publisher", "hook"),
             ("lead", "pool"), ("lead", "worktree"), ("worktree", "schema"),
-            ("worktree", "guards"), ("pool", "gateway"), ("pool", "guards"),
+            ("worktree", "guards"), ("pool", "guards"),
             ("schema", "guards"), ("hook", "guards"), ("hook", "triage"),
         ]
     ],
@@ -301,33 +299,33 @@ assert.ok(Object.values(atlas).every((value) => typeof value === 'function'));
         self.node("""
 const trace = atlas.trace(graph, 'panel');
 assert.deepEqual(Object.fromEntries(trace.up), { panel: 0, publisher: 1 });
-assert.deepEqual(Object.fromEntries(trace.down), { panel: 0, pool: 1, schema: 1, gateway: 2, guards: 2 });
+assert.deepEqual(Object.fromEntries(trace.down), { panel: 0, pool: 1, schema: 1, guards: 2 });
 assert.deepEqual(Object.fromEntries(trace.upE), { 1: 1 });
-assert.deepEqual(Object.fromEntries(trace.downE), { 2: 1, 3: 1, 10: 2, 11: 2, 12: 2 });
+assert.deepEqual(Object.fromEntries(trace.downE), { 2: 1, 3: 1, 9: 2, 10: 2 });
 assert.equal(atlas.trace(graph, 'absent').down.size, 0);
 
 graph.edges.push({ from: 'guards', to: 'panel' }, { from: 'panel', to: 'guards' });
 const cycle = atlas.trace(graph, 'panel');
 assert.equal(cycle.down.get('panel'), 0);
 assert.equal(cycle.down.get('guards'), 1);
-assert.equal(cycle.downE.get(15), 2);
-assert.equal(cycle.upE.get(15), 1);
+assert.equal(cycle.downE.get(13), 2);
+assert.equal(cycle.upE.get(13), 1);
 """)
 
     def test_corridors_count_every_crossed_layer(self):
         self.node("""
-assert.deepEqual(atlas.corridorCounts(graph), [6, 9, 7]);
-graph.edges.push({ from: 'gateway', to: 'publisher' }, { from: 'panel', to: 'hook' });
-assert.deepEqual(atlas.corridorCounts(graph), [7, 10, 8]);
+assert.deepEqual(atlas.corridorCounts(graph), [5, 8, 5]);
+graph.edges.push({ from: 'guards', to: 'publisher' }, { from: 'panel', to: 'hook' });
+assert.deepEqual(atlas.corridorCounts(graph), [6, 9, 6]);
 assert.deepEqual(atlas.corridorCounts({ layers: [], nodes: [], edges: [] }), []);
 """)
 
     def test_summary_reports_liveness_according_to_source_mode(self):
         self.node("""
 const root = makeDocument().createElement('main');
-const verified = '4 层 · 12 个存活模块 · 15 条连线 · 已自动剪除 1 条失效登记';
+const verified = '4 层 · 10 个存活模块 · 13 条连线 · 已自动剪除 1 条失效登记';
 for (const [source_mode, expected] of [
-  ['doc_only', '4 层 · 12 个文档登记（存活未核验） · 15 条连线'],
+  ['doc_only', '4 层 · 10 个文档登记（存活未核验） · 13 条连线'],
   ['hybrid', verified],
   ['code_only', verified],
 ]) {
@@ -411,20 +409,20 @@ assert.ok(wires(page.root).every((el) => /url\(#bbx-atlas-marker-\d+-base\)/.tes
 
 const pill = (label) => withClass(page.root, 'bbx-atlas-pill').find((el) => el.children[0].textContent === label);
 const panel = pill('bbx-control-panel');
-const switcher = pill('desktop-proxy-switcher');
+const capture = pill('bbx-capture');
 panel.events.get('click')({ stopPropagation() {} });
 assert.equal(panel.getAttribute('aria-pressed'), 'true');
 assert.ok(panel.classList.contains('focus'));
-assert.ok(switcher.classList.contains('dim'));
+assert.ok(capture.classList.contains('dim'));
 assert.equal(withClass(page.root, 'bbx-atlas-focus-name')[0].textContent, 'bbx-control-panel');
 assert.ok(wires(page.root).some((el) => el.classList.contains('bbx-atlas-flow')));
 assert.ok(wires(page.root).some((el) => el.getAttribute('stroke') === 'var(--success)'));
 assert.ok(wires(page.root).some((el) => el.getAttribute('stroke') === 'var(--primary)'));
 
-switcher.events.get('mouseenter')();
-assert.ok(switcher.classList.contains('focus'));
+capture.events.get('mouseenter')();
+assert.ok(capture.classList.contains('focus'));
 assert.equal(panel.getAttribute('aria-pressed'), 'true');
-switcher.events.get('mouseleave')();
+capture.events.get('mouseleave')();
 assert.ok(panel.classList.contains('focus'));
 const [shell] = withClass(page.root, 'bbx-atlas');
 shell.events.get('click')();

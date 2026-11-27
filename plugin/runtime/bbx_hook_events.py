@@ -203,7 +203,6 @@ def _map_stop_reason_to_enum_action(term_reason: str) -> str:
 
 SCRIPT_COMPONENTS = {
     "bbx.py": "worktree",
-    "codex_net_gateway.py": "codex_net_gateway",
     "publish-plugin-release.sh": "publish_release",
 }
 
