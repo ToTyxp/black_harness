@@ -893,19 +893,15 @@ def check_profile(
 
     target_mode = PROFILE_TO_MODE[profile_name]
     upstreams: List[Dict[str, Any]] = list(gw_status.get("upstreams") or [])
-    eligible = [u for u in upstreams if u.get("eligible")]
-    if target_mode == "auto":
-        if not eligible:
+    up_map = {u["name"]: u for u in upstreams}
+    upstream_name = gw_status.get("selected_bridge") if target_mode == "auto" else target_mode
+    chosen = up_map.get(upstream_name)
+    if not chosen or not chosen.get("eligible"):
+        if target_mode == "auto":
             details = "；".join(format_upstream_line(u) for u in upstreams) or "未发现可用本地代理"
             raise SwitchError(f"当前无符合新/澳（SG/AU）要求的可用通道：{details}")
-        chosen = eligible[0]
-    else:
-        matched = [u for u in eligible if u.get("name") == target_mode]
-        if not matched:
-            cur = next((u for u in upstreams if u.get("name") == target_mode), None)
-            detail = format_upstream_line(cur) if cur else f"未检测到 {target_mode} 配置"
-            raise SwitchError(f"无法锁定该通道（需满足新/澳出口且 WebSocket 可达）：{detail}")
-        chosen = matched[0]
+        detail = format_upstream_line(chosen) if chosen else f"未检测到 {target_mode} 配置"
+        raise SwitchError(f"无法锁定该通道（需满足新/澳出口且 WebSocket 可达）：{detail}")
 
     rt = runtime or MacRuntime(user_home)
     rt_snap = rt.snapshot()
@@ -1315,6 +1311,7 @@ def inspect_profiles(home: Optional[Path] = None, gw_mod: Optional[Any] = None) 
             "desktop_mode": gw_status["desktop_mode"],
             "mode_revision": gw_status["mode_revision"],
             "allow_countries": gw_status["allow_countries"],
+            "selected_bridge": gw_status.get("selected_bridge"),
         },
         "upstreams": upstreams,
         "current_proxy": current,
@@ -1324,19 +1321,18 @@ def inspect_profiles(home: Optional[Path] = None, gw_mod: Optional[Any] = None) 
     }
 
 
-def ui_list_lines(home: Optional[Path] = None, gw_mod: Optional[Any] = None) -> List[str]:
+def ui_profile_items(home: Optional[Path] = None, gw_mod: Optional[Any] = None) -> List[Tuple[str, str]]:
     info = inspect_profiles(home=home, gw_mod=gw_mod)
     cur_mode = info["gateway"]["desktop_mode"]
     up_map = {u["name"]: u for u in info["upstreams"]}
-    eligible = [u for u in info["upstreams"] if u.get("eligible")]
 
-    lines: List[str] = []
+    items: List[Tuple[str, str]] = []
     for idx, prof in enumerate(UI_PROFILES, 1):
         mode = PROFILE_TO_MODE[prof]
         active_mark = "【当前】" if cur_mode == mode else ""
         if mode == "auto":
-            if eligible:
-                best = eligible[0]
+            best = up_map.get(info["gateway"]["selected_bridge"])
+            if best and best.get("eligible"):
                 summary = f"可用 → {best['label']} {best.get('loc','')} {int(round(best['latency_ms']))}ms"
             else:
                 summary = "当前无新/澳可用通道"
@@ -1348,8 +1344,12 @@ def ui_list_lines(home: Optional[Path] = None, gw_mod: Optional[Any] = None) -> 
                 summary = f"非新/澳 ({u.get('loc','?')}) 已拦截"
             else:
                 summary = "当前不可用"
-        lines.append(f"{idx}. {NAMES[prof]} {active_mark}· {summary}")
-    return lines
+        items.append((prof, f"{idx}. {NAMES[prof]} {active_mark}· {summary}"))
+    return items
+
+
+def ui_list_lines(home: Optional[Path] = None, gw_mod: Optional[Any] = None) -> List[str]:
+    return [label for _, label in ui_profile_items(home=home, gw_mod=gw_mod)]
 
 
 def profile_text(checked: Dict[str, Any]) -> str:
@@ -1409,6 +1409,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     insp = subs.add_parser("inspect", help="Inspect gateway & SG/AU upstream status; no config writes.")
     insp.add_argument("--ui", action="store_true", help=argparse.SUPPRESS)
+    insp.add_argument("--with-ids", action="store_true", help=argparse.SUPPRESS)
 
     subs.add_parser("diagnostics", help="Read last redacted apply diagnostics.")
 
@@ -1426,9 +1427,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "inspect":
+            if args.with_ids and not args.ui:
+                insp.error("--with-ids requires --ui")
             if args.ui:
-                for line in ui_list_lines():
-                    print(line)
+                if args.with_ids:
+                    for profile_id, label in ui_profile_items():
+                        print(f"{profile_id}\t{label}")
+                else:
+                    for line in ui_list_lines():
+                        print(line)
                 return 0
             result: Dict[str, Any] = inspect_profiles()
         elif args.command == "diagnostics":

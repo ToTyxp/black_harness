@@ -11,6 +11,7 @@ import ctypes
 import errno
 import hashlib
 import inspect
+import io
 import json
 import os
 from pathlib import Path
@@ -64,6 +65,21 @@ class SpliceWriter(DummyWriter):
 
 class TestDesktopSwitcherInstaller(unittest.TestCase):
     script = REPO_ROOT / "scripts" / "install-desktop-switcher.sh"
+
+    def test_applescript_uses_stable_profile_id_for_both_commands(self) -> None:
+        source = (REPO_ROOT / "plugin/switcher/main.applescript").read_text(encoding="utf-8")
+        self.assertIn('inspect --ui --with-ids', source)
+        self.assertIn("text item delimiters to tab", source)
+        self.assertIn("set end of profileIds to item 1 of profileFields", source)
+        self.assertIn("set end of profileLabels to item 2 of profileFields", source)
+        self.assertIn("choose from list profileLabels", source)
+        self.assertIn("if item profileIndex of profileLabels is pickedText then", source)
+        self.assertIn("set profileName to item profileIndex of profileIds", source)
+        self.assertIn("if profileName is missing value then error", source)
+        for command in ("check", "dispatch"):
+            self.assertIn(f'" {command} --profile " & quoted form of profileName', source)
+        self.assertNotIn("starts with", source)
+        self.assertNotIn('"gateway_auto"', source)
 
     def test_rejects_invalid_arguments_before_touching_target(self) -> None:
         # A well-formed SHA that cannot reach the compiler even if parsing regresses.
@@ -808,13 +824,15 @@ class TestSwitcherTransactions(unittest.TestCase):
 
     def _gateway_status(self, *_args, **_kwargs):
         mode = self.gateway_status["desktop_mode"]
-        candidates = sorted(self.online) if mode == "auto" else [mode] if mode in self.online else []
+        bridge_candidates = sorted(self.online)
+        desktop_candidates = bridge_candidates if mode == "auto" else [mode] if mode in self.online else []
         return {
             **self.gateway_status,
-            "selected_desktop": candidates[0] if candidates else None,
+            "selected_bridge": bridge_candidates[0] if bridge_candidates else None,
+            "selected_desktop": desktop_candidates[0] if desktop_candidates else None,
             "upstreams": [
-                {"name": name, "eligible": name in self.online, "loc": "SG"}
-                for name in ("xingyun", "clash")
+                {"name": name, "label": label, "eligible": name in self.online, "loc": "SG", "latency_ms": latency}
+                for name, label, latency in (("xingyun", "星云", 30.0), ("clash", "Clash", 20.0))
             ],
         }
 
@@ -853,6 +871,44 @@ class TestSwitcherTransactions(unittest.TestCase):
         vals = gw.clean_gateway_proxy_env(gw.LOOPBACK_IPV4, defaults.DEFAULT_DESKTOP_PORT)
         self.old_daemon_values = self.old_desktop_values = vals
         self.env.write_bytes(sw.serialize_env(self.original, vals))
+
+    def test_auto_preview_and_check_follow_bridge_selection(self):
+        self.gateway_status["desktop_mode"] = "xingyun"
+        info = self._inspect()
+        self.assertEqual(info["gateway"]["selected_bridge"], "clash")
+        self.assertEqual(info["upstreams"][0]["name"], "xingyun")
+        items = sw.ui_profile_items(home=self.home, gw_mod=self.gateway)
+        self.assertEqual([profile_id for profile_id, _ in items], list(sw.UI_PROFILES))
+        labels = dict(items)
+        self.assertIn("→ Clash SG 20ms", labels["gateway_auto"])
+        self.assertIn("【当前】· 出口 SG · 30ms", labels["gateway_xingyun"])
+        self.assertIn("· 出口 SG · 20ms", labels["gateway_clash"])
+        auto = sw.check_profile("gateway_auto", home=self.home, runtime=self.runtime, gw_mod=self.gateway)
+        self.assertEqual(auto["chosen_upstream"]["name"], "clash")
+        self.assertEqual(self._check()["chosen_upstream"]["name"], "xingyun")
+
+    def test_auto_does_not_fall_back_when_bridge_selection_is_unusable(self):
+        self.online = {"xingyun"}
+        for selected in (None, "unknown", "clash"):
+            with self.subTest(selected=selected):
+                self.gateway.control_rpc.side_effect = lambda *args, **kwargs: {
+                    **self._rpc(*args, **kwargs), "selected_bridge": selected,
+                }
+                labels = dict(sw.ui_profile_items(home=self.home, gw_mod=self.gateway))
+                self.assertIn("当前无新/澳可用通道", labels["gateway_auto"])
+                with self.assertRaises(sw.SwitchError):
+                    sw.check_profile("gateway_auto", home=self.home, runtime=self.runtime, gw_mod=self.gateway)
+
+    def test_inspect_cli_adds_tab_separated_ids_only_when_requested(self):
+        items = sw.ui_profile_items(home=self.home, gw_mod=self.gateway)
+        labels = [label for _, label in items]
+        self.assertEqual(sw.ui_list_lines(home=self.home, gw_mod=self.gateway), labels)
+        expected_rows = [f"{profile_id}\t{label}" for profile_id, label in items]
+        with patch.object(sw, "inspect_profiles", return_value=self._inspect()):
+            for extra_args, expected in (([], labels), (["--with-ids"], expected_rows)):
+                with self.subTest(extra_args=extra_args), patch("sys.stdout", new_callable=io.StringIO) as output:
+                    self.assertEqual(sw.main(["inspect", "--ui", *extra_args]), 0)
+                    self.assertEqual(output.getvalue().splitlines(), expected)
 
     def test_check_and_apply_share_gateway_proxy_values(self):
         port = self.gateway_status["desktop_port"]
