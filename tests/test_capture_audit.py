@@ -69,9 +69,10 @@ def ledger_rows():
         receipt = {"state": "completed", "summary": "Fixture passed", "assumptions": []}
         audit = {"ok": True, "pinned_oid": oid, "full_commits": [oid], "delta_commits": [oid],
                  "touched_paths": [f"src/{slice_id}.py"]}
-        yield {"type": "round_finished", **start, "ok": True, "head_sha": oid,
+        yield {"type": "round_finished", "slice_id": slice_id, "round_id": "r1", "backend": "codex",
+               "ok": True, "head_sha": oid,
                "worker_state": "completed", "worker_receipt": receipt,
-               "turn": {"ok": True, "exit_code": 0, "worker_state": "completed", "raw_text": json.dumps(receipt)},
+               "turn": {"ok": True, "exit_code": 0}, "metrics": {},
                "audit": audit, "pinned_oid": oid, "fence_ok": True,
                "touched_paths": audit["touched_paths"], "full_commits": audit["full_commits"],
                "verify": {"ok": True, "exit_code": 0, "vacuous": False, "command": spec["verify_cmd"]}}
@@ -262,7 +263,7 @@ class CaptureAuditTest(unittest.TestCase):
             ("G3.3", lambda: self.row("publish_release")["rules_files"].append("EXTRA.md")),
             ("G4.1", lambda: replace_rpc(4, "rpc_out", lambda row: row.update(thread_id="worker"))),
             ("G4.2", lambda: self.ledger("round_started", "docs")["spec"].update(verify_cmd="false")),
-            ("G4.2", lambda: self.ledger("round_finished", "docs")["worker_receipt"].update(summary="edited")),
+            ("G4.2", lambda: self.ledger("round_finished", "docs")["worker_receipt"].update(summary=0)),
             ("G4.2", lambda: self.ledger("round_finished", "docs")["verify"].update(vacuous=True)),
             ("G4.2", lambda: self.ledger("round_finished", "docs")["audit"].update(delta_commits=[])),
             ("G4.2", lambda: self.row("slice_staged").update(staged_oid=HEAD)),
@@ -334,31 +335,61 @@ class CaptureAuditTest(unittest.TestCase):
         report, code = audit_bundle(self.bundle)
         self.assertEqual((report["mode"], code), ("rehearsal_offline", 0))
 
-    def test_bundle_separate_event_and_artifact_sources(self):
+    def archive_alpha_run(self):
         events = [row["payload"] for row in self.rows if row["event"] == "ledger_event"]
-        self.rows = [row for row in self.rows if row["event"] not in {"ledger_event", "gateway_evict_check"}]
-        directory = self.bundle / "artifacts" / "runs"
-        directory.mkdir(parents=True)
-        write_jsonl(directory / "alpha.jsonl", events)
-        write_jsonl(self.bundle / "gateway.jsonl", [{"event": "gateway_evict_check", "observed": "connection_reset"}])
-        self.manifest.update(artifacts_dir="artifacts", gateway_log="gateway.jsonl")
-        _, code = self.run_bundle()
-        self.assertEqual(code, 0)
-
-    def test_archived_compact_rounds_and_landing_replay_ignore_crash_tail(self):
-        events = [deepcopy(row["payload"]) for row in self.rows if row["event"] == "ledger_event"]
         self.rows = [row for row in self.rows if row["event"] != "ledger_event"]
-        for event in events:
-            if event["type"] == "round_finished":
-                for key in ("spec", "spec_version", "expected_head_sha", "tier", "continuation"):
-                    event.pop(key)
-                event["turn"] = {"ok": True, "exit_code": 0}
-                event["metrics"] = {}
-        events.insert(-2, {**events[-2], "current_tip": DOCS})
         directory = self.bundle / "artifacts" / "runs"
         directory.mkdir(parents=True)
         self.manifest["artifacts_dir"] = "artifacts"
         path = directory / "alpha.jsonl"
+        write_jsonl(path, events)
+        return path
+
+    def test_bundle_separate_event_and_artifact_sources(self):
+        self.archive_alpha_run()
+        self.rows = [row for row in self.rows if row["event"] != "gateway_evict_check"]
+        write_jsonl(self.bundle / "gateway.jsonl", [{"event": "gateway_evict_check", "observed": "connection_reset"}])
+        self.manifest["gateway_log"] = "gateway.jsonl"
+        _, code = self.run_bundle()
+        self.assertEqual(code, 0)
+
+    def test_each_successful_run_requires_its_own_archived_ledger(self):
+        alpha = self.archive_alpha_run()
+        beta = {"event": "bbx_run", "payload": {**self.row("bbx_run"), "run_id": "beta"}}
+        self.rows.append(beta)
+        rules, code = self.run_bundle()
+        self.assertEqual((rules["G4.2"]["status"], code), (INSUFFICIENT, 2))
+        self.assertIn({"seq": beta["seq"]}, rules["G4.2"]["refs"])
+
+        beta_rows = [{**event, "run_id": "beta"} for event in read_jsonl(alpha)]
+        beta_path = alpha.with_name("beta.jsonl")
+        write_jsonl(beta_path, beta_rows)
+        self.assertEqual(self.run_bundle()[0]["G4.2"]["status"], PASS)
+
+        finished = next(event for event in beta_rows if event["type"] == "round_finished")
+        finished["verify"]["command"] = "false"
+        write_jsonl(beta_path, beta_rows)
+        rules, code = self.run_bundle()
+        self.assertEqual((rules["G4.2"]["status"], code), (FAIL, 1))
+        self.assertIn({"artifact": "runs/beta.jsonl", "line": beta_rows.index(finished) + 1}, rules["G4.2"]["refs"])
+
+    def test_expanded_round_receipt_matches_raw_text(self):
+        started = self.ledger("round_started", "docs")
+        finished = self.ledger("round_finished", "docs")
+        finished.update(deepcopy(started), type="round_finished")
+        receipt = finished["worker_receipt"]
+        finished["turn"].update(worker_state=receipt["state"], raw_text=json.dumps(receipt))
+        self.assertEqual(self.run_bundle()[0]["G4.2"]["status"], PASS)
+
+        receipt["summary"] = "Contradicts the original receipt"
+        rules, code = self.run_bundle()
+        self.assertEqual((rules["G4.2"]["status"], code), (FAIL, 1))
+        self.assertIn("原回执不一致", rules["G4.2"]["reason"])
+
+    def test_archived_compact_rounds_and_landing_replay_ignore_crash_tail(self):
+        path = self.archive_alpha_run()
+        events = read_jsonl(path)
+        events.insert(-2, {**events[-2], "current_tip": DOCS})
         write_jsonl(path, events)
         complete = path.read_bytes()
         tail = b'{"type":"run_abandoned","run_id":"alpha"}'

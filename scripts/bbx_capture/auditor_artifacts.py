@@ -215,12 +215,15 @@ def archived(ev, check):
                 check.cover(key, frames)
 
     for frame in ev.get("batch_init", "bbx_run", "slice_staged", "batch_landed"):
-        if frame.event == "bbx_run" and frame.data.get("exit_code") != 0:
+        code = frame.data.get("exit_code")
+        if frame.event == "bbx_run" and (type(code) is not int or code != 0):
             continue
         run_id = frame.data.get("run_id")
-        if not isinstance(run_id, str) or run_id not in validated:
-            if frame.event in {"slice_staged", "batch_landed"}:
+        if not isinstance(run_id, str) or run_id not in ledgers:
+            if frame.event != "batch_init":
                 check.need(key, [frame])
+            continue
+        if run_id not in validated:
             continue
         run, verified, staged, landed = validated[run_id]
         if frame.event == "batch_init":
@@ -238,3 +241,5 @@ def archived(ev, check):
             matches = landed and frame.data.get("landed_oid") == landed["landed_oid"]
         if not matches:
             check.fail("命令结果的轮次或 OID 与 V9 账本不一致", [frame, *ledgers[run_id]])
+        elif frame.event == "bbx_run":
+            check.cover(key, [frame, *ledgers[run_id]])
