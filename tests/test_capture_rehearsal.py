@@ -227,6 +227,22 @@ class TestIsolation(unittest.TestCase):
         self.assertFalse(changed["logs_clean"])
         self.assertFalse(changed["codex_env_clean"])
 
+    def test_host_fingerprint_ignores_new_utc_event_file_with_only_active_brain_events(self):
+        events = self.host / ".gemini-codex-runs" / "logs" / "events"
+        events.mkdir(parents=True)
+        (events / "2026-01-01.jsonl").write_text('{"event_id": "previous"}\n', encoding="utf-8")
+        before = fingerprint_host(self.host)
+
+        event_file = events / "2026-01-02.jsonl"
+        active = self.host / ".gemini" / "antigravity" / "brain" / "active" / "steps.jsonl"
+        event_file.write_text(json.dumps({"local_only": {"transcript_path": str(active)}}) + "\n",
+                              encoding="utf-8")
+        self.assertIs(pollution_evidence(before, fingerprint_host(self.host))["clean"], True)
+
+        with event_file.open("a", encoding="utf-8") as stream:
+            stream.write('{"event_id": "added"}\n')
+        self.assertIs(pollution_evidence(before, fingerprint_host(self.host))["logs_clean"], False)
+
     def test_unreadable_host_fails_before_provisioning(self):
         with patch.object(rehearsal, "fingerprint_host", side_effect=PermissionError), \
                 patch.object(Sandbox, "create") as create:

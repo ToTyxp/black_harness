@@ -45,7 +45,7 @@ def _logs_fingerprint(home):
             path = Path(directory) / name
             rel = path.relative_to(root)
             if rel.parts[0] == "events" and path.suffix == ".jsonl" and path.is_file():
-                result.update(f"EVENTS:{rel}\n".encode())
+                included_identity = False
                 with path.open("rb") as stream:
                     for line in stream:
                         try:
@@ -55,6 +55,9 @@ def _logs_fingerprint(home):
                             transcript = ""
                         if transcript.startswith(brain_prefix):
                             continue
+                        if not included_identity:
+                            result.update(f"EVENTS:{rel}\n".encode())
+                            included_identity = True
                         result.update(line)
             else:
                 metadata = path.lstat()
