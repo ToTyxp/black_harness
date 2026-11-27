@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import time
 from urllib.parse import unquote, urlparse
 from uuid import uuid4
 
@@ -359,7 +360,16 @@ def _intent_state():
     config.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = config / "intent_source_state.json"
     with _open_regular(config / ".intent_source_state.lock", os.O_CREAT | os.O_RDWR) as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        deadline = time.monotonic() + 0.5
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(0.01, remaining))
         try:
             state = json.loads(_read_local_bytes(path, 2**21))
         except (FileNotFoundError, ValueError, RecursionError):

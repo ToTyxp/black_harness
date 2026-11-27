@@ -816,6 +816,35 @@ class TestHookIntentAndMergeTelemetry(Scratch, unittest.TestCase):
         self.create(instance=self.instance)
         self.assertFalse(self.sidecar.exists())
 
+    def test_confirmation_and_withdrawal_survive_intent_state_lock_contention(self):
+        config = Path(os.environ["CODEX_BLACKBOX_CONFIG_DIR"])
+        payload = {"conversationId": "coordinator-session", "lastUserInput": "Proceed"}
+        key = plugin_hook._intent_session_key(payload)
+        for approved in (True, False):
+            with self.subTest(approved=approved), lock_file(config / ".intent_source_state.lock") as held:
+                clock = Mock(monotonic=Mock(return_value=0), sleep=Mock(side_effect=lambda _: held.close()))
+                with patch.object(plugin_hook, "time", clock):
+                    plugin_hook._capture_intent_source({**payload, "userConfirmation": approved}, str(self.root))
+                clock.sleep.assert_called_once()
+                record = json.loads((config / "intent_source_state.json").read_text())[key]
+                if approved:
+                    self.assertEqual(record["kind"], "user_confirmed")
+                else:
+                    self.assertTrue(record["withdrawn"])
+        self.create(instance=self.instance, lastUserInput=None)
+        self.assertFalse(self.sidecar.exists())
+
+    def test_intent_state_lock_retry_stops_at_deadline(self):
+        config = Path(os.environ["CODEX_BLACKBOX_CONFIG_DIR"])
+        clock = Mock(monotonic=Mock(side_effect=[10.0, 10.25, 10.5]), sleep=Mock())
+        with (lock_file(config / ".intent_source_state.lock"),
+              patch.object(plugin_hook, "time", clock),
+              self.assertRaises(BlockingIOError)):
+            with plugin_hook._intent_state():
+                self.fail("State opened while the lock was held")
+        clock.sleep.assert_called_once()
+        self.assertFalse((config / "intent_source_state.json").exists())
+
     def test_transcript_planning_turn_stops_search_for_older_approval(self):
         transcript = self.root / "planning.jsonl"
         turns = [{"type": "USER_INPUT", "content": content}
