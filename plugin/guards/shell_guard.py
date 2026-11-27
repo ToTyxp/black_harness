@@ -222,7 +222,39 @@ def extract_script_command(cmd: str, script_names) -> list[str]:
     return [name, *argv[1:]] if name in script_names else []
 
 
+def _strip_shell_line_continuations(source: str) -> str:
+    """Erase unquoted or double-quoted shell backslash-newline continuations."""
+    if "\\\n" not in source:
+        return source
+    out: list[str] = []
+    quote: str | None = None
+    index = 0
+    length = len(source)
+    while index < length:
+        char = source[index]
+        if quote == "'":
+            out.append(char)
+            if char == "'":
+                quote = None
+            index += 1
+        elif char == "\\" and index + 1 < length:
+            if source[index + 1] == "\n":
+                index += 2
+                continue
+            out.append(source[index:index + 2])
+            index += 2
+        else:
+            if quote is None and char in ("'", '"'):
+                quote = char
+            elif quote == '"' and char == '"':
+                quote = None
+            out.append(char)
+            index += 1
+    return "".join(out)
+
+
 def _literal_words(source, home):
+    source = _strip_shell_line_continuations(source)
     if re.search(r"[\x00-\x08\x0a-\x1f\x7f]", source):
         return []
     words = []

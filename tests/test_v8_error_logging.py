@@ -557,31 +557,53 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
             {"decision": "allow"},
         )
 
-        # Tail anchor merge-main completion re-locks the session even though transcript has older Proceed.
+        # Tail anchor merge-main completion re-locks the session even though transcript or the
+        # same turn still carries Proceed / userConfirmation.
         self.hook(
             "PostToolUse", "run_command",
             {"CommandLine": f"{prefix} merge-main . feat/demo {'a' * 40}"},
-            identity="确认合并", exitCode=0, toolResponse={"exitCode": 0, "stdout": "{}"}, **session,
+            identity="Proceed", exitCode=0, toolResponse={"exitCode": 0, "stdout": "{}"}, **session,
         )
+        for follow_identity, follow_conf in (
+            (None, None), ("顺便看看文档", None), ("Proceed", None), ("Proceed", {"approved": True}),
+        ):
+            extra = {"userConfirmation": follow_conf} if follow_conf is not None else {}
+            self.assertEqual(
+                self.hook("PreToolUse", "ask_question", questions, identity=follow_identity, **extra, **session),
+                {"decision": "allow"},
+            )
+
+        # A fresh next turn's PreInvocation clears the same-turn merge lock.
+        self.hook("PreInvocation", identity="Proceed", **session)
+        self.assertEqual(
+            self.hook("PreToolUse", "ask_question", questions, identity=None, **session)["decision"],
+            "deny",
+        )
+        self.hook("PreInvocation", identity="先别执行", **session)
         self.assertEqual(
             self.hook("PreToolUse", "ask_question", questions, identity=None, **session),
             {"decision": "allow"},
         )
-        self.assertEqual(
-            self.hook("PreToolUse", "ask_question", questions, identity="顺便看看文档", **session),
-            {"decision": "allow"},
-        )
 
-        # Explicit BBX squad execution (e.g., child-create / batch-init) unlocks mid-execution auto-adoption.
+        # Backslash-continued multiline BBX squad commands unlock mid-execution auto-adoption,
+        # while bare newline or escaped-backslash newline never parse as trusted BBX commands.
+        multiline_init = (
+            f"{prefix} batch-init . \\\n"
+            "  --branch feat/demo \\\n"
+            "  --goal 'demo (2 items)' \\\n"
+            "  --slices-file slices.json"
+        )
         self.hook(
             "PostToolUse", "run_command",
-            {"CommandLine": f"{prefix} child-create . feat/demo"},
+            {"CommandLine": multiline_init},
             identity="开始编队", exitCode=0, toolResponse={"exitCode": 0, "stdout": "{}"}, **session,
         )
         self.assertEqual(
             self.hook("PreToolUse", "ask_question", questions, identity="继续执行", **session)["decision"],
             "deny",
         )
+        self.assertEqual(plugin_hook.trusted_bbx_argv(f"{prefix} batch-init .\nrm -rf /", str(self.root)), [])
+        self.assertEqual(plugin_hook.trusted_bbx_argv(f"{prefix} batch-init . \\\\\nrm -rf /", str(self.root)), [])
 
         # Re-entering /plan locks the session again.
         self.hook("PreInvocation", identity="/plan 规划下一阶段", **session)
@@ -589,6 +611,25 @@ class TestAutopilotHooks(Scratch, unittest.TestCase):
             self.hook("PreToolUse", "ask_question", questions, identity="回答澄清问题", **session),
             {"decision": "allow"},
         )
+
+        # Natural Chinese approval phrases unlock, while discussion/question variants stay locked.
+        for phrase, expect_decision in (
+            ("直接开始吧", "deny"),
+            ("批准按当前方案启动 Codex 编队", "deny"),
+            ("批准按当前 3 切片方案与验测命令启动 Codex 编队", "deny"),
+            ("开始讨论吧", "allow"),
+            ("批准按当前方案启动 Codex 编队？", "allow"),
+        ):
+            with self.subTest(chinese_phrase=phrase):
+                cid = f"conv-zh-{abs(hash(phrase))}"
+                zh_transcript = self.root / f"{cid}.jsonl"
+                zh_transcript.write_text(json.dumps({"type": "USER_INPUT", "content": phrase}) + "\n", encoding="utf-8")
+                zh_session = {"conversationId": cid, "transcriptPath": str(zh_transcript)}
+                self.hook("PreInvocation", identity=phrase, **zh_session)
+                self.assertEqual(
+                    self.hook("PreToolUse", "ask_question", questions, identity=None, **zh_session)["decision"],
+                    expect_decision,
+                )
 
         # Native artifact approval in transcript unlocks a fresh session.
         plan = self.root / "implementation_plan.md"

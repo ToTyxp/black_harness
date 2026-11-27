@@ -110,22 +110,29 @@ def _pre_invocation_paths() -> tuple[str, str, str]:
     )
 
 
-def _parse_session_entry(value: object) -> tuple[bool | str, bool | None] | None:
+def _parse_session_entry(value: object) -> tuple[bool | str, bool | None, bool] | None:
     if isinstance(value, bool) or value == PRE_INVOCATION_PAUSED:
-        return value, None
+        return value, None, False
     if isinstance(value, dict):
         prompt = value.get("prompt", False)
         exec_unlocked = value.get("exec_unlocked")
+        merge_locked = value.get("merge_locked", False)
         if ((isinstance(prompt, bool) or prompt == PRE_INVOCATION_PAUSED)
-                and (exec_unlocked is None or isinstance(exec_unlocked, bool))):
-            return prompt, exec_unlocked
+                and (exec_unlocked is None or isinstance(exec_unlocked, bool))
+                and isinstance(merge_locked, bool)):
+            return prompt, exec_unlocked, merge_locked
     return None
 
 
-def _encode_session_entry(prompt: bool | str, exec_unlocked: bool | None) -> bool | str | dict:
-    if exec_unlocked is None:
+def _encode_session_entry(
+    prompt: bool | str, exec_unlocked: bool | None, *, merge_locked: bool = False,
+) -> bool | str | dict:
+    if exec_unlocked is None and not merge_locked:
         return prompt
-    return {"prompt": prompt, "exec_unlocked": exec_unlocked}
+    entry: dict[str, bool | str | None] = {"prompt": prompt, "exec_unlocked": exec_unlocked}
+    if merge_locked:
+        entry["merge_locked"] = True
+    return entry
 
 
 def _read_pre_invocation_state(path: str) -> dict[str, bool | str | dict]:
@@ -152,11 +159,11 @@ def _record_pre_invocation_state(
         with os.fdopen(lock_fd, "r+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             state = _read_pre_invocation_state(path)
-            parsed = _parse_session_entry(state[session_key]) if session_key in state else (False, None)
-            previous, prev_exec = parsed if parsed is not None else (False, None)
+            parsed = _parse_session_entry(state[session_key]) if session_key in state else (False, None, False)
+            previous, prev_exec, _ = parsed if parsed is not None else (False, None, False)
             current_prompt = PRE_INVOCATION_PAUSED if paused and previous else autopilot
             current_exec = prev_exec if exec_signal is None else exec_signal
-            entry = _encode_session_entry(current_prompt, current_exec)
+            entry = _encode_session_entry(current_prompt, current_exec, merge_locked=False)
             if (session_key in state and state[session_key] == entry
                     and len(state) <= PRE_INVOCATION_STATE_LIMIT
                     and next(reversed(state), None) == session_key):
@@ -171,21 +178,21 @@ def _record_pre_invocation_state(
     return previous
 
 
-def _read_session_exec_unlocked(session_key: str) -> bool | None:
+def _read_session_exec_state(session_key: str) -> tuple[bool | None, bool]:
     if not session_key:
-        return None
+        return None, False
     try:
         _, path, _ = _pre_invocation_paths()
         state = _read_pre_invocation_state(path)
         if session_key not in state:
-            return None
+            return None, False
         parsed = _parse_session_entry(state[session_key])
-        return parsed[1] if parsed is not None else None
+        return (parsed[1], parsed[2]) if parsed is not None else (None, False)
     except (OSError, ValueError):
-        return None
+        return None, False
 
 
-def _set_session_exec_unlocked(session_key: str, unlocked: bool) -> None:
+def _set_session_exec_unlocked(session_key: str, unlocked: bool, *, merge_locked: bool = False) -> None:
     if not session_key:
         return
     try:
@@ -195,10 +202,11 @@ def _set_session_exec_unlocked(session_key: str, unlocked: bool) -> None:
         with os.fdopen(lock_fd, "r+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             state = _read_pre_invocation_state(path)
-            parsed = _parse_session_entry(state[session_key]) if session_key in state else (False, None)
-            prompt, prev_exec = parsed if parsed is not None else (False, None)
-            entry = _encode_session_entry(prompt, unlocked)
-            if (prev_exec is unlocked and session_key in state and state[session_key] == entry
+            parsed = _parse_session_entry(state[session_key]) if session_key in state else (False, None, False)
+            prompt, prev_exec, prev_merge_locked = parsed if parsed is not None else (False, None, False)
+            entry = _encode_session_entry(prompt, unlocked, merge_locked=merge_locked)
+            if (prev_exec is unlocked and prev_merge_locked is merge_locked
+                    and session_key in state and state[session_key] == entry
                     and len(state) <= PRE_INVOCATION_STATE_LIMIT
                     and next(reversed(state), None) == session_key):
                 return
@@ -471,7 +479,9 @@ def _turn_exec_signal(payload: dict, cwd: str, *, allow_transcript: bool) -> boo
 
 def _is_autopilot_execution_unlocked(payload: dict, cwd: str) -> bool:
     session_key = _session_key(payload)
-    persisted = _read_session_exec_unlocked(session_key) if session_key else None
+    persisted, merge_locked = _read_session_exec_state(session_key) if session_key else (None, False)
+    if merge_locked:
+        return False
     signal = _turn_exec_signal(payload, cwd, allow_transcript=(persisted is None))
     if signal is not None:
         return signal
@@ -751,9 +761,9 @@ def handle_post_tool_use(payload: dict) -> None:
         subcmd = argv[1] if len(argv) >= 2 else ""
         if session_key := _session_key(payload):
             if subcmd in BBX_EXEC_UNLOCK_SUBCMDS:
-                _set_session_exec_unlocked(session_key, True)
+                _set_session_exec_unlocked(session_key, True, merge_locked=False)
             elif subcmd == "merge-main":
-                _set_session_exec_unlocked(session_key, False)
+                _set_session_exec_unlocked(session_key, False, merge_locked=True)
         if act in ("child_create", "batch_init", "child_merge"):
             try:
                 merge_telemetry = _observe_bbx_result(payload, command, raw_cwd, response) or None
