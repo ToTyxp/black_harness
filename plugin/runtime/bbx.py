@@ -36,7 +36,7 @@ from bbx_schema import (
     acquire_shared_locks, get_workspace_state, require_direct_branch, set_workspace_autopilot,
 )
 from guards import defaults
-from guards.bbx_cli_spec import build_bbx_parser
+from guards.bbx_cli_spec import BBX_REVIEW_MODES, build_bbx_parser
 from guards.git_fence import _is_ancestor as _git_is_ancestor
 
 _WORKER_RULES = Path(__file__).resolve().parent / "prompts" / "WORKER_AGENTS.md"
@@ -914,6 +914,8 @@ def _write_review_ref(repo, target, instance_id, head, mode, result, prompt, out
 
 
 def _review(args):
+    if args.mode not in BBX_REVIEW_MODES:
+        raise CommandError("arguments", "INVALID_ARGUMENTS", "Unsupported review mode")
     repo = Path(os.fsdecode(_review_git(args.repo, "rev-parse", "--show-toplevel")).removesuffix("\n"))
     prompt = Path(args.prompt).expanduser().read_text(encoding="utf-8")
     out = Path(args.out).expanduser().resolve() if args.out else None
@@ -1032,6 +1034,12 @@ def _autopilot(args):
     return set_workspace_autopilot(str(args.repo), {"on": True, "off": False, "toggle": None}[args.state])
 
 
+def _patrol(args):
+    from bbx_patrol import handle_cli
+
+    return handle_cli(args)
+
+
 def _parser():
     return build_bbx_parser(JsonParser, {
         "child-create": _child_create,
@@ -1044,6 +1052,7 @@ def _parser():
         "merge-main": _merge_main,
         "review": _review,
         "atlas": _atlas,
+        "patrol": _patrol,
         "autopilot": _autopilot,
         "probe": lambda args: probe_backend(args.backend, include_stats=args.stats),
         "status": _status,

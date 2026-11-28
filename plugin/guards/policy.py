@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 from typing import Optional, Tuple
 
+from .bbx_cli_spec import validate_patrol_options
 from .defaults import (
     DEFAULT_WORKSPACE_AUTOPILOT, DEFAULT_WORKSPACE_PAUSED, resolve_entry_autopilot, resolve_entry_paused,
 )
@@ -39,6 +40,21 @@ BBX_READ_ONLY_SUBCMDS = frozenset({"status", "probe", "gc", "atlas"})
 BBX_INSTALLED_PLUGIN = "~/.gemini/config/plugins/codex-blackbox"
 MOTHER_REPO_MARKER = os.path.join("scripts", "publish-plugin-release.sh")
 REVIEW_SANDBOX_PREFIX = "bbx-review-"
+
+
+def patrol_command_access(subcommand, action, flags):
+    """Return the access policy for a parsed patrol command."""
+    if subcommand != "patrol" or flags is None:
+        return None
+    try:
+        validate_patrol_options(action, flags)
+    except ValueError:
+        return None
+    if action == "publish":
+        return "confirmation"
+    if action in {"list", "show"} or (action == "schedule" and "--status" in flags):
+        return "read"
+    return "coordinator"
 
 
 def review_sandbox_cwd(cwd):

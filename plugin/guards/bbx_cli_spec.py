@@ -34,6 +34,12 @@ class SubcommandSpec:
     options: Tuple[OptionSpec, ...] = ()
 
 
+BBX_REVIEW_MODES = ("reviewer", "plan-audit")
+PATROL_ACTIONS = ("run", "list", "show", "dismiss", "publish", "handoff", "schedule")
+PATROL_ISSUE_STATUSES = ("VERIFIED_DRAFT", "TRIAGED", "PUBLISHED", "CLOSED")
+PATROL_SCHEDULE_FLAGS = frozenset({"--status", "--enable", "--disable"})
+
+
 BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
     "child-create": SubcommandSpec("child-create", positionals=(("branch", True),)),
     "batch-init": SubcommandSpec(
@@ -89,7 +95,7 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
         options=(
             OptionSpec("--prompt", required=True, file_operand=True),
             OptionSpec("--out", file_operand=True),
-            OptionSpec("--mode", default="reviewer"),
+            OptionSpec("--mode", default="reviewer", choices=BBX_REVIEW_MODES),
             OptionSpec("--effort"),
             OptionSpec("--model"),
             OptionSpec("--session"),
@@ -104,6 +110,26 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--refresh", takes_value=False),
             OptionSpec("--json", dest="as_json", takes_value=False),
             OptionSpec("--out", file_operand=True),
+        ),
+    ),
+    "patrol": SubcommandSpec(
+        "patrol",
+        positionals=(("action", True),),
+        options=(
+            OptionSpec("--focus"),
+            OptionSpec("--effort"),
+            OptionSpec("--model"),
+            OptionSpec("--scheduled", takes_value=False),
+            OptionSpec("--issue"),
+            OptionSpec("--reason"),
+            OptionSpec("--note"),
+            OptionSpec("--github-repo"),
+            OptionSpec("--ttl-days"),
+            OptionSpec("--status", takes_value=False),
+            OptionSpec("--enable", takes_value=False),
+            OptionSpec("--disable", takes_value=False),
+            OptionSpec("--calendar"),
+            OptionSpec("--json", dest="as_json", takes_value=False),
         ),
     ),
     "autopilot": SubcommandSpec(
@@ -130,6 +156,37 @@ BBX_FILE_OPTIONS = frozenset(
 _NEGATIVE_NUMBER_MATCHER = ArgumentParser(add_help=False)._negative_number_matcher
 
 
+def validate_patrol_options(action, options):
+    """Validate the action and its explicit flags for the runtime and guards."""
+    permitted = {
+        "run": {"--focus", "--effort", "--model", "--scheduled"},
+        "list": {"--status"},
+        "show": {"--issue"},
+        "dismiss": {"--issue", "--reason", "--note", "--ttl-days"},
+        "publish": {"--issue", "--github-repo"},
+        "handoff": {"--issue", "--note"},
+        "schedule": PATROL_SCHEDULE_FLAGS | {"--calendar"},
+    }
+    if action not in permitted or options.keys() - permitted[action] - {"--json"}:
+        raise ValueError("Invalid patrol action or options")
+    required = {
+        "show": ("--issue",), "dismiss": ("--issue", "--reason"),
+        "publish": ("--issue", "--github-repo"), "handoff": ("--issue",),
+    }
+    for flag in required.get(action, ()):
+        if not (options.get(flag) or "").strip():
+            raise ValueError(f"Patrol {action} requires {flag}")
+    if options.get("--status") and (action != "list" or options["--status"] not in PATROL_ISSUE_STATUSES):
+        raise ValueError("Issue status filtering is available on patrol list")
+    if action == "schedule":
+        if len(PATROL_SCHEDULE_FLAGS & options.keys()) != 1:
+            raise ValueError("Patrol schedule requires one of --status, --enable, or --disable")
+        if ("--enable" in options) != ("--calendar" in options) or (
+            "--calendar" in options and not options["--calendar"].strip()
+        ):
+            raise ValueError("Use --calendar with --enable")
+
+
 def is_bbx_help_argv(argv: Sequence[str]) -> bool:
     """Recognize top-level help or help for a known BBX subcommand."""
     return (
@@ -148,6 +205,9 @@ def build_bbx_parser(parser_cls: Any, handlers: Mapping[str, Callable[..., Any]]
         if spec.repo:
             child.add_argument("repo", type=lambda value: Path(value).expanduser().resolve())
         for pos_name, required in spec.positionals:
+            if name == "patrol" and pos_name == "action":
+                child.add_argument(pos_name, choices=PATROL_ACTIONS)
+                continue
             if required:
                 child.add_argument(pos_name)
             else:
@@ -170,7 +230,11 @@ def build_bbx_parser(parser_cls: Any, handlers: Mapping[str, Callable[..., Any]]
                 if opt.choices:
                     kwargs["choices"] = opt.choices
             else:
-                kwargs["action"] = "store_true"
+                if name == "patrol" and opt.flag == "--status":
+                    # Schedule uses a flag. List also accepts --status <issue status>.
+                    kwargs.update(nargs="?", const="", choices=("", *PATROL_ISSUE_STATUSES))
+                else:
+                    kwargs["action"] = "store_true"
             target.add_argument(opt.flag, **kwargs)
     return parser
 
@@ -211,6 +275,16 @@ def parse_bbx_subcommand_args(
             continue
         flag, has_eq, eq_val = arg.partition("=")
         canonical = aliases.get(flag, flag)
+        if subcommand == "patrol" and canonical == "--status":
+            if has_eq:
+                options[canonical] = eq_val
+            elif index + 1 < len(args) and args[index + 1] in ("", *PATROL_ISSUE_STATUSES):
+                index += 1
+                options[canonical] = args[index]
+            else:
+                options[canonical] = ""
+            index += 1
+            continue
         if canonical in value_opts:
             if has_eq:
                 value = eq_val

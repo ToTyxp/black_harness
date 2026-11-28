@@ -15,7 +15,8 @@ from .bbx_cli_spec import (
 from .defaults import AUTOPILOT_CONFIRM_GIT_SUBCMDS, AUTOPILOT_CONFIRM_SCRIPTS, AUTOPILOT_CONFIRM_SUBCMDS
 from .policy import (
     BBX_ASK_SUBCMDS, BBX_AUTO_ALLOW_SUBCMDS, BBX_READ_ONLY_SUBCMDS, COORDINATOR_ONLY_SINGLE,
-    COORDINATOR_ONLY_SUBCMDS, CREDENTIAL_BASENAMES, HOST_COMMANDS, home_path, trusted_bbx_scripts,
+    COORDINATOR_ONLY_SUBCMDS, CREDENTIAL_BASENAMES, HOST_COMMANDS, home_path, patrol_command_access,
+    trusted_bbx_scripts,
 )
 
 # Complete quotes are atomic. A stray quote does not hide later separators.
@@ -343,10 +344,19 @@ def _parse_valid_bbx_subcommand(subcommand, args, *, require_all=True):
     return selected, positionals
 
 
+def _patrol_access(subcommand, selected, positionals):
+    if len(positionals) == 2 and positionals[0]:
+        return patrol_command_access(subcommand, positionals[1], selected)
+    return None
+
+
 def is_trusted_coordinator_bbx_command(source: str, cwd: str, *, home=None) -> bool:
     argv = _trusted_bbx_argv(source, cwd, Path.home() if home is None else home)
     if is_bbx_help_argv(argv):
         return True
+    if len(argv) > 1 and argv[1] == "patrol":
+        selected, positionals = parse_bbx_subcommand_args("patrol", argv[2:])
+        return _patrol_access("patrol", selected, positionals) in {"read", "coordinator"}
     return len(argv) > 1 and argv[1] in BBX_AUTO_ALLOW_SUBCMDS and (
         (argv[1] != "gc" or not _gc_applies(argv[2:]))
         and _parse_valid_bbx_subcommand(argv[1], argv[2:], require_all=False)[0] is not None
@@ -431,11 +441,18 @@ def locked_bbx_command_denial(source, cwd, lock, *, home=None, slice_matcher=Non
     if is_bbx_help_argv(argv):
         return ""
     subcommand, args = argv[1], argv[2:]
+    selected, positionals = parse_bbx_subcommand_args(subcommand, args)
     if (argv[0], subcommand) in COORDINATOR_ONLY_SUBCMDS or subcommand in BBX_ASK_SUBCMDS or (
         subcommand == "gc" and _gc_applies(args)
     ):
         return "This BBX subcommand requires the coordinator."
-    if subcommand not in BBX_AUTO_ALLOW_SUBCMDS or (
+    if subcommand == "patrol":
+        access = _patrol_access(subcommand, selected, positionals)
+        if access == "confirmation":
+            return "Patrol publish requires human confirmation in the coordinator session."
+        if access != "read":
+            return "Patrol mutations require the coordinator and valid action arguments."
+    elif subcommand not in BBX_AUTO_ALLOW_SUBCMDS or (
         subcommand not in BBX_READ_ONLY_SUBCMDS and lock["role"] != "squad_lead"
     ):
         return "The locked role cannot execute this BBX subcommand."
@@ -597,10 +614,12 @@ def _autopilot_bbx_requires_confirmation(source, cwd, home):
     if len(argv) < 2:
         return True
     subcommand, args = argv[1], argv[2:]
+    selected, positionals = parse_bbx_subcommand_args(subcommand, args)
     if (
         subcommand in AUTOPILOT_CONFIRM_SUBCMDS
         or (subcommand == "gc" and _gc_applies(args))
-        or parse_bbx_subcommand_args(subcommand, args)[0] is None
+        or selected is None
+        or (subcommand == "patrol" and _patrol_access(subcommand, selected, positionals) not in {"read", "coordinator"})
     ):
         return True
     # Let the CLI parser enforce argument counts, groups, and option value syntax.
