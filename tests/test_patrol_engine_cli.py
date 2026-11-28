@@ -31,9 +31,10 @@ def turn(payload, *, session=None):
     return TurnResult(True, 0, "codex", session_id=session, raw_text=raw)
 
 
-def probe_spec(name, *, path=None, args=(), expected="0"):
-    return dict(probe_id=name, target=path or f"{name}.py", input_class="empty-input", runtime="python3",
-                args=list(args), assertions=[dict(assertion_id="exit", field="exit_code", expected=expected)])
+def probe_spec(name, *, path=None, runtime="python3", script="", args=(), field="exit_code", expected="0"):
+    return dict(probe_id=name, target=path or f"{name}.py", input_class="empty-input", runtime=runtime,
+                script=script, args=list(args),
+                assertions=[dict(assertion_id="exit", field=field, expected=expected)])
 
 
 def candidate(name):
@@ -360,3 +361,31 @@ class PatrolEngineCLITests(unittest.TestCase):
             self.assertTrue(bootout.call_args.args[0].endswith("/" + first["label"]))
             self.assertFalse(first_plist.exists())
             self.assertEqual(second_plist.read_bytes(), second_bytes)
+
+    def test_inline_script_anchors_library_target_and_blocks_sandbox_or_empty_stdout_crashes(self):
+        self.commit({
+            "lib/calc.py": "def double(x):\n    return x + 1\n",
+            "ops/nested.sh": "#!/bin/sh\necho 'sandbox_apply: Operation not permitted' >&2\nexit 71\n",
+            "ops/crash.py": "import sys\nsys.stderr.write('boom\\n')\nsys.exit(1)\n",
+        })
+        inline = probe_spec(
+            "calc", path="lib/calc.py", runtime="python3",
+            script="import lib.calc as c\nprint(f'val={c.double(5)}')\n",
+            field="stdout", expected="val=10\n",
+        )
+        nested = probe_spec("nested", path="ops/nested.sh", runtime="sh", field="stdout", expected="ok\n")
+        crash = probe_spec("crash", path="ops/crash.py", runtime="python3", field="stdout", expected="ok\n")
+        payload = {
+            "probes": [inline, nested, crash],
+            "candidates": [candidate("calc"), candidate("nested"), candidate("crash")],
+        }
+        verdicts = {"verdicts": [{"fingerprint": fingerprint("lib/calc.py"), "verdict": "confirmed", "evidence": "val=6 != val=10"}]}
+        with patch.object(patrol.bbx_adapters, "run_review", side_effect=[turn(payload), turn(verdicts)]):
+            result = self.patrol("run")
+        self.assertEqual(result["probe_results"], {"ASSERTION_FAILED": 1, "SCRIPT_LAUNCH_ERROR": 2})
+        self.assertEqual(len(result["issue_ids"]), 1)
+        issue = self.patrol("show", "--issue", result["issue_ids"][0])["issue"]
+        self.assertEqual(issue["norm_rel_path"], "lib/calc.py")
+        repro = next(iter(result["reproduced"].values()))
+        self.assertEqual(repro["evidence"]["observed"], "val=6\n")
+        self.assertEqual(repro["evidence"]["expected"], "val=10\n")

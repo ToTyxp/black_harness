@@ -59,6 +59,7 @@ _ISSUE_LIMIT = defaults.DEFAULT_PATROL_MAX_ISSUES_PER_RUN
 PATROL_EXPLORER_SCHEMA = _object(
     probes=_array(_object(
         probe_id=_TOKEN, target=_TEXT, input_class=_TOKEN, runtime=_enum("python3", "node", "sh", "exec"),
+        script={"type": "string", "maxLength": 16384},
         args=_array(_VALUE, 24), assertions=_array(_ASSERTION, 8),
     ), _PROBE_LIMIT),
     candidates=_array(_object(
@@ -73,6 +74,11 @@ PATROL_SKEPTIC_SCHEMA = _object(
         verdict=_enum("confirmed", "rejected", "insufficient"), evidence=_TEXT,
     ), _ISSUE_LIMIT),
 )
+
+_NODE_LEADING_FLAGS = frozenset({
+    "--no-warnings", "--experimental-strip-types", "--experimental-transform-types",
+    "--input-type=module", "--input-type=commonjs",
+})
 
 # The outer driver exits zero so the foundation reads the receipt even when the target exits nonzero.
 _PROBE_DRIVER = r"""
@@ -103,11 +109,18 @@ with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
             stdout.seek(0)
             stderr.seek(0)
             output, errors = (stream.read(4097).decode("utf-8", errors="replace") for stream in (stdout, stderr))
-            if target.returncode and re.search(r"(?m)^(?:SyntaxError:|.*: (?:syntax error|Syntax error))", errors):
+            if target.returncode and re.search(
+                r"(?m)^(?:SyntaxError:|.*: (?:syntax error|Syntax error))", errors
+            ):
                 receipt["status"] = "SCRIPT_SYNTAX_ERROR"
             elif target.returncode and re.search(
+                r"(?m)(?:sandbox_apply:\s*Operation not permitted|\bsandbox-exec:|ERR_UNKNOWN_FILE_EXTENSION)",
+                errors,
+            ):
+                receipt["status"] = "SCRIPT_LAUNCH_ERROR"
+            elif target.returncode and re.search(
                 r"(?m)^(?:ModuleNotFoundError:|ImportError:|.*Cannot find (?:module|package)"
-                r"|.*command not found|.*: not found$|dyld.*Library not loaded:)",
+                r"|.*ERR_MODULE_NOT_FOUND|.*command not found|.*: not found$|dyld.*Library not loaded:)",
                 errors,
             ):
                 receipt["status"] = "MISSING_DEPENDENCY"
@@ -289,33 +302,56 @@ def _test_scope(repo, oid, entries, store):
 
 def _probe_key(probe):
     assertions = sorted({(item["field"], item["expected"]) for item in probe["assertions"]})
-    return (probe["target"], probe["runtime"], tuple(probe["args"]), tuple(assertions))
+    return (probe["target"], probe["runtime"], probe.get("script", ""), tuple(probe["args"]), tuple(assertions))
 
 
 def _valid_probes(payload, entries):
     ids = Counter(probe["probe_id"] for probe in payload["probes"])
     for probe in payload["probes"]:
         path, runtime = probe["target"], probe["runtime"]
+        has_script = bool(probe.get("script", "").strip())
         if ids[probe["probe_id"]] != 1 or path not in entries:
             continue
         try:
             normalized = git_fence.normalize_rel_repo_path(path)
         except git_fence.SchemaError:
             continue
-        if normalized != path or (runtime == "exec" and entries[path][0] != "100755"):
+        if normalized != path:
+            continue
+        if has_script and runtime == "exec":
+            continue
+        if not has_script and runtime == "exec" and entries[path][0] != "100755":
             continue
         if len({item["assertion_id"] for item in probe["assertions"]}) != len(probe["assertions"]):
             continue
         yield probe
 
 
-def _run_probe(repo, oid, probe):
-    target = "./" + probe["target"]
+def _probe_argv(probe):
     runner = {
         "python3": [sys.executable, "-B"], "node": ["node"], "sh": ["/bin/sh"], "exec": [],
     }[probe["runtime"]]
+    script = probe.get("script", "")
+    if not script.strip():
+        return [*runner, "./" + probe["target"], *probe["args"]]
+    args = list(probe["args"])
+    if probe["runtime"] == "python3":
+        return [sys.executable, "-B", "-c", script, *args]
+    if probe["runtime"] == "sh":
+        return ["/bin/sh", "-c", script, "--", *args]
+    leading = []
+    while args and args[0] in _NODE_LEADING_FLAGS:
+        leading.append(args.pop(0))
+    if "--no-warnings" not in leading:
+        leading.insert(0, "--no-warnings")
+    if not any(flag.startswith("--input-type=") for flag in leading):
+        leading.append("--input-type=module")
+    return ["node", *leading, "-e", script, *(["--", *args] if args else [])]
+
+
+def _run_probe(repo, oid, probe):
     binding = uuid4().hex
-    argv = _json([*runner, target, *probe["args"]])
+    argv = _json(_probe_argv(probe))
     driver = shlex.quote(sys.executable)
     arguments = shlex.join([argv, binding])
     cmd = driver + ' -B "$PATROL_REPRO_SCRIPT" ' + arguments
@@ -357,6 +393,10 @@ def _classify_probe(host, assertions, binding):
         return {**result, "status": status}
     if not all(isinstance(receipt.get(field), str) for field in ("stdout", "stderr")):
         return {"status": "INVALID_RECEIPT"}
+    if code != 0 and receipt["stdout"] == "" and receipt["stderr"].strip() and all(
+        item["field"] == "stdout" for item in assertions
+    ):
+        return {**result, "status": "SCRIPT_LAUNCH_ERROR"}
     values = {"exit_code": str(code), "stdout": receipt["stdout"], "stderr": receipt["stderr"]}
     diffs = {}
     for assertion in assertions:
@@ -401,8 +441,11 @@ def _explore(args, repo, oid, store, entries, scope):
                   output_schema=PATROL_EXPLORER_SCHEMA, effort=args.effort, model=args.model)
     prompt = (
         "Audit ordinary functional behavior with synthetic offline fixtures. Work from this risk-ranked scope. "
-        "Return candidate probes for committed CLI/script entry points, using a relative target file, runtime and "
-        "literal argv. Assertions compare exit_code (decimal string), stdout or stderr exactly. Give each test an "
+        "For each probe, set target to the actual committed source file under test (never a generic wrapper script). "
+        "For directly executable CLI entry points, leave script empty (\"\") and pass literal argv in args; "
+        "for library modules (.ts, .js, .py) or multi-step repros, put a self-contained offline test in script "
+        "using runtime python3, node, or sh (never invoke sandbox-exec or repo shell wrappers inside a probe). "
+        "Assertions compare exit_code (decimal string), stdout or stderr exactly. Give each test an "
         "input_class. Link each finding to one probe_id and the relevant assertion_id. Use a stable behavior rule "
         "identifier. Use empty arrays for no findings or probes.\n"
         + _json({"focus": args.focus, "scope": scope})
@@ -459,7 +502,7 @@ def _reproduced(repo, oid, store, entries, candidates, checked):
                 "finding": finding, "evidence": signal,
                 "host_receipts": [first["host_receipt_digest"], second["host_receipt_digest"]],
                 "input_class": probe["input_class"],
-                "probe": {key: probe[key] for key in ("target", "runtime", "args", "assertions")},
+                "probe": {key: probe[key] for key in ("target", "runtime", "script", "args", "assertions")},
             }
     return accepted
 
