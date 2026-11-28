@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import errno
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -28,12 +29,15 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import bbx_ledger as ledger
+from bbx_exec_supervisor import terminate_process_group
 from bbx_hook_events import compact_line
 from bbx_pool_home import lock_file, private_dir, read_json
 import bbx_schema as schema
 from guards import git_fence
-from guards.defaults import DEFAULT_VERIFY_TIMEOUT_SEC
-from guards.policy import BBX_RUNS_ROOT, REVIEW_SANDBOX_PREFIX, review_sandbox_cwd
+from guards.defaults import DEFAULT_PATROL_REPRO_TIMEOUT_SEC, DEFAULT_VERIFY_TIMEOUT_SEC
+from guards.policy import (
+    BBX_RUNS_ROOT, PATROL_DENIED_PROGRAMS, REVIEW_SANDBOX_PREFIX, patrol_credential_roots, review_sandbox_cwd,
+)
 
 STAGED_REF_PREFIX = "refs/bbx/v9/staged"
 IMPORTED_REF_PREFIX = "refs/bbx/v9/imported"
@@ -48,6 +52,7 @@ RECAST_PENDING_FILE = ".recast-pending.json"
 RECAST_NOTES_FILE = "recast-notes.md"
 RECAST_NOTES_BACKUP = ".recast-notes-backup"
 VERIFY_TAIL_BYTES = 16 * 1024
+PATROL_RESULT_BYTES = 64 * 1024
 ZERO_TESTS = re.compile(
     rb"^(?:[ \t]*(?:Ran\s+0\s+tests\b|collected\s+0\s+items\b)"
     rb"|(?:1\.\.0|# tests 0|(?:\xe2\x84\xb9|i)[ \t]+tests[ \t]+0)[ \t\r]*$)"
@@ -66,12 +71,12 @@ def _git(repo, *args, env=None, **kwargs):
     )
 
 
-def _git_bytes(repo, *args):
-    return _git(repo, *args, stdout=subprocess.PIPE).stdout
+def _git_bytes(repo, *args, **kwargs):
+    return _git(repo, *args, stdout=subprocess.PIPE, **kwargs).stdout
 
 
-def _git_text(repo, *args):
-    return os.fsdecode(_git_bytes(repo, *args)).removesuffix("\n")
+def _git_text(repo, *args, **kwargs):
+    return os.fsdecode(_git_bytes(repo, *args, **kwargs)).removesuffix("\n")
 
 
 def _oid(oid):
@@ -514,11 +519,11 @@ def salvage_step_commits(
     }
 
 
-def _write_checkout(repo, oid, checkout):
+def _write_checkout(repo, oid, checkout, *, env=None):
     """Materialize Git objects without running checkout filters or repository hooks."""
-    tree = _git_bytes(repo, "ls-tree", "-r", "-z", oid)
+    tree = _git_bytes(repo, "ls-tree", "-r", "-z", oid, env=env)
     command = ["git", "--no-replace-objects", "-C", str(repo), "cat-file", "--batch"]
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as blobs:
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as blobs:
         for entry in tree.split(b"\0"):
             if not entry:
                 continue
@@ -560,8 +565,9 @@ def _write_checkout(repo, oid, checkout):
     git_fence.check_checkout_symlinks(checkout)
 
 
-def _verify_profile(repo, writable):
+def _verify_profile(repo, writable, *, extra_denied=()):
     denied = git_fence.verification_denied_paths(Path.home())
+    denied.update(Path(path) for path in extra_denied)
     repo = repo.resolve()
     common = schema._repo_common_git(str(repo))
     if common:
@@ -657,6 +663,110 @@ def run_verified_sandbox_cmd(
     except (OSError, ValueError, subprocess.CalledProcessError, schema.SchemaError) as exc:
         result.update(reason="VERIFY_SETUP_FAILED", output_tail=str(exc))
     return result
+
+
+def _read_patrol_result(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > PATROL_RESULT_BYTES:
+            raise ValueError("Patrol result must be a private, bounded JSON file")
+        content = stream.read(PATROL_RESULT_BYTES + 1)
+        if len(content) > PATROL_RESULT_BYTES:
+            raise ValueError("Patrol result is too large")
+        return json.loads(content)
+
+
+def _patrol_probe_environment(root, writable, script, result_path):
+    # Start from an allowlist so tokens, proxy variables, and tool overrides stay on the host.
+    return {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "LANG": os.environ.get("LANG", "en_US.UTF-8"),
+        "HOME": str(writable),
+        "TMPDIR": str(writable),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "GIT_CEILING_DIRECTORIES": str(root),
+        "PATROL_REPRO_SCRIPT": str(script),
+        "PATROL_RESULT_PATH": str(result_path),
+    }
+
+
+def _execute_patrol_probe(sandbox, repo, checkout, writable, probe_cmd, probe_script, timeout_sec):
+    root = checkout.parent
+    script, result_path = writable / "repro_probe", writable / "repro_result.json"
+    if probe_script is not None:
+        script.write_text(probe_script, encoding="utf-8")
+        script.chmod(0o700)
+    env = _patrol_probe_environment(root, writable, script, result_path)
+    roots = patrol_credential_roots()
+    profile = _verify_profile(repo, writable, extra_denied=roots | {path.resolve() for path in roots})
+    programs = "|".join(re.escape(name).replace(r"\.", "[.]") for name in sorted(PATROL_DENIED_PROGRAMS))
+    profile += f'(deny process-exec (regex #"/({programs})$"))\n'
+    timed_out = False
+    with (root / "probe-output").open("w+b") as output:
+        with subprocess.Popen(
+            [str(sandbox), "-p", profile, "/bin/sh", "-c", probe_cmd], cwd=checkout, env=env,
+            stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+        ) as proc:
+            try:
+                rc = proc.wait(timeout=timeout_sec)
+            except subprocess.TimeoutExpired:
+                rc, timed_out = 124, True
+            finally:
+                cleaned = terminate_process_group(proc)
+        length = output.seek(0, os.SEEK_END)
+        output.seek(max(0, length - VERIFY_TAIL_BYTES))
+        tail = output.read(VERIFY_TAIL_BYTES).decode("utf-8", errors="replace")
+    detail = ""
+    payload = None
+    if not cleaned:
+        reason = "PATROL_PROCESS_GROUP_CLEANUP_FAILED"
+    elif timed_out:
+        reason = "PATROL_PROBE_TIMEOUT"
+    elif rc == 71 and "sandbox-exec:" in tail:
+        reason = "SEATBELT_UNAVAILABLE"
+    elif rc:
+        reason = "PATROL_PROBE_NONZERO_EXIT"
+    else:
+        reason = ""
+        try:
+            payload = _read_patrol_result(result_path)
+        except (OSError, ValueError, RecursionError) as exc:
+            reason, detail = "PATROL_RESULT_INVALID", str(exc)
+    return dict(ok=not reason, exit_code=rc, timed_out=timed_out, reason=reason,
+                output_tail=tail, result=payload, detail=detail)
+
+
+def run_patrol_probe_cmd(
+    repo: Path | str, *, pinned_oid: str, probe_cmd: str, probe_script: str | None = None,
+    timeout_sec: float = DEFAULT_PATROL_REPRO_TIMEOUT_SEC,
+) -> Dict[str, Any]:
+    """Run a local probe on a read-only commit snapshot and return its diagnostic and optional JSON result."""
+    result = dict(ok=False, exit_code=1, timed_out=False, command=probe_cmd, output_tail="", result=None, detail="")
+    sandbox = Path("/usr/bin/sandbox-exec")
+    if sys.platform != "darwin" or not sandbox.is_file():
+        return {**result, "reason": "SEATBELT_UNAVAILABLE"}
+    if not isinstance(probe_cmd, str) or not probe_cmd.strip():
+        return {**result, "reason": "EMPTY_PATROL_PROBE_COMMAND"}
+    try:
+        if type(timeout_sec) not in (int, float) or not math.isfinite(timeout_sec) or timeout_sec <= 0:
+            raise ValueError("Patrol probe timeout must be positive and finite")
+        repo = Path(repo).resolve(strict=True)
+        env = _local_git_environment()
+        oid = _patrol_commit(repo, _oid(pinned_oid), env)
+        with tempfile.TemporaryDirectory(prefix="bbx-patrol-probe-") as scratch:
+            root = Path(scratch).resolve()
+            checkout, writable = root / "checkout", root / "tmp"
+            writable.mkdir(mode=0o700)
+            _write_patrol_checkout(repo, oid, checkout, env)
+            return {**result, **_execute_patrol_probe(
+                sandbox, repo, checkout, writable, probe_cmd, probe_script, timeout_sec,
+            )}
+    except (OSError, TypeError, ValueError, OverflowError, subprocess.SubprocessError, schema.SchemaError) as exc:
+        return {**result, "reason": "PATROL_PROBE_SETUP_FAILED", "detail": str(exc)}
 
 
 def pin_staged_ref(repo: Path | str, run_id: str, slice_id: str, pinned_oid: str) -> str:
@@ -972,8 +1082,8 @@ def _check_path_group(used, paths):
     used.update((path, ("file", name)) for path, name in files.items())
 
 
-def _check_casefold_tree(repo, tip):
-    raw = _git_bytes(repo, "ls-tree", "-r", "-t", "--name-only", "-z", tip)
+def _check_casefold_tree(repo, tip, *, env=None):
+    raw = _git_bytes(repo, "ls-tree", "-r", "-t", "--name-only", "-z", tip, env=env)
     seen = {}
     for name in raw.split(b"\0"):
         if not name:
@@ -1097,12 +1207,17 @@ def _review_copy_file(source, dest):
     return shutil.copy2(source, dest, follow_symlinks=False)
 
 
+def _local_git_environment():
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_LAZY_FETCH="1")
+    return env
+
+
 def _copy_review_git(repo, work):
     if not os.path.lexists(repo / ".git"):
         return
     # Git plumbing must use these checkouts even when the caller has Git overrides.
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_LAZY_FETCH="1")
+    env = _local_git_environment()
 
     def run(cwd, *args, **kwargs):
         return _git(cwd, *args, env=env, **kwargs)
@@ -1172,9 +1287,7 @@ def _remove_review_sandbox(root):
 
 
 @contextmanager
-def review_cow_sandbox(repo_dir, *, config_dir, session_id=None):
-    """Rebuild and remove a private review checkout, preserving its cwd across resumed turns."""
-    repo = Path(repo_dir).resolve(strict=True)
+def _managed_review_checkout(repo, config_dir, session_id, binding):
     config = Path(config_dir)
     temporary = Path(tempfile.gettempdir()).resolve()
     root = temporary / f"{REVIEW_SANDBOX_PREFIX}{uuid4()}"
@@ -1189,33 +1302,74 @@ def review_cow_sandbox(repo_dir, *, config_dir, session_id=None):
 
     locks = private_dir(config / "review-locks")
     with lock_file(locks / f"{root.name}.lock") as lock:
-        binding = lock.read()
-        if binding and binding != os.fsencode(repo):
+        previous = lock.read()
+        if previous and previous != binding:
             raise ValueError("Codex review session belongs to a different checkout")
         if root.is_symlink():
             raise ValueError("Invalid review sandbox path")
         if root.exists():
             info = root.stat()
-            if not binding or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            if not previous or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
                 raise ValueError("Invalid review sandbox directory")
             _remove_review_sandbox(root)
-        if not binding:
-            lock.write(os.fsencode(repo))
+        if not previous:
+            lock.write(binding)
             lock.flush()
         root.mkdir(mode=0o700)
         try:
-            work = root / "work"
-            shutil.copytree(repo, work, symlinks=True, ignore=shutil.ignore_patterns(".git", ".task-tmp"),
-                            copy_function=_review_copy_file)
-            work.chmod(work.stat().st_mode | stat.S_IRWXU)
-            try:
-                git_fence.check_checkout_symlinks(work)
-            except git_fence.SchemaError as exc:
-                raise ValueError(str(exc)) from exc
-            _copy_review_git(repo, work)
-            yield work
+            yield root / "work"
         finally:
             _remove_review_sandbox(root)
+
+
+@contextmanager
+def review_cow_sandbox(repo_dir, *, config_dir, session_id=None):
+    """Rebuild and remove a private review checkout, preserving its cwd across resumed turns."""
+    repo = Path(repo_dir).resolve(strict=True)
+    with _managed_review_checkout(repo, config_dir, session_id, os.fsencode(repo)) as work:
+        shutil.copytree(repo, work, symlinks=True, ignore=shutil.ignore_patterns(".git", ".task-tmp"),
+                        copy_function=_review_copy_file)
+        work.chmod(work.stat().st_mode | stat.S_IRWXU)
+        try:
+            git_fence.check_checkout_symlinks(work)
+        except git_fence.SchemaError as exc:
+            raise ValueError(str(exc)) from exc
+        _copy_review_git(repo, work)
+        yield work
+
+
+def _patrol_commit(repo, pinned_oid, env):
+    try:
+        if pinned_oid is None:
+            return _git_text(repo, "rev-parse", "--verify", "HEAD^{commit}", env=env, stderr=subprocess.PIPE)
+        _oid(pinned_oid)
+        if _git_text(repo, "cat-file", "-t", pinned_oid, env=env, stderr=subprocess.PIPE) == "commit":
+            return pinned_oid.lower()
+    except subprocess.CalledProcessError as exc:
+        if pinned_oid is None:
+            raise ValueError("Patrol requires a Git repository with a commit at HEAD") from exc
+        raise ValueError(f"Pinned patrol commit is unavailable: {pinned_oid}") from exc
+    raise ValueError(f"Pinned patrol object is not a commit: {pinned_oid}")
+
+
+def _write_patrol_checkout(repo, oid, checkout, env):
+    _check_casefold_tree(repo, oid, env=env)
+    checkout.mkdir(mode=0o700)
+    _write_checkout(repo, oid, checkout, env=env)
+
+
+@contextmanager
+def patrol_oid_sandbox(repo_dir, pinned_oid, *, config_dir, session_id=None):
+    """Materialize a commit outside its source checkout. A null OID pins the current HEAD."""
+    repo = Path(repo_dir).resolve(strict=True)
+    env = _local_git_environment()
+    oid = _patrol_commit(repo, pinned_oid, env)
+    binding = b"patrol\0" + os.fsencode(repo) + b"\0" + oid.encode("ascii")
+    with _managed_review_checkout(repo, config_dir, session_id, binding) as work:
+        if not review_sandbox_cwd(work):
+            raise ValueError("Invalid managed patrol sandbox path")
+        _write_patrol_checkout(repo, oid, work, env)
+        yield work
 
 
 def review_tracked_snapshot(repo: Path | str) -> Tuple[str, str]:

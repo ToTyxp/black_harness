@@ -21,15 +21,16 @@ from types import SimpleNamespace
 
 import bbx_codex_pool
 import bbx_exec_supervisor
-from bbx_git import review_cow_sandbox
+from bbx_git import patrol_oid_sandbox, review_cow_sandbox
 from bbx_pool_bridge import probe_status, record
 from bbx_pool_home import (
     clean_loopback_proxy_env, get_config_dir, loopback_proxy_host, prepare_home, proxy_env_digest, read_json, write_json,
 )
 from bbx_pool_policy import MAX_SOL_EXTENSIONS, SessionState
 from bbx_pool_turn import ACTIONS, role_settings, watchdog_limits
-from bbx_schema import UUID_RE, workspace_root
+from bbx_schema import SchemaError, UUID_RE, workspace_root
 from guards.defaults import DEFAULT_BBX_PROXY_HOST, DEFAULT_BBX_PROXY_PORT, DEFAULT_PROXY_TCP_TIMEOUT_MS
+from guards.policy import PATROL_STRIP_ENV_VARS
 from telemetry_store import compact_line, summarize_probe_stats
 
 from pathlib import Path
@@ -63,6 +64,7 @@ class TurnRequest:
     compaction_extensions: int = 0
     model: Optional[str] = None
     readonly: Optional[bool] = None
+    checkout_oid: Optional[str] = None
 
 
 @dataclass
@@ -161,7 +163,7 @@ def _codex_environment(**updates):
                     os.environ[name] = value
 
 
-def _codex_executable(*, resume=False):
+def _codex_executable(*, resume=False, role=None):
     executable = _find_codex()
     if not executable:
         raise _PreflightError("codex_cli_missing", "Codex CLI is unavailable", 127)
@@ -177,6 +179,10 @@ def _codex_executable(*, resume=False):
     try:
         search = _codex_path(resolved, raw)
         env = dict(os.environ, PATH=search) if search is not None else None
+        if role == "patrol":
+            env = os.environ.copy() if env is None else env
+            for key in PATROL_STRIP_ENV_VARS:
+                env.pop(key, None)
         result = subprocess.run(args, capture_output=True, text=True, timeout=15, env=env)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise _PreflightError("codex_cli_incompatible", str(exc), 77) from exc
@@ -207,10 +213,19 @@ def _proxy_preflight():
     return {"bind_host": host, "proxy_port": port}
 
 
+def check_proxy_health_silent() -> Dict[str, Any]:
+    """Check the local proxy without starting the pool or writing telemetry."""
+    try:
+        return {"ok": True, **_proxy_preflight()}
+    except _PreflightError as exc:
+        return {"ok": False, "reason": exc.reason, "detail": str(exc)}
+
+
 def _fallback(executable, home, request):
     with TemporaryDirectory(prefix="bbx-fallback-") as tmp:
         root = Path(tmp)
         args = SimpleNamespace(codex=executable, role=request["role"], cwd=request["cwd"],
+                               repo=request.get("repo"),
                                effort=request["effort"], session=request["session_id"],
                                prompt=root / "prompt", output=root / "output", sid_out=root / "session",
                                schema=None, model=request.get("model"), readonly=request.get("readonly"),
@@ -307,13 +322,15 @@ def _codex_turn(req, *, worker):
     role = req.tier
     action = ACTIONS.get(role)
     try:
-        if role not in (_WORKER_ROLES if worker else {"reviewer", "plan-audit"}):
+        if role not in (_WORKER_ROLES if worker else {"reviewer", "plan-audit", "patrol"}):
             raise ValueError("Unsupported Codex role")
         model, _, service_tier, readonly = role_settings(role, req.effort, req.model, req.readonly)
         if req.session_id is not None and not UUID_RE.fullmatch(req.session_id):
             raise ValueError("Invalid Codex session ID")
         if not req.cwd or not Path(req.cwd).is_dir() or not req.repo or not Path(req.repo).is_dir():
             raise ValueError("Codex requires existing working and repository directories")
+        if worker and req.checkout_oid is not None:
+            raise ValueError("A pinned checkout is only supported for reviews")
         if worker and Path(req.cwd).resolve() == Path(req.repo).resolve():
             raise ValueError("A Codex worker requires an isolated working directory")
     except (TypeError, ValueError) as exc:
@@ -322,7 +339,7 @@ def _codex_turn(req, *, worker):
 
     repo = workspace_root(req.repo)
     try:
-        executable = _codex_executable(resume=bool(req.session_id))
+        executable = _codex_executable(resume=bool(req.session_id), role=role)
         proxy = _proxy_preflight()
         config = Path(get_config_dir())
         if role == "reviewer" and req.readonly is None and req.session_id:
@@ -349,31 +366,38 @@ def _codex_turn(req, *, worker):
         result = TurnResult(False, 75, req.backend, req.session_id, phase="preflight",
                             reason="codex_home_preflight_failed", detail=str(exc))
     else:
-        isolated_review = role == "reviewer" and not readonly
-        sandbox = (review_cow_sandbox(req.cwd, config_dir=config, session_id=req.session_id)
-                   if isolated_review else nullcontext(req.cwd))
+        pinned = role == "patrol" or req.checkout_oid is not None
+        isolated_review = pinned or (role == "reviewer" and not readonly)
+        sandbox = nullcontext(req.cwd)
+        if pinned:
+            sandbox = patrol_oid_sandbox(req.cwd, req.checkout_oid, config_dir=config, session_id=req.session_id)
+        elif isolated_review:
+            sandbox = review_cow_sandbox(req.cwd, config_dir=config, session_id=req.session_id)
         try:
             with sandbox as cwd:
-                dispatch = replace(req, cwd=str(cwd), repo=repo) if isolated_review else req
+                dispatch = req
+                if isolated_review:
+                    dispatch = replace(req, cwd=str(cwd), repo=req.repo if pinned else repo)
                 with _codex_environment(PATH=search):
                     result, rollout, pool_failure = _dispatch_codex(
                         dispatch, worker, config, executable, home, model, service_tier,
                         proxy_env=proxy_env, expected_proxy_digest=expected_proxy_digest,
                     )
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        except (OSError, ValueError, subprocess.SubprocessError, SchemaError) as exc:
             if not isolated_review:
                 raise
             result = TurnResult(False, 75, req.backend, req.session_id, phase="preflight",
-                                reason="review_sandbox_failed", detail=str(exc))
+                                reason="patrol_sandbox_failed" if pinned else "review_sandbox_failed", detail=str(exc))
         else:
             event_id = record(action, result.exit_code or int(not result.ok), time.monotonic() - start,
-                              req.cwd, rollout, result.metrics, raw_diag=_turn_diagnostic(result, pool_failure),
+                              req.cwd, rollout, result.metrics, err_str=result.reason,
+                              raw_diag=_turn_diagnostic(result, pool_failure),
                               repo=repo)
             if result.phase == "preflight":
                 result.preflight_event_id = event_id
             return result
     result.preflight_event_id = record(action, result.exit_code, time.monotonic() - start,
-                                       req.cwd, raw_diag=result.reason, repo=repo)
+                                       req.cwd, err_str=result.reason, raw_diag=result.reason, repo=repo)
     return result
 
 
@@ -435,14 +459,16 @@ def run_review(
     session_id: Optional[str] = None,
     model: Optional[str] = None,
     readonly: Optional[bool] = None,
+    output_schema: Optional[Dict[str, Any]] = None,
+    checkout_oid: Optional[str] = None,
 ) -> TurnResult:
-    """Dispatch one reviewer or plan-audit turn to the requested backend."""
+    """Dispatch one review turn. Patrol pins HEAD when no checkout OID is provided."""
     if backend == DEFAULT_BACKEND:
         if role == "plan-audit":
             prompt_text = "# Target Plan Document for Review\n\n" + prompt_text
         request = TurnRequest(
             backend, role, repo_dir, repo_dir, prompt_text, session_id, effort,
-            model=model, readonly=readonly,
+            model=model, readonly=readonly, output_schema=output_schema, checkout_oid=checkout_oid,
         )
         return _codex_turn(request, worker=False)
     return TurnResult(False, 64, backend, session_id, phase="preflight", reason="backend_unsupported")
@@ -461,7 +487,7 @@ def probe_backend(backend: str = DEFAULT_BACKEND, *, include_stats: bool = False
         health["proxy"] = True
         pool = probe_status()
     except _PreflightError as exc:
-        event_id = record("pool_probe", exc.exit_code, time.monotonic() - start, raw_diag=exc.reason)
+        event_id = record("pool_probe", exc.exit_code, time.monotonic() - start, err_str=exc.reason, raw_diag=exc.reason)
         result = {"ok": False, "backend": backend, "phase": "preflight", "reason": exc.reason,
                   "detail": str(exc), "health": health}
         if event_id:
