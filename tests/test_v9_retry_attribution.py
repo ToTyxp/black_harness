@@ -63,6 +63,12 @@ class ClassificationTests(unittest.TestCase):
             (audit_failure(reason="NO_STEP_PROGRESS"), "empty_chain_misdispatch"),
             (audit_failure(paths=[".cache/db"], violations=["ASSET_TOO_LARGE: image.png"]),
              "fence_scope_or_asset"),
+            (audit_failure(violations=["OUT_OF_SCOPE: 'docs/EMPTY_CHAIN.md' is not covered by any Allowed Scope rule"]),
+             "fence_scope_or_asset"),
+            (audit_failure(violations=["[deadbeef01] OUT_OF_SCOPE: 'docs/BAD_ROUND_TRAILER.md'"]),
+             "fence_scope_or_asset"),
+            (audit_failure(violations=["[deadbeef01] BAD_ROUND_TRAILER: BBX-Round mismatch"]),
+             "stale_round_trailer_cascade"),
             (dict(phase="verify", reason="VERIFY_TIMEOUT", verify={"output_tail": "command not found"}),
              "verify_vacuous_or_timeout"),
             (dict(phase="verify", verify={"vacuous": True}), "verify_vacuous_or_timeout"),
@@ -250,6 +256,10 @@ class JournalTests(LedgerFixture):
             "ledger_path": str(path), "prev_line": 4, "curr_line": 9,
         })
         self.assertEqual(record, retries.record_round_retry(repo, "batch", "build", "r2", log_dir=self.log))
+        self.assertEqual(len(self.journal.read_bytes().splitlines()), 1)
+        self.journal.chmod(0o644)
+        self.assertEqual(record, retries.record_round_retry(repo, "batch", "build", "r2", log_dir=self.log))
+        self.assertEqual(stat.S_IMODE(self.journal.stat().st_mode), 0o600)
         self.assertEqual(len(self.journal.read_bytes().splitlines()), 1)
         self.journal.chmod(0o644)
         with self.journal.open("ab") as stream:
@@ -487,3 +497,24 @@ class ReportTests(LedgerFixture):
         self.assertEqual(report["totals"]["retries"], 2)
         self.assertEqual(report["totals"]["unknown_timestamp_count"], 2)
         self.assertEqual([row["run_id"] for row in report["items"]], ["old1", "old2"])
+
+    def test_spec_update_after_dispatch_applies_to_the_next_round(self):
+        repo = self.make_repo("mid-round-spec")
+        blocked = dict(phase="worker", reason="WORKER_NOT_COMPLETED", ok=False)
+        before = {"intent": "same"}
+        after = {"intent": "changed"}
+        self.write_run(
+            repo,
+            *round_rows("r1", blocked, spec=before, ts="2026-11-27T10:00:00Z"),
+            dict(type="round_started", slice_id="build", round_id="r2", spec=before),
+            dict(type="spec_updated", slice_id="build", spec=after),
+            dict(type="round_finished", slice_id="build", round_id="r2", **blocked, ts="2026-11-27T11:00:00Z"),
+            *round_rows("r3", verified(delta=[TIP]), spec=after, ts="2026-11-27T12:00:00Z"),
+            ts=IN_WINDOW,
+        )
+        report = self.report(repo=repo)
+        by_round = {row["round_id"]: row for row in report["items"]}
+        self.assertEqual(by_round["r2"]["spec_changed_keys"], [])
+        self.assertEqual(by_round["r2"]["trigger_cause"], "worker_not_completed_other")
+        self.assertEqual(by_round["r3"]["spec_changed_keys"], ["intent"])
+        self.assertEqual(by_round["r3"]["trigger_cause"], "worker_blocked_spec_or_scope")

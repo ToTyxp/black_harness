@@ -55,21 +55,59 @@ def write_json(path, data):
     write_private(path, (json.dumps(data, ensure_ascii=False) + "\n").encode())
 
 
+def _open_private_subdir(parent_fd: int, name: str) -> int:
+    try:
+        os.mkdir(name, 0o700, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except OSError as exc:
+        raise OSError("Invalid private pool directory") from exc
+    try:
+        os.fchmod(fd, 0o700)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def private_dir(path):
+    path = Path(path)
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if path.is_symlink() or not path.is_dir():
-        raise OSError("Invalid private pool directory")
-    path.chmod(0o700)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise OSError("Invalid private pool directory") from exc
+    try:
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
     return path
 
 
+def _open_worker_tmpdir(cwd):
+    root = Path(cwd).resolve()
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        scratch_fd = _open_private_subdir(root_fd, ".task-tmp")
+    finally:
+        os.close(root_fd)
+    try:
+        tmp_fd = _open_private_subdir(scratch_fd, ".tmp")
+    finally:
+        os.close(scratch_fd)
+    return root / ".task-tmp" / ".tmp", tmp_fd
+
+
 def worker_tmpdir(cwd):
-    scratch = private_dir(Path(cwd).resolve() / ".task-tmp")
-    return private_dir(scratch / ".tmp")
+    tmp, tmp_fd = _open_worker_tmpdir(cwd)
+    os.close(tmp_fd)
+    return tmp
 
 
 def worker_shell_env(cwd) -> dict[str, str]:
-    tmp = worker_tmpdir(cwd)
+    tmp, tmp_fd = _open_worker_tmpdir(cwd)
     directories = {
         "PYTHONPYCACHEPREFIX": "pycache",
         "XDG_CACHE_HOME": "xdg-cache",
@@ -79,10 +117,15 @@ def worker_shell_env(cwd) -> dict[str, str]:
         "npm_config_state_dir": "npm-state",
         "npm_config_store_dir": "npm-store",
     }
+    try:
+        for name in dict.fromkeys(directories.values()):
+            os.close(_open_private_subdir(tmp_fd, name))
+    finally:
+        os.close(tmp_fd)
     return {
         "TMPDIR": str(tmp),
         "PYTHONDONTWRITEBYTECODE": "1",
-        **{key: str(private_dir(tmp / name)) for key, name in directories.items()},
+        **{key: str(tmp / name) for key, name in directories.items()},
     }
 
 

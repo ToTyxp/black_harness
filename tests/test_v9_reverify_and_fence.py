@@ -56,6 +56,17 @@ class WorkerShellEnvironmentTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
         self.assertEqual(worker_shell_env(scratch), env)
 
+    def test_shell_environment_rejects_symlink_without_changing_target_mode(self):
+        scratch = Path(self.enterContext(TemporaryDirectory())).resolve()
+        outside = Path(self.enterContext(TemporaryDirectory())).resolve()
+        outside.chmod(0o755)
+        tmp = scratch / ".task-tmp" / ".tmp"
+        tmp.mkdir(parents=True)
+        (tmp / "npm-cache").symlink_to(outside)
+        with self.assertRaises(OSError):
+            worker_shell_env(scratch)
+        self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o755)
+
 
 class ReverifyLifecycleTests(lifecycle.LifecycleFixture):
     def setUp(self):
@@ -283,6 +294,44 @@ class ReverifyLifecycleTests(lifecycle.LifecycleFixture):
             self.assertEqual(report["totals"]["duration_sample_count"], 1)
             self.assertEqual(report["by_trigger_cause"], {"dirty_worktree_cache": 1})
             self.assertEqual(report["by_retry_action"], {"direct_reverify_pass": 1})
+
+    def test_orphaned_reverify_recovers_without_worker_and_preserves_unknown_duration_and_zero_metrics(self):
+        self.verify.return_value = {"ok": False, "exit_code": 1}
+        first = self.cli("run", "batch", "left", ok=False)
+        bbx.ledger.append_event(self.repo, "batch", {
+            "type": "round_started", "slice_id": "left", "round_id": "r2", "dispatch_kind": "reverify",
+            "spec": self.state()["spec"], "spec_version": 1, "backend": first["backend"],
+            "tier": "sol", "expected_head_sha": first["pinned_oid"], "session_id": first["session_id"],
+            "compaction_extensions": 0, "continuation": True, "findings": [], "note": "",
+        })
+        self.verify.return_value = {"ok": True, "exit_code": 0, "vacuous": False}
+        recovered = self.cli("reverify", "batch", "left", "--expect-round", "r2", "--auto-stage")
+        self.assertEqual(recovered["round_id"], "r3")
+        self.assertEqual(self.assert_staged(recovered, "batch", "left", self.wt), first["pinned_oid"])
+        self.worker.assert_called_once()
+        r2_finished = next(event for event in self.events("batch")
+                           if event["type"] == "round_finished" and event["round_id"] == "r2")
+        self.assertIsNone(r2_finished["duration_ms"])
+        self.assertEqual(r2_finished["dispatch_kind"], "reverify")
+        self.assertEqual(r2_finished["metrics"], {"output_tokens": 0, "input_tokens": 0, "cached_input_tokens": 0})
+        self.assertEqual(r2_finished["turn"], {"ok": False, "exit_code": 75, "skipped_worker": True})
+
+    def test_orphaned_worker_round_still_blocks_reverify_and_recovers_with_unknown_duration(self):
+        first = self.cli("run", "batch", "left")
+        bbx.ledger.append_event(self.repo, "batch", {
+            "type": "round_started", "slice_id": "left", "round_id": "r2",
+            "spec": self.state()["spec"], "spec_version": 1, "backend": first["backend"],
+            "tier": "sol", "expected_head_sha": first["pinned_oid"], "session_id": first["session_id"],
+            "compaction_extensions": 0, "continuation": True, "findings": [], "note": "",
+        })
+        rejected = self.cli("reverify", "batch", "left", "--expect-round", "r2", ok=False)
+        self.assertEqual((rejected["phase"], rejected["reason"]), ("round", "ROUND_INTERRUPTED"))
+        self.worker.side_effect = lambda request: self.completed(request, action="resume")
+        resumed = self.cli("run", "batch", "left", "--continue", "--expect-round", "r2")
+        self.assertEqual(resumed["round_id"], "r3")
+        r2_finished = next(event for event in self.events("batch")
+                           if event["type"] == "round_finished" and event["round_id"] == "r2")
+        self.assertIsNone(r2_finished["duration_ms"])
 
 
 class RetryReportAndGuardTests(unittest.TestCase):

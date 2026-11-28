@@ -170,11 +170,14 @@ def _dirty_cause(round_data):
     return "dirty_worktree_other"
 
 
+_VIOLATION_CODE = re.compile(r"^\s*(?:\[[0-9a-fA-F]{7,40}\]\s+)?([A-Z][A-Z0-9_]*)\s*:")
+
+
 def _audit_cause(previous):
     audit = _mapping(previous.get("audit"))
     codes = {
-        code for item in _array(audit.get("violations"))
-        for code in re.findall(r"\b(?:BAD_ROUND_TRAILER|EMPTY_CHAIN|NO_STEP_PROGRESS)\b", _text(item))
+        match.group(1) for item in _array(audit.get("violations"))
+        if (match := _VIOLATION_CODE.match(_text(item)))
     }
     if "BAD_ROUND_TRAILER" in codes:
         return "stale_round_trailer_cascade"
@@ -356,9 +359,11 @@ def _record_key(row):
     return tuple(row.get(name) for name in _KEY_FIELDS)
 
 
-def _journal_records(dir_fd):
+def _journal_records(dir_fd, *, repair_mode=False):
     try:
         with telemetry.open_regular(RETRY_JOURNAL_FILENAME, dir_fd=dir_fd) as fd:
+            if repair_mode:
+                telemetry._set_mode(fd, 0o600)
             with os.fdopen(fd, "rb", closefd=False) as stream:
                 for _, row in _jsonl_rows(stream):
                     if row.get("schema") == RETRY_RECORD_SCHEMA and all(
@@ -429,19 +434,26 @@ def _run_history(repo_root, run_id, path, rows, *, retry_key=None):
                 continue
             key = (slice_id, round_id)
             if kind == "round_started":
-                started[slice_id] = {"spec": specs.get(slice_id), **event}
+                started[slice_id] = {
+                    "spec": specs.get(slice_id), **event,
+                    "_pending_spec_updates": updates.pop(slice_id, []),
+                    "_pending_recast": recasts.pop(slice_id, None),
+                }
                 continue
             if key in rounds:
                 continue
             start = started.pop(slice_id, {})
-            if start.get("round_id") != round_id:
+            if start.get("round_id") == round_id:
+                span = start.pop("_pending_spec_updates", ())
+                recast = start.pop("_pending_recast", None)
+            else:
                 start = {"spec": specs.get(slice_id)}
+                span = updates.pop(slice_id, ())
+                recast = recasts.pop(slice_id, None)
             # Timestamps and durations describe the completion event.
             finished = {**start, **event, "ts": event.get("ts"), "duration_ms": event.get("duration_ms")}
             rounds[key] = finished["ts"]
             current = (line, finished)
-            span = updates.pop(slice_id, ())
-            recast = recasts.pop(slice_id, None)
             if prior := previous.get(slice_id):
                 if round_id != "r1" and (retry_key is None or key == retry_key):
                     records.append(_retry_record(
@@ -477,7 +489,7 @@ def record_round_retry(
     directory = Path(log_dir or telemetry.get_log_dir()).expanduser()
     key = _record_key(record)
     with telemetry._open_directory(directory, create=True) as dir_fd, telemetry._exclusive_lock(dir_fd, ".retries.lock"):
-        existing = next((row for row in _journal_records(dir_fd) if _record_key(row) == key), None)
+        existing = next((row for row in _journal_records(dir_fd, repair_mode=True) if _record_key(row) == key), None)
         if existing is not None:
             return existing
         telemetry.append_jsonl_records(RETRY_JOURNAL_FILENAME, [record], dir_fd=dir_fd)

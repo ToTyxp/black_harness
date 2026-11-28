@@ -286,9 +286,14 @@ def _finish_fields(started, turn, *, head, audit=None, verify=None, salvage=None
     }
 
 
+_REVERIFY_METRICS = {"output_tokens": 0, "input_tokens": 0, "cached_input_tokens": 0}
+
+
 def _record_finished(repo, run_id, finished, *, started_at):
     # The start event already holds the frozen spec and dispatch parameters.
-    finished["duration_ms"] = max(0, int((time.monotonic() - started_at) * 1000))
+    finished["duration_ms"] = (
+        None if started_at is None else max(0, int((time.monotonic() - started_at) * 1000))
+    )
     fields = {key: finished[key] for key in (
         "slice_id", "round_id", "backend", "session_id", "worker_state", "head_sha", "compaction_extensions",
         "pinned_oid", "fence_ok", "touched_paths", "full_commits", "audit", "verify", "salvage",
@@ -347,6 +352,38 @@ def _selected_round(args, state):
     return backend, spec
 
 
+def _recover_interrupted_round(repo, run, state, active, *, fallback_tier):
+    slice_id = state["slice_id"]
+    previous = _latest_round(state)
+    if previous.get("round_id", active) != active:
+        previous = {}
+    recovered = {
+        "slice_id": slice_id,
+        "round_id": active,
+        "backend": previous.get("backend", state["backend"]),
+        "tier": previous.get("tier", fallback_tier),
+        "continuation": previous.get("continuation", False),
+        "spec": previous.get("spec", state["spec"]),
+        "spec_version": previous.get("spec_version", state["spec_version"]),
+        "expected_head_sha": previous.get("expected_head_sha", state["head_sha"]),
+        "compaction_extensions": previous.get("compaction_extensions", state["compaction_extensions"]),
+    }
+    if previous.get("dispatch_kind") == "reverify":
+        metrics = dict(_REVERIFY_METRICS)
+        interrupted = TurnResult(False, 75, recovered["backend"], previous.get("session_id", state["session_id"]),
+                                 reason="TURN_INTERRUPTED", metrics=metrics, can_retry_salvage=False)
+        recovered["dispatch_kind"] = "reverify"
+        finished = _finish_fields(recovered, interrupted, head=state["head_sha"],
+                                  failure=_failure("verify", "TURN_INTERRUPTED"))
+        finished["turn"] = {"ok": False, "exit_code": 75, "skipped_worker": True}
+        finished["metrics"] = metrics
+    else:
+        interrupted = TurnResult(False, 75, recovered["backend"], previous.get("session_id", state["session_id"]),
+                                 reason="TURN_INTERRUPTED", can_retry_salvage=True)
+        finished = _salvage(repo, run, state, recovered, interrupted)
+    _record_finished(repo, run["run_id"], finished, started_at=None)
+
+
 def _start_round(args, *, findings, note):
     repo, run_id, slice_id = args.repo, args.run_id, args.slice_id
     with ledger.run_lock(repo, run_id):
@@ -356,31 +393,7 @@ def _start_round(args, *, findings, note):
         _selected_round(args, state)
         active = state["active_round_id"]
     if active:
-        recovery_started_at = time.monotonic()
-        previous = _latest_round(state)
-        if previous.get("round_id", active) != active:
-            previous = {}
-        recovered = {
-            "slice_id": slice_id,
-            "round_id": active,
-            "backend": previous.get("backend", state["backend"]),
-            "tier": previous.get("tier", args.tier),
-            "continuation": previous.get("continuation", False),
-            "spec": previous.get("spec", state["spec"]),
-            "spec_version": previous.get("spec_version", state["spec_version"]),
-            "expected_head_sha": previous.get("expected_head_sha", state["head_sha"]),
-            "compaction_extensions": previous.get("compaction_extensions", state["compaction_extensions"]),
-        }
-        interrupted = TurnResult(False, 75, recovered["backend"], previous.get("session_id", state["session_id"]),
-                                 reason="TURN_INTERRUPTED", can_retry_salvage=True)
-        if previous.get("dispatch_kind") == "reverify":
-            recovered["dispatch_kind"] = "reverify"
-            finished = _finish_fields(recovered, interrupted, head=state["head_sha"],
-                                      failure=_failure("verify", "TURN_INTERRUPTED"))
-            finished["turn"]["skipped_worker"] = True
-        else:
-            finished = _salvage(repo, run, state, recovered, interrupted)
-        _record_finished(repo, run_id, finished, started_at=recovery_started_at)
+        _recover_interrupted_round(repo, run, state, active, fallback_tier=args.tier)
 
     with ledger.run_lock(repo, run_id):
         run = _read_run(repo, run_id)
@@ -509,6 +522,19 @@ def _start_reverify(args):
         run = _read_run(repo, run_id)
         state = _slice(run, slice_id)
         _require_unstaged(run, state, "reverify")
+        latest = _latest_round(state)
+        active = state["active_round_id"]
+        actual = active or latest.get("round_id")
+        if args.expect_round is not None and args.expect_round != actual:
+            raise CommandError("round", "ROUND_CONFLICT", expected=args.expect_round, actual=actual)
+        if active and latest.get("dispatch_kind") != "reverify":
+            raise CommandError("round", "ROUND_INTERRUPTED", round_id=active)
+    if active:
+        _recover_interrupted_round(repo, run, state, active, fallback_tier=latest.get("tier", "sol"))
+    with ledger.run_lock(repo, run_id):
+        run = _read_run(repo, run_id)
+        state = _slice(run, slice_id)
+        _require_unstaged(run, state, "reverify")
         if active := state["active_round_id"]:
             raise CommandError("round", "ROUND_INTERRUPTED", round_id=active)
         latest = _latest_round(state)
@@ -538,7 +564,7 @@ def _reverify(args):
     repo, run_id, slice_id = args.repo, args.run_id, args.slice_id
     with ledger.slice_lock(repo, run_id, slice_id, blocking=False):
         run, state, started = _start_reverify(args)
-        metrics = {"output_tokens": 0, "input_tokens": 0, "cached_input_tokens": 0}
+        metrics = dict(_REVERIFY_METRICS)
         turn = TurnResult(True, 0, started["backend"], started["session_id"], worker_state="completed", metrics=metrics)
         try:
             git.update_step_round_config(state["wt_real"], run_id=run_id, slice_id=slice_id,
