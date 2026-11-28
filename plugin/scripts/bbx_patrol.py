@@ -97,9 +97,7 @@ with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         receipt["status"] = "SCRIPT_LAUNCH_ERROR"
     else:
         receipt.update(target_invoked=True, phase="target", exit_code=target.returncode)
-        if target.returncode < 0:
-            receipt["status"] = "TARGET_ABNORMAL_EXIT"
-        elif max(stdout.tell(), stderr.tell()) > 4096:
+        if max(stdout.tell(), stderr.tell()) > 4096:
             receipt["status"] = "OUTPUT_LIMIT"
         else:
             stdout.seek(0)
@@ -108,10 +106,13 @@ with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
             if target.returncode and re.search(r"(?m)^(?:SyntaxError:|.*: (?:syntax error|Syntax error))", errors):
                 receipt["status"] = "SCRIPT_SYNTAX_ERROR"
             elif target.returncode and re.search(
-                r"(?m)^(?:ModuleNotFoundError:|ImportError:|.*Cannot find module|.*command not found|.*: not found$)",
+                r"(?m)^(?:ModuleNotFoundError:|ImportError:|.*Cannot find (?:module|package)"
+                r"|.*command not found|.*: not found$|dyld.*Library not loaded:)",
                 errors,
             ):
                 receipt["status"] = "MISSING_DEPENDENCY"
+            elif target.returncode < 0:
+                receipt["status"] = "TARGET_ABNORMAL_EXIT"
             else:
                 receipt.update(status="OBSERVED", stdout=output, stderr=errors)
 fd, temporary = tempfile.mkstemp(dir=destination.parent)
@@ -123,6 +124,7 @@ os.replace(temporary, destination)
 _SCRIPT_ERRORS = {"SCRIPT_SYNTAX_ERROR", "SCRIPT_LAUNCH_ERROR"}
 _OBSERVATIONS = _SCRIPT_ERRORS | {"OBSERVED", "MISSING_DEPENDENCY", "TARGET_ABNORMAL_EXIT", "OUTPUT_LIMIT"}
 _OK_PROBES = {"PASS", "ASSERTION_FAILED", "TARGET_ABNORMAL_EXIT"}
+_INFRASTRUCTURE_ERRORS = {"SEATBELT_UNAVAILABLE", "PROBE_SETUP_FAILED", "PROCESS_CLEANUP_FAILED"}
 _CALENDAR_RANGES = {"Minute": (0, 59), "Hour": (0, 23), "Day": (1, 31), "Weekday": (0, 7), "Month": (1, 12)}
 
 
@@ -163,7 +165,7 @@ def _validate_schema(value, schema):
         for item in value:
             _validate_schema(item, schema["items"])
     elif (type(value) is not str or not schema.get("minLength", 0) <= len(value) <= schema.get("maxLength", 4096)
-          or "\0" in value or (schema.get("enum") and value not in schema["enum"])
+          or re.search(r"[\x00\ud800-\udfff]", value) or (schema.get("enum") and value not in schema["enum"])
           or (schema.get("pattern") and not re.fullmatch(schema["pattern"], value))):
         raise ValueError("Invalid structured output string")
 
@@ -228,7 +230,10 @@ def _tracked_entries(repo, oid):
             fields, path = record.split(b"\t", 1)
             mode, kind, blob = fields.decode().split()
             if kind == "blob" and mode in ("100644", "100755"):
-                entries[os.fsdecode(path)] = (mode, blob)
+                try:
+                    entries[path.decode("utf-8")] = (mode, blob)
+                except UnicodeDecodeError:
+                    continue
     return entries
 
 
@@ -289,7 +294,6 @@ def _probe_key(probe):
 
 def _valid_probes(payload, entries):
     ids = Counter(probe["probe_id"] for probe in payload["probes"])
-    seen = set()
     for probe in payload["probes"]:
         path, runtime = probe["target"], probe["runtime"]
         if ids[probe["probe_id"]] != 1 or path not in entries:
@@ -302,10 +306,7 @@ def _valid_probes(payload, entries):
             continue
         if len({item["assertion_id"] for item in probe["assertions"]}) != len(probe["assertions"]):
             continue
-        key = _probe_key(probe)
-        if key not in seen:
-            seen.add(key)
-            yield probe
+        yield probe
 
 
 def _run_probe(repo, oid, probe):
@@ -320,6 +321,8 @@ def _run_probe(repo, oid, probe):
     cmd = driver + ' -B "$PATROL_REPRO_SCRIPT" ' + arguments
     host = bbx_git.run_patrol_probe_cmd(repo, pinned_oid=oid, probe_cmd=cmd, probe_script=_PROBE_DRIVER)
     result = _classify_probe(host, probe["assertions"], binding)
+    if result["status"] in _INFRASTRUCTURE_ERRORS:
+        raise PatrolStoreError(result["status"])
     return {**result, "host_receipt_digest": _digest({"oid": oid, "probe": probe, "receipt": host})}
 
 
@@ -341,10 +344,12 @@ def _classify_probe(host, assertions, binding):
     invoked, phase, code = (receipt.get(key) for key in ("target_invoked", "phase", "exit_code"))
     if invoked is False and phase == "launch" and code is None and status in {"MISSING_DEPENDENCY", "SCRIPT_LAUNCH_ERROR"}:
         return {"status": status}
-    if invoked is not True or phase != "target" or type(code) is not int or (code < 0) != (status == "TARGET_ABNORMAL_EXIT"):
+    if invoked is not True or phase != "target" or type(code) is not int:
         return {"status": "INVALID_RECEIPT"}
     if status not in {"OBSERVED", "TARGET_ABNORMAL_EXIT"}:
         return {"status": status}
+    if (code < 0) != (status == "TARGET_ABNORMAL_EXIT"):
+        return {"status": "INVALID_RECEIPT"}
     if not assertions:
         return {"status": "ZERO_ASSERTIONS"}
     result = {"target_invoked": True, "phase": phase, "exit_code": code}
@@ -372,17 +377,23 @@ def _failure_signal(result, assertion_id):
 
 
 def _coverage_pass(repo, oid, store, payload, entries, remaining):
-    checked = {}
-    for probe in list(_valid_probes(payload, entries))[:remaining]:
+    checked, results, seen = {}, {}, set()
+    for probe in _valid_probes(payload, entries):
+        key = _probe_key(probe)
+        if key in seen:
+            checked[probe["probe_id"]] = probe
+            continue
+        if len(seen) >= remaining:
+            continue
+        seen.add(key)
         result = _run_probe(repo, oid, probe)
-        if result["status"] in {"SEATBELT_UNAVAILABLE", "PROCESS_CLEANUP_FAILED"}:
-            raise PatrolStoreError(result["status"])
         store.record_coverage({
             "oid": oid, "target": probe["target"], "input_class": probe["input_class"],
             "result": result["status"], "host_receipt_digest": result["host_receipt_digest"],
         })
-        checked[probe["probe_id"]] = (probe, result)
-    return checked
+        checked[probe["probe_id"]] = probe
+        results[probe["probe_id"]] = result["status"]
+    return checked, results
 
 
 def _explore(args, repo, oid, store, entries, scope):
@@ -398,21 +409,18 @@ def _explore(args, repo, oid, store, entries, scope):
     )
     turn = bbx_adapters.run_review(prompt_text=prompt, **review)
     payload = _review_output(turn, PATROL_EXPLORER_SCHEMA)
-    checked = _coverage_pass(repo, oid, store, payload, entries, _PROBE_LIMIT)
-    counts = Counter(result["status"] for _, result in checked.values())
-    remaining = _PROBE_LIMIT - len(checked)
-    retry = bool(turn.session_id and remaining and (
-        counts.keys() <= _SCRIPT_ERRORS or counts.keys() == {"ZERO_ASSERTIONS"}
-    ))
+    checked, results = _coverage_pass(repo, oid, store, payload, entries, _PROBE_LIMIT)
+    counts = Counter(results.values())
+    remaining = _PROBE_LIMIT - len(results)
+    retry = bool(turn.session_id and remaining and counts.keys() <= _SCRIPT_ERRORS | {"ZERO_ASSERTIONS"})
     if retry:
         prompt = ("Return corrected probes and candidate links for the same pinned commit. "
                   "The host found no effective test or all selected tests failed to launch. Diagnostics: "
-                  + _json({"probe_results": {key: result["status"] for key, (_, result) in checked.items()},
-                           "remaining_budget": remaining}))
+                  + _json({"probe_results": results, "remaining_budget": remaining}))
         turn = bbx_adapters.run_review(prompt_text=prompt, session_id=turn.session_id, **review)
         payload = _review_output(turn, PATROL_EXPLORER_SCHEMA)
-        checked = _coverage_pass(repo, oid, store, payload, entries, remaining)
-        counts.update(result["status"] for _, result in checked.values())
+        checked, results = _coverage_pass(repo, oid, store, payload, entries, remaining)
+        counts.update(results.values())
     return payload["candidates"], checked, dict(counts), retry
 
 
@@ -421,10 +429,9 @@ def _reproduced(repo, oid, store, entries, candidates, checked):
     repeats = {}
     active = {issue["fingerprint"] for issue in _issues(store) if issue["status"] != patrol_store.CLOSED}
     for candidate in candidates:
-        matched = checked.get(candidate["probe_id"])
-        if not matched:
+        probe = checked.get(candidate["probe_id"])
+        if not probe:
             continue
-        probe, _ = matched
         assertion_id = candidate["assertion_id"]
         if assertion_id not in {item["assertion_id"] for item in probe["assertions"]}:
             continue
@@ -514,6 +521,8 @@ def _run_pinned(args, repo, oid, store):
         run.update(probe_results=counts, explorer_retried=retried)
         reproduced = _reproduced(repo, oid, store, entries, candidates, checked)
         run["reproduced"] = reproduced
+        if reproduced:
+            store.record_run(run_id, run)
         drafts = _skeptic(args, repo, oid, store, run_id, reproduced)
         run.update(status="COMPLETED", issue_ids=[item["issue"]["issue_id"] for item in drafts if "issue" in item])
     except (PatrolStoreError, OSError, subprocess.SubprocessError) as exc:
@@ -680,14 +689,15 @@ def handle_cli(args):
             flags[option.flag] = value if isinstance(value, str) else ""
     validate_patrol_options(args.action, flags)
     repo = _repo_root(args.repo)
+    primary = Path(policy.workspace_root(str(repo)))
     action = args.action
     if action == "schedule":
         operation = "enable" if args.enable else "disable" if args.disable else "status"
         try:
-            return manage_schedule(repo, operation, calendar=args.calendar)
+            return manage_schedule(primary, operation, calendar=args.calendar)
         except (triage_mailer.LaunchdError, plistlib.InvalidFileException) as exc:
             raise PatrolStoreError(str(exc)) from exc
-    store = PatrolStore(repo, max_open_drafts=defaults.DEFAULT_PATROL_MAX_OPEN_DRAFTS, max_issues_per_run=_ISSUE_LIMIT)
+    store = PatrolStore(primary, max_open_drafts=defaults.DEFAULT_PATROL_MAX_OPEN_DRAFTS, max_issues_per_run=_ISSUE_LIMIT)
     if action == "run":
         return _run(args, repo, store)
     if action == "list":

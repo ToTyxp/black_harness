@@ -1,7 +1,6 @@
 """Verify patrol orchestration through the unified CLI, with local fixture repositories."""
 
 from contextlib import redirect_stdout
-import datetime as dt
 from io import StringIO
 import json
 import os
@@ -32,7 +31,7 @@ def turn(payload, *, session=None):
     return TurnResult(True, 0, "codex", session_id=session, raw_text=raw)
 
 
-def test_probe(name, *, path=None, args=(), expected="0"):
+def probe_spec(name, *, path=None, args=(), expected="0"):
     return dict(probe_id=name, target=path or f"{name}.py", input_class="empty-input", runtime="python3",
                 args=list(args), assertions=[dict(assertion_id="exit", field="exit_code", expected=expected)])
 
@@ -166,7 +165,7 @@ class PatrolEngineCLITests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "Foundation probe runner requires macOS")
     def test_empty_or_broken_probe_resumes_once_with_the_same_session(self):
         session = str(uuid4())
-        for first in ([], [test_probe("syntax")]):
+        for first in ([], [probe_spec("syntax")]):
             with self.subTest(first=first), self.shell_probe():
                 self.commit({"syntax.py": f"def incomplete{len(first)}(\n"})
                 response = turn({"probes": first, "candidates": []}, session=session)
@@ -190,8 +189,9 @@ class PatrolEngineCLITests(unittest.TestCase):
             "dependency.py": "import bbx_missing_fixture_dependency\n",
             "second.py": "raise SystemExit(1)\n",
         })
-        probes = [test_probe(name) for name in names]
-        candidates = [candidate(name) for name in names]
+        probes = [probe_spec(name) for name in names]
+        probes.append(probe_spec("alias", path="functional.py"))
+        candidates = [candidate("alias"), *(candidate(name) for name in names[1:])]
         confirmed = {fingerprint("functional.py"), fingerprint("second.py")}
         attempts = {name: [] for name in names}
         original = patrol.bbx_git.run_patrol_probe_cmd
@@ -211,7 +211,7 @@ class PatrolEngineCLITests(unittest.TestCase):
                 self.assertIn("functional.py", kwargs["prompt_text"])
                 self.assertIn("empty inputs", kwargs["prompt_text"])
                 self.commit({"functional.py": "raise SystemExit(0)\n"})
-                return turn({"probes": probes, "candidates": candidates})
+                return turn({"probes": probes, "candidates": candidates}, session=str(uuid4()))
             self.assertEqual(kwargs["role"], "reviewer")
             self.assertTrue(kwargs["readonly"])
             self.assertIs(kwargs["output_schema"], patrol.PATROL_SKEPTIC_SCHEMA)
@@ -229,6 +229,7 @@ class PatrolEngineCLITests(unittest.TestCase):
               patch.object(patrol.bbx_adapters, "run_review", side_effect=review) as model):
             result = self.patrol("run", "--focus", "empty inputs", "--effort", "low", "--model", "sol", "--json")
         self.assertEqual(result["status"], "COMPLETED", result)
+        self.assertFalse(result["explorer_retried"])
         self.assertEqual(result["probe_results"], {"ASSERTION_FAILED": 2, "SCRIPT_SYNTAX_ERROR": 1, "MISSING_DEPENDENCY": 1})
         self.assertEqual({name: row[1:] for name, row in attempts.items()}, {name: [1, 1] for name in names})
         self.assertEqual(model.call_count, 2)
@@ -297,7 +298,38 @@ class PatrolEngineCLITests(unittest.TestCase):
             review.assert_not_called()
         self.assertFalse((self.repo / ".git" / "bbx" / "reviews").exists())
 
+    def test_reproduction_rejects_changed_observations_missing_receipts_and_timeouts(self):
+        self.commit({"main.py": "print(1)\n"})
+        probe = probe_spec("main")
+        payload = {"probes": [probe], "candidates": [candidate("main")]}
+
+        def observed(code):
+            return {"status": "OBSERVED", "exit_code": code, "target_invoked": True,
+                    "phase": "target", "stdout": "", "stderr": ""}
+
+        for detail in (observed(2), None, {"timed_out": True}):
+            with self.subTest(detail=detail):
+                self.commit({"counter.txt": repr(detail)})
+                observations = iter((observed(1), observed(1), detail))
+
+                def host(repo, *, pinned_oid, probe_cmd, probe_script):
+                    result = next(observations)
+                    if result == {"timed_out": True}:
+                        return {"ok": False, "exit_code": 124, **result}
+                    binding = shlex.split(probe_cmd)[-1]
+                    return {"ok": True, "exit_code": 0, "result": {**result, "binding": binding} if result else None}
+
+                with (patch.object(patrol.bbx_git, "run_patrol_probe_cmd", side_effect=host) as run,
+                      patch.object(patrol.bbx_adapters, "run_review", return_value=turn(payload)) as model):
+                    result = self.patrol("run")
+                self.assertEqual(result["issue_ids"], [])
+                self.assertEqual(run.call_count, 3)
+                model.assert_called_once()
+
     def test_independent_launchd_calendars_and_failed_update_rollback(self):
+        self.commit({"main.py": "print(1)\n"})
+        linked = self.root / "linked"
+        self.git("worktree", "add", "-qb", "linked", str(linked))
         other = self.root / "second repo"
         self.init_repo(other)
         first_command = ("patrol", self.repo, "schedule")
@@ -308,6 +340,7 @@ class PatrolEngineCLITests(unittest.TestCase):
             self.assertFalse(self.cli(*first_command, "--status")["installed"])
             self.assertFalse((self.home / "Library").exists())
             first = self.cli(*first_command, "--enable", "--calendar", json.dumps(calendar))
+            self.assertEqual(self.cli("patrol", linked, "schedule", "--status")["label"], first["label"])
             second = self.cli(*other_command, "--enable", "--calendar", '[{"Hour":8},{"Hour":20}]')
             self.assertNotEqual(first["label"], second["label"])
             first_plist, second_plist = Path(first["plist"]), Path(second["plist"])
