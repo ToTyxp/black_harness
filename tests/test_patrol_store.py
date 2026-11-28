@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import json
 from pathlib import Path
+import shlex
 import stat
 import subprocess
 import sys
@@ -38,6 +39,17 @@ def finding(name="restore"):
 
 def jsonl(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def handoff_slice(**changes):
+    return {
+        "slice_id": "regression-fix",
+        "intent": "Preserve explicit empty names during normalization.",
+        "context_refs": ["./docs/behavior.md"],
+        "scope": {"allowed": ["formatter.py", "test_preserve.py"], "protected": ["docs/**"]},
+        "verify_cmd": "python3 -B -m unittest test_preserve.py",
+        **changes,
+    }
 
 
 class PatrolStoreTests(unittest.TestCase):
@@ -86,6 +98,7 @@ class PatrolStoreTests(unittest.TestCase):
         run_file.write_text("{}", encoding="utf-8")
         (self.store.root / "state.json").write_text('{"open_drafts": 99}', encoding="utf-8")
         reopened = patrol.PatrolStore(self.repo, log_dir=self.logs)
+        self.assertEqual(reopened.read_run("run-1"), record)
         self.assertEqual(reopened.recover(), {"run_ids": ["run-1"], "coverage_count": 0, "open_drafts": 1})
         self.assertEqual(json.loads(run_file.read_text(encoding="utf-8")), record)
         self.assertEqual(draft.read_bytes(), expected)
@@ -250,6 +263,94 @@ class PatrolStoreTests(unittest.TestCase):
                     self.store.publish_issue_to_github(issue_id, "owner/repo")
                 run.assert_called_once()
                 self.assertEqual(run.call_args.args[0][2], "list")
+
+    def test_handoff_rejects_transient_commands_and_inexact_root_scope(self):
+        issue_id = self.store.add_draft("run-1", finding())["issue"]["issue_id"]
+        invalid = (
+            ({"context_refs": [str(self.repo / "docs/behavior.md")]}, "repository-relative"),
+            ({"context_refs": ["../behavior.md"]}, "repository-relative"),
+            ({"context_refs": ["C:/scratch/behavior.md"]}, "repository-relative"),
+            ({"context_refs": ["docs/*.md"]}, "literal"),
+            ({"context_refs": [".task-tmp/probe.py"]}, "protected metadata"),
+            ({"scope": {"allowed": ["*.py"], "protected": [], "allow_root_files": True}}, "root file"),
+            ({"scope": {"allowed": ["*.py"], "protected": []}}, "committed at HEAD or writable"),
+            ({"scope": {"allowed": ["test_preserve.py"], "protected": ["test_preserve.py"]}},
+             "committed at HEAD or writable"),
+            ({"verify_cmd": "python3 -B -m unittest $PATROL_REPRO_SCRIPT"}, "literal"),
+            ({"verify_cmd": "python3 -B -m unittest ${TMPDIR}/test_preserve.py"}, "literal"),
+            ({"verify_cmd": "python3 -B -m unittest /tmp/test_preserve.py"}, "repository-relative"),
+            ({"verify_cmd": "python3 -B -m unittest test_preserve.py; true"}, "verify_cmd"),
+            ({"verify_cmd": "true"}, "verify_cmd"),
+            ({"verify_cmd": "python3 -m unittest tests/test_missing.py"}, "committed at HEAD or writable"),
+        )
+        for changes, reason in invalid:
+            with self.subTest(changes=changes), self.assertRaisesRegex(patrol.PatrolStoreError, reason):
+                self.store.export_handoff_slices(issue_id, [handoff_slice(**changes)])
+        with self.assertRaisesRegex(patrol.PatrolStoreError, "duplicate"):
+            self.store.export_handoff_slices(issue_id, [handoff_slice(), handoff_slice(slice_id="REGRESSION-FIX")])
+        self.assertEqual(list((self.store.root / "handoff").iterdir()), [])
+        self.assertEqual(len(jsonl(self.store.root / "basket/issues.jsonl")), 1)
+
+    def test_handoff_reuses_committed_regression_but_rejects_untracked_file(self):
+        case = self.repo / "tests/test_existing.py"
+        case.parent.mkdir()
+        case.write_text(
+            "import unittest\n\n"
+            "class ExistingTest(unittest.TestCase):\n"
+            "    def test_preserve_spaces(self):\n"
+            "        self.assertEqual('a  b'.split(' '), ['a', '', 'b'])\n",
+            encoding="utf-8",
+        )
+        issue_id = self.store.add_draft("run-1", finding())["issue"]["issue_id"]
+        spec = handoff_slice(verify_cmd="python3 -m unittest tests/test_existing.py")
+        with self.assertRaisesRegex(patrol.PatrolStoreError, "committed at HEAD or writable"):
+            self.store.export_handoff_slices(issue_id, [spec])
+        for args in (["init", "-q", "--template="], ["add", "tests/test_existing.py"], ["commit", "-qm", "test"]):
+            subprocess.run(
+                ["git", "-C", str(self.repo), "-c", "user.name=Patrol Test", "-c", "user.email=patrol@example.invalid",
+                 "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+                check=True, capture_output=True,
+            )
+        path = self.store.export_handoff_slices(issue_id, [spec])
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest[0]["verify_cmd"], "python3 -B -m unittest tests/test_existing.py")
+
+    def test_exported_handoff_verifies_defective_and_fixed_versions_and_recovers(self):
+        formatter = self.repo / "formatter.py"
+        formatter.write_text("def normalize(name):\n    return name or 'unknown'\n", encoding="utf-8")
+        (self.repo / "test_preserve.py").write_text(
+            "import unittest\n"
+            "from formatter import normalize\n\n"
+            "class FormatterTest(unittest.TestCase):\n"
+            "    def test_explicit_empty_name(self):\n"
+            "        self.assertEqual(normalize(''), '')\n",
+            encoding="utf-8",
+        )
+        issue_id = self.store.add_draft("run-1", finding())["issue"]["issue_id"]
+        spec = handoff_slice()
+        nested = {"slice_id": spec.pop("slice_id"), "spec": spec}
+        path = self.store.export_handoff_slices(issue_id, [nested])
+        self.assertEqual(path, self.store.root / "handoff" / f"{issue_id}.slices.json")
+        exported = path.read_bytes()
+        manifest = json.loads(exported)
+        self.assertEqual(len(manifest), 1)
+        self.assertEqual(manifest[0]["context_refs"], ["docs/behavior.md"])
+        _, missing = patrol.bbx_ledger.validate_slice_spec(manifest[0], require_runnable=True)
+        self.assertEqual(missing, [])
+        patrol.git_fence.validate_scope(manifest[0]["scope"])
+        command = shlex.split(manifest[0]["verify_cmd"])
+        red = subprocess.run(command, cwd=self.repo, capture_output=True, text=True, timeout=10)
+        self.assertEqual(red.returncode, 1, red.stderr)
+        self.assertIn("FAIL: test_explicit_empty_name", red.stderr)
+        formatter.write_text(
+            "def normalize(name):\n    return 'unknown' if name is None else name\n", encoding="utf-8",
+        )
+        green = subprocess.run(command, cwd=self.repo, capture_output=True, text=True, timeout=10)
+        self.assertEqual(green.returncode, 0, green.stderr)
+        self.assertIn("Ran 1 test", green.stderr)
+        path.unlink()
+        patrol.PatrolStore(self.repo, log_dir=self.logs).recover()
+        self.assertEqual(path.read_bytes(), exported)
 
 
 if __name__ == "__main__":

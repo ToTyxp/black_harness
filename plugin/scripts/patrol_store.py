@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import unicodedata
@@ -27,6 +28,8 @@ for source_dir in (PLUGIN_ROOT, PLUGIN_ROOT / "scripts", PLUGIN_ROOT / "runtime"
     if str(source_dir) not in sys.path:
         sys.path.insert(0, str(source_dir))
 
+import bbx_ledger
+from bbx_schema import MODULE_ID_RE
 import telemetry_store
 from guards import git_fence
 
@@ -85,9 +88,12 @@ def _repo_path(path):
     if not isinstance(path, str) or re.search(r"[:\x00-\x1f\x7f]", path):
         raise PatrolStoreError("Expected a repository-relative path")
     try:
-        return git_fence.normalize_rel_repo_path(path)
+        normal = git_fence.normalize_rel_repo_path(path)
     except git_fence.SchemaError:
         raise PatrolStoreError("Expected a repository-relative path") from None
+    if normal.startswith("~"):
+        raise PatrolStoreError("Expected a repository-relative path")
+    return normal
 
 
 def _stable_path(path):
@@ -212,6 +218,8 @@ def _apply_issue(issues, event):
             status=PUBLISHED, github_repo=event["github_repo"],
             github_issue_number=event["github_issue_number"],
         )
+    elif action == "handoff_exported":
+        issues[issue_id]["handoff_slices"] = event["slices"]
     else:
         raise PatrolStoreError("Unknown issue journal action")
 
@@ -269,16 +277,17 @@ def _record_issue(dirs, issues, issue_id, action, **fields):
     _append(dirs["basket"], _ISSUES, event)
     _apply_issue(issues, event)
     issue = issues[issue_id]
-    if action != "publish_pending":
+    if action == "handoff_exported":
+        _write_handoff(dirs, issue)
+    elif action != "publish_pending":
         _write_draft(dirs, issue)
     return issue
 
 
 def _find_issue(issues, issue_id):
-    try:
-        return issues[issue_id]
-    except KeyError:
-        raise PatrolStoreError("Unknown patrol issue") from None
+    if not isinstance(issue_id, str) or issue_id not in issues:
+        raise PatrolStoreError("Unknown patrol issue")
+    return issues[issue_id]
 
 
 def _is_suppressed(root, key, now):
@@ -376,6 +385,105 @@ def _create_github_issue(repo, title, body, timeout):
     return int(match[1])
 
 
+def _handoff_name(issue):
+    return f"{issue['issue_id']}.slices.json"
+
+
+def _write_handoff(dirs, issue):
+    _write_json(dirs["handoff"], _handoff_name(issue), issue["handoff_slices"])
+
+
+def _handoff_path(path):
+    if not isinstance(path, str) or re.search(r"[$\\`*?\[\]{}]", path):
+        raise PatrolStoreError("Handoff requires a literal repository-relative path")
+    normal = _repo_path(path)
+    if normal.split("/")[0] in git_fence.HARD_PROTECTED_EXACT:
+        raise PatrolStoreError("Handoff path points into protected metadata")
+    return normal
+
+
+def _normalize_scope(scope):
+    git_fence.validate_scope(scope)
+    if scope.get("allow_root_files"):
+        raise PatrolStoreError("Handoff scope must list each writable root file explicitly")
+    for key in ("allowed", "protected", "allow_large_assets"):
+        if key in scope:
+            patterns = []
+            for pattern in scope[key]:
+                path = pattern.strip().strip("`").strip()
+                if re.search(r"[$\\`]", path):
+                    raise PatrolStoreError("Handoff scope must use repository-relative patterns")
+                normal = _repo_path(path)
+                patterns.append(normal + ("/" if path.endswith("/") else ""))
+            scope[key] = patterns
+    return scope
+
+
+def _head_has_file(repo, path):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_CEILING_DIRECTORIES=str(repo.parent))
+    try:
+        result = subprocess.run(
+            ["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(repo),
+             "ls-tree", "-z", "HEAD", "--", path],
+            capture_output=True, timeout=5, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and result.stdout.startswith((b"100644 blob ", b"100755 blob "))
+
+
+def _handoff_verify(repo, command, scope):
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        argv = []
+    if argv[:2] == ["python3", "-B"]:
+        argv.pop(1)
+    if len(argv) != 4 or argv[:3] != ["python3", "-m", "unittest"]:
+        raise PatrolStoreError("Handoff verify_cmd must run python3 -m unittest on a repository test file")
+    path = _handoff_path(argv[3])
+    if not re.fullmatch(r"[A-Za-z0-9_./-]+\.py", path) or path.startswith("-"):
+        raise PatrolStoreError("Handoff verify_cmd must name a repository-relative Python test file")
+    candidate = (repo / path).resolve()
+    if not candidate.is_relative_to(repo) or (candidate.exists() and not candidate.is_file()):
+        raise PatrolStoreError("Handoff verify_cmd points outside the repository or to a non-file")
+    writable, _ = git_fence.check_path_scope(path, scope["allowed"], scope["protected"])
+    if not writable and not _head_has_file(repo, path):
+        raise PatrolStoreError("Handoff test must be committed at HEAD or writable in the slice scope")
+    return shlex.join(["python3", "-B", "-m", "unittest", path])
+
+
+def _handoff_manifest(repo, slices):
+    if not isinstance(slices, list) or not slices:
+        raise PatrolStoreError("Handoff requires a nonempty array of slices")
+    manifest, used = [], set()
+    for item in slices:
+        if not isinstance(item, dict):
+            raise PatrolStoreError("Handoff slice must be an object")
+        slice_id = _match(item.get("slice_id"), MODULE_ID_RE, "slice_id")
+        key = slice_id.casefold()
+        if key in used or slice_id.startswith(".") or slice_id.endswith(".lock") or ".." in slice_id:
+            raise PatrolStoreError("Invalid or duplicate handoff slice ID")
+        used.add(key)
+        fields = {name: value for name, value in item.items() if name not in ("slice_id", "backend")}
+        if "spec" in fields:
+            if len(fields) != 1 or not isinstance(fields["spec"], dict):
+                raise PatrolStoreError("Ambiguous handoff slice spec")
+            fields = fields["spec"]
+        fields = dict(fields)
+        if isinstance(fields.get("context_refs"), list):
+            fields["context_refs"] = [_handoff_path(path) for path in fields["context_refs"]]
+        spec, _ = bbx_ledger.validate_slice_spec(fields, require_runnable=True)
+        scope = _normalize_scope(spec["scope"])
+        spec["verify_cmd"] = _handoff_verify(repo, spec["verify_cmd"], scope)
+        entry = {"slice_id": slice_id, **spec}
+        if "backend" in item:
+            entry["backend"] = _required_text(item, "backend")
+        manifest.append(entry)
+    return manifest
+
+
 class PatrolStore:
     """One repository's journals, protected by a single exclusive flock."""
 
@@ -413,7 +521,7 @@ class PatrolStore:
                 lock = stack.enter_context(telemetry_store.open_regular(".patrol.lock", os.O_RDWR, dir_fd=root))
             fcntl.flock(lock, fcntl.LOCK_EX)
             dirs = {"root": root}
-            for name, parent in (("runs", "root"), ("basket", "root"), ("drafts", "basket")):
+            for name, parent in (("runs", "root"), ("basket", "root"), ("drafts", "basket"), ("handoff", "root")):
                 dirs[name] = stack.enter_context(open_dir(name, dir_fd=dirs[parent], create=True))
             yield dirs
 
@@ -432,6 +540,12 @@ class PatrolStore:
             runs[run_id] = record
             _write_state(dirs, runs=runs)
             return record
+
+    def read_run(self, run_id):
+        """Return a run's latest journaled snapshot, if recorded."""
+        _match(run_id, _RULE_TOKEN, "run_id")
+        with self._locked() as dirs:
+            return _runs(dirs["root"]).get(run_id)
 
     def record_coverage(self, observation):
         """Append a host observation and advance its (target, input_class, oid) entry."""
@@ -570,8 +684,20 @@ class PatrolStore:
             _write_state(dirs, issues=issues)
             return number
 
+    def export_handoff_slices(self, issue_id, slices):
+        """Export a BBX manifest with a durable stdlib regression-test command per slice."""
+        with self._locked() as dirs:
+            issues = _issues(dirs["basket"])
+            _find_issue(issues, issue_id)
+            try:
+                manifest = _handoff_manifest(self.repo, slices)
+            except (bbx_ledger.LedgerError, git_fence.SchemaError) as exc:
+                raise PatrolStoreError(exc.message) from None
+            issue = _record_issue(dirs, issues, issue_id, "handoff_exported", slices=manifest)
+            return self.root / "handoff" / _handoff_name(issue)
+
     def recover(self):
-        """Rebuild state, run snapshots, and drafts from complete journal records."""
+        """Rebuild state, run snapshots, drafts, and handoffs from complete journal records."""
         with self._locked() as dirs:
             runs = _runs(dirs["root"])
             issues = _issues(dirs["basket"])
@@ -579,4 +705,6 @@ class PatrolStore:
                 _write_json(dirs["runs"], f"{run_id}.json", record)
             for issue in issues.values():
                 _write_draft(dirs, issue)
+                if "handoff_slices" in issue:
+                    _write_handoff(dirs, issue)
             return _write_state(dirs, runs=runs, issues=issues)
