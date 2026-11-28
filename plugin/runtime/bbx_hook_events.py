@@ -30,7 +30,7 @@ VALID_ANOMALY_TYPES = {
 VALID_ACTIONS = {
     "run_command", "read_tool", "edit_tool", "subagent_tool", "deny_locked_tool", "autopilot_recommended",
     "recast_notes_written", "recast_worktree", "sol_worker_run", "astra_worker_run",
-    "reviewer_run", "plan_audit_run", "pool_probe", "render_receipt", "squad_lead_run", "agile_land",
+    "reviewer_run", "plan_audit_run", "patrol_run", "pool_probe", "render_receipt", "squad_lead_run", "agile_land",
     "child_create", "stage_agile", "land_batch", "child_merge", "salvage_steps", "batch_init",
     "stop_no_tool_call", "stop_error", "stop_user_canceled", "stop_max_invocations", "stop_other", "other_tool",
 }
@@ -207,13 +207,26 @@ SCRIPT_COMPONENTS = {
 }
 
 
-def classify_bridge_outcome(rc, err_str="") -> tuple[bool, str]:
+_BRIDGE_TIMEOUT_REASONS = {
+    "upstream_network_errors", "app_server_timeout", "pool_response_timeout", "wall_clock_exceeded",
+    "idle_timeout", "tool_deadlock_timeout",
+}
+
+
+def classify_bridge_outcome(rc, err_str="", *, reason=None) -> tuple[bool, str]:
     if rc == 0:
         return False, "NONE"
     if rc == 73:
         return True, "APPROVAL_GRAYZONE_ESCALATION"
     if rc == 79:
         return True, "SOL_COMPACTION_ESCALATION"
+    if reason is None and isinstance(err_str, str):
+        reason = _decode_bbx_json_result(err_str).get("reason")
+        if reason is None and re.fullmatch(r"[a-z]+(?:_[a-z0-9]+)+", err_str):
+            reason = err_str
+    if isinstance(reason, str) and reason:
+        kind = "CODEX_UPSTREAM_TIMEOUT" if reason in _BRIDGE_TIMEOUT_REASONS else "GATE_NONZERO_EXIT"
+        return True, kind
     if rc == 75 or "CODEX_UPSTREAM_TIMEOUT" in (err_str or ""):
         return True, "CODEX_UPSTREAM_TIMEOUT"
     return True, "GATE_NONZERO_EXIT"

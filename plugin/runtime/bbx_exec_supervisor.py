@@ -7,16 +7,17 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from bbx_pool_home import (
-    PROFILE_READER, PROFILE_WORKER, child_environment, codex_flags, get_config_dir, read_json, worker_tmpdir, write_json,
+    child_environment, codex_flags, get_config_dir, read_json, worker_tmpdir, write_json,
 )
 from bbx_pool_policy import COMPACTION_ESCALATION, CompactionEscalation, SessionState, session_busy_lock
 from bbx_pool_rpc import error_summary
 from bbx_pool_turn import (
-    OUTPUT_EVENTS, ToolOutput, cache_hit_rate, generation_speed, instructions, is_network_error, role_settings,
+    OUTPUT_EVENTS, ToolOutput, cache_hit_rate, generation_speed, instructions, is_network_error,
+    patrol_turn_config, permission_profile, require_managed_checkout, review_role, role_settings,
     token_counts, track_tool, watchdog_deadline, watchdog_limits,
 )
 from bbx_schema import UUID_RE
-from guards.policy import review_sandbox_cwd
+from guards.policy import PATROL_STRIP_ENV_VARS
 
 RUNTIME = Path(__file__).resolve().parent
 
@@ -92,9 +93,12 @@ class _ExecMetrics:
         return metrics
 
 
-def exec_arguments(codex, home, cwd, role, effort, session, output, schema, *, model=None, readonly=None):
+def exec_arguments(codex, home, cwd, role, effort, session, output, schema, *,
+                   model=None, readonly=None, repo=None, config=None):
     model, level, tier, readonly = role_settings(role, effort, model, readonly)
-    profile = PROFILE_READER if readonly else PROFILE_WORKER
+    if role == "patrol":
+        require_managed_checkout(role, readonly, cwd)
+    profile = permission_profile(role, readonly)
     command = [codex, "--no-daemon", "-a", "never", "exec", "--cd", cwd]
     if session:
         command.append("resume")
@@ -106,12 +110,22 @@ def exec_arguments(codex, home, cwd, role, effort, session, output, schema, *, m
         "-c", "developer_instructions=" + json.dumps(instructions(readonly, role), ensure_ascii=False),
         *codex_flags(home), "-o", str(output),
     ]
-    if readonly or role == "reviewer":
+    if readonly or review_role(role):
         command += ["-c", "project_doc_max_bytes=0"]
-    if readonly:
+    if readonly or role == "patrol":
         command += ["--disable", "multi_agent"]
-    else:
+    if not readonly:
         command += ["-c", "shell_environment_policy.set.TMPDIR=" + json.dumps(str(worker_tmpdir(cwd)), ensure_ascii=False)]
+    if role == "patrol":
+        patrol_config = patrol_turn_config(config if config is not None else get_config_dir(), cwd, repo, readonly)
+        permissions = patrol_config["permissions"][profile]
+        filesystem = ", ".join(f"{json.dumps(path, ensure_ascii=False)} = {json.dumps(access)}"
+                               for path, access in permissions["filesystem"].items())
+        command += [
+            "-c", f"permissions.{profile}.filesystem={{ {filesystem} }}",
+            "-c", f"permissions.{profile}.network.enabled={json.dumps(permissions['network']['enabled'])}",
+            "-c", "shell_environment_policy.exclude=" + json.dumps(patrol_config["shell_environment_policy"]["exclude"]),
+        ]
     if schema:
         command += ["--output-schema", str(schema)]
     if session:
@@ -123,9 +137,11 @@ def fallback(args, home):
     overrides = {"model": getattr(args, "model", None), "readonly": getattr(args, "readonly", None)}
     model, effort, tier, readonly = role_settings(args.role, args.effort, **overrides)
     metrics = {"pool_hit": False, "requested_tier": tier, "effort": effort, "resolved_tier": "unknown", "model": model}
-    if args.role == "reviewer" and not readonly and not review_sandbox_cwd(args.cwd):
+    try:
+        require_managed_checkout(args.role, readonly, args.cwd)
+    except ValueError as exc:
         return 64, "", {**metrics, "anomaly_reason": "invalid_codex_request",
-                        "error_detail": "Executable review requires a managed review checkout"}
+                        "error_detail": str(exc)}
     config = Path(get_config_dir())
     lock = nullcontext()
     if args.session:
@@ -154,6 +170,10 @@ def _run_fallback(args, home, config, readonly, overrides):
         env["BBX_FALLBACK_PROXY_JSON"] = json.dumps(proxy_env)
     else:
         env.pop("BBX_FALLBACK_PROXY_JSON", None)
+    if args.role == "patrol":
+        for key in PATROL_STRIP_ENV_VARS:
+            env.pop(key, None)
+        overrides = {**overrides, "repo": getattr(args, "repo", None), "config": config}
     command = exec_arguments(
         args.codex, home, args.cwd, args.role, args.effort, args.session, args.output, args.schema, **overrides,
     )
@@ -176,7 +196,7 @@ def _find_rollout(home, session_id):
     return ""
 
 
-def _terminate_process_group(proc):
+def terminate_process_group(proc):
     def wait_for_group(timeout):
         deadline = time.monotonic() + timeout
         while True:
@@ -274,7 +294,8 @@ def main():
     codex_home = os.path.expanduser(os.environ["CODEX_HOME"])
     initial_sid = os.environ.get("CODEX_INITIAL_SESSION_ID", "").strip()
     session_id = ""
-    compactions = _Compactions(os.environ.get("BBX_POOL_FALLBACK_ROLE"), supervisor_cfg_dir, run_cwd,
+    role = os.environ.get("BBX_POOL_FALLBACK_ROLE")
+    compactions = _Compactions(role, supervisor_cfg_dir, run_cwd,
                                readonly=os.environ.get("BBX_POOL_FALLBACK_READONLY") == "1")
     rollout_path = _find_rollout(codex_home, initial_sid)
     rollout_offset = 0
@@ -291,6 +312,9 @@ def main():
         raw_proxy = os.environ.get("BBX_FALLBACK_PROXY_JSON")
         proxy_override = json.loads(raw_proxy) if raw_proxy else None
         child_env = child_environment(Path(codex_home), proxy=proxy_override)
+        if role == "patrol":
+            for key in PATROL_STRIP_ENV_VARS:
+                child_env.pop(key, None)
         with open(prompt_file, "rb") as stdin_f:
             proc = subprocess.Popen(
                 cmd,
@@ -321,7 +345,7 @@ def main():
 
     def cleanup_group():
         try:
-            if not _terminate_process_group(proc):
+            if not terminate_process_group(proc):
                 remember_stderr(residual_group)
         except OSError as exc:
             remember_stderr(error_summary(exc))

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -14,6 +15,8 @@ from .defaults import (
 )
 
 CREDENTIAL_ROOTS = ("~/.ssh", "~/.aws")
+GH_CREDENTIAL_ROOTS = ("~/.config/gh",)
+PATROL_STRIP_ENV_VARS = ("GH_TOKEN", "GITHUB_TOKEN")
 CREDENTIAL_BASENAMES = frozenset({"auth.json"})
 CODEX_SENSITIVE_PATHS = ("~/.codex/.env", "~/.codex/config.toml", "~/.codex/proxy-switcher-backups")
 WORKER_SANDBOX_EXTRA_DENY = ("~/.gemini/antigravity", "~/.codex")
@@ -23,6 +26,7 @@ BBX_LOG_ROOT = BBX_RUNS_ROOT + "/logs"
 WORKER_DENIED_PATH_PARTS = CREDENTIAL_BASENAMES | frozenset({".git", ".codex", ".aws", ".ssh", "codex-blackbox"})
 HOST_COMMANDS = frozenset({"sudo", "launchctl", "security", "osascript"})
 WORKER_DENIED_PROGRAMS = HOST_COMMANDS | frozenset({"bbx_ctl.py", "bbx_codex_pool.py"})
+PATROL_DENIED_PROGRAMS = WORKER_DENIED_PROGRAMS | {"gh"}
 COORDINATOR_ONLY_SINGLE = frozenset({"publish-plugin-release.sh"})
 COORDINATOR_ONLY_SUBCMDS = {
     ("resolve_ticket.py", "resolve"), ("bbx.py", "merge-main"), ("bbx.py", "land-batch"), ("bbx.py", "autopilot"),
@@ -67,6 +71,34 @@ def bbx_internal_roots(config_dir=None, *, home=None):
 
 def worker_seatbelt_denied_paths(config_dir=None, *, home=None):
     return {*CREDENTIAL_ROOTS, *WORKER_SANDBOX_EXTRA_DENY, *bbx_internal_roots(config_dir, home=home)}
+
+
+def patrol_credential_roots(*, home=None):
+    home = Path.home() if home is None else home
+    roots = {Path(home_path(path, home)) for path in GH_CREDENTIAL_ROOTS}
+    for key, suffix in (("GH_CONFIG_DIR", ""), ("XDG_CONFIG_HOME", "gh")):
+        if (config := os.environ.get(key)) and (root := Path(home_path(config, home))).is_absolute():
+            roots.add(root / suffix)
+    return roots
+
+
+def patrol_program_paths():
+    """Resolve the host installations of programs excluded from patrol tools."""
+    return {Path(executable) for directory in os.get_exec_path() if os.path.isabs(directory)
+            for name in PATROL_DENIED_PROGRAMS if (executable := shutil.which(name, path=directory))}
+
+
+def patrol_permission_profile(config_dir, cwd, repo, readonly):
+    home = Path.home()
+    blocked = {Path(home_path(path, home)) for path in worker_seatbelt_denied_paths(config_dir, home=home)}
+    blocked.update(patrol_credential_roots(home=home), patrol_program_paths())
+    if repo and Path(repo).resolve() != Path(cwd):
+        blocked.update((Path(repo).resolve(), Path(workspace_root(os.fspath(repo)))))
+    filesystem = {":root": "read"}
+    if not readonly:
+        filesystem[str(cwd)] = "write"
+    filesystem.update({str(path): "none" for path in sorted(blocked | {path.resolve() for path in blocked})})
+    return {"filesystem": filesystem, "network": {"enabled": False}}
 
 
 def trusted_bbx_scripts(home=None):

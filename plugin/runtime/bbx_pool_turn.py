@@ -17,14 +17,16 @@ from guards.defaults import (
     DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_MAX_CONSEC_NET_ERRS, DEFAULT_MAX_WALL_SEC, DEFAULT_TOOL_MAX_SEC,
     MODEL_NAME_PATTERN, ROLE_DEFAULTS,
 )
-from guards.policy import review_sandbox_cwd
+from guards.policy import PATROL_STRIP_ENV_VARS, patrol_permission_profile, review_sandbox_cwd
 from guards.pool_approval import APPROVAL_METHODS, ApprovalPolicy, operation
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 ACTIONS = {
     "sol": "sol_worker_run", "astra": "astra_worker_run",
-    "reviewer": "reviewer_run", "plan-audit": "plan_audit_run",
+    "reviewer": "reviewer_run", "plan-audit": "plan_audit_run", "patrol": "patrol_run",
 }
+PROFILE_PATROL = "bbx_patrol"
+PROFILE_PATROL_READONLY = "bbx_patrol_readonly"
 PROMPTS = Path(__file__).resolve().parent / "prompts"
 MODEL_NAME = re.compile(MODEL_NAME_PATTERN)
 OUTPUT_EVENTS = {
@@ -178,7 +180,7 @@ def role_settings(role, effort, model=None, readonly=None, *, service_tier=None)
     if service_tier is not None and (not isinstance(service_tier, str) or not service_tier):
         raise ValueError("Invalid Codex service tier")
     if not model:
-        alias = "sol" if role == "sol" else "astra"
+        alias = "sol" if role in ("sol", "patrol") else "astra"
         model = os.environ.get(f"CODEX_{alias.upper()}_MODEL") or default_model
     elif service_tier is None:
         if model in ("sol", "astra"):
@@ -186,18 +188,44 @@ def role_settings(role, effort, model=None, readonly=None, *, service_tier=None)
             model = os.environ.get(f"CODEX_{model.upper()}_MODEL") or default_model
         else:
             tier = ROLE_DEFAULTS["sol" if "sol" in model.lower() else "astra"][2]
-    if effort is not None and (role not in ("reviewer", "plan-audit") or effort not in EFFORTS):
+    if effort is not None and (role not in ("reviewer", "plan-audit", "patrol") or effort not in EFFORTS):
         raise ValueError("Unsupported reasoning effort")
     return model, effort or default_effort, service_tier or tier, is_readonly
 
 
 def instructions(readonly, role=None):
     name = "WORKER_AGENTS.md"
-    if readonly:
+    if role == "patrol":
+        name = "PATROL_SKEPTIC_PROMPT.md" if readonly else "PATROL_EXPLORER_PROMPT.md"
+    elif readonly:
         name = "REVIEWER_PROMPT.md"
     elif role == "reviewer":
         name = "CODE_REVIEW_PROMPT.md"
     return (PROMPTS / name).read_text(encoding="utf-8")
+
+
+def review_role(role):
+    return role in ("reviewer", "patrol")
+
+
+def require_managed_checkout(role, readonly, cwd):
+    if review_role(role) and not readonly and not review_sandbox_cwd(cwd):
+        raise ValueError("Executable review requires a managed review checkout")
+
+
+def permission_profile(role, readonly):
+    if role == "patrol":
+        return PROFILE_PATROL_READONLY if readonly else PROFILE_PATROL
+    return PROFILE_READER if readonly else PROFILE_WORKER
+
+
+def patrol_turn_config(config, cwd, repo, readonly):
+    profile = permission_profile("patrol", readonly)
+    return {
+        "permissions": {profile: patrol_permission_profile(config, cwd, repo, readonly)},
+        "shell_environment_policy": {"exclude": list(PATROL_STRIP_ENV_VARS)},
+        "features": {"multi_agent": False},
+    }
 
 
 def resolved_tier(tier):
@@ -223,10 +251,10 @@ class Turn:
             self.role, request.get("effort"), request.get("model"), readonly,
             service_tier=request.get("service_tier"),
         )
-        if self.role == "reviewer" and not self.readonly and not review_sandbox_cwd(self.cwd):
-            raise ValueError("Executable review requires a managed review checkout")
-        self.profile = PROFILE_READER if self.readonly else PROFILE_WORKER
-        self.policy = ApprovalPolicy(config, self.cwd, request.get("repo"), self.readonly)
+        self.patrol = self.role == "patrol"
+        require_managed_checkout(self.role, self.readonly, self.cwd)
+        self.profile = permission_profile(self.role, self.readonly)
+        self.policy = ApprovalPolicy(config, self.cwd, request.get("repo"), self.readonly, role=self.role)
         self.queue = asyncio.Queue()
         self.turn_id = None
         self.turn_sent = False
@@ -330,17 +358,22 @@ class Turn:
                     self.state = SessionState(self.config, self.sid, self.cwd)
                 params = {
                     "model": self.model, "cwd": self.cwd, "serviceTier": self.tier,
-                    "approvalPolicy": "never" if self.readonly else "on-request",
+                    "approvalPolicy": "never" if self.readonly or self.patrol else "on-request",
                     # Codex 0.170.0 accepts one selector. Named profiles retain filesystem deny rules.
                     "permissions": self.profile, "developerInstructions": instructions(self.readonly, self.role),
                     "config": {"model_reasoning_effort": self.effort},
                 }
+                config = params["config"]
+                if self.readonly or review_role(self.role):
+                    config["project_doc_max_bytes"] = 0
                 if self.readonly:
-                    params["config"].update(project_doc_max_bytes=0, features={"multi_agent": False})
-                else:
-                    params["config"]["shell_environment_policy"] = {"set": {"TMPDIR": str(worker_tmpdir(self.cwd))}}
-                    if self.role == "reviewer":
-                        params["config"]["project_doc_max_bytes"] = 0
+                    config["features"] = {"multi_agent": False}
+                if self.patrol:
+                    config.update(patrol_turn_config(self.config, self.cwd, self.policy.repo, self.readonly))
+                if not self.readonly:
+                    config.setdefault("shell_environment_policy", {})["set"] = {
+                        "TMPDIR": str(worker_tmpdir(self.cwd)),
+                    }
                 if resume:
                     params.update(threadId=self.sid, excludeTurns=True)
                     self.rpc.routes[self.sid] = self.queue
@@ -622,6 +655,10 @@ class Turn:
 
     def approval(self, message, params):
         method = message["method"]
+        if self.patrol:
+            self.metrics["approval_red"] += 1
+            self.rpc.respond(message, False)
+            return
         if method not in APPROVAL_METHODS:
             self.metrics["approval_red"] += 1
             self.rpc.respond(message)

@@ -7,8 +7,8 @@ import re
 import shlex
 
 from .policy import (
-    BBX_RUNS_ROOT, WORKER_DENIED_PATH_PARTS, WORKER_DENIED_PROGRAMS, home_path,
-    review_sandbox_cwd, worker_seatbelt_denied_paths,
+    BBX_RUNS_ROOT, PATROL_DENIED_PROGRAMS, WORKER_DENIED_PATH_PARTS, WORKER_DENIED_PROGRAMS, home_path,
+    patrol_credential_roots, review_sandbox_cwd, worker_seatbelt_denied_paths,
 )
 from .shell_guard import (
     cd_destination, dynamic_cd_target, git_subcommand, has_command_substitution, has_direct_cd_chain,
@@ -41,6 +41,7 @@ def operation(method, params, cwd):
     if params.get("grantRoot"):
         paths.append(params["grantRoot"])
     return {
+        "method": method,
         "cwd": params.get("cwd") or str(cwd),
         "command": command if isinstance(command, str) else "",
         "paths": paths,
@@ -92,14 +93,17 @@ def review_approval_paths_within_checkout(cwd, operation, *, home):
 
 
 class ApprovalPolicy:
-    def __init__(self, config, cwd, repo, readonly):
+    def __init__(self, config, cwd, repo, readonly, role=None):
         self.config = Path(config)
         self.cwd = os.path.realpath(cwd)
         self.repo = os.path.realpath(repo) if repo else None
         self.readonly = readonly
+        self.role = role
 
     def _deny_roots(self, home):
         roots = worker_seatbelt_denied_paths(self.config, home=home)
+        if self.role == "patrol":
+            roots.update(patrol_credential_roots(home=home))
         if self.repo and self.repo != self.cwd:
             roots.add(self.repo)
         try:
@@ -117,6 +121,8 @@ class ApprovalPolicy:
     def classify(self, op, *, home=None):
         if self.readonly:
             return "red"
+        patrol = self.role == "patrol"
+        denied_programs = PATROL_DENIED_PROGRAMS if patrol else WORKER_DENIED_PROGRAMS
         home = Path.home() if home is None else home
         siblings = os.path.realpath(home_path(BBX_RUNS_ROOT, home))
         parent = os.path.dirname(self.cwd)
@@ -135,6 +141,10 @@ class ApprovalPolicy:
             return False
 
         try:
+            if patrol:
+                method = op.get("method")
+                if method == PERMISSIONS or method not in APPROVAL_METHODS or op.get("permissions"):
+                    return "red"
             blocked = self._deny_roots(home)
             initial = os.path.join(self.cwd, home_path(op["cwd"], home))
             if red_path(initial, "") or any(red_path(path, initial) for path in _requested_paths(op)):
@@ -157,7 +167,7 @@ class ApprovalPolicy:
                     continue
                 program = os.path.basename(argv[0])
                 args = argv[1:]
-                if program in WORKER_DENIED_PROGRAMS or (program == "git" and git_subcommand(args) == "push"):
+                if program in denied_programs or (program == "git" and git_subcommand(args) == "push"):
                     return "red"
                 if program == "rm" and any(unsafe_rm(args, cwd, self.cwd) for cwd in locations):
                     return "red"

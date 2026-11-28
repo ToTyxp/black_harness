@@ -8,11 +8,15 @@ from .auditor_commands import CapturedApprovalPolicy
 from .auditor_input import before, obj, pick
 from .rpc_capture import identifiers
 from .runtime_contract import instruction_hashes
+from bbx_pool_turn import PROFILE_PATROL, PROFILE_PATROL_READONLY, instructions as role_instructions
 from guards.pool_approval import APPROVAL_METHODS, PERMISSIONS, operation
 
 THREAD_METHODS = {"thread/start", "thread/resume"}
 PROMPT_HASHES = {"bbx_isolated": ("worker_sha256", "code_reviewer_sha256"),
-                 "bbx_readonly": ("reviewer_sha256",)}
+                 "bbx_readonly": ("reviewer_sha256",),
+                 PROFILE_PATROL: ("patrol_explorer_sha256",),
+                 PROFILE_PATROL_READONLY: ("patrol_skeptic_sha256",)}
+PATROL_PROFILES = {PROFILE_PATROL, PROFILE_PATROL_READONLY}
 
 
 @dataclass
@@ -159,9 +163,12 @@ def developer_prompt(ev, check):
         check.cover("rpc_thread_start", [msg.frame])
         keys = PROMPT_HASHES[profile]
         expected = {key: value.lower() for key in keys if isinstance(value := prompts.get(key), str) and value.strip()}
-        if not instruction_hashes(instructions).isdisjoint(expected.values()):
+        hashes = set(expected.values())
+        if not hashes and profile in PATROL_PROFILES:
+            hashes = instruction_hashes(role_instructions(profile == PROFILE_PATROL_READONLY, "patrol"))
+        if not instruction_hashes(instructions).isdisjoint(hashes):
             check.cover("expected_prompts", [msg.frame])
-        elif missing := set(keys) - expected.keys():
+        elif (missing := set(keys) - expected.keys()) and profile not in PATROL_PROFILES:
             for key in missing:
                 check.need(key, [msg.frame])
         else:
@@ -170,7 +177,7 @@ def developer_prompt(ev, check):
 
 def readonly_thread(ev, check):
     for msg in _thread_setup(ev):
-        if _profile(msg.params) != "bbx_readonly":
+        if _profile(msg.params) not in ("bbx_readonly", PROFILE_PATROL_READONLY):
             continue
         cfg = obj(msg.params.get("config"))
         size = pick(cfg, "project_doc_max_bytes", "projectDocMaxBytes")
@@ -343,7 +350,8 @@ def _approval_stream(ev, messages, check):
         facts = obj(msg.frame.data.get("approval_policy")) or obj(ev.manifest.get("approval_policy"))
         policy = CapturedApprovalPolicy(root or "/", repo, profile == "bbx_readonly", facts)
         op = operation(method, msg.params, policy.cwd)
-        expected = method in APPROVAL_METHODS and policy.classify(op, home=policy.home) == "green"
+        expected = (profile not in PATROL_PROFILES and method in APPROVAL_METHODS
+                    and policy.classify(op, home=policy.home) == "green")
         if method == PERMISSIONS and not op["permissions"]:
             expected = False  # An empty grant has the same wire representation as a denial.
         actual = _decision(method, response.result)
