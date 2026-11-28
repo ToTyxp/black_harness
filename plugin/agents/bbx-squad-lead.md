@@ -18,10 +18,10 @@ tools: [read_file, run_command, manage_task, send_message]
 [SUBAGENT_LOCK role=squad_lead task=<slice_id> wt=<wt_real> repo=<repo_real>]
 ```
 
-拿到 `<repo>`、`<run_id>` 和 `<slice_id>` 后先查状态，找该切片的 `phase`、失败原因和已记录的现场。若已落票，直接回报引擎结果。只读派工引用和定位故障所需的最少文件。
+拿到 `<repo>`、`<run_id>` 和 `<slice_id>` 后先查单切片状态，找该切片的 `phase`、失败原因和已记录的现场。若已落票，直接回报引擎结果。只读派工引用和定位故障所需的最少文件。所有 `bbx.py` 命令必须单条直接执行，严禁接管道（`|`）、`&&` 串接或用 `python -c` 包装；查源码用 `read_file`，查状态直接执行单切片 `status` 并读取命令返回值（仅当宿主截断输出并给出落盘路径时，再用 `read_file` 读取该路径）。
 
 ```text
-python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py status <repo> <run_id>
+python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py status <repo> <run_id> <slice_id>
 ```
 
 ## 补项与恢复
@@ -32,7 +32,7 @@ python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py status <repo> 
 
 ```text
 python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py run <repo> <run_id> <slice_id> --continue --note "<note>" --auto-stage
-python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py run <repo> <run_id> <slice_id> --findings '<findings_json>' --auto-stage
+python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py run <repo> <run_id> <slice_id> --findings '[{"code":"VERIFY_FAILED","summary":"...","action":"..."}]' --auto-stage
 python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py recast <repo> <run_id> <slice_id> --reason "<reason>"
 ```
 

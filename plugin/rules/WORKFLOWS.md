@@ -46,6 +46,7 @@ description: BBX V9.0 runbook for optimistic batch dispatch, on-demand recovery,
 ```text
 python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py status <repo>
 python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py status <repo> <run_id>
+python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py status <repo> <run_id> <slice_id>
 python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py probe --backend codex --stats
 ```
 

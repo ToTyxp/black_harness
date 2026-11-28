@@ -255,7 +255,10 @@ def _strip_shell_line_continuations(source: str) -> str:
 
 def _literal_words(source, home):
     source = _strip_shell_line_continuations(source)
-    if re.search(r"[\x00-\x08\x0a-\x1f\x7f]", source):
+    # Reject control characters other than '\n'. Unquoted '\n' still fails
+    # because whitespace skipping only accepts space/tab and _LITERAL_ATOM
+    # only allows '\n' inside complete single or double quotes.
+    if re.search(r"[\x00-\x08\x0b-\x1f\x7f]", source):
         return []
     words = []
     index = 0
@@ -324,13 +327,29 @@ def _gc_applies(args):
                for word in args for option in [word.partition("=")[0]])
 
 
+def _parse_valid_bbx_subcommand(subcommand, args, *, require_all=True):
+    spec = BBX_SUBCOMMANDS.get(subcommand)
+    if spec is None:
+        return None, []
+    selected, positionals = parse_bbx_subcommand_args(subcommand, args)
+    required = int(spec.repo) + sum(is_required for _, is_required in spec.positionals)
+    maximum = int(spec.repo) + len(spec.positionals)
+    if selected is None or len(positionals) > maximum:
+        return None, []
+    if require_all and (
+        len(positionals) < required or any(opt.required and opt.flag not in selected for opt in spec.options)
+    ):
+        return None, []
+    return selected, positionals
+
+
 def is_trusted_coordinator_bbx_command(source: str, cwd: str, *, home=None) -> bool:
     argv = _trusted_bbx_argv(source, cwd, Path.home() if home is None else home)
     if is_bbx_help_argv(argv):
         return True
     return len(argv) > 1 and argv[1] in BBX_AUTO_ALLOW_SUBCMDS and (
         (argv[1] != "gc" or not _gc_applies(argv[2:]))
-        and parse_bbx_subcommand_args(argv[1], argv[2:])[0] is not None
+        and _parse_valid_bbx_subcommand(argv[1], argv[2:], require_all=False)[0] is not None
     )
 
 
@@ -401,6 +420,8 @@ def _has_bbx_operand(source, cwd, home):
 
 
 def locked_bbx_command_denial(source, cwd, lock, *, home=None, slice_matcher=None):
+    if "\x00" in source:
+        return "Command contains a NUL byte."
     home = Path.home() if home is None else home
     argv = _trusted_bbx_argv(source, cwd, home)
     if not argv and not _has_bbx_operand(source, cwd, home):
@@ -423,12 +444,8 @@ def locked_bbx_command_denial(source, cwd, lock, *, home=None, slice_matcher=Non
         return "BBX execution requires an existing repository and an absolute worktree path in the lock."
     repo, wt, cwd = map(os.path.realpath, (repo, wt, cwd))
     spec = BBX_SUBCOMMANDS[subcommand]
-    selected, positionals = parse_bbx_subcommand_args(subcommand, args)
-    required = int(spec.repo) + sum(required for _, required in spec.positionals)
-    maximum = int(spec.repo) + len(spec.positionals)
-    if selected is None or not required <= len(positionals) <= maximum or any(
-        opt.required and opt.flag not in selected for opt in spec.options
-    ):
+    selected, positionals = _parse_valid_bbx_subcommand(subcommand, args)
+    if selected is None:
         return "BBX command does not match the CLI arguments."
     if subcommand == "atlas" and lock["role"] != "squad_lead" and {"--out", "--refresh"} & selected.keys():
         return "Atlas output and refresh require the squad lead."
@@ -517,6 +534,8 @@ def unsafe_rm(args, cwd, root) -> bool:
 
 
 def host_command_denial(source, raw_cwd, protected, non_root, *, home=None) -> str:
+    if "\x00" in source:
+        return "Command contains a NUL byte."
     resolved_home = Path.home() if home is None else home
     trusted_argv, entry_paths = _trusted_bbx_invocation(source, raw_cwd, resolved_home)
     if is_bbx_help_argv(trusted_argv):

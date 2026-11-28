@@ -1601,3 +1601,76 @@ class PreToolUseTests(unittest.TestCase):
                 args = {"CommandLine": f"{self.command} {retired}"}
                 self.assertEqual(classify_post_tool("run_command", args, "", 0),
                                  ("worktree", "run_command", 0, False, "NONE"))
+
+    def test_multiline_quoted_bbx_arguments_and_control_char_guards(self):
+        cmd = f"{self.command} run {self.repo} run v9 --continue --auto-stage"
+        single_quoted_note = (
+            'Upstream Chief Architect has pre-verified all direct File: URLs, keep "待核验" replaced:\n'
+            "1. Museum (CC0 1.0):\n"
+            "   - Red_Monkey: https://commons.wikimedia.org/wiki/File:%27Red_Monkey%27.JPG\n"
+            "2. Additional files:\n"
+            "   - Met woodblock (cropped).jpg"
+        )
+        double_quoted_note = (
+            "Keep the real Unix domain socket server (createBridgeServer) intact:\n"
+            "1) Extract createBridgeHandler helper (check typeof socket.setTimeout === 'function').\n"
+            "2) In test/sidecar_bridge.test.js: call t.skip('EPERM') ONLY on error?.code === 'EPERM'.\n"
+            "Commit cleanly and re-run the frozen verify_cmd."
+        )
+        multiline_findings = '[\n  {"code": "VERIFY_FAILED", "summary": "line1\\nline2"}\n]'
+        for allowed in (
+            f"{cmd} --note '{single_quoted_note}'",
+            f'{cmd} --note "{double_quoted_note}"',
+            f"{cmd} --findings '{multiline_findings}'",
+        ):
+            with self.subTest(allowed=allowed[:80]):
+                self.assertEqual(self.decision(allowed), "allow")
+                self.assertEqual(self.decision(allowed, identity=self.lock), "allow")
+
+        rejected = (
+            f"{cmd}\nwhoami",
+            f"\n{cmd}",
+            f"{cmd}\n",
+            f"{cmd} --note 'unterminated\nwhoami",
+            f'{cmd} --note "unterminated\nwhoami',
+            f"{cmd} --note 'line1\rline2'",
+            f'{cmd} --note "line1\n$(id)"',
+            f'{cmd} --note "line1\n`id`"',
+            f'{cmd} --note "line1\n\\nline2"',
+        )
+        for bad in rejected:
+            with self.subTest(bad=repr(bad)):
+                self.assertEqual(self.decision(bad), "ask")
+                self.assertEqual(self.decision(bad, identity=self.lock), "deny")
+
+        bbx_schema.set_workspace_pause(str(self.repo), False)
+        bbx_schema.set_workspace_autopilot(str(self.repo), True)
+        for bad in rejected:
+            with self.subTest(autopilot_bad=repr(bad)):
+                self.assertEqual(self.decision(bad), "ask")
+
+        for nul_cmd in (f"{cmd} --note 'a\x00b'", "echo 'a\x00b'"):
+            for identity in ("Root request", self.lock):
+                with self.subTest(nul_cmd=repr(nul_cmd), identity=identity):
+                    result = self.pre_tool_use(nul_cmd, identity=identity)
+                    self.assertEqual(result, {
+                        "decision": "deny",
+                        "reason": "SUBAGENT_GUARD_DENY: Command contains a NUL byte.",
+                    })
+
+    def test_status_slice_positional_and_extra_argument_decisions(self):
+        worker = self.lock.replace("squad_lead", "worker")
+        reviewer = self.lock.replace("squad_lead", "reviewer")
+        single = f"{self.command} status {self.repo} run v9"
+        extra = f"{single} extra"
+        for identity in ("Root request", self.lock, worker, reviewer):
+            with self.subTest(single_identity=identity):
+                self.assertEqual(self.decision(single, identity=identity), "allow")
+        self.assertEqual(self.decision(extra), "ask")
+        for identity in (self.lock, worker, reviewer):
+            with self.subTest(extra_identity=identity):
+                self.assertEqual(self.decision(extra, identity=identity), "deny")
+        bbx_schema.set_workspace_pause(str(self.repo), False)
+        bbx_schema.set_workspace_autopilot(str(self.repo), True)
+        self.assertEqual(self.decision(single), "allow")
+        self.assertEqual(self.decision(extra), "ask")

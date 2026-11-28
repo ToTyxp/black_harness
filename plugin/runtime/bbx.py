@@ -957,23 +957,47 @@ def _review(args):
     return result
 
 
-def _status_run(run):
-    slices = {}
-    for slice_id, state in run["slices"].items():
-        view = {key: value for key, value in state.items() if key != "recast_notes_excerpt"}
-        if isinstance(recast := view.get("recast"), dict):
-            view["recast"] = {key: value for key, value in recast.items() if key != "recast_notes_excerpt"}
-        view["rounds"] = [
-            {key: value for key, value in entry.items() if key not in ("findings", "note")}
-            for entry in state["rounds"]
+def _status_slice(state):
+    view = {key: value for key, value in state.items() if key != "recast_notes_excerpt"}
+    if isinstance(recast := view.get("recast"), dict):
+        view["recast"] = {key: value for key, value in recast.items() if key != "recast_notes_excerpt"}
+    view["rounds"] = [
+        {key: value for key, value in entry.items() if key not in ("findings", "note")}
+        for entry in state["rounds"]
+    ]
+    return view
+
+
+def _status_landing(entry, slice_id):
+    if not isinstance(entry, dict):
+        return entry
+    view = dict(entry)
+    if isinstance(view.get("commit_map"), list):
+        view["commit_map"] = [
+            item for item in view["commit_map"] if isinstance(item, dict) and item.get("slice_id") == slice_id
         ]
-        slices[slice_id] = view
+    if isinstance(view.get("slice_heads"), dict):
+        view["slice_heads"] = {k: v for k, v in view["slice_heads"].items() if k == slice_id}
+    return view
+
+
+def _status_run(run, *, slice_id=None):
+    if slice_id is not None:
+        return {
+            **run,
+            "planned_slices": [slice_id],
+            "pending_landing": _status_landing(run.get("pending_landing"), slice_id),
+            "landed": _status_landing(run.get("landed"), slice_id),
+            "slices": {slice_id: _status_slice(_slice(run, slice_id))},
+        }
+    slices = {sid: _status_slice(state) for sid, state in run["slices"].items()}
     return {**run, "slices": slices}
 
 
 def _status(args):
-    if args.run_id:
-        return {"run": _status_run(ledger.load_run_state(args.repo, args.run_id, readonly=True))}
+    if args.run_id is not None:
+        run = ledger.load_run_state(args.repo, args.run_id, readonly=True)
+        return {"run": _status_run(run, slice_id=args.slice_id)}
     runs = [_status_run(ledger.load_run_state(args.repo, run_id, readonly=True))
             for run_id in ledger.list_run_ids(args.repo)]
     merges = [

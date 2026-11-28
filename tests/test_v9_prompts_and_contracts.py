@@ -316,10 +316,12 @@ class V9PromptContractTests(unittest.TestCase):
     def test_lead_recovers_from_status_and_reports_staged_truth(self):
         lead = self.docs["lead"]
         for token in (
-            "bbx.py status <repo> <run_id>", "SPEC_INCOMPLETE",
+            "bbx.py status <repo> <run_id>", "bbx.py status <repo> <run_id> <slice_id>",
+            "必须单条直接执行", "查源码用 `read_file`", "SPEC_INCOMPLETE",
             "bbx.py update-spec <repo> <run_id> <slice_id> --patch",
             "bbx.py run <repo> <run_id> <slice_id> --continue",
             "bbx.py run <repo> <run_id> <slice_id> --findings",
+            '[{"code":"VERIFY_FAILED"',
             "bbx.py recast <repo> <run_id> <slice_id>", "--tier astra",
             "bbx.py stage <repo> <run_id> <slice_id> --cleanup",
             "{status, summary, assumptions}", "`board`", "`staged_oid`",

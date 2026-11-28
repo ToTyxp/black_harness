@@ -1893,6 +1893,51 @@ class EngineTests(unittest.TestCase):
         with patch.object(bbx_git, "gc_repo", side_effect=SystemExit(0)):
             self.assertEqual(self.cli("gc", ok=False)["reason"], "UNEXPECTED_EXIT")
 
+    def test_status_single_slice_projection_and_empty_run_id_validation(self):
+        self.init({"slice_id": "orders", "spec": SPEC}, {"slice_id": "billing", "spec": SPEC})
+        self.cli("run", RUN_ID, "orders", "--note", "private note", "--findings", '["private finding"]')
+        run = self.db.load_run_state(self.repo, RUN_ID)
+        run["slices"]["orders"].update(
+            recast_notes_excerpt="private recast notes",
+            recast={"archive_ref": "archive", "recast_notes_excerpt": "private recast notes"},
+        )
+        landing = {
+            "type": "batch_landed",
+            "landed_oid": LANDED,
+            "current_tip": BASE,
+            "commit_map": [
+                {"slice_id": "orders", "source_oid": TIP, "landed_oid": LANDED},
+                {"slice_id": "billing", "source_oid": "1" * 40, "landed_oid": "2" * 40},
+            ],
+            "slice_heads": {"orders": LANDED, "billing": "2" * 40},
+        }
+        run["pending_landing"] = {**landing, "type": "batch_landing_prepared"}
+        run["landed"] = landing
+        with patch.object(bbx_ledger, "load_run_state", return_value=run):
+            result = self.cli("status", RUN_ID, "orders")["run"]
+        self.assertEqual(list(result["slices"]), ["orders"])
+        self.assertEqual(result["planned_slices"], ["orders"])
+        for field in ("pending_landing", "landed"):
+            self.assertEqual(result[field]["landed_oid"], LANDED)
+            self.assertEqual(result[field]["commit_map"], [
+                {"slice_id": "orders", "source_oid": TIP, "landed_oid": LANDED},
+            ])
+            self.assertEqual(result[field]["slice_heads"], {"orders": LANDED})
+        order_view = result["slices"]["orders"]
+        self.assertEqual(order_view["recast"], {"archive_ref": "archive"})
+        self.assertNotIn("recast_notes_excerpt", order_view)
+        self.assertNotIn("note", order_view["rounds"][0])
+        self.assertNotIn("findings", order_view["rounds"][0])
+
+        self.assertEqual(self.cli("status", RUN_ID, "missing", ok=False)["reason"], "SLICE_NOT_FOUND")
+        for empty_args in (("", "orders"), ("",)):
+            proc = subprocess.run(
+                [sys.executable, "-B", bbx.__file__, "status", str(self.repo), *empty_args],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)["reason"], "BAD_ID")
+
 
 TIMER_LABEL = defaults.TRIAGE_TIMER_LAUNCHD_LABEL
 

@@ -118,7 +118,7 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--stats", takes_value=False),
         ),
     ),
-    "status": SubcommandSpec("status", positionals=(("run_id", False),)),
+    "status": SubcommandSpec("status", positionals=(("run_id", False), ("slice_id", False))),
     "gc": SubcommandSpec("gc", options=(OptionSpec("--apply", takes_value=False),)),
 }
 
