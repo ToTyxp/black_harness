@@ -41,6 +41,8 @@ description: BBX V9.0 runbook for optimistic batch dispatch, on-demand recovery,
 
 ## 3. 按需接盘
 
+仅修正 `verify_cmd` 或清理脏树且候选提交未变时，优先用 `bbx.py reverify <repo> <run_id> <slice_id> --auto-stage`。验测命令应尽量把构建产物目录重定向至 `$TMPDIR`，例如 MoonBit 的 `--target-dir "$TMPDIR/moon-build"`。
+
 先用 `status` 看仓库或指定批次的状态。涉及网关或后端可用性时用 `probe` 查就绪状态，`--stats` 额外取统计。
 
 ```text
