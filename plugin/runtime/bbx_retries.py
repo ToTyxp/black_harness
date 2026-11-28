@@ -6,7 +6,10 @@ Shared interface contract between bbx.py (caller) and the retry attribution engi
 
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import datetime, timezone
+import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -18,9 +21,10 @@ for _entry in (str(_PLUGIN_ROOT), str(_PLUGIN_ROOT / "runtime"), str(_PLUGIN_ROO
         sys.path.insert(0, _entry)
 
 import bbx_ledger as ledger
-from guards.defaults import DEFAULT_RETRY_REPORT_DAYS, RETRY_EVIDENCE_EXCERPT_LIMIT
+from guards.defaults import DEFAULT_RETRY_REPORT_DAYS, RETRY_EVIDENCE_EXCERPT_LIMIT, RETRY_JOURNAL_FILENAME
 from guards.git_fence import HEX40_RE
-from telemetry_store import compact_line
+from guards.policy import workspace_root
+import telemetry_store as telemetry
 
 RETRY_REPORT_SCHEMA = "bbx.retry_report.v1"
 RETRY_RECORD_SCHEMA = "bbx.retry_record.v1"
@@ -62,6 +66,8 @@ _TIMEOUT_REASONS = frozenset({
 })
 _TURN_FAILURE_REASONS = frozenset({"turn_failed", "receipt_invalid", "session_busy", "compaction_escalation"})
 _SCOPE_SPEC_KEYS = frozenset({"scope", "intent", "objective", "acceptance"})
+_TOKEN_METRICS = ("output_tokens", "input_tokens", "cached_input_tokens")
+_KEY_FIELDS = ("repo_hash", "run_id", "slice_id", "round_id")
 _ANSI_ESCAPE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[ -/]*[@-_])")
 _ENV_ERROR = re.compile(
     r"command not found|cannot find module|operation not permitted|fetch failed|is unavailable|"
@@ -99,7 +105,7 @@ def _text(value):
 
 
 def _excerpt(value):
-    return compact_line(_text(value), RETRY_EVIDENCE_EXCERPT_LIMIT)
+    return telemetry.compact_line(_text(value), RETRY_EVIDENCE_EXCERPT_LIMIT)
 
 
 def _summary(round_data):
@@ -253,6 +259,166 @@ def classify_retry_transition(
     }
 
 
+def _nonnegative_int(value):
+    return value if type(value) is int and value >= 0 else None
+
+
+def _timestamp(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _metrics(row):
+    metrics = _mapping(row.get("metrics"))
+    turn_metrics = _mapping(_mapping(row.get("turn")).get("metrics"))
+    result = {}
+    for name in _TOKEN_METRICS:
+        for source in (metrics, turn_metrics, row):
+            if (value := _nonnegative_int(source.get(name))) is not None:
+                result[name] = value
+                break
+    return result
+
+
+def _canonical_repo(value):
+    if not isinstance(value, (str, Path)) or not value:
+        return None
+    try:
+        path = Path(value).expanduser()
+        if path.is_dir():
+            root = workspace_root(str(path))
+            ledger.bbx_dir(root)
+            return root
+    except (OSError, RuntimeError, ValueError, ledger.LedgerError):
+        pass
+    return None
+
+
+def _jsonl_rows(stream):
+    for line_number, line in enumerate(stream, start=1):
+        if not line.endswith(b"\n"):
+            break
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(row, dict):
+            yield line_number, row
+
+
+def _ledger_rows(path):
+    try:
+        with ledger._open_log(path) as stream:
+            yield from _jsonl_rows(stream)
+    except FileNotFoundError:
+        return
+
+
+def _record_key(row):
+    return tuple(row.get(name) for name in _KEY_FIELDS)
+
+
+def _journal_records(dir_fd):
+    try:
+        with telemetry.open_regular(RETRY_JOURNAL_FILENAME, dir_fd=dir_fd) as fd:
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                for _, row in _jsonl_rows(stream):
+                    if row.get("schema") == RETRY_RECORD_SCHEMA and all(
+                        isinstance(value, str) and value for value in _record_key(row)
+                    ):
+                        yield row
+    except FileNotFoundError:
+        return
+
+
+def _retry_record(run_fields, current, previous, *, earlier, spec_updates, recast):
+    curr_line, curr_round = current
+    prev_line, prev_round = previous
+    timestamp = curr_round.get("ts")
+    return {
+        **run_fields,
+        "slice_id": curr_round["slice_id"],
+        "prev_round_id": prev_round["round_id"],
+        "round_id": curr_round["round_id"],
+        "ts": timestamp if _timestamp(timestamp) is not None else None,
+        "duration_ms": _nonnegative_int(curr_round.get("duration_ms")),
+        "metrics": _metrics(curr_round),
+        **classify_retry_transition(
+            prev_round, curr_round, earlier_rounds=(earlier,) if earlier is not None else (),
+            spec_events_between=spec_updates, recast_between=recast,
+        ),
+        "local_only": {**run_fields["local_only"], "prev_line": prev_line, "curr_line": curr_line},
+    }
+
+
+def _run_history(repo_root, run_id, path, rows):
+    """Fold completed rounds while retaining physical line numbers and transition context."""
+    created = {}
+    slices, rounds, records = {}, {}, []
+    specs, started, previous, earlier, recasts = {}, {}, {}, {}, {}
+    updates = defaultdict(list)
+    run_fields = {
+        "schema": RETRY_RECORD_SCHEMA,
+        "repo_hash": telemetry.hash_repo(repo_root),
+        "run_id": run_id,
+        "local_only": {
+            "repo_root": repo_root, "repo_name": Path(repo_root).name,
+            "target_ref": "", "ledger_path": str(path),
+        },
+    }
+    for line, event in rows:
+        if event.get("run_id", run_id) != run_id:
+            continue
+        kind = event.get("type")
+        if kind == "run_created":
+            created = event
+            run_fields["local_only"]["target_ref"] = event.get("target_ref") or ""
+        slice_id = event.get("slice_id")
+        if not isinstance(slice_id, str) or not slice_id:
+            continue
+        if kind == "slice_created":
+            slices[slice_id] = event
+            specs[slice_id] = event.get("spec")
+        elif kind == "spec_updated":
+            specs[slice_id] = event.get("spec")
+            updates[slice_id].append(event)
+        elif kind == "slice_recast":
+            recasts[slice_id] = event
+            started.pop(slice_id, None)
+        elif kind in {"round_started", "round_finished"}:
+            round_id = event.get("round_id")
+            if not isinstance(round_id, str) or not round_id:
+                continue
+            key = (slice_id, round_id)
+            if kind == "round_started":
+                started[slice_id] = {"spec": specs.get(slice_id), **event}
+                continue
+            if key in rounds:
+                continue
+            start = started.pop(slice_id, {})
+            if start.get("round_id") != round_id:
+                start = {"spec": specs.get(slice_id)}
+            # A start timestamp measures a different event.
+            finished = {**start, **event, "ts": event.get("ts")}
+            rounds[key] = finished
+            current = (line, finished)
+            span = updates.pop(slice_id, ())
+            recast = recasts.pop(slice_id, None)
+            if prior := previous.get(slice_id):
+                if round_id != "r1":
+                    records.append(_retry_record(
+                        run_fields, current, prior, earlier=earlier.get(slice_id), spec_updates=span, recast=recast,
+                    ))
+                earlier[slice_id] = prior[1]
+            previous[slice_id] = current
+    return created, slices, rounds, records
+
+
 def record_round_retry(
     repo_dir: str | Path,
     run_id: str,
@@ -263,7 +429,25 @@ def record_round_retry(
     log_dir: Optional[str | Path] = None,
 ) -> Optional[Dict[str, Any]]:
     """Record a completed retry round (r2+) into the local-only retries.jsonl index."""
-    return None
+    if round_id == "r1" or (repo_root := _canonical_repo(repo_dir)) is None:
+        return None
+    path = ledger.run_log_path(repo_root, run_id)
+    rows = _ledger_rows(path) if events is None else enumerate(events, start=1)
+    _, _, _, records = _run_history(repo_root, run_id, path, rows)
+    for record in records:
+        if (record["slice_id"], record["round_id"]) == (slice_id, round_id):
+            break
+    else:
+        return None
+
+    directory = Path(log_dir or telemetry.get_log_dir()).expanduser()
+    key = _record_key(record)
+    with telemetry._open_directory(directory, create=True) as dir_fd, telemetry._exclusive_lock(dir_fd, ".retries.lock"):
+        existing = next((row for row in _journal_records(dir_fd) if _record_key(row) == key), None)
+        if existing is not None:
+            return existing
+        telemetry.append_jsonl_records(RETRY_JOURNAL_FILENAME, [record], dir_fd=dir_fd)
+    return record
 
 
 def build_retry_report(

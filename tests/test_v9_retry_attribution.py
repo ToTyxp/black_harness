@@ -2,13 +2,17 @@
 
 import json
 from pathlib import Path
+import stat
+import subprocess
 import sys
+import tempfile
 import unittest
 
 PLUGIN = Path(__file__).resolve().parents[1] / "plugin"
 sys.path[:0] = [str(PLUGIN), str(PLUGIN / "runtime"), str(PLUGIN / "scripts")]
 
 import bbx_retries as retries
+import bbx_ledger as ledger
 from guards.defaults import RETRY_EVIDENCE_EXCERPT_LIMIT
 
 BASE = "a" * 40
@@ -134,3 +138,104 @@ class ClassificationTests(unittest.TestCase):
         self.assertTrue(evidence["prev_verify_tail"].startswith("line 1 line 2 "))
         self.assertEqual((evidence["prev_summary"], evidence["curr_summary"], evidence["curr_ok"]),
                          ("summary", "new result", False))
+
+
+def round_rows(round_id, finish, *, slice_id="build", spec=None, started=None, **fields):
+    start = dict(type="round_started", slice_id=slice_id, round_id=round_id, **(started or {}))
+    if spec is not None:
+        start["spec"] = spec
+    return [start, dict(type="round_finished", slice_id=slice_id, round_id=round_id, **{**finish, **fields})]
+
+
+class LedgerFixture(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="bbx-retry-test-")
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.log = self.root / "logs"
+        self.journal = self.log / "retries.jsonl"
+        self.config = self.root / "config"
+        self.config.mkdir()
+
+    def make_repo(self, name):
+        path = self.root / name
+        path.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", "--template=", str(path)], check=True)
+        return path
+
+    def write_run(self, repo, *events, run_id="batch", ts=None, slices=("build",)):
+        created = {
+            "type": "run_created", "target_ref": "refs/heads/main", "base_sha": BASE, "planned_slices": list(slices),
+        }
+        if ts is not None:
+            created["ts"] = ts
+        rows = [created, *(dict(type="slice_created", slice_id=name, wt_real=str(repo), spec={}) for name in slices)]
+        rows.extend(events)
+        rows = [dict(row, run_id=run_id) if row is not None else None for row in rows]
+        path = ledger.run_log_path(repo, run_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(row) + "\n" if row is not None else "\n" for row in rows),
+                        encoding="utf-8")
+        return path, rows
+
+
+class JournalTests(LedgerFixture):
+    def test_record_preserves_lines_metrics_recast_and_private_file_mode(self):
+        repo = self.make_repo("primary")
+        before = {"verify_cmd": "old"}
+        after = {"verify_cmd": "new", "scope": {"allowed": ["src/"]}}
+        path, _ = self.write_run(
+            repo,
+            *round_rows("r1", audit_failure(paths=["app/.pnpm-store/test"]), spec=before),
+            None,
+            dict(type="slice_recast", slice_id="build", reason="reset workspace"),
+            dict(type="spec_updated", slice_id="build", spec=after),
+            *round_rows(
+                "r2", verified(delta=[TIP]), spec=after, ts="2026-11-28T08:00:00Z", duration_ms=0,
+                metrics={"input_tokens": 120, "cached_input_tokens": 50, "output_tokens": 7, "extra": 5},
+            ),
+            *round_rows("r3", verified(dispatch="reverify"), ts="2026-11-28T09:00:00Z"),
+        )
+        self.assertIsNone(retries.record_round_retry(repo, "batch", "build", "r1", log_dir=self.log))
+        self.assertFalse(self.log.exists())
+        record = retries.record_round_retry(repo, "batch", "build", "r2", log_dir=self.log)
+        self.assertEqual(record["schema"], retries.RETRY_RECORD_SCHEMA)
+        self.assertEqual(record["metrics"], {"output_tokens": 7, "input_tokens": 120, "cached_input_tokens": 50})
+        self.assertEqual((record["ts"], record["duration_ms"]), ("2026-11-28T08:00:00Z", 0))
+        self.assertEqual(record["spec_changed_keys"], ["scope", "verify_cmd"])
+        self.assertTrue(record["recast_between"])
+        self.assertEqual(record["recast_reason"], "reset workspace")
+        self.assertEqual(record["local_only"], {
+            "repo_root": str(repo), "repo_name": "primary", "target_ref": "refs/heads/main",
+            "ledger_path": str(path), "prev_line": 4, "curr_line": 9,
+        })
+        self.assertEqual(record, retries.record_round_retry(repo, "batch", "build", "r2", log_dir=self.log))
+        self.assertEqual(len(self.journal.read_bytes().splitlines()), 1)
+        self.journal.chmod(0o644)
+        with self.journal.open("ab") as stream:
+            stream.write(b'{"torn":')
+        later = retries.record_round_retry(repo, "batch", "build", "r3", log_dir=self.log)
+        self.assertFalse(later["recast_between"])
+        self.assertEqual(stat.S_IMODE(self.journal.stat().st_mode), 0o600)
+        self.assertEqual([json.loads(line) for line in self.journal.read_bytes().splitlines()], [record, later])
+
+    def test_supplied_events_require_a_completed_predecessor_in_the_same_slice(self):
+        repo = self.make_repo("primary")
+        _, rows = self.write_run(
+            repo,
+            dict(type="round_started", slice_id="build", round_id="r1"),
+            dict(type="slice_recast", slice_id="build", reason="interrupted"),
+            *round_rows("r1", verified(), slice_id="other"),
+            *round_rows("r2", verified()),
+            *round_rows("r3", verified()),
+            dict(type="round_started", slice_id="build", round_id="r4"),
+            slices=("build", "other"),
+        )
+        self.assertIsNone(retries.record_round_retry(repo, "new", "build", "r3", events=rows, log_dir=self.log))
+        for round_id in ("r2", "r4", "r5"):
+            with self.subTest(round_id=round_id):
+                self.assertIsNone(retries.record_round_retry(
+                    repo, "batch", "build", round_id, events=rows, log_dir=self.log,
+                ))
+        record = retries.record_round_retry(repo, "batch", "build", "r3", events=rows, log_dir=self.log)
+        self.assertEqual((record["prev_round_id"], record["round_id"]), ("r2", "r3"))
