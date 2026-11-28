@@ -17,6 +17,9 @@ from guards.defaults import RETRY_EVIDENCE_EXCERPT_LIMIT
 
 BASE = "a" * 40
 TIP = "b" * 40
+NOW = "2026-11-28T12:00:00Z"
+IN_WINDOW = "2026-11-27T11:00:00Z"
+OUTSIDE_WINDOW = "2026-11-20T12:00:00Z"
 
 
 def audit_failure(*, paths=(), violations=(), reason="FENCE_REJECTED", **fields):
@@ -78,6 +81,31 @@ class ClassificationTests(unittest.TestCase):
             with self.subTest(cause=cause, previous=previous):
                 self.assertEqual(retries.classify_retry_transition(previous, verified())["trigger_cause"], cause)
 
+    def test_environment_and_upstream_diagnostics(self):
+        diagnostics = (
+            "command not found", "Cannot find module", "Operation not permitted", "fetch failed",
+            "is unavailable", "ENOENT", "EPERM", "No module named", "mkdtemp failed",
+        )
+        for diagnostic in diagnostics:
+            with self.subTest(diagnostic=diagnostic):
+                previous = {"phase": "verify", "verify": {"output_tail": f"\x9b31m{diagnostic}\x9b0m"}}
+                result = retries.classify_retry_transition(previous, verified())
+                self.assertEqual(result["trigger_cause"], "verify_env_or_sandbox")
+                self.assertEqual(result["evidence"]["prev_verify_tail"], diagnostic)
+        reasons = {
+            "upstream_timeout_or_interrupt": (
+                "idle_timeout", "wall_clock_exceeded", "tool_deadlock_timeout", "TURN_INTERRUPTED",
+                "app_server_disconnect", "app_server_timeout", "proxy_port_unreachable",
+                "upstream_network_errors", "HOST_CHECK_INTERRUPTED",
+            ),
+            "upstream_turn_failed": ("turn_failed", "receipt_invalid", "session_busy", "compaction_escalation"),
+        }
+        for cause, codes in reasons.items():
+            for code in codes:
+                with self.subTest(code=code):
+                    self.assertEqual(retries.classify_retry_transition({"reason": code}, verified())["trigger_cause"],
+                                     cause)
+
     def test_worker_receipts_spec_diff_and_recast_evidence(self):
         blocked = dict(phase="worker", reason="WORKER_NOT_COMPLETED", spec={"objective": "before", "removed": True})
         current = dict(verified(), spec={"objective": "after", "scope": {"allowed": ["src/"]}})
@@ -98,6 +126,9 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(retries.classify_retry_transition(
             dict(blocked, detail="The upstream contract is missing a field"), verified(),
         )["trigger_cause"], "worker_blocked_spec_or_scope")
+        self.assertEqual(retries.classify_retry_transition(
+            dict(blocked, worker_receipt={"assumptions": ["Network access is blocked."]}), verified(),
+        )["trigger_cause"], "worker_blocked_toolchain")
         self.assertEqual(retries.classify_retry_transition(
             dict(blocked, detail="Could not finish"), verified(),
         )["trigger_cause"], "worker_not_completed_other")
@@ -178,6 +209,14 @@ class LedgerFixture(unittest.TestCase):
                         encoding="utf-8")
         return path, rows
 
+    def report(self, **options):
+        return retries.build_retry_report(log_dir=self.log, config_dir=self.config, now=NOW, **options)
+
+    def set_workspaces(self, *paths):
+        (self.config / "workspace_state.json").write_text(
+            json.dumps({"workspaces": {str(path): {} for path in paths}}), encoding="utf-8",
+        )
+
 
 class JournalTests(LedgerFixture):
     def test_record_preserves_lines_metrics_recast_and_private_file_mode(self):
@@ -194,7 +233,8 @@ class JournalTests(LedgerFixture):
                 "r2", verified(delta=[TIP]), spec=after, ts="2026-11-28T08:00:00Z", duration_ms=0,
                 metrics={"input_tokens": 120, "cached_input_tokens": 50, "output_tokens": 7, "extra": 5},
             ),
-            *round_rows("r3", verified(dispatch="reverify"), ts="2026-11-28T09:00:00Z"),
+            *round_rows("r3", {key: value for key, value in verified().items() if key != "dispatch_kind"},
+                        started={"dispatch_kind": "reverify"}, ts="2026-11-28T09:00:00Z"),
         )
         self.assertIsNone(retries.record_round_retry(repo, "batch", "build", "r1", log_dir=self.log))
         self.assertFalse(self.log.exists())
@@ -216,6 +256,7 @@ class JournalTests(LedgerFixture):
             stream.write(b'{"torn":')
         later = retries.record_round_retry(repo, "batch", "build", "r3", log_dir=self.log)
         self.assertFalse(later["recast_between"])
+        self.assertEqual(later["retry_action"], "direct_reverify_pass")
         self.assertEqual(stat.S_IMODE(self.journal.stat().st_mode), 0o600)
         self.assertEqual([json.loads(line) for line in self.journal.read_bytes().splitlines()], [record, later])
 
@@ -239,3 +280,191 @@ class JournalTests(LedgerFixture):
                 ))
         record = retries.record_round_retry(repo, "batch", "build", "r3", events=rows, log_dir=self.log)
         self.assertEqual((record["prev_round_id"], record["round_id"]), ("r2", "r3"))
+
+
+class ReportTests(LedgerFixture):
+    def test_combines_cascades_and_counts_same_commit_pass_and_failure(self):
+        first = self.make_repo("pnpm")
+        second = self.make_repo("moonbit")
+        self.set_workspaces(first, second)
+        trailer = audit_failure(violations=["BAD_ROUND_TRAILER: Wrong BBX-Round"])
+
+        def timed(round_id, result, *, output=0):
+            return round_rows(round_id, result, ts=f"2026-11-27T{int(round_id[1:]):02d}:00:00Z",
+                              duration_ms=12, metrics={"output_tokens": output})
+
+        self.write_run(
+            first,
+            *timed("r1", audit_failure(paths=["web/.pnpm-store/index"])),
+            *timed("r2", trailer),
+            *timed("r3", verified(), output=800),
+            *timed("r4", verified(ok=False), output=1500),
+            *timed("r5", verified(ok=False, dispatch="reverify")),
+            *timed("r6", verified(dispatch="reverify")),
+            ts=IN_WINDOW,
+        )
+        self.write_run(
+            second,
+            *timed("r1", audit_failure(paths=["_build/module/core.mi"])),
+            *timed("r2", trailer),
+            *timed("r3", verified(ok=False), output=1500),
+            *timed("r4", verified(ok=False), output=2000),
+            *timed("r5", verified(), output=2300),
+            ts=IN_WINDOW,
+        )
+        for repo in (first, second):
+            retries.record_round_retry(repo, "batch", "build", "r3", log_dir=self.log)
+
+        report = self.report()
+        self.assertEqual(report["schema"], retries.RETRY_REPORT_SCHEMA)
+        self.assertEqual(report["totals"], {
+            "repos": 2, "batches": 2, "slices": 2, "rounds": 11, "retries": 9,
+            "direct_reverify_count": 2, "direct_reverify_pass_count": 1, "same_commit_wasted_count": 5,
+            "same_commit_wasted_output_tokens": 8100, "total_retry_output_tokens": 8100, "timed_sample_count": 9,
+            "unknown_timestamp_count": 0, "unknown_timestamp_runs": 0,
+            "duration_sample_count": 9, "unknown_duration_count": 0, "total_retry_duration_ms": 108,
+        })
+        self.assertEqual(report["by_retry_action"], {
+            "direct_reverify_fail": 1, "direct_reverify_pass": 1,
+            "worker_rework_fail": 2, "worker_same_commit_wasted": 5,
+        })
+        self.assertEqual(report["by_trigger_cause"]["dirty_worktree_cache"], 2)
+        self.assertIn({
+            "trigger_cause": "stale_round_trailer_cascade", "retry_action": "worker_same_commit_wasted", "count": 2,
+        }, report["by_cause_and_action"])
+        self.assertEqual(report["cascade_chains"], [{
+            "cascade_from": "dirty_worktree_cache", "trigger_cause": "stale_round_trailer_cascade", "count": 2,
+        }])
+        self.assertEqual([(row["repo_name"], row["retries"]) for row in report["by_repo"]],
+                         [("moonbit", 4), ("pnpm", 5)])
+        self.assertEqual([row["ts"] for row in report["items"]],
+                         sorted((row["ts"] for row in report["items"]), reverse=True))
+        wasted = [row for row in report["items"] if row["retry_action"] == "worker_same_commit_wasted"]
+        self.assertEqual({row["evidence"]["curr_ok"] for row in wasted}, {False, True})
+
+        self.journal.unlink()
+        self.assertEqual(self.report(), report)
+        markdown = retries.render_retry_report_markdown(report)
+        for fragment in ("BBX 重跑归因汇总", "直接复验 2 次", "同提交白派 5 次", "8100", "级联提醒",
+                         "| 缓存或构建产物污染 |", "有效时长样本 9 个", "平均 12.0 毫秒", "| moonbit |"):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, markdown)
+
+    def test_discovers_each_source_skips_invalid_repos_and_limits_explicit_repo(self):
+        indexed, configured, telemetered, extra = (
+            self.make_repo(name) for name in ("indexed", "configured", "telemetered", "extra")
+        )
+        missing = self.root / "missing"
+        non_git = self.root / "non-git"
+        non_git.mkdir()
+        for repo in (indexed, configured, telemetered, extra):
+            path, _ = self.write_run(repo, *round_rows("r1", verified(ok=False), ts=IN_WINDOW),
+                                     *round_rows("r2", verified(dispatch="reverify"), ts=IN_WINDOW))
+            if repo == indexed:
+                row = retries.record_round_retry(repo, "batch", "build", "r2", log_dir=self.log)
+                path.unlink()
+                with self.journal.open("a", encoding="utf-8") as stream:
+                    stale = {**row, "repo_hash": retries.telemetry.hash_repo(str(missing)),
+                             "local_only": {"repo_root": str(missing)}}
+                    stream.write(json.dumps(stale) + "\n")
+        self.set_workspaces(configured, missing, non_git)
+        events = self.log / "events"
+        events.mkdir()
+        (events / "2026-11-27.jsonl").write_text("".join(
+            json.dumps({"local_only": {"workspace": str(repo)}}) + "\n"
+            for repo in (telemetered, configured, non_git, missing)
+        ), encoding="utf-8")
+        report = self.report(extra_repos=(extra, missing, non_git))
+        self.assertEqual(report["totals"]["retries"], 4)
+        self.assertEqual({row["repo_name"]: row["ts_source"] for row in report["items"]}, {
+            "indexed": "journal_ts", "configured": "round_ts", "telemetered": "round_ts", "extra": "round_ts",
+        })
+        subdir = indexed / "src"
+        subdir.mkdir()
+        explicit = self.report(repo=subdir, extra_repos=(extra,))
+        self.assertEqual([row["repo_name"] for row in explicit["items"]], ["indexed"])
+        self.assertEqual(explicit["totals"]["repos"], 1)
+        self.assertEqual(self.report(repo=non_git)["totals"]["retries"], 0)
+
+    def test_window_excludes_untimed_retries_and_keeps_timestamp_and_duration_provenance(self):
+        repo = self.make_repo("legacy")
+        self.write_run(
+            repo, *round_rows("r1", audit_failure(violations=["EMPTY_CHAIN: No commits"])),
+            *round_rows("r2", verified(delta=[TIP]), started={"ts": IN_WINDOW}, duration_ms=-1), run_id="unknown",
+        )
+        self.write_run(
+            repo, *round_rows("r1", verified(ok=False)),
+            *round_rows("r2", verified(dispatch="reverify"), ts="invalid", duration_ms=False),
+            *round_rows("r3", verified(dispatch="reverify"), started={"duration_ms": 777}),
+            run_id="fallback", ts=IN_WINDOW,
+        )
+        since = "2026-11-27T10:00:00-01:00"
+        self.write_run(
+            repo, *round_rows("r1", verified(ok=False), ts=OUTSIDE_WINDOW),
+            *round_rows("r2", verified(ok=False), ts="2026-11-27T10:59:59Z", duration_ms=5),
+            *round_rows("r3", verified(ok=False, dispatch="reverify"), ts=since, duration_ms=1.5),
+            *round_rows("r4", verified(dispatch="reverify"), ts=NOW, duration_ms=0),
+            *round_rows("r5", verified(), ts="2026-11-28T12:00:01Z", duration_ms=10),
+            run_id="mixed", ts=OUTSIDE_WINDOW,
+        )
+        mixed = retries.record_round_retry(repo, "mixed", "build", "r3", log_dir=self.log)
+        fallback = retries.record_round_retry(repo, "fallback", "build", "r3", log_dir=self.log)
+        journal_ts = "2026-11-27T13:00:00Z"
+        self.journal.write_text(
+            json.dumps({**mixed, "ts": OUTSIDE_WINDOW, "trigger_cause": "other", "duration_ms": 50,
+                        "metrics": {"output_tokens": 10}, "local_only": {"prev_line": 99}}) + "\n"
+            + json.dumps({**fallback, "ts": journal_ts, "duration_ms": -5}) + "\n", encoding="utf-8",
+        )
+        report = self.report(repo=repo, since=since, until=NOW)
+        self.assertEqual([(row["run_id"], row["round_id"], row["ts_source"], row["duration_ms"])
+                          for row in report["items"]], [
+            ("mixed", "r4", "round_ts", 0),
+            ("fallback", "r3", "journal_ts", None),
+            ("fallback", "r2", "run_created_fallback", None),
+            ("mixed", "r3", "round_ts", 50),
+        ])
+        self.assertEqual(report["items"][1]["ts"], journal_ts)
+        patched = report["items"][-1]
+        self.assertEqual((patched["ts"], patched["prev_line"], patched["output_tokens"], patched["trigger_cause"]),
+                         (since, 6, 10, "verify_test_or_build_failed"))
+        self.assertEqual({key: report["totals"][key] for key in (
+            "retries", "timed_sample_count", "unknown_timestamp_count", "unknown_timestamp_runs",
+            "duration_sample_count", "unknown_duration_count", "total_retry_duration_ms",
+        )}, {"retries": 4, "timed_sample_count": 4, "unknown_timestamp_count": 1, "unknown_timestamp_runs": 1,
+             "duration_sample_count": 2, "unknown_duration_count": 2, "total_retry_duration_ms": 50})
+
+        default_window = self.report(repo=repo)
+        self.assertEqual(default_window["window"], {"days": 3, "since": None, "until": None})
+        self.assertEqual(default_window["totals"]["retries"], 5)
+        self.assertNotIn("unknown", {row["run_id"] for row in default_window["items"]})
+        historical = self.report(repo=repo, days=None)
+        unknown = historical["items"][-1]
+        self.assertEqual((unknown["run_id"], unknown["ts"], unknown["ts_source"], unknown["duration_ms"]),
+                         ("unknown", None, "unknown", None))
+        rendered = retries.render_retry_report_markdown(report)
+        for fragment in ("1 次使用批次创建时间", "1 次无时间戳", "1 个批次缺少时间戳", "平均 25.0 毫秒",
+                         "无时间戳的重跑在窗口统计之外单列"):
+            self.assertIn(fragment, rendered)
+
+    def test_recast_and_spec_events_are_attached_only_to_their_slice(self):
+        repo = self.make_repo("recast")
+        blocked = dict(phase="worker", reason="WORKER_NOT_COMPLETED", ok=False)
+        self.write_run(
+            repo,
+            *round_rows("r1", blocked, spec={"objective": "old"}),
+            *round_rows("r1", blocked, slice_id="docs", spec={"objective": "docs"}),
+            dict(type="spec_updated", slice_id="build", spec={"objective": "new"}),
+            dict(type="slice_recast", slice_id="build", reason="archive old state"),
+            *round_rows("r2", verified(delta=[TIP]), slice_id="docs", spec={"objective": "docs"}, ts=IN_WINDOW),
+            *round_rows("r2", verified(delta=[TIP]), spec={"objective": "new"}, ts=IN_WINDOW),
+            slices=("build", "docs"), ts=IN_WINDOW,
+        )
+        report = self.report(repo=repo)
+        build, docs = report["items"]
+        self.assertEqual(report["totals"]["retries"], 2)
+        self.assertEqual((build["slice_id"], build["recast_between"], build["recast_reason"]),
+                         ("build", True, "archive old state"))
+        self.assertEqual((build["spec_changed_keys"], build["trigger_cause"]),
+                         (["objective"], "worker_blocked_spec_or_scope"))
+        self.assertEqual((docs["slice_id"], docs["recast_between"], docs["trigger_cause"]),
+                         ("docs", False, "worker_not_completed_other"))

@@ -6,8 +6,9 @@ Shared interface contract between bbx.py (caller) and the retry attribution engi
 
 from __future__ import annotations
 
-from collections import defaultdict
-from datetime import datetime, timezone
+from collections import Counter, defaultdict
+from contextlib import closing, nullcontext
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,7 @@ for _entry in (str(_PLUGIN_ROOT), str(_PLUGIN_ROOT / "runtime"), str(_PLUGIN_ROO
 import bbx_ledger as ledger
 from guards.defaults import DEFAULT_RETRY_REPORT_DAYS, RETRY_EVIDENCE_EXCERPT_LIMIT, RETRY_JOURNAL_FILENAME
 from guards.git_fence import HEX40_RE
-from guards.policy import workspace_root
+from guards.policy import read_workspace_state, workspace_config_dir, workspace_root
 import telemetry_store as telemetry
 
 RETRY_REPORT_SCHEMA = "bbx.retry_report.v1"
@@ -68,7 +69,33 @@ _TURN_FAILURE_REASONS = frozenset({"turn_failed", "receipt_invalid", "session_bu
 _SCOPE_SPEC_KEYS = frozenset({"scope", "intent", "objective", "acceptance"})
 _TOKEN_METRICS = ("output_tokens", "input_tokens", "cached_input_tokens")
 _KEY_FIELDS = ("repo_hash", "run_id", "slice_id", "round_id")
-_ANSI_ESCAPE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[ -/]*[@-_])")
+_CAUSE_LABELS = {
+    "dirty_worktree_cache": "缓存或构建产物污染",
+    "dirty_worktree_other": "其他工作区脏文件",
+    "stale_round_trailer_cascade": "旧轮次提交标记级联",
+    "fence_scope_or_asset": "写入围栏、范围或资产限制",
+    "empty_chain_misdispatch": "空提交链或无提交进展",
+    "verify_env_or_sandbox": "验测环境或沙箱失败",
+    "verify_test_or_build_failed": "测试或构建失败",
+    "verify_vacuous_or_timeout": "验测空跑或超时",
+    "worker_blocked_toolchain": "工作模型受工具链阻塞",
+    "worker_blocked_spec_or_scope": "工作模型受规格或范围阻塞",
+    "worker_not_completed_other": "工作模型因其他原因未完成",
+    "upstream_timeout_or_interrupt": "上游超时或中断",
+    "upstream_turn_failed": "上游会话、回执或预检失败",
+    "other": "其他",
+}
+_ACTION_LABELS = {
+    "direct_reverify_pass": "直接复验通过",
+    "direct_reverify_fail": "直接复验失败",
+    "worker_same_commit_wasted": "同提交白派",
+    "worker_rework_pass": "重新派工通过",
+    "worker_rework_fail": "重新派工失败",
+}
+_ANSI_ESCAPE = re.compile(
+    r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|"
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]"
+)
 _ENV_ERROR = re.compile(
     r"command not found|cannot find module|operation not permitted|fetch failed|is unavailable|"
     r"\b(?:ENOENT|EPERM)\b|no module named|mkdtemp failed",
@@ -76,7 +103,7 @@ _ENV_ERROR = re.compile(
 )
 _WORKER_TOOLCHAIN = re.compile(
     r"\b(?:toolchain|sandbo(?:x|xed)|seatbelt|offline|no network|without network|no internet|"
-    r"network (?:is )?(?:disabled|unavailable|restricted|denied|blocked|unreachable)|"
+    r"network(?: access)? (?:is )?(?:disabled|unavailable|restricted|denied|blocked|unreachable)|"
     r"could not resolve|temporary failure in name resolution|DNS(?: resolution)? fail\w*|"
     r"permission denied|connection (?:refused|timed out)|"
     r"(?:pnpm|npm|node|moon|cargo|python\d*|rustc|git)\s+(?:(?:is\s+)?(?:not (?:found|installed|available)|missing))|"
@@ -90,6 +117,7 @@ _WORKER_SCOPE = re.compile(
     rf"\b(?:outside|out of|beyond|blocked by|missing|incomplete|unclear)\s+"
     rf"(?:(?:the|allowed|write|upstream|frozen)\s+)*{_SCOPE_TERMS}\b|"
     rf"\b{_SCOPE_TERMS}\s+(?:(?:is|are)\s+)?{_SCOPE_GAPS}\b|"
+    rf"\bmissing [^.!?\n]{{0,60}}\bin (?:the )?(?:frozen |upstream )?{_SCOPE_TERMS}\b|"
     r"(?:范围|契约|规格|验收条件|验收标准|需求)(?:缺|不明|不完整|冲突|不足|不符|限制)|"
     r"(?:超出|缺少|缺失|补充|明确|扩大|越过|受限于)(?:上游|写入|允许的)?(?:范围|契约|规格|需求)|越界",
     re.IGNORECASE,
@@ -98,6 +126,10 @@ _WORKER_SCOPE = re.compile(
 
 def _mapping(value):
     return value if isinstance(value, Mapping) else {}
+
+
+def _array(value):
+    return value if isinstance(value, (list, tuple)) else ()
 
 
 def _text(value):
@@ -130,10 +162,10 @@ def _spec_changes(prev_round, curr_round, spec_events):
 
 def _dirty_cause(round_data):
     audit = _mapping(round_data.get("audit"))
-    dirty = audit.get("dirty_paths")
-    if not dirty or audit.get("violations"):
+    dirty = _array(audit.get("dirty_paths"))
+    if not dirty or _array(audit.get("violations")):
         return None
-    if any(_CACHE_PATH_SEGMENTS.intersection(_text(path).split("/")) for path in dirty):
+    if any(isinstance(path, str) and _CACHE_PATH_SEGMENTS.intersection(path.split("/")) for path in dirty):
         return "dirty_worktree_cache"
     return "dirty_worktree_other"
 
@@ -141,12 +173,12 @@ def _dirty_cause(round_data):
 def _audit_cause(previous):
     audit = _mapping(previous.get("audit"))
     codes = {
-        code for item in audit.get("violations") or ()
+        code for item in _array(audit.get("violations"))
         for code in re.findall(r"\b(?:BAD_ROUND_TRAILER|EMPTY_CHAIN|NO_STEP_PROGRESS)\b", _text(item))
     }
     if "BAD_ROUND_TRAILER" in codes:
         return "stale_round_trailer_cascade"
-    if {"EMPTY_CHAIN", "NO_STEP_PROGRESS"} & (codes | {_text(previous.get("reason"))}):
+    if {"EMPTY_CHAIN", "NO_STEP_PROGRESS"} & (codes | {_text(previous.get("reason")).upper()}):
         return "empty_chain_misdispatch"
     return _dirty_cause(previous) or "fence_scope_or_asset"
 
@@ -154,8 +186,7 @@ def _audit_cause(previous):
 def _worker_cause(previous, spec_changed_keys):
     receipt = ledger._decoded_receipt(previous.get("worker_receipt"))
     assumptions = _mapping(receipt).get("assumptions") or previous.get("assumptions") or ()
-    if isinstance(assumptions, str):
-        assumptions = (assumptions,)
+    assumptions = (assumptions,) if isinstance(assumptions, str) else _array(assumptions)
     diagnostic = "\n".join(map(_text, (
         previous.get("detail"), _summary(previous), receipt, *assumptions,
     )))
@@ -173,6 +204,8 @@ def _trigger_cause(previous, spec_changed_keys):
         return "upstream_timeout_or_interrupt"
     if reason in _TURN_FAILURE_REASONS:
         return "upstream_turn_failed"
+    if phase == "worker" or reason == "worker_not_completed":
+        return _worker_cause(previous, spec_changed_keys)
     if phase == "audit":
         return _audit_cause(previous)
     if phase == "verify":
@@ -185,8 +218,6 @@ def _trigger_cause(previous, spec_changed_keys):
         ):
             return "verify_env_or_sandbox"
         return "verify_test_or_build_failed"
-    if phase == "worker" or reason == "worker_not_completed":
-        return _worker_cause(previous, spec_changed_keys)
     if phase in {"turn", "receipt", "preflight"}:
         return "upstream_turn_failed"
     return "other"
@@ -198,8 +229,8 @@ def _pinned_oid(round_data):
 
 def _evidence(previous, current):
     audit = _mapping(previous.get("audit"))
-    dirty = audit.get("dirty_paths") or ()
-    violations = audit.get("violations") or ()
+    dirty = _array(audit.get("dirty_paths"))
+    violations = _array(audit.get("violations"))
     return {
         "prev_phase": _excerpt(previous.get("phase")),
         "prev_reason": _excerpt(previous.get("reason")),
@@ -229,8 +260,10 @@ def classify_retry_transition(
     cascade_from = None
     if cause == "stale_round_trailer_cascade" and earlier_rounds:
         earlier = earlier_rounds[-1]
-        if earlier.get("ok") is not True and _text(earlier.get("phase")).casefold() in {"", "audit"}:
-            cascade_from = _dirty_cause(earlier)
+        if earlier.get("ok") is not True:
+            earlier_cause = _trigger_cause({**earlier, "phase": earlier.get("phase") or "audit"}, ())
+            if earlier_cause in {"dirty_worktree_cache", "dirty_worktree_other"}:
+                cascade_from = earlier_cause
 
     dispatch = curr_round.get("dispatch_kind") or "worker"
     curr_audit = _mapping(curr_round.get("audit"))
@@ -356,7 +389,7 @@ def _retry_record(run_fields, current, previous, *, earlier, spec_updates, recas
     }
 
 
-def _run_history(repo_root, run_id, path, rows):
+def _run_history(repo_root, run_id, path, rows, *, retry_key=None):
     """Fold completed rounds while retaining physical line numbers and transition context."""
     created = {}
     slices, rounds, records = {}, {}, []
@@ -390,7 +423,7 @@ def _run_history(repo_root, run_id, path, rows):
         elif kind == "slice_recast":
             recasts[slice_id] = event
             started.pop(slice_id, None)
-        elif kind in {"round_started", "round_finished"}:
+        elif kind in ("round_started", "round_finished"):
             round_id = event.get("round_id")
             if not isinstance(round_id, str) or not round_id:
                 continue
@@ -403,18 +436,20 @@ def _run_history(repo_root, run_id, path, rows):
             start = started.pop(slice_id, {})
             if start.get("round_id") != round_id:
                 start = {"spec": specs.get(slice_id)}
-            # A start timestamp measures a different event.
-            finished = {**start, **event, "ts": event.get("ts")}
-            rounds[key] = finished
+            # Timestamps and durations describe the completion event.
+            finished = {**start, **event, "ts": event.get("ts"), "duration_ms": event.get("duration_ms")}
+            rounds[key] = finished["ts"]
             current = (line, finished)
             span = updates.pop(slice_id, ())
             recast = recasts.pop(slice_id, None)
             if prior := previous.get(slice_id):
-                if round_id != "r1":
+                if round_id != "r1" and (retry_key is None or key == retry_key):
                     records.append(_retry_record(
                         run_fields, current, prior, earlier=earlier.get(slice_id), spec_updates=span, recast=recast,
                     ))
                 earlier[slice_id] = prior[1]
+            if key == retry_key:
+                break
             previous[slice_id] = current
     return created, slices, rounds, records
 
@@ -432,14 +467,13 @@ def record_round_retry(
     if round_id == "r1" or (repo_root := _canonical_repo(repo_dir)) is None:
         return None
     path = ledger.run_log_path(repo_root, run_id)
-    rows = _ledger_rows(path) if events is None else enumerate(events, start=1)
-    _, _, _, records = _run_history(repo_root, run_id, path, rows)
-    for record in records:
-        if (record["slice_id"], record["round_id"]) == (slice_id, round_id):
-            break
-    else:
+    source = closing(_ledger_rows(path)) if events is None else nullcontext(enumerate(events, start=1))
+    with source as rows:
+        _, _, _, records = _run_history(repo_root, run_id, path, rows, retry_key=(slice_id, round_id))
+    if not records:
         return None
 
+    record = records[0]
     directory = Path(log_dir or telemetry.get_log_dir()).expanduser()
     key = _record_key(record)
     with telemetry._open_directory(directory, create=True) as dir_fd, telemetry._exclusive_lock(dir_fd, ".retries.lock"):
@@ -448,6 +482,188 @@ def record_round_retry(
             return existing
         telemetry.append_jsonl_records(RETRY_JOURNAL_FILENAME, [record], dir_fd=dir_fd)
     return record
+
+
+def _read_journal(log_dir):
+    try:
+        with telemetry._open_directory(log_dir) as dir_fd:
+            return list(_journal_records(dir_fd))
+    except OSError:
+        return []
+
+
+def _discovery_paths(journal, log_dir, config_dir, extra_repos):
+    yield from extra_repos
+    for row in journal:
+        yield _mapping(row.get("local_only")).get("repo_root")
+    try:
+        yield from read_workspace_state(str(config_dir / "workspace_state.json"))["workspaces"]
+    except (OSError, ValueError, RecursionError):
+        pass
+    for _, stream in telemetry._event_files(log_dir):
+        for row in telemetry._read_events(stream):
+            yield _mapping(row.get("local_only")).get("workspace")
+
+
+def _discover_repos(repo, journal, log_dir, config_dir, extra_repos):
+    if repo is not None:
+        candidates = (repo,)
+    else:
+        config = Path(config_dir or workspace_config_dir()).expanduser()
+        candidates = _discovery_paths(journal, log_dir, config, extra_repos)
+    roots = set()
+    for candidate in set(os.fspath(value) for value in candidates if isinstance(value, (str, Path))):
+        if root := _canonical_repo(candidate):
+            roots.add(root)
+    return {telemetry.hash_repo(root): root for root in sorted(roots)}
+
+
+def _repo_histories(root):
+    try:
+        run_ids = ledger.list_run_ids(root)
+    except (OSError, ValueError, ledger.LedgerError):
+        return
+    for run_id in run_ids:
+        try:
+            path = ledger.run_log_path(root, run_id)
+            created, slices, rounds, records = _run_history(root, run_id, path, _ledger_rows(path))
+        except (OSError, ValueError, ledger.LedgerError):
+            continue
+        if created:
+            yield run_id, created, slices, rounds, records
+
+
+def _report_item(repo_root, record, journal, run_created_ts):
+    preferred = record or journal
+    local = _mapping(preferred.get("local_only"))
+    journal_local = _mapping(journal.get("local_only"))
+    timestamp, source = None, "unknown"
+    for candidate, label in (
+        (record.get("ts"), "round_ts"), (journal.get("ts"), "journal_ts"),
+        (run_created_ts, "run_created_fallback"),
+    ):
+        if _timestamp(candidate) is not None:
+            timestamp, source = candidate, label
+            break
+    duration = _nonnegative_int(record.get("duration_ms"))
+    if duration is None:
+        duration = _nonnegative_int(journal.get("duration_ms"))
+    return {
+        **{name: preferred[name] for name in _KEY_FIELDS},
+        "repo_name": Path(repo_root).name,
+        "prev_round_id": preferred.get("prev_round_id"),
+        "ledger_path": local.get("ledger_path") or journal_local.get("ledger_path"),
+        "prev_line": local.get("prev_line") or journal_local.get("prev_line"),
+        "curr_line": local.get("curr_line") or journal_local.get("curr_line"),
+        "trigger_cause": preferred.get("trigger_cause"),
+        "retry_action": preferred.get("retry_action"),
+        "cascade_from": preferred.get("cascade_from"),
+        "recast_between": preferred.get("recast_between") is True,
+        "recast_reason": preferred.get("recast_reason") or "",
+        "spec_changed_keys": preferred.get("spec_changed_keys") or [],
+        "dispatch_kind": preferred.get("dispatch_kind") or "worker",
+        "same_commit": preferred.get("same_commit") is True,
+        **dict.fromkeys(_TOKEN_METRICS),
+        **_metrics(journal), **_metrics(record),
+        "duration_ms": duration,
+        "ts": timestamp,
+        "ts_source": source,
+        "evidence": dict(_mapping(preferred.get("evidence"))),
+    }
+
+
+def _merge_histories(repos, journal):
+    indexed = {_record_key(row): row for row in journal if row["repo_hash"] in repos}
+    run_timestamps, slice_times, round_times, items = {}, {}, {}, {}
+    for repo_hash, root in repos.items():
+        for run_id, created, slices, rounds, records in _repo_histories(root):
+            run_key = (repo_hash, run_id)
+            created_ts = run_timestamps[run_key] = created.get("ts")
+            created_time = _timestamp(created_ts)
+            for slice_id, event in slices.items():
+                slice_times[(*run_key, slice_id)] = _timestamp(event.get("ts")) or created_time
+            for key, timestamp in rounds.items():
+                round_times[(*run_key, *key)] = _timestamp(timestamp) or created_time
+            for record in records:
+                key = _record_key(record)
+                items[key] = _report_item(root, record, indexed.pop(key, {}), created_ts)
+    for key, row in indexed.items():
+        cause = row.get("trigger_cause")
+        action = row.get("retry_action")
+        if not isinstance(cause, str) or cause not in TRIGGER_CAUSES:
+            continue
+        if not isinstance(action, str) or action not in RETRY_ACTIONS:
+            continue
+        items[key] = _report_item(repos[key[0]], {}, row, run_timestamps.get(key[:2]))
+    for key, item in items.items():
+        round_times[key] = _timestamp(item["ts"])
+    return {key: _timestamp(ts) for key, ts in run_timestamps.items()}, slice_times, round_times, items
+
+
+def _window_date(value, name):
+    if (moment := _timestamp(value)) is None:
+        raise ValueError(f"{name} must be an ISO timestamp")
+    return moment
+
+
+def _time_window(days, since, until, generated_time):
+    unbounded = days is None and since is None and until is None
+    end = _window_date(until, "until") if until is not None else generated_time
+    if since is not None:
+        start = _window_date(since, "since")
+    elif days is not None:
+        if _nonnegative_int(days) is None:
+            raise ValueError("days must be a nonnegative integer")
+        start = end - timedelta(days=days)
+    else:
+        start = None
+    if start is not None and start > end:
+        raise ValueError("since must precede or equal until")
+
+    def includes(time):
+        return unbounded if time is None else (start is None or start <= time) and time <= end
+
+    return includes
+
+
+def _retry_totals(items):
+    actions = Counter(item["retry_action"] for item in items)
+    wasted = [item for item in items if item["retry_action"] == "worker_same_commit_wasted"]
+    durations = [item["duration_ms"] for item in items if item["duration_ms"] is not None]
+    return {
+        "retries": len(items),
+        "direct_reverify_count": actions["direct_reverify_pass"] + actions["direct_reverify_fail"],
+        "direct_reverify_pass_count": actions["direct_reverify_pass"],
+        "same_commit_wasted_count": len(wasted),
+        "same_commit_wasted_output_tokens": sum(item["output_tokens"] or 0 for item in wasted),
+        "total_retry_output_tokens": sum(item["output_tokens"] or 0 for item in items),
+        "timed_sample_count": sum(item["ts"] is not None for item in items),
+        "duration_sample_count": len(durations),
+        "unknown_duration_count": len(items) - len(durations),
+        "total_retry_duration_ms": sum(durations),
+    }
+
+
+def _activity_counts(repos, runs, slices, rounds, items, includes):
+    selected_rounds = {key for key, time in rounds.items() if includes(time)}
+    selected_slices = {key for key, time in slices.items() if includes(time)} | {key[:3] for key in selected_rounds}
+    selected_runs = {key for key, time in runs.items() if includes(time)} | {key[:2] for key in selected_slices}
+    by_repo = []
+    repo_items = defaultdict(list)
+    for item in items:
+        repo_items[item["repo_hash"]].append(item)
+    counts = [Counter(key[0] for key in keys) for keys in (selected_runs, selected_slices, selected_rounds)]
+    batches, slice_counts, round_counts = counts
+    for repo_hash in sorted(batches, key=lambda key: (Path(repos[key]).name, key)):
+        by_repo.append({
+            "repo_hash": repo_hash, "repo_name": Path(repos[repo_hash]).name,
+            "batches": batches[repo_hash], "slices": slice_counts[repo_hash], "rounds": round_counts[repo_hash],
+            **_retry_totals(repo_items[repo_hash]),
+        })
+    return {
+        "repos": len(by_repo), "batches": len(selected_runs), "slices": len(selected_slices),
+        "rounds": len(selected_rounds),
+    }, by_repo
 
 
 def build_retry_report(
@@ -462,38 +678,110 @@ def build_retry_report(
     now: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Aggregate retry attribution across retries.jsonl and discovered repo ledgers."""
-    generated = now or datetime.now(timezone.utc).isoformat()
+    generated = datetime.now(timezone.utc).isoformat() if now is None else now
+    includes = _time_window(days, since, until, _window_date(generated, "now"))
+    directory = Path(log_dir or telemetry.get_log_dir()).expanduser()
+    journal = _read_journal(directory)
+    repos = _discover_repos(repo, journal, directory, config_dir, extra_repos)
+    runs, slices, rounds, all_items = _merge_histories(repos, journal)
+    items = [all_items[key] for key in sorted(all_items) if includes(rounds[key])]
+    items.sort(key=lambda item: (item["ts"] is not None, _timestamp(item["ts"])), reverse=True)
+    activity, by_repo = _activity_counts(repos, runs, slices, rounds, items, includes)
+    all_runs = set(runs) | {key[:2] for key in rounds}
+    dated_runs = {key for key, time in runs.items() if time is not None}
+    dated_runs.update(key[:2] for timeline in (slices, rounds) for key, time in timeline.items() if time is not None)
+    causes = Counter(item["trigger_cause"] for item in items)
+    actions = Counter(item["retry_action"] for item in items)
+    pairs = Counter((item["trigger_cause"], item["retry_action"]) for item in items)
+    cascades = Counter(item["cascade_from"] for item in items if item["cascade_from"] in (
+        "dirty_worktree_cache", "dirty_worktree_other",
+    ) and item["trigger_cause"] == "stale_round_trailer_cascade")
     return {
         "schema": RETRY_REPORT_SCHEMA,
         "generated_at": generated,
         "window": {"days": days, "since": since, "until": until},
         "totals": {
-            "repos": 0,
-            "batches": 0,
-            "slices": 0,
-            "rounds": 0,
-            "retries": 0,
-            "direct_reverify_count": 0,
-            "direct_reverify_pass_count": 0,
-            "same_commit_wasted_count": 0,
-            "same_commit_wasted_output_tokens": 0,
-            "total_retry_output_tokens": 0,
-            "timed_sample_count": 0,
-            "unknown_timestamp_count": 0,
-            "duration_sample_count": 0,
-            "unknown_duration_count": 0,
-            "total_retry_duration_ms": 0,
+            **activity, **_retry_totals(items),
+            "unknown_timestamp_count": sum(item["ts"] is None for item in all_items.values()),
+            "unknown_timestamp_runs": len(all_runs - dated_runs),
         },
-        "by_trigger_cause": {},
-        "by_retry_action": {},
-        "by_cause_and_action": [],
-        "by_repo": [],
-        "cascade_chains": [],
-        "items": [],
+        "by_trigger_cause": dict(sorted(causes.items())),
+        "by_retry_action": dict(sorted(actions.items())),
+        "by_cause_and_action": [
+            {"trigger_cause": cause, "retry_action": action, "count": count}
+            for (cause, action), count in sorted(pairs.items())
+        ],
+        "by_repo": by_repo,
+        "cascade_chains": [
+            {"cascade_from": cause, "trigger_cause": "stale_round_trailer_cascade", "count": count}
+            for cause, count in sorted(cascades.items())
+        ],
+        "items": items,
     }
 
 
 def render_retry_report_markdown(report: Mapping[str, Any]) -> str:
     """Render a concise Chinese Markdown summary from a build_retry_report() dict."""
-    totals = report.get("totals") or {}
-    return f"# BBX 重跑归因汇总\n\n共记录 {totals.get('retries', 0)} 次重跑。\n"
+    totals = _mapping(report.get("totals"))
+    window = _mapping(report.get("window"))
+    until = window.get("until") or report.get("generated_at")
+    since = window.get("since")
+    days = window.get("days")
+    if since:
+        window_text = f"统计窗口为 {since} 至 {until}。"
+    elif days is not None:
+        window_text = f"统计窗口为截至 {until} 的最近 {days} 天。"
+    else:
+        window_text = f"统计窗口截至 {until}，无起始日期。"
+    samples = totals.get("duration_sample_count", 0)
+    total_ms = totals.get("total_retry_duration_ms", 0)
+    fallback_count = sum(row["ts_source"] == "run_created_fallback" for row in report.get("items", ()))
+    lines = [
+        "# BBX 重跑归因汇总", "", window_text, "",
+        f"共记录 {totals.get('retries', 0)} 次重跑，覆盖 {totals.get('repos', 0)} 个仓库、"
+        f"{totals.get('batches', 0)} 个批次、{totals.get('slices', 0)} 个切片和 {totals.get('rounds', 0)} 个已结束轮次。", "",
+        f"直接复验 {totals.get('direct_reverify_count', 0)} 次，"
+        f"其中 {totals.get('direct_reverify_pass_count', 0)} 次通过。每次直接复验省去一次模型派工。", "",
+        f"同提交白派 {totals.get('same_commit_wasted_count', 0)} 次，"
+        f"消耗 {totals.get('same_commit_wasted_output_tokens', 0)} 个已记录的输出 token。"
+        f"重跑共记录 {totals.get('total_retry_output_tokens', 0)} 个输出 token。", "",
+        "## 时间和时长样本", "",
+        f"窗口内有时间戳的重跑 {totals.get('timed_sample_count', 0)} 次，"
+        f"其中 {fallback_count} 次使用批次创建时间。"
+        f"发现 {totals.get('unknown_timestamp_count', 0)} 次无时间戳的重跑，"
+        f"有 {totals.get('unknown_timestamp_runs', 0)} 个批次缺少时间戳。", "",
+        f"有效时长样本 {samples} 个，缺少时长 {totals.get('unknown_duration_count', 0)} 个。",
+    ]
+    if samples:
+        lines[-1] += f"累计 {total_ms} 毫秒，平均 {total_ms / samples:.1f} 毫秒。"
+    if totals.get("unknown_timestamp_count", 0) and (days is not None or since or window.get("until")):
+        lines.extend(("", "无时间戳的重跑在窗口统计之外单列。"))
+    pairs = report.get("by_cause_and_action") or ()
+    lines.extend(("", "## 重跑原因与结果", ""))
+    if pairs:
+        lines.extend(("| 重跑原因 | 重跑动作与结果 | 次数 |", "| --- | --- | ---: |"))
+        for row in pairs:
+            cause = _CAUSE_LABELS[row["trigger_cause"]]
+            action = _ACTION_LABELS[row["retry_action"]]
+            lines.append(f"| {cause} | {action} | {row['count']} |")
+    else:
+        lines.append("窗口内无重跑样本。")
+    chains = report.get("cascade_chains") or ()
+    if chains:
+        lines.extend(("", "## 级联提醒", ""))
+        for chain in chains:
+            cause = _CAUSE_LABELS[chain["cascade_from"]]
+            lines.append(f"- {cause} → 旧轮次提交标记级联，记录 {chain['count']} 次。")
+    repos = report.get("by_repo") or ()
+    if repos:
+        lines.extend(("", "## 按仓明细", "",
+                      "| 仓库 | 批次 | 切片 | 轮次 | 重跑 | 直接复验通过／总数 | 同提交白派 | 白派输出 token |",
+                      "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"))
+        for row in repos:
+            name = _excerpt(row["repo_name"]).replace("|", r"\|")
+            lines.append(
+                f"| {name} | {row['batches']} | {row['slices']} | {row['rounds']} | {row['retries']} | "
+                f"{row['direct_reverify_pass_count']}／{row['direct_reverify_count']} | "
+                f"{row['same_commit_wasted_count']} | {row['same_commit_wasted_output_tokens']} |"
+            )
+    return "\n".join(lines) + "\n"
