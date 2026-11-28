@@ -345,7 +345,10 @@ def _probe_argv(probe):
     if "--no-warnings" not in leading:
         leading.insert(0, "--no-warnings")
     if not any(flag.startswith("--input-type=") for flag in leading):
-        leading.append("--input-type=module")
+        uses_esm = bool(re.search(r"(?m)^\s*(?:import|export)\b|\bimport\.meta\b|\bawait\s+", script))
+        uses_cjs = bool(re.search(r"\brequire\s*\(", script))
+        if uses_esm and not uses_cjs:
+            leading.append("--input-type=module")
     return ["node", *leading, "-e", script, *(["--", *args] if args else [])]
 
 
@@ -396,7 +399,7 @@ def _classify_probe(host, assertions, binding):
     if code != 0 and receipt["stdout"] == "" and receipt["stderr"].strip() and all(
         item["field"] == "stdout" for item in assertions
     ):
-        return {**result, "status": "SCRIPT_LAUNCH_ERROR"}
+        return {**result, "status": "SCRIPT_LAUNCH_ERROR", "stderr_excerpt": receipt["stderr"][:400]}
     values = {"exit_code": str(code), "stdout": receipt["stdout"], "stderr": receipt["stderr"]}
     diffs = {}
     for assertion in assertions:
@@ -417,7 +420,7 @@ def _failure_signal(result, assertion_id):
 
 
 def _coverage_pass(repo, oid, store, payload, entries, remaining):
-    checked, results, seen = {}, {}, set()
+    checked, results, diagnostics, seen = {}, {}, {}, set()
     for probe in _valid_probes(payload, entries):
         key = _probe_key(probe)
         if key in seen:
@@ -433,7 +436,9 @@ def _coverage_pass(repo, oid, store, payload, entries, remaining):
         })
         checked[probe["probe_id"]] = probe
         results[probe["probe_id"]] = result["status"]
-    return checked, results
+        if excerpt := result.get("stderr_excerpt"):
+            diagnostics[probe["probe_id"]] = re.sub(r"/(?:private/)?(?:var/folders|Users|home)/[^\s:'\"]+", "<path>", excerpt)
+    return checked, results, diagnostics
 
 
 def _explore(args, repo, oid, store, entries, scope):
@@ -445,6 +450,8 @@ def _explore(args, repo, oid, store, entries, scope):
         "For directly executable CLI entry points, leave script empty (\"\") and pass literal argv in args; "
         "for library modules (.ts, .js, .py) or multi-step repros, put a self-contained offline test in script "
         "using runtime python3, node, or sh (never invoke sandbox-exec or repo shell wrappers inside a probe). "
+        "The host executes probes in a read-only checkout with writable TMPDIR and no network: always put temporary "
+        "files under TMPDIR (never dir='.' or /tmp), and avoid shell here-documents. "
         "Assertions compare exit_code (decimal string), stdout or stderr exactly. Give each test an "
         "input_class. Link each finding to one probe_id and the relevant assertion_id. Use a stable behavior rule "
         "identifier. Use empty arrays for no findings or probes.\n"
@@ -452,17 +459,17 @@ def _explore(args, repo, oid, store, entries, scope):
     )
     turn = bbx_adapters.run_review(prompt_text=prompt, **review)
     payload = _review_output(turn, PATROL_EXPLORER_SCHEMA)
-    checked, results = _coverage_pass(repo, oid, store, payload, entries, _PROBE_LIMIT)
+    checked, results, diagnostics = _coverage_pass(repo, oid, store, payload, entries, _PROBE_LIMIT)
     counts = Counter(results.values())
     remaining = _PROBE_LIMIT - len(results)
     retry = bool(turn.session_id and remaining and counts.keys() <= _SCRIPT_ERRORS | {"ZERO_ASSERTIONS"})
     if retry:
         prompt = ("Return corrected probes and candidate links for the same pinned commit. "
                   "The host found no effective test or all selected tests failed to launch. Diagnostics: "
-                  + _json({"probe_results": results, "remaining_budget": remaining}))
+                  + _json({"probe_results": results, "stderr_excerpts": diagnostics, "remaining_budget": remaining}))
         turn = bbx_adapters.run_review(prompt_text=prompt, session_id=turn.session_id, **review)
         payload = _review_output(turn, PATROL_EXPLORER_SCHEMA)
-        checked, results = _coverage_pass(repo, oid, store, payload, entries, remaining)
+        checked, results, _ = _coverage_pass(repo, oid, store, payload, entries, remaining)
         counts.update(results.values())
     return payload["candidates"], checked, dict(counts), retry
 

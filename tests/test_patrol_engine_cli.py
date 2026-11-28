@@ -389,3 +389,9 @@ class PatrolEngineCLITests(unittest.TestCase):
         repro = next(iter(result["reproduced"].values()))
         self.assertEqual(repro["evidence"]["observed"], "val=6\n")
         self.assertEqual(repro["evidence"]["expected"], "val=10\n")
+
+    def test_node_inline_argv_respects_commonjs_vs_esm(self):
+        cjs = probe_spec("cjs", path="lib/a.ts", runtime="node", script="const fs = require('node:fs'); console.log(1);")
+        esm = probe_spec("esm", path="lib/a.ts", runtime="node", script="import fs from 'node:fs'; console.log(1);")
+        self.assertNotIn("--input-type=module", patrol._probe_argv(cjs))
+        self.assertIn("--input-type=module", patrol._probe_argv(esm))
