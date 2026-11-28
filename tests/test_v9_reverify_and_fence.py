@@ -249,6 +249,41 @@ class ReverifyLifecycleTests(lifecycle.LifecycleFixture):
         self.assertEqual(resumed["pinned_oid"], first["pinned_oid"])
         self.assertEqual(self.worker.call_args.args[0].session_id, lifecycle.SESSION)
 
+    def test_dirty_salvage_and_reverify_end_to_end_journal_and_report(self):
+        log_dir = self.root / "retry-logs"
+        cache = self.wt / ".pnpm-store" / "v11" / "index.db"
+
+        def dirty_worker(request):
+            turn = self.completed(request)
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text("store index")
+            return turn
+
+        with patch.dict(os.environ, {"CODEX_BLACKBOX_LOG_DIR": str(log_dir)}):
+            self.worker.side_effect = dirty_worker
+            first = self.cli("run", "batch", "left", "--auto-stage", ok=False)
+            self.assertEqual((first["phase"], first["reason"]), ("audit", "FENCE_REJECTED"))
+            self.assertEqual(self.state()["head_sha"], first["pinned_oid"])
+            cache.unlink()
+            cache.parent.rmdir()
+            cache.parent.parent.rmdir()
+
+            reverified = self.cli("reverify", "batch", "left", "--expect-round", "r1", "--auto-stage")
+            self.assertEqual(self.assert_staged(reverified, "batch", "left", self.wt), first["pinned_oid"])
+            self.worker.assert_called_once()
+
+            journal = log_dir / defaults.RETRY_JOURNAL_FILENAME
+            self.assertTrue(journal.is_file())
+            self.assertEqual(stat.S_IMODE(journal.stat().st_mode), 0o600)
+            report = cli(self, "retry-report", "--json", "--repo", self.repo, "--days", "3")
+            self.assertEqual(report["totals"]["retries"], 1)
+            self.assertEqual(report["totals"]["direct_reverify_pass_count"], 1)
+            self.assertEqual(report["totals"]["same_commit_wasted_count"], 0)
+            self.assertEqual(report["totals"]["unknown_timestamp_count"], 0)
+            self.assertEqual(report["totals"]["duration_sample_count"], 1)
+            self.assertEqual(report["by_trigger_cause"], {"dirty_worktree_cache": 1})
+            self.assertEqual(report["by_retry_action"], {"direct_reverify_pass": 1})
+
 
 class RetryReportAndGuardTests(unittest.TestCase):
     def setUp(self):
@@ -274,10 +309,14 @@ class RetryReportAndGuardTests(unittest.TestCase):
             self.assertEqual(md_path.read_text(), markdown)
             build.assert_called_once_with(repo=None, days=defaults.DEFAULT_RETRY_REPORT_DAYS, since=None, until=None)
             build.reset_mock()
+            cli(self, "retry-report", "--json", "--since", since)
+            build.assert_called_once_with(repo=None, days=None, since=since, until=None)
+            build.reset_mock()
             for days in ("0", "-1", "1.5", "bad"):
                 with self.subTest(days=days):
                     self.assertEqual(cli(self, "retry-report", "--days", days, ok=False)["reason"], "INVALID_ARGUMENTS")
             build.assert_not_called()
+        self.assertEqual(cli(self, "retry-report", "--since", "not-a-date", ok=False)["reason"], "INVALID_ARGUMENTS")
 
     def test_coordinator_and_slice_bound_permissions_and_hook_actions(self):
         repo, wt, other = (self.root / name for name in ("repo", "wt", "other"))

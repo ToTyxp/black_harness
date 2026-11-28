@@ -600,6 +600,9 @@ def _merge_histories(repos, journal):
     return {key: _timestamp(ts) for key, ts in run_timestamps.items()}, slice_times, round_times, items
 
 
+_MIN_UTC = datetime.min.replace(tzinfo=timezone.utc)
+
+
 def _window_date(value, name):
     if (moment := _timestamp(value)) is None:
         raise ValueError(f"{name} must be an ISO timestamp")
@@ -685,7 +688,7 @@ def build_retry_report(
     repos = _discover_repos(repo, journal, directory, config_dir, extra_repos)
     runs, slices, rounds, all_items = _merge_histories(repos, journal)
     items = [all_items[key] for key in sorted(all_items) if includes(rounds[key])]
-    items.sort(key=lambda item: (item["ts"] is not None, _timestamp(item["ts"])), reverse=True)
+    items.sort(key=lambda item: (item["ts"] is not None, _timestamp(item["ts"]) or _MIN_UTC), reverse=True)
     activity, by_repo = _activity_counts(repos, runs, slices, rounds, items, includes)
     all_runs = set(runs) | {key[:2] for key in rounds}
     dated_runs = {key for key, time in runs.items() if time is not None}

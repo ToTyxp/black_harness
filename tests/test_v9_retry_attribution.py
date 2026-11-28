@@ -468,3 +468,22 @@ class ReportTests(LedgerFixture):
                          (["objective"], "worker_blocked_spec_or_scope"))
         self.assertEqual((docs["slice_id"], docs["recast_between"], docs["trigger_cause"]),
                          ("docs", False, "worker_not_completed_other"))
+
+    def test_unbounded_report_sorts_multiple_untimed_retries_without_error(self):
+        repo = self.make_repo("untimed")
+        self.write_run(
+            repo,
+            *round_rows("r1", audit_failure(paths=[".pnpm-store/a"])),
+            *round_rows("r2", verified(delta=[TIP])),
+            run_id="old1",
+        )
+        self.write_run(
+            repo,
+            *round_rows("r1", verified(ok=False)),
+            *round_rows("r2", verified(dispatch="reverify")),
+            run_id="old2",
+        )
+        report = self.report(repo=repo, days=None)
+        self.assertEqual(report["totals"]["retries"], 2)
+        self.assertEqual(report["totals"]["unknown_timestamp_count"], 2)
+        self.assertEqual([row["run_id"] for row in report["items"]], ["old1", "old2"])

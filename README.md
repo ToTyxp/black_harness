@@ -25,7 +25,7 @@
 ## 目录速查
 
 - [ARCHITECTURE.md](ARCHITECTURE.md)：全局数据流、黑盒职责边界表与全局红线
-- `plugin/`：随快照发布的规则（`GEMINI.md` / `WORKFLOWS.md` / `REPO_HYGIENE.md`）、统一安全围栏（`guards/`）、纯 Python 核心运行库（`runtime/bbx.py` / `bbx_git.py` / `bbx_ledger.py` / `bbx_adapters.py`）、脚本（`scripts/`）与侧车（`sidecars/`）
+- `plugin/`：随快照发布的规则（`GEMINI.md` / `WORKFLOWS.md` / `REPO_HYGIENE.md`）、统一安全围栏（`guards/`）、纯 Python 核心运行库（`runtime/bbx.py` / `bbx_git.py` / `bbx_ledger.py` / `bbx_retries.py` / `bbx_adapters.py`）、脚本（`scripts/`）与侧车（`sidecars/`）
 - `scripts/`：V9 全量自检 [selftest-v9.sh](scripts/selftest-v9.sh)、全流程抓包合规审计 [bbx-capture-audit.py](scripts/bbx-capture-audit.py)（含透明包装器 [capture-codex-wrapper](scripts/capture-codex-wrapper)）与只读快照发布回滚器 [publish-plugin-release.sh](scripts/publish-plugin-release.sh)
 - `tests/`：Python 单元、沙箱对照与端到端契约回归测试套件
 

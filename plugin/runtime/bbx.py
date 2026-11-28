@@ -518,7 +518,8 @@ def _start_reverify(args):
         spec = _runnable_spec(state)
         head = state["head_sha"]
         if head == run["base_sha"] or not any(
-            row.get("pinned_oid") == head and row.get("worker_state") == "completed" for row in state["rounds"]
+            row.get("head_sha") == head and row.get("pinned_oid") == head and row.get("worker_state") == "completed"
+            for row in state["rounds"]
         ):
             raise CommandError("reverify", "NO_COMPLETED_CANDIDATE", "The current head has no completed worker round")
         seq = int(actual[1:])
@@ -1116,13 +1117,19 @@ def _autopilot(args):
 
 def _retry_report(args):
     try:
-        days = defaults.DEFAULT_RETRY_REPORT_DAYS if args.days is None else int(args.days)
-        if days <= 0:
-            raise ValueError
+        if args.days is None:
+            days = None if args.since is not None else defaults.DEFAULT_RETRY_REPORT_DAYS
+        else:
+            days = int(args.days)
+            if days <= 0:
+                raise ValueError
     except ValueError as exc:
         raise CommandError("arguments", "INVALID_ARGUMENTS", "--days must be a positive integer") from exc
     repo = Path(args.repo).expanduser().resolve() if args.repo else None
-    report = bbx_retries.build_retry_report(repo=repo, days=days, since=args.since, until=args.until)
+    try:
+        report = bbx_retries.build_retry_report(repo=repo, days=days, since=args.since, until=args.until)
+    except ValueError as exc:
+        raise CommandError("arguments", "INVALID_ARGUMENTS", str(exc)) from exc
     result = dict(report) if args.as_json else {
         "markdown": bbx_retries.render_retry_report_markdown(report), "totals": report["totals"],
     }
