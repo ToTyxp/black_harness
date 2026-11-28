@@ -405,6 +405,21 @@ def step_tip(step_git: Path | str) -> str:
     return tip
 
 
+def step_unimported_commits(wt: Path | str, expected_head_sha: str) -> dict | None:
+    """Describe a step head that differs from the recorded slice head."""
+    try:
+        expected = _oid(expected_head_sha)
+        with _locked_step_repo(Path(wt), create=False) as step_git:
+            tip = step_tip(step_git)
+            if tip != expected:
+                ahead = _git(step_git, "rev-list", "--count", f"{expected}..{tip}",
+                             capture_output=True, text=True)
+                return {"step_tip": tip, "expected_head_sha": expected, "ahead_count": int(ahead.stdout)}
+    except (schema.SchemaError, ledger.LedgerError, OSError, subprocess.CalledProcessError, ValueError):
+        return None
+    return None
+
+
 def check_clean_against_step_tip(wt: Path | str, step_git: Path | str) -> List[str]:
     """Verify no uncommitted tracked or untracked source changes exist relative to step_tip."""
     wt, step_git = Path(wt), Path(step_git)
@@ -437,19 +452,23 @@ def import_and_audit_round(
     expected_head_sha: str,
     scope: Dict[str, Any],
     allow_zero_delta: bool = False,
+    require_zero_delta: bool = False,
 ) -> Dict[str, Any]:
     """Import step commits, verify trailers on expected_head..tip, full-chain git_fence (incl. 2 MiB), and clean tree.
 
-    Returns {ok, pinned_oid, delta_commits, full_commits, touched_paths, violations, dirty_paths, smell_warnings}.
+    An audited commit chain can be retained even when a dirty worktree prevents verification.
     """
     return _audit_round(
         repo, wt, run_id, slice_id, round_id, base_sha, expected_head_sha, scope,
-        allow_zero_delta=allow_zero_delta, require_clean=True,
+        allow_zero_delta=allow_zero_delta or require_zero_delta, require_clean=True, require_zero_delta=require_zero_delta,
     )
 
 
-def _audit_round(repo, wt, run_id, slice_id, round_id, base, expected, scope, *, allow_zero_delta, require_clean):
-    result = dict(ok=False, pinned_oid=None, delta_commits=[], full_commits=[], touched_paths=[],
+def _audit_round(
+    repo, wt, run_id, slice_id, round_id, base, expected, scope, *,
+    allow_zero_delta, require_clean, require_zero_delta=False,
+):
+    result = dict(ok=False, commits_audited=False, pinned_oid=None, delta_commits=[], full_commits=[], touched_paths=[],
                   violations=[], dirty_paths=[], smell_warnings=[])
     try:
         repo, wt = Path(repo), Path(wt)
@@ -459,6 +478,9 @@ def _audit_round(repo, wt, run_id, slice_id, round_id, base, expected, scope, *,
         ref = imported_ref(run_id, slice_id)
         with locked_step_repo(wt) as step_git:
             tip = step_tip(step_git)
+            if require_zero_delta and tip != expected:
+                result["reason"] = "STEP_HEAD_CONFLICT"
+                _reject("STEP_HEAD_CONFLICT", f"Expected step tip {expected}, found {tip} in {wt}")
             result["pinned_oid"] = tip
             git_fence.verify_step_ancestry(str(step_git), expected, tip)
             if require_clean:
@@ -477,9 +499,12 @@ def _audit_round(repo, wt, run_id, slice_id, round_id, base, expected, scope, *,
                 )
                 result.update((key, audit[key]) for key in ("touched_paths", "violations", "smell_warnings"))
             git_fence.verify_round_trailers(str(repo), delta, run_id=run_id, slice_id=slice_id, round_id=round_id)
-            if not (result["violations"] or result["dirty_paths"]):
-                _git(repo, "update-ref", "--no-deref", ref, tip)
-                result["ok"] = True
+            if not result["violations"]:
+                clean = not result["dirty_paths"]
+                if clean or delta or (full and tip != expected):
+                    _git(repo, "update-ref", "--no-deref", ref, tip)
+                    result["commits_audited"] = True
+                result["ok"] = clean
     except (schema.SchemaError, ledger.LedgerError) as exc:
         result["violations"].append(f"{exc.code}: {exc.message}")
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:

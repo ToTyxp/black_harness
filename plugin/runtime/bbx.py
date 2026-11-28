@@ -232,12 +232,15 @@ def _latest_round(state):
     return state["rounds"][-1] if state["rounds"] else {}
 
 
-def _prompt(run, started, *, findings, note):
+def _prompt(run, state, started, *, findings, note):
     task = {
         "run_id": run["run_id"], "slice_id": started["slice_id"], "round_id": started["round_id"],
         "goal": run["goal"], "base_sha": run["base_sha"], "expected_head_sha": started["expected_head_sha"],
         "spec_version": started["spec_version"], **started["spec"], "findings": findings, "note": note,
     }
+    mismatch = git.step_unimported_commits(state["wt_real"], started["expected_head_sha"])
+    if mismatch is not None:
+        task["step_head_mismatch"] = mismatch
     prompt = (
         "Follow the worker rules for this round. Use the round's slice_id in commit trailers.\n"
         "Use context_refs as repository-relative references. Commit progress with ./.task-tmp/bbx-step-git.\n"
@@ -402,19 +405,25 @@ def _normal_finish(repo, run, state, started, turn):
     params = _round_params(run, state, started)
     expected = params["expected_head_sha"]
     allow_zero = started["continuation"] and expected != run["base_sha"]
-    audit = verify = None
+    audit = verify = salvage = None
     head = expected
     try:
         audit = git.import_and_audit_round(repo, wt, **params, allow_zero_delta=allow_zero)
+        pinned = audit.get("pinned_oid")
+        delta = audit.get("delta_commits")
         if audit.get("ok") is True:
-            pinned = audit.get("pinned_oid")
             if (not pinned or pinned == run["base_sha"] or not audit.get("full_commits")
-                    or (not audit.get("delta_commits") and not (allow_zero and pinned == expected))):
+                    or (not delta and not (allow_zero and pinned == expected))):
                 audit = {**audit, "ok": False}
                 failure = _failure("audit", "NO_STEP_PROGRESS")
             else:
                 head = pinned
                 verify = git.run_verified_sandbox_cmd(repo, pinned_oid=pinned, verify_cmd=started["spec"]["verify_cmd"])
+        elif (audit.get("ok") is False and not audit.get("violations") and audit.get("dirty_paths")
+              and audit.get("commits_audited") is True and pinned and delta and pinned != expected):
+            head = pinned
+            salvage = {"salvaged_count": len(delta), "previous_head_sha": expected,
+                       "salvaged_head_sha": pinned, "rejected_reason": None}
     except (Exception, KeyboardInterrupt) as exc:
         failure = _failure("verify" if head != expected or audit else "audit", "HOST_CHECK_INTERRUPTED", str(exc))
     if not failure:
@@ -423,7 +432,7 @@ def _normal_finish(repo, run, state, started, turn):
         elif not _verify_passed(verify):
             code = "VERIFY_VACUOUS" if verify.get("vacuous") is True else "VERIFY_FAILED"
             failure = _failure("verify", verify.get("reason") or code)
-    finished = _finish_fields(started, turn, head=head, audit=audit, verify=verify, failure=failure)
+    finished = _finish_fields(started, turn, head=head, audit=audit, verify=verify, salvage=salvage, failure=failure)
     _record_finished(repo, run["run_id"], finished)
     return finished
 
@@ -447,7 +456,7 @@ def _run(args):
                                          round_id=started["round_id"], scope=started["spec"]["scope"])
             turn = run_turn(TurnRequest(
                 backend=started["backend"], tier=args.tier, cwd=str(wt), repo=str(repo),
-                prompt=_prompt(run, started, findings=findings, note=args.note), session_id=started["session_id"],
+                prompt=_prompt(run, state, started, findings=findings, note=args.note), session_id=started["session_id"],
                 compaction_extensions=started["compaction_extensions"],
             ))
         except (Exception, KeyboardInterrupt) as exc:
