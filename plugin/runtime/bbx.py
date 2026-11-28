@@ -294,14 +294,18 @@ def _record_finished(repo, run_id, finished, *, started_at):
         "pinned_oid", "fence_ok", "touched_paths", "full_commits", "audit", "verify", "salvage",
         "ok", "phase", "reason", "detail", "duration_ms",
     )}
+    if "dispatch_kind" in finished:
+        fields["dispatch_kind"] = finished["dispatch_kind"]
     turn = finished["turn"]
     receipt = None
-    if turn["ok"] and turn["worker_state"] is not None:
+    if turn["ok"] and turn.get("worker_state") is not None:
         receipt = {"state": turn["worker_state"], "summary": turn["summary"], "assumptions": turn["assumptions"]}
-    elif turn["reason"] == "receipt_invalid":
+    elif turn.get("reason") == "receipt_invalid":
         receipt = turn["raw_text"]
+    event_turn = {key: turn[key] for key in ("ok", "exit_code", "skipped_worker") if key in turn}
+    metrics = finished.get("metrics", turn.get("metrics", {}))
     _event(repo, run_id, "round_finished", **fields, worker_receipt=receipt,
-           turn={"ok": turn["ok"], "exit_code": turn["exit_code"]}, metrics=turn["metrics"])
+           turn=event_turn, metrics=metrics)
     with suppress(Exception):
         bbx_retries.record_round_retry(repo, run_id, finished["slice_id"], finished["round_id"])
 
@@ -369,7 +373,13 @@ def _start_round(args, *, findings, note):
         }
         interrupted = TurnResult(False, 75, recovered["backend"], previous.get("session_id", state["session_id"]),
                                  reason="TURN_INTERRUPTED", can_retry_salvage=True)
-        finished = _salvage(repo, run, state, recovered, interrupted)
+        if previous.get("dispatch_kind") == "reverify":
+            recovered["dispatch_kind"] = "reverify"
+            finished = _finish_fields(recovered, interrupted, head=state["head_sha"],
+                                      failure=_failure("verify", "TURN_INTERRUPTED"))
+            finished["turn"]["skipped_worker"] = True
+        else:
+            finished = _salvage(repo, run, state, recovered, interrupted)
         _record_finished(repo, run_id, finished, started_at=recovery_started_at)
 
     with ledger.run_lock(repo, run_id):
@@ -409,14 +419,15 @@ def _normal_finish(repo, run, state, started, turn):
     return _audit_and_verify(repo, run, state, started, turn, allow_zero_delta=allow_zero_delta)
 
 
-def _audit_and_verify(repo, run, state, started, turn, *, allow_zero_delta):
+def _audit_and_verify(repo, run, state, started, turn, *, allow_zero_delta, require_zero_delta=False):
     wt = Path(state["wt_real"])
     params = _round_params(run, state, started)
     expected = params["expected_head_sha"]
     audit = verify = salvage = failure = None
     head = expected
     try:
-        audit = git.import_and_audit_round(repo, wt, **params, allow_zero_delta=allow_zero_delta)
+        audit = git.import_and_audit_round(repo, wt, **params, allow_zero_delta=allow_zero_delta,
+                                          require_zero_delta=require_zero_delta)
         pinned = audit.get("pinned_oid")
         delta = audit.get("delta_commits")
         if audit.get("ok") is True:
@@ -490,6 +501,56 @@ def _run(args):
         if turn.preflight_event_id:
             result["preflight_event_id"] = turn.preflight_event_id
         return _auto_stage_round(args, result)
+
+
+def _start_reverify(args):
+    repo, run_id, slice_id = args.repo, args.run_id, args.slice_id
+    with ledger.run_lock(repo, run_id):
+        run = _read_run(repo, run_id)
+        state = _slice(run, slice_id)
+        _require_unstaged(run, state, "reverify")
+        if active := state["active_round_id"]:
+            raise CommandError("round", "ROUND_INTERRUPTED", round_id=active)
+        latest = _latest_round(state)
+        actual = latest.get("round_id")
+        if args.expect_round is not None and args.expect_round != actual:
+            raise CommandError("round", "ROUND_CONFLICT", expected=args.expect_round, actual=actual)
+        spec = _runnable_spec(state)
+        head = state["head_sha"]
+        if head == run["base_sha"] or not any(
+            row.get("pinned_oid") == head and row.get("worker_state") == "completed" for row in state["rounds"]
+        ):
+            raise CommandError("reverify", "NO_COMPLETED_CANDIDATE", "The current head has no completed worker round")
+        seq = int(actual[1:])
+        started = {
+            "slice_id": slice_id, "round_id": f"r{seq + 1}", "dispatch_kind": "reverify",
+            "spec": spec, "spec_version": state["spec_version"], "backend": state["backend"],
+            "tier": latest.get("tier", "sol"), "expected_head_sha": head, "session_id": state["session_id"],
+            "compaction_extensions": state["compaction_extensions"], "continuation": True,
+        }
+        _event(repo, run_id, "round_started", **started, findings=[], note=args.note)
+    return run, state, started
+
+
+def _reverify(args):
+    started_at = time.monotonic()
+    repo, run_id, slice_id = args.repo, args.run_id, args.slice_id
+    with ledger.slice_lock(repo, run_id, slice_id, blocking=False):
+        run, state, started = _start_reverify(args)
+        metrics = {"output_tokens": 0, "input_tokens": 0, "cached_input_tokens": 0}
+        turn = TurnResult(True, 0, started["backend"], started["session_id"], worker_state="completed", metrics=metrics)
+        try:
+            git.update_step_round_config(state["wt_real"], run_id=run_id, slice_id=slice_id,
+                                         round_id=started["round_id"], scope=started["spec"]["scope"])
+        except (Exception, KeyboardInterrupt) as exc:
+            finished = _finish_fields(started, turn, head=state["head_sha"],
+                                      failure=_failure("audit", "HOST_CHECK_INTERRUPTED", str(exc)))
+        else:
+            finished = _audit_and_verify(repo, run, state, started, turn, allow_zero_delta=True, require_zero_delta=True)
+        finished["turn"] = {"ok": True, "exit_code": 0, "skipped_worker": True}
+        finished["metrics"] = metrics
+        _record_finished(repo, run_id, finished, started_at=started_at)
+        return _auto_stage_round(args, {"run_id": run_id, **finished, "staged": False})
 
 
 def _verified_round(state, expected_round):
@@ -1053,11 +1114,32 @@ def _autopilot(args):
     return set_workspace_autopilot(str(args.repo), {"on": True, "off": False, "toggle": None}[args.state])
 
 
+def _retry_report(args):
+    try:
+        days = defaults.DEFAULT_RETRY_REPORT_DAYS if args.days is None else int(args.days)
+        if days <= 0:
+            raise ValueError
+    except ValueError as exc:
+        raise CommandError("arguments", "INVALID_ARGUMENTS", "--days must be a positive integer") from exc
+    repo = Path(args.repo).expanduser().resolve() if args.repo else None
+    report = bbx_retries.build_retry_report(repo=repo, days=days, since=args.since, until=args.until)
+    result = dict(report) if args.as_json else {
+        "markdown": bbx_retries.render_retry_report_markdown(report), "totals": report["totals"],
+    }
+    if args.out:
+        out = Path(args.out).expanduser().resolve()
+        content = json.dumps(report, ensure_ascii=False, indent=2) + "\n" if args.as_json else result["markdown"]
+        out.parent.mkdir(parents=True, exist_ok=True)
+        write_private(out, content.encode("utf-8"))
+    return result
+
+
 def _parser():
     return build_bbx_parser(JsonParser, {
         "child-create": _child_create,
         "batch-init": _batch_init,
         "run": _run,
+        "reverify": _reverify,
         "update-spec": _update_spec,
         "stage": _stage,
         "recast": _recast,
@@ -1069,6 +1151,7 @@ def _parser():
         "probe": lambda args: probe_backend(args.backend, include_stats=args.stats),
         "status": _status,
         "gc": lambda args: git.gc_repo(args.repo, apply=args.apply),
+        "retry-report": _retry_report,
     }, description=__doc__)
 
 

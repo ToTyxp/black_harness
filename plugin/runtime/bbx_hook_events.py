@@ -32,6 +32,7 @@ VALID_ACTIONS = {
     "recast_notes_written", "recast_worktree", "sol_worker_run", "astra_worker_run",
     "reviewer_run", "plan_audit_run", "pool_probe", "render_receipt", "squad_lead_run", "agile_land",
     "child_create", "stage_agile", "land_batch", "child_merge", "salvage_steps", "batch_init",
+    "reverify_slice", "retry_report",
     "stop_no_tool_call", "stop_error", "stop_user_canceled", "stop_max_invocations", "stop_other", "other_tool",
 }
 
@@ -336,6 +337,7 @@ def _classify_bbx_command(argv):
     return "worktree", {
         "child-create": "child_create", "stage": "stage_agile", "land-batch": "land_batch",
         "merge-main": "child_merge", "recast": "recast_worktree", "batch-init": "batch_init",
+        "reverify": "reverify_slice", "retry-report": "retry_report",
     }.get(subcommand, "run_command")
 
 

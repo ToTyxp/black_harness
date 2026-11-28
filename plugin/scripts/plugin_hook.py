@@ -56,7 +56,7 @@ INTENT_WITHDRAWAL_RE = re.compile(
     r"(?:proceed with|continue) (?:the )?planning\b|撤回(?:批准|确认)|不批准|(?:先)?(?:不要|别)(?:开工|执行|实施))",
     re.I,
 )
-BBX_EXEC_UNLOCK_SUBCMDS = frozenset({"child-create", "batch-init", "run", "stage", "recast", "land-batch"})
+BBX_EXEC_UNLOCK_SUBCMDS = frozenset({"child-create", "batch-init", "run", "reverify", "stage", "recast", "land-batch"})
 INTENT_SOURCE_SCHEMA = "bbx.intent_source.v1"
 INTENT_EVIDENCE_LIMIT = 256 * 1024
 INTENT_INSTANCE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")

@@ -59,6 +59,15 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--expect-round"),
         ),
     ),
+    "reverify": SubcommandSpec(
+        "reverify",
+        positionals=(("run_id", True), ("slice_id", True)),
+        options=(
+            OptionSpec("--auto-stage", takes_value=False),
+            OptionSpec("--expect-round"),
+            OptionSpec("--note", default=""),
+        ),
+    ),
     "update-spec": SubcommandSpec(
         "update-spec",
         positionals=(("run_id", True), ("slice_id", True)),
@@ -120,6 +129,18 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
     ),
     "status": SubcommandSpec("status", positionals=(("run_id", False), ("slice_id", False))),
     "gc": SubcommandSpec("gc", options=(OptionSpec("--apply", takes_value=False),)),
+    "retry-report": SubcommandSpec(
+        "retry-report",
+        repo=False,
+        options=(
+            OptionSpec("--repo", file_operand=True),
+            OptionSpec("--days"),
+            OptionSpec("--since"),
+            OptionSpec("--until"),
+            OptionSpec("--json", dest="as_json", takes_value=False),
+            OptionSpec("--out", file_operand=True),
+        ),
+    ),
 }
 
 BBX_FILE_OPTIONS = frozenset(

@@ -26,9 +26,11 @@ WORKER_DENIED_PROGRAMS = HOST_COMMANDS | frozenset({"bbx_ctl.py", "bbx_codex_poo
 COORDINATOR_ONLY_SINGLE = frozenset({"publish-plugin-release.sh"})
 COORDINATOR_ONLY_SUBCMDS = {
     ("resolve_ticket.py", "resolve"), ("bbx.py", "merge-main"), ("bbx.py", "land-batch"), ("bbx.py", "autopilot"),
+    ("bbx.py", "retry-report"),
 }
 BBX_AUTO_ALLOW_SUBCMDS = frozenset({
-    "child-create", "run", "stage", "recast", "land-batch", "review", "atlas", "autopilot", "probe", "status", "gc",
+    "child-create", "run", "reverify", "stage", "recast", "land-batch", "review", "atlas", "autopilot", "probe", "status",
+    "gc", "retry-report",
 })
 BBX_ASK_SUBCMDS = frozenset({"batch-init", "update-spec", "merge-main"})
 BBX_READ_ONLY_SUBCMDS = frozenset({"status", "probe", "gc", "atlas"})

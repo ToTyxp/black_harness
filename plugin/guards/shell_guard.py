@@ -455,7 +455,7 @@ def locked_bbx_command_denial(source, cwd, lock, *, home=None, slice_matcher=Non
 
     if spec.repo and (not positionals[0] or resolve(positionals[0]) != repo):
         return "BBX repository argument differs from the lock."
-    if subcommand in {"run", "stage", "recast"}:
+    if subcommand in {"run", "reverify", "stage", "recast"}:
         matches = False
         if slice_matcher is not None and positionals[2] == lock.get("task"):
             try:
