@@ -319,6 +319,13 @@ def _salvage(repo, run, state, started, turn, *, failure=None):
     return _finish_fields(started, turn, head=head, salvage=salvaged, failure=failure)
 
 
+def _runnable_spec(state):
+    spec, missing = ledger.validate_slice_spec(state["spec"])
+    if missing:
+        raise CommandError("spec", "SPEC_INCOMPLETE", missing=missing)
+    return spec
+
+
 def _selected_round(args, state):
     latest = _latest_round(state)
     actual = state["active_round_id"] or latest.get("round_id")
@@ -330,9 +337,7 @@ def _selected_round(args, state):
     backend = args.backend if args.backend is not None else default_backend
     if args.continue_turn and backend != default_backend:
         raise CommandError("round", "BACKEND_CONFLICT", "A continuation uses the backend of its current session")
-    spec, missing = ledger.validate_slice_spec(state["spec"], require_runnable=False)
-    if missing:
-        raise CommandError("spec", "SPEC_INCOMPLETE", missing=missing)
+    spec = _runnable_spec(state)
     if state["active_round_id"] and not args.continue_turn:
         raise CommandError("round", "ROUND_INTERRUPTED", round_id=actual)
     return backend, spec
@@ -394,28 +399,29 @@ def _verify_passed(verify):
 def _normal_finish(repo, run, state, started, turn):
     if not turn.ok:
         failure = _failure(turn.phase, turn.reason or "TURN_FAILED", turn.detail)
+        return _finish_fields(started, turn, head=started["expected_head_sha"], failure=failure)
     elif turn.worker_state != "completed":
         phase = "worker" if turn.phase == "turn" and not turn.reason else turn.phase
         failure = _failure(phase, turn.reason or "WORKER_NOT_COMPLETED", turn.detail or turn.summary)
         return _salvage(repo, run, state, started, turn, failure=failure)
-    else:
-        failure = None
-    if failure:
-        return _finish_fields(started, turn, head=started["expected_head_sha"], failure=failure)
 
+    allow_zero_delta = started["continuation"] and started["expected_head_sha"] != run["base_sha"]
+    return _audit_and_verify(repo, run, state, started, turn, allow_zero_delta=allow_zero_delta)
+
+
+def _audit_and_verify(repo, run, state, started, turn, *, allow_zero_delta):
     wt = Path(state["wt_real"])
     params = _round_params(run, state, started)
     expected = params["expected_head_sha"]
-    allow_zero = started["continuation"] and expected != run["base_sha"]
-    audit = verify = salvage = None
+    audit = verify = salvage = failure = None
     head = expected
     try:
-        audit = git.import_and_audit_round(repo, wt, **params, allow_zero_delta=allow_zero)
+        audit = git.import_and_audit_round(repo, wt, **params, allow_zero_delta=allow_zero_delta)
         pinned = audit.get("pinned_oid")
         delta = audit.get("delta_commits")
         if audit.get("ok") is True:
             if (not pinned or pinned == run["base_sha"] or not audit.get("full_commits")
-                    or (not delta and not (allow_zero and pinned == expected))):
+                    or (not delta and not (allow_zero_delta and pinned == expected))):
                 audit = {**audit, "ok": False}
                 failure = _failure("audit", "NO_STEP_PROGRESS")
             else:
@@ -441,6 +447,16 @@ def _round_board(repo, run, state, started, turn, head):
     stat = receipt_git_stat(str(repo), state["wt_real"], run["base_sha"], head)
     return format_board(goal=run["goal"], intent=started["spec"]["intent"], git_stat=stat, metrics=turn.metrics,
                         assumptions=turn.assumptions, summary=turn.summary)
+
+
+def _auto_stage_round(args, result):
+    if not args.auto_stage or not result["ok"]:
+        return result
+    try:
+        staged = _stage_slice(args.repo, args.run_id, args.slice_id, cleanup=True, expected_round=result["round_id"])
+    except CommandError as exc:
+        return {**result, **exc.result}
+    return {**result, **staged}
 
 
 def _run(args):
@@ -473,13 +489,7 @@ def _run(args):
         result = {"run_id": run_id, **finished, "board": board, "staged": False}
         if turn.preflight_event_id:
             result["preflight_event_id"] = turn.preflight_event_id
-        if args.auto_stage and finished["ok"]:
-            try:
-                staged = _stage_slice(repo, run_id, slice_id, cleanup=True, expected_round=started["round_id"])
-            except CommandError as exc:
-                return {**result, **exc.result}
-            return {**result, **staged}
-        return result
+        return _auto_stage_round(args, result)
 
 
 def _verified_round(state, expected_round):
