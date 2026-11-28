@@ -27,6 +27,7 @@ for _entry in (str(_PLUGIN_ROOT), str(_RUNTIME_DIR), str(_PLUGIN_ROOT / "scripts
 from atlas_interfaces import inspect_workspace_atlas
 import bbx_git as git
 import bbx_ledger as ledger
+import bbx_retries
 from bbx_adapters import DEFAULT_BACKEND, TurnRequest, TurnResult, format_board, probe_backend, run_review, run_turn
 from bbx_git import receipt_git_stat
 from bbx_hook_events import project_merge_telemetry
@@ -285,12 +286,13 @@ def _finish_fields(started, turn, *, head, audit=None, verify=None, salvage=None
     }
 
 
-def _record_finished(repo, run_id, finished):
+def _record_finished(repo, run_id, finished, *, started_at):
     # The start event already holds the frozen spec and dispatch parameters.
+    finished["duration_ms"] = max(0, int((time.monotonic() - started_at) * 1000))
     fields = {key: finished[key] for key in (
         "slice_id", "round_id", "backend", "session_id", "worker_state", "head_sha", "compaction_extensions",
         "pinned_oid", "fence_ok", "touched_paths", "full_commits", "audit", "verify", "salvage",
-        "ok", "phase", "reason", "detail",
+        "ok", "phase", "reason", "detail", "duration_ms",
     )}
     turn = finished["turn"]
     receipt = None
@@ -300,6 +302,8 @@ def _record_finished(repo, run_id, finished):
         receipt = turn["raw_text"]
     _event(repo, run_id, "round_finished", **fields, worker_receipt=receipt,
            turn={"ok": turn["ok"], "exit_code": turn["exit_code"]}, metrics=turn["metrics"])
+    with suppress(Exception):
+        bbx_retries.record_round_retry(repo, run_id, finished["slice_id"], finished["round_id"])
 
 
 def _salvage(repo, run, state, started, turn, *, failure=None):
@@ -312,9 +316,7 @@ def _salvage(repo, run, state, started, turn, *, failure=None):
     head = salvaged.get("salvaged_head_sha") or params["expected_head_sha"]
     if failure is None:
         failure = _failure(turn.phase, turn.reason or "TURN_INTERRUPTED", turn.detail)
-    finished = _finish_fields(started, turn, head=head, salvage=salvaged, failure=failure)
-    _record_finished(repo, run["run_id"], finished)
-    return finished
+    return _finish_fields(started, turn, head=head, salvage=salvaged, failure=failure)
 
 
 def _selected_round(args, state):
@@ -345,6 +347,7 @@ def _start_round(args, *, findings, note):
         _selected_round(args, state)
         active = state["active_round_id"]
     if active:
+        recovery_started_at = time.monotonic()
         previous = _latest_round(state)
         if previous.get("round_id", active) != active:
             previous = {}
@@ -361,7 +364,8 @@ def _start_round(args, *, findings, note):
         }
         interrupted = TurnResult(False, 75, recovered["backend"], previous.get("session_id", state["session_id"]),
                                  reason="TURN_INTERRUPTED", can_retry_salvage=True)
-        _salvage(repo, run, state, recovered, interrupted)
+        finished = _salvage(repo, run, state, recovered, interrupted)
+        _record_finished(repo, run_id, finished, started_at=recovery_started_at)
 
     with ledger.run_lock(repo, run_id):
         run = _read_run(repo, run_id)
@@ -397,9 +401,7 @@ def _normal_finish(repo, run, state, started, turn):
     else:
         failure = None
     if failure:
-        finished = _finish_fields(started, turn, head=started["expected_head_sha"], failure=failure)
-        _record_finished(repo, run["run_id"], finished)
-        return finished
+        return _finish_fields(started, turn, head=started["expected_head_sha"], failure=failure)
 
     wt = Path(state["wt_real"])
     params = _round_params(run, state, started)
@@ -432,9 +434,7 @@ def _normal_finish(repo, run, state, started, turn):
         elif not _verify_passed(verify):
             code = "VERIFY_VACUOUS" if verify.get("vacuous") is True else "VERIFY_FAILED"
             failure = _failure("verify", verify.get("reason") or code)
-    finished = _finish_fields(started, turn, head=head, audit=audit, verify=verify, salvage=salvage, failure=failure)
-    _record_finished(repo, run["run_id"], finished)
-    return finished
+    return _finish_fields(started, turn, head=head, audit=audit, verify=verify, salvage=salvage, failure=failure)
 
 
 def _round_board(repo, run, state, started, turn, head):
@@ -444,6 +444,7 @@ def _round_board(repo, run, state, started, turn, head):
 
 
 def _run(args):
+    started_at = time.monotonic()
     repo, run_id, slice_id = args.repo, args.run_id, args.slice_id
     findings = _json_arg(args.findings) if args.findings is not None else []
     if not isinstance(findings, list):
@@ -466,6 +467,7 @@ def _run(args):
             finished = _salvage(repo, run, state, started, turn)
         else:
             finished = _normal_finish(repo, run, state, started, turn)
+        _record_finished(repo, run_id, finished, started_at=started_at)
 
         board = _round_board(repo, run, state, started, turn, finished["head_sha"])
         result = {"run_id": run_id, **finished, "board": board, "staged": False}

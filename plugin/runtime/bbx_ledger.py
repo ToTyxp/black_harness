@@ -429,7 +429,7 @@ def append_event(repo_dir: str | Path, run_id: str, event: Dict[str, Any]) -> Di
     if event.get("run_id", run_id) != run_id:
         raise LedgerError("BAD_EVENT", "Event run_id does not match its ledger")
     record = {**event, "run_id": run_id}
-    if kind == "run_created" and "ts" not in record:
+    if "ts" not in record:
         record["ts"] = _utc_now()
     serialized = _serialize_event(record)
     path = run_log_path(repo_dir, run_id)

@@ -2,6 +2,7 @@
 
 import ast
 import copy
+from datetime import datetime, timedelta
 import errno
 import json
 import os
@@ -223,10 +224,12 @@ class LedgerTests(RepoFixture):
                     patch.object(bbx_ledger, "deepcopy", side_effect=AssertionError("copied history")),
                     patch.object(bbx_ledger, "_serialize_event", side_effect=serialize_before_lock) as encoder,
                 ):
-                    self.assertEqual(append("round_finished", **finished), expected)
+                    appended = append("round_finished", **finished)
+                    self.assertEqual(datetime.fromisoformat(appended["ts"]).utcoffset(), timedelta(0))
+                    self.assertEqual({key: value for key, value in appended.items() if key != "ts"}, expected)
                     encoder.assert_called_once()
                 events = bbx_ledger.read_events(self.repo, "run")
-                self.assertEqual(events[-1], expected)
+                self.assertEqual(events[-1], appended)
                 state = bbx_ledger.project_run(events)["slices"]["slice"]
                 self.assertEqual(state["backend"], "finished")
                 projected = state["rounds"][-1]
