@@ -48,6 +48,10 @@ DEFAULT_TELEMETRY_RETENTION_DAYS = 30
 DEFAULT_SMTP_PORT = 465
 DEFAULT_SMTP_MODE = "ssl"
 
+DEFAULT_RETRY_REPORT_DAYS = 3
+RETRY_JOURNAL_FILENAME = "retries.jsonl"
+RETRY_EVIDENCE_EXCERPT_LIMIT = 400
+
 # 4. Black-Box Atlas & Control Panel Defaults
 ATLAS_MAX_NODES = 24
 ATLAS_DISPLAY_TEXT_LIMIT = 160
@@ -106,6 +110,7 @@ RELEASE_REQUIRED_FILES = (
     "runtime/bbx.py",
     "runtime/bbx_git.py",
     "runtime/bbx_ledger.py",
+    "runtime/bbx_retries.py",
     "runtime/bbx_adapters.py",
     "runtime/bbx_codex_pool.py",
     "runtime/hooks/commit-msg",
