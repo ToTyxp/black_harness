@@ -26,7 +26,7 @@ import bbx_codex_pool
 from bbx_exec_supervisor import _ExecMetrics
 from bbx_hook_events import classify_bridge_outcome, classify_post_tool
 from bbx_pool_bridge import record
-from bbx_pool_home import CACHE_MAX_AGE, clean_loopback_proxy_env, lock_file, prepare_home, worker_tmpdir
+from bbx_pool_home import CACHE_MAX_AGE, clean_loopback_proxy_env, lock_file, prepare_home, worker_shell_env, worker_tmpdir
 from bbx_pool_policy import SessionState, session_busy_lock
 from bbx_pool_rpc import AppServer
 from bbx_pool_turn import Turn
@@ -1417,10 +1417,13 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         self.assertEqual((sol["serviceTier"], sol["permissions"]), (sol_tier, "bbx_isolated"))
         self.assertEqual((astra["serviceTier"], astra["config"]["model_reasoning_effort"]), (astra_tier, astra_effort))
         tmp = self.target / ".task-tmp" / ".tmp"
+        worker_env = worker_shell_env(self.target)
         for worker in (sol, astra, review):
             self.assertEqual(worker["approvalPolicy"], "on-request")
             worker_tmp = Path(worker["cwd"]) / ".task-tmp" / ".tmp"
-            self.assertEqual(worker["config"]["shell_environment_policy"], {"set": {"TMPDIR": str(worker_tmp)}})
+            expected = {key: value.replace(str(tmp), str(worker_tmp), 1)
+                        for key, value in worker_env.items()}
+            self.assertEqual(worker["config"]["shell_environment_policy"], {"set": expected})
             self.assertIsNot(worker["config"].get("features", {}).get("multi_agent"), False)
         self.assertEqual(stat.S_IMODE(tmp.stat().st_mode), 0o700)
         self.assertEqual((review["model"], review["serviceTier"], review["permissions"]),
@@ -1476,7 +1479,6 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         self.assertFalse((self.reader_target / ".task-tmp").exists())
 
     def test_approval_matrix_batches_worker_start_resume_and_reviewer(self):
-        tmp = self.target / ".task-tmp" / ".tmp"
         red_commands = (
             "git push origin main", "sudo true", f"cat {self.host_repo}/settings",
             "cat ../wt-other/file.txt", f"rm -rf {self.root}/outside", 'rm -rf "$HOME/foo"',
@@ -1531,7 +1533,7 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         resume = resume_call["params"]
         self.assertEqual(resume["threadId"], sid)
         self.assertEqual((resume["permissions"], resume["approvalPolicy"]), ("bbx_isolated", "on-request"))
-        self.assertEqual(resume["config"]["shell_environment_policy"], {"set": {"TMPDIR": str(tmp)}})
+        self.assertEqual(resume["config"]["shell_environment_policy"], {"set": worker_shell_env(self.target)})
 
     def test_legacy_pending_session_resumes_in_pool_and_fallback(self):
         first = self.worker("hello")
@@ -1549,13 +1551,15 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
         self.stop_pool()
         (self.root / "rpc-disabled").touch()
         tmp = self.target / ".task-tmp" / ".tmp"
-        tmp.rmdir()
+        shutil.rmtree(tmp)
         resumed = self.worker("hello", sid)
         self.assertEqual((resumed["ok"], resumed["summary"]), (True, "fallback-final"), resumed)
         argv = json.loads((self.root / "exec_args.json").read_text())
         self.assertIn("resume", argv)
         self.assertIn(sid, argv)
-        self.assertIn("shell_environment_policy.set.TMPDIR=" + json.dumps(str(tmp)), argv)
+        overrides = dict(arg.removeprefix("shell_environment_policy.set.").split("=", 1)
+                         for arg in argv if arg.startswith("shell_environment_policy.set."))
+        self.assertEqual({key: json.loads(value) for key, value in overrides.items()}, worker_shell_env(self.target))
         self.assertEqual(stat.S_IMODE(tmp.stat().st_mode), 0o700)
 
     def test_review_delta_probe_stats_checks_health_and_projects_pool(self):

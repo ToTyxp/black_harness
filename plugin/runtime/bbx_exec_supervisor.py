@@ -7,7 +7,8 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from bbx_pool_home import (
-    PROFILE_READER, PROFILE_WORKER, child_environment, codex_flags, get_config_dir, read_json, worker_tmpdir, write_json,
+    PROFILE_READER, PROFILE_WORKER, child_environment, codex_flags, get_config_dir, read_json, worker_shell_env,
+    write_json,
 )
 from bbx_pool_policy import COMPACTION_ESCALATION, CompactionEscalation, SessionState, session_busy_lock
 from bbx_pool_rpc import error_summary
@@ -111,7 +112,8 @@ def exec_arguments(codex, home, cwd, role, effort, session, output, schema, *, m
     if readonly:
         command += ["--disable", "multi_agent"]
     else:
-        command += ["-c", "shell_environment_policy.set.TMPDIR=" + json.dumps(str(worker_tmpdir(cwd)), ensure_ascii=False)]
+        for key, value in worker_shell_env(cwd).items():
+            command += ["-c", f"shell_environment_policy.set.{key}=" + json.dumps(value, ensure_ascii=False)]
     if schema:
         command += ["--output-schema", str(schema)]
     if session:

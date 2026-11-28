@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import time
 
-from bbx_pool_home import PROFILE_READER, PROFILE_WORKER, worker_tmpdir
+from bbx_pool_home import PROFILE_READER, PROFILE_WORKER, worker_shell_env
 from bbx_pool_policy import SessionState, session_busy_lock
 from bbx_pool_rpc import RpcError, RpcRejected, error_summary, message_thread, spawn_parent, spawn_receivers
 from guards.defaults import (
@@ -338,7 +338,7 @@ class Turn:
                 if self.readonly:
                     params["config"].update(project_doc_max_bytes=0, features={"multi_agent": False})
                 else:
-                    params["config"]["shell_environment_policy"] = {"set": {"TMPDIR": str(worker_tmpdir(self.cwd))}}
+                    params["config"]["shell_environment_policy"] = {"set": worker_shell_env(self.cwd)}
                     if self.role == "reviewer":
                         params["config"]["project_doc_max_bytes"] = 0
                 if resume:

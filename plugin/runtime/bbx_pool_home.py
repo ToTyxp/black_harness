@@ -68,6 +68,24 @@ def worker_tmpdir(cwd):
     return private_dir(scratch / ".tmp")
 
 
+def worker_shell_env(cwd) -> dict[str, str]:
+    tmp = worker_tmpdir(cwd)
+    directories = {
+        "PYTHONPYCACHEPREFIX": "pycache",
+        "XDG_CACHE_HOME": "xdg-cache",
+        "XDG_STATE_HOME": "xdg-state",
+        "npm_config_cache": "npm-cache",
+        "npm_config_cache_dir": "npm-cache",
+        "npm_config_state_dir": "npm-state",
+        "npm_config_store_dir": "npm-store",
+    }
+    return {
+        "TMPDIR": str(tmp),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        **{key: str(private_dir(tmp / name)) for key, name in directories.items()},
+    }
+
+
 def lock_file(path, nonblocking=False):
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     stream = os.fdopen(fd, "rb+")
