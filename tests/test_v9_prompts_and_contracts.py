@@ -233,6 +233,55 @@ class V9PromptContractTests(unittest.TestCase):
         self.assertIn("`guards/defaults.py`", self.section("charter", "2. "))
         self.assertIn("`GEMINI.md`", self.section("plan", "核验后派工"))
 
+    def test_plan_audit_preserves_locked_goals_focus_and_clean_plan(self):
+        reviewer = self.docs["reviewer"]
+        for token in (
+            "尊重计划开头已声明的锁定目标、功能边界与取舍",
+            "退化为仅修补现状",
+            "本次审阅焦点",
+            "锁定不调整范围",
+            "完整计划仅作只读背景上下文",
+            "不得借本栏推翻或缩水原定目标与锁定决策",
+            "更轻替代方向或范围取舍建议",
+        ):
+            self.assertIn(token, reviewer)
+
+        scenarios = self.section("plan", "两种核验场景")
+        for token in (
+            "场景 A · 全案核验",
+            "场景 B · 定向焦点核验",
+            "本次审阅焦点",
+            "锁定不调整范围",
+            "完整计划作为只读背景上下文",
+            "仅按焦点所涉复杂度定档",
+        ):
+            self.assertIn(token, scenarios)
+
+        synthesis = self.section("plan", "核验结果吸收与干净定稿")
+        for token in (
+            "仅自动吸收符合本次核验范围的工程可行性硬伤",
+            "升格为待拍板项交用户决定",
+            "严禁静默缩水计划或丢弃原方案模块",
+            "聊天正文",
+            "补丁清单",
+            "暂不落盘半成品补丁版计划",
+            "一次性把「原方案 + 工程硬伤修补 + 获采纳项」合并重整为干净终稿",
+        ):
+            self.assertIn(token, synthesis)
+
+        for name, heading in (("charter", "4. "), ("workflows", "5. ")):
+            with self.subTest(prompt=PROMPTS[name]):
+                section = self.section(name, heading)
+                for token in (
+                    "显式置顶",
+                    "仅自动吸收",
+                    "升格交用户拍板",
+                    "聊天正文",
+                    "一次性",
+                    "干净终稿" if name == "workflows" else "干净完整终稿",
+                ):
+                    self.assertIn(token, section)
+
     def test_workspace_and_runtime_defaults_are_exposed(self):
         self.assertIs(defaults.resolve_entry_autopilot({}), defaults.DEFAULT_WORKSPACE_AUTOPILOT)
         self.assertIs(defaults.resolve_entry_paused({}), defaults.DEFAULT_WORKSPACE_PAUSED)

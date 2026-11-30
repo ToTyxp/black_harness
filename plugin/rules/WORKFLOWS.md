@@ -93,7 +93,7 @@ python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py review <repo> 
 python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py review <repo> --mode plan-audit --prompt <plan> --out <out> --effort <level>
 ```
 
-代码审查用标准 Issue 卡片报告实证缺陷，在 `Horizon Tradeoffs` 附未来收益和当下代价供用户决定。计划核验的 `feasibility_gaps` 由主控修正计划，实际改码须等用户明确放行。`horizon_tradeoffs` 带上未来收益和当下代价交用户拍板。
+代码审查用标准 Issue 卡片报告实证缺陷，在 `Horizon Tradeoffs` 附未来收益和当下代价供用户决定。计划核验支持全案核验与定向焦点核验（用户指定审阅重点或锁定不调整范围时，在核验输入顶部显式置顶并附完整计划作背景）；`feasibility_gaps` 仅自动吸收范围内的工程可行性硬伤，触动原定目标、已锁定边界或超出焦点的建议升格交用户拍板；核验摘要留聊天正文，有待拍板项（含 `horizon_tradeoffs`）时先拍板再一次性把原方案、修补与采纳项合并重整为干净终稿，避免计划退化为补丁清单或漏删原模块，实际改码须等用户明确放行。
 
 **手工 Astra × Carbon 双席盲审**仅由用户显式触发。主控报出范围与两席档位，用户二次确认后才在目标工作树外的 `scratch/` 并发启动。两席将输入和输出放在 `scratch/`，独立只读审阅同一范围，互不读取对方结果。主控用精简对比表呈交共同硬伤和独立演进期权。
 
