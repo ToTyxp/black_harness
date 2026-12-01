@@ -30,8 +30,8 @@ flowchart LR
 | `bbx-control-panel` | 常驻 `BBX Control` 侧车，`/bbx-panel` 打开面板并暂停或恢复项目，`/bbx-auto` 切换 Autopilot，`/bbx-map` 刷新拓扑与公开接口地图 | 不改写宿主 `~/.gemini/config/config.json`，不外泄完整本地路径 | `侧车 / 斜杠指令 -> workspace_state.json + 拓扑接口视图` |
 | `plugin-release-publisher` | 从母仓 `main` 导出 `chmod a-w` 只读快照、强验三份规则白名单、切前排空旧池、原子切换全局软链、全链路失败回滚并支持 `--rollback <sha>` | 严禁从 `plugin/` 脏树或非 `main` 分支发布 | `母仓 refs/heads/main -> ~/.gemini/config/plugins/codex-blackbox` |
 | `scheduled-triage-mailer` | 后台 `launchd` 定时游标增量扫描异常事件、无新异常且无待重试通知零 API / 零邮件、白名单脱敏分诊与 SMTP 报警，配合 `resolve_ticket.py` 销账 | 绝不外发报错原文与本地路径、不后台自动改码 | `events/*.jsonl -> inbox.jsonl + 报警通知` |
-| `capture-compliance-auditor` | 基于 `scripts/bbx_capture/` 与 `bbx-capture-audit.py` 执行离线全流程排练与真实抓包合规审计（验证沙箱边界、子代理审批、隔离审查与发布红线） | 不介入日常线上热路径、不修改生产配置 | `排练或抓包会话 -> 结构化合规审计报告` |
-| `repo-hygiene-gates` | 提供新仓一键初始化脚手架 `plugin/scripts/init_repo_hygiene.py`（内置 `plugin/scripts/hygiene_checks/` 标准门禁模板）、CLI 参考表生成器 `scripts/gen_cli_reference.py`、仓库自有文档与单向棘轮守卫 `scripts/checks/`（`ratchet.py`、`check_docs_and_notes.py`、`plugin_sources.py`、`check_no_test_backdoors.py`、`check_guard_ssot.py`）以及独立每日 22:00 离线减法巡检 `scripts/simplification_patrol.py`（配合 `patrol_evidence.py`、`patrol_javascript.py`、`patrol_python.py`） | 不侵入 `bbx.py` 运行时协议、不在后台自动改码或提交 | `仓库文件树与主干快照 -> 确定性门禁裁决与离线减法报告` |
+| `capture-compliance-auditor` | 基于 `scripts/bbx_capture/` 与 `bbx-capture-audit.py` 执行离线全流程排练与真实抓包合规审计，仅覆盖 mock 测不到、出事代价大的协议与安全红线（代理闭锁、OS 沙箱、凭据脱敏、只读发布） | 不介入日常线上热路径、不修改生产配置、不把普通业务逻辑细节塞进抓包审计规则 | `排练或抓包会话 -> 结构化合规审计报告` |
+| `repo-hygiene-gates` | 提供新仓一键初始化脚手架 `plugin/scripts/init_repo_hygiene.py`（内置 `plugin/scripts/hygiene_checks/` 标准门禁模板含目录布局门禁 `check_repo_layout.py`）、CLI 参考表生成器 `scripts/gen_cli_reference.py`、仓库自有布局/文档与单向棘轮守卫 `scripts/checks/`（`ratchet.py`、`check_repo_layout.py`、`check_docs_and_notes.py`、`plugin_sources.py`、`check_no_test_backdoors.py`、`check_guard_ssot.py` 及 `repo-layout.json`）以及独立每日 22:00 离线减法巡检 `scripts/simplification_patrol.py`（配合 `patrol_evidence.py`、`patrol_javascript.py`、`patrol_python.py`） | 不侵入 `bbx.py` 运行时协议、不在后台自动改码或提交 | `仓库文件树与主干快照 -> 确定性门禁裁决与离线减法报告` |
 
 ## 3. 全局架构红线
 
