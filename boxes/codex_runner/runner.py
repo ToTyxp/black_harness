@@ -1,0 +1,244 @@
+"""Client entry points for turn execution, health, and pool lifecycle."""
+
+from contextlib import suppress
+import fcntl
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+from threading import Thread
+import time
+
+from contracts.guard_contract import RpcApprovalRequest
+from contracts.runner_contract import (
+    ApprovalHandler, PoolLiveSnapshot, ProbeSnapshot, TurnRequest, TurnResult, WORKER_RECEIPT_SCHEMA,
+)
+from vocab.errors import BbxError
+
+from .home import executable, private_directory, proxy_digest, proxy_preflight
+from .wire import APPROVAL_METHODS, LOCK, MESSAGE_LIMIT, approval_payload, control, decode, encode, exchange
+
+
+STARTUP_TIMEOUT = 25.0
+PACKAGE_ROOT = Path(__file__).resolve().parents[2]
+
+
+class CodexRunner:
+    def __init__(
+        self, approval_handler: ApprovalHandler | None = None,
+        config_dir: Path | None = None, snapshot_root: str | None = None,
+    ) -> None:
+        default = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR") or Path.home() / ".config" / "bbx-runtime"
+        self.config_dir = Path(config_dir if config_dir is not None else default).expanduser().absolute()
+        self.snapshot_root = str(PACKAGE_ROOT if snapshot_root is None else snapshot_root)
+        self.approval_handler = approval_handler
+
+    def read_pool_live_status(self) -> PoolLiveSnapshot:
+        status = control(self.config_dir, "status")
+        if status.get("running") is not True:
+            return PoolLiveSnapshot(running=False)
+        return PoolLiveSnapshot(
+            running=True, stopping=status["stopping"], pid=status["pid"], snapshot_root=status["snapshot_root"],
+            active_turns=status["active_turns"], live_turns=tuple(status["live_turns"]),
+            recent_tok_per_sec=status["recent_tok_per_sec"], cache_hit_rate=status["cache_hit_rate"],
+        )
+
+    def probe(self) -> ProbeSnapshot:
+        errors = []
+        path = ""
+        proxy_ok = False
+        try:
+            path = executable()
+        except BbxError as exc:
+            errors.append(str(exc))
+        try:
+            proxy_preflight()
+            proxy_ok = True
+        except BbxError as exc:
+            errors.append(str(exc))
+        return ProbeSnapshot(bool(path and proxy_ok), proxy_ok, path, self.read_pool_live_status(), ". ".join(errors))
+
+    def drain_pool(self, timeout_sec: float = 30.0) -> bool:
+        deadline = time.monotonic() + max(timeout_sec, 0)
+        stopping_pid = None
+        while True:
+            try:
+                fd = self._lock_pool(create=False)
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return False
+            if fd is not None:
+                os.close(fd)
+                return True
+            remaining = deadline - time.monotonic()
+            status = control(self.config_dir, "stop" if stopping_pid is None else "status",
+                             timeout=max(0.01, remaining))
+            if status.get("stopping"):
+                stopping_pid = status["pid"]
+            elif stopping_pid is not None and status.get("running") and status["pid"] != stopping_pid:
+                return True
+            if remaining <= 0:
+                return False
+            time.sleep(min(remaining, 0.05))
+
+    def run_turn(self, req: TurnRequest) -> TurnResult:
+        try:
+            turn = _request(req)
+            proxy = proxy_preflight()
+            identity = {"codex": executable(), "snapshot_root": self.snapshot_root, "proxy_digest": proxy_digest(proxy)}
+        except BbxError as exc:
+            return TurnResult(False, exc.exit_code, req.session_id, phase=exc.phase, reason=exc.code, detail=str(exc))
+        except (OSError, ValueError, TypeError) as exc:
+            return TurnResult(False, 64, req.session_id, phase="preflight", reason="invalid_codex_request", detail=str(exc))
+
+        try:
+            self._ensure_pool(identity, proxy)
+            response = self._run(turn, identity)
+            return _result(req, response)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return TurnResult(False, 75, req.session_id, reason="pool_unavailable", detail=str(exc), can_retry_salvage=True)
+
+    def _lock_pool(self, *, create: bool) -> int | None:
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK
+        flags |= os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
+        fd = os.open(self.config_dir / LOCK, flags, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+                raise OSError("Invalid Codex pool lock file")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def _ensure_pool(self, identity: dict, proxy: dict[str, str]) -> None:
+        deadline = time.monotonic() + STARTUP_TIMEOUT
+        private_directory(self.config_dir)
+        while time.monotonic() < deadline:
+            status = control(self.config_dir, "status")
+            if status.get("running") and not status.get("stopping"):
+                if all(status.get(key) == value for key, value in identity.items()):
+                    return
+                control(self.config_dir, "stop")
+            if (lock := self._lock_pool(create=True)) is not None:
+                self._launch(lock, identity, proxy, deadline)
+                return
+            time.sleep(0.05)
+        raise TimeoutError("Codex pool is still starting or draining")
+
+    def _launch(self, lock: int, identity: dict, proxy: dict[str, str], deadline: float) -> None:
+        try:
+            process = subprocess.Popen(
+                [sys.executable, "-B", "-m", "boxes.codex_runner.daemon", str(self.config_dir),
+                 identity["codex"], identity["snapshot_root"], str(lock)],
+                cwd=PACKAGE_ROOT, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                start_new_session=True, pass_fds=(lock,),
+            )
+        finally:
+            os.close(lock)
+        assert process.stdin is not None and process.stderr is not None
+        try:
+            with process.stdin:
+                with suppress(BrokenPipeError):
+                    process.stdin.write(encode(proxy))
+            while time.monotonic() < deadline:
+                if (code := process.poll()) is not None:
+                    detail = process.stderr.read(2048).decode(errors="replace").strip()
+                    raise OSError(detail or f"Codex pool startup exited with code {code}")
+                status = control(self.config_dir, "status")
+                if status.get("pid") == process.pid:
+                    Thread(target=process.wait, daemon=True).start()
+                    return
+                time.sleep(0.05)
+            raise TimeoutError("Codex pool startup timed out")
+        except BaseException:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            raise
+        finally:
+            process.stderr.close()
+
+    def _run(self, turn: dict, identity: dict) -> dict:
+        with exchange(self.config_dir, {"action": "run", "identity": identity, "turn": turn}) as (conn, stream):
+            conn.settimeout(None)
+            while True:
+                message = decode(stream.readline(MESSAGE_LIMIT + 1))
+                if "approval_id" not in message:
+                    return message
+                conn.sendall(self._approval(turn, message))
+
+    def _approval(self, turn: dict, message: dict) -> bytes:
+        method, params = message["method"], message["params"]
+        if method not in APPROVAL_METHODS or not isinstance(params, dict):
+            raise ValueError("Invalid approval request from pool")
+        response = {"approval_id": message["approval_id"]}
+        if self.approval_handler is not None:
+            try:
+                req = RpcApprovalRequest(method, params, turn["cwd"], turn["repo"], turn["sandbox"] == "readonly",
+                                         str(self.config_dir))
+                decision = self.approval_handler(req)
+                return encode({**response, "result": approval_payload(method, params, decision)})
+            except Exception:
+                # Callback failures and invalid wire payloads fail closed.
+                pass
+        return encode({**response, "result": approval_payload(method, params)})
+
+
+def _request(req: TurnRequest) -> dict:
+    if req.sandbox not in ("readonly", "cow", "worktree"):
+        raise ValueError("Unsupported Codex sandbox")
+    if req.session_id is not None and (not isinstance(req.session_id, str) or not req.session_id):
+        raise ValueError("Invalid Codex session ID")
+    if not isinstance(req.prompt, str) or (req.instructions is not None and not isinstance(req.instructions, str)):
+        raise ValueError("Codex prompt and instructions must be text")
+    cwd, repo = Path(req.cwd).resolve(strict=True), Path(req.repo).resolve(strict=True)
+    if not cwd.is_dir() or not repo.is_dir():
+        raise ValueError("Codex requires working and repository directories")
+    return {
+        "cwd": str(cwd), "repo": str(repo), "prompt": req.prompt, "sandbox": req.sandbox, "tier": req.tier,
+        "model": req.model, "effort": req.effort, "instructions": req.instructions, "session_id": req.session_id,
+        "output_schema": dict(req.output_schema) if req.output_schema is not None else None,
+    }
+
+
+def _result(req: TurnRequest, response: dict) -> TurnResult:
+    code = response["status"]
+    if type(code) is not int:
+        raise ValueError("Invalid pool turn status")
+    raw = response.get("final", "")
+    fields = {
+        "session_id": response.get("session_id") or req.session_id,
+        "raw_text": raw, "metrics": response.get("metrics", {}),
+    }
+    if code or req.output_schema is None:
+        return TurnResult(code == 0, code, **fields, reason=response.get("reason", ""), detail=response.get("detail", ""),
+                          can_retry_salvage=code == 75)
+    try:
+        structured = json.loads(raw)
+        if req.output_schema == WORKER_RECEIPT_SCHEMA:
+            if (not isinstance(structured, dict) or structured.keys() != WORKER_RECEIPT_SCHEMA["properties"].keys()
+                    or structured["state"] not in WORKER_RECEIPT_SCHEMA["properties"]["state"]["enum"]
+                    or not isinstance(structured["summary"], str) or not _strings(structured["assumptions"])):
+                raise ValueError("Invalid worker receipt")
+    except ValueError:
+        return TurnResult(False, 70, **fields, phase="receipt", reason="receipt_invalid" if raw else "receipt_missing")
+    values = structured if isinstance(structured, dict) else {}
+    state, summary, assumptions = (values.get(key) for key in ("state", "summary", "assumptions"))
+    return TurnResult(True, 0, **fields, worker_state=state if isinstance(state, str) else None,
+                      summary=summary if isinstance(summary, str) else "", assumptions=tuple(assumptions) if _strings(assumptions) else ())
+
+
+def _strings(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
