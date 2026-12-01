@@ -36,7 +36,8 @@ from bbx_hook_events import (
     has_bbx_preflight_event, parse_bbx_json_result, post_tool_diagnostic, post_tool_exit, project_merge_telemetry,
     transcript_user_entries, user_intent_evidence, user_message_text,
 )
-from bbx_ledger import matches_locked_slice
+from bbx_hygiene_cursor import check_simplification_due, record_reminded, state_path
+from bbx_ledger import _file_lock, _metadata_directory, matches_locked_slice
 from bbx_schema import _atomic_write_json, _repo_common_git
 
 QUOTA_ERROR = re.compile(r"\b(?:RESOURCE_EXHAUSTED|code\s*[:=]?\s*429)\b", re.I)
@@ -410,6 +411,22 @@ def _capture_intent_source(payload: dict, cwd: str, *, paused: bool = False) -> 
         pass
 
 
+def _simplification_reminder(workspace: str) -> str | None:
+    try:
+        directory = state_path(workspace).parent
+        _metadata_directory(directory, create=True)
+        # Serialize the check and record across hook processes. Cursor writes take their own lock.
+        with _file_lock(directory / ".hygiene-reminder.lock"):
+            status = check_simplification_due(workspace)
+            if status["due"] and status["main_sha"] != status["last_reminded_main_sha"]:
+                message = " ".join(status["reminder"].splitlines())
+                record_reminded(workspace, status["main_sha"])
+                return message
+    except Exception:
+        pass
+    return None
+
+
 def handle_pre_invocation(payload: dict) -> None:
     if authenticate_session(payload)[0] != "coordinator":
         emit_json_and_exit({})
@@ -426,10 +443,15 @@ def handle_pre_invocation(payload: dict) -> None:
     )
     _capture_intent_source(payload, cwd, paused=paused)
 
-    if not paused and autopilot != previous:
-        message = AUTOPILOT_PROMPT if autopilot else AUTOPILOT_OFF_PROMPT
-        emit_json_and_exit({"injectSteps": [{"systemMessage": {"systemMessage": message}}]})
-    emit_json_and_exit({})
+    messages = []
+    if not paused:
+        if autopilot != previous:
+            messages.append(AUTOPILOT_PROMPT if autopilot else AUTOPILOT_OFF_PROMPT)
+        executing = exec_signal if exec_signal is not None else _read_session_exec_state(session_key)[0]
+        if executing and workspace and (reminder := _simplification_reminder(workspace)):
+            messages.append(reminder)
+    steps = [{"systemMessage": {"systemMessage": message}} for message in messages]
+    emit_json_and_exit({"injectSteps": steps} if steps else {})
 
 
 def recommended_answers(questions: object) -> list[str]:

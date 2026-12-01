@@ -12,6 +12,7 @@ import bbx_git as git
 import bbx_ledger as ledger
 from bbx_errors import CommandError
 from bbx_hook_events import project_merge_telemetry
+from bbx_hygiene_cursor import check_simplification_due
 from bbx_rounds import _event, _read_run, _slice
 from bbx_schema import MAIN_REF, SchemaError, _atomic_write_json, _git_ref_oid, acquire_shared_locks, require_direct_branch
 from guards.git_fence import _is_ancestor as _git_is_ancestor
@@ -219,6 +220,11 @@ def _merge_main(args):
         result, instance_id = _merge_verified(repo, args.branch, target, verified, directory / f".{verified}.pending")
         if args.cleanup:
             _cleanup_merged_child(repo, target, verified, child_path, expected_instance_id=instance_id)
+        # Cursor I/O is advisory after main and its merge record have been published.
+        with suppress(Exception):
+            simplification = check_simplification_due(repo, seed_sha=result["main_before"])
+            if simplification["due"]:
+                result["simplification_due"] = simplification
         return result
 
 

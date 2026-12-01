@@ -552,6 +552,45 @@ print(json.dumps(rejected))
             self.assertEqual(recorded["merged_at"], pending_data["merged_at"])
             self.assertNotIn("intent_source", recorded)
 
+    def test_merge_simplification_threshold_and_pre_invocation_reminder(self):
+        child = Path(self.cli("child-create", BRANCH)["child_wt"])
+        for index in range(9):
+            self.git("commit", "--allow-empty", "-qm", f"Child change {index + 1}", cwd=child)
+        ninth = self.git("rev-parse", "HEAD", cwd=child)
+        self.assertNotIn("simplification_due", self.cli("merge-main", BRANCH, ninth))
+
+        self.git("commit", "--allow-empty", "-qm", "Child change 10", cwd=child)
+        tenth = self.git("rev-parse", "HEAD", cwd=child)
+        merged = self.cli("merge-main", BRANCH, tenth, "--cleanup")
+        due = merged["simplification_due"]
+        self.assertTrue(due["due"])
+        self.assertEqual((due["main_sha"], due["last_scanned_main_sha"]), (tenth, self.base))
+        self.assertEqual((due["commits_since_last"], due["threshold"]), (10, 10))
+
+        def reminders(text, session):
+            payload = {
+                "hookEventName": "PreInvocation", "cwd": str(self.repo), "workspacePaths": [str(self.repo)],
+                "lastUserInput": text, "conversationId": session,
+            }
+            result = subprocess.run(
+                [sys.executable, "-B", str(PLUGIN / "scripts/plugin_hook.py")], env=self.env,
+                text=True, input=json.dumps(payload), capture_output=True, timeout=20, check=True,
+            )
+            return [message for step in json.loads(result.stdout).get("injectSteps", [])
+                    if (message := step["systemMessage"]["systemMessage"]).startswith("[BBX Simplification Due]")]
+
+        self.assertEqual(reminders("/plan Review changes", "planning"), [])
+        self.assertEqual(reminders("Continue the discussion", "planning"), [])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(reminders, "Proceed", f"coordinator-{i}") for i in range(2)]
+            self.assertEqual([line for future in calls for line in future.result()], [due["reminder"]])
+        self.assertEqual(reminders("Proceed", "coordinator-0"), [])
+
+        self.git("commit", "--allow-empty", "-qm", "Another main change")
+        next_reminder, = reminders("Continue the work", "coordinator-0")
+        self.assertIn("11", next_reminder)
+        self.assertEqual(next_reminder.splitlines(), [next_reminder])
+
     def test_failed_main_fast_forward_clears_pending_without_recording_merge(self):
         child, main_before, verified = self.rebased_landed_child()
         edited = self.repo / "src" / "left.txt"
