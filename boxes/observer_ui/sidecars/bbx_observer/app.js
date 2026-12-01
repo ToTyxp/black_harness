@@ -1,0 +1,109 @@
+const byId = (id) => document.getElementById(id);
+const sidecar = window.sidecar;
+const request = sidecar?.fetch ? sidecar.fetch.bind(sidecar) : window.fetch.bind(window);
+
+async function read(path, data = {}) {
+  const response = await request(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+  if (!response.ok) throw new Error('Query failed');
+  const reply = await response.json();
+  if (!reply.ok) throw new Error(reply.error);
+  return reply;
+}
+
+async function workspaceUri() {
+  const uris = typeof sidecar?.getWorkspaceUris === 'function'
+    ? await sidecar.getWorkspaceUris()
+    : sidecar?.workspaceUris;
+  return Array.isArray(uris) && typeof uris[0] === 'string' ? uris[0] : '';
+}
+
+function renderRows(id, rows, labelFor, detailFor, timeFor) {
+  const list = byId(id);
+  list.replaceChildren();
+  if (!rows.length) {
+    const empty = document.createElement('li');
+    empty.textContent = '暂无记录';
+    empty.className = 'empty';
+    list.append(empty);
+  }
+  for (const row of rows) {
+    const item = document.createElement('li');
+    const label = document.createElement('strong');
+    const detail = document.createElement('span');
+    const timestamp = document.createElement('time');
+    label.textContent = labelFor(row) || '—';
+    detail.textContent = detailFor(row) || '';
+    const date = new Date(timeFor(row) || '');
+    if (Number.isFinite(date.valueOf())) {
+      timestamp.dateTime = date.toISOString();
+      timestamp.textContent = date.toLocaleString();
+    }
+    item.append(label, detail, timestamp);
+    list.append(item);
+  }
+}
+
+let pollingPool = false;
+async function refreshPool() {
+  if (pollingPool) return;
+  pollingPool = true;
+  const state = byId('pool-state');
+  try {
+    const { pool } = await read('/api/pool-live');
+    state.textContent = pool.stopping ? '正在停止' : pool.running ? '运行中' : '未运行';
+    state.dataset.state = pool.running && !pool.stopping ? 'live' : 'idle';
+    byId('active-turns').textContent = pool.active_turns ?? '—';
+    byId('throughput').textContent = Number.isFinite(pool.recent_tok_per_sec)
+      ? pool.recent_tok_per_sec.toFixed(1) : '—';
+    byId('cache-rate').textContent = Number.isFinite(pool.cache_hit_rate)
+      ? pool.cache_hit_rate.toLocaleString(undefined, { style: 'percent', maximumFractionDigits: 1 }) : '—';
+  } catch {
+    state.textContent = '运行池状态不可用';
+    state.dataset.state = 'error';
+    for (const id of ['active-turns', 'throughput', 'cache-rate']) byId(id).textContent = '—';
+  } finally {
+    pollingPool = false;
+  }
+}
+
+let pollingLedger = false;
+async function refreshLedger() {
+  if (pollingLedger) return;
+  pollingLedger = true;
+  const state = byId('workspace-state');
+  const ledger = byId('ledger');
+  try {
+    const { status } = await read('/api/status', { workspaceUri: await workspaceUri() });
+    if (status) {
+      renderRows('runs', status.runs, (row) => row.run_id, (row) => row.last_event, (row) => row.updated_at);
+      renderRows('merges', status.merges, (row) => row.target_ref, (row) => row.verified_sha?.slice(0, 12),
+        (row) => row.merged_at);
+      renderRows('events', status.events, (row) => row.action,
+        (row) => row.is_anomaly ? row.anomaly_type : row.component, (row) => row.ts);
+    }
+    ledger.hidden = !status;
+    state.textContent = status ? '' : '当前会话未关联工作区';
+  } catch {
+    ledger.hidden = true;
+    state.textContent = '工作区账本暂不可用';
+  } finally {
+    pollingLedger = false;
+  }
+}
+
+function refresh() {
+  void refreshPool();
+  void refreshLedger();
+}
+
+byId('refresh').addEventListener('click', refresh);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refresh();
+});
+setInterval(() => { if (!document.hidden) void refreshPool(); }, 3000);
+setInterval(() => { if (!document.hidden) void refreshLedger(); }, 12000);
+refresh();

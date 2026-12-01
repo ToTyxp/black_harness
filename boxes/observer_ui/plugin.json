@@ -1,0 +1,6 @@
+{
+  "name": "bbx-observer",
+  "displayName": "BBX Observer",
+  "version": "10.0.0",
+  "description": "只读查看 BBX 运行池、批次、合流与事件账本。"
+}

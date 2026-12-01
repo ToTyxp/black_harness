@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="frame-src 'none'; child-src 'none'">
+  <title>BBX Observer</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/preload.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>BBX Observer</h1>
+      <button type="button" id="refresh">刷新</button>
+    </header>
+
+    <section aria-labelledby="pool-heading">
+      <div class="section-heading">
+        <h2 id="pool-heading">运行池</h2>
+        <span id="pool-state" role="status">读取中</span>
+      </div>
+      <dl class="metrics">
+        <div><dt>活跃任务</dt><dd id="active-turns">—</dd></div>
+        <div><dt>近期 tok/s</dt><dd id="throughput">—</dd></div>
+        <div><dt>缓存命中率</dt><dd id="cache-rate">—</dd></div>
+      </dl>
+    </section>
+
+    <p id="workspace-state" role="status">正在读取工作区账本</p>
+    <section id="ledger" hidden aria-label="工作区账本">
+      <h2>批次</h2>
+      <ul id="runs"></ul>
+      <h2>合流</h2>
+      <ul id="merges"></ul>
+      <h2>事件</h2>
+      <ul id="events"></ul>
+    </section>
+  </main>
+</body>
+</html>
