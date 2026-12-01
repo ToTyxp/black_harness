@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Keep test controls out of production plugin code."""
+
+import io
+import re
+import tokenize
+
+if __package__:
+    from .plugin_sources import run_gate
+    from .ratchet import Finding
+else:
+    from plugin_sources import run_gate
+    from ratchet import Finding
+
+
+_MARKERS = re.compile(r"\b(?:is_testing|PYTEST_CURRENT_TEST|unittest\s*\.\s*mock|from\s+unittest\s+import\s+mock)\b")
+_PRESCRIPTION = "inject test doubles in the test suite and remove the production test control"
+
+
+def _without_python_comments(source):
+    lines = source.splitlines(keepends=True)
+    try:
+        for item in tokenize.generate_tokens(io.StringIO(source).readline):
+            if item.type == tokenize.COMMENT:
+                line, column = item.start
+                lines[line - 1] = lines[line - 1][:column] + "\n"
+    except tokenize.TokenError as exc:
+        raise SyntaxError(exc.args[0], (None, exc.args[1][0], exc.args[1][1], None)) from exc
+    return "".join(lines)
+
+
+def findings(file, source):
+    if file.endswith(".py"):
+        source = _without_python_comments(source)
+    else:
+        source = re.sub(r"/\*.*?\*/|(?m:^[ \t]*(?://|#)[^\n]*)", lambda m: "\n" * m[0].count("\n"),
+                        source, flags=re.S)
+    for match in _MARKERS.finditer(source):
+        marker = re.sub(r"\s+", " ", match[0])
+        line = source.count("\n", 0, match.start()) + 1
+        yield Finding(file, line, f"production code uses {marker}", _PRESCRIPTION)
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_gate("no-test-backdoors", findings))
