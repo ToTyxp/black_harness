@@ -1,0 +1,129 @@
+"""Atomic OCC snapshots and kernel locks shared by linked Git worktrees."""
+
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import stat
+import tempfile
+import threading
+
+from contracts.worktree_contract import POLICY_LOCK_FILE, RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR
+from vocab import BbxError
+
+_held = threading.local()
+
+
+def directory(path: Path, *, create=False):
+    if create:
+        path.mkdir(mode=0o700, exist_ok=True)
+    if path.is_symlink() or path.exists() and not path.is_dir():
+        raise BbxError("state", "BAD_STATE_PATH", str(path))
+    return path
+
+
+@contextmanager
+def file_lock(path, *, blocking=True):
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise BbxError("lock", "BAD_LOCK_PATH", str(path))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError as exc:
+            raise BbxError("lock", "SLICE_LOCK_BUSY", str(path)) from exc
+        if not os.path.samestat(opened, path.lstat()):
+            raise BbxError("lock", "BAD_LOCK_PATH", str(path))
+        yield
+    finally:
+        os.close(fd)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_json(path, data):
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=True, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        sync_directory(path.parent)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def read_json(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("Expected a regular file")
+            data = json.load(stream)
+            if not isinstance(data, dict):
+                raise ValueError("Expected a JSON object")
+            return data
+    except (OSError, ValueError) as exc:
+        raise BbxError("state", "BAD_STATE_RECORD", f"{path}: {exc}") from exc
+
+
+class State:
+    def __init__(self, common, workspace_root):
+        self.common = common
+        self.root = common / "bbx"
+        self.workspace_root = workspace_root
+
+    def subdir(self, name, *, create=False):
+        return directory(directory(self.root, create=create) / name, create=create)
+
+    def policy_lock(self):
+        return file_lock(directory(self.root, create=True) / POLICY_LOCK_FILE)
+
+    @contextmanager
+    def run_lock(self, run_id):
+        path = self.subdir(RUN_LOCKS_SUBDIR, create=True) / f"{run_id}.lock"
+        held = getattr(_held, "run_paths", None)
+        if held is None:
+            held = _held.run_paths = set()
+        key = (os.getpid(), path)
+        if key in held:
+            yield
+            return
+        with file_lock(path):
+            held.add(key)
+            try:
+                yield
+            finally:
+                held.remove(key)
+
+    def slice_lock(self, run_id, slice_id, *, blocking=False):
+        path = self.subdir(SLICE_LOCKS_SUBDIR, create=True) / f"{run_id}__{slice_id}.lock"
+        return file_lock(path, blocking=blocking)
+
+    def run(self, run_id, *, required=True):
+        result = read_json(self.subdir(RUN_LOCKS_SUBDIR) / f"{run_id}.json")
+        if result is not None and result.get("run_id") != run_id:
+            raise BbxError("state", "RUN_ID_CASE_CONFLICT", run_id)
+        if required and result is None:
+            raise BbxError("state", "RUN_NOT_FOUND", run_id)
+        return result
+
+    def save_run(self, run):
+        write_json(self.subdir(RUN_LOCKS_SUBDIR, create=True) / f"{run['run_id']}.json", run)
+
+    def records(self, name):
+        return [record for path in sorted(self.subdir(name).glob("*.json"))
+                if (record := read_json(path)) is not None]

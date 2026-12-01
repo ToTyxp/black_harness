@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""Validate the commit micro-card and stamp its configured round identity."""
+
+from pathlib import Path
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+from rules import body_lines
+
+try:
+    identity = tuple(subprocess.check_output(["git", "config", "--local", "--get", f"bbx.{key}"])
+                     .decode().rstrip("\n") for key in ("runId", "sliceId", "roundId"))
+    path = Path(sys.argv[1])
+    message = path.read_bytes().decode("utf-8", errors="surrogateescape")
+    lines = body_lines(message, identity, stamp=True)
+    path.write_bytes(("\n".join(lines) + "\n").encode("utf-8", errors="surrogateescape"))
+except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    sys.exit(f"BBX_COMMIT_MSG_REJECT: {exc}")

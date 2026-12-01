@@ -1,0 +1,321 @@
+"""Tier-1 worktree OCC exams using real Git repositories."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import json
+from pathlib import Path
+from shlex import quote
+import subprocess
+import sys
+import tempfile
+from threading import Barrier
+import unittest
+from unittest.mock import patch
+
+from boxes.worktree_occ import WorktreeOccEngine
+from boxes.worktree_occ import _delivery, _git, _verify
+from contracts.runner_contract import TurnResult
+from vocab import BbxError
+
+
+def command(repo, *args, check=True):
+    return subprocess.run(["git", "-C", str(repo), *args], env=_git.git_env(),
+                          capture_output=True, text=True, check=check)
+
+
+def parsed_prompt(request):
+    return json.loads(request.prompt.split("\n\n", 1)[1])
+
+
+def message(sid):
+    return f"feat({sid}): Add sample\n\nIntent: Exercise Git\nApproach: Write a file\nVerify: Use contract exams"
+
+
+def complete():
+    return TurnResult(True, 0, worker_state="completed", summary="Committed")
+
+
+class WorktreeOccExam(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="bbx-occ-exam-")
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.repo = self.root / "main"
+        self.repo.mkdir()
+        command(self.repo, "init", "-q", "--initial-branch=main", "--template=")
+        command(self.repo, "config", "user.name", "OCC Exam")
+        command(self.repo, "config", "user.email", "exam@localhost")
+        (self.repo / "base.txt").write_text("base\n", encoding="utf-8")
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "protected.txt").write_text("contract\n", encoding="utf-8")
+        command(self.repo, "add", ".")
+        command(self.repo, "commit", "-m", "Base")
+        self.base = command(self.repo, "rev-parse", "HEAD").stdout.strip()
+
+    def init(self, engine, *sids, run_id="batch", command_line="test -f base.txt"):
+        return engine.batch_init(
+            self.repo, branch="feat/delivery", goal="Exam", run_id=run_id,
+            slices=[{"slice_id": sid, "spec": {"intent": "Write a file", "verify_cmd": command_line,
+                     "scope": {"allowed": ["src/**"], "protected": ["src/protected.txt"]},
+                     "context_refs": ["base.txt"]}} for sid in sids],
+        )["run"]
+
+    def commit(self, request, *, destination=None):
+        payload = parsed_prompt(request)
+        sid = payload["slice_id"]
+        wt = Path(request.cwd)
+        path = destination or f"src/{sid}.txt"
+        (wt / path).write_text(f"{sid}\n", encoding="utf-8")
+        step = wt / ".task-tmp" / "bbx-step-git"
+        subprocess.run([step, "add", "--", path], env=_git.git_env(), check=True, capture_output=True)
+        subprocess.run([step, "commit", "-m", message(sid)], env=_git.git_env(), check=True, capture_output=True)
+        return command(wt, "rev-parse", "HEAD").stdout.strip()
+
+    def verify_output(self, profile, checkout, writable, frozen, log):
+        self.assertTrue((checkout / "base.txt").is_file())
+        self.assertFalse((checkout / ".git").exists())
+        self.assertTrue(writable.is_dir())
+        self.assertIn("(deny network*)", profile)
+        self.assertIn("(deny file-write*)", profile)
+        self.assertIn(str(self.repo / ".git"), profile)
+        self.assertEqual(frozen, "test -f base.txt")
+        log.write(b"verified candidate\n")
+        return 0
+
+    @contextmanager
+    def verifier(self, **kwargs):
+        with (patch.object(_verify, "_seatbelt_available", return_value=True),
+              patch.object(_verify, "_execute", **kwargs) as execute):
+            yield execute
+
+    def test_parallel_rounds_publish_and_fast_forward(self):
+        barrier = Barrier(2, timeout=8)
+        fenced = []
+        engine = None
+
+        def worker(request):
+            payload = parsed_prompt(request)
+            sid = payload["slice_id"]
+            self.assertEqual(request.sandbox, "worktree")
+            self.assertEqual(payload["context_refs"], ["base.txt"])
+            self.assertTrue(engine.matches_slice_worktree(self.repo, "batch", sid, Path(request.cwd)))
+            self.assertFalse(engine.matches_slice_worktree(self.repo, "batch", sid, self.repo))
+            barrier.wait()
+            self.commit(request)
+            return complete()
+
+        engine = WorktreeOccEngine(worker, git_fence=fenced.append)
+        run = self.init(engine, "one", "two")
+        child = Path(run["child_wt"])
+        _, state = _git.repository(child)
+        self.assertEqual(state.common, self.repo / ".git")
+        with state.run_lock("batch"), state.run_lock("batch"):
+            self.assertEqual(engine.status(child, "batch")["run"]["base_sha"], self.base)
+        with self.verifier(side_effect=self.verify_output), ThreadPoolExecutor(2) as threads:
+            first = threads.submit(engine.run_slice, self.repo, "batch", "one", auto_stage=True)
+            second = threads.submit(engine.run_slice, child, "batch", "two", auto_stage=True)
+            results = [future.result(timeout=20) for future in (first, second)]
+        for result in results:
+            self.assertTrue(result["staged"], result)
+            self.assertEqual(command(self.repo, "rev-parse", result["staged_ref"]).stdout.strip(),
+                             result["staged_oid"])
+            self.assertTrue(any(path.name == "step-repo.git" for path in fenced))
+        state_root = self.repo / ".git" / "bbx"
+        for lock in (".policy.lock", "runs/batch.lock", "slices/batch__one.lock", "slices/batch__two.lock"):
+            self.assertTrue((state_root / lock).is_file())
+
+        landed = engine.land_batch(child, "batch")
+        self.assertEqual(landed, engine.land_batch(self.repo, "batch"))
+        self.assertEqual(len(landed["commit_map"]), 2)
+        self.assertEqual(command(child, "status", "--porcelain").stdout, "")
+        self.assertTrue((child / "src/two.txt").is_file())
+        self.assertFalse((self.repo / "src/two.txt").exists())
+        merged = engine.merge_main(child, "feat/delivery", landed["landed_oid"], cleanup=True)
+        self.assertEqual(merged["main_before"], self.base)
+        self.assertEqual(merged["main_after"], landed["landed_oid"])
+        self.assertEqual(merged["run_ids"], ["batch"])
+        self.assertEqual(json.loads(Path(merged["merge_record"]).read_bytes())["main_after"], landed["landed_oid"])
+        self.assertTrue((self.repo / "src/one.txt").is_file())
+        self.assertEqual(command(self.repo, "status", "--porcelain").stdout, "")
+        self.assertFalse(child.exists())
+        self.assertEqual(merged, engine.merge_main(self.repo, "feat/delivery", landed["landed_oid"]))
+        self.assertEqual(len(engine.gc(self.repo, apply=True)["removed_clones"]), 2)
+
+    def test_hooks_and_host_audit_reject_out_of_scope(self):
+        def worker(request):
+            wt = Path(request.cwd)
+            sid = parsed_prompt(request)["slice_id"]
+            target = wt / "src/protected.txt"
+            target.write_text("changed\n", encoding="utf-8")
+            command(wt, "add", "--", "src/protected.txt")
+            rejected = command(wt, "commit", "-m", message(sid), check=False)
+            self.assertIn("Protected path", rejected.stderr)
+            command(wt, "restore", "--staged", "--worktree", "src/protected.txt")
+            big = wt / "src/big.bin"
+            big.write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+            command(wt, "add", "--", "src/big.bin")
+            rejected = command(wt, "commit", "-m", message(sid), check=False)
+            self.assertIn("exceeds 2 MiB", rejected.stderr)
+            command(wt, "rm", "-f", "--", "src/big.bin")
+            (wt / "src/valid.txt").write_text("sample", encoding="utf-8")
+            command(wt, "add", "--", "src/valid.txt")
+            rejected = command(wt, "commit", "-m", f"feat({sid}): Missing body", check=False)
+            self.assertIn("requires Intent", rejected.stderr)
+            rejected = command(wt, "commit", "-m", message(sid) + "\n\nBBX-Run: wrong", check=False)
+            self.assertIn("trailers must match", rejected.stderr)
+            accepted = command(wt, "commit", "-m", message(sid))
+            self.assertEqual(accepted.returncode, 0)
+            self.assertIn("BBX-Run: batch\nBBX-Slice: guarded\nBBX-Round: r1",
+                          command(wt, "log", "-1", "--format=%B").stdout)
+            (wt / "base.txt").write_text("outside scope", encoding="utf-8")
+            command(wt, "add", "--", "base.txt")
+            rejected = command(wt, "commit", "-m", message(sid), check=False)
+            self.assertIn("outside allowed", rejected.stderr)
+            command(wt, "commit", "--no-verify", "-m",
+                    message(sid) + "\n\nBBX-Run: batch\nBBX-Slice: guarded\nBBX-Round: r1")
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "guarded")
+        with self.verifier(side_effect=self.verify_output) as execute:
+            result = engine.run_slice(self.repo, "batch", "guarded", auto_stage=True)
+        self.assertEqual(result["reason"], "GIT_FENCE_DENY", result)
+        self.assertIn("outside allowed", result["failure"]["error"])
+        execute.assert_not_called()
+        with self.assertRaisesRegex(BbxError, "guarded"):
+            engine.stage_slice(self.repo, "batch", "guarded")
+
+    def test_landing_and_merge_recover_after_reference_publication(self):
+        def worker(request):
+            self.commit(request)
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "recover")
+        with self.verifier(side_effect=self.verify_output):
+            result = engine.run_slice(self.repo, "batch", "recover", auto_stage=True)
+        self.assertTrue(result["staged"], result)
+        advance = _git.advance
+
+        def interrupted(*args, **kwargs):
+            advance(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with patch.object(_delivery.g, "advance", side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                engine.land_batch(self.repo, "batch")
+        pending = engine.status(self.repo, "batch")["run"]["pending_landing"]
+        resumed = engine.land_batch(self.repo, "batch")
+        self.assertEqual(resumed["landed_oid"], pending["landed_oid"])
+        (self.repo / "untracked").touch()
+        with self.assertRaises(BbxError) as err:
+            engine.merge_main(self.repo, "feat/delivery", resumed["landed_oid"])
+        self.assertEqual(err.exception.code, "DIRTY_WORKTREE")
+        self.assertEqual(command(self.repo, "rev-parse", "HEAD").stdout.strip(), self.base)
+        (self.repo / "untracked").unlink()
+        with patch.object(_delivery.g, "advance", side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                engine.merge_main(self.repo, "feat/delivery", resumed["landed_oid"])
+        merged = engine.merge_main(self.repo, "feat/delivery", resumed["landed_oid"])
+        self.assertEqual(merged["main_before"], self.base)
+        self.assertEqual(merged["main_after"], resumed["landed_oid"])
+
+    def test_overlapping_slices_do_not_advance_target(self):
+        def worker(request):
+            self.commit(request, destination="src/shared.txt")
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        run = self.init(engine, "alpha", "beta")
+        with self.verifier(side_effect=self.verify_output):
+            for sid in ("alpha", "beta"):
+                result = engine.run_slice(self.repo, "batch", sid, auto_stage=True)
+                self.assertTrue(result["staged"], result)
+        with self.assertRaises(BbxError) as err:
+            engine.land_batch(self.repo, "batch")
+        self.assertEqual(err.exception.code, "BATCH_CONFLICT")
+        self.assertEqual(command(Path(run["child_wt"]), "rev-parse", "HEAD").stdout.strip(), self.base)
+        self.assertIsNone(engine.status(self.repo, "batch")["run"]["pending_landing"])
+
+    def test_interrupted_round_can_continue_committed_progress(self):
+        head = None
+
+        def worker(request):
+            nonlocal head
+            payload = parsed_prompt(request)
+            if payload["round_id"] == "r1":
+                head = self.commit(request)
+                raise KeyboardInterrupt
+            self.assertEqual(payload["expected_head_sha"], head)
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "resume")
+        with self.assertRaises(KeyboardInterrupt):
+            engine.run_slice(self.repo, "batch", "resume")
+        with self.assertRaises(BbxError) as err:
+            engine.run_slice(self.repo, "batch", "resume")
+        self.assertEqual(err.exception.code, "ROUND_INTERRUPTED")
+        with self.verifier(side_effect=self.verify_output):
+            result = engine.run_slice(self.repo, "batch", "resume", continue_turn=True, expect_round=1, auto_stage=True)
+        self.assertTrue(result["staged"], result)
+        self.assertEqual(result["staged_oid"], head)
+
+    def test_reverify_and_recast_keep_committed_progress(self):
+        turns = []
+
+        def worker(request):
+            turns.append(self.commit(request))
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        run = self.init(engine, "retry")
+        with self.verifier(return_value=3):
+            bad = engine.run_slice(self.repo, "batch", "retry")
+        self.assertEqual(bad["reason"], "VERIFY_NONZERO_EXIT", bad)
+        spec = engine.update_spec(self.repo, "batch", "retry", patch={"intent": "Retry the check"})
+        self.assertEqual(spec["spec_version"], 2)
+        cast = engine.recast_slice(self.repo, "batch", "retry", reason="Restart")
+        self.assertEqual(command(Path(cast["archive"]), "rev-parse", "HEAD").stdout.strip(), turns[0])
+        self.assertEqual(command(Path(run["slices"]["retry"]["wt_real"]), "rev-parse", "HEAD").stdout.strip(), self.base)
+        with self.verifier(return_value=3):
+            engine.run_slice(self.repo, "batch", "retry", expect_round=1)
+        with self.verifier(side_effect=self.verify_output):
+            verified = engine.reverify_slice(self.repo, "batch", "retry", expect_round=2, auto_stage=True)
+        self.assertTrue(verified["staged"], verified)
+        self.assertEqual(verified["staged_oid"], turns[1])
+        self.assertEqual(len(turns), 2)
+
+    def test_cow_checkout_has_independent_files_and_objects(self):
+        engine = WorktreeOccEngine(lambda _: complete())
+        with engine.create_cow_sandbox(self.repo) as checkout:
+            self.assertEqual(command(checkout, "rev-parse", "HEAD").stdout.strip(), self.base)
+            (checkout / "base.txt").write_text("private\n", encoding="utf-8")
+            obj = next(path for path in (checkout / ".git/objects").rglob("*") if path.is_file())
+            self.assertEqual(obj.stat().st_nlink, 1)
+            self.assertEqual((self.repo / "base.txt").read_text(encoding="utf-8"), "base\n")
+        self.assertFalse(checkout.exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "Seatbelt requires macOS")
+    def test_seatbelt_runs_the_committed_tree_with_private_writes(self):
+        blocked = self.root / "injected-private"
+        blocked.write_text("private", encoding="utf-8")
+        calls = []
+
+        def deny_paths():
+            calls.append(True)
+            return frozenset({str(blocked)})
+
+        _, state = _git.repository(self.repo)
+        frozen = (f"if cat {quote(str(blocked))} 2>/dev/null; then exit 1; fi\n"
+                  'if (printf denied > base.txt) 2>/dev/null; then exit 1; fi\n'
+                  'test -f base.txt && printf scratch > "$TMPDIR/check"')
+        verify = _verify.verify(self.repo, state, self.base, frozen, deny_paths)
+        if verify["reason"] == "SEATBELT_UNAVAILABLE":
+            self.skipTest(verify["output_tail"] or "sandbox-exec is unavailable")
+        self.assertEqual(calls, [True])
+        self.assertTrue(verify["ok"], verify)
+
+
+if __name__ == "__main__":
+    unittest.main()
