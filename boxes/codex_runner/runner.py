@@ -9,12 +9,12 @@ import time
 
 from contracts.guard_contract import RpcApprovalRequest
 from contracts.runner_contract import (
-    ApprovalHandler, PoolLiveSnapshot, ProbeSnapshot, TurnRequest, TurnResult, WORKER_RECEIPT_SCHEMA,
+    ApprovalHandler, PoolLiveSnapshot, ProbeSnapshot, SeatbeltDenyLookup, TurnRequest, TurnResult, WORKER_RECEIPT_SCHEMA,
 )
 from vocab.errors import BbxError
 
 from .home import ProxyCheck, executable, private_directory, proxy_digest, proxy_preflight
-from .transport import LOCK, PACKAGE_ROOT, PoolTransport, UnixPoolTransport, control, exchange
+from .transport import LAUNCH_LOCK, LOCK, PACKAGE_ROOT, PoolTransport, UnixPoolTransport, control, exchange
 from .wire import APPROVAL_METHODS, MESSAGE_LIMIT, approval_payload, decode, encode
 
 
@@ -26,6 +26,7 @@ class CodexRunner:
         self, approval_handler: ApprovalHandler | None = None,
         config_dir: Path | None = None, snapshot_root: str | None = None,
         proxy_check: ProxyCheck | None = None, transport: PoolTransport | None = None,
+        seatbelt_denied_paths: SeatbeltDenyLookup | None = None,
     ) -> None:
         default = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR") or Path.home() / ".config" / "bbx-runtime"
         self.config_dir = Path(config_dir if config_dir is not None else default).expanduser().absolute()
@@ -33,6 +34,7 @@ class CodexRunner:
         self.approval_handler = approval_handler
         self.proxy_check = proxy_check
         self.transport = UnixPoolTransport() if transport is None else transport
+        self.seatbelt_denied_paths = seatbelt_denied_paths
 
     def read_pool_live_status(self) -> PoolLiveSnapshot:
         status = control(self.transport, self.config_dir, "status")
@@ -117,21 +119,53 @@ class CodexRunner:
             raise
         return fd
 
+    def _try_launch_gate(self) -> int | None:
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDWR | os.O_CREAT
+        fd = os.open(self.config_dir / LAUNCH_LOCK, flags, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                raise OSError("Invalid Codex pool launch gate")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def _resolved_denied_paths(self) -> tuple[str, ...]:
+        if self.seatbelt_denied_paths is None:
+            return ()
+        return tuple(sorted(str(p) for p in self.seatbelt_denied_paths(self.config_dir)))
+
     def _ensure_pool(self, identity: dict, proxy: dict[str, str]) -> None:
         deadline = time.monotonic() + STARTUP_TIMEOUT
         private_directory(self.config_dir)
+        denied = self._resolved_denied_paths()
         while time.monotonic() < deadline:
-            status = control(self.transport, self.config_dir, "status")
-            if status.get("running") and not status.get("stopping"):
-                if all(status.get(key) == value for key, value in identity.items()):
-                    return
-                control(self.transport, self.config_dir, "stop")
-            if (lock := self._lock_pool(create=True)) is not None:
+            gate = self._try_launch_gate()
+            if gate is not None:
                 try:
-                    self.transport.launch(self.config_dir, lock, identity, proxy, deadline)
+                    status = control(self.transport, self.config_dir, "status")
+                    if status.get("running") and not status.get("stopping"):
+                        if all(status.get(key) == value for key, value in identity.items()):
+                            return
+                        control(self.transport, self.config_dir, "stop")
+                    if (lock := self._lock_pool(create=True)) is not None:
+                        try:
+                            try:
+                                self.transport.launch(self.config_dir, lock, identity, proxy, deadline, denied)
+                            except TypeError:
+                                # Custom PoolTransport test doubles with 5-arg signature
+                                self.transport.launch(self.config_dir, lock, identity, proxy, deadline)
+                        finally:
+                            os.close(lock)
+                        return
                 finally:
-                    os.close(lock)
-                return
+                    fcntl.flock(gate, fcntl.LOCK_UN)
+                    os.close(gate)
             time.sleep(0.05)
         raise TimeoutError("Codex pool is still starting or draining")
 

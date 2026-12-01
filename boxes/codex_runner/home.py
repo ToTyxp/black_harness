@@ -97,13 +97,21 @@ def _copy_auth(source: Path, home: Path) -> None:
                 write_private(target, stream.read())
 
 
-def prepare_home(config: Path, proxy: dict[str, str]) -> Path:
+def prepare_home(config: Path, proxy: dict[str, str], denied_paths: tuple[str, ...] | list[str] = ()) -> Path:
     home = config / "codex-home"
     private_directory(home)
-    source = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
+    user_home = Path.home()
+    source = Path(os.environ.get("CODEX_HOME") or user_home / ".codex").expanduser().resolve()
     if source != home:
         _copy_auth(source, home)
     write_private(home / ".env", proxy_settings(proxy))
+    denied_set = {str(config), str(source)}
+    for raw in denied_paths:
+        if isinstance(raw, str) and raw.strip():
+            expanded = Path(user_home / raw[2:] if raw.startswith("~/") else raw).expanduser()
+            denied_set.add(str(expanded))
+    # Never block the isolated codex-home itself so Codex can read its own config.toml/.env/auth.json
+    denied_set.discard(str(home))
     text = (
         'cli_auth_credentials_store = "file"\n'
         'web_search = "disabled"\n'
@@ -115,8 +123,8 @@ def prepare_home(config: Path, proxy: dict[str, str]) -> Path:
         text += f'[permissions.{profile}.filesystem]\n":root" = "read"\n'
         if profile == "bbx_workspace":
             text += '":project_roots" = { "." = "write" }\n'
-        for path in sorted({config, source}):
-            text += f'{json.dumps(str(path), ensure_ascii=False)} = "none"\n'
+        for path in sorted(denied_set):
+            text += f'{json.dumps(path, ensure_ascii=False)} = "none"\n'
     write_private(home / "config.toml", text.encode())
     return home
 

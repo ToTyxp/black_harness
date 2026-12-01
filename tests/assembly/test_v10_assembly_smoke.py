@@ -62,7 +62,10 @@ def _init_temp_git_repo(path: Path) -> str:
 class AssemblySmokeTests(unittest.TestCase):
     def setUp(self) -> None:
         # Short /tmp root so macOS UNIX domain socket path (< 104 bytes) never overflows!
-        self._short_tmp = TemporaryDirectory(dir="/tmp", prefix="bbx10-")
+        try:
+            self._short_tmp = TemporaryDirectory(dir="/tmp", prefix="bbx10-")
+        except PermissionError:
+            self._short_tmp = TemporaryDirectory(prefix="bbx10-")
         self.tmp = Path(self._short_tmp.name).resolve()
         self.listener = _LoopbackListener()
 
@@ -413,9 +416,23 @@ class AssemblySmokeTests(unittest.TestCase):
         v9_plist = la_dir / "com.gemini-codex.triage-mailer.plist"
         v9_plist.write_bytes(b"v9-plist-marker")
 
-        sha_1 = "1" * 40
-        sha_2 = "2" * 40
-        pub_script = REPO_ROOT / "scripts/publish-release.sh"
+        # Create a temp V10 Git clone with two distinct V10 commits so --from-git extracts exact Git trees!
+        v10_clone = self.tmp / "v10-repo-clone"
+        subprocess.run(["git", "clone", "--quiet", "--no-local", str(REPO_ROOT), str(v10_clone)], check=True)
+        # Overlay current working tree changes into commit 1 and commit 2
+        for layer in ("vocab", "contracts", "boxes", "assembly", "scripts"):
+            subprocess.run(["rm", "-rf", str(v10_clone / layer)], check=True)
+            subprocess.run(["cp", "-R", str(REPO_ROOT / layer), str(v10_clone / layer)], check=True)
+        subprocess.run(["git", "-C", str(v10_clone), "config", "user.name", "Rel"], check=True)
+        subprocess.run(["git", "-C", str(v10_clone), "config", "user.email", "rel@example.com"], check=True)
+        subprocess.run(["git", "-C", str(v10_clone), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(v10_clone), "commit", "--allow-empty", "-m", "chore: v10 release 1"], check=True, capture_output=True)
+        sha_1 = subprocess.check_output(["git", "-C", str(v10_clone), "rev-parse", "HEAD"], text=True).strip()
+        (v10_clone / "README.md").write_text("# V10 Release 2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(v10_clone), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(v10_clone), "commit", "-m", "chore: v10 release 2"], check=True, capture_output=True)
+        sha_2 = subprocess.check_output(["git", "-C", str(v10_clone), "rev-parse", "HEAD"], text=True).strip()
+        pub_script = v10_clone / "scripts/publish-release.sh"
 
         for sha in (sha_1, sha_2):
             res = subprocess.run(
@@ -520,6 +537,231 @@ class AssemblySmokeTests(unittest.TestCase):
                 if not fp.is_symlink():
                     os.chmod(fp, 0o600)
 
+
+    def test_5_astra_review_regressions_1_to_14(self) -> None:
+        import time
+        import tomllib
+        from boxes.triage_alerter import render_launchd_plist
+
+        # ISSUE-2 & ISSUE-12: Malformed non-string identity field fails closed; normal abstain tool returns 'allow'
+        _, bad_id_out = self._run_hook(
+            "PreToolUse",
+            json.dumps({
+                "cwd": str(self.tmp),
+                "lastUserInput": {"unexpected": "dict"},
+                "toolCall": {"name": "read_file", "args": {"path": str(self.tmp / "x.txt")}},
+            }),
+        )
+        self.assertEqual(json.loads(bad_id_out)["decision"], "deny")
+        self.assertIn("HOOK_FAIL_CLOSED", json.loads(bad_id_out)["reason"])
+
+        _, abstain_out = self._run_hook(
+            "PreToolUse",
+            json.dumps({
+                "cwd": str(self.tmp),
+                "lastUserInput": "Hello coordinator",
+                "toolCall": {"name": "ask_question", "args": {"questions": []}},
+            }),
+        )
+        self.assertEqual(json.loads(abstain_out)["decision"], "allow")
+
+        # ISSUE-1: Trigger warm pool via bbx exec and verify generated codex-home/config.toml denies ~/.ssh & ~/.aws!
+        repo = self.tmp / "reg-repo"
+        _init_temp_git_repo(repo)
+        prompt_md = self.tmp / "p.md"
+        prompt_md.write_text("Check config", encoding="utf-8")
+        c_exec, _ = self._run_bbx("exec", str(repo), "--sandbox", "readonly", "--prompt", str(prompt_md))
+        self.assertEqual(c_exec, 0)
+        cfg_toml = tomllib.loads((self.cfg_dir / "codex-home" / "config.toml").read_text(encoding="utf-8"))
+        for prof in ("bbx_readonly", "bbx_workspace"):
+            fs_map = cfg_toml["permissions"][prof]["filesystem"]
+            self.assertEqual(fs_map.get(str(self.home / ".ssh")), "none")
+            self.assertEqual(fs_map.get(str(self.home / ".aws")), "none")
+
+        # ISSUE-4: Idempotent build_release_snapshot preserves existing directory & file inodes without unfreezing!
+        bin_inode_before = (self.snap_a / "bbx-runtime/bin/bbx").stat().st_ino
+        rebuilt = build_release_snapshot(REPO_ROOT, self.releases_dir, self.sha_a)
+        self.assertEqual(rebuilt, self.snap_a)
+        self.assertEqual((self.snap_a / "bbx-runtime/bin/bbx").stat().st_ino, bin_inode_before)
+
+        # ISSUE-13: ro_query sorts newer run z-new ahead of older run a-old using mtime_ns fallback!
+        for rid in ("a-old", "z-new"):
+            time.sleep(0.02)
+            rc, _ = self._run_bbx(
+                "batch-init",
+                str(repo),
+                "--branch",
+                f"feat/{rid}",
+                "--goal",
+                rid,
+                "--run-id",
+                rid,
+                "--slices",
+                json.dumps([{"slice_id": "s1", "spec": {"intent": "x", "scope": {"allowed": ["a/**"]}, "verify_cmd": "true"}}]),
+            )
+            self.assertEqual(rc, 0)
+        ro_script = self.snap_a / "bbx-observer/sidecars/bbx_observer/ro_query.py"
+        ro_out = subprocess.check_output([sys.executable, "-B", str(ro_script), "--repo", str(repo)], env=self._env(), text=True)
+        run_ids = [row["run_id"] for row in json.loads(ro_out)["runs"]]
+        self.assertEqual(run_ids[:2], ["z-new", "a-old"])
+
+        # ISSUE-10 & ISSUE-11:
+        # (a) When worker succeeds (SLICE_TARGET) and verify_cmd fails ('false'), PostToolUse is NOT deduplicated away!
+        rc, fail_init = self._run_bbx(
+            "batch-init",
+            str(repo),
+            "--branch",
+            "feat/vfail",
+            "--goal",
+            "vfail",
+            "--run-id",
+            "vfail-run",
+            "--slices",
+            json.dumps([{"slice_id": "s1", "spec": {"intent": "SLICE_TARGET=a/f.py", "scope": {"allowed": ["a/**"]}, "verify_cmd": "false"}}]),
+        )
+        self.assertEqual(rc, 0)
+        rc_run, res_run = self._run_bbx("run", str(repo), "vfail-run", "s1", "--auto-stage")
+        self.assertNotEqual(rc_run, 0)
+        self.assertFalse(res_run["ok"])
+        self.assertNotIn("preflight_event_id", res_run)
+
+        # (b) Proxy failure on bbx run DOES carry preflight_event_id and deduplicates in PostToolUse!
+        rc_pfail, res_pfail = self._run_bbx(
+            "run",
+            str(repo),
+            "z-new",
+            "s1",
+            extra_env={"BBX_PROXY_HOST": "not-an-ip"},
+        )
+        self.assertNotEqual(rc_pfail, 0)
+        self.assertTrue(res_pfail.get("preflight_event_id"))
+
+        # ISSUE-14: render_launchd_plist with input_path executes cleanly against exported triage-alerter/alerter.py!
+        sample_in = self.tmp / "sample_outbound.jsonl"
+        sample_in.write_text("", encoding="utf-8")
+        plist_xml = render_launchd_plist(
+            self.snap_a / "triage-alerter/alerter.py",
+            state_dir=self.tmp / "pl-state",
+            input_path=sample_in,
+        )
+        argv = plistlib.loads(plist_xml)["ProgramArguments"]
+        p_res = subprocess.run(argv, env=self._env(), capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(p_res.stdout)["new_events"], 0)
+
+        # ISSUE-3, 6, 7, 8, 9: Non-V10 commit rejected; relative --releases-dir works; absent-plist cleaned on rollback-v9; launchctl failure rolls back!
+        v10_clone = self.tmp / "v10-cut2"
+        subprocess.run(["git", "clone", "--quiet", "--no-local", str(REPO_ROOT), str(v10_clone)], check=True)
+        for layer in ("vocab", "contracts", "boxes", "assembly", "scripts"):
+            subprocess.run(["rm", "-rf", str(v10_clone / layer)], check=True)
+            subprocess.run(["cp", "-R", str(REPO_ROOT / layer), str(v10_clone / layer)], check=True)
+        subprocess.run(["git", "-C", str(v10_clone), "config", "user.name", "Rel"], check=True)
+        subprocess.run(["git", "-C", str(v10_clone), "config", "user.email", "rel@example.com"], check=True)
+        subprocess.run(["git", "-C", str(v10_clone), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(v10_clone), "commit", "--allow-empty", "-m", "chore: rel"], check=True, capture_output=True)
+        head_sha = subprocess.check_output(["git", "-C", str(v10_clone), "rev-parse", "HEAD"], text=True).strip()
+        pub = v10_clone / "scripts/publish-release.sh"
+
+        # Non-existent commit SHA rejected (--from-git)!
+        bad_pub = subprocess.run(
+            ["bash", str(pub), "--target-sha", "f" * 40, "--releases-dir", str(self.tmp / "r2"), "--skip-launchctl"],
+            env=self._env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(bad_pub.returncode, 0)
+
+        # Relative --releases-dir + V9 without initial plist -> rollback-v9 removes V10 plist!
+        c2 = self.tmp / "reltest"
+        v9_dir = c2 / "v9snap"
+        p_dir = c2 / "plugins"
+        la_dir = c2 / "la"
+        for d in (v9_dir, p_dir, la_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        os.symlink(str(v9_dir.resolve()), p_dir / "codex-blackbox")
+        subprocess.run(
+            [
+                "bash",
+                str(pub),
+                "--target-sha",
+                head_sha,
+                "--releases-dir",
+                "./releases-rel",
+                "--plugins-dir",
+                str(p_dir),
+                "--sidecars-dir",
+                str(c2 / "sc"),
+                "--config-dir",
+                str(c2 / "cfg"),
+                "--launchagents-dir",
+                str(la_dir),
+                "--skip-launchctl",
+            ],
+            cwd=str(c2),
+            env=self._env(),
+            check=True,
+            capture_output=True,
+        )
+        self.assertTrue((p_dir / "bbx-runtime/bin/bbx").is_file())
+        self.assertTrue((la_dir / "com.gemini-codex.triage-mailer.plist").is_file())
+
+        # Failing launchctl bootstrap rolls back pointer to previous state!
+        fake_bin_dir = c2 / "fakebin"
+        fake_bin_dir.mkdir()
+        fake_lctl = fake_bin_dir / "launchctl"
+        fake_lctl.write_text("#!/bin/sh\nif [ \"$1\" = \"bootstrap\" ]; then exit 9; fi\nexit 0\n", encoding="utf-8")
+        fake_lctl.chmod(0o755)
+        (v10_clone / "README.md").write_text("# Next\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(v10_clone), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(v10_clone), "commit", "-m", "chore: rel2"], check=True, capture_output=True)
+        sha_fail = subprocess.check_output(["git", "-C", str(v10_clone), "rev-parse", "HEAD"], text=True).strip()
+        fail_lctl = subprocess.run(
+            [
+                "bash",
+                str(pub),
+                "--target-sha",
+                sha_fail,
+                "--releases-dir",
+                str(c2 / "releases-rel"),
+                "--plugins-dir",
+                str(p_dir),
+                "--sidecars-dir",
+                str(c2 / "sc"),
+                "--config-dir",
+                str(c2 / "cfg"),
+                "--launchagents-dir",
+                str(la_dir),
+            ],
+            env=self._env({"PATH": f"{fake_bin_dir}:{os.environ.get('PATH', '')}"}),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(fail_lctl.returncode, 0)
+        self.assertEqual(os.readlink(c2 / "releases-rel/current"), str((c2 / "releases-rel" / head_sha).resolve()))
+
+        # Rollback-v9 removes V10 plist because V9 had no plist originally (ISSUE-9)!
+        subprocess.run(
+            [
+                "bash",
+                str(pub),
+                "--rollback-v9",
+                "--releases-dir",
+                str(c2 / "releases-rel"),
+                "--plugins-dir",
+                str(p_dir),
+                "--sidecars-dir",
+                str(c2 / "sc"),
+                "--config-dir",
+                str(c2 / "cfg"),
+                "--launchagents-dir",
+                str(la_dir),
+                "--skip-launchctl",
+            ],
+            env=self._env(),
+            check=True,
+            capture_output=True,
+        )
+        self.assertFalse((la_dir / "com.gemini-codex.triage-mailer.plist").exists())
+        self.assertEqual(os.path.realpath(p_dir / "codex-blackbox"), str(v9_dir.resolve()))
 
 if __name__ == "__main__":
     unittest.main()

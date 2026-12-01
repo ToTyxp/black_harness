@@ -104,22 +104,29 @@ def _runs(directory):
     for name in _entries(directory, ".json"):
         run_id = name.removesuffix(".json")
         with _stream(directory, name) as stream:
+            mtime_ns = os.fstat(stream.fileno()).st_mtime_ns if stream else 0
             record = _object(stream.read()) if stream else None
         if record is None or record.get("run_id") != run_id:
             continue
         seen.add(run_id)
         last_evt = "batch_landed" if record.get("landed") else "run_active"
-        yield {
-            "run_id": run_id,
-            **_select(record, _RUN_FIELDS),
-            "goal": record.get("goal", ""),
-            "last_event": last_evt,
-            "updated_at": (record.get("landed") or {}).get("ts") or record.get("ts") or "",
-        }
+        yield (
+            str((record.get("landed") or {}).get("ts") or record.get("ts") or ""),
+            mtime_ns,
+            {
+                "run_id": run_id,
+                **_select(record, _RUN_FIELDS),
+                "goal": record.get("goal", ""),
+                "last_event": last_evt,
+                "updated_at": (record.get("landed") or {}).get("ts") or record.get("ts") or "",
+            },
+        )
     for name in _entries(directory, ".jsonl"):
         run_id = name.removesuffix(".jsonl")
         if run_id in seen:
             continue
+        with _stream(directory, name) as stream:
+            mtime_ns = os.fstat(stream.fileno()).st_mtime_ns if stream else 0
         records = _journal(directory, name)
         first = next(records, None)
         if first is None or first.get("type") != "run_created":
@@ -127,16 +134,20 @@ def _runs(directory):
         last = first
         for record in records:
             last = record
-        yield {"run_id": run_id, **_select(first, _RUN_FIELDS),
-               "last_event": last.get("type"), "updated_at": last.get("ts")}
+        yield (
+            str(last.get("ts") or ""),
+            mtime_ns,
+            {"run_id": run_id, **_select(first, _RUN_FIELDS), "last_event": last.get("type"), "updated_at": last.get("ts")},
+        )
 
 
 def _merges(directory):
     for name in _entries(directory, ".json"):
         with _stream(directory, name) as stream:
+            mtime_ns = os.fstat(stream.fileno()).st_mtime_ns if stream else 0
             record = _object(stream.read()) if stream else None
         if record is not None:
-            yield _select(record, _MERGE_FIELDS)
+            yield (str(record.get("merged_at") or ""), mtime_ns, _select(record, _MERGE_FIELDS))
 
 
 def _events(directory, repo_hashes, limit):
@@ -162,9 +173,9 @@ def _inspect_repo(common, limit):
             if bbx_dir is None:
                 return [], []
             with _directory("runs", bbx_dir) as directory:
-                runs = sorted(_runs(directory), key=lambda row: str(row.get("updated_at") or ""), reverse=True)
+                runs = [row for _, _, row in sorted(_runs(directory), key=lambda item: (item[0], item[1]), reverse=True)]
             with _directory("merges", bbx_dir) as directory:
-                merges = sorted(_merges(directory), key=lambda row: str(row.get("merged_at") or ""), reverse=True)
+                merges = [row for _, _, row in sorted(_merges(directory), key=lambda item: (item[0], item[1]), reverse=True)]
     return runs[:limit], merges[:limit]
 
 

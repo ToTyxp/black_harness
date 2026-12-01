@@ -62,11 +62,12 @@ class TurnConnection:
 
 
 class Pool:
-    def __init__(self, config: Path, identity: dict, proxy: dict[str, str], *, pid: int | None = None) -> None:
+    def __init__(self, config: Path, identity: dict, proxy: dict[str, str], *, pid: int | None = None, denied_paths: tuple[str, ...] = ()) -> None:
         self.config = config
         self.identity = identity
         self.proxy = proxy
         self.pid = pid
+        self.denied_paths = tuple(denied_paths)
         self.app = AppServer()
         self.turns = set()
         self.recent = {}
@@ -138,7 +139,7 @@ class Pool:
     async def serve(self, listen: PoolListener) -> None:
         state_path = self.config / STATE
         try:
-            home = prepare_home(self.config, self.proxy)
+            home = prepare_home(self.config, self.proxy, self.denied_paths)
             await self.app.start(self.identity["codex"], home, self.proxy)
             async with listen(self.session) as address:
                 write_private(state_path, encode({**address, "token": self.token}))
@@ -184,9 +185,15 @@ async def _serve_unix(pool: Pool) -> None:
 def main(args: list[str]) -> int:
     config, codex, snapshot_root, lock_fd = args
     try:
-        proxy = decode(sys.stdin.buffer.readline(MESSAGE_LIMIT + 1))
+        boot = decode(sys.stdin.buffer.readline(MESSAGE_LIMIT + 1))
+        if isinstance(boot.get("proxy"), dict):
+            proxy = boot["proxy"]
+            denied_paths = tuple(str(p) for p in (boot.get("denied_paths") or ()) if isinstance(p, str))
+        else:
+            proxy = boot
+            denied_paths = ()
         identity = {"codex": codex, "snapshot_root": snapshot_root, "proxy_digest": proxy_digest(proxy)}
-        asyncio.run(_serve_unix(Pool(Path(config), identity, proxy, pid=os.getpid())))
+        asyncio.run(_serve_unix(Pool(Path(config), identity, proxy, pid=os.getpid(), denied_paths=denied_paths)))
     except (OSError, ValueError, TimeoutError) as exc:
         print(str(exc) or type(exc).__name__, file=sys.stderr)
         return 1

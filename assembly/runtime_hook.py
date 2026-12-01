@@ -48,37 +48,60 @@ def decode_bbx_result_json(raw: str) -> tuple[dict[str, Any] | None, int | None]
     return None, exit_code
 
 
-def _extract_workspace(payload: Mapping[str, Any]) -> str:
+def _opt_str(payload: Mapping[str, Any], key: str) -> str:
+    value = payload.get(key)
+    if value is None:
+        return ""
+    if type(value) is not str:
+        raise ValueError(f"Field {key!r} must be a string when provided")
+    return value
+
+
+def _extract_workspace(payload: Mapping[str, Any], *, strict: bool = False) -> str:
     workspaces = payload.get("workspaces")
-    if isinstance(workspaces, list) and workspaces and isinstance(workspaces[0], str):
-        return workspaces[0]
+    if workspaces is not None:
+        if not isinstance(workspaces, list) or any(type(item) is not str for item in workspaces):
+            if strict:
+                raise ValueError("Field 'workspaces' must be a list of strings")
+            return ""
+        if workspaces:
+            return workspaces[0]
+    if strict:
+        return _opt_str(payload, "workspace")
     ws = payload.get("workspace")
-    return ws if isinstance(ws, str) else ""
+    return ws if type(ws) is str else ""
 
 
 def _build_host_request(payload: Mapping[str, Any]) -> HostToolRequest:
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, Mapping):
         raise ValueError("Missing toolCall object")
-    tool_name = str(tool_call.get("name") or "").strip()
-    if not tool_name:
-        raise ValueError("Missing toolCall.name")
+    raw_name = tool_call.get("name")
+    if type(raw_name) is not str or not raw_name.strip():
+        raise ValueError("Missing or non-string toolCall.name")
+    tool_name = raw_name.strip()
     raw_args = tool_call.get("args")
     if raw_args is None:
         args_map: Mapping[str, Any] = {}
     elif isinstance(raw_args, Mapping):
+        if any(type(k) is not str for k in raw_args.keys()):
+            raise ValueError("Malformed toolCall.args keys")
         args_map = raw_args
     else:
         raise ValueError("Malformed toolCall.args")
-    ws = _extract_workspace(payload)
+    ws = _extract_workspace(payload, strict=True)
+    cwd = _opt_str(payload, "cwd") or ws
+    transcript_path = _opt_str(payload, "transcriptPath")
+    last_user_input = _opt_str(payload, "lastUserInput")
+    conversation_id = _opt_str(payload, "conversationId")
     return HostToolRequest(
         tool_name=tool_name,
         args=args_map,
-        cwd=str(payload.get("cwd") or ws or ""),
+        cwd=cwd,
         workspace=ws,
-        transcript_path=str(payload.get("transcriptPath") or ""),
-        last_user_input=str(payload.get("lastUserInput") or ""),
-        conversation_id=str(payload.get("conversationId") or ""),
+        transcript_path=transcript_path,
+        last_user_input=last_user_input,
+        conversation_id=conversation_id,
     )
 
 
@@ -140,9 +163,9 @@ def handle_pre_tool_use(raw_stdin: str, rt: RuntimeContainer) -> dict[str, Any]:
         if verdict.reason:
             out["reason"] = verdict.reason
         return out
-    if verdict.action == "allow":
-        return {"decision": "allow"}
-    return {"decision": "ask"}
+    # Both explicit 'allow' and Slot-2 'abstain' let normal host policy proceed without extra prompts;
+    # only 'force_ask' escalates to host confirmation ('decision': 'ask').
+    return {"decision": "allow"}
 
 
 def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:

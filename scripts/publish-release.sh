@@ -2,168 +2,324 @@
 set -euo pipefail
 
 REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)"
-RELEASES_DIR="${BBX_RELEASES_DIR:-$HOME/.gemini-codex-runs/releases}"
-PLUGINS_DIR="${BBX_PLUGINS_DIR:-$HOME/.gemini/config/plugins}"
-SIDECARS_DIR="${BBX_SIDECARS_DIR:-$HOME/.gemini/config/sidecars}"
-CONFIG_DIR="${CODEX_BLACKBOX_CONFIG_DIR:-$HOME/.config/bbx-runtime}"
-LAUNCHAGENTS_DIR="${BBX_LAUNCHAGENTS_DIR:-$HOME/Library/LaunchAgents}"
-SKIP_LAUNCHCTL=0
-MODE="publish"
-TARGET_SHA=""
+exec python3 -B - "$REPO_ROOT" "$@" <<'PY_PUBLISH'
+from __future__ import annotations
 
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --target-sha) TARGET_SHA="$2"; shift 2 ;;
-    --releases-dir) RELEASES_DIR="$2"; shift 2 ;;
-    --plugins-dir) PLUGINS_DIR="$2"; shift 2 ;;
-    --sidecars-dir) SIDECARS_DIR="$2"; shift 2 ;;
-    --config-dir) CONFIG_DIR="$2"; shift 2 ;;
-    --launchagents-dir) LAUNCHAGENTS_DIR="$2"; shift 2 ;;
-    --skip-launchctl) SKIP_LAUNCHCTL=1; shift ;;
-    --rollback) MODE="rollback_v10"; TARGET_SHA="$2"; shift 2 ;;
-    --rollback-v9) MODE="rollback_v9"; shift ;;
-    *) echo "Unknown argument: $1" >&2; exit 2 ;;
-  esac
-done
-
-mkdir -p "$RELEASES_DIR" "$PLUGINS_DIR" "$CONFIG_DIR" "$LAUNCHAGENTS_DIR"
-
-atomic_symlink() {
-  local target="$1"
-  local link_path="$2"
-  local tmp_link="${link_path}.tmp.$$"
-  rm -f "$tmp_link"
-  ln -s "$target" "$tmp_link"
-  python3 -B -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp_link" "$link_path"
-}
-
-rebind_launchagent() {
-  local alerter_target="$1"
-  local plist_path="$LAUNCHAGENTS_DIR/com.gemini-codex.triage-mailer.plist"
-  PYTHONPATH="$REPO_ROOT" python3 -B - "$alerter_target" "$plist_path" <<'PY_PLIST'
-from pathlib import Path
-import sys
-from boxes.triage_alerter import render_launchd_plist
-
-alerter_path = Path(sys.argv[1])
-plist_out = Path(sys.argv[2])
-plist_out.parent.mkdir(parents=True, exist_ok=True)
-plist_out.write_bytes(render_launchd_plist(alerter_path))
-PY_PLIST
-  if [[ "$SKIP_LAUNCHCTL" -eq 0 ]] && command -v launchctl >/dev/null 2>&1; then
-    launchctl bootout "gui/$(id -u)" "$plist_path" >/dev/null 2>&1 || true
-    launchctl bootstrap "gui/$(id -u)" "$plist_path" >/dev/null 2>&1 || true
-  fi
-}
-
-if [[ "$MODE" == "rollback_v9" ]]; then
-  PRE_V10_FILE="$RELEASES_DIR/.pre-v10-target"
-  if [[ ! -f "$PRE_V10_FILE" ]]; then
-    echo "Missing V9 rollback record: $PRE_V10_FILE" >&2
-    exit 1
-  fi
-  V9_TARGET="$(cat "$PRE_V10_FILE")"
-  if [[ ! -d "$V9_TARGET" ]]; then
-    echo "Recorded V9 snapshot directory does not exist: $V9_TARGET" >&2
-    exit 1
-  fi
-  PYTHONPATH="$REPO_ROOT" CODEX_BLACKBOX_CONFIG_DIR="$CONFIG_DIR" python3 -B -c 'from boxes.codex_runner import CodexRunner; CodexRunner().drain_pool(15.0)' || true
-  rm -f "$PLUGINS_DIR/bbx-runtime" "$PLUGINS_DIR/bbx-conductor" "$PLUGINS_DIR/bbx-observer"
-  atomic_symlink "$V9_TARGET" "$PLUGINS_DIR/codex-blackbox"
-  if [[ -f "$RELEASES_DIR/.pre-v10-plist.bak" ]]; then
-    cp "$RELEASES_DIR/.pre-v10-plist.bak" "$LAUNCHAGENTS_DIR/com.gemini-codex.triage-mailer.plist"
-    if [[ "$SKIP_LAUNCHCTL" -eq 0 ]] && command -v launchctl >/dev/null 2>&1; then
-      launchctl bootout "gui/$(id -u)" "$LAUNCHAGENTS_DIR/com.gemini-codex.triage-mailer.plist" >/dev/null 2>&1 || true
-      launchctl bootstrap "gui/$(id -u)" "$LAUNCHAGENTS_DIR/com.gemini-codex.triage-mailer.plist" >/dev/null 2>&1 || true
-    fi
-  fi
-  if [[ -d "$SIDECARS_DIR/.retired-bbx-retry-attribution" && ! -e "$SIDECARS_DIR/bbx-retry-attribution" ]]; then
-    mv "$SIDECARS_DIR/.retired-bbx-retry-attribution" "$SIDECARS_DIR/bbx-retry-attribution"
-  fi
-  echo "{\"ok\":true,\"mode\":\"rollback-v9\",\"restored\":\"$V9_TARGET\"}"
-  exit 0
-fi
-
-if [[ "$MODE" == "publish" ]]; then
-  if [[ -z "$TARGET_SHA" ]]; then
-    BRANCH="$(git -C "$REPO_ROOT" symbolic-ref -q --short HEAD || true)"
-    if [[ "$BRANCH" != "main" ]]; then
-      echo "Refusing unpinned publish outside main branch (current: ${BRANCH:-detached}); pass --target-sha for snapshot rehearsal" >&2
-      exit 1
-    fi
-    if [[ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]]; then
-      echo "Refusing publish from dirty working tree" >&2
-      exit 1
-    fi
-    TARGET_SHA="$(git -C "$REPO_ROOT" rev-parse --verify HEAD)"
-  fi
-  PYTHONPATH="$REPO_ROOT" python3 -B "$REPO_ROOT/assembly/build_release.py" \
-    --repo "$REPO_ROOT" --releases-dir "$RELEASES_DIR" --target-sha "$TARGET_SHA" >/dev/null
-else
-  PYTHONPATH="$REPO_ROOT" python3 -B "$REPO_ROOT/assembly/build_release.py" \
-    --repo "$REPO_ROOT" --releases-dir "$RELEASES_DIR" --target-sha "$TARGET_SHA" --verify-only >/dev/null
-fi
-
-SNAP_DIR="$RELEASES_DIR/$TARGET_SHA"
-CURRENT_LINK="$RELEASES_DIR/current"
-
-if [[ -L "$PLUGINS_DIR/codex-blackbox" && ! -f "$RELEASES_DIR/.pre-v10-target" ]]; then
-  python3 -B -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$PLUGINS_DIR/codex-blackbox" > "$RELEASES_DIR/.pre-v10-target"
-  if [[ -f "$LAUNCHAGENTS_DIR/com.gemini-codex.triage-mailer.plist" ]]; then
-    cp "$LAUNCHAGENTS_DIR/com.gemini-codex.triage-mailer.plist" "$RELEASES_DIR/.pre-v10-plist.bak"
-  fi
-fi
-
-# Drain active pool under launch lock, swap releases/current atomically, and RELEASE lock BEFORE smoke checks.
-PYTHONPATH="$REPO_ROOT" python3 -B - "$CONFIG_DIR" "$SNAP_DIR" "$CURRENT_LINK" "$PLUGINS_DIR" "$SIDECARS_DIR" <<'PY_SWAP'
+import argparse
 import fcntl
+import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
+from typing import Any
 
+REPO_ROOT = Path(sys.argv[1]).resolve()
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from assembly.build_release import build_release_snapshot, validate_release_snapshot
 from boxes.codex_runner import CodexRunner
+from boxes.codex_runner.transport import LAUNCH_LOCK
+from boxes.triage_alerter import render_launchd_plist
+from boxes.triage_alerter.launchd import LAUNCHD_LABEL
+from vocab import BbxError
 
-cfg_dir, snap_dir, current_link, plugins_dir, sidecars_dir = [Path(p) for p in sys.argv[1:6]]
-cfg_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-CodexRunner(config_dir=cfg_dir).drain_pool(15.0)
+PLUGIN_BUNDLES = ("bbx-runtime", "bbx-conductor", "bbx-observer")
 
-lock_path = cfg_dir / ".pool-launch.lock"
-fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-try:
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    tmp_current = current_link.parent / f".current.tmp.{os.getpid()}"
-    tmp_current.unlink(missing_ok=True)
-    os.symlink(str(snap_dir), tmp_current)
-    os.replace(tmp_current, current_link)
 
-    for bundle in ("bbx-runtime", "bbx-conductor", "bbx-observer"):
-        link = plugins_dir / bundle
-        target = current_link / bundle
-        tmp = plugins_dir / f".{bundle}.tmp.{os.getpid()}"
-        tmp.unlink(missing_ok=True)
-        os.symlink(str(target), tmp)
-        os.replace(tmp, link)
+def _canon_dir(raw: str) -> Path:
+    path = Path(raw).expanduser()
+    path.mkdir(parents=True, exist_ok=True)
+    return path.resolve()
 
-    old_v9 = plugins_dir / "codex-blackbox"
-    if old_v9.is_symlink():
-        old_v9.unlink()
 
-    legacy_sidecar = sidecars_dir / "bbx-retry-attribution"
-    retired_sidecar = sidecars_dir / ".retired-bbx-retry-attribution"
-    if legacy_sidecar.exists() and not retired_sidecar.exists():
-        legacy_sidecar.rename(retired_sidecar)
-finally:
-    fcntl.flock(fd, fcntl.LOCK_UN)
-    os.close(fd)
-PY_SWAP
+def _atomic_symlink(target: str, link_path: Path) -> None:
+    tmp = link_path.parent / f".{link_path.name}.tmp.{os.getpid()}"
+    tmp.unlink(missing_ok=True)
+    os.symlink(target, tmp)
+    os.replace(tmp, link_path)
 
-rebind_launchagent "$CURRENT_LINK/triage-alerter/alerter.py"
 
-SMOKE_LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bbx-smoke-logs.XXXXXX")"
-trap 'rm -rf "$SMOKE_LOG_DIR"' EXIT
-BBX_LOG_DIR="$SMOKE_LOG_DIR" CODEX_BLACKBOX_CONFIG_DIR="$CONFIG_DIR" \
-  python3 -B "$PLUGINS_DIR/bbx-runtime/bin/bbx" status --pool >/dev/null
-printf '{}' | BBX_LOG_DIR="$SMOKE_LOG_DIR" CODEX_BLACKBOX_CONFIG_DIR="$CONFIG_DIR" \
-  python3 -B "$PLUGINS_DIR/bbx-runtime/runtime/runtime_hook.py" --event Stop >/dev/null
+def _read_symlink_or_none(path: Path) -> str | None:
+    return os.readlink(path) if path.is_symlink() else None
 
-echo "{\"ok\":true,\"mode\":\"$MODE\",\"target_sha\":\"$TARGET_SHA\",\"current\":\"$CURRENT_LINK\"}"
+
+def _capture_host_state(releases_dir: Path, plugins_dir: Path, sidecars_dir: Path, plist_path: Path) -> dict[str, Any]:
+    return {
+        "current": _read_symlink_or_none(releases_dir / "current"),
+        "plugins": {name: _read_symlink_or_none(plugins_dir / name) for name in (*PLUGIN_BUNDLES, "codex-blackbox")},
+        "plist_exists": plist_path.is_file(),
+        "plist_bytes": plist_path.read_bytes() if plist_path.is_file() else None,
+        "retry_active": (sidecars_dir / "bbx-retry-attribution").exists(),
+        "retry_retired": (sidecars_dir / ".retired-bbx-retry-attribution").exists(),
+    }
+
+
+def _restore_host_state(
+    prev: dict[str, Any],
+    releases_dir: Path,
+    plugins_dir: Path,
+    sidecars_dir: Path,
+    plist_path: Path,
+    *,
+    skip_launchctl: bool,
+) -> None:
+    current = releases_dir / "current"
+    if prev["current"] is not None:
+        _atomic_symlink(prev["current"], current)
+    elif current.is_symlink():
+        current.unlink(missing_ok=True)
+
+    for name, target in prev["plugins"].items():
+        link = plugins_dir / name
+        if target is not None:
+            _atomic_symlink(target, link)
+        elif link.is_symlink():
+            link.unlink(missing_ok=True)
+
+    active_sc = sidecars_dir / "bbx-retry-attribution"
+    retired_sc = sidecars_dir / ".retired-bbx-retry-attribution"
+    if prev["retry_active"] and not active_sc.exists() and retired_sc.exists():
+        retired_sc.rename(active_sc)
+    elif not prev["retry_active"] and active_sc.exists() and not retired_sc.exists():
+        active_sc.rename(retired_sc)
+
+    if prev["plist_exists"] and prev["plist_bytes"] is not None:
+        plist_path.write_bytes(prev["plist_bytes"])
+        if not skip_launchctl and shutil.which("launchctl"):
+            domain = f"gui/{os.getuid()}"
+            subprocess.run(["launchctl", "bootout", domain, str(plist_path)], capture_output=True)
+            subprocess.run(["launchctl", "bootstrap", domain, str(plist_path)], capture_output=True)
+    else:
+        if not skip_launchctl and shutil.which("launchctl") and plist_path.exists():
+            subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}", str(plist_path)], capture_output=True)
+        plist_path.unlink(missing_ok=True)
+
+
+def _apply_launchctl(plist_path: Path, *, skip_launchctl: bool) -> None:
+    if skip_launchctl:
+        return
+    launchctl = shutil.which("launchctl")
+    if not launchctl:
+        return
+    domain = f"gui/{os.getuid()}"
+    # bootout may return non-zero when the service was not previously loaded; ignore initial absence.
+    subprocess.run([launchctl, "bootout", domain, str(plist_path)], capture_output=True)
+    boot = subprocess.run([launchctl, "bootstrap", domain, str(plist_path)], capture_output=True, text=True)
+    if boot.returncode != 0:
+        detail = (boot.stderr or boot.stdout or "").strip()
+        raise RuntimeError(f"launchctl bootstrap failed for {LAUNCHD_LABEL} (rc={boot.returncode}): {detail}")
+
+
+def _unload_launchctl(plist_path: Path, *, skip_launchctl: bool) -> None:
+    if skip_launchctl:
+        return
+    launchctl = shutil.which("launchctl")
+    if launchctl and plist_path.exists():
+        subprocess.run([launchctl, "bootout", f"gui/{os.getuid()}", str(plist_path)], capture_output=True)
+
+
+def _drain_under_launch_lock(cfg_dir: Path, swap_fn: Any) -> None:
+    cfg_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = cfg_dir / LAUNCH_LOCK
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if not CodexRunner(config_dir=cfg_dir).drain_pool(15.0):
+            raise RuntimeError("Codex pool failed to drain within timeout; aborting pointer switch")
+        swap_fn()
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _run_smoke_checks(plugins_dir: Path, cfg_dir: Path) -> None:
+    smoke_base = os.environ.get("BBX_SMOKE_TMPDIR") or None
+    with TemporaryDirectory(prefix="bbx-smoke-logs-", dir=smoke_base) as smoke_logs:
+        env = dict(os.environ)
+        env["BBX_LOG_DIR"] = smoke_logs
+        env["CODEX_BLACKBOX_LOG_DIR"] = smoke_logs
+        env["CODEX_BLACKBOX_CONFIG_DIR"] = str(cfg_dir)
+        bbx_bin = plugins_dir / "bbx-runtime" / "bin" / "bbx"
+        hook_bin = plugins_dir / "bbx-runtime" / "runtime" / "runtime_hook.py"
+        subprocess.run([sys.executable, "-B", str(bbx_bin), "status", "--pool"], env=env, check=True, capture_output=True)
+        subprocess.run(
+            [sys.executable, "-B", str(hook_bin), "--event", "Stop"],
+            input="{}",
+            text=True,
+            env=env,
+            check=True,
+            capture_output=True,
+        )
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Atomic single-pointer publisher and rollback tool for BBX V10")
+    parser.add_argument("--target-sha", default="")
+    parser.add_argument("--releases-dir", default=os.environ.get("BBX_RELEASES_DIR") or "~/.gemini-codex-runs/releases")
+    parser.add_argument("--plugins-dir", default=os.environ.get("BBX_PLUGINS_DIR") or "~/.gemini/config/plugins")
+    parser.add_argument("--sidecars-dir", default=os.environ.get("BBX_SIDECARS_DIR") or "~/.gemini/config/sidecars")
+    parser.add_argument("--config-dir", default=os.environ.get("CODEX_BLACKBOX_CONFIG_DIR") or "~/.config/bbx-runtime")
+    parser.add_argument("--launchagents-dir", default=os.environ.get("BBX_LAUNCHAGENTS_DIR") or "~/Library/LaunchAgents")
+    parser.add_argument("--skip-launchctl", action="store_true")
+    parser.add_argument("--rollback", default="")
+    parser.add_argument("--rollback-v9", action="store_true")
+    args = parser.parse_args(argv)
+
+    releases_dir = _canon_dir(args.releases_dir)
+    plugins_dir = _canon_dir(args.plugins_dir)
+    sidecars_dir = _canon_dir(args.sidecars_dir)
+    cfg_dir = _canon_dir(args.config_dir)
+    launchagents_dir = _canon_dir(args.launchagents_dir)
+    plist_path = launchagents_dir / f"{LAUNCHD_LABEL}.plist"
+    pre_v10_meta_path = releases_dir / ".pre-v10-state.json"
+    pre_v10_target_file = releases_dir / ".pre-v10-target"
+
+    if args.rollback_v9:
+        if not pre_v10_target_file.is_file():
+            print(f"Missing V9 rollback record: {pre_v10_target_file}", file=sys.stderr)
+            return 1
+        v9_target = Path(pre_v10_target_file.read_text(encoding="utf-8").strip())
+        if not v9_target.is_dir():
+            print(f"Recorded V9 snapshot directory does not exist: {v9_target}", file=sys.stderr)
+            return 1
+        meta: dict[str, Any] = {}
+        if pre_v10_meta_path.is_file():
+            meta = json.loads(pre_v10_meta_path.read_text(encoding="utf-8"))
+
+        def _swap_to_v9() -> None:
+            for bundle in PLUGIN_BUNDLES:
+                (plugins_dir / bundle).unlink(missing_ok=True)
+            _atomic_symlink(str(v9_target), plugins_dir / "codex-blackbox")
+            retired = sidecars_dir / ".retired-bbx-retry-attribution"
+            active = sidecars_dir / "bbx-retry-attribution"
+            if retired.exists() and not active.exists():
+                retired.rename(active)
+
+        try:
+            _drain_under_launch_lock(cfg_dir, _swap_to_v9)
+            bak_plist = releases_dir / ".pre-v10-plist.bak"
+            if meta.get("had_plist", bak_plist.is_file()) and bak_plist.is_file():
+                shutil.copyfile(bak_plist, plist_path)
+                _apply_launchctl(plist_path, skip_launchctl=args.skip_launchctl)
+            else:
+                _unload_launchctl(plist_path, skip_launchctl=args.skip_launchctl)
+                plist_path.unlink(missing_ok=True)
+        except Exception as exc:
+            print(f"rollback-v9 failed: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({"ok": True, "mode": "rollback-v9", "restored": str(v9_target)}))
+        return 0
+
+    mode = "rollback_v10" if args.rollback else "publish"
+    target_sha = args.rollback or args.target_sha
+    try:
+        if mode == "publish":
+            if not target_sha:
+                branch = subprocess.run(
+                    ["git", "-C", str(REPO_ROOT), "symbolic-ref", "-q", "--short", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+                if branch != "main":
+                    raise RuntimeError(
+                        f"Refusing unpinned publish outside main branch (current: {branch or 'detached'}); pass --target-sha"
+                    )
+                dirty = subprocess.run(
+                    ["git", "-C", str(REPO_ROOT), "status", "--porcelain"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+                if dirty:
+                    raise RuntimeError("Refusing publish from dirty working tree")
+                target_sha = subprocess.run(
+                    ["git", "-C", str(REPO_ROOT), "rev-parse", "--verify", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+            snap_dir = build_release_snapshot(REPO_ROOT, releases_dir, target_sha, from_git=True)
+        else:
+            snap_dir = releases_dir / target_sha.lower()
+            validate_release_snapshot(snap_dir)
+    except Exception as exc:
+        print(f"Release preparation failed: {exc}", file=sys.stderr)
+        return 1
+
+    current_link = releases_dir / "current"
+    plist_bytes = render_launchd_plist(current_link / "triage-alerter" / "alerter.py")
+    prev_state = _capture_host_state(releases_dir, plugins_dir, sidecars_dir, plist_path)
+
+    # Record V9 cutover baseline once when migrating from codex-blackbox symlink
+    v9_link = plugins_dir / "codex-blackbox"
+    if v9_link.is_symlink() and not pre_v10_target_file.exists():
+        resolved_v9 = str(v9_link.resolve())
+        pre_v10_target_file.write_text(resolved_v9 + "\n", encoding="utf-8")
+        had_plist = plist_path.is_file()
+        if had_plist:
+            shutil.copyfile(plist_path, releases_dir / ".pre-v10-plist.bak")
+        pre_v10_meta_path.write_text(
+            json.dumps(
+                {
+                    "v9_target": resolved_v9,
+                    "had_plist": had_plist,
+                    "had_retry_sidecar": (sidecars_dir / "bbx-retry-attribution").exists(),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    def _swap_pointers() -> None:
+        _atomic_symlink(str(snap_dir), current_link)
+        for bundle in PLUGIN_BUNDLES:
+            _atomic_symlink(str(current_link / bundle), plugins_dir / bundle)
+        if v9_link.is_symlink():
+            v9_link.unlink()
+        legacy_sc = sidecars_dir / "bbx-retry-attribution"
+        retired_sc = sidecars_dir / ".retired-bbx-retry-attribution"
+        if legacy_sc.exists() and not retired_sc.exists():
+            legacy_sc.rename(retired_sc)
+
+    swapped = False
+    try:
+        _drain_under_launch_lock(cfg_dir, _swap_pointers)
+        swapped = True
+        # Note: .pool-launch.lock is NOW RELEASED before LaunchAgent bootstrap & smoke verification!
+        plist_path.write_bytes(plist_bytes)
+        _apply_launchctl(plist_path, skip_launchctl=args.skip_launchctl)
+        _run_smoke_checks(plugins_dir, cfg_dir)
+    except Exception as exc:
+        if swapped:
+            _restore_host_state(
+                prev_state,
+                releases_dir,
+                plugins_dir,
+                sidecars_dir,
+                plist_path,
+                skip_launchctl=args.skip_launchctl,
+            )
+        print(f"Release cutover failed (rolled back): {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "mode": mode,
+                "target_sha": snap_dir.name,
+                "current": str(current_link),
+            }
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[2:]))
+PY_PUBLISH

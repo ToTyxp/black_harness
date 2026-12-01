@@ -17,6 +17,7 @@ from .wire import MESSAGE_LIMIT, PoolProtocolError, decode, encode, read_state
 
 CONTROL_TIMEOUT = 2.0
 LOCK = "pool.lock"
+LAUNCH_LOCK = ".pool-launch.lock"
 SOCKET_NAME = "pool.sock"
 SOCKET_PREFIX = "bbx-runner-"
 SHORT_SOCKET_ROOT = Path("/tmp")
@@ -26,7 +27,7 @@ PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 class PoolTransport(Protocol):
     """Start a pool and connect to the endpoint advertised in its private state."""
 
-    def launch(self, config: Path, lock: int, identity: dict, proxy: dict[str, str], deadline: float) -> None:
+    def launch(self, config: Path, lock: int, identity: dict, proxy: dict[str, str], deadline: float, denied_paths: tuple[str, ...] = ()) -> None:
         """Return with a ready pool that holds its own reference to the borrowed lock."""
         ...
 
@@ -98,7 +99,7 @@ class UnixPoolTransport:
             raise
         return conn
 
-    def launch(self, config: Path, lock: int, identity: dict, proxy: dict[str, str], deadline: float) -> None:
+    def launch(self, config: Path, lock: int, identity: dict, proxy: dict[str, str], deadline: float, denied_paths: tuple[str, ...] = ()) -> None:
         process = subprocess.Popen(
             [sys.executable, "-B", "-m", "boxes.codex_runner.daemon", str(config),
              identity["codex"], identity["snapshot_root"], str(lock)],
@@ -109,7 +110,7 @@ class UnixPoolTransport:
         try:
             with process.stdin:
                 with suppress(BrokenPipeError):
-                    process.stdin.write(encode(proxy))
+                    process.stdin.write(encode({"proxy": proxy, "denied_paths": list(denied_paths)} if denied_paths else proxy))
             while time.monotonic() < deadline:
                 if (code := process.poll()) is not None:
                     detail = process.stderr.read(2048).decode(errors="replace").strip()

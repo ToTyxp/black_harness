@@ -77,6 +77,7 @@ def build_runtime(
         approval_handler=guard.evaluate_rpc_approval,
         config_dir=cfg,
         snapshot_root=root_marker,
+        seatbelt_denied_paths=guard.worker_seatbelt_denied_paths,
     )
 
     def logged_worker_turn(req: TurnRequest) -> TurnResult:

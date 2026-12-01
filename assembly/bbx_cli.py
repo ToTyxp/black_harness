@@ -86,10 +86,12 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
                 expect_round=expect_round,
             )
         )
-        turn = res.get("turn") if isinstance(res.get("turn"), Mapping) else {}
-        if turn.get("preflight_event_id") and "preflight_event_id" not in res:
-            res["preflight_event_id"] = turn["preflight_event_id"]
         ok = bool(res.get("ok", False))
+        turn = res.get("turn") if isinstance(res.get("turn"), Mapping) else {}
+        # Deduplicate PostToolUse only when the CLI outcome matches the worker turn outcome;
+        # if worker succeeded (turn.ok) and downstream verify_cmd/stage failed (not ok), keep PostToolUse distinct.
+        if turn.get("preflight_event_id") and "preflight_event_id" not in res and (ok == bool(turn.get("ok"))):
+            res["preflight_event_id"] = turn["preflight_event_id"]
         return {"ok": ok, **res}, (0 if ok else 1)
 
     def h_reverify(args: Any) -> tuple[dict[str, Any], int]:

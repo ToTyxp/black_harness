@@ -88,8 +88,10 @@ def _prompt(run, item, attempt, note, findings):
 
 def _turn_data(turn):
     return {"ok": turn.ok, "exit_code": turn.exit_code, "session_id": turn.session_id,
-            "worker_state": turn.worker_state, "summary": turn.summary, "assumptions": list(turn.assumptions),
-            "phase": turn.phase, "reason": turn.reason, "detail": turn.detail}
+            "worker_state": turn.worker_state, "summary": turn.summary,
+            "assumptions": list(turn.assumptions), "phase": turn.phase,
+            "reason": turn.reason, "detail": turn.detail,
+            "preflight_event_id": turn.preflight_event_id}
 
 
 class SliceRounds:
@@ -207,6 +209,9 @@ class SliceRounds:
                 try:
                     result.update(self.stage(repo, state, run_id, sid))
                 except BbxError as exc:
+                    result["ok"] = False
+                    result["staged"] = False
+                    result["reason"] = exc.code
                     result["stage_error"] = exc.to_payload()
             return {"run_id": run_id, "slice_id": sid, **result}
 
