@@ -5,18 +5,24 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from scripts.checks.ratchet import Finding, fingerprint, python_fingerprint, verify_inventory
 from scripts.gen_cli_reference import BEGIN, END
+from scripts import simplification_patrol as patrol
 from guards.bbx_cli_spec import BBX_SUBCOMMANDS
 
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKS = ROOT / "scripts/checks"
+SCAFFOLD = ROOT / "plugin/scripts/init_repo_hygiene.py"
+PATROL = ROOT / "scripts/simplification_patrol.py"
 ARCHIVE = ".agents/notes/archived/process/2026-12-01-first.md"
 NOTE = ".agents/notes/implemented/feature/2026-12-01-first.md"
 BASELINE = "scripts/checks/baselines/example.baseline.json"
@@ -26,7 +32,9 @@ REPORT = "docs/postmortem/0001-first.md"
 
 class RepositoryTest(unittest.TestCase):
     def setUp(self):
-        temp = self.enterContext(TemporaryDirectory())
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        temp = temporary.name
         self.repo = Path(temp).resolve() / "repo"
         self.repo.mkdir()
 
@@ -111,7 +119,8 @@ class GuardTests(RepositoryTest):
         self.write("plugin/tests/test_service.py", "from unittest.mock import patch\n")
         script = "check_no_test_backdoors"
         self.assertEqual(self.gate(script).returncode, 0)
-        self.write(file, "# comment\nfrom unittest import mock\nflag = 'PYTEST_CURRENT_TEST'\ndef is_testing(): pass\n")
+        self.write(file, "# comment\nfrom unittest import (TestCase, mock)\n"
+                         "flag = 'PYTEST_CURRENT_TEST'\ndef is_testing(): pass\n")
         result = self.gate(script)
         for line in (2, 3, 4):
             self.assert_finding(result, file, line, "no-test-backdoors", "inject test doubles")
@@ -119,7 +128,7 @@ class GuardTests(RepositoryTest):
     def test_ssot_gate_rejects_definitions_outside_guards(self):
         self.write("plugin/guards/policy.py", "CREDENTIAL_ROOTS = ('sample',)\n")
         file = "plugin/scripts/service.py"
-        self.write(file, "from guards.policy import CREDENTIAL_ROOTS\n")
+        self.write(file, "from guards.policy import CREDENTIAL_ROOTS as ROOTS\nCREDENTIAL_ROOTS = ROOTS\n")
         self.assertEqual(self.gate("check_guard_ssot").returncode, 0)
         self.write(file, "# comment\nCREDENTIAL_ROOTS: tuple = ('sample',)\nRELEASE_RULE_FILES = ('RULE.md',)\n")
         result = self.gate("check_guard_ssot")
@@ -150,7 +159,8 @@ class DocsTests(RepositoryTest):
         self.write(ARCHIVE, "# Note\n\nStatus: archived\n\n## Alternatives considered\n\n"
                            "The old provenance note [had broken links](absent.md)\nand wrapped prose.\n")
         self.write(REPORT, "# Incident\n\n## Executive summary\n\nThe check missed a fallback.\n\n"
-                           "## Guardrails\n\n[Regression](../../tests/test_guard.py#case)\n")
+                           "## Guardrails\n\n[Regression][check].\n\n"
+                           "## Follow-up\n\n[check]: ../../tests/test_guard.py#case\n")
         self.assertFalse((self.repo / ".git").exists())
         result = self.fast()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -213,3 +223,196 @@ class GeneratorTests(RepositoryTest):
         for name in BBX_SUBCOMMANDS:
             self.assertIn(f"| \x60{name}\x60 |", content)
         self.assertEqual(self.command(*command, "--check").returncode, 0)
+
+
+class ScaffoldTests(RepositoryTest):
+    def scaffold(self, repo):
+        env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(self.repo.parent)}
+        return self.command(sys.executable, "-B", SCAFFOLD, "--repo", repo, env=env)
+
+    def test_creates_standalone_make_checks_and_relative_agent_link(self):
+        self.write("README.md", "# Existing project\n")
+        result = self.scaffold(self.repo)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.repo / "README.md").read_text(), "# Existing project\n")
+        self.assertEqual(os.readlink(self.repo / "CLAUDE.md"), "AGENTS.md")
+        for file in ("AGENTS.md", "README.md", "docs/architecture.md", ".agents/notes/README.md",
+                     "docs/postmortem/README.md", "doc-budgets.json", "Makefile", "scripts/checks/check_docs.py"):
+            self.assertTrue((self.repo / file).is_file(), file)
+        for file in ("TODO.md", "IDEAS.md", "LEARNINGS.md"):
+            self.write(file, "local only\n")
+            self.assertIn("info/exclude", self.git("check-ignore", "-v", file))
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.com")
+        archived = self.write(ARCHIVE, "old note\n")
+        base = self.commit()
+        result = self.scaffold(self.repo)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(patrol.cursor.read_hygiene_state(self.repo)["last_scanned_main_sha"], base)
+        result = self.command("make", "check", f"BASE_SHA={base}", f"PYTHON={sys.executable}")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        archived.unlink()
+        result = self.command("make", "check", f"BASE_SHA={base}", f"PYTHON={sys.executable}")
+        self.assert_finding(result, ARCHIVE, 1, "archived-notes", "restore")
+
+    def test_linked_worktree_uses_common_cursor_and_exclude_without_overwriting_files(self):
+        self.init_git()
+        base = self.commit()
+        linked = self.repo.parent / "linked"
+        self.git("worktree", "add", "-b", "feature", str(linked))
+        exclude = self.repo / ".git/info/exclude"
+        exclude.write_text("# existing exclude without newline")
+        result = self.scaffold(linked)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(patrol.cursor.state_path(linked), patrol.cursor.state_path(self.repo))
+        self.assertEqual(patrol.cursor.read_hygiene_state(linked)["last_scanned_main_sha"], base)
+        self.assertEqual(exclude.read_text(), "# existing exclude without newline\n/TODO.md\n/IDEAS.md\n/LEARNINGS.md\n")
+        state = patrol.cursor.state_path(linked).read_bytes()
+        (linked / "AGENTS.md").write_text("# Owned instructions\n")
+        result = self.scaffold(linked)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((linked / "AGENTS.md").read_text(), "# Owned instructions\n")
+        self.assertEqual(patrol.cursor.state_path(linked).read_bytes(), state)
+        self.assertEqual(exclude.read_text().count("/TODO.md"), 1)
+
+    def test_refuses_symbolic_link_scaffold_directory(self):
+        self.init_git()
+        outside = self.repo.parent / "external"
+        outside.mkdir()
+        (self.repo / "docs").symlink_to(outside, target_is_directory=True)
+        result = self.scaffold(self.repo)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("uses a symbolic link", result.stderr)
+        self.assertEqual(list(outside.iterdir()), [])
+
+
+class PatrolTests(RepositoryTest):
+    def state(self, **entries):
+        return self.write_json("workspace_state.json", {"workspaces": entries or {str(self.repo): {"paused": False}}})
+
+    def seed(self):
+        self.init_git()
+        base = self.commit()
+        patrol.cursor.ensure_cursor_initialized(self.repo)
+        return base
+
+    def run_patrol(self, state):
+        result = self.command(sys.executable, "-B", PATROL, "--run-once", "--workspace-state", state)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_below_threshold_and_same_sha_skip_scan_and_paused_repositories_skip_cursor(self):
+        base = self.seed()
+        paused = self.repo.parent / "paused"
+        state = self.state(**{str(self.repo): {}, str(paused): {"mode": "paused"}})
+        for _ in range(9):
+            self.commit()
+        with patch.object(patrol.cursor, "check_simplification_due",
+                          wraps=patrol.cursor.check_simplification_due) as due, patch.object(patrol, "_scan") as scan:
+            self.assertEqual(patrol.run_once(state, with_review=True), [])
+            due.assert_called_once_with(self.repo)
+            scan.assert_not_called()
+        self.assertFalse(patrol.cursor.report_path(self.repo).exists())
+        self.assertEqual(patrol.cursor.read_hygiene_state(self.repo)["last_scanned_main_sha"], base)
+        patrol.cursor.record_scanned(self.repo, self.git("rev-parse", "HEAD"))
+        with patch.object(patrol, "_scan") as scan:
+            self.assertEqual(patrol.run_once(state, with_review=True), [])
+            scan.assert_not_called()
+
+    def test_due_report_reads_main_only_and_records_python_candidates_and_missing_knip(self):
+        self.seed()
+        self.write_json("plugin/sidecar.json", {"command": "python3", "args": ["entry.py"]})
+        self.write("plugin/entry.py", "def host_export():\n    pass\n")
+        self.write("api.py", "def _unused():\n    return 1\n\ndef test_used():\n    return 2\n")
+        self.write("orphan.py", "VALUE = 1\n")
+        self.write("worker.js", "export const run = () => 1;\n")
+        self.write("tests/test_api.py", "from api import test_used\nfrom plugin.entry import host_export\n")
+        for _ in range(9):
+            self.commit()
+        head = self.commit()
+        self.write("api.py", "def dirty_only():\n    pass\n")
+        self.write("untracked.py", "def _untracked():\n    pass\n")
+        self.git("switch", "-c", "feature")
+        self.commit("Change feature only")
+        state = self.state()
+        self.run_patrol(state)
+        report_path = patrol.cursor.report_path(self.repo)
+        report = report_path.read_text()
+        self.assertEqual(stat.S_IMODE(report_path.stat().st_mode), 0o600)
+        self.assertIn(f"Main commit: {head}", report)
+        self.assertIn("First-parent commits since scan: 10", report)
+        self.assertIn("api.py:1 · unreferenced private function _unused", report)
+        self.assertIn("api.py:4 · export test_used is referenced only by tests", report)
+        self.assertIn("orphan.py:1 · no module consumer found", report)
+        self.assertNotIn("plugin/entry.py", report)
+        self.assertNotIn("dirty_only", report)
+        self.assertNotIn("untracked.py", report)
+        self.assertIn("缺证 · JavaScript: local node_modules/.bin/knip is unavailable", report)
+        markers = patrol.cursor.read_hygiene_state(self.repo)
+        self.assertEqual(markers["last_scanned_main_sha"], head)
+        self.assertEqual(markers["last_report_sha"], head)
+        before = report_path.stat().st_ino
+        self.run_patrol(state)
+        self.assertEqual(report_path.stat().st_ino, before)
+
+    def test_knip_findings_are_reconciled_with_sidecar_html_and_framework_routes(self):
+        self.seed()
+        self.write_json("package.json", {"dependencies": {"next": "fixture"}})
+        self.write_json("plugin/sidecar.json", {"command": "node", "args": ["main.mjs"]})
+        self.write("plugin/main.mjs", "app.page('/', () => readFileSync(join(directory, 'view.html')));\n")
+        self.write("plugin/view.html", '<script type="module" src="client.js"></script>\n')
+        self.write("plugin/client.js", "export const loadedByHtml = true;\n")
+        self.write("app/dashboard/page.ts", "export const page = true;\n")
+        self.write("obsolete.js", "export const unused = true;\n")
+        for _ in range(10):
+            self.commit()
+        report = {"files": ["plugin/main.mjs", "plugin/client.js", "app/dashboard/page.ts", "obsolete.js"],
+                  "issues": [{"file": "plugin/client.js", "exports": [{"name": "loadedByHtml", "line": 1}]},
+                             {"file": "obsolete.js", "exports": [{"name": "unused", "line": 1}]}]}
+        knip = self.write("node_modules/.bin/knip",
+                          "#!/bin/sh\n[ ! -e .git ] && [ ! -e dirty.txt ] || exit 23\n"
+                          + "printf '%s\\n' '" + json.dumps(report) + "'\n")
+        knip.chmod(0o700)
+        self.write("dirty.txt", "not in the archive\n")
+        self.run_patrol(self.state())
+        content = patrol.cursor.report_path(self.repo).read_text()
+        self.assertIn("obsolete.js:1 · Knip found no module consumer", content)
+        self.assertIn("obsolete.js:1 · Knip found no consumer for export unused", content)
+        for used in ("plugin/main.mjs", "plugin/client.js", "app/dashboard/page.ts", "缺证"):
+            self.assertNotIn(used, content)
+
+    def test_optional_review_requires_warm_pool_and_discards_outputs_with_warning(self):
+        scratch = self.repo.parent
+        tree = self.repo
+        warm = {"ok": True, "health": {"cli": True, "proxy": True},
+                "pool": {"running": True, "stopping": False}}
+        with patch.object(patrol, "_bbx_json", return_value={}) as invoke:
+            self.assertEqual(patrol._review_clean_snapshot(tree, scratch, "report"), "")
+            invoke.assert_called_once_with("probe", timeout=15)
+
+        def result(*args, **kwargs):
+            if args[0] == "probe":
+                return warm
+            self.assertEqual(args[:2], ("review", tree))
+            self.assertFalse(args[3].is_relative_to(tree))
+            self.assertFalse(args[5].is_relative_to(tree))
+            self.assertIn("report", args[3].read_text())
+            args[5].write_text("optional reviewer output\n")
+            return {"ok": True, **warning}
+
+        warning = {"warning": {"reason": "REVIEW_TREE_CHANGED"}}
+        with patch.object(patrol, "_bbx_json", side_effect=result):
+            self.assertEqual(patrol._review_clean_snapshot(tree, scratch, "report"), "")
+            warning.clear()
+            self.assertEqual(patrol._review_clean_snapshot(tree, scratch, "report"), "optional reviewer output")
+
+    def test_installs_2200_calendar_plist_at_requested_path(self):
+        agents = self.repo.parent / "LaunchAgents"
+        state = self.state()
+        command = self.command(sys.executable, "-B", PATROL, "--install-launch-agent",
+                               "--plist-dir", agents, "--workspace-state", state)
+        self.assertEqual(command.returncode, 0, command.stdout + command.stderr)
+        path = agents / "com.gemini-codex.simplification-patrol.plist"
+        data = plistlib.loads(path.read_bytes())
+        self.assertEqual(data["StartCalendarInterval"], {"Hour": 22, "Minute": 0})
+        self.assertEqual(data["ProgramArguments"], [sys.executable, "-B", str(PATROL), "--run-once",
+                                                   "--workspace-state", str(state)])
