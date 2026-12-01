@@ -51,6 +51,10 @@ DEFAULT_SMTP_MODE = "ssl"
 DEFAULT_RETRY_REPORT_DAYS = 3
 RETRY_JOURNAL_FILENAME = "retries.jsonl"
 RETRY_EVIDENCE_EXCERPT_LIMIT = 400
+DEFAULT_SIMPLIFICATION_COMMIT_INTERVAL = 10
+SIMPLIFICATION_PATROL_LAUNCHD_LABEL = "com.gemini-codex.simplification-patrol"
+DEFAULT_SIMPLIFICATION_PATROL_HOUR = 22
+DEFAULT_SIMPLIFICATION_PATROL_MINUTE = 0
 
 # 4. Black-Box Atlas & Control Panel Defaults
 ATLAS_MAX_NODES = 24
@@ -90,7 +94,7 @@ def default_slash_commands(autopilot_default=None):
         {
             "cmd": "/bbx-map",
             "label": "黑盒地图升级",
-            "desc": "诊断旧仓模块漂移，同步 ARCHITECTURE.md 并刷新拓扑与公开接口地图",
+            "desc": "诊断旧仓模块漂移，同步 docs/architecture.md 并刷新拓扑与公开接口地图",
         },
         {
             "cmd": "/bbx-plan-max",
@@ -111,6 +115,7 @@ RELEASE_REQUIRED_FILES = (
     "runtime/bbx_git.py",
     "runtime/bbx_ledger.py",
     "runtime/bbx_retries.py",
+    "runtime/bbx_hygiene_cursor.py",
     "runtime/bbx_adapters.py",
     "runtime/bbx_codex_pool.py",
     "runtime/hooks/commit-msg",
