@@ -24,19 +24,44 @@
 
 ## 目录速查
 
+- [AGENTS.md](AGENTS.md)（软链 `CLAUDE.md`）：常驻工程军规、一事实一归属导航与门禁入口
 - [docs/architecture.md](docs/architecture.md)：全局数据流、黑盒职责边界表与全局红线
-- `plugin/`：随快照发布的规则（`GEMINI.md` / `WORKFLOWS.md` / `REPO_HYGIENE.md`）、统一安全围栏（`guards/`）、纯 Python 核心运行库（`runtime/bbx.py` / `bbx_git.py` / `bbx_ledger.py` / `bbx_retries.py` / `bbx_adapters.py`）、脚本（`scripts/`）与侧车（`sidecars/`）
-- `scripts/`：V9 全量自检 [selftest-v9.sh](scripts/selftest-v9.sh)、全流程抓包合规审计 [bbx-capture-audit.py](scripts/bbx-capture-audit.py)（含透明包装器 [capture-codex-wrapper](scripts/capture-codex-wrapper)）与只读快照发布回滚器 [publish-plugin-release.sh](scripts/publish-plugin-release.sh)
-- `tests/`：Python 单元、沙箱对照与端到端契约回归测试套件
+- [.agents/notes/README.md](.agents/notes/README.md) · [docs/postmortem/README.md](docs/postmortem/README.md)：演进决策账本与逃逸事故复盘
+- `plugin/`：随快照发布的规则（`GEMINI.md` / `WORKFLOWS.md` / `REPO_HYGIENE.md`）、统一安全围栏（`plugin/guards/`）、纯 Python 核心运行库（`plugin/runtime/bbx.py` / `bbx_rounds.py` / `bbx_delivery.py` / `bbx_review.py` / `bbx_git.py` / `bbx_ledger.py` / `bbx_retries.py` / `bbx_hygiene_cursor.py` / `bbx_adapters.py`）、脚本（`plugin/scripts/`）与侧车（`plugin/sidecars/`）
+- `scripts/`：仓库门禁与单向棘轮 `scripts/checks/`、CLI 生成器 [gen_cli_reference.py](scripts/gen_cli_reference.py)、每日离线减法巡检 [simplification_patrol.py](scripts/simplification_patrol.py)、V9 全量自检 [selftest-v9.sh](scripts/selftest-v9.sh)、抓包合规审计 [bbx-capture-audit.py](scripts/bbx-capture-audit.py) 与只读快照发布回滚器 [publish-plugin-release.sh](scripts/publish-plugin-release.sh)
+- `tests/`：Python 单元、治理门禁、沙箱对照与端到端契约回归测试套件
+
+## `bbx.py` 子命令参数速查（自动生成）
+
+<!-- BEGIN GENERATED: bbx-cli-subcommands -->
+| Subcommand | Operands | Options |
+| --- | --- | --- |
+| `child-create` | `<repo>` `<branch>` | — |
+| `batch-init` | `<repo>` | `--branch <value>` (required), `--goal <value>` (required), `--run-id <value>`, `--slices <value>` or `--slices-file <path>` |
+| `run` | `<repo>` `<run_id>` `<slice_id>` | `--backend <value>`, `--tier <value>` (default `sol`), `--auto-stage`, `--continue`, `--note <value>` (default ``), `--findings <value>`, `--expect-round <value>` |
+| `reverify` | `<repo>` `<run_id>` `<slice_id>` | `--auto-stage`, `--expect-round <value>`, `--note <value>` (default ``) |
+| `update-spec` | `<repo>` `<run_id>` `<slice_id>` | `--patch <value>` (required) |
+| `stage` | `<repo>` `<run_id>` `<slice_id>` | `--cleanup` |
+| `recast` | `<repo>` `<run_id>` `<slice_id>` | `--reason <value>` (default ``) |
+| `land-batch` | `<repo>` `<run_id>` | `--cleanup` |
+| `merge-main` | `<repo>` `<branch>` `<verified_sha>` | `--cleanup` |
+| `review` | `<repo>` | `--prompt <path>` (required), `--out <path>`, `--mode <value>` (default `reviewer`), `--effort <value>`, `--model <value>`, `--session <value>`, `--backend <value>` (default `codex`) |
+| `atlas` | `<repo>` | `--scope <value>`, `--diagnose`, `--refresh`, `--json`, `--out <path>` |
+| `autopilot` | `<repo>` | `--state <on\|off\|toggle\|status>` (default `toggle`) |
+| `probe` | — | `--backend <value>` (default `codex`), `--stats` |
+| `status` | `<repo>` `[run_id]` `[slice_id]` | — |
+| `gc` | `<repo>` | `--apply` |
+| `retry-report` | — | `--repo <path>`, `--days <value>`, `--since <value>`, `--until <value>`, `--json`, `--out <path>` |
+<!-- END GENERATED: bbx-cli-subcommands -->
 
 ## 常用验证与发布
 
 ```bash
-# 1. 运行全量单元测试、V9 只读快照自检与全流程抓包合规审计
-python3 -B -m unittest discover -s tests -p "test_*.py"
-bash ./scripts/selftest-v9.sh --target-sha "$(git rev-parse HEAD)"
-python3 -B ./scripts/bbx-capture-audit.py rehearse --plugin-root ./plugin
+# 1. 秒级纯文件树静态门禁与全量验收（含历史棘轮、全量单测、快照回滚自检与抓包合规排练）
+make check-fast
+make check
 
 # 2. 子分支验收获批合入 main 后，排空旧池、导出只读快照并原子热切换全局插件（支持 --rollback <sha>）
 ./scripts/publish-plugin-release.sh --enable-timer
+make install-patrol
 ```
