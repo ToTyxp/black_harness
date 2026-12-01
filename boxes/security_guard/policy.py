@@ -50,14 +50,18 @@ def _identity_from_input(text: str, *, user_input: bool) -> SessionIdentity | No
             repo = _lock_path(match["repo"]) if match["repo"] else ""
             try:
                 parse_slice_id(match["task"])
-                if os.path.isabs(wt) and (not repo or os.path.isabs(repo)) and "\x00" not in wt + repo:
+                if (
+                    os.path.isabs(wt) and os.path.realpath(wt) != os.path.sep
+                    and (not repo or os.path.isabs(repo)) and "\x00" not in wt + repo
+                ):
                     lock = SubagentLock(cast(SubagentRole, match["role"]), match["task"], wt, repo)
                     return SessionIdentity("locked", lock)
-            except BbxError:
+            except (BbxError, OSError, ValueError):
                 pass
         return SessionIdentity("untrusted", reason="Subagent message lacks a valid lock.")
     if (
         text.startswith("<SYSTEM_MESSAGE>") and "[Message]" in text
+        or _ENVELOPE.search(text)
         or not user_input and "[SUBAGENT_LOCK" in text
     ):
         return SessionIdentity("untrusted", reason="Unrecognized system message.")

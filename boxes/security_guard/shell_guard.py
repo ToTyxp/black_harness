@@ -25,6 +25,7 @@ _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _EMBEDDED_PATH = re.compile(r"""(?:^|[\s'"\x60(,])((?:/|~/|\.\.?/|\$\{?[A-Za-z_])[^'"\x60\s(),;]+)""")
 PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?)?")
 SHELLS = frozenset({"sh", "bash", "zsh"})
+SHELL_EVAL = re.compile(r"-[eluvx]*c")
 WRAPPERS = frozenset({"env", "command", "exec", "time", "nohup"})
 _GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"})
 
@@ -97,28 +98,33 @@ def split_commands(source: str, home: Path) -> list[ShellCommand]:
     return commands
 
 
-def visible_execution(segment: ShellCommand) -> tuple[str, ...]:
+def visible_execution(segment: ShellCommand) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Expose programs behind ordinary wrappers for conservative host decisions."""
     words = segment.words[segment.assignments:]
+    directories = []
     while words and os.path.basename(words[0]) in WRAPPERS:
         wrapper, *tail = words
         words = tuple(tail)
+        program = os.path.basename(wrapper)
         while words and words[0].startswith("-"):
             flag, *tail = words
             words = tuple(tail)
             if flag == "--":
                 break
-            if os.path.basename(wrapper) == "env":
+            if program == "env":
                 if flag in ("-u", "--unset"):
                     words = words[1:]
-                elif flag in ("-C", "--chdir"):
+                elif flag in ("-C", "--chdir") and words:
+                    directories.append(words[0])
                     words = words[1:]
-            if os.path.basename(wrapper) == "command" and flag in ("-v", "-V"):
-                return ()
-        if os.path.basename(wrapper) == "env":
+                elif flag.startswith("--chdir="):
+                    directories.append(flag.partition("=")[2])
+            if program == "command" and flag in ("-v", "-V"):
+                return (), tuple(directories)
+        if program == "env":
             while words and _ASSIGNMENT.match(words[0]):
                 words = words[1:]
-    return words
+    return words, tuple(directories)
 
 
 def git_invocation(args: tuple[str, ...]) -> tuple[str, tuple[str, ...], tuple[str, ...]]:

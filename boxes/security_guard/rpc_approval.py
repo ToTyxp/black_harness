@@ -6,21 +6,19 @@ from collections.abc import Mapping
 import json
 import os
 from pathlib import Path
-import re
 import shlex
 
 from contracts.guard_contract import RpcApprovalDecision, RpcApprovalRequest
 
 from .command_policy import inspect_shell
 from .policy import ProtectedPaths, absolute, contained, path_forms, worker_seatbelt_denied_paths
-from .shell_guard import SHELLS, split_commands
+from .shell_guard import SHELL_EVAL, SHELLS, split_commands
 
 
 LEGACY = frozenset({"execCommandApproval", "applyPatchApproval"})
 _COMMANDS = frozenset({"execCommandApproval", "item/commandExecution/requestApproval"})
 _PATCHES = frozenset({"applyPatchApproval", "item/fileChange/requestApproval"})
 _PERMISSIONS = "item/permissions/requestApproval"
-_SHELL_EVAL = re.compile(r"-[eluvx]*c")
 
 
 def _wire(req: RpcApprovalRequest, accept: bool) -> dict:
@@ -50,7 +48,7 @@ def _command(value: object) -> str:
     argv = _list(value)
     if not argv or not all(isinstance(arg, str) for arg in argv):
         raise ValueError("RPC command is malformed")
-    if len(argv) == 3 and os.path.basename(argv[0]) in SHELLS and _SHELL_EVAL.fullmatch(argv[1]):
+    if len(argv) == 3 and os.path.basename(argv[0]) in SHELLS and SHELL_EVAL.fullmatch(argv[1]):
         return argv[2]
     return shlex.join(argv)
 

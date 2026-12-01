@@ -41,6 +41,8 @@ def _check_admin(fd: int) -> None:
 def _check_objects(fd: int) -> None:
     for name in os.listdir(fd):
         entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if stat.S_ISREG(entry.st_mode) and name.casefold() not in {"info", "pack"}:
+            continue
         if not stat.S_ISDIR(entry.st_mode):
             raise ValueError("Git object directories must be local directories")
         child = os.open(name, _DIRECTORY, dir_fd=fd)
@@ -59,7 +61,7 @@ def check_git_fence(repo_git: Path) -> None:
     if any(name in os.environ for name in _OBJECT_OVERRIDES):
         raise BbxError("git_fence", "ALTERNATES_DENY", "Git directory and object store overrides must be unset")
     try:
-        fd = os.open(repo_git, _DIRECTORY)
+        fd = os.open(Path(repo_git), _DIRECTORY)
         try:
             _check_admin(fd)
             objects = os.open("objects", _DIRECTORY, dir_fd=fd)

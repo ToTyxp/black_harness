@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
-import re
 
 from .bbx_command import BBX_NAMES, bbx_words
 from .policy import ProtectedPaths, absolute, contained
-from .shell_guard import PYTHON, SHELLS, WRAPPERS, ShellCommand, git_invocation, path_candidates, split_commands, visible_execution
+from .shell_guard import (
+    PYTHON, SHELL_EVAL, SHELLS, WRAPPERS, ShellCommand, git_invocation, path_candidates, split_commands,
+    visible_execution,
+)
 
 
 CONFIRM_BBX = frozenset({"batch-init", "update-spec", "merge-main"})
@@ -23,7 +25,8 @@ _GIT_EXEC_OPTIONS = frozenset({"--ext-diff", "--textconv", "--output", "--exec",
 _RG_EXEC_OPTIONS = frozenset({"--pre", "--pre-glob", "--hostname-bin"})
 _CONTROL = frozenset({"&&", "||", "|", ";", "\n", ""})
 _OPAQUE_PROGRAMS = frozenset({"eval", "source", ".", "xargs", "ruby", "perl", "node", "nodejs"})
-_SHELL_EVAL = re.compile(r"-[eluvx]*c")
+_REMOVAL = frozenset({"rm", "rmdir"})
+_WRITES_ANCESTORS = _REMOVAL | {"mv", "cp", "chmod", "chown"}
 
 
 @dataclass(frozen=True)
@@ -115,34 +118,41 @@ def _check_segment(
     readonly: bool,
     depth: int,
 ) -> tuple[CommandCheck, str]:
-    words = visible_execution(segment)
-    program = _program(words[0], cwd, paths) if words else ""
+    words, directories = visible_execution(segment)
+    command_cwd = cwd
+    for directory in directories:
+        command_cwd = absolute(os.path.expandvars(directory), command_cwd, paths.home)
+        if reason := _path_denial(command_cwd, paths, boundary, worker):
+            return CommandCheck(reason), cwd
+    program = _program(words[0], command_cwd, paths) if words else ""
     args = words[1:]
     git_subcommand, git_args, git_options = git_invocation(args) if program == "git" else ("", (), ())
-    script, _ = bbx_words(words)
+    shell_argv = tuple(arg for arg in args if not arg.startswith("-")) if program in SHELLS else ()
+    script, _ = bbx_words(shell_argv or words)
     bbx = bool(script) and (
-        os.path.basename(script[0]) in BBX_NAMES or _program(script[0], cwd, paths) in BBX_NAMES
+        os.path.basename(script[0]) in BBX_NAMES or _program(script[0], command_cwd, paths) in BBX_NAMES
     )
     bbx_subcommand = script[1] if bbx and len(script) > 1 else ""
-    shell_script = next((arg for arg in args if not arg.startswith("-")), "") if program in SHELLS else ""
     confirmation = (
-        program in _HOST_PROGRAMS | _RELEASE_SCRIPTS or _program(shell_script, cwd, paths) in _RELEASE_SCRIPTS
+        program in _HOST_PROGRAMS | _RELEASE_SCRIPTS
+        or bool(shell_argv and _program(shell_argv[0], command_cwd, paths) in _RELEASE_SCRIPTS)
         or git_subcommand == "push"
         or bbx_subcommand in CONFIRM_BBX
         or bbx_subcommand == "gc" and "--apply" in script[2:]
     )
     try:
-        command_cwd = _git_cwd(git_options, cwd, paths, boundary, worker)
+        git_cwd = _git_cwd(git_options, command_cwd, paths, boundary, worker)
     except ValueError as exc:
         return CommandCheck(str(exc)), cwd
     if reason := _path_denial(cwd, paths, boundary, worker):
         return CommandCheck(reason), cwd
     for index, word in enumerate(segment.words):
         # Git's subcommand operands use its own working directory. Shell redirects use the shell cwd.
-        base = command_cwd if git_subcommand and index >= len(segment.words) - len(git_args) else cwd
-        write = program in {"rm", "rmdir", "mv", "cp", "chmod", "chown"}
+        base = git_cwd if git_subcommand and index >= len(segment.words) - len(git_args) else command_cwd
+        if index < len(segment.words) - len(words):
+            base = cwd
         for path in path_candidates(word, base, paths.home):
-            if reason := _path_denial(path, paths, boundary, worker, write=write, patterns=True):
+            if reason := _path_denial(path, paths, boundary, worker, write=program in _WRITES_ANCESTORS, patterns=True):
                 return CommandCheck(reason), cwd
     for operator, word in segment.redirects:
         if worker and (operator.lstrip("0123456789") not in ("<", ">", ">>", ">|", "&>", "&>>") or not word):
@@ -150,8 +160,8 @@ def _check_segment(
         for path in path_candidates(word, cwd, paths.home):
             if reason := _path_denial(path, paths, boundary, worker, write=">" in operator, patterns=True):
                 return CommandCheck(reason), cwd
-    if program in SHELLS and len(args) == 2 and _SHELL_EVAL.fullmatch(args[0]) and depth < 3 and not worker:
-        nested = inspect_shell(split_commands(args[1], paths.home), cwd, paths, depth=depth + 1)
+    if program in SHELLS and len(args) == 2 and SHELL_EVAL.fullmatch(args[0]) and depth < 3 and not worker:
+        nested = inspect_shell(split_commands(args[1], paths.home), command_cwd, paths, depth=depth + 1)
         if nested.denied:
             return nested, cwd
         confirmation |= nested.confirm
@@ -167,6 +177,13 @@ def _check_segment(
             return CommandCheck("Git operation is outside the worker policy."), cwd
         if program == "rg" and _flag_present(args, _RG_EXEC_OPTIONS):
             return CommandCheck("Command requests an external search program."), cwd
+        if program in _REMOVAL:
+            root = boundary or paths.checkout
+            operands = args[args.index("--") + 1:] if "--" in args else tuple(arg for arg in args if not arg.startswith("-"))
+            for operand in operands:
+                target = absolute(operand, command_cwd, paths.home)
+                if not contained(target, root) or os.path.realpath(target) == os.path.realpath(root):
+                    return CommandCheck("Removal must target a child of the checkout."), cwd
         if readonly and (
             any(">" in operator for operator, _ in segment.redirects)
             or "/" in (words[0] if words else "")
@@ -179,7 +196,7 @@ def _check_segment(
             if worker:
                 return CommandCheck("Working directory cannot be determined."), cwd
             return CommandCheck(confirm=confirmation), cwd
-        cwd = absolute(operands[0] if operands else "~", cwd, paths.home)
+        cwd = absolute(operands[0] if operands else "~", command_cwd, paths.home)
         if reason := _path_denial(cwd, paths, boundary, worker):
             return CommandCheck(reason), cwd
     return CommandCheck(confirm=confirmation), cwd

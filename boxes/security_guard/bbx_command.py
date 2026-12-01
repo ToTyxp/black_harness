@@ -132,6 +132,8 @@ def parse_invocation(segments: list[ShellCommand], cwd: str, home: Path) -> BbxI
         return None
     spec = BBX_SUBCOMMANDS[subcommand]
     has_repo = spec.repo or (spec.positionals and spec.positionals[0][0] == "repo")
+    if has_repo and positionals and not positionals[0]:
+        return None
     repo = positionals[0] if has_repo and positionals else ""
     repo_path = os.path.realpath(absolute(repo, cwd, home)) if repo else ""
     parsed = ExtractedBbxCommand(subcommand, MappingProxyType(options), tuple(positionals), repo_path)

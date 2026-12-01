@@ -25,6 +25,7 @@ _FILE_READS = frozenset({
 _PATH_KEYS = frozenset({
     "absolutepath", "directorypath", "file", "filepath", "filepaths", "path", "paths", "searchdirectory",
     "searchpath", "searchpaths", "targetfile", "sourcepath", "destinationpath", "targetpath", "oldpath", "newpath",
+    "source", "destination",
 })
 _BOUND_COMMANDS = frozenset({"run", "reverify", "stage", "recast"})
 _READ_BBX = frozenset({"help", "status", "probe", "gc"})
@@ -131,6 +132,8 @@ def evaluate_host_tool(req: HostToolRequest, *, slice_lookup: SliceBindingLookup
     shell = tool == "run_command"
     if identity.kind == "untrusted" and (writes or shell):
         return GuardVerdict("deny", "Tool requires an authenticated session.", identity)
+    if tool == "apply_patch":
+        return GuardVerdict("deny", "File patch requests require the RPC approval policy.", identity)
 
     try:
         home = Path.home()
@@ -143,8 +146,6 @@ def evaluate_host_tool(req: HostToolRequest, *, slice_lookup: SliceBindingLookup
             return GuardVerdict("deny", "Tool touches a protected path.", identity)
         lock = identity.lock
         if lock is not None and writes:
-            if tool == "apply_patch":
-                return GuardVerdict("deny", "Patch targets require structured file paths.", identity)
             if (
                 not all(contained(path, lock.wt) for path in targets or [cwd])
                 or args.get("cwd") and not contained(cwd, lock.wt)
