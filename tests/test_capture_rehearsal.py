@@ -518,7 +518,25 @@ class TestIsolation(unittest.TestCase):
         }))
         facts = rehearsal._approval_facts(sandbox, ROOT / "plugin", sandbox.environment())
         self.assertIn(str(blocked), facts["deny_roots"])
+        self.assertTrue(facts["complete"])
         self.assertNotIn("fixture-only-policy-secret", json.dumps(facts))
+
+    def test_legacy_snapshot_records_incomplete_policy_facts(self):
+        sandbox = self._sandbox_fixture()
+        plugin = self.root / "legacy-plugin"
+        guards = plugin / "guards"
+        guards.mkdir(parents=True)
+        (guards / "__init__.py").touch()
+        (guards / "pool_approval.py").write_text(
+            "class ApprovalPolicy:\n"
+            "    def __init__(self, config, cwd, repo, readonly):\n"
+            "        pass\n"
+            "    def _deny_roots(self, home):\n"
+            "        raise AssertionError('Private API used')\n",
+            encoding="utf-8",
+        )
+        facts = rehearsal._approval_facts(sandbox, plugin, sandbox.environment())
+        self.assertEqual(facts, {"home": str(sandbox.root / "home"), "deny_roots": [], "complete": False})
 
     def test_real_child_and_publisher_use_fixture_repo(self):
         sandbox = self._sandbox_fixture()

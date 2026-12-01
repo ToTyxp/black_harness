@@ -45,7 +45,9 @@ from guards.pool_approval import ApprovalPolicy
 
 home = Path.home()
 policy = ApprovalPolicy(os.environ["CODEX_BLACKBOX_CONFIG_DIR"], home, None, False)
-print(json.dumps({"home": str(home), "deny_roots": sorted(policy._deny_roots(home))}))
+complete = hasattr(policy, "deny_roots")
+print(json.dumps({"home": str(home), "deny_roots": sorted(policy.deny_roots(home)) if complete else [],
+                  "complete": complete}))
 """
 
 
@@ -72,7 +74,7 @@ def _archive_events(sandbox, plugin_root, env):
 def _approval_facts(sandbox, plugin_root, env):
     result = run([sys.executable, "-B", "-c", _APPROVAL_FACTS, plugin_root], env=env, cwd=sandbox.root)
     facts, redacted = redact_secrets(json.loads(result.stdout))
-    return {**facts, "complete": not redacted}
+    return {**facts, "complete": facts["complete"] and not redacted}
 
 
 @contextmanager

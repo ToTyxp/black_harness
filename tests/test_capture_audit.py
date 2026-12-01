@@ -14,6 +14,7 @@ from unittest.mock import patch
 from scripts.bbx_capture import auditor_checks
 from scripts.bbx_capture.audit_contract import FAIL, INSUFFICIENT, MODE_LIVE_CODEX, PASS, RULE_SPECS, SKIPPED
 from scripts.bbx_capture.auditor import AuditInputError, audit_bundle, audit_session
+from scripts.bbx_capture.auditor_commands import CapturedApprovalPolicy
 from scripts.bbx_capture.auditor_transcript_commands import operations
 from scripts.bbx_capture.capture_schema import REDACTED
 from scripts.bbx_capture.runtime_contract import contract_provenance
@@ -48,6 +49,16 @@ class TranscriptCommandTests(unittest.TestCase):
             ("bbx_run", {"repo": "/source/project", "run_id": "batch", "slice_id": "docs"}),
         ])
         self.assertEqual(operations({**tool, "command": tool["command"] + " --unknown"}), [])
+
+    def test_captured_policy_exposes_effective_denied_paths(self):
+        home = "/example/user"
+        captured = CapturedApprovalPolicy("/example/worktree", "/example/source", False, {
+            "home": home, "deny_roots": ["/example/private"], "complete": True,
+        })
+        roots = captured.deny_roots(home)
+        self.assertTrue({"/example/source", "/example/private"} <= roots)
+        roots.clear()
+        self.assertIn("/example/private", captured.deny_roots(home))
 
 
 def write_jsonl(path, records):

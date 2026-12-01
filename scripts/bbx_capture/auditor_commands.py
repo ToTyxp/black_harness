@@ -193,7 +193,7 @@ class CapturedApprovalPolicy(pool_approval.ApprovalPolicy):
                          and all(isinstance(root, str) and root.startswith("/") for root in roots))
         self.roots = roots if self.complete else ()
 
-    def _deny_roots(self, home):
+    def deny_roots(self, home):
         roots = {*self.roots, *policy.CREDENTIAL_ROOTS, *policy.WORKER_SANDBOX_EXTRA_DENY,
                  policy.BBX_CONFIG_ROOT, policy.BBX_LOG_ROOT}
         if self.repo and self.repo != self.cwd:

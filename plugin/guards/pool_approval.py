@@ -98,7 +98,8 @@ class ApprovalPolicy:
         self.repo = os.path.realpath(repo) if repo else None
         self.readonly = readonly
 
-    def _deny_roots(self, home):
+    def deny_roots(self, home):
+        """Return the effective denied paths without changing the policy configuration."""
         roots = worker_seatbelt_denied_paths(self.config, home=home)
         if self.repo and self.repo != self.cwd:
             roots.add(self.repo)
@@ -135,7 +136,7 @@ class ApprovalPolicy:
             return False
 
         try:
-            blocked = self._deny_roots(home)
+            blocked = self.deny_roots(home)
             initial = os.path.join(self.cwd, home_path(op["cwd"], home))
             if red_path(initial, "") or any(red_path(path, initial) for path in _requested_paths(op)):
                 return "red"
