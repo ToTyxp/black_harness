@@ -112,6 +112,10 @@ RELEASE_REQUIRED_FILES = (
     "plugin.json",
     "hooks.json",
     "runtime/bbx.py",
+    "runtime/bbx_errors.py",
+    "runtime/bbx_rounds.py",
+    "runtime/bbx_delivery.py",
+    "runtime/bbx_review.py",
     "runtime/bbx_git.py",
     "runtime/bbx_ledger.py",
     "runtime/bbx_retries.py",
@@ -121,6 +125,66 @@ RELEASE_REQUIRED_FILES = (
     "runtime/hooks/commit-msg",
 )
 RELEASE_EXECUTABLE_FILES = ("runtime/hooks/commit-msg",)
+
+
+def _snapshot_file_lists(root):
+    import ast
+
+    manifest = {
+        "RELEASE_REQUIRED_FILES": RELEASE_REQUIRED_FILES,
+        "RELEASE_EXECUTABLE_FILES": RELEASE_EXECUTABLE_FILES,
+    }
+    try:
+        source = (root / "guards" / "defaults.py").read_bytes()
+    except FileNotFoundError:
+        return manifest
+    # Read the snapshot's manifest as data before any of its code is run.
+    for statement in ast.parse(source).body:
+        if isinstance(statement, ast.Assign):
+            for target in statement.targets:
+                if isinstance(target, ast.Name) and target.id in manifest:
+                    value = ast.literal_eval(statement.value)
+                    if not isinstance(value, (tuple, list)) or any(not isinstance(name, str) for name in value):
+                        raise ValueError(f"Invalid snapshot file list: {target.id}")
+                    manifest[target.id] = value
+    return manifest
+
+
+def validate_release_snapshot(root):
+    """Check the fixed snapshot invariants and the snapshot's own file lists."""
+    import os
+    from pathlib import Path
+    import stat
+
+    root = Path(root)
+    if not stat.S_ISDIR(root.lstat().st_mode):
+        raise ValueError(f"Expected a release directory: {root}")
+    rules = root / "rules"
+    expected = set(RELEASE_RULE_FILES)
+    if (rules.is_symlink() or not rules.is_dir() or {entry.name for entry in rules.iterdir()} != expected
+            or any((rules / name).is_symlink() or not (rules / name).is_file() for name in expected)):
+        raise ValueError(f"plugin/rules must contain only {', '.join(sorted(expected))}")
+
+    def fail_walk(error):
+        raise error
+
+    for directory, dirs, files in os.walk(root, onerror=fail_walk):
+        for path in (Path(directory), *(Path(directory) / name for name in dirs + files)):
+            mode = path.lstat().st_mode
+            if mode & 0o222 or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                raise ValueError(f"Expected a read-only release entry: {path}")
+
+    manifest = _snapshot_file_lists(root)
+    executables = set(manifest["RELEASE_EXECUTABLE_FILES"])
+    for name in dict.fromkeys((*manifest["RELEASE_REQUIRED_FILES"], *executables)):
+        relative = Path(name)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError(f"Invalid release file path: {name}")
+        path = root / relative
+        if not path.is_file():
+            raise ValueError(f"Missing release file {name}")
+        if name in executables and not path.stat().st_mode & 0o111:
+            raise ValueError(f"Release file is not executable: {name}")
 
 
 def resolve_entry_paused(entry):

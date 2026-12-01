@@ -1866,6 +1866,75 @@ class TestPoolAndProbes(PoolFixture, unittest.TestCase):
             entry.chmod(0o700 if entry.is_dir() else 0o600)
 
 
+class TestReleaseRollback(unittest.TestCase):
+    def test_publish_split_release_and_roll_back_to_pre_split_snapshot(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        checkout, releases, link = root / "checkout", root / "releases", root / "active-plugin"
+        scripts = checkout / "scripts"
+        scripts.mkdir(parents=True)
+        publisher = scripts / "publish-plugin-release.sh"
+        shutil.copy2(ROOT / "scripts" / publisher.name, publisher)
+        plugin = checkout / "plugin"
+        shutil.copytree(PLUGIN, plugin)
+        for entry in (plugin, *plugin.rglob("*")):
+            entry.chmod(entry.stat().st_mode | stat.S_IWUSR)
+
+        launchctl = root / "launchctl"
+        launchctl.write_text("#!/bin/sh\nexit 1\n")
+        launchctl.chmod(0o700)
+        env = dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}", TMPDIR=str(root),
+                   CODEX_BLACKBOX_CONFIG_DIR=str(root / "config"), GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_COUNT="0")
+        env.pop("BBX_RELEASE_LOCK_FD", None)
+        publish = ["/bin/sh", publisher, "--plugin-link", link, "--releases-root", releases,
+                   "--plist-dir", root / "plists"]
+
+        def git(*args):
+            result = subprocess.run(
+                ["git", "-C", checkout, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", *args],
+                env=env, check=True, capture_output=True, text=True, timeout=15,
+            )
+            return result.stdout.strip()
+
+        def install(*args):
+            result = subprocess.run([*publish, *args], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return link.resolve()
+
+        def commit_release(message):
+            git("add", "plugin")
+            git("commit", "-qm", message)
+            sha = git("rev-parse", "HEAD")
+            self.addCleanup(TestPoolAndProbes.make_release_writable, releases / sha)
+            return sha
+
+        split_modules = (
+            "runtime/bbx_errors.py", "runtime/bbx_rounds.py", "runtime/bbx_delivery.py", "runtime/bbx_review.py",
+        )
+        defaults_path = plugin / "guards/defaults.py"
+        new_defaults = defaults_path.read_text()
+        old_defaults = new_defaults
+        for name in split_modules:
+            old_defaults = old_defaults.replace(f'    "{name}",\n', "")
+            (plugin / name).unlink()
+        defaults_path.write_text(old_defaults)
+
+        git("init", "--template=", "--initial-branch=main")
+        old = commit_release("Pre-split release")
+        self.assertEqual(install(), releases / old)
+
+        defaults_path.write_text(new_defaults)
+        for name in split_modules:
+            shutil.copy2(PLUGIN / name, plugin / name)
+        new = commit_release("Split release")
+        self.assertEqual(install(), releases / new)
+        self.assertTrue(all((link / name).is_file() for name in split_modules))
+
+        self.assertEqual(install("--rollback", old), releases / old)
+        self.assertTrue(all(not (link / name).exists() for name in split_modules))
+        self.assertFalse((releases / old).stat().st_mode & 0o222)
+
+
 class TestWorkerAnomaly(PoolFixture, unittest.TestCase):
     def test_resume_preflight_returns_bound_session_without_starting_turn(self):
         first = self.worker("hello")

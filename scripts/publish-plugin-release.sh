@@ -142,38 +142,14 @@ fi
 
 verify_snapshot() {
   python3 -B -c '
-import os
-from pathlib import Path
 from runpy import run_path
-import stat
 import sys
 
-root = Path(sys.argv[1])
-defaults = run_path(sys.argv[2])
-
-def verify_rules(rules, expected):
-    if (rules.is_symlink() or not rules.is_dir() or {entry.name for entry in rules.iterdir()} != set(expected)
-            or any((rules / name).is_symlink() or not (rules / name).is_file() for name in expected)):
-        names = ", ".join(sorted(expected))
-        sys.exit(f"PUBLISH_REJECT: plugin/rules must contain only {names}")
-
-verify_rules(root / "rules", defaults["RELEASE_RULE_FILES"])
-executables = set(defaults["RELEASE_EXECUTABLE_FILES"])
-for name in dict.fromkeys((*defaults["RELEASE_REQUIRED_FILES"], *executables)):
-    path = root / name
-    if path.is_symlink() or not path.is_file():
-        sys.exit(f"PUBLISH_REJECT: 快照缺少普通文件 {name}")
-    if name in executables and not path.stat().st_mode & 0o111:
-        sys.exit(f"PUBLISH_REJECT: 快照文件必须可执行 {name}")
-
-def fail_walk(error):
-    raise error
-
-for directory, dirs, files in os.walk(root, onerror=fail_walk):
-    for path in (Path(directory), *(Path(directory) / name for name in dirs + files)):
-        mode = path.lstat().st_mode
-        if mode & 0o222 or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
-            sys.exit(f"PUBLISH_REJECT: 快照必须为只读目录树: {path}")
+validate = run_path(sys.argv[2])["validate_release_snapshot"]
+try:
+    validate(sys.argv[1])
+except (OSError, ValueError, SyntaxError) as exc:
+    sys.exit(f"PUBLISH_REJECT: {exc}")
 ' "$1" "$DEFAULTS_FILE"
 }
 

@@ -75,37 +75,14 @@ cp "$repo/tests/pool_transport_fixture.py" "$fixture/tests/"
 
 assert_snapshot() {
   python3 -B -c '
-import os
-from pathlib import Path
 from runpy import run_path
-import stat
 import sys
 
-root = Path(sys.argv[1])
-defaults = run_path(sys.argv[2])
-rules = root / "rules"
-expected = defaults["RELEASE_RULE_FILES"]
-if (rules.is_symlink() or not rules.is_dir() or {entry.name for entry in rules.iterdir()} != set(expected)
-        or any((rules / name).is_symlink() or not (rules / name).is_file() for name in expected)):
-    names = ", ".join(sorted(expected))
-    sys.exit(f"plugin/rules must contain only {names}")
-
-executables = set(defaults["RELEASE_EXECUTABLE_FILES"])
-for name in dict.fromkeys((*defaults["RELEASE_REQUIRED_FILES"], *executables)):
-    path = root / name
-    if path.is_symlink() or not path.is_file():
-        sys.exit(f"Missing release file {name}")
-    if name in executables and not path.stat().st_mode & 0o111:
-        sys.exit(f"Release file is not executable: {name}")
-
-def fail_walk(error):
-    raise error
-
-for directory, dirs, files in os.walk(root, onerror=fail_walk):
-    for path in (Path(directory), *(Path(directory) / name for name in dirs + files)):
-        mode = path.lstat().st_mode
-        if mode & 0o222 or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
-            sys.exit(f"Expected a read-only release entry: {path}")
+validate = run_path(sys.argv[2])["validate_release_snapshot"]
+try:
+    validate(sys.argv[1])
+except (OSError, ValueError, SyntaxError) as exc:
+    sys.exit(f"{exc}")
 ' "$1" "$repo/plugin/guards/defaults.py"
 }
 
