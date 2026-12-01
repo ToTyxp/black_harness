@@ -14,7 +14,7 @@ else:
     from ratchet import Finding, fingerprint, python_fingerprint
 
 
-_MARKERS = re.compile(r"\b(?:is_testing|PYTEST_CURRENT_TEST|unittest\s*\.\s*mock)\b")
+_MARKERS = re.compile(r"\b(?:is_testing|PYTEST_CURRENT_TEST|CODEX_BLACKBOX_SELFTEST|unittest\s*\.\s*mock)\b")
 _PRESCRIPTION = "inject test doubles in the test suite and remove the production test control"
 
 

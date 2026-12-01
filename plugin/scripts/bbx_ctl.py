@@ -61,8 +61,6 @@ def detect_release_sha() -> str:
 
 
 def check_timer_installed(label: str = TRIAGE_TIMER_LAUNCHD_LABEL) -> bool:
-    if os.environ.get("CODEX_BLACKBOX_SELFTEST") == "1":
-        return False
     try:
         target = f"gui/{os.getuid()}/{validate_launchd_label(label)}"
         res = subprocess.run(
@@ -204,9 +202,6 @@ def _extract_rollout_cache_hit(rollout_path: object) -> Optional[float]:
 
 
 def _find_agy_data_dirs() -> List[Path]:
-    if os.environ.get("CODEX_BLACKBOX_SELFTEST") == "1":
-        override = os.environ.get("BBX_AGY_DATA_DIR", "").strip()
-        return [Path(override)] if override else []
     candidates: List[Path] = []
     data_dir = os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR", "").strip()
     if data_dir:
@@ -592,21 +587,18 @@ def _parse_curl_probe_line(line: str) -> Optional[Tuple[int, float, float, float
 
 
 def run_net_speed(url: Optional[str] = None, timeout_sec: float = 10.0) -> Dict[str, Any]:
-    selftest = os.environ.get("CODEX_BLACKBOX_SELFTEST") == "1"
-    env_url = os.environ.get("BBX_NET_SPEED_URL", "").strip() if selftest else ""
-    target = (url or env_url or NET_SPEED_DEFAULT_URL).strip()
-    if not target.startswith("https://") and not (selftest and target.startswith("http://")):
+    target = (url or NET_SPEED_DEFAULT_URL).strip()
+    if not target.startswith("https://"):
         return {"ok": False, "error": "NET_SPEED_INVALID_URL"}
     rtt_url = NET_SPEED_DEFAULT_RTT_URL if target == NET_SPEED_DEFAULT_URL else target
     curl_bin = "/usr/bin/curl" if os.path.isfile("/usr/bin/curl") else "curl"
-    proto = "=http,https" if selftest else "=https"
     probe_urls = [rtt_url] * (1 + NET_SPEED_RTT_SAMPLES) + [target]
     cmd = [
         curl_bin,
         "-q",
         "-sS",
         "--proto",
-        proto,
+        "=https",
         "--max-time",
         str(max(1, int(timeout_sec))),
         "-w",

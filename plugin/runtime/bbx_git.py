@@ -1076,23 +1076,6 @@ def _delete_child_branch(repo, ref, child, tip, instance_id):
             ledger.remove_branch_instance(repo, ref, expected_instance_id=instance_id)
 
 
-def cleanup_child_branch(repo: Path | str, branch: str, *, expected_instance_id: str | None = None) -> None:
-    """Remove a clean managed child once its tip is part of main."""
-    repo = _primary(repo)
-    ref = branch_ref(repo, branch)
-    path = _child_path(repo, ref)
-    with schema.acquire_shared_locks(str(repo)):
-        schema.require_direct_branch(str(repo), ref)
-        schema.require_direct_branch(str(repo), schema.MAIN_REF)
-        instance_id = ledger.verify_branch_instance(repo, ref, expected_instance_id)
-        tip = schema._git_ref_oid(str(repo), ref)
-        main = _oid(schema._git_ref_oid(str(repo), schema.MAIN_REF))
-        if tip and not git_fence._is_ancestor(str(repo), tip, main):
-            _reject("UNMERGED_CHILD_BRANCH", f"{ref} is not fully merged into main")
-        child = _clean_child_checkout(repo, ref, path)
-        _delete_child_branch(repo, ref, child, tip, instance_id)
-
-
 def merge_child_to_main(
     repo: Path | str, branch: str, verified_sha: str, *, cleanup: bool = False,
     expected_main_before: str | None = None, expected_instance_id: str | None = None,

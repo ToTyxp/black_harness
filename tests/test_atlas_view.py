@@ -479,13 +479,19 @@ class PaneSnapshotTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.workspace = self.root / "fixture workspace"
         subprocess.run(["git", "init", "-q", str(self.workspace)], check=True, capture_output=True)
+        (self.root / "home").mkdir()
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        fake_launchctl = bin_dir / "launchctl"
+        fake_launchctl.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        fake_launchctl.chmod(0o755)
         self.env = {
             **os.environ,
+            "HOME": str(self.root / "home"),
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
             "CODEX_BLACKBOX_CONFIG_DIR": str(self.root / "config"),
             "CODEX_BLACKBOX_LOG_DIR": str(self.root / "logs"),
-            "CODEX_BLACKBOX_SELFTEST": "1",
-            "CODEX_BLACKBOX_PLUGIN_LINK": str(CTL.parents[1]),
-            "BBX_AGY_DATA_DIR": str(self.root / "host"),
+            "ANTIGRAVITY_EXECUTABLE_DATA_DIR": str(self.root / "host" / "sidecar_data"),
             "ANTIGRAVITY_CONVERSATION_ID": "",
         }
 
@@ -748,10 +754,6 @@ assert.match(document.getElementById('toast').textContent, /热请求首字节�
 
     def test_autopilot_route_and_live_switch(self):
         private_path = str(self.root / "live-atlas-input")
-        other_plugin = self.root / "other-plugin"
-        (other_plugin / "scripts").mkdir(parents=True)
-        (other_plugin / "scripts" / "bbx_ctl.py").touch()
-        self.env["CODEX_BLACKBOX_PLUGIN_LINK"] = str(other_plugin)
         self.seed_workspace_atlas(
             self.workspace, "worker.py", f"| demo | ready | Reads `{private_path}` using `worker.py` | none | local |",
         )

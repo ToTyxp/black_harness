@@ -34,13 +34,9 @@ function resolvePythonBin() {
   return 'python3';
 }
 
-export function resolveBbxCtlPath() {
+function resolveBbxCtlPath() {
   const bundled = join(__dirname, '..', '..', 'scripts', 'bbx_ctl.py');
   if (existsSync(bundled)) return realpathSync(bundled);
-  if (process.env.CODEX_BLACKBOX_SELFTEST === '1' && process.env.CODEX_BLACKBOX_PLUGIN_LINK) {
-    const custom = join(process.env.CODEX_BLACKBOX_PLUGIN_LINK, 'scripts', 'bbx_ctl.py');
-    if (existsSync(custom)) return realpathSync(custom);
-  }
   const activeLinkCtl = join(homedir(), '.gemini', 'config', 'plugins', 'codex-blackbox', 'scripts', 'bbx_ctl.py');
   return realpathSync(activeLinkCtl);
 }
@@ -85,7 +81,7 @@ function readTranscriptWorkspace(convId) {
   return '';
 }
 
-export function resolveWorkspace(data, fallbackConv = '') {
+function resolveWorkspace(data, fallbackConv = '') {
   const rawUri = typeof data?.workspaceUri === 'string' ? data.workspaceUri.trim() : '';
   if (rawUri.startsWith('file://') && !rawUri.includes('\0')) {
     try {

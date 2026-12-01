@@ -574,24 +574,22 @@ class GitFenceTests(RepoFixture):
             self.assertFalse(child.exists())
             self.assertEqual(git(self.repo, "branch", "--list", "feat/retry"), "")
 
-    def test_merge_main_retry_keeps_newer_main_and_child_cleanup_is_independent(self):
+    def test_merge_main_retry_keeps_newer_main_and_cleans_up_child_idempotently(self):
         branch = "feat/advance"
         data = bbx_git.child_create(self.repo, branch)
         child = Path(data["child_wt"])
         git(child, "commit", "--allow-empty", "-qm", "verified")
         verified = git(child, "rev-parse", "HEAD")
-        with self.assertRaises(bbx_schema.SchemaError) as unmerged:
-            bbx_git.cleanup_child_branch(self.repo, branch)
-        self.assertEqual(unmerged.exception.code, "UNMERGED_CHILD_BRANCH")
+        bbx_git.gc_repo(self.repo, apply=True)
         self.assertTrue(child.is_dir())
+        self.assertNotEqual(git(self.repo, "branch", "--list", branch), "")
         bbx_git.merge_child_to_main(self.repo, branch, verified)
         git(self.repo, "commit", "--allow-empty", "-qm", "advance main")
         newer_main = git(self.repo, "rev-parse", "HEAD")
         for _ in range(2):
-            merged = bbx_git.merge_child_to_main(self.repo, branch, verified)
+            merged = bbx_git.merge_child_to_main(self.repo, branch, verified, cleanup=True)
             self.assertEqual((merged["main_before"], merged["main_after"]), (newer_main, newer_main))
             self.assertEqual(git(self.repo, "rev-parse", "HEAD"), newer_main)
-            bbx_git.cleanup_child_branch(self.repo, branch)
             self.assertFalse(child.exists())
             self.assertEqual(git(self.repo, "branch", "--list", branch), "")
 

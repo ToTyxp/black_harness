@@ -1017,8 +1017,7 @@ raise RuntimeError("source must never execute")
             build_graph.assert_not_called()
 
     def test_timer_probe_accepts_an_overridden_config_directory(self):
-        with patch.dict(os.environ, CODEX_BLACKBOX_SELFTEST="0"), \
-             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
             self.assertTrue(bbx_ctl.check_timer_installed())
             self.assertEqual(run.call_args.args[0], [
                 "launchctl", "print", f"gui/{os.getuid()}/{bbx_ctl.TRIAGE_TIMER_LAUNCHD_LABEL}",

@@ -120,9 +120,10 @@ class GuardTests(RepositoryTest):
         script = "check_no_test_backdoors"
         self.assertEqual(self.gate(script).returncode, 0)
         self.write(file, "# comment\nfrom unittest import (TestCase, mock)\n"
-                         "flag = 'PYTEST_CURRENT_TEST'\ndef is_testing(): pass\n")
+                         "flag = 'PYTEST_CURRENT_TEST'\ndef is_testing(): pass\n"
+                         "env = 'CODEX_BLACKBOX_SELFTEST'\n")
         result = self.gate(script)
-        for line in (2, 3, 4):
+        for line in (2, 3, 4, 5):
             self.assert_finding(result, file, line, "no-test-backdoors", "inject test doubles")
 
     def test_ssot_gate_rejects_definitions_outside_guards(self):

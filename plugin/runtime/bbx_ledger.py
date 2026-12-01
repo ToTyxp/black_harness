@@ -89,10 +89,6 @@ def instance_path(repo_dir: str | Path, target_ref: str) -> Path:
     return instances_dir(repo_dir) / instance_key(target_ref)
 
 
-def intent_source_path(repo_dir: str | Path, target_ref: str) -> Path:
-    return instance_path(repo_dir, target_ref).with_suffix(".intent.json")
-
-
 def _metadata_directory(directory: Path, *, create: bool = False, strict: bool = False) -> bool:
     for path in (directory.parent, directory):
         if create:
