@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from contextlib import contextmanager
 import fnmatch
 import json
 import os
@@ -13,7 +14,7 @@ import re
 import stat
 import subprocess
 import sys
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from .defaults import MAX_STAGED_BLOB_BYTES
 from .policy import CREDENTIAL_BASENAMES, home_path, worker_seatbelt_denied_paths
@@ -21,7 +22,9 @@ from .policy import CREDENTIAL_BASENAMES, home_path, worker_seatbelt_denied_path
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 DYNAMIC_ROUTE_RE = re.compile(r"\[(?:\[\.\.\.|\.\.\.)?[A-Za-z_][A-Za-z0-9_-]*\]\]?")
 DIRECTORY_NOFOLLOW = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+REGULAR_NOFOLLOW = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 REVIEW_METADATA_NAMES = {".git", ".task-tmp"}
+GIT_ALTERNATE_FILES = ("alternates", "http-alternates")
 
 # Keep the source of the pattern outside the set it matches.
 SMELL_RE = re.compile(
@@ -75,6 +78,68 @@ def check_local_git_directory(directory: Path) -> None:
 def verification_denied_paths(home: Path) -> set[Path]:
     paths = worker_seatbelt_denied_paths(None, home=home) | {home / ".netrc"}
     return {Path(home_path(path, home)).resolve() for path in paths}
+
+
+@contextmanager
+def open_checkout_directory(root_fd: int, parts: Sequence[str]) -> Iterator[int]:
+    """Open an in-tree directory using only single-component no-follow lookups."""
+    current = os.dup(root_fd)
+    try:
+        for part in parts:
+            if not part or part in (".", "..") or "/" in part:
+                raise ValueError(f"Invalid checkout directory component: {part!r}")
+            child = os.open(part, DIRECTORY_NOFOLLOW, dir_fd=current)
+            os.close(current)
+            current = child
+        yield current
+    finally:
+        os.close(current)
+
+
+@contextmanager
+def open_git_admin_directory(path: Path) -> Iterator[int]:
+    """Open a declared Git administration directory without following path aliases."""
+    path = Path(os.path.abspath(path))
+    root_fd = os.open(path.anchor, DIRECTORY_NOFOLLOW)
+    try:
+        with open_checkout_directory(root_fd, path.parts[1:]) as fd:
+            yield fd
+    finally:
+        os.close(root_fd)
+
+
+def _read_git_admin_pointer(parent_fd: int, name: str, *, prefix: bytes = b"") -> str:
+    fd = os.open(name, REGULAR_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"Git {name} must be a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            value = stream.read().rstrip(b"\r\n")
+    finally:
+        os.close(fd)
+    if not value.startswith(prefix) or len(value) == len(prefix) or b"\0" in value:
+        raise ValueError(f"Invalid Git {name} pointer")
+    return os.fsdecode(value[len(prefix):])
+
+
+def review_git_admin_paths(repo: Path) -> tuple[Path, Path] | None:
+    """Read the worktree's Git directory and common directory declarations."""
+    with open_git_admin_directory(repo) as fd:
+        try:
+            entry = os.stat(".git", dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISDIR(entry.st_mode):
+            admin = repo / ".git"
+        else:
+            admin = repo / _read_git_admin_pointer(fd, ".git", prefix=b"gitdir: ")
+    admin = Path(os.path.abspath(admin))
+    with open_git_admin_directory(admin) as fd:
+        try:
+            common = admin / _read_git_admin_pointer(fd, "commondir")
+        except FileNotFoundError:
+            common = admin
+    return admin, Path(os.path.abspath(common))
 
 
 def _symlink_leaves_checkout(root_fd: int, path: Path) -> bool:

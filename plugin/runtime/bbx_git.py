@@ -7,10 +7,13 @@ Frozen interface contract shared by bbx.py, bbx_ledger.py, and V9 tests.
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager, nullcontext
+import ctypes
 from datetime import datetime, timezone
 import errno
+from functools import cache
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -224,7 +227,7 @@ def _check_object_store(repo_git):
     git_fence.check_local_git_directory(repo_git)
     objects = repo_git / "objects"
     if objects.is_symlink() or not objects.is_dir() or (objects / "info").is_symlink() or any(
-        os.path.lexists(objects / "info" / name) for name in ("alternates", "http-alternates")
+        os.path.lexists(objects / "info" / name) for name in git_fence.GIT_ALTERNATE_FILES
     ):
         _reject("ALTERNATES_DENY", f"Git objects must be self-contained: {objects}")
     if os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES") or os.environ.get("GIT_OBJECT_DIRECTORY"):
@@ -1103,86 +1106,350 @@ def merge_child_to_main(
     return {"main_before": current, "main_after": current if already_merged else verified, "target_ref": ref}
 
 
-def _review_copy_file(source, dest):
-    if sys.platform == "darwin":
-        cloned = subprocess.run(["/bin/cp", "-cRP", source, dest], capture_output=True)
-        if not cloned.returncode:
-            return dest
-    return shutil.copy2(source, dest, follow_symlinks=False)
+@cache
+def _review_clone_function():
+    if sys.platform != "darwin":
+        return None
+    system = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    clone = getattr(system, "fclonefileat", None)
+    if clone is not None:
+        clone.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int)
+        clone.restype = ctypes.c_int
+    return clone
 
 
-def _copy_review_git(repo, work):
-    if not os.path.lexists(repo / ".git"):
-        return
-    # Git plumbing must use these checkouts even when the caller has Git overrides.
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_LAZY_FETCH="1")
+def _entry_stat(parent, name):
+    try:
+        return os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
 
-    def run(cwd, *args, **kwargs):
-        return _git(cwd, *args, env=env, **kwargs)
 
-    def read(*args):
-        return run(repo, *args, stdout=subprocess.PIPE).stdout.removesuffix(b"\n")
+def _check_review_entry(expected, actual, path):
+    if actual is None or not os.path.samestat(expected, actual) or stat.S_IFMT(expected.st_mode) != stat.S_IFMT(actual.st_mode):
+        raise ValueError(f"Source entry changed while building review sandbox: {path}")
 
-    common = Path(os.fsdecode(read("rev-parse", "--path-format=absolute", "--git-common-dir")))
-    index = Path(os.fsdecode(read("rev-parse", "--path-format=absolute", "--git-path", "index")))
-    shared_index = read("rev-parse", "--path-format=absolute", "--shared-index-path")
-    obj_format = read("rev-parse", "--show-object-format").decode("ascii")
-    refs = read("for-each-ref", "--format=update %(refname) %(objectname)",
-                "refs/heads/", "refs/tags/", "refs/remotes/").splitlines()
-    head = subprocess.run(["git", "-C", repo, "symbolic-ref", "-q", "HEAD"], env=env, capture_output=True)
-    if head.returncode == 1:
-        refs.append(b"update HEAD " + read("rev-parse", "--verify", "HEAD"))
-    elif head.returncode:
-        head.check_returncode()
 
-    run(work, "init", "--quiet", "--template=", f"--object-format={obj_format}")
-    git_dir = work / ".git"
-    objects = common / "objects"
+def _copy_review_file(source, dest, name, expected, path):
+    if not stat.S_ISREG(expected.st_mode):
+        raise ValueError(f"Expected a regular file while building review sandbox: {path}")
+    fd = os.open(name, git_fence.REGULAR_NOFOLLOW, dir_fd=source)
+    try:
+        info = os.fstat(fd)
+        _check_review_entry(expected, info, path)
+        clone = _review_clone_function()
+        cloned = clone is not None and clone(fd, dest, os.fsencode(name), 0) == 0
+        if not cloned:
+            if clone is not None:
+                error = ctypes.get_errno()
+                if error not in (errno.EXDEV, errno.ENOTSUP, errno.ENOSYS):
+                    raise OSError(error, os.strerror(error), path)
+            out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dest)
+            with os.fdopen(fd, "rb", closefd=False) as stream, os.fdopen(out, "wb") as output:
+                shutil.copyfileobj(stream, output)
+                output.flush()
+                os.fchmod(out, stat.S_IMODE(info.st_mode))
+                os.utime(out, ns=(info.st_atime_ns, info.st_mtime_ns))
+        _check_review_entry(info, _entry_stat(source, name), path)
+    finally:
+        os.close(fd)
 
-    exclude = common / "info" / "exclude"
-    if not exclude.is_symlink() and exclude.is_file():
-        (git_dir / "info").mkdir(exist_ok=True)
-        _review_copy_file(exclude, git_dir / "info" / "exclude")
 
-    def skip_objects(directory, names):
-        return {name for name in names if name in ("alternates", "http-alternates")
-                or (Path(directory) / name).is_symlink()}
-
-    shutil.copytree(objects, git_dir / "objects", dirs_exist_ok=True,
-                    ignore=skip_objects, copy_function=_review_copy_file)
-    if (shallow := common / "shallow").is_file():
-        _review_copy_file(shallow.resolve(), git_dir / "shallow")
-    if index.is_file():
-        _review_copy_file(index.resolve(), git_dir / "index")
-    if shared_index:
-        path = Path(os.fsdecode(shared_index))
-        _review_copy_file(path.resolve(strict=True), git_dir / path.name)
-    if any((objects / "info" / name).exists() for name in ("alternates", "http-alternates")):
-        # Materialize objects reachable only through a source alternate without retaining its path.
-        with tempfile.TemporaryFile(dir=work.parent) as pack:
-            run(repo, "pack-objects", "--stdout", "--revs", "--indexed-objects",
-                input=b"".join(ref.rsplit(b" ", 1)[-1] + b"\n" for ref in refs), stdout=pack)
-            pack.seek(0)
-            run(work, "index-pack", "--stdin", stdin=pack, stdout=subprocess.DEVNULL)
-    if refs:
-        run(work, "update-ref", "--no-deref", "--stdin", input=b"\n".join(refs) + b"\n")
-    if not head.returncode:
-        run(work, "symbolic-ref", "HEAD", os.fsdecode(head.stdout.removesuffix(b"\n")))
-    if shared_index:
-        run(work, "update-index", "--no-split-index")
+def _remove_review_directory(parent, name):
+    fd = os.open(name, git_fence.DIRECTORY_NOFOLLOW, dir_fd=parent)
+    try:
+        os.fchmod(fd, stat.S_IMODE(os.fstat(fd).st_mode) | stat.S_IRWXU)
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    _remove_review_directory(fd, entry.name)
+                else:
+                    os.unlink(entry.name, dir_fd=fd)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=parent)
 
 
 def _remove_review_sandbox(root):
-    # Copytree preserves directory modes. Enable deletion without following worktree symlinks.
-    root.chmod(root.stat().st_mode | stat.S_IRWXU)
-    for directory, children, _ in os.walk(root, followlinks=False):
-        for name in children:
-            path = Path(directory) / name
-            mode = path.lstat().st_mode
-            if stat.S_ISDIR(mode):
-                path.chmod(mode | stat.S_IRWXU)
-    shutil.rmtree(root)
+    with git_fence.open_git_admin_directory(root.parent) as parent:
+        _remove_review_directory(parent, root.name)
+
+
+class _ReviewTreeCopy:
+    def __init__(self, source, dest, ignored_roots=(), *, git_objects=False):
+        self.source = source
+        self.dest = dest
+        self.ignored_roots = ignored_roots
+        self.git_objects = git_objects
+        self.links = []
+        self.source_escapes = []
+        self.skipped = []
+        self.directories = []
+
+    def copy(self, source, dest, parent=Path(), *, prunable=False):
+        with os.scandir(source) as entries:
+            for entry in entries:
+                name = entry.name
+                if name.casefold() in git_fence.REVIEW_METADATA_NAMES or (
+                    self.git_objects and name in git_fence.GIT_ALTERNATE_FILES
+                ):
+                    continue
+                path = parent / name
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    if not self._copy_directory(source, dest, name, path, info, prunable):
+                        return False
+                elif stat.S_ISLNK(info.st_mode):
+                    if not self.git_objects and not self._copy_symlink(source, dest, name, path, info, prunable):
+                        return False
+                else:
+                    _copy_review_file(source, dest, name, info, path)
+        return True
+
+    def _copy_directory(self, source, dest, name, path, info, prunable):
+        prune_root = path in self.ignored_roots and not prunable
+        links_before, escapes_before, dirs_before = len(self.links), len(self.source_escapes), len(self.directories)
+        os.mkdir(name, 0o700, dir_fd=dest)
+        with git_fence.open_checkout_directory(source, (name,)) as src:
+            _check_review_entry(info, os.fstat(src), path)
+            with git_fence.open_checkout_directory(dest, (name,)) as dst:
+                copied = self.copy(src, dst, path, prunable=prunable or prune_root)
+            _check_review_entry(info, _entry_stat(source, name), path)
+        if copied:
+            self.directories.append((path, info))
+        elif prune_root:
+            _remove_review_directory(dest, name)
+            del self.links[links_before:]
+            del self.source_escapes[escapes_before:]
+            del self.directories[dirs_before:]
+            self.skipped.append(path)
+        return copied or prune_root
+
+    def _copy_symlink(self, source, dest, name, path, info, prunable):
+        target = os.readlink(name, dir_fd=source)
+        escapes = git_fence.checkout_symlink_escapes(self.source, (path,))
+        _check_review_entry(info, _entry_stat(source, name), path)
+        if escapes:
+            if prunable:
+                return False
+            self.source_escapes.append(path)
+        os.symlink(target, name, dir_fd=dest)
+        self.links.append(path)
+        return True
+
+    def restore_directory_modes(self):
+        for path, info in self.directories:
+            with git_fence.open_checkout_directory(self.dest, path.parts) as fd:
+                os.utime(fd, ns=(info.st_atime_ns, info.st_mtime_ns))
+                os.fchmod(fd, stat.S_IMODE(info.st_mode))
+
+
+def _review_git_env(**extra):
+    # Ignore caller-supplied Git plumbing and configuration overrides.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_LAZY_FETCH="1", **extra)
+    return env
+
+
+def _review_git_run(repo, git_dir, *args, common=None, check=True, **kwargs):
+    env = _review_git_env(**({"GIT_COMMON_DIR": str(common)} if common is not None else {}))
+    return subprocess.run(
+        ["git", "--no-replace-objects", "-C", repo, f"--git-dir={git_dir}", f"--work-tree={repo}", *args],
+        env={**env, "GIT_GRAFT_FILE": ""}, check=check, **kwargs,
+    )
+
+
+def _copy_review_index(admin_fd, common_fd, dest_fd):
+    if (info := _entry_stat(admin_fd, "index")) is not None:
+        _copy_review_file(admin_fd, dest_fd, "index", info, "index")
+        with os.scandir(admin_fd) as entries:
+            for entry in entries:
+                if re.fullmatch(r"sharedindex\.[0-9a-f]{40}(?:[0-9a-f]{24})?", entry.name):
+                    _copy_review_file(admin_fd, dest_fd, entry.name, entry.stat(follow_symlinks=False), entry.name)
+
+    info = _entry_stat(common_fd, "info")
+    if info is not None and stat.S_ISDIR(info.st_mode):
+        with git_fence.open_checkout_directory(common_fd, ("info",)) as src:
+            _check_review_entry(info, os.fstat(src), "info")
+            exclude = _entry_stat(src, "exclude")
+            if exclude is not None and stat.S_ISREG(exclude.st_mode):
+                with git_fence.open_checkout_directory(dest_fd, ("info",)) as dst:
+                    _copy_review_file(src, dst, "exclude", exclude, "info/exclude")
+
+
+def _review_index_entries(repo, git_dir):
+    raw = _review_git_run(repo, git_dir, "ls-files", "--stage", "--sparse", "-z", stdout=subprocess.PIPE).stdout
+    for entry in raw.split(b"\0"):
+        if entry:
+            header, path = entry.split(b"\t", 1)
+            mode, oid, _ = header.split()
+            yield mode, oid, Path(os.fsdecode(path))
+
+
+def _copy_review_git(repo, work, *, index_only=False, git_dir=None):
+    if (paths := git_fence.review_git_admin_paths(repo)) is None:
+        return None
+    admin, common = paths
+    git_dir = git_dir if index_only else work / ".git"
+
+    def source(*args, **kwargs):
+        return _review_git_run(repo, admin, *args, common=common, **kwargs)
+
+    def read(*args):
+        return source(*args, stdout=subprocess.PIPE).stdout.removesuffix(b"\n")
+
+    def run(*args, **kwargs):
+        return _review_git_run(work, git_dir, *args, **kwargs)
+
+    with (git_fence.open_git_admin_directory(admin) as admin_fd,
+          git_fence.open_git_admin_directory(common) as common_fd):
+        for parent, name in ((admin_fd, "HEAD"), (common_fd, "config"), (common_fd, "shallow")):
+            info = _entry_stat(parent, name)
+            if (info is None and name != "shallow") or (info is not None and not stat.S_ISREG(info.st_mode)):
+                raise ValueError(f"Unsafe Git administration file: {name}")
+        with git_fence.open_checkout_directory(common_fd, ("objects",)) as objects:
+            obj_format = read("rev-parse", "--show-object-format").decode("ascii")
+            run("init", "--quiet", "--template=", f"--object-format={obj_format}")
+            # An empty template still creates an objects directory. Keep an explicit info directory for excludes.
+            (git_dir / "info").mkdir(exist_ok=True)
+            with git_fence.open_git_admin_directory(git_dir) as dst:
+                _copy_review_index(admin_fd, common_fd, dst)
+                if index_only:
+                    return git_dir
+                if (shallow := _entry_stat(common_fd, "shallow")) is not None:
+                    _copy_review_file(common_fd, dst, "shallow", shallow, "shallow")
+                # Copy objects with the same no-follow file and directory operations as the worktree.
+                _remove_review_directory(dst, "objects")
+                os.mkdir("objects", 0o700, dir_fd=dst)
+                with git_fence.open_checkout_directory(dst, ("objects",)) as target:
+                    copy = _ReviewTreeCopy(objects, target, git_objects=True)
+                    copy.copy(objects, target)
+                alternates = _review_has_alternates(objects)
+
+    refs = read("for-each-ref", "--format=update %(refname) %(objectname)",
+                "refs/heads/", "refs/tags/", "refs/remotes/").splitlines()
+    head = source("symbolic-ref", "-q", "HEAD", check=False, capture_output=True)
+    if head.returncode == 1:
+        refs.append(b"update HEAD " + read("rev-parse", "--verify", "HEAD"))
+    else:
+        head.check_returncode()
+    if alternates:
+        # Materialize reachable and staged objects without retaining the source alternate path.
+        oids = {ref.rsplit(b" ", 1)[-1] for ref in refs}
+        oids.update(oid for mode, oid, _ in _review_index_entries(work, git_dir) if mode != b"160000")
+        with tempfile.TemporaryFile(dir=work.parent) as pack:
+            source("pack-objects", "--stdout", "--revs", input=b"".join(oid + b"\n" for oid in sorted(oids)), stdout=pack)
+            pack.seek(0)
+            run("index-pack", "--stdin", stdin=pack, stdout=subprocess.DEVNULL)
+    if refs:
+        run("update-ref", "--no-deref", "--stdin", input=b"\n".join(refs) + b"\n")
+    if not head.returncode:
+        run("symbolic-ref", "HEAD", os.fsdecode(head.stdout.removesuffix(b"\n")))
+    if run("rev-parse", "--shared-index-path", stdout=subprocess.PIPE).stdout.rstrip(b"\n"):
+        run("update-index", "--no-split-index")
+    return git_dir
+
+
+def _review_has_alternates(objects):
+    if _entry_stat(objects, "info") is None:
+        return False
+    with git_fence.open_checkout_directory(objects, ("info",)) as info:
+        alternates = [_entry_stat(info, name) for name in git_fence.GIT_ALTERNATE_FILES]
+    if any(entry is not None and not stat.S_ISREG(entry.st_mode) for entry in alternates):
+        raise ValueError("Unsafe Git object alternates file")
+    return any(entry is not None for entry in alternates)
+
+
+class _ReviewIgnore:
+    def __init__(self, repo, source, scratch, git_dir):
+        self.repo = repo
+        self.source = source
+        self.scratch = scratch
+        self.worktrees = {Path(): git_dir}
+        self.tracked = set()
+        self.ignored_roots = set()
+        if git_dir is not None:
+            self._scan(Path(), git_dir)
+
+    def _scan(self, prefix, git_dir):
+        repo = self.repo / prefix
+        index = list(_review_index_entries(repo, git_dir))
+        tracked = {path for _, _, path in index}
+        self.tracked.update(prefix / path for path in tracked)
+        tracked_dirs = tracked | {parent for path in tracked for parent in path.parents}
+        sparse_dirs = {path for mode, _, path in index if mode == b"040000"}
+        raw = _review_git_run(repo, git_dir, "ls-files", "--others", "--ignored", "--exclude-standard",
+                              "--directory", "-z", stdout=subprocess.PIPE).stdout
+        for name in raw.split(b"\0"):
+            if name.endswith(b"/"):
+                path = Path(os.fsdecode(name))
+                if path not in tracked_dirs and sparse_dirs.isdisjoint(path.parents):
+                    self.ignored_roots.add(prefix / path)
+
+        for path in sorted({prefix / path for mode, _, path in index if mode == b"160000"}):
+            self.worktrees[path] = None
+            try:
+                with git_fence.open_checkout_directory(self.source, path.parts) as fd:
+                    initialized = _entry_stat(fd, ".git") is not None
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    raise
+                continue
+            if initialized:
+                metadata = Path(tempfile.mkdtemp(dir=self.scratch))
+                module = self.repo / path
+                if (module_git := _copy_review_git(module, module, index_only=True, git_dir=metadata)) is not None:
+                    self.worktrees[path] = module_git
+                    self._scan(path, module_git)
+
+    def ignored(self, paths):
+        groups = {}
+        for path in paths - self.tracked:
+            owner = next((parent for parent in path.parents if parent in self.worktrees), None)
+            if owner is not None and self.worktrees[owner] is not None:
+                groups.setdefault(owner, set()).add(path.relative_to(owner))
+
+        ignored = set()
+        for owner, local in groups.items():
+            payload = b"".join(os.fsencode(path) + b"\0" for path in sorted(local))
+            result = _review_git_run(self.repo / owner, self.worktrees[owner], "check-ignore", "-z", "--stdin",
+                                     check=False, input=payload, capture_output=True)
+            if result.returncode == 1:
+                continue
+            if result.returncode:
+                detail = compact_line(os.fsdecode(result.stderr))
+                raise ValueError(f"git check-ignore failed for {owner} ({result.returncode}): {detail}")
+            matches = {Path(os.fsdecode(path)) for path in result.stdout.split(b"\0") if path}
+            if not matches or not matches.issubset(local):
+                raise ValueError(f"Unexpected git check-ignore output for {owner}")
+            ignored.update(owner / match for match in matches)
+        return ignored
+
+
+def _build_review_checkout(repo, work):
+    work.mkdir(mode=0o700)
+    git_dir = _copy_review_git(repo, work)
+    scratch = work.parent / "submodule-git"
+    scratch.mkdir(mode=0o700)
+    with (git_fence.open_git_admin_directory(repo) as source,
+          git_fence.open_git_admin_directory(work) as dest):
+        ignore = _ReviewIgnore(repo, source, scratch, git_dir)
+        copy = _ReviewTreeCopy(source, dest, ignore.ignored_roots)
+        copy.copy(source, dest)
+        # Keep the source decisions since pruning can leave an escaping alias dangling in the copy.
+        escapes = git_fence.checkout_symlink_escapes(dest, copy.links) | set(copy.source_escapes)
+        ignored = ignore.ignored(escapes)
+        if rejected := escapes - ignored:
+            raise ValueError(f"Checkout symlink leaves the tree: {min(rejected)}")
+        for path in sorted(ignored):
+            with git_fence.open_checkout_directory(dest, path.parent.parts) as parent:
+                os.unlink(path.name, dir_fd=parent)
+        copy.restore_directory_modes()
+    _remove_review_sandbox(scratch)
+    skipped = sorted(ignored | set(copy.skipped))
+    if skipped:
+        paths = compact_line(", ".join(str(path) for path in skipped[:5]))
+        logging.getLogger(__name__).warning("Review sandbox skipped %d ignored paths (%s)", len(skipped), paths)
 
 
 @contextmanager
@@ -1219,16 +1486,15 @@ def review_cow_sandbox(repo_dir, *, config_dir, session_id=None):
         root.mkdir(mode=0o700)
         try:
             work = root / "work"
-            shutil.copytree(repo, work, symlinks=True, ignore=shutil.ignore_patterns(".git", ".task-tmp"),
-                            copy_function=_review_copy_file)
-            work.chmod(work.stat().st_mode | stat.S_IRWXU)
-            try:
-                git_fence.check_checkout_symlinks(work)
-            except git_fence.SchemaError as exc:
-                raise ValueError(str(exc)) from exc
-            _copy_review_git(repo, work)
+            _build_review_checkout(repo, work)
             yield work
-        finally:
+        except BaseException as failure:
+            try:
+                _remove_review_sandbox(root)
+            except Exception as cleanup:
+                failure.add_note(f"Review sandbox cleanup failed: {cleanup}")
+            raise
+        else:
             _remove_review_sandbox(root)
 
 
