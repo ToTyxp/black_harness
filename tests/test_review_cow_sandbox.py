@@ -1,5 +1,6 @@
 """Exercise review checkout isolation and Git path classification."""
 
+from contextlib import contextmanager
 import ctypes
 import errno
 import os
@@ -12,6 +13,9 @@ import unittest
 from unittest.mock import patch
 
 from tests.test_v9_core_and_guards import RepoFixture, bbx_git, git, git_fence
+
+import bbx_adapters
+from bbx_hook_events import classify_bridge_outcome
 
 
 class CheckoutFenceTests(unittest.TestCase):
@@ -273,3 +277,44 @@ class ReviewSandboxTests(RepoFixture):
             with self.assertRaisesRegex(ValueError, "^build failed$") as raised, self.sandbox():
                 self.fail("review received a failed build")
         self.assertIn("cleanup failed", " ".join(raised.exception.__notes__))
+
+
+class ReviewAdapterTests(RepoFixture):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(bbx_adapters, "_codex_executable", return_value="/usr/bin/true"))
+        self.enterContext(patch.object(bbx_adapters, "_proxy_preflight", return_value={}))
+        self.enterContext(patch.object(bbx_adapters, "prepare_home", return_value=self.config))
+        self.record = self.enterContext(patch.object(bbx_adapters, "record", return_value="local-event"))
+        self.request = bbx_adapters.TurnRequest("codex", "reviewer", str(self.repo), str(self.repo), "Review")
+
+    def test_build_failure_uses_exit_70_and_compacts_preflight_detail(self):
+        with (patch.object(bbx_git, "_build_review_checkout", side_effect=ValueError("invalid\n  link\x00")),
+              patch.object(bbx_adapters, "_dispatch_codex") as dispatch):
+            result = bbx_adapters._codex_turn(self.request, worker=False)
+        dispatch.assert_not_called()
+        self.assertFalse(result.ok)
+        self.assertEqual((result.exit_code, result.phase, result.reason), (70, "preflight", "review_sandbox_failed"))
+        self.assertEqual(result.preflight_event_id, "local-event")
+        self.assertEqual(classify_bridge_outcome(result.exit_code), (True, "GATE_NONZERO_EXIT"))
+        self.record.assert_called_once()
+        self.assertEqual(self.record.call_args.kwargs["raw_diag"], "review_sandbox_failed: invalid link")
+
+    def test_cleanup_failure_keeps_successful_review_text_and_session(self):
+        @contextmanager
+        def sandbox(*args, **kwargs):
+            yield self.root
+            raise OSError("cannot\n remove directory")
+
+        review = bbx_adapters.TurnResult(True, 0, "codex", "a-review-session", raw_text="Review complete")
+        with (patch.object(bbx_adapters, "review_cow_sandbox", sandbox),
+              patch.object(bbx_adapters, "_dispatch_codex", return_value=(review, "rollout", None))):
+            result = bbx_adapters._codex_turn(self.request, worker=False)
+        self.assertIs(result, review)
+        self.assertTrue(result.ok)
+        self.assertEqual((result.raw_text, result.session_id, result.phase), ("Review complete", "a-review-session", "turn"))
+        self.assertIsNone(result.preflight_event_id)
+        failure, success = self.record.call_args_list
+        self.assertEqual(failure.args[1], 70)
+        self.assertEqual(failure.kwargs["raw_diag"], "review_sandbox_cleanup_failed: cannot remove directory")
+        self.assertEqual(success.args[1], 0)

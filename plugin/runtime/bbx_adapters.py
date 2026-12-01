@@ -352,8 +352,11 @@ def _codex_turn(req, *, worker):
         isolated_review = role == "reviewer" and not readonly
         sandbox = (review_cow_sandbox(req.cwd, config_dir=config, session_id=req.session_id)
                    if isolated_review else nullcontext(req.cwd))
+        entered = False
+        result = None
         try:
             with sandbox as cwd:
+                entered = True
                 dispatch = replace(req, cwd=str(cwd), repo=repo) if isolated_review else req
                 with _codex_environment(PATH=search):
                     result, rollout, pool_failure = _dispatch_codex(
@@ -363,17 +366,26 @@ def _codex_turn(req, *, worker):
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             if not isolated_review:
                 raise
-            result = TurnResult(False, 75, req.backend, req.session_id, phase="preflight",
-                                reason="review_sandbox_failed", detail=str(exc))
-        else:
+            if not entered:
+                result = TurnResult(False, 70, req.backend, req.session_id, phase="preflight",
+                                    reason="review_sandbox_failed", detail=str(exc))
+            elif result is None:
+                raise
+            else:
+                record(action, 70, time.monotonic() - start, req.cwd,
+                       raw_diag=compact_line(f"review_sandbox_cleanup_failed: {exc}", RAW_DIAG_LIMIT), repo=repo)
+        if entered:
             event_id = record(action, result.exit_code or int(not result.ok), time.monotonic() - start,
                               req.cwd, rollout, result.metrics, raw_diag=_turn_diagnostic(result, pool_failure),
                               repo=repo)
             if result.phase == "preflight":
                 result.preflight_event_id = event_id
             return result
+    diagnostic = result.reason
+    if result.reason == "review_sandbox_failed":
+        diagnostic = compact_line(f"{result.reason}: {result.detail}", RAW_DIAG_LIMIT)
     result.preflight_event_id = record(action, result.exit_code, time.monotonic() - start,
-                                       req.cwd, raw_diag=result.reason, repo=repo)
+                                       req.cwd, raw_diag=diagnostic, repo=repo)
     return result
 
 
