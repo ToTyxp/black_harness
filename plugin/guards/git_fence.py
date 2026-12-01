@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import fnmatch
 import json
 import os
@@ -12,12 +13,15 @@ import re
 import stat
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .defaults import MAX_STAGED_BLOB_BYTES
 from .policy import CREDENTIAL_BASENAMES, home_path, worker_seatbelt_denied_paths
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+DYNAMIC_ROUTE_RE = re.compile(r"\[(?:\[\.\.\.|\.\.\.)?[A-Za-z_][A-Za-z0-9_-]*\]\]?")
+DIRECTORY_NOFOLLOW = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+REVIEW_METADATA_NAMES = {".git", ".task-tmp"}
 
 # Keep the source of the pattern outside the set it matches.
 SMELL_RE = re.compile(
@@ -73,20 +77,71 @@ def verification_denied_paths(home: Path) -> set[Path]:
     return {Path(home_path(path, home)).resolve() for path in paths}
 
 
-def check_checkout_symlinks(checkout: Path) -> None:
-    root = checkout.resolve(strict=True)
-    for path in checkout.rglob("*"):
-        if not path.is_symlink():
-            continue
-        try:
+def _symlink_leaves_checkout(root_fd: int, path: Path) -> bool:
+    if path.is_absolute():
+        return True
+    pending = deque(path.parts)
+    parents = [root_fd]
+    active = set()
+    try:
+        while pending:
+            part = pending.popleft()
+            if isinstance(part, tuple):
+                active.remove(part)
+                continue
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if len(parents) == 1:
+                    return True
+                if (parent := parents.pop()) is not None:
+                    os.close(parent)
+                continue
+
+            parent = parents[-1]
             try:
-                target = path.resolve(strict=True)
+                info = os.stat(part, dir_fd=parent, follow_symlinks=False) if parent is not None else None
             except FileNotFoundError:
-                target = path.resolve()
-        except (OSError, RuntimeError) as exc:
-            raise SchemaError("VERIFY_CHECKOUT_REJECT", f"Unresolvable checkout symlink: {path.relative_to(checkout)}") from exc
-        if not target.is_relative_to(root):
-            raise SchemaError("VERIFY_CHECKOUT_REJECT", f"Checkout symlink leaves the tree: {path.relative_to(checkout)}")
+                info = None
+            if info is not None and stat.S_ISLNK(info.st_mode):
+                directory = os.fstat(parent)
+                identity = (directory.st_dev, directory.st_ino, info.st_dev, info.st_ino)
+                if identity in active:
+                    return True
+                target = os.readlink(part, dir_fd=parent)
+                if target.startswith("/"):
+                    return True
+                active.add(identity)
+                pending.appendleft(identity)
+                pending.extendleft(reversed(target.split("/")))
+            elif info is not None and stat.S_ISDIR(info.st_mode):
+                parents.append(os.open(part, DIRECTORY_NOFOLLOW, dir_fd=parent))
+            else:
+                # A dangling suffix can still contain a lexical exit from the tree.
+                parents.append(None)
+        return False
+    finally:
+        for parent in parents[1:]:
+            if parent is not None:
+                os.close(parent)
+
+
+def checkout_symlink_escapes(root_fd: int, symlinks: Iterable[Path]) -> set[Path]:
+    """Find relative link paths that leave the opened checkout or expand cyclically."""
+    return {path for path in symlinks if _symlink_leaves_checkout(root_fd, path)}
+
+
+def check_checkout_symlinks(checkout: Path) -> None:
+    root_fd = os.open(checkout, DIRECTORY_NOFOLLOW)
+    try:
+        symlinks = (path.relative_to(checkout) for path in checkout.rglob("*") if path.is_symlink())
+        escapes = checkout_symlink_escapes(root_fd, symlinks)
+    except OSError as exc:
+        raise SchemaError("VERIFY_CHECKOUT_REJECT", f"Unresolvable checkout symlink: {exc}") from exc
+    finally:
+        os.close(root_fd)
+    if escapes:
+        raise SchemaError("VERIFY_CHECKOUT_REJECT", f"Checkout symlink leaves the tree: {min(escapes)}")
 
 
 # Match the literal markers without embedding them in the audited source.
@@ -162,6 +217,8 @@ def match_scope_pattern(rel_path: str, pattern: str) -> bool:
     for component in pat.split("/"):
         if component == "**":
             offsets = set(range(min(offsets), len(parts) + 1))
+        elif DYNAMIC_ROUTE_RE.fullmatch(component):
+            offsets = {offset + 1 for offset in offsets if offset < len(parts) and parts[offset] == component}
         else:
             offsets = {offset + 1 for offset in offsets
                        if offset < len(parts) and fnmatch.fnmatchcase(parts[offset], component)}
