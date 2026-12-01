@@ -19,16 +19,28 @@ def _relative(root, name):
 
 
 def _findings(root, report, entries):
-    if not isinstance(report, dict) or not isinstance(report.get("files"), list) or not isinstance(report.get("issues"), list):
-        raise ValueError("expected files and issues lists in the Knip response")
-    for name in report["files"]:
+    if not isinstance(report, dict) or not isinstance(report.get("issues"), list):
+        raise ValueError("expected an issues list in the Knip response")
+    raw_files = report.get("files", [])
+    if not isinstance(raw_files, list):
+        raise ValueError("expected files to be a list when present in the Knip response")
+    seen_files = set()
+    for name in raw_files:
         file = _relative(root, name)
-        if root / file not in entries:
+        if root / file not in entries and file not in seen_files:
+            seen_files.add(file)
             yield f"JavaScript · {file}:1 · Knip found no module consumer"
     for item in report["issues"]:
         if not isinstance(item, dict):
             raise ValueError("expected a Knip issue object")
         file = _relative(root, item.get("file"))
+        issue_files = item.get("files")
+        if issue_files:
+            if not isinstance(issue_files, list):
+                raise ValueError("expected issue files to be a list in the Knip response")
+            if root / file not in entries and file not in seen_files:
+                seen_files.add(file)
+                yield f"JavaScript · {file}:1 · Knip found no module consumer"
         if root / file in entries:
             continue
         for export in item.get("exports", ()):
@@ -49,7 +61,11 @@ def findings(repo, root, files, entries):
     if os.path.lexists(dependencies):
         return ["缺证 · JavaScript: archived node_modules prevents use of the local Knip installation"]
     dependencies.symlink_to(knip.parent.parent, target_is_directory=True)
+    temp_pkg = root / "package.json"
+    created_pkg = not os.path.lexists(temp_pkg)
     try:
+        if created_pkg:
+            temp_pkg.write_text('{"name": "bbx-patrol-snapshot", "private": true}\n', encoding="utf-8")
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".json", prefix=".bbx-knip-", dir=root) as config:
             entry_files = sorted(path.relative_to(root).as_posix() for path in entries if path.suffix in JS_SUFFIXES)
             config_data = {}
@@ -69,4 +85,6 @@ def findings(repo, root, files, entries):
     except (OSError, ValueError, TypeError, subprocess.TimeoutExpired) as exc:
         return [f"缺证 · JavaScript: could not read Knip evidence ({exc})"]
     finally:
+        if created_pkg:
+            temp_pkg.unlink(missing_ok=True)
         dependencies.unlink()

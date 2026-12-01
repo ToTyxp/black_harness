@@ -238,14 +238,23 @@ class ScaffoldTests(RepositoryTest):
         self.assertEqual((self.repo / "README.md").read_text(), "# Existing project\n")
         self.assertEqual(os.readlink(self.repo / "CLAUDE.md"), "AGENTS.md")
         for file in ("AGENTS.md", "README.md", "docs/architecture.md", ".agents/notes/README.md",
-                     "docs/postmortem/README.md", "doc-budgets.json", "Makefile", "scripts/checks/check_docs.py"):
+                     "docs/postmortem/README.md", "doc-budgets.json", "Makefile",
+                     "scripts/checks/ratchet.py", "scripts/checks/check_docs_and_notes.py"):
             self.assertTrue((self.repo / file).is_file(), file)
+        fast_ok = self.command("make", "check-fast", f"PYTHON={sys.executable}")
+        self.assertEqual(fast_ok.returncode, 0, fast_ok.stdout + fast_ok.stderr)
+        self.write("docs/bad.md", "# Bad\n\nWrapped response shape\non a second line with [missing](nope.md).\n")
+        fast_fail = self.command("make", "check-fast", f"PYTHON={sys.executable}")
+        self.assert_finding(fast_fail, "docs/bad.md", 3, "concrete-terms", "name the exact JSON")
+        self.assert_finding(fast_fail, "docs/bad.md", 4, "md-wrap", "join the paragraph")
+        self.assert_finding(fast_fail, "docs/bad.md", 4, "local-link", "link to an existing")
+        (self.repo / "docs/bad.md").unlink()
         for file in ("TODO.md", "IDEAS.md", "LEARNINGS.md"):
             self.write(file, "local only\n")
             self.assertIn("info/exclude", self.git("check-ignore", "-v", file))
         self.git("config", "user.name", "Fixture")
         self.git("config", "user.email", "fixture@example.com")
-        archived = self.write(ARCHIVE, "old note\n")
+        archived = self.write(ARCHIVE, "# Archived\n\nStatus: archived\n\n## Alternatives considered\n\nOld choice.\n")
         base = self.commit()
         result = self.scaffold(self.repo)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -505,16 +514,50 @@ class PatrolTests(RepositoryTest):
         subprocess.run(["git", "-C", str(legacy_repo), "config", "user.email", "f@e"], check=True)
         arch_note = legacy_repo / ARCHIVE
         arch_note.parent.mkdir(parents=True, exist_ok=True)
-        arch_note.write_text("frozen\n", encoding="utf-8")
+        arch_note.write_text("# Frozen\n\nStatus: archived\n\n## Alternatives considered\n\nOriginal.\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(legacy_repo), "add", "."], check=True)
         subprocess.run(["git", "-C", str(legacy_repo), "commit", "-m", "base"], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(legacy_repo), "switch", "-c", "feat/edit"], check=True, capture_output=True)
-        arch_note.write_text("tampered\n", encoding="utf-8")
+        arch_note.write_text("# Frozen\n\nStatus: archived\n\n## Alternatives considered\n\nTampered.\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(legacy_repo), "commit", "-am", "tamper"], check=True, capture_output=True)
         chk = subprocess.run(["make", "check", f"PYTHON={sys.executable}"],
                              cwd=legacy_repo, capture_output=True, text=True)
         self.assertNotEqual(chk.returncode, 0)
-        self.assertIn("existing archive entry changed", chk.stdout)
+        self.assertIn("existing archive entry", chk.stdout)
+
+        # 3b. Knip v6 issues[*].files schema + Makefile $(PYTHON) entry + archived relative CLAUDE.md symlink.
+        knip6_repo = self.repo.parent / "knip6-patrol"
+        subprocess.run([sys.executable, "-B", str(SCAFFOLD), "--repo", str(knip6_repo)], check=True,
+                       capture_output=True, env={**os.environ, "GIT_CEILING_DIRECTORIES": str(self.repo.parent)})
+        subprocess.run(["git", "-C", str(knip6_repo), "config", "user.name", "F"], check=True)
+        subprocess.run(["git", "-C", str(knip6_repo), "config", "user.email", "f@e"], check=True)
+        (knip6_repo / "package.json").write_text('{"name":"k6","private":true}\n', encoding="utf-8")
+        (knip6_repo / "dead6.mjs").write_text("export const x = 1;\n", encoding="utf-8")
+        (knip6_repo / "mod6.mjs").write_text("export function unused6() { return 1; }\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(knip6_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(knip6_repo), "commit", "-m", "init"], check=True, capture_output=True)
+        k6_base = subprocess.check_output(["git", "-C", str(knip6_repo), "rev-parse", "HEAD"], text=True).strip()
+        patrol.cursor.ensure_cursor_initialized(knip6_repo, seed_sha=k6_base)
+        for idx in range(10):
+            subprocess.run(["git", "-C", str(knip6_repo), "commit", "--allow-empty", "-m", f"k{idx+1}"],
+                           check=True, capture_output=True)
+        k6_json = {
+            "issues": [
+                {"file": "dead6.mjs", "exports": [], "files": [{"name": "dead6.mjs"}]},
+                {"file": "mod6.mjs", "exports": [{"name": "unused6", "line": 1}], "files": []},
+            ],
+        }
+        k6_bin = knip6_repo / "node_modules/.bin/knip"
+        k6_bin.parent.mkdir(parents=True, exist_ok=True)
+        k6_bin.write_text("#!/bin/sh\nprintf '%s\\n' '" + json.dumps(k6_json) + "'\n", encoding="utf-8")
+        k6_bin.chmod(0o700)
+        ws_k6 = self.write_json("ws_k6.json", {"workspaces": {str(knip6_repo): {"paused": False}}})
+        self.assertEqual(patrol.run_once(ws_k6), [])
+        k6_rpt = patrol.cursor.report_path(knip6_repo).read_text(encoding="utf-8")
+        self.assertIn("dead6.mjs:1 · Knip found no module consumer", k6_rpt)
+        self.assertIn("mod6.mjs:1 · Knip found no consumer for export unused6", k6_rpt)
+        self.assertNotIn("CLAUDE.md", k6_rpt)
+        self.assertNotIn("scripts/checks/", k6_rpt)
 
         # 4. Cursor resists stale head rewind & git rev-list error; linked pause governs patrol;
         #    pyproject.toml cli:_run entrypoint protects _run while catching _unused.

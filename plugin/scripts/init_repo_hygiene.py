@@ -6,11 +6,13 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
 
 PLUGIN = Path(__file__).resolve().parents[1]
+HYGIENE_TEMPLATES = PLUGIN / "scripts/hygiene_checks"
 for directory in (PLUGIN, PLUGIN / "runtime"):
     sys.path.insert(0, str(directory))
 
@@ -20,25 +22,51 @@ from guards.git_fence import normalize_rel_repo_path
 
 
 LOCAL_NOTES = ("TODO.md", "IDEAS.md", "LEARNINGS.md")
+TEMPLATE_CHECKS = ("ratchet.py", "markdown_sources.py", "docs_history.py", "check_docs_and_notes.py")
 DOC_BUDGETS = {
     "AGENTS.md": {"max_words": 250, "max_lines": 40},
     "README.md": {"max_words": 600, "max_lines": 100},
     "docs/architecture.md": {"max_words": 900, "max_lines": 120},
 }
-DOCS = {
-    "AGENTS.md": """# Repository instructions
+MAKEFILE = """PYTHON ?= python3
+BASE_SHA ?= $(shell git merge-base HEAD refs/heads/main 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || git rev-parse --verify HEAD 2>/dev/null)
 
-Read the [architecture](docs/architecture.md) before changing module interfaces.
+.PHONY: check-fast check
+check-fast:
+\t$(PYTHON) -B scripts/checks/check_docs_and_notes.py --mode fast
+
+check: check-fast
+\t$(if $(BASE_SHA),$(PYTHON) -B scripts/checks/check_docs_and_notes.py --mode history --base-sha "$(BASE_SHA)",@true)
+"""
+
+
+def _docs(arch_doc):
+    docs = {
+        "AGENTS.md": f"""# Repository instructions
+
+Read the [architecture]({arch_doc}) before changing module interfaces.
 
 Run make check-fast during edits and make check before merging. See the [note conventions](.agents/notes/README.md) when recording a decision.
 """,
-    "README.md": """# Project
+        "README.md": f"""# Project
 
 Describe what the project does and how to get started.
 
-Read the [architecture](docs/architecture.md) for module responsibilities. Run make check before merging.
+Read the [architecture]({arch_doc}) for module responsibilities. Run make check before merging.
 """,
-    "docs/architecture.md": """# Architecture
+        ".agents/notes/README.md": """# Decision notes
+
+Store dated notes under a state directory (proposed, implemented, rejected, or archived) and a category directory (feature, bug-fix, simplification, architecture, process, or testing).
+
+Name each note yyyy-mm-dd-topic.md, set Status to its directory name, and include an Alternatives considered section. Remove draft sections from implemented notes and preserve archived entries.
+""",
+        "docs/postmortem/README.md": """# Postmortems
+
+Name each incident note with a four-digit number followed by its title. Include an Executive summary and a Guardrails section that links to the regression test or guard.
+""",
+    }
+    if arch_doc == "docs/architecture.md":
+        docs["docs/architecture.md"] = """# Architecture
 
 Describe the main data flow and show where callers enter the system.
 
@@ -48,86 +76,8 @@ Describe the main data flow and show where callers enter the system.
 ## Invariants
 
 Record constraints that apply across modules.
-""",
-    ".agents/notes/README.md": """# Decision notes
-
-Store dated notes under a state directory (proposed, implemented, rejected, or archived) and a category directory (feature, bug-fix, simplification, architecture, process, or testing).
-
-Name each note yyyy-mm-dd-topic.md, set Status to its directory name, and include an Alternatives considered section. Remove draft sections from implemented notes and preserve archived entries.
-""",
-    "docs/postmortem/README.md": """# Postmortems
-
-Name each incident note with a four-digit number followed by its title. Include an Executive summary and a Guardrails section that links to the regression test or guard.
-""",
-}
-MAKEFILE = """PYTHON ?= python3
-BASE_SHA ?= $(shell git merge-base HEAD refs/heads/main 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null)
-
-.PHONY: check-fast check
-check-fast:
-\t$(PYTHON) -B scripts/checks/check_docs.py
-
-check: check-fast
-\tBASE_SHA="$(BASE_SHA)" $(PYTHON) -B scripts/checks/check_archived_notes.py
 """
-# These starter checks travel with the installed plugin and become ordinary repository files.
-CHECK_DOCS = r'''"""Check document budgets from the local file tree."""
-
-import json
-from pathlib import Path
-import re
-
-root = Path(__file__).resolve().parents[2]
-budgets = json.loads((root / "doc-budgets.json").read_text(encoding="utf-8"))
-words = re.compile(r"[\u3400-\u9fff]|(?:(?![\u3400-\u9fff])[^\W_])+")
-failed = False
-for name, limits in budgets.items():
-    path = (root / name).resolve()
-    if not path.is_relative_to(root) or not path.is_file():
-        print(f"{name}:1: [doc-budget] document is missing -> Fix: restore it inside the repository")
-        failed = True
-        continue
-    text = path.read_text(encoding="utf-8")
-    for key, count in (("max_lines", len(text.splitlines())), ("max_words", len(words.findall(text)))):
-        if key in limits and count > limits[key]:
-            metric = key.removeprefix("max_")
-            print(f"{name}:1: [doc-budget] {count} {metric} exceeds the budget -> Fix: trim to {limits[key]} {metric}")
-            failed = True
-raise SystemExit(int(failed))
-'''
-CHECK_ARCHIVE = r'''"""Preserve archived notes that already exist in the selected base."""
-
-import os
-from pathlib import Path
-import subprocess
-
-root = Path(__file__).resolve().parents[2]
-git = ["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(root)]
-env = {**os.environ, "GIT_GRAFT_FILE": ""}
-raw_base = os.environ.get("BASE_SHA", "").strip()
-if not raw_base:
-    for candidate in ("refs/heads/main", "origin/main"):
-        probe = subprocess.run([*git, "merge-base", "HEAD", candidate], env=env, capture_output=True, text=True)
-        if probe.returncode == 0 and probe.stdout.strip():
-            raw_base = probe.stdout.strip()
-            break
-if not raw_base:
-    raise SystemExit("Set BASE_SHA to an existing base commit (for example refs/heads/main).")
-base = subprocess.run(
-    [*git, "rev-parse", "--verify", "--end-of-options", raw_base + "^{commit}"],
-    env=env, capture_output=True,
-)
-if base.returncode:
-    raise SystemExit("Set BASE_SHA to an existing base commit.")
-changed = subprocess.check_output(
-    [*git, "diff", "--no-ext-diff", "--no-renames", "--diff-filter=DMT", "--name-only", "-z",
-     base.stdout.decode().strip(), "--", ".agents/notes/archived"], env=env,
-)
-for name in changed.split(b"\0"):
-    if name:
-        print(f"{os.fsdecode(name)}:1: [archived-notes] existing archive entry changed -> Fix: restore it from the base")
-raise SystemExit(int(bool(changed)))
-'''
+    return docs
 
 
 def _git(repo, *args, check=True):
@@ -177,8 +127,6 @@ def _destination(root, file):
 
 
 def _ensure_makefile_targets(makefile_path):
-    import re
-
     content = makefile_path.read_text(encoding="utf-8")
     has_fast = bool(re.search(r"(?m)^check-fast\s*:", content))
     has_check = bool(re.search(r"(?m)^check\s*:", content))
@@ -190,14 +138,14 @@ def _ensure_makefile_targets(makefile_path):
     if not has_check and "BASE_SHA" not in content:
         append.append(
             "BASE_SHA ?= $(shell git merge-base HEAD refs/heads/main 2>/dev/null "
-            "|| git merge-base HEAD origin/main 2>/dev/null)"
+            "|| git merge-base HEAD origin/main 2>/dev/null || git rev-parse --verify HEAD 2>/dev/null)"
         )
     if not has_fast:
-        append.append(".PHONY: check-fast\ncheck-fast:\n\t$(PYTHON) -B scripts/checks/check_docs.py")
+        append.append(".PHONY: check-fast\ncheck-fast:\n\t$(PYTHON) -B scripts/checks/check_docs_and_notes.py --mode fast")
     if not has_check:
         append.append(
             ".PHONY: check\ncheck: check-fast\n"
-            "\tBASE_SHA=\"$(BASE_SHA)\" $(PYTHON) -B scripts/checks/check_archived_notes.py"
+            "\t$(if $(BASE_SHA),$(PYTHON) -B scripts/checks/check_docs_and_notes.py --mode history --base-sha \"$(BASE_SHA)\",@true)"
         )
     prefix = "" if not content or content.endswith("\n") else "\n"
     makefile_path.write_text(content + prefix + "\n" + "\n\n".join(append) + "\n", encoding="utf-8")
@@ -206,19 +154,21 @@ def _ensure_makefile_targets(makefile_path):
 def initialize(path):
     root = _repository(path)
     has_legacy_arch = (root / "ARCHITECTURE.md").is_file() and not (root / "docs/architecture.md").exists()
+    arch_doc = "ARCHITECTURE.md" if has_legacy_arch else "docs/architecture.md"
     budgets = dict(DOC_BUDGETS)
-    docs = dict(DOCS)
     if has_legacy_arch:
         # Preserve active legacy ARCHITECTURE.md for Atlas until /bbx-map migrates its table rows.
-        docs.pop("docs/architecture.md", None)
         budgets.pop("docs/architecture.md", None)
         budgets["ARCHITECTURE.md"] = {"max_words": 900, "max_lines": 120}
+    template_files = {
+        f"scripts/checks/{name}": (HYGIENE_TEMPLATES / name).read_text(encoding="utf-8")
+        for name in TEMPLATE_CHECKS
+    }
     files = {
-        **docs,
+        **_docs(arch_doc),
         "doc-budgets.json": json.dumps(budgets, indent=2) + "\n",
         "Makefile": MAKEFILE,
-        "scripts/checks/check_docs.py": CHECK_DOCS,
-        "scripts/checks/check_archived_notes.py": CHECK_ARCHIVE,
+        **template_files,
     }
     destinations = {file: _destination(root, file) for file in (*files, "CLAUDE.md")}
     _local_excludes(root)
@@ -227,6 +177,8 @@ def initialize(path):
         try:
             with destinations[file].open("x", encoding="utf-8") as stream:
                 stream.write(content)
+            if file.endswith("check_docs_and_notes.py"):
+                destinations[file].chmod(0o755)
         except FileExistsError:
             continue
     if makefile_existed:

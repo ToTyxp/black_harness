@@ -42,7 +42,7 @@ def _strings(data, key=None):
     elif isinstance(data, list):
         for item in data:
             yield from _strings(item, key)
-    elif isinstance(data, str) and key in {"command", "args", "script", "entrypoint", "entry_point", "path"}:
+    elif isinstance(data, str) and key in {"command", "args", "script", "entry", "entrypoint", "entry_point", "path"}:
         if key == "command":
             try:
                 yield from shlex.split(data)
@@ -88,12 +88,24 @@ def host_entries(root, files):
                 entries.update(_paths(root, path.parent, (m["path"] for m in _STRING_PATH.finditer(text))))
             elif path.suffix in JS_SUFFIXES:
                 for line in path.read_text(encoding="utf-8").splitlines():
-                    if re.search(r"\b(?:readFile(?:Sync)?|sendFile|route|page)\s*\(", line):
-                        entries.update(_paths(root, path.parent, (m["path"] for m in _STRING_PATH.finditer(line))))
+                    candidates = [m["path"] for m in _STRING_PATH.finditer(line)]
+                    if re.search(r"\b(?:readFile(?:Sync)?|sendFile|route|page|URL)\s*\(", line):
+                        entries.update(_paths(root, path.parent, candidates))
+                    else:
+                        entries.update(_paths(root, path.parent, (c for c in candidates if c.endswith((".html", ".htm")))))
             elif path.name == "Makefile" or path.suffix == ".sh":
                 for line in path.read_text(encoding="utf-8").splitlines():
-                    match = re.search(r"\bpython(?:3(?:\.\d+)?)?(?:\s+-[A-Za-z]+)*\s+([^\s;&|]+\.py)\b", line)
-                    if match and not line.lstrip().startswith("#"):
+                    if line.lstrip().startswith("#"):
+                        continue
+                    for match in re.finditer(
+                        r"(?:\$\(PYTHON\)|\$\{PYTHON\}|\bpython(?:3(?:\.\d+)?)?)(?:\s+-[A-Za-z]+)*\s+([^\s;&|]+\.py)\b",
+                        line,
+                    ):
+                        entries.update(_paths(root, path.parent, [match[1].strip("\"'")]))
+                    for match in re.finditer(
+                        r"\b(?:bash|sh|zsh|node)(?:\s+-[A-Za-z]+)*\s+([^\s;&|]+\.(?:sh|js|mjs|cjs))\b",
+                        line,
+                    ):
                         entries.update(_paths(root, path.parent, [match[1].strip("\"'")]))
             elif path.name == "pyproject.toml":
                 if tomllib is None:

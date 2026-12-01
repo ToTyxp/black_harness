@@ -123,6 +123,12 @@ RELEASE_REQUIRED_FILES = (
     "runtime/bbx_adapters.py",
     "runtime/bbx_codex_pool.py",
     "runtime/hooks/commit-msg",
+    "scripts/init_repo_hygiene.py",
+    "scripts/hygiene_checks/__init__.py",
+    "scripts/hygiene_checks/ratchet.py",
+    "scripts/hygiene_checks/markdown_sources.py",
+    "scripts/hygiene_checks/docs_history.py",
+    "scripts/hygiene_checks/check_docs_and_notes.py",
 )
 RELEASE_EXECUTABLE_FILES = ("runtime/hooks/commit-msg",)
 

@@ -68,6 +68,10 @@ class References:
         self.calls = defaultdict(set)
         for path, module in modules.items():
             self.by_name[module.name].add(path)
+            if "." in module.name:
+                top, rest = module.name.split(".", 1)
+                if top in {"plugin", "lib", "app"}:
+                    self.by_name[rest].add(path)
             self.by_leaf[module.name.rsplit(".", 1)[-1]].add(path)
 
     def resolve(self, source, name, relative=False):

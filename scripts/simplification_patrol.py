@@ -56,6 +56,14 @@ def _archive_main(repo, scratch, expected):
                     shutil.copyfileobj(contents, destination)
                 if member.mode & 0o100:
                     target.chmod(0o700)
+            elif member.issym() and member.linkname and not Path(member.linkname).is_absolute():
+                joined = os.path.normpath(os.path.join(os.path.dirname(relative), member.linkname))
+                if joined not in {"", "."} and not joined.startswith("..") and ".git" not in Path(joined).parts:
+                    target = tree / relative
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.symlink_to(member.linkname)
+                else:
+                    notes.append(f"缺证 · {relative}: archived link or special file was skipped")
             else:
                 notes.append(f"缺证 · {relative}: archived link or special file was skipped")
     archive.unlink()

@@ -14,6 +14,7 @@ else:
 
 _OWNERS = {
     "CREDENTIAL_ROOTS": "plugin/guards/policy.py",
+    "CODEX_SENSITIVE_PATHS": "plugin/guards/policy.py",
     "RELEASE_RULE_FILES": "plugin/guards/defaults.py",
 }
 _ASSIGNMENT = re.compile(r"^\s*(?:(?:export|readonly|local|const|let|var)\s+)*(\w+)\s*(?::[^=\n]+)?=(?!=)\s*(.+)")
