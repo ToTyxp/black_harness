@@ -22,18 +22,23 @@ from guards.git_fence import normalize_rel_repo_path
 
 
 LOCAL_NOTES = ("TODO.md", "IDEAS.md", "LEARNINGS.md")
-TEMPLATE_CHECKS = ("ratchet.py", "markdown_sources.py", "docs_history.py", "check_docs_and_notes.py")
+TEMPLATE_CHECKS = (
+    "ratchet.py", "markdown_sources.py", "docs_history.py", "check_docs_and_notes.py", "check_repo_layout.py",
+)
+LAYOUT_CHECK = "$(PYTHON) -B scripts/checks/check_repo_layout.py"
+FAST_RULE = re.compile(r"(?m)^check-fast[ \t]*(::?)[^\n]*(?:\n(?:\t[^\n]*|[ \t]*#[^\n]*|[ \t]*(?=\n|$)))*")
 DOC_BUDGETS = {
     "AGENTS.md": {"max_words": 250, "max_lines": 40},
     "README.md": {"max_words": 600, "max_lines": 100},
     "docs/architecture.md": {"max_words": 900, "max_lines": 120},
 }
-MAKEFILE = """PYTHON ?= python3
+MAKEFILE = f"""PYTHON ?= python3
 BASE_SHA ?= $(shell git merge-base HEAD refs/heads/main 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || git rev-parse --verify HEAD 2>/dev/null)
 
 .PHONY: check-fast check
 check-fast:
 \t$(PYTHON) -B scripts/checks/check_docs_and_notes.py --mode fast
+\t{LAYOUT_CHECK}
 
 check: check-fast
 \t$(if $(BASE_SHA),$(PYTHON) -B scripts/checks/check_docs_and_notes.py --mode history --base-sha "$(BASE_SHA)",@true)
@@ -128,25 +133,37 @@ def _destination(root, file):
 
 def _ensure_makefile_targets(makefile_path):
     content = makefile_path.read_text(encoding="utf-8")
-    has_fast = bool(re.search(r"(?m)^check-fast\s*:", content))
+    fast_rules = list(FAST_RULE.finditer(content))
     has_check = bool(re.search(r"(?m)^check\s*:", content))
-    if has_fast and has_check:
-        return
     append = []
-    if "PYTHON ?=" not in content and "PYTHON:=" not in content and "PYTHON =" not in content:
-        append.append("PYTHON ?= python3")
-    if not has_check and "BASE_SHA" not in content:
+    if not fast_rules:
         append.append(
-            "BASE_SHA ?= $(shell git merge-base HEAD refs/heads/main 2>/dev/null "
-            "|| git merge-base HEAD origin/main 2>/dev/null || git rev-parse --verify HEAD 2>/dev/null)"
+            ".PHONY: check-fast\ncheck-fast:\n"
+            "\t$(PYTHON) -B scripts/checks/check_docs_and_notes.py --mode fast\n"
+            f"\t{LAYOUT_CHECK}"
         )
-    if not has_fast:
-        append.append(".PHONY: check-fast\ncheck-fast:\n\t$(PYTHON) -B scripts/checks/check_docs_and_notes.py --mode fast")
+    elif not any("scripts/checks/check_repo_layout.py" in rule[0]
+                 or "bbx-check-repo-layout" in rule[0].splitlines()[0].split()
+                 for rule in fast_rules):
+        append.append(
+            f".PHONY: bbx-check-repo-layout\ncheck-fast{fast_rules[0][1]} bbx-check-repo-layout\n"
+            f"bbx-check-repo-layout:\n\t{LAYOUT_CHECK}"
+        )
     if not has_check:
         append.append(
             ".PHONY: check\ncheck: check-fast\n"
             "\t$(if $(BASE_SHA),$(PYTHON) -B scripts/checks/check_docs_and_notes.py --mode history --base-sha \"$(BASE_SHA)\",@true)"
         )
+        if "BASE_SHA" not in content:
+            append.insert(
+                0,
+                "BASE_SHA ?= $(shell git merge-base HEAD refs/heads/main 2>/dev/null "
+                "|| git merge-base HEAD origin/main 2>/dev/null || git rev-parse --verify HEAD 2>/dev/null)",
+            )
+    if not append:
+        return
+    if not re.search(r"(?m)^PYTHON[ \t]*[:?+]?=", content):
+        append.insert(0, "PYTHON ?= python3")
     prefix = "" if not content or content.endswith("\n") else "\n"
     makefile_path.write_text(content + prefix + "\n" + "\n\n".join(append) + "\n", encoding="utf-8")
 
@@ -177,7 +194,7 @@ def initialize(path):
         try:
             with destinations[file].open("x", encoding="utf-8") as stream:
                 stream.write(content)
-            if file.endswith("check_docs_and_notes.py"):
+            if file in {"scripts/checks/check_docs_and_notes.py", "scripts/checks/check_repo_layout.py"}:
                 destinations[file].chmod(0o755)
         except FileExistsError:
             continue

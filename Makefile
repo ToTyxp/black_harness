@@ -4,6 +4,7 @@ BASE_SHA ?= $(shell git merge-base HEAD refs/heads/main 2>/dev/null || printf HE
 .PHONY: check-fast check install-patrol
 
 check-fast:
+	$(PYTHON) -B scripts/checks/check_repo_layout.py
 	$(PYTHON) -B scripts/checks/check_docs_and_notes.py --mode fast
 	$(PYTHON) -B scripts/gen_cli_reference.py --check
 	$(PYTHON) -B scripts/checks/check_no_test_backdoors.py

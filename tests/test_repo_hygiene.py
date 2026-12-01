@@ -240,7 +240,8 @@ class ScaffoldTests(RepositoryTest):
         self.assertEqual(os.readlink(self.repo / "CLAUDE.md"), "AGENTS.md")
         for file in ("AGENTS.md", "README.md", "docs/architecture.md", ".agents/notes/README.md",
                      "docs/postmortem/README.md", "doc-budgets.json", "Makefile",
-                     "scripts/checks/ratchet.py", "scripts/checks/check_docs_and_notes.py"):
+                     "scripts/checks/ratchet.py", "scripts/checks/check_docs_and_notes.py",
+                     "scripts/checks/check_repo_layout.py"):
             self.assertTrue((self.repo / file).is_file(), file)
         fast_ok = self.command("make", "check-fast", f"PYTHON={sys.executable}")
         self.assertEqual(fast_ok.returncode, 0, fast_ok.stdout + fast_ok.stderr)
@@ -265,6 +266,30 @@ class ScaffoldTests(RepositoryTest):
         archived.unlink()
         result = self.command("make", "check", f"BASE_SHA={base}", f"PYTHON={sys.executable}")
         self.assert_finding(result, ARCHIVE, 1, "archived-notes", "restore")
+
+    def test_adds_layout_check_to_existing_make_targets_once(self):
+        existing = "check-fast:\n\t@echo existing check-fast\n\ncheck: check-fast\n\t@echo existing check\n"
+        makefile = self.write("Makefile", existing)
+        result = self.scaffold(self.repo)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        contents = makefile.read_text()
+        self.assertTrue(contents.startswith(existing))
+        self.assertEqual(contents.count("scripts/checks/check_repo_layout.py"), 1)
+
+        fast_ok = self.command("make", "check-fast", f"PYTHON={sys.executable}")
+        self.assertEqual(fast_ok.returncode, 0, fast_ok.stdout + fast_ok.stderr)
+        self.assertIn("existing check-fast", fast_ok.stdout)
+        stray = self.write("stray.py", "")
+        fast_fail = self.command("make", "check-fast", f"PYTHON={sys.executable}")
+        self.assert_finding(fast_fail, stray.name, 1, "repo-layout", "move it")
+
+        layout = self.repo / "scripts/checks/check_repo_layout.py"
+        layout.write_text(layout.read_text() + "\n# project-owned comment\n")
+        original_layout = layout.read_bytes()
+        result = self.scaffold(self.repo)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(makefile.read_text(), contents)
+        self.assertEqual(layout.read_bytes(), original_layout)
 
     def test_linked_worktree_uses_common_cursor_and_exclude_without_overwriting_files(self):
         self.init_git()

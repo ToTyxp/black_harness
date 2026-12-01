@@ -129,6 +129,7 @@ RELEASE_REQUIRED_FILES = (
     "scripts/hygiene_checks/markdown_sources.py",
     "scripts/hygiene_checks/docs_history.py",
     "scripts/hygiene_checks/check_docs_and_notes.py",
+    "scripts/hygiene_checks/check_repo_layout.py",
 )
 RELEASE_EXECUTABLE_FILES = ("runtime/hooks/commit-msg",)
 
