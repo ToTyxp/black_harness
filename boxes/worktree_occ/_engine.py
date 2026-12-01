@@ -101,18 +101,20 @@ class WorktreeOccEngine:
             state.save_run(run)
         return run
 
-    def run_slice(self, repo: Path, run_id: str, slice_id: str, *, tier="sol", auto_stage=False,
+    def run_slice(self, repo: Path, run_id: str, slice_id: str, *, model=None, effort=None, auto_stage=False,
                   continue_turn=False, note="", findings=None, expect_round=None):
         run_id, slice_id = _ids(run_id, slice_id)
         repo, state = g.repository(repo)
-        return self._rounds.run(repo, state, run_id, slice_id, tier=tier, auto_stage=auto_stage, continuation=continue_turn,
-                                reverify=False, expect_round=expect_round, note=note, findings=findings)
+        return self._rounds.run(repo, state, run_id, slice_id, model=model, effort=effort, auto_stage=auto_stage,
+                                continuation=continue_turn, reverify=False, expect_round=expect_round,
+                                note=note, findings=findings)
 
     def reverify_slice(self, repo: Path, run_id: str, slice_id: str, *, auto_stage=False, expect_round=None, note=""):
         run_id, slice_id = _ids(run_id, slice_id)
         repo, state = g.repository(repo)
-        return self._rounds.run(repo, state, run_id, slice_id, tier="sol", auto_stage=auto_stage, continuation=False,
-                                reverify=True, expect_round=expect_round, note=note, findings=None)
+        return self._rounds.run(repo, state, run_id, slice_id, model=None, effort=None, auto_stage=auto_stage,
+                                continuation=False, reverify=True, expect_round=expect_round,
+                                note=note, findings=None)
 
     def update_spec(self, repo: Path, run_id: str, slice_id: str, *, patch):
         run_id, slice_id = _ids(run_id, slice_id)

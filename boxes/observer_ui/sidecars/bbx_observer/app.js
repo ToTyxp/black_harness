@@ -79,7 +79,15 @@ async function refreshLedger() {
   try {
     const { status } = await read('/api/status', { workspaceUri: await workspaceUri() });
     if (status) {
-      renderRows('runs', status.runs, (row) => row.run_id, (row) => row.last_event, (row) => row.updated_at);
+      renderRows(
+        'runs',
+        status.runs,
+        (row) => row.goal || row.run_id,
+        (row) => Number.isInteger(row.total_slices) && row.total_slices > 0
+          ? `${row.staged_slices ?? 0}/${row.total_slices} · ${row.last_event}`
+          : row.last_event,
+        (row) => row.updated_at,
+      );
       renderRows('merges', status.merges, (row) => row.target_ref, (row) => row.verified_sha?.slice(0, 12),
         (row) => row.merged_at);
       renderRows('events', status.events, (row) => row.action,

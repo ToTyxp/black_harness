@@ -72,18 +72,24 @@ def latest(item):
     return item["rounds"][-1] if item["rounds"] else None
 
 
+WORKER_HARNESS_INSTRUCTIONS = (
+    "Work inside this isolated slice checkout and follow the repository's own AGENTS.md or CLAUDE.md for domain style.\n"
+    "- Read repository-relative context_refs first. Write only within scope.allowed and never modify scope.protected, .git/, or .task-tmp/.\n"
+    "- Keep scratch files inside .task-tmp/ or $TMPDIR, redirect build outputs to $TMPDIR when supported, and leave a clean checkout before returning.\n"
+    "- Commit logical steps with ./.task-tmp/bbx-step-git add and ./.task-tmp/bbx-step-git commit using '<feat|fix|refactor|test|docs|chore>(<slice_id>): <summary>' followed by 'Intent: ...', 'Approach: ...', and 'Verify: ...' lines (the commit-msg hook stamps BBX round trailers).\n"
+    "- Treat the frozen verify_cmd as the verification ceiling for this slice; the host re-verifies the committed tree in an isolated Seatbelt sandbox.\n"
+    "- If a check hits a sandbox limit (no network, port/socket bind denied, or missing browser), stop waiting immediately: record optional check limits in assumptions, or set state to 'blocked' with the command and error in summary when verify_cmd itself is blocked.\n"
+    "- Return only a JSON object matching {\"state\": \"completed\"|\"blocked\"|\"failed\", \"summary\": \"...\", \"assumptions\": [...]}."
+)
+
+
 def _prompt(run, item, attempt, note, findings):
     payload = {
         "run_id": run["run_id"], "slice_id": item["slice_id"], "round_id": attempt["round_id"],
         "base_sha": run["base_sha"], "goal": run["goal"], "expected_head_sha": attempt["expected_head_sha"],
         "spec_version": attempt["spec_version"], **attempt["spec"], "findings": findings or "", "note": note,
     }
-    return (
-        "Use context_refs as repository-relative references. Commit progress with ./.task-tmp/bbx-step-git.\n"
-        "Use the slice_id in the commit title, followed by Intent, Approach and Verify body lines.\n"
-        "Return only the worker receipt. The frozen verify_cmd is the verification ceiling for this slice. "
-        "The host independently verifies the committed result.\n\n" + json.dumps(payload, indent=2)
-    )
+    return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 def _turn_data(turn):
@@ -172,7 +178,7 @@ class SliceRounds:
             recovered["recovery_error"] = exc.to_payload()
         self._save(state, run["run_id"], item["slice_id"], recovered, finished=True)
 
-    def run(self, repo, state, run_id, sid, *, tier, auto_stage, continuation, reverify, expect_round, note, findings):
+    def run(self, repo, state, run_id, sid, *, model, effort, auto_stage, continuation, reverify, expect_round, note, findings):
         with state.slice_lock(run_id, sid):
             run, item, attempt = self._start(repo, state, run_id, sid, expect_round, continuation, reverify)
             wt = Path(item["wt_real"])
@@ -181,9 +187,12 @@ class SliceRounds:
                 turn = TurnResult(True, 0, session_id=attempt["session_id"], worker_state="completed")
             else:
                 clones.configure_round(wt, run_id, sid, attempt["round_id"], attempt["spec"]["scope"], self.fence)
-                request = TurnRequest(cwd=str(wt), repo=str(repo), prompt=_prompt(run, item, attempt, note, findings),
-                                      sandbox="worktree", tier=tier, output_schema=WORKER_RECEIPT_SCHEMA,
-                                      session_id=attempt["session_id"])
+                request = TurnRequest(
+                    cwd=str(wt), repo=str(repo), prompt=_prompt(run, item, attempt, note, findings),
+                    sandbox="worktree", model=model, effort=effort,
+                    instructions=WORKER_HARNESS_INSTRUCTIONS,
+                    output_schema=WORKER_RECEIPT_SCHEMA, session_id=attempt["session_id"],
+                )
                 try:
                     turn = self.worker_turn(request)
                 except Exception as exc:

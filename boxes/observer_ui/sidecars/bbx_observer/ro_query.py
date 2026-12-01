@@ -110,6 +110,9 @@ def _runs(directory):
             continue
         seen.add(run_id)
         last_evt = "batch_landed" if record.get("landed") else "run_active"
+        slices = record.get("slices") if isinstance(record.get("slices"), dict) else {}
+        total_slices = len(record.get("planned_slices") or slices)
+        staged_slices = sum(1 for item in slices.values() if isinstance(item, dict) and item.get("staged_oid"))
         yield (
             str((record.get("landed") or {}).get("ts") or record.get("ts") or ""),
             mtime_ns,
@@ -117,6 +120,8 @@ def _runs(directory):
                 "run_id": run_id,
                 **_select(record, _RUN_FIELDS),
                 "goal": record.get("goal", ""),
+                "staged_slices": staged_slices,
+                "total_slices": total_slices,
                 "last_event": last_evt,
                 "updated_at": (record.get("landed") or {}).get("ts") or record.get("ts") or "",
             },

@@ -50,7 +50,8 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
         "run",
         positionals=(("run_id", True), ("slice_id", True)),
         options=(
-            OptionSpec("--tier", default="sol"),
+            OptionSpec("--model"),
+            OptionSpec("--effort"),
             OptionSpec("--auto-stage", takes_value=False),
             OptionSpec("--continue", dest="continue_turn", takes_value=False),
             OptionSpec("--note", default=""),

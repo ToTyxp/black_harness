@@ -50,11 +50,14 @@ class ConductorTests(unittest.TestCase):
         required = (
             "rules/GEMINI.md", "rules/WORKFLOWS.md", "rules/REPO_HYGIENE.md",
             "agents/bbx-squad-lead.md", "skills/bbx-plan-max/SKILL.md",
-            "prompts/CODE_REVIEW_PROMPT.md", "prompts/PLAN_AUDIT_PROMPT.md", "prompts/WORKER_AGENTS.md",
+            "prompts/CODE_REVIEW_PROMPT.md", "prompts/PLAN_AUDIT_PROMPT.md",
         )
+        self.assertFalse((CONDUCTOR / "prompts/WORKER_AGENTS.md").exists())
         text = {name: (CONDUCTOR / name).read_text(encoding="utf-8") for name in required}
         self.assertTrue(all(content.strip() for content in text.values()))
         self.assertIn("Proceed", text["rules/GEMINI.md"])
+        self.assertIn("invoke_subagent", text["rules/GEMINI.md"])
+        self.assertIn("LEARNINGS.md", text["rules/GEMINI.md"])
         workflows = text["rules/WORKFLOWS.md"]
         self.assertIn("force_ask", workflows)
         self.assertIn("BBX_RUNTIME_BIN", workflows)
@@ -105,6 +108,15 @@ class ObserverTests(unittest.TestCase):
             _write_records(bbx / "runs" / "demo.jsonl",
                            {"type": "run_created", "target_ref": "refs/heads/feat/demo", "ts": "2026-01-01"},
                            {"type": "slice_staged", "ts": "2026-01-02"}, tail='{"type": "batch')
+            run_json = bbx / "runs" / "modern.json"
+            run_json.write_text(json.dumps({
+                "run_id": "modern",
+                "target_ref": "refs/heads/feat/modern",
+                "goal": "Ship V10",
+                "planned_slices": ["s1", "s2"],
+                "slices": {"s1": {"staged_oid": "b" * 40}, "s2": {"staged_oid": None}},
+                "ts": "2026-01-05",
+            }))
             merge = bbx / "merges" / "demo.json"
             merge.parent.mkdir()
             merge.write_text(json.dumps({"verified_sha": "a" * 40, "merged_at": "2026-01-03"}))
@@ -115,13 +127,17 @@ class ObserverTests(unittest.TestCase):
                            {"repo_hash": "repo_others", "event_id": "unrelated"},
                            {"repo_hash": repo_hash, "event_id": "newer", "action": "merge_main",
                             "local_only": {"raw_diag": "internal data"}}, tail='{"event_id": "torn"}')
-            (event_path.parent / "2026-01-04.jsonl").symlink_to(event_path)
+            (event_path.parent / "2006-01-04.jsonl").symlink_to(event_path)
             before = _snapshot(root)
 
             status = self._query(linked, logs)
 
-            self.assertEqual([row["run_id"] for row in status["runs"]], ["demo"])
-            self.assertEqual(status["runs"][0]["last_event"], "slice_staged")
+            self.assertEqual([row["run_id"] for row in status["runs"]], ["modern", "demo"])
+            self.assertEqual(
+                (status["runs"][0]["goal"], status["runs"][0]["staged_slices"], status["runs"][0]["total_slices"]),
+                ("Ship V10", 1, 2),
+            )
+            self.assertEqual(status["runs"][1]["last_event"], "slice_staged")
             self.assertEqual(status["merges"], [{"verified_sha": "a" * 40, "merged_at": "2026-01-03"}])
             self.assertEqual(status["events"], [
                 {"event_id": "newer", "action": "merge_main"}, {"event_id": "older", "action": "probe"},

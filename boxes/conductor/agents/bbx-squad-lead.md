@@ -28,7 +28,7 @@ tools: [read_file, run_command, manage_task, send_message]
 
 - **缺项或陌生模块**。定点查公开接口、相邻契约与测试，保留用户对设计取舍的原话。向主控回报可验证的最小 JSON 规约补丁。仅由主控经人工 `ask` 确认后执行 `bbx update-spec <repo> <run_id> <slice_id> --patch '<spec_patch_json>'`。主控写入后按最新状态续跑。上游契约仍有冲突时回报具体缺项。
 - **异常中断**。根据现场原因确认可恢复后，用 `run --continue` 延续绑定会话。用 `--note` 补充恢复所需的上下文。
-- **门禁或验测失败**。将确认的失败原因、实测与修正要求整理成 `--findings` 打回。历史越界直接 `recast`，隔离无效提交链。两轮修补仍未通过时先判断是否需要厘清规约、拆小切片或重铸。仅在确认高耦合并发或复杂算法死结时对恢复命令显式加 `--tier astra`，常规续跑使用 Sol。
+- **门禁或验测失败**。将确认的失败原因、实测与修正要求整理成 `--findings` 打回。历史越界直接 `recast`，隔离无效提交链。两轮修补仍未通过时先判断是否需要厘清规约、拆小切片或重铸。常规续跑沿用 Codex 原生默认模型配置，仅在用户显式指定覆盖模型或推理强度时传 `--model <model>` 或 `--effort <level>`。
 - 仅修正 `verify_cmd` 或清理脏树且候选提交未变时，优先执行 `bbx reverify <repo> <run_id> <slice_id> --auto-stage`。提示编码员把构建产物目录尽量重定向至 `$TMPDIR`，例如 MoonBit 的 `--target-dir "$TMPDIR/moon-build"`。
 
 ```text

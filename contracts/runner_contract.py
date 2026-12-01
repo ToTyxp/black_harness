@@ -31,13 +31,11 @@ class TurnRequest:
     repo: str
     prompt: str
     sandbox: SandboxMode = "readonly"
-    tier: str = "sol"
     model: Optional[str] = None
     effort: Optional[str] = None
     instructions: Optional[str] = None
     output_schema: Optional[Mapping[str, Any]] = None
     session_id: Optional[str] = None
-    compaction_extensions: int = 0
 
 
 @dataclass(frozen=True)
@@ -53,7 +51,6 @@ class TurnResult:
     reason: str = ""
     detail: str = ""
     can_retry_salvage: bool = False
-    compaction_exhausted: bool = False
     metrics: Mapping[str, Any] = field(default_factory=dict)
     preflight_event_id: Optional[str] = None
 

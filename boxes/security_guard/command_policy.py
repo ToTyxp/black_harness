@@ -13,7 +13,7 @@ from .shell_guard import (
 )
 
 
-CONFIRM_BBX = frozenset({"batch-init", "update-spec", "merge-main"})
+CONFIRM_BBX = frozenset({"update-spec", "merge-main"})
 _RELEASE_SCRIPTS = frozenset({"publish-release.sh", "publish-plugin-release.sh"})
 _HOST_PROGRAMS = frozenset({"sudo", "su", "launchctl", "security", "osascript"})
 _READ_COMMANDS = frozenset({

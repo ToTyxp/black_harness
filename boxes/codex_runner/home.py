@@ -5,17 +5,33 @@ from contextlib import suppress
 from hashlib import sha256
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import socket
 import stat
 import tempfile
+import tomllib
 
 from vocab.errors import BbxError
 
 
 ProxyCheck = Callable[[str, int, int], None]
+
+_INHERITED_SCALAR_KEYS = (
+    "model",
+    "model_provider",
+    "model_reasoning_effort",
+    "model_reasoning_summary",
+    "model_verbosity",
+    "service_tier",
+    "profile",
+    "oss_provider",
+    "chatgpt_base_url",
+    "openai_base_url",
+)
+_INHERITED_TABLE_KEYS = ("model_providers", "profiles")
 
 
 def private_directory(path: Path) -> None:
@@ -97,11 +113,59 @@ def _copy_auth(source: Path, home: Path) -> None:
                 write_private(target, stream.read())
 
 
+def _toml_key(key: str) -> str:
+    return key if key and all(ch.isalnum() or ch in "-_" for ch in key) else json.dumps(key, ensure_ascii=False)
+
+
+def _toml_value(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("Non-finite float in TOML")
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(item) for item in value) + "]"
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _emit_table(lines: list[str], path: tuple[str, ...], mapping: dict[str, object]) -> None:
+    scalars = [(k, v) for k, v in mapping.items() if not isinstance(v, dict)]
+    subtables = [(k, v) for k, v in mapping.items() if isinstance(v, dict)]
+    if path and (scalars or not subtables):
+        lines.append(f"[{'.'.join(_toml_key(part) for part in path)}]")
+    for k, v in scalars:
+        lines.append(f"{_toml_key(str(k))} = {_toml_value(v)}")
+    for k, v in subtables:
+        _emit_table(lines, (*path, str(k)), v)
+
+
+def _load_native_defaults(source: Path) -> dict[str, object]:
+    cfg_path = source / "config.toml"
+    with suppress(OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            extracted: dict[str, object] = {}
+            for key in _INHERITED_SCALAR_KEYS:
+                if key in raw and not isinstance(raw[key], dict):
+                    extracted[key] = raw[key]
+            for key in _INHERITED_TABLE_KEYS:
+                if isinstance(raw.get(key), dict):
+                    extracted[key] = raw[key]
+            return extracted
+    return {}
+
+
 def prepare_home(config: Path, proxy: dict[str, str], denied_paths: tuple[str, ...] | list[str] = ()) -> Path:
     home = config / "codex-home"
     private_directory(home)
     user_home = Path.home()
     source = Path(os.environ.get("CODEX_HOME") or user_home / ".codex").expanduser().resolve()
+    native = _load_native_defaults(source) if source != home else {}
     if source != home:
         _copy_auth(source, home)
     write_private(home / ".env", proxy_settings(proxy))
@@ -112,20 +176,34 @@ def prepare_home(config: Path, proxy: dict[str, str], denied_paths: tuple[str, .
             denied_set.add(str(expanded))
     # Never block the isolated codex-home itself so Codex can read its own config.toml/.env/auth.json
     denied_set.discard(str(home))
-    text = (
-        'cli_auth_credentials_store = "file"\n'
-        'web_search = "disabled"\n'
-        '[analytics]\nenabled = false\n'
-        '[skills.bundled]\nenabled = false\n'
-        '[shell_environment_policy]\ninherit = "core"\n'
-    )
+
+    lines: list[str] = [
+        'cli_auth_credentials_store = "file"',
+        'web_search = "disabled"',
+    ]
+    for key in _INHERITED_SCALAR_KEYS:
+        if key in native:
+            lines.append(f"{_toml_key(key)} = {_toml_value(native[key])}")
+    for key in _INHERITED_TABLE_KEYS:
+        table = native.get(key)
+        if isinstance(table, dict) and table:
+            _emit_table(lines, (key,), table)
+    lines.extend([
+        "[analytics]",
+        "enabled = false",
+        "[skills.bundled]",
+        "enabled = false",
+        "[shell_environment_policy]",
+        'inherit = "core"',
+    ])
     for profile in ("bbx_readonly", "bbx_workspace"):
-        text += f'[permissions.{profile}.filesystem]\n":root" = "read"\n'
+        lines.append(f"[permissions.{profile}.filesystem]")
+        lines.append('":root" = "read"')
         if profile == "bbx_workspace":
-            text += '":project_roots" = { "." = "write" }\n'
+            lines.append('":project_roots" = { "." = "write" }')
         for path in sorted(denied_set):
-            text += f'{json.dumps(path, ensure_ascii=False)} = "none"\n'
-    write_private(home / "config.toml", text.encode())
+            lines.append(f'{json.dumps(path, ensure_ascii=False)} = "none"')
+    write_private(home / "config.toml", ("\n".join(lines) + "\n").encode("utf-8"))
     return home
 
 

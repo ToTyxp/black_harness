@@ -13,7 +13,6 @@ VALID_COMPONENTS = frozenset({
     "codex_runner",
     "worktree_occ",
     "security_guard",
-    "triage_alerter",
     "other",
 })
 
@@ -29,7 +28,6 @@ VALID_ACTIONS = frozenset({
     "land_batch",
     "merge_main",
     "probe",
-    "triage_scan",
     "other_tool",
 })
 

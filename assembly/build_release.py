@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export and verify immutable chmod a-w four-bundle V10 release snapshots."""
+"""Export and verify immutable chmod a-w three-plugin V10 release snapshots."""
 
 from __future__ import annotations
 
@@ -22,9 +22,8 @@ if not __package__:
 from boxes.security_guard import RELEASE_RULE_FILES
 from vocab import BbxError, parse_commit_oid
 
-BUNDLES = ("bbx-runtime", "bbx-conductor", "bbx-observer", "triage-alerter")
+BUNDLES = ("bbx-runtime", "bbx-conductor", "bbx-observer")
 RUNTIME_BOXES = ("security_guard", "worktree_occ", "codex_runner", "fact_ledger")
-ALERTER_BOXES = ("fact_ledger", "triage_alerter")
 
 RUNTIME_PLUGIN_JSON = {
     "name": "bbx-runtime",
@@ -92,34 +91,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from assembly.runtime_hook import main
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-"""
-
-ALERTER_WRAPPER = """#!/usr/bin/env python3
-from pathlib import Path
-import sys
-
-ROOT = Path(__file__).resolve().parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from assembly.alerter_entry import main
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-"""
-
-RESOLVE_TICKET_WRAPPER = """#!/usr/bin/env python3
-from pathlib import Path
-import sys
-
-ROOT = Path(__file__).resolve().parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from boxes.triage_alerter.resolve_ticket import main
 
 if __name__ == "__main__":
     raise SystemExit(main())
@@ -267,22 +238,6 @@ def build_release_snapshot(
                 ob_dir = staging_dir / "bbx-observer"
                 _copy_clean_tree(src_root / "boxes" / "observer_ui", ob_dir)
 
-                ta_dir = staging_dir / "triage-alerter"
-                (ta_dir / "boxes").mkdir(parents=True, exist_ok=True)
-                (ta_dir / "assembly").mkdir(parents=True, exist_ok=True)
-                _copy_clean_tree(src_root / "vocab", ta_dir / "vocab")
-                _copy_clean_tree(src_root / "contracts", ta_dir / "contracts")
-                (ta_dir / "boxes" / "__init__.py").write_text('"""Exported alerter boxes."""\n', encoding="utf-8")
-                for box in ALERTER_BOXES:
-                    _copy_clean_tree(src_root / "boxes" / box, ta_dir / "boxes" / box)
-                shutil.copyfile(src_root / "assembly" / "__init__.py", ta_dir / "assembly" / "__init__.py")
-                shutil.copyfile(src_root / "assembly" / "alerter_entry.py", ta_dir / "assembly" / "alerter_entry.py")
-                alerter_py = ta_dir / "alerter.py"
-                alerter_py.write_text(ALERTER_WRAPPER, encoding="utf-8")
-                resolve_py = ta_dir / "resolve_ticket.py"
-                resolve_py.write_text(RESOLVE_TICKET_WRAPPER, encoding="utf-8")
-                executables.update({alerter_py.resolve(), resolve_py.resolve()})
-
                 _freeze_readonly_recursive(staging_dir, executables)
                 validate_release_snapshot(staging_dir)
                 os.rename(staging_dir, final_dir)
@@ -332,8 +287,6 @@ def validate_release_snapshot(release_dir: Path) -> None:
         "bbx-runtime/runtime/runtime_hook.py",
         "bbx-runtime/hooks/pre-commit",
         "bbx-runtime/hooks/commit-msg",
-        "triage-alerter/alerter.py",
-        "triage-alerter/resolve_ticket.py",
     ):
         target = root / rel_exec
         if not target.is_file() or not (target.stat().st_mode & 0o111):

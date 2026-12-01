@@ -4,9 +4,9 @@ Status: implemented
 
 ## Decision
 
-BBX V10 将原单体插件重铸为 `vocab/`、`contracts/`、`boxes/`、`assembly/` 四层单向黑盒拓扑，并经单一中间软链 `~/.gemini-codex-runs/releases/current` 原子导出无头执行底座 `bbx-runtime`、零代码编排规则包 `bbx-conductor`、纯只读观测面板 `bbx-observer` 与独立分诊入口 `triage-alerter`。
+BBX V10 将原单体插件重铸为 `vocab/`、`contracts/`、`boxes/`、`assembly/` 四层单向黑盒拓扑，并经单一中间软链 `~/.gemini-codex-runs/releases/current` 原子导出无头执行底座 `bbx-runtime`、零代码编排规则包 `bbx-conductor` 与纯只读观测面板 `bbx-observer` 三件套快照。
 
-本次重铸彻底清零八类历史冗余负担：① 移除侧车意图修订状态机、会话流水字节偏移扫描、中文放行正则与拦截 `ask_question` 自动代答闭环，在唯一钩子入口 `assembly/runtime_hook.py` 剥离宿主 `Command output:` 外壳以支撑 `preflight_event_id` 去重，首尾人工锚点分别收敛至原生计划确认与 `merge-main` 确认；② 移除确定性重跑归因器与 `retry-report` 子命令并归档停用遗留定时侧车；③ 移除手写 AST 架构地图引擎与 `atlas` 子命令；④ 移除旧离线减法巡检脚本、语言扫描器与主干游标；⑤ 移除 `-a never` 降级执行栈及 `contracts/cli_contract.py` 中的全量预留后端标志，统一走 `boxes/codex_runner/` 常驻热池；⑥ 移除可写面板控制脚本与状态切换技能，`boxes/observer_ui/` 仅暴露无副作用只读查询；⑦ 移除 28 个文件的平行模拟排练框架，切换为 `tests/contracts/` 单盒契约考卷、`scripts/checks/check_box_boundaries.py` 静态围栏与 `tests/assembly/` 只读快照总装冒烟；⑧ 将 `boxes/triage_alerter/` 独立出运行时插件，并将 `boxes/exp_patrol/` 隔离为未注册进总装层的单向试验舱。
+本次重铸彻底清零八类历史冗余负担：① 移除侧车意图修订状态机、会话流水字节偏移扫描、中文放行正则与拦截 `ask_question` 自动代答闭环，在唯一钩子入口 `assembly/runtime_hook.py` 剥离宿主 `Command output:` 外壳以支撑 `preflight_event_id` 去重，首尾人工锚点分别收敛至原生计划确认与 `merge-main` 确认；② 移除确定性重跑归因器与 `retry-report` 子命令并归档停用遗留定时侧车；③ 移除手写 AST 架构地图引擎与 `atlas` 子命令；④ 移除旧离线减法巡检脚本、语言扫描器与主干游标；⑤ 移除 `-a never` 降级执行栈、全量预留后端标志与私有模型别名黑话，让隔离 `CODEX_HOME` 继承用户原生配置并统一走 `boxes/codex_runner/` 常驻热池；⑥ 移除可写面板控制脚本与状态切换技能，`boxes/observer_ui/` 仅暴露无副作用只读查询；⑦ 移除 28 个文件的平行模拟排练框架，切换为 `tests/contracts/` 单盒契约考卷、`scripts/checks/check_box_boundaries.py` 静态围栏与 `tests/assembly/` 只读快照总装冒烟；⑧ 整块剥离后台邮件分诊与定时 LaunchAgent 守护任务（异常事实统一归口本地 `boxes/fact_ledger/` 脱敏游标供外部独立读取），并将 `boxes/exp_patrol/` 隔离为未注册进总装层的单向试验舱。
 
 ## Alternatives considered
 

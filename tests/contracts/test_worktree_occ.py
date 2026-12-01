@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git, _verify
+from boxes.worktree_occ._rounds import WORKER_HARNESS_INSTRUCTIONS
 from contracts.runner_contract import TurnResult
 from vocab import BbxError
 
@@ -24,7 +25,7 @@ def command(repo, *args, check=True):
 
 
 def parsed_prompt(request):
-    return json.loads(request.prompt.split("\n\n", 1)[1])
+    return json.loads(request.prompt)
 
 
 def message(sid):
@@ -97,6 +98,11 @@ class WorktreeOccExam(unittest.TestCase):
             payload = parsed_prompt(request)
             sid = payload["slice_id"]
             self.assertEqual(request.sandbox, "worktree")
+            self.assertEqual(request.instructions, WORKER_HARNESS_INSTRUCTIONS)
+            if sid == "one":
+                self.assertEqual((request.model, request.effort), ("custom-worker-model", "high"))
+            else:
+                self.assertEqual((request.model, request.effort), (None, None))
             self.assertEqual(payload["context_refs"], ["base.txt"])
             self.assertTrue(engine.matches_slice_worktree(self.repo, "batch", sid, Path(request.cwd)))
             self.assertFalse(engine.matches_slice_worktree(self.repo, "batch", sid, self.repo))
@@ -112,7 +118,9 @@ class WorktreeOccExam(unittest.TestCase):
         with state.run_lock("batch"), state.run_lock("batch"):
             self.assertEqual(engine.status(child, "batch")["run"]["base_sha"], self.base)
         with self.verifier(side_effect=self.verify_output), ThreadPoolExecutor(2) as threads:
-            first = threads.submit(engine.run_slice, self.repo, "batch", "one", auto_stage=True)
+            first = threads.submit(
+                engine.run_slice, self.repo, "batch", "one", model="custom-worker-model", effort="high", auto_stage=True
+            )
             second = threads.submit(engine.run_slice, child, "batch", "two", auto_stage=True)
             results = [future.result(timeout=20) for future in (first, second)]
         for result in results:

@@ -136,18 +136,26 @@ class SecurityGuardContractTests(unittest.TestCase):
 
     def test_squad_lead_requires_positive_slice_binding(self):
         for subcommand in ("run", "reverify", "stage", "recast"):
-            tail = ["--continue"] if subcommand == "run" else []
-            command = self.bbx(subcommand, str(self.repo), "run-1", "security", *tail)
-            with self.subTest(command=command):
-                accepted = Mock(return_value=True)
-                self.assertEqual(self.host(command=command, login=self.lock, lookup=accepted).action, "allow")
-                accepted.assert_called_once_with(self.repo, "run-1", "security", self.wt)
-                for denied in (None, Mock(return_value=False), Mock(side_effect=RuntimeError)):
-                    self.assertEqual(self.host(command=command, login=self.lock, lookup=denied).action, "deny")
-                worker = self.lock.replace("squad_lead", "worker")
-                self.assertEqual(self.host(command=command, login=worker, lookup=accepted).action, "deny")
+            tails = ([], ["--continue"], ["--findings", '[{"code":"VERIFY_FAILED"}]']) if subcommand == "run" else [[]]
+            for tail in tails:
+                command = self.bbx(subcommand, str(self.repo), "run-1", "security", *tail)
+                with self.subTest(command=command):
+                    for exec_cwd in (self.wt, self.repo):
+                        accepted = Mock(return_value=True)
+                        self.assertEqual(
+                            self.host(command=command, login=self.lock, cwd=exec_cwd, lookup=accepted).action, "allow"
+                        )
+                        accepted.assert_called_once_with(self.repo, "run-1", "security", self.wt)
+                    for denied in (None, Mock(return_value=False), Mock(side_effect=RuntimeError)):
+                        self.assertEqual(self.host(command=command, login=self.lock, lookup=denied).action, "deny")
+                    worker = self.lock.replace("squad_lead", "worker")
+                    self.assertEqual(self.host(command=command, login=worker, lookup=accepted).action, "deny")
+        self.assertEqual(
+            self.host(command=self.bbx("status", str(self.repo), "run-1", "security"), login=self.lock, cwd=self.repo).action,
+            "allow",
+        )
         for args in (
-            ("run", str(self.repo), "run-1", "security"),
+            ("batch-init", str(self.repo), "--branch", "feat/topic", "--goal", "Test", "--slices", "[]"),
             ("stage", "", "run-1", "security"),
             ("stage", str(self.outside), "run-1", "security"),
             ("stage", str(self.repo), "children", "security"),
@@ -166,13 +174,18 @@ class SecurityGuardContractTests(unittest.TestCase):
         self.assertEqual(observed.positionals, (str(self.repo), "run-1", "security"))
         self.assertEqual(observed.options, {"--continue": "", "--note": "some text"})
         self.assertEqual(self.host(command=command).action, "allow")
+        self.assertEqual(
+            self.host(
+                command=self.bbx("batch-init", str(self.repo), "--branch", "feat/topic", "--goal", "Test", "--slices", "[]")
+            ).action,
+            "allow",
+        )
         self.assertEqual(self.host(command=prefixed).action, "abstain")
         self.assertEqual(self.host(command=prefixed, login=self.lock, lookup=Mock(return_value=True)).action, "deny")
         for invalid in (command + " && true", command + " --unexpected", self.bbx("run", ".")):
             self.assertIsNone(self.guard.classify_bbx_command(invalid, str(self.wt)))
         for confirm in (
             self.bbx("merge-main", str(self.repo), "feat/topic", "a" * 40),
-            self.bbx("batch-init", str(self.repo), "--branch", "feat/topic", "--goal", "Test", "--slices", "[]"),
             self.bbx("update-spec", str(self.repo), "run-1", "security", "--patch", "{}"),
             "bbx merge-main . feat/topic " + "a" * 40,
             "sh ./scripts/publish-release.sh",

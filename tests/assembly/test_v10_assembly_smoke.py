@@ -222,21 +222,23 @@ class AssemblySmokeTests(unittest.TestCase):
         self.assertNotEqual(verified_sha, init_sha)
 
         # Verify SliceBindingLookup via real runtime_hook.py BEFORE cleanup removes worker clones!
+        # Also verify squad_lead works from default host cwd=repo and can invoke bbx run without --continue!
         wt_s1 = init_res["run"]["slices"]["s1-mod-a"]["wt_real"]
         lock_msg = f"[SUBAGENT_LOCK role=squad_lead task=s1-mod-a wt={wt_s1} repo={repo}]"
-        _, allow_out = self._run_hook(
-            "PreToolUse",
-            json.dumps({
-                "cwd": wt_s1,
-                "workspace": str(repo),
-                "lastUserInput": lock_msg,
-                "toolCall": {
-                    "name": "run_command",
-                    "args": {"commandLine": f"python3 -B {self.bbx_bin} reverify {repo} {run_id} s1-mod-a"},
-                },
-            }),
-        )
-        self.assertEqual(json.loads(allow_out)["decision"], "allow")
+        for subcmd in ("reverify", "run"):
+            _, allow_out = self._run_hook(
+                "PreToolUse",
+                json.dumps({
+                    "cwd": str(repo),
+                    "workspace": str(repo),
+                    "lastUserInput": lock_msg,
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {"commandLine": f"python3 -B {self.bbx_bin} {subcmd} {repo} {run_id} s1-mod-a"},
+                    },
+                }),
+            )
+            self.assertEqual(json.loads(allow_out)["decision"], "allow")
 
         # Cross-slice attempt from s1 squad_lead targeting s2-mod-b MUST be denied!
         _, deny_out = self._run_hook(
@@ -291,7 +293,22 @@ class AssemblySmokeTests(unittest.TestCase):
         )
         self.assertEqual(json.loads(sens_out)["decision"], "deny")
 
-        # 4. Coordinator invoking bbx merge-main -> force_ask ("decision": "ask")
+        # 4. Coordinator invoking bbx batch-init -> allow; bbx merge-main -> force_ask ("decision": "ask")
+        _, batch_allow_out = self._run_hook(
+            "PreToolUse",
+            json.dumps({
+                "cwd": str(self.tmp),
+                "lastUserInput": "Proceed",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {
+                        "commandLine": f"python3 -B {self.bbx_bin} batch-init {self.tmp} --branch feat/x --goal g --slices '[]'"
+                    },
+                },
+            }),
+        )
+        self.assertEqual(json.loads(batch_allow_out)["decision"], "allow")
+
         _, ask_out = self._run_hook(
             "PreToolUse",
             json.dumps({
@@ -367,7 +384,8 @@ class AssemblySmokeTests(unittest.TestCase):
             self.assertTrue(s_res["pool"]["running"])
         self.assertEqual(_events_bytes(), bytes_after_exec)
 
-        # Trigger one anomaly and verify exported standalone triage-alerter + observer ro_query!
+        # Trigger one anomaly and verify pure 3-bundle snapshot + observer ro_query!
+        self.assertFalse((self.snap_a / "triage-alerter").exists())
         self._run_hook("PreToolUse", "")
         self.assertGreater(_events_bytes(), bytes_after_exec)
 
@@ -389,18 +407,6 @@ class AssemblySmokeTests(unittest.TestCase):
             check=True,
         )
         self.assertGreaterEqual(len(json.loads(ro_global_proc.stdout)["events"]), 2)
-
-        alerter_bin = self.snap_a / "triage-alerter/alerter.py"
-        al_state = self.tmp / "alerter-state"
-        al_proc = subprocess.run(
-            [sys.executable, "-B", str(alerter_bin), "--run-once", "--state-dir", str(al_state)],
-            env=self._env(),
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        al_res = json.loads(al_proc.stdout)
-        self.assertEqual(al_res["new_tickets"], 1)
 
     def test_4_publish_release_single_pointer_swap_and_v9_rollback(self) -> None:
         env_root = self.tmp / "cutover"
@@ -474,9 +480,8 @@ class AssemblySmokeTests(unittest.TestCase):
         finally:
             os.close(lock_fd)
 
-        # Verify LaunchAgent plist points to releases/current/triage-alerter/alerter.py
-        plist_data = plistlib.loads(v9_plist.read_bytes())
-        self.assertIn(str(rel_dir / "current" / "triage-alerter" / "alerter.py"), plist_data["ProgramArguments"])
+        # Verify legacy V9 LaunchAgent plist was retired on V10 cutover (V10 runs zero LaunchAgents)!
+        self.assertFalse(v9_plist.exists())
 
         # Roll back V10 -> sha_1 via single pointer swap
         subprocess.run(
@@ -541,7 +546,6 @@ class AssemblySmokeTests(unittest.TestCase):
     def test_5_astra_review_regressions_1_to_14(self) -> None:
         import time
         import tomllib
-        from boxes.triage_alerter import render_launchd_plist
 
         # ISSUE-2 & ISSUE-12: Malformed non-string identity field fails closed; normal abstain tool returns 'allow'
         _, bad_id_out = self._run_hook(
@@ -636,19 +640,7 @@ class AssemblySmokeTests(unittest.TestCase):
         self.assertNotEqual(rc_pfail, 0)
         self.assertTrue(res_pfail.get("preflight_event_id"))
 
-        # ISSUE-14: render_launchd_plist with input_path executes cleanly against exported triage-alerter/alerter.py!
-        sample_in = self.tmp / "sample_outbound.jsonl"
-        sample_in.write_text("", encoding="utf-8")
-        plist_xml = render_launchd_plist(
-            self.snap_a / "triage-alerter/alerter.py",
-            state_dir=self.tmp / "pl-state",
-            input_path=sample_in,
-        )
-        argv = plistlib.loads(plist_xml)["ProgramArguments"]
-        p_res = subprocess.run(argv, env=self._env(), capture_output=True, text=True, check=True)
-        self.assertEqual(json.loads(p_res.stdout)["new_events"], 0)
-
-        # ISSUE-3, 6, 7, 8, 9: Non-V10 commit rejected; relative --releases-dir works; absent-plist cleaned on rollback-v9; launchctl failure rolls back!
+        # ISSUE-3, 6, 7, 8, 9: Non-V10 commit rejected; relative --releases-dir works; smoke failure rolls back pointers!
         v10_clone = self.tmp / "v10-cut2"
         subprocess.run(["git", "clone", "--quiet", "--no-local", str(REPO_ROOT), str(v10_clone)], check=True)
         for layer in ("vocab", "contracts", "boxes", "assembly", "scripts"):
@@ -702,19 +694,16 @@ class AssemblySmokeTests(unittest.TestCase):
             capture_output=True,
         )
         self.assertTrue((p_dir / "bbx-runtime/bin/bbx").is_file())
-        self.assertTrue((la_dir / "com.gemini-codex.triage-mailer.plist").is_file())
+        self.assertFalse((la_dir / "com.gemini-codex.triage-mailer.plist").exists())
 
-        # Failing launchctl bootstrap rolls back pointer to previous state!
-        fake_bin_dir = c2 / "fakebin"
-        fake_bin_dir.mkdir()
-        fake_lctl = fake_bin_dir / "launchctl"
-        fake_lctl.write_text("#!/bin/sh\nif [ \"$1\" = \"bootstrap\" ]; then exit 9; fi\nexit 0\n", encoding="utf-8")
-        fake_lctl.chmod(0o755)
+        # Failing post-swap smoke check rolls back pointer to previous state!
+        bad_smoke_parent = c2 / "not-a-dir-file"
+        bad_smoke_parent.write_text("block mkdir", encoding="utf-8")
         (v10_clone / "README.md").write_text("# Next\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(v10_clone), "add", "README.md"], check=True)
         subprocess.run(["git", "-C", str(v10_clone), "commit", "-m", "chore: rel2"], check=True, capture_output=True)
         sha_fail = subprocess.check_output(["git", "-C", str(v10_clone), "rev-parse", "HEAD"], text=True).strip()
-        fail_lctl = subprocess.run(
+        fail_smoke = subprocess.run(
             [
                 "bash",
                 str(pub),
@@ -730,12 +719,13 @@ class AssemblySmokeTests(unittest.TestCase):
                 str(c2 / "cfg"),
                 "--launchagents-dir",
                 str(la_dir),
+                "--skip-launchctl",
             ],
-            env=self._env({"PATH": f"{fake_bin_dir}:{os.environ.get('PATH', '')}"}),
+            env=self._env({"BBX_SMOKE_TMPDIR": str(bad_smoke_parent)}),
             capture_output=True,
             text=True,
         )
-        self.assertNotEqual(fail_lctl.returncode, 0)
+        self.assertNotEqual(fail_smoke.returncode, 0)
         self.assertEqual(os.readlink(c2 / "releases-rel/current"), str((c2 / "releases-rel" / head_sha).resolve()))
 
         # Rollback-v9 removes V10 plist because V9 had no plist originally (ISSUE-9)!

@@ -201,14 +201,20 @@ def _request(req: TurnRequest) -> dict:
         raise ValueError("Unsupported Codex sandbox")
     if req.session_id is not None and (not isinstance(req.session_id, str) or not req.session_id):
         raise ValueError("Invalid Codex session ID")
+    if req.model is not None and (not isinstance(req.model, str) or not req.model.strip()):
+        raise ValueError("Invalid Codex model override")
+    if req.effort is not None and (not isinstance(req.effort, str) or not req.effort.strip()):
+        raise ValueError("Invalid Codex reasoning effort override")
     if not isinstance(req.prompt, str) or (req.instructions is not None and not isinstance(req.instructions, str)):
         raise ValueError("Codex prompt and instructions must be text")
     cwd, repo = Path(req.cwd).resolve(strict=True), Path(req.repo).resolve(strict=True)
     if not cwd.is_dir() or not repo.is_dir():
         raise ValueError("Codex requires working and repository directories")
     return {
-        "cwd": str(cwd), "repo": str(repo), "prompt": req.prompt, "sandbox": req.sandbox, "tier": req.tier,
-        "model": req.model, "effort": req.effort, "instructions": req.instructions, "session_id": req.session_id,
+        "cwd": str(cwd), "repo": str(repo), "prompt": req.prompt, "sandbox": req.sandbox,
+        "model": req.model.strip() if req.model else None,
+        "effort": req.effort.strip() if req.effort else None,
+        "instructions": req.instructions, "session_id": req.session_id,
         "output_schema": dict(req.output_schema) if req.output_schema is not None else None,
     }
 

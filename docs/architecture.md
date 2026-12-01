@@ -13,7 +13,6 @@ flowchart LR
   Current --> RT["bbx-runtime<br/>无头 CLI + 分槽钩子 + Git 钩子"]
   Current --> CD["bbx-conductor<br/>0 行 Python 规则与审查模板"]
   Current --> OB["bbx-observer<br/>纯只读 sidecar_sdk 面板"]
-  Current --> TA["triage-alerter<br/>零路径脱敏分诊与 LaunchAgent"]
 ```
 
 ## 2. 黑盒与总装职责边界表
@@ -23,13 +22,12 @@ flowchart LR
 | `vocab/` | 定义跨多盒共用的强类型标识符（`RunId`、`SliceId`、`CommitOid`、`EventId`、`SessionId`、`BranchRef`）与统一异常 `BbxError` | 严禁执行任何文件/网络 I/O、严禁导入标准库以外模块或堆放单盒私有枚举 | `contracts/ · boxes/ · assembly/ -> 纯值语义标识` |
 | `contracts/` | 定义五份接缝契约（`cli_contract.py`、`guard_contract.py`、`worktree_contract.py`、`runner_contract.py`、`ledger_contract.py`）与显式回调协议 | 严禁导入任何具体黑盒实现或混入运行态可变全局状态 | `总装层与各独立黑盒 -> 编译期与测试期稳定协议` |
 | `boxes/security_guard/` | 唯一安全真理源：维护凭据与敏感路径常量、三态会话认证、槽 2 单调宿主工具裁决、切片绑定回调核验、Codex 新旧双协议 RPC 审批编码与 Git 对象库围栏 | 不直接读取工作树账本实现、不接管代理出站选路 | `宿主钩子 / 热池审批 / Git 操作 -> 单调放行、询问或拦截` |
-| `boxes/worktree_occ/` | 管理三级工作树、共享 Git 目录下三级并发锁、自包含提交钩子、`sandbox-exec` 冻结验测、`.git/bbx/` 原子恢复状态、批次合流、主干快进与一次性 CoW 沙箱 | 不直接导入执行器或安全守卫黑盒、不写全局遥测日志 | `CLI 路由注入回调 -> 隔离切片交付与 verified_sha 快进` |
-| `boxes/codex_runner/` | 维护本机回环代理闭锁预检、隔离 `CODEX_HOME`、常驻 UNIX 套接字 `codex app-server` 热池、内置中立默认指令、外部指令与输出 Schema 注入及零副作用池状态查询 | 不保留 `-a never` 降级执行栈、不耦合特定审查提示词或业务规则 | `TurnRequest -> 结构化 TurnResult 与实时池状态` |
-| `boxes/fact_ledger/` | 管理 `0700/0600` 每日追加事件账本 `events/*.jsonl`、尾部残行恢复、`preflight_event_id` 去重及剔除全部路径与原文的外发白名单投影 | 不介入仓内 OCC 事务锁、不直接发送外部请求 | `钩子与 CLI 事件 -> 本地私有账本与脱敏批次流` |
-| `boxes/conductor/` | 纯声明式 Markdown/JSON 编排插件包（`GEMINI.md`、`WORKFLOWS.md`、`REPO_HYGIENE.md`、按需恢复队长、`/bbx-plan-max` 与提示词模板） | 严禁包含任何 Python 代码、不维护自动代答钩子状态机 | `宿主规则加载 -> 调用无头 bbx CLI 与 bbx exec` |
-| `boxes/observer_ui/` | 基于 `sidecar_sdk` 的纯只读侧车面板，经 `ro_query.py` 与 `bbx status --pool` 只读展示实时吞吐率、缓存命中率、批次进度与异常列表 | 严禁暴露任何修改工作区状态或宿主配置的写接口 | `侧车轮询 -> 零副作用实时观测视图` |
-| `boxes/triage_alerter/` | 消费脱敏白名单事件流执行增量异常归并、冷却去重、本地工单销账及 LaunchAgent 配置渲染（`boxes/exp_patrol/` 作为独立试验舱在首阶段保持静默） | 严禁导入 `boxes/fact_ledger` 实现、绝不外发本地路径或报错原文 | `FactLedgerPort 白名单流 -> 本地工单与脱敏通知` |
-| `assembly/` · `scripts/checks/` | 唯一总装根完成四盒依赖注入、宿主输出剥壳、只读四件套快照构建与 `releases/current` 原子切流回退；静态门禁强制跨盒零互引、零测试后门与唯一安全真源 | 不在总装层堆积业务逻辑，不在生产代码留测试特判分支 | `全仓四层模块 -> chmod a-w 快照与门外双级验收` |
+| `boxes/worktree_occ/` | 管理三级工作树、共享 Git 目录下三级并发锁、内置静态工兵沙箱指令、自包含提交钩子、`sandbox-exec` 冻结验测、`.git/bbx/` 原子恢复状态、批次合流、主干快进与一次性 CoW 沙箱 | 不直接导入执行器或安全守卫黑盒、不写全局遥测日志 | `CLI 路由注入回调 -> 隔离切片交付与 verified_sha 快进` |
+| `boxes/codex_runner/` | 维护本机回环代理闭锁预检、继承用户原生模型配置并叠加沙箱策略的隔离 `CODEX_HOME`、常驻 UNIX 套接字 `codex app-server` 热池、透明指令与输出 Schema 透传及零副作用池状态查询 | 不保留 `-a never` 降级执行栈、不硬编码私有模型别名、不耦合特定审查提示词 | `TurnRequest -> 结构化 TurnResult 与实时池状态` |
+| `boxes/fact_ledger/` | 管理 `0700/0600` 每日追加事件账本 `events/*.jsonl`、尾部残行恢复、`preflight_event_id` 去重及剔除全部路径与原文的只读脱敏游标投影 | 不介入仓内 OCC 事务锁、不耦合内部邮件发信或常驻守护进程 | `钩子与 CLI 事件 -> 本地私有账本与供仓外消费的脱敏流` |
+| `boxes/conductor/` | 纯声明式 Markdown/JSON 编排插件包（`GEMINI.md`、`WORKFLOWS.md`、`REPO_HYGIENE.md`、按需恢复队长、`/bbx-plan-max` 与审查提示词模板） | 严禁包含任何 Python 代码、不维护自动代答钩子状态机或工兵底层协议副本 | `宿主规则加载 -> 调用无头 bbx CLI 与 bbx exec` |
+| `boxes/observer_ui/` | 基于 `sidecar_sdk` 的纯只读侧车面板，经 `ro_query.py` 与 `bbx status --pool` 只读展示实时吞吐率、缓存命中率、批次目标与落票进度及异常列表（`boxes/exp_patrol/` 作为独立试验舱在首阶段保持静默） | 严禁暴露任何修改工作区状态或宿主配置的写接口、不扫描宿主私有会话流水 | `侧车轮询 -> 零副作用实时观测视图` |
+| `assembly/` · `scripts/checks/` | 唯一总装根完成四盒依赖注入、宿主输出剥壳、只读三插件快照构建与 `releases/current` 原子切流回退；静态门禁强制跨盒零互引、零测试后门与唯一安全真源 | 不在总装层堆积业务逻辑，不在生产代码留测试特判分支 | `全仓四层模块 -> chmod a-w 快照与门外双级验收` |
 
 ## 3. 全局架构红线
 

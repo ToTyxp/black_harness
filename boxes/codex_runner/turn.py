@@ -61,20 +61,23 @@ class TurnUsage:
 
 
 def _thread_params(request: dict) -> dict:
-    role = request["tier"]
-    is_sol = role == "sol"
-    effort = request["effort"] or ("xhigh" if is_sol else "max" if role == "astra" else "medium")
-    config = {"model_reasoning_effort": effort}
+    config = {}
+    if request.get("effort"):
+        config["model_reasoning_effort"] = request["effort"]
     readonly = request["sandbox"] == "readonly"
     if readonly:
         config.update(project_doc_max_bytes=0, features={"multi_agent": False})
-    return {
-        "cwd": request["cwd"], "approvalPolicy": "on-request",
+    params = {
+        "cwd": request["cwd"],
+        "approvalPolicy": "on-request",
         "permissions": "bbx_readonly" if readonly else "bbx_workspace",
         "developerInstructions": request["instructions"] or DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS,
-        "model": request["model"], "serviceTier": "ultrafast" if is_sol else "fast",
-        "config": config,
     }
+    if request.get("model"):
+        params["model"] = request["model"]
+    if config:
+        params["config"] = config
+    return params
 
 
 class Turn:
@@ -108,10 +111,11 @@ class Turn:
             thread_params = _thread_params(self.request)
             await self.open_thread(thread_params)
             params = {
-                "threadId": self.sid, "input": [{"type": "text", "text": self.request["prompt"]}],
-                "effort": thread_params["config"]["model_reasoning_effort"],
-                "serviceTier": thread_params["serviceTier"],
+                "threadId": self.sid,
+                "input": [{"type": "text", "text": self.request["prompt"]}],
             }
+            if self.request.get("effort"):
+                params["effort"] = self.request["effort"]
             if self.request["output_schema"] is not None:
                 params["outputSchema"] = self.request["output_schema"]
             self.usage.started = time.monotonic()

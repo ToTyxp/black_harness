@@ -23,11 +23,10 @@ if str(REPO_ROOT) not in sys.path:
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
 from boxes.codex_runner import CodexRunner
 from boxes.codex_runner.transport import LAUNCH_LOCK
-from boxes.triage_alerter import render_launchd_plist
-from boxes.triage_alerter.launchd import LAUNCHD_LABEL
 from vocab import BbxError
 
 PLUGIN_BUNDLES = ("bbx-runtime", "bbx-conductor", "bbx-observer")
+LEGACY_V9_LAUNCHD_LABEL = "com.gemini-codex.triage-mailer"
 
 
 def _canon_dir(raw: str) -> Path:
@@ -111,7 +110,7 @@ def _apply_launchctl(plist_path: Path, *, skip_launchctl: bool) -> None:
     boot = subprocess.run([launchctl, "bootstrap", domain, str(plist_path)], capture_output=True, text=True)
     if boot.returncode != 0:
         detail = (boot.stderr or boot.stdout or "").strip()
-        raise RuntimeError(f"launchctl bootstrap failed for {LAUNCHD_LABEL} (rc={boot.returncode}): {detail}")
+        raise RuntimeError(f"launchctl bootstrap failed for {LEGACY_V9_LAUNCHD_LABEL} (rc={boot.returncode}): {detail}")
 
 
 def _unload_launchctl(plist_path: Path, *, skip_launchctl: bool) -> None:
@@ -174,7 +173,7 @@ def main(argv: list[str]) -> int:
     sidecars_dir = _canon_dir(args.sidecars_dir)
     cfg_dir = _canon_dir(args.config_dir)
     launchagents_dir = _canon_dir(args.launchagents_dir)
-    plist_path = launchagents_dir / f"{LAUNCHD_LABEL}.plist"
+    plist_path = launchagents_dir / f"{LEGACY_V9_LAUNCHD_LABEL}.plist"
     pre_v10_meta_path = releases_dir / ".pre-v10-state.json"
     pre_v10_target_file = releases_dir / ".pre-v10-target"
 
@@ -251,7 +250,6 @@ def main(argv: list[str]) -> int:
         return 1
 
     current_link = releases_dir / "current"
-    plist_bytes = render_launchd_plist(current_link / "triage-alerter" / "alerter.py")
     prev_state = _capture_host_state(releases_dir, plugins_dir, sidecars_dir, plist_path)
 
     # Record V9 cutover baseline once when migrating from codex-blackbox symlink
@@ -290,9 +288,9 @@ def main(argv: list[str]) -> int:
     try:
         _drain_under_launch_lock(cfg_dir, _swap_pointers)
         swapped = True
-        # Note: .pool-launch.lock is NOW RELEASED before LaunchAgent bootstrap & smoke verification!
-        plist_path.write_bytes(plist_bytes)
-        _apply_launchctl(plist_path, skip_launchctl=args.skip_launchctl)
+        # V10 runs zero background LaunchAgents; retire any legacy V9 triage-mailer plist after releasing lock.
+        _unload_launchctl(plist_path, skip_launchctl=args.skip_launchctl)
+        plist_path.unlink(missing_ok=True)
         _run_smoke_checks(plugins_dir, cfg_dir)
     except Exception as exc:
         if swapped:

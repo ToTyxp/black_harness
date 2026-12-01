@@ -280,6 +280,17 @@ class LiveRunnerTests(unittest.TestCase):
         binary.chmod(0o700)
         self.source_home = self.path / "user-codex-home"
         self.source_home.mkdir()
+        (self.source_home / "config.toml").write_text(
+            'model = "native-default-model"\n'
+            'service_tier = "fast"\n'
+            'notify = ["host-only-hook"]\n'
+            '[model_providers.custom]\n'
+            'name = "Custom"\n'
+            'base_url = "https://api.example.invalid/v1"\n'
+            '[mcp_servers.host_only]\n'
+            'command = "ignored"\n',
+            encoding="utf-8",
+        )
         auth_file = self.source_home / "auth.json"
         auth_file.write_text('{"fake": true}', encoding="utf-8")
         try:
@@ -355,10 +366,17 @@ class LiveRunnerTests(unittest.TestCase):
         self.assertEqual([entry["permissions"] for entry in started], ["bbx_readonly", "bbx_workspace"])
         self.assertEqual([entry["approvalPolicy"] for entry in started], ["on-request", "on-request"])
         self.assertEqual(started[0]["developerInstructions"], DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS)
+        self.assertNotIn("model", started[0])
+        self.assertNotIn("serviceTier", started[0])
         self.assertEqual(started[1]["developerInstructions"], custom.instructions)
         self.assertEqual(started[1]["model"], custom.model)
+        self.assertEqual(started[1]["config"]["model_reasoning_effort"], "high")
         self.assertEqual(self.log("thread/resume")[0]["threadId"], written.session_id)
-        self.assertEqual(self.log("turn/start")[1]["outputSchema"], CUSTOM_SCHEMA)
+        turns_started = self.log("turn/start")
+        self.assertNotIn("effort", turns_started[0])
+        self.assertNotIn("serviceTier", turns_started[0])
+        self.assertEqual(turns_started[1]["effort"], "high")
+        self.assertEqual(turns_started[1]["outputSchema"], CUSTOM_SCHEMA)
         denied = [{"decision": "decline"}] * 2 + [{"permissions": {}, "scope": "turn"}] + [
             {"decision": {"denied": {"rejection": "BBX approval policy"}}},
         ] * 2
@@ -374,6 +392,12 @@ class LiveRunnerTests(unittest.TestCase):
             self.assertEqual((home / "auth.json").read_text(), '{"fake": true}')
         settings = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
         self.assertEqual(settings["cli_auth_credentials_store"], "file")
+        if self.auth_readable:
+            self.assertEqual(settings["model"], "native-default-model")
+            self.assertEqual(settings["service_tier"], "fast")
+            self.assertEqual(settings["model_providers"]["custom"]["name"], "Custom")
+        self.assertNotIn("notify", settings)
+        self.assertNotIn("mcp_servers", settings)
         self.assertEqual(dict(line.split("=", 1) for line in (home / ".env").read_text().splitlines()), start["proxy"])
         self.assertEqual(start["proxy"]["HTTP_PROXY"], f"http://127.0.0.1:{self.proxy_port}")
         self.assertEqual(len(start["proxy"]), 8)

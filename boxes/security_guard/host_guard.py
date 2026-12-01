@@ -29,7 +29,7 @@ _PATH_KEYS = frozenset({
 })
 _BOUND_COMMANDS = frozenset({"run", "reverify", "stage", "recast"})
 _READ_BBX = frozenset({"help", "status", "probe", "gc"})
-_COORDINATOR_BBX = _READ_BBX | _BOUND_COMMANDS | {"child-create", "land-batch", "exec"}
+_COORDINATOR_BBX = _READ_BBX | _BOUND_COMMANDS | {"child-create", "batch-init", "land-batch", "exec"}
 
 
 def _tool_paths(args: dict, cwd: str, home: Path) -> list[str]:
@@ -61,7 +61,6 @@ def _locked_bbx(
     if command.subcommand not in _READ_BBX and (
         lock.role != "squad_lead"
         or command.subcommand not in _BOUND_COMMANDS
-        or command.subcommand == "run" and "--continue" not in command.options
     ):
         return "The locked role cannot execute this BBX command."
     if invocation.repo_operand and (
@@ -97,8 +96,10 @@ def _command_verdict(
     if not source.strip() or "\x00" in source:
         return "deny", "Shell command is missing or malformed."
     lock = identity.lock
-    if lock is not None and not contained(cwd, lock.wt):
-        return "deny", "Command working directory is outside the locked worktree."
+    if lock is not None:
+        allowed_roots = (lock.wt, lock.repo) if lock.role == "squad_lead" and lock.repo else (lock.wt,)
+        if not any(contained(cwd, root) for root in allowed_roots):
+            return "deny", "Command working directory is outside the locked worktree."
     segments = split_commands(source, protected.home)
     invocation = parse_invocation(segments, cwd, protected.home)
     if invocation is not None and invocation.trusted and not invocation.prefixed:
