@@ -39,6 +39,8 @@ _EXEMPT = re.compile(r"<!--\s*concrete-terms:\s*allow\s+("
 _IMPLEMENTED_DRAFT = {"Proposal", "Plan", "Acceptance criteria"}
 _LOCAL_NOTES = {"TODO.md", "LEARNINGS.md", "IDEAS.md"}
 _IGNORED_DIRS = {".git", ".task-tmp", "__pycache__", "node_modules", ".venv", ".worktrees"}
+_GUARD_SUFFIXES = {".py", ".sh", ".js", ".ts", ".mjs", ".cjs", ".tsx", ".jsx", ".go", ".rs", ".swift",
+                   ".rb", ".java", ".kt", ".cs", ".moon", ".bats"}
 
 
 def _issue(gate, file, line, invariant, prescription):
@@ -141,7 +143,9 @@ def _is_guard(root, path):
     if path is None or not path.is_file():
         return False
     relative = path.relative_to(root)
-    return (path.suffix.lower() != ".md" and
+    if relative.parts[-2:-1] == ("hooks",) and not path.suffix:
+        return True
+    return (path.suffix.lower() in _GUARD_SUFFIXES and
             (any(part in {"guards", "checks", "tests", "test", "__tests__"} for part in relative.parts[:-1])
              or path.name.startswith(("test_", "check_")) or ".test." in path.name or ".spec." in path.name))
 
@@ -157,12 +161,16 @@ def _postmortem_findings(root, file, document, sections):
     if first:
         end = next((line for level, _, line in sections if level <= 2 and line > first), len(document) + 1)
         directory = (root / file).parent
+        definitions = dict(entry for row in document if (entry := markdown.definition(row.text)))
         for row in document:
-            if first < row.number < end:
-                targets = ((directory / target,) for target in markdown.link_targets(row.text))
-                paths = [(directory / target, root / target) for target in markdown.inline_paths(row.text, root, directory)]
-                if any(_is_guard(root, _local_path(root, path)) for choices in [*targets, *paths] for path in choices):
-                    return
+            if not first < row.number < end:
+                continue
+            links = [*markdown.link_targets(row.text), *markdown.named_links(row.text, definitions)]
+            paths = [directory / link for link in links]
+            for target in markdown.inline_paths(row.text, root, directory):
+                paths.extend([directory / target, root / target])
+            if any(_is_guard(root, _local_path(root, path)) for path in paths):
+                return
     yield _issue("postmortem", file, first or 1, "## Guardrails must point to an existing guard or test",
                  "link to the repository guard or test that prevents a recurrence")
 

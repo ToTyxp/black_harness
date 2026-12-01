@@ -2,12 +2,14 @@
 
 from collections import Counter
 from dataclasses import dataclass
+import fcntl
 import hashlib
 import io
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import tempfile
 import tokenize
 
@@ -64,11 +66,37 @@ def read_inventory(source):
     return inventory
 
 
-def _replace_inventory(path, counts):
+def _open_inventory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    stream = os.fdopen(fd, encoding="utf-8")
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        stream.close()
+        raise ValueError("baseline must be a regular file")
+    return stream
+
+
+def _load_inventory(path):
+    try:
+        with _open_inventory(path) as stream:
+            return read_inventory(stream.read())
+    except FileNotFoundError:
+        return {}
+
+
+def _replace_inventory(path, baseline, counts):
+    with _open_inventory(path) as baseline_stream:
+        fcntl.flock(baseline_stream.fileno(), fcntl.LOCK_EX)
+        original = os.fstat(baseline_stream.fileno())
+        if not os.path.samestat(original, path.lstat()) or read_inventory(baseline_stream.read()) != baseline:
+            raise ValueError("baseline changed while checking findings")
+        _write_inventory(path, original.st_mode, counts)
+
+
+def _write_inventory(path, original_mode, counts):
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)
         try:
-            os.fchmod(stream.fileno(), path.stat().st_mode & 0o777)
+            os.fchmod(stream.fileno(), stat.S_IMODE(original_mode))
             json.dump(counts, stream, indent=2, sort_keys=True)
             stream.write("\n")
             stream.flush()
@@ -81,9 +109,7 @@ def verify_inventory(gate_name, baseline_path, findings, prune=False):
     """Return a process status and print a prescription for every excess finding."""
     path = Path(baseline_path)
     try:
-        if path.is_symlink():
-            raise ValueError("baseline must be a regular file")
-        baseline = read_inventory(path.read_text(encoding="utf-8")) if path.exists() else {}
+        baseline = _load_inventory(path)
     except (OSError, ValueError) as exc:
         print(Finding(str(path), 1, f"invalid baseline ({exc})", "restore the valid baseline").format(gate_name))
         return 1
@@ -105,10 +131,10 @@ def verify_inventory(gate_name, baseline_path, findings, prune=False):
         return 0
     if prune:
         try:
-            _replace_inventory(path, current)
-        except OSError as exc:
+            _replace_inventory(path, baseline, current)
+        except (OSError, ValueError) as exc:
             print(Finding(str(path), 1, f"cannot prune baseline ({exc})",
-                          "make the baseline writable and rerun with --prune").format(gate_name))
+                          "check the current baseline and rerun with --prune").format(gate_name))
             return 1
         return 0
 

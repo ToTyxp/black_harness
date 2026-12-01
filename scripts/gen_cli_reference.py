@@ -12,7 +12,7 @@ from guards.bbx_cli_spec import BBX_SUBCOMMANDS
 
 BEGIN = "<!-- BEGIN GENERATED: bbx-cli-subcommands -->"
 END = "<!-- END GENERATED: bbx-cli-subcommands -->"
-BLOCK = re.compile(rf"(?m)^{re.escape(BEGIN)}\n(?s:.*?)^{re.escape(END)}$")
+BLOCK = re.compile(rf"(?m)^{re.escape(BEGIN)}(?P<newline>\r?\n)(?s:.*?)^{re.escape(END)}(?=\r?$)")
 
 
 def render():
@@ -62,11 +62,11 @@ def main(argv=None):
         path = args.path or default_document()
         with path.open(encoding="utf-8", newline="") as stream:
             original = stream.read()
-        newline = "\r\n" if "\r\n" in original else "\n"
-        normalized = original.replace("\r\n", "\n")
-        if normalized.count(BEGIN) != 1 or normalized.count(END) != 1 or not BLOCK.search(normalized):
+        block = BLOCK.search(original)
+        if original.count(BEGIN) != 1 or original.count(END) != 1 or block is None:
             raise ValueError(f"{path} needs exactly one pair of generated CLI markers on separate lines")
-        expected = BLOCK.sub(lambda _: render(), normalized).replace("\n", newline)
+        generated = render().replace("\n", block["newline"])
+        expected = original[:block.start()] + generated + original[block.end():]
         if expected == original:
             return 0
         if args.write:

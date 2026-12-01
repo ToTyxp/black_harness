@@ -26,14 +26,20 @@ def _finding(file, line, name, digest=""):
 
 def _bound_names(target):
     if isinstance(target, ast.Name):
-        yield target
+        yield target.id, target.lineno
+    elif isinstance(target, ast.Attribute):
+        yield target.attr, target.lineno
     elif isinstance(target, (ast.Tuple, ast.List)):
         for element in target.elts:
             yield from _bound_names(element)
 
 
 def _python_findings(file, source):
-    for node in ast.walk(ast.parse(source, filename=file)):
+    tree = ast.parse(source, filename=file)
+    aliases = {(alias.asname or alias.name): alias.name for node in tree.body if isinstance(node, ast.ImportFrom)
+               and node.module in {"guards.policy", "guards.defaults"}
+               for alias in node.names if alias.name in _OWNERS}
+    for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
             targets = node.targets
         elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)) and node.value is not None:
@@ -41,9 +47,15 @@ def _python_findings(file, source):
         else:
             continue
         for target in targets:
-            for name in _bound_names(target):
-                if name.id in _OWNERS:
-                    yield _finding(file, name.lineno, name.id, python_fingerprint(ast.unparse(node)))
+            for name, line in _bound_names(target):
+                if name not in _OWNERS:
+                    continue
+                if not isinstance(node, ast.AugAssign) and isinstance(target, ast.Name) and (
+                    isinstance(node.value, ast.Attribute) and node.value.attr == name
+                    or isinstance(node.value, ast.Name) and aliases.get(node.value.id) == name
+                ):
+                    continue
+                yield _finding(file, line, name, python_fingerprint(ast.unparse(node)))
 
 
 def findings(file, source):

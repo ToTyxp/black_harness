@@ -17,11 +17,12 @@ _INLINE_CODE = re.compile(r"(?<!\x60)(\x60+)(?!\x60)(.*?)\1(?!\x60)")
 _DEST = r"(<[^>]+>|(?:\\.|[^\s\\()]|\([^()\n]*\))+)"
 _LINK = re.compile(r"(?<!\\)\[(?:\\.|[^\]\\])*\]\(\s*" + _DEST
                    + r"""(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*\)""")
-_REFERENCE = re.compile(r"^\s{0,3}\[(?:\\.|[^\]\\])+\]:\s*" + _DEST)
+_REFERENCE = re.compile(r"^\s{0,3}\[((?:\\.|[^\]\\])+)\]:\s*" + _DEST)
+_REFERENCE_USE = re.compile(r"(?<!\\)\[([^\[\]]+)\](?:\[([^\[\]]*)\])?(?![\w\[(])")
 _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _FILENAME = re.compile(r"[\w.-]+\.(?:md|txt|json|ya?ml|toml|ini|cfg|py|sh|js|[cm]js|ts|tsx|jsx|css|html|"
                        r"svg|png|jpg|go|rs|swift|java|kt|rb|sql|xml|plist|lock|csv|rst)", re.I)
-_PATH = re.compile(r"(?:(?:\./|\.\./)+)?[\w.-]+(?:/[\w.@+-]+)*/?")
+_PATH = re.compile(r"(?:(?:\./|\.\./)+)?[\w.-]+(?:/[\w.@+ -]+)*/?")
 _ROOT_DIRS = {"docs", "src", "lib", "app", "scripts", "tests", "test", "plugin", ".agents", ".github"}
 _LITERAL_PATHS = {"Makefile", "Dockerfile", ".gitignore", ".gitattributes", ".editorconfig"}
 _LOCAL_ONLY = {"TODO.md", "IDEAS.md", "LEARNINGS.md"}
@@ -79,21 +80,45 @@ def rows(source):
         yield Row(number, _COMMENT.sub(_blank, text), original[number - 1], quote)
 
 
+def _local_destination(raw):
+    raw = raw[1:-1] if raw.startswith("<") else raw
+    path = unquote(raw.split("#", 1)[0].split("?", 1)[0])
+    path = re.sub(r"\\([!-/:-@\[-\x60{-~])", r"\1", path)
+    return path if path and not path.startswith("/") and not _SCHEME.match(path) else None
+
+
+def _reference_label(label):
+    return " ".join(label.casefold().split())
+
+
+def definition(text):
+    match = _REFERENCE.match(text)
+    if match and (path := _local_destination(match[2])):
+        return _reference_label(match[1]), path
+    return None
+
+
+def named_links(text, definitions):
+    text = _LINK.sub(_blank, _INLINE_CODE.sub(_blank, text))
+    if not _REFERENCE.match(text):
+        for match in _REFERENCE_USE.finditer(text):
+            if path := definitions.get(_reference_label(match[2] or match[1])):
+                yield path
+
+
 def link_targets(text):
     text = _INLINE_CODE.sub(_blank, text)
-    for pattern in (_LINK, _REFERENCE):
-        for match in pattern.finditer(text):
-            raw = match[1]
-            raw = raw[1:-1] if raw.startswith("<") else raw
-            path = unquote(raw.split("#", 1)[0].split("?", 1)[0])
-            path = re.sub(r"\\([!-/:-@\[-\x60{-~])", r"\1", path)
-            if path and not path.startswith("/") and not _SCHEME.match(path):
-                yield path
+    for match in _LINK.finditer(text):
+        if path := _local_destination(match[1]):
+            yield path
+    if entry := definition(text):
+        yield entry[1]
 
 
 def inline_paths(text, root, directory):
     for match in _INLINE_CODE.finditer(text):
         value = match[2].strip()
+        value = re.sub(r":\d+$", "", value.split("#", 1)[0])
         if value in _LOCAL_ONLY or not _PATH.fullmatch(value):
             continue
         first = value.split("/", 1)[0]
@@ -125,16 +150,16 @@ def wrapped_lines(document):
             in_list = True
             previous = None
             continue
+        if not text.strip() or _HEADING.match(text) or _RULE.fullmatch(text) or row.quote or in_table:
+            in_list = False
         if (not text.strip() or _HEADING.match(text) or _RULE.fullmatch(text) or _REFERENCE.match(text)
                 or text.lstrip().startswith("|") or in_table or text.startswith(("    ", "\t"))
                 or _TABLE_DIVIDER.fullmatch(text)):
-            in_list = in_list and bool(text.strip())
             previous = None
             continue
         if in_list or row.quote:
             previous = None
             continue
-        hard_break = previous is not None and previous.text.endswith(("  ", "\\"))
-        if previous is not None and not hard_break:
+        if previous is not None:
             yield row.number
         previous = row

@@ -15,7 +15,10 @@ _IGNORED_DIRS = {"__pycache__", "node_modules", "test", "tests", "fixtures", "__
 
 
 def sources(root):
-    for directory, dirs, names in os.walk(root / "plugin"):
+    plugin = root / "plugin"
+    if plugin.is_symlink():
+        return
+    for directory, dirs, names in os.walk(plugin):
         dirs[:] = sorted(d for d in dirs if d not in _IGNORED_DIRS and not d.startswith("."))
         for name in sorted(names):
             path = Path(directory) / name

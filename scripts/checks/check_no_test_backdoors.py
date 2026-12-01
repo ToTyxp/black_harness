@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Keep test controls out of production plugin code."""
 
+import ast
 import io
 import re
 import tokenize
@@ -13,7 +14,7 @@ else:
     from ratchet import Finding
 
 
-_MARKERS = re.compile(r"\b(?:is_testing|PYTEST_CURRENT_TEST|unittest\s*\.\s*mock|from\s+unittest\s+import\s+mock)\b")
+_MARKERS = re.compile(r"\b(?:is_testing|PYTEST_CURRENT_TEST|unittest\s*\.\s*mock)\b")
 _PRESCRIPTION = "inject test doubles in the test suite and remove the production test control"
 
 
@@ -31,12 +32,16 @@ def _without_python_comments(source):
 
 def findings(file, source):
     if file.endswith(".py"):
+        for node in ast.walk(ast.parse(source, filename=file)):
+            if (isinstance(node, ast.ImportFrom) and not node.level and node.module == "unittest"
+                    and any(alias.name == "mock" for alias in node.names)):
+                yield Finding(file, node.lineno, "production code uses unittest.mock", _PRESCRIPTION)
         source = _without_python_comments(source)
     else:
         source = re.sub(r"/\*.*?\*/|(?m:^[ \t]*(?://|#)[^\n]*)", lambda m: "\n" * m[0].count("\n"),
                         source, flags=re.S)
     for match in _MARKERS.finditer(source):
-        marker = re.sub(r"\s+", " ", match[0])
+        marker = re.sub(r"\s+", "", match[0])
         line = source.count("\n", 0, match.start()) + 1
         yield Finding(file, line, f"production code uses {marker}", _PRESCRIPTION)
 
