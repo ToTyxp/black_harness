@@ -7,8 +7,8 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "plugin"))
-from guards.bbx_cli_spec import BBX_SUBCOMMANDS
+sys.path.insert(0, str(ROOT))
+from contracts.cli_contract import BBX_SUBCOMMANDS
 
 BEGIN = "<!-- BEGIN GENERATED: bbx-cli-subcommands -->"
 END = "<!-- END GENERATED: bbx-cli-subcommands -->"
@@ -44,7 +44,7 @@ def render():
 
 
 def default_document():
-    candidates = [ROOT / "README.md", ROOT / "plugin/README.md", *(ROOT / "docs").rglob("*.md")]
+    candidates = [ROOT / "README.md", *(ROOT / "docs").rglob("*.md")]
     marked = [p for p in candidates if p.is_file() and BEGIN in p.read_text(encoding="utf-8")]
     if len(marked) != 1:
         raise ValueError("expected one marked CLI reference document, or select it with --path")

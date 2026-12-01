@@ -1,5 +1,5 @@
 {
-  "allowed_top_dirs": [".agents", ".codex", "docs", "plugin", "scripts", "tests"],
+  "allowed_top_dirs": [".agents", ".codex", "assembly", "boxes", "contracts", "docs", "plugin", "scripts", "tests", "vocab"],
   "allowed_top_files": [
     ".gitignore",
     "AGENTS.md",

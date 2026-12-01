@@ -1,23 +1,25 @@
-# AGENTS.md — BBX 母仓常驻工程军规
+# AGENTS.md — BBX V10 四层黑盒协同工程军规
 
-改动模块边界或公开接口前必读 [docs/architecture.md](docs/architecture.md)；编队调度与仓管规程见 [GEMINI.md](plugin/rules/GEMINI.md)、[WORKFLOWS.md](plugin/rules/WORKFLOWS.md) 与 [REPO_HYGIENE.md](plugin/rules/REPO_HYGIENE.md)。`CLAUDE.md` 为指向本文件的相对软链，只编辑本文件。
+改动模块边界或公开契约前必读 [docs/architecture.md](docs/architecture.md)；设计取舍归 [.agents/notes/README.md](.agents/notes/README.md)；逃逸事故复盘归 [docs/postmortem/README.md](docs/postmortem/README.md)。`CLAUDE.md` 为指向本文件的相对软链，只编辑本文件。
 
-## 一事实一归属与写作铁律
+## 四层单向拓扑与 4 条生死法则（N02 §2.4）
 
-- **唯一法定宿主**：现状拓扑与全局红线只归 [docs/architecture.md](docs/architecture.md)；设计取舍与被否决备选归 [.agents/notes/README.md](.agents/notes/README.md)；逃逸事故复盘与时间线只归 [docs/postmortem/README.md](docs/postmortem/README.md)；个人待办与纠偏暂存归本地隔离的 `TODO.md`、`IDEAS.md`、`LEARNINGS.md`。
-- **HEAD 独立可解与反 CoT 泄露**：现状文档与代码注释只准用现在时写当前契约与反事实不变量（“若无 X 则会发生 Y”），严禁残留会话暗号、阶段代号或 PR 视角；正文散文保持一段一物理行。
-- **生成区零手抄**：[README.md](README.md) 中的 `bbx.py` 子命令参数表由 `scripts/gen_cli_reference.py`（传入 `--write`）生成，严禁手工编辑生成区。
+- **四层物理布局**：`vocab/`（极薄跨盒纯值 ID 与 `BbxError`，仅导标准库）→ `contracts/`（能力接缝 IR 与事件账本 IR，仅导标准库与 `vocab/`）→ `boxes/`（互相不可见的黑盒实现群）← `assembly/`（唯一认识全部具体黑盒的总装根）。
+- **禁跨盒直连与禁旧仓回流**：各黑盒目录严禁导入其他黑盒或 `assembly/`；`boxes/conductor/` 必须保持 0 行 Python；`boxes/exp_patrol/` 严禁被任何模块导入；严禁在新四层导入旧仓模块或残留 `--backend` 标志、意图侧车文件及 `codex-blackbox` 旧安装目录名（由 `scripts/checks/check_box_boundaries.py` 强拦）。
+- **唯一安全真理源**：主机路径红线、三态会话认证、槽 2 单调裁决、`git_fence` 与 RPC 审批统一收敛于 `boxes/security_guard/`，禁止在其他黑盒重复定义安全常量（由 `scripts/checks/check_guard_ssot.py` 强拦）。
+- **跨盒纯值与黑盒零侵入**：跨盒只传不可变数据类、不透明 ID 与显式注入回调，严禁跨盒共享内部锁或测试后门分支（由 `scripts/checks/check_no_test_backdoors.py` 强拦）。
 
-## 黑盒零侵入与事故转门禁（G.3）
+## 文档写作铁律与生成区
 
-- **黑盒零侵入**：所有测试替身与检查一律留在 `tests/` 和 `scripts/checks/` 门外，严禁在 `plugin/` 正式生产代码中添加测试环境分支或特判重抛后门（由 `scripts/checks/check_no_test_backdoors.py` 强拦）。
-- **唯一安全真理源**：路径、命令与发布白名单统一收敛于 `plugin/guards/`，禁止在其他目录重复硬编码（由 `scripts/checks/check_guard_ssot.py` 强拦）。
-- **可脚本化规则同变更入闸**：修复逃逸缺陷或新增可机械判定的约束时，必须同变更向 `scripts/checks/` 增补守卫并由外部单测喂入正反双样本自证；存量豁免由 `scripts/checks/ratchet.py` 单向棘轮纳管，只许 `--prune` 缩减，严禁新增豁免条目。
+- **HEAD 独立可解**：现状文档与代码注释只用现在时描述当前契约与反事实不变量，严禁残留阶段代号或会话视角；受管 Markdown 正文散文保持一段一物理行。
+- **生成区零手抄**：[README.md](README.md) 中的 `bbx` 子命令表统一由 `python3 -B scripts/gen_cli_reference.py --write` 从 `contracts/cli_contract.py` 生成。
 
-## 门禁与发布命令
+## 静态围栏与门外双级验收命令
 
 ```bash
-make check-fast          # 秒级纯文件树检查（文档预算、链接、排版、禁词、生成区与伤痕守卫）
-make check               # 全量门禁（check-fast + 历史棘轮/归档冻结 + 全量单测 + 快照回滚自检 + 抓包排练）
-make install-patrol      # 安装每日北京时间 22:00 自动减法离线巡检 LaunchAgent
+python3 -B scripts/checks/check_box_boundaries.py
+python3 -B scripts/checks/check_guard_ssot.py
+python3 -B scripts/checks/check_no_test_backdoors.py
+python3 -B -m unittest discover -s tests/contracts -p "test_*.py"
+python3 -B -m unittest discover -s tests/assembly -p "test_*.py"
 ```

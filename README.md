@@ -38,20 +38,17 @@
 | --- | --- | --- |
 | `child-create` | `<repo>` `<branch>` | — |
 | `batch-init` | `<repo>` | `--branch <value>` (required), `--goal <value>` (required), `--run-id <value>`, `--slices <value>` or `--slices-file <path>` |
-| `run` | `<repo>` `<run_id>` `<slice_id>` | `--backend <value>`, `--tier <value>` (default `sol`), `--auto-stage`, `--continue`, `--note <value>` (default ``), `--findings <value>`, `--expect-round <value>` |
+| `run` | `<repo>` `<run_id>` `<slice_id>` | `--tier <value>` (default `sol`), `--auto-stage`, `--continue`, `--note <value>` (default ``), `--findings <value>`, `--expect-round <value>` |
 | `reverify` | `<repo>` `<run_id>` `<slice_id>` | `--auto-stage`, `--expect-round <value>`, `--note <value>` (default ``) |
 | `update-spec` | `<repo>` `<run_id>` `<slice_id>` | `--patch <value>` (required) |
 | `stage` | `<repo>` `<run_id>` `<slice_id>` | `--cleanup` |
 | `recast` | `<repo>` `<run_id>` `<slice_id>` | `--reason <value>` (default ``) |
 | `land-batch` | `<repo>` `<run_id>` | `--cleanup` |
 | `merge-main` | `<repo>` `<branch>` `<verified_sha>` | `--cleanup` |
-| `review` | `<repo>` | `--prompt <path>` (required), `--out <path>`, `--mode <value>` (default `reviewer`), `--effort <value>`, `--model <value>`, `--session <value>`, `--backend <value>` (default `codex`) |
-| `atlas` | `<repo>` | `--scope <value>`, `--diagnose`, `--refresh`, `--json`, `--out <path>` |
-| `autopilot` | `<repo>` | `--state <on\|off\|toggle\|status>` (default `toggle`) |
-| `probe` | — | `--backend <value>` (default `codex`), `--stats` |
-| `status` | `<repo>` `[run_id]` `[slice_id]` | — |
+| `exec` | `<repo>` | `--prompt <path>` (required), `--instructions <path>`, `--schema <path>`, `--out <path>`, `--sandbox <readonly\|cow>` (default `readonly`), `--effort <value>`, `--model <value>`, `--session <value>` |
+| `probe` | — | `--stats` |
+| `status` | `[repo]` `[run_id]` `[slice_id]` | `--pool` |
 | `gc` | `<repo>` | `--apply` |
-| `retry-report` | — | `--repo <path>`, `--days <value>`, `--since <value>`, `--until <value>`, `--json`, `--out <path>` |
 <!-- END GENERATED: bbx-cli-subcommands -->
 
 ## 常用验证与发布
