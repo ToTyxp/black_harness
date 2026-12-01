@@ -197,6 +197,37 @@ class ReverifyLifecycleTests(lifecycle.LifecycleFixture):
         self.worker.assert_called_once()
         self.verify.assert_not_called()
 
+    def test_findings_require_new_commits_before_verification_and_auto_stage(self):
+        first = self.cli("run", "batch", "left")
+        pinned = first["pinned_oid"]
+        self.worker.side_effect = lambda request: self.completed(request, action="resume")
+        self.verify.reset_mock()
+        findings = json.dumps([{"id": "f1", "summary": "Update the tracked fixture"}])
+        result = self.cli("run", "batch", "left", "--continue", "--findings", findings, "--auto-stage", ok=False)
+        self.assertEqual((result["phase"], result["reason"]), ("audit", "FENCE_REJECTED"))
+        self.assertTrue(result["audit"]["violations"][0].startswith("EMPTY_CHAIN:"))
+        self.assertIn("bbx.py reverify", result["detail"])
+        self.assertEqual(result["head_sha"], pinned)
+        self.assertFalse(result["staged"])
+        self.verify.assert_not_called()
+
+        self.worker.side_effect = lambda request: self.completed(request, action="next")
+        retry = self.cli("run", "batch", "left", "--continue", "--findings", findings, "--auto-stage")
+        repaired = self.assert_staged(retry, "batch", "left", self.wt)
+        self.assertNotEqual(repaired, pinned)
+        self.assertEqual(retry["audit"]["delta_commits"], [repaired])
+
+    def test_continuation_without_findings_can_verify_unchanged_head(self):
+        first = self.cli("run", "batch", "left")
+        self.worker.side_effect = lambda request: self.completed(request, action="resume")
+        self.verify.reset_mock()
+        second = self.cli("run", "batch", "left", "--continue")
+        self.assertEqual(second["pinned_oid"], first["pinned_oid"])
+        self.assertEqual(second["audit"]["delta_commits"], [])
+        self.verify.assert_called_once_with(
+            self.repo, pinned_oid=first["pinned_oid"], verify_cmd=self.state()["spec"]["verify_cmd"],
+        )
+
     def test_verify_cmd_only_reverify_auto_stages_and_records_zero_cost(self):
         observed = []
 

@@ -220,7 +220,8 @@ def _finish_fields(started, turn, *, head, audit=None, verify=None, salvage=None
     max_extensions = defaults.DEFAULT_MAX_SOL_EXTENSIONS
     extensions = min(max_extensions, max(0, extensions)) if type(extensions) is int else started["compaction_extensions"]
     return {
-        **started, **_turn_event(turn), "head_sha": head, "compaction_extensions": extensions,
+        **{key: value for key, value in started.items() if key != "findings"},
+        **_turn_event(turn), "head_sha": head, "compaction_extensions": extensions,
         "pinned_oid": audit.get("pinned_oid") if audit else None,
         "fence_ok": bool(audit and audit.get("ok") is True),
         "touched_paths": audit.get("touched_paths", []) if audit else [],
@@ -354,9 +355,9 @@ def _start_round(args, *, findings, note):
             "backend": backend, "tier": args.tier, "expected_head_sha": state["head_sha"],
             "session_id": session_id if args.continue_turn else None,
             "compaction_extensions": state["compaction_extensions"] if args.continue_turn else 0,
-            "continuation": args.continue_turn,
+            "continuation": args.continue_turn, "findings": findings,
         }
-        _event(repo, run_id, "round_started", **started, findings=findings, note=note)
+        _event(repo, run_id, "round_started", **started, note=note)
     return run, state, started
 
 
@@ -373,7 +374,9 @@ def _normal_finish(repo, run, state, started, turn):
         failure = failure_payload(phase, turn.reason or "WORKER_NOT_COMPLETED", turn.detail or turn.summary)
         return _salvage(repo, run, state, started, turn, failure=failure)
 
-    allow_zero_delta = started["continuation"] and started["expected_head_sha"] != run["base_sha"]
+    allow_zero_delta = (
+        started["continuation"] and not started.get("findings") and started["expected_head_sha"] != run["base_sha"]
+    )
     return _audit_and_verify(repo, run, state, started, turn, allow_zero_delta=allow_zero_delta)
 
 
@@ -405,7 +408,11 @@ def _audit_and_verify(repo, run, state, started, turn, *, allow_zero_delta, requ
         failure = failure_payload("verify" if head != expected or audit else "audit", "HOST_CHECK_INTERRUPTED", str(exc))
     if not failure:
         if audit.get("ok") is not True:
-            failure = failure_payload("audit", audit.get("reason") or "FENCE_REJECTED")
+            detail = ""
+            if (expected != run["base_sha"] and turn.worker_state == "completed"
+                    and any(item.startswith("EMPTY_CHAIN:") for item in audit.get("violations", []))):
+                detail = "The round produced zero commits. Use bbx.py reverify to verify the current candidate again."
+            failure = failure_payload("audit", audit.get("reason") or "FENCE_REJECTED", detail)
         elif not _verify_passed(verify):
             code = "VERIFY_VACUOUS" if verify.get("vacuous") is True else "VERIFY_FAILED"
             failure = failure_payload("verify", verify.get("reason") or code)
