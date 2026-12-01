@@ -119,34 +119,38 @@ def model_fixture_main(argv):
     """Install the offline adapter before the fresh CLI process imports it."""
     sys.path[:0] = [str(PLUGIN), str(PLUGIN / "scripts"), str(CLI.parent)]
     import bbx_adapters
+    import bbx_git
+    import bbx_ledger
 
     scenario = json.loads(argv[0])
     if fault := scenario.get("recast_fault"):
         import bbx
 
         if fault == "install_wrapper":
-            with patch.object(bbx.git, "_install_wrapper", side_effect=OSError("wrapper install failed")):
+            with patch.object(bbx_git, "_install_wrapper", side_effect=OSError("wrapper install failed")):
                 return bbx.main(argv[1:])
-        append_event = bbx.ledger.append_event
+        append_event = bbx_ledger.append_event
 
         def fail_recast_event(repo, run_id, event):
             if event["type"] == "slice_recast":
                 raise OSError("recast ledger write failed")
             return append_event(repo, run_id, event)
 
-        with patch.object(bbx.ledger, "append_event", side_effect=fail_recast_event):
+        with patch.object(bbx_ledger, "append_event", side_effect=fail_recast_event):
             return bbx.main(argv[1:])
     if scenario.get("interrupt_merge"):
         import bbx
+        from bbx_delivery import _branch_tip
+        from bbx_schema import MAIN_REF
 
-        write = bbx.ledger.write_merge_record
+        write = bbx_ledger.write_merge_record
 
         def interrupt_final_write(repo, **fields):
-            if bbx._branch_tip(repo, bbx.MAIN_REF) == fields["verified_sha"]:
+            if _branch_tip(repo, MAIN_REF) == fields["verified_sha"]:
                 raise KeyboardInterrupt
             return write(repo, **fields)
 
-        with patch.object(bbx.ledger, "write_merge_record", side_effect=interrupt_final_write):
+        with patch.object(bbx_ledger, "write_merge_record", side_effect=interrupt_final_write):
             return bbx.main(argv[1:])
     verify_fixture = scenario.pop("verify_fixture", False)
     if scenario.get("isolated_review"):
@@ -166,7 +170,7 @@ def model_fixture_main(argv):
     with patch.multiple(bbx_adapters, **replacements):
         import bbx
 
-        verify = patch.object(bbx.git, "run_verified_sandbox_cmd", return_value={"ok": True, "exit_code": 0})
+        verify = patch.object(bbx_git, "run_verified_sandbox_cmd", return_value={"ok": True, "exit_code": 0})
         with verify if verify_fixture else nullcontext():
             return bbx.main(argv[1:])
 

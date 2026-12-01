@@ -25,12 +25,16 @@ RUNTIME = ROOT / "plugin" / "runtime"
 sys.path.insert(0, str(RUNTIME))
 
 import bbx
+import atlas_interfaces
 import bbx_adapters as adapters
+import bbx_delivery
 import bbx_git
 import bbx_ledger
 import bbx_pool_bridge
+import bbx_review
+import bbx_rounds
 import telemetry_store
-from bbx_schema import set_workspace_autopilot
+from bbx_schema import MAIN_REF, SchemaError, set_workspace_autopilot
 from guards import defaults
 from guards.defaults import (
     DEFAULT_WORKSPACE_AUTOPILOT,
@@ -906,14 +910,14 @@ class EngineTests(unittest.TestCase):
         self.step_tip = resources.enter_context(patch.object(bbx_git, "step_tip", autospec=True, return_value=TIP))
         self.clean = resources.enter_context(patch.object(bbx_git, "check_clean_against_step_tip", autospec=True,
                                                          return_value=[]))
-        self.turn = resources.enter_context(patch.object(bbx, "run_turn", autospec=True))
+        self.turn = resources.enter_context(patch.object(bbx_rounds, "run_turn", autospec=True))
         self.turn.return_value = adapters.TurnResult(True, 0, "codex", "opaque-session", "completed",
                                                       summary=RECEIPT["summary"], assumptions=RECEIPT["assumptions"],
                                                       raw_text=json.dumps(RECEIPT), metrics={"tok_per_sec": 12})
         self.audit.return_value = {"ok": True, "pinned_oid": TIP, "delta_commits": [TIP], "full_commits": [TIP],
                                    "touched_paths": ["src/order.py"], "dirty_paths": [], "violations": [],
                                    "smell_warnings": []}
-        resources.enter_context(patch.object(bbx, "receipt_git_stat", return_value="1 file changed"))
+        resources.enter_context(patch.object(bbx_git, "receipt_git_stat", return_value="1 file changed"))
 
     @contextmanager
     def step_repo(self, wt):
@@ -1230,7 +1234,7 @@ class EngineTests(unittest.TestCase):
 
     def test_unimported_cleanup_refs_warn_after_staging(self):
         self.init({"slice_id": "orders", "spec": SPEC})
-        self.remove.side_effect = bbx.SchemaError("UNIMPORTED_STEP_REFS", "Step refs retained for recovery", 64)
+        self.remove.side_effect = SchemaError("UNIMPORTED_STEP_REFS", "Step refs retained for recovery", 64)
         result = self.cli("run", RUN_ID, "orders", "--auto-stage")
         self.assertEqual((result["staged"], result["staged_oid"]), (True, TIP))
         self.assertEqual(result["warnings"][0]["reason"], "UNIMPORTED_STEP_REFS")
@@ -1279,7 +1283,7 @@ class EngineTests(unittest.TestCase):
             raise OSError("crash")
 
         with (patch.object(bbx_git, "prepare_and_replay_batch", autospec=True, side_effect=replay_locked) as replay,
-              patch.object(bbx, "_branch_tip", return_value=LANDED),
+              patch.object(bbx_delivery, "_branch_tip", return_value=LANDED),
               patch.object(bbx_git, "advance_target_branch", autospec=True, side_effect=advance_locked) as advance):
             self.cli("land-batch", RUN_ID, ok=False)
             self.assertEqual(self.events()[-1]["type"], "batch_landing_prepared")
@@ -1305,16 +1309,16 @@ class EngineTests(unittest.TestCase):
         race = subprocess.CalledProcessError(128, ["git", "update-ref"])
         with (patch.object(bbx_git, "prepare_and_replay_batch", side_effect=[plan(BASE, LANDED), plan(competing, replayed)]),
               patch.object(bbx_git, "advance_target_branch", side_effect=[locked, race, None]) as advance,
-              patch.object(bbx, "_branch_tip", side_effect=[BASE, competing, competing]),
-              patch.object(bbx, "_is_ancestor", return_value=False), patch.object(bbx.time, "sleep")):
+              patch.object(bbx_delivery, "_branch_tip", side_effect=[BASE, competing, competing]),
+              patch.object(bbx_delivery, "_is_ancestor", return_value=False), patch.object(bbx_delivery.time, "sleep")):
             result = self.cli("land-batch", RUN_ID)
         self.assertEqual(result["landed_oid"], replayed)
         self.assertEqual(advance.call_args_list, [call(self.repo, REF, BASE, LANDED, expected_instance_id=INSTANCE)] * 2
                          + [call(self.repo, REF, competing, replayed, expected_instance_id=INSTANCE)])
 
         self.db.logs[RUN_ID].pop()  # Retry the prepared update with a persistent lock.
-        with (patch.object(bbx, "_branch_tip", return_value=competing),
-              patch.object(bbx, "_is_ancestor", return_value=False), patch.object(bbx.time, "sleep") as sleep,
+        with (patch.object(bbx_delivery, "_branch_tip", return_value=competing),
+              patch.object(bbx_delivery, "_is_ancestor", return_value=False), patch.object(bbx_delivery.time, "sleep") as sleep,
               patch.object(bbx_git, "advance_target_branch", side_effect=locked) as advance):
             self.cli("land-batch", RUN_ID, ok=False)
         self.assertEqual((advance.call_count, sleep.call_count), (4, 3))
@@ -1334,9 +1338,9 @@ class EngineTests(unittest.TestCase):
                                "slice_heads": {"orders": replayed},
                                "commit_map": [{**prior["commit_map"][0], "landed_oid": replayed}]}
                 with self.db.run_lock(self.repo, RUN_ID):
-                    bbx._event(self.repo, RUN_ID, "batch_landing_prepared", target_ref=REF, **prior)
-                with (patch.object(bbx, "_branch_tip", return_value=other),
-                      patch.object(bbx, "_is_ancestor", return_value=already_ancestor),
+                    bbx_rounds._event(self.repo, RUN_ID, "batch_landing_prepared", target_ref=REF, **prior)
+                with (patch.object(bbx_delivery, "_branch_tip", return_value=other),
+                      patch.object(bbx_delivery, "_is_ancestor", return_value=already_ancestor),
                       patch.object(bbx_git, "prepare_and_replay_batch", return_value=replacement) as replay,
                       patch.object(bbx_git, "advance_target_branch") as advance):
                     result = self.cli("land-batch", RUN_ID)
@@ -1392,12 +1396,12 @@ class EngineTests(unittest.TestCase):
         self.write_merge.side_effect = record
         with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
               patch.object(bbx_ledger, "_utc_now", return_value=merged_at),
-              patch.object(bbx, "_branch_tip", side_effect=[BASE, LANDED]),
-              patch.object(bbx, "require_direct_branch"), patch.object(bbx, "_git_ref_oid", return_value=LANDED),
-              patch.object(bbx, "_is_ancestor", side_effect=lambda repo, ancestor, tip: tip == LANDED),
-              patch.object(bbx, "_merge_run_trailers", return_value=set()),
+              patch.object(bbx_delivery, "_branch_tip", side_effect=[BASE, LANDED]),
+              patch.object(bbx_delivery, "require_direct_branch"), patch.object(bbx_delivery, "_git_ref_oid", return_value=LANDED),
+              patch.object(bbx_delivery, "_is_ancestor", side_effect=lambda repo, ancestor, tip: tip == LANDED),
+              patch.object(bbx_delivery, "_merge_run_trailers", return_value=set()),
               patch.object(bbx_git, "merge_child_to_main", autospec=True, side_effect=advance) as merge,
-              patch.object(bbx, "_cleanup_merged_child", side_effect=cleanup)):
+              patch.object(bbx_delivery, "_cleanup_merged_child", side_effect=cleanup)):
             result = self.cli("merge-main", "feat/demo", LANDED, "--cleanup")
         self.assertEqual(result["run_ids"], runs)
         self.assertEqual(result["merge_telemetry"], {
@@ -1422,14 +1426,14 @@ class EngineTests(unittest.TestCase):
         merged_at = "2026-11-25T07:00:00+00:00"
         with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
               patch.object(bbx_ledger, "_utc_now", return_value=merged_at),
-              patch.object(bbx, "_branch_tip", return_value=TIP),
-              patch.object(bbx, "_is_ancestor", return_value=True),
-              patch.object(bbx, "require_direct_branch") as require_direct,
-              patch.object(bbx, "_git_ref_oid", return_value="") as child_tip,
-              patch.object(bbx, "_merge_run_trailers", return_value=set()),
+              patch.object(bbx_delivery, "_branch_tip", return_value=TIP),
+              patch.object(bbx_delivery, "_is_ancestor", return_value=True),
+              patch.object(bbx_delivery, "require_direct_branch") as require_direct,
+              patch.object(bbx_delivery, "_git_ref_oid", return_value="") as child_tip,
+              patch.object(bbx_delivery, "_merge_run_trailers", return_value=set()),
               patch.object(bbx_git, "merge_child_to_main") as merge):
             result = self.cli("merge-main", "feat/demo", LANDED)
-        require_direct.assert_called_once_with(str(self.repo), bbx.MAIN_REF)
+        require_direct.assert_called_once_with(str(self.repo), MAIN_REF)
         self.instance.assert_not_called()
         child_tip.assert_not_called()
         merge.assert_not_called()
@@ -1453,9 +1457,9 @@ class EngineTests(unittest.TestCase):
         merged_at = "2026-11-25T07:00:00+00:00"
         with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
               patch.object(bbx_ledger, "_utc_now", return_value=merged_at),
-              patch.object(bbx, "_branch_tip", return_value=LANDED), patch.object(bbx, "require_direct_branch"),
-              patch.object(bbx, "_git_is_ancestor", side_effect=lambda repo, ancestor, tip: ancestor != pruned_oid) as ancestry,
-              patch.object(bbx, "_merge_run_trailers", return_value=set()),
+              patch.object(bbx_delivery, "_branch_tip", return_value=LANDED), patch.object(bbx_delivery, "require_direct_branch"),
+              patch.object(bbx_delivery, "_git_is_ancestor", side_effect=lambda repo, ancestor, tip: ancestor != pruned_oid) as ancestry,
+              patch.object(bbx_delivery, "_merge_run_trailers", return_value=set()),
               patch.object(bbx_git, "merge_child_to_main", autospec=True) as merge):
             result = self.cli("merge-main", "feat/demo", LANDED)
         merge.assert_not_called()
@@ -1476,10 +1480,10 @@ class EngineTests(unittest.TestCase):
         historical.write_text(json.dumps({"verified_sha": TIP, "target_ref": REF,
                                           "main_before": BASE, "main_after": TIP, "run_ids": ["restored"]}))
         with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
-              patch.object(bbx, "_branch_tip", side_effect=[TIP, TIP, LANDED]),
-              patch.object(bbx, "require_direct_branch"), patch.object(bbx, "_git_ref_oid", return_value=LANDED),
-              patch.object(bbx, "_is_ancestor", side_effect=lambda repo, a, b: a == TIP and b == LANDED),
-              patch.object(bbx, "_merge_run_trailers", return_value=set()),
+              patch.object(bbx_delivery, "_branch_tip", side_effect=[TIP, TIP, LANDED]),
+              patch.object(bbx_delivery, "require_direct_branch"), patch.object(bbx_delivery, "_git_ref_oid", return_value=LANDED),
+              patch.object(bbx_delivery, "_is_ancestor", side_effect=lambda repo, a, b: a == TIP and b == LANDED),
+              patch.object(bbx_delivery, "_merge_run_trailers", return_value=set()),
               patch.object(bbx_git, "merge_child_to_main", autospec=True,
                            return_value={"main_before": TIP, "main_after": LANDED, "target_ref": REF})):
             self.cli("merge-main", "feat/demo", TIP)
@@ -1507,15 +1511,15 @@ class EngineTests(unittest.TestCase):
                     self.assertEqual(snapshot["main_before"], expected_main_before)
                     self.assertEqual(expected_instance_id, INSTANCE)
                     if len(attempts) == 1:
-                        raise bbx.SchemaError(error, "concurrent main advance", 78)
+                        raise SchemaError(error, "concurrent main advance", 78)
                     return {"main_before": expected_main_before, "main_after": verified_sha, "target_ref": REF}
 
                 with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
-                      patch.object(bbx, "_branch_tip", side_effect=[BASE, TIP, LANDED]),
-                      patch.object(bbx, "require_direct_branch"), patch.object(bbx, "_git_ref_oid", return_value=LANDED),
-                      patch.object(bbx, "_is_ancestor",
+                      patch.object(bbx_delivery, "_branch_tip", side_effect=[BASE, TIP, LANDED]),
+                      patch.object(bbx_delivery, "require_direct_branch"), patch.object(bbx_delivery, "_git_ref_oid", return_value=LANDED),
+                      patch.object(bbx_delivery, "_is_ancestor",
                                    side_effect=lambda repo, ancestor, tip: ancestor in (BASE, TIP) and tip == LANDED),
-                      patch.object(bbx, "_merge_run_trailers",
+                      patch.object(bbx_delivery, "_merge_run_trailers",
                                    side_effect=lambda repo, before, verified: {"trailer"} if before == BASE else set()),
                       patch.object(bbx_git, "merge_child_to_main", autospec=True, side_effect=advance) as merge):
                     result = self.cli("merge-main", "feat/demo", LANDED)
@@ -1533,13 +1537,13 @@ class EngineTests(unittest.TestCase):
         for actual, reason, attempts in ((diverged, "NON_FAST_FORWARD", 1), (TIP, "BRANCH_CAS_FAILED", 2)):
             with self.subTest(reason=reason):
                 with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
-                      patch.object(bbx, "_branch_tip", side_effect=[BASE, actual, actual]),
-                      patch.object(bbx, "require_direct_branch"), patch.object(bbx, "_git_ref_oid", return_value=LANDED),
-                      patch.object(bbx, "_is_ancestor",
+                      patch.object(bbx_delivery, "_branch_tip", side_effect=[BASE, actual, actual]),
+                      patch.object(bbx_delivery, "require_direct_branch"), patch.object(bbx_delivery, "_git_ref_oid", return_value=LANDED),
+                      patch.object(bbx_delivery, "_is_ancestor",
                                    side_effect=lambda repo, ancestor, tip: ancestor in (BASE, TIP) and tip == LANDED),
-                      patch.object(bbx, "_merge_run_trailers", return_value=set()),
+                      patch.object(bbx_delivery, "_merge_run_trailers", return_value=set()),
                       patch.object(bbx_git, "merge_child_to_main", autospec=True,
-                                   side_effect=bbx.SchemaError("BRANCH_CAS_FAILED", "CAS lost", 78)) as merge):
+                                   side_effect=SchemaError("BRANCH_CAS_FAILED", "CAS lost", 78)) as merge):
                     failure = self.cli("merge-main", "feat/demo", LANDED, ok=False)
                 self.assertEqual((failure["reason"], merge.call_count), (reason, attempts))
                 self.write_merge.assert_not_called()
@@ -1553,16 +1557,16 @@ class EngineTests(unittest.TestCase):
         def race(*args, **kwargs):
             frozen.update(json.loads(pending.read_text()))
             self.merge_run("late", "2026-11-25T03:00:00Z")
-            raise bbx.SchemaError("MAIN_MOVED", "another actor sped ahead", 78)
+            raise SchemaError("MAIN_MOVED", "another actor sped ahead", 78)
 
         frozen = {}
         with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
-              patch.object(bbx, "_branch_tip", side_effect=[BASE, subsequent]),
-              patch.object(bbx, "require_direct_branch"), patch.object(bbx, "_git_ref_oid", return_value=LANDED),
-              patch.object(bbx, "_is_ancestor",
+              patch.object(bbx_delivery, "_branch_tip", side_effect=[BASE, subsequent]),
+              patch.object(bbx_delivery, "require_direct_branch"), patch.object(bbx_delivery, "_git_ref_oid", return_value=LANDED),
+              patch.object(bbx_delivery, "_is_ancestor",
                            side_effect=lambda repo, ancestor, tip: (ancestor, tip) in
                            [(BASE, LANDED), (LANDED, subsequent)]),
-              patch.object(bbx, "_merge_run_trailers", return_value={"late"}),
+              patch.object(bbx_delivery, "_merge_run_trailers", return_value={"late"}),
               patch.object(bbx_git, "merge_child_to_main", autospec=True, side_effect=race) as merge):
             result = self.cli("merge-main", "feat/demo", LANDED)
         merge.assert_called_once()
@@ -1579,10 +1583,10 @@ class EngineTests(unittest.TestCase):
         self.write_merge.side_effect = OSError("record interrupted")
         pending = self.root / f".{LANDED}.pending"
         with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
-              patch.object(bbx, "_branch_tip", side_effect=[BASE, LANDED, LANDED]),
-              patch.object(bbx, "require_direct_branch"), patch.object(bbx, "_git_ref_oid", return_value=LANDED),
-              patch.object(bbx, "_is_ancestor", side_effect=lambda repo, a, b: (a, b) in ((BASE, LANDED), (TIP, LANDED))),
-              patch.object(bbx, "_merge_run_trailers", return_value=set()),
+              patch.object(bbx_delivery, "_branch_tip", side_effect=[BASE, LANDED, LANDED]),
+              patch.object(bbx_delivery, "require_direct_branch"), patch.object(bbx_delivery, "_git_ref_oid", return_value=LANDED),
+              patch.object(bbx_delivery, "_is_ancestor", side_effect=lambda repo, a, b: (a, b) in ((BASE, LANDED), (TIP, LANDED))),
+              patch.object(bbx_delivery, "_merge_run_trailers", return_value=set()),
               patch.object(bbx_git, "merge_child_to_main", autospec=True,
                            return_value={"main_before": BASE, "main_after": LANDED, "target_ref": REF}) as merge):
             self.cli("merge-main", "feat/demo", LANDED, ok=False)
@@ -1625,11 +1629,11 @@ class EngineTests(unittest.TestCase):
         self.merge_records.side_effect = self.read_merge_from_disk
         self.write_merge.side_effect = self.write_merge_to_disk
         with (patch.object(bbx_ledger, "merges_dir", return_value=self.root),
-              patch.object(bbx, "_branch_tip", side_effect=[TIP, LANDED, later, later]),
-              patch.object(bbx, "require_direct_branch"), patch.object(bbx, "_git_ref_oid", return_value=LANDED),
-              patch.object(bbx, "_is_ancestor",
+              patch.object(bbx_delivery, "_branch_tip", side_effect=[TIP, LANDED, later, later]),
+              patch.object(bbx_delivery, "require_direct_branch"), patch.object(bbx_delivery, "_git_ref_oid", return_value=LANDED),
+              patch.object(bbx_delivery, "_is_ancestor",
                            side_effect=lambda repo, ancestor, tip: chain.index(ancestor) <= chain.index(tip)),
-              patch.object(bbx, "_merge_run_trailers", return_value={"promoted", "already-merged"}),
+              patch.object(bbx_delivery, "_merge_run_trailers", return_value={"promoted", "already-merged"}),
               patch.object(bbx_git, "merge_child_to_main", autospec=True,
                            return_value={"main_before": TIP, "main_after": LANDED, "target_ref": REF}) as merge):
             self.write_merge_to_disk(
@@ -1690,38 +1694,38 @@ class EngineTests(unittest.TestCase):
             self.assertEqual((repo, target_ref, expected_instance_id), (self.repo, REF, INSTANCE))
             order.append("remove-instance")
 
-        with (patch.object(bbx, "acquire_shared_locks", side_effect=shared),
-              patch.object(bbx, "require_direct_branch"), patch.object(bbx, "_branch_tip", return_value=LANDED),
-              patch.object(bbx, "_git_ref_oid", return_value=LANDED), patch.object(bbx, "_is_ancestor", return_value=True),
+        with (patch.object(bbx_delivery, "acquire_shared_locks", side_effect=shared),
+              patch.object(bbx_delivery, "require_direct_branch"), patch.object(bbx_delivery, "_branch_tip", return_value=LANDED),
+              patch.object(bbx_delivery, "_git_ref_oid", return_value=LANDED), patch.object(bbx_delivery, "_is_ancestor", return_value=True),
               patch.object(bbx_git, "_managed_child", return_value=None),
               patch.object(bbx_git, "_git", autospec=True, side_effect=delete) as git,
               patch.object(bbx_ledger, "remove_branch_instance", autospec=True, side_effect=remove_instance) as remove):
             self.instance.return_value = OTHER_INSTANCE
             with self.assertRaises(bbx_ledger.LedgerError) as mismatch:
-                bbx._cleanup_merged_child(self.repo, REF, LANDED, child_path, expected_instance_id=INSTANCE)
+                bbx_delivery._cleanup_merged_child(self.repo, REF, LANDED, child_path, expected_instance_id=INSTANCE)
             self.assertEqual(mismatch.exception.code, "BRANCH_INSTANCE_MISMATCH")
             order.clear()
-            bbx._cleanup_merged_child(self.repo, REF, LANDED, child_path, expected_instance_id=None)
+            bbx_delivery._cleanup_merged_child(self.repo, REF, LANDED, child_path, expected_instance_id=None)
             self.assertEqual(order, ["lock", "unlock"])
             git.assert_not_called()
             remove.assert_not_called()
 
             self.instance.return_value = None
             order.clear()
-            bbx._cleanup_merged_child(self.repo, REF, LANDED, child_path, expected_instance_id=None)
+            bbx_delivery._cleanup_merged_child(self.repo, REF, LANDED, child_path, expected_instance_id=None)
             self.assertEqual(order, ["lock", "delete", "unlock"])
             remove.assert_not_called()
 
             self.instance.return_value = INSTANCE
             order.clear()
-            bbx._cleanup_merged_child(self.repo, REF, LANDED, child_path, expected_instance_id=INSTANCE)
+            bbx_delivery._cleanup_merged_child(self.repo, REF, LANDED, child_path, expected_instance_id=INSTANCE)
             self.assertEqual(order, ["lock", "delete", "remove-instance", "unlock"])
 
     def test_atlas_exports_the_public_projection_and_passes_scope(self):
         out = self.root / "atlas.json"
         projection = {"ok": True, "modules": [{"id": "orders"}], "markdown": "# Interfaces",
                       "diagnostics": {"pruned_count": 1}, "refresh_status": "refreshed"}
-        with patch.object(bbx, "inspect_workspace_atlas", return_value=projection) as inspect_atlas:
+        with patch.object(atlas_interfaces, "inspect_workspace_atlas", return_value=projection) as inspect_atlas:
             result = self.cli("atlas", "--scope", "src, tests docs", "--diagnose", "--refresh",
                               "--json", "--out", str(out))
             self.assertEqual(result, {**projection, "out": str(out)})
@@ -1756,12 +1760,12 @@ class EngineTests(unittest.TestCase):
         snapshots = [(BASE, json.dumps({"path": "file.txt", "staged": "", "unstaged": digest}))
                      for digest in ("a", "b")]
         with (patch.object(bbx_git, "review_tracked_snapshot", side_effect=snapshots),
-              patch.object(bbx, "_git_ref_oid", return_value=BASE),
-              patch.object(bbx, "_review_git", side_effect=[os.fsencode(self.repo) + b"\n", REF.encode() + b"\n"]),
-              patch.object(bbx, "_review_status", return_value={"file.txt": b" M"}),
-              patch.object(bbx, "_worktree_records", return_value=[(str(self.repo), "")]),
-              patch.object(bbx, "_repo_common_git", return_value=str(self.repo / ".git")),
-              patch.object(bbx, "run_review", autospec=True, return_value=turn) as review):
+              patch.object(bbx_review, "_git_ref_oid", return_value=BASE),
+              patch.object(bbx_review, "_review_git", side_effect=[os.fsencode(self.repo) + b"\n", REF.encode() + b"\n"]),
+              patch.object(bbx_review, "_review_status", return_value={"file.txt": b" M"}),
+              patch.object(bbx_review, "_worktree_records", return_value=[(str(self.repo), "")]),
+              patch.object(bbx_review, "_repo_common_git", return_value=str(self.repo / ".git")),
+              patch.object(bbx_review, "run_review", autospec=True, return_value=turn) as review):
             result = self.cli("review", "--prompt", str(prompt), "--out", str(out), "--backend", "acp",
                               "--mode", "plan-audit", "--session", "session/old")
         review.assert_called_once_with(backend="acp", repo_dir=str(self.repo), prompt_text=prompt_text,
@@ -1791,20 +1795,20 @@ class EngineTests(unittest.TestCase):
         failures = (
             PermissionError("read-only workspace"),
             bbx_ledger.LedgerError("BAD_LEDGER_PATH", "read-only ledger"),
-            bbx.SchemaError("BAD_LEDGER_PATH", "read-only metadata", 64),
+            SchemaError("BAD_LEDGER_PATH", "read-only metadata", 64),
         )
         for failure in failures:
             with self.subTest(failure=failure):
                 self.write_review.side_effect = failure
                 with (patch.object(bbx_git, "review_tracked_snapshot", return_value=(BASE, "")),
-                      patch.object(bbx, "_git_ref_oid", return_value=BASE),
-                      patch.object(bbx, "_review_git", side_effect=[
+                      patch.object(bbx_review, "_git_ref_oid", return_value=BASE),
+                      patch.object(bbx_review, "_review_git", side_effect=[
                           os.fsencode(self.repo) + b"\n", subprocess.CalledProcessError(1, "symbolic-ref"),
                       ]),
-                      patch.object(bbx, "_review_status", return_value={}),
-                      patch.object(bbx, "_worktree_records", return_value=[]),
-                      patch.object(bbx, "_repo_common_git", return_value=None),
-                      patch.object(bbx, "run_review", autospec=True, return_value=turn)):
+                      patch.object(bbx_review, "_review_status", return_value={}),
+                      patch.object(bbx_review, "_worktree_records", return_value=[]),
+                      patch.object(bbx_review, "_repo_common_git", return_value=None),
+                      patch.object(bbx_review, "run_review", autospec=True, return_value=turn)):
                     result = self.cli("review", "--prompt", str(prompt), "--out", str(out), ok=False)
                 self.assertEqual((result["reason"], result["raw_text"]), (turn.reason, turn.raw_text))
                 record = self.write_review.call_args.args[1]
@@ -1883,7 +1887,7 @@ class EngineTests(unittest.TestCase):
         self.assertIsNone(self.turn.call_args.args[0].session_id)
         self.assertEqual(len(self.cli("status")["runs"]), 1)
         with (patch.object(bbx_git, "gc_repo", autospec=True, return_value={"removed": []}) as gc,
-              patch.object(bbx, "probe_backend", autospec=True, return_value={"ok": True}) as probe):
+              patch.object(adapters, "probe_backend", autospec=True, return_value={"ok": True}) as probe):
             self.cli("gc", "--apply")
             self.cli("probe", "--stats", repo=False)
         gc.assert_called_once_with(self.repo, apply=True)

@@ -728,6 +728,12 @@ def remove_clone(repo: Path | str, wt: Path | str, *, expected_tip: str | None =
         _remove_clone_directory(wt)
 
 
+def cleanup_clone(repo, wt, oid):
+    """Remove a leftover clone while still rejecting symlink aliases."""
+    if wt.exists() or wt.is_symlink():
+        remove_clone(repo, wt, expected_tip=oid)
+
+
 def _remove_clone_directory(wt):
     shutil.rmtree(wt)
     try:

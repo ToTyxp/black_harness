@@ -27,6 +27,7 @@ import bbx
 import bbx_adapters as adapters
 import bbx_codex_pool as pool
 import bbx_ctl
+import bbx_git
 import bbx_pool_bridge as bridge
 from bbx_schema import set_workspace_autopilot, set_workspace_pause
 from bbx_hook_events import SCRIPT_COMPONENTS, classify_bridge_outcome, classify_post_tool, parse_bbx_json_result, safe_model_name
@@ -1226,7 +1227,7 @@ class TestBridgeAndHookDiagnostics(Scratch, unittest.TestCase):
                 "scope": {"allowed": ["tracked.txt"], "protected": []}, "context_refs": []}
         set_workspace_pause(str(self.root), False)
         with (patch.dict(os.environ, CODEX_BIN=str(executable)),
-              patch.object(bbx.git, "RUNS", self.root / "managed"),
+              patch.object(bbx_git, "RUNS", self.root / "managed"),
               patch.object(adapters, "_proxy_preflight", side_effect=failure),
               patch.object(adapters.bbx_codex_pool, "run_request") as dispatch):
             rc, batch = self.bbx_cli("batch-init", repo, "--branch", "feat/test", "--goal", "Check",

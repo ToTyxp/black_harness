@@ -19,6 +19,10 @@ from tests import test_v9_e2e_lifecycle as lifecycle
 sys.path[:0] = [str(lifecycle.PLUGIN), str(lifecycle.PLUGIN / "scripts"), str(lifecycle.CLI.parent)]
 
 import bbx
+import bbx_git
+import bbx_ledger
+import bbx_retries
+import bbx_rounds
 from bbx_hook_events import VALID_ACTIONS, classify_post_tool
 from bbx_pool_home import worker_shell_env
 from guards import defaults, policy, shell_guard
@@ -72,10 +76,10 @@ class ReverifyLifecycleTests(lifecycle.LifecycleFixture):
     def setUp(self):
         super().setUp()
         self.enterContext(patch.dict(os.environ, self.env))
-        self.enterContext(patch.object(bbx.git, "RUNS", self.root / "managed"))
-        self.worker = self.enterContext(patch.object(bbx, "run_turn", side_effect=self.completed))
+        self.enterContext(patch.object(bbx_git, "RUNS", self.root / "managed"))
+        self.worker = self.enterContext(patch.object(bbx_rounds, "run_turn", side_effect=self.completed))
         self.verify = self.enterContext(patch.object(
-            bbx.git, "run_verified_sandbox_cmd", return_value={"ok": True, "exit_code": 0, "vacuous": False},
+            bbx_git, "run_verified_sandbox_cmd", return_value={"ok": True, "exit_code": 0, "vacuous": False},
         ))
         self.wt = Path(self.batch("batch", "left")["left"]["wt_real"])
 
@@ -86,7 +90,7 @@ class ReverifyLifecycleTests(lifecycle.LifecycleFixture):
         return lifecycle.worker_turn(request, action=action, name="left", rendezvous=None)
 
     def state(self):
-        return bbx.ledger.load_run_state(self.repo, "batch")["slices"]["left"]
+        return bbx_ledger.load_run_state(self.repo, "batch")["slices"]["left"]
 
     def test_dirty_worktree_retains_audited_head_and_allows_next_round(self):
         cache = self.wt / "build-cache"
@@ -109,7 +113,7 @@ class ReverifyLifecycleTests(lifecycle.LifecycleFixture):
             "rejected_reason": None,
         })
         self.assertEqual(self.state()["head_sha"], pinned)
-        self.assertEqual(self.git("rev-parse", bbx.git.imported_ref("batch", "left")), pinned)
+        self.assertEqual(self.git("rev-parse", bbx_git.imported_ref("batch", "left")), pinned)
         self.assertFalse(first["fence_ok"])
         self.assertFalse(first["staged"])
         self.assertIsNone(first["verify"])
@@ -127,7 +131,7 @@ class ReverifyLifecycleTests(lifecycle.LifecycleFixture):
 
     def test_bad_commit_trailer_keeps_head_and_explains_mismatch_to_worker(self):
         def stale_worker(request):
-            bbx.git.update_step_round_config(self.wt, run_id="batch", slice_id="left", round_id="r0",
+            bbx_git.update_step_round_config(self.wt, run_id="batch", slice_id="left", round_id="r0",
                                              scope=self.state()["spec"]["scope"])
             return self.completed(request)
 
@@ -168,27 +172,27 @@ class ReverifyLifecycleTests(lifecycle.LifecycleFixture):
 
     def test_reverify_rejects_nonzero_delta_under_step_lock(self):
         first = self.cli("run", "batch", "left")
-        bbx.git.update_step_round_config(self.wt, run_id="batch", slice_id="left", round_id="r2",
+        bbx_git.update_step_round_config(self.wt, run_id="batch", slice_id="left", round_id="r2",
                                          scope=self.state()["spec"]["scope"])
         request = self.worker.call_args.args[0]
         self.completed(replace(request, session_id=lifecycle.SESSION), action="next")
         self.verify.reset_mock()
-        step_tip = bbx.git.step_tip
+        step_tip = bbx_git.step_tip
 
         def read_locked_tip(step_repo):
-            with self.assertRaises(BlockingIOError), bbx.ledger._file_lock(
+            with self.assertRaises(BlockingIOError), bbx_ledger._file_lock(
                 step_repo / ".bbx-step.lock", blocking=False, create=False,
             ):
                 pass
             return step_tip(step_repo)
 
-        with patch.object(bbx.git, "step_tip", side_effect=read_locked_tip):
+        with patch.object(bbx_git, "step_tip", side_effect=read_locked_tip):
             result = self.cli("reverify", "batch", "left", "--auto-stage", ok=False)
         self.assertEqual((result["phase"], result["reason"]), ("audit", "STEP_HEAD_CONFLICT"))
         self.assertEqual(result["audit"]["delta_commits"], [])
         self.assertIsNone(result["pinned_oid"])
         self.assertEqual(self.state()["head_sha"], first["pinned_oid"])
-        self.assertEqual(self.git("rev-parse", bbx.git.imported_ref("batch", "left")), first["pinned_oid"])
+        self.assertEqual(self.git("rev-parse", bbx_git.imported_ref("batch", "left")), first["pinned_oid"])
         self.assertFalse(result["staged"])
         self.worker.assert_called_once()
         self.verify.assert_not_called()
@@ -197,12 +201,12 @@ class ReverifyLifecycleTests(lifecycle.LifecycleFixture):
         observed = []
 
         def record_retry(repo, run_id, slice_id, round_id):
-            event = bbx.ledger.read_events(repo, run_id)[-1]
+            event = bbx_ledger.read_events(repo, run_id)[-1]
             self.assertEqual((event["type"], event["slice_id"], event["round_id"]),
                              ("round_finished", slice_id, round_id))
             observed.append(event)
 
-        with patch.object(bbx.bbx_retries, "record_round_retry", side_effect=record_retry) as record:
+        with patch.object(bbx_retries, "record_round_retry", side_effect=record_retry) as record:
             self.verify.return_value = {"ok": False, "exit_code": 1}
             first = self.cli("run", "batch", "left", "--tier", "astra", ok=False)
             self.assertEqual(first["reason"], "VERIFY_FAILED")
@@ -245,7 +249,7 @@ class ReverifyLifecycleTests(lifecycle.LifecycleFixture):
     def test_failed_reverify_preserves_session_for_worker_continuation(self):
         first = self.cli("run", "batch", "left")
         self.verify.return_value = {"ok": False, "exit_code": 2}
-        with patch.object(bbx.bbx_retries, "record_round_retry", side_effect=OSError("journal unavailable")):
+        with patch.object(bbx_retries, "record_round_retry", side_effect=OSError("journal unavailable")):
             result = self.cli("reverify", "batch", "left", "--auto-stage", ok=False)
         self.assertEqual(result["reason"], "VERIFY_FAILED")
         self.assertEqual(result["session_id"], lifecycle.SESSION)
@@ -298,7 +302,7 @@ class ReverifyLifecycleTests(lifecycle.LifecycleFixture):
     def test_orphaned_reverify_recovers_without_worker_and_preserves_unknown_duration_and_zero_metrics(self):
         self.verify.return_value = {"ok": False, "exit_code": 1}
         first = self.cli("run", "batch", "left", ok=False)
-        bbx.ledger.append_event(self.repo, "batch", {
+        bbx_ledger.append_event(self.repo, "batch", {
             "type": "round_started", "slice_id": "left", "round_id": "r2", "dispatch_kind": "reverify",
             "spec": self.state()["spec"], "spec_version": 1, "backend": first["backend"],
             "tier": "sol", "expected_head_sha": first["pinned_oid"], "session_id": first["session_id"],
@@ -318,7 +322,7 @@ class ReverifyLifecycleTests(lifecycle.LifecycleFixture):
 
     def test_orphaned_worker_round_still_blocks_reverify_and_recovers_with_unknown_duration(self):
         first = self.cli("run", "batch", "left")
-        bbx.ledger.append_event(self.repo, "batch", {
+        bbx_ledger.append_event(self.repo, "batch", {
             "type": "round_started", "slice_id": "left", "round_id": "r2",
             "spec": self.state()["spec"], "spec_version": 1, "backend": first["backend"],
             "tier": "sol", "expected_head_sha": first["pinned_oid"], "session_id": first["session_id"],
@@ -343,8 +347,8 @@ class RetryReportAndGuardTests(unittest.TestCase):
         repo.mkdir()
         json_path, md_path = (self.root / "reports" / name for name in ("summary.json", "summary.md"))
         since, until = "2026-01-01", "2026-01-04"
-        report = {"schema": bbx.bbx_retries.RETRY_REPORT_SCHEMA, "totals": {"retries": 2}}
-        with patch.object(bbx.bbx_retries, "build_retry_report", return_value=report) as build:
+        report = {"schema": bbx_retries.RETRY_REPORT_SCHEMA, "totals": {"retries": 2}}
+        with patch.object(bbx_retries, "build_retry_report", return_value=report) as build:
             result = cli(self, "retry-report", "--json", "--repo", repo, "--days", "7", "--since", since,
                          "--until", until, "--out", json_path)
             self.assertEqual(result, {"ok": True, **report})
@@ -352,7 +356,7 @@ class RetryReportAndGuardTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(json_path.stat().st_mode), 0o600)
             build.assert_called_once_with(repo=repo, days=7, since=since, until=until)
             build.reset_mock()
-            markdown = bbx.bbx_retries.render_retry_report_markdown(report)
+            markdown = bbx_retries.render_retry_report_markdown(report)
             result = cli(self, "retry-report", "--out", md_path)
             self.assertEqual(result, {"ok": True, "markdown": markdown, "totals": report["totals"]})
             self.assertEqual(md_path.read_text(), markdown)
