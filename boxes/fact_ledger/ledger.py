@@ -1,0 +1,179 @@
+"""Append, query and retain local facts through the ledger port."""
+
+from collections import deque
+from collections.abc import Iterator, Mapping
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from contracts.ledger_contract import FactEventInput, LedgerStatsSummary, VALID_ACTIONS, VALID_COMPONENTS
+from vocab import EventId
+
+from .projection import anomaly_code, enum_value, to_outbound_allowlist_record
+from .storage import (
+    append_record, daily_files, event_file_date, locked_events, open_regular, read_records, seek_record_boundary,
+)
+
+
+def _repo_hash(repo: str) -> str:
+    if not repo:
+        return "unknown"
+    digest = hashlib.sha256(repo.encode("utf-8", "surrogatepass")).hexdigest()
+    return "repo_" + digest[:12]
+
+
+def _offsets(cursor: str) -> dict[str, int]:
+    if not cursor:
+        return {}
+    try:
+        offsets = json.loads(cursor)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("Invalid ledger cursor") from exc
+    if not isinstance(offsets, dict) or any(
+        event_file_date(name) is None or type(offset) is not int or offset < 0
+        for name, offset in offsets.items()
+    ):
+        raise ValueError("Invalid ledger cursor")
+    return offsets
+
+
+def _records(dir_fd: int) -> Iterator[dict]:
+    for name, _ in daily_files(dir_fd):
+        with open_regular(dir_fd, name) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
+            for _, record in read_records(stream):
+                if record is not None:
+                    yield record
+
+
+def _find_preflight(dir_fd: int, preflight_id: str) -> EventId | None:
+    for record in _records(dir_fd):
+        event_id = record.get("event_id")
+        if isinstance(event_id, str) and event_id and (
+            event_id == preflight_id or record.get("preflight_event_id") == preflight_id
+        ):
+            return EventId(event_id)
+    return None
+
+
+class FactLedger:
+    """Store UTC daily events under a dedicated local log directory."""
+
+    def __init__(self, log_dir: str | os.PathLike[str]) -> None:
+        self._log_dir = Path(log_dir)
+
+    def append_event(self, event: FactEventInput) -> EventId:
+        """Return the existing event ID when the preflight reference is already recorded."""
+        with locked_events(self._log_dir, write=True, create=True) as dir_fd:
+            if event.preflight_event_id:
+                if existing := _find_preflight(dir_fd, event.preflight_event_id):
+                    return existing
+
+            now = datetime.now(timezone.utc)
+            event_id = EventId(f"evt_{now:%Y%m%d}_{uuid4().hex[:12]}")
+            record = {
+                "event_id": event_id,
+                "ts": now.isoformat(),
+                "ts_minute": now.strftime("%Y-%m-%dT%H:%MZ"),
+                "repo_hash": _repo_hash(event.repo or event.workspace),
+                "component": enum_value(event.component, VALID_COMPONENTS, "other"),
+                "action": enum_value(event.action, VALID_ACTIONS, "other_tool"),
+                "exit_code": event.exit_code,
+                "duration_ms": max(0, event.duration_ms),
+                "is_anomaly": event.is_anomaly,
+                "anomaly_type": anomaly_code(event.anomaly_type, event.is_anomaly),
+                "local_only": {
+                    "workspace": event.workspace,
+                    "repo": event.repo,
+                    "conversation_id": event.conversation_id,
+                    "transcript_path": event.transcript_path,
+                    "raw_diag": event.raw_diag,
+                },
+            }
+            if event.preflight_event_id:
+                record["preflight_event_id"] = event.preflight_event_id
+            if event.metrics is not None:
+                record["metrics"] = dict(event.metrics)
+            if event.merge_telemetry is not None:
+                record["merge_telemetry"] = dict(event.merge_telemetry)
+            append_record(dir_fd, f"{now.date().isoformat()}.jsonl", record)
+            return event_id
+
+    def has_preflight_event(self, preflight_event_id: str) -> bool:
+        if not preflight_event_id:
+            return False
+        with locked_events(self._log_dir) as dir_fd:
+            return dir_fd is not None and _find_preflight(dir_fd, preflight_event_id) is not None
+
+    def summarize_recent(self, *, workspace: str = "", limit: int = 50) -> LedgerStatsSummary:
+        """Summarize retained matching events and return up to limit recent anomalies."""
+        total = anomaly_count = 0
+        recent = deque(maxlen=max(0, limit))
+        metric_totals = {"tok_per_sec": 0.0, "cache_hit_rate": 0.0}
+        metric_counts = dict.fromkeys(metric_totals, 0)
+        with locked_events(self._log_dir) as dir_fd:
+            if dir_fd is None:
+                return LedgerStatsSummary(0, 0)
+            for record in _records(dir_fd):
+                local = record.get("local_only")
+                if workspace and (not isinstance(local, dict) or local.get("workspace") != workspace):
+                    continue
+                total += 1
+                projected = to_outbound_allowlist_record(record)
+                if projected["anomaly_type"] != "NONE":
+                    anomaly_count += 1
+                    recent.append(projected)
+                for key, value in projected.get("metrics", {}).items():
+                    if key in metric_totals:
+                        metric_totals[key] += value
+                        metric_counts[key] += 1
+        averages = [metric_totals[key] / count if count else None for key, count in metric_counts.items()]
+        return LedgerStatsSummary(total, anomaly_count, tuple(reversed(recent)), *averages)
+
+    def read_outbound_allowlist_batch(
+        self, *, since_cursor: str = "", limit: int = 200,
+    ) -> tuple[tuple[Mapping[str, Any], ...], str]:
+        """Advance an opaque per-day cursor through complete records only."""
+        if limit <= 0:
+            return (), since_cursor
+        offsets = _offsets(since_cursor)
+        records = []
+        with locked_events(self._log_dir) as dir_fd:
+            if dir_fd is None:
+                return (), ""
+            files = list(daily_files(dir_fd))
+            next_offsets = {name: offsets[name] for name, _ in files if name in offsets}
+            for name, _ in files:
+                with open_regular(dir_fd, name) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
+                    start = seek_record_boundary(stream, offsets.get(name, 0))
+                    if start == 0:
+                        next_offsets.pop(name, None)
+                    for offset, record in read_records(stream):
+                        next_offsets[name] = offset
+                        if record is not None:
+                            records.append(to_outbound_allowlist_record(record))
+                            if len(records) == limit:
+                                break
+                if len(records) == limit:
+                    break
+        cursor = json.dumps(next_offsets, sort_keys=True, separators=(",", ":")) if next_offsets else ""
+        return tuple(records), cursor
+
+    def prune_expired(self, *, retention_days: int = 30) -> int:
+        if retention_days <= 0:
+            return 0
+        cutoff = datetime.now(timezone.utc).date() - timedelta(days=retention_days)
+        removed = 0
+        with locked_events(self._log_dir, write=True) as dir_fd:
+            if dir_fd is None:
+                return 0
+            for name, day in daily_files(dir_fd):
+                if day < cutoff:
+                    os.unlink(name, dir_fd=dir_fd)
+                    removed += 1
+            if removed:
+                os.fsync(dir_fd)
+        return removed

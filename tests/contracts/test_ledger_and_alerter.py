@@ -1,0 +1,130 @@
+"""Contract exams for local fact persistence and independent anomaly triage."""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import stat
+from tempfile import TemporaryDirectory
+import unittest
+
+from boxes.fact_ledger import FactLedger, to_outbound_allowlist_record
+from contracts.ledger_contract import FactEventInput, FactLedgerPort
+
+
+class FactLedgerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "ledger"
+        self.events = self.root / "events"
+        self.ledger: FactLedgerPort = FactLedger(self.root)
+
+    def test_private_append_recovers_incomplete_tail_and_keeps_cursor(self):
+        event = FactEventInput("runtime_hook", "probe", 0)
+        first = self.ledger.append_event(event)
+        (daily,) = self.events.glob("*.jsonl")
+        self.assertEqual(stat.S_IMODE(self.events.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(daily.stat().st_mode), 0o600)
+        self.assertTrue(stat.S_ISREG(daily.stat().st_mode))
+        batch, cursor = self.ledger.read_outbound_allowlist_batch(limit=1)
+        self.assertEqual([record["event_id"] for record in batch], [first])
+        with daily.open("ab") as stream:
+            stream.write(b'{"raw_diag":"interrupted ' + b"X" * 70000)
+        self.assertEqual(self.ledger.read_outbound_allowlist_batch(since_cursor=cursor), ((), cursor))
+
+        second = self.ledger.append_event(event)
+        records = [json.loads(line) for line in daily.read_bytes().splitlines()]
+        self.assertEqual([record["event_id"] for record in records], [first, second])
+        batch, after = self.ledger.read_outbound_allowlist_batch(since_cursor=cursor)
+        self.assertEqual([record["event_id"] for record in batch], [second])
+        self.assertEqual(self.ledger.read_outbound_allowlist_batch(since_cursor=after), ((), after))
+
+    def test_daily_symlink_is_neither_read_nor_appended(self):
+        self.events.mkdir(parents=True)
+        target = self.root / "unrelated.jsonl"
+        target.write_text('{"keep":true}\n', encoding="utf-8")
+        today = datetime.now(timezone.utc).date().isoformat()
+        (self.events / f"{today}.jsonl").symlink_to(target)
+
+        with self.assertRaises(OSError):
+            self.ledger.append_event(FactEventInput("runtime_hook", "probe", 0))
+        self.assertEqual(self.ledger.read_outbound_allowlist_batch(), ((), ""))
+        self.assertEqual(target.read_text(encoding="utf-8"), '{"keep":true}\n')
+
+    def test_preflight_deduplication_survives_new_instances_and_concurrent_writes(self):
+        event = FactEventInput("codex_runner", "turn_preflight", 1, preflight_event_id="preflight-1")
+        self.assertFalse(self.ledger.has_preflight_event("preflight-1"))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            ids = list(pool.map(lambda _: FactLedger(self.root).append_event(event), range(8)))
+        self.assertEqual(len(set(ids)), 1)
+        reopened: FactLedgerPort = FactLedger(self.root)
+        self.assertTrue(reopened.has_preflight_event("preflight-1"))
+        self.assertTrue(reopened.has_preflight_event(ids[0]))
+        followup = FactEventInput("runtime_hook", "post_tool_bbx", 1, preflight_event_id=ids[0])
+        self.assertEqual(reopened.append_event(followup), ids[0])
+        self.assertEqual(reopened.summarize_recent().total_events, 1)
+
+    def test_local_diagnostics_and_strict_outbound_allowlist(self):
+        path = "/private/workspace/secret-project"
+        prompt = "confidential prompt 独立标记"
+        branch = "feature/private-branch"
+        event = FactEventInput(
+            "codex_runner", "turn_failed", 1, is_anomaly=True, anomaly_type="TURN_EXEC_ERROR",
+            workspace=path, repo=path, conversation_id=prompt, transcript_path=f"{path}/transcript.jsonl",
+            raw_diag=f"{prompt}\n{path}\n{branch}", duration_ms=12, preflight_event_id=branch,
+            metrics={"model": "gpt-private-tag", "tok_per_sec": 24.5, "cache_hit_rate": 0.75,
+                     "input_tokens": 30, "resolved_tier": "fast", "requested_tier": branch,
+                     "branch": branch, "output_tokens": [path], "suppressed_output_bytes": 2**64},
+            merge_telemetry={"runs_landed": 2, "instance_bound": True, "intent_source_kind": "user_confirmed",
+                             "prompt": prompt, "refs": {"branch": branch}},
+        )
+        event_id = self.ledger.append_event(event)
+        (daily,) = self.events.glob("*.jsonl")
+        local = json.loads(daily.read_bytes())
+        self.assertEqual(local["local_only"]["raw_diag"], event.raw_diag)
+        self.assertEqual(local["merge_telemetry"]["prompt"], prompt)
+
+        (record,), _ = self.ledger.read_outbound_allowlist_batch()
+        self.assertEqual(record, to_outbound_allowlist_record(local))
+        self.assertEqual(record["event_id"], event_id)
+        self.assertRegex(record["repo_hash"], r"^repo_[a-f0-9]{12}$")
+        self.assertEqual(record["metrics"], {
+            "tok_per_sec": 24.5, "cache_hit_rate": 0.75, "input_tokens": 30, "resolved_tier": "fast",
+        })
+        self.assertEqual(record["merge_telemetry"], {
+            "runs_landed": 2, "instance_bound": True, "intent_source_kind": "user_confirmed",
+        })
+        forged = to_outbound_allowlist_record({
+            **local, "repo_hash": path, "ts_minute": path, "event_id": branch, "component": prompt,
+            "action": branch, "anomaly_type": prompt, "exit_code": prompt, "duration_ms": True,
+            "metrics": {"tok_per_sec": float("nan"), "spawn_ms": float("inf")},
+        })
+        self.assertEqual(forged["event_id"], "")
+        self.assertEqual(forged["repo_hash"], "unknown")
+        self.assertEqual(forged["metrics"], {})
+        outbound = json.dumps([record, forged], ensure_ascii=False, allow_nan=False)
+        for secret in (path, prompt, branch, "gpt-private-tag", "local_only", "preflight_event_id"):
+            self.assertNotIn(secret, outbound)
+
+        summary = self.ledger.summarize_recent(workspace=path, limit=1)
+        self.assertEqual((summary.total_events, summary.anomaly_count), (1, 1))
+        self.assertEqual(summary.recent_anomalies, (record,))
+        self.assertEqual((summary.avg_tok_per_sec, summary.cache_hit_rate), (24.5, 0.75))
+        self.assertEqual(self.ledger.summarize_recent(workspace="different").total_events, 0)
+
+    def test_prune_removes_only_expired_daily_regular_files(self):
+        self.ledger.append_event(FactEventInput("bbx_cli", "probe", 0))
+        today = datetime.now(timezone.utc).date()
+        expired = self.events / f"{today - timedelta(days=31)}.jsonl"
+        boundary = self.events / f"{today - timedelta(days=30)}.jsonl"
+        unrelated = self.events / "backup.jsonl"
+        symlink = self.events / "2000-01-01.jsonl"
+        for path in (expired, boundary, unrelated):
+            path.touch()
+        symlink.symlink_to(unrelated)
+        self.assertEqual(self.ledger.prune_expired(), 1)
+        self.assertFalse(expired.exists())
+        self.assertTrue(boundary.exists())
+        self.assertTrue(symlink.is_symlink())
+        self.assertTrue(unrelated.exists())
