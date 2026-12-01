@@ -254,7 +254,7 @@ class AtlasGraphTests(unittest.TestCase):
         self.assertEqual(len(tuple(sorter.static_order())), len(result["modules"]))
 
     def test_repository_atlas_has_no_cycles_unmapped_modules_or_pruned_rows(self):
-        if not (REPO_ROOT / ".git").exists():
+        if not ((REPO_ROOT / ".git").exists() and (REPO_ROOT / "README.md").is_file()):
             self.skipTest("Requires full Git mother repo checkout")
         result = atlas_interfaces.inspect_workspace_atlas(str(REPO_ROOT), diagnose=True)
         self.assertEqual(result["diagnostics"]["architecture_md_status"], "present")
