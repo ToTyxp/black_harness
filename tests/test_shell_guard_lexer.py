@@ -85,7 +85,9 @@ class LiteralShellWordsTests(unittest.TestCase):
         cmd = prefix + r""" --note "%s\n" --findings '' pre' one 'post"""
         self.assertEqual(extract_script_command(cmd, {"bbx.py"}),
                          ["bbx.py", "run", "--note", r"%s\n", "--findings", "", "pre one post"])
-        for cmd in (prefix + ' --note "$VAR"', prefix + " --note 'unclosed", "PATH=/bin " + prefix):
+        self.assertEqual(extract_script_command('TAG="audit run" env PATH=/bin ' + prefix, {"bbx.py"}),
+                         ["bbx.py", "run"])
+        for cmd in (prefix + ' --note "$VAR"', prefix + " --note 'unclosed"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(extract_script_command(cmd, {"bbx.py"}), [])
 

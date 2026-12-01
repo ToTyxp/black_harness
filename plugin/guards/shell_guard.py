@@ -208,13 +208,15 @@ def has_direct_cd_chain(source: str) -> bool:
 
 
 def extract_script_command(cmd: str, script_names) -> list[str]:
-    words, _ = _scan_literal_words(cmd, Path.home())
+    words, _ = _scan_literal_words(cmd, Path.home(), allow_assignments=True)
     argv = _command_arguments(words)
     name = os.path.basename(argv[0]) if argv else ""
     return [name, *argv[1:]] if name in script_names else []
 
 
-def _scan_literal_words(source: str, home: Path | str) -> tuple[list[str], str]:
+def _scan_literal_words(
+    source: str, home: Path | str, *, allow_assignments: bool = False,
+) -> tuple[list[str], str]:
     """Read literal shell words or return the reason the input is ambiguous."""
     if control := re.search(r"[\x00-\x08\x0b-\x1f\x7f]", source):
         return [], f"Control character U+{ord(control[0]):04X} is forbidden in shell input."
@@ -222,7 +224,7 @@ def _scan_literal_words(source: str, home: Path | str) -> tuple[list[str], str]:
     words: list[str] = []
     word: list[str] = []
     word_started = False
-    check_assignment = True
+    check_assignment = not allow_assignments
     quote = ""
     index = 0
     while index < len(source):
