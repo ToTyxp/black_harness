@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only blackbox atlas graph built from live Git files and optional ARCHITECTURE.md rows."""
+"""Read-only blackbox atlas graph built from live Git files and optional architecture rows."""
 
 import argparse
 import ast
@@ -30,7 +30,7 @@ if RUNTIME_DIR not in sys.path:
 import bbx_ledger
 import bbx_schema
 import telemetry_store
-from atlas_rows import ARCHITECTURE, parse_architecture_rows
+from atlas_rows import ARCHITECTURE, LEGACY_ARCHITECTURE, architecture_mtime, parse_architecture_rows
 from guards import git_fence, policy
 from guards.defaults import ATLAS_DISPLAY_TEXT_LIMIT, ATLAS_MAX_NODES as MAX_NODES
 
@@ -1252,8 +1252,8 @@ def atlas_fingerprint(workspace: str) -> str:
     head = _git(root, "rev-parse", "--verify", "HEAD") or b""
     index_name = _git(root, "rev-parse", "--git-path", "index")
     index = root / os.fsdecode(index_name.removesuffix(b"\n")) if index_name else None
-    paths = (root / ARCHITECTURE, index, _cache_path(root, read_only=True))
-    mtimes = [_regular_mtime(path) for path in paths]
+    mtimes = [architecture_mtime(root / path) for path in (ARCHITECTURE, LEGACY_ARCHITECTURE)]
+    mtimes.extend(_regular_mtime(path) for path in (index, _cache_path(root, read_only=True)))
     return hashlib.sha256(head + json.dumps(mtimes).encode("ascii")).hexdigest()
 
 

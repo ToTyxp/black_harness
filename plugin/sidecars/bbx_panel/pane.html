@@ -44,7 +44,7 @@
     document.getElementById('tab-atlas').textContent = '黑盒活地图 (' + (S.atlas_graph?.nodes.length ?? 0) + ')';
     document.getElementById('tab-cmds').textContent = '人工指令 (' + S.slash_commands.length + ')';
 
-    // ARCHITECTURE.md can supply optional descriptions for nodes in the graph.
+    // Atlas descriptions come from docs/architecture.md or its legacy root fallback.
     window.BBXAtlas.render(document.getElementById('view-atlas'), S.atlas_graph);
 
     const cmdsRoot = document.getElementById('view-cmds');

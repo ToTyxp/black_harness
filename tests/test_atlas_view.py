@@ -193,7 +193,7 @@ async function startPanel(status, { navigator = {}, localPrefs = null, apis = {}
 
 PANEL_ROUTES_SETUP = r"""
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { SourceTextModule, SyntheticModule, runInNewContext } from 'node:vm';
 
 const fixture = JSON.parse(readFileSync(0, 'utf8'));
@@ -815,7 +815,8 @@ assert.equal(Object.hasOwn(light, 'atlas_graph'), false);
 assert.equal(Object.hasOwn(light, 'speed_metrics'), false);
 assert.equal(typeof light.atlas_fingerprint, 'string');
 
-writeFileSync(new URL('ARCHITECTURE.md', workspaceUri + '/'),
+mkdirSync(new URL('docs/', workspaceUri + '/'));
+writeFileSync(new URL('docs/architecture.md', workspaceUri + '/'),
               '| updated | ready | Reads `worker.py` | none | local |\n');
 await tick(5000);
 assert.equal(graphs.length, initialGraphCount);
@@ -959,7 +960,9 @@ assert.equal(graphs.at(-1).nodes[0].label, 'updated');
         description = f"Parses `{private_input}`. " + "Dispatches jobs. " * (ATLAS_DISPLAY_TEXT_LIMIT // 17 + 1)
         (self.workspace / "worker.py").write_text("", encoding="utf-8")
         subprocess.run(["git", "-C", str(self.workspace), "add", "worker.py"], check=True, capture_output=True)
-        (self.workspace / "ARCHITECTURE.md").write_text(
+        architecture = self.workspace / "docs/architecture.md"
+        architecture.parent.mkdir()
+        architecture.write_text(
             f"| demo | ready | {description}`worker.py` | Publishes nothing to `{private_output}` | local |\n",
             encoding="utf-8",
         )

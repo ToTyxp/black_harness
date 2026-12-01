@@ -60,7 +60,7 @@
     document.getElementById('timerText').textContent = S.timer_installed ? 'launchd 定时已激活' : '定时巡检未启动';
     document.getElementById('cfgHint').textContent = 'SMTP: ' + (S.smtp_configured ? '已配' : '待填') + ' · API: ' + (S.api_configured ? '已配' : '本地兜底');
 
-    // Pruning reports stale descriptions from ARCHITECTURE.md.
+    // Pruning reports stale descriptions from docs/architecture.md or its legacy root fallback.
     const atlas = S.atlas_summary;
     document.getElementById('atlasText').textContent = `${atlas.layer_count} 层 · ${atlas.node_count} 个模块`;
     if (atlas.pruned_count > 0) {

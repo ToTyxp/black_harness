@@ -14,7 +14,7 @@
 | :--- | :--- | :--- |
 | **`/bbx-panel`** | 打开 `BBX Control` 面板（兼容口令「启动/打开 BBX」），切换 `pause / resume`、`Autopilot` 并只读查看状态 | [SKILL.md](plugin/skills/bbx-panel/SKILL.md) · [bbx_ctl.py](plugin/scripts/bbx_ctl.py) |
 | **`/bbx-auto`** | 查询或切换工作区首尾双锚点全自动推荐模式（**默认 `on`**，可用 `/bbx-auto off` 按工作区关闭；保留计划 `Proceed` 与 `merge-main` 确认） | [SKILL.md](plugin/skills/bbx-auto/SKILL.md) · [defaults.py](plugin/guards/defaults.py) |
-| **`/bbx-map`** | 诊断并将旧仓库一键升级对齐至新版黑盒拓扑与公开接口地图（同步 `ARCHITECTURE.md` 与面板缓存） | [SKILL.md](plugin/skills/bbx-map/SKILL.md) · [atlas_interfaces.py](plugin/scripts/atlas_interfaces.py) |
+| **`/bbx-map`** | 诊断并将旧仓库一键升级对齐至新版黑盒拓扑与公开接口地图（同步架构文档与面板缓存） | [SKILL.md](plugin/skills/bbx-map/SKILL.md) · [atlas_interfaces.py](plugin/scripts/atlas_interfaces.py) |
 | **`/bbx-plan-max`** | 按需唤醒只读单席核验实施计划（`🔴 feasibility_gaps` + `🔵 horizon_tradeoffs`） | [SKILL.md](plugin/skills/bbx-plan-max/SKILL.md) · [bbx.py](plugin/runtime/bbx.py) |
 
 ## 模型继承机制
@@ -24,7 +24,7 @@
 
 ## 目录速查
 
-- [ARCHITECTURE.md](ARCHITECTURE.md)：全局数据流、黑盒职责边界表与全局红线
+- [docs/architecture.md](docs/architecture.md)：全局数据流、黑盒职责边界表与全局红线
 - `plugin/`：随快照发布的规则（`GEMINI.md` / `WORKFLOWS.md` / `REPO_HYGIENE.md`）、统一安全围栏（`guards/`）、纯 Python 核心运行库（`runtime/bbx.py` / `bbx_git.py` / `bbx_ledger.py` / `bbx_retries.py` / `bbx_adapters.py`）、脚本（`scripts/`）与侧车（`sidecars/`）
 - `scripts/`：V9 全量自检 [selftest-v9.sh](scripts/selftest-v9.sh)、全流程抓包合规审计 [bbx-capture-audit.py](scripts/bbx-capture-audit.py)（含透明包装器 [capture-codex-wrapper](scripts/capture-codex-wrapper)）与只读快照发布回滚器 [publish-plugin-release.sh](scripts/publish-plugin-release.sh)
 - `tests/`：Python 单元、沙箱对照与端到端契约回归测试套件

@@ -9,7 +9,8 @@ from pathlib import Path
 import re
 from typing import Any, Dict, Sequence
 
-from atlas_rows import ARCHITECTURE, LEGACY_ATLAS, parse_architecture_rows
+from atlas_rows import ARCHITECTURE, LEGACY_ARCHITECTURE, LEGACY_ATLAS, read_architecture
+from atlas_rows import parse_architecture_rows as parse_architecture_rows
 from guards.defaults import ATLAS_SIGNATURE_PREVIEW_LIMIT
 
 
@@ -192,9 +193,19 @@ def _render_markdown(layers, modules, outgoing, reminders, diagnostics):
             lines.extend(_interface_line(interface) for interface in reminder["interfaces"])
     if diagnostics is not None:
         lines.extend(("", "## 架构文档诊断", ""))
-        present = {True: "存在", False: "缺失"}
-        lines.append(f"- `ARCHITECTURE.md` {present[diagnostics['has_architecture_md']]}")
-        lines.append(f"- `openspec/atlas.md` {present[diagnostics['legacy_atlas_md']]}")
+        status_labels = {"present": "存在", "empty": "存在（空文件）", "missing": "缺失", "unavailable": "不可用"}
+        current = diagnostics["architecture_md_status"]
+        legacy = diagnostics["legacy_architecture_md_status"]
+        lines.append(f"- `{ARCHITECTURE}` {status_labels[current]}")
+        lines.append(f"- `{LEGACY_ARCHITECTURE}` {status_labels[legacy]}")
+        if diagnostics["legacy_architecture_md"]:
+            if current == "missing":
+                lines.append(f"- 当前从旧版根文件读取架构表。请将其迁移到 `{ARCHITECTURE}`。")
+            elif diagnostics["has_architecture_md"]:
+                lines.append(f"- 新旧文件并存，当前使用 `{ARCHITECTURE}`。请核对内容后清理旧版根文件。")
+            else:
+                lines.append(f"- 旧版根文件仍存在。请先修复 `{ARCHITECTURE}` 的路径，再核对并清理旧版根文件。")
+        lines.append(f"- `{LEGACY_ATLAS}` {'存在' if diagnostics['legacy_atlas_md'] else '缺失'}")
         lines.append(f"- 失效登记 {diagnostics['pruned_count']} 个")
         unmapped = ", ".join(_code_span(labels[mid]) for mid in diagnostics["unmapped_modules"])
         lines.append(f"- 未登记模块 {unmapped or '无'}")
@@ -220,7 +231,7 @@ def inspect_workspace_atlas(
     import bbx_atlas as atlas
 
     root = Path(workspace).expanduser().resolve() if workspace else None
-    rows = parse_architecture_rows(str(root)) if root is not None else []
+    rows, documents = read_architecture(root, diagnose=diagnose)
     scan = atlas._scan_code(root, include_metadata=False, collect_interfaces=True) if root is not None else None
     refresh_fields = {}
     if refresh:
@@ -252,13 +263,19 @@ def inspect_workspace_atlas(
         for mid, component in atlas._components(nodes, outgoing).items():
             components[component].append(mid)
     diagnostics = {
-        "has_architecture_md": bool(diagnose and root is not None and (root / ARCHITECTURE).is_file()),
-        "legacy_atlas_md": bool(diagnose and root is not None and (root / LEGACY_ATLAS).is_file()),
+        "has_architecture_md": diagnose and documents[ARCHITECTURE] in ("present", "empty"),
+        "legacy_atlas_md": diagnose and documents[LEGACY_ATLAS] in ("present", "empty"),
         "unmapped_modules": sorted(mid for mid, node in nodes.items() if node["unmapped"]) if diagnose else [],
         "pruned_count": pruned_count if diagnose else 0,
         "declarative_agents": declarative if diagnose else [],
         "cycles": sorted(sorted(group) for group in components.values() if len(group) > 1),
     }
+    if diagnose:
+        diagnostics.update(
+            architecture_md_status=documents[ARCHITECTURE],
+            legacy_architecture_md=documents[LEGACY_ARCHITECTURE] in ("present", "empty"),
+            legacy_architecture_md_status=documents[LEGACY_ARCHITECTURE],
+        )
     return {
         "ok": True,
         "source_mode": "doc_only" if scan is None else "hybrid" if rows else "code_only",

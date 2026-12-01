@@ -254,9 +254,11 @@ class AtlasGraphTests(unittest.TestCase):
         self.assertEqual(len(tuple(sorter.static_order())), len(result["modules"]))
 
     def test_repository_atlas_has_no_cycles_unmapped_modules_or_pruned_rows(self):
-        if not ((REPO_ROOT / ".git").exists() and (REPO_ROOT / "ARCHITECTURE.md").is_file()):
+        if not (REPO_ROOT / ".git").exists():
             self.skipTest("Requires full Git mother repo checkout")
         result = atlas_interfaces.inspect_workspace_atlas(str(REPO_ROOT), diagnose=True)
+        self.assertEqual(result["diagnostics"]["architecture_md_status"], "present")
+        self.assertEqual(result["diagnostics"]["legacy_architecture_md_status"], "missing")
         self.assert_registered_dag(result)
         self.assertIn("bbx-squad-lead-agent",
                       {agent["id"] for agent in result["diagnostics"]["declarative_agents"]})
@@ -350,7 +352,7 @@ class AtlasGraphTests(unittest.TestCase):
         rows = atlas_interfaces.parse_architecture_rows(workspace)
         self.assertEqual(rows, bbx_ctl.parse_workspace_atlas(workspace))
         self.assertEqual(rows, [])
-        self.write("ARCHITECTURE.md", r"""~~~markdown
+        self.write("docs/architecture.md", r"""~~~markdown
 | fenced | none | none | local |
 ~~~
     | indented | none | none | local |
@@ -371,8 +373,8 @@ class AtlasGraphTests(unittest.TestCase):
         self.assertEqual(rows[0]["flow"], "`a|b`")
 
     def test_empty_architecture_is_read_once_without_legacy_fallback(self):
-        atlas = self.write("ARCHITECTURE.md")
-        self.write("openspec/atlas.md", "| legacy | none | none | local |\n")
+        atlas = self.write("docs/architecture.md")
+        self.write("ARCHITECTURE.md", "| legacy | none | none | local |\n")
         with (
             patch("atlas_rows.open", wraps=open, create=True) as open_document,
             patch.object(Path, "open", side_effect=AssertionError("Unexpected atlas reread")),
@@ -381,11 +383,12 @@ class AtlasGraphTests(unittest.TestCase):
         self.assertEqual(open_document.call_count, 1)
         self.assertEqual(open_document.call_args.args[0], atlas)
 
-    def test_architecture_parser_rejects_linked_documents(self):
-        legacy = self.write("openspec/atlas.md", "| legacy | none | none | local |\n")
+    def test_architecture_parser_rejects_linked_and_nonregular_documents(self):
+        legacy = self.write("ARCHITECTURE.md", "| legacy | none | none | local |\n")
         external = self.temp / "outside.md"
         external.write_text("| outside | none | none | local |\n", encoding="utf-8")
-        atlas = self.workspace / "ARCHITECTURE.md"
+        atlas = self.workspace / "docs/architecture.md"
+        atlas.parent.mkdir()
         atlas.symlink_to(external)
         workspace = str(self.workspace)
         self.assertEqual(bbx_ctl.parse_workspace_atlas(workspace), [])
@@ -393,10 +396,28 @@ class AtlasGraphTests(unittest.TestCase):
         self.assertEqual(bbx_ctl.parse_workspace_atlas(workspace), [])
 
         atlas.unlink()
-        outside_dir = self.temp / "outside"
-        legacy.parent.rename(outside_dir)
-        legacy.parent.symlink_to(outside_dir, target_is_directory=True)
+        os.mkfifo(atlas)
         self.assertEqual(bbx_ctl.parse_workspace_atlas(workspace), [])
+        atlas.unlink()
+        legacy.unlink()
+        legacy.symlink_to(external)
+        self.assertEqual(bbx_ctl.parse_workspace_atlas(workspace), [])
+
+    def test_linked_docs_directory_blocks_fallback_and_is_reported(self):
+        self.write("ARCHITECTURE.md", "| legacy | none | none | local |\n")
+        external = self.temp / "outside"
+        external.mkdir()
+        (external / "architecture.md").write_text("| outside | none | none | local |\n", encoding="utf-8")
+        workspace = str(self.workspace)
+        legacy_fingerprint = bbx_atlas.atlas_fingerprint(workspace)
+        (self.workspace / "docs").symlink_to(external, target_is_directory=True)
+        self.assertEqual(bbx_ctl.parse_workspace_atlas(workspace), [])
+        self.assertNotEqual(bbx_atlas.atlas_fingerprint(workspace), legacy_fingerprint)
+        result = atlas_interfaces.inspect_workspace_atlas(workspace, diagnose=True)
+        self.assertEqual(result["diagnostics"]["architecture_md_status"], "unavailable")
+        self.assertFalse(result["diagnostics"]["has_architecture_md"])
+        self.assertTrue(result["diagnostics"]["legacy_architecture_md"])
+        self.assertIn("`docs/architecture.md` 不可用", result["markdown"])
 
     def references(self, sources):
         self.track(sources)
@@ -742,7 +763,8 @@ raise RuntimeError("source must never execute")
         self.assertTrue(result["ok"])
         self.assertEqual(result["source_mode"], "code_only")
         self.assertEqual(result["diagnostics"], {
-            "has_architecture_md": False, "legacy_atlas_md": True,
+            "has_architecture_md": False, "architecture_md_status": "missing",
+            "legacy_architecture_md": False, "legacy_architecture_md_status": "missing", "legacy_atlas_md": True,
             "unmapped_modules": ["unmapped:known/", "unmapped:other/"], "pruned_count": 0,
             "declarative_agents": [], "cycles": [],
         })
@@ -752,10 +774,48 @@ raise RuntimeError("source must never execute")
         result = atlas_interfaces.inspect_workspace_atlas(str(self.workspace), diagnose=True)
         self.assertNotIn("refresh_status", result)
         self.assertEqual(result["diagnostics"], {
-            "has_architecture_md": True, "legacy_atlas_md": True,
+            "has_architecture_md": False, "architecture_md_status": "missing",
+            "legacy_architecture_md": True, "legacy_architecture_md_status": "present", "legacy_atlas_md": True,
             "unmapped_modules": ["unmapped:known/"], "pruned_count": 0,
             "declarative_agents": [], "cycles": [],
         })
+
+    def test_cli_diagnoses_architecture_migration_and_selects_the_same_rows(self):
+        self.track({"worker.py": ""})
+        self.write("openspec/atlas.md", "| old-format | `worker.py` | none | local |\n")
+        docs = self.workspace / "docs/architecture.md"
+        legacy = self.workspace / "ARCHITECTURE.md"
+        cases = (
+            ("missing", "missing", [], "`docs/architecture.md` 缺失"),
+            ("present", "missing", ["current"], "`ARCHITECTURE.md` 缺失"),
+            ("present", "present", ["current"], "新旧文件并存"),
+            ("empty", "present", [], "`docs/architecture.md` 存在（空文件）"),
+            ("missing", "present", ["legacy"], "请将其迁移到 `docs/architecture.md`"),
+        )
+        for current_status, legacy_status, expected, message in cases:
+            with self.subTest(current=current_status, legacy=legacy_status):
+                for path, status, module in ((docs, current_status, "current"), (legacy, legacy_status, "legacy")):
+                    if status == "missing":
+                        path.unlink(missing_ok=True)
+                    else:
+                        self.write(path.relative_to(self.workspace),
+                                   f"| {module} | `worker.py` | none | local |\n" if status == "present" else "")
+                result = json.loads(subprocess.check_output([
+                    sys.executable, "-B", str(SCRIPTS.parent / "runtime" / "bbx.py"),
+                    "atlas", str(self.workspace), "--diagnose", "--json",
+                ], timeout=8))
+                self.assertEqual([module["id"] for module in result["modules"] if not module["unmapped"]], expected)
+                self.assertEqual([row["module_id"] for row in bbx_ctl.parse_workspace_atlas(str(self.workspace))],
+                                 expected)
+                diagnostics = result["diagnostics"]
+                self.assertEqual(diagnostics["architecture_md_status"], current_status)
+                self.assertEqual(diagnostics["has_architecture_md"], current_status != "missing")
+                self.assertEqual(diagnostics["legacy_architecture_md_status"], legacy_status)
+                self.assertEqual(diagnostics["legacy_architecture_md"], legacy_status != "missing")
+                self.assertTrue(diagnostics["legacy_atlas_md"])
+                self.assertIn(message, result["markdown"])
+                if current_status != "missing" and legacy_status == "present":
+                    self.assertIn("请核对内容后清理旧版根文件", result["markdown"])
 
     def test_interface_refresh_applies_the_shared_label_cache(self):
         self.track({"api/service.py": "def start(): pass\n"})
@@ -941,15 +1001,18 @@ raise RuntimeError("source must never execute")
             committed = status()["atlas_fingerprint"]
             self.assertNotEqual(committed, before_commit)
 
-            doc = self.write("ARCHITECTURE.md", "| fixture | code | none | local |\n")
-            with_doc = status()["atlas_fingerprint"]
-            self.assertNotEqual(with_doc, committed)
-            mtime = doc.stat().st_mtime_ns + 1_000_000_000
-            os.utime(doc, ns=(mtime, mtime))
-            changed_doc = status()["atlas_fingerprint"]
-            self.assertNotEqual(changed_doc, with_doc)
+            previous = committed
+            for path in ("docs/architecture.md", "ARCHITECTURE.md"):
+                with self.subTest(path=path):
+                    doc = self.write(path, "| fixture | code | none | local |\n")
+                    with_doc = status()["atlas_fingerprint"]
+                    self.assertNotEqual(with_doc, previous)
+                    mtime = doc.stat().st_mtime_ns + 1_000_000_000
+                    os.utime(doc, ns=(mtime, mtime))
+                    previous = status()["atlas_fingerprint"]
+                    self.assertNotEqual(previous, with_doc)
             self.write("openspec/atlas.md", "| legacy | code | none | local |")
-            self.assertEqual(status()["atlas_fingerprint"], changed_doc)
+            self.assertEqual(status()["atlas_fingerprint"], previous)
             parse_rows.assert_not_called()
             build_graph.assert_not_called()
 
