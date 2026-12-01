@@ -130,29 +130,43 @@ RELEASE_EXECUTABLE_FILES = ("runtime/hooks/commit-msg",)
 def _snapshot_file_lists(root):
     import ast
 
-    legacy = {
+    legacy_v9 = {
+        "RELEASE_REQUIRED_FILES": (
+            "plugin.json",
+            "hooks.json",
+            "runtime/bbx.py",
+            "runtime/bbx_git.py",
+            "runtime/bbx_ledger.py",
+            "runtime/bbx_adapters.py",
+            "runtime/bbx_codex_pool.py",
+            "runtime/hooks/commit-msg",
+        ),
+        "RELEASE_EXECUTABLE_FILES": ("runtime/hooks/commit-msg",),
+    }
+    legacy_pre_v9 = {
         "RELEASE_REQUIRED_FILES": ("plugin.json", "hooks.json", "runtime/bbx_codex_pool.py"),
         "RELEASE_EXECUTABLE_FILES": (),
     }
+    fallback = legacy_pre_v9 if (root / "runtime" / "worktree.sh").is_file() else legacy_v9
     try:
         source = (root / "guards" / "defaults.py").read_bytes()
     except FileNotFoundError:
-        return legacy
+        return fallback
     # Read the snapshot's manifest as data before any of its code is run.
     found = {}
     for statement in ast.parse(source).body:
         if isinstance(statement, ast.Assign):
             for target in statement.targets:
-                if isinstance(target, ast.Name) and target.id in legacy:
+                if isinstance(target, ast.Name) and target.id in legacy_v9:
                     value = ast.literal_eval(statement.value)
                     if not isinstance(value, (tuple, list)) or any(not isinstance(name, str) for name in value):
                         raise ValueError(f"Invalid snapshot file list: {target.id}")
                     found[target.id] = value
     if "RELEASE_REQUIRED_FILES" not in found:
-        return legacy
+        return fallback
     return {
         "RELEASE_REQUIRED_FILES": found["RELEASE_REQUIRED_FILES"],
-        "RELEASE_EXECUTABLE_FILES": found.get("RELEASE_EXECUTABLE_FILES", ()),
+        "RELEASE_EXECUTABLE_FILES": found.get("RELEASE_EXECUTABLE_FILES", fallback["RELEASE_EXECUTABLE_FILES"]),
     }
 
 

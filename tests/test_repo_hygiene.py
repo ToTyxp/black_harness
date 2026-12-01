@@ -447,17 +447,25 @@ class PatrolTests(RepositoryTest):
         import bbx_ledger
         from guards import defaults as guard_defaults
 
-        # 1. Pre-manifest historical snapshot validation does not demand post-split runtime files.
+        # 1. Pre-manifest V9 snapshot (like ff0134cf, with defaults.py lacking RELEASE_REQUIRED_FILES)
+        #    validates V9 baseline entries without demanding post-split runtime files.
         snap = self.repo.parent / "legacy-snap"
         (snap / "rules").mkdir(parents=True)
+        (snap / "guards").mkdir(parents=True)
+        (snap / "guards" / "defaults.py").write_text("DEFAULT_WORKSPACE_PAUSED = False\n", encoding="utf-8")
         for rule in guard_defaults.RELEASE_RULE_FILES:
             (snap / "rules" / rule).write_text("# V9.0\n", encoding="utf-8")
-        (snap / "runtime").mkdir()
-        for rel in ("plugin.json", "hooks.json", "runtime/bbx_codex_pool.py"):
+        (snap / "runtime" / "hooks").mkdir(parents=True)
+        for rel in ("plugin.json", "hooks.json", "runtime/bbx.py", "runtime/bbx_git.py",
+                    "runtime/bbx_ledger.py", "runtime/bbx_adapters.py", "runtime/bbx_codex_pool.py",
+                    "runtime/hooks/commit-msg"):
             (snap / rel).write_text("{}\n", encoding="utf-8")
         for root_dir, dirs, files in os.walk(snap):
             for entry in (Path(root_dir), *(Path(root_dir) / n for n in dirs + files)):
-                entry.chmod(0o555 if entry.is_dir() else 0o444)
+                if entry.is_dir() or entry.name == "commit-msg":
+                    entry.chmod(0o555)
+                else:
+                    entry.chmod(0o444)
         try:
             guard_defaults.validate_release_snapshot(snap)
         finally:
