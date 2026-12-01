@@ -36,6 +36,17 @@ def open_regular(dir_fd: int, name: str, flags: int = os.O_RDONLY) -> Iterator[i
         os.close(fd)
 
 
+def _enter_lock_file(stack: ExitStack, root_fd: int) -> int:
+    name = ".events.lock"
+    try:
+        return stack.enter_context(open_regular(root_fd, name, os.O_RDWR))
+    except FileNotFoundError:
+        try:
+            return stack.enter_context(open_regular(root_fd, name, os.O_CREAT | os.O_EXCL | os.O_RDWR))
+        except FileExistsError:
+            return stack.enter_context(open_regular(root_fd, name, os.O_RDWR))
+
+
 @contextmanager
 def locked_events(log_dir: Path, *, write: bool = False, create: bool = False) -> Iterator[int | None]:
     if create:
@@ -48,7 +59,7 @@ def locked_events(log_dir: Path, *, write: bool = False, create: bool = False) -
                 raise
             yield None
             return
-        lock_fd = stack.enter_context(open_regular(root_fd, ".events.lock", os.O_CREAT | os.O_RDWR))
+        lock_fd = _enter_lock_file(stack, root_fd)
         fcntl.flock(lock_fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
         if create:
             try:

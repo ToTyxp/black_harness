@@ -1,7 +1,7 @@
 """Serialize inbox changes and atomically persist the cursor, tickets and alert outbox."""
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -29,6 +29,17 @@ def _open_file(dir_fd: int, name: str, flags: int) -> Iterator[int]:
         os.close(fd)
 
 
+def _enter_lock_file(stack: ExitStack, dir_fd: int) -> int:
+    name = ".triage.lock"
+    try:
+        return stack.enter_context(_open_file(dir_fd, name, os.O_RDWR))
+    except FileNotFoundError:
+        try:
+            return stack.enter_context(_open_file(dir_fd, name, os.O_CREAT | os.O_EXCL | os.O_RDWR))
+        except FileExistsError:
+            return stack.enter_context(_open_file(dir_fd, name, os.O_RDWR))
+
+
 @contextmanager
 def locked_state_dir(state_dir: Path) -> Iterator[int]:
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -36,7 +47,8 @@ def locked_state_dir(state_dir: Path) -> Iterator[int]:
     try:
         if stat.S_IMODE(os.fstat(dir_fd).st_mode) != 0o700:
             os.fchmod(dir_fd, 0o700)
-        with _open_file(dir_fd, ".triage.lock", os.O_CREAT | os.O_RDWR) as lock_fd:
+        with ExitStack() as stack:
+            lock_fd = _enter_lock_file(stack, dir_fd)
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             yield dir_fd
     finally:

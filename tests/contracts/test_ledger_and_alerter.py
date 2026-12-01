@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import unittest
 
 from boxes.fact_ledger import FactLedger, to_outbound_allowlist_record
@@ -61,8 +62,14 @@ class FactLedgerTests(unittest.TestCase):
     def test_preflight_deduplication_survives_new_instances_and_concurrent_writes(self):
         event = FactEventInput("codex_runner", "turn_preflight", 1, preflight_event_id="preflight-1")
         self.assertFalse(self.ledger.has_preflight_event("preflight-1"))
+        ready = Barrier(4)
+
+        def append(_):
+            ready.wait(timeout=5)
+            return FactLedger(self.root).append_event(event)
+
         with ThreadPoolExecutor(max_workers=4) as pool:
-            ids = list(pool.map(lambda _: FactLedger(self.root).append_event(event), range(8)))
+            ids = list(pool.map(append, range(8)))
         self.assertEqual(len(set(ids)), 1)
         reopened: FactLedgerPort = FactLedger(self.root)
         self.assertTrue(reopened.has_preflight_event("preflight-1"))
