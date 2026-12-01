@@ -1,0 +1,122 @@
+"""Sole Composition Root wiring isolated V10 black boxes via contract ports."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import os
+from pathlib import Path
+import time
+from typing import Optional
+
+from boxes.codex_runner import CodexRunner
+from boxes.fact_ledger import FactLedger
+from boxes.security_guard import SecurityGuard
+from boxes.worktree_occ import WorktreeOccEngine
+from contracts.ledger_contract import FactEventInput
+from contracts.runner_contract import TurnRequest, TurnResult
+
+
+def resolve_log_dir(override: Optional[Path] = None) -> Path:
+    if override is not None:
+        return Path(override).expanduser().resolve()
+    raw = (
+        os.environ.get("BBX_LOG_DIR", "").strip()
+        or os.environ.get("CODEX_BLACKBOX_LOG_DIR", "").strip()
+        or "~/.gemini-codex-runs/logs"
+    )
+    return Path(raw).expanduser().resolve()
+
+
+def resolve_config_dir(override: Optional[Path] = None) -> Path:
+    if override is not None:
+        return Path(override).expanduser().resolve()
+    raw = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip() or "~/.config/bbx-runtime"
+    return Path(raw).expanduser().resolve()
+
+
+def resolve_hooks_dir(override: Optional[Path] = None) -> Optional[Path]:
+    if override is not None:
+        return Path(override).expanduser().resolve()
+    runtime_root = Path(__file__).resolve().parents[1]
+    bundled = runtime_root / "hooks"
+    if (bundled / "pre-commit").is_file() and (bundled / "commit-msg").is_file():
+        return bundled
+    return None
+
+
+@dataclass(frozen=True)
+class RuntimeContainer:
+    guard: SecurityGuard
+    ledger: FactLedger
+    runner: CodexRunner
+    occ: WorktreeOccEngine
+    config_dir: Path
+    log_dir: Path
+
+
+def safe_append_event(ledger: FactLedger, event: FactEventInput) -> str:
+    try:
+        return str(ledger.append_event(event))
+    except Exception:
+        return ""
+
+
+def build_runtime(
+    *,
+    config_dir: Optional[Path] = None,
+    log_dir: Optional[Path] = None,
+    snapshot_root: Optional[str] = None,
+    hooks_dir: Optional[Path] = None,
+) -> RuntimeContainer:
+    cfg = resolve_config_dir(config_dir)
+    logs = resolve_log_dir(log_dir)
+    root_marker = snapshot_root or str(Path(__file__).resolve().parents[1])
+    guard = SecurityGuard()
+    ledger = FactLedger(logs)
+    runner = CodexRunner(
+        approval_handler=guard.evaluate_rpc_approval,
+        config_dir=cfg,
+        snapshot_root=root_marker,
+    )
+
+    def logged_worker_turn(req: TurnRequest) -> TurnResult:
+        started = time.monotonic()
+        res = runner.run_turn(req)
+        duration_ms = int((time.monotonic() - started) * 1000)
+        anomaly = "NONE"
+        if not res.ok:
+            anomaly = "PROXY_PREFLIGHT_FAIL" if "proxy" in res.reason.lower() else "TURN_EXEC_ERROR"
+        evt_id = safe_append_event(
+            ledger,
+            FactEventInput(
+                component="codex_runner",
+                action="turn_complete" if res.ok else "turn_failed",
+                exit_code=res.exit_code,
+                is_anomaly=not res.ok,
+                anomaly_type=anomaly,
+                workspace=req.repo,
+                repo=req.repo,
+                raw_diag=res.detail or res.reason,
+                duration_ms=duration_ms,
+                metrics=res.metrics,
+                preflight_event_id=res.preflight_event_id,
+            ),
+        )
+        if evt_id and not res.preflight_event_id:
+            return replace(res, preflight_event_id=evt_id)
+        return res
+
+    occ = WorktreeOccEngine(
+        worker_turn=logged_worker_turn,
+        git_fence=guard.check_git_fence,
+        seatbelt_denied_paths=lambda: guard.worker_seatbelt_denied_paths(cfg),
+        hooks_dir=resolve_hooks_dir(hooks_dir),
+    )
+    return RuntimeContainer(
+        guard=guard,
+        ledger=ledger,
+        runner=runner,
+        occ=occ,
+        config_dir=cfg,
+        log_dir=logs,
+    )

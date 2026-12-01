@@ -100,8 +100,26 @@ def _select(record, fields):
 
 
 def _runs(directory):
+    seen = set()
+    for name in _entries(directory, ".json"):
+        run_id = name.removesuffix(".json")
+        with _stream(directory, name) as stream:
+            record = _object(stream.read()) if stream else None
+        if record is None or record.get("run_id") != run_id:
+            continue
+        seen.add(run_id)
+        last_evt = "batch_landed" if record.get("landed") else "run_active"
+        yield {
+            "run_id": run_id,
+            **_select(record, _RUN_FIELDS),
+            "goal": record.get("goal", ""),
+            "last_event": last_evt,
+            "updated_at": (record.get("landed") or {}).get("ts") or record.get("ts") or "",
+        }
     for name in _entries(directory, ".jsonl"):
         run_id = name.removesuffix(".jsonl")
+        if run_id in seen:
+            continue
         records = _journal(directory, name)
         first = next(records, None)
         if first is None or first.get("type") != "run_created":
@@ -163,7 +181,7 @@ def query(repo=None, log_dir=None, *, limit=20):
         if common is not None and common.name == ".git":
             roots.append(common.parent)
         repo_hashes = ["repo_" + sha256(os.fsencode(root)).hexdigest()[:12] for root in roots]
-    logs = Path(log_dir or os.environ.get("BBX_LOG_DIR") or "~/.gemini-codex-runs/logs").expanduser()
+    logs = Path(log_dir or os.environ.get("BBX_LOG_DIR") or os.environ.get("CODEX_BLACKBOX_LOG_DIR") or "~/.gemini-codex-runs/logs").expanduser()
     with _directory(logs) as log_fd:
         if log_fd is None:
             events = []

@@ -52,7 +52,10 @@ def _trusted_entry(raw: str, home: Path) -> bool:
         if path == _ASSEMBLY_ENTRY:
             return resolved == _ASSEMBLY_ENTRY
         if _release_entry(path, releases):
-            return resolved == path
+            return resolved == path or (
+                path.relative_to(releases).parts[0] == "current"
+                and _release_entry(resolved, releases.resolve())
+            )
         return any(path == installed.joinpath(*parts) for parts in _RELEASE_ENTRIES[:2]) and (
             resolved == path or _release_entry(resolved, releases.resolve())
         )

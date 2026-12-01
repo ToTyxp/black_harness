@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Split-event Fail-Closed host hook for bbx-runtime (PreToolUse | PostToolUse | Stop)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import sys
+from typing import Any, Literal, Mapping, Sequence
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from assembly.container import RuntimeContainer, build_runtime, safe_append_event
+from contracts.guard_contract import HostToolRequest
+from contracts.ledger_contract import FactEventInput
+
+HookEvent = Literal["PreToolUse", "PostToolUse", "Stop"]
+
+_COMMAND_OUTPUT_MARKER_RE = re.compile(r"(?:^|\r?\n)Command output:\r?\n", re.MULTILINE)
+_EXIT_CODE_RE = re.compile(r"(?:^|\r?\n)Command exited with code (-?\d+)\.", re.MULTILINE)
+
+
+def unwrap_host_command_output(raw: str) -> tuple[str, int | None]:
+    """Strip Antigravity's run_command wrapper header to expose the raw stdout JSON."""
+    if not isinstance(raw, str) or not raw:
+        return "", None
+    exit_match = _EXIT_CODE_RE.search(raw)
+    parsed_code = int(exit_match.group(1)) if exit_match else None
+    marker = _COMMAND_OUTPUT_MARKER_RE.search(raw)
+    body = raw[marker.end() :] if marker else raw
+    return body.strip(), parsed_code
+
+
+def decode_bbx_result_json(raw: str) -> tuple[dict[str, Any] | None, int | None]:
+    body, exit_code = unwrap_host_command_output(raw)
+    if not body:
+        return None, exit_code
+    for candidate in (body, *(line.strip() for line in reversed(body.splitlines()) if line.strip().startswith("{"))):
+        try:
+            obj = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            return obj, exit_code
+    return None, exit_code
+
+
+def _extract_workspace(payload: Mapping[str, Any]) -> str:
+    workspaces = payload.get("workspaces")
+    if isinstance(workspaces, list) and workspaces and isinstance(workspaces[0], str):
+        return workspaces[0]
+    ws = payload.get("workspace")
+    return ws if isinstance(ws, str) else ""
+
+
+def _build_host_request(payload: Mapping[str, Any]) -> HostToolRequest:
+    tool_call = payload.get("toolCall")
+    if not isinstance(tool_call, Mapping):
+        raise ValueError("Missing toolCall object")
+    tool_name = str(tool_call.get("name") or "").strip()
+    if not tool_name:
+        raise ValueError("Missing toolCall.name")
+    raw_args = tool_call.get("args")
+    if raw_args is None:
+        args_map: Mapping[str, Any] = {}
+    elif isinstance(raw_args, Mapping):
+        args_map = raw_args
+    else:
+        raise ValueError("Malformed toolCall.args")
+    ws = _extract_workspace(payload)
+    return HostToolRequest(
+        tool_name=tool_name,
+        args=args_map,
+        cwd=str(payload.get("cwd") or ws or ""),
+        workspace=ws,
+        transcript_path=str(payload.get("transcriptPath") or ""),
+        last_user_input=str(payload.get("lastUserInput") or ""),
+        conversation_id=str(payload.get("conversationId") or ""),
+    )
+
+
+def handle_pre_tool_use(raw_stdin: str, rt: RuntimeContainer) -> dict[str, Any]:
+    try:
+        if not raw_stdin or not raw_stdin.strip():
+            raise ValueError("Empty PreToolUse stdin")
+        payload = json.loads(raw_stdin)
+        if not isinstance(payload, dict):
+            raise ValueError("PreToolUse stdin must be a JSON object")
+        req = _build_host_request(payload)
+    except Exception as exc:
+        safe_append_event(
+            rt.ledger,
+            FactEventInput(
+                component="runtime_hook",
+                action="pre_tool_deny",
+                exit_code=1,
+                is_anomaly=True,
+                anomaly_type="HOOK_FAIL_CLOSED",
+                raw_diag=f"PreToolUse fail-closed: {exc}",
+            ),
+        )
+        return {"decision": "deny", "reason": f"HOOK_FAIL_CLOSED: {exc}"}
+
+    verdict = rt.guard.evaluate_host_tool(req, slice_lookup=rt.occ.matches_slice_worktree)
+    if verdict.action == "deny":
+        reason = verdict.reason or "Denied by BBX Slot-2 security guard."
+        safe_append_event(
+            rt.ledger,
+            FactEventInput(
+                component="runtime_hook",
+                action="pre_tool_deny",
+                exit_code=1,
+                is_anomaly=True,
+                anomaly_type="SUBAGENT_GUARD_DENY",
+                workspace=req.workspace,
+                conversation_id=req.conversation_id,
+                transcript_path=req.transcript_path,
+                raw_diag=f"[{req.tool_name}] {reason}",
+            ),
+        )
+        return {"decision": "deny", "reason": reason}
+    if verdict.action == "force_ask":
+        safe_append_event(
+            rt.ledger,
+            FactEventInput(
+                component="runtime_hook",
+                action="pre_tool_force_ask",
+                exit_code=0,
+                is_anomaly=False,
+                workspace=req.workspace,
+                conversation_id=req.conversation_id,
+                transcript_path=req.transcript_path,
+                raw_diag=f"[{req.tool_name}] {verdict.reason}",
+            ),
+        )
+        out: dict[str, Any] = {"decision": "ask"}
+        if verdict.reason:
+            out["reason"] = verdict.reason
+        return out
+    if verdict.action == "allow":
+        return {"decision": "allow"}
+    return {"decision": "ask"}
+
+
+def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
+    if not raw_stdin or not raw_stdin.strip():
+        return
+    try:
+        payload = json.loads(raw_stdin)
+    except ValueError:
+        return
+    if not isinstance(payload, dict):
+        return
+    tool_call = payload.get("toolCall")
+    if not isinstance(tool_call, Mapping) or str(tool_call.get("name") or "") != "run_command":
+        return
+    args = tool_call.get("args") if isinstance(tool_call.get("args"), Mapping) else {}
+    command = ""
+    for key, val in args.items():
+        if key.lower() in {"commandline", "command_line", "command"} and isinstance(val, str):
+            command = val
+            break
+    if not command:
+        return
+    ws = _extract_workspace(payload)
+    cwd = str(payload.get("cwd") or ws or ".")
+    classified = rt.guard.classify_bbx_command(command, cwd)
+    if classified is None or classified.subcommand in {"status", "help"}:
+        return
+
+    raw_output = str(
+        payload.get("toolResult")
+        or payload.get("output")
+        or (payload.get("result") if isinstance(payload.get("result"), str) else "")
+        or ""
+    )
+    if isinstance(payload.get("toolResult"), Mapping):
+        raw_output = str(payload["toolResult"].get("output") or payload["toolResult"].get("content") or "")
+
+    decoded, wrapper_exit = decode_bbx_result_json(raw_output)
+    preflight_id = ""
+    ok = wrapper_exit in (None, 0)
+    exit_code = 0 if ok else (wrapper_exit or 1)
+    merge_tel: Mapping[str, Any] | None = None
+    if decoded is not None:
+        if isinstance(decoded.get("preflight_event_id"), str):
+            preflight_id = decoded["preflight_event_id"]
+        if "ok" in decoded:
+            ok = bool(decoded["ok"])
+            exit_code = int(decoded.get("exit_code", 0 if ok else 1))
+        if classified.subcommand == "merge-main" and ok:
+            merge_tel = {
+                "subcommand": "merge-main",
+                "verified_sha": classified.positionals[2] if len(classified.positionals) >= 3 else "",
+            }
+
+    if preflight_id and rt.ledger.has_preflight_event(preflight_id):
+        return
+
+    safe_append_event(
+        rt.ledger,
+        FactEventInput(
+            component="runtime_hook",
+            action="merge_main" if classified.subcommand == "merge-main" else "post_tool_bbx",
+            exit_code=exit_code,
+            is_anomaly=not ok,
+            anomaly_type="NONE" if ok else "TOOL_EXEC_ERROR",
+            workspace=ws,
+            repo=classified.repo_path or ws,
+            conversation_id=str(payload.get("conversationId") or ""),
+            transcript_path=str(payload.get("transcriptPath") or ""),
+            raw_diag="" if ok else f"bbx {classified.subcommand} failed",
+            preflight_event_id=preflight_id or None,
+            merge_telemetry=merge_tel,
+        ),
+    )
+
+
+def main(argv: Sequence[str] | None = None, *, stdin_text: str | None = None, container: RuntimeContainer | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--event", required=True, choices=("PreToolUse", "PostToolUse", "Stop"))
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit:
+        sys.stdout.write(json.dumps({"decision": "deny", "reason": "HOOK_FAIL_CLOSED: missing --event"}) + "\n")
+        return 0
+
+    rt = container or build_runtime()
+    raw = sys.stdin.read() if stdin_text is None else stdin_text
+    event: HookEvent = args.event
+    if event == "PreToolUse":
+        decision = handle_pre_tool_use(raw, rt)
+        sys.stdout.write(json.dumps(decision, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+        return 0
+    if event == "PostToolUse":
+        handle_post_tool_use(raw, rt)
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

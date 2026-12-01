@@ -29,7 +29,7 @@ _PATH_KEYS = frozenset({
 })
 _BOUND_COMMANDS = frozenset({"run", "reverify", "stage", "recast"})
 _READ_BBX = frozenset({"help", "status", "probe", "gc"})
-_COORDINATOR_BBX = _READ_BBX | _BOUND_COMMANDS | {"child-create", "land-batch"}
+_COORDINATOR_BBX = _READ_BBX | _BOUND_COMMANDS | {"child-create", "land-batch", "exec"}
 
 
 def _tool_paths(args: dict, cwd: str, home: Path) -> list[str]:
