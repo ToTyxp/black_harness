@@ -13,6 +13,7 @@ import socket
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import time
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -279,7 +280,16 @@ class LiveRunnerTests(unittest.TestCase):
         binary.chmod(0o700)
         self.source_home = self.path / "user-codex-home"
         self.source_home.mkdir()
-        (self.source_home / "auth.json").write_text('{"fake": true}', encoding="utf-8")
+        auth_file = self.source_home / "auth.json"
+        auth_file.write_text('{"fake": true}', encoding="utf-8")
+        try:
+            auth_file.read_bytes()
+        except PermissionError as exc:
+            if exc.errno != errno.EPERM:
+                raise
+            self.auth_readable = False
+        else:
+            self.auth_readable = True
         self.config = self.path / "runtime"
         self.repo = self.path / "repo"
         self.cwd = self.path / "worktree"
@@ -360,7 +370,10 @@ class LiveRunnerTests(unittest.TestCase):
         self.assertIn("system_proxy_fallback", start["argv"])
         home = self.config / "codex-home"
         self.assertEqual((start["home"], start["cwd"]), (str(home), str(home)))
-        self.assertEqual((home / "auth.json").read_text(), '{"fake": true}')
+        if self.auth_readable:
+            self.assertEqual((home / "auth.json").read_text(), '{"fake": true}')
+        settings = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+        self.assertEqual(settings["cli_auth_credentials_store"], "file")
         self.assertEqual(dict(line.split("=", 1) for line in (home / ".env").read_text().splitlines()), start["proxy"])
         self.assertEqual(start["proxy"]["HTTP_PROXY"], f"http://127.0.0.1:{self.proxy_port}")
         self.assertEqual(len(start["proxy"]), 8)
@@ -385,6 +398,7 @@ class LiveRunnerTests(unittest.TestCase):
             return {
                 entry.relative_to(self.path): (entry.stat().st_mtime_ns, entry.read_bytes() if entry.is_file() else None)
                 for entry in (self.path, *self.path.rglob("*"))
+                if self.auth_readable or entry.name != "auth.json"
             }
 
         with ThreadPoolExecutor(max_workers=1) as executor:
