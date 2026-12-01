@@ -1484,12 +1484,13 @@ class PreToolUseTests(unittest.TestCase):
         ]))
         for options in (
             "--findings '[$VAR]'", "--findings '[`true`]'", r"--findings '[\\]'",
+            r'--findings "[\\]"',
             f"--findings {full_findings}", '--note "clean __pycache__/*.pyc"', "--note ''", '--note ""',
         ):
             with self.subTest(options=options):
                 self.assertEqual(self.decision(f"{cmd} {options}"), "allow")
                 self.assertEqual(self.decision(f"{cmd} {options}", identity=self.lock), "allow")
-        for source in ('[{"id":"f1"}]', '"\'"[abc]"\'"', '"[$VAR]"', '"[`true`]"', r'"[\\]"', "~root/x", "=cmd"):
+        for source in ('[{"id":"f1"}]', '"\'"[abc]"\'"', '"[$VAR]"', '"[`true`]"', "~root/x", "=cmd"):
             with self.subTest(source=source):
                 self.assertEqual(self.decision(f"{cmd} --findings {source}"), "ask")
                 self.assertEqual(self.decision(f"{cmd} --findings {source}", identity=self.lock), "deny")
@@ -1622,6 +1623,7 @@ class PreToolUseTests(unittest.TestCase):
         for allowed in (
             f"{cmd} --note '{single_quoted_note}'",
             f'{cmd} --note "{double_quoted_note}"',
+            f'{cmd} --note "line1\n\\nline2"',
             f"{cmd} --findings '{multiline_findings}'",
         ):
             with self.subTest(allowed=allowed[:80]):
@@ -1637,7 +1639,6 @@ class PreToolUseTests(unittest.TestCase):
             f"{cmd} --note 'line1\rline2'",
             f'{cmd} --note "line1\n$(id)"',
             f'{cmd} --note "line1\n`id`"',
-            f'{cmd} --note "line1\n\\nline2"',
         )
         for bad in rejected:
             with self.subTest(bad=repr(bad)):

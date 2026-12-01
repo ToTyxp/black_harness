@@ -26,7 +26,6 @@ _TOKEN = re.compile(
     r"""|(?P<word>(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\x60[^\x60]*\x60|\\[\s\S]|[^\s;|&<>()'"\x60\\])+)"""
     r"""|(?P<other>[&()'"\x60\\])"""
 )
-_LITERAL_ATOM = re.compile(r"""'([^']*)'|"([^"\\$`]*)"|([^\s;&|<>()'"$`\\*?\[\]{}#]+)""")
 _ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
 _PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?)?")
 _SHELLS = {"sh", "bash", "zsh"}
@@ -209,91 +208,105 @@ def has_direct_cd_chain(source: str) -> bool:
 
 
 def extract_script_command(cmd: str, script_names) -> list[str]:
-    words = _literal_words(cmd, Path.home())
-    if not words:
-        for token in _TOKEN.finditer(cmd):
-            if token.lastgroup == "comment":
-                continue
-            if token.lastgroup != "word" or "\x60" in token[0] or "$(" in token[0]:
-                return []
-            words.append(_word(token[0]))
+    words, _ = _scan_literal_words(cmd, Path.home())
     argv = _command_arguments(words)
     name = os.path.basename(argv[0]) if argv else ""
     return [name, *argv[1:]] if name in script_names else []
 
 
-def _strip_shell_line_continuations(source: str) -> str:
-    """Erase unquoted or double-quoted shell backslash-newline continuations."""
-    if "\\\n" not in source:
-        return source
-    out: list[str] = []
-    quote: str | None = None
-    index = 0
-    length = len(source)
-    while index < length:
-        char = source[index]
-        if quote == "'":
-            out.append(char)
-            if char == "'":
-                quote = None
-            index += 1
-        elif char == "\\" and index + 1 < length:
-            if source[index + 1] == "\n":
-                index += 2
-                continue
-            out.append(source[index:index + 2])
-            index += 2
-        else:
-            if quote is None and char in ("'", '"'):
-                quote = char
-            elif quote == '"' and char == '"':
-                quote = None
-            out.append(char)
-            index += 1
-    return "".join(out)
+def _scan_literal_words(source: str, home: Path | str) -> tuple[list[str], str]:
+    """Read literal shell words or return the reason the input is ambiguous."""
+    if control := re.search(r"[\x00-\x08\x0b-\x1f\x7f]", source):
+        return [], f"Control character U+{ord(control[0]):04X} is forbidden in shell input."
 
-
-def _literal_words(source, home):
-    source = _strip_shell_line_continuations(source)
-    # Reject control characters other than '\n'. Unquoted '\n' still fails
-    # because whitespace skipping only accepts space/tab and _LITERAL_ATOM
-    # only allows '\n' inside complete single or double quotes.
-    if re.search(r"[\x00-\x08\x0b-\x1f\x7f]", source):
-        return []
-    words = []
+    words: list[str] = []
+    word: list[str] = []
+    word_started = False
+    check_assignment = True
+    quote = ""
     index = 0
     while index < len(source):
-        if source[index] in " \t":
-            index += 1
+        char = source[index]
+        index += 1
+        if not quote and char in " \t":
+            if word_started:
+                words.append("".join(word))
+                word.clear()
+                word_started = False
             continue
-        start = index
-        parts = []
-        while index < len(source) and source[index] not in " \t":
-            atom = _LITERAL_ATOM.match(source, index)
-            if atom is None:
-                return []
-            parts.append(atom[atom.lastindex])
-            index = atom.end()
-        raw = source[start:index]
-        tilde_path = raw.startswith("~/")
-        if raw.startswith("=") or (raw.startswith("~") and not tilde_path):
-            return []
-        value = "".join(parts)
-        words.append(home_path(value, home) if tilde_path else value)
-    return words
+        if quote == "'":
+            if char == "'":
+                quote = ""
+            else:
+                word.append(char)
+        elif char == "\\":
+            if index == len(source):
+                return [], "Trailing backslash needs a character to escape."
+            escaped = source[index]
+            if escaped == "\n":
+                index += 1
+                continue
+            if not quote or escaped in '"\\$`':
+                word.append(escaped)
+                index += 1
+            else:
+                word.append(char)
+        elif quote == '"':
+            if char == '"':
+                quote = ""
+            elif char in "$`":
+                return [], "Unescaped $ or backticks in double quotes trigger shell expansion. Use single quotes."
+            else:
+                word.append(char)
+        elif char in "'\"":
+            quote = char
+        elif char == "=":
+            if not word:
+                return [], "A leading unquoted '=' can trigger zsh command path expansion. Quote it for literal text."
+            if not words and check_assignment:
+                if _ASSIGNMENT.fullmatch("".join(word) + char):
+                    return [], "Remove the environment assignment before the command."
+                check_assignment = False
+            word.append(char)
+        elif char == "~" and not word:
+            # A tilde next to an empty quote can expand differently in sh and zsh.
+            while source.startswith("\\\n", index):
+                index += 2
+            following = source[index:index + 1]
+            if word_started or following not in ("", "/", " ", "\t"):
+                return [], "Use ~/ for a home path. Quote a leading tilde for literal text."
+            if following == "/":
+                index += 1
+            word.append(home_path("~/" if following == "/" else "~", home))
+        elif char in "$`":
+            return [], "Unquoted $ or backticks trigger shell expansion. Use single quotes for literal text."
+        elif char == "\n":
+            return [], "Unquoted newlines separate shell commands. Use quotes or a line continuation."
+        elif char in ";&|<>()*?[]{}#":
+            return [], f"Unquoted shell metacharacter {char!r}. Quote or escape it for literal text."
+        else:
+            word.append(char)
+        word_started = True
+
+    if quote:
+        kind = "single" if quote == "'" else "double"
+        return [], f"Unclosed {kind} quote."
+    if word_started:
+        words.append("".join(word))
+    return words, ""
 
 
-def _trusted_bbx_invocation(source, cwd, home) -> tuple[list[str], list[str]]:
-    words = _literal_words(source, home)
+def _trusted_bbx_invocation(source, cwd, home) -> tuple[list[str], list[str], str]:
+    words, error = _scan_literal_words(source, home)
     if not words:
-        return [], []
+        return [], [], error
     entry_paths = []
     program = Path(words[0])
     if _PYTHON.fullmatch(program.name):
         if "/" in words[0] and os.path.realpath(os.path.join(cwd, words[0])) not in {
             os.path.realpath(path) for path in ("/usr/bin/python3", shutil.which(program.name) or "/usr/bin/python3")
         }:
-            return [], []
+            return [], [], ""
         entry_paths.append(words[0])
         words = words[1:]
         while words and re.fullmatch(r"-[BEISs]+", words[0]):
@@ -301,16 +314,16 @@ def _trusted_bbx_invocation(source, cwd, home) -> tuple[list[str], list[str]]:
         if words[:1] == ["--"]:
             words = words[1:]
     elif "/" not in words[0]:
-        return [], []
+        return [], [], ""
     if not words or not words[0] or words[0].startswith("-"):
-        return [], []
+        return [], [], ""
     try:
         script = Path(cwd, words[0]).resolve(strict=True)
     except (OSError, RuntimeError):
-        return [], []
+        return [], [], ""
     if script.is_file() and script in trusted_bbx_scripts(home):
-        return ["bbx.py", *words[1:]], [*entry_paths, words[0]]
-    return [], []
+        return ["bbx.py", *words[1:]], [*entry_paths, words[0]], ""
+    return [], [], ""
 
 
 def _trusted_bbx_argv(source, cwd, home):
@@ -423,9 +436,11 @@ def locked_bbx_command_denial(source, cwd, lock, *, home=None, slice_matcher=Non
     if "\x00" in source:
         return "Command contains a NUL byte."
     home = Path.home() if home is None else home
-    argv = _trusted_bbx_argv(source, cwd, home)
+    argv, _, error = _trusted_bbx_invocation(source, cwd, home)
     if not argv and not _has_bbx_operand(source, cwd, home):
         return ""
+    if error:
+        return f"BBX requires literal words. {error}"
     if len(argv) < 2 or not lock or lock.get("role") not in {"worker", "reviewer", "squad_lead"}:
         return "BBX execution requires a trusted direct command and an authenticated role."
     if is_bbx_help_argv(argv):
@@ -537,7 +552,7 @@ def host_command_denial(source, raw_cwd, protected, non_root, *, home=None) -> s
     if "\x00" in source:
         return "Command contains a NUL byte."
     resolved_home = Path.home() if home is None else home
-    trusted_argv, entry_paths = _trusted_bbx_invocation(source, raw_cwd, resolved_home)
+    trusted_argv, entry_paths, _ = _trusted_bbx_invocation(source, raw_cwd, resolved_home)
     if is_bbx_help_argv(trusted_argv):
         if any(sensitive_path(home_path(path, resolved_home), raw_cwd, protected) for path in entry_paths):
             return "Command touches a protected path."
@@ -590,8 +605,7 @@ class _GuardArgumentParser(ArgumentParser):
         raise ArgumentError(None, message)
 
 
-def _autopilot_bbx_requires_confirmation(source, cwd, home):
-    argv = _trusted_bbx_argv(source, cwd, home)
+def _autopilot_bbx_requires_confirmation(argv):
     if is_bbx_help_argv(argv):
         return False
     if len(argv) < 2:
@@ -619,8 +633,9 @@ def autopilot_command_policy(source: str, raw_cwd: str, *, home=None) -> tuple[s
     def expand(path):
         return home_path(os.path.expandvars(path), home)
 
-    if _has_bbx_operand(source, raw_cwd, home):
-        if not _autopilot_bbx_requires_confirmation(source, raw_cwd, home):
+    trusted_argv = _trusted_bbx_argv(source, raw_cwd, home)
+    if trusted_argv or _has_bbx_operand(source, raw_cwd, home):
+        if not _autopilot_bbx_requires_confirmation(trusted_argv):
             return "", False
         confirm = True
     else:
