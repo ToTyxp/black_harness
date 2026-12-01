@@ -133,6 +133,9 @@ def _note_findings(file, document, sections):
         yield _issue("note-sections", file, 1, "note is missing ## Alternatives considered",
                      "add ## Alternatives considered and document the choices")
     if state == "implemented":
+        if "Decision" not in headings:
+            yield _issue("note-sections", file, 1, "implemented note is missing ## Decision",
+                         "add ## Decision and describe the implemented design in present tense")
         for level, title, line in sections:
             if level == 2 and title in _IMPLEMENTED_DRAFT:
                 yield _issue("note-sections", file, line, f"implemented note retains ## {title}",
@@ -197,11 +200,19 @@ def _fast_findings(root):
     except (OSError, ValueError) as exc:
         yield _issue("doc-budget", BUDGETS, 1, str(exc), "provide repository paths and their word or line limits")
 
+    claude = root / "CLAUDE.md"
+    if os.path.lexists(claude) and (not claude.is_symlink() or os.readlink(claude) != "AGENTS.md"):
+        yield _issue("claude-symlink", "CLAUDE.md", 1,
+                     "CLAUDE.md must be a relative symlink pointing to AGENTS.md",
+                     "replace CLAUDE.md with ln -sfn AGENTS.md CLAUDE.md")
+
     names = {p.name for p in _walk(root) if p.is_file() and not p.is_symlink()}
     paths = {p.relative_to(root).as_posix() for p in
              [*root.glob("*.md"), *_walk(root / "docs"), *_walk(root / NOTES)]
              if p.suffix.lower() == ".md" and p.name not in _LOCAL_NOTES}
     for file in sorted(paths | budgets.keys()):
+        if file == "CLAUDE.md" and os.path.lexists(claude):
+            continue
         path = _local_path(root, root / file)
         try:
             if path is None or not path.is_file():

@@ -5,7 +5,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 import tokenize
 
-from .patrol_evidence import is_test
+from .patrol_evidence import entry_symbols, is_test
 
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
@@ -147,6 +147,10 @@ def findings(root, files, entries):
     references = References(modules)
     for path, module in modules.items():
         references.scan(path, module)
+    for mod_path, symbols in entry_symbols(root, files).items():
+        if mod_path in modules:
+            for symbol in symbols:
+                references.mark_call(root, [mod_path], symbol)
 
     for path, module in modules.items():
         if module.test:
@@ -160,6 +164,6 @@ def findings(root, files, entries):
             if name.startswith("_") and not name.startswith("__") and name not in module.exports and not consumers:
                 output.append(f"Python · {file}:{function.lineno} · unreferenced private function {name}")
             elif (not entry and name in module.exports and consumers
-                  and all(modules[consumer].test for consumer in consumers)):
+                  and all(consumer in modules and modules[consumer].test for consumer in consumers)):
                 output.append(f"Python · {file}:{function.lineno} · export {name} is referenced only by tests")
     return output

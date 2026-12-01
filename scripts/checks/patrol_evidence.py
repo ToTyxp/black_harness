@@ -111,6 +111,32 @@ def host_entries(root, files):
     return entries, notes
 
 
+def entry_symbols(root, files):
+    from collections import defaultdict
+
+    symbols = defaultdict(set)
+    if tomllib is None:
+        return symbols
+    for path in files:
+        if path.name != "pyproject.toml":
+            continue
+        try:
+            project = tomllib.loads(path.read_text(encoding="utf-8")).get("project", {})
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue
+        for field in ("scripts", "gui-scripts", "entry-points"):
+            for value in _manifest_paths(project.get(field)):
+                module_name, sep, attr = value.partition(":")
+                symbol = attr.split(".", 1)[0].strip() if sep else ""
+                if not module_name or not symbol:
+                    continue
+                rel = module_name.strip().replace(".", "/")
+                for directory in (path.parent, path.parent / "src"):
+                    for resolved in _paths(root, directory, [rel + ".py", rel + "/__init__.py"]):
+                        symbols[resolved].add(symbol)
+    return symbols
+
+
 def _manifest_paths(value):
     if isinstance(value, str):
         yield value

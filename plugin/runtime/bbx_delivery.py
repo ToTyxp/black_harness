@@ -220,12 +220,14 @@ def _merge_main(args):
         result, instance_id = _merge_verified(repo, args.branch, target, verified, directory / f".{verified}.pending")
         if args.cleanup:
             _cleanup_merged_child(repo, target, verified, child_path, expected_instance_id=instance_id)
-        # Cursor I/O is advisory after main and its merge record have been published.
-        with suppress(Exception):
-            simplification = check_simplification_due(repo, seed_sha=result["main_before"])
-            if simplification["due"]:
-                result["simplification_due"] = simplification
-        return result
+    # Cursor I/O runs outside .merge-main.lock and never blocks on a busy hygiene lock.
+    with suppress(Exception):
+        simplification = check_simplification_due(
+            repo, seed_sha=result["main_before"], head_sha=result["main_after"], blocking=False,
+        )
+        if simplification["due"]:
+            result["simplification_due"] = simplification
+    return result
 
 
 def _check_merge_boundary(repo, target, verified, current, *, included, recovering):

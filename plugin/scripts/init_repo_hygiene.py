@@ -42,8 +42,8 @@ Read the [architecture](docs/architecture.md) for module responsibilities. Run m
 
 Describe the main data flow and show where callers enter the system.
 
-| Module | Responsibility | Public interface | Dependencies |
-| --- | --- | --- | --- |
+| 模块 ID | 一句话只管什么 | 明确不管什么 | 上游 -> 下游 |
+| :--- | :--- | :--- | :--- |
 
 ## Invariants
 
@@ -61,7 +61,7 @@ Name each incident note with a four-digit number followed by its title. Include 
 """,
 }
 MAKEFILE = """PYTHON ?= python3
-BASE_SHA ?= HEAD
+BASE_SHA ?= $(shell git merge-base HEAD refs/heads/main 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null)
 
 .PHONY: check-fast check
 check-fast:
@@ -104,8 +104,17 @@ import subprocess
 root = Path(__file__).resolve().parents[2]
 git = ["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(root)]
 env = {**os.environ, "GIT_GRAFT_FILE": ""}
+raw_base = os.environ.get("BASE_SHA", "").strip()
+if not raw_base:
+    for candidate in ("refs/heads/main", "origin/main"):
+        probe = subprocess.run([*git, "merge-base", "HEAD", candidate], env=env, capture_output=True, text=True)
+        if probe.returncode == 0 and probe.stdout.strip():
+            raw_base = probe.stdout.strip()
+            break
+if not raw_base:
+    raise SystemExit("Set BASE_SHA to an existing base commit (for example refs/heads/main).")
 base = subprocess.run(
-    [*git, "rev-parse", "--verify", "--end-of-options", os.environ.get("BASE_SHA", "HEAD") + "^{commit}"],
+    [*git, "rev-parse", "--verify", "--end-of-options", raw_base + "^{commit}"],
     env=env, capture_output=True,
 )
 if base.returncode:
@@ -167,23 +176,61 @@ def _destination(root, file):
     return path
 
 
+def _ensure_makefile_targets(makefile_path):
+    import re
+
+    content = makefile_path.read_text(encoding="utf-8")
+    has_fast = bool(re.search(r"(?m)^check-fast\s*:", content))
+    has_check = bool(re.search(r"(?m)^check\s*:", content))
+    if has_fast and has_check:
+        return
+    append = []
+    if "PYTHON ?=" not in content and "PYTHON:=" not in content and "PYTHON =" not in content:
+        append.append("PYTHON ?= python3")
+    if not has_check and "BASE_SHA" not in content:
+        append.append(
+            "BASE_SHA ?= $(shell git merge-base HEAD refs/heads/main 2>/dev/null "
+            "|| git merge-base HEAD origin/main 2>/dev/null)"
+        )
+    if not has_fast:
+        append.append(".PHONY: check-fast\ncheck-fast:\n\t$(PYTHON) -B scripts/checks/check_docs.py")
+    if not has_check:
+        append.append(
+            ".PHONY: check\ncheck: check-fast\n"
+            "\tBASE_SHA=\"$(BASE_SHA)\" $(PYTHON) -B scripts/checks/check_archived_notes.py"
+        )
+    prefix = "" if not content or content.endswith("\n") else "\n"
+    makefile_path.write_text(content + prefix + "\n" + "\n\n".join(append) + "\n", encoding="utf-8")
+
+
 def initialize(path):
     root = _repository(path)
+    has_legacy_arch = (root / "ARCHITECTURE.md").is_file() and not (root / "docs/architecture.md").exists()
+    budgets = dict(DOC_BUDGETS)
+    docs = dict(DOCS)
+    if has_legacy_arch:
+        # Preserve active legacy ARCHITECTURE.md for Atlas until /bbx-map migrates its table rows.
+        docs.pop("docs/architecture.md", None)
+        budgets.pop("docs/architecture.md", None)
+        budgets["ARCHITECTURE.md"] = {"max_words": 900, "max_lines": 120}
     files = {
-        **DOCS,
-        "doc-budgets.json": json.dumps(DOC_BUDGETS, indent=2) + "\n",
+        **docs,
+        "doc-budgets.json": json.dumps(budgets, indent=2) + "\n",
         "Makefile": MAKEFILE,
         "scripts/checks/check_docs.py": CHECK_DOCS,
         "scripts/checks/check_archived_notes.py": CHECK_ARCHIVE,
     }
     destinations = {file: _destination(root, file) for file in (*files, "CLAUDE.md")}
     _local_excludes(root)
+    makefile_existed = destinations["Makefile"].is_file() and not destinations["Makefile"].is_symlink()
     for file, content in files.items():
         try:
             with destinations[file].open("x", encoding="utf-8") as stream:
                 stream.write(content)
         except FileExistsError:
             continue
+    if makefile_existed:
+        _ensure_makefile_targets(destinations["Makefile"])
     try:
         destinations["CLAUDE.md"].symlink_to("AGENTS.md")
     except FileExistsError:

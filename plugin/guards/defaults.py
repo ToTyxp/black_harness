@@ -130,24 +130,30 @@ RELEASE_EXECUTABLE_FILES = ("runtime/hooks/commit-msg",)
 def _snapshot_file_lists(root):
     import ast
 
-    manifest = {
-        "RELEASE_REQUIRED_FILES": RELEASE_REQUIRED_FILES,
-        "RELEASE_EXECUTABLE_FILES": RELEASE_EXECUTABLE_FILES,
+    legacy = {
+        "RELEASE_REQUIRED_FILES": ("plugin.json", "hooks.json", "runtime/bbx_codex_pool.py"),
+        "RELEASE_EXECUTABLE_FILES": (),
     }
     try:
         source = (root / "guards" / "defaults.py").read_bytes()
     except FileNotFoundError:
-        return manifest
+        return legacy
     # Read the snapshot's manifest as data before any of its code is run.
+    found = {}
     for statement in ast.parse(source).body:
         if isinstance(statement, ast.Assign):
             for target in statement.targets:
-                if isinstance(target, ast.Name) and target.id in manifest:
+                if isinstance(target, ast.Name) and target.id in legacy:
                     value = ast.literal_eval(statement.value)
                     if not isinstance(value, (tuple, list)) or any(not isinstance(name, str) for name in value):
                         raise ValueError(f"Invalid snapshot file list: {target.id}")
-                    manifest[target.id] = value
-    return manifest
+                    found[target.id] = value
+    if "RELEASE_REQUIRED_FILES" not in found:
+        return legacy
+    return {
+        "RELEASE_REQUIRED_FILES": found["RELEASE_REQUIRED_FILES"],
+        "RELEASE_EXECUTABLE_FILES": found.get("RELEASE_EXECUTABLE_FILES", ()),
+    }
 
 
 def validate_release_snapshot(root):

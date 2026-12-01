@@ -25,9 +25,9 @@ from guards.defaults import (
     SIMPLIFICATION_PATROL_LAUNCHD_LABEL, resolve_entry_paused,
 )
 from guards.git_fence import SchemaError, normalize_rel_repo_path
-from guards.policy import read_workspace_state, workspace_config_dir
+from guards.policy import read_workspace_state, resolve_workspace_entry, workspace_config_dir
 from scripts.checks import patrol_evidence, patrol_javascript, patrol_python
-from triage_mailer import launchd_plist_path
+from triage_mailer import bootout_launchd_service, launchd_plist_path
 
 
 def _archive_main(repo, scratch, expected):
@@ -116,12 +116,13 @@ def _render(main_sha, distance, findings):
     return "\n".join(lines) + "\n"
 
 
-def _scan(repo, due, *, with_review):
-    main_sha = due["main_sha"]
+def _scan(repo, *, with_review):
     path = cursor.report_path(repo)
     _metadata_directory(path.parent, create=True)
     with _file_lock(path.parent / ".simplification-patrol.lock"):
-        if cursor.read_hygiene_state(repo).get("last_scanned_main_sha") == main_sha:
+        due = cursor.check_simplification_due(repo)
+        main_sha = due["main_sha"]
+        if not due["due"] or not main_sha or main_sha == due["last_scanned_main_sha"]:
             return False
         _require_regular_or_missing(path)
         with TemporaryDirectory(prefix="bbx-simplification-") as temporary:
@@ -145,21 +146,24 @@ def _scan(repo, due, *, with_review):
 def run_once(state_path, *, with_review=False):
     workspaces = read_workspace_state(os.fspath(state_path))["workspaces"]
     failures = []
-    for workspace, entry in sorted(workspaces.items()):
-        if resolve_entry_paused(entry):
-            continue
+    seen = set()
+    for workspace in sorted(workspaces):
         try:
-            repo = Path(workspace).expanduser().resolve()
+            primary, effective = resolve_workspace_entry(workspace, workspaces)
+            if primary in seen or resolve_entry_paused(effective):
+                continue
+            seen.add(primary)
+            repo = Path(primary).expanduser().resolve()
             due = cursor.check_simplification_due(repo)
             if due["due"] and due["main_sha"] != due["last_scanned_main_sha"]:
-                _scan(repo, due, with_review=with_review)
+                _scan(repo, with_review=with_review)
         except (OSError, RuntimeError, ValueError, LedgerError, SchemaError,
                 tarfile.TarError, subprocess.SubprocessError) as exc:
             failures.append((workspace, exc))
     return failures
 
 
-def install_launch_agent(plist_dir, state_path=None, *, with_review=False):
+def install_launch_agent(plist_dir, state_path=None, *, with_review=False, load=False):
     label = SIMPLIFICATION_PATROL_LAUNCHD_LABEL
     path = launchd_plist_path(label, plist_dir, create_dir=True)
     argv = [sys.executable, "-B", str(Path(__file__).resolve()), "--run-once"]
@@ -176,7 +180,18 @@ def install_launch_agent(plist_dir, state_path=None, *, with_review=False):
     }
     if config := os.environ.get("CODEX_BLACKBOX_CONFIG_DIR"):
         data["EnvironmentVariables"]["CODEX_BLACKBOX_CONFIG_DIR"] = config
+    domain_target = f"gui/{os.getuid()}"
+    service_target = f"{domain_target}/{label}"
+    default_dir = Path("~/Library/LaunchAgents").expanduser().resolve()
+    should_load = load or path.parent.resolve() == default_dir
+    if should_load:
+        bootout_launchd_service(service_target, launchctl="launchctl")
     write_private(path, plistlib.dumps(data))
+    if should_load:
+        subprocess.run(["launchctl", "bootstrap", domain_target, str(path)], check=True)
+        chk = subprocess.run(["launchctl", "print", service_target], capture_output=True, text=True)
+        if chk.returncode != 0:
+            raise RuntimeError(f"launchd service failed verification: {chk.stderr}")
     return path
 
 
@@ -188,10 +203,13 @@ def main(argv=None):
     parser.add_argument("--workspace-state", type=Path)
     parser.add_argument("--plist-dir", type=Path, default=Path("~/Library/LaunchAgents"))
     parser.add_argument("--with-review", action="store_true")
+    parser.add_argument("--load", action="store_true")
     args = parser.parse_args(argv)
     try:
         if args.install_launch_agent:
-            print(install_launch_agent(args.plist_dir, args.workspace_state, with_review=args.with_review))
+            print(install_launch_agent(
+                args.plist_dir, args.workspace_state, with_review=args.with_review, load=args.load,
+            ))
             return 0
         state = args.workspace_state or Path(workspace_config_dir()) / "workspace_state.json"
         failures = run_once(state.expanduser(), with_review=args.with_review)

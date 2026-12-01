@@ -155,7 +155,8 @@ class DocsTests(RepositoryTest):
                    "<!-- invisible\n[skip](absent.md)\n-->\n\n"
                    "\x60\x60\x60bash\n<!-- code\n\x60missing.md\x60\n\x60\x60\x60\n\n"
                    "The historical term is provenance. <!-- concrete-terms: allow provenance -- quoted status -->\n")
-        self.write(NOTE, "# Note\n\n**Status:** implemented\n\n## Alternatives considered\n\nReviewed two choices.\n")
+        self.write(NOTE, "# Note\n\n**Status:** implemented\n\n## Decision\n\nAdopted the direct path.\n\n"
+                         "## Alternatives considered\n\nReviewed two choices.\n")
         self.write(ARCHIVE, "# Note\n\nStatus: archived\n\n## Alternatives considered\n\n"
                            "The old provenance note [had broken links](absent.md)\nand wrapped prose.\n")
         self.write(REPORT, "# Incident\n\n## Executive summary\n\nThe check missed a fallback.\n\n"
@@ -416,3 +417,139 @@ class PatrolTests(RepositoryTest):
         self.assertEqual(data["StartCalendarInterval"], {"Hour": 22, "Minute": 0})
         self.assertEqual(data["ProgramArguments"], [sys.executable, "-B", str(PATROL), "--run-once",
                                                    "--workspace-state", str(state)])
+
+        bin_dir = self.repo.parent / "bin"
+        bin_dir.mkdir()
+        log = self.repo.parent / "launchctl.log"
+        loaded_flag = self.repo.parent / "launchctl.loaded"
+        fake = bin_dir / "launchctl"
+        fake.write_text(
+            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\n"
+            f"case \"$1\" in\n"
+            f"  bootout) rm -f '{loaded_flag}'; exit 0 ;;\n"
+            f"  bootstrap) touch '{loaded_flag}'; exit 0 ;;\n"
+            f"  print) [ -f '{loaded_flag}' ] ;;\n"
+            f"esac\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o700)
+        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+        loaded = self.command(sys.executable, "-B", PATROL, "--install-launch-agent", "--load",
+                              "--plist-dir", agents, "--workspace-state", state, env=env)
+        self.assertEqual(loaded.returncode, 0, loaded.stdout + loaded.stderr)
+        calls = log.read_text(encoding="utf-8")
+        self.assertIn("bootstrap", calls)
+        self.assertIn("print", calls)
+
+    def test_review_fixes_for_cursor_scaffold_docs_and_patrol_edges(self):
+        from atlas_rows import parse_architecture_rows
+        import bbx_delivery
+        import bbx_ledger
+        from guards import defaults as guard_defaults
+
+        # 1. Pre-manifest historical snapshot validation does not demand post-split runtime files.
+        snap = self.repo.parent / "legacy-snap"
+        (snap / "rules").mkdir(parents=True)
+        for rule in guard_defaults.RELEASE_RULE_FILES:
+            (snap / "rules" / rule).write_text("# V9.0\n", encoding="utf-8")
+        (snap / "runtime").mkdir()
+        for rel in ("plugin.json", "hooks.json", "runtime/bbx_codex_pool.py"):
+            (snap / rel).write_text("{}\n", encoding="utf-8")
+        for root_dir, dirs, files in os.walk(snap):
+            for entry in (Path(root_dir), *(Path(root_dir) / n for n in dirs + files)):
+                entry.chmod(0o555 if entry.is_dir() else 0o444)
+        try:
+            guard_defaults.validate_release_snapshot(snap)
+        finally:
+            for root_dir, dirs, files in os.walk(snap):
+                for entry in (Path(root_dir), *(Path(root_dir) / n for n in dirs + files)):
+                    entry.chmod(0o755 if entry.is_dir() else 0o644)
+
+        # 2. Diverged CLAUDE.md regular file and implemented note missing ## Decision fail fast check.
+        self.write_json("doc-budgets.json", {"AGENTS.md": {"max_lines": 20, "max_words": 50}})
+        self.write("AGENTS.md", "# Rules\n")
+        self.write("CLAUDE.md", "# Separate diverged copy\n")
+        self.write(NOTE, "# Note\n\nStatus: implemented\n\n## Alternatives considered\n\nOther.\n")
+        res = self.gate("check_docs_and_notes", "--mode", "fast", env={**os.environ, "PATH": ""})
+        self.assert_finding(res, "CLAUDE.md", 1, "claude-symlink", "replace CLAUDE.md")
+        self.assert_finding(res, NOTE, 1, "note-sections", "add ## Decision")
+
+        # 3. Scaffold preserves legacy ARCHITECTURE.md rows, appends missing Makefile targets,
+        #    uses 4-column Atlas header on fresh repos, and defaults check to merge-base with main.
+        legacy_repo = self.repo.parent / "legacy-arch"
+        legacy_repo.mkdir()
+        (legacy_repo / "ARCHITECTURE.md").write_text(
+            "# Arch\n\n| 模块 ID | 一句话只管什么 | 明确不管什么 | 上游 -> 下游 |\n"
+            "| --- | --- | --- | --- |\n| svc | owns data | no ui | req -> db |\n",
+            encoding="utf-8",
+        )
+        (legacy_repo / "Makefile").write_text("build:\n\t@true\n", encoding="utf-8")
+        scaf = subprocess.run([sys.executable, "-B", str(SCAFFOLD), "--repo", str(legacy_repo)],
+                              capture_output=True, text=True,
+                              env={**os.environ, "GIT_CEILING_DIRECTORIES": str(self.repo.parent)})
+        self.assertEqual(scaf.returncode, 0, scaf.stdout + scaf.stderr)
+        self.assertFalse((legacy_repo / "docs/architecture.md").exists())
+        self.assertEqual([r["module_id"] for r in parse_architecture_rows(str(legacy_repo))], ["svc"])
+        fast = subprocess.run(["make", "check-fast", f"PYTHON={sys.executable}"],
+                              cwd=legacy_repo, capture_output=True, text=True)
+        self.assertEqual(fast.returncode, 0, fast.stdout + fast.stderr)
+        subprocess.run(["git", "-C", str(legacy_repo), "config", "user.name", "F"], check=True)
+        subprocess.run(["git", "-C", str(legacy_repo), "config", "user.email", "f@e"], check=True)
+        arch_note = legacy_repo / ARCHIVE
+        arch_note.parent.mkdir(parents=True, exist_ok=True)
+        arch_note.write_text("frozen\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(legacy_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(legacy_repo), "commit", "-m", "base"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(legacy_repo), "switch", "-c", "feat/edit"], check=True, capture_output=True)
+        arch_note.write_text("tampered\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(legacy_repo), "commit", "-am", "tamper"], check=True, capture_output=True)
+        chk = subprocess.run(["make", "check", f"PYTHON={sys.executable}"],
+                             cwd=legacy_repo, capture_output=True, text=True)
+        self.assertNotEqual(chk.returncode, 0)
+        self.assertIn("existing archive entry changed", chk.stdout)
+
+        # 4. Cursor resists stale head rewind & git rev-list error; linked pause governs patrol;
+        #    pyproject.toml cli:_run entrypoint protects _run while catching _unused.
+        fresh = self.repo.parent / "fresh-patrol"
+        fresh.mkdir()
+        subprocess.run(["git", "-C", str(fresh), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(fresh), "config", "user.name", "F"], check=True)
+        subprocess.run(["git", "-C", str(fresh), "config", "user.email", "f@e"], check=True)
+        (fresh / "pyproject.toml").write_text('[project.scripts]\nexample = "cli:_run"\n', encoding="utf-8")
+        (fresh / "cli.py").write_text("def _run():\n    return 1\n\ndef _unused_helper():\n    return 2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(fresh), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(fresh), "commit", "-m", "c0"], check=True, capture_output=True)
+        old_sha = subprocess.check_output(["git", "-C", str(fresh), "rev-parse", "HEAD"], text=True).strip()
+        patrol.cursor.ensure_cursor_initialized(fresh, seed_sha=old_sha)
+        for idx in range(10):
+            subprocess.run(["git", "-C", str(fresh), "commit", "--allow-empty", "-m", f"c{idx+1}"],
+                           check=True, capture_output=True)
+        latest_sha = subprocess.check_output(["git", "-C", str(fresh), "rev-parse", "HEAD"], text=True).strip()
+        patrol.cursor.record_scanned(fresh, latest_sha, report_sha=latest_sha)
+        stale_due = patrol.cursor.check_simplification_due(fresh, head_sha=old_sha)
+        self.assertFalse(stale_due["due"])
+        self.assertEqual(patrol.cursor.read_hygiene_state(fresh)["last_scanned_main_sha"], latest_sha)
+
+        patrol.cursor.record_scanned(fresh, old_sha, report_sha="")
+        linked = self.repo.parent / "fresh-linked"
+        subprocess.run(["git", "-C", str(fresh), "worktree", "add", "-b", "wt", str(linked)],
+                       check=True, capture_output=True)
+        ws_state = self.write_json("ws_paused.json", {
+            "workspaces": {str(fresh): {"paused": True}, str(linked): {"paused": False}},
+        })
+        self.assertEqual(patrol.run_once(ws_state), [])
+        self.assertFalse(patrol.cursor.report_path(fresh).exists())
+
+        ws_active = self.write_json("ws_active.json", {"workspaces": {str(linked): {"paused": False}}})
+        self.assertEqual(patrol.run_once(ws_active), [])
+        rpt_text = patrol.cursor.report_path(fresh).read_text(encoding="utf-8")
+        self.assertNotIn("unreferenced private function _run", rpt_text)
+        self.assertIn("cli.py:4 · unreferenced private function _unused_helper", rpt_text)
+
+        # 5. Held .hygiene-state.lock does not block non-blocking check_simplification_due used by merge-main.
+        lock_file = patrol.cursor.state_path(fresh).parent / ".hygiene-state.lock"
+        with bbx_ledger._file_lock(lock_file):
+            with self.assertRaises(BlockingIOError):
+                patrol.cursor._mutate_state(fresh, lambda s: s, blocking=False)
+            self.assertIsNotNone(bbx_delivery)
+
