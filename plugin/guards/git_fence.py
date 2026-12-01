@@ -25,6 +25,7 @@ DIRECTORY_NOFOLLOW = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 REGULAR_NOFOLLOW = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 REVIEW_METADATA_NAMES = {".git", ".task-tmp"}
 GIT_ALTERNATE_FILES = ("alternates", "http-alternates")
+MAX_SYMLINK_EXPANSIONS = 40
 
 # Keep the source of the pattern outside the set it matches.
 SMELL_RE = re.compile(
@@ -148,6 +149,7 @@ def _symlink_leaves_checkout(root_fd: int, path: Path) -> bool:
     pending = deque(path.parts)
     parents = [root_fd]
     active = set()
+    expansions = 0
     try:
         while pending:
             part = pending.popleft()
@@ -171,8 +173,10 @@ def _symlink_leaves_checkout(root_fd: int, path: Path) -> bool:
             if info is not None and stat.S_ISLNK(info.st_mode):
                 directory = os.fstat(parent)
                 identity = (directory.st_dev, directory.st_ino, info.st_dev, info.st_ino)
-                if identity in active:
+                # Repeated acyclic expansions can also exceed native pathname lookup limits.
+                if identity in active or expansions >= MAX_SYMLINK_EXPANSIONS:
                     return True
+                expansions += 1
                 target = os.readlink(part, dir_fd=parent)
                 if target.startswith("/"):
                     return True
@@ -192,7 +196,7 @@ def _symlink_leaves_checkout(root_fd: int, path: Path) -> bool:
 
 
 def checkout_symlink_escapes(root_fd: int, symlinks: Iterable[Path]) -> set[Path]:
-    """Find relative link paths that leave the opened checkout or expand cyclically."""
+    """Find checkout links that escape, cycle, or exceed the lookup limit."""
     return {path for path in symlinks if _symlink_leaves_checkout(root_fd, path)}
 
 

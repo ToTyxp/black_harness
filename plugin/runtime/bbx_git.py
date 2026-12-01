@@ -1402,7 +1402,7 @@ class _ReviewIgnore:
                     self.worktrees[path] = module_git
                     self._scan(path, module_git)
 
-    def ignored(self, paths):
+    def ignored(self, work, paths):
         groups = {}
         for path in paths - self.tracked:
             owner = next((parent for parent in path.parents if parent in self.worktrees), None)
@@ -1412,7 +1412,7 @@ class _ReviewIgnore:
         ignored = set()
         for owner, local in groups.items():
             payload = b"".join(os.fsencode(path) + b"\0" for path in sorted(local))
-            result = _review_git_run(self.repo / owner, self.worktrees[owner], "check-ignore", "-z", "--stdin",
+            result = _review_git_run(work / owner, self.worktrees[owner], "check-ignore", "-z", "--stdin",
                                      check=False, input=payload, capture_output=True)
             if result.returncode == 1:
                 continue
@@ -1438,7 +1438,7 @@ def _build_review_checkout(repo, work):
         copy.copy(source, dest)
         # Keep the source decisions since pruning can leave an escaping alias dangling in the copy.
         escapes = git_fence.checkout_symlink_escapes(dest, copy.links) | set(copy.source_escapes)
-        ignored = ignore.ignored(escapes)
+        ignored = ignore.ignored(work, escapes)
         if rejected := escapes - ignored:
             raise ValueError(f"Checkout symlink leaves the tree: {min(rejected)}")
         for path in sorted(ignored):
@@ -1488,11 +1488,11 @@ def review_cow_sandbox(repo_dir, *, config_dir, session_id=None):
             work = root / "work"
             _build_review_checkout(repo, work)
             yield work
-        except BaseException as failure:
+        except BaseException:
             try:
                 _remove_review_sandbox(root)
             except Exception as cleanup:
-                failure.add_note(f"Review sandbox cleanup failed: {cleanup}")
+                logging.getLogger(__name__).warning("Review sandbox cleanup failed: %s", compact_line(str(cleanup)))
             raise
         else:
             _remove_review_sandbox(root)

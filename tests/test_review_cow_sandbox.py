@@ -48,6 +48,16 @@ class CheckoutFenceTests(unittest.TestCase):
             with self.assertRaisesRegex(git_fence.SchemaError, "Checkout symlink leaves the tree"):
                 git_fence.check_checkout_symlinks(root)
 
+    def test_topology_stops_when_repeated_expansion_exceeds_native_limit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            (root / "repeat-0").symlink_to(".")
+            for level in range(1, 10):
+                previous = f"repeat-{level - 1}"
+                (root / f"repeat-{level}").symlink_to(f"{previous}/{previous}")
+            with git_fence.open_git_admin_directory(root) as fd:
+                self.assertEqual(git_fence.checkout_symlink_escapes(fd, [Path("repeat-9")]), {Path("repeat-9")})
+
 
 class ReviewSandboxTests(RepoFixture):
     def setUp(self):
@@ -117,6 +127,8 @@ class ReviewSandboxTests(RepoFixture):
         def run(repo, git_dir, *args, **kwargs):
             if args and args[0] == "check-ignore":
                 self.assertEqual(args, ("check-ignore", "-z", "--stdin"))
+                self.assertEqual(repo.name, "work")
+                self.assertTrue((repo / "bad").is_symlink())
                 self.assertEqual(kwargs["input"], b"bad\0")
                 return subprocess.CompletedProcess(args, 128, b"", b"fatal: invalid\n")
             return actual(repo, git_dir, *args, **kwargs)
@@ -273,10 +285,11 @@ class ReviewSandboxTests(RepoFixture):
 
     def test_build_error_survives_cleanup_error(self):
         with (patch.object(bbx_git, "_build_review_checkout", side_effect=ValueError("build failed")),
-              patch.object(bbx_git, "_remove_review_sandbox", side_effect=OSError("cleanup failed"))):
-            with self.assertRaisesRegex(ValueError, "^build failed$") as raised, self.sandbox():
+              patch.object(bbx_git, "_remove_review_sandbox", side_effect=OSError("cleanup failed")),
+              self.assertLogs("bbx_git", level="WARNING") as logs):
+            with self.assertRaisesRegex(ValueError, "^build failed$"), self.sandbox():
                 self.fail("review received a failed build")
-        self.assertIn("cleanup failed", " ".join(raised.exception.__notes__))
+        self.assertIn("Review sandbox cleanup failed", logs.output[0])
 
 
 class ReviewAdapterTests(RepoFixture):
