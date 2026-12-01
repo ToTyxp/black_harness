@@ -1,7 +1,9 @@
 """Detached Unix-socket broker for a single warm Codex app-server."""
 
 import asyncio
-from contextlib import suppress
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
+from functools import partial
 from itertools import count
 import os
 from pathlib import Path
@@ -12,11 +14,13 @@ import time
 
 from .app_server import AppServer
 from .home import prepare_home, proxy_digest, write_private
+from .transport import SOCKET_NAME, new_socket_path, remove_socket
 from .turn import Turn
-from .wire import (
-    MESSAGE_LIMIT, SOCKET_NAME, STATE, PoolProtocolError, approval_payload, decode, encode,
-    new_socket_path, read_state, remove_socket,
-)
+from .wire import MESSAGE_LIMIT, STATE, PoolProtocolError, approval_payload, decode, encode, read_state
+
+
+SessionHandler = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
+PoolListener = Callable[[SessionHandler], AbstractAsyncContextManager[dict[str, str]]]
 
 
 class TurnConnection:
@@ -58,10 +62,11 @@ class TurnConnection:
 
 
 class Pool:
-    def __init__(self, config: Path, identity: dict, proxy: dict[str, str]) -> None:
+    def __init__(self, config: Path, identity: dict, proxy: dict[str, str], *, pid: int | None = None) -> None:
         self.config = config
         self.identity = identity
         self.proxy = proxy
+        self.pid = pid
         self.app = AppServer()
         self.turns = set()
         self.recent = {}
@@ -79,7 +84,8 @@ class Pool:
         latest = max(self.turns, key=lambda turn: turn.usage.last_updated, default=None)
         metrics = latest.usage.snapshot() if latest and latest.usage.last_updated else self.recent
         return {
-            "running": True, "stopping": self.stopping, "pid": os.getpid(), **self.identity,
+            "running": True, "stopping": self.stopping,
+            "pid": self.app.process.pid if self.pid is None else self.pid, **self.identity,
             "active_turns": len(live), "live_turns": live,
             "recent_tok_per_sec": metrics.get("tok_per_sec"), "cache_hit_rate": metrics.get("cache_hit_rate"),
         }
@@ -129,23 +135,13 @@ class Pool:
             self.last_turn_finished = time.monotonic()
             self.changed.set()
 
-    async def serve(self) -> None:
+    async def serve(self, listen: PoolListener) -> None:
         state_path = self.config / STATE
-        with suppress(OSError, ValueError, KeyError, TypeError):
-            remove_socket(self.config, Path(read_state(self.config)["socket_path"]))
-        state_path.unlink(missing_ok=True)
-        with suppress(OSError):
-            remove_socket(self.config, self.config / SOCKET_NAME)
-        path = new_socket_path(self.config)
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, self.stop)
         try:
             home = prepare_home(self.config, self.proxy)
             await self.app.start(self.identity["codex"], home, self.proxy)
-            async with await asyncio.start_unix_server(self.session, path, limit=MESSAGE_LIMIT):
-                path.chmod(0o600)
-                write_private(state_path, encode({"socket_path": str(path), "token": self.token}))
+            async with listen(self.session) as address:
+                write_private(state_path, encode({**address, "token": self.token}))
                 while True:
                     idle = time.monotonic() - self.last_turn_finished
                     if not self.turns and (self.stopping or self.app.reader.done() or idle >= 1800):
@@ -154,10 +150,35 @@ class Pool:
                     with suppress(TimeoutError):
                         await asyncio.wait_for(self.changed.wait(), 0.5)
         finally:
-            await self.app.close()
-            state_path.unlink(missing_ok=True)
-            with suppress(OSError):
-                remove_socket(self.config, path)
+            try:
+                await self.app.close()
+            finally:
+                state_path.unlink(missing_ok=True)
+
+
+@asynccontextmanager
+async def _listen_unix(config: Path, session: SessionHandler):
+    path = new_socket_path(config)
+    try:
+        async with await asyncio.start_unix_server(session, path, limit=MESSAGE_LIMIT):
+            path.chmod(0o600)
+            yield {"socket_path": str(path)}
+    finally:
+        with suppress(OSError):
+            remove_socket(config, path)
+
+
+async def _serve_unix(pool: Pool) -> None:
+    config = pool.config
+    with suppress(OSError, ValueError, KeyError, TypeError):
+        remove_socket(config, Path(read_state(config)["socket_path"]))
+    (config / STATE).unlink(missing_ok=True)
+    with suppress(OSError):
+        remove_socket(config, config / SOCKET_NAME)
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, pool.stop)
+    await pool.serve(partial(_listen_unix, config))
 
 
 def main(args: list[str]) -> int:
@@ -165,7 +186,7 @@ def main(args: list[str]) -> int:
     try:
         proxy = decode(sys.stdin.buffer.readline(MESSAGE_LIMIT + 1))
         identity = {"codex": codex, "snapshot_root": snapshot_root, "proxy_digest": proxy_digest(proxy)}
-        asyncio.run(Pool(Path(config), identity, proxy).serve())
+        asyncio.run(_serve_unix(Pool(Path(config), identity, proxy, pid=os.getpid())))
     except (OSError, ValueError, TimeoutError) as exc:
         print(str(exc) or type(exc).__name__, file=sys.stderr)
         return 1

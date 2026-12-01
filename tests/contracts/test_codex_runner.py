@@ -1,17 +1,25 @@
 """Exercise the headless runner through its public port and real local sockets."""
 
-from concurrent.futures import ThreadPoolExecutor
+import asyncio
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
+import errno
+from itertools import count
 import json
 import os
 from pathlib import Path
 import socket
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Thread
+import time
 import unittest
 from unittest.mock import patch
 
 from boxes.codex_runner import CodexRunner, DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS
+from boxes.codex_runner.daemon import Pool, SessionHandler
+from boxes.codex_runner.transport import control, new_socket_path, remove_socket
+from boxes.codex_runner.wire import MESSAGE_LIMIT, encode, read_state
 from contracts.guard_contract import RpcApprovalDecision
 from contracts.runner_contract import PoolLiveSnapshot, TurnRequest
 
@@ -99,6 +107,113 @@ CUSTOM_SCHEMA = {
 }
 
 
+class SocketPairTransport:
+    """Connect to a real Pool on a background event loop using socket pairs."""
+
+    def __init__(self) -> None:
+        self.listeners = {}
+        self.endpoints = count(1)
+        ready = Future()
+        self.worker = Thread(target=asyncio.run, args=(self._run(ready),), daemon=True)
+        self.worker.start()
+        self.loop, self.shutdown = ready.result(5)
+
+    async def _run(self, ready: Future) -> None:
+        shutdown = asyncio.Event()
+        ready.set_result((asyncio.get_running_loop(), shutdown))
+        await shutdown.wait()
+
+    def close(self) -> None:
+        self.loop.call_soon_threadsafe(self.shutdown.set)
+        self.worker.join(5)
+        if self.worker.is_alive():
+            raise TimeoutError("Socket pair listener did not exit")
+
+    @asynccontextmanager
+    async def listen(self, session: SessionHandler):
+        endpoint = str(next(self.endpoints))
+        self.listeners[endpoint] = session
+        try:
+            yield {"endpoint": endpoint}
+        finally:
+            del self.listeners[endpoint]
+
+    async def serve(self, config: Path, lock: int, identity: dict, proxy: dict[str, str]) -> None:
+        try:
+            await Pool(config, identity, proxy).serve(self.listen)
+        finally:
+            os.close(lock)
+
+    def launch(self, config: Path, lock: int, identity: dict, proxy: dict[str, str], deadline: float) -> None:
+        pool = asyncio.run_coroutine_threadsafe(self.serve(config, os.dup(lock), identity, proxy), self.loop)
+        while time.monotonic() < deadline:
+            if pool.done():
+                pool.result()
+                raise ConnectionError("Pool exited before publishing its endpoint")
+            if control(self, config, "status").get("running"):
+                return
+            time.sleep(0.02)
+        pool.cancel()
+        raise TimeoutError("Pool did not publish its endpoint")
+
+    async def accept(self, endpoint: str, server: socket.socket) -> None:
+        session = self.listeners.get(endpoint)
+        if session is None:
+            raise ConnectionRefusedError("Pool listener has closed")
+        reader, writer = await asyncio.open_connection(sock=server, limit=MESSAGE_LIMIT)
+        asyncio.create_task(session(reader, writer))
+
+    def connect(self, config: Path, state: dict, timeout: float) -> socket.socket:
+        endpoint = state["endpoint"]
+        client, server = socket.socketpair()
+        accepted = asyncio.run_coroutine_threadsafe(self.accept(endpoint, server), self.loop)
+        try:
+            accepted.result(timeout)
+        except BaseException:
+            accepted.cancel()
+            server.close()
+            client.close()
+            raise
+        return client
+
+
+class LoopbackPorts:
+    def __init__(self) -> None:
+        self.ports = set()
+        self.next_port = count(19000)
+
+    @contextmanager
+    def open(self):
+        port = next(self.next_port)
+        self.ports.add(port)
+        try:
+            yield str(port)
+        finally:
+            self.ports.remove(port)
+
+    def check(self, host: str, port: int, timeout: int) -> None:
+        if host != "127.0.0.1" or port not in self.ports:
+            raise ConnectionRefusedError(f"No listener at {host}:{port}")
+
+
+@contextmanager
+def tcp_port():
+    with socket.create_server(("127.0.0.1", 0)) as proxy:
+        yield str(proxy.getsockname()[1])
+
+
+def check_unix_socket(config: Path) -> None:
+    path = new_socket_path(config)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(path))
+            listener.listen()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.connect(str(path))
+    finally:
+        remove_socket(config, path)
+
+
 class OfflineRunnerTests(unittest.TestCase):
     def test_offline_queries_and_nonliteral_proxy_leave_config_absent(self) -> None:
         with TemporaryDirectory() as temporary:
@@ -113,11 +228,50 @@ class OfflineRunnerTests(unittest.TestCase):
                     self.assertEqual((result.ok, result.phase, result.reason), (False, "preflight", "invalid_proxy_config"))
             self.assertFalse(config.exists())
 
+    def test_proxy_callback_runs_only_after_validation_and_fails_closed(self) -> None:
+        checks = []
+
+        def unreachable(host, port, timeout):
+            checks.append((host, port, timeout))
+            raise ConnectionRefusedError("Proxy connection refused")
+
+        with TemporaryDirectory() as temporary:
+            config = Path(temporary) / "absent"
+            runner = CodexRunner(config_dir=config, proxy_check=unreachable)
+            request = TurnRequest(temporary, temporary, "Example")
+            for host, port in (("localhost", "18795"), ("127.0.0.1", "65536")):
+                with self.subTest(host=host, port=port), patch.dict(os.environ, {
+                    "BBX_PROXY_HOST": host, "BBX_PROXY_PORT": port,
+                }):
+                    self.assertEqual(runner.run_turn(request).reason, "invalid_proxy_config")
+            self.assertEqual(checks, [])
+            with patch.dict(os.environ, {"BBX_PROXY_HOST": "[::1]", "BBX_PROXY_PORT": "18795"}):
+                result = runner.run_turn(request)
+                self.assertEqual((result.ok, result.exit_code, result.phase, result.reason),
+                                 (False, 75, "preflight", "proxy_port_unreachable"))
+                self.assertIn("Proxy connection refused", result.detail)
+                self.assertFalse(runner.probe().proxy_ok)
+            self.assertEqual(checks, [("::1", 18795, 1)] * 2)
+            self.assertFalse(config.exists())
+
 
 class LiveRunnerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.path = Path(self.enterContext(TemporaryDirectory())).resolve()
-        proxy = self.enterContext(socket.create_server(("127.0.0.1", 0)))
+        self.transport = self.proxy_check = None
+        self.new_proxy_port = tcp_port
+        try:
+            self.proxy_port = self.enterContext(self.new_proxy_port())
+            check_unix_socket(self.path)
+        except PermissionError as exc:
+            if exc.errno != errno.EPERM:
+                raise
+            ports = LoopbackPorts()
+            self.proxy_check = ports.check
+            self.new_proxy_port = ports.open
+            self.proxy_port = self.enterContext(self.new_proxy_port())
+            self.transport = SocketPairTransport()
+            self.addCleanup(self.transport.close)
         self.log_path = self.path / "rpc.jsonl"
         binary = self.path / "codex"
         binary.write_text(FAKE_CODEX.replace("__LOG__", repr(str(self.log_path))).replace("__APPROVALS__", repr(APPROVALS)),
@@ -131,15 +285,17 @@ class LiveRunnerTests(unittest.TestCase):
         self.cwd = self.path / "worktree"
         self.repo.mkdir()
         self.cwd.mkdir()
-        self.proxy_port = str(proxy.getsockname()[1])
         self.enterContext(patch.dict(os.environ, {
             "BBX_PROXY_HOST": "127.0.0.1", "BBX_PROXY_PORT": self.proxy_port,
             "CODEX_BIN": str(binary), "CODEX_HOME": str(self.source_home), "CODEX_BLACKBOX_CONFIG_DIR": str(self.config),
             "HTTP_PROXY": "http://other.invalid:8080", "custom_proxy": "http://other.invalid:8081",
         }))
-        self.runner = CodexRunner(snapshot_root="test-snapshot")
+        self.runner = self.make_runner()
         self.addCleanup(lambda: self.assertTrue(self.runner.drain_pool(5)))
         self.request = TurnRequest(str(self.cwd), str(self.repo), "First turn")
+
+    def make_runner(self, policy=None, config=None) -> CodexRunner:
+        return CodexRunner(policy, config, "test-snapshot", proxy_check=self.proxy_check, transport=self.transport)
 
     def log(self, event: str) -> list[dict]:
         with self.log_path.open(encoding="utf-8") as stream:
@@ -158,7 +314,7 @@ class LiveRunnerTests(unittest.TestCase):
                 return RpcApprovalDecision(True, {"permissions": {}, "scope": "turn"})
             return RpcApprovalDecision(not req.readonly)
 
-        runner = CodexRunner(policy, self.config, "test-snapshot")
+        runner = self.make_runner(policy, self.config)
         readonly = runner.run_turn(self.request)
         self.assertTrue(readonly.ok, readonly)
         self.assertEqual(readonly.raw_text, "First turn")
@@ -222,13 +378,13 @@ class LiveRunnerTests(unittest.TestCase):
             return RpcApprovalDecision(False)
 
         config = self.config / ("long-path-" * 12)
-        runner = CodexRunner(policy, config, "test-snapshot")
+        runner = self.make_runner(policy, config)
         self.addCleanup(lambda: self.assertTrue(runner.drain_pool(5)))
 
         def fingerprint():
             return {
-                entry.relative_to(config): (entry.stat().st_mtime_ns, entry.read_bytes() if entry.is_file() else None)
-                for entry in (config, *config.rglob("*"))
+                entry.relative_to(self.path): (entry.stat().st_mtime_ns, entry.read_bytes() if entry.is_file() else None)
+                for entry in (self.path, *self.path.rglob("*"))
             }
 
         with ThreadPoolExecutor(max_workers=1) as executor:
@@ -236,8 +392,14 @@ class LiveRunnerTests(unittest.TestCase):
             try:
                 self.assertTrue(ready.wait(5), task.result() if task.done() else "Turn has not asked for approval")
                 before = fingerprint()
-                live = CodexRunner(config_dir=config).read_pool_live_status()
+                state = read_state(config)
+                with runner.transport.connect(config, state, 2) as client:
+                    client.settimeout(2)
+                    client.sendall(encode({"action": "stop", "token": "invalid-token"}))
+                    self.assertEqual(client.recv(1), b"")
+                live = self.make_runner(config=config).read_pool_live_status()
                 self.assertEqual((live.running, live.active_turns, len(live.live_turns)), (True, 1, 1))
+                self.assertFalse(live.stopping)
                 self.assertGreater(live.live_turns[0]["tok_per_sec"], 0)
                 self.assertEqual(live.live_turns[0]["cache_hit_rate"], 0.75)
                 self.assertGreater(live.recent_tok_per_sec, 0)
@@ -256,8 +418,7 @@ class LiveRunnerTests(unittest.TestCase):
         result = self.runner.run_turn(replace(self.request, output_schema=CUSTOM_SCHEMA, prompt="invalid JSON"))
         self.assertEqual((result.ok, result.reason), (False, "receipt_invalid"), result)
         previous = self.runner.read_pool_live_status().pid
-        with socket.create_server(("127.0.0.1", 0)) as proxy:
-            port = proxy.getsockname()[1]
+        with self.new_proxy_port() as port:
             with patch.dict(os.environ, {"BBX_PROXY_PORT": str(port)}):
                 result = self.runner.run_turn(self.request)
         self.assertTrue(result.ok, result)

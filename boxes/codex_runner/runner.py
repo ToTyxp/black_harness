@@ -1,14 +1,10 @@
 """Client entry points for turn execution, health, and pool lifecycle."""
 
-from contextlib import suppress
 import fcntl
 import json
 import os
 from pathlib import Path
 import stat
-import subprocess
-import sys
-from threading import Thread
 import time
 
 from contracts.guard_contract import RpcApprovalRequest
@@ -17,26 +13,29 @@ from contracts.runner_contract import (
 )
 from vocab.errors import BbxError
 
-from .home import executable, private_directory, proxy_digest, proxy_preflight
-from .wire import APPROVAL_METHODS, LOCK, MESSAGE_LIMIT, approval_payload, control, decode, encode, exchange
+from .home import ProxyCheck, executable, private_directory, proxy_digest, proxy_preflight
+from .transport import LOCK, PACKAGE_ROOT, PoolTransport, UnixPoolTransport, control, exchange
+from .wire import APPROVAL_METHODS, MESSAGE_LIMIT, approval_payload, decode, encode
 
 
 STARTUP_TIMEOUT = 25.0
-PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 
 
 class CodexRunner:
     def __init__(
         self, approval_handler: ApprovalHandler | None = None,
         config_dir: Path | None = None, snapshot_root: str | None = None,
+        proxy_check: ProxyCheck | None = None, transport: PoolTransport | None = None,
     ) -> None:
         default = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR") or Path.home() / ".config" / "bbx-runtime"
         self.config_dir = Path(config_dir if config_dir is not None else default).expanduser().absolute()
         self.snapshot_root = str(PACKAGE_ROOT if snapshot_root is None else snapshot_root)
         self.approval_handler = approval_handler
+        self.proxy_check = proxy_check
+        self.transport = UnixPoolTransport() if transport is None else transport
 
     def read_pool_live_status(self) -> PoolLiveSnapshot:
-        status = control(self.config_dir, "status")
+        status = control(self.transport, self.config_dir, "status")
         if status.get("running") is not True:
             return PoolLiveSnapshot(running=False)
         return PoolLiveSnapshot(
@@ -54,7 +53,7 @@ class CodexRunner:
         except BbxError as exc:
             errors.append(str(exc))
         try:
-            proxy_preflight()
+            proxy_preflight(self.proxy_check)
             proxy_ok = True
         except BbxError as exc:
             errors.append(str(exc))
@@ -74,7 +73,7 @@ class CodexRunner:
                 os.close(fd)
                 return True
             remaining = deadline - time.monotonic()
-            status = control(self.config_dir, "stop" if stopping_pid is None else "status",
+            status = control(self.transport, self.config_dir, "stop" if stopping_pid is None else "status",
                              timeout=max(0.01, remaining))
             if status.get("stopping"):
                 stopping_pid = status["pid"]
@@ -87,7 +86,7 @@ class CodexRunner:
     def run_turn(self, req: TurnRequest) -> TurnResult:
         try:
             turn = _request(req)
-            proxy = proxy_preflight()
+            proxy = proxy_preflight(self.proxy_check)
             identity = {"codex": executable(), "snapshot_root": self.snapshot_root, "proxy_digest": proxy_digest(proxy)}
         except BbxError as exc:
             return TurnResult(False, exc.exit_code, req.session_id, phase=exc.phase, reason=exc.code, detail=str(exc))
@@ -122,56 +121,23 @@ class CodexRunner:
         deadline = time.monotonic() + STARTUP_TIMEOUT
         private_directory(self.config_dir)
         while time.monotonic() < deadline:
-            status = control(self.config_dir, "status")
+            status = control(self.transport, self.config_dir, "status")
             if status.get("running") and not status.get("stopping"):
                 if all(status.get(key) == value for key, value in identity.items()):
                     return
-                control(self.config_dir, "stop")
+                control(self.transport, self.config_dir, "stop")
             if (lock := self._lock_pool(create=True)) is not None:
-                self._launch(lock, identity, proxy, deadline)
+                try:
+                    self.transport.launch(self.config_dir, lock, identity, proxy, deadline)
+                finally:
+                    os.close(lock)
                 return
             time.sleep(0.05)
         raise TimeoutError("Codex pool is still starting or draining")
 
-    def _launch(self, lock: int, identity: dict, proxy: dict[str, str], deadline: float) -> None:
-        try:
-            process = subprocess.Popen(
-                [sys.executable, "-B", "-m", "boxes.codex_runner.daemon", str(self.config_dir),
-                 identity["codex"], identity["snapshot_root"], str(lock)],
-                cwd=PACKAGE_ROOT, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                start_new_session=True, pass_fds=(lock,),
-            )
-        finally:
-            os.close(lock)
-        assert process.stdin is not None and process.stderr is not None
-        try:
-            with process.stdin:
-                with suppress(BrokenPipeError):
-                    process.stdin.write(encode(proxy))
-            while time.monotonic() < deadline:
-                if (code := process.poll()) is not None:
-                    detail = process.stderr.read(2048).decode(errors="replace").strip()
-                    raise OSError(detail or f"Codex pool startup exited with code {code}")
-                status = control(self.config_dir, "status")
-                if status.get("pid") == process.pid:
-                    Thread(target=process.wait, daemon=True).start()
-                    return
-                time.sleep(0.05)
-            raise TimeoutError("Codex pool startup timed out")
-        except BaseException:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-            raise
-        finally:
-            process.stderr.close()
-
     def _run(self, turn: dict, identity: dict) -> dict:
-        with exchange(self.config_dir, {"action": "run", "identity": identity, "turn": turn}) as (conn, stream):
+        request = {"action": "run", "identity": identity, "turn": turn}
+        with exchange(self.transport, self.config_dir, request) as (conn, stream):
             conn.settimeout(None)
             while True:
                 message = decode(stream.readline(MESSAGE_LIMIT + 1))

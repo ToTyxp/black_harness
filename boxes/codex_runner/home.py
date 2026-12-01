@@ -1,5 +1,6 @@
 """Loopback preflight and the private app-server environment."""
 
+from collections.abc import Callable
 from contextlib import suppress
 from hashlib import sha256
 import ipaddress
@@ -12,6 +13,9 @@ import stat
 import tempfile
 
 from vocab.errors import BbxError
+
+
+ProxyCheck = Callable[[str, int, int], None]
 
 
 def private_directory(path: Path) -> None:
@@ -42,7 +46,12 @@ def executable() -> str:
     return str(Path(path).absolute())
 
 
-def proxy_preflight() -> dict[str, str]:
+def _check_proxy(host: str, port: int, timeout: int) -> None:
+    with socket.create_connection((host, port), timeout=timeout):
+        pass
+
+
+def proxy_preflight(check: ProxyCheck | None = None) -> dict[str, str]:
     raw = os.environ.get("BBX_PROXY_HOST", "127.0.0.1").strip()
     if raw.startswith("[") and raw.endswith("]") and ":" in raw:
         raw = raw[1:-1]
@@ -58,8 +67,8 @@ def proxy_preflight() -> dict[str, str]:
 
     host = str(address)
     try:
-        with socket.create_connection((host, port), timeout=1):
-            pass
+        checker = _check_proxy if check is None else check
+        checker(host, port, 1)
     except OSError as exc:
         raise BbxError("preflight", "proxy_port_unreachable", str(exc), exit_code=75) from exc
 
