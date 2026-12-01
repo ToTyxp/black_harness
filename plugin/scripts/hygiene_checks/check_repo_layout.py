@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the layout and local artifacts of a Git working tree without modifying it."""
+"""Check the layout and local artifacts of a working tree or exported snapshot."""
 
 import argparse
 from collections import deque
@@ -109,30 +109,40 @@ def _ignored_top(root, paths, *, local_only=False):
     ))}
 
 
-def _top_findings(root, config, tracked):
+def _top_findings(root, config, tracked=None):
     directories = TOP_DIRS if "allowed_top_dirs" not in config else set(config["allowed_top_dirs"])
     files = TOP_FILES if "allowed_top_files" not in config else set(config["allowed_top_files"])
     directories = directories.union(config.get("extra_top_dirs", ()))
     files = files.union(config.get("extra_top_files", ()))
-    tracked_top = {path.split("/", 1)[0] for path in tracked}
     with os.scandir(root) as entries:
         types = {entry.name: (entry.is_dir(follow_symlinks=False), entry.is_symlink())
                  for entry in entries if entry.name != ".git"}
 
-    local = (LOCAL_NOTES | TEMP_NAMES) & types.keys()
-    candidates = {name + "/" if is_dir else name for name, (is_dir, _) in types.items()
-                  if name not in tracked_top}
-    ignored = _ignored_top(root, {name for name in candidates if name.rstrip("/") not in local})
-    ignored.update(_ignored_top(root, {name for name in candidates if name.rstrip("/") in local}, local_only=True))
+    local = TEMP_NAMES
+    ignored = set()
+    if tracked is not None:
+        local = LOCAL_NOTES | TEMP_NAMES
+        tracked_top = {path.split("/", 1)[0] for path in tracked}
+        candidates = {name + "/" if is_dir else name for name, (is_dir, _) in types.items()
+                      if name not in tracked_top}
+        ignored = _ignored_top(root, {name for name in candidates if name.rstrip("/") not in local})
+        ignored.update(_ignored_top(root, {name for name in candidates if name.rstrip("/") in local}, local_only=True))
     for name, (is_dir, is_link) in types.items():
         if name in ignored:
             continue
         if name in local:
-            yield Finding(name, "unisolated-local-path", "local notes and temporary paths must be untracked and ignored",
-                          "untrack this path and add a root rule to .git/info/exclude or .gitignore")
+            if tracked is None:
+                yield Finding(name, "unisolated-local-path", "temporary path is present in the snapshot",
+                              "move or remove this temporary path")
+            else:
+                yield Finding(name, "unisolated-local-path",
+                              "local notes and temporary paths must be untracked and ignored",
+                              "untrack this path and add a root rule to .git/info/exclude or .gitignore")
         elif any(fnmatchcase(name, pattern) for pattern in config.get("forbidden_root_globs", ())):
             yield Finding(name, "forbidden-root-path", "root entry matches forbidden_root_globs",
                           "move or remove this entry")
+        elif tracked is None and name in LOCAL_NOTES:
+            continue
         elif name not in (directories if is_dir else files) and not (is_link and name in directories):
             yield Finding(name, "unregistered-root-entry", "top-level entry is outside the repository layout",
                           "move it to an existing project directory or register it in repo-layout.json")
@@ -171,6 +181,11 @@ def _escapes(root, link):
     return False
 
 
+def _link_finding(path):
+    return Finding(path.as_posix(), "escaping-symlink", "symbolic link points outside the repository",
+                   "replace it with a repository-relative link to a target inside the working tree")
+
+
 def _worktree_findings(root, paths):
     # Index entries can have a directory replaced by a symlink in the working tree.
     entries = {Path(path) for path in paths}
@@ -186,24 +201,24 @@ def _worktree_findings(root, paths):
         if stat.S_ISDIR(mode):
             directories.add(path)
         elif stat.S_ISLNK(mode) and _escapes(root, root / path):
-            yield Finding(path.as_posix(), "escaping-symlink", "symbolic link points outside the repository",
-                          "replace it with a repository-relative link to a target inside the working tree")
+            yield _link_finding(path)
 
 
-def _ignored_escape(root, directory, allowed):
+def _escaping_links(root, directory, allowed=()):
     pending = [directory]
     while pending:
         path = pending.pop()
         if path in allowed:
             continue
         with os.scandir(root / path) as entries:
-            for entry in sorted(entries, key=lambda item: item.name):
-                child = path / entry.name
-                if entry.is_symlink() and _escapes(root, root / child):
-                    return child
-                if entry.is_dir(follow_symlinks=False):
-                    pending.append(child)
-    return None
+            children = sorted(entries, key=lambda item: item.name)
+        for entry in children:
+            child = path / entry.name
+            if entry.is_symlink():
+                if _escapes(root, root / child):
+                    yield child
+            elif entry.is_dir(follow_symlinks=False):
+                pending.append(child)
 
 
 def _ignored_findings(root, config):
@@ -215,7 +230,7 @@ def _ignored_findings(root, config):
         directory = Path(name)
         if any(parent in allowed for parent in directory.parents):
             continue
-        example = _ignored_escape(root, directory, allowed)
+        example = next(_escaping_links(root, directory, allowed), None)
         if example is not None:
             yield Finding(directory.as_posix(), "ignored-directory-escapes",
                           f"ignored directory contains a symbolic link outside the repository ({example.as_posix()!r})",
@@ -223,12 +238,18 @@ def _ignored_findings(root, config):
                           "so review sandboxes can copy them, or explicitly allow the ignored directory in repo-layout.json")
 
 
-def _findings(root, config):
+def _git_findings(root, config):
     tracked = set(_paths(_git(root, "ls-files", "--cached", "-z")))
     untracked = set(_paths(_git(root, "ls-files", "--others", "--exclude-standard", "-z")))
     yield from _top_findings(root, config, tracked)
     yield from _worktree_findings(root, tracked | untracked)
     yield from _ignored_findings(root, config)
+
+
+def _snapshot_findings(root, config):
+    yield from _top_findings(root, config)
+    for path in _escaping_links(root, Path(".")):
+        yield _link_finding(path)
 
 
 def main(argv=None, *, default_root=None):
@@ -237,21 +258,28 @@ def main(argv=None, *, default_root=None):
         epilog="allowed_top_* replaces defaults, extra_top_* adds names, forbidden_root_globs matches visible "
                "root entries, and allow_ignored_escaping_dirs lists repository-relative ignored directories.",
     )
-    parser.add_argument("--root", type=Path, default=default_root or Path.cwd(), help="Git working tree root")
+    parser.add_argument("--root", type=Path, default=default_root or Path.cwd(),
+                        help="Git working tree or exported snapshot root")
     parser.add_argument("--config", type=Path, help=f"configuration path relative to --root (default: {CONFIG})")
     parser.add_argument("--json", action="store_true", help="emit an object with ok and findings fields")
     args = parser.parse_args(argv)
     try:
         root = args.root.resolve()
-        git_root = Path(os.fsdecode(_git(root, "rev-parse", "--show-toplevel")).removesuffix("\n")).resolve()
-        if root != git_root:
-            raise ValueError(f"choose the Git working tree root at {git_root}")
+        if not root.is_dir():
+            raise ValueError(f"expected a directory at {root}")
+        has_git = os.path.lexists(root / ".git")
+        if has_git:
+            git_root = Path(os.fsdecode(_git(root, "rev-parse", "--show-toplevel")).removesuffix("\n")).resolve()
+            if root != git_root:
+                raise ValueError(f"choose the Git working tree root at {git_root}")
         config_path = root / (args.config if args.config is not None else CONFIG)
         config = _read_config(config_path, optional=args.config is None)
-        findings = sorted(_findings(root, config), key=lambda item: (item.path, item.code))
+        checks = _git_findings if has_git else _snapshot_findings
+        findings = sorted(checks(root, config), key=lambda item: (item.path, item.code))
         status = int(bool(findings))
     except (OSError, RuntimeError, ValueError) as exc:
-        findings = [Finding(".", "check-error", str(exc), "check the Git working tree and layout configuration")]
+        findings = [Finding(".", "check-error", str(exc),
+                            "check the root directory, Git metadata and layout configuration")]
         status = 2
     if args.json:
         print(json.dumps({"ok": status == 0, "findings": [asdict(finding) for finding in findings]}))

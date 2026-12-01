@@ -1,22 +1,28 @@
-"""Exercise the layout gate against real Git working trees."""
+"""Exercise the layout gate against Git working trees and exported snapshots."""
 
 import json
+import os
 import sys
 
 from tests.test_repo_hygiene import ROOT, RepositoryTest
 
 
-class RepoLayoutTests(RepositoryTest):
-    def setUp(self):
-        super().setUp()
-        self.init_git()
+NO_GIT = {**os.environ, "PATH": ""}
 
-    def findings(self, *args, status=1):
-        result = self.gate("check_repo_layout", "--json", *args)
+
+class LayoutTest(RepositoryTest):
+    def findings(self, *args, status=1, env=None):
+        result = self.gate("check_repo_layout", "--json", *args, env=env)
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["ok"], status == 0)
         return {item["path"]: item["code"] for item in report["findings"]}
+
+
+class RepoLayoutTests(LayoutTest):
+    def setUp(self):
+        super().setUp()
+        self.init_git()
 
     def test_default_layout_allows_standard_entries_and_rejects_visible_root_clutter(self):
         self.write("docs/architecture.md", "")
@@ -165,3 +171,79 @@ class RepoLayoutTests(RepositoryTest):
         self.git("worktree", "add", "-b", "linked", worktree)
         result = self.gate("check_repo_layout", "--root", worktree, "--json")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class SnapshotLayoutTests(LayoutTest):
+    def test_checks_default_and_custom_layout_without_git(self):
+        self.write("AGENTS.md", "")
+        self.write("docs/architecture.md", "")
+        self.write("src/example.py", "")
+        for name in ("TODO.md", "IDEAS.md", "LEARNINGS.md"):
+            self.write(name, "local note\n")
+        (self.repo / "CLAUDE.md").symlink_to("AGENTS.md")
+        (self.repo / "src/docs").symlink_to("../docs")
+        (self.repo / "src/loop").symlink_to("loop")
+        self.assertEqual(self.findings(status=0, env=NO_GIT), {})
+
+        self.write("modules/example.py", "")
+        self.write("project.rules", "")
+        self.write_json("repo-layout.json", {
+            "allowed_top_dirs": ["docs", "src"],
+            "extra_top_dirs": ["modules"],
+            "allowed_top_files": ["AGENTS.md", "CLAUDE.md", "repo-layout.json"],
+            "extra_top_files": ["project.rules"],
+        })
+        self.assertEqual(self.findings(status=0, env=NO_GIT), {})
+
+    def test_reports_forbidden_entries_temp_paths_and_all_escaping_links_without_git(self):
+        self.write(".gitignore", "/tmp/\n/.tmp/\n/.task-tmp/\n/probe.py\n/src/cache/\n")
+        self.write("probe.py", "")
+        self.write("TODO.md", "")
+        self.write("IDEAS.md", "")
+        self.write("LEARNINGS.md", "")
+        self.write("local.log", "")
+        for name in ("tmp", ".tmp", ".task-tmp", "misc"):
+            (self.repo / name).mkdir()
+        self.write("src/cache/data", "")
+        self.write("src/deep/data", "")
+        outside = self.repo.parent / "external"
+        outside.mkdir()
+        (outside / "another-link").symlink_to(self.repo.parent / "missing")
+        (self.repo / "src/cache/link").symlink_to(outside)
+        (self.repo / "src/deep/link").symlink_to("../../../external")
+        (self.repo / "src/indirect").symlink_to("cache/link/another-link")
+        self.write_json("repo-layout.json", {
+            "extra_top_dirs": ["tmp", ".tmp", ".task-tmp"],
+            "extra_top_files": ["local.log"],
+            "forbidden_root_globs": ["TODO.md", "*.log"],
+            "allow_ignored_escaping_dirs": ["src/cache"],
+        })
+
+        self.assertEqual(self.findings(env=NO_GIT), {
+            ".task-tmp": "unisolated-local-path",
+            ".tmp": "unisolated-local-path",
+            "TODO.md": "forbidden-root-path",
+            "local.log": "forbidden-root-path",
+            "misc": "unregistered-root-entry",
+            "probe.py": "unregistered-root-entry",
+            "src/cache/link": "escaping-symlink",
+            "src/deep/link": "escaping-symlink",
+            "src/indirect": "escaping-symlink",
+            "tmp": "unisolated-local-path",
+        })
+
+    def test_rejects_invalid_dot_git_metadata(self):
+        metadata = self.write(".git", "invalid Git metadata\n")
+        self.assertEqual(self.findings(status=2), {".": "check-error"})
+        metadata.unlink()
+        metadata.mkdir()
+        self.assertEqual(self.findings(status=2), {".": "check-error"})
+        metadata.rmdir()
+        metadata.symlink_to("missing-git-dir")
+        self.assertEqual(self.findings(status=2), {".": "check-error"})
+
+    def test_requires_a_root_directory(self):
+        file = self.write("README.md", "")
+        for root in (file, self.repo / "missing"):
+            with self.subTest(root=root):
+                self.assertEqual(self.findings("--root", root, status=2, env=NO_GIT), {".": "check-error"})
