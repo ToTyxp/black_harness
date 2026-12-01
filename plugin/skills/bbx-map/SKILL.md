@@ -12,7 +12,7 @@ description: >-
    python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py atlas "<workspace>" --diagnose
    ```
 
-   兼容旧版诊断输出，按工作区实际路径核对 `docs/architecture.md`、根 `ARCHITECTURE.md` 和 `openspec/atlas.md` 的存在情况。
+   兼容旧版诊断输出，按工作区实际路径核对 `docs/architecture.md`、根 `ARCHITECTURE.md` 和 `openspec/atlas.md` 的存在情况。旧版仅识别根文件时，用诊断给出的真实拓扑和公开接口对照 `docs/architecture.md` 判断漂移。
 
 2. 若缺少 `docs/architecture.md`、存在上述旧文件、发现 `unmapped` 模块或失效条目，先说明拟同步的模块职责、接口和迁移清理范围，以不挂 `(Recommended)` 的提问等待用户明确确认。获准后直接在当前工作区原地同步精简的 `docs/architecture.md`（不建子工作区、不自动 `git commit`），迁入仍有效的职责边界，用实际公开入口校准接口表并清理失效登记。更新仓内引用后删除已迁移的旧根 `ARCHITECTURE.md` 和旧版 `openspec/atlas.md`，保持唯一现状架构宿主。地图无漂移时直接刷新。
 3. 对 `<workspace>` 强刷标签并渲染地图。

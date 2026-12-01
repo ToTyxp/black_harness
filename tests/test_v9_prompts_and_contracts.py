@@ -48,18 +48,31 @@ class V9PromptContractTests(unittest.TestCase):
         self.assertIsNotNone(match, f"Missing section {heading!r} in {PROMPTS[name]}")
         return match.group(1)
 
-    def test_prompts_drop_legacy_entry_points_and_envelopes(self):
-        legacy = (
-            "worktree.sh", "codex-bridge.sh", "直通档", "探路档",
-            "dispatch.json", "scope.json", "pending-approval.json", "exit 73", "exit 75", "exit 79",
-            "bbx.dispatch.v1", "bbx.receipt.v1", "stage-agile", "land-agile",
-        )
+    def test_prompt_source_titles_use_v9(self):
         for name, doc in self.docs.items():
             with self.subTest(prompt=PROMPTS[name]):
                 title = next((line for line in doc.splitlines() if line.startswith("# ")), "")
                 self.assertRegex(title, r"\bV9\.0\b")
                 self.assertNotRegex(title, r"\bV(?:7\.2|8\.0)\b")
+
+    def test_prompts_and_skills_drop_legacy_terms(self):
+        legacy = (
+            "worktree.sh", "codex-bridge.sh", "直通档", "探路档",
+            "dispatch.json", "scope.json", "pending-approval.json", "exit 73", "exit 75", "exit 79",
+            "bbx.dispatch.v1", "bbx.receipt.v1", "stage-agile", "land-agile",
+        )
+        docs = {PROMPTS[name]: doc for name, doc in self.docs.items()}
+        for path in sorted((PLUGIN / "skills").glob("*/SKILL.md")):
+            docs[str(path.relative_to(ROOT))] = path.read_text(encoding="utf-8")
+        for extra in ("docs/architecture.md", "ARCHITECTURE.md", "README.md"):
+            if (ROOT / extra).is_file():
+                docs[extra] = (ROOT / extra).read_text(encoding="utf-8")
+        docs.update({command["cmd"]: command["desc"] for command in defaults.SLASH_COMMANDS})
+
+        for source, doc in docs.items():
+            with self.subTest(source=source):
                 self.assertEqual([token for token in legacy if token in doc], [])
+                self.assertNotRegex(doc, r"(?i)`scan`|/bbx-panel\s+scan\b|巡检异常日志|\bscan\b")
 
     def test_loaded_prompt_titles_use_v9(self):
         for role, readonly, prompt in (
@@ -342,12 +355,17 @@ class V9PromptContractTests(unittest.TestCase):
         self.assertIn("Autopilot", panel)
         self.assertIn("/bbx-auto", panel)
 
-        docs = [panel, self.docs["charter"], self.docs["workflows"], *(cmd["desc"] for cmd in defaults.SLASH_COMMANDS)]
-        for extra in ("docs/architecture.md", "ARCHITECTURE.md", "README.md"):
-            if (ROOT / extra).is_file():
-                docs.append((ROOT / extra).read_text(encoding="utf-8"))
-        for doc in docs:
-            self.assertNotRegex(doc, r"`scan`|/bbx-panel\s+scan\b|巡检异常日志|\bscan\b")
+    def test_implicit_skills_use_frontmatter_without_slash_registration(self):
+        manifest = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
+        slash_commands = {command["cmd"] for command in defaults.SLASH_COMMANDS}
+        for name in ("bbx-doc-standard", "bbx-find-simplifications"):
+            with self.subTest(skill=name):
+                skill = (PLUGIN / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+                self.assertRegex(skill, rf"\A---\nname: {name}\ndescription: >-\n(?:  [^\n]+\n)+---\n")
+                self.assertNotIn(f"/{name}", skill)
+                self.assertNotIn(f"/{name}", slash_commands)
+                for prompt in manifest["suggestedPrompts"]:
+                    self.assertNotIn(name, prompt)
 
     def test_direct_edits_stay_in_workspace_and_reserve_child_wt_for_codex_squads(self):
         intro = self.docs["workflows"].partition("\n## 1. ")[0]
