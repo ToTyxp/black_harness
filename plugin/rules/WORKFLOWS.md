@@ -72,10 +72,12 @@ python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py update-spec <r
    ```text
    python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py land-batch <repo> <run_id> --cleanup
    ```
-2. 在子工作区审全局 diff，用 `git diff --name-status <base>..HEAD` 检查顶层模块和公开入口。如有变化，局部更新 `README.md`、`ARCHITECTURE.md`。清理重复守卫、解析器、废弃代码和无用胶水，检查 `git status` 以拦住临时文件、大资产和密钥。按变更面做相称验收。影响面决定验收范围，仓库门禁决定执行方式。在最终子分支 HEAD 验收，同时符合多档判据时选覆盖范围最大的一档。
+2. 在子工作区审全局 diff，用 `git diff --name-status <base>..HEAD` 检查顶层模块和公开入口。如有变化，局部更新 `README.md`、`docs/architecture.md`。清理重复守卫、解析器、废弃代码和无用胶水，检查 `git status` 以拦住临时文件、大资产和密钥。按变更面做相称验收。影响面决定验收范围，仓库门禁决定执行方式。在最终子分支 HEAD 验收，同时符合多档判据时选覆盖范围最大的一档。
    - **第一档（局部 / 增量验收）**。局部改动且未触及跨子域契约时，单切片或多切片合流均优先运行仓库自带的增量门禁或变更相关测试，以及相关类型检查、构建和适用的 E2E。若为单切片且合流后 HEAD 未再改动，可沿用宿主刚通过且仍适用的切片验测结果。
    - **第二档（受影响子域验收）**。业务域内共享契约、模块间接口、跨模块调用、公共目录或守卫模块的改动，能界定实际调用方和受影响测试时归本档。仅运行受影响子域与上游调用方的相关单测、类型检查、门禁、构建和适用的 E2E。
    - **第三档（全仓验收）**。仅在改动全局依赖或锁文件、构建或工具链配置、测试框架配置、核心运行时基础设施，或影响面无法按模块或调用方收敛时，运行全仓单测、门禁、构建和适用的 E2E。即使仓库提供增量门禁，也须升级到全仓覆盖。
+
+   仓库有自有 Makefile 门禁时，用 `make check-fast` 做纯文件树预检，再按第一、二档补跑受影响的检查。第三档走 `make check`，覆盖快档、历史棘轮和测试，再补齐仓库要求且该目标未覆盖的验收项。门禁或历史基线本身变更时也运行 `make check`。未配置这些目标的仓库使用现有入口。工兵以冻结的 `verify_cmd` 为验测上限。
 
    高风险批次加一次整批 `bbx.py review`。整批基线通过验收后，审查修正或后续局部补丁只重跑本次修补的增量 diff 所影响的测试。核对主干漂移，以通过验收的子分支 HEAD 为 `verified_sha`。
 3. 先在聊天正文直白总结本轮改动、清理内容和实测结果，再请用户确认 `verified_sha`。获批后纯快进合回 `main`。
@@ -83,6 +85,8 @@ python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py update-spec <r
    python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py merge-main <repo> feat/<slug> <verified_sha> --cleanup
    ```
    收口期间主干不加锁。合回前须确保主工作树可快进：若因其他窗口未提交改动触发 `DIRTY_OR_MOVED_WORKTREE`，保留现场等对方收尾后重试同一 `verified_sha`（勿用 `git add` 硬清）；仅当主干提交实际推进发生分叉或快进被拒时，在已合流的子工作区 `git rebase main`，解决冲突后按更新后的变更面（含与主干新提交的重叠影响）在最终 HEAD 重跑相称验收，重新核对主干漂移，再总结并请用户确认新的 `verified_sha`。
+
+   快进成功后，若运行时报告主干减法巡检到期（默认距上次巡检累计满 10 个提交），在收尾追加一行减法到期提示，有对应本次主干 SHA 的离线报告时附路径。正常完成交付，派工仍凭用户授权。双轨规则见 `REPO_HYGIENE.md`。
 
 ## 5. 计划核验与代码审查
 
@@ -99,4 +103,4 @@ python3 -B ~/.gemini/config/plugins/codex-blackbox/runtime/bbx.py review <repo> 
 
 ## 6. 旧仓地图升级
 
-`/bbx-map` 先用 `bbx.py atlas "<workspace>" --diagnose` 核对真实代码拓扑、公开接口和文档漂移。缺少 `ARCHITECTURE.md`、有旧版 `openspec/atlas.md`、`unmapped` 模块或失效登记时，说明拟改内容并以不挂 `(Recommended)` 的提问等待用户明确确认；获准后直接在当前工作区原地同步精简的 `ARCHITECTURE.md`（不建子工作区、不自动提交），再用 `bbx.py atlas "<workspace>" --refresh` 强刷标签并用 `bbx_ctl.py render-ui` 内嵌展示地图。
+`/bbx-map` 先用 `bbx.py atlas "<workspace>" --diagnose` 核对真实代码拓扑、公开接口和文档漂移。缺少 `docs/architecture.md`、有旧根 `ARCHITECTURE.md` 或旧版 `openspec/atlas.md`、发现 `unmapped` 模块或失效登记时，说明拟改内容并以不挂 `(Recommended)` 的提问等待用户明确确认。获准后直接在当前工作区原地同步精简的 `docs/architecture.md`（不建子工作区、不自动提交），迁入仍有效的条目、更新引用并清理被替代的旧文件。再用 `bbx.py atlas "<workspace>" --refresh` 强刷标签并用 `bbx_ctl.py render-ui` 内嵌展示地图。

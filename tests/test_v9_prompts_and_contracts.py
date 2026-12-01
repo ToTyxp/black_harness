@@ -224,7 +224,7 @@ class V9PromptContractTests(unittest.TestCase):
                 "`plan-audit`", "只读计划核验", "`reviewer`", "一次性隔离副本", "盒内子代理",
                 "--model <astra|sol|model>", "Issue 卡片", "Horizon Tradeoffs",
             )),
-            ("6. ", ("/bbx-map", "ARCHITECTURE.md", "--diagnose", "--refresh")),
+            ("6. ", ("/bbx-map", "docs/architecture.md", "--diagnose", "--refresh")),
         ):
             with self.subTest(section=section):
                 for token in tokens:
@@ -327,9 +327,11 @@ class V9PromptContractTests(unittest.TestCase):
         self.assertGreaterEqual(len(steps), 4)
         diagnose_step, approval_step, refresh_step, display_step = steps[:4]
         self.assertIn(diagnose, command_examples(diagnose_step))
+        self.assertIn("兼容旧版诊断输出", diagnose_step)
         self.assertRegex(
-            approval_step, r"`\(Recommended\)`[^\n]*(?:等|待)用户[^\n]*(?:确认|批准)[^\n]*`ARCHITECTURE\.md`",
+            approval_step, r"`\(Recommended\)`[^\n]*(?:等|待)用户[^\n]*(?:确认|批准)[^\n]*`docs/architecture\.md`",
         )
+        self.assertIn("删除已迁移的旧根 `ARCHITECTURE.md`", approval_step)
         examples = command_examples(refresh_step)
         self.assertIn(refresh, examples)
         self.assertIn("bbx_ctl.py render-ui", examples)
@@ -341,7 +343,7 @@ class V9PromptContractTests(unittest.TestCase):
         self.assertIn("/bbx-auto", panel)
 
         docs = [panel, self.docs["charter"], self.docs["workflows"], *(cmd["desc"] for cmd in defaults.SLASH_COMMANDS)]
-        for extra in ("ARCHITECTURE.md", "README.md"):
+        for extra in ("docs/architecture.md", "ARCHITECTURE.md", "README.md"):
             if (ROOT / extra).is_file():
                 docs.append((ROOT / extra).read_text(encoding="utf-8"))
         for doc in docs:
@@ -360,7 +362,7 @@ class V9PromptContractTests(unittest.TestCase):
             self.section("workflows", "4. "),
             r"`DIRTY_OR_MOVED_WORKTREE`[^\n]+保留现场[^\n]+重试同一\s*`verified_sha`",
         )
-        self.assertIn("当前工作区原地同步精简的 `ARCHITECTURE.md`", self.section("workflows", "6. "))
+        self.assertIn("当前工作区原地同步精简的 `docs/architecture.md`", self.section("workflows", "6. "))
 
     def test_lead_recovers_from_status_and_reports_staged_truth(self):
         lead = self.docs["lead"]
