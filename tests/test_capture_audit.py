@@ -32,6 +32,15 @@ CODE_REVIEWER = "Code reviewer fixture prompt"
 
 
 class TranscriptCommandTests(unittest.TestCase):
+    def test_full_make_check_counts_as_verification(self):
+        tool = {"cwd": "/source", "host_cwd": True}
+        for command in ("make check", "make -C subdir -j check", "make check-fast check", "make test"):
+            with self.subTest(command=command):
+                self.assertEqual(operations({**tool, "command": command}), [("verify_sha", {})])
+        for command in ("make check-fast", "make -C check check-fast", "make -f check", "npm run check"):
+            with self.subTest(command=command):
+                self.assertEqual(operations({**tool, "command": command}), [])
+
     def test_reads_v9_run_options_and_rejects_unknown_flags(self):
         tool = {"cwd": "/source", "command": "python3 -B /plugin/bbx.py run project batch docs "
                 "--backend=codex --continue --expect-round r1 --auto-stage"}

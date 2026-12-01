@@ -44,9 +44,28 @@ def operations(tool):
             program.startswith("python") and any(PurePosixPath(word).name in
                 {"unittest", "pytest", "verify_module.py"} for word in args)
         ) or (program in {"make", "npm", "pnpm", "yarn", "cargo", "go", "uv"} and "test" in args)
+        if program == "make":
+            is_test |= _has_make_check(args)
         if is_test:
             operations.append(("verify_sha", {}))
     return operations
+
+
+def _has_make_check(args):
+    operands = iter(args)
+    for word in operands:
+        if word == "--":
+            return "check" in operands
+        if word in {"-C", "--directory", "-f", "--file", "--makefile", "-I", "--include-dir",
+                    "-o", "--old-file", "--assume-old", "-W", "--what-if", "--new-file", "--assume-new",
+                    "-E", "--eval", "-O", "--output-sync", "-j", "--jobs", "-l", "--load-average",
+                    "--max-load"}:
+            # These four options have optional arguments, which cannot be the check target.
+            if word not in {"-O", "--output-sync", "-j", "--jobs", "-l", "--load-average", "--max-load"}:
+                next(operands, None)
+        elif word == "check":
+            return True
+    return False
 
 
 def bbx_command(command):
