@@ -1,6 +1,6 @@
 # AGENTS.md — BBX V10 四层黑盒协同工程军规
 
-立项新功能前必读 [docs/philosophy.md](docs/philosophy.md)；改动模块边界或公开契约前必读 [docs/architecture.md](docs/architecture.md)；设计取舍归 [.agents/notes/](.agents/notes/)；逃逸事故复盘归 [docs/postmortem/](docs/postmortem/)。`CLAUDE.md` 为指向本文件的相对软链，只编辑本文件。
+立项新功能前必读 [docs/philosophy.md](docs/philosophy.md)；改动模块边界或公开契约前必读 [docs/architecture.md](docs/architecture.md)；设计取舍归 [.agents/notes/](.agents/notes/)；逃逸事故复盘归 [docs/postmortem/](docs/postmortem/)。
 
 ## 四层单向拓扑与 4 条生死法则（N02 §2.4）
 

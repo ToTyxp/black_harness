@@ -11,7 +11,7 @@ BBX V10 采用 **「顶层总装 `assembly/` + 契约接缝 `contracts/` + 隔�
 
 ## 目录速查
 
-- [AGENTS.md](AGENTS.md)（软链 `CLAUDE.md`）：常驻四层工程军规、跨盒导入红线与门禁命令
+- [AGENTS.md](AGENTS.md)：常驻四层工程军规、跨盒导入红线与门禁命令
 - [docs/philosophy.md](docs/philosophy.md) · [docs/architecture.md](docs/architecture.md)：立项克制设计哲学、全局数据流、黑盒职责边界表与安全红线
 - [.agents/notes/](.agents/notes/) · [docs/postmortem/](docs/postmortem/)：演进决策账本与逃逸事故复盘
 - `vocab/` · `contracts/`：跨盒强类型 ID、领域异常 `BbxError` 及五份能力与账本契约 IR

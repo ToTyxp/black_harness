@@ -11,7 +11,7 @@ description: 用户要求整理仓库、初始化仓管、归档决策或把事�
 
 | 路径 | 归属 | 内容 |
 | --- | --- | --- |
-| `AGENTS.md` 与 `CLAUDE.md` | Git，智能体入口 | 薄根 `AGENTS.md` 只放全仓长期红线、门禁入口和权威文档链接。`CLAUDE.md` 用指向 `AGENTS.md` 的相对软链共享规则。 |
+| `AGENTS.md` | Git，智能体入口 | 薄根 `AGENTS.md` 只放全仓长期红线、门禁入口和权威文档链接。 |
 | `README.md` | Git，对外门面 | ≤100 行，说明用途、快速开始与公开入口。 |
 | `docs/architecture.md` | Git，唯一现状架构宿主 | ≤120 行，含高层简图、四列黑盒职责表（模块 ID、一句话只管什么、明确不管什么、上游 -> 下游）和 3~5 条全局红线。链接实现入口，省略行号级实现细节。 |
 | `.agents/notes/{proposed,implemented,rejected,archived}/{class}/` | Git，提案与决策史 | 保留提案、采纳或拒绝的理由、约束、证据及后续归档。 |

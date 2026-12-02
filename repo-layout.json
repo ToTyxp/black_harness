@@ -3,7 +3,6 @@
   "allowed_top_files": [
     ".gitignore",
     "AGENTS.md",
-    "CLAUDE.md",
     "Makefile",
     "README.md",
     "doc-budgets.json",
