@@ -11,6 +11,10 @@
     "max_lines": 120,
     "max_words": 2800
   },
+  "docs/philosophy.md": {
+    "max_lines": 80,
+    "max_words": 1700
+  },
   ".agents/notes/README.md": {
     "max_lines": 40,
     "max_words": 650

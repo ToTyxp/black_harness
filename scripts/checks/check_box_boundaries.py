@@ -173,6 +173,19 @@ def scan_repository(root: Path) -> list[Finding]:
                                 )
                                 continue
 
+                        if top == "boxes" and second == "posthoc_steward":
+                            allowed_steward_importers = {"assembly/steward_cli.py", "assembly/build_release.py"}
+                            if not (layer == "boxes" and box_name == "posthoc_steward") and rel_posix not in allowed_steward_importers:
+                                findings.append(
+                                    Finding(
+                                        rel_posix,
+                                        lineno,
+                                        f"post-hoc box {mod!r} must stay decoupled from main runtime and other boxes",
+                                        "import boxes.posthoc_steward only inside assembly/steward_cli.py or assembly/build_release.py",
+                                    )
+                                )
+                                continue
+
                         if layer == "vocab":
                             if top not in STDLIB_MODULES and top != "vocab":
                                 findings.append(

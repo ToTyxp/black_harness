@@ -72,6 +72,19 @@ class LedgerStatsSummary:
     cache_hit_rate: Optional[float] = None
 
 
+@dataclass(frozen=True)
+class SessionPointerRecord:
+    event_id: str
+    ts: str
+    repo_hash: str
+    action: str
+    workspace: str
+    repo: str
+    conversation_id: str
+    transcript_path: str
+    artifact_dir: str = ""
+
+
 class FactLedgerPort(Protocol):
     """Owns 0700/0600 events/*.jsonl persistence and path-free outbound allowlist projection."""
 
@@ -87,5 +100,13 @@ class FactLedgerPort(Protocol):
         since_cursor: str = "",
         limit: int = 200,
     ) -> Tuple[Tuple[Mapping[str, Any], ...], str]: ...
+
+    def read_local_session_pointers(
+        self,
+        *,
+        repo_hash: str = "",
+         since_cursor: str = "",
+        limit: int = 200,
+    ) -> Tuple[Tuple[SessionPointerRecord, ...], str]: ...
 
     def prune_expired(self, *, retention_days: int = 30) -> int: ...

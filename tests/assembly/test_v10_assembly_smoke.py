@@ -694,6 +694,8 @@ class AssemblySmokeTests(unittest.TestCase):
             capture_output=True,
         )
         self.assertTrue((p_dir / "bbx-runtime/bin/bbx").is_file())
+        self.assertFalse((p_dir / "bbx-steward").exists())
+        self.assertTrue((c2 / "releases-rel/current/bbx-steward/bin/bbx-steward").is_file())
         self.assertFalse((la_dir / "com.gemini-codex.triage-mailer.plist").exists())
 
         # Failing post-swap smoke check rolls back pointer to previous state!

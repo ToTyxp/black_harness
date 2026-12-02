@@ -54,7 +54,10 @@ class CleanroomFenceTests(unittest.TestCase):
             )
             (root / "boxes/beta/other.py").write_text("FLAG = '--backend'\n", encoding="utf-8")
             (root / "boxes/conductor/bad.py").write_text("X = 1\n", encoding="utf-8")
-            (root / "assembly/main.py").write_text("import sys\n", encoding="utf-8")
+            (root / "boxes/posthoc_steward").mkdir(parents=True)
+            (root / "boxes/posthoc_steward/mod.py").write_text("Z = 1\n", encoding="utf-8")
+            (root / "assembly/main.py").write_text("import sys\nfrom boxes.posthoc_steward import mod\n", encoding="utf-8")
+            (root / "assembly/steward_cli.py").write_text("from boxes.posthoc_steward import mod\n", encoding="utf-8")
 
             boundary_issues = check_box_boundaries.scan_repository(root)
             messages = "\n".join(item.invariant for item in boundary_issues)
@@ -62,6 +65,9 @@ class CleanroomFenceTests(unittest.TestCase):
             self.assertIn("contracts/ cannot import 'boxes.alpha'", messages)
             self.assertIn("box 'alpha' cannot import 'boxes.beta'", messages)
             self.assertIn("legacy --backend flag is forbidden", messages)
+            self.assertIn("post-hoc box 'boxes.posthoc_steward' must stay decoupled", messages)
+            offending_files = {item.file for item in boundary_issues if "posthoc_steward" in item.invariant}
+            self.assertEqual(offending_files, {"assembly/main.py"})
 
             ssot_issues = list(
                 check_guard_ssot.findings("boxes/alpha/impl.py", (root / "boxes/alpha/impl.py").read_text())

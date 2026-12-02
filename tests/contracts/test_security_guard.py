@@ -279,6 +279,7 @@ class SecurityGuardContractTests(unittest.TestCase):
         roots = self.guard.worker_seatbelt_denied_paths(config, home=self.home)
         self.assertIsInstance(roots, frozenset)
         self.assertIn(str(config), roots)
+        self.assertIn(str(self.home / ".local/state/bbx"), roots)
         for root in (*CREDENTIAL_ROOTS, *CODEX_SENSITIVE_PATHS):
             self.assertIn(str(self.home / root.removeprefix("~/")), roots)
         self.assertEqual(RELEASE_RULE_FILES, ("GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md"))

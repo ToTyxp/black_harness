@@ -136,6 +136,59 @@ class FactLedgerTests(unittest.TestCase):
         self.assertTrue(symlink.is_symlink())
         self.assertTrue(unrelated.exists())
 
+    def test_read_local_session_pointers_filters_by_action_and_repo_hash_cursor(self):
+        ws_a = "/workspace/repo-a"
+        ws_b = "/workspace/repo-b"
+        self.ledger.append_event(FactEventInput("bbx_cli", "probe", 0, workspace=ws_a, repo=ws_a))
+        e1 = self.ledger.append_event(
+            FactEventInput(
+                "runtime_hook",
+                "stop_check",
+                0,
+                workspace=ws_a,
+                repo=ws_a,
+                conversation_id="conv-1",
+                transcript_path="/brain/conv-1/.system_generated/logs/transcript.jsonl",
+                raw_diag="/brain/conv-1",
+                preflight_event_id="plan_sess_conv-1",
+            )
+        )
+        self.ledger.append_event(
+            FactEventInput(
+                "runtime_hook",
+                "stop_check",
+                0,
+                workspace=ws_b,
+                repo=ws_b,
+                conversation_id="conv-2",
+                transcript_path="/brain/conv-2/.system_generated/logs/transcript.jsonl",
+                raw_diag="/brain/conv-2",
+                preflight_event_id="plan_sess_conv-2",
+            )
+        )
+        e3 = self.ledger.append_event(
+            FactEventInput(
+                "runtime_hook",
+                "merge_main",
+                0,
+                workspace=ws_a,
+                repo=ws_a,
+                conversation_id="conv-1",
+                transcript_path="/brain/conv-1/.system_generated/logs/transcript.jsonl",
+                raw_diag="/brain/conv-1",
+                preflight_event_id="merge_sess_conv-1_abcdef123456",
+            )
+        )
+        all_ptrs, cur1 = self.ledger.read_local_session_pointers(limit=2)
+        self.assertEqual([p.conversation_id for p in all_ptrs], ["conv-1", "conv-2"])
+        self.assertEqual(all_ptrs[0].event_id, e1)
+        self.assertEqual(all_ptrs[0].artifact_dir, "/brain/conv-1")
+        rest_ptrs, cur2 = self.ledger.read_local_session_pointers(since_cursor=cur1)
+        self.assertEqual([p.event_id for p in rest_ptrs], [e3])
+        self.assertEqual(self.ledger.read_local_session_pointers(since_cursor=cur2), ((), cur2))
+        filtered, _ = self.ledger.read_local_session_pointers(repo_hash=all_ptrs[0].repo_hash)
+        self.assertEqual([p.event_id for p in filtered], [e1, e3])
+
 
 if __name__ == "__main__":
     unittest.main()

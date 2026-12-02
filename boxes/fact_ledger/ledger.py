@@ -1,5 +1,7 @@
 """Append, query and retain local facts through the ledger port."""
 
+from __future__ import annotations
+
 from collections import deque
 from collections.abc import Iterator, Mapping
 from datetime import datetime, timedelta, timezone
@@ -10,7 +12,13 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from contracts.ledger_contract import FactEventInput, LedgerStatsSummary, VALID_ACTIONS, VALID_COMPONENTS
+from contracts.ledger_contract import (
+    FactEventInput,
+    LedgerStatsSummary,
+    SessionPointerRecord,
+    VALID_ACTIONS,
+    VALID_COMPONENTS,
+)
 from vocab import EventId
 
 from .projection import anomaly_code, enum_value, to_outbound_allowlist_record
@@ -157,6 +165,68 @@ class FactLedger:
                             records.append(to_outbound_allowlist_record(record))
                             if len(records) == limit:
                                 break
+                if len(records) == limit:
+                    break
+        cursor = json.dumps(next_offsets, sort_keys=True, separators=(",", ":")) if next_offsets else ""
+        return tuple(records), cursor
+
+    def read_local_session_pointers(
+        self,
+        *,
+        repo_hash: str = "",
+        since_cursor: str = "",
+        limit: int = 200,
+    ) -> tuple[tuple[SessionPointerRecord, ...], str]:
+        """Advance an opaque per-day cursor over local stop_check and merge_main session pointers."""
+        if limit <= 0:
+            return (), since_cursor
+        offsets = _offsets(since_cursor)
+        records: list[SessionPointerRecord] = []
+        with locked_events(self._log_dir) as dir_fd:
+            if dir_fd is None:
+                return (), ""
+            files = list(daily_files(dir_fd))
+            next_offsets = {name: offsets[name] for name, _ in files if name in offsets}
+            for name, _ in files:
+                with open_regular(dir_fd, name) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
+                    start = seek_record_boundary(stream, offsets.get(name, 0))
+                    if start == 0:
+                        next_offsets.pop(name, None)
+                    for offset, record in read_records(stream):
+                        next_offsets[name] = offset
+                        if record is None:
+                            continue
+                        action = record.get("action")
+                        if action not in {"stop_check", "merge_main"}:
+                            continue
+                        rec_hash = str(record.get("repo_hash") or "unknown")
+                        if repo_hash and rec_hash != repo_hash:
+                            continue
+                        local = record.get("local_only")
+                        if not isinstance(local, dict):
+                            continue
+                        conv_id = local.get("conversation_id")
+                        if type(conv_id) is not str or not conv_id.strip():
+                            continue
+                        t_path = local.get("transcript_path")
+                        raw_diag = local.get("raw_diag")
+                        ws = local.get("workspace")
+                        rp = local.get("repo")
+                        records.append(
+                            SessionPointerRecord(
+                                event_id=str(record.get("event_id") or ""),
+                                ts=str(record.get("ts") or ""),
+                                repo_hash=rec_hash,
+                                action=str(action),
+                                workspace=ws if type(ws) is str else "",
+                                repo=rp if type(rp) is str else "",
+                                conversation_id=conv_id.strip(),
+                                transcript_path=t_path if type(t_path) is str else "",
+                                artifact_dir=raw_diag if type(raw_diag) is str else "",
+                            )
+                        )
+                        if len(records) == limit:
+                            break
                 if len(records) == limit:
                     break
         cursor = json.dumps(next_offsets, sort_keys=True, separators=(",", ":")) if next_offsets else ""

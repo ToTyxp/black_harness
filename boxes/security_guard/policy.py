@@ -20,7 +20,7 @@ CODEX_SENSITIVE_PATHS = ("~/.codex/.env", "~/.codex/config.toml", "~/.codex/prox
 
 _CREDENTIAL_NAMES = frozenset({"auth.json", ".netrc"})
 RUNS_ROOT = "~/.gemini-codex-runs"
-_WORKER_ROOTS = ("~/.codex", "~/.gemini/antigravity", "~/.config/bbx-runtime", RUNS_ROOT + "/logs")
+_WORKER_ROOTS = ("~/.codex", "~/.gemini/antigravity", "~/.config/bbx-runtime", "~/.local/state/bbx", RUNS_ROOT + "/logs")
 
 _LOCK_PATH = r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s\]"']+)"""
 _LOCK = re.compile(

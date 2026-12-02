@@ -19,7 +19,6 @@ ROOT = Path(__file__).resolve().parents[2]
 CONDUCTOR = ROOT / "boxes/conductor"
 OBSERVER = ROOT / "boxes/observer_ui"
 SIDECAR = OBSERVER / "sidecars/bbx_observer"
-PATROL = ROOT / "boxes/exp_patrol"
 RUNTIME = "~/.gemini/config/plugins/bbx-runtime/bin/bbx"
 
 
@@ -207,129 +206,6 @@ assert.deepEqual(status, { ok: true, status: { runs: [], merges: [], events: [] 
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(_snapshot(repo), before)
             self.assertFalse((root / "missing").exists())
-
-
-class PatrolTests(unittest.TestCase):
-    def test_storage_identity_coverage_quotas_and_recovery(self):
-        store_api = runpy.run_path(str(PATROL / "patrol_store.py"))
-        Store, StoreError = store_api["PatrolStore"], store_api["PatrolStoreError"]
-        fingerprint = store_api["stable_fingerprint"]
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo, logs = root / "repo", root / "state"
-            repo.mkdir()
-            now = datetime(2026, 1, 1, tzinfo=timezone.utc)
-            store = Store(repo, log_dir=logs, max_issues_per_run=1, max_open_drafts=1, clock=lambda: now)
-            self.assertIsNone(store.read_run("trial"))
-            self.assertEqual(store.read_issues(), [])
-            self.assertEqual(store.coverage_frontier(), {})
-            self.assertFalse(logs.exists())
-            with self.assertRaises(StoreError):
-                Store(repo, log_dir=repo / "state")
-            with self.assertRaises(StoreError):
-                fingerprint("../outside", "", "contract", "rule")
-
-            store.record_run("trial", {"status": "STARTED"})
-            journal = store.root / "events.jsonl"
-            with journal.open("ab") as stream:
-                stream.write(b'{"run_id": "torn"}')
-            self.assertEqual(store.read_run("trial")["status"], "STARTED")
-            store.record_run("trial", {"status": "COMPLETED"})
-            self.assertEqual(len(journal.read_text().splitlines()), 2)
-            observation = {"target": "src/api.py", "input_class": "empty", "oid": "a" * 40,
-                           "result": "PASS", "host_receipt_digest": "b" * 64}
-            with self.assertRaises(StoreError):
-                store.record_coverage({**observation, "host_receipt_digest": "invalid"})
-            store.record_coverage(observation)
-            later = store.record_coverage({**observation, "result": "FAIL"})
-            self.assertEqual(store.coverage_frontier(), {("src/api.py", "empty", "a" * 40): later})
-
-            finding = {"norm_rel_path": "src/api.py", "symbol_or_route": "GET /demo", "kind": "contract",
-                       "stable_rule_id": "response-shape", "target_content_hash": "a" * 40,
-                       "title": "Wrong response shape", "summary": "The response has no data key."}
-            created = store.add_draft("trial", finding)
-            self.assertEqual(created["outcome"], "created")
-            issue = created["issue"]
-            self.assertEqual(issue["fingerprint"], fingerprint("src/./api.py", "GET /demo", "contract", "response-shape"))
-            repeat = store.add_draft("other", {**finding, "target_content_hash": "c" * 40})
-            self.assertEqual((repeat["outcome"], repeat["issue"]["seen_count"]), ("seen", 2))
-            other = {**finding, "stable_rule_id": "different"}
-            self.assertEqual(store.add_draft("other", other)["outcome"], "max_open_drafts")
-            store.set_issue_status(issue["issue_id"], "CLOSED")
-            self.assertEqual(store.add_draft("trial", other)["outcome"], "max_issues_per_run")
-            key = {field: finding[field] for field in ("stable_rule_id", "norm_rel_path", "target_content_hash")}
-            store.add_suppression(**key, ttl_days=2)
-            self.assertEqual(store.add_draft("other", finding)["outcome"], "suppressed")
-            self.assertFalse(store.is_suppressed(**{**key, "target_content_hash": "c" * 40}))
-            now += timedelta(days=2)
-            self.assertFalse(store.is_suppressed(**key))
-
-            projection = store.root / "runs/trial.json"
-            projection.unlink()
-            state = store.recover()
-            self.assertEqual(state, {"run_ids": ["trial"], "coverage_count": 1, "open_drafts": 0})
-            self.assertEqual(json.loads(projection.read_text()), store.read_run("trial"))
-            draft = store.root / "basket/drafts" / f"{issue['issue_id']}.md"
-            self.assertIn("Status: CLOSED", draft.read_text())
-            self.assertEqual(list(repo.iterdir()), [])
-
-    def test_cli_invokes_readonly_exec_for_explorer_and_skeptic(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo, logs = root / "repo", root / "patrol-data"
-            repo.mkdir()
-            (repo / "api.py").write_text("def handler():\n    return {}\n")
-            _git(repo, "init", "-q")
-            _git(repo, "add", "api.py")
-            _git(repo, "-c", "user.name=Contract", "-c", "user.email=contract@example.invalid",
-                 "commit", "-qm", "fixture")
-            oid = _git(repo, "rev-parse", "HEAD")
-            fake = root / "fake bbx"
-            fake.write_text("""#!/usr/bin/env python3
-from pathlib import Path
-import json
-import sys
-
-_, command, repo, *args = sys.argv
-assert command == "exec"
-flags = dict(zip(args[::2], args[1::2]))
-assert set(flags) == {"--sandbox", "--instructions", "--prompt", "--out"}
-assert flags["--sandbox"] == "readonly"
-request = json.loads(Path(flags["--prompt"]).read_text())
-assert len(request["pinned_oid"]) in (40, 64)
-assert request["focus"] == "empty response"
-template = Path(flags["--instructions"])
-assert template.is_file()
-if template.name == "PATROL_EXPLORER_PROMPT.md":
-    result = {"candidates": [{
-        "norm_rel_path": "api.py", "symbol_or_route": "handler", "kind": "contract",
-        "stable_rule_id": "body", "title": "Missing response", "summary": "No data key",
-        "evidence": "handler returns an empty object",
-    }]}
-else:
-    assert template.name == "PATROL_SKEPTIC_PROMPT.md"
-    fp, candidate = next(iter(request["candidates"].items()))
-    assert len(candidate["target_content_hash"]) in (40, 64)
-    result = {"verdicts": [{"fingerprint": fp, "verdict": "confirmed", "evidence": "No other return path"}]}
-Path(flags["--out"]).write_text(json.dumps(result))
-""")
-            fake.chmod(0o700)
-            before = _snapshot(repo)
-            command = [sys.executable, "-B", str(PATROL / "patrol_cli.py"), str(repo), "--log-dir", str(logs)]
-            env = {**os.environ, "BBX_RUNTIME_BIN": str(fake)}
-            result = subprocess.run(
-                [*command, "run", "--focus", "empty response"], env=env, check=True,
-                capture_output=True, text=True, timeout=20,
-            )
-            run = json.loads(result.stdout)
-            self.assertEqual((run["status"], run["pinned_oid"]), ("COMPLETED", oid))
-            result = subprocess.run(
-                [*command, "list"], env=env, check=True, capture_output=True, text=True, timeout=10,
-            )
-            issues = json.loads(result.stdout)["issues"]
-            self.assertEqual([issue["issue_id"] for issue in issues], run["issue_ids"])
-            self.assertEqual([issue["title"] for issue in issues], ["Missing response"])
-            self.assertEqual(_snapshot(repo), before)
 
 
 if __name__ == "__main__":

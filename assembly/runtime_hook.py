@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -21,6 +22,9 @@ HookEvent = Literal["PreToolUse", "PostToolUse", "Stop"]
 
 _COMMAND_OUTPUT_MARKER_RE = re.compile(r"(?:^|\r?\n)Command output:\r?\n", re.MULTILINE)
 _EXIT_CODE_RE = re.compile(r"(?:^|\r?\n)Command exited with code (-?\d+)\.", re.MULTILINE)
+_SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_PLAN_SLASH_RE = re.compile(r"(?:^|\s)/(?:grill-me|plan|bbx-plan-max)\b")
+_NON_PLAN_ARTIFACTS = frozenset({"walkthrough.md", "task.md"})
 
 
 def unwrap_host_command_output(raw: str) -> tuple[str, int | None]:
@@ -58,18 +62,57 @@ def _opt_str(payload: Mapping[str, Any], key: str) -> str:
 
 
 def _extract_workspace(payload: Mapping[str, Any], *, strict: bool = False) -> str:
-    workspaces = payload.get("workspaces")
-    if workspaces is not None:
-        if not isinstance(workspaces, list) or any(type(item) is not str for item in workspaces):
-            if strict:
-                raise ValueError("Field 'workspaces' must be a list of strings")
-            return ""
-        if workspaces:
-            return workspaces[0]
+    for list_key in ("workspacePaths", "workspaces"):
+        workspaces = payload.get(list_key)
+        if workspaces is not None:
+            if not isinstance(workspaces, list) or any(type(item) is not str for item in workspaces):
+                if strict:
+                    raise ValueError(f"Field {list_key!r} must be a list of strings")
+                continue
+            if workspaces:
+                return workspaces[0]
     if strict:
         return _opt_str(payload, "workspace")
     ws = payload.get("workspace")
     return ws if type(ws) is str else ""
+
+
+def _canon_path_if_exists(raw: str) -> str:
+    if not raw:
+        return ""
+    try:
+        return os.path.realpath(raw) if os.path.exists(raw) else raw
+    except OSError:
+        return raw
+
+
+def _infer_artifact_dir(payload: Mapping[str, Any], conv_id: str, transcript_path: str) -> str:
+    explicit = payload.get("artifactDirectoryPath")
+    if type(explicit) is str and explicit.strip():
+        return explicit.strip()
+    if transcript_path:
+        t_obj = Path(transcript_path)
+        if len(t_obj.parts) >= 4 and t_obj.parts[-3:-1] == (".system_generated", "logs"):
+            return str(t_obj.parents[2])
+    if conv_id and _SAFE_CONV_ID_RE.fullmatch(conv_id):
+        candidate = Path.home() / ".gemini" / "antigravity" / "brain" / conv_id
+        if candidate.is_dir() and not candidate.is_symlink():
+            return str(candidate)
+    return ""
+
+
+def _has_plan_artifact(artifact_dir: str) -> bool:
+    if not artifact_dir or os.path.islink(artifact_dir) or not os.path.isdir(artifact_dir):
+        return False
+    try:
+        with os.scandir(artifact_dir) as entries:
+            for entry in entries:
+                lower = entry.name.lower()
+                if lower.endswith(".md") and lower not in _NON_PLAN_ARTIFACTS and entry.is_file(follow_symlinks=False):
+                    return True
+    except OSError:
+        return False
+    return False
 
 
 def _build_host_request(payload: Mapping[str, Any]) -> HostToolRequest:
@@ -128,6 +171,7 @@ def handle_pre_tool_use(raw_stdin: str, rt: RuntimeContainer) -> dict[str, Any]:
         return {"decision": "deny", "reason": f"HOOK_FAIL_CLOSED: {exc}"}
 
     verdict = rt.guard.evaluate_host_tool(req, slice_lookup=rt.occ.matches_slice_worktree)
+    canon_req_ws = _canon_path_if_exists(req.workspace)
     if verdict.action == "deny":
         reason = verdict.reason or "Denied by BBX Slot-2 security guard."
         safe_append_event(
@@ -138,7 +182,8 @@ def handle_pre_tool_use(raw_stdin: str, rt: RuntimeContainer) -> dict[str, Any]:
                 exit_code=1,
                 is_anomaly=True,
                 anomaly_type="SUBAGENT_GUARD_DENY",
-                workspace=req.workspace,
+                workspace=canon_req_ws,
+                repo=canon_req_ws,
                 conversation_id=req.conversation_id,
                 transcript_path=req.transcript_path,
                 raw_diag=f"[{req.tool_name}] {reason}",
@@ -153,7 +198,8 @@ def handle_pre_tool_use(raw_stdin: str, rt: RuntimeContainer) -> dict[str, Any]:
                 action="pre_tool_force_ask",
                 exit_code=0,
                 is_anomaly=False,
-                workspace=req.workspace,
+                workspace=canon_req_ws,
+                repo=canon_req_ws,
                 conversation_id=req.conversation_id,
                 transcript_path=req.transcript_path,
                 raw_diag=f"[{req.tool_name}] {verdict.reason}",
@@ -220,6 +266,34 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
                 "verified_sha": classified.positionals[2] if len(classified.positionals) >= 3 else "",
             }
 
+    canon_ws = _canon_path_if_exists(ws)
+    canon_repo = _canon_path_if_exists(classified.repo_path or ws)
+    conv_id = str(payload.get("conversationId") or "").strip()
+    transcript_path = str(payload.get("transcriptPath") or "").strip()
+    artifact_dir = _infer_artifact_dir(payload, conv_id, transcript_path)
+
+    if classified.subcommand == "merge-main" and ok and conv_id and _SAFE_CONV_ID_RE.fullmatch(conv_id):
+        v_sha = classified.positionals[2] if len(classified.positionals) >= 3 else ""
+        sess_key = f"merge_sess_{conv_id}_{v_sha[:12]}"
+        if not rt.ledger.has_preflight_event(sess_key):
+            safe_append_event(
+                rt.ledger,
+                FactEventInput(
+                    component="runtime_hook",
+                    action="merge_main",
+                    exit_code=0,
+                    is_anomaly=False,
+                    anomaly_type="NONE",
+                    workspace=canon_ws,
+                    repo=canon_repo,
+                    conversation_id=conv_id,
+                    transcript_path=transcript_path,
+                    raw_diag=artifact_dir,
+                    preflight_event_id=sess_key,
+                    merge_telemetry=merge_tel,
+                ),
+            )
+
     if preflight_id and rt.ledger.has_preflight_event(preflight_id):
         return
 
@@ -231,13 +305,57 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
             exit_code=exit_code,
             is_anomaly=not ok,
             anomaly_type="NONE" if ok else "TOOL_EXEC_ERROR",
-            workspace=ws,
-            repo=classified.repo_path or ws,
-            conversation_id=str(payload.get("conversationId") or ""),
-            transcript_path=str(payload.get("transcriptPath") or ""),
-            raw_diag="" if ok else f"bbx {classified.subcommand} failed",
+            workspace=canon_ws,
+            repo=canon_repo,
+            conversation_id=conv_id,
+            transcript_path=transcript_path,
+            raw_diag=artifact_dir if ok else f"bbx {classified.subcommand} failed",
             preflight_event_id=preflight_id or None,
             merge_telemetry=merge_tel,
+        ),
+    )
+
+
+def handle_stop(raw_stdin: str, rt: RuntimeContainer) -> None:
+    if not raw_stdin or not raw_stdin.strip():
+        return
+    try:
+        payload = json.loads(raw_stdin)
+    except ValueError:
+        return
+    if not isinstance(payload, dict):
+        return
+    conv_id = str(payload.get("conversationId") or "").strip()
+    if not conv_id or not _SAFE_CONV_ID_RE.fullmatch(conv_id):
+        return
+    transcript_path = str(payload.get("transcriptPath") or "").strip()
+    if not transcript_path:
+        return
+    ws = _extract_workspace(payload) or str(payload.get("cwd") or "").strip()
+    canon_ws = _canon_path_if_exists(ws)
+    if not canon_ws:
+        return
+    last_input = str(payload.get("lastUserInput") or "")
+    artifact_dir = _infer_artifact_dir(payload, conv_id, transcript_path)
+    if not (_PLAN_SLASH_RE.search(last_input) or _has_plan_artifact(artifact_dir)):
+        return
+    sess_key = f"plan_sess_{conv_id}"
+    if rt.ledger.has_preflight_event(sess_key):
+        return
+    safe_append_event(
+        rt.ledger,
+        FactEventInput(
+            component="runtime_hook",
+            action="stop_check",
+            exit_code=0,
+            is_anomaly=False,
+            anomaly_type="NONE",
+            workspace=canon_ws,
+            repo=canon_ws,
+            conversation_id=conv_id,
+            transcript_path=transcript_path,
+            raw_diag=artifact_dir,
+            preflight_event_id=sess_key,
         ),
     )
 
@@ -261,6 +379,12 @@ def main(argv: Sequence[str] | None = None, *, stdin_text: str | None = None, co
         return 0
     if event == "PostToolUse":
         handle_post_tool_use(raw, rt)
+        return 0
+    if event == "Stop":
+        try:
+            handle_stop(raw, rt)
+        except Exception:
+            pass
         return 0
     return 0
 

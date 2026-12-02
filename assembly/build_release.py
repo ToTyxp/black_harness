@@ -22,7 +22,8 @@ if not __package__:
 from boxes.security_guard import RELEASE_RULE_FILES
 from vocab import BbxError, parse_commit_oid
 
-BUNDLES = ("bbx-runtime", "bbx-conductor", "bbx-observer")
+BUNDLES = ("bbx-runtime", "bbx-conductor", "bbx-observer", "bbx-steward")
+LEGACY_THREE_BUNDLES = ("bbx-runtime", "bbx-conductor", "bbx-observer")
 RUNTIME_BOXES = ("security_guard", "worktree_occ", "codex_runner", "fact_ledger")
 
 RUNTIME_PLUGIN_JSON = {
@@ -91,6 +92,20 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from assembly.runtime_hook import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+
+STEWARD_WRAPPER = """#!/usr/bin/env python3
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from assembly.steward_cli import main
 
 if __name__ == "__main__":
     raise SystemExit(main())
@@ -238,6 +253,22 @@ def build_release_snapshot(
                 ob_dir = staging_dir / "bbx-observer"
                 _copy_clean_tree(src_root / "boxes" / "observer_ui", ob_dir)
 
+                st_dir = staging_dir / "bbx-steward"
+                for sub in ("bin", "boxes", "assembly"):
+                    (st_dir / sub).mkdir(parents=True, exist_ok=True)
+                _copy_clean_tree(src_root / "vocab", st_dir / "vocab")
+                _copy_clean_tree(src_root / "contracts", st_dir / "contracts")
+                (st_dir / "boxes" / "__init__.py").write_text('"""Exported post-hoc steward boxes."""\n', encoding="utf-8")
+                for st_box in ("fact_ledger", "posthoc_steward"):
+                    _copy_clean_tree(src_root / "boxes" / st_box, st_dir / "boxes" / st_box)
+                for st_mod in ("__init__.py", "steward_cli.py"):
+                    if not (src_root / "assembly" / st_mod).is_file():
+                        raise BbxError("release", "MISSING_SOURCE_FILE", f"Missing assembly/{st_mod} in {oid}")
+                    shutil.copyfile(src_root / "assembly" / st_mod, st_dir / "assembly" / st_mod)
+                bin_steward = st_dir / "bin" / "bbx-steward"
+                bin_steward.write_text(STEWARD_WRAPPER, encoding="utf-8")
+                executables.add(bin_steward.resolve())
+
                 _freeze_readonly_recursive(staging_dir, executables)
                 validate_release_snapshot(staging_dir)
                 os.rename(staging_dir, final_dir)
@@ -253,11 +284,13 @@ def build_release_snapshot(
         os.close(lock_fd)
 
 
-def validate_release_snapshot(release_dir: Path) -> None:
+def validate_release_snapshot(release_dir: Path, *, allow_legacy_three_bundle: bool = False) -> None:
     root = Path(release_dir)
     if root.is_symlink() or not root.is_dir():
         raise ValueError(f"Expected a real release directory: {root}")
-    for bundle in BUNDLES:
+    has_steward = (root / "bbx-steward").exists()
+    required_bundles = LEGACY_THREE_BUNDLES if (allow_legacy_three_bundle and not has_steward) else BUNDLES
+    for bundle in required_bundles:
         bdir = root / bundle
         if bdir.is_symlink() or not bdir.is_dir():
             raise ValueError(f"Missing release bundle directory: {bundle}")
@@ -279,15 +312,18 @@ def validate_release_snapshot(release_dir: Path) -> None:
         raise ValueError(f"bbx-conductor/rules must contain exactly {sorted(expected_rules)}")
 
     if list(root.rglob("*exp_patrol*")):
-        raise ValueError("Dormant exp_patrol must not be exported in Stage 1 release snapshot")
+        raise ValueError("Dormant exp_patrol must not be exported in release snapshot")
 
-    for rel_exec in (
+    expected_execs = [
         "bbx-runtime/bin/bbx",
         "bbx-runtime/runtime/bbx.py",
         "bbx-runtime/runtime/runtime_hook.py",
         "bbx-runtime/hooks/pre-commit",
         "bbx-runtime/hooks/commit-msg",
-    ):
+    ]
+    if "bbx-steward" in required_bundles:
+        expected_execs.append("bbx-steward/bin/bbx-steward")
+    for rel_exec in expected_execs:
         target = root / rel_exec
         if not target.is_file() or not (target.stat().st_mode & 0o111):
             raise ValueError(f"Missing or non-executable release entry: {rel_exec}")

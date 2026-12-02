@@ -30,6 +30,7 @@ from .ledger_contract import (
     FactEventInput,
     FactLedgerPort,
     LedgerStatsSummary,
+    SessionPointerRecord,
 )
 from .runner_contract import (
     WORKER_RECEIPT_SCHEMA,
@@ -80,6 +81,7 @@ __all__ = [
     "SeatbeltDenyLookup",
     "SecurityGuardPort",
     "SessionIdentity",
+    "SessionPointerRecord",
     "SliceBindingLookup",
     "SliceScope",
     "SliceSpec",
