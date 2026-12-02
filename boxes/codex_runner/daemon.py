@@ -139,7 +139,7 @@ class Pool:
     async def serve(self, listen: PoolListener) -> None:
         state_path = self.config / STATE
         try:
-            home = prepare_home(self.config, self.proxy, self.denied_paths)
+            home = prepare_home(self.config, self.proxy, self.denied_paths, codex_bin=self.identity.get("codex"))
             await self.app.start(self.identity["codex"], home, self.proxy)
             async with listen(self.session) as address:
                 write_private(state_path, encode({**address, "token": self.token}))

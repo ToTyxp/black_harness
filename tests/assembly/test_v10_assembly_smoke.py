@@ -577,10 +577,15 @@ class AssemblySmokeTests(unittest.TestCase):
         c_exec, _ = self._run_bbx("exec", str(repo), "--sandbox", "readonly", "--prompt", str(prompt_md))
         self.assertEqual(c_exec, 0)
         cfg_toml = tomllib.loads((self.cfg_dir / "codex-home" / "config.toml").read_text(encoding="utf-8"))
-        for prof in ("bbx_readonly", "bbx_workspace"):
-            fs_map = cfg_toml["permissions"][prof]["filesystem"]
-            self.assertEqual(fs_map.get(str(self.home / ".ssh")), "none")
-            self.assertEqual(fs_map.get(str(self.home / ".aws")), "none")
+        self.assertEqual(cfg_toml["default_permissions"], "bbx_readonly")
+        self.assertIn("bbx_readonly", cfg_toml["permissions"])
+        self.assertNotIn("bbx_workspace", cfg_toml["permissions"])
+        fs_map = cfg_toml["permissions"]["bbx_readonly"]["filesystem"]
+        self.assertEqual(fs_map.get(str(self.home / ".ssh")), "none")
+        self.assertEqual(fs_map.get(str(self.home / ".aws")), "none")
+        self.assertEqual(fs_map.get(str(self.home / ".codex" / "auth.json")), "none")
+        self.assertEqual(fs_map.get(str(self.home / ".codex" / "config.toml")), "none")
+        self.assertNotIn(str(self.home / ".codex"), fs_map)
 
         # ISSUE-4: Idempotent build_release_snapshot preserves existing directory & file inodes without unfreezing!
         bin_inode_before = (self.snap_a / "bbx-runtime/bin/bbx").stat().st_ino

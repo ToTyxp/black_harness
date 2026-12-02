@@ -47,7 +47,7 @@ description: >-
 按 [WORKFLOWS.md](../../rules/WORKFLOWS.md) 分车道执行：若获批计划属于主控原地直改，直接在当前工作区落盘并按规则收尾（不建子工作区）；若获批计划需派 Codex 隔离编队，点击 `Proceed` 后直接进入 OCC 冻结与并发派工，无需重复询问。
 
 1. 需要预提交共享接口薄骨架（或按需零切片避让）时先用 `bbx child-create` 建独立子工作区；若切片已定且无须预提交骨架，按无重叠的写入范围组织切片，直接调用一次 `bbx batch-init` 自动创建或复用子工作区并冻结批次。
-2. 每片后台并发执行 `bbx run --auto-stage`，全程自动 `allow`。引擎先过 `git_fence` 再经 `sandbox-exec` 实跑冻结的验测命令，实测通过自动落票并清理。仅在 `SPEC_INCOMPLETE`、陌生模块需探路、异常中断、门禁或验测失败时唤 `bbx-squad-lead`。
+2. 每片后台并发执行 `bbx run --auto-stage`，全程自动 `allow`。引擎先过 `git_fence` 再在临时检出副本实跑冻结的验测命令，实测通过自动落票并清理。仅在 `SPEC_INCOMPLETE`、陌生模块需探路、异常中断、门禁或验测失败时唤 `bbx-squad-lead`。
 3. 全批取得 `staged_oid` 后调用一次 `bbx land-batch`。依 [WORKFLOWS.md](../../rules/WORKFLOWS.md) 的合流规则审全局 diff、清理冗余，再按变更面做相称验收并核对主干漂移。
 4. 在聊天正文直白总结改动、清理内容与实测结果，并说明 `verified_sha`。调用 `bbx merge-main` 后，运行时在尾锚点返回宿主 `force_ask`，用户确认后快进合回主干。
 

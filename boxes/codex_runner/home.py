@@ -160,7 +160,34 @@ def _load_native_defaults(source: Path) -> dict[str, object]:
     return {}
 
 
-def prepare_home(config: Path, proxy: dict[str, str], denied_paths: tuple[str, ...] | list[str] = ()) -> Path:
+def _covers_any(candidate: Path, targets: tuple[Path, ...]) -> bool:
+    if not targets:
+        return False
+    forms = {candidate.absolute()}
+    with suppress(OSError, RuntimeError):
+        forms.add(candidate.resolve())
+    return any(target == form or target.is_relative_to(form) for form in forms for target in targets)
+
+
+def _bin_paths(codex_bin: str | None) -> tuple[Path, ...]:
+    if not codex_bin:
+        return ()
+    raw = Path(codex_bin).expanduser()
+    paths = [raw.absolute()]
+    with suppress(OSError, RuntimeError):
+        resolved = raw.resolve()
+        if resolved not in paths:
+            paths.append(resolved)
+    return tuple(paths)
+
+
+def prepare_home(
+    config: Path,
+    proxy: dict[str, str],
+    denied_paths: tuple[str, ...] | list[str] = (),
+    *,
+    codex_bin: str | None = None,
+) -> Path:
     home = config / "codex-home"
     private_directory(home)
     user_home = Path.home()
@@ -169,15 +196,22 @@ def prepare_home(config: Path, proxy: dict[str, str], denied_paths: tuple[str, .
     if source != home:
         _copy_auth(source, home)
     write_private(home / ".env", proxy_settings(proxy))
-    denied_set = {str(config), str(source)}
+    denied_set = {
+        str(config),
+        *(str(source / name) for name in ("auth.json", ".env", "config.toml", "proxy-switcher-backups")),
+    }
     for raw in denied_paths:
         if isinstance(raw, str) and raw.strip():
             expanded = Path(user_home / raw[2:] if raw.startswith("~/") else raw).expanduser()
             denied_set.add(str(expanded))
-    # Never block the isolated codex-home itself so Codex can read its own config.toml/.env/auth.json
+    # Never block the isolated codex-home itself or any ancestor of the codex binary/symlink target.
     denied_set.discard(str(home))
+    protected_bins = _bin_paths(codex_bin)
+    if protected_bins:
+        denied_set = {p for p in denied_set if not _covers_any(Path(p), protected_bins)}
 
     lines: list[str] = [
+        'default_permissions = "bbx_readonly"',
         'cli_auth_credentials_store = "file"',
         'web_search = "disabled"',
     ]
@@ -196,13 +230,10 @@ def prepare_home(config: Path, proxy: dict[str, str], denied_paths: tuple[str, .
         "[shell_environment_policy]",
         'inherit = "core"',
     ])
-    for profile in ("bbx_readonly", "bbx_workspace"):
-        lines.append(f"[permissions.{profile}.filesystem]")
-        lines.append('":root" = "read"')
-        if profile == "bbx_workspace":
-            lines.append('":project_roots" = { "." = "write" }')
-        for path in sorted(denied_set):
-            lines.append(f'{json.dumps(path, ensure_ascii=False)} = "none"')
+    lines.append("[permissions.bbx_readonly.filesystem]")
+    lines.append('":root" = "read"')
+    for path in sorted(denied_set):
+        lines.append(f'{json.dumps(path, ensure_ascii=False)} = "none"')
     write_private(home / "config.toml", ("\n".join(lines) + "\n").encode("utf-8"))
     return home
 

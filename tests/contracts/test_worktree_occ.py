@@ -4,9 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 from pathlib import Path
-from shlex import quote
 import subprocess
-import sys
 import tempfile
 from threading import Barrier
 import unittest
@@ -72,21 +70,17 @@ class WorktreeOccExam(unittest.TestCase):
         subprocess.run([step, "commit", "-m", message(sid)], env=_git.git_env(), check=True, capture_output=True)
         return command(wt, "rev-parse", "HEAD").stdout.strip()
 
-    def verify_output(self, profile, checkout, writable, frozen, log):
+    def verify_output(self, checkout, writable, frozen, log):
         self.assertTrue((checkout / "base.txt").is_file())
         self.assertFalse((checkout / ".git").exists())
         self.assertTrue(writable.is_dir())
-        self.assertIn("(deny network*)", profile)
-        self.assertIn("(deny file-write*)", profile)
-        self.assertIn(str(self.repo / ".git"), profile)
         self.assertEqual(frozen, "test -f base.txt")
         log.write(b"verified candidate\n")
         return 0
 
     @contextmanager
     def verifier(self, **kwargs):
-        with (patch.object(_verify, "_seatbelt_available", return_value=True),
-              patch.object(_verify, "_execute", **kwargs) as execute):
+        with patch.object(_verify, "_execute", **kwargs) as execute:
             yield execute
 
     def test_parallel_rounds_publish_and_fast_forward(self):
@@ -304,25 +298,16 @@ class WorktreeOccExam(unittest.TestCase):
             self.assertEqual((self.repo / "base.txt").read_text(encoding="utf-8"), "base\n")
         self.assertFalse(checkout.exists())
 
-    @unittest.skipUnless(sys.platform == "darwin", "Seatbelt requires macOS")
-    def test_seatbelt_runs_the_committed_tree_with_private_writes(self):
-        blocked = self.root / "injected-private"
-        blocked.write_text("private", encoding="utf-8")
-        calls = []
-
-        def deny_paths():
-            calls.append(True)
-            return frozenset({str(blocked)})
-
-        _, state = _git.repository(self.repo)
-        frozen = (f"if cat {quote(str(blocked))} 2>/dev/null; then exit 1; fi\n"
-                  'if (printf denied > base.txt) 2>/dev/null; then exit 1; fi\n'
-                  'test -f base.txt && printf scratch > "$TMPDIR/check"')
-        verify = _verify.verify(self.repo, state, self.base, frozen, deny_paths)
-        if verify["reason"] == "SEATBELT_UNAVAILABLE":
-            self.skipTest(verify["output_tail"] or "sandbox-exec is unavailable")
-        self.assertEqual(calls, [True])
+    def test_verify_runs_committed_tree_in_writable_ephemeral_checkout(self):
+        frozen = (
+            'test ! -e .git && test -f base.txt '
+            '&& printf cache > local-cache.tmp '
+            '&& printf scratch > "$TMPDIR/check" '
+            '&& test "$HOME" = "$TMPDIR"'
+        )
+        verify = _verify.verify(self.repo, self.base, frozen)
         self.assertTrue(verify["ok"], verify)
+        self.assertFalse((self.repo / "local-cache.tmp").exists())
 
 
 if __name__ == "__main__":

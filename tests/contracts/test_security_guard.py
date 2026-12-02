@@ -127,7 +127,8 @@ class SecurityGuardContractTests(unittest.TestCase):
         for command in (
             "cat escape/file", "cd .. && pwd", "echo ok > ../wt-other/out", "cat /etc/hosts",
             "git -C .. status", "git -C . status -- ../wt-other/file", "cat ../wt-security/local.txt",
-            f"true && {self.bbx('status')}", "cat $UNRESOLVED", "cd inside && cat ../../wt-other/file",
+            f"true && {self.bbx('status')}", "sh -c 'cat ../wt-other/file'", "sh -c 'git push origin main'",
+            "cd inside && cat ../../wt-other/file",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.host(command=command, login=self.lock).action, "deny")
@@ -220,9 +221,24 @@ class SecurityGuardContractTests(unittest.TestCase):
                     decision = self.rpc(method, command=command)
                     self.assertFalse(decision.accept, command)
                     self.assertEqual(decision.wire_payload, {"decision": denied})
-        self.assertTrue(self.rpc(command="echo ok > new.txt", readonly=False).accept)
-        self.assertTrue(self.rpc(command="rm -- local.txt", readonly=False).accept)
-        self.assertFalse(self.rpc(command="rm ../outside.txt", readonly=False).accept)
+        for allowed_cmd in (
+            "echo ok > new.txt",
+            "rm -- local.txt",
+            "python3 -m pytest -q",
+            "sh -c 'FOO=1 node script.js | head -n 5'",
+            "FOO=1 env python3 -c 'print(1)'",
+            "cat *.txt > out.txt",
+        ):
+            with self.subTest(allowed_cmd=allowed_cmd):
+                self.assertTrue(self.rpc(command=allowed_cmd, readonly=False).accept, allowed_cmd)
+        for denied_cmd in (
+            "rm ../outside.txt",
+            "sh -c 'cat ~/.ssh/id_rsa'",
+            "sh -c 'git push origin main'",
+            "bbx status",
+        ):
+            with self.subTest(denied_cmd=denied_cmd):
+                self.assertFalse(self.rpc(command=denied_cmd, readonly=False).accept, denied_cmd)
         self.assertFalse(self.rpc(command="pwd", cwd=str(self.outside)).accept)
 
     def test_rpc_file_changes_and_explicit_permissions(self):
@@ -280,6 +296,8 @@ class SecurityGuardContractTests(unittest.TestCase):
         self.assertIsInstance(roots, frozenset)
         self.assertIn(str(config), roots)
         self.assertIn(str(self.home / ".local/state/bbx"), roots)
+        self.assertIn(str(self.home / ".codex/auth.json"), roots)
+        self.assertNotIn(str(self.home / ".codex"), roots)
         for root in (*CREDENTIAL_ROOTS, *CODEX_SENSITIVE_PATHS):
             self.assertIn(str(self.home / root.removeprefix("~/")), roots)
         self.assertEqual(RELEASE_RULE_FILES, ("GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md"))

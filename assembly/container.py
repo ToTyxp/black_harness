@@ -110,7 +110,6 @@ def build_runtime(
     occ = WorktreeOccEngine(
         worker_turn=logged_worker_turn,
         git_fence=guard.check_git_fence,
-        seatbelt_denied_paths=lambda: guard.worker_seatbelt_denied_paths(cfg),
         hooks_dir=resolve_hooks_dir(hooks_dir),
     )
     return RuntimeContainer(

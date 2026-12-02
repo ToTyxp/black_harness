@@ -47,7 +47,7 @@ class ChildWorktreeInfo:
 
 
 class WorktreeOccPort(Protocol):
-    """Owns .git/bbx/{runs,merges} crash-recoverable OCC state, step clones, and Seatbelt verify_cmd."""
+    """Owns .git/bbx/{runs,merges} crash-recoverable OCC state, step clones, and temporary-checkout verify_cmd."""
 
     def child_create(self, repo: Path, branch: str) -> ChildWorktreeInfo: ...
 

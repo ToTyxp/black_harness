@@ -8,8 +8,7 @@ import os
 from .bbx_command import BBX_NAMES, bbx_words
 from .policy import ProtectedPaths, absolute, contained
 from .shell_guard import (
-    PYTHON, SHELL_EVAL, SHELLS, WRAPPERS, ShellCommand, git_invocation, path_candidates, split_commands,
-    visible_execution,
+    SHELL_EVAL, SHELLS, ShellCommand, git_invocation, path_candidates, split_commands, visible_execution,
 )
 
 
@@ -24,7 +23,6 @@ _GIT_SAFE_OPTIONS = frozenset({"--no-pager", "--literal-pathspecs", "--no-option
 _GIT_EXEC_OPTIONS = frozenset({"--ext-diff", "--textconv", "--output", "--exec", "--exec-path"})
 _RG_EXEC_OPTIONS = frozenset({"--pre", "--pre-glob", "--hostname-bin"})
 _CONTROL = frozenset({"&&", "||", "|", ";", "\n", ""})
-_OPAQUE_PROGRAMS = frozenset({"eval", "source", ".", "xargs", "ruby", "perl", "node", "nodejs"})
 _REMOVAL = frozenset({"rm", "rmdir"})
 _WRITES_ANCESTORS = _REMOVAL | {"mv", "cp", "chmod", "chown"}
 
@@ -69,7 +67,9 @@ def _path_denial(
     return ""
 
 
-def _git_cwd(options: tuple[str, ...], cwd: str, paths: ProtectedPaths, boundary: str, worker: bool) -> str:
+def _git_cwd(
+    options: tuple[str, ...], cwd: str, paths: ProtectedPaths, boundary: str, worker: bool, readonly: bool,
+) -> str:
     flags = iter(options)
     for option in flags:
         if option == "-C":
@@ -79,8 +79,8 @@ def _git_cwd(options: tuple[str, ...], cwd: str, paths: ProtectedPaths, boundary
                 if reason := _path_denial(cwd, paths, boundary, worker):
                     raise ValueError(reason)
         elif option not in _GIT_SAFE_OPTIONS:
-            if worker:
-                raise ValueError("Git global option is outside the worker policy.")
+            if worker and readonly:
+                raise ValueError("Git global option is outside the read-only policy.")
             if option in ("-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"):
                 next(flags, None)
     return cwd
@@ -92,21 +92,6 @@ def _file_inspection(program: str, args: tuple[str, ...], git_subcommand: str) -
     if program == "rg":
         return not _flag_present(args, _RG_EXEC_OPTIONS)
     return program in _READ_COMMANDS
-
-
-def _worker_opaque(program: str, args: tuple[str, ...]) -> bool:
-    if program in _OPAQUE_PROGRAMS or program in WRAPPERS:
-        return True
-    if program in SHELLS:
-        return not args or any(arg.startswith("-") and "c" in arg[1:] for arg in args)
-    if PYTHON.fullmatch(program):
-        # A module or inline program has no inspectable file operand.
-        operands = tuple(arg for arg in args if arg not in ("-B", "-E", "-I", "-S", "-s", "--"))
-        return (
-            not operands
-            or operands[0].startswith("-") and operands[:2] != ("-m", "unittest")
-        )
-    return program == "find" and _flag_present(args, frozenset({"-exec", "-execdir", "-ok", "-okdir"}))
 
 
 def _check_segment(
@@ -141,7 +126,7 @@ def _check_segment(
         or bbx_subcommand == "gc" and "--apply" in script[2:]
     )
     try:
-        git_cwd = _git_cwd(git_options, command_cwd, paths, boundary, worker)
+        git_cwd = _git_cwd(git_options, command_cwd, paths, boundary, worker, readonly)
     except ValueError as exc:
         return CommandCheck(str(exc)), cwd
     if reason := _path_denial(cwd, paths, boundary, worker):
@@ -155,28 +140,22 @@ def _check_segment(
             if reason := _path_denial(path, paths, boundary, worker, write=program in _WRITES_ANCESTORS, patterns=True):
                 return CommandCheck(reason), cwd
     for operator, word in segment.redirects:
-        if worker and (operator.lstrip("0123456789") not in ("<", ">", ">>", ">|", "&>", "&>>") or not word):
-            return CommandCheck("Unsupported shell redirect."), cwd
+        if readonly and (">" in operator or not word):
+            return CommandCheck("Read-only approvals cannot redirect output."), cwd
         for path in path_candidates(word, cwd, paths.home):
             if reason := _path_denial(path, paths, boundary, worker, write=">" in operator, patterns=True):
                 return CommandCheck(reason), cwd
-    if program in SHELLS and len(args) == 2 and SHELL_EVAL.fullmatch(args[0]) and depth < 3 and not worker:
-        nested = inspect_shell(split_commands(args[1], paths.home), command_cwd, paths, depth=depth + 1)
+    if program in SHELLS and len(args) == 2 and SHELL_EVAL.fullmatch(args[0]) and depth < 3:
+        nested = inspect_shell(
+            split_commands(args[1], paths.home), command_cwd, paths,
+            boundary=boundary, worker=worker, readonly=readonly, depth=depth + 1,
+        )
         if nested.denied:
             return nested, cwd
         confirmation |= nested.confirm
     if worker:
-        raw_program = os.path.basename(segment.words[0]) if segment.words else ""
         if confirmation or bbx:
             return CommandCheck("This command requires the coordinator or a direct, bound BBX invocation."), cwd
-        if not segment.literal or segment.separator not in _CONTROL or segment.assignments or raw_program in WRAPPERS:
-            return CommandCheck("Worker commands must have visible, literal execution paths."), cwd
-        if _worker_opaque(program, args):
-            return CommandCheck("Worker command execution is opaque."), cwd
-        if program == "git" and (_git_external_option(git_args) or git_subcommand in {"worktree", "clone"}):
-            return CommandCheck("Git operation is outside the worker policy."), cwd
-        if program == "rg" and _flag_present(args, _RG_EXEC_OPTIONS):
-            return CommandCheck("Command requests an external search program."), cwd
         if program in _REMOVAL:
             root = boundary or paths.checkout
             operands = args[args.index("--") + 1:] if "--" in args else tuple(arg for arg in args if not arg.startswith("-"))
@@ -185,7 +164,10 @@ def _check_segment(
                 if not contained(target, root) or os.path.realpath(target) == os.path.realpath(root):
                     return CommandCheck("Removal must target a child of the checkout."), cwd
         if readonly and (
-            any(">" in operator for operator, _ in segment.redirects)
+            not segment.literal
+            or segment.separator not in _CONTROL
+            or segment.assignments
+            or any(">" in operator for operator, _ in segment.redirects)
             or "/" in (words[0] if words else "")
             or program not in ("", "cd") and not _file_inspection(program, git_args if program == "git" else args, git_subcommand)
         ):
@@ -193,7 +175,7 @@ def _check_segment(
     if program == "cd":
         operands = args[1:] if args[:1] == ("--",) else args
         if not segment.literal or len(operands) > 1 or (operands and operands[0].startswith("-")):
-            if worker:
+            if boundary or readonly:
                 return CommandCheck("Working directory cannot be determined."), cwd
             return CommandCheck(confirm=confirmation), cwd
         cwd = absolute(operands[0] if operands else "~", command_cwd, paths.home)

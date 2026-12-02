@@ -30,7 +30,7 @@ RUNTIME_PLUGIN_JSON = {
     "name": "bbx-runtime",
     "displayName": "BBX Runtime · 无头沙箱工兵底座",
     "version": "10.0.0",
-    "description": "BBX V10 无头物理执行铁笼：三级 Git 工作树 OCC、Seatbelt 沙箱验测、回环代理闭锁、常驻 Codex 热池、槽 2 单调安全守卫与追加事实账本。",
+    "description": "BBX V10 无头物理执行底座：三级 Git 工作树 OCC、临时检出副本验测、回环代理闭锁、常驻 Codex 热池、槽 2 单调安全守卫与追加事实账本。",
 }
 
 RUNTIME_HOOKS_JSON = {

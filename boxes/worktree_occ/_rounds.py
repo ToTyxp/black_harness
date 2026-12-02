@@ -77,8 +77,8 @@ WORKER_HARNESS_INSTRUCTIONS = (
     "- Read repository-relative context_refs first. Write only within scope.allowed and never modify scope.protected, .git/, or .task-tmp/.\n"
     "- Keep scratch files inside .task-tmp/ or $TMPDIR, redirect build outputs to $TMPDIR when supported, and leave a clean checkout before returning.\n"
     "- Commit logical steps with ./.task-tmp/bbx-step-git add and ./.task-tmp/bbx-step-git commit using '<feat|fix|refactor|test|docs|chore>(<slice_id>): <summary>' followed by 'Intent: ...', 'Approach: ...', and 'Verify: ...' lines (the commit-msg hook stamps BBX round trailers).\n"
-    "- Treat the frozen verify_cmd as the verification ceiling for this slice; the host re-verifies the committed tree in an isolated Seatbelt sandbox.\n"
-    "- If a check hits a sandbox limit (no network, port/socket bind denied, or missing browser), stop waiting immediately: record optional check limits in assumptions, or set state to 'blocked' with the command and error in summary when verify_cmd itself is blocked.\n"
+    "- Treat the frozen verify_cmd as the verification ceiling for this slice; the host re-verifies the committed tree in a clean temporary checkout.\n"
+    "- If verify_cmd is blocked by a missing dependency or external environment constraint, stop waiting immediately and set state to 'blocked' with the command and error in summary.\n"
     "- Return only a JSON object matching {\"state\": \"completed\"|\"blocked\"|\"failed\", \"summary\": \"...\", \"assumptions\": [...]}."
 )
 
@@ -101,10 +101,9 @@ def _turn_data(turn):
 
 
 class SliceRounds:
-    def __init__(self, worker_turn, fence, denied_paths):
+    def __init__(self, worker_turn, fence):
         self.worker_turn = worker_turn
         self.fence = fence
-        self.denied_paths = denied_paths
 
     def _start(self, repo, state, run_id, sid, expect_round, continuation, reverify):
         with state.run_lock(run_id):
@@ -209,7 +208,7 @@ class SliceRounds:
                 try:
                     result.update(self._audit(repo, run, item, attempt, clean=completed))
                     if completed:
-                        self._verify_result(repo, state, result, reverify, continuation and not findings)
+                        self._verify_result(repo, result, reverify, continuation and not findings)
                 except BbxError as exc:
                     result["failure"] = exc.to_payload()
                     result["reason"] = exc.code
@@ -224,13 +223,13 @@ class SliceRounds:
                     result["stage_error"] = exc.to_payload()
             return {"run_id": run_id, "slice_id": sid, **result}
 
-    def _verify_result(self, repo, state, result, reverify, allow_zero_delta):
+    def _verify_result(self, repo, result, reverify, allow_zero_delta):
         if not result["full_commits"] or not (result["delta_commits"] or reverify or allow_zero_delta):
             result["reason"] = "NO_COMMITS"
         elif not result["clean"]:
             result["reason"] = "CLONE_DIRTY"
         else:
-            verified = _verify.verify(repo, state, result["pinned_oid"], result["spec"]["verify_cmd"], self.denied_paths)
+            verified = _verify.verify(repo, result["pinned_oid"], result["spec"]["verify_cmd"])
             result.update(ok=verified["ok"], verify=verified, reason=verified["reason"])
 
     def stage(self, repo, state, run_id, sid):

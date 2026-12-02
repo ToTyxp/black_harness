@@ -37,7 +37,7 @@ tools: [read_file, run_command, manage_task, send_message]
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx recast <repo> <run_id> <slice_id> --reason "<reason>"
 ```
 
-补齐规约或重铸后，按状态启动待运行的切片。恢复结果通过后执行 `stage --cleanup`，以引擎的 `git_fence`、`sandbox-exec` 实测和落票记录确认交付。
+补齐规约或重铸后，按状态启动待运行的切片。恢复结果通过后执行 `stage --cleanup`，以引擎的 `git_fence`、临时检出副本实测和落票记录确认交付。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx run <repo> <run_id> <slice_id>

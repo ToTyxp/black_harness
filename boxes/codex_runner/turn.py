@@ -65,14 +65,16 @@ def _thread_params(request: dict) -> dict:
     if request.get("effort"):
         config["model_reasoning_effort"] = request["effort"]
     readonly = request["sandbox"] == "readonly"
-    if readonly:
-        config.update(project_doc_max_bytes=0, features={"multi_agent": False})
     params = {
         "cwd": request["cwd"],
         "approvalPolicy": "on-request",
-        "permissions": "bbx_readonly" if readonly else "bbx_workspace",
         "developerInstructions": request["instructions"] or DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS,
     }
+    if readonly:
+        config.update(project_doc_max_bytes=0, features={"multi_agent": False})
+        params["permissions"] = "bbx_readonly"
+    else:
+        params["sandbox"] = "danger-full-access"
     if request.get("model"):
         params["model"] = request["model"]
     if config:

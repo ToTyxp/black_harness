@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from pathlib import Path
 import shutil
-from typing import Callable, Optional
+from typing import Optional
 from uuid import uuid4
 
 from contracts.worktree_contract import ChildWorktreeInfo, GitFenceCallable, WorkerTurnCallable
@@ -41,10 +41,10 @@ def _manifest(repo, slices, run_id):
 class WorktreeOccEngine:
     def __init__(
         self, worker_turn: WorkerTurnCallable, git_fence: Optional[GitFenceCallable] = None,
-        seatbelt_denied_paths: Optional[Callable[[], frozenset[str]]] = None, hooks_dir: Optional[Path] = None,
+        hooks_dir: Optional[Path] = None,
     ):
         hooks = Path(hooks_dir if hooks_dir is not None else Path(__file__).parent / "hooks").resolve()
-        self._rounds = SliceRounds(worker_turn, git_fence, seatbelt_denied_paths)
+        self._rounds = SliceRounds(worker_turn, git_fence)
         self._fence = git_fence
         self._hooks = hooks
 

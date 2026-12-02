@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 from boxes.codex_runner import CodexRunner, DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS
 from boxes.codex_runner.daemon import Pool, SessionHandler
+from boxes.codex_runner.home import prepare_home
 from boxes.codex_runner.transport import control, new_socket_path, remove_socket
 from boxes.codex_runner.wire import MESSAGE_LIMIT, encode, read_state
 from contracts.guard_contract import RpcApprovalDecision
@@ -255,6 +256,34 @@ class OfflineRunnerTests(unittest.TestCase):
             self.assertEqual(checks, [("::1", 18795, 1)] * 2)
             self.assertFalse(config.exists())
 
+    def test_prepare_home_sets_default_permissions_and_never_blocks_codex_binary_target(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            source = root / ".codex"
+            pkg_bin = source / "packages/standalone/current/bin/codex"
+            pkg_bin.parent.mkdir(parents=True)
+            pkg_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            pkg_bin.chmod(0o700)
+            local_bin = root / ".local/bin/codex"
+            local_bin.parent.mkdir(parents=True)
+            local_bin.symlink_to(pkg_bin)
+            config = root / "runtime"
+            with patch.dict(os.environ, {"CODEX_HOME": str(source)}):
+                home = prepare_home(
+                    config,
+                    {"HTTP_PROXY": "http://127.0.0.1:18795"},
+                    denied_paths=(str(source), str(local_bin.parent), str(root / ".ssh")),
+                    codex_bin=str(local_bin),
+                )
+            settings = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+            self.assertEqual(settings["default_permissions"], "bbx_readonly")
+            fs_map = settings["permissions"]["bbx_readonly"]["filesystem"]
+            self.assertNotIn(str(source), fs_map)
+            self.assertNotIn(str(local_bin.parent), fs_map)
+            self.assertEqual(fs_map.get(str(root / ".ssh")), "none")
+            for name in ("auth.json", ".env", "config.toml", "proxy-switcher-backups"):
+                self.assertEqual(fs_map.get(str(source / name)), "none")
+
 
 class LiveRunnerTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -363,7 +392,10 @@ class LiveRunnerTests(unittest.TestCase):
         self.assertEqual([req.readonly for req in seen], [True] * 5 + [False] * 5)
         self.assertEqual([req.params["command"] for req in seen], ["pwd"] * 10)
         started = self.log("thread/start")
-        self.assertEqual([entry["permissions"] for entry in started], ["bbx_readonly", "bbx_workspace"])
+        self.assertEqual(started[0].get("permissions"), "bbx_readonly")
+        self.assertNotIn("sandbox", started[0])
+        self.assertEqual(started[1].get("sandbox"), "danger-full-access")
+        self.assertNotIn("permissions", started[1])
         self.assertEqual([entry["approvalPolicy"] for entry in started], ["on-request", "on-request"])
         self.assertEqual(started[0]["developerInstructions"], DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS)
         self.assertNotIn("model", started[0])
@@ -391,7 +423,14 @@ class LiveRunnerTests(unittest.TestCase):
         if self.auth_readable:
             self.assertEqual((home / "auth.json").read_text(), '{"fake": true}')
         settings = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+        self.assertEqual(settings["default_permissions"], "bbx_readonly")
         self.assertEqual(settings["cli_auth_credentials_store"], "file")
+        self.assertIn("bbx_readonly", settings["permissions"])
+        self.assertNotIn("bbx_workspace", settings["permissions"])
+        ro_fs = settings["permissions"]["bbx_readonly"]["filesystem"]
+        self.assertNotIn(str(self.source_home), ro_fs)
+        self.assertEqual(ro_fs.get(str(self.source_home / "auth.json")), "none")
+        self.assertEqual(ro_fs.get(str(self.source_home / "config.toml")), "none")
         if self.auth_readable:
             self.assertEqual(settings["model"], "native-default-model")
             self.assertEqual(settings["service_tier"], "fast")
