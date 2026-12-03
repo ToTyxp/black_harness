@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+from functools import partial
 import hashlib
 import json
 import os
@@ -56,6 +57,15 @@ def default_steward_root(override: Path | str | None = None) -> Path:
 
 
 @contextmanager
+def open_readonly_dir(path: str | Path, *, dir_fd: int | None = None) -> Iterator[int]:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
 def open_private_dir(path: str | Path, *, dir_fd: int | None = None, create: bool = False) -> Iterator[int]:
     if create:
         if dir_fd is None:
@@ -65,13 +75,10 @@ def open_private_dir(path: str | Path, *, dir_fd: int | None = None, create: boo
                 os.mkdir(path, mode=0o700, dir_fd=dir_fd)
             except FileExistsError:
                 pass
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
-    try:
+    with open_readonly_dir(path, dir_fd=dir_fd) as fd:
         if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
             os.fchmod(fd, 0o700)
         yield fd
-    finally:
-        os.close(fd)
 
 
 @contextmanager
@@ -116,6 +123,15 @@ def read_json_if_exists(directory_fd: int, name: str, default: Any) -> Any:
                 return json.load(stream)
     except FileNotFoundError:
         return default
+
+
+def _read_registry(directory_fd: int) -> dict[str, Any]:
+    data = read_json_if_exists(directory_fd, "registry.json", None)
+    if data is None:
+        data = read_json_if_exists(directory_fd, "repos.json", {"repos": {}})
+    if not isinstance(data, dict) or not isinstance(data.get("repos"), dict):
+        raise PatrolStoreError("Invalid steward registry")
+    return data
 
 
 def validate_baseline_inventory(inventory: Any) -> dict[str, dict[str, int]]:
@@ -175,8 +191,9 @@ class StewardWorkspace:
 
     @contextmanager
     def _repo_state(self, repo_hash: str, *, create: bool = False) -> Iterator[int]:
-        with open_private_dir(self.root, create=create) as root_fd:
-            with open_private_dir(self.repo_dir(repo_hash).name, dir_fd=root_fd, create=create) as repo_fd:
+        open_directory = partial(open_private_dir, create=True) if create else open_readonly_dir
+        with open_directory(self.root) as root_fd:
+            with open_directory(self.repo_dir(repo_hash).name, dir_fd=root_fd) as repo_fd:
                 yield repo_fd
 
     def load_events(self, repo_hash: str) -> dict[str, Any]:
@@ -196,20 +213,21 @@ class StewardWorkspace:
 
     @contextmanager
     def _registry(self, *, write: bool = False) -> Iterator[dict[str, dict[str, Any]]]:
-        if not write and not self.root.exists():
-            yield {}
+        if not write:
+            # Writers publish by atomic replacement, so a read needs no lock file.
+            try:
+                with open_readonly_dir(self.root) as root_fd:
+                    data = _read_registry(root_fd)
+            except FileNotFoundError:
+                data = {"repos": {}}
+            yield data["repos"]
             return
-        with open_private_dir(self.root, create=write) as root_fd:
+        with open_private_dir(self.root, create=True) as root_fd:
             with open_regular_file(".registry.lock", os.O_CREAT | os.O_RDWR, dir_fd=root_fd) as lock_fd:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX)
-                data = read_json_if_exists(root_fd, "registry.json", None)
-                if data is None:
-                    data = read_json_if_exists(root_fd, "repos.json", {"repos": {}})
-                if not isinstance(data, dict) or not isinstance(data.get("repos"), dict):
-                    raise PatrolStoreError("Invalid steward registry")
+                data = _read_registry(root_fd)
                 yield data["repos"]
-                if write:
-                    write_atomic_json(root_fd, "registry.json", data)
+                write_atomic_json(root_fd, "registry.json", data)
 
     def register_repo(
         self,
@@ -276,16 +294,12 @@ class StewardWorkspace:
         in_repo = canon / "scripts" / "checks" / "baselines" / "dead-code.baseline.json"
         if in_repo.is_file() and not in_repo.is_symlink():
             return validate_baseline_inventory(json.loads(in_repo.read_text(encoding="utf-8"))), True
-        r_dir = self.repo_dir(repo_hash_for_path(canon))
-        if not r_dir.exists():
+        try:
+            with self._repo_state(repo_hash_for_path(canon)) as repo_fd:
+                raw = read_json_if_exists(repo_fd, "dead_code.baseline.json", {})
+                return validate_baseline_inventory(raw), False
+        except FileNotFoundError:
             return {}, False
-        with open_private_dir(self.root, create=False) as root_fd:
-            try:
-                with open_private_dir(r_dir.name, dir_fd=root_fd, create=False) as repo_fd:
-                    raw = read_json_if_exists(repo_fd, "dead_code.baseline.json", {})
-                    return validate_baseline_inventory(raw), False
-            except FileNotFoundError:
-                return {}, False
 
     def save_dead_code_baseline(self, repo: Path, inventory: dict[str, dict[str, int]]) -> Path:
         canon = self.ensure_repo_outside_state(repo)

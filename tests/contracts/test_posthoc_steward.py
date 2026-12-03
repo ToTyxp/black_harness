@@ -32,7 +32,9 @@ from boxes.posthoc_steward.notify import send_stdlib_smtp_email
 from boxes.posthoc_steward.doc_archiver import dehydrate_session, validate_note_draft
 from boxes.posthoc_steward.snapshot import materialize_commit_tree
 from boxes.security_guard import SecurityGuard
-from contracts.atlas_contract import ATLAS_CURRENT_MANIFEST, AtlasBuildResult, AtlasPort, StructuralSnapshot
+from contracts.atlas_contract import (
+    ATLAS_AUDIT_FILENAME, ATLAS_BUILDS_SUBDIR, ATLAS_CURRENT_MANIFEST, AtlasBuildResult, AtlasPort, StructuralSnapshot,
+)
 from contracts.ledger_contract import FactEventInput
 from vocab import CommitOid
 
@@ -426,10 +428,14 @@ class FakeAtlasPort:
         self.version += 1
         version_id = f"v{self.version}"
         manifest = atlas_dir / ATLAS_CURRENT_MANIFEST
-        atlas_dir.mkdir(parents=True, exist_ok=True)
-        manifest.write_text(json.dumps({"version_id": version_id, "checked_oid": checked_oid}), encoding="utf-8")
+        audit = atlas_dir / ATLAS_BUILDS_SUBDIR / version_id / ATLAS_AUDIT_FILENAME
+        audit.parent.mkdir(parents=True)
+        audit.write_text('{"modules":[],"violations":[]}', encoding="utf-8")
+        manifest.write_text(json.dumps({
+            "version_id": version_id, "checked_oid": checked_oid, "audit_rel": audit.relative_to(atlas_dir).as_posix(),
+        }), encoding="utf-8")
         return AtlasBuildResult("ok", mode, version_id, str(snapshot.head_oid), "", snapshot.fingerprint,
-                                llm_fingerprint, manifest_path=manifest)
+                                llm_fingerprint, manifest_path=manifest, audit_path=audit)
 
     def build_deterministic_atlas(self, snapshot, atlas_dir, *, repo_root, checked_oid=None) -> AtlasBuildResult:
         self.deterministic.append(checked_oid)
@@ -546,12 +552,77 @@ class StewardEventContractTests(unittest.TestCase):
 
         status = self.cli("status", str(self.repo))["repos"][0]
         self.assertEqual(status["atlas_mode"], "none")
+        self.assertIsNone(status["atlas_audit_path"])
         for key in ("atlas_version_id", "last_atlas_oid", "last_atlas_checked_oid"):
             self.assertEqual(status[key], "")
         self.atlas = atlas = FakeAtlasPort()
         self.assertEqual(self.run_once("--no-llm")[0]["atlas"]["mode"], "deterministic")
         self.assertEqual(atlas.deterministic, [self.head])
         self.assertEqual(self.store.get_repo(self.repo)["last_atlas_checked_oid"], self.head)
+
+    def test_status_exposes_current_atlas_audit_without_mutating_state(self) -> None:
+        self.atlas = FakeAtlasPort()
+        version = self.enable()["atlas_version_id"]
+        atlas = self.store.atlas_dir(self.repo_hash)
+        current = atlas / ATLAS_CURRENT_MANIFEST
+        audit_rel = f"{ATLAS_BUILDS_SUBDIR}/{version}/{ATLAS_AUDIT_FILENAME}"
+        (self.state_dir / ".registry.lock").unlink()
+        self.state_dir.chmod(0o750)
+        atlas.parent.chmod(0o750)
+
+        def snapshot():
+            entries = {}
+            for path in [self.state_dir, *self.state_dir.rglob("*")]:
+                info = path.lstat()
+                entries[path] = (info.st_mode, info.st_mtime_ns, info.st_size)
+            return entries
+
+        for field in ("audit_rel", "audit_path"):
+            with self.subTest(field=field):
+                current.write_text(json.dumps({"version_id": version, field: audit_rel}), encoding="utf-8")
+                before = snapshot()
+                status = self.cli("status", str(self.repo))["repos"][0]
+                self.assertEqual(status["atlas_audit_path"], str(atlas / audit_rel))
+                self.assertEqual(snapshot(), before)
+
+    def test_status_withholds_untrusted_or_missing_atlas_audit_paths(self) -> None:
+        self.atlas = FakeAtlasPort()
+        version = self.enable()["atlas_version_id"]
+        atlas = self.store.atlas_dir(self.repo_hash)
+        current = atlas / ATLAS_CURRENT_MANIFEST
+        manifest = json.loads(current.read_text(encoding="utf-8"))
+        audit = atlas / manifest["audit_rel"]
+        (audit.parent / "link.json").symlink_to(audit)
+        (audit.parent / "link-dir").symlink_to(audit.parent, target_is_directory=True)
+        prefix = audit.parent.relative_to(atlas).as_posix()
+        other = audit.parent.with_name("older") / audit.name
+        other.parent.mkdir()
+        other.write_text("{}", encoding="utf-8")
+        cases = (
+            {"version_id": "superseded"},
+            {"audit_rel": None},
+            {"audit_rel": str(audit)},
+            {"audit_rel": f"{prefix}/../{version}/{audit.name}"},
+            {"audit_rel": f"{prefix}/link.json"},
+            {"audit_rel": f"{prefix}/link-dir/{audit.name}"},
+            {"audit_rel": other.relative_to(atlas).as_posix()},
+            {"audit_rel": f"{prefix}/missing.json"},
+            {"audit_path": f"{prefix}/conflicting.json"},
+        )
+        for changes in cases:
+            with self.subTest(changes=changes):
+                current.write_text(json.dumps({**manifest, **changes}), encoding="utf-8")
+                self.assertIsNone(self.cli("status", str(self.repo))["repos"][0]["atlas_audit_path"])
+
+        current.write_text(json.dumps(manifest), encoding="utf-8")
+        moved = current.rename(atlas / "saved.json")
+        current.symlink_to(moved)
+        self.assertIsNone(self.cli("status", str(self.repo))["repos"][0]["atlas_audit_path"])
+        current.unlink()
+        moved.rename(current)
+        moved_build = audit.parent.rename(audit.parent.with_name("saved-build"))
+        audit.parent.symlink_to(moved_build, target_is_directory=True)
+        self.assertIsNone(self.cli("status", str(self.repo))["repos"][0]["atlas_audit_path"])
 
     def test_internal_commit_reuses_head_tree_and_only_marks_atlas_checked(self) -> None:
         self.atlas = atlas = FakeAtlasPort()

@@ -11,13 +11,14 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from contracts.atlas_contract import ATLAS_CURRENT_MANIFEST, AtlasBuildResult, AtlasPort
+from contracts.atlas_contract import ATLAS_BUILDS_SUBDIR, ATLAS_CURRENT_MANIFEST, AtlasBuildResult, AtlasPort
 from contracts.ledger_contract import FactLedgerPort
 
 from .dead_code import sweep_snapshot_dead_code
@@ -25,7 +26,9 @@ from .events import advance_patrol, discover, process_events, queue_patrol
 from .judge import check_codex_runtime_ready, resolve_runtime_bbx_bin
 from .notify import publish_digest_and_notify
 from .snapshot import first_parent_distance, materialize_commit_tree, resolve_default_branch_oid, resolve_git_toplevel
-from .store import ATLAS_DEFAULTS, DEFAULT_COMMIT_INTERVAL, PatrolStoreError, StewardWorkspace, open_regular_file
+from .store import (
+    ATLAS_DEFAULTS, DEFAULT_COMMIT_INTERVAL, PatrolStoreError, StewardWorkspace, open_readonly_dir, open_regular_file,
+)
 
 
 STEWARD_LAUNCHD_LABEL = "com.bbx.posthoc-steward"
@@ -137,10 +140,12 @@ def _enable_repo(
 def _repo_status_view(steward: StewardWorkspace, entry: dict[str, Any]) -> dict[str, Any]:
     repo = Path(entry["repo_path"])
     baseline, in_repo = steward.load_dead_code_baseline(repo)
-    state = steward.load_events(entry["repo_hash"])
+    repo_hash = entry["repo_hash"]
+    state = steward.load_events(repo_hash)
     return {
         **ATLAS_DEFAULTS,
         **entry,
+        "atlas_audit_path": _atlas_audit_path(steward.atlas_dir(repo_hash), entry.get("atlas_version_id", "")),
         "baseline_in_repo": in_repo,
         "active_baseline_debt": sum(sum(counts.values()) for counts in baseline.values()),
         "llm_event_counts": dict(Counter(event["state"] for event in state["events"].values())),
@@ -175,16 +180,52 @@ def _dead_code(
     return {**sweep, "new_regressions": new}
 
 
+def _read_current_atlas_manifest(atlas_fd: int, version_id: str) -> dict[str, Any] | None:
+    with open_regular_file(ATLAS_CURRENT_MANIFEST, dir_fd=atlas_fd) as fd:
+        with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as stream:
+            manifest = json.load(stream)
+    return manifest if isinstance(manifest, dict) and manifest.get("version_id") == version_id else None
+
+
+def _open_atlas_dir(stack: ExitStack, atlas_dir: Path) -> int:
+    root_fd = stack.enter_context(open_readonly_dir(atlas_dir.parent.parent))
+    repo_fd = stack.enter_context(open_readonly_dir(atlas_dir.parent.name, dir_fd=root_fd))
+    return stack.enter_context(open_readonly_dir(atlas_dir.name, dir_fd=repo_fd))
+
+
 def _current_atlas_manifest_intact(atlas_dir: Path, version_id: str) -> bool:
     if not version_id:
         return False
     try:
-        with open_regular_file(atlas_dir / ATLAS_CURRENT_MANIFEST) as fd:
-            with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as stream:
-                manifest = json.load(stream)
+        with ExitStack() as stack:
+            return _read_current_atlas_manifest(_open_atlas_dir(stack, atlas_dir), version_id) is not None
     except (OSError, ValueError, RecursionError):
         return False
-    return isinstance(manifest, dict) and manifest.get("version_id") == version_id
+
+
+def _atlas_audit_path(atlas_dir: Path, version_id: str) -> str | None:
+    if not isinstance(version_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", version_id):
+        return None
+    try:
+        with ExitStack() as stack:
+            atlas_fd = _open_atlas_dir(stack, atlas_dir)
+            manifest = _read_current_atlas_manifest(atlas_fd, version_id)
+            if manifest is None:
+                return None
+            audit = manifest.get("audit_rel", manifest.get("audit_path"))
+            if not isinstance(audit, str) or manifest.get("audit_path", audit) != audit or "\\" in audit:
+                return None
+            parts = audit.split("/")
+            if (parts[:2] != [ATLAS_BUILDS_SUBDIR, version_id] or len(parts) < 3
+                    or any(part in {"", ".", ".."} for part in parts)):
+                return None
+            directory = atlas_fd
+            for part in parts[:-1]:
+                directory = stack.enter_context(open_readonly_dir(part, dir_fd=directory))
+            with open_regular_file(parts[-1], dir_fd=directory):
+                return str(atlas_dir.joinpath(*parts))
+    except (OSError, ValueError, RecursionError):
+        return None
 
 
 def _atlas(
