@@ -30,6 +30,11 @@ async function queryJSON(bin, args) {
   return JSON.parse(stdout);
 }
 
+async function queryText(bin, args, { maxBuffer, timeout }) {
+  const { stdout } = await execFileAsync(bin, args, { encoding: 'utf8', maxBuffer, timeout });
+  return stdout;
+}
+
 export async function handleStatus(data) {
   const uri = data?.workspaceUri;
   if (!uri) return { ok: true, status: null };
@@ -39,6 +44,27 @@ export async function handleStatus(data) {
     return { ok: true, status };
   } catch {
     return { ok: false, error: 'STATUS_QUERY_FAILED' };
+  }
+}
+
+export async function handleAtlasHtml(data) {
+  const { workspaceUri, variant, versionId } = data ?? {};
+  const unavailable = { ok: false, error: 'ATLAS_HTML_UNAVAILABLE' };
+  if (typeof workspaceUri !== 'string' || !workspaceUri || !['latest', 'delta'].includes(variant)) {
+    return unavailable;
+  }
+  if (versionId !== undefined && (typeof versionId !== 'string'
+      || !/^[A-Za-z0-9._-]{1,120}$/.test(versionId) || versionId === '.' || versionId === '..')) {
+    return unavailable;
+  }
+  try {
+    const repo = fileURLToPath(workspaceUri);
+    const args = ['-B', queryScript, '--repo', repo, '--atlas-html', variant];
+    if (versionId !== undefined) args.push(`--version=${versionId}`);
+    const html = await queryText(resolvePython(), args, { maxBuffer: 16 * 1024 * 1024, timeout: 8000 });
+    return { ok: true, html, variant, versionId: versionId ?? null };
+  } catch {
+    return unavailable;
   }
 }
 

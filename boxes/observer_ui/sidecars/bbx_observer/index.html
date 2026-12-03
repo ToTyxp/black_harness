@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="frame-src 'none'; child-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="frame-src 'self'; child-src 'self'">
   <title>BBX Observer</title>
   <link rel="stylesheet" href="/styles.css">
   <script src="/preload.js" defer></script>
@@ -28,6 +28,26 @@
       </dl>
     </section>
 
+    <section id="atlas" hidden aria-labelledby="atlas-heading">
+      <div class="section-heading">
+        <h2 id="atlas-heading">黑盒架构地图</h2>
+        <span id="atlas-mode"></span>
+      </div>
+      <p class="atlas-revision"><code id="atlas-head"></code><span id="atlas-unchanged" hidden>结构未变 · 0 Token 跳过</span></p>
+      <dl class="metrics">
+        <div><dt>模块</dt><dd id="atlas-module-count">—</dd></div>
+        <div><dt>违规</dt><dd id="atlas-violation-count">—</dd></div>
+        <div><dt>宽接口</dt><dd id="atlas-wide-count">—</dd></div>
+      </dl>
+      <ul id="atlas-modules" aria-label="模块"></ul>
+      <div class="atlas-actions">
+        <button type="button" id="atlas-latest">展开完整地图</button>
+        <button type="button" id="atlas-delta" hidden>查看增量对比</button>
+        <button type="button" id="atlas-copy">复制 CLI 命令</button>
+      </div>
+      <p id="atlas-state" role="status"></p>
+    </section>
+
     <p id="workspace-state" role="status">正在读取工作区账本</p>
     <section id="ledger" hidden aria-label="工作区账本">
       <h2>批次</h2>
@@ -38,5 +58,12 @@
       <ul id="events"></ul>
     </section>
   </main>
+  <dialog id="atlas-viewer" aria-labelledby="atlas-viewer-heading">
+    <header>
+      <h2 id="atlas-viewer-heading">黑盒架构地图</h2>
+      <button type="button" id="atlas-close" autofocus>关闭</button>
+    </header>
+    <iframe id="atlas-frame" title="黑盒架构地图" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
+  </dialog>
 </body>
 </html>

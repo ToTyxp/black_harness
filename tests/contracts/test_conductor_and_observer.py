@@ -40,6 +40,39 @@ def _git(repo, *args):
     ).stdout.strip()
 
 
+def _write_json(path, value):
+    path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def _publish_atlas(steward, repo, *, enabled=True, delta=None):
+    repo_hash = "repo_" + sha256(str(repo.resolve()).encode("utf-8")).hexdigest()[:12]
+    atlas = steward / repo_hash / "atlas"
+    version = "v1.deterministic"
+    build = atlas / "builds" / version
+    build.mkdir(parents=True)
+    _write_json(steward / "registry.json", {"repos": {repo_hash: {"enabled": enabled}}})
+    manifest = {
+        "version_id": version,
+        "head_oid": "a" * 40,
+        "checked_oid": "b" * 40,
+        "mode": "deterministic",
+        "audit_path": f"builds/{version}/atlas.audit.json",
+        "html_path": f"builds/{version}/atlas.html",
+        "delta_html_path": f"builds/{version}/atlas.delta.html",
+    }
+    audit = {
+        "summary": {"module_count": 1, "violation_count": 1, "wide_surface_count": 1},
+        "modules": [{"module_id": "sample", "label": "样例", "export_count": 40, "flags": ["wide_surface"]}],
+        "violations": [{"rule_id": "boundary", "subject_id": "sample"}],
+    }
+    _write_json(atlas / "current.json", manifest)
+    _write_json(build / "atlas.audit.json", audit)
+    (build / "atlas.html").write_text("<!doctype html><p>完整地图</p>", encoding="utf-8")
+    if delta is not None:
+        (build / "atlas.delta.html").write_text(delta, encoding="utf-8")
+    return atlas, manifest, audit
+
+
 class ConductorTests(unittest.TestCase):
     def test_declarative_plugin_and_current_cli_contract(self):
         manifest = json.loads((CONDUCTOR / "plugin.json").read_text(encoding="utf-8"))
@@ -80,18 +113,28 @@ class ConductorTests(unittest.TestCase):
 
 
 class ObserverTests(unittest.TestCase):
-    def _query(self, repo, logs):
+    def _query(self, repo, logs, steward=None):
+        args = ["--steward-dir", str(steward)] if steward is not None else []
         completed = subprocess.run(
-            [sys.executable, "-B", str(SIDECAR / "ro_query.py"), "--repo", str(repo), "--log-dir", str(logs)],
+            [sys.executable, "-B", str(SIDECAR / "ro_query.py"), "--repo", str(repo), "--log-dir", str(logs), *args],
             check=True, capture_output=True, text=True, timeout=10,
         )
         return json.loads(completed.stdout)
+
+    def _html(self, repo, steward, variant, *args):
+        return subprocess.run(
+            [sys.executable, "-B", str(SIDECAR / "ro_query.py"), "--repo", str(repo),
+             "--steward-dir", str(steward), "--atlas-html", variant, *args],
+            capture_output=True, timeout=10,
+        )
 
     def test_query_does_not_create_files_in_empty_workspace(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             before = _snapshot(root)
-            self.assertEqual(self._query(root, root / "missing-logs"), {"runs": [], "merges": [], "events": []})
+            self.assertEqual(self._query(root, root / "missing-logs", root / "missing-steward"), {
+                "runs": [], "merges": [], "events": [], "atlas": None,
+            })
             self.assertEqual(_snapshot(root), before)
 
     def test_query_reads_linked_worktree_ledgers_without_touching_mtimes(self):
@@ -143,6 +186,69 @@ class ObserverTests(unittest.TestCase):
             ])
             self.assertEqual(_snapshot(root), before)
 
+    def test_query_reads_enabled_atlas_and_legacy_registry_without_mutation(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, steward = root / "repo's workspace", root / "steward"
+            repo.mkdir()
+            atlas, manifest, audit = _publish_atlas(steward, repo)
+            (steward / "registry.json").rename(steward / "repos.json")
+            before = _snapshot(root)
+
+            self.assertEqual(self._query(repo, root / "missing-logs", steward)["atlas"], {
+                "version_id": manifest["version_id"], "head_oid": manifest["head_oid"],
+                "checked_oid": manifest["checked_oid"], "mode": manifest["mode"], **audit,
+                "html_available": True, "delta_available": False,
+                "steward_cmd": f"bbx-steward atlas {shlex.quote(str(repo))}",
+            })
+            latest = self._html(repo, steward, "latest", "--version", manifest["version_id"])
+            self.assertEqual(latest.returncode, 0, latest.stderr)
+            self.assertEqual(latest.stdout, (atlas / manifest["html_path"]).read_bytes())
+            self.assertNotEqual(self._html(repo, steward, "delta").returncode, 0)
+            self.assertEqual(_snapshot(root), before)
+
+    def test_atlas_rejects_manifest_path_traversal_and_symlinks(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, steward = root / "repo", root / "steward"
+            repo.mkdir()
+            atlas, manifest, _ = _publish_atlas(steward, repo)
+            current = atlas / "current.json"
+            build = atlas / "builds" / manifest["version_id"]
+            (build / "linked.html").symlink_to(build / "atlas.html")
+            (build / "linked-dir").symlink_to(build, target_is_directory=True)
+            for changes in (
+                {"version_id": ".."},
+                {"html_path": f"builds/{manifest['version_id']}/../other/atlas.html"},
+                {"html_path": str(build / "atlas.html")},
+                {"html_path": "builds/other/atlas.html"},
+                {"html_path": f"builds/{manifest['version_id']}/linked.html"},
+                {"html_path": f"builds/{manifest['version_id']}/linked-dir/atlas.html"},
+            ):
+                with self.subTest(changes=changes):
+                    _write_json(current, {**manifest, **changes})
+                    before = _snapshot(root)
+                    self.assertIsNone(self._query(repo, root / "missing-logs", steward)["atlas"])
+                    html = self._html(repo, steward, "latest")
+                    self.assertNotEqual(html.returncode, 0)
+                    self.assertEqual(html.stdout, b"")
+                    self.assertEqual(_snapshot(root), before)
+
+    def test_atlas_raw_html_rejects_over_limit_and_non_utf8(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, steward = root / "repo", root / "steward"
+            repo.mkdir()
+            atlas, manifest, _ = _publish_atlas(steward, repo)
+            target = atlas / manifest["html_path"]
+            for payload in (b"a" * (12 * 1024 * 1024 + 1), b"\xff"):
+                target.write_bytes(payload)
+                before = _snapshot(root)
+                html = self._html(repo, steward, "latest")
+                self.assertNotEqual(html.returncode, 0)
+                self.assertEqual(html.stdout, b"")
+                self.assertEqual(_snapshot(root), before)
+
     def test_sidecar_registers_read_only_routes_and_polls_runtime(self):
         self.assertEqual(json.loads((OBSERVER / "plugin.json").read_text())["name"], "bbx-observer")
         config = json.loads((SIDECAR / "sidecar.json").read_text())
@@ -175,6 +281,15 @@ export class Response {
             fake_bbx.chmod(0o700)
             repo = root / "empty"
             repo.mkdir()
+            steward = root / "steward"
+            disabled = root / "disabled"
+            disabled.mkdir()
+            _publish_atlas(disabled, repo, enabled=False)
+            delta = "<!doctype html><p>" + "架构增量🔎" * 220_000 + "</p>"
+            _publish_atlas(steward, repo, delta=delta)
+            self.assertGreater(len(delta.encode("utf-8")), 2.5 * 1024 * 1024)
+            # A legacy enabled entry cannot override the disabled entry in the current registry.
+            shutil.copyfile(steward / "registry.json", disabled / "repos.json")
             script = """
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
@@ -183,10 +298,13 @@ import { routes } from 'sidecar_sdk';
 
 assert.deepEqual(routes.map(({ path, method }) => [path, method]), [
   ['/', 'GET'], ['/styles.css', 'GET'], ['/app.js', 'GET'],
-  ['/api/status', 'POST'], ['/api/pool-live', 'POST'],
+  ['/api/status', 'POST'], ['/api/pool-live', 'POST'], ['/api/atlas-html', 'POST'],
 ]);
 const route = (path) => routes.find((entry) => entry.path === path).handler;
-assert.match(route('/')(), /BBX Observer/);
+const page = route('/')();
+assert.match(page, /BBX Observer/);
+assert.match(page, /frame-src 'self'; child-src 'self'/);
+assert.match(page, /sandbox="allow-scripts" referrerpolicy="no-referrer"/);
 assert.match(route('/styles.css')().contentType, /^text\\/css/);
 assert.match(route('/app.js')().body, /\\/api\\/pool-live/);
 const { ok, pool } = await route('/api/pool-live')();
@@ -194,17 +312,38 @@ assert.equal(ok, true);
 assert.equal(pool.running, true);
 assert.equal(pool.active_turns, 2);
 assert.equal('private' in pool, false);
-const status = await route('/api/status')({ workspaceUri: pathToFileURL(process.argv[1]).href });
-assert.deepEqual(status, { ok: true, status: { runs: [], merges: [], events: [] } });
+const workspaceUri = pathToFileURL(process.argv[1]).href;
+const getStatus = () => route('/api/status')({ workspaceUri });
+const getHtml = route('/api/atlas-html');
+const unavailable = { ok: false, error: 'ATLAS_HTML_UNAVAILABLE' };
+const originalSteward = process.env.BBX_STEWARD_STATE_DIR;
+process.env.BBX_STEWARD_STATE_DIR = process.argv[2];
+assert.deepEqual(await getStatus(), { ok: true, status: { runs: [], merges: [], events: [], atlas: null } });
+assert.deepEqual(await getHtml({ workspaceUri, variant: 'latest' }), unavailable);
+
+process.env.BBX_STEWARD_STATE_DIR = originalSteward;
+const { status } = await getStatus();
+const versionId = status.atlas.version_id;
+assert.equal(status.atlas.delta_available, true);
+const result = await getHtml({ workspaceUri, variant: 'delta', versionId });
+assert.equal(result.ok, true);
+assert.equal(result.variant, 'delta');
+assert.equal(result.versionId, versionId);
+assert.equal(result.html, '<!doctype html><p>' + '架构增量🔎'.repeat(220_000) + '</p>');
+assert.deepEqual(await getHtml({ workspaceUri, variant: 'delta', versionId: 'old' }), unavailable);
+assert.deepEqual(await getHtml({ workspaceUri, variant: 'delta', versionId: '../v1' }), unavailable);
+assert.deepEqual(await getHtml({ workspaceUri, variant: 'unsupported', versionId }), unavailable);
+assert.deepEqual(await getHtml({ workspaceUri: 'https://example.invalid', variant: 'latest' }), unavailable);
 """
-            before = _snapshot(repo)
+            before = _snapshot(root)
             result = subprocess.run(
-                ["node", "--input-type=module", "-e", script, str(repo)], cwd=sidecar,
-                env={**os.environ, "BBX_RUNTIME_BIN": str(fake_bbx), "BBX_LOG_DIR": str(root / "missing")},
+                ["node", "--input-type=module", "-e", script, str(repo), str(disabled)], cwd=sidecar,
+                env={**os.environ, "BBX_RUNTIME_BIN": str(fake_bbx), "BBX_LOG_DIR": str(root / "missing"),
+                     "BBX_STEWARD_STATE_DIR": str(steward), "BBX_PYTHON": sys.executable},
                 capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(_snapshot(repo), before)
+            self.assertEqual(_snapshot(root), before)
             self.assertFalse((root / "missing").exists())
 
 

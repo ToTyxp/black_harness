@@ -47,6 +47,100 @@ function renderRows(id, rows, labelFor, detailFor, timeFor) {
   }
 }
 
+const atlasViewer = byId('atlas-viewer');
+const atlasFrame = byId('atlas-frame');
+const atlasState = byId('atlas-state');
+// Archify is self-contained. Its inline scripts and resources can run without network access.
+const atlasFramePolicy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; `
+  + `script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'">`;
+let atlasSelection = null;
+let openingAtlas = false;
+
+function renderAtlas(atlas, uri) {
+  if (atlasSelection?.uri !== uri || atlasSelection?.atlas.version_id !== atlas?.version_id) {
+    atlasState.textContent = '';
+  }
+  atlasSelection = atlas ? { atlas, uri } : null;
+  byId('atlas').hidden = !atlas;
+  if (!atlas) return;
+
+  const { mode, checked_oid: checked, head_oid: head, summary, modules, violations } = atlas;
+  byId('atlas-mode').textContent = mode || '—';
+  byId('atlas-head').textContent = typeof head === 'string' && head ? head.slice(0, 12) : '—';
+  byId('atlas-unchanged').hidden = !checked || !head || checked === head;
+  byId('atlas-module-count').textContent = summary?.module_count ?? modules.length;
+  byId('atlas-violation-count').textContent = summary?.violation_count ?? violations.length;
+  byId('atlas-wide-count').textContent = summary?.wide_surface_count ?? modules.filter(({ flags }) => (
+    Array.isArray(flags) && (flags.includes('wide_surface') || flags.includes('wide-surface'))
+  )).length;
+  byId('atlas-latest').disabled = !atlas.html_available;
+  byId('atlas-delta').hidden = !atlas.delta_available;
+
+  const violationCounts = new Map();
+  for (const { subject_id: subject } of violations) {
+    violationCounts.set(subject, (violationCounts.get(subject) ?? 0) + 1);
+  }
+  const ranked = modules.map((module) => ({
+    module,
+    count: violationCounts.get(module.module_id) ?? module.violation_count ?? 0,
+  })).sort((left, right) => right.count - left.count);
+  const list = byId('atlas-modules');
+  list.replaceChildren();
+  for (const { module, count } of ranked) {
+    const item = document.createElement('li');
+    const label = document.createElement('strong');
+    const detail = document.createElement('span');
+    label.textContent = module.label || module.module_id;
+    detail.textContent = count ? `${count} 项违规` : `${module.export_count ?? 0} 个导出`;
+    if (count) item.dataset.violation = 'true';
+    item.append(label, detail);
+    list.append(item);
+  }
+}
+
+async function openAtlas(variant) {
+  if (!atlasSelection || openingAtlas) return;
+  const { atlas, uri } = atlasSelection;
+  const versionId = atlas.version_id;
+  openingAtlas = true;
+  atlasState.textContent = '正在读取架构地图';
+  try {
+    const reply = await read('/api/atlas-html', { workspaceUri: uri, variant, versionId });
+    if (atlasSelection?.uri !== uri || atlasSelection?.atlas.version_id !== versionId) return;
+    if (reply.versionId !== versionId || reply.variant !== variant) throw new Error('Atlas selection changed');
+    const heading = variant === 'delta' ? '黑盒架构地图 · 增量对比' : '黑盒架构地图';
+    byId('atlas-viewer-heading').textContent = heading;
+    atlasFrame.title = heading;
+    atlasFrame.srcdoc = reply.html.replace(/^(\s*<!doctype html\s*>)?/i, `$&${atlasFramePolicy}`);
+    atlasViewer.showModal();
+    atlasState.textContent = '';
+  } catch {
+    if (atlasSelection?.uri === uri && atlasSelection?.atlas.version_id === versionId) {
+      atlasState.textContent = '架构地图暂不可用，请刷新后重试';
+    }
+  } finally {
+    openingAtlas = false;
+  }
+}
+
+byId('atlas-latest').addEventListener('click', () => void openAtlas('latest'));
+byId('atlas-delta').addEventListener('click', () => void openAtlas('delta'));
+byId('atlas-copy').addEventListener('click', async () => {
+  if (!atlasSelection) return;
+  try {
+    await navigator.clipboard.writeText(atlasSelection.atlas.steward_cmd);
+    atlasState.textContent = '已复制 CLI 命令';
+  } catch {
+    atlasState.textContent = '无法复制 CLI 命令';
+  }
+});
+byId('atlas-close').addEventListener('click', () => atlasViewer.close());
+atlasViewer.addEventListener('cancel', (event) => {
+  event.preventDefault();
+  if (document.activeElement !== atlasFrame) atlasViewer.close();
+});
+atlasViewer.addEventListener('close', () => atlasFrame.removeAttribute('srcdoc'));
+
 let pollingPool = false;
 async function refreshPool() {
   if (pollingPool) return;
@@ -77,7 +171,9 @@ async function refreshLedger() {
   const state = byId('workspace-state');
   const ledger = byId('ledger');
   try {
-    const { status } = await read('/api/status', { workspaceUri: await workspaceUri() });
+    const uri = await workspaceUri();
+    const { status } = await read('/api/status', { workspaceUri: uri });
+    renderAtlas(status?.atlas, uri);
     if (status) {
       renderRows(
         'runs',
@@ -96,6 +192,7 @@ async function refreshLedger() {
     ledger.hidden = !status;
     state.textContent = status ? '' : '当前会话未关联工作区';
   } catch {
+    renderAtlas(null, '');
     ledger.hidden = true;
     state.textContent = '工作区账本暂不可用';
   } finally {

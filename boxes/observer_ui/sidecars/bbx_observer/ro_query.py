@@ -1,30 +1,36 @@
-"""Read local BBX ledgers without acquiring locks or changing the files."""
+"""Read local BBX ledgers and atlas artifacts without acquiring locks or changing files."""
 
 from __future__ import annotations
 
 import argparse
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import errno
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
+from shlex import quote
 import stat
 import subprocess
+import sys
 
 _MISSING = {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}
 _RUN_FIELDS = ("target_ref", "base_sha", "planned_slices", "ts")
 _MERGE_FIELDS = ("verified_sha", "target_ref", "main_after", "merged_at", "runs")
 _EVENT_FIELDS = ("event_id", "ts", "component", "action", "exit_code", "duration_ms", "is_anomaly", "anomaly_type")
+_VERSION_ID = re.compile(r"[A-Za-z0-9._-]{1,120}")
+_ATLAS_ARTIFACTS = {"audit": "atlas.audit.json", "html": "atlas.html", "delta_html": "atlas.delta.html", "ir": None}
+_ATLAS_HTML_LIMIT = 12 * 1024 * 1024
 
 
 @contextmanager
-def _directory(path, parent=None):
+def _directory(path, parent=None, *, missing=_MISSING):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     except OSError as exc:
-        if exc.errno not in _MISSING:
+        if exc.errno not in missing:
             raise
         yield None
     else:
@@ -43,11 +49,11 @@ def _entries(directory, suffix):
 
 
 @contextmanager
-def _stream(directory, name):
+def _stream(directory, name, *, missing=_MISSING):
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     except OSError as exc:
-        if exc.errno not in _MISSING:
+        if exc.errno not in missing:
             raise
         yield None
     else:
@@ -184,8 +190,122 @@ def _inspect_repo(common, limit):
     return runs[:limit], merges[:limit]
 
 
-def query(repo=None, log_dir=None, *, limit=20):
-    """Return recent run, merge and event summaries. An omitted repo reads global events."""
+def _steward_registry(directory):
+    for name in ("registry.json", "repos.json"):
+        try:
+            with _stream(directory, name, missing=()) as stream:
+                return _object(stream.read()) if stream else None
+        except FileNotFoundError:
+            continue
+    return None
+
+
+def _atlas_parts(manifest, kind, filename, version):
+    prefix = ["builds", version]
+    default = "/".join([*prefix, filename]) if filename else None
+    if f"{kind}_path" in manifest and kind in manifest and manifest[f"{kind}_path"] != manifest[kind]:
+        raise ValueError("Conflicting atlas artifact paths")
+    path = manifest.get(f"{kind}_path", manifest.get(kind, default))
+    if path is None:
+        return None
+    if not isinstance(path, str) or "\x00" in path or "\\" in path:
+        raise ValueError("Invalid atlas artifact path")
+    parts = path.split("/")
+    if parts[:2] != prefix or len(parts) < 3 or any(part in {"", ".", ".."} for part in parts):
+        raise ValueError("Invalid atlas artifact path")
+    return parts[2:]
+
+
+def _atlas_stream(stack, directory, parts):
+    if parts is None:
+        return None
+    for part in parts[:-1]:
+        directory = stack.enter_context(_directory(part, directory, missing=(errno.ENOENT,)))
+        if directory is None:
+            return None
+    return stack.enter_context(_stream(directory, parts[-1], missing=(errno.ENOENT,)))
+
+
+@contextmanager
+def _atlas_files(workspace, steward_dir, version=None):
+    root = Path(steward_dir or os.environ.get("BBX_STEWARD_STATE_DIR") or "~/.local/state/bbx/steward").expanduser()
+    repo_hash = "repo_" + sha256(str(workspace).encode("utf-8", "surrogatepass")).hexdigest()[:12]
+    with ExitStack() as stack:
+        root_fd = stack.enter_context(_directory(root, missing=()))
+        registry = _steward_registry(root_fd)
+        repos = (registry or {}).get("repos")
+        entry = repos.get(repo_hash) if isinstance(repos, dict) else None
+        if not isinstance(entry, dict) or entry.get("enabled") is not True:
+            raise ValueError("Steward is disabled for this repository")
+
+        atlas_fd = root_fd
+        for part in (repo_hash, "atlas"):
+            atlas_fd = stack.enter_context(_directory(part, atlas_fd, missing=()))
+        with _stream(atlas_fd, "current.json", missing=()) as stream:
+            manifest = _object(stream.read()) if stream else None
+        if manifest is None:
+            raise ValueError("Invalid atlas manifest")
+        current = manifest.get("version_id")
+        if not isinstance(current, str) or not _VERSION_ID.fullmatch(current) or current in {".", ".."}:
+            raise ValueError("Invalid atlas version")
+        if version is not None and version != current:
+            raise ValueError("Atlas version is no longer current")
+
+        build_fd = atlas_fd
+        for part in ("builds", current):
+            build_fd = stack.enter_context(_directory(part, build_fd, missing=()))
+        files = {
+            kind: _atlas_stream(stack, build_fd, _atlas_parts(manifest, kind, filename, current))
+            for kind, filename in _ATLAS_ARTIFACTS.items()
+        }
+        yield manifest, files
+
+
+def _atlas_summary(workspace, steward_dir):
+    if workspace is None:
+        return None
+    try:
+        with _atlas_files(workspace, steward_dir) as (manifest, files):
+            audit = _object(files["audit"].read()) if files["audit"] else None
+            if audit is None:
+                return None
+            modules = audit.get("modules", [])
+            violations = audit.get("violations", [])
+            if any(not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows)
+                   for rows in (modules, violations)):
+                return None
+            head = manifest.get("head_oid") or audit.get("head_oid", "")
+            return {
+                "version_id": manifest["version_id"],
+                "checked_oid": manifest.get("checked_oid") or head,
+                "head_oid": head,
+                "mode": manifest.get("mode") or audit.get("mode", ""),
+                "summary": audit.get("summary", {}),
+                "modules": modules,
+                "violations": violations,
+                "html_available": files["html"] is not None,
+                "delta_available": files["delta_html"] is not None,
+                "steward_cmd": f"bbx-steward atlas {quote(str(workspace))}",
+            }
+    except (OSError, ValueError):
+        return None
+
+
+def _atlas_html(repo, steward_dir, variant, version):
+    workspace = Path(repo).expanduser().resolve()
+    with _atlas_files(workspace, steward_dir, version) as (_, files):
+        stream = files["html" if variant == "latest" else "delta_html"]
+        if stream is None:
+            raise ValueError("Atlas HTML is missing")
+        raw = stream.read(_ATLAS_HTML_LIMIT + 1)
+        if len(raw) > _ATLAS_HTML_LIMIT:
+            raise ValueError("Atlas HTML exceeds the size limit")
+        raw.decode("utf-8")
+        return raw
+
+
+def query(repo=None, log_dir=None, limit=20, steward_dir=None):
+    """Return recent ledger rows and the published atlas summary for the workspace."""
     if not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
     workspace = Path(repo).expanduser().resolve() if repo is not None else None
@@ -204,15 +324,27 @@ def query(repo=None, log_dir=None, *, limit=20):
         else:
             with _directory("events", log_fd) as directory:
                 events = _events(directory, repo_hashes, limit)
-    return {"runs": runs, "merges": merges, "events": events}
+    return {"runs": runs, "merges": merges, "events": events, "atlas": _atlas_summary(workspace, steward_dir)}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, help="workspace root")
     parser.add_argument("--log-dir", type=Path, help="directory containing events/")
+    parser.add_argument("--steward-dir", type=Path, help="steward state directory")
+    parser.add_argument("--atlas-html", choices=("latest", "delta"), help="write the selected atlas HTML to stdout")
+    parser.add_argument("--version", help="require this atlas version to be current")
     args = parser.parse_args()
-    print(json.dumps(query(args.repo, args.log_dir)))
+    if args.atlas_html:
+        if args.repo is None:
+            parser.error("--atlas-html requires --repo")
+        try:
+            raw = _atlas_html(args.repo, args.steward_dir, args.atlas_html, args.version)
+        except (OSError, RuntimeError, ValueError):
+            parser.exit(1, "Atlas HTML unavailable\n")
+        sys.stdout.buffer.write(raw)
+        return
+    print(json.dumps(query(args.repo, args.log_dir, steward_dir=args.steward_dir)))
 
 
 if __name__ == "__main__":
