@@ -141,6 +141,10 @@ def create_worker(repo, path, base, run_id, slice_id, hooks, fence):
         (worker / ".git").rename(worker / _STEP)
         (worker / ".git").write_text(_GIT_POINTER, encoding="ascii")
         shutil.copytree(hooks, metadata / "hooks", ignore=shutil.ignore_patterns("__pycache__"))
+        (metadata / "hooks").chmod(0o700)
+        for hook_entry in (metadata / "hooks").rglob("*"):
+            if not hook_entry.is_symlink():
+                hook_entry.chmod(0o700 if hook_entry.is_dir() or (hook_entry.stat().st_mode & 0o111) else 0o600)
         config = {**g.IDENTITY_CONFIG, "core.hooksPath": ".task-tmp/hooks",
                   "bbx.runId": run_id, "bbx.sliceId": slice_id}
         for key, value in config.items():

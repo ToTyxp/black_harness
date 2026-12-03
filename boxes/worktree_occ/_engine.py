@@ -147,13 +147,16 @@ class WorktreeOccEngine:
                 wakeups += 1
         results, durations = zip(*(outcome[sid] for sid in planned))
         wall = monotonic() - start
+        wall_ms = max(0, round(wall * 1000))
+        crit_ms = max(0, round(max(durations) * 1000))
+        speedup = round(max(0.0, sum(durations)) / wall, 3) if wall_ms > 0 and wall > 0 else 1.0
         breakers = [result for result in results if
                     "loop_breaker" in result.get("reason", "").lower()
                     or result.get("turn", {}).get("metrics", {}).get("loop_breaker")
                     or result.get("turn", {}).get("metrics", {}).get("loop_breakers_tripped")]
         return {"ok": all(result["ok"] for result in results), "run_id": run_id, "results": list(results),
-                "batch_wall_ms": round(wall * 1000), "critical_path_ms": round(max(durations) * 1000),
-                "parallel_speedup_ratio": round(sum(durations) / wall, 3), "coordinator_wakeups": wakeups,
+                "batch_wall_ms": wall_ms, "critical_path_ms": crit_ms,
+                "parallel_speedup_ratio": speedup, "coordinator_wakeups": wakeups,
                 "auto_healed_slices": sum(bool(result.get("auto_healed") and result["ok"]) for result in results),
                 "loop_breakers_tripped": len(breakers)}
 
