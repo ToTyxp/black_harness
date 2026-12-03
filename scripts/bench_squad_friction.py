@@ -48,8 +48,9 @@ class Trial:
         self.wakeups = 0
         self.started = monotonic()
 
-    def cli(self, command, *args, code=0):
-        self.wakeups += 1
+    def cli(self, command, *args, code=0, count=True):
+        if count:
+            self.wakeups += 1
         output = StringIO()
         argv = [command, str(self.repo), *args]
         with redirect_stdout(output):
@@ -68,10 +69,7 @@ class Trial:
         return scorecard
 
     def status(self):
-        before = self.wakeups
-        result = self.cli("status", self.run_id)["run"]
-        self.wakeups = before
-        return result
+        return self.cli("status", self.run_id, count=False)["run"]
 
     def merge_and_gc(self, tip, *, reclaimed):
         self.cli("merge-main", self.branch, tip)
@@ -108,6 +106,8 @@ def auto_heal(runtime, root):
     new = Trial(runtime, root, "heal-new", slices)
     batch = new.batch("--max-attempts", "2", "--effort", "medium")
     assert batch["auto_healed_slices"] == 2, batch
+    assert 0 < batch["critical_path_ms"] <= batch["batch_wall_ms"], batch
+    assert batch["parallel_speedup_ratio"] > 1, batch
     assert all(row["staged"] and row["auto_healed"] for row in batch["results"]), batch
     for sid, row in new.status()["slices"].items():
         first, second = row["rounds"]
@@ -153,12 +153,13 @@ def disjoint(runtime, root):
 
 
 def prepare_target(child, packed):
+    # An imported slice commit may already be packed. Commit target-only data to control
+    # the representation of the exact rebase tip and the object count in the worker fetch.
+    for index in range(120 if packed else 1):
+        (child / f"target-{index}").write_text(f"Target content {index}\n", encoding="utf-8")
+    git(child, "add", ".")
+    git(child, "commit", "-m", "Advance the child with target-only data")
     if packed:
-        # Give the rebase fetch enough target-only objects to retain a pack in the worker.
-        for index in range(120):
-            (child / f"target-{index}").write_text(f"Target content {index}\n", encoding="utf-8")
-        git(child, "add", ".")
-        git(child, "commit", "-m", "Advance the child with packed target data")
         git(child, "gc")
     tip = git(child, "rev-parse", "HEAD").stdout.strip()
     common = Path(git(child, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
@@ -229,8 +230,8 @@ def collision(runtime, root, *, packed):
 def loop_breaker(runtime, root):
     repo_path = "src/unused.txt"
     old = Trial(runtime, root, "breaker-old", [slice_spec("loop", "REPEATED_FAILURES LEGACY_REPLAY", repo_path)])
-    timed_out = old.run("loop", code=1)
-    assert timed_out["reason"] == "turn_failed", timed_out
+    legacy_failure = old.run("loop", code=1)
+    assert legacy_failure["reason"] == "turn_failed", legacy_failure
     before = old.result()
 
     new = Trial(runtime, root, "breaker-new", [slice_spec("loop", "REPEATED_FAILURES", repo_path)])
@@ -241,7 +242,7 @@ def loop_breaker(runtime, root):
     turn = result["turn"]
     assert turn["metrics"]["step_count"] == 4 and turn["metrics"]["last_tool_kind"] == "commandExecution", turn
     cutoff_ms = round(turn["metrics"]["elapsed_sec"] * 1000)
-    assert cutoff_ms < 1500 and timed_out["turn"]["metrics"]["elapsed_sec"] >= 2, (cutoff_ms, timed_out)
+    assert cutoff_ms < 1500 and legacy_failure["turn"]["metrics"]["elapsed_sec"] >= 2, (cutoff_ms, legacy_failure)
     after = new.result()
     assert after["wall_ms"] < before["wall_ms"], (before, after)
     return before, {**after, "cutoff_ms": cutoff_ms}, new.batches, turn["preflight_event_id"]
