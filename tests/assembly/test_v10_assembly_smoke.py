@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import plistlib
 from shlex import join
+import shutil
 from stat import S_IMODE
 import subprocess
 import sys
@@ -23,6 +24,22 @@ from tests.assembly.fixtures import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _clone_or_init_v10_repo(v10_clone: Path) -> None:
+    if (REPO_ROOT / ".git").exists():
+        git(REPO_ROOT, "clone", "--quiet", "--no-local", str(REPO_ROOT), str(v10_clone))
+        return
+
+    shutil.copytree(
+        REPO_ROOT, v10_clone, symlinks=True,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"),
+    )
+    git(v10_clone, "init", "-b", "main")
+    git(v10_clone, "config", "user.name", "Rel")
+    git(v10_clone, "config", "user.email", "rel@example.com")
+    git(v10_clone, "add", "-A")
+    git(v10_clone, "commit", "-m", "chore: snapshot")
 
 
 class AssemblySmokeTests(unittest.TestCase):
@@ -524,9 +541,9 @@ class AssemblySmokeTests(unittest.TestCase):
         v9_plist = la_dir / "com.gemini-codex.triage-mailer.plist"
         v9_plist.write_bytes(b"v9-plist-marker")
 
-        # Create a temp V10 Git clone with two distinct V10 commits so --from-git extracts exact Git trees!
+        # Use two distinct V10 commits so --from-git extracts exact Git trees.
         v10_clone = self.tmp / "v10-repo-clone"
-        subprocess.run(["git", "clone", "--quiet", "--no-local", str(REPO_ROOT), str(v10_clone)], check=True)
+        _clone_or_init_v10_repo(v10_clone)
         # Overlay current working tree changes into commit 1 and commit 2
         for layer in ("vocab", "contracts", "boxes", "assembly", "scripts"):
             subprocess.run(["rm", "-rf", str(v10_clone / layer)], check=True)
@@ -751,7 +768,7 @@ class AssemblySmokeTests(unittest.TestCase):
 
         # ISSUE-3, 6, 7, 8, 9: Non-V10 commit rejected; relative --releases-dir works; smoke failure rolls back pointers!
         v10_clone = self.tmp / "v10-cut2"
-        subprocess.run(["git", "clone", "--quiet", "--no-local", str(REPO_ROOT), str(v10_clone)], check=True)
+        _clone_or_init_v10_repo(v10_clone)
         for layer in ("vocab", "contracts", "boxes", "assembly", "scripts"):
             subprocess.run(["rm", "-rf", str(v10_clone / layer)], check=True)
             subprocess.run(["cp", "-R", str(REPO_ROOT / layer), str(v10_clone / layer)], check=True)
