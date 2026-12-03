@@ -92,8 +92,13 @@ def judge_event(
         raise subprocess.TimeoutExpired("steward judge", 600)
     if proc.returncode != 0 or not output_file.is_file():
         raise PatrolStoreError(f"Steward judge exec failed (rc={proc.returncode})")
+    raw_text = output_file.read_text(encoding="utf-8").strip()
+    if raw_text.startswith("```"):
+        lines = raw_text.splitlines()
+        if len(lines) >= 2 and lines[-1].strip() == "```":
+            raw_text = "\n".join(lines[1:-1]).strip()
     try:
-        result = json.loads(output_file.read_text(encoding="utf-8"))
+        result = json.loads(raw_text)
     except (ValueError, RecursionError) as exc:
         raise PatrolStoreError("Steward judge returned invalid JSON") from exc
     if not isinstance(result, dict):

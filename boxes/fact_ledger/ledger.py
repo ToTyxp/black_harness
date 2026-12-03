@@ -31,7 +31,8 @@ from .storage import (
 def _repo_hash(repo: str) -> str:
     if not repo:
         return "unknown"
-    digest = hashlib.sha256(repo.encode("utf-8", "surrogatepass")).hexdigest()
+    target = os.path.realpath(repo) if os.path.exists(repo) else repo
+    digest = hashlib.sha256(target.encode("utf-8", "surrogatepass")).hexdigest()
     return "repo_" + digest[:12]
 
 

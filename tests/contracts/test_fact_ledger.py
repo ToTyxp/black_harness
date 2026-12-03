@@ -224,6 +224,23 @@ class FactLedgerTests(unittest.TestCase):
         filtered, _ = self.ledger.read_local_anomaly_events(repo_hash=batch_all[0].repo_hash, since_cursor=tail)
         self.assertEqual([item.event_id for item in filtered], [e_new_a])
 
+    def test_repo_hash_canonicalizes_existing_symlink_paths(self):
+        real_repo = self.root / "real-repo"
+        real_repo.mkdir(parents=True)
+        link_repo = self.root / "link-repo"
+        link_repo.symlink_to(real_repo)
+        self.ledger.append_event(
+            FactEventInput("codex_runner", "turn_failed", 1, is_anomaly=True, anomaly_type="TURN_EXEC_ERROR",
+                           workspace=str(real_repo), repo=str(real_repo), raw_diag="from real")
+        )
+        self.ledger.append_event(
+            FactEventInput("codex_runner", "turn_failed", 1, is_anomaly=True, anomaly_type="TURN_EXEC_ERROR",
+                           workspace=str(link_repo), repo=str(link_repo), raw_diag="from link")
+        )
+        items, _ = self.ledger.read_local_anomaly_events()
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0].repo_hash, items[1].repo_hash)
+
 
 if __name__ == "__main__":
     unittest.main()
