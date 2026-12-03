@@ -203,9 +203,11 @@ def _steward_registry(directory):
 def _atlas_parts(manifest, kind, filename, version):
     prefix = ["builds", version]
     default = "/".join([*prefix, filename]) if filename else None
-    if f"{kind}_path" in manifest and kind in manifest and manifest[f"{kind}_path"] != manifest[kind]:
+    keys = [k for k in (f"{kind}_rel", f"{kind}_path", kind) if k in manifest]
+    values = {manifest[k] for k in keys}
+    if len(values) > 1:
         raise ValueError("Conflicting atlas artifact paths")
-    path = manifest.get(f"{kind}_path", manifest.get(kind, default))
+    path = manifest[keys[0]] if keys else default
     if path is None:
         return None
     if not isinstance(path, str) or "\x00" in path or "\\" in path:

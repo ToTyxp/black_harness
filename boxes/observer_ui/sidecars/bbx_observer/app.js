@@ -50,9 +50,14 @@ function renderRows(id, rows, labelFor, detailFor, timeFor) {
 const atlasViewer = byId('atlas-viewer');
 const atlasFrame = byId('atlas-frame');
 const atlasState = byId('atlas-state');
-// Archify is self-contained. Its inline scripts and resources can run without network access.
+// Archify is self-contained. Its inline scripts and nested delta srcdoc frames run without network access.
 const atlasFramePolicy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; `
-  + `script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'">`;
+  + `script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src 'self'; child-src 'self'; `
+  + `img-src data: blob:; font-src data:; base-uri 'none'">`;
+const ATLAS_MODE_LABELS = {
+  llm_enriched: '已评注 (LLM)',
+  deterministic: '实证骨架',
+};
 let atlasSelection = null;
 let openingAtlas = false;
 
@@ -65,7 +70,7 @@ function renderAtlas(atlas, uri) {
   if (!atlas) return;
 
   const { mode, checked_oid: checked, head_oid: head, summary, modules, violations } = atlas;
-  byId('atlas-mode').textContent = mode || '—';
+  byId('atlas-mode').textContent = ATLAS_MODE_LABELS[mode] || mode || '—';
   byId('atlas-head').textContent = typeof head === 'string' && head ? head.slice(0, 12) : '—';
   byId('atlas-unchanged').hidden = !checked || !head || checked === head;
   byId('atlas-module-count').textContent = summary?.module_count ?? modules.length;

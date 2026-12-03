@@ -259,7 +259,7 @@ def build_release_snapshot(
                 _copy_clean_tree(src_root / "vocab", st_dir / "vocab")
                 _copy_clean_tree(src_root / "contracts", st_dir / "contracts")
                 (st_dir / "boxes" / "__init__.py").write_text('"""Exported post-hoc steward boxes."""\n', encoding="utf-8")
-                for st_box in ("fact_ledger", "posthoc_steward"):
+                for st_box in ("fact_ledger", "posthoc_steward", "arch_atlas"):
                     _copy_clean_tree(src_root / "boxes" / st_box, st_dir / "boxes" / st_box)
                 for st_mod in ("__init__.py", "steward_cli.py"):
                     if not (src_root / "assembly" / st_mod).is_file():

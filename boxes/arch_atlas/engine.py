@@ -140,7 +140,7 @@ class ArchAtlasEngine(AtlasPort):
         self, snapshot: StructuralSnapshot, atlas_dir: Path, *, repo_root: Path, checked_oid: str | None = None,
         bbx_bin: Path | None = None, snapshot_dir: Path | None = None, model: str | None = None, effort: str = "low",
     ) -> AtlasBuildResult:
-        mode = "llm" if bbx_bin is not None else "deterministic"
+        mode = "llm_enriched" if bbx_bin is not None else "deterministic"
         base_oid = ""
         llm_fingerprint = ""
         try:
@@ -224,7 +224,16 @@ class ArchAtlasEngine(AtlasPort):
                     )
                 },
             }
-            audit = {**asdict(snapshot), **manifest, "reviews": reviews, "signature_changes": changes, "warnings": warnings}
+            summary = {
+                "module_count": len(snapshot.modules),
+                "edge_count": len(snapshot.edges),
+                "violation_count": len(snapshot.violations),
+                "wide_surface_count": sum(1 for m in snapshot.modules if "wide_surface" in m.flags),
+            }
+            audit = {
+                **asdict(snapshot), **manifest, "summary": summary,
+                "reviews": reviews, "signature_changes": changes, "warnings": warnings,
+            }
             _write_json(pending / ATLAS_AUDIT_FILENAME, audit)
             for name in artifacts:
                 (pending / name).chmod(0o600)

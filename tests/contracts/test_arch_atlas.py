@@ -312,7 +312,7 @@ else:
 
         first = enrich(snapshot, directory)
         self.assertEqual(first.status, "ok", first.error)
-        self.assertEqual(first.mode, "llm")
+        self.assertEqual(first.mode, "llm_enriched")
         self.assertEqual(len(first.llm_fingerprint), 64)
         ir = _json(first.ir_path)
         self.assertTrue(all(len(c["explanation"].encode("utf-16-le")) // 2 <= 1200 for c in ir["components"]))

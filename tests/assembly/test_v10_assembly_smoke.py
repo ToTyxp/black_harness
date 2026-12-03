@@ -760,5 +760,115 @@ class AssemblySmokeTests(unittest.TestCase):
         self.assertFalse((la_dir / "com.gemini-codex.triage-mailer.plist").exists())
         self.assertEqual(os.path.realpath(p_dir / "codex-blackbox"), str(v9_dir.resolve()))
 
+    def test_readonly_steward_atlas_and_observer_end_to_end(self):
+        repo = self.tmp / "atlas-e2e-repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Smoke"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "smoke@example.com"], check=True)
+        (repo / "src/alpha").mkdir(parents=True)
+        (repo / "src/beta").mkdir(parents=True)
+        (repo / "src/alpha/__init__.py").write_text(
+            "from .api import AlphaService\n__all__ = ['AlphaService']\n", encoding="utf-8",
+        )
+        (repo / "src/alpha/api.py").write_text(
+            "class AlphaService:\n    def greet(self, name: str) -> str:\n        return f'hi {name}'\n",
+            encoding="utf-8",
+        )
+        (repo / "src/beta/__init__.py").write_text(
+            "from src.alpha import AlphaService\ndef run() -> str:\n    return AlphaService().greet('bbx')\n__all__ = ['run']\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "feat: initial modules"], check=True, capture_output=True)
+
+        steward_bin = self.snap_a / "bbx-steward/bin/bbx-steward"
+        ro_script = self.snap_a / "bbx-observer/sidecars/bbx_observer/ro_query.py"
+        state_dir = self.tmp / "steward-atlas-state"
+        env = self._env({"BBX_STEWARD_STATE_DIR": str(state_dir)})
+
+        # 1. Enable from immutable chmod a-w snapshot seeds deterministic Archify v3.3.4 atlas
+        en = subprocess.run(
+            [sys.executable, "-B", str(steward_bin), "--state-dir", str(state_dir), "enable", str(repo)],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(en.returncode, 0, en.stderr + en.stdout)
+        en_out = json.loads(en.stdout)
+        self.assertEqual(en_out["initial_atlas"]["status"], "ok")
+        self.assertEqual(en_out["initial_atlas"]["mode"], "deterministic")
+        v1 = en_out["initial_atlas"]["version_id"]
+
+        # 2. Observer ro_query reads versioned summary and latest HTML from immutable snapshot
+        ro1 = json.loads(subprocess.check_output(
+            [sys.executable, "-B", str(ro_script), "--repo", str(repo), "--steward-dir", str(state_dir)],
+            env=env, text=True,
+        ))
+        self.assertIsNotNone(ro1["atlas"])
+        self.assertEqual(ro1["atlas"]["version_id"], v1)
+        self.assertTrue(ro1["atlas"]["html_available"])
+        self.assertFalse(ro1["atlas"]["delta_available"])
+        html1 = subprocess.check_output(
+            [sys.executable, "-B", str(ro_script), "--repo", str(repo), "--steward-dir", str(state_dir),
+             "--atlas-html", "latest", "--version", v1],
+            env=env, text=True,
+        )
+        self.assertIn("<svg", html1)
+
+        # 3. Internal implementation edit does NOT recompile atlas (structural_fingerprint_unchanged)
+        (repo / "src/alpha/api.py").write_text(
+            "class AlphaService:\n    def greet(self, name: str) -> str:\n        # internal tweak\n        return f'hello {name}'\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "refactor: internal body only"], check=True, capture_output=True)
+        run_skip = subprocess.run(
+            [sys.executable, "-B", str(steward_bin), "--state-dir", str(state_dir), "run-once", "--repo", str(repo), "--no-llm"],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(run_skip.returncode, 0, run_skip.stderr + run_skip.stdout)
+        skip_out = json.loads(run_skip.stdout)
+        self.assertEqual(skip_out["repos"][0]["atlas"]["skipped"], "structural_fingerprint_unchanged")
+
+        # 4. Public method signature change produces new version + delta HTML readable by observer
+        (repo / "src/alpha/api.py").write_text(
+            "class AlphaService:\n    def greet(self, name: str, loud: bool = False) -> str:\n        return name.upper() if loud else name\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "feat: extend greet signature"], check=True, capture_output=True)
+        upd = subprocess.run(
+            [sys.executable, "-B", str(steward_bin), "--state-dir", str(state_dir), "atlas", str(repo), "--no-llm"],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(upd.returncode, 0, upd.stderr + upd.stdout)
+        upd_out = json.loads(upd.stdout)
+        v2 = upd_out["atlas"]["version_id"]
+        self.assertNotEqual(v2, v1)
+        ro2 = json.loads(subprocess.check_output(
+            [sys.executable, "-B", str(ro_script), "--repo", str(repo), "--steward-dir", str(state_dir)],
+            env=env, text=True,
+        ))
+        self.assertEqual(ro2["atlas"]["version_id"], v2)
+        self.assertTrue(ro2["atlas"]["delta_available"])
+        delta_html = subprocess.check_output(
+            [sys.executable, "-B", str(ro_script), "--repo", str(repo), "--steward-dir", str(state_dir),
+             "--atlas-html", "delta", "--version", v2],
+            env=env, text=True,
+        )
+        self.assertGreater(len(delta_html), 500_000)
+
+        # 5. Disabling the repo hides atlas in observer immediately
+        dis = subprocess.run(
+            [sys.executable, "-B", str(steward_bin), "--state-dir", str(state_dir), "disable", str(repo)],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(dis.returncode, 0, dis.stderr + dis.stdout)
+        ro3 = json.loads(subprocess.check_output(
+            [sys.executable, "-B", str(ro_script), "--repo", str(repo), "--steward-dir", str(state_dir)],
+            env=env, text=True,
+        ))
+        self.assertIsNone(ro3["atlas"])
+
+
 if __name__ == "__main__":
     unittest.main()
