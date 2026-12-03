@@ -469,8 +469,10 @@ class AssemblySmokeTests(unittest.TestCase):
         self.assertFalse((plug_dir / "codex-blackbox").exists())
         self.assertTrue((side_dir / ".retired-bbx-retry-attribution").is_dir())
         self.assertEqual(os.readlink(rel_dir / "current"), str(rel_dir / sha_2))
-        for b in ("bbx-runtime", "bbx-conductor", "bbx-observer"):
+        for b in ("bbx-runtime", "bbx-conductor"):
             self.assertEqual(os.readlink(plug_dir / b), str(rel_dir / "current" / b))
+        self.assertFalse((plug_dir / "bbx-observer").exists())
+        self.assertTrue((rel_dir / "current" / "bbx-observer").is_dir())
 
         # Verify .pool-launch.lock was released before/after smoke check!
         lock_fd = os.open(cfg_dir / ".pool-launch.lock", os.O_RDWR)

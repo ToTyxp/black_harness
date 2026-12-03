@@ -25,7 +25,8 @@ from boxes.codex_runner import CodexRunner
 from boxes.codex_runner.transport import LAUNCH_LOCK
 from vocab import BbxError, parse_commit_oid
 
-PLUGIN_BUNDLES = ("bbx-runtime", "bbx-conductor", "bbx-observer")
+PLUGIN_BUNDLES = ("bbx-runtime", "bbx-conductor")
+UNMOUNTED_PLUGIN_LINKS = ("bbx-observer",)
 LEGACY_V9_LAUNCHD_LABEL = "com.gemini-codex.triage-mailer"
 STEWARD_LAUNCHD_LABEL = "com.bbx.posthoc-steward"
 
@@ -56,7 +57,10 @@ def _capture_host_state(
 ) -> dict[str, Any]:
     return {
         "current": _read_symlink_or_none(releases_dir / "current"),
-        "plugins": {name: _read_symlink_or_none(plugins_dir / name) for name in (*PLUGIN_BUNDLES, "codex-blackbox")},
+        "plugins": {
+            name: _read_symlink_or_none(plugins_dir / name)
+            for name in (*PLUGIN_BUNDLES, *UNMOUNTED_PLUGIN_LINKS, "codex-blackbox")
+        },
         "plist_exists": plist_path.is_file(),
         "plist_bytes": plist_path.read_bytes() if plist_path.is_file() else None,
         "steward_plist_exists": steward_plist_path.is_file(),
@@ -213,7 +217,7 @@ def main(argv: list[str]) -> int:
             meta = json.loads(pre_v10_meta_path.read_text(encoding="utf-8"))
 
         def _swap_to_v9() -> None:
-            for bundle in PLUGIN_BUNDLES:
+            for bundle in (*PLUGIN_BUNDLES, *UNMOUNTED_PLUGIN_LINKS):
                 (plugins_dir / bundle).unlink(missing_ok=True)
             _atomic_symlink(str(v9_target), plugins_dir / "codex-blackbox")
             retired = sidecars_dir / ".retired-bbx-retry-attribution"
@@ -303,6 +307,10 @@ def main(argv: list[str]) -> int:
         _atomic_symlink(str(snap_dir), current_link)
         for bundle in PLUGIN_BUNDLES:
             _atomic_symlink(str(current_link / bundle), plugins_dir / bundle)
+        for bundle in UNMOUNTED_PLUGIN_LINKS:
+            stale_link = plugins_dir / bundle
+            if stale_link.is_symlink():
+                stale_link.unlink()
         if v9_link.is_symlink():
             v9_link.unlink()
         legacy_sc = sidecars_dir / "bbx-retry-attribution"
