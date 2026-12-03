@@ -104,7 +104,19 @@ def scan_repository(root: Path) -> list[Finding]:
                 rel_posix = rel.as_posix()
                 parts = rel.parts
 
-                if layer in {"vocab", "contracts", "boxes"} and (
+                is_vendored_asset = layer == "boxes" and "vendor" in parts[2:-1]
+                if is_vendored_asset and fpath.suffix == ".py":
+                    findings.append(
+                        Finding(
+                            rel_posix,
+                            1,
+                            "Python source files are forbidden under boxes/*/vendor/",
+                            "keep boxes/*/vendor/ strictly non-Python third-party runtime assets",
+                        )
+                    )
+                    continue
+
+                if layer in {"vocab", "contracts", "boxes"} and not is_vendored_asset and (
                     fpath.suffix in CLEANROOM_TEXT_SUFFIXES or (fpath.parent.name == "hooks" and not fpath.suffix)
                 ):
                     text = fpath.read_text(encoding="utf-8")
@@ -173,15 +185,15 @@ def scan_repository(root: Path) -> list[Finding]:
                                 )
                                 continue
 
-                        if top == "boxes" and second == "posthoc_steward":
+                        if top == "boxes" and second in {"posthoc_steward", "arch_atlas"}:
                             allowed_steward_importers = {"assembly/steward_cli.py", "assembly/build_release.py"}
-                            if not (layer == "boxes" and box_name == "posthoc_steward") and rel_posix not in allowed_steward_importers:
+                            if not (layer == "boxes" and box_name == second) and rel_posix not in allowed_steward_importers:
                                 findings.append(
                                     Finding(
                                         rel_posix,
                                         lineno,
                                         f"post-hoc box {mod!r} must stay decoupled from main runtime and other boxes",
-                                        "import boxes.posthoc_steward only inside assembly/steward_cli.py or assembly/build_release.py",
+                                        f"import boxes.{second} only inside assembly/steward_cli.py or assembly/build_release.py",
                                     )
                                 )
                                 continue
