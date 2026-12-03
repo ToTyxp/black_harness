@@ -15,6 +15,7 @@ from uuid import uuid4
 from contracts.ledger_contract import (
     FactEventInput,
     LedgerStatsSummary,
+    LocalAnomalyRecord,
     SessionPointerRecord,
     VALID_ACTIONS,
     VALID_COMPONENTS,
@@ -141,6 +142,21 @@ class FactLedger:
         averages = [metric_totals[key] / count if count else None for key, count in metric_counts.items()]
         return LedgerStatsSummary(total, anomaly_count, tuple(reversed(recent)), *averages)
 
+    def current_tail_cursor(self) -> str:
+        """Return an opaque cursor pinned to the end of the last complete record per daily file."""
+        with locked_events(self._log_dir) as dir_fd:
+            if dir_fd is None:
+                return ""
+            offsets: dict[str, int] = {}
+            for name, _ in daily_files(dir_fd):
+                with open_regular(dir_fd, name) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
+                    last_offset = 0
+                    for offset, _record in read_records(stream):
+                        last_offset = offset
+                    if last_offset > 0:
+                        offsets[name] = last_offset
+        return json.dumps(offsets, sort_keys=True, separators=(",", ":")) if offsets else ""
+
     def read_outbound_allowlist_batch(
         self, *, since_cursor: str = "", limit: int = 200,
     ) -> tuple[tuple[Mapping[str, Any], ...], str]:
@@ -223,6 +239,61 @@ class FactLedger:
                                 conversation_id=conv_id.strip(),
                                 transcript_path=t_path if type(t_path) is str else "",
                                 artifact_dir=raw_diag if type(raw_diag) is str else "",
+                            )
+                        )
+                        if len(records) == limit:
+                            break
+                if len(records) == limit:
+                    break
+        cursor = json.dumps(next_offsets, sort_keys=True, separators=(",", ":")) if next_offsets else ""
+        return tuple(records), cursor
+
+    def read_local_anomaly_events(
+        self,
+        *,
+        repo_hash: str = "",
+        since_cursor: str = "",
+        limit: int = 200,
+    ) -> tuple[tuple[LocalAnomalyRecord, ...], str]:
+        """Advance an opaque per-day cursor over local anomaly records retaining local_only.raw_diag."""
+        if limit <= 0:
+            return (), since_cursor
+        offsets = _offsets(since_cursor)
+        records: list[LocalAnomalyRecord] = []
+        with locked_events(self._log_dir) as dir_fd:
+            if dir_fd is None:
+                return (), ""
+            files = list(daily_files(dir_fd))
+            next_offsets = {name: offsets[name] for name, _ in files if name in offsets}
+            for name, _ in files:
+                with open_regular(dir_fd, name) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
+                    start = seek_record_boundary(stream, offsets.get(name, 0))
+                    if start == 0:
+                        next_offsets.pop(name, None)
+                    for offset, record in read_records(stream):
+                        next_offsets[name] = offset
+                        if record is None:
+                            continue
+                        anom = anomaly_code(record.get("anomaly_type"), record.get("is_anomaly"))
+                        if anom == "NONE":
+                            continue
+                        rec_hash = str(record.get("repo_hash") or "unknown")
+                        if repo_hash and rec_hash != repo_hash:
+                            continue
+                        local = record.get("local_only")
+                        raw_diag = local.get("raw_diag") if isinstance(local, dict) else ""
+                        exit_code = record.get("exit_code")
+                        records.append(
+                            LocalAnomalyRecord(
+                                event_id=str(record.get("event_id") or ""),
+                                ts=str(record.get("ts") or ""),
+                                ts_minute=str(record.get("ts_minute") or ""),
+                                repo_hash=rec_hash,
+                                component=enum_value(record.get("component"), VALID_COMPONENTS, "other"),
+                                action=enum_value(record.get("action"), VALID_ACTIONS, "other_tool"),
+                                exit_code=exit_code if type(exit_code) is int else 1,
+                                anomaly_type=anom,
+                                raw_diag=raw_diag if type(raw_diag) is str else "",
                             )
                         )
                         if len(records) == limit:

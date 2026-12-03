@@ -30,6 +30,7 @@ from .ledger_contract import (
     FactEventInput,
     FactLedgerPort,
     LedgerStatsSummary,
+    LocalAnomalyRecord,
     SessionPointerRecord,
 )
 from .runner_contract import (
@@ -69,6 +70,7 @@ __all__ = [
     "GuardVerdict",
     "HostToolRequest",
     "LedgerStatsSummary",
+    "LocalAnomalyRecord",
     "OptionSpec",
     "POLICY_LOCK_FILE",
     "PoolLiveSnapshot",

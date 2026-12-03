@@ -189,6 +189,41 @@ class FactLedgerTests(unittest.TestCase):
         filtered, _ = self.ledger.read_local_session_pointers(repo_hash=all_ptrs[0].repo_hash)
         self.assertEqual([p.event_id for p in filtered], [e1, e3])
 
+    def test_current_tail_cursor_and_local_anomaly_events_with_incomplete_tail(self):
+        ws_a = "/workspace/repo-a"
+        ws_b = "/workspace/repo-b"
+        self.assertEqual(self.ledger.current_tail_cursor(), "")
+        self.ledger.append_event(
+            FactEventInput("codex_runner", "turn_failed", 1, is_anomaly=True, anomaly_type="TURN_EXEC_ERROR",
+                           workspace=ws_a, repo=ws_a, raw_diag="old failure")
+        )
+        (daily,) = self.events.glob("*.jsonl")
+        with daily.open("ab") as stream:
+            stream.write(b'{"event_id":"truncated')
+        tail = self.ledger.current_tail_cursor()
+        self.assertTrue(tail)
+        # Subsequent append truncates the incomplete tail without invalidating tail cursor!
+        e_new_a = self.ledger.append_event(
+            FactEventInput("codex_runner", "turn_failed", 75, is_anomaly=True, anomaly_type="TURN_EXEC_ERROR",
+                           workspace=ws_a, repo=ws_a, raw_diag="failed to load workspace requirements")
+        )
+        self.ledger.append_event(
+            FactEventInput("codex_runner", "turn_failed", 1, is_anomaly=True, anomaly_type="TURN_EXEC_ERROR",
+                           workspace=ws_b, repo=ws_b, raw_diag="other repo error")
+        )
+        self.ledger.append_event(FactEventInput("bbx_cli", "probe", 0, workspace=ws_a, repo=ws_a))
+        batch_all, cur1 = self.ledger.read_local_anomaly_events(since_cursor=tail, limit=1)
+        self.assertEqual(len(batch_all), 1)
+        self.assertEqual(batch_all[0].event_id, e_new_a)
+        self.assertEqual(batch_all[0].raw_diag, "failed to load workspace requirements")
+        self.assertEqual(batch_all[0].exit_code, 75)
+        batch_rest, cur2 = self.ledger.read_local_anomaly_events(since_cursor=cur1)
+        self.assertEqual(len(batch_rest), 1)
+        self.assertEqual(batch_rest[0].raw_diag, "other repo error")
+        self.assertEqual(self.ledger.read_local_anomaly_events(since_cursor=cur2), ((), cur2))
+        filtered, _ = self.ledger.read_local_anomaly_events(repo_hash=batch_all[0].repo_hash, since_cursor=tail)
+        self.assertEqual([item.event_id for item in filtered], [e_new_a])
+
 
 if __name__ == "__main__":
     unittest.main()
