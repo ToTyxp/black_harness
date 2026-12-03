@@ -137,7 +137,13 @@ class SecurityGuardContractTests(unittest.TestCase):
 
     def test_squad_lead_requires_positive_slice_binding(self):
         for subcommand in ("run", "reverify", "stage", "recast"):
-            tails = ([], ["--continue"], ["--findings", '[{"code":"VERIFY_FAILED"}]']) if subcommand == "run" else [[]]
+            tails = [()]
+            if subcommand == "run":
+                tails.extend((
+                    ("--continue",),
+                    ("--findings", '[{"code":"VERIFY_FAILED"}]'),
+                    ("--rebase-target", "--max-attempts", "2"),
+                ))
             for tail in tails:
                 command = self.bbx(subcommand, str(self.repo), "run-1", "security", *tail)
                 with self.subTest(command=command):
@@ -157,6 +163,7 @@ class SecurityGuardContractTests(unittest.TestCase):
         )
         for args in (
             ("batch-init", str(self.repo), "--branch", "feat/topic", "--goal", "Test", "--slices", "[]"),
+            ("run-batch", str(self.repo), "run-1"),
             ("stage", "", "run-1", "security"),
             ("stage", str(self.outside), "run-1", "security"),
             ("stage", str(self.repo), "children", "security"),
@@ -165,6 +172,18 @@ class SecurityGuardContractTests(unittest.TestCase):
             lookup = Mock(return_value=True)
             self.assertEqual(self.host(command=self.bbx(*args), login=self.lock, lookup=lookup).action, "deny")
             lookup.assert_not_called()
+
+    def test_coordinator_can_dispatch_and_handoff_a_batch(self):
+        repo = str(self.repo)
+        for args in (
+            ("run-batch", repo, "run-1"),
+            ("run-batch", repo, "run-1", "--max-attempts", "2", "--head-start-sec", "1.5"),
+            ("land-batch", repo, "run-1", "--handoff"),
+            ("run", repo, "run-1", "security", "--rebase-target", "--race", "3", "--max-attempts", "2", "--fresh-session"),
+            ("exec", repo, "--prompt", "prompt.md", "--multi-agent"),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(self.host(command=self.bbx(*args)).action, "allow")
 
     def test_classification_prefixes_and_confirmation(self):
         command = self.bbx("run", str(self.repo), "run-1", "security", "--continue", "--note=some text")

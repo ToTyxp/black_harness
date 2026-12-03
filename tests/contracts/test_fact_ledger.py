@@ -120,6 +120,61 @@ class FactLedgerTests(unittest.TestCase):
         self.assertEqual((summary.avg_tok_per_sec, summary.cache_hit_rate), (24.5, 0.75))
         self.assertEqual(self.ledger.summarize_recent(workspace="different").total_events, 0)
 
+    def test_batch_scorecard_and_turn_anomalies_are_projected(self):
+        path = "/private/workspace/swarm-project"
+        cases = (
+            ("bbx_cli", "run_batch", "NONE", {
+                "batch_wall_ms": 1500, "critical_path_ms": 1000, "coordinator_wakeups": 2,
+                "auto_healed_slices": 0, "loop_breakers_tripped": 1, "parallel_speedup_ratio": 1.25,
+            }),
+            ("codex_runner", "turn_failed", "TURN_TIMEOUT", {
+                "step_count": 4, "elapsed_sec": 2.5, "effort": "xhigh", "last_tool_kind": "commandExecution",
+            }),
+            ("codex_runner", "turn_failed", "TURN_LOOP_BREAKER", {
+                "step_count": 0, "elapsed_sec": 0, "effort": "max", "last_tool_kind": "none",
+            }),
+        )
+        event_ids = []
+        for component, action, anomaly_type, metrics in cases:
+            is_anomaly = anomaly_type != "NONE"
+            event_ids.append(self.ledger.append_event(FactEventInput(
+                component, action, int(is_anomaly), is_anomaly=is_anomaly, anomaly_type=anomaly_type,
+                workspace=path, repo=path, raw_diag=path, metrics={**metrics, "cwd": path},
+            )))
+
+        batch, _ = self.ledger.read_outbound_allowlist_batch()
+        local_records = (
+            json.loads(line)
+            for daily in sorted(self.events.glob("*.jsonl"))
+            for line in daily.read_bytes().splitlines()
+        )
+        for record, local, event_id, case in zip(batch, local_records, event_ids, cases, strict=True):
+            component, action, anomaly_type, metrics = case
+            with self.subTest(action=action, anomaly_type=anomaly_type):
+                self.assertEqual(record, to_outbound_allowlist_record(local))
+                self.assertEqual(record["event_id"], event_id)
+                self.assertEqual(record["component"], component)
+                self.assertEqual(record["action"], action)
+                self.assertEqual(record["anomaly_type"], anomaly_type)
+                self.assertEqual(record["metrics"], metrics)
+        self.assertNotIn(path, json.dumps(batch, allow_nan=False))
+
+    def test_swarm_metrics_reject_invalid_values(self):
+        counters = (
+            "step_count", "batch_wall_ms", "critical_path_ms", "coordinator_wakeups",
+            "auto_healed_slices", "loop_breakers_tripped",
+        )
+        measurements = ("elapsed_sec", "parallel_speedup_ratio")
+        path = "/private/workspace/tool"
+        for invalid in (float("nan"), float("inf"), float("-inf"), True, -1, 2**63, path):
+            with self.subTest(invalid=invalid):
+                record = to_outbound_allowlist_record({"metrics": dict.fromkeys(counters + measurements, invalid)})
+                self.assertEqual(record["metrics"], {})
+        record = to_outbound_allowlist_record({
+            "metrics": {**dict.fromkeys(counters, 1.5), "last_tool_kind": path, "effort": path},
+        })
+        self.assertEqual(record["metrics"], {})
+
     def test_prune_removes_only_expired_daily_regular_files(self):
         self.ledger.append_event(FactEventInput("bbx_cli", "probe", 0))
         today = datetime.now(timezone.utc).date()
