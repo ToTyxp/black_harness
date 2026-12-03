@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -12,19 +14,21 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 import unittest
+from unittest.mock import patch
 
-from assembly.container import RuntimeContainer
 from assembly.runtime_hook import main as hook_main
 from boxes.fact_ledger import FactLedger
 from boxes.posthoc_steward import (
     CLOSED,
-    PatrolStore,
-    PatrolStoreError,
+    IGNORED,
+    NEW,
+    WRITTEN,
     StewardWorkspace,
     repo_hash_for_path,
-    stable_fingerprint,
 )
 from boxes.posthoc_steward.cli import STEWARD_LAUNCHD_LABEL, main as steward_cli_main
+from boxes.posthoc_steward import publication
+from boxes.posthoc_steward.notify import send_stdlib_smtp_email
 from boxes.posthoc_steward.doc_archiver import dehydrate_session, validate_note_draft
 from boxes.security_guard import SecurityGuard
 from contracts.ledger_contract import FactEventInput
@@ -62,79 +66,6 @@ class _StubContainer:
 
 
 class PosthocStewardContractTests(unittest.TestCase):
-    def test_patrol_store_journals_quotas_suppressions_and_recovery(self) -> None:
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo, state = root / "repo", root / "steward-state"
-            repo.mkdir()
-            now = datetime(2026, 6, 1, tzinfo=timezone.utc)
-            store = PatrolStore(repo, log_dir=state, max_issues_per_run=1, max_open_drafts=1, clock=lambda: now)
-            self.assertIsNone(store.read_run("trial"))
-            self.assertEqual(store.read_issues(), [])
-            self.assertEqual(store.coverage_frontier(), {})
-            self.assertFalse(state.exists())
-            with self.assertRaises(PatrolStoreError):
-                PatrolStore(repo, log_dir=repo / "inside")
-            with self.assertRaises(PatrolStoreError):
-                stable_fingerprint("../escape", "", "simplification", "air-field")
-
-            store.record_run("trial", {"status": "STARTED"})
-            journal = store.root / "events.jsonl"
-            with journal.open("ab") as stream:
-                stream.write(b'{"run_id": "torn"')
-            self.assertEqual(store.read_run("trial")["status"], "STARTED")
-            store.record_run("trial", {"status": "COMPLETED"})
-            self.assertEqual(len(journal.read_text(encoding="utf-8").splitlines()), 2)
-
-            obs = {
-                "target": "src/api.py",
-                "input_class": "empty",
-                "oid": "a" * 40,
-                "result": "PASS",
-                "host_receipt_digest": "b" * 64,
-            }
-            store.record_coverage(obs)
-            later = store.record_coverage({**obs, "result": "FAIL"})
-            self.assertEqual(store.coverage_frontier(), {("src/api.py", "empty", "a" * 40): later})
-
-            finding = {
-                "norm_rel_path": "src/api.py",
-                "symbol_or_route": "has_unused",
-                "kind": "simplification",
-                "stable_rule_id": "speculative-crud",
-                "target_content_hash": "a" * 40,
-                "title": "Dead speculative CRUD method",
-                "summary": "No production caller invokes has_unused.",
-            }
-            created = store.add_draft("trial", finding)
-            self.assertEqual(created["outcome"], "created")
-            issue = created["issue"]
-            repeat = store.add_draft("other", {**finding, "target_content_hash": "c" * 40})
-            self.assertEqual((repeat["outcome"], repeat["issue"]["seen_count"]), ("seen", 2))
-            self.assertEqual(store.add_draft("other", {**finding, "stable_rule_id": "other"})["outcome"], "max_open_drafts")
-            store.set_issue_status(issue["issue_id"], CLOSED)
-            self.assertEqual(store.add_draft("trial", {**finding, "stable_rule_id": "other"})["outcome"], "max_issues_per_run")
-
-            store.add_suppression(
-                stable_rule_id="speculative-crud",
-                norm_rel_path="src/api.py",
-                target_content_hash="a" * 40,
-                ttl_days=2,
-            )
-            self.assertEqual(store.add_draft("run2", finding)["outcome"], "suppressed")
-            now += timedelta(days=2)
-            self.assertFalse(
-                store.is_suppressed(
-                    stable_rule_id="speculative-crud",
-                    norm_rel_path="src/api.py",
-                    target_content_hash="a" * 40,
-                )
-            )
-            (store.root / "runs/trial.json").unlink()
-            recovered = store.recover()
-            self.assertEqual(recovered["open_drafts"], 0)
-            self.assertEqual(list(repo.iterdir()), [])
-
     def test_stop_and_merge_main_hooks_emit_normalized_session_pointers(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -287,11 +218,20 @@ class PosthocStewardContractTests(unittest.TestCase):
             )
             _commit_all(repo, "feat: add zombie test-only function")
 
-            steward_cli_main(["--state-dir", str(state_dir), "run-once", "--no-llm"], ledger=ledger)
+            sent = []
+            with patch.dict(os.environ, {"BBX_SMTP_HOST": "localhost", "BBX_SMTP_TO": "test@example.invalid"}):
+                steward_cli_main(
+                    ["--state-dir", str(state_dir), "run-once", "--no-llm"], ledger=ledger,
+                    smtp_sender=lambda *message: sent.append(message),
+                )
+                steward_cli_main(
+                    ["--state-dir", str(state_dir), "run-once", "--no-llm", "--force"], ledger=ledger,
+                    smtp_sender=lambda *message: sent.append(message),
+                )
+            self.assertEqual(len(sent), 1)
             digests = list((state_dir / "digests").glob("*.md"))
             self.assertEqual(len(digests), 1)
-            self.assertIn("test-only-export", digests[0].read_text(encoding="utf-8"))
-            self.assertIn("only_called_by_test", digests[0].read_text(encoding="utf-8"))
+            self.assertIn("New dead-code regressions: 1", digests[0].read_text(encoding="utf-8"))
 
             # Retire BOTH new zombie function AND legacy_dead_fn -> baseline auto-prunes downward!
             (repo / "pkg/core.py").write_text(
@@ -300,219 +240,9 @@ class PosthocStewardContractTests(unittest.TestCase):
             )
             (repo / "tests/test_ports.py").write_text("from pkg.ports import StorePort\nassert StorePort\n", encoding="utf-8")
             _commit_all(repo, "refactor: delete dead functions")
-            steward_cli_main(["--state-dir", str(state_dir), "run-once", "--no-llm"], ledger=ledger)
+            steward_cli_main(["--state-dir", str(state_dir), "run-once", "--no-llm"], ledger=ledger, smtp_sender=lambda *_: None)
             pruned_inv, _ = ws.load_dead_code_baseline(repo)
             self.assertEqual(set(pruned_inv.keys()), {"orphan.js"})
-
-    def test_transcript_dehydration_distillation_gate_and_transactional_apply(self) -> None:
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            repo = root / "doc-repo"
-            r_hash = _init_git_repo(repo)
-            # Install real check_docs_and_notes gate in target repo to verify delegation & rollback
-            checks_dst = repo / "scripts/checks"
-            checks_dst.mkdir(parents=True)
-            repo_src = Path(__file__).resolve().parents[2]
-            for mod_name in ("check_docs_and_notes.py", "docs_history.py", "markdown_sources.py", "ratchet.py"):
-                (checks_dst / mod_name).write_text((repo_src / "scripts/checks" / mod_name).read_text(encoding="utf-8"), encoding="utf-8")
-            (repo / "doc-budgets.json").write_text('{"README.md": {"max_lines": 50}}\n', encoding="utf-8")
-            (repo / "README.md").write_text("# Doc Repo\n", encoding="utf-8")
-            old_note = repo / ".agents/notes/implemented/architecture/2026-11-01-old-design.md"
-            old_note.parent.mkdir(parents=True)
-            old_note.write_text(
-                "# Old Design\n\nStatus: implemented\n\n## Decision\n\nKeep old design.\n\n## Alternatives considered\n\n- None.\n",
-                encoding="utf-8",
-            )
-            _commit_all(repo, "chore: init repo with doc gate")
-
-            # Build realistic transcript.jsonl with truncated_fields + JSON-encoded ask_question + GENERIC answer
-            brain = root / "brain/conv-abcd1234"
-            logs = brain / ".system_generated/logs"
-            logs.mkdir(parents=True)
-            t_compact = logs / "transcript.jsonl"
-            t_full = logs / "transcript_full.jsonl"
-            step0_trunc = {
-                "step_index": 0,
-                "type": "USER_INPUT",
-                "created_at": "2026-12-02T02:00:00Z",
-                "content": "<USER_REQUEST>\ntruncated...\n</USER_REQUEST>",
-                "truncated_fields": ["content"],
-            }
-            step0_full = {
-                "step_index": 0,
-                "type": "USER_INPUT",
-                "created_at": "2026-12-02T02:00:00Z",
-                "content": "<USER_REQUEST>\n/plan /grill-me FULL_HYDRATED_REQUIREMENT_MARKER\n</USER_REQUEST><ADDITIONAL_METADATA>noise</ADDITIONAL_METADATA>",
-            }
-            step1_q = {
-                "step_index": 1,
-                "type": "PLANNER_RESPONSE",
-                "created_at": "2026-12-02T02:05:00Z",
-                "tool_calls": [{
-                    "name": "ask_question",
-                    "args": {"questions": json.dumps([{"question": "Decouple post-hoc?", "options": ["(Recommended) Yes", "No"]}])},
-                }],
-            }
-            step2_a = {
-                "step_index": 2,
-                "type": "GENERIC",
-                "created_at": "2026-12-02T02:06:00Z",
-                "content": "Created At: ...\nA1: (Recommended) Yes",
-            }
-            t_compact.write_text(
-                "\n".join(json.dumps(x) for x in (step0_trunc, step1_q, step2_a)) + '\n{"torn":',
-                encoding="utf-8",
-            )
-            t_full.write_text("\n".join(json.dumps(x) for x in (step0_full, step1_q, step2_a)) + "\n", encoding="utf-8")
-            (brain / "implementation_plan.md").write_text("# Approved Plan\n\nDecouple everything.\n", encoding="utf-8")
-
-            first_date, digest_md = dehydrate_session(repo, "conv-abcd1234", t_compact, brain)
-            self.assertEqual(first_date, "2026-12-02")
-            self.assertIn("FULL_HYDRATED_REQUIREMENT_MARKER", digest_md)
-            self.assertNotIn("noise", digest_md)
-            self.assertIn("Decouple post-hoc?", digest_md)
-            self.assertIn("A1: (Recommended) Yes", digest_md)
-
-            # Set mtime to 10 minutes ago -> without --flush-sessions, 30-min idle guard MUST skip active session!
-            recent_ts = time.time() - 600
-            for f in (t_compact, t_full, brain / "implementation_plan.md"):
-                os.utime(f, (recent_ts, recent_ts))
-
-            ledger = FactLedger(root / "ledger")
-            ledger.append_event(
-                FactEventInput(
-                    "runtime_hook",
-                    "stop_check",
-                    0,
-                    workspace=str(repo),
-                    repo=str(repo),
-                    conversation_id="conv-abcd1234",
-                    transcript_path=str(t_compact),
-                    raw_diag=str(brain),
-                    preflight_event_id="plan_sess_conv-abcd1234",
-                )
-            )
-
-            # Fake bbx runtime supporting `probe` and readonly `exec` for DOC_DISTILL_PROMPT.md & PATROL
-            fake_bbx = root / "fake_bbx.py"
-            fake_bbx.write_text(
-                "#!/usr/bin/env python3\n"
-                "import json, pathlib, sys\n"
-                "cmd = sys.argv[1]\n"
-                "if cmd == 'probe':\n"
-                "    print(json.dumps({'ok': True}))\n"
-                "    sys.exit(0)\n"
-                "assert cmd == 'exec'\n"
-                "flags = dict(zip(sys.argv[3::2], sys.argv[4::2]))\n"
-                "inst = pathlib.Path(flags['--instructions']).name\n"
-                "req = json.loads(pathlib.Path(flags['--prompt']).read_text())\n"
-                "if inst == 'DOC_DISTILL_PROMPT.md':\n"
-                "    assert 'FULL_HYDRATED_REQUIREMENT_MARKER' in req['session_digest']\n"
-                "    out = {\n"
-                "        'outcome': 'stage_notes',\n"
-                "        'reason': 'new architecture replaces old design',\n"
-                "        'new_notes': [{\n"
-                "            'state': 'implemented',\n"
-                "            'category': 'architecture',\n"
-                "            'filename': '2026-12-02-posthoc-decouple.md',\n"
-                "            'content': '# Posthoc Decouple\\n\\nStatus: implemented\\n\\n## Decision\\n\\nKeep post-hoc checks outside `README.md` main flow in `~/.local/state/bbx/`.\\n\\n## Alternatives considered\\n\\n- Inline hook parsing: rejected due to latency.\\n'\n"
-                "        }],\n"
-                "        'archive_moves': [{\n"
-                "            'source_rel_path': '.agents/notes/implemented/architecture/2026-11-01-old-design.md',\n"
-                "            'archive_note': 'Superseded by posthoc decouple.'\n"
-                "        }]\n"
-                "    }\n"
-                "elif inst == 'PATROL_EXPLORER_PROMPT.md':\n"
-                "    out = {'candidates': [{'norm_rel_path': 'README.md', 'symbol_or_route': '', 'kind': 'simplification', 'stable_rule_id': 'air-field', 'title': 'Redundant flag', 'summary': 'Remove dead flag.', 'evidence': 'Line 1'}]}\n"
-                "else:\n"
-                "    fp = next(iter(req['candidates']))\n"
-                "    out = {'verdicts': [{'fingerprint': fp, 'verdict': 'confirmed', 'evidence': 'Verified'}]}\n"
-                "pathlib.Path(flags['--out']).write_text(json.dumps(out))\n"
-                "print(json.dumps({'ok': True}))\n",
-                encoding="utf-8",
-            )
-            fake_bbx.chmod(0o755)
-
-            state_dir = root / "steward"
-            old_env = os.environ.get("BBX_RUNTIME_BIN")
-            os.environ["BBX_RUNTIME_BIN"] = str(fake_bbx)
-            try:
-                steward_cli_main(["--state-dir", str(state_dir), "enable", str(repo)], ledger=ledger)
-                # Active session (<30m) is NOT prematurely truncated
-                steward_cli_main(["--state-dir", str(state_dir), "run-once"], ledger=ledger)
-                self.assertEqual(list((state_dir / r_hash / "archive/sessions").glob("*.md")), [])
-
-                # Flush sessions + force patrol + capture SMTP email
-                sent_emails: list[tuple[str, str]] = []
-                cfg_dir = root / "cfg"
-                cfg_dir.mkdir(mode=0o700)
-                env_file = cfg_dir / "steward.env"
-                env_file.write_text("BBX_SMTP_HOST=smtp.example.invalid\nBBX_SMTP_TO=ops@example.invalid\n", encoding="utf-8")
-                os.chmod(env_file, 0o600)
-                os.environ["CODEX_BLACKBOX_CONFIG_DIR"] = str(cfg_dir)
-
-                # Also record 2 runtime anomalies to verify triage + postmortem draft + path-free email
-                for _ in range(2):
-                    ledger.append_event(
-                        FactEventInput(
-                            "runtime_hook",
-                            "pre_tool_deny",
-                            1,
-                            is_anomaly=True,
-                            anomaly_type="HOOK_FAIL_CLOSED",
-                            workspace=str(repo),
-                            repo=str(repo),
-                            raw_diag=f"secret_path={repo}/private.key",
-                        )
-                    )
-
-                steward_cli_main(
-                    ["--state-dir", str(state_dir), "run-once", "--force", "--flush-sessions"],
-                    ledger=ledger,
-                    smtp_sender=lambda _cfg, subj, body: sent_emails.append((subj, body)),
-                )
-                self.assertEqual(len(sent_emails), 1)
-                subj, body = sent_emails[0]
-                self.assertIn("patrol=1", subj)
-                self.assertIn("notes=2", subj)
-                self.assertIn("alerts=1", subj)
-                self.assertNotIn("private.key", body)
-                self.assertNotIn(str(repo), body)
-                self.assertEqual(len(list((state_dir / r_hash / "postmortem_drafts").glob("*.md"))), 1)
-
-                # Target repo working tree is STILL 100% untouched before apply-notes!
-                self.assertEqual(_git(repo, "status", "--porcelain"), "")
-
-                # Apply staged notes -> lands new note AND moves old note to archived/ with Status: archived
-                steward_cli_main(["--state-dir", str(state_dir), "apply-notes", str(repo)], ledger=ledger)
-                self.assertFalse(old_note.exists())
-                archived_note = repo / ".agents/notes/archived/architecture/2026-11-01-old-design.md"
-                new_note = repo / ".agents/notes/implemented/architecture/2026-12-02-posthoc-decouple.md"
-                self.assertTrue(archived_note.is_file())
-                self.assertIn("Status: archived", archived_note.read_text(encoding="utf-8"))
-                self.assertTrue(new_note.is_file())
-
-                # Verify LaunchAgent plist generation pins sys.executable and curated PATH
-                plist_dir = root / "LaunchAgents"
-                steward_cli_main(
-                    ["--state-dir", str(state_dir), "install-schedule", "--plist-dir", str(plist_dir), "--skip-launchctl"],
-                    ledger=ledger,
-                )
-                plist_file = plist_dir / f"{STEWARD_LAUNCHD_LABEL}.plist"
-                plist_data = plistlib.loads(plist_file.read_bytes())
-                self.assertEqual(plist_data["ProgramArguments"][0], sys.executable)
-                self.assertIn("PATH", plist_data["EnvironmentVariables"])
-                steward_cli_main(
-                    ["--state-dir", str(state_dir), "uninstall-schedule", "--plist-dir", str(plist_dir), "--skip-launchctl"],
-                    ledger=ledger,
-                )
-                self.assertFalse(plist_file.exists())
-            finally:
-                if old_env is None:
-                    os.environ.pop("BBX_RUNTIME_BIN", None)
-                else:
-                    os.environ["BBX_RUNTIME_BIN"] = old_env
-                os.environ.pop("CODEX_BLACKBOX_CONFIG_DIR", None)
 
     def test_validate_note_draft_catches_multiline_prose_and_draft_sections(self) -> None:
         bad_wrap = (
@@ -627,7 +357,7 @@ class PosthocStewardContractTests(unittest.TestCase):
                 f"state_root = pathlib.Path({str(state_dir)!r}).resolve()\n"
                 "assert not cwd_arg.is_relative_to(state_root), f'cwd inside state_dir: {cwd_arg}'\n"
                 "flags = dict(zip(sys.argv[3::2], sys.argv[4::2]))\n"
-                "pathlib.Path(flags['--out']).write_text(json.dumps({'candidates': []}))\n"
+                "pathlib.Path(flags['--out']).write_text(json.dumps({'outcome': 'ignore', 'reason': 'No findings'}))\n"
                 "print(json.dumps({'ok': True}))\n",
                 encoding="utf-8",
             )
@@ -643,5 +373,457 @@ class PosthocStewardContractTests(unittest.TestCase):
                     os.environ["BBX_RUNTIME_BIN"] = old_bin
 
 
-if __name__ == "__main__":
-    unittest.main()
+def _note(state: str, name: str) -> str:
+    return f".agents/notes/{state}/process/2026-12-02-{name}.md"
+
+
+def _content(state: str) -> str:
+    return f"# Decision\n\nStatus: {state}\n\n## Decision\n\nUse repository-local state.\n\n## Alternatives considered\n\nKeep a shared queue.\n"
+
+
+def _ignore(*prune) -> dict:
+    return {"outcome": "ignore", "reason": "Routine", "files": [], "archive_moves": [], "prune_suggestions": list(prune)}
+
+
+def _write(*files: dict, moves: list[dict] | None = None, prune: list | None = None) -> dict:
+    return {"outcome": "write", "reason": "Evidence supports a durable record", "files": list(files),
+            "archive_moves": moves or [], "prune_suggestions": prune or []}
+
+
+def _file(state: str, name: str, **metadata) -> dict:
+    return {"rel_path": _note(state, name), "content": _content(state), **metadata}
+
+
+class _Crash(BaseException):
+    pass
+
+
+class StewardEventContractTests(unittest.TestCase):
+    def setUp(self) -> None:
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.repo = self.root / "repo"
+        self.repo_hash = _init_git_repo(self.repo)
+        self.head = _commit_all(self.repo)
+        self.state_dir = self.root / "state"
+        self.store = StewardWorkspace(self.state_dir)
+        self.ledger = FactLedger(self.root / "ledger")
+        self.config_dir = self.root / "config"
+        self.config_dir.mkdir()
+        env = self.config_dir / "steward.env"
+        env.write_text("BBX_SMTP_HOST=localhost\nBBX_SMTP_TO=dev@example.invalid\n", encoding="utf-8")
+        env.chmod(0o600)
+        self.addCleanup(patch.stopall)
+        patch.dict(os.environ, {"CODEX_BLACKBOX_CONFIG_DIR": str(self.config_dir)}).start()
+        patch("boxes.posthoc_steward.cli.check_codex_runtime_ready", return_value=(True, "")).start()
+        self.judge = patch("boxes.posthoc_steward.events.judge_event", return_value=_ignore()).start()
+        self.mail: list[tuple[str, str]] = []
+
+    def cli(self, *args: str, exit_code=0) -> dict:
+        with redirect_stdout(io.StringIO()) as output:
+            result = steward_cli_main(
+                ["--state-dir", str(self.state_dir), *args], ledger=self.ledger,
+                smtp_sender=lambda _, subject, body: self.mail.append((subject, body)),
+            )
+        self.assertEqual(result, exit_code, output.getvalue())
+        return json.loads(output.getvalue())
+
+    def enable(self) -> dict:
+        return self.cli("enable", str(self.repo))["repo"]
+
+    def run_once(self, *args: str) -> tuple[dict, str]:
+        result = self.cli("run-once", *args)
+        return result["repos"][0], result["digest"]["email_status"]
+
+    def events(self, kind: str | None = None) -> list[dict]:
+        events = self.store.load_events(self.repo_hash)["events"].values()
+        return [event for event in events if kind is None or event["kind"] == kind]
+
+    def write(self, path: str, content: str) -> Path:
+        dest = self.repo / path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, encoding="utf-8")
+        return dest
+
+    def anomaly(self, diagnostic: str, repo: Path | None = None) -> None:
+        self.ledger.append_event(FactEventInput(
+            "bbx_cli", "verify_failed", 1, is_anomaly=True, anomaly_type="VERIFY_CMD_FAILED",
+            repo=str(repo or self.repo), raw_diag=diagnostic,
+        ))
+
+    def pointer(self, cid: str, path: Path | None) -> None:
+        self.ledger.append_event(FactEventInput(
+            "runtime_hook", "stop_check", 0, repo=str(self.repo), conversation_id=cid,
+            transcript_path=str(path) if path else "",
+        ))
+
+    def test_p0_0001_replay_tail_fence_and_evidence_before_cursor(self) -> None:
+        historical = self.root / "historical.jsonl"
+        historical.write_text('{"type":"USER_INPUT","content":"Old session"}\n', encoding="utf-8")
+        self.pointer("old", historical)
+        self.anomaly("old failure")
+        tail = self.ledger.current_tail_cursor()
+        entry = self.enable()
+        self.assertEqual((entry["anomaly_cursor"], entry["session_cursor"]), (tail, tail))
+        self.assertTrue((self.state_dir / self.repo_hash / "dead_code.baseline.json").is_file())
+        self.anomaly("unknown repo failure", self.root / "foreign")
+        self.anomaly("Compiler failed in /tmp/run-123/file.py:25")
+        self.anomaly("compiler FAILED in /tmp/run-321/file.py:84")
+        self.anomaly("Network was down")
+        self.pointer("recent", historical)
+        with patch.object(StewardWorkspace, "save_events", side_effect=_Crash), self.assertRaises(_Crash):
+            self.run_once("--no-llm")
+        self.assertEqual(self.store.get_repo(self.repo)["anomaly_cursor"], tail)
+        self.assertEqual(self.store.get_repo(self.repo)["session_cursor"], tail)
+
+        original = StewardWorkspace.update_repo
+
+        def crash_on_cursor(store, repo_hash, **updates):
+            if "anomaly_cursor" in updates:
+                self.assertEqual(len(self.events("anomaly")), 2)
+                self.assertEqual(self.events("session")[0]["evidence"]["conversation_id"], "recent")
+                raise _Crash()
+            return original(store, repo_hash, **updates)
+
+        with patch.object(StewardWorkspace, "update_repo", crash_on_cursor), self.assertRaises(_Crash):
+            self.run_once("--no-llm")
+        self.assertEqual(self.store.get_repo(self.repo)["session_cursor"], tail)
+        report, email = self.run_once("--flush-sessions")
+        self.assertEqual(report["event_errors"], [])
+        self.assertEqual(email, "NONE_SILENT")
+        self.assertEqual(len(self.events()), 3)
+        self.assertEqual({e["state"] for e in self.events()}, {IGNORED})
+        self.assertEqual(self.judge.call_count, 3)
+
+        self.cli("disable", str(self.repo))
+        self.anomaly("Disabled interval")
+        self.enable()
+        self.run_once()
+        self.assertEqual(len(self.events()), 3)
+        self.assertEqual(self.judge.call_count, 3)
+
+    def test_session_idle_flush_and_mtime_versions(self) -> None:
+        self.enable()
+        transcript = self.root / "session.jsonl"
+        transcript.write_text('{"type":"USER_INPUT","content":"Plan the durable change"}\n', encoding="utf-8")
+        self.pointer("session", transcript)
+        self.pointer("session", None)
+        self.run_once()
+        first = self.events("session")[0]
+        self.assertEqual(first["state"], NEW)
+        self.judge.assert_not_called()
+        self.run_once("--flush-sessions")
+        self.assertIn("Plan the durable change", self.judge.call_args.args[3]["evidence"]["digest"])
+        self.assertEqual(self.events("session")[0]["state"], IGNORED)
+        self.run_once("--flush-sessions")
+        self.assertEqual(self.judge.call_count, 1)
+        later = first["evidence_version"] + 1_000_000_000
+        os.utime(transcript, ns=(later, later))
+        self.run_once("--flush-sessions")
+        self.assertEqual({event["evidence_version"] for event in self.events("session")}, {first["evidence_version"], later})
+        self.assertEqual(self.judge.call_count, 2)
+        older = time.time_ns() - 1801 * 1_000_000_000
+        os.utime(transcript, ns=(older, older))
+        self.run_once()
+        self.assertEqual(self.judge.call_count, 3)
+
+    def test_patrol_deduplicates_each_finding_on_pinned_blob_hashes(self) -> None:
+        self.write("src.txt", "original\n")
+        self.write("other.txt", "independent\n")
+        _commit_all(self.repo)
+        self.enable()
+        findings = [
+            _file("proposed", "first", finding_key="unused branch", target_paths=["src.txt"]),
+            _file("proposed", "second", finding_key="obsolete configuration", target_paths=["other.txt"]),
+        ]
+        self.judge.return_value = _write(*findings)
+        self.cli("patrol-run", str(self.repo))
+        self.assertEqual(self.judge.call_args.args[3]["kind"], "patrol")
+        self.assertFalse(self.judge.call_args.args[1].is_relative_to(self.state_dir))
+        self.assertEqual(len([e for e in self.events() if "finding_key" in e["evidence"]]), 2)
+
+        self.write("src.txt", "modified\n")
+        head = _commit_all(self.repo)
+        findings[0]["rel_path"] = _note("proposed", "updated")
+        original = StewardWorkspace.update_repo
+
+        def check_watermark(store, repo_hash, **updates):
+            if "last_patrol_oid" in updates:
+                finding = next(e for e in self.events("patrol")
+                               if e["evidence"].get("finding_key") == "unused branch" and e["evidence"]["head_oid"] == head)
+                self.assertEqual(finding["evidence"]["target_hashes"], {"src.txt": _git(self.repo, "rev-parse", f"{head}:src.txt")})
+            return original(store, repo_hash, **updates)
+
+        with patch.object(StewardWorkspace, "update_repo", check_watermark):
+            out = self.cli("patrol-run", str(self.repo))["run"]
+        self.assertEqual(out["written_files"], [_note("proposed", "updated")])
+        self.assertEqual(self.store.get_repo(self.repo)["last_patrol_oid"], head)
+        self.assertEqual(len([e for e in self.events() if "finding_key" in e["evidence"]]), 3)
+        self.cli("patrol-run", str(self.repo))
+        self.assertEqual(self.judge.call_count, 2)
+
+    def test_full_overlay_archive_and_crash_recovery(self) -> None:
+        source, dest = _note("implemented", "major-milestone"), _note("archived", "major-milestone")
+        source_content = _content("implemented").replace(
+            "# Decision\n\n", "# Decision\n\n```text\nStatus: proposed\n```\n\n",
+        )
+        self.write(source, source_content)
+        self.write(_note("archived", "hidden"), _content("archived"))
+        self.write("docs/postmortem/archived/0007-hidden.md", "archive")
+        self.write("docs/postmortem/0008-existing.md", "active")
+        candidate = _file("proposed", "follow-up")
+        path = candidate["rel_path"]
+        # The same gate invocation sees both destinations and an untracked neighboring file.
+        gate_source = f"""
+import argparse
+from pathlib import Path
+parser = argparse.ArgumentParser()
+parser.add_argument('--root', type=Path)
+parser.add_argument('--mode')
+args = parser.parse_args()
+assert args.mode == 'fast' and args.root == Path.cwd()
+assert (args.root / 'untracked.txt').read_text() == 'working'
+assert not (args.root / {source!r}).exists()
+assert 'Status: archived' in (args.root / {dest!r}).read_text()
+assert '<!-- bbx-steward-doc: ' in (args.root / {path!r}).read_text()
+"""
+        gate = self.write("scripts/checks/check_docs_and_notes.py", gate_source)
+        head = _commit_all(self.repo)
+        self.write("untracked.txt", "working")
+        self.enable()
+        self.anomaly("Milestone completed")
+        self.judge.return_value = _write(candidate, moves=[{
+            "source": source, "dest": dest, "reason": "The new distribution is in production",
+        }])
+        with patch.object(publication, "_remove_archive_source", side_effect=_Crash), self.assertRaises(_Crash):
+            self.run_once()
+        manifest = self.events()[0]["publish_manifest"]
+        self.assertEqual(self.events()[0]["state"], NEW)
+        self.assertEqual(manifest["gate"], "repo_gate")
+        self.assertTrue((self.repo / dest).is_file())
+        self.assertTrue((self.repo / source).is_file())
+        self.assertFalse((self.repo / path).exists())
+        self.assertEqual(self.mail, [])
+        inventory = self.judge.call_args.args[3]["active_inventory"]
+        self.assertEqual(set(inventory), {source, "docs/postmortem/0008-existing.md"})
+
+        self.write(source, "A concurrent edit")
+        report, email = self.run_once("--no-llm")
+        self.assertIn("Archive source has changed", report["event_errors"][0])
+        self.assertEqual(email, "NONE_SILENT")
+        self.assertEqual((self.repo / source).read_text(), "A concurrent edit")
+        self.write(source, source_content)
+        archived_doc = next(doc for doc in manifest["docs"] if doc["rel_path"] == dest)
+        temp_name = f".bbx-steward-{archived_doc['doc_id']}.tmp"
+        leftover = (self.repo / dest).with_name(temp_name)
+        leftover.write_text(archived_doc["content"][:40])
+        report, email = self.run_once("--no-llm")
+        self.assertEqual(set(report["written_files"]), {dest, path})
+        self.assertEqual(email, "SENT")
+        self.assertFalse((self.repo / source).exists())
+        self.assertFalse(leftover.exists())
+        self.assertEqual(gate.read_text(), gate_source)
+        self.assertEqual(_git(self.repo, "rev-parse", "HEAD"), head)
+        self.assertEqual(self.events()[0]["state"], WRITTEN)
+        self.assertRegex((self.repo / dest).read_text(), r"<!-- bbx-steward-doc: [0-9a-f]{32} -->")
+        self.assertEqual(self.judge.call_count, 1)
+        self.assertEqual(self.run_once("--no-llm")[1], "NONE_SILENT")
+
+    def test_reconcile_working_rename_topic_delivery_and_dismissal(self) -> None:
+        self.enable()
+        self.anomaly("Two related files")
+        self.anomaly("A separate failure")
+        _git(self.repo, "switch", "-c", "topic")
+        keep = _file("implemented", "keep")
+        drop1 = _file("implemented", "drop-first")
+        drop2 = _file("implemented", "drop-second")
+        self.judge.side_effect = lambda *args: (
+            _write(keep, drop1) if args[3]["evidence"]["raw_diag"] == "Two related files" else _write(drop2)
+        )
+        self.run_once()
+        _git(self.repo, "add", keep["rel_path"])
+        _git(self.repo, "mv", keep["rel_path"], "renamed.md")
+        self.run_once("--no-llm")
+        self.assertEqual({e["state"] for e in self.events()}, {WRITTEN})
+
+        (self.repo / drop1["rel_path"]).unlink()
+        (self.repo / drop2["rel_path"]).unlink()
+        with patch.object(publication, "run_git", side_effect=publication.PatrolStoreError("git failed")):
+            report, _ = self.run_once("--no-llm")
+        self.assertIn("git failed", report["event_errors"][0])
+        self.assertEqual({e["state"] for e in self.events()}, {WRITTEN})
+        topic = _commit_all(self.repo)
+        self.run_once("--no-llm")
+        by_reason = {e["evidence"]["raw_diag"]: e for e in self.events()}
+        self.assertEqual(by_reason["A separate failure"]["disposition"], "dismissed")
+        self.assertEqual(by_reason["Two related files"]["state"], WRITTEN)
+
+        _git(self.repo, "switch", "main")
+        _git(self.repo, "merge", "--ff-only", topic)
+        _, email = self.run_once("--no-llm")
+        results = self.events()
+        self.assertEqual({e["state"] for e in results}, {CLOSED})
+        self.assertEqual({e["disposition"] for e in results}, {"committed", "dismissed"})
+        self.assertEqual(email, "NONE_SILENT")
+
+    def test_registry_reread_aborts_publish_and_unregistered_never_scans(self) -> None:
+        with patch.object(self.ledger, "read_local_anomaly_events") as anomalies, \
+                patch.object(self.ledger, "read_local_session_pointers") as sessions:
+            outcome = self.cli("run-once", "--repo", str(self.repo))["repos"][0]
+            self.assertEqual(outcome["skipped"], "unregistered")
+            self.assertEqual(self.cli("patrol-run", str(self.repo))["run"]["skipped"], "unregistered")
+            anomalies.assert_not_called()
+            sessions.assert_not_called()
+        self.enable()
+        self.anomaly("One durable finding")
+        doc = _file("proposed", "disabled")
+
+        def disable_during_judge(*_):
+            # Simulate a registry change outside the CLI's lock protocol.
+            self.store.disable_repo(self.repo)
+            return _write(doc)
+
+        self.judge.side_effect = disable_during_judge
+        report, email = self.run_once()
+        self.assertEqual(report["skipped"], "disabled")
+        self.assertEqual(email, "NONE_SILENT")
+        self.assertEqual(self.events()[0]["state"], NEW)
+        self.assertFalse((self.repo / doc["rel_path"]).exists())
+        stale_entry = {**self.store.get_repo(self.repo), "enabled": True}
+        with patch.object(StewardWorkspace, "list_repos", return_value=[stale_entry]):
+            self.assertEqual(self.run_once()[0]["skipped"], "disabled")
+        self.enable()
+        self.assertEqual(self.run_once("--no-llm")[0]["written_files"], [doc["rel_path"]])
+        self.assertEqual(self.judge.call_count, 1)
+
+    def test_timeout_backoff_gate_rejection_pause_and_new_session_version(self) -> None:
+        self.enable()
+        transcript = self.root / "session.jsonl"
+        transcript.write_text('{"type":"USER_INPUT","content":"Plan"}\n')
+        self.pointer("plan", transcript)
+        rejected = _file("proposed", "invalid")
+        rejected["content"] = "# Missing headings and status"
+        self.judge.side_effect = [subprocess.TimeoutExpired("judge", 1), *[_write(rejected)] * 3, _ignore()]
+        with patch("boxes.posthoc_steward.events.time.time", return_value=1000):
+            self.run_once("--flush-sessions")
+            self.run_once("--flush-sessions")
+        self.assertEqual(self.judge.call_count, 1)
+        self.assertEqual(self.events()[0]["retry_at"], 1060)
+
+        with patch("boxes.posthoc_steward.events.time.time", return_value=1061):
+            for _ in range(4):
+                self.run_once("--flush-sessions")
+        self.assertEqual(self.judge.call_count, 4)
+        paused = self.events()[0]
+        self.assertEqual((paused["state"], paused["gate_rejections"]), (NEW, 3))
+        self.assertIn("builtin_fallback", paused["gate_error"])
+        version = paused["evidence_version"] + 1_000_000_000
+        os.utime(transcript, ns=(version, version))
+        self.run_once("--flush-sessions")
+        self.assertEqual(self.judge.call_count, 5)
+        self.assertEqual({e["state"] for e in self.events()}, {IGNORED})
+        self.assertEqual(self.mail, [])
+
+    def test_concurrent_cli_publication_obeys_proposed_cap(self) -> None:
+        for index in range(4):
+            self.write(_note("proposed", f"preexisting-{index}"), _content("proposed"))
+        self.write("target.txt", "Patrol target")
+        _commit_all(self.repo)
+        self.enable()
+        self.anomaly("Actionable")
+        replies = {
+            "patrol": _write(_file("proposed", "patrol", finding_key="verified gap", target_paths=["target.txt"])),
+            "anomaly": _write(_file("proposed", "anomaly")),
+        }
+        runtime = self.root / "fake_bbx.py"
+        runtime.write_text(f"""
+import json, sys, time
+from pathlib import Path
+if sys.argv[1] == 'probe':
+    sys.exit(0)
+flags = dict(zip(sys.argv[3::2], sys.argv[4::2]))
+assert flags['--sandbox'] == 'readonly'
+assert Path(flags['--instructions']).name == 'STEWARD_JUDGE_PROMPT.md'
+kind = json.loads(Path(flags['--prompt']).read_text())['kind']
+time.sleep(0.3)
+Path(flags['--out']).write_text(json.dumps({replies!r}[kind]))
+""")
+        entrypoint = Path(__file__).resolve().parents[2] / "assembly/steward_cli.py"
+        config = {**os.environ, "BBX_LOG_DIR": str(self.root / "ledger"), "BBX_RUNTIME_BIN": str(runtime),
+                  "BBX_SMTP_HOST": "", "BBX_SMTP_TO": "", "CODEX_BLACKBOX_CONFIG_DIR": str(self.root / "unconfigured")}
+
+        def cli(*argv):
+            proc = subprocess.run(
+                [sys.executable, "-B", str(entrypoint), "--state-dir", str(self.state_dir), *argv],
+                env=config, capture_output=True, text=True, check=True, timeout=30,
+            )
+            return json.loads(proc.stdout)
+
+        with ThreadPoolExecutor(2) as pool:
+            normal = pool.submit(cli, "run-once")
+            patrol = pool.submit(cli, "patrol-run", str(self.repo))
+            reports = [normal.result()["repos"][0], patrol.result()["run"]]
+        self.assertEqual(sum(len(report["written_files"]) for report in reports), 1)
+        self.assertEqual(sum(len(report.get("deferred", [])) for report in reports), 1)
+        self.assertEqual(len(list((self.repo / ".agents/notes/proposed").rglob("*.md"))), 5)
+        (self.repo / _note("proposed", "preexisting-0")).unlink()
+        report, _ = self.run_once("--no-llm")
+        self.assertEqual(len(report["written_files"]), 1)
+        self.assertEqual(len(list((self.repo / ".agents/notes/proposed").rglob("*.md"))), 5)
+        self.judge.assert_not_called()
+
+    def test_postmortem_and_prune_reminder_are_path_and_diagnostic_free(self) -> None:
+        guard = "tests/test_steward.py"
+        self.write(guard, "def test_cursor(): pass\n")
+        keep = self.write(_note("implemented", "keep"), _content("implemented"))
+        _commit_all(self.repo)
+        self.enable()
+        raw_diag = "private /home/user/log.jsonl diagnostic"
+        self.anomaly(raw_diag)
+        path = "docs/postmortem/0001-steward-cursor-replay.md"
+        self.judge.return_value = _write({
+            "rel_path": path,
+            "content": "# P0 0001 | Steward replays pre-opt-in facts\n\n"
+                       "## Executive summary\n\n"
+                       "A global anomaly cursor and an unpinned session cursor admit historical or unrelated facts. "
+                       "Tests that register a fresh empty ledger miss the replay. Per-repository tail pins and durable "
+                       "evidence before checkpointing fence the replay.\n\n"
+                       "## Guardrails\n\n- Exercise tail pinning and the evidence-save crash window in "
+                       "[the cursor regression test](../../tests/test_steward.py).\n",
+        }, prune=[f"Review {keep} after investigating {raw_diag}"])
+        result, email = self.run_once()
+        self.assertEqual(email, "SENT")
+        self.assertEqual(result["written_files"], [path])
+        event = self.events()[0]
+        self.assertEqual(event["publish_manifest"]["gate"], "builtin_fallback")
+        self.assertIn("P0 0001", (self.repo / path).read_text())
+        self.assertEqual(result["prune_suggestions"], self.judge.return_value["prune_suggestions"])
+        self.assertTrue(keep.exists())
+        mail = " ".join(self.mail[0])
+        self.assertNotIn(str(self.root), mail)
+        self.assertNotIn(raw_diag, mail)
+        self.assertNotIn(path, mail)
+        _commit_all(self.repo)
+        self.assertEqual(self.run_once()[1], "NONE_SILENT")
+        self.assertEqual(self.events()[0]["disposition"], "committed")
+        self.anomaly("Separate prune-only decision")
+        self.judge.return_value = _ignore(f"Review {keep}")
+        result, email = self.run_once()
+        self.assertEqual((result["written_files"], email), ([], "SENT"))
+        self.assertEqual(len(self.mail), 2)
+        self.assertTrue(keep.exists())
+
+    def test_smtp_timeout_and_daily_launch_agent(self) -> None:
+        with patch("boxes.posthoc_steward.notify.smtplib.SMTP_SSL") as smtp:
+            smtp.return_value.quit.side_effect = TimeoutError
+            send_stdlib_smtp_email({"BBX_SMTP_HOST": "localhost", "BBX_SMTP_TO": "x@example.invalid"}, "Local", "Reminder")
+            self.assertEqual(smtp.call_args.kwargs["timeout"], 15)
+            smtp.return_value.send_message.assert_called_once()
+        launch = self.root / "launch"
+        out = self.cli("install-schedule", "--plist-dir", str(launch), "--skip-launchctl")
+        plist = plistlib.loads(Path(out["plist"]).read_bytes())
+        self.assertEqual(plist["Label"], STEWARD_LAUNCHD_LABEL)
+        self.assertEqual(plist["ProgramArguments"][-1], "run-once")
+        self.assertEqual(plist["StartCalendarInterval"], {"Hour": 3, "Minute": 30})
+        self.assertTrue(self.cli("uninstall-schedule", "--plist-dir", str(launch), "--skip-launchctl")["removed"])

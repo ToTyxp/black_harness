@@ -1,23 +1,13 @@
-"""Post-hoc stewardship black box: dead-code ratchet, active subtraction patrol, doc archival, and anomaly digest."""
+"""Independent post-hoc stewardship for explicitly registered repositories."""
 
-from .store import (
-    CLOSED,
-    PatrolStore,
-    PatrolStoreError,
-    StewardWorkspace,
-    TRIAGED,
-    VERIFIED_DRAFT,
-    repo_hash_for_path,
-    stable_fingerprint,
-)
+from .store import CLOSED, IGNORED, NEW, WRITTEN, PatrolStoreError, StewardWorkspace, repo_hash_for_path
 
 __all__ = [
     "CLOSED",
-    "PatrolStore",
+    "IGNORED",
+    "NEW",
+    "WRITTEN",
     "PatrolStoreError",
     "StewardWorkspace",
-    "TRIAGED",
-    "VERIFIED_DRAFT",
     "repo_hash_for_path",
-    "stable_fingerprint",
 ]

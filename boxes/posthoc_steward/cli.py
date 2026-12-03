@@ -1,9 +1,11 @@
-"""Headless CLI for BBX post-hoc stewardship (enable, status, run-once, apply-notes, triage, schedule)."""
+"""Standalone post-hoc steward command line and daily schedule."""
 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from collections.abc import Callable
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,23 +19,12 @@ from typing import Any
 from contracts.ledger_contract import FactLedgerPort
 
 from .dead_code import sweep_snapshot_dead_code
-from .doc_archiver import apply_staged_notes, count_staged_notes, process_repo_sessions
-from .patrol import check_codex_runtime_ready, resolve_runtime_bbx_bin, run_patrol
-from .snapshot import (
-    blob_oid_at_commit,
-    first_parent_distance,
-    materialize_commit_tree,
-    resolve_default_branch_oid,
-    resolve_git_toplevel,
-)
-from .store import CLOSED, DEFAULT_COMMIT_INTERVAL, PatrolStoreError, StewardWorkspace, TRIAGED, VERIFIED_DRAFT
-from .triage_digest import (
-    list_open_tickets,
-    publish_digest_and_notify,
-    record_steward_health,
-    resolve_ticket,
-    triage_ledger_anomalies,
-)
+from .events import advance_patrol, discover, process_events, queue_patrol
+from .judge import check_codex_runtime_ready, resolve_runtime_bbx_bin
+from .notify import publish_digest_and_notify
+from .snapshot import first_parent_distance, materialize_commit_tree, resolve_default_branch_oid, resolve_git_toplevel
+from .store import DEFAULT_COMMIT_INTERVAL, PatrolStoreError, StewardWorkspace
+
 
 STEWARD_LAUNCHD_LABEL = "com.bbx.posthoc-steward"
 DEFAULT_RELEASE_STEWARD_BIN = "~/.gemini-codex-runs/releases/current/bbx-steward/bin/bbx-steward"
@@ -116,311 +107,190 @@ def uninstall_launch_agent(*, plist_dir: Path | None = None, skip_launchctl: boo
     return existed
 
 
-def _enable_repo(steward: StewardWorkspace, repo_arg: Path, commit_interval: int) -> dict[str, Any]:
-    canon_repo = resolve_git_toplevel(repo_arg)
-    steward.ensure_repo_outside_state(canon_repo)
-    ref, oid = resolve_default_branch_oid(canon_repo)
-    with TemporaryDirectory(prefix="bbx-enable-seed-") as tmp_str:
-        snap = materialize_commit_tree(canon_repo, oid, Path(tmp_str) / "tree", ref=ref)
-        sweep = sweep_snapshot_dead_code(steward, canon_repo, snap.tree_dir, seed_baseline=True)
-    entry = steward.register_repo(
-        canon_repo,
-        commit_interval=commit_interval,
-        initial_oid=oid,
-        knip_status=sweep["knip_status"],
-    )
-    return {"ok": True, "repo": entry, "initial_dead_code_seed": sweep}
+def _enable_repo(steward: StewardWorkspace, ledger: FactLedgerPort, repo: Path, interval: int) -> dict[str, Any]:
+    if interval < 1:
+        raise PatrolStoreError("commit_interval must be a positive integer")
+    with steward.repo_lock(repo):
+        previous = steward.get_repo(repo)
+        tail = ledger.current_tail_cursor()
+        ref, oid = resolve_default_branch_oid(repo)
+        seed = None
+        if previous is None:
+            with TemporaryDirectory(prefix="bbx-steward-seed-") as scratch:
+                snap = materialize_commit_tree(repo, oid, Path(scratch) / "tree", ref=ref)
+                seed = sweep_snapshot_dead_code(steward, repo, snap.tree_dir, seed_baseline=True)
+        entry = steward.register_repo(
+            repo, tail_cursor=tail, commit_interval=interval, initial_oid=oid,
+            knip_status=seed["knip_status"] if seed else "unscanned",
+        )
+        return {"ok": True, "repo": entry, "initial_dead_code_seed": seed}
 
 
 def _repo_status_view(steward: StewardWorkspace, entry: dict[str, Any]) -> dict[str, Any]:
-    repo_path = Path(entry["repo_path"])
-    r_hash = entry["repo_hash"]
-    baseline, in_repo = steward.load_dead_code_baseline(repo_path) if repo_path.exists() else ({}, False)
-    debt = sum(sum(c.values()) for c in baseline.values())
-    p_store = steward.patrol_store(repo_path) if repo_path.exists() else None
-    issues = p_store.read_issues() if p_store is not None else []
-    staged_cnt = count_staged_notes(steward.repo_dir(r_hash) / "archive" / "staged_notes")
+    repo = Path(entry["repo_path"])
+    baseline, in_repo = steward.load_dead_code_baseline(repo)
+    state = steward.load_events(entry["repo_hash"])
     return {
         **entry,
         "baseline_in_repo": in_repo,
-        "active_baseline_debt": debt,
-        "open_patrol_drafts": sum(1 for i in issues if i.get("status") == VERIFIED_DRAFT),
-        "staged_notes_pending": staged_cnt,
+        "active_baseline_debt": sum(sum(counts.values()) for counts in baseline.values()),
+        "llm_event_counts": dict(Counter(event["state"] for event in state["events"].values())),
     }
 
 
-def _run_once_repo(
-    steward: StewardWorkspace,
-    ledger: FactLedgerPort,
-    entry: dict[str, Any],
-    *,
-    force: bool,
-    no_llm: bool,
-    flush_sessions: bool,
-    llm_ready: bool,
-    bbx_bin: Path,
+def _dead_code(
+    steward: StewardWorkspace, repo: Path, entry: dict[str, Any], head_oid: str, force: bool,
 ) -> dict[str, Any]:
-    repo_path = Path(entry["repo_path"])
-    r_hash = entry["repo_hash"]
-    if not repo_path.is_dir():
-        return {"repo_hash": r_hash, "repo_name": entry.get("repo_name", ""), "skipped": "missing_repo_dir"}
+    if not force and head_oid == entry["last_mechanical_oid"]:
+        return {"skipped": "watermark_unchanged"}
+    previous_knip = entry["knip_status"]
+    with TemporaryDirectory(prefix="bbx-steward-mechanical-") as scratch:
+        snapshot = materialize_commit_tree(repo, head_oid, Path(scratch) / "tree")
+        sweep = sweep_snapshot_dead_code(steward, repo, snapshot.tree_dir, prev_knip_status=previous_knip)
+    new_knip = sweep["knip_status"]
+    previous = entry.get("dead_regressions", {})
+    current: dict[str, int] = {}
+    if new_knip not in {"ok", "not_applicable"}:
+        current.update({key: count for key, count in previous.items() if not key.startswith("python:")})
+    new = []
+    for finding in sweep["added_findings"]:
+        identity = (finding["file"], finding["rule_id"], finding["symbol"])
+        digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        key = f"{finding['ecosystem']}:{digest}"
+        current[key] = current.get(key, 0) + 1
+        if current[key] > previous.get(key, 0):
+            new.append(finding)
+    steward.update_repo(
+        entry["repo_hash"], last_mechanical_oid=head_oid, dead_regressions=current,
+        knip_status="ok" if previous_knip == "ok" and new_knip != "ok" else new_knip,
+    )
+    return {**sweep, "new_regressions": new}
 
-    canon_repo = resolve_git_toplevel(repo_path)
-    ref, head_oid = resolve_default_branch_oid(canon_repo)
-    last_mech = str(entry.get("last_mechanical_oid") or "")
-    last_patrol = str(entry.get("last_patrol_oid") or "")
-    interval = int(entry.get("commit_interval") or DEFAULT_COMMIT_INTERVAL)
 
-    rel, distance = first_parent_distance(canon_repo, last_patrol, head_oid)
-    if rel == "diverged":
-        steward.update_repo(r_hash, last_patrol_oid=head_oid)
-        last_patrol = head_oid
-        distance = 0
+def _run_repo(
+    steward: StewardWorkspace, ledger: FactLedgerPort, repo: Path, args: argparse.Namespace,
+) -> dict[str, Any]:
+    with steward.repo_lock(repo):
+        entry = steward.get_repo(repo)
+        if not entry or entry["enabled"] is not True:
+            return {"repo_name": repo.name, "skipped": "disabled" if entry else "unregistered"}
+        if not repo.is_dir() or resolve_git_toplevel(repo) != repo:
+            return {"repo_name": repo.name, "skipped": "missing_repo_dir"}
 
-    mech_due = force or (head_oid != last_mech)
-    patrol_due = (not no_llm and llm_ready) and (force or (rel == "advanced" and distance >= interval))
+        delivered_ref, head_oid = resolve_default_branch_oid(repo)
+        state = steward.load_events(entry["repo_hash"])
+        patrol_only = args.subcommand == "patrol-run"
+        bbx_bin = resolve_runtime_bbx_bin()
+        llm_ready, llm_error = (False, "") if getattr(args, "no_llm", False) else check_codex_runtime_ready(bbx_bin)
+        report: dict[str, Any] = {
+            "repo_hash": entry["repo_hash"], "repo_name": repo.name, "delivered_ref": delivered_ref, "head_oid": head_oid,
+        }
+        if llm_error:
+            report["llm_unavailable"] = llm_error
+        if patrol_only:
+            queue_patrol(steward, entry, state, head_oid, args.mode, args.focus)
+        else:
+            discover(steward, ledger, entry, state)
+            relation, distance = first_parent_distance(repo, entry["last_patrol_oid"], head_oid)
+            if llm_ready and (args.force or relation == "diverged" or distance >= entry["commit_interval"]):
+                queue_patrol(steward, entry, state, head_oid, "simplification", "")
+            try:
+                report["dead_code"] = _dead_code(steward, repo, entry, head_oid, args.force)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                report["dead_code"] = {"error": str(exc)}
 
-    dead_res: dict[str, Any] = {"skipped": "watermark_unchanged", "added_findings": [], "retired_count": 0}
-    patrol_res: dict[str, Any] = {"skipped": "not_due", "created_issue_ids": []}
-
-    with TemporaryDirectory(prefix="bbx-steward-pass-") as tmp_str:
-        snap_dir: Path | None = None
-        if mech_due or patrol_due:
-            snap_dir = Path(tmp_str) / "clean-tree"
-            materialize_commit_tree(canon_repo, head_oid, snap_dir, ref=ref, init_git=bool(patrol_due or (not no_llm and llm_ready)))
-
-        if mech_due and snap_dir is not None:
-            prev_knip = str(entry.get("knip_status") or "unscanned")
-            dead_res = sweep_snapshot_dead_code(
-                steward,
-                canon_repo,
-                snap_dir,
-                seed_baseline=False,
-                prev_knip_status=prev_knip,
-            )
-            next_knip = prev_knip if (prev_knip == "ok" and dead_res["knip_status"] != "ok") else dead_res["knip_status"]
-            steward.update_repo(r_hash, last_mechanical_oid=head_oid, knip_status=next_knip)
-
-        if patrol_due and snap_dir is not None:
-            p_store = steward.patrol_store(canon_repo)
-            patrol_res = run_patrol(
-                canon_repo,
-                p_store,
-                pinned_oid=head_oid,
-                snapshot_dir=snap_dir,
-                mode="simplification",
-                bbx_bin=bbx_bin,
-            )
-            if patrol_res.get("status") == "COMPLETED":
-                steward.update_repo(r_hash, last_patrol_oid=head_oid)
-
-        arch_res = process_repo_sessions(
-            steward,
-            ledger,
-            canon_repo,
-            snapshot_dir=snap_dir,
-            no_llm=no_llm or not llm_ready,
-            flush_sessions=flush_sessions,
-            bbx_bin=bbx_bin,
-        )
-
-    return {
-        "repo_hash": r_hash,
-        "repo_name": canon_repo.name,
-        "head_oid": head_oid,
-        "commits_since_patrol": distance,
-        "dead_code": dead_res,
-        "patrol": patrol_res,
-        "archive": arch_res,
-    }
+        report.update(process_events(
+            steward, repo, entry, state, head_oid=head_oid, bbx_bin=bbx_bin, llm_ready=llm_ready,
+            flush_sessions=getattr(args, "flush_sessions", False), patrol_only=patrol_only,
+        ))
+        advance_patrol(steward, entry, state, head_oid)
+        return report
 
 
 def build_steward_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="BBX V10 decoupled post-hoc stewardship CLI")
-    parser.add_argument("--state-dir", type=Path, default=None, help="override ~/.local/state/bbx/steward")
+    parser = argparse.ArgumentParser(description="BBX decoupled post-hoc stewardship")
+    parser.add_argument("--state-dir", type=Path, help="override ~/.local/state/bbx/steward")
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
-    p_en = sub.add_parser("enable", help="opt-in a repository 0-day and freeze initial dead-code baseline")
-    p_en.add_argument("repo", type=Path)
-    p_en.add_argument("--commit-interval", type=int, default=DEFAULT_COMMIT_INTERVAL)
+    enable = sub.add_parser("enable", help="opt a repository in at the current ledger tail")
+    enable.add_argument("repo", type=Path)
+    enable.add_argument("--commit-interval", type=int, default=DEFAULT_COMMIT_INTERVAL)
 
-    p_dis = sub.add_parser("disable", help="pause post-hoc checks and archival for a repository")
-    p_dis.add_argument("repo", type=Path)
+    sub.add_parser("disable", help="pause stewardship for a repository").add_argument("repo", type=Path)
+    sub.add_parser("status", help="show repository opt-in and event counts").add_argument("repo", nargs="?", type=Path)
 
-    p_st = sub.add_parser("status", help="show post-hoc steward status, baselines, staged notes, and tickets")
-    p_st.add_argument("repo", nargs="?", type=Path)
+    run = sub.add_parser("run-once", help="process new evidence and reconcile published documents")
+    run.add_argument("--repo", type=Path)
+    run.add_argument("--force", action="store_true", help="scan dead code and request patrol regardless of watermarks")
+    run.add_argument("--no-llm", action="store_true", help="skip new model calls")
+    run.add_argument("--flush-sessions", action="store_true", help="skip the session idle wait")
 
-    p_run = sub.add_parser("run-once", help="execute one idempotent post-hoc batch pass")
-    p_run.add_argument("--repo", type=Path, default=None)
-    p_run.add_argument("--force", action="store_true", help="run mechanical & patrol pass regardless of commit watermark")
-    p_run.add_argument("--no-llm", action="store_true", help="run mechanical dead-code, session dehydration, and triage only")
-    p_run.add_argument("--flush-sessions", action="store_true", help="process sessions immediately without 30-min idle wait")
+    patrol = sub.add_parser("patrol-run", help="request immediate patrol on the default branch")
+    patrol.add_argument("repo", type=Path)
+    patrol.add_argument("--mode", choices=("simplification", "bug"), default="simplification")
+    patrol.add_argument("--focus", default="")
 
-    p_pat = sub.add_parser("patrol-run", help="run an immediate Explorer -> Skeptic patrol on a repository")
-    p_pat.add_argument("repo", type=Path)
-    p_pat.add_argument("--mode", choices=("simplification", "bug"), default="simplification")
-    p_pat.add_argument("--focus", default="")
+    install = sub.add_parser("install-schedule", help="install the daily steward LaunchAgent")
+    install.add_argument("--hour", type=int, default=3)
+    install.add_argument("--minute", type=int, default=30)
+    install.add_argument("--plist-dir", type=Path)
+    install.add_argument("--entry-bin", type=Path)
+    install.add_argument("--skip-launchctl", action="store_true")
 
-    p_rec = sub.add_parser("patrol-recover", help="rebuild patrol projections from append-only journals")
-    p_rec.add_argument("repo", type=Path)
-
-    p_ist = sub.add_parser("issue-status", help="triage or close a patrol draft issue")
-    p_ist.add_argument("repo", type=Path)
-    p_ist.add_argument("issue_id")
-    p_ist.add_argument("status", choices=(TRIAGED, CLOSED))
-
-    p_sup = sub.add_parser("suppress", help="suppress a patrol rule on the current blob hash of a file")
-    p_sup.add_argument("repo", type=Path)
-    p_sup.add_argument("--rule", required=True)
-    p_sup.add_argument("--path", required=True)
-    p_sup.add_argument("--ttl-days", type=int, default=30)
-
-    p_app = sub.add_parser("apply-notes", help="land staged .agents/notes/ drafts and archive moves into target repo")
-    p_app.add_argument("repo", type=Path)
-
-    p_res = sub.add_parser("triage-resolve", help="resolve an open runtime anomaly ticket")
-    p_res.add_argument("ticket_id")
-    p_res.add_argument("--sha", default="manual")
-    p_res.add_argument("--note", default="")
-
-    p_ins = sub.add_parser("install-schedule", help="install daily LaunchAgent pointing to immutable release binary")
-    p_ins.add_argument("--hour", type=int, default=3)
-    p_ins.add_argument("--minute", type=int, default=30)
-    p_ins.add_argument("--plist-dir", type=Path, default=None)
-    p_ins.add_argument("--entry-bin", type=Path, default=None)
-    p_ins.add_argument("--skip-launchctl", action="store_true")
-
-    p_uni = sub.add_parser("uninstall-schedule", help="unload and remove LaunchAgent")
-    p_uni.add_argument("--plist-dir", type=Path, default=None)
-    p_uni.add_argument("--skip-launchctl", action="store_true")
-
+    uninstall = sub.add_parser("uninstall-schedule", help="remove the daily steward LaunchAgent")
+    uninstall.add_argument("--plist-dir", type=Path)
+    uninstall.add_argument("--skip-launchctl", action="store_true")
     return parser
 
 
 def main(
-    argv: list[str] | None = None,
-    *,
-    ledger: FactLedgerPort,
-    smtp_sender: Callable[..., None] | None = None,
+    argv: list[str] | None = None, *, ledger: FactLedgerPort, smtp_sender: Callable[..., None] | None = None,
 ) -> int:
-    parser = build_steward_parser()
-    args = parser.parse_args(argv)
+    args = build_steward_parser().parse_args(argv)
     steward = StewardWorkspace(args.state_dir)
-
     try:
-        cmd = args.subcommand
-        if cmd == "enable":
-            out = _enable_repo(steward, args.repo, args.commit_interval)
-        elif cmd == "disable":
-            canon = resolve_git_toplevel(args.repo)
-            rec = steward.disable_repo(canon)
-            out = {"ok": True, "repo": rec}
-        elif cmd == "status":
+        command = args.subcommand
+        if command == "enable":
+            out = _enable_repo(steward, ledger, resolve_git_toplevel(args.repo), args.commit_interval)
+        elif command == "disable":
+            repo = resolve_git_toplevel(args.repo)
+            with steward.repo_lock(repo):
+                out = {"ok": True, "repo": steward.disable_repo(repo)}
+        elif command == "status":
+            entries = steward.list_repos()
             if args.repo is not None:
-                canon = resolve_git_toplevel(args.repo)
-                rec = steward.get_repo(canon)
-                repos_view = [_repo_status_view(steward, rec)] if rec else []
-            else:
-                repos_view = [_repo_status_view(steward, r) for r in steward.list_repos()]
-            out = {
-                "ok": True,
-                "state_dir": str(steward.root),
-                "repos": repos_view,
-                "open_anomaly_tickets": list_open_tickets(steward),
-            }
-        elif cmd == "run-once":
-            with steward.try_run_lock() as acquired:
-                if not acquired:
-                    out = {"ok": True, "skipped": "already_running"}
-                else:
-                    triage_res = triage_ledger_anomalies(steward, ledger)
-                    bbx_bin = resolve_runtime_bbx_bin()
-                    llm_ready = False
-                    if not args.no_llm:
-                        llm_ready, reason = check_codex_runtime_ready(bbx_bin)
-                        record_steward_health(steward, "ok" if llm_ready else "degraded_no_codex", reason)
-                    if args.repo is not None:
-                        canon = resolve_git_toplevel(args.repo)
-                        rec = steward.get_repo(canon)
-                        if rec is None or not rec.get("enabled"):
-                            raise PatrolStoreError(f"Repository is not enabled in bbx-steward: {canon}")
-                        targets = [rec]
-                    else:
-                        targets = steward.list_repos(enabled_only=True)
-                    summaries: list[dict[str, Any]] = []
-                    for entry in targets:
-                        try:
-                            summaries.append(
-                                _run_once_repo(
-                                    steward,
-                                    ledger,
-                                    entry,
-                                    force=bool(args.force),
-                                    no_llm=bool(args.no_llm),
-                                    flush_sessions=bool(args.flush_sessions),
-                                    llm_ready=llm_ready,
-                                    bbx_bin=bbx_bin,
-                                )
-                            )
-                        except (OSError, ValueError, subprocess.SubprocessError) as repo_exc:
-                            summaries.append({
-                                "repo_hash": entry.get("repo_hash", "unknown"),
-                                "repo_name": entry.get("repo_name", ""),
-                                "error": str(repo_exc)[:240],
-                            })
-                    digest_res = publish_digest_and_notify(steward, summaries, smtp_sender=smtp_sender)
-                    out = {
-                        "ok": True,
-                        "triage": triage_res,
-                        "repos": summaries,
-                        "digest": digest_res,
-                    }
-        elif cmd == "patrol-run":
-            canon = resolve_git_toplevel(args.repo)
-            store = steward.patrol_store(canon)
-            res = run_patrol(canon, store, mode=args.mode, focus=args.focus)
-            out = {"ok": res.get("status") != "FAILED", "run": res}
-        elif cmd == "patrol-recover":
-            canon = resolve_git_toplevel(args.repo)
-            out = {"ok": True, "state": steward.patrol_store(canon).recover()}
-        elif cmd == "issue-status":
-            canon = resolve_git_toplevel(args.repo)
-            updated = steward.patrol_store(canon).set_issue_status(args.issue_id, args.status)
-            out = {"ok": True, "issue": updated}
-        elif cmd == "suppress":
-            canon = resolve_git_toplevel(args.repo)
-            _, oid = resolve_default_branch_oid(canon)
-            digest = blob_oid_at_commit(canon, oid, args.path)
-            if digest is None:
-                raise PatrolStoreError(f"Path {args.path!r} does not exist at {oid[:12]}")
-            sup = steward.patrol_store(canon).add_suppression(
-                stable_rule_id=args.rule,
-                norm_rel_path=args.path,
-                target_content_hash=digest,
-                ttl_days=args.ttl_days,
+                repo = resolve_git_toplevel(args.repo)
+                entries = [entry for entry in entries if Path(entry["repo_path"]) == repo]
+            out = {"ok": True, "state_dir": str(steward.root),
+                   "repos": [_repo_status_view(steward, entry) for entry in entries]}
+        elif command in {"run-once", "patrol-run"}:
+            targets = (
+                [resolve_git_toplevel(args.repo)] if args.repo is not None
+                else [Path(entry["repo_path"]) for entry in steward.list_repos(enabled_only=True)]
             )
-            out = {"ok": True, "suppression": sup}
-        elif cmd == "apply-notes":
-            out = {"ok": True, **apply_staged_notes(steward, args.repo)}
-        elif cmd == "triage-resolve":
-            resolved = resolve_ticket(steward, args.ticket_id, commit_sha=args.sha, note=args.note)
-            out = {"ok": True, "ticket": resolved}
-        elif cmd == "install-schedule":
+            reports = []
+            for repo in targets:
+                try:
+                    reports.append(_run_repo(steward, ledger, repo, args))
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    reports.append({"repo_name": repo.name, "error": str(exc)})
+            digest = publish_digest_and_notify(steward, reports, smtp_sender=smtp_sender)
+            if command == "patrol-run":
+                out = {"ok": "error" not in reports[0], "run": reports[0], "digest": digest}
+            else:
+                out = {"ok": True, "repos": reports, "digest": digest}
+        elif command == "install-schedule":
             plist = install_launch_agent(
-                hour=args.hour,
-                minute=args.minute,
-                plist_dir=args.plist_dir,
-                entry_bin=args.entry_bin,
-                state_dir=args.state_dir,
-                skip_launchctl=bool(args.skip_launchctl),
+                hour=args.hour, minute=args.minute, plist_dir=args.plist_dir, entry_bin=args.entry_bin,
+                state_dir=args.state_dir, skip_launchctl=args.skip_launchctl,
             )
             out = {"ok": True, "plist": str(plist), "label": STEWARD_LAUNCHD_LABEL}
         else:
-            removed = uninstall_launch_agent(plist_dir=args.plist_dir, skip_launchctl=bool(args.skip_launchctl))
+            removed = uninstall_launch_agent(plist_dir=args.plist_dir, skip_launchctl=args.skip_launchctl)
             out = {"ok": True, "removed": removed, "label": STEWARD_LAUNCHD_LABEL}
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 1
 
     print(json.dumps(out, ensure_ascii=False, allow_nan=False))
-    return 0 if out.get("ok", True) else 1
+    return 0 if out["ok"] else 1

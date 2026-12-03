@@ -1,4 +1,4 @@
-"""Host-side transcript dehydration, inline-prompt decision distillation, and gate-verified note archival."""
+"""Read planning-session evidence and validate the structure of steward notes."""
 
 from __future__ import annotations
 
@@ -7,24 +7,16 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
-import subprocess
-import sys
-from tempfile import TemporaryDirectory
-import time
 from typing import Any
 
-from contracts.ledger_contract import FactLedgerPort, SessionPointerRecord
+from contracts.ledger_contract import SessionPointerRecord
 
-from .patrol import PROMPTS_DIR, _invoke_runtime_bbx, check_codex_runtime_ready, resolve_runtime_bbx_bin
-from .snapshot import git_env, materialize_commit_tree, resolve_default_branch_oid, resolve_git_toplevel, run_git
-from .store import PatrolStoreError, StewardWorkspace, open_private_dir, read_json_if_exists, repo_hash_for_path, write_atomic_json
+from .snapshot import run_git
 
 DEFAULT_SESSION_IDLE_SEC = 1800
 _MAX_STEP_TEXT_BYTES = 32768
 _MAX_PLAN_MD_BYTES = 49152
-_MAX_PROMPT_DIGEST_BYTES = 110000
 _NON_PLAN_MDS = frozenset({"walkthrough.md", "task.md"})
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 _ADD_META_RE = re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.S)
@@ -50,7 +42,7 @@ def _safe_stat_regular(path: Path) -> os.stat_result | None:
     return st if stat.S_ISREG(st.st_mode) else None
 
 
-def _infer_artifact_dir_from_pointer(ptr: SessionPointerRecord) -> Path | None:
+def session_artifact_dir(ptr: SessionPointerRecord) -> Path | None:
     if ptr.artifact_dir.strip():
         cand = Path(ptr.artifact_dir.strip()).expanduser()
         if cand.is_dir() and not cand.is_symlink():
@@ -99,7 +91,7 @@ def session_max_mtime_ns(transcript_path: Path | None, artifact_dir: Path | None
 
 def _stream_jsonl_complete_lines(path: Path) -> list[dict[str, Any]]:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return []
     records: list[dict[str, Any]] = []
@@ -126,7 +118,7 @@ def _hydrate_truncated_steps(transcript_path: Path, needed_indices: set[int]) ->
         return {}
     full_path = transcript_path.with_name("transcript_full.jsonl")
     try:
-        fd = os.open(full_path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(full_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return {}
     hydrated: dict[int, dict[str, Any]] = {}
@@ -391,451 +383,20 @@ def validate_note_draft(rel_path: str, source: str) -> list[str]:
     return errors
 
 
-def rewrite_note_as_archived(source: str, archive_note: str = "") -> str:
-    out_lines: list[str] = []
-    replaced = False
-    inserted_note = False
-    for line in source.splitlines():
-        if not replaced and _STATUS_LINE_RE.match(line.replace("**", "").replace("__", "")):
-            out_lines.append("Status: archived")
-            replaced = True
-            if archive_note.strip():
-                clean_reason = " ".join(archive_note.strip().splitlines())
-                out_lines.extend(["", f"归档说明：{clean_reason}"])
-                inserted_note = True
+def rewrite_note_as_archived(source: str) -> str:
+    lines = source.splitlines()
+    fence = ""
+    for number, line in enumerate(lines):
+        if match := re.match(r"^ {0,3}(`{3,}|~{3,})", line):
+            run = match[1]
+            if not fence:
+                fence = run
+            elif run[0] == fence[0] and len(run) >= len(fence) and not line[match.end():].strip():
+                fence = ""
             continue
-        out_lines.append(line)
-    if not replaced:
-        out_lines.insert(1 if out_lines else 0, "Status: archived")
-        if archive_note.strip() and not inserted_note:
-            out_lines.insert(2, f"归档说明：{' '.join(archive_note.strip().splitlines())}")
-    return "\n".join(out_lines).rstrip() + "\n"
-
-
-def _verify_with_repo_doc_gate_if_present(
-    source_tree: Path,
-    new_files: dict[str, str],
-    moves: list[tuple[str, str, str]],
-) -> tuple[bool, str]:
-    gate_script = source_tree / "scripts" / "checks" / "check_docs_and_notes.py"
-    if not gate_script.is_file():
-        return True, ""
-    with TemporaryDirectory(prefix="bbx-note-gate-") as tmp_str:
-        overlay = Path(tmp_str).resolve() / "tree"
-        shutil.copytree(
-            source_tree,
-            overlay,
-            symlinks=True,
-            ignore=shutil.ignore_patterns(".git", "__pycache__", "node_modules", ".venv", ".task-tmp"),
-        )
-        for src_rel, dst_rel, archived_content in moves:
-            src_p = overlay / src_rel
-            dst_p = overlay / dst_rel
-            if src_p.is_file():
-                src_p.unlink()
-            dst_p.parent.mkdir(parents=True, exist_ok=True)
-            dst_p.write_text(archived_content, encoding="utf-8")
-        for rel_p, content in new_files.items():
-            target_p = overlay / rel_p
-            target_p.parent.mkdir(parents=True, exist_ok=True)
-            target_p.write_text(content, encoding="utf-8")
-        proc = subprocess.run(
-            [sys.executable, "-B", str(overlay / "scripts/checks/check_docs_and_notes.py"), "--root", str(overlay), "--mode", "fast"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if proc.returncode != 0:
-            return False, (proc.stdout or proc.stderr).strip()
-    return True, ""
-
-
-def _existing_notes_inventory(tree_root: Path) -> list[str]:
-    notes_dir = tree_root / ".agents" / "notes"
-    if not notes_dir.is_dir():
-        return []
-    return sorted(
-        p.relative_to(tree_root).as_posix()
-        for p in notes_dir.rglob("*.md")
-        if p.is_file() and p.name != "README.md"
-    )
-
-
-def _distill_via_codex(
-    bbx_bin: Path,
-    snapshot_dir: Path,
-    digest_markdown: str,
-) -> dict[str, Any]:
-    existing = _existing_notes_inventory(snapshot_dir)
-    trimmed = digest_markdown.encode("utf-8")[:_MAX_PROMPT_DIGEST_BYTES].decode("utf-8", errors="ignore")
-    payload = {
-        "existing_notes": existing,
-        "session_digest": trimmed,
-    }
-    with TemporaryDirectory(prefix="bbx-doc-distill-") as scratch_str:
-        scratch = Path(scratch_str)
-        prompt_p = scratch / "distill-input.json"
-        out_p = scratch / "distill-output.json"
-        prompt_p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        proc = _invoke_runtime_bbx(
-            bbx_bin,
-            "exec",
-            str(snapshot_dir),
-            "--sandbox",
-            "readonly",
-            "--instructions",
-            str(PROMPTS_DIR / "DOC_DISTILL_PROMPT.md"),
-            "--prompt",
-            str(prompt_p),
-            "--out",
-            str(out_p),
-            timeout=600,
-        )
-        if proc.returncode != 0 or not out_p.is_file():
-            raise PatrolStoreError(f"doc distillation exec failed: {(proc.stderr or proc.stdout).strip()[:300]}")
-        data = json.loads(out_p.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise PatrolStoreError("doc distillation must return a JSON object")
-        return data
-
-
-def process_repo_sessions(
-    steward: StewardWorkspace,
-    ledger: FactLedgerPort,
-    repo: Path,
-    *,
-    snapshot_dir: Path | None = None,
-    no_llm: bool = False,
-    flush_sessions: bool = False,
-    idle_sec: int = DEFAULT_SESSION_IDLE_SEC,
-    bbx_bin: Path | None = None,
-    now_epoch: float | None = None,
-) -> dict[str, Any]:
-    """Dehydrate settled /grill-me & /plan sessions for `repo` and stage gate-verified .agents/notes/ drafts."""
-    canon_repo = resolve_git_toplevel(repo)
-    r_hash = repo_hash_for_path(canon_repo)
-    now_ts = time.time() if now_epoch is None else now_epoch
-
-    with open_private_dir(steward.root, create=True) as root_fd:
-        with open_private_dir(r_hash, dir_fd=root_fd, create=True) as repo_fd:
-            with open_private_dir("archive", dir_fd=repo_fd, create=True) as arch_fd:
-                state = read_json_if_exists(arch_fd, "watermarks.json", {"cursor": "", "sessions": {}})
-                cursor = str(state.get("cursor") or "")
-                sessions_map: dict[str, dict[str, Any]] = dict(state.get("sessions") or {})
-
-    def _merge_ptr(prev: SessionPointerRecord | None, nxt: SessionPointerRecord) -> SessionPointerRecord:
-        if prev is None:
-            return nxt
-        return SessionPointerRecord(
-            event_id=nxt.event_id or prev.event_id,
-            ts=nxt.ts or prev.ts,
-            repo_hash=nxt.repo_hash or prev.repo_hash,
-            action=nxt.action or prev.action,
-            workspace=nxt.workspace or prev.workspace,
-            repo=nxt.repo or prev.repo,
-            conversation_id=nxt.conversation_id,
-            transcript_path=nxt.transcript_path.strip() or prev.transcript_path.strip(),
-            artifact_dir=nxt.artifact_dir.strip() or prev.artifact_dir.strip(),
-        )
-
-    # Pull all new session pointers for this repo_hash
-    discovered: dict[str, SessionPointerRecord] = {}
-    while True:
-        batch, next_cur = ledger.read_local_session_pointers(repo_hash=r_hash, since_cursor=cursor, limit=200)
-        for ptr in batch:
-            discovered[ptr.conversation_id] = _merge_ptr(discovered.get(ptr.conversation_id), ptr)
-        if next_cur == cursor or not batch:
-            cursor = next_cur
+        if not fence and _STATUS_LINE_RE.match(line.replace("**", "").replace("__", "")):
+            lines[number] = "Status: archived"
             break
-        cursor = next_cur
-
-    # Merge previously discovered sessions so partial merge_main pointers never clobber valid paths
-    for cid, meta in sessions_map.items():
-        if not isinstance(meta, dict):
-            continue
-        hist_ptr = SessionPointerRecord(
-            event_id="",
-            ts="",
-            repo_hash=r_hash,
-            action="stop_check",
-            workspace=str(canon_repo),
-            repo=str(canon_repo),
-            conversation_id=cid,
-            transcript_path=str(meta.get("transcript_path") or ""),
-            artifact_dir=str(meta.get("artifact_dir") or ""),
-        )
-        discovered[cid] = _merge_ptr(hist_ptr, discovered[cid]) if cid in discovered else hist_ptr
-
-    runtime = bbx_bin or resolve_runtime_bbx_bin()
-    llm_ok = False
-    if not no_llm and discovered:
-        llm_ok, _ = check_codex_runtime_ready(runtime)
-
-    dehydrated_count = 0
-    staged_files_added: list[str] = []
-    distill_errors: list[str] = []
-    skipped_active = 0
-
-    arch_dir = steward.repo_dir(r_hash) / "archive"
-    sess_dir = arch_dir / "sessions"
-    staged_dir = arch_dir / "staged_notes"
-    sess_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    staged_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-
-    owned_temp: TemporaryDirectory[str] | None = None
-    try:
-        for cid, ptr in sorted(discovered.items()):
-            raw_tp = ptr.transcript_path.strip()
-            t_path = Path(raw_tp).expanduser() if raw_tp else None
-            if t_path is None or not t_path.name:
-                continue
-            art_dir = _infer_artifact_dir_from_pointer(ptr)
-            max_ns = session_max_mtime_ns(t_path, art_dir)
-            if max_ns == 0:
-                continue
-            prev_meta = sessions_map.get(cid, {})
-            prev_ns = int(prev_meta.get("max_mtime_ns") or 0)
-            prev_status = str(prev_meta.get("status") or "")
-
-            needs_dehydrate = max_ns > prev_ns
-            needs_llm = (not no_llm and llm_ok) and (needs_dehydrate or prev_status == "dehydrated_pending_llm")
-            if not needs_dehydrate and not needs_llm:
-                continue
-
-            if not flush_sessions and (now_ts - (max_ns / 1_000_000_000.0)) < idle_sec:
-                if cid not in sessions_map:
-                    sessions_map[cid] = {
-                        "transcript_path": str(t_path),
-                        "artifact_dir": str(art_dir) if art_dir else "",
-                        "max_mtime_ns": 0,
-                        "digest_name": "",
-                        "status": "active_deferred",
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
-                    }
-                skipped_active += 1
-                continue
-
-            first_date, digest_md = dehydrate_session(canon_repo, cid, t_path, art_dir)
-            digest_name = str(prev_meta.get("digest_name") or f"{first_date}-{cid[:8]}.md")
-            digest_path = sess_dir / digest_name
-            digest_path.write_text(digest_md, encoding="utf-8")
-            os.chmod(digest_path, 0o600)
-            dehydrated_count += 1
-
-            status_tag = "dehydrated_pending_llm"
-            if not no_llm and llm_ok:
-                try:
-                    if snapshot_dir is None:
-                        owned_temp = TemporaryDirectory(prefix="bbx-arch-snap-")
-                        _, oid = resolve_default_branch_oid(canon_repo)
-                        snapshot_dir = Path(owned_temp.name) / "tree"
-                        materialize_commit_tree(canon_repo, oid, snapshot_dir, init_git=True)
-                    distilled = _distill_via_codex(runtime, snapshot_dir, digest_md)
-                    if distilled.get("outcome") == "skip_routine":
-                        status_tag = "skipped_routine"
-                    elif distilled.get("outcome") == "stage_notes":
-                        staged = _validate_and_stage_distilled(canon_repo, snapshot_dir, staged_dir, distilled)
-                        staged_files_added.extend(staged)
-                        status_tag = "staged" if staged else "rejected_invalid_draft"
-                except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                    status_tag = "dehydrated_pending_llm"
-                    distill_errors.append(f"{cid[:8]}: {str(exc)[:180]}")
-
-            sessions_map[cid] = {
-                "transcript_path": str(t_path),
-                "artifact_dir": str(art_dir) if art_dir else "",
-                "max_mtime_ns": max_ns,
-                "digest_name": digest_name,
-                "status": status_tag,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
-    finally:
-        if owned_temp is not None:
-            owned_temp.cleanup()
-
-    with open_private_dir(steward.root, create=True) as root_fd:
-        with open_private_dir(r_hash, dir_fd=root_fd, create=True) as repo_fd:
-            with open_private_dir("archive", dir_fd=repo_fd, create=True) as arch_fd:
-                write_atomic_json(arch_fd, "watermarks.json", {"cursor": cursor, "sessions": sessions_map})
-
-    return {
-        "dehydrated_sessions": dehydrated_count,
-        "staged_notes": staged_files_added,
-        "distill_errors": distill_errors,
-        "skipped_active_sessions": skipped_active,
-        "pending_staged_count": count_staged_notes(staged_dir),
-    }
-
-
-def _validate_and_stage_distilled(
-    canon_repo: Path,
-    snapshot_dir: Path,
-    staged_dir: Path,
-    distilled: dict[str, Any],
-) -> list[str]:
-    candidate_new: dict[str, str] = {}
-    for item in distilled.get("new_notes") or ():
-        if not isinstance(item, dict):
-            continue
-        state = str(item.get("state") or "").strip()
-        cat = str(item.get("category") or "").strip()
-        fname = str(item.get("filename") or "").strip()
-        content = str(item.get("content") or "").rstrip() + "\n"
-        if state not in {"implemented", "rejected"}:
-            continue
-        rel = f".agents/notes/{state}/{cat}/{fname}"
-        if validate_note_draft(rel, content):
-            continue
-        candidate_new[rel] = content
-
-    candidate_moves: list[tuple[str, str, str]] = []
-    for mv in distilled.get("archive_moves") or ():
-        if not isinstance(mv, dict):
-            continue
-        src_rel = str(mv.get("source_rel_path") or "").strip()
-        note_reason = str(mv.get("archive_note") or "").strip()
-        if not src_rel.startswith(".agents/notes/"):
-            continue
-        parts = src_rel.removeprefix(".agents/notes/").split("/")
-        if len(parts) != 3 or parts[0] not in {"proposed", "implemented"} or parts[1] not in _VALID_CATEGORIES:
-            continue
-        dst_rel = f".agents/notes/archived/{parts[1]}/{parts[2]}"
-        # Never overwrite an already archived file (immutable history invariant)
-        if (snapshot_dir / dst_rel).exists() or (canon_repo / dst_rel).exists():
-            continue
-        src_file = snapshot_dir / src_rel
-        if not src_file.is_file():
-            continue
-        rewritten = rewrite_note_as_archived(src_file.read_text(encoding="utf-8"), note_reason)
-        if validate_note_draft(dst_rel, rewritten):
-            continue
-        candidate_moves.append((src_rel, dst_rel, rewritten))
-
-    if not candidate_new and not candidate_moves:
-        return []
-
-    ok, _ = _verify_with_repo_doc_gate_if_present(snapshot_dir, candidate_new, candidate_moves)
-    if not ok:
-        return []
-
-    staged_paths: list[str] = []
-    for rel, content in candidate_new.items():
-        dest = staged_dir / rel
-        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        dest.write_text(content, encoding="utf-8")
-        os.chmod(dest, 0o600)
-        staged_paths.append(rel)
-
-    moves_file = staged_dir / "moves.json"
-    existing_moves: list[dict[str, str]] = []
-    if moves_file.is_file():
-        try:
-            existing_moves = json.loads(moves_file.read_text(encoding="utf-8"))
-        except ValueError:
-            existing_moves = []
-    known_srcs = {m.get("source_rel_path") for m in existing_moves if isinstance(m, dict)}
-    for src_rel, dst_rel, rewritten in candidate_moves:
-        if src_rel not in known_srcs:
-            existing_moves.append({"source_rel_path": src_rel, "dest_rel_path": dst_rel, "content": rewritten})
-            staged_paths.append(f"{src_rel} -> {dst_rel}")
-    if existing_moves:
-        moves_file.write_text(json.dumps(existing_moves, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.chmod(moves_file, 0o600)
-    return staged_paths
-
-
-def count_staged_notes(staged_dir: Path) -> int:
-    if not staged_dir.is_dir():
-        return 0
-    files_cnt = sum(1 for p in (staged_dir / ".agents/notes").rglob("*.md") if p.is_file()) if (staged_dir / ".agents/notes").is_dir() else 0
-    moves_cnt = 0
-    moves_p = staged_dir / "moves.json"
-    if moves_p.is_file():
-        try:
-            moves_cnt = len(json.loads(moves_p.read_text(encoding="utf-8")))
-        except Exception:
-            moves_cnt = 0
-    return files_cnt + moves_cnt
-
-
-def apply_staged_notes(steward: StewardWorkspace, repo: Path) -> dict[str, Any]:
-    """Transactionally land staged .agents/notes/ files & archive moves into target repo, rolling back on gate error."""
-    canon_repo = resolve_git_toplevel(repo)
-    r_hash = repo_hash_for_path(canon_repo)
-    staged_dir = steward.repo_dir(r_hash) / "archive" / "staged_notes"
-    if not staged_dir.is_dir() or count_staged_notes(staged_dir) == 0:
-        return {"applied_files": [], "applied_moves": []}
-
-    dirty = run_git(canon_repo, "status", "--porcelain", "--", ".agents/notes").decode("utf-8", errors="replace").strip()
-    if dirty:
-        raise PatrolStoreError("Target repository has uncommitted changes under .agents/notes/; commit or stash first")
-
-    new_files: dict[str, str] = {}
-    notes_root = staged_dir / ".agents" / "notes"
-    if notes_root.is_dir():
-        for fpath in sorted(notes_root.rglob("*.md")):
-            rel = fpath.relative_to(staged_dir).as_posix()
-            new_files[rel] = fpath.read_text(encoding="utf-8")
-
-    moves_file = staged_dir / "moves.json"
-    moves: list[dict[str, str]] = []
-    if moves_file.is_file():
-        moves = json.loads(moves_file.read_text(encoding="utf-8"))
-
-    backups: dict[Path, bytes | None] = {}
-
-    def _record_backup(p: Path) -> None:
-        if p not in backups:
-            backups[p] = p.read_bytes() if p.is_file() else None
-
-    try:
-        applied_moves: list[str] = []
-        for mv in moves:
-            src_p = canon_repo / mv["source_rel_path"]
-            dst_p = canon_repo / mv["dest_rel_path"]
-            if dst_p.exists():
-                raise PatrolStoreError(f"Refusing to overwrite immutable archived note: {mv['dest_rel_path']}")
-            if not src_p.is_file():
-                continue
-            _record_backup(src_p)
-            _record_backup(dst_p)
-            dst_p.parent.mkdir(parents=True, exist_ok=True)
-            dst_p.write_text(mv["content"], encoding="utf-8")
-            src_p.unlink()
-            applied_moves.append(f"{mv['source_rel_path']} -> {mv['dest_rel_path']}")
-
-        applied_files: list[str] = []
-        for rel, content in new_files.items():
-            dst_p = canon_repo / rel
-            if rel.startswith(".agents/notes/archived/") and dst_p.exists():
-                raise PatrolStoreError(f"Refusing to overwrite immutable archived note: {rel}")
-            _record_backup(dst_p)
-            dst_p.parent.mkdir(parents=True, exist_ok=True)
-            dst_p.write_text(content, encoding="utf-8")
-            applied_files.append(rel)
-
-        gate_script = canon_repo / "scripts" / "checks" / "check_docs_and_notes.py"
-        if gate_script.is_file():
-            proc = subprocess.run(
-                [sys.executable, "-B", str(gate_script), "--root", str(canon_repo), "--mode", "fast"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                env=git_env(),
-            )
-            if proc.returncode != 0:
-                raise PatrolStoreError(f"Document gate rejected staged notes: {(proc.stdout or proc.stderr).strip()}")
-    except Exception:
-        for path, old_bytes in backups.items():
-            if old_bytes is None:
-                path.unlink(missing_ok=True)
-            else:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(old_bytes)
-        raise
-
-    shutil.rmtree(staged_dir, ignore_errors=True)
-    staged_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return {"applied_files": applied_files, "applied_moves": applied_moves}
+    else:
+        lines.insert(1 if lines else 0, "Status: archived")
+    return "\n".join(lines).rstrip() + "\n"
