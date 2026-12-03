@@ -6,6 +6,7 @@ from __future__ import annotations
 from argparse import ArgumentParser
 from dataclasses import asdict
 import json
+from math import isfinite
 from pathlib import Path
 import sys
 import time
@@ -14,10 +15,11 @@ from typing import Any, Mapping, Sequence
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from assembly.container import RuntimeContainer, build_runtime, safe_append_event
+from assembly.container import RuntimeContainer, build_runtime, safe_append_event, turn_anomaly_type
 from contracts.cli_contract import build_bbx_parser, is_bbx_help_argv
 from contracts.ledger_contract import FactEventInput
 from contracts.runner_contract import TurnRequest
+from contracts.worktree_contract import DEFAULT_HEAD_START_SEC
 from vocab import BbxError
 
 
@@ -35,6 +37,30 @@ def _parse_expect_round(raw: str | None) -> int | None:
     if cleaned.isdigit():
         return int(cleaned)
     raise BbxError("cli", "INVALID_EXPECT_ROUND", f"Invalid --expect-round value: {raw!r}", exit_code=2)
+
+
+def _parse_max_attempts(raw: str | None, *, default: int) -> int:
+    if raw is None:
+        return default
+    try:
+        attempts = int(raw)
+        if attempts > 0:
+            return attempts
+    except ValueError:
+        pass
+    raise BbxError("cli", "INVALID_ARGUMENTS", "--max-attempts requires a positive integer", exit_code=2)
+
+
+def _parse_head_start(raw: str | None) -> float:
+    if raw is None:
+        return DEFAULT_HEAD_START_SEC
+    try:
+        seconds = float(raw)
+        if isfinite(seconds) and seconds >= 0:
+            return seconds
+    except ValueError:
+        pass
+    raise BbxError("cli", "INVALID_ARGUMENTS", "--head-start-sec requires a finite nonnegative number", exit_code=2)
 
 
 def _read_json_arg(raw: str, *, phase: str) -> Any:
@@ -85,6 +111,10 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
                 note=args.note or "",
                 findings=args.findings,
                 expect_round=expect_round,
+                max_attempts=_parse_max_attempts(args.max_attempts, default=1),
+                race=int(args.race or 1),
+                fresh_session=bool(args.fresh_session),
+                rebase_target=bool(args.rebase_target),
             )
         )
         ok = bool(res.get("ok", False))
@@ -94,6 +124,43 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
         if turn.get("preflight_event_id") and "preflight_event_id" not in res and (ok == bool(turn.get("ok"))):
             res["preflight_event_id"] = turn["preflight_event_id"]
         return {"ok": ok, **res}, (0 if ok else 1)
+
+    def h_run_batch(args: Any) -> tuple[dict[str, Any], int]:
+        res = dict(rt.occ.run_batch(
+            args.repo,
+            args.run_id,
+            model=args.model,
+            effort=args.effort,
+            auto_stage=bool(args.auto_stage),
+            max_attempts=_parse_max_attempts(args.max_attempts, default=2),
+            head_start_sec=_parse_head_start(args.head_start_sec),
+        ))
+        ok = bool(res["ok"])
+        exit_code = 0 if ok else 1
+        evt_id = safe_append_event(
+            rt.ledger,
+            FactEventInput(
+                component="worktree_occ",
+                action="run_batch",
+                exit_code=exit_code,
+                is_anomaly=not ok,
+                anomaly_type="NONE" if ok else "VERIFY_CMD_FAILED",
+                workspace=str(args.repo),
+                repo=str(args.repo),
+                duration_ms=int(res.get("batch_wall_ms", 0)),
+                metrics={key: res[key] for key in (
+                    "batch_wall_ms",
+                    "critical_path_ms",
+                    "parallel_speedup_ratio",
+                    "coordinator_wakeups",
+                    "auto_healed_slices",
+                    "loop_breakers_tripped",
+                )},
+            ),
+        )
+        if evt_id:
+            res["preflight_event_id"] = evt_id
+        return res, exit_code
 
     def h_reverify(args: Any) -> tuple[dict[str, Any], int]:
         expect_round = _parse_expect_round(args.expect_round)
@@ -127,7 +194,7 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
 
     def h_land_batch(args: Any) -> tuple[dict[str, Any], int]:
         started = time.monotonic()
-        res = dict(rt.occ.land_batch(args.repo, args.run_id, cleanup=bool(args.cleanup)))
+        res = dict(rt.occ.land_batch(args.repo, args.run_id, cleanup=bool(args.cleanup), handoff=bool(args.handoff)))
         evt_id = safe_append_event(
             rt.ledger,
             FactEventInput(
@@ -198,6 +265,7 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
                         instructions=instructions_text,
                         output_schema=schema_obj,
                         session_id=args.session,
+                        multi_agent=bool(args.multi_agent),
                     )
                 )
         else:
@@ -212,17 +280,19 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
                     instructions=instructions_text,
                     output_schema=schema_obj,
                     session_id=args.session,
+                    multi_agent=bool(args.multi_agent),
                 )
             )
         duration_ms = int((time.monotonic() - started) * 1000)
+        anomaly = turn_anomaly_type(turn)
         evt_id = safe_append_event(
             rt.ledger,
             FactEventInput(
                 component="codex_runner",
                 action="turn_complete" if turn.ok else "turn_failed",
                 exit_code=turn.exit_code,
-                is_anomaly=not turn.ok,
-                anomaly_type="NONE" if turn.ok else "TURN_EXEC_ERROR",
+                is_anomaly=anomaly != "NONE",
+                anomaly_type=anomaly,
                 workspace=str(args.repo),
                 repo=str(args.repo),
                 raw_diag=turn.detail or turn.reason,
@@ -276,6 +346,7 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
         "child-create": h_child_create,
         "batch-init": h_batch_init,
         "run": h_run,
+        "run-batch": h_run_batch,
         "reverify": h_reverify,
         "update-spec": h_update_spec,
         "stage": h_stage,

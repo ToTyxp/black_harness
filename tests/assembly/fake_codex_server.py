@@ -21,11 +21,78 @@ def send(msg):
 
 def step_git(cwd, *args):
     git_wrapper = Path(cwd) / ".task-tmp" / "bbx-step-git"
-    subprocess.run([str(git_wrapper), *args], cwd=cwd, check=True, capture_output=True)
+    return subprocess.run([str(git_wrapper), *args], cwd=cwd, check=True, capture_output=True).stdout
 
 
-def handle_turn(tid, turn_id, cwd, prompt_text):
+def commit_file(cwd, rel):
+    slice_id = step_git(cwd, "config", "--local", "--get", "bbx.sliceId").decode().strip()
+    step_git(cwd, "add", rel)
+    step_git(
+        cwd, "commit", "-m",
+        f"feat({slice_id}): deliver {rel}\n\n"
+        f"Intent: Deliver {rel} for the fixture.\n"
+        f"Approach: Edit {rel} in the isolated worker clone.\n"
+        "Verify: Run the fixture verifier.\n",
+    )
+
+
+def edit_shared_file(cwd, rel, line, value, rebase):
+    target = cwd / rel
+    if rebase:
+        # Apply the original patch to the new base and resolve the one intentional conflict.
+        try:
+            step_git(cwd, "apply", "--3way", ".task-tmp/prior-slice.patch")
+        except subprocess.CalledProcessError:
+            base_line, slice_line = (
+                step_git(cwd, "show", f":{stage}:{rel}").decode().splitlines()[line]
+                for stage in (2, 3)
+            )
+            if slice_line != value:
+                raise ValueError(f"Expected the exported patch to contain {value!r}")
+            lines = step_git(cwd, "show", f":2:{rel}").decode().splitlines()
+            lines[line] = f"{base_line}+{slice_line}"
+        else:
+            raise ValueError("Expected the exported patch to conflict")
+    else:
+        lines = target.read_text(encoding="utf-8").splitlines()
+        lines[line] = value
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def handle_turn(tid, turn_id, cwd, prompt_text, multi_agent, interrupted, race_barrier):
+    def item_completed(item):
+        send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "item": item}})
+
+    def complete(status, error=None):
+        turn = {"id": turn_id, "status": status}
+        if error:
+            turn["error"] = {"message": error}
+        send({"method": "turn/completed", "params": {"threadId": tid, "turn": turn}})
+
     try:
+        if race_barrier is not None:
+            race_barrier.wait()
+            if not cwd.name.startswith(".race-1-") and interrupted.wait(5):
+                return
+
+        delay = re.search(r"TURN_DELAY=(\d+(?:\.\d+)?)", prompt_text)
+        if delay and interrupted.wait(float(delay.group(1))):
+            return
+
+        if "REPEATED_FAILURES" in prompt_text:
+            for index in range(4):
+                command = f"false # attempt {index + 1}" if "LEGACY_REPLAY" in prompt_text else "false"
+                item_completed({
+                    "type": "commandExecution",
+                    "id": f"cmd-{index}",
+                    "command": command,
+                    "cwd": str(cwd),
+                    "exitCode": 1,
+                })
+            if not interrupted.wait(2):
+                complete("failed", "Repeated command failure")
+            return
+
         b_match = re.search(r"BARRIER=(\S+)", prompt_text)
         if b_match:
             bdir = Path(b_match.group(1).rstrip('",'))
@@ -34,26 +101,28 @@ def handle_turn(tid, turn_id, cwd, prompt_text):
             while len(list(bdir.glob("entered-*"))) < 2 and time.monotonic() < deadline:
                 time.sleep(0.03)
 
-        t_match = re.search(r"SLICE_TARGET=(\S+)", prompt_text)
-        if t_match:
-            rel = t_match.group(1).rstrip('",')
-            target = cwd / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(f"delivered {rel}\n", encoding="utf-8")
-            git_wrapper = cwd / ".task-tmp" / "bbx-step-git"
-            slice_id = subprocess.check_output(
-                [str(git_wrapper), "config", "--local", "--get", "bbx.sliceId"],
-                cwd=str(cwd),
-                text=True,
-            ).strip()
-            step_git(str(cwd), "add", rel)
-            msg_body = (
-                f"feat({slice_id}): deliver {rel}\n\n"
-                f"Intent: Deliver {rel} for assembly smoke test.\n"
-                f"Approach: Write {rel} inside isolated worker clone.\n"
-                f"Verify: unittest smoke check\n"
-            )
-            step_git(str(cwd), "commit", "-m", msg_body)
+        target_match = re.search(r"SLICE_TARGET=([^\s\",]+)", prompt_text)
+        edit_match = re.search(r"SLICE_EDIT=([^\s:\" ,]+):(\d+):([\w-]+)", prompt_text)
+        if target_match or edit_match:
+            prompt = json.loads(prompt_text)
+            if edit_match:
+                rel, line, value = edit_match.groups()
+                edit_shared_file(cwd, rel, int(line), value, ".task-tmp/prior-slice.patch" in prompt["note"])
+                commit_file(cwd, rel)
+            else:
+                rel = target_match.group(1)
+                target = cwd / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                scratch = cwd / "untracked-scratch"
+                first = prompt["round_id"] == "r1"
+                if "HEAL_DIRTY" in prompt_text and not first:
+                    scratch.unlink()
+                else:
+                    content = "unverified" if first and "HEAL_VERIFY" in prompt_text else f"delivered {rel}"
+                    target.write_text(f"{content}\n", encoding="utf-8")
+                    commit_file(cwd, rel)
+                    if first and "HEAL_DIRTY" in prompt_text:
+                        scratch.touch()
             out_text = json.dumps({
                 "state": "completed",
                 "summary": f"Delivered {rel}",
@@ -65,44 +134,23 @@ def handle_turn(tid, turn_id, cwd, prompt_text):
         else:
             out_text = "READONLY_EXEC_OK"
 
-        send({
-            "method": "thread/tokenUsage/updated",
-            "params": {
-                "threadId": tid,
-                "turnId": turn_id,
-                "tokenUsage": {
-                    "last": {
-                        "inputTokens": 1000,
-                        "cachedInputTokens": 800,
-                        "outputTokens": 120,
-                    }
-                },
-            },
-        })
-        send({
-            "method": "item/completed",
-            "params": {
-                "threadId": tid,
-                "turnId": turn_id,
-                "item": {"type": "agentMessage", "id": "msg-1", "text": out_text},
-            },
-        })
-        send({
-            "method": "turn/completed",
-            "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}},
-        })
+        if multi_agent:
+            item_completed({
+                "type": "collabAgentToolCall",
+                "id": "spawn-1",
+                "tool": "spawnAgent",
+                "receiverThreadIds": [f"{tid}-child"],
+            })
+        item_completed({"type": "agentMessage", "id": "msg-1", "text": out_text})
+        complete("completed")
     except Exception as exc:
-        send({
-            "method": "turn/completed",
-            "params": {
-                "threadId": tid,
-                "turn": {"id": turn_id, "status": "failed", "error": {"message": str(exc)}},
-            },
-        })
+        complete("failed", str(exc))
 
 
 def run_app_server():
     threads = {}
+    active = {}
+    races = {}
     seq = 0
     for raw in sys.stdin:
         line = raw.strip()
@@ -117,7 +165,10 @@ def run_app_server():
         elif method in ("thread/start", "thread/resume"):
             seq += 1
             tid = params.get("threadId") or f"00000000-0000-4000-8000-{seq:012d}"
-            threads[tid] = {"cwd": params.get("cwd") or os.getcwd()}
+            threads[tid] = {
+                "cwd": params.get("cwd") or os.getcwd(),
+                "multi_agent": params.get("config", {}).get("features", {}).get("multi_agent", False),
+            }
             send({"id": mid, "result": {"thread": {"id": tid}}})
         elif method == "turn/start":
             seq += 1
@@ -129,11 +180,22 @@ def run_app_server():
             prompt_text = " ".join(
                 item.get("text", "") for item in prompt_items if isinstance(item, dict)
             )
+            interrupted = active[tid] = threading.Event()
+            barrier = None
+            if "RACE_WORKERS" in prompt_text and cwd.name.startswith(".race-"):
+                barrier = races.setdefault(cwd.parent, threading.Barrier(3, timeout=8))
             threading.Thread(
                 target=handle_turn,
-                args=(tid, turn_id, cwd, prompt_text),
+                args=(tid, turn_id, cwd, prompt_text, threads[tid]["multi_agent"], interrupted, barrier),
                 daemon=True,
             ).start()
+        elif method == "turn/interrupt":
+            if interrupted := active.get(params.get("threadId")):
+                interrupted.set()
+            send({"id": mid, "result": {}})
+        elif method == "thread/unsubscribe":
+            active.pop(params.get("threadId"), None)
+            send({"id": mid, "result": {}})
 
 
 if __name__ == "__main__":

@@ -61,6 +61,18 @@ def safe_append_event(ledger: FactLedger, event: FactEventInput) -> str:
         return ""
 
 
+def turn_anomaly_type(turn: TurnResult) -> str:
+    if turn.ok or turn.reason == "turn_cancelled":
+        return "NONE"
+    if turn.reason == "turn_timeout":
+        return "TURN_TIMEOUT"
+    if turn.reason == "turn_loop_breaker":
+        return "TURN_LOOP_BREAKER"
+    if "proxy" in turn.reason.lower():
+        return "PROXY_PREFLIGHT_FAIL"
+    return "TURN_EXEC_ERROR"
+
+
 def build_runtime(
     *,
     config_dir: Optional[Path] = None,
@@ -84,16 +96,14 @@ def build_runtime(
         started = time.monotonic()
         res = runner.run_turn(req)
         duration_ms = int((time.monotonic() - started) * 1000)
-        anomaly = "NONE"
-        if not res.ok:
-            anomaly = "PROXY_PREFLIGHT_FAIL" if "proxy" in res.reason.lower() else "TURN_EXEC_ERROR"
+        anomaly = turn_anomaly_type(res)
         evt_id = safe_append_event(
             ledger,
             FactEventInput(
                 component="codex_runner",
                 action="turn_complete" if res.ok else "turn_failed",
                 exit_code=res.exit_code,
-                is_anomaly=not res.ok,
+                is_anomaly=anomaly != "NONE",
                 anomaly_type=anomaly,
                 workspace=req.repo,
                 repo=req.repo,

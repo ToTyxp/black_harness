@@ -8,55 +8,21 @@ import json
 import os
 from pathlib import Path
 import plistlib
-import socket
+from shlex import join
+from stat import S_IMODE
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import textwrap
-import threading
 import unittest
 
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
+from boxes.fact_ledger import FactLedger
+from tests.assembly.fixtures import (
+    SCORECARD_METRICS, SHARED_CONTENT, SHARED_FILE, LoopbackListener, git, init_repo,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-
-class _LoopbackListener:
-    def __init__(self) -> None:
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.bind(("127.0.0.1", 0))
-        self.sock.listen(16)
-        self.port = self.sock.getsockname()[1]
-        self._stop = False
-        self._thread = threading.Thread(target=self._serve, daemon=True)
-        self._thread.start()
-
-    def _serve(self) -> None:
-        self.sock.settimeout(0.2)
-        while not self._stop:
-            try:
-                conn, _ = self.sock.accept()
-                conn.close()
-            except OSError:
-                continue
-
-    def close(self) -> None:
-        self._stop = True
-        try:
-            self.sock.close()
-        except OSError:
-            pass
-        self._thread.join(timeout=1.0)
-
-
-def _init_temp_git_repo(path: Path) -> str:
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "-C", str(path), "init", "-b", "main"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.name", "Smoke Tester"], check=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.email", "smoke@example.com"], check=True)
-    (path / "README.md").write_text("# Target Repo\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(path), "add", "README.md"], check=True)
-    subprocess.run(["git", "-C", str(path), "commit", "-m", "chore: initial commit"], check=True, capture_output=True)
-    return subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
 
 
 class AssemblySmokeTests(unittest.TestCase):
@@ -67,7 +33,7 @@ class AssemblySmokeTests(unittest.TestCase):
         except PermissionError:
             self._short_tmp = TemporaryDirectory(prefix="bbx10-")
         self.tmp = Path(self._short_tmp.name).resolve()
-        self.listener = _LoopbackListener()
+        self.listener = LoopbackListener()
 
         self.fake_bin = Path(__file__).resolve().parent / "fake_codex_server.py"
 
@@ -155,10 +121,146 @@ class AssemblySmokeTests(unittest.TestCase):
         )
         return proc.returncode, proc.stdout.strip()
 
+    def test_snapshot_batch_handoff_rebase_and_gc(self) -> None:
+        hooks = self.snap_a / "bbx-runtime" / "hooks"
+        for path in (hooks, hooks / "pre-commit", hooks / "commit-msg"):
+            self.assertEqual(S_IMODE(path.stat().st_mode), 0o555)
+        repo = self.tmp / "handoff"
+        init_repo(repo, {SHARED_FILE: SHARED_CONTENT})
+        branch = "feat/handoff"
+        run_id = "handoff"
+        slices = [
+            {
+                "slice_id": sid,
+                "intent": f"SLICE_EDIT={SHARED_FILE}:2:{sid}",
+                "scope": {"allowed": [SHARED_FILE]},
+                "verify_cmd": f"test -s {SHARED_FILE}",
+            }
+            for sid in ("left", "right")
+        ]
+        code, init = self._run_bbx(
+            "batch-init", str(repo), "--branch", branch, "--goal", "Resolve a shared edit",
+            "--run-id", run_id, "--slices", json.dumps(slices),
+        )
+        self.assertEqual(code, 0, init)
+        batch_args = ("run-batch", str(repo), run_id, "--auto-stage", "--head-start-sec", "0")
+        code, batch = self._run_bbx(*batch_args)
+        self.assertEqual(code, 0, batch)
+        self.assertEqual([row["slice_id"] for row in batch["results"]], ["left", "right"])
+        self.assertTrue(all(row["staged"] for row in batch["results"]), batch)
+        original = batch["results"][1]["turn"]["session_id"]
+
+        ledger = FactLedger(self.log_dir)
+        rows, cursor = ledger.read_outbound_allowlist_batch()
+        event = next(row for row in rows if row["event_id"] == batch["preflight_event_id"])
+        self.assertEqual(event["component"], "worktree_occ")
+        self.assertEqual(event["action"], "run_batch")
+        self.assertEqual(event["anomaly_type"], "NONE")
+        self.assertEqual(event["duration_ms"], batch["batch_wall_ms"])
+        self.assertEqual(event["metrics"], {key: batch[key] for key in SCORECARD_METRICS})
+
+        payload = {
+            "cwd": str(repo),
+            "lastUserInput": "Run the batch",
+            "toolCall": {
+                "name": "run_command",
+                "args": {"commandLine": join(["python3", "-B", str(self.bbx_bin), *batch_args])},
+            },
+        }
+        code, pre = self._run_hook("PreToolUse", json.dumps(payload))
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(pre)["decision"], "allow")
+        code, _ = self._run_hook("PostToolUse", json.dumps({**payload, "toolResult": json.dumps(batch)}))
+        self.assertEqual(code, 0)
+        self.assertEqual(ledger.read_outbound_allowlist_batch(since_cursor=cursor), ((), cursor))
+
+        code, partial = self._run_bbx("land-batch", str(repo), run_id, "--handoff")
+        self.assertEqual(code, 0, partial)
+        self.assertTrue(partial["partial"])
+        self.assertEqual(partial["conflicted_slices"], ["right"])
+        code, resumed = self._run_bbx("run", str(repo), run_id, "right", "--rebase-target", "--auto-stage")
+        self.assertEqual(code, 0, resumed)
+        self.assertEqual(resumed["round_id"], "r2")
+        self.assertTrue(resumed["fence_ok"] and resumed["staged"])
+        self.assertEqual(resumed["turn"]["session_id"], original)
+        workers = {Path(item["wt_real"]) for item in init["run"]["slices"].values()}
+        right_wt = Path(init["run"]["slices"]["right"]["wt_real"])
+        patch = right_wt / ".task-tmp" / "prior-slice.patch"
+        self.assertIn("+right\n", patch.read_text(encoding="utf-8"))
+        code, final = self._run_bbx("land-batch", str(repo), run_id, "--handoff")
+        self.assertEqual(code, 0, final)
+        self.assertFalse(final["partial"])
+        code, merged = self._run_bbx("merge-main", str(repo), branch, final["landed_oid"])
+        self.assertEqual(code, 0, merged)
+        self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), final["landed_oid"])
+        self.assertEqual((repo / SHARED_FILE).read_text(encoding="utf-8").splitlines()[2], "left+right")
+        code, gc = self._run_bbx("gc", str(repo), "--apply")
+        self.assertEqual(code, 0, gc)
+        self.assertEqual(gc.get("warnings", []), [])
+        self.assertEqual(set(map(Path, gc["removed_clones"])), workers)
+        self.assertFalse(any(path.exists() for path in workers))
+        validate_release_snapshot(self.snap_a)
+
+    def test_snapshot_numeric_options_and_failed_batch_telemetry(self) -> None:
+        repo = self.tmp / "invalid-and-failed"
+        init_repo(repo)
+        for args in (
+            ("run", str(repo), "batch", "one", "--max-attempts", "0"),
+            ("run-batch", str(repo), "batch", "--max-attempts", "-1"),
+            ("run-batch", str(repo), "batch", "--max-attempts", "1.5"),
+            ("run-batch", str(repo), "batch", "--head-start-sec", "-0.5"),
+            ("run-batch", str(repo), "batch", "--head-start-sec", "nan"),
+            ("run-batch", str(repo), "batch", "--head-start-sec", "inf"),
+        ):
+            with self.subTest(args=args):
+                code, invalid = self._run_bbx(*args)
+                self.assertEqual((code, invalid["phase"], invalid["code"]), (2, "cli", "INVALID_ARGUMENTS"))
+
+        slices = [{
+            "slice_id": "one", "intent": "SLICE_TARGET=src/file.txt HEAL_VERIFY",
+            "scope": {"allowed": ["src/**"]}, "verify_cmd": "grep -qx 'delivered src/file.txt' src/file.txt",
+        }]
+        code, init = self._run_bbx(
+            "batch-init", str(repo), "--branch", "feat/failure", "--goal", "Fail verification",
+            "--run-id", "batch", "--slices", json.dumps(slices),
+        )
+        self.assertEqual(code, 0, init)
+        code, batch = self._run_bbx("run-batch", str(repo), "batch", "--max-attempts", "1")
+        self.assertEqual(code, 1, batch)
+        first = batch["results"][0]
+        self.assertEqual(first["reason"], "VERIFY_NONZERO_EXIT")
+        rows, _ = FactLedger(self.log_dir).read_outbound_allowlist_batch()
+        event = next(row for row in rows if row["event_id"] == batch["preflight_event_id"])
+        self.assertEqual((event["exit_code"], event["anomaly_type"]), (1, "VERIFY_CMD_FAILED"))
+        code, fresh = self._run_bbx("run", str(repo), "batch", "one", "--continue", "--fresh-session", "--auto-stage")
+        self.assertEqual(code, 0, fresh)
+        self.assertTrue(fresh["staged"])
+        self.assertIsNone(fresh["session_id"])
+        self.assertNotEqual(fresh["turn"]["session_id"], first["turn"]["session_id"])
+
+    def test_snapshot_exec_multi_agent_and_loop_breaker(self) -> None:
+        repo = self.tmp / "exec"
+        init_repo(repo)
+        prompt = self.tmp / "prompt"
+        prompt.write_text("Read the repository.", encoding="utf-8")
+        for sandbox in ("readonly", "cow"):
+            with self.subTest(sandbox=sandbox):
+                code, result = self._run_bbx("exec", str(repo), "--prompt", str(prompt), "--sandbox", sandbox, "--multi-agent")
+                self.assertEqual(code, 0, result)
+                self.assertEqual(result["metrics"]["subagent_spawns"], 1)
+                self.assertEqual(result["metrics"]["last_tool_kind"], "collabAgentToolCall")
+        prompt.write_text("REPEATED_FAILURES", encoding="utf-8")
+        code, result = self._run_bbx("exec", str(repo), "--prompt", str(prompt))
+        self.assertEqual((code, result["reason"]), (1, "turn_loop_breaker"))
+        rows, _ = FactLedger(self.log_dir).read_outbound_allowlist_batch()
+        event = next(row for row in rows if row["event_id"] == result["preflight_event_id"])
+        self.assertEqual(event["anomaly_type"], "TURN_LOOP_BREAKER")
+        self.assertEqual(event["metrics"]["step_count"], 4)
+
     def test_1_headless_parallel_occ_hooks_and_merge_without_conductor(self) -> None:
         self.assertFalse((self.plugins_dir / "bbx-conductor").exists())
         repo = self.tmp / "biz-repo"
-        init_sha = _init_temp_git_repo(repo)
+        init_sha = init_repo(repo)
         barrier_dir = self.tmp / "barrier"
         barrier_dir.mkdir()
 
@@ -324,7 +426,7 @@ class AssemblySmokeTests(unittest.TestCase):
 
     def test_3_headless_exec_wrapper_stripping_zero_event_polling_and_alerter(self) -> None:
         repo = self.tmp / "exec-repo"
-        _init_temp_git_repo(repo)
+        init_repo(repo)
         prompt_file = self.tmp / "prompt.md"
         prompt_file.write_text("COW_MUTATE_PROBE please inspect.", encoding="utf-8")
         out_file = self.tmp / "review_out.md"
@@ -573,7 +675,7 @@ class AssemblySmokeTests(unittest.TestCase):
 
         # ISSUE-1: Trigger warm pool via bbx exec and verify generated codex-home/config.toml denies ~/.ssh & ~/.aws!
         repo = self.tmp / "reg-repo"
-        _init_temp_git_repo(repo)
+        init_repo(repo)
         prompt_md = self.tmp / "p.md"
         prompt_md.write_text("Check config", encoding="utf-8")
         c_exec, _ = self._run_bbx("exec", str(repo), "--sandbox", "readonly", "--prompt", str(prompt_md))
