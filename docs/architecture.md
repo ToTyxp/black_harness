@@ -28,7 +28,7 @@ flowchart LR
 | `boxes/fact_ledger/` | 管理 `0700/0600` 每日追加事件账本 `events/*.jsonl`、尾部残行恢复、`preflight_event_id` 去重、只读会话指针游标及剔除全部路径与原文的脱敏游标投影 | 不介入仓内 OCC 事务锁、不耦合内部邮件发信或常驻守护进程 | `钩子与 CLI 事件 -> 本地私有账本与供事后消费的游标流` |
 | `boxes/conductor/` | 纯声明式 Markdown/JSON 编排插件包（`GEMINI.md`、`WORKFLOWS.md`、`REPO_HYGIENE.md`、按需恢复队长、`/bbx-plan-max` 与审查提示词模板） | 严禁包含任何 Python 代码、不维护自动代答钩子状态机或工兵底层协议副本 | `宿主规则加载 -> 调用无头 bbx CLI 与 bbx exec` |
 | `boxes/observer_ui/` | 基于 `sidecar_sdk` 的纯只读侧车面板，经 `ro_query.py` 与 `bbx status --pool` 只读展示实时吞吐率、缓存命中率、批次目标与落票进度及异常列表 | 严禁暴露任何修改工作区状态或宿主配置的写接口、不扫描宿主私有会话流水 | `侧车轮询 -> 零副作用实时观测视图` |
-| `boxes/posthoc_steward/` | 仓外事后治理黑盒：物化默认分支干净树执行 Python/Knip 死代码棘轮扫雷、双阶段主动减法巡检、规划会话流式脱水与 `.agents/notes/` 蒸馏归档及异常分诊与标准库 SMTP 提醒 | 严禁被 `bbx-runtime` 主流程导入、不挂载为聊天常驻插件、不后台直接写脏用户主工作树 | `定时或按需 CLI -> 仓外 ~/.local/state/bbx/steward 与确认后入仓` |
+| `boxes/posthoc_steward/` | 0-day 机械层在默认分支干净树运行 Python/Knip 死代码棘轮。LLM 层以统一四态事件机处理减法巡检、会话决策与运行异常（`NEW → IGNORED` 或 `NEW → WRITTEN → CLOSED`），直接写入通过门禁的文档且不自动提交，由 SMTP 发送提醒 | 严禁被 `bbx-runtime` 主流程导入、不挂载为聊天常驻插件、不后台直接写脏用户主工作树 | `定时或按需 CLI -> 仓外状态、仓内文档与 SMTP 提醒` |
 | `assembly/` · `scripts/checks/` | 总装根完成运行底座与独立事后工具依赖注入、只读四件套快照构建与 `releases/current` 原子切流回退；静态门禁强制跨盒零互引、零测试后门与唯一安全真源 | 不在总装层堆积业务逻辑，不在生产代码留测试特判分支 | `全仓四层模块 -> chmod a-w 快照与门外双级验收` |
 
 ## 3. 全局架构红线

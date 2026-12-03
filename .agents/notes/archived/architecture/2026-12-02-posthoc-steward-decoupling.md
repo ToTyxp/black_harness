@@ -1,6 +1,8 @@
 # 事后治理黑盒正交解耦、0-day 死代码棘轮与会话脱水归档
 
-Status: implemented
+Status: archived
+
+归档说明：现行设计见 .agents/notes/implemented/architecture/2026-12-03-posthoc-unified-llm-state-machine.md。
 
 ## Decision
 
