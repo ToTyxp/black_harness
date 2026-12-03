@@ -286,6 +286,37 @@ atlasViewer.addEventListener('cancel', (event) => {
 });
 atlasViewer.addEventListener('close', () => atlasFrame.removeAttribute('srcdoc'));
 
+function renderLiveTurns(turns) {
+  const list = byId('live-turns');
+  list.replaceChildren();
+  byId('live-turns-wrap').hidden = turns.length === 0;
+  for (const turn of turns) {
+    const row = document.createElement('li');
+    const details = document.createElement('dl');
+    for (const [label, value] of [
+      ['会话', turn.session_id],
+      ['回合', turn.turn_id],
+      ['步数', turn.step_count],
+      ['耗时', Number.isFinite(turn.elapsed_sec) ? `${turn.elapsed_sec.toFixed(1)} 秒` : null],
+      ['最近工具', turn.last_tool_kind],
+      ['推理强度', turn.effort],
+      ['子代理', turn.subagent_spawns],
+      ['tok/s', Number.isFinite(turn.tok_per_sec) ? turn.tok_per_sec.toFixed(1) : null],
+    ]) {
+      if (value == null) continue;
+      const metric = document.createElement('div');
+      const name = document.createElement('dt');
+      const reading = document.createElement('dd');
+      name.textContent = label;
+      reading.textContent = value;
+      metric.append(name, reading);
+      details.append(metric);
+    }
+    row.append(details);
+    list.append(row);
+  }
+}
+
 let pollingPool = false;
 async function refreshPool() {
   if (pollingPool) return;
@@ -305,12 +336,14 @@ async function refreshPool() {
       ? pool.recent_tok_per_sec.toFixed(1) : '—';
     byId('cache-rate').textContent = Number.isFinite(pool.cache_hit_rate)
       ? pool.cache_hit_rate.toLocaleString(undefined, { style: 'percent', maximumFractionDigits: 1 }) : '—';
+    renderLiveTurns(pool.live_turns ?? []);
   } catch {
     state.textContent = '状态不可用';
     state.dataset.state = 'error';
     pill.textContent = '热池 · 离线';
     pill.dataset.state = 'error';
     for (const id of ['active-turns', 'throughput', 'cache-rate']) byId(id).textContent = '—';
+    renderLiveTurns([]);
   } finally {
     pollingPool = false;
   }

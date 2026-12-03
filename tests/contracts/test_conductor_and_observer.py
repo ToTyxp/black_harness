@@ -94,6 +94,8 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("force_ask", workflows)
         self.assertIn("BBX_RUNTIME_BIN", workflows)
         exec_commands = set()
+        multi_agent_modes = set()
+        examples = set()
         for source in text.values():
             for line in source.splitlines():
                 if not line.startswith(RUNTIME + " "):
@@ -101,15 +103,25 @@ class ConductorTests(unittest.TestCase):
                 _, command, *args = shlex.split(line)
                 options, positionals = parse_bbx_subcommand_args(command, args)
                 self.assertIsNotNone(options, line)
+                examples.add((command, frozenset(options)))
                 if command == "exec":
                     self.assertEqual(positionals, ["<repo>"])
                     self.assertIn("--prompt", options)
                     template = options["--instructions"].split("/")[-1]
                     self.assertIn(f"prompts/{template}", text)
                     exec_commands.add((options["--sandbox"], template))
+                    if "--multi-agent" in options:
+                        multi_agent_modes.add(options["--sandbox"])
         self.assertEqual(exec_commands, {
             ("cow", "CODE_REVIEW_PROMPT.md"), ("readonly", "PLAN_AUDIT_PROMPT.md"),
         })
+        self.assertEqual(multi_agent_modes, {"cow", "readonly"})
+        self.assertTrue({
+            ("run-batch", frozenset({"--auto-stage"})),
+            ("run", frozenset({"--race", "--auto-stage"})),
+            ("land-batch", frozenset({"--handoff"})),
+            ("run", frozenset({"--rebase-target", "--auto-stage"})),
+        }.issubset(examples))
 
 
 class ObserverTests(unittest.TestCase):
@@ -277,7 +289,7 @@ export class Response {
             fake_bbx.write_text(
                 "#!/bin/sh\n"
                 '[ "$#" -eq 2 ] && [ "$1" = status ] && [ "$2" = --pool ] || exit 1\n'
-                """printf '%s\\n' '{"pool":{"running":true,"active_turns":2,"private":"hidden"}}'\n"""
+                """printf '%s\\n' "$BBX_TEST_POOL_JSON"\n"""
             )
             fake_bbx.chmod(0o700)
             repo = root / "empty"
@@ -306,13 +318,34 @@ const page = route('/')();
 assert.match(page, /BBX Observer/);
 assert.match(page, /frame-src 'self'; child-src 'self'/);
 assert.match(page, /sandbox="allow-scripts" referrerpolicy="no-referrer"/);
+assert.match(page, /id="live-turns-wrap" hidden/);
 assert.match(route('/styles.css')().contentType, /^text\\/css/);
 assert.match(route('/app.js')().body, /\\/api\\/pool-live/);
-const { ok, pool } = await route('/api/pool-live')();
+const getPool = (data) => {
+  process.env.BBX_TEST_POOL_JSON = JSON.stringify(data);
+  return route('/api/pool-live')();
+};
+const turn = {
+  session_id: 'session-01', turn_id: 'turn.01', step_count: 0, elapsed_sec: 3.5,
+  last_tool_kind: 'commandExecution', effort: 'high', subagent_spawns: 2, tok_per_sec: 10.25,
+};
+const { ok, pool } = await getPool({ pool: {
+  running: true, active_turns: 2, private: '/private/pool',
+  live_turns: [
+    { ...turn, cwd: '/private/worktree', prompt: 'private text', input_tokens: 3000 },
+    { session_id: '/private/session', turn_id: 'turn-02', step_count: '9', elapsed_sec: -1,
+      last_tool_kind: '../private', effort: { path: '/secret' }, subagent_spawns: 3.5, tok_per_sec: null },
+    'non-object', [], null, { cwd: '/private/only' },
+  ],
+} });
 assert.equal(ok, true);
 assert.equal(pool.running, true);
 assert.equal(pool.active_turns, 2);
 assert.equal('private' in pool, false);
+assert.deepEqual(pool.live_turns, [turn, { turn_id: 'turn-02', tok_per_sec: null }]);
+assert.deepEqual((await getPool({ running: false, active_turns: 0, live_turns: [] })).pool.live_turns, []);
+assert.deepEqual((await getPool({ running: true })).pool.live_turns, []);
+assert.deepEqual((await getPool({ running: true, live_turns: {} })).pool.live_turns, []);
 const workspaceUri = pathToFileURL(process.argv[1]).href;
 const getStatus = () => route('/api/status')({ workspaceUri });
 const getHtml = route('/api/atlas-html');

@@ -211,6 +211,27 @@ dd {
   font-variant-numeric: tabular-nums;
 }
 
+.live-turns {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.live-turns li {
+  padding: 8px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.live-turns dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 0;
+}
+
+.live-turns dl > div { min-width: 0; }
+.live-turns dd { font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+
 .atlas-revision {
   display: flex;
   align-items: center;

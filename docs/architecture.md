@@ -32,7 +32,13 @@ flowchart LR
 | `boxes/arch_atlas/` | 独立事后黑盒：基于仓内托管的裁剪版 Archify v3.3.4 运行时，从干净树实证提取 Python 展开接口签名、TS/JS 导出路由与拓扑依赖，按模块缓存增量评注，以版本化目录加单文件原子清单产出只读黑盒架构图与增量对比图 | 严禁被 `bbx-runtime` 及其他黑盒导入、不拥有独立调度状态机、不修改目标仓库文件或触发网络更新检查 | `总装注入 AtlasPort -> 仓外版本化只读架构地图与体检摘要` |
 | `assembly/` · `scripts/checks/` | 总装根完成运行底座与独立事后工具依赖注入、只读四件套快照构建与 `releases/current` 原子切流回退；静态门禁强制跨盒零互引、零测试后门与唯一安全真源 | 不在总装层堆积业务逻辑，不在生产代码留测试特判分支 | `全仓四层模块 -> chmod a-w 快照与门外双级验收` |
 
-## 3. 全局架构红线
+## 3. 乐观派工与只读观测
+
+核心实现模块互不重叠时，编排层省去手工共享契约骨架，用 `run-batch --auto-stage` 并发派工，各切片独立验测落票。单片实现方向分歧较大时，`run --race` 接受 1 至 3 路候选。合流用 `land-batch --handoff` 交出冲突现场，由主控在 `child_wt` 解薄接线冲突，语义冲突用 `bbx run <repo> <run_id> <slice_id> --rebase-target --auto-stage` 交回原热会话修正并复验。
+
+编排层用 `bbx exec --sandbox readonly --multi-agent` 并行探路，用 `bbx exec --sandbox cow --multi-agent` 在隔离副本中审查。架构发现从 `bbx-steward status <repo>` 的 `atlas_audit_path` 读取当前版本体检，缺失时字段为 `null`。观测面板从 `bbx status --pool` 轮询已脱敏的运行池回合标识、步数、耗时、最近工具类别、推理强度、子代理数和吞吐率。
+
+## 4. 全局架构红线
 
 1. **四层单向依赖与跨盒物理不可见**：`boxes/` 内任一黑盒仅准导入标准库、`vocab/`、`contracts/` 及自身盒内子模块，跨盒互引实现、向 `boxes/conductor/` 混入代码或引用旧仓废弃标志均由 `scripts/checks/check_box_boundaries.py` 静态阻断。
 2. **五槽单调安全围栏与 Fail-Closed 钩子**：`PreToolUse` 在空输入或损坏载荷下严格返回 `deny`；`untrusted` 会话一律禁止写文件与执行命令；凭据目录与 Codex 敏感配置在任何模式下无条件单调拦截；`merge-main` 合回主干始终触发宿主确认。
