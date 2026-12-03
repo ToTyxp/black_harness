@@ -57,6 +57,21 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--note", default=""),
             OptionSpec("--findings"),
             OptionSpec("--expect-round"),
+            OptionSpec("--max-attempts", dest="max_attempts"),
+            OptionSpec("--race", choices=("1", "2", "3")),
+            OptionSpec("--fresh-session", dest="fresh_session", takes_value=False),
+            OptionSpec("--rebase-target", dest="rebase_target", takes_value=False),
+        ),
+    ),
+    "run-batch": SubcommandSpec(
+        "run-batch",
+        positionals=(("run_id", True),),
+        options=(
+            OptionSpec("--model"),
+            OptionSpec("--effort"),
+            OptionSpec("--auto-stage", takes_value=False),
+            OptionSpec("--max-attempts", dest="max_attempts"),
+            OptionSpec("--head-start-sec", dest="head_start_sec"),
         ),
     ),
     "reverify": SubcommandSpec(
@@ -86,7 +101,10 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
     "land-batch": SubcommandSpec(
         "land-batch",
         positionals=(("run_id", True),),
-        options=(OptionSpec("--cleanup", takes_value=False),),
+        options=(
+            OptionSpec("--cleanup", takes_value=False),
+            OptionSpec("--handoff", dest="handoff", takes_value=False),
+        ),
     ),
     "merge-main": SubcommandSpec(
         "merge-main",
@@ -104,6 +122,7 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--effort"),
             OptionSpec("--model"),
             OptionSpec("--session"),
+            OptionSpec("--multi-agent", dest="multi_agent", takes_value=False),
         ),
     ),
     "probe": SubcommandSpec(

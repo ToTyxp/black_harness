@@ -12,6 +12,30 @@ SandboxMode = Literal["readonly", "cow", "worktree"]
 
 ApprovalHandler = Callable[[RpcApprovalRequest], RpcApprovalDecision]
 SeatbeltDenyLookup = Callable[[Optional[Path]], frozenset[str]]
+CancelCheck = Callable[[], bool]
+
+DEFAULT_TURN_TIMEOUT_SEC = 600.0
+MAX_CONSECUTIVE_CMD_FAILURES = 4
+MAX_CONSECUTIVE_APPROVAL_DENIALS = 3
+VALID_REASONING_EFFORTS: Tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+VALID_TOOL_KINDS: frozenset[str] = frozenset({
+    "commandExecution",
+    "fileChange",
+    "collabAgentToolCall",
+    "mcpToolCall",
+    "webSearch",
+    "other",
+    "none",
+})
+
+
+def escalate_effort(effective_effort: Optional[str]) -> str:
+    """Monotonically escalate reasoning effort by one tier from the actual effective effort."""
+    cleaned = (effective_effort or "").strip().lower()
+    if cleaned in VALID_REASONING_EFFORTS:
+        idx = VALID_REASONING_EFFORTS.index(cleaned)
+        return VALID_REASONING_EFFORTS[min(idx + 1, len(VALID_REASONING_EFFORTS) - 1)]
+    return "high"
 
 WORKER_RECEIPT_SCHEMA: Mapping[str, Any] = {
     "type": "object",
@@ -36,6 +60,9 @@ class TurnRequest:
     instructions: Optional[str] = None
     output_schema: Optional[Mapping[str, Any]] = None
     session_id: Optional[str] = None
+    multi_agent: bool = False
+    timeout_sec: Optional[float] = None
+    cancel_check: Optional[CancelCheck] = None
 
 
 @dataclass(frozen=True)

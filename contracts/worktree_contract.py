@@ -17,6 +17,13 @@ from .runner_contract import TurnRequest, TurnResult
 POLICY_LOCK_FILE = ".policy.lock"
 RUN_LOCKS_SUBDIR = "runs"
 SLICE_LOCKS_SUBDIR = "slices"
+DEFAULT_HEAD_START_SEC = 1.5
+AUTO_HEALABLE_REASONS: frozenset[str] = frozenset({
+    "VERIFY_NONZERO_EXIT",
+    "VERIFY_VACUOUS",
+    "CLONE_DIRTY",
+    "NO_COMMITS",
+})
 
 WorkerTurnCallable = Callable[[TurnRequest], TurnResult]
 GitFenceCallable = Callable[[Path], None]
@@ -35,6 +42,7 @@ class SliceSpec:
     scope: SliceScope = SliceScope()
     context_refs: Tuple[str, ...] = ()
     disambiguation: Tuple[str, ...] = ()
+    effort: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -74,6 +82,22 @@ class WorktreeOccPort(Protocol):
         note: str = "",
         findings: Optional[str] = None,
         expect_round: Optional[int] = None,
+        max_attempts: int = 1,
+        race: int = 1,
+        fresh_session: bool = False,
+        rebase_target: bool = False,
+    ) -> Mapping[str, Any]: ...
+
+    def run_batch(
+        self,
+        repo: Path,
+        run_id: str,
+        *,
+        model: Optional[str] = None,
+        effort: Optional[str] = None,
+        auto_stage: bool = False,
+        max_attempts: int = 2,
+        head_start_sec: float = DEFAULT_HEAD_START_SEC,
     ) -> Mapping[str, Any]: ...
 
     def reverify_slice(
@@ -120,6 +144,7 @@ class WorktreeOccPort(Protocol):
         run_id: str,
         *,
         cleanup: bool = False,
+        handoff: bool = False,
     ) -> Mapping[str, Any]: ...
 
     def merge_main(

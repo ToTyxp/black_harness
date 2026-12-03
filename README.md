@@ -26,14 +26,15 @@ BBX V10 采用 **「顶层总装 `assembly/` + 契约接缝 `contracts/` + 隔�
 | --- | --- | --- |
 | `child-create` | `<repo>` `<branch>` | — |
 | `batch-init` | `<repo>` | `--branch <value>` (required), `--goal <value>` (required), `--run-id <value>`, `--slices <value>` or `--slices-file <path>` |
-| `run` | `<repo>` `<run_id>` `<slice_id>` | `--model <value>`, `--effort <value>`, `--auto-stage`, `--continue`, `--note <value>` (default ``), `--findings <value>`, `--expect-round <value>` |
+| `run` | `<repo>` `<run_id>` `<slice_id>` | `--model <value>`, `--effort <value>`, `--auto-stage`, `--continue`, `--note <value>` (default ``), `--findings <value>`, `--expect-round <value>`, `--max-attempts <value>`, `--race <1\|2\|3>`, `--fresh-session`, `--rebase-target` |
+| `run-batch` | `<repo>` `<run_id>` | `--model <value>`, `--effort <value>`, `--auto-stage`, `--max-attempts <value>`, `--head-start-sec <value>` |
 | `reverify` | `<repo>` `<run_id>` `<slice_id>` | `--auto-stage`, `--expect-round <value>`, `--note <value>` (default ``) |
 | `update-spec` | `<repo>` `<run_id>` `<slice_id>` | `--patch <value>` (required) |
 | `stage` | `<repo>` `<run_id>` `<slice_id>` | `--cleanup` |
 | `recast` | `<repo>` `<run_id>` `<slice_id>` | `--reason <value>` (default ``) |
-| `land-batch` | `<repo>` `<run_id>` | `--cleanup` |
+| `land-batch` | `<repo>` `<run_id>` | `--cleanup`, `--handoff` |
 | `merge-main` | `<repo>` `<branch>` `<verified_sha>` | `--cleanup` |
-| `exec` | `<repo>` | `--prompt <path>` (required), `--instructions <path>`, `--schema <path>`, `--out <path>`, `--sandbox <readonly\|cow>` (default `readonly`), `--effort <value>`, `--model <value>`, `--session <value>` |
+| `exec` | `<repo>` | `--prompt <path>` (required), `--instructions <path>`, `--schema <path>`, `--out <path>`, `--sandbox <readonly\|cow>` (default `readonly`), `--effort <value>`, `--model <value>`, `--session <value>`, `--multi-agent` |
 | `probe` | — | `--stats` |
 | `status` | `[repo]` `[run_id]` `[slice_id]` | `--pool` |
 | `gc` | `<repo>` | `--apply` |
