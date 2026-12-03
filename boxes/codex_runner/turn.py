@@ -5,11 +5,17 @@ from contextlib import suppress
 from pathlib import Path
 import time
 
-from .app_server import AppServer, RpcError, thread_id
+from contracts.runner_contract import (
+    DEFAULT_TURN_TIMEOUT_SEC, MAX_CONSECUTIVE_APPROVAL_DENIALS, MAX_CONSECUTIVE_CMD_FAILURES, VALID_TOOL_KINDS,
+)
+
+from .app_server import AppServer, RpcError, TurnRoute, thread_id, turn_id
 from .wire import APPROVAL_METHODS
 
 
 DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS = "Follow the task instructions and report the outcome accurately."
+DETACH_TIMEOUT_SEC = 2.0
+NON_TOOL_ITEMS = {"agentMessage", "userMessage", "reasoning", "plan", "enteredReviewMode", "exitedReviewMode"}
 
 
 def _usage_counts(values: dict) -> tuple[int, int, int]:
@@ -20,11 +26,18 @@ def _usage_counts(values: dict) -> tuple[int, int, int]:
 
 
 class TurnUsage:
-    def __init__(self) -> None:
+    def __init__(self, effort: str | None, children: set[str]) -> None:
         self.input_tokens = self.cached_input_tokens = self.output_tokens = 0
         self.started = time.monotonic()
         self.last_updated = 0.0
         self.totals = {}
+        self.effort = effort
+        self.children = children
+        self.last_tool_kind = "none"
+        self.steps = set()
+        self.compactions = {}
+        self.compaction_notices = {}
+        self.approval_green = self.approval_red = 0
 
     def update(self, sid: str, usage: dict) -> None:
         last, total = usage.get("last"), usage.get("total")
@@ -45,23 +58,50 @@ class TurnUsage:
         self.output_tokens += output
         self.last_updated = time.monotonic()
 
+    def record_step(self, sid: str, params: dict, item: dict) -> None:
+        kind, item_id = item.get("type"), item.get("id")
+        if not isinstance(kind, str) or not isinstance(item_id, str) or kind in NON_TOOL_ITEMS:
+            return
+        pair = (sid, item_id)
+        if pair in self.steps:
+            return
+        self.steps.add(pair)
+        if kind == "contextCompaction":
+            thread_turn = (sid, turn_id(params))
+            self.compactions[thread_turn] = self.compactions.get(thread_turn, 0) + 1
+        else:
+            self.last_tool_kind = kind if kind in VALID_TOOL_KINDS else "other"
+
     def snapshot(self) -> dict:
+        elapsed = max(time.monotonic() - self.started, 0.0)
         return {
             "input_tokens": self.input_tokens,
             "cached_input_tokens": self.cached_input_tokens,
             "output_tokens": self.output_tokens,
             "tok_per_sec": (
-                round(self.output_tokens / max(time.monotonic() - self.started, 0.001), 3)
+                round(self.output_tokens / max(elapsed, 0.001), 3)
                 if self.last_updated else None
             ),
             "cache_hit_rate": (
                 self.cached_input_tokens / self.input_tokens if self.input_tokens else None
             ),
+            "step_count": len(self.steps),
+            "elapsed_sec": elapsed,
+            "last_tool_kind": self.last_tool_kind,
+            "subagent_spawns": len(self.children),
+            # The legacy notice and the item can describe the same compaction.
+            "compaction_count": sum(
+                max(self.compactions.get(key, 0), self.compaction_notices.get(key, 0))
+                for key in self.compactions.keys() | self.compaction_notices.keys()
+            ),
+            "approval_green": self.approval_green,
+            "approval_red": self.approval_red,
+            "effort": self.effort,
         }
 
 
 def _thread_params(request: dict) -> dict:
-    config = {}
+    config = {"features": {"multi_agent": request["sandbox"] != "worktree" and bool(request.get("multi_agent", False))}}
     if request.get("effort"):
         config["model_reasoning_effort"] = request["effort"]
     readonly = request["sandbox"] == "readonly"
@@ -71,29 +111,30 @@ def _thread_params(request: dict) -> dict:
         "developerInstructions": request["instructions"] or DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS,
     }
     if readonly:
-        config.update(project_doc_max_bytes=0, features={"multi_agent": False})
+        config["project_doc_max_bytes"] = 0
         params["permissions"] = "bbx_readonly"
     else:
         params["sandbox"] = "danger-full-access"
     if request.get("model"):
         params["model"] = request["model"]
-    if config:
-        params["config"] = config
+    params["config"] = config
     return params
 
 
 class Turn:
-    def __init__(self, rpc: AppServer, request: dict, approve, stop_pool) -> None:
+    def __init__(self, rpc: AppServer, request: dict, approve, stop_pool, default_effort: str | None = None) -> None:
         self.rpc = rpc
         self.request = request
         self.approve = approve
         self.stop_pool = stop_pool
-        self.queue = asyncio.Queue()
+        self.route = TurnRoute()
         self.sid = request["session_id"]
         self.turn_id = None
-        self.started = False
-        self.terminal = False
-        self.usage = TurnUsage()
+        self.start_call = None
+        self.usage = TurnUsage(request.get("effort") or default_effort, self.route.children)
+        self.command_failures = self.approval_denials = 0
+        self.last_failed_command = None
+        self.completed_commands = set()
         self.deltas = {}
         self.final = ""
 
@@ -107,57 +148,68 @@ class Turn:
         }
 
     async def run(self) -> dict:
-        if self.sid and self.rpc.routes.setdefault(self.sid, self.queue) is not self.queue:
+        self.usage.started = time.monotonic()
+        timeout_sec = self.request.get("timeout_sec")
+        if timeout_sec is None:
+            timeout_sec = DEFAULT_TURN_TIMEOUT_SEC
+        deadline = self.usage.started + timeout_sec
+        if self.sid and self.rpc.routes.setdefault(self.sid, self.route) is not self.route:
             return self.result(74, "session_busy")
         try:
-            thread_params = _thread_params(self.request)
-            await self.open_thread(thread_params)
-            params = {
-                "threadId": self.sid,
-                "input": [{"type": "text", "text": self.request["prompt"]}],
-            }
-            if self.request.get("effort"):
-                params["effort"] = self.request["effort"]
-            if self.request["output_schema"] is not None:
-                params["outputSchema"] = self.request["output_schema"]
-            self.usage.started = time.monotonic()
-            self.started = True
-            response = await self.rpc.call("turn/start", params)
-            self.turn_id = response["turn"]["id"]
-            if not isinstance(self.turn_id, str) or not self.turn_id:
-                raise RpcError("Codex app-server returned an invalid turn ID")
-            return await self.events()
-        except (OSError, TimeoutError) as exc:
-            return self.result(75, "app_server_error", str(exc) or "Codex RPC timed out")
+            async with asyncio.timeout(deadline - time.monotonic()):
+                await self.open_thread(_thread_params(self.request))
+                params = {
+                    "threadId": self.sid,
+                    "input": [{"type": "text", "text": self.request["prompt"]}],
+                }
+                if self.request.get("effort"):
+                    params["effort"] = self.request["effort"]
+                if self.request["output_schema"] is not None:
+                    params["outputSchema"] = self.request["output_schema"]
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                # A late start reply can still identify a turn that detach needs to interrupt.
+                self.start_call = asyncio.create_task(self.rpc.call("turn/start", params, timeout=None))
+                response = await asyncio.shield(self.start_call)
+                self.turn_id = turn_id(response)
+                if self.turn_id is None:
+                    raise RpcError("Codex app-server returned an invalid turn ID")
+                return await self.events(deadline)
+        except TimeoutError:
+            return self.result(124, "turn_timeout")
+        except OSError as exc:
+            return self.result(75, "app_server_error", str(exc))
         except (KeyError, TypeError, ValueError) as exc:
             return self.result(75, "app_server_protocol_error", str(exc))
-        finally:
-            await self.detach()
 
     async def open_thread(self, params: dict) -> None:
         method = "thread/start"
         if self.sid:
             method = "thread/resume"
             params.update(threadId=self.sid, excludeTurns=True)
-        response = await self.rpc.call(method, params)
+        response = await self.rpc.call(method, params, timeout=None)
         thread = response["thread"]
         sid = thread["id"]
         if not isinstance(sid, str) or not sid or (self.sid and self.sid != sid):
             raise RpcError("Codex returned an unexpected session ID")
         if Path(thread.get("cwd", self.request["cwd"])).resolve() != Path(self.request["cwd"]):
             raise RpcError("Codex thread does not match the requested working directory")
-        if self.rpc.routes.setdefault(sid, self.queue) is not self.queue:
+        if self.rpc.routes.setdefault(sid, self.route) is not self.route:
             raise RpcError("Codex returned a session that is already running")
         self.sid = sid
 
-    async def events(self) -> dict:
-        while (message := await self.queue.get()) is not None:
+    async def events(self, deadline: float) -> dict:
+        while (message := await self.route.queue.get()) is not None:
+            if time.monotonic() >= deadline:
+                self.route.queue.put_nowait(message)
+                raise TimeoutError
             method, params = message["method"], message["params"]
             sid = thread_id(params)
             matches = sid == self.sid and params.get("turnId") in (None, self.turn_id)
             if "id" in message:
                 if (matches or sid != self.sid) and method in APPROVAL_METHODS:
-                    self.rpc.respond(message, await self.approve(method, params))
+                    if await self.handle_approval(message, params, deadline):
+                        return self.result(1, "turn_loop_breaker")
                 else:
                     self.rpc.respond(message)
             elif method == "thread/tokenUsage/updated" and (matches or sid != self.sid):
@@ -167,13 +219,72 @@ class Turn:
                 item_id, delta = params.get("itemId"), params.get("delta")
                 if isinstance(item_id, str) and isinstance(delta, str):
                     self.deltas.setdefault(item_id, []).append(delta)
-            elif matches and method == "item/completed":
-                self.record_message(params.get("item"))
+            elif (matches or sid != self.sid) and method in ("item/started", "item/completed"):
+                if isinstance(item := params.get("item"), dict):
+                    self.usage.record_step(sid, params, item)
+                    if method == "item/completed":
+                        if matches:
+                            self.record_message(item)
+                        if self.command_failed_repeatedly(sid, item):
+                            return self.result(1, "turn_loop_breaker")
+            elif (matches or sid != self.sid) and method == "thread/compacted":
+                key = (sid, turn_id(params))
+                notices = self.usage.compaction_notices
+                notices[key] = notices.get(key, 0) + 1
             elif matches and method == "turn/completed":
                 completed = params.get("turn")
                 if isinstance(completed, dict) and completed.get("id") == self.turn_id:
                     return self.complete(completed)
         raise RpcError("Codex app-server closed its stream")
+
+    async def handle_approval(self, message: dict, params: dict, deadline: float) -> bool:
+        approval = asyncio.create_task(self.approve(message["method"], params))
+        try:
+            await asyncio.wait((approval, self.rpc.reader), return_when=asyncio.FIRST_COMPLETED)
+            if self.rpc.reader.done():
+                raise RpcError("Codex app-server closed its stream")
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            payload, accepted = approval.result()
+        except (asyncio.CancelledError, TimeoutError):
+            with suppress(OSError, ValueError):
+                self.rpc.respond(message)
+            raise
+        finally:
+            if not approval.done():
+                approval.cancel()
+            await asyncio.gather(approval, return_exceptions=True)
+        self.rpc.respond(message, payload)
+        await self.rpc.drain()
+        if accepted:
+            self.usage.approval_green += 1
+            self.approval_denials = 0
+        else:
+            self.usage.approval_red += 1
+            self.approval_denials += 1
+        return self.approval_denials >= MAX_CONSECUTIVE_APPROVAL_DENIALS
+
+    def command_failed_repeatedly(self, sid: str, item: dict) -> bool:
+        if item.get("type") != "commandExecution":
+            return False
+        item_id = item.get("id")
+        if isinstance(item_id, str):
+            pair = (sid, item_id)
+            if pair in self.completed_commands:
+                return False
+            self.completed_commands.add(pair)
+        exit_code = item.get("exitCode")
+        failed = item.get("status") == "failed" or (type(exit_code) is int and exit_code != 0)
+        command = item.get("command")
+        signature = (sid, item.get("cwd"), command) if failed and isinstance(command, str) and command else None
+        if signature is None:
+            self.command_failures = 0
+        elif signature == self.last_failed_command:
+            self.command_failures += 1
+        else:
+            self.command_failures = 1
+        self.last_failed_command = signature
+        return self.command_failures >= MAX_CONSECUTIVE_CMD_FAILURES
 
     def record_message(self, item) -> None:
         if not isinstance(item, dict) or item.get("type") != "agentMessage" or item.get("phase") == "commentary":
@@ -185,7 +296,6 @@ class Turn:
             self.final = "".join(self.deltas[item_id])
 
     def complete(self, turn: dict) -> dict:
-        self.terminal = True
         items = turn.get("items")
         if isinstance(items, list):
             for item in items:
@@ -195,21 +305,42 @@ class Turn:
         return self.result(0)
 
     async def detach(self) -> None:
-        threads = [sid for sid, queue in self.rpc.routes.items() if queue is self.queue]
-        for sid in threads:
-            del self.rpc.routes[sid]
-        while not self.queue.empty():
-            message = self.queue.get_nowait()
+        self.route.detaching = True
+        while not self.route.queue.empty():
+            message = self.route.queue.get_nowait()
             if message and "id" in message:
                 with suppress(OSError, ValueError):
                     self.rpc.respond(message)
-        if self.started and not self.terminal:
-            try:
-                if not isinstance(self.turn_id, str):
-                    raise RpcError("Unconfirmed turn ID")
-                await self.rpc.call("turn/interrupt", {"threadId": self.sid, "turnId": self.turn_id}, timeout=2)
-            except (OSError, TimeoutError):
-                self.stop_pool()
+        interrupted = set()
+        start = self.start_call
+        while True:
+            active = self.route.active - interrupted
+            if active:
+                results = await asyncio.gather(*(
+                    self.rpc.call("turn/interrupt", {"threadId": sid, "turnId": turn}, timeout=DETACH_TIMEOUT_SEC)
+                    for sid, turn in active
+                ), return_exceptions=True)
+                if any(isinstance(result, OSError) for result in results):
+                    self.stop_pool()
+                interrupted.update(active)
+            elif start is not None and not any(sid == self.sid for sid, _ in interrupted | self.route.completed):
+                try:
+                    response = await asyncio.wait_for(asyncio.shield(start), DETACH_TIMEOUT_SEC)
+                    if turn_id(response) is None:
+                        self.stop_pool()
+                except TimeoutError:
+                    self.stop_pool()
+                except OSError:
+                    pass
+                start = None
+            else:
+                break
+        threads = [sid for sid, route in self.rpc.routes.items() if route is self.route]
         for sid in threads:
-            with suppress(OSError, TimeoutError):
-                await self.rpc.call("thread/unsubscribe", {"threadId": sid}, timeout=2)
+            del self.rpc.routes[sid]
+        if self.start_call is not None:
+            self.start_call.cancel()
+            await asyncio.gather(self.start_call, return_exceptions=True)
+        await asyncio.gather(*(
+            self.rpc.call("thread/unsubscribe", {"threadId": sid}, timeout=DETACH_TIMEOUT_SEC) for sid in threads
+        ), return_exceptions=True)

@@ -14,6 +14,7 @@ import stat
 import tempfile
 import tomllib
 
+from contracts.runner_contract import VALID_REASONING_EFFORTS
 from vocab.errors import BbxError
 
 
@@ -160,6 +161,11 @@ def _load_native_defaults(source: Path) -> dict[str, object]:
     return {}
 
 
+def inherited_effort(home: Path) -> str | None:
+    effort = _load_native_defaults(home).get("model_reasoning_effort")
+    return effort if isinstance(effort, str) and effort in VALID_REASONING_EFFORTS else None
+
+
 def _covers_any(candidate: Path, targets: tuple[Path, ...]) -> bool:
     if not targets:
         return False
@@ -223,6 +229,9 @@ def prepare_home(
         if isinstance(table, dict) and table:
             _emit_table(lines, (key,), table)
     lines.extend([
+        "[agents]",
+        "max_threads = 4",
+        "max_depth = 1",
         "[analytics]",
         "enabled = false",
         "[skills.bundled]",

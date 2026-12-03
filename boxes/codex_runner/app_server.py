@@ -30,6 +30,26 @@ def parent_id(params: dict) -> str | None:
     return parent if isinstance(parent, str) else None
 
 
+def turn_id(params: dict) -> str | None:
+    turn = params.get("turn")
+    value = turn.get("id") if isinstance(turn, dict) else params.get("turnId")
+    return value if isinstance(value, str) and value else None
+
+
+class TurnRoute:
+    def __init__(self) -> None:
+        self.queue = asyncio.Queue()
+        self.active = set()
+        self.completed = set()
+        self.children = set()
+        self.detaching = False
+
+    def started(self, sid: str, turn: str | None) -> None:
+        pair = (sid, turn)
+        if turn is not None and pair not in self.completed:
+            self.active.add(pair)
+
+
 class AppServer:
     def __init__(self) -> None:
         self.process = None
@@ -54,21 +74,35 @@ class AppServer:
         self.send({"method": "initialized"})
 
     def send(self, msg: dict) -> None:
-        if self.process is None or self.process.stdin.is_closing():
+        if self.process is None:
             raise RpcError("Codex app-server is unavailable")
+        if self.process.stdin.is_closing():
+            self.reader.cancel()
+            raise RpcError("Codex app-server input stream is closed")
         self.process.stdin.write(encode(msg))
 
-    async def call(self, method: str, params: dict, timeout: float = 20.0) -> dict:
+    async def drain(self) -> None:
+        try:
+            await self.process.stdin.drain()
+        except OSError:
+            self.reader.cancel()
+            raise
+
+    async def call(self, method: str, params: dict, timeout: float | None = 20.0) -> dict:
         if self.reader is None or self.reader.done():
             raise RpcError("Codex app-server is unavailable")
         request_id = next(self.ids)
         future = asyncio.get_running_loop().create_future()
-        self.waiting[request_id] = future
+        self.waiting[request_id] = (future, params["threadId"] if method == "turn/start" else None)
         try:
-            self.send({"id": request_id, "method": method, "params": params})
-            return await asyncio.wait_for(future, timeout)
+            async with asyncio.timeout(timeout):
+                self.send({"id": request_id, "method": method, "params": params})
+                await self.drain()
+                return await future
         finally:
             self.waiting.pop(request_id, None)
+            if future.done() and not future.cancelled():
+                future.exception()
 
     def respond(self, message: dict, result: dict | None = None) -> None:
         method = message["method"]
@@ -82,34 +116,55 @@ class AppServer:
     def dispatch(self, message: dict) -> None:
         method, request_id = message.get("method"), message.get("id")
         if method is None:
-            future = self.waiting.get(request_id) if type(request_id) is int else None
-            if future and not future.done():
-                result = message.get("result")
-                if "error" in message or not isinstance(result, dict):
-                    future.set_exception(RpcError(str(message.get("error", "Invalid RPC result"))[:500]))
-                else:
-                    future.set_result(result)
+            pending = self.waiting.get(request_id) if type(request_id) is int else None
+            if pending is None:
+                return
+            future, sid = pending
+            if future.done():
+                return
+            result = message.get("result")
+            if "error" in message or not isinstance(result, dict):
+                future.set_exception(RpcError(str(message.get("error", "Invalid RPC result"))[:500]))
+            else:
+                if sid is not None and (route := self.routes.get(sid)) is not None:
+                    route.started(sid, turn_id(result))
+                future.set_result(result)
             return
         if not isinstance(method, str):
             return
         params = message.get("params")
         sid = thread_id(params) if isinstance(params, dict) else None
         if sid and method == "thread/started":
-            if owner := self.routes.get(parent_id(params)):
-                self.routes.setdefault(sid, owner)
-        queue = self.routes.get(sid)
-        if queue is not None:
+            parent = parent_id(params)
+            if sid != parent and (owner := self.routes.get(parent)) is not None:
+                self.route_child(sid, owner)
+        route = self.routes.get(sid)
+        if route is not None:
             item = params.get("item")
             if method in ("item/started", "item/completed") and isinstance(item, dict):
                 if item.get("type") == "collabAgentToolCall" and item.get("tool") == "spawnAgent":
                     receivers = item.get("receiverThreadIds")
                     if isinstance(receivers, list):
                         for child in receivers:
-                            if isinstance(child, str) and child:
-                                self.routes.setdefault(child, queue)
-            queue.put_nowait(message)
+                            if isinstance(child, str) and child and child != sid:
+                                self.route_child(child, route)
+            if method == "turn/started":
+                route.started(sid, turn_id(params))
+            elif method == "turn/completed" and (completed := turn_id(params)) is not None:
+                pair = (sid, completed)
+                route.active.discard(pair)
+                route.completed.add(pair)
+            if not route.detaching:
+                route.queue.put_nowait(message)
+            elif "id" in message:
+                self.respond(message)
         elif "id" in message:
             self.respond(message)
+
+    def route_child(self, sid: str, route: TurnRoute) -> None:
+        if sid not in self.routes:
+            self.routes[sid] = route
+            route.children.add(sid)
 
     async def read(self) -> None:
         try:
@@ -118,11 +173,11 @@ class AppServer:
         except (OSError, ValueError):
             pass
         finally:
-            for future in self.waiting.values():
+            for future, _ in self.waiting.values():
                 if not future.done():
                     future.set_exception(RpcError("Codex app-server closed its stream"))
-            for queue in set(self.routes.values()):
-                queue.put_nowait(None)
+            for route in set(self.routes.values()):
+                route.queue.put_nowait(None)
 
     async def close(self) -> None:
         if self.process is not None and self.process.returncode is None:

@@ -13,7 +13,7 @@ import sys
 import time
 
 from .app_server import AppServer
-from .home import prepare_home, proxy_digest, write_private
+from .home import inherited_effort, prepare_home, proxy_digest, write_private
 from .transport import SOCKET_NAME, new_socket_path, remove_socket
 from .turn import Turn
 from .wire import MESSAGE_LIMIT, STATE, PoolProtocolError, approval_payload, decode, encode, read_state
@@ -42,21 +42,21 @@ class TurnConnection:
                 result = reply.get("result")
                 future = self.waiting.get(approval_id) if type(approval_id) is int else None
                 if future is not None and not future.done() and isinstance(result, dict):
-                    future.set_result(result)
+                    future.set_result((result, reply.get("accepted") is True))
                 elif not isinstance(result, dict):
                     raise PoolProtocolError("Invalid approval response")
         except (OSError, ValueError):
             pass
 
-    async def approve(self, method: str, params: dict) -> dict:
+    async def approve(self, method: str, params: dict) -> tuple[dict, bool]:
         request_id = next(self.ids)
         future = asyncio.get_running_loop().create_future()
         self.waiting[request_id] = future
         try:
             await self.send({"approval_id": request_id, "method": method, "params": params})
-            return await asyncio.wait_for(future, 60)
-        except (OSError, TimeoutError, ValueError):
-            return approval_payload(method, params)
+            return await future
+        except (OSError, ValueError):
+            return approval_payload(method, params), False
         finally:
             self.waiting.pop(request_id, None)
 
@@ -69,6 +69,7 @@ class Pool:
         self.pid = pid
         self.denied_paths = tuple(denied_paths)
         self.app = AppServer()
+        self.default_effort = None
         self.turns = set()
         self.recent = {}
         self.token = secrets.token_urlsafe(32)
@@ -116,30 +117,40 @@ class Pool:
         if self.stopping or request.get("identity") != self.identity:
             await connection.send({"status": 75, "reason": "pool_draining"})
             return
-        turn = Turn(self.app, request["turn"], connection.approve, self.stop)
+        turn = Turn(self.app, request["turn"], connection.approve, self.stop, self.default_effort)
         self.turns.add(turn)
         task = asyncio.create_task(turn.run())
         replies = asyncio.create_task(connection.receive())
+        result = None
         try:
             await asyncio.wait((task, replies), return_when=asyncio.FIRST_COMPLETED)
             if task.done():
                 result = task.result()
                 if turn.usage.last_updated:
                     self.recent = result["metrics"]
-                await connection.send(result)
+                if result["reason"] in ("turn_timeout", "turn_loop_breaker"):
+                    # Cleanup has its own RPC budget after an early turn exit.
+                    await connection.send(result)
+                    result = None
         finally:
             for pending in (task, replies):
                 if not pending.done():
                     pending.cancel()
             await asyncio.gather(task, replies, return_exceptions=True)
-            self.turns.remove(turn)
-            self.last_turn_finished = time.monotonic()
-            self.changed.set()
+            try:
+                await turn.detach()
+            finally:
+                self.turns.remove(turn)
+                self.last_turn_finished = time.monotonic()
+                self.changed.set()
+        if result is not None:
+            await connection.send(result)
 
     async def serve(self, listen: PoolListener) -> None:
         state_path = self.config / STATE
         try:
             home = prepare_home(self.config, self.proxy, self.denied_paths, codex_bin=self.identity.get("codex"))
+            self.default_effort = inherited_effort(home)
             await self.app.start(self.identity["codex"], home, self.proxy)
             async with listen(self.session) as address:
                 write_private(state_path, encode({**address, "token": self.token}))

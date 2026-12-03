@@ -3,6 +3,7 @@
 from contextlib import contextmanager, suppress
 import os
 from pathlib import Path
+import selectors
 import socket
 import stat
 import subprocess
@@ -12,10 +13,13 @@ from threading import Thread
 import time
 from typing import Protocol
 
+from contracts.runner_contract import CancelCheck
+
 from .wire import MESSAGE_LIMIT, PoolProtocolError, decode, encode, read_state
 
 
 CONTROL_TIMEOUT = 2.0
+CANCEL_POLL_SEC = 0.1
 LOCK = "pool.lock"
 LAUNCH_LOCK = ".pool-launch.lock"
 SOCKET_NAME = "pool.sock"
@@ -36,20 +40,67 @@ class PoolTransport(Protocol):
         ...
 
 
+class TurnCancelled(Exception):
+    pass
+
+
+def check_cancelled(cancel_check: CancelCheck | None) -> None:
+    if cancel_check is not None and cancel_check():
+        raise TurnCancelled
+
+
+class LineReader:
+    def __init__(self, conn: socket.socket, selector: selectors.BaseSelector) -> None:
+        self.conn = conn
+        self.selector = selector
+        self.buffer = bytearray()
+        selector.register(conn, selectors.EVENT_READ)
+
+    def read(self, timeout: float | None = None, cancel_check: CancelCheck | None = None) -> dict:
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        offset = 0
+        while True:
+            check_cancelled(cancel_check)
+            end = self.buffer.find(b"\n", offset) + 1
+            if end:
+                if end > MESSAGE_LIMIT:
+                    raise PoolProtocolError("Pool message exceeds the size limit")
+                message = decode(self.buffer[:end])
+                del self.buffer[:end]
+                return message
+            offset = len(self.buffer)
+            if offset >= MESSAGE_LIMIT:
+                raise PoolProtocolError("Pool message exceeds the size limit")
+            wait = None if deadline is None else deadline - time.monotonic()
+            if wait is not None and wait <= 0:
+                raise TimeoutError("Pool response timed out")
+            if cancel_check is not None:
+                wait = CANCEL_POLL_SEC if wait is None else min(wait, CANCEL_POLL_SEC)
+            if self.selector.select(wait):
+                data = self.conn.recv(65536)
+                if not data:
+                    raise PoolProtocolError("Pool stream closed or returned an incomplete message")
+                self.buffer.extend(data)
+
+
 @contextmanager
-def exchange(transport: PoolTransport, config: Path, request: dict, timeout: float = CONTROL_TIMEOUT):
+def exchange(transport: PoolTransport, config: Path, request: dict, timeout: float = CONTROL_TIMEOUT,
+             cancel_check: CancelCheck | None = None):
+    check_cancelled(cancel_check)
     state = read_state(config)
     with transport.connect(config, state, timeout) as conn:
+        check_cancelled(cancel_check)
         conn.settimeout(timeout)
         conn.sendall(encode({**request, "token": state["token"]}))
-        with conn.makefile("rb") as stream:
-            yield conn, stream
+        with selectors.DefaultSelector() as selector:
+            yield conn, LineReader(conn, selector)
 
 
 def control(transport: PoolTransport, config: Path, action: str, timeout: float = CONTROL_TIMEOUT) -> dict:
     try:
-        with exchange(transport, config, {"action": action}, min(CONTROL_TIMEOUT, timeout)) as (_, stream):
-            return decode(stream.readline(MESSAGE_LIMIT + 1))
+        timeout = min(CONTROL_TIMEOUT, timeout)
+        with exchange(transport, config, {"action": action}, timeout) as (_, stream):
+            return stream.read(timeout)
     except (OSError, ValueError, TypeError, KeyError):
         return {"running": False}
 
@@ -99,7 +150,9 @@ class UnixPoolTransport:
             raise
         return conn
 
-    def launch(self, config: Path, lock: int, identity: dict, proxy: dict[str, str], deadline: float, denied_paths: tuple[str, ...] = ()) -> None:
+    def launch(self, config: Path, lock: int, identity: dict, proxy: dict[str, str], deadline: float,
+               denied_paths: tuple[str, ...] = (), *, cancel_check: CancelCheck | None = None) -> None:
+        check_cancelled(cancel_check)
         process = subprocess.Popen(
             [sys.executable, "-B", "-m", "boxes.codex_runner.daemon", str(config),
              identity["codex"], identity["snapshot_root"], str(lock)],
@@ -112,10 +165,11 @@ class UnixPoolTransport:
                 with suppress(BrokenPipeError):
                     process.stdin.write(encode({"proxy": proxy, "denied_paths": list(denied_paths)} if denied_paths else proxy))
             while time.monotonic() < deadline:
+                check_cancelled(cancel_check)
                 if (code := process.poll()) is not None:
                     detail = process.stderr.read(2048).decode(errors="replace").strip()
                     raise OSError(detail or f"Codex pool startup exited with code {code}")
-                status = control(self, config, "status")
+                status = control(self, config, "status", CANCEL_POLL_SEC if cancel_check is not None else CONTROL_TIMEOUT)
                 if status.get("pid") == process.pid:
                     Thread(target=process.wait, daemon=True).start()
                     return

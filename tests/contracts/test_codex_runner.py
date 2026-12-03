@@ -9,6 +9,7 @@ from itertools import count
 import json
 import os
 from pathlib import Path
+import selectors
 import socket
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
@@ -19,9 +20,9 @@ from unittest.mock import patch
 
 from boxes.codex_runner import CodexRunner, DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS
 from boxes.codex_runner.daemon import Pool, SessionHandler
-from boxes.codex_runner.home import prepare_home
-from boxes.codex_runner.transport import control, new_socket_path, remove_socket
-from boxes.codex_runner.wire import MESSAGE_LIMIT, encode, read_state
+from boxes.codex_runner.home import inherited_effort, prepare_home
+from boxes.codex_runner.transport import LineReader, control, new_socket_path, remove_socket
+from boxes.codex_runner.wire import MESSAGE_LIMIT, PoolProtocolError, encode, read_state
 from contracts.guard_contract import RpcApprovalDecision
 from contracts.runner_contract import PoolLiveSnapshot, TurnRequest
 
@@ -37,11 +38,13 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 methods = __APPROVALS__
 log = Path(__LOG__)
 ids = itertools.count(1)
 pending = {}
+interrupt_groups = {}
 
 def record(event, **data):
     with log.open("a", encoding="utf-8") as stream:
@@ -61,29 +64,102 @@ for line in sys.stdin:
     params = message.get("params", {})
     if method == "initialized":
         continue
-    if method in ("initialize", "thread/unsubscribe", "turn/interrupt"):
+    if method in ("initialize", "thread/unsubscribe"):
+        record(method, **params)
         send(id=request_id, result={})
+    elif method == "turn/interrupt":
+        record(method, **params)
+        group = interrupt_groups.pop(params["turnId"], None)
+        if group is None:
+            send(id=request_id, result={})
+        else:
+            expected, replies = group
+            replies.append(request_id)
+            if len(replies) == expected:
+                for reply in replies:
+                    send(id=reply, result={})
     elif method in ("thread/start", "thread/resume"):
         sid = params["threadId"] if method == "thread/resume" else f"session-{next(ids)}"
         record(method, **params)
+        if Path(params["cwd"]).name == "stall-open":
+            continue
+        if Path(params["cwd"]).name == "slow-open":
+            time.sleep(0.35)
+        broken_pipe = Path(params["cwd"]).name == "broken-pipe"
+        if broken_pipe:
+            os.close(sys.stdin.fileno())
         send(id=request_id, result={"thread": {"id": sid, "cwd": params["cwd"]}})
+        if broken_pipe:
+            time.sleep(5)
     elif method == "turn/start":
         sid, turn = params["threadId"], f"turn-{next(ids)}"
         prompt = params["input"][0]["text"]
-        record(method, **params)
+        record(method, turnId=turn, **params)
+        if prompt == "Unconfirmed start":
+            notice("turn/started", threadId=sid, turn={"id": turn})
+            continue
+        if prompt == "Late start":
+            time.sleep(0.35)
         send(id=request_id, result={"turn": {"id": turn}})
+        if prompt in ("Idle turn", "Late start"):
+            continue
+        if prompt == "Close stream":
+            sys.exit(0)
+        if prompt == "Command breaker":
+            commands = [("pwd", 1)] * 3 + [("ls", 1)] + [("pwd", 1)] * 3 + [("pwd", 0)] + [("pwd", 1)] * 4
+            for command, exit_code in commands:
+                item = {"id": f"command-{next(ids)}", "type": "commandExecution", "command": command}
+                notice("item/started", threadId=sid, turnId=turn, item=item)
+                item.update(status="completed", exitCode=exit_code)
+                notice("item/completed", threadId=sid, turnId=turn, item=item)
+                notice("item/completed", threadId=sid, turnId=turn, item=item)
+            continue
+        if prompt in ("Hold children", "Parent completed"):
+            child, child_turn = f"child-{turn}", f"child-turn-{turn}"
+            other, other_turn = f"other-{turn}", f"other-turn-{turn}"
+            done, done_turn = f"done-{turn}", f"done-turn-{turn}"
+            spawn = {"id": "spawn", "type": "collabAgentToolCall", "tool": "spawnAgent", "receiverThreadIds": [child]}
+            notice("item/started", threadId=sid, turnId=turn, item=spawn)
+            notice("item/completed", threadId=sid, turnId=turn, item=spawn)
+            for worker in (other, done):
+                source = {"subAgent": {"thread_spawn": {"parent_thread_id": sid}}}
+                notice("thread/started", thread={"id": worker, "source": source})
+            for worker, worker_turn in ((child, child_turn), (other, other_turn), (done, done_turn)):
+                notice("turn/started", threadId=worker, turn={"id": worker_turn})
+            notice("turn/completed", threadId=done, turn={"id": done_turn, "status": "completed"})
+            group = (3 if prompt == "Hold children" else 2, [])
+            for active in (turn, child_turn, other_turn):
+                interrupt_groups[active] = group
+            item = {"id": "compact", "type": "contextCompaction"}
+            notice("item/started", threadId=child, turnId=child_turn, item=item)
+            notice("thread/compacted", threadId=child, turnId=child_turn)
+            notice("item/completed", threadId=child, turnId=child_turn, item=item)
+            notice("item/completed", threadId=other, turnId=other_turn, item={"id": "search", "type": "webSearch"})
+            if prompt == "Parent completed":
+                notice("turn/completed", threadId=sid, turn={"id": turn, "status": "completed"})
+                continue
         usage = {"inputTokens": 100, "cachedInputTokens": 75, "outputTokens": 20}
         notice("thread/tokenUsage/updated", threadId=sid, tokenUsage={"last": usage, "total": usage})
         notice("thread/tokenUsage/updated", threadId=sid, tokenUsage={"last": usage, "total": usage})
-        for approval in methods:
+        selected = methods[:2]
+        if prompt in ("Bridge approvals", "Custom turn", "Approval breaker", "Hold children"):
+            selected = methods
+        if prompt == "Approval breaker":
+            selected += methods[:1]
+        if prompt in ("Hold approval", "Close during approval"):
+            selected = methods[:1]
+        for approval in selected:
             key = f"approval-{next(ids)}"
             pending[key] = (sid, turn, approval, prompt, "outputSchema" in params)
             send(id=key, method=approval, params={"threadId": sid, "turnId": turn,
                  "command": "pwd", "permissions": {"network": {"enabled": True}}})
+        if prompt == "Close during approval":
+            time.sleep(0.25)
+            sys.exit(0)
     elif request_id in pending:
         sid, turn, approval, prompt, structured = pending.pop(request_id)
         record("approval", method=approval, result=message.get("result"), threadId=sid)
-        if not any(entry[1] == turn for entry in pending.values()):
+        if prompt != "Approval breaker" and not any(entry[1] == turn for entry in pending.values()):
             if structured:
                 text = json.dumps({"state": "completed", "summary": prompt, "assumptions": ["from Codex"]})
             else:
@@ -217,6 +293,53 @@ def check_unix_socket(config: Path) -> None:
 
 
 class OfflineRunnerTests(unittest.TestCase):
+    def test_cancellation_before_startup_skips_preflight(self) -> None:
+        with TemporaryDirectory() as temporary:
+            config = Path(temporary) / "absent"
+            runner = CodexRunner(config_dir=config, proxy_check=lambda *args: self.fail("Unexpected proxy check"))
+            request = TurnRequest(temporary, temporary, "Example", session_id="existing", cancel_check=lambda: True)
+            result = runner.run_turn(request)
+            self.assertEqual((result.ok, result.exit_code, result.session_id, result.reason),
+                             (False, 130, "existing", "turn_cancelled"))
+            self.assertFalse(config.exists())
+
+    def test_invalid_turn_timeouts_fail_before_preflight(self) -> None:
+        with TemporaryDirectory() as temporary:
+            config = Path(temporary) / "absent"
+            runner = CodexRunner(config_dir=config, proxy_check=lambda *args: self.fail("Unexpected proxy check"))
+            for timeout in (0, -1, float("inf"), float("nan"), True, "10"):
+                with self.subTest(timeout=timeout):
+                    result = runner.run_turn(TurnRequest(temporary, temporary, "Example", timeout_sec=timeout))
+                    self.assertEqual((result.exit_code, result.reason), (64, "invalid_codex_request"))
+            self.assertFalse(config.exists())
+
+    def test_socket_reader_preserves_partial_lines_and_buffered_frames_across_polls(self) -> None:
+        polled_partial = Event()
+        polls = 0
+        reader_socket, writer_socket = socket.socketpair()
+        with reader_socket, writer_socket, selectors.DefaultSelector() as selector:
+            reader = LineReader(reader_socket, selector)
+            writer_socket.sendall(b'{"first":')
+
+            def check_cancel():
+                nonlocal polls
+                if reader.buffer:
+                    polls += 1
+                    if polls == 2:
+                        polled_partial.set()
+                return False
+
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                reply = executor.submit(reader.read, 2, check_cancel)
+                self.assertTrue(polled_partial.wait(1))
+                writer_socket.sendall(b'1}\n{"second":2}\n')
+                self.assertEqual(reply.result(2), {"first": 1})
+            self.assertEqual(reader.read(1), {"second": 2})
+            with patch("boxes.codex_runner.transport.MESSAGE_LIMIT", 16):
+                writer_socket.sendall(b" " * 16)
+                with self.assertRaisesRegex(PoolProtocolError, "size limit"):
+                    reader.read(1)
+
     def test_offline_queries_and_nonliteral_proxy_leave_config_absent(self) -> None:
         with TemporaryDirectory() as temporary:
             path = Path(temporary)
@@ -277,6 +400,11 @@ class OfflineRunnerTests(unittest.TestCase):
                 )
             settings = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
             self.assertEqual(settings["default_permissions"], "bbx_readonly")
+            self.assertEqual(settings["agents"], {"max_threads": 4, "max_depth": 1})
+            self.assertIsNone(inherited_effort(home))
+            (source / "config.toml").write_text('model_reasoning_effort = "unsupported"\n', encoding="utf-8")
+            with patch.dict(os.environ, {"CODEX_HOME": str(source)}):
+                self.assertIsNone(inherited_effort(prepare_home(config, {})))
             fs_map = settings["permissions"]["bbx_readonly"]["filesystem"]
             self.assertNotIn(str(source), fs_map)
             self.assertNotIn(str(local_bin.parent), fs_map)
@@ -311,8 +439,10 @@ class LiveRunnerTests(unittest.TestCase):
         self.source_home.mkdir()
         (self.source_home / "config.toml").write_text(
             'model = "native-default-model"\n'
+            'model_reasoning_effort = "medium"\n'
             'service_tier = "fast"\n'
             'notify = ["host-only-hook"]\n'
+            '[agents]\nmax_threads = 99\nmax_depth = 7\n'
             '[model_providers.custom]\n'
             'name = "Custom"\n'
             'base_url = "https://api.example.invalid/v1"\n'
@@ -351,6 +481,13 @@ class LiveRunnerTests(unittest.TestCase):
         with self.log_path.open(encoding="utf-8") as stream:
             return [message for line in stream if (message := json.loads(line))["event"] == event]
 
+    def wait_idle(self, runner=None) -> None:
+        runner = self.runner if runner is None else runner
+        deadline = time.monotonic() + 5
+        while runner.read_pool_live_status().active_turns:
+            self.assertLess(time.monotonic(), deadline, "Turn did not detach")
+            time.sleep(0.02)
+
     def test_pool_reuses_app_server_and_bridges_each_callers_approvals(self) -> None:
         probe = self.runner.probe()
         self.assertTrue(probe.ok, probe)
@@ -360,14 +497,16 @@ class LiveRunnerTests(unittest.TestCase):
 
         def policy(req):
             seen.append(req)
-            if req.method == APPROVALS[2] and not req.readonly:
+            if req.method == APPROVALS[2]:
                 return RpcApprovalDecision(True, {"permissions": {}, "scope": "turn"})
             return RpcApprovalDecision(not req.readonly)
 
         runner = self.make_runner(policy, self.config)
-        readonly = runner.run_turn(self.request)
+        readonly = runner.run_turn(replace(self.request, prompt="Bridge approvals"))
         self.assertTrue(readonly.ok, readonly)
-        self.assertEqual(readonly.raw_text, "First turn")
+        self.assertEqual(readonly.raw_text, "Bridge approvals")
+        self.assertEqual(readonly.metrics["effort"], "medium")
+        self.assertEqual((readonly.metrics["step_count"], readonly.metrics["last_tool_kind"]), (0, "none"))
         live = runner.read_pool_live_status()
         self.assertTrue(live.running)
         self.assertEqual(live.snapshot_root, "test-snapshot")
@@ -382,6 +521,7 @@ class LiveRunnerTests(unittest.TestCase):
         self.assertEqual((written.worker_state, written.summary, written.assumptions),
                          ("completed", "Custom turn", ("from Codex",)))
         self.assertEqual(written.metrics["output_tokens"], 20)
+        self.assertEqual(written.metrics["effort"], "high")
         resumed = self.runner.run_turn(replace(custom, session_id=written.session_id, prompt="Resumed"))
         self.assertTrue(resumed.ok, resumed)
         self.assertEqual(resumed.session_id, written.session_id)
@@ -413,7 +553,7 @@ class LiveRunnerTests(unittest.TestCase):
             {"decision": {"denied": {"rejection": "BBX approval policy"}}},
         ] * 2
         allowed = [{"decision": "accept"}] * 2 + [{"permissions": {}, "scope": "turn"}] + [{"decision": "approved"}] * 2
-        self.assertEqual([event["result"] for event in self.log("approval")], denied + allowed + denied)
+        self.assertEqual([event["result"] for event in self.log("approval")], denied + allowed + denied[:2])
 
         start, = self.log("start")
         self.assertIn("app-server", start["argv"])
@@ -425,6 +565,7 @@ class LiveRunnerTests(unittest.TestCase):
         settings = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
         self.assertEqual(settings["default_permissions"], "bbx_readonly")
         self.assertEqual(settings["cli_auth_credentials_store"], "file")
+        self.assertEqual(settings["agents"], {"max_threads": 4, "max_depth": 1})
         self.assertIn("bbx_readonly", settings["permissions"])
         self.assertNotIn("bbx_workspace", settings["permissions"])
         ro_fs = settings["permissions"]["bbx_readonly"]["filesystem"]
@@ -490,6 +631,157 @@ class LiveRunnerTests(unittest.TestCase):
             self.assertTrue(result.ok, result)
         self.assertTrue(runner.drain_pool(5))
         self.assertEqual(runner.read_pool_live_status(), PoolLiveSnapshot(running=False))
+
+    def test_multi_agent_toggle_is_forwarded_for_each_sandbox(self) -> None:
+        for sandbox, enabled in (("readonly", True), ("readonly", False), ("cow", True), ("cow", False), ("worktree", True)):
+            with self.subTest(sandbox=sandbox, enabled=enabled):
+                result = self.runner.run_turn(replace(self.request, sandbox=sandbox, multi_agent=enabled))
+                self.assertTrue(result.ok, result)
+        self.assertEqual([entry["config"]["features"] for entry in self.log("thread/start")],
+                         [{"multi_agent": enabled} for enabled in (True, False, True, False, False)])
+
+    def test_command_loop_breaker_counts_distinct_completions_and_resets_on_other_commands(self) -> None:
+        result = self.runner.run_turn(replace(self.request, prompt="Command breaker", timeout_sec=2))
+        self.assertEqual((result.ok, result.exit_code, result.reason), (False, 1, "turn_loop_breaker"))
+        self.assertEqual(result.metrics["step_count"], 12)
+        self.assertEqual(result.metrics["last_tool_kind"], "commandExecution")
+        self.wait_idle()
+        self.assertEqual(len(self.log("turn/interrupt")), 1)
+
+    def test_approval_loop_breaker_resets_on_acceptance(self) -> None:
+        seen = []
+
+        def policy(req):
+            seen.append(req.method)
+            return RpcApprovalDecision(req.method == APPROVALS[1])
+
+        runner = self.make_runner(policy, self.config)
+        result = runner.run_turn(replace(self.request, prompt="Approval breaker", timeout_sec=2))
+        self.assertEqual((result.ok, result.exit_code, result.reason), (False, 1, "turn_loop_breaker"))
+        self.assertEqual(seen, list(APPROVALS))
+        self.assertEqual((result.metrics["approval_green"], result.metrics["approval_red"]), (1, 4))
+        self.wait_idle(runner)
+        self.assertEqual(len(self.log("turn/interrupt")), 1)
+
+    def test_cancellation_detaches_parent_and_children_while_approval_is_blocked(self) -> None:
+        if self.transport is None:
+            self.transport = SocketPairTransport()
+            self.addCleanup(self.transport.close)
+        cancelled, ready, release = Event(), Event(), Event()
+
+        def policy(req):
+            if req.method == APPROVALS[2]:
+                ready.set()
+                release.wait(5)
+            return RpcApprovalDecision(req.method == APPROVALS[0])
+
+        runner = self.make_runner(policy, self.config)
+        self.addCleanup(lambda: self.assertTrue(runner.drain_pool(5)))
+        request = replace(self.request, session_id="resume", prompt="Hold children", multi_agent=True,
+                          cancel_check=cancelled.is_set)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            task = executor.submit(runner.run_turn, request)
+            try:
+                self.assertTrue(ready.wait(5))
+                snapshot, = runner.read_pool_live_status().live_turns
+                self.assertEqual(snapshot["session_id"], "resume")
+                self.assertEqual(snapshot["step_count"], 3)
+                self.assertEqual(snapshot["last_tool_kind"], "webSearch")
+                self.assertEqual(snapshot["subagent_spawns"], 3)
+                self.assertEqual(snapshot["compaction_count"], 1)
+                self.assertEqual((snapshot["approval_green"], snapshot["approval_red"]), (1, 1))
+                self.assertEqual(snapshot["effort"], "medium")
+                self.assertIsInstance(snapshot["elapsed_sec"], float)
+                self.assertGreater(snapshot["elapsed_sec"], 0.0)
+                cancelled.set()
+                result = task.result(1)
+                self.assertEqual((result.ok, result.exit_code, result.session_id, result.reason),
+                                 (False, 130, "resume", "turn_cancelled"))
+                self.wait_idle(runner)
+                live = runner.read_pool_live_status()
+                self.assertEqual((live.running, live.stopping), (True, False))
+            finally:
+                cancelled.set()
+                release.set()
+        turn = snapshot["turn_id"]
+        self.assertEqual({(entry["threadId"], entry["turnId"]) for entry in self.log("turn/interrupt")}, {
+            ("resume", turn), (f"child-{turn}", f"child-turn-{turn}"), (f"other-{turn}", f"other-turn-{turn}"),
+        })
+        self.assertEqual({entry["threadId"] for entry in self.log("thread/unsubscribe")},
+                         {"resume", f"child-{turn}", f"other-{turn}", f"done-{turn}"})
+        self.assertEqual(self.log("thread/resume")[0]["config"]["features"], {"multi_agent": True})
+
+    def test_completed_parent_detaches_active_children_and_reports_step_telemetry(self) -> None:
+        result = self.runner.run_turn(replace(self.request, prompt="Parent completed", multi_agent=True))
+        self.assertTrue(result.ok, result)
+        turn = self.log("turn/start")[0]["turnId"]
+        self.assertEqual({(entry["threadId"], entry["turnId"]) for entry in self.log("turn/interrupt")}, {
+            (f"child-{turn}", f"child-turn-{turn}"), (f"other-{turn}", f"other-turn-{turn}"),
+        })
+        live = self.runner.read_pool_live_status()
+        self.assertEqual((live.running, live.stopping), (True, False))
+        expected = {"step_count": 3, "last_tool_kind": "webSearch", "subagent_spawns": 3, "compaction_count": 1,
+                    "approval_green": 0, "approval_red": 0, "effort": "medium"}
+        self.assertEqual({key: result.metrics[key] for key in expected}, expected)
+        self.assertIsInstance(result.metrics["elapsed_sec"], float)
+        self.assertGreater(result.metrics["elapsed_sec"], 0.0)
+
+    def test_deadline_bounds_open_thread_start_reply_and_event_waits(self) -> None:
+        for directory in ("stall-open", "slow-open"):
+            (self.path / directory).mkdir()
+        cases = (
+            (self.path / "stall-open", "Idle turn", 0.15),
+            (self.path / "slow-open", "Late start", 0.55),
+            (self.cwd, "Unconfirmed start", 0.15),
+            (self.cwd, "Idle turn", 0.15),
+        )
+        for cwd, prompt, timeout in cases:
+            with self.subTest(cwd=cwd, prompt=prompt):
+                result = self.runner.run_turn(replace(self.request, cwd=str(cwd), prompt=prompt, timeout_sec=timeout))
+                self.assertEqual((result.ok, result.exit_code, result.reason), (False, 124, "turn_timeout"))
+                self.assertGreaterEqual(result.metrics["elapsed_sec"], timeout)
+                self.wait_idle()
+                live = self.runner.read_pool_live_status()
+                self.assertEqual((live.running, live.stopping), (True, False))
+        starts = self.log("turn/start")
+        self.assertEqual([entry["input"][0]["text"] for entry in starts], ["Late start", "Unconfirmed start", "Idle turn"])
+        self.assertEqual({entry["turnId"] for entry in self.log("turn/interrupt")}, {entry["turnId"] for entry in starts})
+
+    def test_deadline_and_app_server_eof_are_reported_during_a_blocked_approval(self) -> None:
+        for prompt, timeout, status, reason in (
+            ("Hold approval", 0.25, 124, "turn_timeout"),
+            ("Close during approval", 2, 75, "app_server_error"),
+        ):
+            with self.subTest(prompt=prompt):
+                ready, release = Event(), Event()
+
+                def policy(req):
+                    ready.set()
+                    release.wait(5)
+                    return RpcApprovalDecision(True)
+
+                runner = self.make_runner(policy, self.config)
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    task = executor.submit(runner.run_turn, replace(self.request, prompt=prompt, timeout_sec=timeout))
+                    try:
+                        self.assertTrue(ready.wait(5))
+                        result = task.result(1)
+                        self.assertEqual((result.ok, result.exit_code, result.reason), (False, status, reason))
+                    finally:
+                        release.set()
+                self.wait_idle(runner)
+
+    def test_unexpected_app_server_eof_while_waiting_for_events_is_retryable(self) -> None:
+        result = self.runner.run_turn(replace(self.request, prompt="Close stream", timeout_sec=2))
+        self.assertEqual((result.ok, result.exit_code, result.reason), (False, 75, "app_server_error"))
+        self.assertTrue(result.can_retry_salvage)
+
+    def test_app_server_broken_input_pipe_is_retryable(self) -> None:
+        cwd = self.path / "broken-pipe"
+        cwd.mkdir()
+        result = self.runner.run_turn(replace(self.request, cwd=str(cwd), timeout_sec=2))
+        self.assertEqual((result.ok, result.exit_code, result.reason), (False, 75, "app_server_error"))
+        self.assertTrue(result.can_retry_salvage)
 
     def test_restarts_when_proxy_changes_and_rejects_invalid_structured_output(self) -> None:
         result = self.runner.run_turn(replace(self.request, output_schema=CUSTOM_SCHEMA, prompt="invalid JSON"))

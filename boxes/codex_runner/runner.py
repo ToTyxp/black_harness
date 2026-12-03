@@ -1,21 +1,29 @@
 """Client entry points for turn execution, health, and pool lifecycle."""
 
+from contextlib import suppress
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
+import socket
 import stat
+from threading import Thread
 import time
 
 from contracts.guard_contract import RpcApprovalRequest
 from contracts.runner_contract import (
-    ApprovalHandler, PoolLiveSnapshot, ProbeSnapshot, SeatbeltDenyLookup, TurnRequest, TurnResult, WORKER_RECEIPT_SCHEMA,
+    ApprovalHandler, CancelCheck, PoolLiveSnapshot, ProbeSnapshot, SeatbeltDenyLookup, TurnRequest, TurnResult,
+    WORKER_RECEIPT_SCHEMA,
 )
 from vocab.errors import BbxError
 
 from .home import ProxyCheck, executable, private_directory, proxy_digest, proxy_preflight
-from .transport import LAUNCH_LOCK, LOCK, PACKAGE_ROOT, PoolTransport, UnixPoolTransport, control, exchange
-from .wire import APPROVAL_METHODS, MESSAGE_LIMIT, approval_payload, decode, encode
+from .transport import (
+    CANCEL_POLL_SEC, CONTROL_TIMEOUT, LAUNCH_LOCK, LOCK, PACKAGE_ROOT, PoolTransport, TurnCancelled,
+    UnixPoolTransport, check_cancelled, control, exchange,
+)
+from .wire import APPROVAL_METHODS, approval_payload, encode
 
 
 STARTUP_TIMEOUT = 25.0
@@ -87,18 +95,21 @@ class CodexRunner:
 
     def run_turn(self, req: TurnRequest) -> TurnResult:
         try:
-            turn = _request(req)
-            proxy = proxy_preflight(self.proxy_check)
-            identity = {"codex": executable(), "snapshot_root": self.snapshot_root, "proxy_digest": proxy_digest(proxy)}
-        except BbxError as exc:
-            return TurnResult(False, exc.exit_code, req.session_id, phase=exc.phase, reason=exc.code, detail=str(exc))
-        except (OSError, ValueError, TypeError) as exc:
-            return TurnResult(False, 64, req.session_id, phase="preflight", reason="invalid_codex_request", detail=str(exc))
+            check_cancelled(req.cancel_check)
+            try:
+                turn = _request(req)
+                proxy = proxy_preflight(self.proxy_check)
+                identity = {"codex": executable(), "snapshot_root": self.snapshot_root, "proxy_digest": proxy_digest(proxy)}
+            except BbxError as exc:
+                return TurnResult(False, exc.exit_code, req.session_id, phase=exc.phase, reason=exc.code, detail=str(exc))
+            except (OSError, ValueError, TypeError, OverflowError) as exc:
+                return TurnResult(False, 64, req.session_id, phase="preflight", reason="invalid_codex_request", detail=str(exc))
 
-        try:
-            self._ensure_pool(identity, proxy)
-            response = self._run(turn, identity)
+            self._ensure_pool(identity, proxy, req.cancel_check)
+            response = self._run(turn, identity, req.cancel_check)
             return _result(req, response)
+        except TurnCancelled:
+            return TurnResult(False, 130, req.session_id, reason="turn_cancelled")
         except (OSError, ValueError, KeyError, TypeError) as exc:
             return TurnResult(False, 75, req.session_id, reason="pool_unavailable", detail=str(exc), can_retry_salvage=True)
 
@@ -140,25 +151,32 @@ class CodexRunner:
             return ()
         return tuple(sorted(str(p) for p in self.seatbelt_denied_paths(self.config_dir)))
 
-    def _ensure_pool(self, identity: dict, proxy: dict[str, str]) -> None:
+    def _ensure_pool(self, identity: dict, proxy: dict[str, str], cancel_check: CancelCheck | None) -> None:
+        check_cancelled(cancel_check)
         deadline = time.monotonic() + STARTUP_TIMEOUT
+        control_timeout = CANCEL_POLL_SEC if cancel_check is not None else CONTROL_TIMEOUT
         private_directory(self.config_dir)
         denied = self._resolved_denied_paths()
         while time.monotonic() < deadline:
+            check_cancelled(cancel_check)
             gate = self._try_launch_gate()
             if gate is not None:
                 try:
-                    status = control(self.transport, self.config_dir, "status")
+                    status = control(self.transport, self.config_dir, "status", control_timeout)
                     if status.get("running") and not status.get("stopping"):
                         if all(status.get(key) == value for key, value in identity.items()):
                             return
-                        control(self.transport, self.config_dir, "stop")
+                        check_cancelled(cancel_check)
+                        control(self.transport, self.config_dir, "stop", control_timeout)
                     if (lock := self._lock_pool(create=True)) is not None:
                         try:
-                            try:
+                            check_cancelled(cancel_check)
+                            if isinstance(self.transport, UnixPoolTransport):
+                                self.transport.launch(self.config_dir, lock, identity, proxy, deadline, denied,
+                                                      cancel_check=cancel_check)
+                            elif denied:
                                 self.transport.launch(self.config_dir, lock, identity, proxy, deadline, denied)
-                            except TypeError:
-                                # Custom PoolTransport test doubles with 5-arg signature
+                            else:
                                 self.transport.launch(self.config_dir, lock, identity, proxy, deadline)
                         finally:
                             os.close(lock)
@@ -169,31 +187,43 @@ class CodexRunner:
             time.sleep(0.05)
         raise TimeoutError("Codex pool is still starting or draining")
 
-    def _run(self, turn: dict, identity: dict) -> dict:
+    def _run(self, turn: dict, identity: dict, cancel_check: CancelCheck | None) -> dict:
         request = {"action": "run", "identity": identity, "turn": turn}
-        with exchange(self.transport, self.config_dir, request) as (conn, stream):
-            conn.settimeout(None)
+        with exchange(self.transport, self.config_dir, request, cancel_check=cancel_check) as (conn, stream):
             while True:
-                message = decode(stream.readline(MESSAGE_LIMIT + 1))
+                message = stream.read(cancel_check=cancel_check)
                 if "approval_id" not in message:
                     return message
-                conn.sendall(self._approval(turn, message))
+                method, params = message["method"], message["params"]
+                if method not in APPROVAL_METHODS or not isinstance(params, dict):
+                    raise ValueError("Invalid approval request from pool")
+                # An approval callback can outlive the turn. Keep reading the connection for timeout or cancellation.
+                if self.approval_handler is None:
+                    self._reply_approval(conn, turn, message)
+                else:
+                    Thread(target=self._reply_approval, args=(conn, turn, message), daemon=True).start()
+
+    def _reply_approval(self, conn: socket.socket, turn: dict, message: dict) -> None:
+        try:
+            conn.sendall(self._approval(turn, message))
+        except OSError:
+            with suppress(OSError):
+                conn.shutdown(socket.SHUT_RDWR)
 
     def _approval(self, turn: dict, message: dict) -> bytes:
         method, params = message["method"], message["params"]
-        if method not in APPROVAL_METHODS or not isinstance(params, dict):
-            raise ValueError("Invalid approval request from pool")
         response = {"approval_id": message["approval_id"]}
         if self.approval_handler is not None:
             try:
                 req = RpcApprovalRequest(method, params, turn["cwd"], turn["repo"], turn["sandbox"] == "readonly",
                                          str(self.config_dir))
                 decision = self.approval_handler(req)
-                return encode({**response, "result": approval_payload(method, params, decision)})
+                return encode({**response, "result": approval_payload(method, params, decision),
+                               "accepted": decision.accept is True})
             except Exception:
                 # Callback failures and invalid wire payloads fail closed.
                 pass
-        return encode({**response, "result": approval_payload(method, params)})
+        return encode({**response, "result": approval_payload(method, params), "accepted": False})
 
 
 def _request(req: TurnRequest) -> dict:
@@ -205,6 +235,10 @@ def _request(req: TurnRequest) -> dict:
         raise ValueError("Invalid Codex model override")
     if req.effort is not None and (not isinstance(req.effort, str) or not req.effort.strip()):
         raise ValueError("Invalid Codex reasoning effort override")
+    timeout = req.timeout_sec
+    if (timeout is not None
+            and (type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0)):
+        raise ValueError("Codex turn timeout must be finite and greater than zero")
     if not isinstance(req.prompt, str) or (req.instructions is not None and not isinstance(req.instructions, str)):
         raise ValueError("Codex prompt and instructions must be text")
     cwd, repo = Path(req.cwd).resolve(strict=True), Path(req.repo).resolve(strict=True)
@@ -215,6 +249,7 @@ def _request(req: TurnRequest) -> dict:
         "model": req.model.strip() if req.model else None,
         "effort": req.effort.strip() if req.effort else None,
         "instructions": req.instructions, "session_id": req.session_id,
+        "multi_agent": bool(req.multi_agent), "timeout_sec": timeout,
         "output_schema": dict(req.output_schema) if req.output_schema is not None else None,
     }
 
