@@ -160,6 +160,18 @@ def configure_round(path, run_id, slice_id, round_id, scope, fence):
     write_json(path / ".task-tmp" / "scope.json", scope)
 
 
+def reclaimable(worker, run_id, sid, fence, *, expected=None):
+    store = inspect_worker(worker, run_id, sid, fence)
+    head = g.head(worker)
+    if (expected is not None and expected != head or not g.clean(worker, expected=head, worker=True)
+            or any((store / name).exists() for name in
+                   ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"))):
+        return False
+    refs = g.line(worker, "for-each-ref", "--format=%(objectname) %(symref) %(refname)").splitlines()
+    return all(not symref and ref != "refs/stash" and g.ancestor(worker, oid, head)
+               for oid, symref, ref in (row.split(" ", 2) for row in refs))
+
+
 def changes(repo, parent, commit):
     return list(raw_changes(g.output(repo, "diff-tree", "-r", "--raw", "--no-commit-id", "--no-abbrev",
                                      "-z", *_DIFF, parent, commit)))
@@ -191,10 +203,17 @@ def check_tree(repo, tip):
         spellings[key] = path
 
 
-def audit(repo, worker, run, item, attempt, fence, *, clean=True):
+def import_head(repo, store, run_id, slice_id, tip):
+    g.git(repo, "-c", "fetch.fsckObjects=true", "fetch", "--quiet", "--no-tags",
+          "--no-write-fetch-head", "--", str(store), tip)
+    g.publish_ref(repo, g.imported_ref(run_id, slice_id), tip)
+
+
+def audit(repo, worker, run, item, attempt, fence, *, clean=True, import_objects=True):
     run_id, slice_id = run["run_id"], item["slice_id"]
     store = inspect_worker(worker, run_id, slice_id, fence)
-    expected, base = attempt["expected_head_sha"], run["base_sha"]
+    expected = attempt["expected_head_sha"]
+    base = attempt.get("base_sha") or item.get("base_sha") or run["base_sha"]
     if g.line(worker, "symbolic-ref", "--no-recurse", "HEAD") != f"refs/heads/work/{run_id}/{slice_id}":
         raise BbxError("audit", "WORKER_BRANCH_MISMATCH", str(worker))
     tip = g.head(worker)
@@ -216,10 +235,8 @@ def audit(repo, worker, run, item, attempt, fence, *, clean=True):
             body_lines(message.decode("utf-8", errors="surrogateescape"), (run_id, slice_id, attempt["round_id"]))
     except ValueError as exc:
         raise BbxError("audit", "GIT_FENCE_DENY", str(exc)) from exc
-    if tip != base:
-        g.git(repo, "-c", "fetch.fsckObjects=true", "fetch", "--quiet", "--no-tags",
-              "--no-write-fetch-head", "--", str(store), tip)
-        g.publish_ref(repo, g.imported_ref(run_id, slice_id), tip)
+    if import_objects and tip != base:
+        import_head(repo, store, run_id, slice_id, tip)
     return {"head_sha": tip, "pinned_oid": tip, "full_commits": commits, "delta_commits": delta,
             "touched_paths": sorted(touched), "fence_ok": True,
             "clean": g.clean(worker, expected=tip, worker=True) if clean else False}

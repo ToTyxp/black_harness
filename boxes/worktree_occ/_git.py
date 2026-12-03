@@ -95,7 +95,8 @@ def imported_ref(run_id, slice_id):
 
 def clean(repo, *, expected=None, worker=False):
     tracked = output(repo, "ls-files", "-v", "-z").split(b"\0")
-    if any(entry.startswith(b"S ") or entry[:1].islower() for entry in tracked):
+    if (any(entry.startswith(b"S ") or entry[:1].islower() for entry in tracked)
+            or output(repo, "ls-files", "--unmerged", "-z")):
         return False
     if expected is not None and git(repo, "diff", "--cached", "--quiet", "--no-ext-diff",
                                     "--ignore-submodules=none", expected, "--", check=False).returncode:

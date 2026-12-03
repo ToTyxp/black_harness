@@ -54,7 +54,9 @@ def check_path(path, scope):
     if any(matches(fold(path), fold(pattern)) for pattern in scope["protected"]):
         raise ValueError(f"Protected path: {path}")
     allowed = scope["allowed"]
-    if not (path in allowed or "/" in path and any(matches(path, pattern) for pattern in allowed)):
+    folded = fold(path)
+    if not (any(folded == fold(pattern) for pattern in allowed)
+            or "/" in path and any(matches(folded, fold(pattern)) for pattern in allowed)):
         raise ValueError(f"Path outside allowed scope: {path}")
 
 

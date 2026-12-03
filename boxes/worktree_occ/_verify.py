@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import tempfile
@@ -13,6 +14,7 @@ from ._clones import check_tree
 
 _TIMEOUT = 300
 _TAIL = 8192
+_CACHES = {"CARGO_TARGET_DIR": "cargo-target", "UV_CACHE_DIR": "uv", "PIP_CACHE_DIR": "pip", "GOCACHE": "go"}
 
 
 def _checkout(repo, oid, target):
@@ -59,9 +61,24 @@ def _checkout(repo, oid, target):
 
 
 def _execute(checkout, writable, command, log):
-    env = {"PATH": os.environ.get("PATH", os.defpath), "LANG": os.environ.get("LANG", "en_US.UTF-8"),
+    home = Path.home()
+    paths = os.environ.get("PATH", os.defpath).split(os.pathsep)
+    for path in ("/opt/homebrew/bin", "/usr/local/bin", str(home / ".local/bin"), str(home / ".cargo/bin")):
+        if path not in paths:
+            paths.append(path)
+    env = {"PATH": os.pathsep.join(paths), "LANG": os.environ.get("LANG", "en_US.UTF-8"), "PORT": "0",
            "HOME": str(writable), "TMPDIR": str(writable), "PYTHONDONTWRITEBYTECODE": "1",
            "GIT_CEILING_DIRECTORIES": str(checkout.parent)}
+    for name, directory in (("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")):
+        if name in os.environ:
+            env[name] = os.environ[name]
+        elif (home / directory).is_dir():
+            env[name] = str(home / directory)
+    cache = home / ".cache/bbx-verify"
+    try:
+        _cache_dirs(env, cache)
+    except OSError:
+        _cache_dirs(env, writable / "cache")
     with subprocess.Popen(["/bin/sh", "-c", command], cwd=checkout, env=env,
                           stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                           start_new_session=True) as process:
@@ -76,6 +93,25 @@ def _execute(checkout, writable, command, log):
             return 124
 
 
+def _cache_dirs(env, cache):
+    for name, directory in _CACHES.items():
+        path = cache / directory
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        env[name] = str(path)
+
+
+def _vacuous(log):
+    cargo_empty = cargo_nonempty = False
+    for raw in log:
+        line = re.sub(rb"\x1b\[[0-9;]*m", b"", raw).strip()
+        if (re.match(rb"Ran 0 tests(?: in |$)", line)
+                or re.search(rb"\b(?:collected 0 items|no tests ran|No test files found)\b", line)):
+            return True
+        cargo_empty |= bool(re.match(rb"running 0 tests?$", line))
+        cargo_nonempty |= bool(re.search(rb"^running [1-9]\d* tests?$|\b[1-9]\d* passed\b", line))
+    return cargo_empty and not cargo_nonempty
+
+
 def verify(repo, oid, command):
     result = {"ok": False, "exit_code": 1, "command": command, "output_tail": "", "reason": "", "vacuous": False}
     try:
@@ -88,8 +124,7 @@ def verify(repo, oid, command):
             with (root / "output").open("w+b") as log:
                 rc = _execute(checkout, writable, command, log)
                 log.seek(0)
-                vacuous = rc == 0 and any(line.strip() == b"Ran 0 tests" or line.startswith(b"Ran 0 tests in ")
-                                          for line in log)
+                vacuous = rc == 0 and _vacuous(log)
                 length = log.seek(0, os.SEEK_END)
                 log.seek(max(length - _TAIL, 0))
                 tail = log.read().decode("utf-8", errors="replace")

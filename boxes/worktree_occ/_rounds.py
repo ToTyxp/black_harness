@@ -1,16 +1,27 @@
 """Slice specification, round execution, recovery and staging."""
 
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 import json
+import os
 from pathlib import Path
+import re
+import shlex
+import shutil
+from tempfile import NamedTemporaryFile
+from threading import Event
+from uuid import uuid4
 
-from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
-from contracts.worktree_contract import SliceScope, SliceSpec
+from contracts.runner_contract import (
+    VALID_REASONING_EFFORTS, WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult, escalate_effort,
+)
+from contracts.worktree_contract import AUTO_HEALABLE_REASONS, SliceScope, SliceSpec
 from vocab import BbxError
 
 from . import _clones as clones, _git as g, _verify
-from .hooks.rules import repo_path, scope_patterns
+from ._state import sync_directory
+from .hooks.rules import fold, matches, repo_path, scope_patterns
 
 
 def spec(raw):
@@ -31,6 +42,13 @@ def spec(raw):
                 raise ValueError(f"{key} must be a string")
             if value or key in ("intent", "verify_cmd"):
                 normalized[key] = value.strip()
+        effort = raw.get("effort")
+        if effort is not None and not isinstance(effort, str):
+            raise ValueError("effort must be a reasoning effort")
+        if effort := (effort or "").strip():
+            if effort not in VALID_REASONING_EFFORTS:
+                raise ValueError(f"Invalid reasoning effort: {effort}")
+            normalized["effort"] = effort
         for key in ("context_refs", "acceptance", "disambiguation"):
             values = raw.get(key, ())
             if key == "disambiguation" and isinstance(values, str):
@@ -59,13 +77,23 @@ def item_for(run, sid):
     return item
 
 
-def require_open(run, item):
-    if run["landed"] is not None or run["pending_landing"] is not None:
+def require_open(run, item, *, rebase=False, racing=False):
+    if run["landed"] is not None or run["pending_landing"] is not None or run.get("merged_verified_sha"):
         raise BbxError("run", "RUN_CLOSED", run["run_id"])
-    if item["staged_oid"] or item["pending_stage"]:
+    if item["slice_id"] in (run.get("partial_landed") or {}).get("slice_heads", {}):
+        raise BbxError("run", "SLICE_ALREADY_LANDED", item["slice_id"])
+    if not rebase and (item["staged_oid"] or item["pending_stage"]):
         raise BbxError("run", "SLICE_ALREADY_STAGED", item["slice_id"])
     if item["pending_recast"]:
         raise BbxError("run", "RECAST_INTERRUPTED", item["slice_id"])
+    if item.get("pending_rebase") and not rebase:
+        raise BbxError("run", "REBASE_INTERRUPTED", item["slice_id"])
+    if item.get("pending_race") and not racing:
+        raise BbxError("run", "RACE_INTERRUPTED", item["slice_id"])
+
+
+def slice_base(run, item):
+    return item.get("base_sha") or run["base_sha"]
 
 
 def latest(item):
@@ -86,7 +114,7 @@ WORKER_HARNESS_INSTRUCTIONS = (
 def _prompt(run, item, attempt, note, findings):
     payload = {
         "run_id": run["run_id"], "slice_id": item["slice_id"], "round_id": attempt["round_id"],
-        "base_sha": run["base_sha"], "goal": run["goal"], "expected_head_sha": attempt["expected_head_sha"],
+        "base_sha": attempt["base_sha"], "goal": run["goal"], "expected_head_sha": attempt["expected_head_sha"],
         "spec_version": attempt["spec_version"], **attempt["spec"], "findings": findings or "", "note": note,
     }
     return json.dumps(payload, ensure_ascii=False, indent=2)
@@ -97,7 +125,60 @@ def _turn_data(turn):
             "worker_state": turn.worker_state, "summary": turn.summary,
             "assumptions": list(turn.assumptions), "phase": turn.phase,
             "reason": turn.reason, "detail": turn.detail,
-            "preflight_event_id": turn.preflight_event_id}
+            "preflight_event_id": turn.preflight_event_id, "metrics": dict(turn.metrics)}
+
+
+def _export_patch(wt, pending):
+    path = wt / ".task-tmp/prior-slice.patch"
+    patch = g.output(wt, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
+                     pending["old_base_sha"], pending["old_head_sha"])
+    if path.is_file() and not path.is_symlink() and path.read_bytes() == patch:
+        return
+    _write_patch(path, patch)
+
+
+def _write_patch(path, patch):
+    with NamedTemporaryFile(dir=path.parent, prefix=".prior-slice-", delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(patch)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(temp, path)
+            sync_directory(path.parent)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def _protect_race_verifier(value, wt):
+    protected = [fold(pattern) for pattern in value["scope"]["protected"]]
+    try:
+        lexer = shlex.shlex(value["verify_cmd"], posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        for token in lexer:
+            if token.startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
+                token = token.split("=", 1)[-1]
+            path = token.removeprefix("./")
+            folded = fold(path)
+            if path.startswith(("/", "~")) or not (
+                folded.rstrip("/") == "tests" or folded.startswith("tests/") or
+                re.search(r"\.(?:py|sh|mjs|js)$", folded)
+            ):
+                continue
+            directory = folded == "tests" or path.endswith("/")
+            path = repo_path(path.rstrip("/"))
+            directory |= (wt / path).is_dir()
+            path = fold(path)
+            pattern = f"{path}/**" if directory else path
+            literal_tree = any(p.endswith("/**") and not any(c in p[:-3] for c in "*?[")
+                               and (path == p[:-3] or path.startswith(p[:-2])) for p in protected)
+            literal = not directory and not any(c in path for c in "*?[")
+            if "**" not in protected and pattern not in protected and not literal_tree and not (
+                literal and any(matches(path, p) for p in protected)
+            ):
+                raise BbxError("race", "UNPROTECTED_VERIFY_TARGET", path)
+    except ValueError as exc:
+        raise BbxError("race", "UNPROTECTED_VERIFY_TARGET", str(exc)) from exc
 
 
 class SliceRounds:
@@ -105,7 +186,7 @@ class SliceRounds:
         self.worker_turn = worker_turn
         self.fence = fence
 
-    def _start(self, repo, state, run_id, sid, expect_round, continuation, reverify):
+    def _start(self, repo, state, run_id, sid, expect_round, continuation, reverify, *, resume, fresh, racing):
         with state.run_lock(run_id):
             run = state.run(run_id)
             item = item_for(run, sid)
@@ -122,7 +203,7 @@ class SliceRounds:
             can_reverify = reverify and previous and (
                 previous["dispatch_kind"] == "reverify" or previous.get("turn", {}).get("worker_state") == "completed"
             )
-            if interrupted and not (continuation or can_reverify):
+            if interrupted and not (resume or can_reverify):
                 raise BbxError("round", "ROUND_INTERRUPTED", previous["round_id"])
         if interrupted:
             self._recover(repo, state, run, item, previous)
@@ -130,15 +211,21 @@ class SliceRounds:
             run = state.run(run_id)
             item = item_for(run, sid)
             require_open(run, item)
-            if reverify and not self._candidate(item, run["base_sha"]):
+            base = slice_base(run, item)
+            if reverify and not self._candidate(item, base):
                 raise BbxError("reverify", "NO_COMPLETED_CANDIDATE", sid)
             if missing := missing_spec(item["spec"]):
                 raise BbxError("spec", "SPEC_INCOMPLETE", ", ".join(missing))
+            if racing:
+                wt = Path(item["wt_real"])
+                _protect_race_verifier(item["spec"], wt)
+                if not clones.reclaimable(wt, run_id, sid, self.fence, expected=item["head_sha"]):
+                    raise BbxError("race", "CLONE_DIRTY_OR_MOVED", str(wt))
             attempt = {
                 "round_id": f"r{number + 1}", "state": "started", "spec_version": item["spec_version"],
-                "spec": item["spec"], "expected_head_sha": item["head_sha"],
-                "dispatch_kind": "reverify" if reverify else "worker",
-                "session_id": item["session_id"] if continuation or reverify else None,
+                "spec": item["spec"], "expected_head_sha": item["head_sha"], "base_sha": base,
+                "dispatch_kind": "reverify" if reverify else "race" if racing else "worker",
+                "session_id": item["session_id"] if (resume or reverify) and not fresh else None,
             }
             item["rounds"].append(attempt)
             state.save_run(run)
@@ -147,7 +234,8 @@ class SliceRounds:
     @staticmethod
     def _candidate(item, base):
         head = item["head_sha"]
-        return head != base and any(row.get("pinned_oid") == head and row.get("fence_ok")
+        return head != base and any((row.get("base_sha") or base) == base
+                                    and row.get("pinned_oid") == head and row.get("fence_ok")
                                     and row.get("turn", {}).get("worker_state") == "completed"
                                     and row["turn"]["ok"] for row in item["rounds"])
 
@@ -177,54 +265,156 @@ class SliceRounds:
             recovered["recovery_error"] = exc.to_payload()
         self._save(state, run["run_id"], item["slice_id"], recovered, finished=True)
 
-    def run(self, repo, state, run_id, sid, *, model, effort, auto_stage, continuation, reverify, expect_round, note, findings):
-        with state.slice_lock(run_id, sid):
-            run, item, attempt = self._start(repo, state, run_id, sid, expect_round, continuation, reverify)
+    def _rebase(self, repo, state, run_id, sid, expect_round, continuation):
+        with state.run_lock(run_id):
+            run = state.run(run_id)
+            item = item_for(run, sid)
+            require_open(run, item, rebase=True)
+            number = len(item["rounds"])
+            if expect_round is not None and expect_round != (number or None):
+                raise BbxError("round", "ROUND_CONFLICT", f"Expected {expect_round}, found {number or None}")
+            if continuation and not number:
+                raise BbxError("round", "NO_ROUND_TO_CONTINUE", sid)
+            if missing := missing_spec(item["spec"]):
+                raise BbxError("spec", "SPEC_INCOMPLETE", ", ".join(missing))
             wt = Path(item["wt_real"])
-            attempt.update(note=note, findings=findings)
-            if reverify:
-                turn = TurnResult(True, 0, session_id=attempt["session_id"], worker_state="completed")
+            store = clones.inspect_worker(wt, run_id, sid, self.fence)
+            ref = g.staged_ref(run_id, sid)
+            pending = item.get("pending_rebase")
+            if not pending:
+                target = g.ref_oid(repo, run["target_ref"])
+                base = slice_base(run, item)
+                if not target or not g.ancestor(repo, run["base_sha"], target):
+                    raise BbxError("rebase", "INVALID_REBASE_TARGET", run["target_ref"])
+                if target == base:
+                    raise BbxError("rebase", "REBASE_TARGET_UNCHANGED", target)
+                old_head = g.head(wt)
+                clones.chain(wt, base, old_head)
+                pending = {"old_base_sha": base, "old_head_sha": old_head, "target_tip": target,
+                           "session_id": item["session_id"], "patch_exported": False}
+                item["pending_rebase"] = pending
+                state.save_run(run)
+            if not pending["patch_exported"] and pending["old_head_sha"] != pending["old_base_sha"]:
+                _export_patch(wt, pending)
+                pending["patch_exported"] = True
+                state.save_run(run)
+            if oid := g.ref_oid(repo, ref):
+                g.git(repo, "update-ref", "--no-deref", "-d", ref, oid)
+            item.update(staged_oid=None, staged_round_id=None, pending_stage=None)
+            target = pending["target_tip"]
+            g.git(store, "-c", "fetch.writeCommitGraph=false", "fetch", "--quiet", "--no-tags",
+                  "--no-write-fetch-head", "--no-auto-gc", "--", str(repo), target)
+            clones.inspect_worker(wt, run_id, sid, self.fence)
+            head = g.head(wt)
+            if not pending.get("reset_started"):
+                pending["reset_started"] = True
+                state.save_run(run)
+                reset = True
             else:
-                clones.configure_round(wt, run_id, sid, attempt["round_id"], attempt["spec"]["scope"], self.fence)
-                request = TurnRequest(
-                    cwd=str(wt), repo=str(repo), prompt=_prompt(run, item, attempt, note, findings),
-                    sandbox="worktree", model=model, effort=effort,
-                    instructions=WORKER_HARNESS_INSTRUCTIONS,
-                    output_schema=WORKER_RECEIPT_SCHEMA, session_id=attempt["session_id"],
-                )
-                try:
-                    turn = self.worker_turn(request)
-                except Exception as exc:
-                    turn = TurnResult(False, 75, session_id=request.session_id, reason="TURN_INTERRUPTED",
-                                      detail=str(exc), can_retry_salvage=True)
-            attempt["turn"] = _turn_data(turn)
-            self._save(state, run_id, sid, attempt, finished=False)
-            result = {**attempt, "state": "finished", "ok": False, "staged": False,
-                      "worker_state": turn.worker_state, "head_sha": item["head_sha"], "fence_ok": False}
-            completed = turn.ok and turn.worker_state == "completed"
-            if not completed:
-                result["reason"] = turn.reason or "WORKER_NOT_COMPLETED"
-            if completed or turn.can_retry_salvage or turn.ok:
-                try:
-                    result.update(self._audit(repo, run, item, attempt, clean=completed))
-                    if completed:
-                        self._verify_result(repo, result, reverify, continuation and not findings)
-                except BbxError as exc:
-                    result["failure"] = exc.to_payload()
-                    result["reason"] = exc.code
-            self._save(state, run_id, sid, result, finished=True)
-            if result["ok"] and auto_stage:
-                try:
-                    result.update(self.stage(repo, state, run_id, sid))
-                except BbxError as exc:
-                    result["ok"] = False
-                    result["staged"] = False
-                    result["reason"] = exc.code
-                    result["stage_error"] = exc.to_payload()
-            return {"run_id": run_id, "slice_id": sid, **result}
+                # A head past the pinned target can contain commits from the interrupted checkout.
+                reset = head == pending["old_head_sha"]
+                if not reset and not g.ancestor(wt, target, head):
+                    raise BbxError("rebase", "REBASE_HEAD_CONFLICT", head)
+            if reset:
+                g.git(wt, "clean", "-ffdx", "-e", "/.task-tmp/", "--", ".")
+                g.git(wt, "checkout", "-f", "-B", f"work/{run_id}/{sid}", target)
+                head = target
+            previous = latest(item)
+            if previous and previous["state"] == "started":
+                previous.update(state="finished", ok=False, reason="SLICE_REBASED")
+            item.update(base_sha=target, head_sha=head, pending_rebase=None, session_id=pending["session_id"])
+            state.save_run(run)
+            note = f"Target rebased from {pending['old_base_sha']} to {target}. Review the new base."
+            if pending["patch_exported"]:
+                note += " Review .task-tmp/prior-slice.patch and reapply the portions still needed."
+            return note
 
-    def _verify_result(self, repo, result, reverify, allow_zero_delta):
-        if not result["full_commits"] or not (result["delta_commits"] or reverify or allow_zero_delta):
+    def run(self, repo, state, run_id, sid, *, model, effort, auto_stage, continuation, reverify, expect_round,
+            note, findings, max_attempts=1, race=1, fresh_session=False, rebase_target=False, hooks=None):
+        if type(race) is not int or not 1 <= race <= 3:
+            raise BbxError("race", "INVALID_RACE", "Expected 1 to 3 candidates")
+        if type(max_attempts) is not int or max_attempts < 1:
+            raise BbxError("run", "INVALID_MAX_ATTEMPTS", "Expected a positive integer")
+        if race > 1 and (continuation or findings or rebase_target):
+            raise BbxError("race", "INVALID_RACE_MODE", "Race requires an independent worker dispatch")
+        with state.slice_lock(run_id, sid):
+            item = item_for(state.run(run_id), sid)
+            if item.get("pending_race"):
+                return self._finish_race(repo, state, run_id, sid)
+            if rebase_target:
+                rebase_note = self._rebase(repo, state, run_id, sid, expect_round, continuation)
+                note = "\n".join(filter(None, (note, rebase_note)))
+            resume = bool(continuation or findings or rebase_target)
+            run, item, attempt = self._start(repo, state, run_id, sid, expect_round, continuation, reverify,
+                                             resume=resume, fresh=fresh_session, racing=race > 1)
+            attempt.update(note=note, findings=findings)
+            effective_effort = effort or attempt["spec"].get("effort")
+            if race > 1:
+                return self._race(repo, state, run, item, attempt, hooks, race, model, effective_effort, auto_stage)
+            result = self._run_attempt(repo, state, run, item, attempt, model, effective_effort, reverify, resume)
+            if max_attempts >= 2 and not reverify and result["reason"] in AUTO_HEALABLE_REASONS:
+                first = result
+                run, item, attempt = self._start(repo, state, run_id, sid, len(item["rounds"]), False, False,
+                                                 resume=True, fresh=fresh_session, racing=False)
+                failure = {key: first[key] for key in ("round_id", "reason", "failure", "verify") if key in first}
+                attempt.update(note=note, findings=json.dumps(failure, ensure_ascii=False),
+                               auto_heal_from=first["round_id"])
+                effective_effort = escalate_effort(first["turn"]["metrics"].get("effort") or effective_effort)
+                result = self._run_attempt(repo, state, run, item, attempt, model, effective_effort, False, True)
+            return self._receipt(repo, state, run_id, sid, result, auto_stage)
+
+    def _turn(self, repo, wt, run, item, attempt, model, effort, *, cancel_check=None):
+        clones.configure_round(wt, run["run_id"], item["slice_id"], attempt["round_id"],
+                               attempt["spec"]["scope"], self.fence)
+        request = TurnRequest(
+            cwd=str(wt), repo=str(repo), prompt=_prompt(run, item, attempt, attempt["note"], attempt["findings"]),
+            sandbox="worktree", model=model, effort=effort, instructions=WORKER_HARNESS_INSTRUCTIONS,
+            output_schema=WORKER_RECEIPT_SCHEMA, session_id=attempt["session_id"], cancel_check=cancel_check,
+        )
+        try:
+            return self.worker_turn(request)
+        except Exception as exc:
+            return TurnResult(False, 75, session_id=request.session_id, reason="TURN_INTERRUPTED",
+                              detail=str(exc), can_retry_salvage=True)
+
+    def _run_attempt(self, repo, state, run, item, attempt, model, effort, reverify, resume):
+        wt = Path(item["wt_real"])
+        if reverify:
+            turn = TurnResult(True, 0, session_id=attempt["session_id"], worker_state="completed")
+        else:
+            turn = self._turn(repo, wt, run, item, attempt, model, effort)
+        attempt["turn"] = _turn_data(turn)
+        self._save(state, run["run_id"], item["slice_id"], attempt, finished=False)
+        result = self._evaluate(repo, wt, run, item, attempt, turn, allow_zero_delta=reverify or resume)
+        if "auto_heal_from" in attempt:
+            result["auto_healed"] = result["ok"]
+        self._save(state, run["run_id"], item["slice_id"], result, finished=True)
+        return result
+
+    def _evaluate(self, repo, wt, run, item, attempt, turn, *, allow_zero_delta=False, local=False):
+        result = {**attempt, "turn": _turn_data(turn), "state": "finished", "ok": False, "staged": False,
+                  "worker_state": turn.worker_state, "head_sha": item["head_sha"], "fence_ok": False}
+        completed = turn.ok and turn.worker_state == "completed"
+        if not completed:
+            result["reason"] = turn.reason or "WORKER_NOT_COMPLETED"
+        if completed or (not local and (turn.can_retry_salvage or turn.ok)):
+            try:
+                result.update(clones.audit(repo, wt, run, item, attempt, self.fence, clean=completed,
+                                           import_objects=not local))
+                if completed:
+                    head = item["head_sha"]
+                    prior = next((row for row in reversed(item["rounds"])
+                                  if row.get("pinned_oid") == head and row.get("full_commits")
+                                  and (row.get("base_sha") or attempt["base_sha"]) == attempt["base_sha"]), None)
+                    unverified = prior is not None and (not prior.get("ok")
+                                                        or prior["spec_version"] != attempt["spec_version"])
+                    self._verify_result(wt if local else repo, result, allow_zero_delta or unverified)
+            except BbxError as exc:
+                result.update(failure=exc.to_payload(), reason=exc.code)
+        return result
+
+    def _verify_result(self, repo, result, allow_zero_delta):
+        if not result["full_commits"] or not (result["delta_commits"] or allow_zero_delta):
             result["reason"] = "NO_COMMITS"
         elif not result["clean"]:
             result["reason"] = "CLONE_DIRTY"
@@ -232,18 +422,125 @@ class SliceRounds:
             verified = _verify.verify(repo, result["pinned_oid"], result["spec"]["verify_cmd"])
             result.update(ok=verified["ok"], verify=verified, reason=verified["reason"])
 
-    def stage(self, repo, state, run_id, sid):
+    def _receipt(self, repo, state, run_id, sid, result, auto_stage, *, recovering_race=False):
+        if result["ok"] and auto_stage:
+            try:
+                result = {**result, **self.stage(repo, state, run_id, sid, recovering_race=recovering_race)}
+            except BbxError as exc:
+                result = {**result, "ok": False, "staged": False, "reason": exc.code, "stage_error": exc.to_payload()}
+        return {"run_id": run_id, "slice_id": sid, **result}
+
+    def _race(self, repo, state, run, item, attempt, hooks, count, model, effort, auto_stage):
+        run_id, sid = run["run_id"], item["slice_id"]
+        wt = Path(item["wt_real"])
+        winner = None
+        cancelled = Event()
+        paths = [wt.parent / f".race-{index + 1}-{uuid4().hex}" for index in range(count)]
+
+        def candidate(path):
+            try:
+                clones.create_worker(wt, path, attempt["expected_head_sha"], run_id, sid, hooks, self.fence)
+                turn = self._turn(repo, path, run, item, attempt, model, effort, cancel_check=cancelled.is_set)
+                return self._evaluate(repo, path, run, item, attempt, turn, local=True)
+            except BbxError as exc:
+                return {"ok": False, "reason": exc.code, "failure": exc.to_payload()}
+
+        try:
+            with ThreadPoolExecutor(max_workers=count) as pool:
+                futures = {pool.submit(candidate, path): path for path in paths}
+                results = {}
+                try:
+                    for future in as_completed(futures):
+                        path, result = futures[future], future.result()
+                        results[path] = result
+                        if result["ok"] and winner is None:
+                            winner = path
+                            cancelled.set()
+                finally:
+                    cancelled.set()
+            receipts = [{"candidate": index + 1, "ok": results[path]["ok"], "reason": results[path]["reason"]}
+                        for index, path in enumerate(paths)]
+            if winner is None:
+                turn = _turn_data(TurnResult(False, 1, session_id=item["session_id"], reason="RACE_NO_WINNER"))
+                result = {**attempt, "turn": turn, "state": "finished", "ok": False, "staged": False,
+                          "head_sha": item["head_sha"], "reason": "RACE_NO_WINNER", "race_candidates": receipts}
+                self._save(state, run_id, sid, result, finished=True)
+                return {"run_id": run_id, "slice_id": sid, **result}
+            record = {**results[winner], "session_id": None, "race_candidates": receipts,
+                      "race_winner": paths.index(winner) + 1}
+            backup = wt.parent / f".race-backup-{uuid4().hex}"
+            with state.run_lock(run_id):
+                run = state.run(run_id)
+                item = item_for(run, sid)
+                item["pending_race"] = {"winner_dir": str(winner), "backup_dir": str(backup),
+                                        "round_record": record, "auto_stage": auto_stage}
+                state.save_run(run)
+            return self._finish_race(repo, state, run_id, sid)
+        finally:
+            for path in paths:
+                if path != winner and path.is_dir():
+                    shutil.rmtree(path)
+
+    def _finish_race(self, repo, state, run_id, sid):
+        with state.run_lock(run_id):
+            run = state.run(run_id)
+            item = item_for(run, sid)
+            pending = item["pending_race"]
+            winner, backup = Path(pending["winner_dir"]), Path(pending["backup_dir"])
+            wt = Path(item["wt_real"])
+            record = pending["round_record"]
+            if winner.exists():
+                clones.inspect_worker(winner, run_id, sid, self.fence)
+                # The backup identifies a crash between moving the canonical checkout and adopting the winner.
+                if wt.exists() and not backup.exists():
+                    expected = record["expected_head_sha"]
+                    if not clones.reclaimable(wt, run_id, sid, self.fence, expected=expected):
+                        raise BbxError("race", "CLONE_DIRTY_OR_MOVED", str(wt))
+                    prior_patch = wt / ".task-tmp/prior-slice.patch"
+                    if prior_patch.is_file() and not prior_patch.is_symlink():
+                        _write_patch(winner / ".task-tmp/prior-slice.patch", prior_patch.read_bytes())
+                    wt.rename(backup)
+                    sync_directory(wt.parent)
+                winner.rename(wt)
+                sync_directory(wt.parent)
+            store = clones.inspect_worker(wt, run_id, sid, self.fence)
+            head = record["pinned_oid"]
+            if g.head(wt) != head or not g.clean(wt, expected=head, worker=True):
+                raise BbxError("race", "CLONE_DIRTY_OR_MOVED", str(wt))
+            clones.import_head(repo, store, run_id, sid, head)
+            if latest(item)["round_id"] != record["round_id"]:
+                raise BbxError("round", "ROUND_CONFLICT", sid)
+            item["rounds"][-1] = record
+            item.update(head_sha=head, session_id=None)
+            state.save_run(run)
+            result = self._receipt(repo, state, run_id, sid, record, pending.get("auto_stage", False),
+                                   recovering_race=True)
+            if backup.exists():
+                shutil.rmtree(backup)
+                sync_directory(wt.parent)
+            run = state.run(run_id)
+            item_for(run, sid)["pending_race"] = None
+            state.save_run(run)
+            return result
+
+    def stage(self, repo, state, run_id, sid, *, recovering_race=False):
         # The caller holds the slice lock. The pending record survives a crash between ref and state writes.
         with state.run_lock(run_id):
             run = state.run(run_id)
             item = item_for(run, sid)
+            if item.get("pending_rebase"):
+                raise BbxError("stage", "REBASE_INTERRUPTED", sid)
+            if item.get("pending_race") and not recovering_race:
+                raise BbxError("stage", "RACE_INTERRUPTED", sid)
             staged = item["staged_oid"]
             ref = g.staged_ref(run_id, sid)
             if staged is None:
+                if run["landed"] or run["pending_landing"] or run.get("merged_verified_sha"):
+                    raise BbxError("stage", "RUN_CLOSED", run_id)
                 attempt = latest(item)
                 pending = item["pending_stage"]
                 if not pending:
-                    require_open(run, item)
+                    require_open(run, item, racing=recovering_race)
                     if not attempt or not attempt.get("ok"):
                         raise BbxError("stage", "NO_VERIFIED_ROUND", sid)
                     if attempt["pinned_oid"] != item["head_sha"]:
