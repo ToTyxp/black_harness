@@ -21,6 +21,15 @@ IGNORED = "IGNORED"
 WRITTEN = "WRITTEN"
 CLOSED = "CLOSED"
 
+ATLAS_DEFAULTS = {
+    "last_atlas_checked_oid": "",
+    "last_atlas_oid": "",
+    "last_atlas_fingerprint": "",
+    "last_atlas_llm_fingerprint": "",
+    "atlas_mode": "none",
+    "atlas_version_id": "",
+}
+
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _REPO_HASH = re.compile(r"repo_[0-9a-f]{12}")
 
@@ -153,6 +162,9 @@ class StewardWorkspace:
             raise PatrolStoreError("Invalid repository hash")
         return self.root / repo_hash
 
+    def atlas_dir(self, repo_hash: str) -> Path:
+        return self.repo_dir(repo_hash) / "atlas"
+
     @contextmanager
     def repo_lock(self, repo: Path) -> Iterator[None]:
         canon = self.ensure_repo_outside_state(repo)
@@ -214,6 +226,7 @@ class StewardWorkspace:
         with self._registry(write=True) as repos:
             previous = repos.get(repo_hash, {})
             entry = {
+                **ATLAS_DEFAULTS,
                 **previous,
                 "repo_hash": repo_hash,
                 "repo_path": str(canon),

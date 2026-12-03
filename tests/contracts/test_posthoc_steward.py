@@ -1,4 +1,4 @@
-"""Tier-1 contract exams for decoupled post-hoc stewardship (dead-code ratchet, patrol, doc archival, triage, CLI)."""
+"""Tier-1 contract exams for post-hoc stewardship, including architecture atlas state."""
 
 from __future__ import annotations
 
@@ -30,8 +30,11 @@ from boxes.posthoc_steward.cli import STEWARD_LAUNCHD_LABEL, main as steward_cli
 from boxes.posthoc_steward import publication
 from boxes.posthoc_steward.notify import send_stdlib_smtp_email
 from boxes.posthoc_steward.doc_archiver import dehydrate_session, validate_note_draft
+from boxes.posthoc_steward.snapshot import materialize_commit_tree
 from boxes.security_guard import SecurityGuard
+from contracts.atlas_contract import ATLAS_CURRENT_MANIFEST, AtlasBuildResult, AtlasPort, StructuralSnapshot
 from contracts.ledger_contract import FactEventInput
+from vocab import CommitOid
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -398,6 +401,57 @@ class _Crash(BaseException):
     pass
 
 
+class FakeAtlasPort:
+    def __init__(self) -> None:
+        self.extracted: list[tuple[str, Path]] = []
+        self.deterministic: list[str] = []
+        self.reviewed: list[tuple[str, str | None]] = []
+        self.checked: list[str] = []
+        self.review_failure: str | Exception | None = None
+        self.build_failure: str | None = None
+        self.version = 0
+
+    def extract_structural_snapshot(self, snapshot_dir, *, repo_root, head_oid) -> StructuralSnapshot:
+        self.extracted.append((head_oid, snapshot_dir))
+        surface = snapshot_dir / "surface.txt"
+        fingerprint = surface.read_text(encoding="utf-8").splitlines()[0] if surface.is_file() else "empty"
+        return StructuralSnapshot(CommitOid(head_oid), repo_root.name, "", False, "flat", "test", fingerprint, "",
+                                  (), (), ())
+
+    def _build(
+        self, snapshot, atlas_dir, mode, llm_fingerprint, checked_oid, *, error=None,
+    ) -> AtlasBuildResult:
+        if error:
+            return AtlasBuildResult("error", mode, "", str(snapshot.head_oid), "", snapshot.fingerprint, "", error=error)
+        self.version += 1
+        version_id = f"v{self.version}"
+        manifest = atlas_dir / ATLAS_CURRENT_MANIFEST
+        atlas_dir.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(json.dumps({"version_id": version_id, "checked_oid": checked_oid}), encoding="utf-8")
+        return AtlasBuildResult("ok", mode, version_id, str(snapshot.head_oid), "", snapshot.fingerprint,
+                                llm_fingerprint, manifest_path=manifest)
+
+    def build_deterministic_atlas(self, snapshot, atlas_dir, *, repo_root, checked_oid=None) -> AtlasBuildResult:
+        self.deterministic.append(checked_oid)
+        return self._build(snapshot, atlas_dir, "deterministic", "cached-review", checked_oid, error=self.build_failure)
+
+    def enrich_atlas_with_llm(
+        self, snapshot, atlas_dir, *, bbx_bin, repo_root, snapshot_dir, model=None, effort="low",
+    ) -> AtlasBuildResult:
+        self.reviewed.append((str(snapshot.head_oid), model))
+        if isinstance(self.review_failure, Exception):
+            raise self.review_failure
+        return self._build(snapshot, atlas_dir, "llm_enriched", snapshot.fingerprint, str(snapshot.head_oid),
+                           error=self.review_failure)
+
+    def mark_checked_oid(self, atlas_dir, *, checked_oid) -> bool:
+        self.checked.append(checked_oid)
+        manifest = atlas_dir / ATLAS_CURRENT_MANIFEST
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        manifest.write_text(json.dumps({**data, "checked_oid": checked_oid}), encoding="utf-8")
+        return True
+
+
 class StewardEventContractTests(unittest.TestCase):
     def setUp(self) -> None:
         scratch = TemporaryDirectory()
@@ -419,11 +473,12 @@ class StewardEventContractTests(unittest.TestCase):
         patch("boxes.posthoc_steward.cli.check_codex_runtime_ready", return_value=(True, "")).start()
         self.judge = patch("boxes.posthoc_steward.events.judge_event", return_value=_ignore()).start()
         self.mail: list[tuple[str, str]] = []
+        self.atlas: AtlasPort | None = None
 
     def cli(self, *args: str, exit_code=0) -> dict:
         with redirect_stdout(io.StringIO()) as output:
             result = steward_cli_main(
-                ["--state-dir", str(self.state_dir), *args], ledger=self.ledger,
+                ["--state-dir", str(self.state_dir), *args], ledger=self.ledger, atlas=self.atlas,
                 smtp_sender=lambda _, subject, body: self.mail.append((subject, body)),
             )
         self.assertEqual(result, exit_code, output.getvalue())
@@ -457,6 +512,180 @@ class StewardEventContractTests(unittest.TestCase):
             "runtime_hook", "stop_check", 0, repo=str(self.repo), conversation_id=cid,
             transcript_path=str(path) if path else "",
         ))
+
+    def test_enable_seeds_deterministic_atlas_on_the_baseline_tree(self) -> None:
+        self.atlas = atlas = FakeAtlasPort()
+        self.write("surface.txt", "committed exports\n")
+        head = _commit_all(self.repo)
+        surface = self.write("surface.txt", "uncommitted change\n")
+        with patch("boxes.posthoc_steward.cli.materialize_commit_tree", wraps=materialize_commit_tree) as materialize:
+            entry = self.enable()
+        materialize.assert_called_once()
+        self.assertEqual(atlas.extracted, [(head, materialize.call_args.args[2].resolve())])
+        self.assertEqual(atlas.deterministic, [head])
+        self.assertEqual(atlas.reviewed, [])
+        self.assertEqual(entry["last_atlas_fingerprint"], "committed exports")
+        self.assertEqual((entry["last_atlas_checked_oid"], entry["last_atlas_oid"]), (head, head))
+        self.assertEqual(entry["last_atlas_llm_fingerprint"], "")
+        self.assertEqual((entry["atlas_mode"], entry["atlas_version_id"]), ("deterministic", "v1"))
+        self.assertTrue((self.store.atlas_dir(self.repo_hash) / ATLAS_CURRENT_MANIFEST).is_file())
+        self.assertEqual(surface.read_text(encoding="utf-8"), "uncommitted change\n")
+        self.cli("disable", str(self.repo))
+        self.assertEqual(self.enable()["atlas_version_id"], "v1")
+        self.assertEqual(atlas.deterministic, [head])
+
+    def test_legacy_registry_can_run_atlas_without_reenabling(self) -> None:
+        self.enable()
+        registry = self.state_dir / "registry.json"
+        data = json.loads(registry.read_text(encoding="utf-8"))
+        entry = data["repos"][self.repo_hash]
+        for key in tuple(entry):
+            if key.startswith(("atlas_", "last_atlas_")):
+                del entry[key]
+        registry.write_text(json.dumps(data), encoding="utf-8")
+
+        status = self.cli("status", str(self.repo))["repos"][0]
+        self.assertEqual(status["atlas_mode"], "none")
+        for key in ("atlas_version_id", "last_atlas_oid", "last_atlas_checked_oid"):
+            self.assertEqual(status[key], "")
+        self.atlas = atlas = FakeAtlasPort()
+        self.assertEqual(self.run_once("--no-llm")[0]["atlas"]["mode"], "deterministic")
+        self.assertEqual(atlas.deterministic, [self.head])
+        self.assertEqual(self.store.get_repo(self.repo)["last_atlas_checked_oid"], self.head)
+
+    def test_internal_commit_reuses_head_tree_and_only_marks_atlas_checked(self) -> None:
+        self.atlas = atlas = FakeAtlasPort()
+        self.write("surface.txt", "same exports\nold implementation\n")
+        original = _commit_all(self.repo)
+        self.enable()
+        self.run_once()
+        old_version = self.store.get_repo(self.repo)["atlas_version_id"]
+
+        self.write("surface.txt", "same exports\nnew implementation\n")
+        head = _commit_all(self.repo)
+        with patch("boxes.posthoc_steward.cli.materialize_commit_tree", wraps=materialize_commit_tree) as materialize:
+            result, _ = self.run_once()
+            self.assertEqual(self.run_once()[0]["atlas"], {"skipped": "watermark_unchanged"})
+        materialize.assert_called_once()
+        self.assertEqual(atlas.extracted[-1], (head, materialize.call_args.args[2].resolve()))
+        self.assertEqual(result["atlas"], {"skipped": "structural_fingerprint_unchanged"})
+        self.assertEqual(atlas.checked, [head])
+        self.assertEqual([oid for oid, _ in atlas.reviewed], [original])
+        self.assertEqual(atlas.deterministic, [original])
+        entry = self.cli("status", str(self.repo))["repos"][0]
+        self.assertEqual((entry["last_atlas_checked_oid"], entry["last_atlas_oid"]), (head, original))
+        self.assertEqual((entry["atlas_version_id"], entry["atlas_mode"]), (old_version, "llm_enriched"))
+        manifest = self.store.atlas_dir(self.repo_hash) / ATLAS_CURRENT_MANIFEST
+        self.assertEqual(json.loads(manifest.read_text())["checked_oid"], head)
+
+    def test_offline_atlas_build_catches_up_online_on_the_same_commit(self) -> None:
+        self.atlas = atlas = FakeAtlasPort()
+        self.enable()
+        self.run_once()
+        self.write("surface.txt", "changed exports\n")
+        head = _commit_all(self.repo)
+        result, _ = self.run_once("--no-llm")
+        self.assertEqual(result["atlas"]["mode"], "deterministic")
+        entry = self.store.get_repo(self.repo)
+        self.assertEqual(entry["last_atlas_checked_oid"], head)
+        self.assertEqual(entry["last_atlas_llm_fingerprint"], "empty")
+        self.assertEqual(self.run_once("--no-llm")[0]["atlas"], {"skipped": "watermark_unchanged"})
+
+        with patch.dict(os.environ, {"BBX_ATLAS_MODEL": "scheduled-model"}):
+            result, _ = self.run_once()
+        self.assertEqual(result["dead_code"], {"skipped": "watermark_unchanged"})
+        self.assertEqual(result["atlas"]["mode"], "llm_enriched")
+        self.assertEqual(atlas.reviewed[-1], (head, "scheduled-model"))
+        self.assertEqual(self.store.get_repo(self.repo)["last_atlas_llm_fingerprint"], "changed exports")
+
+    def test_atlas_enrichment_failures_fall_back_and_keep_review_due(self) -> None:
+        self.atlas = atlas = FakeAtlasPort()
+        self.enable()
+        for failure in ("review rejected", TimeoutError("review timed out")):
+            with self.subTest(failure=failure):
+                atlas.review_failure = failure
+                result, _ = self.run_once()
+                self.assertEqual(result["atlas"]["mode"], "deterministic")
+                self.assertEqual(result["atlas"]["llm_error"], str(failure))
+                self.assertEqual(self.store.get_repo(self.repo)["last_atlas_llm_fingerprint"], "")
+        self.assertEqual(atlas.deterministic, [self.head] * 3)
+        self.assertEqual([oid for oid, _ in atlas.reviewed], [self.head] * 2)
+        atlas.review_failure = None
+        self.assertEqual(self.run_once()[0]["atlas"]["mode"], "llm_enriched")
+
+    def test_atlas_rebuilds_missing_or_invalid_current_manifest_and_retries_failed_build(self) -> None:
+        self.atlas = atlas = FakeAtlasPort()
+        self.enable()
+        manifest = self.store.atlas_dir(self.repo_hash) / ATLAS_CURRENT_MANIFEST
+        for invalid in (None, "not JSON", '{"version_id":"other-version"}'):
+            with self.subTest(invalid=invalid):
+                if invalid is None:
+                    manifest.unlink()
+                else:
+                    manifest.write_text(invalid, encoding="utf-8")
+                previous = self.store.get_repo(self.repo)["atlas_version_id"]
+                atlas.build_failure = "render failed"
+                self.assertEqual(self.run_once("--no-llm")[0]["atlas"], {"error": "render failed"})
+                self.assertEqual(self.store.get_repo(self.repo)["atlas_version_id"], previous)
+                atlas.build_failure = None
+                result, _ = self.run_once("--no-llm")
+                self.assertNotEqual(result["atlas"]["version_id"], previous)
+                self.assertEqual(self.run_once("--no-llm")[0]["atlas"], {"skipped": "watermark_unchanged"})
+        self.assertEqual(atlas.checked, [])
+
+    def test_manual_atlas_accepts_model_force_and_no_llm(self) -> None:
+        self.atlas = atlas = FakeAtlasPort()
+        self.enable()
+        command = ("atlas", str(self.repo))
+        with patch.dict(os.environ, {"BBX_ATLAS_MODEL": "scheduled-model"}):
+            result = self.cli(*command, "--model", "manual-model")
+        self.assertEqual(result["atlas"]["mode"], "llm_enriched")
+        self.assertEqual(atlas.reviewed, [(self.head, "manual-model")])
+        self.assertEqual(self.cli(*command)["atlas"], {"skipped": "watermark_unchanged"})
+        result = self.cli(*command, "--force", "--model", "forced-model")
+        self.assertEqual(result["atlas"]["mode"], "llm_enriched")
+        self.assertEqual(atlas.reviewed[-1], (self.head, "forced-model"))
+        result = self.cli(*command, "--force", "--no-llm", "--model", "unused-model")
+        self.assertEqual(result["atlas"]["mode"], "deterministic")
+        self.assertEqual(atlas.deterministic, [self.head, self.head])
+        self.assertEqual(len(atlas.reviewed), 2)
+        self.assertEqual(self.store.get_repo(self.repo)["last_atlas_llm_fingerprint"], "empty")
+        self.assertEqual(self.run_once()[0]["atlas"]["mode"], "llm_enriched")
+        self.judge.assert_not_called()
+
+    def test_manual_atlas_rejects_unregistered_and_disabled_repositories(self) -> None:
+        self.atlas = atlas = FakeAtlasPort()
+        command = ("atlas", str(self.repo), "--force")
+        self.assertIn("not registered", self.cli(*command, exit_code=1)["error"])
+        self.enable()
+        self.cli("disable", str(self.repo))
+        before = self.store.get_repo(self.repo)
+        self.assertIn("disabled", self.cli(*command, exit_code=1)["error"])
+        self.assertEqual(atlas.deterministic, [self.head])
+        self.assertEqual(atlas.reviewed, [])
+        self.assertEqual(self.store.get_repo(self.repo), before)
+
+    def test_atlas_and_dead_code_share_head_while_patrol_retries_its_pinned_commit(self) -> None:
+        self.atlas = atlas = FakeAtlasPort()
+        self.enable()
+        self.judge.side_effect = [TimeoutError("retry patrol"), _ignore()]
+        with patch("boxes.posthoc_steward.events.time.time", return_value=1000):
+            self.cli("patrol-run", str(self.repo))
+        self.write("surface.txt", "new exports\n")
+        head = _commit_all(self.repo)
+        with (
+            patch("boxes.posthoc_steward.events.time.time", return_value=1061),
+            patch("boxes.posthoc_steward.events.materialize_commit_tree", wraps=materialize_commit_tree) as patrol_tree,
+            patch("boxes.posthoc_steward.cli.materialize_commit_tree", wraps=materialize_commit_tree) as head_tree,
+        ):
+            result, _ = self.run_once()
+        self.assertEqual(result["event_errors"], [])
+        head_tree.assert_called_once()
+        patrol_tree.assert_called_once()
+        self.assertEqual(head_tree.call_args.args[1], head)
+        self.assertEqual(patrol_tree.call_args.args[1], self.head)
+        self.assertEqual(atlas.extracted[-1], (head, head_tree.call_args.args[2].resolve()))
+        self.assertEqual(self.events("patrol")[0]["state"], IGNORED)
 
     def test_p0_0001_replay_tail_fence_and_evidence_before_cursor(self) -> None:
         historical = self.root / "historical.jsonl"
@@ -821,9 +1050,11 @@ Path(flags['--out']).write_text(json.dumps({replies!r}[kind]))
             self.assertEqual(smtp.call_args.kwargs["timeout"], 15)
             smtp.return_value.send_message.assert_called_once()
         launch = self.root / "launch"
-        out = self.cli("install-schedule", "--plist-dir", str(launch), "--skip-launchctl")
+        with patch.dict(os.environ, {"BBX_ATLAS_MODEL": "scheduled-model"}):
+            out = self.cli("install-schedule", "--plist-dir", str(launch), "--skip-launchctl")
         plist = plistlib.loads(Path(out["plist"]).read_bytes())
         self.assertEqual(plist["Label"], STEWARD_LAUNCHD_LABEL)
         self.assertEqual(plist["ProgramArguments"][-1], "run-once")
         self.assertEqual(plist["StartCalendarInterval"], {"Hour": 3, "Minute": 30})
+        self.assertEqual(plist["EnvironmentVariables"]["BBX_ATLAS_MODEL"], "scheduled-model")
         self.assertTrue(self.cli("uninstall-schedule", "--plist-dir", str(launch), "--skip-launchctl")["removed"])
