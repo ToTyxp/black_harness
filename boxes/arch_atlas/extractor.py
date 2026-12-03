@@ -471,27 +471,33 @@ def _dependencies(
                 js_names[path] = module
                 js_names[posixpath.splitext(path)[0]] = module
     edges: dict[tuple[str, str, str], DependencyEdge] = {}
+    edge_symbols: dict[tuple[str, str, str], set[str]] = {}
     violations = []
     for group, paths in groups.items():
         source = _module_id(group)
         for path in paths:
             imports = python[path].imports if path in python else javascript.get(path, ([], []))[1]
             for entry in imports:
-                targets: dict[str, list[str]] = defaultdict(list)
+                targets: dict[str, tuple[list[str], list[str]]] = defaultdict(lambda: ([], []))
                 if entry.kind == "python_import":
                     for member in entry.members or ("",):
                         qualified = ".".join(filter(None, (entry.name, member)))
                         target = _resolve(qualified, ".", python_names)
                         if target is not None:
-                            targets[target].extend(part for part in qualified.split(".") if part.startswith("_"))
+                            priv, syms = targets[target]
+                            priv.extend(part for part in qualified.split(".") if part.startswith("_"))
+                            sym = member or entry.name.rsplit(".", 1)[-1]
+                            if sym and sym != "*" and not sym.startswith("_"):
+                                syms.append(sym)
                 else:
                     name = entry.name
                     if name.startswith(("./", "../")):
                         name = posixpath.normpath(posixpath.join(posixpath.dirname(path), name))
                     target = _resolve(name, "/", js_names)
                     if target is not None:
-                        targets[target] = []
-                for target, private in targets.items():
+                        _, syms = targets[target]
+                        syms.extend(m for m in entry.members if m and m != "*")
+                for target, (private, syms) in targets.items():
                     if target == source:
                         continue
                     key = (source, target, entry.kind)
@@ -500,13 +506,28 @@ def _dependencies(
                         violations.append(TopologyViolation(
                             "private_leak", "warning", source, target, f"Cross-module private import: {names}", path, entry.line,
                         ))
-                    if key not in edges or (private and not edges[key].violation_rule):
+                    prev_edge = edges.get(key)
+                    prev_syms = edge_symbols.setdefault(key, set())
+                    prev_syms.update(syms)
+                    if prev_edge is None or (private and not prev_edge.violation_rule):
                         edges[key] = DependencyEdge(
                             f"edge-{digest(key)}", source, target,
                             "require" if entry.kind == "js_require" else "import", entry.kind,
                             entry.line, "private_leak" if private else "",
                         )
-    return tuple(edges[key] for key in sorted(edges)), violations
+    final_edges = []
+    for key in sorted(edges):
+        edge = edges[key]
+        names = sorted(edge_symbols.get(key, ()))
+        if names:
+            short = ", ".join(names[:2]) + (f" +{len(names) - 2}" if len(names) > 2 else "")
+            if len(short) > 36:
+                short = short[:33].rstrip(", ") + "…"
+            edge = DependencyEdge(
+                edge.edge_id, edge.source_id, edge.target_id, short, edge.kind, edge.line, edge.violation_rule,
+            )
+        final_edges.append(edge)
+    return tuple(final_edges), violations
 
 
 def _cycles(outgoing: dict[str, set[str]]) -> Iterator[list[str]]:

@@ -198,7 +198,8 @@ class ObserverTests(unittest.TestCase):
             self.assertEqual(self._query(repo, root / "missing-logs", steward)["atlas"], {
                 "version_id": manifest["version_id"], "head_oid": manifest["head_oid"],
                 "checked_oid": manifest["checked_oid"], "mode": manifest["mode"], **audit,
-                "html_available": True, "delta_available": False,
+                "reviews": {}, "html_available": True, "delta_available": False,
+                "html_path": str(atlas / manifest["html_path"]),
                 "steward_cmd": f"bbx-steward atlas {shlex.quote(str(repo))}",
             })
             latest = self._html(repo, steward, "latest", "--version", manifest["version_id"])

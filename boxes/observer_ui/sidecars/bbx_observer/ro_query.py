@@ -277,6 +277,15 @@ def _atlas_summary(workspace, steward_dir):
                    for rows in (modules, violations)):
                 return None
             head = manifest.get("head_oid") or audit.get("head_oid", "")
+            reviews = audit.get("reviews")
+            if not isinstance(reviews, dict):
+                reviews = {}
+            root = Path(steward_dir or os.environ.get("BBX_STEWARD_STATE_DIR") or "~/.local/state/bbx/steward").expanduser()
+            repo_hash = "repo_" + sha256(str(workspace).encode("utf-8", "surrogatepass")).hexdigest()[:12]
+            html_path = (
+                str(root / repo_hash / "atlas" / "builds" / manifest["version_id"] / "atlas.html")
+                if files["html"] is not None else ""
+            )
             return {
                 "version_id": manifest["version_id"],
                 "checked_oid": manifest.get("checked_oid") or head,
@@ -285,8 +294,10 @@ def _atlas_summary(workspace, steward_dir):
                 "summary": audit.get("summary", {}),
                 "modules": modules,
                 "violations": violations,
+                "reviews": reviews,
                 "html_available": files["html"] is not None,
                 "delta_available": files["delta_html"] is not None,
+                "html_path": html_path,
                 "steward_cmd": f"bbx-steward atlas {quote(str(workspace))}",
             }
     except (OSError, ValueError):
