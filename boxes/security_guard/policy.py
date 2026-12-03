@@ -29,7 +29,13 @@ _LOCK = re.compile(
     rf"\s+wt=(?P<wt>{_LOCK_PATH})"
     rf"(?:\s+repo=(?P<repo>{_LOCK_PATH}))?\]"
 )
-_ENVELOPE = re.compile(r"<SYSTEM_MESSAGE>\s*\[Message\][^\r\n]*?\bsender=")
+_HOST_SYSTEM_PREAMBLE = (
+    "The following is a <SYSTEM_MESSAGE> not actually sent by the user. "
+    "It is provided by the system as important information to pay attention to."
+)
+_ENVELOPE = re.compile(
+    rf"(?:{re.escape(_HOST_SYSTEM_PREAMBLE)}\s*)?<SYSTEM_MESSAGE>\s*\[Message\][^\r\n]*?\bsender="
+)
 _CONTENT = re.compile(r"\bcontent=(?=\[SUBAGENT_LOCK)")
 _TRANSCRIPT_LINES = 15
 _MAX_RECORD = 1024 * 1024

@@ -21,6 +21,16 @@ def _ids(run_id, slice_id):
     return parse_run_id(run_id, phase="worktree"), parse_slice_id(slice_id, phase="worktree")
 
 
+def _rmtree_worker(wt: Path) -> None:
+    task_tmp = wt / ".task-tmp"
+    if task_tmp.is_dir() and not task_tmp.is_symlink():
+        task_tmp.chmod(0o700)
+        for entry in task_tmp.rglob("*"):
+            if not entry.is_symlink():
+                entry.chmod(0o700 if entry.is_dir() else 0o600)
+    shutil.rmtree(wt)
+
+
 def _manifest(repo, slices, run_id):
     manifest = {}
     seen = set()
@@ -281,7 +291,7 @@ class WorktreeOccEngine:
             staged = item["staged_oid"]
             if not staged or not clones.reclaimable(wt, run["run_id"], sid, self._fence, expected=staged):
                 raise BbxError("cleanup", "UNPRESERVED_WORKTREE", str(wt))
-            shutil.rmtree(wt)
+            _rmtree_worker(wt)
         except (BbxError, OSError) as exc:
             return {"slice_id": sid, "detail": str(exc)}
         return None
@@ -324,7 +334,7 @@ class WorktreeOccEngine:
             )
             inventory["clones"].append({"wt_real": str(wt), "reclaimable": reclaimable})
             if apply and reclaimable:
-                shutil.rmtree(wt)
+                _rmtree_worker(wt)
                 inventory["removed_clones"].append(str(wt))
         refs = [(g.staged_ref(run_id, sid), item["staged_oid"], disposed and stable),
                 (g.imported_ref(run_id, sid), item["head_sha"], disposed and stable)]
