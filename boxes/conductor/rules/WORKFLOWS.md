@@ -28,7 +28,7 @@ description: BBX 隔离编队、异常恢复、验测交付与审查手册。
 - **N>1 并行切片**。用 `slices` 传数组，或用 `slices_file` 指向 JSON 文件。按核心实现模块划分互不重叠的写入范围。每片写清标识、意图、目标、`scope.allowed`、`scope.protected`、`context_refs` 和验收条件。切片缺省的 `verify_cmd` 继承批次级 `verify_cmd`，单片可覆盖。
 - **单片候选竞跑**。遇到两种可行实现时常规使用 `race=2`。支持 1 至 3 路，1 为单路。候选在独立工作树使用同一规约和验测，运行时择一落票。若 `verify_cmd` 引用仓内测试或验测脚本，用 `protect` 覆盖这些文件，保证各候选接受同一验收条件。
 
-用运行时返回的 `run_id` 和切片标识跟踪交付。运行时检查 `git_fence`，在临时检出副本执行冻结的验测，通过后自动落票。
+用运行时返回的 `run_id` 和切片标识跟踪交付。运行时检查 `git_fence`，在不含 `.git/info/exclude` 与未追踪本地配置（如 `.env.local`）的独立临时检出副本执行冻结的 `verify_cmd`，通过后自动落票；编写 `verify_cmd` 时优先使用聚焦且离线可复现的检查命令。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx work <repo> --branch feat/<slug> --intent "<intent>" --verify-cmd "<verify_cmd>" --agy-session <cid>
