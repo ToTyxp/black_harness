@@ -11,7 +11,7 @@ import shlex
 from contracts.guard_contract import RpcApprovalDecision, RpcApprovalRequest
 
 from .command_policy import inspect_shell
-from .policy import ProtectedPaths, absolute, contained, path_forms, worker_seatbelt_denied_paths
+from .policy import ProtectedPaths, absolute, contained, path_forms, worker_readonly_paths, worker_seatbelt_denied_paths
 from .shell_guard import SHELL_EVAL, SHELLS, split_commands
 
 
@@ -66,7 +66,7 @@ def _file_changes(params: Mapping) -> list[str]:
     return paths
 
 
-def _permission_paths(permissions: Mapping, *, readonly: bool) -> list[str]:
+def _permission_paths(permissions: Mapping, *, readonly: bool) -> list[tuple[str, bool]]:
     if permissions.keys() - {"fileSystem", "network"}:
         raise ValueError("Unsupported RPC permissions")
     if readonly and permissions.get("network"):
@@ -76,7 +76,7 @@ def _permission_paths(permissions: Mapping, *, readonly: bool) -> list[str]:
         raise ValueError("Unsupported file system permissions")
     reads = _list(filesystem.get("read") or [])
     writes = _list(filesystem.get("write") or [])
-    paths = [*reads, *writes]
+    paths = [(path, False) for path in reads] + [(path, True) for path in writes]
     if readonly and writes:
         raise ValueError("Read-only approvals cannot grant write permissions")
     for raw_entry in _list(filesystem.get("entries") or []):
@@ -84,9 +84,10 @@ def _permission_paths(permissions: Mapping, *, readonly: bool) -> list[str]:
         spec = _mapping(entry.get("path"))
         if spec.get("type") not in (None, "path"):
             raise ValueError("RPC permission needs an explicit file system path")
-        if readonly and entry.get("access") != "read":
+        write = entry.get("access") != "read"
+        if readonly and write:
             raise ValueError("Read-only approvals require read access")
-        paths.append(spec.get("path"))
+        paths.append((spec.get("path"), write))
     return paths
 
 
@@ -120,12 +121,12 @@ def _approval_reason(req: RpcApprovalRequest) -> str:
         repo = absolute(req.repo, checkout, home)
         if not contained(checkout, repo):
             roots |= path_forms(repo)
-    protected = ProtectedPaths(home, roots, checkout)
+    protected = ProtectedPaths(home, roots, checkout, readonly_roots=worker_readonly_paths(home))
     params = _mapping(req.params)
     cwd = absolute(params.get("cwd") or ".", checkout, home)
     if protected.touches(cwd, git_admin=True) or not contained(cwd, checkout):
         return "RPC working directory is outside the approved checkout."
-    requested = _file_changes(params)
+    requested = [(path, True) for path in _file_changes(params)]
     if req.readonly and requested:
         return "Read-only sessions cannot grant file changes."
     key = "permissions" if req.method == _PERMISSIONS else "additionalPermissions"
@@ -133,12 +134,14 @@ def _approval_reason(req: RpcApprovalRequest) -> str:
     for raw_action in _list(params.get("commandActions") or []):
         action = _mapping(raw_action)
         if action.get("path") is not None:
-            requested.append(action["path"])
-    for path in requested:
+            requested.append((action["path"], False))
+    for path, write in requested:
         if not isinstance(path, str) or not path:
             return "RPC request has an invalid path."
         raw = absolute(path, cwd, home)
-        if protected.touches(raw, include_ancestors=True, git_admin=True) or req.readonly and not contained(raw, checkout):
+        if protected.touches(raw, include_ancestors=True, write=write, git_admin=True) or (
+            req.readonly and not contained(raw, checkout) and not protected.is_readonly_allowed(raw)
+        ):
             return "RPC request touches a protected or out-of-bounds path."
     if req.method in _COMMANDS:
         command = _command(params.get("command"))

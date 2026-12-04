@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import re
 
 from .bbx_command import BBX_NAMES, bbx_words
 from .policy import ProtectedPaths, absolute, contained
@@ -15,16 +16,18 @@ from .shell_guard import (
 CONFIRM_BBX = frozenset({"update-spec", "merge-main"})
 _RELEASE_SCRIPTS = frozenset({"publish-release.sh", "publish-plugin-release.sh"})
 _HOST_PROGRAMS = frozenset({"sudo", "su", "launchctl", "security", "osascript"})
-_READ_COMMANDS = frozenset({
-    "cat", "echo", "grep", "head", "ls", "printf", "pwd", "rg", "stat", "tail", "true", "wc",
+_REMOVAL = frozenset({"rm", "rmdir"})
+_WRITE_COMMANDS = _REMOVAL | frozenset({
+    "mv", "cp", "chmod", "chown", "chgrp", "mkdir", "mktemp", "touch", "tee", "ln", "unlink", "dd", "truncate",
+    "install", "patch", "ed", "ex",
 })
 _GIT_READ = frozenset({"status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "cat-file"})
 _GIT_SAFE_OPTIONS = frozenset({"--no-pager", "--literal-pathspecs", "--no-optional-locks"})
 _GIT_EXEC_OPTIONS = frozenset({"--ext-diff", "--textconv", "--output", "--exec", "--exec-path"})
 _RG_EXEC_OPTIONS = frozenset({"--pre", "--pre-glob", "--hostname-bin"})
+_FIND_MUTATING_ACTIONS = frozenset({"-delete", "-fls", "-fprint", "-fprint0", "-fprintf", "-exec", "-execdir", "-ok", "-okdir"})
+_IN_PLACE = {"sed": re.compile(r"-[Ealnrsu]*i"), "perl": re.compile(r"-[0-9aclnpsuw]*i")}
 _CONTROL = frozenset({"&&", "||", "|", ";", "\n", ""})
-_REMOVAL = frozenset({"rm", "rmdir"})
-_WRITES_ANCESTORS = _REMOVAL | {"mv", "cp", "chmod", "chown"}
 
 
 @dataclass(frozen=True)
@@ -62,7 +65,7 @@ def _path_denial(
 ) -> str:
     if paths.touches(raw, include_ancestors=write, git_admin=worker, patterns=patterns):
         return "Command touches a protected path."
-    if boundary and not contained(raw, boundary):
+    if boundary and not contained(raw, boundary) and (write or not paths.is_readonly_allowed(raw)):
         return "Command path is outside the locked checkout."
     return ""
 
@@ -86,12 +89,19 @@ def _git_cwd(
     return cwd
 
 
-def _file_inspection(program: str, args: tuple[str, ...], git_subcommand: str) -> bool:
+def _writes_files(program: str, args: tuple[str, ...], git_subcommand: str) -> bool:
+    if program in _WRITE_COMMANDS:
+        return True
     if program == "git":
-        return git_subcommand in _GIT_READ and not _git_external_option(args)
-    if program == "rg":
-        return not _flag_present(args, _RG_EXEC_OPTIONS)
-    return program in _READ_COMMANDS
+        return git_subcommand not in _GIT_READ or _git_external_option(args)
+    if program in _IN_PLACE:
+        in_place = _IN_PLACE[program]
+        return any(arg.partition("=")[0] == "--in-place" or in_place.match(arg) for arg in args)
+    if program == "find":
+        return _flag_present(args, _FIND_MUTATING_ACTIONS)
+    if program == "sort":
+        return any(arg.partition("=")[0] == "--output" or arg.startswith("-o") for arg in args)
+    return False
 
 
 def _check_segment(
@@ -131,13 +141,14 @@ def _check_segment(
         return CommandCheck(str(exc)), cwd
     if reason := _path_denial(cwd, paths, boundary, worker):
         return CommandCheck(reason), cwd
+    writes = _writes_files(program, git_args if program == "git" else args, git_subcommand)
     for index, word in enumerate(segment.words):
         # Git's subcommand operands use its own working directory. Shell redirects use the shell cwd.
         base = git_cwd if git_subcommand and index >= len(segment.words) - len(git_args) else command_cwd
         if index < len(segment.words) - len(words):
             base = cwd
         for path in path_candidates(word, base, paths.home):
-            if reason := _path_denial(path, paths, boundary, worker, write=program in _WRITES_ANCESTORS, patterns=True):
+            if reason := _path_denial(path, paths, boundary, worker, write=writes, patterns=True):
                 return CommandCheck(reason), cwd
     for operator, word in segment.redirects:
         if readonly and (">" in operator or not word):
@@ -145,7 +156,8 @@ def _check_segment(
         for path in path_candidates(word, cwd, paths.home):
             if reason := _path_denial(path, paths, boundary, worker, write=">" in operator, patterns=True):
                 return CommandCheck(reason), cwd
-    if program in SHELLS and len(args) == 2 and SHELL_EVAL.fullmatch(args[0]) and depth < 3:
+    nested_shell = program in SHELLS and len(args) == 2 and SHELL_EVAL.fullmatch(args[0]) and depth < 3
+    if nested_shell:
         nested = inspect_shell(
             split_commands(args[1], paths.home), command_cwd, paths,
             boundary=boundary, worker=worker, readonly=readonly, depth=depth + 1,
@@ -167,11 +179,13 @@ def _check_segment(
             not segment.literal
             or segment.separator not in _CONTROL
             or segment.assignments
-            or any(">" in operator for operator, _ in segment.redirects)
             or "/" in (words[0] if words else "")
-            or program not in ("", "cd") and not _file_inspection(program, git_args if program == "git" else args, git_subcommand)
+            or writes
+            or program in SHELLS and not nested_shell
+            or program in (".", "eval", "source")
+            or program == "rg" and _flag_present(args, _RG_EXEC_OPTIONS)
         ):
-            return CommandCheck("Read-only approvals require a known read operation."), cwd
+            return CommandCheck("Read-only approvals disallow write operations or unverifiable shell syntax."), cwd
     if program == "cd":
         operands = args[1:] if args[:1] == ("--",) else args
         if not segment.literal or len(operands) > 1 or (operands and operands[0].startswith("-")):

@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import os
 from pathlib import Path
 
+from contracts.cli_contract import (
+    MCP_PLUGIN_SERVER_NAMES, MCP_SERVER_KEY, extract_mcp_host_paths, extract_mcp_verify_cmds,
+    mcp_args_to_cli_argv, normalize_host_mcp_tool,
+)
 from contracts.guard_contract import GuardVerdict, HostToolRequest, SessionIdentity, SliceBindingLookup, VerdictAction
 from vocab.ids import parse_run_id, parse_slice_id
 
@@ -27,9 +32,9 @@ _PATH_KEYS = frozenset({
     "searchpath", "searchpaths", "targetfile", "sourcepath", "destinationpath", "targetpath", "oldpath", "newpath",
     "source", "destination",
 })
-_BOUND_COMMANDS = frozenset({"run", "reverify", "stage", "recast"})
-_READ_BBX = frozenset({"help", "status", "probe", "gc"})
-_COORDINATOR_BBX = _READ_BBX | _BOUND_COMMANDS | {"child-create", "batch-init", "run-batch", "land-batch", "exec"}
+_BOUND_COMMANDS = frozenset({"run", "reverify", "recast"})
+_READ_BBX = frozenset({"help", "status", "gc"})
+_COORDINATOR_BBX = _READ_BBX | _BOUND_COMMANDS | {"work", "land-batch", "exec"}
 
 
 def _tool_paths(args: dict, cwd: str, home: Path) -> list[str]:
@@ -54,7 +59,7 @@ def _locked_bbx(
 ) -> str:
     command = invocation.parsed
     lock = identity.lock
-    if lock is None or not invocation.trusted or invocation.prefixed:
+    if lock is None or command is None or not invocation.trusted or invocation.prefixed:
         return "Locked BBX execution requires a trusted direct invocation."
     if command.subcommand == "gc" and "--apply" in command.options:
         return "Applying Git cleanup requires the coordinator."
@@ -103,14 +108,20 @@ def _command_verdict(
     segments = split_commands(source, protected.home)
     invocation = parse_invocation(segments, cwd, protected.home)
     if invocation is not None and invocation.trusted and not invocation.prefixed:
+        command = invocation.parsed
+        if command is None:
+            return "deny", "Invalid BBX subcommand or arguments."
         operands = (*invocation.entry_paths, *invocation.file_operands, invocation.repo_operand)
         if any(protected.touches(absolute(path, cwd, protected.home)) for path in operands if path):
             return "deny", "BBX command touches a protected path."
-        subcommand = invocation.parsed.subcommand
+        output = command.options.get("--out")
+        if output is not None and protected.touches(absolute(output, cwd, protected.home), include_ancestors=True):
+            return "deny", "BBX output touches a protected path."
+        subcommand = command.subcommand
         if lock is not None:
             reason = _locked_bbx(invocation, identity, cwd, protected.home, lookup)
             return ("deny", reason) if reason else ("allow", "")
-        if subcommand in CONFIRM_BBX or subcommand == "gc" and "--apply" in invocation.parsed.options:
+        if subcommand in CONFIRM_BBX or subcommand == "gc" and "--apply" in command.options:
             return "force_ask", "BBX operation requires host confirmation."
         if subcommand in _COORDINATOR_BBX:
             return "allow", ""
@@ -125,6 +136,26 @@ def _command_verdict(
     return ("allow", "") if lock is not None else ("abstain", "")
 
 
+def _mcp_verdict(
+    subcommand: str, args: Mapping, cwd: str, protected: ProtectedPaths, identity: SessionIdentity,
+) -> GuardVerdict:
+    mcp_args_to_cli_argv(subcommand, args)
+    if protected.touches(cwd) or any(
+        protected.touches(path, include_ancestors=True) for path in extract_mcp_host_paths(subcommand, args)
+    ):
+        return GuardVerdict("deny", "BBX MCP operation touches a protected path.", identity)
+    verify_cmds = extract_mcp_verify_cmds(subcommand, args)
+    if verify_cmds:
+        worker_paths = ProtectedPaths.for_host(protected.home, coordinator=False)
+        for command in verify_cmds:
+            check = inspect_shell(split_commands(command, protected.home), cwd, worker_paths, worker=True)
+            if "\x00" in command or check.denied or check.confirm:
+                return GuardVerdict("deny", "BBX MCP verification command is disallowed.", identity)
+    if subcommand in CONFIRM_BBX:
+        return GuardVerdict("force_ask", "BBX operation requires host confirmation.", identity)
+    return GuardVerdict("allow", identity=identity)
+
+
 def evaluate_host_tool(req: HostToolRequest, *, slice_lookup: SliceBindingLookup | None = None) -> GuardVerdict:
     identity = authenticate(req)
     coordinator = identity.kind == "coordinator"
@@ -133,17 +164,31 @@ def evaluate_host_tool(req: HostToolRequest, *, slice_lookup: SliceBindingLookup
     shell = tool == "run_command"
     if identity.kind == "untrusted" and (writes or shell):
         return GuardVerdict("deny", "Tool requires an authenticated session.", identity)
-    if tool == "apply_patch":
+    if tool in ("apply_patch", "applypatch"):
         return GuardVerdict("deny", "File patch requests require the RPC approval policy.", identity)
 
     try:
+        mcp = normalize_host_mcp_tool(req.tool_name, req.args)
+        if mcp is not None and not coordinator:
+            return GuardVerdict("deny", "BBX MCP operations require the coordinator.", identity)
+        if mcp is None and req.tool_name == "call_mcp_tool":
+            server = req.args.get("ServerName", req.args.get("serverName"))
+            if isinstance(server, str) and (server in MCP_PLUGIN_SERVER_NAMES or server.endswith("_" + MCP_SERVER_KEY)):
+                return GuardVerdict("deny", "Unknown or malformed BBX MCP tool.", identity)
+
         home = Path.home()
         protected = ProtectedPaths.for_host(home, coordinator=coordinator)
-        args = {key.lower(): value for key, value in req.args.items()}
         base = absolute(req.cwd or req.workspace or ".", os.getcwd(), home)
+        if mcp is not None:
+            subcommand, mcp_args = mcp
+            return _mcp_verdict(subcommand, mcp_args, base, protected, identity)
+
+        args = {key.lower(): value for key, value in req.args.items()}
         cwd = absolute(args.get("cwd") or ".", base, home)
         targets = _tool_paths(args, cwd, home)
-        if protected.touches(cwd) or any(protected.touches(path, include_ancestors=writes) for path in targets):
+        if protected.touches(cwd, include_ancestors=writes and not targets) or any(
+            protected.touches(path, include_ancestors=writes) for path in targets
+        ):
             return GuardVerdict("deny", "Tool touches a protected path.", identity)
         lock = identity.lock
         if lock is not None and writes:

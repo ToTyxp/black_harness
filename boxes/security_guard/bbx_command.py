@@ -10,7 +10,9 @@ import shutil
 import sys
 from types import MappingProxyType
 
-from contracts.cli_contract import BBX_FILE_OPTIONS, BBX_SUBCOMMANDS, is_bbx_help_argv, parse_bbx_subcommand_args
+from contracts.cli_contract import (
+    BBX_FILE_OPTIONS, BBX_SUBCOMMANDS, is_bbx_help_argv, parse_bbx_subcommand_args, validate_bbx_subcommand_options,
+)
 from contracts.guard_contract import ExtractedBbxCommand
 
 from .policy import RUNS_ROOT, absolute, expand_path
@@ -26,7 +28,7 @@ _ASSEMBLY_ENTRY = Path(__file__).resolve().parents[2] / "assembly" / "bbx_cli.py
 
 @dataclass(frozen=True)
 class BbxInvocation:
-    parsed: ExtractedBbxCommand
+    parsed: ExtractedBbxCommand | None
     entry_paths: tuple[str, ...]
     file_operands: tuple[str, ...]
     repo_operand: str
@@ -85,10 +87,7 @@ def _valid_args(subcommand: str, args: tuple[str, ...]) -> tuple[dict[str, str] 
     required = int(spec.repo) + sum(is_required for _, is_required in spec.positionals)
     if not required <= len(positionals) <= int(spec.repo) + len(spec.positionals):
         return None, []
-    groups = {opt.mutex_group for opt in spec.options if opt.mutex_group}
-    if any(opt.required and opt.flag not in options for opt in spec.options) or any(
-        sum(opt.flag in options for opt in spec.options if opt.mutex_group == group) != 1 for group in groups
-    ):
+    if validate_bbx_subcommand_options(subcommand, options, positionals=positionals):
         return None, []
     return options, positionals
 
@@ -132,11 +131,11 @@ def parse_invocation(segments: list[ShellCommand], cwd: str, home: Path) -> BbxI
         return BbxInvocation(parsed, entries, (), "", trusted, bool(segment.assignments))
     options, positionals = _valid_args(subcommand, argv[2:])
     if options is None:
-        return None
+        return BbxInvocation(None, entries, (), "", trusted, bool(segment.assignments))
     spec = BBX_SUBCOMMANDS[subcommand]
     has_repo = spec.repo or (spec.positionals and spec.positionals[0][0] == "repo")
     if has_repo and positionals and not positionals[0]:
-        return None
+        return BbxInvocation(None, entries, (), "", trusted, bool(segment.assignments))
     repo = positionals[0] if has_repo and positionals else ""
     repo_path = os.path.realpath(absolute(repo, cwd, home)) if repo else ""
     parsed = ExtractedBbxCommand(subcommand, MappingProxyType(options), tuple(positionals), repo_path)

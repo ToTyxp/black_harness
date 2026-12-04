@@ -15,12 +15,31 @@ from contracts.guard_contract import HostToolRequest, SessionIdentity, SubagentL
 from vocab.errors import BbxError
 from vocab.ids import parse_slice_id
 
-CREDENTIAL_ROOTS = ("~/.ssh", "~/.aws")
+CREDENTIAL_ROOTS = ("~/.ssh", "~/.aws", "~/.netrc")
 CODEX_SENSITIVE_PATHS = ("~/.codex/.env", "~/.codex/config.toml", "~/.codex/proxy-switcher-backups")
+WORKER_READONLY_ROOTS = ("~/.gemini/antigravity/brain",)
 
 _CREDENTIAL_NAMES = frozenset({"auth.json", ".netrc"})
 RUNS_ROOT = "~/.gemini-codex-runs"
-_WORKER_ROOTS = ("~/.codex/auth.json", "~/.gemini/antigravity", "~/.config/bbx-runtime", "~/.local/state/bbx", RUNS_ROOT + "/logs")
+_WORKER_ROOTS = (
+    "~/.codex/auth.json",
+    "~/.gemini/antigravity/daemon",
+    "~/.gemini/antigravity/persistent_terminals",
+    "~/.gemini/antigravity/conversations",
+    "~/.gemini/antigravity/plugin_data",
+    "~/.gemini/antigravity/sidecar_data",
+    "~/.gemini/antigravity/antigravity_state.pbtxt",
+    "~/.gemini/antigravity/jetski_state.pbtxt",
+    "~/.gemini/antigravity/conversation_summaries.db",
+    "~/.gemini/antigravity/conversation_summaries.db-shm",
+    "~/.gemini/antigravity/conversation_summaries.db-wal",
+    "~/.gemini/antigravity/agyhub_summaries_proto.pb",
+    "~/.gemini/antigravity/jetbox_summaries_proto.pb",
+    "~/.gemini/antigravity/installation_id",
+    "~/.config/bbx-runtime",
+    "~/.local/state/bbx",
+    RUNS_ROOT + "/logs",
+)
 
 _LOCK_PATH = r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s\]"']+)"""
 _LOCK = re.compile(
@@ -173,6 +192,10 @@ def worker_seatbelt_denied_paths(config_dir: Path | None = None, *, home: Path |
     return frozenset(form for path in paths for form in path_forms(expand_path(path, home)))
 
 
+def worker_readonly_paths(home: Path) -> frozenset[str]:
+    return frozenset(form for path in WORKER_READONLY_ROOTS for form in path_forms(expand_path(path, home)))
+
+
 @dataclass(frozen=True)
 class ProtectedPaths:
     """Check lexical paths and resolved aliases against the same monotonic roots."""
@@ -180,6 +203,7 @@ class ProtectedPaths:
     home: Path
     roots: frozenset[str]
     checkout: str = ""
+    readonly_roots: frozenset[str] = frozenset()
 
     @classmethod
     def for_host(cls, home: Path, *, coordinator: bool) -> ProtectedPaths:
@@ -190,18 +214,26 @@ class ProtectedPaths:
             )
         else:
             roots = worker_seatbelt_denied_paths(home=home)
-        return cls(home, roots)
+        return cls(home, roots, readonly_roots=worker_readonly_paths(home))
+
+    def is_readonly_allowed(self, raw: str) -> bool:
+        return any(contained(expand_path(raw, self.home), root) for root in self.readonly_roots)
 
     def touches(
         self,
         raw: str,
         *,
         include_ancestors: bool = False,
+        write: bool | None = None,
         git_admin: bool = False,
         patterns: bool = False,
     ) -> bool:
         direct = path_forms(raw)
-        roots = tuple(root.casefold() for root in self.roots)
+        # Ancestor checks imply write access unless the caller explicitly describes a read grant.
+        if write is None:
+            write = include_ancestors
+        denied_roots = self.roots | self.readonly_roots if write else self.roots
+        roots = tuple(root.casefold() for root in denied_roots)
         for path in direct | _parent_hops(raw) | _link_hops(raw):
             folded = path.casefold()
             parts = folded.split(os.sep)
