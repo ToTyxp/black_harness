@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -58,6 +59,7 @@ class StdioMcpTests(unittest.TestCase):
             '''import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -341,9 +343,13 @@ sys.exit(7 if "--stats" in argv else 0)
         entry = initial.parents[1] / "assembly" / "bbx_mcp.py"
         entry.parent.mkdir()
         entry.write_bytes(BRIDGE.read_bytes())
-        (initial.parents[1] / "contracts" / "cli_contract.py").write_bytes(
-            (REPO_ROOT / "contracts" / "cli_contract.py").read_bytes()
-        )
+        for package in ("vocab", "contracts"):
+            shutil.copytree(
+                REPO_ROOT / package,
+                initial.parents[1] / package,
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
         with mcp_session(entry, env) as session:
             for index, target in enumerate((initial, incompatible, compatible, initial), 1):
                 self.use_snapshot(target)
