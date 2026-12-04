@@ -660,15 +660,17 @@ class AssemblySmokeTests(unittest.TestCase):
         self.assertEqual(json.loads(sens_out)["decision"], "deny")
 
         # 4. Coordinator work is allowed and merge-main requires host confirmation.
+        repo = self.tmp / "work-repo"
+        repo.mkdir()
         _, batch_allow_out = self._run_hook(
             "PreToolUse",
             json.dumps({
-                "cwd": str(self.tmp),
+                "cwd": str(repo),
                 "lastUserInput": "Proceed",
                 "toolCall": {
                     "name": "run_command",
                     "args": {
-                        "commandLine": f"python3 -B {self.bbx_bin} work {self.tmp} --branch feat/x --goal g --slices '[]'"
+                        "commandLine": f"python3 -B {self.bbx_bin} work {repo} --branch feat/x --goal g --slices '[]'"
                     },
                 },
             }),
@@ -678,12 +680,12 @@ class AssemblySmokeTests(unittest.TestCase):
         ledger = FactLedger(self.log_dir)
         cursor = ledger.current_tail_cursor()
         for command, decision, action in (
-            (f"python3 -B {self.bbx_bin} merge-main {self.tmp} feat/x {'b'*40}", "ask", "pre_tool_ask"),
+            (f"python3 -B {self.bbx_bin} merge-main {repo} feat/x {'b'*40}", "ask", "pre_tool_ask"),
             ("git push", "force_ask", "pre_tool_force_ask"),
         ):
             with self.subTest(command=command):
                 code, out = self._run_hook("PreToolUse", json.dumps({
-                    "cwd": str(self.tmp),
+                    "cwd": str(repo),
                     "lastUserInput": "Proceed",
                     "toolCall": {"name": "run_command", "args": {"commandLine": command}},
                 }))
