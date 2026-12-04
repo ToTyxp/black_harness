@@ -25,6 +25,7 @@ from contracts.cli_contract import (
     subcommand_from_mcp_tool,
     validate_bbx_subcommand_options,
 )
+from contracts.runner_contract import VALID_REASONING_EFFORTS
 from contracts.worktree_contract import DEFAULT_HEAD_START_SEC, SliceSpec, WorktreeOccPort
 
 
@@ -139,13 +140,71 @@ class McpContractTests(unittest.TestCase):
             self.assertEqual(schema["type"], "object")
             self.assertLessEqual(set(schema["required"]), set(schema["properties"]))
         work = schemas["work"]["properties"]
-        self.assertEqual(work["slices"], {"type": "array", "items": {"type": "object"}})
+        string = {"type": "string"}
+        string_array = {"type": "array", "items": string}
         for name in ("allow", "protect", "context_refs"):
-            self.assertEqual(work[name], {"type": "array", "items": {"type": "string"}})
-        self.assertEqual(schemas["run"]["properties"]["findings"], work["slices"])
+            self.assertEqual(work[name], string_array)
+
+        slices = work["slices"]
+        self.assertEqual(slices["type"], "array")
+        slice_item = slices["items"]
+        self.assertEqual(slice_item["type"], "object")
+        self.assertEqual(slice_item["required"], ["slice_id"])
+        self.assertEqual(slice_item["anyOf"], [
+            {"required": ["intent", "scope"]},
+            {"required": ["spec"], "properties": {"spec": {"type": "object"}}},
+        ])
+        self.assertNotIn("additionalProperties", slice_item)
+        description = work["verify_cmd"]["description"]
+        self.assertEqual(work["verify_cmd"]["type"], "string")
+        for warning in (
+            "clean git-free temporary checkout", "no .git directory", "no .git/info/exclude", "no untracked .env",
+            "focused offline unit tests, contract tests, or syntax checks", "make check-fast", "repo_gates.py",
+        ):
+            with self.subTest(warning=warning):
+                self.assertIn(warning, description)
+
+        scope = {
+            "type": "object",
+            "required": ["allowed"],
+            "properties": {"allowed": string_array, "protected": string_array},
+        }
+        spec_properties = {
+            "intent": string,
+            "objective": string,
+            "verify_cmd": {"type": "string", "description": description},
+            "scope": scope,
+            "context_refs": string_array,
+            "acceptance": string_array,
+            "disambiguation": {"type": ["array", "string"], "items": string},
+            "effort": {"type": "string", "enum": list(VALID_REASONING_EFFORTS)},
+            "tradeoff_bias": string,
+        }
+        self.assertEqual(slice_item["properties"], {"slice_id": string, **spec_properties})
         patch = schemas["update-spec"]["properties"]["patch"]
-        self.assertEqual(patch["type"], "object")
-        self.assertEqual(set(patch["properties"]["scope"]["required"]), {"allowed", "protected"})
+        self.assertEqual(patch, {
+            "type": "object",
+            "properties": {**spec_properties, "scope": {**scope, "required": ["allowed", "protected"]}},
+        })
+        self.assertEqual(schemas["run"]["properties"]["findings"], {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["code", "summary", "action"],
+                "properties": {"code": string, "summary": string, "action": string},
+            },
+        })
+
+    def test_work_slice_shapes_round_trip(self):
+        spec = {"intent": "Implement", "scope": {"allowed": ["src/**"]}, "disambiguation": "Keep the public API"}
+        slices = [{"slice_id": "flat", **spec}, {"slice_id": "nested", "spec": spec}]
+        argv, payload = mcp_args_to_cli_argv("work", {
+            "repo": "/repo", "branch": "feat/test", "verify_cmd": "python3 -B -m unittest test_feature",
+            "slices": slices,
+        })
+        self.assertIsNone(payload)
+        options, _ = parse_bbx_subcommand_args(argv[0], argv[1:])
+        self.assertEqual(json.loads(options["--slices"]), slices)
 
     def test_normalize_lazy_and_eager_names(self):
         arguments = {"repo": "/repo", "branch": "feat/test", "verified_sha": "sha"}

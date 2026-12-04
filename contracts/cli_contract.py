@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
+from .runner_contract import VALID_REASONING_EFFORTS
+
 CLI_CONTRACT_VERSION = "10.2"
 
 
@@ -150,6 +152,11 @@ _JSON_ARRAY_ITEMS = {
 }
 _JSON_OPTIONS = (*_JSON_ARRAY_ITEMS, "--patch")
 _SCOPE_KEYS = ("allowed", "protected")
+_MCP_VERIFY_CMD_DESCRIPTION = (
+    "Runs in a clean git-free temporary checkout with no .git directory, no .git/info/exclude, "
+    "and no untracked .env. Use focused offline unit tests, contract tests, or syntax checks. "
+    "Avoid repo/Git gates such as make check-fast or repo_gates.py."
+)
 _MCP_INTEGER_OPTIONS = frozenset({"--race", "--expect-round", "--max-attempts"})
 _MCP_TOOL_DESCRIPTIONS = {
     "work": "Run one task or a batch of slices in isolated worktrees.",
@@ -429,21 +436,56 @@ def _mcp_option_key(flag: str) -> str:
     return flag[2:].replace("-", "_")
 
 
+def _slice_spec_properties(*, scope_required: Sequence[str]) -> dict[str, Any]:
+    return {
+        "intent": {"type": "string"},
+        "objective": {"type": "string"},
+        "verify_cmd": {"type": "string", "description": _MCP_VERIFY_CMD_DESCRIPTION},
+        "scope": {
+            "type": "object",
+            "required": list(scope_required),
+            "properties": {key: {"type": "array", "items": {"type": "string"}} for key in _SCOPE_KEYS},
+        },
+        "context_refs": {"type": "array", "items": {"type": "string"}},
+        "acceptance": {"type": "array", "items": {"type": "string"}},
+        "disambiguation": {"type": ["array", "string"], "items": {"type": "string"}},
+        "effort": {"type": "string", "enum": list(VALID_REASONING_EFFORTS)},
+        "tradeoff_bias": {"type": "string"},
+    }
+
+
 def _mcp_option_schema(opt: OptionSpec) -> dict[str, Any]:
     if not opt.takes_value:
         return {"type": "boolean"}
-    if opt.flag in _JSON_ARRAY_ITEMS:
-        item_type = "object" if _JSON_ARRAY_ITEMS[opt.flag] is dict else "string"
-        return {"type": "array", "items": {"type": item_type}}
-    if opt.flag == "--patch":
+    if opt.flag == "--slices":
         return {
-            "type": "object",
-            "properties": {"scope": {
+            "type": "array",
+            "items": {
                 "type": "object",
-                "required": list(_SCOPE_KEYS),
-                "properties": {key: {"type": "array", "items": {"type": "string"}} for key in _SCOPE_KEYS},
-            }},
+                "required": ["slice_id"],
+                "properties": {"slice_id": {"type": "string"}, **_slice_spec_properties(scope_required=("allowed",))},
+                "anyOf": [
+                    {"required": ["intent", "scope"]},
+                    {"required": ["spec"], "properties": {"spec": {"type": "object"}}},
+                ],
+            },
         }
+    if opt.flag == "--findings":
+        fields = ["code", "summary", "action"]
+        return {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": fields,
+                "properties": {field: {"type": "string"} for field in fields},
+            },
+        }
+    if opt.flag in _STRING_LIST_OPTIONS:
+        return {"type": "array", "items": {"type": "string"}}
+    if opt.flag == "--patch":
+        return {"type": "object", "properties": _slice_spec_properties(scope_required=_SCOPE_KEYS)}
+    if opt.flag == "--verify-cmd":
+        return {"type": "string", "description": _MCP_VERIFY_CMD_DESCRIPTION}
     schema: dict[str, Any] = {"type": "string"}
     if opt.flag in _MCP_INTEGER_OPTIONS:
         schema["type"] = ["string", "integer"]
