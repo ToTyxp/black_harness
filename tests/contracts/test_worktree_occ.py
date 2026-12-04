@@ -519,13 +519,240 @@ class WorktreeOccExam(unittest.TestCase):
         result = _verify.verify(self.repo, self.base, "printf 'no tests ran\\n'; exit 5")
         self.assertEqual(result["reason"], "VERIFY_NONZERO_EXIT")
 
-    def test_scope_folds_both_sides_without_allowing_root_wildcards(self):
+    def test_scope_allows_root_files_with_double_star_and_preserves_protection(self):
         check_path("src/cafe\u0301.py", {"allowed": ["SRC/CAFÉ.PY"], "protected": []})
         check_path("readme.md", {"allowed": ["README.md"], "protected": []})
+        scope = {"allowed": ["**"], "protected": ["README.md", "SRC/CAFÉ.PY"]}
+        for path in ("Makefile", "src/module.py"):
+            check_path(path, scope)
+        for path in ("readme.md", "src/cafe\u0301.py"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "Protected path"):
+                check_path(path, scope)
+        for path in (".GIT/config", "src/.git/config", ".task-tmp/receipt"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "Managed metadata"):
+                check_path(path, scope)
         with self.assertRaisesRegex(ValueError, "outside allowed"):
-            check_path("readme.md", {"allowed": ["*.md", "**"], "protected": []})
-        with self.assertRaisesRegex(ValueError, "Protected path"):
-            check_path("src/cafe\u0301.py", {"allowed": ["src/**"], "protected": ["SRC/CAFÉ.PY"]})
+            check_path("readme.md", {"allowed": ["*.md"], "protected": []})
+
+    def test_child_ref_prefixes_slugs_and_rejects_non_feature_refs(self):
+        for branch in ("delivery", "feat/delivery", "refs/heads/feat/delivery"):
+            with self.subTest(branch=branch):
+                self.assertEqual(_delivery.child_ref(branch), "refs/heads/feat/delivery")
+        for branch, code in (("main", "MAIN_BRANCH_DENY"), ("MAIN", "MAIN_BRANCH_DENY"),
+                             ("refs/heads/main", "MAIN_BRANCH_DENY"), ("HEAD", "BAD_BRANCH"),
+                             ("bugfix/x", "BAD_CHILD_BRANCH"), ("refs/heads/delivery", "BAD_CHILD_BRANCH")):
+            with self.subTest(branch=branch), self.assertRaises(BbxError) as err:
+                _delivery.child_ref(branch)
+            self.assertEqual(err.exception.code, code)
+
+    def test_work_lands_single_slice_and_reports_diff_and_assumptions(self):
+        session = self.root / "coordinator session"
+        session.mkdir()
+        (session / "transcript.jsonl").write_text("{}\n", encoding="utf-8")
+
+        def worker(request):
+            payload = parsed_prompt(request)
+            self.assertEqual(payload["agy_session_dir"], str(session))
+            guidance = payload["agy_session_dir_instructions"]
+            for phrase in ("plan artifacts", "scratch/", "transcript.jsonl", "read-only", "Never modify"):
+                self.assertIn(phrase, guidance)
+            self.assertEqual((request.model, request.effort), ("exam-model", "high"))
+            self.commit(request, destination="README.md")
+            return TurnResult(True, 0, worker_state="completed", assumptions=("README is new",))
+
+        engine = WorktreeOccEngine(worker)
+        result = engine.work(
+            self.repo, branch="delivery", goal="Write README", model="exam-model", effort="high",
+            agy_session_dir=str(session), slices=[{"slice_id": "readme", "intent": "Write README",
+                                                  "verify_cmd": "test -f README.md", "scope": {"allowed": ["**"]}}],
+        )
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["branch"], "feat/delivery")
+        self.assertEqual(result["target_ref"], "refs/heads/feat/delivery")
+        self.assertEqual(result["base_sha"], self.base)
+        child = Path(result["child_wt"])
+        self.assertEqual(result["head_sha"], _git.head(child))
+        self.assertEqual(result["landed_oid"], result["head_sha"])
+        self.assertEqual(result["changed_files"], ["README.md"])
+        self.assertIn("README.md", result["diff_stat"])
+        self.assertEqual(result["assumptions"], ["README is new"])
+        self.assertTrue(result["results"][0]["staged"])
+        self.assertEqual(result["land"]["mode"], "handoff")
+        self.assertEqual(_git.head(self.repo), self.base)
+        self.assertEqual(_delivery.diff_summary(self.repo, self.base, self.base),
+                         {"changed_files": [], "diff_stat": ""})
+
+    def test_work_dispatches_flat_and_nested_specs_with_defaults_and_overrides(self):
+        barrier = Barrier(3, timeout=8)
+        default = "test -f base.txt"
+        explicit = "test -f src/override.txt"
+        session = str(self.root / "session")
+        override_session = str(self.root / "override")
+        common = {"intent": "Write a file", "scope": {"allowed": ["src/**"]}}
+
+        def worker(request):
+            payload = parsed_prompt(request)
+            sid = payload["slice_id"]
+            expected = (explicit, override_session) if sid == "override" else (default, session)
+            self.assertEqual((payload["verify_cmd"], payload["agy_session_dir"]), expected)
+            barrier.wait()
+            self.commit(request)
+            return TurnResult(True, 0, worker_state="completed", assumptions=(sid,))
+
+        engine = WorktreeOccEngine(worker)
+        slices = [
+            {"slice_id": "flat", **common},
+            {"slice_id": "nested", "spec": {**common, "verify_cmd": "  ", "agy_session_dir": ""}},
+            {"slice_id": "override", "spec": {**common, "verify_cmd": explicit, "agy_session_dir": override_session}},
+        ]
+        result = engine.work(self.repo, branch="delivery", goal="Parallel work", slices=slices, head_start_sec=0,
+                             default_verify_cmd=default, agy_session_dir=session)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([row["slice_id"] for row in result["results"]], ["flat", "nested", "override"])
+        self.assertEqual(result["changed_files"], ["src/flat.txt", "src/nested.txt", "src/override.txt"])
+        self.assertEqual(result["assumptions"], ["flat", "nested", "override"])
+        self.assertEqual(result["coordinator_wakeups"], 3)
+        self.assertGreaterEqual(result["batch_wall_ms"], result["critical_path_ms"])
+        self.assertGreater(result["parallel_speedup_ratio"], 0)
+        self.assertEqual(slices[1]["spec"]["verify_cmd"], "  ")
+
+    def test_work_rejects_multislice_race_before_initializing(self):
+        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        with self.assertRaises(BbxError) as err:
+            engine.work(self.repo, branch="delivery", goal="Race", slices=[{"slice_id": "a"}, {"slice_id": "b"}],
+                        race=2)
+        self.assertEqual((err.exception.phase, err.exception.code, err.exception.exit_code),
+                         ("work", "INVALID_RACE_MODE", 2))
+        self.assertIsNone(_git.ref_oid(self.repo, "refs/heads/feat/delivery"))
+
+    def test_work_lands_single_slice_race_winner(self):
+        def worker(request):
+            self.commit(request)
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        result = engine.work(
+            self.repo, branch="delivery", goal="Race", race=2, default_verify_cmd="test -f base.txt",
+            slices=[{"slice_id": "race", "intent": "Write a file", "scope": {"allowed": ["src/**"]}}],
+        )
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(result["results"][0]["race_candidates"]), 2)
+        self.assertEqual(result["changed_files"], ["src/race.txt"])
+
+    def test_work_retry_reuses_staged_slices(self):
+        calls = []
+        retry = False
+
+        def worker(request):
+            sid = parsed_prompt(request)["slice_id"]
+            calls.append(sid)
+            if sid == "later" and not retry:
+                return TurnResult(False, 75, reason="TURN_INTERRUPTED")
+            self.commit(request)
+            return TurnResult(True, 0, worker_state="completed", assumptions=(sid,))
+
+        engine = WorktreeOccEngine(worker)
+        slices = [{"slice_id": sid, "intent": "Write a file", "scope": {"allowed": ["src/**"]}}
+                  for sid in ("ready", "later")]
+        options = dict(branch="delivery", goal="Retry", slices=slices, default_verify_cmd="test -f base.txt")
+        first = engine.work(self.repo, **options)
+        self.assertFalse(first["ok"], first)
+        self.assertEqual(first["failed_slices"], ["later"])
+        self.assertEqual(first["results"][1]["reason"], "TURN_INTERRUPTED")
+        self.assertEqual(_git.head(Path(first["child_wt"])), self.base)
+        first_oid = first["results"][0]["staged_oid"]
+        retry = True
+        result = engine.work(self.repo, run_id=first["run_id"], **options)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["child_wt"], first["child_wt"])
+        self.assertEqual(sorted(calls), ["later", "later", "ready"])
+        self.assertTrue(result["results"][0]["reused_staged"])
+        self.assertEqual(result["results"][0]["staged_oid"], first_oid)
+        self.assertEqual(result["assumptions"], ["ready", "later"])
+        self.assertEqual(result["coordinator_wakeups"], 1)
+
+    def test_work_reports_dirty_child_and_retries_landing_without_dispatch(self):
+        calls = []
+
+        def worker(request):
+            calls.append(self.commit(request))
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        child = Path(engine.child_create(self.repo, "delivery").child_wt)
+        dirty = child / "untracked.txt"
+        dirty.write_text("local change\n", encoding="utf-8")
+        options = dict(branch="delivery", goal="Land", run_id="dirty", default_verify_cmd="test -f base.txt",
+                       slices=[{"slice_id": "ready", "intent": "Write a file", "scope": {"allowed": ["src/**"]}}])
+        failed = engine.work(self.repo, **options)
+        self.assertFalse(failed["ok"], failed)
+        self.assertEqual((failed["phase"], failed["code"], failed["reason"]),
+                         ("land", "DIRTY_WORKTREE", "DIRTY_WORKTREE"))
+        self.assertEqual((failed["run_id"], failed["child_wt"], failed["error"]), ("dirty", str(child), str(child)))
+        self.assertTrue(failed["results"][0]["staged"])
+        self.assertEqual(_git.head(child), self.base)
+        dirty.unlink()
+        result = engine.work(self.repo, **options)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(calls, [result["landed_oid"]])
+        self.assertEqual(result["coordinator_wakeups"], 0)
+
+    def test_work_returns_partial_landing_for_conflicted_slice(self):
+        def worker(request):
+            self.commit(request, destination="src/shared.txt")
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        slices = [{"slice_id": sid, "intent": "Write shared file", "scope": {"allowed": ["src/**"]}}
+                  for sid in ("first", "second")]
+        result = engine.work(self.repo, branch="delivery", goal="Handoff", run_id="conflict", slices=slices,
+                             default_verify_cmd="test -f src/shared.txt")
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["run_id"], "conflict")
+        self.assertTrue(result["handoff"]["advanced"])
+        self.assertTrue(result["handoff"]["partial"])
+        self.assertEqual(result["handoff"]["conflicted_slices"], ["second"])
+        self.assertEqual((Path(result["child_wt"]) / "src/shared.txt").read_text(encoding="utf-8"), "first\n")
+
+    def test_reverify_auto_stage_resumes_interrupted_pending_stage(self):
+        turns = []
+
+        def worker(request):
+            turns.append(self.commit(request))
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        run = self.init(engine, "resume")
+        worker_wt = Path(run["slices"]["resume"]["wt_real"])
+        self.assertTrue(engine.run_slice(self.repo, "batch", "resume")["ok"])
+        staged_ref = _git.staged_ref("batch", "resume")
+        publish = _git.publish_ref
+
+        def interrupt(repo, ref, oid):
+            publish(repo, ref, oid)
+            if ref == staged_ref:
+                raise KeyboardInterrupt
+
+        with patch.object(_git, "publish_ref", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            engine.reverify_slice(self.repo, "batch", "resume", auto_stage=True, expect_round=1)
+        pending = engine.status(self.repo, "batch", "resume")["run"]["slices"]["resume"]
+        self.assertEqual(pending["pending_stage"], turns[0])
+        self.assertIsNone(pending["staged_oid"])
+        self.assertEqual(_git.ref_oid(self.repo, staged_ref), turns[0])
+        with self.verifier() as verify:
+            result = engine.reverify_slice(self.repo, "batch", "resume", auto_stage=True, expect_round=1)
+            verify.assert_not_called()
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["staged"])
+        self.assertTrue(result["resumed_pending_stage"])
+        self.assertEqual((result["staged_oid"], result["staged_ref"], result["round_id"]), (turns[0], staged_ref, "r2"))
+        recovered = engine.status(self.repo, "batch", "resume")["run"]["slices"]["resume"]
+        self.assertIsNone(recovered["pending_stage"])
+        self.assertEqual(recovered["staged_oid"], turns[0])
+        self.assertEqual(len(recovered["rounds"]), 2)
+        self.assertFalse(worker_wt.exists())
+        self.assertEqual(len(turns), 1)
+        self.assertEqual(engine.land_batch(self.repo, "batch")["landed_oid"], turns[0])
 
     def test_rebase_target_recovers_with_loose_and_packed_objects_in_same_session(self):
         for mode, file_count in (("loose", 1), ("pack", 120)):

@@ -49,6 +49,12 @@ def spec(raw):
             if effort not in VALID_REASONING_EFFORTS:
                 raise ValueError(f"Invalid reasoning effort: {effort}")
             normalized["effort"] = effort
+        agy_session_dir = raw.get("agy_session_dir")
+        if agy_session_dir is not None:
+            if not isinstance(agy_session_dir, str):
+                raise ValueError("agy_session_dir must be a string")
+            if agy_session_dir.strip():
+                normalized["agy_session_dir"] = agy_session_dir
         for key in ("context_refs", "acceptance", "disambiguation"):
             values = raw.get(key, ())
             if key == "disambiguation" and isinstance(values, str):
@@ -117,6 +123,11 @@ def _prompt(run, item, attempt, note, findings):
         "base_sha": attempt["base_sha"], "goal": run["goal"], "expected_head_sha": attempt["expected_head_sha"],
         "spec_version": attempt["spec_version"], **attempt["spec"], "findings": findings or "", "note": note,
     }
+    if "agy_session_dir" in payload:
+        payload["agy_session_dir_instructions"] = (
+            "agy_session_dir holds the coordinator's plan artifacts, scratch/, and transcript.jsonl. "
+            "Use it for read-only reference. Never modify the directory or its contents."
+        )
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
@@ -341,6 +352,9 @@ class SliceRounds:
             item = item_for(state.run(run_id), sid)
             if item.get("pending_race"):
                 return self._finish_race(repo, state, run_id, sid)
+            if reverify and auto_stage and item.get("pending_stage") and not item.get("staged_oid"):
+                staged = self.stage(repo, state, run_id, sid, cleanup=True)
+                return {**latest(item), **staged, "resumed_pending_stage": True}
             if rebase_target:
                 rebase_note = self._rebase(repo, state, run_id, sid, expect_round, continuation)
                 note = "\n".join(filter(None, (note, rebase_note)))
@@ -523,7 +537,7 @@ class SliceRounds:
             state.save_run(run)
             return result
 
-    def stage(self, repo, state, run_id, sid, *, recovering_race=False):
+    def stage(self, repo, state, run_id, sid, *, recovering_race=False, cleanup=False):
         # The caller holds the slice lock. The pending record survives a crash between ref and state writes.
         with state.run_lock(run_id):
             run = state.run(run_id)
@@ -561,5 +575,8 @@ class SliceRounds:
                 staged = pending
             if run["landed"] is None and g.ref_oid(repo, ref) != staged:
                 raise BbxError("stage", "STAGE_SHA_MISMATCH", ref)
-            return {"ok": True, "run_id": run_id, "slice_id": sid, "staged": True, "staged_oid": staged,
-                    "staged_ref": ref, "round_id": item["staged_round_id"]}
+            result = {"ok": True, "run_id": run_id, "slice_id": sid, "staged": True, "staged_oid": staged,
+                      "staged_ref": ref, "round_id": item["staged_round_id"]}
+        if cleanup and (warning := clones.cleanup_staged_worker(item, run_id, sid, self.fence)):
+            result["warnings"] = [warning]
+        return result

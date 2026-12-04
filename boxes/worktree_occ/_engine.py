@@ -2,14 +2,16 @@
 
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
+from dataclasses import asdict
 from math import isfinite
 from pathlib import Path
-import shutil
 from time import monotonic
 from typing import Optional
 from uuid import uuid4
 
-from contracts.worktree_contract import DEFAULT_HEAD_START_SEC, ChildWorktreeInfo, GitFenceCallable, WorkerTurnCallable
+from contracts.worktree_contract import (
+    DEFAULT_HEAD_START_SEC, ChildWorktreeInfo, GitFenceCallable, SliceSpec, WorkerTurnCallable,
+)
 from vocab import BbxError, parse_run_id, parse_slice_id
 
 from . import _clones as clones, _delivery as delivery, _git as g
@@ -21,34 +23,45 @@ def _ids(run_id, slice_id):
     return parse_run_id(run_id, phase="worktree"), parse_slice_id(slice_id, phase="worktree")
 
 
-def _rmtree_worker(wt: Path) -> None:
-    task_tmp = wt / ".task-tmp"
-    if task_tmp.is_dir() and not task_tmp.is_symlink():
-        task_tmp.chmod(0o700)
-        for entry in task_tmp.rglob("*"):
-            if not entry.is_symlink():
-                entry.chmod(0o700 if entry.is_dir() else 0o600)
-    shutil.rmtree(wt)
+def _slice_input(raw):
+    if not isinstance(raw, Mapping):
+        raise BbxError("batch-init", "INVALID_SLICE", "Expected a slice object")
+    sid = parse_slice_id(raw.get("slice_id"), phase="batch-init")
+    flat = {key: value for key, value in raw.items() if key != "slice_id"}
+    if "spec" in flat and len(flat) != 1:
+        raise BbxError("batch-init", "AMBIGUOUS_SPEC", sid)
+    return sid, flat.get("spec", flat)
 
 
 def _manifest(repo, slices, run_id):
     manifest = {}
     seen = set()
     for raw in slices:
-        if not isinstance(raw, Mapping):
-            raise BbxError("batch-init", "INVALID_SLICE", "Expected a slice object")
-        sid = parse_slice_id(raw.get("slice_id"), phase="batch-init")
+        sid, value = _slice_input(raw)
         if sid.casefold() in seen:
             raise BbxError("batch-init", "DUPLICATE_SLICE", sid)
         g.git(repo, "check-ref-format", f"refs/heads/work/{run_id}/{sid}")
-        flat = {key: value for key, value in raw.items() if key != "slice_id"}
-        if "spec" in flat and len(flat) != 1:
-            raise BbxError("batch-init", "AMBIGUOUS_SPEC", sid)
-        manifest[sid] = spec(flat.get("spec", flat))
+        manifest[sid] = spec(value)
         seen.add(sid.casefold())
     if not manifest:
         raise BbxError("batch-init", "INVALID_SLICES", "Expected at least one slice")
     return manifest
+
+
+def _work_slices(slices, default_verify_cmd, agy_session_dir):
+    normalized = []
+    for raw in slices:
+        sid, value = _slice_input(raw)
+        if isinstance(value, SliceSpec):
+            value = asdict(value)
+        if isinstance(value, Mapping):
+            value = dict(value)
+            for key, default in (("verify_cmd", default_verify_cmd), ("agy_session_dir", agy_session_dir)):
+                current = value.get(key)
+                if default is not None and (current is None or isinstance(current, str) and not current.strip()):
+                    value[key] = default
+        normalized.append({"slice_id": sid, "spec": value})
+    return normalized
 
 
 class WorktreeOccEngine:
@@ -60,6 +73,53 @@ class WorktreeOccEngine:
         self._rounds = SliceRounds(worker_turn, git_fence)
         self._fence = git_fence
         self._hooks = hooks
+
+    def work(self, repo: Path, *, branch: str, goal: str, slices, run_id=None, model=None, effort=None,
+             max_attempts=2, head_start_sec=DEFAULT_HEAD_START_SEC, race=1, default_verify_cmd=None,
+             agy_session_dir=None):
+        if type(race) is int and len(slices) > 1 and race > 1:
+            raise BbxError("work", "INVALID_RACE_MODE", "Multi-slice work does not support --race > 1", exit_code=2)
+        if type(race) is not int or not 1 <= race <= 3:
+            raise BbxError("race", "INVALID_RACE", "Expected 1 to 3 candidates")
+        initialized = self.batch_init(repo, branch=branch, goal=goal, run_id=run_id,
+                                      slices=_work_slices(slices, default_verify_cmd, agy_session_dir))
+        run_id, run = initialized["run_id"], initialized["run"]
+        planned = run["planned_slices"]
+        remaining = [sid for sid in planned if not run["slices"][sid]["staged_oid"]]
+        batch = self._run_batch(repo, run_id, remaining, model=model, effort=effort, auto_stage=True,
+                                max_attempts=max_attempts, head_start_sec=head_start_sec, race=race)
+        results = {row["slice_id"]: row for row in batch.pop("results")}
+        for sid in planned:
+            if sid not in results:
+                item = run["slices"][sid]
+                attempt = next(row for row in item["rounds"] if row["round_id"] == item["staged_round_id"])
+                results[sid] = {**attempt, "ok": True, "run_id": run_id, "slice_id": sid, "staged": True,
+                                "staged_oid": item["staged_oid"], "staged_ref": g.staged_ref(run_id, sid),
+                                "reused_staged": True}
+        run = self.status(repo, run_id)["run"]
+        base_sha, target_ref = run["base_sha"], run["target_ref"]
+        receipt = {**batch, "ok": False, "child_wt": run["child_wt"],
+                   "branch": target_ref.removeprefix("refs/heads/"), "target_ref": target_ref,
+                   "base_sha": base_sha, "results": [results[sid] for sid in planned]}
+        failed = [sid for sid in planned if not run["slices"][sid]["staged_oid"]]
+        if failed:
+            return {**receipt, "failed_slices": failed}
+        try:
+            landed = self.land_batch(repo, run_id, handoff=True)
+        except BbxError as exc:
+            return {**receipt, "phase": exc.phase, "code": exc.code, "reason": exc.code, "error": str(exc)}
+        if not landed["advanced"] or landed.get("partial") or landed.get("conflicted_slices"):
+            return {**receipt, "handoff": landed}
+        head_sha = landed["landed_oid"]
+        assumptions = []
+        for sid in planned:
+            item = run["slices"][sid]
+            worker = next((row["turn"] for row in reversed(item["rounds"])
+                           if row.get("pinned_oid") == item["staged_oid"] and row.get("dispatch_kind") != "reverify"
+                           and row.get("turn", {}).get("worker_state") == "completed" and row["turn"]["ok"]), {})
+            assumptions.extend(worker.get("assumptions", ()))
+        return {**receipt, "ok": True, "head_sha": head_sha, "landed_oid": head_sha, "land": landed,
+                "assumptions": assumptions, **delivery.diff_summary(repo, base_sha, head_sha)}
 
     def child_create(self, repo: Path, branch: str) -> ChildWorktreeInfo:
         repo, state = g.repository(repo)
@@ -128,10 +188,14 @@ class WorktreeOccEngine:
 
     def run_batch(self, repo: Path, run_id: str, *, model=None, effort=None, auto_stage=False, max_attempts=2,
                   head_start_sec=DEFAULT_HEAD_START_SEC):
-        start = monotonic()
         run_id = parse_run_id(run_id, phase="run-batch")
         repo, state = g.repository(repo)
         planned = state.run(run_id)["planned_slices"]
+        return self._run_batch(repo, run_id, planned, model=model, effort=effort, auto_stage=auto_stage,
+                               max_attempts=max_attempts, head_start_sec=head_start_sec)
+
+    def _run_batch(self, repo, run_id, planned, *, model, effort, auto_stage, max_attempts, head_start_sec, race=1):
+        start = monotonic()
         if (not isinstance(head_start_sec, (int, float)) or not isfinite(head_start_sec) or head_start_sec < 0):
             raise BbxError("run-batch", "INVALID_HEAD_START", "Expected a finite nonnegative number of seconds")
 
@@ -139,32 +203,37 @@ class WorktreeOccEngine:
             started = monotonic()
             try:
                 receipt = self.run_slice(repo, run_id, sid, model=model, effort=effort, auto_stage=auto_stage,
-                                         max_attempts=max_attempts)
+                                         max_attempts=max_attempts, race=race)
             except BbxError as exc:
                 receipt = {**exc.to_payload(), "run_id": run_id, "slice_id": sid, "reason": exc.code}
             return receipt, monotonic() - started
 
         wakeups = 0
         outcome = {}
-        with ThreadPoolExecutor(max_workers=len(planned)) as pool:
-            futures = {pool.submit(dispatch, planned[0]): planned[0]}
-            if len(planned) > 1 and head_start_sec:
-                wait(futures, timeout=head_start_sec)
-                wakeups += 1
-            futures.update((pool.submit(dispatch, sid), sid) for sid in planned[1:])
-            for future in as_completed(futures):
-                outcome[futures[future]] = future.result()
-                wakeups += 1
-        results, durations = zip(*(outcome[sid] for sid in planned))
+        if planned and race > 1:
+            outcome[planned[0]] = dispatch(planned[0])
+            wakeups = 1
+        elif planned:
+            with ThreadPoolExecutor(max_workers=len(planned)) as pool:
+                futures = {pool.submit(dispatch, planned[0]): planned[0]}
+                if len(planned) > 1 and head_start_sec:
+                    wait(futures, timeout=head_start_sec)
+                    wakeups += 1
+                futures.update((pool.submit(dispatch, sid), sid) for sid in planned[1:])
+                for future in as_completed(futures):
+                    outcome[futures[future]] = future.result()
+                    wakeups += 1
+        results = [outcome[sid][0] for sid in planned]
+        durations = [outcome[sid][1] for sid in planned]
         wall = monotonic() - start
         wall_ms = max(0, round(wall * 1000))
-        crit_ms = max(0, round(max(durations) * 1000))
-        speedup = round(max(0.0, sum(durations)) / wall, 3) if wall_ms > 0 and wall > 0 else 1.0
+        crit_ms = max(0, round(max(durations, default=0) * 1000))
+        speedup = round(max(0.0, sum(durations)) / wall, 3) if durations and wall_ms > 0 and wall > 0 else 1.0
         breakers = [result for result in results if
                     "loop_breaker" in result.get("reason", "").lower()
                     or result.get("turn", {}).get("metrics", {}).get("loop_breaker")
                     or result.get("turn", {}).get("metrics", {}).get("loop_breakers_tripped")]
-        return {"ok": all(result["ok"] for result in results), "run_id": run_id, "results": list(results),
+        return {"ok": all(result["ok"] for result in results), "run_id": run_id, "results": results,
                 "batch_wall_ms": wall_ms, "critical_path_ms": crit_ms,
                 "parallel_speedup_ratio": speedup, "coordinator_wakeups": wakeups,
                 "auto_healed_slices": sum(bool(result.get("auto_healed") and result["ok"]) for result in results),
@@ -197,12 +266,7 @@ class WorktreeOccEngine:
         run_id, slice_id = _ids(run_id, slice_id)
         repo, state = g.repository(repo)
         with state.slice_lock(run_id, slice_id):
-            result = self._rounds.stage(repo, state, run_id, slice_id)
-            if cleanup:
-                warning = self._cleanup_worker(state.run(run_id), slice_id)
-                if warning:
-                    result["warnings"] = [warning]
-            return result
+            return self._rounds.stage(repo, state, run_id, slice_id, cleanup=cleanup)
 
     def recast_slice(self, repo: Path, run_id: str, slice_id: str, *, reason=""):
         run_id, slice_id = _ids(run_id, slice_id)
@@ -246,7 +310,8 @@ class WorktreeOccEngine:
             for sid in result["slice_heads"]:
                 try:
                     with state.slice_lock(run_id, sid):
-                        if warning := self._cleanup_worker(state.run(run_id), sid):
+                        item = state.run(run_id)["slices"][sid]
+                        if warning := clones.cleanup_staged_worker(item, run_id, sid, self._fence):
                             warnings.append(warning)
                 except BbxError as exc:
                     warnings.append(exc.to_payload())
@@ -281,20 +346,6 @@ class WorktreeOccEngine:
                     path.resolve(strict=True) == expected and expected.is_dir() and not expected.is_symlink())
         except (BbxError, OSError, RuntimeError, TypeError):
             return False
-
-    def _cleanup_worker(self, run, sid):
-        item = run["slices"][sid]
-        wt = Path(item["wt_real"])
-        try:
-            if not wt.exists():
-                return None
-            staged = item["staged_oid"]
-            if not staged or not clones.reclaimable(wt, run["run_id"], sid, self._fence, expected=staged):
-                raise BbxError("cleanup", "UNPRESERVED_WORKTREE", str(wt))
-            _rmtree_worker(wt)
-        except (BbxError, OSError) as exc:
-            return {"slice_id": sid, "detail": str(exc)}
-        return None
 
     def gc(self, repo: Path, *, apply=False):
         repo, state = g.repository(repo)
@@ -334,7 +385,7 @@ class WorktreeOccEngine:
             )
             inventory["clones"].append({"wt_real": str(wt), "reclaimable": reclaimable})
             if apply and reclaimable:
-                _rmtree_worker(wt)
+                clones.remove_worker(wt)
                 inventory["removed_clones"].append(str(wt))
         refs = [(g.staged_ref(run_id, sid), item["staged_oid"], disposed and stable),
                 (g.imported_ref(run_id, sid), item["head_sha"], disposed and stable)]

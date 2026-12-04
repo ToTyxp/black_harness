@@ -15,10 +15,21 @@ from .hooks.rules import check_changes, fold
 
 
 def child_ref(branch):
+    if isinstance(branch, str) and "/" not in branch and branch.casefold() != "main" and branch != "HEAD":
+        branch = f"feat/{branch}"
     target = parse_branch_ref(branch, phase="child")
     if not target.startswith("refs/heads/feat/"):
         raise BbxError("child", "BAD_CHILD_BRANCH", "Child branches use feat/*")
     return target
+
+
+def diff_summary(repo, base_sha, head_sha):
+    if base_sha == head_sha:
+        return {"changed_files": [], "diff_stat": ""}
+    names = g.output(repo, "diff", "--no-ext-diff", "--name-only", "-z", base_sha, head_sha, "--")
+    stat = g.line(repo, "diff", "--no-ext-diff", "--stat", base_sha, head_sha, "--")
+    return {"changed_files": [os.fsdecode(path) for path in names.removesuffix(b"\0").split(b"\0") if path],
+            "diff_stat": stat}
 
 
 def _instance_path(state, target, *, create=False):

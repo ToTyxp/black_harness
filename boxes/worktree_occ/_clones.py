@@ -176,6 +176,30 @@ def reclaimable(worker, run_id, sid, fence, *, expected=None):
                for oid, symref, ref in (row.split(" ", 2) for row in refs))
 
 
+def remove_worker(wt: Path) -> None:
+    task_tmp = wt / ".task-tmp"
+    if task_tmp.is_dir() and not task_tmp.is_symlink():
+        task_tmp.chmod(0o700)
+        for entry in task_tmp.rglob("*"):
+            if not entry.is_symlink():
+                entry.chmod(0o700 if entry.is_dir() else 0o600)
+    shutil.rmtree(wt)
+
+
+def cleanup_staged_worker(item, run_id, sid, fence):
+    wt = Path(item["wt_real"])
+    try:
+        if not wt.exists():
+            return None
+        staged = item["staged_oid"]
+        if not staged or not reclaimable(wt, run_id, sid, fence, expected=staged):
+            raise BbxError("cleanup", "UNPRESERVED_WORKTREE", str(wt))
+        remove_worker(wt)
+    except (BbxError, OSError) as exc:
+        return {"slice_id": sid, "detail": str(exc)}
+    return None
+
+
 def changes(repo, parent, commit):
     return list(raw_changes(g.output(repo, "diff-tree", "-r", "--raw", "--no-commit-id", "--no-abbrev",
                                      "-z", *_DIFF, parent, commit)))

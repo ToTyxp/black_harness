@@ -53,10 +53,10 @@ def check_path(path, scope):
         raise ValueError(f"Managed metadata cannot be committed: {path}")
     if any(matches(fold(path), fold(pattern)) for pattern in scope["protected"]):
         raise ValueError(f"Protected path: {path}")
-    allowed = scope["allowed"]
+    allowed = [fold(pattern) for pattern in scope["allowed"]]
     folded = fold(path)
-    if not (any(folded == fold(pattern) for pattern in allowed)
-            or "/" in path and any(matches(folded, fold(pattern)) for pattern in allowed)):
+    if not ("**" in allowed or folded in allowed
+            or "/" in path and any(matches(folded, pattern) for pattern in allowed)):
         raise ValueError(f"Path outside allowed scope: {path}")
 
 
