@@ -6,9 +6,12 @@ import os
 from pathlib import Path
 import signal
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic, sleep
 import unittest
+from unittest.mock import Mock, patch
 
+from assembly import bbx_mcp
 from contracts.cli_contract import CLI_CONTRACT_VERSION
 from tests.assembly.fixtures import mcp_session
 
@@ -16,16 +19,33 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 BRIDGE = REPO_ROOT / "assembly" / "bbx_mcp.py"
 
 
+class BridgeShutdownTests(unittest.TestCase):
+    def test_worker_joins_share_one_grace_deadline(self):
+        bridge = bbx_mcp._Bridge()
+        now = 100.0
+        waits = []
+        cancellations = [Event(), Event()]
+
+        def join(timeout):
+            nonlocal now
+            self.assertTrue(all(event.is_set() for event in cancellations))
+            waits.append(timeout)
+            now += timeout
+
+        for request_id, cancelled in enumerate(cancellations):
+            bridge._active[(int, request_id)] = cancelled
+            bridge._workers.add(Mock(join=join))
+        with patch.object(bbx_mcp, "monotonic", side_effect=lambda: now):
+            bridge.finish()
+        self.assertEqual(waits, [5, 0])
+
+
 class StdioMcpTests(unittest.TestCase):
     def setUp(self):
         scratch = TemporaryDirectory(prefix="bbx-mcp-")
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name).resolve()
-        self.env = {**os.environ}
-        self.marker = self.root / "pid"
-        self.grandchild = self.root / "grandchild"
-        self.env["BBX_TEST_PID_FILE"] = str(self.marker)
-        self.env["BBX_TEST_GRANDCHILD_FILE"] = str(self.grandchild)
+        self.env = {**os.environ, "BBX_TEST_MARKERS": str(self.root)}
         self.releases = self.root / "custom-releases"
 
     def fake_runtime(self, tag, *, version=CLI_CONTRACT_VERSION):
@@ -44,20 +64,26 @@ import sys
 import time
 
 argv = sys.argv[1:]
-if "--prompt-text=long" in argv or "--prompt-text=long-stubborn" in argv:
-    if "--prompt-text=long-stubborn" in argv:
+prompt = next((arg.removeprefix("--prompt-text=") for arg in argv if arg.startswith("--prompt-text=")), "")
+markers = Path(os.environ["BBX_TEST_MARKERS"])
+if prompt.startswith("long"):
+    if prompt.startswith("long-stubborn"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     subprocess.Popen([sys.executable, "-B", "-c", """
-import fcntl, os, signal, time
+import fcntl, os, signal, sys, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
-with open(os.environ['BBX_TEST_GRANDCHILD_FILE'], 'w') as marker:
+with open(sys.argv[1], 'w') as marker:
     fcntl.flock(marker, fcntl.LOCK_EX)
     marker.write(str(os.getpid()))
     marker.flush()
     time.sleep(60)
-"""])
-    Path(os.environ["BBX_TEST_PID_FILE"]).write_text(str(os.getpid()))
-    time.sleep(60)
+""", str(markers / f"{prompt}.grandchild")])
+if prompt.startswith(("hold-", "long")):
+    (markers / f"{prompt}.pid").write_text(str(os.getpid()))
+    release = markers / f"{prompt}.release"
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline and not release.exists():
+        time.sleep(0.02)
 if "--prompt-text=huge" in argv:
     sys.stdout.write("x" * 1_200_000)
     sys.stderr.write("y" * 1_200_000)
@@ -74,18 +100,23 @@ sys.exit(7 if "--stats" in argv else 0)
         next_link.symlink_to(target.parents[2], target_is_directory=True)
         next_link.replace(self.releases / "current")
 
-    def wait_for_processes(self):
+    def wait_for_pid(self, filename):
+        marker = self.root / filename
         deadline = monotonic() + 4
         while monotonic() < deadline:
             try:
-                pids = [int(file.read_text(encoding="utf-8")) for file in (self.marker, self.grandchild)]
+                pid = int(marker.read_text(encoding="utf-8"))
             except (FileNotFoundError, ValueError):
                 sleep(0.02)
                 continue
-            for pid in pids:
-                self.addCleanup(self.kill_if_running, pid)
-            return pids[0]
-        self.fail("The CLI and grandchild did not start")
+            self.addCleanup(self.kill_if_running, pid)
+            return pid
+        self.fail(f"The runtime did not write {filename}")
+
+    def wait_for_processes(self, prompt):
+        pid = self.wait_for_pid(f"{prompt}.pid")
+        self.wait_for_pid(f"{prompt}.grandchild")
+        return pid
 
     @staticmethod
     def kill_if_running(pid):
@@ -94,12 +125,12 @@ sys.exit(7 if "--stats" in argv else 0)
         except ProcessLookupError:
             pass
 
-    def assert_processes_stopped(self, pid):
+    def assert_processes_stopped(self, pid, prompt):
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
         # The exit releases the lock even if the grandchild still awaits reaping.
         deadline = monotonic() + 1
-        with self.grandchild.open() as marker:
+        with (self.root / f"{prompt}.grandchild").open() as marker:
             while True:
                 try:
                     fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -149,38 +180,90 @@ sys.exit(7 if "--stats" in argv else 0)
             self.assertTrue(result["isError"])
             self.assertEqual(json.loads(result["content"][0]["text"])["exit_code"], 7)
 
-    def test_ping_busy_cancellation_and_slot_reuse(self):
+    def test_overlapping_calls_succeed_with_distinct_typed_ids(self):
+        target = self.fake_runtime("a")
+        calls = [(1, "hold-int"), (1.0, "hold-float"), ("1", "hold-string")]
+        with mcp_session(BRIDGE, {**self.env, "BBX_RUNTIME_BIN": str(target)}) as session:
+            for request_id, prompt in calls:
+                session.call("bbx_exec", request_id, repo=str(self.root), prompt_text=prompt)
+            for _, prompt in calls:
+                self.wait_for_pid(f"{prompt}.pid")
+            for _, prompt in calls:
+                (self.root / f"{prompt}.release").touch()
+
+            pending = {(type(request_id), request_id): prompt for request_id, prompt in calls}
+            for _ in calls:
+                response = session.receive()
+                request_id = response["id"]
+                prompt = pending.pop((type(request_id), request_id))
+                self.assertFalse(response["result"]["isError"])
+                payload = json.loads(response["result"]["content"][0]["text"])
+                self.assertIn(f"--prompt-text={prompt}", payload["argv"])
+
+    def test_duplicate_active_id_is_rejected_and_can_be_reused(self):
+        target = self.fake_runtime("a")
+        with mcp_session(BRIDGE, {**self.env, "BBX_RUNTIME_BIN": str(target)}) as session:
+            session.call("bbx_exec", "same", repo=str(self.root), prompt_text="hold-original")
+            self.wait_for_pid("hold-original.pid")
+
+            session.call("bbx_status", "same")
+            duplicate = session.receive(timeout=2)
+            self.assertEqual(duplicate["id"], "same")
+            self.assertTrue(duplicate["result"]["isError"])
+            self.assertIn("already active", duplicate["result"]["content"][0]["text"])
+
+            (self.root / "hold-original.release").touch()
+            original = session.receive()
+            self.assertEqual(original["id"], "same")
+            self.assertFalse(original["result"]["isError"])
+            self.assertIn("--prompt-text=hold-original", original["result"]["content"][0]["text"])
+            session.call("bbx_status", "same")
+            reused = session.receive()
+            self.assertEqual(reused["id"], "same")
+            self.assertFalse(reused["result"]["isError"])
+
+    def test_ping_and_targeted_cancellation_during_overlapping_calls(self):
         target = self.fake_runtime("a")
         env = {**self.env, "BBX_RUNTIME_BIN": str(target)}
         with mcp_session(BRIDGE, env) as session:
-            session.call("bbx_exec", "long", repo=str(self.root), prompt_text="long")
-            pid = self.wait_for_processes()
+            session.call("bbx_exec", 1, repo=str(self.root), prompt_text="hold-other")
+            session.call("bbx_exec", 1.0, repo=str(self.root), prompt_text="long")
+            self.wait_for_pid("hold-other.pid")
+            pid = self.wait_for_processes("long")
+            session.send("notifications/cancelled", requestId=[])
             session.send("notifications/cancelled", requestId="different")
             session.send("tools/list", request_id="list")
             self.assertEqual(session.receive(timeout=2)["id"], "list")
             session.send("ping", request_id="ping")
             self.assertEqual(session.receive(timeout=2), {"jsonrpc": "2.0", "id": "ping", "result": {}})
-            session.call("bbx_status", "busy")
-            busy = session.receive(timeout=2)
-            self.assertEqual(busy["id"], "busy")
-            self.assertTrue(busy["result"]["isError"])
-            session.send("notifications/cancelled", requestId="long")
+            session.send("notifications/cancelled", requestId=1.0)
             done = session.receive(timeout=5)
-            self.assertEqual(done["id"], "long")
+            self.assertIs(type(done["id"]), float)
+            self.assertEqual(done["id"], 1.0)
             self.assertTrue(done["result"]["isError"])
             self.assertIn("cancelled", done["result"]["content"][0]["text"])
-            self.assert_processes_stopped(pid)
-            session.call("bbx_status", "next")
-            self.assertFalse(session.receive()["result"]["isError"])
+            self.assert_processes_stopped(pid, "long")
+            (self.root / "hold-other.release").touch()
+            other = session.receive()
+            self.assertIs(type(other["id"]), int)
+            self.assertEqual(other["id"], 1)
+            self.assertFalse(other["result"]["isError"])
 
-    def test_stdin_eof_cancels_active_call_and_terminates_process_group(self):
+    def test_stdin_eof_cancels_all_active_calls_and_terminates_process_groups(self):
         target = self.fake_runtime("a")
+        calls = {1: "long-stubborn-one", 2: "long-stubborn-two"}
         with mcp_session(BRIDGE, {**self.env, "BBX_RUNTIME_BIN": str(target)}) as session:
-            session.call("bbx_exec", repo=str(self.root), prompt_text="long-stubborn")
-            pid = self.wait_for_processes()
+            for request_id, prompt in calls.items():
+                session.call("bbx_exec", request_id, repo=str(self.root), prompt_text=prompt)
+            pids = {prompt: self.wait_for_processes(prompt) for prompt in calls.values()}
             session.proc.stdin.close()
             self.assertEqual(session.proc.wait(timeout=5), 0)
-            self.assert_processes_stopped(pid)
+            for _ in range(len(calls)):
+                response = session.receive(timeout=1)
+                self.assertTrue(response["result"]["isError"])
+                self.assertIn("cancelled", response["result"]["content"][0]["text"])
+                prompt = calls.pop(response["id"])
+                self.assert_processes_stopped(pids[prompt], prompt)
 
     def test_expired_call_terminates_child_and_releases_slot(self):
         target = self.fake_runtime("a")
@@ -193,11 +276,11 @@ sys.exit(7 if "--stats" in argv else 0)
         )
         with mcp_session(entry, {**self.env, "BBX_RUNTIME_BIN": str(target)}) as session:
             session.call("bbx_exec", repo=str(self.root), prompt_text="long")
-            pid = self.wait_for_processes()
+            pid = self.wait_for_processes("long")
             result = session.receive(timeout=6)["result"]
             self.assertTrue(result["isError"])
             self.assertIn("timed out", result["content"][0]["text"])
-            self.assert_processes_stopped(pid)
+            self.assert_processes_stopped(pid, "long")
             session.call("bbx_status", 2)
             self.assertFalse(session.receive()["result"]["isError"])
 

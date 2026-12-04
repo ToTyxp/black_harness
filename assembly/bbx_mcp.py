@@ -16,7 +16,7 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryFile
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, current_thread
 from time import monotonic, sleep
 from typing import Any, Callable, Iterator
 
@@ -29,6 +29,7 @@ from contracts.cli_contract import (
 
 _PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 _TIMEOUT_SECONDS = 930
+_SHUTDOWN_GRACE_SECONDS = 5
 _OUTPUT_LIMIT = 1_048_576
 _PREVIEW_BYTES = 16_384
 _METADATA_VALUE_BYTES = 8_192
@@ -168,6 +169,8 @@ def _bounded_json(data: mmap, code: int) -> str:
 def _capture(
     target: Path, argv: list[str], payload: str | None, cancelled: Event, deadline: float,
 ) -> tuple[int, str, str]:
+    if cancelled.is_set():
+        raise ValueError("BBX tool call cancelled")
     command = [str(target)]
     if target.suffix == ".py" or not os.access(target, os.X_OK):
         command = [sys.executable, "-B", str(target)]
@@ -284,8 +287,8 @@ class _Bridge:
     def __init__(self) -> None:
         self._write_lock = Lock()
         self._slot_lock = Lock()
-        self._active: tuple[Any, Event] | None = None
-        self._worker: Thread | None = None
+        self._active: dict[tuple[type, Any], Event] = {}
+        self._workers: set[Thread] = set()
         self._versions: dict[Path, str | None] = {}
         self._protocol_version = _PROTOCOL_VERSIONS[0]
 
@@ -297,10 +300,25 @@ class _Bridge:
             sys.stdout.write(line + "\n")
             sys.stdout.flush()
 
-    def _call(
-        self, request_id: Any, params: dict[str, Any], cancelled: Event,
-        respond: Callable[[dict[str, Any] | None], None],
-    ) -> None:
+    def _runtime_version(self, target: Path, cancelled: Event, deadline: float) -> str | None:
+        with self._slot_lock:
+            if target in self._versions:
+                return self._versions[target]
+        # Each uncached probe follows the cancellation and deadline of its own call.
+        version = _read_contract_version(target)
+        if version is None:
+            _, output, diagnostic = _capture(target, ["status", "--probe"], None, cancelled, deadline)
+            if diagnostic:
+                print(diagnostic, file=sys.stderr)
+            try:
+                status = json.loads(output)
+                version = status.get("contract_version") if isinstance(status, dict) else None
+            except (ValueError, RecursionError):
+                pass
+        with self._slot_lock:
+            return self._versions.setdefault(target, version)
+
+    def _call(self, params: dict[str, Any], cancelled: Event) -> dict[str, Any]:
         deadline = monotonic() + _TIMEOUT_SECONDS
         try:
             name = params.get("name")
@@ -312,35 +330,33 @@ class _Bridge:
                 raise ValueError("BBX tool arguments must be an object")
             argv, payload = mcp_args_to_cli_argv(subcommand, arguments)
             target = _runtime_bin()
-            if target not in self._versions:
-                version = _read_contract_version(target)
-                if version is None:
-                    _, output, diagnostic = _capture(target, ["status", "--probe"], None, cancelled, deadline)
-                    if diagnostic:
-                        print(diagnostic, file=sys.stderr)
-                    try:
-                        status = json.loads(output)
-                        version = status.get("contract_version") if isinstance(status, dict) else None
-                    except (ValueError, RecursionError):
-                        pass
-                self._versions[target] = version
-            version = self._versions[target]
+            version = self._runtime_version(target, cancelled, deadline)
             if version != CLI_CONTRACT_VERSION:
                 raise ValueError(
                     f"BBX snapshot contract version changed (bridge {CLI_CONTRACT_VERSION}, "
                     f"runtime {version or 'unknown'}). Reconnect MCP to refresh schemas."
                 )
-            if cancelled.is_set():
-                raise ValueError("BBX tool call cancelled")
             code, stdout, stderr = _capture(target, argv, payload, cancelled, deadline)
             if stderr:
                 print(stderr, file=sys.stderr)
-            result = _output_result(code, stdout)
+            return _output_result(code, stdout)
         except Exception as exc:
-            result = _tool_result(json.dumps({"ok": False, "error": str(exc)}), failed=True)
-        with self._slot_lock:
-            self._active = None
-        respond(_response(request_id, result=result))
+            return _tool_result(json.dumps({"ok": False, "error": str(exc)}), failed=True)
+
+    def _run_call(
+        self, key: tuple[type, Any], params: dict[str, Any], cancelled: Event,
+        respond: Callable[[dict[str, Any] | None], None],
+    ) -> None:
+        try:
+            try:
+                result = self._call(params, cancelled)
+            finally:
+                with self._slot_lock:
+                    del self._active[key]
+            respond(_response(key[1], result=result))
+        finally:
+            with self._slot_lock:
+                self._workers.remove(current_thread())
 
     def _receive(
         self, message: Any, respond: Callable[[dict[str, Any] | None], None],
@@ -357,10 +373,11 @@ class _Bridge:
         params = message.get("params", {})
         if "id" not in message:
             if method == "notifications/cancelled" and isinstance(params, dict) and "requestId" in params:
-                with self._slot_lock:
-                    if self._active:
-                        active_id, cancelled = self._active
-                        if type(params["requestId"]) is type(active_id) and params["requestId"] == active_id:
+                cancelled_id = params["requestId"]
+                if cancelled_id is None or type(cancelled_id) in (str, int, float):
+                    with self._slot_lock:
+                        cancelled = self._active.get((type(cancelled_id), cancelled_id))
+                        if cancelled is not None:
                             cancelled.set()
             respond(None)
             return
@@ -379,14 +396,24 @@ class _Bridge:
         elif method == "tools/list":
             respond(_response(request_id, result={"tools": build_mcp_tool_schemas()}))
         elif method == "tools/call":
+            key = (type(request_id), request_id)
             with self._slot_lock:
-                if not self._active:
+                if key in self._active:
+                    error = "A BBX tool call is already active for this request ID"
+                else:
                     cancelled = Event()
-                    self._active = (request_id, cancelled)
-                    self._worker = Thread(target=self._call, args=(request_id, params, cancelled, respond), daemon=True)
-                    self._worker.start()
-                    return
-            respond(_response(request_id, result=_tool_result("A BBX tool call is already active", failed=True)))
+                    worker = Thread(target=self._run_call, args=(key, params, cancelled, respond), daemon=True)
+                    self._active[key] = cancelled
+                    self._workers.add(worker)
+                    try:
+                        worker.start()
+                    except RuntimeError as exc:
+                        del self._active[key]
+                        self._workers.remove(worker)
+                        error = str(exc)
+                    else:
+                        return
+            respond(_response(request_id, result=_tool_result(error, failed=True)))
         else:
             respond(_rpc_error(-32601, "Method not found", request_id))
 
@@ -417,12 +444,13 @@ class _Bridge:
             self._receive(item, partial(collect, index))
 
     def finish(self) -> None:
+        deadline = monotonic() + _SHUTDOWN_GRACE_SECONDS
         with self._slot_lock:
-            if self._active:
-                self._active[1].set()
-            worker = self._worker
-        if worker is not None:
-            worker.join(timeout=5)
+            for cancelled in self._active.values():
+                cancelled.set()
+            workers = tuple(self._workers)
+        for worker in workers:
+            worker.join(timeout=max(0, deadline - monotonic()))
 
 
 def main() -> int:
