@@ -157,7 +157,7 @@ def _check_segment(
         for path in path_candidates(word, cwd, paths.home):
             if reason := _path_denial(path, paths, boundary, worker, write=">" in operator, patterns=True):
                 return CommandCheck(reason), cwd
-    nested_shell = program in SHELLS and len(args) == 2 and SHELL_EVAL.fullmatch(args[0]) and depth < 3
+    nested_shell = program in SHELLS and len(args) >= 2 and SHELL_EVAL.fullmatch(args[0]) and depth < 3
     if nested_shell:
         nested = inspect_shell(
             split_commands(args[1], paths.home), command_cwd, paths,

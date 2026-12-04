@@ -56,7 +56,7 @@ bbx-steward status <repo>
 
 AGY 亲自核对交付分支自基线起的最终 `git diff`，核对变更范围、公开入口和文档门面，运行与影响面相称的门禁。局部改动验相关入口，共享契约覆盖受影响子域和调用方，全局依赖、工具链或核心运行时变动走全仓验收。
 
-在最终 `child_wt` 做确定性预检：用 `git status --porcelain` 确认工作树干净，用 `git merge-base --is-ancestor main HEAD` 检查快进条件，实跑相应门禁并确认 HEAD 与受验提交一致。以该提交为 `verified_sha`。若修正改变 HEAD，重新验测。
+在最终 `child_wt` 做确定性预检：用 `git status --porcelain` 确认工作树干净，用 `git merge-base --is-ancestor refs/heads/main HEAD` 检查快进条件，实跑相应门禁并确认 HEAD 与受验提交一致。以该提交为 `verified_sha`。若修正改变 HEAD，重新验测。
 
 无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束。报告分支、`verified_sha`、累计改动、实测命令与结果、实质假设及遗留问题，跳过合并调用与确认。
 

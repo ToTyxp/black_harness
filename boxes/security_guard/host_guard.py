@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import json
 import os
 from pathlib import Path
 
@@ -91,6 +92,30 @@ def _locked_bbx(
     return "BBX run and slice are not bound to the locked worktree."
 
 
+def _inline_cli_args(options: Mapping[str, str]) -> dict:
+    args = {"verify_cmd": options.get("--verify-cmd")}
+    for key in ("slices", "patch"):
+        value = options.get("--" + key)
+        if value is not None and value != "-":
+            args[key] = json.loads(value)
+    return args
+
+
+def _bbx_payload_denial(
+    subcommand: str, repo: str | None, args: Mapping, cwd: str, protected: ProtectedPaths,
+) -> str:
+    if repo and protected.touches(repo, include_ancestors=True, write=subcommand not in {"exec", "status"}):
+        return "BBX repository contains a protected path."
+    verify_cmds = extract_mcp_verify_cmds(subcommand, args)
+    if verify_cmds:
+        worker_paths = ProtectedPaths.for_host(protected.home, coordinator=False)
+        for command in verify_cmds:
+            check = inspect_shell(split_commands(command, protected.home), cwd, worker_paths, worker=True)
+            if "\x00" in command or check.denied or check.confirm or check.ask:
+                return "BBX verification command is disallowed."
+    return ""
+
+
 def _command_verdict(
     source: str,
     cwd: str,
@@ -111,13 +136,16 @@ def _command_verdict(
         command = invocation.parsed
         if command is None:
             return "deny", "Invalid BBX subcommand or arguments."
-        operands = (*invocation.entry_paths, *invocation.file_operands, invocation.repo_operand)
+        operands = (*invocation.entry_paths, *invocation.file_operands)
         if any(protected.touches(absolute(path, cwd, protected.home)) for path in operands if path):
             return "deny", "BBX command touches a protected path."
         output = command.options.get("--out")
         if output is not None and protected.touches(absolute(output, cwd, protected.home), include_ancestors=True):
             return "deny", "BBX output touches a protected path."
         subcommand = command.subcommand
+        repo = absolute(invocation.repo_operand, cwd, protected.home) if invocation.repo_operand else None
+        if reason := _bbx_payload_denial(subcommand, repo, _inline_cli_args(command.options), cwd, protected):
+            return "deny", reason
         if lock is not None:
             reason = _locked_bbx(invocation, identity, cwd, protected.home, lookup)
             return ("deny", reason) if reason else ("allow", "")
@@ -149,19 +177,8 @@ def _mcp_verdict(
         for path, is_write in extract_mcp_host_path_access(subcommand, args)
     ):
         return GuardVerdict("deny", "BBX MCP operation touches a protected path.", identity)
-    # Repository operations can traverse the checkout and reach protected descendants.
-    repo = args.get("repo")
-    if repo is not None and protected.touches(
-        repo, include_ancestors=True, write=subcommand not in {"exec", "status"},
-    ):
-        return GuardVerdict("deny", "BBX MCP repository contains a protected path.", identity)
-    verify_cmds = extract_mcp_verify_cmds(subcommand, args)
-    if verify_cmds:
-        worker_paths = ProtectedPaths.for_host(protected.home, coordinator=False)
-        for command in verify_cmds:
-            check = inspect_shell(split_commands(command, protected.home), cwd, worker_paths, worker=True)
-            if "\x00" in command or check.denied or check.confirm or check.ask:
-                return GuardVerdict("deny", "BBX MCP verification command is disallowed.", identity)
+    if reason := _bbx_payload_denial(subcommand, args.get("repo"), args, cwd, protected):
+        return GuardVerdict("deny", reason, identity)
     if subcommand in ASK_BBX:
         return GuardVerdict("ask", "BBX operation requires host confirmation.", identity)
     return GuardVerdict("allow", identity=identity)

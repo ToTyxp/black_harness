@@ -28,7 +28,7 @@ CONTAMINATION_PATTERNS = (
     (
         re.compile(r"\.intent\.json\b"),
         "legacy .intent.json sidecar state is forbidden in V10",
-        "remove .intent.json references; use native Proceed and merge-main force_ask",
+        "remove .intent.json references; use native Proceed and merge-main ask",
     ),
     (
         re.compile(r"plugins/codex-blackbox\b"),

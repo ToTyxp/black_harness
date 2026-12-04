@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from boxes.security_guard import CODEX_SENSITIVE_PATHS, CREDENTIAL_ROOTS, RELEASE_RULE_FILES, SecurityGuard
-from contracts.cli_contract import mcp_tool_name
+from contracts.cli_contract import mcp_args_to_cli_argv, mcp_tool_name
 from contracts.guard_contract import HostToolRequest, RpcApprovalRequest, SecurityGuardPort, SubagentLock
 from vocab.errors import BbxError
 
@@ -349,19 +349,13 @@ class SecurityGuardContractTests(unittest.TestCase):
         self.assertEqual(self.host("write_file", args={"path": str(plan)}).action, "allow")
         self.assertEqual(self.host("edit_file", args={"path": str(plan)}).action, "allow")
 
-    def test_mcp_denies_invalid_arguments_and_protected_operands(self):
+    def test_cli_and_mcp_deny_protected_repositories_and_inline_verification(self):
         repo = {"repo": str(self.repo)}
         work = {**repo, "branch": "feat/topic"}
         bound = {**repo, "run_id": "run-1", "slice_id": "security"}
-        (self.wt / "alias").symlink_to(self.home / ".netrc")
         for subcommand, args in (
-            ("status", {"repo": "relative"}),
             ("status", {"repo": str(self.home)}),
-            ("status", {"slice_id": "security"}),
-            ("exec", {**repo, "prompt": "prompt.md"}),
-            ("exec", {**repo, "prompt": str(self.wt / "alias")}),
-            ("exec", {**repo, "Prompt_Text": "Test"}),
-            ("work", {**work, "repo": str(self.home / ".ssh"), "intent": "Test", "verify_cmd": "true"}),
+            ("merge-main", {"repo": str(self.home), "branch": "feat/topic", "verified_sha": "a" * 40}),
             ("work", {**work, "intent": "Test", "verify_cmd": "cat ~/.netrc"}),
             ("work", {**work, "intent": "Test", "verify_cmd": "cat ~/.gemini/antigravity/antigravity_state.pbtxt"}),
             ("work", {**work, "intent": "Test", "verify_cmd": "bbx merge-main . feat/topic " + "a" * 40}),
@@ -369,6 +363,24 @@ class SecurityGuardContractTests(unittest.TestCase):
             ("work", {**work, "slices": [{"verify_cmd": "git push"}]}),
             ("work", {**work, "slices": [{"spec": {"verify_cmd": "sudo true"}}]}),
             ("update-spec", {**bound, "patch": {"verify_cmd": "echo hi > ~/.codex/config.toml"}}),
+        ):
+            with self.subTest(subcommand=subcommand, args=args):
+                argv, _ = mcp_args_to_cli_argv(subcommand, args)
+                self.assertEqual(self.host(command=self.bbx(*argv)).action, "deny")
+                for tool, payload in self.mcp_calls(subcommand, args):
+                    self.assertEqual(self.host(tool, args=payload).action, "deny")
+
+    def test_mcp_denies_invalid_arguments_and_protected_operands(self):
+        repo = {"repo": str(self.repo)}
+        work = {**repo, "branch": "feat/topic"}
+        (self.wt / "alias").symlink_to(self.home / ".netrc")
+        for subcommand, args in (
+            ("status", {"repo": "relative"}),
+            ("status", {"slice_id": "security"}),
+            ("exec", {**repo, "prompt": "prompt.md"}),
+            ("exec", {**repo, "prompt": str(self.wt / "alias")}),
+            ("exec", {**repo, "Prompt_Text": "Test"}),
+            ("work", {**work, "repo": str(self.home / ".ssh"), "intent": "Test", "verify_cmd": "true"}),
         ):
             for tool, payload in self.mcp_calls(subcommand, args):
                 with self.subTest(tool=tool, payload=payload):
@@ -414,6 +426,7 @@ class SecurityGuardContractTests(unittest.TestCase):
             "rm ../outside.txt",
             "sh -c 'cat ~/.ssh/id_rsa'",
             "sh -c 'git push origin main'",
+            "sh -c 'git push origin main' worker extra",
             "bbx status",
         ):
             with self.subTest(denied_cmd=denied_cmd):
