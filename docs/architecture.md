@@ -45,6 +45,6 @@ flowchart LR
 ## 4. 全局架构红线
 
 1. **四层单向依赖与跨盒物理不可见**：`boxes/` 内任一黑盒仅准导入标准库、`vocab/`、`contracts/` 及自身盒内子模块，跨盒互引实现、向 `boxes/conductor/` 混入代码或引用旧仓废弃标志均由 `scripts/checks/check_box_boundaries.py` 静态阻断。
-2. **安全守卫防止 AI 误操作和偷懒（prevent AI slips and laziness）**。`work` 派工与 `cow` 审查依靠隔离克隆、`git_fence` 和 RPC 审批约束写入与 Git 操作。`readonly` 保留内核 `bbx_readonly`，拒绝访问 `~/.netrc` 等凭据，brain/ 只读。`PreToolUse` 对空输入或损坏载荷返回 `deny`，对 `merge-main` 和 `update-spec` 原样输出 `force_ask` 交由用户确认。`untrusted` 会话禁止写文件与执行命令，凭据与 Codex 敏感配置受单调拦截。
+2. **安全守卫防止 AI 误操作和偷懒（prevent AI slips and laziness）**。`work` 派工与 `cow` 审查依靠隔离克隆、`git_fence` 和 RPC 审批约束写入与 Git 操作。`readonly` 保留内核 `bbx_readonly`，拒绝访问 `~/.netrc` 等凭据，工兵与受限子代理对 brain/ 只读（主控保留自身工件读写权限）。`PreToolUse` 对空输入或损坏载荷返回 `deny`，对 `merge-main` 和 `update-spec` 原样输出 `force_ask` 交由用户确认。`untrusted` 会话禁止写文件与执行命令，凭据与 Codex 敏感配置受单调拦截。
 3. **三级并发锁与零膨胀提交审计**：共享 Git 目录下严格分离 `contracts/worktree_contract.py` 声明的三把互斥锁（短临界区策略锁 `POLICY_LOCK_FILE`、批次合流锁 `RUN_LOCKS_SUBDIR` 与跨越模型回合的切片独占锁 `SLICE_LOCKS_SUBDIR`）；自包含提交钩子拦截超 `2 MiB` 对象与越界改动。
 4. **单指针只读快照与平滑交接**：所有运行态入口统一经 `~/.gemini-codex-runs/releases/current` 指向 `chmod -R a-w` 快照；发布切流须先排空旧池并释放启动锁后再执行快照冒烟，支持一键回退至任意 V10 快照。
