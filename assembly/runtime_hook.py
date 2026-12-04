@@ -192,12 +192,12 @@ def handle_pre_tool_use(raw_stdin: str, rt: RuntimeContainer) -> dict[str, Any]:
             ),
         )
         return {"decision": "deny", "reason": reason}
-    if verdict.action == "force_ask":
+    if verdict.action in ("ask", "force_ask"):
         safe_append_event(
             rt.ledger,
             FactEventInput(
                 component="runtime_hook",
-                action="pre_tool_force_ask",
+                action=f"pre_tool_{verdict.action}",
                 exit_code=0,
                 is_anomaly=False,
                 workspace=canon_req_ws,
@@ -207,7 +207,7 @@ def handle_pre_tool_use(raw_stdin: str, rt: RuntimeContainer) -> dict[str, Any]:
                 raw_diag=f"[{req.tool_name}] {verdict.reason}",
             ),
         )
-        return {"decision": "force_ask", "reason": verdict.reason}
+        return {"decision": verdict.action, "reason": verdict.reason}
     return {"decision": "allow"}
 
 

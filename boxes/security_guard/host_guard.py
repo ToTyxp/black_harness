@@ -14,7 +14,7 @@ from contracts.guard_contract import GuardVerdict, HostToolRequest, SessionIdent
 from vocab.ids import parse_run_id, parse_slice_id
 
 from .bbx_command import BbxInvocation, parse_invocation
-from .command_policy import CONFIRM_BBX, inspect_shell
+from .command_policy import ASK_BBX, inspect_shell
 from .policy import ProtectedPaths, absolute, authenticate, contained, path_forms
 from .shell_guard import split_commands
 
@@ -121,7 +121,9 @@ def _command_verdict(
         if lock is not None:
             reason = _locked_bbx(invocation, identity, cwd, protected.home, lookup)
             return ("deny", reason) if reason else ("allow", "")
-        if subcommand in CONFIRM_BBX or subcommand == "gc" and "--apply" in command.options:
+        if subcommand in ASK_BBX:
+            return "ask", "BBX operation requires host confirmation."
+        if subcommand == "gc" and "--apply" in command.options:
             return "force_ask", "BBX operation requires host confirmation."
         if subcommand in _COORDINATOR_BBX:
             return "allow", ""
@@ -133,6 +135,8 @@ def _command_verdict(
         return "deny", check.denied
     if check.confirm:
         return "force_ask", "Operation requires host confirmation."
+    if check.ask:
+        return "ask", "BBX operation requires host confirmation."
     return ("allow", "") if lock is not None else ("abstain", "")
 
 
@@ -156,10 +160,10 @@ def _mcp_verdict(
         worker_paths = ProtectedPaths.for_host(protected.home, coordinator=False)
         for command in verify_cmds:
             check = inspect_shell(split_commands(command, protected.home), cwd, worker_paths, worker=True)
-            if "\x00" in command or check.denied or check.confirm:
+            if "\x00" in command or check.denied or check.confirm or check.ask:
                 return GuardVerdict("deny", "BBX MCP verification command is disallowed.", identity)
-    if subcommand in CONFIRM_BBX:
-        return GuardVerdict("force_ask", "BBX operation requires host confirmation.", identity)
+    if subcommand in ASK_BBX:
+        return GuardVerdict("ask", "BBX operation requires host confirmation.", identity)
     return GuardVerdict("allow", identity=identity)
 
 

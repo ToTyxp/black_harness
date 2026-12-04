@@ -8,7 +8,7 @@ from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Tuple
 
 AuthKind = Literal["coordinator", "locked", "untrusted"]
 SubagentRole = Literal["worker", "reviewer", "squad_lead"]
-VerdictAction = Literal["allow", "abstain", "deny", "force_ask"]
+VerdictAction = Literal["allow", "abstain", "deny", "ask", "force_ask"]
 
 # Injected by assembly/ so security_guard validates (repo, run_id, slice_id, worktree) without importing worktree_occ.
 SliceBindingLookup = Callable[[Path, str, str, Path], bool]

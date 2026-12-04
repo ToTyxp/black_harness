@@ -18,6 +18,7 @@ VALID_COMPONENTS = frozenset({
 
 VALID_ACTIONS = frozenset({
     "pre_tool_deny",
+    "pre_tool_ask",
     "pre_tool_force_ask",
     "post_tool_bbx",
     "stop_check",

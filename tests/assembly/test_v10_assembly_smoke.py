@@ -675,18 +675,22 @@ class AssemblySmokeTests(unittest.TestCase):
         )
         self.assertEqual(json.loads(batch_allow_out)["decision"], "allow")
 
-        _, ask_out = self._run_hook(
-            "PreToolUse",
-            json.dumps({
-                "cwd": str(self.tmp),
-                "lastUserInput": "Merge now",
-                "toolCall": {
-                    "name": "run_command",
-                    "args": {"commandLine": f"python3 -B {self.bbx_bin} merge-main {self.tmp} feat/x {'b'*40}"},
-                },
-            }),
-        )
-        self.assertEqual(json.loads(ask_out)["decision"], "force_ask")
+        ledger = FactLedger(self.log_dir)
+        cursor = ledger.current_tail_cursor()
+        for command, decision, action in (
+            (f"python3 -B {self.bbx_bin} merge-main {self.tmp} feat/x {'b'*40}", "ask", "pre_tool_ask"),
+            ("git push", "force_ask", "pre_tool_force_ask"),
+        ):
+            with self.subTest(command=command):
+                code, out = self._run_hook("PreToolUse", json.dumps({
+                    "cwd": str(self.tmp),
+                    "lastUserInput": "Proceed",
+                    "toolCall": {"name": "run_command", "args": {"commandLine": command}},
+                }))
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(out)["decision"], decision)
+                rows, cursor = ledger.read_outbound_allowlist_batch(since_cursor=cursor)
+                self.assertEqual([row["action"] for row in rows], [action])
 
     def test_3_headless_exec_wrapper_stripping_zero_event_polling_and_alerter(self) -> None:
         repo = self.tmp / "exec-repo"

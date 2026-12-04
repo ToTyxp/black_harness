@@ -13,7 +13,7 @@ from .shell_guard import (
 )
 
 
-CONFIRM_BBX = frozenset({"update-spec", "merge-main"})
+ASK_BBX = frozenset({"update-spec", "merge-main"})
 _RELEASE_SCRIPTS = frozenset({"publish-release.sh", "publish-plugin-release.sh"})
 _HOST_PROGRAMS = frozenset({"sudo", "su", "launchctl", "security", "osascript"})
 _REMOVAL = frozenset({"rm", "rmdir"})
@@ -34,6 +34,7 @@ _CONTROL = frozenset({"&&", "||", "|", ";", "\n", ""})
 class CommandCheck:
     denied: str = ""
     confirm: bool = False
+    ask: bool = False
 
 
 def _flag_present(args: tuple[str, ...], flags: frozenset[str]) -> bool:
@@ -128,11 +129,11 @@ def _check_segment(
         os.path.basename(script[0]) in BBX_NAMES or _program(script[0], command_cwd, paths) in BBX_NAMES
     )
     bbx_subcommand = script[1] if bbx and len(script) > 1 else ""
+    ask = bbx_subcommand in ASK_BBX
     confirmation = (
         program in _HOST_PROGRAMS | _RELEASE_SCRIPTS
         or bool(shell_argv and _program(shell_argv[0], command_cwd, paths) in _RELEASE_SCRIPTS)
         or git_subcommand == "push"
-        or bbx_subcommand in CONFIRM_BBX
         or bbx_subcommand == "gc" and "--apply" in script[2:]
     )
     try:
@@ -165,8 +166,9 @@ def _check_segment(
         if nested.denied:
             return nested, cwd
         confirmation |= nested.confirm
+        ask |= nested.ask
     if worker:
-        if confirmation or bbx:
+        if confirmation or ask or bbx:
             return CommandCheck("This command requires the coordinator or a direct, bound BBX invocation."), cwd
         if program in _REMOVAL:
             root = boundary or paths.checkout
@@ -186,16 +188,17 @@ def _check_segment(
             or program == "rg" and _flag_present(args, _RG_EXEC_OPTIONS)
         ):
             return CommandCheck("Read-only approvals disallow write operations or unverifiable shell syntax."), cwd
+    result = CommandCheck(confirm=confirmation, ask=ask and not confirmation)
     if program == "cd":
         operands = args[1:] if args[:1] == ("--",) else args
         if not segment.literal or len(operands) > 1 or (operands and operands[0].startswith("-")):
             if boundary or readonly:
                 return CommandCheck("Working directory cannot be determined."), cwd
-            return CommandCheck(confirm=confirmation), cwd
+            return result, cwd
         cwd = absolute(operands[0] if operands else "~", command_cwd, paths.home)
         if reason := _path_denial(cwd, paths, boundary, worker):
             return CommandCheck(reason), cwd
-    return CommandCheck(confirm=confirmation), cwd
+    return result, cwd
 
 
 def inspect_shell(
@@ -212,6 +215,7 @@ def inspect_shell(
     locations = {cwd}
     direct_chain = all(segment.separator in ("&&", "") for segment in segments)
     confirm = False
+    ask = False
     for segment in segments:
         destinations: set[str] = set()
         for location in locations:
@@ -219,8 +223,9 @@ def inspect_shell(
             if check.denied:
                 return check
             confirm |= check.confirm
+            ask |= check.ask
             destinations.add(destination)
         locations = destinations if direct_chain else locations | destinations
         if len(locations) > 32:
             return CommandCheck("Too many possible command working directories.")
-    return CommandCheck(confirm=confirm)
+    return CommandCheck(confirm=confirm, ask=ask and not confirm)

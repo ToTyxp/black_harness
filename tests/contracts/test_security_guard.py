@@ -264,15 +264,31 @@ class SecurityGuardContractTests(unittest.TestCase):
         self.assertEqual(self.host(command=prefixed, login=self.lock, lookup=Mock(return_value=True)).action, "deny")
         for invalid in (command + " && true", command + " --unexpected", self.bbx("run", ".")):
             self.assertIsNone(self.guard.classify_bbx_command(invalid, str(self.wt)))
-        for confirm in (
-            self.bbx("merge-main", str(self.repo), "feat/topic", "a" * 40),
-            self.bbx("update-spec", str(self.repo), "run-1", "security", "--patch", "{}"),
-            "bbx merge-main . feat/topic " + "a" * 40,
+
+    def test_cli_confirmation_precedence_and_identity(self):
+        merge = self.bbx("merge-main", ".", "feat/topic", "a" * 40)
+        update = self.bbx("update-spec", ".", "run-1", "security", "--patch", "{}")
+        worker = f'[SUBAGENT_LOCK role=worker task=security wt="{self.wt}"]'
+        for command in (merge, update):
+            for source in (command, shlex.join(["sh", "-c", command])):
+                with self.subTest(source=source):
+                    self.assertEqual(self.host(command=source).action, "ask")
+                    for login in (worker, ""):
+                        self.assertEqual(self.host(command=source, login=login).action, "deny")
+        for source in (
             "sh ./scripts/publish-release.sh",
             "git -C . push origin main",
+            "sudo true",
+            "launchctl list",
+            self.bbx("gc", ".", "--apply"),
+            "bbx gc . --apply && true",
+            merge + " && git push",
+            "git push && " + merge,
+            shlex.join(["sh", "-c", merge + " && git push"]),
         ):
-            with self.subTest(confirm=confirm):
-                self.assertEqual(self.host(command=confirm).action, "force_ask")
+            with self.subTest(source=source):
+                self.assertEqual(self.host(command=source).action, "force_ask")
+        self.assertEqual(self.host(command=merge + " && git push && cat ~/.netrc").action, "deny")
 
     def test_release_entry_is_trusted_at_its_published_path(self):
         release = self.home / ".gemini-codex-runs/releases/verified-release/bbx-runtime"
@@ -299,8 +315,8 @@ class SecurityGuardContractTests(unittest.TestCase):
             ("run", bound, "allow"),
             ("land-batch", run, "allow"),
             ("reverify", bound, "allow"),
-            ("merge-main", {**repo, "branch": "feat/topic", "verified_sha": "a" * 40}, "force_ask"),
-            ("update-spec", {**bound, "patch": {"verify_cmd": "python3 -B -m unittest"}}, "force_ask"),
+            ("merge-main", {**repo, "branch": "feat/topic", "verified_sha": "a" * 40}, "ask"),
+            ("update-spec", {**bound, "patch": {"verify_cmd": "python3 -B -m unittest"}}, "ask"),
         ):
             for tool, payload in self.mcp_calls(subcommand, args):
                 with self.subTest(subcommand=subcommand, tool=tool, payload=payload):
@@ -348,6 +364,8 @@ class SecurityGuardContractTests(unittest.TestCase):
             ("work", {**work, "repo": str(self.home / ".ssh"), "intent": "Test", "verify_cmd": "true"}),
             ("work", {**work, "intent": "Test", "verify_cmd": "cat ~/.netrc"}),
             ("work", {**work, "intent": "Test", "verify_cmd": "cat ~/.gemini/antigravity/antigravity_state.pbtxt"}),
+            ("work", {**work, "intent": "Test", "verify_cmd": "bbx merge-main . feat/topic " + "a" * 40}),
+            ("update-spec", {**bound, "patch": {"verify_cmd": "bbx update-spec . run-1 security --patch '{}'"}}),
             ("work", {**work, "slices": [{"verify_cmd": "git push"}]}),
             ("work", {**work, "slices": [{"spec": {"verify_cmd": "sudo true"}}]}),
             ("update-spec", {**bound, "patch": {"verify_cmd": "echo hi > ~/.codex/config.toml"}}),
