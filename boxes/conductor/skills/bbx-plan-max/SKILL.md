@@ -16,7 +16,7 @@ description: >-
 - `xhigh` 用于高风险并发锁竞态、沙箱隔离、底层协议或核心算法重构。
 - `max` 用于极端全域重构。
 
-立方案前优先做减法，判断删减冗余或收敛边界能否解决问题。调用时显式传选定的 `--effort <level>`，并按触发方式准备核验输入：
+立方案前优先做减法，判断删减冗余或收敛边界能否解决问题。用 `bbx_exec` 传 `sandbox='readonly'`、选定的 `effort` 和当前会话的 `agy_session`，按触发方式准备核验输入。
 
 ## 两种核验场景
 
@@ -26,7 +26,7 @@ description: >-
   2. **按焦点收敛档位与吸收范围**：自适应选档仅按焦点所涉复杂度定档；核验返回后，只自动吸收与焦点直接相关的工程可行性硬伤，严禁因焦点外建议改动原计划其他章节或已锁定决策。
 
 ```text
-~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <repo> --sandbox readonly --instructions <conductor_prompts>/PLAN_AUDIT_PROMPT.md --prompt <plan> --out <out> --effort <level>
+~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <repo> --sandbox readonly --agy-session <cid> --instructions <conductor_prompts>/PLAN_AUDIT_PROMPT.md --prompt <plan> --out <out> --effort <level>
 ```
 
 设置 `BBX_RUNTIME_BIN` 时用该变量所指的可执行文件替换示例入口。`<conductor_prompts>` 指向已安装的 `bbx-conductor/prompts/`。用户指定模型时传 `--model <model>`。
@@ -42,13 +42,13 @@ description: >-
 
 ## 核验后派工
 
-`/grill-me`、`/plan`、`/bbx-plan-max` 默认属于只读规划态。写计划工件时开启 `RequestFeedback: true`。核验与计划修订完成后，先呈报结论并等待用户明确放行（点击 `Proceed` 或明确下达开工指令），才能建子工作区、改代码或派工。回答完提问、认可设计方向、修完 `feasibility_gaps` 或没有 `horizon_tradeoffs` 时仍须明确放行。
+`/grill-me`、`/plan`、`/bbx-plan-max` 属于只读规划态。写重大计划工件时开启 `RequestFeedback: true`，呈报核验结论后以宿主原生 `Proceed` 或用户明确开工指令进入执行。
 
-按 [WORKFLOWS.md](../../rules/WORKFLOWS.md) 分车道执行：若获批计划属于主控原地直改，直接在当前工作区落盘并按规则收尾（不建子工作区）；若获批计划需派 Codex 隔离编队，点击 `Proceed` 后直接进入 OCC 冻结与并发派工，无需重复询问。
+按 [GEMINI.md](../../rules/GEMINI.md) 的范围原地编辑文档、配置、薄接口签名或数行微调。实质性源码改动按 [WORKFLOWS.md](../../rules/WORKFLOWS.md) 直接交给 Codex。
 
-1. 需要预提交共享接口薄骨架（或按需零切片避让）时先用 `bbx child-create` 建独立子工作区；若切片已定且无须预提交骨架，按无重叠的写入范围组织切片，直接调用一次 `bbx batch-init` 自动创建或复用子工作区并冻结批次。
-2. 每片后台并发执行 `bbx run --auto-stage`，全程自动 `allow`。引擎先过 `git_fence` 再在临时检出副本实跑冻结的验测命令，实测通过自动落票并清理。仅在 `SPEC_INCOMPLETE`、陌生模块需探路、异常中断、门禁或验测失败时唤 `bbx-squad-lead`。
-3. 全批取得 `staged_oid` 后调用一次 `bbx land-batch`。依 [WORKFLOWS.md](../../rules/WORKFLOWS.md) 的合流规则审全局 diff、清理冗余，再按变更面做相称验收并核对主干漂移。
-4. 在聊天正文直白总结改动、清理内容与实测结果，并说明 `verified_sha`。调用 `bbx merge-main` 后，运行时在尾锚点返回宿主 `force_ask`，用户确认后快进合回主干。
+1. 用 `bbx_work` 或 `bbx work` 派工，传 `agy_session` 或 `--agy-session <cid>` 零拷贝交接上下文。单任务直接给 `intent` 和 `verify_cmd`，并行派工按互不重叠的写入范围给切片和批次级验测。单片有两个可行实现时可用 `race=2`，用 `protect` 保护验测引用的脚本。
+2. 运行时检查 `git_fence`，在临时检出副本执行冻结验测，通过后自动落票。待合流批次按 [WORKFLOWS.md](../../rules/WORKFLOWS.md) 用 `bbx_land_batch` 并设 `handoff=true`，或用 `bbx land-batch --handoff`。规约缺项、需要探路、异常中断或交付失败时按需唤 `bbx-squad-lead`。
+3. 用 `bbx_exec` 或 `bbx exec` 对交付工作区做常规实证审查，传 AGY 会话 ID，使用 `cow` 和并行审查。AGY 亲自核对最终 `git diff`，按变更面做相称验收并核对主干漂移。
+4. 在聊天正文总结改动与实测结果，说明 `verified_sha`。用 `bbx_merge_main` 或 `bbx merge-main` 提交该 SHA，运行时触发宿主 `force_ask`，用户确认后快进合回主干。
 
 `/learn` 和会话纠偏先记入工作区本地 `LEARNINGS.md`，与 `TODO.md`、`IDEAS.md` 一起用 `.git/info/exclude` 隔离，平时按需读取。获用户明确授权才提炼合入项目根 `AGENTS.md` 或更新规则，合入后清理已吸收条目。细则见 [GEMINI.md](../../rules/GEMINI.md)。

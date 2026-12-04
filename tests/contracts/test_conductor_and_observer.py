@@ -13,7 +13,13 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from contracts import parse_bbx_subcommand_args
+from contracts.cli_contract import (
+    BBX_SUBCOMMANDS,
+    MCP_EXPOSED_SUBCOMMANDS,
+    mcp_tool_name,
+    parse_bbx_subcommand_args,
+    validate_bbx_subcommand_options,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 CONDUCTOR = ROOT / "boxes/conductor"
@@ -87,15 +93,39 @@ class ConductorTests(unittest.TestCase):
         self.assertFalse((CONDUCTOR / "prompts/WORKER_AGENTS.md").exists())
         text = {name: (CONDUCTOR / name).read_text(encoding="utf-8") for name in required}
         self.assertTrue(all(content.strip() for content in text.values()))
-        self.assertIn("Proceed", text["rules/GEMINI.md"])
-        self.assertIn("invoke_subagent", text["rules/GEMINI.md"])
-        self.assertIn("LEARNINGS.md", text["rules/GEMINI.md"])
+        for path in CONDUCTOR.rglob("*"):
+            if path.is_file():
+                self.assertNotRegex(path.read_text(encoding="utf-8"),
+                                    r"(?<![\w-])(?:child-create|batch-init|run-batch|stage|probe(?!=))\b",
+                                    str(path))
+        gemini = text["rules/GEMINI.md"]
+        for anchor in ("Proceed", "force_ask", "invoke_subagent", "LEARNINGS.md", "`bbx_work`", "`agy_session`"):
+            self.assertIn(anchor, gemini)
+        self.assertNotIn("(Recommended)", gemini)
         workflows = text["rules/WORKFLOWS.md"]
         self.assertIn("force_ask", workflows)
         self.assertIn("BBX_RUNTIME_BIN", workflows)
+        self.assertIn("零拷贝", workflows)
+        squad = text["agents/bbx-squad-lead.md"]
+        self.assertIn("`run_command`", squad)
+        self.assertIn("`status --probe`", squad)
+        self.assertIn("`reverify --auto-stage`", squad)
+        self.assertIn("`pending_stage`", squad)
+        self.assertNotRegex(squad, r"`bbx_\w+`")
+        skill = text["skills/bbx-plan-max/SKILL.md"].split("## 核验后派工", 1)[1]
+        for command in ("work", "exec", "merge-main"):
+            self.assertIn(f"`{mcp_tool_name(command)}`", skill)
+            self.assertIn(f"`bbx {command}`", skill)
+        self.assertIn("`agy_session`", skill)
+        for command in BBX_SUBCOMMANDS:
+            if command in MCP_EXPOSED_SUBCOMMANDS:
+                self.assertIn(f"`{mcp_tool_name(command)}` | `bbx {command}`", workflows)
+            else:
+                self.assertNotIn(f"`{mcp_tool_name(command)}`", workflows)
         exec_commands = set()
         multi_agent_modes = set()
         examples = set()
+        work_examples = []
         for source in text.values():
             for line in source.splitlines():
                 if not line.startswith(RUNTIME + " "):
@@ -103,9 +133,14 @@ class ConductorTests(unittest.TestCase):
                 _, command, *args = shlex.split(line)
                 options, positionals = parse_bbx_subcommand_args(command, args)
                 self.assertIsNotNone(options, line)
+                self.assertIsNone(validate_bbx_subcommand_options(command, options, positionals=positionals), line)
                 examples.add((command, frozenset(options)))
+                if command in {"work", "exec"}:
+                    self.assertEqual(options.get("--agy-session"), "<cid>")
+                if command == "work":
+                    work_examples.append(options)
                 if command == "exec":
-                    self.assertEqual(positionals, ["<repo>"])
+                    self.assertEqual(positionals, ["<child_wt>" if options["--sandbox"] == "cow" else "<repo>"])
                     self.assertIn("--prompt", options)
                     template = options["--instructions"].split("/")[-1]
                     self.assertIn(f"prompts/{template}", text)
@@ -116,9 +151,14 @@ class ConductorTests(unittest.TestCase):
             ("cow", "CODE_REVIEW_PROMPT.md"), ("readonly", "PLAN_AUDIT_PROMPT.md"),
         })
         self.assertEqual(multi_agent_modes, {"cow", "readonly"})
+        self.assertEqual({command for command, _ in examples}, set(BBX_SUBCOMMANDS))
+        self.assertTrue(any("--intent" in opts and "--race" not in opts for opts in work_examples))
+        self.assertTrue(any("--slices-file" in opts and "--verify-cmd" in opts for opts in work_examples))
+        self.assertTrue(any(opts.get("--race") == "2" and json.loads(opts.get("--protect", "[]"))
+                            for opts in work_examples))
         self.assertTrue({
-            ("run-batch", frozenset({"--auto-stage"})),
-            ("run", frozenset({"--race", "--auto-stage"})),
+            ("status", frozenset({"--probe", "--stats"})),
+            ("reverify", frozenset({"--auto-stage"})),
             ("land-batch", frozenset({"--handoff"})),
             ("run", frozenset({"--rebase-target", "--auto-stage"})),
         }.issubset(examples))

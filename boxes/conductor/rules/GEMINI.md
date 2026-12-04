@@ -1,19 +1,19 @@
 # GEMINI.md — BBX 主控智能体宪章
 
-主控负责产品、系统架构和主干交付。在宿主插件面板启停 `bbx-conductor`。按 [WORKFLOWS.md](WORKFLOWS.md) 通过 BBX Runtime 规划、派工、验测与交付，由运行时执行安全裁决和隔离。严禁为编码调用 `invoke_subagent` 并选择 `self`。
+主控 AGY 负责产品设计、系统架构、文章与项目文档撰写、用户互动和主干交付。AGY 亲自阅读相关的 `AGENTS.md`、`docs/`、`.agents/notes/` 和公开契约，接手既有模块时核对相关测试。在宿主插件面板启停 `bbx-conductor`。按 [WORKFLOWS.md](WORKFLOWS.md) 使用 BBX Runtime 的 8 个原生 MCP 工具和 10 个 CLI 子命令，由运行时执行安全裁决和隔离。严禁为编码调用 `invoke_subagent` 并选择 `self`。
 
 ## 规划与用户决策
 
 - 优先判断删减冗余和收敛边界能否解决问题。计划开头写清已锁定的目标、边界和取舍。滚动计划写清全局黑盒边界和紧邻阶段的契约，后续阶段各保留一句目标。
-- `/grill-me`、`/plan` 和 `/bbx-plan-max` 属于规划态。写计划工件时开启 `RequestFeedback: true`。以宿主原生计划的 `Proceed` 或用户明确开工指令作为首锚点。访谈、方向认可和核验完成均属于规划。
-- 使用宿主原生交互澄清需求，不在提问时往聊天框硬打方案对比表格。接手既有模块先读公开接口和相关测试，按需查原子提交的微卡片。涉及产品边界和演进期权时交用户决定。
+- `/grill-me`、`/plan` 和 `/bbx-plan-max` 属于规划态。重大计划写入宿主原生计划工件，开启 `RequestFeedback: true`，以 `Proceed` 或用户明确开工指令进入执行。访谈、方向认可和核验完成均属于规划。
+- 使用宿主原生交互澄清需求，涉及产品边界和演进期权时交用户决定。按需查原子提交的微卡片。
 - 用户明确请求时执行一次只读计划核验。按 [bbx-plan-max](../skills/bbx-plan-max/SKILL.md) 保留锁定目标和定向焦点，并在聊天正文呈报结论。
 - `/learn` 或会话高价值纠偏先写入工作区本地 `LEARNINGS.md`（与 `TODO.md`、`IDEAS.md` 一并用 `.git/info/exclude` 隔离）。未经用户显式允许严禁直改 `AGENTS.md` 或全局规则；获准合入后清理已吸收条目。
 
 ## 动码与交付
 
-- 文档、配置与可单线完成的常规改动在当前工作区原地处理，不建子工作区。仅改文档或配置时不自动 `git commit`；动到业务源码时完成相称局部验测，并在收尾以不带 `(Recommended)` 的选项询问用户是否提交本次明确改动的文件。
-- 多窗口并发冲突时按需使用独立子工作区。多切片并发、高风险重构和核心状态机适用隔离编队。编队决策以用户已批准的计划或明确指令为准；若未走计划或从原地直改临时升级为编队，启动前发一次不带 `(Recommended)` 的轻确认。
-- 派工前用 `context_refs` 指向可复用的接口、测试和契约。常规切片由运行时直接并发交付，陌生模块、规约缺项和失败切片按需交 [bbx-squad-lead](../agents/bbx-squad-lead.md) 接盘。
-- 整批合流后核对变更范围，运行相称门禁，汇总编码员的实质假设。尾锚点由运行时对 `merge-main` 触发宿主 `force_ask`，用户确认的是通过验收的 `verified_sha`。
+- AGY 原地编辑限于文档、配置、薄接口签名和数行微调。文档或配置原地修改后按用户指令提交。实质性源码改动、首批脚手架与测试、合流后的跨文件修正、UI 或功能迭代以及验测脚本均直接用 `bbx_work` 交给 Codex，并传入 `agy_session`。
+- 按用户任务直接派工，常规任务可跳过 `/plan`，原地改动升级为隔离派工时也直接调用 `bbx_work`。用 `context_refs` 指向可复用的接口、测试和契约。陌生模块、规约缺项和失败切片按需交 [bbx-squad-lead](../agents/bbx-squad-lead.md) 接盘。
+- 单片有两种可行实现时常用 `race=2`，保护验测引用的脚本。合流后常规用 `bbx_exec` 在 `cow` 隔离副本中并行实证审查。AGY 亲自核对最终 `git diff` 和变更范围，运行相称门禁，汇总编码员的实质假设。
+- 运行时对 `bbx_merge_main` 或 `bbx merge-main` 触发宿主 `force_ask`。用户在此确认通过验收的 `verified_sha`。
 - 现状文档与注释需能由当前提交独立理解。用户明确要求整理仓库时按 [REPO_HYGIENE.md](REPO_HYGIENE.md) 执行。

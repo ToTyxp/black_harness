@@ -5,65 +5,93 @@ description: BBX 隔离编队、异常恢复、验测交付与审查手册。
 
 # BBX 派工与合流手册
 
-示例中的运行时入口为 `~/.gemini/config/plugins/bbx-runtime/bin/bbx`。若设置了 `BBX_RUNTIME_BIN`，以该变量所指的可执行文件替换示例入口。替换参数占位符并对实际文件路径加引号。示例中的提示词路径指向已安装的 `bbx-conductor/prompts/`。
+主控使用 8 个原生 MCP 工具。CLI 提供对应的 8 个子命令及 `recast`、`gc`，共 10 个。示例使用 `~/.gemini/config/plugins/bbx-runtime/bin/bbx`，设置 `BBX_RUNTIME_BIN` 时改用该变量指向的可执行文件。替换参数占位符并为实际文件路径加引号。MCP 的仓库和文件参数传宿主绝对路径。示例提示词路径指向已安装的 `bbx-conductor/prompts/`。
 
-## 授权与隔离
+| 用途 | MCP 工具 | CLI 等价入口 |
+| --- | --- | --- |
+| 核心 · 隔离派工 | `bbx_work` | `bbx work` |
+| 核心 · 探路与审查 | `bbx_exec` | `bbx exec` |
+| 核心 · 合回主干 | `bbx_merge_main` | `bbx merge-main` |
+| 核心 · 查询状态 | `bbx_status` | `bbx status` |
+| 恢复 · 运行或续跑切片 | `bbx_run` | `bbx run` |
+| 恢复 · 合流到交付分支 | `bbx_land_batch` | `bbx land-batch` |
+| 恢复 · 更新切片规约 | `bbx_update_spec` | `bbx update-spec` |
+| 恢复 · 复验与落票 | `bbx_reverify` | `bbx reverify` |
 
-以宿主原生计划 `Proceed` 或用户明确开工指令作为首锚点。获批的编队计划直接调用 `batch-init` 冻结批次并进入并发派工，无需在开工后再做重复提问。若未走计划或从原地修改临时升级为编队，启动前先用不带 `(Recommended)` 的选项请用户确认编队范围。
+重大计划以宿主原生 `Proceed` 或用户明确开工指令进入执行。已明确的常规任务直接派工，可跳过 `/plan`。按 [GEMINI.md](GEMINI.md) 决定原地编辑范围。
 
-文档、配置与常规小改在当前工作区完成。多窗口避让可按需使用 `child-create`。`batch-init` 创建或复用子工作区。核心实现模块互不重叠时，直接冻结切片，省去手工预提交共享契约骨架。多个切片依赖同一处契约变更时，先在子工作区确定并提交共用接口，再冻结切片。
+## `bbx_work` 隔离派工
+
+派工和审查都传当前 AGY 会话 ID，MCP 用 `agy_session`，CLI 用 `--agy-session <cid>`。BBX 按会话 ID 零拷贝交接上下文，主控只需补充任务意图、写入范围和验收条件。
+
+- **N=1 单任务**。传 `intent`、交付分支 `branch` 和必填的可执行 `verify_cmd`，直接运行单切片，无需 `slices.json`。默认全仓可写，可用 `allow` 收窄、用 `protect` 排除受保护路径，并通过 `context_refs` 指向仓内接口、契约和测试。
+- **N>1 并行切片**。用 `slices` 传数组，或用 `slices_file` 指向 JSON 文件。按核心实现模块划分互不重叠的写入范围。每片写清标识、意图、目标、`scope.allowed`、`scope.protected`、`context_refs` 和验收条件。切片缺省的 `verify_cmd` 继承批次级 `verify_cmd`，单片可覆盖。
+- **单片候选竞跑**。遇到两种可行实现时常规使用 `race=2`。支持 1 至 3 路，1 为单路。候选在独立工作树使用同一规约和验测，运行时择一落票。若 `verify_cmd` 引用仓内测试或验测脚本，用 `protect` 覆盖这些文件，保证各候选接受同一验收条件。
+
+用运行时返回的 `run_id` 和切片标识跟踪交付。运行时检查 `git_fence`，在临时检出副本执行冻结的验测，通过后自动落票。
 
 ```text
-~/.gemini/config/plugins/bbx-runtime/bin/bbx child-create <repo> feat/<slug>
-~/.gemini/config/plugins/bbx-runtime/bin/bbx batch-init <repo> --branch feat/<slug> --goal "<goal>" --slices-file <slices_file>
+~/.gemini/config/plugins/bbx-runtime/bin/bbx work <repo> --branch feat/<slug> --intent "<intent>" --verify-cmd "<verify_cmd>" --agy-session <cid>
+~/.gemini/config/plugins/bbx-runtime/bin/bbx work <repo> --branch feat/<slug> --goal "<goal>" --slices-file <slices_file> --verify-cmd "<default_verify_cmd>" --agy-session <cid>
+~/.gemini/config/plugins/bbx-runtime/bin/bbx work <repo> --branch feat/<slug> --intent "<intent>" --verify-cmd "<verify_cmd>" --race 2 --protect '["tests/**"]' --agy-session <cid>
 ```
 
-## 冻结切片与并发直发
+## `bbx_exec` 探路与实证审查
 
-按核心实现模块划分垂直切片。每片写清意图、目标、`scope.allowed`、`scope.protected`、`context_refs`、验收条件和可执行的 `verify_cmd`。以运行时返回的 `run_id` 和切片标识为准。用 `run-batch --auto-stage` 乐观并发派工，运行时检查提交围栏并实跑冻结验测，通过后自动落票。
+探查陌生模块时，从 `bbx-steward status <repo>` 的 `atlas_audit_path` 定位当前接口签名、源码和拓扑体检。字段为 `null` 时，定点查源码和契约测试。对独立问题可用 `readonly` 和 `multi_agent=true` 并行探路。按用户要求进行的计划核验也使用 `readonly`，档位与输入见 [bbx-plan-max](../skills/bbx-plan-max/SKILL.md)。
 
-单个切片有多种实现方向且结果分歧风险较高时，用 `run --race` 并行尝试。参数接受 1 至 3，1 为单路执行。各候选使用同一切片规约与验测，运行时落票一份通过的候选。
+合回主干前，常规调用 `bbx_exec(sandbox='cow', multi_agent=true, agy_session=...)`，把实际交付工作区作为 `repo`，在隔离副本并行检查各风险面并实跑增量验测。用 Issue 卡片报告可复现缺陷。把合流后的跨文件修正用 `bbx_work` 交给 Codex，修正后按最终变更面复审。
 
 ```text
-~/.gemini/config/plugins/bbx-runtime/bin/bbx run-batch <repo> <run_id> --auto-stage
-~/.gemini/config/plugins/bbx-runtime/bin/bbx run <repo> <run_id> <slice_id> --race 2 --auto-stage
+bbx-steward status <repo>
+~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <repo> --sandbox readonly --multi-agent --agy-session <cid> --instructions <conductor_prompts>/PLAN_AUDIT_PROMPT.md --prompt <discovery_scope> --out <discovery_out> --effort <level>
+~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <child_wt> --sandbox cow --multi-agent --agy-session <cid> --instructions <conductor_prompts>/CODE_REVIEW_PROMPT.md --prompt <review_scope> --out <review_out> --effort <level>
 ```
 
-## 按需接盘
+按用户指定的模型传 `--model <model>`。手工双席盲审按用户指定的范围与档位执行。两席在目标工作树外的 `scratch/` 分别准备和读取自己的工件，各做一次只读审阅，主控汇总共同硬伤和各自发现的演进期权。
 
-按运行时记录定位异常。仅在规约缺项、陌生模块需要探路、异常中断或交付失败时唤起 [bbx-squad-lead](../agents/bbx-squad-lead.md)。首行填写锁定信息 `[SUBAGENT_LOCK role=squad_lead task=<slice_id> wt=<wt_real> repo=<repo_real>]`，后续交接批次、失败原因及影响取舍的用户原话。主控经用户确认更新规约后，队长按当前状态恢复。候选提交不变且只修验测命令或清理脏树时优先复验。
+## `bbx_merge_main` 主干交付
+
+AGY 亲自核对交付分支自基线起的最终 `git diff`，核对变更范围、公开入口和文档门面，运行与影响面相称的门禁。局部改动验相关入口，共享契约覆盖受影响子域和调用方，全局依赖、工具链或核心运行时变动走全仓验收。
+
+核对主干漂移，汇总改动、实测和编码员的实质假设，以通过验收的交付分支 HEAD 为 `verified_sha`。运行时对 `bbx_merge_main` 或 `bbx merge-main` 触发宿主 `force_ask`，由用户确认该 SHA 后快进。遇其他窗口的未提交改动时保留现场，待清理后重试同一 SHA。若主干推进导致分叉，在交付分支处理冲突，按最终变更面重验，并以新 SHA 确认合回。
+
+```text
+~/.gemini/config/plugins/bbx-runtime/bin/bbx merge-main <repo> feat/<slug> <verified_sha> --cleanup
+```
+
+## `bbx_status` 运行状态
+
+按仓库、批次和切片逐级查看账本。用 `pool=true` 查看热池，用 `probe=true` 运行健康探测，需要近期账本统计时加 `stats=true`。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx status <repo> <run_id> <slice_id>
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx status --pool
-~/.gemini/config/plugins/bbx-runtime/bin/bbx probe --stats
-~/.gemini/config/plugins/bbx-runtime/bin/bbx update-spec <repo> <run_id> <slice_id> --patch '<spec_patch_json>'
+~/.gemini/config/plugins/bbx-runtime/bin/bbx status --probe --stats
+```
+
+## 高频恢复
+
+规约缺项、陌生模块需要探路、异常中断或交付失败时，可唤起 [bbx-squad-lead](../agents/bbx-squad-lead.md)。首行填 `[SUBAGENT_LOCK role=squad_lead task=<slice_id> wt=<wt_real> repo=<repo_real>]`，附批次、失败原因和影响取舍的用户原话。
+
+- **`bbx_run`**。启动待运行切片或用 `continue=true` 恢复绑定会话。可用 `findings` 传失败证据和修正要求。将 `auto_stage` 设为 `true`，通过验测后自动落票。
+- **`bbx_land_batch`**。记录交付分支基线，同批切片取得 `staged_oid` 后对待合流批次设置 `handoff=true`。AGY 可在 `child_wt` 修正薄接口接线。涉及切片语义的冲突用 `bbx_run` 的 `rebase_target=true` 和 `auto_stage=true` 交回原热会话，以当前交付分支为基准修正并复验，再完成合流。
+- **`bbx_update_spec`**。主控提交最小 JSON 补丁补齐规约，并让切片按更新后的状态续跑或复验。
+- **`bbx_reverify`**。候选提交未变且只修正验测命令或清理脏树时，优先复验。设置 `auto_stage=true` 可在通过后自动落票，也可恢复 `pending_stage`。
+
+```text
+~/.gemini/config/plugins/bbx-runtime/bin/bbx run <repo> <run_id> <slice_id> --continue --auto-stage
+~/.gemini/config/plugins/bbx-runtime/bin/bbx land-batch <repo> <run_id> --handoff
+~/.gemini/config/plugins/bbx-runtime/bin/bbx run <repo> <run_id> <slice_id> --rebase-target --auto-stage
+~/.gemini/config/plugins/bbx-runtime/bin/bbx update-spec <repo> <run_id> <slice_id> --patch '{"verify_cmd":"<verify_cmd>"}'
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx reverify <repo> <run_id> <slice_id> --auto-stage
 ```
 
-## 整批合流与主干确认
+## CLI 专用恢复与清理
 
-1. 同批切片全部取得 `staged_oid` 后调用 `land-batch --handoff`。合流前记录子分支基线。出现冲突时，主控在 `child_wt` 处理导入、注册等薄接线冲突。涉及行为、数据不变量或跨模块语义的冲突交回原切片，由 `run --rebase-target --auto-stage` 在原热会话中以当前子分支为基准修正并复验落票，再完成合流。
-2. 在子工作区审查自基线起的差异。公开入口和架构变动时同步对应门面。局部改动运行相关门禁和测试，共享契约改动覆盖实际受影响的子域和调用方。全局依赖、工具链、测试框架、核心运行时或影响面无法收敛时走全仓验收。高风险批次加一次隔离代码审查。
-3. 总结改动与实测并核对主干漂移。以通过验收的子分支 HEAD 为 `verified_sha`。运行时对 `merge-main` 返回宿主 `force_ask`，在该尾锚点由用户确认快进。遇到其他窗口的未提交改动时保留现场，待清理后重试同一 SHA。主干推进导致分叉时，在已合流子分支解决冲突，按最终变更面重验，并用新的 SHA 走尾锚点。
+切片提交历史越界时用 `recast` 重铸，随后按状态续跑。用 `gc` 查看可回收的工作树和引用，确认清单后加 `--apply` 执行清理。
 
 ```text
-~/.gemini/config/plugins/bbx-runtime/bin/bbx land-batch <repo> <run_id> --handoff
-~/.gemini/config/plugins/bbx-runtime/bin/bbx run <repo> <run_id> <slice_id> --rebase-target --auto-stage
-~/.gemini/config/plugins/bbx-runtime/bin/bbx merge-main <repo> feat/<slug> <verified_sha> --cleanup
+~/.gemini/config/plugins/bbx-runtime/bin/bbx recast <repo> <run_id> <slice_id> --reason "<reason>"
+~/.gemini/config/plugins/bbx-runtime/bin/bbx gc <repo>
 ```
-
-## 只读探路、计划核验与代码审查
-
-探查陌生模块时，先查 `bbx-steward status <repo>`，读取该仓库条目的 `atlas_audit_path` 以定位当前版本的接口签名、源码位置和拓扑体检。字段为 `null` 时，从所需源码与契约测试定点确认。需要并行探索时，用 `exec --sandbox readonly --multi-agent`，在提示词中写清探查问题与期望证据。
-
-代码审查在 `cow` 隔离副本内实跑增量验证，整批审查传实际子工作区。用 `--multi-agent` 分查独立风险面。计划核验在 `readonly` 模式按用户授权执行，档位与输入见 [bbx-plan-max](../skills/bbx-plan-max/SKILL.md)。每席运行一次。代码审查用 Issue 卡片报告实证缺陷，计划核验用 `feasibility_gaps` 和 `horizon_tradeoffs` 回报。明确锁定的产品决策及演进期权由用户拍板。
-
-```text
-bbx-steward status <repo>
-~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <repo> --sandbox readonly --multi-agent --instructions <conductor_prompts>/PLAN_AUDIT_PROMPT.md --prompt <discovery_scope> --out <discovery_out> --effort <level>
-~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <repo> --sandbox cow --multi-agent --instructions <conductor_prompts>/CODE_REVIEW_PROMPT.md --prompt <review_scope> --out <review_out> --effort <level>
-~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <repo> --sandbox readonly --instructions <conductor_prompts>/PLAN_AUDIT_PROMPT.md --prompt <plan> --out <audit_out> --effort <level>
-```
-
-按用户指定的模型使用 `--model <model>`。手工双席盲审由用户显式触发并确认范围与档位，两席在目标工作树外的 `scratch/` 分别准备与读取自己的工件，按同一范围独立只读审阅。主控汇总共同硬伤和独立的演进期权。
