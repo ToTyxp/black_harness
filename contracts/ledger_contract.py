@@ -25,6 +25,7 @@ VALID_ACTIONS = frozenset({
     "turn_complete",
     "turn_failed",
     "verify_failed",
+    "work",
     "run_batch",
     "land_batch",
     "merge_main",

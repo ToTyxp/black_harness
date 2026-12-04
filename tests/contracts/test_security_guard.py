@@ -236,6 +236,15 @@ class SecurityGuardContractTests(unittest.TestCase):
                 self.assertIsNone(self.guard.classify_bbx_command(command, str(self.wt)))
                 self.assertEqual(self.host(command=command).action, "deny")
 
+    def test_coordinator_cli_work_accepts_comma_separated_and_json_array_options(self):
+        work = ("work", str(self.repo), "--branch", "feat/topic", "--intent", "Test", "--verify-cmd", "true")
+        for value, action in (
+            ("docs/**,README.md", "allow"), ('["docs/**", "README.md"]', "allow"),
+            ("docs/**,,README.md", "deny"), ("[broken", "deny"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(self.host(command=self.bbx(*work, "--allow", value)).action, action)
+
     def test_classification_prefixes_and_confirmation(self):
         command = self.bbx("run", str(self.repo), "run-1", "security", "--continue", "--note=some text")
         prefixed = "BBX_TAG='test run' " + command
@@ -299,6 +308,28 @@ class SecurityGuardContractTests(unittest.TestCase):
                     self.assertEqual(self.host(tool, args=payload, login=self.lock).action, "deny")
                     self.assertEqual(self.host(tool, args=payload, login="").action, "deny")
 
+    def test_coordinator_cli_and_mcp_exec_can_read_brain_prompts(self):
+        prompt = self.brain / "prompt.md"
+        prompt.write_text("Review the repository.", encoding="utf-8")
+        cli = ("exec", str(self.repo), "--prompt", str(prompt), "--sandbox", "cow")
+        args = {"repo": str(self.repo), "prompt": str(prompt), "sandbox": "cow"}
+        self.assertEqual(self.host(command=self.bbx(*cli)).action, "allow")
+        for tool, payload in self.mcp_calls("exec", args):
+            with self.subTest(tool=tool, payload=payload):
+                self.assertEqual(self.host(tool, args=payload).action, "allow")
+
+        for out, action in (
+            (str(self.wt / "out.json"), "allow"),
+            (str(self.brain / "out.json"), "deny"),
+            (str(self.antigravity), "deny"),
+            (str(self.home / ".netrc"), "deny"),
+        ):
+            with self.subTest(out=out):
+                self.assertEqual(self.host(command=self.bbx(*cli, "--out", out)).action, action)
+            for tool, payload in self.mcp_calls("exec", {**args, "out": out}):
+                with self.subTest(tool=tool, payload=payload):
+                    self.assertEqual(self.host(tool, args=payload).action, action)
+
     def test_mcp_denies_invalid_arguments_and_protected_operands(self):
         repo = {"repo": str(self.repo)}
         work = {**repo, "branch": "feat/topic"}
@@ -309,9 +340,9 @@ class SecurityGuardContractTests(unittest.TestCase):
             ("status", {"repo": str(self.home)}),
             ("status", {"slice_id": "security"}),
             ("exec", {**repo, "prompt": "prompt.md"}),
-            ("exec", {**repo, "prompt_text": "Test", "out": str(self.brain / "out.json")}),
             ("exec", {**repo, "prompt": str(self.wt / "alias")}),
             ("exec", {**repo, "Prompt_Text": "Test"}),
+            ("work", {**work, "repo": str(self.brain), "intent": "Test", "verify_cmd": "true"}),
             ("work", {**work, "intent": "Test", "verify_cmd": "cat ~/.netrc"}),
             ("work", {**work, "intent": "Test", "verify_cmd": "cat ~/.gemini/antigravity/antigravity_state.pbtxt"}),
             ("work", {**work, "slices": [{"verify_cmd": "git push"}]}),

@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 from contracts.cli_contract import (
-    MCP_PLUGIN_SERVER_NAMES, MCP_SERVER_KEY, extract_mcp_host_paths, extract_mcp_verify_cmds,
+    MCP_PLUGIN_SERVER_NAMES, MCP_SERVER_KEY, extract_mcp_host_path_access, extract_mcp_verify_cmds,
     mcp_args_to_cli_argv, normalize_host_mcp_tool,
 )
 from contracts.guard_contract import GuardVerdict, HostToolRequest, SessionIdentity, SliceBindingLookup, VerdictAction
@@ -141,9 +141,16 @@ def _mcp_verdict(
 ) -> GuardVerdict:
     mcp_args_to_cli_argv(subcommand, args)
     if protected.touches(cwd) or any(
-        protected.touches(path, include_ancestors=True) for path in extract_mcp_host_paths(subcommand, args)
+        protected.touches(path, include_ancestors=is_write)
+        for path, is_write in extract_mcp_host_path_access(subcommand, args)
     ):
         return GuardVerdict("deny", "BBX MCP operation touches a protected path.", identity)
+    # Repository operations can traverse the checkout and reach protected descendants.
+    repo = args.get("repo")
+    if repo is not None and protected.touches(
+        repo, include_ancestors=True, write=subcommand not in {"exec", "status"},
+    ):
+        return GuardVerdict("deny", "BBX MCP repository contains a protected path.", identity)
     verify_cmds = extract_mcp_verify_cmds(subcommand, args)
     if verify_cmds:
         worker_paths = ProtectedPaths.for_host(protected.home, coordinator=False)

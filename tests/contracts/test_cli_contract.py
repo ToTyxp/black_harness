@@ -14,12 +14,14 @@ from contracts.cli_contract import (
     MCP_RECOVERY_SUBCOMMANDS,
     build_bbx_parser,
     build_mcp_tool_schemas,
+    extract_mcp_host_path_access,
     extract_mcp_host_paths,
     extract_mcp_verify_cmds,
     mcp_args_to_cli_argv,
     mcp_tool_name,
     normalize_host_mcp_tool,
     parse_bbx_subcommand_args,
+    parse_string_list_option,
     subcommand_from_mcp_tool,
     validate_bbx_subcommand_options,
 )
@@ -63,6 +65,29 @@ class CliContractTests(unittest.TestCase):
                 with self.subTest(mode=mode, flag=flag):
                     value = "1" if flag == "--race" else "[]"
                     self.assertIn(flag, validate_bbx_subcommand_options("work", branch | mode | {flag: value}))
+
+    def test_work_string_list_options(self):
+        options = {"--branch": "feat/test", "--intent": "Implement", "--verify-cmd": "pytest"}
+        argv = ["/repo", *(f"{flag}={value}" for flag, value in options.items())]
+        paths = ["docs/**", "README.md"]
+        for flag in ("--allow", "--protect", "--context-refs"):
+            for raw, expected in (
+                (paths, paths), (' ["docs/**", "README.md"] ', paths), (" docs/** , README.md ", paths),
+                ("README.md", ["README.md"]), ("[]", []), ([], []),
+            ):
+                with self.subTest(flag=flag, raw=raw):
+                    self.assertEqual(parse_string_list_option(flag, raw), expected)
+                    self.assertIsNone(validate_bbx_subcommand_options("work", options | {flag: raw}))
+                    if isinstance(raw, str):
+                        parsed, _ = parse_bbx_subcommand_args("work", [*argv, f"{flag}={raw}"])
+                        self.assertEqual(json.loads(parsed[flag]), expected)
+            for raw in ("", "docs/**, ,README.md", "README.md,", " [broken", '[""]', "[1]", [" "], None):
+                with self.subTest(flag=flag, raw=raw):
+                    with self.assertRaisesRegex(ValueError, flag):
+                        parse_string_list_option(flag, raw)
+                    self.assertIn(flag, validate_bbx_subcommand_options("work", options | {flag: raw}))
+                    if isinstance(raw, str):
+                        self.assertEqual(parse_bbx_subcommand_args("work", [*argv, f"{flag}={raw}"]), (None, []))
 
     def test_recovery_and_status_option_rules(self):
         self.assertIn("Unknown", validate_bbx_subcommand_options("stage", {}))
@@ -220,13 +245,21 @@ class McpContractTests(unittest.TestCase):
         self.assertEqual(json.loads(payload), slices)
 
     def test_extract_guard_operands(self):
-        self.assertEqual(extract_mcp_host_paths("exec", {
+        exec_args = {
             "repo": "/repo", "prompt": "/prompt", "instructions": "/instructions", "schema": "/schema", "out": "/out",
             "agy_session": "session-dir",
-        }), ["/repo", "/prompt", "/instructions", "/schema", "/out"])
+        }
+        self.assertEqual(extract_mcp_host_paths("exec", exec_args), [
+            "/repo", "/prompt", "/instructions", "/schema", "/out",
+        ])
         self.assertEqual(extract_mcp_host_paths("status", {"repo": "/repo"}), ["/repo"])
-        self.assertEqual(extract_mcp_host_paths("work", {"repo": "/repo", "slices_file": "/slices.json",
-                                                        "context_refs": ["README.md"]}), ["/repo", "/slices.json"])
+        work_args = {"repo": "/repo", "slices_file": "/slices.json", "context_refs": ["README.md"]}
+        self.assertEqual(extract_mcp_host_paths("work", work_args), ["/repo", "/slices.json"])
+        self.assertEqual(extract_mcp_host_path_access("exec", exec_args), [
+            ("/repo", False), ("/prompt", False), ("/instructions", False), ("/schema", False), ("/out", True),
+        ])
+        self.assertEqual(extract_mcp_host_path_access("status", {"repo": "/repo"}), [("/repo", False)])
+        self.assertEqual(extract_mcp_host_path_access("work", work_args), [("/repo", False), ("/slices.json", False)])
         self.assertEqual(extract_mcp_verify_cmds("work", {
             "verify_cmd": "pytest", "slices": [{"verify_cmd": "make check"}, {"spec": {"verify_cmd": "make test"}}],
         }), ["pytest", "make check", "make test"])

@@ -142,12 +142,11 @@ MCP_CORE_SUBCOMMANDS = ("work", "exec", "merge-main", "status")
 MCP_RECOVERY_SUBCOMMANDS = ("run", "land-batch", "update-spec", "reverify")
 MCP_EXPOSED_SUBCOMMANDS = MCP_CORE_SUBCOMMANDS + MCP_RECOVERY_SUBCOMMANDS
 
+_STRING_LIST_OPTIONS = ("--allow", "--protect", "--context-refs")
 _JSON_ARRAY_ITEMS = {
     "--slices": dict,
     "--findings": dict,
-    "--allow": str,
-    "--protect": str,
-    "--context-refs": str,
+    **dict.fromkeys(_STRING_LIST_OPTIONS, str),
 }
 _JSON_OPTIONS = (*_JSON_ARRAY_ITEMS, "--patch")
 _SCOPE_KEYS = ("allowed", "protected")
@@ -213,6 +212,21 @@ def build_bbx_parser(parser_cls: Any, handlers: Mapping[str, Callable[..., Any]]
     return parser
 
 
+def parse_string_list_option(flag: str, raw: Any) -> list[str]:
+    """Parse a list, a JSON array, or comma-separated text for a string-list option."""
+    if isinstance(raw, str):
+        if raw.lstrip().startswith("["):
+            try:
+                raw = json.loads(raw)
+            except (ValueError, RecursionError) as exc:
+                raise ValueError(f"{flag} requires a valid JSON array") from exc
+        else:
+            raw = [part.strip() for part in raw.split(",")]
+    if not isinstance(raw, list) or any(not isinstance(item, str) or not item.strip() for item in raw):
+        raise ValueError(f"{flag} requires a list of nonempty strings")
+    return list(raw)
+
+
 def parse_bbx_subcommand_args(
     subcommand: str,
     args: Sequence[str],
@@ -271,6 +285,13 @@ def parse_bbx_subcommand_args(
         elif not allow_unknown:
             return None, []
         index += 1
+    # The CLI work handler consumes these options as JSON.
+    for flag in _STRING_LIST_OPTIONS:
+        if flag in options:
+            try:
+                options[flag] = json.dumps(parse_string_list_option(flag, options[flag]))
+            except ValueError:
+                return None, []
     return options, positionals
 
 
@@ -302,7 +323,7 @@ def _json_option_error(flag: str, value: Any) -> Optional[str]:
 
 
 def validate_bbx_subcommand_options(
-    subcommand: str, options: Mapping[str, str], *, positionals: Sequence[str] = ()
+    subcommand: str, options: Mapping[str, Any], *, positionals: Sequence[str] = ()
 ) -> Optional[str]:
     """Return an error for invalid CLI options or misordered status operands."""
     spec = BBX_SUBCOMMANDS.get(subcommand)
@@ -322,7 +343,7 @@ def validate_bbx_subcommand_options(
             if not options.get("--verify-cmd", "").strip():
                 return "work --intent requires --verify-cmd"
         else:
-            for flag in ("--race", "--allow", "--protect", "--context-refs"):
+            for flag in ("--race", *_STRING_LIST_OPTIONS):
                 if flag in options:
                     return f"work {flag} requires --intent and conflicts with --slices or --slices-file"
     elif subcommand == "status":
@@ -341,9 +362,15 @@ def validate_bbx_subcommand_options(
     for flag in _JSON_OPTIONS:
         if flag not in options or (flag in ("--slices", "--patch") and options[flag] == "-"):
             continue
+        if flag in _STRING_LIST_OPTIONS:
+            try:
+                parse_string_list_option(flag, options[flag])
+            except ValueError as exc:
+                return str(exc)
+            continue
         try:
             value = json.loads(options[flag])
-        except (ValueError, RecursionError):
+        except (TypeError, ValueError, RecursionError):
             return f"{flag} requires valid JSON"
         if error := _json_option_error(flag, value):
             return error
@@ -550,14 +577,19 @@ def mcp_args_to_cli_argv(
     return argv, stdin_payload
 
 
-def extract_mcp_host_paths(subcommand: str, arguments: Mapping[str, Any]) -> list[str]:
-    """Return the top-level host path operands for inspection by the guard."""
+def extract_mcp_host_path_access(subcommand: str, arguments: Mapping[str, Any]) -> list[tuple[str, bool]]:
+    """Return top-level host paths paired with whether the tool writes to them."""
     spec = BBX_SUBCOMMANDS.get(subcommand)
     if spec is None:
         return []
     keys = [name for name, _ in _positional_specs(spec) if name == "repo"]
     keys.extend(_mcp_option_key(opt.flag) for opt in spec.options if opt.file_operand)
-    return [value for key in keys if isinstance(value := arguments.get(key), str)]
+    return [(value, key == "out") for key in keys if isinstance(value := arguments.get(key), str)]
+
+
+def extract_mcp_host_paths(subcommand: str, arguments: Mapping[str, Any]) -> list[str]:
+    """Return the top-level host path operands for inspection by the guard."""
+    return [path for path, _ in extract_mcp_host_path_access(subcommand, arguments)]
 
 
 def extract_mcp_verify_cmds(subcommand: str, arguments: Mapping[str, Any]) -> list[str]:

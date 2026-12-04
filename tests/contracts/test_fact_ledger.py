@@ -41,6 +41,14 @@ class FactLedgerTests(unittest.TestCase):
         self.assertEqual([record["event_id"] for record in batch], [second])
         self.assertEqual(self.ledger.read_outbound_allowlist_batch(since_cursor=after), ((), after))
 
+    def test_work_action_is_preserved_in_storage_and_projection(self):
+        event_id = self.ledger.append_event(FactEventInput("worktree_occ", "work", 0))
+        (daily,) = self.events.glob("*.jsonl")
+        local = json.loads(daily.read_bytes())
+        self.assertEqual((local["event_id"], local["action"]), (event_id, "work"))
+        (record,), _ = self.ledger.read_outbound_allowlist_batch()
+        self.assertEqual((record["event_id"], record["action"]), (event_id, "work"))
+
     def test_daily_symlink_is_neither_read_nor_appended(self):
         self.events.mkdir(parents=True)
         target = self.root / "unrelated.jsonl"
