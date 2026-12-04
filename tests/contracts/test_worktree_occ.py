@@ -1,12 +1,16 @@
 """Tier-1 worktree OCC exams using real Git repositories."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import json
 import os
 from pathlib import Path
+import shlex
+import signal
 import subprocess
+import sys
 import tempfile
+from textwrap import dedent
 from threading import Barrier, Event
 from time import monotonic, sleep
 import unittest
@@ -101,6 +105,19 @@ class WorktreeOccExam(unittest.TestCase):
     def verifier(self, **kwargs):
         with patch.object(_verify, "_execute", **kwargs) as execute:
             yield execute
+
+    def interrupt_reverify_stage(self, engine, sid):
+        staged_ref = _git.staged_ref("batch", sid)
+        publish = _git.publish_ref
+
+        def interrupt(repo, ref, oid):
+            publish(repo, ref, oid)
+            if ref == staged_ref:
+                raise KeyboardInterrupt
+
+        with patch.object(_git, "publish_ref", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            engine.reverify_slice(self.repo, "batch", sid, auto_stage=True, expect_round=1)
+        return staged_ref
 
     def test_parallel_rounds_publish_and_fast_forward(self):
         barrier = Barrier(2, timeout=8)
@@ -327,6 +344,44 @@ class WorktreeOccExam(unittest.TestCase):
         verify = _verify.verify(self.repo, self.base, frozen)
         self.assertTrue(verify["ok"], verify)
         self.assertFalse((self.repo / "local-cache.tmp").exists())
+
+    def test_verifier_signals_stop_the_process_group(self):
+        script = dedent("""\
+            from pathlib import Path
+            import signal
+            import sys
+            from boxes.worktree_occ import _verify
+
+            previous = signal.getsignal(signal.SIGTERM)
+            try:
+                _verify._execute(Path(sys.argv[1]), Path(sys.argv[1]), sys.argv[2], sys.stdout)
+            finally:
+                assert signal.getsignal(signal.SIGTERM) == previous
+                print("Handler restored", flush=True)
+        """)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(sig=sig):
+                ready = self.root / f"verify-{sig.name}"
+                # The shell and its descendant hold the output pipe and ignore SIGTERM.
+                frozen = f"trap '' TERM; sleep 30 & child=$!; echo $$ > {shlex.quote(str(ready))}; wait \"$child\""
+                with subprocess.Popen([sys.executable, "-B", "-c", script, str(self.root), frozen],
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as parent:
+                    try:
+                        deadline = monotonic() + 5
+                        while not (ready.exists() and ready.stat().st_size) and monotonic() < deadline:
+                            sleep(0.01)
+                        self.assertTrue(ready.is_file() and ready.stat().st_size, "Verifier did not start")
+                        parent.send_signal(sig)
+                        output, _ = parent.communicate(timeout=5)
+                    except BaseException:
+                        if ready.is_file() and (group := ready.read_text().strip()):
+                            with suppress(ProcessLookupError):
+                                os.killpg(int(group), signal.SIGKILL)
+                        parent.kill()
+                        parent.communicate()
+                        raise
+                self.assertNotEqual(parent.returncode, 0)
+                self.assertIn(b"Handler restored", output)
 
     def test_handoff_recovers_under_policy_lock_and_never_advances_zero_slices(self):
         def worker(request):
@@ -714,45 +769,69 @@ class WorktreeOccExam(unittest.TestCase):
         self.assertEqual(result["handoff"]["conflicted_slices"], ["second"])
         self.assertEqual((Path(result["child_wt"]) / "src/shared.txt").read_text(encoding="utf-8"), "first\n")
 
-    def test_reverify_auto_stage_resumes_interrupted_pending_stage(self):
-        turns = []
-
+    def test_reverify_auto_stage_checks_expect_round_before_resuming_pending_stage(self):
         def worker(request):
-            turns.append(self.commit(request))
+            self.commit(request)
             return complete()
 
         engine = WorktreeOccEngine(worker)
         run = self.init(engine, "resume")
         worker_wt = Path(run["slices"]["resume"]["wt_real"])
-        self.assertTrue(engine.run_slice(self.repo, "batch", "resume")["ok"])
-        staged_ref = _git.staged_ref("batch", "resume")
-        publish = _git.publish_ref
-
-        def interrupt(repo, ref, oid):
-            publish(repo, ref, oid)
-            if ref == staged_ref:
-                raise KeyboardInterrupt
-
-        with patch.object(_git, "publish_ref", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
-            engine.reverify_slice(self.repo, "batch", "resume", auto_stage=True, expect_round=1)
+        first = engine.run_slice(self.repo, "batch", "resume")
+        self.assertTrue(first["ok"], first)
+        oid = first["pinned_oid"]
+        staged_ref = self.interrupt_reverify_stage(engine, "resume")
         pending = engine.status(self.repo, "batch", "resume")["run"]["slices"]["resume"]
-        self.assertEqual(pending["pending_stage"], turns[0])
+        self.assertEqual(pending["pending_stage"], oid)
         self.assertIsNone(pending["staged_oid"])
-        self.assertEqual(_git.ref_oid(self.repo, staged_ref), turns[0])
+        self.assertEqual(pending["rounds"][-1]["round_id"], "r2")
+        self.assertEqual(_git.ref_oid(self.repo, staged_ref), oid)
+        for expected in (99, 1):
+            with self.subTest(expected=expected):
+                with self.assertRaises(BbxError) as err:
+                    engine.reverify_slice(self.repo, "batch", "resume", auto_stage=True, expect_round=expected)
+                self.assertEqual((err.exception.phase, err.exception.code), ("round", "ROUND_CONFLICT"))
+                self.assertEqual(engine.status(self.repo, "batch", "resume")["run"]["slices"]["resume"], pending)
+                self.assertEqual(_git.ref_oid(self.repo, staged_ref), oid)
+                self.assertEqual(_git.head(worker_wt), oid)
         with self.verifier() as verify:
-            result = engine.reverify_slice(self.repo, "batch", "resume", auto_stage=True, expect_round=1)
+            result = engine.reverify_slice(self.repo, "batch", "resume", auto_stage=True, expect_round=2)
             verify.assert_not_called()
         self.assertTrue(result["ok"], result)
         self.assertTrue(result["staged"])
         self.assertTrue(result["resumed_pending_stage"])
-        self.assertEqual((result["staged_oid"], result["staged_ref"], result["round_id"]), (turns[0], staged_ref, "r2"))
+        self.assertEqual((result["staged_oid"], result["staged_ref"], result["round_id"]), (oid, staged_ref, "r2"))
         recovered = engine.status(self.repo, "batch", "resume")["run"]["slices"]["resume"]
         self.assertIsNone(recovered["pending_stage"])
-        self.assertEqual(recovered["staged_oid"], turns[0])
+        self.assertEqual(recovered["staged_oid"], oid)
         self.assertEqual(len(recovered["rounds"]), 2)
-        self.assertFalse(worker_wt.exists())
-        self.assertEqual(len(turns), 1)
-        self.assertEqual(engine.land_batch(self.repo, "batch")["landed_oid"], turns[0])
+        self.assertEqual(_git.head(worker_wt), oid)
+
+    def test_reverify_auto_stage_preserves_clone_for_conflict_rebase(self):
+        def worker(request):
+            self.commit(request, destination="src/shared.txt")
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        run = self.init(engine, "first", "second")
+        worker_wt = Path(run["slices"]["second"]["wt_real"])
+        self.assertTrue(engine.run_slice(self.repo, "batch", "first", auto_stage=True)["staged"])
+        self.assertTrue(engine.run_slice(self.repo, "batch", "second")["ok"])
+        self.interrupt_reverify_stage(engine, "second")
+        resumed = engine.reverify_slice(self.repo, "batch", "second", auto_stage=True)
+        self.assertTrue(resumed["resumed_pending_stage"])
+        self.assertEqual(_git.head(worker_wt), resumed["staged_oid"])
+
+        handoff = engine.land_batch(self.repo, "batch", handoff=True)
+        self.assertTrue(handoff["advanced"], handoff)
+        self.assertTrue(handoff["partial"], handoff)
+        self.assertEqual(handoff["conflicted_slices"], ["second"])
+        rebased = engine.run_slice(self.repo, "batch", "second", rebase_target=True, auto_stage=True)
+        self.assertTrue(rebased["staged"], rebased)
+        self.assertEqual(rebased["base_sha"], handoff["landed_oid"])
+        landed = engine.land_batch(self.repo, "batch", handoff=True)
+        self.assertFalse(landed["partial"], landed)
+        self.assertEqual((Path(run["child_wt"]) / "src/shared.txt").read_text(), "second\n")
 
     def test_rebase_target_recovers_with_loose_and_packed_objects_in_same_session(self):
         for mode, file_count in (("loose", 1), ("pack", 120)):

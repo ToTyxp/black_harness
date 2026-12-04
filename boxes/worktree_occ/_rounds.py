@@ -349,12 +349,20 @@ class SliceRounds:
         if race > 1 and (continuation or findings or rebase_target):
             raise BbxError("race", "INVALID_RACE_MODE", "Race requires an independent worker dispatch")
         with state.slice_lock(run_id, sid):
-            item = item_for(state.run(run_id), sid)
-            if item.get("pending_race"):
-                return self._finish_race(repo, state, run_id, sid)
-            if reverify and auto_stage and item.get("pending_stage") and not item.get("staged_oid"):
-                staged = self.stage(repo, state, run_id, sid, cleanup=True)
-                return {**latest(item), **staged, "resumed_pending_stage": True}
+            with state.run_lock(run_id):
+                item = item_for(state.run(run_id), sid)
+                if item.get("pending_race"):
+                    return self._finish_race(repo, state, run_id, sid)
+                if reverify and auto_stage and (pending := item.get("pending_stage")) and not item.get("staged_oid"):
+                    attempt = latest(item)
+                    if expect_round is not None:
+                        number = len(item["rounds"]) or None
+                        if expect_round != number:
+                            raise BbxError("round", "ROUND_CONFLICT", f"Expected {expect_round}, found {number}")
+                        if attempt.get("round_id") != f"r{number}" or attempt.get("pinned_oid") != pending:
+                            raise BbxError("round", "ROUND_CONFLICT", f"Pending stage does not match r{number}")
+                    staged = self.stage(repo, state, run_id, sid, cleanup=False)
+                    return {**attempt, **staged, "resumed_pending_stage": True}
             if rebase_target:
                 rebase_note = self._rebase(repo, state, run_id, sid, expect_round, continuation)
                 note = "\n".join(filter(None, (note, rebase_note)))

@@ -6,6 +6,7 @@ import re
 import signal
 import subprocess
 import tempfile
+from threading import current_thread, main_thread
 
 from vocab import BbxError
 
@@ -79,18 +80,56 @@ def _execute(checkout, writable, command, log):
         _cache_dirs(env, cache)
     except OSError:
         _cache_dirs(env, writable / "cache")
-    with subprocess.Popen(["/bin/sh", "-c", command], cwd=checkout, env=env,
-                          stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                          start_new_session=True) as process:
-        try:
-            return process.wait(timeout=_TIMEOUT)
-        except subprocess.TimeoutExpired:
+
+    # Defer SIGTERM during launch until the process group is available for cleanup.
+    terminated = False
+    waiting = False
+
+    def on_sigterm(signum, _frame):
+        nonlocal terminated
+        if not terminated:
+            terminated = True
+            if waiting:
+                raise SystemExit(128 + signum)
+
+    previous_sigterm = None
+    if current_thread() is main_thread():
+        previous_sigterm = signal.signal(signal.SIGTERM, on_sigterm)
+    try:
+        with subprocess.Popen(["/bin/sh", "-c", command], cwd=checkout, env=env,
+                              stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                              start_new_session=True) as process:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait()
-            return 124
+                waiting = True
+                if terminated:
+                    raise SystemExit(128 + signal.SIGTERM)
+                return process.wait(timeout=_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                waiting = False
+                _signal_group(process.pid, signal.SIGKILL)
+                process.wait()
+                return 124
+            except (KeyboardInterrupt, SystemExit):
+                waiting = False
+                try:
+                    _signal_group(process.pid, signal.SIGTERM)
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+                finally:
+                    _signal_group(process.pid, signal.SIGKILL)
+                    process.wait()
+                raise
+    finally:
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+
+
+def _signal_group(pid, sig):
+    try:
+        os.killpg(pid, sig)
+    except ProcessLookupError:
+        pass
 
 
 def _cache_dirs(env, cache):
