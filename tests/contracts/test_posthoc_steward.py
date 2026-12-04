@@ -356,7 +356,7 @@ class PosthocStewardContractTests(unittest.TestCase):
             fake_bbx.write_text(
                 "#!/usr/bin/env python3\n"
                 "import json, pathlib, sys\n"
-                "if sys.argv[1] == 'probe':\n"
+                "if sys.argv[1:] == ['status', '--probe']:\n"
                 "    print(json.dumps({'ok': True})); sys.exit(0)\n"
                 "cwd_arg = pathlib.Path(sys.argv[2]).resolve()\n"
                 f"state_root = pathlib.Path({str(state_dir)!r}).resolve()\n"
@@ -1040,7 +1040,7 @@ assert '<!-- bbx-steward-doc: ' in (args.root / {path!r}).read_text()
         runtime.write_text(f"""
 import json, sys, time
 from pathlib import Path
-if sys.argv[1] == 'probe':
+if sys.argv[1:] == ['status', '--probe']:
     sys.exit(0)
 flags = dict(zip(sys.argv[3::2], sys.argv[4::2]))
 assert flags['--sandbox'] == 'readonly'

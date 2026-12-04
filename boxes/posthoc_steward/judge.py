@@ -48,20 +48,20 @@ def _invoke_runtime_bbx(bbx_bin: Path, *args: str, timeout: int = 600) -> subpro
 
 
 def check_codex_runtime_ready(bbx_bin: Path | None = None) -> tuple[bool, str]:
-    """Run zero-turn bbx probe so missing codex/proxy skips cleanly without polluting FactLedger."""
+    """Use bbx status --probe to check Codex and proxy readiness without writing to FactLedger."""
     target = bbx_bin or resolve_runtime_bbx_bin()
     if not target.is_file():
         return False, f"bbx runtime binary not found: {target}"
     try:
-        proc = _invoke_runtime_bbx(target, "probe", timeout=15)
+        proc = _invoke_runtime_bbx(target, "status", "--probe", timeout=15)
     except (OSError, subprocess.SubprocessError) as exc:
         return False, str(exc)
     if proc.returncode != 0:
         try:
             payload = json.loads(proc.stdout.strip().splitlines()[-1])
-            return False, str(payload.get("errors") or payload.get("error") or "bbx probe failed")
+            return False, str(payload.get("errors") or payload.get("error") or "bbx status --probe failed")
         except Exception:
-            return False, (proc.stderr or proc.stdout or "bbx probe failed").strip()
+            return False, (proc.stderr or proc.stdout or "bbx status --probe failed").strip()
     return True, ""
 
 
