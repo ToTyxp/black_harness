@@ -27,7 +27,6 @@ from vocab import BbxError, parse_commit_oid
 
 PLUGIN_BUNDLES = ("bbx-runtime", "bbx-conductor")
 UNMOUNTED_PLUGIN_LINKS = ("bbx-observer",)
-LEGACY_V9_LAUNCHD_LABEL = "com.gemini-codex.triage-mailer"
 STEWARD_LAUNCHD_LABEL = "com.bbx.posthoc-steward"
 
 
@@ -51,22 +50,16 @@ def _read_symlink_or_none(path: Path) -> str | None:
 def _capture_host_state(
     releases_dir: Path,
     plugins_dir: Path,
-    sidecars_dir: Path,
-    plist_path: Path,
     steward_plist_path: Path,
 ) -> dict[str, Any]:
     return {
         "current": _read_symlink_or_none(releases_dir / "current"),
         "plugins": {
             name: _read_symlink_or_none(plugins_dir / name)
-            for name in (*PLUGIN_BUNDLES, *UNMOUNTED_PLUGIN_LINKS, "codex-blackbox")
+            for name in (*PLUGIN_BUNDLES, *UNMOUNTED_PLUGIN_LINKS)
         },
-        "plist_exists": plist_path.is_file(),
-        "plist_bytes": plist_path.read_bytes() if plist_path.is_file() else None,
         "steward_plist_exists": steward_plist_path.is_file(),
         "steward_plist_bytes": steward_plist_path.read_bytes() if steward_plist_path.is_file() else None,
-        "retry_active": (sidecars_dir / "bbx-retry-attribution").exists(),
-        "retry_retired": (sidecars_dir / ".retired-bbx-retry-attribution").exists(),
     }
 
 
@@ -74,8 +67,6 @@ def _restore_host_state(
     prev: dict[str, Any],
     releases_dir: Path,
     plugins_dir: Path,
-    sidecars_dir: Path,
-    plist_path: Path,
     steward_plist_path: Path,
     *,
     skip_launchctl: bool,
@@ -93,42 +84,16 @@ def _restore_host_state(
         elif link.is_symlink():
             link.unlink(missing_ok=True)
 
-    active_sc = sidecars_dir / "bbx-retry-attribution"
-    retired_sc = sidecars_dir / ".retired-bbx-retry-attribution"
-    if prev["retry_active"] and not active_sc.exists() and retired_sc.exists():
-        retired_sc.rename(active_sc)
-    elif not prev["retry_active"] and active_sc.exists() and not retired_sc.exists():
-        active_sc.rename(retired_sc)
-
-    for p_exists, p_bytes, p_path in (
-        (prev["plist_exists"], prev["plist_bytes"], plist_path),
-        (prev["steward_plist_exists"], prev["steward_plist_bytes"], steward_plist_path),
-    ):
-        if p_exists and p_bytes is not None:
-            p_path.write_bytes(p_bytes)
-            if not skip_launchctl and shutil.which("launchctl"):
-                domain = f"gui/{os.getuid()}"
-                subprocess.run(["launchctl", "bootout", domain, str(p_path)], capture_output=True)
-                subprocess.run(["launchctl", "bootstrap", domain, str(p_path)], capture_output=True)
-        else:
-            if not skip_launchctl and shutil.which("launchctl") and p_path.exists():
-                subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}", str(p_path)], capture_output=True)
-            p_path.unlink(missing_ok=True)
-
-
-def _apply_launchctl(plist_path: Path, *, skip_launchctl: bool) -> None:
-    if skip_launchctl:
-        return
-    launchctl = shutil.which("launchctl")
-    if not launchctl:
-        return
-    domain = f"gui/{os.getuid()}"
-    # bootout may return non-zero when the service was not previously loaded; ignore initial absence.
-    subprocess.run([launchctl, "bootout", domain, str(plist_path)], capture_output=True)
-    boot = subprocess.run([launchctl, "bootstrap", domain, str(plist_path)], capture_output=True, text=True)
-    if boot.returncode != 0:
-        detail = (boot.stderr or boot.stdout or "").strip()
-        raise RuntimeError(f"launchctl bootstrap failed for {LEGACY_V9_LAUNCHD_LABEL} (rc={boot.returncode}): {detail}")
+    if prev["steward_plist_exists"] and prev["steward_plist_bytes"] is not None:
+        steward_plist_path.write_bytes(prev["steward_plist_bytes"])
+        if not skip_launchctl and shutil.which("launchctl"):
+            domain = f"gui/{os.getuid()}"
+            subprocess.run(["launchctl", "bootout", domain, str(steward_plist_path)], capture_output=True)
+            subprocess.run(["launchctl", "bootstrap", domain, str(steward_plist_path)], capture_output=True)
+    else:
+        if not skip_launchctl and shutil.which("launchctl") and steward_plist_path.exists():
+            subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}", str(steward_plist_path)], capture_output=True)
+        steward_plist_path.unlink(missing_ok=True)
 
 
 def _unload_launchctl(plist_path: Path, *, skip_launchctl: bool) -> None:
@@ -186,61 +151,17 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--target-sha", default="")
     parser.add_argument("--releases-dir", default=os.environ.get("BBX_RELEASES_DIR") or "~/.gemini-codex-runs/releases")
     parser.add_argument("--plugins-dir", default=os.environ.get("BBX_PLUGINS_DIR") or "~/.gemini/config/plugins")
-    parser.add_argument("--sidecars-dir", default=os.environ.get("BBX_SIDECARS_DIR") or "~/.gemini/config/sidecars")
     parser.add_argument("--config-dir", default=os.environ.get("CODEX_BLACKBOX_CONFIG_DIR") or "~/.config/bbx-runtime")
     parser.add_argument("--launchagents-dir", default=os.environ.get("BBX_LAUNCHAGENTS_DIR") or "~/Library/LaunchAgents")
     parser.add_argument("--skip-launchctl", action="store_true")
     parser.add_argument("--rollback", default="")
-    parser.add_argument("--rollback-v9", action="store_true")
     args = parser.parse_args(argv)
 
     releases_dir = _canon_dir(args.releases_dir)
     plugins_dir = _canon_dir(args.plugins_dir)
-    sidecars_dir = _canon_dir(args.sidecars_dir)
     cfg_dir = _canon_dir(args.config_dir)
     launchagents_dir = _canon_dir(args.launchagents_dir)
-    plist_path = launchagents_dir / f"{LEGACY_V9_LAUNCHD_LABEL}.plist"
     steward_plist_path = launchagents_dir / f"{STEWARD_LAUNCHD_LABEL}.plist"
-    pre_v10_meta_path = releases_dir / ".pre-v10-state.json"
-    pre_v10_target_file = releases_dir / ".pre-v10-target"
-
-    if args.rollback_v9:
-        if not pre_v10_target_file.is_file():
-            print(f"Missing V9 rollback record: {pre_v10_target_file}", file=sys.stderr)
-            return 1
-        v9_target = Path(pre_v10_target_file.read_text(encoding="utf-8").strip())
-        if not v9_target.is_dir():
-            print(f"Recorded V9 snapshot directory does not exist: {v9_target}", file=sys.stderr)
-            return 1
-        meta: dict[str, Any] = {}
-        if pre_v10_meta_path.is_file():
-            meta = json.loads(pre_v10_meta_path.read_text(encoding="utf-8"))
-
-        def _swap_to_v9() -> None:
-            for bundle in (*PLUGIN_BUNDLES, *UNMOUNTED_PLUGIN_LINKS):
-                (plugins_dir / bundle).unlink(missing_ok=True)
-            _atomic_symlink(str(v9_target), plugins_dir / "codex-blackbox")
-            retired = sidecars_dir / ".retired-bbx-retry-attribution"
-            active = sidecars_dir / "bbx-retry-attribution"
-            if retired.exists() and not active.exists():
-                retired.rename(active)
-
-        try:
-            _drain_under_launch_lock(cfg_dir, _swap_to_v9)
-            _unload_launchctl(steward_plist_path, skip_launchctl=args.skip_launchctl)
-            steward_plist_path.unlink(missing_ok=True)
-            bak_plist = releases_dir / ".pre-v10-plist.bak"
-            if meta.get("had_plist", bak_plist.is_file()) and bak_plist.is_file():
-                shutil.copyfile(bak_plist, plist_path)
-                _apply_launchctl(plist_path, skip_launchctl=args.skip_launchctl)
-            else:
-                _unload_launchctl(plist_path, skip_launchctl=args.skip_launchctl)
-                plist_path.unlink(missing_ok=True)
-        except Exception as exc:
-            print(f"rollback-v9 failed: {exc}", file=sys.stderr)
-            return 1
-        print(json.dumps({"ok": True, "mode": "rollback-v9", "restored": str(v9_target)}))
-        return 0
 
     mode = "rollback_v10" if args.rollback else "publish"
     target_sha = args.rollback or args.target_sha
@@ -280,28 +201,7 @@ def main(argv: list[str]) -> int:
         return 1
 
     current_link = releases_dir / "current"
-    prev_state = _capture_host_state(releases_dir, plugins_dir, sidecars_dir, plist_path, steward_plist_path)
-
-    # Record V9 cutover baseline once when migrating from codex-blackbox symlink
-    v9_link = plugins_dir / "codex-blackbox"
-    if v9_link.is_symlink() and not pre_v10_target_file.exists():
-        resolved_v9 = str(v9_link.resolve())
-        pre_v10_target_file.write_text(resolved_v9 + "\n", encoding="utf-8")
-        had_plist = plist_path.is_file()
-        if had_plist:
-            shutil.copyfile(plist_path, releases_dir / ".pre-v10-plist.bak")
-        pre_v10_meta_path.write_text(
-            json.dumps(
-                {
-                    "v9_target": resolved_v9,
-                    "had_plist": had_plist,
-                    "had_retry_sidecar": (sidecars_dir / "bbx-retry-attribution").exists(),
-                },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+    prev_state = _capture_host_state(releases_dir, plugins_dir, steward_plist_path)
 
     def _swap_pointers() -> None:
         _atomic_symlink(str(snap_dir), current_link)
@@ -311,20 +211,12 @@ def main(argv: list[str]) -> int:
             stale_link = plugins_dir / bundle
             if stale_link.is_symlink():
                 stale_link.unlink()
-        if v9_link.is_symlink():
-            v9_link.unlink()
-        legacy_sc = sidecars_dir / "bbx-retry-attribution"
-        retired_sc = sidecars_dir / ".retired-bbx-retry-attribution"
-        if legacy_sc.exists() and not retired_sc.exists():
-            legacy_sc.rename(retired_sc)
 
     swapped = False
     try:
         _drain_under_launch_lock(cfg_dir, _swap_pointers)
         swapped = True
-        # Retire legacy V9 triage-mailer plist; if rolling back to an early 3-bundle V10 snapshot lacking bbx-steward, also retire steward plist.
-        _unload_launchctl(plist_path, skip_launchctl=args.skip_launchctl)
-        plist_path.unlink(missing_ok=True)
+        # If rolling back to an early 3-bundle V10 snapshot lacking bbx-steward, retire steward plist.
         if not (snap_dir / "bbx-steward" / "bin" / "bbx-steward").is_file():
             _unload_launchctl(steward_plist_path, skip_launchctl=args.skip_launchctl)
             steward_plist_path.unlink(missing_ok=True)
@@ -335,8 +227,6 @@ def main(argv: list[str]) -> int:
                 prev_state,
                 releases_dir,
                 plugins_dir,
-                sidecars_dir,
-                plist_path,
                 steward_plist_path,
                 skip_launchctl=args.skip_launchctl,
             )

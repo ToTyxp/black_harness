@@ -527,19 +527,14 @@ class AssemblySmokeTests(unittest.TestCase):
         )
         self.assertGreaterEqual(len(json.loads(ro_global_proc.stdout)["events"]), 2)
 
-    def test_4_publish_release_single_pointer_swap_and_v9_rollback(self) -> None:
+    def test_4_publish_release_single_pointer_swap_and_v10_rollback(self) -> None:
         env_root = self.tmp / "cutover"
         rel_dir = env_root / "releases"
         plug_dir = env_root / "plugins"
-        side_dir = env_root / "sidecars"
         cfg_dir = env_root / "cfg"
         la_dir = env_root / "LaunchAgents"
-        v9_snap = rel_dir / ("9" * 40)
-        for d in (v9_snap, plug_dir, side_dir / "bbx-retry-attribution", cfg_dir, la_dir):
+        for d in (rel_dir, plug_dir, cfg_dir, la_dir):
             d.mkdir(parents=True, exist_ok=True)
-        os.symlink(str(v9_snap), plug_dir / "codex-blackbox")
-        v9_plist = la_dir / "com.gemini-codex.triage-mailer.plist"
-        v9_plist.write_bytes(b"v9-plist-marker")
 
         # Use two distinct V10 commits so --from-git extracts exact Git trees.
         v10_clone = self.tmp / "v10-repo-clone"
@@ -570,8 +565,6 @@ class AssemblySmokeTests(unittest.TestCase):
                     str(rel_dir),
                     "--plugins-dir",
                     str(plug_dir),
-                    "--sidecars-dir",
-                    str(side_dir),
                     "--config-dir",
                     str(cfg_dir),
                     "--launchagents-dir",
@@ -585,8 +578,6 @@ class AssemblySmokeTests(unittest.TestCase):
             )
             self.assertTrue(json.loads(res.stdout.strip().splitlines()[-1])["ok"])
 
-        self.assertFalse((plug_dir / "codex-blackbox").exists())
-        self.assertTrue((side_dir / ".retired-bbx-retry-attribution").is_dir())
         self.assertEqual(os.readlink(rel_dir / "current"), str(rel_dir / sha_2))
         for b in ("bbx-runtime", "bbx-conductor"):
             self.assertEqual(os.readlink(plug_dir / b), str(rel_dir / "current" / b))
@@ -601,9 +592,6 @@ class AssemblySmokeTests(unittest.TestCase):
         finally:
             os.close(lock_fd)
 
-        # Verify legacy V9 LaunchAgent plist was retired on V10 cutover (V10 runs zero LaunchAgents)!
-        self.assertFalse(v9_plist.exists())
-
         # Roll back V10 -> sha_1 via single pointer swap
         subprocess.run(
             [
@@ -615,8 +603,6 @@ class AssemblySmokeTests(unittest.TestCase):
                 str(rel_dir),
                 "--plugins-dir",
                 str(plug_dir),
-                "--sidecars-dir",
-                str(side_dir),
                 "--config-dir",
                 str(cfg_dir),
                 "--launchagents-dir",
@@ -628,33 +614,6 @@ class AssemblySmokeTests(unittest.TestCase):
             capture_output=True,
         )
         self.assertEqual(os.readlink(rel_dir / "current"), str(rel_dir / sha_1))
-
-        # Roll back all the way to V9 (--rollback-v9)
-        subprocess.run(
-            [
-                "bash",
-                str(pub_script),
-                "--rollback-v9",
-                "--releases-dir",
-                str(rel_dir),
-                "--plugins-dir",
-                str(plug_dir),
-                "--sidecars-dir",
-                str(side_dir),
-                "--config-dir",
-                str(cfg_dir),
-                "--launchagents-dir",
-                str(la_dir),
-                "--skip-launchctl",
-            ],
-            env=self._env(),
-            check=True,
-            capture_output=True,
-        )
-        self.assertEqual(os.path.realpath(plug_dir / "codex-blackbox"), str(v9_snap.resolve()))
-        self.assertFalse((plug_dir / "bbx-runtime").exists())
-        self.assertEqual(v9_plist.read_bytes(), b"v9-plist-marker")
-        self.assertTrue((side_dir / "bbx-retry-attribution").is_dir())
         # Restore write permissions inside env_root snapshots so tearDown cleans smoothly
         for r, _ds, fs in os.walk(env_root):
             os.chmod(r, 0o700)
@@ -788,14 +747,12 @@ class AssemblySmokeTests(unittest.TestCase):
         )
         self.assertNotEqual(bad_pub.returncode, 0)
 
-        # Relative --releases-dir + V9 without initial plist -> rollback-v9 removes V10 plist!
+        # Relative --releases-dir publishes cleanly and exports bbx-steward without mounting it as a plugin.
         c2 = self.tmp / "reltest"
-        v9_dir = c2 / "v9snap"
         p_dir = c2 / "plugins"
         la_dir = c2 / "la"
-        for d in (v9_dir, p_dir, la_dir):
+        for d in (p_dir, la_dir):
             d.mkdir(parents=True, exist_ok=True)
-        os.symlink(str(v9_dir.resolve()), p_dir / "codex-blackbox")
         subprocess.run(
             [
                 "bash",
@@ -806,8 +763,6 @@ class AssemblySmokeTests(unittest.TestCase):
                 "./releases-rel",
                 "--plugins-dir",
                 str(p_dir),
-                "--sidecars-dir",
-                str(c2 / "sc"),
                 "--config-dir",
                 str(c2 / "cfg"),
                 "--launchagents-dir",
@@ -822,7 +777,6 @@ class AssemblySmokeTests(unittest.TestCase):
         self.assertTrue((p_dir / "bbx-runtime/bin/bbx").is_file())
         self.assertFalse((p_dir / "bbx-steward").exists())
         self.assertTrue((c2 / "releases-rel/current/bbx-steward/bin/bbx-steward").is_file())
-        self.assertFalse((la_dir / "com.gemini-codex.triage-mailer.plist").exists())
 
         # Failing post-swap smoke check rolls back pointer to previous state!
         bad_smoke_parent = c2 / "not-a-dir-file"
@@ -841,8 +795,6 @@ class AssemblySmokeTests(unittest.TestCase):
                 str(c2 / "releases-rel"),
                 "--plugins-dir",
                 str(p_dir),
-                "--sidecars-dir",
-                str(c2 / "sc"),
                 "--config-dir",
                 str(c2 / "cfg"),
                 "--launchagents-dir",
@@ -855,31 +807,6 @@ class AssemblySmokeTests(unittest.TestCase):
         )
         self.assertNotEqual(fail_smoke.returncode, 0)
         self.assertEqual(os.readlink(c2 / "releases-rel/current"), str((c2 / "releases-rel" / head_sha).resolve()))
-
-        # Rollback-v9 removes V10 plist because V9 had no plist originally (ISSUE-9)!
-        subprocess.run(
-            [
-                "bash",
-                str(pub),
-                "--rollback-v9",
-                "--releases-dir",
-                str(c2 / "releases-rel"),
-                "--plugins-dir",
-                str(p_dir),
-                "--sidecars-dir",
-                str(c2 / "sc"),
-                "--config-dir",
-                str(c2 / "cfg"),
-                "--launchagents-dir",
-                str(la_dir),
-                "--skip-launchctl",
-            ],
-            env=self._env(),
-            check=True,
-            capture_output=True,
-        )
-        self.assertFalse((la_dir / "com.gemini-codex.triage-mailer.plist").exists())
-        self.assertEqual(os.path.realpath(p_dir / "codex-blackbox"), str(v9_dir.resolve()))
 
     def test_readonly_steward_atlas_and_observer_end_to_end(self):
         repo = self.tmp / "atlas-e2e-repo"
