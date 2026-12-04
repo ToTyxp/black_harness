@@ -15,5 +15,7 @@
 - 动码前按成本与复杂度自主分流，不搞一刀切：文档、配置、薄接口签名、局部小修，以及单文件或轻量小工具脚本、需借主仓本地环境（如 `.env` 联调实测）快速验证的小任务，直接在当前工作区原地完成，不硬拉隔离分支绕远路；跨多文件、大块业务源码、厚脚手架与成套测试、合流后非薄接线修正、大段 UI/功能迭代及高风险重构，优先直接用 `bbx_work`（带 `agy_session`）交给 Codex 压低 AGY 写成本。文档或配置原地修改后按用户指令提交。
 - 按用户任务直接派工，常规任务可跳过 `/plan`，原地改动升级为隔离派工时也直接调用 `bbx_work`。用 `context_refs` 指向可复用的接口、测试和契约。陌生模块、规约缺项和失败切片按需交 [bbx-squad-lead](../agents/bbx-squad-lead.md) 接盘。
 - 单片有两种可行实现时常用 `race=2`，保护验测引用的脚本。合流后常规用 `bbx_exec` 在 `cow` 隔离副本中并行实证审查。AGY 亲自核对最终 `git diff` 和变更范围，运行相称门禁，汇总编码员的实质假设。
-- 运行时对 `bbx_merge_main` 或 `bbx merge-main` 触发宿主 `force_ask`。用户在此确认通过验收的 `verified_sha`。
+- 多波次任务共用一个 `feat/<slug>`，每波从上波合流后的 HEAD 继续，中途禁止 `merge-main`。在最终交付工作树 `child_wt` 运行确定性预检（工作树干净、主干可快进、门禁通过），记录受验 HEAD 为 `verified_sha`。
+- 无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束，报告分支、`verified_sha`、累计改动、实测命令与结果、实质假设及遗留问题，跳过合并调用与确认。需要合回主干时才用 `bbx_merge_main` 或 `bbx merge-main` 提交该 SHA。
+- 在 `PreToolUse` 中，`merge-main` 和 `update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。`git push`、`gc --apply` 和发布脚本返回 `force_ask`，须由用户确认。
 - 现状文档与注释需能由当前提交独立理解。用户明确要求整理仓库时按 [REPO_HYGIENE.md](REPO_HYGIENE.md) 执行。

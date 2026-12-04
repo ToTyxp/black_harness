@@ -28,6 +28,8 @@ description: BBX 隔离编队、异常恢复、验测交付与审查手册。
 - **N>1 并行切片**。用 `slices` 传数组，或用 `slices_file` 指向 JSON 文件。按核心实现模块划分互不重叠的写入范围。每片写清标识、意图、目标、`scope.allowed`、`scope.protected`、`context_refs` 和验收条件。切片缺省的 `verify_cmd` 继承批次级 `verify_cmd`，单片可覆盖。
 - **单片候选竞跑**。遇到两种可行实现时常规使用 `race=2`。支持 1 至 3 路，1 为单路。候选在独立工作树使用同一规约和验测，运行时择一落票。若 `verify_cmd` 引用仓内测试或验测脚本，用 `protect` 覆盖这些文件，保证各候选接受同一验收条件。
 
+多波次派工始终传同一个交付分支 `feat/<slug>`。待本波合流后，从该分支的新 HEAD 派下一波，中途禁止 `merge-main`。
+
 用运行时返回的 `run_id` 和切片标识跟踪交付。运行时检查 `git_fence`，在不含 `.git/info/exclude` 与未追踪本地配置（如 `.env.local`）的独立临时检出副本执行冻结的 `verify_cmd`，通过后自动落票；编写 `verify_cmd` 时优先使用聚焦且离线可复现的检查命令。
 
 ```text
@@ -54,7 +56,11 @@ bbx-steward status <repo>
 
 AGY 亲自核对交付分支自基线起的最终 `git diff`，核对变更范围、公开入口和文档门面，运行与影响面相称的门禁。局部改动验相关入口，共享契约覆盖受影响子域和调用方，全局依赖、工具链或核心运行时变动走全仓验收。
 
-核对主干漂移，汇总改动、实测和编码员的实质假设，以通过验收的交付分支 HEAD 为 `verified_sha`。运行时对 `bbx_merge_main` 或 `bbx merge-main` 触发宿主 `force_ask`，由用户确认该 SHA 后快进。遇其他窗口的未提交改动时保留现场，待清理后重试同一 SHA。若主干推进导致分叉，在交付分支处理冲突，按最终变更面重验，并以新 SHA 确认合回。
+在最终 `child_wt` 做确定性预检：用 `git status --porcelain` 确认工作树干净，用 `git merge-base --is-ancestor main HEAD` 检查快进条件，实跑相应门禁并确认 HEAD 与受验提交一致。以该提交为 `verified_sha`。若修正改变 HEAD，重新验测。
+
+无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束。报告分支、`verified_sha`、累计改动、实测命令与结果、实质假设及遗留问题，跳过合并调用与确认。
+
+在 `PreToolUse` 中，`merge-main` 和 `update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。`git push`、`gc --apply` 和发布脚本返回 `force_ask`，须由用户确认。需要合回主干时，用 `bbx_merge_main` 或 `bbx merge-main` 提交通过验收的 SHA。遇其他窗口的未提交改动时保留现场，待清理后重试同一 SHA。若主干推进导致分叉，在交付分支处理冲突，按最终变更面重验，并以新 SHA 确认合回。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx merge-main <repo> feat/<slug> <verified_sha> --cleanup

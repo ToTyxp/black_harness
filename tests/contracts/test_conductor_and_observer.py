@@ -103,7 +103,6 @@ class ConductorTests(unittest.TestCase):
             self.assertIn(anchor, gemini)
         self.assertNotIn("(Recommended)", gemini)
         workflows = text["rules/WORKFLOWS.md"]
-        self.assertIn("force_ask", workflows)
         self.assertIn("BBX_RUNTIME_BIN", workflows)
         self.assertIn("零拷贝", workflows)
         squad = text["agents/bbx-squad-lead.md"]
@@ -113,6 +112,14 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("`pending_stage`", squad)
         self.assertNotRegex(squad, r"`bbx_\w+`")
         skill = text["skills/bbx-plan-max/SKILL.md"].split("## 核验后派工", 1)[1]
+        for name, guide in (("GEMINI", gemini), ("WORKFLOWS", workflows), ("bbx-plan-max", skill)):
+            with self.subTest(guide=name):
+                self.assertRegex(guide, r"`merge-main`[^。\n]*`update-spec`[^。\n]*`ask`")
+                self.assertRegex(guide, r"`git push`[^。\n]*`gc --apply`[^。\n]*发布脚本[^。\n]*`force_ask`")
+                self.assertRegex(guide, r"多波次[^\n]*`feat/<slug>`[^\n]*中途禁止 `merge-main`")
+                self.assertRegex(guide, r"`child_wt`[^\n]*确定性预检")
+                self.assertRegex(guide, r"`/goal`[^\n]*输出审阅结果[^\n]*`feat/<slug>`[^\n]*跳过合并")
+                self.assertIn("`verified_sha`", guide)
         for command in ("work", "exec", "merge-main"):
             self.assertIn(f"`{mcp_tool_name(command)}`", skill)
             self.assertIn(f"`bbx {command}`", skill)

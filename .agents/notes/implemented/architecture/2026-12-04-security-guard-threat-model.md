@@ -8,7 +8,7 @@ Status: implemented
 
 按该威胁模型执行分层防护：`work` 与 `cow` 依靠独立隔离克隆、`git_fence` 与 RPC 审批约束写操作，不叠会触发 macOS Seatbelt 嵌套约束的外层沙盒；直接运行在主仓的 `readonly` 模式保留内核 `bbx_readonly`，并移除 [command_policy.py](../../../../boxes/security_guard/command_policy.py) 中僵硬的 12 命令白名单，改为拦截明显写/删/重定向/高危与凭据访问以放行 `find`、`jq`、`python3` 等只读分析工具。
 
-路径边界精细切分且严格区分信任角色：`~/.netrc` 等凭据路径与 Antigravity 私有状态项枚举一律拒绝；`~/.gemini/antigravity/brain/` 仅在非主控会话（Codex 工兵与受限子代理）中挂载为 `WORKER_READONLY_ROOTS` 实施只读保护，主控保留自身计划与临时工件的读写权限。宿主钩子 [host_guard.py](../../../../boxes/security_guard/host_guard.py) 与 [runtime_hook.py](../../../../assembly/runtime_hook.py) 复用 `normalize_host_mcp_tool` 统一识别 `call_mcp_tool`（lazy）与 eager 直调两种 MCP 载荷，对 `merge-main` 与 `update-spec` 原样输出 `force_ask` 交由用户确认，并在 `PostToolUse` 见非空 `error` 时严格判失败绝不写入合并指针。
+路径边界精细切分且严格区分信任角色：`~/.netrc` 等凭据路径与 Antigravity 私有状态项枚举一律拒绝；`~/.gemini/antigravity/brain/` 仅在非主控会话（Codex 工兵与受限子代理）中挂载为 `WORKER_READONLY_ROOTS` 实施只读保护，主控保留自身计划与临时工件的读写权限。宿主钩子 [host_guard.py](../../../../boxes/security_guard/host_guard.py) 与 [runtime_hook.py](../../../../assembly/runtime_hook.py) 复用 `normalize_host_mcp_tool` 统一识别 `call_mcp_tool`（lazy）与 eager 直调两种 MCP 载荷。在 `PreToolUse` 中，`merge-main` 和 `update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。`git push`、`gc --apply` 和发布脚本返回 `force_ask`，须由用户确认。钩子在 `PostToolUse` 见非空 `error` 时严格判失败绝不写入合并指针。
 
 ## Alternatives considered
 
