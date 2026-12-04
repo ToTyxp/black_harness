@@ -320,8 +320,7 @@ class SecurityGuardContractTests(unittest.TestCase):
 
         for out, action in (
             (str(self.wt / "out.json"), "allow"),
-            (str(self.brain / "out.json"), "deny"),
-            (str(self.antigravity), "deny"),
+            (str(self.brain / "out.json"), "allow"),
             (str(self.home / ".netrc"), "deny"),
         ):
             with self.subTest(out=out):
@@ -329,6 +328,10 @@ class SecurityGuardContractTests(unittest.TestCase):
             for tool, payload in self.mcp_calls("exec", {**args, "out": out}):
                 with self.subTest(tool=tool, payload=payload):
                     self.assertEqual(self.host(tool, args=payload).action, action)
+
+        plan = self.brain / "implementation_plan.md"
+        self.assertEqual(self.host("write_file", args={"path": str(plan)}).action, "allow")
+        self.assertEqual(self.host("edit_file", args={"path": str(plan)}).action, "allow")
 
     def test_mcp_denies_invalid_arguments_and_protected_operands(self):
         repo = {"repo": str(self.repo)}
@@ -342,7 +345,7 @@ class SecurityGuardContractTests(unittest.TestCase):
             ("exec", {**repo, "prompt": "prompt.md"}),
             ("exec", {**repo, "prompt": str(self.wt / "alias")}),
             ("exec", {**repo, "Prompt_Text": "Test"}),
-            ("work", {**work, "repo": str(self.brain), "intent": "Test", "verify_cmd": "true"}),
+            ("work", {**work, "repo": str(self.home / ".ssh"), "intent": "Test", "verify_cmd": "true"}),
             ("work", {**work, "intent": "Test", "verify_cmd": "cat ~/.netrc"}),
             ("work", {**work, "intent": "Test", "verify_cmd": "cat ~/.gemini/antigravity/antigravity_state.pbtxt"}),
             ("work", {**work, "slices": [{"verify_cmd": "git push"}]}),
@@ -435,13 +438,13 @@ class SecurityGuardContractTests(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assertFalse(self.rpc(command=command, readonly=False).accept)
-        for login in ("Root request", self.lock):
-            self.assertEqual(self.host("write_file", login=login, args={"path": artifact}).action, "deny")
-            self.assertEqual(self.host("write_file", login=login, cwd=self.brain, args={}).action, "deny")
-            self.assertEqual(self.host("applyPatch", login=login, args={"path": artifact}).action, "deny")
-            self.assertEqual(self.host(command=f"echo ok > {artifact}", login=login).action, "deny")
+        self.assertEqual(self.host("write_file", login=self.lock, args={"path": artifact}).action, "deny")
+        self.assertEqual(self.host("write_file", login=self.lock, cwd=self.brain, args={}).action, "deny")
+        self.assertEqual(self.host("applyPatch", login=self.lock, args={"path": artifact}).action, "deny")
+        self.assertEqual(self.host(command=f"echo ok > {artifact}", login=self.lock).action, "deny")
+        self.assertEqual(self.host("write_file", args={"path": artifact}).action, "allow")
         cli = self.bbx("exec", str(self.repo), "--prompt-text", "Test", "--out", artifact)
-        self.assertEqual(self.host(command=cli).action, "deny")
+        self.assertEqual(self.host(command=cli).action, "allow")
         self.assertEqual(self.host("read_file", login=self.lock, args={
             "path": str(self.antigravity / "antigravity_state.pbtxt"),
         }).action, "deny")

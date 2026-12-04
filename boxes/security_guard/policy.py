@@ -212,8 +212,8 @@ class ProtectedPaths:
                 form for path in (*CREDENTIAL_ROOTS, *CODEX_SENSITIVE_PATHS)
                 for form in path_forms(expand_path(path, home))
             )
-        else:
-            roots = worker_seatbelt_denied_paths(home=home)
+            return cls(home, roots)
+        roots = worker_seatbelt_denied_paths(home=home)
         return cls(home, roots, readonly_roots=worker_readonly_paths(home))
 
     def is_readonly_allowed(self, raw: str) -> bool:
