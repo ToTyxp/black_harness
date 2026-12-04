@@ -308,7 +308,10 @@ class AssemblySmokeTests(unittest.TestCase):
 
         with patch.object(_git, "publish_ref", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
             occ.reverify_slice(repo, "pending", "one", auto_stage=True, expect_round=1)
-        code, result = self._run_bbx("reverify", str(repo), "pending", "one", "--auto-stage", "--expect-round", "1")
+        resume = ("reverify", str(repo), "pending", "one", "--auto-stage", "--expect-round")
+        code, stale = self._run_bbx(*resume, "1")
+        self.assertEqual((code, stale["code"]), (1, "ROUND_CONFLICT"))
+        code, result = self._run_bbx(*resume, "2")
         self.assertEqual(code, 0, result)
         self.assertTrue(result["resumed_pending_stage"])
         self.assertEqual((result["staged_oid"], result["round_id"]), (attempt["head_sha"], "r2"))
@@ -317,14 +320,18 @@ class AssemblySmokeTests(unittest.TestCase):
         repo = self.tmp / "post"
         init_repo(repo)
         code, work = self._run_bbx(
-            "work", str(repo), "--branch", "feat/post", "--intent", "SLICE_TARGET=done.txt",
+            "work", str(repo), "--branch", "feat/probe", "--intent", "SLICE_TARGET=done.txt",
             "--verify-cmd", "test -s done.txt",
         )
         self.assertEqual(code, 0, work)
         sha = work["head_sha"]
-        code, merged = self._run_bbx("merge-main", str(repo), "feat/post", sha)
+        code, merged = self._run_bbx("merge-main", str(repo), "probe", sha)
         self.assertEqual(code, 0, merged)
-        arguments = {"repo": str(repo), "branch": "feat/post", "verified_sha": sha}
+        git(repo, "branch", "feat/another", sha)
+        code, failed = self._run_bbx("merge-main", str(repo), "feat/another", sha)
+        self.assertNotEqual(code, 0, failed)
+        self.assertEqual(failed["code"], "MERGE_RECORD_CONFLICT")
+        arguments = {"repo": str(repo), "branch": "feat/probe", "verified_sha": sha}
         lazy = {"name": "call_mcp_tool", "args": {
             "ServerName": "bbx", "ToolName": "bbx_merge_main", "Arguments": json.dumps(arguments),
         }}
@@ -336,10 +343,14 @@ class AssemblySmokeTests(unittest.TestCase):
             ("error-with-receipt", eager, {"error": True}, False),
             ("mcp-error", eager, {"toolResult": {**output, "isError": True}}, False),
             ("unknown", {**eager, "args": {**arguments, "verified_sha": "f" * 40}}, {}, False),
+            ("failed-merge", {**eager, "args": {**arguments, "branch": "feat/another"}}, {}, False),
+            ("failed-cli-merge", {"name": "run_command", "args": {"commandLine": join([
+                str(self.bbx_bin), "merge-main", str(repo), "feat/another", sha,
+            ])}}, {}, False),
             ("lazy-success", lazy, {"toolResult": output}, True),
             ("eager-receipt", eager, {}, True),
             ("cli-receipt", {"name": "run_command", "args": {"commandLine": join([
-                str(self.bbx_bin), "merge-main", str(repo), "feat/post", sha,
+                str(self.bbx_bin), "merge-main", str(repo), "refs/heads/feat/probe", sha,
             ])}}, {}, True),
         ):
             with self.subTest(conversation=conversation):
@@ -354,6 +365,55 @@ class AssemblySmokeTests(unittest.TestCase):
         pointers, _ = ledger.read_local_session_pointers()
         self.assertEqual({pointer.conversation_id for pointer in pointers},
                          {"lazy-success", "eager-receipt", "cli-receipt"})
+
+    def test_post_tool_deduplicates_truncated_mcp_work_receipt(self) -> None:
+        repo = self.tmp / "large-work"
+        init_repo(repo)
+        target = self.tmp / "large_work_cli.py"
+        target.write_text(textwrap.dedent(f'''\
+            import json
+            import subprocess
+            import sys
+
+            if sys.argv[1:] == ["status", "--probe"]:
+                print(json.dumps({{"contract_version": {CLI_CONTRACT_VERSION!r}}}))
+                sys.exit(0)
+            proc = subprocess.run([sys.executable, "-B", {str(self.bbx_bin)!r}, *sys.argv[1:]],
+                                  check=True, stdout=subprocess.PIPE)
+            receipt = json.loads(proc.stdout)
+            prefix = {{"details": {{"preflight_event_id": "nested", "ok": False,
+                                   "notes": ('中' + chr(34) + chr(92) + '}}],:') * 250_000}}}}
+            print(json.dumps({{**prefix, **receipt, "exit_code": proc.returncode}}, ensure_ascii=False))
+            '''), encoding="utf-8")
+        entry = self.plugins_dir / "bbx-runtime" / "bin" / "bbx-mcp"
+        arguments = {
+            "repo": str(repo), "branch": "feat/large-work", "intent": "SLICE_TARGET=large.txt",
+            "verify_cmd": "test -s large.txt", "run_id": "large-work",
+        }
+        with mcp_session(entry, self._env({"BBX_RUNTIME_BIN": str(target)})) as session:
+            session.call("bbx_work", **arguments)
+            result = session.receive(timeout=40)["result"]
+        self.assertFalse(result["isError"], result)
+        output = result["content"][0]["text"]
+        self.assertLessEqual(len(output.encode("utf-8")), 1_048_576)
+        receipt = json.loads(output)
+        self.assertIs(receipt["ok"], True)
+        self.assertEqual(receipt["exit_code"], 0)
+        self.assertIs(receipt["truncated"], True)
+        self.assertTrue(receipt["raw_preview"])
+        self.assertEqual(receipt["run_id"], "large-work")
+        self.assertEqual(receipt["branch"], "feat/large-work")
+        ledger = FactLedger(self.log_dir)
+        rows, cursor = ledger.read_outbound_allowlist_batch()
+        event = next(row for row in rows if row["event_id"] == receipt["preflight_event_id"])
+        self.assertEqual(event["action"], "work")
+
+        payload = json.dumps({
+            "cwd": str(repo), "toolCall": {"name": "bbx_work", "args": arguments}, "toolResult": result,
+        })
+        for _ in range(2):
+            self.assertEqual(self._run_hook("PostToolUse", payload), (0, ""))
+            self.assertEqual(ledger.current_tail_cursor(), cursor)
 
     def test_snapshot_batch_handoff_rebase_and_gc(self) -> None:
         hooks = self.snap_a / "bbx-runtime" / "hooks"
@@ -387,7 +447,7 @@ class AssemblySmokeTests(unittest.TestCase):
         rows, cursor = ledger.read_outbound_allowlist_batch()
         event = next(row for row in rows if row["event_id"] == batch["preflight_event_id"])
         self.assertEqual(event["component"], "worktree_occ")
-        self.assertIn(event["action"], {"work", "other_tool"})
+        self.assertEqual(event["action"], "work")
         self.assertEqual(event["anomaly_type"], "VERIFY_CMD_FAILED")
         self.assertEqual(event["duration_ms"], batch["batch_wall_ms"])
         self.assertEqual(event["metrics"], {key: batch[key] for key in SCORECARD_METRICS})

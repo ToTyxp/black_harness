@@ -20,12 +20,12 @@ if not __package__:
 from assembly.container import RuntimeContainer, build_runtime, safe_append_event, turn_anomaly_type
 from contracts.cli_contract import (
     CLI_CONTRACT_VERSION, build_bbx_parser, is_bbx_help_argv, parse_bbx_subcommand_args,
-    validate_bbx_subcommand_options,
+    parse_string_list_option, validate_bbx_subcommand_options,
 )
 from contracts.ledger_contract import FactEventInput
 from contracts.runner_contract import TurnRequest
 from contracts.worktree_contract import DEFAULT_HEAD_START_SEC
-from vocab import BbxError
+from vocab import BbxError, parse_branch_ref, parse_commit_oid
 
 
 class _JsonArgumentParser(ArgumentParser):
@@ -88,7 +88,6 @@ def _emit(payload: Mapping[str, Any]) -> None:
 
 
 _AGY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
-_WORK_LIST_OPTIONS = ("--allow", "--protect", "--context-refs")
 _WORK_METRICS = (
     "batch_wall_ms", "critical_path_ms", "parallel_speedup_ratio", "coordinator_wakeups",
     "auto_healed_slices", "loop_breakers_tripped",
@@ -110,23 +109,25 @@ def _resolve_agy_session(raw: str | None) -> str | None:
     raise BbxError("cli", "AGY_SESSION_NOT_FOUND", f"Missing AGY session directory: {raw!r}", exit_code=2)
 
 
-def merge_receipt_key(repo: str | Path, verified_sha: str) -> str:
-    """Identify the successful CLI merge receipt through the ledger's preflight lookup."""
-    digest = sha256(f"{repo}\0{verified_sha.lower()}".encode("utf-8")).hexdigest()
+def merge_receipt_key(repo: str | Path, branch: str, verified_sha: str) -> str | None:
+    """Identify a successful merge by its canonical repository, target ref, and commit."""
+    try:
+        ref = parse_branch_ref(branch)
+        if "/" not in branch:
+            ref = parse_branch_ref(f"feat/{branch}")
+        oid = parse_commit_oid(verified_sha)
+    except BbxError:
+        return None
+    if not ref.startswith("refs/heads/feat/"):
+        return None
+    digest = sha256(f"{repo}\0{ref}\0{oid}".encode("utf-8", "surrogateescape")).hexdigest()
     return f"merge_cli_{digest}"
 
 
-def _validate_options(subcommand: str, tokens: Sequence[str], args: Any) -> None:
+def _validate_options(subcommand: str, tokens: Sequence[str]) -> None:
     options, positionals = parse_bbx_subcommand_args(subcommand, tokens)
     if options is None:
         raise BbxError("cli", "INVALID_ARGUMENTS", f"Invalid {subcommand} arguments", exit_code=2)
-    if subcommand == "work":
-        for flag in _WORK_LIST_OPTIONS:
-            if flag in options:
-                raw = options[flag]
-                if not raw.lstrip().startswith(("[", "{", '"')):
-                    options[flag] = json.dumps([part.strip() for part in raw.split(",") if part.strip()])
-                setattr(args, flag[2:].replace("-", "_"), options[flag])
     if error := validate_bbx_subcommand_options(subcommand, options, positionals=positionals):
         raise BbxError("cli", "INVALID_ARGUMENTS", error, exit_code=2)
 
@@ -140,10 +141,11 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
                 "intent": args.intent,
                 "verify_cmd": args.verify_cmd,
                 "scope": {
-                    "allowed": json.loads(args.allow) if args.allow is not None else ["**"],
-                    "protected": json.loads(args.protect) if args.protect is not None else [],
+                    "allowed": parse_string_list_option("--allow", args.allow) if args.allow is not None else ["**"],
+                    "protected": parse_string_list_option("--protect", args.protect) if args.protect is not None else [],
                 },
-                "context_refs": json.loads(args.context_refs) if args.context_refs is not None else [],
+                "context_refs": parse_string_list_option("--context-refs", args.context_refs)
+                if args.context_refs is not None else [],
             }]
             first_intent = args.intent
         else:
@@ -269,7 +271,7 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
                 workspace=str(args.repo),
                 repo=str(args.repo),
                 duration_ms=int((time.monotonic() - started) * 1000),
-                preflight_event_id=merge_receipt_key(args.repo, args.verified_sha),
+                preflight_event_id=merge_receipt_key(args.repo, args.branch, args.verified_sha),
                 merge_telemetry={
                     "verified_sha": args.verified_sha,
                     "branch": args.branch,
@@ -433,7 +435,7 @@ def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | Non
     )
     try:
         parsed = parser.parse_args(raw_argv[1:])
-        _validate_options(parsed.command, raw_argv[2:], parsed)
+        _validate_options(parsed.command, raw_argv[2:])
         payload, code = parsed.handler(parsed)
         _emit(payload)
         return code

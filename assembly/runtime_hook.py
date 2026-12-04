@@ -225,6 +225,7 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
         return
     args = tool_call.get("args") if isinstance(tool_call.get("args"), Mapping) else {}
     ws = _extract_workspace(payload)
+    branch = verified_sha = ""
     if name == "run_command":
         command = next((val for key, val in args.items()
                         if key.lower() in {"commandline", "command_line", "command"} and isinstance(val, str)), "")
@@ -234,7 +235,8 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
         if classified is None:
             return
         subcommand, repo = classified.subcommand, classified.repo_path
-        verified_sha = classified.positionals[2] if subcommand == "merge-main" and len(classified.positionals) >= 3 else ""
+        if subcommand == "merge-main" and len(classified.positionals) >= 3:
+            branch, verified_sha = classified.positionals[1:3]
     else:
         try:
             normalized = normalize_host_mcp_tool(name, args)
@@ -244,6 +246,7 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
             return
         subcommand, arguments = normalized
         repo = arguments["repo"] if isinstance(arguments.get("repo"), str) else ""
+        branch = arguments["branch"] if isinstance(arguments.get("branch"), str) else ""
         verified_sha = arguments["verified_sha"] if isinstance(arguments.get("verified_sha"), str) else ""
     if subcommand in {"status", "help"}:
         return
@@ -268,9 +271,9 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
     merge_tel: Mapping[str, Any] | None = None
     receipt_id = ""
     if subcommand == "merge-main":
-        if ok and verified_sha and canon_repo and decoded.get("ok") is None:
-            candidate = merge_receipt_key(canon_repo, verified_sha)
-            if rt.ledger.has_preflight_event(candidate):
+        if ok and repo and not raw_output:
+            candidate = merge_receipt_key(canon_repo, branch, verified_sha)
+            if candidate and rt.ledger.has_preflight_event(candidate):
                 receipt_id = candidate
         ok = ok and (decoded.get("ok") is True or bool(receipt_id))
         if ok:

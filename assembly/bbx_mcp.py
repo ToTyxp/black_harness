@@ -4,16 +4,21 @@
 from __future__ import annotations
 
 import ast
+from contextlib import ExitStack
+from functools import partial
 import json
+from mmap import ACCESS_READ, mmap
 import os
 from pathlib import Path
 import re
 import selectors
+import signal
 import subprocess
 import sys
+from tempfile import TemporaryFile
 from threading import Event, Lock, Thread
-from time import monotonic
-from typing import Any
+from time import monotonic, sleep
+from typing import Any, Callable, Iterator
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -25,6 +30,14 @@ from contracts.cli_contract import (
 _PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 _TIMEOUT_SECONDS = 930
 _OUTPUT_LIMIT = 1_048_576
+_PREVIEW_BYTES = 16_384
+_METADATA_VALUE_BYTES = 8_192
+_RESULT_METADATA = frozenset({
+    "ok", "exit_code", "preflight_event_id", "run_id", "child_wt", "head_sha", "branch",
+    "reason", "code", "error", "summary",
+})
+_JSON_TOKEN = re.compile(rb'[{\[}\],:"]')
+_JSON_STRING_TOKEN = re.compile(rb'\\.|"', re.DOTALL)
 
 
 def _runtime_bin() -> Path:
@@ -42,7 +55,13 @@ def _runtime_bin() -> Path:
             candidate = releases / "current" / "bbx-runtime" / "bin" / "bbx"
         else:
             current = Path.home() / ".gemini-codex-runs" / "releases" / "current" / "bbx-runtime" / "bin" / "bbx"
-            candidate = current if current.is_file() else root / "bin" / "bbx"
+            sibling = root / "bin" / "bbx"
+            if current.is_file():
+                candidate = current
+            elif sibling.is_file():
+                candidate = sibling
+            else:
+                candidate = Path(__file__).resolve().with_name("bbx_cli.py")
     target = candidate.resolve(strict=True)
     if not target.is_file():
         raise ValueError(f"BBX runtime entry is not a file: {target}")
@@ -62,22 +81,96 @@ def _read_contract_version(target: Path) -> str | None:
 
 
 def _stop_child(child: subprocess.Popen) -> None:
-    if child.poll() is not None:
-        return
     try:
-        child.terminate()
-        child.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        child.kill()
-        child.wait()
+        os.killpg(child.pid, signal.SIGTERM)
     except ProcessLookupError:
-        child.wait()
+        child.terminate()
+    deadline = monotonic() + 0.5
+    try:
+        child.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        pass
+    else:
+        # The group can outlive its leader while a descendant is still running.
+        try:
+            os.killpg(child.pid, 0)
+        except ProcessLookupError:
+            return
+        sleep(max(0, deadline - monotonic()))
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        child.kill()
+    child.wait()
+
+
+def _json_delimiters(data: mmap) -> Iterator[tuple[bytes, int]]:
+    """Scan structural JSON punctuation without loading the strings between it."""
+    position = 0
+    while match := _JSON_TOKEN.search(data, position):
+        position = match.end()
+        if match[0] != b'"':
+            yield match[0], match.start()
+            continue
+        for token in _JSON_STRING_TOKEN.finditer(data, position):
+            if token[0] == b'"':
+                position = token.end()
+                break
+        else:
+            return
+
+
+def _bounded_json(data: mmap, code: int) -> str:
+    """Recover top-level receipt metadata even when it follows a large value."""
+    result: dict[str, Any] = {"ok": code == 0, "exit_code": code, "truncated": True}
+    depth = 0
+    field_start = value_start = 0
+    field = None
+    for token, offset in _json_delimiters(data):
+        if depth == 0:
+            if token != b"{":
+                break
+            field_start = offset + 1
+        elif depth == 1:
+            if token == b":" and offset - field_start <= _METADATA_VALUE_BYTES:
+                try:
+                    key = json.loads(data[field_start:offset])
+                    field = key if isinstance(key, str) and key in _RESULT_METADATA else None
+                except (ValueError, RecursionError):
+                    field = None
+                value_start = offset + 1
+            elif token in (b",", b"}"):
+                if field is not None:
+                    fragment = data[value_start:min(offset, value_start + _METADATA_VALUE_BYTES)]
+                    if offset - value_start <= _METADATA_VALUE_BYTES:
+                        try:
+                            value = json.loads(fragment)
+                            json.dumps(value, allow_nan=False)
+                        except (ValueError, RecursionError):
+                            pass
+                        else:
+                            if field not in ("ok", "exit_code") or type(value) is type(result[field]):
+                                result[field] = value
+                    elif field in {"reason", "code", "error", "summary"}:
+                        result[field] = fragment.decode("utf-8", errors="ignore").lstrip().removeprefix('"')
+                field_start = offset + 1
+                field = None
+        if token in (b"{", b"["):
+            depth += 1
+        elif token in (b"}", b"]"):
+            depth -= 1
+            if depth == 0:
+                break
+    result["raw_preview"] = data[:_PREVIEW_BYTES].decode("utf-8", errors="replace")
+    return json.dumps(result, separators=(",", ":"), allow_nan=False)
 
 
 def _capture(
     target: Path, argv: list[str], payload: str | None, cancelled: Event, deadline: float,
 ) -> tuple[int, str, str]:
-    command = [str(target)] if os.access(target, os.X_OK) else [sys.executable, "-B", str(target)]
+    command = [str(target)]
+    if target.suffix == ".py" or not os.access(target, os.X_OK):
+        command = [sys.executable, "-B", str(target)]
     pending = memoryview(payload.encode("utf-8") if payload is not None else b"")
     stdout, stderr = bytearray(), bytearray()
     with subprocess.Popen(
@@ -86,7 +179,9 @@ def _capture(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
-    ) as child, selectors.DefaultSelector() as selector:
+        start_new_session=True,
+    ) as child, selectors.DefaultSelector() as selector, ExitStack() as capture_files:
+        json_output = None
         try:
             selector.register(child.stdout, selectors.EVENT_READ, stdout)
             selector.register(child.stderr, selectors.EVENT_READ, stderr)
@@ -123,11 +218,29 @@ def _capture(
                     else:
                         chunk = os.read(key.fd, 65536)
                         if chunk:
-                            key.data.extend(chunk[:max(0, _OUTPUT_LIMIT + 1 - len(key.data))])
+                            buffer = key.data
+                            if buffer is stdout and json_output is not None:
+                                json_output.write(chunk)
+                            elif len(buffer) <= _OUTPUT_LIMIT:
+                                limit = _OUTPUT_LIMIT + 1 - len(buffer)
+                                buffer.extend(chunk[:limit])
+                                if (buffer is stdout and len(buffer) > _OUTPUT_LIMIT
+                                        and buffer.lstrip().startswith((b"{", b"["))):
+                                    json_output = capture_files.enter_context(TemporaryFile())
+                                    json_output.write(buffer)
+                                    json_output.write(chunk[limit:])
                         else:
                             selector.unregister(key.fileobj)
-        finally:
+        except BaseException:
             _stop_child(child)
+            raise
+
+        if json_output is not None:
+            json_output.flush()
+            with mmap(json_output.fileno(), 0, access=ACCESS_READ) as data:
+                bounded_stdout = _bounded_json(data, code)
+        else:
+            bounded_stdout = None
 
     def decode(buffer: bytearray, stream: str) -> str:
         result = buffer[:_OUTPUT_LIMIT].decode("utf-8", errors="replace")
@@ -135,7 +248,7 @@ def _capture(
             result += f"\n[BBX {stream} truncated at {_OUTPUT_LIMIT} bytes]"
         return result
 
-    return code, decode(stdout, "stdout"), decode(stderr, "stderr")
+    return code, bounded_stdout if bounded_stdout is not None else decode(stdout, "stdout"), decode(stderr, "stderr")
 
 
 def _tool_result(text: str, *, failed: bool = False) -> dict[str, Any]:
@@ -159,20 +272,35 @@ def _output_result(code: int, stdout: str) -> dict[str, Any]:
     return _tool_result(json.dumps(payload, ensure_ascii=False), failed=True)
 
 
+def _response(request_id: Any, **body: Any) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": request_id, **body}
+
+
+def _rpc_error(code: int, message: str, request_id: Any = None) -> dict[str, Any]:
+    return _response(request_id, error={"code": code, "message": message})
+
+
 class _Bridge:
     def __init__(self) -> None:
         self._write_lock = Lock()
         self._slot_lock = Lock()
-        self._active: tuple[Any, Event, Thread] | None = None
+        self._active: tuple[Any, Event] | None = None
+        self._worker: Thread | None = None
         self._versions: dict[Path, str | None] = {}
+        self._protocol_version = _PROTOCOL_VERSIONS[0]
 
-    def _send(self, request_id: Any, **response: Any) -> None:
-        line = json.dumps({"jsonrpc": "2.0", "id": request_id, **response})
+    def _send(self, response: dict[str, Any] | list[dict[str, Any]] | None) -> None:
+        if response is None:
+            return
+        line = json.dumps(response)
         with self._write_lock:
             sys.stdout.write(line + "\n")
             sys.stdout.flush()
 
-    def _call(self, request_id: Any, params: dict[str, Any], cancelled: Event) -> None:
+    def _call(
+        self, request_id: Any, params: dict[str, Any], cancelled: Event,
+        respond: Callable[[dict[str, Any] | None], None],
+    ) -> None:
         deadline = monotonic() + _TIMEOUT_SECONDS
         try:
             name = params.get("name")
@@ -212,51 +340,89 @@ class _Bridge:
             result = _tool_result(json.dumps({"ok": False, "error": str(exc)}), failed=True)
         with self._slot_lock:
             self._active = None
-            self._send(request_id, result=result)
+        respond(_response(request_id, result=result))
 
-    def receive(self, message: dict[str, Any]) -> None:
-        request_id = message.get("id")
-        method = message.get("method")
-        params = message.get("params", {})
-        if method == "notifications/cancelled":
-            with self._slot_lock:
-                if self._active and isinstance(params, dict) and "requestId" in params:
-                    active_id, cancelled, _ = self._active
-                    if type(params["requestId"]) is type(active_id) and params["requestId"] == active_id:
-                        cancelled.set()
+    def _receive(
+        self, message: Any, respond: Callable[[dict[str, Any] | None], None],
+    ) -> None:
+        if (not isinstance(message, dict) or message.get("jsonrpc") != "2.0"
+                or not isinstance(message.get("method"), str)):
+            respond(_rpc_error(-32600, "Invalid Request"))
             return
+        request_id = message.get("id")
+        if request_id is not None and type(request_id) not in (str, int, float):
+            respond(_rpc_error(-32600, "Invalid Request"))
+            return
+        method = message["method"]
+        params = message.get("params", {})
         if "id" not in message:
+            if method == "notifications/cancelled" and isinstance(params, dict) and "requestId" in params:
+                with self._slot_lock:
+                    if self._active:
+                        active_id, cancelled = self._active
+                        if type(params["requestId"]) is type(active_id) and params["requestId"] == active_id:
+                            cancelled.set()
+            respond(None)
             return
         if not isinstance(params, dict):
-            self._send(request_id, error={"code": -32602, "message": "Expected an object for params"})
+            respond(_rpc_error(-32602, "Expected an object for params", request_id))
         elif method == "initialize":
             requested = params.get("protocolVersion")
-            self._send(request_id, result={
-                "protocolVersion": requested if requested in _PROTOCOL_VERSIONS else _PROTOCOL_VERSIONS[0],
+            self._protocol_version = requested if requested in _PROTOCOL_VERSIONS else _PROTOCOL_VERSIONS[0]
+            respond(_response(request_id, result={
+                "protocolVersion": self._protocol_version,
                 "serverInfo": {"name": "bbx", "version": CLI_CONTRACT_VERSION},
                 "capabilities": {"tools": {}},
-            })
+            }))
         elif method == "ping":
-            self._send(request_id, result={})
+            respond(_response(request_id, result={}))
         elif method == "tools/list":
-            self._send(request_id, result={"tools": build_mcp_tool_schemas()})
+            respond(_response(request_id, result={"tools": build_mcp_tool_schemas()}))
         elif method == "tools/call":
             with self._slot_lock:
-                if self._active:
-                    self._send(request_id, result=_tool_result("A BBX tool call is already active", failed=True))
+                if not self._active:
+                    cancelled = Event()
+                    self._active = (request_id, cancelled)
+                    self._worker = Thread(target=self._call, args=(request_id, params, cancelled, respond), daemon=True)
+                    self._worker.start()
                     return
-                cancelled = Event()
-                worker = Thread(target=self._call, args=(request_id, params, cancelled))
-                self._active = (request_id, cancelled, worker)
-                worker.start()
+            respond(_response(request_id, result=_tool_result("A BBX tool call is already active", failed=True)))
         else:
-            self._send(request_id, error={"code": -32601, "message": "Method not found"})
+            respond(_rpc_error(-32601, "Method not found", request_id))
+
+    def receive(self, message: Any) -> None:
+        if not isinstance(message, list):
+            self._receive(message, self._send)
+            return
+        if not message or self._protocol_version != "2025-03-26":
+            self._send(_rpc_error(-32600, "Invalid Request"))
+            return
+
+        remaining = len(message)
+        responses = [None] * remaining
+        lock = Lock()
+
+        def collect(index: int, response: dict[str, Any] | None) -> None:
+            nonlocal remaining
+            with lock:
+                responses[index] = response
+                remaining -= 1
+                if remaining:
+                    return
+            batch = [response for response in responses if response is not None]
+            if batch:
+                self._send(batch)
+
+        for index, item in enumerate(message):
+            self._receive(item, partial(collect, index))
 
     def finish(self) -> None:
         with self._slot_lock:
-            active = self._active
-        if active:
-            active[2].join()
+            if self._active:
+                self._active[1].set()
+            worker = self._worker
+        if worker is not None:
+            worker.join(timeout=5)
 
 
 def main() -> int:
@@ -265,10 +431,7 @@ def main() -> int:
         try:
             message = json.loads(line.decode("utf-8"))
         except (ValueError, RecursionError):
-            bridge._send(None, error={"code": -32700, "message": "Parse error"})
-            continue
-        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
-            bridge._send(None, error={"code": -32600, "message": "Invalid Request"})
+            bridge._send(_rpc_error(-32700, "Parse error"))
             continue
         bridge.receive(message)
     bridge.finish()

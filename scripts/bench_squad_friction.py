@@ -317,7 +317,7 @@ def read_scorecards(config, logs, batches, breaker_event_id):
     projected = {row["event_id"]: row for row in records}
     for result in batches:
         row = projected[result["preflight_event_id"]]
-        assert row["component"] == "worktree_occ" and row["action"] in {"work", "other_tool"}, row
+        assert row["component"] == "worktree_occ" and row["action"] == "work", row
         assert row["duration_ms"] == result["batch_wall_ms"], row
         assert row["metrics"] == {key: result[key] for key in SCORECARD_METRICS}, row
         expected = (0, "NONE") if result["ok"] else (1, "VERIFY_CMD_FAILED")
