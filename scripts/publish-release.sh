@@ -136,6 +136,23 @@ def _run_smoke_checks(plugins_dir: Path, cfg_dir: Path, releases_dir: Path) -> N
             check=True,
             capture_output=True,
         )
+        mcp_bin = plugins_dir / "bbx-runtime" / "bin" / "bbx-mcp"
+        if mcp_bin.is_file():
+            requests = (
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            )
+            proc = subprocess.run(
+                [sys.executable, "-B", "-u", str(mcp_bin)],
+                input="".join(json.dumps(request) + "\n" for request in requests),
+                text=True, env=env, check=True, capture_output=True, timeout=15,
+            )
+            initialized, listed = map(json.loads, proc.stdout.splitlines())
+            if (initialized.get("id") != 1 or initialized["result"]["serverInfo"]["name"] != "bbx"
+                    or listed.get("id") != 2 or len(listed["result"]["tools"]) != 8):
+                raise RuntimeError("BBX MCP handshake smoke check failed")
+
         steward_bin = releases_dir / "current" / "bbx-steward" / "bin" / "bbx-steward"
         if steward_bin.is_file():
             subprocess.run(

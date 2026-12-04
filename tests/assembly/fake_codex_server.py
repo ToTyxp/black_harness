@@ -59,7 +59,7 @@ def edit_shared_file(cwd, rel, line, value, rebase):
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def handle_turn(tid, turn_id, cwd, prompt_text, multi_agent, interrupted, race_barrier):
+def handle_turn(tid, turn_id, cwd, prompt_text, prompt, instructions, multi_agent, interrupted, race_barrier):
     def item_completed(item):
         send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "item": item}})
 
@@ -104,7 +104,6 @@ def handle_turn(tid, turn_id, cwd, prompt_text, multi_agent, interrupted, race_b
         target_match = re.search(r"SLICE_TARGET=([^\s\",]+)", prompt_text)
         edit_match = re.search(r"SLICE_EDIT=([^\s:\" ,]+):(\d+):([\w-]+)", prompt_text)
         if target_match or edit_match:
-            prompt = json.loads(prompt_text)
             if edit_match:
                 rel, line, value = edit_match.groups()
                 edit_shared_file(cwd, rel, int(line), value, ".task-tmp/prior-slice.patch" in prompt["note"])
@@ -133,6 +132,9 @@ def handle_turn(tid, turn_id, cwd, prompt_text, multi_agent, interrupted, race_b
             out_text = "COW_OK"
         else:
             out_text = "READONLY_EXEC_OK"
+
+        if "ECHO_INSTRUCTIONS" in prompt_text:
+            out_text = instructions
 
         if multi_agent:
             item_completed({
@@ -167,6 +169,7 @@ def run_app_server():
             tid = params.get("threadId") or f"00000000-0000-4000-8000-{seq:012d}"
             threads[tid] = {
                 "cwd": params.get("cwd") or os.getcwd(),
+                "instructions": params.get("developerInstructions", ""),
                 "multi_agent": params.get("config", {}).get("features", {}).get("multi_agent", False),
             }
             send({"id": mid, "result": {"thread": {"id": tid}}})
@@ -180,13 +183,21 @@ def run_app_server():
             prompt_text = " ".join(
                 item.get("text", "") for item in prompt_items if isinstance(item, dict)
             )
+            try:
+                prompt = json.loads(prompt_text)
+            except ValueError:
+                prompt = None
+            if isinstance(prompt, dict) and "round_id" in prompt and isinstance(prompt.get("intent"), str):
+                prompt_text = prompt["intent"]
             interrupted = active[tid] = threading.Event()
             barrier = None
             if "RACE_WORKERS" in prompt_text and cwd.name.startswith(".race-"):
-                barrier = races.setdefault(cwd.parent, threading.Barrier(3, timeout=8))
+                workers = re.search(r"RACE_WORKERS=([23])", prompt_text)
+                barrier = races.setdefault(cwd.parent, threading.Barrier(int(workers[1]) if workers else 3, timeout=8))
             threading.Thread(
                 target=handle_turn,
-                args=(tid, turn_id, cwd, prompt_text, threads[tid]["multi_agent"], interrupted, barrier),
+                args=(tid, turn_id, cwd, prompt_text, prompt, threads[tid]["instructions"],
+                      threads[tid]["multi_agent"], interrupted, barrier),
                 daemon=True,
             ).start()
         elif method == "turn/interrupt":

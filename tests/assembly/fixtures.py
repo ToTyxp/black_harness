@@ -1,8 +1,12 @@
-"""Local network and Git fixtures shared by assembly smoke tests and benchmarks."""
+"""Local network, Git and Stdio fixtures for assembly tests and benchmarks."""
 
+from contextlib import contextmanager
+import json
 from pathlib import Path
+from queue import Queue
 import socket
 import subprocess
+import sys
 import threading
 
 
@@ -61,3 +65,56 @@ SCORECARD_METRICS = (
 
 SHARED_FILE = "src/shared.txt"
 SHARED_CONTENT = "".join(f"base line {index}\n" for index in range(40))
+
+
+class StdioMcp:
+    def __init__(self, proc):
+        self.proc = proc
+        self.responses = Queue()
+        self.diagnostics = []
+
+        def read_responses():
+            for line in proc.stdout:
+                self.responses.put(line)
+
+        self.stdout_reader = threading.Thread(target=read_responses, daemon=True)
+        self.stderr_reader = threading.Thread(target=self._read_stderr, daemon=True)
+        self.stdout_reader.start()
+        self.stderr_reader.start()
+
+    def _read_stderr(self):
+        for line in self.proc.stderr:
+            self.diagnostics.append(line)
+
+    def send(self, method, *, request_id=None, **params):
+        msg = {"jsonrpc": "2.0", "method": method, "params": params}
+        if request_id is not None:
+            msg["id"] = request_id
+        self.proc.stdin.write(json.dumps(msg) + "\n")
+        self.proc.stdin.flush()
+
+    def receive(self, timeout=10):
+        return json.loads(self.responses.get(timeout=timeout))
+
+    def call(self, name, request_id=1, **arguments):
+        self.send("tools/call", request_id=request_id, name=name, arguments=arguments)
+
+
+@contextmanager
+def mcp_session(entry, env):
+    with subprocess.Popen(
+        [sys.executable, "-B", "-u", str(entry)], env=env, text=True, encoding="utf-8",
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as proc:
+        client = StdioMcp(proc)
+        try:
+            yield client
+        finally:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            client.stdout_reader.join(timeout=2)
+            client.stderr_reader.join(timeout=2)

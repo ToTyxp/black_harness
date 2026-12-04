@@ -14,7 +14,9 @@ from typing import Any, Literal, Mapping, Sequence
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from assembly.bbx_cli import merge_receipt_key
 from assembly.container import RuntimeContainer, build_runtime, safe_append_event
+from contracts.cli_contract import normalize_host_mcp_tool
 from contracts.guard_contract import HostToolRequest
 from contracts.ledger_contract import FactEventInput
 
@@ -205,12 +207,7 @@ def handle_pre_tool_use(raw_stdin: str, rt: RuntimeContainer) -> dict[str, Any]:
                 raw_diag=f"[{req.tool_name}] {verdict.reason}",
             ),
         )
-        out: dict[str, Any] = {"decision": "ask"}
-        if verdict.reason:
-            out["reason"] = verdict.reason
-        return out
-    # Both explicit 'allow' and Slot-2 'abstain' let normal host policy proceed without extra prompts;
-    # only 'force_ask' escalates to host confirmation ('decision': 'ask').
+        return {"decision": "force_ask", "reason": verdict.reason}
     return {"decision": "allow"}
 
 
@@ -224,57 +221,72 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
     if not isinstance(payload, dict):
         return
     tool_call = payload.get("toolCall")
-    if not isinstance(tool_call, Mapping) or str(tool_call.get("name") or "") != "run_command":
+    if not isinstance(tool_call, Mapping) or not isinstance(name := tool_call.get("name"), str):
         return
     args = tool_call.get("args") if isinstance(tool_call.get("args"), Mapping) else {}
-    command = ""
-    for key, val in args.items():
-        if key.lower() in {"commandline", "command_line", "command"} and isinstance(val, str):
-            command = val
-            break
-    if not command:
-        return
     ws = _extract_workspace(payload)
-    cwd = str(payload.get("cwd") or ws or ".")
-    classified = rt.guard.classify_bbx_command(command, cwd)
-    if classified is None or classified.subcommand in {"status", "help"}:
+    if name == "run_command":
+        command = next((val for key, val in args.items()
+                        if key.lower() in {"commandline", "command_line", "command"} and isinstance(val, str)), "")
+        if not command:
+            return
+        classified = rt.guard.classify_bbx_command(command, str(payload.get("cwd") or ws or "."))
+        if classified is None:
+            return
+        subcommand, repo = classified.subcommand, classified.repo_path
+        verified_sha = classified.positionals[2] if subcommand == "merge-main" and len(classified.positionals) >= 3 else ""
+    else:
+        try:
+            normalized = normalize_host_mcp_tool(name, args)
+        except ValueError:
+            return
+        if normalized is None:
+            return
+        subcommand, arguments = normalized
+        repo = arguments["repo"] if isinstance(arguments.get("repo"), str) else ""
+        verified_sha = arguments["verified_sha"] if isinstance(arguments.get("verified_sha"), str) else ""
+    if subcommand in {"status", "help"}:
         return
 
-    raw_output = str(
-        payload.get("toolResult")
-        or payload.get("output")
-        or (payload.get("result") if isinstance(payload.get("result"), str) else "")
-        or ""
-    )
-    if isinstance(payload.get("toolResult"), Mapping):
-        raw_output = str(payload["toolResult"].get("output") or payload["toolResult"].get("content") or "")
+    failed = bool(payload.get("error"))
+    raw_output = payload.get("toolResult") or payload.get("output") or payload.get("result")
+    if isinstance(raw_output, Mapping):
+        failed |= bool(raw_output.get("isError") or raw_output.get("error"))
+        raw_output = raw_output.get("output") or raw_output.get("content")
+    if isinstance(raw_output, list):
+        raw_output = "\n".join(item["text"] for item in raw_output
+                               if isinstance(item, Mapping) and item.get("type") == "text"
+                               and isinstance(item.get("text"), str))
 
     decoded, wrapper_exit = decode_bbx_result_json(raw_output)
-    preflight_id = ""
-    ok = wrapper_exit in (None, 0)
-    exit_code = 0 if ok else (wrapper_exit or 1)
-    merge_tel: Mapping[str, Any] | None = None
-    if decoded is not None:
-        if isinstance(decoded.get("preflight_event_id"), str):
-            preflight_id = decoded["preflight_event_id"]
-        if "ok" in decoded:
-            ok = bool(decoded["ok"])
-            exit_code = int(decoded.get("exit_code", 0 if ok else 1))
-        if classified.subcommand == "merge-main" and ok:
-            merge_tel = {
-                "subcommand": "merge-main",
-                "verified_sha": classified.positionals[2] if len(classified.positionals) >= 3 else "",
-            }
-
+    decoded = decoded or {}
+    decoded_exit = decoded.get("exit_code")
+    failed |= wrapper_exit not in (None, 0) or (type(decoded_exit) is int and decoded_exit != 0)
+    ok = not failed and decoded.get("ok", True) is True
     canon_ws = _canon_path_if_exists(ws)
-    canon_repo = _canon_path_if_exists(classified.repo_path or ws)
+    canon_repo = _canon_path_if_exists(repo or ws)
+    merge_tel: Mapping[str, Any] | None = None
+    receipt_id = ""
+    if subcommand == "merge-main":
+        if ok and verified_sha and canon_repo and decoded.get("ok") is None:
+            candidate = merge_receipt_key(canon_repo, verified_sha)
+            if rt.ledger.has_preflight_event(candidate):
+                receipt_id = candidate
+        ok = ok and (decoded.get("ok") is True or bool(receipt_id))
+        if ok:
+            merge_tel = {"subcommand": subcommand, "verified_sha": verified_sha}
+
+    exit_code = 0 if ok else (wrapper_exit or (decoded_exit if type(decoded_exit) is int else 0) or 1)
+    preflight_id = decoded.get("preflight_event_id")
+    preflight_id = preflight_id if isinstance(preflight_id, str) else receipt_id
+    if failed and decoded.get("ok") is True and preflight_id:
+        preflight_id = f"post_error_{preflight_id}"
     conv_id = str(payload.get("conversationId") or "").strip()
     transcript_path = str(payload.get("transcriptPath") or "").strip()
     artifact_dir = _infer_artifact_dir(payload, conv_id, transcript_path)
 
-    if classified.subcommand == "merge-main" and ok and conv_id and _SAFE_CONV_ID_RE.fullmatch(conv_id):
-        v_sha = classified.positionals[2] if len(classified.positionals) >= 3 else ""
-        sess_key = f"merge_sess_{conv_id}_{v_sha[:12]}"
+    if subcommand == "merge-main" and ok and verified_sha and _SAFE_CONV_ID_RE.fullmatch(conv_id):
+        sess_key = f"merge_sess_{conv_id}_{verified_sha[:12]}"
         if not rt.ledger.has_preflight_event(sess_key):
             safe_append_event(
                 rt.ledger,
@@ -301,7 +313,7 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
         rt.ledger,
         FactEventInput(
             component="runtime_hook",
-            action="merge_main" if classified.subcommand == "merge-main" else "post_tool_bbx",
+            action="post_tool_bbx",
             exit_code=exit_code,
             is_anomaly=not ok,
             anomaly_type="NONE" if ok else "TOOL_EXEC_ERROR",
@@ -309,7 +321,7 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
             repo=canon_repo,
             conversation_id=conv_id,
             transcript_path=transcript_path,
-            raw_diag=artifact_dir if ok else f"bbx {classified.subcommand} failed",
+            raw_diag=artifact_dir if ok else f"bbx {subcommand} failed",
             preflight_event_id=preflight_id or None,
             merge_telemetry=merge_tel,
         ),

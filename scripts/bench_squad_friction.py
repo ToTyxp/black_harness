@@ -39,14 +39,33 @@ class Trial:
         self.branch = f"feat/{name}"
         init_repo(self.repo, files)
         self.wakeups = 0
-        self.init = self.cli(
-            "batch-init", "--branch", self.branch, "--goal", name,
-            "--run-id", self.run_id, "--slices", json.dumps(slices),
-        )["run"]
-        self.child = Path(self.init["child_wt"])
+        self.slices = slices
         self.batches = []
-        self.wakeups = 0
         self.started = monotonic()
+
+    def _remember_run(self, run):
+        self.init = run
+        self.child = Path(run["child_wt"])
+
+    def begin_baseline(self):
+        self.wakeups += 1
+        initialized = self.runtime.occ.batch_init(
+            self.repo, branch=self.branch, goal=self.run_id, run_id=self.run_id, slices=self.slices,
+        )
+        self._remember_run(initialized["run"])
+
+    def baseline_run(self, sid, *, ok=True, **options):
+        self.wakeups += 1
+        result = self.runtime.occ.run_slice(self.repo, self.run_id, sid, **options)
+        assert result["ok"] == ok, result
+        if ok:
+            self.wakeups += 1
+            result = {**result, **self.runtime.occ.stage_slice(self.repo, self.run_id, sid)}
+        return result
+
+    def baseline_land(self):
+        self.wakeups += 1
+        return self.runtime.occ.land_batch(self.repo, self.run_id)
 
     def cli(self, command, *args, code=0, count=True):
         if count:
@@ -63,8 +82,20 @@ class Trial:
     def run(self, sid, *args, code=0):
         return self.cli("run", self.run_id, sid, "--auto-stage", *args, code=code)
 
-    def batch(self, *args, code=0):
-        scorecard = self.cli("run-batch", self.run_id, "--auto-stage", "--head-start-sec", "0", *args, code=code)
+    def work(self, *args, code=0, single=False):
+        if single:
+            [item] = self.slices
+            scope = item["scope"]
+            mode = (
+                "--intent", item["intent"], "--verify-cmd", item["verify_cmd"], "--allow", json.dumps(scope["allowed"]),
+            )
+        else:
+            mode = ("--slices", json.dumps(self.slices))
+        scorecard = self.cli(
+            "work", "--branch", self.branch, "--goal", self.run_id, "--run-id", self.run_id,
+            "--head-start-sec", "0", *mode, *args, code=code,
+        )
+        self._remember_run(self.status())
         self.batches.append(scorecard)
         return scorecard
 
@@ -96,15 +127,17 @@ def auto_heal(runtime, root):
             sid, f"SLICE_TARGET={path} {directive}", path, f"grep -qx 'delivered {path}' {path}",
         ))
     old = Trial(runtime, root, "heal-old", slices)
+    old.begin_baseline()
     for sid, failure in failures.items():
-        first = old.run(sid, "--max-attempts", "1", "--effort", "medium", code=1)
+        first = old.baseline_run(sid, effort="medium", ok=False)
         assert first["reason"] == failure, first
-        second = old.run(sid, "--continue", "--effort", escalate_effort(first["turn"]["metrics"]["effort"]))
+        second = old.baseline_run(sid, continue_turn=True, effort=escalate_effort(first["turn"]["metrics"]["effort"]))
         assert second["staged"], second
+    assert old.baseline_land()["advanced"]
     before = old.result()
 
     new = Trial(runtime, root, "heal-new", slices)
-    batch = new.batch("--max-attempts", "2", "--effort", "medium")
+    batch = new.work("--max-attempts", "2", "--effort", "medium")
     assert batch["auto_healed_slices"] == 2, batch
     assert 0 < batch["critical_path_ms"] <= batch["batch_wall_ms"], batch
     assert batch["parallel_speedup_ratio"] > 1, batch
@@ -132,16 +165,14 @@ def disjoint(runtime, root):
     slices = shared_slices(30)
     files = {SHARED_FILE: SHARED_CONTENT}
     old = Trial(runtime, root, "disjoint-old", slices, files)
+    old.begin_baseline()
     for sid in ("left", "right"):
-        receipt = old.run(sid)
-        old.wakeups += 1
-        git(old.child, "cherry-pick", receipt["staged_oid"])
-    old.merge_and_gc(git(old.child, "rev-parse", "HEAD").stdout.strip(), reclaimed=False)
+        old.baseline_run(sid)
+    old.merge_and_gc(old.baseline_land()["landed_oid"], reclaimed=True)
     before = old.result()
 
     new = Trial(runtime, root, "disjoint-new", slices, files)
-    new.batch()
-    landed = new.cli("land-batch", new.run_id)
+    landed = new.work()["land"]
     assert landed["shared_paths_merged"] == [SHARED_FILE], landed
     assert landed["conflicted_slices"] == [] and not landed["partial"], landed
     new.merge_and_gc(landed["landed_oid"], reclaimed=True)
@@ -183,7 +214,8 @@ def collision(runtime, root, *, packed):
     slices = shared_slices(2)
     files = {SHARED_FILE: SHARED_CONTENT}
     old = Trial(runtime, root, f"collision-{mode}-old", slices, files)
-    left, right = (old.run(sid) for sid in ("left", "right"))
+    old.begin_baseline()
+    left, right = (old.baseline_run(sid) for sid in ("left", "right"))
     old.wakeups += 1
     git(old.child, "cherry-pick", left["staged_oid"])
     prepare_target(old.child, packed)
@@ -201,9 +233,9 @@ def collision(runtime, root, *, packed):
     before = old.result()
 
     new = Trial(runtime, root, f"collision-{mode}-new", slices, files)
-    batch = new.batch()
+    batch = new.work(code=1)
     original = batch["results"][1]
-    handoff = new.cli("land-batch", new.run_id, "--handoff")
+    handoff = batch["handoff"]
     assert handoff["partial"] and handoff["conflicted_slices"] == ["right"], handoff
     tip = prepare_target(new.child, packed)
     rebased = new.run("right", "--rebase-target")
@@ -230,12 +262,13 @@ def collision(runtime, root, *, packed):
 def loop_breaker(runtime, root):
     repo_path = "src/unused.txt"
     old = Trial(runtime, root, "breaker-old", [slice_spec("loop", "REPEATED_FAILURES LEGACY_REPLAY", repo_path)])
-    legacy_failure = old.run("loop", code=1)
+    old.begin_baseline()
+    legacy_failure = old.baseline_run("loop", ok=False)
     assert legacy_failure["reason"] == "turn_failed", legacy_failure
     before = old.result()
 
     new = Trial(runtime, root, "breaker-new", [slice_spec("loop", "REPEATED_FAILURES", repo_path)])
-    batch = new.batch(code=1)
+    batch = new.work(code=1)
     assert batch["loop_breakers_tripped"] == 1, batch
     result = batch["results"][0]
     assert result["reason"] == "turn_loop_breaker" and result["round_id"] == "r1", result
@@ -254,14 +287,15 @@ def race(runtime, root):
         slice_spec(sid, f"SLICE_TARGET={path} {delay}", path)
         for sid, delay in (("slow-one", "TURN_DELAY=5"), ("slow-two", "TURN_DELAY=5"), ("fast", ""))
     ])
-    choices = [old.run(sid) for sid in old.init["planned_slices"]]
+    old.begin_baseline()
+    choices = [old.baseline_run(sid) for sid in old.init["planned_slices"]]
     fastest = min(choices, key=lambda row: row["turn"]["metrics"]["elapsed_sec"])
     assert fastest["slice_id"] == "fast", choices
     before = old.result()
 
     new = Trial(runtime, root, "race-new", [slice_spec("race", f"SLICE_TARGET={path} RACE_WORKERS", path)])
     cursor = runtime.ledger.current_tail_cursor()
-    winner = new.run("race", "--race", "3")
+    winner = new.work("--race", "3", single=True)["results"][0]
     assert winner["staged"] and winner["race_winner"] == 1, winner
     assert [(candidate["ok"], candidate["reason"]) for candidate in winner["race_candidates"]] == [
         (True, ""), (False, "turn_cancelled"), (False, "turn_cancelled"),
@@ -269,21 +303,21 @@ def race(runtime, root):
     after = new.result()
     assert after["wall_ms"] < 5000 and after["rounds"] == 1, after
     records, _ = runtime.ledger.read_outbound_allowlist_batch(since_cursor=cursor)
-    assert sorted((row["action"], row["exit_code"], row["anomaly_type"]) for row in records) == [
+    assert sorted((row["action"], row["exit_code"], row["anomaly_type"])
+                  for row in records if row["component"] == "codex_runner") == [
         ("turn_complete", 0, "NONE"), ("turn_failed", 130, "NONE"), ("turn_failed", 130, "NONE"),
     ], records
     assert runtime.ledger.summarize_recent(workspace=str(new.repo)).anomaly_count == 0
-    return before, after
+    return before, after, new.batches
 
 
 def read_scorecards(config, logs, batches, breaker_event_id):
     ledger = build_runtime(config_dir=config, log_dir=logs).ledger
     records, _ = ledger.read_outbound_allowlist_batch()
     projected = {row["event_id"]: row for row in records}
-    assert sum(row["action"] == "run_batch" for row in records) == len(batches), records
     for result in batches:
         row = projected[result["preflight_event_id"]]
-        assert row["component"] == "worktree_occ" and row["action"] == "run_batch", row
+        assert row["component"] == "worktree_occ" and row["action"] in {"work", "other_tool"}, row
         assert row["duration_ms"] == result["batch_wall_ms"], row
         assert row["metrics"] == {key: result[key] for key in SCORECARD_METRICS}, row
         expected = (0, "NONE") if result["ok"] else (1, "VERIFY_CMD_FAILED")
@@ -338,7 +372,8 @@ def main():
                     old, new, batches, breaker_id = loop_breaker(runtime, root)
                     scenarios["Repeated command failure"] = {"old": old, "new": new}
                     scorecards.extend(batches)
-                    old, new = race(runtime, root)
+                    old, new, batches = race(runtime, root)
+                    scorecards.extend(batches)
                     scenarios["Race with two slow branches"] = {"old": old, "new": new}
                 finally:
                     drained = runtime.runner.drain_pool(10)
@@ -347,7 +382,7 @@ def main():
         finally:
             listener.close()
 
-    print("Old replays coordinator-driven dispatch, retries and Git resolution using the current CLI.")
+    print("Old replays coordinator-driven dispatch, retries and Git resolution using OCC primitives and Git.")
     print("Wakeups count coordinator commands or manual Git interventions. Rounds count persisted OCC rounds.")
     print("Wall time excludes repository setup and pool startup. All turns use the local fake app-server.\n")
     print("| Scenario | Old wakeups | New wakeups | Old rounds | New rounds | Old wall_ms | New wall_ms |")

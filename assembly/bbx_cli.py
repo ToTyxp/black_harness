@@ -5,9 +5,11 @@ from __future__ import annotations
 
 from argparse import ArgumentParser
 from dataclasses import asdict
+from hashlib import sha256
 import json
 from math import isfinite
 from pathlib import Path
+import re
 import sys
 import time
 from typing import Any, Mapping, Sequence
@@ -16,7 +18,10 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from assembly.container import RuntimeContainer, build_runtime, safe_append_event, turn_anomaly_type
-from contracts.cli_contract import build_bbx_parser, is_bbx_help_argv
+from contracts.cli_contract import (
+    CLI_CONTRACT_VERSION, build_bbx_parser, is_bbx_help_argv, parse_bbx_subcommand_args,
+    validate_bbx_subcommand_options,
+)
 from contracts.ledger_contract import FactEventInput
 from contracts.runner_contract import TurnRequest
 from contracts.worktree_contract import DEFAULT_HEAD_START_SEC
@@ -66,14 +71,14 @@ def _parse_head_start(raw: str | None) -> float:
 def _read_json_arg(raw: str, *, phase: str) -> Any:
     try:
         return json.load(sys.stdin) if raw == "-" else json.loads(raw)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise BbxError(phase, "INVALID_JSON", f"Malformed JSON argument: {exc}", exit_code=2) from exc
 
 
 def _read_json_file(path: Path, *, phase: str) -> Any:
     try:
         return json.loads(path.expanduser().read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise BbxError(phase, "INVALID_JSON_FILE", f"{path}: {exc}", exit_code=2) from exc
 
 
@@ -82,20 +87,101 @@ def _emit(payload: Mapping[str, Any]) -> None:
     sys.stdout.flush()
 
 
-def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
-    def h_child_create(args: Any) -> tuple[dict[str, Any], int]:
-        info = rt.occ.child_create(args.repo, args.branch)
-        return {"ok": True, **asdict(info)}, 0
+_AGY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+_WORK_LIST_OPTIONS = ("--allow", "--protect", "--context-refs")
+_WORK_METRICS = (
+    "batch_wall_ms", "critical_path_ms", "parallel_speedup_ratio", "coordinator_wakeups",
+    "auto_healed_slices", "loop_breakers_tripped",
+)
 
-    def h_batch_init(args: Any) -> tuple[dict[str, Any], int]:
-        if args.slices_file is not None:
-            slices = _read_json_file(Path(args.slices_file), phase="batch-init")
+
+def _resolve_agy_session(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    brain = Path.home() / ".gemini" / "antigravity" / "brain"
+    path = brain / raw if _AGY_ID.fullmatch(raw) else Path(raw)
+    try:
+        root = brain.resolve()
+        if (path.is_absolute() and path.parent in (brain, root) and _AGY_ID.fullmatch(path.name)
+                and not path.is_symlink() and path.is_dir()):
+            return str(path.resolve())
+    except (OSError, ValueError, RuntimeError):
+        pass
+    raise BbxError("cli", "AGY_SESSION_NOT_FOUND", f"Missing AGY session directory: {raw!r}", exit_code=2)
+
+
+def merge_receipt_key(repo: str | Path, verified_sha: str) -> str:
+    """Identify the successful CLI merge receipt through the ledger's preflight lookup."""
+    digest = sha256(f"{repo}\0{verified_sha.lower()}".encode("utf-8")).hexdigest()
+    return f"merge_cli_{digest}"
+
+
+def _validate_options(subcommand: str, tokens: Sequence[str], args: Any) -> None:
+    options, positionals = parse_bbx_subcommand_args(subcommand, tokens)
+    if options is None:
+        raise BbxError("cli", "INVALID_ARGUMENTS", f"Invalid {subcommand} arguments", exit_code=2)
+    if subcommand == "work":
+        for flag in _WORK_LIST_OPTIONS:
+            if flag in options:
+                raw = options[flag]
+                if not raw.lstrip().startswith(("[", "{", '"')):
+                    options[flag] = json.dumps([part.strip() for part in raw.split(",") if part.strip()])
+                setattr(args, flag[2:].replace("-", "_"), options[flag])
+    if error := validate_bbx_subcommand_options(subcommand, options, positionals=positionals):
+        raise BbxError("cli", "INVALID_ARGUMENTS", error, exit_code=2)
+
+
+def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
+    def h_work(args: Any) -> tuple[dict[str, Any], int]:
+        agy_session_dir = _resolve_agy_session(args.agy_session)
+        if args.intent is not None:
+            slices = [{
+                "slice_id": "s1",
+                "intent": args.intent,
+                "verify_cmd": args.verify_cmd,
+                "scope": {
+                    "allowed": json.loads(args.allow) if args.allow is not None else ["**"],
+                    "protected": json.loads(args.protect) if args.protect is not None else [],
+                },
+                "context_refs": json.loads(args.context_refs) if args.context_refs is not None else [],
+            }]
+            first_intent = args.intent
         else:
-            slices = _read_json_arg(args.slices, phase="batch-init")
-        if not isinstance(slices, list):
-            raise BbxError("batch-init", "INVALID_SLICES", "Expected a JSON array of slices", exit_code=2)
-        res = dict(rt.occ.batch_init(args.repo, branch=args.branch, goal=args.goal, slices=slices, run_id=args.run_id))
-        return {"ok": True, **res}, 0
+            if args.slices_file is not None:
+                slices = _read_json_file(Path(args.slices_file), phase="work")
+            else:
+                slices = _read_json_arg(args.slices, phase="work")
+            if not isinstance(slices, list) or any(not isinstance(item, dict) for item in slices):
+                raise BbxError("work", "INVALID_SLICES", "Expected a JSON array of slices", exit_code=2)
+            first = slices[0] if slices else {}
+            first_spec = first.get("spec", first)
+            first_intent = first_spec.get("intent") if isinstance(first_spec, Mapping) else None
+        res = dict(rt.occ.work(
+            args.repo, branch=args.branch, goal=args.goal or first_intent or args.branch, slices=slices,
+            run_id=args.run_id, model=args.model, effort=args.effort,
+            max_attempts=_parse_max_attempts(args.max_attempts, default=2),
+            head_start_sec=_parse_head_start(args.head_start_sec), race=int(args.race or 1),
+            default_verify_cmd=args.verify_cmd, agy_session_dir=agy_session_dir,
+        ))
+        ok = bool(res.get("ok"))
+        exit_code = 0 if ok else 1
+        evt_id = safe_append_event(
+            rt.ledger,
+            FactEventInput(
+                component="worktree_occ",
+                action="work",
+                exit_code=exit_code,
+                is_anomaly=not ok,
+                anomaly_type="NONE" if ok else "VERIFY_CMD_FAILED",
+                workspace=str(args.repo),
+                repo=str(args.repo),
+                duration_ms=int(res.get("batch_wall_ms", 0)),
+                metrics={key: res[key] for key in _WORK_METRICS if key in res} or None,
+            ),
+        )
+        if evt_id:
+            res["preflight_event_id"] = evt_id
+        return res, exit_code
 
     def h_run(args: Any) -> tuple[dict[str, Any], int]:
         expect_round = _parse_expect_round(args.expect_round)
@@ -125,43 +211,6 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
             res["preflight_event_id"] = turn["preflight_event_id"]
         return {"ok": ok, **res}, (0 if ok else 1)
 
-    def h_run_batch(args: Any) -> tuple[dict[str, Any], int]:
-        res = dict(rt.occ.run_batch(
-            args.repo,
-            args.run_id,
-            model=args.model,
-            effort=args.effort,
-            auto_stage=bool(args.auto_stage),
-            max_attempts=_parse_max_attempts(args.max_attempts, default=2),
-            head_start_sec=_parse_head_start(args.head_start_sec),
-        ))
-        ok = bool(res["ok"])
-        exit_code = 0 if ok else 1
-        evt_id = safe_append_event(
-            rt.ledger,
-            FactEventInput(
-                component="worktree_occ",
-                action="run_batch",
-                exit_code=exit_code,
-                is_anomaly=not ok,
-                anomaly_type="NONE" if ok else "VERIFY_CMD_FAILED",
-                workspace=str(args.repo),
-                repo=str(args.repo),
-                duration_ms=int(res.get("batch_wall_ms", 0)),
-                metrics={key: res[key] for key in (
-                    "batch_wall_ms",
-                    "critical_path_ms",
-                    "parallel_speedup_ratio",
-                    "coordinator_wakeups",
-                    "auto_healed_slices",
-                    "loop_breakers_tripped",
-                )},
-            ),
-        )
-        if evt_id:
-            res["preflight_event_id"] = evt_id
-        return res, exit_code
-
     def h_reverify(args: Any) -> tuple[dict[str, Any], int]:
         expect_round = _parse_expect_round(args.expect_round)
         res = dict(
@@ -179,13 +228,11 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
 
     def h_update_spec(args: Any) -> tuple[dict[str, Any], int]:
         patch = _read_json_arg(args.patch, phase="update-spec")
-        if not isinstance(patch, Mapping):
-            raise BbxError("update-spec", "INVALID_PATCH", "Expected a JSON object patch", exit_code=2)
+        if args.patch == "-":
+            error = validate_bbx_subcommand_options("update-spec", {"--patch": json.dumps(patch)})
+            if error:
+                raise BbxError("cli", "INVALID_ARGUMENTS", error, exit_code=2)
         res = dict(rt.occ.update_spec(args.repo, args.run_id, args.slice_id, patch=patch))
-        return {"ok": True, **res}, 0
-
-    def h_stage(args: Any) -> tuple[dict[str, Any], int]:
-        res = dict(rt.occ.stage_slice(args.repo, args.run_id, args.slice_id, cleanup=bool(args.cleanup)))
         return {"ok": True, **res}, 0
 
     def h_recast(args: Any) -> tuple[dict[str, Any], int]:
@@ -222,6 +269,7 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
                 workspace=str(args.repo),
                 repo=str(args.repo),
                 duration_ms=int((time.monotonic() - started) * 1000),
+                preflight_event_id=merge_receipt_key(args.repo, args.verified_sha),
                 merge_telemetry={
                     "verified_sha": args.verified_sha,
                     "branch": args.branch,
@@ -233,16 +281,26 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
         return {"ok": True, **res}, 0
 
     def h_exec(args: Any) -> tuple[dict[str, Any], int]:
-        prompt_path = Path(args.prompt).expanduser()
-        if not prompt_path.is_file():
-            raise BbxError("exec", "PROMPT_NOT_FOUND", f"Missing --prompt file: {prompt_path}", exit_code=2)
-        prompt_text = prompt_path.read_text(encoding="utf-8")
+        if args.prompt_text is not None:
+            prompt_text = sys.stdin.read() if args.prompt_text == "-" else args.prompt_text
+        else:
+            prompt_path = Path(args.prompt).expanduser()
+            if not prompt_path.is_file():
+                raise BbxError("exec", "PROMPT_NOT_FOUND", f"Missing --prompt file: {prompt_path}", exit_code=2)
+            prompt_text = prompt_path.read_text(encoding="utf-8")
+        agy_session_dir = _resolve_agy_session(args.agy_session)
         instructions_text: str | None = None
         if args.instructions:
             inst_path = Path(args.instructions).expanduser()
             if not inst_path.is_file():
                 raise BbxError("exec", "INSTRUCTIONS_NOT_FOUND", f"Missing --instructions file: {inst_path}", exit_code=2)
             instructions_text = inst_path.read_text(encoding="utf-8")
+        if agy_session_dir is not None:
+            guidance = (
+                f"AGY session context is in {agy_session_dir} (plan artifacts, scratch/, transcript.jsonl). "
+                "Read only and never modify this directory."
+            )
+            instructions_text = f"{guidance}\n{instructions_text}" if instructions_text else guidance
         schema_obj: Mapping[str, Any] | None = None
         if args.schema:
             loaded = _read_json_file(Path(args.schema), phase="exec")
@@ -323,15 +381,14 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
         }
         return payload, (0 if turn.ok else (turn.exit_code or 1))
 
-    def h_probe(args: Any) -> tuple[dict[str, Any], int]:
-        snap = rt.runner.probe()
-        payload: dict[str, Any] = {"ok": snap.ok, **asdict(snap)}
-        if args.stats:
-            payload["ledger_stats"] = asdict(rt.ledger.summarize_recent())
-        return payload, (0 if snap.ok else 1)
-
     def h_status(args: Any) -> tuple[dict[str, Any], int]:
-        payload: dict[str, Any] = {"ok": True}
+        payload: dict[str, Any] = {"ok": True, "contract_version": CLI_CONTRACT_VERSION}
+        if args.probe or args.stats:
+            snap = rt.runner.probe()
+            payload.update(asdict(snap))
+            if args.stats:
+                payload["ledger_stats"] = asdict(rt.ledger.summarize_recent())
+            return payload, (0 if snap.ok else 1)
         if args.repo is not None:
             payload.update(rt.occ.status(args.repo, args.run_id, args.slice_id))
         if args.pool or args.repo is None:
@@ -343,18 +400,14 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
         return {"ok": True, **res}, 0
 
     return {
-        "child-create": h_child_create,
-        "batch-init": h_batch_init,
+        "work": h_work,
         "run": h_run,
-        "run-batch": h_run_batch,
         "reverify": h_reverify,
         "update-spec": h_update_spec,
-        "stage": h_stage,
         "recast": h_recast,
         "land-batch": h_land_batch,
         "merge-main": h_merge_main,
         "exec": h_exec,
-        "probe": h_probe,
         "status": h_status,
         "gc": h_gc,
     }
@@ -380,6 +433,7 @@ def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | Non
     )
     try:
         parsed = parser.parse_args(raw_argv[1:])
+        _validate_options(parsed.command, raw_argv[2:], parsed)
         payload, code = parsed.handler(parsed)
         _emit(payload)
         return code

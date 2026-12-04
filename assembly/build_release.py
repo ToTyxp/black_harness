@@ -69,6 +69,17 @@ RUNTIME_HOOKS_JSON = {
     }
 }
 
+RUNTIME_MCP_CONFIG = {
+    "mcpServers": {
+        "bbx": {
+            "command": "python3",
+            "args": ["-B", "-u", "${PLUGIN_ROOT}/bin/bbx-mcp"],
+            "cwd": "${PLUGIN_ROOT}",
+            "timeoutSeconds": 960,
+        },
+    },
+}
+
 CLI_WRAPPER = """#!/usr/bin/env python3
 from pathlib import Path
 import sys
@@ -82,6 +93,8 @@ from assembly.bbx_cli import main
 if __name__ == "__main__":
     raise SystemExit(main())
 """
+
+MCP_WRAPPER = CLI_WRAPPER.replace("assembly.bbx_cli", "assembly.bbx_mcp")
 
 HOOK_WRAPPER = """#!/usr/bin/env python3
 from pathlib import Path
@@ -217,13 +230,16 @@ def build_release_snapshot(
                 (rt_dir / "hooks.json").write_text(
                     json.dumps(RUNTIME_HOOKS_JSON, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
                 )
+                (rt_dir / "mcp_config.json").write_text(
+                    json.dumps(RUNTIME_MCP_CONFIG, indent=2) + "\n", encoding="utf-8"
+                )
                 _copy_clean_tree(src_root / "vocab", rt_dir / "vocab")
                 _copy_clean_tree(src_root / "contracts", rt_dir / "contracts")
                 (rt_dir / "boxes" / "__init__.py").write_text('"""Exported runtime boxes."""\n', encoding="utf-8")
                 for box in RUNTIME_BOXES:
                     _copy_clean_tree(src_root / "boxes" / box, rt_dir / "boxes" / box)
                 (rt_dir / "assembly").mkdir(parents=True, exist_ok=True)
-                for mod in ("__init__.py", "container.py", "bbx_cli.py", "runtime_hook.py"):
+                for mod in ("__init__.py", "container.py", "bbx_cli.py", "bbx_mcp.py", "runtime_hook.py"):
                     if not (src_root / "assembly" / mod).is_file():
                         raise BbxError("release", "MISSING_SOURCE_FILE", f"Missing assembly/{mod} in {oid}")
                     shutil.copyfile(src_root / "assembly" / mod, rt_dir / "assembly" / mod)
@@ -231,6 +247,8 @@ def build_release_snapshot(
 
                 bin_bbx = rt_dir / "bin" / "bbx"
                 bin_bbx.write_text(CLI_WRAPPER, encoding="utf-8")
+                bin_mcp = rt_dir / "bin" / "bbx-mcp"
+                bin_mcp.write_text(MCP_WRAPPER, encoding="utf-8")
                 compat_bbx = rt_dir / "runtime" / "bbx.py"
                 compat_bbx.write_text(CLI_WRAPPER, encoding="utf-8")
                 hook_entry = rt_dir / "runtime" / "runtime_hook.py"
@@ -238,6 +256,7 @@ def build_release_snapshot(
 
                 executables.update({
                     bin_bbx.resolve(),
+                    bin_mcp.resolve(),
                     compat_bbx.resolve(),
                     hook_entry.resolve(),
                     (rt_dir / "hooks" / "pre-commit").resolve(),
@@ -323,6 +342,11 @@ def validate_release_snapshot(release_dir: Path, *, allow_legacy_three_bundle: b
     ]
     if "bbx-steward" in required_bundles:
         expected_execs.append("bbx-steward/bin/bbx-steward")
+    if not allow_legacy_three_bundle:
+        expected_execs.append("bbx-runtime/bin/bbx-mcp")
+        for relative in ("bbx-runtime/mcp_config.json", "bbx-runtime/assembly/bbx_mcp.py"):
+            if not (root / relative).is_file():
+                raise ValueError(f"Missing release file: {relative}")
     for rel_exec in expected_execs:
         target = root / rel_exec
         if not target.is_file() or not (target.stat().st_mode & 0o111):
