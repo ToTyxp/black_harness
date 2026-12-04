@@ -1,17 +1,14 @@
-"""Shared side-effect-free CLI grammar specification for headless BBX V10 (`bbx`).
-
-Single grammar source shared by:
-- assembly/bbx_cli.py (builds ArgumentParser directly from BBX_SUBCOMMANDS)
-- boxes/security_guard/ (validates literal CLI flags and positional bindings)
-- scripts/gen_cli_reference.py (renders the README CLI reference table)
-"""
+"""Shared grammar and argument validation for the headless BBX CLI and MCP tools."""
 
 from __future__ import annotations
 
 from argparse import ArgumentParser
 from dataclasses import dataclass
+import json
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
+
+CLI_CONTRACT_VERSION = "10.2"
 
 
 @dataclass(frozen=True)
@@ -35,15 +32,56 @@ class SubcommandSpec:
 
 
 BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
-    "child-create": SubcommandSpec("child-create", positionals=(("branch", True),)),
-    "batch-init": SubcommandSpec(
-        "batch-init",
+    "work": SubcommandSpec(
+        "work",
         options=(
             OptionSpec("--branch", required=True),
-            OptionSpec("--goal", required=True),
+            OptionSpec("--intent", mutex_group="work_mode"),
+            OptionSpec("--slices", mutex_group="work_mode"),
+            OptionSpec("--slices-file", file_operand=True, mutex_group="work_mode"),
+            OptionSpec("--goal"),
+            OptionSpec("--verify-cmd"),
+            OptionSpec("--allow"),
+            OptionSpec("--protect"),
+            OptionSpec("--context-refs"),
+            OptionSpec("--race", choices=("1", "2", "3")),
+            OptionSpec("--agy-session"),
+            OptionSpec("--model"),
+            OptionSpec("--effort"),
+            OptionSpec("--max-attempts", dest="max_attempts"),
+            OptionSpec("--head-start-sec", dest="head_start_sec"),
             OptionSpec("--run-id"),
-            OptionSpec("--slices", mutex_group="slices"),
-            OptionSpec("--slices-file", file_operand=True, mutex_group="slices"),
+        ),
+    ),
+    "exec": SubcommandSpec(
+        "exec",
+        options=(
+            OptionSpec("--prompt", file_operand=True, mutex_group="prompt"),
+            OptionSpec("--prompt-text", mutex_group="prompt"),
+            OptionSpec("--instructions", file_operand=True),
+            OptionSpec("--schema", file_operand=True),
+            OptionSpec("--out", file_operand=True),
+            OptionSpec("--sandbox", default="readonly", choices=("readonly", "cow")),
+            OptionSpec("--effort"),
+            OptionSpec("--model"),
+            OptionSpec("--session"),
+            OptionSpec("--agy-session"),
+            OptionSpec("--multi-agent", dest="multi_agent", takes_value=False),
+        ),
+    ),
+    "merge-main": SubcommandSpec(
+        "merge-main",
+        positionals=(("branch", True), ("verified_sha", True)),
+        options=(OptionSpec("--cleanup", takes_value=False),),
+    ),
+    "status": SubcommandSpec(
+        "status",
+        repo=False,
+        positionals=(("repo", False), ("run_id", False), ("slice_id", False)),
+        options=(
+            OptionSpec("--pool", takes_value=False),
+            OptionSpec("--probe", takes_value=False),
+            OptionSpec("--stats", takes_value=False),
         ),
     ),
     "run": SubcommandSpec(
@@ -63,17 +101,6 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--rebase-target", dest="rebase_target", takes_value=False),
         ),
     ),
-    "run-batch": SubcommandSpec(
-        "run-batch",
-        positionals=(("run_id", True),),
-        options=(
-            OptionSpec("--model"),
-            OptionSpec("--effort"),
-            OptionSpec("--auto-stage", takes_value=False),
-            OptionSpec("--max-attempts", dest="max_attempts"),
-            OptionSpec("--head-start-sec", dest="head_start_sec"),
-        ),
-    ),
     "reverify": SubcommandSpec(
         "reverify",
         positionals=(("run_id", True), ("slice_id", True)),
@@ -88,11 +115,6 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
         positionals=(("run_id", True), ("slice_id", True)),
         options=(OptionSpec("--patch", required=True),),
     ),
-    "stage": SubcommandSpec(
-        "stage",
-        positionals=(("run_id", True), ("slice_id", True)),
-        options=(OptionSpec("--cleanup", takes_value=False),),
-    ),
     "recast": SubcommandSpec(
         "recast",
         positionals=(("run_id", True), ("slice_id", True)),
@@ -106,42 +128,40 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--handoff", dest="handoff", takes_value=False),
         ),
     ),
-    "merge-main": SubcommandSpec(
-        "merge-main",
-        positionals=(("branch", True), ("verified_sha", True)),
-        options=(OptionSpec("--cleanup", takes_value=False),),
-    ),
-    "exec": SubcommandSpec(
-        "exec",
-        options=(
-            OptionSpec("--prompt", required=True, file_operand=True),
-            OptionSpec("--instructions", file_operand=True),
-            OptionSpec("--schema", file_operand=True),
-            OptionSpec("--out", file_operand=True),
-            OptionSpec("--sandbox", default="readonly", choices=("readonly", "cow")),
-            OptionSpec("--effort"),
-            OptionSpec("--model"),
-            OptionSpec("--session"),
-            OptionSpec("--multi-agent", dest="multi_agent", takes_value=False),
-        ),
-    ),
-    "probe": SubcommandSpec(
-        "probe",
-        repo=False,
-        options=(OptionSpec("--stats", takes_value=False),),
-    ),
-    "status": SubcommandSpec(
-        "status",
-        repo=False,
-        positionals=(("repo", False), ("run_id", False), ("slice_id", False)),
-        options=(OptionSpec("--pool", takes_value=False),),
-    ),
     "gc": SubcommandSpec("gc", options=(OptionSpec("--apply", takes_value=False),)),
 }
 
 BBX_FILE_OPTIONS = frozenset(
     opt.flag for spec in BBX_SUBCOMMANDS.values() for opt in spec.options if opt.file_operand
 )
+
+MCP_SERVER_KEY = "bbx"
+MCP_PLUGIN_SERVER_NAMES = frozenset({"bbx", "bbx-runtime_bbx"})
+MCP_TOOL_PREFIX = "bbx_"
+MCP_CORE_SUBCOMMANDS = ("work", "exec", "merge-main", "status")
+MCP_RECOVERY_SUBCOMMANDS = ("run", "land-batch", "update-spec", "reverify")
+MCP_EXPOSED_SUBCOMMANDS = MCP_CORE_SUBCOMMANDS + MCP_RECOVERY_SUBCOMMANDS
+
+_JSON_ARRAY_ITEMS = {
+    "--slices": dict,
+    "--findings": dict,
+    "--allow": str,
+    "--protect": str,
+    "--context-refs": str,
+}
+_JSON_OPTIONS = (*_JSON_ARRAY_ITEMS, "--patch")
+_SCOPE_KEYS = ("allowed", "protected")
+_MCP_INTEGER_OPTIONS = frozenset({"--race", "--expect-round", "--max-attempts"})
+_MCP_TOOL_DESCRIPTIONS = {
+    "work": "Run one task or a batch of slices in isolated worktrees.",
+    "exec": "Run a model turn with a prompt in a read-only or copy-on-write sandbox.",
+    "merge-main": "Merge a verified delivery branch into main.",
+    "status": "Inspect a repository, run, slice, or worker pool.",
+    "run": "Run or continue a slice.",
+    "land-batch": "Land verified slices on the batch delivery branch.",
+    "update-spec": "Apply a patch to a slice specification.",
+    "reverify": "Verify a slice again.",
+}
 
 _NEGATIVE_NUMBER_MATCHER = ArgumentParser(add_help=False)._negative_number_matcher
 
@@ -154,6 +174,10 @@ def is_bbx_help_argv(argv: Sequence[str]) -> bool:
     )
 
 
+def _positional_specs(spec: SubcommandSpec) -> Tuple[Tuple[str, bool], ...]:
+    return (("repo", True), *spec.positionals) if spec.repo else spec.positionals
+
+
 def build_bbx_parser(parser_cls: Any, handlers: Mapping[str, Callable[..., Any]], *, description: str) -> Any:
     """Build an ArgumentParser for bbx directly from BBX_SUBCOMMANDS."""
     parser = parser_cls(description=description, allow_abbrev=False)
@@ -161,20 +185,11 @@ def build_bbx_parser(parser_cls: Any, handlers: Mapping[str, Callable[..., Any]]
     for name, spec in BBX_SUBCOMMANDS.items():
         child = commands.add_parser(name, allow_abbrev=False)
         child.set_defaults(handler=handlers[name])
-        if spec.repo:
-            child.add_argument("repo", type=lambda value: Path(value).expanduser().resolve())
-        for pos_name, required in spec.positionals:
-            if required:
-                child.add_argument(pos_name)
-            else:
-                if pos_name == "repo":
-                    child.add_argument(
-                        pos_name,
-                        nargs="?",
-                        type=lambda value: Path(value).expanduser().resolve() if value is not None else None,
-                    )
-                else:
-                    child.add_argument(pos_name, nargs="?")
+        for pos_name, required in _positional_specs(spec):
+            kwargs: Dict[str, Any] = {} if required else {"nargs": "?"}
+            if pos_name == "repo":
+                kwargs["type"] = lambda value: Path(value).expanduser().resolve()
+            child.add_argument(pos_name, **kwargs)
         groups: Dict[str, Any] = {}
         for opt in spec.options:
             target = child
@@ -257,3 +272,305 @@ def parse_bbx_subcommand_args(
             return None, []
         index += 1
     return options, positionals
+
+
+def _mutex_groups(spec: SubcommandSpec) -> Dict[str, list[str]]:
+    groups: Dict[str, list[str]] = {}
+    for opt in spec.options:
+        if opt.mutex_group:
+            groups.setdefault(opt.mutex_group, []).append(opt.flag)
+    return groups
+
+
+def _json_option_error(flag: str, value: Any) -> Optional[str]:
+    if flag == "--patch":
+        if not isinstance(value, dict):
+            return "--patch requires a JSON object"
+        if "scope" in value:
+            scope = value["scope"]
+            if not isinstance(scope, dict) or any(
+                not isinstance(scope.get(key), list) or any(not isinstance(item, str) for item in scope[key])
+                for key in _SCOPE_KEYS
+            ):
+                return "--patch scope requires both allowed and protected arrays of strings"
+        return None
+    item_type = _JSON_ARRAY_ITEMS[flag]
+    if not isinstance(value, list) or any(not isinstance(item, item_type) for item in value):
+        items = "objects" if item_type is dict else "strings"
+        return f"{flag} requires a JSON array of {items}"
+    return None
+
+
+def validate_bbx_subcommand_options(
+    subcommand: str, options: Mapping[str, str], *, positionals: Sequence[str] = ()
+) -> Optional[str]:
+    """Return an error for invalid CLI options or misordered status operands."""
+    spec = BBX_SUBCOMMANDS.get(subcommand)
+    if spec is None:
+        return f"Unknown BBX subcommand: {subcommand}"
+    for opt in spec.options:
+        if opt.required and opt.flag not in options:
+            return f"{subcommand} requires {opt.flag}"
+        if opt.choices and opt.flag in options and options[opt.flag] not in opt.choices:
+            return f"{opt.flag} must be one of {', '.join(opt.choices)}"
+    for flags in _mutex_groups(spec).values():
+        if sum(flag in options for flag in flags) != 1:
+            return f"{subcommand} requires exactly one of {', '.join(flags)}"
+
+    if subcommand == "work":
+        if "--intent" in options:
+            if not options.get("--verify-cmd", "").strip():
+                return "work --intent requires --verify-cmd"
+        else:
+            for flag in ("--race", "--allow", "--protect", "--context-refs"):
+                if flag in options:
+                    return f"work {flag} requires --intent and conflicts with --slices or --slices-file"
+    elif subcommand == "status":
+        if len(positionals) > 3:
+            return "status accepts at most repo, run_id, and slice_id"
+        repo, run_id, slice_id = (*positionals, "", "", "")[:3]
+        if slice_id and not run_id:
+            return "status slice_id requires run_id"
+        if run_id and not repo:
+            return "status run_id requires repo"
+    elif subcommand == "run" and options.get("--race") in ("2", "3"):
+        for flag in ("--continue", "--findings", "--rebase-target"):
+            if flag in options:
+                return f"run --race 2 or 3 conflicts with {flag}"
+
+    for flag in _JSON_OPTIONS:
+        if flag not in options or (flag in ("--slices", "--patch") and options[flag] == "-"):
+            continue
+        try:
+            value = json.loads(options[flag])
+        except (ValueError, RecursionError):
+            return f"{flag} requires valid JSON"
+        if error := _json_option_error(flag, value):
+            return error
+    return None
+
+
+def mcp_tool_name(subcommand: str) -> str:
+    """Return the MCP spelling of a CLI subcommand."""
+    return MCP_TOOL_PREFIX + subcommand.replace("-", "_")
+
+
+def subcommand_from_mcp_tool(tool_name: str) -> Optional[str]:
+    """Resolve an unqualified BBX MCP tool name to an exposed subcommand."""
+    if not tool_name.startswith(MCP_TOOL_PREFIX):
+        return None
+    subcommand = tool_name[len(MCP_TOOL_PREFIX):].replace("_", "-")
+    return subcommand if subcommand in MCP_EXPOSED_SUBCOMMANDS else None
+
+
+def _is_bbx_mcp_server(server: Any) -> bool:
+    return isinstance(server, str) and (server in MCP_PLUGIN_SERVER_NAMES or server.endswith("_bbx"))
+
+
+def normalize_host_mcp_tool(
+    tool_name: str, args: Mapping[str, Any]
+) -> Optional[Tuple[str, Mapping[str, Any]]]:
+    """Resolve a lazy or eager Antigravity call to its BBX subcommand and arguments."""
+    arguments = args
+    if tool_name == "call_mcp_tool":
+        server = args.get("ServerName", args.get("serverName"))
+        name = args.get("ToolName", args.get("toolName"))
+        if not _is_bbx_mcp_server(server) or not isinstance(name, str):
+            return None
+        subcommand = subcommand_from_mcp_tool(name)
+        arguments = args.get("Arguments", args.get("arguments", {}))
+    else:
+        subcommand = subcommand_from_mcp_tool(tool_name)
+        if subcommand is None:
+            server, separator, name = tool_name.rpartition("_" + MCP_TOOL_PREFIX)
+            if not separator or not _is_bbx_mcp_server(server):
+                return None
+            subcommand = subcommand_from_mcp_tool(MCP_TOOL_PREFIX + name)
+    if subcommand is None:
+        return None
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("BBX MCP arguments must be a JSON object") from exc
+    if not isinstance(arguments, Mapping):
+        raise ValueError("BBX MCP arguments must be a JSON object")
+    return subcommand, arguments
+
+
+def _mcp_option_key(flag: str) -> str:
+    return flag[2:].replace("-", "_")
+
+
+def _mcp_option_schema(opt: OptionSpec) -> dict[str, Any]:
+    if not opt.takes_value:
+        return {"type": "boolean"}
+    if opt.flag in _JSON_ARRAY_ITEMS:
+        item_type = "object" if _JSON_ARRAY_ITEMS[opt.flag] is dict else "string"
+        return {"type": "array", "items": {"type": item_type}}
+    if opt.flag == "--patch":
+        return {
+            "type": "object",
+            "properties": {"scope": {
+                "type": "object",
+                "required": list(_SCOPE_KEYS),
+                "properties": {key: {"type": "array", "items": {"type": "string"}} for key in _SCOPE_KEYS},
+            }},
+        }
+    schema: dict[str, Any] = {"type": "string"}
+    if opt.flag in _MCP_INTEGER_OPTIONS:
+        schema["type"] = ["string", "integer"]
+    elif opt.flag == "--head-start-sec":
+        schema["type"] = ["string", "number"]
+    if opt.choices:
+        schema["enum"] = list(opt.choices)
+        if opt.flag in _MCP_INTEGER_OPTIONS:
+            schema["enum"].extend(int(choice) for choice in opt.choices)
+    if opt.default is not None:
+        schema["default"] = opt.default
+    if opt.file_operand:
+        schema["description"] = "Absolute host file path."
+    return schema
+
+
+def build_mcp_tool_schemas() -> list[dict[str, Any]]:
+    """Build MCP tool definitions from the exposed CLI subcommands."""
+    tools = []
+    for subcommand in MCP_EXPOSED_SUBCOMMANDS:
+        spec = BBX_SUBCOMMANDS[subcommand]
+        properties: dict[str, Any] = {}
+        required = []
+        for name, is_required in _positional_specs(spec):
+            properties[name] = {"type": "string"}
+            if name == "repo":
+                properties[name]["description"] = "Absolute host repository path."
+            if is_required:
+                required.append(name)
+        for opt in spec.options:
+            name = _mcp_option_key(opt.flag)
+            properties[name] = _mcp_option_schema(opt)
+            if opt.required:
+                required.append(name)
+        schema = {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
+        groups = _mutex_groups(spec)
+        if groups:
+            schema["allOf"] = [
+                {"oneOf": [{"required": [_mcp_option_key(flag)]} for flag in flags]}
+                for flags in groups.values()
+            ]
+        tools.append({
+            "name": mcp_tool_name(subcommand),
+            "description": _MCP_TOOL_DESCRIPTIONS[subcommand],
+            "inputSchema": schema,
+        })
+    return tools
+
+
+def _require_absolute_host_path(key: str, value: Any) -> None:
+    if not isinstance(value, str) or "\x00" in value or not Path(value).is_absolute():
+        raise ValueError(f"{key} requires an absolute host path")
+
+
+def _encode_mcp_option(opt: OptionSpec, value: Any) -> str:
+    if opt.flag in _JSON_OPTIONS:
+        if error := _json_option_error(opt.flag, value):
+            raise ValueError(error)
+        try:
+            return json.dumps(value, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise ValueError(f"{opt.flag} requires a JSON value") from exc
+    if opt.file_operand:
+        _require_absolute_host_path(opt.flag, value)
+    if isinstance(value, str):
+        return value
+    if opt.flag in _MCP_INTEGER_OPTIONS and type(value) is int:
+        return str(value)
+    if opt.flag == "--head-start-sec" and type(value) in (int, float):
+        return str(value)
+    raise ValueError(f"{opt.flag} requires a string value")
+
+
+def mcp_args_to_cli_argv(
+    subcommand: str, arguments: Mapping[str, Any], *, stdin_threshold_bytes: int = 65536
+) -> Tuple[list[str], Optional[str]]:
+    """Return argv starting with the subcommand and optional text to send on stdin."""
+    if subcommand not in MCP_EXPOSED_SUBCOMMANDS:
+        raise ValueError(f"Unknown BBX MCP subcommand: {subcommand}")
+    spec = BBX_SUBCOMMANDS[subcommand]
+    positional_specs = _positional_specs(spec)
+    option_specs = {_mcp_option_key(opt.flag): opt for opt in spec.options}
+    unknown = arguments.keys() - option_specs.keys() - {name for name, _ in positional_specs}
+    if unknown:
+        raise ValueError(f"Unknown {subcommand} MCP arguments: {', '.join(sorted(unknown))}")
+
+    positionals = []
+    for name, required in positional_specs:
+        if name not in arguments:
+            if required:
+                raise ValueError(f"{subcommand} requires {name}")
+            positionals.append("")
+            continue
+        value = arguments[name]
+        if name == "repo":
+            _require_absolute_host_path(name, value)
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"{name} requires a nonempty string")
+        positionals.append(value)
+
+    options: dict[str, str] = {}
+    stdin_payload = None
+    for key, opt in option_specs.items():
+        if key not in arguments:
+            continue
+        value = arguments[key]
+        if not opt.takes_value:
+            if not isinstance(value, bool):
+                raise ValueError(f"{opt.flag} requires a boolean")
+            if value:
+                options[opt.flag] = ""
+            continue
+        if opt.flag == "--findings" and isinstance(value, list) and not value:
+            continue
+        encoded = _encode_mcp_option(opt, value)
+        if opt.flag in ("--slices", "--prompt-text") and (
+            encoded == "-" or len(encoded.encode("utf-8")) > stdin_threshold_bytes
+        ):
+            stdin_payload, encoded = encoded, "-"
+        options[opt.flag] = encoded
+
+    if error := validate_bbx_subcommand_options(subcommand, options, positionals=positionals):
+        raise ValueError(error)
+    argv = [subcommand]
+    argv.extend(f"{opt.flag}={options[opt.flag]}" if opt.takes_value else opt.flag
+                for opt in spec.options if opt.flag in options)
+    while positionals and not positionals[-1]:
+        positionals.pop()
+    if positionals:
+        argv.extend(("--", *positionals))
+    return argv, stdin_payload
+
+
+def extract_mcp_host_paths(subcommand: str, arguments: Mapping[str, Any]) -> list[str]:
+    """Return the top-level host path operands for inspection by the guard."""
+    spec = BBX_SUBCOMMANDS.get(subcommand)
+    if spec is None:
+        return []
+    keys = [name for name, _ in _positional_specs(spec) if name == "repo"]
+    keys.extend(_mcp_option_key(opt.flag) for opt in spec.options if opt.file_operand)
+    return [value for key in keys if isinstance(value := arguments.get(key), str)]
+
+
+def extract_mcp_verify_cmds(subcommand: str, arguments: Mapping[str, Any]) -> list[str]:
+    """Return verification commands from the work or update-spec payload."""
+    sources = []
+    if subcommand == "work":
+        sources.append(arguments)
+        slices = arguments.get("slices")
+        if isinstance(slices, list):
+            for item in slices:
+                if isinstance(item, Mapping):
+                    sources.extend((item, item.get("spec")))
+    elif subcommand == "update-spec":
+        sources.append(arguments.get("patch"))
+    return [cmd for source in sources if isinstance(source, Mapping)
+            and isinstance(cmd := source.get("verify_cmd"), str)]

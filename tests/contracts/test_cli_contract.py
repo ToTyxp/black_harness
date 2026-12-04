@@ -1,0 +1,238 @@
+"""Exercise the shared CLI grammar and MCP translation without a runtime."""
+
+from argparse import ArgumentParser
+from inspect import signature
+import json
+from pathlib import Path
+import unittest
+
+from contracts.cli_contract import (
+    BBX_FILE_OPTIONS,
+    BBX_SUBCOMMANDS,
+    CLI_CONTRACT_VERSION,
+    MCP_CORE_SUBCOMMANDS,
+    MCP_RECOVERY_SUBCOMMANDS,
+    build_bbx_parser,
+    build_mcp_tool_schemas,
+    extract_mcp_host_paths,
+    extract_mcp_verify_cmds,
+    mcp_args_to_cli_argv,
+    mcp_tool_name,
+    normalize_host_mcp_tool,
+    parse_bbx_subcommand_args,
+    subcommand_from_mcp_tool,
+    validate_bbx_subcommand_options,
+)
+from contracts.worktree_contract import DEFAULT_HEAD_START_SEC, SliceSpec, WorktreeOccPort
+
+
+class CliContractTests(unittest.TestCase):
+    def setUp(self):
+        handlers = dict.fromkeys(BBX_SUBCOMMANDS, lambda _: None)
+        self.parser = build_bbx_parser(ArgumentParser, handlers, description="BBX test")
+
+    def test_consolidated_subcommands(self):
+        self.assertEqual(CLI_CONTRACT_VERSION, "10.2")
+        self.assertEqual(set(BBX_SUBCOMMANDS), {
+            "work", "exec", "merge-main", "status", "run", "reverify", "update-spec", "recast", "land-batch", "gc",
+        })
+        work = self.parser.parse_args([
+            "work", "/repo", "--branch=feat/test", "--intent=Implement", "--verify-cmd=python3 -B -m unittest",
+            "--max-attempts=2", "--head-start-sec=1.5", "--agy-session=session-dir",
+        ])
+        self.assertEqual((work.repo, work.branch, work.intent), (Path("/repo").resolve(), "feat/test", "Implement"))
+        self.assertEqual((work.max_attempts, work.head_start_sec, work.agy_session), ("2", "1.5", "session-dir"))
+        status = self.parser.parse_args(["status", "--pool", "--probe", "--stats"])
+        self.assertTrue(status.pool and status.probe and status.stats)
+        self.assertIsNone(status.repo)
+
+    def test_work_option_rules(self):
+        branch = {"--branch": "feat/test"}
+        self.assertIn("--branch", validate_bbx_subcommand_options("work", {"--slices": "[]"}))
+        self.assertIn("exactly one", validate_bbx_subcommand_options("work", branch))
+        self.assertIn("exactly one", validate_bbx_subcommand_options("work", branch | {
+            "--intent": "Implement", "--verify-cmd": "pytest", "--slices": "[]",
+        }))
+        self.assertIn("--verify-cmd", validate_bbx_subcommand_options("work", branch | {"--intent": "Implement"}))
+        self.assertIsNone(validate_bbx_subcommand_options("work", branch | {
+            "--intent": "Implement", "--verify-cmd": "pytest", "--race": "2", "--allow": '["src/**"]',
+        }))
+        for mode in ({"--slices": "[]"}, {"--slices-file": "/slices.json"}):
+            self.assertIsNone(validate_bbx_subcommand_options("work", branch | mode | {"--verify-cmd": "pytest"}))
+            for flag in ("--race", "--allow", "--protect", "--context-refs"):
+                with self.subTest(mode=mode, flag=flag):
+                    value = "1" if flag == "--race" else "[]"
+                    self.assertIn(flag, validate_bbx_subcommand_options("work", branch | mode | {flag: value}))
+
+    def test_recovery_and_status_option_rules(self):
+        self.assertIn("Unknown", validate_bbx_subcommand_options("stage", {}))
+        for race in ("2", "3"):
+            for flag in ("--continue", "--findings", "--rebase-target"):
+                with self.subTest(race=race, flag=flag):
+                    self.assertIn(flag, validate_bbx_subcommand_options("run", {"--race": race, flag: "[]"}))
+        self.assertIsNone(validate_bbx_subcommand_options("run", {"--race": "1", "--continue": ""}))
+        self.assertIn("--race", validate_bbx_subcommand_options("run", {"--race": "4"}))
+        self.assertIn("run_id", validate_bbx_subcommand_options("status", {}, positionals=("/repo", "", "slice")))
+        self.assertIn("repo", validate_bbx_subcommand_options("status", {}, positionals=("", "run")))
+        self.assertIsNone(validate_bbx_subcommand_options("status", {}, positionals=("/repo", "run", "slice")))
+
+    def test_inline_json_rules(self):
+        for command, options, flag in (
+            ("run", {"--findings": "{"}, "--findings"),
+            ("run", {"--findings": '["incorrect"]'}, "--findings"),
+            ("update-spec", {"--patch": "[]"}, "--patch"),
+            ("update-spec", {"--patch": '{"scope":{"allowed":[]}}'}, "--patch"),
+            ("work", {"--branch": "feat/test", "--slices": "{}"}, "--slices"),
+            ("work", {"--branch": "feat/test", "--intent": "Implement", "--verify-cmd": "pytest",
+                      "--context-refs": "[1]"}, "--context-refs"),
+        ):
+            with self.subTest(command=command, options=options):
+                self.assertIn(flag, validate_bbx_subcommand_options(command, options))
+        self.assertIsNone(validate_bbx_subcommand_options("work", {"--branch": "feat/test", "--slices": "-"}))
+        self.assertIsNone(validate_bbx_subcommand_options("update-spec", {"--patch": "-"}))
+
+    def test_worktree_port_defaults(self):
+        arguments = signature(WorktreeOccPort.work).bind(None, Path("/repo"), branch="feat/test", goal="Implement",
+                                                        slices=[{"slice_id": "s1"}])
+        arguments.apply_defaults()
+        self.assertEqual(arguments.arguments["head_start_sec"], DEFAULT_HEAD_START_SEC)
+        self.assertEqual(arguments.arguments["max_attempts"], 2)
+        self.assertEqual(arguments.arguments["race"], 1)
+        self.assertIsNone(arguments.arguments["agy_session_dir"])
+        self.assertIsNone(SliceSpec("Implement", "pytest").agy_session_dir)
+
+
+class McpContractTests(unittest.TestCase):
+    def test_tool_schemas(self):
+        self.assertEqual(MCP_CORE_SUBCOMMANDS, ("work", "exec", "merge-main", "status"))
+        self.assertEqual(MCP_RECOVERY_SUBCOMMANDS, ("run", "land-batch", "update-spec", "reverify"))
+        tools = json.loads(json.dumps(build_mcp_tool_schemas()))
+        self.assertEqual(len(tools), 8)
+        schemas = {subcommand_from_mcp_tool(tool["name"]): tool["inputSchema"] for tool in tools}
+        self.assertEqual(tuple(schemas), MCP_CORE_SUBCOMMANDS + MCP_RECOVERY_SUBCOMMANDS)
+        for schema in schemas.values():
+            self.assertEqual(schema["type"], "object")
+            self.assertLessEqual(set(schema["required"]), set(schema["properties"]))
+        work = schemas["work"]["properties"]
+        self.assertEqual(work["slices"], {"type": "array", "items": {"type": "object"}})
+        for name in ("allow", "protect", "context_refs"):
+            self.assertEqual(work[name], {"type": "array", "items": {"type": "string"}})
+        self.assertEqual(schemas["run"]["properties"]["findings"], work["slices"])
+        patch = schemas["update-spec"]["properties"]["patch"]
+        self.assertEqual(patch["type"], "object")
+        self.assertEqual(set(patch["properties"]["scope"]["required"]), {"allowed", "protected"})
+
+    def test_normalize_lazy_and_eager_names(self):
+        arguments = {"repo": "/repo", "branch": "feat/test", "verified_sha": "sha"}
+        name = mcp_tool_name("merge-main")
+        self.assertEqual(name, "bbx_merge_main")
+        for variant in (name, f"bbx_{name}", f"bbx-runtime_bbx_{name}", f"custom_bbx_{name}"):
+            with self.subTest(variant=variant):
+                self.assertEqual(normalize_host_mcp_tool(variant, arguments), ("merge-main", arguments))
+        for payload in (
+            {"ServerName": "bbx", "ToolName": name, "Arguments": arguments},
+            {"serverName": "bbx-runtime_bbx", "toolName": name, "arguments": json.dumps(arguments)},
+            {"ServerName": "custom_bbx", "ToolName": name, "Arguments": arguments},
+        ):
+            self.assertEqual(normalize_host_mcp_tool("call_mcp_tool", payload), ("merge-main", arguments))
+        self.assertIsNone(normalize_host_mcp_tool("call_mcp_tool", {"ServerName": "other", "ToolName": name}))
+        self.assertIsNone(normalize_host_mcp_tool("call_mcp_tool", {"ServerName": "bbx", "ToolName": "bbx_gc"}))
+        self.assertIsNone(normalize_host_mcp_tool(f"other_{name}", arguments))
+        self.assertIsNone(normalize_host_mcp_tool("bbx-runtime_bbx_bbx_recast", arguments))
+
+    def test_literal_argv_round_trips_through_both_parsers(self):
+        prompt = "--leading 'single' and \"double\"\nsecond line"
+        repo = "/repo with spaces"
+        argv, payload = mcp_args_to_cli_argv("exec", {"repo": repo, "prompt_text": prompt, "multi_agent": True})
+        self.assertEqual(argv, ["exec", f"--prompt-text={prompt}", "--multi-agent", "--", repo])
+        self.assertIsNone(payload)
+        options, positionals = parse_bbx_subcommand_args(argv[0], argv[1:])
+        self.assertEqual(options, {"--prompt-text": prompt, "--multi-agent": ""})
+        self.assertEqual(positionals, [repo])
+        parser = build_bbx_parser(ArgumentParser, dict.fromkeys(BBX_SUBCOMMANDS, lambda _: None), description="BBX test")
+        parsed, unknown = parser.parse_known_args([*argv[:1], "--sand=cow", *argv[1:]])
+        self.assertEqual(parsed.prompt_text, prompt)
+        self.assertEqual(parsed.repo, Path(repo).resolve())
+        self.assertEqual(parsed.sandbox, "readonly")
+        self.assertEqual(unknown, ["--sand=cow"])
+        argv, _ = mcp_args_to_cli_argv("status", {"repo": repo, "run_id": "--run", "slice_id": "-slice"})
+        parsed = parser.parse_args(argv)
+        self.assertEqual((parsed.run_id, parsed.slice_id), ("--run", "-slice"))
+
+    def test_requires_absolute_top_level_host_paths(self):
+        self.assertEqual(BBX_FILE_OPTIONS, {"--prompt", "--instructions", "--schema", "--out", "--slices-file"})
+        for command, args in (
+            ("status", {"repo": "~/repo"}),
+            ("exec", {"repo": "repo", "prompt": "/prompt.txt"}),
+            ("exec", {"repo": "/repo", "prompt": "prompt.txt"}),
+            ("exec", {"repo": "/repo", "prompt_text": "Review", "instructions": "~/instructions"}),
+            ("exec", {"repo": "/repo", "prompt_text": "Review", "schema": "schema.json"}),
+            ("exec", {"repo": "/repo", "prompt_text": "Review", "out": "out.json"}),
+            ("work", {"repo": "/repo", "branch": "feat/test", "slices_file": "slices.json"}),
+        ):
+            with self.subTest(command=command, args=args), self.assertRaisesRegex(ValueError, "absolute"):
+                mcp_args_to_cli_argv(command, args)
+
+    def test_structured_options_and_validation(self):
+        run_args = {"repo": "/repo", "run_id": "r", "slice_id": "s", "race": 2}
+        argv, _ = mcp_args_to_cli_argv("run", {**run_args, "findings": []})
+        self.assertEqual(argv, ["run", "--race=2", "--", "/repo", "r", "s"])
+        for findings in ({}, ["bad"], [{"code": "FAILED"}]):
+            with self.subTest(findings=findings), self.assertRaisesRegex(ValueError, "--findings"):
+                mcp_args_to_cli_argv("run", {**run_args, "findings": findings})
+        patch_args = {key: value for key, value in run_args.items() if key != "race"}
+        with self.assertRaisesRegex(ValueError, "allowed and protected"):
+            mcp_args_to_cli_argv("update-spec", {**patch_args, "patch": {"scope": {"allowed": []}}})
+        patch = {"scope": {"allowed": ["src/**"], "protected": []}}
+        argv, _ = mcp_args_to_cli_argv("update-spec", {**patch_args, "patch": patch})
+        self.assertEqual(json.loads(argv[1].removeprefix("--patch=")), patch)
+        work_args = {"repo": "/repo", "branch": "feat/test"}
+        with self.assertRaisesRegex(ValueError, "--verify-cmd"):
+            mcp_args_to_cli_argv("work", {**work_args, "intent": "Implement"})
+        with self.assertRaisesRegex(ValueError, "--race"):
+            mcp_args_to_cli_argv("work", {**work_args, "slices": [{"slice_id": "s1"}], "race": 1})
+        with self.assertRaisesRegex(ValueError, "--slices"):
+            mcp_args_to_cli_argv("work", {**work_args, "slices": "[]"})
+        with self.assertRaisesRegex(ValueError, "--allow"):
+            mcp_args_to_cli_argv("work", {**work_args, "intent": "Implement", "verify_cmd": "pytest", "allow": [1]})
+        argv, _ = mcp_args_to_cli_argv("work", {
+            **work_args, "intent": "Implement", "verify_cmd": "pytest", "allow": ["src/**"],
+            "protect": [], "context_refs": ["README.md"],
+        })
+        options, _ = parse_bbx_subcommand_args(argv[0], argv[1:])
+        self.assertEqual([json.loads(options[flag]) for flag in ("--allow", "--protect", "--context-refs")],
+                         [["src/**"], [], ["README.md"]])
+        with self.assertRaisesRegex(ValueError, "slice_id requires run_id"):
+            mcp_args_to_cli_argv("status", {"repo": "/repo", "slice_id": "s"})
+
+    def test_stdin_threshold_counts_utf8_bytes(self):
+        prompt = "é" * 32768
+        args = {"repo": "/repo", "prompt_text": prompt}
+        argv, payload = mcp_args_to_cli_argv("exec", args)
+        self.assertEqual(argv[1], f"--prompt-text={prompt}")
+        self.assertIsNone(payload)
+        argv, payload = mcp_args_to_cli_argv("exec", {**args, "prompt_text": prompt + "\n"})
+        self.assertEqual(argv, ["exec", "--prompt-text=-", "--", "/repo"])
+        self.assertEqual(payload, prompt + "\n")
+        slices = [{"slice_id": "s1", "intent": prompt}]
+        argv, payload = mcp_args_to_cli_argv("work", {"repo": "/repo", "branch": "feat/test", "slices": slices})
+        self.assertEqual(argv, ["work", "--branch=feat/test", "--slices=-", "--", "/repo"])
+        self.assertEqual(json.loads(payload), slices)
+
+    def test_extract_guard_operands(self):
+        self.assertEqual(extract_mcp_host_paths("exec", {
+            "repo": "/repo", "prompt": "/prompt", "instructions": "/instructions", "schema": "/schema", "out": "/out",
+            "agy_session": "session-dir",
+        }), ["/repo", "/prompt", "/instructions", "/schema", "/out"])
+        self.assertEqual(extract_mcp_host_paths("status", {"repo": "/repo"}), ["/repo"])
+        self.assertEqual(extract_mcp_host_paths("work", {"repo": "/repo", "slices_file": "/slices.json",
+                                                        "context_refs": ["README.md"]}), ["/repo", "/slices.json"])
+        self.assertEqual(extract_mcp_verify_cmds("work", {
+            "verify_cmd": "pytest", "slices": [{"verify_cmd": "make check"}, {"spec": {"verify_cmd": "make test"}}],
+        }), ["pytest", "make check", "make test"])
+        self.assertEqual(extract_mcp_verify_cmds("update-spec", {"patch": {"verify_cmd": "make verify"}}),
+                         ["make verify"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -43,6 +43,7 @@ class SliceSpec:
     context_refs: Tuple[str, ...] = ()
     disambiguation: Tuple[str, ...] = ()
     effort: Optional[str] = None
+    agy_session_dir: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,23 @@ class ChildWorktreeInfo:
 
 class WorktreeOccPort(Protocol):
     """Owns .git/bbx/{runs,merges} crash-recoverable OCC state, step clones, and temporary-checkout verify_cmd."""
+
+    def work(
+        self,
+        repo: Path,
+        *,
+        branch: str,
+        goal: str,
+        slices: Sequence[Mapping[str, Any]],
+        run_id: Optional[str] = None,
+        model: Optional[str] = None,
+        effort: Optional[str] = None,
+        max_attempts: int = 2,
+        head_start_sec: float = DEFAULT_HEAD_START_SEC,
+        race: int = 1,
+        default_verify_cmd: Optional[str] = None,
+        agy_session_dir: Optional[str] = None,
+    ) -> Mapping[str, Any]: ...
 
     def child_create(self, repo: Path, branch: str) -> ChildWorktreeInfo: ...
 
