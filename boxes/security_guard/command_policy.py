@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 import os
 import re
@@ -24,6 +25,57 @@ _WRITE_COMMANDS = _REMOVAL | frozenset({
 _GIT_READ = frozenset({"status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "cat-file"})
 _GIT_SAFE_OPTIONS = frozenset({"--no-pager", "--literal-pathspecs", "--no-optional-locks"})
 _GIT_EXEC_OPTIONS = frozenset({"--ext-diff", "--textconv", "--output", "--exec", "--exec-path"})
+_GIT_FORCE_ASK_SUBCOMMANDS = frozenset({
+    "merge", "pull", "rebase", "cherry-pick", "reset", "update-ref", "read-tree", "am",
+    "filter-branch", "filter-repo", "replace",
+})
+# Git accepts unique long-option prefixes. Include competing names (e.g. force/format)
+# and mark options that consume a separate argument with '='.
+_CHECKOUT_OPTIONS = (
+    "guess quiet recurse-submodules progress merge conflict= detach track force orphan= "
+    "overwrite-ignore ignore-other-worktrees discard-changes"
+)
+_GIT_LONG_OPTIONS = {
+    "commit": (
+        "quiet verbose file= author= date= message= reedit-message= reuse-message= fixup= squash= "
+        "reset-author trailer= signoff template= edit cleanup= status gpg-sign all include interactive "
+        "patch unified= inter-hunk-context= only verify dry-run short branch ahead-behind porcelain "
+        "long null amend post-rewrite untracked-files pathspec-from-file= pathspec-file-nul "
+        "allow-empty allow-empty-message"
+    ).split(),
+    "branch": (
+        "verbose quiet track set-upstream set-upstream-to= unset-upstream color remotes contains "
+        "with abbrev all delete move omit-empty copy list show-current create-reflog "
+        "edit-description force merged column sort= points-at= ignore-case recurse-submodules format="
+    ).split(),
+    "checkout": (_CHECKOUT_OPTIONS + " overlay ours theirs patch unified= inter-hunk-context= "
+                 "ignore-skip-worktree-bits pathspec-from-file= pathspec-file-nul").split(),
+    "switch": (_CHECKOUT_OPTIONS + " create= force-create=").split(),
+    "restore": (
+        "source= staged worktree ignore-unmerged overlay quiet recurse-submodules progress merge "
+        "conflict= ours theirs patch unified= inter-hunk-context= ignore-skip-worktree-bits "
+        "pathspec-from-file= pathspec-file-nul"
+    ).split(),
+    "clean": "quiet dry-run force interactive exclude=".split(),
+    "symbolic-ref": "quiet delete short recurse".split(),
+}
+_GIT_VALUE_SHORT = {
+    "commit": "mFCctU", "branch": "u", "checkout": "bBU", "switch": "cC",
+    "restore": "sU", "clean": "e", "symbolic-ref": "m",
+}
+_GIT_DESTRUCTIVE_FLAGS = {
+    "branch": {"-d", "-D", "--delete", "-f", "--force", "-m", "-M", "--move", "-c", "-C", "--copy"},
+    "checkout": {
+        "-f", "--force", "-B", "-2", "--ours", "-3", "--theirs", "--discard-changes",
+        "-m", "--merge", "-p", "--patch", "--pathspec-from-file", "--",
+    },
+    "switch": {"-f", "--force", "--discard-changes", "-C", "--force-create"},
+    "symbolic-ref": {"-d", "--delete"},
+}
+_GIT_TOGGLE_ALIASES = {
+    "restore": {"-S": "--staged", "-W": "--worktree"},
+    "clean": {"-n": "--dry-run", "-f": "--force"},
+}
 _RG_EXEC_OPTIONS = frozenset({"--pre", "--pre-glob", "--hostname-bin"})
 _FIND_MUTATING_ACTIONS = frozenset({"-delete", "-fls", "-fprint", "-fprint0", "-fprintf", "-exec", "-execdir", "-ok", "-okdir"})
 _IN_PLACE = {"sed": re.compile(r"-[Ealnrsu]*i"), "perl": re.compile(r"-[0-9aclnpsuw]*i")}
@@ -47,6 +99,77 @@ def _git_external_option(args: tuple[str, ...]) -> bool:
         for arg in args
         for flag in (arg.partition("=")[0],)
     )
+
+
+def _scan_git_args(subcommand: str, args: tuple[str, ...]) -> Iterator[tuple[str, str]]:
+    """Yield (option, value) in order. An empty option denotes a positional."""
+    words = iter(args)
+    for word in words:
+        if word in ("--", "--end-of-options"):
+            yield "--", ""
+            for operand in words:
+                yield "", operand
+            return
+        if word.startswith("--"):
+            option, attached, value = word.partition("=")
+            name = option.removeprefix("--").removeprefix("no-")
+            matches = [spec for spec in _GIT_LONG_OPTIONS[subcommand] if spec.startswith(name)]
+            exact = next((spec for spec in matches if spec.rstrip("=") == name), None)
+            spec = exact or (matches[0] if len(matches) == 1 else "")
+            if spec and name:
+                negated = option.startswith("--no-")
+                option = ("--no-" if negated else "--") + spec.rstrip("=")
+                if spec.endswith("=") and not negated and not attached:
+                    value = next(words, "")
+            yield option, value
+        elif word.startswith("-") and word != "-":
+            for index, flag in enumerate(word[1:], start=2):
+                if flag in _GIT_VALUE_SHORT[subcommand]:
+                    yield "-" + flag, word[index:] or next(words, "")
+                    break
+                yield "-" + flag, ""
+                if subcommand == "commit" and flag in "Su":  # Optional attached value.
+                    break
+        else:
+            yield "", word
+
+
+def _is_destructive_git(subcommand: str, args: tuple[str, ...]) -> bool:
+    if subcommand in _GIT_FORCE_ASK_SUBCOMMANDS:
+        return True
+    if subcommand in ("stash", "worktree"):
+        action = next((arg for arg in args if not arg.startswith("-")), "")
+        return action in (("drop", "clear") if subcommand == "stash" else ("remove", "prune"))
+    if subcommand not in _GIT_LONG_OPTIONS:
+        return False
+
+    destructive_flags = _GIT_DESTRUCTIVE_FLAGS.get(subcommand, ())
+    aliases = _GIT_TOGGLE_ALIASES.get(subcommand, {})
+    active: set[str] = set()
+    positionals = 0
+    new_branch = False
+    for option, value in _scan_git_args(subcommand, args):
+        if not option:
+            positionals += 1
+        elif option in destructive_flags:
+            return True
+        elif subcommand == "checkout" and option == "-b":
+            new_branch = bool(value) and not value.startswith("-")
+        elif subcommand in ("commit", "restore", "clean"):
+            if option.startswith("--no-"):
+                active.discard("--" + option.removeprefix("--no-"))
+            else:
+                active.add(aliases.get(option, option))
+
+    if subcommand == "checkout":
+        return not new_branch or positionals > 1
+    if subcommand == "restore":
+        return "--staged" not in active or "--worktree" in active
+    if subcommand == "clean":
+        return "--dry-run" not in active or "--force" in active
+    if subcommand == "commit":
+        return "--amend" in active
+    return subcommand == "symbolic-ref" and positionals >= 2
 
 
 def _program(word: str, cwd: str, paths: ProtectedPaths) -> str:
@@ -134,6 +257,7 @@ def _check_segment(
         program in _HOST_PROGRAMS | _RELEASE_SCRIPTS
         or bool(shell_argv and _program(shell_argv[0], command_cwd, paths) in _RELEASE_SCRIPTS)
         or git_subcommand == "push"
+        or not worker and program == "git" and _is_destructive_git(git_subcommand, git_args)
         or bbx_subcommand == "gc" and "--apply" in script[2:]
     )
     try:
@@ -157,8 +281,12 @@ def _check_segment(
         for path in path_candidates(word, cwd, paths.home):
             if reason := _path_denial(path, paths, boundary, worker, write=">" in operator, patterns=True):
                 return CommandCheck(reason), cwd
-    nested_shell = program in SHELLS and len(args) >= 2 and SHELL_EVAL.fullmatch(args[0]) and depth < 3
-    if nested_shell:
+    nested_shell = program in SHELLS and len(args) >= 2 and SHELL_EVAL.fullmatch(args[0])
+    if nested_shell and depth >= 3:
+        if worker:
+            return CommandCheck("Nested shell evaluation exceeds inspection depth."), cwd
+        confirmation = True
+    elif nested_shell:
         nested = inspect_shell(
             split_commands(args[1], paths.home), command_cwd, paths,
             boundary=boundary, worker=worker, readonly=readonly, depth=depth + 1,

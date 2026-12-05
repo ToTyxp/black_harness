@@ -290,6 +290,89 @@ class SecurityGuardContractTests(unittest.TestCase):
                 self.assertEqual(self.host(command=source).action, "force_ask")
         self.assertEqual(self.host(command=merge + " && git push && cat ~/.netrc").action, "deny")
 
+    def test_coordinator_destructive_git_requires_force_ask(self):
+        for command in (
+            "git -C . merge feat/x", "git pull", "git --no-pager rebase main", "git cherry-pick HEAD",
+            "env FOO=1 git reset --hard HEAD~1", "git update-ref refs/heads/x HEAD", "git read-tree HEAD",
+            "git am patch", "git filter-branch", "git filter-repo", "git replace HEAD HEAD~1",
+            "git commit --amend", "git commit --am", "git commit --no-amend --amend",
+            "git commit -m msg --am", "git commit --message=--no-amend --am",
+            "git commit --amend --end-of-options --no-amend",
+            "git branch -d topic", "git branch -Df topic", "git branch --del topic",
+            "git branch --forc topic", "git branch -M topic", "git branch --mo old new",
+            "git branch -C topic", "git branch --cop old new",
+            "git checkout topic", "git checkout -f", "git checkout -B main", "git checkout -- a.py",
+            "git checkout -b feat/new -f", "git checkout -b feat/new -- a.py", "git checkout -b",
+            "git checkout -b feat/new --ours", "git checkout -b feat/new --theirs", "git checkout -b feat/new -p",
+            "git checkout --conflict -b topic",
+            "git switch -f main", "git switch -C main", "git switch -fC main",
+            "git switch --force main", "git switch --force-cr main", "git switch --dis main",
+            "git restore a.py", "git restore -SW a.py", "git restore -S -W a.py",
+            "git restore --staged --no-staged a.py", "git restore -S --no-worktree --wo a.py",
+            "git clean -fd", "git clean -n -f", "git clean -f -n", "git clean -d",
+            "git clean --dry-run --no-dry-run", "git clean -e -n",
+            "git stash drop", "git stash clear", "git worktree remove old", "git worktree prune",
+            "git symbolic-ref -d HEAD", "git symbolic-ref --del HEAD",
+            "git symbolic-ref HEAD refs/heads/x", "git symbolic-ref -- HEAD refs/heads/x",
+            "git symbolic-ref -m reason HEAD -- refs/heads/x",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.host(command=command).action, "force_ask")
+
+    def test_coordinator_safe_git_abstains(self):
+        for command in (
+            "git merge-base --is-ancestor main HEAD", "git merge-tree main topic", "git fetch", "git status",
+            "git commit -m --amend", "git commit -m 'fix: avoid --amend'", "git commit -am --amend",
+            "git commit --mess --amend", "git commit --amend --no-am -m ok", "git commit -- --amend",
+            "git branch", "git branch -a", "git branch -vv", "git branch --list", "git branch --show-current",
+            "git branch --format '%(refname)'", "git branch --form='%(refname)'", "git branch --list -- -Df",
+            "git branch --for", "git branch --format --delete",
+            "git checkout -b feat/new", "git checkout -qb feat/new HEAD", "git checkout -bfeature",
+            "git switch main", "git switch -c feat/new",
+            "git restore --staged a.py", "git restore -S a.py", "git restore --no-staged --st a.py",
+            "git restore -W -S --no-wo a.py", "git restore -S -- -W", "git restore -S --source -W a.py",
+            "git clean -n", "git clean -nd", "git clean --dry-run", "git clean -nf --no-for",
+            "git stash", "git stash push", "git stash list", "git stash show", "git stash push drop",
+            "git worktree list", "git symbolic-ref HEAD", "git symbolic-ref -q --short HEAD",
+            "git symbolic-ref -m reason -- HEAD",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.host(command=command).action, "abstain")
+
+    def test_worker_local_git_and_untrusted_boundaries(self):
+        for command in (
+            "git reset --soft HEAD~1", "git restore local.txt", "git checkout -- local.txt",
+            "git commit --amend", "git read-tree HEAD",
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(self.rpc(command=command, readonly=False).accept)
+                self.assertFalse(self.rpc(command=command, readonly=True).accept)
+                self.assertEqual(self.host(command=command, login="").action, "deny")
+        for readonly in (False, True):
+            self.assertFalse(self.rpc(command="git push", readonly=readonly).accept)
+
+    def test_nested_shell_depth_and_verdict_precedence(self):
+        merge = self.bbx("merge-main", ".", "feat/topic", "a" * 40)
+        reset = merge + " && git reset --hard"
+        for source, action in (
+            ("true", "abstain"), (merge, "ask"), (reset, "force_ask"), (reset + " && cat ~/.netrc", "deny"),
+        ):
+            for depth in range(1, 4):
+                source = shlex.join(["sh", "-c", source])
+                with self.subTest(depth=depth, action=action):
+                    self.assertEqual(self.host(command=source).action, action)
+
+        source = "true"
+        for _ in range(3):
+            source = shlex.join(["sh", "-c", source])
+        for readonly in (False, True):
+            self.assertTrue(self.rpc(command=source, readonly=readonly).accept)
+        capped = shlex.join(["sh", "-c", source])
+        self.assertEqual(self.host(command=capped).action, "force_ask")
+        self.assertEqual(self.host(command=capped + " && cat ~/.netrc").action, "deny")
+        for readonly in (False, True):
+            self.assertFalse(self.rpc(command=capped, readonly=readonly).accept)
+
     def test_release_entry_is_trusted_at_its_published_path(self):
         release = self.home / ".gemini-codex-runs/releases/verified-release/bbx-runtime"
         entrance = release / "runtime/bbx.py"

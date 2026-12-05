@@ -682,6 +682,10 @@ class AssemblySmokeTests(unittest.TestCase):
         for command, decision, action in (
             (f"python3 -B {self.bbx_bin} merge-main {repo} feat/x {'b'*40}", "ask", "pre_tool_ask"),
             ("git push", "force_ask", "pre_tool_force_ask"),
+            ("git merge feat/x", "force_ask", "pre_tool_force_ask"),
+            ("git reset --hard", "force_ask", "pre_tool_force_ask"),
+            ("git commit --am", "force_ask", "pre_tool_force_ask"),
+            ("git commit -m --amend", "allow", None),
         ):
             with self.subTest(command=command):
                 code, out = self._run_hook("PreToolUse", json.dumps({
@@ -692,7 +696,7 @@ class AssemblySmokeTests(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(json.loads(out)["decision"], decision)
                 rows, cursor = ledger.read_outbound_allowlist_batch(since_cursor=cursor)
-                self.assertEqual([row["action"] for row in rows], [action])
+                self.assertEqual([row["action"] for row in rows], [action] if action else [])
 
     def test_3_headless_exec_wrapper_stripping_zero_event_polling_and_alerter(self) -> None:
         repo = self.tmp / "exec-repo"
