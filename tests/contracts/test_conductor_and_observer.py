@@ -116,6 +116,8 @@ class ConductorTests(unittest.TestCase):
             with self.subTest(guide=name):
                 self.assertRegex(guide, r"`merge-main`[^。\n]*`update-spec`[^。\n]*`ask`")
                 self.assertRegex(guide, r"`git push`[^。\n]*`gc --apply`[^。\n]*发布脚本[^。\n]*`force_ask`")
+                for command in ("git merge", "git rebase", "git reset"):
+                    self.assertRegex(guide, rf"主控[^。\n]*`{command}`[^。\n]*`force_ask`")
                 self.assertRegex(guide, r"多波次[^\n]*`feat/<slug>`[^\n]*中途禁止 `merge-main`")
                 self.assertRegex(guide, r"`child_wt`[^\n]*确定性预检")
                 self.assertRegex(guide, r"`/goal`[^\n]*输出审阅结果[^\n]*`feat/<slug>`[^\n]*跳过合并")

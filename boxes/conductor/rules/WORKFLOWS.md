@@ -60,7 +60,7 @@ AGY 亲自核对交付分支自基线起的最终 `git diff`，核对变更范�
 
 无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束。报告分支、`verified_sha`、累计改动、实测命令与结果、实质假设及遗留问题，跳过合并调用与确认。
 
-在 `PreToolUse` 中，`merge-main` 和 `update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。`git push`、`gc --apply` 和发布脚本返回 `force_ask`，须由用户确认。需要合回主干时，用 `bbx_merge_main` 或 `bbx merge-main` 提交通过验收的 SHA。遇其他窗口的未提交改动时保留现场，待清理后重试同一 SHA。若主干推进导致分叉，在交付分支处理冲突，按最终变更面重验，并以新 SHA 确认合回。
+在 `PreToolUse` 中，`merge-main` 和 `update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。主控执行 `git merge`、`git rebase`、`git reset` 等原生合并或破坏性 Git 命令，以及执行 `git push`、`gc --apply` 或发布脚本时，钩子返回 `force_ask`，须由用户逐次确认。需要合回主干时，用 `bbx_merge_main` 或 `bbx merge-main` 提交通过验收的 SHA。遇其他窗口的未提交改动时保留现场，待清理后重试同一 SHA。若主干推进导致分叉，在交付分支处理冲突，按最终变更面重验，并以新 SHA 确认合回。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx merge-main <repo> feat/<slug> <verified_sha> --cleanup
