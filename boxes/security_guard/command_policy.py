@@ -63,18 +63,26 @@ _GIT_VALUE_SHORT = {
     "commit": "mFCctU", "branch": "u", "checkout": "bBU", "switch": "cC",
     "restore": "sU", "clean": "e", "symbolic-ref": "m",
 }
+_GIT_OPTIONAL_SHORT = {"commit": "Su", "branch": "t"}
 _GIT_DESTRUCTIVE_FLAGS = {
-    "branch": {"-d", "-D", "--delete", "-f", "--force", "-m", "-M", "--move", "-c", "-C", "--copy"},
+    "branch": {"--delete", "--force", "--move", "--copy"},
     "checkout": {
-        "-f", "--force", "-B", "-2", "--ours", "-3", "--theirs", "--discard-changes",
-        "-m", "--merge", "-p", "--patch", "--pathspec-from-file", "--",
+        "--force", "-B", "-2", "--ours", "-3", "--theirs", "--discard-changes",
+        "--merge", "--patch", "--pathspec-from-file", "--",
     },
-    "switch": {"-f", "--force", "--discard-changes", "-C", "--force-create"},
-    "symbolic-ref": {"-d", "--delete"},
+    "switch": {"--force", "--discard-changes", "--force-create"},
+    "symbolic-ref": {"--delete"},
 }
 _GIT_TOGGLE_ALIASES = {
+    "branch": {
+        "-d": "--delete", "-D": "--delete", "-f": "--force",
+        "-m": "--move", "-M": "--move", "-c": "--copy", "-C": "--copy",
+    },
+    "checkout": {"-f": "--force", "-m": "--merge", "-p": "--patch"},
+    "switch": {"-f": "--force", "-C": "--force-create"},
     "restore": {"-S": "--staged", "-W": "--worktree"},
     "clean": {"-n": "--dry-run", "-f": "--force"},
+    "symbolic-ref": {"-d": "--delete"},
 }
 _RG_EXEC_OPTIONS = frozenset({"--pre", "--pre-glob", "--hostname-bin"})
 _FIND_MUTATING_ACTIONS = frozenset({"-delete", "-fls", "-fprint", "-fprint0", "-fprintf", "-exec", "-execdir", "-ok", "-okdir"})
@@ -106,7 +114,7 @@ def _scan_git_args(subcommand: str, args: tuple[str, ...]) -> Iterator[tuple[str
     words = iter(args)
     for word in words:
         if word in ("--", "--end-of-options"):
-            yield "--", ""
+            yield word, ""
             for operand in words:
                 yield "", operand
             return
@@ -128,7 +136,7 @@ def _scan_git_args(subcommand: str, args: tuple[str, ...]) -> Iterator[tuple[str
                     yield "-" + flag, word[index:] or next(words, "")
                     break
                 yield "-" + flag, ""
-                if subcommand == "commit" and flag in "Su":  # Optional attached value.
+                if flag in _GIT_OPTIONAL_SHORT.get(subcommand, ""):  # Optional attached value.
                     break
         else:
             yield "", word
@@ -143,7 +151,7 @@ def _is_destructive_git(subcommand: str, args: tuple[str, ...]) -> bool:
     if subcommand not in _GIT_LONG_OPTIONS:
         return False
 
-    destructive_flags = _GIT_DESTRUCTIVE_FLAGS.get(subcommand, ())
+    destructive_flags = _GIT_DESTRUCTIVE_FLAGS.get(subcommand, frozenset())
     aliases = _GIT_TOGGLE_ALIASES.get(subcommand, {})
     active: set[str] = set()
     positionals = 0
@@ -151,16 +159,15 @@ def _is_destructive_git(subcommand: str, args: tuple[str, ...]) -> bool:
     for option, value in _scan_git_args(subcommand, args):
         if not option:
             positionals += 1
-        elif option in destructive_flags:
-            return True
         elif subcommand == "checkout" and option == "-b":
             new_branch = bool(value) and not value.startswith("-")
-        elif subcommand in ("commit", "restore", "clean"):
-            if option.startswith("--no-"):
-                active.discard("--" + option.removeprefix("--no-"))
-            else:
-                active.add(aliases.get(option, option))
+        elif option.startswith("--no-"):
+            active.discard("--" + option.removeprefix("--no-"))
+        else:
+            active.add(aliases.get(option, option))
 
+    if active & destructive_flags:
+        return True
     if subcommand == "checkout":
         return not new_branch or positionals > 1
     if subcommand == "restore":

@@ -327,14 +327,16 @@ class SecurityGuardContractTests(unittest.TestCase):
             "git branch", "git branch -a", "git branch -vv", "git branch --list", "git branch --show-current",
             "git branch --format '%(refname)'", "git branch --form='%(refname)'", "git branch --list -- -Df",
             "git branch --for", "git branch --format --delete",
+            "git branch -tdirect topic main", "git branch --delete --no-delete --list",
             "git checkout -b feat/new", "git checkout -qb feat/new HEAD", "git checkout -bfeature",
-            "git switch main", "git switch -c feat/new",
+            "git checkout -b feat/new --end-of-options HEAD",
+            "git switch main", "git switch -c feat/new", "git switch --force --no-force main",
             "git restore --staged a.py", "git restore -S a.py", "git restore --no-staged --st a.py",
             "git restore -W -S --no-wo a.py", "git restore -S -- -W", "git restore -S --source -W a.py",
             "git clean -n", "git clean -nd", "git clean --dry-run", "git clean -nf --no-for",
             "git stash", "git stash push", "git stash list", "git stash show", "git stash push drop",
             "git worktree list", "git symbolic-ref HEAD", "git symbolic-ref -q --short HEAD",
-            "git symbolic-ref -m reason -- HEAD",
+            "git symbolic-ref --delete --no-delete HEAD", "git symbolic-ref -m reason -- HEAD",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.host(command=command).action, "abstain")
