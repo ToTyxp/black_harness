@@ -65,7 +65,7 @@ _GIT_VALUE_SHORT = {
 }
 _GIT_OPTIONAL_SHORT = {"commit": "Su", "branch": "t"}
 _GIT_DESTRUCTIVE_FLAGS = {
-    "branch": {"--delete", "--force", "--move", "--copy"},
+    "branch": {"-D", "-M", "-C", "--delete", "--force", "--move", "--copy"},
     "checkout": {
         "--force", "-B", "-2", "--ours", "-3", "--theirs", "--discard-changes",
         "--merge", "--patch", "--pathspec-from-file", "--",
@@ -74,10 +74,7 @@ _GIT_DESTRUCTIVE_FLAGS = {
     "symbolic-ref": {"--delete"},
 }
 _GIT_TOGGLE_ALIASES = {
-    "branch": {
-        "-d": "--delete", "-D": "--delete", "-f": "--force",
-        "-m": "--move", "-M": "--move", "-c": "--copy", "-C": "--copy",
-    },
+    "branch": {"-d": "--delete", "-f": "--force", "-m": "--move", "-c": "--copy"},
     "checkout": {"-f": "--force", "-m": "--merge", "-p": "--patch"},
     "switch": {"-f": "--force", "-C": "--force-create"},
     "restore": {"-S": "--staged", "-W": "--worktree"},
