@@ -4,7 +4,7 @@ Status: implemented
 
 ## Decision
 
-BBX V10 将工兵执行与冻结验测收敛为最薄物理安全边界，优先保障「随时可跑」而非在应用层与子进程层叠套不可嵌套的沙盒。主干保留三条物理底线：独立切片克隆与一次性临时验测副本隔离主仓工作树、`git_fence` 与 `scope` 审计及 宿主对 `merge-main` 的 `ask` 与对 `git push` 的 `force_ask` 守住不可逆入口、以及凭据目录与三态会话认证红线。在此基础上进行三处减法：`boxes/worktree_occ/_verify.py` 移除强制 Seatbelt 外壳，直接在一次性解压且无 `.git` 的临时检出目录内以隔离 `HOME`/`TMPDIR` 运行 `verify_cmd`；`boxes/codex_runner/turn.py` 与 `boxes/codex_runner/home.py` 在 `worktree` 与 `cow` 模式下改用 `danger-full-access` 并移除未使用的 `bbx_workspace` 配置，仅在直接操作主仓的 `readonly` 模式保留 `bbx_readonly`；`boxes/security_guard/command_policy.py` 移除非只读工兵的壳词法不透明命令拦截（放行 `sh -c`、`python -m`、`node`、环境变量前缀、通配符与常规重定向），仅保留凭据路径、高危确认命令、工兵内调 `bbx`、越界删除与 `readonly` 禁写检查。
+BBX V10 将工兵执行与冻结验测收敛为最薄物理安全边界，优先保障「随时可跑」而非在应用层与子进程层叠套不可嵌套的沙盒。主干保留三条物理底线：独立切片克隆与一次性临时验测副本隔离主仓工作树、`git_fence` 与 `scope` 审计及宿主对 `merge-main` 与 `git push` 的 `force_ask` 守住不可逆入口、以及凭据目录与三态会话认证红线。在此基础上进行三处减法：`boxes/worktree_occ/_verify.py` 移除强制 Seatbelt 外壳，直接在一次性解压且无 `.git` 的临时检出目录内以隔离 `HOME`/`TMPDIR` 运行 `verify_cmd`；`boxes/codex_runner/turn.py` 与 `boxes/codex_runner/home.py` 在 `worktree` 与 `cow` 模式下改用 `danger-full-access` 并移除未使用的 `bbx_workspace` 配置，仅在直接操作主仓的 `readonly` 模式保留 `bbx_readonly`；`boxes/security_guard/command_policy.py` 移除非只读工兵的壳词法不透明命令拦截（放行 `sh -c`、`python -m`、`node`、环境变量前缀、通配符与常规重定向），仅保留凭据路径、高危确认命令、工兵内调 `bbx`、越界删除与 `readonly` 禁写检查。
 
 ## Alternatives considered
 

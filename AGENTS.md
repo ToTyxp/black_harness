@@ -5,14 +5,14 @@
 ## 四层单向拓扑、事前事后分层与 4 条生死法则（N02 §2.4）
 
 - **四层布局**：`vocab/`（跨盒纯值 ID 与 `BbxError`，仅标准库）→ `contracts/`（能力与账本 IR，仅标准库与 `vocab/`）→ `boxes/`（互不可见黑盒群）← `assembly/`（唯一总装根）。
-- **事前事后完全分层**：事前主干层为 `bbx-runtime`、`bbx-conductor`（0 行 Python）与 `bbx-observer`（永久零写接口）；事后层（`boxes/posthoc_steward/`、`boxes/arch_atlas/`）仅经 `assembly/steward_cli.py` 与 `assembly/build_release.py` 导出 `bbx-steward`，严禁被主流程或其他黑盒导入且彼此零互引（经 `contracts/atlas_contract.py` 注入）。全仓禁跨盒导入、禁残留 `--backend`、意图侧车与 `codex-blackbox`（`scripts/checks/check_box_boundaries.py` 强拦）。
+- **事前主干与仓外事后彻底解耦**：本仓仅维护事前三件套——`bbx-runtime`、`bbx-conductor`（0 行 Python）与 `bbx-observer`（永久零写接口）；一切事后离线治理与架构图谱彻底剥离出本仓，由仓外独立工具以无锁只读协议消费追加事实账本与 Git 元数据。全仓禁跨盒导入、禁导入已退役的 `boxes.posthoc_steward` / `boxes.arch_atlas` / `contracts.atlas_contract` / `assembly.steward_cli`，禁残留 `--backend`、意图侧车与 `codex-blackbox`（`scripts/checks/check_box_boundaries.py` 强拦）。
 - **唯一安全真源**：凭据红线、三态认证、槽 2 裁决、`git_fence` 与 RPC 审批收敛于 `boxes/security_guard/`（`scripts/checks/check_guard_ssot.py` 强拦）。
 - **纯值与零侵入**：跨盒仅传不可变数据类、不透明 ID 与回调，禁跨盒锁与测试后门（`scripts/checks/check_no_test_backdoors.py` 强拦）。
 
 ## 两套正交门禁
 
 - **事前合入前阻断门禁**：`scripts/checks/` 静态围栏（边界、安全真源、零后门、`check_repo_layout.py`、`check_docs_and_notes.py`）、`tests/contracts/` 契约考卷、`tests/assembly/` 只读快照冒烟与 `2 MiB`/越界提交钩子；不通过严禁合入 `main`。
-- **事后仓外离线治理门禁**：由 `bbx-steward` 在默认分支干净树异步运行，永不阻塞主流程——含 0-day 死代码棘轮、四态事件机减法巡检与文稿委托校验，以及 `boxes/arch_atlas/` 接口与拓扑增量体检（目标仓有 `scripts/checks/check_box_boundaries.py` 时仅子进程只读委托，不向 `contracts/` 回灌单仓规则）；只读视图由 `bbx-observer` 消费。
+- **事后仓外离线治理边界**：一切死代码棘轮、减法巡检、文稿归档与架构蓝图完全留在仓外独立工具（如 `repo-steward`）异步运行，永不回灌本仓代码或阻塞主流程；本仓仅经 `boxes/fact_ledger/` 与共享 Git 目录元数据暴露无锁只读事实。
 
 ## 文档铁律与生成区
 

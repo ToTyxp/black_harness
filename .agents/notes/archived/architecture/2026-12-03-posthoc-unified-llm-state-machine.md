@@ -1,6 +1,8 @@
 # 事后治理统一 LLM 事件状态机与崩溃恢复
 
-Status: implemented
+Status: archived
+
+归档说明：事后离线治理与架构图谱已整体剥离出本仓并由独立项目接管，现行设计见 .agents/notes/implemented/architecture/2026-12-07-strip-posthoc-and-force-ask-merge.md。
 
 ## Decision
 

@@ -1,6 +1,8 @@
 # 基于 Archify v3.3.4 的独立只读黑盒架构地图
 
-Status: implemented
+Status: archived
+
+归档说明：事后离线治理与架构图谱已整体剥离出本仓并由独立项目接管，现行设计见 .agents/notes/implemented/architecture/2026-12-07-strip-posthoc-and-force-ask-merge.md。
 
 ## Decision
 

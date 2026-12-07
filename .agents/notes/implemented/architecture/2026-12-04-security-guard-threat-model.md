@@ -10,7 +10,7 @@ Status: implemented
 
 路径边界精细切分且严格区分信任角色：`~/.netrc` 等凭据路径与 Antigravity 私有状态项枚举一律拒绝；`~/.gemini/antigravity/brain/` 仅在非主控会话（Codex 工兵与受限子代理）中挂载为 `WORKER_READONLY_ROOTS` 实施只读保护，主控保留自身计划与临时工件的读写权限。
 
-宿主钩子 [host_guard.py](../../../../boxes/security_guard/host_guard.py) 与 [runtime_hook.py](../../../../assembly/runtime_hook.py) 复用 `normalize_host_mcp_tool` 统一识别 `call_mcp_tool`（lazy）与 eager 直调两种 MCP 载荷。在 `PreToolUse` 中，`merge-main` 和 `update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。主控执行 `git merge`、`git rebase`、`git reset` 等原生合并或破坏性 Git 命令，以及执行 `git push`、`gc --apply` 或发布脚本时，钩子返回 `force_ask`，须由用户逐次确认。钩子在 `PostToolUse` 见非空 `error` 时严格判失败绝不写入合并指针。
+宿主钩子 [host_guard.py](../../../../boxes/security_guard/host_guard.py) 与 [runtime_hook.py](../../../../assembly/runtime_hook.py) 复用 `normalize_host_mcp_tool` 统一识别 `call_mcp_tool`（lazy）与 eager 直调两种 MCP 载荷。在 `PreToolUse` 中，`update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。`merge-main`（CLI 与 MCP），以及主控执行 `git merge`、`git rebase`、`git reset` 等原生合并或破坏性 Git 命令、`git push`、`gc --apply` 或发布脚本时，钩子均返回 `force_ask`，须由用户逐次确认。钩子在 `PostToolUse` 见非空 `error` 时严格判失败绝不写入合并指针。
 
 嵌套 Shell（如 `sh -c`）逐层检查，前三层沿用内层命令的裁决。遇到第四层时，守卫对主控返回 `force_ask`，对工兵返回 `deny`。可写的切片克隆与 `cow` 副本允许工兵自行执行 `git reset`、`git restore` 或 `git commit --amend`。工兵执行 `git push` 一律返回 `deny`，只读工兵的 Git 写操作同样返回 `deny`。
 
