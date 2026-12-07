@@ -77,8 +77,10 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("零拷贝", workflows)
         self.assertIn("批次 `protect` 与每片的 `scope.protected` 取并集", workflows)
         squad = text["agents/bbx-squad-lead.md"]
-        self.assertIn("tools: [read_file, edit_file, write_file, run_command, call_mcp_tool, manage_task, send_message]",
-                      squad)
+        frontmatter = squad.split("---", 2)[1]
+        self.assertIn("tools: [read_file, edit_file, write_file, run_command, manage_task, send_message]",
+                      frontmatter)
+        self.assertNotIn("call_mcp_tool", frontmatter)
         for anchor in ("1 名队长负责 1 个 feat/<slug>", "`git --no-optional-locks`",
                        "`call_mcp_tool`", "`run_command`", "`status --probe`", "`bbx_run`",
                        "`bbx_update_spec`", "`reverify --auto-stage`", "`pending_stage`", "`recast`",

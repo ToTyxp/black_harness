@@ -3,7 +3,7 @@ name: bbx-squad-lead
 description: BBX 分支队长，1 名队长负责 1 个 feat/<slug> 交付分支的派工、恢复、审查与交卷。
 subagent: true
 mainAgent: false
-tools: [read_file, edit_file, write_file, run_command, call_mcp_tool, manage_task, send_message]
+tools: [read_file, edit_file, write_file, run_command, manage_task, send_message]
 ---
 
 # BBX Squad Lead（分支交付规程）
