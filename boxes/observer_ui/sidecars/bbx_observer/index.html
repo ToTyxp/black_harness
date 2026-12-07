@@ -3,7 +3,6 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="frame-src 'self'; child-src 'self'">
   <title>BBX Observer</title>
   <link rel="stylesheet" href="/styles.css">
   <script src="/preload.js" defer></script>
@@ -19,86 +18,31 @@
       <button type="button" id="refresh" class="btn">刷新</button>
     </header>
 
-    <nav class="tabs" role="tablist" aria-label="观测视图">
-      <button type="button" class="tab is-active" role="tab" id="tab-atlas" data-tab="atlas" aria-selected="true" aria-controls="panel-atlas">黑盒架构</button>
-      <button type="button" class="tab" role="tab" id="tab-runtime" data-tab="runtime" aria-selected="false" aria-controls="panel-runtime">运行与账本</button>
-    </nav>
-
-    <div id="panel-atlas" class="tab-panel" role="tabpanel" aria-labelledby="tab-atlas">
-      <section id="atlas-empty" class="card empty-card">
-        <h2>黑盒架构地图</h2>
-        <p id="atlas-empty-text" class="muted">正在检查工作区架构地图…</p>
-        <p class="hint">本面板永久只读。在终端执行 <code>bbx-steward enable &lt;repo&gt;</code> 后可自动生成并增量更新架构图谱。</p>
-      </section>
-
-      <section id="atlas" class="card" hidden aria-labelledby="atlas-heading">
-        <div class="section-heading">
-          <h2 id="atlas-heading">黑盒接口与拓扑体检</h2>
-          <span id="atlas-mode" class="pill pill-accent"></span>
-        </div>
-        <p class="atlas-revision">
-          <code id="atlas-head"></code>
-          <span id="atlas-unchanged" class="pill pill-subtle" hidden>结构未变 · 0 Token 跳过</span>
-        </p>
-        <dl class="metrics">
-          <div><dt>黑盒模块</dt><dd id="atlas-module-count">—</dd></div>
-          <div><dt>拓扑违规</dt><dd id="atlas-violation-count">—</dd></div>
-          <div><dt>宽接口</dt><dd id="atlas-wide-count">—</dd></div>
-        </dl>
-        <div class="atlas-actions">
-          <button type="button" id="atlas-latest" class="btn btn-primary">预览架构图</button>
-          <button type="button" id="atlas-delta" class="btn" hidden>增量对比</button>
-          <button type="button" id="atlas-copy-path" class="btn">复制图路径</button>
-          <button type="button" id="atlas-copy" class="btn">复制刷新命令</button>
-        </div>
-        <p id="atlas-state" role="status"></p>
-        <div id="atlas-violations-wrap" hidden>
-          <h3 class="sub-heading danger-text">拓扑违规告警</h3>
-          <ul id="atlas-violations" class="violation-list"></ul>
-        </div>
-        <h3 class="sub-heading">黑盒暴露面（点击展开接口与评注）</h3>
-        <div id="atlas-modules" class="module-list" aria-label="模块"></div>
-      </section>
-    </div>
-
-    <div id="panel-runtime" class="tab-panel" role="tabpanel" aria-labelledby="tab-runtime" hidden>
-      <section class="card" aria-labelledby="pool-heading">
-        <div class="section-heading">
-          <h2 id="pool-heading">运行池</h2>
-          <span id="pool-state" class="pill" role="status">读取中</span>
-        </div>
-        <dl class="metrics">
-          <div><dt>活跃任务</dt><dd id="active-turns">—</dd></div>
-          <div><dt>近期 tok/s</dt><dd id="throughput">—</dd></div>
-          <div><dt>缓存命中率</dt><dd id="cache-rate">—</dd></div>
-        </dl>
-        <div id="live-turns-wrap" hidden>
-          <h3 id="live-turns-heading" class="sub-heading">活跃工兵</h3>
-          <ul id="live-turns" class="live-turns" aria-labelledby="live-turns-heading"></ul>
-        </div>
-      </section>
-
-      <p id="workspace-state" class="status-line" role="status">正在读取工作区账本</p>
-      <section id="ledger" class="card" hidden aria-label="工作区账本">
-        <h3 class="sub-heading">批次</h3>
-        <ul id="runs" class="ledger-list"></ul>
-        <h3 class="sub-heading">合流</h3>
-        <ul id="merges" class="ledger-list"></ul>
-        <h3 class="sub-heading">近期事件</h3>
-        <ul id="events" class="ledger-list"></ul>
-      </section>
-    </div>
-  </main>
-
-  <dialog id="atlas-viewer" aria-labelledby="atlas-viewer-heading">
-    <header class="viewer-header">
-      <h2 id="atlas-viewer-heading">黑盒架构地图</h2>
-      <div class="viewer-actions">
-        <button type="button" id="atlas-viewer-copy-path" class="btn">复制路径（浏览器宽屏看）</button>
-        <button type="button" id="atlas-close" class="btn" autofocus>关闭</button>
+    <section class="card" aria-labelledby="pool-heading">
+      <div class="section-heading">
+        <h2 id="pool-heading">运行池</h2>
+        <span id="pool-state" class="pill" role="status">读取中</span>
       </div>
-    </header>
-    <iframe id="atlas-frame" title="黑盒架构地图" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
-  </dialog>
+      <dl class="metrics">
+        <div><dt>活跃任务</dt><dd id="active-turns">—</dd></div>
+        <div><dt>近期 tok/s</dt><dd id="throughput">—</dd></div>
+        <div><dt>缓存命中率</dt><dd id="cache-rate">—</dd></div>
+      </dl>
+      <div id="live-turns-wrap" hidden>
+        <h3 id="live-turns-heading" class="sub-heading">活跃工兵</h3>
+        <ul id="live-turns" class="live-turns" aria-labelledby="live-turns-heading"></ul>
+      </div>
+    </section>
+
+    <p id="workspace-state" class="status-line" role="status">正在读取工作区账本</p>
+    <section id="ledger" class="card" hidden aria-label="工作区账本">
+      <h3 class="sub-heading">批次</h3>
+      <ul id="runs" class="ledger-list"></ul>
+      <h3 class="sub-heading">合流</h3>
+      <ul id="merges" class="ledger-list"></ul>
+      <h3 class="sub-heading">近期事件</h3>
+      <ul id="events" class="ledger-list"></ul>
+    </section>
+  </main>
 </body>
 </html>
