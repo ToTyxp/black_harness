@@ -15,7 +15,6 @@ from contracts.cli_contract import (
     build_bbx_parser,
     build_mcp_tool_schemas,
     extract_mcp_host_path_access,
-    extract_mcp_host_paths,
     extract_mcp_verify_cmds,
     mcp_args_to_cli_argv,
     mcp_tool_name,
@@ -321,12 +320,7 @@ class McpContractTests(unittest.TestCase):
             "repo": "/repo", "prompt": "/prompt", "instructions": "/instructions", "schema": "/schema", "out": "/out",
             "agy_session": "session-dir",
         }
-        self.assertEqual(extract_mcp_host_paths("exec", exec_args), [
-            "/repo", "/prompt", "/instructions", "/schema", "/out",
-        ])
-        self.assertEqual(extract_mcp_host_paths("status", {"repo": "/repo"}), ["/repo"])
         work_args = {"repo": "/repo", "slices_file": "/slices.json", "context_refs": ["README.md"]}
-        self.assertEqual(extract_mcp_host_paths("work", work_args), ["/repo", "/slices.json"])
         self.assertEqual(extract_mcp_host_path_access("exec", exec_args), [
             ("/repo", False), ("/prompt", False), ("/instructions", False), ("/schema", False), ("/out", True),
         ])

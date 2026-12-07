@@ -629,11 +629,6 @@ def extract_mcp_host_path_access(subcommand: str, arguments: Mapping[str, Any]) 
     return [(value, key == "out") for key in keys if isinstance(value := arguments.get(key), str)]
 
 
-def extract_mcp_host_paths(subcommand: str, arguments: Mapping[str, Any]) -> list[str]:
-    """Return the top-level host path operands for inspection by the guard."""
-    return [path for path, _ in extract_mcp_host_path_access(subcommand, arguments)]
-
-
 def extract_mcp_verify_cmds(subcommand: str, arguments: Mapping[str, Any]) -> list[str]:
     """Return verification commands from the work or update-spec payload."""
     commands = []

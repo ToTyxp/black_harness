@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from vocab import BbxError, parse_commit_oid
+from vocab import BbxError
 
 from . import _git as g
 from ._state import directory, sync_directory, write_json
