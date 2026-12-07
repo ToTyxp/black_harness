@@ -20,13 +20,13 @@ from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_branch_ref, parse_run_id, parse_slice_id
 
 from .bbx_command import BbxInvocation, parse_invocation
-from .command_policy import ASK_BBX, FORCE_ASK_BBX, inspect_shell
+from .command_policy import ASK_BBX, FORCE_ASK_BBX, BranchLeadMode, _GIT_SAFE_OPTIONS, inspect_shell
 from .policy import (
     SLICE_WORKTREE_WRITE_DENY, WORKER_READONLY_ROOTS, ProtectedPaths, absolute, authenticate, contained,
     expand_path, mutation_descendants, normalize_protected_globs, path_forms, touches_named_slice,
     touches_protected_globs,
 )
-from .shell_guard import split_commands
+from .shell_guard import ShellCommand, git_invocation, split_commands
 
 
 _MOVE_TOOLS = frozenset({"move_file", "rename_file", "move_directory", "rename_directory"})
@@ -260,6 +260,68 @@ def _bbx_payload_denial(
     return ""
 
 
+def _resolve_squad_lead_shell_scope(
+    segments: list[ShellCommand],
+    cwd: str,
+    protected: ProtectedPaths,
+    lock: SubagentLock,
+    status: BranchWorktreeStatus,
+) -> tuple[list[ShellCommand], str, str, BranchLeadMode] | None:
+    """Resolve a branch squad lead's effective shell cwd and boundary from host cwd, leading cd, or git -C."""
+    child_wt = str(status.child_wt) if status.registered is True else ""
+    if (
+        len(segments) >= 2
+        and segments[0].literal
+        and not segments[0].assignments
+        and not segments[0].redirects
+        and segments[0].separator == "&&"
+        and len(segments[0].words) == 2
+        and segments[0].words[0] == "cd"
+        and not segments[0].words[1].startswith("-")
+        and all(seg.separator in ("&&", "|", "") for seg in segments)
+    ):
+        target = absolute(segments[0].words[1], cwd, protected.home)
+        if not protected.touches(target, git_admin=True):
+            if child_wt and contained(target, child_wt):
+                return segments[1:], target, child_wt, "child_wt"
+            if contained(target, lock.repo):
+                return segments[1:], target, lock.repo, "repo_readonly"
+    if (
+        len(segments) == 1
+        and segments[0].literal
+        and not segments[0].assignments
+        and not segments[0].redirects
+        and segments[0].separator == ""
+        and segments[0].words
+        and segments[0].words[0] == "git"
+    ):
+        subcommand, git_args, options = git_invocation(segments[0].words[1:])
+        idx = 0
+        while idx < len(options):
+            option = options[idx]
+            if option == "-C":
+                if idx + 1 < len(options) and options[idx + 1]:
+                    target = absolute(options[idx + 1], cwd, protected.home)
+                    if not protected.touches(target, git_admin=True):
+                        rest_opts = (*options[:idx], *options[idx + 2:])
+                        tail = (subcommand, *git_args) if subcommand else ()
+                        rewritten = replace(segments[0], words=("git", *rest_opts, *tail))
+                        if child_wt and contained(target, child_wt):
+                            return [rewritten], target, child_wt, "child_wt"
+                        if contained(target, lock.repo):
+                            return [rewritten], target, lock.repo, "repo_readonly"
+                break
+            if option in _GIT_SAFE_OPTIONS:
+                idx += 1
+            else:
+                break
+    if child_wt and contained(cwd, child_wt):
+        return segments, cwd, child_wt, "child_wt"
+    if contained(cwd, lock.repo):
+        return segments, cwd, lock.repo, "repo_readonly"
+    return None
+
+
 def _command_verdict(
     source: str,
     cwd: str,
@@ -310,17 +372,14 @@ def _command_verdict(
 
     if lead:
         status = _branch_status(binding, lock)
-        if status.registered is True and contained(cwd, str(status.child_wt)):
-            check = inspect_shell(
-                segments, cwd, protected, boundary=str(status.child_wt), worker=True,
-                protected_globs=lock.protect, branch_lead_mode="child_wt",
-            )
-        elif contained(cwd, lock.repo):
-            check = inspect_shell(
-                segments, cwd, protected, boundary=lock.repo, worker=True, branch_lead_mode="repo_readonly",
-            )
-        else:
+        resolved = _resolve_squad_lead_shell_scope(segments, cwd, protected, lock, status)
+        if resolved is None:
             return "deny", "Command working directory is outside the bound branch or its repository."
+        lead_segments, lead_cwd, boundary, mode = resolved
+        check = inspect_shell(
+            lead_segments, lead_cwd, protected, boundary=boundary, worker=True,
+            protected_globs=lock.protect if mode == "child_wt" else (), branch_lead_mode=mode,
+        )
     else:
         check = inspect_shell(
             segments, cwd, protected, source=source,

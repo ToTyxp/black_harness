@@ -409,6 +409,50 @@ class SecurityGuardContractTests(unittest.TestCase):
             with self.subTest(child_command=command):
                 self.assertEqual(self.host(command=command, login=self.protected_lock).action, "deny")
 
+    def test_branch_shell_transitions_from_host_cwd_via_cd_or_git_c(self):
+        (self.child / "docs").mkdir()
+        (self.child / "docs/guard.md").touch()
+        child = shlex.quote(str(self.child))
+        repo = shlex.quote(str(self.repo))
+        outside = shlex.quote(str(self.outside))
+        for start_cwd in (self.repo, self.outside):
+            for command in (
+                f"cd {child} && git --no-optional-locks status --porcelain",
+                f"cd {child} && git merge main",
+                f"cd {child} && git diff --stat | head -n 5",
+                f"cd {child} && touch local.txt",
+                f"git -C {child} --no-optional-locks status --porcelain",
+                f"git --no-optional-locks -C {child} rev-parse --verify refs/heads/main",
+                f"git -C {child} merge main",
+                f"cd {repo} && git --no-optional-locks status",
+                f"git -C {repo} --no-optional-locks status",
+            ):
+                with self.subTest(start_cwd=start_cwd, allow=command):
+                    self.assertEqual(
+                        self.host(command=command, login=self.protected_lock, cwd=start_cwd).action, "allow",
+                    )
+            for command in (
+                f"cd {child} && git status; rm -rf {outside}",
+                f"cd {child} && git status || touch local.txt",
+                f"cd {child} && cd {outside} && pwd",
+                f"cd {child} && touch docs/guard.md",
+                f"cd {child} && git push origin main",
+                f"git -C {child} -C {outside} status",
+                f"git -C {child} status > {child}/out.txt",
+                f"git -c core.editor=vi -C {child} status",
+                f"cd {repo} && git merge main",
+                f"cd {repo} && touch main.txt",
+                f"git -C {repo} status",
+                f"git -C {repo} merge main",
+            ):
+                with self.subTest(start_cwd=start_cwd, deny=command):
+                    self.assertEqual(
+                        self.host(command=command, login=self.protected_lock, cwd=start_cwd).action, "deny",
+                    )
+        self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(self.child, False)
+        for command in (f"cd {child} && git status", f"git -C {child} status"):
+            self.assertEqual(self.host(command=command, login=self.protected_lock, cwd=self.repo).action, "deny")
+
     def test_branch_git_checks_implicit_writes_in_registered_linked_worktree(self):
         def git(cwd, *args):
             subprocess.run(
