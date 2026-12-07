@@ -12,7 +12,11 @@ import signal
 import sys
 import time
 
-from .app_server import AppServer, RpcError
+from contracts.runner_contract import (
+    MODEL_CATALOG_RETRY_COOLDOWN_SEC, MODEL_CATALOG_TIMEOUT_SEC, SERVICE_TIER_FALLBACK_TTL_SEC,
+)
+
+from .app_server import AppServer, RpcError, RpcRejected
 from .home import inherited_effort, inherited_model, prepare_home, proxy_digest, write_private
 from .transport import SOCKET_NAME, new_socket_path, remove_socket
 from .turn import Turn, resolve_service_tier_candidates
@@ -21,8 +25,13 @@ from .wire import MESSAGE_LIMIT, STATE, PoolProtocolError, approval_payload, dec
 
 SessionHandler = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
 PoolListener = Callable[[SessionHandler], AbstractAsyncContextManager[dict[str, str]]]
-MODEL_CATALOG_TIMEOUT_SEC = 5.0
 MODEL_CATALOG_MAX_PAGES = 5
+
+
+def is_method_not_found_error(exc: RpcRejected) -> bool:
+    if isinstance(exc.error, dict) and exc.error.get("code") == -32601:
+        return True
+    return "unknown method" in str(exc).lower()
 
 
 def parse_model_catalog(entries: object) -> tuple[dict[str, frozenset[str]], str | None]:
@@ -113,7 +122,14 @@ class Pool:
         self.default_model = None
         self.catalog_default_model = None
         self.model_tiers: dict[str, frozenset[str]] = {}
-        self.unsupported_tiers: dict[str, set[str]] = {}
+        self.unsupported_tiers: dict[str, dict[str, float]] = {}
+        self.catalog_timeout_sec = MODEL_CATALOG_TIMEOUT_SEC
+        self.catalog_retry_cooldown_sec = MODEL_CATALOG_RETRY_COOLDOWN_SEC
+        self.fallback_ttl_sec = SERVICE_TIER_FALLBACK_TTL_SEC
+        self._catalog_lock = asyncio.Lock()
+        self._catalog_loaded = False
+        self._catalog_unsupported = False
+        self._last_catalog_attempt = 0.0
         self.turns = set()
         self.recent = {}
         self.token = secrets.token_urlsafe(32)
@@ -157,45 +173,99 @@ class Pool:
             with suppress(OSError):
                 await writer.wait_closed()
 
-    def _record_unsupported_tier(self, model_key: str, tier: str) -> None:
-        self.unsupported_tiers.setdefault(model_key, set()).add(tier)
+    def _record_unsupported_tier(self, model_key: str, tier: str, *, now: float | None = None) -> None:
+        current = time.monotonic() if now is None else now
+        self.unsupported_tiers.setdefault(model_key, {})[tier] = current + self.fallback_ttl_sec
+
+    def active_unsupported_tiers(self, *, now: float | None = None) -> dict[str, set[str]]:
+        current = time.monotonic() if now is None else now
+        active: dict[str, set[str]] = {}
+        expired_models: list[str] = []
+        for model_key, entries in self.unsupported_tiers.items():
+            live = {tier: expires for tier, expires in entries.items() if expires > current}
+            if live:
+                entries.clear()
+                entries.update(live)
+                active[model_key] = set(live)
+            else:
+                expired_models.append(model_key)
+        for model_key in expired_models:
+            self.unsupported_tiers.pop(model_key, None)
+        return active
+
+    async def _ensure_model_catalog(self) -> None:
+        if self._catalog_loaded or self._catalog_unsupported:
+            return
+        if self._last_catalog_attempt and (time.monotonic() - self._last_catalog_attempt) < self.catalog_retry_cooldown_sec:
+            return
+        await self._refresh_model_catalog()
 
     async def _refresh_model_catalog(self) -> None:
-        cursor = None
-        merged: dict[str, frozenset[str]] = {}
-        default_model = None
-        for _ in range(MODEL_CATALOG_MAX_PAGES):
-            params: dict[str, object] = {"includeHidden": True, "limit": 100}
-            if cursor:
-                params["cursor"] = cursor
-            try:
-                response = await self.app.call("model/list", params, timeout=MODEL_CATALOG_TIMEOUT_SEC)
-            except (RpcError, TimeoutError, OSError):
-                break
-            page_tiers, page_default = parse_model_catalog(response.get("data"))
-            merged.update(page_tiers)
-            if default_model is None and page_default is not None:
-                default_model = page_default
-            next_cursor = response.get("nextCursor")
-            if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
-                break
-            cursor = next_cursor
-        if merged:
-            self.model_tiers = merged
-        if default_model is not None:
-            self.catalog_default_model = default_model
+        async with self._catalog_lock:
+            if self._catalog_loaded or self._catalog_unsupported:
+                return
+            now = time.monotonic()
+            if self._last_catalog_attempt and (now - self._last_catalog_attempt) < self.catalog_retry_cooldown_sec:
+                return
+            self._last_catalog_attempt = now
+            deadline = now + self.catalog_timeout_sec
+            cursor = None
+            merged: dict[str, frozenset[str]] = {}
+            default_model = None
+            complete = True
+            for _ in range(MODEL_CATALOG_MAX_PAGES):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    complete = False
+                    break
+                params: dict[str, object] = {"includeHidden": True, "limit": 100}
+                if cursor:
+                    params["cursor"] = cursor
+                try:
+                    response = await self.app.call("model/list", params, timeout=remaining)
+                except RpcRejected as exc:
+                    if is_method_not_found_error(exc):
+                        self._catalog_unsupported = True
+                    complete = False
+                    break
+                except (RpcError, TimeoutError, OSError):
+                    complete = False
+                    break
+                page_tiers, page_default = parse_model_catalog(response.get("data"))
+                merged.update(page_tiers)
+                if default_model is None and page_default is not None:
+                    default_model = page_default
+                next_cursor = response.get("nextCursor")
+                if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
+                    break
+                cursor = next_cursor
+            if merged:
+                self.model_tiers = merged
+                # Clear transient cold-start fallback entries once catalog confirms capability.
+                for model_key, supported in merged.items():
+                    if model_key in self.unsupported_tiers:
+                        for tier in tuple(self.unsupported_tiers[model_key]):
+                            if tier in supported or (tier == "fast" and "priority" in supported):
+                                self.unsupported_tiers[model_key].pop(tier, None)
+                        if not self.unsupported_tiers[model_key]:
+                            self.unsupported_tiers.pop(model_key, None)
+                if complete:
+                    self._catalog_loaded = True
+            if default_model is not None:
+                self.catalog_default_model = default_model
 
     async def run_turn(self, request: dict, connection: TurnConnection) -> None:
         if self.stopping or request.get("identity") != self.identity:
             await connection.send({"status": 75, "reason": "pool_draining"})
             return
+        await self._ensure_model_catalog()
         turn_request = request["turn"]
         effective_model = turn_request.get("model") or self.default_model or self.catalog_default_model
         tier_candidates = resolve_service_tier_candidates(
             turn_request.get("service_tier"),
             effective_model,
             self.model_tiers,
-            self.unsupported_tiers,
+            self.active_unsupported_tiers(),
         )
         turn = Turn(
             self.app,
