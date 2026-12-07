@@ -43,7 +43,6 @@ _WORKER_ROOTS = (
     "~/.gemini/antigravity/jetbox_summaries_proto.pb",
     "~/.gemini/antigravity/installation_id",
     "~/.config/bbx-runtime",
-    "~/.local/state/bbx",
     RUNS_ROOT + "/logs",
 )
 

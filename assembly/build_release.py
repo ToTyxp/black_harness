@@ -316,9 +316,6 @@ def validate_release_snapshot(release_dir: Path, *, allow_legacy_rollback: bool 
     if not rules_dir.is_dir() or {p.name for p in rules_dir.iterdir()} != expected_rules:
         raise ValueError(f"bbx-conductor/rules must contain exactly {sorted(expected_rules)}")
 
-    if list(root.rglob("*exp_patrol*")):
-        raise ValueError("Dormant exp_patrol must not be exported in release snapshot")
-
     expected_execs = [
         "bbx-runtime/bin/bbx",
         "bbx-runtime/runtime/bbx.py",

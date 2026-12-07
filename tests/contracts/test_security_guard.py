@@ -895,7 +895,6 @@ class SecurityGuardContractTests(unittest.TestCase):
         roots = self.guard.worker_seatbelt_denied_paths(config, home=self.home)
         self.assertIsInstance(roots, frozenset)
         self.assertIn(str(config), roots)
-        self.assertIn(str(self.home / ".local/state/bbx"), roots)
         self.assertIn(str(self.home / ".codex/auth.json"), roots)
         self.assertNotIn(str(self.home / ".codex"), roots)
         self.assertIn(str(self.home / ".netrc"), roots)

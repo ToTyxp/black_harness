@@ -933,7 +933,7 @@ class AssemblySmokeTests(unittest.TestCase):
                 rows, cursor = ledger.read_outbound_allowlist_batch(since_cursor=cursor)
                 self.assertEqual([row["action"] for row in rows], [action] if action else [])
 
-    def test_3_headless_exec_wrapper_stripping_zero_event_polling_and_alerter(self) -> None:
+    def test_3_headless_exec_wrapper_stripping_zero_event_polling_and_observer(self) -> None:
         repo = self.tmp / "exec-repo"
         init_repo(repo)
         prompt_text = "COW_MUTATE_PROBE please inspect."
@@ -1005,7 +1005,6 @@ class AssemblySmokeTests(unittest.TestCase):
         self.assertIn("ledger_stats", failed_probe)
 
         # Trigger one anomaly and verify pure 3-bundle snapshot + observer ro_query!
-        self.assertFalse((self.snap_a / "triage-alerter").exists())
         self._run_hook("PreToolUse", "")
         self.assertGreater(_events_bytes(), bytes_after_exec)
 

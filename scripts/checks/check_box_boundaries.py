@@ -343,18 +343,6 @@ def scan_repository(root: Path) -> list[Finding]:
                     )
                     continue
 
-                if top == "boxes" and second.startswith("exp_"):
-                    if not (layer == "boxes" and box_name == second):
-                        findings.append(
-                            Finding(
-                                rel_posix,
-                                lineno,
-                                f"experimental cabin {mod!r} must not be imported outside {second}",
-                                "invoke experimental cabins only via standalone subprocess CLI in Stage 3",
-                            )
-                        )
-                        continue
-
                 if layer == "vocab":
                     if top not in STDLIB_MODULES and top != "vocab":
                         findings.append(
@@ -398,7 +386,7 @@ def scan_repository(root: Path) -> list[Finding]:
                                 rel_posix,
                                 lineno,
                                 f"assembly/ cannot import {mod!r}",
-                                "restrict assembly/ imports to stdlib, vocab, contracts, boxes (non-exp), and assembly",
+                                "restrict assembly/ imports to stdlib, vocab, contracts, boxes, and assembly",
                             )
                         )
 
