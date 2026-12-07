@@ -10,16 +10,36 @@ AuthKind = Literal["coordinator", "locked", "untrusted"]
 SubagentRole = Literal["worker", "reviewer", "squad_lead"]
 VerdictAction = Literal["allow", "abstain", "deny", "ask", "force_ask"]
 
-# Injected by assembly/ so security_guard validates (repo, run_id, slice_id, worktree) without importing worktree_occ.
+# Compatibility for the package export and callers that still use slice bindings.
 SliceBindingLookup = Callable[[Path, str, str, Path], bool]
 
 
 @dataclass(frozen=True)
 class SubagentLock:
     role: SubagentRole
-    task: str
-    wt: str
+    task: str = ""
+    wt: str = ""
     repo: str = ""
+    branch: str = ""
+    protect: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class BranchWorktreeStatus:
+    child_wt: Path
+    registered: bool
+
+
+class BranchBindingLookup(Protocol):
+    def resolve_child_worktree(self, repo: Path, branch: str) -> Optional[BranchWorktreeStatus]: ...
+
+    def run_matches_branch(
+        self,
+        repo: Path,
+        run_id: str,
+        branch: str,
+        required_protect: Tuple[str, ...] = (),
+    ) -> bool: ...
 
 
 @dataclass(frozen=True)
@@ -81,8 +101,10 @@ class SecurityGuardPort(Protocol):
         self,
         req: HostToolRequest,
         *,
-        slice_lookup: Optional[SliceBindingLookup] = None,
+        branch_binding: Optional[BranchBindingLookup] = None,
     ) -> GuardVerdict: ...
+
+    def validate_verify_command(self, command: str, cwd: str) -> Optional[str]: ...
 
     def classify_bbx_command(self, command: str, cwd: str) -> Optional[ExtractedBbxCommand]: ...
 

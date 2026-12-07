@@ -350,7 +350,7 @@ def validate_bbx_subcommand_options(
             if not options.get("--verify-cmd", "").strip():
                 return "work --intent requires --verify-cmd"
         else:
-            for flag in ("--race", *_STRING_LIST_OPTIONS):
+            for flag in ("--race", "--allow", "--context-refs"):
                 if flag in options:
                     return f"work {flag} requires --intent and conflicts with --slices or --slices-file"
     elif subcommand == "status":

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, Tuple
 
 from vocab import BranchRef, CommitOid
+from .guard_contract import BranchWorktreeStatus
 from .runner_contract import TurnRequest, TurnResult
 
 # Three-tier lock hierarchy under <common_git>/bbx/ (resolved via git rev-parse --git-common-dir):
@@ -181,12 +182,14 @@ class WorktreeOccPort(Protocol):
         slice_id: Optional[str] = None,
     ) -> Mapping[str, Any]: ...
 
-    def matches_slice_worktree(
+    def resolve_child_worktree(self, repo: Path, branch: str) -> Optional[BranchWorktreeStatus]: ...
+
+    def run_matches_branch(
         self,
         repo: Path,
         run_id: str,
-        slice_id: str,
-        worktree: Path,
+        branch: str,
+        required_protect: Tuple[str, ...] = (),
     ) -> bool: ...
 
     def gc(self, repo: Path, *, apply: bool = False) -> Mapping[str, Any]: ...
