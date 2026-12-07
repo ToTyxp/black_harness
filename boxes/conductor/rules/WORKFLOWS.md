@@ -30,7 +30,7 @@ description: BBX 隔离编队、异常恢复、验测交付与审查手册。
 
 多波次派工始终传同一个交付分支 `feat/<slug>`。待本波合流后，从该分支的新 HEAD 派下一波，中途禁止 `merge-main`。
 
-用运行时返回的 `run_id` 和切片标识跟踪交付。运行时检查 `git_fence`，在不含 `.git/info/exclude` 与未追踪本地配置（如 `.env.local`）的独立临时检出副本执行冻结的 `verify_cmd`，通过后自动落票；编写 `verify_cmd` 时优先使用聚焦且离线可复现的检查命令。
+用运行时返回的 `run_id` 和切片标识跟踪交付。运行时检查 `git_fence`，在不含 `.git/info/exclude` 与未追踪本地配置（如 `.env.local`）的独立临时检出副本执行冻结的 `verify_cmd`，通过后自动落票；编写 `verify_cmd` 时优先使用聚焦且离线可复现的检查命令，构建型或 JS/TS 仓库应把工具链路径、离线依赖安装、工作区包构建与测试写进同一条脱离未追踪本地配置的配方。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx work <repo> --branch feat/<slug> --intent "<intent>" --verify-cmd "<verify_cmd>" --agy-session <cid>
@@ -80,10 +80,10 @@ AGY 亲自核对交付分支自基线起的最终 `git diff`，核对变更范�
 
 规约缺项、陌生模块需要探路、异常中断或交付失败时，可唤起 [bbx-squad-lead](../agents/bbx-squad-lead.md)。首行填 `[SUBAGENT_LOCK role=squad_lead task=<slice_id> wt=<wt_real> repo=<repo_real>]`，附批次、失败原因和影响取舍的用户原话。
 
-- **`bbx_run`**。启动待运行切片或用 `continue=true` 恢复绑定会话。可用 `findings` 传失败证据和修正要求。将 `auto_stage` 设为 `true`，通过验测后自动落票。
+- **`bbx_run`**。启动待运行切片或用 `continue=true` 恢复绑定会话。可用 `findings` 传失败证据和修正要求。将 `auto_stage` 设为 `true`，通过验测后自动落票。遇 `CLONE_DIRTY` 时先看回执中的 `dirty_paths`，用 `continue=true` 交原工兵清理未忽略文件。
 - **`bbx_land_batch`**。记录交付分支基线，同批切片取得 `staged_oid` 后对待合流批次设置 `handoff=true`。AGY 可在 `child_wt` 修正薄接口接线。涉及切片语义的冲突用 `bbx_run` 的 `rebase_target=true` 和 `auto_stage=true` 交回原热会话，以当前交付分支为基准修正并复验，再完成合流。
 - **`bbx_update_spec`**。主控提交最小 JSON 补丁补齐规约，并让切片按更新后的状态续跑或复验。
-- **`bbx_reverify`**。候选提交未变且只修正验测命令或清理脏树时，优先复验。设置 `auto_stage=true` 可在通过后自动落票，也可恢复 `pending_stage`。
+- **`bbx_reverify`**。候选提交未变且只修正 `verify_cmd`（任务意图、验收与写入范围未变，含最近真实工兵回合已过 `git_fence` 提交但因验测环境返回 `blocked` 的切片）或清理脏树时，优先复验，避免额外工兵回合。设置 `auto_stage=true` 可在通过后自动落票，也可恢复 `pending_stage`。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx run <repo> <run_id> <slice_id> --continue --auto-stage
@@ -95,7 +95,7 @@ AGY 亲自核对交付分支自基线起的最终 `git diff`，核对变更范�
 
 ## CLI 专用恢复与清理
 
-切片提交历史越界时用 `recast` 重铸，随后按状态续跑。用 `gc` 查看可回收的工作树和引用，确认清单后加 `--apply` 执行清理。
+切片提交历史越界或工作树元数据损坏（如 `WORKER_GIT_DENY`）时用 `recast` 归档坏目录并从可信基线重铸，随后按状态续跑；严禁主控手删 `.task-tmp/` 或在 `child_wt` 手工 `cherry-pick` 未落票提交。用 `gc` 查看可回收的工作树和引用，确认清单后加 `--apply` 执行清理。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx recast <repo> <run_id> <slice_id> --reason "<reason>"
