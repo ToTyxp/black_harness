@@ -16,7 +16,7 @@ from vocab.ids import parse_run_id, parse_slice_id
 
 from .bbx_command import BbxInvocation, parse_invocation
 from .command_policy import ASK_BBX, inspect_shell
-from .policy import ProtectedPaths, absolute, authenticate, contained, path_forms
+from .policy import SLICE_WORKTREE_WRITE_DENY, ProtectedPaths, absolute, authenticate, contained, path_forms
 from .shell_guard import split_commands
 
 
@@ -140,8 +140,12 @@ def _command_verdict(
         if any(protected.touches(absolute(path, cwd, protected.home)) for path in operands if path):
             return "deny", "BBX command touches a protected path."
         output = command.options.get("--out")
-        if output is not None and protected.touches(absolute(output, cwd, protected.home), include_ancestors=True):
-            return "deny", "BBX output touches a protected path."
+        if output is not None:
+            output_path = absolute(output, cwd, protected.home)
+            if protected.touches(output_path, include_ancestors=True):
+                return "deny", "BBX output touches a protected path."
+            if protected.touches_slice_worktree(output_path):
+                return "deny", SLICE_WORKTREE_WRITE_DENY
         subcommand = command.subcommand
         repo = absolute(invocation.repo_operand, cwd, protected.home) if invocation.repo_operand else None
         if reason := _bbx_payload_denial(subcommand, repo, _inline_cli_args(command.options), cwd, protected):
@@ -172,11 +176,14 @@ def _mcp_verdict(
     subcommand: str, args: Mapping, cwd: str, protected: ProtectedPaths, identity: SessionIdentity,
 ) -> GuardVerdict:
     mcp_args_to_cli_argv(subcommand, args)
+    operands = extract_mcp_host_path_access(subcommand, args)
     if protected.touches(cwd) or any(
         protected.touches(path, include_ancestors=is_write)
-        for path, is_write in extract_mcp_host_path_access(subcommand, args)
+        for path, is_write in operands
     ):
         return GuardVerdict("deny", "BBX MCP operation touches a protected path.", identity)
+    if any(is_write and protected.touches_slice_worktree(path) for path, is_write in operands):
+        return GuardVerdict("deny", SLICE_WORKTREE_WRITE_DENY, identity)
     if reason := _bbx_payload_denial(subcommand, args.get("repo"), args, cwd, protected):
         return GuardVerdict("deny", reason, identity)
     if subcommand in ASK_BBX:
@@ -218,6 +225,8 @@ def evaluate_host_tool(req: HostToolRequest, *, slice_lookup: SliceBindingLookup
             protected.touches(path, include_ancestors=writes) for path in targets
         ):
             return GuardVerdict("deny", "Tool touches a protected path.", identity)
+        if writes and any(protected.touches_slice_worktree(path) for path in targets or [cwd]):
+            return GuardVerdict("deny", SLICE_WORKTREE_WRITE_DENY, identity)
         lock = identity.lock
         if lock is not None and writes:
             if (

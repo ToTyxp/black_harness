@@ -8,7 +8,7 @@ import os
 import re
 
 from .bbx_command import BBX_NAMES, bbx_words
-from .policy import ProtectedPaths, absolute, contained
+from .policy import SLICE_WORKTREE_WRITE_DENY, ProtectedPaths, absolute, contained
 from .shell_guard import (
     SHELL_EVAL, SHELLS, ShellCommand, git_invocation, path_candidates, split_commands, visible_execution,
 )
@@ -23,7 +23,12 @@ _WRITE_COMMANDS = _REMOVAL | frozenset({
     "install", "patch", "ed", "ex",
 })
 _GIT_READ = frozenset({"status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "cat-file"})
+_SLICE_READONLY_PROGRAMS = frozenset({
+    "ls", "cat", "head", "tail", "wc", "stat", "file", "find", "rg", "grep", "pwd", "echo", "printf",
+    "realpath", "readlink", "test", "[", "true", "false",
+})
 _GIT_SAFE_OPTIONS = frozenset({"--no-pager", "--literal-pathspecs", "--no-optional-locks"})
+_GIT_LOCATION_OPTIONS = frozenset({"--git-dir", "--work-tree"})
 _GIT_EXEC_OPTIONS = frozenset({"--ext-diff", "--textconv", "--output", "--exec", "--exec-path"})
 _GIT_FORCE_ASK_SUBCOMMANDS = frozenset({
     "merge", "pull", "rebase", "cherry-pick", "reset", "update-ref", "read-tree", "am",
@@ -200,7 +205,8 @@ def _path_denial(
 
 def _git_cwd(
     options: tuple[str, ...], cwd: str, paths: ProtectedPaths, boundary: str, worker: bool, readonly: bool,
-) -> str:
+) -> tuple[str, bool]:
+    safe_options = True
     flags = iter(options)
     for option in flags:
         if option == "-C":
@@ -210,11 +216,12 @@ def _git_cwd(
                 if reason := _path_denial(cwd, paths, boundary, worker):
                     raise ValueError(reason)
         elif option not in _GIT_SAFE_OPTIONS:
+            safe_options &= option.partition("=")[0] in _GIT_LOCATION_OPTIONS
             if worker and readonly:
                 raise ValueError("Git global option is outside the read-only policy.")
-            if option in ("-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"):
+            if option in _GIT_LOCATION_OPTIONS | {"-c", "--namespace", "--config-env", "--super-prefix"}:
                 next(flags, None)
-    return cwd
+    return cwd, safe_options
 
 
 def _writes_files(program: str, args: tuple[str, ...], git_subcommand: str) -> bool:
@@ -232,6 +239,57 @@ def _writes_files(program: str, args: tuple[str, ...], git_subcommand: str) -> b
     return False
 
 
+def _slice_readonly(
+    program: str, args: tuple[str, ...], writes: bool,
+    git_subcommand: str, git_args: tuple[str, ...], safe_git_options: bool,
+) -> bool:
+    if program == "git":
+        if not safe_git_options or _git_external_option(git_args):
+            return False
+        if git_subcommand == "clean":
+            return not _is_destructive_git("clean", git_args) and not any(
+                option in {"-f", "--force", "-i", "--interactive"}
+                for option, _ in _scan_git_args("clean", git_args)
+            )
+        return git_subcommand in _GIT_READ
+    return program in _SLICE_READONLY_PROGRAMS and not writes and not (
+        program == "rg" and _flag_present(args, _RG_EXEC_OPTIONS)
+    )
+
+
+def _copy_targets(args: tuple[str, ...], cwd: str, paths: ProtectedPaths) -> Iterator[str]:
+    operands = []
+    target_dir = ""
+    words = iter(args)
+    for word in words:
+        if word == "--":
+            operands.extend(words)
+            break
+        if word.startswith("--"):
+            option, attached, value = word.partition("=")
+            if len(option) > 2 and "--target-directory".startswith(option):
+                target_dir = value if attached else next(words, "")
+            elif len(option) >= 4 and "--suffix".startswith(option) and not attached:
+                next(words, None)
+        elif word.startswith("-") and word != "-":
+            for index, flag in enumerate(word[1:], start=2):
+                if flag in "tS":
+                    value = word[index:] or next(words, "")
+                    if flag == "t":
+                        target_dir = value
+                    break
+        else:
+            operands.append(word)
+    if not target_dir and len(operands) < 2:
+        return
+    target = target_dir or operands.pop()
+    for destination in path_candidates(target, cwd, paths.home):
+        yield destination
+        if target_dir or os.path.isdir(destination):
+            for source in operands:
+                yield os.path.join(destination, os.path.basename(source.rstrip(os.sep)))
+
+
 def _check_segment(
     segment: ShellCommand,
     cwd: str,
@@ -240,13 +298,14 @@ def _check_segment(
     worker: bool,
     readonly: bool,
     depth: int,
-) -> tuple[CommandCheck, str]:
+) -> tuple[CommandCheck, tuple[str, ...]]:
+    here = (cwd,)
     words, directories = visible_execution(segment)
     command_cwd = cwd
     for directory in directories:
         command_cwd = absolute(os.path.expandvars(directory), command_cwd, paths.home)
         if reason := _path_denial(command_cwd, paths, boundary, worker):
-            return CommandCheck(reason), cwd
+            return CommandCheck(reason), here
     program = _program(words[0], command_cwd, paths) if words else ""
     args = words[1:]
     git_subcommand, git_args, git_options = git_invocation(args) if program == "git" else ("", (), ())
@@ -265,12 +324,24 @@ def _check_segment(
         or bbx_subcommand == "gc" and "--apply" in script[2:]
     )
     try:
-        git_cwd = _git_cwd(git_options, command_cwd, paths, boundary, worker, readonly)
+        git_cwd, safe_git_options = _git_cwd(git_options, command_cwd, paths, boundary, worker, readonly)
     except ValueError as exc:
-        return CommandCheck(str(exc)), cwd
+        return CommandCheck(str(exc)), here
     if reason := _path_denial(cwd, paths, boundary, worker):
-        return CommandCheck(reason), cwd
+        return CommandCheck(reason), here
     writes = _writes_files(program, git_args if program == "git" else args, git_subcommand)
+    nested_shell = program in SHELLS and len(args) >= 2 and SHELL_EVAL.fullmatch(args[0])
+    slice_write = (
+        not worker and paths.protect_slice_worktrees and program and program not in {"cd", "cp"}
+        and not (nested_shell and depth < 3)
+        and not _slice_readonly(program, args, writes, git_subcommand, git_args, safe_git_options)
+    )
+    if slice_write and paths.touches_slice_worktree(git_cwd, patterns=True):
+        return CommandCheck(SLICE_WORKTREE_WRITE_DENY), here
+    if not worker and paths.protect_slice_worktrees and program == "cp" and any(
+        paths.touches_slice_worktree(target, patterns=True) for target in _copy_targets(args, command_cwd, paths)
+    ):
+        return CommandCheck(SLICE_WORKTREE_WRITE_DENY), here
     for index, word in enumerate(segment.words):
         # Git's subcommand operands use its own working directory. Shell redirects use the shell cwd.
         base = git_cwd if git_subcommand and index >= len(segment.words) - len(git_args) else command_cwd
@@ -278,17 +349,20 @@ def _check_segment(
             base = cwd
         for path in path_candidates(word, base, paths.home):
             if reason := _path_denial(path, paths, boundary, worker, write=writes, patterns=True):
-                return CommandCheck(reason), cwd
+                return CommandCheck(reason), here
+            if slice_write and paths.touches_slice_worktree(path, patterns=True):
+                return CommandCheck(SLICE_WORKTREE_WRITE_DENY), here
     for operator, word in segment.redirects:
         if readonly and (">" in operator or not word):
-            return CommandCheck("Read-only approvals cannot redirect output."), cwd
+            return CommandCheck("Read-only approvals cannot redirect output."), here
         for path in path_candidates(word, cwd, paths.home):
             if reason := _path_denial(path, paths, boundary, worker, write=">" in operator, patterns=True):
-                return CommandCheck(reason), cwd
-    nested_shell = program in SHELLS and len(args) >= 2 and SHELL_EVAL.fullmatch(args[0])
+                return CommandCheck(reason), here
+            if not worker and ">" in operator and paths.touches_slice_worktree(path, patterns=True):
+                return CommandCheck(SLICE_WORKTREE_WRITE_DENY), here
     if nested_shell and depth >= 3:
         if worker:
-            return CommandCheck("Nested shell evaluation exceeds inspection depth."), cwd
+            return CommandCheck("Nested shell evaluation exceeds inspection depth."), here
         confirmation = True
     elif nested_shell:
         nested = inspect_shell(
@@ -296,19 +370,19 @@ def _check_segment(
             boundary=boundary, worker=worker, readonly=readonly, depth=depth + 1,
         )
         if nested.denied:
-            return nested, cwd
+            return nested, here
         confirmation |= nested.confirm
         ask |= nested.ask
     if worker:
         if confirmation or ask or bbx:
-            return CommandCheck("This command requires the coordinator or a direct, bound BBX invocation."), cwd
+            return CommandCheck("This command requires the coordinator or a direct, bound BBX invocation."), here
         if program in _REMOVAL:
             root = boundary or paths.checkout
             operands = args[args.index("--") + 1:] if "--" in args else tuple(arg for arg in args if not arg.startswith("-"))
             for operand in operands:
                 target = absolute(operand, command_cwd, paths.home)
                 if not contained(target, root) or os.path.realpath(target) == os.path.realpath(root):
-                    return CommandCheck("Removal must target a child of the checkout."), cwd
+                    return CommandCheck("Removal must target a child of the checkout."), here
         if readonly and (
             not segment.literal
             or segment.separator not in _CONTROL
@@ -319,18 +393,24 @@ def _check_segment(
             or program in (".", "eval", "source")
             or program == "rg" and _flag_present(args, _RG_EXEC_OPTIONS)
         ):
-            return CommandCheck("Read-only approvals disallow write operations or unverifiable shell syntax."), cwd
+            return CommandCheck("Read-only approvals disallow write operations or unverifiable shell syntax."), here
     result = CommandCheck(confirm=confirmation, ask=ask and not confirmation)
     if program == "cd":
         operands = args[1:] if args[:1] == ("--",) else args
         if not segment.literal or len(operands) > 1 or (operands and operands[0].startswith("-")):
             if boundary or readonly:
-                return CommandCheck("Working directory cannot be determined."), cwd
-            return result, cwd
+                return CommandCheck("Working directory cannot be determined."), here
+            slice_destinations = tuple(
+                candidate for operand in operands if not operand.startswith("-")
+                for candidate in path_candidates(operand, command_cwd, paths.home)
+                if paths.touches_slice_worktree(candidate, patterns=True)
+            )
+            return result, here + slice_destinations
         cwd = absolute(operands[0] if operands else "~", command_cwd, paths.home)
         if reason := _path_denial(cwd, paths, boundary, worker):
-            return CommandCheck(reason), cwd
-    return result, cwd
+            return CommandCheck(reason), here
+        return result, (cwd,)
+    return result, here
 
 
 def inspect_shell(
@@ -351,12 +431,12 @@ def inspect_shell(
     for segment in segments:
         destinations: set[str] = set()
         for location in locations:
-            check, destination = _check_segment(segment, location, paths, boundary, worker, readonly, depth)
+            check, possible_cwds = _check_segment(segment, location, paths, boundary, worker, readonly, depth)
             if check.denied:
                 return check
             confirm |= check.confirm
             ask |= check.ask
-            destinations.add(destination)
+            destinations.update(possible_cwds)
         locations = destinations if direct_chain else locations | destinations
         if len(locations) > 32:
             return CommandCheck("Too many possible command working directories.")

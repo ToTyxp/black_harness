@@ -12,9 +12,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 from boxes.security_guard import CODEX_SENSITIVE_PATHS, CREDENTIAL_ROOTS, RELEASE_RULE_FILES, SecurityGuard
+from boxes.security_guard.policy import SLICE_WORKTREE_WRITE_DENY
 from contracts.cli_contract import mcp_args_to_cli_argv, mcp_tool_name
 from contracts.guard_contract import HostToolRequest, RpcApprovalRequest, SecurityGuardPort, SubagentLock
 from vocab.errors import BbxError
+from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX
 
 
 class SecurityGuardContractTests(unittest.TestCase):
@@ -25,7 +27,10 @@ class SecurityGuardContractTests(unittest.TestCase):
         self.home = self.root / "home"
         self.entry = self.home / ".gemini/config/plugins/bbx-runtime/bin/bbx"
         self.outside = self.root / "wt-other"
-        for directory in (self.wt, self.repo, self.entry.parent, self.outside):
+        self.worktrees = self.root / (WORKTREE_ROOT_PREFIX + "repo")
+        self.slice = self.worktrees / "run-1/wt-security"
+        self.child = self.worktrees / CHILD_WORKTREES_DIR / "feature-1234"
+        for directory in (self.wt, self.repo, self.entry.parent, self.outside, self.slice / ".task-tmp", self.child):
             directory.mkdir(parents=True)
         self.entry.write_text("#!/bin/sh\n", encoding="utf-8")
         self.entry.chmod(0o700)
@@ -342,6 +347,125 @@ class SecurityGuardContractTests(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.host(command=command).action, "abstain")
+
+    def test_coordinator_shell_keeps_slice_worktrees_readonly(self):
+        slice_path = shlex.quote(str(self.slice))
+        worktree_glob = str(self.slice.parent / "wt-*")
+        root_glob = str(self.root / (WORKTREE_ROOT_PREFIX + "*"))
+        child_glob = str(self.child.parent / "*")
+        (self.wt / "slice-link").symlink_to(self.slice, target_is_directory=True)
+        (self.outside / "report").symlink_to(self.slice / "report")
+        for command, cwd in (
+            (f"rm -rf {slice_path}/.task-tmp", self.wt),
+            (f"rm -rf {worktree_glob}/.task-*", self.wt),
+            (f"rm -rf {slice_path}", self.wt),
+            (f"rm -rf {root_glob}", self.wt),
+            (f"rm -rf {child_glob}", self.wt),
+            (f"rmdir {self.child.parent}", self.wt),
+            ("rm -rf slice-link/.task-tmp", self.wt),
+            ("cd slice-l* && cp /source report", self.wt),
+            (f"cd {worktree_glob} && rm -rf .task-tmp", self.wt),
+            (f"cd -P {worktree_glob} && rm -rf .task-tmp", self.wt),
+            (f"cd {worktree_glob} || true; npm ci", self.wt),
+            (f"sh -c 'cd {worktree_glob} && touch output'", self.wt),
+            ("pnpm install", self.slice),
+            ("npm ci", self.slice),
+            ("cargo build", self.slice),
+            ("python3 -c 'print(1)'", self.slice),
+            (f"pnpm --dir {slice_path} install", self.wt),
+            (f"env -C {slice_path} cargo build", self.wt),
+            ("git clean -ffdx", self.slice),
+            ("git clean -ndxf", self.slice),
+            ("git clean --dry-run --force", self.slice),
+            ("git clean -e -n", self.slice),
+            ("git commit -m ready", self.slice),
+            (f"git -C {worktree_glob} commit -m ready", self.wt),
+            (f"git --work-tree={slice_path} commit -m ready", self.wt),
+            ("git diff --output report", self.slice),
+            (f"cp report {slice_path}/report", self.wt),
+            (f"cp -t {slice_path} report", self.wt),
+            (f"cp --target-directory={slice_path} report", self.wt),
+            (f"cp --target-dir={slice_path} report", self.wt),
+            (f"cp report {self.outside}/", self.wt),
+            (f"mv {slice_path}/file ./file", self.wt),
+            (f"mv ./file {slice_path}/file", self.wt),
+            (f"printf report > {slice_path}/report", self.wt),
+            ("printf report >> report", self.slice),
+            ("find . -delete", self.slice),
+            ("rg --pre filter text", self.slice),
+        ):
+            with self.subTest(command=command, cwd=cwd):
+                verdict = self.host(command=command, cwd=cwd)
+                self.assertEqual((verdict.action, verdict.reason), ("deny", SLICE_WORKTREE_WRITE_DENY))
+
+    def test_coordinator_shell_allows_slice_reads_and_child_writes(self):
+        for command, cwd in (
+            ("ls .task-tmp", self.slice),
+            ("find . -name '*.py' | head", self.slice),
+            ("rg --files", self.slice),
+            ("git clean -ndx", self.slice),
+            ("git clean --dry-r -e -f", self.slice),
+            (f"git -C {self.slice.parent}/wt-* status", self.wt),
+            ("git --git-dir=.task-tmp/step-repo.git --work-tree=. status", self.slice),
+            (f"cd {self.slice.parent}/wt-* && git clean -ndx", self.wt),
+            (f"cp {self.slice}/report ./report", self.wt),
+            (f"cp -t {self.wt} report", self.slice),
+            (f"cat report > {self.wt}/report", self.slice),
+            (f"cat < {self.slice}/report > ./report", self.wt),
+            (f"sh -c 'cat {self.slice}/report > report'", self.wt),
+            ("rm -rf .task-tmp", self.child),
+            ("pnpm install", self.child),
+            ("git commit -m ready", self.child),
+            (f"cp {self.slice}/report {self.child}/report", self.wt),
+            ("python3 -B -m unittest", self.child),
+        ):
+            with self.subTest(command=command, cwd=cwd):
+                self.assertEqual(self.host(command=command, cwd=cwd).action, "abstain")
+        self.assertEqual(self.host(command="git clean -ffdx", cwd=self.child).action, "force_ask")
+
+    def test_coordinator_file_tools_and_bbx_outputs_respect_slice_boundary(self):
+        prompt = str(self.slice / "prompt.md")
+        for tool in ("write_file", "edit_file", "delete_file", "replace_file_content"):
+            for args, cwd in (({"FilePath": prompt}, self.repo), ({}, self.slice)):
+                with self.subTest(tool=tool, args=args, cwd=cwd):
+                    verdict = self.host(tool, args=args, cwd=cwd)
+                    self.assertEqual((verdict.action, verdict.reason), ("deny", SLICE_WORKTREE_WRITE_DENY))
+        self.assertEqual(self.host("read_file", args={"path": prompt}).action, "allow")
+        self.assertEqual(self.host("edit_file", args={"path": str(self.child / "prompt.md")}).action, "allow")
+
+        repo = str(self.slice)
+        cli = ("exec", repo, "--prompt", prompt)
+        args = {"repo": repo, "prompt": prompt}
+        for output, action, reason in (
+            (None, "allow", ""),
+            (str(self.slice / "out.json"), "deny", SLICE_WORKTREE_WRITE_DENY),
+            (str(self.child / "out.json"), "allow", ""),
+        ):
+            tail = () if output is None else ("--out", output)
+            verdict = self.host(command=self.bbx(*cli, *tail))
+            self.assertEqual((verdict.action, verdict.reason), (action, reason))
+            payload = args if output is None else {**args, "out": output}
+            for tool, tool_args in self.mcp_calls("exec", payload):
+                with self.subTest(tool=tool, output=output):
+                    verdict = self.host(tool, args=tool_args)
+                    self.assertEqual((verdict.action, verdict.reason), (action, reason))
+        verdict = self.host(command=self.bbx(*cli, "--out", "out.json"), cwd=self.slice)
+        self.assertEqual((verdict.action, verdict.reason), ("deny", SLICE_WORKTREE_WRITE_DENY))
+
+    def test_slice_worker_approvals_and_bound_bbx_remain_available(self):
+        request = RpcApprovalRequest(
+            "item/commandExecution/requestApproval", {"command": "rm -rf .task-tmp/build"},
+            cwd=str(self.slice), repo=str(self.repo), readonly=False,
+        )
+        self.assertTrue(self.guard.evaluate_rpc_approval(request).accept)
+        lock = f'[SUBAGENT_LOCK role=squad_lead task=security wt="{self.slice}" repo="{self.repo}"]'
+        for subcommand in ("run", "reverify", "recast"):
+            with self.subTest(subcommand=subcommand):
+                lookup = Mock(return_value=True)
+                command = self.bbx(subcommand, str(self.repo), "run-1", "security")
+                self.assertEqual(self.host(command=command, login=lock, cwd=self.slice, lookup=lookup).action, "allow")
+                lookup.assert_called_once_with(self.repo, "run-1", "security", self.slice)
+                self.assertEqual(self.host(command=command, cwd=self.slice).action, "allow")
 
     def test_worker_local_git_and_untrusted_boundaries(self):
         for command in (

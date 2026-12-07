@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
+from glob import has_magic, iglob
 import json
 import os
 from pathlib import Path
@@ -13,11 +14,15 @@ from typing import cast
 
 from contracts.guard_contract import HostToolRequest, SessionIdentity, SubagentLock, SubagentRole
 from vocab.errors import BbxError
-from vocab.ids import parse_slice_id
+from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_slice_id
 
 CREDENTIAL_ROOTS = ("~/.ssh", "~/.aws", "~/.netrc")
 CODEX_SENSITIVE_PATHS = ("~/.codex/.env", "~/.codex/config.toml", "~/.codex/proxy-switcher-backups")
 WORKER_READONLY_ROOTS = ("~/.gemini/antigravity/brain",)
+SLICE_WORKTREE_WRITE_DENY = (
+    "BBX slice worktrees are read-only for the coordinator. "
+    "Use bbx run, bbx recast, or bbx gc, and edit only child_wt (children/)."
+)
 
 _CREDENTIAL_NAMES = frozenset({"auth.json", ".netrc"})
 RUNS_ROOT = "~/.gemini-codex-runs"
@@ -204,6 +209,7 @@ class ProtectedPaths:
     roots: frozenset[str]
     checkout: str = ""
     readonly_roots: frozenset[str] = frozenset()
+    protect_slice_worktrees: bool = False
 
     @classmethod
     def for_host(cls, home: Path, *, coordinator: bool) -> ProtectedPaths:
@@ -212,12 +218,40 @@ class ProtectedPaths:
                 form for path in (*CREDENTIAL_ROOTS, *CODEX_SENSITIVE_PATHS)
                 for form in path_forms(expand_path(path, home))
             )
-            return cls(home, roots)
+            return cls(home, roots, protect_slice_worktrees=True)
         roots = worker_seatbelt_denied_paths(home=home)
         return cls(home, roots, readonly_roots=worker_readonly_paths(home))
 
     def is_readonly_allowed(self, raw: str) -> bool:
         return any(contained(expand_path(raw, self.home), root) for root in self.readonly_roots)
+
+    def touches_slice_worktree(self, raw: str, *, patterns: bool = False) -> bool:
+        if not self.protect_slice_worktrees:
+            return False
+        candidates = path_forms(raw) | _parent_hops(raw) | _link_hops(raw)
+        if any(self._is_slice_path(path, patterns=patterns) for path in candidates):
+            return True
+        if not patterns or not has_magic(raw):
+            return False
+        # Resolve globbed aliases even when an output below them does not exist yet.
+        target = Path(raw)
+        pattern = target
+        while not has_magic(pattern.name):
+            pattern = pattern.parent
+        tail = target.relative_to(pattern)
+        return any(self.touches_slice_worktree(str(Path(match) / tail)) for match in iglob(str(pattern)))
+
+    @staticmethod
+    def _is_slice_path(path: str, *, patterns: bool) -> bool:
+        parts = path.casefold().split(os.sep)
+        for index, part in enumerate(parts):
+            if part.startswith(WORKTREE_ROOT_PREFIX) or (
+                patterns and part.startswith(".") and fnmatchcase(WORKTREE_ROOT_PREFIX, part)
+            ):
+                rel = parts[index + 1:]
+                if len(rel) < 2 or rel[0] != CHILD_WORKTREES_DIR or has_magic(rel[1]):
+                    return True
+        return False
 
     def touches(
         self,
