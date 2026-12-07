@@ -266,15 +266,16 @@ class SliceRounds:
         return None
 
     def _candidate(self, item, base):
+        last_worker = self._last_worker(item)
+        if last_worker and last_worker.get("turn", {}).get("worker_state") == "blocked":
+            return self._blocked_reverify_denial(item, base, last_worker) is None
         head = item["head_sha"]
         if head == base:
             return False
-        if any(row.get("dispatch_kind") != "reverify" and (row.get("base_sha") or base) == base
-               and row.get("pinned_oid") == head and row.get("fence_ok")
-               and row.get("turn", {}).get("worker_state") == "completed"
-               and row["turn"]["ok"] for row in item["rounds"]):
-            return True
-        return self._blocked_reverify_denial(item, base, self._last_worker(item)) is None
+        return any(row.get("dispatch_kind") != "reverify" and (row.get("base_sha") or base) == base
+                   and row.get("pinned_oid") == head and row.get("fence_ok")
+                   and row.get("turn", {}).get("worker_state") == "completed"
+                   and row["turn"]["ok"] for row in item["rounds"])
 
     def _reverify_denial(self, item, base):
         last_worker = self._last_worker(item)

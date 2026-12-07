@@ -437,6 +437,23 @@ class WorktreeOccExam(unittest.TestCase):
         self.assertEqual(first["dirty_paths"], expected)
         self.assertEqual(first["dirty_paths_total"], len(loose) + 1)
 
+    def test_dirty_paths_fold_ignored_descendants_but_keep_tracked_changes(self):
+        build = self.repo / "build"
+        build.mkdir()
+        (build / "tracked.txt").touch()
+        command(self.repo, "add", "build/tracked.txt")
+        command(self.repo, "commit", "-qm", "Track a build file")
+        command(self.repo, "rm", "--cached", "build/tracked.txt")
+        (build / ".gitignore").write_text("*.tmp\ncache/\n")
+        (build / "hidden.tmp").touch()
+        (build / "cache").mkdir()
+        (build / "cache/output").touch()
+        (self.repo / "builder").touch()
+
+        expected = ["build/", "build/tracked.txt", "builder"]
+        self.assertEqual(_git.dirty_paths(self.repo, worker=True, limit=2), (expected[:2], len(expected)))
+        self.assertEqual(_git.dirty_paths(self.repo, worker=True), (expected, len(expected)))
+
     def test_blocked_reverify_uses_latest_worker_contract_across_rounds(self):
         calls = []
 
@@ -506,6 +523,33 @@ class WorktreeOccExam(unittest.TestCase):
         self.assertIn("r2", caught.exception.message)
         self.assertIn("no successful blocked receipt", caught.exception.message)
 
+    def test_latest_blocked_round_overrides_completed_receipt_at_same_head(self):
+        def worker(request):
+            if parsed_prompt(request)["round_id"] == "r1":
+                self.commit(request)
+                return complete()
+            return TurnResult(True, 0, worker_state="blocked")
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "blocked")
+        first = engine.run_slice(self.repo, "batch", "blocked")
+        self.assertTrue(first["ok"], first)
+        engine.update_spec(self.repo, "batch", "blocked", patch={"verify_cmd": "exit 1"})
+        blocked = engine.run_slice(self.repo, "batch", "blocked", expect_round=1)
+        self.assertTrue(blocked["fence_ok"], blocked)
+        self.assertEqual(blocked["pinned_oid"], first["pinned_oid"])
+
+        with self.assertRaises(BbxError) as caught:
+            engine.reverify_slice(self.repo, "batch", "blocked", expect_round=2)
+        self.assertEqual(caught.exception.code, "NO_COMPLETED_CANDIDATE")
+        self.assertIn("latest worker round r2, worker_state=blocked", caught.exception.message)
+        self.assertIn("verify_cmd is unchanged", caught.exception.message)
+
+        engine.update_spec(self.repo, "batch", "blocked", patch={"verify_cmd": "test -f src/blocked.txt"})
+        verified = engine.reverify_slice(self.repo, "batch", "blocked", expect_round=2)
+        self.assertTrue(verified["ok"], verified)
+        self.assertEqual(verified["pinned_oid"], first["pinned_oid"])
+
     def test_recast_archives_broken_store_and_resumes_rebuilding_from_base(self):
         def worker(request):
             self.commit(request)
@@ -547,6 +591,39 @@ class WorktreeOccExam(unittest.TestCase):
         self.assertEqual(recovered["previous_head_source"], "ledger")
         self.assertEqual(recovered["previous_head_sha"], self.base)
         self.assertEqual(_git.head(ledger_dir), self.base)
+
+    def test_damaged_recast_uses_ledger_head_after_rebuild(self):
+        def worker(request):
+            self.commit(request)
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        run = self.init(engine, "damaged")
+        wt = Path(run["slices"]["damaged"]["wt_real"])
+        completed = engine.run_slice(self.repo, "batch", "damaged")
+        self.assertTrue(completed["ok"], completed)
+        imported = _git.imported_ref("batch", "damaged")
+        self.assertEqual(_git.ref_oid(self.repo, imported), completed["head_sha"])
+
+        rebuilt = engine.recast_slice(self.repo, "batch", "damaged")
+        self.assertEqual(rebuilt["head_sha"], self.base)
+        shutil.rmtree(wt / ".task-tmp/step-repo.git")
+        with patch.object(Path, "rename", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            engine.recast_slice(self.repo, "batch", "damaged")
+        _, state = _git.repository(self.repo)
+        ledger = state.run("batch")
+        pending = ledger["slices"]["damaged"]["pending_recast"]
+        self.assertEqual(pending["previous_head_sha"], self.base)
+        self.assertEqual(pending["previous_head_source"], "ledger")
+
+        # Resume a pending record written by a recast that used the stale ref.
+        pending.update(previous_head_sha=completed["head_sha"], previous_head_source="imported_ref")
+        state.save_run(ledger)
+        recovered = engine.recast_slice(self.repo, "batch", "damaged")
+        self.assertEqual(recovered["damaged_reason"], "WORKER_GIT_DENY")
+        self.assertEqual(recovered["previous_head_sha"], self.base)
+        self.assertEqual(recovered["previous_head_source"], "ledger")
+        self.assertEqual(_git.head(wt), self.base)
 
     def test_recast_rejects_a_worktree_path_mismatched_in_the_ledger(self):
         engine = WorktreeOccEngine(lambda _: complete())

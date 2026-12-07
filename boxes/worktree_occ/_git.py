@@ -152,14 +152,22 @@ def clean(repo, *, expected=None, worker=False):
 
 def dirty_paths(repo, *, expected=None, worker=False, limit=DIRTY_PATHS_LIMIT):
     tip = head(repo) if expected is None else expected
-    tracked = set(_hidden_tracked(repo))
+    paths = set(_hidden_tracked(repo))
     for args in ((), ("--cached", tip)):
         changed = output(repo, "diff", "--name-only", "--no-renames", "-z", *_TRACKED_DIFF, *args, "--")
-        tracked.update(path for path in changed.split(b"\0") if path)
-    paths = tracked | set(_untracked(repo, worker).split(b"\0"))
+        paths.update(path for path in changed.split(b"\0") if path)
+    untracked = set(_untracked(repo, worker).split(b"\0"))
     if worker:
-        paths.update(_untrusted_ignored(repo, tip, changed=tracked))
-    paths.discard(b"")
+        untracked.update(_untrusted_ignored(repo, tip, changed=paths))
+    untracked.discard(b"")
+    # Sorted byte paths place each folded directory directly before its descendants.
+    folded_dir = b""
+    for path in sorted(untracked):
+        if folded_dir and path.startswith(folded_dir):
+            continue
+        paths.add(path)
+        if path.endswith(b"/"):
+            folded_dir = path
     sample = sorted(map(os.fsdecode, paths))[:limit]
     return sample, len(paths)
 

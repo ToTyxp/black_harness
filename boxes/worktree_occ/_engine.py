@@ -297,15 +297,19 @@ class WorktreeOccEngine:
                             "GIT_DIRECTORY_DENY",
                         }:
                             raise
+                        # An imported ref can outlive a recast or precede its ledger receipt.
+                        ledger_head = item["head_sha"]
                         imported = g.ref_oid(repo, g.imported_ref(run_id, slice_id))
-                        pending.update(previous_head_sha=imported or item["head_sha"],
-                                       previous_head_source="imported_ref" if imported else "ledger",
+                        pending.update(previous_head_sha=ledger_head,
+                                       previous_head_source="imported_ref" if imported == ledger_head else "ledger",
                                        damaged_reason=damaged)
                     item["pending_recast"] = pending
                     state.save_run(run)
                 else:
                     # Older pending records capture HEAD only after a successful inspection.
                     pending.setdefault("previous_head_source", "worktree")
+                    if pending.get("damaged_reason") and pending["previous_head_sha"] != item["head_sha"]:
+                        pending.update(previous_head_sha=item["head_sha"], previous_head_source="ledger")
             if pending["archive"]:
                 archive = Path(pending["archive"])
                 if archive.parent != wt.parent or not archive.name.startswith(".recast-"):
