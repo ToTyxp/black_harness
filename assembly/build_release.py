@@ -24,6 +24,10 @@ from vocab import BbxError, parse_commit_oid
 
 BUNDLES = ("bbx-runtime", "bbx-conductor", "bbx-observer")
 RUNTIME_BOXES = ("security_guard", "worktree_occ", "codex_runner", "fact_ledger")
+RETIRED_POSTHOC_SOURCE_PATHS = (
+    "boxes/posthoc_steward", "boxes/arch_atlas", "contracts/atlas_contract.py", "assembly/steward_cli.py",
+)
+RETIRED_POSTHOC_SNAPSHOT_PATHS = ("bbx-steward", "bbx-runtime/contracts/atlas_contract.py")
 
 RUNTIME_PLUGIN_JSON = {
     "name": "bbx-runtime",
@@ -199,6 +203,15 @@ def build_release_snapshot(
             else:
                 src_root = repo_root
 
+            for relative in RETIRED_POSTHOC_SOURCE_PATHS:
+                if os.path.lexists(src_root / relative):
+                    raise BbxError(
+                        "release",
+                        "LEGACY_POSTHOC_SOURCE",
+                        f"Refusing to build three-bundle release from legacy post-hoc tree ({relative}); "
+                        "use --rollback for existing legacy snapshots",
+                    )
+
             staging_dir = releases_dir / f".staging-{oid}-{os.getpid()}"
             if staging_dir.exists():
                 _make_writable_recursive(staging_dir)
@@ -272,13 +285,15 @@ def build_release_snapshot(
         os.close(lock_fd)
 
 
-def validate_release_snapshot(release_dir: Path, *, allow_legacy_steward: bool = False) -> None:
+def validate_release_snapshot(release_dir: Path, *, allow_legacy_rollback: bool = False) -> None:
     root = Path(release_dir)
     if root.is_symlink() or not root.is_dir():
         raise ValueError(f"Expected a real release directory: {root}")
+    if not allow_legacy_rollback:
+        for relative in RETIRED_POSTHOC_SNAPSHOT_PATHS:
+            if os.path.lexists(root / relative):
+                raise ValueError(f"{relative} is allowed only in legacy rollback snapshots")
     has_steward = os.path.lexists(root / "bbx-steward")
-    if has_steward and not allow_legacy_steward:
-        raise ValueError("bbx-steward is allowed only in legacy rollback snapshots")
     required_bundles = (*BUNDLES, "bbx-steward") if has_steward else BUNDLES
     for bundle in required_bundles:
         bdir = root / bundle
@@ -316,8 +331,8 @@ def validate_release_snapshot(release_dir: Path, *, allow_legacy_steward: bool =
 
     mcp_exec = "bbx-runtime/bin/bbx-mcp"
     mcp_files = ("bbx-runtime/mcp_config.json", "bbx-runtime/assembly/bbx_mcp.py")
-    # Legacy four-bundle releases can predate MCP.
-    if not has_steward or any(os.path.lexists(root / path) for path in (mcp_exec, *mcp_files)):
+    # Existing rollback snapshots can predate MCP.
+    if not allow_legacy_rollback or any(os.path.lexists(root / path) for path in (mcp_exec, *mcp_files)):
         expected_execs.append(mcp_exec)
         for relative in mcp_files:
             if not (root / relative).is_file():

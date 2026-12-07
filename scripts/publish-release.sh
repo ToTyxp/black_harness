@@ -96,12 +96,35 @@ def _restore_host_state(
         steward_plist_path.unlink(missing_ok=True)
 
 
+def _is_launchctl_not_loaded(proc: subprocess.CompletedProcess[str]) -> bool:
+    output = f"{proc.stdout}\n{proc.stderr}".lower()
+    return proc.returncode in {3, 113} or "could not find service" in output or "no such process" in output
+
+
 def _unload_launchctl(plist_path: Path, *, skip_launchctl: bool) -> None:
     if skip_launchctl:
         return
     launchctl = shutil.which("launchctl")
-    if launchctl and plist_path.exists():
-        subprocess.run([launchctl, "bootout", f"gui/{os.getuid()}", str(plist_path)], capture_output=True)
+    if not launchctl or not plist_path.exists():
+        return
+
+    domain = f"gui/{os.getuid()}"
+    bootout_proc = subprocess.run([launchctl, "bootout", domain, str(plist_path)], capture_output=True, text=True)
+    if bootout_proc.returncode == 0 or _is_launchctl_not_loaded(bootout_proc):
+        return
+
+    print_proc = subprocess.run(
+        [launchctl, "print", f"{domain}/{STEWARD_LAUNCHD_LABEL}"], capture_output=True, text=True,
+    )
+    if _is_launchctl_not_loaded(print_proc):
+        return
+
+    outputs = (bootout_proc.stdout, bootout_proc.stderr, print_proc.stdout, print_proc.stderr)
+    details = "\n".join(output.strip() for output in outputs if output.strip())
+    raise RuntimeError(
+        f"Failed to unload {STEWARD_LAUNCHD_LABEL} via launchctl "
+        f"(bootout={bootout_proc.returncode}, print={print_proc.returncode}): {details}"
+    )
 
 
 def _drain_under_launch_lock(cfg_dir: Path, swap_fn: Any) -> None:
@@ -203,7 +226,7 @@ def main(argv: list[str]) -> int:
         else:
             oid = str(parse_commit_oid(target_sha, phase="rollback"))
             snap_dir = releases_dir / oid
-            validate_release_snapshot(snap_dir, allow_legacy_steward=True)
+            validate_release_snapshot(snap_dir, allow_legacy_rollback=True)
     except Exception as exc:
         print(f"Release preparation failed: {exc}", file=sys.stderr)
         return 1

@@ -25,6 +25,7 @@ from contracts.cli_contract import CLI_CONTRACT_VERSION
 from tests.assembly.fixtures import (
     SCORECARD_METRICS, SHARED_CONTENT, SHARED_FILE, LoopbackListener, git, init_repo, mcp_session,
 )
+from vocab import BbxError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -142,6 +143,22 @@ class AssemblySmokeTests(unittest.TestCase):
         )
         return proc.returncode, proc.stdout.strip()
 
+    def _run_publisher(self, *args: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                "bash", str(REPO_ROOT / "scripts/publish-release.sh"),
+                "--releases-dir", str(self.releases_dir),
+                "--plugins-dir", str(self.plugins_dir),
+                "--config-dir", str(self.cfg_dir),
+                "--launchagents-dir", str(self.launch_dir),
+                *args,
+            ],
+            env=self._env(extra_env),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
     def test_exported_mcp_calls_work_and_cow_exec(self) -> None:
         runtime = self.snap_a / "bbx-runtime"
         entry = self.plugins_dir / "bbx-runtime" / "bin" / "bbx-mcp"
@@ -186,10 +203,118 @@ class AssemblySmokeTests(unittest.TestCase):
         runtime.chmod(0o755)
         (runtime / "mcp_config.json").unlink()
         runtime.chmod(0o555)
-        for allow_legacy_steward in (False, True):
-            with self.subTest(allow_legacy_steward=allow_legacy_steward):
+        for allow_legacy_rollback in (False, True):
+            with self.subTest(allow_legacy_rollback=allow_legacy_rollback):
                 with self.assertRaisesRegex(ValueError, "mcp_config.json"):
-                    validate_release_snapshot(self.snap_a, allow_legacy_steward=allow_legacy_steward)
+                    validate_release_snapshot(self.snap_a, allow_legacy_rollback=allow_legacy_rollback)
+
+    def test_release_build_rejects_retired_posthoc_sources(self) -> None:
+        source = self.tmp / "legacy-source"
+        for relative in (
+            "boxes/posthoc_steward", "boxes/arch_atlas", "contracts/atlas_contract.py", "assembly/steward_cli.py",
+        ):
+            with self.subTest(relative=relative):
+                retired = source / relative
+                retired.parent.mkdir(parents=True, exist_ok=True)
+                retired.symlink_to("missing")
+                with self.assertRaises(BbxError) as raised:
+                    build_release_snapshot(source, self.releases_dir, "b" * 40)
+                self.assertEqual((raised.exception.phase, raised.exception.code), ("release", "LEGACY_POSTHOC_SOURCE"))
+                self.assertIn(relative, raised.exception.message)
+                retired.unlink()
+
+        sha = init_repo(source, {"assembly/bbx_cli.py": "", "contracts/atlas_contract.py": ""})
+        with self.assertRaises(BbxError) as raised:
+            build_release_snapshot(source, self.releases_dir, sha, from_git=True)
+        self.assertEqual(raised.exception.code, "LEGACY_POSTHOC_SOURCE")
+        self.assertIn("contracts/atlas_contract.py", raised.exception.message)
+        self.assertFalse((self.releases_dir / sha).exists())
+
+    def test_release_validation_rejects_retired_contract_in_three_bundle_snapshot(self) -> None:
+        relative = "bbx-runtime/contracts/atlas_contract.py"
+        retired = self.snap_a / relative
+        retired.parent.chmod(0o755)
+        retired.touch()
+        retired.chmod(0o444)
+        retired.parent.chmod(0o555)
+        with self.assertRaises(ValueError) as raised:
+            validate_release_snapshot(self.snap_a)
+        self.assertIn(relative, str(raised.exception))
+
+    def test_publish_retries_when_launchctl_confirms_steward_is_unloaded(self) -> None:
+        target = build_release_snapshot(REPO_ROOT, self.releases_dir, "b" * 40)
+        current = self.releases_dir / "current"
+        runtime = self.plugins_dir / "bbx-runtime"
+        runtime.unlink()
+        runtime.symlink_to(self.snap_a / "bbx-runtime")
+        (self.plugins_dir / "bbx-observer").symlink_to(self.snap_a / "bbx-observer")
+        previous_plugins = {link.name: os.readlink(link) for link in self.plugins_dir.iterdir()}
+
+        label = "com.bbx.posthoc-steward"
+        plist = self.launch_dir / f"{label}.plist"
+        plist_bytes = plistlib.dumps({"Label": label})
+        plist.write_bytes(plist_bytes)
+        launchctl = self.tmp / "launchctl"
+        launchctl.write_text(textwrap.dedent(f"""\
+            #!/bin/sh
+            case "$1" in
+                bootout)
+                    echo 'Boot-out failed: 5: Input/output error' >&2
+                    exit 5 ;;
+                print)
+                    [ "$2" = 'gui/{os.getuid()}/{label}' ] || exit 1
+                    if [ "$BBX_TEST_STEWARD_LOADED" = 1 ]; then
+                        echo 'state = running'
+                        exit 0
+                    fi
+                    echo 'Could not find service' >&2
+                    exit 113 ;;
+                bootstrap) exit 0 ;;
+                *) exit 1 ;;
+            esac
+        """), encoding="utf-8")
+        launchctl.chmod(0o755)
+        env = {"PATH": os.pathsep.join((str(launchctl.parent), os.environ.get("PATH", os.defpath)))}
+
+        failed = self._run_publisher("--target-sha", target.name, extra_env={**env, "BBX_TEST_STEWARD_LOADED": "1"})
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn("Release cutover failed (rolled back)", failed.stderr)
+        self.assertIn("bootout=5, print=0", failed.stderr)
+        self.assertEqual(os.readlink(current), str(self.snap_a))
+        self.assertEqual({link.name: os.readlink(link) for link in self.plugins_dir.iterdir()}, previous_plugins)
+        self.assertEqual(plist.read_bytes(), plist_bytes)
+
+        published = self._run_publisher("--target-sha", target.name, extra_env={**env, "BBX_TEST_STEWARD_LOADED": "0"})
+        self.assertEqual(published.returncode, 0, published.stderr)
+        self.assertTrue(json.loads(published.stdout)["ok"])
+        self.assertEqual(os.readlink(current), str(target))
+        self.assertFalse(os.path.lexists(plist))
+
+    def test_publish_rolls_back_to_three_bundle_snapshot_before_mcp(self) -> None:
+        early = build_release_snapshot(REPO_ROOT, self.releases_dir, "b" * 40)
+        runtime = early / "bbx-runtime"
+        runtime.chmod(0o755)
+        (runtime / "mcp_config.json").unlink()
+        runtime.chmod(0o555)
+
+        current = self.releases_dir / "current"
+        rollback_args = ("--rollback", early.name, "--skip-launchctl")
+        partial = self._run_publisher(*rollback_args)
+        self.assertEqual(partial.returncode, 1, partial.stderr)
+        self.assertIn("Release preparation failed: Missing release file: bbx-runtime/mcp_config.json", partial.stderr)
+        self.assertEqual(os.readlink(current), str(self.snap_a))
+
+        for entry in (runtime / "bin/bbx-mcp", runtime / "assembly/bbx_mcp.py"):
+            entry.parent.chmod(0o755)
+            entry.unlink()
+            entry.parent.chmod(0o555)
+        with self.assertRaisesRegex(ValueError, "mcp_config.json"):
+            validate_release_snapshot(early)
+
+        rolled_back = self._run_publisher(*rollback_args)
+        self.assertEqual(rolled_back.returncode, 0, rolled_back.stderr)
+        self.assertEqual(json.loads(rolled_back.stdout)["mode"], "rollback_v10")
+        self.assertEqual(os.readlink(current), str(early))
 
     def test_work_single_intent_and_agy_session(self) -> None:
         repo = self.tmp / "single"
@@ -987,7 +1112,7 @@ class AssemblySmokeTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "bbx-steward"):
             validate_release_snapshot(legacy_snapshot)
-        validate_release_snapshot(legacy_snapshot, allow_legacy_steward=True)
+        validate_release_snapshot(legacy_snapshot, allow_legacy_rollback=True)
         subprocess.run(
             [
                 "bash",
