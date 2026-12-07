@@ -12,8 +12,8 @@ from shlex import quote
 from .bbx_command import BBX_NAMES, bbx_words
 from .policy import SLICE_WORKTREE_WRITE_DENY, ProtectedPaths, absolute, contained
 from .shell_guard import (
-    SHELL_EVAL, SHELLS, ShellCommand, _TOKEN, _decode_word, git_invocation, path_candidates, split_commands,
-    visible_execution,
+    SHELL_EVAL, SHELLS, ShellCommand, _ASSIGNMENT, _TOKEN, _decode_word, git_invocation, path_candidates,
+    split_commands, visible_execution,
 )
 
 
@@ -343,6 +343,8 @@ def _check_segment(
     worker: bool,
     readonly: bool,
     depth: int,
+    *,
+    assignment_export: bool = False,
 ) -> tuple[CommandCheck, tuple[str, ...]]:
     here = (cwd,)
     words, directories = visible_execution(segment)
@@ -378,6 +380,7 @@ def _check_segment(
     nested_shell = program in SHELLS and len(args) >= 2 and SHELL_EVAL.fullmatch(args[0])
     slice_write = (
         not worker and paths.protect_slice_worktrees and program and program not in {"cd", "cp"}
+        and not assignment_export
         and not (nested_shell and depth < 3)
         and not _slice_readonly(program, args, writes, git_subcommand, git_args, safe_git_options)
     )
@@ -479,49 +482,107 @@ def _expand_bound_word(word: str, bindings: dict[str, str]) -> str:
     return _WORD_VARIABLES.sub(expand, word)
 
 
-def _bound_segments(source: str, segments: list[ShellCommand], home: Path) -> Iterator[ShellCommand]:
-    """Expand simple local assignments while the original quoting is visible."""
+def _expand_segment(
+    source: str,
+    start: int,
+    end: int,
+    words: list[re.Match[str]],
+    segment: ShellCommand,
+    home: Path,
+    bindings: dict[str, str],
+    assignment_export: bool,
+) -> ShellCommand:
+    sequential = bool(segment.words) and segment.assignments == len(segment.words) and not segment.redirects
+    cursor = start
+    fragments = []
+    exported: list[str] = []
+    for index, token in enumerate(words):
+        raw = token[0]
+        word = _expand_bound_word(raw, bindings) if bindings else raw
+        if sequential:
+            _bind_assignment(word, bindings, home)
+        elif assignment_export and index:
+            exported.append(word)
+        if word != raw:
+            fragments.extend((source[cursor:token.start()], word))
+            cursor = token.end()
+    for word in exported:
+        _bind_assignment(word, bindings, home)
+    if not fragments:
+        return segment
+    fragments.append(source[cursor:end])
+    expanded = split_commands("".join(fragments), home)[0]
+    return replace(expanded, separator=segment.separator)
+
+
+def _bind_assignment(word: str, bindings: dict[str, str], home: Path) -> None:
+    assignment, literal = _decode_word(word, home)
+    name, _, value = assignment.partition("=")
+    if literal:
+        bindings[name] = value
+    else:
+        bindings.pop(name, None)
+
+
+def _bound_segments(
+    source: str, segments: list[ShellCommand], home: Path,
+) -> Iterator[set[tuple[ShellCommand, bool]]]:
+    """Expand the visible words under each possible set of shell bindings."""
     tokens = iter(_TOKEN.finditer(source))
-    scopes: list[dict[str, str]] = [{}]
+    states: set[tuple[tuple[frozenset[tuple[str, str]], ...], bool | None]] = {((frozenset(),), None)}
     start = 0
     previous = ""
     for segment in segments:
-        bindings = scopes[-1]
-        cursor = start
         end = len(source)
-        fragments = []
         raw_words = []
         for token in tokens:
             if token.lastgroup == "separator":
                 end = token.start()
                 break
             if token.lastgroup == "word" and token[0] != "\\\n":
-                word = _expand_bound_word(token[0], bindings) if bindings else token[0]
-                raw_words.append(word)
-                if word != token[0]:
-                    fragments.extend((source[cursor:token.start()], word))
-                    cursor = token.end()
-        if fragments:
-            fragments.append(source[cursor:end])
-            expanded = split_commands("".join(fragments), home)[0]
-            segment = replace(expanded, separator=segment.separator)
-        yield segment
+                raw_words.append(token)
         separator = segment.separator
-        if (segment.assignments == len(segment.words) and not segment.redirects
-                and previous != "|" and separator not in {"|", "&"}):
-            for raw in raw_words[:segment.assignments]:
-                assignment, literal = _decode_word(raw, home)
-                name, _, value = assignment.partition("=")
-                if literal:
-                    bindings[name] = value
-                else:
-                    bindings.pop(name, None)
-        if separator == "(":
-            scopes.append(bindings.copy())
-        elif separator == ")" and len(scopes) > 1:
-            scopes.pop()
+        raw = tuple(token[0] for token in raw_words)
+        assignment_export = (
+            len(raw) > 1 and raw[0] == "export" and not segment.redirects
+            and all(_ASSIGNMENT.match(word.replace("\\\n", "")) for word in raw[1:])
+        )
+        continuation = separator == "\n" and previous in {"&&", "||"} and not raw and not segment.redirects
+        variants = set()
+        next_states = set()
+        for scopes, status in states:
+            bindings = dict(scopes[-1])
+            expanded = _expand_segment(source, start, end, raw_words, segment, home, bindings, assignment_export)
+            variants.add((expanded, assignment_export and expanded.literal))
+            # Continue the same conditional across a newline following && or ||.
+            if continuation:
+                next_states.add((scopes, status))
+                continue
+            skipped = (previous == "&&" and status is False) or (previous == "||" and status is True)
+            if not skipped:
+                if previous != "|" and separator not in {"|", "&"}:
+                    scopes = scopes[:-1] + (frozenset(bindings.items()),)
+                status = None
+                if previous != "|" and segment.literal and not segment.redirects and raw in {("true",), ("false",)}:
+                    status = raw == ("true",)
+            if separator == "(":
+                scopes += (scopes[-1],)
+            elif separator == ")" and len(scopes) > 1:
+                scopes = scopes[:-1]
+            if separator not in {"&&", "||"}:
+                next_states.add((scopes, None))
+            elif status is None:
+                next_states.update(((scopes, True), (scopes, False)))
+            else:
+                next_states.add((scopes, status))
+        if len(next_states) > 32:
+            yield set()
+            return
+        yield variants
+        states = next_states
         start = end + len(separator)
-        previous = separator
+        if not continuation:
+            previous = separator
 
 
 def inspect_shell(
@@ -535,25 +596,39 @@ def inspect_shell(
     readonly: bool = False,
     depth: int = 0,
 ) -> CommandCheck:
-    """Check each possible working directory after a conditional or indirect cd."""
+    """Check visible commands under possible working directories and bindings."""
     locations = {cwd}
     chain_separators = ("&&", "") if worker else ("&&", ";", "\n", "")
     direct_chain = all(segment.separator in chain_separators for segment in segments)
     sequence_end = max((index for index, segment in enumerate(segments) if segment.separator in (";", "\n")), default=-1)
+    # An earlier OR-list does not affect the success requirement of a final AND-list.
+    direct_tail = (
+        not worker
+        and all(segment.separator in (*chain_separators, "||") for segment in segments[:sequence_end + 1])
+        and all(segment.separator in chain_separators for segment in segments[sequence_end + 1:])
+    )
     skipped_locations: set[str] = set()
     confirm = False
     ask = False
-    visible = _bound_segments(source, segments, paths.home) if not worker and source is not None else iter(segments)
-    for index, segment in enumerate(visible):
+    visible = (
+        _bound_segments(source, segments, paths.home) if not worker and source is not None
+        else ({(segment, False)} for segment in segments)
+    )
+    for index, (original, variants) in enumerate(zip(segments, visible)):
+        if not variants:
+            return CommandCheck("Too many possible shell variable bindings.")
         destinations: set[str] = set()
         for location in locations:
-            check, possible_cwds = _check_segment(segment, location, paths, boundary, worker, readonly, depth)
-            if check.denied:
-                return check
-            confirm |= check.confirm
-            ask |= check.ask
-            destinations.update(possible_cwds)
-        if direct_chain and segment.separator == "&&":
+            for segment, assignment_export in variants:
+                check, possible_cwds = _check_segment(
+                    segment, location, paths, boundary, worker, readonly, depth, assignment_export=assignment_export,
+                )
+                if check.denied:
+                    return check
+                confirm |= check.confirm
+                ask |= check.ask
+                destinations.update(possible_cwds)
+        if original.separator == "&&" and (direct_chain or (direct_tail and index > sequence_end)):
             if index < sequence_end:
                 skipped_locations.update(locations)
             locations = destinations
