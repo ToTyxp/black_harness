@@ -8,7 +8,15 @@ import unittest
 
 from contracts import BBX_SUBCOMMANDS, parse_bbx_subcommand_args
 from scripts.checks import check_box_boundaries, check_guard_ssot, check_no_test_backdoors, plugin_sources
-from vocab import BbxError, parse_branch_ref, parse_commit_oid, parse_run_id, parse_slice_id
+from vocab import (
+    CHILD_WORKTREES_DIR,
+    WORKTREE_ROOT_PREFIX,
+    BbxError,
+    parse_branch_ref,
+    parse_commit_oid,
+    parse_run_id,
+    parse_slice_id,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -20,9 +28,16 @@ class CleanroomFenceTests(unittest.TestCase):
         self.assertEqual(parse_branch_ref("feat/v10"), "refs/heads/feat/v10")
         self.assertEqual(parse_commit_oid("a" * 40), "a" * 40)
         with self.assertRaises(BbxError):
-            parse_run_id("children")
-        with self.assertRaises(BbxError):
             parse_branch_ref("main")
+
+    def test_worktree_layout_reserves_child_directory_as_run_id(self) -> None:
+        self.assertEqual(WORKTREE_ROOT_PREFIX, ".bbx-worktrees-")
+        self.assertEqual(CHILD_WORKTREES_DIR, "children")
+        for run_id in (CHILD_WORKTREES_DIR, CHILD_WORKTREES_DIR.upper()):
+            with self.subTest(run_id=run_id):
+                with self.assertRaises(BbxError) as raised:
+                    parse_run_id(run_id)
+                self.assertEqual(raised.exception.code, "BAD_RUN_ID")
 
     def test_cli_contract_excludes_legacy_air_flags(self) -> None:
         self.assertNotIn("atlas", BBX_SUBCOMMANDS)

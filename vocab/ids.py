@@ -14,6 +14,9 @@ EventId = NewType("EventId", str)
 SessionId = NewType("SessionId", str)
 BranchRef = NewType("BranchRef", str)
 
+WORKTREE_ROOT_PREFIX = ".bbx-worktrees-"
+CHILD_WORKTREES_DIR = "children"
+
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SLICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 COMMIT_OID_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
@@ -29,7 +32,7 @@ def _check_identifier(raw: object, *, kind: str, pattern: re.Pattern[str], phase
 
 def parse_run_id(raw: object, *, phase: str = "vocab") -> RunId:
     value = _check_identifier(raw, kind="run_id", pattern=RUN_ID_RE, phase=phase)
-    if value.casefold() == "children":
+    if value.casefold() == CHILD_WORKTREES_DIR:
         raise BbxError(phase, "BAD_RUN_ID", "Run ID collides with the managed children directory")
     return RunId(value)
 

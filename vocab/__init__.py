@@ -2,10 +2,12 @@
 
 from .errors import BbxError
 from .ids import (
+    CHILD_WORKTREES_DIR,
     COMMIT_OID_RE,
     RUN_ID_RE,
     SLICE_ID_RE,
     UUID_RE,
+    WORKTREE_ROOT_PREFIX,
     BranchRef,
     CommitOid,
     EventId,
@@ -22,6 +24,7 @@ from .ids import (
 __all__ = [
     "BbxError",
     "BranchRef",
+    "CHILD_WORKTREES_DIR",
     "COMMIT_OID_RE",
     "CommitOid",
     "EventId",
@@ -31,6 +34,7 @@ __all__ = [
     "SessionId",
     "SliceId",
     "UUID_RE",
+    "WORKTREE_ROOT_PREFIX",
     "parse_branch_ref",
     "parse_commit_oid",
     "parse_run_id",
