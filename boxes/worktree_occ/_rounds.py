@@ -109,7 +109,7 @@ def latest(item):
 WORKER_HARNESS_INSTRUCTIONS = (
     "Work inside this isolated slice checkout and follow the repository's own AGENTS.md or CLAUDE.md for domain style.\n"
     "- Read repository-relative context_refs first. Write only within scope.allowed and never modify scope.protected, .git/, or .task-tmp/.\n"
-    "- Keep scratch files inside .task-tmp/ or $TMPDIR, redirect build outputs to $TMPDIR when supported, and leave a clean checkout before returning.\n"
+    "- Keep scratch files inside $TMPDIR (never modify .task-tmp/), redirect build outputs to $TMPDIR when supported, and leave no uncommitted or non-ignored files before returning.\n"
     "- Commit logical steps with ./.task-tmp/bbx-step-git add and ./.task-tmp/bbx-step-git commit using '<feat|fix|refactor|test|docs|chore>(<slice_id>): <summary>' followed by 'Intent: ...', 'Approach: ...', and 'Verify: ...' lines (the commit-msg hook stamps BBX round trailers).\n"
     "- Treat the frozen verify_cmd as the verification ceiling for this slice; the host re-verifies the committed tree in a clean temporary checkout.\n"
     "- If verify_cmd is blocked by a missing dependency or external environment constraint, stop waiting immediately and set state to 'blocked' with the command and error in summary.\n"
@@ -224,7 +224,7 @@ class SliceRounds:
             require_open(run, item)
             base = slice_base(run, item)
             if reverify and not self._candidate(item, base):
-                raise BbxError("reverify", "NO_COMPLETED_CANDIDATE", sid)
+                raise BbxError("reverify", "NO_COMPLETED_CANDIDATE", self._reverify_denial(item, base))
             if missing := missing_spec(item["spec"]):
                 raise BbxError("spec", "SPEC_INCOMPLETE", ", ".join(missing))
             if racing:
@@ -243,12 +243,48 @@ class SliceRounds:
         return run, item, attempt
 
     @staticmethod
-    def _candidate(item, base):
+    def _last_worker(item):
+        return next((row for row in reversed(item["rounds"]) if row.get("dispatch_kind") != "reverify"), None)
+
+    @staticmethod
+    def _blocked_reverify_denial(item, base, last_worker):
+        if item["head_sha"] == base:
+            return "HEAD is at the slice base."
+        if last_worker is None:
+            return "No worker round has run."
+        turn = last_worker.get("turn", {})
+        if turn.get("worker_state") != "blocked" or turn.get("ok") is not True:
+            return "The latest worker round has no successful blocked receipt."
+        if ((last_worker.get("base_sha") or base) != base or last_worker.get("pinned_oid") != item["head_sha"]
+                or last_worker.get("fence_ok") is not True):
+            return "The latest blocked round has no audited commit at this base and HEAD."
+        current, frozen = item["spec"], last_worker["spec"]
+        if any(current.get(key) != frozen.get(key) for key in ("intent", "acceptance", "scope")):
+            return "The intent, acceptance criteria, or scope differs from the latest blocked round."
+        if current["verify_cmd"] == frozen["verify_cmd"]:
+            return "verify_cmd is unchanged from the latest blocked round."
+        return None
+
+    def _candidate(self, item, base):
         head = item["head_sha"]
-        return head != base and any((row.get("base_sha") or base) == base
-                                    and row.get("pinned_oid") == head and row.get("fence_ok")
-                                    and row.get("turn", {}).get("worker_state") == "completed"
-                                    and row["turn"]["ok"] for row in item["rounds"])
+        if head == base:
+            return False
+        if any(row.get("dispatch_kind") != "reverify" and (row.get("base_sha") or base) == base
+               and row.get("pinned_oid") == head and row.get("fence_ok")
+               and row.get("turn", {}).get("worker_state") == "completed"
+               and row["turn"]["ok"] for row in item["rounds"]):
+            return True
+        return self._blocked_reverify_denial(item, base, self._last_worker(item)) is None
+
+    def _reverify_denial(self, item, base):
+        last_worker = self._last_worker(item)
+        round_id = last_worker["round_id"] if last_worker else "none"
+        worker_state = (last_worker or {}).get("turn", {}).get("worker_state") or "none"
+        why = self._blocked_reverify_denial(item, base, last_worker)
+        return (f"Slice {item['slice_id']} at head_sha {item['head_sha']} "
+                f"(latest worker round {round_id}, worker_state={worker_state}). {why} "
+                "Use bbx update-spec to fix verify_cmd for an audited blocked commit, "
+                "or use bbx run to dispatch a worker for the current specification.")
 
     def _save(self, state, run_id, sid, attempt, *, finished):
         with state.run_lock(run_id):
@@ -378,7 +414,8 @@ class SliceRounds:
                 first = result
                 run, item, attempt = self._start(repo, state, run_id, sid, len(item["rounds"]), False, False,
                                                  resume=True, fresh=fresh_session, racing=False)
-                failure = {key: first[key] for key in ("round_id", "reason", "failure", "verify") if key in first}
+                failure = {key: first[key] for key in ("round_id", "reason", "failure", "verify",
+                                                      "dirty_paths", "dirty_paths_total") if key in first}
                 attempt.update(note=note, findings=json.dumps(failure, ensure_ascii=False),
                                auto_heal_from=first["round_id"])
                 effective_effort = escalate_effort(first["turn"]["metrics"].get("effort") or effective_effort)
@@ -486,6 +523,9 @@ class SliceRounds:
                 turn = _turn_data(TurnResult(False, 1, session_id=item["session_id"], reason="RACE_NO_WINNER"))
                 result = {**attempt, "turn": turn, "state": "finished", "ok": False, "staged": False,
                           "head_sha": item["head_sha"], "reason": "RACE_NO_WINNER", "race_candidates": receipts}
+                if all(row.get("worker_state") == "blocked" for row in results.values()):
+                    result["hint"] = ("All race candidates reported blocked. No race candidate is available for "
+                                      "reverify. Update the specification and run the slice again.")
                 self._save(state, run_id, sid, result, finished=True)
                 return {"run_id": run_id, "slice_id": sid, **result}
             record = {**results[winner], "session_id": None, "race_candidates": receipts,

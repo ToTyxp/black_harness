@@ -18,6 +18,7 @@ from .hooks.rules import body_lines, check_changes, fold, raw_changes, repo_path
 _HERE = Path(__file__).resolve().parent
 _STEP = Path(".task-tmp/step-repo.git")
 _GIT_POINTER = f"gitdir: {_STEP}\n"
+_WORKER_EXCLUDE = b"/.task-tmp/\n"
 _DIFF = ("--no-renames", "--no-ext-diff", "--no-textconv")
 _LOCAL_KEYS = {
     "core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates", "core.ignorecase",
@@ -126,10 +127,27 @@ def inspect_worker(path, run_id, slice_id, fence):
     return store
 
 
+def _ensure_worker_exclude(store):
+    info = directory(store / "info", create=True)
+    exclude = info / "exclude"
+    try:
+        existing = exclude.read_bytes()
+    except FileNotFoundError:
+        existing = b""
+    if _WORKER_EXCLUDE.rstrip(b"\n") in existing.splitlines():
+        return
+    separator = b"\n" if existing and not existing.endswith(b"\n") else b""
+    with tempfile.TemporaryDirectory(dir=info, prefix=".exclude-") as scratch:
+        new = Path(scratch) / "exclude"
+        new.write_bytes(existing + separator + _WORKER_EXCLUDE)
+        new.chmod(0o600)
+        new.replace(exclude)
+
+
 def create_worker(repo, path, base, run_id, slice_id, hooks, fence):
     _work_directory(path, create=True)
     if path.exists():
-        inspect_worker(path, run_id, slice_id, fence)
+        _ensure_worker_exclude(inspect_worker(path, run_id, slice_id, fence))
         return
     with tempfile.TemporaryDirectory(dir=path.parent, prefix=".slice-init-") as scratch:
         worker = Path(scratch) / "work"
@@ -152,13 +170,13 @@ def create_worker(repo, path, base, run_id, slice_id, hooks, fence):
         wrapper = metadata / "bbx-step-git"
         shutil.copyfile(_HERE / "step-git.sh", wrapper)
         wrapper.chmod(0o755)
-        inspect_worker(worker, run_id, slice_id, fence)
+        _ensure_worker_exclude(inspect_worker(worker, run_id, slice_id, fence))
         worker.rename(path)
         sync_directory(path.parent)
 
 
 def configure_round(path, run_id, slice_id, round_id, scope, fence):
-    inspect_worker(path, run_id, slice_id, fence)
+    _ensure_worker_exclude(inspect_worker(path, run_id, slice_id, fence))
     g.git(path, "config", "--local", "--replace-all", "bbx.roundId", round_id)
     g.git(path, "config", "--local", "--replace-all", "core.hooksPath", ".task-tmp/hooks")
     write_json(path / ".task-tmp" / "scope.json", scope)
@@ -265,6 +283,12 @@ def audit(repo, worker, run, item, attempt, fence, *, clean=True, import_objects
         raise BbxError("audit", "GIT_FENCE_DENY", str(exc)) from exc
     if import_objects and tip != base:
         import_head(repo, store, run_id, slice_id, tip)
-    return {"head_sha": tip, "pinned_oid": tip, "full_commits": commits, "delta_commits": delta,
-            "touched_paths": sorted(touched), "fence_ok": True,
-            "clean": g.clean(worker, expected=tip, worker=True) if clean else False}
+    result = {"head_sha": tip, "pinned_oid": tip, "full_commits": commits, "delta_commits": delta,
+              "touched_paths": sorted(touched), "fence_ok": True,
+              "clean": clean and g.clean(worker, expected=tip, worker=True)}
+    if clean and not result["clean"]:
+        paths, total = g.dirty_paths(worker, expected=tip, worker=True)
+        result["dirty_paths"] = paths
+        if total > len(paths):
+            result["dirty_paths_total"] = total
+    return result

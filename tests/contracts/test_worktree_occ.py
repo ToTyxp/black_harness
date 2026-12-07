@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -314,6 +315,9 @@ class WorktreeOccExam(unittest.TestCase):
         spec = engine.update_spec(self.repo, "batch", "retry", patch={"intent": "Retry the check"})
         self.assertEqual(spec["spec_version"], 2)
         cast = engine.recast_slice(self.repo, "batch", "retry", reason="Restart")
+        self.assertEqual(cast["previous_head_source"], "worktree")
+        self.assertEqual(cast["previous_head_sha"], turns[0])
+        self.assertNotIn("damaged_reason", cast)
         self.assertEqual(command(Path(cast["archive"]), "rev-parse", "HEAD").stdout.strip(), turns[0])
         self.assertEqual(command(Path(run["slices"]["retry"]["wt_real"]), "rev-parse", "HEAD").stdout.strip(), self.base)
         with self.verifier(return_value=3):
@@ -323,6 +327,240 @@ class WorktreeOccExam(unittest.TestCase):
         self.assertTrue(verified["staged"], verified)
         self.assertEqual(verified["staged_oid"], turns[1])
         self.assertEqual(len(turns), 2)
+
+    def test_committed_ignores_allow_build_products_through_audit_stage_and_cleanup(self):
+        def worker(request):
+            wt = Path(request.cwd)
+            self.commit_content(request, ".gitignore", b"node_modules/\npackages/*/dist/\n")
+            for name in ("node_modules/pkg/.gitignore", "packages/demo/dist/out.js"):
+                path = wt / name
+                path.parent.mkdir(parents=True)
+                path.write_text("*\n")
+            self.assertTrue(_git.clean(wt, worker=True))
+            self.assertEqual(command(wt, "status", "--porcelain").stdout, "")
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        run = self.init(engine, "build")
+        wt = Path(run["slices"]["build"]["wt_real"])
+        exclude = wt / ".task-tmp/step-repo.git/info/exclude"
+        self.assertEqual(exclude.read_bytes(), b"/.task-tmp/\n")
+        self.assertEqual(command(wt, "status", "--porcelain").stdout, "")
+        shutil.rmtree(exclude.parent)
+        engine.update_spec(self.repo, "batch", "build", patch={
+            "scope": {"allowed": [".gitignore", "src/**"], "protected": ["src/protected.txt"]},
+        })
+        result = engine.run_slice(self.repo, "batch", "build")
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["clean"])
+        self.assertNotIn("dirty_paths", result)
+        self.assertEqual(exclude.read_bytes(), b"/.task-tmp/\n")
+        staged = engine.stage_slice(self.repo, "batch", "build", cleanup=True)
+        self.assertNotIn("warnings", staged)
+        self.assertFalse(wt.exists())
+
+    def test_dirty_diagnostics_include_untrusted_ignores_and_modified_rules(self):
+        def worker(request):
+            wt = Path(request.cwd)
+            self.commit(request)
+            nested = wt / "src/concealed"
+            nested.mkdir()
+            (nested / ".gitignore").write_text("*\n")
+            (nested / "payload").touch()
+            (wt / ".gitignore").write_text("*.tmp\nroot-cache/\n")
+            (wt / "root-cache").mkdir()
+            (wt / "root-cache/build.tmp").touch()
+            with (wt / ".task-tmp/step-repo.git/info/exclude").open("a") as exclude:
+                exclude.write("private.log\n")
+            (wt / "private.log").touch()
+            return complete()
+
+        (self.repo / ".gitignore").write_text("*.tmp\n")
+        command(self.repo, "add", ".gitignore")
+        command(self.repo, "commit", "-qm", "Ignore temporary files")
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "dirty")
+        result = engine.run_slice(self.repo, "batch", "dirty")
+        self.assertEqual(result["reason"], "CLONE_DIRTY")
+        self.assertFalse(result["clean"])
+        self.assertEqual(result["dirty_paths"],
+                         [".gitignore", "private.log", "root-cache/", "src/concealed/.gitignore",
+                          "src/concealed/payload"])
+        self.assertNotIn("dirty_paths_total", result)
+
+    def test_self_ignoring_untracked_rule_is_dirty_with_no_other_changes(self):
+        def worker(request):
+            self.commit(request)
+            nested = Path(request.cwd) / "src/concealed"
+            nested.mkdir()
+            (nested / ".gitignore").write_text("*\n")
+            (nested / "payload").touch()
+            self.assertEqual(command(request.cwd, "status", "--porcelain").stdout, "")
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "hidden")
+        result = engine.run_slice(self.repo, "batch", "hidden")
+        self.assertEqual(result["reason"], "CLONE_DIRTY")
+        self.assertEqual(result["dirty_paths"], ["src/concealed/.gitignore", "src/concealed/payload"])
+
+    def test_dirty_paths_fold_large_directories_and_limit_auto_heal_findings(self):
+        limit = _git.DIRTY_PATHS_LIMIT
+        loose = [f"loose-{index:02}.tmp" for index in range(limit + 2)]
+        expected = ["build/", *loose[:limit - 1]]
+
+        def worker(request):
+            payload = parsed_prompt(request)
+            wt = Path(request.cwd)
+            build = wt / "build"
+            if payload["round_id"] == "r1":
+                self.commit(request)
+                build.mkdir()
+                for index in range(500):
+                    (build / str(index)).touch()
+                for name in loose:
+                    (wt / name).touch()
+            else:
+                findings = json.loads(payload["findings"])
+                self.assertEqual(findings["dirty_paths"], expected)
+                self.assertEqual(findings["dirty_paths_total"], len(loose) + 1)
+                shutil.rmtree(build)
+                for name in loose:
+                    (wt / name).unlink()
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "heal-paths")
+        result = engine.run_slice(self.repo, "batch", "heal-paths", max_attempts=2)
+        self.assertTrue(result["auto_healed"], result)
+        first = engine.status(self.repo, "batch")["run"]["slices"]["heal-paths"]["rounds"][0]
+        self.assertEqual(first["dirty_paths"], expected)
+        self.assertEqual(first["dirty_paths_total"], len(loose) + 1)
+
+    def test_blocked_reverify_uses_latest_worker_contract_across_rounds(self):
+        calls = []
+
+        def worker(request):
+            payload = parsed_prompt(request)
+            calls.append(payload["round_id"])
+            self.commit(request, destination=f"src/{calls[-1]}.txt")
+            return TurnResult(True, 0, worker_state="blocked", summary="Verification is unavailable")
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "blocked", command_line="exit 1")
+
+        def update(**patch):
+            engine.update_spec(self.repo, "batch", "blocked", patch=patch)
+
+        def denied(last, reason, *, round_number):
+            with self.assertRaises(BbxError) as caught:
+                engine.reverify_slice(self.repo, "batch", "blocked", expect_round=round_number)
+            failure = caught.exception
+            self.assertEqual(failure.code, "NO_COMPLETED_CANDIDATE")
+            for detail in ("blocked", last["head_sha"], last["round_id"], "worker_state=blocked", reason, "bbx run"):
+                self.assertIn(detail, failure.message)
+
+        r1 = engine.run_slice(self.repo, "batch", "blocked")
+        self.assertTrue(r1["fence_ok"], r1)
+        denied(r1, "verify_cmd is unchanged", round_number=1)
+        update(verify_cmd="exit 2", intent="Different intent")
+        denied(r1, "intent, acceptance criteria, or scope differs", round_number=1)
+        update(intent="Write a file", acceptance=["Different acceptance"])
+        denied(r1, "intent, acceptance criteria, or scope differs", round_number=1)
+        update(acceptance=[])
+        r2 = engine.run_slice(self.repo, "batch", "blocked", expect_round=1)
+        denied(r2, "verify_cmd is unchanged", round_number=2)
+        update(verify_cmd="exit 3")
+        r3 = engine.run_slice(self.repo, "batch", "blocked", expect_round=2)
+        update(verify_cmd="exit 8", scope={"allowed": ["**"], "protected": ["src/protected.txt"]})
+        denied(r3, "intent, acceptance criteria, or scope differs", round_number=3)
+        update(scope=r3["spec"]["scope"])
+        synthetic = engine.reverify_slice(self.repo, "batch", "blocked", expect_round=3)
+        self.assertEqual(synthetic["reason"], "VERIFY_NONZERO_EXIT")
+        self.assertEqual(synthetic["turn"]["worker_state"], "completed")
+        update(verify_cmd="exit 3")
+        denied(r3, "verify_cmd is unchanged", round_number=4)
+        update(verify_cmd="test -f src/r3.txt")
+        verified = engine.reverify_slice(self.repo, "batch", "blocked", expect_round=4, auto_stage=True)
+        self.assertEqual(verified["staged_oid"], r3["head_sha"])
+        self.assertEqual(calls, ["r1", "r2", "r3"])
+        self.assertTrue(engine.land_batch(self.repo, "batch")["advanced"])
+
+    def test_blocked_reverify_rejects_latest_unsuccessful_turn_at_same_head(self):
+        def worker(request):
+            if parsed_prompt(request)["round_id"] == "r1":
+                self.commit(request)
+                return TurnResult(True, 0, worker_state="blocked")
+            return TurnResult(False, 75, worker_state="blocked", can_retry_salvage=True)
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "blocked")
+        first = engine.run_slice(self.repo, "batch", "blocked")
+        second = engine.run_slice(self.repo, "batch", "blocked")
+        self.assertTrue(second["fence_ok"], second)
+        self.assertEqual(second["pinned_oid"], first["pinned_oid"])
+        engine.update_spec(self.repo, "batch", "blocked", patch={"verify_cmd": "test -f src/blocked.txt"})
+        with self.assertRaises(BbxError) as caught:
+            engine.reverify_slice(self.repo, "batch", "blocked")
+        self.assertEqual(caught.exception.code, "NO_COMPLETED_CANDIDATE")
+        self.assertIn("r2", caught.exception.message)
+        self.assertIn("no successful blocked receipt", caught.exception.message)
+
+    def test_recast_archives_broken_store_and_resumes_rebuilding_from_base(self):
+        def worker(request):
+            self.commit(request)
+            return complete()
+
+        engine = WorktreeOccEngine(worker, git_fence=check_git_fence)
+        run = self.init(engine, "damaged", "ledger")
+        slice_dir = Path(run["slices"]["damaged"]["wt_real"])
+        completed = engine.run_slice(self.repo, "batch", "damaged")
+        self.assertTrue(completed["ok"], completed)
+        shutil.rmtree(slice_dir / ".task-tmp/step-repo.git")
+        (slice_dir / "unsaved").write_text("keep this")
+        rename = Path.rename
+
+        def interrupt(source, target):
+            if target == slice_dir:
+                raise KeyboardInterrupt
+            return rename(source, target)
+
+        with patch.object(Path, "rename", interrupt), self.assertRaises(KeyboardInterrupt):
+            engine.recast_slice(self.repo, "batch", "damaged")
+        pending = engine.status(self.repo, "batch")["run"]["slices"]["damaged"]["pending_recast"]
+        archive = Path(pending["archive"])
+        self.assertEqual((archive / "unsaved").read_text(), "keep this")
+        self.assertFalse((archive / ".task-tmp/step-repo.git").exists())
+        self.assertFalse(slice_dir.exists())
+        recovered = engine.recast_slice(self.repo, "batch", "damaged")
+        self.assertEqual(recovered["archive"], str(archive))
+        self.assertEqual(recovered["previous_head_source"], "imported_ref")
+        self.assertEqual(recovered["previous_head_sha"], completed["head_sha"])
+        self.assertEqual(recovered["damaged_reason"], "WORKER_GIT_DENY")
+        self.assertEqual(_git.head(slice_dir), self.base)
+        self.assertTrue(_git.clean(slice_dir, worker=True))
+        self.assertTrue(engine.run_slice(self.repo, "batch", "damaged")["ok"])
+
+        ledger_dir = Path(run["slices"]["ledger"]["wt_real"])
+        shutil.rmtree(ledger_dir / ".task-tmp/step-repo.git")
+        recovered = engine.recast_slice(self.repo, "batch", "ledger")
+        self.assertEqual(recovered["previous_head_source"], "ledger")
+        self.assertEqual(recovered["previous_head_sha"], self.base)
+        self.assertEqual(_git.head(ledger_dir), self.base)
+
+    def test_recast_rejects_a_worktree_path_mismatched_in_the_ledger(self):
+        engine = WorktreeOccEngine(lambda _: complete())
+        self.init(engine, "alpha", "beta")
+        _, state = _git.repository(self.repo)
+        run = state.run("batch")
+        other = run["slices"]["beta"]["wt_real"]
+        run["slices"]["alpha"]["wt_real"] = other
+        state.save_run(run)
+        with self.assertRaises(BbxError) as caught:
+            engine.recast_slice(self.repo, "batch", "alpha")
+        self.assertEqual(caught.exception.code, "WORKER_PATH_DENY")
+        self.assertTrue(Path(other).is_dir())
+        self.assertIsNone(state.run("batch")["slices"]["alpha"]["pending_recast"])
 
     def test_cow_checkout_has_independent_files_and_objects(self):
         engine = WorktreeOccEngine(lambda _: complete())
@@ -573,6 +811,51 @@ class WorktreeOccExam(unittest.TestCase):
             self.assertTrue(result["ok"], result)
         result = _verify.verify(self.repo, self.base, "printf 'no tests ran\\n'; exit 5")
         self.assertEqual(result["reason"], "VERIFY_NONZERO_EXIT")
+
+    def test_verify_js_cache_paths_and_pnpm_configuration(self):
+        cache = self.root / ".cache/bbx-verify"
+        frozen = (
+            'test "$npm_config_cache" = "$1/npm" '
+            '&& test "$pnpm_config_store_dir" = "$1/pnpm-store" '
+            '&& test "$npm_config_store_dir" = "$pnpm_config_store_dir" '
+            '&& test "$YARN_CACHE_FOLDER" = "$1/yarn" '
+            '&& test "$YARN_GLOBAL_FOLDER" = "$1/yarn-global"'
+        )
+        if pnpm := shutil.which("pnpm"):
+            frozen += f' && test "$({shlex.quote(pnpm)} config get store-dir)" = "$pnpm_config_store_dir"'
+        with patch.object(Path, "home", return_value=self.root):
+            result = _verify.verify(self.repo, self.base, f"set -- {shlex.quote(str(cache))}; {frozen}")
+        self.assertTrue(result["ok"], result)
+        for name in ("npm", "pnpm-store", "yarn", "yarn-global"):
+            self.assertTrue((cache / name).is_dir())
+            self.assertEqual(list((cache / name).glob(".write-check-*")), [])
+
+    def test_verify_falls_back_when_an_existing_cache_is_read_only(self):
+        read_only = self.root / ".cache/bbx-verify/yarn"
+        read_only.mkdir(parents=True)
+        read_only.chmod(0o500)
+        self.addCleanup(read_only.chmod, 0o700)
+        frozen = (
+            'test "$CARGO_TARGET_DIR" = "$TMPDIR/cache/cargo-target" '
+            '&& test "$npm_config_cache" = "$TMPDIR/cache/npm" '
+            '&& test "$pnpm_config_store_dir" = "$TMPDIR/cache/pnpm-store" '
+            '&& test "$YARN_CACHE_FOLDER" = "$TMPDIR/cache/yarn" '
+            '&& printf writable > "$YARN_CACHE_FOLDER/test"'
+        )
+        probe = tempfile.NamedTemporaryFile
+
+        def deny_read_only(**kwargs):
+            if kwargs["dir"] == read_only:
+                raise PermissionError(str(read_only))
+            return probe(**kwargs)
+
+        with patch.object(Path, "home", return_value=self.root):
+            if os.access(read_only, os.W_OK):
+                with patch.object(tempfile, "NamedTemporaryFile", side_effect=deny_read_only):
+                    result = _verify.verify(self.repo, self.base, frozen)
+            else:
+                result = _verify.verify(self.repo, self.base, frozen)
+        self.assertTrue(result["ok"], result)
 
     def test_scope_allows_root_files_with_double_star_and_preserves_protection(self):
         check_path("src/cafe\u0301.py", {"allowed": ["SRC/CAFÉ.PY"], "protected": []})
@@ -1008,6 +1291,26 @@ class WorktreeOccExam(unittest.TestCase):
         item = engine.status(self.repo, "batch")["run"]["slices"]["racer"]
         self.assertIsNone(item["pending_race"])
         self.assertIsNone(item["session_id"])
+
+    def test_race_all_blocked_reports_no_reverify_candidate(self):
+        def worker(request):
+            self.commit(request)
+            return TurnResult(True, 0, worker_state="blocked")
+
+        engine = WorktreeOccEngine(worker)
+        run = self.init(engine, "racer")
+        wt = Path(run["slices"]["racer"]["wt_real"])
+        result = engine.run_slice(self.repo, "batch", "racer", race=2)
+        self.assertEqual(result["reason"], "RACE_NO_WINNER")
+        self.assertIn("No race candidate is available for reverify", result["hint"])
+        self.assertEqual([row["reason"] for row in result["race_candidates"]], ["WORKER_NOT_COMPLETED"] * 2)
+        self.assertEqual(list(wt.parent.glob(".race-*")), [])
+        self.assertEqual(_git.head(wt), self.base)
+        self.assertIsNone(_git.ref_oid(self.repo, _git.imported_ref("batch", "racer")))
+        engine.update_spec(self.repo, "batch", "racer", patch={"verify_cmd": "test -f src/racer.txt"})
+        with self.assertRaises(BbxError) as caught:
+            engine.reverify_slice(self.repo, "batch", "racer")
+        self.assertEqual(caught.exception.code, "NO_COMPLETED_CANDIDATE")
 
     def test_run_batch_head_start_is_bounded_and_scorecard_preserves_slice_errors(self):
         first = Event()

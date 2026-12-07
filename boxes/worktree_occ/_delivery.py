@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
-from vocab import BbxError, parse_branch_ref, parse_commit_oid
+from vocab import BbxError, CHILD_WORKTREES_DIR, parse_branch_ref, parse_commit_oid
 
 from . import _git as g
 from ._clones import chain, changes, check_tree
@@ -45,7 +45,7 @@ def instance(state, target):
 def _child_path(state, target):
     key = sha256(os.fsencode(target)).hexdigest()[:16]
     stem = target.rsplit("/", 1)[-1][:48]
-    return state.workspace_root / "children" / f"{stem}-{key}"
+    return state.workspace_root / CHILD_WORKTREES_DIR / f"{stem}-{key}"
 
 
 def child(repo, state, target):

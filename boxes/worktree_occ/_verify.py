@@ -15,7 +15,17 @@ from ._clones import check_tree
 
 _TIMEOUT = 300
 _TAIL = 8192
-_CACHES = {"CARGO_TARGET_DIR": "cargo-target", "UV_CACHE_DIR": "uv", "PIP_CACHE_DIR": "pip", "GOCACHE": "go"}
+_CACHES = {
+    "CARGO_TARGET_DIR": "cargo-target",
+    "UV_CACHE_DIR": "uv",
+    "PIP_CACHE_DIR": "pip",
+    "GOCACHE": "go",
+    "npm_config_cache": "npm",
+    "pnpm_config_store_dir": "pnpm-store",
+    "npm_config_store_dir": "pnpm-store",
+    "YARN_CACHE_FOLDER": "yarn",
+    "YARN_GLOBAL_FOLDER": "yarn-global",
+}
 
 
 def _checkout(repo, oid, target):
@@ -133,10 +143,13 @@ def _signal_group(pid, sig):
 
 
 def _cache_dirs(env, cache):
-    for name, directory in _CACHES.items():
+    for directory in dict.fromkeys(_CACHES.values()):
         path = cache / directory
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        env[name] = str(path)
+        with tempfile.NamedTemporaryFile(dir=path, prefix=".write-check-") as probe:
+            probe.write(b"\0")
+            probe.flush()
+    env.update({name: str(cache / directory) for name, directory in _CACHES.items()})
 
 
 def _vacuous(log):

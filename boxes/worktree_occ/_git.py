@@ -5,12 +5,15 @@ import os
 from pathlib import Path
 import subprocess
 
-from vocab import BbxError, parse_commit_oid
+from vocab import BbxError, WORKTREE_ROOT_PREFIX, parse_commit_oid
 
 from ._state import State
 
 MAIN_REF = "refs/heads/main"
 REF_ROOT = "refs/bbx/v10"
+DIRTY_PATHS_LIMIT = 20
+_WORKER_PATHS = (".", ":(top,exclude).task-tmp")
+_TRACKED_DIFF = ("--no-ext-diff", "--ignore-submodules=none")
 IDENTITY_CONFIG = {
     "user.name": "BBX Worker",
     "user.email": "bbx-worker@localhost",
@@ -82,7 +85,7 @@ def repository(repo):
     common = Path(line(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
     primary = next(path for path, _ in worktrees(repo))
     suffix = sha256(os.fsencode(common)).hexdigest()[:16]
-    return primary, State(common, primary.parent / f".bbx-worktrees-{suffix}")
+    return primary, State(common, primary.parent / f"{WORKTREE_ROOT_PREFIX}{suffix}")
 
 
 def staged_ref(run_id, slice_id):
@@ -93,19 +96,72 @@ def imported_ref(run_id, slice_id):
     return f"{REF_ROOT}/imported/{run_id}/{slice_id}"
 
 
+def _hidden_tracked(repo):
+    return (entry[2:] for entry in output(repo, "ls-files", "-v", "-z").split(b"\0")
+            if entry.startswith(b"S ") or entry[:1].islower())
+
+
+def _untracked(repo, worker):
+    ignores = ("--exclude-per-directory=.gitignore",) if worker else ("--exclude-standard",)
+    paths = _WORKER_PATHS if worker else (".",)
+    return output(repo, "ls-files", "--others", "--directory", "--no-empty-directory", *ignores, "-z", "--", *paths)
+
+
+def _committed_gitignores(repo, tip):
+    for entry in output(repo, "ls-tree", "-r", "-z", tip).split(b"\0"):
+        metadata, _, path = entry.partition(b"\t")
+        if metadata.startswith((b"100644 ", b"100755 ")) and path.rsplit(b"/", 1)[-1] == b".gitignore":
+            yield path
+
+
+def _untrusted_ignored(repo, tip, *, changed=()):
+    # Matching status reports ignored leaves or directly ignored directories.
+    # ls-files --ignored --directory can collapse either to an unmatched ancestor.
+    status = output(repo, "-c", f"core.excludesFile={os.devnull}", "status", "--porcelain=v1", "-z",
+                    "--no-renames", "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=all",
+                    "--", *_WORKER_PATHS)
+    paths = [entry[3:] for entry in status.split(b"\0")
+             if entry.startswith(b"!! ") and not entry[3:].startswith(b".task-tmp/") and entry[3:] != b".task-tmp"]
+    if not paths:
+        return
+    trusted = set(_committed_gitignores(repo, tip)) - set(changed)
+    matches = git(repo, "-c", f"core.excludesFile={os.devnull}", "check-ignore", "-v", "-n", "-z", "--no-index",
+                  "--stdin", input=b"\0".join(paths) + b"\0", check=False)
+    if matches.returncode not in (0, 1):
+        raise BbxError("git", "GIT_FAILED", os.fsdecode(matches.stderr).strip() or "check-ignore",
+                       exit_code=matches.returncode)
+    fields = matches.stdout.split(b"\0")[:-1]
+    for offset in range(0, len(fields), 4):
+        source, _, pattern, path = fields[offset:offset + 4]
+        if source not in trusted or pattern.startswith(b"!"):
+            yield path
+
+
 def clean(repo, *, expected=None, worker=False):
-    tracked = output(repo, "ls-files", "-v", "-z").split(b"\0")
-    if (any(entry.startswith(b"S ") or entry[:1].islower() for entry in tracked)
-            or output(repo, "ls-files", "--unmerged", "-z")):
+    if next(_hidden_tracked(repo), None) is not None or output(repo, "ls-files", "--unmerged", "-z"):
         return False
-    if expected is not None and git(repo, "diff", "--cached", "--quiet", "--no-ext-diff",
-                                    "--ignore-submodules=none", expected, "--", check=False).returncode:
+    if worker and expected is None:
+        expected = head(repo)
+    if expected is not None and git(repo, "diff", "--cached", "--quiet", *_TRACKED_DIFF,
+                                    expected, "--", check=False).returncode:
         return False
-    if git(repo, "diff", "--quiet", "--no-ext-diff", "--ignore-submodules=none", "--", check=False).returncode:
+    if git(repo, "diff", "--quiet", *_TRACKED_DIFF, "--", check=False).returncode or _untracked(repo, worker):
         return False
-    pathspecs = (".", ":(top,exclude).task-tmp") if worker else (".",)
-    ignores = () if worker else ("--exclude-standard",)
-    return not output(repo, "ls-files", "--others", *ignores, "-z", "--", *pathspecs)
+    return not worker or next(_untrusted_ignored(repo, expected), None) is None
+
+
+def dirty_paths(repo, *, expected=None, worker=False, limit=DIRTY_PATHS_LIMIT):
+    tip = head(repo) if expected is None else expected
+    tracked = set(_hidden_tracked(repo))
+    for args in ((), ("--cached", tip)):
+        changed = output(repo, "diff", "--name-only", "--no-renames", "-z", *_TRACKED_DIFF, *args, "--")
+        tracked.update(path for path in changed.split(b"\0") if path)
+    paths = tracked | set(_untracked(repo, worker).split(b"\0"))
+    if worker:
+        paths.update(_untrusted_ignored(repo, tip, changed=tracked))
+    paths.discard(b"")
+    sample = sorted(map(os.fsdecode, paths))[:limit]
+    return sample, len(paths)
 
 
 def publish_ref(repo, ref, oid):

@@ -16,7 +16,7 @@ from vocab import BbxError, parse_run_id, parse_slice_id
 
 from . import _clones as clones, _delivery as delivery, _git as g
 from ._rounds import SliceRounds, item_for, latest, missing_spec, require_open, slice_base, spec
-from ._state import sync_directory
+from ._state import directory, sync_directory
 
 
 def _ids(run_id, slice_id):
@@ -276,20 +276,46 @@ class WorktreeOccEngine:
                 run = state.run(run_id)
                 item = item_for(run, slice_id)
                 pending = item["pending_recast"]
-                wt = Path(item["wt_real"])
+                wt = clones.worker_path(state, run_id, slice_id)
+                if str(wt) != item["wt_real"] or item["slice_id"] != slice_id:
+                    raise BbxError("recast", "WORKER_PATH_DENY", str(wt))
+                directory(wt.parent.parent)
+                directory(wt.parent)
+                directory(wt)
+                base = slice_base(run, item)
                 if not pending:
                     require_open(run, item)
-                    clones.inspect_worker(wt, run_id, slice_id, self._fence)
-                    pending = {"archive": str(wt.parent / f".recast-{uuid4().hex}"), "reason": reason,
-                               "previous_head_sha": g.head(wt)}
+                    archive = str(wt.parent / f".recast-{uuid4().hex}") if wt.exists() else None
+                    pending = {"archive": archive, "reason": reason}
+                    try:
+                        clones.inspect_worker(wt, run_id, slice_id, self._fence)
+                        pending.update(previous_head_sha=g.head(wt), previous_head_source="worktree")
+                    except (BbxError, OSError) as exc:
+                        damaged = exc.code if isinstance(exc, BbxError) else type(exc).__name__
+                        if isinstance(exc, BbxError) and damaged not in {
+                            "WORKER_GIT_DENY", "WORKER_GIT_CONFIG_DENY", "BAD_STATE_PATH", "GIT_FAILED",
+                            "GIT_DIRECTORY_DENY",
+                        }:
+                            raise
+                        imported = g.ref_oid(repo, g.imported_ref(run_id, slice_id))
+                        pending.update(previous_head_sha=imported or item["head_sha"],
+                                       previous_head_source="imported_ref" if imported else "ledger",
+                                       damaged_reason=damaged)
                     item["pending_recast"] = pending
                     state.save_run(run)
-            archive = Path(pending["archive"])
-            if not archive.exists():
-                wt.rename(archive)
-                sync_directory(wt.parent)
-            base = slice_base(run, item)
+                else:
+                    # Older pending records capture HEAD only after a successful inspection.
+                    pending.setdefault("previous_head_source", "worktree")
+            if pending["archive"]:
+                archive = Path(pending["archive"])
+                if archive.parent != wt.parent or not archive.name.startswith(".recast-"):
+                    raise BbxError("recast", "WORKER_PATH_DENY", str(archive))
+                if not directory(archive).exists():
+                    wt.rename(archive)
+                    sync_directory(wt.parent)
             clones.create_worker(repo, wt, base, run_id, slice_id, self._hooks, self._fence)
+            if g.head(wt) != base:
+                raise BbxError("recast", "STEP_HEAD_CONFLICT", str(wt))
             with state.run_lock(run_id):
                 run = state.run(run_id)
                 item = item_for(run, slice_id)
