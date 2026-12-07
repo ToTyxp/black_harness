@@ -274,10 +274,10 @@ class SecurityGuardContractTests(unittest.TestCase):
         merge = self.bbx("merge-main", ".", "feat/topic", "a" * 40)
         update = self.bbx("update-spec", ".", "run-1", "security", "--patch", "{}")
         worker = f'[SUBAGENT_LOCK role=worker task=security wt="{self.wt}"]'
-        for command in (merge, update):
+        for command, action in ((merge, "force_ask"), (update, "ask")):
             for source in (command, shlex.join(["sh", "-c", command])):
                 with self.subTest(source=source):
-                    self.assertEqual(self.host(command=source).action, "ask")
+                    self.assertEqual(self.host(command=source).action, action)
                     for login in (worker, ""):
                         self.assertEqual(self.host(command=source, login=login).action, "deny")
         for source in (
@@ -290,6 +290,7 @@ class SecurityGuardContractTests(unittest.TestCase):
             merge + " && git push",
             "git push && " + merge,
             shlex.join(["sh", "-c", merge + " && git push"]),
+            update + " && " + merge,
         ):
             with self.subTest(source=source):
                 self.assertEqual(self.host(command=source).action, "force_ask")
@@ -591,9 +592,11 @@ class SecurityGuardContractTests(unittest.TestCase):
 
     def test_nested_shell_depth_and_verdict_precedence(self):
         merge = self.bbx("merge-main", ".", "feat/topic", "a" * 40)
+        update = self.bbx("update-spec", ".", "run-1", "security", "--patch", "{}")
         reset = merge + " && git reset --hard"
         for source, action in (
-            ("true", "abstain"), (merge, "ask"), (reset, "force_ask"), (reset + " && cat ~/.netrc", "deny"),
+            ("true", "abstain"), (merge, "force_ask"), (update, "ask"),
+            (reset, "force_ask"), (reset + " && cat ~/.netrc", "deny"),
         ):
             for depth in range(1, 4):
                 source = shlex.join(["sh", "-c", source])
@@ -636,7 +639,7 @@ class SecurityGuardContractTests(unittest.TestCase):
             ("run", bound, "allow"),
             ("land-batch", run, "allow"),
             ("reverify", bound, "allow"),
-            ("merge-main", {**repo, "branch": "feat/topic", "verified_sha": "a" * 40}, "ask"),
+            ("merge-main", {**repo, "branch": "feat/topic", "verified_sha": "a" * 40}, "force_ask"),
             ("update-spec", {**bound, "patch": {"verify_cmd": "python3 -B -m unittest"}}, "ask"),
         ):
             for tool, payload in self.mcp_calls(subcommand, args):

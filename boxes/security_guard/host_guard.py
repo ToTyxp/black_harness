@@ -15,7 +15,7 @@ from contracts.guard_contract import GuardVerdict, HostToolRequest, SessionIdent
 from vocab.ids import parse_run_id, parse_slice_id
 
 from .bbx_command import BbxInvocation, parse_invocation
-from .command_policy import ASK_BBX, inspect_shell
+from .command_policy import ASK_BBX, FORCE_ASK_BBX, inspect_shell
 from .policy import SLICE_WORKTREE_WRITE_DENY, ProtectedPaths, absolute, authenticate, contained, path_forms
 from .shell_guard import split_commands
 
@@ -156,10 +156,10 @@ def _command_verdict(
         if lock is not None:
             reason = _locked_bbx(invocation, identity, cwd, protected.home, lookup)
             return ("deny", reason) if reason else ("allow", "")
+        if subcommand in FORCE_ASK_BBX or (subcommand == "gc" and "--apply" in command.options):
+            return "force_ask", "BBX operation requires host confirmation."
         if subcommand in ASK_BBX:
             return "ask", "BBX operation requires host confirmation."
-        if subcommand == "gc" and "--apply" in command.options:
-            return "force_ask", "BBX operation requires host confirmation."
         if subcommand in _COORDINATOR_BBX:
             return "allow", ""
 
@@ -190,6 +190,8 @@ def _mcp_verdict(
         return GuardVerdict("deny", SLICE_WORKTREE_WRITE_DENY, identity)
     if reason := _bbx_payload_denial(subcommand, args.get("repo"), args, cwd, protected):
         return GuardVerdict("deny", reason, identity)
+    if subcommand in FORCE_ASK_BBX:
+        return GuardVerdict("force_ask", "BBX operation requires host confirmation.", identity)
     if subcommand in ASK_BBX:
         return GuardVerdict("ask", "BBX operation requires host confirmation.", identity)
     return GuardVerdict("allow", identity=identity)

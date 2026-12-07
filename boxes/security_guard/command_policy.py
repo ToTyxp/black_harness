@@ -17,7 +17,8 @@ from .shell_guard import (
 )
 
 
-ASK_BBX = frozenset({"update-spec", "merge-main"})
+ASK_BBX = frozenset({"update-spec"})
+FORCE_ASK_BBX = frozenset({"merge-main"})
 _RELEASE_SCRIPTS = frozenset({"publish-release.sh", "publish-plugin-release.sh"})
 _HOST_PROGRAMS = frozenset({"sudo", "su", "launchctl", "security", "osascript"})
 _REMOVAL = frozenset({"rm", "rmdir"})
@@ -368,6 +369,7 @@ def _check_segment(
         or bool(shell_argv and _program(shell_argv[0], command_cwd, paths) in _RELEASE_SCRIPTS)
         or git_subcommand == "push"
         or not worker and program == "git" and _is_destructive_git(git_subcommand, git_args)
+        or bbx_subcommand in FORCE_ASK_BBX
         or bbx_subcommand == "gc" and "--apply" in script[2:]
     )
     try:
