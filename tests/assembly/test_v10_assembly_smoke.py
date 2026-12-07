@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 import fcntl
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -17,11 +19,13 @@ import textwrap
 import unittest
 from unittest.mock import patch
 
+from assembly.bbx_cli import main as bbx_main
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
 from assembly.container import build_runtime
 from boxes.fact_ledger import FactLedger
 from boxes.worktree_occ import _git
 from contracts.cli_contract import CLI_CONTRACT_VERSION
+from contracts.runner_contract import TurnRequest, TurnResult
 from tests.assembly.fixtures import (
     SCORECARD_METRICS, SHARED_CONTENT, SHARED_FILE, LoopbackListener, git, init_repo, mcp_session,
 )
@@ -802,6 +806,35 @@ class AssemblySmokeTests(unittest.TestCase):
         self.assertEqual((code, receipt["code"]), (1, "OUTPUT_WRITE_FAILED"), receipt)
         self.assertTrue(out.is_symlink())
         self.assertEqual(target.read_text(encoding="utf-8"), "original")
+
+    def test_exec_receipt_flags_readonly_head_drift_and_keeps_cow_pinned(self) -> None:
+        repo = self.tmp / "drift"
+        init_repo(repo)
+        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+
+        def advance_during_turn(request: TurnRequest) -> TurnResult:
+            git(repo, "commit", "--allow-empty", "-m", "Concurrent change")
+            return TurnResult(True, 0, raw_text=_git.head(Path(request.cwd)))
+
+        for sandbox in ("readonly", "cow"):
+            with self.subTest(sandbox=sandbox):
+                before = _git.head(repo)
+                with patch.object(rt.runner, "run_turn", side_effect=advance_during_turn):
+                    with redirect_stdout(StringIO()) as stdout:
+                        code = bbx_main(["exec", str(repo), "--prompt-text", "Review", "--sandbox", sandbox],
+                                        container=rt)
+                receipt = json.loads(stdout.getvalue())
+                self.assertEqual(code, 0, receipt)
+                after = _git.head(repo)
+                self.assertNotEqual(after, before)
+                if sandbox == "readonly":
+                    self.assertEqual(receipt["raw_text"], after)
+                    self.assertIsNone(receipt["repo_head_sha"])
+                    self.assertIs(receipt["head_drifted"], True)
+                else:
+                    self.assertEqual(receipt["raw_text"], before)
+                    self.assertEqual(receipt["repo_head_sha"], before)
+                    self.assertFalse(receipt.get("head_drifted"))
 
     def test_slices_file_merges_protect_and_rejects_disallowed_verify_commands(self) -> None:
         repo = self.tmp / "file-batch"

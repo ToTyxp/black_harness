@@ -32,12 +32,12 @@ tools: [read_file, edit_file, write_file, run_command, call_mcp_tool, manage_tas
 
 ## 4. 分支收口集中审查
 
-清完全部开放批次后调用 `bbx_exec(child_wt, sandbox="cow", multi_agent=True, agy_session=<coordinator_cid>, instructions=CODE_REVIEW_PROMPT.md)`。由独立 Codex 分身对照主控原始会话核验锁定意图、实跑聚焦的测试和边界探针并检查漏测。发现缺陷时补派一轮 `bbx_work` 并复审，仍有阻断项则按实回报。
+清完全部开放批次后调用 `bbx_exec(child_wt, sandbox="cow", multi_agent=True, agy_session=<coordinator_cid>, instructions=CODE_REVIEW_PROMPT.md)`。CoW 副本携带源仓的 `refs/heads/main`，审查时将其提交记录为 `main_base_sha`，用 `git diff refs/heads/main...HEAD` 核对分支差异。由独立 Codex 分身对照主控原始会话核验锁定意图、实跑聚焦的测试和边界探针并检查漏测。发现缺陷时补派一轮 `bbx_work` 并复审，仍有阻断项则按实回报。
 
-在 `child_wt` 做确定性预检，确认工作树干净，在隔离副本实跑分支门禁并记录受验提交为 `verified_sha`。将审查回执的 `repo_head_sha` 记为 `reviewed_sha`，确认 `reviewed_sha == verified_sha` 且二者都等于分支 HEAD。
+在 `child_wt` 做确定性预检，确认工作树干净，在隔离副本实跑分支门禁并记录受验提交为 `verified_sha`。以 CoW 审查回执的 `repo_head_sha` 为 `reviewed_sha` 的唯一依据，确认 `reviewed_sha == verified_sha` 且二者都等于分支 HEAD。
 
 ## 5. 顺次收口同步与交卷
 
-用 `send_message` 向主控交回 `{branch, verified_sha, reviewed_sha, main_base_sha, diff_stat, test_evidence, review_verdict, assumptions}`。以 `main_base_sha` 标明该轮交付所基于的主干提交，`diff_stat` 汇总自该基线的分支改动，`test_evidence` 记录实跑命令、结果和阻断项。所有并行分支交卷后，主控顺次合回主干。
+用 `send_message` 向主控交回 `{branch, verified_sha, reviewed_sha, main_base_sha, diff_stat, test_evidence, review_verdict, assumptions}`。`main_base_sha` 标明该轮审查使用的主干提交，`diff_stat` 汇总从该提交与分支 HEAD 的共同基点起的分支改动，`test_evidence` 记录实跑命令、结果和阻断项。所有并行分支交卷后，主控顺次合回主干。
 
 主控因 `main` 前进唤回时，先核对上游差异。上游触及 `protect` 文件时将路径和上游提交交回主控。其余情况在已登记的 `child_wt` 执行 `git merge main`，再对合并 HEAD 实跑集成门禁并取得同一 SHA 的 CoW 审查证据。合并面较小时聚焦上游增量，涉及跨分支交互或高风险改动时重跑完整分支审查。按新 HEAD 更新回执。主控负责 `merge-main`。

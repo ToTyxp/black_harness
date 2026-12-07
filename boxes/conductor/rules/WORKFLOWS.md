@@ -53,7 +53,7 @@ description: BBX 隔离编队、异常恢复、验测交付与审查手册。
 
 队长在主仓只读探路，定点查源码、公开契约与契约测试，Git 查询使用 `git --no-optional-locks`；对独立问题可用 `readonly` 和 `multi_agent=true` 并行探路。按用户要求进行的计划核验也使用 `readonly`，档位与输入见 [bbx-plan-max](../skills/bbx-plan-max/SKILL.md)。
 
-队长在分支波次全部合流后调用 `bbx_exec(sandbox='cow', multi_agent=true, agy_session=...)`，把登记的 `child_wt` 作为 `repo`。在隔离副本对照主控会话核验锁定意图，并行实跑门禁与边界探针，排查关键漏测。用 Issue 卡片报告可复现缺陷。发现问题时补派一轮 `bbx_work`，修正后按最终变更面复审。用回执的 `repo_head_sha` 记录 `reviewed_sha`。
+队长在分支波次全部合流后调用 `bbx_exec(sandbox='cow', multi_agent=true, agy_session=...)`，把登记的 `child_wt` 作为 `repo`。在隔离副本对照主控会话核验锁定意图，并行实跑门禁与边界探针，排查关键漏测。CoW 副本携带源仓的 `refs/heads/main`，将其提交记录为 `main_base_sha`，用 `git diff refs/heads/main...HEAD` 核对分支差异。用 Issue 卡片报告可复现缺陷。发现问题时补派一轮 `bbx_work`，修正后按最终变更面复审。以 CoW 审查回执的 `repo_head_sha` 为 `reviewed_sha` 的唯一依据。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <repo> --sandbox readonly --multi-agent --agy-session <cid> --instructions <conductor_prompts>/PLAN_AUDIT_PROMPT.md --prompt <discovery_scope> --out <discovery_out> --effort <level>

@@ -209,6 +209,26 @@ class WorktreeOccExam(unittest.TestCase):
         self.assertEqual(_git.head(self.repo), verified)
         self.assertFalse(child.exists())
 
+    def test_merge_cleanup_rejects_locked_child_before_advancing_main(self):
+        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        child = Path(engine.child_create(self.repo, "delivery").child_wt)
+        command(child, "commit", "--allow-empty", "-m", "Verified change")
+        verified = _git.head(child)
+        _, state = _git.repository(self.repo)
+        records = state.subdir("merges")
+        before = list(records.iterdir()) if records.exists() else []
+
+        for options in ((), ("--reason", "Keep checkout")):
+            with self.subTest(options=options):
+                command(self.repo, "worktree", "lock", *options, str(child))
+                with self.assertRaises(BbxError) as caught:
+                    engine.merge_main(self.repo, "delivery", verified, cleanup=True)
+                self.assertEqual(caught.exception.code, "CHILD_WORKTREE_LOCKED")
+                self.assertEqual(_git.head(self.repo), self.base)
+                self.assertEqual(_git.head(child), verified)
+                self.assertEqual(list(records.iterdir()) if records.exists() else [], before)
+                command(self.repo, "worktree", "unlock", str(child))
+
     def test_hooks_and_host_audit_reject_out_of_scope(self):
         def worker(request):
             wt = Path(request.cwd)
@@ -677,6 +697,21 @@ class WorktreeOccExam(unittest.TestCase):
             self.assertEqual(obj.stat().st_nlink, 1)
             self.assertEqual((self.repo / "base.txt").read_text(encoding="utf-8"), "base\n")
         self.assertFalse(checkout.exists())
+
+    def test_cow_from_delivery_worktree_carries_main_for_review_diff(self):
+        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        child = Path(engine.child_create(self.repo, "delivery").child_wt)
+        (child / "base.txt").write_text("delivery change\n", encoding="utf-8")
+        command(child, "commit", "-am", "Delivery change")
+        (self.repo / "src/protected.txt").write_text("main change\n", encoding="utf-8")
+        command(self.repo, "commit", "-am", "Advance main")
+        expected = command(child, "diff", "refs/heads/main...HEAD").stdout
+        self.assertIn("+delivery change\n", expected)
+
+        with engine.create_cow_sandbox(child) as checkout:
+            self.assertEqual(_git.head(checkout), _git.head(child))
+            self.assertEqual(_git.ref_oid(checkout, _git.MAIN_REF), _git.head(self.repo))
+            self.assertEqual(command(checkout, "diff", "refs/heads/main...HEAD").stdout, expected)
 
     def test_verify_runs_committed_tree_in_writable_ephemeral_checkout(self):
         frozen = (

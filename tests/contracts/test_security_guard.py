@@ -943,6 +943,13 @@ class SecurityGuardContractTests(unittest.TestCase):
                 for tool, payload in self.mcp_calls(subcommand, args):
                     self.assertEqual(self.host(tool, args=payload).action, "deny")
 
+    def test_cli_and_mcp_allow_blank_inline_verify_commands_with_batch_default(self):
+        base = {"repo": str(self.repo), "branch": "feat/topic", "verify_cmd": "true"}
+        spec = {"intent": "Test", "verify_cmd": " ", "scope": {"allowed": ["**"], "protected": []}}
+        for item in (spec, {"spec": spec}):
+            with self.subTest(item=item):
+                self.assert_branch_bbx("allow", "work", {**base, "slices": [item]}, login=self.lock)
+
     def test_mcp_denies_invalid_arguments_and_protected_operands(self):
         repo = {"repo": str(self.repo)}
         work = {**repo, "branch": "feat/topic"}

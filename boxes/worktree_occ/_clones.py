@@ -63,7 +63,7 @@ def _clone_objects(repo, base, destination):
 
 @contextmanager
 def cow_sandbox(repo):
-    """Yield an independent checkout of the source worktree's current commit."""
+    """Yield an independent checkout with a detached HEAD and the source main ref if present."""
     repo = Path(repo).resolve()
     base = g.head(repo)
     with tempfile.TemporaryDirectory(prefix="bbx-cow-") as scratch:
@@ -71,6 +71,11 @@ def cow_sandbox(repo):
         checkout.mkdir()
         _clone_objects(repo, base, checkout)
         g.git(checkout, "checkout", "--quiet", "--detach", base)
+        main_oid = g.ref_oid(repo, g.MAIN_REF)
+        if main_oid is not None:
+            if g.git(checkout, "cat-file", "-e", f"{main_oid}^{{commit}}", check=False).returncode:
+                g.git(checkout, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", str(repo), main_oid)
+            g.git(checkout, "update-ref", g.MAIN_REF, main_oid)
         yield checkout
 
 

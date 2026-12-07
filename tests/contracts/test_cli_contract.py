@@ -338,6 +338,11 @@ class McpContractTests(unittest.TestCase):
         self.assertEqual(extract_mcp_verify_cmds("update-spec", {"patch": {"verify_cmd": "make verify"}}),
                          ["make verify"])
 
+    def test_blank_work_slice_verify_commands_inherit_batch_command(self):
+        self.assertEqual(extract_mcp_verify_cmds("work", {
+            "verify_cmd": "true", "slices": [{"verify_cmd": " "}, {"spec": {"verify_cmd": "\t\n"}}],
+        }), ["true"])
+
 
 if __name__ == "__main__":
     unittest.main()

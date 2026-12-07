@@ -636,15 +636,19 @@ def extract_mcp_host_paths(subcommand: str, arguments: Mapping[str, Any]) -> lis
 
 def extract_mcp_verify_cmds(subcommand: str, arguments: Mapping[str, Any]) -> list[str]:
     """Return verification commands from the work or update-spec payload."""
-    sources = []
+    commands = []
     if subcommand == "work":
-        sources.append(arguments)
+        if isinstance(cmd := arguments.get("verify_cmd"), str):
+            commands.append(cmd)
         slices = arguments.get("slices")
         if isinstance(slices, list):
             for item in slices:
                 if isinstance(item, Mapping):
-                    sources.extend((item, item.get("spec")))
+                    for source in (item, item.get("spec")):
+                        if isinstance(source, Mapping) and isinstance(cmd := source.get("verify_cmd"), str) and cmd.strip():
+                            commands.append(cmd)
     elif subcommand == "update-spec":
-        sources.append(arguments.get("patch"))
-    return [cmd for source in sources if isinstance(source, Mapping)
-            and isinstance(cmd := source.get("verify_cmd"), str)]
+        patch = arguments.get("patch")
+        if isinstance(patch, Mapping) and isinstance(cmd := patch.get("verify_cmd"), str):
+            commands.append(cmd)
+    return commands

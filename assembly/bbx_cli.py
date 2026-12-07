@@ -393,6 +393,7 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
                     multi_agent=bool(args.multi_agent),
                 )
             )
+            head_drifted = sandbox_mode == "readonly" and _repo_head(audit_repo) != repo_head_sha
         duration_ms = int((time.monotonic() - started) * 1000)
         anomaly = turn_anomaly_type(turn)
         evt_id = safe_append_event(
@@ -421,7 +422,7 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
             "ok": turn.ok,
             "exit_code": turn.exit_code,
             "sandbox": sandbox_mode,
-            "repo_head_sha": repo_head_sha,
+            "repo_head_sha": None if head_drifted else repo_head_sha,
             "session_id": turn.session_id,
             "summary": turn.summary,
             "raw_text": turn.raw_text,
@@ -431,6 +432,8 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
             "preflight_event_id": turn.preflight_event_id or evt_id or None,
             "out": out_written,
         }
+        if head_drifted:
+            payload["head_drifted"] = True
         return payload, (0 if turn.ok else (turn.exit_code or 1))
 
     def h_status(args: Any) -> tuple[dict[str, Any], int]:

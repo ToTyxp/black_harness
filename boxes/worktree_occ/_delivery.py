@@ -363,12 +363,22 @@ def _merge(repo, state, target, verified, runs, *, cleanup):
 
 
 def _clean_child_checkout(repo, state, target, tip):
-    checkouts = [path for path, branch in g.worktrees(repo) if branch == target]
+    checkouts = []
+    records = g.output(repo, "worktree", "list", "--porcelain", "-z").split(b"\0\0")
+    for record in records:
+        fields = {key: value for key, _, value in (field.partition(b" ") for field in record.split(b"\0"))}
+        if fields.get(b"branch") == os.fsencode(target):
+            path = Path(os.fsdecode(fields[b"worktree"])).resolve()
+            checkouts.append((path, b"locked" in fields))
     if checkouts:
         expected = _child_path(state, target)
-        if checkouts != [expected] or expected.is_symlink() or not g.clean(expected, expected=tip):
-            raise BbxError("merge", "DIRTY_CHILD_WORKTREE", str(checkouts[0]))
-        return expected
+        path, locked = checkouts[0]
+        if len(checkouts) == 1 and path == expected and not expected.is_symlink():
+            if locked:
+                raise BbxError("merge", "CHILD_WORKTREE_LOCKED", str(path))
+            if g.clean(expected, expected=tip):
+                return expected
+        raise BbxError("merge", "DIRTY_CHILD_WORKTREE", str(path))
     return None
 
 
