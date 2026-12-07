@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -22,6 +23,15 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class CleanroomFenceTests(unittest.TestCase):
+    def _boundary_root(self) -> Path:
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        for layer in ("vocab", "contracts", "boxes", "assembly"):
+            (root / layer).mkdir()
+        (root / "vocab/sample.py").write_text("import os\n", encoding="utf-8")
+        return root
+
     def test_vocab_validators_and_errors(self) -> None:
         self.assertEqual(parse_run_id("run_01"), "run_01")
         self.assertEqual(parse_slice_id("s1-guard"), "s1-guard")
@@ -110,6 +120,77 @@ class CleanroomFenceTests(unittest.TestCase):
                 [(item.file, item.invariant) for item in issues],
                 [(relative, f"forbidden retired import {module!r}") for relative, _, module in cases],
             )
+
+    def test_boundary_fence_skips_gitignored_latin1_sources(self) -> None:
+        root = self._boundary_root()
+        subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
+        (root / ".gitignore").write_text("build/\nignored.py\n", encoding="utf-8")
+        (root / "build/stage").mkdir(parents=True)
+        for relative in ("build/stage/generated.py", "ignored.py"):
+            (root / relative).write_bytes(b"# coding: latin-1\n# caf\xe9\nimport contracts.atlas_contract\n")
+
+        self.assertEqual(check_box_boundaries.scan_repository(root), [])
+
+    def test_boundary_fence_prunes_artifact_directories_without_git(self) -> None:
+        root = self._boundary_root()
+        for directory in ("build", "dist", ".worktrees"):
+            (root / directory).mkdir()
+            (root / directory / "generated.py").write_text("import contracts.atlas_contract\n", encoding="utf-8")
+
+        self.assertEqual(check_box_boundaries.scan_repository(root), [])
+
+    def test_boundary_fence_parses_tracked_latin1_sources(self) -> None:
+        root = self._boundary_root()
+        subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
+        relative = "contracts/label.py"
+        path = root / relative
+        source = b"# -*- coding: latin-1 -*-\nLABEL = 'caf\xe9'\n"
+        path.write_bytes(source)
+        subprocess.run(["git", "-C", str(root), "add", "--", relative], check=True, capture_output=True)
+        self.assertEqual(check_box_boundaries.scan_repository(root), [])
+
+        path.write_bytes(source + b"from . import atlas_contract\n")
+        issues = check_box_boundaries.scan_repository(root)
+        self.assertEqual(
+            [(item.file, item.line, item.invariant) for item in issues],
+            [(relative, 3, "forbidden retired import 'contracts.atlas_contract'")],
+        )
+
+    def test_boundary_fence_reports_invalid_python_encodings(self) -> None:
+        root = self._boundary_root()
+        for source in (b"# coding: unknown-codec\n", b"# coding: utf-8\n\n# caf\xe9\n"):
+            with self.subTest(source=source):
+                (root / "contracts/corrupt.py").write_bytes(source)
+                (issue,) = check_box_boundaries.scan_repository(root)
+                self.assertEqual((issue.file, issue.line), ("contracts/corrupt.py", 1))
+                self.assertIn("cannot read source", issue.invariant)
+
+    def test_boundary_fence_checks_shell_python_heredoc_imports(self) -> None:
+        root = self._boundary_root()
+        script = root / "publish.sh"
+        header = "#!/bin/sh\nset -eu\nexec python3 -B - \"$@\" <<'PY_PUBLISH'\n\n"
+        script.write_text(header + "from pathlib import Path\nPY_PUBLISH\n", encoding="utf-8")
+        self.assertEqual(check_box_boundaries.scan_repository(root), [])
+
+        script.write_text(header + "from contracts import atlas_contract\nPY_PUBLISH\n", encoding="utf-8")
+        issues = check_box_boundaries.scan_repository(root)
+        self.assertEqual(
+            [(item.file, item.line, item.invariant) for item in issues],
+            [("publish.sh", 5, "forbidden retired import 'contracts.atlas_contract'")],
+        )
+
+    def test_boundary_fence_checks_tab_stripped_heredocs_in_extensionless_shell(self) -> None:
+        root = self._boundary_root()
+        (root / "publish").write_text(
+            '#!/usr/bin/env bash\npython - <<-PY\n\timport boxes.arch_atlas\n\tPY\n'
+            'python3 - <<"PY_SYNTAX"\n\nif True\nPY_SYNTAX\n',
+            encoding="utf-8",
+        )
+        retired, syntax = check_box_boundaries.scan_repository(root)
+        self.assertEqual((retired.file, retired.line), ("publish", 3))
+        self.assertEqual(retired.invariant, "forbidden retired import 'boxes.arch_atlas'")
+        self.assertEqual((syntax.file, syntax.line), ("publish", 7))
+        self.assertTrue(syntax.invariant.startswith("syntax error:"))
 
 
 if __name__ == "__main__":
