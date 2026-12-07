@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
+from pathlib import Path
 import re
+from shlex import quote
 
 from .bbx_command import BBX_NAMES, bbx_words
 from .policy import SLICE_WORKTREE_WRITE_DENY, ProtectedPaths, absolute, contained
 from .shell_guard import (
-    SHELL_EVAL, SHELLS, ShellCommand, git_invocation, path_candidates, split_commands, visible_execution,
+    SHELL_EVAL, SHELLS, ShellCommand, _TOKEN, _decode_word, git_invocation, path_candidates, split_commands,
+    visible_execution,
 )
 
 
@@ -90,6 +93,11 @@ _RG_EXEC_OPTIONS = frozenset({"--pre", "--pre-glob", "--hostname-bin"})
 _FIND_MUTATING_ACTIONS = frozenset({"-delete", "-fls", "-fprint", "-fprint0", "-fprintf", "-exec", "-execdir", "-ok", "-okdir"})
 _IN_PLACE = {"sed": re.compile(r"-[Ealnrsu]*i"), "perl": re.compile(r"-[0-9aclnpsuw]*i")}
 _CONTROL = frozenset({"&&", "||", "|", ";", "\n", ""})
+_VARIABLE = r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
+_NO_EXPANSION = r"\\[\s\S]|\x60[^\x60]*\x60|\$\$"
+_WORD_VARIABLES = re.compile(r"""'[^']*'|"(?:\\[\s\S]|[^"\\])*"|""" + _NO_EXPANSION + "|" + _VARIABLE)
+_DOUBLE_VARIABLES = re.compile(_NO_EXPANSION + "|" + _VARIABLE)
+_DOUBLE_QUOTE_ESCAPES = str.maketrans({char: "\\" + char for char in '"\\$`'})
 
 
 @dataclass(frozen=True)
@@ -257,7 +265,7 @@ def _slice_readonly(
     )
 
 
-def _copy_targets(args: tuple[str, ...], cwd: str, paths: ProtectedPaths) -> Iterator[str]:
+def _transfer_operands(args: tuple[str, ...]) -> tuple[list[str], str]:
     operands = []
     target_dir = ""
     words = iter(args)
@@ -280,6 +288,11 @@ def _copy_targets(args: tuple[str, ...], cwd: str, paths: ProtectedPaths) -> Ite
                     break
         else:
             operands.append(word)
+    return operands, target_dir
+
+
+def _copy_targets(args: tuple[str, ...], cwd: str, paths: ProtectedPaths) -> Iterator[str]:
+    operands, target_dir = _transfer_operands(args)
     if not target_dir and len(operands) < 2:
         return
     target = target_dir or operands.pop()
@@ -288,6 +301,38 @@ def _copy_targets(args: tuple[str, ...], cwd: str, paths: ProtectedPaths) -> Ite
         if target_dir or os.path.isdir(destination):
             for source in operands:
                 yield os.path.join(destination, os.path.basename(source.rstrip(os.sep)))
+
+
+def _directory_mutation_operands(program: str, args: tuple[str, ...]) -> list[str]:
+    if program == "mv":
+        operands, target_dir = _transfer_operands(args)
+        return operands if target_dir else operands[:-1]
+    if program not in {"rm", "chmod", "chown", "chgrp"}:
+        return []
+    operands = []
+    recursive = False
+    has_reference = False
+    words = iter(args)
+    for word in words:
+        if word == "--":
+            operands.extend(words)
+            break
+        if word.startswith("--"):
+            option, attached, _ = word.partition("=")
+            recursive |= option == "--recursive"
+            if option == "--reference" and program != "rm":
+                has_reference = True
+                if not attached:
+                    next(words, None)
+        elif word.startswith("-") and word != "-":
+            recursive |= "R" in word or (program == "rm" and "r" in word)
+            if program == "chmod" and re.fullmatch(r"-[rwxXstugo]+", word):
+                operands.append(word)
+        else:
+            operands.append(word)
+    if not recursive:
+        return []
+    return operands if program == "rm" or has_reference else operands[1:]
 
 
 def _check_segment(
@@ -352,6 +397,11 @@ def _check_segment(
                 return CommandCheck(reason), here
             if slice_write and paths.touches_slice_worktree(path, patterns=True):
                 return CommandCheck(SLICE_WORKTREE_WRITE_DENY), here
+    if slice_write and any(
+        paths.contains_slice_worktrees(absolute(operand, command_cwd, paths.home), patterns=True)
+        for operand in _directory_mutation_operands(program, args)
+    ):
+        return CommandCheck(SLICE_WORKTREE_WRITE_DENY), here
     for operator, word in segment.redirects:
         if readonly and (">" in operator or not word):
             return CommandCheck("Read-only approvals cannot redirect output."), here
@@ -366,7 +416,7 @@ def _check_segment(
         confirmation = True
     elif nested_shell:
         nested = inspect_shell(
-            split_commands(args[1], paths.home), command_cwd, paths,
+            split_commands(args[1], paths.home), command_cwd, paths, source=args[1],
             boundary=boundary, worker=worker, readonly=readonly, depth=depth + 1,
         )
         if nested.denied:
@@ -409,8 +459,69 @@ def _check_segment(
         cwd = absolute(operands[0] if operands else "~", command_cwd, paths.home)
         if reason := _path_denial(cwd, paths, boundary, worker):
             return CommandCheck(reason), here
-        return result, (cwd,)
+        return result, (cwd if worker else os.path.normpath(cwd),)
     return result, here
+
+
+def _expand_bound_word(word: str, bindings: dict[str, str]) -> str:
+    def double_quoted(match: re.Match[str]) -> str:
+        value = bindings.get(match[1] or match[2] or "")
+        return match[0] if value is None else value.translate(_DOUBLE_QUOTE_ESCAPES)
+
+    def expand(match: re.Match[str]) -> str:
+        if match[0].startswith('"'):
+            return _DOUBLE_VARIABLES.sub(double_quoted, match[0])
+        value = bindings.get(match[1] or match[2] or "")
+        if not value or any(char.isspace() or char in "*?[" for char in value):
+            return match[0]
+        return quote(value)
+
+    return _WORD_VARIABLES.sub(expand, word)
+
+
+def _bound_segments(source: str, segments: list[ShellCommand], home: Path) -> Iterator[ShellCommand]:
+    """Expand simple local assignments while the original quoting is visible."""
+    tokens = iter(_TOKEN.finditer(source))
+    scopes: list[dict[str, str]] = [{}]
+    start = 0
+    previous = ""
+    for segment in segments:
+        bindings = scopes[-1]
+        cursor = start
+        end = len(source)
+        fragments = []
+        raw_words = []
+        for token in tokens:
+            if token.lastgroup == "separator":
+                end = token.start()
+                break
+            if token.lastgroup == "word" and token[0] != "\\\n":
+                word = _expand_bound_word(token[0], bindings) if bindings else token[0]
+                raw_words.append(word)
+                if word != token[0]:
+                    fragments.extend((source[cursor:token.start()], word))
+                    cursor = token.end()
+        if fragments:
+            fragments.append(source[cursor:end])
+            expanded = split_commands("".join(fragments), home)[0]
+            segment = replace(expanded, separator=segment.separator)
+        yield segment
+        separator = segment.separator
+        if (segment.assignments == len(segment.words) and not segment.redirects
+                and previous != "|" and separator not in {"|", "&"}):
+            for raw in raw_words[:segment.assignments]:
+                assignment, literal = _decode_word(raw, home)
+                name, _, value = assignment.partition("=")
+                if literal:
+                    bindings[name] = value
+                else:
+                    bindings.pop(name, None)
+        if separator == "(":
+            scopes.append(bindings.copy())
+        elif separator == ")" and len(scopes) > 1:
+            scopes.pop()
+        start = end + len(separator)
+        previous = separator
 
 
 def inspect_shell(
@@ -418,6 +529,7 @@ def inspect_shell(
     cwd: str,
     paths: ProtectedPaths,
     *,
+    source: str | None = None,
     boundary: str = "",
     worker: bool = False,
     readonly: bool = False,
@@ -425,10 +537,14 @@ def inspect_shell(
 ) -> CommandCheck:
     """Check each possible working directory after a conditional or indirect cd."""
     locations = {cwd}
-    direct_chain = all(segment.separator in ("&&", "") for segment in segments)
+    chain_separators = ("&&", "") if worker else ("&&", ";", "\n", "")
+    direct_chain = all(segment.separator in chain_separators for segment in segments)
+    sequence_end = max((index for index, segment in enumerate(segments) if segment.separator in (";", "\n")), default=-1)
+    skipped_locations: set[str] = set()
     confirm = False
     ask = False
-    for segment in segments:
+    visible = _bound_segments(source, segments, paths.home) if not worker and source is not None else iter(segments)
+    for index, segment in enumerate(visible):
         destinations: set[str] = set()
         for location in locations:
             check, possible_cwds = _check_segment(segment, location, paths, boundary, worker, readonly, depth)
@@ -437,7 +553,13 @@ def inspect_shell(
             confirm |= check.confirm
             ask |= check.ask
             destinations.update(possible_cwds)
-        locations = destinations if direct_chain else locations | destinations
-        if len(locations) > 32:
+        if direct_chain and segment.separator == "&&":
+            if index < sequence_end:
+                skipped_locations.update(locations)
+            locations = destinations
+        else:
+            locations |= destinations | skipped_locations
+            skipped_locations.clear()
+        if len(locations | skipped_locations) > 32:
             return CommandCheck("Too many possible command working directories.")
     return CommandCheck(confirm=confirm, ask=ask and not confirm)

@@ -423,6 +423,100 @@ class SecurityGuardContractTests(unittest.TestCase):
                 self.assertEqual(self.host(command=command, cwd=cwd).action, "abstain")
         self.assertEqual(self.host(command="git clean -ffdx", cwd=self.child).action, "force_ask")
 
+    def test_coordinator_shell_resolves_local_path_variables(self):
+        slice_path = shlex.quote(str(self.slice))
+        child_path = shlex.quote(str(self.child))
+        spaced_child = self.child.parent / "feature with spaces"
+        spaced_child.mkdir()
+        for command in (
+            f'DIR={slice_path}; cd "$DIR" && npm ci',
+            f'DIR={slice_path}\nrm -rf "${{DIR}}/.task-tmp"',
+            f'DIR={slice_path} && printf report > "$DIR/report"',
+            shlex.join(["sh", "-c", f'DIR={slice_path}; cd "$DIR" && npm ci']),
+        ):
+            with self.subTest(command=command):
+                verdict = self.host(command=command)
+                self.assertEqual((verdict.action, verdict.reason), ("deny", SLICE_WORKTREE_WRITE_DENY))
+        for command, cwd in (
+            (f'DIR={child_path}; cd "$DIR" && npm ci', self.slice),
+            (f'DIR={shlex.quote(str(spaced_child))}; cd "$DIR" && touch report', self.wt),
+            (f'DIR={slice_path}; DIR={child_path}; cd $DIR && touch report', self.wt),
+            (f"DIR={slice_path}; cd '$DIR' && touch report", self.wt),
+            (f'DIR={slice_path}; cd "\\$DIR" && touch report', self.wt),
+        ):
+            with self.subTest(command=command, cwd=cwd):
+                self.assertEqual(self.host(command=command, cwd=cwd).action, "abstain")
+        for target in (self.child, self.repo):
+            with self.subTest(target=target), patch.dict(os.environ, {"WT": str(target)}):
+                self.assertEqual(self.host(command='cd "$WT" && npm ci').action, "abstain")
+        verdict = self.host(command=f'DIR={slice_path}; DIR={child_path} true; cd "$DIR" && npm ci')
+        self.assertEqual((verdict.action, verdict.reason), ("deny", SLICE_WORKTREE_WRITE_DENY))
+
+    def test_coordinator_checks_cd_before_tracking_its_normalized_destination(self):
+        self.assertEqual(
+            self.host(command="cd ../../children/feature-1234 && touch report", cwd=self.slice).action,
+            "abstain",
+        )
+        self.assertEqual(self.host(command="cd .ssh/.. && touch report", cwd=self.home).action, "deny")
+        for command in (
+            "touch ../../children/feature-1234/report",
+            "cd ../../children/missing && true; touch report",
+        ):
+            with self.subTest(command=command):
+                verdict = self.host(command=command, cwd=self.slice)
+                self.assertEqual((verdict.action, verdict.reason), ("deny", SLICE_WORKTREE_WRITE_DENY))
+
+    def test_coordinator_denies_directory_mutations_above_worktree_roots(self):
+        workspace = self.repo / "workspace"
+        (workspace / (WORKTREE_ROOT_PREFIX + "nested")).mkdir(parents=True)
+        repo_path = shlex.quote(str(self.repo))
+        workspace_path = shlex.quote(str(workspace))
+        destination = shlex.quote(str(self.outside))
+        for command in (
+            f"rm -rf {workspace_path}", f"rm -R -- {repo_path}", f"rm --recursive {workspace_path}",
+            f"chmod -R 755 {workspace_path}", f"chmod --recursive u+w {repo_path}",
+            f"chown -R owner {repo_path}", f"chgrp --recursive group {repo_path}", f"rm -rf {repo_path}/work*",
+            f"mv {workspace_path} {destination}", f"mv -t {destination} {workspace_path}",
+        ):
+            with self.subTest(command=command):
+                verdict = self.host(command=command)
+                self.assertEqual((verdict.action, verdict.reason), ("deny", SLICE_WORKTREE_WRITE_DENY))
+        for tool, args in (
+            ("delete_directory", {"DirectoryPath": str(self.repo)}),
+            ("move_file", {"SourcePath": str(self.repo), "DestinationPath": str(self.outside / "staged")}),
+            ("rename_file", {"OldPath": str(workspace), "NewPath": str(self.repo / "renamed")}),
+        ):
+            with self.subTest(tool=tool):
+                verdict = self.host(tool, args=args)
+                self.assertEqual((verdict.action, verdict.reason), ("deny", SLICE_WORKTREE_WRITE_DENY))
+
+    def test_coordinator_directory_scans_are_bounded_and_skip_symlinks(self):
+        deep = self.repo / "deep"
+        (deep / "first/second" / (WORKTREE_ROOT_PREFIX + "deep")).mkdir(parents=True)
+        workspace = self.repo / "workspace"
+        (workspace / (WORKTREE_ROOT_PREFIX + "nearby")).mkdir(parents=True)
+        alias = deep / "workspace-link"
+        alias.symlink_to(workspace, target_is_directory=True)
+        report = self.repo / "report"
+        report.touch()
+        for argv in (
+            ("rm", "-rf", str(deep)), ("rm", "-rf", str(alias)),
+            ("rm", "--", "-r", str(workspace)), ("chmod", "700", str(workspace)),
+            ("chmod", "-R", "600", str(report)), ("touch", str(report)),
+            ("mv", str(report), str(workspace)), ("mv", str(deep), str(workspace)),
+            ("cp", "-R", str(self.slice), str(self.root / "backup")),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.host(command=shlex.join(argv)).action, "abstain")
+        for tool, args in (
+            ("delete_directory", {"path": str(deep)}),
+            ("delete_file", {"path": str(report)}),
+            ("write_file", {"path": str(self.root / "report")}),
+            ("move_file", {"SourcePath": str(report), "DestinationPath": str(self.root / "report")}),
+        ):
+            with self.subTest(tool=tool):
+                self.assertEqual(self.host(tool, args=args).action, "allow")
+
     def test_coordinator_file_tools_and_bbx_outputs_respect_slice_boundary(self):
         prompt = str(self.slice / "prompt.md")
         for tool in ("write_file", "edit_file", "delete_file", "replace_file_content"):

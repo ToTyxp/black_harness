@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from errno import ELOOP
 from fnmatch import fnmatchcase
 from glob import has_magic, iglob
 import json
@@ -201,6 +202,28 @@ def worker_readonly_paths(home: Path) -> frozenset[str]:
     return frozenset(form for path in WORKER_READONLY_ROOTS for form in path_forms(expand_path(path, home)))
 
 
+def _has_worktree_root(path: str, depth: int, *, dir_fd: int | None = None) -> bool:
+    try:
+        fd = os.open(path.rstrip(os.sep) or os.sep, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        if exc.errno == ELOOP:
+            return False
+        raise
+    try:
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False) and (
+                    entry.name.casefold().startswith(WORKTREE_ROOT_PREFIX)
+                    or depth > 1 and _has_worktree_root(entry.name, depth - 1, dir_fd=fd)
+                ):
+                    return True
+        return False
+    finally:
+        os.close(fd)
+
+
 @dataclass(frozen=True)
 class ProtectedPaths:
     """Check lexical paths and resolved aliases against the same monotonic roots."""
@@ -224,6 +247,13 @@ class ProtectedPaths:
 
     def is_readonly_allowed(self, raw: str) -> bool:
         return any(contained(expand_path(raw, self.home), root) for root in self.readonly_roots)
+
+    def contains_slice_worktrees(self, raw: str, *, patterns: bool = False) -> bool:
+        if not self.protect_slice_worktrees:
+            return False
+        if _has_worktree_root(raw, 2):
+            return True
+        return patterns and has_magic(raw) and any(_has_worktree_root(match, 2) for match in iglob(raw))
 
     def touches_slice_worktree(self, raw: str, *, patterns: bool = False) -> bool:
         if not self.protect_slice_worktrees:

@@ -20,9 +20,12 @@ from .policy import SLICE_WORKTREE_WRITE_DENY, ProtectedPaths, absolute, authent
 from .shell_guard import split_commands
 
 
-_FILE_EDITS = frozenset({
-    "apply_patch", "copy_file", "create_directory", "create_file", "delete_directory", "delete_file", "edit_file",
-    "move_file", "multi_replace_file_content", "remove_file", "rename_file", "replace_file_content",
+_DIRECTORY_MUTATIONS = frozenset({
+    "delete_directory", "delete_file", "move_file", "remove_file", "rename_file",
+})
+_FILE_EDITS = _DIRECTORY_MUTATIONS | frozenset({
+    "apply_patch", "copy_file", "create_directory", "create_file", "edit_file",
+    "multi_replace_file_content", "replace_file_content",
     "write_file", "write_to_file",
 })
 _FILE_READS = frozenset({
@@ -161,7 +164,8 @@ def _command_verdict(
             return "allow", ""
 
     check = inspect_shell(
-        segments, cwd, protected, boundary=lock.wt if lock is not None else "", worker=lock is not None,
+        segments, cwd, protected, source=source,
+        boundary=lock.wt if lock is not None else "", worker=lock is not None,
     )
     if check.denied:
         return "deny", check.denied
@@ -226,6 +230,8 @@ def evaluate_host_tool(req: HostToolRequest, *, slice_lookup: SliceBindingLookup
         ):
             return GuardVerdict("deny", "Tool touches a protected path.", identity)
         if writes and any(protected.touches_slice_worktree(path) for path in targets or [cwd]):
+            return GuardVerdict("deny", SLICE_WORKTREE_WRITE_DENY, identity)
+        if tool in _DIRECTORY_MUTATIONS and any(protected.contains_slice_worktrees(path) for path in targets):
             return GuardVerdict("deny", SLICE_WORKTREE_WRITE_DENY, identity)
         lock = identity.lock
         if lock is not None and writes:
