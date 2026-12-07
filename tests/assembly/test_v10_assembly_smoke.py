@@ -182,13 +182,14 @@ class AssemblySmokeTests(unittest.TestCase):
             self.assertNotEqual(json.loads(result["content"][0]["text"])["exit_code"], 0)
 
         validate_release_snapshot(self.snap_a)
-        legacy_config = runtime / "mcp_config.json"
+        self.assertFalse(os.path.lexists(self.snap_a / "bbx-steward"))
         runtime.chmod(0o755)
-        legacy_config.unlink()
+        (runtime / "mcp_config.json").unlink()
         runtime.chmod(0o555)
-        with self.assertRaisesRegex(ValueError, "mcp_config.json"):
-            validate_release_snapshot(self.snap_a)
-        validate_release_snapshot(self.snap_a, allow_legacy_three_bundle=True)
+        for allow_legacy_steward in (False, True):
+            with self.subTest(allow_legacy_steward=allow_legacy_steward):
+                with self.assertRaisesRegex(ValueError, "mcp_config.json"):
+                    validate_release_snapshot(self.snap_a, allow_legacy_steward=allow_legacy_steward)
 
     def test_work_single_intent_and_agy_session(self) -> None:
         repo = self.tmp / "single"
@@ -773,19 +774,33 @@ class AssemblySmokeTests(unittest.TestCase):
 
         ledger = FactLedger(self.log_dir)
         cursor = ledger.current_tail_cursor()
+        verified_sha = "b" * 40
+        merge_args = {"repo": str(repo), "branch": "feat/x", "verified_sha": verified_sha}
+        tools = [
+            ("bbx-runtime_bbx_bbx_merge_main", merge_args, "force_ask", "pre_tool_force_ask"),
+            ("call_mcp_tool", {
+                "ServerName": "bbx", "ToolName": "bbx_merge_main", "Arguments": json.dumps(merge_args),
+            }, "force_ask", "pre_tool_force_ask"),
+        ]
         for command, decision, action in (
-            (f"python3 -B {self.bbx_bin} merge-main {repo} feat/x {'b'*40}", "ask", "pre_tool_ask"),
+            (join(["python3", "-B", str(self.bbx_bin), "merge-main", str(repo), "feat/x", verified_sha]),
+             "force_ask", "pre_tool_force_ask"),
+            (join(["python3", "-B", str(self.bbx_bin), "update-spec", str(repo), "run", "s1",
+                   "--patch", '{"verify_cmd":"true"}']), "ask", "pre_tool_ask"),
             ("git push", "force_ask", "pre_tool_force_ask"),
             ("git merge feat/x", "force_ask", "pre_tool_force_ask"),
             ("git reset --hard", "force_ask", "pre_tool_force_ask"),
             ("git commit --am", "force_ask", "pre_tool_force_ask"),
             ("git commit -m --amend", "allow", None),
         ):
-            with self.subTest(command=command):
+            tools.append(("run_command", {"commandLine": command}, decision, action))
+
+        for tool_name, args, decision, action in tools:
+            with self.subTest(tool=tool_name, args=args):
                 code, out = self._run_hook("PreToolUse", json.dumps({
                     "cwd": str(repo),
                     "lastUserInput": "Proceed",
-                    "toolCall": {"name": "run_command", "args": {"commandLine": command}},
+                    "toolCall": {"name": tool_name, "args": args},
                 }))
                 self.assertEqual(code, 0)
                 self.assertEqual(json.loads(out)["decision"], decision)
@@ -913,6 +928,10 @@ class AssemblySmokeTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(v10_clone), "commit", "-m", "chore: v10 release 2"], check=True, capture_output=True)
         sha_2 = subprocess.check_output(["git", "-C", str(v10_clone), "rev-parse", "HEAD"], text=True).strip()
         pub_script = v10_clone / "scripts/publish-release.sh"
+        steward_label = "com.bbx.posthoc-steward"
+        steward_plist = la_dir / f"{steward_label}.plist"
+        legacy_snapshot = rel_dir / sha_1
+        legacy_steward = legacy_snapshot / "bbx-steward/bin/bbx-steward"
 
         for sha in (sha_1, sha_2):
             res = subprocess.run(
@@ -937,8 +956,22 @@ class AssemblySmokeTests(unittest.TestCase):
                 check=True,
             )
             self.assertTrue(json.loads(res.stdout.strip().splitlines()[-1])["ok"])
+            self.assertEqual(
+                {bundle.name for bundle in (rel_dir / sha).iterdir()},
+                {"bbx-runtime", "bbx-conductor", "bbx-observer"},
+            )
+            if sha == sha_1:
+                legacy_snapshot.chmod(0o755)
+                legacy_steward.parent.mkdir(parents=True)
+                legacy_steward.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                for path in (legacy_steward, *legacy_steward.parents[:3]):
+                    path.chmod(0o555)
+                steward_plist.write_bytes(plistlib.dumps({
+                    "Label": steward_label, "ProgramArguments": [str(legacy_steward)],
+                }))
 
         self.assertEqual(os.readlink(rel_dir / "current"), str(rel_dir / sha_2))
+        self.assertFalse(steward_plist.exists())
         for b in ("bbx-runtime", "bbx-conductor"):
             self.assertEqual(os.readlink(plug_dir / b), str(rel_dir / "current" / b))
         self.assertFalse((plug_dir / "bbx-observer").exists())
@@ -952,7 +985,9 @@ class AssemblySmokeTests(unittest.TestCase):
         finally:
             os.close(lock_fd)
 
-        # Roll back V10 -> sha_1 via single pointer swap
+        with self.assertRaisesRegex(ValueError, "bbx-steward"):
+            validate_release_snapshot(legacy_snapshot)
+        validate_release_snapshot(legacy_snapshot, allow_legacy_steward=True)
         subprocess.run(
             [
                 "bash",
@@ -974,6 +1009,7 @@ class AssemblySmokeTests(unittest.TestCase):
             capture_output=True,
         )
         self.assertEqual(os.readlink(rel_dir / "current"), str(rel_dir / sha_1))
+        self.assertTrue((rel_dir / "current/bbx-steward/bin/bbx-steward").is_file())
         # Restore write permissions inside env_root snapshots so tearDown cleans smoothly
         for r, _ds, fs in os.walk(env_root):
             os.chmod(r, 0o700)
@@ -1101,7 +1137,7 @@ class AssemblySmokeTests(unittest.TestCase):
         )
         self.assertNotEqual(bad_pub.returncode, 0)
 
-        # Relative --releases-dir publishes cleanly and exports bbx-steward without mounting it as a plugin.
+        # Relative --releases-dir publishes the three-bundle snapshot.
         c2 = self.tmp / "reltest"
         p_dir = c2 / "plugins"
         la_dir = c2 / "la"
@@ -1130,7 +1166,7 @@ class AssemblySmokeTests(unittest.TestCase):
         )
         self.assertTrue((p_dir / "bbx-runtime/bin/bbx").is_file())
         self.assertFalse((p_dir / "bbx-steward").exists())
-        self.assertTrue((c2 / "releases-rel/current/bbx-steward/bin/bbx-steward").is_file())
+        self.assertFalse(os.path.lexists(c2 / "releases-rel/current/bbx-steward"))
 
         # Failing post-swap smoke check rolls back pointer to previous state!
         bad_smoke_parent = c2 / "not-a-dir-file"
@@ -1162,114 +1198,44 @@ class AssemblySmokeTests(unittest.TestCase):
         self.assertNotEqual(fail_smoke.returncode, 0)
         self.assertEqual(os.readlink(c2 / "releases-rel/current"), str((c2 / "releases-rel" / head_sha).resolve()))
 
-    def test_readonly_steward_atlas_and_observer_end_to_end(self):
-        repo = self.tmp / "atlas-e2e-repo"
-        repo.mkdir()
-        subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Smoke"], check=True)
-        subprocess.run(["git", "-C", str(repo), "config", "user.email", "smoke@example.com"], check=True)
-        (repo / "src/alpha").mkdir(parents=True)
-        (repo / "src/beta").mkdir(parents=True)
-        (repo / "src/alpha/__init__.py").write_text(
-            "from .api import AlphaService\n__all__ = ['AlphaService']\n", encoding="utf-8",
+    def test_readonly_observer_ledger_end_to_end(self) -> None:
+        repo = self.tmp / "observer-ledger"
+        init_repo(repo)
+        run_id, branch = "observer-run", "feat/observer"
+        code, work = self._run_bbx(
+            "work", str(repo), "--branch", branch, "--run-id", run_id,
+            "--intent", "SLICE_TARGET=done.txt", "--verify-cmd", "test -s done.txt",
         )
-        (repo / "src/alpha/api.py").write_text(
-            "class AlphaService:\n    def greet(self, name: str) -> str:\n        return f'hi {name}'\n",
-            encoding="utf-8",
-        )
-        (repo / "src/beta/__init__.py").write_text(
-            "from src.alpha import AlphaService\ndef run() -> str:\n    return AlphaService().greet('bbx')\n__all__ = ['run']\n",
-            encoding="utf-8",
-        )
-        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
-        subprocess.run(["git", "-C", str(repo), "commit", "-m", "feat: initial modules"], check=True, capture_output=True)
+        self.assertEqual(code, 0, work)
+        verified_sha = work["head_sha"]
+        code, merged = self._run_bbx("merge-main", str(repo), branch, verified_sha)
+        self.assertEqual(code, 0, merged)
 
-        steward_bin = self.snap_a / "bbx-steward/bin/bbx-steward"
+        def ledger_state() -> dict:
+            return {
+                path: (path.stat().st_mtime_ns, path.read_bytes() if path.is_file() else None)
+                for root in (repo / ".git/bbx", self.log_dir)
+                for path in root.rglob("*")
+            }
+
+        before = ledger_state()
         ro_script = self.snap_a / "bbx-observer/sidecars/bbx_observer/ro_query.py"
-        state_dir = self.tmp / "steward-atlas-state"
-        env = self._env({"BBX_STEWARD_STATE_DIR": str(state_dir)})
-
-        # 1. Enable from immutable chmod a-w snapshot seeds deterministic Archify v3.3.4 atlas
-        en = subprocess.run(
-            [sys.executable, "-B", str(steward_bin), "--state-dir", str(state_dir), "enable", str(repo)],
-            env=env, capture_output=True, text=True, timeout=60,
-        )
-        self.assertEqual(en.returncode, 0, en.stderr + en.stdout)
-        en_out = json.loads(en.stdout)
-        self.assertEqual(en_out["initial_atlas"]["status"], "ok")
-        self.assertEqual(en_out["initial_atlas"]["mode"], "deterministic")
-        v1 = en_out["initial_atlas"]["version_id"]
-
-        # 2. Observer ro_query reads versioned summary and latest HTML from immutable snapshot
-        ro1 = json.loads(subprocess.check_output(
-            [sys.executable, "-B", str(ro_script), "--repo", str(repo), "--steward-dir", str(state_dir)],
-            env=env, text=True,
+        out = json.loads(subprocess.check_output(
+            [sys.executable, "-B", str(ro_script), "--repo", str(repo)],
+            cwd=self.tmp, env=self._env(), text=True, timeout=15,
         ))
-        self.assertIsNotNone(ro1["atlas"])
-        self.assertEqual(ro1["atlas"]["version_id"], v1)
-        self.assertTrue(ro1["atlas"]["html_available"])
-        self.assertFalse(ro1["atlas"]["delta_available"])
-        html1 = subprocess.check_output(
-            [sys.executable, "-B", str(ro_script), "--repo", str(repo), "--steward-dir", str(state_dir),
-             "--atlas-html", "latest", "--version", v1],
-            env=env, text=True,
+        self.assertEqual(ledger_state(), before)
+        self.assertEqual(set(out), {"runs", "merges", "events"})
+        self.assertEqual([row["run_id"] for row in out["runs"]], [run_id])
+        self.assertEqual(out["runs"][0]["last_event"], "batch_landed")
+        self.assertEqual(
+            [(row["verified_sha"], row["main_after"]) for row in out["merges"]],
+            [(verified_sha, verified_sha)],
         )
-        self.assertIn("<svg", html1)
-
-        # 3. Internal implementation edit does NOT recompile atlas (structural_fingerprint_unchanged)
-        (repo / "src/alpha/api.py").write_text(
-            "class AlphaService:\n    def greet(self, name: str) -> str:\n        # internal tweak\n        return f'hello {name}'\n",
-            encoding="utf-8",
+        self.assertIn(
+            (merged["preflight_event_id"], "worktree_occ", "merge_main", 0),
+            [(row["event_id"], row["component"], row["action"], row["exit_code"]) for row in out["events"]],
         )
-        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
-        subprocess.run(["git", "-C", str(repo), "commit", "-m", "refactor: internal body only"], check=True, capture_output=True)
-        run_skip = subprocess.run(
-            [sys.executable, "-B", str(steward_bin), "--state-dir", str(state_dir), "run-once", "--repo", str(repo), "--no-llm"],
-            env=env, capture_output=True, text=True, timeout=60,
-        )
-        self.assertEqual(run_skip.returncode, 0, run_skip.stderr + run_skip.stdout)
-        skip_out = json.loads(run_skip.stdout)
-        self.assertEqual(skip_out["repos"][0]["atlas"]["skipped"], "structural_fingerprint_unchanged")
-
-        # 4. Public method signature change produces new version + delta HTML readable by observer
-        (repo / "src/alpha/api.py").write_text(
-            "class AlphaService:\n    def greet(self, name: str, loud: bool = False) -> str:\n        return name.upper() if loud else name\n",
-            encoding="utf-8",
-        )
-        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
-        subprocess.run(["git", "-C", str(repo), "commit", "-m", "feat: extend greet signature"], check=True, capture_output=True)
-        upd = subprocess.run(
-            [sys.executable, "-B", str(steward_bin), "--state-dir", str(state_dir), "atlas", str(repo), "--no-llm"],
-            env=env, capture_output=True, text=True, timeout=60,
-        )
-        self.assertEqual(upd.returncode, 0, upd.stderr + upd.stdout)
-        upd_out = json.loads(upd.stdout)
-        v2 = upd_out["atlas"]["version_id"]
-        self.assertNotEqual(v2, v1)
-        ro2 = json.loads(subprocess.check_output(
-            [sys.executable, "-B", str(ro_script), "--repo", str(repo), "--steward-dir", str(state_dir)],
-            env=env, text=True,
-        ))
-        self.assertEqual(ro2["atlas"]["version_id"], v2)
-        self.assertTrue(ro2["atlas"]["delta_available"])
-        delta_html = subprocess.check_output(
-            [sys.executable, "-B", str(ro_script), "--repo", str(repo), "--steward-dir", str(state_dir),
-             "--atlas-html", "delta", "--version", v2],
-            env=env, text=True,
-        )
-        self.assertGreater(len(delta_html), 500_000)
-
-        # 5. Disabling the repo hides atlas in observer immediately
-        dis = subprocess.run(
-            [sys.executable, "-B", str(steward_bin), "--state-dir", str(state_dir), "disable", str(repo)],
-            env=env, capture_output=True, text=True, timeout=30,
-        )
-        self.assertEqual(dis.returncode, 0, dis.stderr + dis.stdout)
-        ro3 = json.loads(subprocess.check_output(
-            [sys.executable, "-B", str(ro_script), "--repo", str(repo), "--steward-dir", str(state_dir)],
-            env=env, text=True,
-        ))
-        self.assertIsNone(ro3["atlas"])
 
 
 if __name__ == "__main__":
