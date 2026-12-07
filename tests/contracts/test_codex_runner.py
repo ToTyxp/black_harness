@@ -19,6 +19,7 @@ import unittest
 from unittest.mock import patch
 
 from boxes.codex_runner import CodexRunner, DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS
+from boxes.codex_runner.app_server import RpcRejected
 from boxes.codex_runner.daemon import Pool, SessionHandler, parse_model_catalog
 from boxes.codex_runner.home import inherited_effort, inherited_model, prepare_home
 from boxes.codex_runner.turn import (
@@ -942,6 +943,69 @@ class LiveRunnerTests(unittest.TestCase):
             if e.get("model") in ("cat-ultra", "cat-fast", "cat-default")
         }
         self.assertEqual(cat_starts, {"cat-ultra": ["ultrafast"], "cat-fast": ["fast"], "cat-default": [None]})
+
+    def test_pool_fallback_ttl_and_model_catalog_retry_recovery(self) -> None:
+        pool = Pool(self.config, {"codex": "codex", "snapshot_root": "s", "proxy_digest": "p"}, {})
+        pool._record_unsupported_tier("gpt-6.2-sol", "ultrafast", now=100.0)
+        self.assertEqual(pool.active_unsupported_tiers(now=219.0), {"gpt-6.2-sol": {"ultrafast"}})
+        self.assertEqual(pool.active_unsupported_tiers(now=220.0), {})
+        self.assertNotIn("gpt-6.2-sol", pool.unsupported_tiers)
+
+        # Cold-start TimeoutError retries after cooldown and clears transient fallback for catalog-confirmed model.
+        pool._record_unsupported_tier("gpt-6.2-sol", "ultrafast", now=time.monotonic())
+        pool._record_unsupported_tier("other-model", "ultrafast", now=time.monotonic())
+        calls: list[str] = []
+
+        async def retry_success(method: str, _params: dict, timeout: float | None = None) -> dict:
+            calls.append(method)
+            if len(calls) == 1:
+                raise TimeoutError("cold start catalog timeout")
+            return {
+                "data": [{
+                    "id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "isDefault": True,
+                    "serviceTiers": [{"id": "ultrafast", "name": "U", "description": ""}, {"id": "fast", "name": "F", "description": ""}],
+                }],
+                "nextCursor": None,
+            }
+
+        async def exercise_retry() -> None:
+            pool.app.call = retry_success
+            await pool._ensure_model_catalog()
+            self.assertFalse(pool._catalog_loaded)
+            self.assertFalse(pool._catalog_unsupported)
+            self.assertEqual(len(calls), 1)
+            # Still within cooldown -> skips duplicate RPC.
+            await pool._ensure_model_catalog()
+            self.assertEqual(len(calls), 1)
+            # Simulate cooldown elapsed -> retries, loads catalog, clears gpt-6.2-sol transient entry.
+            pool._last_catalog_attempt = time.monotonic() - (pool.catalog_retry_cooldown_sec + 1.0)
+            await pool._ensure_model_catalog()
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(pool._catalog_loaded)
+            self.assertEqual(pool.model_tiers["gpt-6.2-sol"], frozenset({"ultrafast", "fast"}))
+            self.assertNotIn("gpt-6.2-sol", pool.unsupported_tiers)
+            self.assertIn("other-model", pool.unsupported_tiers)
+
+        asyncio.run(exercise_retry())
+
+        # Method-not-found stops future model/list retries cleanly.
+        unsupported_pool = Pool(self.config, {"codex": "codex", "snapshot_root": "s", "proxy_digest": "p"}, {})
+        rpc_calls: list[str] = []
+
+        async def method_not_found(method: str, _params: dict, timeout: float | None = None) -> dict:
+            rpc_calls.append(method)
+            raise RpcRejected({"code": -32601, "message": "Unknown method"})
+
+        async def exercise_unsupported() -> None:
+            unsupported_pool.app.call = method_not_found
+            await unsupported_pool._ensure_model_catalog()
+            self.assertTrue(unsupported_pool._catalog_unsupported)
+            self.assertFalse(unsupported_pool._catalog_loaded)
+            unsupported_pool._last_catalog_attempt = 0.0
+            await unsupported_pool._ensure_model_catalog()
+            self.assertEqual(len(rpc_calls), 1)
+
+        asyncio.run(exercise_unsupported())
 
 
 if __name__ == "__main__":
