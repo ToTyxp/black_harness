@@ -21,7 +21,8 @@ else:
 
 STDLIB_MODULES = frozenset(sys.stdlib_module_names) | {"__future__", "typing_extensions"}
 LAYERS = ("vocab", "contracts", "boxes", "assembly")
-SKIPPED_SOURCE_DIRS = {".git", ".task-tmp", ".venv", "__pycache__", "node_modules", "build", "dist", ".worktrees"}
+GIT_SKIPPED_DIRS = {".git", ".task-tmp", ".venv", "__pycache__", "node_modules"}
+SKIPPED_SOURCE_DIRS = GIT_SKIPPED_DIRS | {"build", "dist", ".worktrees"}
 RETIRED_MODULES = frozenset({
     "assembly.steward_cli",
     "boxes.arch_atlas",
@@ -30,11 +31,12 @@ RETIRED_MODULES = frozenset({
 })
 CLEANROOM_TEXT_SUFFIXES = {".py", ".js", ".mjs", ".cjs", ".sh", ".md", ".json", ".html", ".css"}
 SHELL_SHEBANG = re.compile(rb"^#![ \t]*(?:\S*/)?(?:env[ \t]+(?:-S[ \t]+)?)?[a-z]*sh(?:\s|$)")
-PYTHON_HEREDOC = re.compile(
+HEREDOC_OP = re.compile(r"<<(?P<strip_tabs>-?)[ \t]*(?P<quote>['\"]?)(?P<delimiter>[\w.-]+)(?P=quote)(?=[ \t;&|()<>]|$)")
+PYTHON_CMD_SEGMENT = re.compile(
     r"""
-    ^[ \t]*(?:exec[ \t]+)?(?:[^\s'"<>;&|()#]+/)?python3?(?=[ \t<])
-    (?:[^'"\\<;&|()#\n]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*
-    <<(?P<strip_tabs>-?)[ \t]*(?P<quote>['"]?)(?P<delimiter>[\w.-]+)(?P=quote)(?=[ \t;&|()<>]|$)
+    ^[ \t]*
+    (?:(?:[A-Za-z_]\w*=(?:'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*"|[^\s]*)[ \t]+)|exec[ \t]+)*
+    (?:[^\s'"<>;&|()#]+/)?python3?(?=[ \t<]|$)
     """,
     re.VERBOSE,
 )
@@ -73,7 +75,7 @@ def _iter_repo_files(root: Path) -> Iterator[Path]:
             for name in sorted(paths):
                 rel = Path(name)
                 path = root / rel
-                if (not SKIPPED_SOURCE_DIRS.intersection(rel.parts)
+                if (not GIT_SKIPPED_DIRS.intersection(rel.parts)
                         and not path.is_symlink()
                         and path.is_file()
                         and not any((root / parent).is_symlink() for parent in rel.parents)):
@@ -90,22 +92,90 @@ def _iter_repo_files(root: Path) -> Iterator[Path]:
     yield from sorted(walked_files, key=Path.as_posix)
 
 
+def _heredocs_on_line(line: str) -> list[tuple[str, bool, bool]]:
+    heredocs: list[tuple[str, bool, bool]] = []
+    quote = ""
+    escaped = False
+    cmd_start = 0
+    index = 0
+    length = len(line)
+    while index < length:
+        ch = line[index]
+        if escaped:
+            escaped = False
+            index += 1
+            continue
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+            index += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            index += 1
+            continue
+        if quote == '"':
+            if ch == '"':
+                quote = ""
+            index += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            index += 1
+            continue
+        if ch == "#" and (index == 0 or line[index - 1] in " \t;|&("):
+            break
+        if ch in ";|&(":
+            cmd_start = index + 1
+            index += 1
+            continue
+        if ch == "<" and line.startswith("<<", index):
+            if line.startswith("<<<", index):
+                index += 3
+                continue
+            match = HEREDOC_OP.match(line, index)
+            if match:
+                segment = line[cmd_start:index]
+                heredocs.append((match["delimiter"], bool(match["strip_tabs"]), bool(PYTHON_CMD_SEGMENT.match(segment))))
+                index = match.end()
+                continue
+        index += 1
+    return heredocs
+
+
+def _has_line_continuation(line: str) -> bool:
+    return (len(line) - len(line.rstrip("\\"))) % 2 == 1
+
+
 def _python_heredocs(source: str) -> Iterator[tuple[str, int]]:
     lines = iter(enumerate(source.split("\n"), start=1))
-    for offset, line in lines:
-        match = PYTHON_HEREDOC.match(line)
-        if not match:
-            continue
-        delimiter = match["delimiter"]
-        strip_tabs = bool(match["strip_tabs"])
-        body = []
-        for _, body_line in lines:
-            if strip_tabs:
-                body_line = body_line.lstrip("\t")
-            if body_line == delimiter:
+    for lineno, line in lines:
+        parts = [line]
+        last_lineno = lineno
+        while _has_line_continuation(parts[-1]):
+            parts[-1] = parts[-1][:-1]
+            try:
+                last_lineno, next_line = next(lines)
+            except StopIteration:
                 break
-            body.append(body_line)
-        yield "\n".join(body), offset
+            parts.append(next_line)
+        logical = "".join(parts)
+        heredocs = _heredocs_on_line(logical)
+        if not heredocs:
+            continue
+        cursor = last_lineno
+        for delimiter, strip_tabs, is_python in heredocs:
+            body_offset = cursor
+            body: list[str] = []
+            for body_lineno, body_line in lines:
+                cursor = body_lineno
+                if strip_tabs:
+                    body_line = body_line.lstrip("\t")
+                if body_line == delimiter:
+                    break
+                body.append(body_line)
+            if is_python:
+                yield "\n".join(body), body_offset
 
 
 def _resolve_import_module(rel_parts: tuple[str, ...], node: ast.AST) -> list[tuple[str, int]]:

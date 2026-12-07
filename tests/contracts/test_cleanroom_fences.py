@@ -192,6 +192,38 @@ class CleanroomFenceTests(unittest.TestCase):
         self.assertEqual((syntax.file, syntax.line), ("publish", 7))
         self.assertTrue(syntax.invariant.startswith("syntax error:"))
 
+    def test_boundary_fence_keeps_tracked_build_package_in_git_repo(self) -> None:
+        root = self._boundary_root()
+        subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
+        (root / ".gitignore").write_text("/build/\n", encoding="utf-8")
+        tracked = root / "contracts/build/task.py"
+        tracked.parent.mkdir(parents=True)
+        tracked.write_text("import contracts.atlas_contract\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(root), "add", "--", "contracts/build/task.py"], check=True, capture_output=True)
+        issues = check_box_boundaries.scan_repository(root)
+        self.assertEqual(
+            [(item.file, item.line, item.invariant) for item in issues],
+            [("contracts/build/task.py", 1, "forbidden retired import 'contracts.atlas_contract'")],
+        )
+
+    def test_boundary_fence_handles_shell_line_continuations_and_non_python_heredocs(self) -> None:
+        root = self._boundary_root()
+        (root / "help.sh").write_text(
+            "#!/bin/sh\ncat <<'HELP'\npython3 -B - <<'PY'\n$VARIABLE must be populated.\nPY\nHELP\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(check_box_boundaries.scan_repository(root), [])
+
+        (root / "continued.sh").write_text(
+            "#!/bin/sh\nexec python3 -B - \\\n<<'PY'\n# comment\nfrom contracts import atlas_contract\nPY\n",
+            encoding="utf-8",
+        )
+        issues = check_box_boundaries.scan_repository(root)
+        self.assertEqual(
+            [(item.file, item.line, item.invariant) for item in issues],
+            [("continued.sh", 5, "forbidden retired import 'contracts.atlas_contract'")],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
