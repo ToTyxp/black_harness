@@ -53,27 +53,43 @@ description: BBX 隔离编队、异常恢复、验测交付与审查手册。
 
 队长在主仓只读探路，定点查源码、公开契约与契约测试，Git 查询使用 `git --no-optional-locks`；对独立问题可用 `readonly` 和 `multi_agent=true` 并行探路。按用户要求进行的计划核验也使用 `readonly`，档位与输入见 [bbx-plan-max](../skills/bbx-plan-max/SKILL.md)。
 
-队长在分支波次全部合流后调用 `bbx_exec(sandbox='cow', multi_agent=true, agy_session=...)`，把登记的 `child_wt` 作为 `repo`。在隔离副本对照主控会话核验锁定意图，并行实跑门禁与边界探针，排查关键漏测。CoW 副本携带源仓的 `refs/heads/main`，将其提交记录为 `main_base_sha`，用 `git diff refs/heads/main...HEAD` 核对分支差异。用 Issue 卡片报告可复现缺陷。发现问题时补派一轮 `bbx_work`，修正后按最终变更面复审。以 CoW 审查回执的 `repo_head_sha` 为 `reviewed_sha` 的唯一依据。
+队长在分支波次全部合流后调用 `bbx_exec(sandbox='cow', multi_agent=true, agy_session=..., schema="<conductor_prompts>/CODE_REVIEW_SCHEMA.json")`，把登记的 `child_wt` 作为 `repo`，为 `instructions` 传已安装的审查提示词绝对路径。按 [队长审查规程](../agents/bbx-squad-lead.md#4-分支收口集中审查) 在审查范围中注明 `main_base_sha`。在隔离副本对照主控会话核验锁定意图，并行实跑门禁与边界探针，排查关键漏测。将实证缺陷填入审查 JSON 的 `issues`。发现问题时补派一轮 `bbx_work`，修正后按最终变更面复审。以 CoW 审查回执的 `repo_head_sha` 为 `reviewed_sha` 的唯一依据。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <repo> --sandbox readonly --multi-agent --agy-session <cid> --instructions <conductor_prompts>/PLAN_AUDIT_PROMPT.md --prompt <discovery_scope> --out <discovery_out> --effort <level>
-~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <child_wt> --sandbox cow --multi-agent --agy-session <cid> --instructions <conductor_prompts>/CODE_REVIEW_PROMPT.md --prompt <review_scope> --out <review_out> --effort <level>
+~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <child_wt> --sandbox cow --multi-agent --agy-session <cid> --instructions <conductor_prompts>/CODE_REVIEW_PROMPT.md --schema <conductor_prompts>/CODE_REVIEW_SCHEMA.json --prompt <review_scope> --out <review_out> --effort <level>
 ```
 
 按用户指定的模型传 `--model <model>`。手工双席盲审按用户指定的范围与档位执行。两席在目标工作树外的 `scratch/` 分别准备和读取自己的工件，各做一次只读审阅，主控汇总共同硬伤和各自发现的演进期权。
 
 ## `bbx_merge_main` 主干交付
 
-队长在最终 `child_wt` 做确定性预检：用 `git --no-optional-locks status --porcelain` 确认工作树干净，在 CoW 副本实跑与影响面相称的分支门禁，以受验提交为 `verified_sha`。确认 `reviewed_sha == verified_sha` 且与分支 HEAD 一致，向主控交回 `{branch, verified_sha, reviewed_sha, main_base_sha, diff_stat, test_evidence, review_verdict, assumptions}`。
+队长在最终 `child_wt` 做确定性预检：用 `git --no-optional-locks status --porcelain` 确认工作树干净，在 CoW 副本实跑与影响面相称的分支门禁，以受验提交为 `verified_sha`。确认 `reviewed_sha == verified_sha` 且与分支 HEAD 一致，按 [队长交卷规程](../agents/bbx-squad-lead.md#5-顺次收口同步与交卷) 向主控交回证据和摘要素材。
 
 主控信任队长交卷，按回执核对范围、审查与验测证据。等全部并行分支交卷后才顺次合入，逐支检查工作树、HEAD 及 `git merge-base --is-ancestor refs/heads/main HEAD` 的快进条件。若前一支合入或其他窗口推进 `main` 导致分叉，用 `send_message` 让原队长在已登记的 `child_wt` 执行 `git merge main`。队长遇上游触及锁内 `protect` 文件时交回主控，否则对新合并 HEAD 重跑集成门禁并更新审查证据，交回同一 SHA 的新回执供预检。
 
 无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束。报告分支、`verified_sha`、累计改动、实测命令与结果、实质假设及遗留问题，跳过合并调用与确认。
 
-在 `PreToolUse` 中，主控的 `update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。`merge-main`（CLI 与 MCP），以及主控执行 `git merge`、`git rebase`、`git reset` 等原生合并或破坏性 Git 命令、`git push`、`gc --apply` 或发布脚本时，钩子均返回 `force_ask`，须由用户逐次确认。需要合回主干时，先在同回合正文呈报简洁 PR 审阅摘要（分支、`verified_sha`、累计改动概要、实测门禁与审查结果、实质假设及遗留项），再用 `bbx_merge_main` 或 `bbx merge-main` 提交通过验收的 SHA 触发人工确认。遇其他窗口的未提交改动时保留现场，待清理后重试同一 SHA。
+在 `PreToolUse` 中，主控的 `update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。`merge-main`（CLI 与 MCP），以及主控执行 `git merge`、`git rebase`、`git reset` 等原生合并或破坏性 Git 命令、`git push`、`gc --apply` 或发布脚本时，钩子均返回 `force_ask`，须由用户逐次确认。需要合回主干时，先在同回合正文按下方模板呈报 PR 审阅摘要。门禁全过、审查 `PASS` 且 `intent_aligned` 为 `true` 时，用 `bbx_merge_main` 或 `bbx merge-main` 提交完整的 `verified_sha` 触发人工确认。遇其他窗口的未提交改动时保留现场，待清理后重试同一 SHA。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx merge-main <repo> feat/<slug> <verified_sha> --cleanup
+```
+
+### PR 审阅摘要
+
+```markdown
+## PR 审阅摘要
+
+- **合入目标**：`<branch>` → `main`（`<7位SHA>` · 可快速合入 / `<或具体阻塞状态>` · `<N> 文件 +<ins>/-<del>`）
+- **核心变化**（每条写清主语，只说能力与边界变化，不列函数名与实现细节，最多 4 条）：
+  - `<主体> <变化了什么>`
+- **验证情况**（每条写清主语，默认全过才提交，只报告出现过的问题与处理结果；无异常则写「全部验证均已通过，未发现问题」）：
+  - `<主体> <发现的问题与修复复审结果>`
+- **风险与假设**（每条写清主语，用自然语言分点写清实际限制，不用内部黑话；无则写「无」）：
+  - `<主体> <存在的前提或限制>`
+- **待办 / 后续**（每条写清主语，分点写清合并后的具体动作；无则写「无」）：
+  - `<主体> <接下来需要做什么>`
 ```
 
 ## `bbx_status` 运行状态

@@ -25,6 +25,7 @@ OBSERVER = ROOT / "boxes/observer_ui"
 SIDECAR = OBSERVER / "sidecars/bbx_observer"
 RUNTIME = "~/.gemini/config/plugins/bbx-runtime/bin/bbx"
 BRANCH_LOCK = "[SUBAGENT_LOCK role=squad_lead branch=feat/<slug> repo=<repo_real> protect=<csv>]"
+REVIEW_SCHEMA = "CODE_REVIEW_SCHEMA.json"
 
 
 def _snapshot(root):
@@ -54,7 +55,7 @@ class ConductorTests(unittest.TestCase):
         required = (
             "rules/GEMINI.md", "rules/WORKFLOWS.md", "rules/REPO_HYGIENE.md",
             "agents/bbx-squad-lead.md", "skills/bbx-plan-max/SKILL.md",
-            "prompts/CODE_REVIEW_PROMPT.md", "prompts/PLAN_AUDIT_PROMPT.md",
+            "prompts/CODE_REVIEW_PROMPT.md", "prompts/PLAN_AUDIT_PROMPT.md", f"prompts/{REVIEW_SCHEMA}",
         )
         self.assertFalse((CONDUCTOR / "prompts/WORKER_AGENTS.md").exists())
         text = {name: (CONDUCTOR / name).read_text(encoding="utf-8") for name in required}
@@ -143,6 +144,10 @@ class ConductorTests(unittest.TestCase):
                     self.assertIn("--prompt", options)
                     template = options["--instructions"].split("/")[-1]
                     self.assertIn(f"prompts/{template}", text)
+                    if template == "CODE_REVIEW_PROMPT.md":
+                        self.assertEqual(options.get("--schema"), f"<conductor_prompts>/{REVIEW_SCHEMA}")
+                    else:
+                        self.assertNotIn("--schema", options)
                     exec_commands.add((options["--sandbox"], template))
                     if "--multi-agent" in options:
                         multi_agent_modes.add(options["--sandbox"])
@@ -162,6 +167,63 @@ class ConductorTests(unittest.TestCase):
             ("land-batch", frozenset({"--handoff"})),
             ("run", frozenset({"--rebase-target", "--auto-stage"})),
         }.issubset(examples))
+
+    def test_branch_review_schema_is_strict(self):
+        schema = json.loads((CONDUCTOR / "prompts" / REVIEW_SCHEMA).read_text(encoding="utf-8"))
+        string = {"type": "string"}
+        string_array = {"type": "array", "items": string}
+        issue_fields = {
+            "severity": {"type": "string", "enum": ["P0", "P1", "P2"]},
+            "title": string,
+            "location": string,
+            "fix": string,
+        }
+        review_fields = {
+            "verdict": {"type": "string", "enum": ["PASS", "ISSUES_FOUND"]},
+            "intent_aligned": {"type": "boolean"},
+            "problem_summary": string,
+            "issues": {"type": "array", "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": list(issue_fields),
+                "properties": issue_fields,
+            }},
+            "assumptions": string_array,
+            "open_items": string_array,
+        }
+        self.assertEqual(schema, {
+            "type": "object",
+            "additionalProperties": False,
+            "required": list(review_fields),
+            "properties": review_fields,
+        })
+        self.assertIs(schema["additionalProperties"], False)
+        self.assertIs(schema["properties"]["issues"]["items"]["additionalProperties"], False)
+
+    def test_branch_review_and_pr_summary_guidance(self):
+        for name in ("agents/bbx-squad-lead.md", "rules/WORKFLOWS.md", "prompts/CODE_REVIEW_PROMPT.md"):
+            with self.subTest(name=name):
+                guide = (CONDUCTOR / name).read_text(encoding="utf-8")
+                self.assertIn(REVIEW_SCHEMA, guide)
+                self.assertIn("--schema", guide)
+                if not name.startswith("prompts/"):
+                    self.assertIn(f'schema="<conductor_prompts>/{REVIEW_SCHEMA}"', guide)
+        workflows = (CONDUCTOR / "rules/WORKFLOWS.md").read_text(encoding="utf-8")
+        template = workflows.split("```markdown\n## PR 审阅摘要\n", 1)[1].split("```", 1)[0]
+        sections = [line for line in template.splitlines() if line.startswith("- **")]
+        self.assertEqual([line.split("**")[1] for line in sections],
+                         ["合入目标", "核心变化", "验证情况", "风险与假设", "待办 / 后续"])
+        self.assertIn("`<7位SHA>`", sections[0])
+        self.assertIn("`<N> 文件 +<ins>/-<del>`", sections[0])
+        self.assertIn("最多 4 条", sections[1])
+        self.assertIn("全部验证均已通过，未发现问题", sections[2])
+        for section in sections[1:]:
+            self.assertIn("每条写清主语", section)
+        for section in sections[3:]:
+            self.assertIn("无则写「无」", section)
+        gemini = (CONDUCTOR / "rules/GEMINI.md").read_text(encoding="utf-8")
+        self.assertIn("(WORKFLOWS.md#pr-审阅摘要)", gemini)
+        self.assertRegex(gemini, r"每条写清主语，用通俗语言[^。\n]*\+<ins>/-<del>[^。\n]*`bbx_merge_main`")
 
 
 class ObserverTests(unittest.TestCase):

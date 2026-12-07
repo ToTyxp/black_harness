@@ -1,0 +1,26 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "intent_aligned", "problem_summary", "issues", "assumptions", "open_items"],
+  "properties": {
+    "verdict": { "type": "string", "enum": ["PASS", "ISSUES_FOUND"] },
+    "intent_aligned": { "type": "boolean" },
+    "problem_summary": { "type": "string" },
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "title", "location", "fix"],
+        "properties": {
+          "severity": { "type": "string", "enum": ["P0", "P1", "P2"] },
+          "title": { "type": "string" },
+          "location": { "type": "string" },
+          "fix": { "type": "string" }
+        }
+      }
+    },
+    "assumptions": { "type": "array", "items": { "type": "string" } },
+    "open_items": { "type": "array", "items": { "type": "string" } }
+  }
+}

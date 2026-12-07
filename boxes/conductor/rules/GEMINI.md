@@ -16,6 +16,6 @@
 - 隔离分支统一交 [bbx-squad-lead](../agents/bbx-squad-lead.md)，1 名队长负责 1 个 `feat/<slug>`。常规分支选 `flash`，复杂分支选 `inherit`。唤起首行用 `[SUBAGENT_LOCK role=squad_lead branch=feat/<slug> repo=<repo_real> protect=<csv>]`，附 `coordinator_cid`、固定验收清单和锁定取舍。按任务生成 `protect=`，保护关键治理文档和验测配方，排除获准修改的文件。常规任务可跳过 `/plan`。
 - 队长用 `bbx_work` 传 `agy_session`、交付分支和保护范围，负责薄接线、恢复和分支收口审查。多波次任务共用一个 `feat/<slug>`，每波从上波合流后的 HEAD 继续，中途禁止 `merge-main`。
 - 等全部并行分支交卷后才逐支合入。信任队长交卷，主控不重读实现源码。依据回执核对范围、通过的审查结论、门禁和 `reviewed_sha == verified_sha`，再对 `child_wt` 做确定性预检（工作树干净、HEAD 与受验提交相同、主干可快进）。分叉时用 `send_message` 交原队长在 `child_wt` 执行 `git merge main` 并对合并 HEAD 复验与更新审查证据。上游触及分支保护文件时由主控处理。
-- 无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束，报告分支、`verified_sha`、累计改动、实测命令与结果、实质假设及遗留问题，跳过合并调用与确认。需要合回主干时，先在同回合正文呈报简洁 PR 审阅摘要（分支、`verified_sha`、累计改动概要、实测门禁与审查结果、实质假设及遗留项），再用 `bbx_merge_main` 或 `bbx merge-main` 提交该 SHA 触发人工确认。
+- 无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束，报告分支、`verified_sha`、累计改动、实测命令与结果、实质假设及遗留问题，跳过合并调用与确认。需要合回主干时，先在同回合正文按 [固定五项 PR 审阅摘要](WORKFLOWS.md#pr-审阅摘要) 报告。每条写清主语，用通俗语言，合入目标列出文件数和 `+<ins>/-<del>`，再用 `bbx_merge_main` 或 `bbx merge-main` 提交完整的 `verified_sha` 触发人工确认。
 - 在 `PreToolUse` 中，主控的 `update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。`merge-main`（CLI 与 MCP），以及主控执行 `git merge`、`git rebase`、`git reset` 等原生合并或破坏性 Git 命令、`git push`、`gc --apply` 或发布脚本时，钩子均返回 `force_ask`，须由用户逐次确认。
 - 现状文档与注释需能由当前提交独立理解。用户明确要求整理仓库时按 [REPO_HYGIENE.md](REPO_HYGIENE.md) 执行。
