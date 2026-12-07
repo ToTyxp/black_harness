@@ -123,7 +123,6 @@ class WorktreeOccExam(unittest.TestCase):
     def test_parallel_rounds_publish_and_fast_forward(self):
         barrier = Barrier(2, timeout=8)
         fenced = []
-        engine = None
 
         def worker(request):
             payload = parsed_prompt(request)
@@ -135,8 +134,6 @@ class WorktreeOccExam(unittest.TestCase):
             else:
                 self.assertEqual((request.model, request.effort), (None, None))
             self.assertEqual(payload["context_refs"], ["base.txt"])
-            self.assertTrue(engine.matches_slice_worktree(self.repo, "batch", sid, Path(request.cwd)))
-            self.assertFalse(engine.matches_slice_worktree(self.repo, "batch", sid, self.repo))
             barrier.wait()
             self.commit(request)
             return complete()
@@ -179,6 +176,38 @@ class WorktreeOccExam(unittest.TestCase):
         self.assertFalse(child.exists())
         self.assertEqual(merged, engine.merge_main(self.repo, "feat/delivery", landed["landed_oid"]))
         self.assertEqual(len(engine.gc(self.repo, apply=True)["removed_clones"]), 2)
+
+    def test_merge_cleanup_rejects_dirty_child_before_advancing_main(self):
+        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        child = Path(engine.child_create(self.repo, "delivery").child_wt)
+        tracked = child / "base.txt"
+        tracked.write_text("verified change\n", encoding="utf-8")
+        command(child, "commit", "-am", "Verified change")
+        verified = _git.head(child)
+
+        def reject_dirty_child():
+            with self.assertRaises(BbxError) as caught:
+                engine.merge_main(self.repo, "delivery", verified, cleanup=True)
+            self.assertEqual(caught.exception.code, "DIRTY_CHILD_WORKTREE")
+            self.assertEqual(_git.head(self.repo), self.base)
+            self.assertEqual((self.repo / "base.txt").read_text(encoding="utf-8"), "base\n")
+            self.assertEqual(_git.head(child), verified)
+            self.assertEqual(engine.status(self.repo)["merges"], [])
+
+        untracked = child / "untracked.txt"
+        untracked.touch()
+        reject_dirty_child()
+        untracked.unlink()
+        tracked.write_text("unverified change\n", encoding="utf-8")
+        reject_dirty_child()
+        command(child, "add", "base.txt")
+        reject_dirty_child()
+        command(child, "restore", "--staged", "--worktree", "base.txt")
+
+        merged = engine.merge_main(self.repo, "delivery", verified, cleanup=True)
+        self.assertEqual(merged["main_after"], verified)
+        self.assertEqual(_git.head(self.repo), verified)
+        self.assertFalse(child.exists())
 
     def test_hooks_and_host_audit_reject_out_of_scope(self):
         def worker(request):
@@ -960,6 +989,72 @@ class WorktreeOccExam(unittest.TestCase):
                 _delivery.child_ref(branch)
             self.assertEqual(err.exception.code, code)
 
+    def test_resolve_child_worktree_requires_the_managed_registration(self):
+        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        status = engine.resolve_child_worktree(self.repo, "delivery")
+        self.assertFalse(status.registered)
+        self.assertFalse(status.child_wt.exists())
+        self.assertIsNone(engine.resolve_child_worktree(self.repo, "main"))
+        self.assertIsNone(engine.resolve_child_worktree(self.root, "delivery"))
+
+        child = engine.child_create(self.repo, "delivery")
+        self.assertEqual(Path(child.child_wt), status.child_wt)
+        registered = engine.resolve_child_worktree(self.repo, child.target_ref)
+        self.assertEqual(registered.child_wt, status.child_wt)
+        self.assertTrue(registered.registered)
+        self.assertEqual(engine.resolve_child_worktree(status.child_wt, child.branch), registered)
+
+        duplicate = self.root / "duplicate"
+        command(self.repo, "worktree", "add", "--force", str(duplicate), child.branch)
+        self.assertEqual(engine.resolve_child_worktree(self.repo, child.branch), status)
+        command(self.repo, "worktree", "remove", str(duplicate))
+        self.assertEqual(engine.resolve_child_worktree(self.repo, child.branch), registered)
+
+        moved = status.child_wt.rename(self.root / "moved")
+        status.child_wt.symlink_to(moved, target_is_directory=True)
+        self.assertEqual(engine.resolve_child_worktree(self.repo, child.branch), status)
+
+    def test_run_matches_only_its_current_branch_instance(self):
+        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        run = self.init(engine, "one")
+        engine.child_create(self.repo, "other")
+        self.assertTrue(engine.run_matches_branch(self.repo, "batch", "delivery"))
+        self.assertFalse(engine.run_matches_branch(self.repo, "batch", "other"))
+        self.assertFalse(engine.run_matches_branch(self.repo, "batch", "main"))
+        self.assertFalse(engine.run_matches_branch(self.repo, "missing", "delivery"))
+        self.assertFalse(engine.run_matches_branch(self.repo, "../batch", "delivery"))
+        self.assertFalse(engine.run_matches_branch(self.root, "batch", "delivery"))
+
+        command(self.repo, "worktree", "remove", run["child_wt"])
+        command(self.repo, "branch", "-D", "feat/delivery")
+        recreated = engine.child_create(self.repo, "delivery")
+        self.assertNotEqual(recreated.instance_id, run["instance_id"])
+        self.assertEqual(recreated.child_wt, run["child_wt"])
+        self.assertFalse(engine.run_matches_branch(self.repo, "batch", "delivery"))
+
+    def test_run_binding_requires_protection_in_every_current_and_staged_spec(self):
+        def worker(request):
+            self.commit(request)
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "legacy", "current")
+        required = (" SRC/PROTECTED.TXT ", "docs/")
+        protected_scope = {"allowed": ["src/**"], "protected": ["src/protected.txt", "DOCS/**"]}
+        engine.update_spec(self.repo, "batch", "current", patch={"scope": protected_scope})
+        self.assertTrue(engine.run_matches_branch(self.repo, "batch", "delivery", (required[0],)))
+        self.assertFalse(engine.run_matches_branch(self.repo, "batch", "delivery", required))
+        self.assertFalse(engine.run_matches_branch(self.repo, "batch", "delivery", ("../docs",)))
+
+        self.assertTrue(engine.run_slice(self.repo, "batch", "legacy", auto_stage=True)["staged"])
+        # Model a stored run whose current protection was strengthened after staging.
+        _, state = _git.repository(self.repo)
+        run = state.run("batch")
+        run["slices"]["legacy"]["spec"]["scope"] = protected_scope
+        state.save_run(run)
+        self.assertTrue(engine.run_matches_branch(self.repo, "batch", "delivery", (required[0],)))
+        self.assertFalse(engine.run_matches_branch(self.repo, "batch", "delivery", required))
+
     def test_work_lands_single_slice_and_reports_diff_and_assumptions(self):
         session = self.root / "coordinator session"
         session.mkdir()
@@ -982,6 +1077,7 @@ class WorktreeOccExam(unittest.TestCase):
                                                   "verify_cmd": "test -f README.md", "scope": {"allowed": ["**"]}}],
         )
         self.assertTrue(result["ok"], result)
+        self.assertTrue(engine.resolve_child_worktree(self.repo, "delivery").registered)
         self.assertEqual(result["branch"], "feat/delivery")
         self.assertEqual(result["target_ref"], "refs/heads/feat/delivery")
         self.assertEqual(result["base_sha"], self.base)
@@ -997,18 +1093,17 @@ class WorktreeOccExam(unittest.TestCase):
         self.assertEqual(_delivery.diff_summary(self.repo, self.base, self.base),
                          {"changed_files": [], "diff_stat": ""})
 
-    def test_work_dispatches_flat_and_nested_specs_with_defaults_and_overrides(self):
+    def test_work_dispatches_flat_and_nested_specs_with_defaults_and_verify_override(self):
         barrier = Barrier(3, timeout=8)
         default = "test -f base.txt"
         explicit = "test -f src/override.txt"
         session = str(self.root / "session")
-        override_session = str(self.root / "override")
         common = {"intent": "Write a file", "scope": {"allowed": ["src/**"]}}
 
         def worker(request):
             payload = parsed_prompt(request)
             sid = payload["slice_id"]
-            expected = (explicit, override_session) if sid == "override" else (default, session)
+            expected = (explicit if sid == "override" else default, session)
             self.assertEqual((payload["verify_cmd"], payload["agy_session_dir"]), expected)
             barrier.wait()
             self.commit(request)
@@ -1018,7 +1113,7 @@ class WorktreeOccExam(unittest.TestCase):
         slices = [
             {"slice_id": "flat", **common},
             {"slice_id": "nested", "spec": {**common, "verify_cmd": "  ", "agy_session_dir": ""}},
-            {"slice_id": "override", "spec": {**common, "verify_cmd": explicit, "agy_session_dir": override_session}},
+            {"slice_id": "override", "spec": {**common, "verify_cmd": explicit, "agy_session_dir": session}},
         ]
         result = engine.work(self.repo, branch="delivery", goal="Parallel work", slices=slices, head_start_sec=0,
                              default_verify_cmd=default, agy_session_dir=session)
@@ -1030,6 +1125,17 @@ class WorktreeOccExam(unittest.TestCase):
         self.assertGreaterEqual(result["batch_wall_ms"], result["critical_path_ms"])
         self.assertGreater(result["parallel_speedup_ratio"], 0)
         self.assertEqual(slices[1]["spec"]["verify_cmd"], "  ")
+
+    def test_work_rejects_slice_overrides_of_the_batch_session(self):
+        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        spec = {"intent": "Write a file", "agy_session_dir": str(self.root / "override")}
+        for item in ({"slice_id": "flat", **spec}, {"slice_id": "nested", "spec": spec}):
+            with self.subTest(slice_id=item["slice_id"]), self.assertRaises(BbxError) as caught:
+                engine.work(self.repo, branch="delivery", goal="Work", slices=[item],
+                            agy_session_dir=str(self.root / "coordinator"))
+            self.assertEqual((caught.exception.phase, caught.exception.code), ("spec", "BAD_SLICE_SPEC"))
+        self.assertFalse(engine.resolve_child_worktree(self.repo, "delivery").registered)
+        self.assertEqual(engine.status(self.repo)["runs"], [])
 
     def test_work_rejects_multislice_race_before_initializing(self):
         engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))

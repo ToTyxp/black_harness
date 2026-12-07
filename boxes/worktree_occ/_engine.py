@@ -6,9 +6,10 @@ from dataclasses import asdict
 from math import isfinite
 from pathlib import Path
 from time import monotonic
-from typing import Optional
+from typing import Optional, Tuple
 from uuid import uuid4
 
+from contracts.guard_contract import BranchWorktreeStatus
 from contracts.worktree_contract import (
     DEFAULT_HEAD_START_SEC, ChildWorktreeInfo, GitFenceCallable, SliceSpec, WorkerTurnCallable,
 )
@@ -17,6 +18,7 @@ from vocab import BbxError, parse_run_id, parse_slice_id
 from . import _clones as clones, _delivery as delivery, _git as g
 from ._rounds import SliceRounds, item_for, latest, missing_spec, require_open, slice_base, spec
 from ._state import directory, sync_directory
+from .hooks.rules import fold, scope_patterns
 
 
 def _ids(run_id, slice_id):
@@ -60,6 +62,8 @@ def _work_slices(slices, default_verify_cmd, agy_session_dir):
                 current = value.get(key)
                 if default is not None and (current is None or isinstance(current, str) and not current.strip()):
                     value[key] = default
+            if agy_session_dir and value.get("agy_session_dir") != agy_session_dir:
+                raise BbxError("spec", "BAD_SLICE_SPEC", f"Slice {sid} cannot override the batch agy_session_dir")
         normalized.append({"slice_id": sid, "spec": value})
     return normalized
 
@@ -365,16 +369,44 @@ class WorktreeOccEngine:
             run["slices"] = {slice_id: item_for(run, slice_id)}
         return {"run": run}
 
-    def matches_slice_worktree(self, repo: Path, run_id: str, slice_id: str, worktree: Path) -> bool:
+    def resolve_child_worktree(self, repo: Path, branch: str) -> Optional[BranchWorktreeStatus]:
         try:
-            run_id, slice_id = _ids(run_id, slice_id)
+            repo, state = g.repository(repo)
+            target = delivery.child_ref(branch)
+            expected = delivery._child_path(state, target)
+            registered = (delivery.instance(state, target) is not None and
+                          [path for path, ref in g.worktrees(repo) if ref == target] == [expected] and
+                          expected.is_dir() and not expected.is_symlink() and expected.resolve() == expected)
+            return BranchWorktreeStatus(child_wt=expected, registered=registered)
+        except (BbxError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ValueError):
+            return None
+
+    def run_matches_branch(
+        self, repo: Path, run_id: str, branch: str, required_protect: Tuple[str, ...] = (),
+    ) -> bool:
+        try:
+            run_id = parse_run_id(run_id, phase="worktree")
             _, state = g.repository(repo)
-            item = item_for(state.run(run_id), slice_id)
-            expected = clones.worker_path(state, run_id, slice_id)
-            path = Path(worktree)
-            return (not item["pending_recast"] and str(expected) == item["wt_real"] and
-                    path.resolve(strict=True) == expected and expected.is_dir() and not expected.is_symlink())
-        except (BbxError, OSError, RuntimeError, TypeError):
+            target = delivery.child_ref(branch)
+            identity = delivery.instance(state, target)
+            run = state.run(run_id)
+            if identity is None or identity != run.get("instance_id") or run.get("target_ref") != target:
+                return False
+            required = set(map(fold, scope_patterns(required_protect)))
+            if required:
+                slices = run["slices"]
+                if not isinstance(slices, Mapping) or not slices:
+                    return False
+                for item in slices.values():
+                    specs = [item["spec"]]
+                    if item["staged_oid"]:
+                        staged = next(row for row in item["rounds"] if row["round_id"] == item["staged_round_id"])
+                        specs.append(staged["spec"])
+                    for value in specs:
+                        if not required.issubset(map(fold, scope_patterns(value["scope"]["protected"]))):
+                            return False
+            return True
+        except (BbxError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ValueError):
             return False
 
     def gc(self, repo: Path, *, apply=False):

@@ -324,6 +324,8 @@ def _merge(repo, state, target, verified, runs, *, cleanup):
             raise BbxError("merge", "BRANCH_INSTANCE_MISMATCH", target)
         if not included and not g.ancestor(repo, current, verified):
             raise BbxError("merge", "NON_FAST_FORWARD", verified)
+        if cleanup:
+            _clean_child_checkout(repo, state, target, verified)
         if not record or record["main_before"] != current:
             dispositions = {}
             for run_id, run in runs.items():
@@ -360,11 +362,18 @@ def _merge(repo, state, target, verified, runs, *, cleanup):
     return {**record, "merge_record": str(path)}
 
 
+def _clean_child_checkout(repo, state, target, tip):
+    checkouts = [path for path, branch in g.worktrees(repo) if branch == target]
+    if checkouts:
+        expected = _child_path(state, target)
+        if checkouts != [expected] or expected.is_symlink() or not g.clean(expected, expected=tip):
+            raise BbxError("merge", "DIRTY_CHILD_WORKTREE", str(checkouts[0]))
+        return expected
+    return None
+
+
 def _cleanup_child(repo, state, target, tip):
-    for path, branch in g.worktrees(repo):
-        if branch == target:
-            if path != _child_path(state, target) or not g.clean(path, expected=tip):
-                raise BbxError("merge", "DIRTY_CHILD_WORKTREE", str(path))
-            g.git(repo, "worktree", "remove", "--", str(path))
+    if path := _clean_child_checkout(repo, state, target, tip):
+        g.git(repo, "worktree", "remove", "--", str(path))
     g.git(repo, "update-ref", "--no-deref", "-d", target, tip)
     _instance_path(state, target).unlink(missing_ok=True)
