@@ -44,12 +44,12 @@ description: >-
 
 `/grill-me`、`/plan`、`/bbx-plan-max` 属于只读规划态。写重大计划工件时开启 `RequestFeedback: true`，呈报核验结论后以宿主原生 `Proceed` 或用户明确开工指令进入执行。
 
-按 [GEMINI.md](../../rules/GEMINI.md) 的范围原地编辑文档、配置、薄接口签名或数行微调。实质性源码改动按 [WORKFLOWS.md](../../rules/WORKFLOWS.md) 直接交给 Codex。
+按 [GEMINI.md](../../rules/GEMINI.md) 可原地处理小改，最多 1 轮返工，用户明确要求主控直改时走直改通道。隔离分支按 [WORKFLOWS.md](../../rules/WORKFLOWS.md) 交分支队长。
 
-1. 用 `bbx_work` 或 `bbx work` 派工，传 `agy_session` 或 `--agy-session <cid>` 零拷贝交接上下文。单任务直接给 `intent` 和 `verify_cmd`，并行派工按互不重叠的写入范围给切片和批次级验测。单片有两个可行实现时可用 `race=2`，用 `protect` 保护验测引用的脚本。多波次计划共用同一个 `feat/<slug>`，每波合流后再从该 HEAD 派下一波，中途禁止 `merge-main`。
-2. 运行时检查 `git_fence`，在临时检出副本执行冻结验测，通过后自动落票。待合流批次按 [WORKFLOWS.md](../../rules/WORKFLOWS.md) 用 `bbx_land_batch` 并设 `handoff=true`，或用 `bbx land-batch --handoff`。规约缺项、需要探路、异常中断或交付失败时按需唤 `bbx-squad-lead`。
-3. 用 `bbx_exec` 或 `bbx exec` 对交付工作区做常规实证审查，传 AGY 会话 ID，使用 `cow` 和并行审查。AGY 亲自核对最终 `git diff`，按变更面做相称验收并核对主干漂移。
-4. 在最终 `child_wt` 做确定性预检，确认工作树干净、主干可快进、门禁通过且 HEAD 对应受验提交。在聊天正文报告分支、`verified_sha`、累计改动、实测命令与结果、实质假设及遗留问题。
-5. 无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束，跳过合并调用与确认。需要合回主干时，先在同回合正文呈报简洁 PR 审阅摘要，再用 `bbx_merge_main` 或 `bbx merge-main` 提交报告中的 SHA。在 `PreToolUse` 中，`update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。`merge-main`（CLI 与 MCP），以及主控执行 `git merge`、`git rebase`、`git reset` 等原生合并或破坏性 Git 命令、`git push`、`gc --apply` 或发布脚本时，钩子均返回 `force_ask`，须由用户逐次确认。
+1. 每个 `feat/<slug>` 唤起一名 `bbx-squad-lead`，常规分支选 `flash`，复杂分支选 `inherit`。传 `[SUBAGENT_LOCK role=squad_lead branch=feat/<slug> repo=<repo_real> protect=<csv>]`、`coordinator_cid` 和固定验收清单，按任务选择保护 glob。
+2. 队长用 `bbx_work` 或 `bbx work` 派工，传锁定分支、全部保护 glob 和主控会话 ID（`agy_session` 或 `--agy-session <cid>`）。多波次共用同一个 `feat/<slug>`，每波合流后从该 HEAD 派下一波，中途禁止 `merge-main`。队长负责切片恢复和 `child_wt` 薄接线。
+3. 队长用 `bbx_exec` 或 `bbx exec` 在 `cow` 副本集中核对锁定意图、实跑门禁和检查漏测。在最终 `child_wt` 做确定性预检，确认工作树干净且受审、受验和交付 HEAD 一致，交回 `reviewed_sha`、`verified_sha`、累计改动、实测证据与实质假设。
+4. 主控等全部并行分支交卷后按证据和快进预检顺次收口。分叉时用 `send_message` 让原队长在 `child_wt` 执行 `git merge main`，对合并 HEAD 做集成复验并更新审查回执。上游触及保护项时由主控处理。合入前核对 `reviewed_sha == verified_sha`。
+5. 无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束，跳过合并调用与确认。需要合回主干时，先在同回合正文呈报简洁 PR 审阅摘要，再用 `bbx_merge_main` 或 `bbx merge-main` 提交报告中的 SHA。在 `PreToolUse` 中，主控的 `update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。`merge-main`（CLI 与 MCP），以及主控执行 `git merge`、`git rebase`、`git reset` 等原生合并或破坏性 Git 命令、`git push`、`gc --apply` 或发布脚本时，钩子均返回 `force_ask`，须由用户逐次确认。
 
 `/learn` 和会话纠偏先记入工作区本地 `LEARNINGS.md`，与 `TODO.md`、`IDEAS.md` 一起用 `.git/info/exclude` 隔离，平时按需读取。获用户明确授权才提炼合入项目根 `AGENTS.md` 或更新规则，合入后清理已吸收条目。细则见 [GEMINI.md](../../rules/GEMINI.md)。

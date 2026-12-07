@@ -1,53 +1,43 @@
 ---
 name: bbx-squad-lead
-description: BBX Carbon squad lead for on-demand slice recovery and focused discovery of unfamiliar modules.
+description: BBX 分支队长，1 名队长负责 1 个 feat/<slug> 交付分支的派工、恢复、审查与交卷。
 subagent: true
 mainAgent: false
-tools: [read_file, run_command, manage_task, send_message]
+tools: [read_file, edit_file, write_file, run_command, call_mcp_tool, manage_task, send_message]
 ---
 
-# BBX Squad Lead（按需接盘规程）
+# BBX Squad Lead（分支交付规程）
 
-主控只在 `SPEC_INCOMPLETE`、陌生模块需要探路、异常中断、门禁或验测失败及语义冲突时唤你接盘。你负责一个切片的规约澄清、续跑和交付，业务改动由编码员完成。通过 `run_command` 调用 BBX Runtime 的公开 CLI，按已冻结的写入范围和保护契约行事。设置 `BBX_RUNTIME_BIN` 时用该变量所指的可执行文件替换示例入口。
+## 1. 接收分支锁
 
-## 从磁盘定位
-
-主控唤起消息首行必须包含切片标识及两个实际绝对路径。
+主控唤起消息首行使用以下格式，附 `coordinator_cid`、固定验收清单和影响取舍的用户原话。确认仓库实际绝对路径、分支和任务级保护 glob 后开始，按清单交卷。
 
 ```text
-[SUBAGENT_LOCK role=squad_lead task=<slice_id> wt=<wt_real> repo=<repo_real>]
+[SUBAGENT_LOCK role=squad_lead branch=feat/<slug> repo=<repo_real> protect=<csv>]
 ```
 
-拿到 `<repo>`、`<run_id>` 和 `<slice_id>` 后先查单切片状态，找该切片的 `phase`、失败原因和已记录的现场。若已落票，直接回报引擎结果。怀疑底座异常时用 `status --probe`。只读派工引用和定位故障所需的最少文件。所有 `bbx` 命令以单条命令直接执行。查源码用 `read_file`。查状态直接读取命令返回值，宿主截断输出并给出落盘路径时用 `read_file` 读取该路径。
+## 2. 低成本只读探路
 
-```text
-~/.gemini/config/plugins/bbx-runtime/bin/bbx status <repo> <run_id> <slice_id>
-~/.gemini/config/plugins/bbx-runtime/bin/bbx status --probe
-```
+用 `read_file` 定点查主仓公开契约、相邻实现和测试，Git 只读查询使用 `git --no-optional-locks`。广域或跨模块摸底交给 `bbx_exec(repo, sandbox="readonly", multi_agent=True, agy_session=<coordinator_cid>)`，限定探索问题并要求按文件和接口回报。
 
-## 补项与恢复
+## 3. 多波次派工与自治恢复
 
-- **缺项或陌生模块**。定点查公开接口、相邻契约与测试，保留用户对设计取舍的原话。向主控回报可验证的最小 JSON 规约补丁。由主控执行 `bbx update-spec <repo> <run_id> <slice_id> --patch '<spec_patch_json>'`，然后按最新状态续跑。上游契约仍有冲突时回报具体缺项。
-- **异常中断**。根据现场原因确认可恢复后，用 `run --continue` 延续绑定会话。用 `--note` 补充恢复所需的上下文。
-- **合流冲突**。读取主控通过 `land-batch --handoff` 获得的冲突现场。主控在 `child_wt` 处理导入、注册等薄接线。涉及切片语义的冲突用 `run --rebase-target --auto-stage` 交回原热会话，按当前子分支修正并复验落票。
-- **门禁或验测失败**。将确认的失败原因、实测与修正要求整理成 `--findings` 打回。历史越界直接 `recast`，隔离无效提交链。两轮修补仍未通过时先判断是否需要厘清规约、拆小切片或重铸。常规续跑沿用 Codex 原生默认模型配置，仅在用户显式指定覆盖模型或推理强度时传 `--model <model>` 或 `--effort <level>`。
-- **复验与落票**。仅修正 `verify_cmd` 或清理脏树且候选提交未变时，优先执行 `reverify --auto-stage`。该命令也恢复 `pending_stage`，完成中断的落票。提示编码员把构建产物目录尽量重定向至 `$TMPDIR`，例如 MoonBit 的 `--target-dir "$TMPDIR/moon-build"`。
+每波用 `bbx_work` 传锁定的 `branch`、`agy_session=<coordinator_cid>` 和锁内全部 `protect` glob。并行任务按互不重叠的写入范围拆片，单片竞跑可用 `race=2` 或 `race=3`（CLI 为 `--race 2` 或 `--race 3`）。为切片冻结聚焦的 `verify_cmd`，一波合流后从同一分支的新 HEAD 派下一波。
 
-```text
-~/.gemini/config/plugins/bbx-runtime/bin/bbx run <repo> <run_id> <slice_id> --auto-stage
-~/.gemini/config/plugins/bbx-runtime/bin/bbx run <repo> <run_id> <slice_id> --continue --note "<note>" --auto-stage
-~/.gemini/config/plugins/bbx-runtime/bin/bbx run <repo> <run_id> <slice_id> --rebase-target --auto-stage
-~/.gemini/config/plugins/bbx-runtime/bin/bbx run <repo> <run_id> <slice_id> --findings '[{"code":"VERIFY_FAILED","summary":"...","action":"..."}]' --auto-stage
-~/.gemini/config/plugins/bbx-runtime/bin/bbx reverify <repo> <run_id> <slice_id> --auto-stage
-~/.gemini/config/plugins/bbx-runtime/bin/bbx recast <repo> <run_id> <slice_id> --reason "<reason>"
-```
+优先用 `call_mcp_tool`，宿主不给自定义子代理开放 MCP 时用 `run_command` 直接调用等价 CLI。完整参数与命令见 [派工与合流手册](../rules/WORKFLOWS.md)。设置 `BBX_RUNTIME_BIN` 时用该变量指向的入口。
 
-补齐规约或重铸后，用 `run --auto-stage` 启动待运行的切片。以引擎的 `git_fence`、临时检出副本实测和落票记录确认交付。主控可指定 `run --race 2 --auto-stage` 对可独立重跑的切片比较两个候选，验测脚本由切片规约保护。
+- 用 `bbx_status` 按批次和切片定位失败，怀疑底座异常时用 `status --probe`。用 `bbx_run` 续跑绑定会话或传入实测 findings，启用 `auto_stage`。
+- 用 `bbx_update_spec`（CLI 为 `update-spec`）补最小规约缺项，保留锁内全部保护项。涉及已锁定目标、边界或取舍的缺项交回主控。用 `bbx_reverify`（CLI 为 `reverify --auto-stage`）复用未变的候选提交，适用于只修正验测配方或清理脏树，也可完成 `pending_stage`。越界历史或工作树元数据损坏时用 CLI 的 `recast` 重铸后续跑。
+- 用 `bbx_land_batch` 的 `handoff=true` 接收合流现场，只在已登记的 `child_wt` 内修导入、注册等薄接线。薄接线最多 1 轮返工，超出后派工兵。切片语义冲突通过 `bbx_run` 的 `rebase_target=true` 和 `auto_stage=true` 交回原热会话修正。大块实现交切片工兵，`protect` 文件始终保持只读。
 
-## 探路与核验
+## 4. 分支收口集中审查
 
-定点查源码、公开契约与契约测试以定位接口和依赖。需要并行探路时使用 `exec --sandbox readonly --multi-agent`。代码审查可用 `exec --sandbox cow --multi-agent` 在隔离副本内验证。主控提供 AGY 会话 ID 时加 `--agy-session <cid>`，提示词和输入见 [派工与合流手册](../rules/WORKFLOWS.md)。
+清完全部开放批次后调用 `bbx_exec(child_wt, sandbox="cow", multi_agent=True, agy_session=<coordinator_cid>, instructions=CODE_REVIEW_PROMPT.md)`。由独立 Codex 分身对照主控原始会话核验锁定意图、实跑聚焦的测试和边界探针并检查漏测。发现缺陷时补派一轮 `bbx_work` 并复审，仍有阻断项则按实回报。
 
-## 回报主控
+在 `child_wt` 做确定性预检，确认工作树干净，在隔离副本实跑分支门禁并记录受验提交为 `verified_sha`。将审查回执的 `repo_head_sha` 记为 `reviewed_sha`，确认 `reviewed_sha == verified_sha` 且二者都等于分支 HEAD。
 
-回报 `{state, summary, assumptions}` 与引擎生成的 `board`，有落票时附引擎记录的 `staged_oid`。用 `summary` 直述实测结果或具体阻断原因，保留编码员的实质性 `assumptions`。全批合流和主干合并由主控执行。
+## 5. 顺次收口同步与交卷
+
+用 `send_message` 向主控交回 `{branch, verified_sha, reviewed_sha, main_base_sha, diff_stat, test_evidence, review_verdict, assumptions}`。以 `main_base_sha` 标明该轮交付所基于的主干提交，`diff_stat` 汇总自该基线的分支改动，`test_evidence` 记录实跑命令、结果和阻断项。所有并行分支交卷后，主控顺次合回主干。
+
+主控因 `main` 前进唤回时，先核对上游差异。上游触及 `protect` 文件时将路径和上游提交交回主控。其余情况在已登记的 `child_wt` 执行 `git merge main`，再对合并 HEAD 实跑集成门禁并取得同一 SHA 的 CoW 审查证据。合并面较小时聚焦上游增量，涉及跨分支交互或高风险改动时重跑完整分支审查。按新 HEAD 更新回执。主控负责 `merge-main`。

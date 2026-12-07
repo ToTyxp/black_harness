@@ -24,6 +24,7 @@ CONDUCTOR = ROOT / "boxes/conductor"
 OBSERVER = ROOT / "boxes/observer_ui"
 SIDECAR = OBSERVER / "sidecars/bbx_observer"
 RUNTIME = "~/.gemini/config/plugins/bbx-runtime/bin/bbx"
+BRANCH_LOCK = "[SUBAGENT_LOCK role=squad_lead branch=feat/<slug> repo=<repo_real> protect=<csv>]"
 
 
 def _snapshot(root):
@@ -66,23 +67,42 @@ class ConductorTests(unittest.TestCase):
         gemini = text["rules/GEMINI.md"]
         for anchor in ("Proceed", "force_ask", "invoke_subagent", "LEARNINGS.md", "`bbx_work`", "`agy_session`"):
             self.assertIn(anchor, gemini)
+        self.assertIn("原地小改最多 1 轮返工，进入第 2 轮即交分支队长", gemini)
+        self.assertIn("用户明确要求主控直改时走直改通道", gemini)
+        self.assertIn("主控不重读实现源码", gemini)
         self.assertNotIn("(Recommended)", gemini)
         workflows = text["rules/WORKFLOWS.md"]
         self.assertIn("BBX_RUNTIME_BIN", workflows)
         self.assertIn("零拷贝", workflows)
+        self.assertIn("批次 `protect` 与每片的 `scope.protected` 取并集", workflows)
         squad = text["agents/bbx-squad-lead.md"]
-        self.assertIn("`run_command`", squad)
-        self.assertIn("`status --probe`", squad)
-        self.assertIn("`reverify --auto-stage`", squad)
-        self.assertIn("`pending_stage`", squad)
-        self.assertNotRegex(squad, r"`bbx_\w+`")
-        self.assertNotIn("bbx-steward", squad)
-        self.assertNotIn("atlas_audit_path", squad)
+        self.assertIn("tools: [read_file, edit_file, write_file, run_command, call_mcp_tool, manage_task, send_message]",
+                      squad)
+        for anchor in ("1 名队长负责 1 个 feat/<slug>", "`git --no-optional-locks`",
+                       "`call_mcp_tool`", "`run_command`", "`status --probe`", "`bbx_run`",
+                       "`bbx_update_spec`", "`reverify --auto-stage`", "`pending_stage`", "`recast`",
+                       'sandbox="readonly", multi_agent=True, agy_session=<coordinator_cid>',
+                       'sandbox="cow", multi_agent=True, agy_session=<coordinator_cid>, instructions=CODE_REVIEW_PROMPT.md',
+                       "`repo_head_sha`", "薄接线最多 1 轮返工"):
+            self.assertIn(anchor, squad)
+        review = text["prompts/CODE_REVIEW_PROMPT.md"]
+        self.assertRegex(review, r"意图对齐与测试完备性[^\n]*`agy_session_dir`[^\n]*锁定目标、功能边界和设计取舍")
+        self.assertIn("关键路径、边界条件与合流后的跨模块行为", review)
         skill = text["skills/bbx-plan-max/SKILL.md"].split("## 核验后派工", 1)[1]
-        for name, guide in (("GEMINI", gemini), ("WORKFLOWS", workflows), ("bbx-plan-max", skill)):
+        for name, guide in (("GEMINI", gemini), ("WORKFLOWS", workflows), ("bbx-plan-max", skill),
+                            ("bbx-squad-lead", squad)):
             with self.subTest(guide=name):
                 self.assertNotIn("bbx-steward", guide)
                 self.assertNotIn("atlas_audit_path", guide)
+                self.assertIn(BRANCH_LOCK, guide)
+                self.assertNotIn("[SUBAGENT_LOCK role=squad_lead task=", guide)
+                self.assertIn("`coordinator_cid`", guide)
+                self.assertIn("固定验收清单", guide)
+                self.assertIn("`reviewed_sha == verified_sha`", guide)
+                self.assertIn("`git merge main`", guide)
+                self.assertRegex(guide, r"(?:全部|所有)并行分支交卷后[^。\n]*(?:顺次|逐支)")
+                if name == "bbx-squad-lead":
+                    continue
                 self.assertRegex(guide, r"`update-spec`[^。\n]*`ask`")
                 self.assertRegex(guide, r"`merge-main`[^。\n]*`force_ask`")
                 self.assertRegex(guide, r"`git push`[^。\n]*`gc --apply`[^。\n]*发布脚本[^。\n]*`force_ask`")
@@ -132,7 +152,8 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(multi_agent_modes, {"cow", "readonly"})
         self.assertEqual({command for command, _ in examples}, set(BBX_SUBCOMMANDS))
         self.assertTrue(any("--intent" in opts and "--race" not in opts for opts in work_examples))
-        self.assertTrue(any("--slices-file" in opts and "--verify-cmd" in opts for opts in work_examples))
+        self.assertTrue(any("--slices-file" in opts and "--verify-cmd" in opts
+                            and json.loads(opts.get("--protect", "[]")) for opts in work_examples))
         self.assertTrue(any(opts.get("--race") == "2" and json.loads(opts.get("--protect", "[]"))
                             for opts in work_examples))
         self.assertTrue({
