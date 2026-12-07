@@ -40,12 +40,11 @@ description: BBX 隔离编队、异常恢复、验测交付与审查手册。
 
 ## `bbx_exec` 探路与实证审查
 
-探查陌生模块时，从 `bbx-steward status <repo>` 的 `atlas_audit_path` 定位当前接口签名、源码和拓扑体检。字段为 `null` 时，定点查源码和契约测试。对独立问题可用 `readonly` 和 `multi_agent=true` 并行探路。按用户要求进行的计划核验也使用 `readonly`，档位与输入见 [bbx-plan-max](../skills/bbx-plan-max/SKILL.md)。
+探查陌生模块时，定点查源码、公开契约与契约测试；对独立问题可用 `readonly` 和 `multi_agent=true` 并行探路。按用户要求进行的计划核验也使用 `readonly`，档位与输入见 [bbx-plan-max](../skills/bbx-plan-max/SKILL.md)。
 
 合回主干前，常规调用 `bbx_exec(sandbox='cow', multi_agent=true, agy_session=...)`，把实际交付工作区作为 `repo`，在隔离副本并行检查各风险面并实跑增量验测。用 Issue 卡片报告可复现缺陷。把合流后的跨文件修正用 `bbx_work` 交给 Codex，修正后按最终变更面复审。
 
 ```text
-bbx-steward status <repo>
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <repo> --sandbox readonly --multi-agent --agy-session <cid> --instructions <conductor_prompts>/PLAN_AUDIT_PROMPT.md --prompt <discovery_scope> --out <discovery_out> --effort <level>
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <child_wt> --sandbox cow --multi-agent --agy-session <cid> --instructions <conductor_prompts>/CODE_REVIEW_PROMPT.md --prompt <review_scope> --out <review_out> --effort <level>
 ```
@@ -60,7 +59,7 @@ AGY 亲自核对交付分支自基线起的最终 `git diff`，核对变更范�
 
 无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束。报告分支、`verified_sha`、累计改动、实测命令与结果、实质假设及遗留问题，跳过合并调用与确认。
 
-在 `PreToolUse` 中，`merge-main` 和 `update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。主控执行 `git merge`、`git rebase`、`git reset` 等原生合并或破坏性 Git 命令，以及执行 `git push`、`gc --apply` 或发布脚本时，钩子返回 `force_ask`，须由用户逐次确认。需要合回主干时，用 `bbx_merge_main` 或 `bbx merge-main` 提交通过验收的 SHA。遇其他窗口的未提交改动时保留现场，待清理后重试同一 SHA。若主干推进导致分叉，在交付分支处理冲突，按最终变更面重验，并以新 SHA 确认合回。
+在 `PreToolUse` 中，`update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。`merge-main`（CLI 与 MCP），以及主控执行 `git merge`、`git rebase`、`git reset` 等原生合并或破坏性 Git 命令、`git push`、`gc --apply` 或发布脚本时，钩子均返回 `force_ask`，须由用户逐次确认。需要合回主干时，先在同回合正文呈报简洁 PR 审阅摘要（分支、`verified_sha`、累计改动概要、实测门禁与审查结果、实质假设及遗留项），再用 `bbx_merge_main` 或 `bbx merge-main` 提交通过验收的 SHA 触发人工确认。遇其他窗口的未提交改动时保留现场，待清理后重试同一 SHA。若主干推进导致分叉，在交付分支处理冲突，按最终变更面重验，并以新 SHA 确认合回。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx merge-main <repo> feat/<slug> <verified_sha> --cleanup

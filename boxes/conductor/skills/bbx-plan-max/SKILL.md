@@ -50,6 +50,6 @@ description: >-
 2. 运行时检查 `git_fence`，在临时检出副本执行冻结验测，通过后自动落票。待合流批次按 [WORKFLOWS.md](../../rules/WORKFLOWS.md) 用 `bbx_land_batch` 并设 `handoff=true`，或用 `bbx land-batch --handoff`。规约缺项、需要探路、异常中断或交付失败时按需唤 `bbx-squad-lead`。
 3. 用 `bbx_exec` 或 `bbx exec` 对交付工作区做常规实证审查，传 AGY 会话 ID，使用 `cow` 和并行审查。AGY 亲自核对最终 `git diff`，按变更面做相称验收并核对主干漂移。
 4. 在最终 `child_wt` 做确定性预检，确认工作树干净、主干可快进、门禁通过且 HEAD 对应受验提交。在聊天正文报告分支、`verified_sha`、累计改动、实测命令与结果、实质假设及遗留问题。
-5. 无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束，跳过合并调用与确认。需要合回主干时才用 `bbx_merge_main` 或 `bbx merge-main` 提交报告中的 SHA。在 `PreToolUse` 中，`merge-main` 和 `update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。主控执行 `git merge`、`git rebase`、`git reset` 等原生合并或破坏性 Git 命令，以及执行 `git push`、`gc --apply` 或发布脚本时，钩子返回 `force_ask`，须由用户逐次确认。
+5. 无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束，跳过合并调用与确认。需要合回主干时，先在同回合正文呈报简洁 PR 审阅摘要，再用 `bbx_merge_main` 或 `bbx merge-main` 提交报告中的 SHA。在 `PreToolUse` 中，`update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。`merge-main`（CLI 与 MCP），以及主控执行 `git merge`、`git rebase`、`git reset` 等原生合并或破坏性 Git 命令、`git push`、`gc --apply` 或发布脚本时，钩子均返回 `force_ask`，须由用户逐次确认。
 
 `/learn` 和会话纠偏先记入工作区本地 `LEARNINGS.md`，与 `TODO.md`、`IDEAS.md` 一起用 `.git/info/exclude` 隔离，平时按需读取。获用户明确授权才提炼合入项目根 `AGENTS.md` 或更新规则，合入后清理已吸收条目。细则见 [GEMINI.md](../../rules/GEMINI.md)。

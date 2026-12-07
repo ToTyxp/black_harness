@@ -16,6 +16,6 @@
 - 按用户任务直接派工，常规任务可跳过 `/plan`，原地改动升级为隔离派工时也直接调用 `bbx_work`。用 `context_refs` 指向可复用的接口、测试和契约。陌生模块、规约缺项和失败切片按需交 [bbx-squad-lead](../agents/bbx-squad-lead.md) 接盘。
 - 单片有两种可行实现时常用 `race=2`，保护验测引用的脚本。合流后常规用 `bbx_exec` 在 `cow` 隔离副本中并行实证审查。AGY 亲自核对最终 `git diff` 和变更范围，运行相称门禁，汇总编码员的实质假设。
 - 多波次任务共用一个 `feat/<slug>`，每波从上波合流后的 HEAD 继续，中途禁止 `merge-main`。在最终交付工作树 `child_wt` 运行确定性预检（工作树干净、主干可快进、门禁通过），记录受验 HEAD 为 `verified_sha`。
-- 无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束，报告分支、`verified_sha`、累计改动、实测命令与结果、实质假设及遗留问题，跳过合并调用与确认。需要合回主干时才用 `bbx_merge_main` 或 `bbx merge-main` 提交该 SHA。
-- 在 `PreToolUse` 中，`merge-main` 和 `update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。主控执行 `git merge`、`git rebase`、`git reset` 等原生合并或破坏性 Git 命令，以及执行 `git push`、`gc --apply` 或发布脚本时，钩子返回 `force_ask`，须由用户逐次确认。
+- 无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束，报告分支、`verified_sha`、累计改动、实测命令与结果、实质假设及遗留问题，跳过合并调用与确认。需要合回主干时，先在同回合正文呈报简洁 PR 审阅摘要（分支、`verified_sha`、累计改动概要、实测门禁与审查结果、实质假设及遗留项），再用 `bbx_merge_main` 或 `bbx merge-main` 提交该 SHA 触发人工确认。
+- 在 `PreToolUse` 中，`update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。`merge-main`（CLI 与 MCP），以及主控执行 `git merge`、`git rebase`、`git reset` 等原生合并或破坏性 Git 命令、`git push`、`gc --apply` 或发布脚本时，钩子均返回 `force_ask`，须由用户逐次确认。
 - 现状文档与注释需能由当前提交独立理解。用户明确要求整理仓库时按 [REPO_HYGIENE.md](REPO_HYGIENE.md) 执行。

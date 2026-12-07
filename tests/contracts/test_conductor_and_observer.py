@@ -76,10 +76,15 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("`reverify --auto-stage`", squad)
         self.assertIn("`pending_stage`", squad)
         self.assertNotRegex(squad, r"`bbx_\w+`")
+        self.assertNotIn("bbx-steward", squad)
+        self.assertNotIn("atlas_audit_path", squad)
         skill = text["skills/bbx-plan-max/SKILL.md"].split("## 核验后派工", 1)[1]
         for name, guide in (("GEMINI", gemini), ("WORKFLOWS", workflows), ("bbx-plan-max", skill)):
             with self.subTest(guide=name):
-                self.assertRegex(guide, r"`merge-main`[^。\n]*`update-spec`[^。\n]*`ask`")
+                self.assertNotIn("bbx-steward", guide)
+                self.assertNotIn("atlas_audit_path", guide)
+                self.assertRegex(guide, r"`update-spec`[^。\n]*`ask`")
+                self.assertRegex(guide, r"`merge-main`[^。\n]*`force_ask`")
                 self.assertRegex(guide, r"`git push`[^。\n]*`gc --apply`[^。\n]*发布脚本[^。\n]*`force_ask`")
                 for command in ("git merge", "git rebase", "git reset"):
                     self.assertRegex(guide, rf"主控[^。\n]*`{command}`[^。\n]*`force_ask`")

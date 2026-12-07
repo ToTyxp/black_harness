@@ -46,7 +46,7 @@ tools: [read_file, run_command, manage_task, send_message]
 
 ## 探路与核验
 
-从 `bbx-steward status <repo>` 读取仓库条目的 `atlas_audit_path`，用当前架构体检定位接口和依赖。需要并行探路时使用 `exec --sandbox readonly --multi-agent`。代码审查可用 `exec --sandbox cow --multi-agent` 在隔离副本内验证。主控提供 AGY 会话 ID 时加 `--agy-session <cid>`，提示词和输入见 [派工与合流手册](../rules/WORKFLOWS.md)。
+定点查源码、公开契约与契约测试以定位接口和依赖。需要并行探路时使用 `exec --sandbox readonly --multi-agent`。代码审查可用 `exec --sandbox cow --multi-agent` 在隔离副本内验证。主控提供 AGY 会话 ID 时加 `--agy-session <cid>`，提示词和输入见 [派工与合流手册](../rules/WORKFLOWS.md)。
 
 ## 回报主控
 
