@@ -104,6 +104,7 @@ def handle_turn(tid, turn_id, cwd, prompt_text, prompt, instructions, multi_agen
         target_match = re.search(r"SLICE_TARGET=([^\s\",]+)", prompt_text)
         edit_match = re.search(r"SLICE_EDIT=([^\s:\" ,]+):(\d+):([\w-]+)", prompt_text)
         if target_match or edit_match:
+            state = "completed"
             if edit_match:
                 rel, line, value = edit_match.groups()
                 edit_shared_file(cwd, rel, int(line), value, ".task-tmp/prior-slice.patch" in prompt["note"])
@@ -122,9 +123,20 @@ def handle_turn(tid, turn_id, cwd, prompt_text, prompt, instructions, multi_agen
                     commit_file(cwd, rel)
                     if first and "HEAL_DIRTY" in prompt_text:
                         scratch.touch()
+                    if first and "BLOCK_WITH_IGNORED_ARTIFACTS" in prompt_text:
+                        for rel_artifact, contents in (
+                            ("node_modules/pkg/a.js", "// dependency\n"),
+                            ("node_modules/pkg/.gitignore", "*.js\n"),
+                            ("packages/a/dist/out.js", "// build output\n"),
+                        ):
+                            artifact = cwd / rel_artifact
+                            artifact.parent.mkdir(parents=True, exist_ok=True)
+                            artifact.write_text(contents, encoding="utf-8")
+                        state = "blocked"
             out_text = json.dumps({
-                "state": "completed",
-                "summary": f"Delivered {rel}",
+                "state": state,
+                "summary": ("verify_cmd ./missing-verifier failed because the executable is missing."
+                            if state == "blocked" else f"Delivered {rel}"),
                 "assumptions": [],
             })
         elif "COW_MUTATE_PROBE" in prompt_text:
