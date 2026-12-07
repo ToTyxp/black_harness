@@ -1011,9 +1011,34 @@ class LiveRunnerTests(unittest.TestCase):
         stale_home = self.config / "codex-home"
         stale_home.mkdir(parents=True, exist_ok=True)
         cache_path = stale_home / "models_cache.json"
-        cache_path.write_text('{"models":[{"slug":"gpt-6.2-sol","additional_speed_tiers":["fast"]}]}', encoding="utf-8")
+        # Healthy cache with ultrafast for the inherited default model is preserved across restarts.
+        healthy_cache = json.dumps({
+            "models": [
+                {
+                    "slug": "native-default-model",
+                    "additional_speed_tiers": ["fast", "ultrafast"],
+                    "service_tiers": [{"id": "priority"}, {"id": "ultrafast"}],
+                },
+                {
+                    "slug": "gpt-6.2-sol",
+                    "additional_speed_tiers": ["fast", "ultrafast"],
+                    "service_tiers": [{"id": "priority"}, {"id": "ultrafast"}],
+                },
+            ],
+        })
+        cache_path.write_text(healthy_cache, encoding="utf-8")
         prepared = prepare_home(self.config, {}, ())
         self.assertEqual(prepared, stale_home)
+        self.assertTrue(cache_path.exists())
+
+        # Degraded cache (missing ultrafast for inherited model) is pruned on startup.
+        cache_path.write_text('{"models":[{"slug":"native-default-model","additional_speed_tiers":["fast"]}]}', encoding="utf-8")
+        prepare_home(self.config, {}, ())
+        self.assertFalse(cache_path.exists())
+
+        # Corrupt cache is also pruned on startup.
+        cache_path.write_text("{broken-json", encoding="utf-8")
+        prepare_home(self.config, {}, ())
         self.assertFalse(cache_path.exists())
 
         pool = Pool(self.config, {"codex": "codex", "snapshot_root": "s", "proxy_digest": "p"}, {})
@@ -1038,6 +1063,7 @@ class LiveRunnerTests(unittest.TestCase):
                 }
             # Refresh must remove stale models_cache.json before calling app-server model/list.
             self.assertFalse(cache_path.exists())
+            cache_path.write_text(healthy_cache, encoding="utf-8")
             return {
                 "data": [{
                     "id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "isDefault": True,
@@ -1076,6 +1102,84 @@ class LiveRunnerTests(unittest.TestCase):
             self.assertEqual(fetch_count, 2)
 
         asyncio.run(exercise_degraded_recovery())
+
+    def test_offline_bundled_fallback_retries_once_on_cold_start_and_uses_short_cooldown(self) -> None:
+        home = self.config / "offline-home"
+        home.mkdir(parents=True, exist_ok=True)
+        cache_path = home / "models_cache.json"
+
+        # Case 1: cold-start hits offline bundled fallback (no models_cache.json), single immediate retry succeeds.
+        pool1 = Pool(self.config, {"codex": "codex", "snapshot_root": "s", "proxy_digest": "p"}, {})
+        pool1.home = home
+        pool1.catalog_offline_retry_delay_sec = 0.0
+        calls1 = 0
+
+        async def recover_on_cold_retry(method: str, _params: dict, timeout: float | None = None) -> dict:
+            nonlocal calls1
+            calls1 += 1
+            if calls1 == 1:
+                return {
+                    "data": [{"id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "isDefault": True,
+                              "serviceTiers": [{"id": "priority", "name": "Fast", "description": ""}]}],
+                    "nextCursor": None,
+                }
+            cache_path.write_text('{"models":[{"slug":"gpt-6.2-sol","additional_speed_tiers":["fast","ultrafast"]}]}', encoding="utf-8")
+            return {
+                "data": [{"id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "isDefault": True,
+                          "serviceTiers": [{"id": "priority", "name": "Fast", "description": ""},
+                                           {"id": "ultrafast", "name": "Ultrafast", "description": ""}]}],
+                "nextCursor": None,
+            }
+
+        async def run_case1() -> None:
+            pool1.app.call = recover_on_cold_retry
+            await pool1._ensure_model_catalog(effective_model="gpt-6.2-sol")
+            self.assertEqual(calls1, 2)
+            self.assertTrue(pool1._catalog_loaded)
+            self.assertIn("ultrafast", pool1.model_tiers["gpt-6.2-sol"])
+
+        asyncio.run(run_case1())
+
+        # Case 2: both initial and cold retry hit offline fallback -> stays unloaded and retries after 15s cooldown (not 120s TTL).
+        cache_path.unlink(missing_ok=True)
+        pool2 = Pool(self.config, {"codex": "codex", "snapshot_root": "s", "proxy_digest": "p"}, {})
+        pool2.home = home
+        pool2.catalog_offline_retry_delay_sec = 0.0
+        pool2.catalog_retry_cooldown_sec = 15.0
+        pool2.catalog_refresh_ttl_sec = 120.0
+        calls2 = 0
+
+        async def recover_after_short_cooldown(method: str, _params: dict, timeout: float | None = None) -> dict:
+            nonlocal calls2
+            calls2 += 1
+            if calls2 <= 2:
+                return {
+                    "data": [{"id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "isDefault": True,
+                              "serviceTiers": [{"id": "priority", "name": "Fast", "description": ""}]}],
+                    "nextCursor": None,
+                }
+            cache_path.write_text('{"models":[{"slug":"gpt-6.2-sol","additional_speed_tiers":["fast","ultrafast"]}]}', encoding="utf-8")
+            return {
+                "data": [{"id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "isDefault": True,
+                          "serviceTiers": [{"id": "priority", "name": "Fast", "description": ""},
+                                           {"id": "ultrafast", "name": "Ultrafast", "description": ""}]}],
+                "nextCursor": None,
+            }
+
+        async def run_case2() -> None:
+            pool2.app.call = recover_after_short_cooldown
+            await pool2._ensure_model_catalog(effective_model="gpt-6.2-sol")
+            self.assertEqual(calls2, 2)
+            self.assertFalse(pool2._catalog_loaded)
+            self.assertEqual(pool2.model_tiers["gpt-6.2-sol"], frozenset({"priority"}))
+            # Advance only past 15s short cooldown (well under 120s TTL).
+            pool2._last_catalog_attempt = time.monotonic() - 16.0
+            await pool2._ensure_model_catalog(effective_model="gpt-6.2-sol")
+            self.assertEqual(calls2, 3)
+            self.assertTrue(pool2._catalog_loaded)
+            self.assertIn("ultrafast", pool2.model_tiers["gpt-6.2-sol"])
+
+        asyncio.run(run_case2())
 
 
 if __name__ == "__main__":
