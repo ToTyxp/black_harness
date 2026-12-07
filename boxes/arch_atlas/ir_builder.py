@@ -6,10 +6,11 @@ from collections import defaultdict
 import re
 from urllib.parse import urlsplit
 
-from contracts.atlas_contract import ATLAS_HTML_FILENAME, ModuleSurface, StructuralSnapshot
+from contracts.atlas_contract import ATLAS_HTML_FILENAME, DependencyEdge, ModuleSurface, StructuralSnapshot
 
 from .extractor import digest
 
+_MAX_CONNECTION_LABEL_UNITS = 12
 _COMPONENT_TYPES = {
     "assembly": "frontend",
     "boxes.conductor": "cloud",
@@ -106,6 +107,19 @@ def _explanation(lines: list[str]) -> str:
     if len(encoded) <= 2400:
         return text
     return encoded[:2396].decode("utf-16-le", errors="ignore").rstrip() + "…"
+
+
+def _connection_label(edge: DependencyEdge) -> str:
+    """Fit the dependency label inside Archify's auto-layout corridor."""
+    units = 0
+    prefix_end = 0
+    for index, char in enumerate(edge.label):
+        units += 1 if char.isascii() or char == "…" else 2
+        if units > _MAX_CONNECTION_LABEL_UNITS:
+            return edge.label[:prefix_end] + "…"
+        if units < _MAX_CONNECTION_LABEL_UNITS:
+            prefix_end = index + 1  # Leave one unit for the ellipsis.
+    return edge.label
 
 
 def _top_symbol_names(module: ModuleSurface, limit: int = 4) -> str:
@@ -230,9 +244,17 @@ def build_ir(
     node_ids = {module.module_id: f"module-{digest(module.module_id)[:12]}" for module in snapshot.modules}
     incoming: dict[str, set[str]] = defaultdict(set)
     outgoing: dict[str, set[str]] = defaultdict(set)
+    dependency_details: dict[str, list[str]] = defaultdict(list)
+    compacted_sources: set[str] = set()
+    connection_labels: dict[str, str] = {}
     for edge in snapshot.edges:
         outgoing[edge.source_id].add(edge.target_id)
         incoming[edge.target_id].add(edge.source_id)
+        label = _connection_label(edge)
+        connection_labels[edge.edge_id] = label
+        dependency_details[edge.source_id].append(f"• {edge.target_id}: {edge.label}")
+        if label != edge.label:
+            compacted_sources.add(edge.source_id)
 
     violated_ids = {v.subject_id for v in snapshot.violations} | {v.target_id for v in snapshot.violations if v.target_id}
     views = _build_views(snapshot, node_ids, violated_ids)
@@ -264,6 +286,8 @@ def build_ir(
         detail = [f"路径: {module.rel_path} · 公开接口: {module.export_count} 项"]
         if module.flags:
             detail.append("诊断标记: " + " / ".join(_FLAG_LABELS.get(f, f) for f in module.flags))
+        if module_id in compacted_sources:
+            detail.append("依赖接口:\n" + "\n".join(dependency_details[module_id]))
         if review:
             detail.append(f"定位: {review['verdict']}")
             detail.append(f"接口合理性: {review['interface_comment']}")
@@ -332,7 +356,7 @@ def build_ir(
                 "id": edge.edge_id,
                 "from": node_ids[edge.source_id],
                 "to": node_ids[edge.target_id],
-                "label": edge.label,
+                "label": connection_labels[edge.edge_id],
                 **(
                     {"variant": "security", "emphasis": True}
                     if edge.violation_rule

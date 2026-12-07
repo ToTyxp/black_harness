@@ -236,6 +236,44 @@ class ArchAtlasTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(len(list(second.html_path.parent.iterdir())), 4)
 
+    def test_real_archify_compacts_dense_dependency_labels(self):
+        exports = {
+            "alpha": "load_public_configuration",
+            "beta": "resolve_public_environment",
+            "gamma": "加载应用程序运行配置",
+            "delta": "publish_data",
+            "epsilon": "读取公开配置",
+        }
+        modules = list(exports)
+        for index, (module, symbol) in enumerate(exports.items()):
+            imports = [f"from {target} import {exports[target]}\n" for target in modules[index + 1:]]
+            self._write(f"{module}/__init__.py", "".join(imports) + f"def {symbol}(): pass\n")
+
+        snapshot, _ = self._snapshot()
+        self.assertEqual(len(snapshot.edges), 10)
+        result = self._build(snapshot)
+        self.assertTrue(result.html_path.is_file())
+        ir = _json(result.ir_path)
+        self.assertEqual(ir["layout"], {"mode": "auto"})
+        labels = {connection["id"]: connection["label"] for connection in ir["connections"]}
+        expected_labels = {
+            "beta": "resolve_pub…",
+            "gamma": "加载应用程…",
+            "delta": "publish_data",
+            "epsilon": "读取公开配置",
+        }
+        explanations = {component["label"]: component["explanation"] for component in ir["components"]}
+        audit_labels = {edge["edge_id"]: edge["label"] for edge in _json(result.audit_path)["edges"]}
+        for edge in snapshot.edges:
+            with self.subTest(source=edge.source_id, target=edge.target_id):
+                self.assertEqual(labels[edge.edge_id], expected_labels[edge.target_id])
+                self.assertEqual(audit_labels[edge.edge_id], exports[edge.target_id])
+                if edge.source_id in {"alpha", "beta"}:
+                    self.assertIn(f"• {edge.target_id}: {exports[edge.target_id]}",
+                                  explanations[edge.source_id].splitlines())
+        self.assertIn("依赖接口:", explanations["alpha"].splitlines())
+        self.assertNotIn("依赖接口:", explanations["gamma"].splitlines())
+
     def test_no_origin_local_only_and_mark_checked(self):
         self._write("app/__init__.py", "def run(): pass\n")
         snapshot, _ = self._snapshot()
