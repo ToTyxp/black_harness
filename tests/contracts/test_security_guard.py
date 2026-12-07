@@ -6,15 +6,18 @@ import json
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
 from boxes.security_guard import CODEX_SENSITIVE_PATHS, CREDENTIAL_ROOTS, RELEASE_RULE_FILES, SecurityGuard
-from boxes.security_guard.policy import SLICE_WORKTREE_WRITE_DENY
+from boxes.security_guard.policy import SLICE_WORKTREE_WRITE_DENY, matches_protected_globs
 from contracts.cli_contract import mcp_args_to_cli_argv, mcp_tool_name
-from contracts.guard_contract import HostToolRequest, RpcApprovalRequest, SecurityGuardPort, SubagentLock
+from contracts.guard_contract import (
+    BranchBindingLookup, BranchWorktreeStatus, HostToolRequest, RpcApprovalRequest, SecurityGuardPort, SubagentLock,
+)
 from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX
 
@@ -36,17 +39,23 @@ class SecurityGuardContractTests(unittest.TestCase):
         self.entry.chmod(0o700)
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}))
         self.guard: SecurityGuardPort = SecurityGuard()
-        self.lock = f'[SUBAGENT_LOCK role=squad_lead task=security wt="{self.wt}" repo="{self.repo}"]'
+        self.lock = f'[SUBAGENT_LOCK role=squad_lead branch=feat/topic repo="{self.repo}"]'
+        self.protected_lock = self.lock[:-1] + ' protect="docs/**, Café?.md"]'
+        self.binding = Mock(spec=BranchBindingLookup)
+        self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(self.child, True)
+        self.binding.run_matches_branch.return_value = True
+        self.worker_lock = f'[SUBAGENT_LOCK role=worker task=security wt="{self.wt}" repo="{self.repo}"]'
         self.antigravity = self.home / ".gemini/antigravity"
         self.brain = self.antigravity / "brain/cid"
         self.brain.mkdir(parents=True)
 
-    def host(self, tool="run_command", *, login="Root request", args=None, command="", cwd=None, lookup=None):
+    def host(self, tool="run_command", *, login="Root request", args=None, command="", cwd=None, binding=True):
+        default_cwd = self.child if login.startswith("[SUBAGENT_LOCK role=squad_lead branch=") else self.wt
         request = HostToolRequest(
             tool, {"CommandLine": command} if args is None else args,
-            cwd=str(cwd or self.wt), last_user_input=login,
+            cwd=str(cwd or default_cwd), last_user_input=login, conversation_id="cid",
         )
-        return self.guard.evaluate_host_tool(request, slice_lookup=lookup)
+        return self.guard.evaluate_host_tool(request, branch_binding=self.binding if binding is True else binding)
 
     def bbx(self, *words):
         return shlex.join([str(self.entry), *words])
@@ -59,6 +68,13 @@ class SecurityGuardContractTests(unittest.TestCase):
             ("call_mcp_tool", {"ServerName": "bbx", "ToolName": tool, "Arguments": arguments}),
             ("call_mcp_tool", {"serverName": "custom_bbx", "toolName": tool, "arguments": json.dumps(arguments)}),
         )
+
+    def assert_branch_bbx(self, action, subcommand, arguments, *, login=None, binding=True):
+        cli, _ = mcp_args_to_cli_argv(subcommand, arguments, stdin_threshold_bytes=sys.maxsize)
+        login = login or self.protected_lock
+        self.assertEqual(self.host(command=self.bbx(*cli), login=login, binding=binding).action, action)
+        for tool, payload in self.mcp_calls(subcommand, arguments):
+            self.assertEqual(self.host(tool, args=payload, login=login, binding=binding).action, action)
 
     def rpc(self, method="item/commandExecution/requestApproval", *, readonly=True, config_dir="", **params):
         return self.guard.evaluate_rpc_approval(RpcApprovalRequest(
@@ -84,7 +100,7 @@ class SecurityGuardContractTests(unittest.TestCase):
         write({"type": "SYSTEM_MESSAGE", "content": f"<SYSTEM_MESSAGE>[Message] sender=lead content={self.lock}"})
         found = authenticate(invalid)
         self.assertEqual(found.kind, "locked")
-        self.assertEqual(found.lock, SubagentLock("squad_lead", "security", str(self.wt), str(self.repo)))
+        self.assertEqual(found.lock, SubagentLock("squad_lead", repo=str(self.repo), branch="feat/topic"))
         preamble = (
             "The following is a <SYSTEM_MESSAGE> not actually sent by the user. "
             "It is provided by the system as important information to pay attention to.\n\n"
@@ -93,7 +109,7 @@ class SecurityGuardContractTests(unittest.TestCase):
         write({"type": "SYSTEM_MESSAGE", "content": preamble})
         found_preamble = authenticate(invalid)
         self.assertEqual(found_preamble.kind, "locked")
-        self.assertEqual(found_preamble.lock, SubagentLock("squad_lead", "security", str(self.wt), str(self.repo)))
+        self.assertEqual(found_preamble.lock, SubagentLock("squad_lead", repo=str(self.repo), branch="feat/topic"))
         for text in (
             "[SUBAGENT_LOCK role=unknown]", "<SYSTEM_MESSAGE>[Message] sender=lead content=No lock",
             "[SUBAGENT_LOCK role=worker task=security wt=relative]",
@@ -145,60 +161,292 @@ class SecurityGuardContractTests(unittest.TestCase):
                 self.assertEqual(self.host(command=command).action, "deny")
 
     def test_locked_paths_cover_cwd_redirects_git_and_aliases(self):
-        (self.wt / "escape").symlink_to(self.outside, target_is_directory=True)
-        (self.wt / "inside").mkdir()
+        (self.child / "escape").symlink_to(self.outside, target_is_directory=True)
+        (self.child / "inside").mkdir()
         for target in ("../wt-other/file", "escape/file", str(self.outside / "file")):
             with self.subTest(target=target):
                 result = self.host("replace_file_content", login=self.lock, args={"paths": ["local.txt", target]})
                 self.assertEqual(result.action, "deny")
         for command in (
             "cat escape/file", "cd .. && pwd", "echo ok > ../wt-other/out", "cat /etc/hosts",
-            "git -C .. status", "git -C . status -- ../wt-other/file", "cat ../wt-security/local.txt",
+            "git -C .. status", "git -C . status -- ../wt-other/file", "cat ../feature-1234/local.txt",
             f"true && {self.bbx('status')}", "sh -c 'cat ../wt-other/file'", "sh -c 'git push origin main'",
             "cd inside && cat ../../wt-other/file",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.host(command=command, login=self.lock).action, "deny")
         self.assertEqual(self.host(command="cd inside && cat ../local.txt", login=self.lock).action, "allow")
-        self.assertEqual(self.host(command="git status", login=self.lock, cwd=self.repo).action, "deny")
+        self.assertEqual(self.host(command="git --no-optional-locks status", login=self.lock, cwd=self.repo).action, "allow")
 
-    def test_squad_lead_requires_positive_slice_binding(self):
-        for subcommand in ("run", "reverify", "recast"):
-            tails = [()]
-            if subcommand == "run":
-                tails.extend((
-                    ("--continue",),
-                    ("--findings", '[{"code":"VERIFY_FAILED"}]'),
-                    ("--rebase-target", "--max-attempts", "2"),
-                ))
-            for tail in tails:
-                command = self.bbx(subcommand, str(self.repo), "run-1", "security", *tail)
-                with self.subTest(command=command):
-                    for exec_cwd in (self.wt, self.repo):
-                        accepted = Mock(return_value=True)
-                        self.assertEqual(
-                            self.host(command=command, login=self.lock, cwd=exec_cwd, lookup=accepted).action, "allow"
-                        )
-                        accepted.assert_called_once_with(self.repo, "run-1", "security", self.wt)
-                    for denied in (None, Mock(return_value=False), Mock(side_effect=RuntimeError)):
-                        self.assertEqual(self.host(command=command, login=self.lock, lookup=denied).action, "deny")
-                    worker = self.lock.replace("squad_lead", "worker")
-                    self.assertEqual(self.host(command=command, login=worker, lookup=accepted).action, "deny")
-        self.assertEqual(
-            self.host(command=self.bbx("status", str(self.repo), "run-1", "security"), login=self.lock, cwd=self.repo).action,
-            "allow",
-        )
-        for args in (
-            ("work", str(self.repo), "--branch", "feat/topic", "--slices", "[]"),
-            ("land-batch", str(self.repo), "run-1"),
-            ("reverify", "", "run-1", "security"),
-            ("reverify", str(self.outside), "run-1", "security"),
-            ("reverify", str(self.repo), "children", "security"),
-            ("reverify", str(self.repo), "run-1", "other"),
+    def test_branch_lock_validates_and_normalizes_protection(self):
+        text = self.lock.replace("feat/topic", "refs/heads/feat/topic")[:-1]
+        lock = text + ' protect="DOCS/, docs/**, Cafe\u0301?.md, Café?.MD"]'
+        identity = self.guard.authenticate(HostToolRequest("read_file", last_user_input=lock))
+        self.assertEqual(identity.lock, SubagentLock(
+            "squad_lead", repo=str(self.repo), branch="feat/topic", protect=("docs/**", "café?.md"),
+        ))
+        bracket_glob = self.guard.authenticate(HostToolRequest(
+            "read_file", last_user_input=text + " protect=docs/[ab].md]",
+        ))
+        self.assertEqual(bracket_glob.lock.protect, ("docs/[ab].md",))
+        for branch in ("main", "other/topic", "feat/a..b", "feat/", "refs/tags/feat/topic"):
+            with self.subTest(branch=branch):
+                login = self.lock.replace("feat/topic", branch)
+                self.assertEqual(self.host(command="pwd", login=login).identity.kind, "untrusted")
+        for repo in ("relative", "/", "/tmp/..", "/tmp/a\0"):
+            with self.subTest(repo=repo):
+                login = self.lock.replace(str(self.repo), repo)
+                self.assertEqual(self.host(command="pwd", login=login).identity.kind, "untrusted")
+        for protect in ("", ",docs", "docs,", "/docs", "a/../b", "file\0"):
+            with self.subTest(protect=protect):
+                login = text + f' protect="{protect}"]'
+                self.assertEqual(self.host(command="pwd", login=login).identity.kind, "untrusted")
+        legacy = self.worker_lock.replace("role=worker", "role=squad_lead")
+        self.assertEqual(self.host(command="pwd", login=legacy).identity.kind, "untrusted")
+        for role in ("worker", "reviewer"):
+            self.assertEqual(self.host(command="pwd", login=self.worker_lock.replace("worker", role)).action, "allow")
+        for path in ("Docs/guide/a.md", "docs/a.md", "CAFE\u0301x.MD"):
+            self.assertTrue(matches_protected_globs(path, ("docs/**/*.md", "café?.md")))
+        for path in ("doc/a.md", "docs/sub/a.txt", "sub/café1.md", "café22.md"):
+            self.assertFalse(matches_protected_globs(path, ("docs/**/*.md", "café?.md")))
+
+    def test_squad_lead_requires_positive_branch_binding(self):
+        run = {"repo": str(self.repo), "run_id": "run-1"}
+        sliced = {**run, "slice_id": "other-slice"}
+        for subcommand, args in (
+            ("run", sliced), ("reverify", sliced), ("land-batch", run),
+            ("status", run), ("update-spec", {**sliced, "patch": {"intent": "updated"}}),
         ):
-            lookup = Mock(return_value=True)
-            self.assertEqual(self.host(command=self.bbx(*args), login=self.lock, lookup=lookup).action, "deny")
-            lookup.assert_not_called()
+            with self.subTest(subcommand=subcommand):
+                self.assert_branch_bbx("allow", subcommand, args)
+                self.binding.resolve_child_worktree.assert_called_with(self.repo, "feat/topic")
+                self.binding.run_matches_branch.assert_called_with(self.repo, "run-1", "feat/topic", ("docs/**", "café?.md"))
+                self.assert_branch_bbx("deny", subcommand, args, binding=None)
+                self.binding.run_matches_branch.return_value = False
+                self.assert_branch_bbx("deny", subcommand, args)
+                self.binding.run_matches_branch.return_value = True
+                self.assert_branch_bbx("deny", subcommand, {**args, "repo": str(self.outside)})
+                self.assert_branch_bbx("deny", subcommand, {**args, "run_id": "children"})
+        self.binding.run_matches_branch.side_effect = RuntimeError
+        self.assert_branch_bbx("deny", "run", sliced)
+        self.assert_branch_bbx("allow", "status", {})
+        self.assert_branch_bbx("allow", "status", {"repo": str(self.repo)})
+        for words, expect in (
+            (("--help",), "allow"), (("gc", str(self.repo)), "allow"),
+            (("gc", str(self.repo), "--apply"), "deny"), (("gc", str(self.outside)), "deny"),
+        ):
+            self.assertEqual(self.host(command=self.bbx(*words), login=self.lock).action, expect)
+        self.assert_branch_bbx("deny", "merge-main", {"repo": str(self.repo), "branch": "feat/topic", "verified_sha": "a" * 40})
+        self.binding.resolve_child_worktree.return_value = None
+        self.assert_branch_bbx("deny", "status", {})
+
+    def test_branch_work_and_scope_patches_preserve_protection(self):
+        base = {"repo": str(self.repo), "branch": "refs/heads/feat/topic"}
+        full = ["Docs/", "CAFE\u0301?.MD"]
+        partial = full[:1]
+        intent = {**base, "intent": "Test", "verify_cmd": "python3 -B -m unittest"}
+        complete = {"scope": {"allowed": ["**"], "protected": full}}
+        incomplete = {"scope": {"allowed": ["**"], "protected": partial}}
+        files = {**base, "slices_file": str(self.brain / "batch.json")}
+        for payload, action in (
+            (intent, "deny"),
+            ({**intent, "protect": partial}, "deny"),
+            ({**intent, "protect": full}, "allow"),
+            ({**intent, "branch": "topic", "protect": full}, "allow"),
+            ({**intent, "branch": "feat/other", "protect": full}, "deny"),
+            ({**intent, "protect": full, "verify_cmd": "git push"}, "deny"),
+            ({**base, "slices": [complete, {"spec": complete}]}, "allow"),
+            ({**base, "slices": [complete, {"spec": incomplete}]}, "deny"),
+            ({**base, "slices": [complete, {"spec": incomplete}], "protect": full}, "allow"),
+            ({**base, "slices": [complete, {"spec": {**complete, "verify_cmd": "cat ~/.netrc"}}]}, "deny"),
+            (files, "deny"),
+            ({**files, "protect": partial}, "deny"),
+            ({**files, "protect": full}, "allow"),
+        ):
+            with self.subTest(payload=payload):
+                self.assert_branch_bbx(action, "work", payload)
+        self.assert_branch_bbx("allow", "work", intent, login=self.lock)
+        self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(self.child, False)
+        self.assert_branch_bbx("allow", "work", {**intent, "protect": full})
+
+        run = {"repo": str(self.repo), "run_id": "run-1", "slice_id": "security"}
+        for patch, action in (
+            ({"note": "continue"}, "allow"), (complete, "allow"), (incomplete, "deny"),
+            ({"verify_cmd": "git -C ~/.ssh status"}, "deny"),
+        ):
+            with self.subTest(patch=patch):
+                self.assert_branch_bbx(action, "update-spec", {**run, "patch": patch})
+        repo = str(self.repo)
+        for words in (
+            ("work", repo, "--branch", "feat/topic", "--slices=-", "--protect", ",".join(full)),
+            ("update-spec", repo, "run-1", "security", "--patch=-"),
+        ):
+            self.assertEqual(self.host(command=self.bbx(*words), login=self.protected_lock).action, "deny")
+        # MCP may transport a large inline payload via stdin after checking the raw objects.
+        large = {**base, "slices": [{**complete, "intent": "x" * 70000}]}
+        _, stdin = mcp_args_to_cli_argv("work", large)
+        self.assertIsNotNone(stdin)
+        tool, payload = self.mcp_calls("work", large)[2]
+        self.assertEqual(self.host(tool, args=payload, login=self.protected_lock).action, "allow")
+
+    def test_branch_exec_bounds_repo_and_output_for_cli_and_mcp(self):
+        self.enterContext(patch.dict(os.environ, {"TMPDIR": str(self.root / "temp")}))
+        scratch = self.brain / "scratch"
+        scratch.mkdir()
+        sibling = self.child.parent / "sibling"
+        sibling.mkdir()
+        (self.child / "linked-docs").symlink_to(self.child / "docs")
+        (self.root / "temp").mkdir()
+        (self.root / "temp/linked-sibling").symlink_to(sibling, target_is_directory=True)
+        request = {"repo": str(self.repo), "prompt_text": "Review the checkout"}
+        self.assert_branch_bbx("allow", "exec", request)
+        for out, action in (
+            (self.child / "out.json", "allow"),
+            (self.root / "temp/out.json", "allow"),
+            (Path("/tmp/bbx-branch-guard-test.json"), "allow"),
+            (Path("/private/tmp/bbx-branch-guard-test.json"), "allow"),
+            (scratch / "out.json", "allow"),
+            (self.brain / "out.json", "deny"),
+            (self.brain.parent / "other/scratch/out.json", "deny"),
+            (self.repo / "out.json", "deny"),
+            (sibling / "out.json", "deny"),
+            (self.root / "temp/linked-sibling/out.json", "deny"),
+            (self.slice / "out.json", "deny"),
+            (self.child / "wt-other/out.json", "deny"),
+            (self.child / "docs/out.json", "deny"),
+            (self.child / "linked-docs/out.json", "deny"),
+        ):
+            with self.subTest(out=out):
+                self.assert_branch_bbx(action, "exec", {**request, "out": str(out)})
+        self.assert_branch_bbx("allow", "exec", {**request, "repo": str(self.child)})
+        self.assert_branch_bbx("deny", "exec", {**request, "repo": str(sibling)})
+        self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(self.child, False)
+        self.assert_branch_bbx("deny", "exec", {**request, "repo": str(self.child)})
+        self.assert_branch_bbx("deny", "exec", {**request, "out": str(self.child / "out.json")})
+        self.assert_branch_bbx("allow", "exec", {**request, "out": str(scratch / "out.json")})
+        self.assertEqual(self.host(command=self.bbx("exec", str(self.repo), "--prompt-text", "Test", "--out", ""),
+                                   login=self.lock).action, "deny")
+
+    def test_branch_edits_require_registered_explicit_unprotected_targets(self):
+        (self.child / "docs").mkdir()
+        (self.child / "docs/guard.md").touch()
+        (self.child / "dir").mkdir()
+        (self.child / "dir/CaféX.md").touch()
+        (self.child / "alias").symlink_to("docs/guard.md")
+        (self.child / "dir/alias").symlink_to("../docs/guard.md")
+        for tool, args, action in (
+            ("read_file", {"path": str(self.slice / "file")}, "allow"),
+            ("edit_file", {"path": "local.txt"}, "allow"),
+            ("create_directory", {"path": "new"}, "allow"),
+            ("write_file", {}, "deny"),
+            ("write_file", {"path": ""}, "deny"),
+            ("write_file", {"paths": ["local.txt", ""]}, "deny"),
+            ("write_file", {"paths": []}, "deny"),
+            ("write_file", {"path": "docs/new.md"}, "deny"),
+            ("write_file", {"path": "CAFE\u0301x.md"}, "deny"),
+            ("write_file", {"path": "alias"}, "deny"),
+            ("write_file", {"path": "wt-other/new.md"}, "deny"),
+            ("write_file", {"path": str(self.repo / "main.md")}, "deny"),
+            ("write_file", {"path": str(self.child.parent / "sibling/new.md")}, "deny"),
+            ("delete_directory", {"path": "docs"}, "deny"),
+            ("delete_directory", {"path": "dir"}, "deny"),
+            ("delete_directory", {"path": "."}, "deny"),
+            ("move_directory", {"sourcePath": "dir", "destinationPath": "renamed"}, "deny"),
+            ("rename_file", {"oldPath": "dir"}, "deny"),
+        ):
+            with self.subTest(tool=tool, args=args):
+                self.assertEqual(self.host(tool, login=self.protected_lock, args=args).action, action)
+        (self.child / "dir/alias").unlink()
+        for tool in ("move_directory", "rename_file"):
+            verdict = self.host(tool, login=self.protected_lock, args={"sourcePath": "dir", "destinationPath": "dir2"})
+            self.assertEqual(verdict.action, "allow")
+        self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(self.child, False)
+        self.assertEqual(self.host("write_file", login=self.lock, args={"path": "local.txt"}).action, "deny")
+        self.assertEqual(self.host(command="touch local.txt", login=self.lock).action, "deny")
+        self.assertEqual(self.host(command="ls", login=self.lock, cwd=self.repo).action, "allow")
+
+    def test_branch_shell_whitelists_and_protected_targets(self):
+        (self.child / "docs").mkdir()
+        (self.child / "docs/guard.md").touch()
+        (self.child / "alias").symlink_to("docs/guard.md")
+        (self.child / "tree").mkdir()
+        (self.child / "tree/alias").symlink_to("../docs/guard.md")
+        for command in (
+            "pwd", "rg --files", "git --no-optional-locks status", "git diff --stat",
+        ):
+            self.assertEqual(self.host(command=command, login=self.lock, cwd=self.repo).action, "allow")
+        for command in (
+            "python3 -B -m unittest", "sh -c pwd", "touch local.txt", "cat < file", "echo ok > local.txt",
+            "find . -delete", "file -C", "rg --pre=tool file", "git add file", "git clean -n", "git merge main",
+            "git status",
+            "git diff --output=local.txt", "git -c core.editor=tool status",
+        ):
+            with self.subTest(repo_command=command):
+                self.assertEqual(self.host(command=command, login=self.lock, cwd=self.repo).action, "deny")
+        for command in (
+            "git status", "git diff", "git log", "git show", "git rev-parse HEAD", "git ls-files",
+            "git ls-tree HEAD", "git cat-file -t HEAD", "git add local.txt", "git commit -m message",
+            "git restore -- local.txt", "git reset --hard HEAD", "git merge main", "git merge --abort",
+            "git merge --continue", "git -C . status", "touch local.txt", "echo ok > local.txt",
+            "cp docs/guard.md local.txt", "mv local.txt renamed.txt", "rm -rf unused", "mkdir -p new/sub",
+            "git status && git merge main && git status", "git add local.txt && git commit -m message",
+        ):
+            with self.subTest(child_command=command):
+                self.assertEqual(self.host(command=command, login=self.protected_lock).action, "allow")
+        for command in (
+            "git push origin main", "git checkout main", "git switch main", "git branch new", "git tag new",
+            "git update-ref refs/heads/main HEAD", "git worktree list", "git rebase main", "git merge other",
+            "git merge --no-ff main", "git -C .. status", "git --git-dir=.git status", "git --work-tree=. status",
+            "git -c core.editor=tool status", "git --exec-path=/tmp status", "git diff --ext-diff",
+            "git add docs/guard.md", "git restore -- docs/guard.md", "git reset HEAD -- docs/guard.md",
+            "git commit -m message -- docs/guard.md",
+            "git add --pathspec-from-file=list", "python3 -B -m unittest", "sh -c pwd",
+            "git reset --soft main && git reset --hard HEAD", "git merge main && touch local.txt",
+            "touch docs/guard.md", "touch alias", "echo ok > alias", "echo ok >> docs/new.md",
+            "echo ok > wt-other/x", "rm -rf docs", "mv docs saved", "rm -rf tree", "mv tree moved",
+            "mv tree docs", "cp local.txt docs", "mv local.txt 'Café9.md'", "touch .git",
+        ):
+            with self.subTest(child_command=command):
+                self.assertEqual(self.host(command=command, login=self.protected_lock).action, "deny")
+
+    def test_branch_git_checks_implicit_writes_in_registered_linked_worktree(self):
+        def git(cwd, *args):
+            subprocess.run(
+                ["git", "-C", str(cwd), *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+
+        git(self.repo, "init", "-b", "main")
+        git(self.repo, "config", "user.name", "Contract test")
+        git(self.repo, "config", "user.email", "contract@example.invalid")
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs/guard.md").write_text("original\n", encoding="utf-8")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-m", "initial")
+        git(self.repo, "worktree", "add", "-b", "feat/topic", str(self.child))
+        (self.repo / "new.txt").touch()
+        git(self.repo, "add", "new.txt")
+        git(self.repo, "commit", "-m", "unprotected upstream change")
+        self.assertEqual(self.host(command="git merge main", login=self.protected_lock).action, "allow")
+        (self.repo / "docs/guard.md").write_text("upstream\n", encoding="utf-8")
+        git(self.repo, "commit", "-am", "protected upstream change")
+        self.assertEqual(self.host(command="git merge main", login=self.protected_lock).action, "deny")
+        self.assertEqual(self.host(command="git merge main", login=self.lock).action, "allow")
+        (self.child / "docs/guard.md").unlink()
+        for command in ("git add -A", "git restore .", "git reset --hard HEAD"):
+            with self.subTest(command=command):
+                self.assertEqual(self.host(command=command, login=self.protected_lock).action, "deny")
+        git(self.child, "add", "-u")
+        self.assertEqual(self.host(command="git commit -m message", login=self.protected_lock).action, "deny")
+
+    def test_verify_command_uses_worker_static_checks(self):
+        validate = self.guard.validate_verify_command
+        for command in ("python3 -B -m unittest", "git status", "sh -c 'git status'", "rm -rf local-build"):
+            with self.subTest(command=command):
+                self.assertIsNone(validate(command, str(self.wt)))
+        for command in ("", "# only a comment", "echo \0", "git push", "cat ~/.ssh/id_rsa",
+                        "sh -c 'cat ~/.netrc'", "rm -rf /", f"touch {self.brain}/artifact", self.bbx("status")):
+            with self.subTest(command=command):
+                self.assertIsInstance(validate(command, str(self.wt)), str)
 
     def test_coordinator_cli_supports_the_consolidated_commands(self):
         repo = str(self.repo)
@@ -266,7 +514,7 @@ class SecurityGuardContractTests(unittest.TestCase):
             "allow",
         )
         self.assertEqual(self.host(command=prefixed).action, "abstain")
-        self.assertEqual(self.host(command=prefixed, login=self.lock, lookup=Mock(return_value=True)).action, "deny")
+        self.assertEqual(self.host(command=prefixed, login=self.lock).action, "deny")
         for invalid in (command + " && true", command + " --unexpected", self.bbx("run", ".")):
             self.assertIsNone(self.guard.classify_bbx_command(invalid, str(self.wt)))
 
@@ -563,20 +811,21 @@ class SecurityGuardContractTests(unittest.TestCase):
         verdict = self.host(command=self.bbx(*cli, "--out", "out.json"), cwd=self.slice)
         self.assertEqual((verdict.action, verdict.reason), ("deny", SLICE_WORKTREE_WRITE_DENY))
 
-    def test_slice_worker_approvals_and_bound_bbx_remain_available(self):
+    def test_slice_worker_approvals_and_coordinator_bbx_remain_available(self):
         request = RpcApprovalRequest(
             "item/commandExecution/requestApproval", {"command": "rm -rf .task-tmp/build"},
             cwd=str(self.slice), repo=str(self.repo), readonly=False,
         )
         self.assertTrue(self.guard.evaluate_rpc_approval(request).accept)
-        lock = f'[SUBAGENT_LOCK role=squad_lead task=security wt="{self.slice}" repo="{self.repo}"]'
         for subcommand in ("run", "reverify", "recast"):
             with self.subTest(subcommand=subcommand):
-                lookup = Mock(return_value=True)
                 command = self.bbx(subcommand, str(self.repo), "run-1", "security")
-                self.assertEqual(self.host(command=command, login=lock, cwd=self.slice, lookup=lookup).action, "allow")
-                lookup.assert_called_once_with(self.repo, "run-1", "security", self.slice)
                 self.assertEqual(self.host(command=command, cwd=self.slice).action, "allow")
+                self.assertEqual(self.host(command=command, login=self.worker_lock).action, "deny")
+        recast = self.bbx("recast", str(self.repo), "run-1", "security")
+        self.assertEqual(self.host(command=recast, login=self.lock).action, "allow")
+        self.binding.run_matches_branch.return_value = False
+        self.assertEqual(self.host(command=recast, login=self.lock).action, "deny")
 
     def test_worker_local_git_and_untrusted_boundaries(self):
         for command in (
@@ -645,7 +894,7 @@ class SecurityGuardContractTests(unittest.TestCase):
             for tool, payload in self.mcp_calls(subcommand, args):
                 with self.subTest(subcommand=subcommand, tool=tool, payload=payload):
                     self.assertEqual(self.host(tool, args=payload).action, action)
-                    self.assertEqual(self.host(tool, args=payload, login=self.lock).action, "deny")
+                    self.assertEqual(self.host(tool, args=payload, login=self.worker_lock).action, "deny")
                     self.assertEqual(self.host(tool, args=payload, login="").action, "deny")
 
     def test_coordinator_cli_and_mcp_exec_can_read_brain_prompts(self):
@@ -770,8 +1019,8 @@ class SecurityGuardContractTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertTrue(self.rpc(command=command).accept)
         self.assertTrue(self.rpc(command=["jq", ".", artifact], commandActions=[{"path": artifact}]).accept)
-        self.assertEqual(self.host("read_file", login=self.lock, args={"path": artifact}).action, "allow")
-        self.assertEqual(self.host(command=f"rg --files {brain}", login=self.lock).action, "allow")
+        self.assertEqual(self.host("read_file", login=self.worker_lock, args={"path": artifact}).action, "allow")
+        self.assertEqual(self.host(command=f"rg --files {brain}", login=self.worker_lock).action, "allow")
 
     def test_readonly_worker_rejects_mutation_and_private_paths(self):
         brain = str(self.brain)
@@ -793,14 +1042,14 @@ class SecurityGuardContractTests(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assertFalse(self.rpc(command=command, readonly=False).accept)
-        self.assertEqual(self.host("write_file", login=self.lock, args={"path": artifact}).action, "deny")
-        self.assertEqual(self.host("write_file", login=self.lock, cwd=self.brain, args={}).action, "deny")
-        self.assertEqual(self.host("applyPatch", login=self.lock, args={"path": artifact}).action, "deny")
-        self.assertEqual(self.host(command=f"echo ok > {artifact}", login=self.lock).action, "deny")
+        self.assertEqual(self.host("write_file", login=self.worker_lock, args={"path": artifact}).action, "deny")
+        self.assertEqual(self.host("write_file", login=self.worker_lock, cwd=self.brain, args={}).action, "deny")
+        self.assertEqual(self.host("applyPatch", login=self.worker_lock, args={"path": artifact}).action, "deny")
+        self.assertEqual(self.host(command=f"echo ok > {artifact}", login=self.worker_lock).action, "deny")
         self.assertEqual(self.host("write_file", args={"path": artifact}).action, "allow")
         cli = self.bbx("exec", str(self.repo), "--prompt-text", "Test", "--out", artifact)
         self.assertEqual(self.host(command=cli).action, "allow")
-        self.assertEqual(self.host("read_file", login=self.lock, args={
+        self.assertEqual(self.host("read_file", login=self.worker_lock, args={
             "path": str(self.antigravity / "antigravity_state.pbtxt"),
         }).action, "deny")
 

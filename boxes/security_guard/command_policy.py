@@ -8,9 +8,15 @@ import os
 from pathlib import Path
 import re
 from shlex import quote
+import shutil
+import subprocess
+from typing import Literal
 
 from .bbx_command import BBX_NAMES, bbx_words
-from .policy import SLICE_WORKTREE_WRITE_DENY, ProtectedPaths, absolute, contained
+from .policy import (
+    SLICE_WORKTREE_WRITE_DENY, ProtectedPaths, absolute, contained, mutation_descendants,
+    touches_named_slice, touches_protected_globs,
+)
 from .shell_guard import (
     SHELL_EVAL, SHELLS, ShellCommand, _ASSIGNMENT, _TOKEN, _decode_word, git_invocation, path_candidates,
     split_commands, visible_execution,
@@ -94,6 +100,31 @@ _RG_EXEC_OPTIONS = frozenset({"--pre", "--pre-glob", "--hostname-bin"})
 _FIND_MUTATING_ACTIONS = frozenset({"-delete", "-fls", "-fprint", "-fprint0", "-fprintf", "-exec", "-execdir", "-ok", "-okdir"})
 _IN_PLACE = {"sed": re.compile(r"-[Ealnrsu]*i"), "perl": re.compile(r"-[0-9aclnpsuw]*i")}
 _CONTROL = frozenset({"&&", "||", "|", ";", "\n", ""})
+BranchLeadMode = Literal["", "repo_readonly", "child_wt"]
+_CHILD_WRITE_FLAGS = {
+    "cp": frozenset({"-R", "-r", "-f", "-i", "-n", "-p", "-v", "--recursive"}),
+    "mv": frozenset({"-f", "-i", "-n", "-v"}),
+    "rm": frozenset({"-r", "-R", "-f", "-i", "-v", "--recursive", "--force"}),
+    "rmdir": frozenset({"-v"}),
+    "mkdir": frozenset({"-p", "-v", "--parents"}),
+    "touch": frozenset({"-a", "-c", "-m", "--no-create"}),
+    "tee": frozenset({"-a", "-i", "--append", "--ignore-interrupts"}),
+    "unlink": frozenset(),
+}
+_CHILD_GIT_WRITES = frozenset({"add", "commit", "restore", "reset", "merge"})
+_CHILD_MERGE_ARGS = frozenset({("main",), ("--abort",), ("--continue",)})
+_CHILD_ADD_FLAGS = frozenset({
+    "-A", "-N", "-f", "-n", "-u", "-v", "--all", "--force", "--dry-run", "--intent-to-add",
+    "--ignore-errors", "--refresh", "--sparse", "--update", "--verbose",
+})
+_CHILD_RESET_FLAGS = frozenset({
+    "-q", "--quiet", "--hard", "--soft", "--mixed", "--merge", "--keep", "--no-refresh",
+})
+_CHILD_RESTORE_FLAGS = frozenset({
+    "-S", "-W", "-q", "-s", "--source", "--staged", "--worktree", "--quiet", "--ours", "--theirs",
+    "--ignore-unmerged", "--overlay", "--no-overlay",
+})
+_BRANCH_GLOB_DENY = "Command writes to a path protected by the branch lock."
 _VARIABLE = r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
 _NO_EXPANSION = r"\\[\s\S]|\x60[^\x60]*\x60|\$\$"
 _WORD_VARIABLES = re.compile(r"""'[^']*'|"(?:\\[\s\S]|[^"\\])*"|""" + _NO_EXPANSION + "|" + _VARIABLE)
@@ -336,6 +367,251 @@ def _directory_mutation_operands(program: str, args: tuple[str, ...]) -> list[st
     return operands if program == "rm" or has_reference else operands[1:]
 
 
+def _branch_git_cwd(options: tuple[str, ...], cwd: str, boundary: str, paths: ProtectedPaths) -> str:
+    flags = iter(options)
+    for option in flags:
+        if option == "-C":
+            value = next(flags)
+            if value:
+                cwd = absolute(value, cwd, paths.home)
+                if not contained(cwd, boundary):
+                    raise ValueError("Git working directory is outside the branch checkout.")
+        elif option not in _GIT_SAFE_OPTIONS:
+            raise ValueError("Git global option is outside the branch policy.")
+    folder = Path(cwd).resolve()
+    root = Path(boundary).resolve()
+    while folder != root:
+        if not folder.is_relative_to(root) or os.path.lexists(folder / ".git"):
+            raise ValueError("Git working directory belongs to another repository.")
+        folder = folder.parent
+    return cwd
+
+
+def _branch_git_paths(subcommand: str, args: tuple[str, ...]) -> tuple[tuple[str, ...], str]:
+    """Resolve inspectable Git pathspecs and the tree used by restore/reset."""
+    if subcommand == "merge":
+        if args not in _CHILD_MERGE_ARGS:
+            raise ValueError("Only merging main or resuming that merge is allowed.")
+        return (), ""
+
+    source = ""
+    operands = []
+    separated = False
+    before_separator = 0
+    if subcommand == "commit":
+        for option, value in _scan_git_args("commit", args):
+            if option in {"--pathspec-from-file", "--interactive", "--patch", "-i", "-p"}:
+                raise ValueError("Git commit requires inspectable pathspecs.")
+            if not option:
+                operands.append(value)
+    else:
+        flags = {"add": _CHILD_ADD_FLAGS, "restore": _CHILD_RESTORE_FLAGS, "reset": _CHILD_RESET_FLAGS}[subcommand]
+        words = iter(args)
+        for arg in words:
+            if arg == "--" and not separated:
+                separated = True
+                before_separator = len(operands)
+            elif not separated and arg.startswith("-"):
+                name, attached, value = arg.partition("=")
+                if name not in flags or attached and name != "--source":
+                    raise ValueError("Git option is outside the branch write policy.")
+                if name in {"-s", "--source"}:
+                    source = value if attached else next(words, "")
+                    if not source or source.startswith("-"):
+                        raise ValueError("Git restore requires an explicit source tree.")
+            else:
+                operands.append(arg)
+    if subcommand == "reset" and operands and (not separated or before_separator):
+        # With no separator the first operand may name either a revision or a path.
+        source = operands[0]
+        if separated:
+            if before_separator != 1:
+                raise ValueError("Git reset requires a single source tree.")
+            operands.pop(0)
+    if any(not path or path.startswith(":") or any(char in path for char in "*?[") for path in operands):
+        raise ValueError("Git requires literal pathspecs for branch writes.")
+    return tuple(operands), source
+
+
+def _git_paths(boundary: str, *args: str, missing_ok: bool = False) -> tuple[str, ...]:
+    git = shutil.which("git", path=os.defpath)
+    if not git:
+        raise ValueError("Git is required to verify branch write paths.")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0")
+    result = subprocess.run(
+        (git, "--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false", *args), cwd=boundary, env=env,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, check=False,
+    )
+    if result.returncode == 1 and missing_ok:
+        return ()
+    if result.returncode:
+        raise ValueError("Git write paths cannot be verified.")
+    return tuple(os.fsdecode(path) for path in result.stdout.split(b"\0") if path)
+
+
+def _git_changed_paths(
+    subcommand: str, args: tuple[str, ...], cwd: str, boundary: str, operands: tuple[str, ...], source: str,
+) -> Iterator[str]:
+    """Inspect paths affected without a literal target, including deleted tracked files."""
+    diff = ("diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "--no-renames")
+    specs = ("--", *(os.path.relpath(os.path.join(cwd, path), boundary) for path in operands))
+    if subcommand == "merge" and args == ("main",):
+        if _git_paths(boundary, "rev-parse", "--symbolic-full-name", "main") != ("refs/heads/main\n",):
+            raise ValueError("Git main must refer to the repository's main branch.")
+        for bases in _git_paths(boundary, "merge-base", "--all", "HEAD", "refs/heads/main"):
+            for base in bases.splitlines():
+                incoming = _git_paths(boundary, *diff, base, "refs/heads/main", "--")
+                yield from incoming
+                if incoming:
+                    # Local renames can redirect an incoming change to a different path.
+                    yield from _git_paths(boundary, *diff, "--diff-filter=A", base, "HEAD", "--")
+    elif subcommand in {"commit", "merge"}:
+        yield from _git_paths(boundary, *diff, "--cached", "--")
+        if subcommand == "merge" or operands or any(
+            option in ("-a", "--all", "--include") for option, _ in _scan_git_args("commit", args)
+        ):
+            yield from _git_paths(boundary, *diff, *specs)
+    elif subcommand == "add":
+        yield from _git_paths(boundary, *diff, *specs)
+        excludes = () if "-f" in args or "--force" in args else ("--exclude-standard",)
+        yield from _git_paths(boundary, "ls-files", "-z", "--others", *excludes, *specs)
+    elif subcommand == "restore":
+        if source:
+            yield from _git_paths(boundary, *diff, "--end-of-options", source, *specs)
+            yield from _git_paths(boundary, *diff, "--cached", "--end-of-options", source, *specs)
+        else:
+            yield from _git_paths(boundary, *diff, *specs)
+            if "--staged" in args or "-S" in args:
+                yield from _git_paths(boundary, *diff, "--cached", *specs)
+    elif "--soft" not in args:
+        if operands and "--" not in args:
+            # Git accepts both 'reset <tree>' and 'reset <path>'.
+            if _git_paths(boundary, "rev-parse", "--verify", "--quiet", "--end-of-options", source + "^{tree}",
+                          missing_ok=True):
+                specs = ("--", *specs[2:])
+            else:
+                source = ""
+        revision = ("--end-of-options", source or "HEAD")
+        yield from _git_paths(boundary, *diff, "--cached", *revision, *specs)
+        if set(args) & {"--hard", "--merge", "--keep"}:
+            yield from _git_paths(boundary, *diff, *revision, *specs)
+
+
+def _branch_write_denial(
+    raw: str, boundary: str, paths: ProtectedPaths, patterns: tuple[str, ...],
+) -> str:
+    if reason := _path_denial(raw, paths, boundary, True, write=True):
+        return reason
+    if paths.touches_slice_worktree(raw) or touches_named_slice(raw):
+        return SLICE_WORKTREE_WRITE_DENY
+    if touches_protected_globs(raw, boundary, patterns):
+        return _BRANCH_GLOB_DENY
+    return ""
+
+
+def _branch_write_targets(
+    program: str, args: tuple[str, ...], cwd: str, boundary: str, paths: ProtectedPaths,
+) -> Iterator[str]:
+    operands = []
+    literal = False
+    for arg in args:
+        if arg == "--" and not literal:
+            literal = True
+        elif not literal and arg.startswith("-") and arg != "-":
+            flags = _CHILD_WRITE_FLAGS[program]
+            if arg not in flags and (arg.startswith("--") or any("-" + flag not in flags for flag in arg[1:])):
+                raise ValueError("File command option is outside the branch write policy.")
+        elif not arg:
+            raise ValueError("File commands require explicit targets.")
+        else:
+            operands.append(absolute(arg, cwd, paths.home))
+    if program in {"cp", "mv"}:
+        if len(operands) < 2:
+            raise ValueError("File transfer requires explicit source and destination paths.")
+        destination = operands.pop()
+        for source in operands:
+            if reason := _path_denial(source, paths, boundary, True, write=program == "mv"):
+                raise ValueError(reason)
+            target = os.path.join(destination, os.path.basename(os.path.normpath(source))) if (
+                os.path.isdir(destination)
+            ) else destination
+            yield target
+            if program == "mv":
+                yield source
+            for child in mutation_descendants(source):
+                if program == "mv":
+                    yield child
+                yield os.path.join(target, os.path.relpath(child, source))
+                if program == "cp" and os.path.isdir(destination) and source.endswith(os.sep):
+                    yield os.path.join(destination, os.path.relpath(child, source))
+    else:
+        if not operands and program != "tee":
+            raise ValueError("File commands require explicit targets.")
+        for target in operands:
+            yield target
+            if program in _REMOVAL:
+                yield from mutation_descendants(target)
+
+
+def _branch_segment_denial(
+    segment: ShellCommand, cwd: str, boundary: str, paths: ProtectedPaths, mode: BranchLeadMode,
+    patterns: tuple[str, ...], program: str, args: tuple[str, ...], writes: bool,
+    git_subcommand: str, git_args: tuple[str, ...], git_options: tuple[str, ...],
+) -> str:
+    if (
+        not segment.literal or segment.assignments or segment.separator not in _CONTROL
+        or (segment.words and segment.words[0] != program)
+    ):
+        return "Branch locks require inspectable shell commands."
+    if mode == "repo_readonly" and segment.redirects:
+        return "The repository is read-only for the branch lock."
+    if program == "git":
+        git_cwd = _branch_git_cwd(git_options, cwd, boundary, paths)
+        if _git_external_option(git_args) or git_subcommand == "cat-file" and any(
+            flag in ("--filters", "--follow-symlinks") for flag in git_args
+        ):
+            return "Git execution options are outside the branch policy."
+        if git_subcommand in _GIT_READ:
+            if mode == "repo_readonly" and git_subcommand == "status" and "--no-optional-locks" not in git_options:
+                return "Repository status requires git --no-optional-locks status."
+            return ""
+        if mode != "child_wt" or git_subcommand not in _CHILD_GIT_WRITES:
+            return "Git operation is outside the branch policy."
+        operands, source = _branch_git_paths(git_subcommand, git_args)
+        for operand in operands:
+            if reason := _branch_write_denial(absolute(operand, git_cwd, paths.home), boundary, paths, patterns):
+                return reason
+        if patterns and os.path.lexists(os.path.join(boundary, ".git")):
+            try:
+                for path in _git_changed_paths(git_subcommand, git_args, git_cwd, boundary, operands, source):
+                    if reason := _branch_write_denial(os.path.join(boundary, path), boundary, paths, patterns):
+                        return reason
+            except subprocess.TimeoutExpired:
+                return "Git write paths cannot be verified."
+    elif program in _SLICE_READONLY_PROGRAMS and not writes and not (
+        program == "rg" and _flag_present(args, _RG_EXEC_OPTIONS)
+        or program == "file" and any(
+            arg.startswith("--") and len(arg) > 2 and any(
+                option.startswith(arg) for option in ("--compile", "--decompress", "--uncompress", "--uncompress-noreport")
+            )
+            or arg.startswith("-") and not arg.startswith("--") and set(arg[1:]) & {"C", "z", "Z"}
+            for arg in args
+        )
+        or program in {"printf", "test", "["} and "-v" in args
+    ):
+        return ""
+    elif mode == "child_wt" and program in _CHILD_WRITE_FLAGS:
+        for target in _branch_write_targets(program, args, cwd, boundary, paths):
+            if os.path.realpath(target) == os.path.realpath(boundary):
+                return "File commands must target a child of the branch checkout."
+            if reason := _branch_write_denial(target, boundary, paths, patterns):
+                return reason
+    elif program and not (mode == "child_wt" and program == "cd"):
+        return "Shell program is outside the branch policy."
+    return ""
+
+
 def _check_segment(
     segment: ShellCommand,
     cwd: str,
@@ -346,6 +622,8 @@ def _check_segment(
     depth: int,
     *,
     assignment_export: bool = False,
+    protected_globs: tuple[str, ...] = (),
+    branch_lead_mode: BranchLeadMode = "",
 ) -> tuple[CommandCheck, tuple[str, ...]]:
     here = (cwd,)
     words, directories = visible_execution(segment)
@@ -379,16 +657,26 @@ def _check_segment(
     if reason := _path_denial(cwd, paths, boundary, worker):
         return CommandCheck(reason), here
     writes = _writes_files(program, git_args if program == "git" else args, git_subcommand)
+    if branch_lead_mode:
+        try:
+            reason = _branch_segment_denial(
+                segment, command_cwd, boundary, paths, branch_lead_mode, protected_globs,
+                program, args, writes, git_subcommand, git_args, git_options,
+            )
+        except (OSError, ValueError) as exc:
+            return CommandCheck(str(exc)), here
+        if reason:
+            return CommandCheck(reason), here
     nested_shell = program in SHELLS and len(args) >= 2 and SHELL_EVAL.fullmatch(args[0])
     slice_write = (
-        not worker and paths.protect_slice_worktrees and program and program not in {"cd", "cp"}
+        paths.protect_slice_worktrees and program and program not in {"cd", "cp"}
         and not assignment_export
         and not (nested_shell and depth < 3)
         and not _slice_readonly(program, args, writes, git_subcommand, git_args, safe_git_options)
     )
     if slice_write and paths.touches_slice_worktree(git_cwd, patterns=True):
         return CommandCheck(SLICE_WORKTREE_WRITE_DENY), here
-    if not worker and paths.protect_slice_worktrees and program == "cp" and any(
+    if paths.protect_slice_worktrees and program == "cp" and any(
         paths.touches_slice_worktree(target, patterns=True) for target in _copy_targets(args, command_cwd, paths)
     ):
         return CommandCheck(SLICE_WORKTREE_WRITE_DENY), here
@@ -408,13 +696,19 @@ def _check_segment(
     ):
         return CommandCheck(SLICE_WORKTREE_WRITE_DENY), here
     for operator, word in segment.redirects:
-        if readonly and (">" in operator or not word):
+        if branch_lead_mode and ("<<" in operator or not word):
+            return CommandCheck("Branch locks require literal redirect paths."), here
+        output = ">" in operator
+        if readonly and (output or not word):
             return CommandCheck("Read-only approvals cannot redirect output."), here
         for path in path_candidates(word, cwd, paths.home):
-            if reason := _path_denial(path, paths, boundary, worker, write=">" in operator, patterns=True):
+            if reason := _path_denial(path, paths, boundary, worker, write=output, patterns=True):
                 return CommandCheck(reason), here
-            if not worker and ">" in operator and paths.touches_slice_worktree(path, patterns=True):
+            if output and paths.touches_slice_worktree(path, patterns=True):
                 return CommandCheck(SLICE_WORKTREE_WRITE_DENY), here
+            if output and branch_lead_mode == "child_wt":
+                if reason := _branch_write_denial(path, boundary, paths, protected_globs):
+                    return CommandCheck(reason), here
     if nested_shell and depth >= 3:
         if worker:
             return CommandCheck("Nested shell evaluation exceeds inspection depth."), here
@@ -597,8 +891,22 @@ def inspect_shell(
     worker: bool = False,
     readonly: bool = False,
     depth: int = 0,
+    protected_globs: tuple[str, ...] = (),
+    branch_lead_mode: BranchLeadMode = "",
 ) -> CommandCheck:
     """Check visible commands under possible working directories and bindings."""
+    if branch_lead_mode == "child_wt" and protected_globs:
+        git_writes = []
+        other_writes = False
+        for segment in segments:
+            program, *args = segment.words or ("",)
+            if program == "git":
+                subcommand, _, _ = git_invocation(tuple(args))
+                if subcommand in _CHILD_GIT_WRITES:
+                    git_writes.append(subcommand)
+            other_writes |= program in _CHILD_WRITE_FLAGS or any(">" in op for op, _ in segment.redirects)
+        if set(git_writes) & {"merge", "restore", "reset"} and (len(git_writes) > 1 or other_writes):
+            return CommandCheck("Git merge, restore, and reset require a separate write command to check branch protection.")
     locations = {cwd}
     chain_separators = ("&&", "") if worker else ("&&", ";", "\n", "")
     direct_chain = all(segment.separator in chain_separators for segment in segments)
@@ -624,6 +932,7 @@ def inspect_shell(
             for segment, assignment_export in variants:
                 check, possible_cwds = _check_segment(
                     segment, location, paths, boundary, worker, readonly, depth, assignment_export=assignment_export,
+                    protected_globs=protected_globs, branch_lead_mode=branch_lead_mode,
                 )
                 if check.denied:
                     return check

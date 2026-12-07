@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -11,18 +12,25 @@ from contracts.cli_contract import (
     MCP_PLUGIN_SERVER_NAMES, MCP_SERVER_KEY, extract_mcp_host_path_access, extract_mcp_verify_cmds,
     mcp_args_to_cli_argv, normalize_host_mcp_tool,
 )
-from contracts.guard_contract import GuardVerdict, HostToolRequest, SessionIdentity, SliceBindingLookup, VerdictAction
-from vocab.ids import parse_run_id, parse_slice_id
+from contracts.guard_contract import (
+    BranchBindingLookup, BranchWorktreeStatus, ExtractedBbxCommand, GuardVerdict, HostToolRequest,
+    SessionIdentity, SubagentLock, VerdictAction,
+)
+from vocab.errors import BbxError
+from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_branch_ref, parse_run_id, parse_slice_id
 
 from .bbx_command import BbxInvocation, parse_invocation
 from .command_policy import ASK_BBX, FORCE_ASK_BBX, inspect_shell
-from .policy import SLICE_WORKTREE_WRITE_DENY, ProtectedPaths, absolute, authenticate, contained, path_forms
+from .policy import (
+    SLICE_WORKTREE_WRITE_DENY, WORKER_READONLY_ROOTS, ProtectedPaths, absolute, authenticate, contained,
+    expand_path, mutation_descendants, normalize_protected_globs, path_forms, touches_named_slice,
+    touches_protected_globs,
+)
 from .shell_guard import split_commands
 
 
-_DIRECTORY_MUTATIONS = frozenset({
-    "delete_directory", "delete_file", "move_file", "remove_file", "rename_file",
-})
+_MOVE_TOOLS = frozenset({"move_file", "rename_file", "move_directory", "rename_directory"})
+_DIRECTORY_MUTATIONS = _MOVE_TOOLS | {"delete_directory", "delete_file", "remove_directory", "remove_file"}
 _FILE_EDITS = _DIRECTORY_MUTATIONS | frozenset({
     "apply_patch", "copy_file", "create_directory", "create_file", "edit_file",
     "multi_replace_file_content", "replace_file_content",
@@ -39,15 +47,17 @@ _PATH_KEYS = frozenset({
 _BOUND_COMMANDS = frozenset({"run", "reverify", "recast"})
 _READ_BBX = frozenset({"help", "status", "gc"})
 _COORDINATOR_BBX = _READ_BBX | _BOUND_COMMANDS | {"work", "land-batch", "exec"}
+_SQUAD_LEAD_BBX = _COORDINATOR_BBX | {"update-spec"}
+_BRANCH_RUN_COMMANDS = _BOUND_COMMANDS | {"land-batch", "update-spec"}
 
 
-def _tool_paths(args: dict, cwd: str, home: Path) -> list[str]:
+def _tool_paths(args: dict, cwd: str, home: Path, *, require_targets: bool = False) -> list[str]:
     paths = []
     for key, value in args.items():
         if key.replace("_", "") not in _PATH_KEYS:
             continue
         for path in value if isinstance(value, (list, tuple)) else (value,):
-            if not isinstance(path, str):
+            if not isinstance(path, str) or require_targets and not path.strip():
                 raise ValueError("Malformed tool path")
             if path:
                 paths.append(absolute(path, cwd, home))
@@ -59,7 +69,6 @@ def _locked_bbx(
     identity: SessionIdentity,
     cwd: str,
     home: Path,
-    lookup: SliceBindingLookup | None,
 ) -> str:
     command = invocation.parsed
     lock = identity.lock
@@ -67,10 +76,7 @@ def _locked_bbx(
         return "Locked BBX execution requires a trusted direct invocation."
     if command.subcommand == "gc" and "--apply" in command.options:
         return "Applying Git cleanup requires the coordinator."
-    if command.subcommand not in _READ_BBX and (
-        lock.role != "squad_lead"
-        or command.subcommand not in _BOUND_COMMANDS
-    ):
+    if command.subcommand not in _READ_BBX:
         return "The locked role cannot execute this BBX command."
     if invocation.repo_operand and (
         not lock.repo or path_forms(absolute(invocation.repo_operand, cwd, home)) != path_forms(lock.repo)
@@ -78,30 +84,170 @@ def _locked_bbx(
         return "BBX repository argument differs from the lock."
     if any(not contained(absolute(path, cwd, home), lock.wt) for path in invocation.file_operands):
         return "BBX file argument is outside the locked worktree."
-    if command.subcommand not in _BOUND_COMMANDS:
-        return ""
+    return ""
+
+
+def _branch_status(binding: BranchBindingLookup | None, lock: SubagentLock) -> BranchWorktreeStatus:
     try:
-        _, raw_run, raw_slice = command.positionals
-        run_id = parse_run_id(raw_run)
-        slice_id = parse_slice_id(raw_slice)
-        if (
-            slice_id == lock.task and lookup is not None
-            and lookup(Path(command.repo_path), run_id, slice_id, Path(lock.wt).resolve()) is True
-        ):
-            return ""
+        status = binding.resolve_child_worktree(Path(lock.repo), lock.branch) if binding is not None else None
+        if isinstance(status, BranchWorktreeStatus) and status.child_wt.is_absolute():
+            child = status.child_wt.resolve()
+            if child != child.parent and child != Path(lock.repo).resolve():
+                return status
     except Exception:
         # The injected lookup is an authorization dependency. Errors fail closed.
         pass
-    return "BBX run and slice are not bound to the locked worktree."
+    raise ValueError("Branch has no verifiable worktree binding.")
 
 
-def _inline_cli_args(options: Mapping[str, str]) -> dict:
-    args = {"verify_cmd": options.get("--verify-cmd")}
-    for key in ("slices", "patch"):
-        value = options.get("--" + key)
-        if value is not None and value != "-":
-            args[key] = json.loads(value)
+def _inline_cli_args(command: ExtractedBbxCommand, repo: str) -> dict:
+    args = {flag.removeprefix("--").replace("-", "_"): value for flag, value in command.options.items()}
+    for key in ("slices", "patch", "protect"):
+        if key in args and args[key] != "-":
+            args[key] = json.loads(args[key])
+    if repo:
+        args["repo"] = repo
+    if command.subcommand in _BRANCH_RUN_COMMANDS | {"status"}:
+        args.update(zip(("run_id", "slice_id"), command.positionals[1:]))
     return args
+
+
+def _covers_protect(required: tuple[str, ...], patterns: object) -> bool:
+    return (
+        isinstance(patterns, (list, tuple))
+        and all(isinstance(pattern, str) for pattern in patterns)
+        and set(required).issubset(normalize_protected_globs(patterns))
+    )
+
+
+def _scope_protect(spec: Mapping) -> object:
+    scope = spec.get("scope")
+    return scope.get("protected") if isinstance(scope, Mapping) else None
+
+
+def _work_covers_protect(required: tuple[str, ...], args: Mapping) -> bool:
+    if _covers_protect(required, args.get("protect")):
+        return True
+    slices = args.get("slices")
+    return isinstance(slices, list) and bool(slices) and all(
+        isinstance(spec := item.get("spec", item), Mapping) and _covers_protect(required, _scope_protect(spec))
+        for item in slices
+    )
+
+
+def _session_scratch(req: HostToolRequest, home: Path) -> tuple[str, ...]:
+    brain = Path(expand_path(WORKER_READONLY_ROOTS[0], home))
+    sessions = set()
+    if req.conversation_id and Path(req.conversation_id).parts == (req.conversation_id,) and (
+        req.conversation_id not in {".", ".."} and not req.conversation_id.startswith(".")
+    ):
+        sessions.add(brain / req.conversation_id)
+    if req.transcript_path and contained(req.transcript_path, str(brain)):
+        relative = Path(os.path.abspath(req.transcript_path)).relative_to(brain)
+        if len(relative.parts) > 1 and not relative.parts[0].startswith("."):
+            sessions.add(brain / relative.parts[0])
+    return tuple(
+        str(scratch) for session in sessions
+        if session.is_dir() and not session.is_symlink()
+        and not (scratch := session / "scratch").is_symlink()
+        and contained(str(scratch), str(brain))
+    )
+
+
+def _exec_out_denial(
+    output: str, lock: SubagentLock, status: BranchWorktreeStatus, req: HostToolRequest, cwd: str,
+    protected: ProtectedPaths,
+) -> str:
+    if not output.strip():
+        return "BBX output requires an explicit file path."
+    raw = absolute(output, cwd, protected.home)
+    child = str(status.child_wt)
+    scratch = _session_scratch(req, protected.home)
+    in_scratch = any(contained(raw, root) and path_forms(raw).isdisjoint(path_forms(root)) for root in scratch)
+    if protected.touches(raw, include_ancestors=True, write=not in_scratch, git_admin=True):
+        return "BBX output touches a protected path."
+    if protected.touches_slice_worktree(raw) or touches_named_slice(raw):
+        return SLICE_WORKTREE_WRITE_DENY
+    if status.registered is True and contained(raw, child) and path_forms(raw).isdisjoint(path_forms(child)):
+        if touches_protected_globs(raw, child, lock.protect):
+            return "BBX output touches a path protected by the branch lock."
+        return ""
+    if (
+        touches_protected_globs(raw, lock.repo, ("**",))
+        or status.child_wt.parent.name == CHILD_WORKTREES_DIR
+        and touches_protected_globs(raw, str(status.child_wt.parent), ("**",))
+        or any(part.casefold().startswith(WORKTREE_ROOT_PREFIX) for path in path_forms(raw) for part in Path(path).parts)
+    ):
+        return "BBX output is outside the bound branch worktree."
+    temp_roots = ("/tmp", "/private/tmp", os.environ.get("TMPDIR", ""))
+    if in_scratch or any(
+        os.path.isabs(root) and os.path.realpath(root) != os.sep
+        and contained(raw, root) and path_forms(raw).isdisjoint(path_forms(root))
+        for root in temp_roots
+    ):
+        return ""
+    return "BBX output must target the bound branch worktree or trusted scratch space."
+
+
+def _check_squad_lead_bbx(
+    subcommand: str, args: Mapping, cwd: str, protected: ProtectedPaths, lock: SubagentLock,
+    binding: BranchBindingLookup | None, req: HostToolRequest,
+) -> str:
+    if subcommand not in _SQUAD_LEAD_BBX or subcommand == "gc" and "apply" in args:
+        return "The branch lock cannot execute this BBX command."
+    if args.get("slices") == "-" or args.get("patch") == "-":
+        return "BBX payload must be available for branch policy inspection."
+    status = _branch_status(binding, lock)
+    repo = args.get("repo")
+    if repo is not None:
+        allowed_repos = [lock.repo]
+        if subcommand == "exec" and status.registered is True:
+            allowed_repos.append(str(status.child_wt))
+        if not any(path_forms(absolute(repo, cwd, protected.home)) == path_forms(root) for root in allowed_repos):
+            return "BBX repository argument differs from the branch lock."
+    if subcommand == "work":
+        branch = args["branch"]
+        if "/" not in branch and branch != "HEAD" and branch.casefold() != "main":
+            branch = f"feat/{branch}"
+        if parse_branch_ref(branch).removeprefix("refs/heads/") != lock.branch:
+            return "BBX work targets a different branch."
+        if lock.protect and not _work_covers_protect(lock.protect, args):
+            return "BBX work must retain all protected branch globs."
+    if subcommand == "exec" and "out" in args:
+        return _exec_out_denial(args["out"], lock, status, req, cwd, protected)
+    if subcommand in _BRANCH_RUN_COMMANDS or subcommand == "status" and args.get("run_id"):
+        try:
+            if args.get("slice_id"):
+                parse_slice_id(args["slice_id"])
+            run_id = parse_run_id(args.get("run_id"))
+            if binding.run_matches_branch(Path(lock.repo), run_id, lock.branch, lock.protect) is not True:
+                return "BBX run is outside the bound branch or lacks its protected globs."
+        except Exception:
+            return "BBX run binding cannot be verified."
+    if subcommand == "update-spec" and lock.protect:
+        patch = args["patch"]
+        if "scope" in patch and not _covers_protect(lock.protect, _scope_protect(patch)):
+            return "BBX scope patch must retain all protected branch globs."
+    return ""
+
+
+def validate_verify_command(command: str, cwd: str) -> str | None:
+    """Apply the worker shell policy to a verification command without executing it."""
+    try:
+        if not command.strip() or "\x00" in command:
+            return "Verification command is missing or malformed."
+        home = Path.home()
+        location = absolute(cwd or ".", os.getcwd(), home)
+        paths = replace(ProtectedPaths.for_host(home, coordinator=False), checkout=location)
+        segments = split_commands(command, home)
+        if not any(segment.words or segment.redirects for segment in segments):
+            return "Verification command is missing or malformed."
+        check = inspect_shell(segments, location, paths, worker=True)
+        if check.denied or check.confirm or check.ask:
+            return check.denied or "Verification command requires host confirmation."
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return "Verification command cannot be verified."
+    return None
 
 
 def _bbx_payload_denial(
@@ -109,13 +255,8 @@ def _bbx_payload_denial(
 ) -> str:
     if repo and protected.touches(repo, include_ancestors=True, write=subcommand not in {"exec", "status"}):
         return "BBX repository contains a protected path."
-    verify_cmds = extract_mcp_verify_cmds(subcommand, args)
-    if verify_cmds:
-        worker_paths = ProtectedPaths.for_host(protected.home, coordinator=False)
-        for command in verify_cmds:
-            check = inspect_shell(split_commands(command, protected.home), cwd, worker_paths, worker=True)
-            if "\x00" in command or check.denied or check.confirm or check.ask:
-                return "BBX verification command is disallowed."
+    if any(validate_verify_command(command, cwd) for command in extract_mcp_verify_cmds(subcommand, args)):
+        return "BBX verification command is disallowed."
     return ""
 
 
@@ -124,26 +265,27 @@ def _command_verdict(
     cwd: str,
     protected: ProtectedPaths,
     identity: SessionIdentity,
-    lookup: SliceBindingLookup | None,
+    binding: BranchBindingLookup | None,
+    req: HostToolRequest,
 ) -> tuple[VerdictAction, str]:
     if not source.strip() or "\x00" in source:
         return "deny", "Shell command is missing or malformed."
     lock = identity.lock
-    if lock is not None:
-        allowed_roots = (lock.wt, lock.repo) if lock.role == "squad_lead" and lock.repo else (lock.wt,)
-        if not any(contained(cwd, root) for root in allowed_roots):
-            return "deny", "Command working directory is outside the locked worktree."
+    lead = lock is not None and lock.role == "squad_lead"
+    if lock is not None and not lead and not contained(cwd, lock.wt):
+        return "deny", "Command working directory is outside the locked worktree."
     segments = split_commands(source, protected.home)
     invocation = parse_invocation(segments, cwd, protected.home)
     if invocation is not None and invocation.trusted and not invocation.prefixed:
         command = invocation.parsed
         if command is None:
             return "deny", "Invalid BBX subcommand or arguments."
+        payload = _inline_cli_args(command, invocation.repo_operand)
         operands = (*invocation.entry_paths, *invocation.file_operands)
         if any(protected.touches(absolute(path, cwd, protected.home)) for path in operands if path):
             return "deny", "BBX command touches a protected path."
         output = command.options.get("--out")
-        if output is not None:
+        if output is not None and not lead:
             output_path = absolute(output, cwd, protected.home)
             if protected.touches(output_path, include_ancestors=True):
                 return "deny", "BBX output touches a protected path."
@@ -151,10 +293,13 @@ def _command_verdict(
                 return "deny", SLICE_WORKTREE_WRITE_DENY
         subcommand = command.subcommand
         repo = absolute(invocation.repo_operand, cwd, protected.home) if invocation.repo_operand else None
-        if reason := _bbx_payload_denial(subcommand, repo, _inline_cli_args(command.options), cwd, protected):
+        if reason := _bbx_payload_denial(subcommand, repo, payload, cwd, protected):
             return "deny", reason
+        if lead:
+            reason = _check_squad_lead_bbx(subcommand, payload, cwd, protected, lock, binding, req)
+            return ("deny", reason) if reason else ("allow", "")
         if lock is not None:
-            reason = _locked_bbx(invocation, identity, cwd, protected.home, lookup)
+            reason = _locked_bbx(invocation, identity, cwd, protected.home)
             return ("deny", reason) if reason else ("allow", "")
         if subcommand in FORCE_ASK_BBX or (subcommand == "gc" and "--apply" in command.options):
             return "force_ask", "BBX operation requires host confirmation."
@@ -163,10 +308,24 @@ def _command_verdict(
         if subcommand in _COORDINATOR_BBX:
             return "allow", ""
 
-    check = inspect_shell(
-        segments, cwd, protected, source=source,
-        boundary=lock.wt if lock is not None else "", worker=lock is not None,
-    )
+    if lead:
+        status = _branch_status(binding, lock)
+        if status.registered is True and contained(cwd, str(status.child_wt)):
+            check = inspect_shell(
+                segments, cwd, protected, boundary=str(status.child_wt), worker=True,
+                protected_globs=lock.protect, branch_lead_mode="child_wt",
+            )
+        elif contained(cwd, lock.repo):
+            check = inspect_shell(
+                segments, cwd, protected, boundary=lock.repo, worker=True, branch_lead_mode="repo_readonly",
+            )
+        else:
+            return "deny", "Command working directory is outside the bound branch or its repository."
+    else:
+        check = inspect_shell(
+            segments, cwd, protected, source=source,
+            boundary=lock.wt if lock is not None else "", worker=lock is not None,
+        )
     if check.denied:
         return "deny", check.denied
     if check.confirm:
@@ -178,18 +337,24 @@ def _command_verdict(
 
 def _mcp_verdict(
     subcommand: str, args: Mapping, cwd: str, protected: ProtectedPaths, identity: SessionIdentity,
+    binding: BranchBindingLookup | None, req: HostToolRequest,
 ) -> GuardVerdict:
     mcp_args_to_cli_argv(subcommand, args)
+    lock = identity.lock
+    lead = lock is not None and lock.role == "squad_lead"
     operands = extract_mcp_host_path_access(subcommand, args)
     if protected.touches(cwd) or any(
         protected.touches(path, include_ancestors=is_write)
-        for path, is_write in operands
+        for path, is_write in operands if not (lead and is_write)
     ):
         return GuardVerdict("deny", "BBX MCP operation touches a protected path.", identity)
     if any(is_write and protected.touches_slice_worktree(path) for path, is_write in operands):
         return GuardVerdict("deny", SLICE_WORKTREE_WRITE_DENY, identity)
     if reason := _bbx_payload_denial(subcommand, args.get("repo"), args, cwd, protected):
         return GuardVerdict("deny", reason, identity)
+    if lead:
+        reason = _check_squad_lead_bbx(subcommand, args, cwd, protected, lock, binding, req)
+        return GuardVerdict("deny" if reason else "allow", reason, identity)
     if subcommand in FORCE_ASK_BBX:
         return GuardVerdict("force_ask", "BBX operation requires host confirmation.", identity)
     if subcommand in ASK_BBX:
@@ -197,9 +362,59 @@ def _mcp_verdict(
     return GuardVerdict("allow", identity=identity)
 
 
-def evaluate_host_tool(req: HostToolRequest, *, slice_lookup: SliceBindingLookup | None = None) -> GuardVerdict:
+def _branch_tool_targets(
+    tool: str, targets: list[str], args: Mapping, cwd: str, home: Path,
+) -> Iterator[str]:
+    yield from targets
+    if tool in _DIRECTORY_MUTATIONS:
+        for target in targets:
+            yield from mutation_descendants(target)
+    if tool not in _MOVE_TOOLS:
+        return
+    paths = {key.replace("_", ""): value for key, value in args.items()}
+    source = next((paths[key] for key in ("sourcepath", "source", "oldpath", "path") if key in paths), None)
+    dest = next((paths[key] for key in ("destinationpath", "destination", "newpath", "targetpath") if key in paths), None)
+    if isinstance(source, str) and isinstance(dest, str):
+        pairs = [(absolute(source, cwd, home), absolute(dest, cwd, home))]
+    elif len(targets) == 2:
+        pairs = [tuple(targets), tuple(reversed(targets))]
+    else:
+        raise ValueError("Move and rename require explicit source and destination paths.")
+    for src, dst in pairs:
+        projected = [dst]
+        if os.path.isdir(dst):
+            projected.append(os.path.join(dst, os.path.basename(os.path.normpath(src))))
+        yield from projected
+        for path in mutation_descendants(src):
+            yield from (os.path.join(target, os.path.relpath(path, src)) for target in projected)
+
+
+def _branch_tool_write_denial(
+    tool: str, targets: list[str], args: Mapping, cwd: str, lock: SubagentLock, status: BranchWorktreeStatus,
+    protected: ProtectedPaths,
+) -> str:
+    if not targets:
+        return "Branch edits require explicit target paths."
+    child = str(status.child_wt)
+    if status.registered is not True or not all(contained(path, child) for path in targets):
+        return "Tool edit target is outside the registered branch worktree."
+    for path in _branch_tool_targets(tool, targets, args, cwd, protected.home):
+        if tool in _DIRECTORY_MUTATIONS and not path_forms(path).isdisjoint(path_forms(child)):
+            return "Directory changes must target a child of the branch checkout."
+        if touches_named_slice(path) or protected.touches_slice_worktree(path):
+            return SLICE_WORKTREE_WRITE_DENY
+        if protected.touches(path, include_ancestors=True, git_admin=True) or not contained(path, child):
+            return "Tool touches a protected path or leaves the registered branch worktree."
+        if touches_protected_globs(path, child, lock.protect):
+            return "Tool writes to a path protected by the branch lock."
+    return ""
+
+
+def evaluate_host_tool(req: HostToolRequest, *, branch_binding: BranchBindingLookup | None = None) -> GuardVerdict:
     identity = authenticate(req)
     coordinator = identity.kind == "coordinator"
+    lock = identity.lock
+    lead = lock is not None and lock.role == "squad_lead"
     tool = req.tool_name.lower()
     writes = tool in _FILE_EDITS
     shell = tool == "run_command"
@@ -210,7 +425,7 @@ def evaluate_host_tool(req: HostToolRequest, *, slice_lookup: SliceBindingLookup
 
     try:
         mcp = normalize_host_mcp_tool(req.tool_name, req.args)
-        if mcp is not None and not coordinator:
+        if mcp is not None and not (coordinator or lead):
             return GuardVerdict("deny", "BBX MCP operations require the coordinator.", identity)
         if mcp is None and req.tool_name == "call_mcp_tool":
             server = req.args.get("ServerName", req.args.get("serverName"))
@@ -218,15 +433,15 @@ def evaluate_host_tool(req: HostToolRequest, *, slice_lookup: SliceBindingLookup
                 return GuardVerdict("deny", "Unknown or malformed BBX MCP tool.", identity)
 
         home = Path.home()
-        protected = ProtectedPaths.for_host(home, coordinator=coordinator)
+        protected = ProtectedPaths.for_host(home, coordinator=coordinator, protect_slice_worktrees=coordinator or lead)
         base = absolute(req.cwd or req.workspace or ".", os.getcwd(), home)
         if mcp is not None:
             subcommand, mcp_args = mcp
-            return _mcp_verdict(subcommand, mcp_args, base, protected, identity)
+            return _mcp_verdict(subcommand, mcp_args, base, protected, identity, branch_binding, req)
 
         args = {key.lower(): value for key, value in req.args.items()}
         cwd = absolute(args.get("cwd") or ".", base, home)
-        targets = _tool_paths(args, cwd, home)
+        targets = _tool_paths(args, cwd, home, require_targets=lead and writes)
         if protected.touches(cwd, include_ancestors=writes and not targets) or any(
             protected.touches(path, include_ancestors=writes) for path in targets
         ):
@@ -235,8 +450,11 @@ def evaluate_host_tool(req: HostToolRequest, *, slice_lookup: SliceBindingLookup
             return GuardVerdict("deny", SLICE_WORKTREE_WRITE_DENY, identity)
         if tool in _DIRECTORY_MUTATIONS and any(protected.contains_slice_worktrees(path) for path in targets):
             return GuardVerdict("deny", SLICE_WORKTREE_WRITE_DENY, identity)
-        lock = identity.lock
-        if lock is not None and writes:
+        if lead and writes:
+            status = _branch_status(branch_binding, lock)
+            if reason := _branch_tool_write_denial(tool, targets, args, cwd, lock, status, protected):
+                return GuardVerdict("deny", reason, identity)
+        elif lock is not None and writes:
             if (
                 not all(contained(path, lock.wt) for path in targets or [cwd])
                 or args.get("cwd") and not contained(cwd, lock.wt)
@@ -244,8 +462,10 @@ def evaluate_host_tool(req: HostToolRequest, *, slice_lookup: SliceBindingLookup
                 return GuardVerdict("deny", "Tool edit target is outside the locked worktree.", identity)
         if shell:
             command = args.get("commandline", args.get("command_line", args.get("command", "")))
-            action, reason = _command_verdict(command, cwd, protected, identity, slice_lookup)
+            action, reason = _command_verdict(command, cwd, protected, identity, branch_binding, req)
             return GuardVerdict(action, reason, identity)
+    except BbxError as exc:
+        return GuardVerdict("deny", str(exc), identity)
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         return GuardVerdict("deny", "Tool paths or arguments cannot be verified.", identity)
     if identity.kind != "untrusted" and (writes or tool in _FILE_READS):

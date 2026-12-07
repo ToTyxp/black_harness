@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from errno import ELOOP
 from fnmatch import fnmatchcase
@@ -12,16 +13,17 @@ from pathlib import Path
 import re
 import stat
 from typing import cast
+import unicodedata
 
 from contracts.guard_contract import HostToolRequest, SessionIdentity, SubagentLock, SubagentRole
 from vocab.errors import BbxError
-from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_slice_id
+from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_branch_ref, parse_slice_id
 
 CREDENTIAL_ROOTS = ("~/.ssh", "~/.aws", "~/.netrc")
 CODEX_SENSITIVE_PATHS = ("~/.codex/.env", "~/.codex/config.toml", "~/.codex/proxy-switcher-backups")
 WORKER_READONLY_ROOTS = ("~/.gemini/antigravity/brain",)
 SLICE_WORKTREE_WRITE_DENY = (
-    "BBX slice worktrees are read-only for the coordinator. "
+    "BBX slice worktrees are read-only for the coordinator and squad leads. "
     "Use bbx run, bbx recast, or bbx gc, and edit only child_wt (children/)."
 )
 
@@ -47,11 +49,14 @@ _WORKER_ROOTS = (
 )
 
 _LOCK_PATH = r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s\]"']+)"""
+_LOCK_PROTECT = r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|(?:\[(?:\[|[^\s\[\]]+)\]|[^\s\[\]"'])+)"""
 _LOCK = re.compile(
-    r"\[SUBAGENT_LOCK\s+role=(?P<role>worker|reviewer|squad_lead)"
-    r"\s+task=(?P<task>[A-Za-z0-9_.-]+)"
+    r"\[SUBAGENT_LOCK\s+role=(?:(?P<lead>squad_lead)"
+    rf"\s+branch=(?P<branch>{_LOCK_PATH})\s+repo=(?P<lead_repo>{_LOCK_PATH})"
+    rf"(?:\s+protect=(?P<protect>{_LOCK_PROTECT}))?(?=\](?:\s|<|$))"
+    r"|(?P<role>worker|reviewer)\s+task=(?P<task>[A-Za-z0-9_.-]+)"
     rf"\s+wt=(?P<wt>{_LOCK_PATH})"
-    rf"(?:\s+repo=(?P<repo>{_LOCK_PATH}))?\]"
+    rf"(?:\s+repo=(?P<repo>{_LOCK_PATH}))?)\]"
 )
 _HOST_SYSTEM_PREAMBLE = (
     "The following is a <SYSTEM_MESSAGE> not actually sent by the user. "
@@ -69,6 +74,65 @@ def _lock_path(value: str) -> str:
     return value[1:-1] if value.startswith(("'", '"')) else value
 
 
+def _fold_path(path: str) -> str:
+    return unicodedata.normalize("NFC", path).casefold()
+
+
+def normalize_protected_globs(patterns: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    normalized = {}
+    for pattern in patterns:
+        pattern = unicodedata.normalize("NFC", pattern.strip())
+        stripped = pattern.rstrip("/")
+        if (
+            not stripped or "\x00" in pattern or "\\" in pattern or pattern.startswith("~")
+            or any(part in ("", ".", "..") for part in stripped.split("/"))
+        ):
+            raise ValueError("Invalid protected glob")
+        normalized.setdefault(_fold_path(stripped + ("/**" if pattern.endswith("/") else "")), None)
+    return tuple(normalized)
+
+
+def matches_protected_globs(rel_path: str, patterns: tuple[str, ...]) -> bool:
+    parts = _fold_path(rel_path).split("/")
+    for pattern in patterns:
+        offsets = {0}
+        for component in _fold_path(pattern).split("/"):
+            if component == "**":
+                offsets = set(range(min(offsets), len(parts) + 1))
+            else:
+                offsets = {
+                    offset + 1 for offset in offsets if offset < len(parts)
+                    and (parts[offset] == component or fnmatchcase(parts[offset], component))
+                }
+            if not offsets:
+                break
+        if len(parts) in offsets:
+            return True
+    return False
+
+
+def _parse_lock(match: re.Match[str]) -> SubagentLock:
+    if match["lead"]:
+        branch = parse_branch_ref(_lock_path(match["branch"]))
+        repo = _lock_path(match["lead_repo"])
+        if (
+            not branch.startswith("refs/heads/feat/") or not os.path.isabs(repo)
+            or "\x00" in repo or any(path == path.parent for path in map(Path, path_forms(repo)))
+        ):
+            raise ValueError("Invalid squad lead lock")
+        protect = normalize_protected_globs(_lock_path(match["protect"]).split(",")) if match["protect"] else ()
+        return SubagentLock("squad_lead", repo=repo, branch=branch.removeprefix("refs/heads/"), protect=protect)
+    wt = _lock_path(match["wt"])
+    repo = _lock_path(match["repo"]) if match["repo"] else ""
+    parse_slice_id(match["task"])
+    if (
+        os.path.isabs(wt) and os.path.realpath(wt) != os.path.sep
+        and (not repo or os.path.isabs(repo)) and "\x00" not in wt + repo
+    ):
+        return SubagentLock(cast(SubagentRole, match["role"]), match["task"], wt, repo)
+    raise ValueError("Invalid worktree lock")
+
+
 def _identity_from_input(text: str, *, user_input: bool) -> SessionIdentity | None:
     text = text.lstrip()
     marker = text.startswith("[SUBAGENT_LOCK") or _ENVELOPE.match(text)
@@ -76,17 +140,9 @@ def _identity_from_input(text: str, *, user_input: bool) -> SessionIdentity | No
         content = _CONTENT.search(text) if not text.startswith("[SUBAGENT_LOCK") else None
         match = _LOCK.match(text, content.end() if content else 0)
         if match:
-            wt = _lock_path(match["wt"])
-            repo = _lock_path(match["repo"]) if match["repo"] else ""
             try:
-                parse_slice_id(match["task"])
-                if (
-                    os.path.isabs(wt) and os.path.realpath(wt) != os.path.sep
-                    and (not repo or os.path.isabs(repo)) and "\x00" not in wt + repo
-                ):
-                    lock = SubagentLock(cast(SubagentRole, match["role"]), match["task"], wt, repo)
-                    return SessionIdentity("locked", lock)
-            except (BbxError, OSError, ValueError):
+                return SessionIdentity("locked", _parse_lock(match))
+            except (BbxError, OSError, RuntimeError, ValueError):
                 pass
         return SessionIdentity("untrusted", reason="Subagent message lacks a valid lock.")
     if (
@@ -189,6 +245,38 @@ def contained(raw: str, root: str) -> bool:
     )
 
 
+def touches_protected_globs(raw: str, root: str, patterns: tuple[str, ...]) -> bool:
+    if not patterns:
+        return False
+    nominal, real = os.path.abspath(root), os.path.realpath(root)
+    return any(
+        matches_protected_globs(os.path.relpath(path, base), patterns)
+        for path in path_forms(raw) | _parent_hops(raw) | _link_hops(raw, within_root=nominal)
+        for base in (nominal, real) if within(path, base)
+    )
+
+
+def mutation_descendants(raw: str) -> Iterator[str]:
+    """Yield existing descendant paths without following directory links below the target."""
+    try:
+        entries = os.scandir(raw)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    with entries:
+        for entry in entries:
+            yield entry.path
+            if entry.is_dir(follow_symlinks=False):
+                yield from mutation_descendants(entry.path)
+
+
+def touches_named_slice(raw: str) -> bool:
+    return any(
+        part.casefold().startswith("wt-")
+        for path in path_forms(raw) | _parent_hops(raw) | _link_hops(raw)
+        for part in Path(path).parts
+    )
+
+
 def worker_seatbelt_denied_paths(config_dir: Path | None = None, *, home: Path | None = None) -> frozenset[str]:
     home = Path.home() if home is None else home
     paths = (*CREDENTIAL_ROOTS, *CODEX_SENSITIVE_PATHS, *_WORKER_ROOTS)
@@ -234,15 +322,18 @@ class ProtectedPaths:
     protect_slice_worktrees: bool = False
 
     @classmethod
-    def for_host(cls, home: Path, *, coordinator: bool) -> ProtectedPaths:
+    def for_host(
+        cls, home: Path, *, coordinator: bool, protect_slice_worktrees: bool | None = None,
+    ) -> ProtectedPaths:
+        protect_slices = coordinator if protect_slice_worktrees is None else protect_slice_worktrees
         if coordinator:
             roots = frozenset(
                 form for path in (*CREDENTIAL_ROOTS, *CODEX_SENSITIVE_PATHS)
                 for form in path_forms(expand_path(path, home))
             )
-            return cls(home, roots, protect_slice_worktrees=True)
+            return cls(home, roots, protect_slice_worktrees=protect_slices)
         roots = worker_seatbelt_denied_paths(home=home)
-        return cls(home, roots, readonly_roots=worker_readonly_paths(home))
+        return cls(home, roots, readonly_roots=worker_readonly_paths(home), protect_slice_worktrees=protect_slices)
 
     def is_readonly_allowed(self, raw: str) -> bool:
         return any(contained(expand_path(raw, self.home), root) for root in self.readonly_roots)
