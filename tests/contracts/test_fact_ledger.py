@@ -2,13 +2,17 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
+from shlex import quote
 import stat
 from tempfile import TemporaryDirectory
 from threading import Barrier
 import unittest
 
+from assembly.container import build_runtime
+from assembly.runtime_hook import main as hook_main
 from boxes.fact_ledger import FactLedger, to_outbound_allowlist_record
 from contracts.ledger_contract import FactEventInput, FactLedgerPort
 
@@ -251,6 +255,75 @@ class FactLedgerTests(unittest.TestCase):
         self.assertEqual(self.ledger.read_local_session_pointers(since_cursor=cur2), ((), cur2))
         filtered, _ = self.ledger.read_local_session_pointers(repo_hash=all_ptrs[0].repo_hash)
         self.assertEqual([p.event_id for p in filtered], [e1, e3])
+
+    def test_stop_and_merge_main_hooks_emit_normalized_session_pointers(self) -> None:
+        root = self.root.parent.resolve()
+        real_repo = root / "real-repo"
+        real_repo.mkdir()
+        link_repo = root / "symlink-repo"
+        link_repo.symlink_to(real_repo, target_is_directory=True)
+        repo_hash = "repo_" + hashlib.sha256(str(real_repo).encode("utf-8", "surrogatepass")).hexdigest()[:12]
+        brain_dir = root / "brain" / "conv-plan-01"
+        logs_dir = brain_dir / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        transcript = logs_dir / "transcript.jsonl"
+        transcript.write_text('{"step_index":0,"type":"USER_INPUT","content":"hello"}\n', encoding="utf-8")
+
+        runtime = build_runtime(config_dir=root / "config", log_dir=self.root)
+        stop_payload = {
+            "conversationId": "conv-plan-01",
+            "workspacePaths": [str(link_repo)],
+            "transcriptPath": str(transcript),
+        }
+        (brain_dir / "task.md").write_text("# Task\n", encoding="utf-8")
+        (brain_dir / "walkthrough.md").write_text("# Walkthrough\n", encoding="utf-8")
+        rc = hook_main(
+            ["--event", "Stop"],
+            stdin_text=json.dumps({
+                **stop_payload, "artifactDirectoryPath": str(brain_dir), "lastUserInput": "fix typo",
+            }),
+            container=runtime,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.ledger.read_local_session_pointers()[0], ())
+
+        (brain_dir / "implementation_plan.md").write_text("# Plan\n", encoding="utf-8")
+        for _ in range(2):
+            rc = hook_main(
+                ["--event", "Stop"],
+                stdin_text=json.dumps({**stop_payload, "lastUserInput": "looks good"}),
+                container=runtime,
+            )
+            self.assertEqual(rc, 0)
+        (stop_pointer,), cursor = self.ledger.read_local_session_pointers()
+        self.assertEqual(stop_pointer.repo_hash, repo_hash)
+
+        cli_event = self.ledger.append_event(
+            FactEventInput("worktree_occ", "merge_main", 0, workspace=str(real_repo), repo=str(real_repo))
+        )
+        rc = hook_main(
+            ["--event", "PostToolUse"],
+            stdin_text=json.dumps({
+                **stop_payload,
+                "conversationId": "conv-merge-02",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": f"bbx merge-main {quote(str(link_repo))} feat/x {'a' * 40}"},
+                },
+                "toolResult": {"output": json.dumps({"ok": True, "preflight_event_id": str(cli_event)})},
+            }),
+            container=runtime,
+        )
+        self.assertEqual(rc, 0)
+
+        (merge_pointer,), _ = self.ledger.read_local_session_pointers(repo_hash=repo_hash, since_cursor=cursor)
+        self.assertEqual((stop_pointer.action, stop_pointer.conversation_id), ("stop_check", "conv-plan-01"))
+        self.assertEqual((merge_pointer.action, merge_pointer.conversation_id), ("merge_main", "conv-merge-02"))
+        for pointer in (stop_pointer, merge_pointer):
+            self.assertEqual(pointer.repo, str(real_repo))
+            self.assertEqual(pointer.workspace, str(real_repo))
+            self.assertEqual(pointer.artifact_dir, str(brain_dir))
+            self.assertEqual(pointer.transcript_path, str(transcript))
 
     def test_current_tail_cursor_and_local_anomaly_events_with_incomplete_tail(self):
         ws_a = "/workspace/repo-a"

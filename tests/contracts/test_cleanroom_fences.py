@@ -69,10 +69,6 @@ class CleanroomFenceTests(unittest.TestCase):
             )
             (root / "boxes/beta/other.py").write_text("FLAG = '--backend'\n", encoding="utf-8")
             (root / "boxes/conductor/bad.py").write_text("X = 1\n", encoding="utf-8")
-            (root / "boxes/posthoc_steward").mkdir(parents=True)
-            (root / "boxes/posthoc_steward/mod.py").write_text("Z = 1\n", encoding="utf-8")
-            (root / "assembly/main.py").write_text("import sys\nfrom boxes.posthoc_steward import mod\n", encoding="utf-8")
-            (root / "assembly/steward_cli.py").write_text("from boxes.posthoc_steward import mod\n", encoding="utf-8")
 
             boundary_issues = check_box_boundaries.scan_repository(root)
             messages = "\n".join(item.invariant for item in boundary_issues)
@@ -80,9 +76,6 @@ class CleanroomFenceTests(unittest.TestCase):
             self.assertIn("contracts/ cannot import 'boxes.alpha'", messages)
             self.assertIn("box 'alpha' cannot import 'boxes.beta'", messages)
             self.assertIn("legacy --backend flag is forbidden", messages)
-            self.assertIn("post-hoc box 'boxes.posthoc_steward' must stay decoupled", messages)
-            offending_files = {item.file for item in boundary_issues if "posthoc_steward" in item.invariant}
-            self.assertEqual(offending_files, {"assembly/main.py"})
 
             ssot_issues = list(
                 check_guard_ssot.findings("boxes/alpha/impl.py", (root / "boxes/alpha/impl.py").read_text())
@@ -92,6 +85,31 @@ class CleanroomFenceTests(unittest.TestCase):
                 check_no_test_backdoors.findings("boxes/alpha/impl.py", (root / "boxes/alpha/impl.py").read_text())
             )
             self.assertEqual(len(backdoor_issues), 1)
+
+    def test_retired_imports_are_forbidden_across_repository(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cases = (
+                ("assembly/build_release.py", "from boxes import posthoc_steward", "boxes.posthoc_steward"),
+                ("assembly/steward_cli.py", "import boxes.arch_atlas.engine", "boxes.arch_atlas.engine"),
+                ("assembly/main.py", "from . import steward_cli", "assembly.steward_cli"),
+                ("contracts/__init__.py", "from . import atlas_contract", "contracts.atlas_contract"),
+                ("boxes/arch_atlas/client.py", "import boxes.arch_atlas", "boxes.arch_atlas"),
+                ("scripts/tool.py", "from contracts import atlas_contract as atlas", "contracts.atlas_contract"),
+                ("tests/test_tool.py", "from assembly.steward_cli import main", "assembly.steward_cli"),
+                ("tool.py", "from boxes.posthoc_steward import cli", "boxes.posthoc_steward"),
+                ("hooks/check", "#!/usr/bin/env python3\nimport boxes.arch_atlas", "boxes.arch_atlas"),
+            )
+            (root / "vocab").mkdir()
+            for relative, source, _ in cases:
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(source + "\n", encoding="utf-8")
+            issues = check_box_boundaries.scan_repository(root)
+            self.assertCountEqual(
+                [(item.file, item.invariant) for item in issues],
+                [(relative, f"forbidden retired import {module!r}") for relative, _, module in cases],
+            )
 
 
 if __name__ == "__main__":

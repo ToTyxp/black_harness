@@ -118,7 +118,7 @@ def _drain_under_launch_lock(cfg_dir: Path, swap_fn: Any) -> None:
         os.close(fd)
 
 
-def _run_smoke_checks(plugins_dir: Path, cfg_dir: Path, releases_dir: Path) -> None:
+def _run_smoke_checks(plugins_dir: Path, cfg_dir: Path) -> None:
     smoke_base = os.environ.get("BBX_SMOKE_TMPDIR") or None
     with TemporaryDirectory(prefix="bbx-smoke-logs-", dir=smoke_base) as smoke_logs:
         env = dict(os.environ)
@@ -152,15 +152,6 @@ def _run_smoke_checks(plugins_dir: Path, cfg_dir: Path, releases_dir: Path) -> N
             if (initialized.get("id") != 1 or initialized["result"]["serverInfo"]["name"] != "bbx"
                     or listed.get("id") != 2 or len(listed["result"]["tools"]) != 8):
                 raise RuntimeError("BBX MCP handshake smoke check failed")
-
-        steward_bin = releases_dir / "current" / "bbx-steward" / "bin" / "bbx-steward"
-        if steward_bin.is_file():
-            subprocess.run(
-                [sys.executable, "-B", str(steward_bin), "--state-dir", smoke_logs, "status"],
-                env=env,
-                check=True,
-                capture_output=True,
-            )
 
 
 def main(argv: list[str]) -> int:
@@ -212,7 +203,7 @@ def main(argv: list[str]) -> int:
         else:
             oid = str(parse_commit_oid(target_sha, phase="rollback"))
             snap_dir = releases_dir / oid
-            validate_release_snapshot(snap_dir, allow_legacy_three_bundle=True)
+            validate_release_snapshot(snap_dir, allow_legacy_steward=True)
     except Exception as exc:
         print(f"Release preparation failed: {exc}", file=sys.stderr)
         return 1
@@ -233,11 +224,11 @@ def main(argv: list[str]) -> int:
     try:
         _drain_under_launch_lock(cfg_dir, _swap_pointers)
         swapped = True
-        # If rolling back to an early 3-bundle V10 snapshot lacking bbx-steward, retire steward plist.
+        # Unload the retired steward when switching to a three-bundle snapshot.
         if not (snap_dir / "bbx-steward" / "bin" / "bbx-steward").is_file():
             _unload_launchctl(steward_plist_path, skip_launchctl=args.skip_launchctl)
             steward_plist_path.unlink(missing_ok=True)
-        _run_smoke_checks(plugins_dir, cfg_dir, releases_dir)
+        _run_smoke_checks(plugins_dir, cfg_dir)
     except Exception as exc:
         if swapped:
             _restore_host_state(
