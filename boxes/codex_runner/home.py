@@ -161,9 +161,25 @@ def _load_native_defaults(source: Path) -> dict[str, object]:
     return {}
 
 
+def _effective_native_value(home: Path, key: str) -> object:
+    native = _load_native_defaults(home)
+    profile = native.get("profile")
+    profiles = native.get("profiles")
+    if isinstance(profile, str) and isinstance(profiles, dict):
+        selected = profiles.get(profile)
+        if isinstance(selected, dict) and key in selected:
+            return selected[key]
+    return native.get(key)
+
+
 def inherited_effort(home: Path) -> str | None:
-    effort = _load_native_defaults(home).get("model_reasoning_effort")
+    effort = _effective_native_value(home, "model_reasoning_effort")
     return effort if isinstance(effort, str) and effort in VALID_REASONING_EFFORTS else None
+
+
+def inherited_model(home: Path) -> str | None:
+    model = _effective_native_value(home, "model")
+    return model.strip() if isinstance(model, str) and model.strip() else None
 
 
 def _covers_any(candidate: Path, targets: tuple[Path, ...]) -> bool:

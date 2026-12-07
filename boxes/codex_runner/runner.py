@@ -14,7 +14,7 @@ import time
 from contracts.guard_contract import RpcApprovalRequest
 from contracts.runner_contract import (
     ApprovalHandler, CancelCheck, PoolLiveSnapshot, ProbeSnapshot, SeatbeltDenyLookup, TurnRequest, TurnResult,
-    WORKER_RECEIPT_SCHEMA,
+    VALID_SERVICE_TIERS, WORKER_RECEIPT_SCHEMA,
 )
 from vocab.errors import BbxError
 
@@ -235,6 +235,10 @@ def _request(req: TurnRequest) -> dict:
         raise ValueError("Invalid Codex model override")
     if req.effort is not None and (not isinstance(req.effort, str) or not req.effort.strip()):
         raise ValueError("Invalid Codex reasoning effort override")
+    if req.service_tier is not None and (
+        not isinstance(req.service_tier, str) or req.service_tier.strip().lower() not in VALID_SERVICE_TIERS
+    ):
+        raise ValueError("Invalid Codex service tier override")
     timeout = req.timeout_sec
     if (timeout is not None
             and (type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0)):
@@ -248,6 +252,7 @@ def _request(req: TurnRequest) -> dict:
         "cwd": str(cwd), "repo": str(repo), "prompt": req.prompt, "sandbox": req.sandbox,
         "model": req.model.strip() if req.model else None,
         "effort": req.effort.strip() if req.effort else None,
+        "service_tier": req.service_tier.strip().lower() if req.service_tier else None,
         "instructions": req.instructions, "session_id": req.session_id,
         "multi_agent": bool(req.multi_agent), "timeout_sec": timeout,
         "output_schema": dict(req.output_schema) if req.output_schema is not None else None,

@@ -1,21 +1,86 @@
 """One routed app-server turn and its in-memory telemetry."""
 
 import asyncio
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
 import time
 
 from contracts.runner_contract import (
-    DEFAULT_TURN_TIMEOUT_SEC, MAX_CONSECUTIVE_APPROVAL_DENIALS, MAX_CONSECUTIVE_CMD_FAILURES, VALID_TOOL_KINDS,
+    DEFAULT_SERVICE_TIER_PREFERENCE, DEFAULT_TURN_TIMEOUT_SEC, MAX_CONSECUTIVE_APPROVAL_DENIALS,
+    MAX_CONSECUTIVE_CMD_FAILURES, VALID_TOOL_KINDS,
 )
 
-from .app_server import AppServer, RpcError, TurnRoute, thread_id, turn_id
+from .app_server import AppServer, RpcError, RpcRejected, TurnRoute, thread_id, turn_id
 from .wire import APPROVAL_METHODS
 
 
 DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS = "Follow the task instructions and report the outcome accurately."
 DETACH_TIMEOUT_SEC = 2.0
 NON_TOOL_ITEMS = {"agentMessage", "userMessage", "reasoning", "plan", "enteredReviewMode", "exitedReviewMode"}
+_TIER_FAILURE_HINTS = (
+    "unsupported", "invalid", "unavailable", "not available", "not supported", "unknown",
+    "denied", "disallowed", "disabled", "not enabled", "not allowed", "does not support",
+)
+
+
+def normalize_service_tier(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return None
+    return {
+        "priority": "fast",
+        "fast": "fast",
+        "ultrafast": "ultrafast",
+        "flex": "flex",
+        "default": "default",
+        "standard": "default",
+    }.get(cleaned, "unknown")
+
+
+def resolve_service_tier_candidates(
+    explicit_tier: str | None,
+    model: str | None,
+    model_tiers: Mapping[str, frozenset[str]],
+    unsupported_tiers: Mapping[str, set[str]],
+    preference: tuple[str, ...] = DEFAULT_SERVICE_TIER_PREFERENCE,
+) -> tuple[str, ...]:
+    """Resolve ordered serviceTier candidates, preferring ultrafast and degrading to fast."""
+    if explicit_tier:
+        return (explicit_tier,)
+    candidates = list(preference)
+    if model and (supported := model_tiers.get(model)):
+        effective = set(supported)
+        if "priority" in effective:
+            effective.add("fast")
+        candidates = [tier for tier in candidates if tier in effective]
+        if not candidates:
+            return ()
+    blocked = unsupported_tiers.get(model or "", set())
+    return tuple(tier for tier in candidates if tier not in blocked)
+
+
+def should_fallback_service_tier(detail: str, current_tier: str | None, remaining_tiers: tuple[str, ...]) -> bool:
+    """Return whether a failed ultrafast request should deterministically fall back to the next tier."""
+    if current_tier != "ultrafast" or not remaining_tiers:
+        return False
+    lowered = detail.lower()
+    if any(token in lowered for token in ("ultrafast", "service_tier", "servicetier", "service tier")):
+        return True
+    return "tier" in lowered and any(hint in lowered for hint in _TIER_FAILURE_HINTS)
+
+
+def was_service_tier_silently_dropped(
+    response: Mapping[str, object],
+    requested_tier: str | None,
+    remaining_tiers: tuple[str, ...],
+) -> bool:
+    """Return whether thread/start or thread/resume silently dropped ultrafast to standard/null."""
+    if requested_tier != "ultrafast" or not remaining_tiers or "serviceTier" not in response:
+        return False
+    return normalize_service_tier(response.get("serviceTier")) in (None, "default")
 
 
 def _usage_counts(values: dict) -> tuple[int, int, int]:
@@ -26,12 +91,14 @@ def _usage_counts(values: dict) -> tuple[int, int, int]:
 
 
 class TurnUsage:
-    def __init__(self, effort: str | None, children: set[str]) -> None:
+    def __init__(self, effort: str | None, children: set[str], requested_tier: str | None = None) -> None:
         self.input_tokens = self.cached_input_tokens = self.output_tokens = 0
         self.started = time.monotonic()
         self.last_updated = 0.0
         self.totals = {}
         self.effort = effort
+        self.requested_tier = requested_tier
+        self.resolved_tier: str | None = None
         self.children = children
         self.last_tool_kind = "none"
         self.steps = set()
@@ -74,7 +141,7 @@ class TurnUsage:
 
     def snapshot(self) -> dict:
         elapsed = max(time.monotonic() - self.started, 0.0)
-        return {
+        data = {
             "input_tokens": self.input_tokens,
             "cached_input_tokens": self.cached_input_tokens,
             "output_tokens": self.output_tokens,
@@ -98,9 +165,14 @@ class TurnUsage:
             "approval_red": self.approval_red,
             "effort": self.effort,
         }
+        if self.requested_tier is not None:
+            data["requested_tier"] = self.requested_tier
+        if self.resolved_tier is not None:
+            data["resolved_tier"] = self.resolved_tier
+        return data
 
 
-def _thread_params(request: dict) -> dict:
+def _thread_params(request: dict, service_tier: str | None = None) -> dict:
     config = {"features": {"multi_agent": request["sandbox"] != "worktree" and bool(request.get("multi_agent", False))}}
     if request.get("effort"):
         config["model_reasoning_effort"] = request["effort"]
@@ -117,26 +189,79 @@ def _thread_params(request: dict) -> dict:
         params["sandbox"] = "danger-full-access"
     if request.get("model"):
         params["model"] = request["model"]
+    if service_tier:
+        params["serviceTier"] = service_tier
     params["config"] = config
     return params
 
 
 class Turn:
-    def __init__(self, rpc: AppServer, request: dict, approve, stop_pool, default_effort: str | None = None) -> None:
+    def __init__(
+        self,
+        rpc: AppServer,
+        request: dict,
+        approve,
+        stop_pool,
+        default_effort: str | None = None,
+        *,
+        tier_candidates: tuple[str, ...] = DEFAULT_SERVICE_TIER_PREFERENCE,
+        model_key: str = "",
+        record_unsupported_tier: Callable[[str, str], None] | None = None,
+    ) -> None:
         self.rpc = rpc
         self.request = request
         self.approve = approve
         self.stop_pool = stop_pool
+        self.tier_candidates = tuple(tier_candidates)
+        self.model_key = model_key
+        self.resolved_model: str | None = None
+        self.record_unsupported_tier = record_unsupported_tier
         self.route = TurnRoute()
         self.sid = request["session_id"]
         self.turn_id = None
         self.start_call = None
-        self.usage = TurnUsage(request.get("effort") or default_effort, self.route.children)
+        initial_tier = self.tier_candidates[0] if self.tier_candidates else None
+        self.usage = TurnUsage(request.get("effort") or default_effort, self.route.children, requested_tier=initial_tier)
         self.command_failures = self.approval_denials = 0
         self.last_failed_command = None
         self.completed_commands = set()
         self.deltas = {}
         self.final = ""
+
+    def _mark_tier_unsupported(self, tier: str) -> None:
+        if self.record_unsupported_tier is None:
+            return
+        self.record_unsupported_tier(self.model_key, tier)
+        if self.resolved_model and self.resolved_model != self.model_key:
+            self.record_unsupported_tier(self.resolved_model, tier)
+
+    def _turn_start_params(self, service_tier: str | None) -> dict:
+        params = {
+            "threadId": self.sid,
+            "input": [{"type": "text", "text": self.request["prompt"]}],
+        }
+        if self.request.get("effort"):
+            params["effort"] = self.request["effort"]
+        if service_tier:
+            params["serviceTier"] = service_tier
+        if self.request["output_schema"] is not None:
+            params["outputSchema"] = self.request["output_schema"]
+        return params
+
+    async def _start_and_run_turn(self, service_tier: str | None, deadline: float) -> dict:
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        self.usage.requested_tier = service_tier
+        self.turn_id = None
+        # A late start reply can still identify a turn that detach needs to interrupt.
+        self.start_call = asyncio.create_task(
+            self.rpc.call("turn/start", self._turn_start_params(service_tier), timeout=None)
+        )
+        response = await asyncio.shield(self.start_call)
+        self.turn_id = turn_id(response)
+        if self.turn_id is None:
+            raise RpcError("Codex app-server returned an invalid turn ID")
+        return await self.events(deadline)
 
     def snapshot(self) -> dict:
         return {"session_id": self.sid, "turn_id": self.turn_id, **self.usage.snapshot()}
@@ -157,24 +282,52 @@ class Turn:
             return self.result(74, "session_busy")
         try:
             async with asyncio.timeout(deadline - time.monotonic()):
-                await self.open_thread(_thread_params(self.request))
-                params = {
-                    "threadId": self.sid,
-                    "input": [{"type": "text", "text": self.request["prompt"]}],
-                }
-                if self.request.get("effort"):
-                    params["effort"] = self.request["effort"]
-                if self.request["output_schema"] is not None:
-                    params["outputSchema"] = self.request["output_schema"]
-                if time.monotonic() >= deadline:
-                    raise TimeoutError
-                # A late start reply can still identify a turn that detach needs to interrupt.
-                self.start_call = asyncio.create_task(self.rpc.call("turn/start", params, timeout=None))
-                response = await asyncio.shield(self.start_call)
-                self.turn_id = turn_id(response)
-                if self.turn_id is None:
-                    raise RpcError("Codex app-server returned an invalid turn ID")
-                return await self.events(deadline)
+                candidates = self.tier_candidates
+                index = 0
+                while True:
+                    current_tier = candidates[index] if index < len(candidates) else None
+                    remaining = candidates[index + 1:] if index < len(candidates) else ()
+                    self.usage.requested_tier = current_tier
+                    try:
+                        thread_response = await self.open_thread(_thread_params(self.request, current_tier))
+                        if was_service_tier_silently_dropped(thread_response, current_tier, remaining):
+                            self._mark_tier_unsupported(current_tier)
+                            self.usage.resolved_tier = None
+                            index += 1
+                        break
+                    except RpcRejected as exc:
+                        if current_tier and should_fallback_service_tier(str(exc), current_tier, remaining):
+                            self._mark_tier_unsupported(current_tier)
+                            index += 1
+                            continue
+                        raise
+
+                while True:
+                    current_tier = candidates[index] if index < len(candidates) else None
+                    remaining = candidates[index + 1:] if index < len(candidates) else ()
+                    try:
+                        outcome = await self._start_and_run_turn(current_tier, deadline)
+                    except RpcRejected as exc:
+                        if current_tier and should_fallback_service_tier(str(exc), current_tier, remaining):
+                            self._mark_tier_unsupported(current_tier)
+                            self.usage.resolved_tier = None
+                            index += 1
+                            continue
+                        raise
+                    if (
+                        outcome["status"] != 0
+                        and outcome["reason"] == "turn_failed"
+                        and not self.usage.steps
+                        and not self.final
+                        and current_tier
+                        and should_fallback_service_tier(outcome["detail"], current_tier, remaining)
+                    ):
+                        self._mark_tier_unsupported(current_tier)
+                        self.usage.resolved_tier = None
+                        self.deltas.clear()
+                        index += 1
+                        continue
+                    return outcome
         except TimeoutError:
             return self.result(124, "turn_timeout")
         except OSError as exc:
@@ -182,12 +335,16 @@ class Turn:
         except (KeyError, TypeError, ValueError) as exc:
             return self.result(75, "app_server_protocol_error", str(exc))
 
-    async def open_thread(self, params: dict) -> None:
+    async def open_thread(self, params: dict) -> dict:
         method = "thread/start"
         if self.sid:
             method = "thread/resume"
             params.update(threadId=self.sid, excludeTurns=True)
         response = await self.rpc.call(method, params, timeout=None)
+        if isinstance(model := response.get("model"), str) and model.strip():
+            self.resolved_model = model.strip()
+        if (resolved := normalize_service_tier(response.get("serviceTier"))) is not None:
+            self.usage.resolved_tier = resolved
         thread = response["thread"]
         sid = thread["id"]
         if not isinstance(sid, str) or not sid or (self.sid and self.sid != sid):
@@ -197,6 +354,7 @@ class Turn:
         if self.rpc.routes.setdefault(sid, self.route) is not self.route:
             raise RpcError("Codex returned a session that is already running")
         self.sid = sid
+        return response
 
     async def events(self, deadline: float) -> dict:
         while (message := await self.route.queue.get()) is not None:
@@ -231,6 +389,9 @@ class Turn:
                 key = (sid, turn_id(params))
                 notices = self.usage.compaction_notices
                 notices[key] = notices.get(key, 0) + 1
+            elif matches and method == "thread/settings/updated":
+                if (resolved := normalize_service_tier(params.get("serviceTier"))) is not None:
+                    self.usage.resolved_tier = resolved
             elif matches and method == "turn/completed":
                 completed = params.get("turn")
                 if isinstance(completed, dict) and completed.get("id") == self.turn_id:

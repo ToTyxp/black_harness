@@ -12,15 +12,55 @@ import signal
 import sys
 import time
 
-from .app_server import AppServer
-from .home import inherited_effort, prepare_home, proxy_digest, write_private
+from .app_server import AppServer, RpcError
+from .home import inherited_effort, inherited_model, prepare_home, proxy_digest, write_private
 from .transport import SOCKET_NAME, new_socket_path, remove_socket
-from .turn import Turn
+from .turn import Turn, resolve_service_tier_candidates
 from .wire import MESSAGE_LIMIT, STATE, PoolProtocolError, approval_payload, decode, encode, read_state
 
 
 SessionHandler = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
 PoolListener = Callable[[SessionHandler], AbstractAsyncContextManager[dict[str, str]]]
+MODEL_CATALOG_TIMEOUT_SEC = 5.0
+MODEL_CATALOG_MAX_PAGES = 5
+
+
+def parse_model_catalog(entries: object) -> tuple[dict[str, frozenset[str]], str | None]:
+    tiers_by_model: dict[str, frozenset[str]] = {}
+    default_model: str | None = None
+    if not isinstance(entries, list):
+        return tiers_by_model, default_model
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        names = tuple(
+            name.strip()
+            for key in ("model", "id")
+            if isinstance(name := entry.get(key), str) and name.strip()
+        )
+        if not names:
+            continue
+        if entry.get("isDefault") is True and default_model is None:
+            default_model = names[0]
+        supported: set[str] = set()
+        raw_tiers = entry.get("serviceTiers")
+        if isinstance(raw_tiers, list):
+            for item in raw_tiers:
+                if isinstance(item, dict) and isinstance(tid := item.get("id"), str) and tid.strip():
+                    supported.add(tid.strip().lower())
+        raw_additional = entry.get("additionalSpeedTiers")
+        if isinstance(raw_additional, list):
+            for item in raw_additional:
+                if isinstance(item, str) and item.strip():
+                    supported.add(item.strip().lower())
+        raw_default = entry.get("defaultServiceTier")
+        if isinstance(raw_default, str) and raw_default.strip():
+            supported.add(raw_default.strip().lower())
+        if supported:
+            frozen = frozenset(supported)
+            for name in names:
+                tiers_by_model[name] = frozen
+    return tiers_by_model, default_model
 
 
 class TurnConnection:
@@ -70,6 +110,10 @@ class Pool:
         self.denied_paths = tuple(denied_paths)
         self.app = AppServer()
         self.default_effort = None
+        self.default_model = None
+        self.catalog_default_model = None
+        self.model_tiers: dict[str, frozenset[str]] = {}
+        self.unsupported_tiers: dict[str, set[str]] = {}
         self.turns = set()
         self.recent = {}
         self.token = secrets.token_urlsafe(32)
@@ -113,11 +157,56 @@ class Pool:
             with suppress(OSError):
                 await writer.wait_closed()
 
+    def _record_unsupported_tier(self, model_key: str, tier: str) -> None:
+        self.unsupported_tiers.setdefault(model_key, set()).add(tier)
+
+    async def _refresh_model_catalog(self) -> None:
+        cursor = None
+        merged: dict[str, frozenset[str]] = {}
+        default_model = None
+        for _ in range(MODEL_CATALOG_MAX_PAGES):
+            params: dict[str, object] = {"includeHidden": True, "limit": 100}
+            if cursor:
+                params["cursor"] = cursor
+            try:
+                response = await self.app.call("model/list", params, timeout=MODEL_CATALOG_TIMEOUT_SEC)
+            except (RpcError, TimeoutError, OSError):
+                break
+            page_tiers, page_default = parse_model_catalog(response.get("data"))
+            merged.update(page_tiers)
+            if default_model is None and page_default is not None:
+                default_model = page_default
+            next_cursor = response.get("nextCursor")
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
+                break
+            cursor = next_cursor
+        if merged:
+            self.model_tiers = merged
+        if default_model is not None:
+            self.catalog_default_model = default_model
+
     async def run_turn(self, request: dict, connection: TurnConnection) -> None:
         if self.stopping or request.get("identity") != self.identity:
             await connection.send({"status": 75, "reason": "pool_draining"})
             return
-        turn = Turn(self.app, request["turn"], connection.approve, self.stop, self.default_effort)
+        turn_request = request["turn"]
+        effective_model = turn_request.get("model") or self.default_model or self.catalog_default_model
+        tier_candidates = resolve_service_tier_candidates(
+            turn_request.get("service_tier"),
+            effective_model,
+            self.model_tiers,
+            self.unsupported_tiers,
+        )
+        turn = Turn(
+            self.app,
+            turn_request,
+            connection.approve,
+            self.stop,
+            self.default_effort,
+            tier_candidates=tier_candidates,
+            model_key=effective_model or "",
+            record_unsupported_tier=self._record_unsupported_tier,
+        )
         self.turns.add(turn)
         task = asyncio.create_task(turn.run())
         replies = asyncio.create_task(connection.receive())
@@ -151,7 +240,9 @@ class Pool:
         try:
             home = prepare_home(self.config, self.proxy, self.denied_paths, codex_bin=self.identity.get("codex"))
             self.default_effort = inherited_effort(home)
+            self.default_model = inherited_model(home)
             await self.app.start(self.identity["codex"], home, self.proxy)
+            await self._refresh_model_catalog()
             async with listen(self.session) as address:
                 write_private(state_path, encode({**address, "token": self.token}))
                 while True:

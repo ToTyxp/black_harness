@@ -19,8 +19,12 @@ import unittest
 from unittest.mock import patch
 
 from boxes.codex_runner import CodexRunner, DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS
-from boxes.codex_runner.daemon import Pool, SessionHandler
-from boxes.codex_runner.home import inherited_effort, prepare_home
+from boxes.codex_runner.daemon import Pool, SessionHandler, parse_model_catalog
+from boxes.codex_runner.home import inherited_effort, inherited_model, prepare_home
+from boxes.codex_runner.turn import (
+    normalize_service_tier, resolve_service_tier_candidates, should_fallback_service_tier,
+    was_service_tier_silently_dropped,
+)
 from boxes.codex_runner.transport import LineReader, control, new_socket_path, remove_socket
 from boxes.codex_runner.wire import MESSAGE_LIMIT, PoolProtocolError, encode, read_state
 from contracts.guard_contract import RpcApprovalDecision
@@ -67,6 +71,13 @@ for line in sys.stdin:
     if method in ("initialize", "thread/unsubscribe"):
         record(method, **params)
         send(id=request_id, result={})
+    elif method == "model/list":
+        record(method, **params)
+        catalog = os.environ.get("FAKE_CODEX_MODELS_JSON")
+        if catalog:
+            send(id=request_id, result={"data": json.loads(catalog), "nextCursor": None})
+        else:
+            send(id=request_id, error={"code": -32601, "message": "Unknown method"})
     elif method == "turn/interrupt":
         record(method, **params)
         group = interrupt_groups.pop(params["turnId"], None)
@@ -81,6 +92,9 @@ for line in sys.stdin:
     elif method in ("thread/start", "thread/resume"):
         sid = params["threadId"] if method == "thread/resume" else f"session-{next(ids)}"
         record(method, **params)
+        if params.get("serviceTier") == "ultrafast" and params.get("model") == "reject-thread-ultrafast":
+            send(id=request_id, error={"code": -32602, "message": "service_tier ultrafast is not supported for this model"})
+            continue
         if Path(params["cwd"]).name == "stall-open":
             continue
         if Path(params["cwd"]).name == "slow-open":
@@ -88,19 +102,42 @@ for line in sys.stdin:
         broken_pipe = Path(params["cwd"]).name == "broken-pipe"
         if broken_pipe:
             os.close(sys.stdin.fileno())
-        send(id=request_id, result={"thread": {"id": sid, "cwd": params["cwd"]}})
+        tier_reply = "priority" if params.get("serviceTier") == "fast" else params.get("serviceTier")
+        result_payload = {"thread": {"id": sid, "cwd": params["cwd"]}}
+        if params.get("model"):
+            result_payload["model"] = params["model"]
+        if params.get("model") == "silent-drop-ultrafast" and params.get("serviceTier") == "ultrafast":
+            result_payload["serviceTier"] = None
+        elif tier_reply:
+            result_payload["serviceTier"] = tier_reply
+        send(id=request_id, result=result_payload)
         if broken_pipe:
             time.sleep(5)
     elif method == "turn/start":
         sid, turn = params["threadId"], f"turn-{next(ids)}"
         prompt = params["input"][0]["text"]
         record(method, turnId=turn, **params)
+        if params.get("serviceTier") == "ultrafast" and prompt == "Reject turn start ultrafast":
+            send(id=request_id, error={"code": -32602, "message": "Invalid serviceTier: ultrafast unavailable"})
+            continue
         if prompt == "Unconfirmed start":
             notice("turn/started", threadId=sid, turn={"id": turn})
             continue
         if prompt == "Late start":
             time.sleep(0.35)
         send(id=request_id, result={"turn": {"id": turn}})
+        if prompt == "Fail completed ultrafast" and params.get("serviceTier") == "ultrafast":
+            notice("turn/completed", threadId=sid, turn={
+                "id": turn, "status": "failed",
+                "error": {"message": "Requested service tier ultrafast is not available for this model"},
+            })
+            continue
+        if prompt == "Fail completed non-tier":
+            notice("turn/completed", threadId=sid, turn={
+                "id": turn, "status": "failed",
+                "error": {"message": "context window exceeded"},
+            })
+            continue
         if prompt in ("Idle turn", "Late start"):
             continue
         if prompt == "Close stream":
@@ -539,16 +576,19 @@ class LiveRunnerTests(unittest.TestCase):
         self.assertEqual([entry["approvalPolicy"] for entry in started], ["on-request", "on-request"])
         self.assertEqual(started[0]["developerInstructions"], DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS)
         self.assertNotIn("model", started[0])
-        self.assertNotIn("serviceTier", started[0])
+        self.assertEqual(started[0]["serviceTier"], "ultrafast")
         self.assertEqual(started[1]["developerInstructions"], custom.instructions)
         self.assertEqual(started[1]["model"], custom.model)
+        self.assertEqual(started[1]["serviceTier"], "ultrafast")
         self.assertEqual(started[1]["config"]["model_reasoning_effort"], "high")
         self.assertEqual(self.log("thread/resume")[0]["threadId"], written.session_id)
         turns_started = self.log("turn/start")
         self.assertNotIn("effort", turns_started[0])
-        self.assertNotIn("serviceTier", turns_started[0])
+        self.assertEqual(turns_started[0]["serviceTier"], "ultrafast")
         self.assertEqual(turns_started[1]["effort"], "high")
+        self.assertEqual(turns_started[1]["serviceTier"], "ultrafast")
         self.assertEqual(turns_started[1]["outputSchema"], CUSTOM_SCHEMA)
+        self.assertEqual((readonly.metrics["requested_tier"], readonly.metrics["resolved_tier"]), ("ultrafast", "ultrafast"))
         denied = [{"decision": "decline"}] * 2 + [{"permissions": {}, "scope": "turn"}] + [
             {"decision": {"denied": {"rejection": "BBX approval policy"}}},
         ] * 2
@@ -794,6 +834,114 @@ class LiveRunnerTests(unittest.TestCase):
         self.assertNotEqual(self.runner.read_pool_live_status().pid, previous)
         self.assertEqual([event["proxy"]["HTTP_PROXY"] for event in self.log("start")],
                          [f"http://127.0.0.1:{self.proxy_port}", f"http://127.0.0.1:{port}"])
+
+    def test_service_tier_catalog_selection_and_runtime_fallback_to_fast(self) -> None:
+        # Pure helper contracts: profile inheritance, catalog parsing, and fallback predicate.
+        with TemporaryDirectory() as scratch:
+            profile_home = Path(scratch)
+            (profile_home / "config.toml").write_text(
+                'model = "top-model"\n'
+                'model_reasoning_effort = "medium"\n'
+                'profile = "fastlane"\n'
+                '[profiles.fastlane]\n'
+                'model = "profile-model"\n'
+                'model_reasoning_effort = "xhigh"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(inherited_model(profile_home), "profile-model")
+            self.assertEqual(inherited_effort(profile_home), "xhigh")
+
+        tiers_map, catalog_default = parse_model_catalog([
+            {
+                "id": "m-ultra", "model": "m-ultra", "isDefault": False,
+                "serviceTiers": [{"id": "ultrafast", "name": "Ultra", "description": ""}, {"id": "fast", "name": "Fast", "description": ""}],
+            },
+            {
+                "id": "m-fast", "model": "m-fast", "isDefault": True,
+                "serviceTiers": [{"id": "fast", "name": "Fast", "description": ""}],
+            },
+            {
+                "id": "m-std", "model": "m-std", "isDefault": False,
+                "serviceTiers": [{"id": "default", "name": "Default", "description": ""}],
+            },
+        ])
+        self.assertEqual(catalog_default, "m-fast")
+        self.assertEqual(resolve_service_tier_candidates(None, "m-ultra", tiers_map, {}), ("ultrafast", "fast"))
+        self.assertEqual(resolve_service_tier_candidates(None, "m-fast", tiers_map, {}), ("fast",))
+        self.assertEqual(resolve_service_tier_candidates(None, "m-std", tiers_map, {}), ())
+        self.assertEqual(resolve_service_tier_candidates("default", "m-ultra", tiers_map, {}), ("default",))
+        self.assertEqual(normalize_service_tier("priority"), "fast")
+        self.assertTrue(should_fallback_service_tier("service_tier ultrafast unsupported", "ultrafast", ("fast",)))
+        self.assertFalse(should_fallback_service_tier("context window exceeded", "ultrafast", ("fast",)))
+        self.assertFalse(should_fallback_service_tier("service_tier fast unsupported", "fast", ()))
+        self.assertTrue(was_service_tier_silently_dropped({"serviceTier": None}, "ultrafast", ("fast",)))
+        self.assertFalse(was_service_tier_silently_dropped({}, "ultrafast", ("fast",)))
+        self.assertFalse(was_service_tier_silently_dropped({"serviceTier": "ultrafast"}, "ultrafast", ("fast",)))
+
+        # End-to-end runtime fallback across thread/start, turn/start, and turn/completed, plus warm-pool caching.
+        first = self.runner.run_turn(replace(self.request, model="reject-thread-ultrafast", prompt="Thread fallback"))
+        self.assertTrue(first.ok, first)
+        self.assertEqual((first.metrics["requested_tier"], first.metrics["resolved_tier"]), ("fast", "fast"))
+        second = self.runner.run_turn(replace(self.request, model="reject-thread-ultrafast", prompt="Cached fast"))
+        self.assertTrue(second.ok, second)
+        self.assertEqual((second.metrics["requested_tier"], second.metrics["resolved_tier"]), ("fast", "fast"))
+        thread_starts = [e for e in self.log("thread/start") if e.get("model") == "reject-thread-ultrafast"]
+        self.assertEqual([e.get("serviceTier") for e in thread_starts], ["ultrafast", "fast", "fast"])
+
+        turn_start_fallback = self.runner.run_turn(
+            replace(self.request, model="turn-start-model", prompt="Reject turn start ultrafast"),
+        )
+        self.assertTrue(turn_start_fallback.ok, turn_start_fallback)
+        self.assertEqual(turn_start_fallback.metrics["requested_tier"], "fast")
+
+        completed_fallback = self.runner.run_turn(
+            replace(self.request, model="turn-complete-model", prompt="Fail completed ultrafast"),
+        )
+        self.assertTrue(completed_fallback.ok, completed_fallback)
+        self.assertEqual(completed_fallback.metrics["requested_tier"], "fast")
+
+        non_tier_failure = self.runner.run_turn(
+            replace(self.request, model="non-tier-model", prompt="Fail completed non-tier"),
+        )
+        self.assertEqual((non_tier_failure.ok, non_tier_failure.reason), (False, "turn_failed"))
+        non_tier_starts = [e for e in self.log("turn/start") if e["input"][0]["text"] == "Fail completed non-tier"]
+        self.assertEqual([e.get("serviceTier") for e in non_tier_starts], ["ultrafast"])
+
+        # Silent server drop of ultrafast (serviceTier: null on thread/start) immediately degrades turn/start to fast and caches it.
+        silent_first = self.runner.run_turn(replace(self.request, model="silent-drop-ultrafast", prompt="Silent drop 1"))
+        silent_second = self.runner.run_turn(replace(self.request, model="silent-drop-ultrafast", prompt="Silent drop 2"))
+        self.assertTrue(silent_first.ok and silent_second.ok)
+        self.assertEqual((silent_first.metrics["requested_tier"], silent_second.metrics["requested_tier"]), ("fast", "fast"))
+        self.assertEqual(
+            [e.get("serviceTier") for e in self.log("thread/start") if e.get("model") == "silent-drop-ultrafast"],
+            ["ultrafast", "fast"],
+        )
+        self.assertEqual(
+            [e.get("serviceTier") for e in self.log("turn/start") if e["input"][0]["text"].startswith("Silent drop ")],
+            ["fast", "fast"],
+        )
+
+        # Catalog-driven pre-selection on a fresh pool: fast-only model never attempts ultrafast.
+        self.assertTrue(self.runner.drain_pool(5))
+        catalog_json = json.dumps([
+            {"id": "cat-ultra", "model": "cat-ultra", "isDefault": False, "serviceTiers": [{"id": "ultrafast", "name": "U", "description": ""}]},
+            {"id": "cat-fast", "model": "cat-fast", "isDefault": False, "serviceTiers": [{"id": "fast", "name": "F", "description": ""}]},
+            {"id": "cat-default", "model": "cat-default", "isDefault": False, "serviceTiers": [{"id": "default", "name": "D", "description": ""}]},
+        ])
+        with patch.dict(os.environ, {"FAKE_CODEX_MODELS_JSON": catalog_json}):
+            res_ultra = self.runner.run_turn(replace(self.request, model="cat-ultra", prompt="Cat ultra"))
+            res_fast = self.runner.run_turn(replace(self.request, model="cat-fast", prompt="Cat fast"))
+            res_std = self.runner.run_turn(replace(self.request, model="cat-default", prompt="Cat std"))
+        self.assertTrue(res_ultra.ok and res_fast.ok and res_std.ok)
+        self.assertEqual(res_ultra.metrics["requested_tier"], "ultrafast")
+        self.assertEqual((res_fast.metrics["requested_tier"], res_fast.metrics["resolved_tier"]), ("fast", "fast"))
+        self.assertNotIn("requested_tier", res_std.metrics)
+        cat_starts = {
+            e["model"]: [x.get("serviceTier") for x in self.log("thread/start") if x.get("model") == e["model"]]
+            for e in self.log("thread/start")
+            if e.get("model") in ("cat-ultra", "cat-fast", "cat-default")
+        }
+        self.assertEqual(cat_starts, {"cat-ultra": ["ultrafast"], "cat-fast": ["fast"], "cat-default": [None]})
 
 
 if __name__ == "__main__":

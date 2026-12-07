@@ -18,6 +18,8 @@ DEFAULT_TURN_TIMEOUT_SEC = 600.0
 MAX_CONSECUTIVE_CMD_FAILURES = 4
 MAX_CONSECUTIVE_APPROVAL_DENIALS = 3
 VALID_REASONING_EFFORTS: Tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+VALID_SERVICE_TIERS: Tuple[str, ...] = ("ultrafast", "fast", "default", "flex")
+DEFAULT_SERVICE_TIER_PREFERENCE: Tuple[str, ...] = ("ultrafast", "fast")
 VALID_TOOL_KINDS: frozenset[str] = frozenset({
     "commandExecution",
     "fileChange",
@@ -63,6 +65,7 @@ class TurnRequest:
     multi_agent: bool = False
     timeout_sec: Optional[float] = None
     cancel_check: Optional[CancelCheck] = None
+    service_tier: Optional[str] = None
 
 
 @dataclass(frozen=True)

@@ -13,6 +13,12 @@ class RpcError(ConnectionError):
     pass
 
 
+class RpcRejected(RpcError):
+    def __init__(self, error: object) -> None:
+        self.error = error
+        super().__init__(str(error)[:500])
+
+
 def thread_id(params: dict) -> str | None:
     thread = params.get("thread")
     sid = params.get("threadId") or params.get("conversationId")
@@ -123,8 +129,10 @@ class AppServer:
             if future.done():
                 return
             result = message.get("result")
-            if "error" in message or not isinstance(result, dict):
-                future.set_exception(RpcError(str(message.get("error", "Invalid RPC result"))[:500]))
+            if "error" in message:
+                future.set_exception(RpcRejected(message.get("error")))
+            elif not isinstance(result, dict):
+                future.set_exception(RpcError("Invalid RPC result"))
             else:
                 if sid is not None and (route := self.routes.get(sid)) is not None:
                     route.started(sid, turn_id(result))
