@@ -182,6 +182,22 @@ sys.exit(7 if "--stats" in argv else 0)
             self.assertTrue(result["isError"])
             self.assertEqual(json.loads(result["content"][0]["text"])["exit_code"], 7)
 
+    def test_work_forwards_batch_protect_with_slices(self):
+        target = self.fake_runtime("a")
+        slices = [
+            {"slice_id": "flat", "intent": "A", "scope": {"allowed": ["a/**"]}},
+            {"slice_id": "nested", "spec": {"intent": "B", "scope": {"allowed": ["b/**"]}}},
+        ]
+        protect = ["README.md", "docs/**"]
+        with mcp_session(BRIDGE, {**self.env, "BBX_RUNTIME_BIN": str(target)}) as session:
+            session.call("bbx_work", repo=str(self.root), branch="feat/batch", slices=slices, protect=protect)
+            result = session.receive()["result"]
+            self.assertFalse(result["isError"], result)
+            payload = json.loads(result["content"][0]["text"])
+            options = dict(arg.split("=", 1) for arg in payload["argv"] if arg.startswith("--") and "=" in arg)
+            self.assertEqual(json.loads(options["--slices"]), slices)
+            self.assertEqual(json.loads(options["--protect"]), protect)
+
     def test_overlapping_calls_succeed_with_distinct_typed_ids(self):
         target = self.fake_runtime("a")
         calls = [(1, "hold-int"), (1.0, "hold-float"), ("1", "hold-string")]

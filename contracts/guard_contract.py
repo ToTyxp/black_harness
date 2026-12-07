@@ -4,15 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Tuple
+from typing import Any, Literal, Mapping, Optional, Protocol, Tuple
 
 AuthKind = Literal["coordinator", "locked", "untrusted"]
 SubagentRole = Literal["worker", "reviewer", "squad_lead"]
 VerdictAction = Literal["allow", "abstain", "deny", "ask", "force_ask"]
-
-# Compatibility for the package export and callers that still use slice bindings.
-SliceBindingLookup = Callable[[Path, str, str, Path], bool]
-
 
 @dataclass(frozen=True)
 class SubagentLock:

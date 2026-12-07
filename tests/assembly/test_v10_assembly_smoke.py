@@ -170,7 +170,7 @@ class AssemblySmokeTests(unittest.TestCase):
         self.assertEqual(S_IMODE(entry.stat().st_mode), 0o555)
         self.assertTrue((runtime / "assembly" / "bbx_mcp.py").is_file())
         repo = self.tmp / "mcp repo"
-        init_repo(repo)
+        init_sha = init_repo(repo)
         env = self._env()
         env.pop("BBX_RUNTIME_BIN", None)
         with mcp_session(entry, env) as session:
@@ -181,17 +181,21 @@ class AssemblySmokeTests(unittest.TestCase):
                                              "scope": {"allowed": ["two.txt"]}}},
             ]
             session.call("bbx_work", repo=str(repo), branch="feat/mcp", slices=slices,
-                         verify_cmd="test -s one.txt || test -s two.txt", head_start_sec=0)
+                         verify_cmd="test -s one.txt || test -s two.txt", head_start_sec=0, protect=["README.md"])
             result = session.receive(timeout=40)["result"]
             receipt = json.loads(result["content"][0]["text"])
             self.assertFalse(result["isError"], receipt.get("failed_slices") or receipt.get("error"))
             self.assertEqual(receipt["changed_files"], ["one.txt", "two.txt"])
+            _, status = self._run_bbx("status", str(repo), receipt["run_id"])
+            self.assertEqual([item["spec"]["scope"]["protected"] for item in status["run"]["slices"].values()],
+                             [["README.md"], ["README.md"]])
             session.call("bbx_exec", 2, repo=str(repo), sandbox="cow",
                          prompt_text="-COW_MUTATE_PROBE 'quoted'\n" + "中" * 23_000)
             result = session.receive(timeout=40)["result"]
             receipt = json.loads(result["content"][0]["text"])
             self.assertFalse(result["isError"], receipt)
             self.assertEqual(receipt["raw_text"], "COW_OK")
+            self.assertEqual(receipt["repo_head_sha"], init_sha)
             self.assertFalse((repo / "cow_probe.txt").exists())
             session.call("bbx_merge_main", 3, repo=str(repo), branch="feat/mcp", verified_sha="f" * 40)
             result = session.receive()["result"]
@@ -480,7 +484,7 @@ class AssemblySmokeTests(unittest.TestCase):
 
         reverify_args = ("reverify", str(repo), run_id, slice_id, "--auto-stage")
         coordinator = "Recover the blocked slice"
-        squad_lead = f"[SUBAGENT_LOCK role=squad_lead task={slice_id} wt={wt} repo={repo}]"
+        squad_lead = f"[SUBAGENT_LOCK role=squad_lead branch={branch} repo={repo}]"
         cli = ["python3", "-B", str(self.bbx_bin)]
         for user_input, tool, args, expected in (
             (coordinator, "run_command", {"commandLine": join(["rm", "-rf", str(wt / ".task-tmp")])}, "deny"),
@@ -769,6 +773,71 @@ class AssemblySmokeTests(unittest.TestCase):
         self.assertEqual(event["anomaly_type"], "TURN_LOOP_BREAKER")
         self.assertEqual(event["metrics"]["step_count"], 4)
 
+    def test_exec_receipt_anchors_the_checkout_and_writes_output_safely(self) -> None:
+        repo = self.tmp / "audit"
+        main_sha = init_repo(repo)
+        child = self.tmp / "audit-child"
+        git(repo, "worktree", "add", "-b", "feat/audit", str(child))
+        git(child, "commit", "--allow-empty", "-m", "feat: audit target")
+        expected = git(child, "rev-parse", "HEAD").stdout.strip()
+        self.assertNotEqual(expected, main_sha)
+        out = self.tmp / "reports" / "audit.txt"
+        for sandbox in ("readonly", "cow"):
+            with self.subTest(sandbox=sandbox):
+                code, receipt = self._run_bbx(
+                    "exec", str(child), "--prompt-text", "Review", "--sandbox", sandbox, "--out", str(out),
+                )
+                self.assertEqual(code, 0, receipt)
+                self.assertEqual(receipt["repo_head_sha"], expected)
+                self.assertEqual(receipt["out"], str(out))
+                self.assertTrue(out.is_file())
+                self.assertEqual(out.read_text(encoding="utf-8"), receipt["raw_text"] or receipt["summary"])
+                self.assertEqual(list(out.parent.iterdir()), [out])
+
+        target = self.tmp / "untouched.txt"
+        target.write_text("original", encoding="utf-8")
+        out.unlink()
+        out.symlink_to(target)
+        code, receipt = self._run_bbx("exec", str(child), "--prompt-text", "Review", "--out", str(out))
+        self.assertEqual((code, receipt["code"]), (1, "OUTPUT_WRITE_FAILED"), receipt)
+        self.assertTrue(out.is_symlink())
+        self.assertEqual(target.read_text(encoding="utf-8"), "original")
+
+    def test_slices_file_merges_protect_and_rejects_disallowed_verify_commands(self) -> None:
+        repo = self.tmp / "file-batch"
+        init_repo(repo)
+        slices_file = self.tmp / "slices.json"
+        flat = {"intent": "SLICE_TARGET=one.txt", "scope": {"allowed": ["one.txt"], "protected": ["one.md"]}}
+        nested = {"intent": "SLICE_TARGET=two.txt", "scope": {"allowed": ["two.txt"], "protected": ["two.md"]}}
+        slices = [{"slice_id": "one", **flat}, {"slice_id": "two", "spec": nested}]
+        slices_file.write_text(json.dumps(slices), encoding="utf-8")
+        code, work = self._run_bbx(
+            "work", str(repo), "--branch", "feat/file", "--slices-file", str(slices_file),
+            "--protect", "README.md,one.md,README.md", "--verify-cmd", "true",
+        )
+        self.assertEqual(code, 0, work)
+        code, status = self._run_bbx("status", str(repo), work["run_id"])
+        self.assertEqual(code, 0, status)
+        self.assertEqual(
+            [item["spec"]["scope"]["protected"] for item in status["run"]["slices"].values()],
+            [["one.md", "README.md"], ["two.md", "README.md", "one.md"]],
+        )
+
+        denied = "git push"
+        nested["verify_cmd"] = denied
+        slices_file.write_text(json.dumps(slices), encoding="utf-8")
+        for mode in (
+            ("--slices-file", str(slices_file), "--verify-cmd", "true"),
+            ("--slices", json.dumps([{**slices[0], "verify_cmd": " "}]), "--verify-cmd", denied),
+            ("--intent", "SLICE_TARGET=one.txt", "--verify-cmd", denied),
+        ):
+            with self.subTest(mode=mode[0]):
+                code, receipt = self._run_bbx("work", str(repo), "--branch", "feat/denied", *mode)
+                self.assertEqual((code, receipt["code"]), (2, "VERIFY_CMD_DISALLOWED"), receipt)
+        _, status = self._run_bbx("status", str(repo))
+        self.assertEqual([run["run_id"] for run in status["runs"]], [work["run_id"]])
+        self.assertNotEqual(git(repo, "show-ref", "--verify", "refs/heads/feat/denied", check=False).returncode, 0)
+
     def test_1_headless_parallel_occ_hooks_and_merge_without_conductor(self) -> None:
         self.assertFalse((self.plugins_dir / "bbx-conductor").exists())
         repo = self.tmp / "biz-repo"
@@ -781,7 +850,7 @@ class AssemblySmokeTests(unittest.TestCase):
                 "slice_id": "s1-mod-a",
                 "spec": {
                     "intent": f"SLICE_TARGET=mod_a/hello.py BARRIER={barrier_dir}",
-                    "scope": {"allowed": ["mod_a/**"], "protected": ["README.md"]},
+                    "scope": {"allowed": ["mod_a/**"], "protected": ["local-a.md", "README.md"]},
                     "verify_cmd": "test -f mod_a/hello.py",
                 },
             },
@@ -789,16 +858,18 @@ class AssemblySmokeTests(unittest.TestCase):
                 "slice_id": "s2-mod-b",
                 "spec": {
                     "intent": f"SLICE_TARGET=mod_b/world.py BARRIER={barrier_dir}",
-                    "scope": {"allowed": ["mod_b/**"], "protected": ["README.md"]},
+                    "scope": {"allowed": ["mod_b/**"], "protected": ["local-b.md"]},
                     "verify_cmd": "test -f mod_b/world.py",
                 },
             },
         ]
         slices[1].update(slices[1].pop("spec"))
         slices[1]["intent"] += " " + "中" * 25_000
+        branch = "feat/parallel-smoke"
         code, work = self._run_bbx(
-            "work", str(repo), "--branch", "feat/parallel-smoke",
-            "--slices", "-", "--head-start-sec", "0", stdin=json.dumps(slices, ensure_ascii=False),
+            "work", str(repo), "--branch", branch,
+            "--slices", "-", "--protect", '["README.md", "README.md"]', "--head-start-sec", "0",
+            stdin=json.dumps(slices, ensure_ascii=False),
         )
         self.assertEqual(code, 0, work.get("failed_slices") or work.get("error"))
         run_id = work["run_id"]
@@ -808,41 +879,50 @@ class AssemblySmokeTests(unittest.TestCase):
         _, init_res = self._run_bbx("status", str(repo), run_id)
         self.assertNotEqual(verified_sha, init_sha)
 
-        # Verify SliceBindingLookup via real runtime_hook.py BEFORE cleanup removes worker clones!
-        # Also verify squad_lead works from default host cwd=repo and can invoke bbx run without --continue!
-        wt_s1 = init_res["run"]["slices"]["s1-mod-a"]["wt_real"]
-        lock_msg = f"[SUBAGENT_LOCK role=squad_lead task=s1-mod-a wt={wt_s1} repo={repo}]"
-        for subcmd in ("reverify", "run"):
-            _, allow_out = self._run_hook(
-                "PreToolUse",
-                json.dumps({
-                    "cwd": str(repo),
-                    "workspace": str(repo),
-                    "lastUserInput": lock_msg,
-                    "toolCall": {
-                        "name": "run_command",
-                        "args": {"commandLine": f"python3 -B {self.bbx_bin} {subcmd} {repo} {run_id} s1-mod-a"},
-                    },
-                }),
-            )
-            self.assertEqual(json.loads(allow_out)["decision"], "allow")
-
-        # Cross-slice attempt from s1 squad_lead targeting s2-mod-b MUST be denied!
-        _, deny_out = self._run_hook(
-            "PreToolUse",
-            json.dumps({
-                "cwd": wt_s1,
-                "workspace": str(repo),
-                "lastUserInput": lock_msg,
-                "toolCall": {
-                    "name": "run_command",
-                    "args": {"commandLine": f"python3 -B {self.bbx_bin} reverify {repo} {run_id} s2-mod-b"},
-                },
-            }),
+        self.assertEqual(
+            [item["spec"]["scope"]["protected"] for item in init_res["run"]["slices"].values()],
+            [["local-a.md", "README.md"], ["local-b.md", "README.md"]],
         )
-        self.assertEqual(json.loads(deny_out)["decision"], "deny")
+        occ = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir).occ
+        other_branch, other_run = "feat/other", "other-run"
+        occ.batch_init(repo, branch=other_branch, goal="Other", run_id=other_run, slices=[{
+            "slice_id": "s1-mod-a", "intent": "Other", "verify_cmd": "true",
+            "scope": {"allowed": ["mod_a/**"], "protected": ["README.md"]},
+        }])
+        lock_msg = f"[SUBAGENT_LOCK role=squad_lead branch={branch} repo={repo} protect=README.md]"
+        child = Path(work["child_wt"])
+        cli = ["python3", "-B", str(self.bbx_bin)]
+        work_args = {"repo": str(repo), "branch": branch, "intent": "Next wave", "verify_cmd": "true"}
+        reverify_args = {"repo": str(repo), "run_id": run_id, "slice_id": "s1-mod-a"}
+        for cwd, tool, args, expected in (
+            (repo, "run_command", {"commandLine": join([*cli, "run", str(repo), run_id, "s1-mod-a"])}, "allow"),
+            (repo, "run_command", {"commandLine": join([*cli, "reverify", str(repo), run_id, "s2-mod-b"])}, "allow"),
+            (repo, "run_command", {"commandLine": join([*cli, "reverify", str(repo), other_run, "s1-mod-a"])}, "deny"),
+            (repo, "run_command", {"commandLine": join([
+                *cli, "work", str(repo), "--branch", branch, "--intent", "Next wave", "--verify-cmd", "true",
+            ])}, "deny"),
+            (repo, "run_command", {"commandLine": join([*cli, "merge-main", str(repo), branch, verified_sha])}, "deny"),
+            (repo, "bbx_reverify", reverify_args, "allow"),
+            (repo, "bbx_reverify", {**reverify_args, "run_id": other_run}, "deny"),
+            (repo, "bbx_work", {**work_args, "protect": ["README.md"]}, "allow"),
+            (repo, "bbx_work", {**work_args, "branch": other_branch, "protect": ["README.md"]}, "deny"),
+            (repo, "bbx_work", work_args, "deny"),
+            (repo, "bbx_merge_main", {"repo": str(repo), "branch": branch, "verified_sha": verified_sha}, "deny"),
+            (child, "edit_file", {"path": str(child / "README.md")}, "deny"),
+            (child, "edit_file", {"path": str(child / "mod_a/hello.py")}, "allow"),
+            (child, "run_command", {"commandLine": "git merge main"}, "allow"),
+            (child, "run_command", {"commandLine": "git rebase main"}, "deny"),
+        ):
+            with self.subTest(cwd=cwd, tool=tool, args=args):
+                hook_code, out = self._run_hook("PreToolUse", json.dumps({
+                    "cwd": str(cwd), "workspace": str(repo), "lastUserInput": lock_msg,
+                    "toolCall": {"name": tool, "args": args},
+                }))
+                self.assertEqual(hook_code, 0, out)
+                decision = json.loads(out)
+                self.assertEqual(decision["decision"], expected, decision)
 
-        code, merged = self._run_bbx("merge-main", str(repo), "feat/parallel-smoke", verified_sha, "--cleanup")
+        code, merged = self._run_bbx("merge-main", str(repo), branch, verified_sha, "--cleanup")
         self.assertEqual(code, 0, merged)
         self.assertTrue((repo / "mod_a/hello.py").is_file())
         self.assertTrue((repo / "mod_b/world.py").is_file())

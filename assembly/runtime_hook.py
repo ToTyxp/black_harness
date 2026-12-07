@@ -172,7 +172,7 @@ def handle_pre_tool_use(raw_stdin: str, rt: RuntimeContainer) -> dict[str, Any]:
         )
         return {"decision": "deny", "reason": f"HOOK_FAIL_CLOSED: {exc}"}
 
-    verdict = rt.guard.evaluate_host_tool(req, slice_lookup=rt.occ.matches_slice_worktree)
+    verdict = rt.guard.evaluate_host_tool(req, branch_binding=rt.occ)
     canon_req_ws = _canon_path_if_exists(req.workspace)
     if verdict.action == "deny":
         reason = verdict.reason or "Denied by BBX Slot-2 security guard."

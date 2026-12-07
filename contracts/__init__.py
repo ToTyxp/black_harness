@@ -11,6 +11,8 @@ from .cli_contract import (
 )
 from .guard_contract import (
     AuthKind,
+    BranchBindingLookup,
+    BranchWorktreeStatus,
     ExtractedBbxCommand,
     GuardVerdict,
     HostToolRequest,
@@ -18,7 +20,6 @@ from .guard_contract import (
     RpcApprovalRequest,
     SecurityGuardPort,
     SessionIdentity,
-    SliceBindingLookup,
     SubagentLock,
     SubagentRole,
     VerdictAction,
@@ -71,6 +72,8 @@ __all__ = [
     "AuthKind",
     "BBX_FILE_OPTIONS",
     "BBX_SUBCOMMANDS",
+    "BranchBindingLookup",
+    "BranchWorktreeStatus",
     "CancelCheck",
     "ChildWorktreeInfo",
     "CodexRunnerPort",
@@ -99,7 +102,6 @@ __all__ = [
     "SecurityGuardPort",
     "SessionIdentity",
     "SessionPointerRecord",
-    "SliceBindingLookup",
     "SliceScope",
     "SliceSpec",
     "SubagentLock",
