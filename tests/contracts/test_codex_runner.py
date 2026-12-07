@@ -1007,6 +1007,76 @@ class LiveRunnerTests(unittest.TestCase):
 
         asyncio.run(exercise_unsupported())
 
+    def test_degraded_model_catalog_refreshes_after_ttl_and_clears_stale_models_cache(self) -> None:
+        stale_home = self.config / "codex-home"
+        stale_home.mkdir(parents=True, exist_ok=True)
+        cache_path = stale_home / "models_cache.json"
+        cache_path.write_text('{"models":[{"slug":"gpt-6.2-sol","additional_speed_tiers":["fast"]}]}', encoding="utf-8")
+        prepared = prepare_home(self.config, {}, ())
+        self.assertEqual(prepared, stale_home)
+        self.assertFalse(cache_path.exists())
+
+        pool = Pool(self.config, {"codex": "codex", "snapshot_root": "s", "proxy_digest": "p"}, {})
+        pool.home = stale_home
+        pool.catalog_retry_cooldown_sec = 10.0
+        pool.catalog_refresh_ttl_sec = 60.0
+        fetch_count = 0
+
+        async def degraded_then_restored(method: str, _params: dict, timeout: float | None = None) -> dict:
+            nonlocal fetch_count
+            self.assertEqual(method, "model/list")
+            fetch_count += 1
+            if fetch_count == 1:
+                cache_path.write_text('{"stale":true}', encoding="utf-8")
+                return {
+                    "data": [{
+                        "id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "isDefault": True,
+                        "serviceTiers": [{"id": "priority", "name": "Fast", "description": ""}],
+                        "additionalSpeedTiers": ["fast"],
+                    }],
+                    "nextCursor": None,
+                }
+            # Refresh must remove stale models_cache.json before calling app-server model/list.
+            self.assertFalse(cache_path.exists())
+            return {
+                "data": [{
+                    "id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "isDefault": True,
+                    "serviceTiers": [
+                        {"id": "priority", "name": "Fast", "description": ""},
+                        {"id": "ultrafast", "name": "Ultrafast", "description": ""},
+                    ],
+                    "additionalSpeedTiers": ["fast", "ultrafast"],
+                }],
+                "nextCursor": None,
+            }
+
+        async def exercise_degraded_recovery() -> None:
+            pool.app.call = degraded_then_restored
+            await pool._ensure_model_catalog(effective_model="gpt-6.2-sol")
+            self.assertEqual(fetch_count, 1)
+            self.assertEqual(pool.model_tiers["gpt-6.2-sol"], frozenset({"priority", "fast"}))
+            self.assertTrue(cache_path.exists())
+
+            # Before TTL expires, do not re-fetch degraded catalog.
+            await pool._ensure_model_catalog(effective_model="gpt-6.2-sol")
+            self.assertEqual(fetch_count, 1)
+
+            # Once TTL expires, unlink models_cache.json and refresh catalog -> ultrafast restored.
+            past = time.monotonic() - (pool.catalog_refresh_ttl_sec + 1.0)
+            pool._catalog_loaded_at = past
+            pool._last_catalog_attempt = past
+            await pool._ensure_model_catalog(effective_model="gpt-6.2-sol")
+            self.assertEqual(fetch_count, 2)
+            self.assertIn("ultrafast", pool.model_tiers["gpt-6.2-sol"])
+
+            # Once preferred ultrafast tier is confirmed, TTL expiry must NOT trigger redundant refreshes.
+            pool._catalog_loaded_at = past
+            pool._last_catalog_attempt = past
+            await pool._ensure_model_catalog(effective_model="gpt-6.2-sol")
+            self.assertEqual(fetch_count, 2)
+
+        asyncio.run(exercise_degraded_recovery())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -97,6 +97,7 @@ class ConductorTests(unittest.TestCase):
             with self.subTest(guide=name):
                 self.assertNotIn("bbx-steward", guide)
                 self.assertNotIn("atlas_audit_path", guide)
+                self.assertNotIn("flash_lite", guide)
                 self.assertIn(BRANCH_LOCK, guide)
                 self.assertNotIn("[SUBAGENT_LOCK role=squad_lead task=", guide)
                 self.assertIn("`coordinator_cid`", guide)

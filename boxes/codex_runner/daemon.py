@@ -13,11 +13,12 @@ import sys
 import time
 
 from contracts.runner_contract import (
-    MODEL_CATALOG_RETRY_COOLDOWN_SEC, MODEL_CATALOG_TIMEOUT_SEC, SERVICE_TIER_FALLBACK_TTL_SEC,
+    DEFAULT_SERVICE_TIER_PREFERENCE, MODEL_CATALOG_REFRESH_TTL_SEC, MODEL_CATALOG_RETRY_COOLDOWN_SEC,
+    MODEL_CATALOG_TIMEOUT_SEC, SERVICE_TIER_FALLBACK_TTL_SEC,
 )
 
 from .app_server import AppServer, RpcError, RpcRejected
-from .home import inherited_effort, inherited_model, prepare_home, proxy_digest, write_private
+from .home import MODELS_CACHE_FILE, inherited_effort, inherited_model, prepare_home, proxy_digest, write_private
 from .transport import SOCKET_NAME, new_socket_path, remove_socket
 from .turn import Turn, resolve_service_tier_candidates
 from .wire import MESSAGE_LIMIT, STATE, PoolProtocolError, approval_payload, decode, encode, read_state
@@ -118,6 +119,7 @@ class Pool:
         self.pid = pid
         self.denied_paths = tuple(denied_paths)
         self.app = AppServer()
+        self.home: Path | None = None
         self.default_effort = None
         self.default_model = None
         self.catalog_default_model = None
@@ -125,9 +127,11 @@ class Pool:
         self.unsupported_tiers: dict[str, dict[str, float]] = {}
         self.catalog_timeout_sec = MODEL_CATALOG_TIMEOUT_SEC
         self.catalog_retry_cooldown_sec = MODEL_CATALOG_RETRY_COOLDOWN_SEC
+        self.catalog_refresh_ttl_sec = MODEL_CATALOG_REFRESH_TTL_SEC
         self.fallback_ttl_sec = SERVICE_TIER_FALLBACK_TTL_SEC
         self._catalog_lock = asyncio.Lock()
         self._catalog_loaded = False
+        self._catalog_loaded_at = 0.0
         self._catalog_unsupported = False
         self._last_catalog_attempt = 0.0
         self.turns = set()
@@ -193,20 +197,35 @@ class Pool:
             self.unsupported_tiers.pop(model_key, None)
         return active
 
-    async def _ensure_model_catalog(self) -> None:
-        if self._catalog_loaded or self._catalog_unsupported:
-            return
-        if self._last_catalog_attempt and (time.monotonic() - self._last_catalog_attempt) < self.catalog_retry_cooldown_sec:
-            return
-        await self._refresh_model_catalog()
+    def _catalog_needs_refresh(self, effective_model: str | None = None, *, now: float | None = None) -> bool:
+        """Return whether the catalog must be fetched initially or refreshed after a degraded snapshot TTL."""
+        if self._catalog_unsupported:
+            return False
+        current = time.monotonic() if now is None else now
+        if self._last_catalog_attempt and (current - self._last_catalog_attempt) < self.catalog_retry_cooldown_sec:
+            return False
+        if not self._catalog_loaded:
+            return True
+        preferred = DEFAULT_SERVICE_TIER_PREFERENCE[0] if DEFAULT_SERVICE_TIER_PREFERENCE else ""
+        if not preferred:
+            return False
+        target = effective_model or self.default_model or self.catalog_default_model
+        if target and preferred in self.model_tiers.get(target, ()):
+            return False
+        return (current - self._catalog_loaded_at) >= self.catalog_refresh_ttl_sec
 
-    async def _refresh_model_catalog(self) -> None:
+    async def _ensure_model_catalog(self, *, effective_model: str | None = None) -> None:
+        if not self._catalog_needs_refresh(effective_model):
+            return
+        await self._refresh_model_catalog(effective_model=effective_model)
+
+    async def _refresh_model_catalog(self, *, effective_model: str | None = None) -> None:
         async with self._catalog_lock:
-            if self._catalog_loaded or self._catalog_unsupported:
-                return
             now = time.monotonic()
-            if self._last_catalog_attempt and (now - self._last_catalog_attempt) < self.catalog_retry_cooldown_sec:
+            if not self._catalog_needs_refresh(effective_model, now=now):
                 return
+            if self._catalog_loaded and self.home is not None:
+                (self.home / MODELS_CACHE_FILE).unlink(missing_ok=True)
             self._last_catalog_attempt = now
             deadline = now + self.catalog_timeout_sec
             cursor = None
@@ -251,6 +270,7 @@ class Pool:
                             self.unsupported_tiers.pop(model_key, None)
                 if complete:
                     self._catalog_loaded = True
+                    self._catalog_loaded_at = time.monotonic()
             if default_model is not None:
                 self.catalog_default_model = default_model
 
@@ -258,8 +278,9 @@ class Pool:
         if self.stopping or request.get("identity") != self.identity:
             await connection.send({"status": 75, "reason": "pool_draining"})
             return
-        await self._ensure_model_catalog()
         turn_request = request["turn"]
+        effective_model = turn_request.get("model") or self.default_model or self.catalog_default_model
+        await self._ensure_model_catalog(effective_model=effective_model)
         effective_model = turn_request.get("model") or self.default_model or self.catalog_default_model
         tier_candidates = resolve_service_tier_candidates(
             turn_request.get("service_tier"),
@@ -309,6 +330,7 @@ class Pool:
         state_path = self.config / STATE
         try:
             home = prepare_home(self.config, self.proxy, self.denied_paths, codex_bin=self.identity.get("codex"))
+            self.home = home
             self.default_effort = inherited_effort(home)
             self.default_model = inherited_model(home)
             await self.app.start(self.identity["codex"], home, self.proxy)

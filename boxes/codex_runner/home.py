@@ -19,6 +19,7 @@ from vocab.errors import BbxError
 
 
 ProxyCheck = Callable[[str, int, int], None]
+MODELS_CACHE_FILE = "models_cache.json"
 
 _INHERITED_SCALAR_KEYS = (
     "model",
@@ -212,6 +213,7 @@ def prepare_home(
 ) -> Path:
     home = config / "codex-home"
     private_directory(home)
+    (home / MODELS_CACHE_FILE).unlink(missing_ok=True)
     user_home = Path.home()
     source = Path(os.environ.get("CODEX_HOME") or user_home / ".codex").expanduser().resolve()
     native = _load_native_defaults(source) if source != home else {}
