@@ -97,6 +97,8 @@ def _restore_host_state(
 
 
 def _is_launchctl_not_loaded(proc: subprocess.CompletedProcess[str]) -> bool:
+    if proc.returncode == 0:
+        return False
     output = f"{proc.stdout}\n{proc.stderr}".lower()
     return proc.returncode in {3, 113} or "could not find service" in output or "no such process" in output
 

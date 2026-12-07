@@ -265,6 +265,7 @@ class AssemblySmokeTests(unittest.TestCase):
                     [ "$2" = 'gui/{os.getuid()}/{label}' ] || exit 1
                     if [ "$BBX_TEST_STEWARD_LOADED" = 1 ]; then
                         echo 'state = running'
+                        echo 'BBX_STEWARD_STATE_DIR => /tmp/no such process'
                         exit 0
                     fi
                     echo 'Could not find service' >&2
