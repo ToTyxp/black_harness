@@ -259,7 +259,6 @@ class ConductorTests(unittest.TestCase):
             envelope = json.loads(request.prompt, object_pairs_hook=self._json_object)
             seen.append(envelope)
             self.assertEqual(envelope["plan"], str(plan))
-            self.assertEqual(envelope["gate"], gate)
             self.assertNotIn("goal", envelope)
             self.assertNotIn("prior_review", envelope)
             for source in (str(plan), objective, (repo / "AGENTS.md").read_text().strip()):
@@ -267,6 +266,7 @@ class ConductorTests(unittest.TestCase):
             self.assertNotIn(objective, request.prompt)
             cwd = Path(request.cwd)
             if request.sandbox == "worktree":
+                self.assertNotIn("gate", envelope)
                 self.assertEqual(request.output_schema, WORKER_RECEIPT_SCHEMA)
                 self.assertEqual(envelope["verify_cmd"], gate)
                 self.assertEqual(envelope["scope"]["protected"], ["AGENTS.md"])
@@ -286,6 +286,7 @@ class ConductorTests(unittest.TestCase):
             self.assertEqual(envelope.keys(), {
                 "branch", "head_sha", "main_base_sha", "diff_stat", "protect", "gate", "base_refresh_only", "plan",
             })
+            self.assertEqual(envelope["gate"], gate)
             self.assertEqual(envelope["protect"], ["AGENTS.md"])
             self.assertEqual(envelope["head_sha"], _git(cwd, "rev-parse", "HEAD"))
             self.assertEqual(envelope["main_base_sha"], _git(cwd, "rev-parse", "refs/heads/main"))

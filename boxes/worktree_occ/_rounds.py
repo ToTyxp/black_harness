@@ -131,16 +131,22 @@ WORKER_HARNESS_INSTRUCTIONS = (
 
 
 def _prompt(run, item, attempt, note, findings):
+    frozen_spec = attempt["spec"]
+    prompt_spec = {
+        key: value for key, value in frozen_spec.items()
+        if key not in {"instance_id", "contract_version", "gate"}
+        and (value or key not in {"acceptance", "disambiguation", "intent"})
+    }
     payload = {
         "run_id": run["run_id"], "slice_id": item["slice_id"], "round_id": attempt["round_id"],
         "base_sha": attempt["base_sha"], "expected_head_sha": attempt["expected_head_sha"],
-        "spec_version": attempt["spec_version"], **attempt["spec"], "findings": findings or "", "note": note,
+        "spec_version": attempt["spec_version"], **prompt_spec, "findings": findings or "", "note": note,
     }
     if (
         run["goal"]
-        and not attempt["spec"].get("plan")
-        and not attempt["spec"].get("goal")
-        and run["goal"] != attempt["spec"].get("intent")
+        and not frozen_spec.get("plan")
+        and not frozen_spec.get("goal")
+        and run["goal"] != frozen_spec.get("intent")
     ):
         payload["goal"] = run["goal"]
     return json.dumps(payload, ensure_ascii=False, indent=2)

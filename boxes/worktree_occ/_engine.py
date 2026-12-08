@@ -82,9 +82,8 @@ def _bind_spec(value, run):
             value["plan"] = contract["plan"]
         else:
             value["goal"] = contract["goal"]
-    for key in ("gate", "agy_session_dir"):
-        if contract[key]:
-            value[key] = contract[key]
+    if contract["agy_session_dir"]:
+        value["agy_session_dir"] = contract["agy_session_dir"]
     if run.get("prior_review"):
         value["prior_review"] = run["prior_review"]
     scope = value["scope"]

@@ -443,6 +443,8 @@ class AssemblySmokeTests(unittest.TestCase):
             self.assertEqual(envelope["plan"], str(plan))
             self.assertNotIn("goal", envelope)
             if request.sandbox == "worktree":
+                self.assertNotIn("gate", envelope)
+                self.assertEqual(envelope["verify_cmd"], gate)
                 prior = envelope.get("prior_review")
                 text = "fixed" if prior else "draft"
                 if prior:
@@ -517,7 +519,7 @@ class AssemblySmokeTests(unittest.TestCase):
             cwd = Path(request.cwd)
             if request.sandbox == "worktree":
                 workers_ready.wait(timeout=10)
-                self.assertEqual(envelope["intent"], "")
+                self.assertNotIn("intent", envelope)
                 self.assertEqual(envelope["verify_cmd"], "true")
                 self.assertEqual(envelope["scope"]["protected"], ["README.md"])
                 filename = envelope["slice_id"] + ".txt"

@@ -261,6 +261,8 @@ class WorktreeOccPort(Protocol):
         run_id: str,
         branch: str,
         required_protect: Tuple[str, ...] = (),
+        *,
+        slice_patch: Optional[Tuple[str, Mapping[str, Any]]] = None,
     ) -> bool: ...
 
     def gc(self, repo: Path, *, apply: bool = False) -> Mapping[str, Any]: ...

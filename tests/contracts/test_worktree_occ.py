@@ -513,12 +513,17 @@ class WorktreeOccExam(unittest.TestCase):
 
         def worker(request):
             payload = parsed_prompt(request)
+            self.assertNotIn("gate", payload)
             calls.append(payload["round_id"])
             self.commit(request, destination=f"src/{calls[-1]}.txt")
             return TurnResult(True, 0, worker_state="blocked", summary="Verification is unavailable")
 
         engine = WorktreeOccEngine(worker)
-        self.init(engine, "blocked", command_line="exit 1")
+        run = self.init(engine, "blocked", command_line="exit 1")
+        # Model a stored slice from when the branch gate was inherited.
+        _, state = _git.repository(self.repo)
+        run["slices"]["blocked"]["spec"]["gate"] = "test -f base.txt"
+        state.save_run(run)
 
         def update(**patch):
             engine.update_spec(self.repo, "batch", "blocked", patch=patch)
@@ -533,6 +538,7 @@ class WorktreeOccExam(unittest.TestCase):
 
         r1 = engine.run_slice(self.repo, "batch", "blocked")
         self.assertTrue(r1["fence_ok"], r1)
+        self.assertEqual(r1["spec"]["gate"], "test -f base.txt")
         denied(r1, "verify_cmd is unchanged", round_number=1)
         update(verify_cmd="exit 2", intent="Different intent")
         denied(r1, "intent, acceptance criteria, or scope differs", round_number=1)
@@ -829,7 +835,11 @@ class WorktreeOccExam(unittest.TestCase):
         prompts = []
 
         def worker(request):
-            prompts.append(parsed_prompt(request))
+            payload = parsed_prompt(request)
+            self.assertTrue(payload.keys().isdisjoint({
+                "gate", "instance_id", "contract_version", "acceptance", "disambiguation", "intent",
+            }), payload)
+            prompts.append(payload)
             self.assertIn("resolve all P0/P1 blocking issues", request.instructions)
             self.commit(request)
             return complete()
@@ -837,7 +847,8 @@ class WorktreeOccExam(unittest.TestCase):
         engine = WorktreeOccEngine(worker)
         plan = self.root / "plan.md"
         plan.write_text("# Delivery\n", encoding="utf-8")
-        contract = BranchContract(plan=str(plan), protect=("base.txt",), agy_session_dir=str(self.root))
+        contract = BranchContract(plan=str(plan), protect=("base.txt",), gate="test -f base.txt",
+                                  agy_session_dir=str(self.root))
         instance = engine.branch_configure(self.repo, "delivery", contract)
         [status] = engine.status(self.repo)["branches"]
         self.assertEqual(status["branch"], "feat/delivery")
@@ -847,6 +858,7 @@ class WorktreeOccExam(unittest.TestCase):
 
         def review(verdict):
             with engine.open_branch_review(self.repo, "delivery") as case:
+                self.assertEqual(case.contract.gate, contract.gate)
                 return engine.commit_branch_review(self.repo, case, {"verdict": verdict, "intent_aligned": True})
 
         def work(sid):
@@ -861,8 +873,11 @@ class WorktreeOccExam(unittest.TestCase):
         self.assertEqual(repair["prior_review"], issues.out_path)
         self.assertEqual(repair["plan"], str(plan))
         self.assertEqual(repair["agy_session_dir"], str(self.root))
-        self.assertEqual(repair["instance_id"], instance.instance_id)
-        self.assertEqual(repair["contract_version"], instance.contract_version)
+        frozen_spec = engine.status(self.repo, "repair")["run"]["slices"]["repair"]["spec"]
+        self.assertEqual(frozen_spec["instance_id"], instance.instance_id)
+        self.assertEqual(frozen_spec["contract_version"], instance.contract_version)
+        self.assertEqual((frozen_spec["acceptance"], frozen_spec["disambiguation"], frozen_spec["intent"]), ([], [], ""))
+        self.assertNotIn("gate", frozen_spec)
         self.assertEqual(repair["scope"]["protected"], ["src/protected.txt", "base.txt"])
         self.assertNotIn("goal", repair)
         review("PASS")
@@ -1651,13 +1666,16 @@ class WorktreeOccExam(unittest.TestCase):
         default = "test -f base.txt"
         explicit = "test -f src/override.txt"
         session = str(self.root / "session")
-        common = {"intent": "Write a file", "scope": {"allowed": ["src/**"]}}
+        common = {"intent": "Write a file", "acceptance": ["File exists"], "disambiguation": ["Use the slice ID"],
+                  "scope": {"allowed": ["src/**"]}}
 
         def worker(request):
             payload = parsed_prompt(request)
             sid = payload["slice_id"]
             expected = (explicit if sid == "override" else default, session)
             self.assertEqual((payload["verify_cmd"], payload["agy_session_dir"]), expected)
+            for key in ("intent", "acceptance", "disambiguation"):
+                self.assertEqual(payload[key], common[key])
             barrier.wait()
             self.commit(request)
             return TurnResult(True, 0, worker_state="completed", assumptions=(sid,))
