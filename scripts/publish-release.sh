@@ -163,6 +163,16 @@ def _run_smoke_checks(plugins_dir: Path, cfg_dir: Path) -> None:
         )
         mcp_bin = plugins_dir / "bbx-runtime" / "bin" / "bbx-mcp"
         if mcp_bin.is_file():
+            expected_proc = subprocess.run(
+                [
+                    sys.executable, "-B", "-c",
+                    "import json; from contracts.cli_contract import MCP_EXPOSED_SUBCOMMANDS, mcp_tool_name; "
+                    "print(json.dumps([mcp_tool_name(c) for c in MCP_EXPOSED_SUBCOMMANDS]))",
+                ],
+                cwd=plugins_dir / "bbx-runtime",
+                text=True, env=env, check=True, capture_output=True, timeout=15,
+            )
+            expected_tools = json.loads(expected_proc.stdout)
             requests = (
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
                 {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -174,8 +184,9 @@ def _run_smoke_checks(plugins_dir: Path, cfg_dir: Path) -> None:
                 text=True, env=env, check=True, capture_output=True, timeout=15,
             )
             initialized, listed = map(json.loads, proc.stdout.splitlines())
+            actual_tools = [tool.get("name") for tool in listed.get("result", {}).get("tools", ())]
             if (initialized.get("id") != 1 or initialized["result"]["serverInfo"]["name"] != "bbx"
-                    or listed.get("id") != 2 or len(listed["result"]["tools"]) != 8):
+                    or listed.get("id") != 2 or not expected_tools or actual_tools != expected_tools):
                 raise RuntimeError("BBX MCP handshake smoke check failed")
 
 
