@@ -641,6 +641,127 @@ class SecurityGuardContractTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.host(command=command).action, "abstain")
 
+    def test_coordinator_feature_ff_only_merge_abstains_while_main_and_bypasses_force_ask(self):
+        def git(cwd, *args):
+            subprocess.run(
+                ["git", "-C", str(cwd), *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+
+        feat_wt = self.root / "manual-feat"
+        release_wt = self.root / "release-wt"
+        detached_wt = self.root / "detached-wt"
+        git(self.repo, "init", "-b", "main")
+        git(self.repo, "config", "user.name", "Contract test")
+        git(self.repo, "config", "user.email", "contract@example.invalid")
+        (self.repo / "base.txt").write_text("base\n", encoding="utf-8")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-m", "initial")
+        git(self.repo, "worktree", "add", "-b", "feat/liaozhai", str(feat_wt))
+        git(self.repo, "worktree", "add", "-b", "feat/r1-cleanroom", str(self.child))
+        git(self.repo, "worktree", "add", "-b", "release/v1", str(release_wt))
+        git(self.repo, "worktree", "add", "--detach", str(detached_wt), "HEAD")
+
+        feat_q = shlex.quote(str(feat_wt))
+        child_q = shlex.quote(str(self.child))
+        repo_q = shlex.quote(str(self.repo))
+        for command, cwd in (
+            ("git merge --ff-only feat/r1-cleanroom", feat_wt),
+            (f"git -C {child_q} merge --ff-only feat/liaozhai", feat_wt),
+            (f"git -C {child_q} merge --ff-only feat/liaozhai", self.repo),
+            (
+                f"cd {feat_q} && echo inspect && git add base.txt && git commit -m ok "
+                f"&& git -C {child_q} merge --ff-only feat/liaozhai && git rev-parse HEAD",
+                self.repo,
+            ),
+            (
+                f"git -C {feat_q} merge --ff-only feat/r1-cleanroom "
+                f"&& git -C {child_q} merge --ff-only feat/r1-cleanroom",
+                self.repo,
+            ),
+            (f"git --no-pager -C {child_q} merge -q --ff-only -- feat/liaozhai", self.repo),
+            ("sh -c 'git merge --ff-only feat/r1-cleanroom'", feat_wt),
+        ):
+            with self.subTest(abstain=command, cwd=cwd.name):
+                self.assertEqual(self.host(command=command, cwd=cwd).action, "abstain")
+
+        for command, cwd in (
+            ("git merge --ff-only feat/liaozhai", self.repo),
+            (f"git -C {repo_q} merge --ff-only feat/liaozhai", feat_wt),
+            ("git merge --ff-only feat/liaozhai", release_wt),
+            ("git merge --ff-only feat/liaozhai", detached_wt),
+            ("git merge --ff-only feat/liaozhai", self.wt),
+            ("git merge feat/r1-cleanroom", feat_wt),
+            ("git merge --ff-only --no-ff feat/r1-cleanroom", feat_wt),
+            ("git merge --ff-only --squash feat/r1-cleanroom", feat_wt),
+            ("git merge --ff-only", feat_wt),
+            ("git merge --ff-only feat/r1-cleanroom main", feat_wt),
+            (f"git --git-dir={repo_q}/.git merge --ff-only feat/r1-cleanroom", feat_wt),
+            (f"git --work-tree={repo_q} merge --ff-only feat/r1-cleanroom", feat_wt),
+            ("git -c merge.ff=false merge --ff-only feat/r1-cleanroom", feat_wt),
+            (f"GIT_DIR={repo_q}/.git git merge --ff-only feat/r1-cleanroom", feat_wt),
+            (f"env GIT_DIR={repo_q}/.git git merge --ff-only feat/r1-cleanroom", feat_wt),
+            (f"export GIT_DIR={repo_q}/.git && git merge --ff-only feat/r1-cleanroom", feat_wt),
+            ("git switch main && git merge --ff-only feat/r1-cleanroom", feat_wt),
+            ("git switch main && sh -c 'git merge --ff-only feat/r1-cleanroom'", feat_wt),
+            ("sh -c 'git switch main' && git merge --ff-only feat/r1-cleanroom", feat_wt),
+            ("git merge --ff-only feat/r1-cleanroom; git switch main", feat_wt),
+        ):
+            with self.subTest(force_ask=command, cwd=cwd.name):
+                verdict = self.host(command=command, cwd=cwd)
+                self.assertEqual(verdict.action, "force_ask")
+                self.assertIn("git merge", verdict.reason)
+
+        self.assertEqual(
+            self.host(command="git merge --ff-only feat/liaozhai", login=self.lock, cwd=self.child).action, "deny",
+        )
+
+    def test_confirmation_verdicts_include_matched_reasons(self):
+        merge = self.bbx("merge-main", ".", "feat/topic", "a" * 40)
+        update = self.bbx("update-spec", ".", "run-1", "security", "--patch", "{}")
+        gc_apply = self.bbx("gc", ".", "--apply")
+        self.assertEqual(
+            self.host(command=merge).reason, "BBX operation requires host confirmation (bbx merge-main).",
+        )
+        self.assertEqual(
+            self.host(command=gc_apply).reason, "BBX operation requires host confirmation (bbx gc --apply).",
+        )
+        self.assertEqual(
+            self.host(command=update).reason, "BBX operation requires host confirmation (bbx update-spec).",
+        )
+        self.assertEqual(
+            self.host("bbx_merge_main", args={"repo": str(self.repo), "branch": "feat/topic", "verified_sha": "a" * 40}).reason,
+            "BBX operation requires host confirmation (bbx merge-main).",
+        )
+        self.assertEqual(
+            self.host(
+                "bbx_update_spec",
+                args={
+                    "repo": str(self.repo), "run_id": "run-1", "slice_id": "security",
+                    "patch": {"verify_cmd": "python3 -B -m unittest"},
+                },
+            ).reason,
+            "BBX operation requires host confirmation (bbx update-spec).",
+        )
+        self.assertEqual(
+            self.host(command="echo inspect && git merge feat/x").reason,
+            "Operation requires host confirmation (git merge).",
+        )
+        self.assertEqual(
+            self.host(command="git commit --amend && git push").reason,
+            "Operation requires host confirmation (git commit --amend, git push).",
+        )
+        self.assertEqual(
+            self.host(command="sh ./scripts/publish-release.sh").reason,
+            "Operation requires host confirmation (publish-release.sh).",
+        )
+        nested = "true"
+        for _ in range(4):
+            nested = shlex.join(["sh", "-c", nested])
+        self.assertEqual(
+            self.host(command=nested).reason,
+            "Operation requires host confirmation (nested shell depth).",
+        )
+
     def test_coordinator_shell_keeps_slice_worktrees_readonly(self):
         slice_path = shlex.quote(str(self.slice))
         worktree_glob = str(self.slice.parent / "wt-*")

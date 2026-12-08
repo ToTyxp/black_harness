@@ -44,6 +44,13 @@ _GIT_FORCE_ASK_SUBCOMMANDS = frozenset({
     "merge", "pull", "rebase", "cherry-pick", "reset", "update-ref", "read-tree", "am",
     "filter-branch", "filter-repo", "replace",
 })
+_FEATURE_BRANCH_PREFIX = "refs/heads/feat/"
+_SAFE_FF_MERGE_FLAGS = frozenset({
+    "--ff-only", "-q", "--quiet", "-v", "--verbose", "--stat", "-n", "--no-stat", "--progress", "--no-progress",
+})
+_HEAD_MUTATING_GIT_SUBCOMMANDS = frozenset({
+    "switch", "checkout", "symbolic-ref", "update-ref", "reset", "worktree", "branch",
+})
 # Git accepts unique long-option prefixes. Include competing names (e.g. force/format)
 # and mark options that consume a separate argument with '='.
 _CHECKOUT_OPTIONS = (
@@ -137,6 +144,17 @@ class CommandCheck:
     denied: str = ""
     confirm: bool = False
     ask: bool = False
+    confirm_reasons: tuple[str, ...] = ()
+    ask_reasons: tuple[str, ...] = ()
+
+
+def _merge_reasons(*groups: tuple[str, ...]) -> tuple[str, ...]:
+    merged: list[str] = []
+    for group in groups:
+        for item in group:
+            if item and item not in merged:
+                merged.append(item)
+    return tuple(merged)
 
 
 def _flag_present(args: tuple[str, ...], flags: frozenset[str]) -> bool:
@@ -219,6 +237,137 @@ def _is_destructive_git(subcommand: str, args: tuple[str, ...]) -> bool:
     if subcommand == "commit":
         return "--amend" in active
     return subcommand == "symbolic-ref" and positionals >= 2
+
+
+def _has_safe_ff_merge_options(git_options: tuple[str, ...]) -> bool:
+    flags = iter(git_options)
+    for option in flags:
+        if option == "-C":
+            if not next(flags, ""):
+                return False
+        elif option not in _GIT_SAFE_OPTIONS:
+            return False
+    return True
+
+
+def _has_pure_ff_only_merge_args(git_args: tuple[str, ...]) -> bool:
+    ff_only = False
+    positionals = 0
+    end_of_options = False
+    for arg in git_args:
+        if not end_of_options and arg in ("--", "--end-of-options"):
+            end_of_options = True
+            continue
+        if not end_of_options and arg.startswith("-"):
+            if arg not in _SAFE_FF_MERGE_FLAGS:
+                return False
+            ff_only |= arg == "--ff-only"
+        else:
+            if not arg:
+                return False
+            positionals += 1
+    return ff_only and positionals == 1
+
+
+def _is_checked_out_feature_branch(git_cwd: str) -> bool:
+    if not os.path.isdir(git_cwd):
+        return False
+    try:
+        refs = _git_paths(git_cwd, "symbolic-ref", "--quiet", "HEAD")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+    if len(refs) != 1:
+        return False
+    ref = refs[0].rstrip("\r\n")
+    return ref.startswith(_FEATURE_BRANCH_PREFIX) and len(ref) > len(_FEATURE_BRANCH_PREFIX) and "\n" not in ref
+
+
+def _is_safe_feature_ff_merge(
+    segment: ShellCommand,
+    words: tuple[str, ...],
+    git_subcommand: str,
+    git_args: tuple[str, ...],
+    git_options: tuple[str, ...],
+    git_cwd: str,
+    *,
+    head_uncertain: bool,
+) -> bool:
+    if head_uncertain or git_subcommand != "merge" or not segment.literal or segment.assignments:
+        return False
+    prefix = segment.words[:len(segment.words) - len(words)]
+    if any(
+        "GIT_" in word or word in ("-S", "--split-string") or word.startswith("--split-string=")
+        for word in prefix
+    ):
+        return False
+    if not _has_safe_ff_merge_options(git_options) or not _has_pure_ff_only_merge_args(git_args):
+        return False
+    return _is_checked_out_feature_branch(git_cwd)
+
+
+def _mutates_git_head_or_env(
+    segment: ShellCommand,
+    cwd: str,
+    paths: ProtectedPaths,
+    assignment_export: bool,
+) -> tuple[bool, bool]:
+    """Return (mutates_head_or_env, runs_opaque_shell) for a visible segment."""
+    if segment.assignments and any(word.startswith("GIT_") for word in segment.words[:segment.assignments]):
+        return True, False
+    if assignment_export and any(word.startswith("GIT_") for word in segment.words[1:]):
+        return True, False
+    words, _ = visible_execution(segment)
+    program = _program(words[0], cwd, paths) if words else ""
+    if program in ("export", "declare", "typeset", "local", "unset") and any("GIT_" in word for word in words[1:]):
+        return True, False
+    if program in (".", "eval", "source"):
+        return True, True
+    if program in SHELLS:
+        return False, True
+    if program == "git":
+        git_subcommand, _, _ = git_invocation(words[1:])
+        if git_subcommand in _HEAD_MUTATING_GIT_SUBCOMMANDS or not git_subcommand or any(
+            char in git_subcommand for char in "$`"
+        ):
+            return True, False
+    return False, False
+
+
+def _confirmation_reason(
+    program: str,
+    shell_argv: tuple[str, ...],
+    command_cwd: str,
+    paths: ProtectedPaths,
+    worker: bool,
+    git_subcommand: str,
+    git_args: tuple[str, ...],
+    git_options: tuple[str, ...],
+    git_cwd: str,
+    bbx_subcommand: str,
+    script: tuple[str, ...],
+    segment: ShellCommand,
+    words: tuple[str, ...],
+    *,
+    head_uncertain: bool,
+) -> str:
+    if program in _HOST_PROGRAMS | _RELEASE_SCRIPTS:
+        return program
+    if shell_argv:
+        shell_program = _program(shell_argv[0], command_cwd, paths)
+        if shell_program in _RELEASE_SCRIPTS:
+            return shell_program
+    if git_subcommand == "push":
+        return "git push"
+    if not worker and program == "git" and _is_destructive_git(git_subcommand, git_args):
+        if not _is_safe_feature_ff_merge(
+            segment, words, git_subcommand, git_args, git_options, git_cwd, head_uncertain=head_uncertain,
+        ):
+            return "git commit --amend" if git_subcommand == "commit" else f"git {git_subcommand}"
+    if bbx_subcommand in FORCE_ASK_BBX:
+        return f"bbx {bbx_subcommand}"
+    if bbx_subcommand == "gc" and "--apply" in script[2:]:
+        return "bbx gc --apply"
+    return ""
 
 
 def _program(word: str, cwd: str, paths: ProtectedPaths) -> str:
@@ -624,6 +773,7 @@ def _check_segment(
     assignment_export: bool = False,
     protected_globs: tuple[str, ...] = (),
     branch_lead_mode: BranchLeadMode = "",
+    head_uncertain: bool = False,
 ) -> tuple[CommandCheck, tuple[str, ...]]:
     here = (cwd,)
     words, directories = visible_execution(segment)
@@ -641,19 +791,16 @@ def _check_segment(
         os.path.basename(script[0]) in BBX_NAMES or _program(script[0], command_cwd, paths) in BBX_NAMES
     )
     bbx_subcommand = script[1] if bbx and len(script) > 1 else ""
-    ask = bbx_subcommand in ASK_BBX
-    confirmation = (
-        program in _HOST_PROGRAMS | _RELEASE_SCRIPTS
-        or bool(shell_argv and _program(shell_argv[0], command_cwd, paths) in _RELEASE_SCRIPTS)
-        or git_subcommand == "push"
-        or not worker and program == "git" and _is_destructive_git(git_subcommand, git_args)
-        or bbx_subcommand in FORCE_ASK_BBX
-        or bbx_subcommand == "gc" and "--apply" in script[2:]
-    )
+    ask_reasons = (f"bbx {bbx_subcommand}",) if bbx_subcommand in ASK_BBX else ()
     try:
         git_cwd, safe_git_options = _git_cwd(git_options, command_cwd, paths, boundary, worker, readonly)
     except ValueError as exc:
         return CommandCheck(str(exc)), here
+    confirm_reason = _confirmation_reason(
+        program, shell_argv, command_cwd, paths, worker, git_subcommand, git_args, git_options, git_cwd,
+        bbx_subcommand, script, segment, words, head_uncertain=head_uncertain,
+    )
+    confirm_reasons = (confirm_reason,) if confirm_reason else ()
     if reason := _path_denial(cwd, paths, boundary, worker):
         return CommandCheck(reason), here
     writes = _writes_files(program, git_args if program == "git" else args, git_subcommand)
@@ -712,16 +859,19 @@ def _check_segment(
     if nested_shell and depth >= 3:
         if worker:
             return CommandCheck("Nested shell evaluation exceeds inspection depth."), here
-        confirmation = True
+        confirm_reasons = _merge_reasons(confirm_reasons, ("nested shell depth",))
     elif nested_shell:
         nested = inspect_shell(
             split_commands(args[1], paths.home), command_cwd, paths, source=args[1],
             boundary=boundary, worker=worker, readonly=readonly, depth=depth + 1,
+            head_uncertain=head_uncertain,
         )
         if nested.denied:
             return nested, here
-        confirmation |= nested.confirm
-        ask |= nested.ask
+        confirm_reasons = _merge_reasons(confirm_reasons, nested.confirm_reasons)
+        ask_reasons = _merge_reasons(ask_reasons, nested.ask_reasons)
+    confirmation = bool(confirm_reasons)
+    ask = bool(ask_reasons)
     if worker:
         if confirmation or ask or bbx:
             return CommandCheck("This command requires the coordinator or a direct, bound BBX invocation."), here
@@ -743,7 +893,12 @@ def _check_segment(
             or program == "rg" and _flag_present(args, _RG_EXEC_OPTIONS)
         ):
             return CommandCheck("Read-only approvals disallow write operations or unverifiable shell syntax."), here
-    result = CommandCheck(confirm=confirmation, ask=ask and not confirmation)
+    result = CommandCheck(
+        confirm=confirmation,
+        ask=ask and not confirmation,
+        confirm_reasons=confirm_reasons,
+        ask_reasons=() if confirmation else ask_reasons,
+    )
     if program == "cd":
         operands = args[1:] if args[:1] == ("--",) else args
         if not segment.literal or len(operands) > 1 or (operands and operands[0].startswith("-")):
@@ -893,6 +1048,7 @@ def inspect_shell(
     depth: int = 0,
     protected_globs: tuple[str, ...] = (),
     branch_lead_mode: BranchLeadMode = "",
+    head_uncertain: bool = False,
 ) -> CommandCheck:
     """Check visible commands under possible working directories and bindings."""
     if branch_lead_mode == "child_wt" and protected_globs:
@@ -918,26 +1074,38 @@ def inspect_shell(
         and all(segment.separator in chain_separators for segment in segments[sequence_end + 1:])
     )
     skipped_locations: set[str] = set()
-    confirm = False
-    ask = False
+    confirm_reasons: tuple[str, ...] = ()
+    ask_reasons: tuple[str, ...] = ()
     visible = (
         _bound_segments(source, segments, paths.home) if not worker and source is not None
         else ({(segment, False)} for segment in segments)
     )
-    for index, (original, variants) in enumerate(zip(segments, visible)):
-        if not variants:
-            return CommandCheck("Too many possible shell variable bindings.")
+    segment_variants = list(zip(segments, visible))
+    if any(not variants for _, variants in segment_variants):
+        return CommandCheck("Too many possible shell variable bindings.")
+    any_head_mutation = head_uncertain
+    shell_indices: set[int] = set()
+    if not worker:
+        for index, (_, variants) in enumerate(segment_variants):
+            for segment, assignment_export in variants:
+                mutates, runs_shell = _mutates_git_head_or_env(segment, cwd, paths, assignment_export)
+                any_head_mutation |= mutates
+                if runs_shell:
+                    shell_indices.add(index)
+    for index, (original, variants) in enumerate(segment_variants):
+        segment_head_uncertain = any_head_mutation or bool(shell_indices - {index})
         destinations: set[str] = set()
         for location in locations:
             for segment, assignment_export in variants:
                 check, possible_cwds = _check_segment(
                     segment, location, paths, boundary, worker, readonly, depth, assignment_export=assignment_export,
                     protected_globs=protected_globs, branch_lead_mode=branch_lead_mode,
+                    head_uncertain=segment_head_uncertain,
                 )
                 if check.denied:
                     return check
-                confirm |= check.confirm
-                ask |= check.ask
+                confirm_reasons = _merge_reasons(confirm_reasons, check.confirm_reasons)
+                ask_reasons = _merge_reasons(ask_reasons, check.ask_reasons)
                 destinations.update(possible_cwds)
         if original.separator == "&&" and (direct_chain or (direct_tail and index > sequence_end)):
             if index < sequence_end:
@@ -948,4 +1116,11 @@ def inspect_shell(
             skipped_locations.clear()
         if len(locations | skipped_locations) > 32:
             return CommandCheck("Too many possible command working directories.")
-    return CommandCheck(confirm=confirm, ask=ask and not confirm)
+    confirm = bool(confirm_reasons)
+    ask = bool(ask_reasons) and not confirm
+    return CommandCheck(
+        confirm=confirm,
+        ask=ask,
+        confirm_reasons=confirm_reasons,
+        ask_reasons=() if confirm else ask_reasons,
+    )

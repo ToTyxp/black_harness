@@ -322,6 +322,10 @@ def _resolve_squad_lead_shell_scope(
     return None
 
 
+def _confirmation_message(prefix: str, reasons: tuple[str, ...]) -> str:
+    return f"{prefix} ({', '.join(reasons)})." if reasons else f"{prefix}."
+
+
 def _command_verdict(
     source: str,
     cwd: str,
@@ -364,9 +368,10 @@ def _command_verdict(
             reason = _locked_bbx(invocation, identity, cwd, protected.home)
             return ("deny", reason) if reason else ("allow", "")
         if subcommand in FORCE_ASK_BBX or (subcommand == "gc" and "--apply" in command.options):
-            return "force_ask", "BBX operation requires host confirmation."
+            label = "bbx gc --apply" if subcommand == "gc" else f"bbx {subcommand}"
+            return "force_ask", _confirmation_message("BBX operation requires host confirmation", (label,))
         if subcommand in ASK_BBX:
-            return "ask", "BBX operation requires host confirmation."
+            return "ask", _confirmation_message("BBX operation requires host confirmation", (f"bbx {subcommand}",))
         if subcommand in _COORDINATOR_BBX:
             return "allow", ""
 
@@ -388,9 +393,9 @@ def _command_verdict(
     if check.denied:
         return "deny", check.denied
     if check.confirm:
-        return "force_ask", "Operation requires host confirmation."
+        return "force_ask", _confirmation_message("Operation requires host confirmation", check.confirm_reasons)
     if check.ask:
-        return "ask", "BBX operation requires host confirmation."
+        return "ask", _confirmation_message("BBX operation requires host confirmation", check.ask_reasons)
     return ("allow", "") if lock is not None else ("abstain", "")
 
 
@@ -415,9 +420,9 @@ def _mcp_verdict(
         reason = _check_squad_lead_bbx(subcommand, args, cwd, protected, lock, binding, req)
         return GuardVerdict("deny" if reason else "allow", reason, identity)
     if subcommand in FORCE_ASK_BBX:
-        return GuardVerdict("force_ask", "BBX operation requires host confirmation.", identity)
+        return GuardVerdict("force_ask", _confirmation_message("BBX operation requires host confirmation", (f"bbx {subcommand}",)), identity)
     if subcommand in ASK_BBX:
-        return GuardVerdict("ask", "BBX operation requires host confirmation.", identity)
+        return GuardVerdict("ask", _confirmation_message("BBX operation requires host confirmation", (f"bbx {subcommand}",)), identity)
     return GuardVerdict("allow", identity=identity)
 
 
