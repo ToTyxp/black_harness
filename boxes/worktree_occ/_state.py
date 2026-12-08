@@ -86,6 +86,23 @@ def read_json_with_mtime(path):
         raise BbxError("state", "BAD_STATE_RECORD", f"{path}: {exc}") from exc
 
 
+@contextmanager
+def _reentrant_file_lock(path):
+    held = getattr(_held, "paths", None)
+    if held is None:
+        held = _held.paths = set()
+    key = (os.getpid(), path)
+    if key in held:
+        yield
+        return
+    with file_lock(path):
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.remove(key)
+
+
 class State:
     def __init__(self, common, workspace_root):
         self.common = common
@@ -96,24 +113,11 @@ class State:
         return directory(directory(self.root, create=create) / name, create=create)
 
     def policy_lock(self):
-        return file_lock(directory(self.root, create=True) / POLICY_LOCK_FILE)
+        return _reentrant_file_lock(directory(self.root, create=True) / POLICY_LOCK_FILE)
 
-    @contextmanager
     def run_lock(self, run_id):
         path = self.subdir(RUN_LOCKS_SUBDIR, create=True) / f"{run_id}.lock"
-        held = getattr(_held, "run_paths", None)
-        if held is None:
-            held = _held.run_paths = set()
-        key = (os.getpid(), path)
-        if key in held:
-            yield
-            return
-        with file_lock(path):
-            held.add(key)
-            try:
-                yield
-            finally:
-                held.remove(key)
+        return _reentrant_file_lock(path)
 
     def slice_lock(self, run_id, slice_id, *, blocking=False):
         path = self.subdir(SLICE_LOCKS_SUBDIR, create=True) / f"{run_id}__{slice_id}.lock"

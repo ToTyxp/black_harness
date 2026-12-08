@@ -65,17 +65,25 @@ def _clone_objects(repo, base, destination):
 def cow_sandbox(repo):
     """Yield an independent checkout with a detached HEAD and the source main ref if present."""
     repo = Path(repo).resolve()
-    base = g.head(repo)
+    with cow_sandbox_at(repo, g.head(repo), g.ref_oid(repo, g.MAIN_REF)) as checkout:
+        yield checkout
+
+
+@contextmanager
+def cow_sandbox_at(repo, head_sha, main_base_sha):
+    """Yield a detached checkout with the supplied HEAD and main commits."""
     with tempfile.TemporaryDirectory(prefix="bbx-cow-") as scratch:
         checkout = Path(scratch).resolve() / "work"
         checkout.mkdir()
-        _clone_objects(repo, base, checkout)
-        g.git(checkout, "checkout", "--quiet", "--detach", base)
-        main_oid = g.ref_oid(repo, g.MAIN_REF)
-        if main_oid is not None:
-            if g.git(checkout, "cat-file", "-e", f"{main_oid}^{{commit}}", check=False).returncode:
-                g.git(checkout, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", str(repo), main_oid)
-            g.git(checkout, "update-ref", g.MAIN_REF, main_oid)
+        _clone_objects(repo, head_sha, checkout)
+        g.git(checkout, "checkout", "--quiet", "--detach", head_sha)
+        if main_base_sha is not None:
+            if g.git(checkout, "cat-file", "-e", f"{main_base_sha}^{{commit}}", check=False).returncode:
+                g.git(checkout, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--",
+                      str(repo), main_base_sha)
+            g.git(checkout, "update-ref", g.MAIN_REF, main_base_sha)
+        elif main := g.ref_oid(checkout, g.MAIN_REF):
+            g.git(checkout, "update-ref", "--no-deref", "-d", g.MAIN_REF, main)
         yield checkout
 
 

@@ -24,6 +24,7 @@ class SubagentLock:
 class BranchWorktreeStatus:
     child_wt: Path
     registered: bool
+    protect: Tuple[str, ...] = ()
 
 
 class BranchBindingLookup(Protocol):

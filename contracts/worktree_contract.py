@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, Tuple
+from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Sequence, Tuple
 
 from vocab import BranchRef, CommitOid
 from .guard_contract import BranchWorktreeStatus
@@ -49,6 +49,60 @@ class SliceSpec:
     disambiguation: Tuple[str, ...] = ()
     effort: Optional[str] = None
     agy_session_dir: Optional[str] = None
+    plan: Optional[str] = None
+    prior_review: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class BranchContract:
+    protect: Tuple[str, ...] = ()
+    plan: Optional[str] = None
+    goal: str = ""
+    gate: str = ""
+    agy_session_dir: Optional[str] = None
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.plan or self.goal or self.gate or self.protect or self.agy_session_dir)
+
+
+@dataclass(frozen=True)
+class BranchReviewRecord:
+    round: int
+    contract_version: int
+    reviewed_sha: CommitOid
+    main_base_sha: CommitOid
+    diff_stat: str
+    out_path: str
+    verdict: Literal["PASS", "ISSUES_FOUND"]
+    intent_aligned: bool
+    base_refresh_only: bool = False
+
+
+@dataclass(frozen=True)
+class BranchInstanceSnapshot:
+    target_ref: BranchRef
+    instance_id: str
+    contract_version: int = 1
+    contract: BranchContract = BranchContract()
+    reviews: Tuple[BranchReviewRecord, ...] = ()
+    merged_verified_sha: Optional[CommitOid] = None
+
+
+@dataclass(frozen=True)
+class BranchReviewSnapshot:
+    branch: str
+    target_ref: BranchRef
+    child_wt: Path
+    sandbox_cwd: Path
+    instance_id: str
+    contract_version: int
+    contract: BranchContract
+    head_sha: CommitOid
+    main_base_sha: CommitOid
+    diff_stat: str
+    prior_review: Optional[str]
+    base_refresh_only: bool
 
 
 @dataclass(frozen=True)
@@ -68,7 +122,7 @@ class WorktreeOccPort(Protocol):
         repo: Path,
         *,
         branch: str,
-        goal: str,
+        goal: str = "",
         slices: Sequence[Mapping[str, Any]],
         run_id: Optional[str] = None,
         model: Optional[str] = None,
@@ -82,12 +136,23 @@ class WorktreeOccPort(Protocol):
 
     def child_create(self, repo: Path, branch: str) -> ChildWorktreeInfo: ...
 
+    def branch_configure(
+        self, repo: Path, branch: str, contract: BranchContract, *, reset: bool = False,
+    ) -> BranchInstanceSnapshot: ...
+
+    def open_branch_review(self, repo: Path, branch: str) -> AbstractContextManager[BranchReviewSnapshot]: ...
+
+    def commit_branch_review(
+        self, repo: Path, review: BranchReviewSnapshot, report: Mapping[str, Any], *,
+        out: Optional[Path] = None, agy_session_dir: Optional[str] = None,
+    ) -> BranchReviewRecord: ...
+
     def batch_init(
         self,
         repo: Path,
         *,
         branch: str,
-        goal: str,
+        goal: str = "",
         slices: Sequence[Mapping[str, Any]],
         run_id: Optional[str] = None,
     ) -> Mapping[str, Any]: ...

@@ -36,7 +36,7 @@ def spec(raw):
         if not isinstance(scope, Mapping) or scope.keys() - {"allowed", "protected"}:
             raise ValueError("Scope uses allowed and protected path arrays")
         normalized = {"scope": {key: scope_patterns(scope.get(key, ())) for key in ("allowed", "protected")}}
-        for key in ("intent", "verify_cmd", "objective", "tradeoff_bias"):
+        for key in ("intent", "verify_cmd", "goal", "objective", "tradeoff_bias"):
             value = raw.get(key, "")
             if not isinstance(value, str):
                 raise ValueError(f"{key} must be a string")
@@ -49,12 +49,13 @@ def spec(raw):
             if effort not in VALID_REASONING_EFFORTS:
                 raise ValueError(f"Invalid reasoning effort: {effort}")
             normalized["effort"] = effort
-        agy_session_dir = raw.get("agy_session_dir")
-        if agy_session_dir is not None:
-            if not isinstance(agy_session_dir, str):
-                raise ValueError("agy_session_dir must be a string")
-            if agy_session_dir.strip():
-                normalized["agy_session_dir"] = agy_session_dir
+        for key in ("agy_session_dir", "plan", "prior_review"):
+            value = raw.get(key)
+            if value is not None:
+                if not isinstance(value, str):
+                    raise ValueError(f"{key} must be a string")
+                if value.strip():
+                    normalized[key] = value
         for key in ("context_refs", "acceptance", "disambiguation"):
             values = raw.get(key, ())
             if key == "disambiguation" and isinstance(values, str):
@@ -69,9 +70,11 @@ def spec(raw):
 
 
 def missing_spec(value):
-    return [key for key in ("intent", "verify_cmd", "scope") if not (
-        value[key] if key != "scope" else value["scope"]["allowed"]
-    )]
+    return [key for key, supplied in (
+        ("intent", value["intent"] or value.get("plan") or value.get("goal")),
+        ("verify_cmd", value["verify_cmd"]),
+        ("scope", value["scope"]["allowed"]),
+    ) if not supplied]
 
 
 def item_for(run, sid):
@@ -106,18 +109,18 @@ def latest(item):
     return item["rounds"][-1] if item["rounds"] else None
 
 
-_AGY_SESSION_DIR_INSTRUCTIONS = (
-    "If agy_session_dir is present, first consult the coordinator's frozen plan artifacts there "
-    "(such as implementation_plan.md) or the artifact paths referenced by intent. "
-    "Use agy_session_dir as a read-only reference. Never modify the directory or its contents. "
-    "After any plan review, use the repository-relative context_refs to study the source, design the implementation, "
-    "and run focused verification."
+_PRIMARY_SOURCE_INSTRUCTIONS = (
+    "First consult any primary-source files referenced by plan, prior_review, or agy_session_dir "
+    "as strictly read-only references; never modify them. "
+    "When prior_review is present, resolve all P0/P1 blocking issues in it within scope.allowed. "
+    "Use repository-relative context_refs to study the source, design the minimal in-scope implementation "
+    "without speculative refactoring, and run focused verification."
 )
 
 
 WORKER_HARNESS_INSTRUCTIONS = (
     "Work inside this isolated slice checkout and follow the repository's own AGENTS.md or CLAUDE.md for domain style.\n"
-    f"- {_AGY_SESSION_DIR_INSTRUCTIONS}\n"
+    f"- {_PRIMARY_SOURCE_INSTRUCTIONS}\n"
     "- Write only within scope.allowed and never modify scope.protected, .git/, or .task-tmp/.\n"
     "- Keep scratch files inside $TMPDIR (never modify .task-tmp/), redirect build outputs to $TMPDIR when supported, and leave no uncommitted or non-ignored files before returning.\n"
     "- Commit logical steps with ./.task-tmp/bbx-step-git add and ./.task-tmp/bbx-step-git commit using '<feat|fix|refactor|test|docs|chore>(<slice_id>): <summary>' followed by 'Intent: ...', 'Approach: ...', and 'Verify: ...' lines (the commit-msg hook stamps BBX round trailers).\n"
@@ -130,11 +133,16 @@ WORKER_HARNESS_INSTRUCTIONS = (
 def _prompt(run, item, attempt, note, findings):
     payload = {
         "run_id": run["run_id"], "slice_id": item["slice_id"], "round_id": attempt["round_id"],
-        "base_sha": attempt["base_sha"], "goal": run["goal"], "expected_head_sha": attempt["expected_head_sha"],
+        "base_sha": attempt["base_sha"], "expected_head_sha": attempt["expected_head_sha"],
         "spec_version": attempt["spec_version"], **attempt["spec"], "findings": findings or "", "note": note,
     }
-    if "agy_session_dir" in payload:
-        payload["agy_session_dir_instructions"] = _AGY_SESSION_DIR_INSTRUCTIONS
+    if (
+        run["goal"]
+        and not attempt["spec"].get("plan")
+        and not attempt["spec"].get("goal")
+        and run["goal"] != attempt["spec"].get("intent")
+    ):
+        payload["goal"] = run["goal"]
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 

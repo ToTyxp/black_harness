@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -19,13 +20,14 @@ from unittest.mock import patch
 
 from boxes.security_guard.git_fence import check_git_fence
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _delivery, _git, _verify
+from boxes.worktree_occ import _clones, _delivery, _git, _verify
 from boxes.worktree_occ._rounds import WORKER_HARNESS_INSTRUCTIONS
-from boxes.worktree_occ._state import file_lock, write_json
+from boxes.worktree_occ._state import State, file_lock, write_json
 from boxes.worktree_occ.hooks.rules import check_path
-from contracts.runner_contract import TurnRequest, TurnResult
+from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
 from contracts.worktree_contract import (
     STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT, WORK_VERIFY_PASS_TAIL_CHARS,
+    BranchContract,
 )
 from vocab import BbxError
 
@@ -716,6 +718,327 @@ class WorktreeOccExam(unittest.TestCase):
             self.assertEqual(_git.ref_oid(checkout, _git.MAIN_REF), _git.head(self.repo))
             self.assertEqual(command(checkout, "diff", "refs/heads/main...HEAD").stdout, expected)
 
+    def test_branch_snapshot_lock_order_and_policy_reentrancy(self):
+        def worker(request):
+            self.commit(request)
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        _, state = _git.repository(self.repo)
+        with state.policy_lock():
+            with patch("boxes.worktree_occ._state.file_lock", side_effect=AssertionError("second flock")):
+                with state.policy_lock():
+                    pass
+            with self.assertRaises(BbxError) as busy, file_lock(state.root / ".policy.lock", blocking=False):
+                self.fail("The policy lock was released by its nested context")
+            self.assertEqual(busy.exception.code, "SLICE_LOCK_BUSY")
+
+        stack = []
+        acquisitions = set()
+        ranks = {"slice_lock": 0, "run_lock": 1, "policy_lock": 2}
+
+        def trace(name):
+            original = getattr(State, name)
+
+            @contextmanager
+            def traced(*args, **kwargs):
+                if stack:
+                    self.assertLessEqual(ranks[stack[-1]], ranks[name], (stack, name))
+                stack.append(name)
+                acquisitions.add(tuple(stack))
+                try:
+                    with original(*args, **kwargs):
+                        yield
+                finally:
+                    stack.pop()
+            return traced
+
+        create_worker = _clones.create_worker
+
+        def clone_without_policy(*args, **kwargs):
+            self.assertEqual(stack, ["slice_lock"])
+            return create_worker(*args, **kwargs)
+
+        with (patch.object(State, "policy_lock", trace("policy_lock")),
+              patch.object(State, "run_lock", trace("run_lock")),
+              patch.object(State, "slice_lock", trace("slice_lock")),
+              patch.object(_clones, "create_worker", side_effect=clone_without_policy)):
+            self.init(engine, "one")
+            self.assertIn(("run_lock", "policy_lock"), acquisitions)
+            self.assertTrue(engine.run_slice(self.repo, "batch", "one", auto_stage=True)["staged"])
+            acquisitions.clear()
+            with state.slice_lock("batch", "one"):
+                self.assertTrue(engine.land_batch(self.repo, "batch")["advanced"])
+            self.assertIn(("slice_lock", "run_lock", "policy_lock"), acquisitions)
+
+            with engine.open_branch_review(self.repo, "delivery") as review:
+                acquisitions.clear()
+                engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
+                                            agy_session_dir=str(self.root))
+            self.assertEqual(acquisitions, {("policy_lock",)})
+
+    def test_contract_upsert_rechecks_old_staged_slice_at_publication(self):
+        def worker(request):
+            self.commit(request)
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        contract = BranchContract(goal="Ship", gate="test -f base.txt", agy_session_dir=str(self.root))
+        original = engine.branch_configure(self.repo, "delivery", contract)
+        self.assertEqual(original.contract_version, 1)
+        self.assertEqual(engine.branch_configure(self.repo, "delivery", contract), original)
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True})
+        run = self.init(engine, "late")
+        self.assertEqual(run["slices"]["late"]["spec"]["contract_version"], original.contract_version)
+        self.assertTrue(engine.run_slice(self.repo, "batch", "late", auto_stage=True)["staged"])
+        updated = replace(contract, protect=("src/late.txt",))
+        prepare = _delivery._prepare
+
+        def upsert_during_prepare(*args, **kwargs):
+            snapshot = engine.branch_configure(self.repo, "delivery", updated)
+            self.assertEqual(snapshot.instance_id, original.instance_id)
+            self.assertEqual(snapshot.contract_version, 2)
+            return prepare(*args, **kwargs)
+
+        with (patch.object(_delivery, "_prepare", side_effect=upsert_during_prepare),
+              self.assertRaises(BbxError) as rejected):
+            engine.land_batch(self.repo, "batch", handoff=True)
+        self.assertEqual(rejected.exception.code, "GIT_FENCE_DENY")
+        self.assertIn("src/late.txt", str(rejected.exception))
+        self.assertEqual(_git.head(run["child_wt"]), self.base)
+        self.assertEqual(engine.status(self.repo)["branches"][0]["review_status"], "CONTRACT_CHANGED")
+        self.assertEqual(engine.resolve_child_worktree(self.repo, "delivery").protect, updated.protect)
+        self.assertEqual(self.init(engine, "late")["slices"]["late"]["spec"], run["slices"]["late"]["spec"])
+
+    def test_branch_work_inherits_only_latest_blocking_review_of_frozen_contract(self):
+        prompts = []
+
+        def worker(request):
+            prompts.append(parsed_prompt(request))
+            self.assertIn("resolve all P0/P1 blocking issues", request.instructions)
+            self.commit(request)
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        plan = self.root / "plan.md"
+        plan.write_text("# Delivery\n", encoding="utf-8")
+        contract = BranchContract(plan=str(plan), protect=("base.txt",), agy_session_dir=str(self.root))
+        instance = engine.branch_configure(self.repo, "delivery", contract)
+
+        def review(verdict):
+            with engine.open_branch_review(self.repo, "delivery") as case:
+                return engine.commit_branch_review(self.repo, case, {"verdict": verdict, "intent_aligned": True})
+
+        def work(sid):
+            result = engine.work(self.repo, branch="delivery", run_id=sid, default_verify_cmd="test -f base.txt",
+                                 slices=[{"slice_id": sid, "scope": {"allowed": ["src/**"],
+                                                                    "protected": ["src/protected.txt"]}}])
+            self.assertTrue(result["ok"], result)
+            return prompts[-1]
+
+        issues = review("ISSUES_FOUND")
+        repair = work("repair")
+        self.assertEqual(repair["prior_review"], issues.out_path)
+        self.assertEqual(repair["plan"], str(plan))
+        self.assertEqual(repair["agy_session_dir"], str(self.root))
+        self.assertEqual(repair["instance_id"], instance.instance_id)
+        self.assertEqual(repair["contract_version"], instance.contract_version)
+        self.assertEqual(repair["scope"]["protected"], ["src/protected.txt", "base.txt"])
+        self.assertNotIn("goal", repair)
+        review("PASS")
+        self.assertNotIn("prior_review", work("feature"))
+        review("ISSUES_FOUND")
+        engine.branch_configure(self.repo, "delivery", replace(contract, gate="test -d src"))
+        self.assertNotIn("prior_review", work("new-contract"))
+        self.assertEqual(plan.read_text(encoding="utf-8"), "# Delivery\n")
+
+    def test_reviews_pin_both_oids_and_append_with_cas(self):
+        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        contract = BranchContract(goal="Review", agy_session_dir=str(self.root))
+        instance = engine.branch_configure(self.repo, "delivery", contract)
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
+        report = {"verdict": "PASS", "intent_aligned": True}
+
+        def status():
+            return engine.status(self.repo)["branches"][0]["review_status"]
+
+        self.assertEqual(status(), "UNREVIEWED")
+        (child / "untracked").touch()
+        with self.assertRaises(BbxError) as dirty, engine.open_branch_review(self.repo, "delivery"):
+            self.fail("Opened a review on a dirty checkout")
+        self.assertEqual(dirty.exception.code, "DIRTY_CHILD_WORKTREE")
+        (child / "untracked").unlink()
+        (child / "base.txt").write_text("child\n", encoding="utf-8")
+        command(child, "commit", "-am", "Change child")
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            with self.assertRaises(BbxError):
+                engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": "true"})
+            self.assertEqual(status(), "UNREVIEWED")
+            first = engine.commit_branch_review(self.repo, review, report, out=self.root / "export.json")
+            self.assertEqual(json.loads((self.root / "export.json").read_bytes()), report)
+        self.assertEqual(status(), "FRESH")
+        command(child, "commit", "--allow-empty", "-m", "Move child")
+        self.assertEqual(status(), "HEAD_ADVANCED")
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            self.assertEqual(review.prior_review, first.out_path)
+            second = engine.commit_branch_review(self.repo, review, report)
+
+        (self.repo / "src/protected.txt").write_text("main\n", encoding="utf-8")
+        command(self.repo, "commit", "-am", "Advance main")
+        self.assertEqual(status(), "MAIN_DRIFTED")
+        head, main = _git.head(child), _git.head(self.repo)
+        expected = command(child, "diff", "--shortstat", f"{main}...{head}").stdout.strip()
+        self.assertNotEqual(expected, command(child, "diff", "--shortstat", main, head).stdout.strip())
+        sandbox_at = _delivery.cow_sandbox_at
+
+        def advance_after_pin(repo, pinned_head, pinned_main):
+            command(child, "commit", "--allow-empty", "-m", "Move child again")
+            command(self.repo, "commit", "--allow-empty", "-m", "Move main again")
+            return sandbox_at(repo, pinned_head, pinned_main)
+
+        with (patch.object(_delivery, "cow_sandbox_at", side_effect=advance_after_pin),
+              engine.open_branch_review(self.repo, "delivery") as review):
+            self.assertEqual((review.head_sha, review.main_base_sha), (head, main))
+            self.assertEqual((_git.head(review.sandbox_cwd), _git.ref_oid(review.sandbox_cwd, _git.MAIN_REF)),
+                             (head, main))
+            self.assertEqual(review.diff_stat, expected)
+            self.assertTrue(review.base_refresh_only)
+            self.assertEqual(review.prior_review, second.out_path)
+            with ThreadPoolExecutor(2) as workers:
+                reports = list(workers.map(lambda _: engine.commit_branch_review(self.repo, review, report), range(2)))
+            self.assertEqual(sorted(row.round for row in reports), [3, 4])
+            self.assertTrue(all(row.base_refresh_only for row in reports))
+            archive_dir = self.root / "scratch" / "bbx-reviews" / instance.instance_id
+            self.assertEqual(sorted(path.name for path in archive_dir.iterdir()), [f"r{n}.json" for n in range(1, 5)])
+            with self.assertRaises(BbxError):
+                engine.commit_branch_review(self.repo, review, {**report, "verdict": "ISSUES_FOUND"},
+                                            out=Path(first.out_path))
+            self.assertEqual(json.loads(Path(first.out_path).read_bytes()), report)
+            self.assertEqual(status(), "HEAD_ADVANCED")
+            rotated = engine.branch_configure(self.repo, "delivery", contract, reset=True)
+            self.assertNotEqual(rotated.instance_id, instance.instance_id)
+            self.assertEqual(rotated.reviews, ())
+            with self.assertRaises(BbxError) as stale:
+                engine.commit_branch_review(self.repo, review, report)
+            self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
+        self.assertFalse(review.sandbox_cwd.exists())
+        self.assertEqual(status(), "UNREVIEWED")
+
+    def test_merge_recovery_and_cleanup_are_owned_by_the_branch_instance(self):
+        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        contract = BranchContract(goal="Deliver", agy_session_dir=str(self.root))
+        first = engine.branch_configure(self.repo, "delivery", contract)
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
+        command(child, "commit", "--allow-empty", "-m", "Delivery")
+        verified = _git.head(child)
+        _, state = _git.repository(self.repo)
+        advance = _git.advance
+
+        def fail_after_merge(*args, **kwargs):
+            advance(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            with patch.object(_git, "advance", side_effect=fail_after_merge), self.assertRaises(KeyboardInterrupt):
+                engine.merge_main(self.repo, "delivery", verified)
+            records = state.subdir("merges")
+            pending, = records.glob(".*.pending")
+            old_record = json.loads(pending.read_bytes())
+            del old_record["cleanup"]
+            write_json(pending, old_record)
+            self.assertEqual(engine.child_create(self.repo, "delivery").instance_id, first.instance_id)
+            sealed = _delivery.load_branch_snapshot(state, first.target_ref)
+            self.assertEqual(sealed.merged_verified_sha, verified)
+            self.assertEqual(list(state.subdir("merges").glob(".*.pending")), [])
+            self.assertTrue(child.is_dir())
+            self.assertEqual(engine.status(self.repo)["branches"], [])
+            with self.assertRaises(BbxError) as stale:
+                engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True})
+            self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
+        first_receipt = engine.merge_main(self.repo, "delivery", verified)
+        second = engine.branch_configure(self.repo, "delivery", contract, reset=True)
+        self.assertNotEqual(second.instance_id, first.instance_id)
+        self.assertEqual(_git.head(child), verified)
+        with patch.object(_git, "advance", side_effect=fail_after_merge), self.assertRaises(KeyboardInterrupt):
+            engine.merge_main(self.repo, "delivery", verified, cleanup=True)
+        third = engine.branch_configure(self.repo, "delivery", contract)
+        self.assertNotIn(third.instance_id, (first.instance_id, second.instance_id))
+        self.assertEqual(_git.head(child), verified)
+        receipts = {row["instance_id"]: row for row in state.records("merges")}
+        self.assertEqual(set(receipts), {first.instance_id, second.instance_id})
+        self.assertEqual(receipts[first.instance_id]["main_before"], first_receipt["main_before"])
+        self.assertIsNone(third.merged_verified_sha)
+        third_receipt = engine.merge_main(self.repo, "delivery", verified, cleanup=True)
+        self.assertEqual(third_receipt["instance_id"], third.instance_id)
+        self.assertFalse(child.exists())
+        self.assertIsNone(_delivery.load_branch_snapshot(state, third.target_ref))
+
+    def test_review_archive_retries_failed_publication_without_overwriting_reports(self):
+        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        instance = engine.branch_configure(self.repo, "delivery", BranchContract(goal="Review"))
+        report = {"verdict": "PASS", "intent_aligned": True}
+        with (engine.open_branch_review(self.repo, "delivery") as review,
+              patch.object(_delivery.tempfile, "gettempdir", return_value=str(self.root))):
+            archive = self.root / "bbx-reviews" / instance.instance_id / "r1.json"
+            with (patch.object(_delivery, "save_branch_snapshot", side_effect=OSError("snapshot write failed")),
+                  self.assertRaisesRegex(OSError, "snapshot write failed")):
+                engine.commit_branch_review(self.repo, review, report)
+            self.assertEqual(list(archive.parent.iterdir()), [])
+            self.assertEqual(engine.status(self.repo)["branches"][0]["review_status"], "UNREVIEWED")
+
+            orphan = archive.with_name(".r1.json.pending")
+            write_json(archive, {"existing": True})
+            with self.assertRaises(FileExistsError):
+                engine.commit_branch_review(self.repo, review, report)
+            self.assertEqual(json.loads(archive.read_bytes()), {"existing": True})
+            os.link(archive, orphan)
+            recorded = engine.commit_branch_review(self.repo, review, report)
+            self.assertEqual((recorded.round, recorded.out_path), (1, str(archive)))
+            self.assertEqual(json.loads(archive.read_bytes()), report)
+            self.assertEqual(list(archive.parent.iterdir()), [archive])
+
+    def test_legacy_branch_snapshot_and_gc_recheck_under_lock(self):
+        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        child = engine.child_create(self.repo, "delivery")
+        target = child.target_ref
+        _, state = _git.repository(self.repo)
+        path = _delivery._instance_path(state, target)
+        write_json(path, {"target_ref": target, "instance_id": child.instance_id})
+        legacy = _delivery.load_branch_snapshot(state, target)
+        self.assertFalse(legacy.contract.configured)
+        self.assertEqual(legacy.contract_version, 1)
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            self.assertEqual(review.instance_id, legacy.instance_id)
+            self.assertFalse(review.contract.configured)
+        command(self.repo, "worktree", "remove", child.child_wt)
+        command(self.repo, "branch", "-D", child.branch)
+        self.assertTrue(engine.gc(self.repo)["branches"][0]["reclaimable"])
+
+        original_lock = State.policy_lock
+
+        @contextmanager
+        def restore_ref_before_lock(locked_state):
+            _git.publish_ref(self.repo, target, self.base)
+            with original_lock(locked_state):
+                yield
+
+        with patch.object(State, "policy_lock", restore_ref_before_lock):
+            self.assertEqual(engine.gc(self.repo, apply=True)["removed_branches"], [])
+        self.assertEqual(_delivery.load_branch_snapshot(state, target), legacy)
+        command(self.repo, "branch", "-D", child.branch)
+
+        @contextmanager
+        def replace_snapshot_before_lock(locked_state):
+            with original_lock(locked_state):
+                _delivery.save_branch_snapshot(state, replace(legacy, instance_id="inst_replacement"))
+                yield
+
+        with patch.object(State, "policy_lock", replace_snapshot_before_lock):
+            self.assertEqual(engine.gc(self.repo, apply=True)["removed_branches"], [])
+        self.assertEqual(engine.gc(self.repo, apply=True)["removed_branches"], [target])
+        self.assertFalse(path.exists())
+
     def test_verify_runs_committed_tree_in_writable_ephemeral_checkout(self):
         frozen = (
             'test ! -e .git && test -f base.txt '
@@ -1154,12 +1477,12 @@ class WorktreeOccExam(unittest.TestCase):
         def worker(request):
             payload = parsed_prompt(request)
             self.assertEqual(payload["agy_session_dir"], str(session))
-            guidance = payload["agy_session_dir_instructions"]
             self.assertIsInstance(request, TurnRequest)
-            self.assertIn(guidance, request.instructions)
-            for phrase in ("first consult", "implementation_plan.md", "intent", "read-only", "Never modify"):
-                self.assertIn(phrase, guidance)
-            self.assertLess(guidance.index("implementation_plan.md"), guidance.index("context_refs"))
+            self.assertNotIn("agy_session_dir_instructions", payload)
+            self.assertEqual(request.instructions.count("strictly read-only references"), 1)
+            self.assertNotIn("goal", payload)
+            self.assertEqual(request.output_schema, WORKER_RECEIPT_SCHEMA)
+            self.assertTrue(all(field["description"] for field in request.output_schema["properties"].values()))
             self.assertEqual((request.model, request.effort), ("exam-model", "high"))
             self.commit(request, destination="README.md")
             return TurnResult(True, 0, worker_state="completed", assumptions=("README is new",))

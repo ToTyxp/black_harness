@@ -49,9 +49,20 @@ WORKER_RECEIPT_SCHEMA: Mapping[str, Any] = {
     "additionalProperties": False,
     "required": ["state", "summary", "assumptions"],
     "properties": {
-        "state": {"type": "string", "enum": ["completed", "blocked", "failed"]},
-        "summary": {"type": "string"},
-        "assumptions": {"type": "array", "items": {"type": "string"}},
+        "state": {
+            "type": "string",
+            "enum": ["completed", "blocked", "failed"],
+            "description": "completed after committing clean verified changes; blocked if an external dependency or environment limit prevents verify_cmd; failed otherwise.",
+        },
+        "summary": {
+            "type": "string",
+            "description": "Concise summary of committed SHA, changed files, verify_cmd result, or blocking error.",
+        },
+        "assumptions": {
+            "type": "array",
+            "description": "Material assumptions made while implementing this slice; empty array if none.",
+            "items": {"type": "string"},
+        },
     },
 }
 
