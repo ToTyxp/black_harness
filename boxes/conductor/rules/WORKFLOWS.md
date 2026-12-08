@@ -22,18 +22,20 @@ description: BBX 隔离编队、异常恢复、验测交付与审查手册。
 
 ## 三层分支交付
 
-主控管理 `main` 与用户验收，按分支复杂度用 `flash` 或 `inherit` 唤起 [bbx-squad-lead](../agents/bbx-squad-lead.md)。每名队长负责一个交付分支 `feat/<slug>` 及其 `child_wt`，通过 BBX 将切片实现交给独立 `wt-*` 中的 Codex 工兵。主控交接固定验收清单、锁定取舍和 `coordinator_cid`，消息首行使用分支锁。
+主控管理 `main` 与用户验收，唤起 [bbx-squad-lead](../agents/bbx-squad-lead.md) 时按编排复杂度选模。无详案、多波次依赖演进或复杂跨片薄接线恢复选 `inherit`。其余主控已给详案的单波次或清晰并行分支选 `flash`，与底层代码复杂度无关。
+
+每名队长负责一个交付分支 `feat/<slug>` 及其 `child_wt`，负责拆片、派工、恢复、薄接线和收口 CoW 审查。独立 `wt-*` 中的 Codex 工兵负责查阅主控计划工件和源码、编码设计、实现与聚焦验测。主控交接固定验收清单、锁定取舍和 `coordinator_cid`，消息首行使用分支锁。
 
 ```text
 [SUBAGENT_LOCK role=squad_lead branch=feat/<slug> repo=<repo_real> protect=<csv>]
 [SUBAGENT_LOCK role=squad_lead branch=feat/runtime repo=/path/to/repo protect=AGENTS.md,docs/architecture.md,tests/contracts/**]
 ```
 
-按任务选择 `protect=` 的仓库相对 glob。示例保护治理文件和既有验测，若任务允许修改架构文档则从锁中移除该文档。路径含空格时用引号包裹对应字段值。守卫同时限制队长在 `child_wt` 的写入，并要求工兵有效 `scope.protected` 覆盖锁内全部 glob。队长优先用 MCP，宿主不给自定义子代理开放 MCP 时使用等价 CLI。
+按任务选择 `protect=` 的仓库相对 glob。示例保护治理文件和既有验测，若任务允许修改架构文档则从锁中移除该文档。路径含空格时用引号包裹对应字段值。守卫同时限制队长在 `child_wt` 的写入，并要求工兵有效 `scope.protected` 覆盖锁内全部 glob。队长优先用 MCP，宿主不给自定义子代理开放 MCP 时直接调用等价 BBX CLI 的绝对路径入口。
 
 ## `bbx_work` 隔离派工
 
-派工和审查都传主控的 `coordinator_cid`，MCP 用 `agy_session`，CLI 用 `--agy-session <cid>`。BBX 按会话 ID 零拷贝交接上下文，队长补充任务意图、写入范围和验收条件。
+派工和审查都传主控的 `coordinator_cid`，MCP 用 `agy_session`，CLI 用 `--agy-session <cid>`。BBX 按会话 ID 零拷贝交接上下文，队长在 `intent` 写本波分工、写入边界、已有计划的路径与章节、关键验收红线。
 
 - **N=1 单任务**。传 `intent`、交付分支 `branch` 和必填的可执行 `verify_cmd`，直接运行单切片，无需 `slices.json`。默认全仓可写，可用 `allow` 收窄、用 `protect` 透传锁内全部 glob，并通过 `context_refs` 指向仓内接口、契约和测试。
 - **N>1 并行切片**。用 `slices` 传数组，或用 `slices_file` 指向 JSON 文件。按核心实现模块划分互不重叠的写入范围。每片写清标识、意图、目标、`scope.allowed`、`scope.protected`、`context_refs` 和验收条件。切片缺省的 `verify_cmd` 继承批次级 `verify_cmd`，单片可覆盖。批次 `protect` 与每片的 `scope.protected` 取并集。分支锁使用 `--slices-file` 时必须在批次 `--protect` 透传锁内全部 glob。
@@ -51,7 +53,7 @@ description: BBX 隔离编队、异常恢复、验测交付与审查手册。
 
 ## `bbx_exec` 探路与实证审查
 
-队长在主仓只读探路，定点查源码、公开契约与契约测试，Git 查询使用 `git --no-optional-locks`；对独立问题可用 `readonly` 和 `multi_agent=true` 并行探路。按用户要求进行的计划核验也使用 `readonly`，档位与输入见 [bbx-plan-max](../skills/bbx-plan-max/SKILL.md)。
+队长按 [只读探路规程](../agents/bbx-squad-lead.md#2-低成本只读探路) 依据主控详案或文件与验收清单直接派工，无详案且任务模糊时定点查公开契约，将广域摸底交给 `readonly` 和 `multi_agent=true`。按用户要求进行的计划核验也使用 `readonly`，档位与输入见 [bbx-plan-max](../skills/bbx-plan-max/SKILL.md)。
 
 队长在分支波次全部合流后调用 `bbx_exec(sandbox='cow', multi_agent=true, agy_session=..., schema="<conductor_prompts>/CODE_REVIEW_SCHEMA.json")`，把登记的 `child_wt` 作为 `repo`，为 `instructions` 传已安装的审查提示词绝对路径。按 [队长审查规程](../agents/bbx-squad-lead.md#4-分支收口集中审查) 在审查范围中注明 `main_base_sha`。在隔离副本对照主控会话核验锁定意图，并行实跑门禁与边界探针，排查关键漏测。将实证缺陷填入审查 JSON 的 `issues`。发现问题时补派一轮 `bbx_work`，修正后按最终变更面复审。以 CoW 审查回执的 `repo_head_sha` 为 `reviewed_sha` 的唯一依据。
 
@@ -94,7 +96,7 @@ description: BBX 隔离编队、异常恢复、验测交付与审查手册。
 
 ## `bbx_status` 运行状态
 
-按仓库、批次和切片逐级查看账本。用 `pool=true` 查看热池，用 `probe=true` 运行健康探测，需要近期账本统计时加 `stats=true`。
+按仓库、批次和切片逐级查看账本。查询仓库时，`bbx_status` 不传 `run_id` 则返回近期批次与合入记录的轻量摘要，传 `run_id` 可查批次明细。常规派工无需在冷启动时空跑 `bbx_status`，有恢复或排查需求时按需查询。用 `pool=true` 查看热池，用 `probe=true` 运行健康探测，需要近期账本统计时加 `stats=true`。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx status <repo> <run_id> <slice_id>

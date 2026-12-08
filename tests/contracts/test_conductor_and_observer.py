@@ -171,6 +171,44 @@ class ConductorTests(unittest.TestCase):
             ("run", frozenset({"--rebase-target", "--auto-stage"})),
         }.issubset(examples))
 
+    def test_orchestration_guides_keep_role_boundaries_and_model_selection(self):
+        gemini = (CONDUCTOR / "rules/GEMINI.md").read_text(encoding="utf-8")
+        workflows = (CONDUCTOR / "rules/WORKFLOWS.md").read_text(encoding="utf-8")
+        skill = (CONDUCTOR / "skills/bbx-plan-max/SKILL.md").read_text(encoding="utf-8")
+        squad = (CONDUCTOR / "agents/bbx-squad-lead.md").read_text(encoding="utf-8")
+
+        for name, guide in (("GEMINI", gemini), ("WORKFLOWS", workflows), ("bbx-plan-max", skill)):
+            with self.subTest(guide=name):
+                self.assertIn("按编排复杂度选模", guide)
+                self.assertIn("无详案、多波次依赖演进或复杂跨片薄接线恢复选 `inherit`", guide)
+                self.assertIn("主控已给详案的单波次或清晰并行分支选 `flash`，与底层代码复杂度无关", guide)
+
+        for name, guide in (("队长规程", squad), ("GEMINI", gemini), ("WORKFLOWS", workflows)):
+            with self.subTest(guide=name):
+                self.assertRegex(guide, r"队长[^。\n]*负责拆片、派工、恢复、薄接线和收口 CoW 审查")
+                self.assertRegex(guide, r"Codex 工兵[^。\n]*负责[^。\n]*源码、编码设计、实现[和与]聚焦验测")
+
+        for anchor in (
+            "优先只读查阅主控计划工件与 `context_refs`",
+            "最多做 1 次目录或接口签名核对，随即派 `bbx_work`",
+            "严禁通读待改实现正文、全量单测或用 `git show` 翻阅历史",
+            "无详案且任务模糊时，用 `read_file` 定点查主仓公开契约",
+            "`intent` 只写本波分工、写入边界、已有计划的路径与章节、关键验收红线",
+            "严禁重抄计划正文、代推公式或写伪代码",
+            "只按需读取 `bbx_work` 和 `bbx_exec` 的 schema",
+            "非恢复场景不预读未用 schema 或 [派工与合流手册]",
+            "不空跑 `bbx_status`",
+            "直接调用等价 BBX CLI 的绝对路径入口，禁止前置 `cd`",
+            "普通 Shell 或 Git 命令跨工作树执行时，显式使用 `cd <repo> && ...`、`cd <child_wt> && ...` 或 Git 的 `git -C`",
+            "只核对回执摘要、`git --no-optional-locks status --porcelain` 和 `git diff --shortstat`",
+            "严禁逐行通读 `child_wt` 源码自审。清完全部开放批次后直接进入独立 CoW 审查",
+            "视觉和架构防作弊红线写入审查范围",
+        ):
+            self.assertIn(anchor, squad)
+
+        self.assertIn("`bbx_status` 不传 `run_id` 则返回近期批次与合入记录的轻量摘要", workflows)
+        self.assertIn("常规派工无需在冷启动时空跑 `bbx_status`", workflows)
+
     def test_branch_review_schema_is_strict(self):
         schema = json.loads((CONDUCTOR / "prompts" / REVIEW_SCHEMA).read_text(encoding="utf-8"))
         string = {"type": "string"}

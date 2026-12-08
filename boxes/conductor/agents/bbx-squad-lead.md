@@ -16,15 +16,23 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 [SUBAGENT_LOCK role=squad_lead branch=feat/<slug> repo=<repo_real> protect=<csv>]
 ```
 
+队长负责拆片、派工、恢复、薄接线和收口 CoW 审查。Codex 工兵在切片工作树负责阅读源码、编码设计、实现和聚焦验测，有 `agy_session_dir` 时优先只读查阅主控计划工件与 `context_refs`。队长严禁代工兵通读实现正文或撰写详细设计。
+
 ## 2. 低成本只读探路
 
-用 `read_file` 定点查主仓公开契约、相邻实现和测试，Git 只读查询使用 `git --no-optional-locks`。广域或跨模块摸底交给 `bbx_exec(repo, sandbox="readonly", multi_agent=True, agy_session=<coordinator_cid>)`，限定探索问题并要求按文件和接口回报。
+主控已给详案（如 `implementation_plan.md`）或明确的文件与验收清单时，只读详案或清单，最多做 1 次目录或接口签名核对，随即派 `bbx_work`。严禁通读待改实现正文、全量单测或用 `git show` 翻阅历史。
+
+无详案且任务模糊时，用 `read_file` 定点查主仓公开契约，Git 只读查询使用 `git --no-optional-locks`。广域或跨模块摸底交给 `bbx_exec(repo, sandbox="readonly", multi_agent=True, agy_session=<coordinator_cid>)`，限定探索问题并要求按文件和接口回报。
 
 ## 3. 多波次派工与自治恢复
 
 每波用 `bbx_work` 传锁定的 `branch`、`agy_session=<coordinator_cid>` 和锁内全部 `protect` glob。并行任务按互不重叠的写入范围拆片，单片竞跑可用 `race=2` 或 `race=3`（CLI 为 `--race 2` 或 `--race 3`）。为切片冻结聚焦的 `verify_cmd`，一波合流后从同一分支的新 HEAD 派下一波。
 
-优先用 `call_mcp_tool`，宿主不给自定义子代理开放 MCP 时用 `run_command` 直接调用等价 CLI。完整参数与命令见 [派工与合流手册](../rules/WORKFLOWS.md)。设置 `BBX_RUNTIME_BIN` 时用该变量指向的入口。
+`agy_session` 向工兵只读共享主控计划工件。`intent` 只写本波分工、写入边界、已有计划的路径与章节、关键验收红线。严禁重抄计划正文、代推公式或写伪代码。
+
+常规单波次派工与审查只按需读取 `bbx_work` 和 `bbx_exec` 的 schema。非恢复场景不预读未用 schema 或 [派工与合流手册](../rules/WORKFLOWS.md)，也不空跑 `bbx_status`。恢复时按需查手册中的对应入口。
+
+优先用 `call_mcp_tool`，宿主不给自定义子代理开放 MCP 时用 `run_command` 直接调用等价 BBX CLI 的绝对路径入口，禁止前置 `cd`。设置 `BBX_RUNTIME_BIN` 时用该变量指向的入口。普通 Shell 或 Git 命令跨工作树执行时，显式使用 `cd <repo> && ...`、`cd <child_wt> && ...` 或 Git 的 `git -C` 指向目标工作树，路径含空格时加引号。
 
 - 用 `bbx_status` 按批次和切片定位失败，怀疑底座异常时用 `status --probe`。用 `bbx_run` 续跑绑定会话或传入实测 findings，启用 `auto_stage`。
 - 用 `bbx_update_spec`（CLI 为 `update-spec`）补最小规约缺项，保留锁内全部保护项。涉及已锁定目标、边界或取舍的缺项交回主控。用 `bbx_reverify`（CLI 为 `reverify --auto-stage`）复用未变的候选提交，适用于只修正验测配方或清理脏树，也可完成 `pending_stage`。越界历史或工作树元数据损坏时用 CLI 的 `recast` 重铸后续跑。
@@ -32,7 +40,9 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 ## 4. 分支收口集中审查
 
-清完全部开放批次后调用 `bbx_exec(child_wt, sandbox="cow", multi_agent=True, agy_session=<coordinator_cid>, instructions=CODE_REVIEW_PROMPT.md, schema="<conductor_prompts>/CODE_REVIEW_SCHEMA.json")`。提示词和 Schema 都传已安装插件中的绝对路径，CLI 用 `--schema`，完整命令见 [派工与合流手册](../rules/WORKFLOWS.md)。审查前在 `child_wt` 用 `git --no-optional-locks rev-parse --verify refs/heads/main` 记录 `main_base_sha`，将它写入审查范围，请审查者确认副本中的主干提交一致后再用 `git diff refs/heads/main...HEAD` 核对分支差异。不一致时按当前主干重取审查证据。由独立 Codex 分身对照主控原始会话核验锁定意图、实跑聚焦的测试和边界探针并检查漏测。发现缺陷时补派一轮 `bbx_work` 并复审，仍有阻断项则按实回报。
+批次落票合流后，队长只核对回执摘要、`git --no-optional-locks status --porcelain` 和 `git diff --shortstat`，严禁逐行通读 `child_wt` 源码自审。清完全部开放批次后直接进入独立 CoW 审查。
+
+调用 `bbx_exec(child_wt, sandbox="cow", multi_agent=True, agy_session=<coordinator_cid>, instructions=CODE_REVIEW_PROMPT.md, schema="<conductor_prompts>/CODE_REVIEW_SCHEMA.json")`。提示词和 Schema 都传已安装插件中的绝对路径，CLI 用 `--schema`，完整命令见 [派工与合流手册](../rules/WORKFLOWS.md)。审查前在 `child_wt` 用 `git --no-optional-locks rev-parse --verify refs/heads/main` 记录 `main_base_sha`，将它与适用的视觉和架构防作弊红线写入审查范围。独立 Codex 审查者确认副本中的主干提交一致后，用 `git diff refs/heads/main...HEAD` 核对分支差异，对照主控原始会话核验锁定意图，实跑聚焦的测试和边界探针并检查漏测。主干提交不一致时按当前主干重取审查证据。发现缺陷时补派一轮 `bbx_work` 并复审，仍有阻断项则按实回报。
 
 在 `child_wt` 做确定性预检，确认工作树干净，在隔离副本实跑分支门禁并记录受验提交为 `verified_sha`。以 CoW 审查回执的 `repo_head_sha` 为 `reviewed_sha` 的唯一依据，确认 `reviewed_sha == verified_sha` 且二者都等于分支 HEAD。
 
