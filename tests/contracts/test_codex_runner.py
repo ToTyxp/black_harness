@@ -544,6 +544,8 @@ class LiveRunnerTests(unittest.TestCase):
         self.assertTrue(readonly.ok, readonly)
         self.assertEqual(readonly.raw_text, "Bridge approvals")
         self.assertEqual(readonly.metrics["effort"], "medium")
+        self.assertEqual(readonly.metrics["sandbox"], "readonly")
+        self.assertTrue(readonly.metrics.get("model"))
         self.assertEqual((readonly.metrics["step_count"], readonly.metrics["last_tool_kind"]), (0, "none"))
         live = runner.read_pool_live_status()
         self.assertTrue(live.running)
@@ -560,6 +562,8 @@ class LiveRunnerTests(unittest.TestCase):
                          ("completed", "Custom turn", ("from Codex",)))
         self.assertEqual(written.metrics["output_tokens"], 20)
         self.assertEqual(written.metrics["effort"], "high")
+        self.assertEqual(written.metrics["sandbox"], "worktree")
+        self.assertEqual(written.metrics["model"], "example-model")
         resumed = self.runner.run_turn(replace(custom, session_id=written.session_id, prompt="Resumed"))
         self.assertTrue(resumed.ok, resumed)
         self.assertEqual(resumed.session_id, written.session_id)
@@ -1180,6 +1184,18 @@ class LiveRunnerTests(unittest.TestCase):
             self.assertIn("ultrafast", pool2.model_tiers["gpt-6.2-sol"])
 
         asyncio.run(run_case2())
+
+    def test_pool_rotates_when_native_config_digest_changes(self) -> None:
+        first = self.runner.run_turn(replace(self.request, prompt="Before config change"))
+        self.assertTrue(first.ok, first)
+        first_start_count = len(self.log("start"))
+        codex_cfg = Path(os.environ["CODEX_HOME"]) / "config.toml"
+        original = codex_cfg.read_text(encoding="utf-8")
+        codex_cfg.write_text(original.replace('model = "native-default-model"', 'model = "rotated-model"'), encoding="utf-8")
+        second = self.runner.run_turn(replace(self.request, prompt="After config change"))
+        self.assertTrue(second.ok, second)
+        self.assertEqual(second.metrics.get("model"), "rotated-model")
+        self.assertEqual(len(self.log("start")), first_start_count + 1)
 
 
 if __name__ == "__main__":

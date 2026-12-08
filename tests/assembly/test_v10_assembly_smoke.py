@@ -930,6 +930,20 @@ class AssemblySmokeTests(unittest.TestCase):
             self.assertEqual(self._run_hook("PostToolUse", payload), (0, ""))
             self.assertEqual(ledger.current_tail_cursor(), cursor)
 
+        lead_transcript = self.home / ".gemini/antigravity/brain/lead-01/.system_generated/logs/transcript.jsonl"
+        lead_payload = json.dumps({
+            "cwd": str(repo),
+            "conversationId": "lead-01",
+            "transcriptPath": str(lead_transcript),
+            "toolCall": {"name": "bbx_work", "args": arguments},
+            "toolResult": result,
+        })
+        self.assertEqual(self._run_hook("PostToolUse", lead_payload), (0, ""))
+        after_first_ptr = ledger.current_tail_cursor()
+        self.assertNotEqual(after_first_ptr, cursor)
+        self.assertEqual(self._run_hook("PostToolUse", lead_payload), (0, ""))
+        self.assertEqual(ledger.current_tail_cursor(), after_first_ptr)
+
     def test_snapshot_batch_handoff_rebase_and_gc(self) -> None:
         hooks = self.snap_a / "bbx-runtime" / "hooks"
         for path in (hooks, hooks / "pre-commit", hooks / "commit-msg"):

@@ -18,7 +18,7 @@ from contracts.runner_contract import (
 )
 from vocab.errors import BbxError
 
-from .home import ProxyCheck, executable, private_directory, proxy_digest, proxy_preflight
+from .home import ProxyCheck, executable, native_config_digest, private_directory, proxy_digest, proxy_preflight
 from .transport import (
     CANCEL_POLL_SEC, CONTROL_TIMEOUT, LAUNCH_LOCK, LOCK, PACKAGE_ROOT, PoolTransport, TurnCancelled,
     UnixPoolTransport, check_cancelled, control, exchange,
@@ -99,7 +99,12 @@ class CodexRunner:
             try:
                 turn = _request(req)
                 proxy = proxy_preflight(self.proxy_check)
-                identity = {"codex": executable(), "snapshot_root": self.snapshot_root, "proxy_digest": proxy_digest(proxy)}
+                identity = {
+                    "codex": executable(),
+                    "snapshot_root": self.snapshot_root,
+                    "proxy_digest": proxy_digest(proxy),
+                    "config_digest": native_config_digest(self.config_dir),
+                }
             except BbxError as exc:
                 return TurnResult(False, exc.exit_code, req.session_id, phase=exc.phase, reason=exc.code, detail=str(exc))
             except (OSError, ValueError, TypeError, OverflowError) as exc:

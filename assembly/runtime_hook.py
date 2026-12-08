@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -310,6 +311,26 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
             )
 
     if preflight_id and rt.ledger.has_preflight_event(preflight_id):
+        if ok and canon_repo and transcript_path and _SAFE_CONV_ID_RE.fullmatch(conv_id):
+            repo_digest = sha256(canon_repo.encode("utf-8", "surrogateescape")).hexdigest()[:12]
+            ptr_key = f"sess_ptr_{conv_id}_{repo_digest}"
+            if not rt.ledger.has_preflight_event(ptr_key):
+                safe_append_event(
+                    rt.ledger,
+                    FactEventInput(
+                        component="runtime_hook",
+                        action="post_tool_bbx",
+                        exit_code=0,
+                        is_anomaly=False,
+                        anomaly_type="NONE",
+                        workspace=canon_ws,
+                        repo=canon_repo,
+                        conversation_id=conv_id,
+                        transcript_path=transcript_path,
+                        raw_diag=artifact_dir,
+                        preflight_event_id=ptr_key,
+                    ),
+                )
         return
 
     safe_append_event(

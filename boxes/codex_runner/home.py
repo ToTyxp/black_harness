@@ -183,6 +183,15 @@ def inherited_model(home: Path) -> str | None:
     return model.strip() if isinstance(model, str) and model.strip() else None
 
 
+def native_config_digest(config: Path | None = None) -> str:
+    home = (config / "codex-home") if config is not None else None
+    user_home = Path.home()
+    source = Path(os.environ.get("CODEX_HOME") or user_home / ".codex").expanduser().resolve()
+    native = _load_native_defaults(source) if source != home else {}
+    payload = json.dumps(native, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return sha256(payload).hexdigest()
+
+
 def models_cache_supports_preferred_tier(
     cache_path: Path,
     model: str | None = None,

@@ -91,12 +91,22 @@ def _usage_counts(values: dict) -> tuple[int, int, int]:
 
 
 class TurnUsage:
-    def __init__(self, effort: str | None, children: set[str], requested_tier: str | None = None) -> None:
+    def __init__(
+        self,
+        effort: str | None,
+        children: set[str],
+        requested_tier: str | None = None,
+        *,
+        model: str | None = None,
+        sandbox: str | None = None,
+    ) -> None:
         self.input_tokens = self.cached_input_tokens = self.output_tokens = 0
         self.started = time.monotonic()
         self.last_updated = 0.0
         self.totals = {}
         self.effort = effort
+        self.model = model or None
+        self.sandbox = sandbox or None
         self.requested_tier = requested_tier
         self.resolved_tier: str | None = None
         self.children = children
@@ -165,6 +175,10 @@ class TurnUsage:
             "approval_red": self.approval_red,
             "effort": self.effort,
         }
+        if self.model:
+            data["model"] = self.model
+        if self.sandbox:
+            data["sandbox"] = self.sandbox
         if self.requested_tier is not None:
             data["requested_tier"] = self.requested_tier
         if self.resolved_tier is not None:
@@ -221,7 +235,13 @@ class Turn:
         self.turn_id = None
         self.start_call = None
         initial_tier = self.tier_candidates[0] if self.tier_candidates else None
-        self.usage = TurnUsage(request.get("effort") or default_effort, self.route.children, requested_tier=initial_tier)
+        self.usage = TurnUsage(
+            request.get("effort") or default_effort,
+            self.route.children,
+            requested_tier=initial_tier,
+            model=model_key or request.get("model") or None,
+            sandbox=request.get("sandbox"),
+        )
         self.command_failures = self.approval_denials = 0
         self.last_failed_command = None
         self.completed_commands = set()
@@ -343,6 +363,7 @@ class Turn:
         response = await self.rpc.call(method, params, timeout=None)
         if isinstance(model := response.get("model"), str) and model.strip():
             self.resolved_model = model.strip()
+            self.usage.model = self.resolved_model
         if (resolved := normalize_service_tier(response.get("serviceTier"))) is not None:
             self.usage.resolved_tier = resolved
         thread = response["thread"]
@@ -392,6 +413,9 @@ class Turn:
             elif matches and method == "thread/settings/updated":
                 if (resolved := normalize_service_tier(params.get("serviceTier"))) is not None:
                     self.usage.resolved_tier = resolved
+                if isinstance(model := params.get("model"), str) and model.strip():
+                    self.resolved_model = model.strip()
+                    self.usage.model = self.resolved_model
             elif matches and method == "turn/completed":
                 completed = params.get("turn")
                 if isinstance(completed, dict) and completed.get("id") == self.turn_id:

@@ -18,7 +18,10 @@ from contracts.runner_contract import (
 )
 
 from .app_server import AppServer, RpcError, RpcRejected
-from .home import MODELS_CACHE_FILE, inherited_effort, inherited_model, prepare_home, proxy_digest, write_private
+from .home import (
+    MODELS_CACHE_FILE, inherited_effort, inherited_model, native_config_digest, prepare_home, proxy_digest,
+    write_private,
+)
 from .transport import SOCKET_NAME, new_socket_path, remove_socket
 from .turn import Turn, resolve_service_tier_candidates
 from .wire import MESSAGE_LIMIT, STATE, PoolProtocolError, approval_payload, decode, encode, read_state
@@ -431,8 +434,14 @@ def main(args: list[str]) -> int:
         else:
             proxy = boot
             denied_paths = ()
-        identity = {"codex": codex, "snapshot_root": snapshot_root, "proxy_digest": proxy_digest(proxy)}
-        asyncio.run(_serve_unix(Pool(Path(config), identity, proxy, pid=os.getpid(), denied_paths=denied_paths)))
+        cfg_path = Path(config)
+        identity = {
+            "codex": codex,
+            "snapshot_root": snapshot_root,
+            "proxy_digest": proxy_digest(proxy),
+            "config_digest": native_config_digest(cfg_path),
+        }
+        asyncio.run(_serve_unix(Pool(cfg_path, identity, proxy, pid=os.getpid(), denied_paths=denied_paths)))
     except (OSError, ValueError, TimeoutError) as exc:
         print(str(exc) or type(exc).__name__, file=sys.stderr)
         return 1
