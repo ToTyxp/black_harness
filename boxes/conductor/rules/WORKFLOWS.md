@@ -5,7 +5,7 @@ description: BBX 隔离编队、异常恢复、验测交付与审查手册。
 
 # BBX 派工与合流手册
 
-主控使用 8 个原生 MCP 工具。CLI 提供对应的 8 个子命令及 `recast`、`gc`，共 10 个。示例使用 `~/.gemini/config/plugins/bbx-runtime/bin/bbx`，设置 `BBX_RUNTIME_BIN` 时改用该变量指向的可执行文件。替换参数占位符并为实际文件路径加引号。MCP 的仓库和文件参数传宿主绝对路径。示例提示词路径指向已安装的 `bbx-conductor/prompts/`。队长将审查输出放在受控的临时目录、会话 `scratch/` 或已登记 `child_wt` 内未受保护的位置。
+主控使用 8 个原生 MCP 工具。CLI 提供对应的 8 个子命令及 `recast`、`gc`，共 10 个。示例使用 `~/.gemini/config/plugins/bbx-runtime/bin/bbx`，设置 `BBX_RUNTIME_BIN` 时改用该变量指向的可执行文件。替换参数占位符并为实际文件路径加引号。MCP 的仓库和文件参数传宿主绝对路径。示例提示词路径指向已安装的 `bbx-conductor/prompts/`。队长将审查输出 `--out`（MCP 参数 `out`）设为会话 `scratch/` 或受控临时目录中的宿主绝对路径，禁止写入 `child_wt`。
 
 | 用途 | MCP 工具 | CLI 等价入口 |
 | --- | --- | --- |
@@ -24,7 +24,7 @@ description: BBX 隔离编队、异常恢复、验测交付与审查手册。
 
 主控管理 `main` 与用户验收，唤起 [bbx-squad-lead](../agents/bbx-squad-lead.md) 时按编排复杂度选模。无详案、多波次依赖演进或复杂跨片薄接线恢复选 `inherit`。其余主控已给详案的单波次或清晰并行分支选 `flash`，与底层代码复杂度无关。
 
-每名队长负责一个交付分支 `feat/<slug>` 及其 `child_wt`，负责拆片、派工、恢复、薄接线和收口 CoW 审查。独立 `wt-*` 中的 Codex 工兵负责查阅主控计划工件和源码、编码设计、实现与聚焦验测。主控交接固定验收清单、锁定取舍和 `coordinator_cid`，消息首行使用分支锁。
+每名队长负责一个交付分支 `feat/<slug>` 及其 `child_wt`，负责拆片、派工、恢复、薄接线和收口 CoW 审查。独立 `wt-*` 中的 Codex 工兵负责查阅主控计划工件和源码、编码设计、实现与聚焦验测。主控交接固定验收清单、锁定取舍和 `coordinator_cid`，消息首行使用分支锁。主控禁止下达「直到 `PASS`」的无上限返工指令。
 
 ```text
 [SUBAGENT_LOCK role=squad_lead branch=feat/<slug> repo=<repo_real> protect=<csv>]
@@ -55,7 +55,9 @@ description: BBX 隔离编队、异常恢复、验测交付与审查手册。
 
 队长按 [只读探路规程](../agents/bbx-squad-lead.md#2-低成本只读探路) 依据主控详案或文件与验收清单直接派工，无详案且任务模糊时定点查公开契约，将广域摸底交给 `readonly` 和 `multi_agent=true`。按用户要求进行的计划核验也使用 `readonly`，档位与输入见 [bbx-plan-max](../skills/bbx-plan-max/SKILL.md)。
 
-队长在分支波次全部合流后调用 `bbx_exec(sandbox='cow', multi_agent=true, agy_session=..., schema="<conductor_prompts>/CODE_REVIEW_SCHEMA.json")`，把登记的 `child_wt` 作为 `repo`，为 `instructions` 传已安装的审查提示词绝对路径。按 [队长审查规程](../agents/bbx-squad-lead.md#4-分支收口集中审查) 在审查范围中注明 `main_base_sha`。在隔离副本对照主控会话核验锁定意图，并行实跑门禁与边界探针，排查关键漏测。将实证缺陷填入审查 JSON 的 `issues`。发现问题时补派一轮 `bbx_work`，修正后按最终变更面复审。以 CoW 审查回执的 `repo_head_sha` 为 `reviewed_sha` 的唯一依据。
+队长在分支波次全部合流后调用 `bbx_exec(sandbox='cow', multi_agent=true, agy_session=..., schema="<conductor_prompts>/CODE_REVIEW_SCHEMA.json")`，把登记的 `child_wt` 作为 `repo`，为 `instructions` 传已安装的审查提示词绝对路径。按 [队长审查规程](../agents/bbx-squad-lead.md#4-分支收口集中审查) 在审查范围中注明 `main_base_sha`。审查者在隔离副本实跑既有门禁并通读主干到 HEAD 的分支差异，确认代码看起来没问题。只读对照主控会话确认意图传达没偏差。小改动直接审查，大改动可按门禁与模块差异分工并行提速。
+
+以 CoW 审查回执的 `repo_head_sha` 为 `reviewed_sha` 的唯一依据。仅主干基准漂移时刷新 `main_base_sha` 重取证据，禁止补派 `bbx_work`，修复轮次维持原值。其余 `ISSUES_FOUND` 最多补派 2 轮 `bbx_work` 并复审，复审可内联上轮问题摘要或传上轮报告的宿主绝对路径。第 2 轮复审仍有阻断项、无有效回执或受审 SHA 无法对齐当前 HEAD 时，队长立即停手按实交回当前 HEAD、审查结论与失败实证。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <repo> --sandbox readonly --multi-agent --agy-session <cid> --instructions <conductor_prompts>/PLAN_AUDIT_PROMPT.md --prompt <discovery_scope> --out <discovery_out> --effort <level>
@@ -66,9 +68,9 @@ description: BBX 隔离编队、异常恢复、验测交付与审查手册。
 
 ## `bbx_merge_main` 主干交付
 
-队长在最终 `child_wt` 做确定性预检：用 `git --no-optional-locks status --porcelain` 确认工作树干净，在 CoW 副本实跑与影响面相称的分支门禁，以受验提交为 `verified_sha`。确认 `reviewed_sha == verified_sha` 且与分支 HEAD 一致，按 [队长交卷规程](../agents/bbx-squad-lead.md#5-顺次收口同步与交卷) 向主控交回证据和摘要素材。
+队长在最终 `child_wt` 做确定性预检。用 `git --no-optional-locks status --porcelain` 确认工作树干净，在 CoW 副本实跑与影响面相称的分支门禁，以通过门禁的受验提交为 `verified_sha`。确认 `reviewed_sha == verified_sha` 且与分支 HEAD 一致，按 [队长交卷规程](../agents/bbx-squad-lead.md#5-顺次收口同步与交卷) 向主控交回证据和摘要素材。停手交回时门禁未过可留空 `verified_sha`，主控不得调用 `merge-main`，直接向用户呈报阻断项或失败实证，由用户决定定向修复、接受限制并记为待办或调整边界。
 
-主控信任队长交卷，按回执核对范围、审查与验测证据。等全部并行分支交卷后才顺次合入，逐支检查工作树、HEAD 及 `git merge-base --is-ancestor refs/heads/main HEAD` 的快进条件。若前一支合入或其他窗口推进 `main` 导致分叉，用 `send_message` 让原队长在已登记的 `child_wt` 执行 `git merge main`。队长遇上游触及锁内 `protect` 文件时交回主控，否则对新合并 HEAD 重跑集成门禁并更新审查证据，交回同一 SHA 的新回执供预检。
+主控信任队长交卷，按回执核对范围、审查与验测证据。等全部并行分支交卷后才顺次合入，逐支检查工作树、HEAD 及 `git merge-base --is-ancestor refs/heads/main HEAD` 的快进条件。若前一支合入或其他窗口推进 `main` 导致分叉，用 `send_message` 让原队长在已登记的 `child_wt` 执行 `git merge main`。队长遇上游触及锁内 `protect` 文件时交回主控，否则对新合并 HEAD 重跑集成门禁并更新审查证据。同步复验沿用同一 2 轮上限，已用轮次继续计入。通过时交回同一 SHA 的新回执供预检，用尽轮次仍有阻断项或无法取得有效证据时停手按实交回。
 
 无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束。报告分支、`verified_sha`、累计改动、实测命令与结果、实质假设及遗留问题，跳过合并调用与确认。
 

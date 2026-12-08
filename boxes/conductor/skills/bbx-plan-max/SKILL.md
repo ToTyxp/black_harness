@@ -48,8 +48,8 @@ description: >-
 
 1. 每个 `feat/<slug>` 唤起一名 `bbx-squad-lead`，按编排复杂度选模。无详案、多波次依赖演进或复杂跨片薄接线恢复选 `inherit`。其余主控已给详案的单波次或清晰并行分支选 `flash`，与底层代码复杂度无关。传 `[SUBAGENT_LOCK role=squad_lead branch=feat/<slug> repo=<repo_real> protect=<csv>]`、`coordinator_cid` 和固定验收清单，按任务选择保护 glob。
 2. 队长用 `bbx_work` 或 `bbx work` 派工，传锁定分支、全部保护 glob 和主控会话 ID（`agy_session` 或 `--agy-session <cid>`）。多波次共用同一个 `feat/<slug>`，每波合流后从该 HEAD 派下一波，中途禁止 `merge-main`。队长负责切片恢复和 `child_wt` 薄接线。
-3. 队长用 `bbx_exec` 或 `bbx exec` 在 `cow` 副本集中核对锁定意图、实跑门禁和检查漏测。在最终 `child_wt` 做确定性预检，确认工作树干净且受审、受验和交付 HEAD 一致，交回 `reviewed_sha`、`verified_sha`、累计改动、实测证据与实质假设。
-4. 主控等全部并行分支交卷后按证据和快进预检顺次收口。分叉时用 `send_message` 让原队长在 `child_wt` 执行 `git merge main`，对合并 HEAD 做集成复验并更新审查回执。上游触及保护项时由主控处理。合入前核对 `reviewed_sha == verified_sha`。
+3. 队长用 `bbx_exec` 或 `bbx exec` 在 `cow` 副本实跑既有门禁并通读差异，确认代码看起来没问题，对照锁定计划确认意图传达没偏差。`--out` 放会话 `scratch/` 或受控临时目录，禁止写入 `child_wt`。主控禁止下达「直到 `PASS`」的无上限返工指令。队长最多补派 2 轮修复并复审，可内联上轮问题摘要或传上轮报告的宿主绝对路径。第 2 轮复审仍有阻断项、无有效回执或受审 SHA 无法对齐当前 HEAD 时，立即停手按实交回主控。主控不得调用 `merge-main`，向用户呈报并交用户裁决。正常交卷前在最终 `child_wt` 做确定性预检，确认工作树干净且受审、受验和交付 HEAD 一致，交回 `reviewed_sha`、`verified_sha`、累计改动、实测证据与实质假设。
+4. 主控等全部并行分支交卷后按证据和快进预检顺次收口。分叉时用 `send_message` 让原队长在 `child_wt` 执行 `git merge main`，对合并 HEAD 做集成复验并更新审查回执，沿用同一 2 轮上限。上游触及保护项时由主控处理。合入前核对 `reviewed_sha == verified_sha`。
 5. 无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束，跳过合并调用与确认。需要合回主干时，先在同回合正文呈报简洁 PR 审阅摘要，再用 `bbx_merge_main` 或 `bbx merge-main` 提交报告中的 SHA。在 `PreToolUse` 中，主控的 `update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。`merge-main`（CLI 与 MCP），以及主控执行 `git merge`、`git rebase`、`git reset` 等原生合并或破坏性 Git 命令、`git push`、`gc --apply` 或发布脚本时，钩子均返回 `force_ask`，须由用户逐次确认。
 
 `/learn` 和会话纠偏先记入工作区本地 `LEARNINGS.md`，与 `TODO.md`、`IDEAS.md` 一起用 `.git/info/exclude` 隔离，平时按需读取。获用户明确授权才提炼合入项目根 `AGENTS.md` 或更新规则，合入后清理已吸收条目。细则见 [GEMINI.md](../../rules/GEMINI.md)。

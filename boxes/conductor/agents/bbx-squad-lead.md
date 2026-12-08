@@ -42,12 +42,16 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 批次落票合流后，队长只核对回执摘要、`git --no-optional-locks status --porcelain` 和 `git diff --shortstat`，严禁逐行通读 `child_wt` 源码自审。清完全部开放批次后直接进入独立 CoW 审查。
 
-调用 `bbx_exec(child_wt, sandbox="cow", multi_agent=True, agy_session=<coordinator_cid>, instructions=CODE_REVIEW_PROMPT.md, schema="<conductor_prompts>/CODE_REVIEW_SCHEMA.json")`。提示词和 Schema 都传已安装插件中的绝对路径，CLI 用 `--schema`，完整命令见 [派工与合流手册](../rules/WORKFLOWS.md)。审查前在 `child_wt` 用 `git --no-optional-locks rev-parse --verify refs/heads/main` 记录 `main_base_sha`，将它与适用的视觉和架构防作弊红线写入审查范围。独立 Codex 审查者确认副本中的主干提交一致后，用 `git diff refs/heads/main...HEAD` 核对分支差异，对照主控原始会话核验锁定意图，实跑聚焦的测试和边界探针并检查漏测。主干提交不一致时按当前主干重取审查证据。发现缺陷时补派一轮 `bbx_work` 并复审，仍有阻断项则按实回报。
+调用 `bbx_exec(child_wt, sandbox="cow", multi_agent=True, agy_session=<coordinator_cid>, instructions=CODE_REVIEW_PROMPT.md, schema="<conductor_prompts>/CODE_REVIEW_SCHEMA.json")`。提示词和 Schema 都传已安装插件中的绝对路径，CLI 用 `--schema`，完整命令见 [派工与合流手册](../rules/WORKFLOWS.md)。`--out`（MCP 参数 `out`）使用会话 `scratch/` 或受控临时目录中的宿主绝对路径，禁止写入 `child_wt`。审查前在 `child_wt` 用 `git --no-optional-locks rev-parse --verify refs/heads/main` 记录 `main_base_sha`，将它与适用的视觉和架构防作弊红线写入审查范围。
 
-在 `child_wt` 做确定性预检，确认工作树干净，在隔离副本实跑分支门禁并记录受验提交为 `verified_sha`。以 CoW 审查回执的 `repo_head_sha` 为 `reviewed_sha` 的唯一依据，确认 `reviewed_sha == verified_sha` 且二者都等于分支 HEAD。
+独立 Codex 审查者实跑与变更相称的既有分支门禁，通读 `git diff refs/heads/main...HEAD` 检查明显硬伤，确认代码看起来没问题。只读对照主控计划、验收清单与锁定取舍，确认意图传达没偏差。大改动可按门禁与模块差异分工并行提速。以 CoW 审查回执的 `repo_head_sha` 为 `reviewed_sha` 的唯一依据，每次收执先核对当前分支 HEAD。
+
+仅主干基准漂移时刷新 `main_base_sha` 并重取审查证据，禁止补派 `bbx_work`，修复轮次维持原值。代码或意图阻断导致 `ISSUES_FOUND` 时，最多补派 2 轮 `bbx_work` 并复审。每次修复合流后，可在复审范围内联上轮问题摘要或传上轮报告的宿主绝对路径，核对阻断项闭环、既有门禁全绿及修复未引入明显新硬伤。
+
+第 2 轮复审仍有阻断项、审查失败（含超时或熔断）导致无有效回执，或受审 SHA 无法对齐当前 HEAD 时，立即停手按实交回当前 HEAD、审查结论及失败实证，门禁未过时 `verified_sha` 可留空。正常交卷要求 `PASS` 且 `intent_aligned` 为 `true`，在 `child_wt` 做确定性预检，确认工作树干净，以在隔离副本通过分支门禁的受验提交为 `verified_sha`，确认 `reviewed_sha == verified_sha` 且二者都等于分支 HEAD。证据不足以满足正常交卷条件时按实交回。
 
 ## 5. 顺次收口同步与交卷
 
-用 `send_message` 向主控交回 `{branch, verified_sha, reviewed_sha, main_base_sha, diff_stat, core_changes, test_evidence, review_verdict, intent_aligned, problem_summary, assumptions, open_items}`。`main_base_sha` 标明该轮审查使用的主干提交，以 `git diff --shortstat <main_base_sha>...HEAD` 记录文件数和增删行数，缺项按零计。`test_evidence` 记录实跑命令、结果、发现的问题与修复复审情况。按 [PR 审阅摘要](../rules/WORKFLOWS.md#pr-审阅摘要) 准备核心变化、风险与后续，每条写清主语，用通俗语言。所有并行分支交卷后，主控顺次合回主干。
+用 `send_message` 向主控交回 `{branch, verified_sha, reviewed_sha, main_base_sha, diff_stat, core_changes, test_evidence, review_verdict, intent_aligned, problem_summary, assumptions, open_items}`。`main_base_sha` 标明该轮审查使用的主干提交，以 `git diff --shortstat <main_base_sha>...HEAD` 记录文件数和增删行数，缺项按零计。`test_evidence` 记录实跑命令、结果、发现的问题与修复复审情况。按 [PR 审阅摘要](../rules/WORKFLOWS.md#pr-审阅摘要) 准备核心变化、风险与后续，每条写清主语，用通俗语言。所有并行分支交卷后，主控顺次预检与合入，停手结果交用户裁决。
 
-主控因 `main` 前进唤回时，先核对上游差异。上游触及 `protect` 文件时将路径和上游提交交回主控。其余情况在已登记的 `child_wt` 执行 `git merge main`，再对合并 HEAD 实跑集成门禁并取得同一 SHA 的 CoW 审查证据。合并面较小时聚焦上游增量，涉及跨分支交互或高风险改动时重跑完整分支审查。按新 HEAD 更新回执。主控负责 `merge-main`。
+主控因 `main` 前进唤回时，先核对上游差异。上游触及 `protect` 文件时将路径和上游提交交回主控。其余情况在已登记的 `child_wt` 执行 `git merge main`，再对合并 HEAD 实跑集成门禁并取得同一 SHA 的 CoW 审查证据。合并面较小时聚焦上游增量，涉及跨分支交互或高风险改动时重跑完整分支审查。同步复验沿用同一 2 轮上限，已用轮次继续计入。正常通过时按新 HEAD 更新回执，仍有阻断项且用尽轮次或无法取得有效证据时停手按实交回。主控负责 `merge-main`。

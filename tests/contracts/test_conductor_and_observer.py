@@ -88,9 +88,6 @@ class ConductorTests(unittest.TestCase):
                        'sandbox="cow", multi_agent=True, agy_session=<coordinator_cid>, instructions=CODE_REVIEW_PROMPT.md',
                        "`repo_head_sha`", "薄接线最多 1 轮返工"):
             self.assertIn(anchor, squad)
-        review = text["prompts/CODE_REVIEW_PROMPT.md"]
-        self.assertRegex(review, r"意图对齐与测试完备性[^\n]*`agy_session_dir`[^\n]*锁定目标、功能边界和设计取舍")
-        self.assertIn("关键路径、边界条件与合流后的跨模块行为", review)
         skill = text["skills/bbx-plan-max/SKILL.md"].split("## 核验后派工", 1)[1]
         for name, guide in (("GEMINI", gemini), ("WORKFLOWS", workflows), ("bbx-plan-max", skill),
                             ("bbx-squad-lead", squad)):
@@ -149,6 +146,7 @@ class ConductorTests(unittest.TestCase):
                     self.assertIn(f"prompts/{template}", text)
                     if template == "CODE_REVIEW_PROMPT.md":
                         self.assertEqual(options.get("--schema"), f"<conductor_prompts>/{REVIEW_SCHEMA}")
+                        self.assertIn("--out", options)
                     else:
                         self.assertNotIn("--schema", options)
                     exec_commands.add((options["--sandbox"], template))
@@ -240,6 +238,69 @@ class ConductorTests(unittest.TestCase):
         })
         self.assertIs(schema["additionalProperties"], False)
         self.assertIs(schema["properties"]["issues"]["items"]["additionalProperties"], False)
+
+    def test_branch_review_prompt_focuses_on_existing_gates_and_locked_intent(self):
+        review = (CONDUCTOR / "prompts/CODE_REVIEW_PROMPT.md").read_text(encoding="utf-8")
+        self.assertRegex(
+            review,
+            r"代码看起来没问题[^\n]*`git diff refs/heads/main\.\.\.HEAD`[^\n]*既有分支门禁和测试",
+        )
+        self.assertRegex(
+            review,
+            r"意图传达没偏差[^\n]*`agy_session_dir`[^\n]*锁定目标、功能边界和设计取舍",
+        )
+        self.assertIn("关键路径、边界条件与合流后的跨模块行为", review)
+        self.assertIn("小改动直接单线程完成", review)
+        self.assertRegex(
+            review,
+            r"`multi_agent`[^\n]*最多 3 个盒内子代理（深度 1 层）[^\n]*按职责并行提速[^\n]*根审查者",
+        )
+        self.assertRegex(review, r"严禁新编对抗性探针[^\n]*计划外的外部完整规范做模糊测试")
+        self.assertNotIn(".task-tmp/", review)
+        self.assertNotIn("边界探针", review)
+        self.assertNotIn("Horizon Tradeoffs", review)
+        self.assertRegex(review, r"`verdict` 仅在[^\n]*`P0/P1` 硬伤时判 `ISSUES_FOUND`")
+        self.assertIn("`P2` 和 `open_items` 不阻断 `PASS`", review)
+        self.assertRegex(review, r"`intent_aligned` 独立判定[^\n]*锁定目标与边界")
+        self.assertRegex(
+            review,
+            r"上轮问题摘要[^\n]*上轮报告的宿主绝对路径[^\n]*上轮阻断项已闭环[^\n]*"
+            r"既有门禁全绿[^\n]*本次修复未引入明显新硬伤[^\n]*未改动部分沿用已有审查证据",
+        )
+        headings = [line for line in review.splitlines() if line.startswith("### ")]
+        self.assertEqual(headings, ["### Verdict", "### Issues", "### Open Items"])
+
+    def test_branch_review_repairs_are_bounded_and_handoff_blocks_merge(self):
+        squad = (CONDUCTOR / "agents/bbx-squad-lead.md").read_text(encoding="utf-8")
+        workflows = (CONDUCTOR / "rules/WORKFLOWS.md").read_text(encoding="utf-8")
+        gemini = (CONDUCTOR / "rules/GEMINI.md").read_text(encoding="utf-8")
+        skill = (CONDUCTOR / "skills/bbx-plan-max/SKILL.md").read_text(encoding="utf-8")
+        for name, guide in (("bbx-squad-lead", squad), ("WORKFLOWS", workflows),
+                            ("GEMINI", gemini), ("bbx-plan-max", skill)):
+            with self.subTest(guide=name):
+                self.assertRegex(guide, r"最多补派 2 轮[^。\n]*并复审")
+                self.assertRegex(
+                    guide,
+                    r"第 2 轮复审仍有阻断项[^。\n]*无有效回执[^。\n]*"
+                    r"受审 SHA 无法对齐当前 HEAD[^。\n]*立即停手按实交回",
+                )
+        self.assertIn("主干同步复验沿用同一上限", gemini)
+        for guide in (squad, workflows, skill):
+            self.assertRegex(guide, r"`git merge main`[^\n]*沿用同一 2 轮上限")
+            self.assertRegex(guide, r"`--out`[^。\n]*`scratch/` 或受控临时目录[^。\n]*禁止写入 `child_wt`")
+            self.assertRegex(guide, r"上轮问题摘要[^。\n]*上轮报告的宿主绝对路径")
+        for guide in (squad, workflows):
+            self.assertNotIn("边界探针", guide)
+            self.assertRegex(
+                guide,
+                r"仅主干基准漂移[^。\n]*刷新 `main_base_sha`[^。\n]*重取[^。\n]*"
+                r"禁止补派 `bbx_work`[^。\n]*修复轮次维持原值",
+            )
+            self.assertRegex(guide, r"门禁未过[^。\n]*(?:`verified_sha` 可留空|可留空 `verified_sha`)")
+            self.assertIn("已用轮次继续计入", guide)
+        for guide in (workflows, gemini, skill):
+            self.assertIn("主控禁止下达「直到 `PASS`」的无上限返工指令", guide)
+            self.assertRegex(guide, r"停手(?:按实)?交回[^\n]*主控不得调用 `merge-main`[^\n]*用户")
 
     def test_branch_review_and_pr_summary_guidance(self):
         for name in ("agents/bbx-squad-lead.md", "rules/WORKFLOWS.md", "prompts/CODE_REVIEW_PROMPT.md"):
