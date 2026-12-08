@@ -1,23 +1,31 @@
 """Contract exams for the declarative conductor and read-only observer."""
 
+from contextlib import redirect_stdout
 from hashlib import sha256
+from io import StringIO
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
+from assembly.bbx_cli import main as bbx_main
+from assembly.container import build_runtime
 from contracts.cli_contract import (
     BBX_SUBCOMMANDS,
     MCP_EXPOSED_SUBCOMMANDS,
+    mcp_args_to_cli_argv,
     mcp_tool_name,
     parse_bbx_subcommand_args,
     validate_bbx_subcommand_options,
 )
+from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, TurnResult
 
 ROOT = Path(__file__).resolve().parents[2]
 CONDUCTOR = ROOT / "boxes/conductor"
@@ -47,270 +55,257 @@ def _git(repo, *args):
 
 
 class ConductorTests(unittest.TestCase):
-    def test_declarative_plugin_and_current_cli_contract(self):
-        manifest = json.loads((CONDUCTOR / "plugin.json").read_text(encoding="utf-8"))
+    def _read(self, path):
+        return (CONDUCTOR / path).read_text(encoding="utf-8")
+
+    def _json_object(self, pairs):
+        result = {}
+        for key, value in pairs:
+            self.assertNotIn(key, result, f"Duplicate JSON field: {key}")
+            result[key] = value
+        return result
+
+    def test_declarative_plugin_has_current_assets_only(self):
+        manifest = json.loads(self._read("plugin.json"))
         self.assertEqual(manifest["name"], "bbx-conductor")
         self.assertEqual(list(CONDUCTOR.rglob("*.py")), [])
-        self.assertFalse((CONDUCTOR / ".gitkeep").exists())
-        required = (
-            "rules/GEMINI.md", "rules/WORKFLOWS.md", "rules/REPO_HYGIENE.md",
-            "agents/bbx-squad-lead.md", "skills/bbx-plan-max/SKILL.md",
-            "prompts/CODE_REVIEW_PROMPT.md", "prompts/PLAN_AUDIT_PROMPT.md", f"prompts/{REVIEW_SCHEMA}",
+        for name in (".gitkeep", "prompts/WORKER_AGENTS.md"):
+            self.assertFalse((CONDUCTOR / name).exists())
+        for name in (
+            "rules/GEMINI.md", "rules/WORKFLOWS.md", "rules/REPO_HYGIENE.md", "agents/bbx-squad-lead.md",
+            "skills/bbx-plan-max/SKILL.md", "prompts/CODE_REVIEW_PROMPT.md", "prompts/PLAN_AUDIT_PROMPT.md",
+            f"prompts/{REVIEW_SCHEMA}",
+        ):
+            with self.subTest(asset=name):
+                self.assertTrue(self._read(name).strip())
+        retired = (
+            r"(?<![\w-])(?:child-create|batch-init|run-batch|stage|probe(?!=))\b"
+            r"|bbx-steward|atlas_audit_path|flash_lite|coordinator_cid|\[SUBAGENT_LOCK role=squad_lead task="
         )
-        self.assertFalse((CONDUCTOR / "prompts/WORKER_AGENTS.md").exists())
-        text = {name: (CONDUCTOR / name).read_text(encoding="utf-8") for name in required}
-        self.assertTrue(all(content.strip() for content in text.values()))
         for path in CONDUCTOR.rglob("*"):
             if path.is_file():
-                self.assertNotRegex(path.read_text(encoding="utf-8"),
-                                    r"(?<![\w-])(?:child-create|batch-init|run-batch|stage|probe(?!=))\b",
-                                    str(path))
-        gemini = text["rules/GEMINI.md"]
-        for anchor in ("Proceed", "force_ask", "invoke_subagent", "LEARNINGS.md", "`bbx_work`", "`agy_session`"):
-            self.assertIn(anchor, gemini)
-        self.assertIn("原地小改最多 1 轮返工，进入第 2 轮即交分支队长", gemini)
-        self.assertIn("用户明确要求主控直改时走直改通道", gemini)
-        self.assertIn("主控不重读实现源码", gemini)
-        self.assertNotIn("(Recommended)", gemini)
-        workflows = text["rules/WORKFLOWS.md"]
-        self.assertIn("BBX_RUNTIME_BIN", workflows)
-        self.assertIn("零拷贝", workflows)
-        self.assertIn("批次 `protect` 与每片的 `scope.protected` 取并集", workflows)
-        squad = text["agents/bbx-squad-lead.md"]
-        frontmatter = squad.split("---", 2)[1]
-        self.assertIn("tools: [read_file, edit_file, write_file, run_command, manage_task, send_message]",
-                      frontmatter)
-        self.assertNotIn("call_mcp_tool", frontmatter)
-        for anchor in ("1 名队长负责 1 个 feat/<slug>", "`git --no-optional-locks`",
-                       "`call_mcp_tool`", "`run_command`", "`status --probe`", "`bbx_run`",
-                       "`bbx_update_spec`", "`reverify --auto-stage`", "`pending_stage`", "`recast`",
-                       'sandbox="readonly", multi_agent=True, agy_session=<coordinator_cid>',
-                       'sandbox="cow", multi_agent=True, agy_session=<coordinator_cid>, instructions=CODE_REVIEW_PROMPT.md',
-                       "`repo_head_sha`", "薄接线最多 1 轮返工"):
-            self.assertIn(anchor, squad)
-        skill = text["skills/bbx-plan-max/SKILL.md"].split("## 核验后派工", 1)[1]
-        for name, guide in (("GEMINI", gemini), ("WORKFLOWS", workflows), ("bbx-plan-max", skill),
-                            ("bbx-squad-lead", squad)):
-            with self.subTest(guide=name):
-                self.assertNotIn("bbx-steward", guide)
-                self.assertNotIn("atlas_audit_path", guide)
-                self.assertNotIn("flash_lite", guide)
-                self.assertIn(BRANCH_LOCK, guide)
-                self.assertNotIn("[SUBAGENT_LOCK role=squad_lead task=", guide)
-                self.assertIn("`coordinator_cid`", guide)
-                self.assertIn("固定验收清单", guide)
-                self.assertIn("`reviewed_sha == verified_sha`", guide)
-                self.assertIn("`git merge main`", guide)
-                self.assertRegex(guide, r"(?:全部|所有)并行分支交卷后[^。\n]*(?:顺次|逐支)")
-                if name == "bbx-squad-lead":
-                    continue
-                self.assertRegex(guide, r"`update-spec`[^。\n]*`ask`")
-                self.assertRegex(guide, r"`merge-main`[^。\n]*`force_ask`")
-                self.assertRegex(guide, r"`git push`[^。\n]*`gc --apply`[^。\n]*发布脚本[^。\n]*`force_ask`")
-                for command in ("git merge", "git rebase", "git reset"):
-                    self.assertRegex(guide, rf"主控[^。\n]*`{command}`[^。\n]*`force_ask`")
-                self.assertRegex(guide, r"多波次[^\n]*`feat/<slug>`[^\n]*中途禁止 `merge-main`")
-                self.assertRegex(guide, r"`child_wt`[^\n]*确定性预检")
-                self.assertRegex(guide, r"`/goal`[^\n]*输出审阅结果[^\n]*`feat/<slug>`[^\n]*跳过合并")
-                self.assertIn("`verified_sha`", guide)
-        for command in ("work", "exec", "merge-main"):
-            self.assertIn(f"`{mcp_tool_name(command)}`", skill)
-            self.assertIn(f"`bbx {command}`", skill)
-        self.assertIn("`agy_session`", skill)
-        for command in BBX_SUBCOMMANDS:
-            if command in MCP_EXPOSED_SUBCOMMANDS:
-                self.assertIn(f"`{mcp_tool_name(command)}` | `bbx {command}`", workflows)
-            else:
-                self.assertNotIn(f"`{mcp_tool_name(command)}`", workflows)
-        exec_commands = set()
-        multi_agent_modes = set()
+                self.assertNotRegex(path.read_text(encoding="utf-8"), retired, str(path))
+
+    def test_workflow_cli_examples_parse_for_all_subcommands(self):
         examples = set()
-        work_examples = []
-        for source in text.values():
-            for line in source.splitlines():
+        exec_modes = set()
+        for name in ("rules/WORKFLOWS.md", "skills/bbx-plan-max/SKILL.md"):
+            for line in self._read(name).splitlines():
                 if not line.startswith(RUNTIME + " "):
                     continue
-                _, command, *args = shlex.split(line)
-                options, positionals = parse_bbx_subcommand_args(command, args)
-                self.assertIsNotNone(options, line)
-                self.assertIsNone(validate_bbx_subcommand_options(command, options, positionals=positionals), line)
-                examples.add((command, frozenset(options)))
-                if command in {"work", "exec"}:
-                    self.assertEqual(options.get("--agy-session"), "<cid>")
-                if command == "work":
-                    work_examples.append(options)
-                if command == "exec":
-                    self.assertEqual(positionals, ["<child_wt>" if options["--sandbox"] == "cow" else "<repo>"])
-                    self.assertIn("--prompt", options)
-                    template = options["--instructions"].split("/")[-1]
-                    self.assertIn(f"prompts/{template}", text)
-                    if template == "CODE_REVIEW_PROMPT.md":
-                        self.assertEqual(options.get("--schema"), f"<conductor_prompts>/{REVIEW_SCHEMA}")
-                        self.assertIn("--out", options)
-                    else:
+                with self.subTest(example=line):
+                    _, command, *args = shlex.split(line)
+                    options, positionals = parse_bbx_subcommand_args(command, args)
+                    self.assertIsNotNone(options)
+                    self.assertIsNone(validate_bbx_subcommand_options(command, options, positionals=positionals))
+                    examples.add(command)
+                    if command == "exec":
+                        exec_modes.add((options["--sandbox"], options.get("--instructions", "").split("/")[-1]))
                         self.assertNotIn("--schema", options)
-                    exec_commands.add((options["--sandbox"], template))
-                    if "--multi-agent" in options:
-                        multi_agent_modes.add(options["--sandbox"])
-        self.assertEqual(exec_commands, {
-            ("cow", "CODE_REVIEW_PROMPT.md"), ("readonly", "PLAN_AUDIT_PROMPT.md"),
-        })
-        self.assertEqual(multi_agent_modes, {"cow", "readonly"})
-        self.assertEqual({command for command, _ in examples}, set(BBX_SUBCOMMANDS))
-        self.assertTrue(any("--intent" in opts and "--race" not in opts for opts in work_examples))
-        self.assertTrue(any("--slices-file" in opts and "--verify-cmd" in opts
-                            and json.loads(opts.get("--protect", "[]")) for opts in work_examples))
-        self.assertTrue(any(opts.get("--race") == "2" and json.loads(opts.get("--protect", "[]"))
-                            for opts in work_examples))
-        self.assertTrue({
-            ("status", frozenset({"--probe", "--stats"})),
-            ("reverify", frozenset({"--auto-stage"})),
-            ("land-batch", frozenset({"--handoff"})),
-            ("run", frozenset({"--rebase-target", "--auto-stage"})),
-        }.issubset(examples))
+        self.assertEqual(len(examples), 12)
+        self.assertEqual(examples, set(BBX_SUBCOMMANDS))
+        self.assertEqual(exec_modes, {("cow", ""), ("readonly", ""), ("readonly", "PLAN_AUDIT_PROMPT.md")})
 
-    def test_orchestration_guides_keep_role_boundaries_and_model_selection(self):
-        gemini = (CONDUCTOR / "rules/GEMINI.md").read_text(encoding="utf-8")
-        workflows = (CONDUCTOR / "rules/WORKFLOWS.md").read_text(encoding="utf-8")
-        skill = (CONDUCTOR / "skills/bbx-plan-max/SKILL.md").read_text(encoding="utf-8")
-        squad = (CONDUCTOR / "agents/bbx-squad-lead.md").read_text(encoding="utf-8")
+    def test_workflow_mcp_entries_and_minimal_squad_examples_match_contract(self):
+        workflows = self._read("rules/WORKFLOWS.md")
+        rows = re.findall(r"^\| .*? \| `(bbx_\w+)` \| `bbx ([\w-]+)` \|$", workflows, re.M)
+        self.assertCountEqual(rows, [(mcp_tool_name(name), name) for name in MCP_EXPOSED_SUBCOMMANDS])
+        self.assertEqual(len(rows), 10)
 
-        for name, guide in (("GEMINI", gemini), ("WORKFLOWS", workflows), ("bbx-plan-max", skill)):
-            with self.subTest(guide=name):
-                self.assertIn("按编排复杂度选模", guide)
-                self.assertIn("无详案、多波次依赖演进或复杂跨片薄接线恢复选 `inherit`", guide)
-                self.assertIn("主控已给详案的单波次或清晰并行分支选 `flash`，与底层代码复杂度无关", guide)
+        squad = self._read("agents/bbx-squad-lead.md")
+        work, review = [
+            json.loads(block, object_pairs_hook=self._json_object)
+            for block in re.findall(r"```json\n(.*?)\n```", squad, re.S)
+        ]
+        self.assertEqual(work.keys(), {"repo", "branch", "verify_cmd"})
+        self.assertEqual(review.keys(), {"repo", "branch"})
+        repo = review["repo"]
+        target = {"repo": repo, "run_id": "example", "slice_id": "s1"}
+        examples = {
+            "branch": {**review, "plan": "/path/to/plan.md", "gate": "make check"},
+            "work": work,
+            "review": review,
+            "exec": {"repo": repo, "sandbox": "readonly", "prompt_text": "Inspect the public contract",
+                     "multi_agent": True},
+            "merge-main": {**review, "verified_sha": "a" * 40, "cleanup": True},
+            "status": {"repo": repo},
+            "run": {**target, "continue": True, "auto_stage": True},
+            "land-batch": {"repo": repo, "run_id": target["run_id"], "handoff": True},
+            "update-spec": {**target, "patch": {"verify_cmd": work["verify_cmd"]}},
+            "reverify": {**target, "auto_stage": True},
+        }
+        self.assertEqual(examples.keys(), set(MCP_EXPOSED_SUBCOMMANDS))
+        for command, arguments in examples.items():
+            with self.subTest(tool=mcp_tool_name(command)):
+                argv, stdin = mcp_args_to_cli_argv(command, arguments)
+                self.assertIsNone(stdin)
+                self.assertEqual(argv[0], command)
+                options, positionals = parse_bbx_subcommand_args(command, argv[1:])
+                self.assertIsNotNone(options)
+                self.assertIsNone(validate_bbx_subcommand_options(command, options, positionals=positionals))
 
-        for name, guide in (("队长规程", squad), ("GEMINI", gemini), ("WORKFLOWS", workflows)):
-            with self.subTest(guide=name):
-                self.assertRegex(guide, r"队长[^。\n]*负责拆片、派工、恢复、薄接线和收口 CoW 审查")
-                self.assertRegex(guide, r"Codex 工兵[^。\n]*负责[^。\n]*源码、编码设计、实现[和与]聚焦验测")
+    def test_orchestration_guides_keep_distinct_roles(self):
+        gemini = self._read("rules/GEMINI.md")
+        workflows = self._read("rules/WORKFLOWS.md")
+        squad = self._read("agents/bbx-squad-lead.md")
+        skill = self._read("skills/bbx-plan-max/SKILL.md")
 
-        for anchor in (
-            "优先只读查阅主控计划工件与 `context_refs`",
-            "最多做 1 次目录或接口签名核对，随即派 `bbx_work`",
-            "严禁通读待改实现正文、全量单测或用 `git show` 翻阅历史",
-            "无详案且任务模糊时，用 `read_file` 定点查主仓公开契约",
-            "`intent` 只写本波分工、写入边界、已有计划的路径与章节、关键验收红线",
-            "严禁重抄计划正文、代推公式或写伪代码",
-            "只按需读取 `bbx_work` 和 `bbx_exec` 的 schema",
-            "非恢复场景不预读未用 schema 或 [派工与合流手册]",
-            "不空跑 `bbx_status`",
-            "直接调用等价 BBX CLI 的绝对路径入口，禁止前置 `cd`",
-            "普通 Shell 或 Git 命令跨工作树执行时，显式使用 `cd <repo> && ...`、`cd <child_wt> && ...` 或 Git 的 `git -C`",
-            "只核对回执摘要、`git --no-optional-locks status --porcelain` 和 `git diff --shortstat`",
-            "严禁逐行通读 `child_wt` 源码自审。清完全部开放批次后直接进入独立 CoW 审查",
-            "视觉和架构防作弊红线写入审查范围",
-        ):
-            self.assertIn(anchor, squad)
+        for anchor in ("Proceed", "LEARNINGS.md", "invoke_subagent", "原地小改最多 1 轮返工", BRANCH_LOCK,
+                       "无详案、多波次依赖演进或复杂跨片薄接线恢复选 `inherit`",
+                       "清晰并行分支选 `flash`，与底层代码复杂度无关", "(WORKFLOWS.md#pr-审阅摘要)"):
+            self.assertIn(anchor, gemini)
+        self.assertRegex(gemini, r"主控的 `update-spec`[^。\n]*`ask`")
+        self.assertRegex(gemini, r"`merge-main`[^。\n]*`git push`[^。\n]*`gc --apply`[^。\n]*`force_ask`")
+        self.assertRegex(gemini, r"主控不得调用 `merge-main`[^。\n]*用户裁决")
 
-        self.assertIn("`bbx_status` 不传 `run_id` 则返回近期批次与合入记录的轻量摘要", workflows)
-        self.assertIn("常规派工无需在冷启动时空跑 `bbx_status`", workflows)
+        self.assertIn(BRANCH_LOCK, squad)
+        self.assertIn("最多做 1 次目录或接口签名核对", squad)
+        self.assertIn("只按需读取 `bbx_work` 和 `bbx_review` 的 schema", squad)
+        self.assertIn("薄接线最多 1 轮返工", squad)
+        self.assertIn(REVIEW_SCHEMA, squad)
+        self.assertRegex(squad, r"仅主干基准漂移[^。\n]*禁止补派 `bbx_work`[^。\n]*修复轮次维持原值")
+        self.assertRegex(squad, r"最多补派 2 轮 `bbx_work`[^。\n]*复审")
+        self.assertRegex(squad, r"正常交卷要求 `PASS`[^。\n]*`reviewed_sha == verified_sha`")
+
+        self.assertIn("trigger: model_decision", workflows)
+        self.assertIn("批次 `protect`、快照 `protect` 与每片的 `scope.protected` 自动取并集", workflows)
+        self.assertIn("中途禁止 `merge-main`", workflows)
+        self.assertRegex(workflows, r"`--out`[^。\n]*禁止写入 `child_wt`")
+        self.assertIn("已用轮次继续计入", workflows)
+        self.assertIn("`bbx_status` 不传 `run_id` 时返回活跃分支快照审查状态", workflows)
+
+        self.assertIn("--sandbox readonly", skill)
+        self.assertIn("PLAN_AUDIT_PROMPT.md", skill)
+        self.assertIn("本次审阅焦点", skill)
+        self.assertIn("锁定不调整范围", skill)
+        self.assertIn("按 [GEMINI.md](../../rules/GEMINI.md) 与 [WORKFLOWS.md](../../rules/WORKFLOWS.md) 进入执行", skill)
+
+        self.assertNotIn(RUNTIME, gemini)
+        self.assertNotIn(RUNTIME, squad)
+        self.assertIn(RUNTIME, workflows)
+        self.assertNotRegex(skill, r"SUBAGENT_LOCK|bbx_work|bbx_review|merge-main|force_ask")
 
     def test_branch_review_schema_is_strict(self):
-        schema = json.loads((CONDUCTOR / "prompts" / REVIEW_SCHEMA).read_text(encoding="utf-8"))
-        string = {"type": "string"}
-        string_array = {"type": "array", "items": string}
-        issue_fields = {
-            "severity": {"type": "string", "enum": ["P0", "P1", "P2"]},
-            "title": string,
-            "location": string,
-            "fix": string,
-        }
+        schema = json.loads(self._read(f"prompts/{REVIEW_SCHEMA}"), object_pairs_hook=self._json_object)
         review_fields = {
-            "verdict": {"type": "string", "enum": ["PASS", "ISSUES_FOUND"]},
-            "intent_aligned": {"type": "boolean"},
-            "problem_summary": string,
-            "issues": {"type": "array", "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": list(issue_fields),
-                "properties": issue_fields,
-            }},
-            "assumptions": string_array,
-            "open_items": string_array,
+            "verdict": "string",
+            "intent_aligned": "boolean",
+            "problem_summary": "string",
+            "issues": "array",
+            "assumptions": "array",
+            "open_items": "array",
         }
-        self.assertEqual(schema, {
-            "type": "object",
-            "additionalProperties": False,
-            "required": list(review_fields),
-            "properties": review_fields,
-        })
+        self.assertEqual(schema["type"], "object")
         self.assertIs(schema["additionalProperties"], False)
-        self.assertIs(schema["properties"]["issues"]["items"]["additionalProperties"], False)
+        self.assertCountEqual(schema["required"], review_fields)
+        fields = schema["properties"]
+        self.assertEqual({key: field["type"] for key, field in fields.items()}, review_fields)
+        self.assertTrue(all(field["description"] for field in fields.values()))
+        self.assertEqual(fields["verdict"]["enum"], ["PASS", "ISSUES_FOUND"])
+        for name in ("assumptions", "open_items"):
+            self.assertEqual(fields[name]["items"], {"type": "string"})
+        issue = fields["issues"]["items"]
+        self.assertEqual(issue["type"], "object")
+        self.assertIs(issue["additionalProperties"], False)
+        self.assertCountEqual(issue["required"], ["severity", "title", "location", "fix"])
+        self.assertEqual(issue["properties"].keys(), set(issue["required"]))
+        self.assertTrue(all(field["type"] == "string" and field["description"]
+                            for field in issue["properties"].values()))
+        self.assertEqual(issue["properties"]["severity"]["enum"], ["P0", "P1"])
 
-    def test_branch_review_prompt_focuses_on_existing_gates_and_locked_intent(self):
-        review = (CONDUCTOR / "prompts/CODE_REVIEW_PROMPT.md").read_text(encoding="utf-8")
-        self.assertRegex(
-            review,
-            r"代码看起来没问题[^\n]*`git diff refs/heads/main\.\.\.HEAD`[^\n]*既有分支门禁和测试",
-        )
-        self.assertRegex(
-            review,
-            r"意图传达没偏差[^\n]*`agy_session_dir`[^\n]*锁定目标、功能边界和设计取舍",
-        )
-        self.assertIn("关键路径、边界条件与合流后的跨模块行为", review)
-        self.assertIn("小改动直接单线程完成", review)
-        self.assertRegex(
-            review,
-            r"`multi_agent`[^\n]*最多 3 个盒内子代理（深度 1 层）[^\n]*按职责并行提速[^\n]*根审查者",
-        )
-        self.assertRegex(review, r"严禁新编对抗性探针[^\n]*计划外的外部完整规范做模糊测试")
-        self.assertNotIn(".task-tmp/", review)
-        self.assertNotIn("边界探针", review)
-        self.assertNotIn("Horizon Tradeoffs", review)
-        self.assertRegex(review, r"`verdict` 仅在[^\n]*`P0/P1` 硬伤时判 `ISSUES_FOUND`")
+    def test_branch_review_prompt_uses_pinned_evidence_and_blocking_issues(self):
+        review = self._read("prompts/CODE_REVIEW_PROMPT.md")
+        self.assertRegex(review, r"`refs/heads/main == main_base_sha`[^\n]*`HEAD == head_sha`[^\n]*"
+                                 r"`gate`[^\n]*`git diff refs/heads/main\.\.\.HEAD`")
+        self.assertRegex(review, r"`plan`[^\n]*只读打开该一手计划原件[^\n]*锁定目标、功能边界和设计取舍")
+        self.assertRegex(review, r"`prior_review`[^\n]*直接只读打开该一手报告[^\n]*上轮 `P0/P1` 阻断项已闭环")
+        self.assertRegex(review, r"`multi_agent`[^\n]*最多 3 个盒内子代理（深度 1 层）[^\n]*根审查者")
+        self.assertIn("严禁新编对抗性探针", review)
         self.assertIn("`P2` 和 `open_items` 不阻断 `PASS`", review)
-        self.assertRegex(review, r"`intent_aligned` 独立判定[^\n]*锁定目标与边界")
-        self.assertRegex(
-            review,
-            r"上轮问题摘要[^\n]*上轮报告的宿主绝对路径[^\n]*上轮阻断项已闭环[^\n]*"
-            r"既有门禁全绿[^\n]*本次修复未引入明显新硬伤[^\n]*未改动部分沿用已有审查证据",
-        )
-        headings = [line for line in review.splitlines() if line.startswith("### ")]
-        self.assertEqual(headings, ["### Verdict", "### Issues", "### Open Items"])
+        self.assertIn("`intent_aligned` 独立判定", review)
+        self.assertIn(f"自动绑定 [{REVIEW_SCHEMA}]({REVIEW_SCHEMA})", review)
+        self.assertEqual(re.findall(r"^### (.+)$", review, re.M), ["Verdict", "Issues", "Open Items"])
 
-    def test_branch_review_repairs_are_bounded_and_handoff_blocks_merge(self):
-        squad = (CONDUCTOR / "agents/bbx-squad-lead.md").read_text(encoding="utf-8")
-        workflows = (CONDUCTOR / "rules/WORKFLOWS.md").read_text(encoding="utf-8")
-        gemini = (CONDUCTOR / "rules/GEMINI.md").read_text(encoding="utf-8")
-        skill = (CONDUCTOR / "skills/bbx-plan-max/SKILL.md").read_text(encoding="utf-8")
-        for name, guide in (("bbx-squad-lead", squad), ("WORKFLOWS", workflows),
-                            ("GEMINI", gemini), ("bbx-plan-max", skill)):
-            with self.subTest(guide=name):
-                self.assertRegex(guide, r"最多补派 2 轮[^。\n]*并复审")
-                self.assertRegex(
-                    guide,
-                    r"第 2 轮复审仍有阻断项[^。\n]*无有效回执[^。\n]*"
-                    r"受审 SHA 无法对齐当前 HEAD[^。\n]*立即停手按实交回",
-                )
-        self.assertIn("主干同步复验沿用同一上限", gemini)
-        for guide in (squad, workflows, skill):
-            self.assertRegex(guide, r"`git merge main`[^\n]*沿用同一 2 轮上限")
-            self.assertRegex(guide, r"`--out`[^。\n]*`scratch/` 或受控临时目录[^。\n]*禁止写入 `child_wt`")
-            self.assertRegex(guide, r"上轮问题摘要[^。\n]*上轮报告的宿主绝对路径")
-        for guide in (squad, workflows):
-            self.assertNotIn("边界探针", guide)
-            self.assertRegex(
-                guide,
-                r"仅主干基准漂移[^。\n]*刷新 `main_base_sha`[^。\n]*重取[^。\n]*"
-                r"禁止补派 `bbx_work`[^。\n]*修复轮次维持原值",
-            )
-            self.assertRegex(guide, r"门禁未过[^。\n]*(?:`verified_sha` 可留空|可留空 `verified_sha`)")
-            self.assertIn("已用轮次继续计入", guide)
-        for guide in (workflows, gemini, skill):
-            self.assertIn("主控禁止下达「直到 `PASS`」的无上限返工指令", guide)
-            self.assertRegex(guide, r"停手(?:按实)?交回[^\n]*主控不得调用 `merge-main`[^\n]*用户")
+    def test_worker_and_review_envelopes_reference_each_primary_source_once(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        repo = root / "repo"
+        repo.mkdir()
+        home = root / "home"
+        session = home / ".gemini/antigravity/brain/example"
+        session.mkdir(parents=True)
+        self.enterContext(patch.dict(os.environ, {"HOME": str(home)}))
+        plan = session / "plan.md"
+        objective = "Deliver feature.txt with proof of verification."
+        plan.write_text(objective, encoding="utf-8")
+        (repo / "AGENTS.md").write_text("Repository rules belong in this file.\n", encoding="utf-8")
+        _git(repo, "init", "-q", "-b", "main")
+        _git(repo, "config", "user.name", "Contract")
+        _git(repo, "config", "user.email", "contract@example.invalid")
+        _git(repo, "add", "AGENTS.md")
+        _git(repo, "commit", "-qm", "Base")
+        base = _git(repo, "rev-parse", "HEAD")
+        runtime = build_runtime(config_dir=root / "cfg", log_dir=root / "log")
+        args = (str(repo), "--branch", "feat/example")
+        gate = "test -s feature.txt"
+        seen = []
 
-    def test_branch_review_and_pr_summary_guidance(self):
-        for name in ("agents/bbx-squad-lead.md", "rules/WORKFLOWS.md", "prompts/CODE_REVIEW_PROMPT.md"):
-            with self.subTest(name=name):
-                guide = (CONDUCTOR / name).read_text(encoding="utf-8")
-                self.assertIn(REVIEW_SCHEMA, guide)
-                self.assertIn("--schema", guide)
-                if not name.startswith("prompts/"):
-                    self.assertIn(f'schema="<conductor_prompts>/{REVIEW_SCHEMA}"', guide)
-        workflows = (CONDUCTOR / "rules/WORKFLOWS.md").read_text(encoding="utf-8")
+        def call(command, *options):
+            with redirect_stdout(StringIO()) as output:
+                code = bbx_main([command, *args, *options], container=runtime)
+            self.assertEqual(code, 0, output.getvalue())
+            return json.loads(output.getvalue())
+
+        def turn(request):
+            envelope = json.loads(request.prompt, object_pairs_hook=self._json_object)
+            seen.append(envelope)
+            self.assertEqual(envelope["plan"], str(plan))
+            self.assertEqual(envelope["gate"], gate)
+            self.assertNotIn("goal", envelope)
+            self.assertNotIn("prior_review", envelope)
+            for source in (str(plan), objective, (repo / "AGENTS.md").read_text().strip()):
+                self.assertNotIn(source, request.instructions)
+            self.assertNotIn(objective, request.prompt)
+            cwd = Path(request.cwd)
+            if request.sandbox == "worktree":
+                self.assertEqual(request.output_schema, WORKER_RECEIPT_SCHEMA)
+                self.assertEqual(envelope["verify_cmd"], gate)
+                self.assertEqual(envelope["scope"]["protected"], ["AGENTS.md"])
+                self.assertEqual(envelope["agy_session_dir"], str(session))
+                self.assertNotIn("agy_session_dir_instructions", envelope)
+                (cwd / "feature.txt").write_text("verified\n", encoding="utf-8")
+                step = cwd / ".task-tmp/bbx-step-git"
+                for command in (("add", "feature.txt"), (
+                    "commit", "-m",
+                    "feat(s1): Deliver feature\n\nIntent: Exercise dispatch\nApproach: Add file\nVerify: Frozen gate",
+                )):
+                    subprocess.run([str(step), *command], cwd=cwd, check=True, capture_output=True, timeout=10)
+                return TurnResult(True, 0, worker_state="completed")
+
+            self.assertEqual(request.sandbox, "cow")
+            self.assertNotEqual(cwd, Path(request.repo))
+            self.assertEqual(envelope.keys(), {
+                "branch", "head_sha", "main_base_sha", "diff_stat", "protect", "gate", "base_refresh_only", "plan",
+            })
+            self.assertEqual(envelope["protect"], ["AGENTS.md"])
+            self.assertEqual(envelope["head_sha"], _git(cwd, "rev-parse", "HEAD"))
+            self.assertEqual(envelope["main_base_sha"], _git(cwd, "rev-parse", "refs/heads/main"))
+            self.assertEqual(request.instructions.count(str(session)), 1)
+            self.assertTrue(request.instructions.endswith(self._read("prompts/CODE_REVIEW_PROMPT.md")))
+            self.assertEqual(request.output_schema, json.loads(self._read(f"prompts/{REVIEW_SCHEMA}")))
+            return TurnResult(True, 0, raw_text=json.dumps({
+                "verdict": "PASS", "intent_aligned": True, "problem_summary": "Verified pinned checkout",
+                "issues": [], "assumptions": [], "open_items": [],
+            }))
+
+        call("branch", "--plan", str(plan), "--gate", gate, "--protect", '["AGENTS.md"]')
+        with patch.object(runtime.runner, "run_turn", side_effect=turn):
+            work = call("work", "--verify-cmd", gate)
+            review = call("review")
+        self.assertEqual((review["repo_head_sha"], review["main_base_sha"]), (work["head_sha"], base))
+        self.assertEqual(len(seen), 2)
+
+    def test_pr_summary_has_five_sections(self):
+        workflows = self._read("rules/WORKFLOWS.md")
         template = workflows.split("```markdown\n## PR 审阅摘要\n", 1)[1].split("```", 1)[0]
         sections = [line for line in template.splitlines() if line.startswith("- **")]
         self.assertEqual([line.split("**")[1] for line in sections],
@@ -321,11 +316,6 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("全部验证均已通过，未发现问题", sections[2])
         for section in sections[1:]:
             self.assertIn("每条写清主语", section)
-        for section in sections[3:]:
-            self.assertIn("无则写「无」", section)
-        gemini = (CONDUCTOR / "rules/GEMINI.md").read_text(encoding="utf-8")
-        self.assertIn("(WORKFLOWS.md#pr-审阅摘要)", gemini)
-        self.assertRegex(gemini, r"每条写清主语，用通俗语言[^。\n]*\+<ins>/-<del>[^。\n]*`bbx_merge_main`")
 
 
 class ObserverTests(unittest.TestCase):

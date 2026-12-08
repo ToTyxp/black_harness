@@ -3,24 +3,56 @@
   "additionalProperties": false,
   "required": ["verdict", "intent_aligned", "problem_summary", "issues", "assumptions", "open_items"],
   "properties": {
-    "verdict": { "type": "string", "enum": ["PASS", "ISSUES_FOUND"] },
-    "intent_aligned": { "type": "boolean" },
-    "problem_summary": { "type": "string" },
+    "verdict": {
+      "type": "string",
+      "enum": ["PASS", "ISSUES_FOUND"],
+      "description": "PASS when issues is empty; ISSUES_FOUND only when issues contains one or more P0 or P1 blockers."
+    },
+    "intent_aligned": {
+      "type": "boolean",
+      "description": "True if the diff fulfills the primary-source plan or branch goal without scope drift, evaluated independently of localized code bugs."
+    },
+    "problem_summary": {
+      "type": "string",
+      "description": "Concise summary of executed gate commands, exit codes, verified main_base_sha and head_sha, blocking findings, or evidence gaps."
+    },
     "issues": {
       "type": "array",
+      "description": "Blocking P0 or P1 defects introduced in this diff, failed required gates, base mismatches, or locked-intent violations. Must be empty when verdict is PASS.",
       "items": {
         "type": "object",
         "additionalProperties": false,
         "required": ["severity", "title", "location", "fix"],
         "properties": {
-          "severity": { "type": "string", "enum": ["P0", "P1", "P2"] },
-          "title": { "type": "string" },
-          "location": { "type": "string" },
-          "fix": { "type": "string" }
+          "severity": {
+            "type": "string",
+            "enum": ["P0", "P1"],
+            "description": "P0 for broken gates, protected-path/security breaches, data corruption, or critical breakage; P1 for provable logic bugs, regressions, weakened test assertions, or locked-intent omissions."
+          },
+          "title": {
+            "type": "string",
+            "description": "One-line defect title naming the affected subject and failure."
+          },
+          "location": {
+            "type": "string",
+            "description": "Repository-relative path and line range (e.g. 'boxes/foo.py:42-50')."
+          },
+          "fix": {
+            "type": "string",
+            "description": "Minimal in-scope fix without speculative refactoring."
+          }
         }
       }
     },
-    "assumptions": { "type": "array", "items": { "type": "string" } },
-    "open_items": { "type": "array", "items": { "type": "string" } }
+    "assumptions": {
+      "type": "array",
+      "description": "Material premises or environment limits affecting this review; empty array if none.",
+      "items": { "type": "string" }
+    },
+    "open_items": {
+      "type": "array",
+      "description": "Non-blocking observations, P2 polish notes, or follow-ups that do not block PASS; empty array if none.",
+      "items": { "type": "string" }
+    }
   }
 }
