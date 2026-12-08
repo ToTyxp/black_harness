@@ -170,10 +170,12 @@ def _repository_status(repo, state):
         target = snapshot.target_ref
         if snapshot.merged_verified_sha or (head := g.ref_oid(repo, target)) is None:
             continue
+        contract = snapshot.contract
         branches.append({
             "branch": target.removeprefix("refs/heads/"), "target_ref": target,
             "instance_id": snapshot.instance_id, "contract_version": snapshot.contract_version,
-            "head_sha": head, "main_base_sha": main, "configured": snapshot.contract.configured,
+            "head_sha": head, "main_base_sha": main, "configured": contract.configured,
+            "plan": contract.plan, "goal": contract.goal, "gate": contract.gate, "protect": list(contract.protect),
             "review_status": delivery.review_status(repo, snapshot, head, main),
             "latest_review": asdict(snapshot.reviews[-1]) if snapshot.reviews else None,
         })

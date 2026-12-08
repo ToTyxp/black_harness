@@ -54,7 +54,7 @@ flowchart TB
 
 合流冲突用 `bbx land-batch --handoff` 交队长在已登记的 `child_wt` 修薄接线。语义冲突用 `bbx run <repo> <run_id> <slice_id> --rebase-target --auto-stage` 交原切片修正并复验。各并行分支交卷后，队长用 `git merge main` 同步分叉分支，保留 `landed_oid` 祖先链与 `gc` 回收依据。
 
-编排层用 `bbx exec` 的 `readonly` 模式探路与核验计划，用 `cow` 模式隔离排障。常驻宪章、队长规程、按需命令手册和计划核验技能各自维护职责，由分支快照传递一手工件路径，工兵和审查器原生加载工作树根 `AGENTS.md`。`bbx status <repo>` 按契约版本、受审 HEAD 与主干基准计算审查新鲜度，独立列出活跃分支。观测面板从 `bbx status --pool` 轮询脱敏回合指标，经 `ro_query.py` 无锁只读展示批次、合流与事件。仓外工具无锁只读消费追加事实账本与 Git 元数据。
+编排层用 `bbx exec` 的 `readonly` 模式探路与核验计划，用 `cow` 模式在提交快照中隔离排障。`child_wt` 内先提交待验改动，再以 CoW 回执的 `repo_head_sha` 核对受验提交。常驻宪章、队长规程、按需命令手册和计划核验技能各自维护职责，工兵和审查器原生加载工作树根 `AGENTS.md`。`bbx status <repo>` 的 `branches` 列出活跃分支的 `plan`、`goal`、`gate` 和 `protect`，并按契约版本、受审 HEAD 与主干基准计算审查新鲜度。观测面板从 `bbx status --pool` 轮询脱敏回合指标，经 `ro_query.py` 无锁只读展示批次、合流与事件。仓外工具无锁只读消费追加事实账本与 Git 元数据。
 
 ## 4. 全局架构红线
 

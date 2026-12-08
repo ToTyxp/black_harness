@@ -695,18 +695,27 @@ class WorktreeOccExam(unittest.TestCase):
 
     def test_cow_checkout_has_independent_files_and_objects(self):
         engine = WorktreeOccEngine(lambda _: complete())
+        (self.repo / "base.txt").write_text("local edit\n", encoding="utf-8")
         with engine.create_cow_sandbox(self.repo) as checkout:
             self.assertEqual(command(checkout, "rev-parse", "HEAD").stdout.strip(), self.base)
+            self.assertEqual((checkout / "base.txt").read_text(encoding="utf-8"), "base\n")
             (checkout / "base.txt").write_text("private\n", encoding="utf-8")
             obj = next(path for path in (checkout / ".git/objects").rglob("*") if path.is_file())
             self.assertEqual(obj.stat().st_nlink, 1)
-            self.assertEqual((self.repo / "base.txt").read_text(encoding="utf-8"), "base\n")
+            self.assertEqual((self.repo / "base.txt").read_text(encoding="utf-8"), "local edit\n")
         self.assertFalse(checkout.exists())
 
     def test_cow_from_delivery_worktree_carries_main_for_review_diff(self):
         engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
         child = Path(engine.child_create(self.repo, "delivery").child_wt)
         (child / "base.txt").write_text("delivery change\n", encoding="utf-8")
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                if staged:
+                    command(child, "add", "base.txt")
+                with self.assertRaises(BbxError) as dirty, engine.create_cow_sandbox(child):
+                    self.fail("Opened a CoW diagnostic on uncommitted delivery changes")
+                self.assertEqual(dirty.exception.code, "DIRTY_CHILD_WORKTREE")
         command(child, "commit", "-am", "Delivery change")
         (self.repo / "src/protected.txt").write_text("main change\n", encoding="utf-8")
         command(self.repo, "commit", "-am", "Advance main")
@@ -807,7 +816,12 @@ class WorktreeOccExam(unittest.TestCase):
         self.assertEqual(rejected.exception.code, "GIT_FENCE_DENY")
         self.assertIn("src/late.txt", str(rejected.exception))
         self.assertEqual(_git.head(run["child_wt"]), self.base)
-        self.assertEqual(engine.status(self.repo)["branches"][0]["review_status"], "CONTRACT_CHANGED")
+        [status] = engine.status(self.repo)["branches"]
+        self.assertEqual(status["review_status"], "CONTRACT_CHANGED")
+        self.assertIsNone(status["plan"])
+        self.assertEqual(status["goal"], updated.goal)
+        self.assertEqual(status["gate"], updated.gate)
+        self.assertEqual(status["protect"], list(updated.protect))
         self.assertEqual(engine.resolve_child_worktree(self.repo, "delivery").protect, updated.protect)
         self.assertEqual(self.init(engine, "late")["slices"]["late"]["spec"], run["slices"]["late"]["spec"])
 
@@ -825,6 +839,11 @@ class WorktreeOccExam(unittest.TestCase):
         plan.write_text("# Delivery\n", encoding="utf-8")
         contract = BranchContract(plan=str(plan), protect=("base.txt",), agy_session_dir=str(self.root))
         instance = engine.branch_configure(self.repo, "delivery", contract)
+        [status] = engine.status(self.repo)["branches"]
+        self.assertEqual(status["branch"], "feat/delivery")
+        self.assertEqual(status["plan"], str(plan))
+        self.assertEqual(status["goal"], "")
+        self.assertNotIn("agy_session_dir", status)
 
         def review(verdict):
             with engine.open_branch_review(self.repo, "delivery") as case:

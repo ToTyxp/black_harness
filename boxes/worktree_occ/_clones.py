@@ -1,6 +1,6 @@
 """Independent slice repositories, committed-chain audit and CoW checkouts."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import os
 from pathlib import Path
 import shutil
@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from vocab import BbxError
+from vocab import BbxError, CHILD_WORKTREES_DIR
 
 from . import _git as g
 from ._state import directory, sync_directory, write_json
@@ -63,9 +63,17 @@ def _clone_objects(repo, base, destination):
 
 @contextmanager
 def cow_sandbox(repo):
-    """Yield an independent checkout with a detached HEAD and the source main ref if present."""
+    """Pin committed HEAD and main for diagnostics; require a clean delivery worktree."""
     repo = Path(repo).resolve()
-    with cow_sandbox_at(repo, g.head(repo), g.ref_oid(repo, g.MAIN_REF)) as checkout:
+    _, state = g.repository(repo)
+    delivery_child = repo.parent == state.workspace_root / CHILD_WORKTREES_DIR
+    lock = state.policy_lock() if delivery_child else nullcontext()
+    with lock:
+        head_sha = g.head(repo)
+        main_base_sha = g.ref_oid(repo, g.MAIN_REF)
+        if delivery_child and (not g.clean(repo, expected=head_sha) or g.head(repo) != head_sha):
+            raise BbxError("exec", "DIRTY_CHILD_WORKTREE", f"Commit or clear pending changes before CoW: {repo}")
+    with cow_sandbox_at(repo, head_sha, main_base_sha) as checkout:
         yield checkout
 
 
