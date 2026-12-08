@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from dataclasses import asdict
+from heapq import nlargest
 from math import isfinite
 from pathlib import Path
 from time import monotonic
@@ -11,7 +12,8 @@ from uuid import uuid4
 
 from contracts.guard_contract import BranchWorktreeStatus
 from contracts.worktree_contract import (
-    DEFAULT_HEAD_START_SEC, ChildWorktreeInfo, GitFenceCallable, SliceSpec, WorkerTurnCallable,
+    DEFAULT_HEAD_START_SEC, STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT,
+    WORK_VERIFY_PASS_TAIL_CHARS, ChildWorktreeInfo, GitFenceCallable, SliceSpec, WorkerTurnCallable,
 )
 from vocab import BbxError, parse_run_id, parse_slice_id
 
@@ -68,6 +70,81 @@ def _work_slices(slices, default_verify_cmd, agy_session_dir):
     return normalized
 
 
+def _trim_verify_output(tail, limit):
+    if len(tail) <= limit:
+        return tail
+    prefix = "...(truncated)\n"
+    if limit <= len(prefix):
+        return prefix[:limit]
+    return prefix + tail[-(limit - len(prefix)):]
+
+
+def _compact_work_result(row):
+    result = {key: value for key, value in row.items() if key != "spec"}
+    verify = result.get("verify")
+    if result.get("ok") is True and isinstance(verify, dict) and verify.get("ok") is True:
+        result.pop("findings", None)
+        if isinstance(tail := verify.get("output_tail"), str):
+            result["verify"] = {**verify, "output_tail": _trim_verify_output(tail, WORK_VERIFY_PASS_TAIL_CHARS)}
+    return result
+
+
+def _is_live_run(run, current_instance):
+    return (not run.get("merged_verified_sha") and current_instance is not None
+            and run.get("instance_id") == current_instance)
+
+
+def _run_state(run, current_instance):
+    if run.get("merged_verified_sha"):
+        return "merged"
+    if not _is_live_run(run, current_instance):
+        return "stale"
+    if run.get("landed"):
+        return "landed"
+    if run.get("partial_landed"):
+        return "partial"
+    return "active"
+
+
+def _repository_status(state):
+    instances = {}
+    total_runs = total_merges = 0
+
+    def run_summaries():
+        nonlocal total_runs
+        for mtime_ns, run in state.iter_records_with_mtime("runs"):
+            total_runs += 1
+            run_id, target = run["run_id"], run["target_ref"]
+            if not run.get("merged_verified_sha") and target not in instances:
+                instances[target] = delivery.instance(state, target)
+            current_instance = instances.get(target)
+            planned = run["planned_slices"]
+            landed = run.get("landed") or run.get("partial_landed") or {}
+            yield (_is_live_run(run, current_instance), mtime_ns, run_id), {
+                "run_id": run_id, "target_ref": target, "branch": target.removeprefix("refs/heads/"),
+                "child_wt": run["child_wt"], "base_sha": run["base_sha"],
+                "goal": run["goal"][:STATUS_GOAL_PREVIEW_CHARS], "state": _run_state(run, current_instance),
+                "planned_slices": planned[:STATUS_SLICE_PREVIEW_LIMIT], "total_slices": len(planned),
+                "staged_slices": sum(bool(item.get("staged_oid")) for item in run["slices"].values()),
+                "landed_oid": landed.get("landed_oid"), "merged_verified_sha": run.get("merged_verified_sha"),
+            }
+
+    def merge_summaries():
+        nonlocal total_merges
+        for mtime_ns, row in state.iter_records_with_mtime("merges"):
+            total_merges += 1
+            rank = str(row.get("merged_at") or ""), mtime_ns, str(row.get("verified_sha") or "")
+            yield rank, {
+                "verified_sha": row.get("verified_sha"), "target_ref": row.get("target_ref"),
+                "main_after": row.get("main_after"), "merged_at": row.get("merged_at"),
+                "runs": row.get("run_ids", row.get("runs", []))[:STATUS_SLICE_PREVIEW_LIMIT],
+            }
+
+    runs = [row for _, row in nlargest(STATUS_RUNS_LIMIT, run_summaries(), key=lambda entry: entry[0])]
+    merges = [row for _, row in nlargest(STATUS_RUNS_LIMIT, merge_summaries(), key=lambda entry: entry[0])]
+    return {"runs": runs, "total_runs": total_runs, "merges": merges, "total_merges": total_merges}
+
+
 class WorktreeOccEngine:
     def __init__(
         self, worker_turn: WorkerTurnCallable, git_fence: Optional[GitFenceCallable] = None,
@@ -104,7 +181,7 @@ class WorktreeOccEngine:
         base_sha, target_ref = run["base_sha"], run["target_ref"]
         receipt = {**batch, "ok": False, "child_wt": run["child_wt"],
                    "branch": target_ref.removeprefix("refs/heads/"), "target_ref": target_ref,
-                   "base_sha": base_sha, "results": [results[sid] for sid in planned]}
+                   "base_sha": base_sha, "results": [_compact_work_result(results[sid]) for sid in planned]}
         failed = [sid for sid in planned if not run["slices"][sid]["staged_oid"]]
         if failed:
             return {**receipt, "failed_slices": failed}
@@ -362,7 +439,7 @@ class WorktreeOccEngine:
         if run_id is None:
             if slice_id is not None:
                 raise BbxError("status", "RUN_REQUIRED", "A slice ID requires a run ID")
-            return {"runs": state.records("runs"), "merges": state.records("merges")}
+            return _repository_status(state)
         run = state.run(parse_run_id(run_id, phase="status"))
         if slice_id is not None:
             slice_id = parse_slice_id(slice_id, phase="status")

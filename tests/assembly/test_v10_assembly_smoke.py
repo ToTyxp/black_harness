@@ -465,6 +465,7 @@ class AssemblySmokeTests(unittest.TestCase):
         self.assertEqual(work["failed_slices"], [slice_id])
         [blocked] = work["results"]
         self.assertEqual((blocked["round_id"], blocked["worker_state"]), ("r1", "blocked"))
+        self.assertNotIn("spec", blocked)
         self.assertTrue(blocked["fence_ok"], blocked)
         self.assertFalse(blocked["staged"], blocked)
         pinned = blocked["pinned_oid"]
@@ -517,7 +518,7 @@ class AssemblySmokeTests(unittest.TestCase):
         )
         self.assertEqual(code, 0, updated)
         self.assertEqual(updated["spec_version"], blocked["spec_version"] + 1)
-        self.assertEqual(updated["spec"], {**blocked["spec"], "verify_cmd": verify_cmd})
+        self.assertEqual(updated["spec"], {**status["run"]["slices"][slice_id]["spec"], "verify_cmd": verify_cmd})
         code, recovered = self._run_bbx(*reverify_args)
         self.assertEqual(code, 0, recovered)
         self.assertEqual((recovered["round_id"], recovered["dispatch_kind"]), ("r2", "reverify"))

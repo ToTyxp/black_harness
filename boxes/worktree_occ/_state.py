@@ -64,18 +64,24 @@ def write_json(path, data):
 
 
 def read_json(path):
+    snapshot = read_json_with_mtime(path)
+    return snapshot[1] if snapshot is not None else None
+
+
+def read_json_with_mtime(path):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
     try:
         with os.fdopen(fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode):
                 raise ValueError("Expected a regular file")
             data = json.load(stream)
             if not isinstance(data, dict):
                 raise ValueError("Expected a JSON object")
-            return data
+            return opened.st_mtime_ns, data
     except (OSError, ValueError) as exc:
         raise BbxError("state", "BAD_STATE_RECORD", f"{path}: {exc}") from exc
 
@@ -127,3 +133,13 @@ class State:
     def records(self, name):
         return [record for path in sorted(self.subdir(name).glob("*.json"))
                 if (record := read_json(path)) is not None]
+
+    def iter_records_with_mtime(self, name):
+        try:
+            entries = os.scandir(self.subdir(name))
+        except FileNotFoundError:
+            return
+        with entries:
+            for entry in entries:
+                if entry.name.endswith(".json") and (snapshot := read_json_with_mtime(entry.path)) is not None:
+                    yield snapshot

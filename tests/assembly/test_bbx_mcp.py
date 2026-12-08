@@ -14,7 +14,8 @@ from unittest.mock import Mock, patch
 
 from assembly import bbx_mcp
 from contracts.cli_contract import CLI_CONTRACT_VERSION
-from tests.assembly.fixtures import mcp_session
+from contracts.worktree_contract import STATUS_RUNS_LIMIT
+from tests.assembly.fixtures import init_repo, mcp_session
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BRIDGE = REPO_ROOT / "assembly" / "bbx_mcp.py"
@@ -348,6 +349,45 @@ sys.exit(7 if "--stats" in argv else 0)
             status = json.loads(result["content"][0]["text"])
             self.assertIs(status["ok"], True)
             self.assertEqual(status["contract_version"], CLI_CONTRACT_VERSION)
+
+    def test_repository_status_returns_large_history_as_complete_mcp_json(self):
+        home = self.root / "home"
+        home.mkdir()
+        repo = self.root / "repo"
+        base = init_repo(repo)
+        target = "refs/heads/feat/history"
+        run_dir = repo / ".git" / "bbx" / "runs"
+        merge_dir = repo / ".git" / "bbx" / "merges"
+        run_dir.mkdir(parents=True)
+        merge_dir.mkdir()
+        count = STATUS_RUNS_LIMIT + 2
+        spec = {"intent": "Implement the planned change. " * 2_000}
+        dispositions = {f"slice-{index}": "engine_landed" for index in range(2_000)}
+        for index in range(count):
+            run_id = f"batch-{index}"
+            verified = f"{index + 1:040x}"
+            run = {
+                "run_id": run_id, "target_ref": target, "base_sha": base, "child_wt": str(repo),
+                "instance_id": "old", "goal": "History", "planned_slices": ["one"],
+                "slices": {"one": {"spec": spec, "staged_oid": verified}}, "manifest": {"one": spec},
+                "landed": {"landed_oid": verified}, "merged_verified_sha": verified,
+            }
+            merge = {"verified_sha": verified, "target_ref": target, "main_after": verified,
+                     "run_ids": [run_id], "slice_dispositions": {run_id: dispositions}}
+            (run_dir / f"{run_id}.json").write_text(json.dumps(run), encoding="utf-8")
+            (merge_dir / f"{verified}.json").write_text(json.dumps(merge), encoding="utf-8")
+
+        env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(home)}
+        with mcp_session(BRIDGE, env) as session:
+            session.call("bbx_status", repo=str(repo))
+            result = session.receive()["result"]
+        self.assertFalse(result["isError"], result)
+        status = json.loads(result["content"][0]["text"])
+        self.assertFalse(status.get("truncated", False))
+        self.assertEqual((status["total_runs"], status["total_merges"]), (count, count))
+        self.assertEqual((len(status["runs"]), len(status["merges"])), (STATUS_RUNS_LIMIT, STATUS_RUNS_LIMIT))
+        self.assertTrue(all({"manifest", "slices"}.isdisjoint(run) for run in status["runs"]))
+        self.assertTrue(all("slice_dispositions" not in merge for merge in status["merges"]))
 
     def test_hot_swap_checks_new_contract_and_recovers_after_rollback(self):
         env = self.env.copy()

@@ -106,9 +106,19 @@ def latest(item):
     return item["rounds"][-1] if item["rounds"] else None
 
 
+_AGY_SESSION_DIR_INSTRUCTIONS = (
+    "If agy_session_dir is present, first consult the coordinator's frozen plan artifacts there "
+    "(such as implementation_plan.md) or the artifact paths referenced by intent. "
+    "Use agy_session_dir as a read-only reference. Never modify the directory or its contents. "
+    "After any plan review, use the repository-relative context_refs to study the source, design the implementation, "
+    "and run focused verification."
+)
+
+
 WORKER_HARNESS_INSTRUCTIONS = (
     "Work inside this isolated slice checkout and follow the repository's own AGENTS.md or CLAUDE.md for domain style.\n"
-    "- Read repository-relative context_refs first. Write only within scope.allowed and never modify scope.protected, .git/, or .task-tmp/.\n"
+    f"- {_AGY_SESSION_DIR_INSTRUCTIONS}\n"
+    "- Write only within scope.allowed and never modify scope.protected, .git/, or .task-tmp/.\n"
     "- Keep scratch files inside $TMPDIR (never modify .task-tmp/), redirect build outputs to $TMPDIR when supported, and leave no uncommitted or non-ignored files before returning.\n"
     "- Commit logical steps with ./.task-tmp/bbx-step-git add and ./.task-tmp/bbx-step-git commit using '<feat|fix|refactor|test|docs|chore>(<slice_id>): <summary>' followed by 'Intent: ...', 'Approach: ...', and 'Verify: ...' lines (the commit-msg hook stamps BBX round trailers).\n"
     "- Treat the frozen verify_cmd as the verification ceiling for this slice; the host re-verifies the committed tree in a clean temporary checkout.\n"
@@ -124,10 +134,7 @@ def _prompt(run, item, attempt, note, findings):
         "spec_version": attempt["spec_version"], **attempt["spec"], "findings": findings or "", "note": note,
     }
     if "agy_session_dir" in payload:
-        payload["agy_session_dir_instructions"] = (
-            "agy_session_dir holds the coordinator's plan artifacts, scratch/, and transcript.jsonl. "
-            "Use it for read-only reference. Never modify the directory or its contents."
-        )
+        payload["agy_session_dir_instructions"] = _AGY_SESSION_DIR_INSTRUCTIONS
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 

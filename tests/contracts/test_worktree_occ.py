@@ -21,9 +21,12 @@ from boxes.security_guard.git_fence import check_git_fence
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git, _verify
 from boxes.worktree_occ._rounds import WORKER_HARNESS_INSTRUCTIONS
-from boxes.worktree_occ._state import file_lock
+from boxes.worktree_occ._state import file_lock, write_json
 from boxes.worktree_occ.hooks.rules import check_path
 from contracts.runner_contract import TurnRequest, TurnResult
+from contracts.worktree_contract import (
+    STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT, WORK_VERIFY_PASS_TAIL_CHARS,
+)
 from vocab import BbxError
 
 
@@ -1090,17 +1093,73 @@ class WorktreeOccExam(unittest.TestCase):
         self.assertTrue(engine.run_matches_branch(self.repo, "batch", "delivery", (required[0],)))
         self.assertFalse(engine.run_matches_branch(self.repo, "batch", "delivery", required))
 
+    def test_repository_status_ranks_live_runs_before_newer_stale_runs(self):
+        engine = WorktreeOccEngine(lambda request: self.fail("Unexpected worker dispatch"))
+        stale = self.init(engine, "old", run_id="old")
+        engine.merge_main(self.repo, "delivery", self.base, cleanup=True)
+        live = self.init(engine, "new", run_id="new")
+        self.assertNotEqual(stale["instance_id"], live["instance_id"])
+        _, state = _git.repository(self.repo)
+        runs_dir, merges_dir = state.subdir("runs"), state.subdir("merges")
+        slice_ids = [f"slice-{index}" for index in range(STATUS_SLICE_PREVIEW_LIMIT + 1)]
+        goal = "g" * (STATUS_GOAL_PREVIEW_CHARS + 1)
+        planned = {sid: {"spec": {"intent": "Long intent"}, "rounds": [{"round_id": "r1"}],
+                         "staged_oid": self.base if index < 2 else None}
+                   for index, sid in enumerate(slice_ids)}
+        live.update(goal=goal, planned_slices=slice_ids, slices=planned, manifest={"new": live["manifest"]["new"]})
+        state.save_run(live)
+        os.utime(runs_dir / "new.json", ns=(1, 1))
+        merge_run_ids = [f"batch-{index}" for index in range(STATUS_SLICE_PREVIEW_LIMIT + 1)]
+        for index in range(STATUS_RUNS_LIMIT + 2):
+            run_id = f"old-{index:02}"
+            state.save_run({**stale, "run_id": run_id})
+            os.utime(runs_dir / f"{run_id}.json", ns=(2, 2))
+            verified = f"{index + 1:040x}"
+            merge_path = merges_dir / f"{verified}.json"
+            write_json(merge_path, {
+                "verified_sha": verified, "target_ref": live["target_ref"], "main_after": verified,
+                "merged_at": f"2026-01-{index + 1:02}", "run_ids": merge_run_ids,
+                "slice_dispositions": {run_id: {sid: "engine_landed" for sid in slice_ids}
+                                       for run_id in merge_run_ids},
+            })
+            os.utime(merge_path, ns=(1, 1))
+        os.utime(runs_dir / "old.json", ns=(2, 2))
+
+        status = engine.status(self.repo)
+        self.assertEqual(status["total_runs"], STATUS_RUNS_LIMIT + 4)
+        self.assertEqual(status["total_merges"], STATUS_RUNS_LIMIT + 3)
+        self.assertEqual(len(status["runs"]), STATUS_RUNS_LIMIT)
+        self.assertEqual(len(status["merges"]), STATUS_RUNS_LIMIT)
+        first, *history = status["runs"]
+        self.assertEqual((first["run_id"], first["state"]), ("new", "active"))
+        self.assertEqual([row["run_id"] for row in history],
+                         [f"old-{index:02}" for index in range(STATUS_RUNS_LIMIT + 1, 2, -1)])
+        self.assertTrue(all(row["state"] == "stale" for row in history))
+        self.assertEqual(first["goal"], goal[:STATUS_GOAL_PREVIEW_CHARS])
+        self.assertEqual(first["planned_slices"], slice_ids[:STATUS_SLICE_PREVIEW_LIMIT])
+        self.assertEqual((first["total_slices"], first["staged_slices"]), (len(slice_ids), 2))
+        self.assertNotIn("manifest", first)
+        self.assertNotIn("slices", first)
+        self.assertEqual(engine.status(self.repo, "new"), {"run": live})
+        self.assertEqual([row["verified_sha"] for row in status["merges"]],
+                         [f"{index:040x}" for index in range(STATUS_RUNS_LIMIT + 2, 2, -1)])
+        self.assertEqual(status["merges"][0]["runs"], merge_run_ids[:STATUS_SLICE_PREVIEW_LIMIT])
+        self.assertTrue(all("slice_dispositions" not in row for row in status["merges"]))
+
     def test_work_lands_single_slice_and_reports_diff_and_assumptions(self):
         session = self.root / "coordinator session"
         session.mkdir()
-        (session / "transcript.jsonl").write_text("{}\n", encoding="utf-8")
+        (session / "implementation_plan.md").write_text("# Write README\n", encoding="utf-8")
 
         def worker(request):
             payload = parsed_prompt(request)
             self.assertEqual(payload["agy_session_dir"], str(session))
             guidance = payload["agy_session_dir_instructions"]
-            for phrase in ("plan artifacts", "scratch/", "transcript.jsonl", "read-only", "Never modify"):
+            self.assertIsInstance(request, TurnRequest)
+            self.assertIn(guidance, request.instructions)
+            for phrase in ("first consult", "implementation_plan.md", "intent", "read-only", "Never modify"):
                 self.assertIn(phrase, guidance)
+            self.assertLess(guidance.index("implementation_plan.md"), guidance.index("context_refs"))
             self.assertEqual((request.model, request.effort), ("exam-model", "high"))
             self.commit(request, destination="README.md")
             return TurnResult(True, 0, worker_state="completed", assumptions=("README is new",))
@@ -1127,6 +1186,53 @@ class WorktreeOccExam(unittest.TestCase):
         self.assertEqual(_git.head(self.repo), self.base)
         self.assertEqual(_delivery.diff_summary(self.repo, self.base, self.base),
                          {"changed_files": [], "diff_stat": ""})
+
+    def test_work_compacts_successful_auto_heal_and_preserves_failed_stage_diagnostics(self):
+        tail = "日志" * WORK_VERIFY_PASS_TAIL_CHARS + "last line\n"
+
+        def worker(request):
+            wt = Path(request.cwd)
+            if parsed_prompt(request)["round_id"] == "r1":
+                self.commit(request)
+                (wt / "scratch").touch()
+            else:
+                (wt / "scratch").unlink()
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        publish = _git.publish_ref
+
+        def fail_stage(repo, ref, oid):
+            if ref == _git.staged_ref("stage-failure", "heal"):
+                raise BbxError("stage", "STAGE_FAILED", "Could not publish staged ref")
+            return publish(repo, ref, oid)
+
+        for run_id, ok in (("stage-failure", False), ("recovered", True)):
+            with self.subTest(run_id=run_id), patch.object(_git, "publish_ref", side_effect=fail_stage):
+                result = engine.work(self.repo, branch="delivery", goal="Heal", run_id=run_id, slices=[{
+                    "slice_id": "heal", "intent": "Write a file", "scope": {"allowed": ["src/**"]},
+                    "verify_cmd": f"printf '%s' {shlex.quote(tail)}",
+                }])
+                [row] = result["results"]
+                self.assertIs(result["ok"], ok, result)
+                self.assertIs(row["ok"], ok)
+                self.assertTrue(row["verify"]["ok"], row)
+                self.assertNotIn("spec", row)
+                self.assertEqual((row["spec_version"], row["auto_heal_from"]), (1, "r1"))
+                output = row["verify"]["output_tail"]
+                item = engine.status(self.repo, run_id, "heal")["run"]["slices"]["heal"]
+                attempt = item["rounds"][-1]
+                self.assertEqual(attempt["spec"], item["spec"])
+                self.assertEqual(attempt["verify"]["output_tail"], tail)
+                self.assertEqual(json.loads(attempt["findings"])["reason"], "CLONE_DIRTY")
+                if ok:
+                    prefix = "...(truncated)\n"
+                    self.assertNotIn("findings", row)
+                    self.assertEqual(output, prefix + tail[-(WORK_VERIFY_PASS_TAIL_CHARS - len(prefix)):])
+                else:
+                    self.assertEqual(row["reason"], "STAGE_FAILED")
+                    self.assertEqual(row["findings"], attempt["findings"])
+                    self.assertEqual(output, tail)
 
     def test_work_dispatches_flat_and_nested_specs_with_defaults_and_verify_override(self):
         barrier = Barrier(3, timeout=8)
