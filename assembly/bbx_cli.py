@@ -191,8 +191,11 @@ def _source_file(raw: str | None, flag: str, phase: str) -> str | None:
     return str(path)
 
 
-def _check_host_paths(rt: RuntimeContainer, phase: str, args: Mapping[str, Any], *, child_wt: Path | None = None) -> None:
-    if reason := rt.guard.validate_bbx_paths(phase, args, os.getcwd(), child_wt=child_wt):
+def _check_host_paths(
+    rt: RuntimeContainer, phase: str, args: Mapping[str, Any], *, child_wt: Path | None = None,
+    review_archive: bool = False,
+) -> None:
+    if reason := rt.guard.validate_bbx_paths(phase, args, os.getcwd(), child_wt=child_wt, review_archive=review_archive):
         raise BbxError(phase, "HOST_PATH_DISALLOWED", reason, exit_code=2)
 
 
@@ -412,8 +415,8 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
                 raise ValueError("Expected verdict and boolean intent_aligned")
         except (ValueError, RecursionError) as exc:
             raise BbxError("review", "INVALID_REVIEW_REPORT", str(exc)) from exc
-        def validate_output(path: Path) -> None:
-            _check_host_paths(rt, "review", {"out": str(path)}, child_wt=review.child_wt)
+        def validate_output(path: Path, archive: bool) -> None:
+            _check_host_paths(rt, "review", {"out": str(path)}, child_wt=review.child_wt, review_archive=archive)
 
         record = rt.occ.commit_branch_review(
             args.repo, review, report, out=out, agy_session_dir=session, validate_output=validate_output,
@@ -577,6 +580,7 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
         out_written: str | None = None
         if args.out and turn.ok:
             out_path = Path(args.out).expanduser()
+            _check_host_paths(rt, "exec", {"out": str(out_path)})
             _write_exec_output(out_path, output_text)
             out_written = str(out_path)
         payload: dict[str, Any] = {

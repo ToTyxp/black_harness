@@ -220,7 +220,14 @@ class SecurityGuardContractTests(unittest.TestCase):
             with self.subTest(subcommand=subcommand):
                 self.assert_branch_bbx("allow", subcommand, args)
                 self.binding.resolve_child_worktree.assert_called_with(self.repo, "feat/topic")
-                self.binding.run_matches_branch.assert_called_with(self.repo, "run-1", "feat/topic", ("docs/**", "café?.md"))
+                required = () if subcommand == "status" else ("docs/**", "café?.md")
+                lookup = (self.repo, "run-1", "feat/topic", required)
+                if subcommand == "update-spec":
+                    self.binding.run_matches_branch.assert_called_with(
+                        *lookup, slice_patch=("other-slice", args["patch"]),
+                    )
+                else:
+                    self.binding.run_matches_branch.assert_called_with(*lookup)
                 self.assert_branch_bbx("deny", subcommand, args, binding=None)
                 self.binding.run_matches_branch.return_value = False
                 self.assert_branch_bbx("deny", subcommand, args)
@@ -278,6 +285,7 @@ class SecurityGuardContractTests(unittest.TestCase):
             ({"verify_cmd": "git -C ~/.ssh status"}, "deny"),
         ):
             with self.subTest(patch=patch):
+                self.binding.run_matches_branch.return_value = patch != incomplete
                 self.assert_branch_bbx(action, "update-spec", {**run, "patch": patch})
         repo = str(self.repo)
         for words in (
@@ -310,12 +318,30 @@ class SecurityGuardContractTests(unittest.TestCase):
             self.assertEqual(self.host(command=command, login=self.lock).action, "deny")
 
         run = {"repo": str(self.repo), "run_id": "run-1", "slice_id": "security"}
-        self.assert_branch_bbx("deny", "update-spec", {**run, "patch": {"scope": {
+        patch = {"scope": {
             "allowed": ["**"], "protected": ["docs/**", "Café?.md"],
-        }}})
+        }}
+        self.binding.run_matches_branch.return_value = False
+        self.assert_branch_bbx("deny", "update-spec", {**run, "patch": patch})
         self.binding.run_matches_branch.assert_called_with(
             self.repo, "run-1", "feat/topic", ("docs/**", "café?.md", "frozen.txt"),
+            slice_patch=("security", patch),
         )
+
+    def test_bbx_exports_reserve_the_review_archive_directory(self):
+        archive_dir = self.brain / "scratch/bbx-reviews"
+        archive_dir.mkdir(parents=True)
+        alias = self.brain / "scratch/reports"
+        alias.symlink_to(archive_dir, target_is_directory=True)
+        for out in (archive_dir / "instance/r1.json", alias / "instance/r1.json"):
+            for subcommand, args in (
+                ("exec", {"repo": str(self.repo), "prompt_text": "Inspect", "out": str(out)}),
+                ("review", {"repo": str(self.repo), "branch": "feat/topic", "out": str(out)}),
+            ):
+                with self.subTest(subcommand=subcommand, out=out):
+                    self.assert_branch_bbx("deny", subcommand, args, login=self.lock)
+                    for tool, operands in self.mcp_calls(subcommand, args):
+                        self.assertEqual(self.host(tool, args=operands).action, "deny")
 
     def test_branch_is_coordinator_only_and_review_templates_are_outside_worktrees(self):
         base = {"repo": str(self.repo), "branch": "feat/topic"}

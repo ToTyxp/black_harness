@@ -92,6 +92,14 @@ def _bind_spec(value, run):
     return value
 
 
+def _patched_spec(item, run, patch):
+    return _bind_spec(spec({**item["spec"], **patch}), run)
+
+
+def _covers_protection(value, required):
+    return required.issubset(map(fold, scope_patterns(value["scope"]["protected"])))
+
+
 def _trim_verify_output(tail, limit):
     if len(tail) <= limit:
         return tail
@@ -242,7 +250,9 @@ class WorktreeOccEngine:
 
     def child_create(self, repo: Path, branch: str) -> ChildWorktreeInfo:
         repo, state = g.repository(repo)
-        child_wt, short, base, snapshot = delivery.child(repo, state, delivery.child_ref(branch))
+        target = delivery.child_ref(branch)
+        with delivery.branch_policy(repo, state, target):
+            child_wt, short, base, snapshot = delivery.child(repo, state, target)
         return ChildWorktreeInfo(child_wt, short, snapshot.target_ref, base, snapshot.instance_id)
 
     def branch_configure(self, repo: Path, branch: str, contract: BranchContract, *, reset=False):
@@ -263,7 +273,7 @@ class WorktreeOccEngine:
         run_id = parse_run_id(uuid4().hex if run_id is None else run_id, phase="batch-init")
         target = delivery.child_ref(branch)
         manifest = _manifest(repo, slices, run_id)
-        with state.run_lock(run_id):
+        with delivery.branch_policy(repo, state, target, run_id=run_id):
             run = state.run(run_id, required=False)
             if run is None:
                 run = self._init_run(repo, state, run_id, target, goal, manifest)
@@ -292,32 +302,31 @@ class WorktreeOccEngine:
         return {"run_id": run_id, "run": state.run(run_id)}
 
     def _init_run(self, repo, state, run_id, target, goal, manifest):
-        with state.policy_lock():
-            if any(other["run_id"].casefold() == run_id.casefold() for other in state.records("runs")):
-                raise BbxError("batch-init", "RUN_ID_CASE_CONFLICT", run_id)
-            child_wt, _, base, snapshot = delivery.child(repo, state, target)
-            if snapshot.merged_verified_sha:
-                raise BbxError("batch-init", "BRANCH_INSTANCE_SEALED", target)
-            run = {
-                "run_id": run_id, "target_ref": target, "goal": snapshot.contract.goal or goal,
-                "requested_goal": goal, "base_sha": base, "instance_id": snapshot.instance_id,
-                "contract_version": snapshot.contract_version, "branch_contract": asdict(snapshot.contract),
-                "child_wt": child_wt, "planned_slices": list(manifest), "manifest": manifest, "slices": {},
-                "pending_landing": None, "landed": None, "partial_landed": None,
+        if any(other["run_id"].casefold() == run_id.casefold() for other in state.records("runs")):
+            raise BbxError("batch-init", "RUN_ID_CASE_CONFLICT", run_id)
+        child_wt, _, base, snapshot = delivery.child(repo, state, target)
+        if snapshot.merged_verified_sha:
+            raise BbxError("batch-init", "BRANCH_INSTANCE_SEALED", target)
+        run = {
+            "run_id": run_id, "target_ref": target, "goal": snapshot.contract.goal or goal,
+            "requested_goal": goal, "base_sha": base, "instance_id": snapshot.instance_id,
+            "contract_version": snapshot.contract_version, "branch_contract": asdict(snapshot.contract),
+            "child_wt": child_wt, "planned_slices": list(manifest), "manifest": manifest, "slices": {},
+            "pending_landing": None, "landed": None, "partial_landed": None,
+        }
+        if snapshot.reviews:
+            last = snapshot.reviews[-1]
+            if last.contract_version == snapshot.contract_version and last.verdict == "ISSUES_FOUND":
+                run["prior_review"] = last.out_path
+        for sid, value in manifest.items():
+            run["slices"][sid] = {
+                "slice_id": sid, "spec": _bind_spec(value, run), "spec_version": 1,
+                "base_sha": base, "head_sha": base, "ready": False,
+                "wt_real": str(clones.worker_path(state, run_id, sid)), "rounds": [], "session_id": None,
+                "pending_stage": None, "staged_oid": None, "staged_round_id": None, "pending_recast": None,
+                "pending_rebase": None, "pending_race": None,
             }
-            if snapshot.reviews:
-                last = snapshot.reviews[-1]
-                if last.contract_version == snapshot.contract_version and last.verdict == "ISSUES_FOUND":
-                    run["prior_review"] = last.out_path
-            for sid, value in manifest.items():
-                run["slices"][sid] = {
-                    "slice_id": sid, "spec": _bind_spec(value, run), "spec_version": 1,
-                    "base_sha": base, "head_sha": base, "ready": False,
-                    "wt_real": str(clones.worker_path(state, run_id, sid)), "rounds": [], "session_id": None,
-                    "pending_stage": None, "staged_oid": None, "staged_round_id": None, "pending_recast": None,
-                    "pending_rebase": None, "pending_race": None,
-                }
-            state.save_run(run)
+        state.save_run(run)
         return run
 
     def run_slice(self, repo: Path, run_id: str, slice_id: str, *, model=None, effort=None, auto_stage=False,
@@ -399,10 +408,17 @@ class WorktreeOccEngine:
             run = state.run(run_id)
             item = item_for(run, slice_id)
             require_open(run, item)
-            value = _bind_spec(spec({**item["spec"], **patch}), run)
-            if value != item["spec"]:
-                item.update(spec=value, spec_version=item["spec_version"] + 1)
-                state.save_run(run)
+            value = _patched_spec(item, run, patch)
+            with state.policy_lock():
+                snapshot = delivery.load_branch_snapshot(state, run["target_ref"])
+                if snapshot is not None and snapshot.instance_id == run["instance_id"]:
+                    required = set(map(fold, snapshot.contract.protect))
+                    if not _covers_protection(value, required):
+                        raise BbxError("spec", "BRANCH_PROTECTION_REQUIRED",
+                                       "The updated scope must include the current branch protection.")
+                if value != item["spec"]:
+                    item.update(spec=value, spec_version=item["spec_version"] + 1)
+                    state.save_run(run)
             return {"run_id": run_id, "slice_id": slice_id, "spec_version": item["spec_version"], "spec": value,
                     "missing": missing_spec(value)}
 
@@ -523,6 +539,7 @@ class WorktreeOccEngine:
 
     def run_matches_branch(
         self, repo: Path, run_id: str, branch: str, required_protect: Tuple[str, ...] = (),
+        *, slice_patch=None,
     ) -> bool:
         try:
             run_id = parse_run_id(run_id, phase="worktree")
@@ -533,6 +550,10 @@ class WorktreeOccEngine:
             if identity is None or identity != run.get("instance_id") or run.get("target_ref") != target:
                 return False
             required = set(map(fold, scope_patterns(required_protect)))
+            if slice_patch is not None:
+                sid, patch = slice_patch
+                value = _patched_spec(item_for(run, sid), run, patch)
+                return _covers_protection(value, required)
             if required:
                 slices = run["slices"]
                 if not isinstance(slices, Mapping) or not slices:
@@ -543,7 +564,7 @@ class WorktreeOccEngine:
                         staged = next(row for row in item["rounds"] if row["round_id"] == item["staged_round_id"])
                         specs.append(staged["spec"])
                     for value in specs:
-                        if not required.issubset(map(fold, scope_patterns(value["scope"]["protected"]))):
+                        if not _covers_protection(value, required):
                             return False
             return True
         except (BbxError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ValueError):

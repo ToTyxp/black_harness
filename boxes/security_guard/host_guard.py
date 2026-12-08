@@ -25,7 +25,7 @@ from .command_policy import ASK_BBX, FORCE_ASK_BBX, BranchLeadMode, _GIT_SAFE_OP
 from .policy import (
     SLICE_WORKTREE_WRITE_DENY, WORKER_READONLY_ROOTS, ProtectedPaths, absolute, authenticate, contained,
     expand_path, mutation_descendants, normalize_protected_globs, path_forms, touches_named_slice,
-    touches_protected_globs, touches_worktree_root,
+    touches_protected_globs, touches_review_archive, touches_worktree_root,
 )
 from .shell_guard import ShellCommand, git_invocation, split_commands
 
@@ -227,17 +227,22 @@ def _check_squad_lead_bbx(
         return _exec_out_denial(args["out"], lock, status, req, cwd, protected, allow_child=subcommand == "exec")
     if subcommand in _BRANCH_RUN_COMMANDS or subcommand == "status" and args.get("run_id"):
         try:
-            if args.get("slice_id"):
-                parse_slice_id(args["slice_id"])
             run_id = parse_run_id(args.get("run_id"))
-            if binding.run_matches_branch(Path(lock.repo), run_id, lock.branch, effective) is not True:
+            slice_id = parse_slice_id(args["slice_id"]) if args.get("slice_id") else None
+            required = effective
+            if subcommand == "status":
+                required = ()
+            elif subcommand == "land-batch":
+                # OCC checks the live snapshot globs against the commits at publication.
+                required = lock.protect
+            lookup = (Path(lock.repo), run_id, lock.branch, required)
+            if subcommand == "update-spec":
+                if binding.run_matches_branch(*lookup, slice_patch=(slice_id, args["patch"])) is not True:
+                    return "BBX scope patch must retain all protected branch globs for the bound run."
+            elif binding.run_matches_branch(*lookup) is not True:
                 return "BBX run is outside the bound branch or lacks its protected globs."
         except Exception:
             return "BBX run binding cannot be verified."
-    if subcommand == "update-spec" and effective:
-        patch = args["patch"]
-        if "scope" in patch and not set(effective).issubset(_protect_patterns(_scope_protect(patch))):
-            return "BBX scope patch must retain all protected branch globs."
     return ""
 
 
@@ -262,7 +267,7 @@ def validate_verify_command(command: str, cwd: str) -> str | None:
 
 def _bbx_path_denial(
     subcommand: str, args: Mapping, cwd: str, protected: ProtectedPaths, *,
-    child_wt: Path | None = None, lead: bool = False,
+    child_wt: Path | None = None, lead: bool = False, review_archive: bool = False,
 ) -> str:
     raw_repo = args.get("repo")
     repo = absolute(raw_repo, cwd, protected.home) if raw_repo else None
@@ -273,6 +278,8 @@ def _bbx_path_denial(
         path = absolute(operand, cwd, protected.home)
         if write and protected.touches_slice_worktree(path):
             return SLICE_WORKTREE_WRITE_DENY
+        if write and touches_review_archive(path) and not (subcommand == "review" and review_archive):
+            return "BBX review archives are reserved for review publication."
         if not operand.strip() or (not (write and lead) and
                 protected.touches(path, include_ancestors=write, git_admin=True)):
             return "BBX file operand touches a protected or invalid path."
@@ -286,11 +293,15 @@ def _bbx_path_denial(
     return ""
 
 
-def validate_bbx_paths(subcommand: str, args: Mapping, cwd: str, *, child_wt: Path | None = None) -> str | None:
+def validate_bbx_paths(
+    subcommand: str, args: Mapping, cwd: str, *, child_wt: Path | None = None, review_archive: bool = False,
+) -> str | None:
     """Apply the host path policy to direct CLI operands before consuming them."""
     try:
         paths = ProtectedPaths.for_host(Path.home(), coordinator=True)
-        return _bbx_path_denial(subcommand, args, cwd, paths, child_wt=child_wt) or None
+        return _bbx_path_denial(
+            subcommand, args, cwd, paths, child_wt=child_wt, review_archive=review_archive,
+        ) or None
     except (OSError, RuntimeError, TypeError, ValueError):
         return "BBX file operands cannot be verified."
 

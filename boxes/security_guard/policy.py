@@ -16,6 +16,7 @@ from typing import cast
 import unicodedata
 
 from contracts.guard_contract import HostToolRequest, SessionIdentity, SubagentLock, SubagentRole
+from contracts.worktree_contract import REVIEW_ARCHIVE_DIR
 from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_branch_ref, parse_slice_id
 
@@ -280,6 +281,14 @@ def touches_named_slice(raw: str) -> bool:
 def touches_worktree_root(raw: str) -> bool:
     return any(
         part.casefold().startswith(WORKTREE_ROOT_PREFIX)
+        for path in path_forms(raw) | _parent_hops(raw) | _link_hops(raw)
+        for part in Path(path).parts
+    )
+
+
+def touches_review_archive(raw: str) -> bool:
+    return any(
+        part.casefold() == REVIEW_ARCHIVE_DIR
         for path in path_forms(raw) | _parent_hops(raw) | _link_hops(raw)
         for part in Path(path).parts
     )

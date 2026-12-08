@@ -36,7 +36,11 @@ class BranchBindingLookup(Protocol):
         run_id: str,
         branch: str,
         required_protect: Tuple[str, ...] = (),
-    ) -> bool: ...
+        *,
+        slice_patch: Optional[Tuple[str, Mapping[str, Any]]] = None,
+    ) -> bool:
+        """Check branch ownership and protection, optionally on one slice after applying the patch."""
+        ...
 
 
 @dataclass(frozen=True)
@@ -105,6 +109,7 @@ class SecurityGuardPort(Protocol):
 
     def validate_bbx_paths(
         self, subcommand: str, args: Mapping[str, Any], cwd: str, *, child_wt: Optional[Path] = None,
+        review_archive: bool = False,
     ) -> Optional[str]: ...
 
     def classify_bbx_command(self, command: str, cwd: str) -> Optional[ExtractedBbxCommand]: ...

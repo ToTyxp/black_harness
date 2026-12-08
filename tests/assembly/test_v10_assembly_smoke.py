@@ -607,6 +607,87 @@ class AssemblySmokeTests(unittest.TestCase):
         self.assertEqual((accepted["round"], accepted["verdict"], accepted["out"]), (1, "PASS", str(export)))
         self.assertEqual(Path(accepted["out_path"]).read_bytes(), export.read_bytes())
 
+    def test_old_batches_land_by_actual_changes_after_protection_upsert(self) -> None:
+        repo = self.tmp / "upsert"
+        init_repo(repo, {"README.md": "locked\n", "held.txt": "held\n", "frozen.txt": "reserved\n"})
+        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        branch = "feat/upsert"
+        branch_args = ("branch", str(repo), "--branch", branch, "--goal", "Deliver", "--gate", "true")
+        self._local_bbx(rt, *branch_args, "--protect", "held.txt")
+
+        def batch(run_id, *paths):
+            return rt.occ.batch_init(repo, branch=branch, run_id=run_id, slices=[
+                {"slice_id": sid, "verify_cmd": "true", "scope": {"allowed": [name], "protected": ["README.md"]}}
+                for sid, name in paths
+            ])
+
+        def worker(request):
+            payload = json.loads(request.prompt)
+            filename, = payload["scope"]["allowed"]
+            cwd = Path(request.cwd)
+            (cwd / filename).write_text("delivered\n", encoding="utf-8")
+            commit_file(cwd, filename)
+            return TurnResult(True, 0, worker_state="completed")
+
+        batch("safe", ("one", "safe.txt"))
+        batch("blocked", ("one", "frozen.txt"))
+        batch("repair", ("one", "repair.txt"), ("two", "other.txt"))
+        with patch.object(rt.runner, "run_turn", side_effect=worker):
+            for run_id in ("safe", "blocked"):
+                self.assertTrue(rt.occ.run_slice(repo, run_id, "one", auto_stage=True)["staged"])
+        updated = self._local_bbx(rt, *branch_args, "--protect", "held.txt,frozen.txt")
+        child = Path(updated["child_wt"])
+        login = f"[SUBAGENT_LOCK role=squad_lead branch={branch} repo={repo} protect=README.md]"
+
+        def decision(tool, **args):
+            code, out = self._run_hook("PreToolUse", json.dumps({
+                "cwd": str(child), "lastUserInput": login,
+                "toolCall": {"name": tool, "args": {"repo": str(repo), **args}},
+            }))
+            self.assertEqual(code, 0, out)
+            return json.loads(out)["decision"]
+
+        for run_id in ("safe", "blocked"):
+            self.assertEqual(decision("bbx_status", run_id=run_id), "allow")
+            self.assertEqual(decision("bbx_land_batch", run_id=run_id), "allow")
+        self.assertEqual(decision("bbx_status", run_id="unknown"), "deny")
+        self.assertTrue(self._local_bbx(rt, "land-batch", str(repo), "safe")["advanced"])
+        blocked = self._local_bbx(rt, "land-batch", str(repo), "blocked", expected_code=1)
+        self.assertEqual(blocked["code"], "GIT_FENCE_DENY")
+        self.assertEqual((child / "frozen.txt").read_text(encoding="utf-8"), "reserved\n")
+
+        update = {"run_id": "repair", "slice_id": "one"}
+        self.assertEqual(decision("bbx_update_spec", **update, patch={"verify_cmd": "true"}), "deny")
+        patch_scope = {"scope": {"allowed": ["repair.txt"], "protected": ["README.md", "frozen.txt"]}}
+        self.assertEqual(decision("bbx_update_spec", **update, patch=patch_scope), "allow")
+        self._local_bbx(rt, "update-spec", str(repo), "repair", "one", "--patch", json.dumps(patch_scope))
+        self.assertEqual(decision("bbx_update_spec", **update, patch={"verify_cmd": "true"}), "allow")
+        self.assertEqual(decision("bbx_update_spec", run_id="repair", slice_id="two",
+                                  patch={"verify_cmd": "true"}), "deny")
+
+    def test_exec_and_review_exports_cannot_replace_an_archived_report(self) -> None:
+        repo = self.tmp / "archive"
+        init_repo(repo)
+        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        branch_args = (str(repo), "--branch", "feat/archive")
+        self._local_bbx(rt, "branch", *branch_args, "--goal", "Deliver", "--gate", "true")
+        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
+        with patch.object(rt.runner, "run_turn", return_value=TurnResult(
+            True, 0, raw_text='{"verdict":"PASS","intent_aligned":true}',
+        )) as run:
+            record = self._local_bbx(rt, "review", *branch_args)
+            archive = Path(record["out_path"])
+            report = archive.read_bytes()
+            alias = self.tmp / "reports"
+            alias.symlink_to(archive.parent.parent, target_is_directory=True)
+            for output in (archive, alias / archive.parent.name / archive.name):
+                with self.subTest(output=output):
+                    for args in (("exec", str(repo), "--prompt-text", "Export"), ("review", *branch_args)):
+                        result = self._local_bbx(rt, *args, "--out", str(output), expected_code=2)
+                        self.assertEqual(result["code"], "HOST_PATH_DISALLOWED")
+            run.assert_called_once()
+            self.assertEqual(archive.read_bytes(), report)
+
     def test_work_dirty_delivery_and_reverify_pending_stage(self) -> None:
         repo = self.tmp / "recover"
         init_repo(repo)

@@ -18,6 +18,7 @@ from .runner_contract import TurnRequest, TurnResult
 POLICY_LOCK_FILE = ".policy.lock"
 RUN_LOCKS_SUBDIR = "runs"
 SLICE_LOCKS_SUBDIR = "slices"
+REVIEW_ARCHIVE_DIR = "bbx-reviews"
 DEFAULT_HEAD_START_SEC = 1.5
 STATUS_RUNS_LIMIT = 20
 STATUS_GOAL_PREVIEW_CHARS = 160
@@ -145,7 +146,7 @@ class WorktreeOccPort(Protocol):
     def commit_branch_review(
         self, repo: Path, review: BranchReviewSnapshot, report: Mapping[str, Any], *,
         out: Optional[Path] = None, agy_session_dir: Optional[str] = None,
-        validate_output: Optional[Callable[[Path], None]] = None,
+        validate_output: Optional[Callable[[Path, bool], None]] = None,
     ) -> BranchReviewRecord: ...
 
     def batch_init(

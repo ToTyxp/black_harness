@@ -10,9 +10,9 @@ import tempfile
 from uuid import uuid4
 
 from contracts.worktree_contract import (
-    BranchContract, BranchInstanceSnapshot, BranchReviewRecord, BranchReviewSnapshot,
+    REVIEW_ARCHIVE_DIR, BranchContract, BranchInstanceSnapshot, BranchReviewRecord, BranchReviewSnapshot,
 )
-from vocab import BbxError, CHILD_WORKTREES_DIR, parse_branch_ref, parse_commit_oid
+from vocab import BbxError, CHILD_WORKTREES_DIR, parse_branch_ref, parse_commit_oid, parse_run_id
 
 from . import _git as g
 from ._clones import chain, changes, check_tree, cow_sandbox_at
@@ -99,32 +99,31 @@ def registered_child(repo, state, target):
 
 
 def child(repo, state, target, *, initial_contract=BranchContract()):
+    """Open the child while the caller holds branch_policy."""
     path = _child_path(state, target)
     short = target.removeprefix("refs/heads/")
-    with state.policy_lock():
-        _recover_target_merges(repo, state, target)
+    current = g.ref_oid(repo, target)
+    directories = [current_path for current_path, ref in g.worktrees(repo) if ref == target]
+    if directories and (directories != [path] or not path.is_dir() or path.resolve() != path):
+        raise BbxError("child", "CHILD_PATH_OCCUPIED", target)
+    if directories and current is None:
+        raise BbxError("child", "TARGET_BRANCH_MISSING", target)
+    if not directories:
+        directory(state.workspace_root, create=True)
+        directory(path.parent, create=True)
+        if os.path.lexists(path):
+            raise BbxError("child", "CHILD_PATH_OCCUPIED", str(path))
+        if current is None:
+            _delete_branch_snapshot(state, target)
+            g.git(repo, "worktree", "add", "--quiet", "-b", short, "--", str(path), g.MAIN_REF)
+        else:
+            g.git(repo, "worktree", "add", "--quiet", "--", str(path), short)
         current = g.ref_oid(repo, target)
-        directories = [current_path for current_path, ref in g.worktrees(repo) if ref == target]
-        if directories and (directories != [path] or not path.is_dir() or path.resolve() != path):
-            raise BbxError("child", "CHILD_PATH_OCCUPIED", target)
-        if directories and current is None:
-            raise BbxError("child", "TARGET_BRANCH_MISSING", target)
-        if not directories:
-            directory(state.workspace_root, create=True)
-            directory(path.parent, create=True)
-            if os.path.lexists(path):
-                raise BbxError("child", "CHILD_PATH_OCCUPIED", str(path))
-            if current is None:
-                _delete_branch_snapshot(state, target)
-                g.git(repo, "worktree", "add", "--quiet", "-b", short, "--", str(path), g.MAIN_REF)
-            else:
-                g.git(repo, "worktree", "add", "--quiet", "--", str(path), short)
-            current = g.ref_oid(repo, target)
-        snapshot = load_branch_snapshot(state, target)
-        if snapshot is None:
-            snapshot = BranchInstanceSnapshot(target, f"inst_{uuid4().hex}", contract=initial_contract)
-            save_branch_snapshot(state, snapshot)
-        return str(path), short, current, snapshot
+    snapshot = load_branch_snapshot(state, target)
+    if snapshot is None:
+        snapshot = BranchInstanceSnapshot(target, f"inst_{uuid4().hex}", contract=initial_contract)
+        save_branch_snapshot(state, snapshot)
+    return str(path), short, current, snapshot
 
 
 def branch_configure(repo, state, target, contract, *, reset):
@@ -132,7 +131,7 @@ def branch_configure(repo, state, target, contract, *, reset):
         contract = replace(contract, protect=tuple(dict.fromkeys(scope_patterns(contract.protect))))
     except (AttributeError, TypeError, ValueError) as exc:
         raise BbxError("child", "BAD_BRANCH_CONTRACT", str(exc)) from exc
-    with state.policy_lock():
+    with branch_policy(repo, state, target):
         _, _, _, snapshot = child(repo, state, target, initial_contract=contract)
         if reset:
             snapshot = BranchInstanceSnapshot(target, f"inst_{uuid4().hex}", contract=contract)
@@ -159,8 +158,7 @@ def review_status(repo, snapshot, head_sha, main_base_sha):
 
 @contextmanager
 def open_branch_review(repo, state, target):
-    with state.policy_lock():
-        _recover_target_merges(repo, state, target)
+    with branch_policy(repo, state, target):
         snapshot = load_branch_snapshot(state, target)
         child_wt = registered_child(repo, state, target)
         if snapshot is None or child_wt is None:
@@ -207,15 +205,14 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
     verdict, aligned = report.get("verdict"), report.get("intent_aligned")
     if verdict not in ("PASS", "ISSUES_FOUND") or not isinstance(aligned, bool):
         raise BbxError("review", "INVALID_REVIEW_REPORT", "Expected verdict and boolean intent_aligned")
-    with state.policy_lock():
-        _recover_target_merges(repo, state, review.target_ref)
+    with branch_policy(repo, state, review.target_ref):
         snapshot = load_branch_snapshot(state, review.target_ref)
         if snapshot is None or snapshot.instance_id != review.instance_id or snapshot.merged_verified_sha:
             raise BbxError("review", "BRANCH_REVIEW_CAS_FAILED", review.target_ref)
         number = len(snapshot.reviews) + 1
         session = review.contract.agy_session_dir or agy_session_dir
         root = Path(session) / "scratch" if session else Path(tempfile.gettempdir()).resolve()
-        archive_dir = root / "bbx-reviews" / snapshot.instance_id
+        archive_dir = root / REVIEW_ARCHIVE_DIR / snapshot.instance_id
         archive = archive_dir / f"r{number}.json"
         if out is not None:
             out = Path(out).resolve()
@@ -223,9 +220,9 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
                     or any(out == Path(row.out_path) for row in snapshot.reviews)):
                 raise BbxError("review", "REVIEW_ARCHIVE_OUTPUT_DENY", str(out))
         if validate_output is not None:
-            validate_output(archive)
+            validate_output(archive, True)
             if out is not None:
-                validate_output(out)
+                validate_output(out, False)
         record = BranchReviewRecord(
             number, review.contract_version, review.head_sha, review.main_base_sha, review.diff_stat,
             str(archive), verdict, aligned, review.base_refresh_only,
@@ -482,6 +479,26 @@ def _branch_runs(state, target):
     return {run["run_id"]: run for run in state.records("runs") if run["target_ref"] == target}
 
 
+@contextmanager
+def branch_policy(repo, state, target, *, run_id=None):
+    """Recover included merges before allowing changes to the branch snapshot."""
+    run_ids = {run_id} if run_id is not None else set()
+    while True:
+        with ExitStack() as locks:
+            for locked_id in sorted(run_ids):
+                locks.enter_context(state.run_lock(locked_id))
+            with state.policy_lock():
+                pending = list(_included_pending_merges(repo, state, target))
+                needed = {parse_run_id(owner, phase="merge") for _, _, record in pending for owner in record["run_ids"]}
+                if not needed.issubset(run_ids):
+                    run_ids.update(needed)
+                    continue
+                for path, pending_path, record in pending:
+                    _finish_merge(repo, state, path, pending_path, record)
+                yield
+                return
+
+
 def merge(repo, state, branch, verified_sha, *, cleanup=False):
     target = child_ref(branch)
     verified = parse_commit_oid(verified_sha, phase="merge")
@@ -497,24 +514,19 @@ def merge(repo, state, branch, verified_sha, *, cleanup=False):
                     return _merge(repo, state, target, verified, runs, cleanup=cleanup)
 
 
-def _merge(repo, state, target, verified, runs, *, cleanup):
-    records = state.subdir("merges", create=True)
-    snapshot = load_branch_snapshot(state, target)
-    identity = snapshot.instance_id if snapshot else None
-    tip = g.ref_oid(repo, target)
-    path, pending_path = records / f"{verified}.json", records / f".{verified}.pending"
-    previous = read_json(path)
-    pending = read_json(pending_path)
-    owner = previous or pending
-    if owner and owner["target_ref"] != target:
-        raise BbxError("merge", "MERGE_RECORD_CONFLICT", verified)
-    if owner and owner["instance_id"] != identity and (identity is not None or tip is not None):
-        # The first receipt keeps the SHA-only path used by existing callers.
-        instance_key = sha256(os.fsencode(f"{target}\0{identity or ''}")).hexdigest()[:24]
-        key = f"{verified}.{instance_key}"
+def _merge_owner(record):
+    return record["target_ref"], record["instance_id"], record["verified_sha"]
+
+
+def _merge_records(records, target, identity, verified, tip):
+    def read_pair(key):
         path, pending_path = records / f"{key}.json", records / f".{key}.pending"
-        previous, pending = read_json(path), read_json(pending_path)
+        return path, pending_path, read_json(path), read_json(pending_path)
+
+    expected = (target, identity, verified)
+    legacy = read_pair(verified)
     if identity is None and tip is None:
+        # A cleanup retry has only the target and SHA to locate its most recent receipt.
         history = [
             (candidate.stat().st_mtime_ns, candidate, record)
             for candidate in records.glob(f"{verified}*.json")
@@ -523,14 +535,38 @@ def _merge(repo, state, target, verified, runs, *, cleanup):
         ]
         if history:
             _, path, previous = max(history)
-            pending_path = records / f".{path.stem}.pending"
-            pending = read_json(pending_path)
+            expected = _merge_owner(previous)
+            legacy = read_pair(path.stem)
+        elif legacy[3] is not None and legacy[3]["target_ref"] == target:
+            expected = _merge_owner(legacy[3])
+    selected = legacy
+    owners = {_merge_owner(row) for row in legacy[2:] if row is not None}
+    if identity is not None or (tip is not None and owners - {expected}):
+        if identity is None and any(owner[0] != target for owner in owners):
+            raise BbxError("merge", "MERGE_RECORD_CONFLICT", verified)
+        instance_key = sha256(os.fsencode(f"{target}\0{identity or ''}")).hexdigest()[:24]
+        qualified = read_pair(f"{verified}.{instance_key}")
+        if any(row is not None for row in qualified[2:]) or owners - {expected}:
+            selected = qualified
+    for row in selected[2:]:
+        if row is None:
+            continue
+        owner = _merge_owner(row)
+        if owner[0] != target or owner[2] != verified:
+            raise BbxError("merge", "MERGE_RECORD_CONFLICT", verified)
+        if owner != expected:
+            raise BbxError("merge", "BRANCH_INSTANCE_MISMATCH", target)
+    return selected
+
+
+def _merge(repo, state, target, verified, runs, *, cleanup):
+    records = state.subdir("merges", create=True)
+    snapshot = load_branch_snapshot(state, target)
+    identity = snapshot.instance_id if snapshot else None
+    tip = g.ref_oid(repo, target)
+    path, pending_path, previous, pending = _merge_records(records, target, identity, verified, tip)
     cleanup = cleanup or bool(pending and pending.get("cleanup"))
     record = previous or pending
-    if record and record["target_ref"] != target:
-        raise BbxError("merge", "MERGE_RECORD_CONFLICT", verified)
-    if record and record["instance_id"] != identity and (identity is not None or tip is not None):
-        raise BbxError("merge", "BRANCH_INSTANCE_MISMATCH", target)
     if snapshot and snapshot.merged_verified_sha and snapshot.merged_verified_sha != verified:
         raise BbxError("merge", "BRANCH_INSTANCE_SEALED", target)
     current = g.ref_oid(repo, g.MAIN_REF)
@@ -563,23 +599,30 @@ def _merge(repo, state, target, verified, runs, *, cleanup):
             record = {"target_ref": target, "instance_id": identity, "main_before": current,
                       "main_after": verified, "verified_sha": verified, "run_ids": sorted(dispositions),
                       "slice_dispositions": dispositions}
+        journal = {**record, "cleanup": cleanup}
         if not included or current == verified:
             g.advance(repo, g.MAIN_REF, current, verified, verify=((target, verified),),
                       recovering=bool(pending and pending["main_before"] == current), require_checkout=True,
-                      record=lambda: write_json(pending_path, {**record, "cleanup": cleanup}))
-    for run_id in record["run_ids"]:
-        run = runs.get(run_id)
-        if run is not None and run["instance_id"] == record["instance_id"] and not run.get("merged_verified_sha"):
-            run["merged_verified_sha"] = verified
-            state.save_run(run)
+                      record=lambda: write_json(pending_path, journal))
+        else:
+            write_json(pending_path, journal)
     return _finish_merge(repo, state, path, pending_path, record, cleanup=cleanup)
 
 
 def _finish_merge(repo, state, path, pending_path, record, *, cleanup=False):
     receipt = {key: value for key, value in record.items() if key != "cleanup"}
-    if read_json(path) is None:
-        write_json(path, receipt)
     target, verified = record["target_ref"], record["verified_sha"]
+    previous = read_json(path)
+    if previous is not None and _merge_owner(previous) != _merge_owner(record):
+        raise BbxError("merge", "MERGE_RECORD_CONFLICT", verified)
+    for run_id in record["run_ids"]:
+        run = state.run(run_id, required=False)
+        if (run is not None and run["target_ref"] == target and run["instance_id"] == record["instance_id"]
+                and not run.get("merged_verified_sha")):
+            run["merged_verified_sha"] = verified
+            state.save_run(run)
+    if previous is None:
+        write_json(path, receipt)
     snapshot = load_branch_snapshot(state, target)
     identity = snapshot.instance_id if snapshot else None
     if identity == record["instance_id"]:
@@ -600,16 +643,18 @@ def _finish_merge(repo, state, path, pending_path, record, *, cleanup=False):
     return {**receipt, "merge_record": str(path)}
 
 
-def _recover_target_merges(repo, state, target):
+def _included_pending_merges(repo, state, target):
     records = state.subdir("merges")
+    main = None
     for pending_path in sorted(records.glob(".*.pending")):
         record = read_json(pending_path)
         if not record or record["target_ref"] != target:
             continue
-        main = g.ref_oid(repo, g.MAIN_REF)
+        if main is None:
+            main = g.ref_oid(repo, g.MAIN_REF)
         if main and g.ancestor(repo, record["verified_sha"], main):
             path = records / f"{pending_path.name[1:-len('.pending')]}.json"
-            _finish_merge(repo, state, path, pending_path, record)
+            yield path, pending_path, record
 
 
 def _clean_child_checkout(repo, state, target, tip):

@@ -993,6 +993,76 @@ class WorktreeOccExam(unittest.TestCase):
         self.assertFalse(child.exists())
         self.assertIsNone(_delivery.load_branch_snapshot(state, third.target_ref))
 
+    def test_automatic_merge_recovery_closes_partially_landed_run(self):
+        def worker(request):
+            self.commit(request)
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        run = self.init(engine, "ready", "later")
+        self.assertTrue(engine.run_slice(self.repo, "batch", "ready", auto_stage=True)["staged"])
+        landing = engine.land_batch(self.repo, "batch", handoff=True)
+        self.assertTrue(landing["partial"])
+        verified = landing["landed_oid"]
+        advance = _git.advance
+
+        def interrupt(*args, **kwargs):
+            advance(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with patch.object(_git, "advance", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            engine.merge_main(self.repo, "delivery", verified)
+        self.assertEqual(_git.head(self.repo), verified)
+        _, state = _git.repository(self.repo)
+        pending, = state.subdir("merges").glob(".*.pending")
+        self.assertIsNone(state.run("batch").get("merged_verified_sha"))
+
+        self.assertEqual(engine.child_create(self.repo, "delivery").instance_id, run["instance_id"])
+        self.assertEqual(state.run("batch")["merged_verified_sha"], verified)
+        self.assertFalse(pending.exists())
+        receipt, = state.records("merges")
+        self.assertEqual(receipt["slice_dispositions"]["batch"],
+                         {"ready": "engine_landed", "later": "coordinator_resolved"})
+        with self.assertRaises(BbxError) as closed:
+            engine.run_slice(self.repo, "batch", "later")
+        self.assertEqual(closed.exception.code, "RUN_CLOSED")
+
+    def test_registered_branches_sharing_a_verified_sha_have_independent_receipts(self):
+        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        first = engine.child_create(self.repo, "delivery")
+        command(first.child_wt, "commit", "--allow-empty", "-m", "Shared delivery")
+        verified = _git.head(first.child_wt)
+        command(self.repo, "branch", "feat/parallel", verified)
+        second = engine.child_create(self.repo, "parallel")
+        advance = _git.advance
+
+        def interrupt(*args, **kwargs):
+            advance(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        for child in (first, second):
+            with patch.object(_git, "advance", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+                engine.merge_main(self.repo, child.branch, verified, cleanup=True)
+        _, state = _git.repository(self.repo)
+        records = state.subdir("merges")
+        self.assertEqual(len(list(records.glob(".*.pending"))), 2)
+
+        earlier = engine.merge_main(self.repo, first.branch, verified)
+        self.assertFalse(Path(first.child_wt).exists())
+        self.assertTrue(Path(second.child_wt).exists())
+        later = engine.merge_main(self.repo, second.branch, verified)
+        self.assertFalse(Path(second.child_wt).exists())
+        self.assertEqual(list(records.glob(".*.pending")), [])
+        self.assertNotEqual(earlier["merge_record"], later["merge_record"])
+        for child, receipt in ((first, earlier), (second, later)):
+            self.assertEqual(receipt["instance_id"], child.instance_id)
+            self.assertEqual(receipt["target_ref"], child.target_ref)
+            self.assertEqual(engine.merge_main(self.repo, child.branch, verified, cleanup=True), receipt)
+        command(self.repo, "branch", "feat/unregistered", verified)
+        with self.assertRaises(BbxError) as conflict:
+            engine.merge_main(self.repo, "unregistered", verified)
+        self.assertEqual(conflict.exception.code, "MERGE_RECORD_CONFLICT")
+
     def test_review_archive_retries_failed_publication_without_overwriting_reports(self):
         engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
         instance = engine.branch_configure(self.repo, "delivery", BranchContract(goal="Review"))
