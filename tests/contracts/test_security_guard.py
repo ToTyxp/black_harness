@@ -453,6 +453,35 @@ class SecurityGuardContractTests(unittest.TestCase):
         for command in (f"cd {child} && git status", f"git -C {child} status"):
             self.assertEqual(self.host(command=command, login=self.protected_lock, cwd=self.repo).action, "deny")
 
+    def test_branch_shell_cwd_denial_guides_commands_from_outside_the_lock(self):
+        child_wt = self.child.with_name("feature checkout")
+        child_wt.mkdir()
+        child = shlex.quote(str(child_wt))
+        repo = shlex.quote(str(self.repo))
+        request = {"login": self.lock, "cwd": self.outside}
+        for registered in (False, True):
+            with self.subTest(registered=registered):
+                self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(child_wt, registered)
+                verdict = self.host(command="pwd", **request)
+                self.assertEqual(verdict.action, "deny")
+                self.assertIn(f"`cd {repo} && ...` or `git -C {repo} ...` (read-only)", verdict.reason)
+                self.assertIn("Invoke BBX CLI directly without `cd`.", verdict.reason)
+                if registered:
+                    self.assertIn(f"`cd {child} && ...` or `git -C {child} ...` (writable)", verdict.reason)
+                else:
+                    self.assertNotIn(str(child_wt), verdict.reason)
+
+                for command in (
+                    f"cd {repo} && pwd", f"git -C {repo} diff --stat", self.bbx("status", str(self.repo)),
+                ):
+                    with self.subTest(command=command):
+                        self.assertEqual(self.host(command=command, **request).action, "allow")
+                for command in (f"cd {child} && touch local.txt", f"git -C {child} diff --stat"):
+                    with self.subTest(command=command):
+                        self.assertEqual(
+                            self.host(command=command, **request).action, "allow" if registered else "deny",
+                        )
+
     def test_branch_git_checks_implicit_writes_in_registered_linked_worktree(self):
         def git(cwd, *args):
             subprocess.run(

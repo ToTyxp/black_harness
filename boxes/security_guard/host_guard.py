@@ -7,6 +7,7 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import shlex
 
 from contracts.cli_contract import (
     MCP_PLUGIN_SERVER_NAMES, MCP_SERVER_KEY, extract_mcp_host_path_access, extract_mcp_verify_cmds,
@@ -322,6 +323,22 @@ def _resolve_squad_lead_shell_scope(
     return None
 
 
+def _squad_lead_cwd_denial(lock: SubagentLock, status: BranchWorktreeStatus) -> str:
+    repo = shlex.quote(lock.repo)
+    direct_cli = "Invoke BBX CLI directly without `cd`."
+    if status.registered is True:
+        child = shlex.quote(str(status.child_wt))
+        return (
+            "Command working directory is outside the bound branch or its repository. "
+            f"For shell/Git commands, use `cd {child} && ...` or `git -C {child} ...` (writable), "
+            f"or `cd {repo} && ...` or `git -C {repo} ...` (read-only). {direct_cli}"
+        )
+    return (
+        "Command working directory is outside the bound repository. "
+        f"For shell/Git commands, use `cd {repo} && ...` or `git -C {repo} ...` (read-only). {direct_cli}"
+    )
+
+
 def _confirmation_message(prefix: str, reasons: tuple[str, ...]) -> str:
     return f"{prefix} ({', '.join(reasons)})." if reasons else f"{prefix}."
 
@@ -379,7 +396,7 @@ def _command_verdict(
         status = _branch_status(binding, lock)
         resolved = _resolve_squad_lead_shell_scope(segments, cwd, protected, lock, status)
         if resolved is None:
-            return "deny", "Command working directory is outside the bound branch or its repository."
+            return "deny", _squad_lead_cwd_denial(lock, status)
         lead_segments, lead_cwd, boundary, mode = resolved
         check = inspect_shell(
             lead_segments, lead_cwd, protected, boundary=boundary, worker=True,
