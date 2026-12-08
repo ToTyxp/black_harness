@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 from .runner_contract import VALID_REASONING_EFFORTS
 
-CLI_CONTRACT_VERSION = "10.2"
+CLI_CONTRACT_VERSION = "10.3"
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,7 @@ class OptionSpec:
     file_operand: bool = False
     mutex_group: Optional[str] = None
     choices: Tuple[str, ...] = ()
+    mcp_exposed: bool = True
 
 
 @dataclass(frozen=True)
@@ -34,25 +35,55 @@ class SubcommandSpec:
 
 
 BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
+    "branch": SubcommandSpec(
+        "branch",
+        options=(
+            OptionSpec("--branch", required=True),
+            OptionSpec("--plan", file_operand=True),
+            OptionSpec("--goal"),
+            OptionSpec("--gate", required=True),
+            OptionSpec("--protect"),
+            OptionSpec("--agy-session"),
+            OptionSpec("--reset", takes_value=False),
+        ),
+    ),
     "work": SubcommandSpec(
         "work",
         options=(
             OptionSpec("--branch", required=True),
-            OptionSpec("--intent", mutex_group="work_mode"),
+            OptionSpec("--intent"),
             OptionSpec("--slices", mutex_group="work_mode"),
-            OptionSpec("--slices-file", file_operand=True, mutex_group="work_mode"),
-            OptionSpec("--goal"),
+            OptionSpec("--slices-file", file_operand=True, mutex_group="work_mode", mcp_exposed=False),
+            OptionSpec("--goal", mcp_exposed=False),
             OptionSpec("--verify-cmd"),
             OptionSpec("--allow"),
             OptionSpec("--protect"),
             OptionSpec("--context-refs"),
+            OptionSpec("--plan", file_operand=True),
+            OptionSpec("--prior-review", file_operand=True),
             OptionSpec("--race", choices=("1", "2", "3")),
             OptionSpec("--agy-session"),
             OptionSpec("--model"),
             OptionSpec("--effort"),
-            OptionSpec("--max-attempts", dest="max_attempts"),
-            OptionSpec("--head-start-sec", dest="head_start_sec"),
-            OptionSpec("--run-id"),
+            OptionSpec("--max-attempts", dest="max_attempts", mcp_exposed=False),
+            OptionSpec("--head-start-sec", dest="head_start_sec", mcp_exposed=False),
+            OptionSpec("--run-id", mcp_exposed=False),
+        ),
+    ),
+    "review": SubcommandSpec(
+        "review",
+        options=(
+            OptionSpec("--branch", required=True),
+            OptionSpec("--focus"),
+            OptionSpec("--multi-agent", takes_value=False),
+            OptionSpec("--gate"),
+            OptionSpec("--plan", file_operand=True),
+            OptionSpec("--prior-review", file_operand=True),
+            OptionSpec("--protect"),
+            OptionSpec("--out", file_operand=True),
+            OptionSpec("--agy-session"),
+            OptionSpec("--effort"),
+            OptionSpec("--model"),
         ),
     ),
     "exec": SubcommandSpec(
@@ -140,7 +171,7 @@ BBX_FILE_OPTIONS = frozenset(
 MCP_SERVER_KEY = "bbx"
 MCP_PLUGIN_SERVER_NAMES = frozenset({"bbx", "bbx-runtime_bbx"})
 MCP_TOOL_PREFIX = "bbx_"
-MCP_CORE_SUBCOMMANDS = ("work", "exec", "merge-main", "status")
+MCP_CORE_SUBCOMMANDS = ("branch", "work", "review", "exec", "merge-main", "status")
 MCP_RECOVERY_SUBCOMMANDS = ("run", "land-batch", "update-spec", "reverify")
 MCP_EXPOSED_SUBCOMMANDS = MCP_CORE_SUBCOMMANDS + MCP_RECOVERY_SUBCOMMANDS
 
@@ -159,7 +190,9 @@ _MCP_VERIFY_CMD_DESCRIPTION = (
 )
 _MCP_INTEGER_OPTIONS = frozenset({"--race", "--expect-round", "--max-attempts"})
 _MCP_TOOL_DESCRIPTIONS = {
-    "work": "Run one task or a batch of slices in isolated worktrees.",
+    "branch": "Initialize or update a delivery branch worktree and its deterministic branch contract snapshot (coordinator only).",
+    "work": "Run one task or a batch of parallel slices in isolated worktrees, inheriting the branch contract snapshot.",
+    "review": "Run an isolated CoW convergence review on a clean delivery branch using the branch contract snapshot.",
     "exec": "Run a model turn with a prompt in a read-only or copy-on-write sandbox.",
     "merge-main": "Merge a verified delivery branch into main.",
     "status": "Inspect a repository, run, slice, or worker pool.",
@@ -167,6 +200,58 @@ _MCP_TOOL_DESCRIPTIONS = {
     "land-batch": "Land verified slices on the batch delivery branch.",
     "update-spec": "Apply a patch to a slice specification.",
     "reverify": "Verify a slice again.",
+}
+_DELIVERY_BRANCH_DESCRIPTION = "Delivery branch name (feat/<slug>)."
+_CONTEXT_REFS_DESCRIPTION = (
+    "Repository-relative file paths only (e.g. 'contracts/cli_contract.py'). Never pass host brain/ or absolute paths."
+)
+_INHERITED_SESSION_DESCRIPTION = "Omit by default (inherited from the branch snapshot or inferred from plan)."
+_MCP_OPTION_DESCRIPTIONS = {
+    "branch": {
+        "--branch": _DELIVERY_BRANCH_DESCRIPTION,
+        "--plan": "Absolute host file path to the primary-source plan markdown outside worktrees "
+                  "(auto-infers agy_session when under ~/.gemini/antigravity/brain/<cid>/).",
+        "--goal": "Omit by default when plan is set. Short branch objective and acceptance criteria for unplanned routine tasks.",
+        "--gate": "Deterministic branch verification gate command executed inside CoW review sandboxes (e.g. 'make check').",
+        "--protect": "Protected repository-relative globs locked for the branch lifecycle.",
+        "--agy-session": "Omit by default when plan points inside ~/.gemini/antigravity/brain/<cid>/ (inferred automatically). "
+                         "Pass coordinator AGY conversation ID only when plan is omitted.",
+        "--reset": "Omit by default (false). Set true only to force-rotate a fresh branch instance_id and clear prior review history.",
+    },
+    "work": {
+        "--branch": _DELIVERY_BRANCH_DESCRIPTION,
+        "--intent": "Omit by default when the branch snapshot already has plan or goal (or on single-slice repairs). "
+                    "Pass <=300 chars only to note a multi-wave step boundary, or as the task objective on standalone unplanned calls. "
+                    "Never restate plan prose, file lists, or lint rules.",
+        "--protect": "Omit when initialized via bbx_branch (unioned automatically with the locked branch snapshot protect globs).",
+        "--context-refs": _CONTEXT_REFS_DESCRIPTION,
+        "--plan": "Omit when initialized via bbx_branch (inherited automatically from the branch snapshot).",
+        "--prior-review": "Omit by default (the latest blocking ISSUES_FOUND review report from the branch snapshot is "
+                          "attached automatically on repair runs).",
+        "--agy-session": _INHERITED_SESSION_DESCRIPTION,
+    },
+    "review": {
+        "--branch": _DELIVERY_BRANCH_DESCRIPTION,
+        "--focus": "Omit by default. Pass <=300 chars only for handoff thin-wiring notes or unspoken watchpoints "
+                   "(required only on standalone calls without a branch snapshot or plan). Never restate plan prose, file lists, or lint rules.",
+        "--multi-agent": "Omit by default (false). Set true only for large multi-module or multi-suite branch diffs.",
+        "--gate": "Omit when initialized via bbx_branch (inherited from the branch snapshot). Deterministic branch verification gate command.",
+        "--plan": "Omit when initialized via bbx_branch (inherited from the branch snapshot).",
+        "--prior-review": "Omit by default (latest review report from the branch snapshot is attached automatically on re-review).",
+        "--protect": "Omit when initialized via bbx_branch (inherited from the branch snapshot).",
+        "--out": "Omit by default (runtime writes an immutable archive report in scratch/ or temp outside worktrees and records "
+                 "it in the branch snapshot; pass an explicit path outside child_wt only to export an extra copy).",
+        "--agy-session": _INHERITED_SESSION_DESCRIPTION,
+    },
+    "exec": {
+        "--prompt": "Absolute host file path outside branch and slice worktrees.",
+        "--prompt-text": "Exploration question or ad-hoc CoW diagnostic prompt. Use bbx_review for branch convergence reviews.",
+        "--instructions": "Trusted absolute host file path outside branch and slice worktrees.",
+        "--schema": "Trusted absolute host JSON Schema path outside branch and slice worktrees.",
+        "--out": "Absolute host output path; parent directories are created automatically.",
+        "--agy-session": "Coordinator AGY conversation ID granting zero-copy read-only access to ~/.gemini/antigravity/brain/<cid>/.",
+        "--multi-agent": "Omit by default (false). Set true only for broad multi-module exploration.",
+    },
 }
 
 _NEGATIVE_NUMBER_MATCHER = ArgumentParser(add_help=False)._negative_number_matcher
@@ -201,7 +286,7 @@ def build_bbx_parser(parser_cls: Any, handlers: Mapping[str, Callable[..., Any]]
             target = child
             if opt.mutex_group:
                 if opt.mutex_group not in groups:
-                    groups[opt.mutex_group] = child.add_mutually_exclusive_group(required=True)
+                    groups[opt.mutex_group] = child.add_mutually_exclusive_group(required=opt.mutex_group == "prompt")
                 target = groups[opt.mutex_group]
             kwargs: Dict[str, Any] = {}
             if opt.dest:
@@ -341,18 +426,23 @@ def validate_bbx_subcommand_options(
             return f"{subcommand} requires {opt.flag}"
         if opt.choices and opt.flag in options and options[opt.flag] not in opt.choices:
             return f"{opt.flag} must be one of {', '.join(opt.choices)}"
-    for flags in _mutex_groups(spec).values():
-        if sum(flag in options for flag in flags) != 1:
+    for group, flags in _mutex_groups(spec).items():
+        supplied = sum(flag in options for flag in flags)
+        if group == "prompt" and supplied != 1:
             return f"{subcommand} requires exactly one of {', '.join(flags)}"
+        if supplied > 1:
+            return f"{subcommand} accepts at most one of {', '.join(flags)}"
 
-    if subcommand == "work":
-        if "--intent" in options:
-            if not options.get("--verify-cmd", "").strip():
-                return "work --intent requires --verify-cmd"
-        else:
+    if subcommand == "branch":
+        if not any(options.get(flag, "").strip() for flag in ("--plan", "--goal")):
+            return "branch requires --plan or --goal"
+    elif subcommand == "work":
+        if "--slices" in options or "--slices-file" in options:
             for flag in ("--race", "--allow", "--context-refs"):
                 if flag in options:
-                    return f"work {flag} requires --intent and conflicts with --slices or --slices-file"
+                    return f"work {flag} conflicts with --slices or --slices-file"
+        elif "--intent" in options and not options.get("--verify-cmd", "").strip():
+            return "work --intent requires --verify-cmd"
     elif subcommand == "status":
         if len(positionals) > 3:
             return "status accepts at most repo, run_id, and slice_id"
@@ -436,21 +526,27 @@ def _mcp_option_key(flag: str) -> str:
     return flag[2:].replace("-", "_")
 
 
-def _slice_spec_properties(*, scope_required: Sequence[str]) -> dict[str, Any]:
+def _slice_spec_properties(*, for_patch: bool = False) -> dict[str, Any]:
+    verify = _MCP_VERIFY_CMD_DESCRIPTION
+    if not for_patch:
+        verify = "Omit to inherit top-level verify_cmd. " + verify
     return {
-        "intent": {"type": "string"},
-        "objective": {"type": "string"},
-        "verify_cmd": {"type": "string", "description": _MCP_VERIFY_CMD_DESCRIPTION},
+        "intent": {
+            "type": "string",
+            "description": "Omit by default when a single slice covers the task. Pass <=300 chars only to assign "
+                           "this slice's specific module boundary.",
+        },
         "scope": {
             "type": "object",
-            "required": list(scope_required),
+            "additionalProperties": False,
+            "required": list(_SCOPE_KEYS) if for_patch else ["allowed"],
             "properties": {key: {"type": "array", "items": {"type": "string"}} for key in _SCOPE_KEYS},
         },
-        "context_refs": {"type": "array", "items": {"type": "string"}},
-        "acceptance": {"type": "array", "items": {"type": "string"}},
-        "disambiguation": {"type": ["array", "string"], "items": {"type": "string"}},
+        "context_refs": {
+            "type": "array", "items": {"type": "string"}, "description": _CONTEXT_REFS_DESCRIPTION,
+        },
+        "verify_cmd": {"type": "string", "description": verify},
         "effort": {"type": "string", "enum": list(VALID_REASONING_EFFORTS)},
-        "tradeoff_bias": {"type": "string"},
     }
 
 
@@ -460,14 +556,13 @@ def _mcp_option_schema(opt: OptionSpec) -> dict[str, Any]:
     if opt.flag == "--slices":
         return {
             "type": "array",
+            "description": "Omit for single-slice runs. Parallel slices with non-overlapping allowed write scopes "
+                           "(inherits branch snapshot plan/goal, blocking prior_review, protect, and top-level verify_cmd).",
             "items": {
                 "type": "object",
-                "required": ["slice_id"],
-                "properties": {"slice_id": {"type": "string"}, **_slice_spec_properties(scope_required=("allowed",))},
-                "anyOf": [
-                    {"required": ["intent", "scope"]},
-                    {"required": ["spec"], "properties": {"spec": {"type": "object"}}},
-                ],
+                "additionalProperties": False,
+                "required": ["slice_id", "scope"],
+                "properties": {"slice_id": {"type": "string"}, **_slice_spec_properties()},
             },
         }
     if opt.flag == "--findings":
@@ -483,14 +578,14 @@ def _mcp_option_schema(opt: OptionSpec) -> dict[str, Any]:
     if opt.flag in _STRING_LIST_OPTIONS:
         return {"type": "array", "items": {"type": "string"}}
     if opt.flag == "--patch":
-        return {"type": "object", "properties": _slice_spec_properties(scope_required=_SCOPE_KEYS)}
+        return {"type": "object", "additionalProperties": False, "properties": _slice_spec_properties(for_patch=True)}
+    if opt.flag == "--effort":
+        return {"type": "string", "enum": list(VALID_REASONING_EFFORTS)}
     if opt.flag == "--verify-cmd":
         return {"type": "string", "description": _MCP_VERIFY_CMD_DESCRIPTION}
     schema: dict[str, Any] = {"type": "string"}
     if opt.flag in _MCP_INTEGER_OPTIONS:
         schema["type"] = ["string", "integer"]
-    elif opt.flag == "--head-start-sec":
-        schema["type"] = ["string", "number"]
     if opt.choices:
         schema["enum"] = list(opt.choices)
         if opt.flag in _MCP_INTEGER_OPTIONS:
@@ -512,21 +607,27 @@ def build_mcp_tool_schemas() -> list[dict[str, Any]]:
         for name, is_required in _positional_specs(spec):
             properties[name] = {"type": "string"}
             if name == "repo":
-                properties[name]["description"] = "Absolute host repository path."
+                properties[name]["description"] = {
+                    "branch": "Absolute host main repository path.",
+                    "review": "Absolute host main repository path.",
+                    "exec": "Absolute host repository or registered child worktree path.",
+                }.get(subcommand, "Absolute host repository path.")
             if is_required:
                 required.append(name)
         for opt in spec.options:
+            if not opt.mcp_exposed:
+                continue
             name = _mcp_option_key(opt.flag)
             properties[name] = _mcp_option_schema(opt)
+            if description := _MCP_OPTION_DESCRIPTIONS.get(subcommand, {}).get(opt.flag):
+                properties[name]["description"] = description
             if opt.required:
                 required.append(name)
         schema = {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
-        groups = _mutex_groups(spec)
-        if groups:
-            schema["allOf"] = [
-                {"oneOf": [{"required": [_mcp_option_key(flag)]} for flag in flags]}
-                for flags in groups.values()
-            ]
+        if subcommand == "branch":
+            schema["allOf"] = [{"anyOf": [{"required": ["plan"]}, {"required": ["goal"]}]}]
+        elif subcommand == "exec":
+            schema["allOf"] = [{"oneOf": [{"required": ["prompt"]}, {"required": ["prompt_text"]}]}]
         tools.append({
             "name": mcp_tool_name(subcommand),
             "description": _MCP_TOOL_DESCRIPTIONS[subcommand],
@@ -540,21 +641,48 @@ def _require_absolute_host_path(key: str, value: Any) -> None:
         raise ValueError(f"{key} requires an absolute host path")
 
 
+def _validate_mcp_slice(flag: str, value: dict, *, for_patch: bool = False) -> None:
+    properties = _slice_spec_properties(for_patch=for_patch)
+    if not for_patch:
+        properties["slice_id"] = {"type": "string"}
+        if not {"slice_id", "scope"} <= value.keys():
+            raise ValueError(f"{flag} requires slice_id and scope")
+    if unknown := value.keys() - properties.keys():
+        raise ValueError(f"{flag} contains unknown fields: {', '.join(sorted(map(str, unknown)))}")
+    for key, raw in value.items():
+        schema = properties[key]
+        if key == "scope":
+            if not isinstance(raw, dict) or raw.keys() - set(_SCOPE_KEYS) or any(
+                not isinstance(paths, list) or any(not isinstance(path, str) for path in paths)
+                for paths in raw.values()
+            ) or not set(schema["required"]) <= raw.keys():
+                raise ValueError(f"{flag} has invalid scope")
+        elif schema["type"] == "array":
+            parse_string_list_option(f"{flag}.{key}", raw if isinstance(raw, list) else None)
+        elif not isinstance(raw, str) or ("enum" in schema and raw not in schema["enum"]):
+            raise ValueError(f"{flag}.{key} requires a valid string")
+
+
 def _encode_mcp_option(opt: OptionSpec, value: Any) -> str:
     if opt.flag in _JSON_OPTIONS:
         if error := _json_option_error(opt.flag, value):
             raise ValueError(error)
+        if opt.flag == "--slices":
+            for item in value:
+                _validate_mcp_slice(opt.flag, item)
+        elif opt.flag == "--patch":
+            _validate_mcp_slice(opt.flag, value, for_patch=True)
         try:
             return json.dumps(value, ensure_ascii=False, allow_nan=False)
         except (TypeError, ValueError, RecursionError) as exc:
             raise ValueError(f"{opt.flag} requires a JSON value") from exc
     if opt.file_operand:
         _require_absolute_host_path(opt.flag, value)
+    if opt.flag == "--effort" and value not in VALID_REASONING_EFFORTS:
+        raise ValueError(f"{opt.flag} requires a reasoning effort")
     if isinstance(value, str):
         return value
     if opt.flag in _MCP_INTEGER_OPTIONS and type(value) is int:
-        return str(value)
-    if opt.flag == "--head-start-sec" and type(value) in (int, float):
         return str(value)
     raise ValueError(f"{opt.flag} requires a string value")
 
@@ -567,7 +695,7 @@ def mcp_args_to_cli_argv(
         raise ValueError(f"Unknown BBX MCP subcommand: {subcommand}")
     spec = BBX_SUBCOMMANDS[subcommand]
     positional_specs = _positional_specs(spec)
-    option_specs = {_mcp_option_key(opt.flag): opt for opt in spec.options}
+    option_specs = {_mcp_option_key(opt.flag): opt for opt in spec.options if opt.mcp_exposed}
     unknown = arguments.keys() - option_specs.keys() - {name for name, _ in positional_specs}
     if unknown:
         raise ValueError(f"Unknown {subcommand} MCP arguments: {', '.join(sorted(unknown))}")
@@ -630,7 +758,7 @@ def extract_mcp_host_path_access(subcommand: str, arguments: Mapping[str, Any]) 
 
 
 def extract_mcp_verify_cmds(subcommand: str, arguments: Mapping[str, Any]) -> list[str]:
-    """Return verification commands from the work or update-spec payload."""
+    """Return explicitly supplied verification commands and branch gates."""
     commands = []
     if subcommand == "work":
         if isinstance(cmd := arguments.get("verify_cmd"), str):
@@ -646,4 +774,6 @@ def extract_mcp_verify_cmds(subcommand: str, arguments: Mapping[str, Any]) -> li
         patch = arguments.get("patch")
         if isinstance(patch, Mapping) and isinstance(cmd := patch.get("verify_cmd"), str):
             commands.append(cmd)
+    elif subcommand in {"branch", "review"} and isinstance(cmd := arguments.get("gate"), str):
+        commands.append(cmd)
     return commands

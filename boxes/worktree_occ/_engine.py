@@ -251,9 +251,10 @@ class WorktreeOccEngine:
         repo, state = g.repository(repo)
         return delivery.open_branch_review(repo, state, delivery.child_ref(branch))
 
-    def commit_branch_review(self, repo: Path, review, report, *, out=None, agy_session_dir=None):
+    def commit_branch_review(self, repo: Path, review, report, *, out=None, agy_session_dir=None, validate_output=None):
         repo, state = g.repository(repo)
-        return delivery.commit_branch_review(repo, state, review, report, out=out, agy_session_dir=agy_session_dir)
+        return delivery.commit_branch_review(repo, state, review, report, out=out, agy_session_dir=agy_session_dir,
+                                             validate_output=validate_output)
 
     def batch_init(self, repo: Path, *, branch: str, goal: str = "", slices, run_id=None):
         repo, state = g.repository(repo)

@@ -200,7 +200,7 @@ def _discard_review_staging(archive, *, committed):
         sync_directory(archive.parent)
 
 
-def commit_branch_review(repo, state, review, report, *, out, agy_session_dir):
+def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, validate_output):
     if not isinstance(report, Mapping):
         raise BbxError("review", "INVALID_REVIEW_REPORT", "Expected a JSON object")
     report = dict(report)
@@ -214,19 +214,23 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir):
             raise BbxError("review", "BRANCH_REVIEW_CAS_FAILED", review.target_ref)
         number = len(snapshot.reviews) + 1
         session = review.contract.agy_session_dir or agy_session_dir
-        root = Path(session) / "scratch" if session else Path(tempfile.gettempdir())
-        archive_dir = root.resolve() / "bbx-reviews" / snapshot.instance_id
+        root = Path(session) / "scratch" if session else Path(tempfile.gettempdir()).resolve()
+        archive_dir = root / "bbx-reviews" / snapshot.instance_id
         archive = archive_dir / f"r{number}.json"
         if out is not None:
             out = Path(out).resolve()
             if (out.is_relative_to(archive_dir.parent)
                     or any(out == Path(row.out_path) for row in snapshot.reviews)):
                 raise BbxError("review", "REVIEW_ARCHIVE_OUTPUT_DENY", str(out))
+        if validate_output is not None:
+            validate_output(archive)
+            if out is not None:
+                validate_output(out)
         record = BranchReviewRecord(
             number, review.contract_version, review.head_sha, review.main_base_sha, review.diff_stat,
             str(archive), verdict, aligned, review.base_refresh_only,
         )
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory(root, create=True)
         directory(archive_dir.parent, create=True)
         directory(archive_dir, create=True)
         if snapshot.reviews:
@@ -235,9 +239,11 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir):
         staged = _review_staging_path(archive)
         try:
             write_json(staged, report)
+            staged.chmod(0o400)
             os.link(staged, archive)
             sync_directory(archive_dir)
             if out is not None:
+                out.parent.mkdir(parents=True, exist_ok=True)
                 write_json(out, report)
             save_branch_snapshot(state, replace(snapshot, reviews=(*snapshot.reviews, record)))
         except BaseException:

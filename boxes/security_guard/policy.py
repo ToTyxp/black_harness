@@ -277,6 +277,14 @@ def touches_named_slice(raw: str) -> bool:
     )
 
 
+def touches_worktree_root(raw: str) -> bool:
+    return any(
+        part.casefold().startswith(WORKTREE_ROOT_PREFIX)
+        for path in path_forms(raw) | _parent_hops(raw) | _link_hops(raw)
+        for part in Path(path).parts
+    )
+
+
 def worker_seatbelt_denied_paths(config_dir: Path | None = None, *, home: Path | None = None) -> frozenset[str]:
     home = Path.home() if home is None else home
     paths = (*CREDENTIAL_ROOTS, *CODEX_SENSITIVE_PATHS, *_WORKER_ROOTS)

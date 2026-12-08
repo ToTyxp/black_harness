@@ -145,6 +145,7 @@ class WorktreeOccPort(Protocol):
     def commit_branch_review(
         self, repo: Path, review: BranchReviewSnapshot, report: Mapping[str, Any], *,
         out: Optional[Path] = None, agy_session_dir: Optional[str] = None,
+        validate_output: Optional[Callable[[Path], None]] = None,
     ) -> BranchReviewRecord: ...
 
     def batch_init(

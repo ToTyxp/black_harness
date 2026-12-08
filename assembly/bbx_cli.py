@@ -24,12 +24,12 @@ if not __package__:
 
 from assembly.container import RuntimeContainer, build_runtime, safe_append_event, turn_anomaly_type
 from contracts.cli_contract import (
-    CLI_CONTRACT_VERSION, build_bbx_parser, is_bbx_help_argv, parse_bbx_subcommand_args,
+    CLI_CONTRACT_VERSION, build_bbx_parser, extract_mcp_verify_cmds, is_bbx_help_argv, parse_bbx_subcommand_args,
     parse_string_list_option, validate_bbx_subcommand_options,
 )
 from contracts.ledger_contract import FactEventInput
-from contracts.runner_contract import TurnRequest
-from contracts.worktree_contract import DEFAULT_HEAD_START_SEC
+from contracts.runner_contract import TurnRequest, TurnResult
+from contracts.worktree_contract import BranchContract, DEFAULT_HEAD_START_SEC
 from vocab import BbxError, parse_branch_ref, parse_commit_oid
 
 
@@ -143,16 +143,83 @@ _WORK_METRICS = (
 def _resolve_agy_session(raw: str | None) -> str | None:
     if raw is None:
         return None
-    brain = Path.home() / ".gemini" / "antigravity" / "brain"
-    path = brain / raw if _AGY_ID.fullmatch(raw) else Path(raw)
-    try:
-        root = brain.resolve()
-        if (path.is_absolute() and path.parent in (brain, root) and _AGY_ID.fullmatch(path.name)
-                and not path.is_symlink() and path.is_dir()):
-            return str(path.resolve())
-    except (OSError, ValueError, RuntimeError):
-        pass
+    if isinstance(raw, str):
+        brain = Path.home() / ".gemini" / "antigravity" / "brain"
+        path = brain / raw if _AGY_ID.fullmatch(raw) else Path(raw)
+        try:
+            root = brain.resolve()
+            if (path.is_absolute() and path.parent in (brain, root) and _AGY_ID.fullmatch(path.name)
+                    and not path.is_symlink() and path.is_dir()):
+                return str(path.resolve())
+        except (OSError, ValueError, RuntimeError):
+            pass
     raise BbxError("cli", "AGY_SESSION_NOT_FOUND", f"Missing AGY session directory: {raw!r}", exit_code=2)
+
+
+def _session_from_plan(plan: str | None, explicit: str | None) -> str | None:
+    session = _resolve_agy_session(explicit)
+    if plan:
+        brain = (Path.home() / ".gemini" / "antigravity" / "brain").resolve()
+        path = Path(plan)
+        if path.is_relative_to(brain) and len(path.relative_to(brain).parts) > 1:
+            inferred = _resolve_agy_session(path.relative_to(brain).parts[0])
+            if session and inferred != session:
+                raise BbxError("cli", "AGY_SESSION_MISMATCH",
+                               "The plan and --agy-session point to different sessions.", exit_code=2)
+            return inferred
+    return session
+
+
+def _prepend_agy_session_guidance(instructions_text: str | None, agy_session_dir: str | None) -> str | None:
+    if agy_session_dir is None:
+        return instructions_text
+    guidance = (
+        f"AGY session context is in {agy_session_dir} (primary-source plan artifacts, scratch/ reports, "
+        "and ~/.gemini/antigravity/brain/ files are strictly read-only; never modify them)."
+    )
+    return f"{guidance}\n{instructions_text}" if instructions_text else guidance
+
+
+def _source_file(raw: str | None, flag: str, phase: str) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise BbxError(phase, "INVALID_SOURCE_FILE", f"{flag} requires a file path.", exit_code=2)
+    path = Path(raw).expanduser().resolve()
+    if not path.is_file():
+        raise BbxError(phase, "SOURCE_FILE_NOT_FOUND", f"Missing {flag} file: {path}", exit_code=2)
+    return str(path)
+
+
+def _check_host_paths(rt: RuntimeContainer, phase: str, args: Mapping[str, Any], *, child_wt: Path | None = None) -> None:
+    if reason := rt.guard.validate_bbx_paths(phase, args, os.getcwd(), child_wt=child_wt):
+        raise BbxError(phase, "HOST_PATH_DISALLOWED", reason, exit_code=2)
+
+
+def _check_verifiers(rt: RuntimeContainer, phase: str, repo: Path, args: Mapping[str, Any]) -> None:
+    for command in extract_mcp_verify_cmds(phase, args):
+        if reason := rt.guard.validate_verify_command(command, str(repo)):
+            raise BbxError(phase, "VERIFY_CMD_DISALLOWED", reason, exit_code=2)
+
+
+def _record_sandbox_turn(rt: RuntimeContainer, repo: Path, turn: TurnResult, started: float) -> str:
+    anomaly = turn_anomaly_type(turn)
+    return safe_append_event(
+        rt.ledger,
+        FactEventInput(
+            component="codex_runner",
+            action="turn_complete" if turn.ok else "turn_failed",
+            exit_code=turn.exit_code,
+            is_anomaly=anomaly != "NONE",
+            anomaly_type=anomaly,
+            workspace=str(repo),
+            repo=str(repo),
+            raw_diag=turn.detail or turn.reason,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            metrics=turn.metrics,
+            preflight_event_id=turn.preflight_event_id,
+        ),
+    )
 
 
 def merge_receipt_key(repo: str | Path, branch: str, verified_sha: str) -> str | None:
@@ -179,21 +246,43 @@ def _validate_options(subcommand: str, tokens: Sequence[str]) -> None:
 
 
 def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
+    def h_branch(args: Any) -> tuple[dict[str, Any], int]:
+        _check_host_paths(rt, "branch", {"repo": str(args.repo), "plan": args.plan})
+        _check_verifiers(rt, "branch", args.repo, {"gate": args.gate})
+        plan = _source_file(args.plan, "--plan", "branch")
+        contract = BranchContract(
+            plan=plan,
+            goal=(args.goal or "").strip(),
+            gate=args.gate,
+            protect=tuple(parse_string_list_option("--protect", args.protect)) if args.protect is not None else (),
+            agy_session_dir=_session_from_plan(plan, args.agy_session),
+        )
+        snapshot = rt.occ.branch_configure(args.repo, args.branch, contract, reset=args.reset)
+        status = rt.occ.resolve_child_worktree(args.repo, args.branch)
+        return {
+            "ok": True, "branch": snapshot.target_ref.removeprefix("refs/heads/"),
+            "child_wt": str(status.child_wt) if status else None, **asdict(snapshot),
+        }, 0
+
     def h_work(args: Any) -> tuple[dict[str, Any], int]:
-        agy_session_dir = _resolve_agy_session(args.agy_session)
-        if args.intent is not None:
+        _check_host_paths(rt, "work", {
+            "repo": str(args.repo), "plan": args.plan, "prior_review": args.prior_review, "slices_file": args.slices_file,
+        })
+        plan = _source_file(args.plan, "--plan", "work")
+        prior = _source_file(args.prior_review, "--prior-review", "work")
+        agy_session_dir = _session_from_plan(plan, args.agy_session)
+        batch_protect = parse_string_list_option("--protect", args.protect) if args.protect is not None else []
+        if args.slices is None and args.slices_file is None:
+            if not (args.verify_cmd or "").strip():
+                raise BbxError("cli", "INVALID_ARGUMENTS", "Single-slice work requires --verify-cmd", exit_code=2)
             slices = [{
                 "slice_id": "s1",
-                "intent": args.intent,
-                "verify_cmd": args.verify_cmd,
                 "scope": {
                     "allowed": parse_string_list_option("--allow", args.allow) if args.allow is not None else ["**"],
-                    "protected": parse_string_list_option("--protect", args.protect) if args.protect is not None else [],
                 },
                 "context_refs": parse_string_list_option("--context-refs", args.context_refs)
                 if args.context_refs is not None else [],
             }]
-            first_intent = args.intent
         else:
             if args.slices_file is not None:
                 slices = _read_json_file(Path(args.slices_file), phase="work")
@@ -201,27 +290,36 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
                 slices = _read_json_arg(args.slices, phase="work")
             if not isinstance(slices, list) or any(not isinstance(item, dict) for item in slices):
                 raise BbxError("work", "INVALID_SLICES", "Expected a JSON array of slices", exit_code=2)
-            first = slices[0] if slices else {}
-            first_spec = first.get("spec", first)
-            first_intent = first_spec.get("intent") if isinstance(first_spec, Mapping) else None
-            if args.protect is not None:
-                batch_protect = parse_string_list_option("--protect", args.protect)
-                for item in slices:
-                    spec = item.get("spec", item)
-                    scope = spec.get("scope", {}) if isinstance(spec, dict) else None
-                    protected = scope.get("protected", []) if isinstance(scope, dict) else None
-                    if not isinstance(protected, list) or any(not isinstance(glob, str) for glob in protected):
-                        raise BbxError("spec", "BAD_SLICE_SPEC", "Expected a scope with a protected path array")
-                    spec["scope"] = {**scope, "protected": list(dict.fromkeys([*protected, *batch_protect]))}
+        _check_verifiers(rt, "work", args.repo, {"verify_cmd": args.verify_cmd, "slices": slices})
         for item in slices:
             spec = item.get("spec", item)
             if not isinstance(spec, dict):
                 continue
-            cmd = spec.get("verify_cmd")
-            if cmd is None or isinstance(cmd, str) and not cmd.strip():
-                cmd = args.verify_cmd or ""
-            if isinstance(cmd, str) and (reason := rt.guard.validate_verify_command(cmd, str(args.repo))):
-                raise BbxError("work", "VERIFY_CMD_DISALLOWED", reason, exit_code=2)
+            scope = spec.get("scope", {})
+            protected = scope.get("protected", []) if isinstance(scope, dict) else None
+            if not isinstance(protected, list) or any(not isinstance(glob, str) for glob in protected):
+                raise BbxError("spec", "BAD_SLICE_SPEC", "Expected a scope with a protected path array")
+            spec["scope"] = {**scope, "protected": list(dict.fromkeys([*protected, *batch_protect]))}
+            _check_host_paths(rt, "work", {key: spec.get(key) for key in ("plan", "prior_review")})
+            for key, value in (("plan", plan), ("prior_review", prior)):
+                if raw := spec.get(key):
+                    spec[key] = _source_file(raw, "--" + key.replace("_", "-"), "work")
+                elif value is not None:
+                    spec[key] = value
+            if args.intent is not None:
+                spec.setdefault("intent", args.intent)
+            if args.goal and not (spec.get("plan") or spec.get("intent")):
+                spec.setdefault("goal", args.goal)
+            if spec.get("agy_session_dir") or spec.get("plan"):
+                session = _session_from_plan(spec.get("plan"), spec.get("agy_session_dir") or agy_session_dir)
+                if session:
+                    spec["agy_session_dir"] = session
+            command = spec.get("verify_cmd")
+            if not args.verify_cmd and (command is None or isinstance(command, str) and not command.strip()):
+                _check_verifiers(rt, "work", args.repo, {"verify_cmd": ""})
+        first = slices[0] if slices else {}
+        first_spec = first.get("spec", first)
+        first_intent = first_spec.get("intent") if isinstance(first_spec, Mapping) else None
         res = dict(rt.occ.work(
             args.repo, branch=args.branch, goal=args.goal or first_intent or args.branch, slices=slices,
             run_id=args.run_id, model=args.model, effort=args.effort,
@@ -248,6 +346,79 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
         if evt_id:
             res["preflight_event_id"] = evt_id
         return res, exit_code
+
+    def h_review(args: Any) -> tuple[dict[str, Any], int]:
+        operands = {
+            "repo": str(args.repo), "out": args.out, "plan": args.plan, "prior_review": args.prior_review,
+        }
+        _check_host_paths(rt, "review", operands)
+        _check_verifiers(rt, "review", args.repo, {"gate": args.gate})
+        out = Path(args.out).expanduser().absolute() if args.out is not None else None
+        started = time.monotonic()
+        with rt.occ.open_branch_review(args.repo, args.branch) as review:
+            contract = review.contract
+            raw_plan = contract.plan or args.plan
+            raw_prior = review.prior_review or args.prior_review
+            _check_host_paths(rt, "review", {**operands, "plan": raw_plan, "prior_review": raw_prior},
+                              child_wt=review.child_wt)
+            plan = _source_file(raw_plan, "--plan", "review")
+            prior = _source_file(raw_prior, "--prior-review", "review")
+            session = _session_from_plan(plan, contract.agy_session_dir or args.agy_session)
+            focus = (args.focus or "").strip()
+            if not (plan or contract.goal or focus):
+                raise BbxError("review", "REVIEW_OBJECTIVE_REQUIRED",
+                               "Standalone review requires --plan or --focus.", exit_code=2)
+            gate = contract.gate or args.gate
+            if gate is None:
+                raise BbxError("review", "REVIEW_GATE_REQUIRED", "Standalone review requires --gate.", exit_code=2)
+            _check_verifiers(rt, "review", review.sandbox_cwd, {"gate": gate})
+            extra_protect = parse_string_list_option("--protect", args.protect) if args.protect is not None else []
+            prompt = {
+                "branch": review.branch,
+                "head_sha": review.head_sha,
+                "main_base_sha": review.main_base_sha,
+                "diff_stat": review.diff_stat,
+                "protect": list(dict.fromkeys((*contract.protect, *extra_protect))),
+                "gate": gate,
+                "base_refresh_only": review.base_refresh_only,
+            }
+            prompt.update({key: value for key, value in (
+                ("plan", plan), ("goal", contract.goal if not plan else None),
+                ("prior_review", prior), ("focus", focus),
+            ) if value})
+            instructions = (rt.prompts_dir / "CODE_REVIEW_PROMPT.md").read_text(encoding="utf-8")
+            schema = _read_json_file(rt.prompts_dir / "CODE_REVIEW_SCHEMA.json", phase="review")
+            if not isinstance(schema, Mapping):
+                raise BbxError("review", "INVALID_SCHEMA", "The bundled review schema must contain a JSON object.")
+            turn = rt.runner.run_turn(TurnRequest(
+                cwd=str(review.sandbox_cwd), repo=str(review.child_wt),
+                prompt=json.dumps(prompt, ensure_ascii=False, indent=2), sandbox="cow", model=args.model,
+                effort=args.effort, multi_agent=args.multi_agent,
+                instructions=_prepend_agy_session_guidance(instructions, session), output_schema=schema,
+            ))
+        evt_id = _record_sandbox_turn(rt, args.repo, turn, started)
+        receipt = {
+            "ok": turn.ok, "exit_code": turn.exit_code, "repo_head_sha": review.head_sha,
+            "main_base_sha": review.main_base_sha, "instance_id": review.instance_id, "session_id": turn.session_id,
+            "summary": turn.summary, "reason": turn.reason, "detail": turn.detail,
+            "preflight_event_id": turn.preflight_event_id or evt_id or None,
+        }
+        if not turn.ok:
+            return receipt, turn.exit_code or 1
+        try:
+            report = json.loads(turn.raw_text or turn.summary)
+            if (not isinstance(report, dict) or report.get("verdict") not in ("PASS", "ISSUES_FOUND")
+                    or not isinstance(report.get("intent_aligned"), bool)):
+                raise ValueError("Expected verdict and boolean intent_aligned")
+        except (ValueError, RecursionError) as exc:
+            raise BbxError("review", "INVALID_REVIEW_REPORT", str(exc)) from exc
+        def validate_output(path: Path) -> None:
+            _check_host_paths(rt, "review", {"out": str(path)}, child_wt=review.child_wt)
+
+        record = rt.occ.commit_branch_review(
+            args.repo, review, report, out=out, agy_session_dir=session, validate_output=validate_output,
+        )
+        return {**receipt, **asdict(record), "out": str(out) if out else record.out_path}, 0
 
     def h_run(args: Any) -> tuple[dict[str, Any], int]:
         expect_round = _parse_expect_round(args.expect_round)
@@ -298,6 +469,14 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
             error = validate_bbx_subcommand_options("update-spec", {"--patch": json.dumps(patch)})
             if error:
                 raise BbxError("cli", "INVALID_ARGUMENTS", error, exit_code=2)
+        _check_host_paths(rt, "update-spec", {"repo": str(args.repo)})
+        _check_host_paths(rt, "work", {key: patch.get(key) for key in ("plan", "prior_review")})
+        _check_verifiers(rt, "update-spec", args.repo, {"patch": patch})
+        for key in ("plan", "prior_review"):
+            if isinstance(raw := patch.get(key), str) and raw:
+                patch[key] = _source_file(raw, "--" + key.replace("_", "-"), "update-spec")
+        if isinstance(session := patch.get("agy_session_dir"), str) and session:
+            patch["agy_session_dir"] = _resolve_agy_session(session)
         res = dict(rt.occ.update_spec(args.repo, args.run_id, args.slice_id, patch=patch))
         return {"ok": True, **res}, 0
 
@@ -347,6 +526,10 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
         return {"ok": True, **res}, 0
 
     def h_exec(args: Any) -> tuple[dict[str, Any], int]:
+        _check_host_paths(rt, "exec", {
+            "repo": str(args.repo), "prompt": args.prompt, "instructions": args.instructions,
+            "schema": args.schema, "out": args.out,
+        })
         if args.prompt_text is not None:
             prompt_text = sys.stdin.read() if args.prompt_text == "-" else args.prompt_text
         else:
@@ -361,12 +544,7 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
             if not inst_path.is_file():
                 raise BbxError("exec", "INSTRUCTIONS_NOT_FOUND", f"Missing --instructions file: {inst_path}", exit_code=2)
             instructions_text = inst_path.read_text(encoding="utf-8")
-        if agy_session_dir is not None:
-            guidance = (
-                f"AGY session context is in {agy_session_dir} (plan artifacts, scratch/, transcript.jsonl). "
-                "Read only and never modify this directory."
-            )
-            instructions_text = f"{guidance}\n{instructions_text}" if instructions_text else guidance
+        instructions_text = _prepend_agy_session_guidance(instructions_text, agy_session_dir)
         schema_obj: Mapping[str, Any] | None = None
         if args.schema:
             loaded = _read_json_file(Path(args.schema), phase="exec")
@@ -394,24 +572,7 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
                 )
             )
             head_drifted = sandbox_mode == "readonly" and _repo_head(audit_repo) != repo_head_sha
-        duration_ms = int((time.monotonic() - started) * 1000)
-        anomaly = turn_anomaly_type(turn)
-        evt_id = safe_append_event(
-            rt.ledger,
-            FactEventInput(
-                component="codex_runner",
-                action="turn_complete" if turn.ok else "turn_failed",
-                exit_code=turn.exit_code,
-                is_anomaly=anomaly != "NONE",
-                anomaly_type=anomaly,
-                workspace=str(args.repo),
-                repo=str(args.repo),
-                raw_diag=turn.detail or turn.reason,
-                duration_ms=duration_ms,
-                metrics=turn.metrics,
-                preflight_event_id=turn.preflight_event_id,
-            ),
-        )
+        evt_id = _record_sandbox_turn(rt, args.repo, turn, started)
         output_text = turn.raw_text or turn.summary
         out_written: str | None = None
         if args.out and turn.ok:
@@ -455,7 +616,9 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
         return {"ok": True, **res}, 0
 
     return {
+        "branch": h_branch,
         "work": h_work,
+        "review": h_review,
         "run": h_run,
         "reverify": h_reverify,
         "update-spec": h_update_spec,

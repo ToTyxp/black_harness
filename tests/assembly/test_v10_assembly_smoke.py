@@ -16,6 +16,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import textwrap
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
@@ -26,6 +27,7 @@ from boxes.fact_ledger import FactLedger
 from boxes.worktree_occ import _git
 from contracts.cli_contract import CLI_CONTRACT_VERSION
 from contracts.runner_contract import TurnRequest, TurnResult
+from tests.assembly.fake_codex_server import commit_file
 from tests.assembly.fixtures import (
     SCORECARD_METRICS, SHARED_CONTENT, SHARED_FILE, LoopbackListener, git, init_repo, mcp_session,
 )
@@ -136,6 +138,13 @@ class AssemblySmokeTests(unittest.TestCase):
         out = proc.stdout.strip().splitlines()[-1]
         return proc.returncode, json.loads(out)
 
+    def _local_bbx(self, rt, *args: str, expected_code: int = 0) -> dict:
+        with redirect_stdout(StringIO()) as stdout:
+            code = bbx_main(args, container=rt)
+        receipt = json.loads(stdout.getvalue())
+        self.assertEqual(code, expected_code, receipt)
+        return receipt
+
     def _run_hook(self, event: str, stdin_text: str) -> tuple[int, str]:
         proc = subprocess.run(
             [sys.executable, "-B", str(self.hook_bin), "--event", event],
@@ -181,11 +190,10 @@ class AssemblySmokeTests(unittest.TestCase):
             slices = [
                 {"slice_id": "one", "intent": "-SLICE_TARGET=one.txt 'quoted'\n" + "中" * 23_000,
                  "scope": {"allowed": ["one.txt"]}},
-                {"slice_id": "two", "spec": {"intent": "SLICE_TARGET=two.txt",
-                                             "scope": {"allowed": ["two.txt"]}}},
+                {"slice_id": "two", "intent": "SLICE_TARGET=two.txt", "scope": {"allowed": ["two.txt"]}},
             ]
             session.call("bbx_work", repo=str(repo), branch="feat/mcp", slices=slices,
-                         verify_cmd="test -s one.txt || test -s two.txt", head_start_sec=0, protect=["README.md"])
+                         verify_cmd="test -s one.txt || test -s two.txt", protect=["README.md"])
             result = session.receive(timeout=40)["result"]
             receipt = json.loads(result["content"][0]["text"])
             self.assertFalse(result["isError"], receipt.get("failed_slices") or receipt.get("error"))
@@ -201,7 +209,12 @@ class AssemblySmokeTests(unittest.TestCase):
             self.assertEqual(receipt["raw_text"], "COW_OK")
             self.assertEqual(receipt["repo_head_sha"], init_sha)
             self.assertFalse((repo / "cow_probe.txt").exists())
-            session.call("bbx_merge_main", 3, repo=str(repo), branch="feat/mcp", verified_sha="f" * 40)
+            session.call("bbx_review", 3, repo=str(repo), branch="feat/mcp", gate="true", focus="Inspect batch")
+            result = session.receive(timeout=40)["result"]
+            self.assertTrue(result["isError"])
+            review = json.loads(result["content"][0]["text"])
+            self.assertEqual(review.get("reason"), "receipt_invalid", review)
+            session.call("bbx_merge_main", 4, repo=str(repo), branch="feat/mcp", verified_sha="f" * 40)
             result = session.receive()["result"]
             self.assertTrue(result["isError"])
             self.assertNotEqual(json.loads(result["content"][0]["text"])["exit_code"], 0)
@@ -357,7 +370,7 @@ class AssemblySmokeTests(unittest.TestCase):
         )
         self.assertEqual(code, 0, executed)
         guidance, previous = executed["raw_text"].splitlines()
-        for part in (str(session), "scratch/", "transcript.jsonl", "never modify"):
+        for part in (str(session), "scratch/", "primary-source plan artifacts", "never modify"):
             self.assertIn(part, guidance)
         self.assertEqual(previous, instructions.read_text(encoding="utf-8"))
 
@@ -390,7 +403,7 @@ class AssemblySmokeTests(unittest.TestCase):
                   for sid in ("a", "b")]
         for args, detail in (
             (("work", str(repo), "--branch", "feat/multi", "--slices", json.dumps(slices), "--race", "2"),
-             "--race requires --intent"),
+             "--race conflicts"),
             (("work", str(repo), "--branch", "feat/no-verifier", "--intent", "Write"), "requires --verify-cmd"),
             (("run", str(repo), "batch", "s1", "--race", "2", "--continue"), "conflicts with --continue"),
             (("update-spec", str(repo), "batch", "s1", "--patch", '{"scope":{"allowed":[]}}'),
@@ -404,6 +417,195 @@ class AssemblySmokeTests(unittest.TestCase):
             "update-spec", str(repo), "batch", "s1", "--patch", "-", stdin='{"scope":{"allowed":[]}}',
         )
         self.assertEqual((code, failed["code"]), (2, "INVALID_ARGUMENTS"))
+
+    def test_branch_plan_work_review_repair_sync_and_cleanup(self) -> None:
+        repo = self.tmp / "delivery"
+        base = init_repo(repo, {"README.md": "original\n", "frozen.txt": "reserved\n"})
+        session = self.home / ".gemini/antigravity/brain/delivery"
+        session.mkdir(parents=True)
+        plan = session / "plan.md"
+        plan.write_text("Deliver feature.txt with a checked result.\n", encoding="utf-8")
+        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        args = (str(repo), "--branch", "feat/delivery")
+        gate = "test -s feature.txt"
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}))
+        branch = self._local_bbx(rt, "branch", *args, "--plan", str(plan), "--gate", gate,
+                                 "--protect", '["README.md"]')
+        child = Path(branch["child_wt"])
+        self.assertEqual(branch["contract"]["agy_session_dir"], str(session))
+        self.assertEqual(branch["contract"]["plan"], str(plan))
+        payloads = []
+
+        def turn(request: TurnRequest) -> TurnResult:
+            envelope = json.loads(request.prompt)
+            cwd = Path(request.cwd)
+            payloads.append(envelope)
+            self.assertEqual(envelope["plan"], str(plan))
+            self.assertNotIn("goal", envelope)
+            if request.sandbox == "worktree":
+                prior = envelope.get("prior_review")
+                text = "fixed" if prior else "draft"
+                if prior:
+                    self.assertEqual(json.loads(Path(prior).read_bytes())["verdict"], "ISSUES_FOUND")
+                (cwd / "feature.txt").write_text(text + "\n", encoding="utf-8")
+                commit_file(cwd, "feature.txt")
+                return TurnResult(True, 0, worker_state="completed")
+            self.assertEqual(request.sandbox, "cow")
+            self.assertNotEqual(cwd, child)
+            self.assertEqual(git(cwd, "rev-parse", "HEAD").stdout.strip(), envelope["head_sha"])
+            self.assertEqual(git(cwd, "rev-parse", "refs/heads/main").stdout.strip(), envelope["main_base_sha"])
+            self.assertIn("1 file changed", envelope["diff_stat"])
+            self.assertEqual(envelope["gate"], gate)
+            self.assertIn("strictly read-only", request.instructions)
+            self.assertIn("verdict", request.output_schema["required"])
+            subprocess.run(["sh", "-c", envelope["gate"]], cwd=cwd, check=True)
+            verdict = "PASS" if (cwd / "feature.txt").read_text().strip() == "fixed" else "ISSUES_FOUND"
+            return TurnResult(True, 0, raw_text=json.dumps({"verdict": verdict, "intent_aligned": True}))
+
+        with patch.object(rt.runner, "run_turn", side_effect=turn):
+            initial = self._local_bbx(rt, "work", *args, "--verify-cmd", gate)
+            first = self._local_bbx(rt, "review", *args)
+            self.assertEqual((first["verdict"], first["round"], first["repo_head_sha"], first["main_base_sha"]),
+                             ("ISSUES_FOUND", 1, initial["head_sha"], base))
+            report = session / "scratch" / "bbx-reviews" / branch["instance_id"] / "r1.json"
+            self.assertEqual(first["out"], str(report))
+            self.assertEqual(S_IMODE(report.stat().st_mode), 0o400)
+            fixed = self._local_bbx(rt, "work", *args, "--verify-cmd", gate)
+            second = self._local_bbx(rt, "review", *args)
+            self.assertEqual((second["verdict"], second["round"], second["repo_head_sha"]), ("PASS", 2, fixed["head_sha"]))
+            self.assertEqual(payloads[2]["prior_review"], str(report))
+            self.assertEqual(payloads[3]["prior_review"], str(report))
+
+            (repo / "upstream.txt").write_text("upstream\n", encoding="utf-8")
+            git(repo, "add", "upstream.txt")
+            git(repo, "commit", "-m", "Advance main")
+            main = _git.head(repo)
+            [status] = self._local_bbx(rt, "status", str(repo))["branches"]
+            self.assertEqual(status["review_status"], "MAIN_DRIFTED")
+            git(child, "merge", "--no-edit", "main")
+            third = self._local_bbx(rt, "review", *args)
+            self.assertEqual((third["verdict"], third["round"], third["main_base_sha"]), ("PASS", 3, main))
+            self.assertEqual(third["repo_head_sha"], _git.head(child))
+            self.assertEqual(payloads[-1]["prior_review"], second["out"])
+
+        merged = self._local_bbx(rt, "merge-main", str(repo), "feat/delivery", third["repo_head_sha"], "--cleanup")
+        self.assertTrue(merged["ok"])
+        self.assertEqual(_git.head(repo), third["repo_head_sha"])
+        self.assertFalse(child.exists())
+        self.assertEqual(self._local_bbx(rt, "status", str(repo))["branches"], [])
+        self.assertEqual(sorted(path.name for path in report.parent.glob("r*.json")), ["r1.json", "r2.json", "r3.json"])
+
+    def test_goal_only_batch_review_and_upsert_enforce_latest_protection(self) -> None:
+        repo = self.tmp / "goal-only"
+        init_repo(repo, {"README.md": "original\n", "frozen.txt": "reserved\n"})
+        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        branch = "feat/batch-goal"
+        args = (str(repo), "--branch", branch)
+        goal = "Deliver the two batch outputs"
+        gate = "test -s one.txt && test -s two.txt"
+        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
+        initial = self._local_bbx(rt, "branch", *args, "--goal", goal, "--gate", gate, "--protect", "README.md")
+        slices = [{"slice_id": sid, "scope": {"allowed": [f"{sid}.txt"]}} for sid in ("one", "two")]
+        envelopes = []
+        workers_ready = Barrier(len(slices))
+
+        def turn(request: TurnRequest) -> TurnResult:
+            envelope = json.loads(request.prompt)
+            envelopes.append(envelope)
+            self.assertEqual(envelope["goal"], goal)
+            self.assertNotIn("plan", envelope)
+            cwd = Path(request.cwd)
+            if request.sandbox == "worktree":
+                workers_ready.wait(timeout=10)
+                self.assertEqual(envelope["intent"], "")
+                self.assertEqual(envelope["verify_cmd"], "true")
+                self.assertEqual(envelope["scope"]["protected"], ["README.md"])
+                filename = envelope["slice_id"] + ".txt"
+                (cwd / filename).write_text(filename + "\n", encoding="utf-8")
+                commit_file(cwd, filename)
+                return TurnResult(True, 0, worker_state="completed")
+            subprocess.run(["sh", "-c", envelope["gate"]], cwd=cwd, check=True)
+            return TurnResult(True, 0, raw_text='{"verdict":"PASS","intent_aligned":true}')
+
+        with patch.object(rt.runner, "run_turn", side_effect=turn):
+            work = self._local_bbx(rt, "work", *args, "--slices", json.dumps(slices), "--verify-cmd", "true")
+            first = self._local_bbx(rt, "review", *args)
+            self.assertEqual(first["verdict"], "PASS")
+            updated = self._local_bbx(rt, "branch", *args, "--goal", goal, "--gate", gate,
+                                      "--protect", "README.md,frozen.txt")
+            self.assertEqual(updated["instance_id"], initial["instance_id"])
+            self.assertEqual(updated["contract_version"], initial["contract_version"] + 1)
+            result = self._local_bbx(rt, "review", *args)
+            self.assertEqual(result["round"], 2)
+            self.assertEqual(envelopes[-1]["protect"], ["README.md", "frozen.txt"])
+        self.assertEqual(sorted(envelope["slice_id"] for envelope in envelopes if "slice_id" in envelope), ["one", "two"])
+        self.assertEqual(envelopes[-1]["prior_review"], first["out"])
+
+        leader = f"[SUBAGENT_LOCK role=squad_lead branch={branch} repo={repo} protect=README.md,hold.txt]"
+        for tool, operands, expected in (
+            ("edit_file", {"path": "frozen.txt"}, "deny"),
+            ("run_command", {"commandLine": "git add frozen.txt"}, "deny"),
+            ("bbx_work", {"repo": str(repo), "branch": branch, "verify_cmd": "true"}, "deny"),
+            ("bbx_work", {"repo": str(repo), "branch": branch, "verify_cmd": "true", "protect": ["hold.txt"]}, "allow"),
+            ("bbx_update_spec", {"repo": str(repo), "run_id": work["run_id"], "slice_id": "one", "patch": {
+                "scope": {"allowed": ["one.txt"], "protected": ["README.md", "hold.txt"]},
+            }}, "deny"),
+        ):
+            with self.subTest(tool=tool, operands=operands):
+                code, out = self._run_hook("PreToolUse", json.dumps({
+                    "cwd": updated["child_wt"], "lastUserInput": leader, "toolCall": {"name": tool, "args": operands},
+                }))
+                self.assertEqual(code, 0, out)
+                self.assertEqual(json.loads(out)["decision"], expected, out)
+
+    def test_standalone_work_review_export_and_invalid_review_receipt(self) -> None:
+        repo = self.tmp / "standalone"
+        init_repo(repo)
+        plan = self.tmp / "plan.md"
+        plan.write_text("Deliver standalone.txt.\n", encoding="utf-8")
+        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        args = (str(repo), "--branch", "feat/standalone")
+        gate = "test -s standalone.txt"
+        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
+        code, work = self._run_bbx("work", *args, "--intent", "SLICE_TARGET=standalone.txt", "--plan", str(plan),
+                                   "--protect", "README.md", "--verify-cmd", gate)
+        self.assertEqual(code, 0, work)
+        child = Path(work["child_wt"])
+        self.assertEqual(self._local_bbx(rt, "review", *args, "--gate", gate, "--focus", "Review standalone",
+                                        "--out", str(child / "review.json"), expected_code=2)["code"],
+                         "HOST_PATH_DISALLOWED")
+        self.assertFalse((child / "review.json").exists())
+        template = child / "README.md"
+        self.assertEqual(self._local_bbx(rt, "exec", str(child), "--prompt-text", "Inspect",
+                                        "--instructions", str(template), expected_code=2)["code"],
+                         "HOST_PATH_DISALLOWED")
+        self.assertEqual(self._local_bbx(rt, "update-spec", str(repo), work["run_id"], "s1",
+                                        "--patch", '{"verify_cmd":"cat ~/.netrc"}', expected_code=2)["code"],
+                         "VERIFY_CMD_DISALLOWED")
+        export = self.tmp / "out" / "review.json"
+        review_args = ("review", *args, "--gate", gate, "--protect", "README.md", "--out", str(export))
+        with patch.object(rt.runner, "run_turn", return_value=TurnResult(True, 0, raw_text='{"intent_aligned":true}')):
+            denied = self._local_bbx(rt, *review_args, "--focus", "Review standalone", expected_code=1)
+        self.assertEqual(denied["code"], "INVALID_REVIEW_REPORT")
+        self.assertFalse(export.exists())
+        [status] = self._local_bbx(rt, "status", str(repo))["branches"]
+        self.assertFalse(status["configured"])
+        self.assertEqual(status["review_status"], "UNREVIEWED")
+        self.assertIsNone(status["latest_review"])
+
+        def turn(request: TurnRequest) -> TurnResult:
+            envelope = json.loads(request.prompt)
+            self.assertEqual(envelope["plan"], str(plan))
+            self.assertEqual(envelope["gate"], gate)
+            self.assertEqual(envelope["protect"], ["README.md"])
+            self.assertNotIn("goal", envelope)
+            self.assertNotIn("prior_review", envelope)
+            return TurnResult(True, 0, raw_text='{"verdict":"PASS","intent_aligned":true}')
+
+        with patch.object(rt.runner, "run_turn", side_effect=turn):
+            accepted = self._local_bbx(rt, *review_args, "--plan", str(plan))
+        self.assertEqual((accepted["round"], accepted["verdict"], accepted["out"]), (1, "PASS", str(export)))
+        self.assertEqual(Path(accepted["out_path"]).read_bytes(), export.read_bytes())
 
     def test_work_dirty_delivery_and_reverify_pending_stage(self) -> None:
         repo = self.tmp / "recover"
@@ -618,7 +820,7 @@ class AssemblySmokeTests(unittest.TestCase):
         entry = self.plugins_dir / "bbx-runtime" / "bin" / "bbx-mcp"
         arguments = {
             "repo": str(repo), "branch": "feat/large-work", "intent": "SLICE_TARGET=large.txt",
-            "verify_cmd": "test -s large.txt", "run_id": "large-work",
+            "verify_cmd": "test -s large.txt",
         }
         with mcp_session(entry, self._env({"BBX_RUNTIME_BIN": str(target)})) as session:
             session.call("bbx_work", **arguments)
@@ -631,7 +833,7 @@ class AssemblySmokeTests(unittest.TestCase):
         self.assertEqual(receipt["exit_code"], 0)
         self.assertIs(receipt["truncated"], True)
         self.assertTrue(receipt["raw_preview"])
-        self.assertEqual(receipt["run_id"], "large-work")
+        self.assertRegex(receipt["run_id"], r"^[0-9a-f]{32}$")
         self.assertEqual(receipt["branch"], "feat/large-work")
         ledger = FactLedger(self.log_dir)
         rows, cursor = ledger.read_outbound_allowlist_batch()

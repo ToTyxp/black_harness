@@ -157,8 +157,9 @@ sys.exit(7 if "--stats" in argv else 0)
             })
             listed = session.receive()
             self.assertEqual(listed["id"], 2)
+            self.assertEqual(len(listed["result"]["tools"]), 10)
             self.assertEqual({tool["name"] for tool in listed["result"]["tools"]}, {
-                "bbx_work", "bbx_exec", "bbx_merge_main", "bbx_status",
+                "bbx_branch", "bbx_work", "bbx_review", "bbx_exec", "bbx_merge_main", "bbx_status",
                 "bbx_run", "bbx_land_batch", "bbx_update_spec", "bbx_reverify",
             })
             repo = str(self.root / "repo 'with quotes'")
@@ -183,11 +184,30 @@ sys.exit(7 if "--stats" in argv else 0)
             self.assertTrue(result["isError"])
             self.assertEqual(json.loads(result["content"][0]["text"])["exit_code"], 7)
 
+    def test_branch_work_and_review_convert_minimal_calls(self):
+        target = self.fake_runtime("a")
+        repo = str(self.root)
+        plan = str(self.root / "plan 'quoted'.md")
+        args = {"repo": repo, "branch": "feat/delivery"}
+        with mcp_session(BRIDGE, {**self.env, "BBX_RUNTIME_BIN": str(target)}) as session:
+            for subcommand, extra, options in (
+                ("branch", {"plan": plan, "gate": "make check", "reset": True},
+                 [f"--plan={plan}", "--gate=make check", "--reset"]),
+                ("work", {"verify_cmd": "true"}, ["--verify-cmd=true"]),
+                ("review", {}, []),
+            ):
+                session.call("bbx_" + subcommand, **args, **extra)
+                result = session.receive()["result"]
+                self.assertFalse(result["isError"], result)
+                receipt = json.loads(result["content"][0]["text"])
+                self.assertEqual(receipt["argv"], [subcommand, "--branch=feat/delivery", *options, "--", repo])
+                self.assertEqual(receipt["stdin"], "")
+
     def test_work_forwards_batch_protect_with_slices(self):
         target = self.fake_runtime("a")
         slices = [
             {"slice_id": "flat", "intent": "A", "scope": {"allowed": ["a/**"]}},
-            {"slice_id": "nested", "spec": {"intent": "B", "scope": {"allowed": ["b/**"]}}},
+            {"slice_id": "inherited", "scope": {"allowed": ["b/**"]}},
         ]
         protect = ["README.md", "docs/**"]
         with mcp_session(BRIDGE, {**self.env, "BBX_RUNTIME_BIN": str(target)}) as session:

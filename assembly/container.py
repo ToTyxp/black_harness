@@ -52,6 +52,7 @@ class RuntimeContainer:
     occ: WorktreeOccEngine
     config_dir: Path
     log_dir: Path
+    prompts_dir: Path
 
 
 def safe_append_event(ledger: FactLedger, event: FactEventInput) -> str:
@@ -82,7 +83,10 @@ def build_runtime(
 ) -> RuntimeContainer:
     cfg = resolve_config_dir(config_dir)
     logs = resolve_log_dir(log_dir)
-    root_marker = snapshot_root or str(Path(__file__).resolve().parents[1])
+    runtime_root = Path(__file__).resolve().parents[1]
+    root_marker = snapshot_root or str(runtime_root)
+    source_prompts = runtime_root / "boxes" / "conductor" / "prompts"
+    prompts_dir = source_prompts if source_prompts.is_dir() else runtime_root.parent / "bbx-conductor" / "prompts"
     guard = SecurityGuard()
     ledger = FactLedger(logs)
     runner = CodexRunner(
@@ -129,4 +133,5 @@ def build_runtime(
         occ=occ,
         config_dir=cfg,
         log_dir=logs,
+        prompts_dir=prompts_dir,
     )
