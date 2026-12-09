@@ -111,20 +111,17 @@ def _retry_findings(attempt):
     ) if key in attempt}, ensure_ascii=False)
 
 
-def work_continuation(item):
-    previous = latest(item) if item else None
+def _can_continue_work(item):
+    previous = latest(item)
     if not previous:
-        return {}
+        return False
     session_id = _round_session(previous)
     if not session_id or (previous["state"] != "started" and session_id != item["session_id"]):
-        return {}
-    if previous.get("fence_ok") is not True and (
+        return False
+    return previous.get("fence_ok") is True or not (
         previous.get("failure") or previous.get("recovery_error")
         or previous.get("turn", {}).get("phase") == "git_fence" or previous.get("reason") == "GIT_FENCE_DENY"
-    ):
-        return {}
-    return {"continue_turn": True, "expect_round": len(item["rounds"]),
-            "findings": _retry_findings(previous)}
+    )
 
 
 _PRIMARY_SOURCE_INSTRUCTIONS = (
@@ -205,7 +202,8 @@ class SliceRounds:
         self.worker_turn = worker_turn
         self.fence = fence
 
-    def _start(self, repo, state, run_id, sid, expect_round, continuation, reverify, *, resume, fresh):
+    def _start(self, repo, state, run_id, sid, expect_round, continuation, reverify, *, resume, fresh,
+               work_retry=False):
         with state.run_lock(run_id):
             run = state.run(run_id)
             item = item_for(run, sid)
@@ -222,7 +220,7 @@ class SliceRounds:
             can_reverify = reverify and previous and (
                 previous["dispatch_kind"] == "reverify" or previous.get("turn", {}).get("worker_state") == "completed"
             )
-            if interrupted and not (resume or can_reverify):
+            if interrupted and not (resume or can_reverify or (work_retry and _can_continue_work(item))):
                 raise BbxError("round", "ROUND_INTERRUPTED", previous["round_id"])
         if interrupted:
             self._recover(repo, state, run, item, previous)
@@ -230,6 +228,16 @@ class SliceRounds:
             run = state.run(run_id)
             item = item_for(run, sid)
             require_open(run, item)
+            previous = latest(item)
+            work_findings = None
+            if work_retry and previous:
+                if error := previous.get("recovery_error"):
+                    raise BbxError(error["phase"], error["code"], error["error"], details={
+                        "round_id": previous["round_id"], "fence_ok": False, "recovery_error": error,
+                    })
+                if _can_continue_work(item):
+                    resume = True
+                    work_findings = _retry_findings(previous)
             base = slice_base(run, item)
             if reverify and not self._candidate(item, base):
                 raise BbxError("reverify", "NO_COMPLETED_CANDIDATE", self._reverify_denial(item, base))
@@ -241,6 +249,8 @@ class SliceRounds:
                 "dispatch_kind": "reverify" if reverify else "worker",
                 "session_id": item["session_id"] if (resume or reverify) and not fresh else None,
             }
+            if work_findings is not None:
+                attempt["findings"] = work_findings
             item["rounds"].append(attempt)
             state.save_run(run)
         return run, item, attempt
@@ -381,7 +391,7 @@ class SliceRounds:
             return note
 
     def run(self, repo, state, run_id, sid, *, model, effort, auto_stage, continuation, reverify, expect_round,
-            note, findings, max_attempts=1, fresh_session=False, rebase_target=False):
+            note, findings, max_attempts=1, fresh_session=False, rebase_target=False, work_retry=False):
         if type(max_attempts) is not int or max_attempts < 1:
             raise BbxError("run", "INVALID_MAX_ATTEMPTS", "Expected a positive integer")
         with state.slice_lock(run_id, sid):
@@ -402,14 +412,16 @@ class SliceRounds:
                 note = "\n".join(filter(None, (note, rebase_note)))
             resume = bool(continuation or findings or rebase_target)
             run, item, attempt = self._start(repo, state, run_id, sid, expect_round, continuation, reverify,
-                                             resume=resume, fresh=fresh_session)
-            attempt.update(note=note, findings=findings)
+                                             resume=resume, fresh=fresh_session, work_retry=work_retry)
+            attempt["note"] = note
+            resume = resume or "findings" in attempt
+            attempt.setdefault("findings", findings)
             effective_effort = effort or attempt["spec"].get("effort")
             result = self._run_attempt(repo, state, run, item, attempt, model, effective_effort, reverify, resume)
             timed_out = result["turn"]["exit_code"] == 124 or result["reason"] == "turn_timeout"
             if timed_out:
                 healable = (result["fence_ok"] is True and _round_session(result)
-                            and (result["head_sha"] != attempt["base_sha"] or result.get("dirty_paths")))
+                            and (result["delta_commits"] or result.get("dirty_paths")))
             else:
                 healable = result["reason"] in AUTO_HEALABLE_REASONS
             if max_attempts >= 2 and not reverify and not result["ok"] and healable:

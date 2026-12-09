@@ -18,7 +18,7 @@ from contracts.worktree_contract import (
 from vocab import BbxError, parse_run_id, parse_slice_id
 
 from . import _clones as clones, _delivery as delivery, _git as g, _verify
-from ._rounds import SliceRounds, item_for, latest, missing_spec, require_open, slice_base, spec, work_continuation
+from ._rounds import SliceRounds, item_for, latest, missing_spec, require_open, slice_base, spec
 from ._state import directory, sync_directory
 from .hooks.rules import fold, scope_patterns
 
@@ -369,6 +369,8 @@ class WorktreeOccEngine:
             raise BbxError("run-batch", "INVALID_HEAD_START", "Expected a finite nonnegative number of seconds")
         work_items = work_items or {}
         pending_stage = [sid for sid in planned if work_items.get(sid, {}).get("pending_stage")]
+        if work_items:
+            repo, state = g.repository(repo)
 
         def dispatch(sid, *, recover_stage=False):
             started = monotonic()
@@ -376,9 +378,15 @@ class WorktreeOccEngine:
                 if recover_stage:
                     receipt = self.reverify_slice(repo, run_id, sid, auto_stage=True,
                                                   expect_round=len(work_items[sid]["rounds"]))
+                elif work_items:
+                    receipt = self._rounds.run(
+                        repo, state, run_id, sid, model=model, effort=effort, auto_stage=auto_stage,
+                        continuation=False, reverify=False, expect_round=len(work_items[sid]["rounds"]) or None,
+                        note="", findings=None, max_attempts=max_attempts, work_retry=True,
+                    )
                 else:
                     receipt = self.run_slice(repo, run_id, sid, model=model, effort=effort, auto_stage=auto_stage,
-                                             max_attempts=max_attempts, **work_continuation(work_items.get(sid)))
+                                             max_attempts=max_attempts)
             except BbxError as exc:
                 receipt = {**exc.to_payload(), "run_id": run_id, "slice_id": sid, "reason": exc.code}
             return receipt, monotonic() - started
