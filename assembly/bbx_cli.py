@@ -376,51 +376,76 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
                 raise BbxError("review", "REVIEW_GATE_REQUIRED", "Standalone review requires --gate.", exit_code=2)
             _check_verifiers(rt, "review", review.sandbox_cwd, {"gate": gate})
             extra_protect = parse_string_list_option("--protect", args.protect) if args.protect is not None else []
-            prompt = {
-                "branch": review.branch,
-                "head_sha": review.head_sha,
+            receipt = {
+                "repo_head_sha": review.head_sha,
                 "main_base_sha": review.main_base_sha,
-                "diff_stat": review.diff_stat,
-                "protect": list(dict.fromkeys((*contract.protect, *extra_protect))),
-                "gate": gate,
-                "base_refresh_only": review.base_refresh_only,
+                "instance_id": review.instance_id,
             }
-            prompt.update({key: value for key, value in (
-                ("plan", plan), ("goal", contract.goal if not plan else None),
-                ("prior_review", prior), ("focus", focus),
-            ) if value})
-            instructions = (rt.prompts_dir / "CODE_REVIEW_PROMPT.md").read_text(encoding="utf-8")
-            schema = _read_json_file(rt.prompts_dir / "CODE_REVIEW_SCHEMA.json", phase="review")
-            if not isinstance(schema, Mapping):
-                raise BbxError("review", "INVALID_SCHEMA", "The bundled review schema must contain a JSON object.")
-            turn = rt.runner.run_turn(TurnRequest(
-                cwd=str(review.sandbox_cwd), repo=str(review.child_wt),
-                prompt=json.dumps(prompt, ensure_ascii=False, indent=2), sandbox="cow", model=args.model,
-                effort=args.effort, multi_agent=args.multi_agent,
-                instructions=_prepend_agy_session_guidance(instructions, session), output_schema=schema,
-            ))
-        evt_id = _record_sandbox_turn(rt, args.repo, turn, started)
-        receipt = {
-            "ok": turn.ok, "exit_code": turn.exit_code, "repo_head_sha": review.head_sha,
-            "main_base_sha": review.main_base_sha, "instance_id": review.instance_id, "session_id": turn.session_id,
-            "summary": turn.summary, "reason": turn.reason, "detail": turn.detail,
-            "metrics": dict(turn.metrics),
-            "preflight_event_id": turn.preflight_event_id or evt_id or None,
-        }
-        if not turn.ok:
-            return receipt, turn.exit_code or 1
-        try:
-            report = json.loads(turn.raw_text or turn.summary)
-            if (not isinstance(report, dict) or report.get("verdict") not in ("PASS", "ISSUES_FOUND")
-                    or not isinstance(report.get("intent_aligned"), bool)):
-                raise ValueError("Expected verdict and boolean intent_aligned")
-        except (ValueError, RecursionError) as exc:
-            raise BbxError("review", "INVALID_REVIEW_REPORT", str(exc)) from exc
+            gate_result = rt.occ.verify_checkout(review.sandbox_cwd, gate)
+            if not gate_result["ok"]:
+                exit_code = gate_result["exit_code"] or 1
+                return {**receipt, "ok": False, "exit_code": exit_code, "reason": "REVIEW_GATE_FAILED",
+                        "gate_result": dict(gate_result)}, exit_code
+
+            gate_only_refresh = review.zero_overlap_eligible and not focus
+            if not gate_only_refresh:
+                prompt = {
+                    "branch": review.branch,
+                    "head_sha": review.head_sha,
+                    "main_base_sha": review.main_base_sha,
+                    "diff_stat": review.diff_stat,
+                    "protect": list(dict.fromkeys((*contract.protect, *extra_protect))),
+                    "gate": gate,
+                    "gate_verified": {"ok": True, "command": gate, "exit_code": 0},
+                    "base_refresh_only": review.base_refresh_only,
+                }
+                prompt.update({key: value for key, value in (
+                    ("plan", plan), ("goal", contract.goal if not plan else None),
+                    ("prior_review", prior), ("focus", focus),
+                ) if value})
+                instructions = (rt.prompts_dir / "CODE_REVIEW_PROMPT.md").read_text(encoding="utf-8")
+                schema = _read_json_file(rt.prompts_dir / "CODE_REVIEW_SCHEMA.json", phase="review")
+                if not isinstance(schema, Mapping):
+                    raise BbxError("review", "INVALID_SCHEMA", "The bundled review schema must contain a JSON object.")
+                turn = rt.runner.run_turn(TurnRequest(
+                    cwd=str(review.sandbox_cwd), repo=str(review.child_wt),
+                    prompt=json.dumps(prompt, ensure_ascii=False, indent=2), sandbox="cow", model=args.model,
+                    effort=args.effort, multi_agent=args.multi_agent,
+                    instructions=_prepend_agy_session_guidance(instructions, session), output_schema=schema,
+                ))
+        if gate_only_refresh:
+            summary = (
+                f"Carried forward the aligned PASS from review round {review.last_passed_round}. "
+                f"The gate {gate!r} exited 0 at HEAD {review.head_sha} with main at {review.main_base_sha}."
+            )
+            report = {
+                "verdict": "PASS", "intent_aligned": True, "problem_summary": summary,
+                "issues": [], "assumptions": [], "open_items": [],
+            }
+            receipt.update(ok=True, exit_code=0, skipped_llm=True, summary=summary)
+        else:
+            evt_id = _record_sandbox_turn(rt, args.repo, turn, started)
+            receipt.update(
+                ok=turn.ok, exit_code=turn.exit_code, session_id=turn.session_id,
+                summary=turn.summary, reason=turn.reason, detail=turn.detail, metrics=dict(turn.metrics),
+                preflight_event_id=turn.preflight_event_id or evt_id or None,
+            )
+            if not turn.ok:
+                return receipt, turn.exit_code or 1
+            try:
+                report = json.loads(turn.raw_text or turn.summary)
+                if (not isinstance(report, dict) or report.get("verdict") not in ("PASS", "ISSUES_FOUND")
+                        or not isinstance(report.get("intent_aligned"), bool)):
+                    raise ValueError("Expected verdict and boolean intent_aligned")
+            except (ValueError, RecursionError) as exc:
+                raise BbxError("review", "INVALID_REVIEW_REPORT", str(exc)) from exc
+
         def validate_output(path: Path, archive: bool) -> None:
             _check_host_paths(rt, "review", {"out": str(path)}, child_wt=review.child_wt, review_archive=archive)
 
         record = rt.occ.commit_branch_review(
             args.repo, review, report, out=out, agy_session_dir=session, validate_output=validate_output,
+            gate_only_refresh=gate_only_refresh,
         )
         return {**receipt, **asdict(record), "out": str(out) if out else record.out_path}, 0
 
