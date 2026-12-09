@@ -25,7 +25,7 @@ flowchart TB
   L1 -->|"bbx branch → 分支锁"| L2
   L2 -->|"bbx work（继承分支契约与待修报告）"| L3
   L3 -.->|"落票合流"| L2
-  L2 -->|"bbx review（定格 main 与 HEAD）"| Review["独立 CoW 审查副本<br/>只读一手计划 · 意图对齐与实测"]
+  L2 -->|"bbx review（定格 main 与 HEAD）"| Review["独立 CoW 审查副本<br/>先实跑门禁 · 按需做意图与代码审查"]
   Review -.->|"审查回执 repo_head_sha"| L2
   L2 -.->|"交回 (feat/*, verified_sha == reviewed_sha)"| L1
 ```
@@ -54,7 +54,7 @@ OCC 在批次锁内、策略锁外用 `merge-tree` 重放切片。共享路径�
 
 队长在已登记的 `child_wt` 按 `handoff` 回执整合，切片语义冲突可用 `bbx run <repo> <run_id> <slice_id> --rebase-target --auto-stage` 交原切片修正并复验。
 
-队长常规送审只传 `repo`、`branch`。`bbx review` 校验已登记的 `child_wt` 干净，在策略锁内定格 `HEAD` 与 `refs/heads/main`，创建 CoW 副本并取三点差异。总装绑定同发布快照的审查模板与 Schema，OCC 将结构化报告只读归档到工作树外，按实例校验并追加审查记录。仅主干漂移时重审基准，修复轮次维持原值。各并行分支交卷后，队长用 `git merge main` 同步分叉分支，保留 `landed_oid` 祖先链与 `gc` 回收依据。合入按实例封存或清理快照。
+`bbx review` 确认 `child_wt` 干净，锁定 `HEAD` 与主干，取三点差异并在 CoW Git 检出中先跑 `gate`。失败返回 `REVIEW_GATE_FAILED`，跳过模型和归档，不扣修复轮次。通过后，若同版本上轮 `PASS` 且意图对齐、主干快进且变更文件零交集、HEAD 未变或仅干净同步主干、无 `focus`，直接签发刷新报告。其余通过门禁的审查由模型使用同快照模板、Schema 和 `gate_verified`，免重跑门禁。OCC 按实例校验并在树外只读归档报告。仅主干漂移时修复轮次维持原值。同步合并保留 `landed_oid` 祖先链供 `gc` 回收，合入按实例封存或清理快照。
 
 `bbx exec` 用 `readonly` 探路与核验计划，用 `cow` 对已提交快照隔离排障，以 `repo_head_sha` 核对受验提交。工兵与审查器加载工作树根 `AGENTS.md`。`bbx status` 列出活跃分支契约，并按契约版本、受审 HEAD 与主干基准计算审查新鲜度。观测面板通过 `bbx status --pool` 和 `ro_query.py` 只读展示脱敏指标与账本。仓外工具无锁只读消费追加事实账本与 Git 元数据。
 
@@ -65,4 +65,4 @@ OCC 在批次锁内、策略锁外用 `merge-tree` 重放切片。共享路径�
 3. **三级并发锁与零膨胀提交审计**。共享 Git 目录下的锁按切片锁 → 批次锁 → 策略锁顺序嵌套，策略锁只护短临界区。自包含提交钩子拦截超 `2 MiB` 对象与越界改动。
 4. **单指针只读快照与平滑交接**：所有运行态入口统一经 `~/.gemini-codex-runs/releases/current` 指向 `chmod -R a-w` 快照；发布切流须先排空旧池并释放启动锁后再执行快照冒烟，支持一键回退至任意 V10 快照。
 5. **绑定分支实例与保护并集**。分支锁绑定队长的仓库、分支和保护范围，守卫对派工、恢复及 `child_wt` 写入执行锁内保护与当前快照保护的并集。恢复须匹配分支实例，合流复核切片规约与当前快照保护。分支审查输出位于工作树外。
-6. **同源静态验测与受审提交交付**。总装将所有有效 `verify_cmd` 与 `gate` 交由守卫统一静态校验。冻结验测与 CoW 审查使用隔离副本。队长使用 `bbx review` 回执的 `repo_head_sha` 确认 `reviewed_sha == verified_sha`。全部并行分支交卷后，主控顺次合入。分叉分支由队长在 `child_wt` 执行 `git merge main` 并对新 HEAD 复验及复审，上游触及保护项时交回主控。
+6. **同源静态验测与受审提交交付**。守卫静态校验 `verify_cmd` 与 `gate`。冻结验测和 CoW 审查均在隔离副本中进行。队长凭 `repo_head_sha` 确认 `reviewed_sha == verified_sha`。分支交卷后主控顺次合入。分叉时队长在 `child_wt` 执行 `git merge main` 后重送审，上游触及保护项时交回主控。

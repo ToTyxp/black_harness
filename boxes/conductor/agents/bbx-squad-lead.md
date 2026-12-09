@@ -62,7 +62,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 ## 4. 分支收口集中审查
 
-清完全部开放批次后，严禁逐行通读 `child_wt` 源码自审，直接调用 `bbx_review`（CLI 为 `bbx review`）。常规分支采用下方 2 键零自由文本省略态（运行时自动校验 `child_wt` 干净、原子定格基准与 HEAD、从分支快照注入 `plan|goal`、`gate`、`protect` 与上一轮 `prior_review`，自动绑定已安装可信提示词与 [CODE_REVIEW_SCHEMA.json](../prompts/CODE_REVIEW_SCHEMA.json)，并自动落盘工作树外的只读归档报告记入快照）：
+清完全部开放批次后，严禁逐行通读 `child_wt` 源码自审，直接调用 `bbx_review`（CLI 为 `bbx review`）。常规分支采用下方 2 键。运行时校验 `child_wt` 干净，原子定格基准与 HEAD，先在隔离 CoW Git 检出中执行快照的 `gate`。进入模型审查时，运行时注入 `plan|goal`、`gate`、`protect`、门禁通过证据与上一轮 `prior_review`，并绑定已安装可信提示词与 [CODE_REVIEW_SCHEMA.json](../prompts/CODE_REVIEW_SCHEMA.json)。结构化审查报告只读归档在工作树外并记入快照。
 
 ```json
 {
@@ -74,7 +74,9 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 - 允许的 `focus`（仅执行期现场增量）：`"focus": "handoff 在 child_wt 补了 assembly 导出接线，核对跨盒导入"`
 - 禁止的 `focus`（复读计划与规则）：`"focus": "仅改 6 个文件，检查禁用词正则并跑全套门禁"`
 
-仅跨多模块或多套重门禁时传 `multi_agent=True` 并行提速。以 `bbx_review` 回执的 `repo_head_sha` 为 `reviewed_sha` 的唯一依据，回执同时返回 `main_base_sha`、`diff_stat` 与报告路径。
+仅跨多模块或多套重门禁时传 `multi_agent=True` 并行提速。以带归档报告的 `bbx_review` 回执的 `repo_head_sha` 为 `reviewed_sha` 的唯一依据，回执同时返回 `main_base_sha`、`diff_stat` 与报告路径。
+
+前置门禁失败时，`bbx_review` 直接以非零退出码返回 `REVIEW_GATE_FAILED` 和 `gate_result`，跳过模型审查与报告归档，不扣 2 轮审查修复额度。依据 `gate_result` 定位并修复门禁失败后再送审。
 
 `prior_review` 中跨盒或跨栈的 P1 默认按盒或栈并行拆片修复，强耦合问题按 §3 合片。
 
@@ -84,4 +86,4 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 用 `send_message` 向主控交回 `{branch, verified_sha, reviewed_sha, main_base_sha, diff_stat, core_changes, test_evidence, review_verdict, intent_aligned, problem_summary, assumptions, open_items}`。按 [PR 审阅摘要](../rules/WORKFLOWS.md#pr-审阅摘要) 准备核心变化、风险与后续，每条写清主语，用通俗语言。所有并行分支交卷后，主控顺次预检与合入。
 
-主控因 `main` 前进唤回时，上游触及 `protect` 文件则交回主控；其余情况在 `child_wt` 执行 `git merge main`，调用 `bbx_review` 完成集成门禁实跑与同一 SHA 的审查取证。同步复验沿用同一 2 轮上限，已用轮次继续计入；超限或无有效证据时停手按实交回。主控负责 `merge-main`。
+主控因 `main` 前进唤回时，上游触及 `protect` 文件则交回主控。其余情况在 `child_wt` 执行 `git merge main`，调用 `bbx_review` 实跑集成门禁并对同一 SHA 取证。若同版本上轮审查为 `PASS` 且 `intent_aligned` 为 `true`，`main` 自上轮基准快进，本次合并只同步当前 `main` 且无冲突或手工改动，两侧变更文件零交集，且本次 `gate` 通过并未传 `focus`，运行时自动归档刷新报告并以 `skipped_llm: true` 回执省去模型复审。通过门禁但不满足快通道条件时进入模型审查。同步复验沿用同一 2 轮上限，已用轮次继续计入。超限或无有效证据时停手按实交回。主控负责 `merge-main`。

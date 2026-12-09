@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 from pathlib import Path
-import subprocess
 from threading import Barrier
 from unittest.mock import patch
 
@@ -12,7 +12,7 @@ from assembly.container import build_runtime
 from contracts.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
 from tests.assembly.fake_codex_server import commit_file
-from tests.assembly.fixtures import init_repo
+from tests.assembly.fixtures import git, init_repo
 
 
 class AssemblyBranchReviewTests(_assembly_test_base.AssemblyTestBase):
@@ -45,7 +45,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.AssemblyTestBase):
                 (cwd / filename).write_text(filename + "\n", encoding="utf-8")
                 commit_file(cwd, filename, envelope["slice_id"])
                 return TurnResult(True, 0, worker_state="completed")
-            subprocess.run(["sh", "-c", envelope["gate"]], cwd=cwd, check=True)
+            self.assertEqual(envelope["gate_verified"], {"ok": True, "command": gate, "exit_code": 0})
             return TurnResult(True, 0, raw_text='{"verdict":"PASS","intent_aligned":true}')
 
         with patch.object(rt.runner, "run_turn", side_effect=turn):
@@ -128,3 +128,186 @@ class AssemblyBranchReviewTests(_assembly_test_base.AssemblyTestBase):
             accepted = self._local_bbx(rt, *review_args, "--plan", str(plan))
         self.assertEqual((accepted["round"], accepted["verdict"], accepted["out"]), (1, "PASS", str(export)))
         self.assertEqual(Path(accepted["out_path"]).read_bytes(), export.read_bytes())
+
+    def test_gate_failure_leaves_review_unrecorded(self) -> None:
+        repo = self.tmp / "red-gate"
+        main = self.init_repo(repo)
+        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        args = (str(repo), "--branch", "feat/red-gate")
+        export = self.tmp / "review.json"
+        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
+
+        for gate, gate_code, gate_reason in (
+            ("exit 7", 7, "VERIFY_NONZERO_EXIT"),
+            ("printf 'Ran 0 tests\\n'", 0, "VERIFY_VACUOUS"),
+            ("printf 'rewritten\\n' > README.md", 1, "VERIFY_CHECKOUT_CHANGED"),
+        ):
+            with self.subTest(gate=gate):
+                branch = self._local_bbx(rt, "branch", *args, "--goal", "Deliver", "--gate", gate)
+                exit_code = gate_code or 1
+                with patch.object(rt.runner, "run_turn") as run, patch.object(
+                    rt.occ, "commit_branch_review", wraps=rt.occ.commit_branch_review,
+                ) as archive:
+                    receipt = self._local_bbx(rt, "review", *args, "--out", str(export), expected_code=exit_code)
+                    run.assert_not_called()
+                    archive.assert_not_called()
+                self.assertFalse(receipt["ok"])
+                self.assertEqual(receipt["exit_code"], exit_code)
+                self.assertEqual(receipt["reason"], "REVIEW_GATE_FAILED")
+                self.assertEqual((receipt["repo_head_sha"], receipt["main_base_sha"]), (main, main))
+                self.assertEqual(receipt["instance_id"], branch["instance_id"])
+                gate_result = receipt["gate_result"]
+                self.assertFalse(gate_result["ok"])
+                self.assertEqual((gate_result["command"], gate_result["exit_code"], gate_result["reason"]),
+                                 (gate, gate_code, gate_reason))
+                self.assertFalse(export.exists())
+                self.assertFalse((self.tmp / "bbx-reviews").exists())
+                [status] = self._local_bbx(rt, "status", str(repo))["branches"]
+                self.assertEqual(status["review_status"], "UNREVIEWED")
+                self.assertIsNone(status["latest_review"])
+
+    def test_clean_sync_merge_skips_model_unless_review_inputs_change(self) -> None:
+        repo = self.tmp / "sync-review"
+        self.init_repo(repo)
+        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        args = (str(repo), "--branch", "feat/sync-review")
+        gate = "git rev-parse --verify refs/heads/main && test -s feature.txt && touch build-output"
+        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
+        branch = self._local_bbx(rt, "branch", *args, "--goal", "Deliver feature.txt", "--gate", gate,
+                                 "--protect", "README.md")
+        child = Path(branch["child_wt"])
+        (child / "feature.txt").write_text("feature\n", encoding="utf-8")
+        git(child, "add", "feature.txt")
+        git(child, "commit", "-m", "Feature")
+        aligned_pass = TurnResult(True, 0, raw_text='{"verdict":"PASS","intent_aligned":true}')
+
+        def model_review(request: TurnRequest) -> TurnResult:
+            cwd = Path(request.cwd)
+            self.assertFalse((cwd / "build-output").exists())
+            self.assertEqual(git(cwd, "status", "--porcelain").stdout, "")
+            return aligned_pass
+
+        with patch.object(rt.runner, "run_turn", side_effect=model_review) as run:
+            first = self._local_bbx(rt, "review", *args)
+            run.assert_called_once()
+            request = run.call_args.args[0]
+            self.assertEqual(json.loads(request.prompt)["gate_verified"], {"ok": True, "command": gate, "exit_code": 0})
+        self.assertEqual(first["round"], 1)
+        self.assertTrue(first["frozen_objective_reviewed"])
+
+        def advance_main(round_no):
+            (repo / "upstream.txt").write_text(f"upstream {round_no}\n", encoding="utf-8")
+            git(repo, "add", "upstream.txt")
+            git(repo, "commit", "-m", "Advance main")
+            git(child, "merge", "--no-edit", "main")
+
+        plan = self.tmp / "sync-plan.md"
+        plan.write_text("Inspect the synced branch against this plan.\n", encoding="utf-8")
+        for round_no, (field, option, expected) in enumerate((
+            ("focus", "Inspect the synced branch", "Inspect the synced branch"),
+            ("protect", "README.md,feature.txt", ["README.md", "feature.txt"]),
+            ("plan", str(plan), str(plan)),
+        ), start=2):
+            with self.subTest(field=field):
+                advance_main(round_no)
+                with patch.object(rt.runner, "run_turn", side_effect=model_review) as run:
+                    reviewed = self._local_bbx(rt, "review", *args, f"--{field}", option)
+                    run.assert_called_once()
+                    envelope = json.loads(run.call_args.args[0].prompt)
+                    self.assertEqual(envelope[field], expected)
+                    if field == "plan":
+                        self.assertNotIn("goal", envelope)
+                self.assertEqual(reviewed["round"], round_no)
+                self.assertFalse(reviewed["gate_only_refresh"])
+                self.assertEqual(reviewed["frozen_objective_reviewed"], field != "plan")
+
+        advance_main(5)
+        with patch.object(rt.runner, "run_turn", side_effect=model_review) as run:
+            reviewed = self._local_bbx(rt, "review", *args)
+            run.assert_called_once()
+            envelope = json.loads(run.call_args.args[0].prompt)
+            self.assertEqual(envelope["goal"], "Deliver feature.txt")
+            self.assertNotIn("plan", envelope)
+        self.assertEqual(reviewed["round"], 5)
+        self.assertFalse(reviewed["gate_only_refresh"])
+        self.assertTrue(reviewed["frozen_objective_reviewed"])
+
+        advance_main(6)
+        head = git(child, "rev-parse", "HEAD").stdout.strip()
+        main = git(repo, "rev-parse", "HEAD").stdout.strip()
+        export = self.tmp / "refreshed.json"
+        with patch.object(rt.runner, "run_turn") as run:
+            refreshed = self._local_bbx(rt, "review", *args, "--out", str(export), "--protect", "README.md")
+            run.assert_not_called()
+        self.assertTrue(refreshed["ok"])
+        self.assertEqual(refreshed["exit_code"], 0)
+        self.assertTrue(refreshed["skipped_llm"])
+        self.assertTrue(refreshed["gate_only_refresh"])
+        self.assertEqual(refreshed["round"], 6)
+        self.assertEqual((refreshed["repo_head_sha"], refreshed["reviewed_sha"], refreshed["main_base_sha"]),
+                         (head, head, main))
+        self.assertEqual(refreshed["out"], str(export))
+        self.assertEqual(Path(refreshed["out_path"]).read_bytes(), export.read_bytes())
+        report = json.loads(export.read_bytes())
+        self.assertEqual(report, {
+            "verdict": "PASS", "intent_aligned": True, "problem_summary": refreshed["summary"],
+            "issues": [], "assumptions": [], "open_items": [],
+        })
+        for evidence in ("round 5", gate, "exited 0", head, main):
+            self.assertIn(evidence, report["problem_summary"])
+        [status] = self._local_bbx(rt, "status", str(repo))["branches"]
+        self.assertEqual(status["review_status"], "FRESH")
+        self.assertTrue(status["latest_review"]["gate_only_refresh"])
+
+    def test_same_path_plan_edit_requires_model_review_after_clean_sync(self) -> None:
+        repo = self.tmp / "plan-review"
+        self.init_repo(repo)
+        plan = self.tmp / "delivery.md"
+        plan.write_text("Deliver feature.txt.\n", encoding="utf-8")
+        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        args = (str(repo), "--branch", "feat/plan-review")
+        registration = ("--plan", str(plan), "--gate", "test -s feature.txt")
+        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
+        branch = self._local_bbx(rt, "branch", *args, *registration)
+        child = Path(branch["child_wt"])
+        (child / "feature.txt").write_text("feature\n", encoding="utf-8")
+        git(child, "add", "feature.txt")
+        git(child, "commit", "-m", "Feature")
+
+        aligned_pass = TurnResult(True, 0, raw_text='{"verdict":"PASS","intent_aligned":true}')
+        with patch.object(rt.runner, "run_turn", return_value=aligned_pass) as run:
+            first = self._local_bbx(rt, "review", *args)
+            run.assert_called_once()
+        self.assertEqual(first["plan_sha256"], sha256(plan.read_bytes()).hexdigest())
+
+        def sync_main(contents: str) -> None:
+            (repo / "upstream.txt").write_text(contents, encoding="utf-8")
+            git(repo, "add", "upstream.txt")
+            git(repo, "commit", "-m", "Advance main")
+            git(child, "merge", "--no-edit", "main")
+
+        sync_main("first update\n")
+        with patch.object(rt.runner, "run_turn") as run:
+            refresh = self._local_bbx(rt, "review", *args)
+            run.assert_not_called()
+        self.assertTrue(refresh["gate_only_refresh"])
+        self.assertEqual(refresh["plan_sha256"], first["plan_sha256"])
+
+        plan.write_text("Deliver feature.txt and extra.txt.\n", encoding="utf-8")
+        updated = self._local_bbx(rt, "branch", *args, *registration)
+        self.assertEqual(updated["contract_version"], branch["contract_version"])
+        sync_main("second update\n")
+
+        def review_updated_plan(request: TurnRequest) -> TurnResult:
+            envelope = json.loads(request.prompt)
+            self.assertEqual(envelope["plan"], str(plan))
+            self.assertIn("extra.txt", Path(envelope["plan"]).read_text(encoding="utf-8"))
+            self.assertFalse((Path(request.cwd) / "extra.txt").exists())
+            return TurnResult(True, 0, raw_text='{"verdict":"ISSUES_FOUND","intent_aligned":false}')
+
+        with patch.object(rt.runner, "run_turn", side_effect=review_updated_plan) as run:
+            reviewed = self._local_bbx(rt, "review", *args)
+            run.assert_called_once()
+        self.assertFalse(reviewed["gate_only_refresh"])
+        self.assertEqual(reviewed["verdict"], "ISSUES_FOUND")
+        self.assertEqual(reviewed["plan_sha256"], sha256(plan.read_bytes()).hexdigest())

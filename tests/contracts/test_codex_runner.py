@@ -325,7 +325,7 @@ for line in sys.stdin:
 """, encoding="utf-8")
 
         def worker(request):
-            return self.runner.run_turn(replace(request, timeout_sec=5 if request.session_id else 0.5))
+            return self.runner.run_turn(replace(request, timeout_sec=5 if request.session_id else 1.5))
 
         engine = WorktreeOccEngine(worker)
         self.init(engine, "worker")

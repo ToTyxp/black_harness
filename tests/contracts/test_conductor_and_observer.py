@@ -310,9 +310,11 @@ class ConductorTests(unittest.TestCase):
             self.assertEqual(request.sandbox, "cow")
             self.assertNotEqual(cwd, Path(request.repo))
             self.assertEqual(envelope.keys(), {
-                "branch", "head_sha", "main_base_sha", "diff_stat", "protect", "gate", "base_refresh_only", "plan",
+                "branch", "head_sha", "main_base_sha", "diff_stat", "protect", "gate", "gate_verified",
+                "base_refresh_only", "plan",
             })
             self.assertEqual(envelope["gate"], gate)
+            self.assertEqual(envelope["gate_verified"], {"ok": True, "command": gate, "exit_code": 0})
             self.assertEqual(envelope["protect"], ["AGENTS.md"])
             self.assertEqual(envelope["head_sha"], _git(cwd, "rev-parse", "HEAD"))
             self.assertEqual(envelope["main_base_sha"], _git(cwd, "rev-parse", "refs/heads/main"))
