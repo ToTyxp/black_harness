@@ -94,9 +94,8 @@ def main():
     parser.add_argument("--granularity", choices=("class", "module"), default="class")
     parser.add_argument("--exclude-modules", action="append", default=[],
                         help="module names or file paths to skip, optionally comma-separated")
-    # Tests spawn subprocesses, so one worker per CPU can starve timeout-sensitive tests.
-    parser.add_argument("--max-workers", type=int, default=min(4, os.cpu_count() or 1),
-                        help="maximum concurrent test tasks (default: up to 4 CPUs)")
+    parser.add_argument("--max-workers", type=int, default=os.cpu_count() or 1,
+                        help="maximum concurrent test tasks (default: CPU count or 1)")
     parser.add_argument("targets", nargs="+")
     args = parser.parse_intermixed_args()
     if args.max_workers < 1:
