@@ -26,6 +26,7 @@ from contracts.cli_contract import (
 )
 from contracts.runner_contract import VALID_REASONING_EFFORTS
 from contracts.worktree_contract import DEFAULT_HEAD_START_SEC, SliceSpec, WorktreeOccPort
+from scripts.checks import check_mcp_schemas
 
 
 class CliContractTests(unittest.TestCase):
@@ -356,6 +357,63 @@ class McpContractTests(unittest.TestCase):
         self.assertEqual(extract_mcp_verify_cmds("work", {
             "verify_cmd": "true", "slices": [{"verify_cmd": " "}, {"spec": {"verify_cmd": "\t\n"}}],
         }), ["true"])
+
+    def test_mcp_schema_regex_compatibility_gate(self):
+        self.assertEqual(check_mcp_schemas.check_tool_schemas(build_mcp_tool_schemas()), [])
+
+        for valid in (
+            r"^feat/[a-z0-9._-]+$",
+            r"^(?:foo|bar)[0-9]{1,4}$",
+            r"^[a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+)*$",
+            r"^[(?!)]+$",
+            r"^[]?!]+$",
+            r"^(?i:abc)$",
+            r"(?i)^abc$",
+            r"^(?P<slug>[a-z]+)$",
+        ):
+            with self.subTest(valid=valid):
+                self.assertEqual(check_mcp_schemas.check_regex_compatibility(valid), [])
+
+        for bad, expected in (
+            (r"^(?!\s*$).+", "negative lookahead"),
+            (r"\\(?!foo)bar", "negative lookahead"),
+            (r"^(?=.*[a-z]).+$", "positive lookahead"),
+            (r"(?<=foo)bar", "positive lookbehind"),
+            (r"(?<!foo)bar", "negative lookbehind"),
+            (r"(?>a+)b", "atomic group"),
+            (r"([a-z]+)-\1", "backreference"),
+            (r"(?P<x>[a-z]+)-(?P=x)", "named backreference"),
+            (r"a++", "possessive quantifier"),
+            (r"a{1,3}+", "possessive quantifier"),
+            (r"(?#comment)abc", "inline comment"),
+            (r"[unclosed", "invalid regular expression"),
+        ):
+            with self.subTest(bad=bad):
+                reasons = check_mcp_schemas.check_regex_compatibility(bad)
+                self.assertTrue(any(expected in reason for reason in reasons), reasons)
+
+        bad_tools = [{
+            "name": "sample_tool",
+            "description": "Sample tool.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cwd": {"type": "string", "pattern": r"^(?!\s*$).+"},
+                    "nested": {
+                        "type": "object",
+                        "patternProperties": {r"^(?<=a)b$": {"type": "string"}},
+                    },
+                },
+                "allOf": [{"properties": {"repo_key": {"type": "string", "pattern": r"([a-z]+)\1"}}}],
+            },
+        }]
+        findings = check_mcp_schemas.check_tool_schemas(bad_tools)
+        locations = {item.location for item in findings}
+        self.assertEqual(locations, {
+            "sample_tool.inputSchema.properties.cwd.pattern",
+            "sample_tool.inputSchema.properties.nested.patternProperties['^(?<=a)b$']",
+            "sample_tool.inputSchema.allOf[0].properties.repo_key.pattern",
+        })
 
 
 if __name__ == "__main__":

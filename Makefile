@@ -14,6 +14,7 @@ check-fast:
 	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_box_boundaries.py
 	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_no_test_backdoors.py
 	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_guard_ssot.py
+	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_mcp_schemas.py
 
 check: check-fast
 	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_docs_and_notes.py --mode history --base-sha "$(BASE_SHA)"
