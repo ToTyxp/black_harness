@@ -563,6 +563,31 @@ class SecurityGuardContractTests(unittest.TestCase):
                             self.host(command=command, **request).action, "allow" if registered else "deny",
                         )
 
+    def test_branch_shell_cwd_denial_guides_chained_git_commands(self):
+        child = shlex.quote(str(self.child))
+        repo = shlex.quote(str(self.repo))
+        request = {"login": self.lock, "cwd": self.outside}
+        for registered in (False, True):
+            with self.subTest(registered=registered):
+                self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(self.child, registered)
+                for target in (repo, child):
+                    with self.subTest(target=target):
+                        verdict = self.host(
+                            command=f"git -C {repo} --no-optional-locks status && git -C {target} diff --stat",
+                            **request,
+                        )
+                        self.assertEqual(verdict.action, "deny")
+                        self.assertIn("For chained Git/shell commands", verdict.reason)
+                        self.assertIn(f"`cd {repo} && ...` (read-only)", verdict.reason)
+                        self.assertNotIn("git -C", verdict.reason)
+                        if registered:
+                            self.assertIn(f"`cd {child} && ...` (writable)", verdict.reason)
+                        else:
+                            self.assertNotIn(str(self.child), verdict.reason)
+
+                verdict = self.host(command=f"cd {repo} && git --no-optional-locks status && git diff --stat", **request)
+                self.assertEqual(verdict.action, "allow")
+
     def test_branch_git_checks_implicit_writes_in_registered_linked_worktree(self):
         def git(cwd, *args):
             subprocess.run(
@@ -611,7 +636,7 @@ class SecurityGuardContractTests(unittest.TestCase):
             ("reverify", repo, "run-1", "security", "--auto-stage"),
             ("recast", repo, "run-1", "security"),
             ("land-batch", repo, "run-1", "--handoff"),
-            ("run", repo, "run-1", "security", "--race", "3", "--max-attempts", "2", "--fresh-session"),
+            ("run", repo, "run-1", "security", "--max-attempts", "2", "--fresh-session"),
             ("run", repo, "run-1", "security", "--rebase-target", "--auto-stage"),
             ("exec", repo, "--prompt", str(self.brain / "prompt.md"), "--multi-agent"),
         ):
@@ -631,11 +656,10 @@ class SecurityGuardContractTests(unittest.TestCase):
         repo = str(self.repo)
         for args in (
             ("work", repo, "--branch", "feat/topic", "--intent", "Read files"),
-            ("work", repo, "--branch", "feat/topic", "--slices", "[]", "--race", "2"),
+            ("work", repo, "--branch", "feat/topic", "--slices", "[]", "--allow", "docs/**"),
             ("work", repo, "--branch", "feat/topic", "--slices", "{}"),
             ("exec", repo, "--prompt", "prompt.md", "--prompt-text", "Review files"),
             ("status", repo, "", "security"),
-            ("run", repo, "run-1", "security", "--race", "3", "--rebase-target"),
             ("run", repo, "run-1", "security", "--findings", "[1]"),
         ):
             command = self.bbx(*args)

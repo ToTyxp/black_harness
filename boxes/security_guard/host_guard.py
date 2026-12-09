@@ -379,19 +379,25 @@ def _resolve_squad_lead_shell_scope(
     return None
 
 
-def _squad_lead_cwd_denial(lock: SubagentLock, status: BranchWorktreeStatus) -> str:
+def _squad_lead_cwd_denial(lock: SubagentLock, status: BranchWorktreeStatus, *, chained: bool) -> str:
     repo = shlex.quote(lock.repo)
+    repo_command = f"`cd {repo} && ...`"
+    if not chained:
+        repo_command += f" or `git -C {repo} ...`"
+    guidance = "For chained Git/shell commands" if chained else "For shell/Git commands"
     direct_cli = "Invoke BBX CLI directly without `cd`."
     if status.registered is True:
         child = shlex.quote(str(status.child_wt))
+        child_command = f"`cd {child} && ...`"
+        if not chained:
+            child_command += f" or `git -C {child} ...`"
         return (
             "Command working directory is outside the bound branch or its repository. "
-            f"For shell/Git commands, use `cd {child} && ...` or `git -C {child} ...` (writable), "
-            f"or `cd {repo} && ...` or `git -C {repo} ...` (read-only). {direct_cli}"
+            f"{guidance}, use {child_command} (writable), or {repo_command} (read-only). {direct_cli}"
         )
     return (
         "Command working directory is outside the bound repository. "
-        f"For shell/Git commands, use `cd {repo} && ...` or `git -C {repo} ...` (read-only). {direct_cli}"
+        f"{guidance}, use {repo_command} (read-only). {direct_cli}"
     )
 
 
@@ -443,7 +449,8 @@ def _command_verdict(
         status = _branch_status(binding, lock)
         resolved = _resolve_squad_lead_shell_scope(segments, cwd, protected, lock, status)
         if resolved is None:
-            return "deny", _squad_lead_cwd_denial(lock, status)
+            chained = sum(bool(segment.words) for segment in segments) > 1
+            return "deny", _squad_lead_cwd_denial(lock, status, chained=chained)
         lead_segments, lead_cwd, boundary, mode = resolved
         check = inspect_shell(
             lead_segments, lead_cwd, protected, boundary=boundary, worker=True,
