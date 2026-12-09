@@ -406,6 +406,17 @@ class SquadExperiment:
         return land
 
     def recover_slices(self, run_id, run, conflict_ids, results, timeouts, *, start_unrun):
+        def run_worker(sid, *flags):
+            receipt = self.cli.call("run", run_id, sid, *flags)
+            turn = receipt.payload.get("turn")
+            if (not receipt.problem and receipt.exit_code == 1 and receipt.payload.get("ok") is False
+                    and not (receipt.payload.get("code") or receipt.payload.get("failure"))
+                    and isinstance(turn, dict) and turn.get("exit_code") == 124):
+                # OCC recorded the timed-out round. Finish this pass before reading the new round.
+                timeouts[sid] = receipt.evidence()
+            else:
+                receipt.require()
+
         landed = (run.get("partial_landed") or {}).get("slice_heads", {})
         for sid in run["planned_slices"]:
             item = run["slices"][sid]
@@ -423,18 +434,10 @@ class SquadExperiment:
                 if item.get("pending_stage") or (latest.get("state") == "finished" and latest.get("ok") is True):
                     self.cli.call("reverify", run_id, sid, "--auto-stage", *expected).require()
                 elif not rounds and start_unrun:
-                    self.cli.call("run", run_id, sid, "--auto-stage").require()
+                    run_worker(sid, "--auto-stage")
                 elif rounds and (latest.get("state") == "started" or turn.get("exit_code") == 124
                                  or latest.get("reason") == "ROUND_INTERRUPTED"):
-                    receipt = self.cli.call("run", run_id, sid, "--continue", *expected, "--auto-stage")
-                    retry_turn = receipt.payload.get("turn")
-                    if (not receipt.problem and receipt.exit_code == 1 and receipt.payload.get("ok") is False
-                            and not (receipt.payload.get("code") or receipt.payload.get("failure"))
-                            and isinstance(retry_turn, dict) and retry_turn.get("exit_code") == 124):
-                        # OCC recorded the timed-out round. Finish this pass before reading the new round.
-                        timeouts[sid] = receipt.evidence()
-                    else:
-                        receipt.require()
+                    run_worker(sid, "--continue", *expected, "--auto-stage")
 
         for sid in run["planned_slices"]:
             item = run["slices"][sid]
@@ -443,7 +446,7 @@ class SquadExperiment:
                 base = item.get("base_sha") or run["base_sha"]
                 if commit_oid(base) and current != base and self.ancestor(base, current):
                     expected = ("--expect-round", str(len(item["rounds"]))) if item["rounds"] else ()
-                    self.cli.call("run", run_id, sid, "--rebase-target", "--auto-stage", *expected).require()
+                    run_worker(sid, "--rebase-target", "--auto-stage", *expected)
 
     def dispatch_and_recover(self, slices, *, allow_no_commits=False):
         self.branch_status()

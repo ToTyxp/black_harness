@@ -218,7 +218,7 @@ if command in {"run", "reverify", "land-batch"}:
     resume_stage = False
     if "--rebase-target" in flags:
         assert sid == "conflict" and prior != item["base_sha"], "REBASE_TARGET_UNCHANGED"
-        item["base_sha"] = prior
+        item.update(base_sha=prior, head_sha=prior, staged_oid=None, pending_stage=None)
         assert "first" in run["partial_landed"]["slice_heads"]
     elif command == "reverify":
         resume_stage = bool(item.pop("pending_stage"))
@@ -236,8 +236,9 @@ if command in {"run", "reverify", "land-batch"}:
         assert "--expect-round" not in flags
     if state.get("recovery_error"):
         finish({"ok": False, "phase": "round", "code": state["recovery_error"], "error": "original error"}, 1)
-    if sid == "slow" and "--continue" in flags and state.get("continuation_timeouts", 0):
-        state["continuation_timeouts"] -= 1
+    timeouts = state.get("worker_timeouts", {})
+    if command == "run" and timeouts.get(sid, 0):
+        timeouts[sid] -= 1
         attempt = {"ok": False, "run_id": args[0], "slice_id": sid, "round_id": f"r{expected + 1}",
                    "state": "finished", "staged": False, "reason": "turn_timeout",
                    "turn": {"ok": False, "exit_code": 124, "worker_state": "", "reason": "turn_timeout"}}
@@ -393,7 +394,7 @@ class BtExperimentTests(unittest.TestCase):
 
     def test_continuation_timeout_allows_other_slices_to_land_before_retrying_latest_round(self):
         outcome, calls, _ = self.experiment(slices=self.slices("first", "slow", "stage", "conflict"),
-                                            work_mode="recover", continuation_timeouts=1)
+                                            work_mode="recover", worker_timeouts={"slow": 1})
         self.assertTrue(outcome["ok"], outcome)
         rid = outcome["run_ids"][0]
         self.assertEqual(calls[1:], [
@@ -412,7 +413,7 @@ class BtExperimentTests(unittest.TestCase):
 
     def test_continuation_timeouts_exhaust_recovery_and_preserve_latest_receipt(self):
         outcome, calls, _ = self.experiment(slices=self.slices("first", "slow", "stage", "conflict"),
-                                            work_mode="recover", continuation_timeouts=4)
+                                            work_mode="recover", worker_timeouts={"slow": 4})
         self.assertEqual("BATCH_INCOMPLETE", outcome["reason"])
         self.assertEqual(["slow"], outcome["landing"]["pending_slices"])
         timeout = outcome["recovery_timeouts"]["slow"]
@@ -421,6 +422,20 @@ class BtExperimentTests(unittest.TestCase):
         self.assertEqual(124, timeout["receipt"]["turn"]["exit_code"])
         self.assertEqual(["1", "2", "3"], [call[-2] for call in calls if "--continue" in call])
         self.assertEqual(["land-batch", timeout["receipt"]["run_id"], "--handoff"], calls[-1])
+
+    def test_rebase_timeout_lands_other_slices_then_continues_on_new_base(self):
+        outcome, calls, _ = self.experiment(slices=self.slices("first", "slow", "stage", "conflict"),
+                                            work_mode="recover", worker_timeouts={"conflict": 1})
+        self.assertTrue(outcome["ok"], outcome)
+        rid = outcome["run_ids"][0]
+        self.assertEqual(calls[6:], [
+            ["run", rid, "conflict", "--rebase-target", "--auto-stage", "--expect-round", "1"],
+            ["land-batch", rid, "--handoff"],
+            ["status", rid],
+            ["run", rid, "conflict", "--continue", "--expect-round", "2", "--auto-stage"],
+            ["land-batch", rid, "--handoff"],
+            ["review", "--branch", "feat/spike"],
+        ])
 
     def test_outer_timeout_recovers_started_unrun_and_verified_slices_in_original_run(self):
         slices = self.slices("s1", "s2", "verified")
@@ -435,6 +450,22 @@ class BtExperimentTests(unittest.TestCase):
         self.assertEqual(calls[4], ["reverify", rid, "verified", "--auto-stage", "--expect-round", "1"])
         self.assertEqual(calls[5:], [["land-batch", rid, "--handoff"], ["review", "--branch", "feat/spike"]])
         self.assertEqual(outcome["run_ids"], [rid])
+
+    def test_startup_timeout_recovers_verified_slice_then_continues_latest_round(self):
+        slices = self.slices("s1", "s2", "verified")
+        slices[2]["scope"]["allowed"] = ["verified.txt"]
+        outcome, calls, _ = self.experiment(slices=slices, work_mode="outer_timeout", worker_timeouts={"s2": 1})
+        self.assertTrue(outcome["ok"], outcome)
+        rid = outcome["run_ids"][0]
+        self.assertEqual(calls[3:], [
+            ["run", rid, "s2", "--auto-stage"],
+            ["reverify", rid, "verified", "--auto-stage", "--expect-round", "1"],
+            ["land-batch", rid, "--handoff"],
+            ["status", rid],
+            ["run", rid, "s2", "--continue", "--expect-round", "1", "--auto-stage"],
+            ["land-batch", rid, "--handoff"],
+            ["review", "--branch", "feat/spike"],
+        ])
 
     def test_bad_output_and_zero_exit_no_progress_preserve_evidence(self):
         outcome, calls, _ = self.experiment(work_mode="bad_output")
