@@ -100,6 +100,23 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(route.tier, "release-full")
         self.assertIn("configured test path missing", route.reason)
 
+    def test_host_guard_change_includes_batch_and_branch_review_consumers(self):
+        for directory, names in zip(router.TEST_DIRECTORIES, router.BOX_TESTS["security_guard"]):
+            for name in names:
+                self.write(f"{directory}/{name}.py")
+        path = "boxes/security_guard/host_guard.py"
+        self.write(path)
+        self.commit("security guard and test consumers")
+        self.git("checkout", "-qb", "feature")
+        self.write(path, "updated host guard\n")
+        self.commit("host guard change")
+
+        route = router.route_changes(self.root)
+
+        self.assertEqual((route.tier, route.paths), ("box-local", (path,)))
+        self.assertIn("tests.assembly.test_assembly_batch_smoke", route.modules)
+        self.assertIn("tests.assembly.test_assembly_branch_review", route.modules)
+
     def test_core_paths_and_multi_box_changes(self):
         cases = (
             ("boxes/worktree_occ/engine.py", "boxes/fact_ledger/ledger.py"),
@@ -172,6 +189,35 @@ class RoutingTests(unittest.TestCase):
         explicit = router.route_changes(self.root, self.base)
         self.assertEqual((explicit.tier, explicit.paths), ("docs-only", ()))
 
+    def test_main_root_runs_history_and_full_suite(self):
+        self.write("docs/pending.md")
+        for upstream in (None, self.base):
+            with self.subTest(upstream=upstream):
+                if upstream is not None:
+                    self.git("update-ref", "refs/remotes/origin/main", upstream)
+                route = router.route_changes(self.root)
+
+                self.assertEqual((route.tier, route.base_sha), ("release-full", self.base))
+                self.assertEqual(route.paths, ("docs/pending.md",))
+                self.assertTrue(route.history)
+
+                with patch.object(router.subprocess, "run") as run:
+                    run.return_value.returncode = 0
+                    self.assertEqual(router.run_route(self.root, route), 0)
+                self.assertEqual([call.args[0][2:] for call in run.call_args_list], [
+                    ["scripts/checks/check_docs_and_notes.py", "--mode", "history", "--base-sha", self.base],
+                    ["scripts/run_tests_parallel.py", "tests/contracts", "tests/assembly"],
+                ])
+
+    def test_shallow_main_tip_with_a_parent_requires_a_base(self):
+        self.write("docs/latest.md")
+        self.commit("docs update")
+        with tempfile.TemporaryDirectory() as directory:
+            clone = Path(directory)
+            self.git("clone", "-q", "--depth=1", self.root.as_uri(), str(clone))
+            with self.assertRaisesRegex(ValueError, "pass a valid --base-sha"):
+                router.route_changes(clone)
+
     def test_corrupt_git_metadata_does_not_use_snapshot_fallback(self):
         self.write(".git/HEAD", "invalid HEAD\n")
         with self.assertRaisesRegex(ValueError, "history verification failed: no usable historical base"):
@@ -208,6 +254,7 @@ class RoutingTests(unittest.TestCase):
         self.assertIn("existing archive entry was changed or removed", output.getvalue())
 
     def test_invalid_explicit_base_and_missing_history_fail_before_dispatch(self):
+        self.git("branch", "-m", "feature")
         self.write("docs/pending.md")
         cases = (
             (["--base-sha", "missing-commit"], "invalid --base-sha 'missing-commit'"),

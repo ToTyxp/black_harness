@@ -67,7 +67,10 @@ BOX_TESTS = {
     ),
     "security_guard": (
         ("test_security_guard", "test_cleanroom_fences", "test_occ_rebase_recast", "test_occ_rebase_target"),
-        ("test_assembly_branch_protection", "test_assembly_hooks_and_observer"),
+        (
+            "test_assembly_batch_smoke", "test_assembly_branch_protection",
+            "test_assembly_branch_review", "test_assembly_hooks_and_observer",
+        ),
     ),
     "fact_ledger": (
         ("test_fact_ledger",),
@@ -143,6 +146,11 @@ def _comparison_base(root, head):
     try:
         return _commit(root, f"{head}^1"), True, main_error
     except ValueError as exc:
+        if main_error is None:
+            # Shallow history can hide a parent that the commit still names.
+            headers = _git(root, "cat-file", "commit", head).partition(b"\n\n")[0]
+            if not any(line.startswith(b"parent ") for line in headers.split(b"\n")):
+                return head, False, "main root commit has no historical comparison base"
         raise ValueError(f"could not determine HEAD's first parent: {exc}. Please pass a valid --base-sha") from exc
 
 
@@ -227,7 +235,7 @@ def route_changes(root, base_sha=None):
 
     head = None
     first_parent = False
-    main_error = None
+    full_reason = None
     paths = set()
     removed = set()
 
@@ -248,7 +256,7 @@ def route_changes(root, base_sha=None):
 
         head = _commit(root, "HEAD")
         if base is None:
-            base, first_parent, main_error = _comparison_base(root, head)
+            base, first_parent, full_reason = _comparison_base(root, head)
         paths.update(_nul_fields(_git(root, "ls-files", "--others", "--exclude-standard", "-z")))
         record(_diff_paths(_git(root, "diff", *DIFF_OPTIONS, "--")))
         record(_diff_paths(_git(root, "diff", "--cached", *DIFF_OPTIONS, head, "--")))
@@ -263,8 +271,8 @@ def route_changes(root, base_sha=None):
             raise ValueError(f"history verification failed: no usable historical base: {exc}") from exc
         return Route("release-full", base, tuple(sorted(paths)), True, f"change collection failed: {exc}")
 
-    if main_error is not None:
-        return Route("release-full", base, tuple(sorted(paths)), True, main_error)
+    if full_reason is not None:
+        return Route("release-full", base, tuple(sorted(paths)), True, full_reason)
     return _select_route(root, base, tuple(sorted(paths)), removed)
 
 
