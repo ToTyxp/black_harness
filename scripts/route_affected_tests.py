@@ -19,6 +19,8 @@ RELEASE_SMOKE_MODULES = (
     "tests.assembly.test_assembly_mcp_snapshot",
     "tests.assembly.test_v10_assembly_smoke",
 )
+BT_EXPERIMENT_TEST = "tests/assembly/test_bt_experiment.py"
+BT_EXPERIMENT_PATHS = {"scripts/bt_squad_experiment.py", BT_EXPERIMENT_TEST}
 RELEASE_INPUTS = {
     "assembly/build_release.py",
     "assembly/bbx_mcp.py",
@@ -44,7 +46,7 @@ HISTORY_FILES = {"AGENTS.md", "README.md", "scripts/checks/docs_history.py"}
 HISTORY_PREFIXES = (*DOC_PREFIXES, "scripts/checks/baselines/")
 CORE_FILES = {"Makefile", "doc-budgets.json"}
 CORE_PREFIXES = ("vocab/", "contracts/", "assembly/", "scripts/", "tests/")
-# Execution boxes share all assembly tests outside the release smoke suite.
+# Execution boxes share the production core assembly tests.
 CORE_ASSEMBLY = (
     "test_assembly_batch_smoke", "test_assembly_blocked_recovery", "test_assembly_branch_delivery",
     "test_assembly_branch_protection", "test_assembly_branch_review", "test_assembly_handoff",
@@ -188,10 +190,13 @@ def _select_route(root, base, paths, removed):
 
     boxes = set()
     core_reason = ""
+    bt_experiment_changed = False
     for path in paths:
         if path in DOC_FILES or (path.startswith(DOC_PREFIXES) and path.lower().endswith(".md")):
             continue
-        if path.startswith("boxes/"):
+        if path in BT_EXPERIMENT_PATHS:
+            bt_experiment_changed = True
+        elif path.startswith("boxes/"):
             parts = path.split("/", 2)
             if len(parts) == 3 and parts[1] in BOX_TESTS:
                 boxes.add(parts[1])
@@ -202,8 +207,14 @@ def _select_route(root, base, paths, removed):
         else:
             return Route("release-full", base, paths, history, f"unmapped path {path!r}")
 
+    if bt_experiment_changed and not (root / BT_EXPERIMENT_TEST).is_file():
+        return Route("release-full", base, paths, history, f"configured test path missing {BT_EXPERIMENT_TEST!r}")
+    if bt_experiment_changed and boxes:
+        core_reason = core_reason or "BT experiment and box changes"
     if core_reason or len(boxes) > 1:
         return Route("core-full", base, paths, history, core_reason or "changes span multiple boxes")
+    if bt_experiment_changed:
+        return Route("bt-experiment", base, paths, history, "BT experiment changes", (_test_module(BT_EXPERIMENT_TEST),))
     if boxes:
         box = boxes.pop()
         targets = [
@@ -288,6 +299,8 @@ def run_route(root, route):
     args = list(route.modules or TEST_DIRECTORIES)
     if route.tier == "core-full":
         args.extend(("--exclude-modules", ",".join(RELEASE_SMOKE_MODULES)))
+    elif route.tier == "box-local":
+        args.extend(("--max-workers", "4"))
     return subprocess.run([*python, "scripts/run_tests_parallel.py", *args], cwd=root).returncode
 
 
