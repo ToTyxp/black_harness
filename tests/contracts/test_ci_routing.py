@@ -1,0 +1,226 @@
+"""Exercise affected test routing against small local Git histories."""
+
+from contextlib import redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts import route_affected_tests as router
+
+
+class RoutingTests(unittest.TestCase):
+    def setUp(self):
+        repo = tempfile.TemporaryDirectory()
+        self.addCleanup(repo.cleanup)
+        self.root = Path(repo.name)
+        self.git("init", "-q", "-b", "main")
+        self.write(".gitignore", "ignored.tmp\n")
+        self.write("README.md", "Initial content\n")
+        self.base = self.commit("baseline")
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Routing test", "-c", "user.email=routing@example.test",
+             "-c", "core.hooksPath=/dev/null", "-C", str(self.root), *args],
+            stderr=subprocess.PIPE,
+            text=True,
+        ).strip()
+
+    def write(self, path, content="fixture\n"):
+        file = self.root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(content, encoding="utf-8")
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("commit", "--no-gpg-sign", "-qm", message)
+        return self.git("rev-parse", "HEAD")
+
+    def test_collects_all_four_git_sources_and_rename_endpoints(self):
+        self.write("docs/move me.md")
+        self.write("tests/contracts/test_deleted.py")
+        base = self.commit("rename and deletion sources")
+        self.git("checkout", "-qb", "feature")
+        self.write("docs/committed.md")
+        self.commit("committed docs")
+        (self.root / "scripts").mkdir()
+        self.git("mv", "docs/move me.md", "scripts/renamed\nfile.py")
+        (self.root / "tests/contracts/test_deleted.py").unlink()
+        self.write("docs/untracked.md")
+        self.write("ignored.tmp")
+
+        route = router.route_changes(self.root)
+
+        self.assertEqual(route.base_sha, base)
+        self.assertEqual(route.paths, (
+            "docs/committed.md", "docs/move me.md", "docs/untracked.md",
+            "scripts/renamed\nfile.py", "tests/contracts/test_deleted.py",
+        ))
+        self.assertEqual(route.tier, "release-full")
+        self.assertTrue(route.history)
+        self.assertIn("deleted", route.reason)
+
+    def test_docs_and_local_notes_only(self):
+        self.write(".agents/notes/archived/a.md")
+        self.write("docs/postmortem/a.md")
+        self.write("README.md", "Updated\n")
+        self.write("TODO.md")
+        route = router.route_changes(self.root, self.base)
+        self.assertEqual(route.tier, "docs-only")
+        self.assertTrue(route.history)
+        self.assertFalse(route.modules)
+
+    def test_box_local_includes_indirect_contract_and_assembly_consumers(self):
+        for directory, names in zip(router.TEST_DIRECTORIES, router.BOX_TESTS["worktree_occ"]):
+            for name in names:
+                self.write(f"{directory}/{name}.py")
+        self.commit("test consumers")
+        self.git("checkout", "-qb", "feature")
+        self.write("boxes/worktree_occ/implementation.py")
+        self.commit("box implementation")
+
+        route = router.route_changes(self.root)
+        self.assertEqual(route.tier, "box-local")
+        self.assertIn("tests.contracts.test_occ_verifier", route.modules)
+        self.assertIn("tests.contracts.test_codex_runner", route.modules)
+        self.assertIn("tests.assembly.test_assembly_recovery", route.modules)
+        self.assertFalse(set(route.modules).intersection(router.RELEASE_SMOKE_MODULES))
+
+        (self.root / "tests/contracts/test_codex_runner.py").unlink()
+        self.commit("remove the consumer")
+        self.write("boxes/worktree_occ/implementation.py", "updated implementation\n")
+        route = router.route_changes(self.root, self.git("rev-parse", "HEAD"))
+        self.assertEqual(route.tier, "release-full")
+        self.assertIn("configured test path missing", route.reason)
+
+    def test_core_paths_and_multi_box_changes(self):
+        cases = (
+            ("boxes/worktree_occ/engine.py", "boxes/fact_ledger/ledger.py"),
+            ("boxes/unmapped/engine.py",),
+            ("contracts/example.py",),
+            ("vocab/example.py",),
+            ("assembly/container.py",),
+            ("scripts/checks/docs_history.py",),
+            ("scripts/checks/baselines/example.baseline.json",),
+            ("doc-budgets.json",),
+            ("tests/contracts/test_new.py",),
+        )
+        for paths in cases:
+            with self.subTest(paths=paths):
+                for path in paths:
+                    self.write(path)
+                route = router.route_changes(self.root, self.base)
+                self.assertEqual(route.tier, "core-full")
+                self.assertEqual(route.history, paths[0].startswith("scripts/checks/"))
+                for path in paths:
+                    (self.root / path).unlink()
+
+    def test_release_inputs_override_core_routing(self):
+        self.write("doc-budgets.json")
+        for path in (
+            "assembly/build_release.py", "assembly/bbx_mcp.py", "assembly/runtime_hook.py",
+            "assembly/bbx_cli.py", "boxes/conductor/plugin.json", "boxes/conductor/rules/WORKFLOWS.md",
+            "boxes/security_guard/defaults.py", "scripts/publish-release.sh", "repo-layout.json",
+            "tests/assembly/_assembly_test_base.py", "tests/assembly/fixtures.py",
+            "tests/assembly/fake_codex_server.py", "tests/contracts/_occ_test_base.py",
+            "tests/contracts/_codex_runner_test_base.py", "tests/assembly/test_assembly_release.py",
+            "unmapped/content.txt",
+        ):
+            with self.subTest(path=path):
+                self.write(path)
+                self.assertEqual(router.route_changes(self.root, self.base).tier, "release-full")
+                (self.root / path).unlink()
+
+    def test_main_uses_origin_base_and_skips_an_origin_pointing_to_head(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        self.write("repo-layout.json")
+        previous = self.commit("release input")
+        self.write("docs/latest.md")
+        head = self.commit("docs only")
+
+        route = router.route_changes(self.root)
+        self.assertEqual((route.tier, route.base_sha), ("release-full", self.base))
+
+        self.git("update-ref", "refs/remotes/origin/main", head)
+        route = router.route_changes(self.root)
+        self.assertEqual((route.tier, route.base_sha, route.paths), ("docs-only", previous, ("docs/latest.md",)))
+
+    def test_merge_fallback_compares_first_parent(self):
+        self.git("checkout", "-qb", "feature")
+        self.write("repo-layout.json")
+        self.commit("feature release input")
+        self.git("checkout", "-q", "main")
+        self.write("docs/main-only.md")
+        parent = self.commit("main docs")
+        self.git("merge", "--no-ff", "--no-gpg-sign", "-qm", "land feature", "feature")
+
+        route = router.route_changes(self.root)
+        self.assertEqual((route.tier, route.base_sha, route.paths), ("release-full", parent, ("repo-layout.json",)))
+
+    def test_clean_explicit_base_and_unavailable_comparison(self):
+        explicit = router.route_changes(self.root, self.base)
+        self.assertEqual((explicit.tier, explicit.paths), ("docs-only", ()))
+        self.write("docs/pending.md")
+        for base in (None, "missing-commit"):
+            with self.subTest(base=base):
+                fallback = router.route_changes(self.root, base)
+                self.assertEqual((fallback.tier, fallback.paths), ("release-full", ("docs/pending.md",)))
+                self.assertIn("change collection failed", fallback.reason)
+                self.assertTrue(fallback.history)
+
+    def test_malformed_diff_output_is_rejected(self):
+        for output in (b"M\0missing_terminator", b"R100\0missing_destination\0", b"U\0conflict.py\0"):
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                list(router._diff_paths(output))
+
+    def test_dry_run_reports_reason_and_does_not_start_checks(self):
+        output = StringIO()
+        self.write("README.md", "Updated\n")
+        with patch.object(router, "ROOT", self.root), patch.object(router, "run_route") as run:
+            with redirect_stdout(output):
+                self.assertEqual(router.main(["--base-sha", self.base, "--dry-run"]), 0)
+        run.assert_not_called()
+        result = json.loads(output.getvalue())
+        self.assertEqual((result["tier"], result["paths"]), ("docs-only", ["README.md"]))
+        self.assertTrue(result["reason"])
+
+
+class RouteExecutionTests(unittest.TestCase):
+    def test_dispatches_each_tier_with_correct_runner_arguments(self):
+        modules = ("tests.contracts.test_codex_runner",)
+        cases = (
+            ("docs-only", (), None),
+            ("box-local", modules, list(modules)),
+            ("core-full", (), [
+                *router.TEST_DIRECTORIES, "--exclude-modules",
+                "tests.assembly.test_assembly_release,tests.assembly.test_assembly_publish_from_git,"
+                "tests.assembly.test_assembly_mcp_snapshot,tests.assembly.test_v10_assembly_smoke",
+            ]),
+            ("release-full", (), list(router.TEST_DIRECTORIES)),
+        )
+        root = Path(".")
+        for tier, selected, runner_args in cases:
+            with self.subTest(tier=tier), patch.object(router.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                route = router.Route(tier, "a" * 40, (), True, "test route", selected)
+                self.assertEqual(router.run_route(root, route), 0)
+                commands = [call.args[0][2:] for call in run.call_args_list]
+                expected = [["scripts/checks/check_docs_and_notes.py", "--mode", "history", "--base-sha", "a" * 40]]
+                if runner_args is not None:
+                    expected.append(["scripts/run_tests_parallel.py", *runner_args])
+                self.assertEqual(commands, expected)
+
+    def test_failed_history_fence_prevents_tests(self):
+        route = router.Route("release-full", "b" * 40, (), True, "test route")
+        with patch.object(router.subprocess, "run") as run:
+            run.return_value.returncode = 1
+            self.assertEqual(router.run_route(Path("."), route), 1)
+            run.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
