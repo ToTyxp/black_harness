@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import tomllib
 from unittest.mock import patch
 
@@ -38,7 +40,11 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
             }
 
         before = ledger_state()
-        out = query(repo, self.log_dir)
+        ro_script = self.snap_a / "bbx-observer/sidecars/bbx_observer/ro_query.py"
+        out = json.loads(subprocess.check_output(
+            [sys.executable, "-B", str(ro_script), "--repo", str(repo)],
+            cwd=self.tmp, env=self._env(), text=True, timeout=15,
+        ))
         self.assertEqual(ledger_state(), before)
         self.assertEqual(set(out), {"runs", "merges", "events"})
         self.assertEqual([row["run_id"] for row in out["runs"]], [run_id])
