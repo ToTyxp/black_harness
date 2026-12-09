@@ -175,6 +175,54 @@ class OccDeliveryMergeExam(OccTestBase):
         landed_lines = (child / shared).read_text().splitlines()
         self.assertEqual((landed_lines[0], landed_lines[-1]), ("s1", "s3"))
 
+    def test_shared_replay_restarts_when_text_conflict_hid_a_shared_path(self):
+        shared, hidden, blocker = "src/shared.txt", "src/hidden.txt", "src/blocker.txt"
+        lines = [f"base {index}\n" for index in range(12)]
+        for path in (shared, hidden, blocker):
+            (self.repo / path).write_text("".join(lines))
+        command(self.repo, "add", shared, hidden, blocker)
+        command(self.repo, "commit", "-m", "Shared paths base")
+        # The text conflict on blocker hides the shared edit by s2 and s4.
+        edits = {"s1": [(shared, 0)], "s2": [(hidden, -1)],
+                 "s3": [(shared, -1), (blocker, 0)], "s4": [(hidden, 0), (blocker, 0)]}
+
+        def worker(request):
+            sid = parsed_prompt(request)["slice_id"]
+            for path, index in edits[sid]:
+                modified = lines.copy()
+                modified[index] = f"{sid}\n"
+                self.commit_content(request, path, "".join(modified).encode())
+            return complete()
+
+        dependency_check = f"! grep -qx s1 {shared}"
+        commands = {"s1": f"! grep -qx s3 {shared}", "s2": dependency_check,
+                    "s3": f"test -f {shared}", "s4": f"test -f {hidden}"}
+        engine = WorktreeOccEngine(worker)
+        run = engine.batch_init(
+            self.repo, branch="feat/delivery", goal="Exam", run_id="batch",
+            slices=[{"slice_id": sid, "spec": {"intent": "Update a file", "verify_cmd": verify_cmd,
+                     "scope": {"allowed": ["src/**"]}}} for sid, verify_cmd in commands.items()],
+        )["run"]
+        for sid in commands:
+            result = engine.run_slice(self.repo, "batch", sid, auto_stage=True)
+            self.assertTrue(result["staged"], result)
+
+        receipt = engine.land_batch(self.repo, "batch", handoff=True)
+
+        self.assertTrue(receipt["partial"])
+        self.assertEqual(receipt["conflicted_slices"], ["s2", "s3"])
+        self.assertEqual(list(receipt["slice_heads"]), ["s1", "s4"])
+        self.assertEqual(receipt["shared_paths_merged"], [])
+        diagnostic = receipt["conflict_diagnostics"]["s2"]
+        self.assertEqual(diagnostic["code"], "SHARED_MERGE_VERIFY_FAILED")
+        self.assertEqual(diagnostic["verify"]["command"], dependency_check)
+        self.assertEqual(receipt["conflict_diagnostics"]["s3"]["verify"]["command"], commands["s1"])
+        child = Path(run["child_wt"])
+        self.assertEqual(receipt["landed_oid"], _git.head(child))
+        self.assertEqual((child / shared).read_text(), "s1\n" + "".join(lines[1:]))
+        self.assertEqual((child / hidden).read_text(), "s4\n" + "".join(lines[1:]))
+        self.assertEqual((child / blocker).read_text(), "s4\n" + "".join(lines[1:]))
+
     def test_automatic_merge_recovery_closes_partially_landed_run(self):
         def worker(request):
             self.commit(request)

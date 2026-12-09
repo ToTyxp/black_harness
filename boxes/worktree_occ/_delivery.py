@@ -338,7 +338,16 @@ def _shared_failure(repo, tip, commands):
     return None
 
 
-def _prepare(repo, run, current, *, handoff, replay_shared=None):
+def _prepare(repo, run, current, *, handoff):
+    replay_shared = set()
+    while True:
+        prepared, discovered = _prepare_pass(repo, run, current, handoff=handoff, replay_shared=replay_shared)
+        if prepared is not None:
+            return prepared
+        replay_shared.update(discovered)
+
+
+def _prepare_pass(repo, run, current, *, handoff, replay_shared):
     base = run["base_sha"]
     prior = run.get("partial_landed") or {}
     if not g.ancestor(repo, prior.get("landed_oid", base), current):
@@ -383,11 +392,14 @@ def _prepare(repo, run, current, *, handoff, replay_shared=None):
             continue
         overlapping = {path for path in paths if fold(path) in path_commands}
         candidate_shared = shared | overlapping
-        if replay_shared is not None:
+        if replay_shared:
+            # A text conflict can hide a shared path in the optimistic pass.
+            discovered = {fold(path) for path in overlapping} - replay_shared
+            if discovered:
+                return None, discovered
             # Check known shared paths from their first contributor, even before they overlap in replay.
-            verify_paths = replay_shared | candidate_shared
-            commands = _shared_commands(verify_paths, path_commands)
-            if {fold(path) for path in verify_paths}.intersection(map(fold, paths)):
+            commands = _shared_commands(replay_shared, path_commands)
+            if replay_shared.intersection(map(fold, paths)):
                 commands.add(cmd)
             if failure := _shared_failure(repo, candidate, commands):
                 conflicts.append(sid)
@@ -403,17 +415,17 @@ def _prepare(repo, run, current, *, handoff, replay_shared=None):
             path_commands.setdefault(fold(path), set()).add(cmd)
     partial = bool(pending or conflicts)
     advanced = tip != current
-    if advanced and shared and replay_shared is None:
+    if advanced and shared and not replay_shared:
         if failure := _shared_failure(repo, tip, _shared_commands(shared, path_commands)):
             if handoff:
-                return _prepare(repo, run, current, handoff=True, replay_shared=shared)
+                return None, {fold(path) for path in shared}
             result = failure["verify"]
             raise BbxError("land", failure["code"], f"{result['command']}: {result['reason']}\n{result['output_tail']}")
     return {"target_ref": run["target_ref"], "current_tip": current, "landed_oid": tip if advanced else None,
             "mode": "handoff" if handoff else "full", "commit_map": commit_map, "slice_heads": heads,
             "shared_paths_merged": sorted(shared), "partial": partial, "advanced": advanced,
             "pending_slices": pending, "conflicted_slices": conflicts, "staged_checks": checks,
-            **({"conflict_diagnostics": diagnostics} if diagnostics else {})}
+            **({"conflict_diagnostics": diagnostics} if diagnostics else {})}, None
 
 
 def prepared_ref(run):
