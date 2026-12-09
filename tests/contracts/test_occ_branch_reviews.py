@@ -174,6 +174,32 @@ class OccBranchReviewExam(OccTestBase):
             record = engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": aligned})
         return engine, child, record
 
+    def test_verify_checkout_discards_artifacts_and_rejects_changes_to_pinned_state(self):
+        engine, _, _ = self._reviewed_branch()
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            checkout = review.sandbox_cwd
+            checked = engine.verify_checkout(checkout, 'touch build-output && printf "%s\\n" "$PWD"')
+            self.assertTrue(checked["ok"], checked)
+            gate_checkout = Path(checked["output_tail"].strip())
+            self.assertNotEqual(gate_checkout, checkout)
+            self.assertFalse(gate_checkout.exists())
+            for gate, detail in (
+                ("git checkout --detach HEAD^", "pinned HEAD"),
+                ("git update-ref refs/heads/main HEAD", "pinned refs/heads/main"),
+                ("echo modified > base.txt", "tracked checkout or index"),
+                ("git rm --cached base.txt", "tracked checkout or index"),
+                ("git update-index --assume-unchanged base.txt && echo modified > base.txt",
+                 "tracked checkout or index"),
+            ):
+                with self.subTest(gate=gate):
+                    checked = engine.verify_checkout(checkout, gate)
+                    self.assertEqual((checked["ok"], checked["exit_code"], checked["reason"]),
+                                     (False, 1, "VERIFY_CHECKOUT_CHANGED"))
+                    self.assertIn(detail, checked["output_tail"])
+                    self.assertEqual((_git.head(checkout), _git.ref_oid(checkout, _git.MAIN_REF)),
+                                     (review.head_sha, review.main_base_sha))
+                    self.assertEqual(command(checkout, "status", "--porcelain").stdout, "")
+
     def test_clean_sync_merge_can_archive_a_gate_only_refresh(self):
         engine, child, first = self._reviewed_branch()
         self.assertFalse(first.gate_only_refresh)

@@ -376,6 +376,7 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
                 raise BbxError("review", "REVIEW_GATE_REQUIRED", "Standalone review requires --gate.", exit_code=2)
             _check_verifiers(rt, "review", review.sandbox_cwd, {"gate": gate})
             extra_protect = parse_string_list_option("--protect", args.protect) if args.protect is not None else []
+            protect = list(dict.fromkeys((*contract.protect, *extra_protect)))
             receipt = {
                 "repo_head_sha": review.head_sha,
                 "main_base_sha": review.main_base_sha,
@@ -387,14 +388,15 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
                 return {**receipt, "ok": False, "exit_code": exit_code, "reason": "REVIEW_GATE_FAILED",
                         "gate_result": dict(gate_result)}, exit_code
 
-            gate_only_refresh = review.zero_overlap_eligible and not focus
+            gate_only_refresh = (review.zero_overlap_eligible and not focus and not (plan and not contract.plan)
+                                 and set(extra_protect).issubset(contract.protect))
             if not gate_only_refresh:
                 prompt = {
                     "branch": review.branch,
                     "head_sha": review.head_sha,
                     "main_base_sha": review.main_base_sha,
                     "diff_stat": review.diff_stat,
-                    "protect": list(dict.fromkeys((*contract.protect, *extra_protect))),
+                    "protect": protect,
                     "gate": gate,
                     "gate_verified": {"ok": True, "command": gate, "exit_code": 0},
                     "base_refresh_only": review.base_refresh_only,

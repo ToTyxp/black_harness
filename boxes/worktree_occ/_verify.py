@@ -11,7 +11,7 @@ from threading import current_thread, main_thread
 from vocab import BbxError
 
 from . import _git as g
-from ._clones import check_tree
+from ._clones import check_tree, cow_sandbox_at
 
 _TIMEOUT = 300
 _TAIL = 8192
@@ -178,10 +178,30 @@ def verify(repo, oid, command):
 
 def verify_checkout(checkout: Path, command: str) -> dict:
     try:
-        with tempfile.TemporaryDirectory(prefix="bbx-verify-") as scratch:
-            return _run_check(checkout, command, Path(scratch).resolve())
+        head = g.head(checkout)
+        main = g.ref_oid(checkout, g.MAIN_REF)
+        with cow_sandbox_at(checkout, head, main) as gate_checkout:
+            result = _run_check(gate_checkout, command, gate_checkout.parent)
+            try:
+                _check_pinned_checkout(gate_checkout, head, main)
+            except (BbxError, ValueError) as exc:
+                result.update(ok=False, exit_code=result["exit_code"] or 1, reason="VERIFY_CHECKOUT_CHANGED",
+                              output_tail=f"{result['output_tail']}\n{exc}".lstrip("\n"))
+            return result
     except (BbxError, OSError, RuntimeError, ValueError) as exc:
         return _setup_failed(command, exc)
+
+
+def _check_pinned_checkout(checkout, head, main):
+    if (g.head(checkout) != head or g.git(checkout, "symbolic-ref", "-q", "HEAD", check=False).returncode == 0):
+        raise ValueError("Gate changed the pinned HEAD.")
+    if g.ref_oid(checkout, g.MAIN_REF) != main:
+        raise ValueError(f"Gate changed the pinned {g.MAIN_REF}.")
+    # Build outputs can stay in the disposable copy. Check tracked paths and the index.
+    if next(g._hidden_tracked(checkout), None) is not None or g.output(
+        checkout, "status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=none", "--no-renames",
+    ):
+        raise ValueError("Gate changed the tracked checkout or index.")
 
 
 def _setup_failed(command, exc):
