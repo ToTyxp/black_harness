@@ -1,5 +1,6 @@
 """Review pinning, freshness, and archival for delivery branch snapshots."""
 
+from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import sha256
@@ -225,13 +226,34 @@ class OccBranchReviewExam(OccTestBase):
         self.assertEqual(branch["review_status"], "FRESH")
         self.assertIs(branch["latest_review"]["gate_only_refresh"], True)
 
+        _, state = _git.repository(self.repo)
+        snapshot_path = _delivery._instance_path(state, review.target_ref)
+        snapshot_data = json.loads(snapshot_path.read_bytes())
+        # The rollback reader ignores extra snapshot keys and unpacks each review row.
+        LegacyReview = namedtuple("LegacyReview", (
+            "round", "contract_version", "reviewed_sha", "main_base_sha", "diff_stat",
+            "out_path", "verdict", "intent_aligned", "base_refresh_only",
+        ))
+        ordinary, refresh = (LegacyReview(**row) for row in snapshot_data["reviews"])
+        self.assertEqual((ordinary.round, ordinary.out_path), (first.round, first.out_path))
+        self.assertEqual((refresh.round, refresh.reviewed_sha, refresh.main_base_sha),
+                         (record.round, _git.head(child), _git.head(self.repo)))
+        evidence = snapshot_data["review_evidence"]
+        self.assertFalse(evidence[str(ordinary.round)]["gate_only_refresh"])
+        self.assertTrue(evidence[str(refresh.round)]["gate_only_refresh"])
+
+        del evidence[str(refresh.round)]
+        write_json(snapshot_path, snapshot_data)
+        command(self.repo, "commit", "--allow-empty", "-m", "Advance main without latest review evidence")
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            self.assertFalse(review.zero_overlap_eligible)
+
     def test_review_record_without_frozen_objective_evidence_cannot_refresh(self):
         engine, _, _ = self._reviewed_branch()
         _, state = _git.repository(self.repo)
         snapshot_path = _delivery._instance_path(state, "refs/heads/feat/delivery")
         snapshot_data = json.loads(snapshot_path.read_bytes())
-        del snapshot_data["reviews"][0]["gate_only_refresh"]
-        del snapshot_data["reviews"][0]["frozen_objective_reviewed"]
+        del snapshot_data["review_evidence"]
         write_json(snapshot_path, snapshot_data)
         self.assertEqual(engine.status(self.repo)["branches"][0]["review_status"], "FRESH")
         command(self.repo, "commit", "--allow-empty", "-m", "Advance main")
@@ -239,6 +261,21 @@ class OccBranchReviewExam(OccTestBase):
             self.assertTrue(review.base_refresh_only)
             self.assertFalse(review.zero_overlap_eligible)
             self.assertIsNone(review.last_passed_round)
+
+    def test_inline_review_evidence_survives_snapshot_rewrite(self):
+        _, _, first = self._reviewed_branch()
+        _, state = _git.repository(self.repo)
+        target = "refs/heads/feat/delivery"
+        snapshot_path = _delivery._instance_path(state, target)
+        snapshot_data = json.loads(snapshot_path.read_bytes())
+        snapshot_data["reviews"][0].update(snapshot_data.pop("review_evidence")[str(first.round)])
+        write_json(snapshot_path, snapshot_data)
+
+        snapshot = _delivery.load_branch_snapshot(state, target)
+        self.assertEqual(snapshot.reviews, (first,))
+        _delivery.save_branch_snapshot(state, snapshot)
+        self.assertNotIn("frozen_objective_reviewed", json.loads(snapshot_path.read_bytes())["reviews"][0])
+        self.assertEqual(_delivery.load_branch_snapshot(state, target), snapshot)
 
     def test_plan_refresh_requires_matching_digest_and_supports_legacy_records(self):
         engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
@@ -266,7 +303,7 @@ class OccBranchReviewExam(OccTestBase):
         _, state = _git.repository(self.repo)
         snapshot_path = _delivery._instance_path(state, "refs/heads/feat/delivery")
         snapshot_data = json.loads(snapshot_path.read_bytes())
-        del snapshot_data["reviews"][0]["plan_sha256"]
+        del snapshot_data["review_evidence"][str(record.round)]["plan_sha256"]
         write_json(snapshot_path, snapshot_data)
         with engine.open_branch_review(self.repo, "delivery") as review:
             self.assertTrue(review.base_refresh_only)

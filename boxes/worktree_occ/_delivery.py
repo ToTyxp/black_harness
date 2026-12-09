@@ -20,6 +20,9 @@ from ._state import directory, read_json, sync_directory, write_json
 from .hooks.rules import check_changes, fold, matches, scope_patterns
 
 
+_REVIEW_EVIDENCE_FIELDS = ("gate_only_refresh", "frozen_objective_reviewed", "plan_sha256")
+
+
 def child_ref(branch):
     if isinstance(branch, str) and "/" not in branch and branch.casefold() != "main" and branch != "HEAD":
         branch = f"feat/{branch}"
@@ -55,10 +58,19 @@ def _read_branch_snapshot(state, path):
                 or Path(identity).name != identity or identity in (".", "..") or "\0" in identity):
             raise ValueError("Invalid branch instance identity")
         contract = record.get("contract", {})
+        review_evidence = record.get("review_evidence", {})
+        reviews = []
+        for review in record.get("reviews", ()):
+            evidence = review_evidence.get(str(review["round"]), {})
+            # Accept snapshots that carry evidence inline until they are rewritten.
+            reviews.append(BranchReviewRecord(**{
+                **review,
+                **{field: evidence[field] for field in _REVIEW_EVIDENCE_FIELDS if field in evidence},
+            }))
         return BranchInstanceSnapshot(
             target, identity, record.get("contract_version", 1),
             BranchContract(**{**contract, "protect": tuple(scope_patterns(contract.get("protect", ())))}),
-            tuple(BranchReviewRecord(**review) for review in record.get("reviews", ())),
+            tuple(reviews),
             record.get("merged_verified_sha"),
         )
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
@@ -70,7 +82,13 @@ def load_branch_snapshot(state, target):
 
 
 def save_branch_snapshot(state, snapshot):
-    write_json(_instance_path(state, snapshot.target_ref, create=True), asdict(snapshot))
+    record = asdict(snapshot)
+    # Older readers unpack review rows directly and ignore extra snapshot keys.
+    record["review_evidence"] = {
+        str(review["round"]): {field: review.pop(field) for field in _REVIEW_EVIDENCE_FIELDS}
+        for review in record["reviews"]
+    }
+    write_json(_instance_path(state, snapshot.target_ref, create=True), record)
 
 
 def branch_snapshots(state):
