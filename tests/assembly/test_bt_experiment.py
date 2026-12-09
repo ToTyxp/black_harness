@@ -108,12 +108,15 @@ if command == "work":
              "child_wt": str(child), "results": []}
     if work_mode == "ok":
         file = "delivery.txt"
-        if repair_file := state.get("gate_repair_file"):
+        if repair_files := state.get("gate_repair_files"):
             if len(state["run_ids"]) > 1:
                 assert len(slices) == 1
                 sid = ids[0]
                 scope = slices[0]["spec"]["scope"]
-                if repair_file not in scope["allowed"] or repair_file in scope["protected"]:
+                repaired = state.setdefault("gate_repaired_files", [])
+                repair_file = next((path for path in repair_files if path in scope["allowed"]
+                                    and path not in scope["protected"] and path not in repaired), None)
+                if repair_file is None:
                     attempt = {"round_id": "r1", "state": "finished", "reason": "NO_COMMITS",
                                "ok": False, "full_commits": [], "clean": True, "pinned_oid": base}
                     run["slices"][sid] = {"ready": True, "head_sha": base, "rounds": [attempt],
@@ -121,6 +124,7 @@ if command == "work":
                     finish({**reply, "ok": False, "failed_slices": ids,
                             "results": [{**attempt, "slice_id": sid, "run_id": run_id}]}, 1)
                 file = repair_file
+                repaired.append(file)
         tip = commit(child, file, run_id)
         if state.get("expect_gate_repair") and len(state["run_ids"]) > 1 and len(ids) != 1:
             fixed, *unrelated = ids
@@ -242,7 +246,8 @@ if command in {"run", "reverify", "land-batch"}:
 if command == "review":
     assert args == ["--branch", "feat/spike"]
     tip, main = head(child), head(repo)
-    mode = state["reviews"].pop(0)
+    missing_repairs = set(state.get("gate_repair_files", [])) - set(state.get("gate_repaired_files", []))
+    mode = "gate" if missing_repairs else state["reviews"].pop(0)
     receipt = {"repo_head_sha": tip, "main_base_sha": main, "instance_id": "instance-1",
                "session_id": "review-session", "summary": "", "reason": "", "detail": "", "metrics": {}}
     if mode == "gate":
@@ -488,9 +493,8 @@ class BtExperimentTests(unittest.TestCase):
         slices = self.slices("delivery", "elsewhere")
         slices[0]["scope"]["protected"] = ["unrelated.txt"]
         slices[1]["scope"] = {"allowed": ["unrelated.txt"], "protected": ["delivery.txt"]}
-        outcome, calls, _ = self.experiment(slices=slices, reviews=["gate", "pass"],
-                                            protect=["README.md"], expect_gate_repair=True,
-                                            gate_repair_file="unrelated.txt")
+        outcome, calls, _ = self.experiment(slices=slices, protect=["README.md"], expect_gate_repair=True,
+                                            gate_repair_files=["unrelated.txt"])
         self.assertTrue(outcome["ok"], outcome)
         self.assertEqual(["work", "review", "work", "status", "work", "review"], [call[0] for call in calls])
         for original, call in zip(slices, (calls[2], calls[4])):
@@ -499,9 +503,26 @@ class BtExperimentTests(unittest.TestCase):
             self.assertEqual(original["scope"], repair["spec"]["scope"])
         self.assertEqual(outcome["run_ids"], [calls[0][4], calls[4][4]])
 
+    def test_unlocated_gate_failure_repairs_both_scopes_before_review(self):
+        slices = self.slices("delivery", "elsewhere")
+        slices[0]["scope"]["protected"] = ["unrelated.txt"]
+        slices[1]["scope"] = {"allowed": ["unrelated.txt"], "protected": ["delivery.txt"]}
+        outcome, calls, _ = self.experiment(slices=slices, expect_gate_repair=True,
+                                            gate_repair_files=["delivery.txt", "unrelated.txt"])
+        self.assertTrue(outcome["ok"], outcome)
+        self.assertEqual(["work", "review", "work", "work", "review"], [call[0] for call in calls])
+        self.assertEqual(0, outcome["issue_repairs"])
+        self.assertEqual(outcome["run_ids"], [call[4] for call in (calls[0], calls[2], calls[3])])
+        for original, call in zip(slices, calls[2:4]):
+            repair, = json.loads(call[-1])
+            self.assertEqual(original["slice_id"], repair["slice_id"])
+            self.assertEqual(original["scope"], repair["spec"]["scope"])
+            file, = original["scope"]["allowed"]
+            self.assertEqual(call[4], (self.child / file).read_text())
+
     def test_gate_hands_back_after_all_candidates_report_clean_no_commits(self):
         outcome, calls, _ = self.experiment(slices=self.slices("first", "second"),
-                                            reviews=["gate"], gate_repair_file="outside.txt")
+                                            gate_repair_files=["outside.txt"])
         self.assertEqual("REVIEW_GATE_FAILED", outcome["reason"])
         self.assertEqual(["work", "review", "work", "status", "work", "status"], [call[0] for call in calls])
         self.assertEqual(0, outcome["issue_repairs"])

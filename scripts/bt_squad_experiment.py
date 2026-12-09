@@ -613,10 +613,13 @@ class SquadExperiment:
                 raise Handoff("REVIEW_GATE_FAILED", "Gate repair limit reached", bbx=receipt.evidence())
             self.last_gate_failure = signature
             self.gate_repairs += 1
+            repaired = False
             for candidate in self.gate_repair_slices(gate):
                 status = self.repair("the failed branch gate", gate, [candidate], allow_no_commits=True)
                 if status is Status.RETRY:
-                    return status
+                    repaired = True
+            if repaired:
+                return Status.RETRY
             raise Handoff("REVIEW_GATE_FAILED", "No candidate slice committed a gate repair",
                           bbx=receipt.evidence())
 
