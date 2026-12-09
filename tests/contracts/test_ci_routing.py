@@ -75,66 +75,45 @@ class RoutingTests(unittest.TestCase):
         self.assertTrue(route.history)
         self.assertFalse(route.modules)
 
-    def test_box_local_includes_indirect_contract_and_assembly_consumers(self):
+    def test_execution_boxes_route_to_contracts_and_all_core_assembly_tests(self):
+        cases = (
+            ("worktree_occ", "_delivery.py", ("test_occ_verifier", "test_codex_runner")),
+            ("codex_runner", "runner.py", ("test_codex_runner",)),
+            ("security_guard", "host_guard.py", ("test_security_guard",)),
+        )
+        for box, _, _ in cases:
+            for name in router.BOX_TESTS[box][0]:
+                self.write(f"tests/contracts/{name}.py")
+        for name in router.CORE_ASSEMBLY:
+            self.write(f"tests/assembly/{name}.py")
+        base = self.commit("test consumers")
+
+        for box, filename, contracts in cases:
+            path = f"boxes/{box}/{filename}"
+            with self.subTest(path=path):
+                self.write(path)
+                route = router.route_changes(self.root, base)
+                (self.root / path).unlink()
+                self.assertEqual((route.tier, route.paths), ("box-local", (path,)))
+                for name in contracts:
+                    self.assertIn(f"tests.contracts.{name}", route.modules)
+                self.assertCountEqual(
+                    [module for module in route.modules if module.startswith("tests.assembly.")],
+                    [f"tests.assembly.{name}" for name in router.CORE_ASSEMBLY],
+                )
+
+    def test_box_local_with_missing_consumer_falls_back_to_release_full(self):
+        missing = "tests/contracts/test_codex_runner.py"
         for directory, names in zip(router.TEST_DIRECTORIES, router.BOX_TESTS["worktree_occ"]):
             for name in names:
-                self.write(f"{directory}/{name}.py")
-        self.commit("test consumers")
-        self.git("checkout", "-qb", "feature")
-        self.write("boxes/worktree_occ/_delivery.py")
-        self.commit("box implementation")
-
-        route = router.route_changes(self.root)
-        self.assertEqual(route.tier, "box-local")
-        self.assertIn("tests.contracts.test_occ_verifier", route.modules)
-        self.assertIn("tests.contracts.test_codex_runner", route.modules)
-        self.assertIn("tests.assembly.test_assembly_observer_ledger", route.modules)
-        self.assertIn("tests.assembly.test_assembly_recovery", route.modules)
-        self.assertIn("tests.assembly.test_bbx_mcp", route.modules)
-        self.assertFalse(set(route.modules).intersection(router.RELEASE_SMOKE_MODULES))
-
-        (self.root / "tests/contracts/test_codex_runner.py").unlink()
-        self.commit("remove the consumer")
+                path = f"{directory}/{name}.py"
+                if path != missing:
+                    self.write(path)
+        base = self.commit("test consumers with a missing contract test")
         self.write("boxes/worktree_occ/_delivery.py", "updated implementation\n")
-        route = router.route_changes(self.root, self.git("rev-parse", "HEAD"))
+        route = router.route_changes(self.root, base)
         self.assertEqual(route.tier, "release-full")
-        self.assertIn("configured test path missing", route.reason)
-
-    def test_security_guard_policy_change_includes_assembly_consumers(self):
-        for directory, names in zip(router.TEST_DIRECTORIES, router.BOX_TESTS["security_guard"]):
-            for name in names:
-                self.write(f"{directory}/{name}.py")
-        path = "boxes/security_guard/policy.py"
-        self.write(path)
-        self.commit("security guard and test consumers")
-        self.git("checkout", "-qb", "feature")
-        self.write(path, "updated policy\n")
-        self.commit("security guard policy change")
-
-        route = router.route_changes(self.root)
-
-        self.assertEqual((route.tier, route.paths), ("box-local", (path,)))
-        self.assertIn("tests.assembly.test_assembly_batch_smoke", route.modules)
-        self.assertIn("tests.assembly.test_assembly_blocked_recovery", route.modules)
-        self.assertIn("tests.assembly.test_assembly_branch_review", route.modules)
-        self.assertIn("tests.assembly.test_assembly_observer_ledger", route.modules)
-
-    def test_codex_runner_home_change_includes_assembly_consumers(self):
-        for directory, names in zip(router.TEST_DIRECTORIES, router.BOX_TESTS["codex_runner"]):
-            for name in names:
-                self.write(f"{directory}/{name}.py")
-        path = "boxes/codex_runner/home.py"
-        self.write(path)
-        self.commit("codex runner home and test consumers")
-        self.git("checkout", "-qb", "feature")
-        self.write(path, "updated home\n")
-        self.commit("codex runner home change")
-
-        route = router.route_changes(self.root)
-
-        self.assertEqual((route.tier, route.paths), ("box-local", (path,)))
-        self.assertIn("tests.assembly.test_assembly_handoff", route.modules)
-        self.assertIn("tests.assembly.test_assembly_observer_ledger", route.modules)
+        self.assertEqual(route.reason, f"configured test path missing {missing!r}")
 
     def test_core_paths_and_multi_box_changes(self):
         cases = (
@@ -318,6 +297,17 @@ class RoutingTests(unittest.TestCase):
 
 
 class RouteExecutionTests(unittest.TestCase):
+    def test_core_assembly_matches_existing_non_release_test_modules(self):
+        modules = {
+            f"tests.assembly.{path.stem}"
+            for path in (router.ROOT / "tests/assembly").glob("test_*.py")
+            if path.is_file()
+        }
+        self.assertCountEqual(
+            [f"tests.assembly.{name}" for name in router.CORE_ASSEMBLY],
+            modules.difference(router.RELEASE_SMOKE_MODULES),
+        )
+
     def test_snapshot_without_git_runs_all_tests_without_history(self):
         with tempfile.TemporaryDirectory() as snapshot:
             root = Path(snapshot)

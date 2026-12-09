@@ -44,7 +44,8 @@ HISTORY_FILES = {"AGENTS.md", "README.md", "scripts/checks/docs_history.py"}
 HISTORY_PREFIXES = (*DOC_PREFIXES, "scripts/checks/baselines/")
 CORE_FILES = {"Makefile", "doc-budgets.json"}
 CORE_PREFIXES = ("vocab/", "contracts/", "assembly/", "scripts/", "tests/")
-OCC_ASSEMBLY = (
+# Execution boxes share all assembly tests outside the release smoke suite.
+CORE_ASSEMBLY = (
     "test_assembly_batch_smoke", "test_assembly_blocked_recovery", "test_assembly_branch_delivery",
     "test_assembly_branch_protection", "test_assembly_branch_review", "test_assembly_handoff",
     "test_assembly_hooks_and_observer", "test_assembly_observer_ledger", "test_assembly_recovery", "test_bbx_mcp",
@@ -59,21 +60,15 @@ BOX_TESTS = {
             "test_occ_rebase_target", "test_occ_recovery", "test_occ_reverify", "test_occ_stage_recovery",
             "test_occ_verifier", "test_codex_runner",
         ),
-        OCC_ASSEMBLY,
+        CORE_ASSEMBLY,
     ),
     "codex_runner": (
         ("test_codex_runner", "test_codex_runner_catalog", "test_codex_runner_deadlines", "test_codex_runner_turns"),
-        (
-            "test_assembly_batch_smoke", "test_assembly_handoff",
-            "test_assembly_hooks_and_observer", "test_assembly_observer_ledger", "test_assembly_recovery",
-        ),
+        CORE_ASSEMBLY,
     ),
     "security_guard": (
         ("test_security_guard", "test_cleanroom_fences", "test_occ_rebase_recast", "test_occ_rebase_target"),
-        (
-            "test_assembly_batch_smoke", "test_assembly_blocked_recovery", "test_assembly_branch_protection",
-            "test_assembly_branch_review", "test_assembly_hooks_and_observer", "test_assembly_observer_ledger",
-        ),
+        CORE_ASSEMBLY,
     ),
     "fact_ledger": (
         ("test_fact_ledger",),
