@@ -211,7 +211,7 @@ class OccRecoveryExam(OccTestBase):
 
     def test_work_retry_blocks_on_recovery_error_until_recast(self):
         for run_id, session_id in (("bound", "interrupted-session"), ("unbound", None),
-                                   ("legacy", "old-session")):
+                                   ("legacy-bound", "old-session"), ("legacy-unbound", None)):
             with self.subTest(run_id=run_id):
                 requests = []
 
@@ -232,23 +232,35 @@ class OccRecoveryExam(OccTestBase):
                     with self.assertRaises(BbxError) as caught:
                         engine.reverify_slice(self.repo, run_id, "timeout")
                     self.assertEqual(caught.exception.code, "NO_COMPLETED_CANDIDATE")
-                for _ in range(2):
+                def assert_denied():
                     denied = self.work_timeout(engine, run_id)
                     self.assertFalse(denied["ok"], denied)
                     row = denied["results"][0]
                     self.assertEqual((row["phase"], row["reason"]), ("audit", "GIT_FENCE_DENY"))
                     self.assertFalse(row["fence_ok"])
-                self.assertEqual(len(requests), 1)
+                    self.assertEqual(len(requests), 1)
+
+                for _ in range(2):
+                    assert_denied()
                 first, = engine.status(self.repo, run_id)["run"]["slices"]["timeout"]["rounds"]
                 self.assertEqual(first["state"], "finished")
                 self.assertEqual(first["recovery_error"]["code"], "GIT_FENCE_DENY")
 
                 engine.recast_slice(self.repo, run_id, "timeout")
-                if run_id == "legacy":
+                if run_id.startswith("legacy-"):
                     _, state = _git.repository(self.repo)
                     ledger = state.run(run_id)
                     del ledger["slices"]["timeout"]["recast_after_round_id"]
                     state.save_run(ledger)
+                if run_id == "legacy-unbound":
+                    wt = Path(requests[0].cwd)
+                    scratch = wt / "src/scratch.txt"
+                    scratch.touch()
+                    assert_denied()
+                    scratch.unlink()
+                    _git.git(wt, "commit", "--allow-empty", "-qm", "Move HEAD past the recast base")
+                    assert_denied()
+                    _git.git(wt, "reset", "--soft", self.base)
                 rebuilt = self.work_timeout(engine, run_id)
                 self.assertTrue(rebuilt["ok"], rebuilt)
                 self.assertEqual(len(requests), 2)

@@ -198,6 +198,20 @@ class SliceRounds:
         self.worker_turn = worker_turn
         self.fence = fence
 
+    def _clean_legacy_recast(self, run, item):
+        base = slice_base(run, item)
+        if ("recast_after_round_id" in item or not item.get("recasts")
+                or item["session_id"] or item["head_sha"] != base):
+            return False
+        wt = Path(item["wt_real"])
+        run_id, sid = run["run_id"], item["slice_id"]
+        clones.inspect_worker(wt, run_id, sid, self.fence)
+        branch = f"refs/heads/work/{run_id}/{sid}"
+        # A rebuilt worker has no round binding until its first dispatch.
+        return (g.git(wt, "config", "--local", "--get", "bbx.roundId", check=False).returncode == 1
+                and g.line(wt, "symbolic-ref", "--no-recurse", "-q", "HEAD", check=False) == branch
+                and g.head(wt) == base and g.clean(wt, expected=base, worker=True))
+
     def _start(self, repo, state, run_id, sid, expect_round, continuation, reverify, *, resume, fresh,
                work_retry=False):
         with state.run_lock(run_id):
@@ -229,7 +243,7 @@ class SliceRounds:
             # Older recast records clear the session without recording the round boundary.
             if (work_retry and previous and previous["round_id"] != item.get("recast_after_round_id")
                     and _round_session(previous) == item["session_id"]):
-                if error := previous.get("recovery_error"):
+                if (error := previous.get("recovery_error")) and not self._clean_legacy_recast(run, item):
                     raise BbxError(error["phase"], error["code"], error["error"], details={
                         "round_id": previous["round_id"], "fence_ok": False, "recovery_error": error,
                     })
