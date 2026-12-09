@@ -20,7 +20,7 @@ flowchart LR
 ```mermaid
 flowchart TB
   L1["Layer 1 · main 主仓 ↔ 主控 AGY<br/>规划 · 1 轮原地小改/显式直改 · 并发派队长 · 信任收口与 merge-main (force_ask)"]
-  L2["Layer 2 · child_wt (每个 feat/&lt;slug&gt;) ↔ 分支队长 bbx-squad-lead<br/>探路 · 多波派工与恢复 · 薄接线 · git merge main · 收口审查"]
+  L2["Layer 2 · child_wt (每个 feat/&lt;slug&gt;) ↔ 分支队长 bbx-squad-lead<br/>探路 · 多波派工与恢复 · 整合 · git merge main · 收口审查"]
   L3["Layer 3 · 切片工作树 wt-&lt;slice_id&gt; ↔ Codex 工兵<br/>隔离实现与聚焦 verify_cmd"]
   L1 -->|"bbx branch → 分支锁"| L2
   L2 -->|"bbx work（继承分支契约与待修报告）"| L3
@@ -46,15 +46,17 @@ flowchart TB
 
 ## 3. 运行时入口、乐观派工与只读观测
 
-`bbx-runtime` 的 [CLI 契约](../contracts/cli_contract.py) 10.3 定义 12 个子命令。无状态 Stdio MCP 桥 [bbx-mcp](../assembly/bbx_mcp.py) 派生 10 个工具，对应 `branch`、`work`、`review`、`exec`、`merge-main`、`status` 与恢复命令 `run`、`land-batch`、`update-spec`、`reverify`。`recast` 与 `gc` 仅经 CLI 暴露。
+`bbx-runtime` 的 [CLI 契约](../contracts/cli_contract.py) 10.3 定义 12 个子命令。[无状态 Stdio MCP 桥](../assembly/bbx_mcp.py) 据此派生 10 个工具。`recast` 与 `gc` 仅经 CLI 暴露。
 
-交付按 `branch → work → review → merge-main` 推进。主控用 `bbx branch` 在共享 Git 目录的 `.git/bbx/instances/` 按分支冻结单文件快照，写入 `instance_id`、`contract_version`、`protect`、一手 `plan` 或 `goal`、`gate` 与可选会话目录。契约变化递增版本，同名实例重建轮换 ID。队长常规派工只传 `repo`、`branch`、`verify_cmd`。并行切片声明互斥写入范围。工兵继承一手计划与同实例、同契约版本最新的阻断报告路径，通过冻结验测后落票，全部通过后合流。孤立调用保留显式参数回退。
+交付按 `branch → work → review → merge-main` 推进。`bbx branch` 在共享 Git 目录的 `.git/bbx/instances/` 冻结分支快照，记录 `instance_id`、`contract_version`、`protect`、`plan` 或 `goal`、`gate` 与可选会话目录。契约变化递增版本，实例重建轮换 ID。单片派工常用 `repo`、`branch`、`verify_cmd` 三键。并行切片可在各自写入范围内对顺序无关的共享枢纽分区修改。工兵继承一手计划和同实例、同版本的最新阻断报告路径。宿主在干净临时检出中执行冻结验测，通过后落票。孤立调用保留显式参数回退。
 
-队长常规送审只传 `repo`、`branch`。`bbx review` 校验已登记的 `child_wt` 干净，在策略锁内定格 `HEAD` 与 `refs/heads/main`，创建 CoW 副本并取三点差异。总装绑定同发布快照的审查模板与 Schema，OCC 将结构化报告只读归档到工作树外，按实例校验并追加审查记录。仅主干漂移时重审基准，修复轮次维持原值。合入按实例封存或清理快照。
+OCC 在批次锁内、策略锁外用 `merge-tree` 重放切片。共享路径验测按 `verify_cmd` 去重，在最终候选树的干净检出中各跑一次。失败时完整合流阻断引用推进，`handoff` 逐片重放验测并报告冲突。即使有失败片，`work` 也尝试先合入兼容的已落票切片到 `child_wt`。同批重试先恢复 `pending_landing` 再派工。
 
-合流冲突用 `bbx land-batch --handoff` 交队长在已登记的 `child_wt` 修薄接线。语义冲突用 `bbx run <repo> <run_id> <slice_id> --rebase-target --auto-stage` 交原切片修正并复验。各并行分支交卷后，队长用 `git merge main` 同步分叉分支，保留 `landed_oid` 祖先链与 `gc` 回收依据。
+队长在已登记的 `child_wt` 按 `handoff` 回执整合，切片语义冲突可用 `bbx run <repo> <run_id> <slice_id> --rebase-target --auto-stage` 交原切片修正并复验。
 
-编排层用 `bbx exec` 的 `readonly` 模式探路与核验计划，用 `cow` 模式在提交快照中隔离排障。`child_wt` 内先提交待验改动，再以 CoW 回执的 `repo_head_sha` 核对受验提交。常驻宪章、队长规程、按需命令手册和计划核验技能各自维护职责，工兵和审查器原生加载工作树根 `AGENTS.md`。`bbx status <repo>` 的 `branches` 列出活跃分支的 `plan`、`goal`、`gate` 和 `protect`，并按契约版本、受审 HEAD 与主干基准计算审查新鲜度。观测面板从 `bbx status --pool` 轮询脱敏回合指标，经 `ro_query.py` 无锁只读展示批次、合流与事件。仓外工具无锁只读消费追加事实账本与 Git 元数据。
+队长常规送审只传 `repo`、`branch`。`bbx review` 校验已登记的 `child_wt` 干净，在策略锁内定格 `HEAD` 与 `refs/heads/main`，创建 CoW 副本并取三点差异。总装绑定同发布快照的审查模板与 Schema，OCC 将结构化报告只读归档到工作树外，按实例校验并追加审查记录。仅主干漂移时重审基准，修复轮次维持原值。各并行分支交卷后，队长用 `git merge main` 同步分叉分支，保留 `landed_oid` 祖先链与 `gc` 回收依据。合入按实例封存或清理快照。
+
+`bbx exec` 用 `readonly` 探路与核验计划，用 `cow` 对已提交快照隔离排障，以 `repo_head_sha` 核对受验提交。工兵与审查器加载工作树根 `AGENTS.md`。`bbx status` 列出活跃分支契约，并按契约版本、受审 HEAD 与主干基准计算审查新鲜度。观测面板通过 `bbx status --pool` 和 `ro_query.py` 只读展示脱敏指标与账本。仓外工具无锁只读消费追加事实账本与 Git 元数据。
 
 ## 4. 全局架构红线
 

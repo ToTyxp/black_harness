@@ -89,7 +89,9 @@ class ConductorTests(unittest.TestCase):
     def test_workflow_cli_examples_parse_for_all_subcommands(self):
         examples = set()
         exec_modes = set()
-        for name in ("rules/WORKFLOWS.md", "skills/bbx-plan-max/SKILL.md"):
+        squad_examples = []
+        squad_path = "agents/bbx-squad-lead.md"
+        for name in ("rules/WORKFLOWS.md", "skills/bbx-plan-max/SKILL.md", squad_path):
             for line in self._read(name).splitlines():
                 if not line.startswith(RUNTIME + " "):
                     continue
@@ -99,12 +101,17 @@ class ConductorTests(unittest.TestCase):
                     self.assertIsNotNone(options)
                     self.assertIsNone(validate_bbx_subcommand_options(command, options, positionals=positionals))
                     examples.add(command)
+                    if name == squad_path:
+                        self.assertEqual(command, "work")
+                        squad_examples.append(json.loads(options["--slices"]))
                     if command == "exec":
                         exec_modes.add((options["--sandbox"], options.get("--instructions", "").split("/")[-1]))
                         self.assertNotIn("--schema", options)
         self.assertEqual(len(examples), 12)
         self.assertEqual(examples, set(BBX_SUBCOMMANDS))
         self.assertEqual(exec_modes, {("cow", ""), ("readonly", ""), ("readonly", "PLAN_AUDIT_PROMPT.md")})
+        self.assertEqual(len(squad_examples), 1)
+        self.assertGreaterEqual(len(squad_examples[0]), 2)
 
     def test_workflow_mcp_entries_and_minimal_squad_examples_match_contract(self):
         workflows = self._read("rules/WORKFLOWS.md")
@@ -113,10 +120,9 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(len(rows), 10)
 
         squad = self._read("agents/bbx-squad-lead.md")
-        work, review = [
-            json.loads(block, object_pairs_hook=self._json_object)
-            for block in re.findall(r"```json\n(.*?)\n```", squad, re.S)
-        ]
+        blocks = re.findall(r"```json\n(.*?)\n```", squad, re.S)
+        self.assertEqual(len(blocks), 2)
+        work, review = [json.loads(block, object_pairs_hook=self._json_object) for block in blocks]
         self.assertEqual(work.keys(), {"repo", "branch", "verify_cmd"})
         self.assertEqual(review.keys(), {"repo", "branch"})
         repo = review["repo"]
@@ -151,8 +157,8 @@ class ConductorTests(unittest.TestCase):
         skill = self._read("skills/bbx-plan-max/SKILL.md")
 
         for anchor in ("Proceed", "LEARNINGS.md", "invoke_subagent", "原地小改最多 1 轮返工", BRANCH_LOCK,
-                       "无详案、多波次依赖演进或复杂跨片薄接线恢复选 `inherit`",
-                       "清晰并行分支选 `flash`，与底层代码复杂度无关", "(WORKFLOWS.md#pr-审阅摘要)"):
+                       "无详案、多波次依赖演进或高耦合且需要大量跨片整合的分支选 `inherit`",
+                       "常规或并行边界清晰的分支选 `flash`", "(WORKFLOWS.md#pr-审阅摘要)"):
             self.assertIn(anchor, gemini)
         self.assertRegex(gemini, r"主控的 `update-spec`[^。\n]*`ask`")
         self.assertRegex(gemini, r"`merge-main`[^。\n]*`git push`[^。\n]*`gc --apply`[^。\n]*`force_ask`")
@@ -181,9 +187,29 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("按 [GEMINI.md](../../rules/GEMINI.md) 与 [WORKFLOWS.md](../../rules/WORKFLOWS.md) 进入执行", skill)
 
         self.assertNotIn(RUNTIME, gemini)
-        self.assertNotIn(RUNTIME, squad)
         self.assertIn(RUNTIME, workflows)
         self.assertNotRegex(skill, r"SUBAGENT_LOCK|bbx_work|bbx_review|merge-main|force_ask")
+
+    def test_planning_and_slice_execution_keep_distinct_guidance(self):
+        gemini = self._read("rules/GEMINI.md")
+        squad = self._read("agents/bbx-squad-lead.md")
+        workflows = self._read("rules/WORKFLOWS.md")
+
+        planning = gemini.split("## 规划与用户决策\n", 1)[1].split("\n## ", 1)[0]
+        entries = [line for line in planning.splitlines() if "Map-Reduce" in line]
+        self.assertEqual(len(entries), 1)
+        self.assertRegex(entries[0], r"^- .*Amdahl.*70%.*3 个文件.*N=1.*Min-Cut.*2–4.*签到表型.*唯一键")
+
+        dispatch = squad.split("## 3. 多波次派工与自治恢复\n", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual(re.findall(r"^\d\. \*\*([\w-]+) ", dispatch, re.M),
+                         ["Amdahl", "Min-Cut", "LPT", "Reduce"])
+        self.assertRegex(dispatch, r"LPT[^\n]*`slices\[0\]`[^\n]*1\.5 秒")
+        self.assertRegex(dispatch, r"Reduce 整合[^\n]*`conflicted_slices`[^\n]*`flash`[^\n]*`inherit`[^\n]*`protect`")
+        self.assertRegex(squad, r"`prior_review` 中跨盒或跨栈的 P1 默认按盒或栈并行拆片修复")
+        self.assertNotRegex(gemini + workflows, r"\bLPT\b|slices\[0\]|Reduce 整合")
+        self.assertNotRegex(workflows, r"\bAmdahl\b|\bMin-Cut\b|分支选 `(?:inherit|flash)`")
+        self.assertIn("(GEMINI.md#动码与交付)", workflows)
+        self.assertRegex(dispatch, rf"(?m)^```text\n{re.escape(RUNTIME)} work [^\n]+ --slices '\[.*\]'\n```$")
 
     def test_branch_review_schema_is_strict(self):
         schema = json.loads(self._read(f"prompts/{REVIEW_SCHEMA}"), object_pairs_hook=self._json_object)

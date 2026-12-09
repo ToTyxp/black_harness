@@ -28,7 +28,7 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx branch <repo> --branch feat/<slug> --plan <plan_file> --gate "<gate_cmd>" --protect '["AGENTS.md","docs/architecture.md","tests/contracts/**"]'
 ```
 
-随后主控按编排复杂度选模（无详案、多波次依赖演进或复杂跨片薄接线恢复选 `inherit`；其余主控已给详案的单波次或清晰并行分支选 `flash`，与底层代码复杂度无关），首行仅传分支锁唤起队长，禁止重抄计划正文或 `AGENTS.md` 规则，禁止下达「直到 `PASS`」的无上限返工指令：
+随后主控按 [GEMINI.md 的动码与交付规则](GEMINI.md#动码与交付) 选模，首行仅传分支锁唤起队长，禁止重抄计划正文或 `AGENTS.md` 规则，禁止下达「直到 `PASS`」的无上限返工指令。
 
 ```text
 [SUBAGENT_LOCK role=squad_lead branch=feat/<slug> repo=<repo_real> protect=<csv>]
@@ -39,9 +39,11 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 `bbx_work` 自动从分支快照读取 `plan`（或 `goal`）、`protect`、`agy_session_dir` 以及审查打回（`ISSUES_FOUND`）后的最新 `prior_review` 报告路径（批次 `protect`、快照 `protect` 与每片的 `scope.protected` 自动取并集，零拷贝共享 `brain/` 一手原件）。
 
 - **N=1 单任务**。分支已通过 `bbx_branch` 初始化时，仅传 `repo`、`branch` 和聚焦离线 `verify_cmd`（3 键），默认省略 `intent`；可用 `allow` 收窄写入范围，通过仓库相对路径 `context_refs` 指向接口与测试（严禁传宿主 `brain/` 或绝对路径）。
-- **N>1 并行切片**。MCP 用扁平 `slices` 数组（CLI 脚本亦可用 `--slices-file`），按互不重叠的写入范围填写 `slice_id`、`scope.allowed` 与按需的模块边界短注 `intent`、`context_refs`。切片缺省的 `verify_cmd` 自动继承顶层值。
+- **N>1 并行切片**。MCP 用扁平 `slices` 数组，填写 `slice_id`、`scope.allowed` 与按需的分工短注 `intent`、`context_refs`。共享签到表型枢纽时在各片的 `scope.allowed` 声明该路径，并按 [队长拆片规程](../agents/bbx-squad-lead.md#3-多波次派工与自治恢复) 分配独立区块。切片缺省的 `verify_cmd` 自动继承顶层值。队长使用规程中的内联 CLI 示例回退，CLI 脚本可用 `--slices-file`。
 
 多波次派工共用同一个 `feat/<slug>`，本波合流后从新 HEAD 派下一波，中途禁止 `merge-main`。切片 `verify_cmd` 在不含 `.git`、`.git/info/exclude` 与未追踪本地配置的干净临时检出副本执行，所有来源的 `verify_cmd` 与 `gate` 均经同源静态校验。
+
+`work` 用 `merge-tree` 重放已落票切片。合流涉及共享路径时，先在最终候选树对相关切片去重后的每条 `verify_cmd` 各跑一次。共享验测失败时，`handoff` 逐片重放以隔离写偏斜，将失败片列入 `conflicted_slices` 并附 `SHARED_MERGE_VERIFY_FAILED` 诊断。文本冲突也列入 `conflicted_slices`。`work` 在仍有 `failed_slices` 时也尝试先把兼容的已落票切片合入 `child_wt`，部分合流见 `handoff.partial`。用原 `run_id` 重试 `work` 时先恢复可能中断的 `pending_landing`，再派尚未落票的切片。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx work <repo> --branch feat/<slug> --verify-cmd "<verify_cmd>"
@@ -95,7 +97,7 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 `bbx_status` 不传 `run_id` 时返回活跃分支快照审查状态、近期批次与合入摘要（常规冷启动无需空跑 `bbx_status`）；传 `pool=true` 查热池，`probe=true` 跑健康探测，`stats=true` 查近期统计。
 
 - **`bbx_run`**：`continue=true` 恢复绑定会话，可传 `findings` 并设 `auto_stage=true`；切片语义冲突用 `rebase_target=true` 交回原热会话修正。
-- **`bbx_land_batch`**：设置 `handoff=true` 在已登记 `child_wt` 修薄接线（最多 1 轮返工）。
+- **`bbx_land_batch`**。设置 `handoff=true` 先合入兼容切片并返回 `pending_slices` 和 `conflicted_slices`，后续整合按队长规程执行。完整合流模式遇到共享验测失败时阻断目标引用推进。
 - **`bbx_update_spec`**：提交最小规约补丁（保留全部锁内保护项；主控调用走 `ask`）。
 - **`bbx_reverify`**：候选提交未变且仅修正 `verify_cmd` 或清理脏树时直接复验落票。
 - **`recast` / `gc`（CLI 专用）**：越界历史或损坏元数据用 `recast` 重铸；`gc` 查看可回收工作树、引用与已封存分支快照，仅主控可用 `gc --apply`（`force_ask`）执行清理。
