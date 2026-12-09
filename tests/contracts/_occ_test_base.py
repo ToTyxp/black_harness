@@ -64,23 +64,22 @@ class OccTestBase(unittest.TestCase):
                      "context_refs": ["base.txt"]}} for sid in sids],
         )["run"]
 
-    def commit(self, request, *, destination=None):
-        payload = parsed_prompt(request)
-        sid = payload["slice_id"]
-        wt = Path(request.cwd)
-        path = destination or f"src/{sid}.txt"
-        (wt / path).write_text(f"{sid}\n", encoding="utf-8")
-        step = wt / ".task-tmp" / "bbx-step-git"
-        subprocess.run([step, "add", "--", path], env=_git.git_env(), check=True, capture_output=True)
-        subprocess.run([step, "commit", "-m", message(sid)], env=_git.git_env(), check=True, capture_output=True)
-        return command(wt, "rev-parse", "HEAD").stdout.strip()
+    def commit(self, request, *, destination=None, use_step_git=False):
+        sid = parsed_prompt(request)["slice_id"]
+        self.commit_content(request, destination or f"src/{sid}.txt", f"{sid}\n".encode(),
+                            use_step_git=use_step_git)
 
-    def commit_content(self, request, path, content):
+    def commit_content(self, request, path, content, *, use_step_git=False):
+        sid = parsed_prompt(request)["slice_id"]
         wt = Path(request.cwd)
         (wt / path).write_bytes(content)
-        command(wt, "add", "--", path)
-        command(wt, "commit", "-m", message(parsed_prompt(request)["slice_id"]))
-        return _git.head(wt)
+        if use_step_git:
+            step = wt / ".task-tmp" / "bbx-step-git"
+            subprocess.run([step, "add", "--", path], env=_git.git_env(), check=True, capture_output=True)
+            subprocess.run([step, "commit", "-m", message(sid)], env=_git.git_env(), check=True, capture_output=True)
+        else:
+            command(wt, "add", "--", path)
+            command(wt, "commit", "-m", message(sid))
 
     def verify_output(self, checkout, writable, frozen, log):
         self.assertTrue((checkout / "base.txt").is_file())
