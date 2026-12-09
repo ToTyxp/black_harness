@@ -81,20 +81,21 @@ class RoutingTests(unittest.TestCase):
                 self.write(f"{directory}/{name}.py")
         self.commit("test consumers")
         self.git("checkout", "-qb", "feature")
-        self.write("boxes/worktree_occ/implementation.py")
+        self.write("boxes/worktree_occ/_delivery.py")
         self.commit("box implementation")
 
         route = router.route_changes(self.root)
         self.assertEqual(route.tier, "box-local")
         self.assertIn("tests.contracts.test_occ_verifier", route.modules)
         self.assertIn("tests.contracts.test_codex_runner", route.modules)
+        self.assertIn("tests.assembly.test_assembly_observer_ledger", route.modules)
         self.assertIn("tests.assembly.test_assembly_recovery", route.modules)
         self.assertIn("tests.assembly.test_bbx_mcp", route.modules)
         self.assertFalse(set(route.modules).intersection(router.RELEASE_SMOKE_MODULES))
 
         (self.root / "tests/contracts/test_codex_runner.py").unlink()
         self.commit("remove the consumer")
-        self.write("boxes/worktree_occ/implementation.py", "updated implementation\n")
+        self.write("boxes/worktree_occ/_delivery.py", "updated implementation\n")
         route = router.route_changes(self.root, self.git("rev-parse", "HEAD"))
         self.assertEqual(route.tier, "release-full")
         self.assertIn("configured test path missing", route.reason)
@@ -151,6 +152,10 @@ class RoutingTests(unittest.TestCase):
         route = router.route_changes(self.root)
         self.assertEqual((route.tier, route.base_sha, route.paths), ("docs-only", previous, ("docs/latest.md",)))
 
+        self.git("branch", "-m", "feature")
+        route = router.route_changes(self.root)
+        self.assertEqual((route.tier, route.base_sha), ("release-full", previous))
+
     def test_merge_fallback_compares_first_parent(self):
         self.git("checkout", "-qb", "feature")
         self.write("repo-layout.json")
@@ -173,30 +178,35 @@ class RoutingTests(unittest.TestCase):
         base = self.commit("archive note")
         self.git("branch", "-m", "feature")
         self.git("update-ref", "refs/remotes/origin/main", base)
-        self.write("README.md", "Intervening change\n")
-        parent = self.commit("update readme")
         self.write(archive, "Modified archive\n")
         self.commit("edit archived note")
+        self.write("docs/latest.md")
+        self.commit("add latest docs")
 
-        for expected_base in (base, parent):
-            with self.subTest(base=expected_base):
-                route = router.route_changes(self.root)
-                self.assertEqual((route.tier, route.base_sha), ("release-full", expected_base))
-                self.assertIn(archive, route.paths)
-                self.assertTrue(route.history)
-                output = StringIO()
-                with redirect_stdout(output):
-                    self.assertEqual(check_docs_and_notes.main([
-                        "--root", str(self.root), "--mode", "history", "--base-sha", route.base_sha,
-                    ]), 1)
-                self.assertIn("existing archive entry was changed or removed", output.getvalue())
-            self.git("update-ref", "-d", "refs/remotes/origin/main")
+        route = router.route_changes(self.root)
+        self.assertEqual((route.tier, route.base_sha), ("release-full", base))
+        self.assertIn(archive, route.paths)
+        self.assertTrue(route.history)
+
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        with self.assertRaisesRegex(ValueError, "pass a valid --base-sha"):
+            router.route_changes(self.root)
+
+        route = router.route_changes(self.root, base)
+        self.assertIn(archive, route.paths)
+        self.assertTrue(route.history)
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(check_docs_and_notes.main([
+                "--root", str(self.root), "--mode", "history", "--base-sha", route.base_sha,
+            ]), 1)
+        self.assertIn("existing archive entry was changed or removed", output.getvalue())
 
     def test_invalid_explicit_base_and_missing_history_fail_before_dispatch(self):
         self.write("docs/pending.md")
         cases = (
             (["--base-sha", "missing-commit"], "invalid --base-sha 'missing-commit'"),
-            ([], "history verification failed: no usable historical base"),
+            ([], "pass a valid --base-sha"),
         )
         for args, diagnostic in cases:
             for flags in ([], ["--dry-run"]):

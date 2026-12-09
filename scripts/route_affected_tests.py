@@ -47,7 +47,7 @@ CORE_PREFIXES = ("vocab/", "contracts/", "assembly/", "scripts/", "tests/")
 OCC_ASSEMBLY = (
     "test_assembly_batch_smoke", "test_assembly_blocked_recovery", "test_assembly_branch_delivery",
     "test_assembly_branch_protection", "test_assembly_branch_review", "test_assembly_handoff",
-    "test_assembly_hooks_and_observer", "test_assembly_recovery", "test_bbx_mcp",
+    "test_assembly_hooks_and_observer", "test_assembly_observer_ledger", "test_assembly_recovery", "test_bbx_mcp",
 )
 # Each entry lists contract and assembly consumers, including indirect consumers.
 BOX_TESTS = {
@@ -135,9 +135,15 @@ def _comparison_base(root, head):
         upstream_base = _oid(_git(root, "merge-base", head, "refs/remotes/origin/main"))
         if upstream_base != head:
             return upstream_base, False, main_error
-    except ValueError:
-        pass
-    return _commit(root, f"{head}^1"), True, main_error
+    except ValueError as exc:
+        if main_error is not None:
+            raise ValueError(
+                f"{main_error}. Could not determine merge base with origin/main: {exc}. Please pass a valid --base-sha"
+            ) from exc
+    try:
+        return _commit(root, f"{head}^1"), True, main_error
+    except ValueError as exc:
+        raise ValueError(f"could not determine HEAD's first parent: {exc}. Please pass a valid --base-sha") from exc
 
 
 def _nul_fields(output):
