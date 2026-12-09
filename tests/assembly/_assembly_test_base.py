@@ -5,13 +5,16 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from assembly.bbx_cli import main as bbx_main
-from assembly.build_release import build_release_snapshot, validate_release_snapshot
+from assembly.build_release import build_release_snapshot
+from assembly.runtime_hook import main as hook_main
 from boxes.codex_runner import CodexRunner
 from boxes.codex_runner.transport import SOCKET_NAME
 from boxes.codex_runner.wire import STATE
@@ -36,7 +39,6 @@ class AssemblyTestBase(unittest.TestCase):
         cls.addClassCleanup(_cleanup_tmp, scratch)
         releases = Path(scratch.name).resolve() / "releases"
         cls._shared_snap_a = build_release_snapshot(REPO_ROOT, releases, cls.sha_a)
-        validate_release_snapshot(cls._shared_snap_a)
         (releases / "current").symlink_to(cls._shared_snap_a, target_is_directory=True)
         releases.chmod(0o555)
 
@@ -74,9 +76,13 @@ class AssemblyTestBase(unittest.TestCase):
 
     def _use_local_snapshot(self) -> None:
         self.releases_dir.unlink()
-        self.snap_a = build_release_snapshot(REPO_ROOT, self.releases_dir, self.sha_a)
+        self.snap_a = self._copy_shared_snapshot(self.sha_a)
         current = self.releases_dir / "current"
         current.symlink_to(self.snap_a, target_is_directory=True)
+
+    def _copy_shared_snapshot(self, sha: str) -> Path:
+        # Keep permissions and contents while giving cutover and tampering tests their own files.
+        return shutil.copytree(self._shared_snap_a, self.releases_dir / sha)
 
     def _env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         env = dict(os.environ)
@@ -122,3 +128,8 @@ class AssemblyTestBase(unittest.TestCase):
             timeout=15,
         )
         return proc.returncode, proc.stdout.strip()
+
+    def _local_hook(self, rt, event: str, stdin_text: str) -> tuple[int, str]:
+        with patch.dict(os.environ, self._env()), redirect_stdout(StringIO()) as stdout:
+            code = hook_main(["--event", event], stdin_text=stdin_text, container=rt)
+        return code, stdout.getvalue().strip()

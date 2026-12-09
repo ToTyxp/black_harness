@@ -21,18 +21,22 @@ class LoopbackListener:
         self._thread.start()
 
     def _serve(self) -> None:
-        self.sock.settimeout(0.2)
         while not self._stop.is_set():
             try:
                 conn, _ = self.sock.accept()
-                conn.close()
             except OSError:
-                continue
+                return
+            conn.close()
 
     def close(self) -> None:
+        # Closing a listening socket does not reliably wake accept on every platform.
         self._stop.set()
-        self.sock.close()
-        self._thread.join(timeout=1.0)
+        try:
+            with socket.create_connection(("127.0.0.1", self.port), timeout=1.0):
+                pass
+            self._thread.join(timeout=1.0)
+        finally:
+            self.sock.close()
 
 
 def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:

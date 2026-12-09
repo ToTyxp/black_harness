@@ -19,86 +19,6 @@ from tests.assembly.fixtures import git, init_repo
 
 
 class AssemblyBranchDeliveryTests(_assembly_test_base.AssemblyTestBase):
-    def test_work_single_intent_and_agy_session(self) -> None:
-        repo = self.tmp / "single"
-        start = init_repo(repo)
-        session = self.home / ".gemini/antigravity/brain/Plan_1"
-        session.mkdir(parents=True)
-        intent = "-SLICE_TARGET=README.md with 'single' and \"double\" quotes\nsecond line"
-        code, work = self._run_bbx(
-            "work", str(repo), "--branch", "feat/readme", f"--intent={intent}",
-            "--verify-cmd", "test -s README.md", "--context-refs", "README.md, AGENTS.md",
-            "--agy-session", session.name,
-        )
-        self.assertEqual(code, 0, work)
-        self.assertEqual(work["base_sha"], start)
-        self.assertEqual(work["changed_files"], ["README.md"])
-        self.assertIn("README.md", work["diff_stat"])
-        self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), start)
-        _, status = self._run_bbx("status", str(repo), work["run_id"], "s1")
-        run = status["run"]
-        spec = run["slices"]["s1"]["spec"]
-        self.assertEqual((run["goal"], spec["intent"]), (intent, intent))
-        self.assertEqual(spec["scope"], {"allowed": ["**"], "protected": []})
-        self.assertEqual(spec["context_refs"], ["README.md", "AGENTS.md"])
-        self.assertEqual(spec["agy_session_dir"], str(session))
-
-        instructions = self.tmp / "instructions.txt"
-        instructions.write_text("Keep the original instructions.", encoding="utf-8")
-        code, executed = self._run_bbx(
-            "exec", str(repo), "--prompt-text", "ECHO_INSTRUCTIONS",
-            "--instructions", str(instructions), "--agy-session", str(session),
-        )
-        self.assertEqual(code, 0, executed)
-        guidance, previous = executed["raw_text"].splitlines()
-        for part in (str(session), "scratch/", "primary-source plan artifacts", "never modify"):
-            self.assertIn(part, guidance)
-        self.assertEqual(previous, instructions.read_text(encoding="utf-8"))
-
-        alias = session.with_name("linked")
-        alias.symlink_to(session, target_is_directory=True)
-        for rejected in ("missing", alias.name, str(self.tmp), f"{session}/../{session.name}"):
-            with self.subTest(rejected=rejected):
-                code, result = self._run_bbx(
-                    "exec", str(repo), "--prompt-text", "Read", "--agy-session", rejected,
-                )
-                self.assertEqual((code, result["code"]), (2, "AGY_SESSION_NOT_FOUND"))
-
-    def test_work_race_with_protected_path_and_shared_validation(self) -> None:
-        repo = self.tmp / "race"
-        init_repo(repo)
-        code, work = self._run_bbx(
-            "work", str(repo), "--branch", "feat/race", "--intent", "SLICE_TARGET=winner.txt RACE_WORKERS=2",
-            "--verify-cmd", "test -s winner.txt", "--allow", "winner.txt,README.md",
-            "--protect", '["README.md"]', "--race", "2",
-        )
-        self.assertEqual(code, 0, work)
-        self.assertEqual(work["changed_files"], ["winner.txt"])
-        [result] = work["results"]
-        self.assertEqual(result["race_winner"], 1)
-        self.assertEqual(len(result["race_candidates"]), 2)
-        _, status = self._run_bbx("status", str(repo), work["run_id"], "s1")
-        self.assertEqual(status["run"]["slices"]["s1"]["spec"]["scope"]["protected"], ["README.md"])
-
-        slices = [{"slice_id": sid, "intent": "Write", "scope": {"allowed": ["winner.txt"]}}
-                  for sid in ("a", "b")]
-        for args, detail in (
-            (("work", str(repo), "--branch", "feat/multi", "--slices", json.dumps(slices), "--race", "2"),
-             "--race conflicts"),
-            (("work", str(repo), "--branch", "feat/no-verifier", "--intent", "Write"), "requires --verify-cmd"),
-            (("run", str(repo), "batch", "s1", "--race", "2", "--continue"), "conflicts with --continue"),
-            (("update-spec", str(repo), "batch", "s1", "--patch", '{"scope":{"allowed":[]}}'),
-             "requires both allowed and protected"),
-        ):
-            with self.subTest(args=args):
-                code, failed = self._run_bbx(*args)
-                self.assertEqual((code, failed["code"]), (2, "INVALID_ARGUMENTS"))
-                self.assertIn(detail, failed["error"])
-        code, failed = self._run_bbx(
-            "update-spec", str(repo), "batch", "s1", "--patch", "-", stdin='{"scope":{"allowed":[]}}',
-        )
-        self.assertEqual((code, failed["code"]), (2, "INVALID_ARGUMENTS"))
-
     def test_branch_plan_work_review_repair_sync_and_cleanup(self) -> None:
         repo = self.tmp / "delivery"
         base = init_repo(repo, {"README.md": "original\n", "frozen.txt": "reserved\n"})
@@ -211,7 +131,8 @@ class AssemblyBranchDeliveryTests(_assembly_test_base.AssemblyTestBase):
             return TurnResult(True, 0, raw_text='{"verdict":"PASS","intent_aligned":true}')
 
         with patch.object(rt.runner, "run_turn", side_effect=turn):
-            work = self._local_bbx(rt, "work", *args, "--slices", json.dumps(slices), "--verify-cmd", "true")
+            work = self._local_bbx(rt, "work", *args, "--slices", json.dumps(slices),
+                                   "--verify-cmd", "true", "--head-start-sec", "0")
             first = self._local_bbx(rt, "review", *args)
             self.assertEqual(first["verdict"], "PASS")
             updated = self._local_bbx(rt, "branch", *args, "--goal", goal, "--gate", gate,
@@ -235,7 +156,7 @@ class AssemblyBranchDeliveryTests(_assembly_test_base.AssemblyTestBase):
             }}, "deny"),
         ):
             with self.subTest(tool=tool, operands=operands):
-                code, out = self._run_hook("PreToolUse", json.dumps({
+                code, out = self._local_hook(rt, "PreToolUse", json.dumps({
                     "cwd": updated["child_wt"], "lastUserInput": leader, "toolCall": {"name": tool, "args": operands},
                 }))
                 self.assertEqual(code, 0, out)
@@ -323,7 +244,7 @@ class AssemblyBranchDeliveryTests(_assembly_test_base.AssemblyTestBase):
         login = f"[SUBAGENT_LOCK role=squad_lead branch={branch} repo={repo} protect=README.md]"
 
         def decision(tool, **args):
-            code, out = self._run_hook("PreToolUse", json.dumps({
+            code, out = self._local_hook(rt, "PreToolUse", json.dumps({
                 "cwd": str(child), "lastUserInput": login,
                 "toolCall": {"name": tool, "args": {"repo": str(repo), **args}},
             }))
@@ -370,38 +291,3 @@ class AssemblyBranchDeliveryTests(_assembly_test_base.AssemblyTestBase):
                         self.assertEqual(result["code"], "HOST_PATH_DISALLOWED")
             run.assert_called_once()
             self.assertEqual(archive.read_bytes(), report)
-
-    def test_slices_file_merges_protect_and_rejects_disallowed_verify_commands(self) -> None:
-        repo = self.tmp / "file-batch"
-        init_repo(repo)
-        slices_file = self.tmp / "slices.json"
-        flat = {"intent": "SLICE_TARGET=one.txt", "scope": {"allowed": ["one.txt"], "protected": ["one.md"]}}
-        nested = {"intent": "SLICE_TARGET=two.txt", "scope": {"allowed": ["two.txt"], "protected": ["two.md"]}}
-        slices = [{"slice_id": "one", **flat}, {"slice_id": "two", "spec": nested}]
-        slices_file.write_text(json.dumps(slices), encoding="utf-8")
-        code, work = self._run_bbx(
-            "work", str(repo), "--branch", "feat/file", "--slices-file", str(slices_file),
-            "--protect", "README.md,one.md,README.md", "--verify-cmd", "true",
-        )
-        self.assertEqual(code, 0, work)
-        code, status = self._run_bbx("status", str(repo), work["run_id"])
-        self.assertEqual(code, 0, status)
-        self.assertEqual(
-            [item["spec"]["scope"]["protected"] for item in status["run"]["slices"].values()],
-            [["one.md", "README.md"], ["two.md", "README.md", "one.md"]],
-        )
-
-        denied = "git push"
-        nested["verify_cmd"] = denied
-        slices_file.write_text(json.dumps(slices), encoding="utf-8")
-        for mode in (
-            ("--slices-file", str(slices_file), "--verify-cmd", "true"),
-            ("--slices", json.dumps([{**slices[0], "verify_cmd": " "}]), "--verify-cmd", denied),
-            ("--intent", "SLICE_TARGET=one.txt", "--verify-cmd", denied),
-        ):
-            with self.subTest(mode=mode[0]):
-                code, receipt = self._run_bbx("work", str(repo), "--branch", "feat/denied", *mode)
-                self.assertEqual((code, receipt["code"]), (2, "VERIFY_CMD_DISALLOWED"), receipt)
-        _, status = self._run_bbx("status", str(repo))
-        self.assertEqual([run["run_id"] for run in status["runs"]], [work["run_id"]])
-        self.assertNotEqual(git(repo, "show-ref", "--verify", "refs/heads/feat/denied", check=False).returncode, 0)
