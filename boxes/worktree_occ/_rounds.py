@@ -101,6 +101,32 @@ def latest(item):
     return item["rounds"][-1] if item["rounds"] else None
 
 
+def _round_session(attempt):
+    return attempt.get("turn", {}).get("session_id") or attempt.get("session_id")
+
+
+def _retry_findings(attempt):
+    return json.dumps({key: attempt[key] for key in (
+        "round_id", "reason", "failure", "verify", "head_sha", "dirty_paths", "dirty_paths_total",
+    ) if key in attempt}, ensure_ascii=False)
+
+
+def work_continuation(item):
+    previous = latest(item) if item else None
+    if not previous:
+        return {}
+    session_id = _round_session(previous)
+    if not session_id or (previous["state"] != "started" and session_id != item["session_id"]):
+        return {}
+    if previous.get("fence_ok") is not True and (
+        previous.get("failure") or previous.get("recovery_error")
+        or previous.get("turn", {}).get("phase") == "git_fence" or previous.get("reason") == "GIT_FENCE_DENY"
+    ):
+        return {}
+    return {"continue_turn": True, "expect_round": len(item["rounds"]),
+            "findings": _retry_findings(previous)}
+
+
 _PRIMARY_SOURCE_INSTRUCTIONS = (
     "First consult any primary-source files referenced by plan, prior_review, or agy_session_dir "
     "as strictly read-only references; never modify them. "
@@ -274,7 +300,7 @@ class SliceRounds:
             item["rounds"][-1] = attempt
             if finished:
                 item["head_sha"] = attempt["head_sha"]
-                item["session_id"] = attempt["turn"]["session_id"] or attempt["session_id"]
+                item["session_id"] = _round_session(attempt)
             state.save_run(run)
 
     def _audit(self, repo, run, item, attempt, *, clean):
@@ -380,13 +406,17 @@ class SliceRounds:
             attempt.update(note=note, findings=findings)
             effective_effort = effort or attempt["spec"].get("effort")
             result = self._run_attempt(repo, state, run, item, attempt, model, effective_effort, reverify, resume)
-            if max_attempts >= 2 and not reverify and result["reason"] in AUTO_HEALABLE_REASONS:
+            timed_out = result["turn"]["exit_code"] == 124 or result["reason"] == "turn_timeout"
+            if timed_out:
+                healable = (result["fence_ok"] is True and _round_session(result)
+                            and (result["head_sha"] != attempt["base_sha"] or result.get("dirty_paths")))
+            else:
+                healable = result["reason"] in AUTO_HEALABLE_REASONS
+            if max_attempts >= 2 and not reverify and not result["ok"] and healable:
                 first = result
-                run, item, attempt = self._start(repo, state, run_id, sid, len(item["rounds"]), False, False,
-                                                 resume=True, fresh=fresh_session)
-                failure = {key: first[key] for key in ("round_id", "reason", "failure", "verify",
-                                                      "dirty_paths", "dirty_paths_total") if key in first}
-                attempt.update(note=note, findings=json.dumps(failure, ensure_ascii=False),
+                run, item, attempt = self._start(repo, state, run_id, sid, len(item["rounds"]), timed_out, False,
+                                                 resume=True, fresh=fresh_session and not timed_out)
+                attempt.update(note=note, findings=_retry_findings(first),
                                auto_heal_from=first["round_id"])
                 effective_effort = escalate_effort(first["turn"]["metrics"].get("effort") or effective_effort)
                 result = self._run_attempt(repo, state, run, item, attempt, model, effective_effort, False, True)
@@ -428,7 +458,8 @@ class SliceRounds:
             result["reason"] = turn.reason or "WORKER_NOT_COMPLETED"
         if completed or turn.can_retry_salvage or turn.ok:
             try:
-                result.update(self._audit(repo, run, item, attempt, clean=completed or turn.exit_code == 124))
+                result.update(self._audit(repo, run, item, attempt,
+                                          clean=completed or turn.exit_code == 124 or turn.reason == "turn_timeout"))
                 if completed:
                     head = item["head_sha"]
                     prior = next((row for row in reversed(item["rounds"])

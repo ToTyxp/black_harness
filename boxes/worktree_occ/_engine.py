@@ -18,7 +18,7 @@ from contracts.worktree_contract import (
 from vocab import BbxError, parse_run_id, parse_slice_id
 
 from . import _clones as clones, _delivery as delivery, _git as g, _verify
-from ._rounds import SliceRounds, item_for, latest, missing_spec, require_open, slice_base, spec
+from ._rounds import SliceRounds, item_for, latest, missing_spec, require_open, slice_base, spec, work_continuation
 from ._state import directory, sync_directory
 from .hooks.rules import fold, scope_patterns
 
@@ -212,7 +212,7 @@ class WorktreeOccEngine:
         planned = run["planned_slices"]
         remaining = [sid for sid in planned if not run["slices"][sid]["staged_oid"]]
         batch = self._run_batch(repo, run_id, remaining, model=model, effort=effort, auto_stage=True,
-                                max_attempts=max_attempts, head_start_sec=head_start_sec)
+                                max_attempts=max_attempts, head_start_sec=head_start_sec, work_items=run["slices"])
         results = {row["slice_id"]: row for row in batch.pop("results")}
         for sid in planned:
             if sid not in results:
@@ -362,29 +362,37 @@ class WorktreeOccEngine:
         return self._run_batch(repo, run_id, planned, model=model, effort=effort, auto_stage=auto_stage,
                                max_attempts=max_attempts, head_start_sec=head_start_sec)
 
-    def _run_batch(self, repo, run_id, planned, *, model, effort, auto_stage, max_attempts, head_start_sec):
+    def _run_batch(self, repo, run_id, planned, *, model, effort, auto_stage, max_attempts, head_start_sec,
+                   work_items=None):
         start = monotonic()
         if (not isinstance(head_start_sec, (int, float)) or not isfinite(head_start_sec) or head_start_sec < 0):
             raise BbxError("run-batch", "INVALID_HEAD_START", "Expected a finite nonnegative number of seconds")
+        work_items = work_items or {}
+        pending_stage = [sid for sid in planned if work_items.get(sid, {}).get("pending_stage")]
 
-        def dispatch(sid):
+        def dispatch(sid, *, recover_stage=False):
             started = monotonic()
             try:
-                receipt = self.run_slice(repo, run_id, sid, model=model, effort=effort, auto_stage=auto_stage,
-                                         max_attempts=max_attempts)
+                if recover_stage:
+                    receipt = self.reverify_slice(repo, run_id, sid, auto_stage=True,
+                                                  expect_round=len(work_items[sid]["rounds"]))
+                else:
+                    receipt = self.run_slice(repo, run_id, sid, model=model, effort=effort, auto_stage=auto_stage,
+                                             max_attempts=max_attempts, **work_continuation(work_items.get(sid)))
             except BbxError as exc:
                 receipt = {**exc.to_payload(), "run_id": run_id, "slice_id": sid, "reason": exc.code}
             return receipt, monotonic() - started
 
         wakeups = 0
-        outcome = {}
-        if planned:
-            with ThreadPoolExecutor(max_workers=len(planned)) as pool:
-                futures = {pool.submit(dispatch, planned[0]): planned[0]}
-                if len(planned) > 1 and head_start_sec:
+        outcome = {sid: dispatch(sid, recover_stage=True) for sid in pending_stage}
+        workers = [sid for sid in planned if sid not in outcome]
+        if workers:
+            with ThreadPoolExecutor(max_workers=len(workers)) as pool:
+                futures = {pool.submit(dispatch, workers[0]): workers[0]}
+                if len(workers) > 1 and head_start_sec:
                     wait(futures, timeout=head_start_sec)
                     wakeups += 1
-                futures.update((pool.submit(dispatch, sid), sid) for sid in planned[1:])
+                futures.update((pool.submit(dispatch, sid), sid) for sid in workers[1:])
                 for future in as_completed(futures):
                     outcome[futures[future]] = future.result()
                     wakeups += 1

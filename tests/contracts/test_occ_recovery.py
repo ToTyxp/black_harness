@@ -139,6 +139,94 @@ class OccRecoveryExam(OccTestBase):
         self.assertEqual(result["staged_oid"], first["head_sha"])
         self.assertTrue(result["fence_ok"])
 
+    def work_timeout(self, engine, run_id, *, max_attempts=2):
+        slices = [{"slice_id": "timeout", "intent": "Write a file",
+                   "scope": {"allowed": ["src/**"], "protected": ["src/protected.txt"]}}]
+        return engine.work(self.repo, branch=run_id, slices=slices, run_id=run_id, head_start_sec=0,
+                           default_verify_cmd="test -f base.txt", max_attempts=max_attempts)
+
+    def test_work_retry_continues_latest_salvaged_session_and_lands(self):
+        scratch = "src/scratch.txt"
+
+        def worker(request):
+            wt = Path(request.cwd)
+            if parsed_prompt(request)["round_id"] == "r1":
+                self.commit(request)
+                (wt / scratch).touch()
+                return TurnResult(False, 124, reason="turn_timeout", session_id="timeout-session",
+                                  can_retry_salvage=True)
+            (wt / scratch).unlink()
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        initial = self.work_timeout(engine, "retry-timeout", max_attempts=1)
+        self.assertFalse(initial["ok"], initial)
+        first = initial["results"][0]
+        self.assertTrue(first["fence_ok"])
+        self.assertEqual(first["dirty_paths"], [scratch])
+        with patch.object(engine, "run_slice", wraps=engine.run_slice) as dispatch:
+            recovered = self.work_timeout(engine, "retry-timeout", max_attempts=1)
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertIs(dispatch.call_args.kwargs["continue_turn"], True)
+        self.assertEqual(dispatch.call_args.kwargs["expect_round"], 1)
+        result = recovered["results"][0]
+        self.assertEqual(result["session_id"], "timeout-session")
+        self.assertEqual(result["staged_oid"], first["head_sha"])
+        self.assertEqual(json.loads(dispatch.call_args.kwargs["findings"]), {
+            "round_id": "r1", "reason": "turn_timeout", "head_sha": first["head_sha"], "dirty_paths": [scratch],
+        })
+        self.assertEqual((Path(recovered["child_wt"]) / "src/timeout.txt").read_text(), "timeout\n")
+
+    def test_work_timeout_auto_heal_requires_audited_progress_and_bound_session(self):
+        for mode, rounds in (("commit", 2), ("dirty", 2), ("repeated", 2),
+                             ("idle", 1), ("fence", 1), ("unbound", 1)):
+            with self.subTest(mode=mode):
+                requests = []
+                scratch = "src/scratch.txt"
+
+                def worker(request):
+                    requests.append(request)
+                    wt = Path(request.cwd)
+                    if len(requests) == 1:
+                        if mode == "fence":
+                            self.commit(request, destination="src/protected.txt")
+                        elif mode == "dirty":
+                            (wt / scratch).touch()
+                        elif mode != "idle":
+                            self.commit(request)
+                    elif mode != "repeated":
+                        if mode == "dirty":
+                            (wt / scratch).unlink()
+                            self.commit(request)
+                        return complete()
+                    return TurnResult(False, 124, reason="turn_timeout",
+                                      session_id=None if mode == "unbound" else "timeout-session",
+                                      can_retry_salvage=True)
+
+                engine = WorktreeOccEngine(worker)
+                result = self.work_timeout(engine, mode)
+                self.assertEqual(len(requests), rounds, result)
+                row = result["results"][0]
+                if rounds == 2:
+                    first = engine.status(self.repo, mode)["run"]["slices"]["timeout"]["rounds"][0]
+                    resumed = requests[1]
+                    self.assertEqual(resumed.session_id, "timeout-session")
+                    prompt = parsed_prompt(resumed)
+                    self.assertEqual(prompt["expected_head_sha"], first["head_sha"])
+                    findings = json.loads(prompt["findings"])
+                    self.assertEqual((findings["reason"], findings["head_sha"]), ("turn_timeout", first["head_sha"]))
+                    self.assertEqual(findings.get("dirty_paths"), [scratch] if mode == "dirty" else None)
+                    healed = mode != "repeated"
+                    self.assertIs(row["auto_healed"], healed)
+                    self.assertIs(result["ok"], healed)
+                    self.assertEqual(result["auto_healed_slices"], int(healed))
+                else:
+                    self.assertFalse(result["ok"], result)
+                    self.assertEqual(row["turn"]["exit_code"], 124)
+                    self.assertIs(row["fence_ok"], mode != "fence")
+                    self.assertEqual(row["reason"], "GIT_FENCE_DENY" if mode == "fence" else "turn_timeout")
+                    self.assertNotIn("auto_healed", row)
+
     def test_dirty_paths_fold_large_directories_and_limit_auto_heal_findings(self):
         limit = _git.DIRTY_PATHS_LIMIT
         loose = [f"loose-{index:02}.tmp" for index in range(limit + 2)]

@@ -48,9 +48,9 @@ flowchart TB
 
 `bbx-runtime` 的 [CLI 契约](../contracts/cli_contract.py) 10.3 定义 12 个子命令。[无状态 Stdio MCP 桥](../assembly/bbx_mcp.py) 据此派生 10 个工具。`recast` 与 `gc` 仅经 CLI 暴露。
 
-交付按 `branch → work → review → merge-main` 推进。`bbx branch` 在共享 Git 目录的 `.git/bbx/instances/` 冻结分支快照，记录 `instance_id`、`contract_version`、`protect`、`plan` 或 `goal`、`gate` 与可选会话目录。契约变化递增版本，实例重建轮换 ID。单片派工常用 `repo`、`branch`、`verify_cmd` 三键。并行切片可在各自写入范围内对顺序无关的共享枢纽分区修改。工兵继承一手计划和同实例、同版本的最新阻断报告路径。宿主在干净临时检出中执行冻结验测，通过后落票。孤立调用保留显式参数回退。
+交付按 `branch → work → review → merge-main` 推进。`bbx branch` 在共享 Git 目录 `.git/bbx/instances/` 冻结 `instance_id`、`contract_version`、`protect`、`plan` 或 `goal`、`gate` 与可选会话目录。契约变化递增版本，实例重建轮换 ID。单片派工常用 `repo`、`branch`、`verify_cmd` 三键。并行切片可在写入范围内独立修改共享枢纽。工兵继承计划和同实例同版本的最新阻断报告路径。独立调用可显式传参。宿主在干净临时检出中验测通过后落票。
 
-OCC 在批次锁内、策略锁外用 `merge-tree` 重放切片。共享路径验测按 `verify_cmd` 去重，在最终候选树的干净检出中各跑一次。失败时完整合流阻断引用推进，`handoff` 逐片重放验测并报告冲突。即使有失败片，`work` 也尝试先合入兼容的已落票切片到 `child_wt`。同批重试先恢复 `pending_landing` 再派工。
+OCC 在批次锁内、策略锁外用 `merge-tree` 重放切片，在干净候选检出中去重执行共享路径的 `verify_cmd`。验测失败阻断完整合流，`handoff` 逐片验测、报告冲突并合入兼容的已落票切片。`work` 同 `run_id` 重试先恢复 `pending_landing`、免模型补落 `pending_stage`，再携诊断续接无围栏硬错误的未落票会话。`124` 超时仅在围栏通过、会话已绑定且保全了提交或脏路径时自动续跑一次。
 
 队长在已登记的 `child_wt` 按 `handoff` 回执整合，切片语义冲突可用 `bbx run <repo> <run_id> <slice_id> --rebase-target --auto-stage` 交原切片修正并复验。
 

@@ -24,6 +24,43 @@ class OccStageRecoveryExam(OccTestBase):
             engine.reverify_slice(self.repo, "batch", sid, auto_stage=True, expect_round=1)
         return staged_ref
 
+    def test_work_retry_finishes_pending_stage_without_dispatch_or_verification(self):
+        def worker(request):
+            self.commit(request)
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        options = dict(branch="delivery", run_id="batch", head_start_sec=0,
+                       default_verify_cmd="test -f base.txt",
+                       slices=[{"slice_id": "resume", "intent": "Write a file", "scope": {"allowed": ["src/**"]}}])
+        staged_ref = _git.staged_ref("batch", "resume")
+        publish = _git.publish_ref
+
+        def interrupt(repo, ref, oid):
+            publish(repo, ref, oid)
+            if ref == staged_ref:
+                raise KeyboardInterrupt
+
+        with patch.object(_git, "publish_ref", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            engine.work(self.repo, **options)
+        pending = engine.status(self.repo, "batch")["run"]["slices"]["resume"]
+        oid = pending["pending_stage"]
+        self.assertIsNotNone(oid)
+        self.assertIsNone(pending["staged_oid"])
+
+        with patch.object(engine, "run_slice") as dispatch, self.verifier() as verify:
+            result = engine.work(self.repo, **options)
+            dispatch.assert_not_called()
+            verify.assert_not_called()
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["results"][0]["resumed_pending_stage"])
+        self.assertEqual(result["results"][0]["staged_oid"], oid)
+        self.assertEqual(result["coordinator_wakeups"], 0)
+        recovered = engine.status(self.repo, "batch")["run"]["slices"]["resume"]
+        self.assertIsNone(recovered["pending_stage"])
+        self.assertEqual(recovered["rounds"], pending["rounds"])
+        self.assertEqual((Path(result["child_wt"]) / "src/resume.txt").read_text(), "resume\n")
+
     def test_reverify_auto_stage_checks_expect_round_before_resuming_pending_stage(self):
         def worker(request):
             self.commit(request)

@@ -43,7 +43,7 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 
 多波次派工共用同一个 `feat/<slug>`，本波合流后从新 HEAD 派下一波，中途禁止 `merge-main`。切片 `verify_cmd` 在不含 `.git`、`.git/info/exclude` 与未追踪本地配置的干净临时检出副本执行，所有来源的 `verify_cmd` 与 `gate` 均经同源静态校验。
 
-`work` 用 `merge-tree` 重放已落票切片。合流涉及共享路径时，先在最终候选树对相关切片去重后的每条 `verify_cmd` 各跑一次。共享验测失败时，`handoff` 逐片重放以隔离写偏斜，将失败片列入 `conflicted_slices` 并附 `SHARED_MERGE_VERIFY_FAILED` 诊断。文本冲突也列入 `conflicted_slices`。`work` 在仍有 `failed_slices` 时也尝试先把兼容的已落票切片合入 `child_wt`，部分合流见 `handoff.partial`。用原 `run_id` 重试 `work` 时先恢复可能中断的 `pending_landing`，再派尚未落票的切片。
+`work` 用 `merge-tree` 重放已落票切片。合流涉及共享路径时，先在最终候选树对相关切片去重后的每条 `verify_cmd` 各跑一次。共享验测失败时，`handoff` 逐片重放以隔离写偏斜，将失败片列入 `conflicted_slices` 并附 `SHARED_MERGE_VERIFY_FAILED` 诊断。文本冲突也列入 `conflicted_slices`。`work` 在仍有 `failed_slices` 时也尝试先把兼容的已落票切片合入 `child_wt`，部分合流见 `handoff.partial`。用原 `run_id` 重试 `work` 时先恢复 `pending_landing`，自动为 `pending_stage` 补落票，再携带上轮诊断续接尚未落票且无围栏硬错误的已绑定会话。单次派工中，`124` 超时仅在围栏通过、会话已绑定且保全了提交或脏路径时自动续跑一次。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx work <repo> --branch feat/<slug> --verify-cmd "<verify_cmd>"
