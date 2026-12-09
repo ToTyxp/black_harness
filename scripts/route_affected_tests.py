@@ -63,12 +63,15 @@ BOX_TESTS = {
     ),
     "codex_runner": (
         ("test_codex_runner", "test_codex_runner_catalog", "test_codex_runner_deadlines", "test_codex_runner_turns"),
-        ("test_assembly_batch_smoke", "test_assembly_hooks_and_observer", "test_assembly_recovery"),
+        (
+            "test_assembly_batch_smoke", "test_assembly_handoff",
+            "test_assembly_hooks_and_observer", "test_assembly_recovery",
+        ),
     ),
     "security_guard": (
         ("test_security_guard", "test_cleanroom_fences", "test_occ_rebase_recast", "test_occ_rebase_target"),
         (
-            "test_assembly_batch_smoke", "test_assembly_branch_protection",
+            "test_assembly_batch_smoke", "test_assembly_blocked_recovery", "test_assembly_branch_protection",
             "test_assembly_branch_review", "test_assembly_hooks_and_observer",
         ),
     ),
@@ -147,10 +150,7 @@ def _comparison_base(root, head):
         return _commit(root, f"{head}^1"), True, main_error
     except ValueError as exc:
         if main_error is None:
-            # Shallow history can hide a parent that the commit still names.
-            headers = _git(root, "cat-file", "commit", head).partition(b"\n\n")[0]
-            if not any(line.startswith(b"parent ") for line in headers.split(b"\n")):
-                return head, False, "main root commit has no historical comparison base"
+            return head, False, "no usable comparison base on main for cross-commit history verification"
         raise ValueError(f"could not determine HEAD's first parent: {exc}. Please pass a valid --base-sha") from exc
 
 
