@@ -176,6 +176,8 @@ def run_app_server():
         params = msg.get("params") or {}
         if method == "initialize":
             send({"id": mid, "result": {"serverInfo": {"name": "fake-codex", "version": "10.0"}}})
+        elif method == "model/list":
+            send({"id": mid, "error": {"code": -32601, "message": "Unknown method"}})
         elif method in ("thread/start", "thread/resume"):
             seq += 1
             tid = params.get("threadId") or f"00000000-0000-4000-8000-{seq:012d}"

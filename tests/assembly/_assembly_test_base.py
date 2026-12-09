@@ -1,0 +1,124 @@
+"""Read-only release fixtures shared by assembly smoke test cases."""
+
+from contextlib import redirect_stdout
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+from assembly.bbx_cli import main as bbx_main
+from assembly.build_release import build_release_snapshot, validate_release_snapshot
+from boxes.codex_runner import CodexRunner
+from boxes.codex_runner.transport import SOCKET_NAME
+from boxes.codex_runner.wire import STATE
+from tests.assembly.fixtures import LoopbackListener
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _cleanup_tmp(scratch: TemporaryDirectory) -> None:
+    # Restore directory write bits for deletion without following release symlinks.
+    for root, _, _ in os.walk(scratch.name):
+        os.chmod(root, 0o700)
+    scratch.cleanup()
+
+
+class AssemblyTestBase(unittest.TestCase):
+    sha_a = "a" * 40
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        scratch = TemporaryDirectory(prefix="bbx10-release-")
+        cls.addClassCleanup(_cleanup_tmp, scratch)
+        releases = Path(scratch.name).resolve() / "releases"
+        cls._shared_snap_a = build_release_snapshot(REPO_ROOT, releases, cls.sha_a)
+        validate_release_snapshot(cls._shared_snap_a)
+        (releases / "current").symlink_to(cls._shared_snap_a, target_is_directory=True)
+        releases.chmod(0o555)
+
+    def setUp(self) -> None:
+        scratch = TemporaryDirectory(prefix="bbx10-")
+        self.addCleanup(_cleanup_tmp, scratch)
+        self.tmp = Path(scratch.name).resolve()
+        self.listener = LoopbackListener()
+        self.addCleanup(self.listener.close)
+        self.fake_bin = Path(__file__).with_name("fake_codex_server.py").resolve()
+
+        self.home = self.tmp / "home"
+        self.releases_dir = self.home / ".gemini-codex-runs" / "releases"
+        self.plugins_dir = self.home / ".gemini" / "config" / "plugins"
+        self.sidecars_dir = self.home / ".gemini" / "config" / "sidecars"
+        self.launch_dir = self.home / "Library" / "LaunchAgents"
+        self.cfg_dir = self.tmp / "cfg"
+        self.log_dir = self.tmp / "logs"
+        for directory in (self.releases_dir.parent, self.plugins_dir, self.sidecars_dir,
+                          self.launch_dir, self.cfg_dir, self.log_dir):
+            directory.mkdir(parents=True)
+
+        self.snap_a = self._shared_snap_a
+        # The guard trusts a runtime only when its resolved entry is inside releases.
+        self.releases_dir.symlink_to(self.snap_a.parent, target_is_directory=True)
+        current = self.releases_dir / "current"
+        # Start with only bbx-runtime mounted for headless tests.
+        (self.plugins_dir / "bbx-runtime").symlink_to(current / "bbx-runtime", target_is_directory=True)
+        self.bbx_bin = self.plugins_dir / "bbx-runtime" / "bin" / "bbx"
+        self.hook_bin = self.plugins_dir / "bbx-runtime" / "runtime" / "runtime_hook.py"
+
+    def tearDown(self) -> None:
+        if (self.cfg_dir / SOCKET_NAME).exists() or (self.cfg_dir / STATE).exists():
+            self.assertTrue(CodexRunner(config_dir=self.cfg_dir).drain_pool(5.0), "Test pool failed to drain")
+
+    def _use_local_snapshot(self) -> None:
+        self.releases_dir.unlink()
+        self.snap_a = build_release_snapshot(REPO_ROOT, self.releases_dir, self.sha_a)
+        current = self.releases_dir / "current"
+        current.symlink_to(self.snap_a, target_is_directory=True)
+
+    def _env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        env = dict(os.environ)
+        env.update({
+            "HOME": str(self.home),
+            "CODEX_BIN": str(self.fake_bin),
+            "BBX_PROXY_HOST": "127.0.0.1",
+            "BBX_PROXY_PORT": str(self.listener.port),
+            "CODEX_BLACKBOX_CONFIG_DIR": str(self.cfg_dir),
+            "BBX_LOG_DIR": str(self.log_dir),
+            "CODEX_BLACKBOX_LOG_DIR": str(self.log_dir),
+        })
+        if extra:
+            env.update(extra)
+        return env
+
+    def _run_bbx(self, *args: str, extra_env: dict[str, str] | None = None, stdin: str | None = None) -> tuple[int, dict]:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(self.bbx_bin), *args],
+            input=stdin,
+            env=self._env(extra_env),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        out = proc.stdout.strip().splitlines()[-1]
+        return proc.returncode, json.loads(out)
+
+    def _local_bbx(self, rt, *args: str, expected_code: int = 0) -> dict:
+        with redirect_stdout(StringIO()) as stdout:
+            code = bbx_main(args, container=rt)
+        receipt = json.loads(stdout.getvalue())
+        self.assertEqual(code, expected_code, receipt)
+        return receipt
+
+    def _run_hook(self, event: str, stdin_text: str) -> tuple[int, str]:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(self.hook_bin), "--event", event],
+            input=stdin_text,
+            env=self._env(),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return proc.returncode, proc.stdout.strip()
