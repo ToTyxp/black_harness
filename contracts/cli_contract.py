@@ -550,8 +550,11 @@ def _mcp_option_schema(opt: OptionSpec) -> dict[str, Any]:
     if opt.flag == "--slices":
         return {
             "type": "array",
-            "description": "Omit for single-slice runs. Parallel slices with non-overlapping allowed write scopes "
-                           "(inherits branch snapshot plan/goal, blocking prior_review, protect, and top-level verify_cmd).",
+            "description": "Omit for single-slice runs. Parallel slices may share order-independent entry points "
+                           "or registries by editing disjoint sections. Shared edits use git merge-tree and "
+                           "deterministic verification of shared paths on the merged tree. Handoff isolates "
+                           "text conflicts and slices whose changes break shared verification. Slices inherit "
+                           "branch snapshot plan/goal, blocking prior_review, protect, and top-level verify_cmd.",
             "items": {
                 "type": "object",
                 "additionalProperties": False,
