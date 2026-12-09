@@ -47,7 +47,7 @@ CORE_PREFIXES = ("vocab/", "contracts/", "assembly/", "scripts/", "tests/")
 OCC_ASSEMBLY = (
     "test_assembly_batch_smoke", "test_assembly_blocked_recovery", "test_assembly_branch_delivery",
     "test_assembly_branch_protection", "test_assembly_branch_review", "test_assembly_handoff",
-    "test_assembly_hooks_and_observer", "test_assembly_recovery",
+    "test_assembly_hooks_and_observer", "test_assembly_recovery", "test_bbx_mcp",
 )
 # Each entry lists contract and assembly consumers, including indirect consumers.
 BOX_TESTS = {
@@ -94,7 +94,7 @@ COMMIT_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 @dataclass(frozen=True)
 class Route:
     tier: str
-    base_sha: str | None
+    base_sha: str
     paths: tuple[str, ...]
     history: bool
     reason: str
@@ -123,19 +123,21 @@ def _commit(root, rev):
     return _oid(_git(root, "rev-parse", "--verify", "--end-of-options", f"{rev}^{{commit}}"))
 
 
-def _comparison_base(root, head, explicit_base):
-    if explicit_base is not None:
-        return _commit(root, explicit_base), False
-    base = _oid(_git(root, "merge-base", head, "refs/heads/main"))
-    if base != head:
-        return base, False
+def _comparison_base(root, head):
+    main_error = None
+    try:
+        base = _oid(_git(root, "merge-base", head, "refs/heads/main"))
+        if base != head:
+            return base, False, None
+    except ValueError as exc:
+        main_error = f"could not determine merge base with main: {exc}"
     try:
         upstream_base = _oid(_git(root, "merge-base", head, "refs/remotes/origin/main"))
         if upstream_base != head:
-            return upstream_base, False
+            return upstream_base, False, main_error
     except ValueError:
         pass
-    return _commit(root, f"{head}^1"), True
+    return _commit(root, f"{head}^1"), True, main_error
 
 
 def _nul_fields(output):
@@ -210,8 +212,16 @@ def _select_route(root, base, paths, removed):
 
 def route_changes(root, base_sha=None):
     """Collect committed, staged, unstaged and untracked changes before selecting a tier."""
-    head = base = None
-    base_error = None
+    base = None
+    if base_sha is not None:
+        try:
+            base = _commit(root, base_sha)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"invalid --base-sha {base_sha!r}: {exc}") from exc
+
+    head = None
+    first_parent = False
+    main_error = None
     paths = set()
     removed = set()
 
@@ -223,15 +233,11 @@ def route_changes(root, base_sha=None):
 
     try:
         head = _commit(root, "HEAD")
-        try:
-            base, first_parent = _comparison_base(root, head, base_sha)
-        except ValueError as exc:
-            base_error = exc
+        if base is None:
+            base, first_parent, main_error = _comparison_base(root, head)
         paths.update(_nul_fields(_git(root, "ls-files", "--others", "--exclude-standard", "-z")))
         record(_diff_paths(_git(root, "diff", *DIFF_OPTIONS, "--")))
         record(_diff_paths(_git(root, "diff", "--cached", *DIFF_OPTIONS, head, "--")))
-        if base_error is not None:
-            raise base_error
         if first_parent:
             output = _git(root, "diff-tree", "--first-parent", "--no-commit-id", "-r", *DIFF_OPTIONS,
                           base, head, "--")
@@ -239,8 +245,12 @@ def route_changes(root, base_sha=None):
             output = _git(root, "diff", *DIFF_OPTIONS, f"{base}..{head}", "--")
         record(_diff_paths(output))
     except (OSError, ValueError) as exc:
-        return Route("release-full", base or head, tuple(sorted(paths)), True, f"change collection failed: {exc}")
+        if base is None or base == head:
+            raise ValueError(f"history verification failed: no usable historical base: {exc}") from exc
+        return Route("release-full", base, tuple(sorted(paths)), True, f"change collection failed: {exc}")
 
+    if main_error is not None:
+        return Route("release-full", base, tuple(sorted(paths)), True, main_error)
     return _select_route(root, base, tuple(sorted(paths)), removed)
 
 
@@ -250,7 +260,7 @@ def run_route(root, route):
     if route.history:
         result = subprocess.run(
             [*python, "scripts/checks/check_docs_and_notes.py", "--mode", "history",
-             "--base-sha", route.base_sha or "HEAD"],
+             "--base-sha", route.base_sha],
             cwd=root,
         )
         if result.returncode:
@@ -269,7 +279,10 @@ def main(argv=None):
     parser.add_argument("--base-sha", help="commit to compare with HEAD")
     parser.add_argument("--dry-run", action="store_true", help="print the route as JSON without running checks")
     args = parser.parse_args(argv)
-    route = route_changes(ROOT, args.base_sha)
+    try:
+        route = route_changes(ROOT, args.base_sha)
+    except ValueError as exc:
+        parser.exit(1, f"{parser.prog}: {exc}\n")
     print(json.dumps(asdict(route), indent=2), flush=True)
     return 0 if args.dry_run else run_route(ROOT, route)
 

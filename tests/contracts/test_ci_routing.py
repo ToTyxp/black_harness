@@ -1,6 +1,6 @@
 """Exercise affected test routing against small local Git histories."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import route_affected_tests as router
+from scripts.checks import check_docs_and_notes
 
 
 class RoutingTests(unittest.TestCase):
@@ -88,6 +89,7 @@ class RoutingTests(unittest.TestCase):
         self.assertIn("tests.contracts.test_occ_verifier", route.modules)
         self.assertIn("tests.contracts.test_codex_runner", route.modules)
         self.assertIn("tests.assembly.test_assembly_recovery", route.modules)
+        self.assertIn("tests.assembly.test_bbx_mcp", route.modules)
         self.assertFalse(set(route.modules).intersection(router.RELEASE_SMOKE_MODULES))
 
         (self.root / "tests/contracts/test_codex_runner.py").unlink()
@@ -161,16 +163,51 @@ class RoutingTests(unittest.TestCase):
         route = router.route_changes(self.root)
         self.assertEqual((route.tier, route.base_sha, route.paths), ("release-full", parent, ("repo-layout.json",)))
 
-    def test_clean_explicit_base_and_unavailable_comparison(self):
+    def test_clean_explicit_base_can_equal_head(self):
         explicit = router.route_changes(self.root, self.base)
         self.assertEqual((explicit.tier, explicit.paths), ("docs-only", ()))
+
+    def test_missing_main_uses_history_for_committed_archive_edit(self):
+        archive = ".agents/notes/archived/a.md"
+        self.write(archive)
+        base = self.commit("archive note")
+        self.git("branch", "-m", "feature")
+        self.git("update-ref", "refs/remotes/origin/main", base)
+        self.write("README.md", "Intervening change\n")
+        parent = self.commit("update readme")
+        self.write(archive, "Modified archive\n")
+        self.commit("edit archived note")
+
+        for expected_base in (base, parent):
+            with self.subTest(base=expected_base):
+                route = router.route_changes(self.root)
+                self.assertEqual((route.tier, route.base_sha), ("release-full", expected_base))
+                self.assertIn(archive, route.paths)
+                self.assertTrue(route.history)
+                output = StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(check_docs_and_notes.main([
+                        "--root", str(self.root), "--mode", "history", "--base-sha", route.base_sha,
+                    ]), 1)
+                self.assertIn("existing archive entry was changed or removed", output.getvalue())
+            self.git("update-ref", "-d", "refs/remotes/origin/main")
+
+    def test_invalid_explicit_base_and_missing_history_fail_before_dispatch(self):
         self.write("docs/pending.md")
-        for base in (None, "missing-commit"):
-            with self.subTest(base=base):
-                fallback = router.route_changes(self.root, base)
-                self.assertEqual((fallback.tier, fallback.paths), ("release-full", ("docs/pending.md",)))
-                self.assertIn("change collection failed", fallback.reason)
-                self.assertTrue(fallback.history)
+        cases = (
+            (["--base-sha", "missing-commit"], "invalid --base-sha 'missing-commit'"),
+            ([], "history verification failed: no usable historical base"),
+        )
+        for args, diagnostic in cases:
+            for flags in ([], ["--dry-run"]):
+                with self.subTest(args=args, flags=flags):
+                    errors = StringIO()
+                    with (patch.object(router, "ROOT", self.root), patch.object(router, "run_route") as run,
+                          redirect_stderr(errors), self.assertRaises(SystemExit) as exit_status):
+                        router.main([*args, *flags])
+                    self.assertNotEqual(exit_status.exception.code, 0)
+                    self.assertIn(diagnostic, errors.getvalue())
+                    run.assert_not_called()
 
     def test_malformed_diff_output_is_rejected(self):
         for output in (b"M\0missing_terminator", b"R100\0missing_destination\0", b"U\0conflict.py\0"):
