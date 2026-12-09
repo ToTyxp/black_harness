@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 from shlex import join
 import subprocess
 import sys
 import textwrap
+from unittest.mock import patch
 
 from assembly.container import build_runtime
 from boxes.fact_ledger import FactLedger
@@ -19,17 +21,16 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
     def test_post_tool_merge_requires_success_evidence(self) -> None:
         repo = self.tmp / "post"
         self.init_repo(repo)
-        code, work = self._run_bbx(
-            "work", str(repo), "--branch", "feat/probe", "--intent", "SLICE_TARGET=done.txt",
+        self.enterContext(patch.dict(os.environ, self._env()))
+        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        work = self._local_bbx(
+            rt, "work", str(repo), "--branch", "feat/probe", "--intent", "SLICE_TARGET=done.txt",
             "--verify-cmd", "test -s done.txt",
         )
-        self.assertEqual(code, 0, work)
         sha = work["head_sha"]
-        code, merged = self._run_bbx("merge-main", str(repo), "probe", sha)
-        self.assertEqual(code, 0, merged)
+        merged = self._local_bbx(rt, "merge-main", str(repo), "probe", sha)
         git(repo, "branch", "feat/another", sha)
-        code, failed = self._run_bbx("merge-main", str(repo), "feat/another", sha)
-        self.assertNotEqual(code, 0, failed)
+        failed = self._local_bbx(rt, "merge-main", str(repo), "feat/another", sha, expected_code=1)
         self.assertEqual(failed["code"], "MERGE_RECORD_CONFLICT")
         arguments = {"repo": str(repo), "branch": "feat/probe", "verified_sha": sha}
         lazy = {"name": "call_mcp_tool", "args": {
@@ -38,7 +39,6 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         eager = {"name": "bbx-runtime_bbx_bbx_merge_main", "args": arguments}
         output = {"content": [{"type": "text", "text": json.dumps(merged)}], "isError": False}
         ledger = FactLedger(self.log_dir)
-        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
         for conversation, call, fields, marked in (
             ("host-error", lazy, {"error": "command failed", "toolResult": output}, False),
             ("error-with-receipt", eager, {"error": True}, False),
@@ -82,20 +82,21 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(stop_code, 0)
         self.assertEqual(stop_out, "")
 
+        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
         # 2. Untrusted session (missing transcript & user input) -> deny edit_file & run_command
         for tool_name, args in (
             ("edit_file", {"path": str(self.tmp / "a.txt")}),
             ("run_command", {"commandLine": "ls -la"}),
         ):
-            _, out = self._run_hook(
-                "PreToolUse",
+            _, out = self._local_hook(
+                rt, "PreToolUse",
                 json.dumps({"cwd": str(self.tmp), "toolCall": {"name": tool_name, "args": args}}),
             )
             self.assertEqual(json.loads(out)["decision"], "deny")
 
         # 3. Coordinator touching CODEX_SENSITIVE_PATHS (~/.codex/.env) -> unconditional deny
-        _, sens_out = self._run_hook(
-            "PreToolUse",
+        _, sens_out = self._local_hook(
+            rt, "PreToolUse",
             json.dumps({
                 "cwd": str(self.tmp),
                 "lastUserInput": "Read env",
@@ -107,8 +108,8 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         # 4. Coordinator work is allowed and merge-main requires host confirmation.
         repo = self.tmp / "work-repo"
         repo.mkdir()
-        _, batch_allow_out = self._run_hook(
-            "PreToolUse",
+        _, batch_allow_out = self._local_hook(
+            rt, "PreToolUse",
             json.dumps({
                 "cwd": str(repo),
                 "lastUserInput": "Proceed",
@@ -145,7 +146,6 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         ):
             tools.append(("run_command", {"commandLine": command}, decision, action))
 
-        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
         for tool_name, args, decision, action in tools:
             with self.subTest(tool=tool_name, args=args):
                 code, out = self._local_hook(rt, "PreToolUse", json.dumps({
@@ -200,8 +200,9 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
             Command output:
             {json.dumps(exec_res)}
         """)
-        self._run_hook(
-            "PostToolUse",
+        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        self._local_hook(
+            rt, "PostToolUse",
             json.dumps({
                 "cwd": str(repo),
                 "workspace": str(repo),

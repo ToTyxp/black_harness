@@ -4,28 +4,31 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
-import sys
 import tomllib
+from unittest.mock import patch
 
 from assembly.container import build_runtime
+from boxes.observer_ui.sidecars.bbx_observer.ro_query import query
 from contracts.worktree_contract import RUN_LOCKS_SUBDIR
 from tests.assembly import _assembly_test_base
 
 
 class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, self._env()))
+        self.rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+
     def test_readonly_observer_ledger_end_to_end(self) -> None:
         repo = self.tmp / "observer-ledger"
         self.init_repo(repo)
         run_id, branch = "observer-run", "feat/observer"
-        code, work = self._run_bbx(
-            "work", str(repo), "--branch", branch, "--run-id", run_id,
+        work = self._local_bbx(
+            self.rt, "work", str(repo), "--branch", branch, "--run-id", run_id,
             "--intent", "SLICE_TARGET=done.txt", "--verify-cmd", "test -s done.txt",
         )
-        self.assertEqual(code, 0, work)
         verified_sha = work["head_sha"]
-        code, merged = self._run_bbx("merge-main", str(repo), branch, verified_sha)
-        self.assertEqual(code, 0, merged)
+        merged = self._local_bbx(self.rt, "merge-main", str(repo), branch, verified_sha)
 
         def ledger_state() -> dict:
             return {
@@ -35,11 +38,7 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
             }
 
         before = ledger_state()
-        ro_script = self.snap_a / "bbx-observer/sidecars/bbx_observer/ro_query.py"
-        out = json.loads(subprocess.check_output(
-            [sys.executable, "-B", str(ro_script), "--repo", str(repo)],
-            cwd=self.tmp, env=self._env(), text=True, timeout=15,
-        ))
+        out = query(repo, self.log_dir)
         self.assertEqual(ledger_state(), before)
         self.assertEqual(set(out), {"runs", "merges", "events"})
         self.assertEqual([row["run_id"] for row in out["runs"]], [run_id])
@@ -55,8 +54,8 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
 
     def test_hook_identity_config_and_observer_regressions(self) -> None:
         # ISSUE-2 & ISSUE-12: Malformed non-string identity field fails closed; normal abstain tool returns 'allow'
-        _, bad_id_out = self._run_hook(
-            "PreToolUse",
+        _, bad_id_out = self._local_hook(
+            self.rt, "PreToolUse",
             json.dumps({
                 "cwd": str(self.tmp),
                 "lastUserInput": {"unexpected": "dict"},
@@ -66,8 +65,8 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(json.loads(bad_id_out)["decision"], "deny")
         self.assertIn("HOOK_FAIL_CLOSED", json.loads(bad_id_out)["reason"])
 
-        _, abstain_out = self._run_hook(
-            "PreToolUse",
+        _, abstain_out = self._local_hook(
+            self.rt, "PreToolUse",
             json.dumps({
                 "cwd": str(self.tmp),
                 "lastUserInput": "Hello coordinator",
@@ -81,8 +80,7 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
         self.init_repo(repo)
         prompt_md = self.tmp / "p.md"
         prompt_md.write_text("Check config", encoding="utf-8")
-        c_exec, _ = self._run_bbx("exec", str(repo), "--sandbox", "readonly", "--prompt", str(prompt_md))
-        self.assertEqual(c_exec, 0)
+        self._local_bbx(self.rt, "exec", str(repo), "--sandbox", "readonly", "--prompt", str(prompt_md))
         cfg_toml = tomllib.loads((self.cfg_dir / "codex-home" / "config.toml").read_text(encoding="utf-8"))
         self.assertEqual(cfg_toml["default_permissions"], "bbx_readonly")
         self.assertIn("bbx_readonly", cfg_toml["permissions"])
@@ -97,7 +95,8 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
         # ISSUE-13: ro_query sorts newer run z-new ahead of older run a-old using mtime_ns fallback!
         run_dir = repo / ".git" / "bbx" / RUN_LOCKS_SUBDIR
         for mtime, rid in enumerate(("a-old", "z-new"), start=1):
-            rc, _ = self._run_bbx(
+            self._local_bbx(
+                self.rt,
                 "work",
                 str(repo),
                 "--branch",
@@ -109,24 +108,20 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
                 "--slices",
                 json.dumps([{"slice_id": "s1", "spec": {"intent": "x", "scope": {"allowed": ["a/**"]}, "verify_cmd": "true"}}]),
                 "--max-attempts", "1",
+                expected_code=1,
             )
-            self.assertEqual(rc, 1)
             os.utime(run_dir / f"{rid}.json", (mtime, mtime))
-        ro_script = self.snap_a / "bbx-observer/sidecars/bbx_observer/ro_query.py"
-        ro_out = subprocess.check_output([sys.executable, "-B", str(ro_script), "--repo", str(repo)], env=self._env(), text=True)
-        run_ids = [row["run_id"] for row in json.loads(ro_out)["runs"]]
+        run_ids = [row["run_id"] for row in query(repo, self.log_dir)["runs"]]
         self.assertEqual(run_ids[:2], ["z-new", "a-old"])
 
         # ISSUE-10 & ISSUE-11:
         # (a) When worker succeeds (SLICE_TARGET) and verify_cmd fails ('false'), PostToolUse is NOT deduplicated away!
-        occ = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir).occ
-        occ.batch_init(
+        self.rt.occ.batch_init(
             repo, branch="feat/vfail", goal="vfail", run_id="vfail-run",
             slices=[{"slice_id": "s1", "intent": "SLICE_TARGET=a/f.py",
                      "scope": {"allowed": ["a/**"]}, "verify_cmd": "false"}],
         )
-        rc_run, res_run = self._run_bbx("run", str(repo), "vfail-run", "s1", "--auto-stage")
-        self.assertNotEqual(rc_run, 0)
+        res_run = self._local_bbx(self.rt, "run", str(repo), "vfail-run", "s1", "--auto-stage", expected_code=1)
         self.assertFalse(res_run["ok"])
         self.assertNotIn("preflight_event_id", res_run)
 
