@@ -48,7 +48,7 @@ flowchart TB
 
 `bbx-runtime` 的 [CLI 契约](../contracts/cli_contract.py) 10.3 定义 12 个子命令。无状态 Stdio MCP 桥 [bbx-mcp](../assembly/bbx_mcp.py) 派生 10 个工具，对应 `branch`、`work`、`review`、`exec`、`merge-main`、`status` 与恢复命令 `run`、`land-batch`、`update-spec`、`reverify`。`recast` 与 `gc` 仅经 CLI 暴露。
 
-交付按 `branch → work → review → merge-main` 推进。主控用 `bbx branch` 在共享 Git 目录的 `.git/bbx/instances/` 按分支冻结单文件快照，写入 `instance_id`、`contract_version`、`protect`、一手 `plan` 或 `goal`、`gate` 与可选会话目录。契约变化递增版本，同名实例重建轮换 ID。队长常规派工只传 `repo`、`branch`、`verify_cmd`。单片可用 `race` 竞跑，并行切片声明互斥写入范围。工兵继承一手计划与同实例、同契约版本最新的阻断报告路径，通过冻结验测后落票，全部通过后合流。孤立调用保留显式参数回退。
+交付按 `branch → work → review → merge-main` 推进。主控用 `bbx branch` 在共享 Git 目录的 `.git/bbx/instances/` 按分支冻结单文件快照，写入 `instance_id`、`contract_version`、`protect`、一手 `plan` 或 `goal`、`gate` 与可选会话目录。契约变化递增版本，同名实例重建轮换 ID。队长常规派工只传 `repo`、`branch`、`verify_cmd`。并行切片声明互斥写入范围。工兵继承一手计划与同实例、同契约版本最新的阻断报告路径，通过冻结验测后落票，全部通过后合流。孤立调用保留显式参数回退。
 
 队长常规送审只传 `repo`、`branch`。`bbx review` 校验已登记的 `child_wt` 干净，在策略锁内定格 `HEAD` 与 `refs/heads/main`，创建 CoW 副本并取三点差异。总装绑定同发布快照的审查模板与 Schema，OCC 将结构化报告只读归档到工作树外，按实例校验并追加审查记录。仅主干漂移时重审基准，修复轮次维持原值。合入按实例封存或清理快照。
 

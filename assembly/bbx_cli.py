@@ -327,7 +327,7 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
             args.repo, branch=args.branch, goal=args.goal or first_intent or args.branch, slices=slices,
             run_id=args.run_id, model=args.model, effort=args.effort,
             max_attempts=_parse_max_attempts(args.max_attempts, default=2),
-            head_start_sec=_parse_head_start(args.head_start_sec), race=int(args.race or 1),
+            head_start_sec=_parse_head_start(args.head_start_sec),
             default_verify_cmd=args.verify_cmd, agy_session_dir=agy_session_dir,
         ))
         ok = bool(res.get("ok"))
@@ -404,6 +404,7 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
             "ok": turn.ok, "exit_code": turn.exit_code, "repo_head_sha": review.head_sha,
             "main_base_sha": review.main_base_sha, "instance_id": review.instance_id, "session_id": turn.session_id,
             "summary": turn.summary, "reason": turn.reason, "detail": turn.detail,
+            "metrics": dict(turn.metrics),
             "preflight_event_id": turn.preflight_event_id or evt_id or None,
         }
         if not turn.ok:
@@ -438,7 +439,6 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
                 findings=args.findings,
                 expect_round=expect_round,
                 max_attempts=_parse_max_attempts(args.max_attempts, default=1),
-                race=int(args.race or 1),
                 fresh_session=bool(args.fresh_session),
                 rebase_target=bool(args.rebase_target),
             )

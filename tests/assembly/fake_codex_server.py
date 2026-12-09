@@ -58,7 +58,7 @@ def edit_shared_file(cwd, rel, line, value, rebase):
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def handle_turn(tid, turn_id, cwd, prompt_text, prompt, instructions, multi_agent, interrupted, race_barrier):
+def handle_turn(tid, turn_id, cwd, prompt_text, prompt, instructions, multi_agent, interrupted):
     def item_completed(item):
         send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "item": item}})
 
@@ -69,15 +69,6 @@ def handle_turn(tid, turn_id, cwd, prompt_text, prompt, instructions, multi_agen
         send({"method": "turn/completed", "params": {"threadId": tid, "turn": turn}})
 
     try:
-        if race_barrier is not None:
-            race_barrier.wait()
-            if not cwd.name.startswith(".race-1-") and interrupted.wait(5):
-                return
-
-        delay = re.search(r"TURN_DELAY=(\d+(?:\.\d+)?)", prompt_text)
-        if delay and interrupted.wait(float(delay.group(1))):
-            return
-
         if "REPEATED_FAILURES" in prompt_text:
             for index in range(4):
                 command = f"false # attempt {index + 1}" if "LEGACY_REPLAY" in prompt_text else "false"
@@ -163,7 +154,6 @@ def handle_turn(tid, turn_id, cwd, prompt_text, prompt, instructions, multi_agen
 def run_app_server():
     threads = {}
     active = {}
-    races = {}
     seq = 0
     for raw in sys.stdin:
         line = raw.strip()
@@ -203,14 +193,10 @@ def run_app_server():
             if isinstance(prompt, dict) and "round_id" in prompt and isinstance(prompt.get("intent"), str):
                 prompt_text = prompt["intent"]
             interrupted = active[tid] = threading.Event()
-            barrier = None
-            if "RACE_WORKERS" in prompt_text and cwd.name.startswith(".race-"):
-                workers = re.search(r"RACE_WORKERS=([23])", prompt_text)
-                barrier = races.setdefault(cwd.parent, threading.Barrier(int(workers[1]) if workers else 3, timeout=8))
             threading.Thread(
                 target=handle_turn,
                 args=(tid, turn_id, cwd, prompt_text, prompt, threads[tid]["instructions"],
-                      threads[tid]["multi_agent"], interrupted, barrier),
+                      threads[tid]["multi_agent"], interrupted),
                 daemon=True,
             ).start()
         elif method == "turn/interrupt":

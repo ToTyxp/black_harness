@@ -57,13 +57,13 @@ class CliContractTests(unittest.TestCase):
             "--slices-file": "/slices.json", "--slices": "[]",
         }))
         self.assertIsNone(validate_bbx_subcommand_options("work", branch | {
-            "--intent": "Implement", "--verify-cmd": "pytest", "--race": "2", "--allow": '["src/**"]',
+            "--intent": "Implement", "--verify-cmd": "pytest", "--allow": '["src/**"]',
         }))
         for mode in ({"--slices": "[]"}, {"--slices-file": "/slices.json"}):
             with self.subTest(mode=mode):
                 options = branch | mode | {"--intent": "Wave", "--verify-cmd": "pytest", "--protect": '["docs/**"]'}
                 self.assertIsNone(validate_bbx_subcommand_options("work", options))
-                for flag, value in (("--race", "1"), ("--allow", '["src/**"]'), ("--context-refs", '["README.md"]')):
+                for flag, value in (("--allow", '["src/**"]'), ("--context-refs", '["README.md"]')):
                     with self.subTest(flag=flag):
                         error = validate_bbx_subcommand_options("work", options | {flag: value})
                         self.assertIn(f"{flag} conflicts", error)
@@ -93,12 +93,7 @@ class CliContractTests(unittest.TestCase):
 
     def test_recovery_and_status_option_rules(self):
         self.assertIn("Unknown", validate_bbx_subcommand_options("stage", {}))
-        for race in ("2", "3"):
-            for flag in ("--continue", "--findings", "--rebase-target"):
-                with self.subTest(race=race, flag=flag):
-                    self.assertIn(flag, validate_bbx_subcommand_options("run", {"--race": race, flag: "[]"}))
-        self.assertIsNone(validate_bbx_subcommand_options("run", {"--race": "1", "--continue": ""}))
-        self.assertIn("--race", validate_bbx_subcommand_options("run", {"--race": "4"}))
+        self.assertIsNone(validate_bbx_subcommand_options("run", {"--continue": ""}))
         self.assertIn("run_id", validate_bbx_subcommand_options("status", {}, positionals=("/repo", "", "slice")))
         self.assertIn("repo", validate_bbx_subcommand_options("status", {}, positionals=("", "run")))
         self.assertIsNone(validate_bbx_subcommand_options("status", {}, positionals=("/repo", "run", "slice")))
@@ -124,7 +119,6 @@ class CliContractTests(unittest.TestCase):
         arguments.apply_defaults()
         self.assertEqual(arguments.arguments["head_start_sec"], DEFAULT_HEAD_START_SEC)
         self.assertEqual(arguments.arguments["max_attempts"], 2)
-        self.assertEqual(arguments.arguments["race"], 1)
         self.assertIsNone(arguments.arguments["agy_session_dir"])
         self.assertIsNone(SliceSpec("Implement", "pytest").agy_session_dir)
 
@@ -142,7 +136,8 @@ class McpContractTests(unittest.TestCase):
             self.assertLessEqual(set(schema["required"]), set(schema["properties"]))
         for name, required, fields in (
             ("branch", ["repo", "branch", "gate"], "repo branch plan goal gate protect agy_session reset"),
-            ("work", ["repo", "branch"], "repo branch verify_cmd slices intent allow protect context_refs plan prior_review race agy_session model effort"),
+            ("work", ["repo", "branch"], "repo branch verify_cmd slices intent allow protect context_refs plan prior_review agy_session model effort"),
+            ("run", ["repo", "run_id", "slice_id"], "repo run_id slice_id model effort auto_stage continue note findings expect_round max_attempts fresh_session rebase_target"),
             ("review", ["repo", "branch"], "repo branch focus multi_agent gate plan prior_review protect out agy_session effort model"),
             ("exec", ["repo"], "repo prompt prompt_text instructions schema out sandbox effort model session agy_session multi_agent"),
         ):
@@ -226,7 +221,7 @@ class McpContractTests(unittest.TestCase):
         self.assertIsNone(payload)
         options, _ = parse_bbx_subcommand_args("work", argv[1:])
         self.assertEqual(json.loads(options["--protect"]), args["protect"])
-        for key, value in (("race", 1), ("allow", ["src/**"]), ("context_refs", ["README.md"])):
+        for key, value in (("allow", ["src/**"]), ("context_refs", ["README.md"])):
             flag = "--" + key.replace("_", "-")
             with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, f"{flag} conflicts"):
                 mcp_args_to_cli_argv("work", args | {key: value})
@@ -289,21 +284,23 @@ class McpContractTests(unittest.TestCase):
                 mcp_args_to_cli_argv(command, args)
 
     def test_structured_options_and_validation(self):
-        run_args = {"repo": "/repo", "run_id": "r", "slice_id": "s", "race": 2}
-        argv, _ = mcp_args_to_cli_argv("run", {**run_args, "findings": []})
-        self.assertEqual(argv, ["run", "--race=2", "--", "/repo", "r", "s"])
-        for findings in ({}, ["bad"], [{"code": "FAILED"}]):
+        slice_args = {"repo": "/repo", "run_id": "r", "slice_id": "s"}
+        argv, _ = mcp_args_to_cli_argv("run", {**slice_args, "max_attempts": 2, "findings": []})
+        self.assertEqual(argv, ["run", "--max-attempts=2", "--", "/repo", "r", "s"])
+        findings = [{"code": "FAILED"}]
+        argv, _ = mcp_args_to_cli_argv("run", {**slice_args, "findings": findings})
+        self.assertEqual(json.loads(argv[1].removeprefix("--findings=")), findings)
+        for findings in ({}, ["bad"]):
             with self.subTest(findings=findings), self.assertRaisesRegex(ValueError, "--findings"):
-                mcp_args_to_cli_argv("run", {**run_args, "findings": findings})
-        patch_args = {key: value for key, value in run_args.items() if key != "race"}
+                mcp_args_to_cli_argv("run", {**slice_args, "findings": findings})
         with self.assertRaisesRegex(ValueError, "allowed and protected"):
-            mcp_args_to_cli_argv("update-spec", {**patch_args, "patch": {"scope": {"allowed": []}}})
+            mcp_args_to_cli_argv("update-spec", {**slice_args, "patch": {"scope": {"allowed": []}}})
         patch = {"scope": {"allowed": ["src/**"], "protected": []}}
-        argv, _ = mcp_args_to_cli_argv("update-spec", {**patch_args, "patch": patch})
+        argv, _ = mcp_args_to_cli_argv("update-spec", {**slice_args, "patch": patch})
         self.assertEqual(json.loads(argv[1].removeprefix("--patch=")), patch)
         work_args = {"repo": "/repo", "branch": "feat/test"}
         with self.assertRaisesRegex(ValueError, "--patch"):
-            mcp_args_to_cli_argv("update-spec", {**patch_args, "patch": {"tradeoff_bias": "prefer X"}})
+            mcp_args_to_cli_argv("update-spec", {**slice_args, "patch": {"tradeoff_bias": "prefer X"}})
         with self.assertRaisesRegex(ValueError, "--plan or --goal"):
             mcp_args_to_cli_argv("branch", {**work_args, "gate": "true"})
         review_argv, _ = mcp_args_to_cli_argv("review", work_args)

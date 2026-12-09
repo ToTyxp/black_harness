@@ -40,14 +40,13 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 
 - **N=1 单任务**。分支已通过 `bbx_branch` 初始化时，仅传 `repo`、`branch` 和聚焦离线 `verify_cmd`（3 键），默认省略 `intent`；可用 `allow` 收窄写入范围，通过仓库相对路径 `context_refs` 指向接口与测试（严禁传宿主 `brain/` 或绝对路径）。
 - **N>1 并行切片**。MCP 用扁平 `slices` 数组（CLI 脚本亦可用 `--slices-file`），按互不重叠的写入范围填写 `slice_id`、`scope.allowed` 与按需的模块边界短注 `intent`、`context_refs`。切片缺省的 `verify_cmd` 自动继承顶层值。
-- **单片候选竞跑**。支持 `race=2` 或 `race=3` 独立工作树同规约择一落票；若 `verify_cmd` 引用仓内测试脚本，用 `protect` 覆盖该文件。
 
 多波次派工共用同一个 `feat/<slug>`，本波合流后从新 HEAD 派下一波，中途禁止 `merge-main`。切片 `verify_cmd` 在不含 `.git`、`.git/info/exclude` 与未追踪本地配置的干净临时检出副本执行，所有来源的 `verify_cmd` 与 `gate` 均经同源静态校验。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx work <repo> --branch feat/<slug> --verify-cmd "<verify_cmd>"
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx work <repo> --branch feat/<slug> --slices-file <slices_file> --verify-cmd "<default_verify_cmd>"
-~/.gemini/config/plugins/bbx-runtime/bin/bbx work <repo> --branch feat/<slug> --intent "<intent>" --verify-cmd "<verify_cmd>" --race 2 --protect '["AGENTS.md","docs/architecture.md","tests/contracts/**"]' --agy-session <cid>
+~/.gemini/config/plugins/bbx-runtime/bin/bbx work <repo> --branch feat/<slug> --intent "<intent>" --verify-cmd "<verify_cmd>" --protect '["AGENTS.md","docs/architecture.md","tests/contracts/**"]' --agy-session <cid>
 ```
 
 ## `bbx_review` 分支收口审查与 `bbx_exec` 探路排障

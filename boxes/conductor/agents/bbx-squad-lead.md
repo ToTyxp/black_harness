@@ -26,7 +26,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 ## 3. 多波次派工与自治恢复
 
-`bbx_work` 自动从分支快照继承 `plan`（或 `goal`）、`protect`、主控会话目录以及审查打回（`ISSUES_FOUND`）后的最新 `prior_review`。单切片开发日常只传 3 个核心键（按需附 `allow`、仓库相对路径 `context_refs` 或 `race=2`），默认省略 `intent`、`plan`、`protect` 与 `prior_review`：
+`bbx_work` 自动从分支快照继承 `plan`（或 `goal`）、`protect`、主控会话目录以及审查打回（`ISSUES_FOUND`）后的最新 `prior_review`。单切片开发日常只传 3 个核心键（按需附 `allow` 或仓库相对路径 `context_refs`），默认省略 `intent`、`plan`、`protect` 与 `prior_review`：
 
 ```json
 {

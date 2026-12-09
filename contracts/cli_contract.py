@@ -61,7 +61,6 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--context-refs"),
             OptionSpec("--plan", file_operand=True),
             OptionSpec("--prior-review", file_operand=True),
-            OptionSpec("--race", choices=("1", "2", "3")),
             OptionSpec("--agy-session"),
             OptionSpec("--model"),
             OptionSpec("--effort"),
@@ -129,7 +128,6 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--findings"),
             OptionSpec("--expect-round"),
             OptionSpec("--max-attempts", dest="max_attempts"),
-            OptionSpec("--race", choices=("1", "2", "3")),
             OptionSpec("--fresh-session", dest="fresh_session", takes_value=False),
             OptionSpec("--rebase-target", dest="rebase_target", takes_value=False),
         ),
@@ -188,7 +186,7 @@ _MCP_VERIFY_CMD_DESCRIPTION = (
     "and no untracked .env. Use focused offline unit tests, contract tests, or syntax checks. "
     "Avoid repo/Git gates such as make check-fast or repo_gates.py."
 )
-_MCP_INTEGER_OPTIONS = frozenset({"--race", "--expect-round", "--max-attempts"})
+_MCP_INTEGER_OPTIONS = frozenset({"--expect-round", "--max-attempts"})
 _MCP_TOOL_DESCRIPTIONS = {
     "branch": "Initialize or update a delivery branch worktree and its deterministic branch contract snapshot (coordinator only).",
     "work": "Run one task or a batch of parallel slices in isolated worktrees, inheriting the branch contract snapshot.",
@@ -438,7 +436,7 @@ def validate_bbx_subcommand_options(
             return "branch requires --plan or --goal"
     elif subcommand == "work":
         if "--slices" in options or "--slices-file" in options:
-            for flag in ("--race", "--allow", "--context-refs"):
+            for flag in ("--allow", "--context-refs"):
                 if flag in options:
                     return f"work {flag} conflicts with --slices or --slices-file"
         elif "--intent" in options and not options.get("--verify-cmd", "").strip():
@@ -451,10 +449,6 @@ def validate_bbx_subcommand_options(
             return "status slice_id requires run_id"
         if run_id and not repo:
             return "status run_id requires repo"
-    elif subcommand == "run" and options.get("--race") in ("2", "3"):
-        for flag in ("--continue", "--findings", "--rebase-target"):
-            if flag in options:
-                return f"run --race 2 or 3 conflicts with {flag}"
 
     for flag in _JSON_OPTIONS:
         if flag not in options or (flag in ("--slices", "--patch") and options[flag] == "-"):

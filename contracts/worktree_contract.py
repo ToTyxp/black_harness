@@ -130,7 +130,6 @@ class WorktreeOccPort(Protocol):
         effort: Optional[str] = None,
         max_attempts: int = 2,
         head_start_sec: float = DEFAULT_HEAD_START_SEC,
-        race: int = 1,
         default_verify_cmd: Optional[str] = None,
         agy_session_dir: Optional[str] = None,
     ) -> Mapping[str, Any]: ...
@@ -173,7 +172,6 @@ class WorktreeOccPort(Protocol):
         findings: Optional[str] = None,
         expect_round: Optional[int] = None,
         max_attempts: int = 1,
-        race: int = 1,
         fresh_session: bool = False,
         rebase_target: bool = False,
     ) -> Mapping[str, Any]: ...

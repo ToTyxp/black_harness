@@ -82,18 +82,10 @@ class Trial:
     def run(self, sid, *args, code=0):
         return self.cli("run", self.run_id, sid, "--auto-stage", *args, code=code)
 
-    def work(self, *args, code=0, single=False):
-        if single:
-            [item] = self.slices
-            scope = item["scope"]
-            mode = (
-                "--intent", item["intent"], "--verify-cmd", item["verify_cmd"], "--allow", json.dumps(scope["allowed"]),
-            )
-        else:
-            mode = ("--slices", json.dumps(self.slices))
+    def work(self, *args, code=0):
         scorecard = self.cli(
             "work", "--branch", self.branch, "--goal", self.run_id, "--run-id", self.run_id,
-            "--head-start-sec", "0", *mode, *args, code=code,
+            "--head-start-sec", "0", "--slices", json.dumps(self.slices), *args, code=code,
         )
         self._remember_run(self.status())
         self.batches.append(scorecard)
@@ -281,36 +273,6 @@ def loop_breaker(runtime, root):
     return before, {**after, "cutoff_ms": cutoff_ms}, new.batches, turn["preflight_event_id"]
 
 
-def race(runtime, root):
-    path = "src/raced.txt"
-    old = Trial(runtime, root, "race-old", [
-        slice_spec(sid, f"SLICE_TARGET={path} {delay}", path)
-        for sid, delay in (("slow-one", "TURN_DELAY=5"), ("slow-two", "TURN_DELAY=5"), ("fast", ""))
-    ])
-    old.begin_baseline()
-    choices = [old.baseline_run(sid) for sid in old.init["planned_slices"]]
-    fastest = min(choices, key=lambda row: row["turn"]["metrics"]["elapsed_sec"])
-    assert fastest["slice_id"] == "fast", choices
-    before = old.result()
-
-    new = Trial(runtime, root, "race-new", [slice_spec("race", f"SLICE_TARGET={path} RACE_WORKERS", path)])
-    cursor = runtime.ledger.current_tail_cursor()
-    winner = new.work("--race", "3", single=True)["results"][0]
-    assert winner["staged"] and winner["race_winner"] == 1, winner
-    assert [(candidate["ok"], candidate["reason"]) for candidate in winner["race_candidates"]] == [
-        (True, ""), (False, "turn_cancelled"), (False, "turn_cancelled"),
-    ], winner
-    after = new.result()
-    assert after["wall_ms"] < 5000 and after["rounds"] == 1, after
-    records, _ = runtime.ledger.read_outbound_allowlist_batch(since_cursor=cursor)
-    assert sorted((row["action"], row["exit_code"], row["anomaly_type"])
-                  for row in records if row["component"] == "codex_runner") == [
-        ("turn_complete", 0, "NONE"), ("turn_failed", 130, "NONE"), ("turn_failed", 130, "NONE"),
-    ], records
-    assert runtime.ledger.summarize_recent(workspace=str(new.repo)).anomaly_count == 0
-    return before, after, new.batches
-
-
 def read_scorecards(config, logs, batches, breaker_event_id):
     ledger = build_runtime(config_dir=config, log_dir=logs).ledger
     records, _ = ledger.read_outbound_allowlist_batch()
@@ -372,9 +334,6 @@ def main():
                     old, new, batches, breaker_id = loop_breaker(runtime, root)
                     scenarios["Repeated command failure"] = {"old": old, "new": new}
                     scorecards.extend(batches)
-                    old, new, batches = race(runtime, root)
-                    scorecards.extend(batches)
-                    scenarios["Race with two slow branches"] = {"old": old, "new": new}
                 finally:
                     drained = runtime.runner.drain_pool(10)
                 assert drained, "The local fake Codex pool did not drain"

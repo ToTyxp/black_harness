@@ -1,15 +1,35 @@
-"""Batch work, race validation, and failure telemetry through the runtime snapshot."""
+"""Batch work, argument validation, and receipt telemetry."""
 
 from __future__ import annotations
 
 import json
+from unittest.mock import patch
 
+from assembly.container import build_runtime
 from boxes.fact_ledger import FactLedger
+from contracts.runner_contract import TurnResult
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import git
 
 
 class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
+    def test_review_receipt_exposes_turn_metrics(self) -> None:
+        repo = self.tmp / "review-metrics"
+        self.init_repo(repo)
+        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        args = (str(repo), "--branch", "feat/review-metrics")
+        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
+        self._local_bbx(rt, "branch", *args, "--goal", "Review metrics", "--gate", "true")
+        metrics = {"subagent_spawns": 1, "step_count": 2}
+        turns = (
+            TurnResult(False, 124, reason="turn_timeout", metrics=metrics),
+            TurnResult(True, 0, raw_text='{"verdict":"PASS","intent_aligned":true}', metrics=metrics),
+        )
+        for turn in turns:
+            with self.subTest(ok=turn.ok), patch.object(rt.runner, "run_turn", return_value=turn):
+                receipt = self._local_bbx(rt, "review", *args, "--multi-agent", expected_code=turn.exit_code)
+                self.assertEqual(receipt["metrics"], metrics)
+
     def test_slices_file_merges_protect_and_rejects_disallowed_verify_commands(self) -> None:
         repo = self.tmp / "file-batch"
         self.init_repo(repo)
@@ -45,29 +65,11 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual([run["run_id"] for run in status["runs"]], [work["run_id"]])
         self.assertNotEqual(git(repo, "show-ref", "--verify", "refs/heads/feat/denied", check=False).returncode, 0)
 
-    def test_work_race_with_protected_path_and_shared_validation(self) -> None:
-        repo = self.tmp / "race"
+    def test_invalid_work_and_spec_options(self) -> None:
+        repo = self.tmp / "invalid-options"
         self.init_repo(repo)
-        code, work = self._run_bbx(
-            "work", str(repo), "--branch", "feat/race", "--intent", "SLICE_TARGET=winner.txt RACE_WORKERS=2",
-            "--verify-cmd", "test -s winner.txt", "--allow", "winner.txt,README.md",
-            "--protect", '["README.md"]', "--race", "2",
-        )
-        self.assertEqual(code, 0, work)
-        self.assertEqual(work["changed_files"], ["winner.txt"])
-        [result] = work["results"]
-        self.assertEqual(result["race_winner"], 1)
-        self.assertEqual(len(result["race_candidates"]), 2)
-        _, status = self._run_bbx("status", str(repo), work["run_id"], "s1")
-        self.assertEqual(status["run"]["slices"]["s1"]["spec"]["scope"]["protected"], ["README.md"])
-
-        slices = [{"slice_id": sid, "intent": "Write", "scope": {"allowed": ["winner.txt"]}}
-                  for sid in ("a", "b")]
         for args, detail in (
-            (("work", str(repo), "--branch", "feat/multi", "--slices", json.dumps(slices), "--race", "2"),
-             "--race conflicts"),
             (("work", str(repo), "--branch", "feat/no-verifier", "--intent", "Write"), "requires --verify-cmd"),
-            (("run", str(repo), "batch", "s1", "--race", "2", "--continue"), "conflicts with --continue"),
             (("update-spec", str(repo), "batch", "s1", "--patch", '{"scope":{"allowed":[]}}'),
              "requires both allowed and protected"),
         ):
