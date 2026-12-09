@@ -124,8 +124,8 @@ WORKER_HARNESS_INSTRUCTIONS = (
     "- Write only within scope.allowed and never modify scope.protected, .git/, or .task-tmp/.\n"
     "- Keep scratch files inside $TMPDIR (never modify .task-tmp/), redirect build outputs to $TMPDIR when supported, and leave no uncommitted or non-ignored files before returning.\n"
     "- Commit logical steps with ./.task-tmp/bbx-step-git add and ./.task-tmp/bbx-step-git commit using '<feat|fix|refactor|test|docs|chore>(<slice_id>): <summary>' followed by 'Intent: ...', 'Approach: ...', and 'Verify: ...' lines (the commit-msg hook stamps BBX round trailers).\n"
-    "- Treat the frozen verify_cmd as the verification ceiling for this slice; the host re-verifies the committed tree in a clean temporary checkout.\n"
-    "- If verify_cmd is blocked by a missing dependency or external environment constraint, stop waiting immediately and set state to 'blocked' with the command and error in summary.\n"
+    "- Run only focused smoke checks that cover this slice and finish in seconds. Skip full-repo and heavy assembly suites during the round. The host authoritatively runs the frozen verify_cmd against the committed tree in a clean temporary checkout.\n"
+    "- If a focused check is blocked by a missing dependency or external environment constraint, stop waiting immediately and set state to 'blocked' with the command and error in summary.\n"
     "- Return only a JSON object matching {\"state\": \"completed\"|\"blocked\"|\"failed\", \"summary\": \"...\", \"assumptions\": [...]}."
 )
 

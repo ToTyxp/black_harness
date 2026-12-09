@@ -13,5 +13,4 @@ check-fast:
 
 check: check-fast
 	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_docs_and_notes.py --mode history --base-sha "$(BASE_SHA)"
-	PYTHONPATH=. $(PYTHON) -B -m unittest discover -s tests/contracts -t . -p "test_*.py"
-	PYTHONPATH=. $(PYTHON) -B -m unittest discover -s tests/assembly -t . -p "test_*.py"
+	PYTHONPATH=. $(PYTHON) -B scripts/run_tests_parallel.py tests/contracts tests/assembly
