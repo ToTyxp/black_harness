@@ -1,12 +1,16 @@
 """Merge cleanup preserves dirty, locked, and open worktrees."""
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git
+from boxes.worktree_occ._state import write_json
 from contracts.runner_contract import TurnRequest
+from contracts.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import OccTestBase, command, complete
 from vocab import BbxError
 
@@ -63,6 +67,56 @@ class OccMergeCleanupExam(OccTestBase):
                 self.assertEqual(_git.head(child), verified)
                 self.assertEqual(list(records.iterdir()) if records.exists() else [], before)
                 command(self.repo, "worktree", "unlock", str(child))
+
+    def test_merge_recovery_and_cleanup_are_owned_by_the_branch_instance(self):
+        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        contract = BranchContract(goal="Deliver", agy_session_dir=str(self.root))
+        first = engine.branch_configure(self.repo, "delivery", contract)
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
+        command(child, "commit", "--allow-empty", "-m", "Delivery")
+        verified = _git.head(child)
+        _, state = _git.repository(self.repo)
+        advance = _git.advance
+
+        def fail_after_merge(*args, **kwargs):
+            advance(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            with patch.object(_git, "advance", side_effect=fail_after_merge), self.assertRaises(KeyboardInterrupt):
+                engine.merge_main(self.repo, "delivery", verified)
+            records = state.subdir("merges")
+            pending, = records.glob(".*.pending")
+            old_record = json.loads(pending.read_bytes())
+            del old_record["cleanup"]
+            write_json(pending, old_record)
+            self.assertEqual(engine.child_create(self.repo, "delivery").instance_id, first.instance_id)
+            sealed = _delivery.load_branch_snapshot(state, first.target_ref)
+            self.assertEqual(sealed.merged_verified_sha, verified)
+            self.assertEqual(list(state.subdir("merges").glob(".*.pending")), [])
+            self.assertTrue(child.is_dir())
+            self.assertEqual(engine.status(self.repo)["branches"], [])
+            with self.assertRaises(BbxError) as stale:
+                engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True})
+            self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
+        first_receipt = engine.merge_main(self.repo, "delivery", verified)
+        second = engine.branch_configure(self.repo, "delivery", contract, reset=True)
+        self.assertNotEqual(second.instance_id, first.instance_id)
+        self.assertEqual(_git.head(child), verified)
+        with patch.object(_git, "advance", side_effect=fail_after_merge), self.assertRaises(KeyboardInterrupt):
+            engine.merge_main(self.repo, "delivery", verified, cleanup=True)
+        third = engine.branch_configure(self.repo, "delivery", contract)
+        self.assertNotIn(third.instance_id, (first.instance_id, second.instance_id))
+        self.assertEqual(_git.head(child), verified)
+        receipts = {row["instance_id"]: row for row in state.records("merges")}
+        self.assertEqual(set(receipts), {first.instance_id, second.instance_id})
+        self.assertEqual(receipts[first.instance_id]["main_before"], first_receipt["main_before"])
+        self.assertIsNone(third.merged_verified_sha)
+        third_receipt = engine.merge_main(self.repo, "delivery", verified, cleanup=True)
+        self.assertEqual(third_receipt["instance_id"], third.instance_id)
+        self.assertFalse(child.exists())
+        self.assertIsNone(_delivery.load_branch_snapshot(state, third.target_ref))
+
 
     def test_merge_dispositions_and_gc_preserve_dirty_moved_and_open_clones(self):
         def worker(request):
