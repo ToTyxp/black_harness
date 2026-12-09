@@ -337,7 +337,7 @@ class RouteExecutionTests(unittest.TestCase):
         }
         self.assertCountEqual(
             [f"tests.assembly.{name}" for name in router.CORE_ASSEMBLY],
-            modules.difference(router.RELEASE_SMOKE_MODULES, ("tests.assembly.test_bt_experiment",)),
+            modules.difference(router.CORE_EXCLUDE_MODULES),
         )
 
     def test_snapshot_without_git_runs_all_tests_without_history(self):
@@ -369,22 +369,26 @@ class RouteExecutionTests(unittest.TestCase):
     def test_dispatches_each_tier_with_correct_runner_arguments(self):
         modules = ("tests.contracts.test_codex_runner",)
         experiment = ("tests.assembly.test_bt_experiment",)
+        release_exclusions = (
+            "tests.assembly.test_assembly_release,tests.assembly.test_assembly_publish_from_git,"
+            "tests.assembly.test_assembly_mcp_snapshot,tests.assembly.test_v10_assembly_smoke"
+        )
+        core_path = "contracts/example.py"
+        core_args = [*router.TEST_DIRECTORIES, "--exclude-modules"]
         cases = (
-            ("docs-only", (), None),
-            ("box-local", modules, [*modules, "--max-workers", "4"]),
-            ("bt-experiment", experiment, list(experiment)),
-            ("core-full", (), [
-                *router.TEST_DIRECTORIES, "--exclude-modules",
-                "tests.assembly.test_assembly_release,tests.assembly.test_assembly_publish_from_git,"
-                "tests.assembly.test_assembly_mcp_snapshot,tests.assembly.test_v10_assembly_smoke",
-            ]),
-            ("release-full", (), list(router.TEST_DIRECTORIES)),
+            ("docs-only", (), (), None),
+            ("box-local", (), modules, [*modules, "--max-workers", "4"]),
+            ("bt-experiment", ("scripts/bt_squad_experiment.py",), experiment, list(experiment)),
+            ("core-full", (core_path,), (), [*core_args, f"{release_exclusions},{experiment[0]}"]),
+            ("core-full", (core_path, "scripts/bt_squad_experiment.py"), (), [*core_args, release_exclusions]),
+            ("core-full", (core_path, "tests/assembly/test_bt_experiment.py"), (), [*core_args, release_exclusions]),
+            ("release-full", (), (), list(router.TEST_DIRECTORIES)),
         )
         root = Path(".")
-        for tier, selected, runner_args in cases:
-            with self.subTest(tier=tier), patch.object(router.subprocess, "run") as run:
+        for tier, paths, selected, runner_args in cases:
+            with self.subTest(tier=tier, paths=paths), patch.object(router.subprocess, "run") as run:
                 run.return_value.returncode = 0
-                route = router.Route(tier, "a" * 40, (), True, "test route", selected)
+                route = router.Route(tier, "a" * 40, paths, True, "test route", selected)
                 self.assertEqual(router.run_route(root, route), 0)
                 commands = [call.args[0][2:] for call in run.call_args_list]
                 expected = [["scripts/checks/check_docs_and_notes.py", "--mode", "history", "--base-sha", "a" * 40]]

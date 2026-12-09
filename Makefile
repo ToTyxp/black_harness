@@ -24,5 +24,5 @@ check-affected: check-fast
 
 check-core: check-fast
 	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_docs_and_notes.py --mode history --base-sha "$(BASE_SHA)"
-	excluded=$$(PYTHONPATH=. $(PYTHON) -B -c 'from scripts.route_affected_tests import RELEASE_SMOKE_MODULES; print(",".join(RELEASE_SMOKE_MODULES))') && \
+	excluded=$$(PYTHONPATH=. $(PYTHON) -B -c 'from scripts.route_affected_tests import CORE_EXCLUDE_MODULES; print(",".join(CORE_EXCLUDE_MODULES))') && \
 		PYTHONPATH=. $(PYTHON) -B scripts/run_tests_parallel.py tests/contracts tests/assembly --exclude-modules "$$excluded"

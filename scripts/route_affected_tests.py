@@ -19,6 +19,7 @@ RELEASE_SMOKE_MODULES = (
     "tests.assembly.test_assembly_mcp_snapshot",
     "tests.assembly.test_v10_assembly_smoke",
 )
+CORE_EXCLUDE_MODULES = (*RELEASE_SMOKE_MODULES, "tests.assembly.test_bt_experiment")
 BT_EXPERIMENT_TEST = "tests/assembly/test_bt_experiment.py"
 BT_EXPERIMENT_PATHS = {"scripts/bt_squad_experiment.py", BT_EXPERIMENT_TEST}
 RELEASE_INPUTS = {
@@ -298,7 +299,8 @@ def run_route(root, route):
         return 0
     args = list(route.modules or TEST_DIRECTORIES)
     if route.tier == "core-full":
-        args.extend(("--exclude-modules", ",".join(RELEASE_SMOKE_MODULES)))
+        excluded = CORE_EXCLUDE_MODULES if BT_EXPERIMENT_PATHS.isdisjoint(route.paths) else RELEASE_SMOKE_MODULES
+        args.extend(("--exclude-modules", ",".join(excluded)))
     elif route.tier == "box-local":
         args.extend(("--max-workers", "4"))
     return subprocess.run([*python, "scripts/run_tests_parallel.py", *args], cwd=root).returncode
