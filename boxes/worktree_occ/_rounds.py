@@ -111,12 +111,8 @@ def _retry_findings(attempt):
     ) if key in attempt}, ensure_ascii=False)
 
 
-def _can_continue_work(item):
-    previous = latest(item)
-    if not previous:
-        return False
-    session_id = _round_session(previous)
-    if not session_id or (previous["state"] != "started" and session_id != item["session_id"]):
+def _can_continue_work(previous):
+    if not _round_session(previous):
         return False
     return previous.get("fence_ok") is True or not (
         previous.get("failure") or previous.get("recovery_error")
@@ -220,7 +216,7 @@ class SliceRounds:
             can_reverify = reverify and previous and (
                 previous["dispatch_kind"] == "reverify" or previous.get("turn", {}).get("worker_state") == "completed"
             )
-            if interrupted and not (resume or can_reverify or (work_retry and _can_continue_work(item))):
+            if interrupted and not (resume or can_reverify or (work_retry and _can_continue_work(previous))):
                 raise BbxError("round", "ROUND_INTERRUPTED", previous["round_id"])
         if interrupted:
             self._recover(repo, state, run, item, previous)
@@ -230,12 +226,14 @@ class SliceRounds:
             require_open(run, item)
             previous = latest(item)
             work_findings = None
-            if work_retry and previous:
+            # Older recast records clear the session without recording the round boundary.
+            if (work_retry and previous and previous["round_id"] != item.get("recast_after_round_id")
+                    and _round_session(previous) == item["session_id"]):
                 if error := previous.get("recovery_error"):
                     raise BbxError(error["phase"], error["code"], error["error"], details={
                         "round_id": previous["round_id"], "fence_ok": False, "recovery_error": error,
                     })
-                if _can_continue_work(item):
+                if _can_continue_work(previous):
                     resume = True
                     work_findings = _retry_findings(previous)
             base = slice_base(run, item)

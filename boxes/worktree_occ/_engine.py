@@ -514,7 +514,8 @@ class WorktreeOccEngine:
                 previous = latest(item)
                 if previous and previous["state"] == "started":
                     previous.update(state="finished", ok=False, reason="SLICE_RECAST")
-                item.update(pending_recast=None, head_sha=base, session_id=None)
+                item.update(pending_recast=None, head_sha=base, session_id=None,
+                            recast_after_round_id=previous["round_id"] if previous else None)
                 item.setdefault("recasts", []).append(pending)
                 state.save_run(run)
             return {"run_id": run_id, "slice_id": slice_id, "head_sha": base, **pending}

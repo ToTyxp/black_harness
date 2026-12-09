@@ -10,6 +10,7 @@ from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
 from contracts.runner_contract import TurnResult
 from tests.contracts._occ_test_base import OccTestBase, command, complete, parsed_prompt
+from vocab import BbxError
 
 
 class OccRecoveryExam(OccTestBase):
@@ -181,47 +182,83 @@ class OccRecoveryExam(OccTestBase):
         self.assertEqual((Path(recovered["child_wt"]) / "src/timeout.txt").read_text(), "timeout\n")
 
     def test_work_retry_checks_interrupted_round_audit_before_resuming(self):
-        for allowed in (True, False):
-            with self.subTest(allowed=allowed):
+        requests = []
+
+        def worker(request):
+            requests.append(request)
+            if len(requests) == 1:
+                self.commit(request)
+            return TurnResult(True, 0, worker_state="completed", session_id="interrupted-session")
+
+        engine = WorktreeOccEngine(worker)
+        with patch.object(engine._rounds, "_audit", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.work_timeout(engine, "allowed")
+        first, = engine.status(self.repo, "allowed")["run"]["slices"]["timeout"]["rounds"]
+        self.assertEqual(first["state"], "started")
+        self.assertEqual(first["turn"]["session_id"], "interrupted-session")
+        head = _git.head(requests[0].cwd)
+
+        result = self.work_timeout(engine, "allowed")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[1].session_id, "interrupted-session")
+        prompt = parsed_prompt(requests[1])
+        self.assertEqual(prompt["expected_head_sha"], head)
+        self.assertEqual(json.loads(prompt["findings"]), {
+            "round_id": "r1", "reason": "ROUND_INTERRUPTED", "head_sha": head,
+        })
+
+    def test_work_retry_blocks_on_recovery_error_until_recast(self):
+        for run_id, session_id in (("bound", "interrupted-session"), ("unbound", None),
+                                   ("legacy", "old-session")):
+            with self.subTest(run_id=run_id):
                 requests = []
-                run_id = "allowed" if allowed else "denied"
 
                 def worker(request):
                     requests.append(request)
                     if len(requests) == 1:
-                        self.commit(request, destination=None if allowed else "src/protected.txt")
-                    return TurnResult(True, 0, worker_state="completed", session_id="interrupted-session")
+                        self.commit(request, destination="src/protected.txt")
+                        return TurnResult(True, 0, worker_state="completed", session_id=session_id)
+                    self.commit(request)
+                    return complete()
 
                 engine = WorktreeOccEngine(worker)
                 with patch.object(engine._rounds, "_audit", side_effect=KeyboardInterrupt):
                     with self.assertRaises(KeyboardInterrupt):
                         self.work_timeout(engine, run_id)
-                item = engine.status(self.repo, run_id)["run"]["slices"]["timeout"]
-                self.assertEqual(item["rounds"][0]["state"], "started")
-                self.assertEqual(item["rounds"][0]["turn"]["session_id"], "interrupted-session")
-                head = _git.head(requests[0].cwd)
+                if session_id is None:
+                    # A completed receipt can enter audit recovery through reverify without a session.
+                    with self.assertRaises(BbxError) as caught:
+                        engine.reverify_slice(self.repo, run_id, "timeout")
+                    self.assertEqual(caught.exception.code, "NO_COMPLETED_CANDIDATE")
+                for _ in range(2):
+                    denied = self.work_timeout(engine, run_id)
+                    self.assertFalse(denied["ok"], denied)
+                    row = denied["results"][0]
+                    self.assertEqual((row["phase"], row["reason"]), ("audit", "GIT_FENCE_DENY"))
+                    self.assertFalse(row["fence_ok"])
+                self.assertEqual(len(requests), 1)
+                first, = engine.status(self.repo, run_id)["run"]["slices"]["timeout"]["rounds"]
+                self.assertEqual(first["state"], "finished")
+                self.assertEqual(first["recovery_error"]["code"], "GIT_FENCE_DENY")
 
-                result = self.work_timeout(engine, run_id)
-                if allowed:
-                    self.assertTrue(result["ok"], result)
-                    self.assertEqual(len(requests), 2)
-                    self.assertEqual(requests[1].session_id, "interrupted-session")
-                    prompt = parsed_prompt(requests[1])
-                    self.assertEqual(prompt["expected_head_sha"], head)
-                    self.assertEqual(json.loads(prompt["findings"]), {
-                        "round_id": "r1", "reason": "ROUND_INTERRUPTED", "head_sha": head,
-                    })
-                else:
-                    for denied in (result, self.work_timeout(engine, run_id)):
-                        self.assertFalse(denied["ok"], denied)
-                        row = denied["results"][0]
-                        self.assertEqual((row["phase"], row["reason"]), ("audit", "GIT_FENCE_DENY"))
-                        self.assertFalse(row["fence_ok"])
-                    self.assertEqual(len(requests), 1)
-                    item = engine.status(self.repo, run_id)["run"]["slices"]["timeout"]
-                    first, = item["rounds"]
-                    self.assertEqual(first["state"], "finished")
-                    self.assertEqual(first["recovery_error"]["code"], "GIT_FENCE_DENY")
+                engine.recast_slice(self.repo, run_id, "timeout")
+                if run_id == "legacy":
+                    _, state = _git.repository(self.repo)
+                    ledger = state.run(run_id)
+                    del ledger["slices"]["timeout"]["recast_after_round_id"]
+                    state.save_run(ledger)
+                rebuilt = self.work_timeout(engine, run_id)
+                self.assertTrue(rebuilt["ok"], rebuilt)
+                self.assertEqual(len(requests), 2)
+                self.assertIsNone(requests[1].session_id)
+                prompt = parsed_prompt(requests[1])
+                self.assertEqual((prompt["round_id"], prompt["expected_head_sha"]), ("r2", self.base))
+                self.assertEqual(prompt["findings"], "")
+                old, new = engine.status(self.repo, run_id)["run"]["slices"]["timeout"]["rounds"]
+                self.assertEqual(old, first)
+                self.assertEqual(rebuilt["results"][0]["staged_oid"], new["head_sha"])
 
     def test_work_timeout_does_not_auto_heal_on_prior_round_commits(self):
         requests = []

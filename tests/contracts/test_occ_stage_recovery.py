@@ -2,7 +2,7 @@
 
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
@@ -29,7 +29,8 @@ class OccStageRecoveryExam(OccTestBase):
             self.commit(request)
             return complete()
 
-        engine = WorktreeOccEngine(worker)
+        dispatch = Mock(side_effect=worker)
+        engine = WorktreeOccEngine(dispatch)
         options = dict(branch="delivery", run_id="batch", head_start_sec=0,
                        default_verify_cmd="test -f base.txt",
                        slices=[{"slice_id": "resume", "intent": "Write a file", "scope": {"allowed": ["src/**"]}}])
@@ -48,10 +49,12 @@ class OccStageRecoveryExam(OccTestBase):
         self.assertIsNotNone(oid)
         self.assertIsNone(pending["staged_oid"])
 
-        with patch.object(engine, "run_slice") as dispatch, self.verifier() as verify:
+        dispatch.assert_called_once()
+        dispatch.reset_mock()
+        with self.verifier() as verify:
             result = engine.work(self.repo, **options)
-            dispatch.assert_not_called()
             verify.assert_not_called()
+        dispatch.assert_not_called()
         self.assertTrue(result["ok"], result)
         self.assertTrue(result["results"][0]["resumed_pending_stage"])
         self.assertEqual(result["results"][0]["staged_oid"], oid)
