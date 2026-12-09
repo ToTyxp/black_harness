@@ -16,7 +16,7 @@ from .wire import APPROVAL_METHODS
 
 
 DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS = "Follow the task instructions and report the outcome accurately."
-DETACH_TIMEOUT_SEC = 2.0
+DETACH_TIMEOUT_SEC = 3.0
 NON_TOOL_ITEMS = {"agentMessage", "userMessage", "reasoning", "plan", "enteredReviewMode", "exitedReviewMode"}
 _TIER_FAILURE_HINTS = (
     "unsupported", "invalid", "unavailable", "not available", "not supported", "unknown",
