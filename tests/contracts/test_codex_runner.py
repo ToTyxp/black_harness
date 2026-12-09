@@ -1,5 +1,6 @@
-"""Runner preflight, local Unix transport, and pool lifecycle contracts."""
+"""Runner preflight, app-server routing, local Unix transport, and pool lifecycle contracts."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import os
@@ -10,14 +11,17 @@ from tempfile import TemporaryDirectory
 from threading import Event
 import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from boxes.codex_runner import CodexRunner, DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS
+from boxes.codex_runner.app_server import AppServer, TurnRoute
+from boxes.codex_runner.daemon import Pool
 from boxes.codex_runner.home import inherited_effort, prepare_home
+from boxes.codex_runner.runner import _request, _result
 from boxes.codex_runner.transport import LineReader
 from boxes.codex_runner.wire import PoolProtocolError, encode, read_state
 from contracts.guard_contract import RpcApprovalDecision
-from contracts.runner_contract import PoolLiveSnapshot, TurnRequest
+from contracts.runner_contract import PoolLiveSnapshot, TurnRequest, WORKER_RECEIPT_SCHEMA
 from tests.contracts._codex_runner_test_base import APPROVALS, CUSTOM_SCHEMA, LiveRunnerTestBase
 
 
@@ -140,6 +144,95 @@ class OfflineRunnerTests(unittest.TestCase):
             self.assertEqual(fs_map.get(str(root / ".ssh")), "none")
             for name in ("auth.json", ".env", "config.toml", "proxy-switcher-backups"):
                 self.assertEqual(fs_map.get(str(source / name)), "none")
+
+
+class RunnerRoutingTests(unittest.IsolatedAsyncioTestCase):
+    def test_thread_parent_and_collab_receivers_route_children(self) -> None:
+        app = AppServer()
+        route = app.routes["parent"] = TurnRoute()
+        other = app.routes["other"] = TurnRoute()
+        cases = (
+            ("thread/started", {"thread": {
+                "id": "camel", "parentThreadId": "parent",
+                "source": {"subAgent": {"thread_spawn": {"parent_thread_id": "other"}}},
+            }}, "camel"),
+            ("thread/started", {"thread": {"id": "snake", "parent_thread_id": "parent"}}, "snake"),
+            ("item/completed", {"threadId": "parent", "item": {
+                "type": "collabAgentToolCall", "tool": "sendInput",
+                "receiverThreadIds": ["receiver", "parent", "other", "", None],
+            }}, "receiver"),
+        )
+        for method, params, child in cases:
+            with self.subTest(child=child):
+                app.dispatch({"method": method, "params": params})
+                self.assertIs(app.routes.get(child), route)
+        self.assertEqual(route.children, {"camel", "snake", "receiver"})
+        self.assertIs(app.routes["other"], other)
+        self.assertEqual(other.children, set())
+
+    async def test_subagent_activity_replay_detaches_before_retryable_timeout_receipt(self) -> None:
+        cwd = str(Path(__file__).resolve().parent)
+        request = TurnRequest(
+            cwd, cwd, "Replay", session_id="parent", multi_agent=True, timeout_sec=0.25,
+            output_schema=WORKER_RECEIPT_SCHEMA,
+        )
+        identity = {}
+        pool = Pool(Path(cwd), identity, {})
+        app = pool.app
+        app.reader = asyncio.get_running_loop().create_future()
+        self.addCleanup(app.reader.cancel)
+        interrupted = set()
+        unsubscribed = set()
+        approval_params = {"threadId": "child", "turnId": "child-turn", "command": "pwd"}
+
+        def notice(method, **params):
+            app.dispatch({"method": method, "params": params})
+
+        def send_rpc(message):
+            method, params, request_id = message.get("method"), message.get("params", {}), message["id"]
+            result = {}
+            if method == "model/list":
+                result = {"data": []}
+            elif method == "thread/resume":
+                result = {"thread": {"id": "parent", "cwd": cwd}}
+            elif method == "turn/start":
+                result = {"turn": {"id": "parent-turn"}}
+                notice("turn/started", threadId="parent", turn=result["turn"])
+                notice("item/started", threadId="parent", turnId="parent-turn",
+                       item={"id": "activity", "type": "subAgentActivity", "agentThreadId": "child"})
+                notice("turn/started", threadId="child", turn={"id": "child-turn"})
+                app.dispatch({"id": "child-approval", "method": APPROVALS[0], "params": approval_params})
+            elif request_id == "child-approval":
+                notice("item/started", threadId="child", turnId="child-turn",
+                       item={"id": "command", "type": "commandExecution", "command": "pwd"})
+                return
+            elif method == "turn/interrupt":
+                interrupted.add((params["threadId"], params["turnId"]))
+            elif method == "thread/unsubscribe":
+                unsubscribed.add(params["threadId"])
+            app.dispatch({"id": request_id, "result": result})
+
+        async def receive_receipt(response):
+            self.assertEqual(interrupted, {("parent", "parent-turn"), ("child", "child-turn")})
+            self.assertEqual(unsubscribed, {"parent", "child"})
+            self.assertFalse(app.routes)
+            self.assertFalse(pool.turns)
+            result = _result(request, response)
+            self.assertEqual((result.ok, result.exit_code, result.reason), (False, 124, "turn_timeout"))
+            self.assertTrue(result.can_retry_salvage)
+            self.assertEqual(result.metrics["subagent_spawns"], 1)
+            self.assertEqual(result.metrics["approval_green"], 1)
+            self.assertEqual(result.metrics["last_tool_kind"], "commandExecution")
+
+        connection = Mock(
+            approve=AsyncMock(return_value=({"decision": "accept"}, True)),
+            receive=AsyncMock(side_effect=asyncio.Event().wait),
+            send=AsyncMock(side_effect=receive_receipt),
+        )
+        with patch.object(app, "send", side_effect=send_rpc), patch.object(app, "drain", new_callable=AsyncMock):
+            await pool.run_turn({"identity": identity, "turn": _request(request)}, connection)
+        connection.approve.assert_awaited_once_with(APPROVALS[0], approval_params)
+        connection.send.assert_awaited_once()
 
 
 class RunnerPoolTests(LiveRunnerTestBase):

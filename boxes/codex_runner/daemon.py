@@ -356,8 +356,7 @@ class Pool:
                 result = task.result()
                 if turn.usage.last_updated:
                     self.recent = result["metrics"]
-                if result["reason"] in ("turn_timeout", "turn_loop_breaker"):
-                    # Cleanup has its own RPC budget after an early turn exit.
+                if result["reason"] == "turn_loop_breaker":
                     await connection.send(result)
                     result = None
         finally:
@@ -372,6 +371,7 @@ class Pool:
                 self.last_turn_finished = time.monotonic()
                 self.changed.set()
         if result is not None:
+            # Timeout salvage can inspect the worktree as soon as the client receives the result.
             await connection.send(result)
 
     async def serve(self, listen: PoolListener) -> None:

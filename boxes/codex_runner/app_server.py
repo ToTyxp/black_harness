@@ -29,7 +29,12 @@ def thread_id(params: dict) -> str | None:
 
 def parent_id(params: dict) -> str | None:
     thread = params.get("thread")
-    source = thread.get("source") if isinstance(thread, dict) else None
+    if not isinstance(thread, dict):
+        return None
+    for key in ("parentThreadId", "parent_thread_id"):
+        if isinstance(parent := thread.get(key), str) and parent:
+            return parent
+    source = thread.get("source")
     subagent = source.get("subAgent") if isinstance(source, dict) else None
     spawn = subagent.get("thread_spawn") or subagent.get("threadSpawn") if isinstance(subagent, dict) else None
     parent = spawn.get("parent_thread_id") or spawn.get("parentThreadId") if isinstance(spawn, dict) else None
@@ -150,12 +155,17 @@ class AppServer:
         if route is not None:
             item = params.get("item")
             if method in ("item/started", "item/completed") and isinstance(item, dict):
-                if item.get("type") == "collabAgentToolCall" and item.get("tool") == "spawnAgent":
+                kind = item.get("type")
+                if kind == "subAgentActivity":
+                    receivers = [item.get("agentThreadId")]
+                elif kind == "collabAgentToolCall":
                     receivers = item.get("receiverThreadIds")
-                    if isinstance(receivers, list):
-                        for child in receivers:
-                            if isinstance(child, str) and child and child != sid:
-                                self.route_child(child, route)
+                else:
+                    receivers = None
+                if isinstance(receivers, list):
+                    for child in receivers:
+                        if isinstance(child, str) and child and child != sid:
+                            self.route_child(child, route)
             if method == "turn/started":
                 route.started(sid, turn_id(params))
             elif method == "turn/completed" and (completed := turn_id(params)) is not None:
