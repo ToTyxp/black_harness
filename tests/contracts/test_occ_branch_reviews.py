@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -238,6 +239,38 @@ class OccBranchReviewExam(OccTestBase):
             self.assertTrue(review.base_refresh_only)
             self.assertFalse(review.zero_overlap_eligible)
             self.assertIsNone(review.last_passed_round)
+
+    def test_plan_refresh_requires_matching_digest_and_supports_legacy_records(self):
+        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        plan = self.root / "plan.md"
+        plan.write_bytes(b"Deliver the feature.\n")
+        digest = sha256(plan.read_bytes()).hexdigest()
+        engine.branch_configure(self.repo, "delivery", BranchContract(plan=str(plan), agy_session_dir=str(self.root)))
+        report = {"verdict": "PASS", "intent_aligned": True}
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            record = engine.commit_branch_review(
+                self.repo, review, report, frozen_objective_reviewed=True, plan_sha256=digest,
+            )
+        self.assertEqual(record.plan_sha256, digest)
+        command(self.repo, "commit", "--allow-empty", "-m", "Advance main")
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            self.assertTrue(review.zero_overlap_eligible)
+            self.assertEqual(review.last_plan_sha256, digest)
+            for mismatched in (None, sha256(b"Changed plan").hexdigest()):
+                with self.assertRaises(BbxError) as error:
+                    engine.commit_branch_review(
+                        self.repo, review, report, gate_only_refresh=True, plan_sha256=mismatched,
+                    )
+                self.assertEqual(error.exception.code, "INVALID_REVIEW_REPORT")
+
+        _, state = _git.repository(self.repo)
+        snapshot_path = _delivery._instance_path(state, "refs/heads/feat/delivery")
+        snapshot_data = json.loads(snapshot_path.read_bytes())
+        del snapshot_data["reviews"][0]["plan_sha256"]
+        write_json(snapshot_path, snapshot_data)
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            self.assertTrue(review.base_refresh_only)
+            self.assertFalse(review.zero_overlap_eligible)
 
     def test_sync_merge_with_manual_edit_is_ineligible(self):
         engine, child, _ = self._reviewed_branch()

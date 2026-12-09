@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
@@ -257,3 +258,56 @@ class AssemblyBranchReviewTests(_assembly_test_base.AssemblyTestBase):
         [status] = self._local_bbx(rt, "status", str(repo))["branches"]
         self.assertEqual(status["review_status"], "FRESH")
         self.assertTrue(status["latest_review"]["gate_only_refresh"])
+
+    def test_same_path_plan_edit_requires_model_review_after_clean_sync(self) -> None:
+        repo = self.tmp / "plan-review"
+        self.init_repo(repo)
+        plan = self.tmp / "delivery.md"
+        plan.write_text("Deliver feature.txt.\n", encoding="utf-8")
+        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        args = (str(repo), "--branch", "feat/plan-review")
+        registration = ("--plan", str(plan), "--gate", "test -s feature.txt")
+        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
+        branch = self._local_bbx(rt, "branch", *args, *registration)
+        child = Path(branch["child_wt"])
+        (child / "feature.txt").write_text("feature\n", encoding="utf-8")
+        git(child, "add", "feature.txt")
+        git(child, "commit", "-m", "Feature")
+
+        aligned_pass = TurnResult(True, 0, raw_text='{"verdict":"PASS","intent_aligned":true}')
+        with patch.object(rt.runner, "run_turn", return_value=aligned_pass) as run:
+            first = self._local_bbx(rt, "review", *args)
+            run.assert_called_once()
+        self.assertEqual(first["plan_sha256"], sha256(plan.read_bytes()).hexdigest())
+
+        def sync_main(contents: str) -> None:
+            (repo / "upstream.txt").write_text(contents, encoding="utf-8")
+            git(repo, "add", "upstream.txt")
+            git(repo, "commit", "-m", "Advance main")
+            git(child, "merge", "--no-edit", "main")
+
+        sync_main("first update\n")
+        with patch.object(rt.runner, "run_turn") as run:
+            refresh = self._local_bbx(rt, "review", *args)
+            run.assert_not_called()
+        self.assertTrue(refresh["gate_only_refresh"])
+        self.assertEqual(refresh["plan_sha256"], first["plan_sha256"])
+
+        plan.write_text("Deliver feature.txt and extra.txt.\n", encoding="utf-8")
+        updated = self._local_bbx(rt, "branch", *args, *registration)
+        self.assertEqual(updated["contract_version"], branch["contract_version"])
+        sync_main("second update\n")
+
+        def review_updated_plan(request: TurnRequest) -> TurnResult:
+            envelope = json.loads(request.prompt)
+            self.assertEqual(envelope["plan"], str(plan))
+            self.assertIn("extra.txt", Path(envelope["plan"]).read_text(encoding="utf-8"))
+            self.assertFalse((Path(request.cwd) / "extra.txt").exists())
+            return TurnResult(True, 0, raw_text='{"verdict":"ISSUES_FOUND","intent_aligned":false}')
+
+        with patch.object(rt.runner, "run_turn", side_effect=review_updated_plan) as run:
+            reviewed = self._local_bbx(rt, "review", *args)
+            run.assert_called_once()
+        self.assertFalse(reviewed["gate_only_refresh"])
+        self.assertEqual(reviewed["verdict"], "ISSUES_FOUND")
+        self.assertEqual(reviewed["plan_sha256"], sha256(plan.read_bytes()).hexdigest())

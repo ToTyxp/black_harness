@@ -80,6 +80,7 @@ class BranchReviewRecord:
     base_refresh_only: bool = False
     gate_only_refresh: bool = False
     frozen_objective_reviewed: bool = False
+    plan_sha256: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -108,6 +109,7 @@ class BranchReviewSnapshot:
     base_refresh_only: bool
     zero_overlap_eligible: bool = False
     last_passed_round: Optional[int] = None
+    last_plan_sha256: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -156,6 +158,7 @@ class WorktreeOccPort(Protocol):
         validate_output: Optional[Callable[[Path, bool], None]] = None,
         gate_only_refresh: bool = False,
         frozen_objective_reviewed: bool = False,
+        plan_sha256: Optional[str] = None,
     ) -> BranchReviewRecord: ...
 
     def batch_init(

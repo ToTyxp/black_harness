@@ -159,7 +159,8 @@ def review_status(repo, snapshot, head_sha, main_base_sha):
 def _is_zero_overlap_merge_eligible(repo, last, snapshot, head_sha, main_base_sha):
     if (last is None or last.verdict != "PASS" or last.intent_aligned is not True
             or last.frozen_objective_reviewed is not True
-            or last.contract_version != snapshot.contract_version):
+            or last.contract_version != snapshot.contract_version
+            or (snapshot.contract.plan and not last.plan_sha256)):
         return False
     if last.main_base_sha == main_base_sha or not g.ancestor(repo, last.main_base_sha, main_base_sha):
         return False
@@ -206,6 +207,7 @@ def open_branch_review(repo, state, target):
             snapshot.contract_version, snapshot.contract, head_sha, main_base_sha, diff_stat,
             last.out_path if last else None, base_refresh_only, zero_overlap_eligible=eligible,
             last_passed_round=last.round if eligible else None,
+            last_plan_sha256=last.plan_sha256 if eligible else None,
         )
 
 
@@ -224,7 +226,7 @@ def _discard_review_staging(archive, *, committed):
 
 
 def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, validate_output,
-                         gate_only_refresh=False, frozen_objective_reviewed=False):
+                         gate_only_refresh=False, frozen_objective_reviewed=False, plan_sha256=None):
     if not isinstance(report, Mapping):
         raise BbxError("review", "INVALID_REVIEW_REPORT", "Expected a JSON object")
     report = dict(report)
@@ -240,6 +242,10 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
         if gate_only_refresh and (snapshot.contract_version != review.contract_version or not snapshot.reviews
                                   or snapshot.reviews[-1].round != review.last_passed_round):
             raise BbxError("review", "BRANCH_REVIEW_CAS_FAILED", review.target_ref)
+        if gate_only_refresh and snapshot.contract.plan and (
+            not plan_sha256 or plan_sha256 != snapshot.reviews[-1].plan_sha256
+        ):
+            raise BbxError("review", "INVALID_REVIEW_REPORT", "Gate-only refresh requires matching plan evidence")
         number = len(snapshot.reviews) + 1
         session = review.contract.agy_session_dir or agy_session_dir
         root = Path(session) / "scratch" if session else Path(tempfile.gettempdir()).resolve()
@@ -258,6 +264,7 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
             number, review.contract_version, review.head_sha, review.main_base_sha, review.diff_stat,
             str(archive), verdict, aligned, review.base_refresh_only, gate_only_refresh=gate_only_refresh,
             frozen_objective_reviewed=gate_only_refresh or frozen_objective_reviewed,
+            plan_sha256=plan_sha256,
         )
         directory(root, create=True)
         directory(archive_dir.parent, create=True)

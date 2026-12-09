@@ -191,6 +191,15 @@ def _source_file(raw: str | None, flag: str, phase: str) -> str | None:
     return str(path)
 
 
+def _plan_sha256(plan: str | None) -> str | None:
+    if plan is None:
+        return None
+    try:
+        return sha256(Path(plan).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
 def _check_host_paths(
     rt: RuntimeContainer, phase: str, args: Mapping[str, Any], *, child_wt: Path | None = None,
     review_archive: bool = False,
@@ -389,8 +398,12 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
                         "gate_result": dict(gate_result)}, exit_code
 
             uses_frozen_objective = bool(contract.plan or (contract.goal and not plan))
+            frozen_plan = plan if contract.plan else None
+            plan_sha256 = _plan_sha256(frozen_plan)
             gate_only_refresh = (review.zero_overlap_eligible and uses_frozen_objective and not focus
-                                 and set(extra_protect).issubset(contract.protect))
+                                 and set(extra_protect).issubset(contract.protect)
+                                 and (not frozen_plan
+                                      or (plan_sha256 is not None and plan_sha256 == review.last_plan_sha256)))
             if not gate_only_refresh:
                 prompt = {
                     "branch": review.branch,
@@ -416,6 +429,9 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
                     effort=args.effort, multi_agent=args.multi_agent,
                     instructions=_prepend_agy_session_guidance(instructions, session), output_schema=schema,
                 ))
+                # Keep evidence only when the plan bytes agree on both sides of the model turn.
+                if plan_sha256 is not None and plan_sha256 != _plan_sha256(frozen_plan):
+                    plan_sha256 = None
         if gate_only_refresh:
             summary = (
                 f"Carried forward the aligned PASS from review round {review.last_passed_round}. "
@@ -449,6 +465,7 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
         record = rt.occ.commit_branch_review(
             args.repo, review, report, out=out, agy_session_dir=session, validate_output=validate_output,
             gate_only_refresh=gate_only_refresh, frozen_objective_reviewed=uses_frozen_objective,
+            plan_sha256=plan_sha256,
         )
         return {**receipt, **asdict(record), "out": str(out) if out else record.out_path}, 0
 
