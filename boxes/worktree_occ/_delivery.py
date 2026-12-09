@@ -14,7 +14,7 @@ from contracts.worktree_contract import (
 )
 from vocab import BbxError, CHILD_WORKTREES_DIR, parse_branch_ref, parse_commit_oid, parse_run_id
 
-from . import _git as g
+from . import _git as g, _verify
 from ._clones import chain, changes, check_tree, cow_sandbox_at
 from ._state import directory, read_json, sync_directory, write_json
 from .hooks.rules import check_changes, fold, matches, scope_patterns
@@ -308,21 +308,37 @@ def _replay(repo, tip, parent, commit, scope):
                   "--no-gpg-sign", tree, "-p", tip, input=message, env=env)
 
 
-def _round_chain(repo, run, sid):
+def _staged_attempt(run, sid):
     item = run["slices"][sid]
-    pinned = item["staged_oid"]
     round_id = item["staged_round_id"]
     attempt = next((row for row in item["rounds"] if row["round_id"] == round_id), None)
     if attempt is None:
         raise BbxError("land", "STAGED_CHAIN_MISMATCH", sid)
+    return attempt
+
+
+def _round_chain(repo, run, sid, attempt):
+    item = run["slices"][sid]
     base = attempt.get("base_sha") or item.get("base_sha") or run["base_sha"]
-    commits = chain(repo, base, pinned)
+    commits = chain(repo, base, item["staged_oid"])
     if not commits or commits != attempt["full_commits"]:
         raise BbxError("land", "STAGED_CHAIN_MISMATCH", sid)
-    return list(zip([base, *commits], commits)), attempt["spec"]["scope"]
+    return list(zip([base, *commits], commits))
 
 
-def _prepare(repo, run, current, *, handoff):
+def _shared_commands(shared, path_commands):
+    return {cmd for path in shared for cmd in path_commands.get(fold(path), ())}
+
+
+def _shared_failure(repo, tip, commands):
+    for cmd in sorted(commands):
+        result = _verify.verify(repo, tip, cmd)
+        if not result["ok"]:
+            return {"code": "SHARED_MERGE_VERIFY_FAILED", "verify": result}
+    return None
+
+
+def _prepare(repo, run, current, *, handoff, isolate=False):
     base = run["base_sha"]
     prior = run.get("partial_landed") or {}
     if not g.ancestor(repo, prior.get("landed_oid", base), current):
@@ -331,16 +347,17 @@ def _prepare(repo, run, current, *, handoff):
     commit_map = list(prior.get("commit_map", []))
     pending = [sid for sid in run["planned_slices"] if sid not in heads and (
         not run["slices"][sid]["staged_oid"] or run["slices"][sid].get("pending_rebase")
-        or run["slices"][sid].get("pending_race")
     )]
     if pending and not handoff:
         raise BbxError("land", "SLICES_NOT_STAGED", ", ".join(pending))
-    used, slice_paths, checks, conflicts = {}, set(), [], []
+    used, path_commands, checks, conflicts, diagnostics = {}, {}, [], [], {}
     shared = set(prior.get("shared_paths_merged", []))
     _path_group(used, {path for path, _, _ in changes(repo, base, current)})
     for row in commit_map:
-        for path, _, _ in changes(repo, row["landed_oid"] + "^", row["landed_oid"]):
-            slice_paths.add(fold(path))
+        cmd = _staged_attempt(run, row["slice_id"])["spec"]["verify_cmd"]
+        source = row["source_oid"]
+        for path, _, _ in changes(repo, source + "^", source):
+            path_commands.setdefault(fold(path), set()).add(cmd)
     tip = current
     for sid in run["planned_slices"]:
         if sid in heads or sid in pending:
@@ -349,7 +366,9 @@ def _prepare(repo, run, current, *, handoff):
         ref = g.staged_ref(run["run_id"], sid)
         if g.ref_oid(repo, ref) != pinned:
             raise BbxError("land", "STAGE_SHA_MISMATCH", ref)
-        history, scope = _round_chain(repo, run, sid)
+        attempt = _staged_attempt(run, sid)
+        history = _round_chain(repo, run, sid, attempt)
+        scope, cmd = attempt["spec"]["scope"], attempt["spec"]["verify_cmd"]
         paths = {path for parent, commit in history for path, _, _ in changes(repo, parent, commit)}
         candidate, mapping, candidate_paths = tip, [], dict(used)
         try:
@@ -362,19 +381,38 @@ def _prepare(repo, run, current, *, handoff):
                 raise
             conflicts.append(sid)
             continue
+        overlapping = {path for path in paths if fold(path) in path_commands}
+        candidate_shared = shared | overlapping
+        if isolate and candidate_shared:
+            # Once paths are shared, a later edit can invalidate their verifiers through a dependency.
+            commands = _shared_commands(candidate_shared, path_commands)
+            if overlapping:
+                commands.add(cmd)
+            if failure := _shared_failure(repo, candidate, commands):
+                conflicts.append(sid)
+                diagnostics[sid] = failure
+                continue
         # Publish the candidate's paths and commit mapping only when the entire slice replays.
         tip, used = candidate, candidate_paths
         heads[sid] = tip
         commit_map.extend(mapping)
         checks.append([ref, pinned])
-        shared.update(path for path in paths if fold(path) in slice_paths)
-        slice_paths.update(map(fold, paths))
+        shared = candidate_shared
+        for path in paths:
+            path_commands.setdefault(fold(path), set()).add(cmd)
     partial = bool(pending or conflicts)
     advanced = tip != current
+    if advanced and shared and not isolate:
+        if failure := _shared_failure(repo, tip, _shared_commands(shared, path_commands)):
+            if handoff:
+                return _prepare(repo, run, current, handoff=True, isolate=True)
+            result = failure["verify"]
+            raise BbxError("land", failure["code"], f"{result['command']}: {result['reason']}\n{result['output_tail']}")
     return {"target_ref": run["target_ref"], "current_tip": current, "landed_oid": tip if advanced else None,
             "mode": "handoff" if handoff else "full", "commit_map": commit_map, "slice_heads": heads,
             "shared_paths_merged": sorted(shared), "partial": partial, "advanced": advanced,
-            "pending_slices": pending, "conflicted_slices": conflicts, "staged_checks": checks}
+            "pending_slices": pending, "conflicted_slices": conflicts, "staged_checks": checks,
+            **({"conflict_diagnostics": diagnostics} if diagnostics else {})}
 
 
 def prepared_ref(run):

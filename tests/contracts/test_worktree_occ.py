@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _delivery, _git
+from boxes.worktree_occ import _clones, _delivery, _git
 from boxes.worktree_occ.hooks.rules import check_path
 from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
 from contracts.worktree_contract import WORK_VERIFY_PASS_TAIL_CHARS
@@ -17,6 +17,22 @@ from vocab import BbxError
 
 
 class WorktreeOccExam(OccTestBase):
+    def test_batch_init_creates_worker_clones_concurrently(self):
+        create = _clones.create_worker
+        started = Barrier(2, timeout=5)
+
+        def create_together(*args):
+            started.wait()
+            return create(*args)
+
+        engine = WorktreeOccEngine(lambda request: complete())
+        with patch.object(_clones, "create_worker", side_effect=create_together) as clone:
+            run = self.init(engine, "first", "second")
+            self.assertEqual(clone.call_count, 2)
+        for item in run["slices"].values():
+            self.assertTrue(item["ready"])
+            self.assertEqual(_git.head(item["wt_real"]), run["base_sha"])
+
     def test_hooks_and_host_audit_reject_out_of_scope(self):
         def worker(request):
             wt = Path(request.cwd)

@@ -201,19 +201,18 @@ class WorktreeOccEngine:
         self._hooks = hooks
 
     def work(self, repo: Path, *, branch: str, goal: str = "", slices, run_id=None, model=None, effort=None,
-             max_attempts=2, head_start_sec=DEFAULT_HEAD_START_SEC, race=1, default_verify_cmd=None,
+             max_attempts=2, head_start_sec=DEFAULT_HEAD_START_SEC, default_verify_cmd=None,
              agy_session_dir=None):
-        if type(race) is int and len(slices) > 1 and race > 1:
-            raise BbxError("work", "INVALID_RACE_MODE", "Multi-slice work does not support --race > 1", exit_code=2)
-        if type(race) is not int or not 1 <= race <= 3:
-            raise BbxError("race", "INVALID_RACE", "Expected 1 to 3 candidates")
         initialized = self.batch_init(repo, branch=branch, goal=goal, run_id=run_id,
                                       slices=_work_slices(slices, default_verify_cmd, agy_session_dir))
         run_id, run = initialized["run_id"], initialized["run"]
+        if run["pending_landing"] is not None:
+            self.land_batch(repo, run_id, handoff=True)
+            run = self.status(repo, run_id)["run"]
         planned = run["planned_slices"]
         remaining = [sid for sid in planned if not run["slices"][sid]["staged_oid"]]
         batch = self._run_batch(repo, run_id, remaining, model=model, effort=effort, auto_stage=True,
-                                max_attempts=max_attempts, head_start_sec=head_start_sec, race=race)
+                                max_attempts=max_attempts, head_start_sec=head_start_sec)
         results = {row["slice_id"]: row for row in batch.pop("results")}
         for sid in planned:
             if sid not in results:
@@ -229,7 +228,9 @@ class WorktreeOccEngine:
                    "base_sha": base_sha, "results": [_compact_work_result(results[sid]) for sid in planned]}
         failed = [sid for sid in planned if not run["slices"][sid]["staged_oid"]]
         if failed:
-            return {**receipt, "failed_slices": failed}
+            receipt["failed_slices"] = failed
+            if len(failed) == len(planned):
+                return receipt
         try:
             landed = self.land_batch(repo, run_id, handoff=True)
         except BbxError as exc:
@@ -284,12 +285,13 @@ class WorktreeOccEngine:
                 raise BbxError("batch-init", "BRANCH_INSTANCE_MISMATCH", target)
             if all(item["ready"] for item in run["slices"].values()):
                 return {"run_id": run_id, "run": run}
-        for sid in manifest:
+
+        def create_worker(sid):
             with state.slice_lock(run_id, sid, blocking=True):
                 run = state.run(run_id)
                 item = run["slices"][sid]
                 if item["ready"]:
-                    continue
+                    return
                 if delivery.instance(state, target) != run["instance_id"]:
                     raise BbxError("batch-init", "BRANCH_INSTANCE_MISMATCH", target)
                 clones.create_worker(repo, Path(item["wt_real"]), slice_base(run, item),
@@ -298,6 +300,13 @@ class WorktreeOccEngine:
                     run = state.run(run_id)
                     run["slices"][sid]["ready"] = True
                     state.save_run(run)
+
+        if len(manifest) == 1:
+            create_worker(next(iter(manifest)))
+        else:
+            with ThreadPoolExecutor(max_workers=len(manifest)) as pool:
+                for future in as_completed(pool.submit(create_worker, sid) for sid in manifest):
+                    future.result()
         return {"run_id": run_id, "run": state.run(run_id)}
 
     def _init_run(self, repo, state, run_id, target, goal, manifest):
@@ -323,20 +332,20 @@ class WorktreeOccEngine:
                 "base_sha": base, "head_sha": base, "ready": False,
                 "wt_real": str(clones.worker_path(state, run_id, sid)), "rounds": [], "session_id": None,
                 "pending_stage": None, "staged_oid": None, "staged_round_id": None, "pending_recast": None,
-                "pending_rebase": None, "pending_race": None,
+                "pending_rebase": None,
             }
         state.save_run(run)
         return run
 
     def run_slice(self, repo: Path, run_id: str, slice_id: str, *, model=None, effort=None, auto_stage=False,
-                  continue_turn=False, note="", findings=None, expect_round=None, max_attempts=1, race=1,
+                  continue_turn=False, note="", findings=None, expect_round=None, max_attempts=1,
                   fresh_session=False, rebase_target=False):
         run_id, slice_id = _ids(run_id, slice_id)
         repo, state = g.repository(repo)
         return self._rounds.run(repo, state, run_id, slice_id, model=model, effort=effort, auto_stage=auto_stage,
                                 continuation=continue_turn, reverify=False, expect_round=expect_round,
-                                note=note, findings=findings, max_attempts=max_attempts, race=race,
-                                fresh_session=fresh_session, rebase_target=rebase_target, hooks=self._hooks)
+                                note=note, findings=findings, max_attempts=max_attempts,
+                                fresh_session=fresh_session, rebase_target=rebase_target)
 
     def run_batch(self, repo: Path, run_id: str, *, model=None, effort=None, auto_stage=False, max_attempts=2,
                   head_start_sec=DEFAULT_HEAD_START_SEC):
@@ -346,7 +355,7 @@ class WorktreeOccEngine:
         return self._run_batch(repo, run_id, planned, model=model, effort=effort, auto_stage=auto_stage,
                                max_attempts=max_attempts, head_start_sec=head_start_sec)
 
-    def _run_batch(self, repo, run_id, planned, *, model, effort, auto_stage, max_attempts, head_start_sec, race=1):
+    def _run_batch(self, repo, run_id, planned, *, model, effort, auto_stage, max_attempts, head_start_sec):
         start = monotonic()
         if (not isinstance(head_start_sec, (int, float)) or not isfinite(head_start_sec) or head_start_sec < 0):
             raise BbxError("run-batch", "INVALID_HEAD_START", "Expected a finite nonnegative number of seconds")
@@ -355,17 +364,14 @@ class WorktreeOccEngine:
             started = monotonic()
             try:
                 receipt = self.run_slice(repo, run_id, sid, model=model, effort=effort, auto_stage=auto_stage,
-                                         max_attempts=max_attempts, race=race)
+                                         max_attempts=max_attempts)
             except BbxError as exc:
                 receipt = {**exc.to_payload(), "run_id": run_id, "slice_id": sid, "reason": exc.code}
             return receipt, monotonic() - started
 
         wakeups = 0
         outcome = {}
-        if planned and race > 1:
-            outcome[planned[0]] = dispatch(planned[0])
-            wakeups = 1
-        elif planned:
+        if planned:
             with ThreadPoolExecutor(max_workers=len(planned)) as pool:
                 futures = {pool.submit(dispatch, planned[0]): planned[0]}
                 if len(planned) > 1 and head_start_sec:
@@ -602,7 +608,7 @@ class WorktreeOccEngine:
             elif run["landed"] and sid in run["landed"]["slice_heads"]:
                 disposition = "engine_landed"
         disposed = disposition in ("engine_landed", "coordinator_resolved")
-        stable = not any(item.get(key) for key in ("pending_stage", "pending_race", "pending_rebase", "pending_recast"))
+        stable = not any(item.get(key) for key in ("pending_stage", "pending_rebase", "pending_recast"))
         if wt.is_dir() or wt.is_symlink():
             reclaimable = disposed and stable and clones.reclaimable(
                 wt, run_id, sid, self._fence, expected=item["head_sha"],

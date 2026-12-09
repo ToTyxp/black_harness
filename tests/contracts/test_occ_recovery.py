@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import shutil
 import unittest
+from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
@@ -88,6 +89,56 @@ class OccRecoveryExam(OccTestBase):
         self.assertEqual(result["reason"], "CLONE_DIRTY")
         self.assertEqual(result["dirty_paths"], ["src/concealed/.gitignore", "src/concealed/payload"])
 
+    def test_audit_folds_a_large_dirty_tree_without_hiding_tracked_changes(self):
+        def worker(request):
+            self.commit(request)
+            src = Path(request.cwd) / "src"
+            noisy = src / "noisy"
+            noisy.mkdir()
+            for index in range(500):
+                (noisy / f"file-{index}").touch()
+            (src / ".gitignore").write_text(".gitignore\n")
+            (src / "protected.txt").write_text("dirty\n")
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "dirty")
+        result = engine.run_slice(self.repo, "batch", "dirty", auto_stage=True)
+        self.assertEqual(result["reason"], "CLONE_DIRTY")
+        self.assertFalse(result["staged"])
+        self.assertEqual(result["dirty_paths"], ["src/.gitignore", "src/noisy/", "src/protected.txt"])
+        self.assertNotIn("dirty_paths_total", result)
+
+    def test_timeout_salvages_committed_head_and_reports_dirty_paths_for_continuation(self):
+        def worker(request):
+            wt = Path(request.cwd)
+            prompt = parsed_prompt(request)
+            if prompt["round_id"] == "r1":
+                self.commit(request, use_step_git=True)
+                (wt / "src/scratch.txt").touch()
+                (wt / "src/timeout.txt").write_text("dirty after commit\n")
+                return TurnResult(False, 124, reason="turn_timeout", session_id="timeout-session",
+                                  can_retry_salvage=True)
+            self.assertEqual(request.session_id, "timeout-session")
+            self.assertEqual(prompt["expected_head_sha"], first["head_sha"])
+            (wt / "src/scratch.txt").unlink()
+            command(wt, "restore", "src/timeout.txt")
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "timeout")
+        first = engine.run_slice(self.repo, "batch", "timeout", auto_stage=True)
+        self.assertEqual(first["reason"], "turn_timeout")
+        self.assertTrue(first["fence_ok"], first)
+        self.assertFalse(first["staged"])
+        self.assertEqual(first["dirty_paths"], ["src/scratch.txt", "src/timeout.txt"])
+        self.assertNotEqual(first["head_sha"], self.base)
+        self.assertEqual(_git.ref_oid(self.repo, _git.imported_ref("batch", "timeout")), first["head_sha"])
+        result = engine.run_slice(self.repo, "batch", "timeout", continue_turn=True, expect_round=1, auto_stage=True)
+        self.assertTrue(result["staged"], result)
+        self.assertEqual(result["staged_oid"], first["head_sha"])
+        self.assertTrue(result["fence_ok"])
+
     def test_dirty_paths_fold_large_directories_and_limit_auto_heal_findings(self):
         limit = _git.DIRTY_PATHS_LIMIT
         loose = [f"loose-{index:02}.tmp" for index in range(limit + 2)]
@@ -138,38 +189,86 @@ class OccRecoveryExam(OccTestBase):
         self.assertEqual(_git.dirty_paths(self.repo, worker=True, limit=2), (expected[:2], len(expected)))
         self.assertEqual(_git.dirty_paths(self.repo, worker=True), (expected, len(expected)))
 
-    def test_work_retry_reuses_staged_slices(self):
+    def check_work_retry_reuses_staged_slices(self, interruption):
         calls = []
         retry = False
 
         def worker(request):
             sid = parsed_prompt(request)["slice_id"]
             calls.append(sid)
-            if sid == "later" and not retry:
-                return TurnResult(False, 75, reason="TURN_INTERRUPTED")
+            if sid == "later":
+                if not retry:
+                    return TurnResult(False, 75, reason="TURN_INTERRUPTED")
+                state = engine.status(self.repo, "retry")["run"]
+                self.assertIsNone(state["pending_landing"])
+                if interruption != "dirty":
+                    self.assertEqual(state["partial_landed"]["slice_heads"]["ready"], first_oid)
             self.commit(request)
             return TurnResult(True, 0, worker_state="completed", assumptions=(sid,))
 
         engine = WorktreeOccEngine(worker)
         slices = [{"slice_id": sid, "intent": "Write a file", "scope": {"allowed": ["src/**"]}}
                   for sid in ("ready", "later")]
-        options = dict(branch="delivery", goal="Retry", slices=slices, head_start_sec=0,
+        options = dict(branch="delivery", goal="Retry", slices=slices, head_start_sec=0, run_id="retry",
                        default_verify_cmd="test -f base.txt")
-        first = engine.work(self.repo, **options)
-        self.assertFalse(first["ok"], first)
-        self.assertEqual(first["failed_slices"], ["later"])
-        self.assertEqual(first["results"][1]["reason"], "TURN_INTERRUPTED")
-        self.assertEqual(_git.head(Path(first["child_wt"])), self.base)
-        first_oid = first["results"][0]["staged_oid"]
+        child = Path(engine.child_create(self.repo, "delivery").child_wt)
+        if interruption == "dirty":
+            (child / "base.txt").write_text("local edit\n")
+            (child / "src/ready.txt").write_text("untracked work\n")
+            first = engine.work(self.repo, **options)
+            self.assertEqual(first["code"], "DIRTY_WORKTREE")
+            self.assertEqual(first["failed_slices"], ["later"])
+            self.assertEqual(_git.head(child), self.base)
+            self.assertEqual((child / "base.txt").read_text(), "local edit\n")
+            self.assertEqual((child / "src/ready.txt").read_text(), "untracked work\n")
+            command(child, "restore", "base.txt")
+            (child / "src/ready.txt").unlink()
+        elif interruption == "crash":
+            read_git = _git.git
+
+            def interrupt_after_checkout(repo, *args, **kwargs):
+                result = read_git(repo, *args, **kwargs)
+                if repo == child and args[:3] == ("read-tree", "-m", "-u"):
+                    raise KeyboardInterrupt
+                return result
+
+            with patch.object(_git, "git", side_effect=interrupt_after_checkout):
+                with self.assertRaises(KeyboardInterrupt):
+                    engine.work(self.repo, **options)
+            pending = engine.status(self.repo, "retry")["run"]["pending_landing"]
+            self.assertTrue(pending["partial"])
+            self.assertEqual(_git.head(child), self.base)
+            self.assertEqual((child / "src/ready.txt").read_text(), "ready\n")
+        else:
+            first = engine.work(self.repo, **options)
+            self.assertFalse(first["ok"], first)
+            self.assertEqual(first["failed_slices"], ["later"])
+            self.assertEqual(first["results"][1]["reason"], "TURN_INTERRUPTED")
+            self.assertTrue(first["handoff"]["partial"])
+            self.assertEqual(first["handoff"]["pending_slices"], ["later"])
+            self.assertEqual(_git.head(child), first["handoff"]["landed_oid"])
+
+        first_oid = engine.status(self.repo, "retry")["run"]["slices"]["ready"]["staged_oid"]
+        self.assertIsNotNone(first_oid)
+        self.assertEqual(_git.ref_oid(self.repo, _git.staged_ref("retry", "ready")), first_oid)
         retry = True
-        result = engine.work(self.repo, run_id=first["run_id"], **options)
+        result = engine.work(self.repo, **options)
         self.assertTrue(result["ok"], result)
-        self.assertEqual(result["child_wt"], first["child_wt"])
+        self.assertEqual(result["child_wt"], str(child))
         self.assertEqual(sorted(calls), ["later", "later", "ready"])
         self.assertTrue(result["results"][0]["reused_staged"])
         self.assertEqual(result["results"][0]["staged_oid"], first_oid)
         self.assertEqual(result["assumptions"], ["ready", "later"])
         self.assertEqual(result["coordinator_wakeups"], 1)
+
+    def test_work_retry_reuses_staged_slices(self):
+        self.check_work_retry_reuses_staged_slices(None)
+
+    def test_work_preserves_dirty_child_and_retries_staged_landing(self):
+        self.check_work_retry_reuses_staged_slices("dirty")
+
+    def test_work_recovers_pending_partial_landing_before_dispatching_remaining_slice(self):
+        self.check_work_retry_reuses_staged_slices("crash")
 
 
 if __name__ == "__main__":

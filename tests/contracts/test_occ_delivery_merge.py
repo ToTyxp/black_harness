@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git
-from tests.contracts._occ_test_base import OccTestBase, command, complete
+from tests.contracts._occ_test_base import OccTestBase, command, complete, parsed_prompt
 from vocab import BbxError
 
 
@@ -62,6 +62,71 @@ class OccDeliveryMergeExam(OccTestBase):
         self.assertEqual(err.exception.code, "BATCH_CONFLICT")
         self.assertEqual(command(Path(run["child_wt"]), "rev-parse", "HEAD").stdout.strip(), self.base)
         self.assertIsNone(engine.status(self.repo, "batch")["run"]["pending_landing"])
+
+    def prepare_shared_batch(self, *, write_skew):
+        lines = [f"base {index}\n".encode() for index in range(40)]
+        path = "src/shared.txt"
+        (self.repo / path).write_bytes(b"".join(lines))
+        command(self.repo, "add", path)
+        command(self.repo, "commit", "-m", "Shared base")
+        slices = ("s1", "s2", "s3", "s4")
+
+        def worker(request):
+            sid = parsed_prompt(request)["slice_id"]
+            modified = lines.copy()
+            modified[slices.index(sid) * 10 + 3] = f"{sid}\n".encode()
+            self.commit_content(request, path, b"".join(modified))
+            return complete()
+
+        checked = []
+
+        def execute(checkout, writable, frozen, log):
+            self.assertEqual(frozen, "test -f src/shared.txt")
+            present = set((checkout / path).read_text().splitlines()).intersection(slices)
+            checked.append(present)
+            if write_skew and {"s1", "s3"} <= present:
+                log.write(b"duplicate registration\n")
+                return 1
+            return 0
+
+        engine = WorktreeOccEngine(worker)
+        run = self.init(engine, *slices, command_line="test -f src/shared.txt")
+        with self.verifier(side_effect=execute):
+            batch = engine.run_batch(self.repo, "batch", auto_stage=True, max_attempts=1, head_start_sec=0)
+        self.assertTrue(all(row["staged"] for row in batch["results"]), batch)
+        checked.clear()
+        return engine, run, execute, checked
+
+    def test_shared_final_tree_verifies_once_for_four_slices(self):
+        engine, run, execute, checked = self.prepare_shared_batch(write_skew=False)
+        with self.verifier(side_effect=execute):
+            receipt = engine.land_batch(self.repo, "batch")
+        self.assertEqual(checked, [{"s1", "s2", "s3", "s4"}])
+        self.assertEqual(receipt["shared_paths_merged"], ["src/shared.txt"])
+        self.assertEqual(receipt["landed_oid"], _git.head(Path(run["child_wt"])))
+
+    def test_shared_final_tree_failure_blocks_full_landing_and_isolates_write_skew_in_handoff(self):
+        engine, run, execute, checked = self.prepare_shared_batch(write_skew=True)
+        child = Path(run["child_wt"])
+        with self.verifier(side_effect=execute):
+            with self.assertRaises(BbxError) as err:
+                engine.land_batch(self.repo, "batch")
+            self.assertEqual(err.exception.code, "SHARED_MERGE_VERIFY_FAILED")
+            self.assertEqual(checked, [{"s1", "s2", "s3", "s4"}])
+            self.assertEqual(_git.head(child), run["base_sha"])
+            self.assertIsNone(engine.status(self.repo, "batch")["run"]["pending_landing"])
+
+            checked.clear()
+            receipt = engine.land_batch(self.repo, "batch", handoff=True)
+        self.assertEqual(checked, [{"s1", "s2", "s3", "s4"}, {"s1", "s2"}, {"s1", "s2", "s3"}, {"s1", "s2", "s4"}])
+        self.assertTrue(receipt["partial"])
+        self.assertEqual(receipt["landed_oid"], _git.head(child))
+        self.assertEqual(receipt["conflicted_slices"], ["s3"])
+        self.assertEqual(list(receipt["slice_heads"]), ["s1", "s2", "s4"])
+        diagnostic = receipt["conflict_diagnostics"]["s3"]
+        self.assertEqual(diagnostic["code"], "SHARED_MERGE_VERIFY_FAILED")
+        self.assertIn("duplicate registration", diagnostic["verify"]["output_tail"])
+        self.assertEqual((child / "src/shared.txt").read_text().splitlines()[23], "base 23")
 
     def test_automatic_merge_recovery_closes_partially_landed_run(self):
         def worker(request):
