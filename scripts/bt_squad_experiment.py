@@ -239,10 +239,31 @@ def path_matches(path, pattern):
             offsets = set(range(min(offsets), len(parts) + 1))
         else:
             offsets = {offset + 1 for offset in offsets if offset < len(parts)
-                       and fnmatchcase(parts[offset], component)}
+                       and (parts[offset] == component or fnmatchcase(parts[offset], component))}
         if not offsets:
             return False
     return len(parts) in offsets
+
+
+def allowed_path(path, pattern):
+    # OCC limits glob matching for root files to the universal pattern.
+    pattern = pattern.strip()
+    return (pattern == "**" or normalize("NFD", path).casefold() == normalize("NFD", pattern).casefold()
+            or "/" in path and path_matches(path, pattern))
+
+
+def gate_diagnostic(gate):
+    output = gate.get("output_tail")
+    if not isinstance(output, str):
+        return ""
+    output = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    return re.sub(r"""(?<![\w./-])(?:/[^\s"']*/bbx-cow-[^/\s]+/work/|\./)""", "", output)
+
+
+def gate_signature(gate):
+    diagnostic = re.sub(r"(?m) in \d+(?:\.\d+)?s(?=[ \t=]*$)", "", gate_diagnostic(gate))
+    return json.dumps([gate.get(key) for key in ("command", "exit_code", "reason", "vacuous")] + [diagnostic],
+                      sort_keys=True)
 
 
 def complete_landing(land, slice_ids):
@@ -265,7 +286,8 @@ class SquadExperiment:
         self.expected_head = None
         self.review = {}
         self.issue_repairs = 0
-        self.gate_failures = {}
+        self.gate_repairs = 0
+        self.last_gate_failure = None
 
     def branch_status(self):
         receipt = self.cli.call("status")
@@ -383,7 +405,7 @@ class SquadExperiment:
             raise Handoff("UNEXPECTED_LANDING", run_id, bbx=receipt.evidence())
         return land
 
-    def recover_slices(self, run_id, run, conflict_ids, results):
+    def recover_slices(self, run_id, run, conflict_ids, results, *, start_unrun):
         landed = (run.get("partial_landed") or {}).get("slice_heads", {})
         for sid in run["planned_slices"]:
             item = run["slices"][sid]
@@ -398,11 +420,12 @@ class SquadExperiment:
             ) or {}
             if item.get("pending_stage") and not item.get("staged_oid"):
                 self.cli.call("reverify", run_id, sid, "--auto-stage", *expected).require()
-            elif rounds and not item.get("staged_oid") and not item.get("pending_rebase") and (
-                latest.get("state") == "started" or turn.get("exit_code") == 124
-                or latest.get("reason") == "ROUND_INTERRUPTED"
-            ):
-                self.cli.call("run", run_id, sid, "--continue", *expected, "--auto-stage").require()
+            elif not item.get("staged_oid") and not item.get("pending_rebase"):
+                if not rounds and start_unrun:
+                    self.cli.call("run", run_id, sid, "--auto-stage").require()
+                elif rounds and (latest.get("state") == "started" or turn.get("exit_code") == 124
+                                 or latest.get("reason") == "ROUND_INTERRUPTED"):
+                    self.cli.call("run", run_id, sid, "--continue", *expected, "--auto-stage").require()
 
         for sid in run["planned_slices"]:
             item = run["slices"][sid]
@@ -454,7 +477,8 @@ class SquadExperiment:
                 land = run["landed"]
                 return Status.SUCCESS if complete_landing(land, ids) else Status.FAILURE
             prior_land = land if isinstance(land, dict) else run.get("partial_landed") or {}
-            self.recover_slices(run_id, run, prior_land.get("conflicted_slices") or [], results)
+            self.recover_slices(run_id, run, prior_land.get("conflicted_slices") or [], results,
+                                start_unrun=work.problem == "BBX_TIMEOUT")
             land = self.land(run_id)
             return Status.SUCCESS if complete_landing(land, ids) else Status.RETRY
 
@@ -518,6 +542,33 @@ class SquadExperiment:
         self.dispatch_and_recover(slices)
         return Status.RETRY
 
+    def gate_repair_slices(self, gate):
+        diagnostic = gate_diagnostic(gate)
+        paths = self.git_text(self.child, "ls-files", "-z").split("\0")
+        mentioned = [path for path in paths if path
+                     and re.search(r"(?<![\w./-])" + re.escape(path) + r"(?![\w./-])", diagnostic)]
+        affected = []
+        for row in self.slices:
+            scope = row["spec"]["scope"]
+            protected = [*self.initial_branch["protect"], *scope.get("protected", [])]
+            if any(any(allowed_path(path, pattern) for pattern in scope["allowed"])
+                   and not any(path_matches(path, pattern) for pattern in protected) for path in mentioned):
+                affected.append(row)
+        if len(affected) == 1 or len(self.slices) == 1:
+            return affected or self.slices
+
+        # One repair can address an ambiguous diagnostic without requiring commits from unrelated workers.
+        specs = [row["spec"] for row in affected or self.slices]
+        allowed = [pattern for spec in specs for pattern in spec["scope"]["allowed"]]
+        protected = [pattern for row in self.slices for pattern in row["spec"]["scope"].get("protected", [])]
+        return [{"slice_id": "gate-repair", "spec": {
+            "scope": {"allowed": list(dict.fromkeys(allowed)),
+                      "protected": list(dict.fromkeys([*protected, *self.initial_branch["protect"]]))},
+            "intent": "\n".join(spec.get("intent") or "" for spec in specs),
+            # The focused verifier can run in OCC's export. Review reruns the full gate.
+            "verify_cmd": specs[0]["verify_cmd"],
+        }}]
+
     def review_once(self):
         head = self.clean_head()
         if head != self.expected_head:
@@ -542,14 +593,16 @@ class SquadExperiment:
                 raise Handoff("INVALID_GATE_RECEIPT", bbx=receipt.evidence())
             if review["main_base_sha"] != main or not self.ancestor(main, head):
                 self.sync_main(head, main)
+                self.last_gate_failure = None
                 return Status.RETRY
-            signature = json.dumps([gate.get(key) for key in ("command", "exit_code", "reason", "output_tail")],
-                                   sort_keys=True)
-            self.gate_failures[signature] = self.gate_failures.get(signature, 0) + 1
-            if self.gate_failures[signature] >= 2 or sum(self.gate_failures.values()) > GATE_REPAIR_LIMIT:
+            signature = gate_signature(gate)
+            if signature == self.last_gate_failure or self.gate_repairs >= GATE_REPAIR_LIMIT:
                 raise Handoff("REVIEW_GATE_FAILED", "Gate repair limit reached", bbx=receipt.evidence())
-            return self.repair("the failed branch gate", gate, self.slices)
+            self.last_gate_failure = signature
+            self.gate_repairs += 1
+            return self.repair("the failed branch gate", gate, self.gate_repair_slices(gate))
 
+        self.last_gate_failure = None
         verdict = review.get("verdict")
         if verdict not in ("PASS", "ISSUES_FOUND") or type(review.get("intent_aligned")) is not bool:
             raise Handoff("INVALID_REVIEW_RECEIPT", bbx=receipt.evidence())

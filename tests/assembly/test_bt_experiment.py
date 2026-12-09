@@ -1,5 +1,7 @@
 """Offline CLI transcripts for the behavior-tree spike."""
 
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -7,6 +9,9 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+
+from scripts import bt_squad_experiment as experiment_script
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "bt_squad_experiment.py"
@@ -102,34 +107,51 @@ if command == "work":
              "child_wt": str(child), "results": []}
     if work_mode == "ok":
         tip = commit(child, "delivery.txt", run_id)
+        if state.get("expect_gate_repair") and len(state["run_ids"]) > 1 and len(ids) != 1:
+            fixed, *unrelated = ids
+            land = landing(tip, base, [fixed], pending=unrelated)
+            run["partial_landed"] = land
+            for sid in ids:
+                attempt = {"round_id": "r1", "state": "finished", "reason": "" if sid == fixed else "NO_COMMITS"}
+                run["slices"][sid] = {"ready": True, "base_sha": base, "rounds": [attempt],
+                                      "staged_oid": tip if sid == fixed else None}
+            finish({**reply, "ok": False, "failed_slices": unrelated, "handoff": land}, 1)
+        if len(state["run_ids"]) == 1 and state.get("expect_gate_repair"):
+            tip = commit(child, "unrelated.txt", "independent delivery")
         land = landing(tip, base, ids)
         run["landed"] = land
         finish({**reply, "ok": True, "head_sha": tip, "landed_oid": tip,
                 "land": {"run_id": run_id, **land}, "assumptions": [], "diff_stat": "1 file changed"})
-    if work_mode == "recover":
-        assert ids == ["first", "slow", "stage", "conflict"]
-        partial = commit(child, "delivery.txt", "partial")
-        run["pending_landing"] = landing(partial, base, ["first"], ["slow", "stage"], ["conflict"])
+    if work_mode in {"recover", "no_rebase"}:
+        if work_mode == "recover":
+            assert ids == ["first", "slow", "stage", "conflict"]
+            partial = commit(child, "delivery.txt", "partial")
+            git(child, "reset", "--hard", base)
+            run["pending_landing"] = landing(partial, base, ["first"], ["slow", "stage"], ["conflict"])
+        else:
+            assert ids == ["conflict"]
+            reply["handoff"] = landing(None, base, [], conflicts=ids)
         for sid in ids:
-            item_base = partial if sid == "conflict" else base
-            staged = partial if sid in ("first", "conflict") else None
+            staged = base if sid in ("first", "conflict") else None
             attempt = {"round_id": "r1", "state": "finished", "turn": {
                 "exit_code": 124 if sid == "slow" else 0, "ok": sid != "slow",
                 "worker_state": "" if sid == "slow" else "completed",
             }, "ok": bool(staged), "staged": bool(staged), "run_id": run_id, "slice_id": sid}
-            run["slices"][sid] = {"slice_id": sid, "base_sha": item_base, "ready": True,
+            run["slices"][sid] = {"slice_id": sid, "base_sha": base, "ready": True,
                                   "rounds": [attempt], "staged_oid": staged,
-                                  "pending_stage": partial if sid == "stage" else None}
+                                  "pending_stage": base if sid == "stage" else None}
             reply["results"].append(attempt)
-        finish({**reply, "ok": False, "failed_slices": ["slow", "stage"]}, 1)
+        if work_mode == "recover":
+            reply["failed_slices"] = ["slow", "stage"]
+        finish({**reply, "ok": False}, 1)
     started = work_mode == "outer_timeout"
-    for sid in ids:
+    for index, sid in enumerate(ids):
         run["slices"][sid] = {"ready": True, "base_sha": base, "staged_oid": None,
-                              "rounds": [{"round_id": "r1", "state": "started"}] if started else []}
+                              "rounds": [{"round_id": "r1", "state": "started"}] if started and index == 0 else []}
     if started:
         state_path.write_text(json.dumps(state))
         print("worker started", flush=True)
-        time.sleep(15)
+        time.sleep(60)
     if work_mode == "bad_output":
         state_path.write_text(json.dumps(state))
         print("malformed {")
@@ -143,11 +165,13 @@ if command in {"run", "reverify", "land-batch"}:
     if command == "land-batch":
         assert args[1:] == ["--handoff"]
         if land := run["pending_landing"]:
+            assert prior == land["current_tip"]
+            git(child, "merge", "--ff-only", land["landed_oid"])
             run["partial_landed"] = land
             run["pending_landing"] = None
         else:
             conflicts = [sid for sid, item in run["slices"].items()
-                         if sid == "conflict" and item["base_sha"] == run["pending_base"]]
+                         if sid == "conflict" and item["base_sha"] == run["base_sha"]]
             pending = [sid for sid, item in run["slices"].items() if not item["staged_oid"]]
             included = [sid for sid in run["planned_slices"] if sid not in pending + conflicts]
             previous = (run["partial_landed"] or {}).get("slice_heads", {})
@@ -156,8 +180,6 @@ if command in {"run", "reverify", "land-batch"}:
             land = landing(oid, prior, included, pending, conflicts)
             if oid:
                 run["partial_landed" if land["partial"] else "landed"] = land
-        if "conflict" in run["slices"] and "pending_base" not in run:
-            run["pending_base"] = prior
         finish({"ok": True, "run_id": args[0], **land})
     assert run["pending_landing"] is None, "RUN_CLOSED"
     sid = args[1]
@@ -166,15 +188,24 @@ if command in {"run", "reverify", "land-batch"}:
     if "--rebase-target" in flags:
         assert sid == "conflict" and prior != item["base_sha"], "REBASE_TARGET_UNCHANGED"
         item["base_sha"] = prior
+        assert "first" in run["partial_landed"]["slice_heads"]
     elif command == "reverify":
         assert sid == "stage" and item.pop("pending_stage")
     else:
-        assert "--continue" in flags and sid in {"slow", "s1"}
-    assert "--auto-stage" in flags and flags[flags.index("--expect-round") + 1] == "1"
+        assert ("--continue" in flags) == bool(item["rounds"])
+    assert "--auto-stage" in flags
+    expected = len(item["rounds"])
+    if expected:
+        assert flags[flags.index("--expect-round") + 1] == str(expected)
+    else:
+        assert "--expect-round" not in flags
     if state.get("recovery_error"):
         finish({"ok": False, "phase": "round", "code": state["recovery_error"], "error": "original error"}, 1)
     item["staged_oid"] = prior
-    finish({"ok": True, "run_id": args[0], "slice_id": sid, "round_id": "r2",
+    round_id = f"r{expected if command == 'reverify' else expected + 1}"
+    if command != "reverify":
+        item["rounds"].append({"round_id": round_id, "state": "finished"})
+    finish({"ok": True, "run_id": args[0], "slice_id": sid, "round_id": round_id,
             "staged": True, "staged_oid": prior})
 
 if command == "review":
@@ -184,14 +215,16 @@ if command == "review":
     receipt = {"repo_head_sha": tip, "main_base_sha": main, "instance_id": "instance-1",
                "session_id": "review-session", "summary": "", "reason": "", "detail": "", "metrics": {}}
     if mode == "gate":
+        output = state.get("gate_outputs", ["gate assertion"]).pop(0)
         finish({**receipt, "ok": False, "exit_code": 1, "reason": "REVIEW_GATE_FAILED",
                 "gate_result": {"ok": False, "command": "make check", "exit_code": 2,
-                                "reason": "VERIFY_NONZERO_EXIT", "output_tail": "gate assertion", "vacuous": False}}, 1)
+                                "reason": "VERIFY_NONZERO_EXIT", "output_tail": output, "vacuous": False}}, 1)
     if mode == "refresh":
         assert git(repo, "merge-base", main, tip) == main
         git(repo, "update-ref", main_ref, tip)
     if mode in {"diverge", "protect", "conflict"}:
-        file = {"diverge": "upstream.txt", "protect": "README.md", "conflict": "delivery.txt"}[mode]
+        file = {"diverge": "upstream.txt", "protect": state.get("protected_file", "README.md"),
+                "conflict": "delivery.txt"}[mode]
         commit(repo, file, "new main")
     verdict = "ISSUES_FOUND" if mode == "issues" else "PASS"
     report = {"verdict": verdict, "intent_aligned": mode != "misaligned", "problem_summary": mode,
@@ -242,20 +275,37 @@ class BtExperimentTests(unittest.TestCase):
         return [{"slice_id": sid, "intent": "Implement change", "verify_cmd": "python3 -B -m unittest",
                  "scope": {"allowed": ["delivery.txt"], "protected": []}} for sid in ids]
 
-    def experiment(self, *, slices="default", timeout=5, **state):
+    def experiment(self, *, slices="default", **state):
         self.state.write_text(json.dumps({"reviews": ["pass"], **state}))
-        args = [sys.executable, "-B", str(SCRIPT), str(self.repo), "--branch", "feat/spike",
-                "--bbx-bin", str(self.binary), "--timeout", str(timeout), "--child-wt", str(self.child)]
+        args = [str(self.repo), "--branch", "feat/spike", "--bbx-bin", str(self.binary),
+                "--timeout", "30", "--child-wt", str(self.child)]
         if slices is not None:
             args.extend(["--slices", json.dumps(self.slices("s1") if slices == "default" else slices)])
-        result = subprocess.run(args, capture_output=True, text=True, env=self.env, timeout=12)
+        if state.get("work_mode") == "outer_timeout":
+            call = experiment_script.BbxCliAdapter.call
+
+            def short_work_timeout(adapter, command, *args):
+                if command == "work":
+                    with patch.object(adapter, "timeout", 3):
+                        return call(adapter, command, *args)
+                return call(adapter, command, *args)
+
+            stdout, stderr = StringIO(), StringIO()
+            with (patch.dict(os.environ, self.env), redirect_stdout(stdout), redirect_stderr(stderr),
+                  patch.object(experiment_script.BbxCliAdapter, "call", short_work_timeout)):
+                returncode = experiment_script.main(args)
+            result = subprocess.CompletedProcess(args, returncode, stdout.getvalue(), stderr.getvalue())
+        else:
+            result = subprocess.run([sys.executable, "-B", str(SCRIPT), *args],
+                                    capture_output=True, text=True, env=self.env, timeout=60)
         try:
             outcome = json.loads(result.stdout)
         except ValueError:
-            self.fail(result.stderr)
+            self.fail(f"Invalid experiment output {result.stdout!r}\n{result.stderr}")
         self.assertEqual(result.returncode, 0 if outcome["ok"] else 1, (outcome, result.stderr))
         self.assertIn("[DET]", result.stderr)
         path = self.root / "calls.jsonl"
+        self.assertTrue(path.is_file(), (outcome, result.stderr))
         calls = [json.loads(line) for line in path.read_text().splitlines()]
         self.assertNotIn("merge-main", [call[0] for call in calls])
         return outcome, [call for call in calls if call != ["status"]], result.stderr
@@ -277,25 +327,36 @@ class BtExperimentTests(unittest.TestCase):
         self.assertEqual(["exec", "work", "review"], [call[0] for call in calls])
         self.assertFalse(Path(json.loads(self.state.read_text())["schema"]).exists())
 
-    def test_partial_recovery_resumes_landing_before_rounds_and_waits_to_rebase(self):
+    def test_partial_recovery_resumes_landing_then_rebases_at_advanced_target(self):
         outcome, calls, _ = self.experiment(slices=self.slices("first", "slow", "stage", "conflict"),
                                             work_mode="recover")
         self.assertTrue(outcome["ok"], outcome)
-        self.assertEqual(["work", "status", "land-batch", "status", "run", "reverify", "land-batch",
-                          "status", "run", "land-batch", "review"], [call[0] for call in calls])
+        self.assertEqual(["work", "status", "land-batch", "status", "run", "reverify",
+                          "run", "land-batch", "review"], [call[0] for call in calls])
         rid = outcome["run_ids"][0]
         self.assertEqual(calls[4], ["run", rid, "slow", "--continue", "--expect-round", "1", "--auto-stage"])
         self.assertEqual(calls[5], ["reverify", rid, "stage", "--auto-stage", "--expect-round", "1"])
-        self.assertEqual(calls[8][:5], ["run", rid, "conflict", "--rebase-target", "--auto-stage"])
-        for index in (2, 6, 9):
+        self.assertEqual(calls[6], ["run", rid, "conflict", "--rebase-target", "--auto-stage", "--expect-round", "1"])
+        for index in (2, 7):
             self.assertEqual(calls[index], ["land-batch", rid, "--handoff"])
 
-    def test_outer_timeout_uses_original_run(self):
-        outcome, calls, _ = self.experiment(work_mode="outer_timeout", timeout=0.75)
+    def test_conflict_at_unchanged_target_hands_back_without_rebase(self):
+        outcome, calls, _ = self.experiment(slices=self.slices("conflict"), work_mode="no_rebase")
+        self.assertEqual("BATCH_INCOMPLETE", outcome["reason"])
+        self.assertIs(outcome["landing"]["advanced"], False)
+        self.assertEqual(["conflict"], outcome["landing"]["conflicted_slices"])
+        self.assertEqual(["work", "status", "land-batch", "status", "land-batch", "status", "land-batch"],
+                         [call[0] for call in calls])
+
+    def test_outer_timeout_continues_started_and_starts_unrun_slices_in_original_run(self):
+        outcome, calls, stderr = self.experiment(slices=self.slices("s1", "s2"), work_mode="outer_timeout")
         self.assertTrue(outcome["ok"], outcome)
+        self.assertIn("BBX_TIMEOUT", stderr)
         rid = calls[0][4]
         self.assertEqual(calls[1], ["status", rid])
         self.assertEqual(calls[2], ["run", rid, "s1", "--continue", "--expect-round", "1", "--auto-stage"])
+        self.assertEqual(calls[3], ["run", rid, "s2", "--auto-stage"])
+        self.assertEqual(calls[4], ["land-batch", rid, "--handoff"])
         self.assertEqual(outcome["run_ids"], [rid])
 
     def test_bad_output_and_zero_exit_no_progress_preserve_evidence(self):
@@ -336,6 +397,15 @@ class BtExperimentTests(unittest.TestCase):
         self.assertEqual(["work", "review"], [call[0] for call in calls])
         self.assertNotIn("[DET] git merge ", stderr)
 
+    def test_main_drift_hands_back_literal_brackets_before_merge(self):
+        outcome, calls, stderr = self.experiment(reviews=["protect"], protect=["data[1].txt"],
+                                                protected_file="data[1].txt")
+        self.assertEqual("PROTECTED_MAIN_DRIFT", outcome["reason"])
+        self.assertEqual(["data[1].txt"], outcome["paths"])
+        self.assertEqual(["work", "review"], [call[0] for call in calls])
+        self.assertNotIn("[DET] git merge ", stderr)
+        self.assertFalse((self.child / "data[1].txt").exists())
+
     def test_main_merge_conflict_is_aborted(self):
         outcome, calls, _ = self.experiment(reviews=["conflict"])
         self.assertEqual("MAIN_MERGE_FAILED", outcome["reason"])
@@ -352,10 +422,46 @@ class BtExperimentTests(unittest.TestCase):
         self.assertIn("gate assertion", json.loads(calls[2][-1])[0]["spec"]["intent"])
 
     def test_same_gate_failure_hands_back_on_second_receipt(self):
-        outcome, calls, _ = self.experiment(reviews=["gate", "gate"])
+        diagnostic = "FAIL: test_delivery\nAssertionError: wrong value\nRan 2 tests in {}s\nFAILED (failures=1)"
+        gate_outputs = [diagnostic.format("0.016"), diagnostic.format("0.104")]
+        outcome, calls, _ = self.experiment(reviews=["gate", "gate"], gate_outputs=gate_outputs)
         self.assertEqual("REVIEW_GATE_FAILED", outcome["reason"])
         self.assertEqual(0, outcome["issue_repairs"])
         self.assertEqual(["work", "review"] * 2, [call[0] for call in calls])
+        self.assertEqual(gate_outputs[1], outcome["bbx"]["receipt"]["gate_result"]["output_tail"])
+
+    def test_different_gate_failures_can_repair_before_repeating_an_earlier_diagnostic(self):
+        outcome, calls, _ = self.experiment(reviews=["gate", "gate", "gate", "pass"],
+                                            gate_outputs=["first failure", "second failure", "first failure"])
+        self.assertTrue(outcome["ok"], outcome)
+        self.assertEqual(0, outcome["issue_repairs"])
+        self.assertEqual(["work", "review"] * 4, [call[0] for call in calls])
+
+    def test_gate_repairs_only_slice_covering_diagnostic_path(self):
+        slices = self.slices("delivery", "elsewhere")
+        slices[1]["scope"]["allowed"] = ["unrelated.txt"]
+        outcome, calls, _ = self.experiment(
+            slices=slices, reviews=["gate", "pass"], expect_gate_repair=True,
+            gate_outputs=['File "/tmp/bbx-cow-x/work/delivery.txt", line 1\nAssertionError'],
+        )
+        self.assertTrue(outcome["ok"], outcome)
+        self.assertEqual(["work", "review"] * 2, [call[0] for call in calls])
+        repair = json.loads(calls[2][-1])
+        self.assertEqual(["delivery"], [row["slice_id"] for row in repair])
+        self.assertEqual(slices[0]["scope"], repair[0]["spec"]["scope"])
+
+    def test_unlocated_gate_failure_uses_one_repair_with_original_scope_constraints(self):
+        slices = self.slices("delivery", "elsewhere")
+        slices[0]["scope"]["protected"] = ["one.txt"]
+        slices[1]["scope"] = {"allowed": ["unrelated.txt"], "protected": ["two.txt"]}
+        outcome, calls, _ = self.experiment(slices=slices, reviews=["gate", "pass"],
+                                            protect=["README.md"], expect_gate_repair=True)
+        self.assertTrue(outcome["ok"], outcome)
+        self.assertEqual(["work", "review"] * 2, [call[0] for call in calls])
+        repair = json.loads(calls[2][-1])
+        self.assertEqual(1, len(repair))
+        self.assertEqual({"allowed": ["delivery.txt", "unrelated.txt"],
+                          "protected": ["one.txt", "two.txt", "README.md"]}, repair[0]["spec"]["scope"])
 
     def test_review_issue_limit(self):
         outcome, calls, _ = self.experiment(reviews=["issues", "issues", "issues"])
