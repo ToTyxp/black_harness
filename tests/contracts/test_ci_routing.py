@@ -137,38 +137,6 @@ class RoutingTests(unittest.TestCase):
                 for path in paths:
                     (self.root / path).unlink()
 
-    def test_bt_experiment_changes_select_only_experiment_tests(self):
-        script = "scripts/bt_squad_experiment.py"
-        test = "tests/assembly/test_bt_experiment.py"
-        self.write(script)
-        self.write(test)
-        base = self.commit("BT experiment baseline")
-        for paths in ((script,), (test,), (script, test)):
-            with self.subTest(paths=paths):
-                for path in paths:
-                    self.write(path, "updated\n")
-                route = router.route_changes(self.root, base)
-                self.assertEqual((route.tier, route.paths), ("bt-experiment", paths))
-                self.assertEqual(route.modules, ("tests.assembly.test_bt_experiment",))
-                for path in paths:
-                    self.write(path)
-
-    def test_bt_experiment_with_box_or_core_change_routes_to_core_full(self):
-        self.write("tests/assembly/test_bt_experiment.py")
-        for path in ("boxes/codex_runner/runner.py", "contracts/example.py"):
-            with self.subTest(path=path):
-                self.write(path)
-                route = router.route_changes(self.root, self.base)
-                self.assertEqual(route.tier, "core-full")
-                self.assertFalse(route.modules)
-                (self.root / path).unlink()
-
-    def test_bt_experiment_with_missing_test_routes_to_release_full(self):
-        self.write("scripts/bt_squad_experiment.py")
-        route = router.route_changes(self.root, self.base)
-        self.assertEqual(route.tier, "release-full")
-        self.assertIn("configured test path missing", route.reason)
-
     def test_release_inputs_override_core_routing(self):
         self.write("doc-budgets.json")
         for path in (
@@ -330,6 +298,7 @@ class RoutingTests(unittest.TestCase):
 
 class RouteExecutionTests(unittest.TestCase):
     def test_core_assembly_matches_existing_production_core_test_modules(self):
+        self.assertEqual(router.CORE_EXCLUDE_MODULES, router.RELEASE_SMOKE_MODULES)
         modules = {
             f"tests.assembly.{path.stem}"
             for path in (router.ROOT / "tests/assembly").glob("test_*.py")
@@ -368,7 +337,6 @@ class RouteExecutionTests(unittest.TestCase):
 
     def test_dispatches_each_tier_with_correct_runner_arguments(self):
         modules = ("tests.contracts.test_codex_runner",)
-        experiment = ("tests.assembly.test_bt_experiment",)
         release_exclusions = (
             "tests.assembly.test_assembly_release,tests.assembly.test_assembly_publish_from_git,"
             "tests.assembly.test_assembly_mcp_snapshot,tests.assembly.test_v10_assembly_smoke"
@@ -378,10 +346,7 @@ class RouteExecutionTests(unittest.TestCase):
         cases = (
             ("docs-only", (), (), None),
             ("box-local", (), modules, [*modules, "--max-workers", "4"]),
-            ("bt-experiment", ("scripts/bt_squad_experiment.py",), experiment, list(experiment)),
-            ("core-full", (core_path,), (), [*core_args, f"{release_exclusions},{experiment[0]}"]),
-            ("core-full", (core_path, "scripts/bt_squad_experiment.py"), (), [*core_args, release_exclusions]),
-            ("core-full", (core_path, "tests/assembly/test_bt_experiment.py"), (), [*core_args, release_exclusions]),
+            ("core-full", (core_path,), (), [*core_args, release_exclusions]),
             ("release-full", (), (), list(router.TEST_DIRECTORIES)),
         )
         root = Path(".")
