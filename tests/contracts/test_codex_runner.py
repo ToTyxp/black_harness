@@ -20,12 +20,21 @@ from boxes.codex_runner.home import inherited_effort, prepare_home
 from boxes.codex_runner.runner import _request, _result
 from boxes.codex_runner.transport import LineReader
 from boxes.codex_runner.wire import PoolProtocolError, encode, read_state
+from boxes.worktree_occ import WorktreeOccEngine
 from contracts.guard_contract import RpcApprovalDecision
 from contracts.runner_contract import PoolLiveSnapshot, TurnRequest, WORKER_RECEIPT_SCHEMA
 from tests.contracts._codex_runner_test_base import APPROVALS, CUSTOM_SCHEMA, LiveRunnerTestBase
+from tests.contracts._occ_test_base import OccTestBase
 
 
 class OfflineRunnerTests(unittest.TestCase):
+    def test_timeout_salvage_requires_explicit_confirmation(self) -> None:
+        request = TurnRequest(".", ".", "Example")
+        response = {"status": 124, "reason": "turn_timeout"}
+        self.assertFalse(_result(request, response).can_retry_salvage)
+        self.assertFalse(_result(request, {**response, "can_retry_salvage": False}).can_retry_salvage)
+        self.assertTrue(_result(request, {**response, "can_retry_salvage": True}).can_retry_salvage)
+
     def test_cancellation_before_startup_skips_preflight(self) -> None:
         with TemporaryDirectory() as temporary:
             config = Path(temporary) / "absent"
@@ -233,6 +242,110 @@ class RunnerRoutingTests(unittest.IsolatedAsyncioTestCase):
             await pool.run_turn({"identity": identity, "turn": _request(request)}, connection)
         connection.approve.assert_awaited_once_with(APPROVALS[0], approval_params)
         connection.send.assert_awaited_once()
+
+
+class RunnerTimeoutSalvageTests(LiveRunnerTestBase, OccTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        OccTestBase.setUp(self)
+
+    def test_acknowledged_interrupt_allows_immediate_continuation_on_same_app_server(self) -> None:
+        self.check_timeout_salvage("ack")
+
+    def test_rejected_interrupt_waits_for_app_server_exit(self) -> None:
+        self.check_timeout_salvage("reject")
+
+    def test_interrupt_timeout_waits_for_app_server_exit(self) -> None:
+        self.check_timeout_salvage("timeout")
+
+    def check_timeout_salvage(self, interrupt: str) -> None:
+        binary = self.path / "codex"
+        binary.write_text(f"""#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+def send(**message):
+    print(json.dumps(message), flush=True)
+
+def tail_commit():
+    (cwd / "src/worker.txt").write_text("committed\\n")
+    step = cwd / ".task-tmp/bbx-step-git"
+    subprocess.run([step, "add", "--", "src/worker.txt"], check=True)
+    subprocess.run([step, "commit", "-m", "fix(worker): Save tail commit\\n\\n"
+                    "Intent: Save work\\nApproach: Add worker file\\nVerify: Check the file"],
+                   check=True, stdout=subprocess.DEVNULL)
+    (cwd / "src/worker.txt").write_text("dirty\\n")
+    (cwd / "src/scratch.txt").touch()
+
+def stop_after_tail_commit(_signal, _frame):
+    tail_commit()
+    time.sleep(0.2)
+    sys.exit(0)
+
+for line in sys.stdin:
+    message = json.loads(line)
+    method, request_id = message.get("method"), message.get("id")
+    params = message.get("params", {{}})
+    if method in ("initialize", "thread/unsubscribe"):
+        send(id=request_id, result={{}})
+    elif method == "model/list":
+        send(id=request_id, result={{"data": []}})
+    elif method in ("thread/start", "thread/resume"):
+        thread_method = method
+        cwd = Path(params["cwd"])
+        send(id=request_id, result={{"thread": {{"id": "worker-session", "cwd": str(cwd)}}}})
+    elif method == "turn/start":
+        prompt = json.loads(params["input"][0]["text"])
+        attempt = prompt["round_id"]
+        turn = {{"id": attempt}}
+        if attempt == "r1" and {interrupt!r} != "ack":
+            signal.signal(signal.SIGTERM, stop_after_tail_commit)
+        send(id=request_id, result={{"turn": turn}})
+        with Path({str(self.log_path)!r}).open("a") as log:
+            log.write(json.dumps({{"event": "turn", "pid": os.getpid(), "method": thread_method}}) + "\\n")
+        if attempt == "r2":
+            head = subprocess.check_output(["git", "-C", str(cwd), "rev-parse", "HEAD"], text=True).strip()
+            assert head == prompt["expected_head_sha"]
+            (cwd / "src/scratch.txt").unlink()
+            subprocess.run(["git", "-C", str(cwd), "restore", "--", "src/worker.txt"], check=True)
+            receipt = {{"state": "completed", "summary": "Cleaned the worktree", "assumptions": []}}
+            turn.update(status="completed", items=[{{"type": "agentMessage", "text": json.dumps(receipt)}}])
+            send(method="turn/completed", params={{"threadId": "worker-session", "turn": turn}})
+    elif method == "turn/interrupt":
+        if {interrupt!r} == "ack":
+            tail_commit()
+            send(id=request_id, result={{}})
+        elif {interrupt!r} == "reject":
+            send(id=request_id, error={{"code": -32603, "message": "Interrupt rejected"}})
+""", encoding="utf-8")
+
+        def worker(request):
+            return self.runner.run_turn(replace(request, timeout_sec=5 if request.session_id else 0.5))
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "worker")
+        first = engine.run_slice(self.repo, "batch", "worker", auto_stage=True)
+        self.assertEqual(first["reason"], "turn_timeout", first)
+        self.assertTrue(first["fence_ok"], first)
+        self.assertFalse(first["staged"])
+        self.assertNotEqual(first["head_sha"], self.base)
+        self.assertEqual(first["dirty_paths"], ["src/scratch.txt", "src/worker.txt"])
+        pid = self.log("turn")[0]["pid"]
+        if interrupt != "ack":
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+        resumed = engine.run_slice(self.repo, "batch", "worker", continue_turn=True, expect_round=1, auto_stage=True)
+        self.assertTrue(resumed["staged"], resumed)
+        self.assertEqual(resumed["staged_oid"], first["head_sha"])
+        initial, continuation = self.log("turn")
+        self.assertEqual((initial["method"], continuation["method"]), ("thread/start", "thread/resume"))
+        self.assertEqual(initial["pid"] == continuation["pid"], interrupt == "ack")
 
 
 class RunnerPoolTests(LiveRunnerTestBase):

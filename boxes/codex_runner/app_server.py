@@ -197,17 +197,18 @@ class AppServer:
             for route in set(self.routes.values()):
                 route.queue.put_nowait(None)
 
-    async def close(self) -> None:
+    async def close(self) -> bool:
         if self.process is not None and self.process.returncode is None:
-            with suppress(ProcessLookupError):
+            with suppress(OSError):
                 self.process.terminate()
             try:
                 await asyncio.wait_for(self.process.wait(), 3)
             except TimeoutError:
-                with suppress(ProcessLookupError):
+                with suppress(OSError):
                     self.process.kill()
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self.process.wait(), 3)
         if self.reader is not None:
             self.reader.cancel()
             await asyncio.gather(self.reader, return_exceptions=True)
+        return self.process is None or self.process.returncode is not None

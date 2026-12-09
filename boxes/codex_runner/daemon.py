@@ -143,12 +143,31 @@ class Pool:
         self.recent = {}
         self.token = secrets.token_urlsafe(32)
         self.stopping = False
+        self._app_shutdown: asyncio.Task[bool] | None = None
         self.changed = asyncio.Event()
         self.last_turn_finished = time.monotonic()
 
     def stop(self) -> None:
         self.stopping = True
         self.changed.set()
+
+    def _stop_app(self) -> None:
+        self.stop()
+        if self._app_shutdown is None:
+            self._app_shutdown = asyncio.create_task(self.app.close())
+
+    async def _detach_turn(self, turn: Turn) -> bool:
+        # Turn.detach calls _stop_app when it cannot confirm an interrupt.
+        await turn.detach()
+        start = turn.start_call
+        if start is not None and not start.cancelled():
+            # A lost start reply may leave a running turn with no ID to interrupt.
+            failure = start.exception()
+            if isinstance(failure, OSError) and not isinstance(failure, RpcRejected):
+                self._stop_app()
+        if self._app_shutdown is not None:
+            return await asyncio.shield(self._app_shutdown)
+        return True
 
     def status(self) -> dict:
         live = [turn.snapshot() for turn in self.turns]
@@ -329,6 +348,9 @@ class Pool:
         turn_request = request["turn"]
         effective_model = turn_request.get("model") or self.default_model or self.catalog_default_model
         await self._ensure_model_catalog(effective_model=effective_model)
+        if self.stopping:
+            await connection.send({"status": 75, "reason": "pool_draining"})
+            return
         effective_model = turn_request.get("model") or self.default_model or self.catalog_default_model
         tier_candidates = resolve_service_tier_candidates(
             turn_request.get("service_tier"),
@@ -340,7 +362,7 @@ class Pool:
             self.app,
             turn_request,
             connection.approve,
-            self.stop,
+            self._stop_app,
             self.default_effort,
             tier_candidates=tier_candidates,
             model_key=effective_model or "",
@@ -365,13 +387,15 @@ class Pool:
                     pending.cancel()
             await asyncio.gather(task, replies, return_exceptions=True)
             try:
-                await turn.detach()
+                stopped = await self._detach_turn(turn)
             finally:
                 self.turns.remove(turn)
                 self.last_turn_finished = time.monotonic()
                 self.changed.set()
         if result is not None:
             # Timeout salvage can inspect the worktree as soon as the client receives the result.
+            if result["status"] in (75, 124):
+                result["can_retry_salvage"] = stopped
             await connection.send(result)
 
     async def serve(self, listen: PoolListener) -> None:
@@ -394,7 +418,10 @@ class Pool:
                         await asyncio.wait_for(self.changed.wait(), 0.5)
         finally:
             try:
-                await self.app.close()
+                if self._app_shutdown is not None:
+                    await asyncio.shield(self._app_shutdown)
+                else:
+                    await self.app.close()
             finally:
                 state_path.unlink(missing_ok=True)
 

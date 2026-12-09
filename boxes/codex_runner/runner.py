@@ -274,8 +274,9 @@ def _result(req: TurnRequest, response: dict) -> TurnResult:
         "raw_text": raw, "metrics": response.get("metrics", {}),
     }
     if code or req.output_schema is None:
+        can_retry_salvage = code in (75, 124) and response.get("can_retry_salvage", code == 75) is True
         return TurnResult(code == 0, code, **fields, reason=response.get("reason", ""), detail=response.get("detail", ""),
-                          can_retry_salvage=code in (75, 124))
+                          can_retry_salvage=can_retry_salvage)
     try:
         structured = json.loads(raw)
         if req.output_schema == WORKER_RECEIPT_SCHEMA:
