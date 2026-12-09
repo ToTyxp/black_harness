@@ -100,16 +100,16 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(route.tier, "release-full")
         self.assertIn("configured test path missing", route.reason)
 
-    def test_host_guard_change_includes_batch_recovery_and_branch_review_consumers(self):
+    def test_security_guard_policy_change_includes_assembly_consumers(self):
         for directory, names in zip(router.TEST_DIRECTORIES, router.BOX_TESTS["security_guard"]):
             for name in names:
                 self.write(f"{directory}/{name}.py")
-        path = "boxes/security_guard/host_guard.py"
+        path = "boxes/security_guard/policy.py"
         self.write(path)
         self.commit("security guard and test consumers")
         self.git("checkout", "-qb", "feature")
-        self.write(path, "updated host guard\n")
-        self.commit("host guard change")
+        self.write(path, "updated policy\n")
+        self.commit("security guard policy change")
 
         route = router.route_changes(self.root)
 
@@ -117,21 +117,24 @@ class RoutingTests(unittest.TestCase):
         self.assertIn("tests.assembly.test_assembly_batch_smoke", route.modules)
         self.assertIn("tests.assembly.test_assembly_blocked_recovery", route.modules)
         self.assertIn("tests.assembly.test_assembly_branch_review", route.modules)
+        self.assertIn("tests.assembly.test_assembly_observer_ledger", route.modules)
 
-    def test_codex_runner_change_includes_handoff_consumer(self):
+    def test_codex_runner_home_change_includes_assembly_consumers(self):
         for directory, names in zip(router.TEST_DIRECTORIES, router.BOX_TESTS["codex_runner"]):
             for name in names:
                 self.write(f"{directory}/{name}.py")
-        self.commit("codex runner test consumers")
-        self.git("checkout", "-qb", "feature")
-        path = "boxes/codex_runner/runner.py"
+        path = "boxes/codex_runner/home.py"
         self.write(path)
-        self.commit("codex runner change")
+        self.commit("codex runner home and test consumers")
+        self.git("checkout", "-qb", "feature")
+        self.write(path, "updated home\n")
+        self.commit("codex runner home change")
 
         route = router.route_changes(self.root)
 
         self.assertEqual((route.tier, route.paths), ("box-local", (path,)))
         self.assertIn("tests.assembly.test_assembly_handoff", route.modules)
+        self.assertIn("tests.assembly.test_assembly_observer_ledger", route.modules)
 
     def test_core_paths_and_multi_box_changes(self):
         cases = (

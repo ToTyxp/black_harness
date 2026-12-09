@@ -65,14 +65,14 @@ BOX_TESTS = {
         ("test_codex_runner", "test_codex_runner_catalog", "test_codex_runner_deadlines", "test_codex_runner_turns"),
         (
             "test_assembly_batch_smoke", "test_assembly_handoff",
-            "test_assembly_hooks_and_observer", "test_assembly_recovery",
+            "test_assembly_hooks_and_observer", "test_assembly_observer_ledger", "test_assembly_recovery",
         ),
     ),
     "security_guard": (
         ("test_security_guard", "test_cleanroom_fences", "test_occ_rebase_recast", "test_occ_rebase_target"),
         (
             "test_assembly_batch_smoke", "test_assembly_blocked_recovery", "test_assembly_branch_protection",
-            "test_assembly_branch_review", "test_assembly_hooks_and_observer",
+            "test_assembly_branch_review", "test_assembly_hooks_and_observer", "test_assembly_observer_ledger",
         ),
     ),
     "fact_ledger": (
