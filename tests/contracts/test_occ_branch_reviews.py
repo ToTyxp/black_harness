@@ -318,6 +318,35 @@ class OccBranchReviewExam(OccTestBase):
         with engine.open_branch_review(self.repo, "delivery") as review:
             self.assertFalse(review.zero_overlap_eligible)
 
+    def test_clean_sync_merge_is_ineligible_when_merge_base_changes_review_diff(self):
+        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        engine.branch_configure(self.repo, "delivery", BranchContract(goal="Review", agy_session_dir=str(self.root)))
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
+        for checkout, message in ((self.repo, "Set main defaults"), (child, "Set branch defaults")):
+            (checkout / "settings.txt").write_text("enabled\n", encoding="utf-8")
+            command(checkout, "add", "settings.txt")
+            command(checkout, "commit", "-m", message)
+        intermediate = _git.head(child)
+        command(child, "rm", "settings.txt")
+        (child / "base.txt").write_text("child\n", encoding="utf-8")
+        command(child, "commit", "-am", "Change child and drop settings")
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            first = engine.commit_branch_review(
+                self.repo, review, {"verdict": "PASS", "intent_aligned": True}, frozen_objective_reviewed=True,
+            )
+
+        command(self.repo, "merge", "--no-edit", intermediate)
+        command(child, "merge", "--no-edit", "main")
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            prior = f"{first.main_base_sha}...{first.reviewed_sha}"
+            current = f"{review.main_base_sha}...{review.head_sha}"
+            self.assertEqual(command(review.sandbox_cwd, "diff", "--name-only", prior).stdout.splitlines(),
+                             ["base.txt"])
+            self.assertEqual(command(review.sandbox_cwd, "diff", "--name-only", current).stdout.splitlines(),
+                             ["base.txt", "settings.txt"])
+            self.assertFalse(review.zero_overlap_eligible)
+            self.assertIsNone(review.last_passed_round)
+
     def test_base_refresh_rejects_overlap_with_source_of_rename(self):
         engine, _, _ = self._reviewed_branch()
         command(self.repo, "mv", "base.txt", "new\nbase.txt")

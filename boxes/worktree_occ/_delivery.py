@@ -192,10 +192,17 @@ def _is_zero_overlap_merge_eligible(repo, last, snapshot, head_sha, main_base_sh
             return False
 
     # Treat a rename as a deletion and an addition so both paths enter the comparison.
-    diff = ("diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z")
-    branch_files = g.output(repo, *diff, f"{last.main_base_sha}...{last.reviewed_sha}", "--").split(b"\0")[:-1]
-    main_files = g.output(repo, *diff, f"{last.main_base_sha}..{main_base_sha}", "--").split(b"\0")[:-1]
-    return set(branch_files).isdisjoint(main_files)
+    diff = ("diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "-z")
+    raw = (*diff, "--raw", "--no-abbrev")
+    prior_diff = g.output(repo, *raw, f"{last.main_base_sha}...{last.reviewed_sha}", "--")
+    # With rename detection off, raw output alternates metadata and a single path.
+    branch_files = prior_diff.split(b"\0")[1::2]
+    main_files = g.output(repo, *diff, "--name-only", f"{last.main_base_sha}..{main_base_sha}", "--")
+    if not set(branch_files).isdisjoint(main_files.split(b"\0")[:-1]):
+        return False
+
+    # A new merge base can change the reviewed delta even when the merge is clean.
+    return prior_diff == g.output(repo, *raw, f"{main_base_sha}...{head_sha}", "--")
 
 
 @contextmanager
