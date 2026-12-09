@@ -1,4 +1,4 @@
-"""Read-only release fixtures shared by assembly smoke test cases."""
+"""Isolated runtime, Git and release fixtures for assembly tests."""
 
 from contextlib import redirect_stdout
 from io import StringIO
@@ -18,7 +18,7 @@ from assembly.runtime_hook import main as hook_main
 from boxes.codex_runner import CodexRunner
 from boxes.codex_runner.transport import SOCKET_NAME
 from boxes.codex_runner.wire import STATE
-from tests.assembly.fixtures import LoopbackListener
+from tests.assembly.fixtures import LoopbackListener, init_repo
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -30,17 +30,24 @@ def _cleanup_tmp(scratch: TemporaryDirectory) -> None:
     scratch.cleanup()
 
 
-class AssemblyTestBase(unittest.TestCase):
-    sha_a = "a" * 40
-
+class RuntimeTestBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        scratch = TemporaryDirectory(prefix="bbx10-release-")
-        cls.addClassCleanup(_cleanup_tmp, scratch)
-        releases = Path(scratch.name).resolve() / "releases"
-        cls._shared_snap_a = build_release_snapshot(REPO_ROOT, releases, cls.sha_a)
-        (releases / "current").symlink_to(cls._shared_snap_a, target_is_directory=True)
-        releases.chmod(0o555)
+        super().setUpClass()
+        cls._repo_templates = {}
+
+    def init_repo(self, repo: Path, files: dict[str, str] | None = None) -> str:
+        # Only build templates for the initial trees used by this class.
+        cls = type(self)
+        key = tuple(sorted(files.items())) if files else ()
+        if key not in cls._repo_templates:
+            scratch = TemporaryDirectory(prefix="bbx10-git-")
+            cls.addClassCleanup(scratch.cleanup)
+            template = Path(scratch.name) / "repo"
+            cls._repo_templates[key] = (template, init_repo(template, files))
+        template, head = cls._repo_templates[key]
+        shutil.copytree(template, repo)
+        return head
 
     def setUp(self) -> None:
         scratch = TemporaryDirectory(prefix="bbx10-")
@@ -61,28 +68,9 @@ class AssemblyTestBase(unittest.TestCase):
                           self.launch_dir, self.cfg_dir, self.log_dir):
             directory.mkdir(parents=True)
 
-        self.snap_a = self._shared_snap_a
-        # The guard trusts a runtime only when its resolved entry is inside releases.
-        self.releases_dir.symlink_to(self.snap_a.parent, target_is_directory=True)
-        current = self.releases_dir / "current"
-        # Start with only bbx-runtime mounted for headless tests.
-        (self.plugins_dir / "bbx-runtime").symlink_to(current / "bbx-runtime", target_is_directory=True)
-        self.bbx_bin = self.plugins_dir / "bbx-runtime" / "bin" / "bbx"
-        self.hook_bin = self.plugins_dir / "bbx-runtime" / "runtime" / "runtime_hook.py"
-
     def tearDown(self) -> None:
         if (self.cfg_dir / SOCKET_NAME).exists() or (self.cfg_dir / STATE).exists():
             self.assertTrue(CodexRunner(config_dir=self.cfg_dir).drain_pool(5.0), "Test pool failed to drain")
-
-    def _use_local_snapshot(self) -> None:
-        self.releases_dir.unlink()
-        self.snap_a = self._copy_shared_snapshot(self.sha_a)
-        current = self.releases_dir / "current"
-        current.symlink_to(self.snap_a, target_is_directory=True)
-
-    def _copy_shared_snapshot(self, sha: str) -> Path:
-        # Keep permissions and contents while giving cutover and tampering tests their own files.
-        return shutil.copytree(self._shared_snap_a, self.releases_dir / sha)
 
     def _env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         env = dict(os.environ)
@@ -99,6 +87,53 @@ class AssemblyTestBase(unittest.TestCase):
             env.update(extra)
         return env
 
+    def _local_bbx(self, rt, *args: str, expected_code: int = 0) -> dict:
+        with redirect_stdout(StringIO()) as stdout:
+            code = bbx_main(args, container=rt)
+        receipt = json.loads(stdout.getvalue())
+        self.assertEqual(code, expected_code, receipt)
+        return receipt
+
+    def _local_hook(self, rt, event: str, stdin_text: str) -> tuple[int, str]:
+        with patch.dict(os.environ, self._env()), redirect_stdout(StringIO()) as stdout:
+            code = hook_main(["--event", event], stdin_text=stdin_text, container=rt)
+        return code, stdout.getvalue().strip()
+
+
+class AssemblyTestBase(RuntimeTestBase):
+    sha_a = "a" * 40
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        scratch = TemporaryDirectory(prefix="bbx10-release-")
+        cls.addClassCleanup(_cleanup_tmp, scratch)
+        releases = Path(scratch.name).resolve() / "releases"
+        cls._shared_snap_a = build_release_snapshot(REPO_ROOT, releases, cls.sha_a)
+        (releases / "current").symlink_to(cls._shared_snap_a, target_is_directory=True)
+        releases.chmod(0o555)
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.snap_a = self._shared_snap_a
+        # The guard trusts a runtime only when its resolved entry is inside releases.
+        self.releases_dir.symlink_to(self.snap_a.parent, target_is_directory=True)
+        current = self.releases_dir / "current"
+        # Start with only bbx-runtime mounted for headless tests.
+        (self.plugins_dir / "bbx-runtime").symlink_to(current / "bbx-runtime", target_is_directory=True)
+        self.bbx_bin = self.plugins_dir / "bbx-runtime" / "bin" / "bbx"
+        self.hook_bin = self.plugins_dir / "bbx-runtime" / "runtime" / "runtime_hook.py"
+
+    def _use_local_snapshot(self) -> None:
+        self.releases_dir.unlink()
+        self.snap_a = self._copy_shared_snapshot(self.sha_a)
+        current = self.releases_dir / "current"
+        current.symlink_to(self.snap_a, target_is_directory=True)
+
+    def _copy_shared_snapshot(self, sha: str) -> Path:
+        # Keep permissions and contents while giving cutover and tampering tests their own files.
+        return shutil.copytree(self._shared_snap_a, self.releases_dir / sha)
+
     def _run_bbx(self, *args: str, extra_env: dict[str, str] | None = None, stdin: str | None = None) -> tuple[int, dict]:
         proc = subprocess.run(
             [sys.executable, "-B", str(self.bbx_bin), *args],
@@ -111,13 +146,6 @@ class AssemblyTestBase(unittest.TestCase):
         out = proc.stdout.strip().splitlines()[-1]
         return proc.returncode, json.loads(out)
 
-    def _local_bbx(self, rt, *args: str, expected_code: int = 0) -> dict:
-        with redirect_stdout(StringIO()) as stdout:
-            code = bbx_main(args, container=rt)
-        receipt = json.loads(stdout.getvalue())
-        self.assertEqual(code, expected_code, receipt)
-        return receipt
-
     def _run_hook(self, event: str, stdin_text: str) -> tuple[int, str]:
         proc = subprocess.run(
             [sys.executable, "-B", str(self.hook_bin), "--event", event],
@@ -128,8 +156,3 @@ class AssemblyTestBase(unittest.TestCase):
             timeout=15,
         )
         return proc.returncode, proc.stdout.strip()
-
-    def _local_hook(self, rt, event: str, stdin_text: str) -> tuple[int, str]:
-        with patch.dict(os.environ, self._env()), redirect_stdout(StringIO()) as stdout:
-            code = hook_main(["--event", event], stdin_text=stdin_text, container=rt)
-        return code, stdout.getvalue().strip()

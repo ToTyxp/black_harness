@@ -24,8 +24,7 @@ def step_git(cwd, *args):
     return subprocess.run([str(git_wrapper), *args], cwd=cwd, check=True, capture_output=True).stdout
 
 
-def commit_file(cwd, rel):
-    slice_id = step_git(cwd, "config", "--local", "--get", "bbx.sliceId").decode().strip()
+def commit_file(cwd, rel, slice_id):
     step_git(cwd, "add", rel)
     step_git(
         cwd, "commit", "-m",
@@ -108,7 +107,7 @@ def handle_turn(tid, turn_id, cwd, prompt_text, prompt, instructions, multi_agen
             if edit_match:
                 rel, line, value = edit_match.groups()
                 edit_shared_file(cwd, rel, int(line), value, ".task-tmp/prior-slice.patch" in prompt["note"])
-                commit_file(cwd, rel)
+                commit_file(cwd, rel, prompt["slice_id"])
             else:
                 rel = target_match.group(1)
                 target = cwd / rel
@@ -120,7 +119,7 @@ def handle_turn(tid, turn_id, cwd, prompt_text, prompt, instructions, multi_agen
                 else:
                     content = "unverified" if first and "HEAL_VERIFY" in prompt_text else f"delivered {rel}"
                     target.write_text(f"{content}\n", encoding="utf-8")
-                    commit_file(cwd, rel)
+                    commit_file(cwd, rel, prompt["slice_id"])
                     if first and "HEAL_DIRTY" in prompt_text:
                         scratch.touch()
                     if first and "BLOCK_WITH_IGNORED_ARTIFACTS" in prompt_text:

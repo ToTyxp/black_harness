@@ -45,10 +45,10 @@ def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
 
 def init_repo(path: Path, files: dict[str, str] | None = None) -> str:
     path.mkdir(parents=True, exist_ok=True)
-    git(path, "init", "-b", "main")
-    git(path, "config", "user.name", "Smoke Tester")
-    git(path, "config", "user.email", "smoke@example.com")
-    git(path, "config", "commit.gpgsign", "false")
+    git(path, "init", "-b", "main", "--template=")
+    with (path / ".git" / "config").open("a", encoding="utf-8") as config:
+        config.write("[user]\n\tname = Smoke Tester\n\temail = smoke@example.com\n"
+                     "[commit]\n\tgpgsign = false\n")
     for rel, content in (files or {"README.md": "# Target Repo\n"}).items():
         target = path / rel
         target.parent.mkdir(parents=True, exist_ok=True)

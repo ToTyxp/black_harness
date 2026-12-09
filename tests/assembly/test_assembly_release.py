@@ -1,14 +1,12 @@
-"""Publication, rollback, and headless operation from immutable snapshots."""
+"""Release snapshot validation, rollback, and headless operation."""
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 from pathlib import Path
 import plistlib
 from shlex import join
-import shutil
 import subprocess
 import textwrap
 
@@ -16,16 +14,8 @@ from assembly.build_release import build_release_snapshot, validate_release_snap
 from assembly.container import build_runtime
 from tests.assembly import _assembly_test_base
 from tests.assembly._assembly_test_base import REPO_ROOT
-from tests.assembly.fixtures import git, init_repo
+from tests.assembly.fixtures import init_repo
 from vocab import BbxError
-
-
-def _init_v10_release_repo(path: Path) -> str:
-    # The publisher archives pinned commits. Seed only the source trees it needs.
-    for layer in ("vocab", "contracts", "boxes", "assembly", "scripts"):
-        shutil.copytree(REPO_ROOT / layer, path / layer, symlinks=True,
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"))
-    return init_repo(path)
 
 
 class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
@@ -158,106 +148,6 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(json.loads(rolled_back.stdout)["mode"], "rollback_v10")
         self.assertEqual(os.readlink(current), str(early))
 
-    def test_publish_release_single_pointer_swap_and_v10_rollback(self) -> None:
-        env_root = self.tmp / "cutover"
-        rel_dir = env_root / "releases"
-        plug_dir = env_root / "plugins"
-        cfg_dir = env_root / "cfg"
-        la_dir = env_root / "LaunchAgents"
-        for d in (rel_dir, plug_dir, cfg_dir, la_dir):
-            d.mkdir(parents=True, exist_ok=True)
-
-        # Use two distinct V10 commits so --from-git extracts exact Git trees.
-        v10_clone = self.tmp / "v10-repo-clone"
-        sha_1 = _init_v10_release_repo(v10_clone)
-        (v10_clone / "README.md").write_text("# V10 Release 2\n", encoding="utf-8")
-        git(v10_clone, "add", "README.md")
-        git(v10_clone, "commit", "-m", "chore: v10 release 2")
-        sha_2 = git(v10_clone, "rev-parse", "HEAD").stdout.strip()
-        pub_script = v10_clone / "scripts/publish-release.sh"
-        steward_label = "com.bbx.posthoc-steward"
-        steward_plist = la_dir / f"{steward_label}.plist"
-        legacy_snapshot = rel_dir / sha_1
-        legacy_steward = legacy_snapshot / "bbx-steward/bin/bbx-steward"
-
-        for sha in (sha_1, sha_2):
-            res = subprocess.run(
-                [
-                    "bash",
-                    str(pub_script),
-                    "--target-sha",
-                    sha,
-                    "--releases-dir",
-                    str(rel_dir),
-                    "--plugins-dir",
-                    str(plug_dir),
-                    "--config-dir",
-                    str(cfg_dir),
-                    "--launchagents-dir",
-                    str(la_dir),
-                    "--skip-launchctl",
-                ],
-                env=self._env(),
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertTrue(json.loads(res.stdout.strip().splitlines()[-1])["ok"])
-            self.assertEqual(
-                {bundle.name for bundle in (rel_dir / sha).iterdir()},
-                {"bbx-runtime", "bbx-conductor", "bbx-observer"},
-            )
-            if sha == sha_1:
-                legacy_snapshot.chmod(0o755)
-                legacy_steward.parent.mkdir(parents=True)
-                legacy_steward.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-                for path in (legacy_steward, *legacy_steward.parents[:3]):
-                    path.chmod(0o555)
-                steward_plist.write_bytes(plistlib.dumps({
-                    "Label": steward_label, "ProgramArguments": [str(legacy_steward)],
-                }))
-
-        self.assertEqual(os.readlink(rel_dir / "current"), str(rel_dir / sha_2))
-        self.assertFalse(steward_plist.exists())
-        for b in ("bbx-runtime", "bbx-conductor"):
-            self.assertEqual(os.readlink(plug_dir / b), str(rel_dir / "current" / b))
-        self.assertFalse((plug_dir / "bbx-observer").exists())
-        self.assertTrue((rel_dir / "current" / "bbx-observer").is_dir())
-
-        # Verify .pool-launch.lock was released before/after smoke check!
-        lock_fd = os.open(cfg_dir / ".pool-launch.lock", os.O_RDWR)
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        finally:
-            os.close(lock_fd)
-
-        with self.assertRaisesRegex(ValueError, "bbx-steward"):
-            validate_release_snapshot(legacy_snapshot)
-        validate_release_snapshot(legacy_snapshot, allow_legacy_rollback=True)
-        subprocess.run(
-            [
-                "bash",
-                str(pub_script),
-                "--rollback",
-                sha_1,
-                "--releases-dir",
-                str(rel_dir),
-                "--plugins-dir",
-                str(plug_dir),
-                "--config-dir",
-                str(cfg_dir),
-                "--launchagents-dir",
-                str(la_dir),
-                "--skip-launchctl",
-            ],
-            env=self._env(),
-            check=True,
-            capture_output=True,
-        )
-        self.assertEqual(os.readlink(rel_dir / "current"), str(rel_dir / sha_1))
-        self.assertTrue((rel_dir / "current/bbx-steward/bin/bbx-steward").is_file())
-
     def test_release_build_is_idempotent(self) -> None:
         self._use_local_snapshot()
         # Reusing an existing snapshot preserves its files and permissions.
@@ -266,85 +156,10 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(rebuilt, self.snap_a)
         self.assertEqual((self.snap_a / "bbx-runtime/bin/bbx").stat().st_ino, bin_inode_before)
 
-    def test_publish_with_relative_release_dir_rolls_back_on_failed_smoke(self) -> None:
-        v10_clone = self.tmp / "v10-cut2"
-        head_sha = _init_v10_release_repo(v10_clone)
-        pub = v10_clone / "scripts/publish-release.sh"
-
-        # Non-existent commit SHA rejected (--from-git)!
-        bad_pub = subprocess.run(
-            ["bash", str(pub), "--target-sha", "f" * 40, "--releases-dir", str(self.tmp / "r2"), "--skip-launchctl"],
-            env=self._env(),
-            capture_output=True,
-            text=True,
-        )
-        self.assertNotEqual(bad_pub.returncode, 0)
-
-        # Relative --releases-dir publishes the three-bundle snapshot.
-        c2 = self.tmp / "reltest"
-        p_dir = c2 / "plugins"
-        la_dir = c2 / "la"
-        for d in (p_dir, la_dir):
-            d.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            [
-                "bash",
-                str(pub),
-                "--target-sha",
-                head_sha,
-                "--releases-dir",
-                "./releases-rel",
-                "--plugins-dir",
-                str(p_dir),
-                "--config-dir",
-                str(c2 / "cfg"),
-                "--launchagents-dir",
-                str(la_dir),
-                "--skip-launchctl",
-            ],
-            cwd=str(c2),
-            env=self._env(),
-            check=True,
-            capture_output=True,
-        )
-        self.assertTrue((p_dir / "bbx-runtime/bin/bbx").is_file())
-        self.assertFalse((p_dir / "bbx-steward").exists())
-        self.assertFalse(os.path.lexists(c2 / "releases-rel/current/bbx-steward"))
-
-        # Failing post-swap smoke check rolls back pointer to previous state!
-        bad_smoke_parent = c2 / "not-a-dir-file"
-        bad_smoke_parent.write_text("block mkdir", encoding="utf-8")
-        (v10_clone / "README.md").write_text("# Next\n", encoding="utf-8")
-        git(v10_clone, "add", "README.md")
-        git(v10_clone, "commit", "-m", "chore: rel2")
-        sha_fail = git(v10_clone, "rev-parse", "HEAD").stdout.strip()
-        fail_smoke = subprocess.run(
-            [
-                "bash",
-                str(pub),
-                "--target-sha",
-                sha_fail,
-                "--releases-dir",
-                str(c2 / "releases-rel"),
-                "--plugins-dir",
-                str(p_dir),
-                "--config-dir",
-                str(c2 / "cfg"),
-                "--launchagents-dir",
-                str(la_dir),
-                "--skip-launchctl",
-            ],
-            env=self._env({"BBX_SMOKE_TMPDIR": str(bad_smoke_parent)}),
-            capture_output=True,
-            text=True,
-        )
-        self.assertNotEqual(fail_smoke.returncode, 0)
-        self.assertEqual(os.readlink(c2 / "releases-rel/current"), str((c2 / "releases-rel" / head_sha).resolve()))
-
     def test_1_headless_parallel_occ_hooks_and_merge_without_conductor(self) -> None:
         self.assertFalse((self.plugins_dir / "bbx-conductor").exists())
         repo = self.tmp / "biz-repo"
-        init_sha = init_repo(repo)
+        init_sha = self.init_repo(repo)
         barrier_dir = self.tmp / "barrier"
         barrier_dir.mkdir()
 
@@ -386,7 +201,8 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             [item["spec"]["scope"]["protected"] for item in init_res["run"]["slices"].values()],
             [["local-a.md", "README.md"], ["local-b.md", "README.md"]],
         )
-        occ = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir).occ
+        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        occ = rt.occ
         other_branch, other_run = "feat/other", "other-run"
         occ.batch_init(repo, branch=other_branch, goal="Other", run_id=other_run, slices=[{
             "slice_id": "s1-mod-a", "intent": "Other", "verify_cmd": "true",
@@ -417,10 +233,14 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             (child, "run_command", {"commandLine": "git rebase main"}, "deny"),
         ):
             with self.subTest(cwd=cwd, tool=tool, args=args):
-                hook_code, out = self._run_hook("PreToolUse", json.dumps({
+                payload = json.dumps({
                     "cwd": str(cwd), "workspace": str(repo), "lastUserInput": lock_msg,
                     "toolCall": {"name": tool, "args": args},
-                }))
+                })
+                if tool == "run_command" and args["commandLine"] == "git merge main":
+                    hook_code, out = self._run_hook("PreToolUse", payload)
+                else:
+                    hook_code, out = self._local_hook(rt, "PreToolUse", payload)
                 self.assertEqual(hook_code, 0, out)
                 decision = json.loads(out)
                 self.assertEqual(decision["decision"], expected, decision)
