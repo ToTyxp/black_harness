@@ -13,6 +13,13 @@ from tests.contracts._occ_test_base import OccTestBase, command, complete, parse
 from vocab import BbxError
 
 
+def work_timeout(repo, engine, run_id, *, max_attempts=2):
+    slices = [{"slice_id": "timeout", "intent": "Write a file",
+               "scope": {"allowed": ["src/**"], "protected": ["src/protected.txt"]}}]
+    return engine.work(repo, branch=run_id, slices=slices, run_id=run_id, head_start_sec=0,
+                       default_verify_cmd="test -f base.txt", max_attempts=max_attempts)
+
+
 class OccRecoveryExam(OccTestBase):
     def test_committed_ignores_allow_build_products_through_audit_stage_and_cleanup(self):
         def worker(request):
@@ -110,6 +117,23 @@ class OccRecoveryExam(OccTestBase):
         self.assertEqual(result["dirty_paths"], ["src/.gitignore", "src/noisy/", "src/protected.txt"])
         self.assertNotIn("dirty_paths_total", result)
 
+    def test_dirty_paths_fold_ignored_descendants_but_keep_tracked_changes(self):
+        build = self.repo / "build"
+        build.mkdir()
+        (build / "tracked.txt").touch()
+        command(self.repo, "add", "build/tracked.txt")
+        command(self.repo, "commit", "-qm", "Track a build file")
+        command(self.repo, "rm", "--cached", "build/tracked.txt")
+        (build / ".gitignore").write_text("*.tmp\ncache/\n")
+        (build / "hidden.tmp").touch()
+        (build / "cache").mkdir()
+        (build / "cache/output").touch()
+        (self.repo / "builder").touch()
+
+        expected = ["build/", "build/tracked.txt", "builder"]
+        self.assertEqual(_git.dirty_paths(self.repo, worker=True, limit=2), (expected[:2], len(expected)))
+        self.assertEqual(_git.dirty_paths(self.repo, worker=True), (expected, len(expected)))
+
     def test_timeout_salvages_committed_head_and_reports_dirty_paths_for_continuation(self):
         def worker(request):
             wt = Path(request.cwd)
@@ -140,47 +164,6 @@ class OccRecoveryExam(OccTestBase):
         self.assertEqual(result["staged_oid"], first["head_sha"])
         self.assertTrue(result["fence_ok"])
 
-    def work_timeout(self, engine, run_id, *, max_attempts=2):
-        slices = [{"slice_id": "timeout", "intent": "Write a file",
-                   "scope": {"allowed": ["src/**"], "protected": ["src/protected.txt"]}}]
-        return engine.work(self.repo, branch=run_id, slices=slices, run_id=run_id, head_start_sec=0,
-                           default_verify_cmd="test -f base.txt", max_attempts=max_attempts)
-
-    def test_work_retry_continues_latest_salvaged_session_and_lands(self):
-        scratch = "src/scratch.txt"
-        requests = []
-
-        def worker(request):
-            requests.append(request)
-            wt = Path(request.cwd)
-            if parsed_prompt(request)["round_id"] == "r1":
-                self.commit(request)
-                (wt / scratch).touch()
-                return TurnResult(False, 124, reason="turn_timeout", session_id="timeout-session",
-                                  can_retry_salvage=True)
-            (wt / scratch).unlink()
-            return complete()
-
-        engine = WorktreeOccEngine(worker)
-        initial = self.work_timeout(engine, "retry-timeout", max_attempts=1)
-        self.assertFalse(initial["ok"], initial)
-        first = initial["results"][0]
-        self.assertTrue(first["fence_ok"])
-        self.assertEqual(first["dirty_paths"], [scratch])
-        recovered = self.work_timeout(engine, "retry-timeout", max_attempts=1)
-        self.assertTrue(recovered["ok"], recovered)
-        self.assertEqual(len(requests), 2)
-        self.assertEqual(requests[1].session_id, "timeout-session")
-        resumed = parsed_prompt(requests[1])
-        self.assertEqual(resumed["expected_head_sha"], first["head_sha"])
-        result = recovered["results"][0]
-        self.assertEqual(result["session_id"], "timeout-session")
-        self.assertEqual(result["staged_oid"], first["head_sha"])
-        self.assertEqual(json.loads(resumed["findings"]), {
-            "round_id": "r1", "reason": "turn_timeout", "head_sha": first["head_sha"], "dirty_paths": [scratch],
-        })
-        self.assertEqual((Path(recovered["child_wt"]) / "src/timeout.txt").read_text(), "timeout\n")
-
     def test_work_retry_checks_interrupted_round_audit_before_resuming(self):
         requests = []
 
@@ -193,13 +176,13 @@ class OccRecoveryExam(OccTestBase):
         engine = WorktreeOccEngine(worker)
         with patch.object(engine._rounds, "_audit", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
-                self.work_timeout(engine, "allowed")
+                work_timeout(self.repo, engine, "allowed")
         first, = engine.status(self.repo, "allowed")["run"]["slices"]["timeout"]["rounds"]
         self.assertEqual(first["state"], "started")
         self.assertEqual(first["turn"]["session_id"], "interrupted-session")
         head = _git.head(requests[0].cwd)
 
-        result = self.work_timeout(engine, "allowed")
+        result = work_timeout(self.repo, engine, "allowed")
         self.assertTrue(result["ok"], result)
         self.assertEqual(len(requests), 2)
         self.assertEqual(requests[1].session_id, "interrupted-session")
@@ -226,14 +209,15 @@ class OccRecoveryExam(OccTestBase):
                 engine = WorktreeOccEngine(worker)
                 with patch.object(engine._rounds, "_audit", side_effect=KeyboardInterrupt):
                     with self.assertRaises(KeyboardInterrupt):
-                        self.work_timeout(engine, run_id)
+                        work_timeout(self.repo, engine, run_id)
                 if session_id is None:
                     # A completed receipt can enter audit recovery through reverify without a session.
                     with self.assertRaises(BbxError) as caught:
                         engine.reverify_slice(self.repo, run_id, "timeout")
                     self.assertEqual(caught.exception.code, "NO_COMPLETED_CANDIDATE")
+
                 def assert_denied():
-                    denied = self.work_timeout(engine, run_id)
+                    denied = work_timeout(self.repo, engine, run_id)
                     self.assertFalse(denied["ok"], denied)
                     row = denied["results"][0]
                     self.assertEqual((row["phase"], row["reason"]), ("audit", "GIT_FENCE_DENY"))
@@ -261,7 +245,7 @@ class OccRecoveryExam(OccTestBase):
                     _git.git(wt, "commit", "--allow-empty", "-qm", "Move HEAD past the recast base")
                     assert_denied()
                     _git.git(wt, "reset", "--soft", self.base)
-                rebuilt = self.work_timeout(engine, run_id)
+                rebuilt = work_timeout(self.repo, engine, run_id)
                 self.assertTrue(rebuilt["ok"], rebuilt)
                 self.assertEqual(len(requests), 2)
                 self.assertIsNone(requests[1].session_id)
@@ -271,6 +255,43 @@ class OccRecoveryExam(OccTestBase):
                 old, new = engine.status(self.repo, run_id)["run"]["slices"]["timeout"]["rounds"]
                 self.assertEqual(old, first)
                 self.assertEqual(rebuilt["results"][0]["staged_oid"], new["head_sha"])
+
+
+class OccWorkRetryExam(OccTestBase):
+    def test_work_retry_continues_latest_salvaged_session_and_lands(self):
+        scratch = "src/scratch.txt"
+        requests = []
+
+        def worker(request):
+            requests.append(request)
+            wt = Path(request.cwd)
+            if parsed_prompt(request)["round_id"] == "r1":
+                self.commit(request)
+                (wt / scratch).touch()
+                return TurnResult(False, 124, reason="turn_timeout", session_id="timeout-session",
+                                  can_retry_salvage=True)
+            (wt / scratch).unlink()
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        initial = work_timeout(self.repo, engine, "retry-timeout", max_attempts=1)
+        self.assertFalse(initial["ok"], initial)
+        first = initial["results"][0]
+        self.assertTrue(first["fence_ok"])
+        self.assertEqual(first["dirty_paths"], [scratch])
+        recovered = work_timeout(self.repo, engine, "retry-timeout", max_attempts=1)
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[1].session_id, "timeout-session")
+        resumed = parsed_prompt(requests[1])
+        self.assertEqual(resumed["expected_head_sha"], first["head_sha"])
+        result = recovered["results"][0]
+        self.assertEqual(result["session_id"], "timeout-session")
+        self.assertEqual(result["staged_oid"], first["head_sha"])
+        self.assertEqual(json.loads(resumed["findings"]), {
+            "round_id": "r1", "reason": "turn_timeout", "head_sha": first["head_sha"], "dirty_paths": [scratch],
+        })
+        self.assertEqual((Path(recovered["child_wt"]) / "src/timeout.txt").read_text(), "timeout\n")
 
     def test_work_timeout_does_not_auto_heal_on_prior_round_commits(self):
         requests = []
@@ -283,10 +304,10 @@ class OccRecoveryExam(OccTestBase):
                               can_retry_salvage=True)
 
         engine = WorktreeOccEngine(worker)
-        initial = self.work_timeout(engine, "idle-after-commit", max_attempts=1)
+        initial = work_timeout(self.repo, engine, "idle-after-commit", max_attempts=1)
         first = initial["results"][0]
         self.assertTrue(first["delta_commits"])
-        result = self.work_timeout(engine, "idle-after-commit")
+        result = work_timeout(self.repo, engine, "idle-after-commit")
         self.assertFalse(result["ok"], result)
         self.assertEqual(len(requests), 2)
         self.assertEqual(requests[1].session_id, "timeout-session")
@@ -325,7 +346,7 @@ class OccRecoveryExam(OccTestBase):
                                       can_retry_salvage=True)
 
                 engine = WorktreeOccEngine(worker)
-                result = self.work_timeout(engine, mode)
+                result = work_timeout(self.repo, engine, mode)
                 self.assertEqual(len(requests), rounds, result)
                 row = result["results"][0]
                 if rounds == 2:
@@ -380,23 +401,6 @@ class OccRecoveryExam(OccTestBase):
         first = engine.status(self.repo, "batch")["run"]["slices"]["heal-paths"]["rounds"][0]
         self.assertEqual(first["dirty_paths"], expected)
         self.assertEqual(first["dirty_paths_total"], len(loose) + 1)
-
-    def test_dirty_paths_fold_ignored_descendants_but_keep_tracked_changes(self):
-        build = self.repo / "build"
-        build.mkdir()
-        (build / "tracked.txt").touch()
-        command(self.repo, "add", "build/tracked.txt")
-        command(self.repo, "commit", "-qm", "Track a build file")
-        command(self.repo, "rm", "--cached", "build/tracked.txt")
-        (build / ".gitignore").write_text("*.tmp\ncache/\n")
-        (build / "hidden.tmp").touch()
-        (build / "cache").mkdir()
-        (build / "cache/output").touch()
-        (self.repo / "builder").touch()
-
-        expected = ["build/", "build/tracked.txt", "builder"]
-        self.assertEqual(_git.dirty_paths(self.repo, worker=True, limit=2), (expected[:2], len(expected)))
-        self.assertEqual(_git.dirty_paths(self.repo, worker=True), (expected, len(expected)))
 
     def check_work_retry_reuses_staged_slices(self, interruption):
         calls = []
