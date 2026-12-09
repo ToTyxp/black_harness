@@ -574,13 +574,18 @@ class SquadExperiment:
                 and any(allowed_path(path, pattern) for pattern in scope["allowed"])
                 and not any(path_matches(path, pattern) for pattern in protected))
 
-    def gate_repair_slices(self, gate):
+    def gate_repair_groups(self, gate):
         diagnostic = gate_diagnostic(gate)
         paths = self.git_text(self.child, "ls-files", "-z").split("\0")
         mentioned = [path for path in paths if path
                      and re.search(r"(?<![\w./-])" + re.escape(path) + r"(?![\w./-])", diagnostic)]
-        affected = [row for row in self.slices if any(self.slice_can_write(row, path) for path in mentioned)]
-        return affected or self.slices
+        affected, remaining = [], []
+        for row in self.slices:
+            if any(self.slice_can_write(row, path) for path in mentioned):
+                affected.append(row)
+            else:
+                remaining.append(row)
+        return affected, remaining
 
     def review_once(self):
         head = self.clean_head()
@@ -613,13 +618,14 @@ class SquadExperiment:
                 raise Handoff("REVIEW_GATE_FAILED", "Gate repair limit reached", bbx=receipt.evidence())
             self.last_gate_failure = signature
             self.gate_repairs += 1
-            repaired = False
-            for candidate in self.gate_repair_slices(gate):
-                status = self.repair("the failed branch gate", gate, [candidate], allow_no_commits=True)
-                if status is Status.RETRY:
-                    repaired = True
-            if repaired:
-                return Status.RETRY
+            for candidates in self.gate_repair_groups(gate):
+                repaired = False
+                for candidate in candidates:
+                    status = self.repair("the failed branch gate", gate, [candidate], allow_no_commits=True)
+                    if status is Status.RETRY:
+                        repaired = True
+                if repaired:
+                    return Status.RETRY
             raise Handoff("REVIEW_GATE_FAILED", "No candidate slice committed a gate repair",
                           bbx=receipt.evidence())
 

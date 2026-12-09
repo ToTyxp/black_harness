@@ -489,6 +489,27 @@ class BtExperimentTests(unittest.TestCase):
         self.assertEqual(["delivery"], [row["slice_id"] for row in repair])
         self.assertEqual(slices[0]["scope"], repair[0]["spec"]["scope"])
 
+    def test_gate_traceback_prioritizes_test_slice_then_falls_back_to_implementation(self):
+        test_file = "test_delivery.py"
+        (self.child / test_file).write_text("import unittest\n")
+        self.git(self.child, "add", test_file)
+        self.git(self.child, "commit", "-qm", "Add delivery test")
+        slices = self.slices("implementation", "tests")
+        slices[1]["scope"]["allowed"] = [test_file]
+        outcome, calls, _ = self.experiment(
+            slices=slices, gate_repair_files=["delivery.txt"],
+            gate_outputs=[f'File "/tmp/bbx-cow-x/work/{test_file}", line 9\nAssertionError'],
+        )
+
+        self.assertTrue(outcome["ok"], outcome)
+        self.assertEqual(["work", "review", "work", "status", "work", "review"], [call[0] for call in calls])
+        for original, call in zip(reversed(slices), (calls[2], calls[4])):
+            repair, = json.loads(call[-1])
+            self.assertEqual(original["slice_id"], repair["slice_id"])
+            self.assertEqual(original["scope"], repair["spec"]["scope"])
+        self.assertEqual(outcome["run_ids"], [calls[0][4], calls[4][4]])
+        self.assertEqual(0, outcome["issue_repairs"])
+
     def test_unlocated_gate_failure_tries_original_scopes_after_clean_no_commits(self):
         slices = self.slices("delivery", "elsewhere")
         slices[0]["scope"]["protected"] = ["unrelated.txt"]
