@@ -510,6 +510,30 @@ class BtExperimentTests(unittest.TestCase):
         self.assertEqual(outcome["run_ids"], [calls[0][4], calls[4][4]])
         self.assertEqual(0, outcome["issue_repairs"])
 
+    def test_same_gate_failure_after_test_commit_dispatches_implementation(self):
+        test_file = "test_delivery.py"
+        (self.child / test_file).write_text("import unittest\n")
+        self.git(self.child, "add", test_file)
+        self.git(self.child, "commit", "-qm", "Add delivery test")
+        slices = self.slices("implementation", "tests")
+        slices[1]["scope"] = {"allowed": [test_file], "protected": ["delivery.txt"]}
+        diagnostic = f'File "/tmp/bbx-cow-{{}}/work/{test_file}", line 9\nAssertionError'
+        outcome, calls, _ = self.experiment(
+            slices=slices, gate_repair_files=[test_file, "delivery.txt"],
+            gate_outputs=[diagnostic.format("first"), diagnostic.format("second")],
+        )
+
+        self.assertTrue(outcome["ok"], outcome)
+        self.assertEqual(["work", "review"] * 3, [call[0] for call in calls])
+        self.assertEqual(0, outcome["issue_repairs"])
+        self.assertEqual(outcome["run_ids"], [call[4] for call in calls[::2]])
+        for original, call in zip(reversed(slices), calls[2::2]):
+            repair, = json.loads(call[-1])
+            self.assertEqual(original["slice_id"], repair["slice_id"])
+            self.assertEqual(original["scope"], repair["spec"]["scope"])
+            file, = original["scope"]["allowed"]
+            self.assertEqual(call[4], (self.child / file).read_text())
+
     def test_unlocated_gate_failure_tries_original_scopes_after_clean_no_commits(self):
         slices = self.slices("delivery", "elsewhere")
         slices[0]["scope"]["protected"] = ["unrelated.txt"]

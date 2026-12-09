@@ -585,7 +585,7 @@ class SquadExperiment:
                 affected.append(row)
             else:
                 remaining.append(row)
-        return affected, remaining
+        return tuple(group for group in (affected, remaining) if group)
 
     def review_once(self):
         head = self.clean_head()
@@ -614,17 +614,21 @@ class SquadExperiment:
                 self.last_gate_failure = None
                 return Status.RETRY
             signature = gate_signature(gate)
-            if signature == self.last_gate_failure or self.gate_repairs >= GATE_REPAIR_LIMIT:
+            previous_signature, remaining_groups = self.last_gate_failure or (None, ())
+            repeated = signature == previous_signature
+            if self.gate_repairs >= GATE_REPAIR_LIMIT or (repeated and not remaining_groups):
                 raise Handoff("REVIEW_GATE_FAILED", "Gate repair limit reached", bbx=receipt.evidence())
-            self.last_gate_failure = signature
+            groups = remaining_groups if repeated else self.gate_repair_groups(gate)
             self.gate_repairs += 1
-            for candidates in self.gate_repair_groups(gate):
+            for index, candidates in enumerate(groups):
                 repaired = False
                 for candidate in candidates:
                     status = self.repair("the failed branch gate", gate, [candidate], allow_no_commits=True)
                     if status is Status.RETRY:
                         repaired = True
                 if repaired:
+                    # A landed repair can be partial. Keep untried scopes for the next gate result.
+                    self.last_gate_failure = (signature, groups[index + 1:])
                     return Status.RETRY
             raise Handoff("REVIEW_GATE_FAILED", "No candidate slice committed a gate repair",
                           bbx=receipt.evidence())
