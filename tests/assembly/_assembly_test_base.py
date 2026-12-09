@@ -1,6 +1,6 @@
 """Isolated runtime, Git and release fixtures for assembly tests."""
 
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from io import StringIO
 import json
 import os
@@ -21,6 +21,8 @@ from boxes.codex_runner.wire import STATE
 from tests.assembly.fixtures import LoopbackListener, init_repo
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+SHARED_RELEASE_DIR_ENV = "BBX_TEST_SHARED_RELEASE_DIR"
+_SNAPSHOT_SHA = "a" * 40
 
 
 def _cleanup_tmp(scratch: TemporaryDirectory) -> None:
@@ -28,6 +30,20 @@ def _cleanup_tmp(scratch: TemporaryDirectory) -> None:
     for root, _, _ in os.walk(scratch.name):
         os.chmod(root, 0o700)
     scratch.cleanup()
+
+
+@contextmanager
+def release_snapshot(sha: str = _SNAPSHOT_SHA):
+    """Own a read-only snapshot and its current link for the caller's lifetime."""
+    scratch = TemporaryDirectory(prefix="bbx10-release-")
+    try:
+        releases = Path(scratch.name).resolve() / "releases"
+        snapshot = build_release_snapshot(REPO_ROOT, releases, sha)
+        (releases / "current").symlink_to(snapshot, target_is_directory=True)
+        releases.chmod(0o555)
+        yield snapshot
+    finally:
+        _cleanup_tmp(scratch)
 
 
 class RuntimeTestBase(unittest.TestCase):
@@ -101,17 +117,13 @@ class RuntimeTestBase(unittest.TestCase):
 
 
 class AssemblyTestBase(RuntimeTestBase):
-    sha_a = "a" * 40
+    sha_a = _SNAPSHOT_SHA
 
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
-        scratch = TemporaryDirectory(prefix="bbx10-release-")
-        cls.addClassCleanup(_cleanup_tmp, scratch)
-        releases = Path(scratch.name).resolve() / "releases"
-        cls._shared_snap_a = build_release_snapshot(REPO_ROOT, releases, cls.sha_a)
-        (releases / "current").symlink_to(cls._shared_snap_a, target_is_directory=True)
-        releases.chmod(0o555)
+        shared = os.environ.get(SHARED_RELEASE_DIR_ENV)
+        cls._shared_snap_a = Path(shared) if shared else cls.enterClassContext(release_snapshot(cls.sha_a))
 
     def setUp(self) -> None:
         super().setUp()
