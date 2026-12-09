@@ -10,11 +10,13 @@ from boxes.worktree_occ import _git
 from tests.assembly import _assembly_test_base
 
 
-class AssemblyRecoveryTests(_assembly_test_base.AssemblyTestBase):
+class AssemblyRecoveryTests(_assembly_test_base.RuntimeTestBase):
     def test_work_dirty_delivery_and_reverify_pending_stage(self) -> None:
+        self.enterContext(patch.dict("os.environ", self._env()))
+        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
         repo = self.tmp / "recover"
         self.init_repo(repo)
-        occ = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir).occ
+        occ = rt.occ
         branch = "feat/dirty"
         child = Path(occ.child_create(repo, branch).child_wt)
         dirty = child / "untracked.txt"
@@ -23,13 +25,12 @@ class AssemblyRecoveryTests(_assembly_test_base.AssemblyTestBase):
             "work", str(repo), "--branch", branch, "--run-id", "dirty",
             "--intent", "SLICE_TARGET=ready.txt", "--verify-cmd", "test -s ready.txt",
         )
-        code, failed = self._run_bbx(*args)
-        self.assertEqual((code, failed["code"], failed["run_id"], failed["child_wt"]),
-                         (1, "DIRTY_WORKTREE", "dirty", str(child)))
+        failed = self._local_bbx(rt, *args, expected_code=1)
+        self.assertEqual((failed["code"], failed["run_id"], failed["child_wt"]),
+                         ("DIRTY_WORKTREE", "dirty", str(child)))
         self.assertTrue(failed["results"][0]["staged"])
         dirty.unlink()
-        code, recovered = self._run_bbx(*args)
-        self.assertEqual(code, 0, recovered)
+        recovered = self._local_bbx(rt, *args)
         self.assertTrue(recovered["results"][0]["reused_staged"])
 
         occ.batch_init(
@@ -37,8 +38,7 @@ class AssemblyRecoveryTests(_assembly_test_base.AssemblyTestBase):
             slices=[{"slice_id": "one", "intent": "SLICE_TARGET=next.txt", "verify_cmd": "test -s next.txt",
                      "scope": {"allowed": ["next.txt"]}}],
         )
-        code, attempt = self._run_bbx("run", str(repo), "pending", "one")
-        self.assertEqual(code, 0, attempt)
+        attempt = self._local_bbx(rt, "run", str(repo), "pending", "one")
         staged_ref = _git.staged_ref("pending", "one")
         publish = _git.publish_ref
 
@@ -50,9 +50,8 @@ class AssemblyRecoveryTests(_assembly_test_base.AssemblyTestBase):
         with patch.object(_git, "publish_ref", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
             occ.reverify_slice(repo, "pending", "one", auto_stage=True, expect_round=1)
         resume = ("reverify", str(repo), "pending", "one", "--auto-stage", "--expect-round")
-        code, stale = self._run_bbx(*resume, "1")
-        self.assertEqual((code, stale["code"]), (1, "ROUND_CONFLICT"))
-        code, result = self._run_bbx(*resume, "2")
-        self.assertEqual(code, 0, result)
+        stale = self._local_bbx(rt, *resume, "1", expected_code=1)
+        self.assertEqual(stale["code"], "ROUND_CONFLICT")
+        result = self._local_bbx(rt, *resume, "2")
         self.assertTrue(result["resumed_pending_stage"])
         self.assertEqual((result["staged_oid"], result["round_id"]), (attempt["head_sha"], "r2"))

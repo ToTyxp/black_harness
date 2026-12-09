@@ -9,6 +9,7 @@ from stat import S_IMODE
 from unittest.mock import patch
 
 from assembly.build_release import validate_release_snapshot
+from assembly.container import build_runtime
 from boxes.fact_ledger import FactLedger
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import SCORECARD_METRICS, SHARED_CONTENT, SHARED_FILE, git, init_repo
@@ -16,6 +17,8 @@ from tests.assembly.fixtures import SCORECARD_METRICS, SHARED_CONTENT, SHARED_FI
 
 class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
     def test_snapshot_batch_handoff_rebase_and_gc(self) -> None:
+        self.enterContext(patch.dict("os.environ", self._env()))
+        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
         hooks = self.snap_a / "bbx-runtime" / "hooks"
         for path in (hooks, hooks / "pre-commit", hooks / "commit-msg"):
             self.assertEqual(S_IMODE(path.stat().st_mode), 0o555)
@@ -36,9 +39,10 @@ class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
             "work", str(repo), "--branch", branch, "--goal", "Resolve a shared edit",
             "--run-id", run_id, "--slices", json.dumps(slices), "--head-start-sec", "0",
         )
+        # Start and resume the worker through separate snapshot CLI processes.
         code, batch = self._run_bbx(*batch_args)
         self.assertEqual(code, 1, batch)
-        _, init = self._run_bbx("status", str(repo), run_id)
+        init = self._local_bbx(rt, "status", str(repo), run_id)
         self.assertEqual([row["slice_id"] for row in batch["results"]], ["left", "right"])
         self.assertTrue(all(row["staged"] for row in batch["results"]), batch)
         original = batch["results"][1]["turn"]["session_id"]
@@ -60,10 +64,10 @@ class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
                 "args": {"commandLine": join(["python3", "-B", str(self.bbx_bin), *batch_args])},
             },
         }
-        code, pre = self._run_hook("PreToolUse", json.dumps(payload))
+        code, pre = self._local_hook(rt, "PreToolUse", json.dumps(payload))
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(pre)["decision"], "allow")
-        code, _ = self._run_hook("PostToolUse", json.dumps({**payload, "toolResult": json.dumps(batch)}))
+        code, _ = self._local_hook(rt, "PostToolUse", json.dumps({**payload, "toolResult": json.dumps(batch)}))
         self.assertEqual(code, 0)
         self.assertEqual(ledger.read_outbound_allowlist_batch(since_cursor=cursor), ((), cursor))
 
@@ -77,17 +81,14 @@ class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(resumed["turn"]["session_id"], original)
         workers = {Path(item["wt_real"]) for item in init["run"]["slices"].values()}
         right_wt = Path(init["run"]["slices"]["right"]["wt_real"])
-        patch = right_wt / ".task-tmp" / "prior-slice.patch"
-        self.assertIn("+right\n", patch.read_text(encoding="utf-8"))
-        code, final = self._run_bbx("land-batch", str(repo), run_id, "--handoff")
-        self.assertEqual(code, 0, final)
+        prior_patch = right_wt / ".task-tmp" / "prior-slice.patch"
+        self.assertIn("+right\n", prior_patch.read_text(encoding="utf-8"))
+        final = self._local_bbx(rt, "land-batch", str(repo), run_id, "--handoff")
         self.assertFalse(final["partial"])
-        code, merged = self._run_bbx("merge-main", str(repo), branch, final["landed_oid"])
-        self.assertEqual(code, 0, merged)
+        self._local_bbx(rt, "merge-main", str(repo), branch, final["landed_oid"])
         self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), final["landed_oid"])
         self.assertEqual((repo / SHARED_FILE).read_text(encoding="utf-8").splitlines()[2], "left+right")
-        code, gc = self._run_bbx("gc", str(repo), "--apply")
-        self.assertEqual(code, 0, gc)
+        gc = self._local_bbx(rt, "gc", str(repo), "--apply")
         self.assertEqual(gc.get("warnings", []), [])
         self.assertEqual(set(map(Path, gc["removed_clones"])), workers)
         self.assertFalse(any(path.exists() for path in workers))

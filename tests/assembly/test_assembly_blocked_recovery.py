@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from shlex import join
+from unittest.mock import patch
 
 from assembly.build_release import validate_release_snapshot
+from assembly.container import build_runtime
 from boxes.fact_ledger import FactLedger
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import git, init_repo
@@ -14,16 +16,17 @@ from tests.assembly.fixtures import git, init_repo
 
 class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
     def test_snapshot_blocked_slice_recovery_and_pre_tool_guard(self) -> None:
+        self.enterContext(patch.dict("os.environ", self._env()))
+        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
         repo = self.tmp / "blocked"
         start = init_repo(repo, {".gitignore": "node_modules/\ndist/\n"})
         branch, run_id, slice_id = "feat/blocked", "blocked", "s1"
         target = "ready.txt"
-        code, work = self._run_bbx(
-            "work", str(repo), "--branch", branch, "--run-id", run_id,
+        work = self._local_bbx(
+            rt, "work", str(repo), "--branch", branch, "--run-id", run_id,
             "--intent", f"SLICE_TARGET={target} BLOCK_WITH_IGNORED_ARTIFACTS",
-            "--allow", target, "--verify-cmd", "./missing-verifier",
+            "--allow", target, "--verify-cmd", "./missing-verifier", expected_code=1,
         )
-        self.assertEqual(code, 1, work)
         self.assertEqual(work["failed_slices"], [slice_id])
         [blocked] = work["results"]
         self.assertEqual((blocked["round_id"], blocked["worker_state"]), ("r1", "blocked"))
@@ -35,8 +38,7 @@ class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(blocked["touched_paths"], [target])
         self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), start)
 
-        code, status = self._run_bbx("status", str(repo), run_id, slice_id)
-        self.assertEqual(code, 0, status)
+        status = self._local_bbx(rt, "status", str(repo), run_id, slice_id)
         wt = Path(status["run"]["slices"][slice_id]["wt_real"])
         child_wt = Path(work["child_wt"])
         self.assertEqual(child_wt.parent.name, "children")
@@ -62,7 +64,7 @@ class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
             (squad_lead, "run_command", {"commandLine": join([*cli, *reverify_args])}, "allow"),
         ):
             with self.subTest(tool=tool, args=args):
-                code, out = self._run_hook("PreToolUse", json.dumps({
+                code, out = self._local_hook(rt, "PreToolUse", json.dumps({
                     "cwd": str(repo),
                     "workspace": str(repo),
                     "lastUserInput": user_input,
@@ -75,28 +77,24 @@ class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
                     self.assertIn("slice worktrees are read-only", decision["reason"])
 
         verify_cmd = f"grep -qx 'delivered {target}' {target}"
-        code, updated = self._run_bbx(
-            "update-spec", str(repo), run_id, slice_id, "--patch", json.dumps({"verify_cmd": verify_cmd}),
+        updated = self._local_bbx(
+            rt, "update-spec", str(repo), run_id, slice_id, "--patch", json.dumps({"verify_cmd": verify_cmd}),
         )
-        self.assertEqual(code, 0, updated)
         self.assertEqual(updated["spec_version"], blocked["spec_version"] + 1)
         self.assertEqual(updated["spec"], {**status["run"]["slices"][slice_id]["spec"], "verify_cmd": verify_cmd})
-        code, recovered = self._run_bbx(*reverify_args)
-        self.assertEqual(code, 0, recovered)
+        recovered = self._local_bbx(rt, *reverify_args)
         self.assertEqual((recovered["round_id"], recovered["dispatch_kind"]), ("r2", "reverify"))
         self.assertTrue(recovered["clean"] and recovered["verify"]["ok"], recovered)
         self.assertTrue(recovered["staged"], recovered)
         self.assertEqual(recovered["staged_oid"], pinned)
         self.assertTrue(all((wt / path).is_file() for path in artifacts))
 
-        code, landed = self._run_bbx("land-batch", str(repo), run_id, "--handoff")
-        self.assertEqual(code, 0, landed)
+        landed = self._local_bbx(rt, "land-batch", str(repo), run_id, "--handoff")
         self.assertTrue(landed["advanced"], landed)
         self.assertFalse(landed["partial"], landed)
         self.assertEqual(landed["mode"], "handoff")
         landed_oid = landed["landed_oid"]
-        code, merged = self._run_bbx("merge-main", str(repo), branch, landed_oid)
-        self.assertEqual(code, 0, merged)
+        self._local_bbx(rt, "merge-main", str(repo), branch, landed_oid)
         self.assertEqual(git(repo, "symbolic-ref", "--short", "HEAD").stdout.strip(), "main")
         self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), landed_oid)
         self.assertEqual(git(repo, "diff", "--name-only", start, landed_oid).stdout.splitlines(), [target])
