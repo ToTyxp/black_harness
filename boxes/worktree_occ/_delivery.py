@@ -338,7 +338,7 @@ def _shared_failure(repo, tip, commands):
     return None
 
 
-def _prepare(repo, run, current, *, handoff, isolate=False):
+def _prepare(repo, run, current, *, handoff, replay_shared=None):
     base = run["base_sha"]
     prior = run.get("partial_landed") or {}
     if not g.ancestor(repo, prior.get("landed_oid", base), current):
@@ -383,10 +383,11 @@ def _prepare(repo, run, current, *, handoff, isolate=False):
             continue
         overlapping = {path for path in paths if fold(path) in path_commands}
         candidate_shared = shared | overlapping
-        if isolate and candidate_shared:
-            # Once paths are shared, a later edit can invalidate their verifiers through a dependency.
-            commands = _shared_commands(candidate_shared, path_commands)
-            if overlapping:
+        if replay_shared is not None:
+            # Check known shared paths from their first contributor, even before they overlap in replay.
+            verify_paths = replay_shared | candidate_shared
+            commands = _shared_commands(verify_paths, path_commands)
+            if {fold(path) for path in verify_paths}.intersection(map(fold, paths)):
                 commands.add(cmd)
             if failure := _shared_failure(repo, candidate, commands):
                 conflicts.append(sid)
@@ -402,10 +403,10 @@ def _prepare(repo, run, current, *, handoff, isolate=False):
             path_commands.setdefault(fold(path), set()).add(cmd)
     partial = bool(pending or conflicts)
     advanced = tip != current
-    if advanced and shared and not isolate:
+    if advanced and shared and replay_shared is None:
         if failure := _shared_failure(repo, tip, _shared_commands(shared, path_commands)):
             if handoff:
-                return _prepare(repo, run, current, handoff=True, isolate=True)
+                return _prepare(repo, run, current, handoff=True, replay_shared=shared)
             result = failure["verify"]
             raise BbxError("land", failure["code"], f"{result['command']}: {result['reason']}\n{result['output_tail']}")
     return {"target_ref": run["target_ref"], "current_tip": current, "landed_oid": tip if advanced else None,

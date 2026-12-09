@@ -118,7 +118,9 @@ class OccDeliveryMergeExam(OccTestBase):
 
             checked.clear()
             receipt = engine.land_batch(self.repo, "batch", handoff=True)
-        self.assertEqual(checked, [{"s1", "s2", "s3", "s4"}, {"s1", "s2"}, {"s1", "s2", "s3"}, {"s1", "s2", "s4"}])
+        self.assertEqual(checked, [
+            {"s1", "s2", "s3", "s4"}, {"s1"}, {"s1", "s2"}, {"s1", "s2", "s3"}, {"s1", "s2", "s4"},
+        ])
         self.assertTrue(receipt["partial"])
         self.assertEqual(receipt["landed_oid"], _git.head(child))
         self.assertEqual(receipt["conflicted_slices"], ["s3"])
@@ -127,6 +129,51 @@ class OccDeliveryMergeExam(OccTestBase):
         self.assertEqual(diagnostic["code"], "SHARED_MERGE_VERIFY_FAILED")
         self.assertIn("duplicate registration", diagnostic["verify"]["output_tail"])
         self.assertEqual((child / "src/shared.txt").read_text().splitlines()[23], "base 23")
+
+    def test_shared_replay_isolates_intervening_dependency_change(self):
+        shared, dependency = "src/shared.txt", "src/dependency.txt"
+        lines = [f"base {index}\n".encode() for index in range(12)]
+        (self.repo / shared).write_bytes(b"".join(lines))
+        (self.repo / dependency).write_text("ready\n")
+        command(self.repo, "add", shared, dependency)
+        command(self.repo, "commit", "-m", "Shared base with dependency")
+
+        def worker(request):
+            sid = parsed_prompt(request)["slice_id"]
+            if sid == "s2":
+                self.commit_content(request, dependency, b"disabled\n")
+            else:
+                modified = lines.copy()
+                modified[0 if sid == "s1" else -1] = f"{sid}\n".encode()
+                self.commit_content(request, shared, b"".join(modified))
+            return complete()
+
+        dependency_check = f'test "$(cat {dependency})" = ready'
+        commands = {"s1": dependency_check, "s2": f"test -f {dependency}", "s3": f"test -f {shared}"}
+        engine = WorktreeOccEngine(worker)
+        run = engine.batch_init(
+            self.repo, branch="feat/delivery", goal="Exam", run_id="batch",
+            slices=[{"slice_id": sid, "spec": {"intent": "Update a file", "verify_cmd": verify_cmd,
+                     "scope": {"allowed": ["src/**"]}}} for sid, verify_cmd in commands.items()],
+        )["run"]
+        for sid in commands:
+            result = engine.run_slice(self.repo, "batch", sid, auto_stage=True)
+            self.assertTrue(result["staged"], result)
+
+        receipt = engine.land_batch(self.repo, "batch", handoff=True)
+
+        self.assertTrue(receipt["partial"])
+        self.assertEqual(receipt["conflicted_slices"], ["s2"])
+        self.assertEqual(list(receipt["slice_heads"]), ["s1", "s3"])
+        self.assertEqual(receipt["shared_paths_merged"], [shared])
+        diagnostic = receipt["conflict_diagnostics"]["s2"]
+        self.assertEqual(diagnostic["code"], "SHARED_MERGE_VERIFY_FAILED")
+        self.assertEqual(diagnostic["verify"]["command"], dependency_check)
+        child = Path(run["child_wt"])
+        self.assertEqual(receipt["landed_oid"], _git.head(child))
+        self.assertEqual((child / dependency).read_text(), "ready\n")
+        landed_lines = (child / shared).read_text().splitlines()
+        self.assertEqual((landed_lines[0], landed_lines[-1]), ("s1", "s3"))
 
     def test_automatic_merge_recovery_closes_partially_landed_run(self):
         def worker(request):
