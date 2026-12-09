@@ -418,10 +418,11 @@ class SquadExperiment:
             turn = latest.get("turn") or (
                 worker.get("turn") if worker.get("round_id") == latest.get("round_id") else None
             ) or {}
-            if item.get("pending_stage") and not item.get("staged_oid"):
-                self.cli.call("reverify", run_id, sid, "--auto-stage", *expected).require()
-            elif not item.get("staged_oid") and not item.get("pending_rebase"):
-                if not rounds and start_unrun:
+            if not item.get("staged_oid") and not item.get("pending_rebase"):
+                # OCC persists verification before it records pending_stage.
+                if item.get("pending_stage") or (latest.get("state") == "finished" and latest.get("ok") is True):
+                    self.cli.call("reverify", run_id, sid, "--auto-stage", *expected).require()
+                elif not rounds and start_unrun:
                     self.cli.call("run", run_id, sid, "--auto-stage").require()
                 elif rounds and (latest.get("state") == "started" or turn.get("exit_code") == 124
                                  or latest.get("reason") == "ROUND_INTERRUPTED"):
@@ -436,7 +437,7 @@ class SquadExperiment:
                     expected = ("--expect-round", str(len(item["rounds"]))) if item["rounds"] else ()
                     self.cli.call("run", run_id, sid, "--rebase-target", "--auto-stage", *expected).require()
 
-    def dispatch_and_recover(self, slices):
+    def dispatch_and_recover(self, slices, *, allow_no_commits=False):
         self.branch_status()
         base = self.clean_head()
         if base != self.expected_head:
@@ -454,6 +455,24 @@ class SquadExperiment:
         rows = payload.get("results")
         results = {row["slice_id"]: row for row in rows
                    if isinstance(row, dict) and isinstance(row.get("slice_id"), str)} if isinstance(rows, list) else {}
+
+        def skip_no_commits():
+            if not allow_no_commits or work.ok or work.problem or len(ids) != 1:
+                return False
+            sid = ids[0]
+            if results.get(sid, {}).get("reason") != "NO_COMMITS":
+                return False
+            # NO_COMMITS can also describe an existing candidate with no new commits.
+            run = self.run_status(run_id, ids, base)
+            item = run["slices"][sid]
+            rounds = item.get("rounds") or []
+            return (not any(run.get(key) for key in ("landed", "partial_landed", "pending_landing"))
+                    and not any(item.get(key) for key in ("staged_oid", "pending_stage", "pending_rebase",
+                                                         "pending_recast"))
+                    and rounds and rounds[-1].get("state") == "finished"
+                    and rounds[-1].get("reason") == "NO_COMMITS" and rounds[-1].get("full_commits") == []
+                    and rounds[-1].get("clean") is True and item.get("head_sha") == base
+                    and self.clean_head() == base)
 
         def accept_work():
             if not work.ok or not complete_landing(land, ids):
@@ -485,6 +504,9 @@ class SquadExperiment:
         try:
             if work.problem == "BBX_EXEC_FAILED":
                 work.require()
+            if skip_no_commits():
+                del self.batches[run_id]
+                return Status.FAILURE
             if Fallback(accept_work, lambda: Retry(recover, RECOVERY_LIMIT)) is not Status.SUCCESS:
                 raise Handoff("BATCH_INCOMPLETE", run_id, landing=land)
             head = self.clean_head()
@@ -530,44 +552,35 @@ class SquadExperiment:
             return {}
         return report if isinstance(report, dict) else {}
 
-    def repair(self, reason, evidence, rows):
+    def repair(self, reason, evidence, rows, *, allow_no_commits=False):
+        no_change = "If there is no in-scope fix, leave the checkout clean without a commit. " if allow_no_commits else ""
         slices = [
             {**row, "spec": {**row["spec"], "intent": (
                 f"Fix {reason} within this slice's scope and verify the fix. "
+                f"{no_change}"
                 f"Original slice intent: {row['spec'].get('intent', '')}. "
                 f"Review evidence: {json.dumps(evidence, ensure_ascii=True)}"
             )}}
             for row in rows
         ]
-        self.dispatch_and_recover(slices)
-        return Status.RETRY
+        status = self.dispatch_and_recover(slices, allow_no_commits=allow_no_commits)
+        return Status.RETRY if status is Status.SUCCESS else status
+
+    def slice_can_write(self, row, path):
+        scope = row["spec"]["scope"]
+        protected = [*self.initial_branch["protect"], *scope.get("protected", [])]
+        parts = normalize("NFD", path).casefold().split("/")
+        return (".git" not in parts and parts[0] != ".task-tmp"
+                and any(allowed_path(path, pattern) for pattern in scope["allowed"])
+                and not any(path_matches(path, pattern) for pattern in protected))
 
     def gate_repair_slices(self, gate):
         diagnostic = gate_diagnostic(gate)
         paths = self.git_text(self.child, "ls-files", "-z").split("\0")
         mentioned = [path for path in paths if path
                      and re.search(r"(?<![\w./-])" + re.escape(path) + r"(?![\w./-])", diagnostic)]
-        affected = []
-        for row in self.slices:
-            scope = row["spec"]["scope"]
-            protected = [*self.initial_branch["protect"], *scope.get("protected", [])]
-            if any(any(allowed_path(path, pattern) for pattern in scope["allowed"])
-                   and not any(path_matches(path, pattern) for pattern in protected) for path in mentioned):
-                affected.append(row)
-        if len(affected) == 1 or len(self.slices) == 1:
-            return affected or self.slices
-
-        # One repair can address an ambiguous diagnostic without requiring commits from unrelated workers.
-        specs = [row["spec"] for row in affected or self.slices]
-        allowed = [pattern for spec in specs for pattern in spec["scope"]["allowed"]]
-        protected = [pattern for row in self.slices for pattern in row["spec"]["scope"].get("protected", [])]
-        return [{"slice_id": "gate-repair", "spec": {
-            "scope": {"allowed": list(dict.fromkeys(allowed)),
-                      "protected": list(dict.fromkeys([*protected, *self.initial_branch["protect"]]))},
-            "intent": "\n".join(spec.get("intent") or "" for spec in specs),
-            # The focused verifier can run in OCC's export. Review reruns the full gate.
-            "verify_cmd": specs[0]["verify_cmd"],
-        }}]
+        affected = [row for row in self.slices if any(self.slice_can_write(row, path) for path in mentioned)]
+        return affected or self.slices
 
     def review_once(self):
         head = self.clean_head()
@@ -600,7 +613,12 @@ class SquadExperiment:
                 raise Handoff("REVIEW_GATE_FAILED", "Gate repair limit reached", bbx=receipt.evidence())
             self.last_gate_failure = signature
             self.gate_repairs += 1
-            return self.repair("the failed branch gate", gate, self.gate_repair_slices(gate))
+            for candidate in self.gate_repair_slices(gate):
+                status = self.repair("the failed branch gate", gate, [candidate], allow_no_commits=True)
+                if status is Status.RETRY:
+                    return status
+            raise Handoff("REVIEW_GATE_FAILED", "No candidate slice committed a gate repair",
+                          bbx=receipt.evidence())
 
         self.last_gate_failure = None
         verdict = review.get("verdict")
@@ -637,11 +655,13 @@ class SquadExperiment:
         affected = set()
         for issue in issues:
             location = issue.get("location") if isinstance(issue, dict) else None
-            path = location.rsplit(":", 1)[0] if nonempty(location) else ""
-            matches = {row["slice_id"] for row in self.slices
-                       if path and any(path_matches(path, pattern) for pattern in row["spec"]["scope"]["allowed"])}
-            if not matches:
+            path = re.sub(r":\d+(?:-\d+)?$", "", location.strip()) if nonempty(location) else ""
+            if not valid_scope_path(path):
                 return self.slices
+            matches = {row["slice_id"] for row in self.slices
+                       if self.slice_can_write(row, path)}
+            if not matches:
+                raise Handoff("REVIEW_REPAIR_OUT_OF_SCOPE", path, review_report=report)
             affected.update(matches)
         return [row for row in self.slices if row["slice_id"] in affected]
 

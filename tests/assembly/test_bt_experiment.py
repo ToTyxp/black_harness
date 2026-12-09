@@ -94,7 +94,8 @@ if command == "exec":
 if command == "work":
     branch_flag, branch, run_flag, run_id, slices_flag, encoded = args
     assert (branch_flag, branch, run_flag, slices_flag) == ("--branch", "feat/spike", "--run-id", "--slices")
-    ids = [row["slice_id"] for row in json.loads(encoded)]
+    slices = json.loads(encoded)
+    ids = [row["slice_id"] for row in slices]
     assert run_id not in state.setdefault("run_ids", [])
     state["run_ids"].append(run_id)
     base = head(child)
@@ -106,7 +107,21 @@ if command == "work":
     reply = {"run_id": run_id, "target_ref": target, "branch": branch, "base_sha": base,
              "child_wt": str(child), "results": []}
     if work_mode == "ok":
-        tip = commit(child, "delivery.txt", run_id)
+        file = "delivery.txt"
+        if repair_file := state.get("gate_repair_file"):
+            if len(state["run_ids"]) > 1:
+                assert len(slices) == 1
+                sid = ids[0]
+                scope = slices[0]["spec"]["scope"]
+                if repair_file not in scope["allowed"] or repair_file in scope["protected"]:
+                    attempt = {"round_id": "r1", "state": "finished", "reason": "NO_COMMITS",
+                               "ok": False, "full_commits": [], "clean": True, "pinned_oid": base}
+                    run["slices"][sid] = {"ready": True, "head_sha": base, "rounds": [attempt],
+                                          "staged_oid": None, "pending_stage": None}
+                    finish({**reply, "ok": False, "failed_slices": ids,
+                            "results": [{**attempt, "slice_id": sid, "run_id": run_id}]}, 1)
+                file = repair_file
+        tip = commit(child, file, run_id)
         if state.get("expect_gate_repair") and len(state["run_ids"]) > 1 and len(ids) != 1:
             fixed, *unrelated = ids
             land = landing(tip, base, [fixed], pending=unrelated)
@@ -146,8 +161,19 @@ if command == "work":
         finish({**reply, "ok": False}, 1)
     started = work_mode == "outer_timeout"
     for index, sid in enumerate(ids):
-        run["slices"][sid] = {"ready": True, "base_sha": base, "staged_oid": None,
-                              "rounds": [{"round_id": "r1", "state": "started"}] if started and index == 0 else []}
+        candidate = base
+        rounds = []
+        if started and index == 0:
+            rounds = [{"round_id": "r1", "state": "started"}]
+        if started and sid == "verified":
+            candidate = commit(child, "verified.txt", "verified candidate")
+            git(child, "reset", "--hard", base)
+            rounds = [{"round_id": "r1", "state": "finished", "dispatch_kind": "worker",
+                       "ok": True, "staged": False, "fence_ok": True, "pinned_oid": candidate,
+                       "turn": {"ok": True, "exit_code": 0, "worker_state": "completed"},
+                       "verify": {"ok": True, "exit_code": 0, "reason": ""}}]
+        run["slices"][sid] = {"ready": True, "base_sha": base, "head_sha": candidate,
+                              "staged_oid": None, "pending_stage": None, "rounds": rounds}
     if started:
         state_path.write_text(json.dumps(state))
         print("worker started", flush=True)
@@ -185,12 +211,17 @@ if command in {"run", "reverify", "land-batch"}:
     sid = args[1]
     flags = args[2:]
     item = run["slices"][sid]
+    resume_stage = False
     if "--rebase-target" in flags:
         assert sid == "conflict" and prior != item["base_sha"], "REBASE_TARGET_UNCHANGED"
         item["base_sha"] = prior
         assert "first" in run["partial_landed"]["slice_heads"]
     elif command == "reverify":
-        assert sid == "stage" and item.pop("pending_stage")
+        resume_stage = bool(item.pop("pending_stage"))
+        if resume_stage:
+            assert sid == "stage"
+        else:
+            assert sid == "verified" and item["rounds"][-1]["ok"] is True and item["staged_oid"] is None
     else:
         assert ("--continue" in flags) == bool(item["rounds"])
     assert "--auto-stage" in flags
@@ -201,12 +232,12 @@ if command in {"run", "reverify", "land-batch"}:
         assert "--expect-round" not in flags
     if state.get("recovery_error"):
         finish({"ok": False, "phase": "round", "code": state["recovery_error"], "error": "original error"}, 1)
-    item["staged_oid"] = prior
-    round_id = f"r{expected if command == 'reverify' else expected + 1}"
-    if command != "reverify":
+    item["staged_oid"] = item.get("head_sha", prior) if sid == "verified" else prior
+    round_id = f"r{expected if resume_stage else expected + 1}"
+    if not resume_stage:
         item["rounds"].append({"round_id": round_id, "state": "finished"})
     finish({"ok": True, "run_id": args[0], "slice_id": sid, "round_id": round_id,
-            "staged": True, "staged_oid": prior})
+            "staged": True, "staged_oid": item["staged_oid"]})
 
 if command == "review":
     assert args == ["--branch", "feat/spike"]
@@ -228,7 +259,7 @@ if command == "review":
         commit(repo, file, "new main")
     verdict = "ISSUES_FOUND" if mode == "issues" else "PASS"
     report = {"verdict": verdict, "intent_aligned": mode != "misaligned", "problem_summary": mode,
-              "issues": [{"severity": "P1", "title": "fix", "location": "delivery.txt:1",
+              "issues": [{"severity": "P1", "title": "fix", "location": state.get("issue_location", "delivery.txt:1"),
                           "fix": "Correct it"}] if mode == "issues" else [],
               "assumptions": [], "open_items": []}
     number = (state.get("latest_review") or {}).get("round", 0) + 1
@@ -348,15 +379,18 @@ class BtExperimentTests(unittest.TestCase):
         self.assertEqual(["work", "status", "land-batch", "status", "land-batch", "status", "land-batch"],
                          [call[0] for call in calls])
 
-    def test_outer_timeout_continues_started_and_starts_unrun_slices_in_original_run(self):
-        outcome, calls, stderr = self.experiment(slices=self.slices("s1", "s2"), work_mode="outer_timeout")
+    def test_outer_timeout_recovers_started_unrun_and_verified_slices_in_original_run(self):
+        slices = self.slices("s1", "s2", "verified")
+        slices[2]["scope"]["allowed"] = ["verified.txt"]
+        outcome, calls, stderr = self.experiment(slices=slices, work_mode="outer_timeout")
         self.assertTrue(outcome["ok"], outcome)
         self.assertIn("BBX_TIMEOUT", stderr)
         rid = calls[0][4]
         self.assertEqual(calls[1], ["status", rid])
         self.assertEqual(calls[2], ["run", rid, "s1", "--continue", "--expect-round", "1", "--auto-stage"])
         self.assertEqual(calls[3], ["run", rid, "s2", "--auto-stage"])
-        self.assertEqual(calls[4], ["land-batch", rid, "--handoff"])
+        self.assertEqual(calls[4], ["reverify", rid, "verified", "--auto-stage", "--expect-round", "1"])
+        self.assertEqual(calls[5:], [["land-batch", rid, "--handoff"], ["review", "--branch", "feat/spike"]])
         self.assertEqual(outcome["run_ids"], [rid])
 
     def test_bad_output_and_zero_exit_no_progress_preserve_evidence(self):
@@ -450,18 +484,28 @@ class BtExperimentTests(unittest.TestCase):
         self.assertEqual(["delivery"], [row["slice_id"] for row in repair])
         self.assertEqual(slices[0]["scope"], repair[0]["spec"]["scope"])
 
-    def test_unlocated_gate_failure_uses_one_repair_with_original_scope_constraints(self):
+    def test_unlocated_gate_failure_tries_original_scopes_after_clean_no_commits(self):
         slices = self.slices("delivery", "elsewhere")
-        slices[0]["scope"]["protected"] = ["one.txt"]
-        slices[1]["scope"] = {"allowed": ["unrelated.txt"], "protected": ["two.txt"]}
+        slices[0]["scope"]["protected"] = ["unrelated.txt"]
+        slices[1]["scope"] = {"allowed": ["unrelated.txt"], "protected": ["delivery.txt"]}
         outcome, calls, _ = self.experiment(slices=slices, reviews=["gate", "pass"],
-                                            protect=["README.md"], expect_gate_repair=True)
+                                            protect=["README.md"], expect_gate_repair=True,
+                                            gate_repair_file="unrelated.txt")
         self.assertTrue(outcome["ok"], outcome)
-        self.assertEqual(["work", "review"] * 2, [call[0] for call in calls])
-        repair = json.loads(calls[2][-1])
-        self.assertEqual(1, len(repair))
-        self.assertEqual({"allowed": ["delivery.txt", "unrelated.txt"],
-                          "protected": ["one.txt", "two.txt", "README.md"]}, repair[0]["spec"]["scope"])
+        self.assertEqual(["work", "review", "work", "status", "work", "review"], [call[0] for call in calls])
+        for original, call in zip(slices, (calls[2], calls[4])):
+            repair, = json.loads(call[-1])
+            self.assertEqual(original["slice_id"], repair["slice_id"])
+            self.assertEqual(original["scope"], repair["spec"]["scope"])
+        self.assertEqual(outcome["run_ids"], [calls[0][4], calls[4][4]])
+
+    def test_gate_hands_back_after_all_candidates_report_clean_no_commits(self):
+        outcome, calls, _ = self.experiment(slices=self.slices("first", "second"),
+                                            reviews=["gate"], gate_repair_file="outside.txt")
+        self.assertEqual("REVIEW_GATE_FAILED", outcome["reason"])
+        self.assertEqual(["work", "review", "work", "status", "work", "status"], [call[0] for call in calls])
+        self.assertEqual(0, outcome["issue_repairs"])
+        self.assertEqual(outcome["last_confirmed_head_sha"], outcome["head_sha"])
 
     def test_review_issue_limit(self):
         outcome, calls, _ = self.experiment(reviews=["issues", "issues", "issues"])
@@ -473,11 +517,20 @@ class BtExperimentTests(unittest.TestCase):
 
     def test_review_repairs_only_slices_covering_located_findings(self):
         slices = self.slices("delivery", "elsewhere")
-        slices[1]["scope"]["allowed"] = ["unrelated.txt"]
-        outcome, calls, _ = self.experiment(slices=slices, reviews=["issues", "pass"])
+        slices[1]["scope"] = {"allowed": ["**"], "protected": ["**/DELIVERY.TXT"]}
+        outcome, calls, _ = self.experiment(slices=slices, reviews=["issues", "pass"], expect_gate_repair=True,
+                                            issue_location="delivery.txt:1-2")
         self.assertTrue(outcome["ok"], outcome)
         self.assertEqual(["work", "review"] * 2, [call[0] for call in calls])
         self.assertEqual(["delivery"], [row["slice_id"] for row in json.loads(calls[2][-1])])
+
+    def test_review_hands_back_branch_protected_findings(self):
+        slices = self.slices("s1")
+        slices[0]["scope"]["allowed"].append("README.md")
+        outcome, calls, _ = self.experiment(slices=slices, reviews=["issues"],
+                                            protect=["**/README.md"], issue_location="README.md:1")
+        self.assertEqual("REVIEW_REPAIR_OUT_OF_SCOPE", outcome["reason"])
+        self.assertEqual(["work", "review"], [call[0] for call in calls])
 
     def test_dirty_worktree_stops_before_dispatch(self):
         (self.child / "dirty").write_text("untracked")
