@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 from stat import S_IMODE
-import subprocess
 from unittest.mock import patch
 
 from assembly.container import build_runtime
@@ -58,9 +57,9 @@ class AssemblyBranchDeliveryTests(_assembly_test_base.RuntimeTestBase):
             self.assertEqual(git(cwd, "rev-parse", "refs/heads/main").stdout.strip(), envelope["main_base_sha"])
             self.assertIn("1 file changed", envelope["diff_stat"])
             self.assertEqual(envelope["gate"], gate)
+            self.assertEqual(envelope["gate_verified"], {"ok": True, "command": gate, "exit_code": 0})
             self.assertIn("strictly read-only", request.instructions)
             self.assertIn("verdict", request.output_schema["required"])
-            subprocess.run(["sh", "-c", envelope["gate"]], cwd=cwd, check=True)
             verdict = "PASS" if (cwd / "feature.txt").read_text().strip() == "fixed" else "ISSUES_FOUND"
             return TurnResult(True, 0, raw_text=json.dumps({"verdict": verdict, "intent_aligned": True}))
 
@@ -88,7 +87,9 @@ class AssemblyBranchDeliveryTests(_assembly_test_base.RuntimeTestBase):
             third = self._local_bbx(rt, "review", *args)
             self.assertEqual((third["verdict"], third["round"], third["main_base_sha"]), ("PASS", 3, main))
             self.assertEqual(third["repo_head_sha"], _git.head(child))
-            self.assertEqual(payloads[-1]["prior_review"], second["out"])
+            self.assertTrue(third["skipped_llm"])
+            self.assertTrue(third["gate_only_refresh"])
+            self.assertEqual(len(payloads), 4)
 
         merged = self._local_bbx(rt, "merge-main", str(repo), "feat/delivery", third["repo_head_sha"], "--cleanup")
         self.assertTrue(merged["ok"])
