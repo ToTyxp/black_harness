@@ -79,6 +79,7 @@ class BranchReviewRecord:
     intent_aligned: bool
     base_refresh_only: bool = False
     gate_only_refresh: bool = False
+    frozen_objective_reviewed: bool = False
 
 
 @dataclass(frozen=True)
@@ -154,6 +155,7 @@ class WorktreeOccPort(Protocol):
         out: Optional[Path] = None, agy_session_dir: Optional[str] = None,
         validate_output: Optional[Callable[[Path, bool], None]] = None,
         gate_only_refresh: bool = False,
+        frozen_objective_reviewed: bool = False,
     ) -> BranchReviewRecord: ...
 
     def batch_init(

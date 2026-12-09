@@ -102,7 +102,7 @@ class OccBranchReviewExam(OccTestBase):
         self.assertEqual(status(), "HEAD_ADVANCED")
         with engine.open_branch_review(self.repo, "delivery") as review:
             self.assertEqual(review.prior_review, first.out_path)
-            second = engine.commit_branch_review(self.repo, review, report)
+            second = engine.commit_branch_review(self.repo, review, report, frozen_objective_reviewed=True)
 
         (self.repo / "src/protected.txt").write_text("main\n", encoding="utf-8")
         command(self.repo, "commit", "-am", "Advance main")
@@ -171,7 +171,9 @@ class OccBranchReviewExam(OccTestBase):
         command(child, "commit", "-am", "Change child")
         with engine.open_branch_review(self.repo, "delivery") as review:
             self.assertFalse(review.zero_overlap_eligible)
-            record = engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": aligned})
+            record = engine.commit_branch_review(
+                self.repo, review, {"verdict": "PASS", "intent_aligned": aligned}, frozen_objective_reviewed=True,
+            )
         return engine, child, record
 
     def test_verify_checkout_discards_artifacts_and_rejects_changes_to_pinned_state(self):
@@ -203,11 +205,6 @@ class OccBranchReviewExam(OccTestBase):
     def test_clean_sync_merge_can_archive_a_gate_only_refresh(self):
         engine, child, first = self._reviewed_branch()
         self.assertFalse(first.gate_only_refresh)
-        _, state = _git.repository(self.repo)
-        snapshot_path = _delivery._instance_path(state, "refs/heads/feat/delivery")
-        snapshot_data = json.loads(snapshot_path.read_bytes())
-        del snapshot_data["reviews"][0]["gate_only_refresh"]
-        write_json(snapshot_path, snapshot_data)
         (self.repo / "src/protected.txt").write_text("main\n", encoding="utf-8")
         command(self.repo, "commit", "-am", "Advance main")
         command(child, "merge", "--no-edit", "main")
@@ -219,12 +216,28 @@ class OccBranchReviewExam(OccTestBase):
             record = engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True)
             self.assertEqual((record.reviewed_sha, record.main_base_sha), (_git.head(child), _git.head(self.repo)))
             self.assertTrue(record.gate_only_refresh)
+            self.assertTrue(record.frozen_objective_reviewed)
             with self.assertRaises(BbxError) as stale:
                 engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True)
             self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
         [branch] = engine.status(self.repo)["branches"]
         self.assertEqual(branch["review_status"], "FRESH")
         self.assertIs(branch["latest_review"]["gate_only_refresh"], True)
+
+    def test_review_record_without_frozen_objective_evidence_cannot_refresh(self):
+        engine, _, _ = self._reviewed_branch()
+        _, state = _git.repository(self.repo)
+        snapshot_path = _delivery._instance_path(state, "refs/heads/feat/delivery")
+        snapshot_data = json.loads(snapshot_path.read_bytes())
+        del snapshot_data["reviews"][0]["gate_only_refresh"]
+        del snapshot_data["reviews"][0]["frozen_objective_reviewed"]
+        write_json(snapshot_path, snapshot_data)
+        self.assertEqual(engine.status(self.repo)["branches"][0]["review_status"], "FRESH")
+        command(self.repo, "commit", "--allow-empty", "-m", "Advance main")
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            self.assertTrue(review.base_refresh_only)
+            self.assertFalse(review.zero_overlap_eligible)
+            self.assertIsNone(review.last_passed_round)
 
     def test_sync_merge_with_manual_edit_is_ineligible(self):
         engine, child, _ = self._reviewed_branch()
@@ -251,18 +264,20 @@ class OccBranchReviewExam(OccTestBase):
             self.assertFalse(review.zero_overlap_eligible)
             with self.assertRaises(BbxError):
                 engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True)
-            engine.commit_branch_review(self.repo, review, report)
+            engine.commit_branch_review(self.repo, review, report, frozen_objective_reviewed=True)
         command(self.repo, "commit", "--allow-empty", "-m", "Advance main again")
         with engine.open_branch_review(self.repo, "delivery") as review:
             self.assertTrue(review.zero_overlap_eligible)
-            engine.commit_branch_review(self.repo, review, {**report, "verdict": "ISSUES_FOUND"})
+            engine.commit_branch_review(
+                self.repo, review, {**report, "verdict": "ISSUES_FOUND"}, frozen_objective_reviewed=True,
+            )
             with self.assertRaises(BbxError) as stale:
                 engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True)
             self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
         command(self.repo, "commit", "--allow-empty", "-m", "Advance main after issues")
         with engine.open_branch_review(self.repo, "delivery") as review:
             self.assertFalse(review.zero_overlap_eligible)
-            engine.commit_branch_review(self.repo, review, report)
+            engine.commit_branch_review(self.repo, review, report, frozen_objective_reviewed=True)
         command(self.repo, "commit", "--allow-empty", "-m", "Advance main after pass")
         engine.branch_configure(self.repo, "delivery", BranchContract(goal="New objective"))
         with engine.open_branch_review(self.repo, "delivery") as review:

@@ -158,6 +158,7 @@ def review_status(repo, snapshot, head_sha, main_base_sha):
 
 def _is_zero_overlap_merge_eligible(repo, last, snapshot, head_sha, main_base_sha):
     if (last is None or last.verdict != "PASS" or last.intent_aligned is not True
+            or last.frozen_objective_reviewed is not True
             or last.contract_version != snapshot.contract_version):
         return False
     if last.main_base_sha == main_base_sha or not g.ancestor(repo, last.main_base_sha, main_base_sha):
@@ -223,7 +224,7 @@ def _discard_review_staging(archive, *, committed):
 
 
 def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, validate_output,
-                         gate_only_refresh=False):
+                         gate_only_refresh=False, frozen_objective_reviewed=False):
     if not isinstance(report, Mapping):
         raise BbxError("review", "INVALID_REVIEW_REPORT", "Expected a JSON object")
     report = dict(report)
@@ -256,6 +257,7 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
         record = BranchReviewRecord(
             number, review.contract_version, review.head_sha, review.main_base_sha, review.diff_stat,
             str(archive), verdict, aligned, review.base_refresh_only, gate_only_refresh=gate_only_refresh,
+            frozen_objective_reviewed=gate_only_refresh or frozen_objective_reviewed,
         )
         directory(root, create=True)
         directory(archive_dir.parent, create=True)

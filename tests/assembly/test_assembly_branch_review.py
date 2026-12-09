@@ -192,6 +192,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.AssemblyTestBase):
             request = run.call_args.args[0]
             self.assertEqual(json.loads(request.prompt)["gate_verified"], {"ok": True, "command": gate, "exit_code": 0})
         self.assertEqual(first["round"], 1)
+        self.assertTrue(first["frozen_objective_reviewed"])
 
         def advance_main(round_no):
             (repo / "upstream.txt").write_text(f"upstream {round_no}\n", encoding="utf-8")
@@ -217,8 +218,20 @@ class AssemblyBranchReviewTests(_assembly_test_base.AssemblyTestBase):
                         self.assertNotIn("goal", envelope)
                 self.assertEqual(reviewed["round"], round_no)
                 self.assertFalse(reviewed["gate_only_refresh"])
+                self.assertEqual(reviewed["frozen_objective_reviewed"], field != "plan")
 
         advance_main(5)
+        with patch.object(rt.runner, "run_turn", side_effect=model_review) as run:
+            reviewed = self._local_bbx(rt, "review", *args)
+            run.assert_called_once()
+            envelope = json.loads(run.call_args.args[0].prompt)
+            self.assertEqual(envelope["goal"], "Deliver feature.txt")
+            self.assertNotIn("plan", envelope)
+        self.assertEqual(reviewed["round"], 5)
+        self.assertFalse(reviewed["gate_only_refresh"])
+        self.assertTrue(reviewed["frozen_objective_reviewed"])
+
+        advance_main(6)
         head = git(child, "rev-parse", "HEAD").stdout.strip()
         main = git(repo, "rev-parse", "HEAD").stdout.strip()
         export = self.tmp / "refreshed.json"
@@ -229,7 +242,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(refreshed["exit_code"], 0)
         self.assertTrue(refreshed["skipped_llm"])
         self.assertTrue(refreshed["gate_only_refresh"])
-        self.assertEqual(refreshed["round"], 5)
+        self.assertEqual(refreshed["round"], 6)
         self.assertEqual((refreshed["repo_head_sha"], refreshed["reviewed_sha"], refreshed["main_base_sha"]),
                          (head, head, main))
         self.assertEqual(refreshed["out"], str(export))
@@ -239,7 +252,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.AssemblyTestBase):
             "verdict": "PASS", "intent_aligned": True, "problem_summary": refreshed["summary"],
             "issues": [], "assumptions": [], "open_items": [],
         })
-        for evidence in ("round 4", gate, "exited 0", head, main):
+        for evidence in ("round 5", gate, "exited 0", head, main):
             self.assertIn(evidence, report["problem_summary"])
         [status] = self._local_bbx(rt, "status", str(repo))["branches"]
         self.assertEqual(status["review_status"], "FRESH")

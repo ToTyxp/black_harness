@@ -267,10 +267,12 @@ class WorktreeOccEngine:
         return _verify.verify_checkout(checkout, command)
 
     def commit_branch_review(self, repo: Path, review, report, *, out=None, agy_session_dir=None,
-                             validate_output=None, gate_only_refresh: bool = False):
+                             validate_output=None, gate_only_refresh: bool = False,
+                             frozen_objective_reviewed: bool = False):
         repo, state = g.repository(repo)
         return delivery.commit_branch_review(repo, state, review, report, out=out, agy_session_dir=agy_session_dir,
-                                             validate_output=validate_output, gate_only_refresh=gate_only_refresh)
+                                             validate_output=validate_output, gate_only_refresh=gate_only_refresh,
+                                             frozen_objective_reviewed=frozen_objective_reviewed)
 
     def batch_init(self, repo: Path, *, branch: str, goal: str = "", slices, run_id=None):
         repo, state = g.repository(repo)

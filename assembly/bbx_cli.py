@@ -388,7 +388,8 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
                 return {**receipt, "ok": False, "exit_code": exit_code, "reason": "REVIEW_GATE_FAILED",
                         "gate_result": dict(gate_result)}, exit_code
 
-            gate_only_refresh = (review.zero_overlap_eligible and not focus and not (plan and not contract.plan)
+            uses_frozen_objective = bool(contract.plan or (contract.goal and not plan))
+            gate_only_refresh = (review.zero_overlap_eligible and uses_frozen_objective and not focus
                                  and set(extra_protect).issubset(contract.protect))
             if not gate_only_refresh:
                 prompt = {
@@ -447,7 +448,7 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
 
         record = rt.occ.commit_branch_review(
             args.repo, review, report, out=out, agy_session_dir=session, validate_output=validate_output,
-            gate_only_refresh=gate_only_refresh,
+            gate_only_refresh=gate_only_refresh, frozen_objective_reviewed=uses_frozen_objective,
         )
         return {**receipt, **asdict(record), "out": str(out) if out else record.out_path}, 0
 
