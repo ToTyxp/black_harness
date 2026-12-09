@@ -405,7 +405,7 @@ class SquadExperiment:
             raise Handoff("UNEXPECTED_LANDING", run_id, bbx=receipt.evidence())
         return land
 
-    def recover_slices(self, run_id, run, conflict_ids, results, *, start_unrun):
+    def recover_slices(self, run_id, run, conflict_ids, results, timeouts, *, start_unrun):
         landed = (run.get("partial_landed") or {}).get("slice_heads", {})
         for sid in run["planned_slices"]:
             item = run["slices"][sid]
@@ -426,7 +426,15 @@ class SquadExperiment:
                     self.cli.call("run", run_id, sid, "--auto-stage").require()
                 elif rounds and (latest.get("state") == "started" or turn.get("exit_code") == 124
                                  or latest.get("reason") == "ROUND_INTERRUPTED"):
-                    self.cli.call("run", run_id, sid, "--continue", *expected, "--auto-stage").require()
+                    receipt = self.cli.call("run", run_id, sid, "--continue", *expected, "--auto-stage")
+                    retry_turn = receipt.payload.get("turn")
+                    if (not receipt.problem and receipt.exit_code == 1 and receipt.payload.get("ok") is False
+                            and not (receipt.payload.get("code") or receipt.payload.get("failure"))
+                            and isinstance(retry_turn, dict) and retry_turn.get("exit_code") == 124):
+                        # OCC recorded the timed-out round. Finish this pass before reading the new round.
+                        timeouts[sid] = receipt.evidence()
+                    else:
+                        receipt.require()
 
         for sid in run["planned_slices"]:
             item = run["slices"][sid]
@@ -455,6 +463,7 @@ class SquadExperiment:
         rows = payload.get("results")
         results = {row["slice_id"]: row for row in rows
                    if isinstance(row, dict) and isinstance(row.get("slice_id"), str)} if isinstance(rows, list) else {}
+        timeouts = {}
 
         def skip_no_commits():
             if not allow_no_commits or work.ok or work.problem or len(ids) != 1:
@@ -496,7 +505,7 @@ class SquadExperiment:
                 land = run["landed"]
                 return Status.SUCCESS if complete_landing(land, ids) else Status.FAILURE
             prior_land = land if isinstance(land, dict) else run.get("partial_landed") or {}
-            self.recover_slices(run_id, run, prior_land.get("conflicted_slices") or [], results,
+            self.recover_slices(run_id, run, prior_land.get("conflicted_slices") or [], results, timeouts,
                                 start_unrun=work.problem == "BBX_TIMEOUT")
             land = self.land(run_id)
             return Status.SUCCESS if complete_landing(land, ids) else Status.RETRY
@@ -514,6 +523,8 @@ class SquadExperiment:
                 raise Handoff("STALE_LANDING_RECEIPT", run_id, head_sha=head, landing=land)
         except Handoff as exc:
             exc.payload["work"] = work.evidence()
+            if timeouts:
+                exc.payload["recovery_timeouts"] = timeouts
             raise
         self.batches[run_id] = land
         self.expected_head = head
