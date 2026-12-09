@@ -17,7 +17,7 @@ from contracts.worktree_contract import (
 )
 from vocab import BbxError, parse_run_id, parse_slice_id
 
-from . import _clones as clones, _delivery as delivery, _git as g
+from . import _clones as clones, _delivery as delivery, _git as g, _verify
 from ._rounds import SliceRounds, item_for, latest, missing_spec, require_open, slice_base, spec
 from ._state import directory, sync_directory
 from .hooks.rules import fold, scope_patterns
@@ -263,10 +263,14 @@ class WorktreeOccEngine:
         repo, state = g.repository(repo)
         return delivery.open_branch_review(repo, state, delivery.child_ref(branch))
 
-    def commit_branch_review(self, repo: Path, review, report, *, out=None, agy_session_dir=None, validate_output=None):
+    def verify_checkout(self, checkout: Path, command: str) -> dict:
+        return _verify.verify_checkout(checkout, command)
+
+    def commit_branch_review(self, repo: Path, review, report, *, out=None, agy_session_dir=None,
+                             validate_output=None, gate_only_refresh: bool = False):
         repo, state = g.repository(repo)
         return delivery.commit_branch_review(repo, state, review, report, out=out, agy_session_dir=agy_session_dir,
-                                             validate_output=validate_output)
+                                             validate_output=validate_output, gate_only_refresh=gate_only_refresh)
 
     def batch_init(self, repo: Path, *, branch: str, goal: str = "", slices, run_id=None):
         repo, state = g.repository(repo)

@@ -165,27 +165,45 @@ def _vacuous(log):
 
 
 def verify(repo, oid, command):
-    result = {"ok": False, "exit_code": 1, "command": command, "output_tail": "", "reason": "", "vacuous": False}
     try:
         with tempfile.TemporaryDirectory(prefix="bbx-verify-") as scratch:
             root = Path(scratch).resolve()
-            checkout, writable = root / "checkout", root / "tmp"
+            checkout = root / "checkout"
             checkout.mkdir()
-            writable.mkdir(mode=0o700)
             _checkout(repo, oid, checkout)
-            with (root / "output").open("w+b") as log:
-                rc = _execute(checkout, writable, command, log)
-                log.seek(0)
-                vacuous = rc == 0 and _vacuous(log)
-                length = log.seek(0, os.SEEK_END)
-                log.seek(max(length - _TAIL, 0))
-                tail = log.read().decode("utf-8", errors="replace")
+            return _run_check(checkout, command, root)
     except (BbxError, OSError, RuntimeError, ValueError) as exc:
-        return {**result, "reason": "VERIFY_SETUP_FAILED", "output_tail": str(exc)}
+        return _setup_failed(command, exc)
+
+
+def verify_checkout(checkout: Path, command: str) -> dict:
+    try:
+        with tempfile.TemporaryDirectory(prefix="bbx-verify-") as scratch:
+            return _run_check(checkout, command, Path(scratch).resolve())
+    except (BbxError, OSError, RuntimeError, ValueError) as exc:
+        return _setup_failed(command, exc)
+
+
+def _setup_failed(command, exc):
+    return {"ok": False, "exit_code": 1, "command": command, "output_tail": str(exc),
+            "reason": "VERIFY_SETUP_FAILED", "vacuous": False}
+
+
+def _run_check(checkout, command, root):
+    writable = root / "tmp"
+    writable.mkdir(mode=0o700)
+    with (root / "output").open("w+b") as log:
+        rc = _execute(checkout, writable, command, log)
+        log.seek(0)
+        vacuous = rc == 0 and _vacuous(log)
+        length = log.seek(0, os.SEEK_END)
+        log.seek(max(length - _TAIL, 0))
+        tail = log.read().decode("utf-8", errors="replace")
     if rc == 124:
         reason = "VERIFY_TIMEOUT"
     elif rc:
         reason = "VERIFY_NONZERO_EXIT"
     else:
         reason = "VERIFY_VACUOUS" if vacuous else ""
-    return {**result, "ok": not reason, "exit_code": rc, "reason": reason, "output_tail": tail, "vacuous": vacuous}
+    return {"ok": not reason, "exit_code": rc, "command": command, "output_tail": tail,
+            "reason": reason, "vacuous": vacuous}

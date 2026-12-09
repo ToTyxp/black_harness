@@ -78,6 +78,7 @@ class BranchReviewRecord:
     verdict: Literal["PASS", "ISSUES_FOUND"]
     intent_aligned: bool
     base_refresh_only: bool = False
+    gate_only_refresh: bool = False
 
 
 @dataclass(frozen=True)
@@ -104,6 +105,8 @@ class BranchReviewSnapshot:
     diff_stat: str
     prior_review: Optional[str]
     base_refresh_only: bool
+    zero_overlap_eligible: bool = False
+    last_passed_round: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -142,10 +145,15 @@ class WorktreeOccPort(Protocol):
 
     def open_branch_review(self, repo: Path, branch: str) -> AbstractContextManager[BranchReviewSnapshot]: ...
 
+    def verify_checkout(self, checkout: Path, command: str) -> Mapping[str, Any]:
+        """Run a gate in an open, isolated review checkout."""
+        ...
+
     def commit_branch_review(
         self, repo: Path, review: BranchReviewSnapshot, report: Mapping[str, Any], *,
         out: Optional[Path] = None, agy_session_dir: Optional[str] = None,
         validate_output: Optional[Callable[[Path, bool], None]] = None,
+        gate_only_refresh: bool = False,
     ) -> BranchReviewRecord: ...
 
     def batch_init(

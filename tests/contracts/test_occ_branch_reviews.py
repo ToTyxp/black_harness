@@ -124,7 +124,25 @@ class OccBranchReviewExam(OccTestBase):
                              (head, main))
             self.assertEqual(review.diff_stat, expected)
             self.assertTrue(review.base_refresh_only)
+            self.assertTrue(review.zero_overlap_eligible)
+            self.assertEqual(review.last_passed_round, second.round)
             self.assertEqual(review.prior_review, second.out_path)
+            gate = (
+                f'test "$(git rev-parse HEAD)" = {head} '
+                f'&& test "$(git rev-parse refs/heads/main)" = {main} '
+                f'&& git cat-file -e {self.base}^{{commit}} '
+                '&& test "$HOME" = "$TMPDIR" && test "$HOME" != "$PWD" '
+                '&& test "$PORT" = 0 && test "$PYTHONDONTWRITEBYTECODE" = 1 '
+                '&& touch "$TMPDIR/gate-probe" && printf "%s\\n" "$TMPDIR"'
+            )
+            checked = engine.verify_checkout(review.sandbox_cwd, gate)
+            self.assertTrue(checked["ok"], checked)
+            self.assertFalse(Path(checked["output_tail"].strip()).exists())
+            for gate, code, reason in (("exit 7", 7, "VERIFY_NONZERO_EXIT"),
+                                       ("echo 'Ran 0 tests'", 0, "VERIFY_VACUOUS")):
+                with self.subTest(gate=gate):
+                    checked = engine.verify_checkout(review.sandbox_cwd, gate)
+                    self.assertEqual((checked["ok"], checked["exit_code"], checked["reason"]), (False, code, reason))
             with ThreadPoolExecutor(2) as workers:
                 reports = list(workers.map(lambda _: engine.commit_branch_review(self.repo, review, report), range(2)))
             self.assertEqual(sorted(row.round for row in reports), [3, 4])
@@ -144,6 +162,85 @@ class OccBranchReviewExam(OccTestBase):
             self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
         self.assertFalse(review.sandbox_cwd.exists())
         self.assertEqual(status(), "UNREVIEWED")
+
+    def _reviewed_branch(self, *, aligned=True):
+        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        engine.branch_configure(self.repo, "delivery", BranchContract(goal="Review", agy_session_dir=str(self.root)))
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
+        (child / "base.txt").write_text("child\n", encoding="utf-8")
+        command(child, "commit", "-am", "Change child")
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            self.assertFalse(review.zero_overlap_eligible)
+            record = engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": aligned})
+        return engine, child, record
+
+    def test_clean_sync_merge_can_archive_a_gate_only_refresh(self):
+        engine, child, first = self._reviewed_branch()
+        self.assertFalse(first.gate_only_refresh)
+        _, state = _git.repository(self.repo)
+        snapshot_path = _delivery._instance_path(state, "refs/heads/feat/delivery")
+        snapshot_data = json.loads(snapshot_path.read_bytes())
+        del snapshot_data["reviews"][0]["gate_only_refresh"]
+        write_json(snapshot_path, snapshot_data)
+        (self.repo / "src/protected.txt").write_text("main\n", encoding="utf-8")
+        command(self.repo, "commit", "-am", "Advance main")
+        command(child, "merge", "--no-edit", "main")
+        report = {"verdict": "PASS", "intent_aligned": True}
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            self.assertTrue(review.zero_overlap_eligible)
+            self.assertEqual(review.last_passed_round, first.round)
+            self.assertFalse(review.base_refresh_only)
+            record = engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True)
+            self.assertEqual((record.reviewed_sha, record.main_base_sha), (_git.head(child), _git.head(self.repo)))
+            self.assertTrue(record.gate_only_refresh)
+            with self.assertRaises(BbxError) as stale:
+                engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True)
+            self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
+        [branch] = engine.status(self.repo)["branches"]
+        self.assertEqual(branch["review_status"], "FRESH")
+        self.assertIs(branch["latest_review"]["gate_only_refresh"], True)
+
+    def test_sync_merge_with_manual_edit_is_ineligible(self):
+        engine, child, _ = self._reviewed_branch()
+        command(self.repo, "commit", "--allow-empty", "-m", "Advance main")
+        command(child, "merge", "--no-commit", "main")
+        (child / "src/protected.txt").write_text("extra edit\n", encoding="utf-8")
+        command(child, "commit", "-am", "Sync main and edit")
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            self.assertFalse(review.zero_overlap_eligible)
+
+    def test_base_refresh_rejects_overlap_with_source_of_rename(self):
+        engine, _, _ = self._reviewed_branch()
+        command(self.repo, "mv", "base.txt", "new\nbase.txt")
+        command(self.repo, "commit", "-m", "Rename on main")
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            self.assertTrue(review.base_refresh_only)
+            self.assertFalse(review.zero_overlap_eligible)
+
+    def test_gate_only_refresh_requires_latest_aligned_pass_on_current_contract(self):
+        engine, _, _ = self._reviewed_branch(aligned=False)
+        command(self.repo, "commit", "--allow-empty", "-m", "Advance main")
+        report = {"verdict": "PASS", "intent_aligned": True}
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            self.assertFalse(review.zero_overlap_eligible)
+            with self.assertRaises(BbxError):
+                engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True)
+            engine.commit_branch_review(self.repo, review, report)
+        command(self.repo, "commit", "--allow-empty", "-m", "Advance main again")
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            self.assertTrue(review.zero_overlap_eligible)
+            engine.commit_branch_review(self.repo, review, {**report, "verdict": "ISSUES_FOUND"})
+            with self.assertRaises(BbxError) as stale:
+                engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True)
+            self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
+        command(self.repo, "commit", "--allow-empty", "-m", "Advance main after issues")
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            self.assertFalse(review.zero_overlap_eligible)
+            engine.commit_branch_review(self.repo, review, report)
+        command(self.repo, "commit", "--allow-empty", "-m", "Advance main after pass")
+        engine.branch_configure(self.repo, "delivery", BranchContract(goal="New objective"))
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            self.assertFalse(review.zero_overlap_eligible)
 
     def test_registered_branches_sharing_a_verified_sha_have_independent_receipts(self):
         engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))

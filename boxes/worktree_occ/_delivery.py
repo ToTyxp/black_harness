@@ -156,6 +156,28 @@ def review_status(repo, snapshot, head_sha, main_base_sha):
     return "FRESH"
 
 
+def _is_zero_overlap_merge_eligible(repo, last, snapshot, head_sha, main_base_sha):
+    if (last is None or last.verdict != "PASS" or last.intent_aligned is not True
+            or last.contract_version != snapshot.contract_version):
+        return False
+    if last.main_base_sha == main_base_sha or not g.ancestor(repo, last.main_base_sha, main_base_sha):
+        return False
+    if head_sha != last.reviewed_sha:
+        parents = g.line(repo, "rev-list", "--parents", "-n", "1", head_sha).split()
+        if parents != [head_sha, last.reviewed_sha, main_base_sha]:
+            return False
+        merged = g.git(repo, "merge-tree", "--write-tree", "--no-messages",
+                       last.reviewed_sha, main_base_sha, check=False)
+        if merged.returncode or merged.stdout != g.output(repo, "rev-parse", f"{head_sha}^{{tree}}"):
+            return False
+
+    # Treat a rename as a deletion and an addition so both paths enter the comparison.
+    diff = ("diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z")
+    branch_files = g.output(repo, *diff, f"{last.main_base_sha}...{last.reviewed_sha}", "--").split(b"\0")[:-1]
+    main_files = g.output(repo, *diff, f"{last.main_base_sha}..{main_base_sha}", "--").split(b"\0")[:-1]
+    return set(branch_files).isdisjoint(main_files)
+
+
 @contextmanager
 def open_branch_review(repo, state, target):
     with branch_policy(repo, state, target):
@@ -177,10 +199,12 @@ def open_branch_review(repo, state, target):
                              and last.main_base_sha != main_base_sha)
     with cow_sandbox_at(child_wt, head_sha, main_base_sha) as checkout:
         diff_stat = g.line(checkout, "diff", "--no-ext-diff", "--shortstat", f"{main_base_sha}...{head_sha}").strip()
+        eligible = _is_zero_overlap_merge_eligible(checkout, last, snapshot, head_sha, main_base_sha)
         yield BranchReviewSnapshot(
             target.removeprefix("refs/heads/"), target, child_wt, checkout, snapshot.instance_id,
             snapshot.contract_version, snapshot.contract, head_sha, main_base_sha, diff_stat,
-            last.out_path if last else None, base_refresh_only,
+            last.out_path if last else None, base_refresh_only, zero_overlap_eligible=eligible,
+            last_passed_round=last.round if eligible else None,
         )
 
 
@@ -198,16 +222,22 @@ def _discard_review_staging(archive, *, committed):
         sync_directory(archive.parent)
 
 
-def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, validate_output):
+def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, validate_output,
+                         gate_only_refresh=False):
     if not isinstance(report, Mapping):
         raise BbxError("review", "INVALID_REVIEW_REPORT", "Expected a JSON object")
     report = dict(report)
     verdict, aligned = report.get("verdict"), report.get("intent_aligned")
     if verdict not in ("PASS", "ISSUES_FOUND") or not isinstance(aligned, bool):
         raise BbxError("review", "INVALID_REVIEW_REPORT", "Expected verdict and boolean intent_aligned")
+    if gate_only_refresh and (not review.zero_overlap_eligible or verdict != "PASS" or not aligned):
+        raise BbxError("review", "INVALID_REVIEW_REPORT", "Gate-only refresh requires an eligible, aligned PASS")
     with branch_policy(repo, state, review.target_ref):
         snapshot = load_branch_snapshot(state, review.target_ref)
         if snapshot is None or snapshot.instance_id != review.instance_id or snapshot.merged_verified_sha:
+            raise BbxError("review", "BRANCH_REVIEW_CAS_FAILED", review.target_ref)
+        if gate_only_refresh and (snapshot.contract_version != review.contract_version or not snapshot.reviews
+                                  or snapshot.reviews[-1].round != review.last_passed_round):
             raise BbxError("review", "BRANCH_REVIEW_CAS_FAILED", review.target_ref)
         number = len(snapshot.reviews) + 1
         session = review.contract.agy_session_dir or agy_session_dir
@@ -225,7 +255,7 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
                 validate_output(out, False)
         record = BranchReviewRecord(
             number, review.contract_version, review.head_sha, review.main_base_sha, review.diff_stat,
-            str(archive), verdict, aligned, review.base_refresh_only,
+            str(archive), verdict, aligned, review.base_refresh_only, gate_only_refresh=gate_only_refresh,
         )
         directory(root, create=True)
         directory(archive_dir.parent, create=True)
