@@ -105,7 +105,7 @@ def _git(root, *args):
     result = subprocess.run(
         ["git", "--no-optional-locks", "--no-replace-objects", "-C", str(root), *args],
         capture_output=True,
-        env={**os.environ, "GIT_GRAFT_FILE": ""},
+        env={**os.environ, "GIT_GRAFT_FILE": "", "LC_ALL": "C"},
     )
     if result.returncode:
         raise ValueError(os.fsdecode(result.stderr).strip() or f"git {args[0]} failed")
@@ -238,6 +238,14 @@ def route_changes(root, base_sha=None):
                 removed.add(path)
 
     try:
+        if base is None and not os.path.lexists(root / ".git"):
+            try:
+                _git(root, "rev-parse", "--git-dir")
+            except ValueError as exc:
+                if not str(exc).startswith("fatal: not a git repository"):
+                    raise
+                return Route("release-full", "", (), False, "no Git metadata for history verification")
+
         head = _commit(root, "HEAD")
         if base is None:
             base, first_parent, main_error = _comparison_base(root, head)

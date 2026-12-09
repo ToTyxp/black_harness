@@ -1,4 +1,4 @@
-"""Exercise affected test routing against small local Git histories."""
+"""Exercise affected test routing in small Git repositories and exported snapshots."""
 
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
@@ -172,6 +172,11 @@ class RoutingTests(unittest.TestCase):
         explicit = router.route_changes(self.root, self.base)
         self.assertEqual((explicit.tier, explicit.paths), ("docs-only", ()))
 
+    def test_corrupt_git_metadata_does_not_use_snapshot_fallback(self):
+        self.write(".git/HEAD", "invalid HEAD\n")
+        with self.assertRaisesRegex(ValueError, "history verification failed: no usable historical base"):
+            router.route_changes(self.root)
+
     def test_missing_main_uses_history_for_committed_archive_edit(self):
         archive = ".agents/notes/archived/a.md"
         self.write(archive)
@@ -237,6 +242,32 @@ class RoutingTests(unittest.TestCase):
 
 
 class RouteExecutionTests(unittest.TestCase):
+    def test_snapshot_without_git_runs_all_tests_without_history(self):
+        with tempfile.TemporaryDirectory() as snapshot:
+            root = Path(snapshot)
+            output = StringIO()
+            with patch.object(router, "ROOT", root), redirect_stdout(output):
+                self.assertEqual(router.main(["--dry-run"]), 0)
+            result = json.loads(output.getvalue())
+            self.assertEqual(result["tier"], "release-full")
+            self.assertEqual(result["base_sha"], "")
+            self.assertFalse(result["history"])
+            self.assertIn("no Git metadata", result["reason"])
+
+            route = router.route_changes(root)
+            with patch.object(router.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                self.assertEqual(router.run_route(root, route), 0)
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0][2:], [
+                    "scripts/run_tests_parallel.py", "tests/contracts", "tests/assembly",
+                ])
+
+    def test_snapshot_with_explicit_base_requires_git(self):
+        with tempfile.TemporaryDirectory() as snapshot:
+            with self.assertRaisesRegex(ValueError, "invalid --base-sha"):
+                router.route_changes(Path(snapshot), "a" * 40)
+
     def test_dispatches_each_tier_with_correct_runner_arguments(self):
         modules = ("tests.contracts.test_codex_runner",)
         cases = (
