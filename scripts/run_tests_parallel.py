@@ -20,7 +20,13 @@ def _modules(directory):
         subdirs[:] = [name for name in subdirs if (path / name / "__init__.py").is_file()]
         for name in files:
             if fnmatchcase(name, "test_*.py") and name[:-3].isidentifier():
-                yield ".".join((path / name).relative_to(ROOT).with_suffix("").parts)
+                test_file = path / name
+                module = ".".join(test_file.relative_to(ROOT).with_suffix("").parts)
+                try:
+                    size = test_file.stat().st_size
+                except OSError:
+                    size = 0
+                yield module, size
 
 
 def _run(module):
@@ -35,7 +41,7 @@ def _run(module):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directories", nargs="+", type=Path)
-    modules = set()
+    modules = {}
     for directory in parser.parse_args().directories:
         directory = directory.resolve()
         if not directory.is_relative_to(ROOT) or not directory.is_dir():
@@ -44,9 +50,11 @@ def main():
     if not modules:
         parser.error("no test modules found")
 
+    # Use source size as a rough estimate so heavier modules enter the queue first.
+    ordered = sorted(modules, key=lambda module: (-modules[module], module))
     failures = 0
     with ProcessPoolExecutor(max_workers=min(len(modules), os.cpu_count() or 1)) as pool:
-        pending = {pool.submit(_run, module): module for module in sorted(modules)}
+        pending = {pool.submit(_run, module): module for module in ordered}
         for future in as_completed(pending):
             code, output, elapsed = future.result()
             status = "FAIL" if code else "PASS"
