@@ -72,9 +72,9 @@ def _run(target, extra_env):
     return result.returncode, result.stdout, perf_counter() - start
 
 
-def _run_tasks(tasks, extra_env, granularity):
+def _run_tasks(tasks, extra_env, granularity, max_workers):
     failures = 0
-    with ProcessPoolExecutor(max_workers=min(len(tasks), os.cpu_count() or 1)) as pool:
+    with ProcessPoolExecutor(max_workers=min(len(tasks), max_workers)) as pool:
         pending = {pool.submit(_run, task, extra_env): task for task in tasks}
         for future in as_completed(pending):
             code, output, elapsed = future.result()
@@ -94,8 +94,13 @@ def main():
     parser.add_argument("--granularity", choices=("class", "module"), default="class")
     parser.add_argument("--exclude-modules", action="append", default=[],
                         help="module names or file paths to skip, optionally comma-separated")
+    # Tests spawn subprocesses, so one worker per CPU can starve timeout-sensitive tests.
+    parser.add_argument("--max-workers", type=int, default=min(4, os.cpu_count() or 1),
+                        help="maximum concurrent test tasks (default: up to 4 CPUs)")
     parser.add_argument("targets", nargs="+")
     args = parser.parse_intermixed_args()
+    if args.max_workers < 1:
+        parser.error("--max-workers must be a positive integer")
 
     excluded = {name.strip() for values in args.exclude_modules for name in values.split(",")}
     modules = {}
@@ -118,8 +123,9 @@ def main():
         from tests.assembly._assembly_test_base import SHARED_RELEASE_DIR_ENV, release_snapshot
 
         with release_snapshot() as snapshot:
-            return _run_tasks(tasks, {SHARED_RELEASE_DIR_ENV: str(snapshot)}, args.granularity)
-    return _run_tasks(tasks, {}, args.granularity)
+            return _run_tasks(tasks, {SHARED_RELEASE_DIR_ENV: str(snapshot)}, args.granularity,
+                              args.max_workers)
+    return _run_tasks(tasks, {}, args.granularity, args.max_workers)
 
 
 if __name__ == "__main__":
