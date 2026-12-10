@@ -14,8 +14,12 @@ import stat
 import tempfile
 import tomllib
 
-from contracts.runner_contract import DEFAULT_SERVICE_TIER_PREFERENCE, VALID_REASONING_EFFORTS
+from contracts.runner_contract import VALID_REASONING_EFFORTS
 from vocab.errors import BbxError
+
+
+from ._defaults import PROXY_CONNECT_TIMEOUT_SEC
+from .model_tiers import PREFERRED_TIER, model_tiers
 
 
 ProxyCheck = Callable[[str, int, int], None]
@@ -86,7 +90,7 @@ def proxy_preflight(check: ProxyCheck | None = None) -> dict[str, str]:
     host = str(address)
     try:
         checker = _check_proxy if check is None else check
-        checker(host, port, 1)
+        checker(host, port, PROXY_CONNECT_TIMEOUT_SEC)
     except OSError as exc:
         raise BbxError("preflight", "proxy_port_unreachable", str(exc), exit_code=75) from exc
 
@@ -197,20 +201,17 @@ def models_cache_supports_preferred_tier(
     model: str | None = None,
     preferred: str | None = None,
 ) -> bool:
-    """Return whether an existing Codex models_cache.json confirms the preferred top speed tier."""
-    target_tier = (preferred if preferred is not None else (
-        DEFAULT_SERVICE_TIER_PREFERENCE[0] if DEFAULT_SERVICE_TIER_PREFERENCE else ""
-    )).strip().lower()
+    """Return whether the native cache confirms the preferred speed tier for the target model."""
+    target_tier = (PREFERRED_TIER if preferred is None else preferred).strip().lower()
     if not target_tier or not cache_path.is_file():
         return False
     try:
         raw = json.loads(cache_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
+    except (OSError, ValueError):
         return False
     models = raw.get("models") if isinstance(raw, dict) else None
-    if not isinstance(models, list) or not models:
+    if not isinstance(models, list):
         return False
-    matched = False
     for entry in models:
         if not isinstance(entry, dict):
             continue
@@ -219,29 +220,9 @@ def models_cache_supports_preferred_tier(
             for key in ("slug", "id", "model")
             if isinstance(value := entry.get(key), str) and value.strip()
         }
-        if model and model not in names:
-            continue
-        matched = True
-        tiers: set[str] = set()
-        for key in ("additional_speed_tiers", "additionalSpeedTiers"):
-            values = entry.get(key)
-            if isinstance(values, list):
-                tiers.update(v.strip().lower() for v in values if isinstance(v, str) and v.strip())
-        for key in ("service_tiers", "serviceTiers"):
-            values = entry.get(key)
-            if isinstance(values, list):
-                tiers.update(
-                    tid.strip().lower()
-                    for item in values
-                    if isinstance(item, dict) and isinstance(tid := item.get("id"), str) and tid.strip()
-                )
-        for key in ("default_service_tier", "defaultServiceTier"):
-            value = entry.get(key)
-            if isinstance(value, str) and value.strip():
-                tiers.add(value.strip().lower())
-        if target_tier in tiers:
+        if (not model or model in names) and target_tier in model_tiers(entry, cached=True):
             return True
-    return False if matched or model else False
+    return False
 
 
 def _prune_degraded_models_cache(home: Path, model: str | None) -> None:
