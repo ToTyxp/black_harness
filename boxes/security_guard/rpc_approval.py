@@ -11,6 +11,7 @@ import shlex
 from contracts.guard_contract import RpcApprovalDecision, RpcApprovalRequest
 
 from .command_policy import inspect_shell
+from .defaults import APPROVAL_POLICY_MAX_BYTES
 from .policy import ProtectedPaths, absolute, contained, path_forms, worker_readonly_paths, worker_seatbelt_denied_paths
 from .shell_guard import SHELL_EVAL, SHELLS, split_commands
 
@@ -99,8 +100,8 @@ def _custom_roots(config: Path | None, checkout: str, home: Path) -> set[str]:
     except FileNotFoundError:
         return set()
     with os.fdopen(fd, "rb") as stream:
-        raw = stream.read(1024 * 1024 + 1)
-    if len(raw) > 1024 * 1024:
+        raw = stream.read(APPROVAL_POLICY_MAX_BYTES + 1)
+    if len(raw) > APPROVAL_POLICY_MAX_BYTES:
         raise ValueError("RPC approval policy is too large")
     settings = _mapping(json.loads(raw))
     return {form for path in _list(settings.get("deny_roots", [])) for form in path_forms(absolute(path, checkout, home))}
