@@ -674,7 +674,7 @@ class CoordinatorBbxTests(_SecurityGuardTestCase):
     def test_coordinator_cli_supports_the_consolidated_commands(self):
         repo = str(self.repo)
         for args in (
-            ("work", repo, "--branch", "feat/topic", "--slices", "[]", "--max-attempts", "2", "--head-start-sec", "1.5"),
+            ("work", repo, "--branch", "feat/topic", "--slices", "[]", "--max-attempts", "2"),
             ("status", "--pool", "--probe"),
             ("gc", repo),
             ("reverify", repo, "run-1", "security", "--auto-stage"),

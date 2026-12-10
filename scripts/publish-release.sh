@@ -71,8 +71,11 @@ def _restore_host_state(prev: dict[str, Any], releases_dir: Path, plugins_dir: P
             link.unlink(missing_ok=True)
 
 
-def _check_target_config_dir(snap_dir: Path, cfg_dir: Path) -> None:
-    # Import the target resolver in a fresh process with the caller's environment and cwd.
+def _check_snapshot_config_dir(snap_dir: Path, cfg_dir: Path, *, label: str) -> None:
+    runtime_dir = snap_dir / "bbx-runtime"
+    if not (runtime_dir / "assembly/container.py").is_file():
+        raise RuntimeError(f"{label} snapshot is missing its config resolver: {runtime_dir}")
+    # Import the snapshot resolver in a fresh process with the caller's environment and cwd.
     proc = subprocess.run(
         [
             sys.executable, "-B", "-c",
@@ -80,14 +83,14 @@ def _check_target_config_dir(snap_dir: Path, cfg_dir: Path) -> None:
             "sys.path.insert(0, sys.argv[1])\n"
             "from assembly.container import resolve_config_dir\n"
             "print(json.dumps(str(resolve_config_dir())))\n",
-            str(snap_dir / "bbx-runtime"),
+            str(runtime_dir),
         ],
         text=True, stdout=subprocess.PIPE, check=True, timeout=15,
     )
-    target_cfg_dir = Path(json.loads(proc.stdout))
-    if target_cfg_dir != cfg_dir:
+    snapshot_cfg_dir = Path(json.loads(proc.stdout))
+    if snapshot_cfg_dir != cfg_dir:
         raise RuntimeError(
-            f"Target snapshot resolves its Codex pool directory to {str(target_cfg_dir)!r}, "
+            f"{label} snapshot resolves its Codex pool directory to {str(snapshot_cfg_dir)!r}, "
             f"but the publisher selected {str(cfg_dir)!r}. "
             "Set BBX_CONFIG_DIR and CODEX_BLACKBOX_CONFIG_DIR to the same directory as the publisher."
         )
@@ -163,6 +166,7 @@ def main(argv: list[str]) -> int:
     releases_dir = _canon_dir(args.releases_dir)
     plugins_dir = _canon_dir(args.plugins_dir)
     cfg_dir = Path(args.config_dir).expanduser().resolve()
+    current_link = releases_dir / "current"
 
     mode = "rollback_v10" if args.rollback else "publish"
     target_sha = args.rollback or args.target_sha
@@ -197,12 +201,13 @@ def main(argv: list[str]) -> int:
             oid = str(parse_commit_oid(target_sha, phase="rollback"))
             snap_dir = releases_dir / oid
             validate_release_snapshot(snap_dir)
-        _check_target_config_dir(snap_dir, cfg_dir)
+        _check_snapshot_config_dir(snap_dir, cfg_dir, label="Target")
+        if current_link.is_symlink():
+            _check_snapshot_config_dir(current_link.resolve(), cfg_dir, label="Current")
     except Exception as exc:
         print(f"Release preparation failed: {exc}", file=sys.stderr)
         return 1
 
-    current_link = releases_dir / "current"
     prev_state = _capture_host_state(releases_dir, plugins_dir)
 
     def _swap_pointers() -> None:

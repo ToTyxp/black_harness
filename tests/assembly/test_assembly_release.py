@@ -133,7 +133,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         branch = "feat/parallel-smoke"
         code, work = self._run_bbx(
             "work", str(repo), "--branch", branch,
-            "--slices", "-", "--protect", '["README.md", "README.md"]', "--head-start-sec", "0",
+            "--slices", "-", "--protect", '["README.md", "README.md"]',
             stdin=json.dumps(slices, ensure_ascii=False),
         )
         self.assertEqual(code, 0, work.get("failed_slices") or work.get("error"))

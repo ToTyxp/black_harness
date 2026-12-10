@@ -107,18 +107,49 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         self.assertEqual(json.loads(result.stdout)["mode"], "rollback_v10")
         self.assertEqual(os.readlink(rel_dir / "current"), str(rel_dir / sha_1))
 
-    def test_rollback_preserves_custom_pool_in_pre_rename_mcp_snapshot(self) -> None:
-        rel_dir = self.publish_root / "releases"
+    def _build_pre_rename_snapshot(self, rel_dir: Path) -> Path:
         pre_rename_sha = "864d3b2d46d8529e7844b66b6d21247c19cffb6c"
         source = REPO_ROOT
         if git(source, "cat-file", "-e", f"{pre_rename_sha}^{{commit}}", check=False).returncode:
             source, pre_rename_sha = self.release_repo, self.legacy_release
-        legacy_snapshot = build_release_snapshot(source, rel_dir, pre_rename_sha, from_git=True)
+        return build_release_snapshot(source, rel_dir, pre_rename_sha, from_git=True)
+
+    def test_publish_checks_current_pre_rename_snapshot_pool(self) -> None:
+        rel_dir = self.publish_root / "releases"
+        legacy_snapshot = self._build_pre_rename_snapshot(rel_dir)
+        current = rel_dir / "current"
+        current.symlink_to(legacy_snapshot.name, target_is_directory=True)
+        runtime = self.publish_plugins / "bbx-runtime"
+        runtime.symlink_to(current / runtime.name, target_is_directory=True)
+
+        legacy_env = {"CODEX_BLACKBOX_CONFIG_DIR": str(self.publish_cfg)}
+        publish_args = ("--target-sha", self.first_release)
+        default_launch_lock = self.home / ".config/bbx-runtime/.pool-launch.lock"
+        rejected = self._run_publisher(
+            rel_dir, *publish_args, extra_env={**legacy_env, "BBX_CONFIG_DIR": ""}, check=False,
+        )
+        self.assertEqual(rejected.returncode, 1, rejected.stderr)
+        self.assertIn("Current snapshot resolves its Codex pool directory", rejected.stderr)
+        self.assertIn("Set BBX_CONFIG_DIR and CODEX_BLACKBOX_CONFIG_DIR", rejected.stderr)
+        self.assertEqual(os.readlink(current), legacy_snapshot.name)
+        self.assertEqual(os.readlink(runtime), str(current / runtime.name))
+        self.assertFalse(default_launch_lock.exists())
+        self.assertFalse((self.publish_cfg / ".pool-launch.lock").exists())
+
+        published = self._run_publisher(rel_dir, *publish_args, extra_env=legacy_env)
+        self.assertTrue(json.loads(published.stdout)["ok"])
+        self.assertEqual(os.readlink(current), str(rel_dir / self.first_release))
+        self.assertTrue((self.publish_cfg / ".pool-launch.lock").is_file())
+        self.assertFalse(default_launch_lock.exists())
+
+    def test_rollback_preserves_custom_pool_in_pre_rename_mcp_snapshot(self) -> None:
+        rel_dir = self.publish_root / "releases"
+        legacy_snapshot = self._build_pre_rename_snapshot(rel_dir)
         self._run_publisher(rel_dir, "--target-sha", self.first_release)
 
         current = rel_dir / "current"
         custom_cfg = self.publish_root / "rollback-cfg"
-        rollback_args = ("--rollback", pre_rename_sha)
+        rollback_args = ("--rollback", legacy_snapshot.name)
         new_env = {"BBX_CONFIG_DIR": str(custom_cfg)}
         for legacy_cfg in ("", str(self.publish_root / "stale-legacy-cfg")):
             with self.subTest(legacy_cfg=legacy_cfg):
