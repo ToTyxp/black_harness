@@ -1,0 +1,206 @@
+"""Declarative BBX commands and their argparse grammar."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
+
+
+@dataclass(frozen=True)
+class OptionSpec:
+    flag: str
+    dest: Optional[str] = None
+    takes_value: bool = True
+    required: bool = False
+    default: Any = None
+    file_operand: bool = False
+    mutex_group: Optional[str] = None
+    choices: Tuple[str, ...] = ()
+    mcp_exposed: bool = True
+
+
+@dataclass(frozen=True)
+class SubcommandSpec:
+    name: str
+    repo: bool = True
+    positionals: Tuple[Tuple[str, bool], ...] = ()
+    options: Tuple[OptionSpec, ...] = ()
+
+
+BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
+    "branch": SubcommandSpec(
+        "branch",
+        options=(
+            OptionSpec("--branch", required=True),
+            OptionSpec("--plan", file_operand=True),
+            OptionSpec("--goal"),
+            OptionSpec("--gate", required=True),
+            OptionSpec("--protect"),
+            OptionSpec("--agy-session"),
+            OptionSpec("--reset", takes_value=False),
+        ),
+    ),
+    "work": SubcommandSpec(
+        "work",
+        options=(
+            OptionSpec("--branch", required=True),
+            OptionSpec("--intent"),
+            OptionSpec("--slices", mutex_group="work_mode"),
+            OptionSpec("--slices-file", file_operand=True, mutex_group="work_mode", mcp_exposed=False),
+            OptionSpec("--goal", mcp_exposed=False),
+            OptionSpec("--verify-cmd"),
+            OptionSpec("--allow"),
+            OptionSpec("--protect"),
+            OptionSpec("--context-refs"),
+            OptionSpec("--plan", file_operand=True),
+            OptionSpec("--prior-review", file_operand=True),
+            OptionSpec("--agy-session"),
+            OptionSpec("--model"),
+            OptionSpec("--effort"),
+            OptionSpec("--max-attempts", dest="max_attempts", mcp_exposed=False),
+            OptionSpec("--head-start-sec", dest="head_start_sec", mcp_exposed=False),
+            OptionSpec("--run-id", mcp_exposed=False),
+        ),
+    ),
+    "review": SubcommandSpec(
+        "review",
+        options=(
+            OptionSpec("--branch", required=True),
+            OptionSpec("--focus"),
+            OptionSpec("--multi-agent", takes_value=False),
+            OptionSpec("--gate"),
+            OptionSpec("--plan", file_operand=True),
+            OptionSpec("--prior-review", file_operand=True),
+            OptionSpec("--protect"),
+            OptionSpec("--out", file_operand=True),
+            OptionSpec("--agy-session"),
+            OptionSpec("--effort"),
+            OptionSpec("--model"),
+        ),
+    ),
+    "exec": SubcommandSpec(
+        "exec",
+        options=(
+            OptionSpec("--prompt", file_operand=True, mutex_group="prompt"),
+            OptionSpec("--prompt-text", mutex_group="prompt"),
+            OptionSpec("--instructions", file_operand=True),
+            OptionSpec("--schema", file_operand=True),
+            OptionSpec("--out", file_operand=True),
+            OptionSpec("--sandbox", default="readonly", choices=("readonly", "cow")),
+            OptionSpec("--effort"),
+            OptionSpec("--model"),
+            OptionSpec("--session"),
+            OptionSpec("--agy-session"),
+            OptionSpec("--multi-agent", dest="multi_agent", takes_value=False),
+        ),
+    ),
+    "merge-main": SubcommandSpec(
+        "merge-main",
+        positionals=(("branch", True), ("verified_sha", True)),
+        options=(OptionSpec("--cleanup", takes_value=False),),
+    ),
+    "status": SubcommandSpec(
+        "status",
+        repo=False,
+        positionals=(("repo", False), ("run_id", False), ("slice_id", False)),
+        options=(
+            OptionSpec("--pool", takes_value=False),
+            OptionSpec("--probe", takes_value=False),
+            OptionSpec("--stats", takes_value=False),
+        ),
+    ),
+    "run": SubcommandSpec(
+        "run",
+        positionals=(("run_id", True), ("slice_id", True)),
+        options=(
+            OptionSpec("--model"),
+            OptionSpec("--effort"),
+            OptionSpec("--auto-stage", takes_value=False),
+            OptionSpec("--continue", dest="continue_turn", takes_value=False),
+            OptionSpec("--note", default=""),
+            OptionSpec("--findings"),
+            OptionSpec("--expect-round"),
+            OptionSpec("--max-attempts", dest="max_attempts"),
+            OptionSpec("--fresh-session", dest="fresh_session", takes_value=False),
+            OptionSpec("--rebase-target", dest="rebase_target", takes_value=False),
+        ),
+    ),
+    "reverify": SubcommandSpec(
+        "reverify",
+        positionals=(("run_id", True), ("slice_id", True)),
+        options=(
+            OptionSpec("--auto-stage", takes_value=False),
+            OptionSpec("--expect-round"),
+            OptionSpec("--note", default=""),
+        ),
+    ),
+    "update-spec": SubcommandSpec(
+        "update-spec",
+        positionals=(("run_id", True), ("slice_id", True)),
+        options=(OptionSpec("--patch", required=True),),
+    ),
+    "recast": SubcommandSpec(
+        "recast",
+        positionals=(("run_id", True), ("slice_id", True)),
+        options=(OptionSpec("--reason", default=""),),
+    ),
+    "land-batch": SubcommandSpec(
+        "land-batch",
+        positionals=(("run_id", True),),
+        options=(
+            OptionSpec("--cleanup", takes_value=False),
+            OptionSpec("--handoff", dest="handoff", takes_value=False),
+        ),
+    ),
+    "gc": SubcommandSpec("gc", options=(OptionSpec("--apply", takes_value=False),)),
+}
+
+
+def is_bbx_help_argv(argv: Sequence[str]) -> bool:
+    """Recognize top-level help or help for a known BBX subcommand."""
+    return (
+        len(argv) == 2 and argv[1] in ("-h", "--help")
+        or len(argv) == 3 and argv[1] in BBX_SUBCOMMANDS and argv[2] in ("-h", "--help")
+    )
+
+
+def _positional_specs(spec: SubcommandSpec) -> Tuple[Tuple[str, bool], ...]:
+    return (("repo", True), *spec.positionals) if spec.repo else spec.positionals
+
+
+def build_bbx_parser(
+    parser_cls: Any, handlers: Mapping[str, Callable[..., Any]], *, description: str, resolve_repo: bool = True
+) -> Any:
+    """Build the BBX parser. Defer path resolution when using decode_bbx_namespace."""
+    parser = parser_cls(description=description, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, spec in BBX_SUBCOMMANDS.items():
+        child = commands.add_parser(name, allow_abbrev=False)
+        child.set_defaults(handler=handlers[name])
+        for pos_name, required in _positional_specs(spec):
+            kwargs: Dict[str, Any] = {} if required else {"nargs": "?"}
+            if pos_name == "repo" and resolve_repo:
+                kwargs["type"] = lambda value: Path(value).expanduser().resolve()
+            child.add_argument(pos_name, **kwargs)
+        groups: Dict[str, Any] = {}
+        for opt in spec.options:
+            target = child
+            if opt.mutex_group:
+                if opt.mutex_group not in groups:
+                    groups[opt.mutex_group] = child.add_mutually_exclusive_group(required=opt.mutex_group == "prompt")
+                target = groups[opt.mutex_group]
+            kwargs: Dict[str, Any] = {}
+            if opt.dest:
+                kwargs["dest"] = opt.dest
+            if opt.takes_value:
+                if opt.required:
+                    kwargs["required"] = True
+                if opt.default is not None:
+                    kwargs["default"] = opt.default
+                if opt.choices:
+                    kwargs["choices"] = opt.choices
+            else:
+                kwargs["action"] = "store_true"
+            target.add_argument(opt.flag, **kwargs)
+    return parser
