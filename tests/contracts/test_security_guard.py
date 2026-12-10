@@ -621,6 +621,12 @@ class SecurityGuardContractTests(unittest.TestCase):
         self.assertEqual((verdict.action, verdict.reason), (
             "deny", "Command writes to a path protected by the branch lock.",
         ))
+        # Match the source in the worktree while retaining the original content in the index.
+        git(self.child, "restore", "--source=main", "--worktree", "--", "docs/guard.md")
+        verdict = self.host(command="git restore --source=main --staged .", login=self.protected_lock)
+        self.assertEqual((verdict.action, verdict.reason), (
+            "deny", "Command writes to a path protected by the branch lock.",
+        ))
         (self.child / "docs/guard.md").unlink()
         for command in ("git add -A", "git restore .", "git reset --hard HEAD"):
             with self.subTest(command=command):
