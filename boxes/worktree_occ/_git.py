@@ -4,6 +4,7 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import subprocess
+from typing import NamedTuple
 
 from vocab import BbxError, WORKTREE_ROOT_PREFIX, parse_commit_oid
 
@@ -21,6 +22,12 @@ IDENTITY_CONFIG = {
     "maintenance.auto": "false",
     "gc.auto": "0",
 }
+
+
+class WorktreeEntry(NamedTuple):
+    path: Path
+    branch: str
+    locked: bool
 
 
 def git_env(extra=None):
@@ -75,15 +82,16 @@ def ancestor(repo, older, newer):
 def worktrees(repo):
     records = output(repo, "worktree", "list", "--porcelain", "-z").split(b"\0\0")
     for record in records:
-        fields = dict(field.split(b" ", 1) for field in record.split(b"\0") if b" " in field)
+        fields = {key: value for key, _, value in (field.partition(b" ") for field in record.split(b"\0"))}
         if b"worktree" in fields:
-            yield Path(os.fsdecode(fields[b"worktree"])).resolve(), os.fsdecode(fields.get(b"branch", b""))
+            yield WorktreeEntry(Path(os.fsdecode(fields[b"worktree"])).resolve(),
+                                os.fsdecode(fields.get(b"branch", b"")), b"locked" in fields)
 
 
 def repository(repo):
     repo = Path(repo).resolve()
     common = Path(line(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
-    primary = next(path for path, _ in worktrees(repo))
+    primary = next(worktrees(repo)).path
     suffix = sha256(os.fsencode(common)).hexdigest()[:16]
     return primary, State(common, primary.parent / f"{WORKTREE_ROOT_PREFIX}{suffix}")
 
@@ -96,7 +104,7 @@ def imported_ref(run_id, slice_id):
     return f"{REF_ROOT}/imported/{run_id}/{slice_id}"
 
 
-def _hidden_tracked(repo):
+def hidden_tracked(repo):
     return (entry[2:] for entry in output(repo, "ls-files", "-v", "-z").split(b"\0")
             if entry.startswith(b"S ") or entry[:1].islower())
 
@@ -138,7 +146,7 @@ def _untrusted_ignored(repo, tip, *, changed=()):
 
 
 def clean(repo, *, expected=None, worker=False):
-    if next(_hidden_tracked(repo), None) is not None or output(repo, "ls-files", "--unmerged", "-z"):
+    if next(hidden_tracked(repo), None) is not None or output(repo, "ls-files", "--unmerged", "-z"):
         return False
     if worker and expected is None:
         expected = head(repo)
@@ -152,7 +160,7 @@ def clean(repo, *, expected=None, worker=False):
 
 def dirty_paths(repo, *, expected=None, worker=False, limit=DIRTY_PATHS_LIMIT):
     tip = head(repo) if expected is None else expected
-    paths = set(_hidden_tracked(repo))
+    paths = set(hidden_tracked(repo))
     for args in ((), ("--cached", tip)):
         changed = output(repo, "diff", "--name-only", "--no-renames", "-z", *_TRACKED_DIFF, *args, "--")
         paths.update(path for path in changed.split(b"\0") if path)
@@ -184,7 +192,7 @@ def advance(repo, ref, old, new, *, verify=(), recovering=False, require_checkou
         raise BbxError("land", "BRANCH_CAS_FAILED", ref)
     if not ancestor(repo, old, new):
         raise BbxError("land", "NON_FAST_FORWARD", ref)
-    checkouts = [path for path, branch in worktrees(repo) if branch == ref]
+    checkouts = [entry.path for entry in worktrees(repo) if entry.branch == ref]
     if len(checkouts) > 1 or (require_checkout and not checkouts):
         raise BbxError("land", "WORKTREE_MISMATCH", ref)
     checkout = checkouts[0] if checkouts else None

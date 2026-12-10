@@ -16,6 +16,7 @@ from vocab import BbxError, CHILD_WORKTREES_DIR, parse_branch_ref, parse_commit_
 
 from . import _git as g, _verify
 from ._clones import chain, changes, check_tree, cow_sandbox_at
+from ._rounds import staged_round
 from ._state import directory, read_json, sync_directory, write_json
 from .hooks.rules import check_changes, fold, matches, scope_patterns
 
@@ -102,26 +103,26 @@ def instance(state, target):
     return snapshot.instance_id if snapshot else None
 
 
-def _child_path(state, target):
+def child_path(state, target):
     key = sha256(os.fsencode(target)).hexdigest()[:16]
     stem = target.rsplit("/", 1)[-1][:48]
     return state.workspace_root / CHILD_WORKTREES_DIR / f"{stem}-{key}"
 
 
 def registered_child(repo, state, target):
-    path = _child_path(state, target)
+    path = child_path(state, target)
     if (path.is_dir() and path.resolve() == path
-            and [current for current, ref in g.worktrees(repo) if ref == target] == [path]):
+            and [entry.path for entry in g.worktrees(repo) if entry.branch == target] == [path]):
         return path
     return None
 
 
 def child(repo, state, target, *, initial_contract=BranchContract()):
     """Open the child while the caller holds branch_policy."""
-    path = _child_path(state, target)
+    path = child_path(state, target)
     short = target.removeprefix("refs/heads/")
     current = g.ref_oid(repo, target)
-    directories = [current_path for current_path, ref in g.worktrees(repo) if ref == target]
+    directories = [entry.path for entry in g.worktrees(repo) if entry.branch == target]
     if directories and (directories != [path] or not path.is_dir() or path.resolve() != path):
         raise BbxError("child", "CHILD_PATH_OCCUPIED", target)
     if directories and current is None:
@@ -373,12 +374,10 @@ def _replay(repo, tip, parent, commit, scope):
 
 
 def _staged_attempt(run, sid):
-    item = run["slices"][sid]
-    round_id = item["staged_round_id"]
-    attempt = next((row for row in item["rounds"] if row["round_id"] == round_id), None)
-    if attempt is None:
-        raise BbxError("land", "STAGED_CHAIN_MISMATCH", sid)
-    return attempt
+    try:
+        return staged_round(run["slices"][sid])
+    except StopIteration as exc:
+        raise BbxError("land", "STAGED_CHAIN_MISMATCH", sid) from exc
 
 
 def _round_chain(repo, run, sid, attempt):
@@ -773,22 +772,16 @@ def _included_pending_merges(repo, state, target):
 
 
 def _clean_child_checkout(repo, state, target, tip):
-    checkouts = []
-    records = g.output(repo, "worktree", "list", "--porcelain", "-z").split(b"\0\0")
-    for record in records:
-        fields = {key: value for key, _, value in (field.partition(b" ") for field in record.split(b"\0"))}
-        if fields.get(b"branch") == os.fsencode(target):
-            path = Path(os.fsdecode(fields[b"worktree"])).resolve()
-            checkouts.append((path, b"locked" in fields))
+    checkouts = [entry for entry in g.worktrees(repo) if entry.branch == target]
     if checkouts:
-        expected = _child_path(state, target)
-        path, locked = checkouts[0]
-        if len(checkouts) == 1 and path == expected and not expected.is_symlink():
-            if locked:
-                raise BbxError("merge", "CHILD_WORKTREE_LOCKED", str(path))
+        expected = child_path(state, target)
+        entry = checkouts[0]
+        if len(checkouts) == 1 and entry.path == expected and not expected.is_symlink():
+            if entry.locked:
+                raise BbxError("merge", "CHILD_WORKTREE_LOCKED", str(entry.path))
             if g.clean(expected, expected=tip):
                 return expected
-        raise BbxError("merge", "DIRTY_CHILD_WORKTREE", str(path))
+        raise BbxError("merge", "DIRTY_CHILD_WORKTREE", str(entry.path))
     return None
 
 
@@ -808,7 +801,7 @@ def _delete_branch_snapshot(state, target):
 
 def collect_branch_snapshots(repo, state, inventory, *, apply):
     def orphaned(target):
-        return g.ref_oid(repo, target) is None and all(ref != target for _, ref in g.worktrees(repo))
+        return g.ref_oid(repo, target) is None and all(entry.branch != target for entry in g.worktrees(repo))
 
     for snapshot in branch_snapshots(state):
         target = snapshot.target_ref
