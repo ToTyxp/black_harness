@@ -23,14 +23,19 @@ from typing import Any, Callable, Iterator
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from assembly._defaults import (
-    MCP_CHILD_TERM_GRACE_SEC, MCP_IO_POLL_SEC, MCP_METADATA_VALUE_BYTES as _METADATA_VALUE_BYTES,
-    MCP_OUTPUT_LIMIT_BYTES as _OUTPUT_LIMIT, MCP_PREVIEW_BYTES as _PREVIEW_BYTES,
-    MCP_SHUTDOWN_GRACE_SEC, RUNS_HOME_SUBDIR,
-)
-from contracts.cli_contract import MCP_CALL_TIMEOUT_SEC as _TIMEOUT_SECONDS
 from contracts.cli_contract import (
-    CLI_CONTRACT_VERSION, build_mcp_tool_schemas, mcp_args_to_cli_argv, subcommand_from_mcp_tool,
+    CLI_CONTRACT_VERSION,
+    MCP_CALL_TIMEOUT_SEC as _TIMEOUT_SECONDS,
+    MCP_CHILD_TERM_GRACE_SEC,
+    MCP_IO_POLL_SEC,
+    MCP_METADATA_VALUE_BYTES as _METADATA_VALUE_BYTES,
+    MCP_OUTPUT_LIMIT_BYTES as _OUTPUT_LIMIT,
+    MCP_PREVIEW_BYTES as _PREVIEW_BYTES,
+    MCP_SHUTDOWN_GRACE_SEC,
+    RUNS_HOME_SUBDIR,
+    build_mcp_tool_schemas,
+    mcp_args_to_cli_argv,
+    subcommand_from_mcp_tool,
 )
 
 _PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")

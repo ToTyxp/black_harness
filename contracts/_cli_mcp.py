@@ -1,4 +1,4 @@
-"""BBX MCP tool schemas, host call normalization, and CLI wire encoding."""
+"""BBX MCP defaults, tool schemas, host call normalization, and CLI wire encoding."""
 
 from __future__ import annotations
 
@@ -22,6 +22,13 @@ MCP_EXPOSED_SUBCOMMANDS = MCP_CORE_SUBCOMMANDS + MCP_RECOVERY_SUBCOMMANDS
 # The host must leave time for the bridge to enforce its own call deadline.
 MCP_CALL_TIMEOUT_SEC = 930
 MCP_HOST_TIMEOUT_SEC = 960
+MCP_SHUTDOWN_GRACE_SEC = 5
+MCP_CHILD_TERM_GRACE_SEC = 0.5
+MCP_IO_POLL_SEC = 0.1
+MCP_OUTPUT_LIMIT_BYTES = 1_048_576
+MCP_PREVIEW_BYTES = 16_384
+MCP_METADATA_VALUE_BYTES = 8_192
+RUNS_HOME_SUBDIR = ".gemini-codex-runs"
 
 _MCP_VERIFY_CMD_DESCRIPTION = (
     "Runs in a clean git-free temporary checkout with no .git directory, no .git/info/exclude, "
