@@ -191,12 +191,23 @@ sys.exit(7 if "--stats" in argv else 0)
             self.assertTrue(result["isError"])
             self.assertEqual(json.loads(result["content"][0]["text"])["exit_code"], 7)
 
+            plan = str(self.root / "plan 'quoted'.md")
+            gate = "make check"
+            session.call("bbx_branch", 6, repo=repo, branch="feat/delivery", plan=plan, gate=gate, reset=True)
+            response = session.receive()
+            self.assertEqual(response["id"], 6)
+            result = response["result"]
+            self.assertFalse(result["isError"], result)
+            self.assertEqual(json.loads(result["content"][0]["text"])["argv"], [
+                "branch", "--branch=feat/delivery", f"--plan={plan}", f"--gate={gate}", "--reset", "--", repo,
+            ])
+
             slices = [
                 {"slice_id": "flat", "intent": "A", "scope": {"allowed": ["a/**"]}},
                 {"slice_id": "inherited", "scope": {"allowed": ["b/**"]}},
             ]
             protect = ["README.md", "docs/**"]
-            session.call("bbx_work", 6, repo=repo, branch="feat/batch", slices=slices, protect=protect)
+            session.call("bbx_work", 7, repo=repo, branch="feat/batch", slices=slices, protect=protect)
             result = session.receive()["result"]
             self.assertFalse(result["isError"], result)
             payload = json.loads(result["content"][0]["text"])
