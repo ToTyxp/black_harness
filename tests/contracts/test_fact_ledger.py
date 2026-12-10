@@ -46,6 +46,14 @@ class FactLedgerTests(unittest.TestCase):
         record = to_outbound_allowlist_record(local)
         self.assertEqual((record["event_id"], record["action"]), (event_id, "work"))
 
+    def test_merge_branch_action_is_preserved_in_storage_and_projection(self):
+        event_id = self.ledger.append_event(FactEventInput("worktree_occ", "merge_branch", 0))
+        (daily,) = self.events.glob("*.jsonl")
+        local = json.loads(daily.read_bytes())
+        self.assertEqual((local["event_id"], local["action"]), (event_id, "merge_branch"))
+        record = to_outbound_allowlist_record(local)
+        self.assertEqual((record["event_id"], record["action"]), (event_id, "merge_branch"))
+
     def test_daily_symlink_is_neither_read_nor_appended(self):
         self.events.mkdir(parents=True)
         target = self.root / "unrelated.jsonl"

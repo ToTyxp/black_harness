@@ -31,11 +31,14 @@ from contracts.cli_contract import (
     validate_bbx_decoded_options,
     validate_bbx_subcommand_options,
 )
+from contracts.guard_contract import BranchWorktreeStatus
 from contracts.runner_contract import DEFAULT_TURN_TIMEOUT_SEC, VALID_REASONING_EFFORTS
 from contracts.worktree_contract import (
-    DEFAULT_BATCH_MAX_ATTEMPTS, VERIFY_TIMEOUT_SEC, SliceSpec, WorktreeOccPort,
+    DEFAULT_BATCH_MAX_ATTEMPTS, VERIFY_TIMEOUT_SEC, BranchContract, BranchInstanceSnapshot,
+    BranchReviewRecord, BranchReviewSnapshot, MergedChildRecord, SliceSpec, WorktreeOccPort,
 )
 from scripts.checks import check_mcp_schemas
+from vocab import BranchRef, CommitOid
 
 
 class CliContractTests(unittest.TestCase):
@@ -44,9 +47,9 @@ class CliContractTests(unittest.TestCase):
         self.parser = build_bbx_parser(ArgumentParser, handlers, description="BBX test")
 
     def test_consolidated_subcommands(self):
-        self.assertEqual(CLI_CONTRACT_VERSION, "10.4")
+        self.assertEqual(CLI_CONTRACT_VERSION, "10.5")
         self.assertEqual(set(BBX_SUBCOMMANDS), {
-            "branch", "work", "review", "exec", "merge-main", "status",
+            "branch", "work", "review", "exec", "merge-main", "merge-branch", "status",
             "run", "reverify", "update-spec", "recast", "land-batch", "gc",
         })
         work = self.parser.parse_args([
@@ -214,6 +217,52 @@ class CliContractTests(unittest.TestCase):
         self.assertIsNone(arguments.arguments["agy_session_dir"])
         self.assertIsNone(SliceSpec("Implement", "pytest").agy_session_dir)
 
+    def test_plan_tree_snapshot_defaults(self):
+        child = BranchRef("refs/heads/feat/tree--child")
+        parent = BranchRef("refs/heads/feat/tree")
+        before = CommitOid("a" * 40)
+        after = CommitOid("b" * 40)
+        repo = Path("/repo")
+        contract = BranchContract()
+        self.assertFalse(BranchContract(base_ref=parent).configured)
+        instance = BranchInstanceSnapshot(child, "instance")
+        review = BranchReviewSnapshot(
+            "feat/tree--child", child, repo, repo, "instance", 1, contract, after, before, "", None, False,
+        )
+        record = BranchReviewRecord(1, 1, after, before, "", "/review.json", "PASS", True)
+        for value in (contract, review, record, BranchWorktreeStatus(repo, True)):
+            self.assertEqual(value.base_ref, "refs/heads/main")
+        self.assertFalse(review.aggregated_children_eligible)
+        self.assertEqual(instance.merged_children, ())
+        self.assertFalse(MergedChildRecord(child, "instance", after, before, after).review_passed)
+        merge = signature(WorktreeOccPort.merge_branch)
+        self.assertFalse(merge.parameters["cleanup"].default)
+        merge.bind(None, repo, child, after, cleanup=True)
+
+    def test_plan_tree_mcp_cli_round_trip(self):
+        branch = "feat/tree--child"
+        branch_args = {"repo": "/repo", "branch": branch, "goal": "Deliver", "gate": "true"}
+        for base in (None, "main", "feat/tree"):
+            args = branch_args if base is None else {**branch_args, "base": base}
+            argv, payload = mcp_args_to_cli_argv("branch", args)
+            self.assertIsNone(payload)
+            self.assertEqual(decode_bbx_namespace(self.parser.parse_args(argv)).base, base)
+
+        sha = "b" * 40
+        merge_args = {"repo": "/repo", "branch": branch, "verified_sha": sha}
+        for extra in ({}, {"cleanup": True}):
+            argv, payload = mcp_args_to_cli_argv("merge-branch", {**merge_args, **extra})
+            self.assertIsNone(payload)
+            parsed = self.parser.parse_args(argv)
+            self.assertEqual((parsed.repo, parsed.branch, parsed.verified_sha), (Path("/repo").resolve(), branch, sha))
+            self.assertEqual(parsed.cleanup, bool(extra))
+            options, positionals = parse_bbx_subcommand_args("merge-branch", argv[1:])
+            self.assertEqual(options, {"--cleanup": ""} if extra else {})
+            self.assertEqual(positionals, ["/repo", branch, sha])
+        with self.assertRaisesRegex(ValueError, "Unknown merge-branch MCP arguments: base"):
+            mcp_args_to_cli_argv("merge-branch", {**merge_args, "base": "feat/tree"})
+        self.assertEqual(subcommand_from_mcp_tool("bbx_merge_branch"), "merge-branch")
+
 
 class McpContractTests(unittest.TestCase):
     def test_bridge_budget_fits_one_serial_round(self):
@@ -235,21 +284,22 @@ class McpContractTests(unittest.TestCase):
         self.assertLess(MCP_SHUTDOWN_GRACE_SEC, host_headroom)
 
     def test_tool_schemas(self):
-        self.assertEqual(MCP_CORE_SUBCOMMANDS, ("branch", "work", "review", "exec", "merge-main", "status"))
+        self.assertEqual(MCP_CORE_SUBCOMMANDS, ("branch", "work", "review", "exec", "merge-main", "merge-branch", "status"))
         self.assertEqual(MCP_RECOVERY_SUBCOMMANDS, ("run", "land-batch", "update-spec", "reverify"))
         tools = json.loads(json.dumps(build_mcp_tool_schemas()))
-        self.assertEqual(len(tools), 10)
+        self.assertEqual(len(tools), 11)
         schemas = {subcommand_from_mcp_tool(tool["name"]): tool["inputSchema"] for tool in tools}
         self.assertEqual(tuple(schemas), MCP_CORE_SUBCOMMANDS + MCP_RECOVERY_SUBCOMMANDS)
         for schema in schemas.values():
             self.assertEqual(schema["type"], "object")
             self.assertLessEqual(set(schema["required"]), set(schema["properties"]))
         for name, required, fields in (
-            ("branch", ["repo", "branch", "gate"], "repo branch plan goal gate protect agy_session reset"),
+            ("branch", ["repo", "branch", "gate"], "repo branch base plan goal gate protect agy_session reset"),
             ("work", ["repo", "branch"], "repo branch verify_cmd slices intent allow protect context_refs plan prior_review agy_session model effort run_id"),
             ("run", ["repo", "run_id", "slice_id"], "repo run_id slice_id model effort auto_stage continue note findings expect_round max_attempts fresh_session rebase_target"),
             ("review", ["repo", "branch"], "repo branch focus multi_agent gate plan prior_review protect out agy_session effort model"),
             ("exec", ["repo"], "repo prompt prompt_text instructions schema out sandbox effort model session agy_session multi_agent"),
+            ("merge-branch", ["repo", "branch", "verified_sha"], "repo branch verified_sha cleanup"),
             ("land-batch", ["repo", "run_id"], "repo run_id handoff"),
         ):
             self.assertFalse(schemas[name]["additionalProperties"])

@@ -68,6 +68,7 @@ class BranchContract:
     goal: str = ""
     gate: str = ""
     agy_session_dir: Optional[str] = None
+    base_ref: str = "refs/heads/main"
 
     @property
     def configured(self) -> bool:
@@ -88,6 +89,17 @@ class BranchReviewRecord:
     gate_only_refresh: bool = False
     frozen_objective_reviewed: bool = False
     plan_sha256: Optional[str] = None
+    base_ref: BranchRef = BranchRef("refs/heads/main")
+
+
+@dataclass(frozen=True)
+class MergedChildRecord:
+    child_ref: BranchRef
+    instance_id: str
+    verified_sha: CommitOid
+    parent_before: CommitOid
+    parent_after: CommitOid
+    review_passed: bool = False
 
 
 @dataclass(frozen=True)
@@ -98,6 +110,7 @@ class BranchInstanceSnapshot:
     contract: BranchContract = BranchContract()
     reviews: Tuple[BranchReviewRecord, ...] = ()
     merged_verified_sha: Optional[CommitOid] = None
+    merged_children: Tuple[MergedChildRecord, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -117,6 +130,8 @@ class BranchReviewSnapshot:
     zero_overlap_eligible: bool = False
     last_passed_round: Optional[int] = None
     last_plan_sha256: Optional[str] = None
+    base_ref: BranchRef = BranchRef("refs/heads/main")
+    aggregated_children_eligible: bool = False
 
 
 class WorktreeOccPort(Protocol):
@@ -222,6 +237,15 @@ class WorktreeOccPort(Protocol):
     ) -> Mapping[str, Any]: ...
 
     def merge_main(
+        self,
+        repo: Path,
+        branch: str,
+        verified_sha: str,
+        *,
+        cleanup: bool = False,
+    ) -> Mapping[str, Any]: ...
+
+    def merge_branch(
         self,
         repo: Path,
         branch: str,

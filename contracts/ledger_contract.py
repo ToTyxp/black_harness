@@ -30,6 +30,7 @@ VALID_ACTIONS = frozenset({
     "run_batch",
     "land_batch",
     "merge_main",
+    "merge_branch",
     "probe",
     "other_tool",
 })

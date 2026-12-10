@@ -16,7 +16,7 @@ from .runner_contract import VALID_REASONING_EFFORTS
 MCP_SERVER_KEY = "bbx"
 MCP_PLUGIN_SERVER_NAMES = frozenset({"bbx", "bbx-runtime_bbx"})
 MCP_TOOL_PREFIX = "bbx_"
-MCP_CORE_SUBCOMMANDS = ("branch", "work", "review", "exec", "merge-main", "status")
+MCP_CORE_SUBCOMMANDS = ("branch", "work", "review", "exec", "merge-main", "merge-branch", "status")
 MCP_RECOVERY_SUBCOMMANDS = ("run", "land-batch", "update-spec", "reverify")
 MCP_EXPOSED_SUBCOMMANDS = MCP_CORE_SUBCOMMANDS + MCP_RECOVERY_SUBCOMMANDS
 # The host must leave time for the bridge to enforce its own call deadline.
@@ -41,7 +41,9 @@ _MCP_TOOL_DESCRIPTIONS = {
     "work": "Run one task or a batch of parallel slices in isolated worktrees, inheriting the branch contract snapshot.",
     "review": "Run an isolated CoW convergence review on a clean delivery branch using the branch contract snapshot.",
     "exec": "Run a model turn with a prompt in a read-only or copy-on-write sandbox.",
-    "merge-main": "Merge a verified delivery branch into main.",
+    "merge-main": "Merge a verified Plan trunk branch into main (requires force_ask).",
+    "merge-branch": "Merge a verified child branch into the feat/* parent frozen in its snapshot "
+                    "(coordinator only, without force_ask).",
     "status": "Inspect a repository, run, slice, or worker pool.",
     "run": "Run or continue a slice.",
     "land-batch": "Land verified slices on the batch delivery branch.",
@@ -55,7 +57,8 @@ _CONTEXT_REFS_DESCRIPTION = (
 _INHERITED_SESSION_DESCRIPTION = "Omit by default (inherited from the branch snapshot or inferred from plan)."
 _MCP_OPTION_DESCRIPTIONS = {
     "branch": {
-        "--branch": _DELIVERY_BRANCH_DESCRIPTION,
+        "--branch": "Plan trunk (feat/<plan>) or child branch (feat/<plan>--<sub*>).",
+        "--base": "Use main or a feat/* parent branch. Omit to use main for a new branch or retain the frozen base on update.",
         "--plan": "Absolute host file path to the primary-source plan markdown outside worktrees "
                   "(auto-infers agy_session when under ~/.gemini/antigravity/brain/<cid>/).",
         "--goal": "Omit by default when plan is set. Short branch objective and acceptance criteria for unplanned routine tasks.",

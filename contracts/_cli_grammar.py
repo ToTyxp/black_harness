@@ -35,6 +35,7 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
         "branch",
         options=(
             OptionSpec("--branch", required=True),
+            OptionSpec("--base"),
             OptionSpec("--plan", file_operand=True),
             OptionSpec("--goal"),
             OptionSpec("--gate", required=True),
@@ -97,6 +98,11 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
     ),
     "merge-main": SubcommandSpec(
         "merge-main",
+        positionals=(("branch", True), ("verified_sha", True)),
+        options=(OptionSpec("--cleanup", takes_value=False),),
+    ),
+    "merge-branch": SubcommandSpec(
+        "merge-branch",
         positionals=(("branch", True), ("verified_sha", True)),
         options=(OptionSpec("--cleanup", takes_value=False),),
     ),

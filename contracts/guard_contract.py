@@ -24,6 +24,7 @@ class BranchWorktreeStatus:
     child_wt: Path
     registered: bool
     protect: Tuple[str, ...] = ()
+    base_ref: str = "refs/heads/main"
 
 
 class BranchBindingLookup(Protocol):
