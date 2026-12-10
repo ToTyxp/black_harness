@@ -90,6 +90,9 @@ class BranchReviewRecord:
     frozen_objective_reviewed: bool = False
     plan_sha256: Optional[str] = None
     base_ref: BranchRef = BranchRef("refs/heads/main")
+    parent_instance_id: Optional[str] = None
+    parent_contract_version: Optional[int] = None
+    parent_plan_sha256: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -102,6 +105,7 @@ class MergedChildRecord:
     review_passed: bool = False
     parent_contract_version: Optional[int] = None
     parent_plan_sha256: Optional[str] = None
+    parent_instance_id: Optional[str] = None
 
 
 @dataclass(frozen=True)

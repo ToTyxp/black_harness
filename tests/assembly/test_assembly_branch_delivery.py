@@ -361,10 +361,22 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
                     with patch.object(self.runtime.runner, "run_turn", return_value=ISSUES):
                         blocked = self.cli("review", *trunk_args, "--focus", "Inspect integration")
                     self.assertEqual(blocked["verdict"], "ISSUES_FOUND")
+                    with patch.object(self.runtime.runner, "run_turn", return_value=PASS) as model:
+                        alternate = self.cli("review", *trunk_args, "--plan", str(alternate_plan))
+                        model.assert_called_once()
+                    self.assertEqual(alternate["reviewed_sha"], blocked["reviewed_sha"])
+                    self.assertEqual(alternate["verdict"], "PASS")
+                    self.assertFalse(alternate["frozen_objective_reviewed"])
                 with patch.object(self.runtime.runner, "run_turn", return_value=PASS) as model:
                     full = self.cli("review", *trunk_args)
                     model.assert_called_once()
                 self.assertFalse(full["gate_only_refresh"])
+                if case == "blocking trunk report":
+                    self.assertTrue(full["frozen_objective_reviewed"])
+                    with patch.object(self.runtime.runner, "run_turn") as model:
+                        aggregate = self.cli("review", *trunk_args)
+                        model.assert_not_called()
+                    self.assertTrue(aggregate["gate_only_refresh"])
 
 
 class AssemblyExecTests(_assembly_test_base.RuntimeTestBase):

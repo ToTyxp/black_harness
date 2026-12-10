@@ -22,7 +22,10 @@ from ._state import directory, read_json, sync_directory, write_json
 from .hooks.rules import check_changes, fold, matches, scope_patterns
 
 
-_REVIEW_EVIDENCE_FIELDS = ("gate_only_refresh", "frozen_objective_reviewed", "plan_sha256", "base_ref")
+_REVIEW_EVIDENCE_FIELDS = (
+    "gate_only_refresh", "frozen_objective_reviewed", "plan_sha256", "base_ref",
+    "parent_instance_id", "parent_contract_version", "parent_plan_sha256",
+)
 _REVIEW_PATH_DIFF = ("diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "-z")
 
 
@@ -35,10 +38,20 @@ def _plan_sha256(plan: str | None) -> str | None:
         return None
 
 
+def _parent_objective(parent):
+    if parent is None or parent.merged_verified_sha:
+        return None
+    digest = _plan_sha256(parent.contract.plan)
+    if parent.contract.plan and digest is None:
+        return None
+    return parent.instance_id, parent.contract_version, digest
+
+
 @dataclass(frozen=True)
 class _ReviewSnapshot(BranchReviewSnapshot):
     # Keep the exact merge evidence for the archive CAS inside this box.
     merged_children: tuple[MergedChildRecord, ...] = ()
+    parent_objective: tuple[str, int, str | None] | None = None
 
 
 def child_ref(branch):
@@ -268,17 +281,24 @@ def _is_zero_overlap_sync(repo, old_base, old_head, base_sha, head_sha):
     return prior_diff == g.output(repo, *raw, f"{base_sha}...{head_sha}", "--")
 
 
-def _has_blocking_review(snapshot, head_sha):
-    return next((row.verdict == "ISSUES_FOUND" for row in reversed(snapshot.reviews)
-                 if row.contract_version == snapshot.contract_version and row.reviewed_sha == head_sha
-                 and (row.verdict == "ISSUES_FOUND" or row.intent_aligned is True)), False)
+def _has_blocking_review(snapshot, head_sha, plan_sha256):
+    for row in reversed(snapshot.reviews):
+        if row.contract_version != snapshot.contract_version or row.reviewed_sha != head_sha:
+            continue
+        if row.verdict == "ISSUES_FOUND":
+            return True
+        if (row.verdict == "PASS" and row.intent_aligned is True and row.frozen_objective_reviewed is True
+                and row.base_ref == snapshot.contract.base_ref and row.plan_sha256 == plan_sha256
+                and (not snapshot.contract.plan or plan_sha256 is not None)):
+            return False
+    return False
 
 
 def _is_aggregated_children_eligible(repo, state, snapshot, head_sha, base_sha, plan_sha256):
     children = snapshot.merged_children
     if (not snapshot.contract.gate.strip() or not children or head_sha == base_sha
             or (snapshot.contract.plan and not plan_sha256)
-            or _has_blocking_review(snapshot, head_sha)):
+            or _has_blocking_review(snapshot, head_sha, plan_sha256)):
         return False
     for run in _branch_runs(state, snapshot.target_ref).values():
         if run["instance_id"] != snapshot.instance_id:
@@ -288,7 +308,8 @@ def _is_aggregated_children_eligible(repo, state, snapshot, head_sha, base_sha, 
             return False
     covered_base = tip = children[0].parent_before
     for row in children:
-        if (row.review_passed is not True or row.parent_contract_version != snapshot.contract_version
+        if (row.review_passed is not True or row.parent_instance_id != snapshot.instance_id
+                or row.parent_contract_version != snapshot.contract_version
                 or row.parent_plan_sha256 != plan_sha256
                 or row.verified_sha != row.parent_after):
             return False
@@ -333,13 +354,15 @@ def open_branch_review(repo, state, target):
             raise BbxError("review", "DIRTY_CHILD_WORKTREE", str(child_wt))
         plan_sha256 = _plan_sha256(snapshot.contract.plan) if snapshot.merged_children else None
         aggregated = _is_aggregated_children_eligible(repo, state, snapshot, head_sha, base_sha, plan_sha256)
+        parent_objective = _parent_objective(load_branch_snapshot(state, base_ref)) if base_ref != g.MAIN_REF else None
     last = snapshot.reviews[-1] if snapshot.reviews else None
+    blocked = snapshot.merged_children and not aggregated and _has_blocking_review(snapshot, head_sha, plan_sha256)
     base_refresh_only = bool(last and last.reviewed_sha == head_sha
                              and last.contract_version == snapshot.contract_version
                              and last.base_ref == base_ref and last.main_base_sha != base_sha)
     with cow_sandbox_at(child_wt, head_sha, base_sha, base_ref=base_ref) as checkout:
         diff_stat = g.line(checkout, "diff", "--no-ext-diff", "--shortstat", f"{base_sha}...{head_sha}").strip()
-        eligible = _is_zero_overlap_merge_eligible(checkout, last, snapshot, head_sha, base_sha)
+        eligible = not blocked and _is_zero_overlap_merge_eligible(checkout, last, snapshot, head_sha, base_sha)
         yield _ReviewSnapshot(
             target.removeprefix("refs/heads/"), target, child_wt, checkout, snapshot.instance_id,
             snapshot.contract_version, snapshot.contract, head_sha, base_sha, diff_stat,
@@ -348,6 +371,7 @@ def open_branch_review(repo, state, target):
             last_plan_sha256=last.plan_sha256 if eligible else None,
             base_ref=base_ref, aggregated_children_eligible=aggregated,
             aggregated_plan_sha256=plan_sha256 if aggregated else None, merged_children=snapshot.merged_children,
+            parent_objective=parent_objective,
         )
 
 
@@ -412,11 +436,22 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
             validate_output(archive, True)
             if out is not None:
                 validate_output(out, False)
+        parent_identity, parent_version, parent_digest = None, None, None
+        if gate_only_refresh and not aggregated:
+            # A sync refresh reuses the earlier review and its parent evidence.
+            last = snapshot.reviews[-1]
+            parent_identity, parent_version, parent_digest = (
+                last.parent_instance_id, last.parent_contract_version, last.parent_plan_sha256,
+            )
+        elif objective := getattr(review, "parent_objective", None):
+            if objective == _parent_objective(load_branch_snapshot(state, review.base_ref)):
+                parent_identity, parent_version, parent_digest = objective
         record = BranchReviewRecord(
             number, review.contract_version, review.head_sha, review.main_base_sha, review.diff_stat,
             str(archive), verdict, aligned, review.base_refresh_only, gate_only_refresh=gate_only_refresh,
             frozen_objective_reviewed=gate_only_refresh or frozen_objective_reviewed,
-            plan_sha256=plan_sha256, base_ref=review.base_ref,
+            plan_sha256=plan_sha256, base_ref=review.base_ref, parent_instance_id=parent_identity,
+            parent_contract_version=parent_version, parent_plan_sha256=parent_digest,
         )
         directory(root, create=True)
         directory(archive_dir.parent, create=True)
@@ -883,20 +918,25 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
                       "slice_dispositions": dispositions, "dest_ref": dest_ref}
             if subbranch:
                 last = snapshot.reviews[-1] if snapshot.reviews else None
-                parent_plan_sha256 = _plan_sha256(parent.contract.plan)
+                parent_objective = _parent_objective(parent)
+                reviewed_parent = ((last.parent_instance_id, last.parent_contract_version, last.parent_plan_sha256)
+                                   if last else (None, None, None))
+                parent_identity, parent_version, parent_digest = reviewed_parent
                 child_plan = snapshot.contract.plan
-                child_plan_sha256 = (parent_plan_sha256 if child_plan == parent.contract.plan
+                child_plan_sha256 = (parent_objective[2] if parent_objective and child_plan == parent.contract.plan
                                      else _plan_sha256(child_plan))
                 passed = bool(last and last.contract_version == snapshot.contract_version
                               and last.verdict == "PASS" and last.intent_aligned is True
                               and last.frozen_objective_reviewed is True
                               and last.base_ref == dest_ref
+                              and reviewed_parent == parent_objective
                               and (not child_plan or (child_plan_sha256 and child_plan_sha256 == last.plan_sha256))
                               and ((last.reviewed_sha == verified and last.main_base_sha == current)
                                    or _is_zero_overlap_merge_eligible(repo, last, snapshot, verified, current)))
                 record.update(parent_instance_id=parent.instance_id, merged_child=asdict(MergedChildRecord(
                     target, identity, verified, current, current if included else verified, passed,
-                    parent_contract_version=parent.contract_version, parent_plan_sha256=parent_plan_sha256,
+                    parent_instance_id=parent_identity, parent_contract_version=parent_version,
+                    parent_plan_sha256=parent_digest,
                 )))
         journal = {**record, "cleanup": cleanup}
         if not included or current == verified:
