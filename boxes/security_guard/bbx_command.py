@@ -11,7 +11,7 @@ import sys
 from types import MappingProxyType
 
 from contracts.cli_contract import (
-    BBX_FILE_OPTIONS, BBX_SUBCOMMANDS, is_bbx_help_argv, parse_bbx_subcommand_args, validate_bbx_subcommand_options,
+    BBX_SUBCOMMANDS, is_bbx_help_argv, parse_bbx_subcommand_args, validate_bbx_subcommand_options,
 )
 from contracts.guard_contract import ExtractedBbxCommand
 
@@ -30,7 +30,6 @@ _ASSEMBLY_ENTRY = Path(__file__).resolve().parents[2] / "assembly" / "bbx_cli.py
 class BbxInvocation:
     parsed: ExtractedBbxCommand | None
     entry_paths: tuple[str, ...]
-    file_operands: tuple[str, ...]
     repo_operand: str
     trusted: bool
     prefixed: bool
@@ -128,19 +127,18 @@ def parse_invocation(segments: list[ShellCommand], cwd: str, home: Path) -> BbxI
     subcommand = argv[1]
     if is_bbx_help_argv(argv):
         parsed = ExtractedBbxCommand("help", MappingProxyType({}))
-        return BbxInvocation(parsed, entries, (), "", trusted, bool(segment.assignments))
+        return BbxInvocation(parsed, entries, "", trusted, bool(segment.assignments))
     options, positionals = _valid_args(subcommand, argv[2:])
     if options is None:
-        return BbxInvocation(None, entries, (), "", trusted, bool(segment.assignments))
+        return BbxInvocation(None, entries, "", trusted, bool(segment.assignments))
     spec = BBX_SUBCOMMANDS[subcommand]
     has_repo = spec.repo or (spec.positionals and spec.positionals[0][0] == "repo")
     if has_repo and positionals and not positionals[0]:
-        return BbxInvocation(None, entries, (), "", trusted, bool(segment.assignments))
+        return BbxInvocation(None, entries, "", trusted, bool(segment.assignments))
     repo = positionals[0] if has_repo and positionals else ""
     repo_path = os.path.realpath(absolute(repo, cwd, home)) if repo else ""
     parsed = ExtractedBbxCommand(subcommand, MappingProxyType(options), tuple(positionals), repo_path)
-    files = tuple(options[flag] for flag in BBX_FILE_OPTIONS if flag in options)
-    return BbxInvocation(parsed, entries, files, repo, trusted, bool(segment.assignments))
+    return BbxInvocation(parsed, entries, repo, trusted, bool(segment.assignments))
 
 
 def classify_bbx_command(command: str, cwd: str) -> ExtractedBbxCommand | None:

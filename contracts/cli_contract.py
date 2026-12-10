@@ -162,10 +162,6 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
     "gc": SubcommandSpec("gc", options=(OptionSpec("--apply", takes_value=False),)),
 }
 
-BBX_FILE_OPTIONS = frozenset(
-    opt.flag for spec in BBX_SUBCOMMANDS.values() for opt in spec.options if opt.file_operand
-)
-
 MCP_SERVER_KEY = "bbx"
 MCP_PLUGIN_SERVER_NAMES = frozenset({"bbx", "bbx-runtime_bbx"})
 MCP_TOOL_PREFIX = "bbx_"
@@ -320,19 +316,14 @@ def parse_string_list_option(flag: str, raw: Any) -> list[str]:
 def parse_bbx_subcommand_args(
     subcommand: str,
     args: Sequence[str],
-    *,
-    allow_unknown: bool = False,
-    extra_value_options: Sequence[str] = (),
-    option_aliases: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Optional[Dict[str, str]], list[str]]:
     """Parse argv after <subcommand> using BBX_SUBCOMMANDS without executing business logic."""
     spec = BBX_SUBCOMMANDS.get(subcommand)
     if spec is None:
         return None, []
-    value_opts = {opt.flag for opt in spec.options if opt.takes_value} | set(extra_value_options)
+    value_opts = {opt.flag for opt in spec.options if opt.takes_value}
     choices = {opt.flag: opt.choices for opt in spec.options if opt.choices}
     bool_opts = {opt.flag for opt in spec.options if not opt.takes_value}
-    aliases = dict(option_aliases or {})
     options: Dict[str, str] = {}
     positionals: list[str] = []
     stop_options = False
@@ -348,8 +339,7 @@ def parse_bbx_subcommand_args(
             index += 1
             continue
         flag, has_eq, eq_val = arg.partition("=")
-        canonical = aliases.get(flag, flag)
-        if canonical in value_opts:
+        if flag in value_opts:
             if has_eq:
                 value = eq_val
                 index += 1
@@ -357,22 +347,22 @@ def parse_bbx_subcommand_args(
                 if index + 1 >= len(args):
                     return None, []
                 value = args[index + 1]
-                if not allow_unknown and value.startswith("--") and " " not in value:
+                if value.startswith("--") and " " not in value:
                     return None, []
                 index += 2
-            if canonical in choices and value not in choices[canonical]:
+            if flag in choices and value not in choices[flag]:
                 return None, []
-            options[canonical] = value
+            options[flag] = value
             continue
-        if canonical in bool_opts:
+        if flag in bool_opts:
             if has_eq:
                 return None, []
-            options[canonical] = ""
+            options[flag] = ""
             index += 1
             continue
         if _NEGATIVE_NUMBER_MATCHER.match(arg):
             positionals.append(arg)
-        elif not allow_unknown:
+        else:
             return None, []
         index += 1
     # The CLI work handler consumes these options as JSON.
@@ -585,8 +575,6 @@ def _mcp_option_schema(opt: OptionSpec) -> dict[str, Any]:
         schema["type"] = ["string", "integer"]
     if opt.choices:
         schema["enum"] = list(opt.choices)
-        if opt.flag in _MCP_INTEGER_OPTIONS:
-            schema["enum"].extend(int(choice) for choice in opt.choices)
     if opt.default is not None:
         schema["default"] = opt.default
     if opt.file_operand:
