@@ -14,6 +14,7 @@ from contracts.cli_contract import (
     MCP_CORE_SUBCOMMANDS,
     MCP_HOST_TIMEOUT_SEC,
     MCP_RECOVERY_SUBCOMMANDS,
+    MCP_SHUTDOWN_GRACE_SEC,
     build_bbx_parser,
     build_mcp_tool_schemas,
     decode_bbx_namespace,
@@ -30,7 +31,7 @@ from contracts.cli_contract import (
 )
 from contracts.runner_contract import DEFAULT_TURN_TIMEOUT_SEC, VALID_REASONING_EFFORTS
 from contracts.worktree_contract import (
-    DEFAULT_BATCH_MAX_ATTEMPTS, DEFAULT_HEAD_START_SEC, VERIFY_TIMEOUT_SEC, SliceSpec, WorktreeOccPort,
+    DEFAULT_BATCH_MAX_ATTEMPTS, VERIFY_TIMEOUT_SEC, SliceSpec, WorktreeOccPort,
 )
 from scripts.checks import check_mcp_schemas
 
@@ -181,20 +182,30 @@ class CliContractTests(unittest.TestCase):
         arguments = signature(WorktreeOccPort.work).bind(None, Path("/repo"), branch="feat/test", goal="Implement",
                                                         slices=[{"slice_id": "s1"}])
         arguments.apply_defaults()
-        self.assertEqual(arguments.arguments["head_start_sec"], DEFAULT_HEAD_START_SEC)
-        self.assertEqual(arguments.arguments["max_attempts"], DEFAULT_BATCH_MAX_ATTEMPTS)
+        self.assertEqual(arguments.arguments["head_start_sec"], 1.5)
+        self.assertEqual(arguments.arguments["max_attempts"], 2)
         self.assertIsNone(arguments.arguments["agy_session_dir"])
         self.assertIsNone(SliceSpec("Implement", "pytest").agy_session_dir)
 
 
 class McpContractTests(unittest.TestCase):
-    def test_timeout_budget_leaves_headroom_for_one_gate_and_one_turn(self):
-        # Review runs its gate before the model turn. The bridge and host
-        # deadlines each leave time for startup, cleanup and result delivery.
+    def test_bridge_budget_fits_one_serial_round(self):
+        # Review runs a gate then a model turn. A work round runs a model
+        # turn then verification. Both use the same serial budget.
         self.assertGreater(VERIFY_TIMEOUT_SEC, 0)
         self.assertGreater(DEFAULT_TURN_TIMEOUT_SEC, 0)
-        self.assertLess(VERIFY_TIMEOUT_SEC + DEFAULT_TURN_TIMEOUT_SEC, MCP_CALL_TIMEOUT_SEC)
-        self.assertLess(MCP_CALL_TIMEOUT_SEC, MCP_HOST_TIMEOUT_SEC)
+        round_budget = DEFAULT_TURN_TIMEOUT_SEC + VERIFY_TIMEOUT_SEC
+        self.assertLess(round_budget, MCP_CALL_TIMEOUT_SEC)
+
+        # A failed verification can trigger another turn and verification.
+        # MCP_CALL_TIMEOUT_SEC caps the entire call, including work retries.
+        self.assertGreater(DEFAULT_BATCH_MAX_ATTEMPTS * round_budget, MCP_CALL_TIMEOUT_SEC)
+
+    def test_host_budget_leaves_bridge_shutdown_headroom(self):
+        host_headroom = MCP_HOST_TIMEOUT_SEC - MCP_CALL_TIMEOUT_SEC
+        self.assertEqual(host_headroom, 30)
+        self.assertGreater(MCP_SHUTDOWN_GRACE_SEC, 0)
+        self.assertLess(MCP_SHUTDOWN_GRACE_SEC, host_headroom)
 
     def test_tool_schemas(self):
         self.assertEqual(MCP_CORE_SUBCOMMANDS, ("branch", "work", "review", "exec", "merge-main", "status"))
