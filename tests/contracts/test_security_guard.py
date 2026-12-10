@@ -1473,6 +1473,21 @@ class SecurityGuardContractTests(unittest.TestCase):
         with self.assertRaises(BbxError):
             self.guard.check_git_fence(git_dir)
 
+    def test_git_fence_requires_local_admin_files(self):
+        for name in ("HEAD", "config"):
+            with self.subTest(name=name):
+                git_dir = self.wt / f"{name}.git"
+                subprocess.run(
+                    ["git", "init", "--bare", "--quiet", "--template=", str(git_dir)],
+                    check=True,
+                    capture_output=True,
+                )
+                self.guard.check_git_fence(git_dir)
+                (git_dir / name).unlink()
+                with self.assertRaisesRegex(BbxError, f"Git {name} must be a local regular file") as caught:
+                    self.guard.check_git_fence(git_dir)
+                self.assertEqual(caught.exception.code, "GIT_DIRECTORY_DENY")
+
     def test_git_fence_requires_commondir_to_select_the_local_store(self):
         git_dir = self.wt / ".git"
         (git_dir / "objects").mkdir(parents=True)
