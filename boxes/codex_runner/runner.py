@@ -37,7 +37,7 @@ class CodexRunner:
         proxy_check: ProxyCheck | None = None, transport: PoolTransport | None = None,
         seatbelt_denied_paths: SeatbeltDenyLookup | None = None,
     ) -> None:
-        default = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR") or Path.home() / ".config" / "bbx-runtime"
+        default = os.environ.get("BBX_CONFIG_DIR", "").strip() or Path.home() / ".config" / "bbx-runtime"
         self.config_dir = Path(config_dir if config_dir is not None else default).expanduser().absolute()
         self.snapshot_root = str(PACKAGE_ROOT if snapshot_root is None else snapshot_root)
         self.approval_handler = approval_handler

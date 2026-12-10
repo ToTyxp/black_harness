@@ -220,17 +220,24 @@ class HostAuthenticationTests(_SecurityGuardTestCase):
 
     def test_release_entry_is_trusted_at_its_published_path(self):
         release = self.home / ".gemini-codex-runs/releases/verified-release/bbx-runtime"
-        entrance = release / "runtime/bbx.py"
+        entrance = release / "bin/bbx"
         entrance.parent.mkdir(parents=True)
         entrance.touch()
         direct = shlex.join([sys.executable, "-B", str(entrance), "status"])
         self.assertEqual(self.host(command=direct).action, "allow")
 
-        masquerade = self.wt / "bbx.py"
+        masquerade = self.wt / "bbx"
         masquerade.symlink_to(entrance)
         alias = shlex.join([sys.executable, "-B", str(masquerade), "status"])
         self.assertEqual(self.host(command=alias).action, "abstain")
         self.assertEqual(self.host(command=alias, login=self.lock).action, "deny")
+
+        retired = release / "runtime/bbx.py"
+        retired.parent.mkdir()
+        retired.touch()
+        legacy = shlex.join([sys.executable, "-B", str(retired), "status"])
+        self.assertEqual(self.host(command=legacy).action, "abstain")
+        self.assertEqual(self.host(command=legacy, login=self.lock).action, "deny")
 
 
 class BranchBbxTests(_SecurityGuardTestCase):

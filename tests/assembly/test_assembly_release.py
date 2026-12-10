@@ -5,9 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import plistlib
 import subprocess
-import textwrap
 
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
 from tests.assembly import _assembly_test_base
@@ -16,17 +14,15 @@ from vocab import BbxError
 
 
 class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
-    def _run_publisher(self, *args: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    def _run_publisher(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [
                 "bash", str(REPO_ROOT / "scripts/publish-release.sh"),
                 "--releases-dir", str(self.releases_dir),
                 "--plugins-dir", str(self.plugins_dir),
-                "--config-dir", str(self.cfg_dir),
-                "--launchagents-dir", str(self.launch_dir),
                 *args,
             ],
-            env=self._env(extra_env),
+            env=self._env(),
             capture_output=True,
             text=True,
             timeout=60,
@@ -67,58 +63,19 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             validate_release_snapshot(self.snap_a)
         self.assertIn(relative, str(raised.exception))
 
-    def test_publish_retries_when_launchctl_confirms_steward_is_unloaded(self) -> None:
+    def test_publish_rejects_rollback_to_four_bundle_snapshot(self) -> None:
         self._use_local_snapshot()
         target = self._copy_shared_snapshot("b" * 40)
-        current = self.releases_dir / "current"
-        runtime = self.plugins_dir / "bbx-runtime"
-        runtime.unlink()
-        runtime.symlink_to(self.snap_a / "bbx-runtime")
-        (self.plugins_dir / "bbx-observer").symlink_to(self.snap_a / "bbx-observer")
-        previous_plugins = {link.name: os.readlink(link) for link in self.plugins_dir.iterdir()}
+        target.chmod(0o755)
+        (target / "bbx-steward").mkdir(mode=0o555)
+        target.chmod(0o555)
 
-        label = "com.bbx.posthoc-steward"
-        plist = self.launch_dir / f"{label}.plist"
-        plist_bytes = plistlib.dumps({"Label": label})
-        plist.write_bytes(plist_bytes)
-        launchctl = self.tmp / "launchctl"
-        launchctl.write_text(textwrap.dedent(f"""\
-            #!/bin/sh
-            case "$1" in
-                bootout)
-                    echo 'Boot-out failed: 5: Input/output error' >&2
-                    exit 5 ;;
-                print)
-                    [ "$2" = 'gui/{os.getuid()}/{label}' ] || exit 1
-                    if [ "$BBX_TEST_STEWARD_LOADED" = 1 ]; then
-                        echo 'state = running'
-                        echo 'BBX_STEWARD_STATE_DIR => /tmp/no such process'
-                        exit 0
-                    fi
-                    echo 'Could not find service' >&2
-                    exit 113 ;;
-                bootstrap) exit 0 ;;
-                *) exit 1 ;;
-            esac
-        """), encoding="utf-8")
-        launchctl.chmod(0o755)
-        env = {"PATH": os.pathsep.join((str(launchctl.parent), os.environ.get("PATH", os.defpath)))}
+        rollback = self._run_publisher("--rollback", target.name)
+        self.assertEqual(rollback.returncode, 1, rollback.stderr)
+        self.assertIn("Release preparation failed: Retired post-hoc release entry: bbx-steward", rollback.stderr)
+        self.assertEqual(os.readlink(self.releases_dir / "current"), str(self.snap_a))
 
-        failed = self._run_publisher("--target-sha", target.name, extra_env={**env, "BBX_TEST_STEWARD_LOADED": "1"})
-        self.assertEqual(failed.returncode, 1, failed.stderr)
-        self.assertIn("Release cutover failed (rolled back)", failed.stderr)
-        self.assertIn("bootout=5, print=0", failed.stderr)
-        self.assertEqual(os.readlink(current), str(self.snap_a))
-        self.assertEqual({link.name: os.readlink(link) for link in self.plugins_dir.iterdir()}, previous_plugins)
-        self.assertEqual(plist.read_bytes(), plist_bytes)
-
-        published = self._run_publisher("--target-sha", target.name, extra_env={**env, "BBX_TEST_STEWARD_LOADED": "0"})
-        self.assertEqual(published.returncode, 0, published.stderr)
-        self.assertTrue(json.loads(published.stdout)["ok"])
-        self.assertEqual(os.readlink(current), str(target))
-        self.assertFalse(os.path.lexists(plist))
-
-    def test_publish_rolls_back_to_three_bundle_snapshot_before_mcp(self) -> None:
+    def test_publish_rejects_rollback_to_snapshot_before_mcp(self) -> None:
         self._use_local_snapshot()
         early = self._copy_shared_snapshot("b" * 40)
         runtime = early / "bbx-runtime"
@@ -127,7 +84,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         runtime.chmod(0o555)
 
         current = self.releases_dir / "current"
-        rollback_args = ("--rollback", early.name, "--skip-launchctl")
+        rollback_args = ("--rollback", early.name)
         partial = self._run_publisher(*rollback_args)
         self.assertEqual(partial.returncode, 1, partial.stderr)
         self.assertIn("Release preparation failed: Missing release file: bbx-runtime/mcp_config.json", partial.stderr)
@@ -137,13 +94,10 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             entry.parent.chmod(0o755)
             entry.unlink()
             entry.parent.chmod(0o555)
-        with self.assertRaisesRegex(ValueError, "mcp_config.json"):
-            validate_release_snapshot(early)
-
-        rolled_back = self._run_publisher(*rollback_args)
-        self.assertEqual(rolled_back.returncode, 0, rolled_back.stderr)
-        self.assertEqual(json.loads(rolled_back.stdout)["mode"], "rollback_v10")
-        self.assertEqual(os.readlink(current), str(early))
+        pre_mcp = self._run_publisher(*rollback_args)
+        self.assertEqual(pre_mcp.returncode, 1, pre_mcp.stderr)
+        self.assertIn("Release preparation failed: Missing release file: bbx-runtime/mcp_config.json", pre_mcp.stderr)
+        self.assertEqual(os.readlink(current), str(self.snap_a))
 
     def test_release_build_is_idempotent(self) -> None:
         self._use_local_snapshot()

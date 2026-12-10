@@ -190,8 +190,7 @@ def build_release_snapshot(
                     raise BbxError(
                         "release",
                         "LEGACY_POSTHOC_SOURCE",
-                        f"Refusing to build three-bundle release from legacy post-hoc tree ({relative}); "
-                        "use --rollback for existing legacy snapshots",
+                        f"Refusing to build three-bundle release from legacy post-hoc tree ({relative})",
                     )
 
             staging_dir = releases_dir / f".staging-{oid}-{os.getpid()}"
@@ -233,15 +232,12 @@ def build_release_snapshot(
                 bin_bbx.write_text(CLI_WRAPPER, encoding="utf-8")
                 bin_mcp = rt_dir / "bin" / "bbx-mcp"
                 bin_mcp.write_text(MCP_WRAPPER, encoding="utf-8")
-                compat_bbx = rt_dir / "runtime" / "bbx.py"
-                compat_bbx.write_text(CLI_WRAPPER, encoding="utf-8")
                 hook_entry = rt_dir / "runtime" / "runtime_hook.py"
                 hook_entry.write_text(HOOK_WRAPPER, encoding="utf-8")
 
                 executables.update({
                     bin_bbx.resolve(),
                     bin_mcp.resolve(),
-                    compat_bbx.resolve(),
                     hook_entry.resolve(),
                     (rt_dir / "hooks" / "pre-commit").resolve(),
                     (rt_dir / "hooks" / "commit-msg").resolve(),
@@ -271,17 +267,14 @@ def build_release_snapshot(
         os.close(lock_fd)
 
 
-def validate_release_snapshot(release_dir: Path, *, allow_legacy_rollback: bool = False) -> None:
+def validate_release_snapshot(release_dir: Path) -> None:
     root = Path(release_dir)
     if root.is_symlink() or not root.is_dir():
         raise ValueError(f"Expected a real release directory: {root}")
-    if not allow_legacy_rollback:
-        for relative in RETIRED_POSTHOC_SNAPSHOT_PATHS:
-            if os.path.lexists(root / relative):
-                raise ValueError(f"{relative} is allowed only in legacy rollback snapshots")
-    has_steward = os.path.lexists(root / "bbx-steward")
-    required_bundles = (*BUNDLES, "bbx-steward") if has_steward else BUNDLES
-    for bundle in required_bundles:
+    for relative in RETIRED_POSTHOC_SNAPSHOT_PATHS:
+        if os.path.lexists(root / relative):
+            raise ValueError(f"Retired post-hoc release entry: {relative}")
+    for bundle in BUNDLES:
         bdir = root / bundle
         if bdir.is_symlink() or not bdir.is_dir():
             raise ValueError(f"Missing release bundle directory: {bundle}")
@@ -302,24 +295,17 @@ def validate_release_snapshot(release_dir: Path, *, allow_legacy_rollback: bool 
     if not rules_dir.is_dir() or {p.name for p in rules_dir.iterdir()} != expected_rules:
         raise ValueError(f"bbx-conductor/rules must contain exactly {sorted(expected_rules)}")
 
-    expected_execs = [
+    for relative in ("bbx-runtime/mcp_config.json", "bbx-runtime/assembly/bbx_mcp.py"):
+        if not (root / relative).is_file():
+            raise ValueError(f"Missing release file: {relative}")
+
+    expected_execs = (
         "bbx-runtime/bin/bbx",
-        "bbx-runtime/runtime/bbx.py",
+        "bbx-runtime/bin/bbx-mcp",
         "bbx-runtime/runtime/runtime_hook.py",
         "bbx-runtime/hooks/pre-commit",
         "bbx-runtime/hooks/commit-msg",
-    ]
-    if has_steward:
-        expected_execs.append("bbx-steward/bin/bbx-steward")
-
-    mcp_exec = "bbx-runtime/bin/bbx-mcp"
-    mcp_files = ("bbx-runtime/mcp_config.json", "bbx-runtime/assembly/bbx_mcp.py")
-    # Existing rollback snapshots can predate MCP.
-    if not allow_legacy_rollback or any(os.path.lexists(root / path) for path in (mcp_exec, *mcp_files)):
-        expected_execs.append(mcp_exec)
-        for relative in mcp_files:
-            if not (root / relative).is_file():
-                raise ValueError(f"Missing release file: {relative}")
+    )
     for rel_exec in expected_execs:
         target = root / rel_exec
         if not target.is_file() or not (target.stat().st_mode & 0o111):

@@ -468,7 +468,7 @@ class LiveRunnerTestBase(unittest.TestCase):
         self.cwd.mkdir()
         self.enterContext(patch.dict(os.environ, {
             "BBX_PROXY_HOST": "127.0.0.1", "BBX_PROXY_PORT": self.proxy_port,
-            "CODEX_BIN": str(binary), "CODEX_HOME": str(self.source_home), "CODEX_BLACKBOX_CONFIG_DIR": str(self.config),
+            "CODEX_BIN": str(binary), "CODEX_HOME": str(self.source_home), "BBX_CONFIG_DIR": str(self.config),
             "HTTP_PROXY": "http://other.invalid:8080", "custom_proxy": "http://other.invalid:8081",
         }))
         self.runner = self.make_runner()

@@ -14,7 +14,7 @@ else:
     from plugin_sources import run_gate
 
 
-_MARKERS = re.compile(r"\b(?:is_testing|PYTEST_CURRENT_TEST|CODEX_BLACKBOX_SELFTEST|unittest\s*\.\s*mock)\b")
+_MARKERS = re.compile(r"\b(?:is_testing|PYTEST_CURRENT_TEST|BBX_SELFTEST|unittest\s*\.\s*mock)\b")
 _PRESCRIPTION = "inject test doubles in the test suite and remove the production test control"
 
 
