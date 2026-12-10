@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from contracts import BBX_SUBCOMMANDS, parse_bbx_subcommand_args
 from scripts.checks import check_box_boundaries, check_guard_ssot, check_no_test_backdoors, plugin_sources
@@ -64,6 +67,18 @@ class CleanroomFenceTests(unittest.TestCase):
     def test_production_source_discovery_is_nonempty(self) -> None:
         discovered = list(plugin_sources.sources(ROOT))
         self.assertGreaterEqual(len(discovered), 8)
+
+    def test_production_gates_report_findings_without_a_baseline(self) -> None:
+        root = self._boundary_root()
+        path = root / "assembly/tool.py"
+        path.write_text("CREDENTIAL_ROOTS = ()\nif is_testing:\n    pass\n", encoding="utf-8")
+        for gate, scan, line in (
+            ("guard-ssot", check_guard_ssot.findings, 1),
+            ("no-test-backdoors", check_no_test_backdoors.findings, 2),
+        ):
+            with self.subTest(gate=gate), redirect_stdout(StringIO()) as output:
+                self.assertEqual(plugin_sources.run_gate(gate, scan, ["--root", str(root)]), 1)
+                self.assertTrue(output.getvalue().startswith(f"assembly/tool.py:{line}: [{gate}] "))
 
     def test_box_boundaries_and_gates_catch_planted_violations(self) -> None:
         self.assertEqual(check_box_boundaries.scan_repository(ROOT), [])
@@ -154,6 +169,31 @@ class CleanroomFenceTests(unittest.TestCase):
         self.assertEqual(
             [(item.file, item.line, item.invariant) for item in issues],
             [(relative, 3, "forbidden retired import 'contracts.atlas_contract'")],
+        )
+
+    def test_boundary_fence_caches_box_and_parent_modules_per_scan(self) -> None:
+        root = self._boundary_root()
+        box = root.resolve() / "boxes/alpha"
+        nested = box / "nested"
+        package = box / "root_package"
+        nested.mkdir(parents=True)
+        package.mkdir()
+        (package / "__init__.py").touch()
+        helper = nested / "local_helper.py"
+        helper.touch()
+        for name in ("first.py", "second.py"):
+            (nested / name).write_text("import root_package\nimport local_helper\n", encoding="utf-8")
+
+        with patch.object(check_box_boundaries, "_sibling_modules", wraps=check_box_boundaries._sibling_modules) as scan:
+            self.assertEqual(check_box_boundaries.scan_repository(root), [])
+            self.assertEqual(sum(call.args == (box,) for call in scan.call_args_list), 1)
+            self.assertEqual(sum(call.args == (nested,) for call in scan.call_args_list), 1)
+
+        helper.unlink()
+        self.assertEqual(
+            [(issue.file, issue.line, issue.invariant) for issue in check_box_boundaries.scan_repository(root)],
+            [(f"boxes/alpha/nested/{name}", 2, "box 'alpha' cannot import 'local_helper'")
+             for name in ("first.py", "second.py")],
         )
 
     def test_boundary_fence_reports_invalid_python_encodings(self) -> None:

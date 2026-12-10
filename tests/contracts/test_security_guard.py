@@ -588,6 +588,13 @@ class SecurityGuardContractTests(unittest.TestCase):
                 verdict = self.host(command=f"cd {repo} && git --no-optional-locks status && git diff --stat", **request)
                 self.assertEqual(verdict.action, "allow")
 
+    def test_branch_git_cannot_change_to_a_readonly_directory_outside_checkout(self):
+        self.assertEqual(self.host(command="git -C . status", login=self.lock).action, "allow")
+        verdict = self.host(command=shlex.join(["git", "-C", str(self.brain), "status"]), login=self.lock)
+        self.assertEqual((verdict.action, verdict.reason), (
+            "deny", "Git working directory is outside the branch checkout.",
+        ))
+
     def test_branch_git_checks_implicit_writes_in_registered_linked_worktree(self):
         def git(cwd, *args):
             subprocess.run(
@@ -610,12 +617,37 @@ class SecurityGuardContractTests(unittest.TestCase):
         git(self.repo, "commit", "-am", "protected upstream change")
         self.assertEqual(self.host(command="git merge main", login=self.protected_lock).action, "deny")
         self.assertEqual(self.host(command="git merge main", login=self.lock).action, "allow")
+        untracked = self.child / "docs/untracked.txt"
+        untracked.touch()
+        verdict = self.host(command="git add -A", login=self.protected_lock)
+        self.assertEqual((verdict.action, verdict.reason), (
+            "deny", "Command writes to a path protected by the branch lock.",
+        ))
+        untracked.unlink()
+        verdict = self.host(command="git restore --source=main .", login=self.protected_lock)
+        self.assertEqual((verdict.action, verdict.reason), (
+            "deny", "Command writes to a path protected by the branch lock.",
+        ))
+        # Match the source in the worktree while retaining the original content in the index.
+        git(self.child, "restore", "--source=main", "--worktree", "--", "docs/guard.md")
+        verdict = self.host(command="git restore --source=main --staged .", login=self.protected_lock)
+        self.assertEqual((verdict.action, verdict.reason), (
+            "deny", "Command writes to a path protected by the branch lock.",
+        ))
         (self.child / "docs/guard.md").unlink()
         for command in ("git add -A", "git restore .", "git reset --hard HEAD"):
             with self.subTest(command=command):
                 self.assertEqual(self.host(command=command, login=self.protected_lock).action, "deny")
+        verdict = self.host(command="git commit -am message", login=self.protected_lock)
+        self.assertEqual((verdict.action, verdict.reason), (
+            "deny", "Command writes to a path protected by the branch lock.",
+        ))
         git(self.child, "add", "-u")
         self.assertEqual(self.host(command="git commit -m message", login=self.protected_lock).action, "deny")
+        verdict = self.host(command="git restore --staged .", login=self.protected_lock)
+        self.assertEqual((verdict.action, verdict.reason), (
+            "deny", "Command writes to a path protected by the branch lock.",
+        ))
 
     def test_verify_command_uses_worker_static_checks(self):
         validate = self.guard.validate_verify_command
@@ -1447,6 +1479,36 @@ class SecurityGuardContractTests(unittest.TestCase):
         objects.symlink_to(git_dir / "objects-local", target_is_directory=True)
         with self.assertRaises(BbxError):
             self.guard.check_git_fence(git_dir)
+
+    def test_git_fence_requires_local_admin_files(self):
+        for name in ("HEAD", "config"):
+            with self.subTest(name=name):
+                git_dir = self.wt / f"{name}.git"
+                subprocess.run(
+                    ["git", "init", "--bare", "--quiet", "--template=", str(git_dir)],
+                    check=True,
+                    capture_output=True,
+                )
+                self.guard.check_git_fence(git_dir)
+                (git_dir / name).unlink()
+                with self.assertRaisesRegex(BbxError, f"Git {name} must be a local regular file") as caught:
+                    self.guard.check_git_fence(git_dir)
+                self.assertEqual(caught.exception.code, "GIT_DIRECTORY_DENY")
+
+    def test_git_fence_requires_commondir_to_select_the_local_store(self):
+        git_dir = self.wt / ".git"
+        (git_dir / "objects").mkdir(parents=True)
+        (git_dir / "HEAD").write_text("ref: refs/heads/test\n", encoding="utf-8")
+        (git_dir / "config").touch()
+        commondir = git_dir / "commondir"
+        for local in (b".", b".\n", b".\r\n"):
+            with self.subTest(local=local):
+                commondir.write_bytes(local)
+                self.guard.check_git_fence(git_dir)
+        commondir.write_text(str(self.outside), encoding="utf-8")
+        with self.assertRaisesRegex(BbxError, "Git common directory must be the selected directory") as caught:
+            self.guard.check_git_fence(git_dir)
+        self.assertEqual(caught.exception.code, "GIT_DIRECTORY_DENY")
 
     def test_worker_seatbelt_roots_and_release_rules(self):
         config = self.home / "worker-config"

@@ -198,7 +198,7 @@ def _check_pinned_checkout(checkout, head, main):
     if g.ref_oid(checkout, g.MAIN_REF) != main:
         raise ValueError(f"Gate changed the pinned {g.MAIN_REF}.")
     # Build outputs can stay in the disposable copy. Check tracked paths and the index.
-    if next(g._hidden_tracked(checkout), None) is not None or g.output(
+    if next(g.hidden_tracked(checkout), None) is not None or g.output(
         checkout, "status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=none", "--no-renames",
     ):
         raise ValueError("Gate changed the tracked checkout or index.")

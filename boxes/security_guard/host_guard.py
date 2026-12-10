@@ -20,7 +20,7 @@ from contracts.guard_contract import (
 from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, parse_branch_ref, parse_run_id, parse_slice_id
 
-from .bbx_command import BbxInvocation, parse_invocation
+from .bbx_command import parse_invocation
 from .command_policy import ASK_BBX, FORCE_ASK_BBX, BranchLeadMode, _GIT_SAFE_OPTIONS, inspect_shell
 from .policy import (
     SLICE_WORKTREE_WRITE_DENY, WORKER_READONLY_ROOTS, ProtectedPaths, absolute, authenticate, contained,
@@ -66,25 +66,20 @@ def _tool_paths(args: dict, cwd: str, home: Path, *, require_targets: bool = Fal
 
 
 def _locked_bbx(
-    invocation: BbxInvocation,
-    identity: SessionIdentity,
+    command: ExtractedBbxCommand,
+    repo_operand: str,
+    lock: SubagentLock,
     cwd: str,
     home: Path,
 ) -> str:
-    command = invocation.parsed
-    lock = identity.lock
-    if lock is None or command is None or not invocation.trusted or invocation.prefixed:
-        return "Locked BBX execution requires a trusted direct invocation."
     if command.subcommand == "gc" and "--apply" in command.options:
         return "Applying Git cleanup requires the coordinator."
     if command.subcommand not in _READ_BBX:
         return "The locked role cannot execute this BBX command."
-    if invocation.repo_operand and (
-        not lock.repo or path_forms(absolute(invocation.repo_operand, cwd, home)) != path_forms(lock.repo)
+    if repo_operand and (
+        not lock.repo or path_forms(absolute(repo_operand, cwd, home)) != path_forms(lock.repo)
     ):
         return "BBX repository argument differs from the lock."
-    if any(not contained(absolute(path, cwd, home), lock.wt) for path in invocation.file_operands):
-        return "BBX file argument is outside the locked worktree."
     return ""
 
 
@@ -435,7 +430,7 @@ def _command_verdict(
             reason = _check_squad_lead_bbx(subcommand, payload, cwd, protected, lock, binding, req)
             return ("deny", reason) if reason else ("allow", "")
         if lock is not None:
-            reason = _locked_bbx(invocation, identity, cwd, protected.home)
+            reason = _locked_bbx(command, invocation.repo_operand, lock, cwd, protected.home)
             return ("deny", reason) if reason else ("allow", "")
         if subcommand in FORCE_ASK_BBX or (subcommand == "gc" and "--apply" in command.options):
             label = "bbx gc --apply" if subcommand == "gc" else f"bbx {subcommand}"

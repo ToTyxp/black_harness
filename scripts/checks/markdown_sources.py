@@ -4,6 +4,11 @@ from dataclasses import dataclass
 import re
 from urllib.parse import unquote
 
+if __package__:
+    from ._common import LOCAL_NOTES
+else:
+    from _common import LOCAL_NOTES
+
 
 _COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.S)
 _FRONTMATTER_END = re.compile(r"(?m)^(?:---|\.\.\.)[ \t]*$")
@@ -25,7 +30,6 @@ _FILENAME = re.compile(r"[\w.-]+\.(?:md|txt|json|ya?ml|toml|ini|cfg|py|sh|js|[cm
 _PATH = re.compile(r"(?:(?:\./|\.\./)+)?[\w.-]+(?:/[\w.@+ -]+)*/?")
 _ROOT_DIRS = {"docs", "src", "lib", "app", "scripts", "tests", "test", "plugin", ".agents", ".github"}
 _LITERAL_PATHS = {"Makefile", "Dockerfile", ".gitignore", ".gitattributes", ".editorconfig"}
-_LOCAL_ONLY = {"TODO.md", "IDEAS.md", "LEARNINGS.md"}
 
 
 def _blank(match):
@@ -119,7 +123,7 @@ def inline_paths(text, root, directory):
     for match in _INLINE_CODE.finditer(text):
         value = match[2].strip()
         value = re.sub(r":\d+$", "", value.split("#", 1)[0])
-        if value in _LOCAL_ONLY or not _PATH.fullmatch(value):
+        if value in LOCAL_NOTES or not _PATH.fullmatch(value):
             continue
         first = value.split("/", 1)[0]
         leaf = value.rstrip("/").rsplit("/", 1)[-1]

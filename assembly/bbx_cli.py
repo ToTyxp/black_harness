@@ -11,7 +11,6 @@ import json
 from math import isfinite
 import os
 from pathlib import Path
-import re
 from stat import S_ISREG
 import subprocess
 import sys
@@ -22,13 +21,15 @@ from uuid import uuid4
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from assembly.container import RuntimeContainer, build_runtime, safe_append_event, turn_anomaly_type
+from assembly.container import (
+    RuntimeContainer, agy_brain_dir, build_runtime, find_agy_session, record_codex_turn_event, safe_append_event,
+)
 from contracts.cli_contract import (
     CLI_CONTRACT_VERSION, build_bbx_parser, extract_mcp_verify_cmds, is_bbx_help_argv, parse_bbx_subcommand_args,
     parse_string_list_option, validate_bbx_subcommand_options,
 )
 from contracts.ledger_contract import FactEventInput
-from contracts.runner_contract import TurnRequest, TurnResult
+from contracts.runner_contract import TurnRequest
 from contracts.worktree_contract import BranchContract, DEFAULT_HEAD_START_SEC
 from vocab import BbxError, parse_branch_ref, parse_commit_oid
 
@@ -133,7 +134,6 @@ def _emit(payload: Mapping[str, Any]) -> None:
     sys.stdout.flush()
 
 
-_AGY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _WORK_METRICS = (
     "batch_wall_ms", "critical_path_ms", "parallel_speedup_ratio", "coordinator_wakeups",
     "auto_healed_slices", "loop_breakers_tripped",
@@ -144,12 +144,8 @@ def _resolve_agy_session(raw: str | None) -> str | None:
     if raw is None:
         return None
     if isinstance(raw, str):
-        brain = Path.home() / ".gemini" / "antigravity" / "brain"
-        path = brain / raw if _AGY_ID.fullmatch(raw) else Path(raw)
         try:
-            root = brain.resolve()
-            if (path.is_absolute() and path.parent in (brain, root) and _AGY_ID.fullmatch(path.name)
-                    and not path.is_symlink() and path.is_dir()):
+            if path := find_agy_session(raw):
                 return str(path.resolve())
         except (OSError, ValueError, RuntimeError):
             pass
@@ -159,7 +155,7 @@ def _resolve_agy_session(raw: str | None) -> str | None:
 def _session_from_plan(plan: str | None, explicit: str | None) -> str | None:
     session = _resolve_agy_session(explicit)
     if plan:
-        brain = (Path.home() / ".gemini" / "antigravity" / "brain").resolve()
+        brain = agy_brain_dir().resolve()
         path = Path(plan)
         if path.is_relative_to(brain) and len(path.relative_to(brain).parts) > 1:
             inferred = _resolve_agy_session(path.relative_to(brain).parts[0])
@@ -212,26 +208,6 @@ def _check_verifiers(rt: RuntimeContainer, phase: str, repo: Path, args: Mapping
     for command in extract_mcp_verify_cmds(phase, args):
         if reason := rt.guard.validate_verify_command(command, str(repo)):
             raise BbxError(phase, "VERIFY_CMD_DISALLOWED", reason, exit_code=2)
-
-
-def _record_sandbox_turn(rt: RuntimeContainer, repo: Path, turn: TurnResult, started: float) -> str:
-    anomaly = turn_anomaly_type(turn)
-    return safe_append_event(
-        rt.ledger,
-        FactEventInput(
-            component="codex_runner",
-            action="turn_complete" if turn.ok else "turn_failed",
-            exit_code=turn.exit_code,
-            is_anomaly=anomaly != "NONE",
-            anomaly_type=anomaly,
-            workspace=str(repo),
-            repo=str(repo),
-            raw_diag=turn.detail or turn.reason,
-            duration_ms=int((time.monotonic() - started) * 1000),
-            metrics=turn.metrics,
-            preflight_event_id=turn.preflight_event_id,
-        ),
-    )
 
 
 def merge_receipt_key(repo: str | Path, branch: str, verified_sha: str) -> str | None:
@@ -443,7 +419,7 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
             }
             receipt.update(ok=True, exit_code=0, skipped_llm=True, summary=summary)
         else:
-            evt_id = _record_sandbox_turn(rt, args.repo, turn, started)
+            evt_id = record_codex_turn_event(rt.ledger, args.repo, turn, started)
             receipt.update(
                 ok=turn.ok, exit_code=turn.exit_code, session_id=turn.session_id,
                 summary=turn.summary, reason=turn.reason, detail=turn.detail, metrics=dict(turn.metrics),
@@ -620,7 +596,7 @@ def _make_handlers(rt: RuntimeContainer) -> dict[str, Any]:
                 )
             )
             head_drifted = sandbox_mode == "readonly" and _repo_head(audit_repo) != repo_head_sha
-        evt_id = _record_sandbox_turn(rt, args.repo, turn, started)
+        evt_id = record_codex_turn_event(rt.ledger, args.repo, turn, started)
         output_text = turn.raw_text or turn.summary
         out_written: str | None = None
         if args.out and turn.ok:

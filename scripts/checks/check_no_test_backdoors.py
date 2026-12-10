@@ -7,11 +7,11 @@ import re
 import tokenize
 
 if __package__:
+    from ._common import Finding
     from .plugin_sources import run_gate
-    from .ratchet import Finding, fingerprint, python_fingerprint
 else:
+    from _common import Finding
     from plugin_sources import run_gate
-    from ratchet import Finding, fingerprint, python_fingerprint
 
 
 _MARKERS = re.compile(r"\b(?:is_testing|PYTEST_CURRENT_TEST|CODEX_BLACKBOX_SELFTEST|unittest\s*\.\s*mock)\b")
@@ -37,18 +37,15 @@ def findings(file, source):
             if (isinstance(node, ast.ImportFrom) and not node.level and node.module == "unittest"
                     and any(alias.name == "mock" for alias in node.names)):
                 yield Finding(file, node.lineno, "production code uses unittest.mock",
-                              _PRESCRIPTION, python_fingerprint(ast.unparse(node)))
+                              _PRESCRIPTION)
         source = _without_python_comments(source)
     else:
         source = re.sub(r"/\*.*?\*/|(?m:^[ \t]*(?://|#)[^\n]*)", lambda m: "\n" * m[0].count("\n"),
                         source, flags=re.S)
-    raw_lines = source.splitlines()
     for match in _MARKERS.finditer(source):
         marker = re.sub(r"\s+", "", match[0])
         line = source.count("\n", 0, match.start()) + 1
-        line_text = raw_lines[line - 1] if 0 < line <= len(raw_lines) else marker
-        digest = python_fingerprint(line_text) if is_py else fingerprint(line_text.strip())
-        yield Finding(file, line, f"production code uses {marker}", _PRESCRIPTION, digest)
+        yield Finding(file, line, f"production code uses {marker}", _PRESCRIPTION)
 
 
 if __name__ == "__main__":

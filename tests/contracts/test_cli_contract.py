@@ -7,7 +7,6 @@ from pathlib import Path
 import unittest
 
 from contracts.cli_contract import (
-    BBX_FILE_OPTIONS,
     BBX_SUBCOMMANDS,
     CLI_CONTRACT_VERSION,
     MCP_CORE_SUBCOMMANDS,
@@ -99,6 +98,11 @@ class CliContractTests(unittest.TestCase):
         self.assertIn("repo", validate_bbx_subcommand_options("status", {}, positionals=("", "run")))
         self.assertIsNone(validate_bbx_subcommand_options("status", {}, positionals=("/repo", "run", "slice")))
 
+    def test_shared_parser_rejects_unknown_options_and_missing_values(self):
+        for args in (["--unknown"], ["--sandbox"], ["--sandbox", "--multi-agent"], ["--sandbox=unknown"]):
+            with self.subTest(args=args):
+                self.assertEqual(parse_bbx_subcommand_args("exec", args), (None, []))
+
     def test_inline_json_rules(self):
         for command, options, flag in (
             ("run", {"--findings": "{"}, "--findings"),
@@ -149,6 +153,8 @@ class McpContractTests(unittest.TestCase):
         self.assertEqual(schemas["exec"]["allOf"], [{"oneOf": [{"required": ["prompt"]}, {"required": ["prompt_text"]}]}])
         self.assertNotIn("allOf", schemas["work"])
         self.assertNotIn("allOf", schemas["review"])
+        for name in ("expect_round", "max_attempts"):
+            self.assertEqual(schemas["run"]["properties"][name], {"type": ["string", "integer"]})
         work = schemas["work"]["properties"]
         string = {"type": "string"}
         string_array = {"type": "array", "items": string}
@@ -268,9 +274,6 @@ class McpContractTests(unittest.TestCase):
         self.assertEqual((parsed.run_id, parsed.slice_id), ("--run", "-slice"))
 
     def test_requires_absolute_top_level_host_paths(self):
-        self.assertEqual(BBX_FILE_OPTIONS, {
-            "--prompt", "--instructions", "--schema", "--out", "--slices-file", "--plan", "--prior-review",
-        })
         for command, args in (
             ("status", {"repo": "~/repo"}),
             ("exec", {"repo": "repo", "prompt": "/prompt.txt"}),

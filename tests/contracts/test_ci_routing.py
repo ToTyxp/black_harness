@@ -42,14 +42,15 @@ class RoutingTests(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def test_collects_all_four_git_sources_and_rename_endpoints(self):
-        self.write("docs/move me.md")
+        archived_note = ".agents/notes/archived/move me.md"
+        self.write(archived_note)
         self.write("tests/contracts/test_deleted.py")
         base = self.commit("rename and deletion sources")
         self.git("checkout", "-qb", "feature")
         self.write("docs/committed.md")
         self.commit("committed docs")
         (self.root / "scripts").mkdir()
-        self.git("mv", "docs/move me.md", "scripts/renamed\nfile.py")
+        self.git("mv", archived_note, "scripts/renamed\nfile.py")
         (self.root / "tests/contracts/test_deleted.py").unlink()
         self.write("docs/untracked.md")
         self.write("ignored.tmp")
@@ -58,7 +59,7 @@ class RoutingTests(unittest.TestCase):
 
         self.assertEqual(route.base_sha, base)
         self.assertEqual(route.paths, (
-            "docs/committed.md", "docs/move me.md", "docs/untracked.md",
+            archived_note, "docs/committed.md", "docs/untracked.md",
             "scripts/renamed\nfile.py", "tests/contracts/test_deleted.py",
         ))
         self.assertEqual(route.tier, "release-full")
@@ -66,14 +67,43 @@ class RoutingTests(unittest.TestCase):
         self.assertIn("deleted", route.reason)
 
     def test_docs_and_local_notes_only(self):
-        self.write(".agents/notes/archived/a.md")
+        self.write(".agents/notes/proposed/a.md")
         self.write("docs/postmortem/a.md")
         self.write("README.md", "Updated\n")
+        self.write("AGENTS.md")
         self.write("TODO.md")
         route = router.route_changes(self.root, self.base)
         self.assertEqual(route.tier, "docs-only")
-        self.assertTrue(route.history)
+        self.assertFalse(route.history)
         self.assertFalse(route.modules)
+
+    def test_archived_note_edit_routes_to_history_without_tests(self):
+        archive = ".agents/notes/archived/a.md"
+        self.write(archive)
+        base = self.commit("archive note")
+        self.write(archive, "Modified archive\n")
+
+        route = router.route_changes(self.root, base)
+
+        self.assertEqual((route.tier, route.paths), ("docs-only", (archive,)))
+        self.assertTrue(route.history)
+
+    def test_history_accepts_uppercase_base_sha(self):
+        archive = ".agents/notes/archived/a.md"
+        self.write(archive)
+        base = self.commit("archive note").upper()
+        args = ["--root", str(self.root), "--mode", "history", "--base-sha", base]
+
+        output = StringIO()
+        with redirect_stdout(output):
+            result = check_docs_and_notes.main(args)
+        self.assertEqual(result, 0, output.getvalue())
+
+        self.write(archive, "Modified archive\n")
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(check_docs_and_notes.main(args), 1)
+        self.assertIn("existing archive entry was changed or removed", output.getvalue())
 
     def test_execution_boxes_route_to_contracts_and_all_core_assembly_tests(self):
         cases = (
@@ -133,7 +163,7 @@ class RoutingTests(unittest.TestCase):
                     self.write(path)
                 route = router.route_changes(self.root, self.base)
                 self.assertEqual(route.tier, "core-full")
-                self.assertEqual(route.history, paths[0].startswith("scripts/checks/"))
+                self.assertEqual(route.history, paths == ("scripts/checks/docs_history.py",))
                 for path in paths:
                     (self.root / path).unlink()
 
@@ -297,6 +327,11 @@ class RoutingTests(unittest.TestCase):
 
 
 class RouteExecutionTests(unittest.TestCase):
+    def test_git_oid_accepts_both_hex_cases_for_supported_hashes(self):
+        for oid in (b"aF" * 20, b"Ab" * 32):
+            with self.subTest(oid=oid):
+                self.assertEqual(router._oid(oid + b"\n"), oid.decode().lower())
+
     def test_core_assembly_matches_existing_production_core_test_modules(self):
         self.assertEqual(router.CORE_EXCLUDE_MODULES, router.RELEASE_SMOKE_MODULES)
         modules = {

@@ -18,7 +18,7 @@ from contracts.worktree_contract import (
 from vocab import BbxError, parse_run_id, parse_slice_id
 
 from . import _clones as clones, _delivery as delivery, _git as g, _verify
-from ._rounds import SliceRounds, item_for, latest, missing_spec, require_open, slice_base, spec
+from ._rounds import SliceRounds, item_for, latest, missing_spec, require_open, slice_base, spec, staged_round
 from ._state import directory, sync_directory
 from .hooks.rules import fold, scope_patterns
 
@@ -217,7 +217,7 @@ class WorktreeOccEngine:
         for sid in planned:
             if sid not in results:
                 item = run["slices"][sid]
-                attempt = next(row for row in item["rounds"] if row["round_id"] == item["staged_round_id"])
+                attempt = staged_round(item)
                 results[sid] = {**attempt, "ok": True, "run_id": run_id, "slice_id": sid, "staged": True,
                                 "staged_oid": item["staged_oid"], "staged_ref": g.staged_ref(run_id, sid),
                                 "reused_staged": True}
@@ -467,9 +467,7 @@ class WorktreeOccEngine:
                 wt = clones.worker_path(state, run_id, slice_id)
                 if str(wt) != item["wt_real"] or item["slice_id"] != slice_id:
                     raise BbxError("recast", "WORKER_PATH_DENY", str(wt))
-                directory(wt.parent.parent)
-                directory(wt.parent)
-                directory(wt)
+                clones.validate_worker_directory(wt)
                 base = slice_base(run, item)
                 if not pending:
                     require_open(run, item)
@@ -558,7 +556,7 @@ class WorktreeOccEngine:
         try:
             repo, state = g.repository(repo)
             target = delivery.child_ref(branch)
-            expected = delivery._child_path(state, target)
+            expected = delivery.child_path(state, target)
             snapshot = delivery.load_branch_snapshot(state, target)
             registered = snapshot is not None and delivery.registered_child(repo, state, target) is not None
             return BranchWorktreeStatus(child_wt=expected, registered=registered,
@@ -590,7 +588,7 @@ class WorktreeOccEngine:
                 for item in slices.values():
                     specs = [item["spec"]]
                     if item["staged_oid"]:
-                        staged = next(row for row in item["rounds"] if row["round_id"] == item["staged_round_id"])
+                        staged = staged_round(item)
                         specs.append(staged["spec"])
                     for value in specs:
                         if not _covers_protection(value, required):

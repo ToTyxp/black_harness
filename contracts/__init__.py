@@ -1,7 +1,6 @@
 """Capability and event bus seam IR contracts for BBX V10."""
 
 from .cli_contract import (
-    BBX_FILE_OPTIONS,
     BBX_SUBCOMMANDS,
     OptionSpec,
     SubcommandSpec,
@@ -74,7 +73,6 @@ __all__ = [
     "AUTO_HEALABLE_REASONS",
     "ApprovalHandler",
     "AuthKind",
-    "BBX_FILE_OPTIONS",
     "BBX_SUBCOMMANDS",
     "BranchBindingLookup",
     "BranchContract",

@@ -49,18 +49,22 @@ def sync_directory(path):
         os.close(fd)
 
 
-def write_json(path, data):
+def write_bytes_atomic(path, data, *, mode=0o600):
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(data, stream, ensure_ascii=True, sort_keys=True)
-            stream.write("\n")
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
             stream.flush()
+            os.fchmod(stream.fileno(), mode)
             os.fsync(stream.fileno())
         os.replace(name, path)
         sync_directory(path.parent)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def write_json(path, data):
+    write_bytes_atomic(path, (json.dumps(data, ensure_ascii=True, sort_keys=True) + "\n").encode("utf-8"))
 
 
 def read_json(path):

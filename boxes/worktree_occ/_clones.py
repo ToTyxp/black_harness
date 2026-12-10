@@ -12,7 +12,7 @@ import tempfile
 from vocab import BbxError, CHILD_WORKTREES_DIR
 
 from . import _git as g
-from ._state import directory, sync_directory, write_json
+from ._state import directory, sync_directory, write_bytes_atomic, write_json
 from .hooks.rules import body_lines, check_changes, fold, raw_changes, repo_path
 
 _HERE = Path(__file__).resolve().parent
@@ -99,12 +99,11 @@ def worker_path(state, run_id, slice_id):
     return state.workspace_root / run_id / f"wt-{slice_id}"
 
 
-def _work_directory(path, *, create=False):
+def validate_worker_directory(path, *, create=False):
     for parent in (path.parent.parent, path.parent, path):
         directory(parent, create=create and parent != path)
     if path.resolve() != path:
         raise BbxError("clone", "WORKER_PATH_DENY", str(path))
-    return path
 
 
 def _read_config(store):
@@ -119,7 +118,7 @@ def _read_config(store):
 
 
 def inspect_worker(path, run_id, slice_id, fence):
-    _work_directory(path)
+    validate_worker_directory(path)
     store = path / _STEP
     try:
         directory(path / ".task-tmp")
@@ -158,15 +157,11 @@ def _ensure_worker_exclude(store):
     if _WORKER_EXCLUDE.rstrip(b"\n") in existing.splitlines():
         return
     separator = b"\n" if existing and not existing.endswith(b"\n") else b""
-    with tempfile.TemporaryDirectory(dir=info, prefix=".exclude-") as scratch:
-        new = Path(scratch) / "exclude"
-        new.write_bytes(existing + separator + _WORKER_EXCLUDE)
-        new.chmod(0o600)
-        new.replace(exclude)
+    write_bytes_atomic(exclude, existing + separator + _WORKER_EXCLUDE)
 
 
 def create_worker(repo, path, base, run_id, slice_id, hooks, fence):
-    _work_directory(path, create=True)
+    validate_worker_directory(path, create=True)
     if path.exists():
         _ensure_worker_exclude(inspect_worker(path, run_id, slice_id, fence))
         return

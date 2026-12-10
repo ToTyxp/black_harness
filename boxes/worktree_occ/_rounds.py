@@ -3,9 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import asdict
 import json
-import os
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 from contracts.runner_contract import (
     VALID_REASONING_EFFORTS, WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult, escalate_effort,
@@ -14,7 +12,7 @@ from contracts.worktree_contract import AUTO_HEALABLE_REASONS, SliceScope, Slice
 from vocab import BbxError
 
 from . import _clones as clones, _git as g, _verify
-from ._state import sync_directory
+from ._state import write_bytes_atomic
 from .hooks.rules import repo_path, scope_patterns
 
 
@@ -80,9 +78,13 @@ def item_for(run, sid):
     return item
 
 
-def require_open(run, item, *, rebase=False):
+def _require_run_open(run, *, phase):
     if run["landed"] is not None or run["pending_landing"] is not None or run.get("merged_verified_sha"):
-        raise BbxError("run", "RUN_CLOSED", run["run_id"])
+        raise BbxError(phase, "RUN_CLOSED", run["run_id"])
+
+
+def require_open(run, item, *, rebase=False):
+    _require_run_open(run, phase="run")
     if item["slice_id"] in (run.get("partial_landed") or {}).get("slice_heads", {}):
         raise BbxError("run", "SLICE_ALREADY_LANDED", item["slice_id"])
     if not rebase and (item["staged_oid"] or item["pending_stage"]):
@@ -101,8 +103,37 @@ def latest(item):
     return item["rounds"][-1] if item["rounds"] else None
 
 
+def staged_round(item):
+    round_id = item["staged_round_id"]
+    return next(row for row in item["rounds"] if row["round_id"] == round_id)
+
+
+def _check_expected_round(item, expect_round):
+    number = len(item["rounds"])
+    if expect_round is not None and expect_round != (number or None):
+        raise BbxError("round", "ROUND_CONFLICT", f"Expected {expect_round}, found {number or None}")
+    return number
+
+
+def _require_complete_spec(item):
+    if missing := missing_spec(item["spec"]):
+        raise BbxError("spec", "SPEC_INCOMPLETE", ", ".join(missing))
+
+
+def _validate_round_preflight(item, expect_round, continuation):
+    number = _check_expected_round(item, expect_round)
+    if continuation and not number:
+        raise BbxError("round", "NO_ROUND_TO_CONTINUE", item["slice_id"])
+    _require_complete_spec(item)
+    return number
+
+
 def _round_session(attempt):
     return attempt.get("turn", {}).get("session_id") or attempt.get("session_id")
+
+
+def _turn_timed_out(exit_code, reason):
+    return exit_code == 124 or reason == "turn_timeout"
 
 
 def _retry_findings(attempt):
@@ -177,20 +208,7 @@ def _export_patch(wt, pending):
                      pending["old_base_sha"], pending["old_head_sha"])
     if path.is_file() and not path.is_symlink() and path.read_bytes() == patch:
         return
-    _write_patch(path, patch)
-
-
-def _write_patch(path, patch):
-    with NamedTemporaryFile(dir=path.parent, prefix=".prior-slice-", delete=False) as stream:
-        temp = Path(stream.name)
-        try:
-            stream.write(patch)
-            stream.flush()
-            os.fsync(stream.fileno())
-            os.replace(temp, path)
-            sync_directory(path.parent)
-        finally:
-            temp.unlink(missing_ok=True)
+    write_bytes_atomic(path, patch)
 
 
 class SliceRounds:
@@ -218,14 +236,8 @@ class SliceRounds:
             run = state.run(run_id)
             item = item_for(run, sid)
             require_open(run, item)
+            number = _validate_round_preflight(item, expect_round, continuation)
             previous = latest(item)
-            number = len(item["rounds"])
-            if expect_round is not None and expect_round != (number or None):
-                raise BbxError("round", "ROUND_CONFLICT", f"Expected {expect_round}, found {number or None}")
-            if continuation and not previous:
-                raise BbxError("round", "NO_ROUND_TO_CONTINUE", sid)
-            if missing := missing_spec(item["spec"]):
-                raise BbxError("spec", "SPEC_INCOMPLETE", ", ".join(missing))
             interrupted = previous and previous["state"] == "started"
             can_reverify = reverify and previous and (
                 previous["dispatch_kind"] == "reverify" or previous.get("turn", {}).get("worker_state") == "completed"
@@ -253,8 +265,7 @@ class SliceRounds:
             base = slice_base(run, item)
             if reverify and not self._candidate(item, base):
                 raise BbxError("reverify", "NO_COMPLETED_CANDIDATE", self._reverify_denial(item, base))
-            if missing := missing_spec(item["spec"]):
-                raise BbxError("spec", "SPEC_INCOMPLETE", ", ".join(missing))
+            _require_complete_spec(item)
             attempt = {
                 "round_id": f"r{number + 1}", "state": "started", "spec_version": item["spec_version"],
                 "spec": item["spec"], "expected_head_sha": item["head_sha"], "base_sha": base,
@@ -343,13 +354,7 @@ class SliceRounds:
             run = state.run(run_id)
             item = item_for(run, sid)
             require_open(run, item, rebase=True)
-            number = len(item["rounds"])
-            if expect_round is not None and expect_round != (number or None):
-                raise BbxError("round", "ROUND_CONFLICT", f"Expected {expect_round}, found {number or None}")
-            if continuation and not number:
-                raise BbxError("round", "NO_ROUND_TO_CONTINUE", sid)
-            if missing := missing_spec(item["spec"]):
-                raise BbxError("spec", "SPEC_INCOMPLETE", ", ".join(missing))
+            _validate_round_preflight(item, expect_round, continuation)
             wt = Path(item["wt_real"])
             store = clones.inspect_worker(wt, run_id, sid, self.fence)
             ref = g.staged_ref(run_id, sid)
@@ -412,9 +417,7 @@ class SliceRounds:
                 if reverify and auto_stage and (pending := item.get("pending_stage")) and not item.get("staged_oid"):
                     attempt = latest(item)
                     if expect_round is not None:
-                        number = len(item["rounds"]) or None
-                        if expect_round != number:
-                            raise BbxError("round", "ROUND_CONFLICT", f"Expected {expect_round}, found {number}")
+                        number = _check_expected_round(item, expect_round)
                         if attempt.get("round_id") != f"r{number}" or attempt.get("pinned_oid") != pending:
                             raise BbxError("round", "ROUND_CONFLICT", f"Pending stage does not match r{number}")
                     staged = self.stage(repo, state, run_id, sid, cleanup=False)
@@ -430,7 +433,7 @@ class SliceRounds:
             attempt.setdefault("findings", findings)
             effective_effort = effort or attempt["spec"].get("effort")
             result = self._run_attempt(repo, state, run, item, attempt, model, effective_effort, reverify, resume)
-            timed_out = result["turn"]["exit_code"] == 124 or result["reason"] == "turn_timeout"
+            timed_out = _turn_timed_out(result["turn"]["exit_code"], result["reason"])
             if timed_out:
                 healable = (result["fence_ok"] is True and _round_session(result)
                             and (result["delta_commits"] or result.get("dirty_paths")))
@@ -483,7 +486,7 @@ class SliceRounds:
         if completed or turn.can_retry_salvage or turn.ok:
             try:
                 result.update(self._audit(repo, run, item, attempt,
-                                          clean=completed or turn.exit_code == 124 or turn.reason == "turn_timeout"))
+                                          clean=completed or _turn_timed_out(turn.exit_code, turn.reason)))
                 if completed:
                     head = item["head_sha"]
                     prior = next((row for row in reversed(item["rounds"])
@@ -523,8 +526,7 @@ class SliceRounds:
             staged = item["staged_oid"]
             ref = g.staged_ref(run_id, sid)
             if staged is None:
-                if run["landed"] or run["pending_landing"] or run.get("merged_verified_sha"):
-                    raise BbxError("stage", "RUN_CLOSED", run_id)
+                _require_run_open(run, phase="stage")
                 attempt = latest(item)
                 pending = item["pending_stage"]
                 if not pending:
