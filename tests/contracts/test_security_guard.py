@@ -617,6 +617,13 @@ class SecurityGuardContractTests(unittest.TestCase):
         git(self.repo, "commit", "-am", "protected upstream change")
         self.assertEqual(self.host(command="git merge main", login=self.protected_lock).action, "deny")
         self.assertEqual(self.host(command="git merge main", login=self.lock).action, "allow")
+        untracked = self.child / "docs/untracked.txt"
+        untracked.touch()
+        verdict = self.host(command="git add -A", login=self.protected_lock)
+        self.assertEqual((verdict.action, verdict.reason), (
+            "deny", "Command writes to a path protected by the branch lock.",
+        ))
+        untracked.unlink()
         verdict = self.host(command="git restore --source=main .", login=self.protected_lock)
         self.assertEqual((verdict.action, verdict.reason), (
             "deny", "Command writes to a path protected by the branch lock.",
