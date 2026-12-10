@@ -88,6 +88,23 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual((route.tier, route.paths), ("docs-only", (archive,)))
         self.assertTrue(route.history)
 
+    def test_history_accepts_uppercase_base_sha(self):
+        archive = ".agents/notes/archived/a.md"
+        self.write(archive)
+        base = self.commit("archive note").upper()
+        args = ["--root", str(self.root), "--mode", "history", "--base-sha", base]
+
+        output = StringIO()
+        with redirect_stdout(output):
+            result = check_docs_and_notes.main(args)
+        self.assertEqual(result, 0, output.getvalue())
+
+        self.write(archive, "Modified archive\n")
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(check_docs_and_notes.main(args), 1)
+        self.assertIn("existing archive entry was changed or removed", output.getvalue())
+
     def test_execution_boxes_route_to_contracts_and_all_core_assembly_tests(self):
         cases = (
             ("worktree_occ", "_delivery.py", ("test_occ_verifier", "test_codex_runner")),

@@ -11,7 +11,7 @@ LOCAL_NOTES = frozenset({"TODO.md", "IDEAS.md", "LEARNINGS.md"})
 NOTES_DIR = ".agents/notes"
 ARCHIVED_NOTES_DIR = NOTES_DIR + "/archived"
 BASE_IGNORED_DIRS = frozenset({".git", ".task-tmp", "__pycache__", "node_modules", ".venv"})
-COMMIT_SHA_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+COMMIT_SHA_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 
 
 @dataclass(frozen=True)

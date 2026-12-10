@@ -10,6 +10,11 @@ import re
 import subprocess
 import sys
 
+if __package__:
+    from .checks._common import COMMIT_SHA_RE
+else:
+    from checks._common import COMMIT_SHA_RE
+
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST_DIRECTORIES = ("tests/contracts", "tests/assembly")
@@ -90,7 +95,6 @@ BOX_TESTS = {
 DIFF_OPTIONS = (
     "--name-status", "-z", "-M", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
 )
-COMMIT_SHA = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 
 
 @dataclass(frozen=True)
@@ -116,7 +120,7 @@ def _git(root, *args):
 
 def _oid(output):
     sha = os.fsdecode(output).strip()
-    if not COMMIT_SHA.fullmatch(sha):
+    if not COMMIT_SHA_RE.fullmatch(sha):
         raise ValueError("Git did not return a full commit SHA")
     return sha.lower()
 
