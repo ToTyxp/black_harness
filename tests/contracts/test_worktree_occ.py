@@ -217,7 +217,7 @@ class WorktreeOccExam(OccTestBase):
         self.assertEqual(slices[1]["spec"]["verify_cmd"], "  ")
 
     def test_work_rejects_slice_overrides_of_the_batch_session(self):
-        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        engine = WorktreeOccEngine(self.unexpected_worker)
         spec = {"intent": "Write a file", "agy_session_dir": str(self.root / "override")}
         for item in ({"slice_id": "flat", **spec}, {"slice_id": "nested", "spec": spec}):
             with self.subTest(slice_id=item["slice_id"]), self.assertRaises(BbxError) as caught:

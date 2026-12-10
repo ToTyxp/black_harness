@@ -2,7 +2,6 @@
 
 from contextlib import suppress
 import os
-from pathlib import Path
 import shlex
 import shutil
 import signal
@@ -103,7 +102,7 @@ class OccVerifierExam(OccTestBase):
         self.assertEqual(result["reason"], "VERIFY_NONZERO_EXIT")
 
     def test_verify_js_cache_paths_and_pnpm_configuration(self):
-        cache = self.root / ".cache/bbx-verify"
+        cache = self.home / ".cache/bbx-verify"
         frozen = (
             'test "$npm_config_cache" = "$1/npm" '
             '&& test "$pnpm_config_store_dir" = "$1/pnpm-store" '
@@ -113,15 +112,14 @@ class OccVerifierExam(OccTestBase):
         )
         if pnpm := shutil.which("pnpm"):
             frozen += f' && test "$({shlex.quote(pnpm)} config get store-dir)" = "$pnpm_config_store_dir"'
-        with patch.object(Path, "home", return_value=self.root):
-            result = _verify.verify(self.repo, self.base, f"set -- {shlex.quote(str(cache))}; {frozen}")
+        result = _verify.verify(self.repo, self.base, f"set -- {shlex.quote(str(cache))}; {frozen}")
         self.assertTrue(result["ok"], result)
         for name in ("npm", "pnpm-store", "yarn", "yarn-global"):
             self.assertTrue((cache / name).is_dir())
             self.assertEqual(list((cache / name).glob(".write-check-*")), [])
 
     def test_verify_falls_back_when_an_existing_cache_is_read_only(self):
-        read_only = self.root / ".cache/bbx-verify/yarn"
+        read_only = self.home / ".cache/bbx-verify/yarn"
         read_only.mkdir(parents=True)
         read_only.chmod(0o500)
         self.addCleanup(read_only.chmod, 0o700)
@@ -139,12 +137,11 @@ class OccVerifierExam(OccTestBase):
                 raise PermissionError(str(read_only))
             return probe(**kwargs)
 
-        with patch.object(Path, "home", return_value=self.root):
-            if os.access(read_only, os.W_OK):
-                with patch.object(tempfile, "NamedTemporaryFile", side_effect=deny_read_only):
-                    result = _verify.verify(self.repo, self.base, frozen)
-            else:
+        if os.access(read_only, os.W_OK):
+            with patch.object(tempfile, "NamedTemporaryFile", side_effect=deny_read_only):
                 result = _verify.verify(self.repo, self.base, frozen)
+        else:
+            result = _verify.verify(self.repo, self.base, frozen)
         self.assertTrue(result["ok"], result)
 
 

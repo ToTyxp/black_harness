@@ -28,7 +28,7 @@ class OccBranchSnapshotExam(OccTestBase):
         self.assertFalse(checkout.exists())
 
     def test_cow_from_delivery_worktree_carries_main_for_review_diff(self):
-        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        engine = WorktreeOccEngine(self.unexpected_worker)
         child = Path(engine.child_create(self.repo, "delivery").child_wt)
         (child / "base.txt").write_text("delivery change\n", encoding="utf-8")
         for staged in (False, True):
@@ -50,12 +50,8 @@ class OccBranchSnapshotExam(OccTestBase):
             self.assertEqual(command(checkout, "diff", "refs/heads/main...HEAD").stdout, expected)
 
     def test_branch_snapshot_lock_order_and_policy_reentrancy(self):
-        def worker(request):
-            self.commit(request)
-            return complete()
-
-        engine = WorktreeOccEngine(worker)
-        _, state = _git.repository(self.repo)
+        engine = WorktreeOccEngine(self.commit_worker)
+        state = self.repo_state
         with state.policy_lock():
             with patch("boxes.worktree_occ._state.file_lock", side_effect=AssertionError("second flock")):
                 with state.policy_lock():
@@ -96,7 +92,7 @@ class OccBranchSnapshotExam(OccTestBase):
               patch.object(_clones, "create_worker", side_effect=clone_without_policy)):
             self.init(engine, "one")
             self.assertIn(("run_lock", "policy_lock"), acquisitions)
-            self.assertTrue(engine.run_slice(self.repo, "batch", "one", auto_stage=True)["staged"])
+            self.run_and_stage(engine, "one")
             acquisitions.clear()
             with state.slice_lock("batch", "one"):
                 self.assertTrue(engine.land_batch(self.repo, "batch")["advanced"])
@@ -109,11 +105,7 @@ class OccBranchSnapshotExam(OccTestBase):
             self.assertEqual(acquisitions, {("policy_lock",)})
 
     def test_contract_upsert_rechecks_old_staged_slice_at_publication(self):
-        def worker(request):
-            self.commit(request)
-            return complete()
-
-        engine = WorktreeOccEngine(worker)
+        engine = WorktreeOccEngine(self.commit_worker)
         contract = BranchContract(goal="Ship", gate="test -f base.txt", agy_session_dir=str(self.root))
         original = engine.branch_configure(self.repo, "delivery", contract)
         self.assertEqual(original.contract_version, 1)
@@ -122,7 +114,7 @@ class OccBranchSnapshotExam(OccTestBase):
             engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True})
         run = self.init(engine, "late")
         self.assertEqual(run["slices"]["late"]["spec"]["contract_version"], original.contract_version)
-        self.assertTrue(engine.run_slice(self.repo, "batch", "late", auto_stage=True)["staged"])
+        self.run_and_stage(engine, "late")
         updated = replace(contract, protect=("src/late.txt",))
         prepare = _delivery._prepare
 

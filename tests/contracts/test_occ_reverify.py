@@ -3,7 +3,6 @@
 import unittest
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _git
 from contracts.runner_contract import TurnResult
 from tests.contracts._occ_test_base import OccTestBase, complete, parsed_prompt
 from vocab import BbxError
@@ -23,7 +22,7 @@ class OccReverifyExam(OccTestBase):
         engine = WorktreeOccEngine(worker)
         run = self.init(engine, "blocked", command_line="exit 1")
         # Model a stored slice from when the branch gate was inherited.
-        _, state = _git.repository(self.repo)
+        state = self.repo_state
         run["slices"]["blocked"]["spec"]["gate"] = "test -f base.txt"
         state.save_run(run)
 

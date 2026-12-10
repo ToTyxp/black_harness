@@ -6,13 +6,12 @@ from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
-from tests.contracts._occ_test_base import OccTestBase, complete
+from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, complete
 from vocab import BbxError
 
 
 class OccStageRecoveryExam(OccTestBase):
-    def interrupt_reverify_stage(self, engine, sid):
-        staged_ref = _git.staged_ref("batch", sid)
+    def interrupt_at_staged_ref(self, staged_ref):
         publish = _git.publish_ref
 
         def interrupt(repo, ref, oid):
@@ -20,29 +19,22 @@ class OccStageRecoveryExam(OccTestBase):
             if ref == staged_ref:
                 raise KeyboardInterrupt
 
-        with patch.object(_git, "publish_ref", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+        return patch.object(_git, "publish_ref", side_effect=interrupt)
+
+    def interrupt_reverify_stage(self, engine, sid):
+        staged_ref = _git.staged_ref("batch", sid)
+        with self.interrupt_at_staged_ref(staged_ref), self.assertRaises(KeyboardInterrupt):
             engine.reverify_slice(self.repo, "batch", sid, auto_stage=True, expect_round=1)
         return staged_ref
 
     def test_work_retry_finishes_pending_stage_without_dispatch_or_verification(self):
-        def worker(request):
-            self.commit(request)
-            return complete()
-
-        dispatch = Mock(side_effect=worker)
+        dispatch = Mock(side_effect=self.commit_worker)
         engine = WorktreeOccEngine(dispatch)
         options = dict(branch="delivery", run_id="batch", head_start_sec=0,
-                       default_verify_cmd="test -f base.txt",
+                       default_verify_cmd=DEFAULT_VERIFY_CMD,
                        slices=[{"slice_id": "resume", "intent": "Write a file", "scope": {"allowed": ["src/**"]}}])
         staged_ref = _git.staged_ref("batch", "resume")
-        publish = _git.publish_ref
-
-        def interrupt(repo, ref, oid):
-            publish(repo, ref, oid)
-            if ref == staged_ref:
-                raise KeyboardInterrupt
-
-        with patch.object(_git, "publish_ref", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+        with self.interrupt_at_staged_ref(staged_ref), self.assertRaises(KeyboardInterrupt):
             engine.work(self.repo, **options)
         pending = engine.status(self.repo, "batch")["run"]["slices"]["resume"]
         oid = pending["pending_stage"]
@@ -65,13 +57,9 @@ class OccStageRecoveryExam(OccTestBase):
         self.assertEqual((Path(result["child_wt"]) / "src/resume.txt").read_text(), "resume\n")
 
     def test_reverify_auto_stage_checks_expect_round_before_resuming_pending_stage(self):
-        def worker(request):
-            self.commit(request)
-            return complete()
-
-        engine = WorktreeOccEngine(worker)
+        engine = WorktreeOccEngine(self.commit_worker)
         run = self.init(engine, "resume")
-        _, state = _git.repository(self.repo)
+        state = self.repo_state
         worker_wt = Path(run["slices"]["resume"]["wt_real"])
         first = engine.run_slice(self.repo, "batch", "resume")
         self.assertTrue(first["ok"], first)
@@ -111,7 +99,7 @@ class OccStageRecoveryExam(OccTestBase):
         engine = WorktreeOccEngine(worker)
         run = self.init(engine, "first", "second")
         worker_wt = Path(run["slices"]["second"]["wt_real"])
-        self.assertTrue(engine.run_slice(self.repo, "batch", "first", auto_stage=True)["staged"])
+        self.run_and_stage(engine, "first")
         self.assertTrue(engine.run_slice(self.repo, "batch", "second")["ok"])
         self.interrupt_reverify_stage(engine, "second")
         resumed = engine.reverify_slice(self.repo, "batch", "second", auto_stage=True)

@@ -7,7 +7,7 @@ from unittest.mock import patch
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git
 from boxes.worktree_occ._state import file_lock
-from tests.contracts._occ_test_base import OccTestBase, command, complete, parsed_prompt
+from tests.contracts._occ_test_base import OccTestBase, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
 
@@ -15,19 +15,14 @@ class OccHandoffExam(OccTestBase):
     def add_shared_base(self):
         lines = [f"line {number}\n".encode() for number in range(40)]
         (self.repo / "src/shared.txt").write_bytes(b"".join(lines))
-        command(self.repo, "add", ".")
-        command(self.repo, "commit", "-m", "Shared base")
+        commit_paths(self.repo, "Shared base", ".")
         return lines
 
     def test_handoff_recovers_under_policy_lock_and_never_advances_zero_slices(self):
-        def worker(request):
-            self.commit(request)
-            return complete()
-
-        engine = WorktreeOccEngine(worker)
+        engine = WorktreeOccEngine(self.commit_worker)
         run = self.init(engine, "ready", "later")
         child = Path(run["child_wt"])
-        _, state = _git.repository(self.repo)
+        state = self.repo_state
         advance = _git.advance
 
         with patch.object(_git, "advance") as unexpected:
@@ -38,7 +33,7 @@ class OccHandoffExam(OccTestBase):
         self.assertIsNone(empty["landed_oid"])
         self.assertEqual(empty["pending_slices"], ["ready", "later"])
         self.assertIsNone(state.run("batch")["partial_landed"])
-        self.assertTrue(engine.run_slice(self.repo, "batch", "ready", auto_stage=True)["staged"])
+        self.run_and_stage(engine, "ready")
 
         def interrupted(*args, **kwargs):
             with self.assertRaises(BbxError) as err, file_lock(state.root / ".policy.lock", blocking=False):
@@ -62,16 +57,8 @@ class OccHandoffExam(OccTestBase):
         self.assertEqual(zero["pending_slices"], ["later"])
         self.assertIsNone(state.run("batch")["pending_landing"])
         self.assertIsNone(_git.ref_oid(self.repo, _delivery.prepared_ref(run)))
-        self.assertTrue(engine.run_slice(self.repo, "batch", "later", auto_stage=True)["staged"])
-        git = _git.git
-
-        def after_checkout(repo, *args, **kwargs):
-            result = git(repo, *args, **kwargs)
-            if repo == child and args[:3] == ("read-tree", "-m", "-u"):
-                raise KeyboardInterrupt
-            return result
-
-        with patch.object(_git, "git", side_effect=after_checkout), self.assertRaises(KeyboardInterrupt):
+        self.run_and_stage(engine, "later")
+        with self.interrupt_after_checkout(child), self.assertRaises(KeyboardInterrupt):
             engine.land_batch(self.repo, "batch", handoff=True)
         self.assertEqual(_git.head(child), recovered["landed_oid"])
         self.assertTrue((child / "src/later.txt").exists())

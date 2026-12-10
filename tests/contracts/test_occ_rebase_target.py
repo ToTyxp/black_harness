@@ -8,12 +8,12 @@ from boxes.security_guard.git_fence import check_git_fence
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
 from contracts.runner_contract import TurnResult
-from tests.contracts._occ_test_base import OccTestBase, command, parsed_prompt
+from tests.contracts._occ_test_base import OccTestBase, commit_paths, parsed_prompt
 
 
 class OccTargetRebaseExam(OccTestBase):
     def test_rebase_target_recovers_with_loose_and_packed_objects_in_same_session(self):
-        _, state = _git.repository(self.repo)
+        state = self.repo_state
         for mode, file_count in (("loose", 1), ("pack", 120)):
             with self.subTest(mode=mode):
                 calls = []
@@ -31,16 +31,14 @@ class OccTargetRebaseExam(OccTestBase):
                     slices=[{"slice_id": "one", "intent": "Change the slice", "verify_cmd": "test -f base.txt",
                              "scope": {"allowed": ["src/**"]}}],
                 )["run"]
-                first = engine.run_slice(self.repo, mode, "one", auto_stage=True)
-                self.assertTrue(first["staged"], first)
+                first = self.run_and_stage(engine, "one", run_id=mode)
                 wt = Path(run["slices"]["one"]["wt_real"])
                 store = wt / ".task-tmp/step-repo.git"
                 patch_file = wt / ".task-tmp/prior-slice.patch"
                 child = Path(run["child_wt"])
                 for index in range(file_count):
                     (child / f"target-{index}").write_text(f"Target content {index}\n")
-                command(child, "add", ".")
-                command(child, "commit", "-m", "Advance the target")
+                commit_paths(child, "Advance the target", ".")
                 target = _git.head(child)
                 before_packs = set((store / "objects/pack").glob("*.pack"))
                 (wt / "untracked").touch()

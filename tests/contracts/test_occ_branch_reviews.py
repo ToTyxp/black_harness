@@ -14,7 +14,7 @@ from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git
 from boxes.worktree_occ._state import write_json
 from contracts.worktree_contract import BranchContract
-from tests.contracts._occ_test_base import OccTestBase, command, complete, parsed_prompt
+from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
 
@@ -76,7 +76,7 @@ class OccBranchReviewExam(OccTestBase):
         self.assertEqual(plan.read_text(encoding="utf-8"), "# Delivery\n")
 
     def test_reviews_pin_both_oids_and_append_with_cas(self):
-        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        engine = WorktreeOccEngine(self.unexpected_worker)
         contract = BranchContract(goal="Review", agy_session_dir=str(self.root))
         instance = engine.branch_configure(self.repo, "delivery", contract)
         child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
@@ -166,7 +166,7 @@ class OccBranchReviewExam(OccTestBase):
         self.assertEqual(status(), "UNREVIEWED")
 
     def _reviewed_branch(self, *, aligned=True):
-        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        engine = WorktreeOccEngine(self.unexpected_worker)
         engine.branch_configure(self.repo, "delivery", BranchContract(goal="Review", agy_session_dir=str(self.root)))
         child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
         (child / "base.txt").write_text("child\n", encoding="utf-8")
@@ -226,7 +226,7 @@ class OccBranchReviewExam(OccTestBase):
         self.assertEqual(branch["review_status"], "FRESH")
         self.assertIs(branch["latest_review"]["gate_only_refresh"], True)
 
-        _, state = _git.repository(self.repo)
+        state = self.repo_state
         snapshot_path = _delivery._instance_path(state, review.target_ref)
         snapshot_data = json.loads(snapshot_path.read_bytes())
         # The rollback reader ignores extra snapshot keys and unpacks each review row.
@@ -250,7 +250,7 @@ class OccBranchReviewExam(OccTestBase):
 
     def test_review_record_without_frozen_objective_evidence_cannot_refresh(self):
         engine, _, _ = self._reviewed_branch()
-        _, state = _git.repository(self.repo)
+        state = self.repo_state
         snapshot_path = _delivery._instance_path(state, "refs/heads/feat/delivery")
         snapshot_data = json.loads(snapshot_path.read_bytes())
         del snapshot_data["review_evidence"]
@@ -264,7 +264,7 @@ class OccBranchReviewExam(OccTestBase):
 
     def test_inline_review_evidence_survives_snapshot_rewrite(self):
         _, _, first = self._reviewed_branch()
-        _, state = _git.repository(self.repo)
+        state = self.repo_state
         target = "refs/heads/feat/delivery"
         snapshot_path = _delivery._instance_path(state, target)
         snapshot_data = json.loads(snapshot_path.read_bytes())
@@ -278,7 +278,7 @@ class OccBranchReviewExam(OccTestBase):
         self.assertEqual(_delivery.load_branch_snapshot(state, target), snapshot)
 
     def test_plan_refresh_requires_matching_digest_and_supports_legacy_records(self):
-        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        engine = WorktreeOccEngine(self.unexpected_worker)
         plan = self.root / "plan.md"
         plan.write_bytes(b"Deliver the feature.\n")
         digest = sha256(plan.read_bytes()).hexdigest()
@@ -300,7 +300,7 @@ class OccBranchReviewExam(OccTestBase):
                     )
                 self.assertEqual(error.exception.code, "INVALID_REVIEW_REPORT")
 
-        _, state = _git.repository(self.repo)
+        state = self.repo_state
         snapshot_path = _delivery._instance_path(state, "refs/heads/feat/delivery")
         snapshot_data = json.loads(snapshot_path.read_bytes())
         del snapshot_data["review_evidence"][str(record.round)]["plan_sha256"]
@@ -319,13 +319,12 @@ class OccBranchReviewExam(OccTestBase):
             self.assertFalse(review.zero_overlap_eligible)
 
     def test_clean_sync_merge_is_ineligible_when_merge_base_changes_review_diff(self):
-        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        engine = WorktreeOccEngine(self.unexpected_worker)
         engine.branch_configure(self.repo, "delivery", BranchContract(goal="Review", agy_session_dir=str(self.root)))
         child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
         for checkout, message in ((self.repo, "Set main defaults"), (child, "Set branch defaults")):
             (checkout / "settings.txt").write_text("enabled\n", encoding="utf-8")
-            command(checkout, "add", "settings.txt")
-            command(checkout, "commit", "-m", message)
+            commit_paths(checkout, message, "settings.txt")
         intermediate = _git.head(child)
         command(child, "rm", "settings.txt")
         (child / "base.txt").write_text("child\n", encoding="utf-8")
@@ -383,22 +382,16 @@ class OccBranchReviewExam(OccTestBase):
             self.assertFalse(review.zero_overlap_eligible)
 
     def test_registered_branches_sharing_a_verified_sha_have_independent_receipts(self):
-        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        engine = WorktreeOccEngine(self.unexpected_worker)
         first = engine.child_create(self.repo, "delivery")
         command(first.child_wt, "commit", "--allow-empty", "-m", "Shared delivery")
         verified = _git.head(first.child_wt)
         command(self.repo, "branch", "feat/parallel", verified)
         second = engine.child_create(self.repo, "parallel")
-        advance = _git.advance
-
-        def interrupt(*args, **kwargs):
-            advance(*args, **kwargs)
-            raise KeyboardInterrupt
-
         for child in (first, second):
-            with patch.object(_git, "advance", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
                 engine.merge_main(self.repo, child.branch, verified, cleanup=True)
-        _, state = _git.repository(self.repo)
+        state = self.repo_state
         records = state.subdir("merges")
         self.assertEqual(len(list(records.glob(".*.pending"))), 2)
 
@@ -419,7 +412,7 @@ class OccBranchReviewExam(OccTestBase):
         self.assertEqual(conflict.exception.code, "MERGE_RECORD_CONFLICT")
 
     def test_review_archive_retries_failed_publication_without_overwriting_reports(self):
-        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        engine = WorktreeOccEngine(self.unexpected_worker)
         instance = engine.branch_configure(self.repo, "delivery", BranchContract(goal="Review"))
         report = {"verdict": "PASS", "intent_aligned": True}
         with (engine.open_branch_review(self.repo, "delivery") as review,

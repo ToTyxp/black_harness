@@ -43,11 +43,7 @@ class OccRecastExam(OccTestBase):
         self.assertEqual(len(turns), 2)
 
     def test_recast_archives_broken_store_and_resumes_rebuilding_from_base(self):
-        def worker(request):
-            self.commit(request)
-            return complete()
-
-        engine = WorktreeOccEngine(worker, git_fence=check_git_fence)
+        engine = WorktreeOccEngine(self.commit_worker, git_fence=check_git_fence)
         run = self.init(engine, "damaged", "ledger")
         slice_dir = Path(run["slices"]["damaged"]["wt_real"])
         completed = engine.run_slice(self.repo, "batch", "damaged")
@@ -85,11 +81,7 @@ class OccRecastExam(OccTestBase):
         self.assertEqual(_git.head(ledger_dir), self.base)
 
     def test_damaged_recast_uses_ledger_head_after_rebuild(self):
-        def worker(request):
-            self.commit(request)
-            return complete()
-
-        engine = WorktreeOccEngine(worker)
+        engine = WorktreeOccEngine(self.commit_worker)
         run = self.init(engine, "damaged")
         wt = Path(run["slices"]["damaged"]["wt_real"])
         completed = engine.run_slice(self.repo, "batch", "damaged")
@@ -102,7 +94,7 @@ class OccRecastExam(OccTestBase):
         shutil.rmtree(wt / ".task-tmp/step-repo.git")
         with patch.object(Path, "rename", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             engine.recast_slice(self.repo, "batch", "damaged")
-        _, state = _git.repository(self.repo)
+        state = self.repo_state
         ledger = state.run("batch")
         pending = ledger["slices"]["damaged"]["pending_recast"]
         self.assertEqual(pending["previous_head_sha"], self.base)
@@ -120,7 +112,7 @@ class OccRecastExam(OccTestBase):
     def test_recast_rejects_a_worktree_path_mismatched_in_the_ledger(self):
         engine = WorktreeOccEngine(lambda _: complete())
         self.init(engine, "alpha", "beta")
-        _, state = _git.repository(self.repo)
+        state = self.repo_state
         run = state.run("batch")
         other = run["slices"]["beta"]["wt_real"]
         run["slices"]["alpha"]["wt_real"] = other

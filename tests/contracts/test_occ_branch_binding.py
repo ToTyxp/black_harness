@@ -11,16 +11,16 @@ from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git
 from boxes.worktree_occ._state import State, write_json
 from contracts.worktree_contract import STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT
-from tests.contracts._occ_test_base import OccTestBase, command, complete
+from tests.contracts._occ_test_base import OccTestBase, command
 from vocab import BbxError
 
 
 class OccBranchBindingExam(OccTestBase):
     def test_legacy_branch_snapshot_and_gc_recheck_under_lock(self):
-        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        engine = WorktreeOccEngine(self.unexpected_worker)
         child = engine.child_create(self.repo, "delivery")
         target = child.target_ref
-        _, state = _git.repository(self.repo)
+        state = self.repo_state
         path = _delivery._instance_path(state, target)
         write_json(path, {"target_ref": target, "instance_id": child.instance_id})
         legacy = _delivery.load_branch_snapshot(state, target)
@@ -69,7 +69,7 @@ class OccBranchBindingExam(OccTestBase):
             self.assertEqual(err.exception.code, code)
 
     def test_resolve_child_worktree_requires_the_managed_registration(self):
-        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        engine = WorktreeOccEngine(self.unexpected_worker)
         status = engine.resolve_child_worktree(self.repo, "delivery")
         self.assertFalse(status.registered)
         self.assertFalse(status.child_wt.exists())
@@ -94,7 +94,7 @@ class OccBranchBindingExam(OccTestBase):
         self.assertEqual(engine.resolve_child_worktree(self.repo, child.branch), status)
 
     def test_run_matches_only_its_current_branch_instance(self):
-        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        engine = WorktreeOccEngine(self.unexpected_worker)
         run = self.init(engine, "one")
         engine.child_create(self.repo, "other")
         self.assertTrue(engine.run_matches_branch(self.repo, "batch", "delivery"))
@@ -112,11 +112,7 @@ class OccBranchBindingExam(OccTestBase):
         self.assertFalse(engine.run_matches_branch(self.repo, "batch", "delivery"))
 
     def test_run_binding_requires_protection_in_every_current_and_staged_spec(self):
-        def worker(request):
-            self.commit(request)
-            return complete()
-
-        engine = WorktreeOccEngine(worker)
+        engine = WorktreeOccEngine(self.commit_worker)
         self.init(engine, "legacy", "current")
         required = (" SRC/PROTECTED.TXT ", "docs/")
         protected_scope = {"allowed": ["src/**"], "protected": ["src/protected.txt", "DOCS/**"]}
@@ -125,9 +121,9 @@ class OccBranchBindingExam(OccTestBase):
         self.assertFalse(engine.run_matches_branch(self.repo, "batch", "delivery", required))
         self.assertFalse(engine.run_matches_branch(self.repo, "batch", "delivery", ("../docs",)))
 
-        self.assertTrue(engine.run_slice(self.repo, "batch", "legacy", auto_stage=True)["staged"])
+        self.run_and_stage(engine, "legacy")
         # Model a stored run whose current protection was strengthened after staging.
-        _, state = _git.repository(self.repo)
+        state = self.repo_state
         run = state.run("batch")
         run["slices"]["legacy"]["spec"]["scope"] = protected_scope
         state.save_run(run)
@@ -135,12 +131,12 @@ class OccBranchBindingExam(OccTestBase):
         self.assertFalse(engine.run_matches_branch(self.repo, "batch", "delivery", required))
 
     def test_repository_status_ranks_live_runs_before_newer_stale_runs(self):
-        engine = WorktreeOccEngine(lambda request: self.fail("Unexpected worker dispatch"))
+        engine = WorktreeOccEngine(self.unexpected_worker)
         stale = self.init(engine, "old", run_id="old")
         engine.merge_main(self.repo, "delivery", self.base, cleanup=True)
         live = self.init(engine, "new", run_id="new")
         self.assertNotEqual(stale["instance_id"], live["instance_id"])
-        _, state = _git.repository(self.repo)
+        state = self.repo_state
         runs_dir, merges_dir = state.subdir("runs"), state.subdir("merges")
         slice_ids = [f"slice-{index}" for index in range(STATUS_SLICE_PREVIEW_LIMIT + 1)]
         goal = "g" * (STATUS_GOAL_PREVIEW_CHARS + 1)

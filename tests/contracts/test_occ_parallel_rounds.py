@@ -10,7 +10,7 @@ from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
 from boxes.worktree_occ._rounds import WORKER_HARNESS_INSTRUCTIONS
 from contracts.runner_contract import TurnResult
-from tests.contracts._occ_test_base import OccTestBase, command, complete, parsed_prompt
+from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, command, complete, parsed_prompt
 
 
 class OccParallelRoundsExam(OccTestBase):
@@ -118,7 +118,7 @@ class OccParallelRoundsExam(OccTestBase):
         child = Path(engine.child_create(self.repo, "delivery").child_wt)
         dirty = child / "untracked.txt"
         dirty.write_text("local change\n", encoding="utf-8")
-        options = dict(branch="delivery", goal="Land", run_id="dirty", default_verify_cmd="test -f base.txt",
+        options = dict(branch="delivery", goal="Land", run_id="dirty", default_verify_cmd=DEFAULT_VERIFY_CMD,
                        slices=[{"slice_id": "ready", "intent": "Write a file", "scope": {"allowed": ["src/**"]}}])
         failed = engine.work(self.repo, **options)
         self.assertFalse(failed["ok"], failed)

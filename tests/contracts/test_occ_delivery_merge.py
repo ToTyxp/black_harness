@@ -2,34 +2,20 @@
 
 from pathlib import Path
 import unittest
-from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _delivery, _git
-from tests.contracts._occ_test_base import OccTestBase, command, complete, parsed_prompt
+from boxes.worktree_occ import _git
+from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
 
 class OccDeliveryMergeExam(OccTestBase):
     def test_landing_and_merge_recover_after_reference_publication(self):
-        def worker(request):
-            self.commit(request)
-            return complete()
-
-        engine = WorktreeOccEngine(worker)
+        engine = WorktreeOccEngine(self.commit_worker)
         self.init(engine, "recover")
-        with self.verifier(side_effect=self.verify_output):
-            result = engine.run_slice(self.repo, "batch", "recover", auto_stage=True)
-        self.assertTrue(result["staged"], result)
-        advance = _git.advance
-
-        def interrupted(*args, **kwargs):
-            advance(*args, **kwargs)
-            raise KeyboardInterrupt
-
-        with patch.object(_delivery.g, "advance", side_effect=interrupted):
-            with self.assertRaises(KeyboardInterrupt):
-                engine.land_batch(self.repo, "batch")
+        self.run_and_stage(engine, "recover")
+        with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
+            engine.land_batch(self.repo, "batch")
         pending = engine.status(self.repo, "batch")["run"]["pending_landing"]
         resumed = engine.land_batch(self.repo, "batch")
         self.assertEqual(resumed["landed_oid"], pending["landed_oid"])
@@ -39,9 +25,8 @@ class OccDeliveryMergeExam(OccTestBase):
         self.assertEqual(err.exception.code, "DIRTY_WORKTREE")
         self.assertEqual(command(self.repo, "rev-parse", "HEAD").stdout.strip(), self.base)
         (self.repo / "untracked").unlink()
-        with patch.object(_delivery.g, "advance", side_effect=interrupted):
-            with self.assertRaises(KeyboardInterrupt):
-                engine.merge_main(self.repo, "feat/delivery", resumed["landed_oid"])
+        with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
+            engine.merge_main(self.repo, "feat/delivery", resumed["landed_oid"])
         merged = engine.merge_main(self.repo, "feat/delivery", resumed["landed_oid"])
         self.assertEqual(merged["main_before"], self.base)
         self.assertEqual(merged["main_after"], resumed["landed_oid"])
@@ -53,10 +38,8 @@ class OccDeliveryMergeExam(OccTestBase):
 
         engine = WorktreeOccEngine(worker)
         run = self.init(engine, "alpha", "beta")
-        with self.verifier(side_effect=self.verify_output):
-            for sid in ("alpha", "beta"):
-                result = engine.run_slice(self.repo, "batch", sid, auto_stage=True)
-                self.assertTrue(result["staged"], result)
+        for sid in ("alpha", "beta"):
+            self.run_and_stage(engine, sid)
         with self.assertRaises(BbxError) as err:
             engine.land_batch(self.repo, "batch")
         self.assertEqual(err.exception.code, "BATCH_CONFLICT")
@@ -67,8 +50,7 @@ class OccDeliveryMergeExam(OccTestBase):
         lines = [f"base {index}\n".encode() for index in range(40)]
         path = "src/shared.txt"
         (self.repo / path).write_bytes(b"".join(lines))
-        command(self.repo, "add", path)
-        command(self.repo, "commit", "-m", "Shared base")
+        commit_paths(self.repo, "Shared base", path)
         slices = ("s1", "s2", "s3", "s4")
 
         def worker(request):
@@ -130,13 +112,23 @@ class OccDeliveryMergeExam(OccTestBase):
         self.assertIn("duplicate registration", diagnostic["verify"]["output_tail"])
         self.assertEqual((child / "src/shared.txt").read_text().splitlines()[23], "base 23")
 
+    def land_shared_replay(self, worker, commands):
+        engine = WorktreeOccEngine(worker)
+        run = engine.batch_init(
+            self.repo, branch="feat/delivery", goal="Exam", run_id="batch",
+            slices=[{"slice_id": sid, "spec": {"intent": "Update a file", "verify_cmd": verify_cmd,
+                     "scope": {"allowed": ["src/**"]}}} for sid, verify_cmd in commands.items()],
+        )["run"]
+        for sid in commands:
+            self.run_and_stage(engine, sid)
+        return engine.land_batch(self.repo, "batch", handoff=True), Path(run["child_wt"])
+
     def test_shared_replay_isolates_intervening_dependency_change(self):
         shared, dependency = "src/shared.txt", "src/dependency.txt"
         lines = [f"base {index}\n".encode() for index in range(12)]
         (self.repo / shared).write_bytes(b"".join(lines))
         (self.repo / dependency).write_text("ready\n")
-        command(self.repo, "add", shared, dependency)
-        command(self.repo, "commit", "-m", "Shared base with dependency")
+        commit_paths(self.repo, "Shared base with dependency", shared, dependency)
 
         def worker(request):
             sid = parsed_prompt(request)["slice_id"]
@@ -150,17 +142,7 @@ class OccDeliveryMergeExam(OccTestBase):
 
         dependency_check = f'test "$(cat {dependency})" = ready'
         commands = {"s1": dependency_check, "s2": f"test -f {dependency}", "s3": f"test -f {shared}"}
-        engine = WorktreeOccEngine(worker)
-        run = engine.batch_init(
-            self.repo, branch="feat/delivery", goal="Exam", run_id="batch",
-            slices=[{"slice_id": sid, "spec": {"intent": "Update a file", "verify_cmd": verify_cmd,
-                     "scope": {"allowed": ["src/**"]}}} for sid, verify_cmd in commands.items()],
-        )["run"]
-        for sid in commands:
-            result = engine.run_slice(self.repo, "batch", sid, auto_stage=True)
-            self.assertTrue(result["staged"], result)
-
-        receipt = engine.land_batch(self.repo, "batch", handoff=True)
+        receipt, child = self.land_shared_replay(worker, commands)
 
         self.assertTrue(receipt["partial"])
         self.assertEqual(receipt["conflicted_slices"], ["s2"])
@@ -169,7 +151,6 @@ class OccDeliveryMergeExam(OccTestBase):
         diagnostic = receipt["conflict_diagnostics"]["s2"]
         self.assertEqual(diagnostic["code"], "SHARED_MERGE_VERIFY_FAILED")
         self.assertEqual(diagnostic["verify"]["command"], dependency_check)
-        child = Path(run["child_wt"])
         self.assertEqual(receipt["landed_oid"], _git.head(child))
         self.assertEqual((child / dependency).read_text(), "ready\n")
         landed_lines = (child / shared).read_text().splitlines()
@@ -180,8 +161,7 @@ class OccDeliveryMergeExam(OccTestBase):
         lines = [f"base {index}\n" for index in range(12)]
         for path in (shared, hidden, blocker):
             (self.repo / path).write_text("".join(lines))
-        command(self.repo, "add", shared, hidden, blocker)
-        command(self.repo, "commit", "-m", "Shared paths base")
+        commit_paths(self.repo, "Shared paths base", shared, hidden, blocker)
         # The text conflict on blocker hides the shared edit by s2 and s4.
         edits = {"s1": [(shared, 0)], "s2": [(hidden, -1)],
                  "s3": [(shared, -1), (blocker, 0)], "s4": [(hidden, 0), (blocker, 0)]}
@@ -197,17 +177,7 @@ class OccDeliveryMergeExam(OccTestBase):
         dependency_check = f"! grep -qx s1 {shared}"
         commands = {"s1": f"! grep -qx s3 {shared}", "s2": dependency_check,
                     "s3": f"test -f {shared}", "s4": f"test -f {hidden}"}
-        engine = WorktreeOccEngine(worker)
-        run = engine.batch_init(
-            self.repo, branch="feat/delivery", goal="Exam", run_id="batch",
-            slices=[{"slice_id": sid, "spec": {"intent": "Update a file", "verify_cmd": verify_cmd,
-                     "scope": {"allowed": ["src/**"]}}} for sid, verify_cmd in commands.items()],
-        )["run"]
-        for sid in commands:
-            result = engine.run_slice(self.repo, "batch", sid, auto_stage=True)
-            self.assertTrue(result["staged"], result)
-
-        receipt = engine.land_batch(self.repo, "batch", handoff=True)
+        receipt, child = self.land_shared_replay(worker, commands)
 
         self.assertTrue(receipt["partial"])
         self.assertEqual(receipt["conflicted_slices"], ["s2", "s3"])
@@ -217,33 +187,22 @@ class OccDeliveryMergeExam(OccTestBase):
         self.assertEqual(diagnostic["code"], "SHARED_MERGE_VERIFY_FAILED")
         self.assertEqual(diagnostic["verify"]["command"], dependency_check)
         self.assertEqual(receipt["conflict_diagnostics"]["s3"]["verify"]["command"], commands["s1"])
-        child = Path(run["child_wt"])
         self.assertEqual(receipt["landed_oid"], _git.head(child))
         self.assertEqual((child / shared).read_text(), "s1\n" + "".join(lines[1:]))
         self.assertEqual((child / hidden).read_text(), "s4\n" + "".join(lines[1:]))
         self.assertEqual((child / blocker).read_text(), "s4\n" + "".join(lines[1:]))
 
     def test_automatic_merge_recovery_closes_partially_landed_run(self):
-        def worker(request):
-            self.commit(request)
-            return complete()
-
-        engine = WorktreeOccEngine(worker)
+        engine = WorktreeOccEngine(self.commit_worker)
         run = self.init(engine, "ready", "later")
-        self.assertTrue(engine.run_slice(self.repo, "batch", "ready", auto_stage=True)["staged"])
+        self.run_and_stage(engine, "ready")
         landing = engine.land_batch(self.repo, "batch", handoff=True)
         self.assertTrue(landing["partial"])
         verified = landing["landed_oid"]
-        advance = _git.advance
-
-        def interrupt(*args, **kwargs):
-            advance(*args, **kwargs)
-            raise KeyboardInterrupt
-
-        with patch.object(_git, "advance", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+        with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
             engine.merge_main(self.repo, "delivery", verified)
         self.assertEqual(_git.head(self.repo), verified)
-        _, state = _git.repository(self.repo)
+        state = self.repo_state
         pending, = state.subdir("merges").glob(".*.pending")
         self.assertIsNone(state.run("batch").get("merged_verified_sha"))
 

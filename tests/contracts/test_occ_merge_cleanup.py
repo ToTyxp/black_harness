@@ -4,20 +4,19 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import unittest
-from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git
 from boxes.worktree_occ._state import write_json
 from contracts.runner_contract import TurnRequest
 from contracts.worktree_contract import BranchContract
-from tests.contracts._occ_test_base import OccTestBase, command, complete
+from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
 from vocab import BbxError
 
 
 class OccMergeCleanupExam(OccTestBase):
     def test_merge_cleanup_rejects_dirty_child_before_advancing_main(self):
-        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        engine = WorktreeOccEngine(self.unexpected_worker)
         child = Path(engine.child_create(self.repo, "delivery").child_wt)
         tracked = child / "base.txt"
         tracked.write_text("verified change\n", encoding="utf-8")
@@ -49,11 +48,11 @@ class OccMergeCleanupExam(OccTestBase):
         self.assertFalse(child.exists())
 
     def test_merge_cleanup_rejects_locked_child_before_advancing_main(self):
-        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        engine = WorktreeOccEngine(self.unexpected_worker)
         child = Path(engine.child_create(self.repo, "delivery").child_wt)
         command(child, "commit", "--allow-empty", "-m", "Verified change")
         verified = _git.head(child)
-        _, state = _git.repository(self.repo)
+        state = self.repo_state
         records = state.subdir("merges")
         before = list(records.iterdir()) if records.exists() else []
 
@@ -69,21 +68,15 @@ class OccMergeCleanupExam(OccTestBase):
                 command(self.repo, "worktree", "unlock", str(child))
 
     def test_merge_recovery_and_cleanup_are_owned_by_the_branch_instance(self):
-        engine = WorktreeOccEngine(lambda _: self.fail("Unexpected worker"))
+        engine = WorktreeOccEngine(self.unexpected_worker)
         contract = BranchContract(goal="Deliver", agy_session_dir=str(self.root))
         first = engine.branch_configure(self.repo, "delivery", contract)
         child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
         command(child, "commit", "--allow-empty", "-m", "Delivery")
         verified = _git.head(child)
-        _, state = _git.repository(self.repo)
-        advance = _git.advance
-
-        def fail_after_merge(*args, **kwargs):
-            advance(*args, **kwargs)
-            raise KeyboardInterrupt
-
+        state = self.repo_state
         with engine.open_branch_review(self.repo, "delivery") as review:
-            with patch.object(_git, "advance", side_effect=fail_after_merge), self.assertRaises(KeyboardInterrupt):
+            with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
                 engine.merge_main(self.repo, "delivery", verified)
             records = state.subdir("merges")
             pending, = records.glob(".*.pending")
@@ -103,7 +96,7 @@ class OccMergeCleanupExam(OccTestBase):
         second = engine.branch_configure(self.repo, "delivery", contract, reset=True)
         self.assertNotEqual(second.instance_id, first.instance_id)
         self.assertEqual(_git.head(child), verified)
-        with patch.object(_git, "advance", side_effect=fail_after_merge), self.assertRaises(KeyboardInterrupt):
+        with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
             engine.merge_main(self.repo, "delivery", verified, cleanup=True)
         third = engine.branch_configure(self.repo, "delivery", contract)
         self.assertNotIn(third.instance_id, (first.instance_id, second.instance_id))
@@ -119,16 +112,11 @@ class OccMergeCleanupExam(OccTestBase):
 
 
     def test_merge_dispositions_and_gc_preserve_dirty_moved_and_open_clones(self):
-        def worker(request):
-            self.commit(request)
-            return complete()
-
-        engine = WorktreeOccEngine(worker)
+        engine = WorktreeOccEngine(self.commit_worker)
         run = self.init(engine, "landed", "resolved", "dirty", "moved")
         open_run = self.init(engine, "open", run_id="still-open")
         paths = {sid: Path(item["wt_real"]) for sid, item in run["slices"].items()}
-        staged = engine.run_slice(self.repo, "batch", "landed", auto_stage=True)
-        self.assertTrue(staged["staged"])
+        staged = self.run_and_stage(engine, "landed")
         with ThreadPoolExecutor(max_workers=3) as workers:
             unresolved = workers.map(lambda sid: engine.run_slice(self.repo, "batch", sid),
                                      ("resolved", "dirty", "moved"))
@@ -146,8 +134,7 @@ class OccMergeCleanupExam(OccTestBase):
         _git.publish_ref(self.repo, keep, landed["landed_oid"])
         child = Path(run["child_wt"])
         (child / "src/resolved.txt").write_text("Coordinator resolution\n")
-        command(child, "add", "src/resolved.txt")
-        command(child, "commit", "-m", "Resolve remaining slices")
+        commit_paths(child, "Resolve remaining slices", "src/resolved.txt")
         verified = _git.head(child)
         merged = engine.merge_main(self.repo, "feat/delivery", verified)
         self.assertEqual(merged["slice_dispositions"], {"batch": {

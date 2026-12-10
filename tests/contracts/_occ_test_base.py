@@ -1,7 +1,7 @@
 """Shared real-Git fixtures for the worktree OCC contract tests."""
 
-from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,9 +14,18 @@ from boxes.worktree_occ.hooks.rules import body_lines
 from contracts.runner_contract import TurnResult
 
 
+DEFAULT_VERIFY_CMD = "test -f base.txt"
+_real_execute = _verify._execute
+
+
 def command(repo, *args, check=True):
     return subprocess.run(["git", "-C", str(repo), *args], env=_git.git_env(),
                           capture_output=True, text=True, check=check)
+
+
+def commit_paths(repo, title, *paths):
+    command(repo, "add", "--", *paths)
+    command(repo, "commit", "-m", title)
 
 
 def parsed_prompt(request):
@@ -47,25 +56,62 @@ class OccTestBase(unittest.TestCase):
         with (cls.template / ".git/config").open("a", encoding="utf-8") as config:
             config.write("[user]\n\tname = OCC Exam\n\temail = exam@localhost\n"
                          "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n")
-        command(cls.template, "add", ".")
-        command(cls.template, "commit", "-m", "Base")
+        commit_paths(cls.template, "Base", ".")
         cls.base = command(cls.template, "rev-parse", "HEAD").stdout.strip()
 
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(prefix="bbx-occ-exam-")
-        self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name).resolve()
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="bbx-occ-exam-"))).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.enterContext(patch.dict(os.environ, HOME=str(self.home)))
+        self.enterContext(patch.object(_verify, "_execute", new=self._execute_fixture))
         self.repo = self.root / "main"
         # Copy the object store and writable Git metadata along with the checkout.
         shutil.copytree(self.template, self.repo)
 
-    def init(self, engine, *sids, run_id="batch", command_line="test -f base.txt"):
+    def init(self, engine, *sids, run_id="batch", command_line=DEFAULT_VERIFY_CMD):
         return engine.batch_init(
             self.repo, branch="feat/delivery", goal="Exam", run_id=run_id,
             slices=[{"slice_id": sid, "spec": {"intent": "Write a file", "verify_cmd": command_line,
                      "scope": {"allowed": ["src/**"], "protected": ["src/protected.txt"]},
                      "context_refs": ["base.txt"]}} for sid in sids],
         )["run"]
+
+    @property
+    def repo_state(self):
+        return _git.repository(self.repo)[1]
+
+    def run_and_stage(self, engine, sid, *, run_id="batch"):
+        result = engine.run_slice(self.repo, run_id, sid, auto_stage=True)
+        self.assertTrue(result["staged"], result)
+        return result
+
+    def interrupt_after_advance(self):
+        advance = _git.advance
+
+        def interrupt(*args, **kwargs):
+            advance(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        return patch.object(_git, "advance", side_effect=interrupt)
+
+    def interrupt_after_checkout(self, child):
+        git = _git.git
+
+        def interrupt(repo, *args, **kwargs):
+            result = git(repo, *args, **kwargs)
+            if repo == child and args[:3] == ("read-tree", "-m", "-u"):
+                raise KeyboardInterrupt
+            return result
+
+        return patch.object(_git, "git", side_effect=interrupt)
+
+    def unexpected_worker(self, _request):
+        self.fail("Unexpected worker dispatch")
+
+    def commit_worker(self, request):
+        self.commit(request)
+        return complete()
 
     def commit(self, request, *, destination=None, use_step_git=False):
         prompt = parsed_prompt(request)
@@ -91,15 +137,18 @@ class OccTestBase(unittest.TestCase):
             command(wt, "add", "--", path)
             _git.git(wt, "commit", "-m", stamped)
 
+    def _execute_fixture(self, checkout, writable, frozen, log):
+        if frozen == DEFAULT_VERIFY_CMD:
+            return 0 if (checkout / "base.txt").is_file() else 1
+        return _real_execute(checkout, writable, frozen, log)
+
     def verify_output(self, checkout, writable, frozen, log):
         self.assertTrue((checkout / "base.txt").is_file())
         self.assertFalse((checkout / ".git").exists())
         self.assertTrue(writable.is_dir())
-        self.assertEqual(frozen, "test -f base.txt")
+        self.assertEqual(frozen, DEFAULT_VERIFY_CMD)
         log.write(b"verified candidate\n")
         return 0
 
-    @contextmanager
     def verifier(self, **kwargs):
-        with patch.object(_verify, "_execute", **kwargs) as execute:
-            yield execute
+        return patch.object(_verify, "_execute", **kwargs)

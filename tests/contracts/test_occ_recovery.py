@@ -9,7 +9,7 @@ from unittest.mock import patch
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
 from contracts.runner_contract import TurnResult
-from tests.contracts._occ_test_base import OccTestBase, command, complete, parsed_prompt
+from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
 
@@ -69,8 +69,7 @@ class OccRecoveryExam(OccTestBase):
             return complete()
 
         (self.repo / ".gitignore").write_text("*.tmp\n")
-        command(self.repo, "add", ".gitignore")
-        command(self.repo, "commit", "-qm", "Ignore temporary files")
+        commit_paths(self.repo, "Ignore temporary files", ".gitignore")
         engine = WorktreeOccEngine(worker)
         self.init(engine, "dirty")
         result = engine.run_slice(self.repo, "batch", "dirty")
@@ -121,8 +120,7 @@ class OccRecoveryExam(OccTestBase):
         build = self.repo / "build"
         build.mkdir()
         (build / "tracked.txt").touch()
-        command(self.repo, "add", "build/tracked.txt")
-        command(self.repo, "commit", "-qm", "Track a build file")
+        commit_paths(self.repo, "Track a build file", "build/tracked.txt")
         command(self.repo, "rm", "--cached", "build/tracked.txt")
         (build / ".gitignore").write_text("*.tmp\ncache/\n")
         (build / "hidden.tmp").touch()
@@ -232,7 +230,7 @@ class OccRecoveryExam(OccTestBase):
 
                 engine.recast_slice(self.repo, run_id, "timeout")
                 if run_id.startswith("legacy-"):
-                    _, state = _git.repository(self.repo)
+                    state = self.repo_state
                     ledger = state.run(run_id)
                     del ledger["slices"]["timeout"]["recast_after_round_id"]
                     state.save_run(ledger)
@@ -437,17 +435,8 @@ class OccWorkRetryExam(OccTestBase):
             command(child, "restore", "base.txt")
             (child / "src/ready.txt").unlink()
         elif interruption == "crash":
-            read_git = _git.git
-
-            def interrupt_after_checkout(repo, *args, **kwargs):
-                result = read_git(repo, *args, **kwargs)
-                if repo == child and args[:3] == ("read-tree", "-m", "-u"):
-                    raise KeyboardInterrupt
-                return result
-
-            with patch.object(_git, "git", side_effect=interrupt_after_checkout):
-                with self.assertRaises(KeyboardInterrupt):
-                    engine.work(self.repo, **options)
+            with self.interrupt_after_checkout(child), self.assertRaises(KeyboardInterrupt):
+                engine.work(self.repo, **options)
             pending = engine.status(self.repo, "retry")["run"]["pending_landing"]
             self.assertTrue(pending["partial"])
             self.assertEqual(_git.head(child), self.base)
