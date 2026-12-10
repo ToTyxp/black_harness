@@ -1,9 +1,7 @@
 PYTHON ?= python3
-# Affected routing derives its own base unless the caller supplies one.
-ifneq ($(origin BASE_SHA),undefined)
-AFFECTED_BASE = --base-sha "$(BASE_SHA)"
-endif
-BASE_SHA ?= $(shell git merge-base HEAD refs/heads/main 2>/dev/null || printf HEAD)
+# Capture explicit overrides before setting the default for the full and core checks.
+AFFECTED_BASE := $(if $(filter-out undefined,$(origin BASE_SHA)),--base-sha "$(BASE_SHA)")
+BASE_SHA ?= $(shell git merge-base HEAD refs/heads/main 2>/dev/null)
 
 .PHONY: check-fast check-affected check-core check
 

@@ -10,6 +10,11 @@ import re
 import subprocess
 import sys
 
+if __package__:
+    from .checks._common import COMMIT_SHA_RE
+else:
+    from checks._common import COMMIT_SHA_RE
+
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST_DIRECTORIES = ("tests/contracts", "tests/assembly")
@@ -41,8 +46,8 @@ SHARED_FIXTURES = {
 }
 DOC_FILES = {"AGENTS.md", "README.md", "CLAUDE.md", "TODO.md", "IDEAS.md", "LEARNINGS.md"}
 DOC_PREFIXES = (".agents/notes/", "docs/")
-HISTORY_FILES = {"AGENTS.md", "README.md", "scripts/checks/docs_history.py"}
-HISTORY_PREFIXES = (*DOC_PREFIXES, "scripts/checks/baselines/")
+ARCHIVED_NOTES = ".agents/notes/archived"
+HISTORY_FILES = {ARCHIVED_NOTES, "scripts/checks/docs_history.py"}
 CORE_FILES = {"Makefile", "doc-budgets.json"}
 CORE_PREFIXES = ("vocab/", "contracts/", "assembly/", "scripts/", "tests/")
 # Execution boxes share the production core assembly tests.
@@ -90,7 +95,6 @@ BOX_TESTS = {
 DIFF_OPTIONS = (
     "--name-status", "-z", "-M", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
 )
-COMMIT_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 
 
 @dataclass(frozen=True)
@@ -116,9 +120,9 @@ def _git(root, *args):
 
 def _oid(output):
     sha = os.fsdecode(output).strip()
-    if not COMMIT_SHA.fullmatch(sha):
+    if not COMMIT_SHA_RE.fullmatch(sha):
         raise ValueError("Git did not return a full commit SHA")
-    return sha
+    return sha.lower()
 
 
 def _commit(root, rev):
@@ -178,7 +182,7 @@ def _test_module(path):
 
 
 def _select_route(root, base, paths, removed):
-    history = any(path in HISTORY_FILES or path.startswith(HISTORY_PREFIXES) for path in paths)
+    history = any(path in HISTORY_FILES or path.startswith(ARCHIVED_NOTES + "/") for path in paths)
 
     for path in paths:
         if (path in RELEASE_INPUTS or path in SHARED_FIXTURES or path.startswith("boxes/conductor/rules/")

@@ -10,7 +10,11 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import stat
-import subprocess
+
+if __package__:
+    from ._common import LOCAL_NOTES, nul_paths, run_git
+else:
+    from _common import LOCAL_NOTES, nul_paths, run_git
 
 
 CONFIG = "repo-layout.json"
@@ -29,7 +33,6 @@ TOP_FILES = frozenset({
     "Cargo.toml", "Cargo.lock", "go.mod", "go.sum", "go.work", "go.work.sum", "Gemfile", "Gemfile.lock",
     "CMakeLists.txt", "meson.build", "pom.xml", "build.gradle", "build.gradle.kts", "Package.swift",
 })
-LOCAL_NOTES = frozenset({"TODO.md", "IDEAS.md", "LEARNINGS.md"})
 TEMP_NAMES = frozenset({"tmp", ".tmp", ".task-tmp"})
 CONFIG_FIELDS = {
     "allowed_top_dirs", "extra_top_dirs", "allowed_top_files", "extra_top_files",
@@ -86,17 +89,9 @@ def _read_config(path, *, optional):
 
 
 def _git(root, *args, data=None, allowed=(0,)):
-    result = subprocess.run(
-        ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(root), *args],
-        input=data, capture_output=True,
+    return run_git(
+        root, *args, options=("-c", "core.fsmonitor=false"), data=data, allowed=allowed,
     )
-    if result.returncode not in allowed:
-        raise ValueError(os.fsdecode(result.stderr).strip() or f"git {' '.join(args)} failed")
-    return result.stdout
-
-
-def _paths(output):
-    return [os.fsdecode(path) for path in output.split(b"\0") if path]
 
 
 def _ignored_top(root, paths, *, local_only=False):
@@ -104,7 +99,7 @@ def _ignored_top(root, paths, *, local_only=False):
         return set()
     options = ("-c", f"core.excludesFile={os.devnull}") if local_only else ()
     data = b"".join(b"./" + os.fsencode(path) + b"\0" for path in paths)
-    return {path.removeprefix("./").rstrip("/") for path in _paths(_git(
+    return {path.removeprefix("./").rstrip("/") for path in nul_paths(_git(
         root, *options, "check-ignore", "--no-index", "-z", "--stdin", data=data, allowed=(0, 1),
     ))}
 
@@ -223,7 +218,7 @@ def _escaping_links(root, directory, allowed=()):
 
 def _ignored_findings(root, config):
     allowed = {Path(path) for path in config.get("allow_ignored_escaping_dirs", ())}
-    ignored = _paths(_git(root, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"))
+    ignored = nul_paths(_git(root, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"))
     for name in ignored:
         if not name.endswith("/"):
             continue
@@ -239,8 +234,8 @@ def _ignored_findings(root, config):
 
 
 def _git_findings(root, config):
-    tracked = set(_paths(_git(root, "ls-files", "--cached", "-z")))
-    untracked = set(_paths(_git(root, "ls-files", "--others", "--exclude-standard", "-z")))
+    tracked = set(nul_paths(_git(root, "ls-files", "--cached", "-z")))
+    untracked = set(nul_paths(_git(root, "ls-files", "--others", "--exclude-standard", "-z")))
     yield from _top_findings(root, config, tracked)
     yield from _worktree_findings(root, tracked | untracked)
     yield from _ignored_findings(root, config)
