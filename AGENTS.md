@@ -27,6 +27,8 @@ python3 -B scripts/checks/check_guard_ssot.py
 python3 -B scripts/checks/check_no_test_backdoors.py
 python3 -B scripts/checks/check_repo_layout.py
 python3 -B scripts/checks/check_docs_and_notes.py
+python3 -B scripts/gen_cli_reference.py --check
+python3 -B scripts/checks/check_mcp_schemas.py
 python3 -B -m unittest discover -s tests/contracts -p "test_*.py"
 python3 -B -m unittest discover -s tests/assembly -p "test_*.py"
 ```
