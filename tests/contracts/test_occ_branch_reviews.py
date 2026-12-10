@@ -127,10 +127,10 @@ class OccBranchReviewArchiveExam(OccTestBase):
         self.assertNotEqual(expected, command(child, "diff", "--shortstat", main, head).stdout.strip())
         sandbox_at = _delivery.cow_sandbox_at
 
-        def advance_after_pin(repo, pinned_head, pinned_main):
+        def advance_after_pin(repo, pinned_head, pinned_main, *, base_ref):
             command(child, "commit", "--allow-empty", "-m", "Move child again")
             command(self.repo, "commit", "--allow-empty", "-m", "Move main again")
-            return sandbox_at(repo, pinned_head, pinned_main)
+            return sandbox_at(repo, pinned_head, pinned_main, base_ref=base_ref)
 
         with (patch.object(_delivery, "cow_sandbox_at", side_effect=advance_after_pin),
               engine.open_branch_review(self.repo, "delivery") as review):

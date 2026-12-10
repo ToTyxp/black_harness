@@ -1,0 +1,149 @@
+"""Plan tree configuration, merge recovery, and aggregate review evidence."""
+
+from dataclasses import replace
+from pathlib import Path
+
+from boxes.worktree_occ import WorktreeOccEngine, _git
+from contracts.worktree_contract import BranchContract
+from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
+from vocab import BbxError
+
+
+class OccPlanTreeExam(OccTestBase):
+    def setUp(self):
+        super().setUp()
+        self.engine = WorktreeOccEngine(self.commit_worker)
+        self.parent_ref = "refs/heads/feat/plan"
+        self.parent_contract = BranchContract(gate="test -f base.txt", agy_session_dir=str(self.root))
+        self.child_contract = replace(self.parent_contract, base_ref="feat/plan")
+        self.engine.branch_configure(self.repo, "plan", self.parent_contract)
+        self.parent = self.checkout("plan")
+
+    def checkout(self, branch):
+        return self.engine.resolve_child_worktree(self.repo, branch).child_wt
+
+    def add_child(self, branch):
+        self.engine.branch_configure(self.repo, branch, self.child_contract)
+        return self.checkout(branch)
+
+    def change(self, checkout, name):
+        (checkout / name).write_text(name + "\n", encoding="utf-8")
+        commit_paths(checkout, f"Add {name}", name)
+        return _git.head(checkout)
+
+    def review(self, branch, verdict="PASS"):
+        with self.engine.open_branch_review(self.repo, branch) as review:
+            return self.engine.commit_branch_review(self.repo, review, {"verdict": verdict, "intent_aligned": True},
+                                                    frozen_objective_reviewed=True)
+
+    def test_child_base_is_frozen_and_used_for_creation_review_and_status(self):
+        parent_head = self.change(self.parent, "parent.txt")
+        child = self.add_child("plan--one")
+        self.assertEqual(_git.head(child), parent_head)
+        self.assertEqual(self.engine.resolve_child_worktree(self.repo, "plan--one").base_ref, self.parent_ref)
+        updated = self.engine.branch_configure(self.repo, "plan--one", self.parent_contract)
+        self.assertEqual(updated.contract.base_ref, self.parent_ref)
+        with self.assertRaises(BbxError) as immutable:
+            self.engine.branch_configure(self.repo, "plan--one", self.parent_contract, base_specified=True)
+        self.assertEqual(immutable.exception.code, "BASE_BRANCH_IMMUTABLE")
+        with self.assertRaises(BbxError) as cycle:
+            self.engine.branch_configure(self.repo, "plan", replace(self.parent_contract, base_ref="feat/plan--one"),
+                                         reset=True)
+        self.assertEqual(cycle.exception.code, "BASE_BRANCH_CYCLE")
+
+        with self.engine.open_branch_review(self.repo, "plan--one") as review:
+            self.assertEqual(review.base_ref, self.parent_ref)
+            self.assertEqual(review.main_base_sha, parent_head)
+            self.assertEqual(_git.ref_oid(review.sandbox_cwd, self.parent_ref), parent_head)
+            self.assertEqual(_git.ref_oid(review.sandbox_cwd, _git.MAIN_REF), self.base)
+        self.review("plan--one")
+        status = {row["branch"]: row for row in self.engine.status(self.repo)["branches"]}
+        self.assertEqual(status["feat/plan--one"]["base_sha"], parent_head)
+        self.assertEqual(status["feat/plan--one"]["review_status"], "FRESH")
+
+    def test_merge_recovery_updates_parent_then_main_and_gc(self):
+        child = self.add_child("plan--one")
+        result = self.engine.work(self.repo, branch="plan--one", run_id="child-run",
+                                  default_verify_cmd="test -f base.txt",
+                                  slices=[{"slice_id": "leaf", "intent": "Add leaf",
+                                           "scope": {"allowed": ["src/**"]}}])
+        self.assertTrue(result["ok"], result)
+        verified = result["head_sha"]
+        worker = Path(self.engine.status(self.repo, "child-run")["run"]["slices"]["leaf"]["wt_real"])
+        self.review("plan--one")
+        with self.assertRaises(BbxError) as wrong_route:
+            self.engine.merge_main(self.repo, "plan--one", verified)
+        self.assertEqual(wrong_route.exception.code, "SUBBRANCH_USE_MERGE_BRANCH")
+        (self.parent / "untracked").touch()
+        with self.assertRaises(BbxError) as dirty:
+            self.engine.merge_branch(self.repo, "plan--one", verified, cleanup=True)
+        self.assertEqual(dirty.exception.code, "DIRTY_WORKTREE")
+        self.assertEqual(_git.head(self.parent), self.base)
+        (self.parent / "untracked").unlink()
+        with self.interrupt_after_checkout(self.parent), self.assertRaises(KeyboardInterrupt):
+            self.engine.merge_branch(self.repo, "plan--one", verified, cleanup=True)
+        self.assertEqual(_git.head(self.parent), self.base)
+        with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
+            self.engine.merge_branch(self.repo, "plan--one", verified, cleanup=True)
+        self.assertEqual(_git.head(self.parent), verified)
+        self.assertTrue((self.parent / "src/leaf.txt").exists())
+        self.assertEqual(_git.head(self.repo), self.base)
+        with self.engine.open_branch_review(self.repo, "plan") as review:
+            self.assertTrue(review.aggregated_children_eligible)
+            self.assertFalse(child.exists())
+            gate = self.engine.verify_checkout(review.sandbox_cwd, review.contract.gate)
+            self.assertTrue(gate["ok"], gate)
+            self.engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
+                                             gate_only_refresh=True)
+
+        receipt = self.engine.merge_branch(self.repo, "plan--one", verified, cleanup=True)
+        self.assertEqual(receipt["dest_ref"], self.parent_ref)
+        [child_record] = self.engine.branch_configure(self.repo, "plan", self.parent_contract).merged_children
+        self.assertTrue(child_record.review_passed)
+        self.assertEqual(child_record.parent_before, self.base)
+        self.assertEqual(child_record.parent_after, verified)
+        self.assertEqual(self.engine.gc(self.repo, apply=True)["removed_clones"], [])
+        self.engine.merge_main(self.repo, "plan", verified, cleanup=True)
+        self.assertEqual(self.engine.merge_branch(self.repo, "plan--one", verified), receipt)
+        self.assertIn(str(worker), self.engine.gc(self.repo, apply=True)["removed_clones"])
+
+    def test_sibling_clean_sync_carries_review_and_blocking_review_prevents_gate_only(self):
+        first = self.add_child("plan--one")
+        second = self.add_child("plan--two")
+        one = self.change(first, "one.txt")
+        self.change(second, "two.txt")
+        self.review("plan--one")
+        self.review("plan--two")
+        self.engine.merge_branch(self.repo, "plan--one", one, cleanup=True)
+        command(second, "merge", "--no-edit", self.parent_ref)
+        with self.engine.open_branch_review(self.repo, "plan--two") as review:
+            self.assertTrue(review.zero_overlap_eligible)
+        two = _git.head(second)
+        self.engine.merge_branch(self.repo, "plan--two", two)
+
+        with self.engine.open_branch_review(self.repo, "plan") as review:
+            self.assertTrue(review.aggregated_children_eligible)
+            self.review("plan", "ISSUES_FOUND")
+            with self.assertRaises(BbxError) as stale:
+                self.engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
+                                                 gate_only_refresh=True)
+            self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
+        with self.engine.open_branch_review(self.repo, "plan") as review:
+            self.assertFalse(review.aggregated_children_eligible)
+        self.review("plan")
+        self.change(self.repo, "upstream.txt")
+        command(self.parent, "merge", "--no-edit", "main")
+        with self.engine.open_branch_review(self.repo, "plan") as review:
+            self.assertTrue(review.aggregated_children_eligible)
+            self.change(self.repo, "upstream-again.txt")
+            with self.assertRaises(BbxError) as stale_base:
+                self.engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
+                                                 gate_only_refresh=True)
+            self.assertEqual(stale_base.exception.code, "BRANCH_REVIEW_CAS_FAILED")
+
+    def test_unreviewed_child_can_merge_but_disqualifies_aggregate_review(self):
+        child = self.add_child("plan--one")
+        verified = self.change(child, "unreviewed.txt")
+        self.engine.merge_branch(self.repo, "plan--one", verified)
+        with self.engine.open_branch_review(self.repo, "plan") as review:
+            self.assertFalse(review.aggregated_children_eligible)

@@ -167,6 +167,7 @@ def _repository_status(repo, state):
             rank = str(row.get("merged_at") or ""), mtime_ns, str(row.get("verified_sha") or "")
             yield rank, {
                 "verified_sha": row.get("verified_sha"), "target_ref": row.get("target_ref"),
+                "dest_ref": row.get("dest_ref", g.MAIN_REF),
                 "main_after": row.get("main_after"), "merged_at": row.get("merged_at"),
                 "runs": row.get("run_ids", row.get("runs", []))[:STATUS_SLICE_PREVIEW_LIMIT],
             }
@@ -180,12 +181,14 @@ def _repository_status(repo, state):
         if snapshot.merged_verified_sha or (head := g.ref_oid(repo, target)) is None:
             continue
         contract = snapshot.contract
+        base = main if contract.base_ref == g.MAIN_REF else g.ref_oid(repo, contract.base_ref)
         branches.append({
             "branch": target.removeprefix("refs/heads/"), "target_ref": target,
             "instance_id": snapshot.instance_id, "contract_version": snapshot.contract_version,
             "head_sha": head, "main_base_sha": main, "configured": contract.configured,
+            "base_ref": contract.base_ref, "base_sha": base,
             "plan": contract.plan, "goal": contract.goal, "gate": contract.gate, "protect": list(contract.protect),
-            "review_status": delivery.review_status(repo, snapshot, head, main),
+            "review_status": delivery.review_status(repo, snapshot, head, base),
             "latest_review": asdict(snapshot.reviews[-1]) if snapshot.reviews else None,
         })
     return {"runs": runs, "total_runs": total_runs, "merges": merges, "total_merges": total_merges,
@@ -250,9 +253,11 @@ class WorktreeOccEngine:
         return {**receipt, "ok": True, "head_sha": head_sha, "landed_oid": head_sha, "land": landed,
                 "assumptions": assumptions, **delivery.diff_summary(repo, base_sha, head_sha)}
 
-    def branch_configure(self, repo: Path, branch: str, contract: BranchContract, *, reset=False):
+    def branch_configure(self, repo: Path, branch: str, contract: BranchContract, *, reset=False,
+                         base_specified=None):
         repo, state = g.repository(repo)
-        return delivery.branch_configure(repo, state, delivery.child_ref(branch), contract, reset=reset)
+        return delivery.branch_configure(repo, state, delivery.child_ref(branch), contract,
+                                         reset=reset, base_specified=base_specified)
 
     def open_branch_review(self, repo: Path, branch: str):
         repo, state = g.repository(repo)
@@ -501,6 +506,10 @@ class WorktreeOccEngine:
         repo, state = g.repository(repo)
         return delivery.merge(repo, state, branch, verified_sha, cleanup=cleanup)
 
+    def merge_branch(self, repo: Path, branch: str, verified_sha: str, *, cleanup=False):
+        repo, state = g.repository(repo)
+        return delivery.merge_branch(repo, state, branch, verified_sha, cleanup=cleanup)
+
     def status(self, repo: Path, run_id=None, slice_id=None):
         repo, state = g.repository(repo)
         if run_id is None:
@@ -521,7 +530,8 @@ class WorktreeOccEngine:
             snapshot = delivery.load_branch_snapshot(state, target)
             registered = snapshot is not None and delivery.registered_child(repo, state, target) is not None
             return BranchWorktreeStatus(child_wt=expected, registered=registered,
-                                        protect=snapshot.contract.protect if snapshot else ())
+                                        protect=snapshot.contract.protect if snapshot else (),
+                                        base_ref=snapshot.contract.base_ref if snapshot else g.MAIN_REF)
         except (BbxError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ValueError):
             return None
 

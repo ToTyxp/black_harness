@@ -78,20 +78,25 @@ def cow_sandbox(repo):
 
 
 @contextmanager
-def cow_sandbox_at(repo, head_sha, main_base_sha):
-    """Yield a detached checkout with the supplied HEAD and main commits."""
+def cow_sandbox_at(repo, head_sha, base_sha, *, base_ref=g.MAIN_REF):
+    """Yield a detached checkout with the supplied HEAD and frozen base."""
     with tempfile.TemporaryDirectory(prefix="bbx-cow-") as scratch:
         checkout = Path(scratch).resolve() / "work"
         checkout.mkdir()
         _clone_objects(repo, head_sha, checkout)
         g.git(checkout, "checkout", "--quiet", "--detach", head_sha)
-        if main_base_sha is not None:
-            if g.git(checkout, "cat-file", "-e", f"{main_base_sha}^{{commit}}", check=False).returncode:
+        if base_sha is not None:
+            if g.git(checkout, "cat-file", "-e", f"{base_sha}^{{commit}}", check=False).returncode:
                 g.git(checkout, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--",
-                      str(repo), main_base_sha)
-            g.git(checkout, "update-ref", g.MAIN_REF, main_base_sha)
-        elif main := g.ref_oid(checkout, g.MAIN_REF):
-            g.git(checkout, "update-ref", "--no-deref", "-d", g.MAIN_REF, main)
+                      str(repo), base_sha)
+            g.git(checkout, "update-ref", base_ref, base_sha)
+        elif previous := g.ref_oid(checkout, base_ref):
+            g.git(checkout, "update-ref", "--no-deref", "-d", base_ref, previous)
+        if base_ref != g.MAIN_REF and (main := g.ref_oid(repo, g.MAIN_REF)):
+            if (g.git(checkout, "cat-file", "-e", f"{main}^{{commit}}", check=False).returncode == 0
+                    or g.git(checkout, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--",
+                             str(repo), main, check=False).returncode == 0):
+                g.git(checkout, "update-ref", g.MAIN_REF, main)
         yield checkout
 
 
