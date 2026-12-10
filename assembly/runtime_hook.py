@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from hashlib import sha256
 import json
 import os
@@ -15,8 +16,9 @@ from typing import Any, Literal, Mapping, Sequence
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from assembly.bbx_cli import merge_receipt_key
-from assembly.container import AGY_SESSION_ID_RE, RuntimeContainer, build_runtime, find_agy_session, safe_append_event
+from assembly.container import (
+    AGY_SESSION_ID_RE, RuntimeContainer, build_runtime, find_agy_session, merge_receipt_key, safe_append_event,
+)
 from contracts.cli_contract import normalize_host_mcp_tool
 from contracts.guard_contract import HostToolRequest
 from contracts.ledger_contract import FactEventInput
@@ -210,29 +212,22 @@ def handle_pre_tool_use(raw_stdin: str, rt: RuntimeContainer) -> dict[str, Any]:
     return {"decision": "allow"}
 
 
-def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
-    if not raw_stdin or not raw_stdin.strip():
-        return
-    try:
-        payload = json.loads(raw_stdin)
-    except ValueError:
-        return
-    if not isinstance(payload, dict):
-        return
+def _post_tool_target(
+    payload: Mapping[str, Any], ws: str, rt: RuntimeContainer,
+) -> tuple[str, str, str, str] | None:
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, Mapping) or not isinstance(name := tool_call.get("name"), str):
-        return
+        return None
     args = tool_call.get("args") if isinstance(tool_call.get("args"), Mapping) else {}
-    ws = _extract_workspace(payload)
     branch = verified_sha = ""
     if name == "run_command":
         command = next((val for key, val in args.items()
                         if key.lower() in {"commandline", "command_line", "command"} and isinstance(val, str)), "")
         if not command:
-            return
+            return None
         classified = rt.guard.classify_bbx_command(command, str(payload.get("cwd") or ws or "."))
         if classified is None:
-            return
+            return None
         subcommand, repo = classified.subcommand, classified.repo_path
         if subcommand == "merge-main" and len(classified.positionals) >= 3:
             branch, verified_sha = classified.positionals[1:3]
@@ -240,16 +235,17 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
         try:
             normalized = normalize_host_mcp_tool(name, args)
         except ValueError:
-            return
+            return None
         if normalized is None:
-            return
+            return None
         subcommand, arguments = normalized
         repo = arguments["repo"] if isinstance(arguments.get("repo"), str) else ""
         branch = arguments["branch"] if isinstance(arguments.get("branch"), str) else ""
         verified_sha = arguments["verified_sha"] if isinstance(arguments.get("verified_sha"), str) else ""
-    if subcommand in {"status", "help"}:
-        return
+    return subcommand, repo, branch, verified_sha
 
+
+def _post_tool_result(payload: Mapping[str, Any]) -> tuple[dict[str, Any], int, bool]:
     failed = bool(payload.get("error"))
     raw_output = payload.get("toolResult") or payload.get("output") or payload.get("result")
     if isinstance(raw_output, Mapping):
@@ -263,14 +259,48 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
     decoded, wrapper_exit = decode_bbx_result_json(raw_output)
     decoded = decoded or {}
     decoded_exit = decoded.get("exit_code")
-    failed |= wrapper_exit not in (None, 0) or (type(decoded_exit) is int and decoded_exit != 0)
-    ok = not failed and decoded.get("ok", True) is True
+    exit_code = wrapper_exit or (decoded_exit if type(decoded_exit) is int else 0)
+    return decoded, exit_code or (1 if failed else 0), bool(raw_output)
+
+
+def _record_merge_session(rt: RuntimeContainer, event: FactEventInput, verified_sha: str) -> None:
+    key = f"merge_sess_{event.conversation_id}_{verified_sha[:12]}"
+    if not rt.ledger.has_preflight_event(key):
+        safe_append_event(rt.ledger, replace(event, action="merge_main", preflight_event_id=key))
+
+
+def _record_session_pointer(rt: RuntimeContainer, event: FactEventInput) -> None:
+    repo_digest = sha256(event.repo.encode("utf-8", "surrogateescape")).hexdigest()[:12]
+    key = f"sess_ptr_{event.conversation_id}_{repo_digest}"
+    if not rt.ledger.has_preflight_event(key):
+        safe_append_event(rt.ledger, replace(event, preflight_event_id=key, merge_telemetry=None))
+
+
+def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
+    if not raw_stdin or not raw_stdin.strip():
+        return
+    try:
+        payload = json.loads(raw_stdin)
+    except ValueError:
+        return
+    if not isinstance(payload, dict):
+        return
+    ws = _extract_workspace(payload)
+    target = _post_tool_target(payload, ws, rt)
+    if target is None:
+        return
+    subcommand, repo, branch, verified_sha = target
+    if subcommand in {"status", "help"}:
+        return
+
+    decoded, failed_exit, has_output = _post_tool_result(payload)
+    ok = failed_exit == 0 and decoded.get("ok", True) is True
     canon_ws = _canon_path_if_exists(ws)
     canon_repo = _canon_path_if_exists(repo or ws)
-    merge_tel: Mapping[str, Any] | None = None
+    merge_tel = None
     receipt_id = ""
     if subcommand == "merge-main":
-        if ok and repo and not raw_output:
+        if ok and repo and not has_output:
             candidate = merge_receipt_key(canon_repo, branch, verified_sha)
             if candidate and rt.ledger.has_preflight_event(candidate):
                 receipt_id = candidate
@@ -278,76 +308,36 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
         if ok:
             merge_tel = {"subcommand": subcommand, "verified_sha": verified_sha}
 
-    exit_code = 0 if ok else (wrapper_exit or (decoded_exit if type(decoded_exit) is int else 0) or 1)
     preflight_id = decoded.get("preflight_event_id")
     preflight_id = preflight_id if isinstance(preflight_id, str) else receipt_id
-    if failed and decoded.get("ok") is True and preflight_id:
+    if failed_exit and decoded.get("ok") is True and preflight_id:
         preflight_id = f"post_error_{preflight_id}"
     conv_id = str(payload.get("conversationId") or "").strip()
     transcript_path = str(payload.get("transcriptPath") or "").strip()
     artifact_dir = _infer_artifact_dir(payload, conv_id, transcript_path)
-
-    if subcommand == "merge-main" and ok and verified_sha and AGY_SESSION_ID_RE.fullmatch(conv_id):
-        sess_key = f"merge_sess_{conv_id}_{verified_sha[:12]}"
-        if not rt.ledger.has_preflight_event(sess_key):
-            safe_append_event(
-                rt.ledger,
-                FactEventInput(
-                    component="runtime_hook",
-                    action="merge_main",
-                    exit_code=0,
-                    is_anomaly=False,
-                    anomaly_type="NONE",
-                    workspace=canon_ws,
-                    repo=canon_repo,
-                    conversation_id=conv_id,
-                    transcript_path=transcript_path,
-                    raw_diag=artifact_dir,
-                    preflight_event_id=sess_key,
-                    merge_telemetry=merge_tel,
-                ),
-            )
-
-    if preflight_id and rt.ledger.has_preflight_event(preflight_id):
-        if ok and canon_repo and transcript_path and AGY_SESSION_ID_RE.fullmatch(conv_id):
-            repo_digest = sha256(canon_repo.encode("utf-8", "surrogateescape")).hexdigest()[:12]
-            ptr_key = f"sess_ptr_{conv_id}_{repo_digest}"
-            if not rt.ledger.has_preflight_event(ptr_key):
-                safe_append_event(
-                    rt.ledger,
-                    FactEventInput(
-                        component="runtime_hook",
-                        action="post_tool_bbx",
-                        exit_code=0,
-                        is_anomaly=False,
-                        anomaly_type="NONE",
-                        workspace=canon_ws,
-                        repo=canon_repo,
-                        conversation_id=conv_id,
-                        transcript_path=transcript_path,
-                        raw_diag=artifact_dir,
-                        preflight_event_id=ptr_key,
-                    ),
-                )
-        return
-
-    safe_append_event(
-        rt.ledger,
-        FactEventInput(
-            component="runtime_hook",
-            action="post_tool_bbx",
-            exit_code=exit_code,
-            is_anomaly=not ok,
-            anomaly_type="NONE" if ok else "TOOL_EXEC_ERROR",
-            workspace=canon_ws,
-            repo=canon_repo,
-            conversation_id=conv_id,
-            transcript_path=transcript_path,
-            raw_diag=artifact_dir if ok else f"bbx {subcommand} failed",
-            preflight_event_id=preflight_id or None,
-            merge_telemetry=merge_tel,
-        ),
+    event = FactEventInput(
+        component="runtime_hook",
+        action="post_tool_bbx",
+        exit_code=0 if ok else (failed_exit or 1),
+        is_anomaly=not ok,
+        anomaly_type="NONE" if ok else "TOOL_EXEC_ERROR",
+        workspace=canon_ws,
+        repo=canon_repo,
+        conversation_id=conv_id,
+        transcript_path=transcript_path,
+        raw_diag=artifact_dir if ok else f"bbx {subcommand} failed",
+        preflight_event_id=preflight_id or None,
+        merge_telemetry=merge_tel,
     )
+
+    valid_session = AGY_SESSION_ID_RE.fullmatch(conv_id) is not None
+    if subcommand == "merge-main" and ok and verified_sha and valid_session:
+        _record_merge_session(rt, event, verified_sha)
+    if preflight_id and rt.ledger.has_preflight_event(preflight_id):
+        if ok and canon_repo and transcript_path and valid_session:
+            _record_session_pointer(rt, event)
+        return
+    safe_append_event(rt.ledger, event)
 
 
 def handle_stop(raw_stdin: str, rt: RuntimeContainer) -> None:

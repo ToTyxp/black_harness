@@ -8,13 +8,12 @@ import subprocess
 import tempfile
 from threading import current_thread, main_thread
 
+from contracts.worktree_contract import VERIFY_OUTPUT_TAIL_BYTES, VERIFY_TIMEOUT_SEC
 from vocab import BbxError
 
 from . import _git as g
 from ._clones import check_tree, cow_sandbox_at
 
-_TIMEOUT = 300
-_TAIL = 8192
 _CACHES = {
     "CARGO_TARGET_DIR": "cargo-target",
     "UV_CACHE_DIR": "uv",
@@ -113,7 +112,7 @@ def _execute(checkout, writable, command, log):
                 waiting = True
                 if terminated:
                     raise SystemExit(128 + signal.SIGTERM)
-                return process.wait(timeout=_TIMEOUT)
+                return process.wait(timeout=VERIFY_TIMEOUT_SEC)
             except subprocess.TimeoutExpired:
                 waiting = False
                 _signal_group(process.pid, signal.SIGKILL)
@@ -217,7 +216,7 @@ def _run_check(checkout, command, root):
         log.seek(0)
         vacuous = rc == 0 and _vacuous(log)
         length = log.seek(0, os.SEEK_END)
-        log.seek(max(length - _TAIL, 0))
+        log.seek(max(length - VERIFY_OUTPUT_TAIL_BYTES, 0))
         tail = log.read().decode("utf-8", errors="replace")
     if rc == 124:
         reason = "VERIFY_TIMEOUT"

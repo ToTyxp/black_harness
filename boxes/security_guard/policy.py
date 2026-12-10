@@ -20,6 +20,8 @@ from contracts.worktree_contract import REVIEW_ARCHIVE_DIR
 from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_branch_ref, parse_slice_id
 
+from .defaults import SLICE_WORKTREE_SCAN_MAX_DEPTH, TRANSCRIPT_MAX_LINES, TRANSCRIPT_MAX_RECORD_BYTES
+
 CREDENTIAL_ROOTS = ("~/.ssh", "~/.aws", "~/.netrc")
 CODEX_SENSITIVE_PATHS = ("~/.codex/.env", "~/.codex/config.toml", "~/.codex/proxy-switcher-backups")
 WORKER_READONLY_ROOTS = ("~/.gemini/antigravity/brain",)
@@ -67,8 +69,6 @@ _ENVELOPE = re.compile(
     rf"(?:{re.escape(_HOST_SYSTEM_PREAMBLE)}\s*)?<SYSTEM_MESSAGE>\s*\[Message\][^\r\n]*?\bsender="
 )
 _CONTENT = re.compile(r"\bcontent=(?=\[SUBAGENT_LOCK)")
-_TRANSCRIPT_LINES = 15
-_MAX_RECORD = 1024 * 1024
 
 
 def _lock_path(value: str) -> str:
@@ -163,11 +163,11 @@ def _authenticate_transcript(path: str) -> SessionIdentity:
         with os.fdopen(fd, "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ValueError("Transcript must be a regular file")
-            for _ in range(_TRANSCRIPT_LINES):
-                line = stream.readline(_MAX_RECORD + 1)
+            for _ in range(TRANSCRIPT_MAX_LINES):
+                line = stream.readline(TRANSCRIPT_MAX_RECORD_BYTES + 1)
                 if not line:
                     break
-                if len(line) > _MAX_RECORD:
+                if len(line) > TRANSCRIPT_MAX_RECORD_BYTES:
                     raise ValueError("Transcript entry exceeds its size limit")
                 record = json.loads(line)
                 if not isinstance(record, dict):
@@ -358,9 +358,11 @@ class ProtectedPaths:
     def contains_slice_worktrees(self, raw: str, *, patterns: bool = False) -> bool:
         if not self.protect_slice_worktrees:
             return False
-        if _has_worktree_root(raw, 2):
+        if _has_worktree_root(raw, SLICE_WORKTREE_SCAN_MAX_DEPTH):
             return True
-        return patterns and has_magic(raw) and any(_has_worktree_root(match, 2) for match in iglob(raw))
+        return patterns and has_magic(raw) and any(
+            _has_worktree_root(match, SLICE_WORKTREE_SCAN_MAX_DEPTH) for match in iglob(raw)
+        )
 
     def touches_slice_worktree(self, raw: str, *, patterns: bool = False) -> bool:
         if not self.protect_slice_worktrees:

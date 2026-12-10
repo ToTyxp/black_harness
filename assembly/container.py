@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
 import time
 from typing import Optional
 
+from assembly._defaults import DEFAULT_CONFIG_DIR, DEFAULT_LOG_DIR
 from boxes.codex_runner import CodexRunner
 from boxes.fact_ledger import FactLedger
 from boxes.security_guard import SecurityGuard
 from boxes.worktree_occ import WorktreeOccEngine
 from contracts.ledger_contract import FactEventInput
 from contracts.runner_contract import TurnRequest, TurnResult
+from vocab import BbxError, parse_branch_ref, parse_commit_oid
 
 
 AGY_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
@@ -43,7 +46,7 @@ def resolve_log_dir(override: Optional[Path] = None) -> Path:
     raw = (
         os.environ.get("BBX_LOG_DIR", "").strip()
         or os.environ.get("CODEX_BLACKBOX_LOG_DIR", "").strip()
-        or "~/.gemini-codex-runs/logs"
+        or DEFAULT_LOG_DIR
     )
     return Path(raw).expanduser().resolve()
 
@@ -51,7 +54,7 @@ def resolve_log_dir(override: Optional[Path] = None) -> Path:
 def resolve_config_dir(override: Optional[Path] = None) -> Path:
     if override is not None:
         return Path(override).expanduser().resolve()
-    raw = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip() or "~/.config/bbx-runtime"
+    raw = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip() or DEFAULT_CONFIG_DIR
     return Path(raw).expanduser().resolve()
 
 
@@ -81,6 +84,21 @@ def safe_append_event(ledger: FactLedger, event: FactEventInput) -> str:
         return str(ledger.append_event(event))
     except Exception:
         return ""
+
+
+def merge_receipt_key(repo: str | Path, branch: str, verified_sha: str) -> str | None:
+    """Identify a successful merge by its canonical repository, target ref, and commit."""
+    try:
+        ref = parse_branch_ref(branch)
+        if "/" not in branch:
+            ref = parse_branch_ref(f"feat/{branch}")
+        oid = parse_commit_oid(verified_sha)
+    except BbxError:
+        return None
+    if not ref.startswith("refs/heads/feat/"):
+        return None
+    digest = sha256(f"{repo}\0{ref}\0{oid}".encode("utf-8", "surrogateescape")).hexdigest()
+    return f"merge_cli_{digest}"
 
 
 def _turn_anomaly_type(turn: TurnResult) -> str:

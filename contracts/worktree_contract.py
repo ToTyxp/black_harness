@@ -20,6 +20,11 @@ RUN_LOCKS_SUBDIR = "runs"
 SLICE_LOCKS_SUBDIR = "slices"
 REVIEW_ARCHIVE_DIR = "bbx-reviews"
 DEFAULT_HEAD_START_SEC = 1.5
+DEFAULT_BATCH_MAX_ATTEMPTS = 2
+DEFAULT_SLICE_MAX_ATTEMPTS = 1
+DIRTY_PATHS_LIMIT = 20
+VERIFY_TIMEOUT_SEC = 300
+VERIFY_OUTPUT_TAIL_BYTES = 8192
 STATUS_RUNS_LIMIT = 20
 STATUS_GOAL_PREVIEW_CHARS = 160
 STATUS_SLICE_PREVIEW_LIMIT = 20
@@ -134,7 +139,7 @@ class WorktreeOccPort(Protocol):
         run_id: Optional[str] = None,
         model: Optional[str] = None,
         effort: Optional[str] = None,
-        max_attempts: int = 2,
+        max_attempts: int = DEFAULT_BATCH_MAX_ATTEMPTS,
         head_start_sec: float = DEFAULT_HEAD_START_SEC,
         default_verify_cmd: Optional[str] = None,
         agy_session_dir: Optional[str] = None,
@@ -184,7 +189,7 @@ class WorktreeOccPort(Protocol):
         note: str = "",
         findings: Optional[str] = None,
         expect_round: Optional[int] = None,
-        max_attempts: int = 1,
+        max_attempts: int = DEFAULT_SLICE_MAX_ATTEMPTS,
         fresh_session: bool = False,
         rebase_target: bool = False,
     ) -> Mapping[str, Any]: ...
@@ -197,7 +202,7 @@ class WorktreeOccPort(Protocol):
         model: Optional[str] = None,
         effort: Optional[str] = None,
         auto_stage: bool = False,
-        max_attempts: int = 2,
+        max_attempts: int = DEFAULT_BATCH_MAX_ATTEMPTS,
         head_start_sec: float = DEFAULT_HEAD_START_SEC,
     ) -> Mapping[str, Any]: ...
 

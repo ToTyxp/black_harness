@@ -5,14 +5,19 @@ from inspect import signature
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from contracts.cli_contract import (
     BBX_SUBCOMMANDS,
     CLI_CONTRACT_VERSION,
+    MCP_CALL_TIMEOUT_SEC,
     MCP_CORE_SUBCOMMANDS,
+    MCP_HOST_TIMEOUT_SEC,
     MCP_RECOVERY_SUBCOMMANDS,
+    MCP_SHUTDOWN_GRACE_SEC,
     build_bbx_parser,
     build_mcp_tool_schemas,
+    decode_bbx_namespace,
     extract_mcp_host_path_access,
     extract_mcp_verify_cmds,
     mcp_args_to_cli_argv,
@@ -21,10 +26,13 @@ from contracts.cli_contract import (
     parse_bbx_subcommand_args,
     parse_string_list_option,
     subcommand_from_mcp_tool,
+    validate_bbx_decoded_options,
     validate_bbx_subcommand_options,
 )
-from contracts.runner_contract import VALID_REASONING_EFFORTS
-from contracts.worktree_contract import DEFAULT_HEAD_START_SEC, SliceSpec, WorktreeOccPort
+from contracts.runner_contract import DEFAULT_TURN_TIMEOUT_SEC, VALID_REASONING_EFFORTS
+from contracts.worktree_contract import (
+    DEFAULT_BATCH_MAX_ATTEMPTS, VERIFY_TIMEOUT_SEC, SliceSpec, WorktreeOccPort,
+)
 from scripts.checks import check_mcp_schemas
 
 
@@ -118,17 +126,87 @@ class CliContractTests(unittest.TestCase):
         self.assertIsNone(validate_bbx_subcommand_options("work", {"--branch": "feat/test", "--slices": "-"}))
         self.assertIsNone(validate_bbx_subcommand_options("update-spec", {"--patch": "-"}))
 
+    def test_decode_parsed_cli_options_once(self):
+        raw_slices = '[{"slice_id":"first"}]'
+        parsed = self.parser.parse_args([
+            "work", "/repo", "--branch=feat/test", f"--slices={raw_slices}", "--protect=docs/**, README.md",
+        ])
+        with patch("json.loads", wraps=json.loads) as loads:
+            decoded = decode_bbx_namespace(parsed)
+        loads.assert_called_once_with(raw_slices)
+        self.assertEqual(decoded.slices, [{"slice_id": "first"}])
+        self.assertEqual(decoded.protect, ["docs/**", "README.md"])
+        self.assertEqual(decoded.repo, Path("/repo").resolve())
+        self.assertIs(decoded.handler, parsed.handler)
+        self.assertEqual((parsed.slices, parsed.protect), (raw_slices, "docs/**, README.md"))
+
+        for extra, error in (
+            ("--allow=src/**", "--allow conflicts"),
+            ("--protect=[1]", "list of nonempty strings"),
+            ("--slices={", "requires valid JSON"),
+        ):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, error):
+                decode_bbx_namespace(self.parser.parse_args([
+                    "work", "/repo", "--branch=feat/test", "--slices=[]", extra,
+                ]))
+
+    def test_decode_status_before_resolving_repo(self):
+        parser = build_bbx_parser(
+            ArgumentParser, dict.fromkeys(BBX_SUBCOMMANDS, lambda _: None), description="BBX test", resolve_repo=False,
+        )
+        with self.assertRaisesRegex(ValueError, "run_id requires repo"):
+            decode_bbx_namespace(parser.parse_args(["status", "", "run"]))
+        self.assertEqual(decode_bbx_namespace(parser.parse_args(["status", "."])).repo, Path.cwd())
+
+    def test_decode_run_preserves_validated_findings_text(self):
+        argv = ["run", "/repo", "run", "slice"]
+        findings = '[{ "code": "FAILED" }]'
+        parsed = self.parser.parse_args([*argv, f"--findings={findings}", "--continue"])
+        decoded = decode_bbx_namespace(parsed)
+        self.assertEqual(decoded.findings, findings)
+        self.assertTrue(decoded.continue_turn)
+        with self.assertRaisesRegex(ValueError, "--findings requires a JSON array of objects"):
+            decode_bbx_namespace(self.parser.parse_args([*argv, "--findings={}"]))
+
+    def test_validate_decoded_stdin_patch(self):
+        parsed = self.parser.parse_args(["update-spec", "/repo", "run", "slice", "--patch=-"])
+        with patch("json.loads", side_effect=AssertionError("Unexpected JSON decode")):
+            self.assertEqual(decode_bbx_namespace(parsed).patch, "-")
+            valid = {"scope": {"allowed": ["src/**"], "protected": []}}
+            self.assertIsNone(validate_bbx_decoded_options("update-spec", {"--patch": valid}))
+            for payload, error in (("-", "JSON object"), ({"scope": {"allowed": []}}, "allowed and protected")):
+                with self.subTest(payload=payload):
+                    self.assertIn(error, validate_bbx_decoded_options("update-spec", {"--patch": payload}))
+
     def test_worktree_port_defaults(self):
         arguments = signature(WorktreeOccPort.work).bind(None, Path("/repo"), branch="feat/test", goal="Implement",
                                                         slices=[{"slice_id": "s1"}])
         arguments.apply_defaults()
-        self.assertEqual(arguments.arguments["head_start_sec"], DEFAULT_HEAD_START_SEC)
+        self.assertEqual(arguments.arguments["head_start_sec"], 1.5)
         self.assertEqual(arguments.arguments["max_attempts"], 2)
         self.assertIsNone(arguments.arguments["agy_session_dir"])
         self.assertIsNone(SliceSpec("Implement", "pytest").agy_session_dir)
 
 
 class McpContractTests(unittest.TestCase):
+    def test_bridge_budget_fits_one_serial_round(self):
+        # Review runs a gate then a model turn. A work round runs a model
+        # turn then verification. Both use the same serial budget.
+        self.assertGreater(VERIFY_TIMEOUT_SEC, 0)
+        self.assertGreater(DEFAULT_TURN_TIMEOUT_SEC, 0)
+        round_budget = DEFAULT_TURN_TIMEOUT_SEC + VERIFY_TIMEOUT_SEC
+        self.assertLess(round_budget, MCP_CALL_TIMEOUT_SEC)
+
+        # A failed verification can trigger another turn and verification.
+        # MCP_CALL_TIMEOUT_SEC caps the entire call, including work retries.
+        self.assertGreater(DEFAULT_BATCH_MAX_ATTEMPTS * round_budget, MCP_CALL_TIMEOUT_SEC)
+
+    def test_host_budget_leaves_bridge_shutdown_headroom(self):
+        host_headroom = MCP_HOST_TIMEOUT_SEC - MCP_CALL_TIMEOUT_SEC
+        self.assertEqual(host_headroom, 30)
+        self.assertGreater(MCP_SHUTDOWN_GRACE_SEC, 0)
+        self.assertLess(MCP_SHUTDOWN_GRACE_SEC, host_headroom)
+
     def test_tool_schemas(self):
         self.assertEqual(MCP_CORE_SUBCOMMANDS, ("branch", "work", "review", "exec", "merge-main", "status"))
         self.assertEqual(MCP_RECOVERY_SUBCOMMANDS, ("run", "land-batch", "update-spec", "reverify"))
@@ -235,6 +313,19 @@ class McpContractTests(unittest.TestCase):
         for key in ("slices_file", "goal", "max_attempts", "head_start_sec", "run_id"):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"Unknown work MCP arguments: {key}"):
                 mcp_args_to_cli_argv("work", args | {key: "cli-only"})
+
+    def test_mcp_encoding_does_not_decode_json(self):
+        args = {
+            "repo": "/repo", "branch": "feat/test", "protect": ["docs/**"],
+            "slices": [{"slice_id": "s1", "scope": {"allowed": ["src/**"]}}],
+        }
+        with patch("json.loads", side_effect=AssertionError("Unexpected JSON decode")):
+            argv, payload = mcp_args_to_cli_argv("work", args)
+            with self.assertRaisesRegex(ValueError, "--protect requires a list of nonempty strings"):
+                mcp_args_to_cli_argv("work", args | {"protect": [" "]})
+        self.assertIsNone(payload)
+        self.assertIn(f"--slices={json.dumps(args['slices'])}", argv)
+        self.assertIn(f"--protect={json.dumps(args['protect'])}", argv)
 
     def test_normalize_lazy_and_eager_names(self):
         arguments = {"repo": "/repo", "branch": "feat/test", "verified_sha": "sha"}

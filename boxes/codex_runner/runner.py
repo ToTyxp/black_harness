@@ -18,15 +18,16 @@ from contracts.runner_contract import (
 )
 from vocab.errors import BbxError
 
+from ._defaults import (
+    CANCEL_POLL_SEC, CONTROL_TIMEOUT, DRAIN_CONTROL_TIMEOUT_FLOOR_SEC, DRAIN_TIMEOUT_SEC, POOL_LOCK_POLL_SEC,
+    STARTUP_TIMEOUT,
+)
 from .home import ProxyCheck, executable, native_config_digest, private_directory, proxy_digest, proxy_preflight
 from .transport import (
-    CANCEL_POLL_SEC, CONTROL_TIMEOUT, LAUNCH_LOCK, LOCK, PACKAGE_ROOT, PoolTransport, TurnCancelled,
+    LAUNCH_LOCK, LOCK, PACKAGE_ROOT, PoolTransport, TurnCancelled,
     UnixPoolTransport, check_cancelled, control, exchange,
 )
 from .wire import APPROVAL_METHODS, approval_payload, encode
-
-
-STARTUP_TIMEOUT = 25.0
 
 
 class CodexRunner:
@@ -69,7 +70,7 @@ class CodexRunner:
             errors.append(str(exc))
         return ProbeSnapshot(bool(path and proxy_ok), proxy_ok, path, self.read_pool_live_status(), ". ".join(errors))
 
-    def drain_pool(self, timeout_sec: float = 30.0) -> bool:
+    def drain_pool(self, timeout_sec: float = DRAIN_TIMEOUT_SEC) -> bool:
         deadline = time.monotonic() + max(timeout_sec, 0)
         stopping_pid = None
         while True:
@@ -84,14 +85,14 @@ class CodexRunner:
                 return True
             remaining = deadline - time.monotonic()
             status = control(self.transport, self.config_dir, "stop" if stopping_pid is None else "status",
-                             timeout=max(0.01, remaining))
+                             timeout=max(DRAIN_CONTROL_TIMEOUT_FLOOR_SEC, remaining))
             if status.get("stopping"):
                 stopping_pid = status["pid"]
             elif stopping_pid is not None and status.get("running") and status["pid"] != stopping_pid:
                 return True
             if remaining <= 0:
                 return False
-            time.sleep(min(remaining, 0.05))
+            time.sleep(min(remaining, POOL_LOCK_POLL_SEC))
 
     def run_turn(self, req: TurnRequest) -> TurnResult:
         try:
@@ -119,29 +120,21 @@ class CodexRunner:
             return TurnResult(False, 75, req.session_id, reason="pool_unavailable", detail=str(exc), can_retry_salvage=True)
 
     def _lock_pool(self, *, create: bool) -> int | None:
-        flags = os.O_NOFOLLOW | os.O_NONBLOCK
-        flags |= os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
-        fd = os.open(self.config_dir / LOCK, flags, 0o600)
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
-                raise OSError("Invalid Codex pool lock file")
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            return None
-        except BaseException:
-            os.close(fd)
-            raise
-        return fd
+        return self._try_lock(LOCK, create=create)
 
     def _try_launch_gate(self) -> int | None:
-        flags = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDWR | os.O_CREAT
-        fd = os.open(self.config_dir / LAUNCH_LOCK, flags, 0o600)
+        return self._try_lock(LAUNCH_LOCK, create=True)
+
+    def _try_lock(self, name: str, *, create: bool) -> int | None:
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK
+        flags |= os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
+        fd = os.open(self.config_dir / name, flags, 0o600)
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-                raise OSError("Invalid Codex pool launch gate")
+                raise OSError(f"Invalid Codex pool lock: {name}")
+            if name == LOCK and stat.S_IMODE(info.st_mode) != 0o600:
+                raise OSError("Invalid Codex pool lock file permissions")
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             os.close(fd)
@@ -176,20 +169,15 @@ class CodexRunner:
                     if (lock := self._lock_pool(create=True)) is not None:
                         try:
                             check_cancelled(cancel_check)
-                            if isinstance(self.transport, UnixPoolTransport):
-                                self.transport.launch(self.config_dir, lock, identity, proxy, deadline, denied,
-                                                      cancel_check=cancel_check)
-                            elif denied:
-                                self.transport.launch(self.config_dir, lock, identity, proxy, deadline, denied)
-                            else:
-                                self.transport.launch(self.config_dir, lock, identity, proxy, deadline)
+                            self.transport.launch(self.config_dir, lock, identity, proxy, deadline, denied,
+                                                  cancel_check=cancel_check)
                         finally:
                             os.close(lock)
                         return
                 finally:
                     fcntl.flock(gate, fcntl.LOCK_UN)
                     os.close(gate)
-            time.sleep(0.05)
+            time.sleep(POOL_LOCK_POLL_SEC)
         raise TimeoutError("Codex pool is still starting or draining")
 
     def _run(self, turn: dict, identity: dict, cancel_check: CancelCheck | None) -> dict:

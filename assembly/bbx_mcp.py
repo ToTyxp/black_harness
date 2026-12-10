@@ -24,15 +24,21 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from contracts.cli_contract import (
-    CLI_CONTRACT_VERSION, build_mcp_tool_schemas, mcp_args_to_cli_argv, subcommand_from_mcp_tool,
+    CLI_CONTRACT_VERSION,
+    MCP_CALL_TIMEOUT_SEC as _TIMEOUT_SECONDS,
+    MCP_CHILD_TERM_GRACE_SEC,
+    MCP_IO_POLL_SEC,
+    MCP_METADATA_VALUE_BYTES as _METADATA_VALUE_BYTES,
+    MCP_OUTPUT_LIMIT_BYTES as _OUTPUT_LIMIT,
+    MCP_PREVIEW_BYTES as _PREVIEW_BYTES,
+    MCP_SHUTDOWN_GRACE_SEC,
+    RUNS_HOME_SUBDIR,
+    build_mcp_tool_schemas,
+    mcp_args_to_cli_argv,
+    subcommand_from_mcp_tool,
 )
 
 _PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-_TIMEOUT_SECONDS = 930
-_SHUTDOWN_GRACE_SECONDS = 5
-_OUTPUT_LIMIT = 1_048_576
-_PREVIEW_BYTES = 16_384
-_METADATA_VALUE_BYTES = 8_192
 _RESULT_METADATA = frozenset({
     "ok", "exit_code", "preflight_event_id", "run_id", "child_wt", "head_sha", "branch",
     "reason", "code", "error", "summary",
@@ -55,7 +61,7 @@ def _runtime_bin() -> Path:
         if installed:
             candidate = releases / "current" / "bbx-runtime" / "bin" / "bbx"
         else:
-            current = Path.home() / ".gemini-codex-runs" / "releases" / "current" / "bbx-runtime" / "bin" / "bbx"
+            current = Path.home() / RUNS_HOME_SUBDIR / "releases" / "current" / "bbx-runtime" / "bin" / "bbx"
             sibling = root / "bin" / "bbx"
             if current.is_file():
                 candidate = current
@@ -86,9 +92,9 @@ def _stop_child(child: subprocess.Popen) -> None:
         os.killpg(child.pid, signal.SIGTERM)
     except ProcessLookupError:
         child.terminate()
-    deadline = monotonic() + 0.5
+    deadline = monotonic() + MCP_CHILD_TERM_GRACE_SEC
     try:
-        child.wait(timeout=0.5)
+        child.wait(timeout=MCP_CHILD_TERM_GRACE_SEC)
     except subprocess.TimeoutExpired:
         pass
     else:
@@ -205,9 +211,9 @@ def _capture(
                     code = child.poll()
                     if code is not None:
                         break
-                    cancelled.wait(min(remaining, 0.1))
+                    cancelled.wait(min(remaining, MCP_IO_POLL_SEC))
                     continue
-                for key, mask in selector.select(min(remaining, 0.1)):
+                for key, mask in selector.select(min(remaining, MCP_IO_POLL_SEC)):
                     if mask == selectors.EVENT_WRITE:
                         try:
                             pending = pending[os.write(key.fd, pending[:65536]):]
@@ -444,7 +450,7 @@ class _Bridge:
             self._receive(item, partial(collect, index))
 
     def finish(self) -> None:
-        deadline = monotonic() + _SHUTDOWN_GRACE_SECONDS
+        deadline = monotonic() + MCP_SHUTDOWN_GRACE_SEC
         with self._slot_lock:
             for cancelled in self._active.values():
                 cancelled.set()

@@ -15,14 +15,14 @@ from tempfile import TemporaryDirectory
 from threading import Event
 import tomllib
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, create_autospec, patch
 
-from boxes.codex_runner import CodexRunner, DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS
+from boxes.codex_runner import CodexRunner, DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS, PoolTransport
 from boxes.codex_runner.app_server import AppServer, TurnRoute
 from boxes.codex_runner.daemon import Pool
 from boxes.codex_runner.home import inherited_effort, prepare_home
 from boxes.codex_runner.runner import _request, _result
-from boxes.codex_runner.transport import LineReader
+from boxes.codex_runner.transport import LineReader, check_cancelled
 from boxes.codex_runner.turn import Turn
 from boxes.codex_runner.wire import PoolProtocolError, encode, read_state
 from boxes.worktree_occ import WorktreeOccEngine
@@ -50,6 +50,32 @@ class OfflineRunnerTests(unittest.TestCase):
             self.assertEqual((result.ok, result.exit_code, result.session_id, result.reason),
                              (False, 130, "existing", "turn_cancelled"))
             self.assertFalse(config.exists())
+
+    def test_pool_launch_forwards_denied_paths_and_cancellation_to_transport(self) -> None:
+        with TemporaryDirectory() as temporary:
+            config = Path(temporary) / "runtime"
+            denied = str(Path(temporary) / "private")
+            cancelled = Event()
+            transport = create_autospec(PoolTransport, instance=True)
+            runner = CodexRunner(
+                config_dir=config, proxy_check=Mock(), transport=transport,
+                seatbelt_denied_paths=lambda _: (denied,),
+            )
+            request = TurnRequest(temporary, temporary, "Example", cancel_check=cancelled.is_set)
+
+            def launch(config_dir, lock, identity, proxy, deadline, denied_paths, *, cancel_check):
+                self.assertEqual(config_dir, config)
+                self.assertEqual(denied_paths, (denied,))
+                cancelled.set()
+                check_cancelled(cancel_check)
+
+            transport.launch.side_effect = launch
+            with patch.dict(os.environ, {"CODEX_BIN": sys.executable, "BBX_PROXY_HOST": "127.0.0.1",
+                                         "BBX_PROXY_PORT": "18795", "CODEX_HOME": temporary}):
+                result = runner.run_turn(request)
+            transport.launch.assert_called_once()
+            self.assertEqual((result.exit_code, result.reason), (130, "turn_cancelled"))
+            self.assertTrue(runner.drain_pool(0))
 
     def test_invalid_turn_timeouts_fail_before_preflight(self) -> None:
         with TemporaryDirectory() as temporary:
@@ -384,9 +410,15 @@ class RunnerPoolTests(LiveRunnerTestBase):
                 return RpcApprovalDecision(True, {"permissions": {}, "scope": "turn"})
             return RpcApprovalDecision(not req.readonly)
 
-        runner = self.make_runner(policy, self.config)
+        denied = str(self.path / "private")
+        runner = CodexRunner(
+            policy, self.config, "test-snapshot", proxy_check=self.proxy_check, transport=self.transport,
+            seatbelt_denied_paths=lambda _: (denied,),
+        )
         readonly = runner.run_turn(replace(self.request, prompt="Bridge approvals"))
         self.assertTrue(readonly.ok, readonly)
+        settings = tomllib.loads((self.config / "codex-home/config.toml").read_text(encoding="utf-8"))
+        self.assertEqual(settings["permissions"]["bbx_readonly"]["filesystem"][denied], "none")
         self.assertEqual(readonly.raw_text, "Bridge approvals")
         self.assertEqual(readonly.metrics["effort"], "medium")
         self.assertEqual(readonly.metrics["sandbox"], "readonly")

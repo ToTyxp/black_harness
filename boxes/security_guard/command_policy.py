@@ -13,6 +13,10 @@ import subprocess
 from typing import Literal
 
 from .bbx_command import BBX_NAMES, bbx_words
+from .defaults import (
+    GIT_MUTATION_PROBE_TIMEOUT_SECONDS, NESTED_SHELL_MAX_DEPTH, SHELL_MAX_BINDING_STATES,
+    SHELL_MAX_WORKING_DIRECTORIES,
+)
 from .policy import (
     SLICE_WORKTREE_WRITE_DENY, ProtectedPaths, absolute, contained, mutation_descendants,
     touches_named_slice, touches_protected_globs,
@@ -590,7 +594,8 @@ def _git_paths(boundary: str, *args: str, missing_ok: bool = False) -> tuple[str
     env.update(GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0")
     result = subprocess.run(
         (git, "--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false", *args), cwd=boundary, env=env,
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, check=False,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=GIT_MUTATION_PROBE_TIMEOUT_SECONDS, check=False,
     )
     if result.returncode == 1 and missing_ok:
         return ()
@@ -818,7 +823,7 @@ def _check_segment(
     slice_write = (
         paths.protect_slice_worktrees and program and program not in {"cd", "cp"}
         and not assignment_export
-        and not (nested_shell and depth < 3)
+        and not (nested_shell and depth < NESTED_SHELL_MAX_DEPTH)
         and not _slice_readonly(program, args, writes, git_subcommand, git_args, safe_git_options)
     )
     if slice_write and paths.touches_slice_worktree(git_cwd, patterns=True):
@@ -856,7 +861,7 @@ def _check_segment(
             if output and branch_lead_mode == "child_wt":
                 if reason := _branch_write_denial(path, boundary, paths, protected_globs):
                     return CommandCheck(reason), here
-    if nested_shell and depth >= 3:
+    if nested_shell and depth >= NESTED_SHELL_MAX_DEPTH:
         if worker:
             return CommandCheck("Nested shell evaluation exceeds inspection depth."), here
         confirm_reasons = _merge_reasons(confirm_reasons, ("nested shell depth",))
@@ -1026,7 +1031,7 @@ def _bound_segments(
                 next_states.update(((scopes, True), (scopes, False)))
             else:
                 next_states.add((scopes, status))
-        if len(next_states) > 32:
+        if len(next_states) > SHELL_MAX_BINDING_STATES:
             yield set()
             return
         yield variants
@@ -1114,7 +1119,7 @@ def inspect_shell(
         else:
             locations |= destinations | skipped_locations
             skipped_locations.clear()
-        if len(locations | skipped_locations) > 32:
+        if len(locations | skipped_locations) > SHELL_MAX_WORKING_DIRECTORIES:
             return CommandCheck("Too many possible command working directories.")
     confirm = bool(confirm_reasons)
     ask = bool(ask_reasons) and not confirm
