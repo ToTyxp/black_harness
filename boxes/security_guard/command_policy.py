@@ -10,6 +10,7 @@ import re
 from shlex import quote
 import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 from typing import Literal
 
 from .bbx_command import BBX_NAMES, bbx_words
@@ -49,11 +50,16 @@ _GIT_FORCE_ASK_SUBCOMMANDS = frozenset({
     "filter-branch", "filter-repo", "replace",
 })
 _FEATURE_BRANCH_PREFIX = "refs/heads/feat/"
-_SAFE_FF_MERGE_FLAGS = frozenset({
-    "--ff-only", "-q", "--quiet", "-v", "--verbose", "--stat", "-n", "--no-stat", "--progress", "--no-progress",
+_SAFE_MERGE_FLAGS = frozenset({
+    "--ff-only", "--no-ff", "--ff", "--no-edit", "--commit", "--no-commit", "--stat", "--no-stat",
+    "-n", "-q", "--quiet", "-v", "--verbose", "--progress", "--no-progress",
 })
+_MERGE_STATE_FLAGS = frozenset({"--abort", "--continue", "--quit"})
+_MERGE_HOOKS = ("pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-merge")
+_COMMIT_HOOKS = ("pre-commit", "post-commit")
+_OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _HEAD_MUTATING_GIT_SUBCOMMANDS = frozenset({
-    "switch", "checkout", "symbolic-ref", "update-ref", "reset", "worktree", "branch",
+    "switch", "checkout", "symbolic-ref", "update-ref", "reset", "worktree", "branch", "config",
 })
 # Git accepts unique long-option prefixes. Include competing names (e.g. force/format)
 # and mark options that consume a separate argument with '='.
@@ -123,7 +129,6 @@ _CHILD_WRITE_FLAGS = {
     "unlink": frozenset(),
 }
 _CHILD_GIT_WRITES = frozenset({"add", "commit", "restore", "reset", "merge"})
-_CHILD_MERGE_ARGS = frozenset({("main",), ("--abort",), ("--continue",)})
 _CHILD_ADD_FLAGS = frozenset({
     "-A", "-N", "-f", "-n", "-u", "-v", "--all", "--force", "--dry-run", "--intent-to-add",
     "--ignore-errors", "--refresh", "--sparse", "--update", "--verbose",
@@ -243,7 +248,7 @@ def _is_destructive_git(subcommand: str, args: tuple[str, ...]) -> bool:
     return subcommand == "symbolic-ref" and positionals >= 2
 
 
-def _has_safe_ff_merge_options(git_options: tuple[str, ...]) -> bool:
+def _has_safe_merge_options(git_options: tuple[str, ...]) -> bool:
     flags = iter(git_options)
     for option in flags:
         if option == "-C":
@@ -254,39 +259,47 @@ def _has_safe_ff_merge_options(git_options: tuple[str, ...]) -> bool:
     return True
 
 
-def _has_pure_ff_only_merge_args(git_args: tuple[str, ...]) -> bool:
-    ff_only = False
+def _has_safe_merge_args(git_args: tuple[str, ...]) -> bool:
+    if len(git_args) == 1 and git_args[0] in _MERGE_STATE_FLAGS:
+        return True
     positionals = 0
     end_of_options = False
-    for arg in git_args:
+    words = iter(git_args)
+    for arg in words:
         if not end_of_options and arg in ("--", "--end-of-options"):
             end_of_options = True
             continue
         if not end_of_options and arg.startswith("-"):
-            if arg not in _SAFE_FF_MERGE_FLAGS:
+            if arg in ("-m", "--message"):
+                if next(words, None) is None:
+                    return False
+            elif arg.startswith("--message=") or arg.startswith("-m"):
+                continue
+            elif arg not in _SAFE_MERGE_FLAGS:
                 return False
-            ff_only |= arg == "--ff-only"
         else:
             if not arg:
                 return False
             positionals += 1
-    return ff_only and positionals == 1
+    return positionals == 1
 
 
-def _is_checked_out_feature_branch(git_cwd: str) -> bool:
-    if not os.path.isdir(git_cwd):
+def _git_merge_config_is_safe(
+    cwd: str, ref: str, *, continuing: bool = False, allow_disabled_hooks: bool = False,
+) -> bool:
+    branch = ref.removeprefix("refs/heads/")
+    if _git_paths(cwd, "config", "--get-all", f"branch.{branch}.mergeOptions", missing_ok=True):
         return False
-    try:
-        refs = _git_paths(git_cwd, "symbolic-ref", "--quiet", "HEAD")
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return False
-    if len(refs) != 1:
-        return False
-    ref = refs[0].rstrip("\r\n")
-    return ref.startswith(_FEATURE_BRANCH_PREFIX) and len(ref) > len(_FEATURE_BRANCH_PREFIX) and "\n" not in ref
+    hook_paths = _git_paths(cwd, "config", "--get-all", "core.hooksPath", missing_ok=True)
+    if hook_paths:
+        return allow_disabled_hooks and hook_paths == (os.devnull + "\n",)
+    hooks, = _git_paths(cwd, "rev-parse", "--path-format=absolute", "--git-path", "hooks")
+    hook_dir = Path(hooks.removesuffix("\n"))
+    names = _MERGE_HOOKS + (_COMMIT_HOOKS if continuing else ())
+    return not any(os.access(hook_dir / name, os.X_OK) for name in names)
 
 
-def _is_safe_feature_ff_merge(
+def _is_safe_feature_merge(
     segment: ShellCommand,
     words: tuple[str, ...],
     git_subcommand: str,
@@ -300,13 +313,22 @@ def _is_safe_feature_ff_merge(
         return False
     prefix = segment.words[:len(segment.words) - len(words)]
     if any(
-        "GIT_" in word or word in ("-S", "--split-string") or word.startswith("--split-string=")
+        "GIT_" in word or word == "--split-string" or word.startswith(("-S", "--split-string="))
         for word in prefix
     ):
         return False
-    if not _has_safe_ff_merge_options(git_options) or not _has_pure_ff_only_merge_args(git_args):
+    if not _has_safe_merge_options(git_options) or not _has_safe_merge_args(git_args):
         return False
-    return _is_checked_out_feature_branch(git_cwd)
+    try:
+        ref, = _git_paths(git_cwd, "symbolic-ref", "--quiet", "HEAD")
+        ref = ref.removesuffix("\n")
+        return (
+            ref.startswith(_FEATURE_BRANCH_PREFIX) and len(ref) > len(_FEATURE_BRANCH_PREFIX)
+            and _git_paths(git_cwd, "rev-parse", "--is-inside-work-tree") == ("true\n",)
+            and _git_merge_config_is_safe(git_cwd, ref, continuing=git_args == ("--continue",))
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
 
 
 def _mutates_git_head_or_env(
@@ -363,7 +385,7 @@ def _confirmation_reason(
     if git_subcommand == "push":
         return "git push"
     if not worker and program == "git" and _is_destructive_git(git_subcommand, git_args):
-        if not _is_safe_feature_ff_merge(
+        if not _is_safe_feature_merge(
             segment, words, git_subcommand, git_args, git_options, git_cwd, head_uncertain=head_uncertain,
         ):
             return "git commit --amend" if git_subcommand == "commit" else f"git {git_subcommand}"
@@ -540,11 +562,17 @@ def _branch_git_cwd(options: tuple[str, ...], cwd: str, boundary: str, paths: Pr
     return cwd
 
 
-def _branch_git_paths(subcommand: str, args: tuple[str, ...]) -> tuple[tuple[str, ...], str]:
+def _branch_git_paths(
+    subcommand: str, args: tuple[str, ...], branch_base_ref: str,
+) -> tuple[tuple[str, ...], str]:
     """Resolve inspectable Git pathspecs and the tree used by restore/reset."""
     if subcommand == "merge":
-        if args not in _CHILD_MERGE_ARGS:
-            raise ValueError("Only merging main or resuming that merge is allowed.")
+        base_short = branch_base_ref.removeprefix("refs/heads/")
+        if args not in {
+            (base_short,), ("--no-edit", base_short), (base_short, "--no-edit"),
+            ("--abort",), ("--continue",),
+        }:
+            raise ValueError("Only merging the frozen base branch or resuming that merge is allowed.")
         return (), ""
 
     source = ""
@@ -586,12 +614,17 @@ def _branch_git_paths(subcommand: str, args: tuple[str, ...]) -> tuple[tuple[str
     return tuple(operands), source
 
 
-def _git_paths(boundary: str, *args: str, missing_ok: bool = False) -> tuple[str, ...]:
+def _git_paths(
+    boundary: str, *args: str, missing_ok: bool = False, allow_conflicts: bool = False,
+    object_directory: Path | None = None,
+) -> tuple[str, ...]:
     git = shutil.which("git", path=os.defpath)
     if not git:
         raise ValueError("Git is required to verify branch write paths.")
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0")
+    if object_directory is not None:
+        env["GIT_OBJECT_DIRECTORY"] = str(object_directory)
     result = subprocess.run(
         (git, "--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false", *args), cwd=boundary, env=env,
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -599,30 +632,91 @@ def _git_paths(boundary: str, *args: str, missing_ok: bool = False) -> tuple[str
     )
     if result.returncode == 1 and missing_ok:
         return ()
-    if result.returncode:
+    if result.returncode and not (result.returncode == 1 and allow_conflicts):
         raise ValueError("Git write paths cannot be verified.")
     return tuple(os.fsdecode(path) for path in result.stdout.split(b"\0") if path)
 
 
+def _git_merge_changed_paths(
+    boundary: str, args: tuple[str, ...], base_ref: str, diff: tuple[str, ...],
+) -> Iterator[str]:
+    if not os.path.lexists(os.path.join(boundary, ".git")):
+        raise ValueError("Git merge requires a registered Git checkout.")
+    ref, = _git_paths(boundary, "symbolic-ref", "--quiet", "HEAD")
+    continuing = args == ("--continue",)
+    if not _git_merge_config_is_safe(
+        boundary, ref.removesuffix("\n"), continuing=continuing, allow_disabled_hooks=True,
+    ):
+        raise ValueError("Git merge configuration is outside the branch policy.")
+    if _git_paths(
+        boundary, "config", "--get-regexp",
+        r"^(pull\.twohead|merge\.(autostash|renormalize|.+\.driver)|filter\..+\.(clean|smudge|process))$",
+        missing_ok=True,
+    ):
+        raise ValueError("Git merge configuration is outside the branch policy.")
+    if continuing or args == ("--abort",):
+        autostash, = _git_paths(boundary, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_AUTOSTASH")
+        if os.path.lexists(autostash.removesuffix("\n")):
+            raise ValueError("Git merge autostash is outside the branch policy.")
+        if continuing:
+            merge_head, = _git_paths(boundary, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD")
+            try:
+                with Path(merge_head.removesuffix("\n")).open(encoding="ascii") as pending:
+                    target = pending.read(66).removesuffix("\n")
+                if not _OBJECT_ID.fullmatch(target):
+                    raise ValueError("Invalid MERGE_HEAD.")
+                _git_paths(boundary, "merge-base", "--is-ancestor", target, base_ref)
+            except (OSError, ValueError):
+                raise ValueError("Git MERGE_HEAD must be an ancestor of the frozen base branch.") from None
+        yield from _git_paths(boundary, *diff, "--cached", "--")
+        yield from _git_paths(boundary, *diff, "--")
+        return
+
+    base_short = base_ref.removeprefix("refs/heads/")
+    if _git_paths(boundary, "rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", base_short) != (
+        base_ref + "\n",
+    ):
+        raise ValueError("Git merge target must resolve to the frozen base branch.")
+    target, = _git_paths(boundary, "rev-parse", "--verify", base_ref + "^{commit}")
+    target = target.removesuffix("\n")
+    bases, = _git_paths(boundary, "merge-base", "--all", "HEAD", target)
+    for base in bases.splitlines():
+        yield from _git_paths(boundary, *diff, base, target, "--")
+
+    # Merge-tree writes its result objects, so only its temporary object store is writable.
+    objects, = _git_paths(boundary, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+    if "\n" in objects.removesuffix("\n"):
+        raise ValueError("Git object directory cannot be verified.")
+    with TemporaryDirectory(prefix="bbx-merge-probe-") as directory:
+        probe_objects = Path(directory)
+        (probe_objects / "info").mkdir()
+        (probe_objects / "info/alternates").write_bytes(os.fsencode(objects))
+        tree, *conflicts = _git_paths(
+            boundary, "merge-tree", "--write-tree", "--no-messages", "-z", "HEAD", target,
+            allow_conflicts=True, object_directory=probe_objects,
+        )
+        if not _OBJECT_ID.fullmatch(tree):
+            raise ValueError("Git merge result tree cannot be verified.")
+        yield from _git_paths(boundary, *diff, "HEAD", tree, "--", object_directory=probe_objects)
+        for entry in conflicts:
+            _, separator, path = entry.partition("\t")
+            if not separator or not path:
+                raise ValueError("Git merge conflict paths cannot be verified.")
+            yield path
+
+
 def _git_changed_paths(
     subcommand: str, args: tuple[str, ...], cwd: str, boundary: str, operands: tuple[str, ...], source: str,
+    branch_base_ref: str,
 ) -> Iterator[str]:
     """Inspect paths affected without a literal target, including deleted tracked files."""
     diff = ("diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "--no-renames")
     specs = ("--", *(os.path.relpath(os.path.join(cwd, path), boundary) for path in operands))
-    if subcommand == "merge" and args == ("main",):
-        if _git_paths(boundary, "rev-parse", "--symbolic-full-name", "main") != ("refs/heads/main\n",):
-            raise ValueError("Git main must refer to the repository's main branch.")
-        for bases in _git_paths(boundary, "merge-base", "--all", "HEAD", "refs/heads/main"):
-            for base in bases.splitlines():
-                incoming = _git_paths(boundary, *diff, base, "refs/heads/main", "--")
-                yield from incoming
-                if incoming:
-                    # Local renames can redirect an incoming change to a different path.
-                    yield from _git_paths(boundary, *diff, "--diff-filter=A", base, "HEAD", "--")
-    elif subcommand in {"commit", "merge"}:
+    if subcommand == "merge":
+        yield from _git_merge_changed_paths(boundary, args, branch_base_ref, (*diff, "--ignore-submodules=none"))
+    elif subcommand == "commit":
         yield from _git_paths(boundary, *diff, "--cached", "--")
-        if subcommand == "merge" or operands or any(
+        if operands or any(
             option in ("-a", "--all", "--include") for option, _ in _scan_git_args("commit", args)
         ):
             yield from _git_paths(boundary, *diff, *specs)
@@ -712,6 +806,7 @@ def _branch_segment_denial(
     segment: ShellCommand, cwd: str, boundary: str, paths: ProtectedPaths, mode: BranchLeadMode,
     patterns: tuple[str, ...], program: str, args: tuple[str, ...], writes: bool,
     git_subcommand: str, git_args: tuple[str, ...], git_options: tuple[str, ...],
+    branch_base_ref: str,
 ) -> str:
     if (
         not segment.literal or segment.assignments or segment.separator not in _CONTROL
@@ -732,13 +827,15 @@ def _branch_segment_denial(
             return ""
         if mode != "child_wt" or git_subcommand not in _CHILD_GIT_WRITES:
             return "Git operation is outside the branch policy."
-        operands, source = _branch_git_paths(git_subcommand, git_args)
+        operands, source = _branch_git_paths(git_subcommand, git_args, branch_base_ref)
         for operand in operands:
             if reason := _branch_write_denial(absolute(operand, git_cwd, paths.home), boundary, paths, patterns):
                 return reason
-        if patterns and os.path.lexists(os.path.join(boundary, ".git")):
+        if git_subcommand == "merge" or patterns and os.path.lexists(os.path.join(boundary, ".git")):
             try:
-                for path in _git_changed_paths(git_subcommand, git_args, git_cwd, boundary, operands, source):
+                for path in _git_changed_paths(
+                    git_subcommand, git_args, git_cwd, boundary, operands, source, branch_base_ref,
+                ):
                     if reason := _branch_write_denial(os.path.join(boundary, path), boundary, paths, patterns):
                         return reason
             except subprocess.TimeoutExpired:
@@ -778,6 +875,7 @@ def _check_segment(
     assignment_export: bool = False,
     protected_globs: tuple[str, ...] = (),
     branch_lead_mode: BranchLeadMode = "",
+    branch_base_ref: str = "refs/heads/main",
     head_uncertain: bool = False,
 ) -> tuple[CommandCheck, tuple[str, ...]]:
     here = (cwd,)
@@ -813,7 +911,7 @@ def _check_segment(
         try:
             reason = _branch_segment_denial(
                 segment, command_cwd, boundary, paths, branch_lead_mode, protected_globs,
-                program, args, writes, git_subcommand, git_args, git_options,
+                program, args, writes, git_subcommand, git_args, git_options, branch_base_ref,
             )
         except (OSError, ValueError) as exc:
             return CommandCheck(str(exc)), here
@@ -1053,10 +1151,11 @@ def inspect_shell(
     depth: int = 0,
     protected_globs: tuple[str, ...] = (),
     branch_lead_mode: BranchLeadMode = "",
+    branch_base_ref: str = "refs/heads/main",
     head_uncertain: bool = False,
 ) -> CommandCheck:
     """Check visible commands under possible working directories and bindings."""
-    if branch_lead_mode == "child_wt" and protected_globs:
+    if branch_lead_mode == "child_wt":
         git_writes = []
         other_writes = False
         for segment in segments:
@@ -1066,7 +1165,8 @@ def inspect_shell(
                 if subcommand in _CHILD_GIT_WRITES:
                     git_writes.append(subcommand)
             other_writes |= program in _CHILD_WRITE_FLAGS or any(">" in op for op, _ in segment.redirects)
-        if set(git_writes) & {"merge", "restore", "reset"} and (len(git_writes) > 1 or other_writes):
+        checked_writes = {"merge", "restore", "reset"} if protected_globs else {"merge"}
+        if checked_writes.intersection(git_writes) and (len(git_writes) > 1 or other_writes):
             return CommandCheck("Git merge, restore, and reset require a separate write command to check branch protection.")
     locations = {cwd}
     chain_separators = ("&&", "") if worker else ("&&", ";", "\n", "")
@@ -1105,7 +1205,7 @@ def inspect_shell(
                 check, possible_cwds = _check_segment(
                     segment, location, paths, boundary, worker, readonly, depth, assignment_export=assignment_export,
                     protected_globs=protected_globs, branch_lead_mode=branch_lead_mode,
-                    head_uncertain=segment_head_uncertain,
+                    branch_base_ref=branch_base_ref, head_uncertain=segment_head_uncertain,
                 )
                 if check.denied:
                     return check

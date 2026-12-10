@@ -48,7 +48,7 @@ _PATH_KEYS = frozenset({
 _BOUND_COMMANDS = frozenset({"run", "reverify", "recast"})
 _READ_BBX = frozenset({"help", "status", "gc"})
 _SQUAD_LEAD_BBX = _READ_BBX | _BOUND_COMMANDS | {"work", "review", "land-batch", "exec", "update-spec"}
-_COORDINATOR_BBX = _SQUAD_LEAD_BBX | {"branch"}
+_COORDINATOR_BBX = _SQUAD_LEAD_BBX | {"branch", "merge-branch"}
 _BRANCH_RUN_COMMANDS = _BOUND_COMMANDS | {"land-batch", "update-spec"}
 
 
@@ -426,6 +426,7 @@ def _command_verdict(
         check = inspect_shell(
             lead_segments, lead_cwd, protected, boundary=boundary, worker=True,
             protected_globs=_effective_protect(lock, status) if mode == "child_wt" else (), branch_lead_mode=mode,
+            branch_base_ref=status.base_ref,
         )
     else:
         check = inspect_shell(segments, cwd, protected, source=source)

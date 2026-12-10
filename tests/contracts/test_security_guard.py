@@ -478,6 +478,8 @@ class BranchShellTests(_SecurityGuardTestCase):
         self.assertEqual(self.host(command="ls", login=self.lock, cwd=self.repo).action, "allow")
 
     def test_branch_shell_whitelists_and_protected_targets(self):
+        init_repo(self.repo)
+        git(self.repo, "worktree", "add", "-b", "feat/topic", str(self.child))
         (self.child / "docs").mkdir()
         (self.child / "docs/guard.md").touch()
         (self.child / "alias").symlink_to("docs/guard.md")
@@ -499,7 +501,7 @@ class BranchShellTests(_SecurityGuardTestCase):
             "git status", "git diff", "git log", "git show", "git rev-parse HEAD", "git ls-files",
             "git ls-tree HEAD", "git cat-file -t HEAD", "git add local.txt", "git commit -m message",
             "git restore -- local.txt", "git reset --hard HEAD", "git merge main", "git merge --abort",
-            "git merge --continue", "git -C . status", "touch local.txt", "echo ok > local.txt",
+            "git -C . status", "touch local.txt", "echo ok > local.txt",
             "cp docs/guard.md local.txt", "mv local.txt renamed.txt", "rm -rf unused", "mkdir -p new/sub",
             "git status && git merge main && git status", "git add local.txt && git commit -m message",
         ):
@@ -510,7 +512,7 @@ class BranchShellTests(_SecurityGuardTestCase):
             "git update-ref refs/heads/main HEAD", "git worktree list", "git rebase main", "git merge other",
             "git merge --no-ff main", "git -C .. status", "git --git-dir=.git status", "git --work-tree=. status",
             "git -c core.editor=tool status", "git --exec-path=/tmp status", "git diff --ext-diff",
-            "git add docs/guard.md", "git restore -- docs/guard.md", "git reset HEAD -- docs/guard.md",
+            "git merge --continue", "git add docs/guard.md", "git restore -- docs/guard.md", "git reset HEAD -- docs/guard.md",
             "git commit -m message -- docs/guard.md",
             "git add --pathspec-from-file=list", "python3 -B -m unittest", "sh -c pwd",
             "git reset --soft main && git reset --hard HEAD", "git merge main && touch local.txt",
@@ -522,6 +524,8 @@ class BranchShellTests(_SecurityGuardTestCase):
                 self.assertEqual(self.host(command=command, login=self.protected_lock).action, "deny")
 
     def test_branch_shell_transitions_from_host_cwd_via_cd_or_git_c(self):
+        init_repo(self.repo)
+        git(self.repo, "worktree", "add", "-b", "feat/topic", str(self.child))
         (self.child / "docs").mkdir()
         (self.child / "docs/guard.md").touch()
         child = shlex.quote(str(self.child))
@@ -668,6 +672,66 @@ class BranchShellTests(_SecurityGuardTestCase):
         self.assertEqual((verdict.action, verdict.reason), (
             "deny", "Command writes to a path protected by the branch lock.",
         ))
+
+
+    def test_branch_merge_checks_paths_after_directory_renames(self):
+        init_repo(self.repo, {"src/one.txt": "one\n", "src/two.txt": "two\n"})
+        git(self.repo, "switch", "-c", "feat/parent")
+        git(self.repo, "worktree", "add", "-b", "feat/topic", str(self.child))
+        self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(
+            self.child, True, base_ref="refs/heads/feat/parent",
+        )
+        git(self.child, "mv", "src", "docs")
+        git(self.child, "commit", "-m", "Rename directory on child branch")
+        (self.repo / "outside-docs.txt").touch()
+        git(self.repo, "add", "outside-docs.txt")
+        git(self.repo, "commit", "-m", "Unprotected upstream change")
+        command = "git merge --no-edit feat/parent"
+        self.assertEqual(self.host(command=command, login=self.protected_lock).action, "allow")
+        for target in ("main", "feat/topic"):
+            self.assertEqual(self.host(command=f"git merge --no-edit {target}", login=self.lock).action, "deny")
+        (self.repo / "src/new.txt").write_text("new\n", encoding="utf-8")
+        git(self.repo, "add", "src/new.txt")
+        git(self.repo, "commit", "-m", "Add file to the directory before rename")
+        objects = self.repo / ".git/objects"
+        before = set(objects.rglob("*"))
+        verdict = self.host(command=command, login=self.protected_lock)
+        self.assertEqual((verdict.action, verdict.reason), (
+            "deny", "Command writes to a path protected by the branch lock.",
+        ))
+        self.assertEqual(self.host(command=command, login=self.lock).action, "allow")
+        self.assertEqual(set(objects.rglob("*")), before)
+
+    def test_branch_merge_continue_requires_single_merge_head_from_frozen_base(self):
+        base = init_repo(self.repo, {"local.txt": "base\n", "docs/guard.md": "protected\n"})
+        git(self.repo, "switch", "-c", "feat/parent")
+        git(self.repo, "worktree", "add", "-b", "feat/topic", str(self.child))
+        self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(
+            self.child, True, base_ref="refs/heads/feat/parent",
+        )
+        for worktree, label in ((self.repo, "parent"), (self.child, "child")):
+            (worktree / "local.txt").write_text(label + "\n", encoding="utf-8")
+            git(worktree, "commit", "-am", label)
+        command = "git merge --no-edit feat/parent"
+        self.assertEqual(self.host(command=command, login=self.protected_lock).action, "allow")
+        self.assertEqual(git(self.child, "merge", "--no-edit", "feat/parent", check=False).returncode, 1)
+        (self.child / "local.txt").write_text("resolved\n", encoding="utf-8")
+        git(self.child, "add", "local.txt")
+        command = "git merge --continue"
+        self.assertEqual(self.host(command=command, login=self.protected_lock).action, "allow")
+        self.assertEqual(self.host(command="git merge --abort", login=self.protected_lock).action, "allow")
+        (self.child / "docs/guard.md").write_text("protected edit\n", encoding="utf-8")
+        git(self.child, "add", "docs/guard.md")
+        self.assertEqual(self.host(command=command, login=self.protected_lock).action, "deny")
+
+        merge_head = Path(git(self.child, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD").stdout.strip())
+        unrelated = git(self.child, "rev-parse", "HEAD").stdout
+        for pending in (unrelated, f"{base}\n{base}\n", ""):
+            with self.subTest(pending=pending):
+                merge_head.write_text(pending, encoding="ascii")
+                verdict = self.host(command=command, login=self.lock)
+                self.assertEqual(verdict.action, "deny")
+                self.assertIn("MERGE_HEAD", verdict.reason)
 
 
 class CoordinatorBbxTests(_SecurityGuardTestCase):
@@ -961,11 +1025,12 @@ class CoordinatorGitTests(_SecurityGuardTestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.host(command=command).action, "abstain")
 
-    def test_coordinator_feature_ff_only_merge_abstains_while_main_and_bypasses_force_ask(self):
+    def test_coordinator_feature_merge_abstains_and_other_merges_force_ask(self):
         feat_wt = self.root / "manual-feat"
         release_wt = self.root / "release-wt"
         detached_wt = self.root / "detached-wt"
         init_repo(self.repo, {"base.txt": "base\n"})
+        git(self.repo, "config", "--unset", "core.hooksPath")
         git(self.repo, "worktree", "add", "-b", "feat/liaozhai", str(feat_wt))
         git(self.repo, "worktree", "add", "-b", "feat/r1-cleanroom", str(self.child))
         git(self.repo, "worktree", "add", "-b", "release/v1", str(release_wt))
@@ -976,6 +1041,13 @@ class CoordinatorGitTests(_SecurityGuardTestCase):
         repo_q = shlex.quote(str(self.repo))
         for command, cwd in (
             ("git merge --ff-only feat/r1-cleanroom", feat_wt),
+            ("git merge feat/r1-cleanroom", feat_wt),
+            ("git merge --no-edit --no-ff --no-commit --stat feat/r1-cleanroom", feat_wt),
+            ("git merge --ff --commit --no-edit -m 'sync tree' feat/r1-cleanroom", feat_wt),
+            ("git merge --message='sync tree' feat/r1-cleanroom", feat_wt),
+            ("git merge --abort", feat_wt),
+            ("git merge --continue", feat_wt),
+            ("git merge --quit", feat_wt),
             (f"git -C {child_q} merge --ff-only feat/liaozhai", feat_wt),
             (f"git -C {child_q} merge --ff-only feat/liaozhai", self.repo),
             (
@@ -1000,8 +1072,12 @@ class CoordinatorGitTests(_SecurityGuardTestCase):
             ("git merge --ff-only feat/liaozhai", release_wt),
             ("git merge --ff-only feat/liaozhai", detached_wt),
             ("git merge --ff-only feat/liaozhai", self.wt),
-            ("git merge feat/r1-cleanroom", feat_wt),
-            ("git merge --ff-only --no-ff feat/r1-cleanroom", feat_wt),
+            ("git merge --edit feat/r1-cleanroom", feat_wt),
+            ("git merge --no-edit --edit feat/r1-cleanroom", feat_wt),
+            ("git merge --continue feat/r1-cleanroom", feat_wt),
+            ("git merge --abort --continue", feat_wt),
+            ("git merge feat/r1-cleanroom --message", feat_wt),
+            ("git merge --no-edit ''", feat_wt),
             ("git merge --ff-only --squash feat/r1-cleanroom", feat_wt),
             ("git merge --ff-only", feat_wt),
             ("git merge --ff-only feat/r1-cleanroom main", feat_wt),
@@ -1015,6 +1091,7 @@ class CoordinatorGitTests(_SecurityGuardTestCase):
             ("git switch main && sh -c 'git merge --ff-only feat/r1-cleanroom'", feat_wt),
             ("sh -c 'git switch main' && git merge --ff-only feat/r1-cleanroom", feat_wt),
             ("git merge --ff-only feat/r1-cleanroom; git switch main", feat_wt),
+            ("git config --add -- branch.feat/liaozhai.mergeOptions --edit && git merge feat/r1-cleanroom", feat_wt),
         ):
             with self.subTest(force_ask=command, cwd=cwd.name):
                 verdict = self.host(command=command, cwd=cwd)
@@ -1024,6 +1101,37 @@ class CoordinatorGitTests(_SecurityGuardTestCase):
         self.assertEqual(
             self.host(command="git merge --ff-only feat/liaozhai", login=self.lock, cwd=self.child).action, "deny",
         )
+
+    def test_coordinator_feature_merge_checks_effective_options_and_linked_worktree_hooks(self):
+        init_repo(self.repo)
+        git(self.repo, "config", "--unset", "core.hooksPath")
+        git(self.repo, "worktree", "add", "-b", "feat/topic", str(self.child))
+        command = "git merge --no-edit main"
+        for key, value in (
+            ("branch.feat/topic.mergeOptions", "--edit"),
+            ("branch.feat/topic.mergeOptions", ""),
+            ("core.hooksPath", str(self.root / "custom-hooks")),
+        ):
+            with self.subTest(key=key, value=value):
+                git(self.repo, "config", key, value)
+                self.assertEqual(self.host(command=command, cwd=self.child).action, "force_ask")
+                git(self.repo, "config", "--unset", key)
+        hooks = self.repo / ".git/hooks"
+        hooks.mkdir(exist_ok=True)
+        for name in ("pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-merge"):
+            with self.subTest(hook=name):
+                hook = hooks / name
+                hook.write_text("#!/bin/sh\n", encoding="utf-8")
+                hook.chmod(0o600)
+                self.assertEqual(self.host(command=command, cwd=self.child).action, "abstain")
+                hook.chmod(0o700)
+                self.assertEqual(self.host(command=command, cwd=self.child).action, "force_ask")
+                hook.unlink()
+
+    def test_merge_branch_is_coordinator_only_for_cli_and_mcp(self):
+        args = {"repo": str(self.repo), "branch": "feat/topic--child", "verified_sha": "a" * 40, "cleanup": True}
+        self.assert_bbx("allow", "merge-branch", args)
+        self.assert_bbx("deny", "merge-branch", args, login=self.lock)
 
 
 class SliceBoundaryTests(_SecurityGuardTestCase):
