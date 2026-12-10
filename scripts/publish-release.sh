@@ -90,6 +90,8 @@ def _run_smoke_checks(plugins_dir: Path, cfg_dir: Path) -> None:
         env = dict(os.environ)
         env["BBX_LOG_DIR"] = smoke_logs
         env["BBX_CONFIG_DIR"] = str(cfg_dir)
+        # MCP snapshots from before the config variable rename still read this key.
+        env["CODEX_BLACKBOX_CONFIG_DIR"] = str(cfg_dir)
         bbx_bin = plugins_dir / "bbx-runtime" / "bin" / "bbx"
         hook_bin = plugins_dir / "bbx-runtime" / "runtime" / "runtime_hook.py"
         subprocess.run([sys.executable, "-B", str(bbx_bin), "status", "--pool"], env=env, check=True, capture_output=True)

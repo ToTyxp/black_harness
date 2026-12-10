@@ -10,6 +10,7 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
+from assembly.build_release import build_release_snapshot
 from tests.assembly import _assembly_test_base
 from tests.assembly._assembly_test_base import REPO_ROOT
 from tests.assembly.fixtures import commit, init_repo
@@ -93,6 +94,37 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         result = self._run_publisher(rel_dir, "--rollback", sha_1)
         self.assertEqual(json.loads(result.stdout)["mode"], "rollback_v10")
         self.assertEqual(os.readlink(rel_dir / "current"), str(rel_dir / sha_1))
+
+    def test_rollback_smoke_reads_custom_pool_in_pre_rename_mcp_snapshot(self) -> None:
+        rel_dir = self.publish_root / "releases"
+        pre_rename_sha = "864d3b2d46d8529e7844b66b6d21247c19cffb6c"
+        legacy_snapshot = build_release_snapshot(REPO_ROOT, rel_dir, pre_rename_sha, from_git=True)
+        self._run_publisher(rel_dir, "--target-sha", self.first_release)
+
+        # Pool status succeeds even when the pool is absent, so record the path it tries to read.
+        trace = self.tmp / "pool-state-reads"
+        (self.tmp / "sitecustomize.py").write_text(
+            "import sys\n"
+            "def record(event, args):\n"
+            "    if event == 'open' and str(args[0]).endswith('/pool-state.json'):\n"
+            f"        with open({str(trace)!r}, 'a', encoding='utf-8') as out:\n"
+            "            print(args[0], file=out)\n"
+            "if sys.argv[1:] == ['status', '--pool']:\n"
+            "    sys.addaudithook(record)\n",
+            encoding="utf-8",
+        )
+        custom_cfg = self.publish_root / "rollback-cfg"
+        result = self._run_publisher(
+            rel_dir, "--rollback", pre_rename_sha, "--config-dir", str(custom_cfg),
+            extra_env={
+                "PYTHONPATH": str(self.tmp),
+                "CODEX_BLACKBOX_CONFIG_DIR": str(self.publish_root / "stale-legacy-cfg"),
+            },
+        )
+        self.assertEqual(json.loads(result.stdout)["mode"], "rollback_v10")
+        self.assertEqual(os.readlink(rel_dir / "current"), str(legacy_snapshot))
+        self.assertTrue((custom_cfg / ".pool-launch.lock").is_file())
+        self.assertEqual(trace.read_text(encoding="utf-8").splitlines(), [str(custom_cfg / "pool-state.json")])
 
     def test_publish_with_relative_release_dir_rolls_back_on_failed_smoke(self) -> None:
         head_sha = self.first_release
