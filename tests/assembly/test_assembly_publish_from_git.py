@@ -12,9 +12,9 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from assembly.build_release import validate_release_snapshot
-from tests._git_fixtures import commit, init_repo
 from tests.assembly import _assembly_test_base
 from tests.assembly._assembly_test_base import REPO_ROOT
+from tests.assembly.fixtures import commit, init_repo
 
 
 class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):

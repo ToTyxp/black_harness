@@ -15,9 +15,8 @@ from unittest.mock import Mock, patch
 from assembly import bbx_mcp
 from contracts.cli_contract import CLI_CONTRACT_VERSION
 from contracts.worktree_contract import STATUS_RUNS_LIMIT
-from tests._git_fixtures import init_repo
 from tests.assembly._assembly_test_base import REPO_ROOT
-from tests.assembly.fixtures import mcp_session
+from tests.assembly.fixtures import init_repo, mcp_session
 
 
 BRIDGE = REPO_ROOT / "assembly" / "bbx_mcp.py"

@@ -20,8 +20,7 @@ from assembly.runtime_hook import main as hook_main
 from boxes.codex_runner import CodexRunner
 from boxes.codex_runner.transport import SOCKET_NAME
 from boxes.codex_runner.wire import STATE
-from tests._git_fixtures import init_repo
-from tests.assembly.fixtures import LoopbackListener
+from tests.assembly.fixtures import LoopbackListener, init_repo
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SHARED_RELEASE_DIR_ENV = "BBX_TEST_SHARED_RELEASE_DIR"

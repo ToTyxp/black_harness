@@ -26,7 +26,7 @@ from contracts.cli_contract import (
     validate_bbx_subcommand_options,
 )
 from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, TurnResult
-from tests._git_fixtures import git, init_repo
+from tests.assembly.fixtures import git, init_repo
 
 ROOT = Path(__file__).resolve().parents[2]
 CONDUCTOR = ROOT / "boxes/conductor"
