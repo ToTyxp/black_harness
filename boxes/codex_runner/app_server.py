@@ -5,6 +5,7 @@ from contextlib import suppress
 from itertools import count
 from pathlib import Path
 
+from ._defaults import APP_RPC_TIMEOUT_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC
 from .home import child_environment
 from .wire import APPROVAL_METHODS, MESSAGE_LIMIT, approval_payload, decode, encode
 
@@ -99,7 +100,7 @@ class AppServer:
             self.reader.cancel()
             raise
 
-    async def call(self, method: str, params: dict, timeout: float | None = 20.0) -> dict:
+    async def call(self, method: str, params: dict, timeout: float | None = APP_RPC_TIMEOUT_SEC) -> dict:
         if self.reader is None or self.reader.done():
             raise RpcError("Codex app-server is unavailable")
         request_id = next(self.ids)
@@ -202,12 +203,12 @@ class AppServer:
             with suppress(OSError):
                 self.process.terminate()
             try:
-                await asyncio.wait_for(self.process.wait(), 3)
+                await asyncio.wait_for(self.process.wait(), PROCESS_SHUTDOWN_TIMEOUT_SEC)
             except TimeoutError:
                 with suppress(OSError):
                     self.process.kill()
                 with suppress(TimeoutError):
-                    await asyncio.wait_for(self.process.wait(), 3)
+                    await asyncio.wait_for(self.process.wait(), PROCESS_SHUTDOWN_TIMEOUT_SEC)
         if self.reader is not None:
             self.reader.cancel()
             await asyncio.gather(self.reader, return_exceptions=True)

@@ -1,8 +1,8 @@
 """Local socket fixtures and fake Codex protocol for runner contracts."""
 
 import asyncio
-from concurrent.futures import Future
-from contextlib import asynccontextmanager, contextmanager
+from concurrent.futures import CancelledError, Future, wait
+from contextlib import asynccontextmanager, contextmanager, suppress
 import errno
 from inspect import getfile
 from itertools import count
@@ -16,15 +16,17 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import time
 from types import SimpleNamespace
+from typing import BinaryIO
 import unittest
 from unittest.mock import patch
 
 from boxes.codex_runner import CodexRunner
+from boxes.codex_runner._defaults import CANCEL_POLL_SEC
 from boxes.codex_runner.app_server import AppServer
 from boxes.codex_runner.daemon import Pool, SessionHandler
-from boxes.codex_runner.transport import control, new_socket_path, remove_socket
+from boxes.codex_runner.transport import check_cancelled, control, new_socket_path, remove_socket
 from boxes.codex_runner.wire import MESSAGE_LIMIT, encode
-from contracts.runner_contract import TurnRequest
+from contracts.runner_contract import CancelCheck, TurnRequest
 from tests.assembly.fake_codex_server import FakeCodex
 
 
@@ -290,9 +292,11 @@ class SocketPairTransport:
         for config, pool in self.pools.items():
             if not pool.done():
                 control(self, config, "stop", timeout=1)
-            pool.result(5)
+            with suppress(CancelledError):
+                pool.result(5)
 
-    async def serve(self, config: Path, lock: int, identity: dict, proxy: dict[str, str], ready: Future) -> None:
+    async def serve(self, config: Path, lock: BinaryIO, identity: dict, proxy: dict[str, str], ready: Future,
+                    denied_paths: tuple[str, ...]) -> None:
         @asynccontextmanager
         async def listen(session: SessionHandler):
             endpoint = str(next(self.endpoints))
@@ -309,28 +313,37 @@ class SocketPairTransport:
             finally:
                 del self.listeners[endpoint]
 
-        try:
-            pool = Pool(config, identity, proxy)
-            if self.fake_log is not None:
-                pool.app = InProcessAppServer(self.fake_log)
-                pool.pid = os.getpid()
-            await pool.serve(listen)
-        except BaseException as exc:
-            if not ready.done():
-                ready.set_exception(exc)
-            raise
-        finally:
-            os.close(lock)
+        with lock:
+            try:
+                pool = Pool(config, identity, proxy, denied_paths=denied_paths)
+                if self.fake_log is not None:
+                    pool.app = InProcessAppServer(self.fake_log)
+                    pool.pid = os.getpid()
+                await pool.serve(listen)
+            except BaseException as exc:
+                if not ready.done():
+                    ready.set_exception(exc)
+                raise
 
-    def launch(self, config: Path, lock: int, identity: dict, proxy: dict[str, str], deadline: float) -> None:
+    def launch(self, config: Path, lock: int, identity: dict, proxy: dict[str, str], deadline: float,
+               denied_paths: tuple[str, ...] = (), *, cancel_check: CancelCheck | None = None) -> None:
+        check_cancelled(cancel_check)
         ready = Future()
-        pool = asyncio.run_coroutine_threadsafe(self.serve(config, os.dup(lock), identity, proxy, ready), self.loop)
+        pool = asyncio.run_coroutine_threadsafe(
+            self.serve(config, os.fdopen(os.dup(lock), "rb"), identity, proxy, ready, denied_paths), self.loop,
+        )
         self.pools[config] = pool
         try:
-            ready.result(max(0, deadline - time.monotonic()))
-        except TimeoutError:
+            while not ready.done():
+                check_cancelled(cancel_check)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Socket pair pool startup timed out")
+                wait((ready,), timeout=remaining if cancel_check is None else min(remaining, CANCEL_POLL_SEC))
+        except BaseException:
             pool.cancel()
             raise
+        ready.result()
 
     async def accept(self, endpoint: str, server: socket.socket) -> None:
         session = self.listeners.get(endpoint)

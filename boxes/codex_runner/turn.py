@@ -1,189 +1,29 @@
 """One routed app-server turn and its in-memory telemetry."""
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 import time
 
 from contracts.runner_contract import (
     DEFAULT_SERVICE_TIER_PREFERENCE, DEFAULT_TURN_TIMEOUT_SEC, MAX_CONSECUTIVE_APPROVAL_DENIALS,
-    MAX_CONSECUTIVE_CMD_FAILURES, VALID_TOOL_KINDS,
+    MAX_CONSECUTIVE_CMD_FAILURES,
 )
 
+from ._defaults import DETACH_TIMEOUT_SEC
+from ._turn_usage import TurnUsage
 from .app_server import AppServer, RpcError, RpcRejected, TurnRoute, thread_id, turn_id
+from .model_tiers import (
+    normalize_service_tier as normalize_service_tier,
+    resolve_service_tier_candidates as resolve_service_tier_candidates,
+    should_fallback_service_tier as should_fallback_service_tier,
+    was_service_tier_silently_dropped as was_service_tier_silently_dropped,
+)
 from .wire import APPROVAL_METHODS
 
 
 DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS = "Follow the task instructions and report the outcome accurately."
-DETACH_TIMEOUT_SEC = 3.0
-NON_TOOL_ITEMS = {"agentMessage", "userMessage", "reasoning", "plan", "enteredReviewMode", "exitedReviewMode"}
-_TIER_FAILURE_HINTS = (
-    "unsupported", "invalid", "unavailable", "not available", "not supported", "unknown",
-    "denied", "disallowed", "disabled", "not enabled", "not allowed", "does not support",
-)
-
-
-def normalize_service_tier(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    cleaned = value.strip().lower()
-    if not cleaned:
-        return None
-    return {
-        "priority": "fast",
-        "fast": "fast",
-        "ultrafast": "ultrafast",
-        "flex": "flex",
-        "default": "default",
-        "standard": "default",
-    }.get(cleaned, "unknown")
-
-
-def resolve_service_tier_candidates(
-    explicit_tier: str | None,
-    model: str | None,
-    model_tiers: Mapping[str, frozenset[str]],
-    unsupported_tiers: Mapping[str, set[str]],
-    preference: tuple[str, ...] = DEFAULT_SERVICE_TIER_PREFERENCE,
-) -> tuple[str, ...]:
-    """Resolve ordered serviceTier candidates, preferring ultrafast and degrading to fast."""
-    if explicit_tier:
-        return (explicit_tier,)
-    candidates = list(preference)
-    if model and (supported := model_tiers.get(model)):
-        effective = set(supported)
-        if "priority" in effective:
-            effective.add("fast")
-        candidates = [tier for tier in candidates if tier in effective]
-        if not candidates:
-            return ()
-    blocked = unsupported_tiers.get(model or "", set())
-    return tuple(tier for tier in candidates if tier not in blocked)
-
-
-def should_fallback_service_tier(detail: str, current_tier: str | None, remaining_tiers: tuple[str, ...]) -> bool:
-    """Return whether a failed ultrafast request should deterministically fall back to the next tier."""
-    if current_tier != "ultrafast" or not remaining_tiers:
-        return False
-    lowered = detail.lower()
-    if any(token in lowered for token in ("ultrafast", "service_tier", "servicetier", "service tier")):
-        return True
-    return "tier" in lowered and any(hint in lowered for hint in _TIER_FAILURE_HINTS)
-
-
-def was_service_tier_silently_dropped(
-    response: Mapping[str, object],
-    requested_tier: str | None,
-    remaining_tiers: tuple[str, ...],
-) -> bool:
-    """Return whether thread/start or thread/resume silently dropped ultrafast to standard/null."""
-    if requested_tier != "ultrafast" or not remaining_tiers or "serviceTier" not in response:
-        return False
-    return normalize_service_tier(response.get("serviceTier")) in (None, "default")
-
-
-def _usage_counts(values: dict) -> tuple[int, int, int]:
-    return tuple(
-        value if type(value := values.get(key)) is int and value >= 0 else 0
-        for key in ("inputTokens", "cachedInputTokens", "outputTokens")
-    )
-
-
-class TurnUsage:
-    def __init__(
-        self,
-        effort: str | None,
-        children: set[str],
-        requested_tier: str | None = None,
-        *,
-        model: str | None = None,
-        sandbox: str | None = None,
-    ) -> None:
-        self.input_tokens = self.cached_input_tokens = self.output_tokens = 0
-        self.started = time.monotonic()
-        self.last_updated = 0.0
-        self.totals = {}
-        self.effort = effort
-        self.model = model or None
-        self.sandbox = sandbox or None
-        self.requested_tier = requested_tier
-        self.resolved_tier: str | None = None
-        self.children = children
-        self.last_tool_kind = "none"
-        self.steps = set()
-        self.compactions = {}
-        self.compaction_notices = {}
-        self.approval_green = self.approval_red = 0
-
-    def update(self, sid: str, usage: dict) -> None:
-        last, total = usage.get("last"), usage.get("total")
-        if not isinstance(total, dict) and not isinstance(last, dict):
-            return
-        if isinstance(total, dict):
-            counts = _usage_counts(total)
-            previous = self.totals.get(sid, (0, 0, 0))
-            if sid in self.totals and counts == previous:
-                return
-            self.totals[sid] = counts
-        if isinstance(last, dict):
-            input_tokens, cached, output = _usage_counts(last)
-        else:
-            input_tokens, cached, output = (max(current - old, 0) for current, old in zip(counts, previous))
-        self.input_tokens += input_tokens
-        self.cached_input_tokens += cached
-        self.output_tokens += output
-        self.last_updated = time.monotonic()
-
-    def record_step(self, sid: str, params: dict, item: dict) -> None:
-        kind, item_id = item.get("type"), item.get("id")
-        if not isinstance(kind, str) or not isinstance(item_id, str) or kind in NON_TOOL_ITEMS:
-            return
-        pair = (sid, item_id)
-        if pair in self.steps:
-            return
-        self.steps.add(pair)
-        if kind == "contextCompaction":
-            thread_turn = (sid, turn_id(params))
-            self.compactions[thread_turn] = self.compactions.get(thread_turn, 0) + 1
-        else:
-            self.last_tool_kind = kind if kind in VALID_TOOL_KINDS else "other"
-
-    def snapshot(self) -> dict:
-        elapsed = max(time.monotonic() - self.started, 0.0)
-        data = {
-            "input_tokens": self.input_tokens,
-            "cached_input_tokens": self.cached_input_tokens,
-            "output_tokens": self.output_tokens,
-            "tok_per_sec": (
-                round(self.output_tokens / max(elapsed, 0.001), 3)
-                if self.last_updated else None
-            ),
-            "cache_hit_rate": (
-                self.cached_input_tokens / self.input_tokens if self.input_tokens else None
-            ),
-            "step_count": len(self.steps),
-            "elapsed_sec": elapsed,
-            "last_tool_kind": self.last_tool_kind,
-            "subagent_spawns": len(self.children),
-            # The legacy notice and the item can describe the same compaction.
-            "compaction_count": sum(
-                max(self.compactions.get(key, 0), self.compaction_notices.get(key, 0))
-                for key in self.compactions.keys() | self.compaction_notices.keys()
-            ),
-            "approval_green": self.approval_green,
-            "approval_red": self.approval_red,
-            "effort": self.effort,
-        }
-        if self.model:
-            data["model"] = self.model
-        if self.sandbox:
-            data["sandbox"] = self.sandbox
-        if self.requested_tier is not None:
-            data["requested_tier"] = self.requested_tier
-        if self.resolved_tier is not None:
-            data["resolved_tier"] = self.resolved_tier
-        return data
 
 
 def _thread_params(request: dict, service_tier: str | None = None) -> dict:
@@ -248,8 +88,8 @@ class Turn:
         self.deltas = {}
         self.final = ""
 
-    def _mark_tier_unsupported(self, tier: str) -> None:
-        if self.record_unsupported_tier is None:
+    def _mark_tier_unsupported(self, tier: str | None) -> None:
+        if tier is None or self.record_unsupported_tier is None:
             return
         self.record_unsupported_tier(self.model_key, tier)
         if self.resolved_model and self.resolved_model != self.model_key:
@@ -302,52 +142,7 @@ class Turn:
             return self.result(74, "session_busy")
         try:
             async with asyncio.timeout(deadline - time.monotonic()):
-                candidates = self.tier_candidates
-                index = 0
-                while True:
-                    current_tier = candidates[index] if index < len(candidates) else None
-                    remaining = candidates[index + 1:] if index < len(candidates) else ()
-                    self.usage.requested_tier = current_tier
-                    try:
-                        thread_response = await self.open_thread(_thread_params(self.request, current_tier))
-                        if was_service_tier_silently_dropped(thread_response, current_tier, remaining):
-                            self._mark_tier_unsupported(current_tier)
-                            self.usage.resolved_tier = None
-                            index += 1
-                        break
-                    except RpcRejected as exc:
-                        if current_tier and should_fallback_service_tier(str(exc), current_tier, remaining):
-                            self._mark_tier_unsupported(current_tier)
-                            index += 1
-                            continue
-                        raise
-
-                while True:
-                    current_tier = candidates[index] if index < len(candidates) else None
-                    remaining = candidates[index + 1:] if index < len(candidates) else ()
-                    try:
-                        outcome = await self._start_and_run_turn(current_tier, deadline)
-                    except RpcRejected as exc:
-                        if current_tier and should_fallback_service_tier(str(exc), current_tier, remaining):
-                            self._mark_tier_unsupported(current_tier)
-                            self.usage.resolved_tier = None
-                            index += 1
-                            continue
-                        raise
-                    if (
-                        outcome["status"] != 0
-                        and outcome["reason"] == "turn_failed"
-                        and not self.usage.steps
-                        and not self.final
-                        and current_tier
-                        and should_fallback_service_tier(outcome["detail"], current_tier, remaining)
-                    ):
-                        self._mark_tier_unsupported(current_tier)
-                        self.usage.resolved_tier = None
-                        self.deltas.clear()
-                        index += 1
-                        continue
-                    return outcome
+                return await self._run_with_tiers(deadline)
         except TimeoutError:
             return self.result(124, "turn_timeout")
         except OSError as exc:
@@ -355,17 +150,51 @@ class Turn:
         except (KeyError, TypeError, ValueError) as exc:
             return self.result(75, "app_server_protocol_error", str(exc))
 
+    async def _run_with_tiers(self, deadline: float) -> dict:
+        candidates = self.tier_candidates
+        thread_open = False
+        while True:
+            tier = candidates[0] if candidates else None
+            remaining = candidates[1:]
+            dropped = False
+            try:
+                if not thread_open:
+                    self.usage.requested_tier = tier
+                    response = await self.open_thread(_thread_params(self.request, tier))
+                    thread_open = True
+                    dropped = was_service_tier_silently_dropped(response, tier, remaining)
+                if not dropped:
+                    outcome = await self._start_and_run_turn(tier, deadline)
+                    if not (
+                        outcome["status"] != 0
+                        and outcome["reason"] == "turn_failed"
+                        and not self.usage.steps
+                        and not self.final
+                        and should_fallback_service_tier(outcome["detail"], tier, remaining)
+                    ):
+                        return outcome
+                    self.deltas.clear()
+            except RpcRejected as exc:
+                if not should_fallback_service_tier(str(exc), tier, remaining):
+                    raise
+            self._mark_tier_unsupported(tier)
+            self.usage.resolved_tier = None
+            candidates = remaining
+
+    def _apply_thread_settings(self, settings: dict) -> None:
+        if isinstance(model := settings.get("model"), str) and model.strip():
+            self.resolved_model = model.strip()
+            self.usage.model = self.resolved_model
+        if (resolved := normalize_service_tier(settings.get("serviceTier"))) is not None:
+            self.usage.resolved_tier = resolved
+
     async def open_thread(self, params: dict) -> dict:
         method = "thread/start"
         if self.sid:
             method = "thread/resume"
             params.update(threadId=self.sid, excludeTurns=True)
         response = await self.rpc.call(method, params, timeout=None)
-        if isinstance(model := response.get("model"), str) and model.strip():
-            self.resolved_model = model.strip()
-            self.usage.model = self.resolved_model
-        if (resolved := normalize_service_tier(response.get("serviceTier"))) is not None:
-            self.usage.resolved_tier = resolved
+        self._apply_thread_settings(response)
         thread = response["thread"]
         sid = thread["id"]
         if not isinstance(sid, str) or not sid or (self.sid and self.sid != sid):
@@ -385,42 +214,43 @@ class Turn:
             method, params = message["method"], message["params"]
             sid = thread_id(params)
             matches = sid == self.sid and params.get("turnId") in (None, self.turn_id)
+            routed = matches or sid != self.sid
             if "id" in message:
-                if (matches or sid != self.sid) and method in APPROVAL_METHODS:
+                if routed and method in APPROVAL_METHODS:
                     if await self.handle_approval(message, params, deadline):
                         return self.result(1, "turn_loop_breaker")
                 else:
                     self.rpc.respond(message)
-            elif method == "thread/tokenUsage/updated" and (matches or sid != self.sid):
+            elif method == "thread/tokenUsage/updated" and routed:
                 if isinstance(usage := params.get("tokenUsage"), dict):
                     self.usage.update(sid, usage)
             elif matches and method == "item/agentMessage/delta":
                 item_id, delta = params.get("itemId"), params.get("delta")
                 if isinstance(item_id, str) and isinstance(delta, str):
                     self.deltas.setdefault(item_id, []).append(delta)
-            elif (matches or sid != self.sid) and method in ("item/started", "item/completed"):
-                if isinstance(item := params.get("item"), dict):
-                    self.usage.record_step(sid, params, item)
-                    if method == "item/completed":
-                        if matches:
-                            self.record_message(item)
-                        if self.command_failed_repeatedly(sid, item):
-                            return self.result(1, "turn_loop_breaker")
-            elif (matches or sid != self.sid) and method == "thread/compacted":
-                key = (sid, turn_id(params))
-                notices = self.usage.compaction_notices
-                notices[key] = notices.get(key, 0) + 1
+            elif routed and method in ("item/started", "item/completed"):
+                if self._record_item(sid, params, method == "item/completed", matches):
+                    return self.result(1, "turn_loop_breaker")
+            elif routed and method == "thread/compacted":
+                self.usage.record_compaction_notice(sid, params)
             elif matches and method == "thread/settings/updated":
-                if (resolved := normalize_service_tier(params.get("serviceTier"))) is not None:
-                    self.usage.resolved_tier = resolved
-                if isinstance(model := params.get("model"), str) and model.strip():
-                    self.resolved_model = model.strip()
-                    self.usage.model = self.resolved_model
+                self._apply_thread_settings(params)
             elif matches and method == "turn/completed":
                 completed = params.get("turn")
                 if isinstance(completed, dict) and completed.get("id") == self.turn_id:
                     return self.complete(completed)
         raise RpcError("Codex app-server closed its stream")
+
+    def _record_item(self, sid: str, params: dict, completed: bool, matches: bool) -> bool:
+        item = params.get("item")
+        if not isinstance(item, dict):
+            return False
+        self.usage.record_step(sid, params, item)
+        if not completed:
+            return False
+        if matches:
+            self.record_message(item)
+        return self.command_failed_repeatedly(sid, item)
 
     async def handle_approval(self, message: dict, params: dict, deadline: float) -> bool:
         approval = asyncio.create_task(self.approve(message["method"], params))

@@ -15,11 +15,10 @@ from typing import Protocol
 
 from contracts.runner_contract import CancelCheck
 
+from ._defaults import CANCEL_POLL_SEC, CONTROL_TIMEOUT, POOL_LOCK_POLL_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC
 from .wire import MESSAGE_LIMIT, PoolProtocolError, decode, encode, read_state
 
 
-CONTROL_TIMEOUT = 2.0
-CANCEL_POLL_SEC = 0.1
 LOCK = "pool.lock"
 LAUNCH_LOCK = ".pool-launch.lock"
 SOCKET_NAME = "pool.sock"
@@ -31,8 +30,12 @@ PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 class PoolTransport(Protocol):
     """Start a pool and connect to the endpoint advertised in its private state."""
 
-    def launch(self, config: Path, lock: int, identity: dict, proxy: dict[str, str], deadline: float, denied_paths: tuple[str, ...] = ()) -> None:
-        """Return with a ready pool that holds its own reference to the borrowed lock."""
+    def launch(self, config: Path, lock: int, identity: dict, proxy: dict[str, str], deadline: float,
+               denied_paths: tuple[str, ...] = (), *, cancel_check: CancelCheck | None = None) -> None:
+        """Wait for readiness within the deadline and abort startup if cancelled.
+
+        The ready pool holds its own reference to the borrowed lock.
+        """
         ...
 
     def connect(self, config: Path, state: dict, timeout: float) -> socket.socket:
@@ -163,7 +166,7 @@ class UnixPoolTransport:
         try:
             with process.stdin:
                 with suppress(BrokenPipeError):
-                    process.stdin.write(encode({"proxy": proxy, "denied_paths": list(denied_paths)} if denied_paths else proxy))
+                    process.stdin.write(encode({"proxy": proxy, "denied_paths": list(denied_paths)}))
             while time.monotonic() < deadline:
                 check_cancelled(cancel_check)
                 if (code := process.poll()) is not None:
@@ -173,13 +176,13 @@ class UnixPoolTransport:
                 if status.get("pid") == process.pid:
                     Thread(target=process.wait, daemon=True).start()
                     return
-                time.sleep(0.05)
+                time.sleep(POOL_LOCK_POLL_SEC)
             raise TimeoutError("Codex pool startup timed out")
         except BaseException:
             if process.poll() is None:
                 process.terminate()
                 try:
-                    process.wait(timeout=3)
+                    process.wait(timeout=PROCESS_SHUTDOWN_TIMEOUT_SEC)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
