@@ -3,10 +3,14 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import json
 import os
 from pathlib import Path
 import selectors
+import signal
 import socket
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Event
 import tomllib
@@ -19,10 +23,12 @@ from boxes.codex_runner.daemon import Pool
 from boxes.codex_runner.home import inherited_effort, prepare_home
 from boxes.codex_runner.runner import _request, _result
 from boxes.codex_runner.transport import LineReader
+from boxes.codex_runner.turn import Turn
 from boxes.codex_runner.wire import PoolProtocolError, encode, read_state
 from boxes.worktree_occ import WorktreeOccEngine
 from contracts.guard_contract import RpcApprovalDecision
 from contracts.runner_contract import PoolLiveSnapshot, TurnRequest, WORKER_RECEIPT_SCHEMA
+from tests._fake_codex_core import FakeCodex
 from tests.contracts._codex_runner_test_base import APPROVALS, CUSTOM_SCHEMA, LiveRunnerTestBase
 from tests.contracts._occ_test_base import OccTestBase
 
@@ -244,6 +250,70 @@ class RunnerRoutingTests(unittest.IsolatedAsyncioTestCase):
         connection.send.assert_awaited_once()
 
 
+class SalvageFakeCodex(FakeCodex):
+    def __init__(self, emit, log_path, interrupt):
+        super().__init__(emit)
+        self.log_path = Path(log_path)
+        self.interrupt_behavior = interrupt
+
+    def model_list(self, method, request_id, params):
+        self.reply(request_id, {"data": []})
+
+    def open_thread(self, method, request_id, params):
+        self.thread_method = method
+        self.cwd = Path(params["cwd"])
+        self.reply(request_id, {"thread": {"id": "worker-session", "cwd": str(self.cwd)}})
+
+    def prepare_tail_commit(self, base):
+        self.base = base
+        (self.cwd / "src/worker.txt").write_text("committed\n", encoding="utf-8")
+        step = self.cwd / ".task-tmp/bbx-step-git"
+        subprocess.run([step, "add", "--", "src/worker.txt"], check=True)
+        subprocess.run([step, "commit", "-m", "fix(worker): Save tail commit\n\n"
+                        "Intent: Save work\nApproach: Add worker file\nVerify: Check the file"],
+                       check=True, stdout=subprocess.DEVNULL)
+        self.tail_oid = subprocess.check_output(["git", "-C", str(self.cwd), "rev-parse", "HEAD"], text=True).strip()
+        # Build and stamp the commit before the interrupt deadline. Publish it during detach.
+        subprocess.run(["git", "-C", str(self.cwd), "update-ref", "HEAD", base, self.tail_oid], check=True)
+
+    def publish_tail_commit(self):
+        subprocess.run(["git", "-C", str(self.cwd), "update-ref", "HEAD", self.tail_oid, self.base], check=True)
+        (self.cwd / "src/worker.txt").write_text("dirty\n", encoding="utf-8")
+        (self.cwd / "src/scratch.txt").touch()
+
+    def stop_after_tail_commit(self, _signal, _frame):
+        self.publish_tail_commit()
+        sys.exit(0)
+
+    def start_turn(self, method, request_id, params):
+        prompt = json.loads(params["input"][0]["text"])
+        attempt = prompt["round_id"]
+        turn = {"id": attempt}
+        if attempt == "r1":
+            self.prepare_tail_commit(prompt["expected_head_sha"])
+            if self.interrupt_behavior != "ack":
+                signal.signal(signal.SIGTERM, self.stop_after_tail_commit)
+        with self.log_path.open("a", encoding="utf-8") as log:
+            event = {"event": "turn", "pid": os.getpid(), "method": self.thread_method}
+            log.write(json.dumps(event) + "\n")
+        self.reply(request_id, {"turn": turn})
+        if attempt == "r2":
+            head = subprocess.check_output(["git", "-C", str(self.cwd), "rev-parse", "HEAD"], text=True).strip()
+            assert head == prompt["expected_head_sha"]
+            (self.cwd / "src/scratch.txt").unlink()
+            subprocess.run(["git", "-C", str(self.cwd), "restore", "--", "src/worker.txt"], check=True)
+            receipt = {"state": "completed", "summary": "Cleaned the worktree", "assumptions": []}
+            turn.update(status="completed", items=[{"type": "agentMessage", "text": json.dumps(receipt)}])
+            self.notice("turn/completed", threadId="worker-session", turn=turn)
+
+    def interrupt(self, method, request_id, params):
+        if self.interrupt_behavior == "ack":
+            self.publish_tail_commit()
+            self.reply(request_id)
+        elif self.interrupt_behavior == "reject":
+            self.send(id=request_id, error={"code": -32603, "message": "Interrupt rejected"})
+
+
 class RunnerTimeoutSalvageTests(LiveRunnerTestBase, OccTestBase):
     def setUp(self) -> None:
         super().setUp()
@@ -259,81 +329,31 @@ class RunnerTimeoutSalvageTests(LiveRunnerTestBase, OccTestBase):
         self.check_timeout_salvage("timeout")
 
     def check_timeout_salvage(self, interrupt: str) -> None:
-        binary = self.path / "codex"
-        binary.write_text(f"""#!/usr/bin/env python3
-import json
-import os
-from pathlib import Path
-import signal
-import subprocess
-import sys
-import time
+        self.write_fake_binary(SalvageFakeCodex, str(self.log_path), interrupt)
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.path)}))
+        if interrupt == "timeout":
+            self.enterContext(patch("boxes.codex_runner.turn.DETACH_TIMEOUT_SEC", 0.25))
 
-def send(**message):
-    print(json.dumps(message), flush=True)
+        events = Turn.events
 
-def tail_commit():
-    (cwd / "src/worker.txt").write_text("committed\\n")
-    step = cwd / ".task-tmp/bbx-step-git"
-    subprocess.run([step, "add", "--", "src/worker.txt"], check=True)
-    subprocess.run([step, "commit", "-m", "fix(worker): Save tail commit\\n\\n"
-                    "Intent: Save work\\nApproach: Add worker file\\nVerify: Check the file"],
-                   check=True, stdout=subprocess.DEVNULL)
-    (cwd / "src/worker.txt").write_text("dirty\\n")
-    (cwd / "src/scratch.txt").touch()
-
-def stop_after_tail_commit(_signal, _frame):
-    tail_commit()
-    time.sleep(0.2)
-    sys.exit(0)
-
-for line in sys.stdin:
-    message = json.loads(line)
-    method, request_id = message.get("method"), message.get("id")
-    params = message.get("params", {{}})
-    if method in ("initialize", "thread/unsubscribe"):
-        send(id=request_id, result={{}})
-    elif method == "model/list":
-        send(id=request_id, result={{"data": []}})
-    elif method in ("thread/start", "thread/resume"):
-        thread_method = method
-        cwd = Path(params["cwd"])
-        send(id=request_id, result={{"thread": {{"id": "worker-session", "cwd": str(cwd)}}}})
-    elif method == "turn/start":
-        prompt = json.loads(params["input"][0]["text"])
-        attempt = prompt["round_id"]
-        turn = {{"id": attempt}}
-        if attempt == "r1" and {interrupt!r} != "ack":
-            signal.signal(signal.SIGTERM, stop_after_tail_commit)
-        send(id=request_id, result={{"turn": turn}})
-        with Path({str(self.log_path)!r}).open("a") as log:
-            log.write(json.dumps({{"event": "turn", "pid": os.getpid(), "method": thread_method}}) + "\\n")
-        if attempt == "r2":
-            head = subprocess.check_output(["git", "-C", str(cwd), "rev-parse", "HEAD"], text=True).strip()
-            assert head == prompt["expected_head_sha"]
-            (cwd / "src/scratch.txt").unlink()
-            subprocess.run(["git", "-C", str(cwd), "restore", "--", "src/worker.txt"], check=True)
-            receipt = {{"state": "completed", "summary": "Cleaned the worktree", "assumptions": []}}
-            turn.update(status="completed", items=[{{"type": "agentMessage", "text": json.dumps(receipt)}}])
-            send(method="turn/completed", params={{"threadId": "worker-session", "turn": turn}})
-    elif method == "turn/interrupt":
-        if {interrupt!r} == "ack":
-            tail_commit()
-            send(id=request_id, result={{}})
-        elif {interrupt!r} == "reject":
-            send(id=request_id, error={{"code": -32603, "message": "Interrupt rejected"}})
-""", encoding="utf-8")
+        async def expire_first_turn(turn, deadline):
+            # The app-server has acknowledged r1 and installed its SIGTERM handler.
+            if turn.turn_id == "r1":
+                async with asyncio.timeout(0):
+                    return await events(turn, deadline)
+            return await events(turn, deadline)
 
         def worker(request):
-            return self.runner.run_turn(replace(request, timeout_sec=5 if request.session_id else 1.5))
+            return self.runner.run_turn(replace(request, timeout_sec=15))
 
         engine = WorktreeOccEngine(worker)
         self.init(engine, "worker")
-        first = engine.run_slice(self.repo, "batch", "worker", auto_stage=True)
+        with patch.object(Turn, "events", expire_first_turn):
+            first = engine.run_slice(self.repo, "batch", "worker", auto_stage=True)
         self.assertEqual(first["reason"], "turn_timeout", first)
         self.assertTrue(first["fence_ok"], first)
         self.assertFalse(first["staged"])
-        self.assertNotEqual(first["head_sha"], self.base)
+        self.assertNotEqual(first["head_sha"], self.base, first)
         self.assertEqual(first["dirty_paths"], ["src/scratch.txt", "src/worker.txt"])
         pid = self.log("turn")[0]["pid"]
         if interrupt != "ack":

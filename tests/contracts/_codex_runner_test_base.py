@@ -4,22 +4,28 @@ import asyncio
 from concurrent.futures import Future
 from contextlib import asynccontextmanager, contextmanager
 import errno
+from inspect import getfile
 from itertools import count
 import json
 import os
 from pathlib import Path
+import signal
 import socket
+import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from boxes.codex_runner import CodexRunner
+from boxes.codex_runner.app_server import AppServer
 from boxes.codex_runner.daemon import Pool, SessionHandler
 from boxes.codex_runner.transport import control, new_socket_path, remove_socket
-from boxes.codex_runner.wire import MESSAGE_LIMIT
+from boxes.codex_runner.wire import MESSAGE_LIMIT, encode
 from contracts.runner_contract import TurnRequest
+from tests._fake_codex_core import FakeCodex
 
 
 APPROVALS = (
@@ -27,72 +33,66 @@ APPROVALS = (
     "execCommandApproval", "applyPatchApproval",
 )
 
-FAKE_CODEX = '''#!/usr/bin/env python3
-import itertools
-import json
-import os
-from pathlib import Path
-import signal
-import sys
-import time
 
-methods = __APPROVALS__
-log = Path(__LOG__)
-ids = itertools.count(1)
-pending = {}
-interrupt_groups = {}
+class ContractFakeCodex(FakeCodex):
+    stdio = False
 
-def record(event, **data):
-    with log.open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps({"event": event, **data}) + "\\n")
+    def __init__(self, emit, log_path):
+        super().__init__(emit)
+        self.log_path = Path(log_path)
+        self.pending = {}
+        self.interrupt_groups = {}
+        self.catalog = os.environ.get("FAKE_CODEX_MODELS_JSON")
 
-def send(**message):
-    print(json.dumps(message), flush=True)
+    def record(self, event, **data):
+        with self.log_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"event": event, **data}) + "\n")
 
-def notice(method, **params):
-    send(method=method, params=params)
+    def record_start(self):
+        self.record(
+            "start", pid=os.getpid(), argv=sys.argv[1:], cwd=os.getcwd(), home=os.environ["CODEX_HOME"],
+            proxy={key: value for key, value in os.environ.items() if key.lower().endswith("_proxy")},
+        )
 
-record("start", pid=os.getpid(), argv=sys.argv[1:], cwd=os.getcwd(), home=os.environ["CODEX_HOME"],
-       proxy={key: value for key, value in os.environ.items() if key.lower().endswith("_proxy")})
-for line in sys.stdin:
-    message = json.loads(line)
-    method, request_id = message.get("method"), message.get("id")
-    params = message.get("params", {})
-    if method == "initialized":
-        continue
-    if method in ("initialize", "thread/unsubscribe"):
-        record(method, **params)
-        send(id=request_id, result={})
-    elif method == "model/list":
-        record(method, **params)
-        catalog = os.environ.get("FAKE_CODEX_MODELS_JSON")
-        if catalog:
-            send(id=request_id, result={"data": json.loads(catalog), "nextCursor": None})
+    def initialize(self, method, request_id, params):
+        self.record(method, **params)
+        self.reply(request_id)
+
+    unsubscribe = initialize
+
+    def model_list(self, method, request_id, params):
+        self.record(method, **params)
+        if self.catalog:
+            self.send(id=request_id, result={"data": json.loads(self.catalog), "nextCursor": None})
         else:
-            send(id=request_id, error={"code": -32601, "message": "Unknown method"})
-    elif method == "turn/interrupt":
-        record(method, **params)
-        group = interrupt_groups.pop(params["turnId"], None)
+            super().model_list(method, request_id, params)
+
+    def interrupt(self, method, request_id, params):
+        self.record(method, **params)
+        group = self.interrupt_groups.pop(params["turnId"], None)
         if group is None:
-            send(id=request_id, result={})
+            self.reply(request_id)
         else:
             expected, replies = group
             replies.append(request_id)
             if len(replies) == expected:
                 for reply in replies:
-                    send(id=reply, result={})
-    elif method in ("thread/start", "thread/resume"):
-        sid = params["threadId"] if method == "thread/resume" else f"session-{next(ids)}"
-        record(method, **params)
+                    self.reply(reply)
+
+    def open_thread(self, method, request_id, params):
+        sid = params["threadId"] if method == "thread/resume" else f"session-{next(self.ids)}"
+        self.record(method, **params)
         if params.get("serviceTier") == "ultrafast" and params.get("model") == "reject-thread-ultrafast":
-            send(id=request_id, error={"code": -32602, "message": "service_tier ultrafast is not supported for this model"})
-            continue
+            self.send(id=request_id, error={"code": -32602, "message": "service_tier ultrafast is not supported for this model"})
+            return
         if Path(params["cwd"]).name == "stall-open":
-            continue
+            return
         if Path(params["cwd"]).name == "slow-open":
+            assert self.stdio
             time.sleep(0.35)
         broken_pipe = Path(params["cwd"]).name == "broken-pipe"
         if broken_pipe:
+            assert self.stdio
             os.close(sys.stdin.fileno())
         tier_reply = "priority" if params.get("serviceTier") == "fast" else params.get("serviceTier")
         result_payload = {"thread": {"id": sid, "cwd": params["cwd"]}}
@@ -102,94 +102,101 @@ for line in sys.stdin:
             result_payload["serviceTier"] = None
         elif tier_reply:
             result_payload["serviceTier"] = tier_reply
-        send(id=request_id, result=result_payload)
+        self.send(id=request_id, result=result_payload)
         if broken_pipe:
             # Keep stdout open after closing stdin so the next write hits EPIPE.
             signal.pause()
-    elif method == "turn/start":
-        sid, turn = params["threadId"], f"turn-{next(ids)}"
+
+    def start_turn(self, method, request_id, params):
+        sid, turn = params["threadId"], f"turn-{next(self.ids)}"
         prompt = params["input"][0]["text"]
-        record(method, turnId=turn, **params)
+        self.record(method, turnId=turn, **params)
         if params.get("serviceTier") == "ultrafast" and prompt == "Reject turn start ultrafast":
-            send(id=request_id, error={"code": -32602, "message": "Invalid serviceTier: ultrafast unavailable"})
-            continue
+            self.send(id=request_id, error={"code": -32602, "message": "Invalid serviceTier: ultrafast unavailable"})
+            return
         if prompt == "Unconfirmed start":
-            notice("turn/started", threadId=sid, turn={"id": turn})
-            continue
+            self.notice("turn/started", threadId=sid, turn={"id": turn})
+            return
         if prompt == "Late start":
+            assert self.stdio
             time.sleep(0.35)
-        send(id=request_id, result={"turn": {"id": turn}})
+        self.send(id=request_id, result={"turn": {"id": turn}})
         if prompt == "Fail completed ultrafast" and params.get("serviceTier") == "ultrafast":
-            notice("turn/completed", threadId=sid, turn={
+            self.notice("turn/completed", threadId=sid, turn={
                 "id": turn, "status": "failed",
                 "error": {"message": "Requested service tier ultrafast is not available for this model"},
             })
-            continue
+            return
         if prompt == "Fail completed non-tier":
-            notice("turn/completed", threadId=sid, turn={
+            self.notice("turn/completed", threadId=sid, turn={
                 "id": turn, "status": "failed",
                 "error": {"message": "context window exceeded"},
             })
-            continue
+            return
         if prompt in ("Idle turn", "Late start"):
-            continue
+            return
         if prompt == "Close stream":
+            assert self.stdio
             sys.exit(0)
         if prompt == "Command breaker":
             commands = [("pwd", 1)] * 3 + [("ls", 1)] + [("pwd", 1)] * 3 + [("pwd", 0)] + [("pwd", 1)] * 4
             for command, exit_code in commands:
-                item = {"id": f"command-{next(ids)}", "type": "commandExecution", "command": command}
-                notice("item/started", threadId=sid, turnId=turn, item=item)
+                item = {"id": f"command-{next(self.ids)}", "type": "commandExecution", "command": command}
+                self.notice("item/started", threadId=sid, turnId=turn, item=item)
                 item.update(status="completed", exitCode=exit_code)
-                notice("item/completed", threadId=sid, turnId=turn, item=item)
-                notice("item/completed", threadId=sid, turnId=turn, item=item)
-            continue
+                self.notice("item/completed", threadId=sid, turnId=turn, item=item)
+                self.notice("item/completed", threadId=sid, turnId=turn, item=item)
+            return
         if prompt in ("Hold children", "Parent completed"):
             child, child_turn = f"child-{turn}", f"child-turn-{turn}"
             other, other_turn = f"other-{turn}", f"other-turn-{turn}"
             done, done_turn = f"done-{turn}", f"done-turn-{turn}"
             spawn = {"id": "spawn", "type": "collabAgentToolCall", "tool": "spawnAgent", "receiverThreadIds": [child]}
-            notice("item/started", threadId=sid, turnId=turn, item=spawn)
-            notice("item/completed", threadId=sid, turnId=turn, item=spawn)
+            self.notice("item/started", threadId=sid, turnId=turn, item=spawn)
+            self.notice("item/completed", threadId=sid, turnId=turn, item=spawn)
             for worker in (other, done):
                 source = {"subAgent": {"thread_spawn": {"parent_thread_id": sid}}}
-                notice("thread/started", thread={"id": worker, "source": source})
+                self.notice("thread/started", thread={"id": worker, "source": source})
             for worker, worker_turn in ((child, child_turn), (other, other_turn), (done, done_turn)):
-                notice("turn/started", threadId=worker, turn={"id": worker_turn})
-            notice("turn/completed", threadId=done, turn={"id": done_turn, "status": "completed"})
+                self.notice("turn/started", threadId=worker, turn={"id": worker_turn})
+            self.notice("turn/completed", threadId=done, turn={"id": done_turn, "status": "completed"})
             group = (3 if prompt == "Hold children" else 2, [])
             for active in (turn, child_turn, other_turn):
-                interrupt_groups[active] = group
+                self.interrupt_groups[active] = group
             item = {"id": "compact", "type": "contextCompaction"}
-            notice("item/started", threadId=child, turnId=child_turn, item=item)
-            notice("thread/compacted", threadId=child, turnId=child_turn)
-            notice("item/completed", threadId=child, turnId=child_turn, item=item)
-            notice("item/completed", threadId=other, turnId=other_turn, item={"id": "search", "type": "webSearch"})
+            self.notice("item/started", threadId=child, turnId=child_turn, item=item)
+            self.notice("thread/compacted", threadId=child, turnId=child_turn)
+            self.notice("item/completed", threadId=child, turnId=child_turn, item=item)
+            self.notice("item/completed", threadId=other, turnId=other_turn, item={"id": "search", "type": "webSearch"})
             if prompt == "Parent completed":
-                notice("turn/completed", threadId=sid, turn={"id": turn, "status": "completed"})
-                continue
+                self.notice("turn/completed", threadId=sid, turn={"id": turn, "status": "completed"})
+                return
         usage = {"inputTokens": 100, "cachedInputTokens": 75, "outputTokens": 20}
-        notice("thread/tokenUsage/updated", threadId=sid, tokenUsage={"last": usage, "total": usage})
-        notice("thread/tokenUsage/updated", threadId=sid, tokenUsage={"last": usage, "total": usage})
-        selected = methods[:2]
+        self.notice("thread/tokenUsage/updated", threadId=sid, tokenUsage={"last": usage, "total": usage})
+        self.notice("thread/tokenUsage/updated", threadId=sid, tokenUsage={"last": usage, "total": usage})
+        selected = APPROVALS[:2]
         if prompt in ("Bridge approvals", "Custom turn", "Approval breaker", "Hold children"):
-            selected = methods
+            selected = APPROVALS
         if prompt == "Approval breaker":
-            selected += methods[:1]
+            selected += APPROVALS[:1]
         if prompt in ("Hold approval", "Close during approval"):
-            selected = methods[:1]
+            selected = APPROVALS[:1]
         for approval in selected:
-            key = f"approval-{next(ids)}"
-            pending[key] = (sid, turn, approval, prompt, "outputSchema" in params)
-            send(id=key, method=approval, params={"threadId": sid, "turnId": turn,
+            key = f"approval-{next(self.ids)}"
+            self.pending[key] = (sid, turn, approval, prompt, "outputSchema" in params)
+            self.send(id=key, method=approval, params={"threadId": sid, "turnId": turn,
                  "command": "pwd", "permissions": {"network": {"enabled": True}}})
         if prompt == "Close during approval":
+            assert self.stdio
             time.sleep(0.25)
             sys.exit(0)
-    elif request_id in pending:
-        sid, turn, approval, prompt, structured = pending.pop(request_id)
-        record("approval", method=approval, result=message.get("result"), threadId=sid)
-        if prompt != "Approval breaker" and not any(entry[1] == turn for entry in pending.values()):
+
+    def receive_reply(self, request_id, message):
+        if request_id not in self.pending:
+            return
+        sid, turn, approval, prompt, structured = self.pending.pop(request_id)
+        self.record("approval", method=approval, result=message.get("result"), threadId=sid)
+        if prompt != "Approval breaker" and not any(entry[1] == turn for entry in self.pending.values()):
             if structured:
                 text = json.dumps({"state": "completed", "summary": prompt, "assumptions": ["from Codex"]})
             else:
@@ -197,12 +204,18 @@ for line in sys.stdin:
             if prompt == "invalid JSON":
                 text = "{"
             item = {"id": f"item-{turn}", "type": "agentMessage", "phase": "final_answer"}
-            notice("item/agentMessage/delta", threadId=sid, turnId=turn, itemId=item["id"], delta=text)
-            notice("item/completed", threadId=sid, turnId=turn, item=item)
-            notice("turn/completed", threadId=sid, turn={"id": turn, "status": "completed"})
-    else:
-        send(id=request_id, error={"code": -32601, "message": "Unknown method"})
-'''
+            self.notice("item/agentMessage/delta", threadId=sid, turnId=turn, itemId=item["id"], delta=text)
+            self.notice("item/completed", threadId=sid, turnId=turn, item=item)
+            self.notice("turn/completed", threadId=sid, turn={"id": turn, "status": "completed"})
+
+
+class StdioContractFakeCodex(ContractFakeCodex):
+    stdio = True
+
+    def __init__(self, emit, log_path):
+        super().__init__(emit, log_path)
+        self.record_start()
+
 
 CUSTOM_SCHEMA = {
     "type": "object",
@@ -215,13 +228,35 @@ CUSTOM_SCHEMA = {
 }
 
 
-class SocketPairTransport:
-    """Connect to a real Pool on a background event loop using socket pairs."""
+class InProcessAppServer(AppServer):
+    """Feed fake replies through the real app-server reader without a child process."""
+
+    def __init__(self, log_path):
+        super().__init__()
+        self.stdout = asyncio.StreamReader(limit=MESSAGE_LIMIT)
+        self.fake = ContractFakeCodex(lambda message: self.stdout.feed_data(encode(message)), log_path)
+
+    async def start(self, codex, home, proxy):
+        self.process = SimpleNamespace(stdout=self.stdout)
+        self.reader = asyncio.create_task(self.read())
+        await self.call("initialize", {})
+
+    def send(self, message):
+        self.fake.dispatch(message)
+
+    async def drain(self):
+        pass
+
+    async def close(self):
+        self.stdout.feed_eof()
+        await self.reader
+        return True
+
+
+class SocketPairLoop:
+    """Reuse the background loop across the cases of one test class."""
 
     def __init__(self) -> None:
-        self.listeners = {}
-        self.pools = {}
-        self.endpoints = count(1)
         ready = Future()
         self.worker = Thread(target=asyncio.run, args=(self._run(ready),), daemon=True)
         self.worker.start()
@@ -233,16 +268,27 @@ class SocketPairTransport:
         await shutdown.wait()
 
     def close(self) -> None:
-        try:
-            for config, pool in self.pools.items():
-                if not pool.done():
-                    control(self, config, "stop", timeout=1)
-                pool.result(5)
-        finally:
-            self.loop.call_soon_threadsafe(self.shutdown.set)
-            self.worker.join(5)
-            if self.worker.is_alive():
-                raise TimeoutError("Socket pair listener did not exit")
+        self.loop.call_soon_threadsafe(self.shutdown.set)
+        self.worker.join(5)
+        if self.worker.is_alive():
+            raise TimeoutError("Socket pair listener did not exit")
+
+
+class SocketPairTransport:
+    """Connect to an isolated Pool on the class loop using socket pairs."""
+
+    def __init__(self, loop, fake_log=None):
+        self.loop = loop
+        self.fake_log = fake_log
+        self.listeners = {}
+        self.pools = {}
+        self.endpoints = count(1)
+
+    def close(self) -> None:
+        for config, pool in self.pools.items():
+            if not pool.done():
+                control(self, config, "stop", timeout=1)
+            pool.result(5)
 
     async def serve(self, config: Path, lock: int, identity: dict, proxy: dict[str, str], ready: Future) -> None:
         @asynccontextmanager
@@ -262,7 +308,11 @@ class SocketPairTransport:
                 del self.listeners[endpoint]
 
         try:
-            await Pool(config, identity, proxy).serve(listen)
+            pool = Pool(config, identity, proxy)
+            if self.fake_log is not None:
+                pool.app = InProcessAppServer(self.fake_log)
+                pool.pid = os.getpid()
+            await pool.serve(listen)
         except BaseException as exc:
             if not ready.done():
                 ready.set_exception(exc)
@@ -340,6 +390,12 @@ def check_unix_socket(config: Path) -> None:
 
 class LiveRunnerTestBase(unittest.TestCase):
     unix_transport = False
+    subprocess_app_server = True
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.socket_loop = None
 
     def setUp(self) -> None:
         self.path = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -355,14 +411,16 @@ class LiveRunnerTestBase(unittest.TestCase):
             self.proxy_check = ports.check
             self.new_proxy_port = ports.open
             self.proxy_port = self.enterContext(self.new_proxy_port())
-        if not self.unix_transport or self.proxy_check is not None:
-            self.transport = SocketPairTransport()
-            self.addCleanup(self.transport.close)
         self.log_path = self.path / "rpc.jsonl"
+        if not self.unix_transport or self.proxy_check is not None:
+            cls = type(self)
+            if cls.socket_loop is None:
+                cls.socket_loop = SocketPairLoop()
+                cls.addClassCleanup(cls.socket_loop.close)
+            fake_log = None if self.unix_transport or self.subprocess_app_server else self.log_path
+            self.transport = SocketPairTransport(cls.socket_loop.loop, fake_log)
         binary = self.path / "codex"
-        binary.write_text(FAKE_CODEX.replace("__LOG__", repr(str(self.log_path))).replace("__APPROVALS__", repr(APPROVALS)),
-                          encoding="utf-8")
-        binary.chmod(0o700)
+        self.write_fake_binary(StdioContractFakeCodex, str(self.log_path))
         self.source_home = self.path / "user-codex-home"
         self.source_home.mkdir()
         (self.source_home / "config.toml").write_text(
@@ -399,9 +457,27 @@ class LiveRunnerTestBase(unittest.TestCase):
             "HTTP_PROXY": "http://other.invalid:8080", "custom_proxy": "http://other.invalid:8081",
         }))
         self.runner = self.make_runner()
-        if self.transport is None:
+        if self.transport is not None:
+            self.addCleanup(self.transport.close)
+        else:
             self.addCleanup(lambda: self.assertTrue(self.runner.drain_pool(5)))
         self.request = TurnRequest(str(self.cwd), str(self.repo), "First turn")
+
+    def write_fake_binary(self, server, *args):
+        binary = self.path / "codex"
+        repo = Path(__file__).resolve().parents[2]
+        module = ".".join(Path(getfile(server)).resolve().relative_to(repo).with_suffix("").parts)
+        binary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "sys.dont_write_bytecode = True\n"
+            f"sys.path.insert(0, {str(repo)!r})\n"
+            "from tests._fake_codex_core import serve_stdio\n"
+            f"from {module} import {server.__name__}\n"
+            f"serve_stdio({server.__name__}, *{args!r})\n",
+            encoding="utf-8",
+        )
+        binary.chmod(0o700)
 
     def make_runner(self, policy=None, config=None) -> CodexRunner:
         return CodexRunner(policy, config, "test-snapshot", proxy_check=self.proxy_check, transport=self.transport)

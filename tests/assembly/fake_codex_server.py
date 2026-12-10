@@ -10,13 +10,11 @@ import sys
 import threading
 import time
 
-SEND_LOCK = threading.Lock()
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-
-def send(msg):
-    with SEND_LOCK:
-        sys.stdout.write(json.dumps(msg) + "\n")
-        sys.stdout.flush()
+from tests._fake_codex_core import FakeCodex, serve_stdio
 
 
 def step_git(cwd, *args):
@@ -58,24 +56,23 @@ def edit_shared_file(cwd, rel, line, value, rebase):
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def handle_turn(tid, turn_id, cwd, prompt_text, prompt, instructions, multi_agent, interrupted):
+def handle_turn(notice, tid, turn_id, cwd, prompt_text, prompt, instructions, multi_agent, interrupted):
     def item_completed(item):
-        send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "item": item}})
+        notice("item/completed", threadId=tid, turnId=turn_id, item=item)
 
     def complete(status, error=None):
         turn = {"id": turn_id, "status": status}
         if error:
             turn["error"] = {"message": error}
-        send({"method": "turn/completed", "params": {"threadId": tid, "turn": turn}})
+        notice("turn/completed", threadId=tid, turn=turn)
 
     try:
         if "REPEATED_FAILURES" in prompt_text:
             for index in range(4):
-                command = f"false # attempt {index + 1}" if "LEGACY_REPLAY" in prompt_text else "false"
                 item_completed({
                     "type": "commandExecution",
                     "id": f"cmd-{index}",
-                    "command": command,
+                    "command": "false",
                     "cwd": str(cwd),
                     "exitCode": 1,
                 })
@@ -103,26 +100,20 @@ def handle_turn(tid, turn_id, cwd, prompt_text, prompt, instructions, multi_agen
                 rel = target_match.group(1)
                 target = cwd / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
-                scratch = cwd / "untracked-scratch"
                 first = prompt["round_id"] == "r1"
-                if "HEAL_DIRTY" in prompt_text and not first:
-                    scratch.unlink()
-                else:
-                    content = "unverified" if first and "HEAL_VERIFY" in prompt_text else f"delivered {rel}"
-                    target.write_text(f"{content}\n", encoding="utf-8")
-                    commit_file(cwd, rel, prompt["slice_id"])
-                    if first and "HEAL_DIRTY" in prompt_text:
-                        scratch.touch()
-                    if first and "BLOCK_WITH_IGNORED_ARTIFACTS" in prompt_text:
-                        for rel_artifact, contents in (
-                            ("node_modules/pkg/a.js", "// dependency\n"),
-                            ("node_modules/pkg/.gitignore", "*.js\n"),
-                            ("packages/a/dist/out.js", "// build output\n"),
-                        ):
-                            artifact = cwd / rel_artifact
-                            artifact.parent.mkdir(parents=True, exist_ok=True)
-                            artifact.write_text(contents, encoding="utf-8")
-                        state = "blocked"
+                content = "unverified" if first and "HEAL_VERIFY" in prompt_text else f"delivered {rel}"
+                target.write_text(f"{content}\n", encoding="utf-8")
+                commit_file(cwd, rel, prompt["slice_id"])
+                if first and "BLOCK_WITH_IGNORED_ARTIFACTS" in prompt_text:
+                    for rel_artifact, contents in (
+                        ("node_modules/pkg/a.js", "// dependency\n"),
+                        ("node_modules/pkg/.gitignore", "*.js\n"),
+                        ("packages/a/dist/out.js", "// build output\n"),
+                    ):
+                        artifact = cwd / rel_artifact
+                        artifact.parent.mkdir(parents=True, exist_ok=True)
+                        artifact.write_text(contents, encoding="utf-8")
+                    state = "blocked"
             out_text = json.dumps({
                 "state": state,
                 "summary": ("verify_cmd ./missing-verifier failed because the executable is missing."
@@ -151,65 +142,56 @@ def handle_turn(tid, turn_id, cwd, prompt_text, prompt, instructions, multi_agen
         complete("failed", str(exc))
 
 
-def run_app_server():
-    threads = {}
-    active = {}
-    seq = 0
-    for raw in sys.stdin:
-        line = raw.strip()
-        if not line:
-            continue
-        msg = json.loads(line)
-        mid = msg.get("id")
-        method = msg.get("method")
-        params = msg.get("params") or {}
-        if method == "initialize":
-            send({"id": mid, "result": {"serverInfo": {"name": "fake-codex", "version": "10.0"}}})
-        elif method == "model/list":
-            send({"id": mid, "error": {"code": -32601, "message": "Unknown method"}})
-        elif method in ("thread/start", "thread/resume"):
-            seq += 1
-            tid = params.get("threadId") or f"00000000-0000-4000-8000-{seq:012d}"
-            threads[tid] = {
-                "cwd": params.get("cwd") or os.getcwd(),
-                "instructions": params.get("developerInstructions", ""),
-                "multi_agent": params.get("config", {}).get("features", {}).get("multi_agent", False),
-            }
-            send({"id": mid, "result": {"thread": {"id": tid}}})
-        elif method == "turn/start":
-            seq += 1
-            tid = params.get("threadId") or next(iter(threads))
-            turn_id = f"turn-{seq}"
-            send({"id": mid, "result": {"turn": {"id": turn_id}}})
-            cwd = Path(threads[tid]["cwd"])
-            prompt_items = params.get("input") or []
-            prompt_text = " ".join(
-                item.get("text", "") for item in prompt_items if isinstance(item, dict)
-            )
-            try:
-                prompt = json.loads(prompt_text)
-            except ValueError:
-                prompt = None
-            if isinstance(prompt, dict) and "round_id" in prompt and isinstance(prompt.get("intent"), str):
-                prompt_text = prompt["intent"]
-            interrupted = active[tid] = threading.Event()
-            threading.Thread(
-                target=handle_turn,
-                args=(tid, turn_id, cwd, prompt_text, prompt, threads[tid]["instructions"],
-                      threads[tid]["multi_agent"], interrupted),
-                daemon=True,
-            ).start()
-        elif method == "turn/interrupt":
-            if interrupted := active.get(params.get("threadId")):
-                interrupted.set()
-            send({"id": mid, "result": {}})
-        elif method == "thread/unsubscribe":
-            active.pop(params.get("threadId"), None)
-            send({"id": mid, "result": {}})
+class AssemblyFakeCodex(FakeCodex):
+    def __init__(self, emit):
+        super().__init__(emit)
+        self.threads = {}
+        self.active = {}
+
+    def initialize(self, method, request_id, params):
+        self.reply(request_id, {"serverInfo": {"name": "fake-codex", "version": "10.0"}})
+
+    def open_thread(self, method, request_id, params):
+        seq = next(self.ids)
+        tid = params.get("threadId") or f"00000000-0000-4000-8000-{seq:012d}"
+        self.threads[tid] = {
+            "cwd": params.get("cwd") or os.getcwd(),
+            "instructions": params.get("developerInstructions", ""),
+            "multi_agent": params.get("config", {}).get("features", {}).get("multi_agent", False),
+        }
+        self.reply(request_id, {"thread": {"id": tid}})
+
+    def start_turn(self, method, request_id, params):
+        tid = params.get("threadId") or next(iter(self.threads))
+        turn_id = f"turn-{next(self.ids)}"
+        self.reply(request_id, {"turn": {"id": turn_id}})
+        thread = self.threads[tid]
+        cwd = Path(thread["cwd"])
+        prompt_items = params.get("input") or []
+        prompt_text = " ".join(item.get("text", "") for item in prompt_items if isinstance(item, dict))
+        try:
+            prompt = json.loads(prompt_text)
+        except ValueError:
+            prompt = None
+        if isinstance(prompt, dict) and "round_id" in prompt and isinstance(prompt.get("intent"), str):
+            prompt_text = prompt["intent"]
+        interrupted = self.active[tid] = threading.Event()
+        threading.Thread(
+            target=handle_turn,
+            args=(self.notice, tid, turn_id, cwd, prompt_text, prompt, thread["instructions"],
+                  thread["multi_agent"], interrupted),
+            daemon=True,
+        ).start()
+
+    def interrupt(self, method, request_id, params):
+        if interrupted := self.active.get(params.get("threadId")):
+            interrupted.set()
+        self.reply(request_id)
+
+    def unsubscribe(self, method, request_id, params):
+        self.active.pop(params.get("threadId"), None)
+        self.reply(request_id)
 
 
-if __name__ == "__main__":
-    if "app-server" in sys.argv:
-        run_app_server()
-    else:
-        sys.exit(0)
+if __name__ == "__main__" and "app-server" in sys.argv:
+    serve_stdio(AssemblyFakeCodex)

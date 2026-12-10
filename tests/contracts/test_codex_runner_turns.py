@@ -10,6 +10,8 @@ from tests.contracts._codex_runner_test_base import APPROVALS, LiveRunnerTestBas
 
 
 class RunnerTurnTests(LiveRunnerTestBase):
+    subprocess_app_server = False
+
     def test_multi_agent_toggle_is_forwarded_for_each_sandbox(self) -> None:
         for sandbox, enabled in (("readonly", True), ("readonly", False), ("cow", True), ("cow", False), ("worktree", True)):
             with self.subTest(sandbox=sandbox, enabled=enabled):

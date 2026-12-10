@@ -21,6 +21,13 @@ from tests.contracts._codex_runner_test_base import LiveRunnerTestBase
 
 
 class RunnerCatalogTests(LiveRunnerTestBase):
+    subprocess_app_server = False
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.async_runner = cls.enterClassContext(asyncio.Runner())
+
     def test_service_tier_catalog_selection_and_runtime_fallback_to_fast(self) -> None:
         # Pure helper contracts: profile inheritance, catalog parsing, and fallback predicate.
         with TemporaryDirectory() as scratch:
@@ -114,7 +121,9 @@ class RunnerCatalogTests(LiveRunnerTestBase):
             {"id": "cat-fast", "model": "cat-fast", "isDefault": False, "serviceTiers": [{"id": "fast", "name": "F", "description": ""}]},
             {"id": "cat-default", "model": "cat-default", "isDefault": False, "serviceTiers": [{"id": "default", "name": "D", "description": ""}]},
         ])
-        with patch.dict(os.environ, {"FAKE_CODEX_MODELS_JSON": catalog_json}):
+        with patch.dict(os.environ, {"FAKE_CODEX_MODELS_JSON": catalog_json}), patch(
+            "boxes.codex_runner.daemon.MODEL_CATALOG_OFFLINE_RETRY_DELAY_SEC", 0,
+        ):
             res_ultra = self.runner.run_turn(replace(self.request, model="cat-ultra", prompt="Cat ultra"))
             res_fast = self.runner.run_turn(replace(self.request, model="cat-fast", prompt="Cat fast"))
             res_std = self.runner.run_turn(replace(self.request, model="cat-default", prompt="Cat std"))
@@ -171,7 +180,7 @@ class RunnerCatalogTests(LiveRunnerTestBase):
             self.assertNotIn("gpt-6.2-sol", pool.unsupported_tiers)
             self.assertIn("other-model", pool.unsupported_tiers)
 
-        asyncio.run(exercise_retry())
+        self.async_runner.run(exercise_retry())
 
         # Method-not-found stops future model/list retries cleanly.
         unsupported_pool = Pool(self.config, {"codex": "codex", "snapshot_root": "s", "proxy_digest": "p"}, {})
@@ -190,7 +199,7 @@ class RunnerCatalogTests(LiveRunnerTestBase):
             await unsupported_pool._ensure_model_catalog()
             self.assertEqual(len(rpc_calls), 1)
 
-        asyncio.run(exercise_unsupported())
+        self.async_runner.run(exercise_unsupported())
 
     def test_degraded_model_catalog_refreshes_after_ttl_and_clears_stale_models_cache(self) -> None:
         stale_home = self.config / "codex-home"
@@ -286,7 +295,7 @@ class RunnerCatalogTests(LiveRunnerTestBase):
             await pool._ensure_model_catalog(effective_model="gpt-6.2-sol")
             self.assertEqual(fetch_count, 2)
 
-        asyncio.run(exercise_degraded_recovery())
+        self.async_runner.run(exercise_degraded_recovery())
 
     def test_offline_bundled_fallback_retries_once_on_cold_start_and_uses_short_cooldown(self) -> None:
         home = self.config / "offline-home"
@@ -323,7 +332,7 @@ class RunnerCatalogTests(LiveRunnerTestBase):
             self.assertTrue(pool1._catalog_loaded)
             self.assertIn("ultrafast", pool1.model_tiers["gpt-6.2-sol"])
 
-        asyncio.run(run_case1())
+        self.async_runner.run(run_case1())
 
         # Case 2: both initial and cold retry hit offline fallback -> stays unloaded and retries after 15s cooldown (not 120s TTL).
         cache_path.unlink(missing_ok=True)
@@ -364,7 +373,7 @@ class RunnerCatalogTests(LiveRunnerTestBase):
             self.assertTrue(pool2._catalog_loaded)
             self.assertIn("ultrafast", pool2.model_tiers["gpt-6.2-sol"])
 
-        asyncio.run(run_case2())
+        self.async_runner.run(run_case2())
 
 
 if __name__ == "__main__":
