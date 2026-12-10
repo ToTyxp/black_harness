@@ -250,6 +250,15 @@ def _handle_work(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
     batch_protect = args.protect or []
     slices = _work_slices(args)
     _check_verifiers(rt, "work", args.repo, {"verify_cmd": args.verify_cmd, "slices": slices})
+    frozen_run = {}
+    if args.run_id is not None:
+        try:
+            frozen_run = rt.occ.status(args.repo, args.run_id)["run"]
+        except BbxError as exc:
+            if exc.code != "RUN_NOT_FOUND":
+                raise
+    requested_goal = frozen_run.get("requested_goal", frozen_run.get("goal"))
+    frozen_manifest = frozen_run.get("manifest", {})
     for item in slices:
         spec = item.get("spec", item)
         if not isinstance(spec, dict):
@@ -267,6 +276,12 @@ def _handle_work(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
                 spec[key] = value
         if args.intent is not None:
             spec.setdefault("intent", args.intent)
+        slice_id = item.get("slice_id")
+        if requested_goal and isinstance(slice_id, str) and not (spec.get("plan") or spec.get("intent")):
+            # Restore the slice default recorded by work --goal.
+            frozen_spec = frozen_manifest.get(slice_id, {})
+            if frozen_spec.get("goal") == requested_goal.strip():
+                spec.setdefault("goal", requested_goal)
         if spec.get("agy_session_dir") or spec.get("plan"):
             session = _session_from_plan(spec.get("plan"), spec.get("agy_session_dir") or agy_session_dir)
             if session:
@@ -277,8 +292,9 @@ def _handle_work(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
     first = slices[0] if slices else {}
     first_spec = first.get("spec", first)
     first_intent = first_spec.get("intent") if isinstance(first_spec, Mapping) else None
+    goal = requested_goal if requested_goal is not None else first_intent or args.branch
     res = dict(rt.occ.work(
-        args.repo, branch=args.branch, goal=first_intent or args.branch, slices=slices,
+        args.repo, branch=args.branch, goal=goal, slices=slices,
         run_id=args.run_id, model=args.model, effort=args.effort,
         max_attempts=_parse_max_attempts(args.max_attempts, default=DEFAULT_BATCH_MAX_ATTEMPTS),
         default_verify_cmd=args.verify_cmd, agy_session_dir=agy_session_dir,

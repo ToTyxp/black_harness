@@ -147,6 +147,43 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         self.assertIsNone(fresh["session_id"])
         self.assertNotEqual(fresh["turn"]["session_id"], first["turn"]["session_id"])
 
+    def test_work_retries_batches_created_with_an_explicit_goal(self) -> None:
+        repo = self.tmp / "legacy-goal"
+        self.init_repo(repo)
+        rt = self.runtime
+        requested_goal = "Deliver the legacy batch"
+        contract = BranchContract(goal="Frozen branch goal")
+
+        def worker(request: TurnRequest) -> TurnResult:
+            self._commit_worker_file(request, "ready.txt", "delivered\n")
+            return TurnResult(True, 0, worker_state="completed")
+
+        for run_id, objective, intent_args in (
+            ("with-intent", {"intent": "Deliver ready.txt"}, ("--intent", "Deliver ready.txt")),
+            ("goal-only", {"goal": requested_goal}, ()),
+        ):
+            with self.subTest(run_id=run_id), patch.object(rt.runner, "run_turn", side_effect=worker) as run_turn:
+                branch = f"feat/{run_id}"
+                rt.occ.branch_configure(repo, branch, contract)
+                # Persist the requested goal and slice defaults produced by work --goal.
+                rt.occ.batch_init(repo, branch=branch, goal=requested_goal, run_id=run_id, slices=[{
+                    "slice_id": "s1", **objective, "verify_cmd": "test -s ready.txt",
+                    "scope": {"allowed": ["ready.txt"]},
+                }])
+                args = ("work", str(repo), "--run-id", run_id, "--verify-cmd", "test -s ready.txt", *intent_args)
+                for target, allowed in (("feat/other", "ready.txt"), (branch, "other.txt")):
+                    conflict = self._local_bbx(rt, *args, "--branch", target, "--allow", allowed, expected_code=1)
+                    self.assertEqual(conflict["code"], "RUN_MANIFEST_CONFLICT")
+                run_turn.assert_not_called()
+
+                retry_args = (*args, "--branch", branch, "--allow", "ready.txt")
+                recovered = self._local_bbx(rt, *retry_args)
+                self.assertEqual(recovered["run_id"], run_id)
+                self.assertTrue(recovered["results"][0]["staged"])
+                status = self._local_bbx(rt, "status", str(repo), run_id)["run"]
+                self.assertEqual((status["requested_goal"], status["goal"]), (requested_goal, contract.goal))
+                run_turn.assert_called_once()
+
     def test_work_retry_reuses_staged_delivery_and_reverify_resumes_pending_stage(self) -> None:
         repo = self.repo = self.tmp / "recover"
         self.init_repo(repo)
