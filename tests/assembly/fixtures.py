@@ -27,7 +27,8 @@ def _seed_repo(path: Path, files: tuple[tuple[str, str], ...]) -> str:
     path.mkdir(parents=True, exist_ok=True)
     git(path, "init", "-b", "main", "--template=")
     with (path / ".git" / "config").open("a", encoding="utf-8") as config:
-        config.write("[user]\n\tname = Smoke Tester\n\temail = smoke@example.com\n"
+        config.write("[core]\n\thooksPath = /dev/null\n"
+                     "[user]\n\tname = Smoke Tester\n\temail = smoke@example.com\n"
                      "[commit]\n\tgpgsign = false\n[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n")
     for rel, content in files:
         target = path / rel

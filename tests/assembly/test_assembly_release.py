@@ -194,15 +194,23 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             [item["spec"]["scope"]["protected"] for item in init_res["run"]["slices"].values()],
             [["local-a.md", "README.md"], ["local-b.md", "README.md"]],
         )
+        other_run = "other-run"
+        self.runtime.occ.batch_init(repo, branch="feat/other", goal="Other", run_id=other_run, slices=[{
+            "slice_id": "s1-mod-a", "intent": "Other", "verify_cmd": "true",
+            "scope": {"allowed": ["mod_a/**"], "protected": ["README.md"]},
+        }])
         lock_msg = f"[SUBAGENT_LOCK role=squad_lead branch={branch} repo={repo} protect=README.md]"
         child = Path(work["child_wt"])
-        for tool, args, expected in (
-            ("edit_file", {"path": str(child / "README.md")}, "deny"),
-            ("run_command", {"commandLine": "git merge main"}, "allow"),
+        reverify_args = {"repo": str(repo), "run_id": run_id, "slice_id": "s1-mod-a"}
+        for cwd, tool, args, expected in (
+            (repo, "bbx_reverify", reverify_args, "allow"),
+            (repo, "bbx_reverify", {**reverify_args, "run_id": other_run}, "deny"),
+            (child, "edit_file", {"path": str(child / "README.md")}, "deny"),
+            (child, "run_command", {"commandLine": "git merge main"}, "allow"),
         ):
-            with self.subTest(tool=tool):
+            with self.subTest(tool=tool, args=args):
                 payload = json.dumps({
-                    "cwd": str(child), "workspace": str(repo), "lastUserInput": lock_msg,
+                    "cwd": str(cwd), "workspace": str(repo), "lastUserInput": lock_msg,
                     "toolCall": {"name": tool, "args": args},
                 })
                 hook_code, out = self._run_hook("PreToolUse", payload)

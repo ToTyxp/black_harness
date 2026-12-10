@@ -24,7 +24,7 @@ class RoutingTests(unittest.TestCase):
         })
 
     def git(self, *args):
-        return git(self.root, "-c", "core.hooksPath=/dev/null", *args).stdout.strip()
+        return git(self.root, *args).stdout.strip()
 
     def write(self, path, content="fixture\n"):
         file = self.root / path
