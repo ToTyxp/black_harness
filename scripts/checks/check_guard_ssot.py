@@ -5,11 +5,11 @@ import ast
 import re
 
 if __package__:
+    from ._common import Finding
     from .plugin_sources import run_gate
-    from .ratchet import Finding, python_fingerprint
 else:
+    from _common import Finding
     from plugin_sources import run_gate
-    from ratchet import Finding, python_fingerprint
 
 
 _OWNERS = {
@@ -20,13 +20,12 @@ _OWNERS = {
 _ASSIGNMENT = re.compile(r"^\s*(?:(?:export|readonly|local|const|let|var)\s+)*(\w+)\s*(?::[^=\n]+)?=(?!=)\s*(.+)")
 
 
-def _finding(file, line, name, digest=""):
+def _finding(file, line, name):
     return Finding(
         file,
         line,
         f"{name} is defined outside boxes/security_guard",
         f"consume security_guard via contracts/assembly instead of duplicating {name} (owned by {_OWNERS[name]})",
-        digest,
     )
 
 
@@ -66,7 +65,7 @@ def _python_findings(file, source):
                     or isinstance(node.value, ast.Name) and aliases.get(node.value.id) == name
                 ):
                     continue
-                yield _finding(file, line, name, python_fingerprint(ast.unparse(node)))
+                yield _finding(file, line, name)
 
 
 def findings(file, source):

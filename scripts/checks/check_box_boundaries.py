@@ -6,23 +6,32 @@ from __future__ import annotations
 import argparse
 import ast
 from collections.abc import Iterator
+from functools import cache
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import tokenize
 
 if __package__:
-    from .ratchet import Finding
+    from ._common import BASE_IGNORED_DIRS, Finding, LAYERS, nul_paths, run_git
 else:
-    from ratchet import Finding
+    from _common import BASE_IGNORED_DIRS, Finding, LAYERS, nul_paths, run_git
 
 
 STDLIB_MODULES = frozenset(sys.stdlib_module_names) | {"__future__", "typing_extensions"}
-LAYERS = ("vocab", "contracts", "boxes", "assembly")
-GIT_SKIPPED_DIRS = {".git", ".task-tmp", ".venv", "__pycache__", "node_modules"}
-SKIPPED_SOURCE_DIRS = GIT_SKIPPED_DIRS | {"build", "dist", ".worktrees"}
+SKIPPED_SOURCE_DIRS = BASE_IGNORED_DIRS | {"build", "dist", ".worktrees"}
+LAYER_IMPORTS = {
+    "vocab": {"vocab"},
+    "contracts": {"vocab", "contracts"},
+    "boxes": {"vocab", "contracts"},
+    "assembly": set(LAYERS),
+}
+LAYER_IMPORT_FIXES = {
+    "vocab": "keep vocab/ strictly pure stdlib + intra-vocab",
+    "contracts": "keep contracts/ strictly stdlib + vocab + intra-contracts",
+    "assembly": "restrict assembly/ imports to stdlib, vocab, contracts, boxes, and assembly",
+}
 RETIRED_MODULES = frozenset({
     "assembly.steward_cli",
     "boxes.arch_atlas",
@@ -62,20 +71,15 @@ CONTAMINATION_PATTERNS = (
 def _iter_repo_files(root: Path) -> Iterator[Path]:
     if (root / ".git").exists():
         try:
-            tracked_and_untracked = subprocess.run(
-                ["git", "--no-optional-locks", "-C", str(root),
-                 "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-                capture_output=True,
-                check=True,
-            ).stdout
-        except (OSError, subprocess.CalledProcessError):
+            tracked_and_untracked = run_git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+        except (OSError, ValueError):
             pass
         else:
-            paths = {os.fsdecode(name) for name in tracked_and_untracked.split(b"\0") if name}
+            paths = set(nul_paths(tracked_and_untracked))
             for name in sorted(paths):
                 rel = Path(name)
                 path = root / rel
-                if (not GIT_SKIPPED_DIRS.intersection(rel.parts)
+                if (not BASE_IGNORED_DIRS.intersection(rel.parts)
                         and not path.is_symlink()
                         and path.is_file()
                         and not any((root / parent).is_symlink() for parent in rel.parents)):
@@ -218,178 +222,132 @@ def _python_imports(
             yield module, offset + lineno
 
 
-def scan_repository(root: Path) -> list[Finding]:
-    root = root.resolve()
-    findings: list[Finding] = []
-    py_count = 0
+def _read_source(path, check_text):
+    is_python = path.suffix == ".py"
+    is_shell = path.suffix == ".sh"
+    if not path.suffix:
+        with path.open("rb") as stream:
+            shebang = stream.readline(256)
+        is_shell = bool(SHELL_SHEBANG.match(shebang))
+        is_python = not is_shell and shebang.startswith(b"#!") and b"python" in shebang
+    if is_python:
+        with tokenize.open(path) as stream:
+            return stream.read(), is_python, is_shell
+    if is_shell or check_text:
+        return path.read_text(encoding="utf-8"), is_python, is_shell
+    return None
 
-    for layer in LAYERS:
-        layer_dir = root / layer
-        if not layer_dir.is_dir():
-            findings.append(
-                Finding(layer, 1, f"missing required layer directory {layer}/", f"create {layer}/")
-            )
 
-    for fpath in _iter_repo_files(root):
-        rel = fpath.relative_to(root)
-        rel_posix = rel.as_posix()
-        parts = rel.parts
-        layer = parts[0] if len(parts) > 1 else ""
-        suffix = fpath.suffix
+def _text_findings(filename, source):
+    for regex, message, fix in CONTAMINATION_PATTERNS:
+        for match in regex.finditer(source):
+            line = source.count("\n", 0, match.start()) + 1
+            yield Finding(filename, line, message, fix)
 
-        if parts[:2] == ("boxes", "conductor") and suffix == ".py":
-            findings.append(
-                Finding(
-                    rel_posix,
-                    1,
-                    "boxes/conductor must be a 0-line-Python declarative plugin",
-                    "move executable logic to boxes/ or assembly/ and keep conductor pure Markdown/JSON",
-                )
-            )
 
-        is_vendored_asset = layer == "boxes" and "vendor" in parts[2:-1]
-        if is_vendored_asset and suffix == ".py":
-            findings.append(
-                Finding(
-                    rel_posix,
-                    1,
-                    "Python source files are forbidden under boxes/*/vendor/",
-                    "keep boxes/*/vendor/ strictly non-Python third-party runtime assets",
-                )
-            )
+def _sibling_modules(directory, *, packages):
+    modules = set()
+    for child in directory.iterdir():
+        if child.is_file() and child.suffix == ".py" and child.stem != "__init__":
+            modules.add(child.stem)
+        elif packages and child.is_dir() and (child / "__init__.py").is_file():
+            modules.add(child.name)
+    return frozenset(modules)
 
-        check_layer_imports = layer in LAYERS and suffix == ".py" and not is_vendored_asset
-        if check_layer_imports:
-            py_count += 1
-        check_text = layer in {"vocab", "contracts", "boxes"} and not is_vendored_asset and (
-            suffix in CLEANROOM_TEXT_SUFFIXES or (fpath.parent.name == "hooks" and not suffix)
+
+def _layer_import_finding(filename, line, module, layer, box_name, siblings):
+    if module == "<invalid-relative-import>":
+        return Finding(filename, line, "relative import escapes package root", "use explicit contract imports")
+    top, _, rest = module.partition(".")
+    if top in {"plugin", "guards"}:
+        return Finding(
+            filename, line, f"forbidden legacy import {module!r}",
+            "import from vocab, contracts, or intra-box modules instead of legacy plugin/guards",
         )
-        is_python = suffix == ".py"
-        is_shell = suffix == ".sh"
-        try:
-            if not suffix:
-                with fpath.open("rb") as stream:
-                    shebang = stream.readline(256)
-                is_shell = bool(SHELL_SHEBANG.match(shebang))
-                is_python = not is_shell and shebang.startswith(b"#!") and b"python" in shebang
-            if is_python:
-                with tokenize.open(fpath) as stream:
-                    source = stream.read()
-            elif is_shell or check_text:
-                source = fpath.read_text(encoding="utf-8")
-            else:
-                continue
-        except (OSError, SyntaxError, UnicodeDecodeError, LookupError) as exc:
-            findings.append(
-                Finding(rel_posix, 1, f"cannot read source: {exc}", "make the file readable with a valid source encoding")
-            )
-            continue
+    if top in STDLIB_MODULES or top in LAYER_IMPORTS[layer]:
+        return None
+    if layer == "boxes":
+        if (top == "boxes" and rest.partition(".")[0] == box_name) or top in siblings:
+            return None
+        return Finding(
+            filename, line, f"box {box_name!r} cannot import {module!r}",
+            f"restrict imports in boxes/{box_name}/ to stdlib, vocab, contracts, and boxes.{box_name}",
+        )
+    return Finding(filename, line, f"{layer}/ cannot import {module!r}", LAYER_IMPORT_FIXES[layer])
 
-        if check_text:
-            for regex, msg, fix in CONTAMINATION_PATTERNS:
-                for match in regex.finditer(source):
-                    lineno = source.count("\n", 0, match.start()) + 1
-                    findings.append(Finding(rel_posix, lineno, msg, fix))
 
-        if not (is_python or is_shell):
-            continue
+def _check_imports(python_sources, rel, layer, box_name, siblings, findings):
+    filename = rel.as_posix()
+    for source, offset in python_sources:
+        for module, line in _python_imports(source, rel, offset, findings):
+            if ".".join(module.split(".", 2)[:2]) in RETIRED_MODULES:
+                findings.append(Finding(
+                    filename, line, f"forbidden retired import {module!r}",
+                    "remove the import of the retired post-hoc module",
+                ))
+            elif layer and (issue := _layer_import_finding(filename, line, module, layer, box_name, siblings)):
+                findings.append(issue)
 
+
+def _scan_file(root, path, sibling_modules, findings):
+    rel = path.relative_to(root)
+    filename = rel.as_posix()
+    parts = rel.parts
+    layer = parts[0] if len(parts) > 1 else ""
+    suffix = path.suffix
+    vendored = layer == "boxes" and "vendor" in parts[2:-1]
+    check_layer_imports = layer in LAYERS and suffix == ".py" and not vendored
+
+    if suffix == ".py" and parts[:2] == ("boxes", "conductor"):
+        findings.append(Finding(
+            filename, 1, "boxes/conductor must be a 0-line-Python declarative plugin",
+            "move executable logic to boxes/ or assembly/ and keep conductor pure Markdown/JSON",
+        ))
+    if suffix == ".py" and vendored:
+        findings.append(Finding(
+            filename, 1, "Python source files are forbidden under boxes/*/vendor/",
+            "keep boxes/*/vendor/ strictly non-Python third-party runtime assets",
+        ))
+
+    check_text = layer in {"vocab", "contracts", "boxes"} and not vendored and (
+        suffix in CLEANROOM_TEXT_SUFFIXES or (path.parent.name == "hooks" and not suffix)
+    )
+    try:
+        contents = _read_source(path, check_text)
+    except (OSError, SyntaxError, UnicodeDecodeError, LookupError) as exc:
+        findings.append(Finding(
+            filename, 1, f"cannot read source: {exc}", "make the file readable with a valid source encoding",
+        ))
+        return check_layer_imports
+    if contents is None:
+        return check_layer_imports
+
+    source, is_python, is_shell = contents
+    if check_text:
+        findings.extend(_text_findings(filename, source))
+    if is_python or is_shell:
         box_name = parts[1] if layer == "boxes" and len(parts) >= 3 else ""
-        local_siblings: set[str] = set()
+        siblings = frozenset()
         if check_layer_imports and box_name:
             box_root = root / "boxes" / box_name
-            for child in box_root.iterdir():
-                if child.is_file() and child.suffix == ".py" and child.stem != "__init__":
-                    local_siblings.add(child.stem)
-                elif child.is_dir() and (child / "__init__.py").is_file():
-                    local_siblings.add(child.name)
-            for child in fpath.parent.iterdir():
-                if child.is_file() and child.suffix == ".py" and child.stem != "__init__":
-                    local_siblings.add(child.stem)
-
+            siblings = sibling_modules(box_root, packages=True)
+            if path.parent != box_root:
+                siblings |= sibling_modules(path.parent, packages=False)
         python_sources = ((source, 0),) if is_python else _python_heredocs(source)
-        for python_source, offset in python_sources:
-            for mod, lineno in _python_imports(python_source, rel, offset, findings):
-                retired_module = ".".join(mod.split(".", 2)[:2])
-                if retired_module in RETIRED_MODULES:
-                    findings.append(
-                        Finding(
-                            rel_posix,
-                            lineno,
-                            f"forbidden retired import {mod!r}",
-                            "remove the import of the retired post-hoc module",
-                        )
-                    )
-                    continue
+        _check_imports(python_sources, rel, layer if check_layer_imports else "", box_name, siblings, findings)
+    return check_layer_imports
 
-                if not check_layer_imports:
-                    continue
-                if mod == "<invalid-relative-import>":
-                    findings.append(
-                        Finding(rel_posix, lineno, "relative import escapes package root", "use explicit contract imports")
-                    )
-                    continue
-                top = mod.split(".", 1)[0]
-                second = mod.split(".")[1] if "." in mod else ""
 
-                if top in {"plugin", "guards"}:
-                    findings.append(
-                        Finding(
-                            rel_posix,
-                            lineno,
-                            f"forbidden legacy import {mod!r}",
-                            "import from vocab, contracts, or intra-box modules instead of legacy plugin/guards",
-                        )
-                    )
-                    continue
-
-                if layer == "vocab":
-                    if top not in STDLIB_MODULES and top != "vocab":
-                        findings.append(
-                            Finding(
-                                rel_posix,
-                                lineno,
-                                f"vocab/ cannot import {mod!r}",
-                                "keep vocab/ strictly pure stdlib + intra-vocab",
-                            )
-                        )
-                elif layer == "contracts":
-                    if top not in STDLIB_MODULES and top not in {"vocab", "contracts"}:
-                        findings.append(
-                            Finding(
-                                rel_posix,
-                                lineno,
-                                f"contracts/ cannot import {mod!r}",
-                                "keep contracts/ strictly stdlib + vocab + intra-contracts",
-                            )
-                        )
-                elif layer == "boxes":
-                    allowed_same_box = top == "boxes" and second == box_name
-                    if (
-                        top not in STDLIB_MODULES
-                        and top not in {"vocab", "contracts"}
-                        and not allowed_same_box
-                        and top not in local_siblings
-                    ):
-                        findings.append(
-                            Finding(
-                                rel_posix,
-                                lineno,
-                                f"box {box_name!r} cannot import {mod!r}",
-                                f"restrict imports in boxes/{box_name}/ to stdlib, vocab, contracts, and boxes.{box_name}",
-                            )
-                        )
-                elif layer == "assembly":
-                    if top not in STDLIB_MODULES and top not in {"vocab", "contracts", "boxes", "assembly"}:
-                        findings.append(
-                            Finding(
-                                rel_posix,
-                                lineno,
-                                f"assembly/ cannot import {mod!r}",
-                                "restrict assembly/ imports to stdlib, vocab, contracts, boxes, and assembly",
-                            )
-                        )
-
+def scan_repository(root: Path) -> list[Finding]:
+    root = root.resolve()
+    findings = [
+        Finding(layer, 1, f"missing required layer directory {layer}/", f"create {layer}/")
+        for layer in LAYERS if not (root / layer).is_dir()
+    ]
+    sibling_modules = cache(_sibling_modules)
+    py_count = 0
+    for path in _iter_repo_files(root):
+        py_count += _scan_file(root, path, sibling_modules, findings)
     if py_count == 0:
         findings.append(
             Finding(".", 1, "zero Python modules scanned across V10 layers", "populate vocab/ and contracts/")

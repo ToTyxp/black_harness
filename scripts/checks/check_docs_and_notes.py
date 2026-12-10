@@ -10,16 +10,14 @@ import re
 
 if __package__:
     from . import docs_history, markdown_sources as markdown
-    from .ratchet import Finding
+    from ._common import ARCHIVED_NOTES_DIR, BASE_IGNORED_DIRS, Finding, LOCAL_NOTES, NOTES_DIR
 else:
     import docs_history
     import markdown_sources as markdown
-    from ratchet import Finding
+    from _common import ARCHIVED_NOTES_DIR, BASE_IGNORED_DIRS, Finding, LOCAL_NOTES, NOTES_DIR
 
 
 BUDGETS = "doc-budgets.json"
-NOTES = ".agents/notes"
-_ARCHIVED = NOTES + "/archived/"
 _STATES = {"proposed", "implemented", "rejected", "archived"}
 _CATEGORIES = {"feature", "bug-fix", "simplification", "architecture", "process", "testing"}
 _STATUS = re.compile(r"^\s*(?:[-*+]\s+)?Status\s*:\s*(\S.*?)\s*$", re.I)
@@ -37,8 +35,7 @@ _TERM = re.compile(r"(?<![\w-])(" + "|".join(_TERMS) + r")(?![\w-])", re.I)
 _EXEMPT = re.compile(r"<!--\s*concrete-terms:\s*allow\s+("
                      + "|".join(_TERMS) + r")\s+--\s+[^<>]+?-->", re.I)
 _IMPLEMENTED_DRAFT = {"Proposal", "Plan", "Acceptance criteria"}
-_LOCAL_NOTES = {"TODO.md", "LEARNINGS.md", "IDEAS.md"}
-_IGNORED_DIRS = {".git", ".task-tmp", "__pycache__", "node_modules", ".venv", ".worktrees"}
+_IGNORED_DIRS = BASE_IGNORED_DIRS | {".worktrees"}
 _GUARD_SUFFIXES = {".py", ".sh", ".js", ".ts", ".mjs", ".cjs", ".tsx", ".jsx", ".go", ".rs", ".swift",
                    ".rb", ".java", ".kt", ".cs", ".moon", ".bats"}
 
@@ -114,9 +111,9 @@ def _is_dated_note(name):
 
 
 def _note_findings(file, document, sections):
-    if not file.startswith(NOTES + "/") or file == NOTES + "/README.md":
+    if not file.startswith(NOTES_DIR + "/") or file == NOTES_DIR + "/README.md":
         return
-    components = file.removeprefix(NOTES + "/").split("/")
+    components = file.removeprefix(NOTES_DIR + "/").split("/")
     if (len(components) != 3 or components[0] not in _STATES or components[1] not in _CATEGORIES
             or not _is_dated_note(components[2])):
         yield _issue("note-path", file, 1, "note path must contain a state, category, and valid dated filename",
@@ -208,8 +205,8 @@ def _fast_findings(root):
 
     names = {p.name for p in _walk(root) if p.is_file() and not p.is_symlink()}
     paths = {p.relative_to(root).as_posix() for p in
-             [*root.glob("*.md"), *_walk(root / "docs"), *_walk(root / NOTES)]
-             if p.suffix.lower() == ".md" and p.name not in _LOCAL_NOTES}
+             [*root.glob("*.md"), *_walk(root / "docs"), *_walk(root / NOTES_DIR)]
+             if p.suffix.lower() == ".md" and p.name not in LOCAL_NOTES}
     for file in sorted(paths | budgets.keys()):
         if file == "CLAUDE.md" and os.path.lexists(claude):
             continue
@@ -225,12 +222,10 @@ def _fast_findings(root):
             yield from _budget_findings(file, source, budgets[file])
         if file not in paths and path.suffix.lower() != ".md":
             continue
-        if file == "CLAUDE.md" and (root / file).is_symlink() and path == root / "AGENTS.md":
-            continue
         document = list(markdown.rows(source))
         sections = list(_sections(document))
         yield from _note_findings(file, document, sections)
-        if file.startswith(_ARCHIVED):
+        if file.startswith(ARCHIVED_NOTES_DIR + "/"):
             continue
         yield from _postmortem_findings(root, file, document, sections)
         yield from _references(root, file, document, names)
