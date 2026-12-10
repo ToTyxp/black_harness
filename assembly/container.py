@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
+import re
 import time
 from typing import Optional
 
@@ -14,6 +15,26 @@ from boxes.security_guard import SecurityGuard
 from boxes.worktree_occ import WorktreeOccEngine
 from contracts.ledger_contract import FactEventInput
 from contracts.runner_contract import TurnRequest, TurnResult
+
+
+AGY_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+
+
+def agy_brain_dir() -> Path:
+    return Path.home() / ".gemini" / "antigravity" / "brain"
+
+
+def find_agy_session(raw: str) -> Path | None:
+    brain = agy_brain_dir()
+    path = brain / raw if AGY_SESSION_ID_RE.fullmatch(raw) else Path(raw)
+    try:
+        root = brain.resolve()
+        if (path.is_absolute() and path.parent in (brain, root) and AGY_SESSION_ID_RE.fullmatch(path.name)
+                and not path.is_symlink() and path.is_dir()):
+            return path
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
 
 
 def resolve_log_dir(override: Optional[Path] = None) -> Path:
@@ -62,7 +83,7 @@ def safe_append_event(ledger: FactLedger, event: FactEventInput) -> str:
         return ""
 
 
-def turn_anomaly_type(turn: TurnResult) -> str:
+def _turn_anomaly_type(turn: TurnResult) -> str:
     if turn.ok or turn.reason == "turn_cancelled":
         return "NONE"
     if turn.reason == "turn_timeout":
@@ -72,6 +93,28 @@ def turn_anomaly_type(turn: TurnResult) -> str:
     if "proxy" in turn.reason.lower():
         return "PROXY_PREFLIGHT_FAIL"
     return "TURN_EXEC_ERROR"
+
+
+def record_codex_turn_event(ledger: FactLedger, repo: str | Path, turn: TurnResult, started: float) -> str:
+    duration_ms = int((time.monotonic() - started) * 1000)
+    anomaly = _turn_anomaly_type(turn)
+    repo_path = str(repo)
+    return safe_append_event(
+        ledger,
+        FactEventInput(
+            component="codex_runner",
+            action="turn_complete" if turn.ok else "turn_failed",
+            exit_code=turn.exit_code,
+            is_anomaly=anomaly != "NONE",
+            anomaly_type=anomaly,
+            workspace=repo_path,
+            repo=repo_path,
+            raw_diag=turn.detail or turn.reason,
+            duration_ms=duration_ms,
+            metrics=turn.metrics,
+            preflight_event_id=turn.preflight_event_id,
+        ),
+    )
 
 
 def build_runtime(
@@ -99,24 +142,7 @@ def build_runtime(
     def logged_worker_turn(req: TurnRequest) -> TurnResult:
         started = time.monotonic()
         res = runner.run_turn(req)
-        duration_ms = int((time.monotonic() - started) * 1000)
-        anomaly = turn_anomaly_type(res)
-        evt_id = safe_append_event(
-            ledger,
-            FactEventInput(
-                component="codex_runner",
-                action="turn_complete" if res.ok else "turn_failed",
-                exit_code=res.exit_code,
-                is_anomaly=anomaly != "NONE",
-                anomaly_type=anomaly,
-                workspace=req.repo,
-                repo=req.repo,
-                raw_diag=res.detail or res.reason,
-                duration_ms=duration_ms,
-                metrics=res.metrics,
-                preflight_event_id=res.preflight_event_id,
-            ),
-        )
+        evt_id = record_codex_turn_event(ledger, req.repo, res, started)
         if evt_id and not res.preflight_event_id:
             return replace(res, preflight_event_id=evt_id)
         return res

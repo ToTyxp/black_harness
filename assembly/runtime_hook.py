@@ -16,7 +16,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from assembly.bbx_cli import merge_receipt_key
-from assembly.container import RuntimeContainer, build_runtime, safe_append_event
+from assembly.container import AGY_SESSION_ID_RE, RuntimeContainer, build_runtime, find_agy_session, safe_append_event
 from contracts.cli_contract import normalize_host_mcp_tool
 from contracts.guard_contract import HostToolRequest
 from contracts.ledger_contract import FactEventInput
@@ -25,7 +25,6 @@ HookEvent = Literal["PreToolUse", "PostToolUse", "Stop"]
 
 _COMMAND_OUTPUT_MARKER_RE = re.compile(r"(?:^|\r?\n)Command output:\r?\n", re.MULTILINE)
 _EXIT_CODE_RE = re.compile(r"(?:^|\r?\n)Command exited with code (-?\d+)\.", re.MULTILINE)
-_SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _PLAN_SLASH_RE = re.compile(r"(?:^|\s)/(?:grill-me|plan|bbx-plan-max)\b")
 _NON_PLAN_ARTIFACTS = frozenset({"walkthrough.md", "task.md"})
 
@@ -97,9 +96,8 @@ def _infer_artifact_dir(payload: Mapping[str, Any], conv_id: str, transcript_pat
         t_obj = Path(transcript_path)
         if len(t_obj.parts) >= 4 and t_obj.parts[-3:-1] == (".system_generated", "logs"):
             return str(t_obj.parents[2])
-    if conv_id and _SAFE_CONV_ID_RE.fullmatch(conv_id):
-        candidate = Path.home() / ".gemini" / "antigravity" / "brain" / conv_id
-        if candidate.is_dir() and not candidate.is_symlink():
+    if AGY_SESSION_ID_RE.fullmatch(conv_id):
+        if candidate := find_agy_session(conv_id):
             return str(candidate)
     return ""
 
@@ -289,7 +287,7 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
     transcript_path = str(payload.get("transcriptPath") or "").strip()
     artifact_dir = _infer_artifact_dir(payload, conv_id, transcript_path)
 
-    if subcommand == "merge-main" and ok and verified_sha and _SAFE_CONV_ID_RE.fullmatch(conv_id):
+    if subcommand == "merge-main" and ok and verified_sha and AGY_SESSION_ID_RE.fullmatch(conv_id):
         sess_key = f"merge_sess_{conv_id}_{verified_sha[:12]}"
         if not rt.ledger.has_preflight_event(sess_key):
             safe_append_event(
@@ -311,7 +309,7 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
             )
 
     if preflight_id and rt.ledger.has_preflight_event(preflight_id):
-        if ok and canon_repo and transcript_path and _SAFE_CONV_ID_RE.fullmatch(conv_id):
+        if ok and canon_repo and transcript_path and AGY_SESSION_ID_RE.fullmatch(conv_id):
             repo_digest = sha256(canon_repo.encode("utf-8", "surrogateescape")).hexdigest()[:12]
             ptr_key = f"sess_ptr_{conv_id}_{repo_digest}"
             if not rt.ledger.has_preflight_event(ptr_key):
@@ -362,7 +360,7 @@ def handle_stop(raw_stdin: str, rt: RuntimeContainer) -> None:
     if not isinstance(payload, dict):
         return
     conv_id = str(payload.get("conversationId") or "").strip()
-    if not conv_id or not _SAFE_CONV_ID_RE.fullmatch(conv_id):
+    if not AGY_SESSION_ID_RE.fullmatch(conv_id):
         return
     transcript_path = str(payload.get("transcriptPath") or "").strip()
     if not transcript_path:

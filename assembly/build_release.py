@@ -1,9 +1,7 @@
-#!/usr/bin/env python3
 """Export and verify immutable chmod a-w three-plugin V10 release snapshots."""
 
 from __future__ import annotations
 
-import argparse
 from contextlib import ExitStack
 import fcntl
 import json
@@ -12,11 +10,7 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
-
-if not __package__:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from boxes.security_guard import RELEASE_RULE_FILES
 from vocab import BbxError, parse_commit_oid
@@ -97,20 +91,7 @@ if __name__ == "__main__":
 """
 
 MCP_WRAPPER = CLI_WRAPPER.replace("assembly.bbx_cli", "assembly.bbx_mcp")
-
-HOOK_WRAPPER = """#!/usr/bin/env python3
-from pathlib import Path
-import sys
-
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from assembly.runtime_hook import main
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-"""
+HOOK_WRAPPER = CLI_WRAPPER.replace("assembly.bbx_cli", "assembly.runtime_hook")
 
 
 def _copy_clean_tree(src: Path, dst: Path) -> None:
@@ -337,34 +318,3 @@ def validate_release_snapshot(release_dir: Path, *, allow_legacy_rollback: bool 
         target = root / rel_exec
         if not target.is_file() or not (target.stat().st_mode & 0o111):
             raise ValueError(f"Missing or non-executable release entry: {rel_exec}")
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1])
-    parser.add_argument("--releases-dir", type=Path, default=Path("~/.gemini-codex-runs/releases"))
-    parser.add_argument("--target-sha", required=True)
-    parser.add_argument("--verify-only", action="store_true")
-    parser.add_argument("--from-worktree", action="store_true", help="copy from working tree instead of git archive")
-    args = parser.parse_args(argv)
-    try:
-        if args.verify_only:
-            snap = args.releases_dir.expanduser().resolve() / str(parse_commit_oid(args.target_sha, phase="release"))
-            validate_release_snapshot(snap)
-            print(json.dumps({"ok": True, "snapshot": str(snap)}))
-            return 0
-        built = build_release_snapshot(
-            args.repo,
-            args.releases_dir,
-            args.target_sha,
-            from_git=not args.from_worktree,
-        )
-        print(json.dumps({"ok": True, "snapshot": str(built)}))
-        return 0
-    except (BbxError, ValueError, OSError) as exc:
-        print(f"build_release error: {exc}", file=sys.stderr)
-        return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
