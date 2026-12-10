@@ -1,4 +1,4 @@
-"""Branch delivery, review repair, and merge cleanup."""
+"""Branch delivery, review repair, merge cleanup, and exec receipts."""
 
 from __future__ import annotations
 
@@ -8,11 +8,10 @@ from pathlib import Path
 from stat import S_IMODE
 from unittest.mock import patch
 
-from boxes.worktree_occ import _git
 from contracts.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
 from tests.assembly.fake_codex_server import commit_file
-from tests.assembly.fixtures import git
+from tests.assembly.fixtures import commit, git
 
 
 class AssemblyBranchDeliveryTests(_assembly_test_base.RuntimeTestBase):
@@ -78,21 +77,20 @@ class AssemblyBranchDeliveryTests(_assembly_test_base.RuntimeTestBase):
 
             (repo / "upstream.txt").write_text("upstream\n", encoding="utf-8")
             git(repo, "add", "upstream.txt")
-            git(repo, "commit", "-m", "Advance main")
-            main = _git.head(repo)
+            main = commit(repo, "-m", "Advance main")
             [status] = self._local_bbx(rt, "status", str(repo))["branches"]
             self.assertEqual(status["review_status"], "MAIN_DRIFTED")
             git(child, "merge", "--no-edit", "main")
             third = self._local_bbx(rt, "review", *args)
             self.assertEqual((third["verdict"], third["round"], third["main_base_sha"]), ("PASS", 3, main))
-            self.assertEqual(third["repo_head_sha"], _git.head(child))
+            self.assertEqual(third["repo_head_sha"], git(child, "rev-parse", "HEAD").stdout.strip())
             self.assertTrue(third["skipped_llm"])
             self.assertTrue(third["gate_only_refresh"])
             self.assertEqual(len(payloads), 4)
 
         merged = self._local_bbx(rt, "merge-main", str(repo), "feat/delivery", third["repo_head_sha"], "--cleanup")
         self.assertTrue(merged["ok"])
-        self.assertEqual(_git.head(repo), third["repo_head_sha"])
+        self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), third["repo_head_sha"])
         self.assertFalse(child.exists())
         self.assertEqual(self._local_bbx(rt, "status", str(repo))["branches"], [])
         self.assertEqual(sorted(path.name for path in report.parent.glob("r*.json")), ["r1.json", "r2.json", "r3.json"])
@@ -119,3 +117,64 @@ class AssemblyBranchDeliveryTests(_assembly_test_base.RuntimeTestBase):
                         self.assertEqual(result["code"], "HOST_PATH_DISALLOWED")
             run.assert_called_once()
             self.assertEqual(archive.read_bytes(), report)
+
+
+class AssemblyExecTests(_assembly_test_base.RuntimeTestBase):
+    def test_exec_receipt_anchors_the_checkout_and_writes_output_safely(self) -> None:
+        repo = self.tmp / "audit"
+        main_sha = self.init_repo(repo)
+        child = self.tmp / "audit-child"
+        git(repo, "worktree", "add", "-b", "feat/audit", str(child))
+        expected = commit(child, "--allow-empty", "-m", "feat: audit target")
+        self.assertNotEqual(expected, main_sha)
+        out = self.tmp / "reports" / "audit.txt"
+        rt = self.runtime
+        for sandbox in ("readonly", "cow"):
+            turn = TurnResult(True, 0, raw_text=f"Review from {sandbox}")
+            with self.subTest(sandbox=sandbox), patch.object(rt.runner, "run_turn", return_value=turn):
+                receipt = self._local_bbx(
+                    rt, "exec", str(child), "--prompt-text", "Review", "--sandbox", sandbox, "--out", str(out),
+                )
+                self.assertEqual(receipt["repo_head_sha"], expected)
+                self.assertEqual(receipt["out"], str(out))
+                self.assertEqual(receipt["raw_text"], turn.raw_text)
+                self.assertTrue(out.is_file())
+                self.assertEqual(out.read_text(encoding="utf-8"), turn.raw_text)
+                self.assertEqual(list(out.parent.iterdir()), [out])
+
+        target = self.tmp / "untouched.txt"
+        target.write_text("original", encoding="utf-8")
+        out.unlink()
+        out.symlink_to(target)
+        with patch.object(rt.runner, "run_turn", return_value=TurnResult(True, 0, raw_text="Review")):
+            receipt = self._local_bbx(
+                rt, "exec", str(child), "--prompt-text", "Review", "--out", str(out), expected_code=1,
+            )
+        self.assertEqual(receipt["code"], "OUTPUT_WRITE_FAILED", receipt)
+        self.assertTrue(out.is_symlink())
+        self.assertEqual(target.read_text(encoding="utf-8"), "original")
+
+    def test_exec_receipt_flags_readonly_head_drift_and_keeps_cow_pinned(self) -> None:
+        repo = self.tmp / "drift"
+        self.init_repo(repo)
+        rt = self.runtime
+
+        def advance_during_turn(request: TurnRequest) -> TurnResult:
+            git(repo, "commit", "--allow-empty", "-m", "Concurrent change")
+            return TurnResult(True, 0, raw_text=git(Path(request.cwd), "rev-parse", "HEAD").stdout.strip())
+
+        for sandbox in ("readonly", "cow"):
+            with self.subTest(sandbox=sandbox):
+                before = git(repo, "rev-parse", "HEAD").stdout.strip()
+                with patch.object(rt.runner, "run_turn", side_effect=advance_during_turn):
+                    receipt = self._local_bbx(rt, "exec", str(repo), "--prompt-text", "Review", "--sandbox", sandbox)
+                after = git(repo, "rev-parse", "HEAD").stdout.strip()
+                self.assertNotEqual(after, before)
+                if sandbox == "readonly":
+                    self.assertEqual(receipt["raw_text"], after)
+                    self.assertIsNone(receipt["repo_head_sha"])
+                    self.assertIs(receipt["head_drifted"], True)
+                else:
+                    self.assertEqual(receipt["raw_text"], before)
+                    self.assertEqual(receipt["repo_head_sha"], before)
+                    self.assertFalse(receipt.get("head_drifted"))

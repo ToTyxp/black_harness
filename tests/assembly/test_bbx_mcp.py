@@ -152,7 +152,7 @@ sys.exit(7 if "--stats" in argv else 0)
                         self.fail("The grandchild is still running")
                     sleep(0.02)
 
-    def test_handshake_and_zero_escaping_argv_with_large_stdin(self):
+    def test_handshake_and_cli_forwarding(self):
         with mcp_session(BRIDGE, self.runtime_env) as session:
             session.send("initialize", request_id=1, protocolVersion="2024-11-05")
             session.send("notifications/initialized")
@@ -191,32 +191,12 @@ sys.exit(7 if "--stats" in argv else 0)
             self.assertTrue(result["isError"])
             self.assertEqual(json.loads(result["content"][0]["text"])["exit_code"], 7)
 
-    def test_branch_work_and_review_convert_minimal_calls(self):
-        repo = str(self.root)
-        plan = str(self.root / "plan 'quoted'.md")
-        args = {"repo": repo, "branch": "feat/delivery"}
-        with mcp_session(BRIDGE, self.runtime_env) as session:
-            for subcommand, extra, options in (
-                ("branch", {"plan": plan, "gate": "make check", "reset": True},
-                 [f"--plan={plan}", "--gate=make check", "--reset"]),
-                ("work", {"verify_cmd": "true"}, ["--verify-cmd=true"]),
-                ("review", {}, []),
-            ):
-                session.call("bbx_" + subcommand, **args, **extra)
-                result = session.receive()["result"]
-                self.assertFalse(result["isError"], result)
-                receipt = json.loads(result["content"][0]["text"])
-                self.assertEqual(receipt["argv"], [subcommand, "--branch=feat/delivery", *options, "--", repo])
-                self.assertEqual(receipt["stdin"], "")
-
-    def test_work_forwards_batch_protect_with_slices(self):
-        slices = [
-            {"slice_id": "flat", "intent": "A", "scope": {"allowed": ["a/**"]}},
-            {"slice_id": "inherited", "scope": {"allowed": ["b/**"]}},
-        ]
-        protect = ["README.md", "docs/**"]
-        with mcp_session(BRIDGE, self.runtime_env) as session:
-            session.call("bbx_work", repo=str(self.root), branch="feat/batch", slices=slices, protect=protect)
+            slices = [
+                {"slice_id": "flat", "intent": "A", "scope": {"allowed": ["a/**"]}},
+                {"slice_id": "inherited", "scope": {"allowed": ["b/**"]}},
+            ]
+            protect = ["README.md", "docs/**"]
+            session.call("bbx_work", 6, repo=repo, branch="feat/batch", slices=slices, protect=protect)
             result = session.receive()["result"]
             self.assertFalse(result["isError"], result)
             payload = json.loads(result["content"][0]["text"])

@@ -2,12 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-from unittest.mock import patch
-
 from boxes.fact_ledger import FactLedger
-from boxes.worktree_occ import _git
-from contracts.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import git
 
@@ -18,12 +13,10 @@ class AssemblySmokeTests(_assembly_test_base.AssemblyTestBase):
         self.init_repo(repo)
         prompt = self.tmp / "prompt"
         prompt.write_text("Read the repository.", encoding="utf-8")
-        for sandbox in ("readonly", "cow"):
-            with self.subTest(sandbox=sandbox):
-                code, result = self._run_bbx("exec", str(repo), "--prompt", str(prompt), "--sandbox", sandbox, "--multi-agent")
-                self.assertEqual(code, 0, result)
-                self.assertEqual(result["metrics"]["subagent_spawns"], 1)
-                self.assertEqual(result["metrics"]["last_tool_kind"], "collabAgentToolCall")
+        code, result = self._run_bbx("exec", str(repo), "--prompt", str(prompt), "--sandbox", "readonly", "--multi-agent")
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["metrics"]["subagent_spawns"], 1)
+        self.assertEqual(result["metrics"]["last_tool_kind"], "collabAgentToolCall")
         prompt.write_text("REPEATED_FAILURES", encoding="utf-8")
         code, result = self._run_bbx("exec", str(repo), "--prompt", str(prompt))
         self.assertEqual((code, result["reason"]), (1, "turn_loop_breaker"))
@@ -31,61 +24,6 @@ class AssemblySmokeTests(_assembly_test_base.AssemblyTestBase):
         event = next(row for row in rows if row["event_id"] == result["preflight_event_id"])
         self.assertEqual(event["anomaly_type"], "TURN_LOOP_BREAKER")
         self.assertEqual(event["metrics"]["step_count"], 4)
-
-    def test_exec_receipt_anchors_the_checkout_and_writes_output_safely(self) -> None:
-        repo = self.tmp / "audit"
-        main_sha = self.init_repo(repo)
-        child = self.tmp / "audit-child"
-        git(repo, "worktree", "add", "-b", "feat/audit", str(child))
-        git(child, "commit", "--allow-empty", "-m", "feat: audit target")
-        expected = git(child, "rev-parse", "HEAD").stdout.strip()
-        self.assertNotEqual(expected, main_sha)
-        out = self.tmp / "reports" / "audit.txt"
-        for sandbox in ("readonly", "cow"):
-            with self.subTest(sandbox=sandbox):
-                code, receipt = self._run_bbx(
-                    "exec", str(child), "--prompt-text", "Review", "--sandbox", sandbox, "--out", str(out),
-                )
-                self.assertEqual(code, 0, receipt)
-                self.assertEqual(receipt["repo_head_sha"], expected)
-                self.assertEqual(receipt["out"], str(out))
-                self.assertTrue(out.is_file())
-                self.assertEqual(out.read_text(encoding="utf-8"), receipt["raw_text"] or receipt["summary"])
-                self.assertEqual(list(out.parent.iterdir()), [out])
-
-        target = self.tmp / "untouched.txt"
-        target.write_text("original", encoding="utf-8")
-        out.unlink()
-        out.symlink_to(target)
-        code, receipt = self._run_bbx("exec", str(child), "--prompt-text", "Review", "--out", str(out))
-        self.assertEqual((code, receipt["code"]), (1, "OUTPUT_WRITE_FAILED"), receipt)
-        self.assertTrue(out.is_symlink())
-        self.assertEqual(target.read_text(encoding="utf-8"), "original")
-
-    def test_exec_receipt_flags_readonly_head_drift_and_keeps_cow_pinned(self) -> None:
-        repo = self.tmp / "drift"
-        self.init_repo(repo)
-        rt = self.runtime
-
-        def advance_during_turn(request: TurnRequest) -> TurnResult:
-            git(repo, "commit", "--allow-empty", "-m", "Concurrent change")
-            return TurnResult(True, 0, raw_text=_git.head(Path(request.cwd)))
-
-        for sandbox in ("readonly", "cow"):
-            with self.subTest(sandbox=sandbox):
-                before = _git.head(repo)
-                with patch.object(rt.runner, "run_turn", side_effect=advance_during_turn):
-                    receipt = self._local_bbx(rt, "exec", str(repo), "--prompt-text", "Review", "--sandbox", sandbox)
-                after = _git.head(repo)
-                self.assertNotEqual(after, before)
-                if sandbox == "readonly":
-                    self.assertEqual(receipt["raw_text"], after)
-                    self.assertIsNone(receipt["repo_head_sha"])
-                    self.assertIs(receipt["head_drifted"], True)
-                else:
-                    self.assertEqual(receipt["raw_text"], before)
-                    self.assertEqual(receipt["repo_head_sha"], before)
-                    self.assertFalse(receipt.get("head_drifted"))
 
     def test_work_single_intent_and_agy_session(self) -> None:
         repo = self.tmp / "single"

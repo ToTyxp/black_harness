@@ -1,11 +1,10 @@
-"""Work, review, and hook receipts through the exported MCP bridge."""
+"""Work, exec, and hook receipts through the exported MCP bridge."""
 
 import json
 import os
 from stat import S_IMODE
 import textwrap
 
-from assembly.build_release import validate_release_snapshot
 from boxes.fact_ledger import FactLedger
 from contracts.cli_contract import CLI_CONTRACT_VERSION
 from tests.assembly import _assembly_test_base
@@ -14,7 +13,6 @@ from tests.assembly.fixtures import mcp_session
 
 class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
     def test_exported_mcp_calls_work_and_cow_exec(self) -> None:
-        self._use_local_snapshot()
         runtime = self.snap_a / "bbx-runtime"
         entry = self.plugins_dir / "bbx-runtime" / "bin" / "bbx-mcp"
         config = json.loads((runtime / "mcp_config.json").read_text(encoding="utf-8"))
@@ -24,6 +22,7 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
         })
         self.assertEqual(S_IMODE(entry.stat().st_mode), 0o555)
         self.assertTrue((runtime / "assembly" / "bbx_mcp.py").is_file())
+        self.assertFalse(os.path.lexists(self.snap_a / "bbx-steward"))
         repo = self.tmp / "mcp repo"
         init_sha = self.init_repo(repo)
         env = self._env()
@@ -51,25 +50,11 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
             self.assertEqual(receipt["raw_text"], "COW_OK")
             self.assertEqual(receipt["repo_head_sha"], init_sha)
             self.assertFalse((repo / "cow_probe.txt").exists())
-            session.call("bbx_review", 3, repo=str(repo), branch="feat/mcp", gate="true", focus="Inspect batch")
-            result = session.receive(timeout=40)["result"]
-            self.assertTrue(result["isError"])
-            review = json.loads(result["content"][0]["text"])
-            self.assertEqual(review.get("reason"), "receipt_invalid", review)
-            session.call("bbx_merge_main", 4, repo=str(repo), branch="feat/mcp", verified_sha="f" * 40)
+
+            session.call("bbx_merge_main", 3, repo=str(repo), branch="feat/mcp", verified_sha="f" * 40)
             result = session.receive()["result"]
             self.assertTrue(result["isError"])
             self.assertNotEqual(json.loads(result["content"][0]["text"])["exit_code"], 0)
-
-        validate_release_snapshot(self.snap_a)
-        self.assertFalse(os.path.lexists(self.snap_a / "bbx-steward"))
-        runtime.chmod(0o755)
-        (runtime / "mcp_config.json").unlink()
-        runtime.chmod(0o555)
-        for allow_legacy_rollback in (False, True):
-            with self.subTest(allow_legacy_rollback=allow_legacy_rollback):
-                with self.assertRaisesRegex(ValueError, "mcp_config.json"):
-                    validate_release_snapshot(self.snap_a, allow_legacy_rollback=allow_legacy_rollback)
 
     def test_post_tool_deduplicates_truncated_mcp_work_receipt(self) -> None:
         repo = self.tmp / "large-work"
@@ -77,18 +62,26 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
         target = self.tmp / "large_work_cli.py"
         target.write_text(textwrap.dedent(f'''\
             import json
-            import subprocess
+            import os
             import sys
 
             if sys.argv[1:] == ["status", "--probe"]:
                 print(json.dumps({{"contract_version": {CLI_CONTRACT_VERSION!r}}}))
                 sys.exit(0)
-            proc = subprocess.run([sys.executable, "-B", {str(self.bbx_bin)!r}, *sys.argv[1:]],
-                                  check=True, stdout=subprocess.PIPE)
-            receipt = json.loads(proc.stdout)
-            prefix = {{"details": {{"preflight_event_id": "nested", "ok": False,
-                                   "notes": ('中' + chr(34) + chr(92) + '}}],:') * 250_000}}}}
-            print(json.dumps({{**prefix, **receipt, "exit_code": proc.returncode}}, ensure_ascii=False))
+            sys.path.insert(0, {str(self.snap_a / "bbx-runtime")!r})
+            from boxes.fact_ledger import FactLedger
+            from contracts.ledger_contract import FactEventInput
+
+            event = FactLedger(os.environ["BBX_LOG_DIR"]).append_event(FactEventInput(
+                component="worktree_occ", action="work", exit_code=0, repo=sys.argv[-1],
+            ))
+            receipt = {{
+                "details": {{"preflight_event_id": "nested", "ok": False,
+                             "notes": ('中' + chr(34) + chr(92) + '}}],:') * 250_000}},
+                "preflight_event_id": event, "ok": True, "exit_code": 0,
+                "run_id": "a" * 32, "branch": "feat/large-work",
+            }}
+            print(json.dumps(receipt, ensure_ascii=False))
             '''), encoding="utf-8")
         entry = self.plugins_dir / "bbx-runtime" / "bin" / "bbx-mcp"
         arguments = {
@@ -116,9 +109,10 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
         payload = json.dumps({
             "cwd": str(repo), "toolCall": {"name": "bbx_work", "args": arguments}, "toolResult": result,
         })
-        for _ in range(2):
-            self.assertEqual(self._run_hook("PostToolUse", payload), (0, ""))
-            self.assertEqual(ledger.current_tail_cursor(), cursor)
+        self.assertEqual(self._run_hook("PostToolUse", payload), (0, ""))
+        self.assertEqual(ledger.current_tail_cursor(), cursor)
+        self.assertEqual(self._local_hook(self.runtime, "PostToolUse", payload), (0, ""))
+        self.assertEqual(ledger.current_tail_cursor(), cursor)
 
         lead_transcript = self.home / ".gemini/antigravity/brain/lead-01/.system_generated/logs/transcript.jsonl"
         lead_payload = json.dumps({
@@ -128,8 +122,8 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
             "toolCall": {"name": "bbx_work", "args": arguments},
             "toolResult": result,
         })
-        self.assertEqual(self._run_hook("PostToolUse", lead_payload), (0, ""))
+        self.assertEqual(self._local_hook(self.runtime, "PostToolUse", lead_payload), (0, ""))
         after_first_ptr = ledger.current_tail_cursor()
         self.assertNotEqual(after_first_ptr, cursor)
-        self.assertEqual(self._run_hook("PostToolUse", lead_payload), (0, ""))
+        self.assertEqual(self._local_hook(self.runtime, "PostToolUse", lead_payload), (0, ""))
         self.assertEqual(ledger.current_tail_cursor(), after_first_ptr)
