@@ -275,6 +275,16 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
                 model.assert_called_once()
                 self.assertFalse(full["gate_only_refresh"])
 
+        new_goal = "Integrate both outputs and verify the revised objective"
+        updated = self.cli("branch", *trunk_args, "--goal", new_goal, "--gate", gate)
+        self.assertEqual(updated["contract_version"], aggregate["contract_version"] + 1)
+        with patch.object(self.runtime.runner, "run_turn", return_value=PASS) as model:
+            revised = self.cli("review", *trunk_args)
+            model.assert_called_once()
+            self.assertEqual(json.loads(model.call_args.args[0].prompt)["goal"], new_goal)
+        self.assertFalse(revised["gate_only_refresh"])
+        self.assertEqual(revised["contract_version"], updated["contract_version"])
+
         approval = self._pre_tool_decision(self.runtime, {
             "cwd": str(repo), "lastUserInput": "Proceed",
             "toolCall": {"name": "bbx_merge_main", "args": {
@@ -291,6 +301,31 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
         self.assertFalse(any(worker.exists() for worker in workers))
         actions = [row["action"] for row in ledger_rows(self.log_dir) if row["action"].startswith("merge_")]
         self.assertEqual(actions, ["merge_branch", "merge_branch", "merge_main"])
+
+    def test_tree_review_uses_model_when_child_changes_trunk_protected_path(self) -> None:
+        repo = self.tmp / "protected-tree"
+        self.init_repo(repo)
+        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
+        trunk_args = (str(repo), "--branch", "feat/tree")
+        child_args = (str(repo), "--branch", "feat/tree--child")
+        self.cli("branch", *trunk_args, "--goal", "Integrate", "--gate", "true", "--protect", "README.*")
+        child = Path(self.cli("branch", *child_args, "--base", "feat/tree",
+                              "--goal", "Update README", "--gate", "true")["child_wt"])
+        (child / "README.md").write_text("Updated by child\n", encoding="utf-8")
+        git(child, "add", "README.md")
+        child_head = commit(child, "-m", "Update README")
+        with patch.object(self.runtime.runner, "run_turn", return_value=PASS):
+            self.cli("review", *child_args)
+        merged = self.cli("merge-branch", str(repo), "feat/tree--child", child_head)
+        self.assertTrue(merged["merged_child"]["review_passed"])
+        with patch.object(self.runtime.runner, "run_turn", return_value=ISSUES) as model:
+            reviewed = self.cli("review", *trunk_args)
+            model.assert_called_once()
+            prompt = json.loads(model.call_args.args[0].prompt)
+            self.assertEqual(prompt["protect"], ["README.*"])
+            self.assertEqual(prompt["gate_verified"], {"ok": True, "command": "true", "exit_code": 0})
+        self.assertFalse(reviewed["gate_only_refresh"])
+        self.assertEqual(reviewed["verdict"], "ISSUES_FOUND")
 
     def test_tree_review_uses_model_for_unreviewed_changes_or_blocking_report(self) -> None:
         cases = ("unreviewed child", "direct trunk commit", "blocking trunk report")

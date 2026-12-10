@@ -100,6 +100,7 @@ class MergedChildRecord:
     parent_before: CommitOid
     parent_after: CommitOid
     review_passed: bool = False
+    parent_contract_version: Optional[int] = None
 
 
 @dataclass(frozen=True)

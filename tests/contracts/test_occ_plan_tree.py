@@ -1,9 +1,11 @@
 """Plan tree configuration, merge recovery, and aggregate review evidence."""
 
 from dataclasses import replace
+import json
 from pathlib import Path
 
-from boxes.worktree_occ import WorktreeOccEngine, _git
+from boxes.worktree_occ import WorktreeOccEngine, _delivery, _git
+from boxes.worktree_occ._state import write_json
 from contracts.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
 from vocab import BbxError
@@ -100,6 +102,7 @@ class OccPlanTreeExam(OccTestBase):
         self.assertEqual(receipt["dest_ref"], self.parent_ref)
         [child_record] = self.engine.branch_configure(self.repo, "plan", self.parent_contract).merged_children
         self.assertTrue(child_record.review_passed)
+        self.assertEqual(child_record.parent_contract_version, 1)
         self.assertEqual(child_record.parent_before, self.base)
         self.assertEqual(child_record.parent_after, verified)
         self.assertEqual(self.engine.gc(self.repo, apply=True)["removed_clones"], [])
@@ -108,6 +111,8 @@ class OccPlanTreeExam(OccTestBase):
         self.assertIn(str(worker), self.engine.gc(self.repo, apply=True)["removed_clones"])
 
     def test_sibling_clean_sync_carries_review_and_blocking_review_prevents_gate_only(self):
+        protected = replace(self.parent_contract, protect=("upstream*.txt",))
+        self.engine.branch_configure(self.repo, "plan", protected)
         first = self.add_child("plan--one")
         second = self.add_child("plan--two")
         one = self.change(first, "one.txt")
@@ -130,6 +135,7 @@ class OccPlanTreeExam(OccTestBase):
             self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
         with self.engine.open_branch_review(self.repo, "plan") as review:
             self.assertFalse(review.aggregated_children_eligible)
+
         self.review("plan")
         self.change(self.repo, "upstream.txt")
         command(self.parent, "merge", "--no-edit", "main")
@@ -141,9 +147,63 @@ class OccPlanTreeExam(OccTestBase):
                                                  gate_only_refresh=True)
             self.assertEqual(stale_base.exception.code, "BRANCH_REVIEW_CAS_FAILED")
 
+    def test_legacy_merge_evidence_without_parent_version_requires_full_review(self):
+        child = self.add_child("plan--one")
+        verified = self.change(child, "one.txt")
+        self.review("plan--one")
+        self.engine.merge_branch(self.repo, "plan--one", verified)
+        path = _delivery._instance_path(self.repo_state, self.parent_ref)
+        data = json.loads(path.read_bytes())
+        del data["merged_children"][0]["parent_contract_version"]
+        write_json(path, data)
+        with self.engine.open_branch_review(self.repo, "plan") as review:
+            self.assertFalse(review.aggregated_children_eligible)
+
     def test_unreviewed_child_can_merge_but_disqualifies_aggregate_review(self):
         child = self.add_child("plan--one")
         verified = self.change(child, "unreviewed.txt")
         self.engine.merge_branch(self.repo, "plan--one", verified)
+        with self.engine.open_branch_review(self.repo, "plan") as review:
+            self.assertFalse(review.aggregated_children_eligible)
+
+    def test_aggregate_review_checks_trunk_protection_on_rename_source(self):
+        protected = replace(self.parent_contract, protect=("BASE.*",))
+        self.engine.branch_configure(self.repo, "plan", protected)
+        child = self.add_child("plan--one")
+        command(child, "mv", "base.txt", "renamed.txt")
+        command(child, "commit", "-m", "Rename protected file")
+        self.review("plan--one")
+        self.engine.merge_branch(self.repo, "plan--one", _git.head(child))
+
+        with self.engine.open_branch_review(self.repo, "plan") as review:
+            self.assertFalse(review.aggregated_children_eligible)
+            with self.assertRaises(BbxError) as rejected:
+                self.engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
+                                                 gate_only_refresh=True)
+            self.assertEqual(rejected.exception.code, "INVALID_REVIEW_REPORT")
+
+    def test_trunk_contract_update_invalidates_existing_merge_evidence(self):
+        first = self.add_child("plan--one")
+        one = self.change(first, "one.txt")
+        self.review("plan--one")
+        self.engine.merge_branch(self.repo, "plan--one", one)
+
+        with self.engine.open_branch_review(self.repo, "plan") as review:
+            self.assertTrue(review.aggregated_children_eligible)
+            updated = self.engine.branch_configure(self.repo, "plan", replace(self.parent_contract, goal="New goal"))
+            self.assertEqual(updated.contract_version, review.contract_version + 1)
+            self.assertEqual(updated.merged_children[0].parent_contract_version, review.contract_version)
+            with self.assertRaises(BbxError) as stale:
+                self.engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
+                                                 gate_only_refresh=True)
+            self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
+
+        with self.engine.open_branch_review(self.repo, "plan") as review:
+            self.assertFalse(review.aggregated_children_eligible)
+        second = self.add_child("plan--two")
+        two = self.change(second, "two.txt")
+        self.review("plan--two")
+        merged = self.engine.merge_branch(self.repo, "plan--two", two)
+        self.assertEqual(merged["merged_child"]["parent_contract_version"], updated.contract_version)
         with self.engine.open_branch_review(self.repo, "plan") as review:
             self.assertFalse(review.aggregated_children_eligible)

@@ -23,6 +23,7 @@ from .hooks.rules import check_changes, fold, matches, scope_patterns
 
 
 _REVIEW_EVIDENCE_FIELDS = ("gate_only_refresh", "frozen_objective_reviewed", "plan_sha256", "base_ref")
+_REVIEW_PATH_DIFF = ("diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "-z")
 
 
 @dataclass(frozen=True)
@@ -246,12 +247,11 @@ def _is_zero_overlap_sync(repo, old_base, old_head, base_sha, head_sha):
             return False
 
     # Treat a rename as a deletion and an addition so both paths enter the comparison.
-    diff = ("diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "-z")
-    raw = (*diff, "--raw", "--no-abbrev")
+    raw = (*_REVIEW_PATH_DIFF, "--raw", "--no-abbrev")
     prior_diff = g.output(repo, *raw, f"{old_base}...{old_head}", "--")
     # With rename detection off, raw output alternates metadata and a single path.
     branch_files = prior_diff.split(b"\0")[1::2]
-    base_files = g.output(repo, *diff, "--name-only", f"{old_base}..{base_sha}", "--")
+    base_files = g.output(repo, *_REVIEW_PATH_DIFF, "--name-only", f"{old_base}..{base_sha}", "--")
     if not set(branch_files).isdisjoint(base_files.split(b"\0")[:-1]):
         return False
 
@@ -278,7 +278,8 @@ def _is_aggregated_children_eligible(repo, state, snapshot, head_sha, base_sha):
             return False
     covered_base = tip = children[0].parent_before
     for row in children:
-        if row.review_passed is not True or row.verified_sha != row.parent_after:
+        if (row.review_passed is not True or row.parent_contract_version != snapshot.contract_version
+                or row.verified_sha != row.parent_after):
             return False
         if row.parent_before != tip:
             # A gap can only be a verified clean sync of the frozen base.
@@ -290,8 +291,16 @@ def _is_aggregated_children_eligible(repo, state, snapshot, head_sha, base_sha):
         if not g.ancestor(repo, row.parent_before, row.parent_after):
             return False
         tip = row.parent_after
-    return ((covered_base == base_sha and tip == head_sha)
-            or _is_zero_overlap_sync(repo, covered_base, tip, base_sha, head_sha))
+    covered = ((covered_base == base_sha and tip == head_sha)
+               or _is_zero_overlap_sync(repo, covered_base, tip, base_sha, head_sha))
+    if not covered or not snapshot.contract.protect:
+        return covered
+
+    # Include both endpoints of renames in the same three-dot delta the model reviews.
+    names = g.output(repo, *_REVIEW_PATH_DIFF, "--name-only", f"{base_sha}...{head_sha}", "--")
+    patterns = tuple(fold(pattern) for pattern in snapshot.contract.protect)
+    paths = (fold(os.fsdecode(path)) for path in names.split(b"\0") if path)
+    return not any(matches(path, pattern) for path in paths for pattern in patterns)
 
 
 @contextmanager
@@ -864,6 +873,7 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
                                    or _is_zero_overlap_merge_eligible(repo, last, snapshot, verified, current)))
                 record.update(parent_instance_id=parent.instance_id, merged_child=asdict(MergedChildRecord(
                     target, identity, verified, current, current if included else verified, passed,
+                    parent_contract_version=parent.contract_version,
                 )))
         journal = {**record, "cleanup": cleanup}
         if not included or current == verified:
