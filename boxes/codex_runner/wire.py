@@ -5,15 +5,12 @@ import os
 from pathlib import Path
 import stat
 
-from contracts.guard_contract import RpcApprovalDecision
+from contracts.guard_contract import RPC_APPROVAL_METHODS as APPROVAL_METHODS
+from contracts.guard_contract import RPC_PERMISSIONS_APPROVAL, RpcApprovalDecision
 
 
 MESSAGE_LIMIT = 16 * 1024 * 1024
 STATE = "pool-state.json"
-
-PERMISSIONS = "item/permissions/requestApproval"
-LEGACY_METHODS = frozenset({"execCommandApproval", "applyPatchApproval"})
-APPROVAL_METHODS = LEGACY_METHODS | {"item/commandExecution/requestApproval", "item/fileChange/requestApproval", PERMISSIONS}
 
 
 class PoolProtocolError(ConnectionError):
@@ -37,13 +34,9 @@ def decode(line: bytes) -> dict:
 
 
 def approval_payload(method: str, params: dict, decision: RpcApprovalDecision | None = None) -> dict:
-    accepted = decision is not None and decision.accept is True
-    if accepted and decision.wire_payload:
-        return dict(decision.wire_payload)
-    if method == PERMISSIONS:
+    accepted = method in APPROVAL_METHODS and decision is not None and decision.accept is True
+    if method == RPC_PERMISSIONS_APPROVAL:
         return {"permissions": (params.get("permissions") or {}) if accepted else {}, "scope": "turn"}
-    if method in LEGACY_METHODS:
-        return {"decision": "approved" if accepted else {"denied": {"rejection": "BBX approval policy"}}}
     return {"decision": "accept" if accepted else "decline"}
 
 

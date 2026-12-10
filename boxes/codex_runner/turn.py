@@ -231,8 +231,6 @@ class Turn:
             elif routed and method in ("item/started", "item/completed"):
                 if self._record_item(sid, params, method == "item/completed", matches):
                     return self.result(1, "turn_loop_breaker")
-            elif routed and method == "thread/compacted":
-                self.usage.record_compaction_notice(sid, params)
             elif matches and method == "thread/settings/updated":
                 self._apply_thread_settings(params)
             elif matches and method == "turn/completed":

@@ -32,7 +32,6 @@ from tests.assembly.fake_codex_server import FakeCodex
 
 APPROVALS = (
     "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval",
-    "execCommandApproval", "applyPatchApproval",
 )
 
 
@@ -169,8 +168,8 @@ class ContractFakeCodex(FakeCodex):
                 self.interrupt_groups[active] = group
             item = {"id": "compact", "type": "contextCompaction"}
             self.notice("item/started", threadId=child, turnId=child_turn, item=item)
-            self.notice("thread/compacted", threadId=child, turnId=child_turn)
             self.notice("item/completed", threadId=child, turnId=child_turn, item=item)
+            self.notice("thread/compacted", threadId=other, turnId=other_turn)
             self.notice("item/completed", threadId=other, turnId=other_turn, item={"id": "search", "type": "webSearch"})
             if prompt == "Parent completed":
                 self.notice("turn/completed", threadId=sid, turn={"id": turn, "status": "completed"})
@@ -182,7 +181,7 @@ class ContractFakeCodex(FakeCodex):
         if prompt in ("Bridge approvals", "Custom turn", "Approval breaker", "Hold children"):
             selected = APPROVALS
         if prompt == "Approval breaker":
-            selected += APPROVALS[:1]
+            selected += (APPROVALS[0], APPROVALS[2])
         if prompt in ("Hold approval", "Close during approval"):
             selected = APPROVALS[:1]
         for approval in selected:
@@ -200,7 +199,9 @@ class ContractFakeCodex(FakeCodex):
             return
         sid, turn, approval, prompt, structured = self.pending.pop(request_id)
         self.record("approval", method=approval, result=message.get("result"), threadId=sid)
-        if prompt != "Approval breaker" and not any(entry[1] == turn for entry in self.pending.values()):
+        if prompt not in ("Approval breaker", "Hold children") and not any(
+            entry[1] == turn for entry in self.pending.values()
+        ):
             if structured:
                 text = json.dumps({"state": "completed", "summary": prompt, "assumptions": ["from Codex"]})
             else:

@@ -188,6 +188,17 @@ class OfflineRunnerTests(unittest.TestCase):
 
 
 class RunnerRoutingTests(unittest.IsolatedAsyncioTestCase):
+    def test_app_server_rejects_retired_and_unknown_approval_methods(self) -> None:
+        app = AppServer()
+        with patch.object(app, "send") as send:
+            methods = ("execCommandApproval", "applyPatchApproval", "item/unknown/requestApproval")
+            for request_id, method in enumerate(methods, 1):
+                with self.subTest(method=method):
+                    app.dispatch({"id": request_id, "method": method, "params": {"command": "pwd"}})
+                    send.assert_called_with({
+                        "id": request_id, "error": {"code": -32601, "message": "Unsupported app-server request"},
+                    })
+
     def test_thread_parent_and_collab_receivers_route_children(self) -> None:
         app = AppServer()
         route = app.routes["parent"] = TurnRoute()
@@ -406,9 +417,7 @@ class RunnerPoolTests(LiveRunnerTestBase):
 
         def policy(req):
             seen.append(req)
-            if req.method == APPROVALS[2]:
-                return RpcApprovalDecision(True, {"permissions": {}, "scope": "turn"})
-            return RpcApprovalDecision(not req.readonly)
+            return RpcApprovalDecision(not req.readonly or req.method == APPROVALS[0])
 
         denied = str(self.path / "private")
         runner = CodexRunner(
@@ -448,8 +457,8 @@ class RunnerPoolTests(LiveRunnerTestBase):
         for req, method in zip(seen, APPROVALS * 2, strict=True):
             self.assertEqual((req.method, req.cwd, req.repo, req.config_dir),
                              (method, str(self.cwd), str(self.repo), str(self.config)))
-        self.assertEqual([req.readonly for req in seen], [True] * 5 + [False] * 5)
-        self.assertEqual([req.params["command"] for req in seen], ["pwd"] * 10)
+        self.assertEqual([req.readonly for req in seen], [True] * len(APPROVALS) + [False] * len(APPROVALS))
+        self.assertEqual([req.params["command"] for req in seen], ["pwd"] * len(seen))
         started = self.log("thread/start")
         self.assertEqual(started[0].get("permissions"), "bbx_readonly")
         self.assertNotIn("sandbox", started[0])
@@ -471,11 +480,15 @@ class RunnerPoolTests(LiveRunnerTestBase):
         self.assertEqual(turns_started[1]["serviceTier"], "ultrafast")
         self.assertEqual(turns_started[1]["outputSchema"], CUSTOM_SCHEMA)
         self.assertEqual((readonly.metrics["requested_tier"], readonly.metrics["resolved_tier"]), ("ultrafast", "ultrafast"))
-        denied = [{"decision": "decline"}] * 2 + [{"permissions": {}, "scope": "turn"}] + [
-            {"decision": {"denied": {"rejection": "BBX approval policy"}}},
-        ] * 2
-        allowed = [{"decision": "accept"}] * 2 + [{"permissions": {}, "scope": "turn"}] + [{"decision": "approved"}] * 2
-        self.assertEqual([event["result"] for event in self.log("approval")], denied + allowed + denied[:2])
+        readonly_replies = [
+            {"decision": "accept"}, {"decision": "decline"}, {"permissions": {}, "scope": "turn"},
+        ]
+        allowed = [{"decision": "accept"}] * 2 + [
+            {"permissions": {"network": {"enabled": True}}, "scope": "turn"},
+        ]
+        self.assertEqual(
+            [event["result"] for event in self.log("approval")], readonly_replies + allowed + [{"decision": "decline"}] * 2,
+        )
 
         start, = self.log("start")
         self.assertIn("app-server", start["argv"])
