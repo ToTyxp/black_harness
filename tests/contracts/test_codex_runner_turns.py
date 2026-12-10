@@ -47,7 +47,7 @@ class RunnerTurnTests(LiveRunnerTestBase):
         runner = self.make_runner(policy, self.config)
         result = runner.run_turn(replace(self.request, prompt="Approval breaker", timeout_sec=2))
         self.assertEqual((result.ok, result.exit_code, result.reason), (False, 1, "turn_loop_breaker"))
-        self.assertEqual(seen, list(APPROVALS))
+        self.assertEqual(seen, [*APPROVALS, APPROVALS[0], APPROVALS[2]])
         self.assertEqual((result.metrics["approval_green"], result.metrics["approval_red"]), (1, 4))
         self.wait_idle(runner)
         self.assertEqual(len(self.log("turn/interrupt")), 1)

@@ -43,18 +43,14 @@ def find_agy_session(raw: str) -> Path | None:
 def resolve_log_dir(override: Optional[Path] = None) -> Path:
     if override is not None:
         return Path(override).expanduser().resolve()
-    raw = (
-        os.environ.get("BBX_LOG_DIR", "").strip()
-        or os.environ.get("CODEX_BLACKBOX_LOG_DIR", "").strip()
-        or DEFAULT_LOG_DIR
-    )
+    raw = os.environ.get("BBX_LOG_DIR", "").strip() or DEFAULT_LOG_DIR
     return Path(raw).expanduser().resolve()
 
 
 def resolve_config_dir(override: Optional[Path] = None) -> Path:
     if override is not None:
         return Path(override).expanduser().resolve()
-    raw = os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip() or DEFAULT_CONFIG_DIR
+    raw = os.environ.get("BBX_CONFIG_DIR", "").strip() or DEFAULT_CONFIG_DIR
     return Path(raw).expanduser().resolve()
 
 

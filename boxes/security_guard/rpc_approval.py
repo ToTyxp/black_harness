@@ -1,4 +1,4 @@
-"""Evaluate Codex approval requests and encode the matching protocol result."""
+"""Evaluate Codex approval requests against the worker security policy."""
 
 from __future__ import annotations
 
@@ -8,27 +8,15 @@ import os
 from pathlib import Path
 import shlex
 
-from contracts.guard_contract import RpcApprovalDecision, RpcApprovalRequest
+from contracts.guard_contract import (
+    RPC_APPROVAL_METHODS, RPC_COMMAND_APPROVAL, RPC_FILE_CHANGE_APPROVAL, RPC_PERMISSIONS_APPROVAL,
+    RpcApprovalDecision, RpcApprovalRequest,
+)
 
 from .command_policy import inspect_shell
 from .defaults import APPROVAL_POLICY_MAX_BYTES
 from .policy import ProtectedPaths, absolute, contained, path_forms, worker_readonly_paths, worker_seatbelt_denied_paths
 from .shell_guard import SHELL_EVAL, SHELLS, split_commands
-
-
-LEGACY = frozenset({"execCommandApproval", "applyPatchApproval"})
-_COMMANDS = frozenset({"execCommandApproval", "item/commandExecution/requestApproval"})
-_PATCHES = frozenset({"applyPatchApproval", "item/fileChange/requestApproval"})
-_PERMISSIONS = "item/permissions/requestApproval"
-
-
-def _wire(req: RpcApprovalRequest, accept: bool) -> dict:
-    if req.method == _PERMISSIONS:
-        permissions = req.params.get("permissions") if accept else None
-        return {"permissions": permissions or {}}
-    if req.method in LEGACY:
-        return {"decision": "approved" if accept else {"denied": {"rejection": "BBX approval policy"}}}
-    return {"decision": "accept" if accept else "decline"}
 
 
 def _mapping(value: object) -> Mapping:
@@ -108,9 +96,9 @@ def _custom_roots(config: Path | None, checkout: str, home: Path) -> set[str]:
 
 
 def _approval_reason(req: RpcApprovalRequest) -> str:
-    if req.method not in (_COMMANDS | _PATCHES | {_PERMISSIONS}):
+    if req.method not in RPC_APPROVAL_METHODS:
         return "Unsupported RPC approval method."
-    if req.readonly and req.method in _PATCHES:
+    if req.readonly and req.method == RPC_FILE_CHANGE_APPROVAL:
         return "Read-only sessions cannot approve file changes."
     if not req.cwd and not req.repo:
         return "RPC approval needs a checkout path."
@@ -130,7 +118,7 @@ def _approval_reason(req: RpcApprovalRequest) -> str:
     requested = [(path, True) for path in _file_changes(params)]
     if req.readonly and requested:
         return "Read-only sessions cannot grant file changes."
-    key = "permissions" if req.method == _PERMISSIONS else "additionalPermissions"
+    key = "permissions" if req.method == RPC_PERMISSIONS_APPROVAL else "additionalPermissions"
     requested.extend(_permission_paths(_mapping(params.get(key) or {}), readonly=req.readonly))
     for raw_action in _list(params.get("commandActions") or []):
         action = _mapping(raw_action)
@@ -144,7 +132,7 @@ def _approval_reason(req: RpcApprovalRequest) -> str:
             req.readonly and not contained(raw, checkout) and not protected.is_readonly_allowed(raw)
         ):
             return "RPC request touches a protected or out-of-bounds path."
-    if req.method in _COMMANDS:
+    if req.method == RPC_COMMAND_APPROVAL:
         command = _command(params.get("command"))
         if not command.strip() or "\x00" in command:
             return "RPC command is missing or malformed."
@@ -161,4 +149,4 @@ def evaluate_rpc_approval(req: RpcApprovalRequest) -> RpcApprovalDecision:
         reason = _approval_reason(req)
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         reason = "RPC approval arguments cannot be verified."
-    return RpcApprovalDecision(not reason, _wire(req, not reason), reason)
+    return RpcApprovalDecision(accept=not reason, reason=reason)

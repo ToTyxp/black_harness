@@ -22,7 +22,7 @@ from .shell_guard import PYTHON, ShellCommand, split_commands
 BBX_NAMES = frozenset({"bbx", "bbx.py", "bbx_cli.py"})
 _INSTALLED_RUNTIME = "~/.gemini/config/plugins/bbx-runtime"
 _RELEASES = RUNS_ROOT + "/releases"
-_RELEASE_ENTRIES = (("bin", "bbx"), ("runtime", "bbx.py"), ("assembly", "bbx_cli.py"))
+_RELEASE_ENTRIES = (("bin", "bbx"), ("assembly", "bbx_cli.py"))
 _ASSEMBLY_ENTRY = Path(__file__).resolve().parents[2] / "assembly" / "bbx_cli.py"
 
 
@@ -57,7 +57,7 @@ def _trusted_entry(raw: str, home: Path) -> bool:
                 path.relative_to(releases).parts[0] == "current"
                 and _release_entry(resolved, releases.resolve())
             )
-        return any(path == installed.joinpath(*parts) for parts in _RELEASE_ENTRIES[:2]) and (
+        return path == installed / "bin" / "bbx" and (
             resolved == path or _release_entry(resolved, releases.resolve())
         )
     except (OSError, RuntimeError):

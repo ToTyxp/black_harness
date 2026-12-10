@@ -317,6 +317,6 @@ def prepare_home(
 def child_environment(home: Path, proxy: dict[str, str]) -> dict[str, str]:
     env = {
         key: value for key, value in os.environ.items()
-        if not key.lower().endswith("_proxy") and not key.startswith(("CODEX_BLACKBOX_", "BBX_POOL_"))
+        if not key.lower().endswith("_proxy") and key not in {"BBX_CONFIG_DIR", "BBX_LOG_DIR"}
     }
     return {**env, **proxy, "CODEX_HOME": str(home)}

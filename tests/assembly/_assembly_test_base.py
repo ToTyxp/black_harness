@@ -84,9 +84,8 @@ class RuntimeTestBase(unittest.TestCase):
             "CODEX_BIN": str(self.fake_bin),
             "BBX_PROXY_HOST": "127.0.0.1",
             "BBX_PROXY_PORT": str(self.listener.port),
-            "CODEX_BLACKBOX_CONFIG_DIR": str(self.cfg_dir),
+            "BBX_CONFIG_DIR": str(self.cfg_dir),
             "BBX_LOG_DIR": str(self.log_dir),
-            "CODEX_BLACKBOX_LOG_DIR": str(self.log_dir),
         })
         if extra:
             env.update(extra)
@@ -123,8 +122,7 @@ class AssemblyTestBase(RuntimeTestBase):
         super().setUp()
         self.releases_dir = self.home / ".gemini-codex-runs" / "releases"
         self.plugins_dir = self.home / ".gemini" / "config" / "plugins"
-        self.launch_dir = self.home / "Library" / "LaunchAgents"
-        for directory in (self.releases_dir.parent, self.plugins_dir, self.launch_dir):
+        for directory in (self.releases_dir.parent, self.plugins_dir):
             directory.mkdir(parents=True)
         self.snap_a = self._shared_snap_a
         # The guard trusts a runtime only when its resolved entry is inside releases.

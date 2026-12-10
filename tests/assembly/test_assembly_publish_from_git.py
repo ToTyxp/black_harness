@@ -6,15 +6,15 @@ import fcntl
 import json
 import os
 from pathlib import Path
-import plistlib
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
-from assembly.build_release import validate_release_snapshot
+from assembly.build_release import build_release_snapshot
 from tests.assembly import _assembly_test_base
 from tests.assembly._assembly_test_base import REPO_ROOT
-from tests.assembly.fixtures import commit, init_repo
+from tests.assembly.fixtures import commit, git, init_repo
 
 
 class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
@@ -24,11 +24,22 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         scratch = TemporaryDirectory(prefix="bbx-release-git-")
         cls.addClassCleanup(scratch.cleanup)
         cls.release_repo = Path(scratch.name) / "repo"
-        # Seed two pinned commits with only the source trees used by the publisher.
+        # Seed pinned releases with only the source trees used by the publisher.
         for layer in ("vocab", "contracts", "boxes", "assembly", "scripts"):
             shutil.copytree(REPO_ROOT / layer, cls.release_repo / layer, symlinks=True,
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"))
-        cls.first_release = init_repo(cls.release_repo)
+        # Frozen verification exports only the tested tree. Preserve the historical
+        # resolver's environment lookup in a local commit for those checkouts.
+        container = cls.release_repo / "assembly/container.py"
+        current = container.read_text(encoding="utf-8")
+        config_lookup = 'os.environ.get("BBX_CONFIG_DIR", "").strip() or DEFAULT_CONFIG_DIR'
+        if current.count(config_lookup) != 1:
+            raise AssertionError("Expected one config lookup to replace in the rollback fixture")
+        legacy_lookup = 'os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip() or DEFAULT_CONFIG_DIR'
+        container.write_text(current.replace(config_lookup, legacy_lookup), encoding="utf-8")
+        cls.legacy_release = init_repo(cls.release_repo)
+        container.write_text(current, encoding="utf-8")
+        cls.first_release = commit(cls.release_repo, "-am", "chore: v10 release 1")
         (cls.release_repo / "README.md").write_text("# V10 Release 2\n", encoding="utf-8")
         cls.second_release = commit(cls.release_repo, "-am", "chore: v10 release 2")
 
@@ -37,8 +48,7 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         self.publish_root = self.tmp / "publish"
         self.publish_plugins = self.publish_root / "plugins"
         self.publish_cfg = self.publish_root / "cfg"
-        self.publish_launchagents = self.publish_root / "LaunchAgents"
-        for path in (self.publish_plugins, self.publish_cfg, self.publish_launchagents):
+        for path in (self.publish_plugins, self.publish_cfg):
             path.mkdir(parents=True)
 
     def _run_publisher(
@@ -49,12 +59,10 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
                 "bash", str(self.release_repo / "scripts/publish-release.sh"),
                 "--releases-dir", str(releases),
                 "--plugins-dir", str(self.publish_plugins),
-                "--config-dir", str(self.publish_cfg),
-                "--launchagents-dir", str(self.publish_launchagents),
-                "--skip-launchctl", *args,
+                *args,
             ],
             cwd=self.publish_root,
-            env=self._env(extra_env),
+            env=self._env({"BBX_CONFIG_DIR": str(self.publish_cfg), **(extra_env or {})}),
             capture_output=True,
             text=True,
             timeout=60,
@@ -65,10 +73,6 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         rel_dir = self.publish_root / "releases"
         # Use two distinct V10 commits so --from-git extracts exact Git trees.
         sha_1, sha_2 = self.first_release, self.second_release
-        steward_label = "com.bbx.posthoc-steward"
-        steward_plist = self.publish_launchagents / f"{steward_label}.plist"
-        legacy_snapshot = rel_dir / sha_1
-        legacy_steward = legacy_snapshot / "bbx-steward/bin/bbx-steward"
 
         for sha in (sha_1, sha_2):
             res = self._run_publisher(rel_dir, "--target-sha", sha)
@@ -77,18 +81,15 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
                 {bundle.name for bundle in (rel_dir / sha).iterdir()},
                 {"bbx-runtime", "bbx-conductor", "bbx-observer"},
             )
-            if sha == sha_1:
-                legacy_snapshot.chmod(0o755)
-                legacy_steward.parent.mkdir(parents=True)
-                legacy_steward.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-                for path in (legacy_steward, *legacy_steward.parents[:3]):
-                    path.chmod(0o555)
-                steward_plist.write_bytes(plistlib.dumps({
-                    "Label": steward_label, "ProgramArguments": [str(legacy_steward)],
-                }))
+            self.assertFalse((rel_dir / sha / "bbx-runtime/runtime/bbx.py").exists())
+
+        # An earlier MCP snapshot can still contain the retired wrapper.
+        compat_entry = rel_dir / sha_1 / "bbx-runtime/runtime/bbx.py"
+        compat_entry.parent.chmod(0o755)
+        shutil.copy2(rel_dir / sha_1 / "bbx-runtime/bin/bbx", compat_entry)
+        compat_entry.parent.chmod(0o555)
 
         self.assertEqual(os.readlink(rel_dir / "current"), str(rel_dir / sha_2))
-        self.assertFalse(steward_plist.exists())
         for b in ("bbx-runtime", "bbx-conductor"):
             self.assertEqual(os.readlink(self.publish_plugins / b), str(rel_dir / "current" / b))
         self.assertFalse((self.publish_plugins / "bbx-observer").exists())
@@ -102,12 +103,92 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         finally:
             os.close(lock_fd)
 
-        with self.assertRaisesRegex(ValueError, "bbx-steward"):
-            validate_release_snapshot(legacy_snapshot)
-        validate_release_snapshot(legacy_snapshot, allow_legacy_rollback=True)
-        self._run_publisher(rel_dir, "--rollback", sha_1)
+        result = self._run_publisher(rel_dir, "--rollback", sha_1)
+        self.assertEqual(json.loads(result.stdout)["mode"], "rollback_v10")
         self.assertEqual(os.readlink(rel_dir / "current"), str(rel_dir / sha_1))
-        self.assertTrue((rel_dir / "current/bbx-steward/bin/bbx-steward").is_file())
+
+    def _build_pre_rename_snapshot(self, rel_dir: Path) -> Path:
+        pre_rename_sha = "864d3b2d46d8529e7844b66b6d21247c19cffb6c"
+        source = REPO_ROOT
+        if git(source, "cat-file", "-e", f"{pre_rename_sha}^{{commit}}", check=False).returncode:
+            source, pre_rename_sha = self.release_repo, self.legacy_release
+        return build_release_snapshot(source, rel_dir, pre_rename_sha, from_git=True)
+
+    def test_publish_checks_current_pre_rename_snapshot_pool(self) -> None:
+        rel_dir = self.publish_root / "releases"
+        legacy_snapshot = self._build_pre_rename_snapshot(rel_dir)
+        current = rel_dir / "current"
+        current.symlink_to(legacy_snapshot.name, target_is_directory=True)
+        runtime = self.publish_plugins / "bbx-runtime"
+        runtime.symlink_to(current / runtime.name, target_is_directory=True)
+
+        legacy_env = {"CODEX_BLACKBOX_CONFIG_DIR": str(self.publish_cfg)}
+        publish_args = ("--target-sha", self.first_release)
+        default_launch_lock = self.home / ".config/bbx-runtime/.pool-launch.lock"
+        rejected = self._run_publisher(
+            rel_dir, *publish_args, extra_env={**legacy_env, "BBX_CONFIG_DIR": ""}, check=False,
+        )
+        self.assertEqual(rejected.returncode, 1, rejected.stderr)
+        self.assertIn("Current snapshot resolves its Codex pool directory", rejected.stderr)
+        self.assertIn("Set BBX_CONFIG_DIR and CODEX_BLACKBOX_CONFIG_DIR", rejected.stderr)
+        self.assertEqual(os.readlink(current), legacy_snapshot.name)
+        self.assertEqual(os.readlink(runtime), str(current / runtime.name))
+        self.assertFalse(default_launch_lock.exists())
+        self.assertFalse((self.publish_cfg / ".pool-launch.lock").exists())
+
+        published = self._run_publisher(rel_dir, *publish_args, extra_env=legacy_env)
+        self.assertTrue(json.loads(published.stdout)["ok"])
+        self.assertEqual(os.readlink(current), str(rel_dir / self.first_release))
+        self.assertTrue((self.publish_cfg / ".pool-launch.lock").is_file())
+        self.assertFalse(default_launch_lock.exists())
+
+    def test_rollback_preserves_custom_pool_in_pre_rename_mcp_snapshot(self) -> None:
+        rel_dir = self.publish_root / "releases"
+        legacy_snapshot = self._build_pre_rename_snapshot(rel_dir)
+        self._run_publisher(rel_dir, "--target-sha", self.first_release)
+
+        current = rel_dir / "current"
+        custom_cfg = self.publish_root / "rollback-cfg"
+        rollback_args = ("--rollback", legacy_snapshot.name)
+        new_env = {"BBX_CONFIG_DIR": str(custom_cfg)}
+        for legacy_cfg in ("", str(self.publish_root / "stale-legacy-cfg")):
+            with self.subTest(legacy_cfg=legacy_cfg):
+                rejected = self._run_publisher(
+                    rel_dir, *rollback_args,
+                    extra_env={**new_env, "CODEX_BLACKBOX_CONFIG_DIR": legacy_cfg}, check=False,
+                )
+                self.assertEqual(rejected.returncode, 1, rejected.stderr)
+                self.assertIn("BBX_CONFIG_DIR and CODEX_BLACKBOX_CONFIG_DIR", rejected.stderr)
+                self.assertEqual(os.readlink(current), str(rel_dir / self.first_release))
+                self.assertFalse((custom_cfg / ".pool-launch.lock").exists())
+
+        alias = self.publish_root / "rollback-cfg-alias"
+        alias.symlink_to(custom_cfg)
+        aligned_env = {**new_env, "CODEX_BLACKBOX_CONFIG_DIR": str(alias)}
+        result = self._run_publisher(rel_dir, *rollback_args, "--config-dir", str(custom_cfg), extra_env=aligned_env)
+        self.assertEqual(json.loads(result.stdout)["mode"], "rollback_v10")
+        self.assertEqual(os.readlink(current), str(legacy_snapshot))
+        self.assertTrue((custom_cfg / ".pool-launch.lock").is_file())
+
+        # Pool status succeeds even when the pool is absent, so record the path it tries to read.
+        trace = self.tmp / "pool-state-reads"
+        (self.tmp / "sitecustomize.py").write_text(
+            "import sys\n"
+            "def record(event, args):\n"
+            "    if event == 'open' and str(args[0]).endswith('/pool-state.json'):\n"
+            f"        with open({str(trace)!r}, 'a', encoding='utf-8') as out:\n"
+            "            print(args[0], file=out)\n"
+            "if sys.argv[1:] == ['status', '--pool']:\n"
+            "    sys.addaudithook(record)\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [sys.executable, "-B", str(self.publish_plugins / "bbx-runtime/bin/bbx"), "status", "--pool"],
+            cwd=self.publish_root,
+            env=self._env({**aligned_env, "PYTHONPATH": str(self.tmp)}),
+            check=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(trace.read_text(encoding="utf-8").splitlines(), [str(custom_cfg / "pool-state.json")])
 
     def test_publish_with_relative_release_dir_rolls_back_on_failed_smoke(self) -> None:
         head_sha = self.first_release
@@ -124,6 +205,12 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         self.assertFalse(os.path.lexists(rel_dir / "current/bbx-steward"))
 
         # Failing post-swap smoke check rolls back pointer to previous state!
+        runtime = self.publish_plugins / "bbx-runtime"
+        runtime.unlink()
+        runtime.symlink_to(rel_dir / head_sha / "bbx-runtime")
+        observer = self.publish_plugins / "bbx-observer"
+        observer.symlink_to(rel_dir / head_sha / "bbx-observer")
+        previous_plugins = {link.name: os.readlink(link) for link in self.publish_plugins.iterdir()}
         bad_smoke_parent = self.publish_root / "not-a-dir-file"
         bad_smoke_parent.write_text("block mkdir", encoding="utf-8")
         fail_smoke = self._run_publisher(
@@ -132,3 +219,4 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         )
         self.assertNotEqual(fail_smoke.returncode, 0)
         self.assertEqual(os.readlink(rel_dir / "current"), str((rel_dir / head_sha).resolve()))
+        self.assertEqual({link.name: os.readlink(link) for link in self.publish_plugins.iterdir()}, previous_plugins)

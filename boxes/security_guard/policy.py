@@ -12,13 +12,12 @@ import os
 from pathlib import Path
 import re
 import stat
-from typing import cast
 import unicodedata
 
-from contracts.guard_contract import HostToolRequest, SessionIdentity, SubagentLock, SubagentRole
+from contracts.guard_contract import HostToolRequest, SessionIdentity, SubagentLock
 from contracts.worktree_contract import REVIEW_ARCHIVE_DIR
 from vocab.errors import BbxError
-from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_branch_ref, parse_slice_id
+from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_branch_ref
 
 from .defaults import SLICE_WORKTREE_SCAN_MAX_DEPTH, TRANSCRIPT_MAX_LINES, TRANSCRIPT_MAX_RECORD_BYTES
 
@@ -54,12 +53,9 @@ _WORKER_ROOTS = (
 _LOCK_PATH = r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s\]"']+)"""
 _LOCK_PROTECT = r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|(?:\[(?:\[|[^\s\[\]]+)\]|[^\s\[\]"'])+)"""
 _LOCK = re.compile(
-    r"\[SUBAGENT_LOCK\s+role=(?:(?P<lead>squad_lead)"
-    rf"\s+branch=(?P<branch>{_LOCK_PATH})\s+repo=(?P<lead_repo>{_LOCK_PATH})"
-    rf"(?:\s+protect=(?P<protect>{_LOCK_PROTECT}))?(?=\](?:\s|<|$))"
-    r"|(?P<role>worker|reviewer)\s+task=(?P<task>[A-Za-z0-9_.-]+)"
-    rf"\s+wt=(?P<wt>{_LOCK_PATH})"
-    rf"(?:\s+repo=(?P<repo>{_LOCK_PATH}))?)\]"
+    r"\[SUBAGENT_LOCK\s+role=squad_lead"
+    rf"\s+branch=(?P<branch>{_LOCK_PATH})\s+repo=(?P<repo>{_LOCK_PATH})"
+    rf"(?:\s+protect=(?P<protect>{_LOCK_PROTECT}))?\](?=\s|<|$)"
 )
 _HOST_SYSTEM_PREAMBLE = (
     "The following is a <SYSTEM_MESSAGE> not actually sent by the user. "
@@ -113,25 +109,15 @@ def matches_protected_globs(rel_path: str, patterns: tuple[str, ...]) -> bool:
 
 
 def _parse_lock(match: re.Match[str]) -> SubagentLock:
-    if match["lead"]:
-        branch = parse_branch_ref(_lock_path(match["branch"]))
-        repo = _lock_path(match["lead_repo"])
-        if (
-            not branch.startswith("refs/heads/feat/") or not os.path.isabs(repo)
-            or "\x00" in repo or any(path == path.parent for path in map(Path, path_forms(repo)))
-        ):
-            raise ValueError("Invalid squad lead lock")
-        protect = normalize_protected_globs(_lock_path(match["protect"]).split(",")) if match["protect"] else ()
-        return SubagentLock("squad_lead", repo=repo, branch=branch.removeprefix("refs/heads/"), protect=protect)
-    wt = _lock_path(match["wt"])
-    repo = _lock_path(match["repo"]) if match["repo"] else ""
-    parse_slice_id(match["task"])
+    branch = parse_branch_ref(_lock_path(match["branch"]))
+    repo = _lock_path(match["repo"])
     if (
-        os.path.isabs(wt) and os.path.realpath(wt) != os.path.sep
-        and (not repo or os.path.isabs(repo)) and "\x00" not in wt + repo
+        not branch.startswith("refs/heads/feat/") or not os.path.isabs(repo)
+        or "\x00" in repo or any(path == path.parent for path in map(Path, path_forms(repo)))
     ):
-        return SubagentLock(cast(SubagentRole, match["role"]), match["task"], wt, repo)
-    raise ValueError("Invalid worktree lock")
+        raise ValueError("Invalid squad lead lock")
+    protect = normalize_protected_globs(_lock_path(match["protect"]).split(",")) if match["protect"] else ()
+    return SubagentLock("squad_lead", repo=repo, branch=branch.removeprefix("refs/heads/"), protect=protect)
 
 
 def _identity_from_input(text: str, *, user_input: bool) -> SessionIdentity | None:

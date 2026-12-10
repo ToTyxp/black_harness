@@ -65,24 +65,6 @@ def _tool_paths(args: dict, cwd: str, home: Path, *, require_targets: bool = Fal
     return paths
 
 
-def _locked_bbx(
-    command: ExtractedBbxCommand,
-    repo_operand: str,
-    lock: SubagentLock,
-    cwd: str,
-    home: Path,
-) -> str:
-    if command.subcommand == "gc" and "--apply" in command.options:
-        return "Applying Git cleanup requires the coordinator."
-    if command.subcommand not in _READ_BBX:
-        return "The locked role cannot execute this BBX command."
-    if repo_operand and (
-        not lock.repo or path_forms(absolute(repo_operand, cwd, home)) != path_forms(lock.repo)
-    ):
-        return "BBX repository argument differs from the lock."
-    return ""
-
-
 def _branch_status(binding: BranchBindingLookup | None, lock: SubagentLock) -> BranchWorktreeStatus:
     try:
         status = binding.resolve_child_worktree(Path(lock.repo), lock.branch) if binding is not None else None
@@ -411,9 +393,6 @@ def _command_verdict(
     if not source.strip() or "\x00" in source:
         return "deny", "Shell command is missing or malformed."
     lock = identity.lock
-    lead = lock is not None and lock.role == "squad_lead"
-    if lock is not None and not lead and not contained(cwd, lock.wt):
-        return "deny", "Command working directory is outside the locked worktree."
     segments = split_commands(source, protected.home)
     invocation = parse_invocation(segments, cwd, protected.home)
     if invocation is not None and invocation.trusted and not invocation.prefixed:
@@ -424,13 +403,10 @@ def _command_verdict(
         if any(protected.touches(absolute(path, cwd, protected.home)) for path in invocation.entry_paths):
             return "deny", "BBX command touches a protected path."
         subcommand = command.subcommand
-        if reason := _bbx_payload_denial(subcommand, payload, cwd, protected, lead=lead):
+        if reason := _bbx_payload_denial(subcommand, payload, cwd, protected, lead=lock is not None):
             return "deny", reason
-        if lead:
-            reason = _check_squad_lead_bbx(subcommand, payload, cwd, protected, lock, binding, req)
-            return ("deny", reason) if reason else ("allow", "")
         if lock is not None:
-            reason = _locked_bbx(command, invocation.repo_operand, lock, cwd, protected.home)
+            reason = _check_squad_lead_bbx(subcommand, payload, cwd, protected, lock, binding, req)
             return ("deny", reason) if reason else ("allow", "")
         if subcommand in FORCE_ASK_BBX or (subcommand == "gc" and "--apply" in command.options):
             label = "bbx gc --apply" if subcommand == "gc" else f"bbx {subcommand}"
@@ -440,7 +416,7 @@ def _command_verdict(
         if subcommand in _COORDINATOR_BBX:
             return "allow", ""
 
-    if lead:
+    if lock is not None:
         status = _branch_status(binding, lock)
         resolved = _resolve_squad_lead_shell_scope(segments, cwd, protected, lock, status)
         if resolved is None:
@@ -452,10 +428,7 @@ def _command_verdict(
             protected_globs=_effective_protect(lock, status) if mode == "child_wt" else (), branch_lead_mode=mode,
         )
     else:
-        check = inspect_shell(
-            segments, cwd, protected, source=source,
-            boundary=lock.wt if lock is not None else "", worker=lock is not None,
-        )
+        check = inspect_shell(segments, cwd, protected, source=source)
     if check.denied:
         return "deny", check.denied
     if check.confirm:
@@ -471,12 +444,11 @@ def _mcp_verdict(
 ) -> GuardVerdict:
     mcp_args_to_cli_argv(subcommand, args)
     lock = identity.lock
-    lead = lock is not None and lock.role == "squad_lead"
     if protected.touches(cwd):
         return GuardVerdict("deny", "BBX MCP operation touches a protected path.", identity)
-    if reason := _bbx_payload_denial(subcommand, args, cwd, protected, lead=lead):
+    if reason := _bbx_payload_denial(subcommand, args, cwd, protected, lead=lock is not None):
         return GuardVerdict("deny", reason, identity)
-    if lead:
+    if lock is not None:
         reason = _check_squad_lead_bbx(subcommand, args, cwd, protected, lock, binding, req)
         return GuardVerdict("deny" if reason else "allow", reason, identity)
     if subcommand in FORCE_ASK_BBX:
@@ -538,7 +510,7 @@ def evaluate_host_tool(req: HostToolRequest, *, branch_binding: BranchBindingLoo
     identity = authenticate(req)
     coordinator = identity.kind == "coordinator"
     lock = identity.lock
-    lead = lock is not None and lock.role == "squad_lead"
+    lead = lock is not None
     tool = req.tool_name.lower()
     writes = tool in _FILE_EDITS
     shell = tool == "run_command"
@@ -574,16 +546,10 @@ def evaluate_host_tool(req: HostToolRequest, *, branch_binding: BranchBindingLoo
             return GuardVerdict("deny", SLICE_WORKTREE_WRITE_DENY, identity)
         if tool in _DIRECTORY_MUTATIONS and any(protected.contains_slice_worktrees(path) for path in targets):
             return GuardVerdict("deny", SLICE_WORKTREE_WRITE_DENY, identity)
-        if lead and writes:
+        if lock is not None and writes:
             status = _branch_status(branch_binding, lock)
             if reason := _branch_tool_write_denial(tool, targets, args, cwd, lock, status, protected):
                 return GuardVerdict("deny", reason, identity)
-        elif lock is not None and writes:
-            if (
-                not all(contained(path, lock.wt) for path in targets or [cwd])
-                or args.get("cwd") and not contained(cwd, lock.wt)
-            ):
-                return GuardVerdict("deny", "Tool edit target is outside the locked worktree.", identity)
         if shell:
             command = args.get("commandline", args.get("command_line", args.get("command", "")))
             action, reason = _command_verdict(command, cwd, protected, identity, branch_binding, req)

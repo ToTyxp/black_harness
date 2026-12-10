@@ -7,14 +7,13 @@ from pathlib import Path
 from typing import Any, Literal, Mapping, Optional, Protocol, Tuple
 
 AuthKind = Literal["coordinator", "locked", "untrusted"]
-SubagentRole = Literal["worker", "reviewer", "squad_lead"]
+SubagentRole = Literal["squad_lead"]
 VerdictAction = Literal["allow", "abstain", "deny", "ask", "force_ask"]
+
 
 @dataclass(frozen=True)
 class SubagentLock:
     role: SubagentRole
-    task: str = ""
-    wt: str = ""
     repo: str = ""
     branch: str = ""
     protect: Tuple[str, ...] = ()
@@ -76,6 +75,12 @@ class ExtractedBbxCommand:
     repo_path: str = ""
 
 
+RPC_COMMAND_APPROVAL = "item/commandExecution/requestApproval"
+RPC_FILE_CHANGE_APPROVAL = "item/fileChange/requestApproval"
+RPC_PERMISSIONS_APPROVAL = "item/permissions/requestApproval"
+RPC_APPROVAL_METHODS = frozenset({RPC_COMMAND_APPROVAL, RPC_FILE_CHANGE_APPROVAL, RPC_PERMISSIONS_APPROVAL})
+
+
 @dataclass(frozen=True)
 class RpcApprovalRequest:
     method: str
@@ -89,7 +94,6 @@ class RpcApprovalRequest:
 @dataclass(frozen=True)
 class RpcApprovalDecision:
     accept: bool
-    wire_payload: Mapping[str, Any] = field(default_factory=dict)
     reason: str = ""
 
 
