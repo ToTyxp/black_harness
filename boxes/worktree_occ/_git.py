@@ -6,13 +6,13 @@ from pathlib import Path
 import subprocess
 from typing import NamedTuple
 
+from contracts.worktree_contract import DIRTY_PATHS_LIMIT
 from vocab import BbxError, WORKTREE_ROOT_PREFIX, parse_commit_oid
 
 from ._state import State
 
 MAIN_REF = "refs/heads/main"
 REF_ROOT = "refs/bbx/v10"
-DIRTY_PATHS_LIMIT = 20
 _WORKER_PATHS = (".", ":(top,exclude).task-tmp")
 _TRACKED_DIFF = ("--no-ext-diff", "--ignore-submodules=none")
 IDENTITY_CONFIG = {
