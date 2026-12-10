@@ -1,6 +1,7 @@
 """Isolated runtime, Git and release fixtures for assembly tests."""
 
 from contextlib import contextmanager, redirect_stdout
+from functools import cached_property
 from io import StringIO
 import json
 import os
@@ -14,11 +15,13 @@ from unittest.mock import patch
 
 from assembly.bbx_cli import main as bbx_main
 from assembly.build_release import build_release_snapshot
+from assembly.container import build_runtime
 from assembly.runtime_hook import main as hook_main
 from boxes.codex_runner import CodexRunner
 from boxes.codex_runner.transport import SOCKET_NAME
 from boxes.codex_runner.wire import STATE
-from tests.assembly.fixtures import LoopbackListener, init_repo
+from tests._git_fixtures import init_repo
+from tests.assembly.fixtures import LoopbackListener
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SHARED_RELEASE_DIR_ENV = "BBX_TEST_SHARED_RELEASE_DIR"
@@ -47,46 +50,33 @@ def release_snapshot(sha: str = _SNAPSHOT_SHA):
 
 
 class RuntimeTestBase(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        super().setUpClass()
-        cls._repo_templates = {}
-
-    def init_repo(self, repo: Path, files: dict[str, str] | None = None) -> str:
-        # Only build templates for the initial trees used by this class.
-        cls = type(self)
-        key = tuple(sorted(files.items())) if files else ()
-        if key not in cls._repo_templates:
-            scratch = TemporaryDirectory(prefix="bbx10-git-")
-            cls.addClassCleanup(scratch.cleanup)
-            template = Path(scratch.name) / "repo"
-            cls._repo_templates[key] = (template, init_repo(template, files))
-        template, head = cls._repo_templates[key]
-        shutil.copytree(template, repo)
-        return head
+    init_repo = staticmethod(init_repo)
 
     def setUp(self) -> None:
         scratch = TemporaryDirectory(prefix="bbx10-")
         self.addCleanup(_cleanup_tmp, scratch)
         self.tmp = Path(scratch.name).resolve()
-        self.listener = LoopbackListener()
-        self.addCleanup(self.listener.close)
         self.fake_bin = Path(__file__).with_name("fake_codex_server.py").resolve()
 
         self.home = self.tmp / "home"
-        self.releases_dir = self.home / ".gemini-codex-runs" / "releases"
-        self.plugins_dir = self.home / ".gemini" / "config" / "plugins"
-        self.sidecars_dir = self.home / ".gemini" / "config" / "sidecars"
-        self.launch_dir = self.home / "Library" / "LaunchAgents"
         self.cfg_dir = self.tmp / "cfg"
         self.log_dir = self.tmp / "logs"
-        for directory in (self.releases_dir.parent, self.plugins_dir, self.sidecars_dir,
-                          self.launch_dir, self.cfg_dir, self.log_dir):
-            directory.mkdir(parents=True)
+        for directory in (self.home, self.cfg_dir, self.log_dir):
+            directory.mkdir()
 
     def tearDown(self) -> None:
         if (self.cfg_dir / SOCKET_NAME).exists() or (self.cfg_dir / STATE).exists():
             self.assertTrue(CodexRunner(config_dir=self.cfg_dir).drain_pool(5.0), "Test pool failed to drain")
+
+    @cached_property
+    def listener(self) -> LoopbackListener:
+        listener = LoopbackListener()
+        self.addCleanup(listener.close)
+        return listener
+
+    @cached_property
+    def runtime(self):
+        return build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
 
     def _env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         env = dict(os.environ)
@@ -115,6 +105,11 @@ class RuntimeTestBase(unittest.TestCase):
             code = hook_main(["--event", event], stdin_text=stdin_text, container=rt)
         return code, stdout.getvalue().strip()
 
+    def _pre_tool_decision(self, rt, payload: dict) -> dict:
+        code, out = self._local_hook(rt, "PreToolUse", json.dumps(payload))
+        self.assertEqual(code, 0, out)
+        return json.loads(out)
+
 
 class AssemblyTestBase(RuntimeTestBase):
     sha_a = _SNAPSHOT_SHA
@@ -127,6 +122,11 @@ class AssemblyTestBase(RuntimeTestBase):
 
     def setUp(self) -> None:
         super().setUp()
+        self.releases_dir = self.home / ".gemini-codex-runs" / "releases"
+        self.plugins_dir = self.home / ".gemini" / "config" / "plugins"
+        self.launch_dir = self.home / "Library" / "LaunchAgents"
+        for directory in (self.releases_dir.parent, self.plugins_dir, self.launch_dir):
+            directory.mkdir(parents=True)
         self.snap_a = self._shared_snap_a
         # The guard trusts a runtime only when its resolved entry is inside releases.
         self.releases_dir.symlink_to(self.snap_a.parent, target_is_directory=True)

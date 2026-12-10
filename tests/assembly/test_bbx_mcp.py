@@ -15,10 +15,9 @@ from unittest.mock import Mock, patch
 from assembly import bbx_mcp
 from contracts.cli_contract import CLI_CONTRACT_VERSION
 from contracts.worktree_contract import STATUS_RUNS_LIMIT
-from tests.assembly.fixtures import init_repo, mcp_session
-
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
+from tests._git_fixtures import init_repo
+from tests.assembly._assembly_test_base import REPO_ROOT
+from tests.assembly.fixtures import mcp_session
 
 
 BRIDGE = REPO_ROOT / "assembly" / "bbx_mcp.py"
@@ -46,15 +45,23 @@ class BridgeShutdownTests(unittest.TestCase):
 
 
 class StdioMcpTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        scratch = cls.enterClassContext(TemporaryDirectory(prefix="bbx-mcp-runtime-"))
+        cls.default_runtime = cls.fake_runtime(Path(scratch).resolve(), "a")
+
     def setUp(self):
         scratch = TemporaryDirectory(prefix="bbx-mcp-")
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name).resolve()
         self.env = {**os.environ, "BBX_TEST_MARKERS": str(self.root)}
         self.releases = self.root / "custom-releases"
+        self.runtime_env = {**self.env, "BBX_RUNTIME_BIN": str(self.default_runtime)}
 
-    def fake_runtime(self, tag, *, version=CLI_CONTRACT_VERSION):
-        root = self.releases / (tag * 40) / "bbx-runtime"
+    @staticmethod
+    def fake_runtime(releases, tag, *, version=CLI_CONTRACT_VERSION):
+        root = releases / (tag * 40) / "bbx-runtime"
         target = root / "bin" / "bbx"
         target.parent.mkdir(parents=True)
         (root / "contracts").mkdir()
@@ -147,9 +154,7 @@ sys.exit(7 if "--stats" in argv else 0)
                     sleep(0.02)
 
     def test_handshake_and_zero_escaping_argv_with_large_stdin(self):
-        target = self.fake_runtime("a")
-        env = {**self.env, "BBX_RUNTIME_BIN": str(target)}
-        with mcp_session(BRIDGE, env) as session:
+        with mcp_session(BRIDGE, self.runtime_env) as session:
             session.send("initialize", request_id=1, protocolVersion="2024-11-05")
             session.send("notifications/initialized")
             session.send("tools/list", request_id=2)
@@ -172,7 +177,7 @@ sys.exit(7 if "--stats" in argv else 0)
             self.assertFalse(result["isError"])
             text = result["content"][0]["text"]
             expected = {"ok": True, "argv": ["exec", f"--prompt-text={prompt}", "--", repo],
-                        "stdin": "", "snapshot": str(target)}
+                        "stdin": "", "snapshot": str(self.default_runtime)}
             self.assertEqual(text, json.dumps(expected) + "\n")
 
             large = "中" * 70_000
@@ -188,11 +193,10 @@ sys.exit(7 if "--stats" in argv else 0)
             self.assertEqual(json.loads(result["content"][0]["text"])["exit_code"], 7)
 
     def test_branch_work_and_review_convert_minimal_calls(self):
-        target = self.fake_runtime("a")
         repo = str(self.root)
         plan = str(self.root / "plan 'quoted'.md")
         args = {"repo": repo, "branch": "feat/delivery"}
-        with mcp_session(BRIDGE, {**self.env, "BBX_RUNTIME_BIN": str(target)}) as session:
+        with mcp_session(BRIDGE, self.runtime_env) as session:
             for subcommand, extra, options in (
                 ("branch", {"plan": plan, "gate": "make check", "reset": True},
                  [f"--plan={plan}", "--gate=make check", "--reset"]),
@@ -207,13 +211,12 @@ sys.exit(7 if "--stats" in argv else 0)
                 self.assertEqual(receipt["stdin"], "")
 
     def test_work_forwards_batch_protect_with_slices(self):
-        target = self.fake_runtime("a")
         slices = [
             {"slice_id": "flat", "intent": "A", "scope": {"allowed": ["a/**"]}},
             {"slice_id": "inherited", "scope": {"allowed": ["b/**"]}},
         ]
         protect = ["README.md", "docs/**"]
-        with mcp_session(BRIDGE, {**self.env, "BBX_RUNTIME_BIN": str(target)}) as session:
+        with mcp_session(BRIDGE, self.runtime_env) as session:
             session.call("bbx_work", repo=str(self.root), branch="feat/batch", slices=slices, protect=protect)
             result = session.receive()["result"]
             self.assertFalse(result["isError"], result)
@@ -223,9 +226,8 @@ sys.exit(7 if "--stats" in argv else 0)
             self.assertEqual(json.loads(options["--protect"]), protect)
 
     def test_overlapping_calls_succeed_with_distinct_typed_ids(self):
-        target = self.fake_runtime("a")
         calls = [(1, "hold-int"), (1.0, "hold-float"), ("1", "hold-string")]
-        with mcp_session(BRIDGE, {**self.env, "BBX_RUNTIME_BIN": str(target)}) as session:
+        with mcp_session(BRIDGE, self.runtime_env) as session:
             for request_id, prompt in calls:
                 session.call("bbx_exec", request_id, repo=str(self.root), prompt_text=prompt)
             for _, prompt in calls:
@@ -243,8 +245,7 @@ sys.exit(7 if "--stats" in argv else 0)
                 self.assertIn(f"--prompt-text={prompt}", payload["argv"])
 
     def test_duplicate_active_id_is_rejected_and_can_be_reused(self):
-        target = self.fake_runtime("a")
-        with mcp_session(BRIDGE, {**self.env, "BBX_RUNTIME_BIN": str(target)}) as session:
+        with mcp_session(BRIDGE, self.runtime_env) as session:
             session.call("bbx_exec", "same", repo=str(self.root), prompt_text="hold-original")
             self.wait_for_pid("hold-original.pid")
 
@@ -265,9 +266,7 @@ sys.exit(7 if "--stats" in argv else 0)
             self.assertFalse(reused["result"]["isError"])
 
     def test_ping_and_targeted_cancellation_during_overlapping_calls(self):
-        target = self.fake_runtime("a")
-        env = {**self.env, "BBX_RUNTIME_BIN": str(target)}
-        with mcp_session(BRIDGE, env) as session:
+        with mcp_session(BRIDGE, self.runtime_env) as session:
             session.call("bbx_exec", 1, repo=str(self.root), prompt_text="hold-other")
             session.call("bbx_exec", 1.0, repo=str(self.root), prompt_text="long")
             self.wait_for_pid("hold-other.pid")
@@ -292,9 +291,8 @@ sys.exit(7 if "--stats" in argv else 0)
             self.assertFalse(other["result"]["isError"])
 
     def test_stdin_eof_cancels_all_active_calls_and_terminates_process_groups(self):
-        target = self.fake_runtime("a")
         calls = {1: "long-stubborn-one", 2: "long-stubborn-two"}
-        with mcp_session(BRIDGE, {**self.env, "BBX_RUNTIME_BIN": str(target)}) as session:
+        with mcp_session(BRIDGE, self.runtime_env) as session:
             for request_id, prompt in calls.items():
                 session.call("bbx_exec", request_id, repo=str(self.root), prompt_text=prompt)
             pids = {prompt: self.wait_for_processes(prompt) for prompt in calls.values()}
@@ -308,7 +306,6 @@ sys.exit(7 if "--stats" in argv else 0)
                 self.assert_processes_stopped(pids[prompt], prompt)
 
     def test_expired_call_terminates_child_and_releases_slot(self):
-        target = self.fake_runtime("a")
         expire = self.root / "expire"
         entry = self.root / "short_timeout.py"
         entry.write_text(
@@ -321,7 +318,7 @@ sys.exit(7 if "--stats" in argv else 0)
             "raise SystemExit(bbx_mcp.main())\n",
             encoding="utf-8",
         )
-        with mcp_session(entry, {**self.env, "BBX_RUNTIME_BIN": str(target)}) as session:
+        with mcp_session(entry, self.runtime_env) as session:
             session.call("bbx_exec", repo=str(self.root), prompt_text="long")
             pid = self.wait_for_processes("long")
             expire.touch()
@@ -333,11 +330,10 @@ sys.exit(7 if "--stats" in argv else 0)
             self.assertFalse(session.receive()["result"]["isError"])
 
     def test_batch_frames_follow_negotiated_protocol(self):
-        target = self.fake_runtime("a")
         notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
         ping = {"jsonrpc": "2.0", "id": 2, "method": "ping"}
         listing = {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}
-        with mcp_session(BRIDGE, {**self.env, "BBX_RUNTIME_BIN": str(target)}) as session:
+        with mcp_session(BRIDGE, self.runtime_env) as session:
             def send_batch(items):
                 session.proc.stdin.write(json.dumps(items) + "\n")
                 session.proc.stdin.flush()
@@ -421,9 +417,11 @@ sys.exit(7 if "--stats" in argv else 0)
     def test_hot_swap_checks_new_contract_and_recovers_after_rollback(self):
         env = self.env.copy()
         env.pop("BBX_RUNTIME_BIN", None)
-        initial = self.fake_runtime("a")
-        incompatible = self.fake_runtime("b", version="different")
-        compatible = self.fake_runtime("c")
+        template = self.default_runtime.parents[2]
+        initial_snapshot = shutil.copytree(template, self.releases / template.name)
+        initial = initial_snapshot / self.default_runtime.relative_to(template)
+        incompatible = self.fake_runtime(self.releases, "b", version="different")
+        compatible = self.fake_runtime(self.releases, "c")
         self.use_snapshot(initial)
         entry = initial.parents[1] / "assembly" / "bbx_mcp.py"
         entry.parent.mkdir()
@@ -453,9 +451,7 @@ sys.exit(7 if "--stats" in argv else 0)
             self.assertTrue(session.receive()["result"]["isError"])
 
     def test_output_capture_is_bounded_for_both_streams(self):
-        target = self.fake_runtime("a")
-        env = {**self.env, "BBX_RUNTIME_BIN": str(target)}
-        with mcp_session(BRIDGE, env) as session:
+        with mcp_session(BRIDGE, self.runtime_env) as session:
             session.call("bbx_exec", repo=str(self.root), prompt_text="huge")
             result = session.receive()["result"]
             self.assertTrue(result["isError"])

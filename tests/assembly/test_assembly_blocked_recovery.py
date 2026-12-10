@@ -7,19 +7,17 @@ from pathlib import Path
 from shlex import join
 from unittest.mock import patch
 
-from assembly.build_release import validate_release_snapshot
-from assembly.container import build_runtime
 from boxes.fact_ledger import FactLedger
 from tests.assembly import _assembly_test_base
-from tests.assembly.fixtures import git, init_repo
+from tests.assembly.fixtures import git
 
 
 class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
     def test_snapshot_blocked_slice_recovery_and_pre_tool_guard(self) -> None:
         self.enterContext(patch.dict("os.environ", self._env()))
-        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        rt = self.runtime
         repo = self.tmp / "blocked"
-        start = init_repo(repo, {".gitignore": "node_modules/\ndist/\n"})
+        start = self.init_repo(repo, {".gitignore": "node_modules/\ndist/\n"})
         branch, run_id, slice_id = "feat/blocked", "blocked", "s1"
         target = "ready.txt"
         work = self._local_bbx(
@@ -64,14 +62,12 @@ class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
             (squad_lead, "run_command", {"commandLine": join([*cli, *reverify_args])}, "allow"),
         ):
             with self.subTest(tool=tool, args=args):
-                code, out = self._local_hook(rt, "PreToolUse", json.dumps({
+                decision = self._pre_tool_decision(rt, {
                     "cwd": str(repo),
                     "workspace": str(repo),
                     "lastUserInput": user_input,
                     "toolCall": {"name": tool, "args": args},
-                }))
-                self.assertEqual(code, 0, out)
-                decision = json.loads(out)
+                })
                 self.assertEqual(decision["decision"], expected, decision)
                 if expected == "deny":
                     self.assertIn("slice worktrees are read-only", decision["reason"])
@@ -104,4 +100,3 @@ class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
 
         rows, _ = ledger.read_outbound_allowlist_batch(since_cursor=cursor)
         self.assertEqual([row for row in rows if row["component"] == "codex_runner"], [])
-        validate_release_snapshot(self.snap_a)

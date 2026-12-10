@@ -10,7 +10,6 @@ import sys
 import textwrap
 from unittest.mock import patch
 
-from assembly.container import build_runtime
 from boxes.fact_ledger import FactLedger
 from contracts.cli_contract import CLI_CONTRACT_VERSION
 from tests.assembly import _assembly_test_base
@@ -22,7 +21,7 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         repo = self.tmp / "post"
         self.init_repo(repo)
         self.enterContext(patch.dict(os.environ, self._env()))
-        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        rt = self.runtime
         work = self._local_bbx(
             rt, "work", str(repo), "--branch", "feat/probe", "--intent", "SLICE_TARGET=done.txt",
             "--verify-cmd", "test -s done.txt",
@@ -82,7 +81,7 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(stop_code, 0)
         self.assertEqual(stop_out, "")
 
-        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        rt = self.runtime
         # 2. Untrusted session (missing transcript & user input) -> deny edit_file & run_command
         for tool_name, args in (
             ("edit_file", {"path": str(self.tmp / "a.txt")}),
@@ -148,13 +147,12 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
 
         for tool_name, args, decision, action in tools:
             with self.subTest(tool=tool_name, args=args):
-                code, out = self._local_hook(rt, "PreToolUse", json.dumps({
+                reply = self._pre_tool_decision(rt, {
                     "cwd": str(repo),
                     "lastUserInput": "Proceed",
                     "toolCall": {"name": tool_name, "args": args},
-                }))
-                self.assertEqual(code, 0)
-                self.assertEqual(json.loads(out)["decision"], decision)
+                })
+                self.assertEqual(reply["decision"], decision)
                 rows, cursor = ledger.read_outbound_allowlist_batch(since_cursor=cursor)
                 self.assertEqual([row["action"] for row in rows], [action] if action else [])
 
@@ -200,7 +198,7 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
             Command output:
             {json.dumps(exec_res)}
         """)
-        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        rt = self.runtime
         self._local_hook(
             rt, "PostToolUse",
             json.dumps({

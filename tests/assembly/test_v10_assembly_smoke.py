@@ -2,14 +2,9 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stdout
-from io import StringIO
-import json
 from pathlib import Path
 from unittest.mock import patch
 
-from assembly.bbx_cli import main as bbx_main
-from assembly.container import build_runtime
 from boxes.fact_ledger import FactLedger
 from boxes.worktree_occ import _git
 from contracts.runner_contract import TurnRequest, TurnResult
@@ -70,7 +65,7 @@ class AssemblySmokeTests(_assembly_test_base.AssemblyTestBase):
     def test_exec_receipt_flags_readonly_head_drift_and_keeps_cow_pinned(self) -> None:
         repo = self.tmp / "drift"
         self.init_repo(repo)
-        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        rt = self.runtime
 
         def advance_during_turn(request: TurnRequest) -> TurnResult:
             git(repo, "commit", "--allow-empty", "-m", "Concurrent change")
@@ -80,11 +75,7 @@ class AssemblySmokeTests(_assembly_test_base.AssemblyTestBase):
             with self.subTest(sandbox=sandbox):
                 before = _git.head(repo)
                 with patch.object(rt.runner, "run_turn", side_effect=advance_during_turn):
-                    with redirect_stdout(StringIO()) as stdout:
-                        code = bbx_main(["exec", str(repo), "--prompt-text", "Review", "--sandbox", sandbox],
-                                        container=rt)
-                receipt = json.loads(stdout.getvalue())
-                self.assertEqual(code, 0, receipt)
+                    receipt = self._local_bbx(rt, "exec", str(repo), "--prompt-text", "Review", "--sandbox", sandbox)
                 after = _git.head(repo)
                 self.assertNotEqual(after, before)
                 if sandbox == "readonly":

@@ -26,6 +26,7 @@ from contracts.cli_contract import (
     validate_bbx_subcommand_options,
 )
 from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, TurnResult
+from tests._git_fixtures import git, init_repo
 
 ROOT = Path(__file__).resolve().parents[2]
 CONDUCTOR = ROOT / "boxes/conductor"
@@ -46,12 +47,6 @@ def _snapshot(root):
 def _write_records(path, *records, tail=""):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(json.dumps(row) + "\n" for row in records) + tail, encoding="utf-8")
-
-
-def _git(repo, *args):
-    return subprocess.run(
-        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True, timeout=10,
-    ).stdout.strip()
 
 
 class ConductorTests(unittest.TestCase):
@@ -255,7 +250,6 @@ class ConductorTests(unittest.TestCase):
     def test_worker_and_review_envelopes_reference_each_primary_source_once(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         repo = root / "repo"
-        repo.mkdir()
         home = root / "home"
         session = home / ".gemini/antigravity/brain/example"
         session.mkdir(parents=True)
@@ -263,13 +257,7 @@ class ConductorTests(unittest.TestCase):
         plan = session / "plan.md"
         objective = "Deliver feature.txt with proof of verification."
         plan.write_text(objective, encoding="utf-8")
-        (repo / "AGENTS.md").write_text("Repository rules belong in this file.\n", encoding="utf-8")
-        _git(repo, "init", "-q", "-b", "main")
-        _git(repo, "config", "user.name", "Contract")
-        _git(repo, "config", "user.email", "contract@example.invalid")
-        _git(repo, "add", "AGENTS.md")
-        _git(repo, "commit", "-qm", "Base")
-        base = _git(repo, "rev-parse", "HEAD")
+        base = init_repo(repo, {"AGENTS.md": "Repository rules belong in this file.\n"})
         runtime = build_runtime(config_dir=root / "cfg", log_dir=root / "log")
         args = (str(repo), "--branch", "feat/example")
         gate = "test -s feature.txt"
@@ -316,8 +304,8 @@ class ConductorTests(unittest.TestCase):
             self.assertEqual(envelope["gate"], gate)
             self.assertEqual(envelope["gate_verified"], {"ok": True, "command": gate, "exit_code": 0})
             self.assertEqual(envelope["protect"], ["AGENTS.md"])
-            self.assertEqual(envelope["head_sha"], _git(cwd, "rev-parse", "HEAD"))
-            self.assertEqual(envelope["main_base_sha"], _git(cwd, "rev-parse", "refs/heads/main"))
+            self.assertEqual(envelope["head_sha"], git(cwd, "rev-parse", "HEAD").stdout.strip())
+            self.assertEqual(envelope["main_base_sha"], git(cwd, "rev-parse", "refs/heads/main").stdout.strip())
             self.assertEqual(request.instructions.count(str(session)), 1)
             self.assertTrue(request.instructions.endswith(self._read("prompts/CODE_REVIEW_PROMPT.md")))
             self.assertEqual(request.output_schema, json.loads(self._read(f"prompts/{REVIEW_SCHEMA}")))
@@ -368,11 +356,8 @@ class ObserverTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             repo, linked, logs = root / "repo", root / "linked", root / "logs"
-            repo.mkdir()
-            _git(repo, "init", "-q")
-            _git(repo, "-c", "user.name=Contract", "-c", "user.email=contract@example.invalid",
-                 "commit", "--allow-empty", "-qm", "fixture")
-            _git(repo, "worktree", "add", "-q", "--detach", str(linked))
+            init_repo(repo)
+            git(repo, "worktree", "add", "-q", "--detach", str(linked))
             bbx = repo / ".git/bbx"
             _write_records(bbx / "runs" / "demo.jsonl",
                            {"type": "run_created", "target_ref": "refs/heads/feat/demo", "ts": "2026-01-01"},

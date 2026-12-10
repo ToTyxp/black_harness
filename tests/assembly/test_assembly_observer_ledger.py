@@ -9,7 +9,6 @@ import sys
 import tomllib
 from unittest.mock import patch
 
-from assembly.container import build_runtime
 from boxes.observer_ui.sidecars.bbx_observer.ro_query import query
 from contracts.worktree_contract import RUN_LOCKS_SUBDIR
 from tests.assembly import _assembly_test_base
@@ -19,18 +18,17 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
     def setUp(self) -> None:
         super().setUp()
         self.enterContext(patch.dict(os.environ, self._env()))
-        self.rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
 
     def test_readonly_observer_ledger_end_to_end(self) -> None:
         repo = self.tmp / "observer-ledger"
         self.init_repo(repo)
         run_id, branch = "observer-run", "feat/observer"
         work = self._local_bbx(
-            self.rt, "work", str(repo), "--branch", branch, "--run-id", run_id,
+            self.runtime, "work", str(repo), "--branch", branch, "--run-id", run_id,
             "--intent", "SLICE_TARGET=done.txt", "--verify-cmd", "test -s done.txt",
         )
         verified_sha = work["head_sha"]
-        merged = self._local_bbx(self.rt, "merge-main", str(repo), branch, verified_sha)
+        merged = self._local_bbx(self.runtime, "merge-main", str(repo), branch, verified_sha)
 
         def ledger_state() -> dict:
             return {
@@ -61,7 +59,7 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
     def test_hook_identity_config_and_observer_regressions(self) -> None:
         # ISSUE-2 & ISSUE-12: Malformed non-string identity field fails closed; normal abstain tool returns 'allow'
         _, bad_id_out = self._local_hook(
-            self.rt, "PreToolUse",
+            self.runtime, "PreToolUse",
             json.dumps({
                 "cwd": str(self.tmp),
                 "lastUserInput": {"unexpected": "dict"},
@@ -72,7 +70,7 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
         self.assertIn("HOOK_FAIL_CLOSED", json.loads(bad_id_out)["reason"])
 
         _, abstain_out = self._local_hook(
-            self.rt, "PreToolUse",
+            self.runtime, "PreToolUse",
             json.dumps({
                 "cwd": str(self.tmp),
                 "lastUserInput": "Hello coordinator",
@@ -86,7 +84,7 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
         self.init_repo(repo)
         prompt_md = self.tmp / "p.md"
         prompt_md.write_text("Check config", encoding="utf-8")
-        self._local_bbx(self.rt, "exec", str(repo), "--sandbox", "readonly", "--prompt", str(prompt_md))
+        self._local_bbx(self.runtime, "exec", str(repo), "--sandbox", "readonly", "--prompt", str(prompt_md))
         cfg_toml = tomllib.loads((self.cfg_dir / "codex-home" / "config.toml").read_text(encoding="utf-8"))
         self.assertEqual(cfg_toml["default_permissions"], "bbx_readonly")
         self.assertIn("bbx_readonly", cfg_toml["permissions"])
@@ -102,7 +100,7 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
         run_dir = repo / ".git" / "bbx" / RUN_LOCKS_SUBDIR
         for mtime, rid in enumerate(("a-old", "z-new"), start=1):
             self._local_bbx(
-                self.rt,
+                self.runtime,
                 "work",
                 str(repo),
                 "--branch",
@@ -122,12 +120,12 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
 
         # ISSUE-10 & ISSUE-11:
         # (a) When worker succeeds (SLICE_TARGET) and verify_cmd fails ('false'), PostToolUse is NOT deduplicated away!
-        self.rt.occ.batch_init(
+        self.runtime.occ.batch_init(
             repo, branch="feat/vfail", goal="vfail", run_id="vfail-run",
             slices=[{"slice_id": "s1", "intent": "SLICE_TARGET=a/f.py",
                      "scope": {"allowed": ["a/**"]}, "verify_cmd": "false"}],
         )
-        res_run = self._local_bbx(self.rt, "run", str(repo), "vfail-run", "s1", "--auto-stage", expected_code=1)
+        res_run = self._local_bbx(self.runtime, "run", str(repo), "vfail-run", "s1", "--auto-stage", expected_code=1)
         self.assertFalse(res_run["ok"])
         self.assertNotIn("preflight_event_id", res_run)
 

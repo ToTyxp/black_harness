@@ -8,22 +8,20 @@ from shlex import join
 from stat import S_IMODE
 from unittest.mock import patch
 
-from assembly.build_release import validate_release_snapshot
-from assembly.container import build_runtime
 from boxes.fact_ledger import FactLedger
 from tests.assembly import _assembly_test_base
-from tests.assembly.fixtures import SCORECARD_METRICS, SHARED_CONTENT, SHARED_FILE, git, init_repo
+from tests.assembly.fixtures import SCORECARD_METRICS, SHARED_CONTENT, SHARED_FILE, git
 
 
 class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
     def test_snapshot_batch_handoff_rebase_and_gc(self) -> None:
         self.enterContext(patch.dict("os.environ", self._env()))
-        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        rt = self.runtime
         hooks = self.snap_a / "bbx-runtime" / "hooks"
         for path in (hooks, hooks / "pre-commit", hooks / "commit-msg"):
             self.assertEqual(S_IMODE(path.stat().st_mode), 0o555)
         repo = self.tmp / "handoff"
-        init_repo(repo, {SHARED_FILE: SHARED_CONTENT})
+        self.init_repo(repo, {SHARED_FILE: SHARED_CONTENT})
         branch = "feat/handoff"
         run_id = "handoff"
         slices = [
@@ -92,4 +90,3 @@ class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(gc.get("warnings", []), [])
         self.assertEqual(set(map(Path, gc["removed_clones"])), workers)
         self.assertFalse(any(path.exists() for path in workers))
-        validate_release_snapshot(self.snap_a)

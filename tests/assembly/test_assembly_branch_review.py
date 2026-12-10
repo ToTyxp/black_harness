@@ -8,18 +8,17 @@ from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
 
-from assembly.container import build_runtime
 from contracts.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
 from tests.assembly.fake_codex_server import commit_file
-from tests.assembly.fixtures import git, init_repo
+from tests.assembly.fixtures import git
 
 
 class AssemblyBranchReviewTests(_assembly_test_base.AssemblyTestBase):
     def test_goal_only_batch_review_and_upsert_enforce_latest_protection(self) -> None:
         repo = self.tmp / "goal-only"
-        init_repo(repo, {"README.md": "original\n", "frozen.txt": "reserved\n"})
-        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        self.init_repo(repo, {"README.md": "original\n", "frozen.txt": "reserved\n"})
+        rt = self.runtime
         branch = "feat/batch-goal"
         args = (str(repo), "--branch", branch)
         goal = "Deliver the two batch outputs"
@@ -74,18 +73,17 @@ class AssemblyBranchReviewTests(_assembly_test_base.AssemblyTestBase):
             }}, "deny"),
         ):
             with self.subTest(tool=tool, operands=operands):
-                code, out = self._local_hook(rt, "PreToolUse", json.dumps({
+                decision = self._pre_tool_decision(rt, {
                     "cwd": updated["child_wt"], "lastUserInput": leader, "toolCall": {"name": tool, "args": operands},
-                }))
-                self.assertEqual(code, 0, out)
-                self.assertEqual(json.loads(out)["decision"], expected, out)
+                })
+                self.assertEqual(decision["decision"], expected, decision)
 
     def test_standalone_work_review_export_and_invalid_review_receipt(self) -> None:
         repo = self.tmp / "standalone"
         self.init_repo(repo)
         plan = self.tmp / "plan.md"
         plan.write_text("Deliver standalone.txt.\n", encoding="utf-8")
-        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        rt = self.runtime
         args = (str(repo), "--branch", "feat/standalone")
         gate = "test -s standalone.txt"
         self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
@@ -132,7 +130,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.AssemblyTestBase):
     def test_gate_failure_leaves_review_unrecorded(self) -> None:
         repo = self.tmp / "red-gate"
         main = self.init_repo(repo)
-        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        rt = self.runtime
         args = (str(repo), "--branch", "feat/red-gate")
         export = self.tmp / "review.json"
         self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
@@ -169,7 +167,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.AssemblyTestBase):
     def test_clean_sync_merge_skips_model_unless_review_inputs_change(self) -> None:
         repo = self.tmp / "sync-review"
         self.init_repo(repo)
-        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        rt = self.runtime
         args = (str(repo), "--branch", "feat/sync-review")
         gate = "git rev-parse --verify refs/heads/main && test -s feature.txt && touch build-output"
         self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
@@ -264,7 +262,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.AssemblyTestBase):
         self.init_repo(repo)
         plan = self.tmp / "delivery.md"
         plan.write_text("Deliver feature.txt.\n", encoding="utf-8")
-        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        rt = self.runtime
         args = (str(repo), "--branch", "feat/plan-review")
         registration = ("--plan", str(plan), "--gate", "test -s feature.txt")
         self.enterContext(patch("tempfile.tempdir", str(self.tmp)))

@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
-from assembly.container import build_runtime
 from boxes.worktree_occ import _git
 from tests.assembly import _assembly_test_base
 
@@ -13,7 +12,7 @@ from tests.assembly import _assembly_test_base
 class AssemblyRecoveryTests(_assembly_test_base.RuntimeTestBase):
     def test_work_dirty_delivery_and_reverify_pending_stage(self) -> None:
         self.enterContext(patch.dict("os.environ", self._env()))
-        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        rt = self.runtime
         repo = self.tmp / "recover"
         self.init_repo(repo)
         occ = rt.occ

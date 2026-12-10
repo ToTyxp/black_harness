@@ -11,10 +11,8 @@ import subprocess
 import textwrap
 
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
-from assembly.container import build_runtime
 from tests.assembly import _assembly_test_base
 from tests.assembly._assembly_test_base import REPO_ROOT
-from tests.assembly.fixtures import init_repo
 from vocab import BbxError
 
 
@@ -51,7 +49,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
                 self.assertIn(relative, raised.exception.message)
                 retired.unlink()
 
-        sha = init_repo(source, {"assembly/bbx_cli.py": "", "contracts/atlas_contract.py": ""})
+        sha = self.init_repo(source, {"assembly/bbx_cli.py": "", "contracts/atlas_contract.py": ""})
         with self.assertRaises(BbxError) as raised:
             build_release_snapshot(source, releases, sha, from_git=True)
         self.assertEqual(raised.exception.code, "LEGACY_POSTHOC_SOURCE")
@@ -201,7 +199,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             [item["spec"]["scope"]["protected"] for item in init_res["run"]["slices"].values()],
             [["local-a.md", "README.md"], ["local-b.md", "README.md"]],
         )
-        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        rt = self.runtime
         occ = rt.occ
         other_branch, other_run = "feat/other", "other-run"
         occ.batch_init(repo, branch=other_branch, goal="Other", run_id=other_run, slices=[{

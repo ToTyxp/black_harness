@@ -8,23 +8,22 @@ from pathlib import Path
 from stat import S_IMODE
 from unittest.mock import patch
 
-from assembly.container import build_runtime
 from boxes.worktree_occ import _git
 from contracts.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
 from tests.assembly.fake_codex_server import commit_file
-from tests.assembly.fixtures import git, init_repo
+from tests.assembly.fixtures import git
 
 
 class AssemblyBranchDeliveryTests(_assembly_test_base.RuntimeTestBase):
     def test_branch_plan_work_review_repair_sync_and_cleanup(self) -> None:
         repo = self.tmp / "delivery"
-        base = init_repo(repo, {"README.md": "original\n", "frozen.txt": "reserved\n"})
+        base = self.init_repo(repo, {"README.md": "original\n", "frozen.txt": "reserved\n"})
         session = self.home / ".gemini/antigravity/brain/delivery"
         session.mkdir(parents=True)
         plan = session / "plan.md"
         plan.write_text("Deliver feature.txt with a checked result.\n", encoding="utf-8")
-        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        rt = self.runtime
         args = (str(repo), "--branch", "feat/delivery")
         gate = "test -s feature.txt"
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}))
@@ -101,7 +100,7 @@ class AssemblyBranchDeliveryTests(_assembly_test_base.RuntimeTestBase):
     def test_exec_and_review_exports_cannot_replace_an_archived_report(self) -> None:
         repo = self.tmp / "archive"
         self.init_repo(repo)
-        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        rt = self.runtime
         branch_args = (str(repo), "--branch", "feat/archive")
         self._local_bbx(rt, "branch", *branch_args, "--goal", "Deliver", "--gate", "true")
         self.enterContext(patch("tempfile.tempdir", str(self.tmp)))

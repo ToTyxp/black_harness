@@ -6,18 +6,16 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-from assembly.container import build_runtime
 from contracts.runner_contract import TurnResult
 from tests.assembly import _assembly_test_base
 from tests.assembly.fake_codex_server import commit_file
-from tests.assembly.fixtures import init_repo
 
 
 class AssemblyBranchProtectionTests(_assembly_test_base.RuntimeTestBase):
     def test_old_batches_land_by_actual_changes_after_protection_upsert(self) -> None:
         repo = self.tmp / "upsert"
-        init_repo(repo, {"README.md": "locked\n", "held.txt": "held\n", "frozen.txt": "reserved\n"})
-        rt = build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
+        self.init_repo(repo, {"README.md": "locked\n", "held.txt": "held\n", "frozen.txt": "reserved\n"})
+        rt = self.runtime
         branch = "feat/upsert"
         branch_args = ("branch", str(repo), "--branch", branch, "--goal", "Deliver", "--gate", "true")
         self._local_bbx(rt, *branch_args, "--protect", "held.txt")
@@ -47,12 +45,10 @@ class AssemblyBranchProtectionTests(_assembly_test_base.RuntimeTestBase):
         login = f"[SUBAGENT_LOCK role=squad_lead branch={branch} repo={repo} protect=README.md]"
 
         def decision(tool, **args):
-            code, out = self._local_hook(rt, "PreToolUse", json.dumps({
+            return self._pre_tool_decision(rt, {
                 "cwd": str(child), "lastUserInput": login,
                 "toolCall": {"name": tool, "args": {"repo": str(repo), **args}},
-            }))
-            self.assertEqual(code, 0, out)
-            return json.loads(out)["decision"]
+            })["decision"]
 
         for run_id in ("safe", "blocked"):
             self.assertEqual(decision("bbx_status", run_id=run_id), "allow")
