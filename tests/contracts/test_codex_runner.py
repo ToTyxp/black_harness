@@ -28,7 +28,7 @@ from boxes.codex_runner.wire import PoolProtocolError, encode, read_state
 from boxes.worktree_occ import WorktreeOccEngine
 from contracts.guard_contract import RpcApprovalDecision
 from contracts.runner_contract import PoolLiveSnapshot, TurnRequest, WORKER_RECEIPT_SCHEMA
-from tests._fake_codex_core import FakeCodex
+from tests.assembly.fake_codex_server import FakeCodex
 from tests.contracts._codex_runner_test_base import APPROVALS, CUSTOM_SCHEMA, LiveRunnerTestBase
 from tests.contracts._occ_test_base import OccTestBase
 

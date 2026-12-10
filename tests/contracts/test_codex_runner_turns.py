@@ -1,4 +1,4 @@
-"""Runner approvals, cancellation, and turn telemetry contracts."""
+"""Runner settings, approvals, cancellation, and turn telemetry contracts."""
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -11,6 +11,15 @@ from tests.contracts._codex_runner_test_base import APPROVALS, LiveRunnerTestBas
 
 class RunnerTurnTests(LiveRunnerTestBase):
     subprocess_app_server = False
+
+    def test_thread_settings_update_overrides_resolved_model_and_tier(self) -> None:
+        result = self.runner.run_turn(replace(
+            self.request, prompt="Update thread settings", model="initial-model", service_tier="default",
+        ))
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.metrics["model"], "updated-model")
+        self.assertEqual(result.metrics["requested_tier"], "default")
+        self.assertEqual(result.metrics["resolved_tier"], "fast")
 
     def test_multi_agent_toggle_is_forwarded_for_each_sandbox(self) -> None:
         for sandbox, enabled in (("readonly", True), ("readonly", False), ("cow", True), ("cow", False), ("worktree", True)):

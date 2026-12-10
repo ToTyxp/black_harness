@@ -25,7 +25,7 @@ from boxes.codex_runner.daemon import Pool, SessionHandler
 from boxes.codex_runner.transport import control, new_socket_path, remove_socket
 from boxes.codex_runner.wire import MESSAGE_LIMIT, encode
 from contracts.runner_contract import TurnRequest
-from tests._fake_codex_core import FakeCodex
+from tests.assembly.fake_codex_server import FakeCodex
 
 
 APPROVALS = (
@@ -121,6 +121,8 @@ class ContractFakeCodex(FakeCodex):
             assert self.stdio
             time.sleep(0.35)
         self.send(id=request_id, result={"turn": {"id": turn}})
+        if prompt == "Update thread settings":
+            self.notice("thread/settings/updated", threadId=sid, model="  updated-model  ", serviceTier="priority")
         if prompt == "Fail completed ultrafast" and params.get("serviceTier") == "ultrafast":
             self.notice("turn/completed", threadId=sid, turn={
                 "id": turn, "status": "failed",
@@ -472,7 +474,7 @@ class LiveRunnerTestBase(unittest.TestCase):
             "import sys\n"
             "sys.dont_write_bytecode = True\n"
             f"sys.path.insert(0, {str(repo)!r})\n"
-            "from tests._fake_codex_core import serve_stdio\n"
+            "from tests.assembly.fake_codex_server import serve_stdio\n"
             f"from {module} import {server.__name__}\n"
             f"serve_stdio({server.__name__}, *{args!r})\n",
             encoding="utf-8",
