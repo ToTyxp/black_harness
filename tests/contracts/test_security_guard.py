@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -1041,12 +1042,15 @@ class CoordinatorGitTests(_SecurityGuardTestCase):
         repo_q = shlex.quote(str(self.repo))
         for command, cwd in (
             ("git merge --ff-only feat/r1-cleanroom", feat_wt),
-            ("git merge feat/r1-cleanroom", feat_wt),
-            ("git merge --no-edit --no-ff --no-commit --stat feat/r1-cleanroom", feat_wt),
+            ("git merge --no-edit --no-ff --stat feat/r1-cleanroom", feat_wt),
+            ("git merge --no-ff --commit --no-commit feat/r1-cleanroom", feat_wt),
+            ("git merge --no-ff --ff-only feat/r1-cleanroom", feat_wt),
             ("git merge --ff --commit --no-edit -m 'sync tree' feat/r1-cleanroom", feat_wt),
+            ("git merge -m'sync tree' feat/r1-cleanroom", feat_wt),
             ("git merge --message='sync tree' feat/r1-cleanroom", feat_wt),
             ("git merge --abort", feat_wt),
-            ("git merge --continue", feat_wt),
+            ("env GIT_EDITOR=: git merge --continue", feat_wt),
+            (f"env GIT_EDITOR=: git -C {feat_q} merge --continue", self.repo),
             ("git merge --quit", feat_wt),
             (f"git -C {child_q} merge --ff-only feat/liaozhai", feat_wt),
             (f"git -C {child_q} merge --ff-only feat/liaozhai", self.repo),
@@ -1072,8 +1076,21 @@ class CoordinatorGitTests(_SecurityGuardTestCase):
             ("git merge --ff-only feat/liaozhai", release_wt),
             ("git merge --ff-only feat/liaozhai", detached_wt),
             ("git merge --ff-only feat/liaozhai", self.wt),
+            ("git merge feat/r1-cleanroom", feat_wt),
+            ("git merge --no-ff feat/r1-cleanroom", feat_wt),
+            ("git merge --ff-only --ff feat/r1-cleanroom", feat_wt),
+            ("git merge --ff-only --no-ff feat/r1-cleanroom", feat_wt),
+            ("git merge --no-commit --commit feat/r1-cleanroom", feat_wt),
+            ("git merge -- --no-edit", feat_wt),
             ("git merge --edit feat/r1-cleanroom", feat_wt),
             ("git merge --no-edit --edit feat/r1-cleanroom", feat_wt),
+            ("git merge --continue", feat_wt),
+            ("git merge --no-edit --continue", feat_wt),
+            ("env GIT_EDITOR=: git merge --continue", self.repo),
+            ("env GIT_EDITOR=: git merge --continue feat/r1-cleanroom", feat_wt),
+            ("env GIT_EDITOR=: GIT_EDITOR=vi git merge --continue", feat_wt),
+            ("env GIT_EDITOR=vi git merge --continue", feat_wt),
+            ("env GIT_EDITOR=: git -c core.hooksPath=/tmp/hooks merge --continue", feat_wt),
             ("git merge --continue feat/r1-cleanroom", feat_wt),
             ("git merge --abort --continue", feat_wt),
             ("git merge feat/r1-cleanroom --message", feat_wt),
@@ -1091,7 +1108,7 @@ class CoordinatorGitTests(_SecurityGuardTestCase):
             ("git switch main && sh -c 'git merge --ff-only feat/r1-cleanroom'", feat_wt),
             ("sh -c 'git switch main' && git merge --ff-only feat/r1-cleanroom", feat_wt),
             ("git merge --ff-only feat/r1-cleanroom; git switch main", feat_wt),
-            ("git config --add -- branch.feat/liaozhai.mergeOptions --edit && git merge feat/r1-cleanroom", feat_wt),
+            ("git config --add -- branch.feat/liaozhai.mergeOptions --edit && git merge --no-edit feat/r1-cleanroom", feat_wt),
         ):
             with self.subTest(force_ask=command, cwd=cwd.name):
                 verdict = self.host(command=command, cwd=cwd)
@@ -1101,6 +1118,28 @@ class CoordinatorGitTests(_SecurityGuardTestCase):
         self.assertEqual(
             self.host(command="git merge --ff-only feat/liaozhai", login=self.lock, cwd=self.child).action, "deny",
         )
+
+    def test_coordinator_controlled_continue_commits_without_running_editor(self):
+        init_repo(self.repo)
+        git(self.repo, "config", "--unset", "core.hooksPath")
+        git(self.repo, "worktree", "add", "-b", "feat/topic", str(self.child))
+        git(self.repo, "commit", "--allow-empty", "-m", "Advance main")
+        git(self.child, "commit", "--allow-empty", "-m", "Advance topic")
+        git(self.child, "merge", "--no-commit", "main")
+        command = "env GIT_EDITOR=: git merge --continue"
+        hook = self.repo / ".git/hooks/pre-commit"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o700)
+        self.assertEqual(self.host(command=command, cwd=self.child).action, "force_ask")
+        hook.unlink()
+
+        with patch.dict(os.environ, {"GIT_EDITOR": "false"}):
+            self.assertEqual(self.host(command="git merge --continue", cwd=self.child).action, "force_ask")
+            self.assertIn("editor", git(self.child, "merge", "--continue", check=False).stderr)
+            self.assertEqual(self.host(command=command, cwd=self.child).action, "abstain")
+            subprocess.run(shlex.split(command), cwd=self.child, check=True, capture_output=True, timeout=5)
+        self.assertEqual(len(git(self.child, "rev-list", "--parents", "-n", "1", "HEAD").stdout.split()), 3)
 
     def test_coordinator_feature_merge_checks_effective_options_and_linked_worktree_hooks(self):
         init_repo(self.repo)

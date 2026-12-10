@@ -54,7 +54,7 @@ _SAFE_MERGE_FLAGS = frozenset({
     "--ff-only", "--no-ff", "--ff", "--no-edit", "--commit", "--no-commit", "--stat", "--no-stat",
     "-n", "-q", "--quiet", "-v", "--verbose", "--progress", "--no-progress",
 })
-_MERGE_STATE_FLAGS = frozenset({"--abort", "--continue", "--quit"})
+_NON_EDITING_MERGE_STATE_FLAGS = frozenset({"--abort", "--quit"})
 _MERGE_HOOKS = ("pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-merge")
 _COMMIT_HOOKS = ("pre-commit", "post-commit")
 _OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
@@ -260,10 +260,13 @@ def _has_safe_merge_options(git_options: tuple[str, ...]) -> bool:
 
 
 def _has_safe_merge_args(git_args: tuple[str, ...]) -> bool:
-    if len(git_args) == 1 and git_args[0] in _MERGE_STATE_FLAGS:
+    if len(git_args) == 1 and git_args[0] in _NON_EDITING_MERGE_STATE_FLAGS:
         return True
     positionals = 0
     end_of_options = False
+    ff_only = False
+    no_commit = False
+    no_edit = False
     words = iter(git_args)
     for arg in words:
         if not end_of_options and arg in ("--", "--end-of-options"):
@@ -273,15 +276,23 @@ def _has_safe_merge_args(git_args: tuple[str, ...]) -> bool:
             if arg in ("-m", "--message"):
                 if next(words, None) is None:
                     return False
+                no_edit = True
             elif arg.startswith("--message=") or arg.startswith("-m"):
-                continue
+                no_edit = True
             elif arg not in _SAFE_MERGE_FLAGS:
                 return False
+            elif arg in ("--ff-only", "--ff", "--no-ff"):
+                ff_only = arg == "--ff-only"
+            elif arg in ("--no-commit", "--commit"):
+                no_commit = arg == "--no-commit"
+            elif arg == "--no-edit":
+                no_edit = True
         else:
             if not arg:
                 return False
             positionals += 1
-    return positionals == 1
+    # Git skips auto-edit for an explicit message or when no merge commit is created.
+    return positionals == 1 and (ff_only or no_commit or no_edit)
 
 
 def _git_merge_config_is_safe(
@@ -312,12 +323,17 @@ def _is_safe_feature_merge(
     if head_uncertain or git_subcommand != "merge" or not segment.literal or segment.assignments:
         return False
     prefix = segment.words[:len(segment.words) - len(words)]
-    if any(
+    continuing = git_args == ("--continue",)
+    if continuing:
+        # Git delegates to commit, where GIT_EDITOR=: skips the editor entirely.
+        if prefix != ("env", "GIT_EDITOR=:") or words[0] != "git":
+            return False
+    elif not _has_safe_merge_args(git_args) or any(
         "GIT_" in word or word == "--split-string" or word.startswith(("-S", "--split-string="))
         for word in prefix
     ):
         return False
-    if not _has_safe_merge_options(git_options) or not _has_safe_merge_args(git_args):
+    if not _has_safe_merge_options(git_options):
         return False
     try:
         ref, = _git_paths(git_cwd, "symbolic-ref", "--quiet", "HEAD")
@@ -325,7 +341,7 @@ def _is_safe_feature_merge(
         return (
             ref.startswith(_FEATURE_BRANCH_PREFIX) and len(ref) > len(_FEATURE_BRANCH_PREFIX)
             and _git_paths(git_cwd, "rev-parse", "--is-inside-work-tree") == ("true\n",)
-            and _git_merge_config_is_safe(git_cwd, ref, continuing=git_args == ("--continue",))
+            and _git_merge_config_is_safe(git_cwd, ref, continuing=continuing)
         )
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return False

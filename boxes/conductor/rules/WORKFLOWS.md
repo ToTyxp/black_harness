@@ -74,6 +74,8 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 
 队长交卷前用只读 Git 确认 `child_wt` 干净，且 `reviewed_sha == verified_sha` 等于分支 HEAD。主控顺次预检快进条件，用 `bbx_merge_branch` 将子分支合回冻结的父分支，无需人工确认。分叉时让原队长在 `child_wt` 执行 `git merge --no-edit <base>` 并用 `bbx_review` 复验。`<base>` 取快照 `base_ref` 对应的短分支名。上游触及 `protect` 文件时交主控处理。
 
+主控在已检出 `feat/*` 的工作树执行原生 Git 合并时，用 `git merge --no-edit <ref>` 显式禁用编辑器。通过守卫配置检查后，显式提交消息、最终生效的 `--ff-only` 或 `--no-commit` 也可免确认。解决冲突并暂存后，用 `env GIT_EDITOR=: git merge --continue` 继续合并，直接执行 `git merge --continue` 会触发确认。
+
 干活审代码，汇总只跑总测试。写代码的子分支或树干在合流前走完整审查。纯汇总树干仍用 `bbx_review(repo, branch)`，运行时确认已审子分支的合流链覆盖整支差异、实跑冻结总 `gate`，满足条件时返回 `skipped_llm: true`。两种合入都支持封存或用 `--cleanup` 清理，重建同名分支轮换 `instance_id`。
 
 需要将树干合回主干时，先在同回合正文按下方模板呈报五项 PR 审阅摘要，再用 `bbx_merge_main` 提交完整 `verified_sha` 触发 `force_ask` 确认。 子分支只能走 `bbx_merge_branch`。
