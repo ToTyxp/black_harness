@@ -110,6 +110,35 @@ class OccMergeCleanupExam(OccTestBase):
         self.assertFalse(child.exists())
         self.assertIsNone(_delivery.load_branch_snapshot(state, third.target_ref))
 
+    def test_registered_branches_sharing_a_verified_sha_have_independent_receipts(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        first = engine.child_create(self.repo, "delivery")
+        command(first.child_wt, "commit", "--allow-empty", "-m", "Shared delivery")
+        verified = _git.head(first.child_wt)
+        command(self.repo, "branch", "feat/parallel", verified)
+        second = engine.child_create(self.repo, "parallel")
+        for child in (first, second):
+            with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
+                engine.merge_main(self.repo, child.branch, verified, cleanup=True)
+        state = self.repo_state
+        records = state.subdir("merges")
+        self.assertEqual(len(list(records.glob(".*.pending"))), 2)
+
+        earlier = engine.merge_main(self.repo, first.branch, verified)
+        self.assertFalse(Path(first.child_wt).exists())
+        self.assertTrue(Path(second.child_wt).exists())
+        later = engine.merge_main(self.repo, second.branch, verified)
+        self.assertFalse(Path(second.child_wt).exists())
+        self.assertEqual(list(records.glob(".*.pending")), [])
+        self.assertNotEqual(earlier["merge_record"], later["merge_record"])
+        for child, receipt in ((first, earlier), (second, later)):
+            self.assertEqual(receipt["instance_id"], child.instance_id)
+            self.assertEqual(receipt["target_ref"], child.target_ref)
+            self.assertEqual(engine.merge_main(self.repo, child.branch, verified, cleanup=True), receipt)
+        command(self.repo, "branch", "feat/unregistered", verified)
+        with self.assertRaises(BbxError) as conflict:
+            engine.merge_main(self.repo, "unregistered", verified)
+        self.assertEqual(conflict.exception.code, "MERGE_RECORD_CONFLICT")
 
     def test_merge_dispositions_and_gc_preserve_dirty_moved_and_open_clones(self):
         engine = WorktreeOccEngine(self.commit_worker)

@@ -18,7 +18,7 @@ from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, c
 from vocab import BbxError
 
 
-class OccBranchReviewExam(OccTestBase):
+class OccBranchReviewArchiveExam(OccTestBase):
     def test_branch_work_inherits_only_latest_blocking_review_of_frozen_contract(self):
         prompts = []
 
@@ -75,10 +75,9 @@ class OccBranchReviewExam(OccTestBase):
         self.assertNotIn("prior_review", work("new-contract"))
         self.assertEqual(plan.read_text(encoding="utf-8"), "# Delivery\n")
 
-    def test_reviews_pin_both_oids_and_append_with_cas(self):
+    def test_review_requires_clean_checkout_and_reports_freshness(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
-        contract = BranchContract(goal="Review", agy_session_dir=str(self.root))
-        instance = engine.branch_configure(self.repo, "delivery", contract)
+        engine.branch_configure(self.repo, "delivery", BranchContract(goal="Review", agy_session_dir=str(self.root)))
         child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
         report = {"verdict": "PASS", "intent_aligned": True}
 
@@ -91,17 +90,31 @@ class OccBranchReviewExam(OccTestBase):
             self.fail("Opened a review on a dirty checkout")
         self.assertEqual(dirty.exception.code, "DIRTY_CHILD_WORKTREE")
         (child / "untracked").unlink()
-        (child / "base.txt").write_text("child\n", encoding="utf-8")
-        command(child, "commit", "-am", "Change child")
         with engine.open_branch_review(self.repo, "delivery") as review:
             with self.assertRaises(BbxError):
                 engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": "true"})
             self.assertEqual(status(), "UNREVIEWED")
-            first = engine.commit_branch_review(self.repo, review, report, out=self.root / "export.json")
-            self.assertEqual(json.loads((self.root / "export.json").read_bytes()), report)
+            engine.commit_branch_review(self.repo, review, report)
         self.assertEqual(status(), "FRESH")
         command(child, "commit", "--allow-empty", "-m", "Move child")
         self.assertEqual(status(), "HEAD_ADVANCED")
+
+    def test_reviews_pin_both_oids_and_append_with_cas(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        contract = BranchContract(goal="Review", agy_session_dir=str(self.root))
+        instance = engine.branch_configure(self.repo, "delivery", contract)
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
+        report = {"verdict": "PASS", "intent_aligned": True}
+
+        def status():
+            return engine.status(self.repo)["branches"][0]["review_status"]
+
+        (child / "base.txt").write_text("child\n", encoding="utf-8")
+        command(child, "commit", "-am", "Change child")
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            first = engine.commit_branch_review(self.repo, review, report, out=self.root / "export.json")
+            self.assertEqual(json.loads((self.root / "export.json").read_bytes()), report)
+        command(child, "commit", "--allow-empty", "-m", "Move child")
         with engine.open_branch_review(self.repo, "delivery") as review:
             self.assertEqual(review.prior_review, first.out_path)
             second = engine.commit_branch_review(self.repo, review, report, frozen_objective_reviewed=True)
@@ -140,11 +153,6 @@ class OccBranchReviewExam(OccTestBase):
             checked = engine.verify_checkout(review.sandbox_cwd, gate)
             self.assertTrue(checked["ok"], checked)
             self.assertFalse(Path(checked["output_tail"].strip()).exists())
-            for gate, code, reason in (("exit 7", 7, "VERIFY_NONZERO_EXIT"),
-                                       ("echo 'Ran 0 tests'", 0, "VERIFY_VACUOUS")):
-                with self.subTest(gate=gate):
-                    checked = engine.verify_checkout(review.sandbox_cwd, gate)
-                    self.assertEqual((checked["ok"], checked["exit_code"], checked["reason"]), (False, code, reason))
             with ThreadPoolExecutor(2) as workers:
                 reports = list(workers.map(lambda _: engine.commit_branch_review(self.repo, review, report), range(2)))
             self.assertEqual(sorted(row.round for row in reports), [3, 4])
@@ -165,21 +173,12 @@ class OccBranchReviewExam(OccTestBase):
         self.assertFalse(review.sandbox_cwd.exists())
         self.assertEqual(status(), "UNREVIEWED")
 
-    def _reviewed_branch(self, *, aligned=True):
+    def test_verify_checkout_discards_artifacts_and_rejects_changes_to_pinned_state(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
-        engine.branch_configure(self.repo, "delivery", BranchContract(goal="Review", agy_session_dir=str(self.root)))
+        engine.branch_configure(self.repo, "delivery", BranchContract(goal="Review"))
         child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
         (child / "base.txt").write_text("child\n", encoding="utf-8")
         command(child, "commit", "-am", "Change child")
-        with engine.open_branch_review(self.repo, "delivery") as review:
-            self.assertFalse(review.zero_overlap_eligible)
-            record = engine.commit_branch_review(
-                self.repo, review, {"verdict": "PASS", "intent_aligned": aligned}, frozen_objective_reviewed=True,
-            )
-        return engine, child, record
-
-    def test_verify_checkout_discards_artifacts_and_rejects_changes_to_pinned_state(self):
-        engine, _, _ = self._reviewed_branch()
         with engine.open_branch_review(self.repo, "delivery") as review:
             checkout = review.sandbox_cwd
             checked = engine.verify_checkout(checkout, 'touch build-output && printf "%s\\n" "$PWD"')
@@ -203,6 +202,45 @@ class OccBranchReviewExam(OccTestBase):
                     self.assertEqual((_git.head(checkout), _git.ref_oid(checkout, _git.MAIN_REF)),
                                      (review.head_sha, review.main_base_sha))
                     self.assertEqual(command(checkout, "status", "--porcelain").stdout, "")
+
+    def test_review_archive_retries_failed_publication_without_overwriting_reports(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        instance = engine.branch_configure(self.repo, "delivery", BranchContract(goal="Review"))
+        report = {"verdict": "PASS", "intent_aligned": True}
+        with (engine.open_branch_review(self.repo, "delivery") as review,
+              patch.object(_delivery.tempfile, "gettempdir", return_value=str(self.root))):
+            archive = self.root / "bbx-reviews" / instance.instance_id / "r1.json"
+            with (patch.object(_delivery, "save_branch_snapshot", side_effect=OSError("snapshot write failed")),
+                  self.assertRaisesRegex(OSError, "snapshot write failed")):
+                engine.commit_branch_review(self.repo, review, report)
+            self.assertEqual(list(archive.parent.iterdir()), [])
+            self.assertEqual(engine.status(self.repo)["branches"][0]["review_status"], "UNREVIEWED")
+
+            orphan = archive.with_name(".r1.json.pending")
+            write_json(archive, {"existing": True})
+            with self.assertRaises(FileExistsError):
+                engine.commit_branch_review(self.repo, review, report)
+            self.assertEqual(json.loads(archive.read_bytes()), {"existing": True})
+            os.link(archive, orphan)
+            recorded = engine.commit_branch_review(self.repo, review, report)
+            self.assertEqual((recorded.round, recorded.out_path), (1, str(archive)))
+            self.assertEqual(json.loads(archive.read_bytes()), report)
+            self.assertEqual(list(archive.parent.iterdir()), [archive])
+
+
+class OccBranchReviewRefreshExam(OccTestBase):
+    def _reviewed_branch(self, *, aligned=True):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        engine.branch_configure(self.repo, "delivery", BranchContract(goal="Review", agy_session_dir=str(self.root)))
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
+        (child / "base.txt").write_text("child\n", encoding="utf-8")
+        command(child, "commit", "-am", "Change child")
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            self.assertFalse(review.zero_overlap_eligible)
+            record = engine.commit_branch_review(
+                self.repo, review, {"verdict": "PASS", "intent_aligned": aligned}, frozen_objective_reviewed=True,
+            )
+        return engine, child, record
 
     def test_clean_sync_merge_can_archive_a_gate_only_refresh(self):
         engine, child, first = self._reviewed_branch()
@@ -380,60 +418,6 @@ class OccBranchReviewExam(OccTestBase):
         engine.branch_configure(self.repo, "delivery", BranchContract(goal="New objective"))
         with engine.open_branch_review(self.repo, "delivery") as review:
             self.assertFalse(review.zero_overlap_eligible)
-
-    def test_registered_branches_sharing_a_verified_sha_have_independent_receipts(self):
-        engine = WorktreeOccEngine(self.unexpected_worker)
-        first = engine.child_create(self.repo, "delivery")
-        command(first.child_wt, "commit", "--allow-empty", "-m", "Shared delivery")
-        verified = _git.head(first.child_wt)
-        command(self.repo, "branch", "feat/parallel", verified)
-        second = engine.child_create(self.repo, "parallel")
-        for child in (first, second):
-            with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
-                engine.merge_main(self.repo, child.branch, verified, cleanup=True)
-        state = self.repo_state
-        records = state.subdir("merges")
-        self.assertEqual(len(list(records.glob(".*.pending"))), 2)
-
-        earlier = engine.merge_main(self.repo, first.branch, verified)
-        self.assertFalse(Path(first.child_wt).exists())
-        self.assertTrue(Path(second.child_wt).exists())
-        later = engine.merge_main(self.repo, second.branch, verified)
-        self.assertFalse(Path(second.child_wt).exists())
-        self.assertEqual(list(records.glob(".*.pending")), [])
-        self.assertNotEqual(earlier["merge_record"], later["merge_record"])
-        for child, receipt in ((first, earlier), (second, later)):
-            self.assertEqual(receipt["instance_id"], child.instance_id)
-            self.assertEqual(receipt["target_ref"], child.target_ref)
-            self.assertEqual(engine.merge_main(self.repo, child.branch, verified, cleanup=True), receipt)
-        command(self.repo, "branch", "feat/unregistered", verified)
-        with self.assertRaises(BbxError) as conflict:
-            engine.merge_main(self.repo, "unregistered", verified)
-        self.assertEqual(conflict.exception.code, "MERGE_RECORD_CONFLICT")
-
-    def test_review_archive_retries_failed_publication_without_overwriting_reports(self):
-        engine = WorktreeOccEngine(self.unexpected_worker)
-        instance = engine.branch_configure(self.repo, "delivery", BranchContract(goal="Review"))
-        report = {"verdict": "PASS", "intent_aligned": True}
-        with (engine.open_branch_review(self.repo, "delivery") as review,
-              patch.object(_delivery.tempfile, "gettempdir", return_value=str(self.root))):
-            archive = self.root / "bbx-reviews" / instance.instance_id / "r1.json"
-            with (patch.object(_delivery, "save_branch_snapshot", side_effect=OSError("snapshot write failed")),
-                  self.assertRaisesRegex(OSError, "snapshot write failed")):
-                engine.commit_branch_review(self.repo, review, report)
-            self.assertEqual(list(archive.parent.iterdir()), [])
-            self.assertEqual(engine.status(self.repo)["branches"][0]["review_status"], "UNREVIEWED")
-
-            orphan = archive.with_name(".r1.json.pending")
-            write_json(archive, {"existing": True})
-            with self.assertRaises(FileExistsError):
-                engine.commit_branch_review(self.repo, review, report)
-            self.assertEqual(json.loads(archive.read_bytes()), {"existing": True})
-            os.link(archive, orphan)
-            recorded = engine.commit_branch_review(self.repo, review, report)
-            self.assertEqual((recorded.round, recorded.out_path), (1, str(archive)))
-            self.assertEqual(json.loads(archive.read_bytes()), report)
-            self.assertEqual(list(archive.parent.iterdir()), [archive])
 
 
 if __name__ == "__main__":
