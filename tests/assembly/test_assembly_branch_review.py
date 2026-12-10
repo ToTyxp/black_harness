@@ -390,3 +390,63 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
         self.assertFalse(reviewed["gate_only_refresh"])
         self.assertEqual(reviewed["verdict"], "ISSUES_FOUND")
         self.assertEqual(reviewed["plan_sha256"], sha256(plan.read_bytes()).hexdigest())
+
+    def test_tree_review_falls_back_when_merged_plan_bytes_change(self) -> None:
+        repo = self.tmp / "plan-tree"
+        self.init_repo(repo)
+        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
+        plan = self.tmp / "tree.md"
+        original = b"Integrate feature.txt.\n"
+        revised = b"Integrate feature.txt and extra.txt.\n"
+        plan.write_bytes(original)
+        rt = self.runtime
+        trunk_args = (str(repo), "--branch", "feat/tree")
+        child_args = (str(repo), "--branch", "feat/tree--child")
+        registration = ("--plan", str(plan), "--gate", "test -s feature.txt")
+        trunk = self._local_bbx(rt, "branch", *trunk_args, *registration)
+        child = Path(self._local_bbx(rt, "branch", *child_args, *registration, "--base", "feat/tree")["child_wt"])
+        (child / "feature.txt").write_text("feature\n", encoding="utf-8")
+        git(child, "add", "feature.txt")
+        git(child, "commit", "-m", "Deliver feature")
+        aligned_pass = TurnResult(True, 0, raw_text='{"verdict":"PASS","intent_aligned":true}')
+        with patch.object(rt.runner, "run_turn", return_value=aligned_pass):
+            child_review = self._local_bbx(rt, "review", *child_args)
+        merged = self._local_bbx(rt, "merge-branch", str(repo), "feat/tree--child", child_review["reviewed_sha"])
+        self.assertIs(merged["merged_child"]["review_passed"], True)
+        self.assertEqual(merged["merged_child"]["parent_plan_sha256"], sha256(original).hexdigest())
+
+        with patch.object(rt.runner, "run_turn") as run:
+            aggregate = self._local_bbx(rt, "review", *trunk_args)
+            run.assert_not_called()
+        self.assertTrue(aggregate["gate_only_refresh"])
+        self.assertEqual(aggregate["plan_sha256"], sha256(original).hexdigest())
+
+        plan.write_bytes(revised)
+        updated = self._local_bbx(rt, "branch", *trunk_args, *registration)
+        self.assertEqual(updated["contract_version"], trunk["contract_version"])
+        with patch.object(rt.runner, "run_turn", return_value=aligned_pass) as run:
+            full = self._local_bbx(rt, "review", *trunk_args)
+            run.assert_called_once()
+        self.assertFalse(full["gate_only_refresh"])
+        self.assertEqual(full["plan_sha256"], sha256(revised).hexdigest())
+
+        plan.write_bytes(original)
+        archive = rt.occ.commit_branch_review
+
+        def edit_before_archive(*args, **kwargs):
+            if kwargs.get("gate_only_refresh"):
+                plan.write_bytes(revised)
+            return archive(*args, **kwargs)
+
+        issues = TurnResult(True, 0, raw_text='{"verdict":"ISSUES_FOUND","intent_aligned":false}')
+        with (patch.object(rt.occ, "commit_branch_review", side_effect=edit_before_archive) as publish,
+              patch.object(rt.occ, "verify_checkout", wraps=rt.occ.verify_checkout) as gate,
+              patch.object(rt.runner, "run_turn", return_value=issues) as run):
+            reviewed = self._local_bbx(rt, "review", *trunk_args)
+            gate.assert_called_once()
+            run.assert_called_once()
+            self.assertEqual(publish.call_count, 2)
+        self.assertFalse(reviewed["gate_only_refresh"])
+        self.assertEqual(reviewed["plan_sha256"], sha256(revised).hexdigest())
+        self.assertEqual(reviewed["round"], full["round"] + 1)
+        self.assertEqual(json.loads(Path(reviewed["out_path"]).read_bytes())["verdict"], "ISSUES_FOUND")

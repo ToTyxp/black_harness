@@ -328,7 +328,9 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
         self.assertEqual(reviewed["verdict"], "ISSUES_FOUND")
 
     def test_tree_review_uses_model_for_unreviewed_changes_or_blocking_report(self) -> None:
-        cases = ("unreviewed child", "direct trunk commit", "blocking trunk report")
+        cases = ("unreviewed child", "alternate child plan", "direct trunk commit", "blocking trunk report")
+        alternate_plan = self.tmp / "alternate.md"
+        alternate_plan.write_text("Review a different objective.\n", encoding="utf-8")
         for case in cases:
             self.init_repo(self.tmp / case)
         self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
@@ -342,11 +344,15 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
                                       "--goal", "Deliver", "--gate", "true")["child_wt"])
                 git(child, "commit", "--allow-empty", "-m", "Child change")
                 child_head = git(child, "rev-parse", "HEAD").stdout.strip()
+                frozen_review = case not in ("unreviewed child", "alternate child plan")
                 if case != "unreviewed child":
+                    options = ("--plan", str(alternate_plan)) if case == "alternate child plan" else ()
                     with patch.object(self.runtime.runner, "run_turn", return_value=PASS):
-                        self.cli("review", *child_args)
+                        reviewed = self.cli("review", *child_args, *options)
+                    self.assertIs(reviewed["frozen_objective_reviewed"], frozen_review)
                 merged = self.cli("merge-branch", str(repo), "feat/tree--child", child_head)
-                self.assertEqual(merged["merged_child"]["review_passed"], case != "unreviewed child")
+                self.assertIs(merged["merged_child"]["review_passed"], frozen_review)
+                self.assertEqual(git(trunk, "rev-parse", "HEAD").stdout.strip(), child_head)
                 if case == "direct trunk commit":
                     (trunk / "direct.txt").write_text("unreviewed\n", encoding="utf-8")
                     git(trunk, "add", "direct.txt")

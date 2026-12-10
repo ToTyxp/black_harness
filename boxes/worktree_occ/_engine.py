@@ -253,8 +253,8 @@ class WorktreeOccEngine:
         return {**receipt, "ok": True, "head_sha": head_sha, "landed_oid": head_sha, "land": landed,
                 "assumptions": assumptions, **delivery.diff_summary(repo, base_sha, head_sha)}
 
-    def branch_configure(self, repo: Path, branch: str, contract: BranchContract, *, reset=False,
-                         base_specified=None):
+    def branch_configure(self, repo: Path, branch: str, contract: BranchContract, *, reset: bool = False,
+                         base_specified: bool | None = None):
         repo, state = g.repository(repo)
         return delivery.branch_configure(repo, state, delivery.child_ref(branch), contract,
                                          reset=reset, base_specified=base_specified)

@@ -101,6 +101,7 @@ class MergedChildRecord:
     parent_after: CommitOid
     review_passed: bool = False
     parent_contract_version: Optional[int] = None
+    parent_plan_sha256: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -133,6 +134,7 @@ class BranchReviewSnapshot:
     last_plan_sha256: Optional[str] = None
     base_ref: BranchRef = BranchRef("refs/heads/main")
     aggregated_children_eligible: bool = False
+    aggregated_plan_sha256: Optional[str] = None
 
 
 class WorktreeOccPort(Protocol):
@@ -155,6 +157,7 @@ class WorktreeOccPort(Protocol):
 
     def branch_configure(
         self, repo: Path, branch: str, contract: BranchContract, *, reset: bool = False,
+        base_specified: Optional[bool] = None,
     ) -> BranchInstanceSnapshot: ...
 
     def open_branch_review(self, repo: Path, branch: str) -> AbstractContextManager[BranchReviewSnapshot]: ...

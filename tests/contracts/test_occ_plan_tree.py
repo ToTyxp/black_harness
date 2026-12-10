@@ -1,12 +1,14 @@
 """Plan tree configuration, merge recovery, and aggregate review evidence."""
 
 from dataclasses import replace
+from hashlib import sha256
+from inspect import Parameter, signature
 import json
 from pathlib import Path
 
 from boxes.worktree_occ import WorktreeOccEngine, _delivery, _git
 from boxes.worktree_occ._state import write_json
-from contracts.worktree_contract import BranchContract
+from contracts.worktree_contract import BranchContract, WorktreeOccPort
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
 from vocab import BbxError
 
@@ -33,12 +35,16 @@ class OccPlanTreeExam(OccTestBase):
         commit_paths(checkout, f"Add {name}", name)
         return _git.head(checkout)
 
-    def review(self, branch, verdict="PASS"):
+    def review(self, branch, verdict="PASS", *, frozen_objective_reviewed=True, plan_sha256=None):
         with self.engine.open_branch_review(self.repo, branch) as review:
             return self.engine.commit_branch_review(self.repo, review, {"verdict": verdict, "intent_aligned": True},
-                                                    frozen_objective_reviewed=True)
+                                                    frozen_objective_reviewed=frozen_objective_reviewed,
+                                                    plan_sha256=plan_sha256)
 
     def test_child_base_is_frozen_and_used_for_creation_review_and_status(self):
+        base_specified = signature(WorktreeOccPort.branch_configure).parameters["base_specified"]
+        self.assertEqual(base_specified.kind, Parameter.KEYWORD_ONLY)
+        self.assertIsNone(base_specified.default)
         parent_head = self.change(self.parent, "parent.txt")
         child = self.add_child("plan--one")
         self.assertEqual(_git.head(child), parent_head)
@@ -163,6 +169,74 @@ class OccPlanTreeExam(OccTestBase):
         child = self.add_child("plan--one")
         verified = self.change(child, "unreviewed.txt")
         self.engine.merge_branch(self.repo, "plan--one", verified)
+        with self.engine.open_branch_review(self.repo, "plan") as review:
+            self.assertFalse(review.aggregated_children_eligible)
+
+    def test_unfrozen_objective_disqualifies_exact_and_zero_overlap_merges(self):
+        first = self.add_child("plan--one")
+        second = self.add_child("plan--two")
+        one = self.change(first, "one.txt")
+        self.change(second, "two.txt")
+        self.review("plan--one", frozen_objective_reviewed=False)
+        self.review("plan--two", frozen_objective_reviewed=False)
+
+        exact = self.engine.merge_branch(self.repo, "plan--one", one)
+        self.assertIs(exact["merged_child"]["review_passed"], False)
+        command(second, "merge", "--no-edit", self.parent_ref)
+        synced = self.engine.merge_branch(self.repo, "plan--two", _git.head(second))
+        self.assertIs(synced["merged_child"]["review_passed"], False)
+        self.assertEqual(_git.head(self.parent), _git.head(second))
+        with self.engine.open_branch_review(self.repo, "plan") as review:
+            self.assertFalse(review.aggregated_children_eligible)
+
+    def test_shared_plan_drift_after_child_review_disqualifies_merge_evidence(self):
+        plan = self.root / "plan.md"
+        plan.write_bytes(b"Deliver one.txt.\n")
+        self.engine.branch_configure(self.repo, "plan", replace(self.parent_contract, plan=str(plan)))
+        self.child_contract = replace(self.child_contract, plan=str(plan))
+        child = self.add_child("plan--one")
+        verified = self.change(child, "one.txt")
+        self.review("plan--one", plan_sha256=sha256(plan.read_bytes()).hexdigest())
+
+        plan.write_bytes(b"Deliver one.txt and two.txt.\n")
+        merged = self.engine.merge_branch(self.repo, "plan--one", verified)
+        self.assertEqual(merged["merged_child"]["parent_plan_sha256"], sha256(plan.read_bytes()).hexdigest())
+        self.assertIs(merged["merged_child"]["review_passed"], False)
+        self.assertEqual(_git.head(self.parent), verified)
+        with self.engine.open_branch_review(self.repo, "plan") as review:
+            self.assertFalse(review.aggregated_children_eligible)
+
+    def test_aggregate_review_requires_parent_plan_evidence_at_open_and_archive(self):
+        plan = self.root / "plan.md"
+        original = b"Integrate one.txt.\n"
+        plan.write_bytes(original)
+        digest = sha256(original).hexdigest()
+        self.engine.branch_configure(self.repo, "plan", replace(self.parent_contract, plan=str(plan)))
+        child = self.add_child("plan--one")
+        verified = self.change(child, "one.txt")
+        self.review("plan--one")
+        self.engine.merge_branch(self.repo, "plan--one", verified)
+        report = {"verdict": "PASS", "intent_aligned": True}
+
+        with self.engine.open_branch_review(self.repo, "plan") as review:
+            self.assertTrue(review.aggregated_children_eligible)
+            self.assertEqual(review.aggregated_plan_sha256, digest)
+            with self.assertRaises(BbxError) as invalid:
+                self.engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True)
+            self.assertEqual(invalid.exception.code, "INVALID_REVIEW_REPORT")
+            plan.write_bytes(b"Integrate one.txt and two.txt.\n")
+            with self.assertRaises(BbxError) as drift:
+                self.engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True, plan_sha256=digest)
+            self.assertEqual(drift.exception.code, "BRANCH_REVIEW_PLAN_CHANGED")
+        with self.engine.open_branch_review(self.repo, "plan") as review:
+            self.assertIsNone(review.prior_review)
+            self.assertFalse(review.aggregated_children_eligible)
+
+        plan.write_bytes(original)
+        path = _delivery._instance_path(self.repo_state, self.parent_ref)
+        data = json.loads(path.read_bytes())
+        del data["merged_children"][0]["parent_plan_sha256"]
+        write_json(path, data)
         with self.engine.open_branch_review(self.repo, "plan") as review:
             self.assertFalse(review.aggregated_children_eligible)
 

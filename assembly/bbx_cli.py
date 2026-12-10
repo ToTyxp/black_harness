@@ -366,77 +366,90 @@ def _handle_review(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
         frozen_plan = plan if contract.plan else None
         plan_sha256 = _plan_sha256(frozen_plan)
         if review.aggregated_children_eligible:
-            gate_only_eligible = bool(contract.gate) and args.focus is None
+            gate_only_eligible = (
+                args.focus is None and bool(contract.gate)
+                and (not frozen_plan or (plan_sha256 is not None and plan_sha256 == review.aggregated_plan_sha256))
+            )
         else:
             gate_only_eligible = (
                 review.zero_overlap_eligible
                 and (not frozen_plan or (plan_sha256 is not None and plan_sha256 == review.last_plan_sha256))
             )
-        gate_only_refresh = (gate_only_eligible and uses_frozen_objective and not focus
-                             and set(extra_protect).issubset(contract.protect))
-        if not gate_only_refresh:
-            prompt = {
-                "branch": review.branch,
-                "head_sha": review.head_sha,
-                **base_evidence,
-                "diff_stat": review.diff_stat,
-                "protect": protect,
-                "gate": gate,
-                "gate_verified": {"ok": True, "command": gate, "exit_code": 0},
-                "base_refresh_only": review.base_refresh_only,
-            }
-            prompt.update({key: value for key, value in (
-                ("plan", plan), ("goal", contract.goal if not plan else None),
-                ("prior_review", prior), ("focus", focus),
-            ) if value})
-            instructions = (rt.prompts_dir / "CODE_REVIEW_PROMPT.md").read_text(encoding="utf-8")
-            schema = _read_json_file(rt.prompts_dir / "CODE_REVIEW_SCHEMA.json", phase="review")
-            if not isinstance(schema, Mapping):
-                raise BbxError("review", "INVALID_SCHEMA", "The bundled review schema must contain a JSON object.")
-            turn = rt.runner.run_turn(TurnRequest(
-                cwd=str(review.sandbox_cwd), repo=str(review.child_wt),
-                prompt=json.dumps(prompt, ensure_ascii=False, indent=2), sandbox="cow", model=args.model,
-                effort=args.effort, multi_agent=args.multi_agent,
-                instructions=_prepend_agy_session_guidance(instructions, session), output_schema=schema,
-            ))
-            # Keep evidence only when the plan bytes agree on both sides of the model turn.
-            if plan_sha256 is not None and plan_sha256 != _plan_sha256(frozen_plan):
-                plan_sha256 = None
-    if gate_only_refresh:
-        evidence = ("Verified that aligned PASS child merges cover the branch diff."
-                    if review.aggregated_children_eligible else
-                    f"Carried forward the aligned PASS from review round {review.last_passed_round}.")
-        summary = (f"{evidence} The gate {gate!r} exited 0 at HEAD {review.head_sha} "
-                   f"with {review.base_ref} at {review.main_base_sha}.")
-        report = {
-            "verdict": "PASS", "intent_aligned": True, "problem_summary": summary,
-            "issues": [], "assumptions": [], "open_items": [],
-        }
-        receipt.update(ok=True, exit_code=0, skipped_llm=True, summary=summary)
-    else:
-        evt_id = record_codex_turn_event(rt.ledger, args.repo, turn, started)
-        receipt.update(
-            ok=turn.ok, exit_code=turn.exit_code, session_id=turn.session_id,
-            summary=turn.summary, reason=turn.reason, detail=turn.detail, metrics=dict(turn.metrics),
-            preflight_event_id=turn.preflight_event_id or evt_id or None,
-        )
-        if not turn.ok:
-            return receipt, turn.exit_code or 1
-        try:
-            report = json.loads(turn.raw_text or turn.summary)
-            if (not isinstance(report, dict) or report.get("verdict") not in ("PASS", "ISSUES_FOUND")
-                    or not isinstance(report.get("intent_aligned"), bool)):
-                raise ValueError("Expected verdict and boolean intent_aligned")
-        except (ValueError, RecursionError) as exc:
-            raise BbxError("review", "INVALID_REVIEW_REPORT", str(exc)) from exc
 
-    def validate_output(path: Path, archive: bool) -> None:
-        _check_host_paths(rt, "review", {"out": str(path)}, child_wt=review.child_wt, review_archive=archive)
+        def validate_output(path: Path, archive: bool) -> None:
+            _check_host_paths(rt, "review", {"out": str(path)}, child_wt=review.child_wt, review_archive=archive)
+
+        if (gate_only_eligible and uses_frozen_objective and not focus
+                and set(extra_protect).issubset(contract.protect)):
+            evidence = ("Verified that aligned PASS child merges cover the branch diff."
+                        if review.aggregated_children_eligible else
+                        f"Carried forward the aligned PASS from review round {review.last_passed_round}.")
+            summary = (f"{evidence} The gate {gate!r} exited 0 at HEAD {review.head_sha} "
+                       f"with {review.base_ref} at {review.main_base_sha}.")
+            report = {
+                "verdict": "PASS", "intent_aligned": True, "problem_summary": summary,
+                "issues": [], "assumptions": [], "open_items": [],
+            }
+            try:
+                record = rt.occ.commit_branch_review(
+                    args.repo, review, report, out=out, agy_session_dir=session, validate_output=validate_output,
+                    gate_only_refresh=True, frozen_objective_reviewed=True, plan_sha256=plan_sha256,
+                )
+            except BbxError as exc:
+                if exc.code != "BRANCH_REVIEW_PLAN_CHANGED":
+                    raise
+            else:
+                receipt.update(ok=True, exit_code=0, skipped_llm=True, summary=summary)
+                return {**receipt, **asdict(record), "out": str(out) if out else record.out_path}, 0
+            plan_sha256 = _plan_sha256(frozen_plan)
+
+        prompt = {
+            "branch": review.branch,
+            "head_sha": review.head_sha,
+            **base_evidence,
+            "diff_stat": review.diff_stat,
+            "protect": protect,
+            "gate": gate,
+            "gate_verified": {"ok": True, "command": gate, "exit_code": 0},
+            "base_refresh_only": review.base_refresh_only,
+        }
+        prompt.update({key: value for key, value in (
+            ("plan", plan), ("goal", contract.goal if not plan else None),
+            ("prior_review", prior), ("focus", focus),
+        ) if value})
+        instructions = (rt.prompts_dir / "CODE_REVIEW_PROMPT.md").read_text(encoding="utf-8")
+        schema = _read_json_file(rt.prompts_dir / "CODE_REVIEW_SCHEMA.json", phase="review")
+        if not isinstance(schema, Mapping):
+            raise BbxError("review", "INVALID_SCHEMA", "The bundled review schema must contain a JSON object.")
+        turn = rt.runner.run_turn(TurnRequest(
+            cwd=str(review.sandbox_cwd), repo=str(review.child_wt),
+            prompt=json.dumps(prompt, ensure_ascii=False, indent=2), sandbox="cow", model=args.model,
+            effort=args.effort, multi_agent=args.multi_agent,
+            instructions=_prepend_agy_session_guidance(instructions, session), output_schema=schema,
+        ))
+        # Keep evidence only when the plan bytes agree on both sides of the model turn.
+        if plan_sha256 is not None and plan_sha256 != _plan_sha256(frozen_plan):
+            plan_sha256 = None
+
+    evt_id = record_codex_turn_event(rt.ledger, args.repo, turn, started)
+    receipt.update(
+        ok=turn.ok, exit_code=turn.exit_code, session_id=turn.session_id,
+        summary=turn.summary, reason=turn.reason, detail=turn.detail, metrics=dict(turn.metrics),
+        preflight_event_id=turn.preflight_event_id or evt_id or None,
+    )
+    if not turn.ok:
+        return receipt, turn.exit_code or 1
+    try:
+        report = json.loads(turn.raw_text or turn.summary)
+        if (not isinstance(report, dict) or report.get("verdict") not in ("PASS", "ISSUES_FOUND")
+                or not isinstance(report.get("intent_aligned"), bool)):
+            raise ValueError("Expected verdict and boolean intent_aligned")
+    except (ValueError, RecursionError) as exc:
+        raise BbxError("review", "INVALID_REVIEW_REPORT", str(exc)) from exc
 
     record = rt.occ.commit_branch_review(
         args.repo, review, report, out=out, agy_session_dir=session, validate_output=validate_output,
-        gate_only_refresh=gate_only_refresh, frozen_objective_reviewed=uses_frozen_objective,
-        plan_sha256=plan_sha256,
+        frozen_objective_reviewed=uses_frozen_objective, plan_sha256=plan_sha256,
     )
     return {**receipt, **asdict(record), "out": str(out) if out else record.out_path}, 0
 
