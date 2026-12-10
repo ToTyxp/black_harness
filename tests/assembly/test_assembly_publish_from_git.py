@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from assembly.build_release import build_release_snapshot
 from tests.assembly import _assembly_test_base
 from tests.assembly._assembly_test_base import REPO_ROOT
-from tests.assembly.fixtures import commit, init_repo
+from tests.assembly.fixtures import commit, git, init_repo
 
 
 class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
@@ -23,11 +23,22 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         scratch = TemporaryDirectory(prefix="bbx-release-git-")
         cls.addClassCleanup(scratch.cleanup)
         cls.release_repo = Path(scratch.name) / "repo"
-        # Seed two pinned commits with only the source trees used by the publisher.
+        # Seed pinned releases with only the source trees used by the publisher.
         for layer in ("vocab", "contracts", "boxes", "assembly", "scripts"):
             shutil.copytree(REPO_ROOT / layer, cls.release_repo / layer, symlinks=True,
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"))
-        cls.first_release = init_repo(cls.release_repo)
+        # Frozen verification exports only the tested tree. Preserve the historical
+        # resolver's environment lookup in a local commit for those checkouts.
+        container = cls.release_repo / "assembly/container.py"
+        current = container.read_text(encoding="utf-8")
+        config_lookup = 'os.environ.get("BBX_CONFIG_DIR", "").strip() or DEFAULT_CONFIG_DIR'
+        if current.count(config_lookup) != 1:
+            raise AssertionError("Expected one config lookup to replace in the rollback fixture")
+        legacy_lookup = 'os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip() or DEFAULT_CONFIG_DIR'
+        container.write_text(current.replace(config_lookup, legacy_lookup), encoding="utf-8")
+        cls.legacy_release = init_repo(cls.release_repo)
+        container.write_text(current, encoding="utf-8")
+        cls.first_release = commit(cls.release_repo, "-am", "chore: v10 release 1")
         (cls.release_repo / "README.md").write_text("# V10 Release 2\n", encoding="utf-8")
         cls.second_release = commit(cls.release_repo, "-am", "chore: v10 release 2")
 
@@ -98,7 +109,10 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
     def test_rollback_smoke_reads_custom_pool_in_pre_rename_mcp_snapshot(self) -> None:
         rel_dir = self.publish_root / "releases"
         pre_rename_sha = "864d3b2d46d8529e7844b66b6d21247c19cffb6c"
-        legacy_snapshot = build_release_snapshot(REPO_ROOT, rel_dir, pre_rename_sha, from_git=True)
+        source = REPO_ROOT
+        if git(source, "cat-file", "-e", f"{pre_rename_sha}^{{commit}}", check=False).returncode:
+            source, pre_rename_sha = self.release_repo, self.legacy_release
+        legacy_snapshot = build_release_snapshot(source, rel_dir, pre_rename_sha, from_git=True)
         self._run_publisher(rel_dir, "--target-sha", self.first_release)
 
         # Pool status succeeds even when the pool is absent, so record the path it tries to read.
