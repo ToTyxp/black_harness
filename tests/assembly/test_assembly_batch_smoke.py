@@ -4,18 +4,28 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 from boxes.fact_ledger import FactLedger
-from contracts.runner_contract import TurnResult
+from contracts.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
+from tests.assembly.fake_codex_server import commit_file
 from tests.assembly.fixtures import git
 
 
 class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
     def setUp(self) -> None:
         super().setUp()
-        self.enterContext(patch.dict(os.environ, self._env()))
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}))
+
+    @staticmethod
+    def _commit_worker_file(request: TurnRequest, filename: str, content: str) -> None:
+        cwd = Path(request.cwd)
+        target = cwd / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        commit_file(cwd, filename, json.loads(request.prompt)["slice_id"])
 
     def test_review_receipt_exposes_turn_metrics(self) -> None:
         repo = self.tmp / "review-metrics"
@@ -37,14 +47,20 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         repo = self.tmp / "file-batch"
         self.init_repo(repo)
         slices_file = self.tmp / "slices.json"
-        flat = {"intent": "SLICE_TARGET=one.txt", "scope": {"allowed": ["one.txt"], "protected": ["one.md"]}}
-        nested = {"intent": "SLICE_TARGET=two.txt", "scope": {"allowed": ["two.txt"], "protected": ["two.md"]}}
+        flat = {"intent": "Deliver one.txt", "scope": {"allowed": ["one.txt"], "protected": ["one.md"]}}
+        nested = {"intent": "Deliver two.txt", "scope": {"allowed": ["two.txt"], "protected": ["two.md"]}}
         slices = [{"slice_id": "one", **flat}, {"slice_id": "two", "spec": nested}]
         slices_file.write_text(json.dumps(slices), encoding="utf-8")
-        work = self._local_bbx(
-            self.runtime, "work", str(repo), "--branch", "feat/file", "--slices-file", str(slices_file),
-            "--protect", "README.md,one.md,README.md", "--verify-cmd", "true", "--head-start-sec", "0",
-        )
+
+        def worker(request: TurnRequest) -> TurnResult:
+            self._commit_worker_file(request, json.loads(request.prompt)["slice_id"] + ".txt", "delivered\n")
+            return TurnResult(True, 0, worker_state="completed")
+
+        with patch.object(self.runtime.runner, "run_turn", side_effect=worker):
+            work = self._local_bbx(
+                self.runtime, "work", str(repo), "--branch", "feat/file", "--slices-file", str(slices_file),
+                "--protect", "README.md,one.md,README.md", "--verify-cmd", "true", "--head-start-sec", "0",
+            )
         status = self._local_bbx(self.runtime, "status", str(repo), work["run_id"])
         self.assertEqual(
             [item["spec"]["scope"]["protected"] for item in status["run"]["slices"].values()],
@@ -57,7 +73,7 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         for mode in (
             ("--slices-file", str(slices_file), "--verify-cmd", "true"),
             ("--slices", json.dumps([{**slices[0], "verify_cmd": " "}]), "--verify-cmd", denied),
-            ("--intent", "SLICE_TARGET=one.txt", "--verify-cmd", denied),
+            ("--intent", "Deliver one.txt", "--verify-cmd", denied),
         ):
             with self.subTest(mode=mode[0]):
                 receipt = self._local_bbx(self.runtime, "work", str(repo), "--branch", "feat/denied", *mode, expected_code=2)
@@ -100,19 +116,72 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
                 self.assertEqual((invalid["phase"], invalid["code"]), ("cli", "INVALID_ARGUMENTS"))
 
         slices = [{
-            "slice_id": "one", "intent": "SLICE_TARGET=src/file.txt HEAL_VERIFY",
+            "slice_id": "one", "intent": "Deliver src/file.txt",
             "scope": {"allowed": ["src/**"]}, "verify_cmd": "grep -qx 'delivered src/file.txt' src/file.txt",
         }]
-        batch = self._local_bbx(
-            self.runtime, "work", str(repo), "--branch", "feat/failure", "--goal", "Fail verification",
-            "--run-id", "batch", "--slices", json.dumps(slices), "--max-attempts", "1", expected_code=1,
-        )
+
+        def worker(request: TurnRequest) -> TurnResult:
+            first = json.loads(request.prompt)["round_id"] == "r1"
+            content = "unverified\n" if first else "delivered src/file.txt\n"
+            self._commit_worker_file(request, "src/file.txt", content)
+            return TurnResult(True, 0, worker_state="completed", session_id="first" if first else "fresh")
+
+        with patch.object(self.runtime.runner, "run_turn", side_effect=worker):
+            batch = self._local_bbx(
+                self.runtime, "work", str(repo), "--branch", "feat/failure", "--goal", "Fail verification",
+                "--run-id", "batch", "--slices", json.dumps(slices), "--max-attempts", "1", expected_code=1,
+            )
         first = batch["results"][0]
         self.assertEqual(first["reason"], "VERIFY_NONZERO_EXIT")
         rows, _ = FactLedger(self.log_dir).read_outbound_allowlist_batch()
         event = next(row for row in rows if row["event_id"] == batch["preflight_event_id"])
         self.assertEqual((event["exit_code"], event["anomaly_type"]), (1, "VERIFY_CMD_FAILED"))
-        fresh = self._local_bbx(self.runtime, "run", str(repo), "batch", "one", "--continue", "--fresh-session", "--auto-stage")
+        with patch.object(self.runtime.runner, "run_turn", side_effect=worker) as run:
+            fresh = self._local_bbx(
+                self.runtime, "run", str(repo), "batch", "one", "--continue", "--fresh-session", "--auto-stage",
+            )
+            self.assertIsNone(run.call_args.args[0].session_id)
         self.assertTrue(fresh["staged"])
         self.assertIsNone(fresh["session_id"])
         self.assertNotEqual(fresh["turn"]["session_id"], first["turn"]["session_id"])
+
+    def test_work_retry_reuses_staged_delivery_and_reverify_checks_round(self) -> None:
+        repo = self.tmp / "recover"
+        self.init_repo(repo)
+        rt = self.runtime
+        branch = "feat/dirty"
+        child = Path(rt.occ.child_create(repo, branch).child_wt)
+        dirty = child / "untracked.txt"
+        dirty.touch()
+        args = (
+            "work", str(repo), "--branch", branch, "--run-id", "dirty",
+            "--intent", "Deliver ready.txt", "--verify-cmd", "test -s ready.txt",
+        )
+
+        def worker(request: TurnRequest) -> TurnResult:
+            self._commit_worker_file(request, "ready.txt", "delivered\n")
+            return TurnResult(True, 0, worker_state="completed")
+
+        with patch.object(rt.runner, "run_turn", side_effect=worker) as run:
+            failed = self._local_bbx(rt, *args, expected_code=1)
+            self.assertEqual((failed["code"], failed["run_id"], failed["child_wt"]),
+                             ("DIRTY_WORKTREE", "dirty", str(child)))
+            self.assertTrue(failed["results"][0]["staged"])
+            dirty.unlink()
+            recovered = self._local_bbx(rt, *args)
+            self.assertTrue(recovered["results"][0]["reused_staged"])
+            run.assert_called_once()
+
+            rt.occ.batch_init(
+                repo, branch="feat/reverify", goal="Reverify delivery", run_id="reverify",
+                slices=[{"slice_id": "one", "intent": "Deliver ready.txt", "verify_cmd": "test -s ready.txt",
+                         "scope": {"allowed": ["ready.txt"]}}],
+            )
+            attempt = self._local_bbx(rt, "run", str(repo), "reverify", "one")
+
+        reverify = ("reverify", str(repo), "reverify", "one", "--auto-stage", "--expect-round")
+        stale = self._local_bbx(rt, *reverify, "2", expected_code=1)
+        self.assertEqual(stale["code"], "ROUND_CONFLICT")
+        result = self._local_bbx(rt, *reverify, "1")
+        self.assertTrue(result["staged"])
+        self.assertEqual((result["staged_oid"], result["round_id"]), (attempt["head_sha"], "r2"))

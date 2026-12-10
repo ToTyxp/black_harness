@@ -1,8 +1,6 @@
 """Contract exams for the declarative conductor and read-only observer."""
 
-from contextlib import redirect_stdout
 from hashlib import sha256
-from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -13,10 +11,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
 
-from assembly.bbx_cli import main as bbx_main
-from assembly.container import build_runtime
 from contracts.cli_contract import (
     BBX_SUBCOMMANDS,
     MCP_EXPOSED_SUBCOMMANDS,
@@ -25,7 +20,6 @@ from contracts.cli_contract import (
     parse_bbx_subcommand_args,
     validate_bbx_subcommand_options,
 )
-from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, TurnResult
 from tests.assembly.fixtures import git, init_repo
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -247,80 +241,6 @@ class ConductorTests(unittest.TestCase):
         self.assertIn(f"自动绑定 [{REVIEW_SCHEMA}]({REVIEW_SCHEMA})", review)
         self.assertEqual(re.findall(r"^### (.+)$", review, re.M), ["Verdict", "Issues", "Open Items"])
 
-    def test_worker_and_review_envelopes_reference_each_primary_source_once(self):
-        root = Path(self.enterContext(TemporaryDirectory())).resolve()
-        repo = root / "repo"
-        home = root / "home"
-        session = home / ".gemini/antigravity/brain/example"
-        session.mkdir(parents=True)
-        self.enterContext(patch.dict(os.environ, {"HOME": str(home)}))
-        plan = session / "plan.md"
-        objective = "Deliver feature.txt with proof of verification."
-        plan.write_text(objective, encoding="utf-8")
-        base = init_repo(repo, {"AGENTS.md": "Repository rules belong in this file.\n"})
-        runtime = build_runtime(config_dir=root / "cfg", log_dir=root / "log")
-        args = (str(repo), "--branch", "feat/example")
-        gate = "test -s feature.txt"
-        seen = []
-
-        def call(command, *options):
-            with redirect_stdout(StringIO()) as output:
-                code = bbx_main([command, *args, *options], container=runtime)
-            self.assertEqual(code, 0, output.getvalue())
-            return json.loads(output.getvalue())
-
-        def turn(request):
-            envelope = json.loads(request.prompt, object_pairs_hook=self._json_object)
-            seen.append(envelope)
-            self.assertEqual(envelope["plan"], str(plan))
-            self.assertNotIn("goal", envelope)
-            self.assertNotIn("prior_review", envelope)
-            for source in (str(plan), objective, (repo / "AGENTS.md").read_text().strip()):
-                self.assertNotIn(source, request.instructions)
-            self.assertNotIn(objective, request.prompt)
-            cwd = Path(request.cwd)
-            if request.sandbox == "worktree":
-                self.assertNotIn("gate", envelope)
-                self.assertEqual(request.output_schema, WORKER_RECEIPT_SCHEMA)
-                self.assertEqual(envelope["verify_cmd"], gate)
-                self.assertEqual(envelope["scope"]["protected"], ["AGENTS.md"])
-                self.assertEqual(envelope["agy_session_dir"], str(session))
-                self.assertNotIn("agy_session_dir_instructions", envelope)
-                (cwd / "feature.txt").write_text("verified\n", encoding="utf-8")
-                step = cwd / ".task-tmp/bbx-step-git"
-                for command in (("add", "feature.txt"), (
-                    "commit", "-m",
-                    "feat(s1): Deliver feature\n\nIntent: Exercise dispatch\nApproach: Add file\nVerify: Frozen gate",
-                )):
-                    subprocess.run([str(step), *command], cwd=cwd, check=True, capture_output=True, timeout=10)
-                return TurnResult(True, 0, worker_state="completed")
-
-            self.assertEqual(request.sandbox, "cow")
-            self.assertNotEqual(cwd, Path(request.repo))
-            self.assertEqual(envelope.keys(), {
-                "branch", "head_sha", "main_base_sha", "diff_stat", "protect", "gate", "gate_verified",
-                "base_refresh_only", "plan",
-            })
-            self.assertEqual(envelope["gate"], gate)
-            self.assertEqual(envelope["gate_verified"], {"ok": True, "command": gate, "exit_code": 0})
-            self.assertEqual(envelope["protect"], ["AGENTS.md"])
-            self.assertEqual(envelope["head_sha"], git(cwd, "rev-parse", "HEAD").stdout.strip())
-            self.assertEqual(envelope["main_base_sha"], git(cwd, "rev-parse", "refs/heads/main").stdout.strip())
-            self.assertEqual(request.instructions.count(str(session)), 1)
-            self.assertTrue(request.instructions.endswith(self._read("prompts/CODE_REVIEW_PROMPT.md")))
-            self.assertEqual(request.output_schema, json.loads(self._read(f"prompts/{REVIEW_SCHEMA}")))
-            return TurnResult(True, 0, raw_text=json.dumps({
-                "verdict": "PASS", "intent_aligned": True, "problem_summary": "Verified pinned checkout",
-                "issues": [], "assumptions": [], "open_items": [],
-            }))
-
-        call("branch", "--plan", str(plan), "--gate", gate, "--protect", '["AGENTS.md"]')
-        with patch.object(runtime.runner, "run_turn", side_effect=turn):
-            work = call("work", "--verify-cmd", gate)
-            review = call("review")
-        self.assertEqual((review["repo_head_sha"], review["main_base_sha"]), (work["head_sha"], base))
-        self.assertEqual(len(seen), 2)
-
     def test_pr_summary_has_five_sections(self):
         workflows = self._read("rules/WORKFLOWS.md")
         template = workflows.split("```markdown\n## PR 审阅摘要\n", 1)[1].split("```", 1)[0]
@@ -398,6 +318,21 @@ class ObserverTests(unittest.TestCase):
                 {"event_id": "newer", "action": "merge_main"}, {"event_id": "older", "action": "probe"},
             ])
             self.assertEqual(_snapshot(root), before)
+
+    def test_query_orders_untimestamped_runs_by_mtime_ns(self):
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            init_repo(repo)
+            runs = repo / ".git" / "bbx" / "runs"
+            runs.mkdir(parents=True)
+            for mtime, run_id in enumerate(("a-old", "z-new"), start=1):
+                path = runs / f"{run_id}.json"
+                path.write_text(json.dumps({"run_id": run_id}), encoding="utf-8")
+                stamp = 1_000_000_000 + mtime * 100_000_000
+                os.utime(path, ns=(stamp, stamp))
+
+            status = self._query(repo, repo / "missing-logs")
+            self.assertEqual([row["run_id"] for row in status["runs"]], ["z-new", "a-old"])
 
     def test_sidecar_has_no_atlas_or_steward_references(self):
         for name in ("ro_query.py", "main.mjs", "core.mjs", "index.html", "app.js", "styles.css"):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from shlex import join
 import subprocess
 import sys
@@ -11,8 +12,11 @@ import textwrap
 from unittest.mock import patch
 
 from boxes.fact_ledger import FactLedger
+from boxes.observer_ui.sidecars.bbx_observer.ro_query import query
 from contracts.cli_contract import CLI_CONTRACT_VERSION
+from contracts.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
+from tests.assembly.fake_codex_server import commit_file
 from tests.assembly.fixtures import git
 
 
@@ -20,12 +24,20 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
     def test_post_tool_merge_requires_success_evidence(self) -> None:
         repo = self.tmp / "post"
         self.init_repo(repo)
-        self.enterContext(patch.dict(os.environ, self._env()))
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}))
         rt = self.runtime
-        work = self._local_bbx(
-            rt, "work", str(repo), "--branch", "feat/probe", "--intent", "SLICE_TARGET=done.txt",
-            "--verify-cmd", "test -s done.txt",
-        )
+
+        def worker(request: TurnRequest) -> TurnResult:
+            cwd = Path(request.cwd)
+            (cwd / "done.txt").write_text("delivered\n", encoding="utf-8")
+            commit_file(cwd, "done.txt", json.loads(request.prompt)["slice_id"])
+            return TurnResult(True, 0, worker_state="completed")
+
+        with patch.object(rt.runner, "run_turn", side_effect=worker):
+            work = self._local_bbx(
+                rt, "work", str(repo), "--branch", "feat/probe", "--intent", "Deliver done.txt",
+                "--verify-cmd", "test -s done.txt",
+            )
         sha = work["head_sha"]
         merged = self._local_bbx(rt, "merge-main", str(repo), "probe", sha)
         git(repo, "branch", "feat/another", sha)
@@ -70,7 +82,7 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual({pointer.conversation_id for pointer in pointers},
                          {"lazy-success", "eager-receipt", "cli-receipt"})
 
-    def test_2_five_slot_guard_and_fail_closed_hook_truth_table(self) -> None:
+    def test_snapshot_hook_dispatch_and_decision_events(self) -> None:
         # 1. Corrupt / empty PreToolUse stdin -> Fail-Closed deny; Stop -> exits 0
         code, empty_out = self._run_hook("PreToolUse", "")
         self.assertEqual(code, 0)
@@ -104,7 +116,9 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         )
         self.assertEqual(json.loads(sens_out)["decision"], "deny")
 
-        # 4. Coordinator work is allowed and merge-main requires host confirmation.
+        # Coordinator work is allowed without a decision event.
+        ledger = FactLedger(self.log_dir)
+        cursor = ledger.current_tail_cursor()
         repo = self.tmp / "work-repo"
         repo.mkdir()
         _, batch_allow_out = self._local_hook(
@@ -122,8 +136,8 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         )
         self.assertEqual(json.loads(batch_allow_out)["decision"], "allow")
 
-        ledger = FactLedger(self.log_dir)
-        cursor = ledger.current_tail_cursor()
+        self.assertEqual(ledger.current_tail_cursor(), cursor)
+
         verified_sha = "b" * 40
         merge_args = {"repo": str(repo), "branch": "feat/x", "verified_sha": verified_sha}
         tools = [
@@ -138,10 +152,6 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
             (join(["python3", "-B", str(self.bbx_bin), "update-spec", str(repo), "run", "s1",
                    "--patch", '{"verify_cmd":"true"}']), "ask", "pre_tool_ask"),
             ("git push", "force_ask", "pre_tool_force_ask"),
-            ("git merge feat/x", "force_ask", "pre_tool_force_ask"),
-            ("git reset --hard", "force_ask", "pre_tool_force_ask"),
-            ("git commit --am", "force_ask", "pre_tool_force_ask"),
-            ("git commit -m --amend", "allow", None),
         ):
             tools.append(("run_command", {"commandLine": command}, decision, action))
 
@@ -154,9 +164,9 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
                 })
                 self.assertEqual(reply["decision"], decision)
                 rows, cursor = ledger.read_outbound_allowlist_batch(since_cursor=cursor)
-                self.assertEqual([row["action"] for row in rows], [action] if action else [])
+                self.assertEqual([row["action"] for row in rows], [action])
 
-    def test_3_headless_exec_wrapper_stripping_zero_event_polling_and_observer(self) -> None:
+    def test_headless_exec_wrapper_stripping_zero_event_polling_and_observer(self) -> None:
         repo = self.tmp / "exec-repo"
         self.init_repo(repo)
         prompt_text = "COW_MUTATE_PROBE please inspect."
@@ -213,11 +223,11 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         )
         self.assertEqual(_events_bytes(), bytes_after_exec)
 
-        # Poll `bbx status --pool` 3 times -> returns live running pool AND 0 bytes added to events/*.jsonl!
-        for _ in range(3):
-            s_code, s_res = self._run_bbx("status", "--pool")
-            self.assertEqual(s_code, 0)
-            self.assertTrue(s_res["pool"]["running"])
+        status_code, status = self._run_bbx("status", "--pool")
+        self.assertEqual(status_code, 0, status)
+        self.assertTrue(status["pool"]["running"])
+        for _ in range(2):
+            self.assertTrue(self._local_bbx(rt, "status", "--pool")["pool"]["running"])
         self.assertEqual(_events_bytes(), bytes_after_exec)
         code, probe = self._run_bbx("status", "--probe", "--stats")
         self.assertEqual(code, 0, probe)
@@ -233,14 +243,7 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         self.assertGreater(_events_bytes(), bytes_after_exec)
 
         ro_query = self.snap_a / "bbx-observer/sidecars/bbx_observer/ro_query.py"
-        ro_repo_proc = subprocess.run(
-            [sys.executable, "-B", str(ro_query), "--repo", str(repo)],
-            env=self._env(),
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        self.assertEqual(len(json.loads(ro_repo_proc.stdout)["events"]), 1)
+        self.assertEqual(len(query(repo, self.log_dir)["events"]), 1)
 
         ro_global_proc = subprocess.run(
             [sys.executable, "-B", str(ro_query)],

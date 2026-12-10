@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 import json
 import os
+from pathlib import Path
+from shlex import quote
 import subprocess
 import sys
 import tomllib
 from unittest.mock import patch
 
-from boxes.observer_ui.sidecars.bbx_observer.ro_query import query
-from contracts.worktree_contract import RUN_LOCKS_SUBDIR
+from contracts.ledger_contract import FactEventInput
+from contracts.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
+from tests.assembly.fake_codex_server import commit_file
 
 
 class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
@@ -19,14 +23,24 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
         super().setUp()
         self.enterContext(patch.dict(os.environ, self._env()))
 
+    @staticmethod
+    def _seed_file(request: TurnRequest, filename: str) -> TurnResult:
+        cwd = Path(request.cwd)
+        target = cwd / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("delivered\n", encoding="utf-8")
+        commit_file(cwd, filename, json.loads(request.prompt)["slice_id"])
+        return TurnResult(True, 0, worker_state="completed")
+
     def test_readonly_observer_ledger_end_to_end(self) -> None:
         repo = self.tmp / "observer-ledger"
         self.init_repo(repo)
         run_id, branch = "observer-run", "feat/observer"
-        work = self._local_bbx(
-            self.runtime, "work", str(repo), "--branch", branch, "--run-id", run_id,
-            "--intent", "SLICE_TARGET=done.txt", "--verify-cmd", "test -s done.txt",
-        )
+        with patch.object(self.runtime.runner, "run_turn", side_effect=lambda request: self._seed_file(request, "done.txt")):
+            work = self._local_bbx(
+                self.runtime, "work", str(repo), "--branch", branch, "--run-id", run_id,
+                "--intent", "Deliver done.txt", "--verify-cmd", "test -s done.txt",
+            )
         verified_sha = work["head_sha"]
         merged = self._local_bbx(self.runtime, "merge-main", str(repo), branch, verified_sha)
 
@@ -56,7 +70,7 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
             [(row["event_id"], row["component"], row["action"], row["exit_code"]) for row in out["events"]],
         )
 
-    def test_hook_identity_config_and_observer_regressions(self) -> None:
+    def test_hook_identity_and_readonly_pool_config(self) -> None:
         # ISSUE-2 & ISSUE-12: Malformed non-string identity field fails closed; normal abstain tool returns 'allow'
         _, bad_id_out = self._local_hook(
             self.runtime, "PreToolUse",
@@ -96,46 +110,93 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(fs_map.get(str(self.home / ".codex" / "config.toml")), "none")
         self.assertNotIn(str(self.home / ".codex"), fs_map)
 
-        # ISSUE-13: ro_query sorts newer run z-new ahead of older run a-old using mtime_ns fallback!
-        run_dir = repo / ".git" / "bbx" / RUN_LOCKS_SUBDIR
-        for mtime, rid in enumerate(("a-old", "z-new"), start=1):
-            self._local_bbx(
-                self.runtime,
-                "work",
-                str(repo),
-                "--branch",
-                f"feat/{rid}",
-                "--goal",
-                rid,
-                "--run-id",
-                rid,
-                "--slices",
-                json.dumps([{"slice_id": "s1", "spec": {"intent": "x", "scope": {"allowed": ["a/**"]}, "verify_cmd": "true"}}]),
-                "--max-attempts", "1",
-                expected_code=1,
-            )
-            os.utime(run_dir / f"{rid}.json", (mtime, mtime))
-        run_ids = [row["run_id"] for row in query(repo, self.log_dir)["runs"]]
-        self.assertEqual(run_ids[:2], ["z-new", "a-old"])
-
-        # ISSUE-10 & ISSUE-11:
-        # (a) When worker succeeds (SLICE_TARGET) and verify_cmd fails ('false'), PostToolUse is NOT deduplicated away!
+    def test_run_preflight_event_distinguishes_proxy_and_verifier_failures(self) -> None:
+        repo = self.tmp / "run-receipts"
+        self.init_repo(repo)
         self.runtime.occ.batch_init(
-            repo, branch="feat/vfail", goal="vfail", run_id="vfail-run",
-            slices=[{"slice_id": "s1", "intent": "SLICE_TARGET=a/f.py",
-                     "scope": {"allowed": ["a/**"]}, "verify_cmd": "false"}],
+            repo, branch="feat/vfail", goal="Check run receipts", run_id="vfail-run",
+            slices=[
+                {"slice_id": "verify", "intent": "Deliver a/f.py",
+                 "scope": {"allowed": ["a/**"]}, "verify_cmd": "false"},
+                {"slice_id": "proxy", "intent": "Deliver b/f.py",
+                 "scope": {"allowed": ["b/**"]}, "verify_cmd": "true"},
+            ],
         )
-        res_run = self._local_bbx(self.runtime, "run", str(repo), "vfail-run", "s1", "--auto-stage", expected_code=1)
-        self.assertFalse(res_run["ok"])
-        self.assertNotIn("preflight_event_id", res_run)
+        with patch.object(self.runtime.runner, "run_turn", side_effect=lambda request: self._seed_file(request, "a/f.py")):
+            failed = self._local_bbx(
+                self.runtime, "run", str(repo), "vfail-run", "verify", "--auto-stage", expected_code=1,
+            )
+        self.assertEqual(failed["reason"], "VERIFY_NONZERO_EXIT")
+        self.assertNotIn("preflight_event_id", failed)
 
-        # (b) Proxy failure on bbx run DOES carry preflight_event_id and deduplicates in PostToolUse!
-        rc_pfail, res_pfail = self._run_bbx(
-            "run",
-            str(repo),
-            "z-new",
-            "s1",
-            extra_env={"BBX_PROXY_HOST": "not-an-ip"},
+        code, failed_probe = self._run_bbx(
+            "run", str(repo), "vfail-run", "proxy", extra_env={"BBX_PROXY_HOST": "not-an-ip"},
         )
-        self.assertNotEqual(rc_pfail, 0)
-        self.assertTrue(res_pfail.get("preflight_event_id"))
+        self.assertNotEqual(code, 0)
+        self.assertTrue(failed_probe.get("preflight_event_id"))
+
+
+class AssemblySessionPointerTests(_assembly_test_base.RuntimeTestBase):
+    def test_stop_and_merge_main_hooks_emit_normalized_session_pointers(self) -> None:
+        root = self.tmp
+        real_repo = root / "real-repo"
+        real_repo.mkdir()
+        link_repo = root / "symlink-repo"
+        link_repo.symlink_to(real_repo, target_is_directory=True)
+        repo_hash = "repo_" + sha256(str(real_repo).encode("utf-8", "surrogatepass")).hexdigest()[:12]
+        brain_dir = root / "brain" / "conv-plan-01"
+        logs_dir = brain_dir / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        transcript = logs_dir / "transcript.jsonl"
+        transcript.write_text('{"step_index":0,"type":"USER_INPUT","content":"hello"}\n', encoding="utf-8")
+
+        runtime = self.runtime
+        ledger = runtime.ledger
+        stop_payload = {
+            "conversationId": "conv-plan-01",
+            "workspacePaths": [str(link_repo)],
+            "transcriptPath": str(transcript),
+        }
+        (brain_dir / "task.md").write_text("# Task\n", encoding="utf-8")
+        (brain_dir / "walkthrough.md").write_text("# Walkthrough\n", encoding="utf-8")
+        result = self._local_hook(
+            runtime, "Stop", json.dumps({
+                **stop_payload, "artifactDirectoryPath": str(brain_dir), "lastUserInput": "fix typo",
+            }),
+        )
+        self.assertEqual(result, (0, ""))
+        self.assertEqual(ledger.read_local_session_pointers()[0], ())
+
+        (brain_dir / "implementation_plan.md").write_text("# Plan\n", encoding="utf-8")
+        for _ in range(2):
+            result = self._local_hook(
+                runtime, "Stop", json.dumps({**stop_payload, "lastUserInput": "looks good"}),
+            )
+            self.assertEqual(result, (0, ""))
+        (stop_pointer,), cursor = ledger.read_local_session_pointers()
+        self.assertEqual(stop_pointer.repo_hash, repo_hash)
+
+        cli_event = ledger.append_event(
+            FactEventInput("worktree_occ", "merge_main", 0, workspace=str(real_repo), repo=str(real_repo))
+        )
+        result = self._local_hook(
+            runtime, "PostToolUse", json.dumps({
+                **stop_payload,
+                "conversationId": "conv-merge-02",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": f"bbx merge-main {quote(str(link_repo))} feat/x {'a' * 40}"},
+                },
+                "toolResult": {"output": json.dumps({"ok": True, "preflight_event_id": str(cli_event)})},
+            }),
+        )
+        self.assertEqual(result, (0, ""))
+
+        (merge_pointer,), _ = ledger.read_local_session_pointers(repo_hash=repo_hash, since_cursor=cursor)
+        self.assertEqual((stop_pointer.action, stop_pointer.conversation_id), ("stop_check", "conv-plan-01"))
+        self.assertEqual((merge_pointer.action, merge_pointer.conversation_id), ("merge_main", "conv-merge-02"))
+        for pointer in (stop_pointer, merge_pointer):
+            self.assertEqual(pointer.repo, str(real_repo))
+            self.assertEqual(pointer.workspace, str(real_repo))
+            self.assertEqual(pointer.artifact_dir, str(brain_dir))
+            self.assertEqual(pointer.transcript_path, str(transcript))

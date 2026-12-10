@@ -4,13 +4,13 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
-import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from scripts import route_affected_tests as router
 from scripts.checks import check_docs_and_notes
+from tests.assembly.fixtures import git, init_repo
 
 
 class RoutingTests(unittest.TestCase):
@@ -18,18 +18,13 @@ class RoutingTests(unittest.TestCase):
         repo = tempfile.TemporaryDirectory()
         self.addCleanup(repo.cleanup)
         self.root = Path(repo.name)
-        self.git("init", "-q", "-b", "main")
-        self.write(".gitignore", "ignored.tmp\n")
-        self.write("README.md", "Initial content\n")
-        self.base = self.commit("baseline")
+        self.base = init_repo(self.root, {
+            ".gitignore": "ignored.tmp\n",
+            "README.md": "Initial content\n",
+        })
 
     def git(self, *args):
-        return subprocess.check_output(
-            ["git", "-c", "user.name=Routing test", "-c", "user.email=routing@example.test",
-             "-c", "core.hooksPath=/dev/null", "-C", str(self.root), *args],
-            stderr=subprocess.PIPE,
-            text=True,
-        ).strip()
+        return git(self.root, "-c", "core.hooksPath=/dev/null", *args).stdout.strip()
 
     def write(self, path, content="fixture\n"):
         file = self.root / path
@@ -309,11 +304,6 @@ class RoutingTests(unittest.TestCase):
                     self.assertIn(diagnostic, errors.getvalue())
                     run.assert_not_called()
 
-    def test_malformed_diff_output_is_rejected(self):
-        for output in (b"M\0missing_terminator", b"R100\0missing_destination\0", b"U\0conflict.py\0"):
-            with self.subTest(output=output), self.assertRaises(ValueError):
-                list(router._diff_paths(output))
-
     def test_dry_run_reports_reason_and_does_not_start_checks(self):
         output = StringIO()
         self.write("README.md", "Updated\n")
@@ -327,6 +317,11 @@ class RoutingTests(unittest.TestCase):
 
 
 class RouteExecutionTests(unittest.TestCase):
+    def test_malformed_diff_output_is_rejected(self):
+        for output in (b"M\0missing_terminator", b"R100\0missing_destination\0", b"U\0conflict.py\0"):
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                list(router._diff_paths(output))
+
     def test_git_oid_accepts_both_hex_cases_for_supported_hashes(self):
         for oid in (b"aF" * 20, b"Ab" * 32):
             with self.subTest(oid=oid):

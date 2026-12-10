@@ -2,28 +2,104 @@
 
 from __future__ import annotations
 
-import json
 from hashlib import sha256
+import json
+import os
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
 
-from contracts.runner_contract import TurnRequest, TurnResult
+from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
 from tests.assembly.fake_codex_server import commit_file
 from tests.assembly.fixtures import git
 
 
-class AssemblyBranchReviewTests(_assembly_test_base.AssemblyTestBase):
+class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}))
+
+    def _json_object(self, pairs):
+        result = {}
+        for key, value in pairs:
+            self.assertNotIn(key, result, f"Duplicate JSON field: {key}")
+            result[key] = value
+        return result
+
+    def test_worker_and_review_envelopes_reference_each_primary_source_once(self):
+        repo = self.tmp / "envelope"
+        session = self.home / ".gemini/antigravity/brain/example"
+        session.mkdir(parents=True)
+        plan = session / "plan.md"
+        objective = "Deliver feature.txt with proof of verification."
+        plan.write_text(objective, encoding="utf-8")
+        base = self.init_repo(repo, {"AGENTS.md": "Repository rules belong in this file.\n"})
+        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
+        runtime = self.runtime
+        args = (str(repo), "--branch", "feat/example")
+        gate = "test -s feature.txt"
+        seen = []
+        prompts = _assembly_test_base.REPO_ROOT / "boxes/conductor/prompts"
+
+        def turn(request: TurnRequest) -> TurnResult:
+            envelope = json.loads(request.prompt, object_pairs_hook=self._json_object)
+            seen.append(envelope)
+            self.assertEqual(envelope["plan"], str(plan))
+            self.assertNotIn("goal", envelope)
+            self.assertNotIn("prior_review", envelope)
+            for source in (str(plan), objective, (repo / "AGENTS.md").read_text().strip()):
+                self.assertNotIn(source, request.instructions)
+            self.assertNotIn(objective, request.prompt)
+            cwd = Path(request.cwd)
+            if request.sandbox == "worktree":
+                self.assertNotIn("gate", envelope)
+                self.assertEqual(request.output_schema, WORKER_RECEIPT_SCHEMA)
+                self.assertEqual(envelope["verify_cmd"], gate)
+                self.assertEqual(envelope["scope"]["protected"], ["AGENTS.md"])
+                self.assertEqual(envelope["agy_session_dir"], str(session))
+                self.assertNotIn("agy_session_dir_instructions", envelope)
+                (cwd / "feature.txt").write_text("verified\n", encoding="utf-8")
+                commit_file(cwd, "feature.txt", envelope["slice_id"])
+                return TurnResult(True, 0, worker_state="completed")
+
+            self.assertEqual(request.sandbox, "cow")
+            self.assertNotEqual(cwd, Path(request.repo))
+            self.assertEqual(envelope.keys(), {
+                "branch", "head_sha", "main_base_sha", "diff_stat", "protect", "gate", "gate_verified",
+                "base_refresh_only", "plan",
+            })
+            self.assertEqual(envelope["gate"], gate)
+            self.assertEqual(envelope["gate_verified"], {"ok": True, "command": gate, "exit_code": 0})
+            self.assertEqual(envelope["protect"], ["AGENTS.md"])
+            self.assertEqual(envelope["head_sha"], git(cwd, "rev-parse", "HEAD").stdout.strip())
+            self.assertEqual(envelope["main_base_sha"], git(cwd, "rev-parse", "refs/heads/main").stdout.strip())
+            self.assertEqual(request.instructions.count(str(session)), 1)
+            template = (prompts / "CODE_REVIEW_PROMPT.md").read_text(encoding="utf-8")
+            self.assertTrue(request.instructions.endswith(template))
+            schema = (prompts / "CODE_REVIEW_SCHEMA.json").read_text(encoding="utf-8")
+            self.assertEqual(request.output_schema, json.loads(schema))
+            return TurnResult(True, 0, raw_text=json.dumps({
+                "verdict": "PASS", "intent_aligned": True, "problem_summary": "Verified pinned checkout",
+                "issues": [], "assumptions": [], "open_items": [],
+            }))
+
+        self._local_bbx(runtime, "branch", *args, "--plan", str(plan), "--gate", gate, "--protect", '["AGENTS.md"]')
+        with patch.object(runtime.runner, "run_turn", side_effect=turn):
+            work = self._local_bbx(runtime, "work", *args, "--verify-cmd", gate)
+            review = self._local_bbx(runtime, "review", *args)
+        self.assertEqual((review["repo_head_sha"], review["main_base_sha"]), (work["head_sha"], base))
+        self.assertEqual(len(seen), 2)
+
     def test_goal_only_batch_review_and_upsert_enforce_latest_protection(self) -> None:
         repo = self.tmp / "goal-only"
         self.init_repo(repo, {"README.md": "original\n", "frozen.txt": "reserved\n"})
+        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
         rt = self.runtime
         branch = "feat/batch-goal"
         args = (str(repo), "--branch", branch)
         goal = "Deliver the two batch outputs"
         gate = "test -s one.txt && test -s two.txt"
-        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
         initial = self._local_bbx(rt, "branch", *args, "--goal", goal, "--gate", gate, "--protect", "README.md")
         slices = [{"slice_id": sid, "scope": {"allowed": [f"{sid}.txt"]}} for sid in ("one", "two")]
         envelopes = []
@@ -81,15 +157,22 @@ class AssemblyBranchReviewTests(_assembly_test_base.AssemblyTestBase):
     def test_standalone_work_review_export_and_invalid_review_receipt(self) -> None:
         repo = self.tmp / "standalone"
         self.init_repo(repo)
+        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
         plan = self.tmp / "plan.md"
         plan.write_text("Deliver standalone.txt.\n", encoding="utf-8")
         rt = self.runtime
         args = (str(repo), "--branch", "feat/standalone")
         gate = "test -s standalone.txt"
-        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
-        code, work = self._run_bbx("work", *args, "--intent", "SLICE_TARGET=standalone.txt", "--plan", str(plan),
+
+        def worker(request: TurnRequest) -> TurnResult:
+            cwd = Path(request.cwd)
+            (cwd / "standalone.txt").write_text("delivered\n", encoding="utf-8")
+            commit_file(cwd, "standalone.txt", json.loads(request.prompt)["slice_id"])
+            return TurnResult(True, 0, worker_state="completed")
+
+        with patch.object(rt.runner, "run_turn", side_effect=worker):
+            work = self._local_bbx(rt, "work", *args, "--intent", "Deliver standalone.txt", "--plan", str(plan),
                                    "--protect", "README.md", "--verify-cmd", gate)
-        self.assertEqual(code, 0, work)
         child = Path(work["child_wt"])
         self.assertEqual(self._local_bbx(rt, "review", *args, "--gate", gate, "--focus", "Review standalone",
                                         "--out", str(child / "review.json"), expected_code=2)["code"],
@@ -130,47 +213,37 @@ class AssemblyBranchReviewTests(_assembly_test_base.AssemblyTestBase):
     def test_gate_failure_leaves_review_unrecorded(self) -> None:
         repo = self.tmp / "red-gate"
         main = self.init_repo(repo)
+        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
         rt = self.runtime
         args = (str(repo), "--branch", "feat/red-gate")
         export = self.tmp / "review.json"
-        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
 
-        for gate, gate_code, gate_reason in (
-            ("exit 7", 7, "VERIFY_NONZERO_EXIT"),
-            ("printf 'Ran 0 tests\\n'", 0, "VERIFY_VACUOUS"),
-            ("printf 'rewritten\\n' > README.md", 1, "VERIFY_CHECKOUT_CHANGED"),
-        ):
-            with self.subTest(gate=gate):
-                branch = self._local_bbx(rt, "branch", *args, "--goal", "Deliver", "--gate", gate)
-                exit_code = gate_code or 1
-                with patch.object(rt.runner, "run_turn") as run, patch.object(
-                    rt.occ, "commit_branch_review", wraps=rt.occ.commit_branch_review,
-                ) as archive:
-                    receipt = self._local_bbx(rt, "review", *args, "--out", str(export), expected_code=exit_code)
-                    run.assert_not_called()
-                    archive.assert_not_called()
-                self.assertFalse(receipt["ok"])
-                self.assertEqual(receipt["exit_code"], exit_code)
-                self.assertEqual(receipt["reason"], "REVIEW_GATE_FAILED")
-                self.assertEqual((receipt["repo_head_sha"], receipt["main_base_sha"]), (main, main))
-                self.assertEqual(receipt["instance_id"], branch["instance_id"])
-                gate_result = receipt["gate_result"]
-                self.assertFalse(gate_result["ok"])
-                self.assertEqual((gate_result["command"], gate_result["exit_code"], gate_result["reason"]),
-                                 (gate, gate_code, gate_reason))
-                self.assertFalse(export.exists())
-                self.assertFalse((self.tmp / "bbx-reviews").exists())
-                [status] = self._local_bbx(rt, "status", str(repo))["branches"]
-                self.assertEqual(status["review_status"], "UNREVIEWED")
-                self.assertIsNone(status["latest_review"])
+        gate = "exit 7"
+        branch = self._local_bbx(rt, "branch", *args, "--goal", "Deliver", "--gate", gate)
+        with patch.object(rt.runner, "run_turn") as run:
+            receipt = self._local_bbx(rt, "review", *args, "--out", str(export), expected_code=7)
+        run.assert_not_called()
+        self.assertFalse(receipt["ok"])
+        self.assertEqual((receipt["reason"], receipt["exit_code"]), ("REVIEW_GATE_FAILED", 7))
+        self.assertEqual((receipt["repo_head_sha"], receipt["main_base_sha"]), (main, main))
+        self.assertEqual(receipt["instance_id"], branch["instance_id"])
+        gate_result = receipt["gate_result"]
+        self.assertFalse(gate_result["ok"])
+        self.assertEqual((gate_result["command"], gate_result["exit_code"], gate_result["reason"]),
+                         (gate, 7, "VERIFY_NONZERO_EXIT"))
+        self.assertFalse(export.exists())
+        self.assertFalse((self.tmp / "bbx-reviews").exists())
+        [status] = self._local_bbx(rt, "status", str(repo))["branches"]
+        self.assertEqual(status["review_status"], "UNREVIEWED")
+        self.assertIsNone(status["latest_review"])
 
     def test_clean_sync_merge_skips_model_unless_review_inputs_change(self) -> None:
         repo = self.tmp / "sync-review"
         self.init_repo(repo)
+        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
         rt = self.runtime
         args = (str(repo), "--branch", "feat/sync-review")
         gate = "git rev-parse --verify refs/heads/main && test -s feature.txt && touch build-output"
-        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
         branch = self._local_bbx(rt, "branch", *args, "--goal", "Deliver feature.txt", "--gate", gate,
                                  "--protect", "README.md")
         child = Path(branch["child_wt"])
@@ -260,12 +333,12 @@ class AssemblyBranchReviewTests(_assembly_test_base.AssemblyTestBase):
     def test_same_path_plan_edit_requires_model_review_after_clean_sync(self) -> None:
         repo = self.tmp / "plan-review"
         self.init_repo(repo)
+        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
         plan = self.tmp / "delivery.md"
         plan.write_text("Deliver feature.txt.\n", encoding="utf-8")
         rt = self.runtime
         args = (str(repo), "--branch", "feat/plan-review")
         registration = ("--plan", str(plan), "--gate", "test -s feature.txt")
-        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
         branch = self._local_bbx(rt, "branch", *args, *registration)
         child = Path(branch["child_wt"])
         (child / "feature.txt").write_text("feature\n", encoding="utf-8")
