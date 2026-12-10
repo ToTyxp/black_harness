@@ -209,8 +209,11 @@ def _handle_branch(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
         gate=args.gate,
         protect=tuple(args.protect or ()),
         agy_session_dir=_session_from_plan(plan, args.agy_session),
+        base_ref=args.base if args.base is not None else BranchContract.base_ref,
     )
-    snapshot = rt.occ.branch_configure(args.repo, args.branch, contract, reset=args.reset)
+    snapshot = rt.occ.branch_configure(
+        args.repo, args.branch, contract, reset=args.reset, base_specified=args.base is not None,
+    )
     status = rt.occ.resolve_child_worktree(args.repo, args.branch)
     return {
         "ok": True, "branch": snapshot.target_ref.removeprefix("refs/heads/"),
@@ -347,11 +350,12 @@ def _handle_review(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
         _check_verifiers(rt, "review", review.sandbox_cwd, {"gate": gate})
         extra_protect = args.protect or []
         protect = list(dict.fromkeys((*contract.protect, *extra_protect)))
-        receipt = {
-            "repo_head_sha": review.head_sha,
+        base_evidence = {
+            "base_ref": review.base_ref,
+            "base_sha": review.main_base_sha,
             "main_base_sha": review.main_base_sha,
-            "instance_id": review.instance_id,
         }
+        receipt = {**base_evidence, "repo_head_sha": review.head_sha, "instance_id": review.instance_id}
         gate_result = rt.occ.verify_checkout(review.sandbox_cwd, gate)
         if not gate_result["ok"]:
             exit_code = gate_result["exit_code"] or 1
@@ -361,15 +365,20 @@ def _handle_review(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
         uses_frozen_objective = bool(contract.plan or (contract.goal and not plan))
         frozen_plan = plan if contract.plan else None
         plan_sha256 = _plan_sha256(frozen_plan)
-        gate_only_refresh = (review.zero_overlap_eligible and uses_frozen_objective and not focus
-                             and set(extra_protect).issubset(contract.protect)
-                             and (not frozen_plan
-                                  or (plan_sha256 is not None and plan_sha256 == review.last_plan_sha256)))
+        if review.aggregated_children_eligible:
+            gate_only_eligible = bool(contract.gate) and args.focus is None
+        else:
+            gate_only_eligible = (
+                review.zero_overlap_eligible
+                and (not frozen_plan or (plan_sha256 is not None and plan_sha256 == review.last_plan_sha256))
+            )
+        gate_only_refresh = (gate_only_eligible and uses_frozen_objective and not focus
+                             and set(extra_protect).issubset(contract.protect))
         if not gate_only_refresh:
             prompt = {
                 "branch": review.branch,
                 "head_sha": review.head_sha,
-                "main_base_sha": review.main_base_sha,
+                **base_evidence,
                 "diff_stat": review.diff_stat,
                 "protect": protect,
                 "gate": gate,
@@ -394,10 +403,11 @@ def _handle_review(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
             if plan_sha256 is not None and plan_sha256 != _plan_sha256(frozen_plan):
                 plan_sha256 = None
     if gate_only_refresh:
-        summary = (
-            f"Carried forward the aligned PASS from review round {review.last_passed_round}. "
-            f"The gate {gate!r} exited 0 at HEAD {review.head_sha} with main at {review.main_base_sha}."
-        )
+        evidence = ("Verified that aligned PASS child merges cover the branch diff."
+                    if review.aggregated_children_eligible else
+                    f"Carried forward the aligned PASS from review round {review.last_passed_round}.")
+        summary = (f"{evidence} The gate {gate!r} exited 0 at HEAD {review.head_sha} "
+                   f"with {review.base_ref} at {review.main_base_sha}.")
         report = {
             "verdict": "PASS", "intent_aligned": True, "problem_summary": summary,
             "issues": [], "assumptions": [], "open_items": [],
@@ -541,6 +551,25 @@ def _handle_merge_main(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str,
     return {"ok": True, **res}, 0
 
 
+def _handle_merge_branch(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
+    started = time.monotonic()
+    res = dict(rt.occ.merge_branch(args.repo, args.branch, args.verified_sha, cleanup=bool(args.cleanup)))
+    evt_id = safe_append_event(
+        rt.ledger,
+        FactEventInput(
+            component="worktree_occ",
+            action="merge_branch",
+            exit_code=0,
+            workspace=str(args.repo),
+            repo=str(args.repo),
+            duration_ms=int((time.monotonic() - started) * 1000),
+        ),
+    )
+    if evt_id:
+        res["preflight_event_id"] = evt_id
+    return {"ok": True, **res}, 0
+
+
 def _handle_exec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
     _check_host_paths(rt, "exec", {
         "repo": str(args.repo), "prompt": args.prompt, "instructions": args.instructions,
@@ -645,6 +674,7 @@ _HANDLERS = {
     "recast": _handle_recast,
     "land-batch": _handle_land_batch,
     "merge-main": _handle_merge_main,
+    "merge-branch": _handle_merge_branch,
     "exec": _handle_exec,
     "status": _handle_status,
     "gc": _handle_gc,

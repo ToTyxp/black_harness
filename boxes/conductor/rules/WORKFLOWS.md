@@ -5,7 +5,7 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 
 # BBX 派工与合流手册
 
-主控使用 10 个原生 MCP 工具。CLI 提供对应的 10 个子命令及 `recast`、`gc`，共 12 个。示例使用 `~/.gemini/config/plugins/bbx-runtime/bin/bbx`，设置 `BBX_RUNTIME_BIN` 时改用该变量指向的可执行文件。MCP 的仓库和文件参数传宿主绝对路径。`bbx_review` 自动从同快照只读 `bbx-conductor/prompts/` 加载审查提示词与 `CODE_REVIEW_SCHEMA.json`，并将归档报告自动落盘至工作树外的受控只读 `scratch/` 或临时目录（`--out` 同样禁止写入 `child_wt`）；`bbx_exec` 的提示词与 Schema 参数同样严禁指向 `child_wt` 或切片工作树。
+主控使用 11 个原生 MCP 工具。CLI 提供对应的 11 个子命令及 `recast`、`gc`，共 13 个。示例使用 `~/.gemini/config/plugins/bbx-runtime/bin/bbx`，设置 `BBX_RUNTIME_BIN` 时改用该变量指向的可执行文件。MCP 的仓库和文件参数传宿主绝对路径。`bbx_review` 自动从同快照只读 `bbx-conductor/prompts/` 加载审查提示词与 `CODE_REVIEW_SCHEMA.json`，并将归档报告自动落盘至工作树外的受控只读 `scratch/` 或临时目录（`--out` 同样禁止写入 `child_wt`）；`bbx_exec` 的提示词与 Schema 参数同样严禁指向 `child_wt` 或切片工作树。
 
 | 用途 | MCP 工具 | CLI 等价入口 |
 | --- | --- | --- |
@@ -14,6 +14,7 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 | 核心 · 分支收口审查 | `bbx_review` | `bbx review` |
 | 核心 · 探路核验与沙箱快验 | `bbx_exec` | `bbx exec` |
 | 核心 · 合回主干 | `bbx_merge_main` | `bbx merge-main` |
+| 核心 · 合回冻结父分支（仅主控） | `bbx_merge_branch` | `bbx merge-branch` |
 | 核心 · 查询状态 | `bbx_status` | `bbx status` |
 | 恢复 · 运行或续跑切片 | `bbx_run` | `bbx run` |
 | 恢复 · 合流到交付分支 | `bbx_land_batch` | `bbx land-batch` |
@@ -22,10 +23,13 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 
 ## `bbx_branch` 确定性分支快照与三层交付
 
-主控唤起 [bbx-squad-lead](../agents/bbx-squad-lead.md) 前，先调用 `bbx_branch` 一次性创建 `child_wt` 并在 `.git/bbx/instances/` 单文件快照中原子冻结 `protect`、一手 `plan` 路径（位于 `brain/<cid>/` 时自动推导 `agy_session_dir`；跳过 `/plan` 的常规任务传 `goal`）和分支总门禁 `gate`。用户中途批准调整保护边界或门禁时，主控重调 `bbx_branch` 原地递增 `contract_version` 更新快照（外部手工重建同名分支需清空历史时可加 `--reset`）；队长无权调用 `bbx_branch`。
+主控唤起 [bbx-squad-lead](../agents/bbx-squad-lead.md) 前，先调用 `bbx_branch` 一次性创建 `child_wt` 并在 `.git/bbx/instances/` 单文件快照中原子冻结 `base_ref`、`protect`、一手 `plan` 路径（位于 `brain/<cid>/` 时自动推导 `agy_session_dir`；跳过 `/plan` 的常规任务传 `goal`）和分支总门禁 `gate`。用户中途批准调整保护边界或门禁时，主控重调 `bbx_branch` 原地递增 `contract_version` 更新快照（外部手工重建同名分支需清空历史时可加 `--reset`）；队长无权调用 `bbx_branch`。
+
+树干命名 `feat/<plan>`，默认从 `main` 创建。单线 Plan 直接用树干分波开发。并行方向使用扁平分支名 `feat/<plan>--<sub>` 并指定树干为基准。更新快照时省略 `--base` 保留原基准，变更基准需要重建实例。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx branch <repo> --branch feat/<slug> --plan <plan_file> --gate "<gate_cmd>" --protect '["AGENTS.md","docs/architecture.md","tests/contracts/**"]'
+~/.gemini/config/plugins/bbx-runtime/bin/bbx branch <repo> --branch feat/<plan>--<sub> --base feat/<plan> --goal "<child_goal>" --gate "<child_gate>"
 ```
 
 随后主控按 [GEMINI.md 的动码与交付规则](GEMINI.md#动码与交付) 选模，首行仅传分支锁唤起队长，禁止重抄计划正文或 `AGENTS.md` 规则，禁止下达「直到 `PASS`」的无上限返工指令。
@@ -55,9 +59,9 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 
 无详案广域摸底用 `bbx_exec(sandbox="readonly", multi_agent=true, prompt_text=...)`；`handoff` 薄接线或解冲突后需要一次性隔离快验排障时可在 `child_wt` 调用 `bbx_exec(repo=<child_wt>, sandbox="cow", prompt_text=...)`；主控单发计划核验用 `bbx_exec(sandbox="readonly")` 配合 `PLAN_AUDIT_PROMPT.md`。
 
-波次全部合流后，队长调用 `bbx_review(repo, branch)`（2 键省略态；仅存在 `handoff` 薄接线等现场增量点时填简短 `focus`，跨多模块或多套重门禁时加 `multi_agent=true`）。运行时校验已登记 `child_wt` 干净、双 OID 原子定格 `HEAD` 与 `refs/heads/main`、自动落盘只读归档报告并通过 CAS 追加至分支快照 `reviews[]`（实时比对 Git OID 与契约版本识别 `UNREVIEWED` / `FRESH` / `HEAD_ADVANCED` / `MAIN_DRIFTED` / `CONTRACT_CHANGED`）。
+波次全部合流后，队长调用 `bbx_review(repo, branch)`（2 键省略态；仅存在 `handoff` 薄接线等现场增量点时填简短 `focus`，跨多模块或多套重门禁时加 `multi_agent=true`）。运行时校验已登记 `child_wt` 干净、双 OID 原子定格 `HEAD` 与 快照 `base_ref`、自动落盘只读归档报告并通过 CAS 追加至分支快照 `reviews[]`（实时比对 Git OID 与契约版本识别 `UNREVIEWED` / `FRESH` / `HEAD_ADVANCED` / `MAIN_DRIFTED` / `CONTRACT_CHANGED`）。
 
-以 `bbx_review` 回执的 `repo_head_sha` 为 `reviewed_sha` 唯一依据。仅主干基准漂移时重调 `bbx_review` 刷新 `main_base_sha` 重取证据，禁止补派 `bbx_work`，修复轮次维持原值。其余 `ISSUES_FOUND` 最多补派 2 轮 `bbx_work` 并用 `bbx_review` 复审（分支快照自动挂载最新阻断 `prior_review`）。第 2 轮复审仍有阻断项、无有效回执或受审 SHA 无法对齐当前 HEAD 时，队长立即停手按实交回（门禁未过可留空 `verified_sha`），主控不得调用 `merge-main`，呈报用户裁决。
+以 `bbx_review` 回执的 `repo_head_sha` 为 `reviewed_sha` 唯一依据。仅基准漂移时重新取证并复验，修复轮次维持原值。对 `ISSUES_FOUND`，队长每次获派最多补派 2 轮 `bbx_work` 并复审，分支快照挂载最新 `prior_review`。到窗口上限、原地打转、越界或取不到有效证据时立即交回实证。主控仅在根因明确、修复收敛且遵守锁定 Plan 与 `protect` 时自主续批，最多再批 3 个窗口，累计至多 8 轮。同一分支的同步复验中，已用轮次继续计入。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx review <repo> --branch feat/<slug>
@@ -66,13 +70,16 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <repo> --sandbox readonly --agy-session <cid> --instructions <conductor_prompts>/PLAN_AUDIT_PROMPT.md --prompt <plan_scope> --out <audit_out> --effort <level>
 ```
 
-## `bbx_merge_main` 主干交付
+## `bbx_merge_branch` 树内合流与 `bbx_merge_main` 主干交付
 
-队长在 `child_wt` 用只读 Git 做确定性预检确认工作树干净且 `reviewed_sha == verified_sha` 等于分支 HEAD 后交卷。主控等全部并行分支交卷后顺次预检快进条件并合入；分叉时用 `send_message` 让原队长在 `child_wt` 执行 `git merge main` 并调 `bbx_review` 复验（沿用同一 2 轮上限，已用轮次继续计入；上游触及 `protect` 文件由主控处理）。合入成功时 `bbx_merge_main` 按 `instance_id` 同步封存或清理分支快照，重建同名分支强制轮转新 `instance_id`。
+队长交卷前用只读 Git 确认 `child_wt` 干净，且 `reviewed_sha == verified_sha` 等于分支 HEAD。主控顺次预检快进条件，用 `bbx_merge_branch` 将子分支合回冻结的父分支，无需人工确认。分叉时让原队长在 `child_wt` 执行 `git merge --no-edit <base>` 并用 `bbx_review` 复验。`<base>` 取快照 `base_ref` 对应的短分支名。上游触及 `protect` 文件时交主控处理。
 
-需要合回主干时，先在同回合正文按下方模板呈报五项 PR 审阅摘要，再用 `bbx_merge_main` 提交完整 `verified_sha` 触发 `force_ask` 确认。
+干活审代码，汇总只跑总测试。写代码的子分支或树干在合流前走完整审查。纯汇总树干仍用 `bbx_review(repo, branch)`，运行时确认已审子分支的合流链覆盖整支差异、实跑冻结总 `gate`，满足条件时返回 `skipped_llm: true`。两种合入都支持封存或用 `--cleanup` 清理，重建同名分支轮换 `instance_id`。
+
+需要将树干合回主干时，先在同回合正文按下方模板呈报五项 PR 审阅摘要，再用 `bbx_merge_main` 提交完整 `verified_sha` 触发 `force_ask` 确认。 子分支只能走 `bbx_merge_branch`。
 
 ```text
+~/.gemini/config/plugins/bbx-runtime/bin/bbx merge-branch <repo> feat/<plan>--<sub> <verified_sha> --cleanup
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx merge-main <repo> feat/<slug> <verified_sha> --cleanup
 ```
 

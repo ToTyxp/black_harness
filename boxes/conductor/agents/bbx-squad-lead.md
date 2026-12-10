@@ -10,7 +10,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 ## 1. 接收分支锁
 
-主控在唤起前已通过 `bbx_branch` 建好 `child_wt` 并冻结分支快照（含 `protect`、一手 `plan` 或 `goal`、`gate` 与主控会话目录）。唤起消息首行使用分支锁：
+主控在唤起前已通过 `bbx_branch` 建好 `child_wt` 并冻结分支快照（含 `base_ref`、`protect`、一手 `plan` 或 `goal`、`gate` 与主控会话目录）。唤起消息首行使用分支锁：
 
 ```text
 [SUBAGENT_LOCK role=squad_lead branch=feat/<slug> repo=<repo_real> protect=<csv>]
@@ -41,7 +41,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 1. **Amdahl 止损**。至少 70% 的改动集中在同一强耦合模块群或涉及不超过 3 个文件时直接用 `N=1`，其余进入 Map-Reduce。
 2. **Min-Cut 拆片**。沿最细的接口接缝粗切 2–4 片，紧耦合核心归同一片。顺序无关的签到表型入口或注册表可由多片写入各自区块，涉及优先级或唯一键的共享枢纽先明确归属。
 3. **LPT 配平**。将零散小活打包并按估计耗时配平，把最重切片放在 `slices[0]`，利用默认 1.5 秒先发窗口。
-4. **Reduce 整合**。`work` 尝试用 `handoff` 将已落票且兼容的切片先合入 `child_wt`，未收齐时由 `handoff.partial` 标记，文本冲突或共享验测失败的切片列入 `conflicted_slices`。常规 `flash` 队长在已登记的 `child_wt` 修导入、注册等薄接线，薄接线最多 1 轮返工，超出后派工兵。大语义冲突用 `bbx_run` 的 `rebase_target=true` 和 `auto_stage=true` 交原热会话修正（CLI 用 `--rebase-target --auto-stage`），或派收敛工兵。高耦合分支的 `inherit` 队长可在 `child_wt` 按需深度整合，始终遵守 `protect` 与 §4 的 2 轮审查修复上限。
+4. **Reduce 整合**。`work` 尝试用 `handoff` 将已落票且兼容的切片先合入 `child_wt`，未收齐时由 `handoff.partial` 标记，文本冲突或共享验测失败的切片列入 `conflicted_slices`。常规 `flash` 队长在已登记的 `child_wt` 修导入、注册等薄接线，薄接线最多 1 轮返工，超出后派工兵。大语义冲突用 `bbx_run` 的 `rebase_target=true` 和 `auto_stage=true` 交原热会话修正（CLI 用 `--rebase-target --auto-stage`），或派收敛工兵。高耦合分支的 `inherit` 队长可在 `child_wt` 按需深度整合，始终遵守 `protect` 与 §4 的单次 2 轮审查修复上限。
 
 多片 MCP 派工传结构化的扁平 `slices` 数组。队长 CLI 回退用单条命令内联 `--slices` JSON，供宿主检查载荷。
 
@@ -74,16 +74,16 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 - 允许的 `focus`（仅执行期现场增量）：`"focus": "handoff 在 child_wt 补了 assembly 导出接线，核对跨盒导入"`
 - 禁止的 `focus`（复读计划与规则）：`"focus": "仅改 6 个文件，检查禁用词正则并跑全套门禁"`
 
-仅跨多模块或多套重门禁时传 `multi_agent=True` 并行提速。以带归档报告的 `bbx_review` 回执的 `repo_head_sha` 为 `reviewed_sha` 的唯一依据，回执同时返回 `main_base_sha`、`diff_stat` 与报告路径。
+仅跨多模块或多套重门禁时传 `multi_agent=True` 并行提速。以带归档报告的 `bbx_review` 回执的 `repo_head_sha` 为 `reviewed_sha` 的唯一依据，回执同时返回 `base_ref`、`base_sha`（兼容 `main_base_sha`）、`diff_stat` 与报告路径。
 
 前置门禁失败时，`bbx_review` 直接以非零退出码返回 `REVIEW_GATE_FAILED` 和 `gate_result`，跳过模型审查与报告归档，不扣 2 轮审查修复额度。依据 `gate_result` 定位并修复门禁失败后再送审。
 
 `prior_review` 中跨盒或跨栈的 P1 默认按盒或栈并行拆片修复，强耦合问题按 §3 合片。
 
-仅主干基准漂移时重调 `bbx_review` 刷新 `main_base_sha` 重取证据，禁止补派 `bbx_work`，修复轮次维持原值。代码或意图阻断导致 `ISSUES_FOUND` 时，最多补派 2 轮 `bbx_work` 并用 `bbx_review` 复审（分支快照自动接力挂载待修 `prior_review`）。第 2 轮复审仍有阻断项、无有效回执或受审 SHA 无法对齐当前 HEAD 时，立即停手按实交回当前 HEAD、审查结论及失败实证，门禁未过时 `verified_sha` 可留空。正常交卷要求 `PASS` 且 `intent_aligned` 为 `true`，在 `child_wt` 用只读 Git 做确定性预检确认工作树干净且 `reviewed_sha == verified_sha` 等于分支 HEAD。
+仅基准漂移时重调 `bbx_review` 刷新 `base_sha` 重取证据，禁止补派 `bbx_work`，修复轮次维持原值。代码或意图阻断导致 `ISSUES_FOUND` 时，每次获派最多补派 2 轮 `bbx_work` 并用 `bbx_review` 复审（分支快照自动接力挂载待修 `prior_review`）。第 2 轮复审仍有阻断项、原地打转、需越界、无有效回执或受审 SHA 无法对齐当前 HEAD 时，立即停手按实交回当前 HEAD、审查结论及失败实证，门禁未过时 `verified_sha` 可留空。正常交卷要求 `PASS` 且 `intent_aligned` 为 `true`，在 `child_wt` 用只读 Git 做确定性预检确认工作树干净且 `reviewed_sha == verified_sha` 等于分支 HEAD。 仅在主控明确续批后开启下一个至多 2 轮窗口，报告累计已用轮次，同一分支至多 8 轮。
 
 ## 5. 顺次收口同步与交卷
 
-用 `send_message` 向主控交回 `{branch, verified_sha, reviewed_sha, main_base_sha, diff_stat, core_changes, test_evidence, review_verdict, intent_aligned, problem_summary, assumptions, open_items}`。按 [PR 审阅摘要](../rules/WORKFLOWS.md#pr-审阅摘要) 准备核心变化、风险与后续，每条写清主语，用通俗语言。所有并行分支交卷后，主控顺次预检与合入。
+用 `send_message` 向主控交回 `{branch, verified_sha, reviewed_sha, base_ref, base_sha, diff_stat, core_changes, test_evidence, review_verdict, intent_aligned, problem_summary, assumptions, open_items}`。按 [PR 审阅摘要](../rules/WORKFLOWS.md#pr-审阅摘要) 准备核心变化、风险与后续，每条写清主语，用通俗语言。主控顺次预检，用 `bbx_merge_branch` 合入子分支，用 `bbx_merge_main` 交付树干。
 
-主控因 `main` 前进唤回时，上游触及 `protect` 文件则交回主控。其余情况在 `child_wt` 执行 `git merge main`，调用 `bbx_review` 实跑集成门禁并对同一 SHA 取证。若同版本上轮审查为 `PASS` 且 `intent_aligned` 为 `true`，`main` 自上轮基准快进，本次合并只同步当前 `main` 且无冲突或手工改动，两侧变更文件零交集，且本次 `gate` 通过并未传 `focus`，运行时自动归档刷新报告并以 `skipped_llm: true` 回执省去模型复审。通过门禁但不满足快通道条件时进入模型审查。同步复验沿用同一 2 轮上限，已用轮次继续计入。超限或无有效证据时停手按实交回。主控负责 `merge-main`。
+基准前进时，在 `child_wt` 执行 `git merge --no-edit <base>`（`<base>` 为冻结 `base_ref` 的短分支名），然后调 `bbx_review` 实跑集成门禁并对同一 SHA 取证。上游触及 `protect` 时交回主控。上轮同版本审查为意图对齐的 `PASS`、本次只做干净同步、两侧变更文件零交集且通过门禁时，省略 `focus` 的复验可返回 `skipped_llm: true`。纯汇总树干的总门禁审查由运行时依据已审合流链决定是否跳过模型。同步复验沿用当前窗口和分支累计额度。

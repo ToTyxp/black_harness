@@ -14,7 +14,7 @@
     },
     "problem_summary": {
       "type": "string",
-      "description": "Concise summary of executed gate commands, exit codes, verified main_base_sha and head_sha, blocking findings, or evidence gaps."
+      "description": "Concise summary of executed gate commands, exit codes, verified base_ref/base_sha (or main_base_sha) and head_sha, blocking findings, or evidence gaps."
     },
     "issues": {
       "type": "array",

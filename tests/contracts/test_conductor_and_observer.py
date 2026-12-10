@@ -97,7 +97,7 @@ class ConductorTests(unittest.TestCase):
                     if command == "exec":
                         exec_modes.add((options["--sandbox"], options.get("--instructions", "").split("/")[-1]))
                         self.assertNotIn("--schema", options)
-        self.assertEqual(len(examples), 12)
+        self.assertEqual(len(examples), 13)
         self.assertEqual(examples, set(BBX_SUBCOMMANDS))
         self.assertEqual(exec_modes, {("cow", ""), ("readonly", ""), ("readonly", "PLAN_AUDIT_PROMPT.md")})
         self.assertEqual(len(squad_examples), 1)
@@ -107,7 +107,7 @@ class ConductorTests(unittest.TestCase):
         workflows = self._read("rules/WORKFLOWS.md")
         rows = re.findall(r"^\| .*? \| `(bbx_\w+)` \| `bbx ([\w-]+)` \|$", workflows, re.M)
         self.assertCountEqual(rows, [(mcp_tool_name(name), name) for name in MCP_EXPOSED_SUBCOMMANDS])
-        self.assertEqual(len(rows), 10)
+        self.assertEqual(len(rows), 11)
 
         squad = self._read("agents/bbx-squad-lead.md")
         blocks = re.findall(r"```json\n(.*?)\n```", squad, re.S)
@@ -124,6 +124,7 @@ class ConductorTests(unittest.TestCase):
             "exec": {"repo": repo, "sandbox": "readonly", "prompt_text": "Inspect the public contract",
                      "multi_agent": True},
             "merge-main": {**review, "verified_sha": "a" * 40, "cleanup": True},
+            "merge-branch": {**review, "branch": "feat/example--child", "verified_sha": "a" * 40, "cleanup": True},
             "status": {"repo": repo},
             "run": {**target, "continue": True, "auto_stage": True},
             "land-batch": {"repo": repo, "run_id": target["run_id"], "handoff": True},
@@ -152,14 +153,15 @@ class ConductorTests(unittest.TestCase):
             self.assertIn(anchor, gemini)
         self.assertRegex(gemini, r"主控的 `update-spec`[^。\n]*`ask`")
         self.assertRegex(gemini, r"`merge-main`[^。\n]*`git push`[^。\n]*`gc --apply`[^。\n]*`force_ask`")
-        self.assertRegex(gemini, r"主控不得调用 `merge-main`[^。\n]*用户裁决")
+        self.assertRegex(gemini, r"每次至多 2 轮[^。\n]*单分支累计硬上限 8 轮")
+        self.assertRegex(gemini, r"原地打转[^。\n]*用尽 8 轮[^。\n]*用户裁决")
 
         self.assertIn(BRANCH_LOCK, squad)
         self.assertIn("最多做 1 次目录或接口签名核对", squad)
         self.assertIn("只按需读取 `bbx_work` 和 `bbx_review` 的 schema", squad)
         self.assertIn("薄接线最多 1 轮返工", squad)
         self.assertIn(REVIEW_SCHEMA, squad)
-        self.assertRegex(squad, r"仅主干基准漂移[^。\n]*禁止补派 `bbx_work`[^。\n]*修复轮次维持原值")
+        self.assertRegex(squad, r"仅基准漂移[^。\n]*禁止补派 `bbx_work`[^。\n]*修复轮次维持原值")
         self.assertRegex(squad, r"最多补派 2 轮 `bbx_work`[^。\n]*复审")
         self.assertRegex(squad, r"正常交卷要求 `PASS`[^。\n]*`reviewed_sha == verified_sha`")
 
@@ -168,6 +170,8 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("中途禁止 `merge-main`", workflows)
         self.assertRegex(workflows, r"`--out`[^。\n]*禁止写入 `child_wt`")
         self.assertIn("已用轮次继续计入", workflows)
+        self.assertIn("干活审代码，汇总只跑总测试", workflows)
+        self.assertIn("`git merge --no-edit <base>`", squad)
         self.assertIn("`bbx_status` 不传 `run_id` 时返回活跃分支快照审查状态", workflows)
 
         self.assertIn("--sandbox readonly", skill)
@@ -231,8 +235,9 @@ class ConductorTests(unittest.TestCase):
 
     def test_branch_review_prompt_uses_pinned_evidence_and_blocking_issues(self):
         review = self._read("prompts/CODE_REVIEW_PROMPT.md")
-        self.assertRegex(review, r"`refs/heads/main == main_base_sha`[^\n]*`HEAD == head_sha`[^\n]*"
-                                 r"`gate`[^\n]*`git diff refs/heads/main\.\.\.HEAD`")
+        self.assertRegex(review, r"`<base_ref> == base_sha`[^\n]*`HEAD == head_sha`[^\n]*"
+                                 r"`refs/heads/main`[^\n]*`main_base_sha`[^\n]*"
+                                 r"`gate`[^\n]*`git diff <base_ref>\.\.\.HEAD`")
         self.assertRegex(review, r"`plan`[^\n]*只读打开该一手计划原件[^\n]*锁定目标、功能边界和设计取舍")
         self.assertRegex(review, r"`prior_review`[^\n]*直接只读打开该一手报告[^\n]*上轮 `P0/P1` 阻断项已闭环")
         self.assertRegex(review, r"`multi_agent`[^\n]*最多 3 个盒内子代理（深度 1 层）[^\n]*根审查者")

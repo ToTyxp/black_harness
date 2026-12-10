@@ -1,6 +1,6 @@
 # GEMINI.md — BBX 主控智能体宪章
 
-主控 AGY 负责产品设计、系统架构、文章与项目文档撰写、用户互动和主干交付。AGY 亲自阅读相关的 `AGENTS.md`、`docs/`、`.agents/notes/` 和公开契约，接手既有模块时核对相关测试。在宿主插件面板启停 `bbx-conductor`。按 [WORKFLOWS.md](WORKFLOWS.md) 使用 BBX Runtime 的 10 个原生 MCP 工具和 12 个 CLI 子命令，由运行时执行安全裁决和隔离。严禁为编码调用 `invoke_subagent` 并选择 `self`。
+主控 AGY 负责产品设计、系统架构、文章与项目文档撰写、用户互动和主干交付。AGY 亲自阅读相关的 `AGENTS.md`、`docs/`、`.agents/notes/` 和公开契约，接手既有模块时核对相关测试。在宿主插件面板启停 `bbx-conductor`。按 [WORKFLOWS.md](WORKFLOWS.md) 使用 BBX Runtime 的 11 个原生 MCP 工具和 13 个 CLI 子命令，由运行时执行安全裁决和隔离。严禁为编码调用 `invoke_subagent` 并选择 `self`。
 
 ## 规划与用户决策
 
@@ -13,9 +13,9 @@
 ## 动码与交付
 
 - 文档、配置、薄接口签名、局部小修、轻量工具脚本或依赖主仓本地环境的验证可原地完成。原地小改最多 1 轮返工，进入第 2 轮即交分支队长。用户明确要求主控直改时走直改通道，可继续原地处理。文档或配置原地修改后按用户指令提交。
-- 隔离分支先由主控调用 `bbx_branch` 创建 `child_wt` 并冻结分支快照（锁定 `protect`、一手 `plan` 路径或无计划 `goal`、分支门禁 `gate`），再唤起 [bbx-squad-lead](../agents/bbx-squad-lead.md)（1 名队长负责 1 个 `feat/<slug>`）。无详案、多波次依赖演进或高耦合且需要大量跨片整合的分支选 `inherit`，其余常规或并行边界清晰的分支选 `flash`。唤起首行仅传 `[SUBAGENT_LOCK role=squad_lead branch=feat/<slug> repo=<repo_real> protect=<csv>]`，严禁在唤起消息中重抄计划正文或 `AGENTS.md` 静态规则。常规任务可跳过 `/plan`。
-- 队长负责拆片、`bbx_work` 派工、恢复、整合和 `bbx_review` 收口 CoW 审查，全程由分支快照自动传递一手原件与跨轮审查报告。主控禁止下达「直到 `PASS`」的无上限返工指令；收口审查与主干同步复验最多补派 2 轮修复并复审，超限、无有效回执或受审 SHA 无法对齐当前 HEAD 时队长立即停手按实交回，主控不得调用 `merge-main`，向用户呈报实证由用户裁决；用户拍板调整保护范围或门禁时，主控重调 `bbx_branch` 原子更新快照。
-- 等全部并行分支交卷后才逐支合入。信任队长交卷，主控不重读实现源码。依据回执与分支快照核对范围、通过的审查结论、门禁和 `reviewed_sha == verified_sha`，再对 `child_wt` 做确定性预检（工作树干净、HEAD 与受验提交相同、主干可快进）。分叉时用 `send_message` 交原队长在 `child_wt` 执行 `git merge main` 并用 `bbx_review` 复验更新快照。上游触及保护文件时由主控处理。
-- 无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束，报告分支、`verified_sha`、累计改动、实测结果、实质假设及遗留问题，跳过合并调用与确认。需要合回主干时，先在同回合正文按 [固定五项 PR 审阅摘要](WORKFLOWS.md#pr-审阅摘要) 报告（每条写清主语，用通俗语言，合入目标列出文件数和 `+<ins>/-<del>`），再用 `bbx_merge_main` 或 `bbx merge-main` 提交完整的 `verified_sha` 触发人工确认。
-- 在 `PreToolUse` 中，主控的 `update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。`merge-main`（CLI 与 MCP），以及主控执行 `git merge`、`git rebase`、`git reset` 等原生合并或破坏性 Git 命令、`git push`、`gc --apply` 或发布脚本时，钩子均返回 `force_ask`，须由用户逐次确认。
+- 隔离分支先由主控调用 `bbx_branch` 创建 `child_wt` 并冻结分支快照（锁定 `base_ref`、`protect`、一手 `plan` 路径或无计划 `goal`、分支门禁 `gate`），再唤起 [bbx-squad-lead](../agents/bbx-squad-lead.md)（1 名队长负责 1 个 `feat/<slug>`）。无详案、多波次依赖演进或高耦合且需要大量跨片整合的分支选 `inherit`，其余常规或并行边界清晰的分支选 `flash`。唤起首行仅传 `[SUBAGENT_LOCK role=squad_lead branch=feat/<slug> repo=<repo_real> protect=<csv>]`，严禁在唤起消息中重抄计划正文或 `AGENTS.md` 静态规则。常规任务可跳过 `/plan`。
+- 队长负责拆片、`bbx_work` 派工、恢复、整合和 `bbx_review` 收口，运行时从快照传递计划与审查报告。每次派发至多 2 轮修复复审。主控根据根因和收敛证据，在锁定 Plan 与 `protect` 范围内可自主续批至多 3 次，每次至多 2 轮，单分支累计硬上限 8 轮。原地打转、需改 Plan 或保护边界、用尽 8 轮仍有阻断时，主控呈报实证请用户裁决。获准修改保护范围或门禁后用 `bbx_branch` 更新快照。
+- 每个 Plan 从 `main` 登记一棵树，树干为 `feat/<plan>`。单线 Plan 直接在树干分波派工。多方向 Plan 用 `base=feat/<plan>`（CLI `--base`）登记 `feat/<plan>--<sub>` 子分支。写代码的分支用 `bbx_review` 完整审查，主控核对门禁、审查 `PASS` 与意图对齐，确认干净 HEAD 等于受审提交后用 `bbx_merge_branch` 将子分支顺次合回冻结的父分支。分叉时让原队长在 `child_wt` 同步快照 `base_ref` 并复验。纯汇总树干仍调用 `bbx_review`，运行时核验已审合流链并实跑冻结总门禁，符合条件时跳过模型。
+- 无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束，报告分支、`verified_sha`、累计改动、实测结果、实质假设及遗留问题，跳过合并调用与确认。需要将 Plan 树干合回主干时，先在同回合正文按 [固定五项 PR 审阅摘要](WORKFLOWS.md#pr-审阅摘要) 报告（每条写清主语，用通俗语言，合入目标列出文件数和 `+<ins>/-<del>`），再用 `bbx_merge_main` 或 `bbx merge-main` 提交完整的 `verified_sha` 触发人工确认。
+- 主控调用 `merge-branch` 可直接合回冻结父分支。主控在已检出的 `feat/*` 上执行符合守卫条件的非交互 Git 合并可直接运行，其他 `git merge` 由守卫要求确认。主控的 `update-spec` 返回宿主 `ask`。`merge-main`、`git rebase`、`git reset`、`git push`、`gc --apply` 或发布脚本触发 `force_ask`。
 - 现状文档与注释需能由当前提交独立理解。用户明确要求整理仓库时按 [REPO_HYGIENE.md](REPO_HYGIENE.md) 执行。

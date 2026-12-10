@@ -66,14 +66,17 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
             self.assertEqual(request.sandbox, "cow")
             self.assertNotEqual(cwd, Path(request.repo))
             self.assertEqual(envelope.keys(), {
-                "branch", "head_sha", "main_base_sha", "diff_stat", "protect", "gate", "gate_verified",
+                "branch", "head_sha", "base_ref", "base_sha", "main_base_sha", "diff_stat", "protect", "gate",
+                "gate_verified",
                 "base_refresh_only", "plan",
             })
             self.assertEqual(envelope["gate"], gate)
             self.assertEqual(envelope["gate_verified"], {"ok": True, "command": gate, "exit_code": 0})
             self.assertEqual(envelope["protect"], ["AGENTS.md"])
             self.assertEqual(envelope["head_sha"], git(cwd, "rev-parse", "HEAD").stdout.strip())
-            self.assertEqual(envelope["main_base_sha"], git(cwd, "rev-parse", "refs/heads/main").stdout.strip())
+            self.assertEqual(envelope["base_ref"], "refs/heads/main")
+            self.assertEqual(envelope["base_sha"], git(cwd, "rev-parse", envelope["base_ref"]).stdout.strip())
+            self.assertEqual(envelope["main_base_sha"], envelope["base_sha"])
             self.assertEqual(request.instructions.count(str(session)), 1)
             template = (prompts / "CODE_REVIEW_PROMPT.md").read_text(encoding="utf-8")
             self.assertTrue(request.instructions.endswith(template))

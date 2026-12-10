@@ -164,10 +164,10 @@ sys.exit(7 if "--stats" in argv else 0)
             })
             listed = session.receive()
             self.assertEqual(listed["id"], 2)
-            self.assertEqual(len(listed["result"]["tools"]), 10)
+            self.assertEqual(len(listed["result"]["tools"]), 11)
             self.assertEqual({tool["name"] for tool in listed["result"]["tools"]}, {
                 "bbx_branch", "bbx_work", "bbx_review", "bbx_exec", "bbx_merge_main", "bbx_status",
-                "bbx_run", "bbx_land_batch", "bbx_update_spec", "bbx_reverify",
+                "bbx_merge_branch", "bbx_run", "bbx_land_batch", "bbx_update_spec", "bbx_reverify",
             })
             repo = str(self.root / "repo 'with quotes'")
             prompt = '- "double" and \'single\'\n$HOME & *) \\'
@@ -193,13 +193,15 @@ sys.exit(7 if "--stats" in argv else 0)
 
             plan = str(self.root / "plan 'quoted'.md")
             gate = "make check"
-            session.call("bbx_branch", 6, repo=repo, branch="feat/delivery", plan=plan, gate=gate, reset=True)
+            session.call("bbx_branch", 6, repo=repo, branch="feat/delivery--child", base="feat/delivery",
+                         plan=plan, gate=gate, reset=True)
             response = session.receive()
             self.assertEqual(response["id"], 6)
             result = response["result"]
             self.assertFalse(result["isError"], result)
             self.assertEqual(json.loads(result["content"][0]["text"])["argv"], [
-                "branch", "--branch=feat/delivery", f"--plan={plan}", f"--gate={gate}", "--reset", "--", repo,
+                "branch", "--branch=feat/delivery--child", "--base=feat/delivery", f"--plan={plan}", f"--gate={gate}",
+                "--reset", "--", repo,
             ])
 
             slices = [
@@ -214,6 +216,15 @@ sys.exit(7 if "--stats" in argv else 0)
             options = dict(arg.split("=", 1) for arg in payload["argv"] if arg.startswith("--") and "=" in arg)
             self.assertEqual(json.loads(options["--slices"]), slices)
             self.assertEqual(json.loads(options["--protect"]), protect)
+
+            verified = "a" * 40
+            session.call("bbx_merge_branch", 8, repo=repo, branch="feat/delivery--child", verified_sha=verified,
+                         cleanup=True)
+            result = session.receive()["result"]
+            self.assertFalse(result["isError"], result)
+            self.assertEqual(json.loads(result["content"][0]["text"])["argv"], [
+                "merge-branch", "--cleanup", "--", repo, "feat/delivery--child", verified,
+            ])
 
     def test_overlapping_calls_succeed_with_distinct_typed_ids(self):
         calls = [(1, "hold-int"), (1.0, "hold-float"), ("1", "hold-string")]
