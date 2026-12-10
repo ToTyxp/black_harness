@@ -19,6 +19,9 @@ MCP_TOOL_PREFIX = "bbx_"
 MCP_CORE_SUBCOMMANDS = ("branch", "work", "review", "exec", "merge-main", "status")
 MCP_RECOVERY_SUBCOMMANDS = ("run", "land-batch", "update-spec", "reverify")
 MCP_EXPOSED_SUBCOMMANDS = MCP_CORE_SUBCOMMANDS + MCP_RECOVERY_SUBCOMMANDS
+# The host must leave time for the bridge to enforce its own call deadline.
+MCP_CALL_TIMEOUT_SEC = 930
+MCP_HOST_TIMEOUT_SEC = 960
 
 _MCP_VERIFY_CMD_DESCRIPTION = (
     "Runs in a clean git-free temporary checkout with no .git directory, no .git/info/exclude, "

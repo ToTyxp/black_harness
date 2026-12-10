@@ -12,7 +12,9 @@ import stat
 import subprocess
 from tempfile import TemporaryDirectory
 
+from assembly._defaults import HOOK_TIMEOUT_SEC
 from boxes.security_guard import RELEASE_RULE_FILES
+from contracts.cli_contract import MCP_HOST_TIMEOUT_SEC
 from vocab import BbxError, parse_commit_oid
 
 BUNDLES = ("bbx-runtime", "bbx-conductor", "bbx-observer")
@@ -38,7 +40,7 @@ RUNTIME_HOOKS_JSON = {
                     {
                         "type": "command",
                         "command": "python3 -B ./runtime/runtime_hook.py --event PreToolUse",
-                        "timeout": 10,
+                        "timeout": HOOK_TIMEOUT_SEC,
                     }
                 ],
             }
@@ -50,7 +52,7 @@ RUNTIME_HOOKS_JSON = {
                     {
                         "type": "command",
                         "command": "python3 -B ./runtime/runtime_hook.py --event PostToolUse",
-                        "timeout": 10,
+                        "timeout": HOOK_TIMEOUT_SEC,
                     }
                 ],
             }
@@ -59,7 +61,7 @@ RUNTIME_HOOKS_JSON = {
             {
                 "type": "command",
                 "command": "python3 -B ./runtime/runtime_hook.py --event Stop",
-                "timeout": 10,
+                "timeout": HOOK_TIMEOUT_SEC,
             }
         ],
     }
@@ -71,7 +73,7 @@ RUNTIME_MCP_CONFIG = {
             "command": "python3",
             "args": ["-B", "-u", "${PLUGIN_ROOT}/bin/bbx-mcp"],
             "cwd": "${PLUGIN_ROOT}",
-            "timeoutSeconds": 960,
+            "timeoutSeconds": MCP_HOST_TIMEOUT_SEC,
         },
     },
 }
@@ -221,6 +223,10 @@ def build_release_snapshot(
                     if not (src_root / "assembly" / mod).is_file():
                         raise BbxError("release", "MISSING_SOURCE_FILE", f"Missing assembly/{mod} in {oid}")
                     shutil.copyfile(src_root / "assembly" / mod, rt_dir / "assembly" / mod)
+                # Historical V10 trees can carry defaults inline.
+                defaults = src_root / "assembly" / "_defaults.py"
+                if defaults.is_file():
+                    shutil.copyfile(defaults, rt_dir / "assembly" / defaults.name)
                 _copy_clean_tree(src_root / "boxes" / "worktree_occ" / "hooks", rt_dir / "hooks")
 
                 bin_bbx = rt_dir / "bin" / "bbx"

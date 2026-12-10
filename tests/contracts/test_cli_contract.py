@@ -10,7 +10,9 @@ from unittest.mock import patch
 from contracts.cli_contract import (
     BBX_SUBCOMMANDS,
     CLI_CONTRACT_VERSION,
+    MCP_CALL_TIMEOUT_SEC,
     MCP_CORE_SUBCOMMANDS,
+    MCP_HOST_TIMEOUT_SEC,
     MCP_RECOVERY_SUBCOMMANDS,
     build_bbx_parser,
     build_mcp_tool_schemas,
@@ -26,8 +28,10 @@ from contracts.cli_contract import (
     validate_bbx_decoded_options,
     validate_bbx_subcommand_options,
 )
-from contracts.runner_contract import VALID_REASONING_EFFORTS
-from contracts.worktree_contract import DEFAULT_HEAD_START_SEC, SliceSpec, WorktreeOccPort
+from contracts.runner_contract import DEFAULT_TURN_TIMEOUT_SEC, VALID_REASONING_EFFORTS
+from contracts.worktree_contract import (
+    DEFAULT_BATCH_MAX_ATTEMPTS, DEFAULT_HEAD_START_SEC, VERIFY_TIMEOUT_SEC, SliceSpec, WorktreeOccPort,
+)
 from scripts.checks import check_mcp_schemas
 
 
@@ -178,12 +182,20 @@ class CliContractTests(unittest.TestCase):
                                                         slices=[{"slice_id": "s1"}])
         arguments.apply_defaults()
         self.assertEqual(arguments.arguments["head_start_sec"], DEFAULT_HEAD_START_SEC)
-        self.assertEqual(arguments.arguments["max_attempts"], 2)
+        self.assertEqual(arguments.arguments["max_attempts"], DEFAULT_BATCH_MAX_ATTEMPTS)
         self.assertIsNone(arguments.arguments["agy_session_dir"])
         self.assertIsNone(SliceSpec("Implement", "pytest").agy_session_dir)
 
 
 class McpContractTests(unittest.TestCase):
+    def test_timeout_budget_leaves_headroom_for_one_gate_and_one_turn(self):
+        # Review runs its gate before the model turn. The bridge and host
+        # deadlines each leave time for startup, cleanup and result delivery.
+        self.assertGreater(VERIFY_TIMEOUT_SEC, 0)
+        self.assertGreater(DEFAULT_TURN_TIMEOUT_SEC, 0)
+        self.assertLess(VERIFY_TIMEOUT_SEC + DEFAULT_TURN_TIMEOUT_SEC, MCP_CALL_TIMEOUT_SEC)
+        self.assertLess(MCP_CALL_TIMEOUT_SEC, MCP_HOST_TIMEOUT_SEC)
+
     def test_tool_schemas(self):
         self.assertEqual(MCP_CORE_SUBCOMMANDS, ("branch", "work", "review", "exec", "merge-main", "status"))
         self.assertEqual(MCP_RECOVERY_SUBCOMMANDS, ("run", "land-batch", "update-spec", "reverify"))

@@ -1,0 +1,13 @@
+"""Defaults for runtime entry points and release configuration."""
+
+RUNS_HOME_SUBDIR = ".gemini-codex-runs"
+DEFAULT_LOG_DIR = f"~/{RUNS_HOME_SUBDIR}/logs"
+DEFAULT_CONFIG_DIR = "~/.config/bbx-runtime"
+
+HOOK_TIMEOUT_SEC = 10
+MCP_SHUTDOWN_GRACE_SEC = 5
+MCP_CHILD_TERM_GRACE_SEC = 0.5
+MCP_IO_POLL_SEC = 0.1
+MCP_OUTPUT_LIMIT_BYTES = 1_048_576
+MCP_PREVIEW_BYTES = 16_384
+MCP_METADATA_VALUE_BYTES = 8_192
