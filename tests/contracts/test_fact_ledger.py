@@ -122,6 +122,44 @@ class FactLedgerTests(unittest.TestCase):
         self.assertEqual((summary.avg_tok_per_sec, summary.cache_hit_rate), (24.5, 0.75))
         self.assertEqual(self.ledger.summarize_recent(workspace="different").total_events, 0)
 
+    def test_merge_projection_validates_full_commit_oids(self):
+        sha = "Ab" * 32
+        event = {
+            "component": "worktree_occ", "action": "merge_main", "exit_code": 0,
+            "merge_telemetry": {"verified_sha": sha, "branch": "feat/private"},
+        }
+        self.assertEqual(to_outbound_allowlist_record(event)["merge_telemetry"], {"verified_sha": sha.lower()})
+
+        for invalid in (None, {}, [], {"verified_sha": True}, {"verified_sha": 123},
+                        {"verified_sha": sha[:12]}, {"verified_sha": "g" * 40},
+                        {"verified_sha": sha + "\n"}, {"verified_sha": "/private/repo"}):
+            with self.subTest(merge_telemetry=invalid):
+                self.assertNotIn("merge_telemetry", to_outbound_allowlist_record({
+                    **event, "merge_telemetry": invalid,
+                }))
+
+    def test_post_tool_merge_projection_requires_a_successful_merge_marker(self):
+        sha = "a" * 40
+        merge = {"verified_sha": sha, "subcommand": "merge-main", "raw_diag": "private text"}
+        event = {
+            "component": "runtime_hook", "action": "post_tool_bbx", "exit_code": 0,
+            "merge_telemetry": merge,
+        }
+        self.assertEqual(to_outbound_allowlist_record(event)["merge_telemetry"], {
+            "verified_sha": sha, "subcommand": "merge-main",
+        })
+        for overrides in (
+            {"merge_telemetry": {"verified_sha": sha}},
+            {"merge_telemetry": {**merge, "subcommand": "feat/private"}},
+            {"exit_code": 1},
+            {"exit_code": False},
+            {"is_anomaly": True},
+            {"action": "land_batch"},
+            {"component": "worktree_occ"},
+        ):
+            with self.subTest(overrides=overrides):
+                self.assertNotIn("merge_telemetry", to_outbound_allowlist_record({**event, **overrides}))
+
     def test_batch_scorecard_and_turn_anomalies_are_projected(self):
         path = "/private/workspace/swarm-project"
         cases = (

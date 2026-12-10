@@ -13,6 +13,7 @@ import sys
 import tomllib
 from unittest.mock import patch
 
+from boxes.fact_ledger import to_outbound_allowlist_record
 from contracts.ledger_contract import FactEventInput
 from contracts.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
@@ -45,6 +46,14 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
             )
         verified_sha = work["head_sha"]
         merged = self._local_bbx(self.runtime, "merge-main", str(repo), branch, verified_sha)
+        (local_merge,) = [
+            row for row in ledger_rows(self.log_dir) if row["event_id"] == merged["preflight_event_id"]
+        ]
+        self.assertEqual(local_merge["merge_telemetry"]["branch"], branch)
+        outbound = to_outbound_allowlist_record(local_merge)
+        self.assertEqual(outbound["merge_telemetry"], {"verified_sha": verified_sha})
+        self.assertNotIn(branch, json.dumps(outbound))
+        self.assertNotIn(str(repo), json.dumps(outbound))
 
         def ledger_state() -> dict:
             return {
@@ -215,3 +224,7 @@ class AssemblySessionPointerTests(_assembly_test_base.RuntimeTestBase):
             self.assertEqual(local["workspace"], str(real_repo))
             self.assertEqual(local["raw_diag"], str(brain_dir))
             self.assertEqual(local["transcript_path"], str(transcript))
+        outbound = to_outbound_allowlist_record(pointers[1])
+        self.assertEqual(outbound["merge_telemetry"], {"subcommand": "merge-main", "verified_sha": "a" * 40})
+        self.assertNotIn("conv-merge-02", json.dumps(outbound))
+        self.assertNotIn(str(transcript), json.dumps(outbound))

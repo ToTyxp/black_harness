@@ -6,6 +6,7 @@ from typing import Any
 
 from contracts.ledger_contract import VALID_ACTIONS, VALID_ANOMALY_TYPES, VALID_COMPONENTS
 from contracts.runner_contract import VALID_REASONING_EFFORTS, VALID_SERVICE_TIERS, VALID_TOOL_KINDS
+from vocab import COMMIT_OID_RE
 
 _MAX_INT = 2**63 - 1
 _COUNTERS = (
@@ -37,7 +38,7 @@ def anomaly_code(value: object, is_anomaly: object) -> str:
     return code
 
 
-def _pattern(value: object, expression: str, default: str = "") -> str:
+def _pattern(value: object, expression: str | re.Pattern[str], default: str = "") -> str:
     return value if type(value) is str and re.fullmatch(expression, value) else default
 
 
@@ -61,6 +62,19 @@ def _probe_metrics(values: Mapping) -> dict:
     return result
 
 
+def _merge_metadata(values: Mapping, component: str, action: str) -> dict[str, str]:
+    verified_sha = _pattern(values.get("verified_sha"), COMMIT_OID_RE).lower()
+    if not verified_sha:
+        return {}
+    if (component, action) == ("worktree_occ", "merge_main"):
+        return {"verified_sha": verified_sha}
+    if component == "runtime_hook" and action in {"merge_main", "post_tool_bbx"}:
+        subcommand = values.get("subcommand")
+        if type(subcommand) is str and subcommand == "merge-main":
+            return {"verified_sha": verified_sha, "subcommand": subcommand}
+    return {}
+
+
 def to_outbound_allowlist_record(event: Mapping[str, Any]) -> dict[str, Any]:
     """Return only enumerations, validated identifiers, timestamps and numeric measurements."""
     record = {
@@ -75,4 +89,11 @@ def to_outbound_allowlist_record(event: Mapping[str, Any]) -> dict[str, Any]:
     }
     if isinstance(metrics := event.get("metrics"), Mapping):
         record["metrics"] = _probe_metrics(metrics)
+    exit_code = event.get("exit_code")
+    if (
+        isinstance(merge := event.get("merge_telemetry"), Mapping)
+        and type(exit_code) is int and exit_code == 0 and record["anomaly_type"] == "NONE"
+    ):
+        if metadata := _merge_metadata(merge, record["component"], record["action"]):
+            record["merge_telemetry"] = metadata
     return record
