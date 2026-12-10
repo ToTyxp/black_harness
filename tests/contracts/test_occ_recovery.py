@@ -9,6 +9,7 @@ from unittest.mock import patch
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
 from contracts.runner_contract import TurnResult
+from contracts.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
@@ -16,7 +17,7 @@ from vocab import BbxError
 def work_timeout(repo, engine, run_id, *, max_attempts=2):
     slices = [{"slice_id": "timeout", "intent": "Write a file",
                "scope": {"allowed": ["src/**"], "protected": ["src/protected.txt"]}}]
-    return engine.work(repo, branch=run_id, slices=slices, run_id=run_id, head_start_sec=0,
+    return engine.work(repo, branch=run_id, slices=slices, run_id=run_id,
                        default_verify_cmd="test -f base.txt", max_attempts=max_attempts)
 
 
@@ -43,13 +44,15 @@ class OccRecoveryExam(OccTestBase):
         engine.update_spec(self.repo, "batch", "build", patch={
             "scope": {"allowed": [".gitignore", "src/**"], "protected": ["src/protected.txt"]},
         })
-        result = engine.run_slice(self.repo, "batch", "build")
+        result = engine.run_slice(self.repo, "batch", "build", auto_stage=True)
         self.assertTrue(result["ok"], result)
         self.assertTrue(result["clean"])
         self.assertNotIn("dirty_paths", result)
         self.assertEqual(exclude.read_bytes(), b"/.task-tmp/\n")
-        staged = engine.stage_slice(self.repo, "batch", "build", cleanup=True)
-        self.assertNotIn("warnings", staged)
+        self.assertTrue(result["staged"], result)
+        landed = engine.land_batch(self.repo, "batch")
+        engine.merge_main(self.repo, "delivery", landed["landed_oid"])
+        self.assertEqual(engine.gc(self.repo, apply=True)["removed_clones"], [str(wt)])
         self.assertFalse(wt.exists())
 
     def test_dirty_diagnostics_include_untrusted_ignores_and_modified_rules(self):
@@ -420,9 +423,10 @@ class OccWorkRetryExam(OccTestBase):
         engine = WorktreeOccEngine(worker)
         slices = [{"slice_id": sid, "intent": "Write a file", "scope": {"allowed": ["src/**"]}}
                   for sid in ("ready", "later")]
-        options = dict(branch="delivery", goal="Retry", slices=slices, head_start_sec=0, run_id="retry",
+        options = dict(branch="delivery", goal="Retry", slices=slices, run_id="retry",
                        default_verify_cmd="test -f base.txt")
-        child = Path(engine.child_create(self.repo, "delivery").child_wt)
+        engine.branch_configure(self.repo, "delivery", BranchContract())
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
         if interruption == "dirty":
             (child / "base.txt").write_text("local edit\n")
             (child / "src/ready.txt").write_text("untracked work\n")

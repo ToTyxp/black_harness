@@ -5,11 +5,13 @@ import json
 from pathlib import Path
 from threading import Barrier, Event
 import unittest
+from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
 from boxes.worktree_occ._rounds import WORKER_HARNESS_INSTRUCTIONS
 from contracts.runner_contract import TurnResult
+from contracts.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, command, complete, parsed_prompt
 
 
@@ -71,7 +73,7 @@ class OccParallelRoundsExam(OccTestBase):
         self.assertEqual(merged, engine.merge_main(self.repo, "feat/delivery", landed["landed_oid"]))
         self.assertEqual(len(engine.gc(self.repo, apply=True)["removed_clones"]), 2)
 
-    def test_run_batch_head_start_is_bounded_and_scorecard_preserves_slice_errors(self):
+    def test_work_head_start_is_bounded_and_scorecard_preserves_slice_errors(self):
         first = Event()
         siblings = Barrier(2, timeout=12)
 
@@ -91,10 +93,11 @@ class OccParallelRoundsExam(OccTestBase):
             return complete()
 
         engine = WorktreeOccEngine(worker)
-        self.init(engine, "head", "broken", "breaker", "sibling")
+        run = self.init(engine, "head", "broken", "breaker", "sibling")
+        slices = [{"slice_id": sid, "spec": run["manifest"][sid]} for sid in run["planned_slices"]]
         engine.update_spec(self.repo, "batch", "broken", patch={"verify_cmd": ""})
-        with self.verifier(side_effect=[5, 0, 0]):
-            result = engine.run_batch(self.repo, "batch", head_start_sec=30, auto_stage=True)
+        with self.verifier(side_effect=[5, 0, 0]), patch("boxes.worktree_occ._engine._HEAD_START_SEC", 30):
+            result = engine.work(self.repo, branch="delivery", goal="Exam", run_id="batch", slices=slices)
         self.assertFalse(result["ok"])
         self.assertEqual([row["slice_id"] for row in result["results"]], ["head", "broken", "breaker", "sibling"])
         self.assertEqual([row["reason"] for row in result["results"]],
@@ -115,7 +118,8 @@ class OccParallelRoundsExam(OccTestBase):
             return complete()
 
         engine = WorktreeOccEngine(worker)
-        child = Path(engine.child_create(self.repo, "delivery").child_wt)
+        engine.branch_configure(self.repo, "delivery", BranchContract())
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
         dirty = child / "untracked.txt"
         dirty.write_text("local change\n", encoding="utf-8")
         options = dict(branch="delivery", goal="Land", run_id="dirty", default_verify_cmd=DEFAULT_VERIFY_CMD,
@@ -127,6 +131,10 @@ class OccParallelRoundsExam(OccTestBase):
         self.assertEqual((failed["run_id"], failed["child_wt"], failed["error"]), ("dirty", str(child), str(child)))
         self.assertTrue(failed["results"][0]["staged"])
         self.assertEqual(_git.head(child), self.base)
+        state = self.repo_state
+        stored = state.run("dirty")
+        stored["manifest"]["ready"].update(acceptance=[], disambiguation=[])
+        state.save_run(stored)
         dirty.unlink()
         result = engine.work(self.repo, **options)
         self.assertTrue(result["ok"], result)

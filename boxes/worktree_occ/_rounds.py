@@ -8,12 +8,17 @@ from pathlib import Path
 from contracts.runner_contract import (
     VALID_REASONING_EFFORTS, WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult, escalate_effort,
 )
-from contracts.worktree_contract import AUTO_HEALABLE_REASONS, SliceScope, SliceSpec
+from contracts.worktree_contract import AUTO_HEALABLE_REASONS, SLICE_SPEC_FIELDS, SliceScope, SliceSpec
 from vocab import BbxError
 
 from . import _clones as clones, _git as g, _verify
 from ._state import write_bytes_atomic
 from .hooks.rules import repo_path, scope_patterns
+
+
+def spec_fields(value):
+    """Project persisted specs onto fields used by current workers and manifests."""
+    return {key: item for key, item in value.items() if key in SLICE_SPEC_FIELDS}
 
 
 def spec(raw):
@@ -25,10 +30,12 @@ def spec(raw):
     if isinstance(scope, SliceScope):
         scope = asdict(scope)
     try:
+        if unknown := raw.keys() - SLICE_SPEC_FIELDS:
+            raise ValueError(f"Unknown slice specification fields: {', '.join(sorted(map(str, unknown)))}")
         if not isinstance(scope, Mapping) or scope.keys() - {"allowed", "protected"}:
             raise ValueError("Scope uses allowed and protected path arrays")
         normalized = {"scope": {key: scope_patterns(scope.get(key, ())) for key in ("allowed", "protected")}}
-        for key in ("intent", "verify_cmd", "goal", "objective", "tradeoff_bias"):
+        for key in ("intent", "verify_cmd", "goal"):
             value = raw.get(key, "")
             if not isinstance(value, str):
                 raise ValueError(f"{key} must be a string")
@@ -48,14 +55,10 @@ def spec(raw):
                     raise ValueError(f"{key} must be a string")
                 if value.strip():
                     normalized[key] = value
-        for key in ("context_refs", "acceptance", "disambiguation"):
-            values = raw.get(key, ())
-            if key == "disambiguation" and isinstance(values, str):
-                values = (values,) if values.strip() else ()
-            if not isinstance(values, (list, tuple)) or any(not isinstance(value, str) or not value.strip()
-                                                           for value in values):
-                raise ValueError(f"{key} must be an array of nonempty strings")
-            normalized[key] = [repo_path(path) for path in values] if key == "context_refs" else list(values)
+        refs = raw.get("context_refs", ())
+        if not isinstance(refs, (list, tuple)) or any(not isinstance(path, str) or not path.strip() for path in refs):
+            raise ValueError("context_refs must be an array of nonempty strings")
+        normalized["context_refs"] = [repo_path(path) for path in refs]
         return normalized
     except ValueError as exc:
         raise BbxError("spec", "BAD_SLICE_SPEC", str(exc)) from exc
@@ -174,11 +177,9 @@ WORKER_HARNESS_INSTRUCTIONS = (
 
 def _prompt(run, item, attempt, note, findings):
     frozen_spec = attempt["spec"]
-    prompt_spec = {
-        key: value for key, value in frozen_spec.items()
-        if key not in {"instance_id", "contract_version", "gate"}
-        and (value or key not in {"acceptance", "disambiguation", "intent"})
-    }
+    prompt_spec = spec_fields(frozen_spec)
+    if not prompt_spec.get("intent"):
+        prompt_spec.pop("intent", None)
     payload = {
         "run_id": run["run_id"], "slice_id": item["slice_id"], "round_id": attempt["round_id"],
         "base_sha": attempt["base_sha"], "expected_head_sha": attempt["expected_head_sha"],
@@ -295,8 +296,8 @@ class SliceRounds:
                 or last_worker.get("fence_ok") is not True):
             return "The latest blocked round has no audited commit at this base and HEAD."
         current, frozen = item["spec"], last_worker["spec"]
-        if any(current.get(key) != frozen.get(key) for key in ("intent", "acceptance", "scope")):
-            return "The intent, acceptance criteria, or scope differs from the latest blocked round."
+        if any(current.get(key) != frozen.get(key) for key in ("intent", "scope")):
+            return "The intent or scope differs from the latest blocked round."
         if current["verify_cmd"] == frozen["verify_cmd"]:
             return "verify_cmd is unchanged from the latest blocked round."
         return None
@@ -420,7 +421,7 @@ class SliceRounds:
                         number = _check_expected_round(item, expect_round)
                         if attempt.get("round_id") != f"r{number}" or attempt.get("pinned_oid") != pending:
                             raise BbxError("round", "ROUND_CONFLICT", f"Pending stage does not match r{number}")
-                    staged = self.stage(repo, state, run_id, sid, cleanup=False)
+                    staged = self._stage(repo, state, run_id, sid)
                     return {**attempt, **staged, "resumed_pending_stage": True}
             if rebase_target:
                 rebase_note = self._rebase(repo, state, run_id, sid, expect_round, continuation)
@@ -511,12 +512,12 @@ class SliceRounds:
     def _receipt(self, repo, state, run_id, sid, result, auto_stage):
         if result["ok"] and auto_stage:
             try:
-                result = {**result, **self.stage(repo, state, run_id, sid)}
+                result = {**result, **self._stage(repo, state, run_id, sid)}
             except BbxError as exc:
                 result = {**result, "ok": False, "staged": False, "reason": exc.code, "stage_error": exc.to_payload()}
         return {"run_id": run_id, "slice_id": sid, **result}
 
-    def stage(self, repo, state, run_id, sid, *, cleanup=False):
+    def _stage(self, repo, state, run_id, sid):
         # The caller holds the slice lock. The pending record survives a crash between ref and state writes.
         with state.run_lock(run_id):
             run = state.run(run_id)
@@ -551,8 +552,5 @@ class SliceRounds:
                 staged = pending
             if run["landed"] is None and g.ref_oid(repo, ref) != staged:
                 raise BbxError("stage", "STAGE_SHA_MISMATCH", ref)
-            result = {"ok": True, "run_id": run_id, "slice_id": sid, "staged": True, "staged_oid": staged,
-                      "staged_ref": ref, "round_id": item["staged_round_id"]}
-        if cleanup and (warning := clones.cleanup_staged_worker(item, run_id, sid, self.fence)):
-            result["warnings"] = [warning]
-        return result
+            return {"ok": True, "run_id": run_id, "slice_id": sid, "staged": True, "staged_oid": staged,
+                    "staged_ref": ref, "round_id": item["staged_round_id"]}

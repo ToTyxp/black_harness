@@ -1,6 +1,8 @@
 """Exercise the shared CLI grammar and MCP translation without a runtime."""
 
 from argparse import ArgumentParser
+from contextlib import redirect_stderr
+from io import StringIO
 from inspect import signature
 import json
 from pathlib import Path
@@ -42,20 +44,46 @@ class CliContractTests(unittest.TestCase):
         self.parser = build_bbx_parser(ArgumentParser, handlers, description="BBX test")
 
     def test_consolidated_subcommands(self):
-        self.assertEqual(CLI_CONTRACT_VERSION, "10.3")
+        self.assertEqual(CLI_CONTRACT_VERSION, "10.4")
         self.assertEqual(set(BBX_SUBCOMMANDS), {
             "branch", "work", "review", "exec", "merge-main", "status",
             "run", "reverify", "update-spec", "recast", "land-batch", "gc",
         })
         work = self.parser.parse_args([
             "work", "/repo", "--branch=feat/test", "--intent=Implement", "--verify-cmd=python3 -B -m unittest",
-            "--max-attempts=2", "--head-start-sec=1.5", "--agy-session=session-dir",
+            "--max-attempts=2", "--run-id=run-1", "--agy-session=session-dir",
         ])
         self.assertEqual((work.repo, work.branch, work.intent), (Path("/repo").resolve(), "feat/test", "Implement"))
-        self.assertEqual((work.max_attempts, work.head_start_sec, work.agy_session), ("2", "1.5", "session-dir"))
+        self.assertEqual((work.max_attempts, work.run_id, work.agy_session), ("2", "run-1", "session-dir"))
         status = self.parser.parse_args(["status", "--pool", "--probe", "--stats"])
         self.assertTrue(status.pool and status.probe and status.stats)
         self.assertIsNone(status.repo)
+
+    def test_retires_work_and_land_batch_options(self):
+        for command, args in (
+            ("work", ["/repo", "--branch=feat/test", "--goal=Deliver"]),
+            ("work", ["/repo", "--branch=feat/test", "--head-start-sec=0"]),
+            ("land-batch", ["/repo", "run-1", "--cleanup"]),
+        ):
+            with self.subTest(args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.parser.parse_args([command, *args])
+            self.assertEqual(parse_bbx_subcommand_args(command, args), (None, []))
+
+    def test_effort_choices_apply_to_cli_and_mcp(self):
+        for command, cli_args, mcp_args in (
+            ("work", ["--branch=feat/test"], {"branch": "feat/test"}),
+            ("review", ["--branch=feat/test"], {"branch": "feat/test"}),
+            ("exec", ["--prompt-text=Inspect"], {"prompt_text": "Inspect"}),
+            ("run", ["run-1", "slice-1"], {"run_id": "run-1", "slice_id": "slice-1"}),
+        ):
+            with self.subTest(command=command):
+                args = [command, "/repo", *cli_args]
+                self.assertEqual(self.parser.parse_args([*args, "--effort=high"]).effort, "high")
+                with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                    self.parser.parse_args([*args, "--effort=invalid"])
+                self.assertEqual(parse_bbx_subcommand_args(command, [*args[1:], "--effort=invalid"]), (None, []))
+                with self.assertRaisesRegex(ValueError, "--effort"):
+                    mcp_args_to_cli_argv(command, {**mcp_args, "repo": "/repo", "effort": "invalid"})
 
     def test_work_option_rules(self):
         branch = {"--branch": "feat/test"}
@@ -182,7 +210,6 @@ class CliContractTests(unittest.TestCase):
         arguments = signature(WorktreeOccPort.work).bind(None, Path("/repo"), branch="feat/test", goal="Implement",
                                                         slices=[{"slice_id": "s1"}])
         arguments.apply_defaults()
-        self.assertEqual(arguments.arguments["head_start_sec"], 1.5)
         self.assertEqual(arguments.arguments["max_attempts"], 2)
         self.assertIsNone(arguments.arguments["agy_session_dir"])
         self.assertIsNone(SliceSpec("Implement", "pytest").agy_session_dir)
@@ -219,10 +246,11 @@ class McpContractTests(unittest.TestCase):
             self.assertLessEqual(set(schema["required"]), set(schema["properties"]))
         for name, required, fields in (
             ("branch", ["repo", "branch", "gate"], "repo branch plan goal gate protect agy_session reset"),
-            ("work", ["repo", "branch"], "repo branch verify_cmd slices intent allow protect context_refs plan prior_review agy_session model effort"),
+            ("work", ["repo", "branch"], "repo branch verify_cmd slices intent allow protect context_refs plan prior_review agy_session model effort run_id"),
             ("run", ["repo", "run_id", "slice_id"], "repo run_id slice_id model effort auto_stage continue note findings expect_round max_attempts fresh_session rebase_target"),
             ("review", ["repo", "branch"], "repo branch focus multi_agent gate plan prior_review protect out agy_session effort model"),
             ("exec", ["repo"], "repo prompt prompt_text instructions schema out sandbox effort model session agy_session multi_agent"),
+            ("land-batch", ["repo", "run_id"], "repo run_id handoff"),
         ):
             self.assertFalse(schemas[name]["additionalProperties"])
             self.assertEqual(schemas[name]["required"], required)
@@ -231,6 +259,8 @@ class McpContractTests(unittest.TestCase):
         self.assertEqual(schemas["exec"]["allOf"], [{"oneOf": [{"required": ["prompt"]}, {"required": ["prompt_text"]}]}])
         self.assertNotIn("allOf", schemas["work"])
         self.assertNotIn("allOf", schemas["review"])
+        for name in ("work", "run", "review", "exec"):
+            self.assertEqual(schemas[name]["properties"]["effort"]["enum"], list(VALID_REASONING_EFFORTS))
         for name in ("expect_round", "max_attempts"):
             self.assertEqual(schemas["run"]["properties"][name], {"type": ["string", "integer"]})
         work = schemas["work"]["properties"]
@@ -300,17 +330,18 @@ class McpContractTests(unittest.TestCase):
                 mcp_args_to_cli_argv("work", {"repo": "/repo", "branch": "feat/test", "slices": [bad]})
 
     def test_batch_work_protect(self):
-        args = {"repo": "/repo", "branch": "feat/test", "protect": ["docs/**"],
+        args = {"repo": "/repo", "branch": "feat/test", "protect": ["docs/**"], "run_id": "retry",
                 "slices": [{"slice_id": "s1", "scope": {"allowed": ["src/**"]}}]}
         argv, payload = mcp_args_to_cli_argv("work", args)
         self.assertIsNone(payload)
         options, _ = parse_bbx_subcommand_args("work", argv[1:])
         self.assertEqual(json.loads(options["--protect"]), args["protect"])
+        self.assertEqual(options["--run-id"], args["run_id"])
         for key, value in (("allow", ["src/**"]), ("context_refs", ["README.md"])):
             flag = "--" + key.replace("_", "-")
             with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, f"{flag} conflicts"):
                 mcp_args_to_cli_argv("work", args | {key: value})
-        for key in ("slices_file", "goal", "max_attempts", "head_start_sec", "run_id"):
+        for key in ("slices_file", "goal", "max_attempts", "head_start_sec"):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"Unknown work MCP arguments: {key}"):
                 mcp_args_to_cli_argv("work", args | {key: "cli-only"})
 

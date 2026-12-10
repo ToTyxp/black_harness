@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
+from .runner_contract import VALID_REASONING_EFFORTS
+
 
 @dataclass(frozen=True)
 class OptionSpec:
@@ -48,7 +50,6 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--intent"),
             OptionSpec("--slices", mutex_group="work_mode"),
             OptionSpec("--slices-file", file_operand=True, mutex_group="work_mode", mcp_exposed=False),
-            OptionSpec("--goal", mcp_exposed=False),
             OptionSpec("--verify-cmd"),
             OptionSpec("--allow"),
             OptionSpec("--protect"),
@@ -57,10 +58,9 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--prior-review", file_operand=True),
             OptionSpec("--agy-session"),
             OptionSpec("--model"),
-            OptionSpec("--effort"),
+            OptionSpec("--effort", choices=VALID_REASONING_EFFORTS),
             OptionSpec("--max-attempts", dest="max_attempts", mcp_exposed=False),
-            OptionSpec("--head-start-sec", dest="head_start_sec", mcp_exposed=False),
-            OptionSpec("--run-id", mcp_exposed=False),
+            OptionSpec("--run-id"),
         ),
     ),
     "review": SubcommandSpec(
@@ -75,7 +75,7 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--protect"),
             OptionSpec("--out", file_operand=True),
             OptionSpec("--agy-session"),
-            OptionSpec("--effort"),
+            OptionSpec("--effort", choices=VALID_REASONING_EFFORTS),
             OptionSpec("--model"),
         ),
     ),
@@ -88,7 +88,7 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--schema", file_operand=True),
             OptionSpec("--out", file_operand=True),
             OptionSpec("--sandbox", default="readonly", choices=("readonly", "cow")),
-            OptionSpec("--effort"),
+            OptionSpec("--effort", choices=VALID_REASONING_EFFORTS),
             OptionSpec("--model"),
             OptionSpec("--session"),
             OptionSpec("--agy-session"),
@@ -115,7 +115,7 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
         positionals=(("run_id", True), ("slice_id", True)),
         options=(
             OptionSpec("--model"),
-            OptionSpec("--effort"),
+            OptionSpec("--effort", choices=VALID_REASONING_EFFORTS),
             OptionSpec("--auto-stage", takes_value=False),
             OptionSpec("--continue", dest="continue_turn", takes_value=False),
             OptionSpec("--note", default=""),
@@ -148,10 +148,7 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
     "land-batch": SubcommandSpec(
         "land-batch",
         positionals=(("run_id", True),),
-        options=(
-            OptionSpec("--cleanup", takes_value=False),
-            OptionSpec("--handoff", dest="handoff", takes_value=False),
-        ),
+        options=(OptionSpec("--handoff", takes_value=False),),
     ),
     "gc": SubcommandSpec("gc", options=(OptionSpec("--apply", takes_value=False),)),
 }

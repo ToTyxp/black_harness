@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from boxes.fact_ledger import FactLedger
 from contracts.runner_contract import TurnRequest, TurnResult
+from contracts.worktree_contract import BranchContract
 from tests.assembly import _assembly_test_base
 from tests.assembly.fake_codex_server import commit_file
 from tests.assembly.fixtures import git
@@ -64,7 +65,7 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         with patch.object(self.runtime.runner, "run_turn", side_effect=worker):
             work = self._local_bbx(
                 self.runtime, "work", str(repo), "--branch", "feat/file", "--slices-file", str(slices_file),
-                "--protect", "README.md,one.md,README.md", "--verify-cmd", "true", "--head-start-sec", "0",
+                "--protect", "README.md,one.md,README.md", "--verify-cmd", "true",
             )
         status = self._local_bbx(self.runtime, "status", str(repo), work["run_id"])
         self.assertEqual(
@@ -112,9 +113,6 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
             ("run", str(repo), "batch", "one", "--max-attempts", "0"),
             (*work, "--max-attempts", "-1"),
             (*work, "--max-attempts", "1.5"),
-            (*work, "--head-start-sec", "-0.5"),
-            (*work, "--head-start-sec", "nan"),
-            (*work, "--head-start-sec", "inf"),
         ):
             with self.subTest(args=args):
                 invalid = self._local_bbx(self.runtime, *args, expected_code=2)
@@ -133,7 +131,7 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
 
         with patch.object(self.runtime.runner, "run_turn", side_effect=worker):
             batch = self._local_bbx(
-                self.runtime, "work", str(repo), "--branch", "feat/failure", "--goal", "Fail verification",
+                self.runtime, "work", str(repo), "--branch", "feat/failure",
                 "--run-id", "batch", "--slices", json.dumps(slices), "--max-attempts", "1", expected_code=1,
             )
         first = batch["results"][0]
@@ -155,7 +153,8 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         self.init_repo(repo)
         rt = self.runtime
         branch = "feat/dirty"
-        child = Path(rt.occ.child_create(repo, branch).child_wt)
+        rt.occ.branch_configure(repo, branch, BranchContract())
+        child = rt.occ.resolve_child_worktree(repo, branch).child_wt
         dirty = child / "untracked.txt"
         dirty.touch()
         args = (

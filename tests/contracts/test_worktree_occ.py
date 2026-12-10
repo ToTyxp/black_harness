@@ -74,8 +74,7 @@ class WorktreeOccExam(OccTestBase):
         self.assertEqual(result["reason"], "GIT_FENCE_DENY", result)
         self.assertIn("outside allowed", result["failure"]["error"])
         execute.assert_not_called()
-        with self.assertRaisesRegex(BbxError, "guarded"):
-            engine.stage_slice(self.repo, "batch", "guarded")
+        self.assertFalse(result["staged"])
 
     def test_scope_allows_root_files_with_double_star_and_preserves_protection(self):
         check_path("src/cafe\u0301.py", {"allowed": ["SRC/CAFÉ.PY"], "protected": []})
@@ -185,16 +184,14 @@ class WorktreeOccExam(OccTestBase):
         default = "test -f base.txt"
         explicit = "test -f src/override.txt"
         session = str(self.root / "session")
-        common = {"intent": "Write a file", "acceptance": ["File exists"], "disambiguation": ["Use the slice ID"],
-                  "scope": {"allowed": ["src/**"]}}
+        common = {"intent": "Write a file", "scope": {"allowed": ["src/**"]}}
 
         def worker(request):
             payload = parsed_prompt(request)
             sid = payload["slice_id"]
             expected = (explicit if sid == "override" else default, session)
             self.assertEqual((payload["verify_cmd"], payload["agy_session_dir"]), expected)
-            for key in ("intent", "acceptance", "disambiguation"):
-                self.assertEqual(payload[key], common[key])
+            self.assertEqual(payload["intent"], common["intent"])
             barrier.wait()
             self.commit(request)
             return TurnResult(True, 0, worker_state="completed", assumptions=(sid,))
@@ -205,13 +202,13 @@ class WorktreeOccExam(OccTestBase):
             {"slice_id": "nested", "spec": {**common, "verify_cmd": "  ", "agy_session_dir": ""}},
             {"slice_id": "override", "spec": {**common, "verify_cmd": explicit, "agy_session_dir": session}},
         ]
-        result = engine.work(self.repo, branch="delivery", goal="Parallel work", slices=slices, head_start_sec=0,
+        result = engine.work(self.repo, branch="delivery", goal="Parallel work", slices=slices,
                              default_verify_cmd=default, agy_session_dir=session)
         self.assertTrue(result["ok"], result)
         self.assertEqual([row["slice_id"] for row in result["results"]], ["flat", "nested", "override"])
         self.assertEqual(result["changed_files"], ["src/flat.txt", "src/nested.txt", "src/override.txt"])
         self.assertEqual(result["assumptions"], ["flat", "nested", "override"])
-        self.assertEqual(result["coordinator_wakeups"], 3)
+        self.assertEqual(result["coordinator_wakeups"], 4)
         self.assertGreaterEqual(result["batch_wall_ms"], result["critical_path_ms"])
         self.assertGreater(result["parallel_speedup_ratio"], 0)
         self.assertEqual(slices[1]["spec"]["verify_cmd"], "  ")

@@ -34,8 +34,8 @@ class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
             for sid in ("left", "right")
         ]
         batch_args = (
-            "work", str(repo), "--branch", branch, "--goal", "Resolve a shared edit",
-            "--run-id", run_id, "--slices", json.dumps(slices), "--head-start-sec", "0",
+            "work", str(repo), "--branch", branch,
+            "--run-id", run_id, "--slices", json.dumps(slices),
         )
         # Start and resume the worker through separate snapshot CLI processes.
         code, batch = self._run_bbx(*batch_args)

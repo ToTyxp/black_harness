@@ -2,7 +2,6 @@
 
 from contextlib import contextmanager
 from dataclasses import replace
-from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -29,7 +28,8 @@ class OccBranchSnapshotExam(OccTestBase):
 
     def test_cow_from_delivery_worktree_carries_main_for_review_diff(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
-        child = Path(engine.child_create(self.repo, "delivery").child_wt)
+        engine.branch_configure(self.repo, "delivery", BranchContract())
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
         (child / "base.txt").write_text("delivery change\n", encoding="utf-8")
         for staged in (False, True):
             with self.subTest(staged=staged):

@@ -5,6 +5,7 @@ import unittest
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
+from contracts.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
@@ -74,8 +75,8 @@ class OccDeliveryMergeExam(OccTestBase):
         engine = WorktreeOccEngine(worker)
         run = self.init(engine, *slices, command_line="test -f src/shared.txt")
         with self.verifier(side_effect=execute):
-            batch = engine.run_batch(self.repo, "batch", auto_stage=True, max_attempts=1, head_start_sec=0)
-        self.assertTrue(all(row["staged"] for row in batch["results"]), batch)
+            for sid in slices:
+                self.run_and_stage(engine, sid)
         checked.clear()
         return engine, run, execute, checked
 
@@ -206,7 +207,7 @@ class OccDeliveryMergeExam(OccTestBase):
         pending, = state.subdir("merges").glob(".*.pending")
         self.assertIsNone(state.run("batch").get("merged_verified_sha"))
 
-        self.assertEqual(engine.child_create(self.repo, "delivery").instance_id, run["instance_id"])
+        self.assertEqual(engine.branch_configure(self.repo, "delivery", BranchContract()).instance_id, run["instance_id"])
         self.assertEqual(state.run("batch")["merged_verified_sha"], verified)
         self.assertFalse(pending.exists())
         receipt, = state.records("merges")

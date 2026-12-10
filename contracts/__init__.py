@@ -53,7 +53,6 @@ from .runner_contract import (
 )
 from .worktree_contract import (
     AUTO_HEALABLE_REASONS,
-    DEFAULT_HEAD_START_SEC,
     POLICY_LOCK_FILE,
     RUN_LOCKS_SUBDIR,
     SLICE_LOCKS_SUBDIR,
@@ -61,7 +60,6 @@ from .worktree_contract import (
     BranchInstanceSnapshot,
     BranchReviewRecord,
     BranchReviewSnapshot,
-    ChildWorktreeInfo,
     GitFenceCallable,
     SliceScope,
     SliceSpec,
@@ -81,9 +79,7 @@ __all__ = [
     "BranchReviewSnapshot",
     "BranchWorktreeStatus",
     "CancelCheck",
-    "ChildWorktreeInfo",
     "CodexRunnerPort",
-    "DEFAULT_HEAD_START_SEC",
     "DEFAULT_TURN_TIMEOUT_SEC",
     "ExtractedBbxCommand",
     "FactEventInput",

@@ -76,6 +76,7 @@ _MCP_OPTION_DESCRIPTIONS = {
         "--prior-review": "Omit by default (the latest blocking ISSUES_FOUND review report from the branch snapshot is "
                           "attached automatically on repair runs).",
         "--agy-session": _INHERITED_SESSION_DESCRIPTION,
+        "--run-id": "Omit to generate a run ID. Reuse an existing ID with the same slice manifest to retry work.",
     },
     "review": {
         "--branch": _DELIVERY_BRANCH_DESCRIPTION,
@@ -210,8 +211,6 @@ def _mcp_option_schema(opt: OptionSpec) -> dict[str, Any]:
         return {"type": "array", "items": {"type": "string"}}
     if opt.flag == "--patch":
         return {"type": "object", "additionalProperties": False, "properties": _slice_spec_properties(for_patch=True)}
-    if opt.flag == "--effort":
-        return {"type": "string", "enum": list(VALID_REASONING_EFFORTS)}
     if opt.flag == "--verify-cmd":
         return {"type": "string", "description": _MCP_VERIFY_CMD_DESCRIPTION}
     schema: dict[str, Any] = {"type": "string"}
@@ -307,8 +306,6 @@ def _encode_mcp_option(opt: OptionSpec, value: Any) -> str:
             raise ValueError(f"{opt.flag} requires a JSON value") from exc
     if opt.file_operand:
         _require_absolute_host_path(opt.flag, value)
-    if opt.flag == "--effort" and value not in VALID_REASONING_EFFORTS:
-        raise ValueError(f"{opt.flag} requires a reasoning effort")
     if isinstance(value, str):
         return value
     if opt.flag in _MCP_INTEGER_OPTIONS and type(value) is int:

@@ -30,7 +30,7 @@ class OccStageRecoveryExam(OccTestBase):
     def test_work_retry_finishes_pending_stage_without_dispatch_or_verification(self):
         dispatch = Mock(side_effect=self.commit_worker)
         engine = WorktreeOccEngine(dispatch)
-        options = dict(branch="delivery", run_id="batch", head_start_sec=0,
+        options = dict(branch="delivery", run_id="batch",
                        default_verify_cmd=DEFAULT_VERIFY_CMD,
                        slices=[{"slice_id": "resume", "intent": "Write a file", "scope": {"allowed": ["src/**"]}}])
         staged_ref = _git.staged_ref("batch", "resume")

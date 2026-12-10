@@ -4,7 +4,6 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from dataclasses import asdict
 from heapq import nlargest
-from math import isfinite
 from pathlib import Path
 from time import monotonic
 from typing import Optional, Tuple
@@ -12,15 +11,18 @@ from uuid import uuid4
 
 from contracts.guard_contract import BranchWorktreeStatus
 from contracts.worktree_contract import (
-    DEFAULT_HEAD_START_SEC, STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT,
-    WORK_VERIFY_PASS_TAIL_CHARS, BranchContract, ChildWorktreeInfo, GitFenceCallable, SliceSpec, WorkerTurnCallable,
+    DEFAULT_BATCH_MAX_ATTEMPTS, STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT,
+    WORK_VERIFY_PASS_TAIL_CHARS, BranchContract, GitFenceCallable, SliceSpec, WorkerTurnCallable,
 )
 from vocab import BbxError, parse_run_id, parse_slice_id
 
 from . import _clones as clones, _delivery as delivery, _git as g, _verify
-from ._rounds import SliceRounds, item_for, latest, missing_spec, require_open, slice_base, spec, staged_round
+from ._rounds import SliceRounds, item_for, latest, missing_spec, require_open, slice_base, spec, spec_fields, staged_round
 from ._state import directory, sync_directory
 from .hooks.rules import fold, scope_patterns
+
+
+_HEAD_START_SEC = 1.5
 
 
 def _ids(run_id, slice_id):
@@ -92,7 +94,7 @@ def _bind_spec(value, run):
 
 
 def _patched_spec(item, run, patch):
-    return _bind_spec(spec({**item["spec"], **patch}), run)
+    return _bind_spec(spec({**spec_fields(item["spec"]), **patch}), run)
 
 
 def _covers_protection(value, required):
@@ -201,7 +203,7 @@ class WorktreeOccEngine:
         self._hooks = hooks
 
     def work(self, repo: Path, *, branch: str, goal: str = "", slices, run_id=None, model=None, effort=None,
-             max_attempts=2, head_start_sec=DEFAULT_HEAD_START_SEC, default_verify_cmd=None,
+             max_attempts=DEFAULT_BATCH_MAX_ATTEMPTS, default_verify_cmd=None,
              agy_session_dir=None):
         initialized = self.batch_init(repo, branch=branch, goal=goal, run_id=run_id,
                                       slices=_work_slices(slices, default_verify_cmd, agy_session_dir))
@@ -211,8 +213,8 @@ class WorktreeOccEngine:
             run = self.status(repo, run_id)["run"]
         planned = run["planned_slices"]
         remaining = [sid for sid in planned if not run["slices"][sid]["staged_oid"]]
-        batch = self._run_batch(repo, run_id, remaining, model=model, effort=effort, auto_stage=True,
-                                max_attempts=max_attempts, head_start_sec=head_start_sec, work_items=run["slices"])
+        batch = self._run_batch(repo, run_id, remaining, model=model, effort=effort,
+                                max_attempts=max_attempts, work_items=run["slices"])
         results = {row["slice_id"]: row for row in batch.pop("results")}
         for sid in planned:
             if sid not in results:
@@ -248,13 +250,6 @@ class WorktreeOccEngine:
         return {**receipt, "ok": True, "head_sha": head_sha, "landed_oid": head_sha, "land": landed,
                 "assumptions": assumptions, **delivery.diff_summary(repo, base_sha, head_sha)}
 
-    def child_create(self, repo: Path, branch: str) -> ChildWorktreeInfo:
-        repo, state = g.repository(repo)
-        target = delivery.child_ref(branch)
-        with delivery.branch_policy(repo, state, target):
-            child_wt, short, base, snapshot = delivery.child(repo, state, target)
-        return ChildWorktreeInfo(child_wt, short, snapshot.target_ref, base, snapshot.instance_id)
-
     def branch_configure(self, repo: Path, branch: str, contract: BranchContract, *, reset=False):
         repo, state = g.repository(repo)
         return delivery.branch_configure(repo, state, delivery.child_ref(branch), contract, reset=reset)
@@ -284,7 +279,8 @@ class WorktreeOccEngine:
             run = state.run(run_id, required=False)
             if run is None:
                 run = self._init_run(repo, state, run_id, target, goal, manifest)
-            elif (run["target_ref"], run.get("requested_goal", run["goal"]), run["manifest"], run["planned_slices"]) != (
+            elif (run["target_ref"], run.get("requested_goal", run["goal"]),
+                  {sid: spec_fields(value) for sid, value in run["manifest"].items()}, run["planned_slices"]) != (
                 target, goal, manifest, list(manifest)
             ):
                 raise BbxError("batch-init", "RUN_MANIFEST_CONFLICT", run_id)
@@ -354,23 +350,10 @@ class WorktreeOccEngine:
                                 note=note, findings=findings, max_attempts=max_attempts,
                                 fresh_session=fresh_session, rebase_target=rebase_target)
 
-    def run_batch(self, repo: Path, run_id: str, *, model=None, effort=None, auto_stage=False, max_attempts=2,
-                  head_start_sec=DEFAULT_HEAD_START_SEC):
-        run_id = parse_run_id(run_id, phase="run-batch")
-        repo, state = g.repository(repo)
-        planned = state.run(run_id)["planned_slices"]
-        return self._run_batch(repo, run_id, planned, model=model, effort=effort, auto_stage=auto_stage,
-                               max_attempts=max_attempts, head_start_sec=head_start_sec)
-
-    def _run_batch(self, repo, run_id, planned, *, model, effort, auto_stage, max_attempts, head_start_sec,
-                   work_items=None):
+    def _run_batch(self, repo, run_id, planned, *, model, effort, max_attempts, work_items):
         start = monotonic()
-        if (not isinstance(head_start_sec, (int, float)) or not isfinite(head_start_sec) or head_start_sec < 0):
-            raise BbxError("run-batch", "INVALID_HEAD_START", "Expected a finite nonnegative number of seconds")
-        work_items = work_items or {}
-        pending_stage = [sid for sid in planned if work_items.get(sid, {}).get("pending_stage")]
-        if work_items:
-            repo, state = g.repository(repo)
+        pending_stage = [sid for sid in planned if work_items[sid].get("pending_stage")]
+        repo, state = g.repository(repo)
 
         def dispatch(sid, *, recover_stage=False):
             started = monotonic()
@@ -378,15 +361,12 @@ class WorktreeOccEngine:
                 if recover_stage:
                     receipt = self.reverify_slice(repo, run_id, sid, auto_stage=True,
                                                   expect_round=len(work_items[sid]["rounds"]))
-                elif work_items:
+                else:
                     receipt = self._rounds.run(
-                        repo, state, run_id, sid, model=model, effort=effort, auto_stage=auto_stage,
+                        repo, state, run_id, sid, model=model, effort=effort, auto_stage=True,
                         continuation=False, reverify=False, expect_round=len(work_items[sid]["rounds"]) or None,
                         note="", findings=None, max_attempts=max_attempts, work_retry=True,
                     )
-                else:
-                    receipt = self.run_slice(repo, run_id, sid, model=model, effort=effort, auto_stage=auto_stage,
-                                             max_attempts=max_attempts)
             except BbxError as exc:
                 receipt = {**exc.to_payload(), "run_id": run_id, "slice_id": sid, "reason": exc.code}
             return receipt, monotonic() - started
@@ -397,8 +377,8 @@ class WorktreeOccEngine:
         if workers:
             with ThreadPoolExecutor(max_workers=len(workers)) as pool:
                 futures = {pool.submit(dispatch, workers[0]): workers[0]}
-                if len(workers) > 1 and head_start_sec:
-                    wait(futures, timeout=head_start_sec)
+                if len(workers) > 1:
+                    wait(futures, timeout=_HEAD_START_SEC)
                     wakeups += 1
                 futures.update((pool.submit(dispatch, sid), sid) for sid in workers[1:])
                 for future in as_completed(futures):
@@ -449,12 +429,6 @@ class WorktreeOccEngine:
                     state.save_run(run)
             return {"run_id": run_id, "slice_id": slice_id, "spec_version": item["spec_version"], "spec": value,
                     "missing": missing_spec(value)}
-
-    def stage_slice(self, repo: Path, run_id: str, slice_id: str, *, cleanup=False):
-        run_id, slice_id = _ids(run_id, slice_id)
-        repo, state = g.repository(repo)
-        with state.slice_lock(run_id, slice_id):
-            return self._rounds.stage(repo, state, run_id, slice_id, cleanup=cleanup)
 
     def recast_slice(self, repo: Path, run_id: str, slice_id: str, *, reason=""):
         run_id, slice_id = _ids(run_id, slice_id)
@@ -518,23 +492,10 @@ class WorktreeOccEngine:
                 state.save_run(run)
             return {"run_id": run_id, "slice_id": slice_id, "head_sha": base, **pending}
 
-    def land_batch(self, repo: Path, run_id: str, *, cleanup=False, handoff=False):
+    def land_batch(self, repo: Path, run_id: str, *, handoff=False):
         run_id = parse_run_id(run_id, phase="land")
         repo, state = g.repository(repo)
-        result = {"run_id": run_id, **delivery.land(repo, state, run_id, handoff=handoff)}
-        if cleanup:
-            warnings = []
-            for sid in result["slice_heads"]:
-                try:
-                    with state.slice_lock(run_id, sid):
-                        item = state.run(run_id)["slices"][sid]
-                        if warning := clones.cleanup_staged_worker(item, run_id, sid, self._fence):
-                            warnings.append(warning)
-                except BbxError as exc:
-                    warnings.append(exc.to_payload())
-            if warnings:
-                result["warnings"] = warnings
-        return result
+        return {"run_id": run_id, **delivery.land(repo, state, run_id, handoff=handoff)}
 
     def merge_main(self, repo: Path, branch: str, verified_sha: str, *, cleanup=False):
         repo, state = g.repository(repo)

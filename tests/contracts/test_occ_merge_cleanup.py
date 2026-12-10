@@ -17,7 +17,8 @@ from vocab import BbxError
 class OccMergeCleanupExam(OccTestBase):
     def test_merge_cleanup_rejects_dirty_child_before_advancing_main(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
-        child = Path(engine.child_create(self.repo, "delivery").child_wt)
+        engine.branch_configure(self.repo, "delivery", BranchContract())
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
         tracked = child / "base.txt"
         tracked.write_text("verified change\n", encoding="utf-8")
         command(child, "commit", "-am", "Verified change")
@@ -49,7 +50,8 @@ class OccMergeCleanupExam(OccTestBase):
 
     def test_merge_cleanup_rejects_locked_child_before_advancing_main(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
-        child = Path(engine.child_create(self.repo, "delivery").child_wt)
+        engine.branch_configure(self.repo, "delivery", BranchContract())
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
         command(child, "commit", "--allow-empty", "-m", "Verified change")
         verified = _git.head(child)
         state = self.repo_state
@@ -83,7 +85,7 @@ class OccMergeCleanupExam(OccTestBase):
             old_record = json.loads(pending.read_bytes())
             del old_record["cleanup"]
             write_json(pending, old_record)
-            self.assertEqual(engine.child_create(self.repo, "delivery").instance_id, first.instance_id)
+            self.assertEqual(engine.branch_configure(self.repo, "delivery", contract).instance_id, first.instance_id)
             sealed = _delivery.load_branch_snapshot(state, first.target_ref)
             self.assertEqual(sealed.merged_verified_sha, verified)
             self.assertEqual(list(state.subdir("merges").glob(".*.pending")), [])
@@ -112,29 +114,31 @@ class OccMergeCleanupExam(OccTestBase):
 
     def test_registered_branches_sharing_a_verified_sha_have_independent_receipts(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
-        first = engine.child_create(self.repo, "delivery")
-        command(first.child_wt, "commit", "--allow-empty", "-m", "Shared delivery")
-        verified = _git.head(first.child_wt)
+        first = engine.branch_configure(self.repo, "delivery", BranchContract())
+        first_path = engine.resolve_child_worktree(self.repo, first.target_ref).child_wt
+        command(first_path, "commit", "--allow-empty", "-m", "Shared delivery")
+        verified = _git.head(first_path)
         command(self.repo, "branch", "feat/parallel", verified)
-        second = engine.child_create(self.repo, "parallel")
+        second = engine.branch_configure(self.repo, "parallel", BranchContract())
+        second_path = engine.resolve_child_worktree(self.repo, second.target_ref).child_wt
         for child in (first, second):
             with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
-                engine.merge_main(self.repo, child.branch, verified, cleanup=True)
+                engine.merge_main(self.repo, child.target_ref, verified, cleanup=True)
         state = self.repo_state
         records = state.subdir("merges")
         self.assertEqual(len(list(records.glob(".*.pending"))), 2)
 
-        earlier = engine.merge_main(self.repo, first.branch, verified)
-        self.assertFalse(Path(first.child_wt).exists())
-        self.assertTrue(Path(second.child_wt).exists())
-        later = engine.merge_main(self.repo, second.branch, verified)
-        self.assertFalse(Path(second.child_wt).exists())
+        earlier = engine.merge_main(self.repo, first.target_ref, verified)
+        self.assertFalse(first_path.exists())
+        self.assertTrue(second_path.exists())
+        later = engine.merge_main(self.repo, second.target_ref, verified)
+        self.assertFalse(second_path.exists())
         self.assertEqual(list(records.glob(".*.pending")), [])
         self.assertNotEqual(earlier["merge_record"], later["merge_record"])
         for child, receipt in ((first, earlier), (second, later)):
             self.assertEqual(receipt["instance_id"], child.instance_id)
             self.assertEqual(receipt["target_ref"], child.target_ref)
-            self.assertEqual(engine.merge_main(self.repo, child.branch, verified, cleanup=True), receipt)
+            self.assertEqual(engine.merge_main(self.repo, child.target_ref, verified, cleanup=True), receipt)
         command(self.repo, "branch", "feat/unregistered", verified)
         with self.assertRaises(BbxError) as conflict:
             engine.merge_main(self.repo, "unregistered", verified)

@@ -125,7 +125,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
 
         with patch.object(rt.runner, "run_turn", side_effect=turn):
             work = self._local_bbx(rt, "work", *args, "--slices", json.dumps(slices),
-                                   "--verify-cmd", "true", "--head-start-sec", "0")
+                                   "--verify-cmd", "true")
             first = self._local_bbx(rt, "review", *args)
             self.assertEqual(first["verdict"], "PASS")
             updated = self._local_bbx(rt, "branch", *args, "--goal", goal, "--gate", gate,

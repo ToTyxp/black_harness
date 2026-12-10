@@ -33,12 +33,13 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
                  "scope": {"allowed": ["one.txt"]}},
                 {"slice_id": "two", "intent": "SLICE_TARGET=two.txt", "scope": {"allowed": ["two.txt"]}},
             ]
-            session.call("bbx_work", repo=str(repo), branch="feat/mcp", slices=slices,
+            session.call("bbx_work", repo=str(repo), branch="feat/mcp", slices=slices, run_id="mcp-batch",
                          verify_cmd="test -s one.txt || test -s two.txt", protect=["README.md"])
             result = session.receive(timeout=40)["result"]
             receipt = json.loads(result["content"][0]["text"])
             self.assertFalse(result["isError"], receipt.get("failed_slices") or receipt.get("error"))
             self.assertEqual(receipt["changed_files"], ["one.txt", "two.txt"])
+            self.assertEqual(receipt["run_id"], "mcp-batch")
             _, status = self._run_bbx("status", str(repo), receipt["run_id"])
             self.assertEqual([item["spec"]["scope"]["protected"] for item in status["run"]["slices"].values()],
                              [["README.md"], ["README.md"]])

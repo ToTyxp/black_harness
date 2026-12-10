@@ -3,14 +3,15 @@
 from contextlib import contextmanager
 from dataclasses import replace
 import os
-from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git
 from boxes.worktree_occ._state import State, write_json
-from contracts.worktree_contract import STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT
+from contracts.worktree_contract import (
+    STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT, BranchContract,
+)
 from tests.contracts._occ_test_base import OccTestBase, command
 from vocab import BbxError
 
@@ -18,8 +19,9 @@ from vocab import BbxError
 class OccBranchBindingExam(OccTestBase):
     def test_legacy_branch_snapshot_and_gc_recheck_under_lock(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
-        child = engine.child_create(self.repo, "delivery")
+        child = engine.branch_configure(self.repo, "delivery", BranchContract())
         target = child.target_ref
+        branch = target.removeprefix("refs/heads/")
         state = self.repo_state
         path = _delivery._instance_path(state, target)
         write_json(path, {"target_ref": target, "instance_id": child.instance_id})
@@ -29,8 +31,9 @@ class OccBranchBindingExam(OccTestBase):
         with engine.open_branch_review(self.repo, "delivery") as review:
             self.assertEqual(review.instance_id, legacy.instance_id)
             self.assertFalse(review.contract.configured)
-        command(self.repo, "worktree", "remove", child.child_wt)
-        command(self.repo, "branch", "-D", child.branch)
+        status = engine.resolve_child_worktree(self.repo, target)
+        command(self.repo, "worktree", "remove", str(status.child_wt))
+        command(self.repo, "branch", "-D", branch)
         self.assertTrue(engine.gc(self.repo)["branches"][0]["reclaimable"])
 
         original_lock = State.policy_lock
@@ -44,7 +47,7 @@ class OccBranchBindingExam(OccTestBase):
         with patch.object(State, "policy_lock", restore_ref_before_lock):
             self.assertEqual(engine.gc(self.repo, apply=True)["removed_branches"], [])
         self.assertEqual(_delivery.load_branch_snapshot(state, target), legacy)
-        command(self.repo, "branch", "-D", child.branch)
+        command(self.repo, "branch", "-D", branch)
 
         @contextmanager
         def replace_snapshot_before_lock(locked_state):
@@ -76,27 +79,27 @@ class OccBranchBindingExam(OccTestBase):
         self.assertIsNone(engine.resolve_child_worktree(self.repo, "main"))
         self.assertIsNone(engine.resolve_child_worktree(self.root, "delivery"))
 
-        child = engine.child_create(self.repo, "delivery")
-        self.assertEqual(Path(child.child_wt), status.child_wt)
+        child = engine.branch_configure(self.repo, "delivery", BranchContract())
+        branch = child.target_ref.removeprefix("refs/heads/")
         registered = engine.resolve_child_worktree(self.repo, child.target_ref)
         self.assertEqual(registered.child_wt, status.child_wt)
         self.assertTrue(registered.registered)
-        self.assertEqual(engine.resolve_child_worktree(status.child_wt, child.branch), registered)
+        self.assertEqual(engine.resolve_child_worktree(status.child_wt, branch), registered)
 
         duplicate = self.root / "duplicate"
-        command(self.repo, "worktree", "add", "--force", str(duplicate), child.branch)
-        self.assertEqual(engine.resolve_child_worktree(self.repo, child.branch), status)
+        command(self.repo, "worktree", "add", "--force", str(duplicate), branch)
+        self.assertEqual(engine.resolve_child_worktree(self.repo, branch), status)
         command(self.repo, "worktree", "remove", str(duplicate))
-        self.assertEqual(engine.resolve_child_worktree(self.repo, child.branch), registered)
+        self.assertEqual(engine.resolve_child_worktree(self.repo, branch), registered)
 
         moved = status.child_wt.rename(self.root / "moved")
         status.child_wt.symlink_to(moved, target_is_directory=True)
-        self.assertEqual(engine.resolve_child_worktree(self.repo, child.branch), status)
+        self.assertEqual(engine.resolve_child_worktree(self.repo, branch), status)
 
     def test_run_matches_only_its_current_branch_instance(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         run = self.init(engine, "one")
-        engine.child_create(self.repo, "other")
+        engine.branch_configure(self.repo, "other", BranchContract())
         self.assertTrue(engine.run_matches_branch(self.repo, "batch", "delivery"))
         self.assertFalse(engine.run_matches_branch(self.repo, "batch", "other"))
         self.assertFalse(engine.run_matches_branch(self.repo, "batch", "main"))
@@ -106,9 +109,9 @@ class OccBranchBindingExam(OccTestBase):
 
         command(self.repo, "worktree", "remove", run["child_wt"])
         command(self.repo, "branch", "-D", "feat/delivery")
-        recreated = engine.child_create(self.repo, "delivery")
+        recreated = engine.branch_configure(self.repo, "delivery", BranchContract())
         self.assertNotEqual(recreated.instance_id, run["instance_id"])
-        self.assertEqual(recreated.child_wt, run["child_wt"])
+        self.assertEqual(str(engine.resolve_child_worktree(self.repo, "delivery").child_wt), run["child_wt"])
         self.assertFalse(engine.run_matches_branch(self.repo, "batch", "delivery"))
 
     def test_run_binding_requires_protection_in_every_current_and_staged_spec(self):

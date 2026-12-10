@@ -8,7 +8,6 @@ from contextlib import nullcontext
 from dataclasses import asdict
 from hashlib import sha256
 import json
-from math import isfinite
 import os
 from pathlib import Path
 from stat import S_ISREG
@@ -31,7 +30,7 @@ from contracts.cli_contract import (
 from contracts.ledger_contract import FactEventInput
 from contracts.runner_contract import TurnRequest
 from contracts.worktree_contract import (
-    BranchContract, DEFAULT_BATCH_MAX_ATTEMPTS, DEFAULT_HEAD_START_SEC, DEFAULT_SLICE_MAX_ATTEMPTS,
+    BranchContract, DEFAULT_BATCH_MAX_ATTEMPTS, DEFAULT_SLICE_MAX_ATTEMPTS,
 )
 from vocab import BbxError, parse_commit_oid
 
@@ -62,18 +61,6 @@ def _parse_max_attempts(raw: str | None, *, default: int) -> int:
     except ValueError:
         pass
     raise BbxError("cli", "INVALID_ARGUMENTS", "--max-attempts requires a positive integer", exit_code=2)
-
-
-def _parse_head_start(raw: str | None) -> float:
-    if raw is None:
-        return DEFAULT_HEAD_START_SEC
-    try:
-        seconds = float(raw)
-        if isfinite(seconds) and seconds >= 0:
-            return seconds
-    except ValueError:
-        pass
-    raise BbxError("cli", "INVALID_ARGUMENTS", "--head-start-sec requires a finite nonnegative number", exit_code=2)
 
 
 def _read_stdin_json(*, phase: str) -> Any:
@@ -280,8 +267,6 @@ def _handle_work(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
                 spec[key] = value
         if args.intent is not None:
             spec.setdefault("intent", args.intent)
-        if args.goal and not (spec.get("plan") or spec.get("intent")):
-            spec.setdefault("goal", args.goal)
         if spec.get("agy_session_dir") or spec.get("plan"):
             session = _session_from_plan(spec.get("plan"), spec.get("agy_session_dir") or agy_session_dir)
             if session:
@@ -293,10 +278,9 @@ def _handle_work(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
     first_spec = first.get("spec", first)
     first_intent = first_spec.get("intent") if isinstance(first_spec, Mapping) else None
     res = dict(rt.occ.work(
-        args.repo, branch=args.branch, goal=args.goal or first_intent or args.branch, slices=slices,
+        args.repo, branch=args.branch, goal=first_intent or args.branch, slices=slices,
         run_id=args.run_id, model=args.model, effort=args.effort,
         max_attempts=_parse_max_attempts(args.max_attempts, default=DEFAULT_BATCH_MAX_ATTEMPTS),
-        head_start_sec=_parse_head_start(args.head_start_sec),
         default_verify_cmd=args.verify_cmd, agy_session_dir=agy_session_dir,
     ))
     ok = bool(res.get("ok"))
@@ -500,7 +484,7 @@ def _handle_recast(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
 
 def _handle_land_batch(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
     started = time.monotonic()
-    res = dict(rt.occ.land_batch(args.repo, args.run_id, cleanup=bool(args.cleanup), handoff=bool(args.handoff)))
+    res = dict(rt.occ.land_batch(args.repo, args.run_id, handoff=bool(args.handoff)))
     evt_id = safe_append_event(
         rt.ledger,
         FactEventInput(

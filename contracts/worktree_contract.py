@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Sequence, Tuple
 
@@ -19,7 +19,6 @@ POLICY_LOCK_FILE = ".policy.lock"
 RUN_LOCKS_SUBDIR = "runs"
 SLICE_LOCKS_SUBDIR = "slices"
 REVIEW_ARCHIVE_DIR = "bbx-reviews"
-DEFAULT_HEAD_START_SEC = 1.5
 DEFAULT_BATCH_MAX_ATTEMPTS = 2
 DEFAULT_SLICE_MAX_ATTEMPTS = 1
 DIRTY_PATHS_LIMIT = 20
@@ -52,11 +51,14 @@ class SliceSpec:
     verify_cmd: str
     scope: SliceScope = SliceScope()
     context_refs: Tuple[str, ...] = ()
-    disambiguation: Tuple[str, ...] = ()
     effort: Optional[str] = None
     agy_session_dir: Optional[str] = None
     plan: Optional[str] = None
     prior_review: Optional[str] = None
+    goal: str = ""
+
+
+SLICE_SPEC_FIELDS = frozenset(field.name for field in fields(SliceSpec))
 
 
 @dataclass(frozen=True)
@@ -117,15 +119,6 @@ class BranchReviewSnapshot:
     last_plan_sha256: Optional[str] = None
 
 
-@dataclass(frozen=True)
-class ChildWorktreeInfo:
-    child_wt: str
-    branch: str
-    target_ref: BranchRef
-    base_sha: CommitOid
-    instance_id: str
-
-
 class WorktreeOccPort(Protocol):
     """Owns .git/bbx/{runs,merges} crash-recoverable OCC state, step clones, and temporary-checkout verify_cmd."""
 
@@ -140,12 +133,9 @@ class WorktreeOccPort(Protocol):
         model: Optional[str] = None,
         effort: Optional[str] = None,
         max_attempts: int = DEFAULT_BATCH_MAX_ATTEMPTS,
-        head_start_sec: float = DEFAULT_HEAD_START_SEC,
         default_verify_cmd: Optional[str] = None,
         agy_session_dir: Optional[str] = None,
     ) -> Mapping[str, Any]: ...
-
-    def child_create(self, repo: Path, branch: str) -> ChildWorktreeInfo: ...
 
     def branch_configure(
         self, repo: Path, branch: str, contract: BranchContract, *, reset: bool = False,
@@ -194,18 +184,6 @@ class WorktreeOccPort(Protocol):
         rebase_target: bool = False,
     ) -> Mapping[str, Any]: ...
 
-    def run_batch(
-        self,
-        repo: Path,
-        run_id: str,
-        *,
-        model: Optional[str] = None,
-        effort: Optional[str] = None,
-        auto_stage: bool = False,
-        max_attempts: int = DEFAULT_BATCH_MAX_ATTEMPTS,
-        head_start_sec: float = DEFAULT_HEAD_START_SEC,
-    ) -> Mapping[str, Any]: ...
-
     def reverify_slice(
         self,
         repo: Path,
@@ -226,15 +204,6 @@ class WorktreeOccPort(Protocol):
         patch: Mapping[str, Any],
     ) -> Mapping[str, Any]: ...
 
-    def stage_slice(
-        self,
-        repo: Path,
-        run_id: str,
-        slice_id: str,
-        *,
-        cleanup: bool = False,
-    ) -> Mapping[str, Any]: ...
-
     def recast_slice(
         self,
         repo: Path,
@@ -249,7 +218,6 @@ class WorktreeOccPort(Protocol):
         repo: Path,
         run_id: str,
         *,
-        cleanup: bool = False,
         handoff: bool = False,
     ) -> Mapping[str, Any]: ...
 

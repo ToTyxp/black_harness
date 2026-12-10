@@ -14,16 +14,16 @@ class OccReverifyExam(OccTestBase):
 
         def worker(request):
             payload = parsed_prompt(request)
-            self.assertNotIn("gate", payload)
+            self.assertTrue(payload.keys().isdisjoint({"gate", "acceptance", "disambiguation"}))
             calls.append(payload["round_id"])
             self.commit(request, destination=f"src/{calls[-1]}.txt")
             return TurnResult(True, 0, worker_state="blocked", summary="Verification is unavailable")
 
         engine = WorktreeOccEngine(worker)
         run = self.init(engine, "blocked", command_line="exit 1")
-        # Model a stored slice from when the branch gate was inherited.
+        # Model a stored slice with inherited gate metadata and retired fields.
         state = self.repo_state
-        run["slices"]["blocked"]["spec"]["gate"] = "test -f base.txt"
+        run["slices"]["blocked"]["spec"].update(gate="test -f base.txt", acceptance=["Create a file"])
         state.save_run(run)
 
         def update(**patch):
@@ -42,16 +42,14 @@ class OccReverifyExam(OccTestBase):
         self.assertEqual(r1["spec"]["gate"], "test -f base.txt")
         denied(r1, "verify_cmd is unchanged", round_number=1)
         update(verify_cmd="exit 2", intent="Different intent")
-        denied(r1, "intent, acceptance criteria, or scope differs", round_number=1)
-        update(intent="Write a file", acceptance=["Different acceptance"])
-        denied(r1, "intent, acceptance criteria, or scope differs", round_number=1)
-        update(acceptance=[])
+        denied(r1, "intent or scope differs", round_number=1)
+        update(intent="Write a file")
         r2 = engine.run_slice(self.repo, "batch", "blocked", expect_round=1)
         denied(r2, "verify_cmd is unchanged", round_number=2)
         update(verify_cmd="exit 3")
         r3 = engine.run_slice(self.repo, "batch", "blocked", expect_round=2)
         update(verify_cmd="exit 8", scope={"allowed": ["**"], "protected": ["src/protected.txt"]})
-        denied(r3, "intent, acceptance criteria, or scope differs", round_number=3)
+        denied(r3, "intent or scope differs", round_number=3)
         update(scope=r3["spec"]["scope"])
         synthetic = engine.reverify_slice(self.repo, "batch", "blocked", expect_round=3)
         self.assertEqual(synthetic["reason"], "VERIFY_NONZERO_EXIT")

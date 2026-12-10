@@ -79,10 +79,8 @@ class OccHandoffExam(OccTestBase):
         engine = WorktreeOccEngine(worker)
         run = self.init(engine, "first", "conflict", "independent")
         child = Path(run["child_wt"])
-        batch = engine.run_batch(self.repo, "batch", auto_stage=True, max_attempts=1, head_start_sec=0)
-        self.assertEqual([row["slice_id"] for row in batch["results"]], run["planned_slices"])
-        for row in batch["results"]:
-            self.assertTrue(row["staged"], row)
+        for sid in run["planned_slices"]:
+            self.run_and_stage(engine, sid)
         with self.assertRaises(BbxError) as err:
             engine.land_batch(self.repo, "batch")
         self.assertEqual(err.exception.code, "BATCH_CONFLICT")
@@ -115,10 +113,8 @@ class OccHandoffExam(OccTestBase):
                              "scope": {"allowed": ["SRC/**"]}} for sid in ("left", "right")],
                 )["run"]
                 child = Path(run["child_wt"])
-                batch = engine.run_batch(self.repo, name, auto_stage=True, max_attempts=1, head_start_sec=0)
-                self.assertEqual([row["slice_id"] for row in batch["results"]], ["left", "right"])
-                for row in batch["results"]:
-                    self.assertTrue(row["staged"], row)
+                for sid in run["planned_slices"]:
+                    self.run_and_stage(engine, sid, run_id=name)
                 if name == "oversized":
                     with self.assertRaises(BbxError) as err:
                         engine.land_batch(self.repo, name)
@@ -139,7 +135,7 @@ class OccHandoffExam(OccTestBase):
         engine = WorktreeOccEngine(worker)
         slices = [{"slice_id": sid, "intent": "Write shared file", "scope": {"allowed": ["src/**"]}}
                   for sid in ("first", "second")]
-        result = engine.work(self.repo, branch="delivery", goal="Handoff", run_id="conflict", slices=slices, head_start_sec=0,
+        result = engine.work(self.repo, branch="delivery", goal="Handoff", run_id="conflict", slices=slices,
                              default_verify_cmd="test -f src/shared.txt")
         self.assertFalse(result["ok"], result)
         self.assertEqual(result["run_id"], "conflict")

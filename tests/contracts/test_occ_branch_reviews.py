@@ -64,8 +64,8 @@ class OccBranchReviewArchiveExam(OccTestBase):
         frozen_spec = engine.status(self.repo, "repair")["run"]["slices"]["repair"]["spec"]
         self.assertEqual(frozen_spec["instance_id"], instance.instance_id)
         self.assertEqual(frozen_spec["contract_version"], instance.contract_version)
-        self.assertEqual((frozen_spec["acceptance"], frozen_spec["disambiguation"], frozen_spec["intent"]), ([], [], ""))
-        self.assertNotIn("gate", frozen_spec)
+        self.assertEqual(frozen_spec["intent"], "")
+        self.assertTrue(frozen_spec.keys().isdisjoint({"gate", "acceptance", "disambiguation"}))
         self.assertEqual(repair["scope"]["protected"], ["src/protected.txt", "base.txt"])
         self.assertNotIn("goal", repair)
         review("PASS")
