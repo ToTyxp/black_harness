@@ -1,4 +1,4 @@
-"""Work, exec, and hook receipts through the exported MCP bridge."""
+"""Work, exec, review, and hook receipts through the exported MCP bridge."""
 
 import json
 import os
@@ -12,7 +12,7 @@ from tests.assembly.fixtures import mcp_session
 
 
 class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
-    def test_exported_mcp_calls_work_and_cow_exec(self) -> None:
+    def test_exported_mcp_calls_work_exec_and_review(self) -> None:
         runtime = self.snap_a / "bbx-runtime"
         entry = self.plugins_dir / "bbx-runtime" / "bin" / "bbx-mcp"
         config = json.loads((runtime / "mcp_config.json").read_text(encoding="utf-8"))
@@ -51,7 +51,13 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
             self.assertEqual(receipt["repo_head_sha"], init_sha)
             self.assertFalse((repo / "cow_probe.txt").exists())
 
-            session.call("bbx_merge_main", 3, repo=str(repo), branch="feat/mcp", verified_sha="f" * 40)
+            session.call("bbx_review", 3, repo=str(repo), branch="feat/mcp", gate="true", focus="Inspect batch")
+            result = session.receive(timeout=40)["result"]
+            review = json.loads(result["content"][0]["text"])
+            self.assertTrue(result["isError"], review)
+            self.assertEqual(review["reason"], "receipt_invalid", review)
+
+            session.call("bbx_merge_main", 4, repo=str(repo), branch="feat/mcp", verified_sha="f" * 40)
             result = session.receive()["result"]
             self.assertTrue(result["isError"])
             self.assertNotEqual(json.loads(result["content"][0]["text"])["exit_code"], 0)

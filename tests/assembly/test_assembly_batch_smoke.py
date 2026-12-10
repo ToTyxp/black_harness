@@ -12,9 +12,14 @@ from contracts.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
 from tests.assembly.fake_codex_server import commit_file
 from tests.assembly.fixtures import git
+from tests.contracts import test_occ_stage_recovery
 
 
 class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
+    # Reuse the contract exam's interruption at staged-ref publication.
+    interrupt_at_staged_ref = test_occ_stage_recovery.OccStageRecoveryExam.interrupt_at_staged_ref
+    interrupt_reverify_stage = test_occ_stage_recovery.OccStageRecoveryExam.interrupt_reverify_stage
+
     def setUp(self) -> None:
         super().setUp()
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}))
@@ -145,8 +150,8 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         self.assertIsNone(fresh["session_id"])
         self.assertNotEqual(fresh["turn"]["session_id"], first["turn"]["session_id"])
 
-    def test_work_retry_reuses_staged_delivery_and_reverify_checks_round(self) -> None:
-        repo = self.tmp / "recover"
+    def test_work_retry_reuses_staged_delivery_and_reverify_resumes_pending_stage(self) -> None:
+        repo = self.repo = self.tmp / "recover"
         self.init_repo(repo)
         rt = self.runtime
         branch = "feat/dirty"
@@ -173,15 +178,18 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
             run.assert_called_once()
 
             rt.occ.batch_init(
-                repo, branch="feat/reverify", goal="Reverify delivery", run_id="reverify",
+                repo, branch="feat/reverify", goal="Reverify delivery", run_id="batch",
                 slices=[{"slice_id": "one", "intent": "Deliver ready.txt", "verify_cmd": "test -s ready.txt",
                          "scope": {"allowed": ["ready.txt"]}}],
             )
-            attempt = self._local_bbx(rt, "run", str(repo), "reverify", "one")
+            attempt = self._local_bbx(rt, "run", str(repo), "batch", "one")
 
-        reverify = ("reverify", str(repo), "reverify", "one", "--auto-stage", "--expect-round")
-        stale = self._local_bbx(rt, *reverify, "2", expected_code=1)
-        self.assertEqual(stale["code"], "ROUND_CONFLICT")
-        result = self._local_bbx(rt, *reverify, "1")
+        staged_ref = self.interrupt_reverify_stage(rt.occ, "one")
+        reverify = ("reverify", str(repo), "batch", "one", "--auto-stage", "--expect-round")
+        stale = self._local_bbx(rt, *reverify, "1", expected_code=1)
+        self.assertEqual((stale["phase"], stale["code"]), ("round", "ROUND_CONFLICT"))
+        result = self._local_bbx(rt, *reverify, "2")
+        self.assertTrue(result["resumed_pending_stage"])
         self.assertTrue(result["staged"])
-        self.assertEqual((result["staged_oid"], result["round_id"]), (attempt["head_sha"], "r2"))
+        self.assertEqual((result["staged_oid"], result["staged_ref"], result["round_id"]),
+                         (attempt["head_sha"], staged_ref, "r2"))

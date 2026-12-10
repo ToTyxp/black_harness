@@ -218,24 +218,29 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
         args = (str(repo), "--branch", "feat/red-gate")
         export = self.tmp / "review.json"
 
-        gate = "exit 7"
-        branch = self._local_bbx(rt, "branch", *args, "--goal", "Deliver", "--gate", gate)
-        with patch.object(rt.runner, "run_turn") as run:
-            receipt = self._local_bbx(rt, "review", *args, "--out", str(export), expected_code=7)
-        run.assert_not_called()
-        self.assertFalse(receipt["ok"])
-        self.assertEqual((receipt["reason"], receipt["exit_code"]), ("REVIEW_GATE_FAILED", 7))
-        self.assertEqual((receipt["repo_head_sha"], receipt["main_base_sha"]), (main, main))
-        self.assertEqual(receipt["instance_id"], branch["instance_id"])
-        gate_result = receipt["gate_result"]
-        self.assertFalse(gate_result["ok"])
-        self.assertEqual((gate_result["command"], gate_result["exit_code"], gate_result["reason"]),
-                         (gate, 7, "VERIFY_NONZERO_EXIT"))
-        self.assertFalse(export.exists())
-        self.assertFalse((self.tmp / "bbx-reviews").exists())
-        [status] = self._local_bbx(rt, "status", str(repo))["branches"]
-        self.assertEqual(status["review_status"], "UNREVIEWED")
-        self.assertIsNone(status["latest_review"])
+        for gate, gate_code, gate_reason in (
+            ("exit 7", 7, "VERIFY_NONZERO_EXIT"),
+            ("printf 'Ran 0 tests\\n'", 0, "VERIFY_VACUOUS"),
+        ):
+            with self.subTest(gate=gate):
+                branch = self._local_bbx(rt, "branch", *args, "--goal", "Deliver", "--gate", gate)
+                exit_code = gate_code or 1
+                with patch.object(rt.runner, "run_turn") as run:
+                    receipt = self._local_bbx(rt, "review", *args, "--out", str(export), expected_code=exit_code)
+                run.assert_not_called()
+                self.assertFalse(receipt["ok"])
+                self.assertEqual((receipt["reason"], receipt["exit_code"]), ("REVIEW_GATE_FAILED", exit_code))
+                self.assertEqual((receipt["repo_head_sha"], receipt["main_base_sha"]), (main, main))
+                self.assertEqual(receipt["instance_id"], branch["instance_id"])
+                gate_result = receipt["gate_result"]
+                self.assertFalse(gate_result["ok"])
+                self.assertEqual((gate_result["command"], gate_result["exit_code"], gate_result["reason"]),
+                                 (gate, gate_code, gate_reason))
+                self.assertFalse(export.exists())
+                self.assertFalse((self.tmp / "bbx-reviews").exists())
+                [status] = self._local_bbx(rt, "status", str(repo))["branches"]
+                self.assertEqual(status["review_status"], "UNREVIEWED")
+                self.assertIsNone(status["latest_review"])
 
     def test_clean_sync_merge_skips_model_unless_review_inputs_change(self) -> None:
         repo = self.tmp / "sync-review"
