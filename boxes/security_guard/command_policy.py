@@ -25,7 +25,7 @@ from .shell_guard import (
 
 ASK_BBX = frozenset({"update-spec"})
 FORCE_ASK_BBX = frozenset({"merge-main"})
-_RELEASE_SCRIPT = "publish-release.sh"
+_RELEASE_SCRIPTS = frozenset({"publish-release.sh", "publish-plugin-release.sh"})
 _HOST_PROGRAMS = frozenset({"sudo", "su", "launchctl", "security", "osascript"})
 _REMOVAL = frozenset({"rm", "rmdir"})
 _WRITE_COMMANDS = _REMOVAL | frozenset({
@@ -350,11 +350,11 @@ def _confirmation_reason(
     *,
     head_uncertain: bool,
 ) -> str:
-    if program in _HOST_PROGRAMS or program == _RELEASE_SCRIPT:
+    if program in _HOST_PROGRAMS | _RELEASE_SCRIPTS:
         return program
     if shell_argv:
         shell_program = _program(shell_argv[0], command_cwd, paths)
-        if shell_program == _RELEASE_SCRIPT:
+        if shell_program in _RELEASE_SCRIPTS:
             return shell_program
     if git_subcommand == "push":
         return "git push"
