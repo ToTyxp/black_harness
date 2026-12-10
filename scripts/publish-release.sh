@@ -70,6 +70,29 @@ def _restore_host_state(prev: dict[str, Any], releases_dir: Path, plugins_dir: P
         elif link.is_symlink():
             link.unlink(missing_ok=True)
 
+
+def _check_target_config_dir(snap_dir: Path, cfg_dir: Path) -> None:
+    # Import the target resolver in a fresh process with the caller's environment and cwd.
+    proc = subprocess.run(
+        [
+            sys.executable, "-B", "-c",
+            "import json, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from assembly.container import resolve_config_dir\n"
+            "print(json.dumps(str(resolve_config_dir())))\n",
+            str(snap_dir / "bbx-runtime"),
+        ],
+        text=True, stdout=subprocess.PIPE, check=True, timeout=15,
+    )
+    target_cfg_dir = Path(json.loads(proc.stdout))
+    if target_cfg_dir != cfg_dir:
+        raise RuntimeError(
+            f"Target snapshot resolves its Codex pool directory to {str(target_cfg_dir)!r}, "
+            f"but the publisher selected {str(cfg_dir)!r}. "
+            "Set BBX_CONFIG_DIR and CODEX_BLACKBOX_CONFIG_DIR to the same directory as the publisher."
+        )
+
+
 def _drain_under_launch_lock(cfg_dir: Path, swap_fn: Any) -> None:
     cfg_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_path = cfg_dir / LAUNCH_LOCK
@@ -84,14 +107,11 @@ def _drain_under_launch_lock(cfg_dir: Path, swap_fn: Any) -> None:
         os.close(fd)
 
 
-def _run_smoke_checks(plugins_dir: Path, cfg_dir: Path) -> None:
+def _run_smoke_checks(plugins_dir: Path) -> None:
     smoke_base = os.environ.get("BBX_SMOKE_TMPDIR") or None
     with TemporaryDirectory(prefix="bbx-smoke-logs-", dir=smoke_base) as smoke_logs:
         env = dict(os.environ)
         env["BBX_LOG_DIR"] = smoke_logs
-        env["BBX_CONFIG_DIR"] = str(cfg_dir)
-        # MCP snapshots from before the config variable rename still read this key.
-        env["CODEX_BLACKBOX_CONFIG_DIR"] = str(cfg_dir)
         bbx_bin = plugins_dir / "bbx-runtime" / "bin" / "bbx"
         hook_bin = plugins_dir / "bbx-runtime" / "runtime" / "runtime_hook.py"
         subprocess.run([sys.executable, "-B", str(bbx_bin), "status", "--pool"], env=env, check=True, capture_output=True)
@@ -142,7 +162,7 @@ def main(argv: list[str]) -> int:
 
     releases_dir = _canon_dir(args.releases_dir)
     plugins_dir = _canon_dir(args.plugins_dir)
-    cfg_dir = _canon_dir(args.config_dir)
+    cfg_dir = Path(args.config_dir).expanduser().resolve()
 
     mode = "rollback_v10" if args.rollback else "publish"
     target_sha = args.rollback or args.target_sha
@@ -177,6 +197,7 @@ def main(argv: list[str]) -> int:
             oid = str(parse_commit_oid(target_sha, phase="rollback"))
             snap_dir = releases_dir / oid
             validate_release_snapshot(snap_dir)
+        _check_target_config_dir(snap_dir, cfg_dir)
     except Exception as exc:
         print(f"Release preparation failed: {exc}", file=sys.stderr)
         return 1
@@ -197,7 +218,7 @@ def main(argv: list[str]) -> int:
     try:
         _drain_under_launch_lock(cfg_dir, _swap_pointers)
         swapped = True
-        _run_smoke_checks(plugins_dir, cfg_dir)
+        _run_smoke_checks(plugins_dir)
     except Exception as exc:
         if swapped:
             _restore_host_state(prev_state, releases_dir, plugins_dir)

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 from assembly.build_release import build_release_snapshot
@@ -106,7 +107,7 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         self.assertEqual(json.loads(result.stdout)["mode"], "rollback_v10")
         self.assertEqual(os.readlink(rel_dir / "current"), str(rel_dir / sha_1))
 
-    def test_rollback_smoke_reads_custom_pool_in_pre_rename_mcp_snapshot(self) -> None:
+    def test_rollback_preserves_custom_pool_in_pre_rename_mcp_snapshot(self) -> None:
         rel_dir = self.publish_root / "releases"
         pre_rename_sha = "864d3b2d46d8529e7844b66b6d21247c19cffb6c"
         source = REPO_ROOT
@@ -114,6 +115,29 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
             source, pre_rename_sha = self.release_repo, self.legacy_release
         legacy_snapshot = build_release_snapshot(source, rel_dir, pre_rename_sha, from_git=True)
         self._run_publisher(rel_dir, "--target-sha", self.first_release)
+
+        current = rel_dir / "current"
+        custom_cfg = self.publish_root / "rollback-cfg"
+        rollback_args = ("--rollback", pre_rename_sha)
+        new_env = {"BBX_CONFIG_DIR": str(custom_cfg)}
+        for legacy_cfg in ("", str(self.publish_root / "stale-legacy-cfg")):
+            with self.subTest(legacy_cfg=legacy_cfg):
+                rejected = self._run_publisher(
+                    rel_dir, *rollback_args,
+                    extra_env={**new_env, "CODEX_BLACKBOX_CONFIG_DIR": legacy_cfg}, check=False,
+                )
+                self.assertEqual(rejected.returncode, 1, rejected.stderr)
+                self.assertIn("BBX_CONFIG_DIR and CODEX_BLACKBOX_CONFIG_DIR", rejected.stderr)
+                self.assertEqual(os.readlink(current), str(rel_dir / self.first_release))
+                self.assertFalse((custom_cfg / ".pool-launch.lock").exists())
+
+        alias = self.publish_root / "rollback-cfg-alias"
+        alias.symlink_to(custom_cfg)
+        aligned_env = {**new_env, "CODEX_BLACKBOX_CONFIG_DIR": str(alias)}
+        result = self._run_publisher(rel_dir, *rollback_args, "--config-dir", str(custom_cfg), extra_env=aligned_env)
+        self.assertEqual(json.loads(result.stdout)["mode"], "rollback_v10")
+        self.assertEqual(os.readlink(current), str(legacy_snapshot))
+        self.assertTrue((custom_cfg / ".pool-launch.lock").is_file())
 
         # Pool status succeeds even when the pool is absent, so record the path it tries to read.
         trace = self.tmp / "pool-state-reads"
@@ -127,17 +151,12 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
             "    sys.addaudithook(record)\n",
             encoding="utf-8",
         )
-        custom_cfg = self.publish_root / "rollback-cfg"
-        result = self._run_publisher(
-            rel_dir, "--rollback", pre_rename_sha, "--config-dir", str(custom_cfg),
-            extra_env={
-                "PYTHONPATH": str(self.tmp),
-                "CODEX_BLACKBOX_CONFIG_DIR": str(self.publish_root / "stale-legacy-cfg"),
-            },
+        subprocess.run(
+            [sys.executable, "-B", str(self.publish_plugins / "bbx-runtime/bin/bbx"), "status", "--pool"],
+            cwd=self.publish_root,
+            env=self._env({**aligned_env, "PYTHONPATH": str(self.tmp)}),
+            check=True, capture_output=True, timeout=15,
         )
-        self.assertEqual(json.loads(result.stdout)["mode"], "rollback_v10")
-        self.assertEqual(os.readlink(rel_dir / "current"), str(legacy_snapshot))
-        self.assertTrue((custom_cfg / ".pool-launch.lock").is_file())
         self.assertEqual(trace.read_text(encoding="utf-8").splitlines(), [str(custom_cfg / "pool-state.json")])
 
     def test_publish_with_relative_release_dir_rolls_back_on_failed_smoke(self) -> None:
