@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from boxes.fact_ledger import FactLedger
 from tests.assembly import _assembly_test_base
-from tests.assembly.fixtures import git
+from tests.assembly.fixtures import git, ledger_rows
 
 
 class AssemblySmokeTests(_assembly_test_base.AssemblyTestBase):
@@ -20,7 +19,7 @@ class AssemblySmokeTests(_assembly_test_base.AssemblyTestBase):
         prompt.write_text("REPEATED_FAILURES", encoding="utf-8")
         code, result = self._run_bbx("exec", str(repo), "--prompt", str(prompt))
         self.assertEqual((code, result["reason"]), (1, "turn_loop_breaker"))
-        rows, _ = FactLedger(self.log_dir).read_outbound_allowlist_batch()
+        rows = ledger_rows(self.log_dir)
         event = next(row for row in rows if row["event_id"] == result["preflight_event_id"])
         self.assertEqual(event["anomaly_type"], "TURN_LOOP_BREAKER")
         self.assertEqual(event["metrics"]["step_count"], 4)

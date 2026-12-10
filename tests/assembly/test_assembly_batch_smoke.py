@@ -7,12 +7,11 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from boxes.fact_ledger import FactLedger
 from contracts.runner_contract import TurnRequest, TurnResult
 from contracts.worktree_contract import BranchContract
 from tests.assembly import _assembly_test_base
 from tests.assembly.fake_codex_server import commit_file
-from tests.assembly.fixtures import git
+from tests.assembly.fixtures import git, ledger_rows
 from tests.contracts import test_occ_stage_recovery
 
 
@@ -136,7 +135,7 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
             )
         first = batch["results"][0]
         self.assertEqual(first["reason"], "VERIFY_NONZERO_EXIT")
-        rows, _ = FactLedger(self.log_dir).read_outbound_allowlist_batch()
+        rows = ledger_rows(self.log_dir)
         event = next(row for row in rows if row["event_id"] == batch["preflight_event_id"])
         self.assertEqual((event["exit_code"], event["anomaly_type"]), (1, "VERIFY_CMD_FAILED"))
         with patch.object(self.runtime.runner, "run_turn", side_effect=worker) as run:

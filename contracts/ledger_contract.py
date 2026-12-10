@@ -77,32 +77,6 @@ class LedgerStatsSummary:
     cache_hit_rate: Optional[float] = None
 
 
-@dataclass(frozen=True)
-class SessionPointerRecord:
-    event_id: str
-    ts: str
-    repo_hash: str
-    action: str
-    workspace: str
-    repo: str
-    conversation_id: str
-    transcript_path: str
-    artifact_dir: str = ""
-
-
-@dataclass(frozen=True)
-class LocalAnomalyRecord:
-    event_id: str
-    ts: str
-    ts_minute: str
-    repo_hash: str
-    component: str
-    action: str
-    exit_code: int
-    anomaly_type: str
-    raw_diag: str = ""
-
-
 class FactLedgerPort(Protocol):
     """Owns 0700/0600 events/*.jsonl persistence and path-free outbound allowlist projection."""
 
@@ -111,30 +85,3 @@ class FactLedgerPort(Protocol):
     def has_preflight_event(self, preflight_event_id: str) -> bool: ...
 
     def summarize_recent(self, *, workspace: str = "", limit: int = 50) -> LedgerStatsSummary: ...
-
-    def current_tail_cursor(self) -> str: ...
-
-    def read_outbound_allowlist_batch(
-        self,
-        *,
-        since_cursor: str = "",
-        limit: int = 200,
-    ) -> Tuple[Tuple[Mapping[str, Any], ...], str]: ...
-
-    def read_local_session_pointers(
-        self,
-        *,
-        repo_hash: str = "",
-        since_cursor: str = "",
-        limit: int = 200,
-    ) -> Tuple[Tuple[SessionPointerRecord, ...], str]: ...
-
-    def read_local_anomaly_events(
-        self,
-        *,
-        repo_hash: str = "",
-        since_cursor: str = "",
-        limit: int = 200,
-    ) -> Tuple[Tuple[LocalAnomalyRecord, ...], str]: ...
-
-    def prune_expired(self, *, retention_days: int = 30) -> int: ...

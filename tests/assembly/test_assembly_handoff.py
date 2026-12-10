@@ -8,9 +8,8 @@ from shlex import join
 from stat import S_IMODE
 from unittest.mock import patch
 
-from boxes.fact_ledger import FactLedger
 from tests.assembly import _assembly_test_base
-from tests.assembly.fixtures import SCORECARD_METRICS, SHARED_CONTENT, SHARED_FILE, git
+from tests.assembly.fixtures import SCORECARD_METRICS, SHARED_CONTENT, SHARED_FILE, git, ledger_rows
 
 
 class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
@@ -45,8 +44,7 @@ class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
         self.assertTrue(all(row["staged"] for row in batch["results"]), batch)
         original = batch["results"][1]["turn"]["session_id"]
 
-        ledger = FactLedger(self.log_dir)
-        rows, cursor = ledger.read_outbound_allowlist_batch()
+        rows = ledger_rows(self.log_dir)
         event = next(row for row in rows if row["event_id"] == batch["preflight_event_id"])
         self.assertEqual(event["component"], "worktree_occ")
         self.assertEqual(event["action"], "work")
@@ -67,7 +65,7 @@ class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(json.loads(pre)["decision"], "allow")
         code, _ = self._local_hook(rt, "PostToolUse", json.dumps({**payload, "toolResult": json.dumps(batch)}))
         self.assertEqual(code, 0)
-        self.assertEqual(ledger.read_outbound_allowlist_batch(since_cursor=cursor), ((), cursor))
+        self.assertEqual(ledger_rows(self.log_dir), rows)
 
         partial = batch["handoff"]
         self.assertTrue(partial["partial"])

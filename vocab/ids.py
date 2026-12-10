@@ -11,7 +11,6 @@ RunId = NewType("RunId", str)
 SliceId = NewType("SliceId", str)
 CommitOid = NewType("CommitOid", str)
 EventId = NewType("EventId", str)
-SessionId = NewType("SessionId", str)
 BranchRef = NewType("BranchRef", str)
 
 WORKTREE_ROOT_PREFIX = ".bbx-worktrees-"
@@ -20,7 +19,6 @@ CHILD_WORKTREES_DIR = "children"
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SLICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 COMMIT_OID_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
-UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _SAFE_REF_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 
 
@@ -45,12 +43,6 @@ def parse_commit_oid(raw: object, *, phase: str = "vocab") -> CommitOid:
     if not isinstance(raw, str) or not COMMIT_OID_RE.fullmatch(raw):
         raise BbxError(phase, "BAD_COMMIT_OID", f"Invalid commit OID: {raw!r}")
     return CommitOid(raw.lower())
-
-
-def parse_session_id(raw: object, *, phase: str = "vocab") -> SessionId:
-    if not isinstance(raw, str) or not UUID_RE.fullmatch(raw):
-        raise BbxError(phase, "BAD_SESSION_ID", f"Invalid session UUID: {raw!r}")
-    return SessionId(raw.lower())
 
 
 def parse_branch_ref(raw: object, *, forbid_main: bool = True, phase: str = "vocab") -> BranchRef:

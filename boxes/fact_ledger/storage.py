@@ -76,46 +76,36 @@ def locked_events(log_dir: Path, *, write: bool = False, create: bool = False) -
         yield events_fd
 
 
-def event_file_date(name: str) -> date | None:
+def _is_daily_file(name: str) -> bool:
     if not name.endswith(".jsonl"):
-        return None
+        return False
     stem = name.removesuffix(".jsonl")
     try:
         day = date.fromisoformat(stem)
     except ValueError:
-        return None
-    return day if day.isoformat() == stem else None
+        return False
+    return day.isoformat() == stem
 
 
-def daily_files(dir_fd: int) -> Iterator[tuple[str, date]]:
+def daily_files(dir_fd: int) -> Iterator[str]:
     for name in sorted(os.listdir(dir_fd)):
-        day = event_file_date(name)
-        if day is None:
+        if not _is_daily_file(name):
             continue
         info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
         if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-            yield name, day
+            yield name
 
 
-def seek_record_boundary(stream: BinaryIO, offset: int) -> int:
-    fd = stream.fileno()
-    if offset > os.fstat(fd).st_size or (offset and os.pread(fd, 1, offset - 1) != b"\n"):
-        offset = 0
-    stream.seek(offset)
-    return offset
-
-
-def read_records(stream: BinaryIO) -> Iterator[tuple[int, dict | None]]:
-    offset = stream.tell()
+def read_records(stream: BinaryIO) -> Iterator[dict]:
     for line in stream:
         if not line.endswith(b"\n"):
             break
-        offset += len(line)
         try:
             record = json.loads(line)
         except (ValueError, RecursionError):
-            record = None
-        yield offset, record if isinstance(record, dict) else None
+            continue
+        if isinstance(record, dict):
+            yield record
 
 
 def _truncate_tail(fd: int) -> None:

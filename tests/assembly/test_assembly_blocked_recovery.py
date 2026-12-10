@@ -7,9 +7,8 @@ from pathlib import Path
 from shlex import join
 from unittest.mock import patch
 
-from boxes.fact_ledger import FactLedger
 from tests.assembly import _assembly_test_base
-from tests.assembly.fixtures import git
+from tests.assembly.fixtures import git, ledger_rows
 
 
 class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
@@ -44,9 +43,8 @@ class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
         self.assertTrue(all((wt / path).is_file() for path in artifacts))
         self.assertEqual(git(wt, "check-ignore", "--", *artifacts).stdout.splitlines(), artifacts)
 
-        ledger = FactLedger(self.log_dir)
-        rows, cursor = ledger.read_outbound_allowlist_batch()
-        self.assertEqual([row["action"] for row in rows if row["component"] == "codex_runner"],
+        before = ledger_rows(self.log_dir)
+        self.assertEqual([row["action"] for row in before if row["component"] == "codex_runner"],
                          ["turn_complete"])
 
         reverify_args = ("reverify", str(repo), run_id, slice_id, "--auto-stage")
@@ -98,5 +96,5 @@ class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(git(repo, "status", "--porcelain").stdout, "")
         self.assertFalse(any((repo / path).exists() for path in artifacts))
 
-        rows, _ = ledger.read_outbound_allowlist_batch(since_cursor=cursor)
+        rows = ledger_rows(self.log_dir)[len(before):]
         self.assertEqual([row for row in rows if row["component"] == "codex_runner"], [])

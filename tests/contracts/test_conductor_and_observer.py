@@ -86,6 +86,7 @@ class ConductorTests(unittest.TestCase):
                     continue
                 with self.subTest(example=line):
                     _, command, *args = shlex.split(line)
+                    args = ["medium" if arg == "<level>" else arg for arg in args]
                     options, positionals = parse_bbx_subcommand_args(command, args)
                     self.assertIsNotNone(options)
                     self.assertIsNone(validate_bbx_subcommand_options(command, options, positionals=positionals))
@@ -307,32 +308,43 @@ class ObserverTests(unittest.TestCase):
             status = self._query(linked, logs)
             self.assertEqual(set(status), {"runs", "merges", "events"})
 
-            self.assertEqual([row["run_id"] for row in status["runs"]], ["modern", "demo"])
-            self.assertEqual(
-                (status["runs"][0]["goal"], status["runs"][0]["staged_slices"], status["runs"][0]["total_slices"]),
-                ("Ship V10", 1, 2),
-            )
-            self.assertEqual(status["runs"][1]["last_event"], "slice_staged")
+            self.assertEqual(status["runs"], [{
+                "run_id": "modern", "goal": "Ship V10", "staged_slices": 1, "total_slices": 2,
+                "last_event": "run_active", "updated_at": "2026-01-05",
+            }])
             self.assertEqual(status["merges"], [{"verified_sha": "a" * 40, "merged_at": "2026-01-03"}])
             self.assertEqual(status["events"], [
                 {"event_id": "newer", "action": "merge_main"}, {"event_id": "older", "action": "probe"},
             ])
             self.assertEqual(_snapshot(root), before)
 
-    def test_query_orders_untimestamped_runs_by_mtime_ns(self):
+    def test_query_uses_mtime_ns_for_untimestamped_runs_and_merges(self):
         with TemporaryDirectory() as tmp:
             repo = Path(tmp).resolve()
             init_repo(repo)
             runs = repo / ".git" / "bbx" / "runs"
+            merges = runs.with_name("merges")
             runs.mkdir(parents=True)
+            merges.mkdir()
             for mtime, run_id in enumerate(("a-old", "z-new"), start=1):
-                path = runs / f"{run_id}.json"
-                path.write_text(json.dumps({"run_id": run_id}), encoding="utf-8")
-                stamp = 1_000_000_000 + mtime * 100_000_000
-                os.utime(path, ns=(stamp, stamp))
+                stamp = 1_000_000_000 + mtime
+                for directory, record in (
+                    (runs, {"run_id": run_id, "partial_landed": {"landed_oid": "a" * 40}}),
+                    (merges, {"run_ids": [run_id], "main_after": "a" * 40, "runs": ["obsolete"]}),
+                ):
+                    path = directory / f"{run_id}.json"
+                    path.write_text(json.dumps(record), encoding="utf-8")
+                    os.utime(path, ns=(stamp, stamp))
 
             status = self._query(repo, repo / "missing-logs")
             self.assertEqual([row["run_id"] for row in status["runs"]], ["z-new", "a-old"])
+            for row in status["runs"]:
+                self.assertEqual(row["last_event"], "batch_partial_landed")
+                self.assertEqual(row["updated_at"], "1970-01-01T00:00:01+00:00")
+            self.assertEqual(status["merges"], [
+                {"run_ids": [run_id], "main_after": "a" * 40, "merged_at": "1970-01-01T00:00:01+00:00"}
+                for run_id in ("z-new", "a-old")
+            ])
 
     def test_sidecar_has_no_atlas_or_steward_references(self):
         for name in ("ro_query.py", "main.mjs", "core.mjs", "index.html", "app.js", "styles.css"):

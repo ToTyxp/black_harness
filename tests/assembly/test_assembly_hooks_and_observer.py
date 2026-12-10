@@ -17,7 +17,7 @@ from contracts.cli_contract import CLI_CONTRACT_VERSION
 from contracts.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
 from tests.assembly.fake_codex_server import commit_file
-from tests.assembly.fixtures import git
+from tests.assembly.fixtures import git, ledger_rows
 
 
 class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
@@ -74,12 +74,16 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
                 self.assertEqual(hook_result, (0, ""))
                 self.assertEqual(ledger.has_preflight_event(f"merge_sess_{conversation}_{sha[:12]}"), marked)
                 if marked:
-                    cursor = ledger.current_tail_cursor()
+                    before = ledger_rows(self.log_dir)
                     self._local_hook(rt, "PostToolUse", payload)
-                    self.assertEqual(ledger.current_tail_cursor(), cursor)
+                    self.assertEqual(ledger_rows(self.log_dir), before)
 
-        pointers, _ = ledger.read_local_session_pointers()
-        self.assertEqual({pointer.conversation_id for pointer in pointers},
+        conversations = {
+            row["local_only"]["conversation_id"]
+            for row in ledger_rows(self.log_dir)
+            if row["action"] == "merge_main" and row["local_only"]["conversation_id"]
+        }
+        self.assertEqual(conversations,
                          {"lazy-success", "eager-receipt", "cli-receipt"})
 
     def test_snapshot_hook_dispatch_and_decision_events(self) -> None:
@@ -117,8 +121,7 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(json.loads(sens_out)["decision"], "deny")
 
         # Coordinator work is allowed without a decision event.
-        ledger = FactLedger(self.log_dir)
-        cursor = ledger.current_tail_cursor()
+        before = ledger_rows(self.log_dir)
         repo = self.tmp / "work-repo"
         repo.mkdir()
         _, batch_allow_out = self._local_hook(
@@ -129,14 +132,14 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
                 "toolCall": {
                     "name": "run_command",
                     "args": {
-                        "commandLine": f"python3 -B {self.bbx_bin} work {repo} --branch feat/x --goal g --slices '[]'"
+                        "commandLine": f"python3 -B {self.bbx_bin} work {repo} --branch feat/x --slices '[]'"
                     },
                 },
             }),
         )
         self.assertEqual(json.loads(batch_allow_out)["decision"], "allow")
 
-        self.assertEqual(ledger.current_tail_cursor(), cursor)
+        self.assertEqual(ledger_rows(self.log_dir), before)
 
         verified_sha = "b" * 40
         merge_args = {"repo": str(repo), "branch": "feat/x", "verified_sha": verified_sha}
@@ -163,8 +166,9 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
                     "toolCall": {"name": tool_name, "args": args},
                 })
                 self.assertEqual(reply["decision"], decision)
-                rows, cursor = ledger.read_outbound_allowlist_batch(since_cursor=cursor)
-                self.assertEqual([row["action"] for row in rows], [action])
+                rows = ledger_rows(self.log_dir)
+                self.assertEqual([row["action"] for row in rows[len(before):]], [action])
+                before = rows
 
     def test_headless_exec_wrapper_stripping_zero_event_polling_and_observer(self) -> None:
         repo = self.tmp / "exec-repo"

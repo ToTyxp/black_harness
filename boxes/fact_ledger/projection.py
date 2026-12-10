@@ -5,26 +5,23 @@ import re
 from typing import Any
 
 from contracts.ledger_contract import VALID_ACTIONS, VALID_ANOMALY_TYPES, VALID_COMPONENTS
-from contracts.runner_contract import VALID_REASONING_EFFORTS, VALID_TOOL_KINDS
+from contracts.runner_contract import VALID_REASONING_EFFORTS, VALID_SERVICE_TIERS, VALID_TOOL_KINDS
 
 _MAX_INT = 2**63 - 1
 _COUNTERS = (
     "input_tokens", "output_tokens", "cached_input_tokens", "compaction_count",
-    "subagent_spawns", "approval_green", "approval_red", "approval_gray", "suppressed_output_bytes",
+    "subagent_spawns", "approval_green", "approval_red",
     "step_count", "batch_wall_ms", "critical_path_ms", "coordinator_wakeups",
     "auto_healed_slices", "loop_breakers_tripped",
 )
-_MEASUREMENTS = ("spawn_ms", "tok_per_sec", "cache_hit_rate", "elapsed_sec", "parallel_speedup_ratio")
-_TIERS = frozenset({"fast", "ultrafast", "default", "flex", "unknown"})
+_MEASUREMENTS = ("tok_per_sec", "cache_hit_rate", "elapsed_sec", "parallel_speedup_ratio")
+_TIERS = frozenset(VALID_SERVICE_TIERS)
 _PROBE_ENUMS = {
     "requested_tier": _TIERS,
     "resolved_tier": _TIERS,
     "effort": frozenset(VALID_REASONING_EFFORTS),
     "last_tool_kind": VALID_TOOL_KINDS,
 }
-_MERGE_COUNTERS = ("runs_landed", "runs_unlanded", "reviews_bound")
-_MERGE_FLAGS = ("instance_bound", "pending_reentry")
-_INTENT_SOURCES = frozenset({"user_confirmed", "autopilot_accepted", "chief_summarized", "none"})
 
 
 def enum_value(value: object, options: frozenset[str], default: str) -> str:
@@ -61,18 +58,6 @@ def _probe_metrics(values: Mapping) -> dict:
     for key, options in _PROBE_ENUMS.items():
         if value := enum_value(values.get(key), options, ""):
             result[key] = value
-    if type(values.get("pool_hit")) is bool:
-        result["pool_hit"] = values["pool_hit"]
-    return result
-
-
-def _merge_metrics(values: Mapping) -> dict:
-    result = _counters(values, _MERGE_COUNTERS)
-    for key in _MERGE_FLAGS:
-        if type(values.get(key)) is bool:
-            result[key] = values[key]
-    if kind := enum_value(values.get("intent_source_kind"), _INTENT_SOURCES, ""):
-        result["intent_source_kind"] = kind
     return result
 
 
@@ -90,6 +75,4 @@ def to_outbound_allowlist_record(event: Mapping[str, Any]) -> dict[str, Any]:
     }
     if isinstance(metrics := event.get("metrics"), Mapping):
         record["metrics"] = _probe_metrics(metrics)
-    if isinstance(merge := event.get("merge_telemetry"), Mapping):
-        record["merge_telemetry"] = _merge_metrics(merge)
     return record

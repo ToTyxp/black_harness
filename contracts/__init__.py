@@ -30,8 +30,6 @@ from .ledger_contract import (
     FactEventInput,
     FactLedgerPort,
     LedgerStatsSummary,
-    LocalAnomalyRecord,
-    SessionPointerRecord,
 )
 from .runner_contract import (
     DEFAULT_TURN_TIMEOUT_SEC,
@@ -88,7 +86,6 @@ __all__ = [
     "GuardVerdict",
     "HostToolRequest",
     "LedgerStatsSummary",
-    "LocalAnomalyRecord",
     "MAX_CONSECUTIVE_APPROVAL_DENIALS",
     "MAX_CONSECUTIVE_CMD_FAILURES",
     "OptionSpec",
@@ -103,7 +100,6 @@ __all__ = [
     "SeatbeltDenyLookup",
     "SecurityGuardPort",
     "SessionIdentity",
-    "SessionPointerRecord",
     "SliceScope",
     "SliceSpec",
     "SubagentLock",

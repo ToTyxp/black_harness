@@ -5,10 +5,9 @@ import os
 from stat import S_IMODE
 import textwrap
 
-from boxes.fact_ledger import FactLedger
 from contracts.cli_contract import CLI_CONTRACT_VERSION
 from tests.assembly import _assembly_test_base
-from tests.assembly.fixtures import mcp_session
+from tests.assembly.fixtures import ledger_rows, mcp_session
 
 
 class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
@@ -108,8 +107,7 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
         self.assertTrue(receipt["raw_preview"])
         self.assertRegex(receipt["run_id"], r"^[0-9a-f]{32}$")
         self.assertEqual(receipt["branch"], "feat/large-work")
-        ledger = FactLedger(self.log_dir)
-        rows, cursor = ledger.read_outbound_allowlist_batch()
+        rows = ledger_rows(self.log_dir)
         event = next(row for row in rows if row["event_id"] == receipt["preflight_event_id"])
         self.assertEqual(event["action"], "work")
 
@@ -117,9 +115,9 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
             "cwd": str(repo), "toolCall": {"name": "bbx_work", "args": arguments}, "toolResult": result,
         })
         self.assertEqual(self._run_hook("PostToolUse", payload), (0, ""))
-        self.assertEqual(ledger.current_tail_cursor(), cursor)
+        self.assertEqual(ledger_rows(self.log_dir), rows)
         self.assertEqual(self._local_hook(self.runtime, "PostToolUse", payload), (0, ""))
-        self.assertEqual(ledger.current_tail_cursor(), cursor)
+        self.assertEqual(ledger_rows(self.log_dir), rows)
 
         lead_transcript = self.home / ".gemini/antigravity/brain/lead-01/.system_generated/logs/transcript.jsonl"
         lead_payload = json.dumps({
@@ -130,7 +128,7 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
             "toolResult": result,
         })
         self.assertEqual(self._local_hook(self.runtime, "PostToolUse", lead_payload), (0, ""))
-        after_first_ptr = ledger.current_tail_cursor()
-        self.assertNotEqual(after_first_ptr, cursor)
+        after_pointer = ledger_rows(self.log_dir)
+        self.assertEqual(len(after_pointer), len(rows) + 1)
         self.assertEqual(self._local_hook(self.runtime, "PostToolUse", lead_payload), (0, ""))
-        self.assertEqual(ledger.current_tail_cursor(), after_first_ptr)
+        self.assertEqual(ledger_rows(self.log_dir), after_pointer)

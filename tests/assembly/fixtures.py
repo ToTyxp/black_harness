@@ -61,6 +61,15 @@ def init_repo(path: Path, files: dict[str, str] | None = None) -> str:
     return head
 
 
+def ledger_rows(log_dir: Path) -> list[dict]:
+    """Read persisted events in append order after a test operation completes."""
+    return [
+        json.loads(line)
+        for daily in sorted((log_dir / "events").glob("*.jsonl"))
+        for line in daily.read_bytes().splitlines()
+    ]
+
+
 class LoopbackListener:
     def __init__(self) -> None:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

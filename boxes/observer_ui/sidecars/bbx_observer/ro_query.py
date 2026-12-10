@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import errno
 from hashlib import sha256
 import json
@@ -14,9 +15,8 @@ import stat
 import subprocess
 
 _MISSING = {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}
-_RUN_FIELDS = ("target_ref", "base_sha", "planned_slices", "ts")
-_MERGE_FIELDS = ("verified_sha", "target_ref", "main_after", "merged_at", "runs")
-_EVENT_FIELDS = ("event_id", "ts", "component", "action", "exit_code", "duration_ms", "is_anomaly", "anomaly_type")
+_MERGE_FIELDS = ("verified_sha", "target_ref", "main_after", "run_ids")
+_EVENT_FIELDS = ("event_id", "ts", "component", "action", "exit_code", "is_anomaly", "anomaly_type")
 
 
 @contextmanager
@@ -99,8 +99,12 @@ def _select(record, fields):
     return {key: record[key] for key in fields if key in record}
 
 
+def _mtime_utc(mtime_ns):
+    seconds, nanoseconds = divmod(mtime_ns, 1_000_000_000)
+    return datetime.fromtimestamp(seconds, timezone.utc).replace(microsecond=nanoseconds // 1000).isoformat()
+
+
 def _runs(directory):
-    seen = set()
     for name in _entries(directory, ".json"):
         run_id = name.removesuffix(".json")
         with _stream(directory, name) as stream:
@@ -108,41 +112,31 @@ def _runs(directory):
             record = _object(stream.read()) if stream else None
         if record is None or record.get("run_id") != run_id:
             continue
-        seen.add(run_id)
-        last_evt = "batch_landed" if record.get("landed") else "run_active"
+        landed = record.get("landed")
+        partial = record.get("partial_landed")
+        if landed:
+            last_evt = "batch_landed"
+        elif partial:
+            last_evt = "batch_partial_landed"
+        else:
+            last_evt = "run_active"
+        landing = landed or partial
+        landing_ts = landing.get("ts") if isinstance(landing, dict) else None
+        updated_at = landing_ts or record.get("ts") or _mtime_utc(mtime_ns)
         slices = record.get("slices") if isinstance(record.get("slices"), dict) else {}
         total_slices = len(record.get("planned_slices") or slices)
         staged_slices = sum(1 for item in slices.values() if isinstance(item, dict) and item.get("staged_oid"))
         yield (
-            str((record.get("landed") or {}).get("ts") or record.get("ts") or ""),
+            str(updated_at),
             mtime_ns,
             {
                 "run_id": run_id,
-                **_select(record, _RUN_FIELDS),
                 "goal": record.get("goal", ""),
                 "staged_slices": staged_slices,
                 "total_slices": total_slices,
                 "last_event": last_evt,
-                "updated_at": (record.get("landed") or {}).get("ts") or record.get("ts") or "",
+                "updated_at": updated_at,
             },
-        )
-    for name in _entries(directory, ".jsonl"):
-        run_id = name.removesuffix(".jsonl")
-        if run_id in seen:
-            continue
-        with _stream(directory, name) as stream:
-            mtime_ns = os.fstat(stream.fileno()).st_mtime_ns if stream else 0
-        records = _journal(directory, name)
-        first = next(records, None)
-        if first is None or first.get("type") != "run_created":
-            continue
-        last = first
-        for record in records:
-            last = record
-        yield (
-            str(last.get("ts") or ""),
-            mtime_ns,
-            {"run_id": run_id, **_select(first, _RUN_FIELDS), "last_event": last.get("type"), "updated_at": last.get("ts")},
         )
 
 
@@ -152,7 +146,8 @@ def _merges(directory):
             mtime_ns = os.fstat(stream.fileno()).st_mtime_ns if stream else 0
             record = _object(stream.read()) if stream else None
         if record is not None:
-            yield (str(record.get("merged_at") or ""), mtime_ns, _select(record, _MERGE_FIELDS))
+            merged_at = record.get("merged_at") or _mtime_utc(mtime_ns)
+            yield str(merged_at), mtime_ns, {**_select(record, _MERGE_FIELDS), "merged_at": merged_at}
 
 
 def _events(directory, repo_hashes, limit):
@@ -197,7 +192,7 @@ def query(repo=None, log_dir=None, limit=20):
         if common is not None and common.name == ".git":
             roots.append(common.parent)
         repo_hashes = ["repo_" + sha256(os.fsencode(root)).hexdigest()[:12] for root in roots]
-    logs = Path(log_dir or os.environ.get("BBX_LOG_DIR") or os.environ.get("CODEX_BLACKBOX_LOG_DIR") or "~/.gemini-codex-runs/logs").expanduser()
+    logs = Path(log_dir or os.environ.get("BBX_LOG_DIR") or "~/.gemini-codex-runs/logs").expanduser()
     with _directory(logs) as log_fd:
         if log_fd is None:
             events = []

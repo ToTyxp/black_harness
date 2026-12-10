@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 import os
@@ -16,6 +17,7 @@ from contracts.ledger_contract import FactEventInput
 from contracts.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
 from tests.assembly.fake_codex_server import commit_file
+from tests.assembly.fixtures import ledger_rows
 
 
 class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
@@ -62,9 +64,11 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual([row["run_id"] for row in out["runs"]], [run_id])
         self.assertEqual(out["runs"][0]["last_event"], "batch_landed")
         self.assertEqual(
-            [(row["verified_sha"], row["main_after"]) for row in out["merges"]],
-            [(verified_sha, verified_sha)],
+            [(row["verified_sha"], row["main_after"], row["run_ids"]) for row in out["merges"]],
+            [(verified_sha, verified_sha, [run_id])],
         )
+        self.assertEqual(datetime.fromisoformat(out["runs"][0]["updated_at"]).utcoffset(), timedelta(0))
+        self.assertEqual(datetime.fromisoformat(out["merges"][0]["merged_at"]).utcoffset(), timedelta(0))
         self.assertIn(
             (merged["preflight_event_id"], "worktree_occ", "merge_main", 0),
             [(row["event_id"], row["component"], row["action"], row["exit_code"]) for row in out["events"]],
@@ -143,7 +147,7 @@ class AssemblySessionPointerTests(_assembly_test_base.RuntimeTestBase):
         real_repo.mkdir()
         link_repo = root / "symlink-repo"
         link_repo.symlink_to(real_repo, target_is_directory=True)
-        repo_hash = "repo_" + sha256(str(real_repo).encode("utf-8", "surrogatepass")).hexdigest()[:12]
+        repo_hash = "repo_" + sha256(os.fsencode(real_repo)).hexdigest()[:12]
         brain_dir = root / "brain" / "conv-plan-01"
         logs_dir = brain_dir / ".system_generated" / "logs"
         logs_dir.mkdir(parents=True)
@@ -152,6 +156,13 @@ class AssemblySessionPointerTests(_assembly_test_base.RuntimeTestBase):
 
         runtime = self.runtime
         ledger = runtime.ledger
+
+        def session_pointers():
+            return [
+                row for row in ledger_rows(self.log_dir)
+                if row["action"] in {"stop_check", "merge_main"} and row["local_only"]["conversation_id"]
+            ]
+
         stop_payload = {
             "conversationId": "conv-plan-01",
             "workspacePaths": [str(link_repo)],
@@ -165,7 +176,7 @@ class AssemblySessionPointerTests(_assembly_test_base.RuntimeTestBase):
             }),
         )
         self.assertEqual(result, (0, ""))
-        self.assertEqual(ledger.read_local_session_pointers()[0], ())
+        self.assertEqual(session_pointers(), [])
 
         (brain_dir / "implementation_plan.md").write_text("# Plan\n", encoding="utf-8")
         for _ in range(2):
@@ -173,8 +184,7 @@ class AssemblySessionPointerTests(_assembly_test_base.RuntimeTestBase):
                 runtime, "Stop", json.dumps({**stop_payload, "lastUserInput": "looks good"}),
             )
             self.assertEqual(result, (0, ""))
-        (stop_pointer,), cursor = ledger.read_local_session_pointers()
-        self.assertEqual(stop_pointer.repo_hash, repo_hash)
+        (stop_pointer,) = session_pointers()
 
         cli_event = ledger.append_event(
             FactEventInput("worktree_occ", "merge_main", 0, workspace=str(real_repo), repo=str(real_repo))
@@ -192,11 +202,16 @@ class AssemblySessionPointerTests(_assembly_test_base.RuntimeTestBase):
         )
         self.assertEqual(result, (0, ""))
 
-        (merge_pointer,), _ = ledger.read_local_session_pointers(repo_hash=repo_hash, since_cursor=cursor)
-        self.assertEqual((stop_pointer.action, stop_pointer.conversation_id), ("stop_check", "conv-plan-01"))
-        self.assertEqual((merge_pointer.action, merge_pointer.conversation_id), ("merge_main", "conv-merge-02"))
-        for pointer in (stop_pointer, merge_pointer):
-            self.assertEqual(pointer.repo, str(real_repo))
-            self.assertEqual(pointer.workspace, str(real_repo))
-            self.assertEqual(pointer.artifact_dir, str(brain_dir))
-            self.assertEqual(pointer.transcript_path, str(transcript))
+        pointers = session_pointers()
+        self.assertEqual(pointers[0], stop_pointer)
+        self.assertEqual(
+            [(row["action"], row["local_only"]["conversation_id"]) for row in pointers],
+            [("stop_check", "conv-plan-01"), ("merge_main", "conv-merge-02")],
+        )
+        for pointer in pointers:
+            self.assertEqual(pointer["repo_hash"], repo_hash)
+            local = pointer["local_only"]
+            self.assertEqual(local["repo"], str(real_repo))
+            self.assertEqual(local["workspace"], str(real_repo))
+            self.assertEqual(local["raw_diag"], str(brain_dir))
+            self.assertEqual(local["transcript_path"], str(transcript))
