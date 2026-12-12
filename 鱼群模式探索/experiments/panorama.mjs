@@ -50,12 +50,20 @@ function visibleMarkdown(value,state){
         }
       }else{
         const open=match[0][1];
-        // [说明][文字](地址) 中，未定义的第二对方括号是行内链接的可见文字。
         if(match[0]===']['){
-          const adjacent=/((?:\\.|[^[\]\\])*)\]\(/y;
+          const adjacent=/((?:\\.|[^[\]\\])*)\]/y;
           adjacent.lastIndex=i;
           const label=adjacent.exec(value);
-          if(label&&!state.labels?.has(labelKey(label[1])))continue;
+          if(label){
+            const next=value[adjacent.lastIndex],defined=state.labels?.has(labelKey(label[1]));
+            // [说明][文字](地址) 中，未定义的第二对方括号是行内链接的可见文字。
+            if(next==='('&&!defined)continue;
+            // [说明][a][文字][b] 中，已定义的 [a] 到此结束，不复用它的右括号。
+            if(next==='['&&defined){
+              i=adjacent.lastIndex;
+              continue;
+            }
+          }
         }
         state.link={open,close:open==='('?')':']',depth:1};
       }
@@ -71,7 +79,7 @@ function visibleMarkdown(value,state){
     else if(c===link.open)link.depth++;
     else if(c===link.close&&--link.depth===0){
       state.link=null;
-      // 图片说明或引用标签结束的 ] 也可能引出下一个地址或标签。
+      // 图片说明或未解析的方括号结束后，继续检查紧邻的地址或标签。
       if(link.open==='['&&(value[i]==='('||value[i]==='['))i--;
     }
   }

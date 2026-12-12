@@ -170,6 +170,27 @@ test('相邻方括号后的链接只计可见文字，已定义的引用标签�
   assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
 });
 
+test('相邻引用式链接保留第二段可见文字，隐藏标签和地址仍不能交付',async t=>{
+  const {host,view}=await fixture(t);
+  host.checkpoint({...review,pins});
+  const state=view.status(),body=draft();
+  body.tension.text='[a]: a.md\n[b]: b.md\n[只改日期]: c.md';
+  for(const example of [
+    '[说明][a][查看][只改日期]','[说明][a][查看](只改日期.svg)',
+    '![图][只改日期][查看][b]','![只改日期][a][查看][b]'
+  ]){
+    body.directions[0].example=example;
+    assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,example);
+    assert.deepEqual(view.status(),state);
+    assert.throws(()=>view.getReport(),/未发布/);
+  }
+  body.tension.text='[a]: a.md\n[b]: b.md';
+  body.directions[0].example='[说明][a][只改日期][b]';
+  assert.equal(host.publishReport({round:1,draft:body}).canDeliver,true);
+  assert.equal(view.getReport().canDeliver,false);
+  assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
+});
+
 test('引用块内的续行地址和标题不能代替正文，补正后仅交付一次',async t=>{
   const {host,view}=await fixture(t);
   host.checkpoint({...review,pins});
