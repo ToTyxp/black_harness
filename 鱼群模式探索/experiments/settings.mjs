@@ -7,6 +7,7 @@ export const settings = Object.freeze({
   curator: 'agy',
   schools: ['agy','codex','agy','codex'],
   direct: 1,
+  rhythm: {sampleRate:44100, bpm:96, maxBeats:64},
   maxInput: 8000,
   sessionIdleMs: 60 * 60 * 1000,
   receiptPollMs: 150,
