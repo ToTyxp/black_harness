@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>旅途明信片</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;background:#f4efe6;color:#2c2520;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:16px}
+.card{width:100%;max-width:420px;background:#fffdf8;border:1px solid #e2d9c8;border-radius:10px;padding:18px;box-shadow:0 10px 28px rgba(44,37,32,.08);transition:.25s}
+.photo{height:180px;border-radius:6px;position:relative;overflow:hidden;display:flex;align-items:flex-end;padding:12px;color:#fff;font-size:13px;letter-spacing:1px;background:linear-gradient(160deg,#3a6b7c,#d98a6c)}
+.photo svg{position:absolute;inset:0;width:100%;height:100%;opacity:.85}
+.photo span{position:relative;z-index:1;text-shadow:0 1px 4px rgba(0,0,0,.4)}
+.body{padding:14px 2px 6px;display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+.note{font-size:15px;line-height:1.6;flex:1;min-height:48px}
+.stamp{width:54px;height:54px;border:2px dashed #b84a39;border-radius:50%;color:#b84a39;font-size:11px;display:flex;align-items:center;justify-content:center;text-align:center;transform:rotate(-12deg);flex-shrink:0;font-weight:600;cursor:pointer;user-select:none}
+.card.fold .photo{height:110px}
+.card.fold{border-left:8px solid #d98a6c}
+.card.ticket{background:#fdf6e3;border:1px dashed #bfa988}
+.card.ticket .photo{height:140px;filter:sepia(.35)}
+.bar{width:100%;max-width:420px;margin-top:14px;display:flex;gap:8px}
+button{flex:1;padding:11px 10px;border:1px solid #d5cbb8;background:#fff;border-radius:8px;font-size:14px;color:#2c2520;cursor:pointer}
+button[data-try]{background:#2c2520;color:#fffdf8;border-color:#2c2520;font-weight:600;flex:1.4}
+</style>
+<div class="card" id="c">
+  <div class="photo" id="p">
+    <svg viewBox="0 0 400 180" preserveAspectRatio="none"><circle cx="310" cy="48" r="24" fill="#ffe6b3"/><path d="M0 140 Q110 85 210 130 T400 115 V180 H0 Z" fill="#1e3c47" opacity=".75"/><path d="M0 155 Q150 115 280 150 T400 140 V180 H0 Z" fill="#12262e" opacity=".85"/></svg>
+    <span id="loc">大理 · 洱海日落</span>
+  </div>
+  <div class="body">
+    <div class="note" id="n">把洱海的风和橘子色日落折进这一页，祝你新的一岁也自在如风。</div>
+    <div class="stamp" id="s" title="点击换印章">已封存<br>12.12</div>
+  </div>
+</div>
+<div class="bar">
+  <button data-try id="t">换个礼物版式</button>
+  <button id="m">换句寄语</button>
+  <button id="r">恢复</button>
+</div>
+<script>
+const c=document.getElementById('c'),n=document.getElementById('n'),loc=document.getElementById('loc'),s=document.getElementById('s'),p=document.getElementById('p');
+const modes=[
+  {cls:'',loc:'大理 · 洱海日落',bg:'linear-gradient(160deg,#3a6b7c,#d98a6c)',txt:'把洱海的风和橘子色日落折进这一页，祝你新的一岁也自在如风。',st:'已封存<br>12.12'},
+  {cls:'fold',loc:'京都 · 鸭川傍晚',bg:'linear-gradient(160deg,#4b587c,#e0a96d)',txt:'做成三折小卡片，背面留了空白，见面时再亲手补上签名。',st:'折页礼<br>手作'},
+  {cls:'ticket',loc:'青岛 · 栈桥海雾',bg:'linear-gradient(160deg,#526b68,#c8b598)',txt:'压成一张车票纪念卡，夹在送你的书里刚好。',st:'纪念票<br>072号'}
+];
+const notes=['把洱海的风和橘子色日落折进这一页，祝你新的一岁也自在如风。','那天走了一万八千步，最想分享给你的就是这一刻的光。','下次不寄明信片了，我们一起去拍下一张。'];
+let i=0,j=0;
+function render(){const d=modes[i];c.className='card '+d.cls;loc.textContent=d.loc;p.style.background=d.bg;n.textContent=d.txt;s.innerHTML=d.st;}
+document.getElementById('t').onclick=()=>{i=(i+1)%modes.length;render();};
+document.getElementById('m').onclick=()=>{j=(j+1)%notes.length;n.textContent=notes[j];};
+s.onclick=()=>{s.innerHTML=s.innerHTML.includes('寄出')?'已封存<br>12.12':'可寄出<br>包邮戳';};
+document.getElementById('r').onclick=()=>{i=0;j=0;render();};
+</script>
+</html>

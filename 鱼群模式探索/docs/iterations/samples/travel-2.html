@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>猜地明信片</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;background:#f4efe6;color:#2c2520;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:16px}
+.card{width:100%;max-width:400px;background:#fffdf8;border:1px solid #e2d9c8;border-radius:12px;padding:16px;box-shadow:0 10px 26px rgba(44,37,32,.08)}
+.photo{height:170px;border-radius:8px;position:relative;overflow:hidden;display:flex;align-items:flex-end;padding:12px;color:#fff;background:linear-gradient(160deg,#3a6b7c,#d98a6c);transition:.35s}
+.photo svg{position:absolute;inset:0;width:100%;height:100%;transition:.35s}
+.blur svg{filter:blur(7px) brightness(.85);transform:scale(1.06)}
+.tag{position:relative;z-index:1;background:rgba(20,16,14,.55);padding:4px 10px;border-radius:20px;font-size:12px;letter-spacing:.5px}
+.body{padding:14px 2px 10px;display:flex;justify-content:space-between;gap:10px;align-items:flex-start}
+.clue{font-size:14px;line-height:1.55;flex:1;min-height:46px}
+.clue b{color:#b84a39}
+.stamp{width:54px;height:54px;border:2px dashed #b84a39;border-radius:50%;color:#b84a39;font-size:11px;display:flex;align-items:center;justify-content:center;text-align:center;transform:rotate(-12deg);flex-shrink:0;font-weight:600}
+.stamp.ok{border-style:solid;background:#b84a39;color:#fffdf8}
+.opts{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:6px}
+.opts button{padding:8px 4px;border:1px solid #d5cbb8;background:#fff;border-radius:7px;font-size:13px;color:#2c2520;cursor:pointer}
+.opts button.bad{background:#f3e3df;color:#9b4234;border-color:#e0b7af;text-decoration:line-through}
+.opts button.hit{background:#2e6f40;color:#fff;border-color:#2e6f40}
+.bar{width:100%;max-width:400px;margin-top:12px;display:flex;gap:8px}
+.bar button{flex:1;padding:11px 8px;border:1px solid #d5cbb8;background:#fff;border-radius:8px;font-size:14px;color:#2c2520;cursor:pointer}
+button[data-try]{background:#2c2520;color:#fffdf8;border-color:#2c2520;font-weight:600;flex:1.5}
+</style>
+<div class="card">
+  <div class="photo blur" id="p">
+    <svg viewBox="0 0 400 170" preserveAspectRatio="none"><circle cx="310" cy="46" r="24" fill="#ffe6b3"/><path d="M0 132 Q110 80 210 122 T400 108 V170 H0 Z" fill="#1e3c47" opacity=".75"/><path d="M0 148 Q150 108 280 142 T400 132 V170 H0 Z" fill="#12262e" opacity=".88"/></svg>
+    <span class="tag" id="loc">地点已封存 · 猜对解锁</span>
+  </div>
+  <div class="body">
+    <div class="clue" id="clue">朋友给你寄来一张旅途明信片，先猜猜这是哪里？</div>
+    <div class="stamp" id="st">待揭晓<br>线索0/2</div>
+  </div>
+  <div class="opts" id="opts"></div>
+</div>
+<div class="bar">
+  <button data-try id="tryBtn">试猜一个地点</button>
+  <button id="nextBtn">换一张</button>
+  <button id="rstBtn">重猜</button>
+</div>
+<script>
+const cards=[
+  {ans:'大理 · 洱海',opts:['青岛 · 栈桥','大理 · 洱海','杭州 · 西湖'],bg:'linear-gradient(160deg,#3a6b7c,#d98a6c)',clues:['线索1：在云南，海拔近两千米，风很大。','线索2：苍山脚下，傍晚有橘子色日落。'],note:'把洱海的风和橘子色日落折进这一页，祝你新的一岁也自在如风。'},
+  {ans:'京都 · 鸭川',opts:['京都 · 鸭川','厦门 · 鼓浪屿','成都 · 锦江'],bg:'linear-gradient(160deg,#4b587c,#e0a96d)',clues:['线索1：傍晚大家会并排坐在河岸边吹风。','线索2：这是一座日本古都的穿城河流。'],note:'那天在河边坐到天黑，背面留了空白，见面时再亲手补上签名。'}
+];
+let ci=0,step=0,done=false,tried=new Set();
+const p=document.getElementById('p'),loc=document.getElementById('loc'),clue=document.getElementById('clue'),st=document.getElementById('st'),opts=document.getElementById('opts');
+function render(){
+  const d=cards[ci];
+  p.style.background=d.bg;
+  p.className='photo'+(done?'':' blur');
+  loc.textContent=done?d.ans:'地点已封存 · 猜对解锁';
+  st.className='stamp'+(done?' ok':'');
+  st.innerHTML=done?'猜中！<br>已解锁':`待揭晓<br>线索${step}/2`;
+  if(!done&&step===0)clue.textContent='朋友给你寄来一张旅途明信片，先猜猜这是哪里？';
+  opts.innerHTML='';
+  d.opts.forEach(o=>{
+    const b=document.createElement('button');
+    b.textContent=o;
+    if(tried.has(o))b.className=o===d.ans?'hit':'bad';
+    b.onclick=()=>guess(o);
+    opts.appendChild(b);
+  });
+}
+function guess(o){
+  if(done||tried.has(o))return;
+  const d=cards[ci];
+  tried.add(o);
+  if(o===d.ans){
+    done=true;
+    clue.innerHTML=`<b>猜对了！</b>${d.note}`;
+  }else{
+    const idx=Math.min(step,d.clues.length-1);
+    step=Math.min(step+1,d.clues.length);
+    clue.innerHTML=`<b>猜错啦，给你线索：</b>${d.clues[idx]}`;
+  }
+  render();
+}
+document.getElementById('tryBtn').onclick=()=>{
+  const d=cards[ci];
+  const left=d.opts.filter(o=>!tried.has(o));
+  if(!done&&left.length)guess(left[0]);
+  else{ci=(ci+1)%cards.length;reset();}
+};
+function reset(){step=0;done=false;tried.clear();render();}
+document.getElementById('nextBtn').onclick=()=>{ci=(ci+1)%cards.length;reset();};
+document.getElementById('rstBtn').onclick=reset;
+render();
+</script>
+</html>

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
 import { settings } from '../experiments/settings.mjs';
 
-test('留档的三份作品可离线试用，切换选择会显示不同后果',async t=>{
+test('留档的五份作品可离线试用，切换选择会显示不同后果',async t=>{
   const browser=await chromium.launch({channel:settings.chrome,headless:true,chromiumSandbox:true});
   t.after(()=>browser.close());
   const page=await browser.newPage({offline:true,viewport:{width:390,height:790}});
@@ -32,5 +32,18 @@ test('留档的三份作品可离线试用，切换选择会显示不同后果',
   await open('invite');
   await page.click('[data-try]');
   assert.match(await content(),/试用邀请/);
+  await open('travel-1');
+  const card=await content();
+  await page.click('[data-try]');
+  assert.notEqual(await content(),card);
+  await open('travel-2');
+  const sealed=()=>page.getByText('地点已封存 · 猜对解锁').isVisible();
+  assert.equal(await sealed(),true);
+  await page.click('[data-try]');
+  assert.match(await content(),/线索1/);
+  await page.getByText('大理 · 洱海',{exact:true}).click();
+  assert.match(await content(),/已解锁/);
+  await page.getByText('重猜',{exact:true}).click();
+  assert.equal(await sealed(),true);
   assert.deepEqual(errors,[]);
 });
