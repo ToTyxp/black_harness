@@ -129,7 +129,7 @@ export function createStudio({bus,fleet,probe,dir,policy,onChange=()=>{},previou
     if(signal.aborted)return;
     if(works.length>1){
       try {
-        const text=await round.request(fleet.curator,'group',groupingPrompt(works));
+        const text=await round.request(fleet.curator,'group',groupingPrompt(works,[round.context.idea,...round.context.history.map(t=>t.text)].join(' / ')));
         const semantic=parseGroups(text,works.length);
         if(!signal.aborted) emit(round,'curator','prototypes.grouped',{groups:assignGroups(works,semantic),semantic});
       }catch(err){
