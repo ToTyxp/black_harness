@@ -35,9 +35,9 @@ function coverage(total,traceable){
   return {total,traceable,rate:traceable/total};
 }
 
-function measure({id,items,draft,groups,critical}){
+function measure({id,items,draft,groups,critical,pins}){
   if(!Number.isFinite(id)&&(typeof id!=='string'||!id.trim()))throw new Error('题目 id 无效');
-  const report=buildPanorama({items,draft});
+  const report=buildPanorama({items,draft,pins});
   const kept=deduplicate(items,groups);
   const displayed=new Map();
   for(const [index,direction] of report.directions.entries()){

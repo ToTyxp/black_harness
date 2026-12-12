@@ -4,15 +4,144 @@ function text(value,field){
   if(typeof value!=='string'||!value.trim())throw new Error(field+' 须为非空文本');
   return value;
 }
-function fields(value,allowed){
-  if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('草稿及其条目须为对象');
+function fields(value,allowed,label='草稿'){
+  if(!value||typeof value!=='object'||Array.isArray(value))throw new Error(label+'及其条目须为对象');
   for(const key of Object.keys(value)){
-    if(!allowed.includes(key))throw new Error('未知草稿字段 '+key);
+    if(!allowed.includes(key))throw new Error('未知'+label+'字段 '+key);
   }
 }
 function score(value,field){
   if(!Number.isFinite(value)||value<0||value>1)throw new Error(field+' 须为 0 到 1 的有限数');
   return value;
+}
+
+const invisible=/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/u;
+const definition=/^ {0,3}((?:>[ \t]{0,3})*)\[((?:\\.|[^[\]\\])+)\]:/gm;
+function labelKey(label){
+  return label.trim().replace(/\s+/g,' ').toLowerCase();
+}
+// [说明][] 用前一对方括号中的文字查找定义。未解析的 [] 仍可能是下一段链接的文字。
+function collapsedLabel(value,end){
+  const previous=/(?<=(?<!\\)(?:\\\\)*\[((?:\\.|[^[\]\\])+))/y;
+  previous.lastIndex=end;
+  return previous.exec(value)?.[1];
+}
+// 地址和标题可各自另起一行，续行保留相同层数的引用块前缀。
+function definitionPart(value,start,prefix){
+  const gap=/[ \t]*(?:(?:\r\n?|\n)[ \t]*((?:>[ \t]*)*))?/y;
+  gap.lastIndex=start;
+  const [,next]=gap.exec(value);
+  if(next!==undefined&&next.split('>').length!==prefix.split('>').length)return start;
+  return gap.lastIndex;
+}
+function visibleMarkdown(value,state){
+  const opener=new RegExp(/!\[|\]\[|\]\(/.source+'|'+definition.source,'gm');
+  let visible='',i=0;
+  while(i<value.length){
+    if(!state.link){
+      opener.lastIndex=i;
+      const match=opener.exec(value);
+      if(!match)return visible+value.slice(i);
+      visible+=value.slice(i,match.index)+'\0';
+      i=opener.lastIndex;
+      if(match[0].endsWith(':')){
+        const destination=/<(?:\\.|[^>\\\r\n])*>|\S*/y;
+        destination.lastIndex=definitionPart(value,i,match[1]);
+        destination.exec(value);
+        i=destination.lastIndex;
+        const title=definitionPart(value,i,match[1]),quote=value[title];
+        if(quote==='"'||quote==="'"||quote==='('){
+          i=title+1;
+          state.link={close:quote==='('?')':quote,depth:1};
+        }
+      }else{
+        const open=match[0][1];
+        if(match[0]===']['){
+          const adjacent=/((?:\\.|[^[\]\\])*)\]/y;
+          adjacent.lastIndex=i;
+          const label=adjacent.exec(value);
+          if(label){
+            const next=value[adjacent.lastIndex];
+            const key=label[1]||collapsedLabel(value,match.index);
+            const defined=key&&state.labels?.has(labelKey(key));
+            // [说明][文字](地址) 中，未定义的第二对方括号是行内链接的可见文字。
+            if(next==='('&&!defined)continue;
+            // 完整消费已解析的引用标签，不复用它的右括号。
+            if(next==='['&&defined){
+              i=adjacent.lastIndex;
+              continue;
+            }
+          }
+        }
+        state.link={open,close:open==='('?')':']',depth:1};
+      }
+      continue;
+    }
+    // 目的地址允许嵌套括号。转义字符、尖括号地址和引号内的右括号不闭合链接。
+    const link=state.link,c=value[i++];
+    if(c==='\\'){i++;continue}
+    if(link.quote){
+      if(c===link.quote)link.quote=null;
+    }else if(link.open==='('&&c==='<')link.quote='>';
+    else if(link.open==='('&&(c==='"'||c==="'")&&/\s/.test(value[i-2]))link.quote=c;
+    else if(c===link.open)link.depth++;
+    else if(c===link.close&&--link.depth===0){
+      state.link=null;
+      // 图片说明或未解析的方括号结束后，继续检查紧邻的地址或标签。
+      if(link.open==='['&&(value[i]==='('||value[i]==='['))i--;
+    }
+  }
+  return visible;
+}
+// 用保护句中禁止的字符隔开隐藏片段，避免两侧拼成一句。
+function visibleText(value,state={containers:[]}){
+  const markup=/<!--|&lt;!--|--&gt;|<(\/?)([a-z][\w-]*)(?:\s[^>]*)?\/?>/gi;
+  let visible='',start=0;
+  while(start<value.length){
+    // 注释和脚本、样式内只认各自的结束标记，容器则允许嵌套。
+    const pattern=state.end??markup;
+    pattern.lastIndex=start;
+    const match=pattern.exec(value);
+    const exposed=!state.end&&!state.escaped&&!state.containers.length;
+    if(exposed)visible+=value.slice(start,match?.index);
+    if(!match)break;
+    start=pattern.lastIndex;
+    const [token,closing,name]=match;
+    // 转义注释可与真实 HTML 交叠，闭合时只解除自身的隐藏状态。
+    if(token.toLowerCase()==='--&gt;'){
+      if(exposed)visible+=token;
+      state.escaped=false;
+      continue;
+    }
+    visible+='\0';
+    if(state.end){
+      state.end=null;
+      continue;
+    }
+    const tag=name?.toLowerCase();
+    if(token==='<!--')state.end=/-->/g;
+    else if(!tag)state.escaped=true;
+    else if(closing){
+      if(tag===state.containers.at(-1))state.containers.pop();
+    }else if(tag==='script')state.end=/<\/script\s*>/gi;
+    else if(tag==='style')state.end=/<\/style\s*>/gi;
+    else if(tag==='template'||tag===state.containers.at(-1)||/\shidden(?=[\s=>])/i.test(token))
+      state.containers.push(tag);
+  }
+  return visibleMarkdown(visible,state);
+}
+export function validatePins(pins,tags,previous=[]){
+  if(!Array.isArray(pins))throw new Error('pins 须为数组');
+  const available=new Set(tags);
+  for(const {tag} of previous)available.delete(tag);
+  return Array.from(pins,pin=>{
+    fields(pin,['tag','text'],'保护句');
+    const {tag,text:phrase}=pin;
+    if(!available.delete(tag))throw new Error('保护句来源无效或重复 '+tag);
+    if(typeof phrase!=='string'||invisible.test(phrase)||!/[\p{L}\p{N}\p{P}\p{S}]/u.test(phrase)||
+       visibleText(phrase)!==phrase)throw new Error('保护句须为可见短句 '+tag);
+    return {tag,text:phrase};
+  });
 }
 
 function rank(directions,similarities){
@@ -54,21 +183,39 @@ function rank(directions,similarities){
 function inline(value){
   return value.replace(/[\r\n\u2028\u2029]+/g,' ').replace(/[\\|]/g,'\\$&');
 }
-function render({title,coverage,judgment,directions,highlight,tension,media,unfinished}){
+function render({title,coverage,judgment,directions,highlight,tension,media,unfinished,pins}){
+  const missing=new Map(pins.map(({tag,text})=>[tag,text]));
+  const state={containers:[],labels:new Set()};
+  // 引用定义可出现在使用位置之后，只有独立成段的字段能定义标签。
+  if(missing.size){
+    for(const claim of [judgment,highlight,tension,media]){
+      if(claim)for(const match of claim.text.matchAll(definition))state.labels.add(labelKey(match[2]));
+    }
+  }
+  // 按陈列顺序跟踪跨字段隐藏区间，逐字匹配表格转义前的原文。
+  function show(value,refs=[]){
+    if(!missing.size)return value;
+    const visible=visibleText(value,state);
+    for(const tag of refs){
+      if(missing.has(tag)&&visible.includes(missing.get(tag)))missing.delete(tag);
+    }
+    return value;
+  }
   const blocks=[
-    `### ${inline(title)} · ${coverage.total} 份探索，${directions.length} 种方向`,
-    '**主控判断**',judgment.text,
+    `### ${inline(show(title))} · ${coverage.total} 份探索，${directions.length} 种方向`,
+    '**主控判断**',show(judgment.text,judgment.refs),
     ['| 方向 | 具体体验 | 原稿数 |','|---|---|---:|',
-      ...directions.map(d=>`| ${inline(d.name)} | ${inline(d.example)} | ${d.refs.length} |`)].join('\n'),
-    '**最值得注意的发现**',highlight.text,
-    '**仍未确定的分歧**',tension.text
+      ...directions.map(d=>`| ${inline(show(d.name))} | ${inline(show(d.example,d.refs))} | ${d.refs.length} |`)].join('\n'),
+    '**最值得注意的发现**',show(highlight.text,highlight.refs),
+    '**仍未确定的分歧**',show(tension.text,tension.refs)
   ];
+  if(missing.size)throw new Error('报告缺少同源可见保护句 '+[...missing.keys()].join('、'));
   if(media)blocks.push(media.text);
   if(unfinished.length)blocks.push(`另有 ${unfinished.length} 位作者未完成。`);
   return blocks.join('\n\n');
 }
 
-export function buildPanorama({items,draft,unfinished=[]}){
+export function buildPanorama({items,draft,unfinished=[],pins=[]}){
   if(!Array.isArray(items)||!items.length)throw new Error('缺少本轮原件');
   const tags=new Set();
   for(const item of items){
@@ -118,7 +265,7 @@ export function buildPanorama({items,draft,unfinished=[]}){
     ...(media===undefined?{}:{media:claim(media,'媒体')}),
     directions:rank([...ordered],similarities),
     similarities:similarities.map(pair=>[...pair]),
-    coverage:{total:items.length,tags:[...tags]},unfinished:[...unfinished]
+    coverage:{total:items.length,tags:[...tags]},unfinished:[...unfinished],pins:validatePins(pins,tags)
   };
   return {...report,markdown:render(report)};
 }

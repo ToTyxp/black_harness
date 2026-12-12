@@ -59,8 +59,8 @@ async function main([op,id,...args]){
     if(op==='take')return await bus.take(args[0],{interrupt:args[1]==='--interrupt'});
     if(op==='group')return bus.group({round:Number(args[0]),groups:JSON.parse(body(args[1]))});
     if(op==='checkpoint'){
-      const {seen,novel,action,reason}=JSON.parse(body(args[2]));
-      return bus.checkpoint({round:Number(args[0]),wave:Number(args[1]),seen,novel,action,reason});
+      const {seen,novel,action,reason,pins}=JSON.parse(body(args[2]));
+      return bus.checkpoint({round:Number(args[0]),wave:Number(args[1]),seen,novel,action,reason,pins});
     }
     if(op==='declare'){
       const [author,n,input]=args;
