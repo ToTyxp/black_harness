@@ -20,6 +20,12 @@ const definition=/^ {0,3}((?:>[ \t]{0,3})*)\[((?:\\.|[^[\]\\])+)\]:/gm;
 function labelKey(label){
   return label.trim().replace(/\s+/g,' ').toLowerCase();
 }
+// [说明][] 用前一对方括号中的文字查找定义。未解析的 [] 仍可能是下一段链接的文字。
+function collapsedLabel(value,end){
+  const previous=/(?<=(?<!\\)(?:\\\\)*\[((?:\\.|[^[\]\\])+))/y;
+  previous.lastIndex=end;
+  return previous.exec(value)?.[1];
+}
 // 地址和标题可各自另起一行，续行保留相同层数的引用块前缀。
 function definitionPart(value,start,prefix){
   const gap=/[ \t]*(?:(?:\r\n?|\n)[ \t]*((?:>[ \t]*)*))?/y;
@@ -55,10 +61,12 @@ function visibleMarkdown(value,state){
           adjacent.lastIndex=i;
           const label=adjacent.exec(value);
           if(label){
-            const next=value[adjacent.lastIndex],defined=state.labels?.has(labelKey(label[1]));
+            const next=value[adjacent.lastIndex];
+            const key=label[1]||collapsedLabel(value,match.index);
+            const defined=key&&state.labels?.has(labelKey(key));
             // [说明][文字](地址) 中，未定义的第二对方括号是行内链接的可见文字。
             if(next==='('&&!defined)continue;
-            // [说明][a][文字][b] 中，已定义的 [a] 到此结束，不复用它的右括号。
+            // 完整消费已解析的引用标签，不复用它的右括号。
             if(next==='['&&defined){
               i=adjacent.lastIndex;
               continue;
