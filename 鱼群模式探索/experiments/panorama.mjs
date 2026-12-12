@@ -16,29 +16,32 @@ function score(value,field){
 }
 
 const invisible=/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/u;
-// 列表续行须达到该项的内容列，引用块则逐层重写 >。容器内仍允许至多三个前导空格。
-function definitionAt(value,start,containers){
+// 只匹配已打开的容器。列表续行须达到该项的内容列，引用块则逐层重写 >。
+function linePrefix(value,start,containers){
   const prefix=/[ \t]*(?:>[ \t]*|(?:[-+*]|\d{1,9}[.)])[ \t]+)*/y;
   prefix.lastIndex=start;
   const raw=prefix.exec(value)[0];
   let rest='',depth=0;
   for(const c of raw)rest+=c==='\t'?' '.repeat(4-rest.length%4):c;
+  for(const indent of containers){
+    const part=indent==='>'?/^ {0,3}> ?/.exec(rest)?.[0]:indent;
+    if(!part||!rest.startsWith(part))break;
+    rest=rest.slice(part.length);
+    depth++;
+  }
+  return {rest,depth,end:prefix.lastIndex};
+}
+function definitionAt(value,start,containers){
+  let {rest,depth,end}=linePrefix(value,start,containers);
   while(true){
-    const indent=containers[depth];
-    if(indent&&indent!=='>'&&rest.startsWith(indent)){
-      rest=rest.slice(indent.length);
-      depth++;
-      continue;
-    }
     // 标记后超过四格时只有首格属于列表，其余缩进属于代码。
     const marker=/^ {0,3}(> ?|(?:[-+*]|\d{1,9}[.)])(?: {1,4}(?! )| ))/.exec(rest);
     if(!marker)break;
-    const quote=marker[1].startsWith('>');
-    if(!quote||indent!=='>')containers.length=depth;
-    containers[depth++]=quote?'>':' '.repeat(marker[0].length);
+    containers.length=depth;
+    containers[depth++]=marker[1].startsWith('>')?'>':' '.repeat(marker[0].length);
     rest=rest.slice(marker[0].length);
   }
-  if(!value[prefix.lastIndex]||/[\r\n\u2028\u2029]/.test(value[prefix.lastIndex])){
+  if(!value[end]||/[\r\n\u2028\u2029]/.test(value[end])){
     // 空行保留列表缩进，但没有续写的引用块及其内层列表到此结束。
     const closed=containers.indexOf('>',depth);
     if(closed!==-1)containers.length=closed;
@@ -47,9 +50,9 @@ function definitionAt(value,start,containers){
   containers.length=depth;
   if(!/^ {0,3}$/.test(rest))return;
   const label=/\[((?:\\.|[^[\]\\])+)\]:/y;
-  label.lastIndex=prefix.lastIndex;
+  label.lastIndex=end;
   const match=label.exec(value);
-  if(match)return {prefix:raw,label:match[1],end:label.lastIndex};
+  if(match)return {label:match[1],end:label.lastIndex};
 }
 function labelKey(label){
   return label.trim().replace(/\s+/g,' ').toLowerCase();
@@ -68,13 +71,14 @@ function reference(value,start,labels){
   const key=match[1]||collapsedLabel(value,start-1);
   return {end:pattern.lastIndex,defined:key&&labels?.has(labelKey(key))};
 }
-// 地址和标题可各自另起一行，列表标记变为缩进，引用块保留相同层数。
-function definitionPart(value,start,prefix){
-  const gap=/[ \t]*(?:(?:\r\n?|\n)[ \t]*((?:>[ \t]*)*))?/y;
+// 地址和标题可各自另起一行。遇到容器结束或新标记时，留给下一行独立解析。
+function definitionPart(value,start,containers){
+  const gap=/[ \t]*(\r\n?|\n)?/y;
   gap.lastIndex=start;
   const [,next]=gap.exec(value);
-  if(next!==undefined&&next.split('>').length!==prefix.split('>').length)return start;
-  return gap.lastIndex;
+  if(!next)return gap.lastIndex;
+  const {rest,depth,end}=linePrefix(value,gap.lastIndex,containers);
+  return depth===containers.length&&/^ *$/.test(rest)?end:start;
 }
 function visibleMarkdown(value,state,definitions){
   const opener=/!\[|\]\[|\]\(|\r\n?|[\n\u2028\u2029]/g;
@@ -86,14 +90,14 @@ function visibleMarkdown(value,state,definitions){
       if(def){
         visible+='\0';
         const destination=/<(?:\\.|[^>\\\r\n])*>|\S*/y;
-        destination.lastIndex=definitionPart(value,def.end,def.prefix);
+        destination.lastIndex=definitionPart(value,def.end,containers);
         const [target]=destination.exec(value);
         if(target)definitions?.add(labelKey(def.label));
         i=destination.lastIndex;
-        const title=definitionPart(value,i,def.prefix),quote=value[title];
+        const title=definitionPart(value,i,containers),quote=value[title];
         if(quote==='"'||quote==="'"||quote==='('){
           i=title+1;
-          state.link={close:quote==='('?')':quote,depth:1};
+          state.link={title:true,close:quote==='('?')':quote,depth:1};
         }
       }else{
         opener.lastIndex=i;
@@ -122,9 +126,15 @@ function visibleMarkdown(value,state,definitions){
       }
       continue;
     }
-    // 目的地址允许嵌套括号。转义字符、尖括号地址和引号内的右括号不闭合链接。
     const link=state.link,c=value[i++];
-    if(c==='\\'){i++;continue}
+    // 已开始的多行标题也不能越过所属列表项或引用块。
+    if(link.title&&containers.length&&/[\r\n]/.test(c)){
+      if(c==='\r'&&value[i]==='\n')i++;
+      if(linePrefix(value,i,containers).depth!==containers.length)state.link=null;
+      continue;
+    }
+    // 目的地址允许嵌套括号。转义字符、尖括号地址和引号内的右括号不闭合链接。
+    if(c==='\\'&&!/[\r\n]/.test(value[i])){i++;continue}
     if(link.quote){
       if(c===link.quote)link.quote=null;
     }else if(link.open==='('&&c==='<')link.quote='>';

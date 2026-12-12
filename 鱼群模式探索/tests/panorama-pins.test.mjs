@@ -317,6 +317,45 @@ test('列表续行的定义隐藏地址并参与引用解析，独立缩进的�
   assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
 });
 
+test('引用定义的地址和标题不能跨列表项，补正续行后仅交付一次',async t=>{
+  const {host,view}=await fixture(t);
+  host.checkpoint({...review,pins});
+  const state=view.status(),body=draft();
+  body.directions[0].example='确认变更。';
+  body.judgment.text='[说明][只改日期][b]';
+  for(const text of [
+    '- [b]:\n- [只改日期]: a.md','- [b]:\n- 说明',
+    '12) [b]:\n   b.md','> 1. [b]:\r\n> 2. [只改日期]: a.md',
+    '- 外层\n  + [b]:\n  + 说明','- > [b]:\n> b.md',
+    '12) 说明\n\n    [b]:\n13) [只改日期]: a.md\n\n[b]: b.md',
+    '- [b]: b.md "标题\n- [只改日期]: a.md',
+    '- [b]: b.md "标题\\\n- [只改日期]: a.md'
+  ]){
+    body.media={text,refs:['1-1']};
+    assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,text);
+    assert.deepEqual(view.status(),state);
+    assert.throws(()=>view.getReport(),/未发布/);
+  }
+  body.media.text='- [a]:\n- [b]: b.md';
+  assert.equal(view.previewReport({round:1,draft:body}).canDeliver,false);
+  assert.deepEqual(view.status(),state);
+  for(const definition of ['12) [图]: 图.svg\n\t"只改日期"','> - [图]: 图.svg "标题\r\n>   只改日期"']){
+    body.judgment.text=definition;
+    assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,definition);
+    assert.deepEqual(view.status(),state);
+  }
+  body.judgment.text='12) [图]: 图.svg\n"只改日期"';
+  assert.equal(view.previewReport({round:1,draft:body}).canDeliver,false);
+  assert.deepEqual(view.status(),state);
+  body.judgment.text='[说明][只改日期][b]';
+  body.media.text='> 12) [b]:\r\n>     b.md\r\n>     "标题"';
+  const sent=host.publishReport({round:1,draft:body});
+  assert.equal(sent.canDeliver,true);
+  assert.ok(sent.markdown.includes(body.media.text));
+  assert.equal(view.getReport().canDeliver,false);
+  assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
+});
+
 test('后续引用只采信隐藏区间外有地址的定义，补正后仅交付一次',async t=>{
   const {host,view}=await fixture(t);
   host.checkpoint({...review,pins});
