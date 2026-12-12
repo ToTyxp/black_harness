@@ -5,6 +5,8 @@ export const settings = Object.freeze({
   nativeBusyMs: 2500,
   nativeFirstMs: 20000,
   nativeSampleLimit: 16000,
+  nativeMaxExtraWaves: 2,
+  nativeEmptyWaves: 2,
   models: {
     agy:{model:'gemini-4-hydrogen-low',effort:'low',fast:false},
     codex:{model:'gpt-6-sol',effort:'low',fast:true}
