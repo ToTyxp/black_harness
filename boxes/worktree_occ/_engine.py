@@ -185,6 +185,7 @@ def _repository_status(repo, state):
         branches.append({
             "branch": target.removeprefix("refs/heads/"), "target_ref": target,
             "instance_id": snapshot.instance_id, "contract_version": snapshot.contract_version,
+            "coordinator": snapshot.coordinator,
             "head_sha": head, "main_base_sha": main, "configured": contract.configured,
             "base_ref": contract.base_ref, "base_sha": base,
             "plan": contract.plan, "goal": contract.goal, "gate": contract.gate, "protect": list(contract.protect),
@@ -254,10 +255,14 @@ class WorktreeOccEngine:
                 "assumptions": assumptions, **delivery.diff_summary(repo, base_sha, head_sha)}
 
     def branch_configure(self, repo: Path, branch: str, contract: BranchContract, *, reset: bool = False,
-                         base_specified: bool | None = None):
+                         base_specified: bool | None = None, coordinator: str | None = None):
         repo, state = g.repository(repo)
         return delivery.branch_configure(repo, state, delivery.child_ref(branch), contract,
-                                         reset=reset, base_specified=base_specified)
+                                         reset=reset, base_specified=base_specified, coordinator=coordinator)
+
+    def active_branch(self, repo: Path, branch: str):
+        repo, state = g.repository(repo)
+        return delivery.active_branch(repo, state, delivery.child_ref(branch))
 
     def open_branch_review(self, repo: Path, branch: str):
         repo, state = g.repository(repo)
@@ -502,9 +507,9 @@ class WorktreeOccEngine:
         repo, state = g.repository(repo)
         return {"run_id": run_id, **delivery.land(repo, state, run_id, handoff=handoff)}
 
-    def merge_main(self, repo: Path, branch: str, verified_sha: str, *, cleanup=False):
+    def merge_main(self, repo: Path, branch: str, verified_sha: str, *, cleanup=False, confirm=None):
         repo, state = g.repository(repo)
-        return delivery.merge(repo, state, branch, verified_sha, cleanup=cleanup)
+        return delivery.merge(repo, state, branch, verified_sha, cleanup=cleanup, confirm=confirm)
 
     def merge_branch(self, repo: Path, branch: str, verified_sha: str, *, cleanup=False):
         repo, state = g.repository(repo)

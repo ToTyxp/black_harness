@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
+from .worktree_contract import BRANCH_COORDINATORS
+
 from .runner_contract import VALID_REASONING_EFFORTS
 
 
@@ -35,6 +37,7 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
         "branch",
         options=(
             OptionSpec("--branch", required=True),
+            OptionSpec("--coordinator", choices=BRANCH_COORDINATORS),
             OptionSpec("--base"),
             OptionSpec("--plan", file_operand=True),
             OptionSpec("--goal"),

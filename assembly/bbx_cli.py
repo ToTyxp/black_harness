@@ -20,6 +20,7 @@ from uuid import uuid4
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from assembly.confirmation import confirm_merge
 from assembly.container import (
     RuntimeContainer, agy_brain_dir, build_runtime, find_agy_session, merge_receipt_key, record_codex_turn_event,
     safe_append_event,
@@ -213,6 +214,7 @@ def _handle_branch(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
     )
     snapshot = rt.occ.branch_configure(
         args.repo, args.branch, contract, reset=args.reset, base_specified=args.base is not None,
+        coordinator=args.coordinator,
     )
     status = rt.occ.resolve_child_worktree(args.repo, args.branch)
     return {
@@ -542,7 +544,8 @@ def _handle_land_batch(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str,
 
 def _handle_merge_main(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
     started = time.monotonic()
-    res = dict(rt.occ.merge_main(args.repo, args.branch, args.verified_sha, cleanup=bool(args.cleanup)))
+    res = dict(rt.occ.merge_main(args.repo, args.branch, args.verified_sha, cleanup=bool(args.cleanup),
+                                 confirm=confirm_merge))
     evt_id = safe_append_event(
         rt.ledger,
         FactEventInput(

@@ -1,0 +1,50 @@
+"""Cross-check the native prompt and common CLI/MCP confirmation route."""
+
+from pathlib import Path
+import subprocess
+from unittest.mock import patch
+
+from assembly.confirmation import confirm_merge
+from contracts.cli_contract import mcp_args_to_cli_argv
+from contracts.worktree_contract import MergeConfirmation
+from tests.assembly._assembly_test_base import RuntimeTestBase
+from tests.assembly.fixtures import git
+
+
+class ConfirmationTests(RuntimeTestBase):
+    def test_only_positive_dialog_result_counts(self):
+        request = MergeConfirmation(Path('/project "a"'), "feat/a", "instance", 1, "a"*40, "b"*40, "2 files", True)
+        with patch("assembly.confirmation.subprocess.run") as run:
+            for code, text, ok in ((1, "approved", False), (0, "denied", False), (0, "", False), (0, "approved\n", True)):
+                run.return_value = subprocess.CompletedProcess([], code, text)
+                self.assertIs(confirm_merge(request), ok)
+            argv = run.call_args.args[0]
+            self.assertIn(str(request.repo), argv[-2])
+            self.assertNotIn(str(request.repo), argv[2])
+            for error in (OSError(), subprocess.TimeoutExpired(argv, 1)):
+                run.side_effect = error
+                self.assertFalse(confirm_merge(request))
+
+    def test_mcp_coordinator_and_cli_share_merge_confirmation(self):
+        repo = self.tmp / "checkout"
+        base = self.init_repo(repo)
+        branch = {"repo": str(repo), "branch": "feat/a"}
+        argv, _ = mcp_args_to_cli_argv("branch", dict(branch, coordinator="codex", gate="true", goal="Add a file"))
+        snapshot = self._local_bbx(self.runtime, *argv)
+        self.assertEqual(snapshot["coordinator"], "codex")
+        child = Path(snapshot["child_wt"])
+        (child / "a").touch()
+        git(child, "add", "a")
+        git(child, "commit", "-m", "Add a file")
+        with self.runtime.occ.open_branch_review(repo, "feat/a") as review:
+            report = {"verdict": "PASS", "intent_aligned": True}
+            self.runtime.occ.commit_branch_review(repo, review, report, frozen_objective_reviewed=True)
+        argv, _ = mcp_args_to_cli_argv("merge-main", dict(branch, verified_sha=review.head_sha))
+        with patch("assembly.confirmation.confirm_operation", side_effect=[False, True]) as ask:
+            failed = self._local_bbx(self.runtime, *argv, expected_code=1)
+            self.assertEqual(failed["code"], "MERGE_CONFIRMATION_REQUIRED")
+            self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), base)
+            self._local_bbx(self.runtime, "merge-main", str(repo), "feat/a", review.head_sha)
+            self.assertEqual(ask.call_count, 2)
+            self.assertIn(review.head_sha, ask.call_args.args[0])
+            self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), review.head_sha)

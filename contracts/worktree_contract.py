@@ -19,6 +19,8 @@ POLICY_LOCK_FILE = ".policy.lock"
 RUN_LOCKS_SUBDIR = "runs"
 SLICE_LOCKS_SUBDIR = "slices"
 REVIEW_ARCHIVE_DIR = "bbx-reviews"
+DEFAULT_COORDINATOR = "agy"
+BRANCH_COORDINATORS = (DEFAULT_COORDINATOR, "codex")
 DEFAULT_BATCH_MAX_ATTEMPTS = 2
 DEFAULT_SLICE_MAX_ATTEMPTS = 1
 DIRTY_PATHS_LIMIT = 20
@@ -117,6 +119,19 @@ class BranchInstanceSnapshot:
     reviews: Tuple[BranchReviewRecord, ...] = ()
     merged_verified_sha: Optional[CommitOid] = None
     merged_children: Tuple[MergedChildRecord, ...] = ()
+    coordinator: str = DEFAULT_COORDINATOR
+
+
+@dataclass(frozen=True)
+class MergeConfirmation:
+    repo: Path
+    branch: str
+    instance_id: str
+    contract_version: int
+    base_sha: CommitOid
+    verified_sha: CommitOid
+    diff_stat: str
+    cleanup: bool
 
 
 @dataclass(frozen=True)
@@ -161,8 +176,12 @@ class WorktreeOccPort(Protocol):
 
     def branch_configure(
         self, repo: Path, branch: str, contract: BranchContract, *, reset: bool = False,
-        base_specified: Optional[bool] = None,
+        base_specified: Optional[bool] = None, coordinator: Optional[str] = None,
     ) -> BranchInstanceSnapshot: ...
+
+    def active_branch(self, repo: Path, branch: str) -> BranchInstanceSnapshot:
+        """Read one registered, unsealed delivery instance or raise BbxError."""
+        ...
 
     def open_branch_review(self, repo: Path, branch: str) -> AbstractContextManager[BranchReviewSnapshot]: ...
 
@@ -251,6 +270,7 @@ class WorktreeOccPort(Protocol):
         verified_sha: str,
         *,
         cleanup: bool = False,
+        confirm: Optional[Callable[[MergeConfirmation], bool]] = None,
     ) -> Mapping[str, Any]: ...
 
     def merge_branch(

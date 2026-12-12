@@ -294,7 +294,7 @@ class McpContractTests(unittest.TestCase):
             self.assertEqual(schema["type"], "object")
             self.assertLessEqual(set(schema["required"]), set(schema["properties"]))
         for name, required, fields in (
-            ("branch", ["repo", "branch", "gate"], "repo branch base plan goal gate protect agy_session reset"),
+            ("branch", ["repo", "branch", "gate"], "repo branch coordinator base plan goal gate protect agy_session reset"),
             ("work", ["repo", "branch"], "repo branch verify_cmd slices intent allow protect context_refs plan prior_review agy_session model effort run_id"),
             ("run", ["repo", "run_id", "slice_id"], "repo run_id slice_id model effort auto_stage continue note findings expect_round max_attempts fresh_session rebase_target"),
             ("review", ["repo", "branch"], "repo branch focus multi_agent gate plan prior_review protect out agy_session effort model"),

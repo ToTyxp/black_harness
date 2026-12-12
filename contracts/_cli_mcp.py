@@ -41,7 +41,7 @@ _MCP_TOOL_DESCRIPTIONS = {
     "work": "Run one task or a batch of parallel slices in isolated worktrees, inheriting the branch contract snapshot.",
     "review": "Run an isolated CoW convergence review on a clean delivery branch using the branch contract snapshot.",
     "exec": "Run a model turn with a prompt in a read-only or copy-on-write sandbox.",
-    "merge-main": "Merge a verified Plan trunk branch into main (requires force_ask).",
+    "merge-main": "Merge a verified Plan trunk into main after AGY force_ask or Codex desktop confirmation.",
     "merge-branch": "Merge a verified child branch into the feat/* parent frozen in its snapshot "
                     "(coordinator only, without force_ask).",
     "status": "Inspect a repository, run, slice, or worker pool.",
@@ -58,6 +58,7 @@ _INHERITED_SESSION_DESCRIPTION = "Omit by default (inherited from the branch sna
 _MCP_OPTION_DESCRIPTIONS = {
     "branch": {
         "--branch": "Plan trunk (feat/<plan>) or child branch (feat/<plan>--<sub*>).",
+        "--coordinator": "Set codex for Codex orchestration. Omit to retain the instance or inherit the parent.",
         "--base": "Use main or a feat/* parent branch. Omit to use main for a new branch or retain the frozen base on update.",
         "--plan": "Absolute host file path to the primary-source plan markdown outside worktrees "
                   "(auto-infers agy_session when under ~/.gemini/antigravity/brain/<cid>/).",

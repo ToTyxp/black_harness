@@ -186,16 +186,30 @@ def publish_ref(repo, ref, oid):
         git(repo, "update-ref", "--no-deref", ref, oid, previous or "0" * len(oid))
 
 
+def checkout_for_update(repo, ref, *, required):
+    checkouts = [entry.path for entry in worktrees(repo) if entry.branch == ref]
+    if len(checkouts) > 1 or (required and not checkouts):
+        raise BbxError("land", "WORKTREE_MISMATCH", ref)
+    return checkouts[0] if checkouts else None
+
+
+def needs_checkout_update(checkout, ref, old, new, *, recovering):
+    if line(checkout, "symbolic-ref", "--no-recurse", "HEAD") != ref:
+        raise BbxError("land", "WORKTREE_MISMATCH", str(checkout))
+    if clean(checkout, expected=old):
+        return new != old
+    if recovering and new != old and clean(checkout, expected=new):
+        return False
+    raise BbxError("land", "DIRTY_WORKTREE", str(checkout))
+
+
 def advance(repo, ref, old, new, *, verify=(), recovering=False, require_checkout=False, record=None):
     """Prepare and hold the ref CAS while updating its linked checkout."""
     if ref_oid(repo, ref) != old:
         raise BbxError("land", "BRANCH_CAS_FAILED", ref)
     if not ancestor(repo, old, new):
         raise BbxError("land", "NON_FAST_FORWARD", ref)
-    checkouts = [entry.path for entry in worktrees(repo) if entry.branch == ref]
-    if len(checkouts) > 1 or (require_checkout and not checkouts):
-        raise BbxError("land", "WORKTREE_MISMATCH", ref)
-    checkout = checkouts[0] if checkouts else None
+    checkout = checkout_for_update(repo, ref, required=require_checkout)
     with subprocess.Popen(git_command(repo, "update-ref", "--no-deref", "--stdin"),
                           env=git_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as transaction:
@@ -213,17 +227,9 @@ def advance(repo, ref, old, new, *, verify=(), recovering=False, require_checkou
             request("start\n", "start: ok")
             checks = "".join(f"verify {name} {oid}\n" for name, oid in verify)
             request(f"update {ref} {new} {old}\n{checks}prepare\n", "prepare: ok")
-            needs_checkout = False
-            recovered_checkout = False
-            if checkout is not None:
-                if line(checkout, "symbolic-ref", "--no-recurse", "HEAD") != ref:
-                    raise BbxError("land", "WORKTREE_MISMATCH", str(checkout))
-                if clean(checkout, expected=old):
-                    needs_checkout = new != old
-                elif recovering and new != old and clean(checkout, expected=new):
-                    recovered_checkout = True
-                else:
-                    raise BbxError("land", "DIRTY_WORKTREE", str(checkout))
+            needs_checkout = checkout is not None and needs_checkout_update(
+                checkout, ref, old, new, recovering=recovering,
+            )
             if record is not None:
                 record()
             if needs_checkout:
@@ -231,7 +237,7 @@ def advance(repo, ref, old, new, *, verify=(), recovering=False, require_checkou
             try:
                 request("commit\n", "commit: ok")
             except BbxError:
-                if (needs_checkout or recovered_checkout) and ref_oid(repo, ref) == old:
+                if checkout is not None and old != new and ref_oid(repo, ref) == old:
                     git(checkout, "read-tree", "-m", "-u", new, old)
                 raise
         finally:

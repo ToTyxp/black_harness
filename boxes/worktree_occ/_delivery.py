@@ -10,8 +10,8 @@ import tempfile
 from uuid import uuid4
 
 from contracts.worktree_contract import (
-    REVIEW_ARCHIVE_DIR, BranchContract, BranchInstanceSnapshot, BranchReviewRecord, BranchReviewSnapshot,
-    MergedChildRecord,
+    BRANCH_COORDINATORS, DEFAULT_COORDINATOR, REVIEW_ARCHIVE_DIR, BranchContract, BranchInstanceSnapshot,
+    BranchReviewRecord, BranchReviewSnapshot, MergedChildRecord, MergeConfirmation,
 )
 from vocab import BbxError, CHILD_WORKTREES_DIR, parse_branch_ref, parse_commit_oid, parse_run_id
 
@@ -96,6 +96,9 @@ def _read_branch_snapshot(state, path):
                 or Path(identity).name != identity or identity in (".", "..") or "\0" in identity):
             raise ValueError("Invalid branch instance identity")
         contract = record.get("contract", {})
+        coordinator = record.get("coordinator", DEFAULT_COORDINATOR)
+        if coordinator not in BRANCH_COORDINATORS:
+            raise ValueError("Invalid branch coordinator")
         base = contract.get("base_ref", g.MAIN_REF)
         if normalize_base_ref(base) != base:
             raise ValueError("Invalid branch instance base")
@@ -114,6 +117,7 @@ def _read_branch_snapshot(state, path):
             tuple(reviews),
             record.get("merged_verified_sha"),
             tuple(MergedChildRecord(**row) for row in record.get("merged_children", ())),
+            coordinator=coordinator,
         )
     except (AttributeError, BbxError, KeyError, TypeError, ValueError) as exc:
         raise BbxError("state", "BAD_BRANCH_SNAPSHOT", str(path)) from exc
@@ -158,7 +162,18 @@ def registered_child(repo, state, target):
     return None
 
 
-def child(repo, state, target, *, initial_contract=BranchContract()):
+def active_branch(repo, state, target):
+    with state.policy_lock():
+        snapshot = load_branch_snapshot(state, target)
+        if snapshot is None or not g.ref_oid(repo, target) or registered_child(repo, state, target) is None:
+            raise BbxError("child", "CHILD_WORKTREE_REQUIRED", target)
+        if snapshot.merged_verified_sha or any(row["instance_id"] == snapshot.instance_id
+                                               for _, _, row in _included_pending_merges(repo, state, {target})):
+            raise BbxError("child", "BRANCH_INSTANCE_SEALED", target)
+        return snapshot
+
+
+def child(repo, state, target, *, initial_contract=BranchContract(), coordinator=DEFAULT_COORDINATOR):
     """Open the child while the caller holds branch_policy."""
     path = child_path(state, target)
     short = target.removeprefix("refs/heads/")
@@ -181,12 +196,31 @@ def child(repo, state, target, *, initial_contract=BranchContract()):
         current = g.ref_oid(repo, target)
     snapshot = load_branch_snapshot(state, target)
     if snapshot is None:
-        snapshot = BranchInstanceSnapshot(target, f"inst_{uuid4().hex}", contract=initial_contract)
+        snapshot = BranchInstanceSnapshot(target, f"inst_{uuid4().hex}", contract=initial_contract,
+                                          coordinator=coordinator)
         save_branch_snapshot(state, snapshot)
     return str(path), short, current, snapshot
 
 
-def branch_configure(repo, state, target, contract, *, reset, base_specified):
+def _resolve_coordinator(state, previous, base, requested, reset):
+    parent = load_branch_snapshot(state, base) if base != g.MAIN_REF else None
+    if requested is None:
+        if parent and (not previous or reset):
+            requested = parent.coordinator
+        else:
+            requested = previous.coordinator if previous else DEFAULT_COORDINATOR
+    if requested not in BRANCH_COORDINATORS:
+        raise BbxError("child", "BAD_COORDINATOR", str(requested))
+    if previous and not reset and requested != previous.coordinator:
+        raise BbxError("child", "COORDINATOR_IMMUTABLE", previous.target_ref)
+    if parent and parent.coordinator != requested:
+        raise BbxError("child", "COORDINATOR_MISMATCH", base)
+    if requested == "codex" and base != g.MAIN_REF and not parent:
+        raise BbxError("child", "CHILD_WORKTREE_REQUIRED", base)
+    return requested
+
+
+def branch_configure(repo, state, target, contract, *, reset, base_specified, coordinator):
     try:
         contract = replace(contract, protect=tuple(dict.fromkeys(scope_patterns(contract.protect))))
     except (AttributeError, TypeError, ValueError) as exc:
@@ -200,10 +234,11 @@ def branch_configure(repo, state, target, contract, *, reset, base_specified):
         if previous and not reset and base != previous.contract.base_ref:
             raise BbxError("child", "BASE_BRANCH_IMMUTABLE", target)
         _check_base_chain(repo, state, target, base)
+        coordinator = _resolve_coordinator(state, previous, base, coordinator, reset)
         contract = replace(contract, base_ref=base)
-        _, _, _, snapshot = child(repo, state, target, initial_contract=contract)
+        _, _, _, snapshot = child(repo, state, target, initial_contract=contract, coordinator=coordinator)
         if reset:
-            snapshot = BranchInstanceSnapshot(target, f"inst_{uuid4().hex}", contract=contract)
+            snapshot = BranchInstanceSnapshot(target, f"inst_{uuid4().hex}", contract=contract, coordinator=coordinator)
         elif contract == snapshot.contract:
             return snapshot
         else:
@@ -246,12 +281,16 @@ def review_status(repo, snapshot, head_sha, base_sha):
     return "FRESH"
 
 
+def _aligned_review(snapshot, last):
+    return bool(last and last.contract_version == snapshot.contract_version
+                and last.verdict == "PASS" and last.intent_aligned is True
+                and last.frozen_objective_reviewed is True
+                and last.base_ref == snapshot.contract.base_ref
+                and (not snapshot.contract.plan or last.plan_sha256))
+
+
 def _is_zero_overlap_merge_eligible(repo, last, snapshot, head_sha, base_sha):
-    if (last is None or last.verdict != "PASS" or last.intent_aligned is not True
-            or last.frozen_objective_reviewed is not True
-            or last.contract_version != snapshot.contract_version
-            or last.base_ref != snapshot.contract.base_ref
-            or (snapshot.contract.plan and not last.plan_sha256)):
+    if not _aligned_review(snapshot, last):
         return False
     return _is_zero_overlap_sync(repo, last.main_base_sha, last.reviewed_sha, base_sha, head_sha)
 
@@ -776,18 +815,19 @@ def branch_policy(repo, state, target, *, run_id=None):
                 return
 
 
-def merge(repo, state, branch, verified_sha, *, cleanup=False):
-    return _merge_branch_to_base(repo, state, branch, verified_sha, cleanup=cleanup, subbranch=False)
+def merge(repo, state, branch, verified_sha, *, cleanup=False, confirm=None):
+    return _merge_branch_to_base(repo, state, branch, verified_sha, cleanup=cleanup, subbranch=False, confirm=confirm)
 
 
 def merge_branch(repo, state, branch, verified_sha, *, cleanup=False):
     return _merge_branch_to_base(repo, state, branch, verified_sha, cleanup=cleanup, subbranch=True)
 
 
-def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbranch):
+def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbranch, confirm=None):
     target = child_ref(branch)
     verified = parse_commit_oid(verified_sha, phase="merge")
     recovery_runs = set()
+    approved = None
     while True:
         with ExitStack() as locks:
             run_ids = set(_branch_runs(state, target)) | recovery_runs
@@ -817,7 +857,17 @@ def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbran
                 for path, pending_path, row in pending:
                     if pending_path != paths[1]:
                         _finish_merge(repo, state, path, pending_path, row)
-                return _merge_into(repo, state, target, dest, verified, runs, paths=paths, cleanup=cleanup)
+                snapshot = load_branch_snapshot(state, target)
+                if approved is not None and approved != snapshot:
+                    raise BbxError("merge", "MERGE_CONFIRMATION_STALE", target)
+                result = _merge_into(repo, state, target, dest, verified, runs, paths=paths, cleanup=cleanup,
+                                     snapshot=snapshot, confirmed=approved is not None)
+                if not isinstance(result, MergeConfirmation):
+                    return result
+        # No run, policy, or Git ref locks are held while waiting for a person.
+        if confirm is None or confirm(result) is not True:
+            raise BbxError("merge", "MERGE_CONFIRMATION_REQUIRED", target)
+        approved = snapshot
 
 
 def _merge_owner(record):
@@ -865,8 +915,16 @@ def _merge_records(records, target, identity, verified, tip):
     return selected
 
 
-def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup):
-    snapshot = load_branch_snapshot(state, target)
+def _require_delivery_review(repo, snapshot, verified, current):
+    contract = snapshot.contract
+    if (not contract.gate.strip() or not (contract.plan or contract.goal.strip())
+            or review_status(repo, snapshot, verified, current) != "FRESH"
+            or not _aligned_review(snapshot, snapshot.reviews[-1])
+            or snapshot.reviews[-1].plan_sha256 != _plan_sha256(contract.plan)):
+        raise BbxError("merge", "DELIVERY_REVIEW_REQUIRED", snapshot.target_ref)
+
+
+def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup, snapshot, confirmed):
     identity = snapshot.instance_id if snapshot else None
     tip = g.ref_oid(repo, target)
     path, pending_path, previous, pending = paths
@@ -891,13 +949,25 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
             raise BbxError("merge", "CHILD_SHA_MISMATCH", target)
         if not included and not g.ancestor(repo, current, verified):
             raise BbxError("merge", "NON_FAST_FORWARD", verified)
+        recovering = bool(pending and pending["main_before"] == current)
         if subbranch:
             parent = load_branch_snapshot(state, dest_ref)
             if parent is None or registered_child(repo, state, dest_ref) is None:
                 raise BbxError("merge", "CHILD_WORKTREE_REQUIRED", dest_ref)
             if parent.merged_verified_sha:
                 raise BbxError("merge", "BASE_BRANCH_SEALED", dest_ref)
-        if cleanup:
+            if not snapshot or snapshot.coordinator != parent.coordinator:
+                raise BbxError("merge", "COORDINATOR_MISMATCH", dest_ref)
+        if snapshot and snapshot.coordinator == "codex":
+            if _clean_child_checkout(repo, state, target, verified) is None:
+                raise BbxError("merge", "CHILD_WORKTREE_REQUIRED", target)
+            _require_delivery_review(repo, snapshot, verified, current)
+            if not subbranch and not confirmed:
+                checkout = g.checkout_for_update(repo, dest_ref, required=True)
+                g.needs_checkout_update(checkout, dest_ref, current, verified, recovering=recovering)
+                return MergeConfirmation(repo, target.removeprefix("refs/heads/"), identity, snapshot.contract_version,
+                                         current, verified, snapshot.reviews[-1].diff_stat, cleanup)
+        elif cleanup:
             _clean_child_checkout(repo, state, target, verified)
         if not record or record["main_before"] != current or subbranch:
             dispositions = {}
@@ -925,14 +995,13 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
                 child_plan = snapshot.contract.plan
                 child_plan_sha256 = (parent_objective[2] if parent_objective and child_plan == parent.contract.plan
                                      else _plan_sha256(child_plan))
-                passed = bool(last and last.contract_version == snapshot.contract_version
-                              and last.verdict == "PASS" and last.intent_aligned is True
-                              and last.frozen_objective_reviewed is True
-                              and last.base_ref == dest_ref
+                passed = bool(_aligned_review(snapshot, last)
                               and reviewed_parent == parent_objective
-                              and (not child_plan or (child_plan_sha256 and child_plan_sha256 == last.plan_sha256))
+                              and (not child_plan or child_plan_sha256 == last.plan_sha256)
                               and ((last.reviewed_sha == verified and last.main_base_sha == current)
                                    or _is_zero_overlap_merge_eligible(repo, last, snapshot, verified, current)))
+                if snapshot.coordinator == "codex" and not passed:
+                    raise BbxError("merge", "DELIVERY_REVIEW_REQUIRED", target)
                 record.update(parent_instance_id=parent.instance_id, merged_child=asdict(MergedChildRecord(
                     target, identity, verified, current, current if included else verified, passed,
                     parent_instance_id=parent_identity, parent_contract_version=parent_version,
@@ -941,7 +1010,7 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
         journal = {**record, "cleanup": cleanup}
         if not included or current == verified:
             g.advance(repo, dest_ref, current, verified, verify=((target, verified),),
-                      recovering=bool(pending and pending["main_before"] == current), require_checkout=True,
+                      recovering=recovering, require_checkout=True,
                       record=lambda: write_json(pending_path, journal))
         else:
             write_json(pending_path, journal)
