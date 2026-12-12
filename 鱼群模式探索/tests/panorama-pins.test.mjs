@@ -32,6 +32,22 @@ async function fixture(t){
   return {id,host,view};
 }
 
+// [只改日期][b] 在 b 未定义时是字面文本，定义后是链接文字。
+// 用同位置的图片区分两种解析，只有真实定义才会把文字变成 alt。
+function checkDefinition(host,view,state,body,defined){
+  const {text}=body.media;
+  assert.equal(view.previewReport({round:1,draft:body}).canDeliver,false,text);
+  const image={...body,judgment:{...body.judgment,text:'![只改日期][b]'}};
+  if(!defined){
+    assert.equal(view.previewReport({round:1,draft:image}).canDeliver,false,text);
+    image.judgment.text='[b]: 图.svg\n\n'+image.judgment.text;
+  }
+  assert.throws(()=>view.previewReport({round:1,draft:image}),/1-1$/,text);
+  assert.throws(()=>host.publishReport({round:1,draft:image}),/1-1$/,text);
+  assert.deepEqual(view.status(),state);
+  assert.throws(()=>view.getReport(),/未发布/);
+}
+
 test('补探可以追加早批原件的保护句，禁止重复或覆盖，改口另起清单',async t=>{
   const {host,view}=await fixture(t);
   host.checkpoint({...review,action:'expand',pins:[pins[1]]});
@@ -76,7 +92,8 @@ test('评审与投影均拒绝虚构、重复、不可见或带控制字符的�
   const state=view.status();
   for(const bad of [null,{},[null],[{}],[{...pins[0],tag:'1-3'}],[pins[0],pins[0]],
     ...[0,'','  ','\u2800','\u200b','\u202e','\ufe0f','只\u0000改','只\n改','只\u2060改',
-      '<!--只改日期-->','![只改日期](图.svg)','[查看](只改日期)']
+      '<!--只改日期-->','![只改日期](图.svg)','[查看](只改日期)',
+      '<span hidden>只改日期</span>','[图]: 只改日期.svg','<script>只改日期</script>']
       .map(text=>[{tag:'1-1',text}])]){
     assert.throws(()=>host.checkpoint({...review,pins:bad}));
     assert.deepEqual(view.status(),state);
@@ -104,8 +121,12 @@ test('标题、理由、错组、媒体和隐藏注释均不算可见证据',()=
   body.title=body.directions[0].name=body.directions[0].basis=phrase;
   body.directions[1].example+=phrase;
   body.media={text:phrase,refs:['1-1']};
-  for(const example of ['只改 日期','<!--只改日期-->','可见<!--\n只改日期\n-->','<!--只改日期',
-    '&lt;!--只改日期--&gt;','<!-- --&gt;只改日期-->','<span hidden>只改日期</span>',
+  for(const example of ['<!--只改日期','&lt;!--只改日期--&gt;']){
+    body.directions[0].example=example;
+    assert.deepEqual(buildPanorama({items,draft:body,pins}).pins,pins);
+  }
+  for(const example of ['只改 日期','<!--只改日期-->','可见<!--\n只改日期\n-->',
+    '<!-- --&gt;只改日期-->','<span hidden>只改日期</span>',
     '<script>只改日期</script>','[查看](只改日期)','![只改日期](图.svg)']){
     body.directions[0].example=example;
     assert.throws(()=>buildPanorama({items,draft:body,pins}),/1-1/);
@@ -124,12 +145,10 @@ test('图片、链接目标、引用标签和定义不能代替正文，补正�
   const state=view.status(),body=draft();
   body.media={text:'![示意](只改日期.svg)',refs:['1-1']};
   for(const example of [
-    '![图](只改日期.svg)','![图][只改日期]','![图[只改日期]](图.svg)',
-    '[查看][只改日期]','[查看](目录(旧)/只改日期)','![图](目录(旧)/只改日期.svg)',
-    '[查看](目录\\)只改日期)','![图](<目录)/只改日期.svg>)','[查看][旧\\]只改日期]',
+    '![图](只改日期.svg)','![图[只改日期]](图.svg)',
+    '[查看](目录(旧)/只改日期)','![图](目录(旧)/只改日期.svg)',
+    '![图](<目录)/只改日期.svg>)',
     '[查看](图 "标题)只改日期")',"![图](图 '只改日期')",'[查看](图 (只改日期))',
-    '[只改日期]: 图.svg','  [图]: 图.svg "只改日期"','[图]:\n  只改日期.svg',
-    '[图]: 图.svg\n  "只改日期"','[图]: 图.svg "标题\n只改日期"','> [图]: 只改日期.svg',
     '只改![图](图.svg)日期','只改[查看][图]日期'
   ]){
     body.directions[0].example=example;
@@ -137,6 +156,36 @@ test('图片、链接目标、引用标签和定义不能代替正文，补正�
     assert.deepEqual(view.status(),state);
     assert.throws(()=>view.getReport(),/未发布/);
   }
+  // 表格单元格不定义引用，陈列时反斜杠也会加倍。独立段落保留原始转义和定义。
+  for(const example of [
+    '[只改日期]: 图.svg','  [图]: 图.svg "只改日期"','[图]:\n  只改日期.svg',
+    '[图]: 图.svg\n  "只改日期"','[图]: 图.svg "标题\n只改日期"','> [图]: 只改日期.svg',
+    '[查看](目录\\)只改日期)','[查看][旧\\]只改日期]'
+  ]){
+    body.directions[0].example=example;
+    assert.equal(view.previewReport({round:1,draft:body}).canDeliver,false,example);
+    body.directions[0].example='确认变更。';
+    body.judgment.text=example+'\n\n[旧\\]只改日期]: 旧.md';
+    assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,example);
+    assert.deepEqual(view.status(),state);
+    assert.throws(()=>view.getReport(),/未发布/);
+  }
+  for(const example of ['![图][只改日期]','[查看][只改日期]']){
+    body.directions[0].example=example;
+    body.judgment.text='可能担心越权。';
+    assert.equal(view.previewReport({round:1,draft:body}).canDeliver,false,example);
+    body.judgment.text+='\n\n[只改日期]: 图.svg';
+    assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,example);
+    assert.deepEqual(view.status(),state);
+    assert.throws(()=>view.getReport(),/未发布/);
+  }
+  body.directions[0].example='确认变更。';
+  body.judgment.text='[查看][旧\\]只改日期]';
+  assert.equal(view.previewReport({round:1,draft:body}).canDeliver,false);
+  body.judgment.text+='\n\n[旧\\]只改日期]: 旧.md';
+  assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/);
+  assert.deepEqual(view.status(),state);
+  body.judgment.text='可能担心越权。';
   body.directions[0].example='![图](只改日期.svg) 确认后[只改日期](目录(旧)/说明 "查看")。';
   const sent=host.publishReport({round:1,draft:body});
   assert.equal(sent.canDeliver,true);
@@ -152,7 +201,7 @@ test('相邻方括号后的链接只计可见文字，已定义的引用标签�
   const state=view.status(),body=draft();
   for(const example of [
     '[说明][查看](只改日期.svg)','[说明][查看](目录(旧)/只改日期)',
-    '[说明][查看](图 "只改日期")','[说明][查看][只改日期]',
+    '[说明][查看](图 "只改日期")',
     '[说明][![图](图.svg)](只改日期.svg)'
   ]){
     body.directions[0].example=example;
@@ -160,8 +209,13 @@ test('相邻方括号后的链接只计可见文字，已定义的引用标签�
     assert.deepEqual(view.status(),state);
     assert.throws(()=>view.getReport(),/未发布/);
   }
-  body.directions[0].example='[说明][只改日期](说明.md)';
+  body.directions[0].example='[说明][查看][只改日期]';
+  assert.equal(view.previewReport({round:1,draft:body}).canDeliver,false);
   body.tension.text='[只改日期]: 图.svg';
+  assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/);
+  assert.deepEqual(view.status(),state);
+  assert.throws(()=>view.getReport(),/未发布/);
+  body.directions[0].example='[说明][只改日期](说明.md)';
   assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/);
   assert.deepEqual(view.status(),state);
   body.tension.text='由谁确认？';
@@ -256,13 +310,15 @@ test('列表中的引用定义及续行不算正文，补正后仅交付一次',
   assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
 });
 
-test('前一引用未解析时仅后续有效链接的文字可交付，列表定义同样参与解析',async t=>{
+test('未解析的引用和有效链接文字均可见，列表定义同样参与解析',async t=>{
   const {host,view}=await fixture(t);
   host.checkpoint({...review,pins});
   const state=view.status(),body=draft();
   body.directions[0].example='确认变更。';
+  body.judgment.text='[说明][只改日期][b]';
+  body.media={text:'[其他]: b.md',refs:['1-1']};
+  checkDefinition(host,view,state,body,false);
   for(const [example,definitions] of [
-    ['[说明][只改日期][b]','[其他]: b.md'],
     ['[说明][只改日期][b]','- [只改日期]: a.md\n- [b]: b.md'],
     ['[说明][只改日期](b.md)','> 1) [只改日期]: a.md'],
     ['[说明][查看][只改日期]','+ [只改日期]: b.md'],
@@ -324,9 +380,7 @@ test('引用定义的地址和标题不能跨列表项，补正续行后仅交�
   body.directions[0].example='确认变更。';
   body.judgment.text='[说明][只改日期][b]';
   for(const text of [
-    '- [b]:\n- [只改日期]: a.md','- [b]:\n- 说明',
-    '12) [b]:\n   b.md','> 1. [b]:\r\n> 2. [只改日期]: a.md',
-    '- 外层\n  + [b]:\n  + 说明','- > [b]:\n> b.md',
+    '- [b]:\n- [只改日期]: a.md','> 1. [b]:\r\n> 2. [只改日期]: a.md',
     '12) 说明\n\n    [b]:\n13) [只改日期]: a.md\n\n[b]: b.md',
     '- [b]: b.md "标题\n- [只改日期]: a.md',
     '- [b]: b.md "标题\\\n- [只改日期]: a.md'
@@ -336,6 +390,12 @@ test('引用定义的地址和标题不能跨列表项，补正续行后仅交�
     assert.deepEqual(view.status(),state);
     assert.throws(()=>view.getReport(),/未发布/);
   }
+  for(const text of ['- [b]:\n- 说明','- 外层\n  + [b]:\n  + 说明','- > [b]:\n> b.md']){
+    body.media.text=text;
+    checkDefinition(host,view,state,body,false);
+  }
+  body.media.text='12) [b]:\n   b.md';
+  checkDefinition(host,view,state,body,true);
   body.media.text='- [a]:\n- [b]: b.md';
   assert.equal(view.previewReport({round:1,draft:body}).canDeliver,false);
   assert.deepEqual(view.status(),state);
@@ -345,6 +405,9 @@ test('引用定义的地址和标题不能跨列表项，补正续行后仅交�
     assert.deepEqual(view.status(),state);
   }
   body.judgment.text='12) [图]: 图.svg\n"只改日期"';
+  assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/);
+  assert.deepEqual(view.status(),state);
+  body.judgment.text='12) [图]: 图.svg\n\n"只改日期"';
   assert.equal(view.previewReport({round:1,draft:body}).canDeliver,false);
   assert.deepEqual(view.status(),state);
   body.judgment.text='[说明][只改日期][b]';
@@ -364,23 +427,26 @@ test('后续引用只采信隐藏区间外有地址的定义，补正后仅交�
   body.judgment.text='[说明][只改日期][b]';
   for(const text of [
     '[b]:','12)      [b]: b.md','> 12) 说明\n\n>     [b]: b.md',
-    '- [b]:\n  <!--\n  [b]: b.md\n  -->','[b]: <!--b.md-->',
+    '- [b]:\n  <!--\n  [b]: b.md\n  -->',
     '- [b]:\n  <!--\n  b.md\n  -->尾注',
-    '> 1. [b]:\r\n>    <span hidden>b.md</span>','[b]: &lt;!--b.md--&gt;',
+    '> 1. [b]:\r\n>    <span hidden>b.md</span>',
     '<!--\n[b]: b.md\n-->','&lt;!--\n[b]: b.md\n--&gt;',
     '<script>\n[b]: b.md\n</script>','<div hidden>\n[b]: b.md\n</div>',
     '![图\n[b]: b.md\n](图.svg)','[图]: 图.svg "标题\n[b]: b.md\n"',
     '[查看](图.svg "标题\n[b]: b.md\n")'
   ]){
     body.media={text,refs:['1-1']};
-    assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,text);
-    assert.deepEqual(view.status(),state);
-    assert.throws(()=>view.getReport(),/未发布/);
+    checkDefinition(host,view,state,body,false);
+  }
+  for(const text of ['[b]: <!--b.md-->','[b]: &lt;!--b.md--&gt;']){
+    body.media.text=text;
+    checkDefinition(host,view,state,body,true);
   }
   body.tension.text+='<!--';
   body.media.text='[b]: b.md\n-->';
-  assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/);
-  assert.deepEqual(view.status(),state);
+  checkDefinition(host,view,state,body,true);
+  body.tension.text='由谁确认？\n\n<!--';
+  checkDefinition(host,view,state,body,false);
   body.media.text='-->\n\n[b]: b.md';
   assert.equal(host.publishReport({round:1,draft:body}).canDeliver,true);
   assert.equal(view.getReport().canDeliver,false);
@@ -421,13 +487,10 @@ test('后续链接可引用尖括号地址，隐藏片段中的同形地址无�
     '[b]: <span> <!--b.md--> </span>','[b]: <docs>尾注','[b]: <docs> 尾注'
   ]){
     body.media={text,refs:['1-1']};
-    assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,text);
-    assert.deepEqual(view.status(),state);
-    assert.throws(()=>view.getReport(),/未发布/);
+    checkDefinition(host,view,state,body,false);
   }
   body.media.text='- [b]:\n  <docs>';
-  assert.equal(view.previewReport({round:1,draft:body}).canDeliver,false);
-  assert.deepEqual(view.status(),state);
+  checkDefinition(host,view,state,body,true);
   body.media.text='[b]: </docs>';
   assert.equal(host.publishReport({round:1,draft:body}).canDeliver,true);
   assert.equal(view.getReport().canDeliver,false);
@@ -440,9 +503,13 @@ test('定义地址中的隐藏标签按地址解析，真实隐藏容器仍隔�
   const state=view.status(),body=draft();
   body.directions[0].example='确认变更。';
   body.judgment.text='[说明][只改日期](说明.md)';
+  // 行首 style 会开启 HTML 块，写在冒号后才是此处的定义地址。
+  body.media={text:'> 1. [只改日期]:\r\n>    <style>',refs:['1-1']};
+  assert.equal(view.previewReport({round:1,draft:body}).canDeliver,false);
+  assert.deepEqual(view.status(),state);
   for(const text of [
     '[只改日期]: <template>','[只改日期]: <script> "说明"',
-    '> 1. [只改日期]:\r\n>    <style>','- [只改日期]: <span hidden>'
+    '> 1. [只改日期]: <style>','- [只改日期]: <span hidden>'
   ]){
     body.media={text,refs:['1-1']};
     assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,text);
@@ -482,9 +549,12 @@ test('表格中的定义样式不能遮蔽隐藏容器，闭合后补正仅交�
   body.judgment.text='[说明][只改日期][b]';
   body.directions[0].example='[图]: <template>';
   body.highlight.text='[b]: b.md\n</template>';
+  assert.equal(view.previewReport({round:1,draft:body}).canDeliver,false);
+  body.judgment.text='![只改日期][b]';
   assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/);
   assert.deepEqual(view.status(),state);
   assert.throws(()=>view.getReport(),/未发布/);
+  body.judgment.text='确认变更。';
   body.directions[0].example='[图]: <span hidden>\n只改日期</span> 确认后只改日期。';
   body.highlight.text='可以锁定。';
   const sent=host.publishReport({round:1,draft:body});
@@ -494,7 +564,7 @@ test('表格中的定义样式不能遮蔽隐藏容器，闭合后补正仅交�
   assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
 });
 
-test('后续引用仅采信地址和标题完整且无尾注的定义，补正后仅交付一次',async t=>{
+test('引用地址和标题按 GFM 的同一行与续行规则解析，补正后仅交付一次',async t=>{
   const {host,view}=await fixture(t);
   host.checkpoint({...review,pins});
   const state=view.status(),body=draft();
@@ -503,22 +573,20 @@ test('后续引用仅采信地址和标题完整且无尾注的定义，补正�
   for(const text of [
     '[b]: <docs> "说明" 尾注',"[b]: b.md '说明'尾注",'[b]: b.md 尾注',
     '[b]: <目录/图>尾注','[b]: <docs>"说明"','[b]: <docs> "未闭合',
-    '[b]: <docs','[b]: 目录(旧','[b]: b.md "说明\\"','[b]: b.md (说明(续)',
+    '[b]: <docs','[b]: 目录(旧','[b]: b.md "说明\\"',
     '[b]: b.md (说明) 尾注','[b]: b.md "标题\n续行" 尾注',
-    '> - [b]:\n>   <docs>\n>   "说明" 尾注','[b]: <template> "说明" 尾注'
+    '[b]: <template> "说明" 尾注'
   ]){
     body.media={text,refs:['1-1']};
-    assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,text);
-    assert.deepEqual(view.status(),state);
-    assert.throws(()=>view.getReport(),/未发布/);
+    checkDefinition(host,view,state,body,false);
   }
   for(const text of [
+    '[b]: b.md (说明(续)','> - [b]:\n>   <docs>\n>   "说明" 尾注',
     '[b]: <template>',"[b]: b.md '说明'  ",'[b]: b.md (说明)','[b]: b.md "标题\n续行"',
     '[b]: 目录(旧)/图 "带\\"引号"','[b]: <docs> (说明\\)续)'
   ]){
     body.media.text=text;
-    assert.equal(view.previewReport({round:1,draft:body}).canDeliver,false);
-    assert.deepEqual(view.status(),state);
+    checkDefinition(host,view,state,body,true);
   }
   body.media.text='> - [b]:\r\n>   <docs>\r\n>   "说明"\t';
   assert.equal(host.publishReport({round:1,draft:body}).canDeliver,true);
@@ -526,7 +594,7 @@ test('后续引用仅采信地址和标题完整且无尾注的定义，补正�
   assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
 });
 
-test('图片和链接的隐藏部分跨字段延续，闭合后的正文和引用式链接文字可见',async t=>{
+test('图片和链接不能跨表格单元格，完整地址、说明和定义仍隐藏',async t=>{
   const {host,view}=await fixture(t);
   host.checkpoint({...review,pins});
   const state=view.status(),body=draft();
@@ -536,6 +604,9 @@ test('图片和链接的隐藏部分跨字段延续，闭合后的正文和引�
   ]){
     body.directions[0].name=open;
     body.directions[0].example='只改日期'+close;
+    assert.equal(view.previewReport({round:1,draft:body}).canDeliver,false,open);
+    body.directions[0].example='确认变更。';
+    body.judgment.text=open+'只改日期'+close+'\n\n[只改日期]: 图.svg';
     assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,open);
     assert.deepEqual(view.status(),state);
     assert.throws(()=>view.getReport(),/未发布/);
@@ -552,9 +623,19 @@ test('跨字段隐藏的同源保护句不能发布，闭合后补正仍可交�
   const state=view.status();
   const body=draft();
   for(const [open,close] of [
-    ['&lt;!--','--&gt;'],['<div hidden>','</div>'],['<script>','</script>'],
-    ['<style>','</style>'],['<template>','</template>'],
-    ['&lt;!-- <div hidden> --&gt;','</div>'],['&lt;!-- <!-- --&gt;','--> --&gt;']
+    ['&lt;!--','--&gt;'],['&lt;!-- <!-- --&gt;','--> --&gt;'],
+    ['<script>','</script>'],['<style>','</style>']
+  ]){
+    body.judgment.text='可能担心越权。'+open;
+    body.highlight.text=close+pins[1].text;
+    assert.equal(view.previewReport({round:1,draft:body}).canDeliver,false,open);
+    assert.deepEqual(view.status(),state);
+  }
+  // 独立的 HTML 块可以跨段落隐藏整张表，行内未闭合的 script/style 在段落结束时关闭。
+  for(const [open,close] of [
+    ['\n\n<!--','-->'],['<div hidden>','</div>'],['\n\n<script>','</script>'],
+    ['\n\n<style>','</style>'],['<template>','</template>'],
+    ['&lt;!-- <div hidden> --&gt;','</div>']
   ]){
     body.judgment.text='可能担心越权。'+open;
     body.highlight.text=close+pins[1].text;
@@ -568,12 +649,14 @@ test('跨字段隐藏的同源保护句不能发布，闭合后补正仍可交�
   assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
 });
 
-test('隐藏区间按实际陈列顺序跨方向延续，仅闭合后的完整原句有效',()=>{
+test('表格单元格关闭嵌套隐藏容器，仅闭合后的完整原句有效',()=>{
   const body=draft();
   const [later,first]=body.directions;
   first.example+='<div hidden><span hidden>';
   later.name+='</span>';
   later.example+='</div>只改<!--省略-->日期';
+  assert.deepEqual(buildPanorama({items,draft:body,pins}).pins,pins);
+  later.example='<div hidden>'+later.example;
   assert.throws(()=>buildPanorama({items,draft:body,pins}),/1-1/);
   later.example+=pins[0].text;
   assert.deepEqual(buildPanorama({items,draft:body,pins}).pins,pins);
