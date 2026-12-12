@@ -16,8 +16,20 @@ function score(value,field){
 }
 
 const invisible=/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/u;
+const definition=/^ {0,3}((?:>[ \t]{0,3})*)\[((?:\\.|[^[\]\\])+)\]:/gm;
+function labelKey(label){
+  return label.trim().replace(/\s+/g,' ').toLowerCase();
+}
+// 地址和标题可各自另起一行，续行保留相同层数的引用块前缀。
+function definitionPart(value,start,prefix){
+  const gap=/[ \t]*(?:(?:\r\n?|\n)[ \t]*((?:>[ \t]*)*))?/y;
+  gap.lastIndex=start;
+  const [,next]=gap.exec(value);
+  if(next!==undefined&&next.split('>').length!==prefix.split('>').length)return start;
+  return gap.lastIndex;
+}
 function visibleMarkdown(value,state){
-  const opener=/!\[|\]\[|\]\(|^ {0,3}(?:> {0,3})*\[(?:\\.|[^[\]\\])+\]:/gm;
+  const opener=new RegExp(/!\[|\]\[|\]\(/.source+'|'+definition.source,'gm');
   let visible='',i=0;
   while(i<value.length){
     if(!state.link){
@@ -27,18 +39,25 @@ function visibleMarkdown(value,state){
       visible+=value.slice(i,match.index)+'\0';
       i=opener.lastIndex;
       if(match[0].endsWith(':')){
-        // 引用定义的地址和标题可各自另起一行，标题本身也可跨行。
-        const destination=/[ \t]*(?:\r?\n[ \t]*)?(?:<(?:\\.|[^>\\\r\n])*>|\S*)/y;
-        const title=/[ \t]*(?:\r?\n[ \t]*)?(["'(])|.*/y;
-        destination.lastIndex=i;
+        const destination=/<(?:\\.|[^>\\\r\n])*>|\S*/y;
+        destination.lastIndex=definitionPart(value,i,match[1]);
         destination.exec(value);
-        title.lastIndex=destination.lastIndex;
-        const [,quote]=title.exec(value);
-        i=title.lastIndex;
-        if(quote)state.link={close:quote==='('?')':quote,depth:1};
+        i=destination.lastIndex;
+        const title=definitionPart(value,i,match[1]),quote=value[title];
+        if(quote==='"'||quote==="'"||quote==='('){
+          i=title+1;
+          state.link={close:quote==='('?')':quote,depth:1};
+        }
       }else{
-        const [prefix,open]=match[0];
-        state.link={image:prefix==='!',open,close:open==='('?')':']',depth:1};
+        const open=match[0][1];
+        // [说明][文字](地址) 中，未定义的第二对方括号是行内链接的可见文字。
+        if(match[0]===']['){
+          const adjacent=/((?:\\.|[^[\]\\])*)\]\(/y;
+          adjacent.lastIndex=i;
+          const label=adjacent.exec(value);
+          if(label&&!state.labels?.has(labelKey(label[1])))continue;
+        }
+        state.link={open,close:open==='('?')':']',depth:1};
       }
       continue;
     }
@@ -52,8 +71,8 @@ function visibleMarkdown(value,state){
     else if(c===link.open)link.depth++;
     else if(c===link.close&&--link.depth===0){
       state.link=null;
-      // 图片说明结束的 ] 同时引出地址或引用标签。
-      if(link.image&&(value[i]==='('||value[i]==='['))i--;
+      // 图片说明或引用标签结束的 ] 也可能引出下一个地址或标签。
+      if(link.open==='['&&(value[i]==='('||value[i]==='['))i--;
     }
   }
   return visible;
@@ -150,7 +169,13 @@ function inline(value){
 }
 function render({title,coverage,judgment,directions,highlight,tension,media,unfinished,pins}){
   const missing=new Map(pins.map(({tag,text})=>[tag,text]));
-  const state={containers:[]};
+  const state={containers:[],labels:new Set()};
+  // 引用定义可出现在使用位置之后，只有独立成段的字段能定义标签。
+  if(missing.size){
+    for(const claim of [judgment,highlight,tension,media]){
+      if(claim)for(const match of claim.text.matchAll(definition))state.labels.add(labelKey(match[2]));
+    }
+  }
   // 按陈列顺序跟踪跨字段隐藏区间，逐字匹配表格转义前的原文。
   function show(value,refs=[]){
     if(!missing.size)return value;
