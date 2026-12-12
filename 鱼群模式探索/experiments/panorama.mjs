@@ -16,7 +16,41 @@ function score(value,field){
 }
 
 const invisible=/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/u;
-const definition=/^ {0,3}((?:>[ \t]{0,3}|(?:[-+*]|\d{1,9}[.)])[ \t]+)*)\[((?:\\.|[^[\]\\])+)\]:/gm;
+// 列表续行须达到该项的内容列，引用块则逐层重写 >。容器内仍允许至多三个前导空格。
+function definitionAt(value,start,containers){
+  const prefix=/[ \t]*(?:>[ \t]*|(?:[-+*]|\d{1,9}[.)])[ \t]+)*/y;
+  prefix.lastIndex=start;
+  const raw=prefix.exec(value)[0];
+  let rest='',depth=0;
+  for(const c of raw)rest+=c==='\t'?' '.repeat(4-rest.length%4):c;
+  while(true){
+    const indent=containers[depth];
+    if(indent&&indent!=='>'&&rest.startsWith(indent)){
+      rest=rest.slice(indent.length);
+      depth++;
+      continue;
+    }
+    // 标记后超过四格时只有首格属于列表，其余缩进属于代码。
+    const marker=/^ {0,3}(> ?|(?:[-+*]|\d{1,9}[.)])(?: {1,4}(?! )| ))/.exec(rest);
+    if(!marker)break;
+    const quote=marker[1].startsWith('>');
+    if(!quote||indent!=='>')containers.length=depth;
+    containers[depth++]=quote?'>':' '.repeat(marker[0].length);
+    rest=rest.slice(marker[0].length);
+  }
+  if(!value[prefix.lastIndex]||/[\r\n\u2028\u2029]/.test(value[prefix.lastIndex])){
+    // 空行保留列表缩进，但没有续写的引用块及其内层列表到此结束。
+    const closed=containers.indexOf('>',depth);
+    if(closed!==-1)containers.length=closed;
+    return;
+  }
+  containers.length=depth;
+  if(!/^ {0,3}$/.test(rest))return;
+  const label=/\[((?:\\.|[^[\]\\])+)\]:/y;
+  label.lastIndex=prefix.lastIndex;
+  const match=label.exec(value);
+  if(match)return {prefix:raw,label:match[1],end:label.lastIndex};
+}
 function labelKey(label){
   return label.trim().replace(/\s+/g,' ').toLowerCase();
 }
@@ -42,27 +76,36 @@ function definitionPart(value,start,prefix){
   if(next!==undefined&&next.split('>').length!==prefix.split('>').length)return start;
   return gap.lastIndex;
 }
-function visibleMarkdown(value,state){
-  const opener=new RegExp(/!\[|\]\[|\]\(/.source+'|'+definition.source,'gm');
+function visibleMarkdown(value,state,definitions){
+  const opener=/!\[|\]\[|\]\(|\r\n?|[\n\u2028\u2029]/g;
+  const containers=[];
   let visible='',i=0;
   while(i<value.length){
     if(!state.link){
-      opener.lastIndex=i;
-      const match=opener.exec(value);
-      if(!match)return visible+value.slice(i);
-      visible+=value.slice(i,match.index)+'\0';
-      i=opener.lastIndex;
-      if(match[0].endsWith(':')){
+      const def=(i===0||/[\r\n\u2028\u2029]/.test(value[i-1]))&&definitionAt(value,i,containers);
+      if(def){
+        visible+='\0';
         const destination=/<(?:\\.|[^>\\\r\n])*>|\S*/y;
-        destination.lastIndex=definitionPart(value,i,match[1]);
-        destination.exec(value);
+        destination.lastIndex=definitionPart(value,def.end,def.prefix);
+        const [target]=destination.exec(value);
+        if(target)definitions?.add(labelKey(def.label));
         i=destination.lastIndex;
-        const title=definitionPart(value,i,match[1]),quote=value[title];
+        const title=definitionPart(value,i,def.prefix),quote=value[title];
         if(quote==='"'||quote==="'"||quote==='('){
           i=title+1;
           state.link={close:quote==='('?')':quote,depth:1};
         }
       }else{
+        opener.lastIndex=i;
+        const match=opener.exec(value);
+        if(!match)return visible+value.slice(i);
+        visible+=value.slice(i,match.index);
+        i=opener.lastIndex;
+        if(/^\s/.test(match[0])){
+          visible+=match[0];
+          continue;
+        }
+        visible+='\0';
         const open=match[0][1];
         if(match[0]===']['){
           const ref=reference(value,i-1,state.labels);
@@ -96,7 +139,7 @@ function visibleMarkdown(value,state){
   return visible;
 }
 // 用保护句中禁止的字符隔开隐藏片段，避免两侧拼成一句。
-function visibleText(value,state={containers:[]}){
+function visibleText(value,state={containers:[]},definitions){
   const markup=/<!--|&lt;!--|--&gt;|<(\/?)([a-z][\w-]*)(?:\s[^>]*)?\/?>/gi;
   let visible='',start=0;
   while(start<value.length){
@@ -130,7 +173,7 @@ function visibleText(value,state={containers:[]}){
     else if(tag==='template'||tag===state.containers.at(-1)||/\shidden(?=[\s=>])/i.test(token))
       state.containers.push(tag);
   }
-  return visibleMarkdown(visible,state);
+  return visibleMarkdown(visible,state,definitions);
 }
 export function validatePins(pins,tags,previous=[]){
   if(!Array.isArray(pins))throw new Error('pins 须为数组');
@@ -187,32 +230,33 @@ function inline(value){
 }
 function render({title,coverage,judgment,directions,highlight,tension,media,unfinished,pins}){
   const missing=new Map(pins.map(({tag,text})=>[tag,text]));
-  const state={containers:[],labels:new Set()};
-  // 引用定义可出现在使用位置之后，只有独立成段的字段能定义标签。
-  if(missing.size){
-    for(const claim of [judgment,highlight,tension,media]){
-      if(claim)for(const match of claim.text.matchAll(definition))state.labels.add(labelKey(match[2]));
-    }
-  }
-  // 按陈列顺序跟踪跨字段隐藏区间，逐字匹配表格转义前的原文。
-  function show(value,refs=[]){
-    if(!missing.size)return value;
-    const visible=visibleText(value,state);
-    for(const tag of refs){
-      if(missing.has(tag)&&visible.includes(missing.get(tag)))missing.delete(tag);
+  const labels=new Set(),scan={containers:[]},checks=[];
+  // 两遍均按陈列顺序跟踪跨字段隐藏区间。先从独立段落收集定义，再解析前向引用。
+  function show(value,refs=[],paragraph=false){
+    if(missing.size){
+      visibleText(value,scan,paragraph?labels:undefined);
+      checks.push({value,refs});
     }
     return value;
   }
   const blocks=[
     `### ${inline(show(title))} · ${coverage.total} 份探索，${directions.length} 种方向`,
-    '**主控判断**',show(judgment.text,judgment.refs),
+    '**主控判断**',show(judgment.text,judgment.refs,true),
     ['| 方向 | 具体体验 | 原稿数 |','|---|---|---:|',
       ...directions.map(d=>`| ${inline(show(d.name))} | ${inline(show(d.example,d.refs))} | ${d.refs.length} |`)].join('\n'),
-    '**最值得注意的发现**',show(highlight.text,highlight.refs),
-    '**仍未确定的分歧**',show(tension.text,tension.refs)
+    '**最值得注意的发现**',show(highlight.text,highlight.refs,true),
+    '**仍未确定的分歧**',show(tension.text,tension.refs,true)
   ];
+  if(media)blocks.push(show(media.text,[],true));
+  const state={containers:[],labels};
+  for(const {value,refs} of checks){
+    if(!missing.size)break;
+    const visible=visibleText(value,state);
+    for(const tag of refs){
+      if(missing.has(tag)&&visible.includes(missing.get(tag)))missing.delete(tag);
+    }
+  }
   if(missing.size)throw new Error('报告缺少同源可见保护句 '+[...missing.keys()].join('、'));
-  if(media)blocks.push(media.text);
   if(unfinished.length)blocks.push(`另有 ${unfinished.length} 位作者未完成。`);
   return blocks.join('\n\n');
 }
