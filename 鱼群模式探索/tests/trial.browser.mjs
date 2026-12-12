@@ -57,5 +57,11 @@ test('试用入口与真实操作检查联调，改口时不打断上轮操作',
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   await page.click('#new');
   await page.waitForSelector('#prompt:visible');
+  fleet.guide.run=async()=>{throw new Error('模拟主控故障')};
+  await page.fill('#prompt','追问不可用时可以只试作品');
+  await page.click('#start-form button');
+  await page.getByText('这轮没能提出追问，你可以直接补充想法。',{exact:true}).first().waitFor();
+  await frame.getByText('看证据').waitFor();
+  assert.match(await page.locator('#notice').innerText(),/没能提出追问/);
   assert.deepEqual(errors,[]);
 });

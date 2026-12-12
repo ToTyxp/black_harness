@@ -75,13 +75,15 @@ export function projectState(state, event) {
   if (!isCurrent(state,event) || state.status !== 'running') return state;
   switch (type) {
     case 'question.asked': return { ...state, question:data.text };
+    case 'question.failed': return { ...state, message:'这轮没能提出追问，你可以直接补充想法。' };
+    case 'grouping.failed': return { ...state, message:state.message+' 这轮未完成相似性判断，全部可用版本都已保留。' };
     case 'prototype.ready': return { ...state, items:[...state.items, data.item] };
     case 'prototypes.grouped': {
       const items = state.items.map(item => item.round === round && data.groups[item.id]
         ? {...item, group:data.groups[item.id]} : item);
       return { ...state, items };
     }
-    case 'round.completed': return { ...state, status:'done', message:data.message };
+    case 'round.completed': return { ...state, status:'done', message:data.message || state.message };
     case 'exploration.stopped': return { ...state, status:'stopped', message:data.message };
     default: return state;
   }

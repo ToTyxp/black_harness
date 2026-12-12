@@ -44,10 +44,9 @@ function mount() {
     $('#stop').disabled = pending || !online
     prompt.readOnly = reply.readOnly = pending
     const notice = $('#notice')
-    const noNewDraft = !drafting && state?.status === 'done' && state.items.length &&
-      !state.items.some(item => item.round === state.round)
+    const showNotice = !drafting && state?.status !== 'stopped' && state?.items.length
     notice.textContent = lastError || (!online ? '正在连接试用间…' :
-      noNewDraft ? state.message || '这一轮没能生成新稿，仍可试用之前的版本。' : '')
+      showNotice ? state.message : '')
     notice.hidden = !notice.textContent
   }
 

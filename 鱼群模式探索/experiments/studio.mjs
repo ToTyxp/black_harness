@@ -64,7 +64,8 @@ export function createStudio({bus,fleet,probe,dir,policy,onChange=()=>{}}){
   async function question(round){
     try{
       const text=(await round.request(fleet.guide,'question',askPrompt(round.context))).trim();
-      if(text && !round.signal.aborted) emit(round,'guide','question.asked',{text});
+      if(!text) throw new Error('追问为空');
+      if(!round.signal.aborted) emit(round,'guide','question.asked',{text});
     }catch(err){
       if(!round.signal.aborted) emit(round,'guide','question.failed',{reason:noteOf(err)});
     }

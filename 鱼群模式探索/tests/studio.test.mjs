@@ -93,10 +93,20 @@ test('故障作品不进入页面，主控故障不影响接收有效稿件',asy
   await lab.settle();
   assert.equal(lab.state().items.length,1);
   assert.ok(events().some(e=>e.type==='question.failed'));
+  assert.match(lab.state().message,/没能提出追问/);
   assert.ok(events().some(e=>e.type==='prototype.failed'));
   const empty=fixture({inspect:fail}).lab;
   empty.submit(start);
   await empty.settle();
   assert.equal(empty.state().items.length,0);
   assert.match(empty.state().message,/没有可操作/);
+});
+test('无效归组给出可见说明，下一轮清空',async()=>{
+  const {lab}=fixture({other:prompt=>prompt.includes('不写代码')?proposal:work,groups:async()=>'[[0,10]]'});
+  lab.submit(start);
+  await lab.settle();
+  assert.match(lab.state().message,/未完成相似性/);
+  assert.equal(lab.state().items.length,2);
+  assert.equal(lab.submit(start).message,'');
+  await lab.close();
 });
