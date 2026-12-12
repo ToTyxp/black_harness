@@ -28,6 +28,7 @@ from .policy import (
     touches_protected_globs, touches_review_archive, touches_worktree_root,
 )
 from .shell_guard import ShellCommand, git_invocation, split_commands
+from .relay import relay_verdict
 
 
 _MOVE_TOOLS = frozenset({"move_file", "rename_file", "move_directory", "rename_directory"})
@@ -509,6 +510,8 @@ def _branch_tool_write_denial(
 
 def evaluate_host_tool(req: HostToolRequest, *, branch_binding: BranchBindingLookup | None = None) -> GuardVerdict:
     identity = authenticate(req)
+    if req.last_user_input.lstrip().startswith('{"bbx_relay"'):
+        return relay_verdict(req, identity, branch_binding)
     coordinator = identity.kind == "coordinator"
     lock = identity.lock
     lead = lock is not None
