@@ -14,6 +14,23 @@ from vocab import BbxError
 
 
 class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
+    def test_codex_manager_survives_readonly_export_and_detects_incomplete_release(self):
+        self._use_local_snapshot()
+        repo = self.tmp / "scoped"
+        self.init_repo(repo)
+        binary = self.snap_a / "bbx-runtime/bin/bbx-codex-mode"
+        env = self._env({"BBX_RELEASES_DIR": str(self.releases_dir)})
+        for action, expected in (("enable", True), ("status", True), ("disable", False)):
+            result = subprocess.run([binary, action, repo], env=env, cwd=repo, text=True,
+                                    capture_output=True, check=True, timeout=15)
+            self.assertEqual(json.loads(result.stdout)["enabled"], expected)
+        prompt = self.snap_a / "bbx-conductor/prompts/CODEX.md"
+        prompt.parent.chmod(0o755)
+        prompt.unlink()
+        prompt.parent.chmod(0o555)
+        with self.assertRaisesRegex(ValueError, "Missing Codex release file"):
+            validate_release_snapshot(self.snap_a)
+
     def _run_publisher(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [

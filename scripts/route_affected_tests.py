@@ -55,7 +55,7 @@ CORE_ASSEMBLY = (
     "test_assembly_batch_smoke", "test_assembly_blocked_recovery", "test_assembly_branch_delivery",
     "test_assembly_branch_protection", "test_assembly_branch_review", "test_assembly_handoff",
     "test_assembly_hooks_and_observer", "test_assembly_observer_ledger", "test_bbx_mcp",
-    "test_codex_confirmation", "test_lead", "test_codex_hook",
+    "test_codex_confirmation", "test_lead", "test_codex_hook", "test_codex_mode_install",
 )
 # Each entry lists contract and assembly consumers, including indirect consumers.
 BOX_TESTS = {

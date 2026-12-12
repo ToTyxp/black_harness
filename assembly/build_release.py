@@ -238,6 +238,11 @@ def build_release_snapshot(
                 bin_bbx.write_text(CLI_WRAPPER, encoding="utf-8")
                 bin_mcp = rt_dir / "bin" / "bbx-mcp"
                 bin_mcp.write_text(MCP_WRAPPER, encoding="utf-8")
+                manager = src_root / "scripts" / "codex-mode.py"
+                if manager.is_file():
+                    installed = rt_dir / "bin" / "bbx-codex-mode"
+                    shutil.copyfile(manager, installed)
+                    executables.add(installed.resolve())
                 hook_entry = rt_dir / "runtime" / "runtime_hook.py"
                 hook_entry.write_text(HOOK_WRAPPER, encoding="utf-8")
 
@@ -304,6 +309,12 @@ def validate_release_snapshot(release_dir: Path) -> None:
     for relative in ("bbx-runtime/mcp_config.json", "bbx-runtime/assembly/bbx_mcp.py"):
         if not (root / relative).is_file():
             raise ValueError(f"Missing release file: {relative}")
+    if (root / "bbx-runtime/bin/bbx-codex-mode").is_file():
+        for relative in ("bbx-runtime/assembly/codex_hook.py", "bbx-runtime/assembly/codex_project.py",
+                         "bbx-runtime/assembly/confirmation.py", "bbx-runtime/boxes/agy_relay/__init__.py",
+                         "bbx-conductor/agents/bbx-relay.md", "bbx-conductor/prompts/CODEX.md"):
+            if not (root / relative).is_file():
+                raise ValueError(f"Missing Codex release file: {relative}")
 
     expected_execs = (
         "bbx-runtime/bin/bbx",

@@ -8,13 +8,27 @@ BBX V10 采用 **「顶层总装 `assembly/` + 契约接缝 `contracts/` + 隔�
 - **`bbx-conductor`（0 行 Python 纯编排规则包）**：独立导出主控宪章、派工手册、`bbx-squad-lead` 按需恢复专家、`/bbx-plan-max` 只读核验技能及审查指令模板；首锚点采用宿主原生计划 `Proceed`，尾锚点由底座钩子对 `merge-main` 返回 `force_ask` 强制人工逐次确认，可在宿主插件面板直接开关。
 - **`bbx-observer`（纯只读观测侧车）**：仅通过无副作用的 `bbx status --pool` 与只读账本查询展示实时吞吐率、缓存命中率、活跃工兵与工作区批次/合流/事件列表；本体零后台常驻守护任务，事后治理与架构蓝图由仓外独立工具消费事实账本完成。
 
+## 在 Codex 项目中启用 BBX
+
+AGY 保留原来的用法。macOS 本地 Codex 项目可选择让 Codex 负责计划、登记分支、派遣 AGY 队长、验收与交付。每个分支由一个 AGY 通信会话联系原生队长，队长继续用 Codex 工兵和独立审查。先确保 AGY 已登录并启用同一快照的两个插件，Codex 工兵环境可用。
+
+```bash
+~/.gemini/config/plugins/bbx-runtime/bin/bbx-codex-mode enable /path/to/repo
+~/.gemini/config/plugins/bbx-runtime/bin/bbx-codex-mode status /path/to/repo
+~/.gemini/config/plugins/bbx-runtime/bin/bbx-codex-mode disable /path/to/repo
+```
+
+启用命令只合并指定主工作树的本地钩子配置（由启用命令在项目的 .codex 目录生成 hooks.json）。在该项目用 Codex 的 `/hooks` 检查并信任 SessionStart 和 PreToolUse，再打开新会话。`status` 只报告本地注册和快照文件，信任状态由宿主掌握。停用或回退至不含主控钩子的快照前先运行 `disable`。源码入口为 `python3 -B scripts/codex-mode.py`，参数相同。
+
+详见 [Codex 主控规程](boxes/conductor/prompts/CODEX.md) 和 [派工手册](boxes/conductor/rules/WORKFLOWS.md)。`bbx branch --coordinator codex` 绑定实例，`bbx lead` 启动或续接队长。验收以运行时的新审查和 Git 实证为准，树干合入 main 需要在本机弹窗确认。
+
 ## 目录速查
 
 - [AGENTS.md](AGENTS.md)：常驻四层工程军规、跨盒导入红线与门禁命令
 - [docs/philosophy.md](docs/philosophy.md) · [docs/architecture.md](docs/architecture.md)：立项克制设计哲学、全局数据流、黑盒职责边界表与安全红线
 - [.agents/notes/](.agents/notes/) · [docs/postmortem/](docs/postmortem/)：演进决策账本与逃逸事故复盘
-- `vocab/` · `contracts/`：跨盒强类型 ID、布局纯值常量、领域异常 `BbxError` 及五份能力与账本契约 IR
-- `boxes/`：物理隔离黑盒实现群（`boxes/security_guard`、`boxes/worktree_occ`、`boxes/codex_runner`、`boxes/fact_ledger`、`boxes/conductor`、`boxes/observer_ui`）
+- `vocab/` · `contracts/`：跨盒强类型 ID、布局纯值常量、领域异常 `BbxError`、能力与账本契约
+- `boxes/`：物理隔离黑盒实现群（`boxes/security_guard`、`boxes/worktree_occ`、`boxes/agy_relay`、`boxes/codex_runner`、`boxes/fact_ledger`、`boxes/conductor`、`boxes/observer_ui`）
 - `assembly/` · `scripts/`：主流程总装根 [bbx_cli.py](assembly/bbx_cli.py)、MCP 桥 [bbx_mcp.py](assembly/bbx_mcp.py)、分槽钩子 [runtime_hook.py](assembly/runtime_hook.py)、快照构建器 [build_release.py](assembly/build_release.py)、原子切流脚本 [publish-release.sh](scripts/publish-release.sh) 与静态围栏 `scripts/checks/`
 - `tests/`：第 1 级单盒契约考卷 `tests/contracts/` 与第 2 级只读快照总装冒烟测试 `tests/assembly/`
 

@@ -1,0 +1,156 @@
+"""Black-box tests for project-local Codex hook installation."""
+
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+from assembly.codex_project import is_enabled
+from tests.assembly.fixtures import git, init_repo
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts/codex-mode.py"
+
+
+class CodexModeInstallTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.repo = self.root / "使用 BBX's repo"
+        init_repo(self.repo)
+        self.hooks = self.repo / ".codex/hooks.json"
+        self.exclude = self.repo / ".git/info/exclude"
+        self.releases = self.root / "test releases"
+        self.current = self.releases / "current"
+        snap = self.releases / "example"
+        self.entry = snap / "bbx-runtime/assembly/codex_hook.py"
+        prompt = snap / "bbx-conductor/prompts/CODEX.md"
+        for path in self.entry, prompt:
+            path.parent.mkdir(parents=True)
+            path.write_text("# fixture\n")
+            path.chmod(0o444)
+        self.current.symlink_to(snap)
+
+    def run_mode(self, action, *, repo=None, error=None):
+        proc = subprocess.run(
+            [sys.executable, "-B", SCRIPT, action, repo or self.repo],
+            capture_output=True, text=True, timeout=10,
+            env={**os.environ, "BBX_RELEASES_DIR": str(self.releases), "HOME": str(self.root)},
+        )
+        if error:
+            self.assertEqual(proc.returncode, 1, proc.stdout)
+            self.assertIn(error, json.loads(proc.stderr)["error"])
+            return
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_clean_checkout_uses_current_and_unwinds_without_touching_trust(self):
+        self.exclude.parent.mkdir(exist_ok=True)
+        original = b"# original comment without a newline"
+        self.exclude.write_bytes(original)
+        self.assertFalse(self.run_mode("status")["enabled"])
+        self.assertFalse(self.hooks.parent.exists())
+        self.assertFalse(is_enabled(self.repo, self.current))
+        enabled = self.run_mode("enable")
+        self.assertTrue(enabled["changed"])
+        self.assertTrue(is_enabled(self.repo, self.current))
+        self.assertFalse(is_enabled(self.repo, self.current.resolve()))
+        other = self.root / "other"
+        init_repo(other)
+        (other / ".codex").mkdir()
+        (other / ".codex/hooks.json").write_bytes(self.hooks.read_bytes())
+        self.assertFalse(is_enabled(other, self.current))
+        self.assertIn("/hooks", enabled["trust"])
+        installed = self.hooks.read_bytes()
+        hooks = json.loads(installed)["hooks"]
+        self.assertEqual(set(hooks), {"SessionStart", "PreToolUse"})
+        for event, rows in hooks.items():
+            group, = rows
+            item, = group["hooks"]
+            self.assertEqual(shlex.split(item["command"]), [
+                "python3", "-B", str(self.current / "bbx-runtime/assembly/codex_hook.py"),
+                "--event", event, "--repo", str(self.repo),
+            ])
+        for source in ("startup", "resume", "clear", "compact", "fork"):
+            self.assertRegex(source, hooks["SessionStart"][0]["matcher"])
+        self.assertNotIn("matcher", hooks["PreToolUse"][0])
+        self.assertFalse(self.run_mode("enable")["changed"])
+        self.assertEqual(self.hooks.read_bytes(), installed)
+        self.assertEqual(git(self.repo, "status", "--porcelain").stdout, "")
+        self.assertFalse((self.root / ".codex").exists())
+        self.assertFalse((self.repo / ".codex/config.toml").exists())
+        self.current.unlink()
+        self.assertFalse(self.run_mode("status")["release_ready"])
+        self.assertFalse(self.run_mode("disable")["enabled"])
+        self.assertFalse(self.run_mode("disable")["changed"])
+        self.assertFalse(self.hooks.exists())
+        self.assertEqual(self.exclude.read_bytes(), original)
+
+    def test_existing_configuration_and_later_additions_survive(self):
+        self.hooks.parent.mkdir()
+        group = {"matcher": "Bash", "hooks": [{"type": "command", "command": "true"}]}
+        original = {"description": "mine", "hooks": {"PreToolUse": [group]}}
+        self.hooks.write_text(json.dumps(original))
+        self.run_mode("enable")
+        obj = json.loads(self.hooks.read_bytes())
+        self.assertEqual(obj["hooks"]["PreToolUse"][0], group)
+        obj["hooks"]["Stop"] = [group]
+        self.hooks.write_text(json.dumps(obj))
+        self.run_mode("disable")
+        original["hooks"]["Stop"] = [group]
+        self.assertEqual(json.loads(self.hooks.read_bytes()), original)
+        self.assertFalse(self.exclude.exists())
+
+    def test_ambiguous_configuration_and_tracked_file_are_untouched(self):
+        self.hooks.parent.mkdir()
+        for bad, message in (("broken", "Expecting"), ('{"hooks":1}', "Invalid"),
+                             ('{"hooks":{},"hooks":{}}', "Duplicate")):
+            self.hooks.write_text(bad)
+            self.run_mode("enable", error=message)
+            self.assertEqual(self.hooks.read_text(), bad)
+        self.hooks.write_text("{}")
+        git(self.repo, "add", "-f", ".codex/hooks.json")
+        self.run_mode("enable", error="tracked")
+        self.assertEqual(self.hooks.read_text(), "{}")
+        self.assertFalse(self.exclude.exists())
+
+    def test_conflicting_hook_is_never_removed_or_duplicated(self):
+        self.run_mode("enable")
+        obj = json.loads(self.hooks.read_bytes())
+        obj["hooks"]["PreToolUse"][0]["matcher"] = "unexpected"
+        changed = json.dumps(obj)
+        self.hooks.write_text(changed)
+        self.assertFalse(is_enabled(self.repo, self.current))
+        for action in "enable", "disable":
+            self.run_mode(action, error="Conflicting")
+            self.assertEqual(self.hooks.read_text(), changed)
+
+    def test_missing_release_bad_target_and_ignore_conflict(self):
+        self.entry.chmod(0o644)
+        self.run_mode("enable", error="read-only")
+        self.entry.chmod(0o444)
+        self.hooks.parent.mkdir()
+        self.run_mode("enable", repo=self.hooks.parent, error="primary")
+        self.hooks.symlink_to(self.root / "user-config")
+        self.run_mode("enable", error="symlink")
+        self.hooks.unlink()
+        (self.repo / ".gitignore").write_text("!/.codex/hooks.json\n")
+        self.run_mode("enable", error="expose")
+        self.assertFalse(self.hooks.exists())
+        self.assertFalse(self.exclude.exists())
+
+    def test_missing_guard_is_rejected_and_empty_original_exclude_is_restored(self):
+        self.exclude.parent.mkdir(exist_ok=True)
+        self.exclude.write_bytes(b"")
+        self.run_mode("enable")
+        before = self.hooks.read_bytes()
+        obj = json.loads(before)
+        del obj["hooks"]["PreToolUse"]
+        self.hooks.write_text(json.dumps(obj))
+        self.assertFalse(is_enabled(self.repo, self.current))
+        self.run_mode("enable", error="Incomplete")
+        self.hooks.write_bytes(before)
+        self.run_mode("disable")
+        self.assertEqual(self.exclude.read_bytes(), b"")
