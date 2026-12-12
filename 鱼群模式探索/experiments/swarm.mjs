@@ -11,10 +11,12 @@ import {settings} from './settings.mjs';
 // Keep the Unix socket address short even when the host invokes an absolute script path.
 process.chdir(fileURLToPath(new URL('../',import.meta.url)));
 
-const usage=`swarm warm
+const usage=`swarm show '原话'
+swarm warm
+swarm show-from SESSION '原话'
 swarm start '原话'
 swarm begin SESSION '原话'
-swarm feedback SESSION ROUND '反馈' [1-1 1-2 ...] [--answer-to '宿主刚才的问题']
+swarm feedback SESSION ROUND '反馈' [1-1 1-2 ...] [--as=sample|--as=prototype]
 swarm wait SESSION CURSOR
 swarm status SESSION [ROUND]
 swarm stop SESSION ROUND
@@ -52,19 +54,20 @@ function content(value){
   return text;
 }
 async function execute([op,sid,value,...rest]){
-  if(op==='start'||op==='warm'){
+  if(op==='start'||op==='show'||op==='warm'){
     if(value!==undefined || (op==='warm'&&sid!==undefined))throw new Error(usage);
     const id=randomBytes(6).toString('hex');
-    return launch(id,op==='start'?{op,text:content(sid)}:{op});
+    return launch(id,op==='warm'?{op}:{op:'start',mode:op==='show'?'sample':'prototype',text:content(sid)});
   }
   if(!sid)throw new Error(usage);
   if(op==='reopen')return launch(sid,{op:'status'});
-  if(op==='begin')return query(sid,{op:'start',text:content(value)});
+  if(op==='begin'||op==='show-from')return query(sid,{op:'start',mode:op==='begin'?'prototype':'sample',text:content(value)});
   if(op==='feedback'){
     const [message,...refs]=rest;
     let answerTo;
+    const mode=refs.at(-1)?.startsWith('--as=')?refs.pop().substring(5):undefined;
     if(refs.at(-2)==='--answer-to'){answerTo=refs.pop();refs.pop()}
-    return query(sid,{op,round:Number(value),text:content(message),refs,answerTo});
+    return query(sid,{op,round:Number(value),text:content(message),refs,answerTo,mode});
   }
   if(op==='wait')return waitReceipt(pathFor(sid),Number(value));
   if(op==='status')return readReceipt(pathFor(sid),value===undefined?undefined:Number(value));

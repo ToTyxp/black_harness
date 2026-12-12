@@ -1,7 +1,7 @@
 import {serveControl} from './control.mjs';
 import {settings} from './settings.mjs';
 import {openFleet} from './fleet.mjs';
-import {openProbe} from './probe.mjs';
+const openProbe=async(policy)=>(await import('./probe.mjs')).openProbe(policy);
 import {createSession} from './session.mjs';
 
 process.once('message',async({session,command})=>{

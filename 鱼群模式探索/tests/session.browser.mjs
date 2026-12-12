@@ -76,3 +76,46 @@ test('外部命令拒绝无效会话和缺少轮次的反馈',async()=>{
   await assert.rejects(cli('status','../bad'),/会话标识/);
   await assert.rejects(cli('start',''),/请输入/);
 });
+test('非软件题不启动浏览器，跨形式改口和重挂保留原样品',async t=>{
+  const session=randomBytes(6).toString('hex'),dir=pathFor(session);
+  mkdirSync(dir,{recursive:true,mode:0o700});
+  let browsers=0;
+  const requests=[];
+  const policy={...settings,schools:['agy'],direct:1};
+  const openFleet=()=>({
+    schools:[{async run(prompt){
+      requests.push(prompt);
+      const text=prompt.includes('产品发明者')
+        ?'剧场|重演|点开|重来\n<html><button data-try onclick="this.textContent=\'重来\'">开始</button></html>'
+        :'剧场|重演|听觉场景|一夜两次抵达\n夜班车进站，乘客走进雨里。第二遍钟声响起，乘客留在了车上。\n拍谱：咚·哒·';
+      return {text};
+    }}],close:async()=>{}
+  });
+  const server=await serveControl(session,()=>createSession({
+    dir,session,policy,openFleet,openProbe:async p=>{browsers++;return openProbe(p)}
+  }));
+  t.after(server.shutdown);
+  async function done(snapshot){
+    while(snapshot.status==='running')snapshot=await cli('wait',session,String(snapshot.cursor));
+    return snapshot;
+  }
+  const draft=await done(await cli('show-from',session,'我想听一场没有对白的重逢'));
+  assert.equal(browsers,0);
+  assert.equal(draft.mode,'sample');
+  const [s]=draft.items;
+  assert.ok(s.sample.includes('乘客'));
+  assert.equal(s.url,undefined);
+  assert.ok(readFileSync(s.audio).length>44);
+  const clicked=await done(await cli('feedback',session,'1','让我按一下重演','1-1','--as=prototype'));
+  assert.ok(requests[1].includes(s.sample));
+  assert.equal(browsers,1);
+  assert.equal((await fetch(clicked.items[0].url)).status,200);
+  const third=await done(await cli('feedback',session,'2','还是看场景','2-1','--as=sample'));
+  assert.equal(third.mode,'sample');
+  assert.ok(requests[2].includes('data-try'));
+  await cli('close',session);
+  const restored=await cli('reopen',session);
+  t.after(async()=>{await cli('close',session)});
+  assert.equal(restored.items[0].sample,third.items[0].sample);
+  assert.equal((await cli('status',session,'1')).items[0].audio,s.audio);
+});
