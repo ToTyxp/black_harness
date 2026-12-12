@@ -1,0 +1,36 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright-core';
+import { settings } from '../experiments/settings.mjs';
+
+test('留档的三份作品可离线试用，切换选择会显示不同后果',async t=>{
+  const browser=await chromium.launch({channel:settings.chrome,headless:true,chromiumSandbox:true});
+  t.after(()=>browser.close());
+  const page=await browser.newPage({offline:true,viewport:{width:390,height:790}});
+  page.setDefaultTimeout(settings.probeMs);
+  const errors=[];
+  page.on('pageerror',err=>errors.push(err.message));
+  const open=name=>page.goto(new URL('../docs/iterations/samples/'+name+'.html',import.meta.url).href);
+  const content=()=>page.locator('body').innerText();
+  await open('release');
+  const start=await content();
+  await page.click('[data-try]');
+  await page.getByText('回滚并兼容字段').click();
+  const rollback=await content();
+  await page.getByText('强行切全量').click();
+  assert.notEqual(await content(),rollback);
+  await page.getByText('恢复初始').click();
+  assert.equal(await content(),start);
+  await open('price');
+  const initial=await content();
+  await page.getByText('按时发布',{exact:true}).click();
+  const go=await content();
+  await page.getByText('暂缓发布',{exact:true}).click();
+  assert.notEqual(go,await content());
+  await page.getByText('恢复未选择').click();
+  assert.equal(await content(),initial);
+  await open('invite');
+  await page.click('[data-try]');
+  assert.match(await content(),/试用邀请/);
+  assert.deepEqual(errors,[]);
+});
