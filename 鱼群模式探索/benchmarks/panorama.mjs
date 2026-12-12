@@ -2,7 +2,7 @@ import {readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {buildPanorama} from '../experiments/panorama.mjs';
-import {lengthOf,bodyLength,compressionOf} from '../experiments/panorama-reading.mjs';
+import {previewReading,bodyLength,compressionOf} from '../experiments/panorama-reading.mjs';
 
 // 对照组只标记同组关系，代表作取原件中先到的一份。
 function deduplicate(items,groups){
@@ -26,7 +26,11 @@ function deduplicate(items,groups){
   });
 }
 
-function reading(individual,deduplicated,panorama){
+function caseReading(items,kept,markdown){
+  const {individual,panorama,compression}=previewReading(items,markdown);
+  return {individual,deduplicated:bodyLength(kept),panorama,compression};
+}
+function totalReading(individual,deduplicated,panorama){
   return {individual,deduplicated,panorama,compression:compressionOf(individual,panorama)};
 }
 function coverage(total,traceable){
@@ -46,7 +50,7 @@ function measure({id,items,draft,groups,critical,pins}){
     throw new Error('critical 须为无重复编号的数组');
   return {
     id,...report,
-    reading:reading(bodyLength(items),bodyLength(kept),lengthOf(report.markdown)),
+    reading:caseReading(items,kept,report.markdown),
     deduplicatedTags:kept.map(item=>item.tag),
     coverage:{...coverage(items.length,tags.length),tags},
     critical:critical.map(tag=>{
@@ -61,7 +65,7 @@ export function metrics(input){
   const cases=input.map(measure);
   const sum=(section,key)=>cases.reduce((n,row)=>n+row[section][key],0);
   const total={
-    reading:reading(sum('reading','individual'),sum('reading','deduplicated'),sum('reading','panorama')),
+    reading:totalReading(sum('reading','individual'),sum('reading','deduplicated'),sum('reading','panorama')),
     coverage:coverage(sum('coverage','total'),sum('coverage','traceable')),
     critical:cases.flatMap(row=>row.critical.map(source=>({id:row.id,...source})))
   };

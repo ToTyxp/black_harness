@@ -78,6 +78,19 @@ test('不从草稿补造对照组，拒绝未知、重复来源和投影失败�
   assert.throws(()=>metrics([fixture(),invalid]),/未覆盖/);
 });
 
+test('单题原稿全为 Unicode 空白时，拒绝整份对照且不输出部分统计',()=>{
+  const blank=fixture();
+  blank.id='空题';
+  for(const item of blank.items)item.sample='\u0085';
+  assert.throws(()=>metrics([blank]),/非空白/);
+  const input=JSON.stringify([fixture(),blank]);
+  const cli=fileURLToPath(new URL('../benchmarks/panorama.mjs',import.meta.url));
+  const result=spawnSync(process.execPath,[cli,'-'],{input,encoding:'utf8'});
+  assert.notEqual(result.status,0);
+  assert.equal(result.stdout,'');
+  assert.match(result.stderr,/非空白/);
+});
+
 test('CLI 文件和标准输入给出相同结果，文件只读，错误输入不输出部分结果',t=>{
   const cli=fileURLToPath(new URL('../benchmarks/panorama.mjs',import.meta.url));
   const run=(arg,input)=>spawnSync(process.execPath,[cli,arg],{input,encoding:'utf8'});
