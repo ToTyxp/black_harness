@@ -6,8 +6,13 @@ import {fileURLToPath} from 'node:url';
 import {createNativeSession,openNativeSession} from '../experiments/native-bus.mjs';
 import {settings} from '../experiments/settings.mjs';
 
-const cli=async(...args)=>JSON.parse((await promisify(execFile)(process.execPath,[
-  fileURLToPath(new URL('../experiments/native.mjs',import.meta.url)),...args],{cwd:'/'})).stdout);
+const cliWithInput=async(input,...args)=>{
+  const result=promisify(execFile)(process.execPath,[
+    fileURLToPath(new URL('../experiments/native.mjs',import.meta.url)),...args],{cwd:'/'});
+  result.child.stdin.end(input);
+  return JSON.parse((await result).stdout);
+};
+const cli=(...args)=>cliWithInput(undefined,...args);
 function fixture(t){
   const id=createNativeSession();
   const policy={...settings,nativePollMs:5,nativeFirstMs:200,nativeStandbyMs:300};
@@ -38,6 +43,70 @@ test('一条广播让独立候场者收到原话，第一份就可以取走',asy
   assert.deepEqual(watcher.status().items.map(i=>i.group),['1-1','1-1']);
   assert.throws(()=>watcher.end());
 });
+test('声明只提供同轮方向与交稿标题，不声明也能直接交稿，编号与同文归组不变',async t=>{
+  const {id,host,fish,watcher}=fixture(t);
+  host.post({round:0,input:'街角'});
+  assert.deepEqual((await fish.take('a')).declarations,[]);
+  await fish.take('b');
+  const text='  从窗内看街道\n';
+  const first=await cliWithInput(text,'declare',id,'a','1','-');
+  assert.deepEqual(first.declarations,[]);
+  assert.deepEqual(first.neighbors,[]);
+  const prior=[{author:'a',text}];
+  assert.deepEqual((await cli('take',id,'c')).declarations,prior);
+  const give=author=>fish.give({round:1,author,title:'标题'+author,sample:'同文'});
+  assert.equal(give('c').tag,'1-1');
+  assert.throws(()=>fish.declare({round:1,author:'c',text:'补报'}),/已经交稿/);
+  assert.equal(give('a').tag,'1-2');
+  const second=fish.declare({round:1,author:'b',text:'从街上看橱窗'});
+  assert.deepEqual(second.declarations,prior);
+  assert.deepEqual(second.neighbors,[{tag:'1-1',title:'标题c'},{tag:'1-2',title:'标题a'}]);
+  assert.equal(give('b').tag,'1-3');
+  assert.deepEqual(watcher.status().items.map(i=>i.group),['1-1','1-1','1-1']);
+});
+test('并发声明各自看到事务顺序中排在自己之前的全部方向',async t=>{
+  const {id,host,fish,watcher}=fixture(t);
+  host.post({round:0,input:'时间'});
+  const names=['red','tan','blue'];
+  for(const name of names)await fish.take(name);
+  const replies=await Promise.all(names.map(n=>cli('declare',id,n,'1','方向'+n)));
+  const {declarations}=watcher.status();
+  assert.equal(declarations.length,names.length);
+  for(const [i,author] of names.entries()){
+    const pos=declarations.findIndex(d=>d.author===author);
+    assert.deepEqual(declarations[pos],{author,text:'方向'+author});
+    assert.deepEqual(replies[i].declarations,declarations.slice(0,pos));
+  }
+});
+test('未接题、无效内容和重复声明均不写入，改口隔离方向并保留原稿引用',async t=>{
+  const {id,host,fish,watcher}=fixture(t);
+  host.post({round:0,input:'白天'});
+  const declare=(round,text)=>fish.declare({round,author:'a',text});
+  assert.throws(()=>declare(1,'未接题'),/未领取/);
+  await fish.take('a');
+  for(const text of [undefined,1,'  \n','字'.repeat(settings.maxInput+1)])
+    assert.throws(()=>declare(1,text),/为空或过长/);
+  await assert.rejects(cli('declare',id,'a','1','内容','多余参数'));
+  assert.throws(()=>declare(2,'未来'),/轮次/);
+  assert.deepEqual(watcher.status().declarations,[]);
+  declare(1,'光线');
+  assert.throws(()=>declare(1,'替换'),/已经声明/);
+  await fish.take('b');
+  fish.give({round:1,author:'b',title:'街景',sample:'原稿'});
+  host.post({round:1,revise:true,input:'夜晚',refs:['1-1']});
+  assert.throws(()=>declare(1,'迟到'),/轮次/);
+  assert.throws(()=>declare(2,'未重新接题'),/未领取/);
+  const next=await fish.take('a');
+  assert.deepEqual(next.declarations,[]);
+  assert.deepEqual(next.neighbors,[]);
+  assert.equal(next.context[1].refs[0].sample,'原稿');
+  assert.deepEqual(declare(2,'声音').declarations,[]);
+  await fish.take('b');
+  host.end();
+  assert.throws(()=>fish.declare({round:2,author:'b',text:'结束后'}),/已结束/);
+  assert.deepEqual(watcher.status().declarations,[{author:'a',text:'声音'}]);
+  assert.deepEqual((await cli('status',id,'1')).declarations,[{author:'a',text:'光线'}]);
+});
 test('同一题按引用顺序取原件，换题不泄漏上次背景',async t=>{
   const {host,fish}=fixture(t);
   host.post({round:0,input:'读缓存'});
@@ -61,7 +130,7 @@ test('同一题按引用顺序取原件，换题不泄漏上次背景',async t=>
   assert.deepEqual(current.neighbors,[]);
 });
 test('改口先到，旧稿不能占编号；结束后仍可回看',async t=>{
-  const {host,fish,watcher}=fixture(t);
+  const {id,host,fish,watcher}=fixture(t);
   host.post({round:0,input:'旧'});
   await fish.take('a');
   host.post({round:1,input:'新',revise:true});
@@ -74,7 +143,9 @@ test('改口先到，旧稿不能占编号；结束后仍可回看',async t=>{
   const waiting=fish.take('a');
   host.end();
   assert.equal((await waiting).status,'ended');
-  assert.equal(watcher.status().items[0].tag,'2-1');
+  const history=await cli('status',id);
+  assert.deepEqual(history.declarations,[]);
+  assert.equal(history.items[0].tag,'2-1');
   assert.throws(()=>host.post({round:2,input:'不再派发'}));
 });
 test('同一轮并发改口只有一次能生效，三进程交稿顺序稳定',async t=>{
