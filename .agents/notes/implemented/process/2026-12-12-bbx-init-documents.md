@@ -18,6 +18,10 @@ Status: implemented
 
 `write_enabled` 控制是否允许进入后续人工确认。`documents` 逐文件记录 `path`、`category` 和 `access`，仅 `edit` 允许共享文档更新，`local` 限受 Git 排除的个人文件，`read` 只供查阅。`templates` 用 `directory`、`category`、`source` 确定新增文档的位置与范例。仓外工具对标识只读，既有禁止回灌条款优先。该技能独立于三件套，不在运行时主流程执行。
 
+`rules_sha256` 按仓库相对路径记录接入完成时的原始文件字节 SHA-256 小写十六进制摘要。范围包括根和可写路径祖先目录（包括模板目标目录本身）中存在的 AGENTS.md、CLAUDE.md 与 GEMINI.md，以及现有布局、预算配置、识别到的其他常驻规则和明确禁止回写的现行文档。普通 README 改字不改变摘要。消费方还须检查新增或消失的规则，并独立复核新增禁令。
+
+禁回灌判定以 [`has_current_ban`](../../../skills/bbx-init/scripts/bbx_init.py) 的固定规则为准。它检查现行文档的明确禁回灌、禁回写与禁止自动写入条款，排除个人文件、技能、复盘、归档、生成目录以及笔记目录中 README 以外的记录。Agent 另行复核语义限制，不能用角色映射取消明文限制。
+
 ## Alternatives considered
 
 **绑定工程门禁。** [跨语言治理提案](../../proposed/architecture/2026-12-04-bbx-init-first-principles-skill.md) 一并考虑了工程门禁。单独整理资料库的文档时，没有充分依据在目标仓新增 Makefile。

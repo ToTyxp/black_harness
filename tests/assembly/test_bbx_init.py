@@ -238,6 +238,7 @@ class DocumentationInitTest(unittest.TestCase):
         restricted = self.run_init(spec={"write_enabled": True, "roles": {"docs/architecture.md": "reference"}})
         self.assertFalse(restricted["receipt"]["write_enabled"])
         self.assertIn("docs/architecture.md", str(restricted["conflicts"]))
+        self.assertIn("docs/architecture.md", restricted["receipt"]["rules_sha256"])
 
     def test_ambiguous_templates_remain_disabled_until_selected(self):
         first, second = NOTE + "/one.md", NOTE + "/two.md"
@@ -250,6 +251,38 @@ class DocumentationInitTest(unittest.TestCase):
         approved = self.bootstrap({"templates": {NOTE: first}})
         self.assertEqual(approved["templates"], [{"directory": NOTE, "category": "agent_note", "source": first}])
         self.assertEqual(self.run_init()["changes"], [])
+
+    def test_rules_cover_final_bytes_ancestors_and_templates_but_not_ordinary_readme_edits(self):
+        rules = {"AGENTS.md", "docs/AGENTS.md", "docs/design/CLAUDE.md", "docs/postmortem/AGENTS.md",
+                 ".agents/rules/guide.md", "doc-budgets.json", "repo-layout.json"}
+        for name in rules:
+            if name.endswith(".json"):
+                self.write(name, "{}\n")
+            else:
+                self.write(name, "\ufeff# Rules\r\n\r\nUse local guidance.\r\n")
+        self.write(".gitignore", "docs/design/CLAUDE.md\n")
+        self.write("docs/design/service.md", "# Service")
+        self.write("docs/postmortem/example.md", POSTMORTEM)
+        self.write("offtopic/AGENTS.md", "# Other branch of the docs")
+        readme = self.write("README.md", "# Product\n\nRead the guide.")
+        self.commit()
+        receipt = self.bootstrap()
+        self.assertEqual(receipt["rules_sha256"], {
+            name: hashlib.sha256((self.repo / name).read_bytes()).hexdigest() for name in rules
+        })
+        readme.write_text("# Product\n\nRead the updated guide.")
+        self.commit("ordinary readme edit")
+        self.assertEqual(self.run_init()["status"], "unchanged")
+        self.write("docs/AGENTS.md", "# New limits")
+        changed = self.run_init()
+        self.assertNotEqual(changed["receipt"]["rules_sha256"], receipt["rules_sha256"])
+        self.assertEqual(changed["status"], "needs_approval")
+        self.write("docs/design/CLAUDE.md", "禁止回灌")
+        self.run_init(changed["approval_id"], error="STALE_PLAN")
+        denied = self.run_init()["receipt"]
+        self.assertFalse(denied["write_enabled"])
+        self.assertEqual(denied["templates"], [])
+        self.assertEqual(json.loads(self.receipt.read_text()), receipt)
 
     def test_no_writeback_rule_cannot_be_overridden_by_spec(self):
         self.write("AGENTS.md", "# 规则\n本仓永不回灌本仓代码或阻塞主流程。")

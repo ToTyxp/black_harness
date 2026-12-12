@@ -20,6 +20,8 @@ import sys
 
 
 RECEIPT = "bbx/docs-init.json"
+RULE_NAMES = {"AGENTS.md", "CLAUDE.md", "GEMINI.md"}
+RULE_SETTINGS = {"repo-layout.json", "doc-budgets.json"}
 SCHEMA_VERSION = 1
 MAX_DOCUMENT_BYTES = 256 * 1024
 MAX_METADATA_BYTES = 2 * 1024 * 1024
@@ -176,7 +178,7 @@ def category(name: str) -> str:
     path = PurePosixPath(name)
     if name in LOCAL:
         return LOCAL[name]
-    if path.name in {"AGENTS.md", "CLAUDE.md", "GEMINI.md"} or name.startswith(".agents/rules/"):
+    if path.name in RULE_NAMES or name.startswith(".agents/rules/"):
         return "standing_rule"
     if path.name == "SKILL.md":
         return "skill"
@@ -462,7 +464,7 @@ def collect(plan: Plan, tracked: set[str], layout: dict, budgets: dict, spec: di
                 texts[name] = source.text()
                 require("\0" not in texts[name], f"文档包含二进制内容 {name}")
         except (Error, OSError, UnicodeError) as exc:
-            if PurePosixPath(name).name in {"AGENTS.md", "CLAUDE.md", "GEMINI.md"} or name.endswith("/" + SKILL_SUFFIX):
+            if PurePosixPath(name).name in RULE_NAMES or name.endswith("/" + SKILL_SUFFIX):
                 raise Error("INVALID_GUIDANCE", f"不能核对仓库规则 {name}") from exc
             plan.questions.append(f"无法核对 {name}，排除该文件")
             texts.pop(name, None)
@@ -515,7 +517,7 @@ def add_entry(plan: Plan, texts: dict, tracked: set[str], layout: dict, budgets:
     return skill
 
 
-def document_grants(plan: Plan, texts: dict, layout: dict, spec: dict) -> tuple[list, bool, set]:
+def document_grants(plan: Plan, texts: dict, layout: dict, spec: dict) -> tuple[list, set]:
     roles = spec.get("roles", {})
     require(isinstance(roles, dict) and roles.keys() <= texts.keys() and set(roles.values()) <= CUSTOM_ROLES,
             "roles 只能为现有文档指定已知职责")
@@ -523,10 +525,6 @@ def document_grants(plan: Plan, texts: dict, layout: dict, spec: dict) -> tuple[
     require(isinstance(blocked, list) and all(isinstance(name, str) for name in blocked), "read_only 需要路径列表")
     blocked = set(map(relative, blocked))
     require(type(spec.get("write_enabled", True)) is bool, "write_enabled 必须为布尔值")
-    denied_by = sorted(name for name, body in texts.items() if has_current_ban(name, body))
-    enabled = spec.get("write_enabled", True) and not denied_by
-    if not enabled:
-        plan.questions.append("本仓只开放查阅，禁用回写。依据 " + ("、".join(denied_by) or "初始化方案"))
     docs = []
     for name, body in sorted(texts.items()):
         original = category(name)
@@ -536,12 +534,37 @@ def document_grants(plan: Plan, texts: dict, layout: dict, spec: dict) -> tuple[
         if PROTECTED.search(body):
             blocked.add(name)
         is_blocked = read_only(name, blocked)
-        edit = (enabled and not protected and not is_blocked and editable_doc(name, role, roles)
+        edit = (not protected and not is_blocked and editable_doc(name, role, roles)
                 and allows_layout(layout, name))
         docs.append({"path": name, "category": role, "access": "edit" if edit else "read"})
     docs.extend({"path": name, "category": LOCAL[name],
-                 "access": "local" if enabled and name not in blocked else "read"} for name in plan.local)
-    return docs, enabled, blocked
+                 "access": "local" if name not in blocked else "read"} for name in plan.local)
+    return docs, blocked
+
+
+def governing_rules(plan: Plan, texts: dict, docs: list[dict], approved_templates: list[dict]) -> tuple[dict, set]:
+    """Bind authorizing rules to final bytes. Ordinary prose is checked for a ban independently."""
+    directories = {PurePosixPath(".")}
+    for row in docs:
+        if row["access"] in {"edit", "local"}:
+            directories.update(PurePosixPath(row["path"]).parents)
+    for row in approved_templates:
+        directory = PurePosixPath(row["directory"])
+        directories.update([directory, *directory.parents])
+    names = {str(d / leaf) for d in directories for leaf in RULE_NAMES}
+    names.update(row["path"] for row in docs if row["category"] == "standing_rule"
+                 and PurePosixPath(row["path"]).name not in RULE_NAMES and not is_frozen(row["path"]))
+    denied_by = {name for name, text in texts.items() if has_current_ban(name, text)}
+    pending = {name: after for root, name, _, after in plan.writes if root == plan.repo}
+    fingerprints = {}
+    for name in sorted(names | denied_by | RULE_SETTINGS):
+        # Probe ancestors directly so Git-ignored instructions also invalidate stale grants.
+        source = pending.get(name) or plan.observe(plan.repo, name)
+        if source is not None:
+            if name not in texts and name not in RULE_SETTINGS and has_current_ban(name, source.text()):
+                denied_by.add(name)
+            fingerprints[name] = digest(source.data)
+    return fingerprints, denied_by
 
 
 def registration_unchanged(plan: Plan, previous: dict, receipt: dict) -> bool:
@@ -577,7 +600,7 @@ def discover(repo: Path, spec: dict) -> tuple[Plan, dict]:
     texts = collect(plan, tracked, layout, budgets, spec)
     report_conflicts(plan, texts)
     skill = add_entry(plan, texts, tracked, layout, budgets, spec)
-    docs, enabled, blocked = document_grants(plan, texts, layout, spec)
+    docs, blocked = document_grants(plan, texts, layout, spec)
     routes = route_table(docs, spec.get("routes", {}))
     body = render_skill(routes)
     if texts[skill] != body:
@@ -589,12 +612,20 @@ def discover(repo: Path, spec: dict) -> tuple[Plan, dict]:
         plan.propose(repo, skill, body.encode())
     for target_root, name, *_ in plan.writes:
         require(target_root != repo or not read_only(name, blocked), f"初始化不能改写只读文件 {name}")
+    enabled = spec.get("write_enabled", True)
     approved_templates = templates(texts, blocked, spec, plan.questions) if enabled else []
+    fingerprints, denied_by = governing_rules(plan, texts, docs, approved_templates)
+    if denied_by or not enabled:
+        enabled = False
+        approved_templates = []
+        for doc in docs:
+            doc["access"] = "read"
+        plan.questions.append("本仓只开放查阅，禁用回写。依据 " + ("、".join(sorted(denied_by)) or "初始化方案"))
     receipt = {
         "schema_version": SCHEMA_VERSION, "repo_key": key,
         "main_worktree": str(repo), "branch": "main", "baseline_oid": head,
         "skill_path": skill, "skill_sha256": digest(body.encode()), "write_enabled": enabled,
-        "documents": docs, "templates": approved_templates,
+        "documents": docs, "templates": approved_templates, "rules_sha256": fingerprints,
     }
     if options := {k: v for k, v in spec.items() if k in REMEMBERED}:
         receipt["options"] = options
