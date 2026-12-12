@@ -465,6 +465,35 @@ test('定义地址中的隐藏标签按地址解析，真实隐藏容器仍隔�
   assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
 });
 
+test('表格中的定义样式不能遮蔽隐藏容器，闭合后补正仅交付一次',async t=>{
+  const {host,view}=await fixture(t);
+  host.checkpoint({...review,pins});
+  const state=view.status(),body=draft();
+  for(const example of [
+    '[图]: <span hidden>\n只改日期</span>',
+    '> - [图]:\r\n>   <script>\r\n只改日期</script>',
+    '[图]: 图.svg "<span hidden>"\n只改日期</span>'
+  ]){
+    body.directions[0].example=example;
+    assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,example);
+    assert.deepEqual(view.status(),state);
+    assert.throws(()=>view.getReport(),/未发布/);
+  }
+  body.judgment.text='[说明][只改日期][b]';
+  body.directions[0].example='[图]: <template>';
+  body.highlight.text='[b]: b.md\n</template>';
+  assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/);
+  assert.deepEqual(view.status(),state);
+  assert.throws(()=>view.getReport(),/未发布/);
+  body.directions[0].example='[图]: <span hidden>\n只改日期</span> 确认后只改日期。';
+  body.highlight.text='可以锁定。';
+  const sent=host.publishReport({round:1,draft:body});
+  assert.equal(sent.canDeliver,true);
+  assert.ok(sent.markdown.includes('[图]: <span hidden> 只改日期</span> 确认后只改日期。'));
+  assert.equal(view.getReport().canDeliver,false);
+  assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
+});
+
 test('后续引用仅采信地址和标题完整且无尾注的定义，补正后仅交付一次',async t=>{
   const {host,view}=await fixture(t);
   host.checkpoint({...review,pins});

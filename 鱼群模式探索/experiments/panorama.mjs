@@ -144,11 +144,11 @@ function markupState(state,token,closing,name){
     state.containers.push(tag);
 }
 // 用保护句中禁止的字符隔开隐藏片段，避免两侧拼成一句。
-function visibleText(value,state={containers:[]},definitions){
+function visibleText(value,state={containers:[]},paragraph=false){
   const markup=/<!--|&lt;!--|--&gt;|<(\/?)([a-z][\w-]*)(?:\s[^>]*)?\/?>/iy;
   const opener=/(!\[|\]\[|\]\()|\r\n?|[\n\u2028\u2029]|[^!\]<&\r\n\u2028\u2029-]+|./y;
   const containers=[];
-  let visible='',i=0;
+  let visible='',i=0,maskedUntil=0;
   while(i<value.length){
     if(state.end){
       state.end.lastIndex=i;
@@ -172,12 +172,14 @@ function visibleText(value,state={containers:[]},definitions){
       }
       continue;
     }
-    if(hidden){i++;continue}
+    if(hidden||i<maskedUntil){i++;continue}
     if(!state.link){
       const def=(i===0||/[\r\n\u2028\u2029]/.test(value[i-1]))&&definitionAt(value,i,containers);
       if(def){
         visible+='\0';
-        i=readDefinition(value,def,containers,state,definitions);
+        // 只有独立段落能定义引用。标题和表格仍排除疑似定义的文字，但逐个扫描其中的 HTML。
+        maskedUntil=readDefinition(value,def,containers,state,paragraph?state.definitions:undefined);
+        if(paragraph)i=maskedUntil;
       }else{
         opener.lastIndex=i;
         const match=opener.exec(value);
@@ -274,12 +276,12 @@ function inline(value){
 }
 function render({title,coverage,judgment,directions,highlight,tension,media,unfinished,pins}){
   const missing=new Map(pins.map(({tag,text})=>[tag,text]));
-  const labels=new Set(),scan={containers:[]},checks=[];
+  const labels=new Set(),scan={containers:[],definitions:labels},checks=[];
   // 两遍均按陈列顺序跟踪跨字段隐藏区间。先从独立段落收集定义，再解析前向引用。
   function show(value,refs=[],paragraph=false){
     if(missing.size){
-      visibleText(value,scan,paragraph?labels:undefined);
-      checks.push({value,refs});
+      visibleText(value,scan,paragraph);
+      checks.push({value,refs,paragraph});
     }
     return value;
   }
@@ -293,9 +295,9 @@ function render({title,coverage,judgment,directions,highlight,tension,media,unfi
   ];
   if(media)blocks.push(show(media.text,[],true));
   const state={containers:[],labels};
-  for(const {value,refs} of checks){
+  for(const {value,refs,paragraph} of checks){
     if(!missing.size)break;
-    const visible=visibleText(value,state);
+    const visible=visibleText(value,state,paragraph);
     for(const tag of refs){
       if(missing.has(tag)&&visible.includes(missing.get(tag)))missing.delete(tag);
     }
