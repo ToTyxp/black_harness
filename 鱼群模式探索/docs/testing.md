@@ -17,6 +17,7 @@
 | `npm run models` | 同题筛选最低推理档候选，按已验证的交付中位数排序 |
 | `npm run study -- swarm reading` | 在热池运行固定题和模拟改口 |
 | `node benchmarks/width.mjs 1 2 4 8` | 每次改变创作者数量，比较首轮速度、交付数和归组 |
+| `node benchmarks/acceptance.mjs swarm travel project memory music` | 从发题计到另一浏览器的可见变化，带 --warm 单测预热首轮 |
 | `node benchmarks/first.mjs` | 同题交替测试两种首稿长度建议 |
 | `node benchmarks/curation.mjs` | 冻结输入，重新向模型请求语义归组 |
 | `node benchmarks/pairs.mjs` | 无模型，按独立模型参照重算误合和漏合 |

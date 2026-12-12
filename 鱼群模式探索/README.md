@@ -12,7 +12,7 @@
 
 以本目录为项目根目录，加载 [swarm-ideas](.agents/skills/swarm-ideas/SKILL.md) 后直接在宿主提出需求。首次安装在本目录执行 `npm ci --ignore-scripts`，需要 Node.js 22.13 以上、本机 Chrome 以及已登录的 Codex CLI 和 agy。真实试做会使用相应账号的模型额度。宿主未发现技能时可让它读取上面的 SKILL.md。
 
-- 想先看看成品，打开离线样稿 [分岔排障](docs/iterations/samples/release.html)、[决策岔口](docs/iterations/samples/price.html) 或 [论文方向筛子](docs/iterations/samples/invite.html)。
+- 想先感受改口的效果，试 [旅行明信片](docs/iterations/samples/travel-1.html) → [猜地点版](docs/iterations/samples/travel-2.html)。其他离线样稿有 [分岔排障](docs/iterations/samples/release.html)、[决策岔口](docs/iterations/samples/price.html) 或 [论文方向筛子](docs/iterations/samples/invite.html)。
 - 想在会话里继续试做、恢复链接或查一次失败，见 [宿主调用手册](docs/cookbook/harness.md)。
 - 想看实验如何演进，见 [迭代记录](docs/iterations/README.md) 和 [设计取舍](.agents/notes/README.md)。
 - 想修改系统，先读 [工作区约定](AGENTS.md)、[研究基线](docs/2026-12-03-swarm-research.md)、[架构](docs/architecture.md)、[事件契约](docs/event-producer-consumer.md) 与 [验收方法](docs/testing.md)。
