@@ -16,7 +16,7 @@ function score(value,field){
 }
 
 const invisible=/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/u;
-const definition=/^ {0,3}((?:>[ \t]{0,3})*)\[((?:\\.|[^[\]\\])+)\]:/gm;
+const definition=/^ {0,3}((?:>[ \t]{0,3}|(?:[-+*]|\d{1,9}[.)])[ \t]+)*)\[((?:\\.|[^[\]\\])+)\]:/gm;
 function labelKey(label){
   return label.trim().replace(/\s+/g,' ').toLowerCase();
 }
@@ -26,7 +26,15 @@ function collapsedLabel(value,end){
   previous.lastIndex=end;
   return previous.exec(value)?.[1];
 }
-// 地址和标题可各自另起一行，续行保留相同层数的引用块前缀。
+function reference(value,start,labels){
+  const pattern=/\[((?:\\.|[^[\]\\])*)\]/y;
+  pattern.lastIndex=start;
+  const match=pattern.exec(value);
+  if(!match)return;
+  const key=match[1]||collapsedLabel(value,start-1);
+  return {end:pattern.lastIndex,defined:key&&labels?.has(labelKey(key))};
+}
+// 地址和标题可各自另起一行，列表标记变为缩进，引用块保留相同层数。
 function definitionPart(value,start,prefix){
   const gap=/[ \t]*(?:(?:\r\n?|\n)[ \t]*((?:>[ \t]*)*))?/y;
   gap.lastIndex=start;
@@ -57,21 +65,15 @@ function visibleMarkdown(value,state){
       }else{
         const open=match[0][1];
         if(match[0]===']['){
-          const adjacent=/((?:\\.|[^[\]\\])*)\]/y;
-          adjacent.lastIndex=i;
-          const label=adjacent.exec(value);
-          if(label){
-            const next=value[adjacent.lastIndex];
-            const key=label[1]||collapsedLabel(value,match.index);
-            const defined=key&&state.labels?.has(labelKey(key));
-            // [说明][文字](地址) 中，未定义的第二对方括号是行内链接的可见文字。
-            if(next==='('&&!defined)continue;
-            // 完整消费已解析的引用标签，不复用它的右括号。
-            if(next==='['&&defined){
-              i=adjacent.lastIndex;
-              continue;
-            }
+          const ref=reference(value,i-1,state.labels);
+          if(ref?.defined){
+            // 已解析的标签不能再作下一段文字，紧跟的括号地址仍须隐藏。
+            i=ref.end;
+            if(value[i]==='(')i--;
+            continue;
           }
+          // 未解析的标签仅在自身能作行内或引用式链接文字时可见。
+          if(ref&&(value[ref.end]==='('||reference(value,ref.end,state.labels)?.defined))continue;
         }
         state.link={open,close:open==='('?')':']',depth:1};
       }

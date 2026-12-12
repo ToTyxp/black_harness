@@ -234,6 +234,61 @@ test('引用块内的续行地址和标题不能代替正文，补正后仅交�
   assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
 });
 
+test('列表中的引用定义及续行不算正文，补正后仅交付一次',async t=>{
+  const {host,view}=await fixture(t);
+  host.checkpoint({...review,pins});
+  const state=view.status(),body=draft();
+  body.directions[0].example='确认变更。';
+  for(const definition of [
+    '- [图]: 只改日期.svg','+ [只改日期]: 图.svg','* [图]: 图.svg "只改日期"',
+    '1. [图]:\n   只改日期.svg','12) [图]: 图.svg\n    (只改日期)',
+    '> - 2. [图]:\r\n>      <图.svg>\r\n>      "只改日期"',
+    '- > + > [图]:\n  >   > 只改日期.svg'
+  ]){
+    body.judgment.text=definition;
+    assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,definition);
+    assert.deepEqual(view.status(),state);
+    assert.throws(()=>view.getReport(),/未发布/);
+  }
+  body.judgment.text+='\n\n确认后只改日期。';
+  assert.equal(host.publishReport({round:1,draft:body}).canDeliver,true);
+  assert.equal(view.getReport().canDeliver,false);
+  assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
+});
+
+test('前一引用未解析时仅后续有效链接的文字可交付，列表定义同样参与解析',async t=>{
+  const {host,view}=await fixture(t);
+  host.checkpoint({...review,pins});
+  const state=view.status(),body=draft();
+  body.directions[0].example='确认变更。';
+  for(const [example,definitions] of [
+    ['[说明][只改日期][b]','[其他]: b.md'],
+    ['[说明][只改日期][b]','- [只改日期]: a.md\n- [b]: b.md'],
+    ['[说明][只改日期](b.md)','> 1) [只改日期]: a.md'],
+    ['[说明][查看][只改日期]','+ [只改日期]: b.md'],
+    ['[说明][][查看][只改日期]','1. [说明]: a.md\n2. [只改日期]: b.md'],
+    ['[说明]![只改日期][b]','* [b]: b.md'],
+    ['[说明][只改][b]日期','[b]: b.md']
+  ]){
+    body.judgment.text=example;
+    body.media={text:definitions,refs:['1-1']};
+    assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,example);
+    assert.deepEqual(view.status(),state);
+    assert.throws(()=>view.getReport(),/未发布/);
+  }
+  body.judgment.text='[说明][只改日期][b]';
+  body.media.text='    [只改日期]: 代码示例.md\n\n> 1. - [B]: b.md';
+  const preview=view.previewReport({round:1,draft:body});
+  assert.equal(preview.canDeliver,false);
+  assert.deepEqual(view.status(),state);
+  body.media.text='[b]: b.md';
+  const sent=host.publishReport({round:1,draft:body});
+  assert.equal(sent.canDeliver,true);
+  assert.ok(sent.markdown.includes(body.judgment.text));
+  assert.equal(view.getReport().canDeliver,false);
+  assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
+});
+
 test('图片和链接的隐藏部分跨字段延续，闭合后的正文和引用式链接文字可见',async t=>{
   const {host,view}=await fixture(t);
   host.checkpoint({...review,pins});
