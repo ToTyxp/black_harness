@@ -1,0 +1,292 @@
+"""Exercise /bbx-init through its public command, using only temporary repositories."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ENTRY = Path(__file__).resolve().parents[2] / ".agents/skills/bbx-init/scripts/bbx_init.py"
+SKILL = ".agents/skills/use-project-docs/SKILL.md"
+NOTE = ".agents/notes/implemented/architecture"
+EXAMPLE = "# Auth\n\nStatus: implemented\n\n## Decision\n\nLocal sessions.\n\n## Alternatives considered\n\nGuest sessions."
+POSTMORTEM = "# Report\n\n## Guardrails\n\nTest the public entrypoint."
+
+
+class DocumentationInitTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.repo = self.root / "repo 示例"
+        self.repo.mkdir()
+        self.receipt = self.repo / ".git/bbx/docs-init.json"
+        self.exclude = self.repo / ".git/info/exclude"
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env.update(HOME=str(self.root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        self.git("init", "--template=", "--initial-branch=main", "-q")
+
+    def git(self, *argv):
+        return subprocess.check_output([
+            "git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org",
+            "-c", "core.hooksPath=/dev/null", *argv,
+        ], cwd=self.repo, env=self.env, text=True).strip()
+
+    def write(self, name, text):
+        file = self.repo / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text, encoding="utf-8")
+        return file
+
+    def commit(self, name="fixture"):
+        self.git("add", ".")
+        self.git("commit", "--allow-empty", "-m", name)
+        return self.git("rev-parse", "HEAD")
+
+    def run_init(self, approval=None, *, spec=None, repo=None, error=None):
+        cmd = [sys.executable, "-B", str(ENTRY), "apply" if approval is not None else "plan",
+               "--repo-path", str(repo or self.repo)]
+        if approval is not None:
+            cmd += ["--approval-id", approval]
+        if spec is not None:
+            path = self.root / "options.json"
+            path.write_text(json.dumps(spec))
+            cmd += ["--spec", str(path)]
+        result = subprocess.run(cmd, env=self.env, text=True, capture_output=True, check=False, cwd=self.root)
+        self.assertEqual(result.returncode, int(error is not None), result.stderr or result.stdout[:400])
+        data = json.loads(result.stdout)
+        if error:
+            self.assertEqual(data["error"]["code"], error, data)
+        return data
+
+    def bootstrap(self, spec=None):
+        preview = self.run_init(spec=spec)
+        self.assertEqual(preview["status"], "needs_approval")
+        result = self.run_init(preview["approval_id"], spec=spec)
+        self.assertEqual(result["status"], "initialized")
+        self.assertEqual(result["changes"], preview["changes"])
+        receipt = json.loads(self.receipt.read_text())
+        self.assertEqual(receipt, preview["receipt"])
+        return receipt
+
+    def snapshot(self):
+        return {str(p.relative_to(self.repo)): (p.stat().st_mode, p.read_bytes())
+                for p in self.repo.rglob("*") if p.is_file()}
+
+    def test_empty_main_requires_exact_approval_is_unstaged_and_idempotent(self):
+        before = self.snapshot()
+        preview = self.run_init()
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual({c["path"] for c in preview["changes"]},
+                         {"AGENTS.md", SKILL, "<git-common-dir>/bbx/docs-init.json"})
+        self.run_init("not-the-approved-diff", error="STALE_PLAN")
+        self.assertEqual(self.snapshot(), before)
+        receipt = self.bootstrap()
+        self.assertTrue(receipt["write_enabled"])
+        self.assertEqual(receipt["baseline_oid"], "")
+        self.assertEqual(receipt["schema_version"], 1)
+        self.assertEqual(receipt["main_worktree"], str(self.repo))
+        self.assertEqual(receipt["repo_key"], hashlib.sha256(str(self.repo / ".git").encode()).hexdigest()[:12])
+        self.assertEqual(receipt["branch"], "main")
+        self.assertEqual(self.receipt.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.git("ls-files"), "")
+        self.assertIn(SKILL, (self.repo / "AGENTS.md").read_text())
+        self.assertFalse((self.repo / "README.md").exists())
+        self.assertFalse((self.repo / "docs").exists())
+        self.assertEqual(set(self.git("ls-files", "--others", "--exclude-standard").splitlines()),
+                         {"AGENTS.md", SKILL})
+        first = self.snapshot()
+        self.run_init(preview["approval_id"], error="STALE_PLAN")
+        current = self.run_init()
+        self.assertEqual((current["status"], current["changes"]), ("unchanged", []))
+        self.assertEqual(self.run_init(current["approval_id"])["status"], "unchanged")
+        self.assertEqual(first, self.snapshot())
+
+    def test_reading_repo_reuses_guide_and_skill_location(self):
+        self.write("README.md", "# Library\nSee the map.")
+        self.write("notes/map.md", "# Map\nCurrent learning path.")
+        self.write(".agent/skills/study/SKILL.md", "# Existing study workflow.")
+        oid = self.commit()
+        receipt = self.bootstrap({"roles": {"notes/map.md": "design"}, "routes": {"feature": ["notes/map.md"]}})
+        self.assertEqual(receipt["skill_path"], ".agent/skills/use-project-docs/SKILL.md")
+        self.assertEqual(receipt["baseline_oid"], oid)
+        skill = (self.repo / receipt["skill_path"]).read_text()
+        self.assertIn("notes/map.md", skill)
+        self.assertIn("pending_docs", skill)
+        self.assertNotIn(str(self.repo), skill)
+        self.assertFalse((self.repo / "docs").exists())
+        self.assertFalse((self.repo / "Makefile").exists())
+        self.assertEqual(self.git("diff", "--name-only", "HEAD"), "")
+        self.assertEqual(self.git("rev-parse", "HEAD"), oid)
+
+    def test_repository_layout_and_existing_work_remain_intact(self):
+        layout = {"allowed_top_level_dirs": ["docs"], "allowed_top_level_files": ["AGENTS.md", "README.md"]}
+        self.write("repo-layout.json", json.dumps(layout))
+        self.write("README.md", "# App")
+        guide = self.write("AGENTS.md", "# Project\n\nRead local rules.\n")
+        self.commit()
+        guide.write_bytes(b"# Project\r\n\r\nUncommitted rule.\r\n")
+        before = guide.read_bytes()
+        receipt = self.bootstrap({"additions": {"docs/architecture.md": "# Engine\n\nThe parser validates inputs."}})
+        self.assertTrue(guide.read_bytes().startswith(before))
+        self.assertEqual(receipt["skill_path"], "docs/skills/use-project-docs/SKILL.md")
+        self.assertIn("docs/architecture.md", (self.repo / receipt["skill_path"]).read_text())
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "")
+        self.assertFalse((self.repo / ".agents").exists())
+
+    def test_explicit_local_file_registration_does_not_create_personal_notes(self):
+        self.write("TODO.md", "private todo")
+        self.write("IDEAS.md", "private idea")
+        self.write(".git/info/exclude", "/LEARNINGS.md\n# keep")
+        spec = {"personal": ["LEARNINGS.md"]}
+        preview = self.run_init(spec=spec)
+        self.assertNotIn("private todo", str(preview))
+        self.assertNotIn("private idea", str(preview))
+        self.assertEqual(self.exclude.read_text(), "/LEARNINGS.md\n# keep")
+        receipt = self.bootstrap(spec)
+        self.assertEqual({r["path"] for r in receipt["documents"] if r["access"] == "local"},
+                         {"IDEAS.md", "TODO.md", "LEARNINGS.md"})
+        self.assertFalse((self.repo / "LEARNINGS.md").exists())
+        self.assertEqual(self.exclude.read_text(), "/LEARNINGS.md\n# keep\n/TODO.md\n/IDEAS.md\n")
+        self.assertNotIn("TODO.md", self.git("status", "--porcelain"))
+        self.assertEqual(self.run_init(spec=spec)["changes"], [])
+
+    def test_scope_and_template_admission_respect_original_constraints(self):
+        note = NOTE + "/2026-12-12-local.md"
+        self.write(note, EXAMPLE)
+        self.write(".agents/notes/archived/architecture/history.md", EXAMPLE)
+        self.write("docs/postmortem/README.md", "# Reports\n\n```markdown\n" + POSTMORTEM + "\n```\n")
+        self.write("docs/generated.md", "<!-- generated -->\nDo not edit.")
+        self.write("docs/design/system.md", "# System")
+        self.write("docs/design/frozen/archive.md", "# Past")
+        self.write("AGENTS.md", "# Rules\nRead the design.")
+        self.write("app.py", "raise SystemExit(1)")
+        self.write("tests/fixtures/README.md", "example fixture")
+        self.write("lib/prompts/query.md", "# A tool prompt")
+        self.write("lib/format.md", "# Not declared as a shared document")
+        self.commit()
+        receipt = self.bootstrap()
+        grants = {r["path"]: r["access"] for r in receipt["documents"]}
+        self.assertEqual({k for k, a in grants.items() if a != "read"}, {"docs/design/system.md"})
+        self.assertNotIn("app.py", grants)
+        self.assertEqual(grants["lib/prompts/query.md"], "read")
+        self.assertEqual(grants["tests/fixtures/README.md"], "read")
+        self.assertEqual(receipt["templates"], [
+            {"directory": NOTE, "category": "agent_note", "source": note},
+            {"directory": "docs/postmortem", "category": "postmortem", "source": "docs/postmortem/README.md"},
+        ])
+        self.run_init(spec={"roles": {"docs/generated.md": "architecture"}}, error="INVALID_INIT")
+        self.run_init(spec={"roles": {"lib/prompts/query.md": "design"}}, error="INVALID_INIT")
+        self.run_init(spec={"templates": {".agents/notes/archived/architecture": note}}, error="INVALID_INIT")
+        self.run_init(spec={"templates": {NOTE: note}, "read_only": [".agents/notes"]}, error="INVALID_INIT")
+        self.assertEqual(self.run_init(spec={"read_only": ["docs/postmortem"]})["receipt"]["templates"],
+                         receipt["templates"][:1])
+
+    def test_repeat_preserves_reviewed_limits_and_new_restrictions_narrow_grants(self):
+        self.write("docs/design/module.md", "# Context\nPurpose")
+        self.write("docs/design/another.md", "# Context\nPurpose")
+        self.write("docs/architecture.md", "# Overview")
+        self.write(".agents/notes/rejected/architecture/past.md", "# History\n禁止回灌")
+        self.commit()
+        spec = {"read_only": ["docs/design"], "routes": {"contract": ["docs/architecture.md"]}}
+        receipt = self.bootstrap(spec)
+        self.assertEqual(receipt["options"], spec)
+        self.assertTrue(receipt["write_enabled"])
+        again = self.run_init()
+        self.assertEqual(again["status"], "unchanged")
+        self.assertIn("相同正文", str(again["conflicts"]))
+        self.assertEqual({r["path"] for r in receipt["documents"] if r["access"] == "edit"},
+                         {"docs/architecture.md"})
+        self.write("docs/architecture.md", "# Rules\n事后报告禁止回灌本仓。")
+        restricted = self.run_init(spec={"write_enabled": True, "roles": {"docs/architecture.md": "reference"}})
+        self.assertFalse(restricted["receipt"]["write_enabled"])
+        self.assertIn("docs/architecture.md", str(restricted["conflicts"]))
+
+    def test_ambiguous_templates_remain_disabled_until_selected(self):
+        first, second = NOTE + "/one.md", NOTE + "/two.md"
+        self.write(first, EXAMPLE)
+        self.write(second, EXAMPLE.replace("sessions", "credentials"))
+        result = self.run_init()
+        self.assertEqual(result["receipt"]["templates"], [])
+        self.assertIn(NOTE, str(result["conflicts"]))
+        self.run_init(spec={"read_only": ["AGENTS.md"]}, error="INVALID_INIT")
+        approved = self.bootstrap({"templates": {NOTE: first}})
+        self.assertEqual(approved["templates"], [{"directory": NOTE, "category": "agent_note", "source": first}])
+        self.assertEqual(self.run_init()["changes"], [])
+
+    def test_no_writeback_rule_cannot_be_overridden_by_spec(self):
+        self.write("AGENTS.md", "# 规则\n本仓永不回灌本仓代码或阻塞主流程。")
+        self.write("docs/architecture.md", "# Overview")
+        self.write(NOTE + "/example.md", EXAMPLE)
+        self.commit()
+        receipt = self.bootstrap({"write_enabled": True})
+        self.assertFalse(receipt["write_enabled"])
+        self.assertFalse(receipt["templates"])
+        self.assertEqual({doc["access"] for doc in receipt["documents"]}, {"read"})
+
+    def test_blocked_parent_or_existing_symlink_cannot_retarget_apply(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        preview = self.run_init()
+        (self.repo / ".agents").symlink_to(outside, target_is_directory=True)
+        self.run_init(preview["approval_id"], error="UNSAFE_FILE")
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertFalse(self.receipt.exists())
+        (self.repo / ".agents").unlink()
+        (self.repo / ".git/bbx").symlink_to(outside, target_is_directory=True)
+        self.run_init(error="UNSAFE_FILE")
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_changed_governance_or_head_invalidates_review(self):
+        guide = self.write("docs/service.md", "initial")
+        self.commit()
+        preview = self.run_init()
+        guide.write_text("changed")
+        self.run_init(preview["approval_id"], error="STALE_PLAN")
+        self.assertFalse(self.receipt.exists())
+        preview = self.run_init()
+        self.commit("different")
+        self.run_init(preview["approval_id"], error="STALE_PLAN")
+        self.run_init(spec={"additions": {"docs/service.md": "rewrite"}}, error="INVALID_INIT")
+        self.run_init(spec={"additions": {"docs/../app.py": "# x\nCode"}}, error="INVALID_PATH")
+        self.run_init(spec={"additions": {"app.py": "print(1)"}}, error="INVALID_INIT")
+        self.run_init(spec={"personal": ["TODO.md"]}, error="INVALID_INIT")
+        self.assertFalse((self.repo / "AGENTS.md").exists())
+
+    def test_unsupported_branch_and_linked_worktree_are_never_initialized(self):
+        self.commit()
+        self.git("switch", "-qc", "dev")
+        self.run_init(error="NOT_MAIN")
+        other = self.root / "linked"
+        self.git("worktree", "add", "-q", str(other), "main")
+        self.run_init(repo=other, error="NOT_PRIMARY")
+        self.assertFalse((other / "AGENTS.md").exists())
+        self.assertFalse(self.receipt.exists())
+
+    def test_exclusion_conflict_rolls_back_all_new_files(self):
+        self.write("TODO.md", "private todo")
+        self.write(".gitignore", "!TODO.md\n")
+        preview = self.run_init()
+        before = self.snapshot()
+        self.run_init(preview["approval_id"], error="LOCAL_EXCLUSION_FAILED")
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse((self.repo / ".agents").exists())
+
+    def test_limits_and_existing_skill_cannot_be_silently_bypassed(self):
+        self.write("doc-budgets.json", json.dumps({"AGENTS.md": {"max_lines": 2}}))
+        self.run_init(error="DOCUMENT_BUDGET")
+        self.write("doc-budgets.json", "{}")
+        existing = self.write(SKILL, "# My own skill")
+        self.run_init(error="INVALID_INIT")
+        self.assertEqual(existing.read_text(), "# My own skill")
+        self.assertFalse(self.receipt.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
