@@ -6,6 +6,8 @@
 
 ## 从结果回看
 
+交付范围、本地提交、独立验收与主仓限制汇总在[全景交付工程基线](2026-12-12-v2-handoff.md)。从原话到一次改口的实测见 [23](2026-12-12-23-feedback.md)，证据对象和校订取舍见 [24](2026-12-12-24-subject.md)，并行等待见 [25](2026-12-12-25-overlap.md)。
+
 先看[十份报告及原稿](samples/panorama/README.md)。一次看全的验收口径见 [18](2026-12-12-18-panorama-protocol.md)，数据与误差见 [19](2026-12-12-19-panorama-evidence.md)，机器补探与用户改口见 [20](2026-12-12-20-live-panorama.md)，同一份预览和发布许可见 [21](2026-12-12-21-preview.md)，混排正文的可见性与安装成本见 [22](2026-12-12-22-gfm.md)。
 
 先看[架构与分工](../architecture.md)。从原生广播基线 [13](2026-12-12-13-native-broadcast.md) 到去重对照 [14](2026-12-12-14-disclosure.md)，再到原件引用 [15](2026-12-12-15-reference-and-interruption.md) 和中途转向 [16](2026-12-12-16-interrupt-subscriber.md)，依次记录 AI 与软件开发场景中的设计取舍。跨领域样品见 [11](2026-12-12-11-whole-samples.md)。早期软件原型及主仓登记边界见 [交接记录](2026-12-12-handoff.md)。
