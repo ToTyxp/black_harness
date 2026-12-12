@@ -7,7 +7,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {settings} from './settings.mjs';
 import {assignGroups} from './ideas.mjs';
 import {waveSchema,decideWave} from './native-waves.mjs';
-import {buildPanorama} from './panorama.mjs';
+import {buildPanorama,validatePins} from './panorama.mjs';
 
 const root=fileURLToPath(new URL('../tmp/native/',import.meta.url));
 const schema=`
@@ -90,14 +90,17 @@ export function openNativeSession(id,policy=settings,readOnly=false){
     // 尚未领取的转向通知只属于当时的首批。
     run("UPDATE workers SET phase='standby' WHERE phase='interrupted'");
   }
-  function checkpoint({round,wave,seen,novel,action,reason}){
+  const wavePins=waves=>waves.flatMap(w=>w.pins??[]);
+  function checkpoint({round,wave,seen,novel,action,reason,pins}){
     if(!panorama)throw new Error('仅全景场次可评审批次');
     checkWave(wave);
     text(reason,policy.maxInput);
     return tx(()=>{
       const turn=collecting(round,wave);
       const items=all('SELECT tag,wave FROM items WHERE round=? ORDER BY rowid',round);
-      const decision=decideWave({seen,novel,action,reason},items,readWaves(round));
+      const waves=readWaves(round);
+      const decision=decideWave({seen,novel,action,reason},items,waves);
+      if(pins!==undefined)decision.pins=validatePins(pins,seen,wavePins(waves));
       const at=Date.now();
       closeWave(turn,at,decision);
       if(decision.action==='expand')run('INSERT INTO waves(round,wave,at) VALUES(?,?,?)',round,wave+1,at);
@@ -294,11 +297,11 @@ export function openNativeSession(id,policy=settings,readOnly=false){
     return row?JSON.parse(row.groups_json):[];
   }
   function waveState(round){
-    if(!round)return {panorama,waves:[],unfinished:[]};
+    if(!round)return {panorama,waves:[],unfinished:[],pins:[]};
     const waves=readWaves(round);
     const {wave,endedAt}=waves.at(-1);
     const unfinished=[...new Set(waves.flatMap(w=>w.unfinished??[]))];
-    return {panorama,wave,phase:endedAt==null?'collecting':'sealed',waves,unfinished,
+    return {panorama,wave,phase:endedAt==null?'collecting':'sealed',waves,unfinished,pins:wavePins(waves),
       ...(wave>1?{focus:waves.at(-2).reason}:{})};
   }
   function collection(turn){
@@ -327,8 +330,8 @@ export function openNativeSession(id,policy=settings,readOnly=false){
       checkRound(round,turn?.round);
       if(turn.endedAt==null)throw new Error('本轮尚未封存');
       if(publishedId(round))throw new Error('本轮报告已发布');
-      const {items,semanticGroups,waves,unfinished}=collection(turn);
-      const projection=buildPanorama({items,draft,unfinished});
+      const {items,semanticGroups,waves,unfinished,pins}=collection(turn);
+      const projection=buildPanorama({items,draft,unfinished,pins});
       const reportId=randomBytes(16).toString('hex'),publishedAt=Date.now();
       const {topic,input,source,at}=turn;
       const report={id,round,topic,input,source,at,reportId,publishedAt,ms:publishedAt-at,

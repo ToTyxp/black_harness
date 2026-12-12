@@ -1,0 +1,154 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {metrics} from '../benchmarks/panorama.mjs';
+import {createNativeSession,openNativeSession} from '../experiments/native-bus.mjs';
+import {buildPanorama} from '../experiments/panorama.mjs';
+
+const pins=[{tag:'1-1',text:'只改日期'},{tag:'1-2',text:'款项|条件\\均锁定'}];
+const items=pins.map(({tag,text})=>({tag,title:'变更',sample:'用户要求'+text+'。'}));
+function draft(){
+  return {
+    title:'变更复核',
+    judgment:{text:'可能担心越权。',refs:['1-1']},
+    highlight:{text:'可以锁定。',refs:['1-2']},
+    tension:{text:'由谁确认？',refs:['1-1','1-2']},
+    directions:[
+      {name:'改动',example:'确认后只改日期。',basis:'操作',refs:['1-1'],relevance:0.4},
+      {name:'锁定',example:pins[1].text,basis:'权限',refs:['1-2'],relevance:0.9}
+    ]
+  };
+}
+const review={round:1,wave:1,seen:['1-1','1-2'],novel:['1-1'],action:'finish',reason:'差异明确'};
+async function fixture(t){
+  const id=createNativeSession({panorama:true});
+  const host=openNativeSession(id),view=openNativeSession(id,undefined,true);
+  t.after(host.close);
+  t.after(view.close);
+  host.post({round:0,input:'改一下',source:'user'});
+  await host.take('a');
+  host.giveMany({author:'a',round:1,wave:1,items});
+  return {id,host,view};
+}
+
+test('补探可以追加早批原件的保护句，禁止重复或覆盖，改口另起清单',async t=>{
+  const {host,view}=await fixture(t);
+  host.checkpoint({...review,action:'expand',pins:[pins[1]]});
+  const task=await host.take('a');
+  assert.deepEqual(task.context,[{round:1,input:'改一下',source:'user',refs:[]}]);
+  const {tag}=host.give({author:'a',round:1,wave:2,title:'确认',sample:'由用户确认'});
+  const next={...review,wave:2,seen:[...review.seen,tag],novel:[tag]};
+  const before=view.status();
+  assert.deepEqual(before.pins,[pins[1]]);
+  for(const bad of [[pins[1]],[pins[0],{...pins[1],text:'覆盖'}]]){
+    assert.throws(()=>host.checkpoint({...next,pins:bad}),/1-2/);
+    assert.deepEqual(view.status(),before);
+  }
+  const extra={tag,text:'用户确认'};
+  host.checkpoint({...next,pins:[pins[0],extra]});
+  const expected=[pins[1],pins[0],extra];
+  assert.deepEqual(view.status().pins,expected);
+  const first=draft();
+  first.directions[0].refs.push(tag);
+  first.directions[0].example+='由用户确认。';
+  first.directions[1].example='锁定';
+  assert.throws(()=>host.publishReport({round:1,draft:first}),/1-2/);
+  first.directions[1].example=pins[1].text;
+  assert.deepEqual(host.publishReport({round:1,draft:first}).pins,expected);
+  host.post({round:1,revise:true,input:'  取消修改\n',source:'user'});
+  assert.deepEqual(view.status().pins,[]);
+  assert.deepEqual(view.status(1).pins,expected);
+  assert.deepEqual(view.getReport(1).pins,expected);
+  assert.deepEqual((await host.take('a')).context,[...task.context,{round:2,input:'  取消修改\n',source:'user',refs:[]}]);
+  host.give({author:'a',round:2,wave:1,...items[0]});
+  const last={...review,round:2,seen:['2-1'],novel:[]};
+  assert.throws(()=>host.checkpoint({...last,pins:[pins[0]]}),/1-1/);
+  host.checkpoint(last);
+  const claim={text:'待确认',refs:['2-1']};
+  const body={...draft(),judgment:claim,highlight:claim,tension:claim,
+    directions:[{...draft().directions[0],example:'撤回',refs:claim.refs}]};
+  assert.deepEqual(host.publishReport({round:2,draft:body}).pins,[]);
+});
+
+test('评审与投影均拒绝虚构、重复、不可见或带控制字符的保护句，失败不推进批次',async t=>{
+  const {host,view}=await fixture(t);
+  const state=view.status();
+  for(const bad of [null,{},[null],[{}],[{...pins[0],tag:'1-3'}],[pins[0],pins[0]],
+    ...[0,'','  ','\u2800','\u200b','\u202e','\ufe0f','只\u0000改','只\n改','只\u2060改',
+      '<!--只改日期-->','![只改日期](图.svg)','[查看](只改日期)']
+      .map(text=>[{tag:'1-1',text}])]){
+    assert.throws(()=>host.checkpoint({...review,pins:bad}));
+    assert.deepEqual(view.status(),state);
+    assert.throws(()=>buildPanorama({items,draft:draft(),pins:bad}));
+  }
+});
+
+test('保护句逐字匹配同源体验或三项推断，表格转义保留原句',()=>{
+  const report=buildPanorama({items,draft:draft(),pins});
+  assert.ok(report.markdown.includes('款项\\|条件\\\\均锁定'));
+  assert.deepEqual(report.pins,pins);
+  assert.equal(report.directions[0].example,pins[1].text);
+  for(const key of ['judgment','highlight','tension']){
+    const body=draft();
+    body.directions[0].example='改日期';
+    body[key]={text:'要求只改日期。',refs:['1-2']};
+    assert.throws(()=>buildPanorama({items,draft:body,pins}),/1-1/);
+    body[key].refs.push('1-1');
+    assert.deepEqual(buildPanorama({items,draft:body,pins}).pins,pins);
+  }
+});
+
+test('标题、理由、错组、媒体和隐藏注释均不算可见证据',()=>{
+  const body=draft(),phrase=pins[0].text;
+  body.title=body.directions[0].name=body.directions[0].basis=phrase;
+  body.directions[1].example+=phrase;
+  body.media={text:phrase,refs:['1-1']};
+  for(const example of ['只改 日期','<!--只改日期-->','可见<!--\n只改日期\n-->','<!--只改日期',
+    '&lt;!--只改日期--&gt;','<!-- --&gt;只改日期-->','<span hidden>只改日期</span>',
+    '<script>只改日期</script>','[查看](只改日期)','![只改日期](图.svg)']){
+    body.directions[0].example=example;
+    assert.throws(()=>buildPanorama({items,draft:body,pins}),/1-1/);
+  }
+  body.directions[0].example=phrase;
+  body.judgment.text='<!--';
+  body.highlight.text='-->';
+  assert.throws(()=>buildPanorama({items,draft:body,pins}),/1-1/);
+  body.judgment.text='<!--只改日期--> 仍要只改日期';
+  assert.deepEqual(buildPanorama({items,draft:body,pins}).pins,pins);
+});
+
+test('CLI 录入的保护句约束发布，漏句可补正，结束后只读回看原快照',async t=>{
+  const {id,host,view}=await fixture(t);
+  const cli=fileURLToPath(new URL('../experiments/native.mjs',import.meta.url));
+  const result=spawnSync(process.execPath,[cli,'checkpoint',id,'1','1','-'],
+    {input:JSON.stringify({...review,pins}),encoding:'utf8',timeout:5000});
+  assert.equal(result.status,0,result.stderr);
+  const state=view.status();
+  assert.deepEqual(state.pins,pins);
+  const body=draft();
+  body.directions[0].example='只改';
+  assert.throws(()=>host.publishReport({round:1,draft:{...body,pins:[]}}));
+  assert.throws(()=>host.publishReport({round:1,draft:body,pins:[]}),/1-1/);
+  assert.deepEqual(view.status(),state);
+  assert.throws(()=>view.getReport(),/未发布/);
+  const sent=host.publishReport({round:1,draft:draft()});
+  assert.equal(sent.canDeliver,true);
+  assert.deepEqual(sent.pins,pins);
+  sent.pins[0].text='篡改';
+  assert.throws(()=>host.publishReport({round:1,draft:draft()}),/已发布/);
+  host.end();
+  assert.deepEqual(view.getReport().pins,pins);
+  assert.equal(view.getReport().canDeliver,false);
+});
+
+test('基准逐题校验显式保护句，critical 独立标记来源',()=>{
+  const input={id:'变更',items,draft:draft(),critical:['1-1'],groups:[]};
+  const [plain,protectedCase]=metrics([input,{...input,id:'锁定',pins:[pins[1]]}]).cases;
+  assert.deepEqual(plain.pins,[]);
+  assert.deepEqual(protectedCase.pins,[pins[1]]);
+  assert.deepEqual(plain.critical,protectedCase.critical);
+  assert.equal(plain.markdown,protectedCase.markdown);
+  input.draft.directions[1].example='锁定';
+  assert.throws(()=>metrics([{...input,pins}]),/1-2/);
+});

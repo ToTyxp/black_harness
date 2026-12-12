@@ -4,15 +4,44 @@ function text(value,field){
   if(typeof value!=='string'||!value.trim())throw new Error(field+' 须为非空文本');
   return value;
 }
-function fields(value,allowed){
-  if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('草稿及其条目须为对象');
+function fields(value,allowed,label='草稿'){
+  if(!value||typeof value!=='object'||Array.isArray(value))throw new Error(label+'及其条目须为对象');
   for(const key of Object.keys(value)){
-    if(!allowed.includes(key))throw new Error('未知草稿字段 '+key);
+    if(!allowed.includes(key))throw new Error('未知'+label+'字段 '+key);
   }
 }
 function score(value,field){
   if(!Number.isFinite(value)||value<0||value>1)throw new Error(field+' 须为 0 到 1 的有限数');
   return value;
+}
+
+const invisible=/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/u;
+// 用保护句中禁止的字符隔开隐藏片段，避免两侧拼成一句。
+function visibleText(value,inComment=false){
+  const source=inComment?'<!--'+value:value;
+  const content=source.replace(/<!--[\s\S]*?(-->|$)/g,(_,end)=>{
+    inComment=!end;
+    return '\0';
+  });
+  const visible=content.replace(/&lt;!--[\s\S]*?(?:--&gt;|$)/gi,'\0')
+    .replace(/<(script|style|template)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,'\0')
+    .replace(/<([a-z][\w-]*)\b[^>]*?\shidden(?=[\s=>])[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,'\0')
+    .replace(/<\/?[a-z][\w-]*(?:\s[^>]*)?\/?>/gi,'\0')
+    .replace(/!\[[^\]]*\]|\]\([^)]*\)|^ {0,3}\[[^\]]+\]:.*$/gm,'\0');
+  return {visible,inComment};
+}
+export function validatePins(pins,tags,previous=[]){
+  if(!Array.isArray(pins))throw new Error('pins 须为数组');
+  const available=new Set(tags);
+  for(const {tag} of previous)available.delete(tag);
+  return Array.from(pins,pin=>{
+    fields(pin,['tag','text'],'保护句');
+    const {tag,text:phrase}=pin;
+    if(!available.delete(tag))throw new Error('保护句来源无效或重复 '+tag);
+    if(typeof phrase!=='string'||invisible.test(phrase)||!/[\p{L}\p{N}\p{P}\p{S}]/u.test(phrase)||
+       visibleText(phrase).visible!==phrase)throw new Error('保护句须为可见短句 '+tag);
+    return {tag,text:phrase};
+  });
 }
 
 function rank(directions,similarities){
@@ -54,21 +83,34 @@ function rank(directions,similarities){
 function inline(value){
   return value.replace(/[\r\n\u2028\u2029]+/g,' ').replace(/[\\|]/g,'\\$&');
 }
-function render({title,coverage,judgment,directions,highlight,tension,media,unfinished}){
+function render({title,coverage,judgment,directions,highlight,tension,media,unfinished,pins}){
+  const missing=new Map(pins.map(({tag,text})=>[tag,text]));
+  let inComment=false;
+  // 按陈列顺序跟踪跨字段注释，逐字匹配表格转义前的原文。
+  function show(value,refs=[]){
+    if(!missing.size)return value;
+    const part=visibleText(value,inComment);
+    inComment=part.inComment;
+    for(const tag of refs){
+      if(missing.has(tag)&&part.visible.includes(missing.get(tag)))missing.delete(tag);
+    }
+    return value;
+  }
   const blocks=[
-    `### ${inline(title)} · ${coverage.total} 份探索，${directions.length} 种方向`,
-    '**主控判断**',judgment.text,
+    `### ${inline(show(title))} · ${coverage.total} 份探索，${directions.length} 种方向`,
+    '**主控判断**',show(judgment.text,judgment.refs),
     ['| 方向 | 具体体验 | 原稿数 |','|---|---|---:|',
-      ...directions.map(d=>`| ${inline(d.name)} | ${inline(d.example)} | ${d.refs.length} |`)].join('\n'),
-    '**最值得注意的发现**',highlight.text,
-    '**仍未确定的分歧**',tension.text
+      ...directions.map(d=>`| ${inline(show(d.name))} | ${inline(show(d.example,d.refs))} | ${d.refs.length} |`)].join('\n'),
+    '**最值得注意的发现**',show(highlight.text,highlight.refs),
+    '**仍未确定的分歧**',show(tension.text,tension.refs)
   ];
+  if(missing.size)throw new Error('报告缺少同源可见保护句 '+[...missing.keys()].join('、'));
   if(media)blocks.push(media.text);
   if(unfinished.length)blocks.push(`另有 ${unfinished.length} 位作者未完成。`);
   return blocks.join('\n\n');
 }
 
-export function buildPanorama({items,draft,unfinished=[]}){
+export function buildPanorama({items,draft,unfinished=[],pins=[]}){
   if(!Array.isArray(items)||!items.length)throw new Error('缺少本轮原件');
   const tags=new Set();
   for(const item of items){
@@ -118,7 +160,7 @@ export function buildPanorama({items,draft,unfinished=[]}){
     ...(media===undefined?{}:{media:claim(media,'媒体')}),
     directions:rank([...ordered],similarities),
     similarities:similarities.map(pair=>[...pair]),
-    coverage:{total:items.length,tags:[...tags]},unfinished:[...unfinished]
+    coverage:{total:items.length,tags:[...tags]},unfinished:[...unfinished],pins:validatePins(pins,tags)
   };
   return {...report,markdown:render(report)};
 }
