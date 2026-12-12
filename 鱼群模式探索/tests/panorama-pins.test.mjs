@@ -387,6 +387,53 @@ test('后续引用只采信隐藏区间外有地址的定义，补正后仅交�
   assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
 });
 
+test('形似 HTML 标签的尖括号地址仍定义引用，补正正文后仅交付一次',async t=>{
+  const {host,view}=await fixture(t);
+  host.checkpoint({...review,pins});
+  const state=view.status(),body=draft();
+  body.directions[0].example='确认变更。';
+  body.judgment.text='[说明][只改日期](说明.md)';
+  for(const text of [
+    '[只改日期]: </docs>','[只改日期]: <docs> "说明"',
+    '> 1. [只改日期]:\r\n>    </docs>\r\n>    "说明"'
+  ]){
+    body.media={text,refs:['1-1']};
+    assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,text);
+    assert.deepEqual(view.status(),state);
+    assert.throws(()=>view.getReport(),/未发布/);
+  }
+  body.judgment.text+=' 确认后只改日期。';
+  const sent=host.publishReport({round:1,draft:body});
+  assert.equal(sent.canDeliver,true);
+  assert.ok(sent.markdown.includes(body.media.text));
+  assert.equal(view.getReport().canDeliver,false);
+  assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
+});
+
+test('后续链接可引用尖括号地址，隐藏片段中的同形地址无效',async t=>{
+  const {host,view}=await fixture(t);
+  host.checkpoint({...review,pins});
+  const state=view.status(),body=draft();
+  body.directions[0].example='确认变更。';
+  body.judgment.text='[说明][只改日期][b]';
+  for(const text of [
+    '[b]: <!--</docs>-->','[b]: <span hidden> </docs> </span>',
+    '[b]: <span> <!--b.md--> </span>','[b]: <docs>尾注','[b]: <docs> 尾注'
+  ]){
+    body.media={text,refs:['1-1']};
+    assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,text);
+    assert.deepEqual(view.status(),state);
+    assert.throws(()=>view.getReport(),/未发布/);
+  }
+  body.media.text='- [b]:\n  <docs>';
+  assert.equal(view.previewReport({round:1,draft:body}).canDeliver,false);
+  assert.deepEqual(view.status(),state);
+  body.media.text='[b]: </docs>';
+  assert.equal(host.publishReport({round:1,draft:body}).canDeliver,true);
+  assert.equal(view.getReport().canDeliver,false);
+  assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
+});
+
 test('图片和链接的隐藏部分跨字段延续，闭合后的正文和引用式链接文字可见',async t=>{
   const {host,view}=await fixture(t);
   host.checkpoint({...review,pins});

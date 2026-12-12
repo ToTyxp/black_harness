@@ -80,7 +80,7 @@ function definitionPart(value,start,containers){
   const {rest,depth,end}=linePrefix(value,gap.lastIndex,containers);
   return depth===containers.length&&/^ *$/.test(rest)?end:start;
 }
-function visibleMarkdown(value,state,definitions){
+function visibleMarkdown(value,state,definitions,angleTargets){
   const opener=/!\[|\]\[|\]\(|\r\n?|[\n\u2028\u2029]/g;
   const containers=[];
   let visible='',i=0;
@@ -90,10 +90,11 @@ function visibleMarkdown(value,state,definitions){
       if(def){
         visible+='\0';
         const destination=/<(?:\\.|[^>\\\r\n])*>|\S*/y;
-        destination.lastIndex=definitionPart(value,def.end,containers);
+        const start=definitionPart(value,def.end,containers);
+        destination.lastIndex=start;
         const [target]=destination.exec(value);
-        // 隐藏片段的占位符也匹配 \S，但不能作为引用地址的起点。
-        if(target&&target[0]!=='\0')definitions?.add(labelKey(def.label));
+        // 隐藏片段的占位符也匹配 \S，只有原文为尖括号地址时才采信。
+        if(target&&(target[0]!=='\0'||angleTargets?.has(start)))definitions?.add(labelKey(def.label));
         i=destination.lastIndex;
         const title=definitionPart(value,i,containers),quote=value[title];
         if(quote==='"'||quote==="'"||quote==='('){
@@ -152,6 +153,8 @@ function visibleMarkdown(value,state,definitions){
 // 用保护句中禁止的字符隔开隐藏片段，避免两侧拼成一句。
 function visibleText(value,state={containers:[]},definitions){
   const markup=/<!--|&lt;!--|--&gt;|<(\/?)([a-z][\w-]*)(?:\s[^>]*)?\/?>/gi;
+  const angle=/<(?:\\.|[^<>\\\r\n])*>(?=[ \t]*(?:$|[\r\n])|[ \t]+["'(])/y;
+  const angleTargets=definitions&&new Set();
   let visible='',start=0;
   while(start<value.length){
     // 注释和脚本、样式内只认各自的结束标记，容器则允许嵌套。
@@ -183,8 +186,13 @@ function visibleText(value,state={containers:[]},definitions){
     else if(tag==='style')state.end=/<\/style\s*>/gi;
     else if(tag==='template'||tag===state.containers.at(-1)||/\shidden(?=[\s=>])/i.test(token))
       state.containers.push(tag);
+    // </docs> 等地址与标签同形。仅记录隐藏区间外、后接行尾或标题的完整地址。
+    if(angleTargets&&exposed&&tag&&!state.end&&!state.containers.length){
+      angle.lastIndex=match.index;
+      if(angle.test(value)&&angle.lastIndex===start)angleTargets.add(visible.length-1);
+    }
   }
-  return visibleMarkdown(visible,state,definitions);
+  return visibleMarkdown(visible,state,definitions,angleTargets);
 }
 export function validatePins(pins,tags,previous=[]){
   if(!Array.isArray(pins))throw new Error('pins 须为数组');
