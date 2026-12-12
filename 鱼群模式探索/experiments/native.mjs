@@ -10,12 +10,15 @@ const help=`node experiments/native.mjs open [--panorama]
   give ID AUTHOR ROUND TITLE SAMPLE [--wave=N] [--stay|--standby]
   give-many ID AUTHOR ROUND JSON [--wave=N] [--stay|--standby]
   checkpoint ID ROUND WAVE JSON
-  publish ID ROUND JSON
+  preview ID ROUND JSON
+  publish ID ROUND JSON [--preview=PREVIEW_ID]
   report ID [ROUND]
   group ID ROUND JSON
   status ID [ROUND]
   wait ID ROUND [COUNT] [--wave=N]
-  end ID`;
+  end ID
+
+全景交付前先核对 preview 的 markdown 和 reading，发布时用 --preview= 传回该版 previewId。`;
 const body=s=>s==='-'?readFileSync(0,'utf8'):s;
 function parseFlags(tail){
   const reports=tail.filter(v=>v.startsWith('--report='));
@@ -44,16 +47,25 @@ async function main([op,id,...args]){
     }
   }
   const accepts=(n,...flags)=>args.length===n||(args.length===n+1&&flags.includes(args[n]));
+  if(op==='preview'||op==='publish'){
+    const hasPreview=op==='publish'&&args.length===3&&/^--preview=\S+$/.test(args[2]);
+    if((args.length!==2&&!hasPreview)||args[0].startsWith('--')||args[1].startsWith('--'))throw new Error(help);
+  }
   if(((op==='status'||op==='report')&&args.length>1)||(op==='end'&&args.length)||
      (op==='wait'&&args.length>2)||
      (op==='take'&&(!accepts(1,'--interrupt')||args[0]==='--interrupt'))||
-     ((op==='declare'||op==='checkpoint')&&args.length!==3)||((op==='group'||op==='publish')&&args.length!==2)||
+     ((op==='declare'||op==='checkpoint')&&args.length!==3)||(op==='group'&&args.length!==2)||
      (giveArgs&&!accepts(giveArgs,'--stay','--standby')))throw new Error(help);
-  const bus=openNativeSession(id,undefined,['wait','status','report'].includes(op));
+  const bus=openNativeSession(id,undefined,['wait','status','report','preview'].includes(op));
   try{
     if(op==='status')return bus.status(args.length?Number(args[0]):undefined);
     if(op==='report')return bus.getReport(args.length?Number(args[0]):undefined);
-    if(op==='publish')return bus.publishReport({round:Number(args[0]),draft:JSON.parse(body(args[1]))});
+    if(op==='preview'||op==='publish'){
+      const request={round:Number(args[0]),draft:JSON.parse(body(args[1]))};
+      if(op==='preview')return bus.previewReport(request);
+      if(args.length===3)request.previewId=args[2].slice('--preview='.length);
+      return bus.publishReport(request);
+    }
     if(op==='end')return bus.end();
     if(op==='wait')return await bus.wait(Number(args[0]),Number(args[1]??0),wave);
     if(op==='take')return await bus.take(args[0],{interrupt:args[1]==='--interrupt'});
