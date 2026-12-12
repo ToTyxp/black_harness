@@ -364,6 +364,9 @@ test('后续引用只采信隐藏区间外有地址的定义，补正后仅交�
   body.judgment.text='[说明][只改日期][b]';
   for(const text of [
     '[b]:','12)      [b]: b.md','> 12) 说明\n\n>     [b]: b.md',
+    '- [b]:\n  <!--\n  [b]: b.md\n  -->','[b]: <!--b.md-->',
+    '- [b]:\n  <!--\n  b.md\n  -->尾注',
+    '> 1. [b]:\r\n>    <span hidden>b.md</span>','[b]: &lt;!--b.md--&gt;',
     '<!--\n[b]: b.md\n-->','&lt;!--\n[b]: b.md\n--&gt;',
     '<script>\n[b]: b.md\n</script>','<div hidden>\n[b]: b.md\n</div>',
     '![图\n[b]: b.md\n](图.svg)','[图]: 图.svg "标题\n[b]: b.md\n"',

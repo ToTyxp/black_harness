@@ -92,7 +92,8 @@ function visibleMarkdown(value,state,definitions){
         const destination=/<(?:\\.|[^>\\\r\n])*>|\S*/y;
         destination.lastIndex=definitionPart(value,def.end,containers);
         const [target]=destination.exec(value);
-        if(target)definitions?.add(labelKey(def.label));
+        // 隐藏片段的占位符也匹配 \S，但不能作为引用地址的起点。
+        if(target&&target[0]!=='\0')definitions?.add(labelKey(def.label));
         i=destination.lastIndex;
         const title=definitionPart(value,i,containers),quote=value[title];
         if(quote==='"'||quote==="'"||quote==='('){
