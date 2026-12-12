@@ -1,0 +1,54 @@
+#!/usr/bin/env node
+import {readFileSync} from 'node:fs';
+import {createNativeSession,openNativeSession} from './native-bus.mjs';
+
+const help=`node experiments/native.mjs open
+  take ID AUTHOR
+  post|revise ID CURRENT TEXT [TAG...] [--proxy|--user] [--first]
+  give ID AUTHOR ROUND TITLE SAMPLE [--stay]
+  status ID [ROUND]
+  wait ID ROUND [COUNT]
+  end ID`;
+const body=s=>s==='-'?readFileSync(0,'utf8'):s;
+function parseFlags(tail){
+  const flags=tail.filter(v=>v.startsWith('--'));
+  if(new Set(flags).size!==flags.length||flags.some(v=>!['--user','--proxy','--first'].includes(v))||
+     (flags.includes('--user')&&flags.includes('--proxy')))throw new Error('发题参数无效');
+  const source=flags.includes('--user')?'user':flags.includes('--proxy')?'proxy':'unspecified';
+  return {source,first:flags.includes('--first'),refs:tail.filter(v=>!v.startsWith('--'))};
+}
+async function main([op,id,...args]){
+  if(!op||op==='--help')return help;
+  if(op==='open'){
+    if(id!==undefined)throw new Error(help);
+    return {id:createNativeSession(),round:0};
+  }
+  if(!id)throw new Error(help);
+  if((op==='status'&&args.length>1)||(op==='end'&&args.length)||
+     (op==='wait'&&args.length>2)||(op==='take'&&args.length!==1)||
+     (op==='give'&&args.length!==4&&!(args.length===5&&args[4]==='--stay')))throw new Error(help);
+  const bus=openNativeSession(id,undefined,op==='wait'||op==='status');
+  try{
+    if(op==='status')return bus.status(args.length?Number(args[0]):undefined);
+    if(op==='end')return bus.end();
+    if(op==='wait')return await bus.wait(Number(args[0]),Number(args[1]??0));
+    if(op==='take')return await bus.take(args[0]);
+    if(op==='give'){
+      const [author,n,title,input,stay]=args;
+      const result=bus.give({round:Number(n),author,title,sample:body(input)});
+      if(stay==='--stay')return await bus.take(author);
+      return result;
+    }
+    if(op==='post'||op==='revise'){
+      const [n,input,...tail]=args;
+      const {refs,source,first}=parseFlags(tail);
+      const result=bus.post({round:Number(n),input:body(input),revise:op==='revise',refs,source});
+      return first?await bus.wait(result.round):result;
+    }
+    throw new Error(help);
+  }finally{bus.close()}
+}
+try{
+  const result=await main(process.argv.slice(2));
+  console.log(typeof result==='string'?result:JSON.stringify(result));
+}catch(e){console.error(JSON.stringify({error:e.message}));process.exitCode=1}

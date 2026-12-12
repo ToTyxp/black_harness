@@ -1,5 +1,10 @@
 // Mutable experiment decisions live here, independent of all runtime modules.
 export const settings = Object.freeze({
+  nativePollMs: 100,
+  nativeStandbyMs: 180000,
+  nativeBusyMs: 2500,
+  nativeFirstMs: 20000,
+  nativeSampleLimit: 16000,
   models: {
     agy:{model:'gemini-4-hydrogen-low',effort:'low',fast:false},
     codex:{model:'gpt-6-sol',effort:'low',fast:true}
