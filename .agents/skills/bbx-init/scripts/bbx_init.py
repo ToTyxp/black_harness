@@ -50,8 +50,9 @@ STANDALONE = re.compile(r"(?:不允许|严禁|禁止|不得|永不|不接受|不
 CLAUSE = re.compile(r"[。！？；;?!\n|，,]|\.(?=\s|$)")
 PROTECTED_PATH = re.compile(r"(?:^|/)(?:assets?|materials?|corpus|素材|材料)(?:[-_./]|$)|"
                             r"(?:^|[-_./])(?:contracts?|protocols?|schemas?)(?:[-_./]|$)|合同|协议", re.I)
-PROTECTED_RULE = re.compile(r"受保护|代码合同|禁止修改|禁止覆盖|只读|不得改|不可改|read[- ]only|protected", re.I)
-MD_PATH = re.compile(r"`([^`\n]+\.md)`|\]\(([^)\n]+\.md)(?:#[^)\n]*)?\)", re.I)
+PROTECTED_RULE = re.compile(r"受保护|代码合同|(?:禁止|严禁|不得|不可|不允许)(?:修改|改动?|覆盖|编辑)|只读|read[- ]only|protected", re.I)
+BARE_GUIDE = re.compile(r"(?<![a-zA-Z0-9_./-])((?:AGENTS|CLAUDE|GEMINI)\.md)(?![a-zA-Z0-9_./-])")
+MD_PATH = re.compile(r"`([^`\n]+\.md)`|\[[^\]\n]*\]\(([^)\n]+\.md)(?:#[^)\n]*)?\)", re.I)
 TASKS = {
     "feature": ("开始新功能", ("design", "readme", "subsystem", "architecture", "agent_note")),
     "contract": ("改架构或接口", ("architecture", "subsystem", "design", "persistence_history", "agent_note")),
@@ -306,12 +307,18 @@ def protected_links(texts: dict, roles: dict) -> set[str]:
     for name, text in texts.items():
         if roles.get(name, category(name)) != "standing_rule" or is_frozen(name):
             continue
-        for line in text.splitlines():
-            if PROTECTED_RULE.search(line):
-                for code, link in MD_PATH.findall(line):
-                    target = code or link
-                    paths.update((target, posixpath.normpath(posixpath.join(posixpath.dirname(name), target))))
-    return paths.intersection(texts)
+        for clause in CLAUSE.split(text):
+            if not PROTECTED_RULE.search(clause):
+                continue
+            targets = {code or link for code, link in MD_PATH.findall(clause)}
+            targets.update(BARE_GUIDE.findall(MD_PATH.sub("", clause)))
+            for target in targets:
+                local = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
+                if local in texts:
+                    paths.add(local)
+                elif target in texts:
+                    paths.add(target)
+    return paths
 
 
 def report_conflicts(plan, texts: dict[str, str]) -> None:

@@ -307,6 +307,26 @@ class DocumentationInitTest(unittest.TestCase):
                 self.assertFalse(denied["write_enabled"])
                 self.assertIn("docs/guide.md", denied["rules_sha256"])
 
+    def test_external_read_only_context_does_not_protect_the_host_entry(self):
+        original = ("- **目标仓业务源码严格只读，零假设前置治理**：仅以已建项目为发现源，"
+                    "且绝不假设目标仓做过 `bbx init`、具备 `AGENTS.md` 或 `Makefile`；严禁修改目标仓源码。")
+        self.write("AGENTS.md", original + "\n子树入口 [AGENTS.md](docs/AGENTS.md) 本身禁止修改。")
+        self.write("docs/AGENTS.md", "子目录内的 `AGENTS.md` 本身禁止修改。")
+        self.write("docs/guide.md", "# Usage")
+        self.commit()
+        receipt = self.bootstrap()
+        self.assertTrue(receipt["write_enabled"])
+        self.assertTrue((self.repo / "AGENTS.md").read_text().startswith(original))
+        self.assertEqual((self.repo / "docs/AGENTS.md").read_text(), "子目录内的 `AGENTS.md` 本身禁止修改。")
+
+    def test_explicit_entry_protection_still_blocks_bootstrap(self):
+        for rule in ("AGENTS.md 本身禁止修改", "`AGENTS.md` 只读", "禁止编辑 [入口](AGENTS.md)"):
+            with self.subTest(rule=rule):
+                self.write("AGENTS.md", rule)
+                self.run_init(error="INVALID_INIT")
+                self.assertEqual((self.repo / "AGENTS.md").read_text(), rule)
+                self.assertFalse(self.receipt.exists())
+
     def test_no_writeback_rule_cannot_be_overridden_by_spec(self):
         self.write("AGENTS.md", "# 规则\n本仓永不回灌本仓代码或阻塞主流程。")
         self.write("docs/architecture.md", "# Overview")
