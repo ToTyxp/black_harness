@@ -20,3 +20,7 @@
 - **目录归位**：调研与设计归 [docs/](docs/)，实验原型、靶场脚本与跑分工具归本工作区子目录（如 `experiments/`、`benchmarks/`），严禁向仓库根目录外溢临时文件。
 - **缓存与秘钥隔离**：严禁提交 API Key、本地运行日志、大体积模型缓存或逃逸仓库的符号链接；临时产物与依赖目录（如 `node_modules/`、`.venv/`、`tmp/`、`logs/`）须受根目录 [.gitignore](../.gitignore) 覆盖。
 - **必读基线**：立项或启动新实验前先读 [README.md](README.md) 与 [docs/2026-12-03-swarm-research.md](docs/2026-12-03-swarm-research.md)。
+
+## 本地集成交互
+
+用户将本工作区的功能集成、实测和评审交给主智能体。已授权的鱼群单元通过验证后，主智能体用 `node scripts/land.mjs 'feat(swarm):中文短述' 具体文件...` 在当前 `codex/swarm-*` 本地分支直接提交，不逐项征求用户确认。只提交明确归属本单元的文件。合入 main、推送仍单独确认。保留平台审批、Git 钩子及主仓规则，入口不触及主分支合并、推送或发布。
