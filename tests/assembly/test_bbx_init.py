@@ -284,6 +284,29 @@ class DocumentationInitTest(unittest.TestCase):
         self.assertEqual(denied["templates"], [])
         self.assertEqual(json.loads(self.receipt.read_text()), receipt)
 
+    def test_domain_data_constraints_do_not_disable_review_of_ordinary_docs(self):
+        self.write("AGENTS.md", "受保护的合同见 [语义表](docs/design/vocabulary.md) 与 `docs/design/types.md`。")
+        self.write("README.md", "# 文档入口\n单元可以稳健细化，不回写地图。")
+        self.write("docs/authoring.md", "旧unknown字段不回写，以本次记录为准。")
+        self.write("docs/design/vocabulary.md", "组件细化不回写设计。")
+        self.write("docs/design/types.md", "只改授权单元，不回写粗图或原始回执。")
+        self.write("docs/design/JSON-CONTRACT.md", "不自动回写地图。")
+        self.write("docs/design/material-library/GOAL.md", "不回写素材地图。")
+        self.write("docs/guide.md", "The old field must not write back the current value.")
+        self.commit()
+        receipt = self.bootstrap()
+        self.assertTrue(receipt["write_enabled"])
+        self.assertEqual({r["path"] for r in receipt["documents"] if r["access"] == "edit"},
+                         {"README.md", "docs/authoring.md", "docs/guide.md"})
+        self.assertEqual(set(receipt["rules_sha256"]), {"AGENTS.md"})
+        for line in ("事后平台不得回写仓库。", "仓库禁止回灌", "禁止回灌", "- **不得回写**",
+                     "Do not write back.", "Hermes must not write back to this workspace."):
+            with self.subTest(line=line):
+                self.write("docs/guide.md", line)
+                denied = self.run_init(spec={"write_enabled": True})["receipt"]
+                self.assertFalse(denied["write_enabled"])
+                self.assertIn("docs/guide.md", denied["rules_sha256"])
+
     def test_no_writeback_rule_cannot_be_overridden_by_spec(self):
         self.write("AGENTS.md", "# 规则\n本仓永不回灌本仓代码或阻塞主流程。")
         self.write("docs/architecture.md", "# Overview")

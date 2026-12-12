@@ -11,6 +11,7 @@ import fcntl
 import hashlib
 import json
 import os
+import posixpath
 from pathlib import Path, PurePosixPath
 import re
 import secrets
@@ -42,6 +43,15 @@ CUSTOM_ROLES = set(TIER.values()) | {"readme", "package_readme", "reference", "s
 PROTECTED = re.compile(r"<!--[^>]*(?:generated|自动生成|read.only)|do not edit|勿手工修改|禁止手工修改", re.I)
 NO_FEEDBACK = re.compile(r"(?:不允许|严禁|禁止|不得|永不|不接受|不自动|不(?=回[写灌])|禁(?=回[写灌]))[^。\n]{0,32}(?:回灌|回写|自动写入)|"
                          r"(?:no|never|do not|must not)[ -](?:write[ -]?back|backfill|write to (?:the )?repo)", re.I)
+BAN_SCOPE = re.compile(r"仓库|本仓|原仓|目标仓|工作树|文档|治理平台|repo[- ]steward|hermes|"
+                       r"\brepo(?:sitory)?\b|\bworktree\b|\bdocs?\b|\bdocument(?:ation|s)?\b", re.I)
+STANDALONE = re.compile(r"(?:不允许|严禁|禁止|不得|永不|不接受|不|禁)(?:自动)?(?:回灌|回写|写入)|"
+                        r"(?:no|never|do not|must not)[ -](?:write[ -]?back|backfill)", re.I)
+CLAUSE = re.compile(r"[。！？；;?!\n|，,]|\.(?=\s|$)")
+PROTECTED_PATH = re.compile(r"(?:^|/)(?:assets?|materials?|corpus|素材|材料)(?:[-_./]|$)|"
+                            r"(?:^|[-_./])(?:contracts?|protocols?|schemas?)(?:[-_./]|$)|合同|协议", re.I)
+PROTECTED_RULE = re.compile(r"受保护|代码合同|禁止修改|禁止覆盖|只读|不得改|不可改|read[- ]only|protected", re.I)
+MD_PATH = re.compile(r"`([^`\n]+\.md)`|\]\(([^)\n]+\.md)(?:#[^)\n]*)?\)", re.I)
 TASKS = {
     "feature": ("开始新功能", ("design", "readme", "subsystem", "architecture", "agent_note")),
     "contract": ("改架构或接口", ("architecture", "subsystem", "design", "persistence_history", "agent_note")),
@@ -197,7 +207,7 @@ def category(name: str) -> str:
 
 def protected_document(name: str, role: str, data: bytes) -> bool:
     return (role in {"standing_rule", "skill", "agent_note", "postmortem"} or is_frozen(name)
-            or name.startswith(".") or "skills" in name.split("/")
+            or name.startswith(".") or "skills" in name.split("/") or bool(PROTECTED_PATH.search(name))
             or bool(NON_DOC_CONTENT.intersection(name.lower().split("/")))
             or bool(PROTECTED.search(data.decode("utf-8-sig"))))
 
@@ -275,13 +285,33 @@ def read_only(name: str, blocked: set[str]) -> bool:
     return any(name == b or name.startswith(b + "/") for b in blocked)
 
 
-def has_current_ban(name: str, content: str) -> bool:
-    """Rules may live in a top-level guide or a subtree. A role override cannot hide them."""
+def has_current_ban(name: str, content: str, *, standing=False) -> bool:
+    """Local domain constraints in prose must not disable an unrelated document workflow."""
     if is_frozen(name) or category(name) in {"skill", "postmortem"}:
         return False
     if category(name) == "agent_note" and PurePosixPath(name).name != "README.md":
         return False
-    return bool(NO_FEEDBACK.search(content))
+    if standing or category(name) == "standing_rule":
+        return bool(NO_FEEDBACK.search(content))
+    for clause in CLAUSE.split(content):
+        plain = clause.strip(" \t#*-+>_`.:：")
+        if STANDALONE.fullmatch(plain) or (NO_FEEDBACK.search(plain) and BAN_SCOPE.search(plain)):
+            return True
+    return False
+
+
+def protected_links(texts: dict, roles: dict) -> set[str]:
+    """Respect Markdown explicitly identified as protected by the owning repository."""
+    paths = set()
+    for name, text in texts.items():
+        if roles.get(name, category(name)) != "standing_rule" or is_frozen(name):
+            continue
+        for line in text.splitlines():
+            if PROTECTED_RULE.search(line):
+                for code, link in MD_PATH.findall(line):
+                    target = code or link
+                    paths.update((target, posixpath.normpath(posixpath.join(posixpath.dirname(name), target))))
+    return paths.intersection(texts)
 
 
 def report_conflicts(plan, texts: dict[str, str]) -> None:
@@ -473,7 +503,8 @@ def collect(plan: Plan, tracked: set[str], layout: dict, budgets: dict, spec: di
     for name, body in additions.items():
         require(relative(name).endswith(".md") and (name in {"README.md", "AGENTS.md"}
                 or name.startswith("docs/") and category(name) not in {"skill", "standing_rule", "postmortem"})
-                and not is_frozen(name) and not NON_DOC_CONTENT.intersection(name.casefold().split("/"))
+                and not is_frozen(name) and not PROTECTED_PATH.search(name)
+                and not NON_DOC_CONTENT.intersection(name.casefold().split("/"))
                 and not cannot_share(name, tracked, plan, layout),
                 f"禁止新增此文件 {name}")
         require(isinstance(body, str) and body.strip() and "\0" not in body
@@ -523,7 +554,7 @@ def document_grants(plan: Plan, texts: dict, layout: dict, spec: dict) -> tuple[
             "roles 只能为现有文档指定已知职责")
     blocked = spec.get("read_only", [])
     require(isinstance(blocked, list) and all(isinstance(name, str) for name in blocked), "read_only 需要路径列表")
-    blocked = set(map(relative, blocked))
+    blocked = set(map(relative, blocked)) | protected_links(texts, roles)
     require(type(spec.get("write_enabled", True)) is bool, "write_enabled 必须为布尔值")
     docs = []
     for name, body in sorted(texts.items()):
@@ -554,7 +585,7 @@ def governing_rules(plan: Plan, texts: dict, docs: list[dict], approved_template
     names = {str(d / leaf) for d in directories for leaf in RULE_NAMES}
     names.update(row["path"] for row in docs if row["category"] == "standing_rule"
                  and PurePosixPath(row["path"]).name not in RULE_NAMES and not is_frozen(row["path"]))
-    denied_by = {name for name, text in texts.items() if has_current_ban(name, text)}
+    denied_by = {name for name, text in texts.items() if has_current_ban(name, text, standing=name in names)}
     pending = {name: after for root, name, _, after in plan.writes if root == plan.repo}
     fingerprints = {}
     for name in sorted(names | denied_by | RULE_SETTINGS):
