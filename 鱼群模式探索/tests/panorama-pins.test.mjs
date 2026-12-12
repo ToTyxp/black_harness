@@ -434,6 +434,69 @@ test('后续链接可引用尖括号地址，隐藏片段中的同形地址无�
   assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
 });
 
+test('定义地址中的隐藏标签按地址解析，真实隐藏容器仍隔离正文',async t=>{
+  const {host,view}=await fixture(t);
+  host.checkpoint({...review,pins});
+  const state=view.status(),body=draft();
+  body.directions[0].example='确认变更。';
+  body.judgment.text='[说明][只改日期](说明.md)';
+  for(const text of [
+    '[只改日期]: <template>','[只改日期]: <script> "说明"',
+    '> 1. [只改日期]:\r\n>    <style>','- [只改日期]: <span hidden>'
+  ]){
+    body.media={text,refs:['1-1']};
+    assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,text);
+    assert.deepEqual(view.status(),state);
+    assert.throws(()=>view.getReport(),/未发布/);
+  }
+  for(const text of [
+    '<template>\n[图]: <template>\n只改日期\n</template></template>',
+    '[图]: <template>只改日期</template>','[图]: <span hidden> 只改日期 </span>'
+  ]){
+    body.judgment.text=text;
+    assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,text);
+    assert.deepEqual(view.status(),state);
+  }
+  body.judgment.text='[图]: <template>\n\n确认后只改日期。';
+  const sent=host.publishReport({round:1,draft:body});
+  assert.equal(sent.canDeliver,true);
+  assert.ok(sent.markdown.includes(body.judgment.text));
+  assert.equal(view.getReport().canDeliver,false);
+  assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
+});
+
+test('后续引用仅采信地址和标题完整且无尾注的定义，补正后仅交付一次',async t=>{
+  const {host,view}=await fixture(t);
+  host.checkpoint({...review,pins});
+  const state=view.status(),body=draft();
+  body.directions[0].example='确认变更。';
+  body.judgment.text='[说明][只改日期][b]';
+  for(const text of [
+    '[b]: <docs> "说明" 尾注',"[b]: b.md '说明'尾注",'[b]: b.md 尾注',
+    '[b]: <目录/图>尾注','[b]: <docs>"说明"','[b]: <docs> "未闭合',
+    '[b]: <docs','[b]: 目录(旧','[b]: b.md "说明\\"','[b]: b.md (说明(续)',
+    '[b]: b.md (说明) 尾注','[b]: b.md "标题\n续行" 尾注',
+    '> - [b]:\n>   <docs>\n>   "说明" 尾注','[b]: <template> "说明" 尾注'
+  ]){
+    body.media={text,refs:['1-1']};
+    assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,text);
+    assert.deepEqual(view.status(),state);
+    assert.throws(()=>view.getReport(),/未发布/);
+  }
+  for(const text of [
+    '[b]: <template>',"[b]: b.md '说明'  ",'[b]: b.md (说明)','[b]: b.md "标题\n续行"',
+    '[b]: 目录(旧)/图 "带\\"引号"','[b]: <docs> (说明\\)续)'
+  ]){
+    body.media.text=text;
+    assert.equal(view.previewReport({round:1,draft:body}).canDeliver,false);
+    assert.deepEqual(view.status(),state);
+  }
+  body.media.text='> - [b]:\r\n>   <docs>\r\n>   "说明"\t';
+  assert.equal(host.publishReport({round:1,draft:body}).canDeliver,true);
+  assert.equal(view.getReport().canDeliver,false);
+  assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
+});
+
 test('图片和链接的隐藏部分跨字段延续，闭合后的正文和引用式链接文字可见',async t=>{
   const {host,view}=await fixture(t);
   host.checkpoint({...review,pins});

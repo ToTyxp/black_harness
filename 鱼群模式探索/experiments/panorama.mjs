@@ -80,34 +80,109 @@ function definitionPart(value,start,containers){
   const {rest,depth,end}=linePrefix(value,gap.lastIndex,containers);
   return depth===containers.length&&/^ *$/.test(rest)?end:start;
 }
-function visibleMarkdown(value,state,definitions,angleTargets){
-  const opener=/!\[|\]\[|\]\(|\r\n?|[\n\u2028\u2029]/g;
+function lineEnd(value,i){
+  const tail=/[ \t]*(?:[\r\n]|$)/y;
+  tail.lastIndex=i;
+  return tail.test(value);
+}
+// 只在定义的地址位置优先读取尖括号地址。真实注释和不完整的地址仍交给 HTML 扫描。
+function destinationEnd(value,start){
+  const target=/(?!<!--|&lt;!--)(?:<(?:\\.|[^<>\\\r\n\0])*>|[^\s<>\0]+)/iy;
+  target.lastIndex=start;
+  if(!target.test(value))return start;
+  const end=target.lastIndex;
+  if(value[start]==='<')return end;
+  let depth=0;
+  for(let i=start;i<end;i++){
+    if(value[i]==='\\')i++;
+    else if(value[i]==='(')depth++;
+    else if(value[i]===')'&&--depth<0)return start;
+  }
+  return depth?start:end;
+}
+// 地址与可选标题完整占行才登记。无效定义中的标签形地址仍按 HTML 处理。
+function readDefinition(value,def,containers,state,definitions){
+  const start=definitionPart(value,def.end,containers);
+  const end=destinationEnd(value,start);
+  if(end===start)return start;
+  const fallback=value[start]==='<'?start:end;
+  let i=end;
+  const title=definitionPart(value,end,containers),quote=value[title];
+  if(title>end&&(quote==='"'||quote==="'"||quote==='(')){
+    const close=quote==='('?')':quote;
+    i=title+1;
+    while(i<value.length&&value[i]!==close){
+      const c=value[i++];
+      if(quote==='('&&c==='(')return fallback;
+      if(c==='\\'&&i<value.length&&!/[\r\n]/.test(value[i]))i++;
+      if(c==='\r'||c==='\n'){
+        const next=definitionPart(value,i-1,containers);
+        if(next<i||lineEnd(value,next))return fallback;
+        i=next;
+      }
+    }
+    if(i>=value.length){
+      // 未闭合的标题跨字段继续隐藏，不能借下一字段补全定义。
+      state.link={close,depth:1};
+      return i;
+    }
+    i++;
+  }
+  if(!lineEnd(value,i))return fallback;
+  definitions?.add(labelKey(def.label));
+  return i;
+}
+function markupState(state,token,closing,name){
+  const tag=name?.toLowerCase();
+  if(token==='<!--')state.end=/-->/g;
+  else if(!tag)state.escaped=true;
+  else if(closing){
+    if(tag===state.containers.at(-1))state.containers.pop();
+  }else if(tag==='script')state.end=/<\/script\s*>/gi;
+  else if(tag==='style')state.end=/<\/style\s*>/gi;
+  else if(tag==='template'||tag===state.containers.at(-1)||/\shidden(?=[\s=>])/i.test(token))
+    state.containers.push(tag);
+}
+// 用保护句中禁止的字符隔开隐藏片段，避免两侧拼成一句。
+function visibleText(value,state={containers:[]},definitions){
+  const markup=/<!--|&lt;!--|--&gt;|<(\/?)([a-z][\w-]*)(?:\s[^>]*)?\/?>/iy;
+  const opener=/(!\[|\]\[|\]\()|\r\n?|[\n\u2028\u2029]|[^!\]<&\r\n\u2028\u2029-]+|./y;
   const containers=[];
   let visible='',i=0;
   while(i<value.length){
+    if(state.end){
+      state.end.lastIndex=i;
+      if(!state.end.test(value))break;
+      i=state.end.lastIndex;
+      state.end=null;
+      visible+='\0';
+      continue;
+    }
+    const hidden=state.escaped||state.containers.length;
+    markup.lastIndex=i;
+    const token=markup.exec(value);
+    if(token){
+      i=markup.lastIndex;
+      if(token[0].toLowerCase()==='--&gt;'){
+        if(!hidden&&!state.link)visible+=token[0];
+        state.escaped=false;
+      }else{
+        visible+='\0';
+        markupState(state,...token);
+      }
+      continue;
+    }
+    if(hidden){i++;continue}
     if(!state.link){
       const def=(i===0||/[\r\n\u2028\u2029]/.test(value[i-1]))&&definitionAt(value,i,containers);
       if(def){
         visible+='\0';
-        const destination=/<(?:\\.|[^>\\\r\n])*>|\S*/y;
-        const start=definitionPart(value,def.end,containers);
-        destination.lastIndex=start;
-        const [target]=destination.exec(value);
-        // 隐藏片段的占位符也匹配 \S，只有原文为尖括号地址时才采信。
-        if(target&&(target[0]!=='\0'||angleTargets?.has(start)))definitions?.add(labelKey(def.label));
-        i=destination.lastIndex;
-        const title=definitionPart(value,i,containers),quote=value[title];
-        if(quote==='"'||quote==="'"||quote==='('){
-          i=title+1;
-          state.link={title:true,close:quote==='('?')':quote,depth:1};
-        }
+        i=readDefinition(value,def,containers,state,definitions);
       }else{
         opener.lastIndex=i;
         const match=opener.exec(value);
-        if(!match)return visible+value.slice(i);
-        visible+=value.slice(i,match.index);
         i=opener.lastIndex;
-        if(/^\s/.test(match[0])){
+        if(!match[1]){
           visible+=match[0];
           continue;
         }
@@ -129,12 +204,6 @@ function visibleMarkdown(value,state,definitions,angleTargets){
       continue;
     }
     const link=state.link,c=value[i++];
-    // 已开始的多行标题也不能越过所属列表项或引用块。
-    if(link.title&&containers.length&&/[\r\n]/.test(c)){
-      if(c==='\r'&&value[i]==='\n')i++;
-      if(linePrefix(value,i,containers).depth!==containers.length)state.link=null;
-      continue;
-    }
     // 目的地址允许嵌套括号。转义字符、尖括号地址和引号内的右括号不闭合链接。
     if(c==='\\'&&!/[\r\n]/.test(value[i])){i++;continue}
     if(link.quote){
@@ -149,50 +218,6 @@ function visibleMarkdown(value,state,definitions,angleTargets){
     }
   }
   return visible;
-}
-// 用保护句中禁止的字符隔开隐藏片段，避免两侧拼成一句。
-function visibleText(value,state={containers:[]},definitions){
-  const markup=/<!--|&lt;!--|--&gt;|<(\/?)([a-z][\w-]*)(?:\s[^>]*)?\/?>/gi;
-  const angle=/<(?:\\.|[^<>\\\r\n])*>(?=[ \t]*(?:$|[\r\n])|[ \t]+["'(])/y;
-  const angleTargets=definitions&&new Set();
-  let visible='',start=0;
-  while(start<value.length){
-    // 注释和脚本、样式内只认各自的结束标记，容器则允许嵌套。
-    const pattern=state.end??markup;
-    pattern.lastIndex=start;
-    const match=pattern.exec(value);
-    const exposed=!state.end&&!state.escaped&&!state.containers.length;
-    if(exposed)visible+=value.slice(start,match?.index);
-    if(!match)break;
-    start=pattern.lastIndex;
-    const [token,closing,name]=match;
-    // 转义注释可与真实 HTML 交叠，闭合时只解除自身的隐藏状态。
-    if(token.toLowerCase()==='--&gt;'){
-      if(exposed)visible+=token;
-      state.escaped=false;
-      continue;
-    }
-    visible+='\0';
-    if(state.end){
-      state.end=null;
-      continue;
-    }
-    const tag=name?.toLowerCase();
-    if(token==='<!--')state.end=/-->/g;
-    else if(!tag)state.escaped=true;
-    else if(closing){
-      if(tag===state.containers.at(-1))state.containers.pop();
-    }else if(tag==='script')state.end=/<\/script\s*>/gi;
-    else if(tag==='style')state.end=/<\/style\s*>/gi;
-    else if(tag==='template'||tag===state.containers.at(-1)||/\shidden(?=[\s=>])/i.test(token))
-      state.containers.push(tag);
-    // </docs> 等地址与标签同形。仅记录隐藏区间外、后接行尾或标题的完整地址。
-    if(angleTargets&&exposed&&tag&&!state.end&&!state.containers.length){
-      angle.lastIndex=match.index;
-      if(angle.test(value)&&angle.lastIndex===start)angleTargets.add(visible.length-1);
-    }
-  }
-  return visibleMarkdown(visible,state,definitions,angleTargets);
 }
 export function validatePins(pins,tags,previous=[]){
   if(!Array.isArray(pins))throw new Error('pins 须为数组');
