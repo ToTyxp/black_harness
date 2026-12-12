@@ -1,5 +1,11 @@
 """Public values passed between the launcher and the host guard."""
 
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Protocol
+
+from .worktree_contract import BranchInstanceSnapshot
+
 RELAY_AGENT = "bbx-relay"
 SQUAD_AGENT = "bbx-squad-lead"
 LEAD_TIERS = ("flash", "inherit")
@@ -7,3 +13,17 @@ RELAY_RESUME = {
     "sync": "同步冻结基准并复验交卷，保留已用修复额度。",
     "repair": "主控批准在原边界内续批一个修复窗口，按原规程复审交卷。",
 }
+
+
+@dataclass(frozen=True)
+class LeadReply:
+    conversation: str
+    recipient: str
+    report_json: str
+    usage: tuple[tuple[str, int], ...]
+    duration_ms: int
+
+
+class LeadPort(Protocol):
+    def dispatch(self, repo: Path, snapshot: BranchInstanceSnapshot, tier: str, *,
+                 conversation: Optional[str], action: Optional[str]) -> LeadReply: ...

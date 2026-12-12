@@ -41,4 +41,4 @@ from ._cli_options import (
 from .runner_contract import VALID_REASONING_EFFORTS as VALID_REASONING_EFFORTS
 
 # The MCP bridge reads this literal from the target runtime snapshot.
-CLI_CONTRACT_VERSION = "10.5"
+CLI_CONTRACT_VERSION = "10.6"

@@ -153,6 +153,9 @@ def _option_rules_error(
     if subcommand == "branch":
         if not any(options.get(flag, "").strip() for flag in ("--plan", "--goal")):
             return "branch requires --plan or --goal"
+    elif subcommand == "lead":
+        if ("--action" in options) != ("--conversation" in options) or not options.get("--conversation", "id").strip():
+            return "lead requires --conversation and --action together for a continuation"
     elif subcommand == "work":
         if "--slices" in options or "--slices-file" in options:
             for flag in ("--allow", "--context-refs"):

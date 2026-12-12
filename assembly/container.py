@@ -11,11 +11,13 @@ import time
 from typing import Optional
 
 from assembly._defaults import DEFAULT_CONFIG_DIR, DEFAULT_LOG_DIR
+from boxes.agy_relay import AgyRelay
 from boxes.codex_runner import CodexRunner
 from boxes.fact_ledger import FactLedger
 from boxes.security_guard import SecurityGuard
 from boxes.worktree_occ import WorktreeOccEngine
 from contracts.ledger_contract import FactEventInput
+from contracts.lead_contract import LeadPort
 from contracts.runner_contract import TurnRequest, TurnResult
 from vocab import BbxError, parse_branch_ref, parse_commit_oid
 
@@ -73,6 +75,7 @@ class RuntimeContainer:
     config_dir: Path
     log_dir: Path
     prompts_dir: Path
+    relay: LeadPort
 
 
 def safe_append_event(ledger: FactLedger, event: FactEventInput) -> str:
@@ -174,4 +177,5 @@ def build_runtime(
         config_dir=cfg,
         log_dir=logs,
         prompts_dir=prompts_dir,
+        relay=AgyRelay(cfg),
     )

@@ -49,7 +49,7 @@ _PATH_KEYS = frozenset({
 _BOUND_COMMANDS = frozenset({"run", "reverify", "recast"})
 _READ_BBX = frozenset({"help", "status", "gc"})
 _SQUAD_LEAD_BBX = _READ_BBX | _BOUND_COMMANDS | {"work", "review", "land-batch", "exec", "update-spec"}
-_COORDINATOR_BBX = _SQUAD_LEAD_BBX | {"branch", "merge-branch"}
+_COORDINATOR_BBX = _SQUAD_LEAD_BBX | {"branch", "merge-branch", "lead"}
 _BRANCH_RUN_COMMANDS = _BOUND_COMMANDS | {"land-batch", "update-spec"}
 
 

@@ -183,6 +183,12 @@ class WorktreeOccPort(Protocol):
         """Read one registered, unsealed delivery instance or raise BbxError."""
         ...
 
+    def verified_delivery(
+        self, repo: Path, snapshot: BranchInstanceSnapshot, verified_sha: str,
+    ) -> BranchReviewRecord:
+        """Verify a clean delivery and a fresh review appended since dispatch without merging."""
+        ...
+
     def open_branch_review(self, repo: Path, branch: str) -> AbstractContextManager[BranchReviewSnapshot]: ...
 
     def verify_checkout(self, checkout: Path, command: str) -> Mapping[str, Any]:

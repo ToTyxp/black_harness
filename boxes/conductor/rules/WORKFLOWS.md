@@ -5,7 +5,7 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 
 # BBX 派工与合流手册
 
-主控使用 11 个原生 MCP 工具。CLI 提供对应的 11 个子命令及 `recast`、`gc`，共 13 个。示例使用 `~/.gemini/config/plugins/bbx-runtime/bin/bbx`，设置 `BBX_RUNTIME_BIN` 时改用该变量指向的可执行文件。MCP 的仓库和文件参数传宿主绝对路径。`bbx_review` 自动从同快照只读 `bbx-conductor/prompts/` 加载审查提示词与 `CODE_REVIEW_SCHEMA.json`，并将归档报告自动落盘至工作树外的受控只读 `scratch/` 或临时目录（`--out` 同样禁止写入 `child_wt`）；`bbx_exec` 的提示词与 Schema 参数同样严禁指向 `child_wt` 或切片工作树。
+主控使用 11 个原生 MCP 工具。CLI 提供对应的 11 个子命令及 `lead`、`recast`、`gc`，共 14 个。示例使用 `~/.gemini/config/plugins/bbx-runtime/bin/bbx`，设置 `BBX_RUNTIME_BIN` 时改用该变量指向的可执行文件。MCP 的仓库和文件参数传宿主绝对路径。`bbx_review` 自动从同快照只读 `bbx-conductor/prompts/` 加载审查提示词与 `CODE_REVIEW_SCHEMA.json`，并将归档报告自动落盘至工作树外的受控只读 `scratch/` 或临时目录（`--out` 同样禁止写入 `child_wt`）；`bbx_exec` 的提示词与 Schema 参数同样严禁指向 `child_wt` 或切片工作树。
 
 | 用途 | MCP 工具 | CLI 等价入口 |
 | --- | --- | --- |
@@ -37,6 +37,19 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 ```text
 [SUBAGENT_LOCK role=squad_lead branch=feat/<slug> repo=<repo_real> protect=<csv>]
 ```
+
+### Codex 主控派遣 AGY 队长
+
+Codex 在登记树干与子分支时均显式传 `--coordinator codex`。首次用 CLI 的 `lead`，按编排复杂度选 `flash` 或 `inherit`。运行时用已登记的真实仓库、分支和保护范围构造锁。每个分支实例同一契约版本只启动一次，续批或基准同步沿用回执的 `conversation` 和原档位。
+
+```text
+~/.gemini/config/plugins/bbx-runtime/bin/bbx branch <repo> --branch feat/<slug> --coordinator codex --plan <plan_file> --gate "<gate_cmd>"
+~/.gemini/config/plugins/bbx-runtime/bin/bbx lead <repo> --branch feat/<slug> --tier flash
+~/.gemini/config/plugins/bbx-runtime/bin/bbx lead <repo> --branch feat/<slug> --tier inherit --conversation <cid> --action sync
+~/.gemini/config/plugins/bbx-runtime/bin/bbx lead <repo> --branch feat/<slug> --tier flash --conversation <cid> --action repair
+```
+
+AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话的模型用量，`relay_duration_ms` 为包含等待队长在内的本次总耗时。工兵、审查和队长的用量不得与回传会话重复累计。交卷以本次新归档且通过快照复核的 `review` 和 `verified_sha` 为准。缺少有效交卷时按错误码与实证处理，禁止自行替换队长。
 
 ## `bbx_work` 隔离派工
 

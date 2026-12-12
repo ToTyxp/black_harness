@@ -217,6 +217,8 @@ def build_release_snapshot(
                 (rt_dir / "boxes" / "__init__.py").write_text('"""Exported runtime boxes."""\n', encoding="utf-8")
                 for box in RUNTIME_BOXES:
                     _copy_clean_tree(src_root / "boxes" / box, rt_dir / "boxes" / box)
+                if (src_root / "boxes/agy_relay").is_dir():
+                    _copy_clean_tree(src_root / "boxes/agy_relay", rt_dir / "boxes/agy_relay")
                 (rt_dir / "assembly").mkdir(parents=True, exist_ok=True)
                 for mod in ("__init__.py", "container.py", "bbx_cli.py", "bbx_mcp.py", "runtime_hook.py"):
                     if not (src_root / "assembly" / mod).is_file():

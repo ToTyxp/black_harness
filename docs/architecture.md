@@ -46,7 +46,7 @@ flowchart TB
 
 ## 3. 运行时入口、乐观派工与只读观测
 
-`bbx-runtime` 的 [CLI 契约](../contracts/cli_contract.py) 10.5 定义 13 个子命令。[无状态 Stdio MCP 桥](../assembly/bbx_mcp.py) 据此派生 11 个工具。`recast` 与 `gc` 仅经 CLI 暴露。
+`bbx-runtime` 的 [CLI 契约](../contracts/cli_contract.py) 10.6 定义 14 个子命令。[无状态 Stdio MCP 桥](../assembly/bbx_mcp.py) 据此派生 11 个工具。`lead`、`recast` 与 `gc` 仅经 CLI 暴露。
 
 Plan 树干 `feat/<plan>` 从 `main` 迁出。单线直接在树干派工。并行子分支 `feat/<plan>--<sub>` 用 `--base` 绑定树干，受审后由主控用 `merge-branch` 合回冻结父分支，无需确认。只有树干可用 `merge-main` 合回 `main` 并触发确认。
 

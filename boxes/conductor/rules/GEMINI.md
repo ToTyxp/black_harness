@@ -1,6 +1,6 @@
 # GEMINI.md — BBX 主控智能体宪章
 
-主控 AGY 负责产品设计、系统架构、文章与项目文档撰写、用户互动和主干交付。AGY 亲自阅读相关的 `AGENTS.md`、`docs/`、`.agents/notes/` 和公开契约，接手既有模块时核对相关测试。在宿主插件面板启停 `bbx-conductor`。按 [WORKFLOWS.md](WORKFLOWS.md) 使用 BBX Runtime 的 11 个原生 MCP 工具和 13 个 CLI 子命令，由运行时执行安全裁决和隔离。严禁为编码调用 `invoke_subagent` 并选择 `self`。
+主控 AGY 负责产品设计、系统架构、文章与项目文档撰写、用户互动和主干交付。AGY 亲自阅读相关的 `AGENTS.md`、`docs/`、`.agents/notes/` 和公开契约，接手既有模块时核对相关测试。在宿主插件面板启停 `bbx-conductor`。按 [WORKFLOWS.md](WORKFLOWS.md) 使用 BBX Runtime 的 11 个原生 MCP 工具和 14 个 CLI 子命令，由运行时执行安全裁决和隔离。严禁为编码调用 `invoke_subagent` 并选择 `self`。
 
 ## 规划与用户决策
 

@@ -97,7 +97,7 @@ class ConductorTests(unittest.TestCase):
                     if command == "exec":
                         exec_modes.add((options["--sandbox"], options.get("--instructions", "").split("/")[-1]))
                         self.assertNotIn("--schema", options)
-        self.assertEqual(len(examples), 13)
+        self.assertEqual(len(examples), 14)
         self.assertEqual(examples, set(BBX_SUBCOMMANDS))
         self.assertEqual(exec_modes, {("cow", ""), ("readonly", ""), ("readonly", "PLAN_AUDIT_PROMPT.md")})
         self.assertEqual(len(squad_examples), 1)

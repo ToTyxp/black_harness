@@ -47,9 +47,9 @@ class CliContractTests(unittest.TestCase):
         self.parser = build_bbx_parser(ArgumentParser, handlers, description="BBX test")
 
     def test_consolidated_subcommands(self):
-        self.assertEqual(CLI_CONTRACT_VERSION, "10.5")
+        self.assertEqual(CLI_CONTRACT_VERSION, "10.6")
         self.assertEqual(set(BBX_SUBCOMMANDS), {
-            "branch", "work", "review", "exec", "merge-main", "merge-branch", "status",
+            "branch", "lead", "work", "review", "exec", "merge-main", "merge-branch", "status",
             "run", "reverify", "update-spec", "recast", "land-batch", "gc",
         })
         work = self.parser.parse_args([

@@ -660,6 +660,36 @@ def _handle_exec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
     return payload, (0 if turn.ok else (turn.exit_code or 1))
 
 
+def _handle_lead(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
+    _check_host_paths(rt, "lead", {"repo": str(args.repo)})
+    snapshot = rt.occ.active_branch(args.repo, args.branch)
+    reply = rt.relay.dispatch(args.repo, snapshot, args.tier, conversation=args.conversation, action=args.action)
+    branch = snapshot.target_ref.removeprefix("refs/heads/")
+    metadata = {
+        "branch": branch, "instance_id": snapshot.instance_id, "contract_version": snapshot.contract_version,
+        "conversation": reply.conversation, "recipient": reply.recipient, "tier": args.tier,
+        "relay_usage": dict(reply.usage), "relay_duration_ms": reply.duration_ms,
+    }
+    report = json.loads(reply.report_json)
+    details = {**metadata, "report": report}
+    if report.get("error"):
+        raise BbxError("lead", "LEAD_BLOCKED", str(report["error"]), details=details)
+    if report.get("branch") != branch:
+        raise BbxError("lead", "LEAD_BRANCH_MISMATCH", branch, details=metadata)
+    sha = report.get("verified_sha")
+    if (report.get("review_verdict") != "PASS" or report.get("intent_aligned") is not True
+            or not isinstance(sha, str) or not sha or sha != report.get("reviewed_sha")):
+        raise BbxError("lead", "LEAD_NOT_VERIFIED", branch, details=details)
+    try:
+        review = rt.occ.verified_delivery(args.repo, snapshot, sha)
+    except BbxError as exc:
+        exc.details.update(metadata)
+        raise
+    if report.get("base_ref") != review.base_ref or report.get("base_sha") != review.main_base_sha:
+        raise BbxError("lead", "LEAD_BASE_MISMATCH", branch, details=metadata)
+    return {"ok": True, **details, "verified_sha": review.reviewed_sha, "review": asdict(review)}, 0
+
+
 def _handle_status(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
     payload: dict[str, Any] = {"ok": True, "contract_version": CLI_CONTRACT_VERSION}
     if args.probe or args.stats:
@@ -682,6 +712,7 @@ def _handle_gc(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], i
 
 _HANDLERS = {
     "branch": _handle_branch,
+    "lead": _handle_lead,
     "work": _handle_work,
     "review": _handle_review,
     "run": _handle_run,

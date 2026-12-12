@@ -4,7 +4,7 @@ BBX V10 采用 **「顶层总装 `assembly/` + 契约接缝 `contracts/` + 隔�
 
 ## 核心能力与三件套正交导出
 
-- **`bbx-runtime`（无头沙箱工兵底座）**：主控用 `bbx branch` 创建交付分支工作树并冻结契约。`bbx work` 继承分支契约，在隔离克隆中执行单任务或并行切片并在临时检出副本中验测。`bbx review` 对干净的交付分支进行隔离审查，自动归档报告并将最新阻断报告接力给修复批次。CLI 10.5 提供 13 个子命令，宿主启动的无状态 Stdio 桥 `bbx-mcp` 暴露 11 个工具。运行时还提供 `bbx exec --sandbox readonly|cow`、`bbx status --probe`、回环代理闭锁、`codex app-server` 热池、分槽 Fail-Closed 宿主钩子与追加事实账本。
+- **`bbx-runtime`（无头沙箱工兵底座）**：主控用 `bbx branch` 创建交付分支工作树并冻结契约。`bbx work` 继承分支契约，在隔离克隆中执行单任务或并行切片并在临时检出副本中验测。`bbx review` 对干净的交付分支进行隔离审查，自动归档报告并将最新阻断报告接力给修复批次。CLI 10.6 提供 14 个子命令，宿主启动的无状态 Stdio 桥 `bbx-mcp` 暴露 11 个工具。运行时还提供 `bbx exec --sandbox readonly|cow`、`bbx status --probe`、回环代理闭锁、`codex app-server` 热池、分槽 Fail-Closed 宿主钩子与追加事实账本。
 - **`bbx-conductor`（0 行 Python 纯编排规则包）**：独立导出主控宪章、派工手册、`bbx-squad-lead` 按需恢复专家、`/bbx-plan-max` 只读核验技能及审查指令模板；首锚点采用宿主原生计划 `Proceed`，尾锚点由底座钩子对 `merge-main` 返回 `force_ask` 强制人工逐次确认，可在宿主插件面板直接开关。
 - **`bbx-observer`（纯只读观测侧车）**：仅通过无副作用的 `bbx status --pool` 与只读账本查询展示实时吞吐率、缓存命中率、活跃工兵与工作区批次/合流/事件列表；本体零后台常驻守护任务，事后治理与架构蓝图由仓外独立工具消费事实账本完成。
 
@@ -24,6 +24,7 @@ BBX V10 采用 **「顶层总装 `assembly/` + 契约接缝 `contracts/` + 隔�
 | Subcommand | Operands | Options |
 | --- | --- | --- |
 | `branch` | `<repo>` | `--branch <value>` (required), `--coordinator <agy\|codex>`, `--base <value>`, `--plan <path>`, `--goal <value>`, `--gate <value>` (required), `--protect <value>`, `--agy-session <value>`, `--reset` |
+| `lead` | `<repo>` | `--branch <value>` (required), `--tier <flash\|inherit>` (required), `--conversation <value>`, `--action <sync\|repair>` |
 | `work` | `<repo>` | `--branch <value>` (required), `--intent <value>`, `--verify-cmd <value>`, `--allow <value>`, `--protect <value>`, `--context-refs <value>`, `--plan <path>`, `--prior-review <path>`, `--agy-session <value>`, `--model <value>`, `--effort <low\|medium\|high\|xhigh\|max>`, `--max-attempts <value>`, `--run-id <value>`, `--slices <value>` or `--slices-file <path>` |
 | `review` | `<repo>` | `--branch <value>` (required), `--focus <value>`, `--multi-agent`, `--gate <value>`, `--plan <path>`, `--prior-review <path>`, `--protect <value>`, `--out <path>`, `--agy-session <value>`, `--effort <low\|medium\|high\|xhigh\|max>`, `--model <value>` |
 | `exec` | `<repo>` | `--instructions <path>`, `--schema <path>`, `--out <path>`, `--sandbox <readonly\|cow>` (default `readonly`), `--effort <low\|medium\|high\|xhigh\|max>`, `--model <value>`, `--session <value>`, `--agy-session <value>`, `--multi-agent`, `--prompt <path>` or `--prompt-text <value>` |

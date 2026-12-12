@@ -160,17 +160,78 @@ class OccCoordinatorExam(OccTestBase):
         self.assertEqual(changed.exception.code, "NON_FAST_FORWARD")
         self.assertFalse((self.repo / "title").exists())
 
+    def test_delivery_requires_new_review_and_clean_child_but_preserves_dirty_main(self):
+        self.configure(coordinator="codex")
+        tip = self.change()
+        self.review()
+        before = self.engine.active_branch(self.repo, "delivery")
+        check = self.engine.verified_delivery
+        with self.assertRaises(BbxError) as replay:
+            check(self.repo, before, tip)
+        self.assertEqual(replay.exception.code, "NEW_REVIEW_REQUIRED")
+        self.review(verdict="ISSUES_FOUND")
+        with self.assertRaises(BbxError):
+            check(self.repo, before, tip)
+        expected = self.review()
+        for invalid in (self.base, tip[:8]):
+            with self.assertRaises(BbxError):
+                check(self.repo, before, invalid)
+        dirty = self.engine.resolve_child_worktree(self.repo, "delivery").child_wt / "untracked"
+        dirty.touch()
+        with self.assertRaises(BbxError) as unclean:
+            check(self.repo, before, tip)
+        self.assertEqual(unclean.exception.code, "DIRTY_CHILD_WORKTREE")
+        dirty.unlink()
+        (self.repo / "base.txt").write_text("local edits", encoding="utf-8")
+        after = self.engine.active_branch(self.repo, "delivery")
+        self.assertEqual(check(self.repo, before, tip), expected)
+        self.assertEqual(self.engine.active_branch(self.repo, "delivery"), after)
+        self.assertEqual((self.repo / "base.txt").read_text(), "local edits")
+        self.assertEqual(_git.head(self.repo), self.base)
+        self.review(aligned=False)
+        with self.assertRaises(BbxError):
+            check(self.repo, before, tip)
+
+    def test_delivery_checks_instance_version_and_current_evidence(self):
+        plan = self.root / "plan.md"
+        plan.write_text("task", encoding="utf-8")
+        before = self.configure(contract=replace(self.contract, plan=str(plan), goal=""), coordinator="codex")
+        tip = self.change()
+        self.review(digest=sha256(plan.read_bytes()).hexdigest())
+        plan.write_text("changed", encoding="utf-8")
+        with self.assertRaises(BbxError) as drift:
+            self.engine.verified_delivery(self.repo, before, tip)
+        self.assertEqual(drift.exception.code, "DELIVERY_REVIEW_REQUIRED")
+        updated = self.configure()
+        self.review()
+        with self.assertRaises(BbxError) as version:
+            self.engine.verified_delivery(self.repo, before, tip)
+        self.assertEqual(version.exception.code, "BRANCH_INSTANCE_MISMATCH")
+        fresh = self.configure(reset=True)
+        self.review()
+        with self.assertRaises(BbxError) as identity:
+            self.engine.verified_delivery(self.repo, updated, tip)
+        self.assertEqual(identity.exception.code, "BRANCH_INSTANCE_MISMATCH")
+        (self.repo / "advance").touch()
+        commit_paths(self.repo, "Advance main", "advance")
+        with self.assertRaises(BbxError) as stale:
+            self.engine.verified_delivery(self.repo, fresh, tip)
+        self.assertEqual(stale.exception.code, "DELIVERY_REVIEW_REQUIRED")
+
     def test_child_checks_both_objectives_but_needs_no_prompt(self):
         self.configure(coordinator="codex")
-        self.configure("leaf", replace(self.contract, base_ref="feat/delivery"))
+        before = self.configure("leaf", replace(self.contract, base_ref="feat/delivery"))
         tip = self.change("leaf")
         with self.assertRaises(BbxError):
             self.engine.merge_branch(self.repo, "leaf", tip)
         self.review("leaf")
         self.configure(contract=replace(self.contract, goal="New parent"))
         with self.assertRaises(BbxError):
+            self.engine.verified_delivery(self.repo, before, tip)
+        with self.assertRaises(BbxError):
             self.engine.merge_branch(self.repo, "leaf", tip)
-        self.review("leaf")
+        accepted = self.review("leaf")
+        self.assertEqual(self.engine.verified_delivery(self.repo, before, tip), accepted)
         merged = self.engine.merge_branch(self.repo, "leaf", tip)
         self.assertTrue(merged["merged_child"]["review_passed"])
         self.assertEqual(_git.head(self.repo), self.base)

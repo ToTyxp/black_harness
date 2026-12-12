@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 from .worktree_contract import BRANCH_COORDINATORS
+from .lead_contract import LEAD_TIERS, RELAY_RESUME
 
 from .runner_contract import VALID_REASONING_EFFORTS
 
@@ -45,6 +46,15 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--protect"),
             OptionSpec("--agy-session"),
             OptionSpec("--reset", takes_value=False),
+        ),
+    ),
+    "lead": SubcommandSpec(
+        "lead",
+        options=(
+            OptionSpec("--branch", required=True),
+            OptionSpec("--tier", required=True, choices=LEAD_TIERS),
+            OptionSpec("--conversation"),
+            OptionSpec("--action", choices=tuple(RELAY_RESUME)),
         ),
     ),
     "work": SubcommandSpec(

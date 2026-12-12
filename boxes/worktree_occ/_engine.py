@@ -12,7 +12,8 @@ from uuid import uuid4
 from contracts.guard_contract import BranchWorktreeStatus
 from contracts.worktree_contract import (
     DEFAULT_BATCH_MAX_ATTEMPTS, STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT,
-    WORK_VERIFY_PASS_TAIL_CHARS, BranchContract, GitFenceCallable, SliceSpec, WorkerTurnCallable,
+    WORK_VERIFY_PASS_TAIL_CHARS, BranchContract, BranchInstanceSnapshot, BranchReviewRecord, GitFenceCallable,
+    SliceSpec, WorkerTurnCallable,
 )
 from vocab import BbxError, parse_run_id, parse_slice_id
 
@@ -263,6 +264,10 @@ class WorktreeOccEngine:
     def active_branch(self, repo: Path, branch: str):
         repo, state = g.repository(repo)
         return delivery.active_branch(repo, state, delivery.child_ref(branch))
+
+    def verified_delivery(self, repo: Path, snapshot: BranchInstanceSnapshot, verified_sha: str) -> BranchReviewRecord:
+        repo, state = g.repository(repo)
+        return delivery.verified_delivery(repo, state, snapshot, verified_sha)
 
     def open_branch_review(self, repo: Path, branch: str):
         repo, state = g.repository(repo)
