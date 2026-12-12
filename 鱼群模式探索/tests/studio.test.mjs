@@ -123,3 +123,33 @@ test('恢复已有实验不重复生成，能引用旧稿并继续回答',async(
   assert.ok(prompts[0].includes('<button'));
   assert.equal(replay.state().items.at(-1).tag,'2-1');
 });
+test('看样模式不执行代码或调用网页验证，引用带回完整背景且允许改换形式',async()=>{
+  const sample='试走|探索另一种未来|运行轨迹|两条时间线\n订单停在付款前。\n回到原点试第二遍，库存仍然在。';
+  const {lab,events,requests}=fixture({
+    build:prompt=>prompt.includes('产品发明者')?work:sample,
+    inspect:async()=>{throw new Error('看样不该走浏览器')}
+  });
+  const {project}=lab.submit({...start,mode:'sample'});
+  await lab.settle();
+  const [item]=lab.state().items;
+  assert.equal(item.form,'运行轨迹');
+  assert.equal(item.tag,'1-1');
+  assert.equal(lab.artifact(item.id),undefined);
+  lab.submit({type:'feedback',project,round:1,refs:[item.id],text:'保留原点，换成两个人对话'});
+  await lab.settle();
+  assert.ok(requests.at(-1)[1].includes(item.sample));
+  assert.equal(lab.state().items[1].tag,'2-1');
+  assert.equal(lab.state().mode,'sample');
+  assert.equal(events().filter(e=>e.type==='sample.ready').length,2);
+  assert.deepEqual(events().reduce(projectState,emptyState()),lab.state());
+  assert.throws(()=>lab.submit({type:'feedback',project,round:2,mode:'bad',text:'错误'}),/交付入口/);
+});
+test('相同主题下不同整幅画面均保留，重复样品只归组不选优',async()=>{
+  const sample='家|远行的人|一封信|十年后回看\n桌上留着热汤，窗边是你惯坐的位置。';
+  const {lab}=fixture({build:async()=>sample,other:async()=>sample,groups:async()=>'[]'});
+  lab.submit({...start,mode:'sample'});
+  await lab.settle();
+  const [first,second]=lab.state().items;
+  assert.equal(first.group,second.group);
+  assert.notEqual(first.id,second.id);
+});

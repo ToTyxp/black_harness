@@ -75,7 +75,8 @@ export function assignGroups(works,semantic=[]) {
   }
   const seen=new Map();
   for(const [i,w] of works.entries()){
-    const keys=['html:'+w.hash,'pixels:'+w.proof.before.screen+':'+w.proof.after.screen];
+    const keys=['content:'+w.hash];
+    if(w.proof)keys.push('pixels:'+w.proof.before.screen+':'+w.proof.after.screen);
     for(const k of keys){
       if(seen.has(k)) join(i,seen.get(k));
       else seen.set(k,i);

@@ -56,7 +56,7 @@ export function createBus(file) {
 }
 
 export function emptyState() {
-  return { project:null, idea:'', round:0, status:'idle', message:'', items:[] };
+  return { project:null, idea:'', mode:null, round:0, status:'idle', message:'', items:[] };
 }
 
 export function isCurrent(state, event) {
@@ -67,15 +67,17 @@ export function isCurrent(state, event) {
 export function projectState(state, event) {
   const { type, project, round, data } = event;
   if (type === 'idea.published') {
-    return { ...emptyState(), project, round, idea:data.text, status:'running' };
+    return { ...emptyState(), project, round, mode:data.mode??'prototype', idea:data.text, status:'running' };
   }
   if (type === 'intent.updated' && project === state.project && round === state.round + 1) {
-    return { ...state, round, status:'running', message:'' };
+    return { ...state, round, mode:data.mode??state.mode, status:'running', message:'' };
   }
   if (!isCurrent(state,event) || state.status !== 'running') return state;
   switch (type) {
     case 'grouping.failed': return { ...state, message:state.message+' 这轮未完成相似性判断，全部可用版本都已保留。' };
+    case 'sample.ready':
     case 'prototype.ready': return { ...state, items:[...state.items, data.item] };
+    case 'samples.grouped':
     case 'prototypes.grouped': {
       const items = state.items.map(item => item.round === round && data.groups[item.id]
         ? {...item, group:data.groups[item.id]} : item);
