@@ -17,7 +17,7 @@ export function readWork(text) {
   return {proposal,html:text.slice(index,end+7)};
 }
 
-const format='只用中文。第一行严格为：短标题|解决什么问题|如何操作|操作后得到什么。用真实内容替换，标题不超过8字，其余每项不超过20字。';
+const format='用户说“用鱼群做”“鱼群模式”是在选开发方法，不是提出产品主题。除非用户明确在设计鱼群本身或需要鱼类内容，否则不要把鱼群或智能体加入作品。只用中文。第一行严格为：短标题|解决什么问题|如何操作|操作后得到什么。用真实内容替换，标题不超过8字，其余每项不超过20字。';
 export function describe({idea,history}) {
   return JSON.stringify({原话:idea,后续输入:history});
 }
