@@ -1,6 +1,9 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
+import {randomBytes} from 'node:crypto';
+import {mkdirSync,readFileSync} from 'node:fs';
+import {DatabaseSync} from 'node:sqlite';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import {createNativeSession,openNativeSession} from '../experiments/native-bus.mjs';
@@ -13,8 +16,7 @@ const cliWithInput=async(input,...args)=>{
   return JSON.parse((await result).stdout);
 };
 const cli=(...args)=>cliWithInput(undefined,...args);
-function fixture(t){
-  const id=createNativeSession();
+function fixture(t,id=createNativeSession()){
   const policy={...settings,nativePollMs:5,nativeFirstMs:200,nativeStandbyMs:300};
   const open=(readOnly=false)=>{
     const api=openNativeSession(id,policy,readOnly);
@@ -277,4 +279,140 @@ test('保留代码首行缩进和用户原文，拒绝无效命令且不产生�
   assert.equal(watcher.status().items[0].sample,sample);
   assert.equal(watcher.status().input,input);
   assert.equal(watcher.status().source,'proxy');
+});
+test('整包逐件编号、声明可见标题，同文和语义归组均保留原稿，改口只带第二件',async t=>{
+  const {id,host,fish,watcher}=fixture(t);
+  host.post({round:0,input:'原题'});
+  await fish.take('a');
+  fish.declare({round:1,author:'a',text:'方向'});
+  const items=[
+    {title:'甲',sample:'同文\r\n'},{title:'  乙 ',sample:'  if (x) {\n    return;\n  }\n'},
+    {title:'丙',sample:'同文\n'},{title:'丁',sample:'另稿'}
+  ];
+  const pending=watcher.wait(1,2);
+  const receipt=fish.giveMany({round:1,author:'a',items});
+  const first=await pending;
+  const tags=['1-1','1-2','1-3','1-4'];
+  assert.deepEqual(receipt,{id,round:1,tags,ms:first.items[0].ms,status:'delivered'});
+  assert.deepEqual(first.items.map(({tag,author,title,sample,ms})=>({tag,author,title,sample,ms})),
+    items.map((item,i)=>({...item,tag:tags[i],author:'a',ms:receipt.ms})));
+  assert.deepEqual(first.items.map(i=>i.group),['1-1','1-2','1-1','1-4']);
+  assert.deepEqual((await fish.take('b')).declarations,[{author:'a',text:'方向'}]);
+  const declared=fish.declare({round:1,author:'b',text:'另一方向'});
+  assert.deepEqual(declared.neighbors,items.map(({title},i)=>({tag:tags[i],title})));
+  host.group({round:1,groups:[['1-3','1-2']]});
+  const grouped=watcher.status();
+  assert.deepEqual(grouped.items.map(i=>i.group),['1-1','1-1','1-1','1-4']);
+  const waiting=fish.take('a');
+  host.post({round:1,input:'改第二件',revise:true,refs:['1-2']});
+  const next=await waiting;
+  assert.deepEqual(next.context[1].refs,[{tag:'1-2',...items[1]}]);
+  assert.deepEqual(next.neighbors,[]);
+  assert.deepEqual(fish.giveMany({round:1,author:'b',items}),{id,round:1,status:'superseded'});
+  assert.deepEqual(fish.giveMany({round:2,author:'a',items:[items[1]]}).tags,['2-1']);
+  await fish.take('b');
+  host.end();
+  assert.deepEqual(fish.giveMany({round:2,author:'b',items}),{id,round:2,status:'superseded'});
+  assert.deepEqual((await cli('status',id,'1')).items,grouped.items);
+  assert.equal(watcher.status().items.length,1);
+});
+test('无效包不占号或消耗领取，单稿正文即使是稿件数组也原样保留',async t=>{
+  const {id,host,fish,watcher}=fixture(t);
+  host.post({round:0,input:'原题'});
+  const one={title:'甲',sample:'原稿'};
+  const submit=items=>fish.giveMany({round:1,author:'a',items});
+  assert.throws(()=>submit([one]),/未领取/);
+  await fish.take('a');
+  for(const items of [undefined,null,one,[],[one,null],[one,{}],[one,,one],
+    [one,{...one,title:' '}],[one,{...one,sample:42}],
+    [one,{...one,title:'字'.repeat(settings.maxInput+1)}],
+    [one,{...one,sample:'字'.repeat(settings.nativeSampleLimit+1)}]]){
+    assert.throws(()=>submit(items));
+  }
+  const json=JSON.stringify([one,one]);
+  await assert.rejects(cli('give-many',id,'a','1','['));
+  await assert.rejects(cli('give-many',id,'a','1',json,'--wrong'));
+  await assert.rejects(cli('give-many',id,'a','1',json,'--stay','--stay'));
+  assert.deepEqual(watcher.status().items,[]);
+  assert.deepEqual(submit([one,one]).tags,['1-1','1-2']);
+  assert.throws(()=>submit([one]),/已经交稿/);
+  assert.throws(()=>fish.give({round:1,author:'a',...one}),/已经交稿/);
+  await fish.take('b');
+  const receipt=await cli('give',id,'b','1','JSON',json);
+  const last=watcher.status().items.at(-1);
+  assert.deepEqual(receipt,{id,round:1,tag:'1-3',ms:last.ms,status:'delivered'});
+  assert.equal(last.sample,json);
+  assert.throws(()=>fish.giveMany({round:1,author:'b',items:[one]}),/已经交稿/);
+});
+test('多进程混交单稿和多稿，每包连续且同一领取只有一次成功',async t=>{
+  const {id,host,fish,watcher}=fixture(t);
+  host.post({round:0,input:'原题'});
+  for(const author of ['red','blue','green','tan'])await fish.take(author);
+  const packets=[['red',3],['blue',2],['green',1],['tan',1],['tan',2]].map(([author,n])=>({
+    author,items:Array.from({length:n},(_,i)=>({title:author+i,sample:author+n+'-'+i}))
+  }));
+  const replies=await Promise.allSettled(packets.map(({author,items})=>items.length===1?
+    cli('give',id,author,'1',items[0].title,items[0].sample):
+    cli('give-many',id,author,'1',JSON.stringify(items))));
+  const {items}=watcher.status();
+  assert.equal(replies.filter(r=>r.status==='fulfilled').length,4);
+  assert.deepEqual(items.map(i=>i.tag),items.map((_,i)=>'1-'+(i+1)));
+  for(const [i,{author,items:packet}] of packets.entries()){
+    const reply=replies[i];
+    if(reply.status==='rejected'){
+      assert.equal(author,'tan');
+      assert.match(reply.reason.stderr,/已经交稿/);
+      continue;
+    }
+    const rows=items.filter(item=>item.author===author);
+    const offset=items.indexOf(rows[0]);
+    assert.deepEqual(rows,items.slice(offset,offset+packet.length));
+    assert.deepEqual(rows.map(({author,title,sample})=>({author,title,sample})),
+      packet.map(item=>({author,...item})));
+    assert.deepEqual(reply.value.tags??[reply.value.tag],rows.map(item=>item.tag));
+  }
+});
+test('give-many --stay 在整包交付后领取下一轮',async t=>{
+  const {id,host,fish}=fixture(t);
+  host.post({round:0,input:'原题'});
+  await fish.take('a');
+  const items=[{title:'甲',sample:'一'},{title:'乙',sample:'二'}];
+  const next=cliWithInput(JSON.stringify(items),'give-many',id,'a','1','-','--stay');
+  const state=await cli('wait',id,'1','1');
+  host.post({round:1,input:'再试',revise:true,refs:['1-2']});
+  assert.equal(state.items.length,2);
+  assert.deepEqual((await next).context[1].refs,[{tag:'1-2',...items[1]}]);
+});
+test('旧库拒绝多稿后仍可单稿续交，归档只读回看不改库',async t=>{
+  const id=randomBytes(6).toString('hex');
+  const dir=new URL('../tmp/native/'+id+'/',import.meta.url);
+  mkdirSync(dir,{recursive:true,mode:0o700});
+  const file=new URL('native.db',dir);
+  const db=new DatabaseSync(fileURLToPath(file));
+  try{
+    db.exec(`
+      CREATE TABLE turns (round INTEGER PRIMARY KEY, topic INTEGER, at INTEGER, input TEXT, refs TEXT, source TEXT);
+      CREATE TABLE workers (name TEXT PRIMARY KEY, phase TEXT, last INTEGER, at INTEGER);
+      CREATE TABLE items (round INTEGER, tag TEXT PRIMARY KEY, author TEXT, at INTEGER, title TEXT,
+        sample TEXT, signature TEXT, UNIQUE(round,author));
+      CREATE TABLE closed (at INTEGER);
+      INSERT INTO turns VALUES(1,1,1,'原题','[]','user');
+      INSERT INTO items VALUES(1,'1-1','a',2,'旧稿','  旧文  ','old');
+      INSERT INTO workers VALUES('b','working',1,3);
+    `);
+  }finally{db.close()}
+  const {host,watcher}=fixture(t,id);
+  const before=watcher.status();
+  assert.equal(before.items[0].sample,'  旧文  ');
+  const items=[{title:'甲',sample:'一'},{title:'乙',sample:'二'}];
+  await assert.rejects(cli('give-many',id,'b','1',JSON.stringify(items)),/旧场次.*单稿/);
+  assert.deepEqual(watcher.status(),before);
+  assert.equal((await cli('give',id,'b','1','续稿','新文')).tag,'1-2');
+  host.end();
+  const archived=readFileSync(file);
+  const history=await cli('status',id,'1');
+  assert.equal(history.ended,true);
+  assert.deepEqual(history.items[0],before.items[0]);
+  assert.equal(history.items[1].sample,'新文');
+  assert.deepEqual(readFileSync(file),archived);
 });

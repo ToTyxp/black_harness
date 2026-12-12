@@ -12,7 +12,8 @@ const schema=`
   CREATE TABLE turns (round INTEGER PRIMARY KEY, topic INTEGER, at INTEGER, input TEXT, refs TEXT, source TEXT);
   CREATE TABLE workers (name TEXT PRIMARY KEY, phase TEXT, last INTEGER, at INTEGER);
   CREATE TABLE items (round INTEGER, tag TEXT PRIMARY KEY, author TEXT, at INTEGER, title TEXT,
-    sample TEXT, signature TEXT, UNIQUE(round,author));
+    sample TEXT, signature TEXT);
+  CREATE INDEX items_round ON items(round);
   CREATE TABLE closed (at INTEGER);
 `;
 
@@ -146,20 +147,37 @@ export function openNativeSession(id,policy=settings,readOnly=false){
     });
   }
   function give({round,author,title,sample}){
+    const {tags,...receipt}=giveMany({round,author,items:[{title,sample}]});
+    return tags?{...receipt,tag:tags[0]}:receipt;
+  }
+  function giveMany({round,author,items}){
     nameOf(author);
     if(!Number.isSafeInteger(round)||round<1)throw new Error('交稿轮次无效');
-    title=text(title,policy.maxInput);
-    sample=text(sample,policy.nativeSampleLimit);
-    const signature=createHash('sha256').update(sample.normalize('NFC').replace(/\r\n/g,'\n')).digest('hex');
+    if(!Array.isArray(items)||!items.length)throw new Error('交稿应为非空作品数组');
+    const works=Array.from(items,item=>{
+      const title=text(item?.title,policy.maxInput);
+      const sample=text(item?.sample,policy.nativeSampleLimit);
+      const signature=createHash('sha256').update(sample.normalize('NFC').replace(/\r\n/g,'\n')).digest('hex');
+      return {title,sample,signature};
+    });
     return tx(()=>{
       const turn=latest();
       if(!turn||turn.round<round)throw new Error('未发出该轮');
       if(closed()||turn.round!==round)return {id,round,status:'superseded'};
       assertWorking(author,round);
-      const at=Date.now(),tag=round+'-'+(one('SELECT count(*) n FROM items WHERE round=?',round).n+1);
-      run('INSERT INTO items VALUES(?,?,?,?,?,?,?)',round,tag,author,at,title,sample,signature);
+      // 旧场次按轮次和作者唯一，只续交单稿，保留原表与归档。
+      if(works.length>1&&one(`SELECT 1 FROM pragma_index_list('items') idx
+        JOIN pragma_index_info(idx.name) col WHERE idx."unique" AND col.name='author'`))
+        throw new Error('旧场次仅支持单稿，请在新场次一次交多稿');
+      const at=Date.now(),count=one('SELECT count(*) n FROM items WHERE round=?',round).n;
+      const insert=db.prepare('INSERT INTO items VALUES(?,?,?,?,?,?,?)');
+      const tags=works.map(({title,sample,signature},i)=>{
+        const tag=round+'-'+(count+i+1);
+        insert.run(round,tag,author,at,title,sample,signature);
+        return tag;
+      });
       run("UPDATE workers SET phase='delivered',at=? WHERE name=?",at,author);
-      return {id,round,tag,ms:at-turn.at,status:'delivered'};
+      return {id,round,tags,ms:at-turn.at,status:'delivered'};
     });
   }
   function group({round,groups}){
@@ -221,5 +239,5 @@ export function openNativeSession(id,policy=settings,readOnly=false){
       return {id,status:'ended'};
     });
   }
-  return {post,take,declare,give,group,status,wait,end,close:()=>db.close()};
+  return {post,take,declare,give,giveMany,group,status,wait,end,close:()=>db.close()};
 }
