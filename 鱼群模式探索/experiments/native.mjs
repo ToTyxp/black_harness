@@ -7,6 +7,7 @@ const help=`node experiments/native.mjs open
   declare ID AUTHOR ROUND TEXT
   post|revise ID CURRENT TEXT [TAG...] [--proxy|--user] [--first]
   give ID AUTHOR ROUND TITLE SAMPLE [--stay]
+  give-many ID AUTHOR ROUND JSON [--stay]
   group ID ROUND JSON
   status ID [ROUND]
   wait ID ROUND [COUNT]
@@ -26,10 +27,11 @@ async function main([op,id,...args]){
     return {id:createNativeSession(),round:0};
   }
   if(!id)throw new Error(help);
+  const giveArgs=op==='give'?4:op==='give-many'?3:0;
   if((op==='status'&&args.length>1)||(op==='end'&&args.length)||
      (op==='wait'&&args.length>2)||(op==='take'&&args.length!==1)||
      (op==='declare'&&args.length!==3)||(op==='group'&&args.length!==2)||
-     (op==='give'&&args.length!==4&&!(args.length===5&&args[4]==='--stay')))throw new Error(help);
+     (giveArgs&&args.length!==giveArgs&&!(args.length===giveArgs+1&&args[giveArgs]==='--stay')))throw new Error(help);
   const bus=openNativeSession(id,undefined,op==='wait'||op==='status');
   try{
     if(op==='status')return bus.status(args.length?Number(args[0]):undefined);
@@ -41,10 +43,11 @@ async function main([op,id,...args]){
       const [author,n,input]=args;
       return bus.declare({round:Number(n),author,text:body(input)});
     }
-    if(op==='give'){
-      const [author,n,title,input,stay]=args;
-      const result=bus.give({round:Number(n),author,title,sample:body(input)});
-      if(stay==='--stay')return await bus.take(author);
+    if(giveArgs){
+      const [author,n,payload,input]=args,round=Number(n);
+      const result=op==='give'?bus.give({round,author,title:payload,sample:body(input)}):
+        bus.giveMany({round,author,items:JSON.parse(body(payload))});
+      if(args[giveArgs]==='--stay')return await bus.take(author);
       return result;
     }
     if(op==='post'||op==='revise'){
