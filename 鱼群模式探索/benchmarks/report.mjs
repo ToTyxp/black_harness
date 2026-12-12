@@ -1,47 +1,61 @@
-import {readEvents} from '../experiments/events.mjs';
+import {emptyState,projectState,readEvents} from '../experiments/events.mjs';
 import {cases} from './cases.mjs';
 import {fileURLToPath} from 'node:url';
 import {resolve,join} from 'node:path';
+
+function isTerminal(event){
+  return event.type==='round.completed'||event.type==='exploration.stopped';
+}
+function isProductionFailure(mode,event){
+  return mode==='sample' ? event.data.phase==='sample' : ['build','probe'].includes(event.data.phase);
+}
 
 export function metrics(events){
   const topics=new Map();
   for(const evt of events.filter(e=>e.type==='idea.published')){
     topics.set(evt.project,Object.keys(cases).find(k=>cases[k][0]===evt.data.text)??'custom');
   }
-  const rows=[];
+  const rows=[],projects=new Map();
   for(const group of Map.groupBy(events,e=>e.project+'@'+e.round).values()){
-    const of=type=>group.filter(e=>e.type===type);
+    // Closing a round freezes its deliverables. Model receipts can still arrive later.
+    const end=group.findIndex(isTerminal);
+    const visible=end<0?group:group.slice(0,end+1);
+    const of=type=>visible.filter(e=>e.type===type);
     const start=group.find(e=>e.type==='idea.published' || e.type==='intent.updated');
     if(!start)continue;
     const {project,round}=start;
-    const ready=of('prototype.ready');
-    const merged=of('prototypes.grouped').at(-1)?.data.groups;
+    const state=projectState(projects.get(project)??emptyState(),start);
+    projects.set(project,state);
+    const {mode}=state;
+    const ready=of(mode+'.ready'),failed=of(mode+'.failed');
+    const merged=of(mode+'s.grouped').at(-1)?.data.groups;
     const seen=new Set();
     const arrivals=[];
     for(const {data:{item,ms}} of ready){
-      const id=merged?.[item.id]??item.group;
+      const id=merged?.[item.id]??item.group??item.id;
       if(!seen.has(id))arrivals.push(ms);
       seen.add(id);
     }
     const started=of('request.started');
-    const built=started.filter(e=>e.data.purpose==='build').length;
+    const purpose=mode==='sample'?'sample':'build';
+    const built=started.filter(e=>e.data.purpose===purpose).length;
     const completed=of('round.completed')[0];
     const stopped=of('exploration.stopped').length>0;
-    const phaseFailures=of('prototype.failed').filter(e=>['build','probe'].includes(e.data.phase));
+    const phaseFailures=failed.filter(e=>isProductionFailure(mode,e));
     const stoppedBuilds=stopped ? built-ready.length-phaseFailures.length : 0;
     const asked=of('question.asked')[0];
     const usage={};
     for(const [source,requests] of Map.groupBy(started,e=>e.data.source)){
-      const timed=of('request.finished').filter(e=>e.data.source===source);
+      const timed=group.filter(e=>e.type==='request.finished'&&e.data.source===source);
       const tokens=timed.map(e=>e.data.usage?.totalTokens).filter(Number.isFinite);
       usage[source]={requests:requests.length,completed:timed.length,receipts:tokens.length,
         tokens:tokens.length?tokens.reduce((sum,a)=>sum+a,0):null};
     }
-    rows.push({topic:topics.get(project),round,
+    rows.push({topic:topics.get(project),round,mode,
       asked:asked?asked.at-start.at:null,first:arrivals[0]??null,third:arrivals[2]??null,
       complete:completed?.data.ms??null,builds:built,ready:ready.length,groups:seen.size,
-      failed:of('prototype.failed').length,stoppedBuilds,assessedBuilds:built-stoppedBuilds,
-      cancelledRequests:of('request.failed').filter(e=>e.data.cancelled).length,
+      failed:failed.length,stoppedBuilds,assessedBuilds:built-stoppedBuilds,
+      cancelledRequests:group.filter(e=>e.type==='request.failed'&&e.data.cancelled).length,
       grouped:!!merged,usage});
   }
   return rows;

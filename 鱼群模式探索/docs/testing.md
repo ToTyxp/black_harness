@@ -23,6 +23,6 @@
 | `node benchmarks/pairs.mjs` | 无模型，按独立模型参照重算误合和漏合 |
 | `npm run report -- tmp/sessions/SESSION` | 无模型，只读本机账本重算各阶段结果 |
 
-时长单位为毫秒。first 计到浏览器首次操作检查成功，third 依最终分组回算，complete 包括收尾归组。缺少第三个方向或主动打断的整轮时长留空。ready 为通过操作检查的数量，builds 是制作请求，stoppedBuilds 是停止时尚未交付也未失败的制作数。完成轮次用 ready 除以 assessedBuilds，提案失败单列。cancelledRequests 仅统计实际中止的模型请求。用量按 CLI 单列，不能从订阅 Token 数直接推出美元费用。主控的提问用时不再从后台推断。
+时长单位为毫秒。先看 mode 列。在 sample 模式，ready 表示可在对话里陈列的样品，first 计到第一份通过格式和必要媒体检查；在 prototype 模式，ready 表示通过浏览器首个操作检查的原型，first 计到该检查成功。third 依最终分组回算，complete 包括收尾归组。缺少第三个方向或主动打断的整轮时长留空。ready 为通过操作检查的数量，builds 是制作请求，stoppedBuilds 是停止时尚未交付也未失败的制作数。完成轮次用 ready 除以 assessedBuilds，提案失败单列。cancelledRequests 仅统计实际中止的模型请求。用量按 CLI 单列，不能从订阅 Token 数直接推出美元费用。主控的提问用时不再从后台推断。
 
 验收时还要亲自检查是否表达原话、能否上手、模拟反馈是否生效、有没有把不同操作错误归组，以及原型中显示的数字是否仅为示意。模型评审与用户偏好分开标记。
