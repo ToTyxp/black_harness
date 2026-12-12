@@ -71,3 +71,7 @@ OCC 在批次锁内、策略锁外用 `merge-tree` 重放切片，在干净候�
 4. **单指针只读快照与平滑交接**：所有运行态入口统一经 `~/.gemini-codex-runs/releases/current` 指向 `chmod -R a-w` 快照；发布切流须先排空旧池并释放启动锁后再执行快照冒烟，支持一键回退至任意 V10 快照。
 5. **绑定分支实例与保护并集**。分支锁绑定队长的仓库、分支和保护范围，守卫对派工、恢复及 `child_wt` 写入执行锁内保护与当前快照保护的并集。恢复须匹配分支实例，合流复核切片规约与当前快照保护。分支审查输出位于工作树外。
 6. **同源静态验测与受审提交交付**。守卫静态校验 `verify_cmd` 与 `gate`。冻结验测和 CoW 审查均在隔离副本中进行。队长凭 `repo_head_sha` 确认 `reviewed_sha == verified_sha`。分支交卷后主控顺次合入。分叉时队长在 `child_wt` 执行 `git merge --no-edit <base>` 后重送审，`<base>` 取快照基准短名，上游触及保护项时交回主控。
+
+## 5. 独立文档初始化
+
+[文档接入](../.agents/notes/implemented/process/2026-12-12-bbx-init-documents.md)独立于三件套，仓外只读初始化标识。

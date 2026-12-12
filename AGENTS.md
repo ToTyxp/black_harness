@@ -18,6 +18,7 @@
 
 - **HEAD 独立可解**：现状文档与注释仅用现在时描述契约与不变量，禁留阶段代号或会话视角；受管 Markdown 正文保持一段一物理行。
 - **生成区零手抄**：[README.md](README.md) 子命令表由 `python3 -B scripts/gen_cli_reference.py --write` 从 `contracts/cli_contract.py` 生成。
+- 用户明确要求接入项目文档时按 [`/bbx-init`](.agents/skills/bbx-init/SKILL.md) 先预览，确认后只在主工作树的 `main` 应用。普通文档查阅不执行初始化。
 
 ## 事前静态围栏与门外双级验收命令
 

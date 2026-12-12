@@ -8,6 +8,16 @@ BBX V10 采用 **「顶层总装 `assembly/` + 契约接缝 `contracts/` + 隔�
 - **`bbx-conductor`（0 行 Python 纯编排规则包）**：独立导出主控宪章、派工手册、`bbx-squad-lead` 按需恢复专家、`/bbx-plan-max` 只读核验技能及审查指令模板；首锚点采用宿主原生计划 `Proceed`，尾锚点由底座钩子对 `merge-main` 返回 `force_ask` 强制人工逐次确认，可在宿主插件面板直接开关。
 - **`bbx-observer`（纯只读观测侧车）**：仅通过无副作用的 `bbx status --pool` 与只读账本查询展示实时吞吐率、缓存命中率、活跃工兵与工作区批次/合流/事件列表；本体零后台常驻守护任务，事后治理与架构蓝图由仓外独立工具消费事实账本完成。
 
+## 独立接入项目文档
+
+使用 [`/bbx-init`](.agents/skills/bbx-init/SKILL.md) 在目标主工作树的 `main` 盘点文档，审阅最小差异，批准后生成仓内 `use-project-docs` 查阅技能。可直接从本仓只读预览，`repo` 为目标根目录的绝对路径。
+
+```bash
+python3 -B .agents/skills/bbx-init/scripts/bbx_init.py plan --repo-path "$repo"
+```
+
+接入独立于运行时发布，不触发工程重构、提交、推送或后台任务。已有仓库同样通过该入口复核。标识格式见[接入契约](.agents/notes/implemented/process/2026-12-12-bbx-init-documents.md#接入契约)。
+
 ## 在 Codex 项目中启用 BBX
 
 AGY 保留原来的用法。macOS 本地 Codex 项目可选择让 Codex 负责计划、登记分支、派遣 AGY 队长、验收与交付。每个分支由一个 AGY 通信会话联系原生队长，队长继续用 Codex 工兵和独立审查。先确保 AGY 已登录并启用同一快照的两个插件，Codex 工兵环境可用。
