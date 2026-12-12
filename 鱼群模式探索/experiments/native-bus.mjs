@@ -8,6 +8,7 @@ import {settings} from './settings.mjs';
 import {assignGroups} from './ideas.mjs';
 import {waveSchema,decideWave} from './native-waves.mjs';
 import {buildPanorama,validatePins} from './panorama.mjs';
+import {previewReading} from './panorama-reading.mjs';
 
 const root=fileURLToPath(new URL('../tmp/native/',import.meta.url));
 const schema=`
@@ -322,16 +323,36 @@ export function openNativeSession(id,policy=settings,readOnly=false){
     if(!hasTable('reports'))return null;
     return one('SELECT reportId FROM reports WHERE round=?',round)?.reportId??null;
   }
-  function publishReport({round,draft}){
+  function prepareReport(round,draft){
     if(!panorama)throw new Error('仅全景场次可发布报告');
+    assertActive();
+    const turn=latest();
+    checkRound(round,turn?.round);
+    if(turn.endedAt==null)throw new Error('本轮尚未封存');
+    if(publishedId(round))throw new Error('本轮报告已发布');
+    const {items,semanticGroups,waves,unfinished,pins}=collection(turn);
+    const projection=buildPanorama({items,draft,unfinished,pins});
+    return {turn,items,semanticGroups,waves,projection};
+  }
+  // 版本核对覆盖完整投影，包括 Markdown 中不展示的引文和归组依据。
+  function previewIdFor(round,projection){
+    return createHash('sha256').update(JSON.stringify({id,round,projection})).digest('hex');
+  }
+  function previewReport({round,draft}){
     return tx(()=>{
-      assertActive();
-      const turn=latest();
-      checkRound(round,turn?.round);
-      if(turn.endedAt==null)throw new Error('本轮尚未封存');
-      if(publishedId(round))throw new Error('本轮报告已发布');
-      const {items,semanticGroups,waves,unfinished,pins}=collection(turn);
-      const projection=buildPanorama({items,draft,unfinished,pins});
+      const {items,projection}=prepareReport(round,draft);
+      const {markdown}=projection;
+      return {id,round,previewId:previewIdFor(round,projection),markdown,
+        reading:previewReading(items,markdown),canDeliver:false};
+    },true);
+  }
+  function publishReport(options){
+    const checkPreview='previewId' in options;
+    const {previewId,round,draft}=options;
+    return tx(()=>{
+      const {turn,items,semanticGroups,waves,projection}=prepareReport(round,draft);
+      if(checkPreview&&previewId!==previewIdFor(round,projection))
+        throw new Error('报告与预览不一致，请重新核对');
       const reportId=randomBytes(16).toString('hex'),publishedAt=Date.now();
       const {topic,input,source,at}=turn;
       const report={id,round,topic,input,source,at,reportId,publishedAt,ms:publishedAt-at,
@@ -395,5 +416,5 @@ export function openNativeSession(id,policy=settings,readOnly=false){
       return {id,status:'ended'};
     });
   }
-  return {post,take,declare,give,giveMany,checkpoint,group,publishReport,getReport,status,wait,end,close:()=>db.close()};
+  return {post,take,declare,give,giveMany,checkpoint,group,previewReport,publishReport,getReport,status,wait,end,close:()=>db.close()};
 }
