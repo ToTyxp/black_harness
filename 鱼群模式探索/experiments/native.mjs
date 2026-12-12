@@ -5,21 +5,25 @@ import {createNativeSession,openNativeSession} from './native-bus.mjs';
 const help=`node experiments/native.mjs open [--panorama]
   take ID AUTHOR [--interrupt]
   declare ID AUTHOR ROUND TEXT [--wave=N]
-  post|revise ID CURRENT TEXT [TAG...] [--proxy|--user] [--first]
+  post ID CURRENT TEXT [--proxy|--user] [--first]
+  revise ID CURRENT TEXT [TAG...] [--report=REPORT_ID] [--proxy|--user] [--first]
   give ID AUTHOR ROUND TITLE SAMPLE [--wave=N] [--stay|--standby]
   give-many ID AUTHOR ROUND JSON [--wave=N] [--stay|--standby]
   checkpoint ID ROUND WAVE JSON
+  publish ID ROUND JSON
+  report ID [ROUND]
   group ID ROUND JSON
   status ID [ROUND]
   wait ID ROUND [COUNT] [--wave=N]
   end ID`;
 const body=s=>s==='-'?readFileSync(0,'utf8'):s;
 function parseFlags(tail){
-  const flags=tail.filter(v=>v.startsWith('--'));
-  if(new Set(flags).size!==flags.length||flags.some(v=>!['--user','--proxy','--first'].includes(v))||
+  const reports=tail.filter(v=>v.startsWith('--report='));
+  const flags=tail.filter(v=>v.startsWith('--')&&!v.startsWith('--report='));
+  if(reports.length>1||new Set(flags).size!==flags.length||flags.some(v=>!['--user','--proxy','--first'].includes(v))||
      (flags.includes('--user')&&flags.includes('--proxy')))throw new Error('发题参数无效');
   const source=flags.includes('--user')?'user':flags.includes('--proxy')?'proxy':'unspecified';
-  return {source,first:flags.includes('--first'),refs:tail.filter(v=>!v.startsWith('--'))};
+  return {source,first:flags.includes('--first'),refs:tail.filter(v=>!v.startsWith('--')),reportId:reports[0]?.slice(9)};
 }
 async function main([op,id,...args]){
   if(!op||op==='--help')return help;
@@ -40,14 +44,16 @@ async function main([op,id,...args]){
     }
   }
   const accepts=(n,...flags)=>args.length===n||(args.length===n+1&&flags.includes(args[n]));
-  if((op==='status'&&args.length>1)||(op==='end'&&args.length)||
+  if(((op==='status'||op==='report')&&args.length>1)||(op==='end'&&args.length)||
      (op==='wait'&&args.length>2)||
      (op==='take'&&(!accepts(1,'--interrupt')||args[0]==='--interrupt'))||
-     ((op==='declare'||op==='checkpoint')&&args.length!==3)||(op==='group'&&args.length!==2)||
+     ((op==='declare'||op==='checkpoint')&&args.length!==3)||((op==='group'||op==='publish')&&args.length!==2)||
      (giveArgs&&!accepts(giveArgs,'--stay','--standby')))throw new Error(help);
-  const bus=openNativeSession(id,undefined,op==='wait'||op==='status');
+  const bus=openNativeSession(id,undefined,['wait','status','report'].includes(op));
   try{
     if(op==='status')return bus.status(args.length?Number(args[0]):undefined);
+    if(op==='report')return bus.getReport(args.length?Number(args[0]):undefined);
+    if(op==='publish')return bus.publishReport({round:Number(args[0]),draft:JSON.parse(body(args[1]))});
     if(op==='end')return bus.end();
     if(op==='wait')return await bus.wait(Number(args[0]),Number(args[1]??0),wave);
     if(op==='take')return await bus.take(args[0],{interrupt:args[1]==='--interrupt'});
@@ -70,8 +76,10 @@ async function main([op,id,...args]){
     }
     if(op==='post'||op==='revise'){
       const [n,input,...tail]=args;
-      const {refs,source,first}=parseFlags(tail);
-      const result=bus.post({round:Number(n),input:body(input),revise:op==='revise',refs,source});
+      const {first,...options}=parseFlags(tail);
+      if(/^--report(?:=|$)/.test(input)||(options.reportId!==undefined&&['--user','--proxy','--first'].includes(input)))
+        throw new Error('请提供反馈原文');
+      const result=bus.post({round:Number(n),input:body(input),revise:op==='revise',...options});
       return first?await bus.wait(result.round,0,result.wave):result;
     }
     throw new Error(help);

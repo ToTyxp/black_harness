@@ -7,6 +7,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {settings} from './settings.mjs';
 import {assignGroups} from './ideas.mjs';
 import {waveSchema,decideWave} from './native-waves.mjs';
+import {buildPanorama} from './panorama.mjs';
 
 const root=fileURLToPath(new URL('../tmp/native/',import.meta.url));
 const schema=`
@@ -109,39 +110,56 @@ export function openNativeSession(id,policy=settings,readOnly=false){
     return all('SELECT author,text FROM declarations WHERE round=? ORDER BY rowid',round);
   }
   const neighbors=round=>all('SELECT tag,title FROM items WHERE round=? ORDER BY rowid',round);
-  function resolveRefs(topic,refs){
+  function feedback(topic,refs,reportId){
     if(!Array.isArray(refs)||refs.length!==new Set(refs).size)throw new Error('引用应为不重复的编号');
-    return refs.map(tag=>{
-      const row=one('SELECT tag,title,sample FROM items JOIN turns USING(round) WHERE tag=? AND topic=?',tag,topic);
-      if(!row)throw new Error('该题没有这份作品：'+tag);
-      return {...row};
+    let report,items;
+    if(reportId!==undefined){
+      if(!panorama||typeof reportId!=='string'||!hasTable('reports'))throw new Error('报告引用无效');
+      const row=one('SELECT snapshot FROM reports WHERE reportId=?',reportId);
+      if(!row)throw new Error('本场没有这份报告');
+      const snapshot=JSON.parse(row.snapshot);
+      if(snapshot.topic!==topic)throw new Error('不能跨题引用报告');
+      const {round,title,markdown}=snapshot;
+      report={round,title,markdown};
+      items=new Map(snapshot.items.map(item=>[item.tag,item]));
+    }
+    const originals=Array.from(refs,tag=>{
+      if(typeof tag!=='string')throw new Error('作品编号无效');
+      const row=items?items.get(tag):one('SELECT title,sample FROM items JOIN turns USING(round) WHERE tag=? AND topic=?',tag,topic);
+      if(!row)throw new Error((items?'该报告没有这份作品：':'该题没有这份作品：')+tag);
+      return {tag,title:row.title,sample:row.sample};
     });
+    return {refs:originals,...(report?{reportId,report}:{})};
   }
-  function post({round,input,revise=false,refs=[],source='unspecified'}){
+  function post({round,input,revise=false,refs=[],source='unspecified',reportId}){
     const body=text(input,policy.maxInput);
+    if(typeof revise!=='boolean')throw new Error('改口参数无效');
     if(!['user','proxy','unspecified'].includes(source))throw new Error('输入来源无效');
     return tx(()=>{
       assertActive();
       const previous=latest();
       checkRound(round,previous?.round??0);
       if(revise&&!previous)throw new Error('暂无可以延续的题目');
-      if(!revise&&refs.length)throw new Error('新题不能携带旧稿');
+      if(!revise&&(refs.length||reportId!==undefined))throw new Error('新题不能携带旧稿或报告');
       const next=round+1,topic=revise?previous.topic:next;
-      resolveRefs(topic,refs);
+      feedback(topic,refs,reportId);
       const at=Date.now();
       // 只保留最新一轮的命中。尚未领取的通知随下一次发题一起替换，候场期限不变。
       const interrupted=previous&&previous.endedAt==null&&one("SELECT 1 FROM workers WHERE phase='working' AND last=?",previous.dispatch)
         &&!one('SELECT 1 FROM items WHERE round=?',round);
       if(panorama&&previous&&previous.endedAt==null)closeWave(previous,at,{action:'superseded',reason:'用户已发新一轮'});
-      run('INSERT INTO turns VALUES(?,?,?,?,?,?)',next,topic,at,body,JSON.stringify(refs),source);
+      run('INSERT INTO turns(round,topic,at,input,refs,source) VALUES(?,?,?,?,?,?)',next,topic,at,body,JSON.stringify(refs),source);
+      if(reportId!==undefined)run('UPDATE turns SET feedbackReportId=? WHERE round=?',reportId,next);
       if(panorama)run('INSERT INTO waves(round,wave,at) VALUES(?,1,?)',next,at);
       run("UPDATE workers SET phase=? WHERE phase IN ('standby','interrupted')",interrupted?'interrupted':'standby');
       return {id,round:next,at,...(panorama?{wave:1,phase:'collecting'}:{})};
     });
   }
   function task(turn,author){
-    const inputs=all('SELECT round,input,refs,source FROM turns WHERE topic=? ORDER BY round',turn.topic);
-    const context=inputs.map(row=>({...row,refs:resolveRefs(turn.topic,JSON.parse(row.refs))}));
+    const inputs=all('SELECT * FROM turns WHERE topic=? ORDER BY round',turn.topic);
+    const context=inputs.map(({round,input,source,refs,feedbackReportId})=>({
+      round,input,source,...feedback(turn.topic,JSON.parse(refs),feedbackReportId??undefined)
+    }));
     return {id,author,round:turn.round,ageMs:Date.now()-turn.at,context,
       declarations:declarations(turn.round),neighbors:neighbors(turn.round),
       ...(panorama?collection(turn):{})};
@@ -297,6 +315,43 @@ export function openNativeSession(id,policy=settings,readOnly=false){
     }
     return {items,semanticGroups,...(panorama?waveState(round):{})};
   }
+  function publishedId(round){
+    if(!hasTable('reports'))return null;
+    return one('SELECT reportId FROM reports WHERE round=?',round)?.reportId??null;
+  }
+  function publishReport({round,draft}){
+    if(!panorama)throw new Error('仅全景场次可发布报告');
+    return tx(()=>{
+      assertActive();
+      const turn=latest();
+      checkRound(round,turn?.round);
+      if(turn.endedAt==null)throw new Error('本轮尚未封存');
+      if(publishedId(round))throw new Error('本轮报告已发布');
+      const {items,semanticGroups,waves,unfinished}=collection(turn);
+      const projection=buildPanorama({items,draft,unfinished});
+      const reportId=randomBytes(16).toString('hex'),publishedAt=Date.now();
+      const {topic,input,source,at}=turn;
+      const report={id,round,topic,input,source,at,reportId,publishedAt,ms:publishedAt-at,
+        items,semanticGroups,waves,...projection};
+      // 首次发布时才扩展旧全景库。交付许可只随成功提交返回，不写入快照。
+      if(!hasTable('reports'))db.exec(`
+        CREATE TABLE reports (round INTEGER PRIMARY KEY, reportId TEXT UNIQUE NOT NULL, snapshot TEXT NOT NULL);
+        ALTER TABLE turns ADD COLUMN feedbackReportId TEXT;
+      `);
+      run('INSERT INTO reports VALUES(?,?,?)',round,reportId,JSON.stringify(report));
+      return {...report,canDeliver:true};
+    });
+  }
+  function getReport(round){
+    if(!panorama)throw new Error('仅全景场次可回看报告');
+    return tx(()=>{
+      if(round===undefined)round=latest()?.round;
+      if(!Number.isSafeInteger(round)||round<1)throw new Error('报告轮次无效');
+      const row=hasTable('reports')&&one('SELECT snapshot FROM reports WHERE round=?',round);
+      if(!row)throw new Error('该轮尚未发布报告');
+      return {...JSON.parse(row.snapshot),canDeliver:false};
+    },true);
+  }
   function status(round){
     return tx(()=>{
       const head=latest(),top=head?.round??0,viewing=round??top;
@@ -309,6 +364,8 @@ export function openNativeSession(id,policy=settings,readOnly=false){
         AND (last=? OR ?) AND at>? ORDER BY name`,head?.dispatch??0,Number(head?.endedAt!=null),cutoff).map(x=>x.name);
       const standby=ended?[]:all("SELECT name FROM workers WHERE phase='standby' AND at>? ORDER BY name",cutoff).map(x=>x.name);
       return {id,round:top,viewing,ended,available,standby,...collection(turn),declarations:declarations(viewing),
+        ...(panorama?{reportId:publishedId(viewing)}:{}),
+        ...(turn?.feedbackReportId?{feedbackReportId:turn.feedbackReportId}:{}),
         ...(turn?{input:turn.input,source:turn.source,topic:turn.topic,refs:JSON.parse(turn.refs),at:turn.at}:{})};
     },true);
   }
@@ -335,5 +392,5 @@ export function openNativeSession(id,policy=settings,readOnly=false){
       return {id,status:'ended'};
     });
   }
-  return {post,take,declare,give,giveMany,checkpoint,group,status,wait,end,close:()=>db.close()};
+  return {post,take,declare,give,giveMany,checkpoint,group,publishReport,getReport,status,wait,end,close:()=>db.close()};
 }
