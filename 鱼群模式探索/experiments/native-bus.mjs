@@ -5,6 +5,7 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {settings} from './settings.mjs';
+import {assignGroups} from './ideas.mjs';
 
 const root=fileURLToPath(new URL('../tmp/native/',import.meta.url));
 const schema=`
@@ -44,6 +45,8 @@ export function openNativeSession(id,policy=settings,readOnly=false){
   const one=(q,...params)=>db.prepare(q).get(...params);
   const all=(q,...params)=>db.prepare(q).all(...params).map(row=>({...row}));
   const run=(q,...params)=>db.prepare(q).run(...params);
+  // 声明与分组首次写入才建表，旧场次也可只读回看。
+  const hasTable=name=>!!one("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",name);
   const latest=()=>one('SELECT * FROM turns ORDER BY round DESC LIMIT 1');
   const closed=()=>!!one('SELECT 1 FROM closed');
   const current=()=>latest()?.round??0;
@@ -59,8 +62,7 @@ export function openNativeSession(id,policy=settings,readOnly=false){
     if(!w||w.last!==round||w.phase!=='working')throw new Error('未领取或本轮已经交稿');
   }
   function declarations(round){
-    // 首次声明才建表，旧场次也可只读回看。
-    if(!one("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='declarations'"))return [];
+    if(!hasTable('declarations'))return [];
     return all('SELECT author,text FROM declarations WHERE round=? ORDER BY rowid',round);
   }
   const neighbors=round=>all('SELECT tag,title FROM items WHERE round=? ORDER BY rowid',round);
@@ -160,22 +162,46 @@ export function openNativeSession(id,policy=settings,readOnly=false){
       return {id,round,tag,ms:at-turn.at,status:'delivered'};
     });
   }
+  function group({round,groups}){
+    return tx(()=>{
+      assertActive();
+      checkRound(round,latest()?.round);
+      if(!Array.isArray(groups))throw new Error('分组应为数组');
+      const remaining=new Set(all('SELECT tag FROM items WHERE round=?',round).map(i=>i.tag));
+      for(const members of groups){
+        if(!Array.isArray(members)||members.length<2)throw new Error('每组至少需要两件作品');
+        for(const tag of members){
+          if(!remaining.delete(tag))throw new Error('本轮作品编号无效或重复');
+        }
+      }
+      db.exec('CREATE TABLE IF NOT EXISTS semantic_groups (round INTEGER PRIMARY KEY, groups_json TEXT)');
+      run('INSERT OR REPLACE INTO semantic_groups VALUES(?,?)',round,JSON.stringify(groups));
+      return {id,round,semanticGroups:groups};
+    });
+  }
+  function readGroups(round){
+    if(!hasTable('semantic_groups'))return [];
+    const row=one('SELECT groups_json FROM semantic_groups WHERE round=?',round);
+    return row?JSON.parse(row.groups_json):[];
+  }
   function status(round){
     return tx(()=>{
       const top=current(),viewing=round??top;
       const turn=one('SELECT * FROM turns WHERE round=?',viewing);
       if(!turn&&(viewing!==0||top!==0))throw new Error('未找到该轮');
       const items=all('SELECT * FROM items WHERE round=? ORDER BY rowid',viewing);
-      const seen=new Map();
+      const semanticGroups=readGroups(viewing);
+      const index=new Map(items.map((item,i)=>[item.tag,i]));
+      const groups=assignGroups(items.map(item=>({id:item.tag,hash:item.signature})),
+        semanticGroups.map(members=>members.map(tag=>index.get(tag))));
       for(const item of items){
         item.ms=item.at-turn.at;
-        if(!seen.has(item.signature))seen.set(item.signature,item.tag);
-        item.group=seen.get(item.signature);
+        item.group=groups[item.tag];
         delete item.signature;
       }
       const ended=closed();
       const available=ended?[]:all("SELECT name FROM workers WHERE phase='waiting' AND last=? AND at>? ORDER BY name",top,Date.now()-policy.nativeStandbyMs).map(x=>x.name);
-      return {id,round:top,viewing,ended,available,items,declarations:declarations(viewing),
+      return {id,round:top,viewing,ended,available,items,semanticGroups,declarations:declarations(viewing),
         ...(turn?{input:turn.input,source:turn.source,topic:turn.topic,refs:JSON.parse(turn.refs),at:turn.at}:{})};
     },true);
   }
@@ -195,5 +221,5 @@ export function openNativeSession(id,policy=settings,readOnly=false){
       return {id,status:'ended'};
     });
   }
-  return {post,take,declare,give,status,wait,end,close:()=>db.close()};
+  return {post,take,declare,give,group,status,wait,end,close:()=>db.close()};
 }

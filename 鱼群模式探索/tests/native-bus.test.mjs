@@ -107,6 +107,91 @@ test('未接题、无效内容和重复声明均不写入，改口隔离方向�
   assert.deepEqual(watcher.status().declarations,[{author:'a',text:'声音'}]);
   assert.deepEqual((await cli('status',id,'1')).declarations,[{author:'a',text:'光线'}]);
 });
+async function deliver(fish,round,samples){
+  for(const [i,sample] of samples.entries()){
+    const author='fish'+i;
+    await fish.take(author);
+    fish.give({round,author,title:'标题'+i,sample});
+  }
+}
+test('反序语义组按到达顺序与同文传递合并，晚到稿件沿用分组，替换和撤销保留同文',async t=>{
+  const {id,host,fish,watcher}=fixture(t);
+  host.post({round:0,input:'街景'});
+  await deliver(fish,1,['甲','乙','乙','丙\r\n','丙\n','丁','戊','己','庚','辛']);
+  const original=watcher.status().items;
+  const groups=[['1-10','1-9'],['1-6','1-5'],['1-4','1-3'],['1-2','1-1']];
+  const receipt=await cliWithInput(JSON.stringify(groups)+'\n','group',id,'1','-');
+  assert.deepEqual(receipt,{id,round:1,semanticGroups:groups});
+  const state=await cli('wait',id,'1');
+  assert.deepEqual(state.semanticGroups,groups);
+  const expected=['1-1','1-1','1-1','1-1','1-1','1-1','1-7','1-8','1-9','1-9'];
+  assert.deepEqual(state.items,original.map((item,i)=>({...item,group:expected[i]})));
+  const pending=watcher.wait(1,10);
+  await fish.take('late');
+  fish.give({round:1,author:'late',title:'末稿',sample:'丁'});
+  const late=await pending;
+  assert.deepEqual(late.semanticGroups,groups);
+  assert.deepEqual(late.items.map(i=>i.group),[...expected,'1-1']);
+  const replacement=[['1-8','1-7']];
+  await cli('group',id,'1',JSON.stringify(replacement));
+  const replaced=watcher.status();
+  assert.deepEqual(replaced.semanticGroups,replacement);
+  assert.deepEqual(replaced.items.map(i=>i.group),
+    ['1-1','1-2','1-2','1-4','1-4','1-6','1-7','1-7','1-9','1-10','1-6']);
+  host.group({round:1,groups:[]});
+  const cleared=watcher.status();
+  assert.deepEqual(cleared.semanticGroups,[]);
+  assert.deepEqual(cleared.items.slice(0,10),original);
+  assert.equal(cleared.items[10].group,'1-6');
+});
+test('分组拒绝无效轮次、结构、未知或重复编号，整批失败不改变原分组',async t=>{
+  const {id,host,fish,watcher}=fixture(t);
+  assert.throws(()=>host.group({round:0,groups:[]}),/轮次/);
+  host.post({round:0,input:'纸上'});
+  await deliver(fish,1,['甲','乙','丙','丁']);
+  const group=groups=>host.group({round:1,groups});
+  group([['1-1','1-3']]);
+  const before=watcher.status();
+  for(const groups of [undefined,null,{},'[]',['1-1','1-2'],[[]],[['1-1']],
+    [['1-1','1-1']],[['1-1',2]],[['1-1',['1-2']]],[['1-1','1-5']],
+    [['1-1','1-2'],['1-3','1-2']],[['1-1','1-2'],['1-3','2-1']]]){
+    assert.throws(()=>group(groups));
+    assert.deepEqual(watcher.status(),before);
+  }
+  assert.throws(()=>host.group({round:2,groups:[]}),/轮次/);
+  await assert.rejects(cli('group',id,'1','['));
+  await assert.rejects(cli('group',id,'1'));
+  await assert.rejects(cli('group',id,'1','[]','多余'));
+  assert.deepEqual(watcher.status(),before);
+});
+test('改口隔离语义组，按原编号逐件引用，结束后只读回看每轮分组',async t=>{
+  const {id,host,fish,watcher}=fixture(t);
+  host.post({round:0,input:'原题'});
+  await deliver(fish,1,['甲','乙','丙']);
+  const groups=[['1-3','1-1','1-2']];
+  host.group({round:1,groups});
+  const first=watcher.status();
+  assert.deepEqual(first.items.map(i=>i.group),['1-1','1-1','1-1']);
+  host.post({round:1,revise:true,input:'再试',refs:groups[0]});
+  assert.deepEqual(watcher.status().semanticGroups,[]);
+  const next=await fish.take('reader');
+  assert.deepEqual(next.context[1].refs,[
+    {tag:'1-3',title:'标题2',sample:'丙'},
+    {tag:'1-1',title:'标题0',sample:'甲'},
+    {tag:'1-2',title:'标题1',sample:'乙'}
+  ]);
+  await deliver(fish,2,['甲','乙']);
+  assert.throws(()=>host.group({round:1,groups:[]}),/轮次/);
+  assert.throws(()=>host.group({round:2,groups:[['2-1','1-2']]}));
+  const second=[['2-1','2-2']];
+  host.group({round:2,groups:second});
+  host.end();
+  assert.throws(()=>host.group({round:2,groups:[]}),/已结束/);
+  const history=await cli('status',id,'1');
+  assert.deepEqual(history.semanticGroups,groups);
+  assert.deepEqual(history.items,first.items);
+  assert.deepEqual(watcher.status().semanticGroups,second);
+});
 test('同一题按引用顺序取原件，换题不泄漏上次背景',async t=>{
   const {host,fish}=fixture(t);
   host.post({round:0,input:'读缓存'});
@@ -129,7 +214,7 @@ test('同一题按引用顺序取原件，换题不泄漏上次背景',async t=>
   assert.equal(current.context[0].input,'另一项工作');
   assert.deepEqual(current.neighbors,[]);
 });
-test('改口先到，旧稿不能占编号；结束后仍可回看',async t=>{
+test('改口先到，旧稿不能占编号；没有声明表和分组表的已结束场次仍可只读回看',async t=>{
   const {id,host,fish,watcher}=fixture(t);
   host.post({round:0,input:'旧'});
   await fish.take('a');
@@ -138,6 +223,7 @@ test('改口先到，旧稿不能占编号；结束后仍可回看',async t=>{
   assert.equal(give(1).status,'superseded');
   assert.equal((await fish.take('a')).round,2);
   assert.equal(give(2).tag,'2-1');
+  await deliver(fish,2,['完整样稿']);
   assert.equal(watcher.status(1).items.length,0);
   assert.throws(()=>host.post({round:1,input:'迟到'}));
   const waiting=fish.take('a');
@@ -145,7 +231,8 @@ test('改口先到，旧稿不能占编号；结束后仍可回看',async t=>{
   assert.equal((await waiting).status,'ended');
   const history=await cli('status',id);
   assert.deepEqual(history.declarations,[]);
-  assert.equal(history.items[0].tag,'2-1');
+  assert.deepEqual(history.semanticGroups,[]);
+  assert.deepEqual(history.items.map(i=>[i.tag,i.group]),[['2-1','2-1'],['2-2','2-1']]);
   assert.throws(()=>host.post({round:2,input:'不再派发'}));
 });
 test('同一轮并发改口只有一次能生效，三进程交稿顺序稳定',async t=>{
