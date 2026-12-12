@@ -118,6 +118,54 @@ test('标题、理由、错组、媒体和隐藏注释均不算可见证据',()=
   assert.deepEqual(buildPanorama({items,draft:body,pins}).pins,pins);
 });
 
+test('图片、链接目标、引用标签和定义不能代替正文，补正后仅交付一次',async t=>{
+  const {host,view}=await fixture(t);
+  host.checkpoint({...review,pins});
+  const state=view.status(),body=draft();
+  body.media={text:'![示意](只改日期.svg)',refs:['1-1']};
+  for(const example of [
+    '![图](只改日期.svg)','![图][只改日期]','![图[只改日期]](图.svg)',
+    '[查看][只改日期]','[查看](目录(旧)/只改日期)','![图](目录(旧)/只改日期.svg)',
+    '[查看](目录\\)只改日期)','![图](<目录)/只改日期.svg>)','[查看][旧\\]只改日期]',
+    '[查看](图 "标题)只改日期")',"![图](图 '只改日期')",'[查看](图 (只改日期))',
+    '[只改日期]: 图.svg','  [图]: 图.svg "只改日期"','[图]:\n  只改日期.svg',
+    '[图]: 图.svg\n  "只改日期"','[图]: 图.svg "标题\n只改日期"','> [图]: 只改日期.svg',
+    '只改![图](图.svg)日期','只改[查看][图]日期'
+  ]){
+    body.directions[0].example=example;
+    assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,example);
+    assert.deepEqual(view.status(),state);
+    assert.throws(()=>view.getReport(),/未发布/);
+  }
+  body.directions[0].example='![图](只改日期.svg) 确认后[只改日期](目录(旧)/说明 "查看")。';
+  const sent=host.publishReport({round:1,draft:body});
+  assert.equal(sent.canDeliver,true);
+  assert.ok(sent.markdown.includes(body.media.text));
+  assert.ok(sent.markdown.includes('款项\\|条件\\\\均锁定'));
+  assert.equal(view.getReport().canDeliver,false);
+  assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
+});
+
+test('图片和链接的隐藏部分跨字段延续，闭合后的正文和引用式链接文字可见',async t=>{
+  const {host,view}=await fixture(t);
+  host.checkpoint({...review,pins});
+  const state=view.status(),body=draft();
+  for(const [open,close] of [
+    ['![图','](图.svg)'],['![图](目录(旧)/',')'],['[查看][',']'],
+    ['[图]: 图.svg "标题','"'],['[查看](图 "标题)','")']
+  ]){
+    body.directions[0].name=open;
+    body.directions[0].example='只改日期'+close;
+    assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,open);
+    assert.deepEqual(view.status(),state);
+    assert.throws(()=>view.getReport(),/未发布/);
+  }
+  body.directions[0].example+='[只改日期][说明]';
+  body.tension.text+='\n\n[说明]: 说明.md';
+  assert.equal(host.publishReport({round:1,draft:body}).canDeliver,true);
+  assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
+});
+
 test('跨字段隐藏的同源保护句不能发布，闭合后补正仍可交付一次',async t=>{
   const {host,view}=await fixture(t);
   host.checkpoint({...review,pins});

@@ -16,6 +16,48 @@ function score(value,field){
 }
 
 const invisible=/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/u;
+function visibleMarkdown(value,state){
+  const opener=/!\[|\]\[|\]\(|^ {0,3}(?:> {0,3})*\[(?:\\.|[^[\]\\])+\]:/gm;
+  let visible='',i=0;
+  while(i<value.length){
+    if(!state.link){
+      opener.lastIndex=i;
+      const match=opener.exec(value);
+      if(!match)return visible+value.slice(i);
+      visible+=value.slice(i,match.index)+'\0';
+      i=opener.lastIndex;
+      if(match[0].endsWith(':')){
+        // 引用定义的地址和标题可各自另起一行，标题本身也可跨行。
+        const destination=/[ \t]*(?:\r?\n[ \t]*)?(?:<(?:\\.|[^>\\\r\n])*>|\S*)/y;
+        const title=/[ \t]*(?:\r?\n[ \t]*)?(["'(])|.*/y;
+        destination.lastIndex=i;
+        destination.exec(value);
+        title.lastIndex=destination.lastIndex;
+        const [,quote]=title.exec(value);
+        i=title.lastIndex;
+        if(quote)state.link={close:quote==='('?')':quote,depth:1};
+      }else{
+        const [prefix,open]=match[0];
+        state.link={image:prefix==='!',open,close:open==='('?')':']',depth:1};
+      }
+      continue;
+    }
+    // 目的地址允许嵌套括号。转义字符、尖括号地址和引号内的右括号不闭合链接。
+    const link=state.link,c=value[i++];
+    if(c==='\\'){i++;continue}
+    if(link.quote){
+      if(c===link.quote)link.quote=null;
+    }else if(link.open==='('&&c==='<')link.quote='>';
+    else if(link.open==='('&&(c==='"'||c==="'")&&/\s/.test(value[i-2]))link.quote=c;
+    else if(c===link.open)link.depth++;
+    else if(c===link.close&&--link.depth===0){
+      state.link=null;
+      // 图片说明结束的 ] 同时引出地址或引用标签。
+      if(link.image&&(value[i]==='('||value[i]==='['))i--;
+    }
+  }
+  return visible;
+}
 // 用保护句中禁止的字符隔开隐藏片段，避免两侧拼成一句。
 function visibleText(value,state={containers:[]}){
   const markup=/<!--|&lt;!--|--&gt;|<(\/?)([a-z][\w-]*)(?:\s[^>]*)?\/?>/gi;
@@ -51,7 +93,7 @@ function visibleText(value,state={containers:[]}){
     else if(tag==='template'||tag===state.containers.at(-1)||/\shidden(?=[\s=>])/i.test(token))
       state.containers.push(tag);
   }
-  return visible.replace(/!\[[^\]]*\]|\]\([^)]*\)|^ {0,3}\[[^\]]+\]:.*$/gm,'\0');
+  return visibleMarkdown(visible,state);
 }
 export function validatePins(pins,tags,previous=[]){
   if(!Array.isArray(pins))throw new Error('pins 须为数组');
