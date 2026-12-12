@@ -2,15 +2,16 @@
 import {readFileSync} from 'node:fs';
 import {createNativeSession,openNativeSession} from './native-bus.mjs';
 
-const help=`node experiments/native.mjs open
+const help=`node experiments/native.mjs open [--panorama]
   take ID AUTHOR [--interrupt]
-  declare ID AUTHOR ROUND TEXT
+  declare ID AUTHOR ROUND TEXT [--wave=N]
   post|revise ID CURRENT TEXT [TAG...] [--proxy|--user] [--first]
-  give ID AUTHOR ROUND TITLE SAMPLE [--stay|--standby]
-  give-many ID AUTHOR ROUND JSON [--stay|--standby]
+  give ID AUTHOR ROUND TITLE SAMPLE [--wave=N] [--stay|--standby]
+  give-many ID AUTHOR ROUND JSON [--wave=N] [--stay|--standby]
+  checkpoint ID ROUND WAVE JSON
   group ID ROUND JSON
   status ID [ROUND]
-  wait ID ROUND [COUNT]
+  wait ID ROUND [COUNT] [--wave=N]
   end ID`;
 const body=s=>s==='-'?readFileSync(0,'utf8'):s;
 function parseFlags(tail){
@@ -23,31 +24,45 @@ function parseFlags(tail){
 async function main([op,id,...args]){
   if(!op||op==='--help')return help;
   if(op==='open'){
-    if(id!==undefined)throw new Error(help);
-    return {id:createNativeSession(),round:0};
+    if(args.length||(id!==undefined&&id!=='--panorama'))throw new Error(help);
+    return {id:createNativeSession({panorama:id==='--panorama'}),round:0};
   }
   if(!id)throw new Error(help);
   const giveArgs=op==='give'?4:op==='give-many'?3:0;
+  let wave;
+  if(giveArgs||op==='declare'||op==='wait'){
+    const start=giveArgs||(op==='declare'?3:1);
+    const index=args.findIndex((v,i)=>i>=start&&v.startsWith('--wave='));
+    if(index>=0){
+      const [flag]=args.splice(index,1);
+      if(!/^--wave=[1-9]\d*$/.test(flag))throw new Error(help);
+      wave=Number(flag.slice(7));
+    }
+  }
   const accepts=(n,...flags)=>args.length===n||(args.length===n+1&&flags.includes(args[n]));
   if((op==='status'&&args.length>1)||(op==='end'&&args.length)||
      (op==='wait'&&args.length>2)||
      (op==='take'&&(!accepts(1,'--interrupt')||args[0]==='--interrupt'))||
-     (op==='declare'&&args.length!==3)||(op==='group'&&args.length!==2)||
+     ((op==='declare'||op==='checkpoint')&&args.length!==3)||(op==='group'&&args.length!==2)||
      (giveArgs&&!accepts(giveArgs,'--stay','--standby')))throw new Error(help);
   const bus=openNativeSession(id,undefined,op==='wait'||op==='status');
   try{
     if(op==='status')return bus.status(args.length?Number(args[0]):undefined);
     if(op==='end')return bus.end();
-    if(op==='wait')return await bus.wait(Number(args[0]),Number(args[1]??0));
+    if(op==='wait')return await bus.wait(Number(args[0]),Number(args[1]??0),wave);
     if(op==='take')return await bus.take(args[0],{interrupt:args[1]==='--interrupt'});
     if(op==='group')return bus.group({round:Number(args[0]),groups:JSON.parse(body(args[1]))});
+    if(op==='checkpoint'){
+      const {seen,novel,action,reason}=JSON.parse(body(args[2]));
+      return bus.checkpoint({round:Number(args[0]),wave:Number(args[1]),seen,novel,action,reason});
+    }
     if(op==='declare'){
       const [author,n,input]=args;
-      return bus.declare({round:Number(n),author,text:body(input)});
+      return bus.declare({round:Number(n),wave,author,text:body(input)});
     }
     if(giveArgs){
       const [author,n,payload,input]=args,round=Number(n);
-      const options={round,author,standby:args[giveArgs]==='--standby'};
+      const options={round,wave,author,standby:args[giveArgs]==='--standby'};
       const result=op==='give'?bus.give({...options,title:payload,sample:body(input)}):
         bus.giveMany({...options,items:JSON.parse(body(payload))});
       if(args[giveArgs]==='--stay')return await bus.take(author);
@@ -57,7 +72,7 @@ async function main([op,id,...args]){
       const [n,input,...tail]=args;
       const {refs,source,first}=parseFlags(tail);
       const result=bus.post({round:Number(n),input:body(input),revise:op==='revise',refs,source});
-      return first?await bus.wait(result.round):result;
+      return first?await bus.wait(result.round,0,result.wave):result;
     }
     throw new Error(help);
   }finally{bus.close()}
