@@ -1,6 +1,6 @@
 import { createServer, createConnection } from 'node:net';
 import {once} from 'node:events';
-import {join} from 'node:path';
+import {join,relative} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {settings} from './settings.mjs';
 
@@ -10,7 +10,7 @@ export function pathFor(session){
   return join(root,session);
 }
 function address(session){
-  const file=join(pathFor(session),'control.sock');
+  const file=relative(process.cwd(),join(pathFor(session),'control.sock'));
   if(Buffer.byteLength(file)>103) throw new Error('本地套接字路径过长');
   return file;
 }

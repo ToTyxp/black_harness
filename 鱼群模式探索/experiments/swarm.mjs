@@ -4,8 +4,12 @@ import {fork} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
 import {mkdirSync,openSync,closeSync,readFileSync,existsSync} from 'node:fs';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {query,pathFor,root} from './control.mjs';
 import {settings} from './settings.mjs';
+
+// Keep the Unix socket address short even when the host invokes an absolute script path.
+process.chdir(fileURLToPath(new URL('../',import.meta.url)));
 
 const usage=`swarm warm
 swarm start '原话'

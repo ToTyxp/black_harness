@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {randomBytes} from 'node:crypto';
 import {mkdirSync,readFileSync} from 'node:fs';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {settings} from '../experiments/settings.mjs';
@@ -10,7 +11,8 @@ import {createSession} from '../experiments/session.mjs';
 import {serveControl,pathFor} from '../experiments/control.mjs';
 import {openProbe} from '../experiments/probe.mjs';
 
-const cli=async(...args)=>JSON.parse((await promisify(execFile)(process.execPath,['experiments/swarm.mjs',...args])).stdout);
+const entry=fileURLToPath(new URL('../experiments/swarm.mjs',import.meta.url));
+const cli=async(...args)=>JSON.parse((await promisify(execFile)(process.execPath,[entry,...args],{cwd:'/'})).stdout);
 test('宿主命令可等第一份、引用两份、打断、关闭与重挂，不生成额外追问',async t=>{
   const session=randomBytes(6).toString('hex');
   const dir=pathFor(session);
