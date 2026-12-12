@@ -1,28 +1,20 @@
-# 鱼群模式探索（Isolated Exploration Workspace）
+# 鱼群模式探索
 
-本工作区承载 BBX 仓库内**独立隔离**的高吞吐“鱼群”多智能体派遣范式探索、场景化确定性验证靶场（含 `@deepseek-ai/dsh`、极简异步微循环、MoonBit 目标语言靶场等）与原生轨迹工程实验。
+在当前 Codex 或 Antigravity 对话里说一个还没想清楚的软件想法。宿主一边追问，一边把原话发给几个独立创作者。拿到第一份能点的原型就能试。关掉页面，回到同一段对话继续说。
 
-## 定位与隔离边界
+> 用鱼群帮我做个读论文的小工具，我还说不清具体要什么。
 
-- **仓内托管、代码硬隔离**：已登记于根目录 [repo-layout.json](../repo-layout.json) 纳入 Git 版本管理，但与 BBX V10 四层主干（`vocab/`、`contracts/`、`boxes/`、`assembly/`）保持双向零导入依赖，由根目录 [scripts/checks/check_box_boundaries.py](../scripts/checks/check_box_boundaries.py) 静态强拦。
-- **零发布污染**：三件套只读发布快照（`bbx-runtime` / `bbx-conductor` / `bbx-observer`）由 [assembly/build_release.py](../assembly/build_release.py) 按白名单导出并校验快照顶层集合，本工作区永不进入发布包。
-- **独立迭代低摩擦**：仅修改本工作区文件时，[scripts/route_affected_tests.py](../scripts/route_affected_tests.py) 自动将其归类为隔离工作区变更，运行 `make check-fast` 即可完成围栏验证，不触发无关的 BBX 主干全量测试。
+> 保留第二份的操作，把第一份高亮证据的方式放进来。我只关心两篇论文为什么会得出相反的结论。
 
-## 工作区目录
+打开的是具体作品。提问、选稿、指出局部、合并多个想法、改口或叫停都留在原会话里。样例数据仅用于试用，首个操作通过不代表整套产品逻辑正确。
 
-- [AGENTS.md](AGENTS.md)：本工作区专属工程规范、隔离红线、确定性底座与大模型划界规则及卫生约束
-- [docs/2026-12-03-swarm-research.md](docs/2026-12-03-swarm-research.md)：初始调研基线（复制自根目录 `IDEAS.md` 的鱼群模式核心结论、MoonBit 靶场选型与完整调研报告）
+## 开始使用
 
-## 核心探索方向速览
+以本目录为项目根目录，加载 [swarm-ideas](.agents/skills/swarm-ideas/SKILL.md) 后直接在宿主提出需求。首次安装在本目录执行 `npm ci --ignore-scripts`，需要 Node.js 22.13 以上、本机 Chrome 以及已登录的 Codex CLI 和 agy。真实试做会使用相应账号的模型额度。宿主未发现技能时可让它读取上面的 SKILL.md。
 
-- **六大物理真相**：外部确定性验证漏斗防 `17.2x` 误差放大、Non-Thinking 反射档与前缀预热防 `40x` 延迟/`50x` 缓存踩踏、两拍法锁死 `FAIL_TO_PASS` 红灯断言、`<1s` 微探针 + APFS CoW 突破本机阿姆达尔瓶颈、`1-of-N` 择优即弃或脚本零交集预切避免合流雪崩、单层扁平扇出优化关键路径步数。
-- **四大场景战术卡（S1–S4）**：`S1` 强反馈暴力试错（`1-of-N`）、`S2` 大范围只读撒网探路（`N-of-1`）、`S3` 探索性原型打样（`1-of-N` 人工择优）、`S4` 跨多文件机械杂活（`N-of-N` 脚本零交集）。
-- **四项原生轨迹工程（T1–T4）**：`T1` $O(1)$ 防蠢硬熔断、`T2` 纯只读空管雷达、`T3` 事后对比蒸馏（*Trace2Skill* / *CODESKILL*）、`T4` 双轨帕累托靶场（`TTVG × 真实成本 × 脏代码率`）。
+- 想先看看成品，打开离线样稿 [分岔排障](docs/iterations/samples/release.html)、[决策岔口](docs/iterations/samples/price.html) 或 [论文方向筛子](docs/iterations/samples/invite.html)。
+- 想在会话里继续试做、恢复链接或查一次失败，见 [宿主调用手册](docs/cookbook/harness.md)。
+- 想看实验如何演进，见 [迭代记录](docs/iterations/README.md) 和 [设计取舍](.agents/notes/README.md)。
+- 想修改系统，先读 [工作区约定](AGENTS.md)、[研究基线](docs/2026-12-03-swarm-research.md)、[架构](docs/architecture.md)、[事件契约](docs/event-producer-consumer.md) 与 [验收方法](docs/testing.md)。
 
-## 验证命令
-
-在仓库根目录执行以下命令验证工作区布局与隔离围栏：
-
-```bash
-make check-fast
-```
+本工作区对应 S3 探索性原型打样。与 BBX 主干双向隔离，运行时不导入主干模块，不进入 BBX 发布包。实验作品是临时耗材，不合并到生产项目。
