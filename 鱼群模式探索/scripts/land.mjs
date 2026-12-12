@@ -4,13 +4,18 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const workspace = fileURLToPath(new URL('../',import.meta.url));
+function isWorkspaceDelivery(file) {
+  return /^(?:(?:benchmarks|docs|experiments|scripts|tests|\.agents\/notes)\/.+|README\.md|AGENTS\.md|package(?:-lock)?\.json)$/u.test(file)
+    || file==='.agents/skills/swarm-ideas/SKILL.md'
+    || file==='.agents/skills/swarm-ideas/agents/openai.yaml';
+}
 export function validateUnit(branch, prefix, title, paths) {
   if (!/^codex\/swarm-[a-z0-9-]+$/.test(branch) || prefix !== '鱼群模式探索/')
     throw new Error('只在鱼群本地开发分支集成');
   if (!/^[a-z]+\(swarm\):[^\r\n]+$/u.test(title) || !paths.length)
     throw new Error('须给出单项提交标题和具体文件');
   for(const file of paths) {
-    if (!/^(?:(?:benchmarks|docs|experiments|scripts|tests|\.agents\/notes)\/.+|README\.md|AGENTS\.md|package(?:-lock)?\.json)$/u.test(file)
+    if (!isWorkspaceDelivery(file)
         || file.split('/').some(p=>!p||p==='.'||p==='..'||p==='.git')
         || /[\r\n:*?\[\]\\]/u.test(file))
       throw new Error('文件不在鱼群交付范围');
