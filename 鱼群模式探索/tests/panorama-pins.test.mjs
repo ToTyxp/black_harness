@@ -118,6 +118,39 @@ test('标题、理由、错组、媒体和隐藏注释均不算可见证据',()=
   assert.deepEqual(buildPanorama({items,draft:body,pins}).pins,pins);
 });
 
+test('跨字段隐藏的同源保护句不能发布，闭合后补正仍可交付一次',async t=>{
+  const {host,view}=await fixture(t);
+  host.checkpoint({...review,pins});
+  const state=view.status();
+  const body=draft();
+  for(const [open,close] of [
+    ['&lt;!--','--&gt;'],['<div hidden>','</div>'],['<script>','</script>'],
+    ['<style>','</style>'],['<template>','</template>'],
+    ['&lt;!-- <div hidden> --&gt;','</div>'],['&lt;!-- <!-- --&gt;','--> --&gt;']
+  ]){
+    body.judgment.text='可能担心越权。'+open;
+    body.highlight.text=close+pins[1].text;
+    assert.throws(()=>host.publishReport({round:1,draft:body}),/1-1$/,open);
+    assert.deepEqual(view.status(),state);
+    assert.throws(()=>view.getReport(),/未发布/);
+  }
+  body.tension.text='是否'+pins[0].text+'？';
+  assert.equal(host.publishReport({round:1,draft:body}).canDeliver,true);
+  assert.equal(view.getReport().canDeliver,false);
+  assert.throws(()=>host.publishReport({round:1,draft:body}),/已发布/);
+});
+
+test('隐藏区间按实际陈列顺序跨方向延续，仅闭合后的完整原句有效',()=>{
+  const body=draft();
+  const [later,first]=body.directions;
+  first.example+='<div hidden><span hidden>';
+  later.name+='</span>';
+  later.example+='</div>只改<!--省略-->日期';
+  assert.throws(()=>buildPanorama({items,draft:body,pins}),/1-1/);
+  later.example+=pins[0].text;
+  assert.deepEqual(buildPanorama({items,draft:body,pins}).pins,pins);
+});
+
 test('CLI 录入的保护句约束发布，漏句可补正，结束后只读回看原快照',async t=>{
   const {id,host,view}=await fixture(t);
   const cli=fileURLToPath(new URL('../experiments/native.mjs',import.meta.url));

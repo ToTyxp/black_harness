@@ -17,18 +17,41 @@ function score(value,field){
 
 const invisible=/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/u;
 // 用保护句中禁止的字符隔开隐藏片段，避免两侧拼成一句。
-function visibleText(value,inComment=false){
-  const source=inComment?'<!--'+value:value;
-  const content=source.replace(/<!--[\s\S]*?(-->|$)/g,(_,end)=>{
-    inComment=!end;
-    return '\0';
-  });
-  const visible=content.replace(/&lt;!--[\s\S]*?(?:--&gt;|$)/gi,'\0')
-    .replace(/<(script|style|template)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,'\0')
-    .replace(/<([a-z][\w-]*)\b[^>]*?\shidden(?=[\s=>])[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,'\0')
-    .replace(/<\/?[a-z][\w-]*(?:\s[^>]*)?\/?>/gi,'\0')
-    .replace(/!\[[^\]]*\]|\]\([^)]*\)|^ {0,3}\[[^\]]+\]:.*$/gm,'\0');
-  return {visible,inComment};
+function visibleText(value,state={containers:[]}){
+  const markup=/<!--|&lt;!--|--&gt;|<(\/?)([a-z][\w-]*)(?:\s[^>]*)?\/?>/gi;
+  let visible='',start=0;
+  while(start<value.length){
+    // 注释和脚本、样式内只认各自的结束标记，容器则允许嵌套。
+    const pattern=state.end??markup;
+    pattern.lastIndex=start;
+    const match=pattern.exec(value);
+    const exposed=!state.end&&!state.escaped&&!state.containers.length;
+    if(exposed)visible+=value.slice(start,match?.index);
+    if(!match)break;
+    start=pattern.lastIndex;
+    const [token,closing,name]=match;
+    // 转义注释可与真实 HTML 交叠，闭合时只解除自身的隐藏状态。
+    if(token.toLowerCase()==='--&gt;'){
+      if(exposed)visible+=token;
+      state.escaped=false;
+      continue;
+    }
+    visible+='\0';
+    if(state.end){
+      state.end=null;
+      continue;
+    }
+    const tag=name?.toLowerCase();
+    if(token==='<!--')state.end=/-->/g;
+    else if(!tag)state.escaped=true;
+    else if(closing){
+      if(tag===state.containers.at(-1))state.containers.pop();
+    }else if(tag==='script')state.end=/<\/script\s*>/gi;
+    else if(tag==='style')state.end=/<\/style\s*>/gi;
+    else if(tag==='template'||tag===state.containers.at(-1)||/\shidden(?=[\s=>])/i.test(token))
+      state.containers.push(tag);
+  }
+  return visible.replace(/!\[[^\]]*\]|\]\([^)]*\)|^ {0,3}\[[^\]]+\]:.*$/gm,'\0');
 }
 export function validatePins(pins,tags,previous=[]){
   if(!Array.isArray(pins))throw new Error('pins 须为数组');
@@ -39,7 +62,7 @@ export function validatePins(pins,tags,previous=[]){
     const {tag,text:phrase}=pin;
     if(!available.delete(tag))throw new Error('保护句来源无效或重复 '+tag);
     if(typeof phrase!=='string'||invisible.test(phrase)||!/[\p{L}\p{N}\p{P}\p{S}]/u.test(phrase)||
-       visibleText(phrase).visible!==phrase)throw new Error('保护句须为可见短句 '+tag);
+       visibleText(phrase)!==phrase)throw new Error('保护句须为可见短句 '+tag);
     return {tag,text:phrase};
   });
 }
@@ -85,14 +108,13 @@ function inline(value){
 }
 function render({title,coverage,judgment,directions,highlight,tension,media,unfinished,pins}){
   const missing=new Map(pins.map(({tag,text})=>[tag,text]));
-  let inComment=false;
-  // 按陈列顺序跟踪跨字段注释，逐字匹配表格转义前的原文。
+  const state={containers:[]};
+  // 按陈列顺序跟踪跨字段隐藏区间，逐字匹配表格转义前的原文。
   function show(value,refs=[]){
     if(!missing.size)return value;
-    const part=visibleText(value,inComment);
-    inComment=part.inComment;
+    const visible=visibleText(value,state);
     for(const tag of refs){
-      if(missing.has(tag)&&part.visible.includes(missing.get(tag)))missing.delete(tag);
+      if(missing.has(tag)&&visible.includes(missing.get(tag)))missing.delete(tag);
     }
     return value;
   }
