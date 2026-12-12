@@ -1,0 +1,19 @@
+{
+  "name": "swarm-idea-lab",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "test:browser": "node --test tests/*.browser.mjs",
+    "models": "node benchmarks/models.mjs",
+    "study": "node benchmarks/study.mjs",
+    "report": "node benchmarks/report.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "1.65.1"
+  }
+}

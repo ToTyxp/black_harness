@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>决策岔口</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f3ee;color:#252722;font:16px/1.5 system-ui,sans-serif}main{max-width:620px;margin:auto;padding:28px 18px 50px}header{display:flex;justify-content:space-between;align-items:baseline;border-bottom:2px solid #252722;padding-bottom:12px}h1{font-size:24px;margin:0}small{color:#666}.count{font-size:13px}h2{font-size:19px;margin:32px 0 8px}.tag{display:inline-block;background:#b7442e;color:white;padding:2px 8px;font-size:13px;border-radius:3px}p{margin:10px 0 20px}.line{height:8px;background:#dedbd2;border-radius:8px;overflow:hidden;margin:22px 0 8px}.line i{display:block;width:72%;height:100%;background:#b7442e}.choices{display:grid;gap:10px;margin-top:22px}button{font:inherit;text-align:left;cursor:pointer;border:1px solid #aaa99f;background:#fff;padding:15px;border-radius:8px;color:inherit}button:hover,button:focus{border-color:#252722}button.active{border:2px solid #252722;background:#fff9e9}.name{display:block;font-weight:700}.hint{display:block;color:#686a64;font-size:14px;margin-top:3px}.result{margin-top:18px;padding:18px;background:#e9e7df;border-left:4px solid #777}strong{display:block;margin-bottom:6px}.result.bad{background:#f8e8df;border-color:#b7442e}.result.good{background:#e6efe6;border-color:#367449}.again{margin-top:12px;width:100%;text-align:center;border-style:dashed;background:transparent}
+</style>
+<main>
+<header><h1>决策岔口</h1><span class="count">今日需拍板 · 1处</span></header>
+<h2><span class="tag">卡在选择</span> 新版价格页，今晚发吗？</h2>
+<p>发布窗口还剩 4 小时。问题不是进度慢，而是折扣说明尚未定稿；现在需要你决定是否带着旧说明上线。</p>
+<div class="line"><i></i></div><small>准备已完成 72%　｜　待你选择后才能继续</small>
+<div class="choices">
+<button data-try id="go"><span class="name">按时发布</span><span class="hint">先沿用旧折扣说明 · 点此预览后果</span></button>
+<button id="wait"><span class="name">暂缓发布</span><span class="hint">等新说明确认 · 点此预览后果</span></button>
+</div>
+<section class="result" id="result" aria-live="polite"><strong>只剩这一道分岔</strong>选一条路，直接看可能付出的代价。</section>
+<button class="again" id="reset">恢复未选择</button>
+</main>
+<script>
+const r=document.querySelector('#result'),a=document.querySelector('#go'),b=document.querySelector('#wait');
+function show(which){a.classList.toggle('active',which==='go');b.classList.toggle('active',which==='wait');r.className='result '+(which==='go'?'bad':'good');r.innerHTML=which==='go'?'<strong>若按时发布：可能需要补偿</strong>旧说明写着“全场九折”，新版实际只覆盖部分商品。用户可能按旧承诺下单；建议先确认是否愿意承担差价。':'<strong>若暂缓发布：错过今晚窗口</strong>页面会延至明早，新折扣说明可先确认。代价是今晚活动流量无法使用；建议通知投放方顺延。'}
+a.onclick=()=>show('go');b.onclick=()=>show('wait');document.querySelector('#reset').onclick=()=>{a.classList.remove('active');b.classList.remove('active');r.className='result';r.innerHTML='<strong>只剩这一道分岔</strong>选一条路，直接看可能付出的代价。'}
+</script>
+</html>

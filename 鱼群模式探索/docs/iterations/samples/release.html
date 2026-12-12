@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>分岔排障</title>
+<style>
+body{margin:0;padding:16px;font:14px/1.5 system-ui,sans-serif;background:#f5f6f8;color:#1f2329}
+.box{max-width:440px;margin:auto;background:#fff;border-radius:12px;padding:16px;box-shadow:0 2px 10px #0001}
+h1{font-size:16px;margin:0 0 12px;display:flex;justify-content:space-between;align-items:center}
+.flow{display:flex;gap:6px;margin-bottom:14px;font-size:12px}
+.step{flex:1;text-align:center;padding:8px 4px;border-radius:8px;background:#eef0f3;color:#646a73}
+.ok{background:#e8f7ed;color:#137333}
+.err{background:#fdeceb;color:#c5221f;font-weight:700;outline:2px solid #c5221f}
+button{border:0;border-radius:8px;padding:10px 14px;font:inherit;cursor:pointer;width:100%}
+[data-try]{background:#1f2329;color:#fff;font-weight:600}
+.hide{display:none}
+.card{margin-top:12px;padding:12px;border-radius:8px;background:#f8f9fa;border:1px solid #e5e7eb}
+.opts{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
+.opt{background:#fff;border:1px solid #d0d5dd;color:#1f2329}
+.opt.on{border-color:#1f2329;background:#eef2ff;font-weight:600}
+.warn{background:#fdeceb;color:#a50e0e;border-color:#f6aea9}
+.safe{background:#e8f7ed;color:#0d652d;border-color:#a8dab5}
+.rst{margin-top:10px;background:none;color:#646a73;font-size:12px;padding:4px}
+</style>
+</head>
+<body>
+<div class="box">
+<h1>支付服务发版 <span id="st">待诊断</span></h1>
+<div class="flow">
+<div class="step ok">构建</div>
+<div class="step ok">推送</div>
+<div class="step" id="n3">灰度发布</div>
+<div class="step">全量</div>
+</div>
+<button data-try id="go">一眼定位卡点</button>
+<div id="pan" class="hide">
+<div class="card"><b>卡点：</b>新版本改了订单字段名，老机器读不到数据。</div>
+<div class="opts">
+<button class="opt" onclick="pick(0,this)">回滚并兼容字段</button>
+<button class="opt" onclick="pick(1,this)">强行切全量</button>
+</div>
+<div id="res" class="card hide"></div>
+<button class="rst" onclick="rst()">恢复初始</button>
+</div>
+</div>
+<script>
+const g=id=>document.getElementById(id);
+g('go').onclick=()=>{
+g('st').textContent='卡在灰度';
+g('n3').className='step err';
+g('go').className='hide';
+g('pan').className='';
+};
+function pick(i,el){
+document.querySelectorAll('.opt').forEach(b=>b.classList.remove('on'));
+el.classList.add('on');
+const r=g('res');
+r.className='card '+(i?'warn':'safe');
+r.innerHTML=i?'<b>选错后果：</b>15%老版本支付请求全部报错，预计每秒损失40笔订单。':'<b>稳妥后果：</b>30秒内恢复支付，仅需补发一次兼容脚本。';
+}
+function rst(){
+g('st').textContent='待诊断';
+g('n3').className='step';
+g('go').className='';
+g('pan').className='hide';
+g('res').className='card hide';
+document.querySelectorAll('.opt').forEach(b=>b.classList.remove('on'));
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,175 @@
+import {DatabaseSync} from 'node:sqlite';
+import {randomBytes,createHash} from 'node:crypto';
+import {mkdirSync,chmodSync} from 'node:fs';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {setTimeout as delay} from 'node:timers/promises';
+import {settings} from './settings.mjs';
+
+const root=fileURLToPath(new URL('../tmp/native/',import.meta.url));
+const schema=`
+  CREATE TABLE turns (round INTEGER PRIMARY KEY, topic INTEGER, at INTEGER, input TEXT, refs TEXT, source TEXT);
+  CREATE TABLE workers (name TEXT PRIMARY KEY, phase TEXT, last INTEGER, at INTEGER);
+  CREATE TABLE items (round INTEGER, tag TEXT PRIMARY KEY, author TEXT, at INTEGER, title TEXT,
+    sample TEXT, signature TEXT, UNIQUE(round,author));
+  CREATE TABLE closed (at INTEGER);
+`;
+
+function sessionFile(id){
+  if(!/^[a-f0-9]{12}$/.test(id))throw new Error('无效场次');
+  return join(root,id,'native.db');
+}
+export function createNativeSession(){
+  const id=randomBytes(6).toString('hex');
+  const path=sessionFile(id);
+  mkdirSync(root,{recursive:true,mode:0o700});
+  mkdirSync(join(root,id),{mode:0o700});
+  const db=new DatabaseSync(path);
+  try{db.exec(schema);chmodSync(path,0o600)}finally{db.close()}
+  return id;
+}
+function text(value,limit){
+  if(typeof value!=='string'||!value.trim()||value.length>limit)throw new Error('内容为空或过长');
+  return value;
+}
+function nameOf(author){
+  if(typeof author!=='string'||!/^[-_a-zA-Z0-9]+$/.test(author))throw new Error('无效的创作者标识');
+}
+function checkRound(value,current){
+  if(!Number.isSafeInteger(value)||value!==current)throw new Error('轮次已变更，请核对当前稿件');
+}
+export function openNativeSession(id,policy=settings,readOnly=false){
+  const db=new DatabaseSync(sessionFile(id),{readOnly,open:true});
+  db.exec('PRAGMA busy_timeout = '+policy.nativeBusyMs);
+  const one=(q,...params)=>db.prepare(q).get(...params);
+  const all=(q,...params)=>db.prepare(q).all(...params).map(row=>({...row}));
+  const run=(q,...params)=>db.prepare(q).run(...params);
+  const latest=()=>one('SELECT * FROM turns ORDER BY round DESC LIMIT 1');
+  const closed=()=>!!one('SELECT 1 FROM closed');
+  const current=()=>latest()?.round??0;
+  const worker=author=>one('SELECT * FROM workers WHERE name=?',author);
+  function tx(action,read=false){
+    db.exec(read?'BEGIN':'BEGIN IMMEDIATE');
+    try{const result=action();db.exec('COMMIT');return result}
+    catch(err){db.exec('ROLLBACK');throw err}
+  }
+  function assertActive(){if(closed())throw new Error('本场已结束')}
+  function resolveRefs(topic,refs){
+    if(!Array.isArray(refs)||refs.length!==new Set(refs).size)throw new Error('引用应为不重复的编号');
+    return refs.map(tag=>{
+      const row=one('SELECT tag,title,sample FROM items JOIN turns USING(round) WHERE tag=? AND topic=?',tag,topic);
+      if(!row)throw new Error('该题没有这份作品：'+tag);
+      return {...row};
+    });
+  }
+  function post({round,input,revise=false,refs=[],source='unspecified'}){
+    const body=text(input,policy.maxInput);
+    if(!['user','proxy','unspecified'].includes(source))throw new Error('输入来源无效');
+    return tx(()=>{
+      assertActive();
+      const previous=latest();
+      checkRound(round,previous?.round??0);
+      if(revise&&!previous)throw new Error('暂无可以延续的题目');
+      if(!revise&&refs.length)throw new Error('新题不能携带旧稿');
+      const next=round+1,topic=revise?previous.topic:next;
+      resolveRefs(topic,refs);
+      const at=Date.now();
+      run('INSERT INTO turns VALUES(?,?,?,?,?,?)',next,topic,at,body,JSON.stringify(refs),source);
+      return {id,round:next,at};
+    });
+  }
+  function task(turn,author){
+    const inputs=all('SELECT round,input,refs,source FROM turns WHERE topic=? ORDER BY round',turn.topic);
+    const context=inputs.map(row=>({...row,refs:resolveRefs(turn.topic,JSON.parse(row.refs))}));
+    const neighbors=all('SELECT tag,title FROM items WHERE round=?',turn.round);
+    return {id,author,round:turn.round,ageMs:Date.now()-turn.at,context,neighbors};
+  }
+  function takeIfAvailable(author){
+    return tx(()=>{
+      if(closed())return {id,status:'ended'};
+      const turn=latest(),w=worker(author);
+      if(turn && turn.round>(w?.last??0)){
+        const data=task(turn,author);
+        run("INSERT OR REPLACE INTO workers VALUES(?,'working',?,?)",author,turn.round,Date.now());
+        return data;
+      }
+      if(w?.phase==='working')throw new Error('本轮已接题，不能重复领取');
+      if(w?.phase==='waiting'&&Date.now()-w.at<policy.nativeStandbyMs)
+        throw new Error('创作者已在候场');
+      run("INSERT OR REPLACE INTO workers VALUES(?,'waiting',?,?)",author,w?.last??0,Date.now());
+      return null;
+    });
+  }
+  async function take(author){
+    nameOf(author);
+    const immediate=takeIfAvailable(author);
+    if(immediate)return immediate;
+    const registration=worker(author);
+    const until=registration.at+policy.nativeStandbyMs;
+    while(Date.now()<until){
+      if(closed())return {id,status:'ended'};
+      if(current()>registration.last){
+        const data=takeIfAvailable(author);
+        if(data)return data;
+      }
+      await delay(policy.nativePollMs);
+    }
+    return tx(()=>{
+      run("UPDATE workers SET phase='idle' WHERE name=? AND phase='waiting' AND at=?",author,registration.at);
+      return {id,status:closed()?'ended':'idle'};
+    });
+  }
+  function give({round,author,title,sample}){
+    nameOf(author);
+    if(!Number.isSafeInteger(round)||round<1)throw new Error('交稿轮次无效');
+    title=text(title,policy.maxInput);
+    sample=text(sample,policy.nativeSampleLimit);
+    const signature=createHash('sha256').update(sample.normalize('NFC').replace(/\r\n/g,'\n')).digest('hex');
+    return tx(()=>{
+      const turn=latest(),w=worker(author);
+      if(!turn||turn.round<round)throw new Error('未发出该轮');
+      if(closed()||turn.round!==round)return {id,round,status:'superseded'};
+      if(!w||w.last!==round||w.phase!=='working')throw new Error('未领取或本轮已经交稿');
+      const at=Date.now(),tag=round+'-'+(one('SELECT count(*) n FROM items WHERE round=?',round).n+1);
+      run('INSERT INTO items VALUES(?,?,?,?,?,?,?)',round,tag,author,at,title,sample,signature);
+      run("UPDATE workers SET phase='delivered',at=? WHERE name=?",at,author);
+      return {id,round,tag,ms:at-turn.at,status:'delivered'};
+    });
+  }
+  function status(round){
+    return tx(()=>{
+      const top=current(),viewing=round??top;
+      const turn=one('SELECT * FROM turns WHERE round=?',viewing);
+      if(!turn&&(viewing!==0||top!==0))throw new Error('未找到该轮');
+      const items=all('SELECT * FROM items WHERE round=? ORDER BY rowid',viewing);
+      const seen=new Map();
+      for(const item of items){
+        item.ms=item.at-turn.at;
+        if(!seen.has(item.signature))seen.set(item.signature,item.tag);
+        item.group=seen.get(item.signature);
+        delete item.signature;
+      }
+      const ended=closed();
+      const available=ended?[]:all("SELECT name FROM workers WHERE phase='waiting' AND last=? AND at>? ORDER BY name",top,Date.now()-policy.nativeStandbyMs).map(x=>x.name);
+      return {id,round:top,viewing,ended,available,items,
+        ...(turn?{input:turn.input,source:turn.source,topic:turn.topic,refs:JSON.parse(turn.refs),at:turn.at}:{})};
+    },true);
+  }
+  async function wait(round,count=0){
+    if(!Number.isSafeInteger(round)||round<1||!Number.isSafeInteger(count)||count<0)
+      throw new Error('等待的轮次或交稿数量无效');
+    const until=Date.now()+policy.nativeFirstMs;
+    while(true){
+      const state=status(round);
+      if(state.ended||state.round!==round||state.items.length>count||Date.now()>=until)return state;
+      await delay(policy.nativePollMs);
+    }
+  }
+  function end(){
+    return tx(()=>{
+      if(!closed())run('INSERT INTO closed VALUES(?)',Date.now());
+      return {id,status:'ended'};
+    });
+  }
+  return {post,take,give,status,wait,end,close:()=>db.close()};
+}

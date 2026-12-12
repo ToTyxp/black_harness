@@ -1,0 +1,4 @@
+interface:
+  display_name: "鱼群看样"
+  short_description: "子智能体独立呈现完整猜想，主控只陈列介绍，随你的反馈继续改"
+  default_prompt: "用 $swarm-ideas 让子智能体把我还没说清的想法完整呈现出来，不用替我选。"
