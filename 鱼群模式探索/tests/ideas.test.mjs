@@ -8,7 +8,10 @@ test('同义不由字符串规则擅自决定，规范化的完全相同声明�
   assert.equal(directionOf(a),directionOf(b));
   const input={idea:'原始想法',history:[{text:'改口'}]};
   const prompt=buildPrompt(input,b,[a],'旧页面');
-  for(const word of ['原始想法','改口','对照','展开','旧页面','撞题']) assert.ok(prompt.includes(word));
+  for(const word of ['原始想法','改口','对照','展开','旧页面']) assert.ok(prompt.includes(word));
+  assert.ok(prompt.includes(JSON.stringify([a])));
+  assert.ok(!buildPrompt(input,b,[],'旧页面').includes(JSON.stringify([a])));
+  assert.match(prompt,/撞题/);
   assert.throws(()=>readProposal('仅有标题'));
 });
 test('从完整制品中读取真实声明',()=>{
