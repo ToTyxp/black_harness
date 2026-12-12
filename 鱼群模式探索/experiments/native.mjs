@@ -3,11 +3,11 @@ import {readFileSync} from 'node:fs';
 import {createNativeSession,openNativeSession} from './native-bus.mjs';
 
 const help=`node experiments/native.mjs open
-  take ID AUTHOR
+  take ID AUTHOR [--interrupt]
   declare ID AUTHOR ROUND TEXT
   post|revise ID CURRENT TEXT [TAG...] [--proxy|--user] [--first]
-  give ID AUTHOR ROUND TITLE SAMPLE [--stay]
-  give-many ID AUTHOR ROUND JSON [--stay]
+  give ID AUTHOR ROUND TITLE SAMPLE [--stay|--standby]
+  give-many ID AUTHOR ROUND JSON [--stay|--standby]
   group ID ROUND JSON
   status ID [ROUND]
   wait ID ROUND [COUNT]
@@ -28,16 +28,18 @@ async function main([op,id,...args]){
   }
   if(!id)throw new Error(help);
   const giveArgs=op==='give'?4:op==='give-many'?3:0;
+  const accepts=(n,...flags)=>args.length===n||(args.length===n+1&&flags.includes(args[n]));
   if((op==='status'&&args.length>1)||(op==='end'&&args.length)||
-     (op==='wait'&&args.length>2)||(op==='take'&&args.length!==1)||
+     (op==='wait'&&args.length>2)||
+     (op==='take'&&(!accepts(1,'--interrupt')||args[0]==='--interrupt'))||
      (op==='declare'&&args.length!==3)||(op==='group'&&args.length!==2)||
-     (giveArgs&&args.length!==giveArgs&&!(args.length===giveArgs+1&&args[giveArgs]==='--stay')))throw new Error(help);
+     (giveArgs&&!accepts(giveArgs,'--stay','--standby')))throw new Error(help);
   const bus=openNativeSession(id,undefined,op==='wait'||op==='status');
   try{
     if(op==='status')return bus.status(args.length?Number(args[0]):undefined);
     if(op==='end')return bus.end();
     if(op==='wait')return await bus.wait(Number(args[0]),Number(args[1]??0));
-    if(op==='take')return await bus.take(args[0]);
+    if(op==='take')return await bus.take(args[0],{interrupt:args[1]==='--interrupt'});
     if(op==='group')return bus.group({round:Number(args[0]),groups:JSON.parse(body(args[1]))});
     if(op==='declare'){
       const [author,n,input]=args;
@@ -45,10 +47,11 @@ async function main([op,id,...args]){
     }
     if(giveArgs){
       const [author,n,payload,input]=args,round=Number(n);
-      const result=op==='give'?bus.give({round,author,title:payload,sample:body(input)}):
-        bus.giveMany({round,author,items:JSON.parse(body(payload))});
+      const options={round,author,standby:args[giveArgs]==='--standby'};
+      const result=op==='give'?bus.give({...options,title:payload,sample:body(input)}):
+        bus.giveMany({...options,items:JSON.parse(body(payload))});
       if(args[giveArgs]==='--stay')return await bus.take(author);
-      return result;
+      return await result;
     }
     if(op==='post'||op==='revise'){
       const [n,input,...tail]=args;

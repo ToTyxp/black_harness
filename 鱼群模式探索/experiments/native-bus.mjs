@@ -88,6 +88,10 @@ export function openNativeSession(id,policy=settings,readOnly=false){
       resolveRefs(topic,refs);
       const at=Date.now();
       run('INSERT INTO turns VALUES(?,?,?,?,?,?)',next,topic,at,body,JSON.stringify(refs),source);
+      // 只保留最新一轮的命中。尚未领取的通知随下一次发题一起替换，候场期限不变。
+      const interrupted=previous&&one("SELECT 1 FROM workers WHERE phase='working' AND last=?",round)
+        &&!one('SELECT 1 FROM items WHERE round=?',round);
+      run("UPDATE workers SET phase=? WHERE phase IN ('standby','interrupted')",interrupted?'interrupted':'standby');
       return {id,round:next,at};
     });
   }
@@ -97,38 +101,43 @@ export function openNativeSession(id,policy=settings,readOnly=false){
     return {id,author,round:turn.round,ageMs:Date.now()-turn.at,context,
       declarations:declarations(turn.round),neighbors:neighbors(turn.round)};
   }
-  function takeIfAvailable(author){
-    return tx(()=>{
-      if(closed())return {id,status:'ended'};
-      const turn=latest(),w=worker(author);
-      if(turn && turn.round>(w?.last??0)){
-        const data=task(turn,author);
-        run("INSERT OR REPLACE INTO workers VALUES(?,'working',?,?)",author,turn.round,Date.now());
-        return data;
-      }
-      if(w?.phase==='working')throw new Error('本轮已接题，不能重复领取');
-      if(w?.phase==='waiting'&&Date.now()-w.at<policy.nativeStandbyMs)
-        throw new Error('创作者已在候场');
-      run("INSERT OR REPLACE INTO workers VALUES(?,'waiting',?,?)",author,w?.last??0,Date.now());
-      return null;
-    });
+  function claim(author,turn){
+    const data=task(turn,author);
+    run("INSERT OR REPLACE INTO workers VALUES(?,'working',?,?)",author,turn.round,Date.now());
+    return data;
   }
-  async function take(author){
+  async function take(author,{interrupt=false}={}){
     nameOf(author);
-    const immediate=takeIfAvailable(author);
-    if(immediate)return immediate;
-    const registration=worker(author);
-    const until=registration.at+policy.nativeStandbyMs;
+    if(typeof interrupt!=='boolean')throw new Error('候场参数无效');
+    const result=tx(()=>{
+      if(closed())return {id,status:'ended'};
+      const turn=latest(),w=worker(author),at=Date.now();
+      if(['waiting','standby','interrupted'].includes(w?.phase)&&at-w.at<policy.nativeStandbyMs)
+        throw new Error('创作者已在候场');
+      if(w?.phase==='working'&&w.last===turn?.round)throw new Error('本轮已接题，不能重复领取');
+      if(!interrupt&&turn&&turn.round>(w?.last??0))return claim(author,turn);
+      run('INSERT OR REPLACE INTO workers VALUES(?,?,?,?)',author,interrupt?'standby':'waiting',w?.last??0,at);
+      return {waitingSince:at};
+    });
+    return result.waitingSince===undefined?result:waitForTask(author,result.waitingSince);
+  }
+  async function waitForTask(author,at){
+    const until=at+policy.nativeStandbyMs;
+    const ready=()=>one(`SELECT 1 FROM workers WHERE name=? AND at=? AND
+      (phase='interrupted' OR (phase='waiting' AND last<(SELECT max(round) FROM turns)))`,author,at);
     while(Date.now()<until){
       if(closed())return {id,status:'ended'};
-      if(current()>registration.last){
-        const data=takeIfAvailable(author);
+      if(ready()){
+        const data=tx(()=>{
+          if(closed())return {id,status:'ended'};
+          if(Date.now()<until&&ready())return claim(author,latest());
+        });
         if(data)return data;
       }
-      await delay(policy.nativePollMs);
+      await delay(Math.min(policy.nativePollMs,until-Date.now()));
     }
     return tx(()=>{
-      run("UPDATE workers SET phase='idle' WHERE name=? AND phase='waiting' AND at=?",author,registration.at);
+      run("UPDATE workers SET phase='idle' WHERE name=? AND phase IN ('waiting','standby','interrupted') AND at=?",author,at);
       return {id,status:closed()?'ended':'idle'};
     });
   }
@@ -146,12 +155,15 @@ export function openNativeSession(id,policy=settings,readOnly=false){
       return {id,round,author,declarations:previous,neighbors:neighbors(round)};
     });
   }
-  function give({round,author,title,sample}){
-    const {tags,...receipt}=giveMany({round,author,items:[{title,sample}]});
+  function give({round,author,title,sample,standby}){
+    const result=giveMany({round,author,items:[{title,sample}],standby});
+    if(standby)return result;
+    const {tags,...receipt}=result;
     return tags?{...receipt,tag:tags[0]}:receipt;
   }
-  function giveMany({round,author,items}){
+  function giveMany({round,author,items,standby=false}){
     nameOf(author);
+    if(typeof standby!=='boolean')throw new Error('候场参数无效');
     if(!Number.isSafeInteger(round)||round<1)throw new Error('交稿轮次无效');
     if(!Array.isArray(items)||!items.length)throw new Error('交稿应为非空作品数组');
     const works=Array.from(items,item=>{
@@ -160,7 +172,7 @@ export function openNativeSession(id,policy=settings,readOnly=false){
       const signature=createHash('sha256').update(sample.normalize('NFC').replace(/\r\n/g,'\n')).digest('hex');
       return {title,sample,signature};
     });
-    return tx(()=>{
+    const result=tx(()=>{
       const turn=latest();
       if(!turn||turn.round<round)throw new Error('未发出该轮');
       if(closed()||turn.round!==round)return {id,round,status:'superseded'};
@@ -176,9 +188,11 @@ export function openNativeSession(id,policy=settings,readOnly=false){
         insert.run(round,tag,author,at,title,sample,signature);
         return tag;
       });
-      run("UPDATE workers SET phase='delivered',at=? WHERE name=?",at,author);
+      run("UPDATE workers SET phase=?,at=? WHERE name=?",standby?'standby':'delivered',at,author);
+      if(standby)return {waitingSince:at};
       return {id,round,tags,ms:at-turn.at,status:'delivered'};
     });
+    return result.waitingSince===undefined?result:waitForTask(author,result.waitingSince);
   }
   function group({round,groups}){
     return tx(()=>{
@@ -218,8 +232,10 @@ export function openNativeSession(id,policy=settings,readOnly=false){
         delete item.signature;
       }
       const ended=closed();
-      const available=ended?[]:all("SELECT name FROM workers WHERE phase='waiting' AND last=? AND at>? ORDER BY name",top,Date.now()-policy.nativeStandbyMs).map(x=>x.name);
-      return {id,round:top,viewing,ended,available,items,semanticGroups,declarations:declarations(viewing),
+      const cutoff=Date.now()-policy.nativeStandbyMs;
+      const available=ended?[]:all("SELECT name FROM workers WHERE phase='waiting' AND last=? AND at>? ORDER BY name",top,cutoff).map(x=>x.name);
+      const standby=ended?[]:all("SELECT name FROM workers WHERE phase='standby' AND at>? ORDER BY name",cutoff).map(x=>x.name);
+      return {id,round:top,viewing,ended,available,standby,items,semanticGroups,declarations:declarations(viewing),
         ...(turn?{input:turn.input,source:turn.source,topic:turn.topic,refs:JSON.parse(turn.refs),at:turn.at}:{})};
     },true);
   }
