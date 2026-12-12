@@ -4,6 +4,7 @@ import {createNativeSession,openNativeSession} from './native-bus.mjs';
 
 const help=`node experiments/native.mjs open
   take ID AUTHOR
+  declare ID AUTHOR ROUND TEXT
   post|revise ID CURRENT TEXT [TAG...] [--proxy|--user] [--first]
   give ID AUTHOR ROUND TITLE SAMPLE [--stay]
   status ID [ROUND]
@@ -26,6 +27,7 @@ async function main([op,id,...args]){
   if(!id)throw new Error(help);
   if((op==='status'&&args.length>1)||(op==='end'&&args.length)||
      (op==='wait'&&args.length>2)||(op==='take'&&args.length!==1)||
+     (op==='declare'&&args.length!==3)||
      (op==='give'&&args.length!==4&&!(args.length===5&&args[4]==='--stay')))throw new Error(help);
   const bus=openNativeSession(id,undefined,op==='wait'||op==='status');
   try{
@@ -33,6 +35,10 @@ async function main([op,id,...args]){
     if(op==='end')return bus.end();
     if(op==='wait')return await bus.wait(Number(args[0]),Number(args[1]??0));
     if(op==='take')return await bus.take(args[0]);
+    if(op==='declare'){
+      const [author,n,input]=args;
+      return bus.declare({round:Number(n),author,text:body(input)});
+    }
     if(op==='give'){
       const [author,n,title,input,stay]=args;
       const result=bus.give({round:Number(n),author,title,sample:body(input)});

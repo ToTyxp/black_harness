@@ -54,6 +54,16 @@ export function openNativeSession(id,policy=settings,readOnly=false){
     catch(err){db.exec('ROLLBACK');throw err}
   }
   function assertActive(){if(closed())throw new Error('本场已结束')}
+  function assertWorking(author,round){
+    const w=worker(author);
+    if(!w||w.last!==round||w.phase!=='working')throw new Error('未领取或本轮已经交稿');
+  }
+  function declarations(round){
+    // 首次声明才建表，旧场次也可只读回看。
+    if(!one("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='declarations'"))return [];
+    return all('SELECT author,text FROM declarations WHERE round=? ORDER BY rowid',round);
+  }
+  const neighbors=round=>all('SELECT tag,title FROM items WHERE round=? ORDER BY rowid',round);
   function resolveRefs(topic,refs){
     if(!Array.isArray(refs)||refs.length!==new Set(refs).size)throw new Error('引用应为不重复的编号');
     return refs.map(tag=>{
@@ -81,8 +91,8 @@ export function openNativeSession(id,policy=settings,readOnly=false){
   function task(turn,author){
     const inputs=all('SELECT round,input,refs,source FROM turns WHERE topic=? ORDER BY round',turn.topic);
     const context=inputs.map(row=>({...row,refs:resolveRefs(turn.topic,JSON.parse(row.refs))}));
-    const neighbors=all('SELECT tag,title FROM items WHERE round=?',turn.round);
-    return {id,author,round:turn.round,ageMs:Date.now()-turn.at,context,neighbors};
+    return {id,author,round:turn.round,ageMs:Date.now()-turn.at,context,
+      declarations:declarations(turn.round),neighbors:neighbors(turn.round)};
   }
   function takeIfAvailable(author){
     return tx(()=>{
@@ -119,6 +129,20 @@ export function openNativeSession(id,policy=settings,readOnly=false){
       return {id,status:closed()?'ended':'idle'};
     });
   }
+  function declare({round,author,text:direction}){
+    nameOf(author);
+    text(direction,policy.maxInput);
+    return tx(()=>{
+      assertActive();
+      checkRound(round,current());
+      assertWorking(author,round);
+      const previous=declarations(round);
+      if(previous.some(d=>d.author===author))throw new Error('本轮已经声明方向');
+      db.exec('CREATE TABLE IF NOT EXISTS declarations (round INTEGER, author TEXT, text TEXT, PRIMARY KEY(round,author))');
+      run('INSERT INTO declarations VALUES(?,?,?)',round,author,direction);
+      return {id,round,author,declarations:previous,neighbors:neighbors(round)};
+    });
+  }
   function give({round,author,title,sample}){
     nameOf(author);
     if(!Number.isSafeInteger(round)||round<1)throw new Error('交稿轮次无效');
@@ -126,10 +150,10 @@ export function openNativeSession(id,policy=settings,readOnly=false){
     sample=text(sample,policy.nativeSampleLimit);
     const signature=createHash('sha256').update(sample.normalize('NFC').replace(/\r\n/g,'\n')).digest('hex');
     return tx(()=>{
-      const turn=latest(),w=worker(author);
+      const turn=latest();
       if(!turn||turn.round<round)throw new Error('未发出该轮');
       if(closed()||turn.round!==round)return {id,round,status:'superseded'};
-      if(!w||w.last!==round||w.phase!=='working')throw new Error('未领取或本轮已经交稿');
+      assertWorking(author,round);
       const at=Date.now(),tag=round+'-'+(one('SELECT count(*) n FROM items WHERE round=?',round).n+1);
       run('INSERT INTO items VALUES(?,?,?,?,?,?,?)',round,tag,author,at,title,sample,signature);
       run("UPDATE workers SET phase='delivered',at=? WHERE name=?",at,author);
@@ -151,7 +175,7 @@ export function openNativeSession(id,policy=settings,readOnly=false){
       }
       const ended=closed();
       const available=ended?[]:all("SELECT name FROM workers WHERE phase='waiting' AND last=? AND at>? ORDER BY name",top,Date.now()-policy.nativeStandbyMs).map(x=>x.name);
-      return {id,round:top,viewing,ended,available,items,
+      return {id,round:top,viewing,ended,available,items,declarations:declarations(viewing),
         ...(turn?{input:turn.input,source:turn.source,topic:turn.topic,refs:JSON.parse(turn.refs),at:turn.at}:{})};
     },true);
   }
@@ -171,5 +195,5 @@ export function openNativeSession(id,policy=settings,readOnly=false){
       return {id,status:'ended'};
     });
   }
-  return {post,take,give,status,wait,end,close:()=>db.close()};
+  return {post,take,declare,give,status,wait,end,close:()=>db.close()};
 }
