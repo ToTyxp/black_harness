@@ -86,6 +86,8 @@ def _inline_cli_args(command: ExtractedBbxCommand, repo: str) -> dict:
             args[key] = json.loads(args[key])
     if repo:
         args["repo"] = repo
+    if command.subcommand in {"merge-main", "merge-branch"}:
+        args["branch"] = command.positionals[1]
     if command.subcommand in _BRANCH_RUN_COMMANDS | {"status"}:
         args.update(zip(("run_id", "slice_id"), command.positionals[1:]))
     return args

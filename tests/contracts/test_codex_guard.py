@@ -1,0 +1,95 @@
+"""Codex project policy is additive and does not grant AGY permissions."""
+
+from pathlib import Path
+import shlex
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock
+
+from boxes.security_guard import SecurityGuard
+from contracts.guard_contract import BranchBindingLookup, HostToolRequest
+from contracts.worktree_contract import BranchInstanceSnapshot
+from vocab import BranchRef, WORKTREE_ROOT_PREFIX
+
+
+class CodexGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.repo = Path(self.enterContext(TemporaryDirectory(prefix="bbx project "))).resolve()
+        self.guard = SecurityGuard()
+        self.binding = Mock(spec=BranchBindingLookup)
+        self.branch = "feat/topic"
+        self.sha = "a" * 40
+        self.cli = (sys.executable, "-B", str(Path(__file__).resolve().parents[2] / "assembly/bbx_cli.py"))
+
+    def inspect(self, tool, arguments, *, child=False):
+        request = HostToolRequest(tool, arguments, cwd=str(self.repo), workspace=str(self.repo), conversation_id="cid")
+        verdict = self.guard.inspect_codex_tool(request, subagent=child, branch_binding=self.binding)
+        self.assertIsNone(verdict.identity)
+        self.assertNotEqual(verdict.action, "allow")
+        self.assertEqual(self.guard.authenticate(request).kind, "untrusted")
+        return verdict.action
+
+    def shell(self, source, **options):
+        return self.inspect("Bash", {"command": source}, **options)
+
+    def test_branch_requires_explicit_coordinator_and_project_for_cli_and_mcp(self):
+        for root, owner, expected in (
+            (self.repo, "codex", "abstain"), (self.repo, "agy", "deny"),
+            (self.repo, None, "deny"), (self.repo.parent, "codex", "deny"),
+        ):
+            with self.subTest(root=root, owner=owner):
+                args = [*self.cli, "branch", str(root), "--branch", self.branch, "--goal", "purpose", "--gate", "true"]
+                values = {"repo": str(root), "branch": self.branch, "goal": "purpose", "gate": "true"}
+                if owner:
+                    args.extend(("--coordinator", owner))
+                    values["coordinator"] = owner
+                source = shlex.join(args)
+                self.assertEqual(self.shell(source), expected)
+                self.assertEqual(self.inspect("mcp__bbx__bbx_branch", values), expected)
+                self.assertEqual(self.shell(source, child=True), "deny")
+                self.assertEqual(self.inspect("mcp__bbx__bbx_branch", values, child=True), "deny")
+                for indirect in (f"true && {source}", shlex.join(["sh", "-c", source]), "VAR=1 " + source):
+                    self.assertEqual(self.shell(indirect), "deny")
+
+    def test_only_bound_codex_instance_can_reach_runtime_delivery(self):
+        args = {"repo": str(self.repo), "branch": self.branch, "verified_sha": self.sha}
+        merge = shlex.join([*self.cli, "merge-main", ".", self.branch, self.sha])
+        lead = shlex.join([*self.cli, "lead", ".", "--branch", self.branch, "--tier", "flash"])
+        for owner, expected in (("agy", "deny"), ("codex", "abstain")):
+            self.binding.active_branch.return_value = BranchInstanceSnapshot(
+                BranchRef("refs/heads/" + self.branch), "instance", coordinator=owner,
+            )
+            self.assertEqual(self.shell(merge), expected)
+            self.assertEqual(self.inspect("mcp__bbx__bbx_merge_main", args), expected)
+            self.assertEqual(self.shell(lead), expected)
+            self.assertEqual(self.shell(lead, child=True), "deny")
+            self.assertEqual(self.shell(merge, child=True), "deny")
+        self.binding.active_branch.side_effect = RuntimeError
+        self.assertEqual(self.shell(merge), "deny")
+        self.assertEqual(self.inspect("mcp__bbx__bbx_merge_main", args), "deny")
+        lock = f'[SUBAGENT_LOCK role=squad_lead branch={self.branch} repo="{self.repo}"]'
+        locked = HostToolRequest("run_command", {"command": lead}, cwd=str(self.repo), last_user_input=lock)
+        self.assertEqual(self.guard.evaluate_host_tool(locked, branch_binding=self.binding).action, "deny")
+
+    def test_patch_checks_every_target_and_rename_destination(self):
+        for record, action in (
+            ("*** Update File: ok.txt\n*** Move to: moved.txt", "abstain"),
+            ("*** Add File: a\n+hi\n*** Delete File: ~/.ssh/key", "deny"),
+            ("*** Update File: ok.txt\n*** Move to: ~/.codex/config.toml", "deny"),
+            (f"*** Add File: {WORKTREE_ROOT_PREFIX}test/run/wt-one/entry", "deny"),
+            ("*** Add File: .git/config", "deny"), ("*** Bad: entry", "deny"), ("", "deny"),
+        ):
+            patch = f"*** Begin Patch\n{record}\n*** End Patch"
+            self.assertEqual(self.inspect("apply_patch", {"command": patch}), action, record)
+
+    def test_command_and_mcp_restrictions(self):
+        self.assertEqual(self.shell("git status"), "abstain")
+        self.assertEqual(self.shell("python3 -B -m assembly.bbx_cli branch . --branch feat/a --goal test --gate true"),
+                         "deny")
+        self.assertEqual(self.shell("git push"), "force_ask")
+        self.assertEqual(self.shell("git push && cat ~/.netrc"), "deny")
+        self.assertEqual(self.shell(""), "deny")
+        self.assertEqual(self.inspect("mcp__other__list", {}), "abstain")
+        self.assertEqual(self.inspect("mcp__bbx__bbx_lead", {}), "deny")
+        self.assertEqual(self.inspect("mcp__bbx__bbx_work", {"repo": str(self.repo)}), "deny")

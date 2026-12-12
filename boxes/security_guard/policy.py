@@ -323,6 +323,7 @@ class ProtectedPaths:
     checkout: str = ""
     readonly_roots: frozenset[str] = frozenset()
     protect_slice_worktrees: bool = False
+    require_direct_bbx: bool = False
 
     @classmethod
     def for_host(

@@ -228,9 +228,10 @@ def build_release_snapshot(
                 defaults = src_root / "assembly" / "_defaults.py"
                 if defaults.is_file():
                     shutil.copyfile(defaults, rt_dir / "assembly" / defaults.name)
-                confirmation = src_root / "assembly" / "confirmation.py"
-                if confirmation.is_file():
-                    shutil.copyfile(confirmation, rt_dir / "assembly" / confirmation.name)
+                for name in ("confirmation.py", "codex_project.py", "codex_hook.py"):
+                    source = src_root / "assembly" / name
+                    if source.is_file():
+                        shutil.copyfile(source, rt_dir / "assembly" / name)
                 _copy_clean_tree(src_root / "boxes" / "worktree_occ" / "hooks", rt_dir / "hooks")
 
                 bin_bbx = rt_dir / "bin" / "bbx"

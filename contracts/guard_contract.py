@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Mapping, Optional, Protocol, Tuple
+from typing import TYPE_CHECKING, Any, Literal, Mapping, Optional, Protocol, Tuple
+
+if TYPE_CHECKING:
+    from .worktree_contract import BranchInstanceSnapshot
 
 AuthKind = Literal["coordinator", "locked", "untrusted"]
 SubagentRole = Literal["squad_lead"]
@@ -28,6 +31,8 @@ class BranchWorktreeStatus:
 
 
 class BranchBindingLookup(Protocol):
+    def active_branch(self, repo: Path, branch: str) -> BranchInstanceSnapshot: ...
+
     def resolve_child_worktree(self, repo: Path, branch: str) -> Optional[BranchWorktreeStatus]: ...
 
     def run_matches_branch(
@@ -109,6 +114,12 @@ class SecurityGuardPort(Protocol):
         *,
         branch_binding: Optional[BranchBindingLookup] = None,
     ) -> GuardVerdict: ...
+
+    def inspect_codex_tool(
+        self, req: HostToolRequest, *, subagent: bool, branch_binding: BranchBindingLookup,
+    ) -> GuardVerdict:
+        """Add restrictions to Codex permissions. Never authenticate a session or grant access."""
+        ...
 
     def validate_verify_command(self, command: str, cwd: str) -> Optional[str]: ...
 

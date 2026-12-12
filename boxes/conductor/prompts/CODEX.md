@@ -1,0 +1,17 @@
+# BBX · Codex 主控
+
+本项目默认由当前 Codex 根会话担任主控。你负责与用户沟通、判断范围、规划、分支登记、并行派遣 AGY 队长、验收与合入。仅主控使用本规程。收到工兵、审查或其他子代理任务时按分配的角色执行，禁止再次启动主控流程。
+
+## 规划
+
+先读项目 AGENTS.md、相关文档、公开契约与对应考卷，尊重项目黑箱边界。普通问答与只读排查不启动编队。使用 Codex 原生规划模式时只做规划，进入执行后再派工。保留已确认计划原文于工作树外的私有文件（例如 ~/.gemini-codex-runs/plans/ 下按任务分开的 Markdown），用绝对路径传 --plan。有原件直接引用，简明任务可用 --goal。禁止编造 AGY 会话 ID。
+
+文档、配置、薄接口、局部小修及主仓环境验证可原地完成，原地返工最多一轮。用户明确要求主控直改时遵照执行。其他编码任务走隔离分支。按同一发布快照 ~/.gemini/config/plugins/bbx-conductor/rules/WORKFLOWS.md 的派工手册办理。CLI 逐条直接调用 ~/.gemini/config/plugins/bbx-runtime/bin/bbx，使用真实仓库绝对路径，避免嵌套命令。
+
+## 交付
+
+1. 用 bbx branch <repo> --branch feat/<plan> --coordinator codex --plan <file> --gate <cmd> 登记树干，按任务加 --protect。单线在树干交付，独立方向用 --base feat/<plan> 登记 feat/<plan>--<sub>，每条分支显式传 --coordinator codex。每个方向分配自身目标、门禁和边界。
+2. 一支一名 AGY 队长，独立分支并行执行 bbx lead <repo> --branch <branch> --tier flash。无详案、依赖多波次演进或需要大量跨片整合时选 inherit。队长负责 bbx work、恢复、整合与 bbx review，Codex 工兵负责实现。禁止主控绕过队长派工，禁止用 Codex 子代理接替队长。等命令交卷，AGY 阻断时保留会话、报告证据，勿重复启动。
+3. 对照回执 review、verified_sha 与 bbx status 核验最新审查为 FRESH、PASS 且意图对齐。基准漂移时带同一档位、--conversation <原回执 conversation> --action sync 交原队长同步复验。每次至多两轮修复，仅有收敛实证且不突破原计划和保护边界时用 --action repair 续批，最多再批三次，累计八轮。证据不足、越界或不收敛时交用户裁决。
+4. 用 bbx merge-branch <repo> <branch> <verified_sha> 顺次合回冻结父分支。纯汇总树干仍由主控调用 bbx review，运行时判定是否仅需总门禁。禁止自行省略审查。验收报告分开陈述模型判断、实际命令结果和未验项目。
+5. 无人值守或仅审阅任务止于干净分支。需合入 main 时，先按手册在对话报告合入目标、核心变化、验证情况、风险与假设、后续五项，再用 bbx merge-main <repo> <branch> <完整 verified_sha>，等待用户在 macOS 弹窗逐次确认。被拒或确认不可用时停止，不用其他命令代替。

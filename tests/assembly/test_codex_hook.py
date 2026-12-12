@@ -1,0 +1,80 @@
+"""Exercise installed project hooks through Codex's stdin/stdout interface."""
+
+import json
+import os
+import shlex
+import subprocess
+
+from assembly.codex_project import project_hooks
+from tests.assembly._assembly_test_base import AssemblyTestBase
+
+
+class CodexProjectHookTests(AssemblyTestBase):
+    def setUp(self):
+        super().setUp()
+        self._use_local_snapshot()
+        self.project = self.tmp / "my project"
+        self.init_repo(self.project)
+        self.hooks = project_hooks(self.project, self.releases_dir / "current")
+        self.file = self.project / ".codex" / "hooks.json"
+        self.file.parent.mkdir()
+        groups = {event: [group] for event, group in self.hooks.items()}
+        self.file.write_text(json.dumps({"hooks": groups}), encoding="utf-8")
+
+    def invoke(self, event, *, cwd=None, raw=None, home=None, **fields):
+        command = self.hooks[event]["hooks"][0]["command"]
+        payload = {"session_id": "codex-session", "cwd": str(cwd or self.project),
+                   "hook_event_name": event, **fields}
+        env = dict(os.environ, HOME=str(self.home), BBX_CONFIG_DIR=str(self.cfg_dir),
+                   CODEX_HOME=str(home or self.home / ".codex"), BBX_LOG_DIR=str(self.log_dir))
+        proc = subprocess.run(shlex.split(command), input=json.dumps(payload) if raw is None else raw,
+                              text=True, cwd=self.project, capture_output=True, env=env, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_context_only_for_enabled_root_checkout_and_primary_sessions(self):
+        prompt = (self.snap_a / "bbx-conductor/prompts/CODEX.md").read_text(encoding="utf-8")
+        subdir = self.project / "subdir"
+        subdir.mkdir()
+        for source in ("startup", "resume", "compact", "clear", "fork"):
+            result = self.invoke("SessionStart", source=source, cwd=subdir)
+            self.assertEqual(result, {"hookSpecificOutput": {
+                "hookEventName": "SessionStart", "additionalContext": prompt,
+            }})
+        nested = self.project / "nested"
+        nested.mkdir()
+        (nested / ".git").write_text("gitdir: ../.git/worktrees/nested\n", encoding="utf-8")
+        for extra in ({"cwd": nested}, {"cwd": self.tmp}, {"agent_id": "agent"},
+                      {"parent_session_id": "parent"}, {"home": self.cfg_dir / "worker"}):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.invoke("SessionStart", source="startup", **extra), {})
+
+    def test_installed_branch_entry_requires_codex_registration(self):
+        for binary in (self.releases_dir / "current/bbx-runtime/bin/bbx", self.bbx_bin):
+            args = [str(binary), "branch", str(self.project), "--branch", "feat/topic",
+                    "--goal", "Add a test", "--gate", "python3 -B -m unittest"]
+            for extra in ([], ["--coordinator", "codex"]):
+                cmd = shlex.join(args + extra)
+                result = self.invoke("PreToolUse", tool_name="Bash", tool_input={"command": cmd})
+                if extra:
+                    self.assertEqual(result, {}, cmd)
+                else:
+                    self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny", cmd)
+
+    def test_explicit_refusal_for_bad_input_or_stale_installation(self):
+        def assert_denied(**options):
+            result = self.invoke("PreToolUse", **options)
+            self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        for raw in ("", "{", "[]", '{"hook_event_name":"SessionStart"}'):
+            assert_denied(raw=raw)
+        for name, args in (("Bash", {"command": "cat ~/.netrc"}), ("Bash", None),
+                           ("apply_patch", {"command": "not a patch"}),
+                           ("mcp__bbx__bbx_branch", {"repo": str(self.project), "branch": "feat/example",
+                                                     "goal": "example", "gate": "true"})):
+            assert_denied(tool_name=name, tool_input=args)
+        safe = {"tool_name": "Bash", "tool_input": {"command": "git status"}}
+        self.assertEqual(self.invoke("PreToolUse", **safe), {})
+        self.file.write_text('{"hooks":{}}', encoding="utf-8")
+        self.assertNotIn("hookSpecificOutput", self.invoke("SessionStart", source="startup"))
+        assert_denied(**safe)

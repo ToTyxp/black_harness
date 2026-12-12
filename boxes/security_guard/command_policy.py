@@ -905,10 +905,14 @@ def _check_segment(
     args = words[1:]
     git_subcommand, git_args, git_options = git_invocation(args) if program == "git" else ("", (), ())
     shell_argv = tuple(arg for arg in args if not arg.startswith("-")) if program in SHELLS else ()
-    script, _ = bbx_words(shell_argv or words)
+    script, interpreter = bbx_words(shell_argv or words)
+    if interpreter and script[:2] == ("-m", "assembly.bbx_cli"):
+        script = ("bbx_cli.py", *script[2:])
     bbx = bool(script) and (
         os.path.basename(script[0]) in BBX_NAMES or _program(script[0], command_cwd, paths) in BBX_NAMES
     )
+    if bbx and paths.require_direct_bbx:
+        return CommandCheck("Run BBX directly from the installed runtime as a separate command."), here
     bbx_subcommand = script[1] if bbx and len(script) > 1 else ""
     ask_reasons = (f"bbx {bbx_subcommand}",) if bbx_subcommand in ASK_BBX else ()
     try:

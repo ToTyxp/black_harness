@@ -55,13 +55,15 @@ CORE_ASSEMBLY = (
     "test_assembly_batch_smoke", "test_assembly_blocked_recovery", "test_assembly_branch_delivery",
     "test_assembly_branch_protection", "test_assembly_branch_review", "test_assembly_handoff",
     "test_assembly_hooks_and_observer", "test_assembly_observer_ledger", "test_bbx_mcp",
+    "test_codex_confirmation", "test_lead", "test_codex_hook",
 )
 # Each entry lists contract and assembly consumers, including indirect consumers.
 BOX_TESTS = {
+    "agy_relay": (("test_agy_relay",), CORE_ASSEMBLY),
     "worktree_occ": (
         (
             "test_worktree_occ", "test_occ_branch_binding", "test_occ_branch_reviews",
-            "test_occ_branch_snapshot", "test_occ_delivery_merge", "test_occ_handoff",
+            "test_occ_branch_snapshot", "test_occ_coordinator", "test_occ_delivery_merge", "test_occ_handoff",
             "test_occ_merge_cleanup", "test_occ_parallel_rounds", "test_occ_rebase_recast",
             "test_occ_rebase_target", "test_occ_recovery", "test_occ_reverify", "test_occ_stage_recovery",
             "test_occ_verifier", "test_codex_runner",
@@ -73,7 +75,7 @@ BOX_TESTS = {
         CORE_ASSEMBLY,
     ),
     "security_guard": (
-        ("test_security_guard", "test_cleanroom_fences", "test_occ_rebase_recast", "test_occ_rebase_target"),
+        ("test_security_guard", "test_codex_guard", "test_agy_relay", "test_cleanroom_fences", "test_occ_rebase_recast", "test_occ_rebase_target"),
         CORE_ASSEMBLY,
     ),
     "fact_ledger": (
@@ -84,8 +86,8 @@ BOX_TESTS = {
         ),
     ),
     "conductor": (
-        ("test_conductor_and_observer",),
-        ("test_assembly_branch_review", "test_assembly_hooks_and_observer"),
+        ("test_conductor_and_observer", "test_agy_relay"),
+        ("test_assembly_branch_review", "test_assembly_hooks_and_observer", "test_codex_hook", "test_lead"),
     ),
     "observer_ui": (
         ("test_conductor_and_observer",),

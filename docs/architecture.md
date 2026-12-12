@@ -15,11 +15,11 @@ flowchart LR
   Current --> OB["bbx-observer<br/>纯只读 sidecar_sdk 运行态与账本面板"]
 ```
 
-主控 AGY 持有 `main`，先登记 `child_wt` 和分支契约，再用分支锁唤起队长。每个交付分支由一名队长负责，每个切片由一名 Codex 工兵实现和验测。
+AGY 或 Codex 主控持有 `main`，先登记 `child_wt` 和分支契约，再用分支锁唤起队长。每个交付分支由一名队长负责，每个切片由一名 Codex 工兵实现和验测。
 
 ```mermaid
 flowchart TB
-  L1["Layer 1 · main 主仓 ↔ 主控 AGY<br/>规划 · 1 轮原地小改/显式直改 · 并发派队长 · 信任收口与 merge-main (force_ask)"]
+  L1["Layer 1 · main 主仓 ↔ 主控 AGY / Codex<br/>规划 · 1 轮原地小改/显式直改 · 并发派队长 · 验收与 merge-main 人工确认"]
   L2["Layer 2 · child_wt (每个 feat/&lt;slug&gt;) ↔ 分支队长 bbx-squad-lead<br/>探路 · 多波派工与恢复 · 整合 · git merge &lt;base&gt; · 收口审查"]
   L3["Layer 3 · 切片工作树 wt-&lt;slice_id&gt; ↔ Codex 工兵<br/>隔离实现与聚焦 verify_cmd"]
   L1 -->|"bbx branch → 分支锁"| L2
@@ -34,19 +34,22 @@ flowchart TB
 
 | 模块路径 | 一句话只管什么 | 明确不管什么 | 上游 -> 下游 |
 | :--- | :--- | :--- | :--- |
-| `vocab/` | 定义跨多盒共用的强类型标识符（`RunId`、`SliceId`、`CommitOid`、`EventId`、`BranchRef`）、工作树布局纯值常量（`WORKTREE_ROOT_PREFIX`、`CHILD_WORKTREES_DIR`）与统一异常 `BbxError` | 严禁执行任何文件/网络 I/O、严禁导入标准库以外模块或堆放单盒私有枚举 | `contracts/ · boxes/ · assembly/ -> 纯值语义标识` |
-| `contracts/` | 定义五份接缝契约（`cli_contract.py`、`guard_contract.py`、`worktree_contract.py`、`runner_contract.py`、`ledger_contract.py`）与显式回调协议 | 严禁导入任何具体黑盒实现或混入运行态可变全局状态 | `总装层与各独立黑盒 -> 编译期与测试期稳定协议` |
+| `vocab/` | 强类型 ID、工作树布局常量与 `BbxError` | 仅用标准库，禁 I/O 和单盒私有枚举 | 契约与总装共享纯值 |
+| `contracts/` | 定义接缝契约（`cli_contract.py`、`lead_contract.py`、`guard_contract.py`、`worktree_contract.py`、`runner_contract.py`、`ledger_contract.py`）与显式回调协议 | 严禁导入任何具体黑盒实现或混入运行态可变全局状态 | `总装层与各独立黑盒 -> 编译期与测试期稳定协议` |
 | `boxes/security_guard/` | 唯一安全真源：凭据红线、三态会话认证、槽 2 宿主工具裁决、分支锁与快照保护并集、`gate` 与 `verify_cmd` 静态检查、RPC 审批与 Git 对象库围栏 | 不直接读取工作树账本实现、不接管代理出站选路 | `宿主钩子 / 热池审批 / Git 操作 -> 单调放行、询问或拦截` |
 | `boxes/worktree_occ/` | 管理三级工作树与并发锁、分支快照与审查归档、工兵指令与提交钩子、冻结验测、批次合流、主干快进与 CoW 副本 | 不直接导入执行器或安全守卫黑盒、不写全局遥测日志 | `CLI 路由注入回调 -> 隔离切片交付与 verified_sha 快进` |
+| `boxes/agy_relay/` | 经 AGY CLI 绑定分支与通信会话，校验唤起或续接事件，记录回传用量 | 不代队长派工或裁决验收 | `LeadPort -> LeadReply` |
 | `boxes/codex_runner/` | 维护本机回环代理闭锁预检、继承用户原生模型配置并叠加沙箱策略的隔离 `CODEX_HOME`、常驻 UNIX 套接字 `codex app-server` 热池、透明指令与输出 Schema 透传及零副作用池状态查询 | 不保留 `-a never` 降级执行栈、不硬编码私有模型别名、不耦合特定审查提示词 | `TurnRequest -> 结构化 TurnResult 与实时池状态` |
 | `boxes/fact_ledger/` | 管理 `0700/0600` 每日追加事件账本 `events/*.jsonl`、尾部残行恢复、`preflight_event_id` 去重、本地会话指针与脱敏统计摘要 | 不介入仓内 OCC 事务锁、不耦合内部邮件发信或常驻守护进程 | `钩子与 CLI 事件 -> 本地私有账本供仓外工具无锁直读` |
-| `boxes/conductor/` | 纯声明式 Markdown/JSON 编排插件包（`GEMINI.md`、`WORKFLOWS.md`、`REPO_HYGIENE.md`、1 分支 1 队长 `bbx-squad-lead`、`/bbx-plan-max` 与意图对齐审查提示词模板） | 严禁包含任何 Python 代码、不维护自动代答钩子状态机或工兵底层协议副本 | `宿主规则加载 -> 调用 bbx MCP 工具或 CLI` |
-| `boxes/observer_ui/` | 基于 `sidecar_sdk` 的纯只读侧车面板，经 `ro_query.py` 与 `bbx status --pool` 只读展示实时吞吐率、缓存命中率、活跃工兵、批次进度、合流记录与近期事件 | 严禁暴露任何修改工作区状态或宿主配置的写接口、不承载架构图渲染或事后治理逻辑、不扫描宿主私有会话流水 | `侧车轮询 -> 零副作用实时观测视图` |
-| `assembly/` · `scripts/checks/` | 总装根完成运行底座依赖注入、只读三件套快照构建与 `releases/current` 原子切流回退；静态门禁强制跨盒零互引、禁引已退役事后模块、零测试后门与唯一安全真源 | 不在总装层堆积业务逻辑，不在生产代码留测试特判分支 | `全仓四层模块 -> chmod a-w 快照与门外双级验收` |
+| `boxes/conductor/` | 主控规则、队长规程、计划核验、审查模板 | 纯声明包，禁止 Python 和自动代答 | 宿主调用 MCP 或 CLI |
+| `boxes/observer_ui/` | 通过 `sidecar_sdk` 只读展示吞吐、活跃工兵、合流与事件 | 禁写接口、架构图谱和私有会话扫描 | 只读账本与 `bbx status --pool` |
+| `assembly/` · `scripts/checks/` | 依赖注入、只读快照、原子切流、静态围栏 | 禁业务逻辑与测试特判 | 四层主干 → 只读三件套 |
 
 ## 3. 运行时入口、乐观派工与只读观测
 
 `bbx-runtime` 的 [CLI 契约](../contracts/cli_contract.py) 10.6 定义 14 个子命令。[无状态 Stdio MCP 桥](../assembly/bbx_mcp.py) 据此派生 11 个工具。`lead`、`recast` 与 `gc` 仅经 CLI 暴露。
+
+Codex 在已启用项目的根会话加载 [主控规程](../boxes/conductor/prompts/CODEX.md)。主控选择分工与档位，`lead` 从实例生成分支锁，AGY 通信会话调用原生队长。模型回传摘要，OCC 核对新审查、目标、基准与干净 HEAD。Codex 树干经 CLI 和 MCP 共用的原生弹窗逐次确认。OCC 等待时释放锁，重新加锁后复核证据再快进。AGY 仍使用宿主 `force_ask`。
 
 Plan 树干 `feat/<plan>` 从 `main` 迁出。单线直接在树干派工。并行子分支 `feat/<plan>--<sub>` 用 `--base` 绑定树干，受审后由主控用 `merge-branch` 合回冻结父分支，无需确认。只有树干可用 `merge-main` 合回 `main` 并触发确认。
 
