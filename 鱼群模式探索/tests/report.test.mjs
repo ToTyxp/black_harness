@@ -21,3 +21,17 @@ test('归组结果反算第三个方向出现时间，不把无第三稿或缺�
   assert.equal(two.failed,1);
   assert.equal(two.ready,0);
 });
+test('改口时分别统计已发起的制作、已取消请求和进入验证后中止的作品',()=>{
+  const base={project:'s',round:1,at:0};
+  const event=(type,data={})=>({...base,type,data});
+  const begun=()=>event('request.started',{source:'agy',purpose:'build'});
+  const [r]=metrics([event('idea.published'),begun(),begun(),begun(),begun(),
+    event('prototype.ready',{item:{group:'1'},ms:2}),
+    event('prototype.failed',{phase:'probe'}),event('prototype.failed',{phase:'proposal'}),
+    event('exploration.stopped'),event('request.failed',{cancelled:true})]);
+  assert.equal(r.builds,4);
+  assert.equal(r.cancelledRequests,1);
+  assert.equal(r.stoppedBuilds,2);
+  assert.equal(r.assessedBuilds,2);
+  assert.equal(r.ready,1);
+});
