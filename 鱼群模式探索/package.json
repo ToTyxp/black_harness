@@ -9,7 +9,6 @@
   "scripts": {
     "test": "node --test tests/*.test.mjs",
     "test:browser": "node --test tests/*.browser.mjs",
-    "start": "node experiments/start.mjs",
     "models": "node benchmarks/models.mjs",
     "study": "node benchmarks/study.mjs",
     "report": "node benchmarks/report.mjs"
