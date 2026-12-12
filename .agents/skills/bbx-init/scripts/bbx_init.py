@@ -544,6 +544,21 @@ def document_grants(plan: Plan, texts: dict, layout: dict, spec: dict) -> tuple[
     return docs, enabled, blocked
 
 
+def registration_unchanged(plan: Plan, previous: dict, receipt: dict) -> bool:
+    """A later commit does not renew grants. Changed scope or rewritten history requires review."""
+    if plan.writes or {**previous, "baseline_oid": plan.head} != receipt:
+        return False
+    baseline = previous.get("baseline_oid")
+    if baseline == plan.head:
+        return True
+    if not plan.head or not isinstance(baseline, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", baseline):
+        return False
+    if not git(plan.repo, "rev-parse", "--verify", "--quiet", baseline + "^{commit}", allow_missing=True):
+        return False
+    base = git(plan.repo, "merge-base", baseline, plan.head, allow_missing=True)
+    return base.decode().strip() == baseline
+
+
 def discover(repo: Path, spec: dict) -> tuple[Plan, dict]:
     common, head = identity(repo)
     plan = Plan(repo, common, head)
@@ -583,6 +598,8 @@ def discover(repo: Path, spec: dict) -> tuple[Plan, dict]:
     }
     if options := {k: v for k, v in spec.items() if k in REMEMBERED}:
         receipt["options"] = options
+    if registration_unchanged(plan, old_receipt, receipt):
+        receipt = old_receipt
     payload = encode(receipt)
     require(len(payload) <= MAX_METADATA_BYTES, "初始化标识超出读取预算")
     plan.propose(common, RECEIPT, payload, 0o600)

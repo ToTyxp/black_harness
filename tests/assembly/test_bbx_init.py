@@ -108,6 +108,37 @@ class DocumentationInitTest(unittest.TestCase):
         self.assertEqual(self.run_init(current["approval_id"])["status"], "unchanged")
         self.assertEqual(first, self.snapshot())
 
+    def test_committing_the_approved_files_preserves_the_initial_baseline(self):
+        self.write("README.md", "# Guide")
+        original = self.commit()
+        self.bootstrap()
+        self.commit("accept document integration")
+        self.assertEqual(self.run_init()["status"], "unchanged")
+        self.write("example.py", "pass")
+        self.commit("unrelated change")
+        again = self.run_init()
+        self.assertEqual((again["changes"], again["receipt"]["baseline_oid"]), ([], original))
+        self.write("docs/architecture.md", "# Runtime")
+        changed = self.commit("new document")
+        proposed = self.run_init()
+        self.assertEqual(proposed["status"], "needs_approval")
+        self.assertEqual(proposed["receipt"]["baseline_oid"], changed)
+        self.assertEqual(json.loads(self.receipt.read_text())["baseline_oid"], original)
+
+    def test_new_clone_has_shared_skill_but_no_write_marker(self):
+        self.write("README.md", "# Guide")
+        self.commit()
+        before = self.bootstrap()
+        self.commit("share documentation entry")
+        clone = self.root / "clone"
+        self.git("clone", "--quiet", "--no-local", "--template=", str(self.repo), str(clone))
+        self.assertTrue((clone / SKILL).exists())
+        self.assertFalse((clone / ".git/bbx/docs-init.json").exists())
+        proposed = self.run_init(repo=clone)
+        self.assertEqual([f["path"] for f in proposed["changes"]], ["<git-common-dir>/bbx/docs-init.json"])
+        self.assertNotEqual(proposed["receipt"]["repo_key"], before["repo_key"])
+        self.assertFalse((clone / ".git/bbx/docs-init.json").exists())
+
     def test_reading_repo_reuses_guide_and_skill_location(self):
         self.write("README.md", "# Library\nSee the map.")
         self.write("notes/map.md", "# Map\nCurrent learning path.")

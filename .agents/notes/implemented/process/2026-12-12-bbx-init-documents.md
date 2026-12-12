@@ -14,7 +14,7 @@ Status: implemented
 
 [标准库脚本](../../../skills/bbx-init/scripts/bbx_init.py) 在规划时只读检查主工作树和 Git 状态并生成逐文件差异。应用时在共享 Git 目录上串行复核同一份预览，先验收仓内入口、Skill 与个人文件隔离，再写本地完成标识。失败时只恢复本次写成且未经外部改动的文件。审批由人完成，差异编号只校验版本。
 
-`<git-common-dir>/bbx/docs-init.json` 是唯一的本机文档接入标识，权限为 `0600`。版本 1 的 `repo_key` 取共享 Git 目录真实路径的 UTF-8 SHA-256 前 12 个十六进制字符。`main_worktree` 记录主检出真实路径，`branch` 固定为 `main`，`baseline_oid` 为完整提交号或未产生首次提交时的空串。`skill_path` 与 `skill_sha256` 标明工作区技能和生成内容，`options` 复用已审阅的职责和限制。
+`<git-common-dir>/bbx/docs-init.json` 是唯一的本机文档接入标识，权限为 `0600`。版本 1 的 `repo_key` 取共享 Git 目录真实路径的 UTF-8 SHA-256 前 12 个十六进制字符。`main_worktree` 记录主检出真实路径，`branch` 固定为 `main`，`baseline_oid` 为完整提交号或未产生首次提交时的空串。若工作树已完成接入，后继提交在职责、权限、技能及入口未变时保留原始基线。`skill_path` 与 `skill_sha256` 标明工作区技能和生成内容，`options` 复用已审阅的职责和限制。
 
 `write_enabled` 控制是否允许进入后续人工确认。`documents` 逐文件记录 `path`、`category` 和 `access`，仅 `edit` 允许共享文档更新，`local` 限受 Git 排除的个人文件，`read` 只供查阅。`templates` 用 `directory`、`category`、`source` 确定新增文档的位置与范例。仓外工具对标识只读，既有禁止回灌条款优先。该技能独立于三件套，不在运行时主流程执行。
 
