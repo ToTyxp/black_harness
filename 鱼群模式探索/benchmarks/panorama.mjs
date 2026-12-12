@@ -2,6 +2,7 @@ import {readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {buildPanorama} from '../experiments/panorama.mjs';
+import {lengthOf,bodyLength,compressionOf} from '../experiments/panorama-reading.mjs';
 
 // 对照组只标记同组关系，代表作取原件中先到的一份。
 function deduplicate(items,groups){
@@ -25,11 +26,8 @@ function deduplicate(items,groups){
   });
 }
 
-const lengthOf=text=>[...text.replace(/[\p{White_Space}\uFEFF]/gu,'')].length;
-const bodyLength=items=>items.reduce((n,item)=>n+lengthOf(item.sample),0);
-
 function reading(individual,deduplicated,panorama){
-  return {individual,deduplicated,panorama,compression:1-panorama/individual};
+  return {individual,deduplicated,panorama,compression:compressionOf(individual,panorama)};
 }
 function coverage(total,traceable){
   return {total,traceable,rate:traceable/total};
