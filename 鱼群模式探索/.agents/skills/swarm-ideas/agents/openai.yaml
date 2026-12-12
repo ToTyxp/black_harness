@@ -1,0 +1,4 @@
+interface:
+  display_name: "鱼群试做"
+  short_description: "在当前对话里并行试做软件原型，直接体验不同操作并继续改口"
+  default_prompt: "用 $swarm-ideas 帮我把一个模糊的软件想法做成几个能亲手试的方向。"
