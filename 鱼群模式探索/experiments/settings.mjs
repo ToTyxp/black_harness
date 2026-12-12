@@ -9,6 +9,7 @@ export const settings = Object.freeze({
   direct: 1,
   maxInput: 8000,
   sessionIdleMs: 60 * 60 * 1000,
+  receiptPollMs: 150,
   eventWaitMs: 20_000,
   controlMs: 30_000,
   maxCommandBytes: 64 * 1024,

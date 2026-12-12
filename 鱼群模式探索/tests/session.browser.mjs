@@ -7,7 +7,7 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {settings} from '../experiments/settings.mjs';
 import {createSession} from '../experiments/session.mjs';
-import {serveControl,pathFor,query} from '../experiments/control.mjs';
+import {serveControl,pathFor} from '../experiments/control.mjs';
 import {openProbe} from '../experiments/probe.mjs';
 
 const cli=async(...args)=>JSON.parse((await promisify(execFile)(process.execPath,['experiments/swarm.mjs',...args])).stdout);
@@ -40,7 +40,7 @@ test('宿主命令可等第一份、引用两份、打断、关闭与重挂，�
   assert.match(await (await fetch(first.items[0].url)).text(),/方向 A/);
   hold.resolve();
   async function finish(current){
-    while(current.status==='running') current=await query(session,{op:'wait',after:current.cursor});
+    while(current.status==='running') current=await cli('wait',session,String(current.cursor));
     return current;
   }
   const finished=await finish(first);
@@ -62,6 +62,7 @@ test('宿主命令可等第一份、引用两份、打断、关闭与重挂，�
   const original=readFileSync(join(dir,'events.jsonl'),'utf8');
   await cli('close',session);
   await assert.rejects(fetch(first.items[0].url));
+  assert.equal((await cli('status',session)).status,'closed');
   const reopened=await cli('reopen',session);
   t.after(async()=>{await cli('close',session)});
   assert.equal(reopened.status,'stopped');

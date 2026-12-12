@@ -1,3 +1,4 @@
+import {publishReceipt,roundView} from './receipt.mjs';
 import {join} from 'node:path';
 import {createBus,readEvents} from './events.mjs';
 import {createStudio,InputError} from './studio.mjs';
@@ -10,7 +11,6 @@ export async function createSession({dir,session,policy,openFleet,openProbe}){
   const bus=createBus(file);
   let init,probe,lab;
   let cursor=previous.length;
-  const pending=new Set();
   const failures=[];
   const service=await serveArtifacts(id=>lab?.artifact(id));
   const actor=(source,index)=>({
@@ -38,40 +38,26 @@ export async function createSession({dir,session,policy,openFleet,openProbe}){
       init.catch(err=>failures.push({phase:'startup',reason:err.message}));
     }
   }
-  const emit=()=>{
+  const emit=state=>{
     cursor++;
-    for(const wake of pending)wake();
+    publishReceipt(dir,snapshot(state));
   };
   bus.subscribe('prototype.failed',e=>failures.push({round:e.round,source:e.data.source,phase:e.data.phase,reason:e.data.reason}));
   lab=createStudio({dir,bus,previous,fleet,policy,onChange:emit,probe:{inspect:(...args)=>probe.inspect(...args)}});
 
-  function status(round){
-    const state=lab.state();
-    const viewing=round??state.round;
-    if(!Number.isInteger(viewing)||viewing<0||viewing>state.round)throw new InputError('轮次不存在');
+  publishReceipt(dir,snapshot(lab.state()));
+  function snapshot(state){
     const tags=new Map(state.items.map(item=>[item.id,item.tag]));
-    return {session,cursor,round:state.round,viewing,status:state.status,message:state.message,
-      failures:failures.filter(f=>!f.round||f.round===viewing),
-      items:state.items.filter(i=>i.round===viewing).map(i=>({
-        tag:i.tag,title:i.title,action:i.action,result:i.result,source:i.source,group:tags.get(i.group),
+    return {session,cursor,round:state.round,status:state.status,message:state.message,
+      failures,
+      items:state.items.map(i=>({
+        round:i.round,tag:i.tag,title:i.title,action:i.action,result:i.result,source:i.source,group:tags.get(i.group),
         url:service.url(i.id),preview:join(dir,i.id+'-after.png'),initial:join(dir,i.id+'-before.png')
       }))};
   }
-  function untilNext(after){
-    if(!Number.isSafeInteger(after)||after<0 || after>cursor) throw new InputError('无效的事件位置');
-    if(cursor>after || lab.state().status!=='running')return;
-    return new Promise(resolve=>{
-      const finish=()=>{clearTimeout(timer);pending.delete(finish);resolve()};
-      const timer=setTimeout(finish,policy.eventWaitMs);
-      pending.add(finish);
-    });
-  }
-  async function command({op,round,text,refs,answerTo,after}){
-    if(op==='status')return status(round);
-    if(op==='wait'){
-      await untilNext(after);
-      return status();
-    }
+  function status(){return roundView(snapshot(lab.state()))}
+  async function command({op,round,text,refs,answerTo}){
+    if(op==='status')return status();
     if(op==='warm'){
       warm();await init;return status();
     }
@@ -96,6 +82,7 @@ export async function createSession({dir,session,policy,openFleet,openProbe}){
   async function close(){
     await lab.close();
     await Promise.all([service.close(),probe?.close()]);
+    publishReceipt(dir,{...snapshot(lab.state()),status:'closed',items:[],message:'会话已关闭，请使用 reopen 重新获取链接。'});
   }
   return {command,close};
 }

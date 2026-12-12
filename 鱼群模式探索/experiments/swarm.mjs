@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {readReceipt,waitReceipt} from './receipt.mjs';
 import {fork} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
 import {mkdirSync,openSync,closeSync,readFileSync,existsSync} from 'node:fs';
@@ -61,8 +62,9 @@ async function execute([op,sid,value,...rest]){
     if(refs.at(-2)==='--answer-to'){answerTo=refs.pop();refs.pop()}
     return query(sid,{op,round:Number(value),text:content(message),refs,answerTo});
   }
-  if(op==='wait')return query(sid,{op,after:Number(value)});
-  if(['close','stop','status'].includes(op))return query(sid,{op,round:value===undefined?undefined:Number(value)});
+  if(op==='wait')return waitReceipt(pathFor(sid),Number(value));
+  if(op==='status')return readReceipt(pathFor(sid),value===undefined?undefined:Number(value));
+  if(['close','stop'].includes(op))return query(sid,{op,round:value===undefined?undefined:Number(value)});
   throw new Error(usage);
 }
 
