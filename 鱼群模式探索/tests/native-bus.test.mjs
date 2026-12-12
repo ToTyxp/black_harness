@@ -4,6 +4,7 @@ import {execFile} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
 import {mkdirSync,readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
+import {setTimeout as delay} from 'node:timers/promises';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import {createNativeSession,openNativeSession} from '../experiments/native-bus.mjs';
@@ -11,7 +12,7 @@ import {settings} from '../experiments/settings.mjs';
 
 const cliWithInput=async(input,...args)=>{
   const result=promisify(execFile)(process.execPath,[
-    fileURLToPath(new URL('../experiments/native.mjs',import.meta.url)),...args],{cwd:'/'});
+    fileURLToPath(new URL('../experiments/native.mjs',import.meta.url)),...args],{cwd:'/',timeout:5000});
   result.child.stdin.end(input);
   return JSON.parse((await result).stdout);
 };
@@ -264,6 +265,127 @@ test('give --stay 交完稿即可接新一轮；超时明确空闲',async t=>{
   assert.equal((await fish.take('a')).status,'idle');
   assert.equal(host.status().available.length,0);
 });
+test('转向订阅跳过首轮、空轮和已有首稿的反馈，改口时与普通作者拿到相同原件',async t=>{
+  const {host,fish,watcher}=fixture(t);
+  const pending=fish.take('reserve',{interrupt:true});
+  const normal=fish.take('writer');
+  assert.deepEqual(watcher.status().standby,['reserve']);
+  assert.deepEqual(watcher.status().available,['writer']);
+  await assert.rejects(host.take('writer',{interrupt:true}),/候场/);
+  await assert.rejects(host.take('reserve'),/候场/);
+  await assert.rejects(host.take('reserve',{interrupt:true}),/候场/);
+  host.post({round:0,input:'无人来得及领取'});
+  host.post({round:1,input:'  街角\n',source:'user'});
+  assert.equal((await normal).round,2);
+  assert.deepEqual(watcher.status().standby,['reserve']);
+  await fish.take('slow');
+  const items=[{title:'甲',sample:'一'},{title:'乙',sample:'二'}];
+  fish.giveMany({round:2,author:'writer',items});
+  const again=fish.take('writer');
+  host.post({round:2,input:'保留两份',revise:true,refs:['2-2','2-1']});
+  assert.equal((await again).round,3);
+  assert.deepEqual(watcher.status().standby,['reserve']);
+  await assert.rejects(host.take('reserve'),/候场/);
+  host.post({round:3,input:'只画图',source:'user',revise:true});
+  const regular=await fish.take('writer');
+  const task=await pending;
+  assert.equal(task.round,4);
+  assert.deepEqual(task.context,regular.context);
+  assert.deepEqual(task.context.map(x=>x.input),['  街角\n','保留两份','只画图']);
+  assert.deepEqual(task.context[1].refs,[{tag:'2-2',...items[1]},{tag:'2-1',...items[0]}]);
+  assert.deepEqual(watcher.status().standby,[]);
+  await assert.rejects(host.take('reserve'),/重复领取/);
+  await assert.rejects(host.take('reserve',{interrupt:true}),/重复领取/);
+  fish.declare({author:'reserve',round:4,text:'街景'});
+  assert.equal(fish.give({author:'reserve',round:4,...items[0]}).tag,'4-1');
+});
+test('登记不回领，未领取的转向随新轮失效，换题只交付新背景',async t=>{
+  const {id,host,fish,watcher}=fixture(t);
+  host.post({round:0,input:'旧题'});
+  await fish.take('a');
+  host.post({round:1,input:'已发生的转向',revise:true});
+  const pending=fish.take('b',{interrupt:true});
+  assert.deepEqual(watcher.status().standby,['b']);
+  await fish.take('a');
+  host.post({round:2,input:'来不及领取',revise:true});
+  await assert.rejects(host.take('b'),/候场/);
+  host.post({round:3,input:'上一轮无人领取'});
+  assert.deepEqual(watcher.status().standby,['b']);
+  await fish.take('a');
+  host.post({round:4,input:'新题',source:'user'});
+  const task=await pending;
+  assert.deepEqual(task.context,[{round:5,input:'新题',refs:[],source:'user'}]);
+  host.post({round:5,input:'再换题'});
+  const late={author:'b',round:5,title:'迟到',sample:'旧稿',standby:true};
+  assert.deepEqual(await fish.give(late),{id,round:5,status:'superseded'});
+  assert.deepEqual(watcher.status(5).items,[]);
+  assert.deepEqual(watcher.status().standby,[]);
+});
+test('转向候场限时，过期可重新登记，结束清空两类候场',async t=>{
+  const {id,host,fish,watcher}=fixture(t);
+  const listen=()=>fish.take('a',{interrupt:true});
+  const idle=listen();
+  host.post({round:0,input:'只有首轮'});
+  assert.deepEqual(await idle,{id,status:'idle'});
+  assert.deepEqual(watcher.status().standby,[]);
+  const pending=listen();
+  await fish.take('b');
+  fish.give({round:1,author:'b',title:'甲',sample:'一'});
+  const normal=fish.take('b');
+  assert.deepEqual(watcher.status().standby,['a']);
+  assert.deepEqual(watcher.status().available,['b']);
+  host.end();
+  assert.deepEqual(watcher.status().standby,[]);
+  assert.deepEqual(watcher.status().available,[]);
+  assert.deepEqual(await normal,{id,status:'ended'});
+  assert.deepEqual(await pending,{id,status:'ended'});
+  assert.deepEqual(await listen(),{id,status:'ended'});
+});
+test('CLI 只听转向，单稿和整包入库时同步归位，继续响应下一次中途改口',async t=>{
+  const {id,host,fish,watcher}=fixture(t);
+  let pending=cli('take',id,'b','--interrupt');
+  const until=Date.now()+1500;
+  while(!watcher.status().standby.length&&Date.now()<until)await delay(5);
+  assert.deepEqual(watcher.status().standby,['b']);
+  host.post({round:0,input:'开题'});
+  const items=[{title:'甲',sample:'一'},{title:'乙',sample:'二'}];
+  for(const round of [1,3,5]){
+    await fish.take('a');
+    host.post({round,input:'中途转向',revise:true});
+    assert.equal((await pending).round,round+1);
+    if(round===5)break;
+    const n=String(round+1);
+    pending=round===1?cli('give',id,'b',n,'甲','一','--standby'):
+      cliWithInput(JSON.stringify(items),'give-many',id,'b',n,'-','--standby');
+    const state=await watcher.wait(round+1);
+    assert.deepEqual(state.standby,['b']);
+    assert.deepEqual(state.available,[]);
+    assert.deepEqual(state.items.map(i=>i.sample),round===1?['一']:['一','二']);
+    host.post({round:round+1,input:'正常反馈',revise:true});
+  }
+});
+test('拒绝重复、混用和错位的候场参数，保留领取与交稿资格',async t=>{
+  const {id,host,fish,watcher}=fixture(t);
+  host.post({round:0,input:'原题'});
+  await assert.rejects(cli('take',id,'--interrupt'));
+  await assert.rejects(cli('take',id,'a','--standby'));
+  await assert.rejects(cli('take',id,'a','--interrupt','--interrupt'));
+  await assert.rejects(fish.take('a',{interrupt:1}));
+  await fish.take('a');
+  const item={title:'甲',sample:'一'};
+  for(const args of [['give',id,'a','1','甲','一'],['give-many',id,'a','1',JSON.stringify([item])]]){
+    await assert.rejects(cli(...args,'--stay','--standby'));
+    await assert.rejects(cli(...args,'--standby','--standby'));
+    await assert.rejects(cli(...args,'--interrupt'));
+  }
+  assert.throws(()=>fish.give({author:'a',round:1,...item,standby:'yes'}));
+  assert.deepEqual(watcher.status().items,[]);
+  assert.deepEqual(watcher.status().standby,[]);
+  const pending=fish.giveMany({author:'a',round:1,items:[item],standby:true});
+  assert.deepEqual(watcher.status().standby,['a']);
+  host.end();
+  assert.equal((await pending).status,'ended');
+});
 test('保留代码首行缩进和用户原文，拒绝无效命令且不产生记录',async t=>{
   const {host,id,fish,watcher}=fixture(t);
   const input='  比较两个实现\n', sample='    if stale:\n        return\n';
@@ -412,6 +534,7 @@ test('旧库拒绝多稿后仍可单稿续交，归档只读回看不改库',asy
   const archived=readFileSync(file);
   const history=await cli('status',id,'1');
   assert.equal(history.ended,true);
+  assert.deepEqual(history.standby,[]);
   assert.deepEqual(history.items[0],before.items[0]);
   assert.equal(history.items[1].sample,'新文');
   assert.deepEqual(readFileSync(file),archived);

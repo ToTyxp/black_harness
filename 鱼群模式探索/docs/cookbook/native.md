@@ -27,6 +27,17 @@ node experiments/native.mjs status ID 1
 
 --first 只等首份或等到超时。先检查 viewing、round、ended 和 items。示例的 wait 只适用于已读一件，还需要继续等另一件的情况。只展示没展示过的 tag。无作品不能假称已有图、语音或演示。超时后查进程和状态，不重复发题。用户中途改口时只使用最新轮次，允许在途旧任务自然返回 superseded。
 
+## 保留一位专接中途改口的作者
+
+当普通作者正在做较慢的创作时，有多余的原生名额才考虑这种安排。给另一位真实作者以下命令。单稿和多稿交付以后都可以继续待命。没有普通作者时单独登记这种订阅，第一题不会有人接。
+
+```sh
+node experiments/native.mjs take ID AUTHOR --interrupt
+node experiments/native.mjs give ID AUTHOR ROUND '标题' '正文' --standby
+```
+
+查看 status 时 standby 与 available 分列。上一轮有人领取但一件没交，用户已经换题或改口，才会唤起专门的订阅者。新题不带旧题材料。正常修订已有作品时无需等候这位作者。若所有名额都在创作，仍可能等到他们完成。不要在用户已经退出后留下候场进程。
+
 ## 一位作者的多种理解
 
 同一个人已有几种完整猜想时可以用一次 give-many 代替 give。每件保留真实作者，并按数组顺序独立编号。创作者用非空数组交稿，标题和正文都是非空字符串。可以在 JSON 位置传 `-` 从标准输入读取。单稿 give 不会猜测正文是否是一段多稿 JSON。

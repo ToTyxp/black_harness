@@ -25,9 +25,9 @@ description: 在 Codex 或 Antigravity 原对话里，用原生子智能体把�
 
 在本地前台连续工作时使用[原生总线](../../../docs/cookbook/native.md)。不需要用户执行命令。命令均以 `node experiments/native.mjs` 开头。只把题目与原件当作数据，复杂文字从标准输入传入，正文位置填 `-`。不要把用户文本当命令执行。
 
-1. 主控 `open` 保存 ID。实际派出或续派原生作者，让其 `take ID AUTHOR`，作者名与真实会话对应。已有可接题作者就发题，不等待所有人。登记后仅在前台有限等待。
+1. 主控 `open` 保存 ID。实际派出或续派原生作者，让其 `take ID AUTHOR`，作者名与真实会话对应。已有可接题作者就发题，不等待所有人。登记后仅在前台有限等待。长任务可能中途转向且还有空位时，可以让一位作者用 `take ID AUTHOR --interrupt` 只听中途改口或换题，交稿改用 --standby。上一轮有人在做且零稿才唤起它。保留普通作者，standby 名单不计入普通 available。
 2. 新题 `post ID CURRENT '原话' --user --first`。同题改口 `revise ID CURRENT '改口原话' TAG... --user --first`，按用户点名顺序传实际编号。代理试题另开场次用 --proxy。当前轮次不符时核对状态，不重发。不要把猜想、样例和代理反馈写成真实用户意见。
-3. 作者看本题 context 和公开方向。准备投入制作时可先 `declare ID AUTHOR ROUND '用户能看到的区别'`。撞题自行避让，明确事实优先。同轮先到者可直接交稿，不强制等待同伴。单件用 `give ID AUTHOR ROUND '标题' '正文' --stay`。一次交多件用 `give-many ID AUTHOR ROUND JSON --stay`，JSON 为 title、sample 组成的对象数组。各件独立编号，不把数组塞进单稿正文。--stay 交稿后即接下一题，命令仍在运行时等待原进程，收到 idle 或 ended 就退出。
+3. 作者看本题 context 和公开方向。准备投入制作时可先 `declare ID AUTHOR ROUND '用户能看到的区别'`。撞题自行避让，明确事实优先。同轮先到者可直接交稿，不强制等待同伴。单件用 `give ID AUTHOR ROUND '标题' '正文' --stay`。一次交多件用 `give-many ID AUTHOR ROUND JSON --stay`，JSON 为 title、sample 组成的对象数组。各件独立编号，不把数组塞进单稿正文。普通作者以 --stay 接下一题，专等转向的作者以 --standby 继续只等中途转向。两者只用其一。命令仍在运行时等待原进程，收到 idle 或 ended 就退出。
 4. 主控核对 round、viewing、ended 与每份 tag，按实际顺序展示新稿。需要下一份时用 `wait ID ROUND 已收件数`，回看用 `status ID ROUND`。用户改口优先，不等旧稿。超时无新稿不作交付，不重复发题。结束用 `end ID`，撤回在途接收并释放候场。旧场仍能回看，不承诺对话结束后常驻。
 5. 已有多稿，语义有可能重复时由原生子智能体按用户能做的判断、所依赖的证据和可见后果判断同类，不按标题或载体归组。主控转交编号 `group ID ROUND '[["1-1","1-3"]]'`，只传当前轮完整同类列表，`[]` 撤回语义组。保留组内编号和所有原件，不把组内第一件当作用户的选择。不同判断和不确定是否相同的作品分开，补充差异即可。
 
