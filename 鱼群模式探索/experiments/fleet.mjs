@@ -1,29 +1,33 @@
 import {startWorker} from './providers.mjs';
 
-export async function openFleet(policy) {
+// Each subscriber waits only for its own provider. No cross-provider startup barrier.
+export function openFleet(policy,start=startWorker) {
   const lineup=[policy.curator,...policy.schools];
-  const tasks=await Promise.allSettled(lineup.map(source=>startWorker(source,policy.models[source],policy)));
-  const actors=tasks.map((result,index)=>{
-    const source=lineup[index], model=policy.models[source].model;
+  const actors=lineup.map((source,index)=>{
     const id=index?'fish-'+index:'curator';
-    if (result.status==='rejected') return {source,model,id,error:result.reason.message};
-    const worker=result.value;
+    const model=policy.models[source].model;
+    const boot=start(source,policy.models[source],policy)
+      .then(worker=>({worker}),error=>({error}));
     let pending=Promise.resolve();
+    async function ready(){
+      const {worker,error}=await boot;
+      if(error)throw new Error(id+' '+source+' 启动失败：'+error.message);
+      return worker;
+    }
     function run(prompt,{signal,onDelta}){
-      const request=pending.then(()=>{
+      const request=pending.then(async()=>{
+        const worker=await ready();
         signal.throwIfAborted();
         return worker.run(prompt,{signal,onDelta});
       });
       pending=request.catch(()=>{});
       return request;
     }
-    return {source,model,id,run,close:async()=>{await pending;await worker.close()}};
+    return {source,model,id,run,ready,close:async()=>{await pending;await (await boot).worker?.close()}};
   });
-  const close=()=>Promise.allSettled(actors.filter(w=>w.close).map(w=>w.close()));
-  const failures=actors.filter(w=>w.error);
-  if(failures.length) {
-    await close();
-    throw new Error('热池未就绪：'+failures.map(w=>w.id+' '+w.source+' '+w.error).join(' / '));
-  }
-  return {curator:actors[0],schools:actors.slice(1),close};
+  return {
+    curator:actors[0],schools:actors.slice(1),
+    ready:async()=>{await Promise.all(actors.map(actor=>actor.ready()))},
+    close:()=>Promise.allSettled(actors.map(actor=>actor.close()))
+  };
 }

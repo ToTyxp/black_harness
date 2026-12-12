@@ -9,7 +9,7 @@ export async function createSession({dir,session,policy,openFleet,openProbe}){
   const file=join(dir,'events.jsonl');
   const previous=readEvents(file);
   const bus=createBus(file);
-  let init,probe,lab;
+  let init,probeReady,lab;
   let cursor=previous.length;
   const failures=[];
   const service=await serveArtifacts(id=>lab?.artifact(id));
@@ -27,15 +27,11 @@ export async function createSession({dir,session,policy,openFleet,openProbe}){
     async close(){await (await init?.catch(()=>null))?.close()}
   };
   function warm(){
-    if(!init) {
-      init=(async()=>{
-        const [a,b]=await Promise.allSettled([openFleet(policy),openProbe(policy)]);
-        if(b.status==='fulfilled')probe=b.value;
-        if(a.status==='rejected')throw a.reason;
-        if(b.status==='rejected'){await a.value.close();throw b.reason}
-        return a.value;
-      })();
-      init.catch(err=>failures.push({phase:'startup',reason:err.message}));
+    if(init)return;
+    init=Promise.resolve(openFleet(policy));
+    probeReady=openProbe(policy);
+    for(const promise of [init,probeReady]){
+      promise.catch(err=>failures.push({phase:'startup',reason:err.message}));
     }
   }
   const emit=state=>{
@@ -43,7 +39,7 @@ export async function createSession({dir,session,policy,openFleet,openProbe}){
     publishReceipt(dir,snapshot(state));
   };
   bus.subscribe('prototype.failed',e=>failures.push({round:e.round,source:e.data.source,phase:e.data.phase,reason:e.data.reason}));
-  lab=createStudio({dir,bus,previous,fleet,policy,onChange:emit,probe:{inspect:(...args)=>probe.inspect(...args)}});
+  lab=createStudio({dir,bus,previous,fleet,policy,onChange:emit,probe:{inspect:async(...args)=>(await probeReady).inspect(...args)}});
 
   publishReceipt(dir,snapshot(lab.state()));
   function snapshot(state){
@@ -59,7 +55,7 @@ export async function createSession({dir,session,policy,openFleet,openProbe}){
   async function command({op,round,text,refs,answerTo}){
     if(op==='status')return status();
     if(op==='warm'){
-      warm();await init;return status();
+      warm();await Promise.all([(await init).ready(),probeReady]);return status();
     }
     const state=lab.state();
     if(op==='start' && !state.project){
@@ -81,7 +77,7 @@ export async function createSession({dir,session,policy,openFleet,openProbe}){
   }
   async function close(){
     await lab.close();
-    await Promise.all([service.close(),probe?.close()]);
+    await Promise.all([service.close(),probeReady?.then(probe=>probe.close(),()=>{})]);
     publishReceipt(dir,{...snapshot(lab.state()),status:'closed',items:[],message:'会话已关闭，请使用 reopen 重新获取链接。'});
   }
   return {command,close};

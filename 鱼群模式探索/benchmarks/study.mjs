@@ -20,7 +20,8 @@ bus.subscribe('*',e=>{
     console.log(e.seq,e.type,e.by,e.data.ms??'',e.data.item?.title??e.data.proposal?.title??e.data.text??e.data.reason??e.data.semantic??'');
 });
 const start=performance.now();
-const fleet=await openFleet(policy);
+const fleet=openFleet(policy);
+await fleet.ready().catch(async err=>{await fleet.close();throw err});
 const probe=await openProbe(policy).catch(async err=>{await fleet.close();throw err});
 console.log('boot',Math.round(performance.now()-start));
 const lab=createStudio({bus,fleet,probe,dir,policy});
