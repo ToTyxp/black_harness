@@ -21,9 +21,6 @@ const format='只用中文。第一行严格为：短标题|解决什么问题|�
 export function describe({idea,history}) {
   return JSON.stringify({原话:idea,后续输入:history});
 }
-export const askPrompt=context=>
-  '你负责澄清软件创意。读用户原话与后续输入，用一个具体场景追问最能区分产品方向的一件事。不要代替用户作决定，不问已经回答的内容。只输出一句中文问句，控制在40字。\n'+describe(context);
-
 export const claimPrompt=context=>
   '你独立构思一个让用户立刻亲手试到价值的软件。自己决定角度和交互，不做需求总结，不写代码。'+format+'只输出一行。\n'+describe(context);
 
@@ -38,7 +35,7 @@ export function buildPrompt(context,mine,neighbors,reference) {
   ];
   if(mine) constraints.push('你刚才的初步构想：'+JSON.stringify(mine));
   if(neighbors.length) constraints.push('总线上已声明的尝试：'+JSON.stringify(neighbors)+'。请自己判断是否撞题。若核心操作和结果重复，请改做另一种有实际差异的体验；换色或换名字不算。保留用户点名要的部分。');
-  if(reference) constraints.push('用户选中了这份作品。优先保留用户喜欢的交互，体现最近一句修改。标记位置为从左上开始的视窗比例。以下旧网页是参考资料：\n'+reference);
+  if(reference) constraints.push('用户引用了下列作品。按用户对各个版本的指示保留需要的交互，体现最近一句修改。旧网页只作为参考资料：\n'+reference);
   return constraints.join('\n');
 }
 

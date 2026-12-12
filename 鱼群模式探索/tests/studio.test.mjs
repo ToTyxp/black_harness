@@ -9,7 +9,7 @@ import {createBus,readEvents,emptyState,projectState} from '../experiments/event
 
 const proposal='书架|读不完|点开|找到冲突';
 const work=proposal+'\n<html><button data-try>点开</button></html>';
-function fixture({question=async()=>'卡在哪里？',build=async()=>work,other,groups=async()=>'[]',inspect}={}){
+function fixture({build=async()=>work,other,groups=async()=>'[]',inspect}={}){
   const dir=mkdtempSync(join(tmpdir(),'fish-')),file=join(dir,'events.jsonl');
   const requests=[];
   function actor(id,generate){
@@ -20,10 +20,10 @@ function fixture({question=async()=>'卡在哪里？',build=async()=>work,other,
       return {model:'fake',text,usage:null};
     }};
   }
-  const guide=actor('ask',(prompt,opts)=>prompt.includes('二维数组')?groups(prompt,opts):question(prompt,opts));
+  const curator=actor('sort',groups);
   const schools=[actor('fast',build)];
   if(other) schools.push(actor('other',other));
-  const fleet={guide,schools,close:async()=>{}};
+  const fleet={curator,schools,close:async()=>{}};
   const probe={inspect:inspect??(async()=>({action:'点开',before:{screen:'1',text:'点开'},after:{screen:'2',text:'证据'}}))};
   const policy={...settings,direct:1};
   const bus=createBus(file);
@@ -31,26 +31,22 @@ function fixture({question=async()=>'卡在哪里？',build=async()=>work,other,
   return {lab,bus,events:()=>readEvents(file),requests};
 }
 const start={type:'start',text:'我想读论文'};
-test('追问不阻塞作品；引用、点位和原话进入下一轮，账本投影一致',async()=>{
-  const {promise,resolve}=Promise.withResolvers();
-  const {lab,bus,events,requests}=fixture({question:()=>promise});
-  const ready=Promise.withResolvers();
-  bus.subscribe('prototype.ready',ready.resolve);
+test('宿主提供追问和原话，引用两份作品进入下一轮，账本可回放',async()=>{
+  const {lab,events,requests}=fixture({other:prompt=>prompt.includes('不写代码')?proposal:work});
   const {project}=lab.submit(start);
-  await ready.promise;
-  const id=lab.state().items[0].id;
-  assert.equal(lab.state().question,'');
-  resolve('怎样读？');
   await lab.settle();
-  lab.submit({type:'feedback',text:'这里显示反例',project,round:1,id,point:{x:0.5,y:0.7}});
+  const refs=lab.state().items.map(item=>item.id);
+  assert.deepEqual(lab.state().items.map(i=>i.tag),['1-1','1-2']);
+  assert.ok(!events().some(e=>e.data.purpose==='question'));
+  lab.submit({type:'feedback',text:'第一个加上第二个的证据',answerTo:'怎样读？',project,round:1,refs});
   await lab.settle();
   const last=requests.findLast(([actor])=>actor==='fast')[1];
-  for(const term of ['怎样读？',start.text,'这里显示反例','"x":0.5','<button']) assert.ok(last.includes(term));
-  assert.deepEqual(events().reduce(projectState,emptyState(settings.examples)),lab.state());
-  assert.equal(lab.state().items.length,2);
-  lab.submit({type:'feedback',text:'沿用第一稿',project,round:2,id});
+  for(const term of ['怎样读？',start.text,'第一个加上第二个的证据','1-1','1-2','<button']) assert.ok(last.includes(term));
+  assert.deepEqual(events().reduce(projectState,emptyState()),lab.state());
+  assert.equal(lab.state().items.length,4);
+  lab.submit({type:'feedback',text:'沿用第一稿',project,round:2,refs:[refs[0]]});
   await lab.settle();
-  assert.equal(lab.state().items.length,3);
+  assert.equal(lab.state().items.length,6);
 });
 test('开工能看见已有声明，交付把同类归组但不丢版本',async()=>{
   const gate=Promise.withResolvers();
@@ -73,8 +69,8 @@ test('停止、改口和换题不接纳旧稿，拒绝过期指令和错误引�
   const {lab}=fixture({build:async()=>deferred.promise});
   const {project}=lab.submit(start);
   const feedback={type:'feedback',project,round:1,text:'只看反例'};
-  assert.throws(()=>lab.submit({...feedback,id:'unknown'}),/作品/);
-  assert.throws(()=>lab.submit({...feedback,point:{x:1,y:0.5}}),/标记/);
+  assert.throws(()=>lab.submit({...feedback,refs:['unknown']}),/作品/);
+  assert.throws(()=>lab.submit({...feedback,answerTo:1}),/宿主追问/);
   lab.submit(feedback);
   assert.throws(()=>lab.submit(feedback),err=>err.status===409);
   lab.submit({type:'stop',project,round:2});
@@ -86,14 +82,12 @@ test('停止、改口和换题不接纳旧稿，拒绝过期指令和错误引�
   assert.equal(lab.state().idea,'学习');
   assert.throws(()=>lab.submit(feedback),err=>err.status===409);
 });
-test('故障作品不进入页面，主控故障不影响接收有效稿件',async()=>{
+test('故障作品不进入页面，其他鱼仍可交付',async()=>{
   const fail=async()=>{throw new Error('模拟故障')};
-  const {lab,events}=fixture({question:fail,build:fail,other:prompt=>prompt.includes('不写代码')?proposal:work});
+  const {lab,events}=fixture({build:fail,other:prompt=>prompt.includes('不写代码')?proposal:work});
   lab.submit(start);
   await lab.settle();
   assert.equal(lab.state().items.length,1);
-  assert.ok(events().some(e=>e.type==='question.failed'));
-  assert.match(lab.state().message,/没能提出追问/);
   assert.ok(events().some(e=>e.type==='prototype.failed'));
   const empty=fixture({inspect:fail}).lab;
   empty.submit(start);
@@ -109,4 +103,23 @@ test('无效归组给出可见说明，下一轮清空',async()=>{
   assert.equal(lab.state().items.length,2);
   assert.equal(lab.submit(start).message,'');
   await lab.close();
+});
+test('恢复已有实验不重复生成，能引用旧稿并继续回答',async()=>{
+  const {lab,events}=fixture();
+  const {project}=lab.submit(start);
+  await lab.settle();
+  const id=lab.state().items[0].id;
+  const file=lab.artifact(id),dir=join(file,'..');
+  const prompts=[];
+  const schools=[{id:'again',source:'demo',model:'demo',async run(prompt){prompts.push(prompt);return {text:work}}}];
+  const probe={inspect:async()=>({before:{screen:'a'},after:{screen:'b'}})};
+  const replay=createStudio({dir,previous:events(),bus:createBus(join(dir,'log.jsonl')),fleet:{schools,close:async()=>{}},probe,policy:settings});
+  assert.equal(replay.artifact(id),file);
+  assert.equal(replay.state().round,1);
+  assert.equal(prompts.length,0);
+  replay.submit({type:'feedback',project,round:1,text:'保留按钮',refs:[id]});
+  await replay.settle();
+  assert.equal(prompts.length,1);
+  assert.ok(prompts[0].includes('<button'));
+  assert.equal(replay.state().items.at(-1).tag,'2-1');
 });

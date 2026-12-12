@@ -55,8 +55,8 @@ export function createBus(file) {
   return { publish, subscribe };
 }
 
-export function emptyState(examples = []) {
-  return { project:null, idea:'', round:0, status:'idle', question:'', message:'', items:[], examples };
+export function emptyState() {
+  return { project:null, idea:'', round:0, status:'idle', message:'', items:[] };
 }
 
 export function isCurrent(state, event) {
@@ -67,15 +67,13 @@ export function isCurrent(state, event) {
 export function projectState(state, event) {
   const { type, project, round, data } = event;
   if (type === 'idea.published') {
-    return { ...emptyState(state.examples), project, round, idea:data.text, status:'running' };
+    return { ...emptyState(), project, round, idea:data.text, status:'running' };
   }
   if (type === 'intent.updated' && project === state.project && round === state.round + 1) {
-    return { ...state, round, status:'running', question:'', message:'' };
+    return { ...state, round, status:'running', message:'' };
   }
   if (!isCurrent(state,event) || state.status !== 'running') return state;
   switch (type) {
-    case 'question.asked': return { ...state, question:data.text };
-    case 'question.failed': return { ...state, message:'这轮没能提出追问，你可以直接补充想法。' };
     case 'grouping.failed': return { ...state, message:state.message+' 这轮未完成相似性判断，全部可用版本都已保留。' };
     case 'prototype.ready': return { ...state, items:[...state.items, data.item] };
     case 'prototypes.grouped': {

@@ -16,7 +16,7 @@ mkdirSync(dir,{recursive:true,mode:0o700});
 console.log(dir,policy.schools,'direct',policy.direct);
 const bus=createBus(dir+'/events.jsonl');
 bus.subscribe('*',e=>{
-  if(['idea.published','intent.updated','prototype.ready','prototype.failed','proposal.declared','question.asked','round.completed','request.failed','prototypes.grouped','grouping.failed'].includes(e.type))
+  if(['idea.published','intent.updated','prototype.ready','prototype.failed','proposal.declared','round.completed','request.failed','prototypes.grouped','grouping.failed'].includes(e.type))
     console.log(e.seq,e.type,e.by,e.data.ms??'',e.data.item?.title??e.data.proposal?.title??e.data.text??e.data.reason??e.data.semantic??'');
 });
 const start=performance.now();
@@ -33,7 +33,7 @@ try{
     console.log(key,project,'drafts',items.length);
     if(!items.length) process.exitCode=1;
     if(!process.env.FIRST_ONLY){
-      lab.submit({type:'feedback',project,round,id:items[0]?.id,text:feedback});
+      lab.submit({type:'feedback',project,round,refs:items.slice(0,1).map(i=>i.id),text:feedback});
       await lab.settle();
       if(!lab.state().items.some(i=>i.round===2)) process.exitCode=1;
     }

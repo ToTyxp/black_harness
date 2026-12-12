@@ -1,11 +1,11 @@
 import {startWorker} from './providers.mjs';
 
 export async function openFleet(policy) {
-  const lineup=[policy.guide,...policy.schools];
+  const lineup=[policy.curator,...policy.schools];
   const tasks=await Promise.allSettled(lineup.map(source=>startWorker(source,policy.models[source],policy)));
   const actors=tasks.map((result,index)=>{
     const source=lineup[index], model=policy.models[source].model;
-    const id=index?'fish-'+index:'guide';
+    const id=index?'fish-'+index:'curator';
     if (result.status==='rejected') return {source,model,id,error:result.reason.message};
     const worker=result.value;
     let pending=Promise.resolve();
@@ -25,5 +25,5 @@ export async function openFleet(policy) {
     await close();
     throw new Error('热池未就绪：'+failures.map(w=>w.id+' '+w.source+' '+w.error).join(' / '));
   }
-  return {guide:actors[0],schools:actors.slice(1),close};
+  return {curator:actors[0],schools:actors.slice(1),close};
 }

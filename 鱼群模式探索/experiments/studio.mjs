@@ -3,7 +3,7 @@ import { writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { emptyState, projectState, isCurrent } from './events.mjs';
 import { digest } from './probe.mjs';
-import { askPrompt, claimPrompt, buildPrompt, readWork, readProposal, directionOf,
+import { claimPrompt, buildPrompt, readWork, readProposal, directionOf,
   groupingPrompt, parseGroups, assignGroups } from './ideas.mjs';
 
 export class InputError extends Error {
@@ -17,9 +17,11 @@ function validate(input,state,policy){
   if(typeof input.text!=='string' || !input.text.trim() || input.text.length>policy.maxInput)
     throw new InputError('请输入 1 到 '+policy.maxInput+' 个字符。');
   if(input.type==='feedback'){
-    if(input.id!==undefined && !state.items.some(i=>i.id===input.id)) throw new InputError('找不到引用作品');
-    if(input.point!==undefined && (!input.id || !input.point ||
-        ![input.point.x,input.point.y].every(v=>Number.isFinite(v)&&v>=0&&v<=1))) throw new InputError('标记位置无效');
+    if(input.answerTo!==undefined && (typeof input.answerTo!=='string' || input.answerTo.length>policy.maxInput))
+      throw new InputError('无效的宿主追问');
+    if(input.refs!==undefined && (!Array.isArray(input.refs) ||
+      input.refs.some(ref=>!state.items.some(item=>item.id===ref)) || new Set(input.refs).size!==input.refs.length))
+      throw new InputError('找不到引用作品或重复引用');
   }
 }
 const noteOf=err=>String(err.message).split('\n')[0].slice(0,240);
@@ -50,25 +52,30 @@ function createRequest(bus,policy,round){
   };
 }
 
-export function createStudio({bus,fleet,probe,dir,policy,onChange=()=>{}}){
-  let state=emptyState(policy.examples);
+export function createStudio({bus,fleet,probe,dir,policy,onChange=()=>{},previous=[]}){
+  let state=emptyState();
   let history=[], active;
   const jobs=new Set();
-  const allFiles=new Map();
   const emit=(round,by,type,data)=>bus.publish(type,{...round.origin,by},data);
-  bus.subscribe('*',e=>{
-    const next=projectState(state,e);
-    if(next!==state){state=next;onChange(state)}
-  });
-
-  async function question(round){
-    try{
-      const text=(await round.request(fleet.guide,'question',askPrompt(round.context))).trim();
-      if(!text) throw new Error('追问为空');
-      if(!round.signal.aborted) emit(round,'guide','question.asked',{text});
-    }catch(err){
-      if(!round.signal.aborted) emit(round,'guide','question.failed',{reason:noteOf(err)});
-    }
+  function remember(data) {
+    const selected=(data.refs??[]).map(id=>state.items.find(i=>i.id===id));
+    const turn={question:data.answerTo,text:data.text,selected:selected.map(i=>i.tag+' '+i.title)};
+    history=[...history,turn];
+  }
+  function observe(event) {
+    if(event.type==='idea.published') history=[];
+    if(event.type==='intent.updated') remember(event.data);
+    const next=projectState(state,event);
+    if(next!==state){state=next;return true}
+    return false;
+  }
+  for(const event of previous) observe(event);
+  bus.subscribe('*',e=>{if(observe(e))onChange(state)});
+  if(state.status==='running')
+    bus.publish('exploration.stopped',{project:state.project,round:state.round,by:'studio'},{message:'上次运行中断，已保留完成的作品。'});
+  function artifact(id) {
+    if(!/^[a-f0-9-]+$/.test(id) || !state.items.some(i=>i.id===id))return;
+    return join(dir,id+'.html');
   }
 
   function announce(round,actor,proposal){
@@ -107,10 +114,10 @@ export function createStudio({bus,fleet,probe,dir,policy,onChange=()=>{}}){
       signal.throwIfAborted();
       const candidate={id,proof,proposal:work.proposal,hash:digest(work.html)};
       round.works.push(candidate);
-      allFiles.set(id,file);
       const group=assignGroups(round.works)[id];
       const {title,action,result}=work.proposal;
-      const item={id,source,title,action,result,group,round:round.origin.round,url:'/p/'+id};
+      const tag=round.origin.round+'-'+round.works.length;
+      const item={id,tag,source,title,action,result,group,round:round.origin.round};
       emit(round,by,'prototype.ready',{item,proof,hash:candidate.hash,problem:work.proposal.problem,ms:since(round.started)});
     }catch(err){
       if(!signal.aborted) emit(round,by,'prototype.failed',{source,phase,reason:noteOf(err)});
@@ -122,11 +129,11 @@ export function createStudio({bus,fleet,probe,dir,policy,onChange=()=>{}}){
     if(signal.aborted)return;
     if(works.length>1){
       try {
-        const text=await round.request(fleet.guide,'group',groupingPrompt(works));
+        const text=await round.request(fleet.curator,'group',groupingPrompt(works));
         const semantic=parseGroups(text,works.length);
-        if(!signal.aborted) emit(round,'guide','prototypes.grouped',{groups:assignGroups(works,semantic),semantic});
+        if(!signal.aborted) emit(round,'curator','prototypes.grouped',{groups:assignGroups(works,semantic),semantic});
       }catch(err){
-        if(!signal.aborted) emit(round,'guide','grouping.failed',{reason:noteOf(err)});
+        if(!signal.aborted) emit(round,'curator','grouping.failed',{reason:noteOf(err)});
       }
     }
     if(!signal.aborted) emit(round,'studio','round.completed',{
@@ -140,11 +147,11 @@ export function createStudio({bus,fleet,probe,dir,policy,onChange=()=>{}}){
       bus.subscribe(type,event=>{
         const round=active;
         if(!round || !isCurrent(round.origin,event))return;
+        round.context={idea:state.idea,history};
         round.tasks.push(handler(round));
       });
     }
   }
-  subscribeIntent(question);
   fleet.schools.forEach((actor,index)=>subscribeIntent(round=>createWork(round,actor,index<policy.direct)));
 
   function stop(message){
@@ -158,19 +165,17 @@ export function createStudio({bus,fleet,probe,dir,policy,onChange=()=>{}}){
     const first=input.type==='start';
     const origin={project:first?randomUUID():state.project,round:first?1:state.round+1,by:'user'};
     const data={text:input.text.trim()};
-    if(first) history=[];
-    else {
-      if(input.id) data.id=input.id;
-      if(input.point) data.point={x:input.point.x,y:input.point.y};
-      const old=state.items.find(i=>i.id===data.id);
-      const turn={question:state.question,text:data.text,selected:old?.title,point:data.point};
-      history=[...history,turn];
+    let reference='';
+    if(!first) {
+      data.refs=input.refs??[];
+      if(input.answerTo) data.answerTo=input.answerTo;
+      const selected=data.refs.map(id=>state.items.find(i=>i.id===id));
+      reference=selected.map(item=>'【'+item.tag+' '+item.title+'】\n'+readFileSync(artifact(item.id),'utf8')).join('\n');
       bus.publish('feedback.received',{...origin,round:state.round},data);
     }
-    const reference=data.id?readFileSync(allFiles.get(data.id),'utf8'):null;
     stop('收到新方向，已停止上一轮。');
     const controller=new AbortController();
-    const round={origin,context:{idea:first?data.text:state.idea,history},reference,
+    const round={origin,reference,
       controller,signal:controller.signal,started:performance.now(),tasks:[],works:[],claims:new Map()};
     active=round;
     round.request=createRequest(bus,policy,round);
@@ -180,6 +185,6 @@ export function createStudio({bus,fleet,probe,dir,policy,onChange=()=>{}}){
     done.then(()=>jobs.delete(done),()=>jobs.delete(done));
     return state;
   }
-  return {submit,state:()=>state,artifact:id=>allFiles.get(id),
+  return {submit,state:()=>state,artifact,
     settle:()=>Promise.all([...jobs]),close:async()=>{stop('已关闭。');await Promise.allSettled([...jobs]);await fleet.close()}};
 }
