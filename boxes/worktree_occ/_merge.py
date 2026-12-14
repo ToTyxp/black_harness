@@ -28,44 +28,35 @@ def merge_branch(repo, state, branch, verified_sha, *, cleanup=False):
 def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbranch, confirm=None):
     target = child_ref(branch)
     verified = parse_commit_oid(verified_sha, phase="merge")
-    recovery_runs = set()
     approved = None
     while True:
-        with ExitStack() as locks:
-            run_ids = set(_branch_runs(state, target)) | recovery_runs
-            for run_id in sorted(run_ids):
+        with state.policy_lock(), ExitStack() as locks:
+            snapshot = load_branch_snapshot(state, target)
+            records = state.subdir("merges", create=True)
+            paths = _merge_records(records, target, snapshot.instance_id if snapshot else None,
+                                   verified, g.ref_oid(repo, target))
+            prior = paths[2] or paths[3] or {}
+            dest = snapshot.contract.base_ref if snapshot else prior.get("dest_ref", g.MAIN_REF)
+            if subbranch and not dest.startswith("refs/heads/feat/"):
+                raise BbxError("merge", "NOT_A_SUBBRANCH", target)
+            if not subbranch and dest != g.MAIN_REF:
+                raise BbxError("merge", "SUBBRANCH_USE_MERGE_BRANCH", target)
+            # Finish included child journals before taking their parent as a source or destination.
+            pending = list(_included_pending_merges(repo, state, {dest}, destinations={target, dest}))
+            needed = {parse_run_id(owner, phase="merge") for _, _, row in pending for owner in row["run_ids"]}
+            runs = _branch_runs(state, target)
+            for run_id in sorted(runs.keys() | needed):
                 locks.enter_context(state.run_lock(run_id))
-            with state.policy_lock():
-                runs = _branch_runs(state, target)
-                # Run creation can add a run while merge acquires its locks.
-                if not runs.keys() <= run_ids:
-                    continue
-                snapshot = load_branch_snapshot(state, target)
-                records = state.subdir("merges", create=True)
-                paths = _merge_records(records, target, snapshot.instance_id if snapshot else None,
-                                       verified, g.ref_oid(repo, target))
-                prior = paths[2] or paths[3] or {}
-                dest = snapshot.contract.base_ref if snapshot else prior.get("dest_ref", g.MAIN_REF)
-                if subbranch and not dest.startswith("refs/heads/feat/"):
-                    raise BbxError("merge", "NOT_A_SUBBRANCH", target)
-                if not subbranch and dest != g.MAIN_REF:
-                    raise BbxError("merge", "SUBBRANCH_USE_MERGE_BRANCH", target)
-                # Finish included child journals before taking their parent as a source or destination.
-                pending = list(_included_pending_merges(repo, state, {dest}, destinations={target, dest}))
-                needed = {parse_run_id(owner, phase="merge") for _, _, row in pending for owner in row["run_ids"]}
-                if not needed <= run_ids:
-                    recovery_runs.update(needed)
-                    continue
-                for path, pending_path, row in pending:
-                    if pending_path != paths[1]:
-                        _finish_merge(repo, state, path, pending_path, row)
-                snapshot = load_branch_snapshot(state, target)
-                if approved is not None and approved != snapshot:
-                    raise BbxError("merge", "MERGE_CONFIRMATION_STALE", target)
-                result = _merge_into(repo, state, target, dest, verified, runs, paths=paths, cleanup=cleanup,
-                                     snapshot=snapshot, confirmed=approved is not None)
-                if not isinstance(result, MergeConfirmation):
-                    return result
+            for path, pending_path, row in pending:
+                if pending_path != paths[1]:
+                    _finish_merge(repo, state, path, pending_path, row)
+            snapshot = load_branch_snapshot(state, target)
+            if approved is not None and approved != snapshot:
+                raise BbxError("merge", "MERGE_CONFIRMATION_STALE", target)
+            result = _merge_into(repo, state, target, dest, verified, runs, paths=paths, cleanup=cleanup,
+                                 snapshot=snapshot, confirmed=approved is not None)
+            if not isinstance(result, MergeConfirmation):
+                return result
         # No run, policy, or Git ref locks are held while waiting for a person.
         if confirm is None or confirm(result) is not True:
             raise BbxError("merge", "MERGE_CONFIRMATION_REQUIRED", target)

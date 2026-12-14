@@ -145,18 +145,10 @@ class WorktreeOccEngine:
                 return {"run_id": run_id, "run": run}
 
         def create_worker(sid):
-            with state.slice_lock(run_id, sid, blocking=True):
-                run = state.run(run_id)
-                item = run["slices"][sid]
-                if item["ready"]:
-                    return
-                if delivery.instance(state, target) != run["instance_id"]:
-                    raise BbxError("batch-init", "BRANCH_INSTANCE_MISMATCH", target)
-                timings = jj.create_worker(repo, state, run, item, self._fence)
-                with state.run_lock(run_id):
-                    run = state.run(run_id)
-                    run["slices"][sid].update(ready=True, workspace_timing=timings)
-                    state.save_run(run)
+            item = run["slices"][sid]
+            if item["ready"]:
+                return
+            jj.create_worker(repo, state, run, item, self._fence)
 
         if len(manifest) == 1:
             create_worker(next(iter(manifest)))
@@ -266,59 +258,55 @@ class WorktreeOccEngine:
         if not isinstance(patch, Mapping):
             raise BbxError("spec", "INVALID_SPEC_PATCH", "Expected a specification patch object")
         _, state = g.repository(repo)
-        with state.run_lock(run_id):
+        with state.slice_transaction(run_id, slice_id):
             run = state.run(run_id)
             item = item_for(run, slice_id)
             require_open(run, item)
             value = _patched_spec(item, run, patch)
-            with state.policy_lock():
-                snapshot = delivery.load_branch_snapshot(state, run["target_ref"])
-                if snapshot is not None and snapshot.instance_id == run["instance_id"]:
-                    required = set(map(fold, snapshot.contract.protect))
-                    if not _covers_protection(value, required):
-                        raise BbxError("spec", "BRANCH_PROTECTION_REQUIRED",
-                                       "The updated scope must include the current branch protection.")
-                if value != item["spec"]:
-                    item.update(spec=value, spec_version=item["spec_version"] + 1)
-                    state.save_run(run)
+            snapshot = delivery.load_branch_snapshot(state, run["target_ref"])
+            if snapshot is not None and snapshot.instance_id == run["instance_id"]:
+                required = set(map(fold, snapshot.contract.protect))
+                if not _covers_protection(value, required):
+                    raise BbxError("spec", "BRANCH_PROTECTION_REQUIRED",
+                                   "The updated scope must include the current branch protection.")
+            if value != item["spec"]:
+                item.update(spec=value, spec_version=item["spec_version"] + 1)
+                state.save_run(run)
             return {"run_id": run_id, "slice_id": slice_id, "spec_version": item["spec_version"], "spec": value,
                     "missing": missing_spec(value)}
 
     def recast_slice(self, repo: Path, run_id: str, slice_id: str, *, reason=""):
         run_id, slice_id = _ids(run_id, slice_id)
         repo, state = g.repository(repo)
-        with state.slice_lock(run_id, slice_id):
-            with state.run_lock(run_id):
-                run = state.run(run_id)
-                item = item_for(run, slice_id)
-                pending = item["pending_recast"]
-                wt = jj.validate_worker_directory(state, run, item)
-                if item["slice_id"] != slice_id:
-                    raise BbxError("recast", "WORKER_PATH_DENY", str(wt))
-                base = slice_base(run, item)
-                if not pending:
-                    require_open(run, item)
-                    archive = str(wt.parent / f".recast-{uuid4().hex}") if wt.exists() else None
-                    imported = g.ref_oid(repo, g.imported_ref(run_id, slice_id))
-                    pending = {"archive": archive, "reason": reason, "previous_head_sha": item["head_sha"],
-                               "previous_head_source": "imported_ref" if imported == item["head_sha"] else "ledger"}
-                    try:
-                        jj.inspect_worker(state, run, item, self._fence)
-                    except BbxError as exc:
-                        pending["damaged_reason"] = exc.code
-                    item["pending_recast"] = pending
-                    state.save_run(run)
-            replacement = jj.rebuild(repo, state, run, item, pending, self._fence)
-            with state.run_lock(run_id):
-                run = state.run(run_id)
-                item = item_for(run, slice_id)
-                previous = latest(item)
-                if previous and previous["state"] == "started":
-                    previous.update(state="finished", ok=False, reason="SLICE_RECAST")
-                item.update(pending_recast=None, head_sha=base, session_id=None, **replacement,
-                            recast_after_round_id=previous["round_id"] if previous else None)
-                item.setdefault("recasts", []).append(pending)
+        with state.slice_transaction(run_id, slice_id):
+            run = state.run(run_id)
+            item = item_for(run, slice_id)
+            _budget.require_idle(item)
+            pending = item["pending_recast"]
+            wt = jj.validate_worker_directory(state, run, item)
+            if item["slice_id"] != slice_id:
+                raise BbxError("recast", "WORKER_PATH_DENY", str(wt))
+            base = slice_base(run, item)
+            if not pending:
+                require_open(run, item)
+                archive = str(wt.parent / f".recast-{uuid4().hex}") if wt.exists() else None
+                imported = g.ref_oid(repo, g.imported_ref(run_id, slice_id))
+                pending = {"archive": archive, "reason": reason, "previous_head_sha": item["head_sha"],
+                           "previous_head_source": "imported_ref" if imported == item["head_sha"] else "ledger"}
+                try:
+                    jj.inspect_worker(state, run, item, self._fence)
+                except BbxError as exc:
+                    pending["damaged_reason"] = exc.code
+                item["pending_recast"] = pending
                 state.save_run(run)
+            replacement = jj.rebuild(repo, state, run, item, pending, self._fence)
+            previous = latest(item)
+            if previous and previous["state"] == "started":
+                previous.update(state="finished", ok=False, reason="SLICE_RECAST")
+            item.update(pending_recast=None, head_sha=base, session_id=None, **replacement,
+                        recast_after_round_id=previous["round_id"] if previous else None)
+            item.setdefault("recasts", []).append(pending)
+            state.save_run(run)
             return {"run_id": run_id, "slice_id": slice_id, "head_sha": base, **pending}
 
     def land_batch(self, repo: Path, run_id: str, *, handoff=False):
@@ -404,7 +392,7 @@ class WorktreeOccEngine:
             run_id = snapshot["run_id"]
             for sid in snapshot["planned_slices"]:
                 try:
-                    with state.slice_lock(run_id, sid), state.run_lock(run_id):
+                    with state.slice_transaction(run_id, sid):
                         run = state.run(run_id)
                         main = g.ref_oid(repo, g.MAIN_REF)
                         merge = next((row for row in state.records("merges")

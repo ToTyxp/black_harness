@@ -1,8 +1,8 @@
 """Frozen branch limits and recoverable per-slice worker attempts."""
 
-from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from math import isfinite
+import os
 from time import monotonic, time
 
 from contracts.model_policy import AUTO_ESCALATE_MAX_EFFORT, WORKER_REASONING_EFFORTS, resolve_role_turn_policy
@@ -10,7 +10,7 @@ from contracts.runner_contract import BudgetEnvelope, TurnResult
 from contracts.worktree_contract import AUTO_HEALABLE_REASONS, BranchContract, WorkerBudgetPort, WorkerEvents
 from vocab import BbxError
 
-from ._state import file_lock
+from ._spec import latest
 
 
 def validate(contract):
@@ -69,23 +69,35 @@ def envelope(run, item, model, effort, requested, contract):
                           deadline, f"{scope}:{len(item['rounds']) + 1}")
 
 
-@contextmanager
-def slot(state, run):
-    """Enforce the branch ceiling across independent run_slice and batch callers."""
+def _active(attempt):
+    if not attempt or attempt["state"] != "started" or not (pid := attempt.get("owner_pid")):
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def require_idle(item):
+    if _active(latest(item)):
+        raise BbxError("lock", "SLICE_LOCK_BUSY", item["slice_id"])
+
+
+def parallel_limit_reached(state, run):
+    """Count live worker rounds under policy_lock before recording another start."""
     limit = run["branch_contract"]["max_parallel"]
-    with ExitStack() as stack:
-        if limit is not None:
-            directory = state.subdir("slots", create=True)
-            for number in range(limit):
-                try:
-                    stack.enter_context(file_lock(directory / f"{run['instance_id']}.{number}", blocking=False))
-                    break
-                except BbxError as exc:
-                    if exc.code != "SLICE_LOCK_BUSY":
-                        raise
-            else:
-                raise BbxError("budget", "BUDGET_PARALLEL_EXCEEDED")
-        yield
+    if limit is None:
+        return False
+    active = sum(
+        1 for other in state.records("runs") if other["instance_id"] == run["instance_id"]
+        for item in other["slices"].values()
+        if (row := latest(item)) and row["dispatch_kind"] == "worker" and "turn" not in row
+        and row.get("reason") != "BUDGET_PARALLEL_EXCEEDED" and _active(row)
+    )
+    return active >= limit
 
 
 def prepare(item, attempt, budget):
@@ -117,7 +129,7 @@ def update_usage(item, attempt):
 
 
 class WorkerBudget(WorkerBudgetPort):
-    """One slice lock protects the round. Each save reloads the batch under its run lock."""
+    """Each reservation reloads and saves the active round in a short slice transaction."""
 
     def __init__(self, repo, attempt, save, events: WorkerEvents | None):
         self.repo = str(repo)

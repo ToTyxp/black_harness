@@ -453,63 +453,65 @@ def _check_landing_protection(repo, run, prepared, protect):
 
 
 def land(repo, state, run_id, *, handoff=False):
-    with state.run_lock(run_id):
-        run = state.run(run_id)
-        if run["landed"] is not None:
-            _clear_prepared(repo, run)
-            return run["landed"]
-        if run.get("merged_verified_sha"):
-            raise BbxError("land", "RUN_CLOSED", run_id)
-        target = run["target_ref"]
-        prepared = run["pending_landing"]
-        if prepared:
-            handoff = prepared.get("mode") == "handoff"
-        for _ in range(3):
-            with state.policy_lock():
-                protect = _check_instance(state, target, run["instance_id"]).contract.protect
-                current = g.ref_oid(repo, target)
-                if current is None:
-                    raise BbxError("land", "TARGET_BRANCH_MISSING", target)
-                if prepared and g.ancestor(repo, prepared["landed_oid"], current):
-                    _finish_landing(repo, state, run, prepared)
-                    return prepared
-            recovering = prepared is not None and prepared["current_tip"] == current
-            if not recovering:
-                prepared = _prepare(repo, run, current, handoff=handoff)
-            _check_landing_protection(repo, run, prepared, protect)
+    for _ in range(3):
+        with state.policy_lock(), state.run_lock(run_id):
+            run = state.run(run_id)
+            if run["landed"] is not None:
+                _clear_prepared(repo, run)
+                return run["landed"]
+            if run.get("merged_verified_sha"):
+                raise BbxError("land", "RUN_CLOSED", run_id)
+            target = run["target_ref"]
+            prepared = run["pending_landing"]
+            if prepared:
+                handoff = prepared.get("mode") == "handoff"
+            protect = _check_instance(state, target, run["instance_id"]).contract.protect
+            current = g.ref_oid(repo, target)
+            if current is None:
+                raise BbxError("land", "TARGET_BRANCH_MISSING", target)
+            if prepared and g.ancestor(repo, prepared["landed_oid"], current):
+                _finish_landing(repo, state, run, prepared)
+                return prepared
 
-            def record():
-                run.update(pending_landing=prepared, prepared_oid=prepared["landed_oid"])
-                state.save_run(run)
-                g.publish_ref(repo, prepared_ref(run), prepared["landed_oid"])
+        # Replay and shared verify commands consume a snapshot without holding any locks.
+        recovering = prepared is not None and prepared["current_tip"] == current
+        if not recovering:
+            prepared = _prepare(repo, run, current, handoff=handoff)
+        _check_landing_protection(repo, run, prepared, protect)
 
-            try:
-                with state.policy_lock():
-                    latest_protect = _check_instance(state, target, run["instance_id"]).contract.protect
-                    if latest_protect != protect:
-                        prepared = run["pending_landing"]
-                        continue
-                    if g.ref_oid(repo, target) != current:
-                        raise BbxError("land", "BRANCH_CAS_FAILED", target)
-                    if prepared["landed_oid"] is None:
-                        if run["pending_landing"] is not None:
-                            run["pending_landing"] = None
-                            state.save_run(run)
-                        _clear_prepared(repo, run)
-                        return prepared
-                    checks = prepared.get("staged_checks")
-                    if checks is None:
-                        checks = [(g.staged_ref(run_id, sid), item["staged_oid"])
-                                  for sid, item in run["slices"].items()]
-                    g.advance(repo, target, current, prepared["landed_oid"], verify=checks, recovering=recovering,
-                              record=None if recovering else record)
-                    _finish_landing(repo, state, run, prepared)
+        def record():
+            run.update(pending_landing=prepared, prepared_oid=prepared["landed_oid"])
+            state.save_run(run)
+            g.publish_ref(repo, prepared_ref(run), prepared["landed_oid"])
+
+        try:
+            with state.policy_lock(), state.run_lock(run_id):
+                # Never replace concurrent staging, recovery or another landing with the old snapshot.
+                if state.run(run_id) != run:
+                    continue
+                latest_protect = _check_instance(state, target, run["instance_id"]).contract.protect
+                if latest_protect != protect:
+                    continue
+                if g.ref_oid(repo, target) != current:
+                    raise BbxError("land", "BRANCH_CAS_FAILED", target)
+                if prepared["landed_oid"] is None:
+                    if run["pending_landing"] is not None:
+                        run["pending_landing"] = None
+                        state.save_run(run)
+                    _clear_prepared(repo, run)
                     return prepared
-            except BbxError as exc:
-                if exc.code != "BRANCH_CAS_FAILED" or g.ref_oid(repo, target) == current:
-                    raise
-                prepared = run["pending_landing"]
-        raise BbxError("land", "BRANCH_CAS_FAILED", target)
+                checks = prepared.get("staged_checks")
+                if checks is None:
+                    checks = [(g.staged_ref(run_id, sid), item["staged_oid"])
+                              for sid, item in run["slices"].items()]
+                g.advance(repo, target, current, prepared["landed_oid"], verify=checks, recovering=recovering,
+                          record=None if recovering else record)
+                _finish_landing(repo, state, run, prepared)
+                return prepared
+        except BbxError as exc:
+            if exc.code != "BRANCH_CAS_FAILED" or g.ref_oid(repo, target) == current:
+                raise
+    raise BbxError("land", "BRANCH_CAS_FAILED", target)
 
 
 def _branch_runs(state, target):
@@ -519,21 +521,16 @@ def _branch_runs(state, target):
 @contextmanager
 def branch_policy(repo, state, target, *, run_id=None):
     """Recover included merges before allowing changes to the branch snapshot."""
-    run_ids = {run_id} if run_id is not None else set()
-    while True:
-        with ExitStack() as locks:
-            for locked_id in sorted(run_ids):
-                locks.enter_context(state.run_lock(locked_id))
-            with state.policy_lock():
-                pending = list(_included_pending_merges(repo, state, {target}, destinations={target}))
-                needed = {parse_run_id(owner, phase="merge") for _, _, record in pending for owner in record["run_ids"]}
-                if not needed.issubset(run_ids):
-                    run_ids.update(needed)
-                    continue
-                for path, pending_path, record in pending:
-                    _finish_merge(repo, state, path, pending_path, record)
-                yield
-                return
+    with state.policy_lock(), ExitStack() as locks:
+        pending = list(_included_pending_merges(repo, state, {target}, destinations={target}))
+        run_ids = {parse_run_id(owner, phase="merge") for _, _, record in pending for owner in record["run_ids"]}
+        if run_id is not None:
+            run_ids.add(run_id)
+        for locked_id in sorted(run_ids):
+            locks.enter_context(state.run_lock(locked_id))
+        for path, pending_path, record in pending:
+            _finish_merge(repo, state, path, pending_path, record)
+        yield
 
 
 def _merge_owner(record):

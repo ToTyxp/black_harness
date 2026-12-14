@@ -10,7 +10,7 @@ from time import monotonic
 
 from vocab import BbxError
 
-from . import _git as g
+from . import _delivery, _git as g
 from ._state import directory, read_json, sync_directory, write_json
 
 
@@ -126,44 +126,59 @@ def _journal(state, run, *, create=False):
     return state.subdir("jj", create=create) / f"{run['instance_id']}.json"
 
 
-def create_worker(repo, state, run, item, fence):
+def create_worker(repo, state, run, item, fence, *, rebuilding=False):
     started = monotonic()
+    if rebuilding:
+        # Rebuild holds the slice transaction across forget and add.
+        return _create_workspace(repo, state, run, item, fence, started, 0)
+    run_id, sid = run["run_id"], item["slice_id"]
+    with state.slice_transaction(run_id, sid, blocking=True):
+        lock_ms = (monotonic() - started) * 1000
+        current = state.run(run_id)
+        if _delivery.instance(state, current["target_ref"]) != current["instance_id"]:
+            raise BbxError("batch-init", "BRANCH_INSTANCE_MISMATCH", current["target_ref"])
+        draft = current["slices"][sid]
+        if not draft["ready"]:
+            timing = _create_workspace(repo, state, current, draft, fence, started, lock_ms)
+            draft.update(ready=True, workspace_timing=timing)
+            state.save_run(current)
+        return draft["workspace_timing"]
+
+
+def _create_workspace(repo, state, run, item, fence, started, lock_ms):
     path = validate_worker_directory(state, run, item, create=True)
     graph = _graph(state, run)
     cold_ms = add_ms = 0
-    waiting = monotonic()
-    with state.policy_lock():
-        lock_ms = (monotonic() - waiting) * 1000
-        journal = _journal(state, run, create=True)
-        directory(graph.parent.parent, create=True)
-        directory(graph.parent, create=True)
-        if not directory(graph).exists():
-            cold = monotonic()
-            object_format = g.line(repo, "rev-parse", "--show-object-format")
-            _jj(graph.parent, "git", "init", "--colocate", "--object-hash", object_format, str(graph))
-            write_json(journal, {"expected_op_id": _operation(graph)})
-            cold_ms = (monotonic() - cold) * 1000
-        try:
-            _check_store(graph, fence)
-        except (OSError, ValueError) as exc:
-            raise BbxError("worktree", "WORKER_GIT_DENY", str(exc)) from exc
-        _require_operation(graph, journal)
-        if not path.exists():
-            base = item["base_sha"]
-            # A damaged draft may have lost its .git pointer before workspace forget.
-            if item["generation"] > 1 and any(entry.path == path for entry in g.worktrees(graph)):
-                g.git(graph, "worktree", "remove", "--", str(path))
-            # A new landing can introduce objects absent from the branch graph.
-            g.git(graph, "fetch", "--quiet", "--no-tags", "--no-auto-gc", "--no-write-fetch-head",
-                  "--", str(repo), f"+{base}:refs/heads/bbx-base")
-            _mutate(graph, journal, "--ignore-working-copy", "git", "import")
-            adding = monotonic()
-            _mutate(graph, journal, "workspace", "add", "--colocate", "-r", base,
-                    "--name", workspace_name(run, item), str(path))
-            add_ms = (monotonic() - adding) * 1000
-        inspect_worker(state, run, item, fence)
-        if g.head(path) != item["base_sha"]:
-            raise BbxError("worktree", "STEP_HEAD_CONFLICT", str(path))
+    journal = _journal(state, run, create=True)
+    directory(graph.parent.parent, create=True)
+    directory(graph.parent, create=True)
+    if not directory(graph).exists():
+        cold = monotonic()
+        object_format = g.line(repo, "rev-parse", "--show-object-format")
+        _jj(graph.parent, "git", "init", "--colocate", "--object-hash", object_format, str(graph))
+        write_json(journal, {"expected_op_id": _operation(graph)})
+        cold_ms = (monotonic() - cold) * 1000
+    try:
+        _check_store(graph, fence)
+    except (OSError, ValueError) as exc:
+        raise BbxError("worktree", "WORKER_GIT_DENY", str(exc)) from exc
+    _require_operation(graph, journal)
+    if not path.exists():
+        base = item["base_sha"]
+        # A damaged draft may have lost its .git pointer before workspace forget.
+        if item["generation"] > 1 and any(entry.path == path for entry in g.worktrees(graph)):
+            g.git(graph, "worktree", "remove", "--", str(path))
+        # A new landing can introduce objects absent from the branch graph.
+        g.git(graph, "fetch", "--quiet", "--no-tags", "--no-auto-gc", "--no-write-fetch-head",
+              "--", str(repo), f"+{base}:refs/heads/bbx-base")
+        _mutate(graph, journal, "--ignore-working-copy", "git", "import")
+        adding = monotonic()
+        _mutate(graph, journal, "workspace", "add", "--colocate", "-r", base,
+                "--name", workspace_name(run, item), str(path))
+        add_ms = (monotonic() - adding) * 1000
+    inspect_worker(state, run, item, fence)
+    if g.head(path) != item["base_sha"]:
+        raise BbxError("worktree", "STEP_HEAD_CONFLICT", str(path))
     return {"cold_init_ms": cold_ms, "workspace_add_ms": add_ms, "lock_wait_ms": lock_ms,
             "worker_ready_ms": (monotonic() - started) * 1000}
 
@@ -175,10 +190,10 @@ def _workspace_names(graph):
 def forget(state, run, item, fence):
     graph = _graph(state, run)
     name = workspace_name(run, item)
-    with state.policy_lock():
-        _check_store(graph, fence)
-        if name in _workspace_names(graph):
-            _mutate(graph, _journal(state, run), "--ignore-working-copy", "workspace", "forget", name)
+    # Rebuild and collection both hold the slice transaction.
+    _check_store(graph, fence)
+    if name in _workspace_names(graph):
+        _mutate(graph, _journal(state, run), "--ignore-working-copy", "workspace", "forget", name)
 
 
 def rebuild(repo, state, run, item, pending, fence):
@@ -197,7 +212,7 @@ def rebuild(repo, state, run, item, pending, fence):
         forget(state, run, item, fence)
     replacement = {**item, "generation": item["generation"] + 1,
                    "base_sha": pending.get("target_tip", item["base_sha"])}
-    timings = create_worker(repo, state, run, replacement, fence)
+    timings = create_worker(repo, state, run, replacement, fence, rebuilding=True)
     return {"generation": replacement["generation"], "workspace_timing": timings}
 
 

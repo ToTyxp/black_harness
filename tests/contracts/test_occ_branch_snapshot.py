@@ -6,10 +6,10 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _jj_backend, _delivery, _git
+from boxes.worktree_occ import _delivery, _git, _jj_backend
 from boxes.worktree_occ._state import State, file_lock
 from contracts.worktree_contract import BranchContract
-from tests.contracts._occ_test_base import OccTestBase, command
+from tests.contracts._occ_test_base import OccTestBase, command, complete
 from vocab import BbxError
 
 
@@ -50,7 +50,6 @@ class OccBranchSnapshotExam(OccTestBase):
             self.assertEqual(command(checkout, "diff", "refs/heads/main...HEAD").stdout, expected)
 
     def test_branch_snapshot_lock_order_and_policy_reentrancy(self):
-        engine = WorktreeOccEngine(self.edit_worker)
         state = self.repo_state
         with state.policy_lock():
             with patch("boxes.worktree_occ._state.file_lock", side_effect=AssertionError("second flock")):
@@ -62,7 +61,7 @@ class OccBranchSnapshotExam(OccTestBase):
 
         stack = []
         acquisitions = set()
-        ranks = {"slice_lock": 0, "run_lock": 1, "policy_lock": 2}
+        ranks = {"policy_lock": 0, "run_lock": 1, "slice_lock": 2}
 
         def trace(name):
             original = getattr(State, name)
@@ -80,29 +79,108 @@ class OccBranchSnapshotExam(OccTestBase):
                     stack.pop()
             return traced
 
-        create_worker = _jj_backend.create_worker
+        create_workspace = _jj_backend._create_workspace
 
-        def clone_without_policy(*args, **kwargs):
-            self.assertEqual(stack, ["slice_lock"])
-            return create_worker(*args, **kwargs)
+        def create_locked(*args, **kwargs):
+            self.assertEqual(stack, ["policy_lock", "run_lock", "slice_lock"])
+            return create_workspace(*args, **kwargs)
 
+        def assert_unlocked():
+            self.assertEqual(stack, [])
+            self.assert_execution_unlocked(state, "one")
+
+        def worker(request):
+            assert_unlocked()
+            request.confirm_start(request.budget.attempt_id)
+            assert_unlocked()
+            with self.assertRaises(BbxError) as busy:
+                engine.run_slice(self.repo, "batch", "one", continue_turn=True)
+            self.assertEqual(busy.exception.code, "SLICE_LOCK_BUSY")
+            return self.edit_worker(request)
+
+        def verify(*args):
+            assert_unlocked()
+            return self.verify_output(*args)
+
+        engine = WorktreeOccEngine(worker)
+        contract = BranchContract(goal="Deliver", gate="test -f base.txt", max_parallel=1)
+        engine.branch_configure(self.repo, "delivery", contract)
         with (patch.object(State, "policy_lock", trace("policy_lock")),
               patch.object(State, "run_lock", trace("run_lock")),
               patch.object(State, "slice_lock", trace("slice_lock")),
-              patch.object(_jj_backend, "create_worker", side_effect=clone_without_policy)):
+              patch.object(_jj_backend, "_create_workspace", side_effect=create_locked),
+              self.verifier(side_effect=verify) as checks):
             self.init(engine, "one")
-            self.assertIn(("run_lock", "policy_lock"), acquisitions)
-            self.run_and_stage(engine, "one")
+            self.assertIn(("policy_lock", "run_lock"), acquisitions)
             acquisitions.clear()
-            with state.slice_lock("batch", "one"):
-                self.assertTrue(engine.land_batch(self.repo, "batch")["advanced"])
-            self.assertIn(("slice_lock", "run_lock", "policy_lock"), acquisitions)
+            engine.update_spec(self.repo, "batch", "one", patch={"intent": "Edit one"})
+            engine.recast_slice(self.repo, "batch", "one")
+            self.assertTrue(engine.run_slice(self.repo, "batch", "one")["ok"])
+            self.assertTrue(engine.reverify_slice(self.repo, "batch", "one", auto_stage=True)["staged"])
+            self.assertEqual(checks.call_count, 2)
+            self.assertIn(("policy_lock", "run_lock", "slice_lock"), acquisitions)
+            acquisitions.clear()
+            self.assertTrue(engine.land_batch(self.repo, "batch")["advanced"])
+            self.assertIn(("policy_lock", "run_lock"), acquisitions)
 
             with engine.open_branch_review(self.repo, "delivery") as review:
+                assert_unlocked()
                 acquisitions.clear()
                 engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
-                                            agy_session_dir=str(self.root))
+                                            agy_session_dir=str(self.root), frozen_objective_reviewed=True)
             self.assertEqual(acquisitions, {("policy_lock",)})
+
+            engine.merge_main(self.repo, "delivery", review.head_sha)
+            self.assertIn(("policy_lock", "run_lock"), acquisitions)
+            acquisitions.clear()
+            engine.gc(self.repo, apply=True)
+            self.assertIn(("policy_lock", "run_lock", "slice_lock"), acquisitions)
+
+    def assert_execution_unlocked(self, state, *sids):
+        paths = [state.root / ".policy.lock", state.subdir("runs") / "batch.lock"]
+        paths.extend(state.subdir("slices") / f"batch__{sid}.lock" for sid in sids)
+        paths.extend(state.subdir("slots").glob("*"))
+        for path in paths:
+            with file_lock(path, blocking=False):
+                pass
+
+    def test_failed_start_write_does_not_keep_slice_or_parallel_slot_busy(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        engine.branch_configure(self.repo, "delivery", BranchContract(max_parallel=1))
+        self.init(engine, "one")
+        save_run = State.save_run
+
+        def fail_after_replace(state, run):
+            save_run(state, run)
+            if run["slices"]["one"]["rounds"][-1].get("owner_pid"):
+                raise OSError("directory sync failed")
+
+        with patch.object(State, "save_run", fail_after_replace), self.assertRaises(OSError):
+            engine.run_slice(self.repo, "batch", "one")
+        result = engine.run_slice(self.repo, "batch", "one", continue_turn=True, expect_round=1)
+        self.assertTrue(result["ok"], result)
+
+    def test_shared_verify_releases_locks_and_preserves_concurrent_run_updates(self):
+        def worker(request):
+            self.write_content(request, "src/shared.txt", b"shared\n")
+            return complete(request, "src/shared.txt")
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "left", "right", "later")
+        self.run_and_stage(engine, "left")
+        self.run_and_stage(engine, "right")
+        state = self.repo_state
+
+        def verify(*args):
+            self.assert_execution_unlocked(state, "left", "right", "later")
+            engine.update_spec(self.repo, "batch", "later", patch={"intent": "Concurrent edit"})
+            return self.verify_output(*args)
+
+        with self.verifier(side_effect=verify):
+            landed = engine.land_batch(self.repo, "batch", handoff=True)
+        self.assertEqual(landed["shared_paths_merged"], ["src/shared.txt"])
+        self.assertEqual(landed["pending_slices"], ["later"])
+        self.assertEqual(state.run("batch")["slices"]["later"]["spec"]["intent"], "Concurrent edit")
 
     def test_contract_upsert_rechecks_old_staged_slice_at_publication(self):
         engine = WorktreeOccEngine(self.edit_worker)

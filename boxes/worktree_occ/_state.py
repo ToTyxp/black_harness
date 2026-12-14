@@ -127,6 +127,11 @@ class State:
         path = self.subdir(SLICE_LOCKS_SUBDIR, create=True) / f"{run_id}__{slice_id}.lock"
         return file_lock(path, blocking=blocking)
 
+    @contextmanager
+    def slice_transaction(self, run_id, slice_id, *, blocking=False):
+        with self.policy_lock(), self.run_lock(run_id), self.slice_lock(run_id, slice_id, blocking=blocking):
+            yield
+
     def run(self, run_id, *, required=True):
         result = read_json(self.subdir(RUN_LOCKS_SUBDIR) / f"{run_id}.json")
         if result is not None and result.get("run_id") != run_id:
