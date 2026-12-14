@@ -15,6 +15,7 @@ from contracts.ledger_contract import (
     LedgerStatsSummary,
     VALID_ACTIONS,
     VALID_COMPONENTS,
+    VALID_PROVIDERS,
 )
 from vocab import BbxError, EventId
 
@@ -99,6 +100,8 @@ class FactLedger:
                     "raw_diag": event.raw_diag,
                 },
             }
+            if provider := enum_value(event.provider, VALID_PROVIDERS, ""):
+                record["provider"] = provider
             if event.preflight_event_id:
                 record["preflight_event_id"] = event.preflight_event_id
             if key is not None:

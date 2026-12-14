@@ -4,7 +4,7 @@ from collections.abc import Mapping
 import re
 from typing import Any
 
-from contracts.ledger_contract import VALID_ACTIONS, VALID_ANOMALY_TYPES, VALID_COMPONENTS
+from contracts.ledger_contract import VALID_ACTIONS, VALID_ANOMALY_TYPES, VALID_COMPONENTS, VALID_PROVIDERS
 from contracts.runner_contract import VALID_REASONING_EFFORTS, VALID_SERVICE_TIERS, VALID_TOOL_KINDS
 from vocab import COMMIT_OID_RE
 
@@ -87,8 +87,16 @@ def to_outbound_allowlist_record(event: Mapping[str, Any]) -> dict[str, Any]:
         "duration_ms": _integer(event.get("duration_ms"), 0),
         "anomaly_type": anomaly_code(event.get("anomaly_type"), event.get("is_anomaly")),
     }
+    if provider := enum_value(event.get("provider"), VALID_PROVIDERS, ""):
+        record["provider"] = provider
     if isinstance(metrics := event.get("metrics"), Mapping):
-        record["metrics"] = _probe_metrics(metrics)
+        projected = _probe_metrics(metrics)
+        if provider == "agy" and record["action"] == "agy_response":
+            projected.update(_counters(metrics, ("reasoning_tokens", "response_duration_ms")))
+            for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens", "response_duration_ms"):
+                if key in metrics and metrics[key] is None:
+                    projected[key] = None
+        record["metrics"] = projected
     exit_code = event.get("exit_code")
     if (
         isinstance(merge := event.get("merge_telemetry"), Mapping)
