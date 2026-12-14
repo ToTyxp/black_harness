@@ -27,7 +27,6 @@ PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?)?")
 SHELLS = frozenset({"sh", "bash", "zsh"})
 SHELL_EVAL = re.compile(r"-[eluvx]*c")
 WRAPPERS = frozenset({"env", "command", "exec", "time", "nohup"})
-_GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"})
 
 
 @dataclass(frozen=True)
@@ -125,19 +124,6 @@ def visible_execution(segment: ShellCommand) -> tuple[tuple[str, ...], tuple[str
             while words and _ASSIGNMENT.match(words[0]):
                 words = words[1:]
     return words, tuple(directories)
-
-
-def git_invocation(args: tuple[str, ...]) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
-    """Separate Git global options from its operation and arguments."""
-    options = []
-    words = iter(args)
-    for word in words:
-        if not word.startswith("-"):
-            return word, tuple(words), tuple(options)
-        options.append(word)
-        if word in _GIT_VALUE_OPTIONS:
-            options.append(next(words, ""))
-    return "", (), tuple(options)
 
 
 def path_candidates(word: str, cwd: str, home: Path) -> set[str]:
