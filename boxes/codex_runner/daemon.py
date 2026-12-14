@@ -63,8 +63,8 @@ class TurnConnection:
         except (OSError, ValueError):
             return approval_payload(method, params), False
 
-    async def confirm_start(self, attempt_id: str) -> None:
-        await self.send({"started_attempt_id": attempt_id})
+    async def confirm_start(self, attempt_id: str, binding: PoolBinding | None) -> None:
+        await self.send({"started_attempt_id": attempt_id, "pool_binding": asdict(binding) if binding else None})
 
     async def reserve_attempt(self, previous: str) -> str | None:
         result, _ = await self._ask({"reserve_attempt": previous})

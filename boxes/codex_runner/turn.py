@@ -67,7 +67,7 @@ class Turn:
         tier_candidates: tuple[str, ...] = DEFAULT_SERVICE_TIER_PREFERENCE,
         model_key: str = "",
         reserve_attempt: Callable[[str], Awaitable[str | None]] | None = None,
-        confirm_start: Callable[[str], Awaitable[None]] | None = None,
+        confirm_start: Callable[[str, PoolBinding | None], Awaitable[None]] | None = None,
         record_unsupported_tier: Callable[[str, str], None] | None = None,
     ) -> None:
         self.rpc = rpc
@@ -188,7 +188,8 @@ class Turn:
             self.started_attempt_ids.append(self.attempt_id)
             self.start_unknown = False
             if self.confirm_start:
-                await self.confirm_start(self.attempt_id)
+                binding = self.binding() if self.request.get("lease_id") else None
+                await self.confirm_start(self.attempt_id, binding)
             self._check_settings(response)
             if isinstance(response.get("turn"), dict):
                 self._check_settings(response["turn"])

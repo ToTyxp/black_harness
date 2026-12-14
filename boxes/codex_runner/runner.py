@@ -239,6 +239,17 @@ class CodexRunner:
                         raise ValueError("Invalid start confirmation")
                     starts.confirmed.append(attempt_id)
                     starts.pending = None
+                    if req.lease_id is not None:
+                        raw = message["pool_binding"]
+                        if (not isinstance(raw, dict) or not valid_lease(raw.get("lease_id"), raw.get("generation"))
+                                or (raw["lease_id"], raw["generation"]) != (req.lease_id, req.generation)):
+                            raise ValueError("Mismatched lease in start confirmation")
+                        binding = PoolBinding(**raw)
+                        if not all(isinstance(value, str) and value.strip() for value in (
+                                binding.pool_instance_id, binding.thread_id, binding.turn_id)):
+                            raise ValueError("Invalid pool binding")
+                        if req.on_pool_binding:
+                            req.on_pool_binding(binding)
                     if req.confirm_start:
                         req.confirm_start(attempt_id)
                     continue

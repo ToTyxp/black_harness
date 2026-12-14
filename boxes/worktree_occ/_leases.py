@@ -171,7 +171,7 @@ class LeaseKernel:
         with state.slice_transaction(run_id, sid):
             run, item, row = _load(state, run_id, sid, binding.lease_id)
             if (leases.projected(row).state != "ACTIVE" or row["generation"] != binding.generation
-                    or not binding.pool_instance_id):
+                    or type(binding.generation) is not int or not binding.pool_instance_id):
                 raise BbxError("lease", "LEASE_MISMATCH", sid)
             leases.bind(row, binding.pool_instance_id, binding.thread_id, binding.turn_id)
             state.save_run(run)

@@ -189,6 +189,8 @@ class TurnRequest:
     # requires the durable owner to exchange the previous ID for a fresh reservation.
     reserve_attempt: Optional[Callable[[str], str]] = None
     confirm_start: Optional[Callable[[str], None]] = None
+    # A leased start publishes its stop identity before confirming the budget charge.
+    on_pool_binding: Optional[Callable[[PoolBinding], None]] = None
 
 
 @dataclass(frozen=True)

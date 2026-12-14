@@ -41,7 +41,7 @@ class WorktreeOccEngine(LeaseKernel):
         self, worker_turn: WorkerTurnCallable, git_fence: Optional[GitFenceCallable] = None,
         hooks_dir: Optional[Path] = None, *, worker_events: WorkerEvents | None = None,
     ):
-        self._rounds = SliceRounds(worker_turn, git_fence, worker_events)
+        self._rounds = SliceRounds(worker_turn, git_fence, worker_events, self.bind_lease)
         self._fence = git_fence
 
     check_budget = staticmethod(_budget.check_budget)

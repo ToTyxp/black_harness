@@ -154,7 +154,8 @@ def _export_patch(repo, wt, pending):
 
 
 class SliceRounds:
-    def __init__(self, worker_turn, fence, worker_events):
+    def __init__(self, worker_turn, fence, worker_events, bind_lease):
+        self.bind_lease = bind_lease
         self.worker_events = worker_events
         self.worker_turn = worker_turn
         self.fence = fence
@@ -304,7 +305,10 @@ class SliceRounds:
                 or previous.get("owner_pid") != attempt.get("owner_pid")):
             raise BbxError("round", "ROUND_CONFLICT", sid)
         if attempt.get("lease_id") and attempt.get("owner_pid"):
-            leases.require_owner(run, item, attempt["lease_id"])
+            row = leases.require_owner(run, item, attempt["lease_id"])
+            # A new tier reservation supersedes the preceding turn's stop proof.
+            if len(attempt.get("attempt_states", {})) > len(previous.get("attempt_states", {})) > 0:
+                row["turn_id"] = None
             if finished:
                 leases.finish(item, attempt)
         _budget.update_usage(item, attempt)
@@ -460,6 +464,12 @@ class SliceRounds:
             with state.slice_transaction(run["run_id"], item["slice_id"]):
                 self._save(state, run["run_id"], item["slice_id"], attempt, finished=False)
 
+        def bind(binding):
+            if (binding.lease_id != attempt["lease_id"] or binding.generation != attempt["generation"]
+                    or not binding.thread_id or not binding.turn_id):
+                raise BbxError("lease", "LEASE_MISMATCH", item["slice_id"])
+            self.bind_lease(repo, binding)
+
         quota = _budget.WorkerBudget(repo, attempt, save, self.worker_events)
         budget = quota.budget
         try:
@@ -472,7 +482,7 @@ class SliceRounds:
                 instructions=WORKER_HARNESS_INSTRUCTIONS, output_schema=WORKER_RECEIPT_SCHEMA,
                 session_id=attempt["session_id"], budget=budget, timeout_sec=DEFAULT_TURN_TIMEOUT_SEC,
                 lease_id=attempt["lease_id"], generation=attempt["generation"],
-                reserve_attempt=quota.reserve_attempt, confirm_start=quota.confirm_start,
+                reserve_attempt=quota.reserve_attempt, confirm_start=quota.confirm_start, on_pool_binding=bind,
             )
             before = set(candidate.draft_entries(wt, attempt["base_sha"])) if track_progress else None
             quota.reserve_attempt()

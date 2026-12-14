@@ -362,6 +362,34 @@ class RunnerTimeoutSalvageTests(LiveRunnerTestBase, OccTestBase):
         super().setUp()
         OccTestBase.setUp(self)
 
+    def test_host_lost_after_start_can_abort_after_pool_detach(self) -> None:
+        self.write_fake_binary(SalvageFakeCodex, str(self.log_path), "ack")
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.path)}))
+
+        def worker(request):
+            def crash(attempt_id):
+                request.confirm_start(attempt_id)
+                raise KeyboardInterrupt
+
+            return self.runner.run_turn(replace(request, confirm_start=crash))
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "worker")
+        with self.assertRaises(KeyboardInterrupt):
+            engine.run_slice(self.repo, "batch", "worker")
+        self.wait_idle()
+        self.assertFalse(self.runner.read_pool_live_status().live_turns)
+        lease, = engine.open_leases(self.repo, "delivery")
+        self.assertEqual((lease.state, lease.thread_id, lease.turn_id), ("UNKNOWN", "worker-session", "r1"))
+        self.assertTrue(lease.pool_instance_id)
+
+        def verify(binding):
+            return self.runner.interrupt_turn(**{key: binding[key] for key in (
+                "pool_instance_id", "thread_id", "turn_id", "lease_id", "generation")})
+
+        result = engine.abort_lease(self.repo, branch="delivery", lease_id=lease.lease_id, confirm_stopped=verify)
+        self.assertEqual(result["state"], "ABORTED", result)
+
     def test_acknowledged_interrupt_allows_immediate_continuation_on_same_app_server(self) -> None:
         self.check_timeout_salvage("ack")
 

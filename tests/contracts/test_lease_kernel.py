@@ -364,9 +364,33 @@ class LeaseKernelExam(OccTestBase):
                 self.assertEqual(self.abort(lease.lease_id, lambda _: StopConfirmation(True))["state"], "ABORTED")
                 self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
 
+    def test_tier_retry_binds_only_the_new_turn_before_host_loss(self):
+        def worker(request):
+            first = PoolBinding("pool", "thread", "first", request.lease_id, request.generation)
+            request.on_pool_binding(first)
+            request.confirm_start(request.budget.attempt_id)
+            second = request.reserve_attempt(request.budget.attempt_id)
+            request.on_pool_binding(replace(first, turn_id="second"))
+            request.confirm_start(second)
+            raise KeyboardInterrupt
+
+        self.engine = WorktreeOccEngine(worker)
+        ticket, = self.engine.submit(self.repo, branch="delivery", request_id="retry",
+                                     slices=[spec("one")], max_attempts=2)["tickets"]
+        key = ticket["lease_id"]
+        with self.assertRaises(KeyboardInterrupt):
+            self.job(key)
+        lease, = self.engine.open_leases(self.repo, "delivery")
+        self.assertEqual((lease.state, lease.turn_id), ("UNKNOWN", "second"))
+        stale = StopConfirmation(True, "stopped", "pool", "thread", "first")
+        self.assertFalse(self.abort(key, lambda _: stale)["ok"])
+        self.assertTrue(self.abort(key, lambda _: replace(stale, turn_id="second"))["ok"])
+
     def test_disconnect_after_confirmed_start_keeps_both_kinds_of_lease(self):
         def disconnected(request):
             attempt = request.budget.attempt_id
+            binding = PoolBinding("pool", "thread", "turn", request.lease_id, request.generation)
+            request.on_pool_binding(binding)
             request.confirm_start(attempt)
             return TurnResult(False, 75, reason="pool_unavailable", started_attempt_ids=(attempt,),
                               start_unknown=False)
@@ -386,7 +410,10 @@ class LeaseKernelExam(OccTestBase):
                 self.check_error("SCOPE_CONFLICT", self.submit, "conflict", spec("other"))
                 self.check_error("LEASE_REQUIRED", self.engine.run_slice, self.repo, lease.run_id, mode)
                 self.assertFalse(self.abort(lease.lease_id, lambda _: StopConfirmation(False))["ok"])
-                self.assertEqual(self.abort(lease.lease_id, lambda _: StopConfirmation(True))["state"], "ABORTED")
+                self.assertEqual((lease.pool_instance_id, lease.thread_id, lease.turn_id), ("pool", "thread", "turn"))
+                self.assertFalse(self.abort(lease.lease_id, lambda _: StopConfirmation(True))["ok"])
+                proof = StopConfirmation(True, "stopped", "pool", "thread", "turn")
+                self.assertEqual(self.abort(lease.lease_id, lambda _: proof)["state"], "ABORTED")
                 self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
 
     def test_observer_projects_real_wal_until_terminal_exit(self):
