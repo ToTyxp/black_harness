@@ -76,7 +76,7 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         slices = [{"slice_id": "one", **flat}, {"slice_id": "two", "spec": nested}]
         slices_file.write_text(json.dumps(slices), encoding="utf-8")
 
-        def worker(request: TurnRequest) -> TurnResult:
+        def worker(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
             return self._deliver_file(request, json.loads(request.prompt)["slice_id"] + ".txt", "delivered\n")
 
         with patch.object(self.runtime.runner, "run_turn", side_effect=worker):
@@ -143,7 +143,7 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
             "scope": {"allowed": ["src/**"]}, "verify_cmd": "grep -qx 'delivered src/file.txt' src/file.txt",
         }]
 
-        def worker(request: TurnRequest) -> TurnResult:
+        def worker(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
             first = json.loads(request.prompt)["round_id"] == "r1"
             content = "unverified\n" if first else "delivered src/file.txt\n"
             return self._deliver_file(request, "src/file.txt", content, session_id="first" if first else "fresh")
@@ -175,10 +175,10 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         contract = BranchContract(goal="Frozen branch goal")
         branch = "feat/replay"
         rt.occ.branch_configure(repo, branch, contract)
-        for request_id, intent in (("with-intent", ("--intent", "Deliver ready.txt")), ("goal-only", ())):
-            args = ("submit", str(repo), "--request-id", request_id, "--verify-cmd", "test -s ready.txt", *intent)
+        for expected_id, intent in (("with-intent", ("--intent", "Deliver ready.txt")), ("goal-only", ())):
+            args = ("submit", str(repo), "--request-id", expected_id, "--verify-cmd", "test -s ready.txt", *intent)
             original = (*args, "--branch", branch, "--allow", "ready.txt")
-            with self.subTest(request_id=request_id), patch("assembly.bbx_cli.launch_jobs"):
+            with self.subTest(request_id=expected_id), patch("assembly.bbx_cli.launch_jobs"):
                 submitted = self._local_bbx(rt, *original)
                 for target, allowed in (("feat/other", "ready.txt"), (branch, "other.txt")):
                     conflict = self._local_bbx(rt, *args, "--branch", target, "--allow", allowed, expected_code=1)
@@ -189,7 +189,8 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
                 run = rt.occ.status(repo, replay["run_id"])["run"]
                 self.assertEqual(run["goal"], contract.goal)
 
-                def worker(request):
+                def worker(request, *, request_id):
+                    self.assertEqual(request_id, expected_id)
                     return self._deliver_file(request, "ready.txt", request_id)
 
                 with patch.object(rt.runner, "run_turn", side_effect=worker):
@@ -206,7 +207,7 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         child = rt.occ.resolve_child_worktree(repo, branch).child_wt
         dirty = child / "untracked.txt"
 
-        def worker(request: TurnRequest) -> TurnResult:
+        def worker(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
             return self._deliver_file(request, "ready.txt", "delivered\n")
 
         with patch.object(rt.runner, "run_turn", side_effect=worker) as run, patch("assembly.bbx_cli.launch_jobs"):

@@ -173,7 +173,7 @@ class BudgetLedgerTests(RuntimeTestBase):
         submit_args = self.branch(2)
         evidence = []
 
-        def interrupt(req):
+        def interrupt(req, *, request_id=None):
             first = req.budget.attempt_id
             req.confirm_start(first)
             second = req.reserve_attempt(first)
@@ -202,14 +202,14 @@ class BudgetLedgerTests(RuntimeTestBase):
         run_turn = self.runtime.runner.run_turn
         peers = []
 
-        def competing_dispatch(req):
+        def competing_dispatch(req, *, request_id=None):
             child = subprocess.run(
                 [sys.executable, "-B", "-m", "assembly.bbx_cli", "submit", *submit_args, "--request-id", "peer",
                  "--allow", "result.txt", "--intent", "SLICE_TARGET=result.txt", "--run-id", "peer"],
                 capture_output=True, text=True, timeout=8,
             )
             peers.append(child)
-            return run_turn(req)
+            return run_turn(req, request_id=request_id)
 
         with patch.object(self.runtime.runner, "run_turn", side_effect=competing_dispatch):
             result = self.failed_job(submit_args, "--intent", "SLICE_TARGET=result.txt")
@@ -328,7 +328,7 @@ class BudgetLedgerTests(RuntimeTestBase):
 
         grants = []
 
-        def start_first(req):
+        def start_first(req, *, request_id=None):
             req.confirm_start(req.budget.attempt_id)
             grants.append(req.reserve_attempt(req.budget.attempt_id))
             return TurnResult(True, 0, worker_state="blocked")

@@ -32,7 +32,7 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         gate = "test -s done.txt"
         self._local_bbx(rt, "branch", *args, "--goal", "Deliver done.txt", "--gate", gate)
 
-        def worker(request: TurnRequest) -> TurnResult:
+        def worker(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
             cwd = Path(request.cwd)
             (cwd / "done.txt").write_text("delivered\n", encoding="utf-8")
             return complete(request, "done.txt")

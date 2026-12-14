@@ -50,7 +50,7 @@ class OccScenarios(RuntimeTestBase):
         })
         drafts = []
 
-        def worker(request: TurnRequest) -> TurnResult:
+        def worker(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
             draft = Path(request.cwd)
             drafts.append(draft)
             prompt = json.loads(request.prompt)
@@ -113,7 +113,7 @@ class OccScenarios(RuntimeTestBase):
         )["run"]
         draft = Path(run["slices"]["s1"]["wt_real"]) / "src"
 
-        def worker(request: TurnRequest) -> TurnResult:
+        def worker(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
             self.assertEqual(Path(request.cwd) / "src", draft)
             for path in ("edit", "new", "debug_junk.py", "protected"):
                 (draft / path).write_text(f"draft {path}\n")
@@ -146,7 +146,7 @@ class OccScenarios(RuntimeTestBase):
         base = self.init_repo(self.repo, {"src/protected": "frozen\n"})
         protected = DeliverableItem("src/protected", "modify")
 
-        def worker(request: TurnRequest) -> TurnResult:
+        def worker(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
             (Path(request.cwd) / "src/new").write_text("draft\n")
             (Path(request.cwd) / protected.path).write_text("draft\n")
             return TurnResult(True, 0, worker_state=state, deliverables=manifest)

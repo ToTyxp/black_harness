@@ -56,7 +56,7 @@ class JobHostTests(RuntimeTestBase):
                 self.assertEqual(call.kwargs[stream], subprocess.DEVNULL)
             self.assertEqual(call.kwargs["env"]["BBX_CONFIG_DIR"], str(self.cfg_dir))
             self.assertEqual(call.kwargs["env"]["BBX_LOG_DIR"], str(self.log_dir))
-        self.occ.work.assert_not_called()
+        self.assertFalse(hasattr(self.occ, "work"))
         self.occ.wait_any.assert_not_called()
 
     def test_single_submit_requires_explicit_write_scope_before_registration(self):

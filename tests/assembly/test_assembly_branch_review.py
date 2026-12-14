@@ -69,7 +69,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
         seen = []
         prompts = _assembly_test_base.REPO_ROOT / "boxes/conductor/prompts"
 
-        def turn(request: TurnRequest) -> TurnResult:
+        def turn(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
             envelope = json.loads(request.prompt, object_pairs_hook=self._json_object)
             seen.append(envelope)
             self.assertEqual(envelope["plan"], str(plan))
@@ -137,7 +137,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
         envelopes = []
         workers_ready = Barrier(len(slices))
 
-        def turn(request: TurnRequest) -> TurnResult:
+        def turn(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
             envelope = json.loads(request.prompt)
             envelopes.append(envelope)
             self.assertEqual(envelope["goal"], goal)
@@ -196,7 +196,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
         args = (str(repo), "--branch", "feat/standalone")
         gate = "test -s standalone.txt"
 
-        def worker(request: TurnRequest) -> TurnResult:
+        def worker(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
             cwd = Path(request.cwd)
             (cwd / "standalone.txt").write_text("delivered\n", encoding="utf-8")
             return complete(request, "standalone.txt")

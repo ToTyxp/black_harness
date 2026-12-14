@@ -41,7 +41,7 @@ class AssemblyBranchProtectionTests(_assembly_test_base.RuntimeTestBase):
                 for sid, name in paths
             ])
 
-        def worker(request):
+        def worker(request, *, request_id=None):
             payload = json.loads(request.prompt)
             filename, = payload["scope"]["allowed"]
             cwd = Path(request.cwd)

@@ -40,7 +40,7 @@ class AssemblyBranchDeliveryTests(_assembly_test_base.RuntimeTestBase):
         self.assertEqual(branch["contract"]["plan"], str(plan))
         payloads = []
 
-        def turn(request: TurnRequest) -> TurnResult:
+        def turn(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
             envelope = json.loads(request.prompt)
             cwd = Path(request.cwd)
             payloads.append(envelope)
@@ -165,7 +165,7 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
 
         workers_ready = Barrier(2)
 
-        def deliver(request: TurnRequest) -> TurnResult:
+        def deliver(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
             prompt = json.loads(request.prompt)
             [filename] = prompt["scope"]["allowed"]
             cwd = Path(request.cwd)
