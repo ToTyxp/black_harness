@@ -28,8 +28,21 @@ class AsyncScenarios(AssemblyTestBase):
         self.release = self.tmp / "release"
 
     def tearDown(self):
-        self.release.touch()
-        super().tearDown()
+        # Detached hosts can still persist their final state after the pool drains.
+        try:
+            hosts = {row.job_pid for row in self.leases() if row.turn_id and row.job_pid}
+        finally:
+            self.release.touch()
+            super().tearDown()
+        self.until(lambda: all(self.host_exited(pid) for pid in hosts))
+
+    @staticmethod
+    def host_exited(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
 
     def bridge(self):
         return mcp_session(self.bbx_bin.with_name("bbx-mcp"), self._env())
