@@ -148,6 +148,7 @@ class RoutingTests(unittest.TestCase):
             ("vocab/example.py",),
             ("assembly/container.py",),
             ("scripts/checks/docs_history.py",),
+            ("scripts/checks/check_model_policy.py",),
             ("scripts/checks/baselines/example.baseline.json",),
             ("doc-budgets.json",),
             ("tests/contracts/test_new.py",),
@@ -165,6 +166,7 @@ class RoutingTests(unittest.TestCase):
     def test_release_inputs_override_core_routing(self):
         self.write("doc-budgets.json")
         for path in (
+            "model-policy.json", "contracts/model_policy.py",
             "assembly/build_release.py", "assembly/bbx_mcp.py", "assembly/runtime_hook.py",
             "assembly/bbx_cli.py", "boxes/conductor/plugin.json", "boxes/conductor/rules/WORKFLOWS.md",
             "boxes/security_guard/defaults.py", "scripts/publish-release.sh", "repo-layout.json",

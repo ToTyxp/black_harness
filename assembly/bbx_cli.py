@@ -30,6 +30,7 @@ from contracts.cli_contract import (
     CLI_CONTRACT_VERSION, build_bbx_parser, decode_bbx_namespace, extract_mcp_verify_cmds, validate_bbx_decoded_options,
 )
 from contracts.ledger_contract import FactEventInput
+from contracts.model_policy import RoleTurnPolicy, resolve_role_turn_policy
 from contracts.runner_contract import TurnRequest
 from contracts.worktree_contract import (
     BranchContract, DEFAULT_BATCH_MAX_ATTEMPTS, DEFAULT_SLICE_MAX_ATTEMPTS,
@@ -374,7 +375,15 @@ def _handle_work(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
     return res, exit_code
 
 
+def _turn_policy(role: str, args: Namespace) -> RoleTurnPolicy:
+    try:
+        return resolve_role_turn_policy(role, model=args.model, effort=args.effort)
+    except ValueError as exc:
+        raise BbxError("cli", "INVALID_ARGUMENTS", str(exc), exit_code=2) from exc
+
+
 def _handle_review(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
+    policy = _turn_policy("review", args)
     operands = {
         "repo": str(args.repo), "out": args.out, "plan": args.plan, "prior_review": args.prior_review,
     }
@@ -474,8 +483,8 @@ def _handle_review(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
             raise BbxError("review", "INVALID_SCHEMA", "The bundled review schema must contain a JSON object.")
         turn = rt.runner.run_turn(TurnRequest(
             cwd=str(review.sandbox_cwd), repo=str(review.child_wt),
-            prompt=json.dumps(prompt, ensure_ascii=False, indent=2), sandbox="cow", model=args.model,
-            effort=args.effort, multi_agent=args.multi_agent,
+            prompt=json.dumps(prompt, ensure_ascii=False, indent=2), sandbox="cow", model=policy.model,
+            effort=policy.effort, multi_agent=args.multi_agent,
             instructions=_prepend_agy_session_guidance(instructions, session), output_schema=schema,
         ))
         # Keep evidence only when the plan bytes agree on both sides of the model turn.
@@ -639,6 +648,7 @@ def _handle_merge_branch(rt: RuntimeContainer, args: Namespace) -> tuple[dict[st
 
 
 def _handle_exec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
+    policy = _turn_policy("exec", args)
     _check_host_paths(rt, "exec", {
         "repo": str(args.repo), "prompt": args.prompt, "instructions": args.instructions,
         "schema": args.schema, "out": args.out,
@@ -676,8 +686,8 @@ def _handle_exec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
                 repo=str(args.repo),
                 prompt=prompt_text,
                 sandbox=sandbox_mode,
-                model=args.model,
-                effort=args.effort,
+                model=policy.model,
+                effort=policy.effort,
                 instructions=instructions_text,
                 output_schema=schema_obj,
                 session_id=args.session,

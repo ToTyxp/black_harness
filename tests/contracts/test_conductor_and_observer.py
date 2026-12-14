@@ -20,6 +20,8 @@ from contracts.cli_contract import (
     parse_bbx_subcommand_args,
     validate_bbx_subcommand_options,
 )
+from contracts.model_policy import resolve_role_turn_policy
+from scripts.checks.check_model_policy import check_plan_audit_models
 from tests.assembly.fixtures import git, init_repo
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -53,6 +55,26 @@ class ConductorTests(unittest.TestCase):
             self.assertNotIn(key, result, f"Duplicate JSON field: {key}")
             result[key] = value
         return result
+
+    def test_plan_audit_model_drift_in_each_example(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill = root / "skills/bbx-plan-max/SKILL.md"
+            rules = root / "rules/WORKFLOWS.md"
+            for path in (skill, rules):
+                path.parent.mkdir(parents=True)
+                shutil.copyfile(CONDUCTOR / path.relative_to(root), path)
+            self.assertEqual(check_plan_audit_models(root), [])
+            model = resolve_role_turn_policy("plan_audit").model
+            self.assertIsNotNone(model)
+            for path in (skill, rules):
+                original = path.read_text(encoding="utf-8")
+                self.assertIn(model, original)
+                for match in re.finditer(re.escape(model), original):
+                    with self.subTest(path=path, offset=match.start()):
+                        path.write_text(original[:match.start()] + "other" + original[match.end():], encoding="utf-8")
+                        self.assertTrue(check_plan_audit_models(root))
+                path.write_text(original, encoding="utf-8")
 
     def test_declarative_plugin_has_current_assets_only(self):
         manifest = json.loads(self._read("plugin.json"))

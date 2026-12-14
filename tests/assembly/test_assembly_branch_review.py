@@ -40,6 +40,19 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
             result[key] = value
         return result
 
+    def test_exec_policy_defaults_overrides_and_invalid_model(self):
+        repo = self.tmp / "exec"
+        self.init_repo(repo)
+        args = ("exec", str(repo), "--prompt-text", "Inspect")
+        rt = self.runtime
+        with patch.object(rt.runner, "run_turn", return_value=TurnResult(True, 0)) as run:
+            self._local_bbx(rt, *args)
+            self._local_bbx(rt, *args, "--model", "custom", "--effort", "max")
+            denied = self._local_bbx(rt, *args, "--model", " ", expected_code=2)
+        self.assertEqual(denied["code"], "INVALID_ARGUMENTS")
+        requests = [call.args[0] for call in run.call_args_list]
+        self.assertEqual([(r.model, r.effort) for r in requests], [(None, None), ("custom", "max")])
+
     def test_worker_and_review_envelopes_reference_each_primary_source_once(self):
         repo = self.tmp / "envelope"
         session = self.home / ".gemini/antigravity/brain/example"
@@ -76,6 +89,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
                 return complete(request, "feature.txt")
 
             self.assertEqual(request.sandbox, "cow")
+            self.assertEqual(request.effort, "high")
             self.assertNotEqual(cwd, Path(request.repo))
             self.assertEqual(envelope.keys(), {
                 "branch", "head_sha", "base_ref", "base_sha", "main_base_sha", "diff_stat", "protect", "gate",
@@ -211,6 +225,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
 
         def turn(request: TurnRequest) -> TurnResult:
             envelope = json.loads(request.prompt)
+            self.assertEqual((request.model, request.effort), ("custom", "max"))
             self.assertEqual(envelope["plan"], str(plan))
             self.assertEqual(envelope["gate"], gate)
             self.assertEqual(envelope["protect"], ["README.md"])
@@ -219,7 +234,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
             return TurnResult(True, 0, raw_text='{"verdict":"PASS","intent_aligned":true}')
 
         with patch.object(rt.runner, "run_turn", side_effect=turn):
-            accepted = self._local_bbx(rt, *review_args, "--plan", str(plan))
+            accepted = self._local_bbx(rt, *review_args, "--plan", str(plan), "--model", "custom", "--effort", "max")
         self.assertEqual((accepted["round"], accepted["verdict"], accepted["out"]), (1, "PASS", str(export)))
         self.assertEqual(Path(accepted["out_path"]).read_bytes(), export.read_bytes())
 

@@ -26,6 +26,8 @@ RELEASE_SMOKE_MODULES = (
 )
 CORE_EXCLUDE_MODULES = RELEASE_SMOKE_MODULES
 RELEASE_INPUTS = {
+    "model-policy.json",
+    "contracts/model_policy.py",
     "assembly/build_release.py",
     "assembly/bbx_mcp.py",
     "assembly/runtime_hook.py",

@@ -118,6 +118,35 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         self.assertIn("Release preparation failed: Missing release file: bbx-runtime/mcp_config.json", pre_mcp.stderr)
         self.assertEqual(os.readlink(current), str(self.snap_a))
 
+    def test_release_requires_policy_in_pinned_source(self):
+        source = self.tmp / "source"
+        sha = self.init_repo(source, {"assembly/bbx_cli.py": ""})
+        (source / "model-policy.json").write_bytes((REPO_ROOT / "model-policy.json").read_bytes())
+        releases = self.tmp / "pinned"
+        with self.assertRaises(BbxError) as raised:
+            build_release_snapshot(source, releases, sha, from_git=True)
+        self.assertEqual(raised.exception.code, "MISSING_SOURCE_FILE")
+        self.assertIn("model-policy.json", raised.exception.message)
+        self.assertFalse((releases / sha).exists())
+
+    def test_snapshot_requires_its_own_valid_model_policy(self):
+        self._use_local_snapshot()
+        policy = self.snap_a / "bbx-runtime/model-policy.json"
+        self.assertEqual(policy.read_bytes(), (REPO_ROOT / policy.name).read_bytes())
+        self.assertFalse(policy.stat().st_mode & 0o222)
+        data = json.loads(policy.read_text(encoding="utf-8"))
+        data["roles"]["review"]["effort"] = "invalid"
+        policy.chmod(0o644)
+        policy.write_text(json.dumps(data), encoding="utf-8")
+        policy.chmod(0o444)
+        with self.assertRaisesRegex(ValueError, "Invalid review effort"):
+            validate_release_snapshot(self.snap_a)
+        policy.parent.chmod(0o755)
+        policy.unlink()
+        policy.parent.chmod(0o555)
+        with self.assertRaisesRegex(ValueError, "Missing release file: bbx-runtime/model-policy.json"):
+            build_release_snapshot(REPO_ROOT, self.releases_dir, self.sha_a)
+
     def test_release_build_is_idempotent(self) -> None:
         self._use_local_snapshot()
         # Reusing an existing snapshot preserves its files and permissions.

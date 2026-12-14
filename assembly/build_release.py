@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 from assembly._defaults import HOOK_TIMEOUT_SEC
 from boxes.security_guard import RELEASE_RULE_FILES
 from contracts.cli_contract import MCP_HOST_TIMEOUT_SEC
+from contracts.model_policy import MODEL_POLICY_PATH, load_model_policy
 from vocab import BbxError, parse_commit_oid
 
 BUNDLES = ("bbx-runtime", "bbx-conductor", "bbx-observer")
@@ -212,6 +213,10 @@ def build_release_snapshot(
                 (rt_dir / "mcp_config.json").write_text(
                     json.dumps(RUNTIME_MCP_CONFIG, indent=2) + "\n", encoding="utf-8"
                 )
+                policy = src_root / MODEL_POLICY_PATH.name
+                if policy.is_symlink() or not policy.is_file():
+                    raise BbxError("release", "MISSING_SOURCE_FILE", f"Expected regular {policy.name} in {oid}")
+                shutil.copyfile(policy, rt_dir / policy.name)
                 _copy_clean_tree(src_root / "vocab", rt_dir / "vocab")
                 _copy_clean_tree(src_root / "contracts", rt_dir / "contracts")
                 (rt_dir / "boxes" / "__init__.py").write_text('"""Exported runtime boxes."""\n', encoding="utf-8")
@@ -306,9 +311,11 @@ def validate_release_snapshot(release_dir: Path) -> None:
     if not rules_dir.is_dir() or {p.name for p in rules_dir.iterdir()} != expected_rules:
         raise ValueError(f"bbx-conductor/rules must contain exactly {sorted(expected_rules)}")
 
-    for relative in ("bbx-runtime/mcp_config.json", "bbx-runtime/assembly/bbx_mcp.py"):
+    for relative in ("bbx-runtime/mcp_config.json", "bbx-runtime/assembly/bbx_mcp.py",
+                     "bbx-runtime/contracts/model_policy.py", f"bbx-runtime/{MODEL_POLICY_PATH.name}"):
         if not (root / relative).is_file():
             raise ValueError(f"Missing release file: {relative}")
+    load_model_policy(root / "bbx-runtime" / MODEL_POLICY_PATH.name)
     if (root / "bbx-runtime/bin/bbx-codex-mode").is_file():
         for relative in ("bbx-runtime/assembly/codex_hook.py", "bbx-runtime/assembly/codex_project.py",
                          "bbx-runtime/assembly/confirmation.py", "bbx-runtime/boxes/agy_relay/__init__.py",
