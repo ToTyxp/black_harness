@@ -788,10 +788,11 @@ def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | Non
         _emit(payload)
         return code
     except BbxError as exc:
-        invalid_batch = exc.phase == "batch-init" and exc.code in {
-            "INVALID_SLICES", "INVALID_SLICE", "DUPLICATE_SLICE", "AMBIGUOUS_SPEC", "BAD_SLICE_ID", "BAD_RUN_ID",
+        invalid_input = exc.code in {
+            "INVALID_SLICES", "INVALID_SLICE", "DUPLICATE_SLICE", "AMBIGUOUS_SPEC",
+            "BAD_SLICE_ID", "BAD_RUN_ID", "BAD_BRANCH", "BAD_CHILD_BRANCH", "MAIN_BRANCH_DENY",
         }
-        if args is None or invalid_batch or exc.exit_code == 2 or exc.phase in ("budget", "spec", "cli"):
+        if args is None or invalid_input or exc.exit_code == 2 or exc.phase in ("budget", "spec", "cli"):
             record_rejection(exc.code, ledger=rt.ledger if rt else None, exit_code=exc.exit_code or 1,
                              repo=str(getattr(args, "repo", "") or ""), budget=exc.phase == "budget")
         _emit(exc.to_payload())

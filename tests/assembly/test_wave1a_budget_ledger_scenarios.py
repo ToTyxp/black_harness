@@ -58,6 +58,24 @@ class BudgetLedgerTests(RuntimeTestBase):
         self.assertEqual([(r["action"], r["exit_code"], r["local_only"]["raw_diag"]) for r in rows],
                          [("cli_rejected", 1, "INVALID_SLICES"), ("cli_rejected", 1, "DUPLICATE_SLICE")])
 
+    def test_identifier_rejections_before_dispatch(self):
+        repo = str(self.repo)
+        work = ("work", repo, "--verify-cmd", "true", "--intent", "test")
+        cases = (
+            ((*work, "--branch", "feat/test", "--run-id", "children"), "status", "BAD_RUN_ID"),
+            ((*work, "--branch", "main"), "child", "MAIN_BRANCH_DENY"),
+            ((*work, "--branch", "feat/test", "--slices", '[{"slice_id":"../x"}]'), "batch-init", "BAD_SLICE_ID"),
+            (("reverify", repo, "batch", "bad.lock"), "worktree", "BAD_SLICE_ID"),
+        )
+        with patch.object(self.runtime.runner, "run_turn") as runner:
+            for args, phase, code in cases:
+                with self.subTest(args=args):
+                    result = self._local_bbx(self.runtime, *args, expected_code=1)
+                    self.assertEqual((result["phase"], result["code"]), (phase, code))
+            runner.assert_not_called()
+        self.assertEqual([(r["action"], r["exit_code"], r["local_only"]["raw_diag"])
+                          for r in ledger_rows(self.log_dir)], [("cli_rejected", 1, code) for _, _, code in cases])
+
     def test_failed_connection_before_dispatch_does_not_charge_attempt(self):
         work = self.branch(1)
         with patch("boxes.codex_runner.runner.exchange", side_effect=ConnectionRefusedError):
