@@ -14,6 +14,10 @@ from pathlib import Path
 import stat
 import subprocess
 
+# The observer bundle ships independently of contracts.worktree_contract.
+LEASES_SUBDIR = "leases"
+OPEN_LEASE_STATES = ("ACTIVE", "SUBMITTED", "UNKNOWN", "ORPHAN_PARKED")
+_TOKEN_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens")
 _MISSING = {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}
 _MERGE_FIELDS = ("verified_sha", "target_ref", "main_after", "run_ids")
 _EVENT_FIELDS = ("event_id", "ts", "component", "action", "exit_code", "is_anomaly", "anomaly_type")
@@ -150,11 +154,44 @@ def _merges(directory):
             yield str(merged_at), mtime_ns, {**_select(record, _MERGE_FIELDS), "merged_at": merged_at}
 
 
+def _leases(directory):
+    for name in _entries(directory, ".json"):
+        with _stream(directory, name) as stream:
+            record = _object(stream.read()) if stream else None
+        if not record or record.get("state") not in OPEN_LEASE_STATES:
+            continue
+        if not isinstance(record.get("lease_id"), str) or not record["lease_id"]:
+            continue
+        row = {key: record[key] for key in ("lease_id", "state", "branch", "run_id", "slice_id")
+               if isinstance(record.get(key), str)}
+        if type(record.get("generation")) is int:
+            row["generation"] = record["generation"]
+        yield row
+
+
+def _usage(events):
+    rows = []
+    for provider, actions in (("codex", ("turn_complete", "turn_failed")), ("agy", ("agy_response",))):
+        samples = [event for event in events if event.get("provider") == provider
+                   and event.get("action") in actions]
+        if not samples:
+            continue
+        row = {"provider": provider, "count": len(samples)}
+        metrics = [event["metrics"] if isinstance(event.get("metrics"), dict) else {} for event in samples]
+        for field in (*_TOKEN_FIELDS, "duration_ms"):
+            source = samples if field == "duration_ms" else metrics
+            values = [item.get(field) for item in source]
+            # A partial sum would understate usage when a response lacks this measurement.
+            row[field] = sum(values) if all(type(v) is int and v >= 0 for v in values) else None
+        rows.append(row)
+    return rows
+
+
 def _events(directory, repo_hashes, limit):
     recent = []
     for name in reversed(_entries(directory, ".jsonl")):
         matches = deque((
-            _select(record, _EVENT_FIELDS) for record in _journal(directory, name)
+            record for record in _journal(directory, name)
             if repo_hashes is None or record.get("repo_hash") in repo_hashes
         ), maxlen=limit - len(recent))
         recent.extend(reversed(matches))
@@ -165,18 +202,20 @@ def _events(directory, repo_hashes, limit):
 
 def _inspect_repo(common, limit):
     if common is None:
-        return [], []
+        return [], [], []
     with _directory(common) as git_dir:
         if git_dir is None:
-            return [], []
+            return [], [], []
         with _directory("bbx", git_dir) as bbx_dir:
             if bbx_dir is None:
-                return [], []
+                return [], [], []
             with _directory("runs", bbx_dir) as directory:
                 runs = [row for _, _, row in sorted(_runs(directory), key=lambda item: (item[0], item[1]), reverse=True)]
             with _directory("merges", bbx_dir) as directory:
                 merges = [row for _, _, row in sorted(_merges(directory), key=lambda item: (item[0], item[1]), reverse=True)]
-    return runs[:limit], merges[:limit]
+            with _directory(LEASES_SUBDIR, bbx_dir) as directory:
+                leases = sorted(_leases(directory), key=lambda row: row["state"] != "UNKNOWN")
+    return runs[:limit], merges[:limit], leases[:limit]
 
 
 def query(repo=None, log_dir=None, limit=20):
@@ -185,7 +224,7 @@ def query(repo=None, log_dir=None, limit=20):
         raise ValueError("limit must be between 1 and 100")
     workspace = Path(repo).expanduser().resolve() if repo is not None else None
     common = _common_git_dir(workspace) if workspace is not None else None
-    runs, merges = _inspect_repo(common, limit)
+    runs, merges, leases = _inspect_repo(common, limit)
     repo_hashes = None
     if workspace is not None:
         roots = [workspace]
@@ -199,7 +238,12 @@ def query(repo=None, log_dir=None, limit=20):
         else:
             with _directory("events", log_fd) as directory:
                 events = _events(directory, repo_hashes, limit)
-    return {"runs": runs, "merges": merges, "events": events}
+    result = {"runs": runs, "merges": merges, "events": [_select(row, _EVENT_FIELDS) for row in events]}
+    if usage := _usage(events):
+        result["usage"] = usage
+    if leases:
+        result["leases"] = leases
+    return result
 
 
 def main():

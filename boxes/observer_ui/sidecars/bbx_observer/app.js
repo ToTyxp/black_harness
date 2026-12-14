@@ -35,15 +35,16 @@ function renderRows(id, rows, labelFor, detailFor, timeFor) {
     const item = document.createElement('li');
     const label = document.createElement('strong');
     const detail = document.createElement('span');
-    const timestamp = document.createElement('time');
     label.textContent = labelFor(row) || '—';
     detail.textContent = detailFor(row) || '';
-    const date = new Date(timeFor(row) || '');
-    if (Number.isFinite(date.valueOf())) {
+    item.append(label, detail);
+    const date = timeFor && new Date(timeFor(row) || '');
+    if (date && Number.isFinite(date.valueOf())) {
+      const timestamp = document.createElement('time');
       timestamp.dateTime = date.toISOString();
       timestamp.textContent = date.toLocaleString();
+      item.append(timestamp);
     }
-    item.append(label, detail, timestamp);
     list.append(item);
   }
 }
@@ -121,6 +122,17 @@ async function refreshLedger() {
     const uri = await workspaceUri();
     const { status } = await read('/api/status', { workspaceUri: uri });
     if (status) {
+      renderRows('usage', status.usage ?? [],
+        (row) => `${row.provider} · ${row.count} 次`,
+        (row) => [
+          `输入 ${row.input_tokens ?? '—'}`, `缓存读取 ${row.cached_input_tokens ?? '—'}`,
+          `输出 ${row.output_tokens ?? '—'}`, `推理 ${row.reasoning_tokens ?? '—'}`,
+          `耗时 ${row.duration_ms == null ? '—' : row.duration_ms + ' ms'}`,
+        ].join(' · '));
+      renderRows('leases', status.leases ?? [],
+        (row) => [row.branch, row.run_id, row.slice_id, row.lease_id,
+          row.generation == null ? '' : `第 ${row.generation} 代`].filter(Boolean).join(' · '),
+        (row) => row.state);
       renderRows(
         'runs',
         status.runs,

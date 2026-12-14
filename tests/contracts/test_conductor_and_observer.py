@@ -21,6 +21,7 @@ from contracts.cli_contract import (
     validate_bbx_subcommand_options,
 )
 from contracts.model_policy import resolve_role_turn_policy
+from contracts.worktree_contract import LEASES_SUBDIR, OPEN_LEASE_STATES
 from scripts.checks.check_model_policy import check_plan_audit_models
 from tests.assembly.fixtures import git, init_repo
 
@@ -35,7 +36,7 @@ REVIEW_SCHEMA = "CODE_REVIEW_SCHEMA.json"
 
 def _snapshot(root):
     return {
-        path.relative_to(root): (path.lstat().st_mtime_ns, path.lstat().st_size)
+        path.relative_to(root): (path.lstat().st_mtime_ns, path.lstat().st_size, path.lstat().st_mode)
         for path in [root, *root.rglob("*")]
     }
 
@@ -345,6 +346,57 @@ class ObserverTests(unittest.TestCase):
             ])
             self.assertEqual(_snapshot(root), before)
 
+    def test_provider_usage_is_scoped_to_recent_events_and_preserves_nulls(self):
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            logs = repo / "logs"
+            repo_hash = "repo_" + sha256(os.fsencode(repo)).hexdigest()[:12]
+            codex = {"repo_hash": repo_hash, "provider": "codex", "action": "turn_complete",
+                     "duration_ms": 25, "metrics": {"input_tokens": 10, "cached_input_tokens": 0,
+                                                    "output_tokens": 2, "reasoning_tokens": 1}}
+            agy = {"repo_hash": repo_hash, "provider": "agy", "action": "agy_response",
+                   "duration_ms": None, "metrics": {"input_tokens": 8, "cached_input_tokens": 3,
+                                                     "output_tokens": 1, "private": "secret"}}
+            _write_records(logs / "events/2026-01-03.jsonl", codex, *([{"repo_hash": repo_hash}] * 14),
+                           codex, {**codex, "action": "turn_failed"}, agy,
+                           {**agy, "metrics": {**agy["metrics"], "output_tokens": None}},
+                           {**agy, "action": "post_tool_bbx"}, {**codex, "provider": "other"},
+                           {**agy, "repo_hash": "repo_other"}, tail=json.dumps(agy))
+            before = _snapshot(repo)
+            status = self._query(repo, logs)
+            self.assertEqual(len(status["events"]), 20)
+            self.assertEqual(status["usage"], [
+                {"provider": "codex", "count": 2, "input_tokens": 20, "cached_input_tokens": 0,
+                 "output_tokens": 4, "reasoning_tokens": 2, "duration_ms": 50},
+                {"provider": "agy", "count": 2, "input_tokens": 16, "cached_input_tokens": 6,
+                 "output_tokens": None, "reasoning_tokens": None, "duration_ms": None},
+            ])
+            self.assertNotIn("secret", json.dumps(status))
+            self.assertEqual(_snapshot(repo), before)
+
+    def test_linked_workspace_projects_only_open_lease_metadata(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, linked = root / "repo", root / "linked"
+            init_repo(repo)
+            git(repo, "worktree", "add", "-q", "--detach", str(linked))
+            leases = repo / ".git/bbx" / LEASES_SUBDIR
+            for state in (*OPEN_LEASE_STATES, "ABORTED", "ABSORBED", "ESCALATED", "invalid"):
+                _write_records(leases / f"{state}.json", {
+                    "lease_id": state, "state": state, "branch": "feat/a", "run_id": "r", "slice_id": "s",
+                    "generation": 2, "write_scope": ["private/**"], "detail": "private", "thread_id": "private",
+                })
+            (leases / "alias.json").symlink_to(leases / "UNKNOWN.json")
+            (leases / "broken.json").write_text("{")
+            before = _snapshot(root)
+            rows = self._query(linked, root / "logs")["leases"]
+            self.assertEqual(rows[0]["state"], "UNKNOWN")
+            self.assertCountEqual(rows, [
+                {"lease_id": state, "state": state, "branch": "feat/a", "run_id": "r", "slice_id": "s",
+                 "generation": 2} for state in OPEN_LEASE_STATES
+            ])
+            self.assertEqual(_snapshot(root), before)
+
     def test_query_uses_mtime_ns_for_untimestamped_runs_and_merges(self):
         with TemporaryDirectory() as tmp:
             repo = Path(tmp).resolve()
@@ -427,6 +479,8 @@ assert.match(page, /BBX Observer/);
 assert.match(page, /<section class="card" aria-labelledby="pool-heading">/);
 assert.match(page, /aria-label="工作区账本"/);
 assert.doesNotMatch(page, /tablist|tabpanel|<dialog|<iframe|frame-src|child-src/);
+assert.match(page, /id="usage"/);
+assert.match(page, /id="leases"/);
 assert.match(page, /id="live-turns-wrap" hidden/);
 assert.match(route('/styles.css')().contentType, /^text\\/css/);
 assert.match(route('/app.js')().body, /\\/api\\/pool-live/);

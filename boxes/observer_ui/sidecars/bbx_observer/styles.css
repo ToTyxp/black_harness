@@ -190,3 +190,7 @@ dd {
 .ledger-list span { text-align: right; font-size: 11.5px; color: var(--muted); }
 .ledger-list time { grid-column: 1 / -1; font-size: 11px; color: var(--muted); }
 .empty { color: var(--muted); font-size: 12px; padding: 6px 0; }
+
+#usage li { grid-template-columns: 1fr; }
+#usage span { text-align: left; font-variant-numeric: tabular-nums; }
+#leases span { font-weight: 600; color: var(--text); }

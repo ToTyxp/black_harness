@@ -36,6 +36,10 @@
 
     <p id="workspace-state" class="status-line" role="status">正在读取工作区账本</p>
     <section id="ledger" class="card" hidden aria-label="工作区账本">
+      <h3 class="sub-heading">提供方用量 · 最近 20 条事件（— 表示数据不完整）</h3>
+      <ul id="usage" class="ledger-list"></ul>
+      <h3 class="sub-heading">未释放的异步租约 · 最多 20 条，UNKNOWN 优先</h3>
+      <ul id="leases" class="ledger-list"></ul>
       <h3 class="sub-heading">批次</h3>
       <ul id="runs" class="ledger-list"></ul>
       <h3 class="sub-heading">合流</h3>
