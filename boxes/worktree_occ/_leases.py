@@ -26,20 +26,25 @@ def _binding(row):
 def _never_dispatched(run, item, row):
     # Claim, authorization and abort serialize on the same slice lock. Once an
     # attempt is authorized, a missing binding cannot exclude an in-flight RPC.
-    if ("request" not in run or "recovery" in item
-            or item.get("reservation", {}).get("attempt_id") != row["attempt_id"]
-            or any(row[k] is not None for k in ("pool_instance_id", "thread_id", "turn_id"))):
+    if "request" not in run or any(row[k] is not None for k in ("pool_instance_id", "thread_id", "turn_id")):
+        return False
+    attempt = latest(item)
+    if attempt and (attempt.get("lease_id") != row["lease_id"] or attempt.get("generation") != row["generation"]
+                    or attempt.get("attempt_states") != {}):
+        return False
+    if "recovery" in item:
+        # Recovery replaces the original reservation with a new round's budget.
+        if (not attempt or attempt.get("dispatch_kind") != "worker"
+                or attempt.get("budget", {}).get("attempt_id") != row["attempt_id"]):
+            return False
+        return "owner_pid" not in attempt or (
+            attempt["owner_pid"] == row["job_pid"] and _host_exited(row["job_pid"])
+        )
+    if item.get("reservation", {}).get("attempt_id") != row["attempt_id"]:
         return False
     if "claimed" not in item:
         return not item["rounds"]
-    if item["claimed"] is not True:
-        return False
-    if item["rounds"]:
-        attempt = latest(item)
-        if (len(item["rounds"]) != 1 or attempt.get("lease_id") != row["lease_id"]
-                or attempt.get("generation") != row["generation"] or attempt.get("attempt_states") != {}):
-            return False
-    return _host_exited(row["job_pid"])
+    return item["claimed"] is True and len(item["rounds"]) <= 1 and _host_exited(row["job_pid"])
 
 
 def _host_exited(pid):

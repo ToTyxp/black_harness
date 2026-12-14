@@ -420,6 +420,58 @@ class LeaseKernelExam(OccTestBase):
         with patch.object(os, "kill", side_effect=ProcessLookupError):
             self.assertEqual(self.abort(key)["state"], "ABORTED")
 
+    def _escalated_run(self):
+        ticket, = self.submit("recover", spec("one"))["tickets"]
+        self.job(ticket["lease_id"])
+        with self.verifier(return_value=1):
+            self.assertEqual(self.wait(ticket["lease_id"])["state"], "ESCALATED")
+        return ticket["run_id"]
+
+    def test_abort_recovery_before_authorization_requires_stopped_owner(self):
+        run_id = self._escalated_run()
+        state = self.repo_state
+
+        def interrupt(*args):
+            self.snapshot = state.run(run_id)
+            key = self.snapshot["slices"]["one"]["lease"]["lease_id"]
+            self.assertEqual(self.abort(key)["state"], "UNKNOWN")
+            raise KeyboardInterrupt
+
+        with patch.object(_jj_backend, "inspect_worker", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.engine.run_slice(self.repo, run_id, "one", continue_turn=True)
+        item = self.snapshot["slices"]["one"]
+        key = item["lease"]["lease_id"]
+        self.assertEqual(self.abort(key)["state"], "ABORTED")
+
+        # A killed host leaves its owner PID on disk instead of unwinding the round.
+        attempt = item["rounds"][-1]
+        with patch.object(os, "kill", side_effect=ProcessLookupError):
+            for record, field, stale in (
+                (attempt, "lease_id", "other"), (attempt, "generation", 0),
+                (attempt["budget"], "attempt_id", "other"), (attempt, "owner_pid", 0),
+                (item["lease"], "pool_instance_id", "pool"),
+            ):
+                with self.subTest(field=field), patch.dict(record, {field: stale}):
+                    state.save_run(self.snapshot)
+                    self.assertEqual(self.abort(key)["state"], "UNKNOWN")
+            state.save_run(self.snapshot)
+            self.assertEqual(self.abort(key)["state"], "ABORTED")
+        self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
+
+    def test_authorized_recovery_without_stop_proof_keeps_scope(self):
+        run_id = self._escalated_run()
+
+        def interrupt(request):
+            raise KeyboardInterrupt
+
+        self.engine = WorktreeOccEngine(interrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            self.engine.run_slice(self.repo, run_id, "one", continue_turn=True)
+        lease, = self.engine.open_leases(self.repo, "delivery")
+        with patch.object(os, "kill", side_effect=ProcessLookupError):
+            self.assertEqual(self.abort(lease.lease_id)["state"], "UNKNOWN")
+        self.check_error("SCOPE_CONFLICT", self.submit, "retry", spec("one"))
+
     def test_interruption_after_authorization_keeps_scope(self):
         def interrupted(request):
             raise KeyboardInterrupt
