@@ -15,7 +15,6 @@ import stat
 import subprocess
 
 # The observer bundle ships independently of contracts.worktree_contract.
-LEASES_SUBDIR = "leases"
 OPEN_LEASE_STATES = ("ACTIVE", "SUBMITTED", "UNKNOWN", "ORPHAN_PARKED")
 _TOKEN_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens")
 _MISSING = {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}
@@ -108,7 +107,7 @@ def _mtime_utc(mtime_ns):
     return datetime.fromtimestamp(seconds, timezone.utc).replace(microsecond=nanoseconds // 1000).isoformat()
 
 
-def _runs(directory):
+def _runs(directory, leases):
     for name in _entries(directory, ".json"):
         run_id = name.removesuffix(".json")
         with _stream(directory, name) as stream:
@@ -128,6 +127,7 @@ def _runs(directory):
         landing_ts = landing.get("ts") if isinstance(landing, dict) else None
         updated_at = landing_ts or record.get("ts") or _mtime_utc(mtime_ns)
         slices = record.get("slices") if isinstance(record.get("slices"), dict) else {}
+        leases.extend(_leases(slices, record.get("publication_leases")))
         total_slices = len(record.get("planned_slices") or slices)
         staged_slices = sum(1 for item in slices.values() if isinstance(item, dict) and item.get("staged_oid"))
         yield (
@@ -154,11 +154,25 @@ def _merges(directory):
             yield str(merged_at), mtime_ns, {**_select(record, _MERGE_FIELDS), "merged_at": merged_at}
 
 
-def _leases(directory):
-    for name in _entries(directory, ".json"):
-        with _stream(directory, name) as stream:
-            record = _object(stream.read()) if stream else None
-        if not record or record.get("state") not in OPEN_LEASE_STATES:
+def _host_alive(pid):
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, OverflowError):
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def _leases(slices, publication_leases):
+    # The run snapshot carries host identity. The disposable index can outlive the host.
+    records = [item.get("lease") for item in slices.values() if isinstance(item, dict)]
+    if isinstance(publication_leases, list):
+        records.extend(publication_leases)
+    for record in records:
+        if not isinstance(record, dict) or record.get("state") not in OPEN_LEASE_STATES:
             continue
         if not isinstance(record.get("lease_id"), str) or not record["lease_id"]:
             continue
@@ -166,6 +180,8 @@ def _leases(directory):
                if isinstance(record.get(key), str)}
         if type(record.get("generation")) is int:
             row["generation"] = record["generation"]
+        if row["state"] == "ACTIVE" and not _host_alive(record.get("job_pid")):
+            row["state"] = "UNKNOWN"
         yield row
 
 
@@ -216,12 +232,12 @@ def _inspect_repo(common, limit):
         with _directory("bbx", git_dir) as bbx_dir:
             if bbx_dir is None:
                 return [], [], []
+            leases = []
             with _directory("runs", bbx_dir) as directory:
-                runs = [row for _, _, row in sorted(_runs(directory), key=lambda item: (item[0], item[1]), reverse=True)]
+                runs = [row for _, _, row in sorted(_runs(directory, leases), key=lambda item: (item[0], item[1]), reverse=True)]
             with _directory("merges", bbx_dir) as directory:
                 merges = [row for _, _, row in sorted(_merges(directory), key=lambda item: (item[0], item[1]), reverse=True)]
-            with _directory(LEASES_SUBDIR, bbx_dir) as directory:
-                leases = sorted(_leases(directory), key=lambda row: row["state"] != "UNKNOWN")
+            leases.sort(key=lambda row: row["state"] != "UNKNOWN")
     return runs[:limit], merges[:limit], leases[:limit]
 
 

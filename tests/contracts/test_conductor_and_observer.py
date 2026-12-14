@@ -21,7 +21,7 @@ from contracts.cli_contract import (
     validate_bbx_subcommand_options,
 )
 from contracts.model_policy import resolve_role_turn_policy
-from contracts.worktree_contract import DEFAULT_WAIT_TIMEOUT_SEC, LEASES_SUBDIR, OPEN_LEASE_STATES
+from contracts.worktree_contract import DEFAULT_WAIT_TIMEOUT_SEC, OPEN_LEASE_STATES, RUN_LOCKS_SUBDIR
 from scripts.checks.check_model_policy import check_plan_audit_models
 from tests.assembly.fixtures import git, init_repo
 
@@ -419,21 +419,27 @@ class ObserverTests(unittest.TestCase):
             repo, linked = root / "repo", root / "linked"
             init_repo(repo)
             git(repo, "worktree", "add", "-q", "--detach", str(linked))
-            leases = repo / ".git/bbx" / LEASES_SUBDIR
+            runs = repo / ".git/bbx" / RUN_LOCKS_SUBDIR
+            slices = {}
             for state in (*OPEN_LEASE_STATES, "ABORTED", "ABSORBED", "ESCALATED", "invalid"):
-                _write_records(leases / f"{state}.json", {
-                    "lease_id": state, "state": state, "branch": "feat/a", "run_id": "r", "slice_id": "s",
+                slices[state] = {"lease": {
+                    "lease_id": state, "state": state, "branch": "feat/a", "run_id": "r", "slice_id": state,
                     "generation": 2, "write_scope": ["private/**"], "detail": "private", "thread_id": "private",
-                })
-            (leases / "alias.json").symlink_to(leases / "UNKNOWN.json")
-            (leases / "broken.json").write_text("{")
+                    "job_pid": os.getpid() if state == "ACTIVE" else 0,
+                }}
+            _write_records(runs / "r.json", {
+                "run_id": "r", "slices": slices,
+                "publication_leases": [{"lease_id": "publish", "state": "ACTIVE"}],
+            })
+            (runs / "alias.json").symlink_to(runs / "r.json")
+            (runs / "broken.json").write_text("{")
             before = _snapshot(root)
             rows = self._query(linked, root / "logs")["leases"]
             self.assertEqual(rows[0]["state"], "UNKNOWN")
             self.assertCountEqual(rows, [
-                {"lease_id": state, "state": state, "branch": "feat/a", "run_id": "r", "slice_id": "s",
+                {"lease_id": state, "state": state, "branch": "feat/a", "run_id": "r", "slice_id": state,
                  "generation": 2} for state in OPEN_LEASE_STATES
-            ])
+            ] + [{"lease_id": "publish", "state": "UNKNOWN"}])
             self.assertEqual(_snapshot(root), before)
 
     def test_query_uses_mtime_ns_for_untimestamped_runs_and_merges(self):

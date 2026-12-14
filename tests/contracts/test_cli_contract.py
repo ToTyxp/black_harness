@@ -396,8 +396,8 @@ class McpContractTests(unittest.TestCase):
             "required": ["allowed"],
             "properties": {"allowed": string_array, "protected": string_array},
         }
-        fields = {"intent", "verify_cmd", "scope", "context_refs", "read_pins", "effort"}
-        self.assertEqual(set(slice_item["properties"]), fields | {"slice_id"})
+        fields = {"intent", "verify_cmd", "scope", "context_refs", "effort"}
+        self.assertEqual(set(slice_item["properties"]), fields | {"slice_id", "read_pins"})
         self.assertEqual(slice_item["properties"]["scope"], scope)
         self.assertEqual(slice_item["properties"]["verify_cmd"]["description"],
                          "Omit to inherit top-level verify_cmd. " + description)
@@ -418,7 +418,7 @@ class McpContractTests(unittest.TestCase):
 
     def test_submit_slice_shapes_round_trip(self):
         spec = {"intent": "Implement", "scope": {"allowed": ["src/**"]}, "context_refs": ["README.md"]}
-        slices = [{"slice_id": "flat", **spec}, {"slice_id": "inherit", "scope": {"allowed": ["tests/**"]}}]
+        slices = [{"slice_id": "flat", "read_pins": ["api.py"], **spec}, {"slice_id": "inherit", "scope": {"allowed": ["tests/**"]}}]
         argv, payload = mcp_args_to_cli_argv("submit", {
             "repo": "/repo", "branch": "feat/test", "request_id": "req-1",
             "verify_cmd": "python3 -B -m unittest test_feature", "slices": slices,
@@ -543,6 +543,8 @@ class McpContractTests(unittest.TestCase):
                 mcp_args_to_cli_argv("run", {**slice_args, "findings": findings})
         with self.assertRaisesRegex(ValueError, "allowed and protected"):
             mcp_args_to_cli_argv("update-spec", {**slice_args, "patch": {"scope": {"allowed": []}}})
+        with self.assertRaisesRegex(ValueError, "--patch.*read_pins"):
+            mcp_args_to_cli_argv("update-spec", {**slice_args, "patch": {"read_pins": ["api.py"]}})
         patch = {"scope": {"allowed": ["src/**"], "protected": []}}
         argv, _ = mcp_args_to_cli_argv("update-spec", {**slice_args, "patch": patch})
         self.assertEqual(json.loads(argv[1].removeprefix("--patch=")), patch)
@@ -612,6 +614,13 @@ class McpContractTests(unittest.TestCase):
         self.assertEqual(extract_mcp_verify_cmds("submit", {
             "verify_cmd": "true", "slices": [{"verify_cmd": " "}, {"spec": {"verify_cmd": "\t\n"}}],
         }), ["true"])
+
+    def test_mcp_schema_gate_rejects_patch_read_pins(self):
+        tools = build_mcp_tool_schemas()
+        update = next(tool for tool in tools if tool["name"] == "bbx_update_spec")
+        update["inputSchema"]["properties"]["patch"]["properties"]["read_pins"] = {"type": "array"}
+        finding, = check_mcp_schemas.check_tool_schemas(tools)
+        self.assertIn("read_pins", finding.format())
 
     def test_mcp_schema_regex_compatibility_gate(self):
         self.assertEqual(check_mcp_schemas.check_tool_schemas(build_mcp_tool_schemas()), [])

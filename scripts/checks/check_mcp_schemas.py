@@ -153,6 +153,8 @@ def check_regex_compatibility(pattern: str) -> list[str]:
 
 
 def _walk_schema(schema: Any, path: str) -> Iterator[Finding]:
+    if path == "bbx_update_spec.inputSchema.properties.patch.properties.read_pins":
+        yield Finding(path, "update-spec cannot change read_pins", "declare read_pins on submit only")
     if not isinstance(schema, Mapping):
         return
 

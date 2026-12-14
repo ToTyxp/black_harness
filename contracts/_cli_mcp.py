@@ -187,7 +187,7 @@ def _slice_spec_properties(*, for_patch: bool = False) -> dict[str, Any]:
     verify = _MCP_VERIFY_CMD_DESCRIPTION
     if not for_patch:
         verify = "Omit to inherit top-level verify_cmd. " + verify
-    return {
+    properties = {
         "intent": {
             "type": "string",
             "description": "Omit by default when a single slice covers the task. Pass <=300 chars only to assign "
@@ -202,13 +202,15 @@ def _slice_spec_properties(*, for_patch: bool = False) -> dict[str, Any]:
         "context_refs": {
             "type": "array", "items": {"type": "string"}, "description": _CONTEXT_REFS_DESCRIPTION,
         },
-        "read_pins": {
-            "type": "array", "items": {"type": "string"},
-            "description": "Optional repository-relative file paths pinned by Git blob OID until wait absorption.",
-        },
         "verify_cmd": {"type": "string", "description": verify},
         "effort": {"type": "string", "enum": list(WORKER_REASONING_EFFORTS)},
     }
+    if not for_patch:
+        properties["read_pins"] = {
+            "type": "array", "items": {"type": "string"},
+            "description": "Optional repository-relative file paths pinned by Git blob OID until wait absorption.",
+        }
+    return properties
 
 
 def _mcp_option_schema(opt: OptionSpec) -> dict[str, Any]:

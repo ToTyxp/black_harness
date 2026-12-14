@@ -40,10 +40,16 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
         merged = self._local_bbx(self.runtime, "merge-main", str(repo), branch, verified_sha)
         self.assertEqual(merged["run_ids"], [run_id])
 
+        with subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(60)"]) as host:
+            host.kill()
+            host.wait()
+        busy = {"lease_id": "busy", "state": "ACTIVE", "generation": 1}
         (state / "leases").mkdir(exist_ok=True)
-        (state / "leases/busy.json").write_text(json.dumps({
-            "lease_id": "busy", "state": "UNKNOWN", "generation": 1,
-        }))
+        (state / "leases/busy.json").write_text(json.dumps(busy))
+        run_path = state / "runs" / f"{run_id}.json"
+        run = json.loads(run_path.read_text())
+        run["publication_leases"] = [{**busy, "job_pid": host.pid}]
+        run_path.write_text(json.dumps(run))
         transcript = self.tmp / "transcript.jsonl"
         row = {"type": "PLANNER_RESPONSE", "step_index": 3, "created_at": "2026-12-14T01:19:37Z",
                "input_tokens": 21, "cache_read_tokens": 7, "output_tokens": 2, "content": "private planner text"}
