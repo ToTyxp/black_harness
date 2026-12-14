@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterator
-from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import os
@@ -19,6 +18,7 @@ from contracts.ledger_contract import (
 )
 from vocab import BbxError, EventId
 
+from ._index import find_key, refresh_keys
 from .projection import anomaly_code, enum_value, to_outbound_allowlist_record
 from .storage import append_record, daily_files, events_directory, open_regular, read_records, sync_record_file
 
@@ -48,43 +48,11 @@ def _find_preflight(dir_fd: int, preflight_id: str) -> tuple[str, EventId] | Non
     return None
 
 
-@dataclass
-class _DailyKeys:
-    """Index complete records only. Writers refresh the append-only suffix under flock."""
-
-    identity: tuple[int, int]
-    offset: int = 0
-    ids: dict[str, EventId] = field(default_factory=dict)
-
-
 class FactLedger:
     """Store UTC daily events under a dedicated local log directory."""
 
     def __init__(self, log_dir: str | os.PathLike[str]) -> None:
         self._log_dir = Path(log_dir)
-        self._keys: dict[str, _DailyKeys] = {}
-
-    def _find_key(self, dir_fd: int, key: str) -> EventId | None:
-        for name in daily_files(dir_fd):
-            with open_regular(dir_fd, name) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
-                info = os.fstat(fd)
-                identity = (info.st_dev, info.st_ino)
-                index = self._keys.get(name)
-                if index is None or index.identity != identity or info.st_size < index.offset:
-                    index = self._keys[name] = _DailyKeys(identity)
-                stream.seek(index.offset)
-                for record in read_records(stream):
-                    stored = record.get("idempotency_key")
-                    if isinstance(stored, str):
-                        event_id = record.get("event_id")
-                        if not isinstance(event_id, str) or not event_id:
-                            raise ValueError("Missing event ID for ledger key")
-                        index.ids.setdefault(stored, EventId(event_id))
-                    index.offset = stream.tell()
-            if key in index.ids:
-                sync_record_file(dir_fd, name)
-                return index.ids[key]
-        return None
 
     def append_event(self, event: FactEventInput) -> EventId:
         """A keyed phase is acknowledged only after durable persistence."""
@@ -101,7 +69,7 @@ class FactLedger:
             raise ValueError("Expected a non-empty idempotency key")
         with events_directory(self._log_dir, write=True) as dir_fd:
             if key is not None:
-                if existing := self._find_key(dir_fd, key):
+                if existing := find_key(dir_fd, key):
                     return existing
             elif event.preflight_event_id:
                 if match := _find_preflight(dir_fd, event.preflight_event_id):
@@ -141,7 +109,10 @@ class FactLedger:
                 record["metrics"] = dict(event.metrics)
             if event.merge_telemetry is not None:
                 record["merge_telemetry"] = dict(event.merge_telemetry)
-            append_record(dir_fd, f"{now.date().isoformat()}.jsonl", record)
+            name = f"{now.date().isoformat()}.jsonl"
+            append_record(dir_fd, name, record)
+            if key is not None:
+                refresh_keys(dir_fd, name)
             return event_id
 
     def has_preflight_event(self, preflight_event_id: str) -> bool:

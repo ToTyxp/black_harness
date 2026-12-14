@@ -110,6 +110,8 @@ def read_records(stream: BinaryIO) -> Iterator[dict]:
 
 def _truncate_tail(fd: int) -> None:
     size = end = os.fstat(fd).st_size
+    if end and os.pread(fd, 1, end - 1) == b"\n":
+        return
     while end:
         start = max(0, end - 64 * 1024)
         newline = os.pread(fd, end - start, start).rfind(b"\n")
