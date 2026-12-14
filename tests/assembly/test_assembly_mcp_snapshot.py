@@ -1,17 +1,85 @@
-"""Work, exec, review, and hook receipts through the exported MCP bridge."""
+"""Submit, exec, review, and hook receipts through the exported MCP bridge."""
 
+import fcntl
 import json
 import os
 from stat import S_IMODE
 import textwrap
+import time
 
+from assembly.build_release import validate_release_snapshot
+from assembly.container import OCC_WRITERS_LOCK
 from contracts.cli_contract import CLI_CONTRACT_VERSION
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import ledger_rows, mcp_session
 
 
 class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
-    def test_exported_mcp_calls_work_exec_and_review(self) -> None:
+    def test_snapshot_requires_host_except_for_v10_rollback(self):
+        self._use_local_snapshot()
+        runtime = self.snap_a / "bbx-runtime"
+        host = runtime / "assembly/bbx_job_host.py"
+        self.assertEqual(S_IMODE(host.stat().st_mode), 0o444)
+        host.parent.chmod(0o755)
+        host.unlink()
+        host.parent.chmod(0o555)
+        with self.assertRaisesRegex(ValueError, "bbx_job_host"):
+            validate_release_snapshot(self.snap_a, rollback=True)
+        contract = runtime / "contracts/cli_contract.py"
+        contract.chmod(0o644)
+        contract.write_text('CLI_CONTRACT_VERSION = "10.6"\n')
+        contract.chmod(0o444)
+        validate_release_snapshot(self.snap_a, rollback=True)
+        with self.assertRaisesRegex(ValueError, "bbx_job_host"):
+            validate_release_snapshot(self.snap_a)
+
+    def test_detached_snapshot_host_survives_bridge_eof(self):
+        self._use_local_snapshot()
+        runtime = self.snap_a / "bbx-runtime"
+        # Replace the OCC constructor in this private fixture for both independent interpreters.
+        container = runtime / "assembly/container.py"
+        container.chmod(0o644)
+        with container.open("a") as stream:
+            stream.write(textwrap.dedent("""
+                class WorktreeOccEngine:
+                    def __init__(self, **callbacks):
+                        pass
+
+                    def submit(self, repo, **options):
+                        (repo / "registered").write_text(options["request_id"])
+                        return {"replayed": False, "tickets": [{"lease_id": "lease", "generation": 2}]}
+
+                    def run_job(self, repo, *, lease_id, generation):
+                        assert (repo / "registered").read_text() == "req"
+                        assert os.getsid(0) == os.getpid()
+                        deadline = time.monotonic() + 10
+                        while not (repo / "disconnected").exists() and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        (repo / "result").write_text(f"{lease_id}:{generation}")
+                        (repo / "result").rename(repo / "finished")
+            """))
+        container.chmod(0o444)
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        env = self._env()
+        env.pop("BBX_RUNTIME_BIN", None)
+        with mcp_session(runtime / "bin/bbx-mcp", env) as session:
+            session.call("bbx_submit", repo=str(repo), branch="feat/jobs", request_id="req", verify_cmd="true",
+                         allow=["result"])
+            result = session.receive()["result"]
+            self.assertFalse(result["isError"], result)
+            self.assertEqual(json.loads(result["content"][0]["text"])["tickets"][0]["lease_id"], "lease")
+        with (self.cfg_dir / OCC_WRITERS_LOCK).open() as lock:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        (repo / "disconnected").touch()
+        finished = repo / "finished"
+        deadline = time.monotonic() + 10
+        while not finished.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(finished.read_text(), "lease:2")
+
+    def test_exported_mcp_calls_submit_exec_and_review(self) -> None:
         runtime = self.snap_a / "bbx-runtime"
         entry = self.plugins_dir / "bbx-runtime" / "bin" / "bbx-mcp"
         config = json.loads((runtime / "mcp_config.json").read_text(encoding="utf-8"))
@@ -32,16 +100,16 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
                  "scope": {"allowed": ["one.txt"]}},
                 {"slice_id": "two", "intent": "SLICE_TARGET=two.txt", "scope": {"allowed": ["two.txt"]}},
             ]
-            session.call("bbx_work", repo=str(repo), branch="feat/mcp", slices=slices, run_id="mcp-batch",
-                         verify_cmd="test -s one.txt || test -s two.txt", protect=["README.md"])
-            result = session.receive(timeout=40)["result"]
+            session.call("bbx_branch", repo=str(repo), branch="feat/mcp", goal="Inspect batch", gate="true")
+            result = session.receive()["result"]
+            self.assertFalse(result["isError"], result)
+            # Exercise large stdin, slice validation and the exported guard before OCC dispatch.
+            session.call("bbx_submit", 5, repo=str(repo), branch="feat/mcp", request_id="mcp-1",
+                         slices=slices, run_id="mcp-batch", verify_cmd="git push", protect=["README.md"])
+            result = session.receive()["result"]
             receipt = json.loads(result["content"][0]["text"])
-            self.assertFalse(result["isError"], receipt.get("failed_slices") or receipt.get("error"))
-            self.assertEqual(receipt["changed_files"], ["one.txt", "two.txt"])
-            self.assertEqual(receipt["run_id"], "mcp-batch")
-            _, status = self._run_bbx("status", str(repo), receipt["run_id"])
-            self.assertEqual([item["spec"]["scope"]["protected"] for item in status["run"]["slices"].values()],
-                             [["README.md"], ["README.md"]])
+            self.assertTrue(result["isError"], receipt)
+            self.assertEqual(receipt["code"], "VERIFY_CMD_DISALLOWED")
             session.call("bbx_exec", 2, repo=str(repo), sandbox="cow",
                          prompt_text="-COW_MUTATE_PROBE 'quoted'\n" + "中" * 23_000)
             result = session.receive(timeout=40)["result"]
@@ -62,10 +130,10 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
             self.assertTrue(result["isError"])
             self.assertNotEqual(json.loads(result["content"][0]["text"])["exit_code"], 0)
 
-    def test_post_tool_deduplicates_truncated_mcp_work_receipt(self) -> None:
-        repo = self.tmp / "large-work"
+    def test_post_tool_deduplicates_truncated_mcp_submit_receipt(self) -> None:
+        repo = self.tmp / "large-submit"
         self.init_repo(repo)
-        target = self.tmp / "large_work_cli.py"
+        target = self.tmp / "large_submit_cli.py"
         target.write_text(textwrap.dedent(f'''\
             import json
             import os
@@ -79,23 +147,24 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
             from contracts.ledger_contract import FactEventInput
 
             event = FactLedger(os.environ["BBX_LOG_DIR"]).append_event(FactEventInput(
-                component="worktree_occ", action="work", exit_code=0, repo=sys.argv[-1],
+                component="worktree_occ", action="submit", exit_code=0, repo=sys.argv[-1],
             ))
             receipt = {{
                 "details": {{"preflight_event_id": "nested", "ok": False,
                              "notes": ('中' + chr(34) + chr(92) + '}}],:') * 250_000}},
                 "preflight_event_id": event, "ok": True, "exit_code": 0,
-                "run_id": "a" * 32, "branch": "feat/large-work",
+                "run_id": "a" * 32, "branch": "feat/large-submit",
+                "tickets": [{{"lease_id": "lease-1"}}],
             }}
             print(json.dumps(receipt, ensure_ascii=False))
             '''), encoding="utf-8")
         entry = self.plugins_dir / "bbx-runtime" / "bin" / "bbx-mcp"
         arguments = {
-            "repo": str(repo), "branch": "feat/large-work", "intent": "SLICE_TARGET=large.txt",
-            "verify_cmd": "test -s large.txt",
+            "repo": str(repo), "branch": "feat/large-submit", "intent": "SLICE_TARGET=large.txt",
+            "verify_cmd": "test -s large.txt", "request_id": "large-1", "allow": ["large.txt"],
         }
         with mcp_session(entry, self._env({"BBX_RUNTIME_BIN": str(target)})) as session:
-            session.call("bbx_work", **arguments)
+            session.call("bbx_submit", **arguments)
             result = session.receive(timeout=40)["result"]
         self.assertFalse(result["isError"], result)
         output = result["content"][0]["text"]
@@ -105,14 +174,15 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(receipt["exit_code"], 0)
         self.assertIs(receipt["truncated"], True)
         self.assertTrue(receipt["raw_preview"])
+        self.assertEqual(receipt["tickets"], [{"lease_id": "lease-1"}])
         self.assertRegex(receipt["run_id"], r"^[0-9a-f]{32}$")
-        self.assertEqual(receipt["branch"], "feat/large-work")
+        self.assertEqual(receipt["branch"], "feat/large-submit")
         rows = ledger_rows(self.log_dir)
         event = next(row for row in rows if row["event_id"] == receipt["preflight_event_id"])
-        self.assertEqual(event["action"], "work")
+        self.assertEqual(event["action"], "submit")
 
         payload = json.dumps({
-            "cwd": str(repo), "toolCall": {"name": "bbx_work", "args": arguments}, "toolResult": result,
+            "cwd": str(repo), "toolCall": {"name": "bbx_submit", "args": arguments}, "toolResult": result,
         })
         self.assertEqual(self._run_hook("PostToolUse", payload), (0, ""))
         self.assertEqual(ledger_rows(self.log_dir), rows)
@@ -124,7 +194,7 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
             "cwd": str(repo),
             "conversationId": "lead-01",
             "transcriptPath": str(lead_transcript),
-            "toolCall": {"name": "bbx_work", "args": arguments},
+            "toolCall": {"name": "bbx_submit", "args": arguments},
             "toolResult": result,
         })
         self.assertEqual(self._local_hook(self.runtime, "PostToolUse", lead_payload), (0, ""))

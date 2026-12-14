@@ -13,16 +13,17 @@ flowchart LR
   Current --> OB["bbx-observer<br/>纯只读 sidecar_sdk 运行态与账本面板"]
 ```
 
-AGY 或 Codex 主控持有 `main`，先登记 `child_wt` 和分支契约，再用分支锁唤起队长。每个交付分支由一名队长负责，每个切片由一名 Codex 工兵实现和验测。
-
 ```mermaid
 flowchart TB
   L1["Layer 1 · main 主仓 ↔ 主控 AGY / Codex<br/>规划 · 1 轮原地小改/显式直改 · 并发派队长 · 验收与 merge-main 人工确认"]
   L2["Layer 2 · child_wt (每个 feat/&lt;slug&gt;) ↔ 分支队长 bbx-squad-lead<br/>探路 · 多波派工与恢复 · 整合 · git merge &lt;base&gt; · 收口审查"]
   L3["Layer 3 · jj 工作区 wt-&lt;slice_id&gt; ↔ Codex 工兵<br/>编辑文件与聚焦检查"]
   L1 -->|"bbx branch → 分支锁"| L2
-  L2 -->|"bbx work（继承分支契约与待修报告）"| L3
-  L3 -.->|"deliverables → 运行时导出候选提交、验测、落票合流"| L2
+  L2 -->|"bbx_submit → 租约与票据"| Host["独立作业宿主"]
+  Host -->|"启动"| L3
+  L3 -.->|"deliverables"| Host
+  Host -.->|"候选 OID → bbx_wait 复核、验测与吸纳"| L2
+  L2 -->|"bbx_abort 中止或解封"| OCC["租约管理"]
   L2 -->|"bbx review（定格 base_ref 与 HEAD）"| Review["独立 CoW 审查副本<br/>先实跑门禁 · 按需做意图与代码审查"]
   Review -.->|"审查回执 repo_head_sha"| L2
   L2 -.->|"交回 (feat/*, verified_sha == reviewed_sha)"| L1
@@ -43,33 +44,37 @@ flowchart TB
 | `boxes/observer_ui/` | 通过 `sidecar_sdk` 只读展示吞吐、活跃工兵、合流与事件 | 禁写接口、架构图谱和私有会话扫描 | 只读账本与 `bbx status --pool` |
 | `assembly/` · `scripts/checks/` | 依赖注入、只读快照、原子切流、静态围栏 | 禁业务逻辑与测试特判 | 四层主干 → 只读三件套 |
 
-## 3. 运行时入口、乐观派工与只读观测
+## 3. 运行时入口、异步派工与只读观测
 
-`bbx-runtime` 的 [CLI 契约](../contracts/cli_contract.py) 10.6 定义 14 个子命令。[无状态 Stdio MCP 桥](../assembly/bbx_mcp.py) 据此派生 11 个工具。`lead`、`recast` 与 `gc` 仅经 CLI 暴露。
+`bbx-runtime` 的 [CLI 契约](../contracts/cli_contract.py) 11.0 定义 16 个子命令。[无状态 Stdio MCP 桥](../assembly/bbx_mcp.py) 据此派生 13 个工具。`lead`、`recast` 与 `gc` 仅经 CLI 暴露。
 
-Codex 在已启用项目的根会话加载 [主控规程](../boxes/conductor/prompts/CODEX.md)。主控选择分工与档位，`lead` 从实例生成分支锁，AGY 通信会话调用原生队长。模型回传摘要，OCC 核对新审查、目标、基准与干净 HEAD。Codex 树干经 CLI 和 MCP 共用的原生弹窗逐次确认。OCC 等待时释放锁，重新加锁后复核证据再快进。AGY 仍使用宿主 `force_ask`。
+Codex 主控按[规程](../boxes/conductor/prompts/CODEX.md)用 `lead` 生成分支锁，经 AGY 通信会话唤起队长。子分支 `feat/<plan>--<sub>` 用 `--base` 绑定树干 `feat/<plan>`，主控用 `bbx_merge_branch` 合回父分支，免确认。仅树干可用 `bbx_merge_main`，AGY 触发 `force_ask`，Codex 弹窗确认。等待确认时释放锁，重新加锁复核后快进。
 
-Plan 树干 `feat/<plan>` 从 `main` 迁出。单线直接在树干派工。并行子分支 `feat/<plan>--<sub>` 用 `--base` 绑定树干，受审后由主控用 `merge-branch` 合回冻结父分支，无需确认。只有树干可用 `merge-main` 合回 `main` 并触发确认。
+`bbx_branch` 冻结分支实例、基准、保护范围、计划或目标、门禁与预算。契约变化递增版本，重建轮换实例 ID。工兵继承计划和同实例同版本的最新阻断报告。
 
-`bbx branch` 在共享 Git 目录 `.git/bbx/instances/` 冻结 `instance_id`、`contract_version`、`base_ref`、`protect`、`plan` 或 `goal`、`gate` 与可选会话目录。契约变化递增版本，实例重建轮换 ID。单片派工常用 `repo`、`branch`、`verify_cmd` 三键。并行切片可在写入范围内独立修改共享枢纽。工兵继承计划和同实例同版本的最新阻断报告路径。独立调用可显式传参。
+`bbx_submit` 按 `request_id` 幂等登记，预扣额度并持久化整批票据，启动独立作业宿主后立即返回票据。原参重放返回原票，同号异参报 `REQUEST_CONFLICT`。票据绑定实例、批次、切片、`lease_id`、`generation`、`attempt_id` 与 `binding`。
+
+`ScopeLease` 的 `X` 按路径模式排他，统一 NFD 与大小写折叠，含未创建路径，无法证明模式不相交时拒绝并发。交卷核验重命名两端。`R-pin` 将可选 `read_pins` 冻结为 Git `(path, blob_oid)` 读集，吸纳时漂移报 `API_PIN_DRIFT`。
 
 切片硬依赖 `jj >= 0.48`，预检失败报 `JJ_VERSION_UNSUPPORTED`。OCC 在主仓外按分支实例创建 Git 与 jj 共址的隔离仓，每次建区先同步冻结基线，再用 `jj workspace add` 按批次、切片和代次创建独立工作区。
 
-工兵回执中的结构化清单由 `TurnResult.deliverables` 传递，列全相对 `base_sha` 的改动。`completed` 清单非空，`blocked` 空清单不产生新候选。运行时用临时索引仅纳入清单改动，以 `git commit-tree -p <base_sha>` 导出单个 Git 候选提交。验测、落票与恢复以持久化的候选 OID 为准。
+独立作业宿主脱离 MCP stdio，断连不影响执行。工兵用 `TurnResult.deliverables` 列全相对 `base_sha` 的改动。`completed` 清单非空，`blocked` 空清单不产新候选。仅宿主按清单用临时索引与 `git commit-tree -p <base_sha>` 导出一次候选，持久化 `manifest_sha256` 与 `candidate_oid`。
 
-OCC 在批次锁内、策略锁外用 `merge-tree` 重放切片，在干净候选检出中去重执行共享路径的 `verify_cmd`。验测失败阻断完整合流，`handoff` 逐片验测、报告冲突并合入兼容的已落票切片。`work` 同 `run_id` 重试先恢复 `pending_landing`、免模型补落 `pending_stage`，再携诊断续接无围栏硬错误的未落票会话。`124` 超时仅在围栏通过、会话已绑定且草稿有新进展时自动续跑一次。
+`bbx_wait` 用 `wait_any` 有界等待（默认 240 秒），冻结分支尖端与读集，复核摘要、候选和范围，以 `git merge-tree` 构造合并候选。锁外在干净检出执行 `verify_cmd`，通过后重新加锁，复核实例、代次、租约、保护范围、读集与尖端，CAS 吸纳到 `child_wt` 并释放租约。工作树脏时报 `DIRTY_WORKTREE`。
 
-队长在已登记的 `child_wt` 按 `handoff` 回执整合，切片语义冲突可用 `bbx run <repo> <run_id> <slice_id> --rebase-target --auto-stage` 交原切片修正并复验。
+`bbx_abort` 显式中止，按池实例、线程、轮次、租约与代次核实停止。宿主失联且停止未确认或共享池异常退出时，受影响作业进入 `UNKNOWN`，保留写占位，禁止重派和复用工作区。核验池端停止或外部绑定实证后方可解封。
 
-`bbx review` 确认 `child_wt` 干净，锁定 `HEAD` 与冻结的 `base_ref`，取三点差异并在 CoW Git 检出中先跑 `gate`。失败返回 `REVIEW_GATE_FAILED`，跳过模型和归档，不扣修复轮次。上轮审查同版本且意图对齐的 `PASS`，遇基准快进、零交集干净同步且无 `focus` 时可直接刷新报告。纯汇总树干的已审合流链覆盖整支差异、冻结总门禁通过且无额外审查要求时，也跳过模型。其余通过门禁的审查由模型使用同快照模板、Schema 和 `gate_verified`，免重跑门禁。OCC 按实例校验并在树外只读归档报告。仅基准漂移时修复轮次维持原值。队长每次至多修复复审 2 轮，主控可按收敛证据在原边界内续批，单分支累计至多 8 轮。同步合并保留 `landed_oid` 祖先链供 `gc` 回收，合入按实例封存或清理快照。
+`bbx_run`、`bbx_land_batch` 禁止无租约启动或发布，`bbx_update_spec` 改范围重查 `X` 互斥。`bbx_reverify` 复验已有候选。
 
-`bbx exec` 用 `readonly` 探路与核验计划，用 `cow` 对已提交快照隔离排障，以 `repo_head_sha` 核对受验提交。工兵与审查器加载工作树根 `AGENTS.md`。`bbx status` 列出活跃分支契约，并按契约版本、受审 HEAD 与分支基准计算审查新鲜度。观测面板只读展示脱敏指标与账本。仓外工具无锁读取事实账本与 Git 元数据。
+`bbx_review` 确认 `child_wt` 干净，锁定 `HEAD` 与冻结的 `base_ref`，取三点差异并在 CoW Git 检出中先跑 `gate`。失败返回 `REVIEW_GATE_FAILED`，跳过模型和归档，不扣修复轮次。同版本、意图对齐的 `PASS` 遇基准快进且无交集、干净同步、无 `focus` 时可刷新报告。纯汇总树干的已审合流链覆盖全部差异、总门禁通过且无额外审查要求时也跳过模型。其余由模型按快照模板审查，报告在树外只读归档。仅基准漂移时修复轮次不变。队长每批至多修复复审 2 轮，单分支累计至多 8 轮。
+
+`bbx_exec` 用 `readonly` 探路与核验计划，用 `cow` 对已提交快照隔离排障，以 `repo_head_sha` 核对受验提交。工兵与审查器加载工作树根 `AGENTS.md`。`bbx_status` 严格只读，统计查询也不建锁、不改权限。它列出活跃分支契约，并按契约版本、受审 HEAD 与分支基准计算审查新鲜度。观测面板只读展示脱敏指标与账本。仓外工具无锁读取事实账本与 Git 元数据。
 
 ## 4. 全局架构红线
 
 1. **四层单向依赖**：`boxes/` 各盒仅可导入标准库、`vocab/`、`contracts/` 与自身模块。`check_box_boundaries.py` 禁跨盒导入、编排包混入代码及引用废弃标志。
-2. **安全守卫防止 AI 误操作和偷懒（prevent AI slips and laziness）**。`work` 派工与 `cow` 审查分别使用 jj 工作区与 Git CoW 副本，由 `git_fence` 和 RPC 审批约束写入与 Git 操作。`readonly` 保留内核 `bbx_readonly`，拒绝访问 `~/.netrc` 等凭据，工兵与受限子代理对 brain/ 只读（主控保留自身工件读写权限）。`.bbx-worktrees-*` 下除 `children` 子目录（`child_wt`）外的切片工作树对主控只读，写删操作、切片内非只读命令与指向切片的 `--out` 均返回 `deny`。`PreToolUse` 对空输入或损坏载荷返回 `deny`。主控的 `update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。`merge-main`（CLI 与 MCP），以及主控执行 `git merge`（已检出 `feat/*` 且通过守卫检查的非交互合并除外）、`git rebase`、`git reset` 等原生合并或破坏性 Git 命令、`git push`、`gc --apply` 或发布脚本时，钩子均返回带命中项说明的 `force_ask`，嵌套 Shell 超过三层时主控需确认，工兵被拒绝。禁止工兵推送。`untrusted` 会话禁止写文件与执行命令，凭据与 Codex 敏感配置受单调拦截。
-3. **三级并发锁与候选审计**。共享 Git 目录下的锁按切片锁 → 批次锁 → 策略锁顺序嵌套，策略锁只护短临界区。OCC 独立校验工作区绑定与候选 OID，审计提交身份、符号链接、写入范围和保护路径（含重命名两端），拒绝超过 `2 MiB` 的 blob。
-4. **单指针只读快照与平滑交接**：所有运行态入口统一经 `~/.gemini-codex-runs/releases/current` 指向 `chmod -R a-w` 快照；发布切流须先排空旧池并释放启动锁后再执行快照冒烟，支持一键回退至任意 V10 快照。
+2. **安全守卫防止 AI 误操作和偷懒（prevent AI slips and laziness）**。`submit` 派工与 `cow` 审查分别使用 jj 工作区与 Git CoW 副本，由 `git_fence` 和 RPC 审批约束写入与 Git 操作。`readonly` 保留内核 `bbx_readonly`，拒绝访问 `~/.netrc` 等凭据，工兵与受限子代理对 brain/ 只读（主控保留自身工件读写权限）。`.bbx-worktrees-*` 下除 `children` 子目录（`child_wt`）外的切片工作树对主控只读，写删操作、切片内非只读命令与指向切片的 `--out` 均返回 `deny`。`PreToolUse` 对空输入或损坏载荷返回 `deny`。主控的 `update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。`merge-main`（CLI 与 MCP），以及主控执行 `git merge`（已检出 `feat/*` 且通过守卫检查的非交互合并除外）、`git rebase`、`git reset` 等原生合并或破坏性 Git 命令、`git push`、`gc --apply` 或发布脚本时，钩子均返回带命中项说明的 `force_ask`，嵌套 Shell 超过三层时主控需确认，工兵被拒绝。禁止工兵推送。`untrusted` 会话禁止写文件与执行命令，凭据与 Codex 敏感配置受单调拦截。
+3. **三级并发锁与候选审计**。共享 Git 目录下仅按 `policy_lock → run_lock → slice_lock` 单向嵌套，物理锁仅保护元数据变更，执行模型或 `verify_cmd` 前全部释放。OCC 独立校验工作区绑定与候选 OID，审计提交身份、符号链接、写入范围和保护路径（含重命名两端），拒绝超过 `2 MiB` 的 blob。
+4. **单指针只读快照与平滑交接**：所有运行态入口统一经 `~/.gemini-codex-runs/releases/current` 指向 `chmod -R a-w` 快照；发布切流须先排空旧池和旧版 OCC 写操作，释放启动锁后执行快照冒烟。MCP 桥拒绝契约版本不匹配的调用。
 5. **绑定分支实例与保护并集**。分支锁绑定队长的仓库、分支和保护范围，守卫对派工、恢复及 `child_wt` 写入执行锁内保护与当前快照保护的并集。恢复须匹配分支实例，合流复核切片规约与当前快照保护。分支审查输出位于工作树外。
-6. **同源静态验测与受审提交交付**。守卫静态校验 `verify_cmd` 与 `gate`。宿主在干净临时检出中验测候选，通过后落票。队长凭 `repo_head_sha` 确认 `reviewed_sha == verified_sha`。分支交卷后主控顺次合入。分叉时队长在 `child_wt` 执行 `git merge --no-edit <base>` 后重送审，`<base>` 取快照基准短名，上游触及保护项时交回主控。
+6. **同源静态验测与受审提交交付**。守卫静态校验 `verify_cmd` 与 `gate`。开审、归档与合入均复核无未处置租约（`ACTIVE`、`SUBMITTED`、`UNKNOWN`、`ORPHAN_PARKED`）。两种主控交付均要求新鲜的 `PASS`、意图对齐且 `reviewed_sha == verified_sha == HEAD`。分支交卷后主控顺次合入。分叉时队长在 `child_wt` 执行 `git merge --no-edit <base>` 后重送审，`<base>` 取快照基准短名，上游触及保护项时交回主控。

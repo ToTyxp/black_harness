@@ -15,7 +15,8 @@ import time
 from contracts.guard_contract import RpcApprovalRequest
 from contracts.model_policy import resolve_role_turn_policy
 from contracts.runner_contract import (
-    ApprovalHandler, CancelCheck, PoolLiveSnapshot, ProbeSnapshot, SeatbeltDenyLookup, TurnRequest, TurnResult,
+    ApprovalHandler, CancelCheck, PoolBinding, PoolLiveSnapshot, ProbeSnapshot, SeatbeltDenyLookup,
+    StopConfirmation, TurnRequest, TurnResult,
     WORKER_RECEIPT_SCHEMA, parse_deliverables,
 )
 from vocab.errors import BbxError
@@ -29,7 +30,7 @@ from .transport import (
     LAUNCH_LOCK, LOCK, PACKAGE_ROOT, PoolTransport, TurnCancelled,
     UnixPoolTransport, check_cancelled, control, exchange,
 )
-from .wire import APPROVAL_METHODS, approval_payload, encode
+from .wire import APPROVAL_METHODS, approval_payload, encode, valid_lease
 
 
 @dataclass
@@ -62,6 +63,38 @@ class CodexRunner:
             active_turns=status["active_turns"], live_turns=tuple(status["live_turns"]),
             recent_tok_per_sec=status["recent_tok_per_sec"], cache_hit_rate=status["cache_hit_rate"],
         )
+
+    def confirm_turn_stopped(
+        self, *, pool_instance_id: str, lease_id: str, generation: int,
+        thread_id: str | None = None, turn_id: str | None = None,
+    ) -> StopConfirmation:
+        return self._turn_control("confirm_stopped", PoolBinding(
+            pool_instance_id, thread_id, turn_id, lease_id, generation,
+        ))
+
+    def interrupt_turn(
+        self, *, pool_instance_id: str, lease_id: str, generation: int,
+        thread_id: str | None = None, turn_id: str | None = None,
+    ) -> StopConfirmation:
+        return self._turn_control("interrupt", PoolBinding(
+            pool_instance_id, thread_id, turn_id, lease_id, generation,
+        ))
+
+    def _turn_control(self, action: str, binding: PoolBinding) -> StopConfirmation:
+        try:
+            request = {"action": action, **asdict(binding)}
+            with exchange(self.transport, self.config_dir, request) as (_, stream):
+                result = StopConfirmation(**stream.read(CONTROL_TIMEOUT))
+        except (OSError, ValueError, KeyError, TypeError):
+            return StopConfirmation(False, "pool_unavailable")
+        if type(result.confirmed) is not bool or (result.confirmed and (
+            result.pool_instance_id != binding.pool_instance_id
+            or not result.thread_id or not result.turn_id
+            or binding.thread_id not in (None, result.thread_id)
+            or binding.turn_id not in (None, result.turn_id)
+        )):
+            return StopConfirmation(False, "binding_mismatch")
+        return result
 
     def probe(self) -> ProbeSnapshot:
         errors = []
@@ -265,6 +298,8 @@ def _request(req: TurnRequest) -> dict:
         raise ValueError("Only worker turns use the worktree sandbox")
     if req.session_id is not None and (not isinstance(req.session_id, str) or not req.session_id):
         raise ValueError("Invalid Codex session ID")
+    if (req.lease_id is not None or req.generation is not None) and not valid_lease(req.lease_id, req.generation):
+        raise ValueError("Invalid lease ID or generation")
     model = req.model
     if req.budget and model is None:
         model = req.budget.frozen_model
@@ -284,6 +319,7 @@ def _request(req: TurnRequest) -> dict:
     return {
         "cwd": str(cwd), "repo": str(repo), "prompt": req.prompt, "sandbox": req.sandbox,
         "model": policy.model,
+        "lease_id": req.lease_id, "generation": req.generation,
         "effort": policy.effort,
         "budget": asdict(req.budget) if req.budget is not None else None,
         "service_tier": policy.service_tier_preference[0] if req.service_tier is not None else None,
@@ -298,10 +334,13 @@ def _result(req: TurnRequest, response: dict) -> TurnResult:
     if type(code) is not int:
         raise ValueError("Invalid pool turn status")
     raw = response.get("final", "")
+    pool_exited = response.get("pool_exited") is True
     fields = {
         "session_id": response.get("session_id") or req.session_id,
         "started_attempt_ids": tuple(response.get("started_attempt_ids", ())),
-        "start_unknown": req.budget is not None and response.get("start_unknown") is not False,
+        "pool_instance_id": response.get("pool_instance_id"), "turn_id": response.get("turn_id"),
+        "pool_exited": pool_exited,
+        "start_unknown": pool_exited or (req.budget is not None and response.get("start_unknown") is not False),
         "raw_text": raw, "metrics": response.get("metrics", {}),
     }
     if code or req.output_schema is None:

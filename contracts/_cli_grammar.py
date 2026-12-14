@@ -65,15 +65,17 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--action", choices=tuple(RELAY_RESUME)),
         ),
     ),
-    "work": SubcommandSpec(
-        "work",
+    "submit": SubcommandSpec(
+        "submit",
         options=(
             OptionSpec("--branch", required=True),
+            OptionSpec("--request-id", required=True),
             OptionSpec("--intent"),
-            OptionSpec("--slices", mutex_group="work_mode"),
-            OptionSpec("--slices-file", file_operand=True, mutex_group="work_mode", mcp_exposed=False),
+            OptionSpec("--slices", mutex_group="submit_mode"),
+            OptionSpec("--slices-file", file_operand=True, mutex_group="submit_mode", mcp_exposed=False),
             OptionSpec("--verify-cmd"),
             OptionSpec("--allow"),
+            OptionSpec("--read-pins"),
             OptionSpec("--protect"),
             OptionSpec("--context-refs"),
             OptionSpec("--plan", file_operand=True),
@@ -83,6 +85,22 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--effort", choices=WORKER_REASONING_EFFORTS),
             OptionSpec("--max-attempts", dest="max_attempts"),
             OptionSpec("--run-id"),
+        ),
+    ),
+    "wait": SubcommandSpec(
+        "wait",
+        options=(
+            OptionSpec("--branch", required=True),
+            OptionSpec("--lease-ids"),
+            OptionSpec("--timeout-sec", dest="timeout_sec"),
+        ),
+    ),
+    "abort": SubcommandSpec(
+        "abort",
+        options=(
+            OptionSpec("--branch", required=True),
+            OptionSpec("--lease-id", required=True),
+            OptionSpec("--reason", default=""),
         ),
     ),
     "review": SubcommandSpec(

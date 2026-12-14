@@ -44,6 +44,22 @@ class FactLedgerTests(unittest.TestCase):
         records = [json.loads(line) for line in daily.read_bytes().splitlines()]
         self.assertEqual([record["event_id"] for record in records], [first, second])
 
+    def test_provider_allowlist_applies_to_storage_and_untrusted_projection(self):
+        providers = ("codex", "agy", None, "/private/session")
+        for provider in providers:
+            self.ledger.append_event(FactEventInput("other", "probe", 0, provider=provider))
+        records = [
+            json.loads(line) for daily in sorted(self.events.glob("*.jsonl"))
+            for line in daily.read_bytes().splitlines()
+        ]
+        for provider, local in zip(providers, records, strict=True):
+            projected = to_outbound_allowlist_record({**local, "provider": provider})
+            for record in (local, projected):
+                if provider in ("codex", "agy"):
+                    self.assertEqual(record["provider"], provider)
+                else:
+                    self.assertNotIn("provider", record)
+
     def test_work_action_is_preserved_in_storage_and_projection(self):
         event_id = self.ledger.append_event(FactEventInput("worktree_occ", "work", 0))
         (daily,) = self.events.glob("*.jsonl")

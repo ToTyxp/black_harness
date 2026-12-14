@@ -41,4 +41,4 @@ from ._cli_options import (
 from .model_policy import VALID_REASONING_EFFORTS as VALID_REASONING_EFFORTS
 
 # The MCP bridge reads this literal from the target runtime snapshot.
-CLI_CONTRACT_VERSION = "10.6"
+CLI_CONTRACT_VERSION = "11.0"

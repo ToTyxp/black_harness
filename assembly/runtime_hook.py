@@ -19,9 +19,12 @@ if not __package__:
 from assembly.container import (
     AGY_SESSION_ID_RE, RuntimeContainer, build_runtime, find_agy_session, merge_receipt_key, safe_append_event,
 )
+from boxes.fact_ledger import iter_agy_events
 from contracts.cli_contract import normalize_host_mcp_tool
 from contracts.guard_contract import HostToolRequest
+from contracts.json_strict import load_json_strict
 from contracts.ledger_contract import FactEventInput
+from vocab import BbxError
 
 HookEvent = Literal["PreToolUse", "PostToolUse", "Stop"]
 
@@ -155,7 +158,7 @@ def handle_pre_tool_use(raw_stdin: str, rt: RuntimeContainer) -> dict[str, Any]:
     try:
         if not raw_stdin or not raw_stdin.strip():
             raise ValueError("Empty PreToolUse stdin")
-        payload = json.loads(raw_stdin)
+        payload = load_json_strict(raw_stdin, phase="hook")
         if not isinstance(payload, dict):
             raise ValueError("PreToolUse stdin must be a JSON object")
         req = _build_host_request(payload)
@@ -280,8 +283,8 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
     if not raw_stdin or not raw_stdin.strip():
         return
     try:
-        payload = json.loads(raw_stdin)
-    except ValueError:
+        payload = load_json_strict(raw_stdin, phase="hook")
+    except BbxError:
         return
     if not isinstance(payload, dict):
         return
@@ -344,19 +347,26 @@ def handle_stop(raw_stdin: str, rt: RuntimeContainer) -> None:
     if not raw_stdin or not raw_stdin.strip():
         return
     try:
-        payload = json.loads(raw_stdin)
-    except ValueError:
+        payload = load_json_strict(raw_stdin, phase="hook")
+    except BbxError:
         return
     if not isinstance(payload, dict):
         return
-    conv_id = str(payload.get("conversationId") or "").strip()
+    conv_id = _opt_str(payload, "conversationId").strip()
     if not AGY_SESSION_ID_RE.fullmatch(conv_id):
         return
-    transcript_path = str(payload.get("transcriptPath") or "").strip()
+    transcript_path = _opt_str(payload, "transcriptPath").strip()
     if not transcript_path:
         return
     ws = _extract_workspace(payload) or str(payload.get("cwd") or "").strip()
     canon_ws = _canon_path_if_exists(ws)
+    # Planner usage is independent of plan artifacts and session pointer deduplication.
+    if Path(transcript_path).name == "transcript.jsonl":
+        try:
+            for event in iter_agy_events(transcript_path, session_id=conv_id, workspace=canon_ws):
+                safe_append_event(rt.ledger, event)
+        except (OSError, ValueError):
+            pass
     if not canon_ws:
         return
     last_input = str(payload.get("lastUserInput") or "")

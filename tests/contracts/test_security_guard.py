@@ -246,6 +246,27 @@ class HostAuthenticationTests(_SecurityGuardTestCase):
 
 
 class BranchBbxTests(_SecurityGuardTestCase):
+    def test_lease_commands_require_bound_repo_branch_and_protection(self):
+        for command, options in (
+            ("submit", {"request_id": "req-1", "intent": "Test", "read_pins": ["api.py"], "verify_cmd": "true"}),
+            ("wait", {"lease_ids": ["lease-1"], "timeout_sec": 5}),
+            ("abort", {"lease_id": "lease-1", "reason": "cancel"}),
+        ):
+            args = {"repo": str(self.repo), "branch": "topic", **options}
+            with self.subTest(command=command):
+                self.assert_bbx("allow", command, args)
+                self.assert_bbx("deny", command, args, login="")
+                self.assert_bbx("deny", command, args, login=self.lock, binding=None)
+                self.assert_bbx("deny", command, {**args, "repo": str(self.outside)}, login=self.lock)
+                self.assert_bbx("deny", command, {**args, "branch": "feat/other"}, login=self.lock)
+                self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(self.child, True)
+                self.assert_bbx("allow", command, args, login=self.lock)
+                self.assert_bbx("deny", command, args, login=self.protected_lock)
+                self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(
+                    self.child, True, ("docs/**", "café?.md"),
+                )
+                self.assert_bbx("allow", command, args, login=self.protected_lock)
+
     def test_squad_lead_requires_positive_branch_binding(self):
         run = {"repo": str(self.repo), "run_id": "run-1"}
         sliced = {**run, "slice_id": "other-slice"}
@@ -284,8 +305,8 @@ class BranchBbxTests(_SecurityGuardTestCase):
         self.binding.resolve_child_worktree.return_value = None
         self.assert_bbx("deny", "status", {}, login=self.protected_lock)
 
-    def test_branch_work_and_scope_patches_preserve_protection(self):
-        base = {"repo": str(self.repo), "branch": "refs/heads/feat/topic"}
+    def test_branch_submit_and_scope_patches_preserve_protection(self):
+        base = {"repo": str(self.repo), "request_id": "req-1", "branch": "refs/heads/feat/topic"}
         full = ["Docs/", "CAFE\u0301?.MD"]
         partial = full[:1]
         intent = {**base, "intent": "Test", "verify_cmd": "python3 -B -m unittest"}
@@ -307,14 +328,17 @@ class BranchBbxTests(_SecurityGuardTestCase):
             ({**base, "slices": batch({**complete, "verify_cmd": "cat ~/.netrc"})}, "deny"),
         ):
             with self.subTest(payload=payload):
-                self.assert_bbx(action, "work", payload, login=self.protected_lock)
-        self.assert_bbx("allow", "work", intent, login=self.lock)
-        files = ("work", str(self.repo), "--branch", "feat/topic", "--slices-file", str(self.brain / "batch.json"))
+                self.assert_bbx(action, "submit", payload, login=self.protected_lock)
+        self.assert_bbx("allow", "submit", intent, login=self.lock)
+        files = (
+            "submit", str(self.repo), "--request-id", "req-1", "--branch", "feat/topic",
+            "--slices-file", str(self.brain / "batch.json"),
+        )
         for tail, action in (((), "deny"), (("--protect", ",".join(partial)), "deny"),
                              (("--protect", ",".join(full)), "allow")):
             self.assertEqual(self.host(command=self.bbx(*files, *tail), login=self.protected_lock).action, action)
         self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(self.child, False)
-        self.assert_bbx("allow", "work", {**intent, "protect": full}, login=self.protected_lock)
+        self.assert_bbx("allow", "submit", {**intent, "protect": full}, login=self.protected_lock)
 
         run = {"repo": str(self.repo), "run_id": "run-1", "slice_id": "security"}
         for patch, action in (
@@ -326,24 +350,24 @@ class BranchBbxTests(_SecurityGuardTestCase):
                 self.assert_bbx(action, "update-spec", {**run, "patch": patch}, login=self.protected_lock)
         repo = str(self.repo)
         for words in (
-            ("work", repo, "--branch", "feat/topic", "--slices=-", "--protect", ",".join(full)),
+            ("submit", repo, "--request-id", "req-1", "--branch", "feat/topic", "--slices=-", "--protect", ",".join(full)),
             ("update-spec", repo, "run-1", "security", "--patch=-"),
         ):
             self.assertEqual(self.host(command=self.bbx(*words), login=self.protected_lock).action, "deny")
         # MCP may transport a large inline payload via stdin after checking the raw objects.
         large = {**base, "slices": [{"slice_id": "one", **complete, "intent": "x" * 70000}]}
-        _, stdin = mcp_args_to_cli_argv("work", large)
+        _, stdin = mcp_args_to_cli_argv("submit", large)
         self.assertIsNotNone(stdin)
-        tool, payload = self.mcp_calls("work", large)[2]
+        tool, payload = self.mcp_calls("submit", large)[2]
         self.assertEqual(self.host(tool, args=payload, login=self.protected_lock).action, "allow")
 
     def test_snapshot_protection_applies_to_every_branch_lead_write_path(self):
         self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(self.child, True, ("frozen.txt",))
         base = {"repo": str(self.repo), "branch": "feat/topic"}
-        work = {**base, "verify_cmd": "true"}
-        self.assert_bbx("allow", "work", work, login=self.lock)
-        self.assert_bbx("deny", "work", {**work, "protect": ["docs/**"]}, login=self.protected_lock)
-        self.assert_bbx("allow", "work", {**work, "protect": ["docs/**", "Café?.md"]}, login=self.protected_lock)
+        submit = {**base, "request_id": "req-1", "verify_cmd": "true"}
+        self.assert_bbx("allow", "submit", submit, login=self.lock)
+        self.assert_bbx("deny", "submit", {**submit, "protect": ["docs/**"]}, login=self.protected_lock)
+        self.assert_bbx("allow", "submit", {**submit, "protect": ["docs/**", "Café?.md"]}, login=self.protected_lock)
         self.assert_bbx("allow", "review", base, login=self.lock)
         self.assert_bbx("deny", "review", {**base, "out": str(self.child / "review.json")}, login=self.lock)
         self.assert_bbx("deny", "exec", {
@@ -757,10 +781,16 @@ class BranchShellTests(_SecurityGuardTestCase):
 
 
 class CoordinatorBbxTests(_SecurityGuardTestCase):
+    def test_retired_work_is_denied_for_cli_and_mcp(self):
+        args = {"repo": str(self.repo), "branch": "feat/topic", "intent": "Test", "verify_cmd": "true"}
+        cli = ("work", str(self.repo), "--branch", "feat/topic", "--intent", "Test", "--verify-cmd", "true")
+        for login in ("Root request", self.lock):
+            self.assert_bbx("deny", "work", args, login=login, cli=cli)
+
     def test_coordinator_cli_supports_the_consolidated_commands(self):
         repo = str(self.repo)
         for args in (
-            ("work", repo, "--branch", "feat/topic", "--slices", "[]", "--max-attempts", "2"),
+            ("submit", repo, "--request-id", "req-1", "--branch", "feat/topic", "--slices", "[]", "--max-attempts", "2"),
             ("status", "--pool", "--probe"),
             ("gc", repo),
             ("reverify", repo, "run-1", "security", "--auto-stage"),
@@ -785,9 +815,12 @@ class CoordinatorBbxTests(_SecurityGuardTestCase):
     def test_cli_classification_uses_shared_option_validation(self):
         repo = str(self.repo)
         for args in (
-            ("work", repo, "--branch", "feat/topic", "--intent", "Read files"),
-            ("work", repo, "--branch", "feat/topic", "--slices", "[]", "--allow", "docs/**"),
-            ("work", repo, "--branch", "feat/topic", "--slices", "{}"),
+            ("submit", repo, "--branch", "feat/topic", "--slices", "[]"),
+            ("wait", repo, "--branch", "feat/topic", "--lease-ids", "one,,two"),
+            ("abort", repo, "--branch", "feat/topic"),
+            ("submit", repo, "--request-id", "req-1", "--branch", "feat/topic", "--intent", "Read files"),
+            ("submit", repo, "--request-id", "req-1", "--branch", "feat/topic", "--slices", "[]", "--allow", "docs/**"),
+            ("submit", repo, "--request-id", "req-1", "--branch", "feat/topic", "--slices", "{}"),
             ("exec", repo, "--prompt", "prompt.md", "--prompt-text", "Review files"),
             ("status", repo, "", "security"),
             ("run", repo, "run-1", "security", "--findings", "[1]"),
@@ -797,14 +830,17 @@ class CoordinatorBbxTests(_SecurityGuardTestCase):
                 self.assertIsNone(self.guard.classify_bbx_command(command, str(self.wt)))
                 self.assertEqual(self.host(command=command).action, "deny")
 
-    def test_coordinator_cli_work_accepts_comma_separated_and_json_array_options(self):
-        work = ("work", str(self.repo), "--branch", "feat/topic", "--intent", "Test", "--verify-cmd", "true")
+    def test_coordinator_cli_submit_accepts_comma_separated_and_json_array_options(self):
+        submit = (
+            "submit", str(self.repo), "--request-id", "req-1", "--branch", "feat/topic",
+            "--intent", "Test", "--verify-cmd", "true",
+        )
         for value, action in (
             ("docs/**,README.md", "allow"), ('["docs/**", "README.md"]', "allow"),
             ("docs/**,,README.md", "deny"), ("[broken", "deny"),
         ):
             with self.subTest(value=value):
-                self.assertEqual(self.host(command=self.bbx(*work, "--allow", value)).action, action)
+                self.assertEqual(self.host(command=self.bbx(*submit, "--allow", value)).action, action)
 
     def test_classification_prefixes_and_confirmation(self):
         command = self.bbx("run", str(self.repo), "run-1", "security", "--continue", "--note=some text")
@@ -817,7 +853,10 @@ class CoordinatorBbxTests(_SecurityGuardTestCase):
         self.assertEqual(self.host(command=command).action, "allow")
         self.assertEqual(
             self.host(
-                command=self.bbx("work", str(self.repo), "--branch", "feat/topic", "--intent", "Test", "--verify-cmd", "true")
+                command=self.bbx(
+                    "submit", str(self.repo), "--request-id", "req-1", "--branch", "feat/topic",
+                    "--intent", "Test", "--verify-cmd", "true",
+                )
             ).action,
             "allow",
         )
@@ -902,7 +941,9 @@ class CoordinatorBbxTests(_SecurityGuardTestCase):
         run = {**repo, "run_id": "run-1"}
         bound = {**run, "slice_id": "security"}
         for subcommand, args, action in (
-            ("work", {**repo, "branch": "feat/topic", "intent": "Test", "verify_cmd": "git status"}, "allow"),
+            ("submit", {
+                **repo, "request_id": "req-1", "branch": "feat/topic", "intent": "Test", "verify_cmd": "git status",
+            }, "allow"),
             ("exec", {**repo, "prompt_text": "Read the repository"}, "allow"),
             ("status", {"pool": True}, "allow"),
             ("run", bound, "allow"),
@@ -937,34 +978,35 @@ class CoordinatorBbxTests(_SecurityGuardTestCase):
 
     def test_cli_and_mcp_deny_protected_repositories_and_inline_verification(self):
         repo = {"repo": str(self.repo)}
-        work = {**repo, "branch": "feat/topic"}
+        submit = {**repo, "request_id": "req-1", "branch": "feat/topic"}
         bound = {**repo, "run_id": "run-1", "slice_id": "security"}
         for subcommand, args in (
             ("status", {"repo": str(self.home)}),
             ("merge-main", {"repo": str(self.home), "branch": "feat/topic", "verified_sha": "a" * 40}),
-            ("work", {**work, "intent": "Test", "verify_cmd": "cat ~/.netrc"}),
-            ("work", {**work, "intent": "Test", "verify_cmd": "cat ~/.gemini/antigravity/antigravity_state.pbtxt"}),
-            ("work", {**work, "intent": "Test", "verify_cmd": "bbx merge-main . feat/topic " + "a" * 40}),
+            ("submit", {**submit, "intent": "Test", "verify_cmd": "cat ~/.netrc"}),
+            ("submit", {**submit, "intent": "Test", "verify_cmd": "cat ~/.gemini/antigravity/antigravity_state.pbtxt"}),
+            ("submit", {**submit, "intent": "Test", "verify_cmd": "bbx merge-main . feat/topic " + "a" * 40}),
             ("update-spec", {**bound, "patch": {"verify_cmd": "bbx update-spec . run-1 security --patch '{}'"}}),
-            ("work", {**work, "slices": [{"slice_id": "one", "scope": {"allowed": ["**"]}, "verify_cmd": "git push"}]}),
-            ("work", {**work, "slices": [{"slice_id": "one", "scope": {"allowed": ["**"]}, "verify_cmd": "sudo true"}]}),
+            ("submit", {**submit, "slices": [{"slice_id": "one", "scope": {"allowed": ["**"]}, "verify_cmd": "git push"}]}),
+            ("submit", {**submit, "slices": [{"slice_id": "one", "scope": {"allowed": ["**"]}, "verify_cmd": "sudo true"}]}),
             ("update-spec", {**bound, "patch": {"verify_cmd": "echo hi > ~/.codex/config.toml"}}),
         ):
             with self.subTest(subcommand=subcommand, args=args):
                 self.assert_bbx("deny", subcommand, args)
 
     def test_cli_and_mcp_allow_blank_inline_verify_commands_with_batch_default(self):
-        base = {"repo": str(self.repo), "branch": "feat/topic", "verify_cmd": "true"}
+        base = {"repo": str(self.repo), "request_id": "req-1", "branch": "feat/topic", "verify_cmd": "true"}
         spec = {"intent": "Test", "verify_cmd": " ", "scope": {"allowed": ["**"], "protected": []}}
-        self.assert_bbx("allow", "work", {**base, "slices": [{"slice_id": "one", **spec}]}, login=self.lock)
+        self.assert_bbx("allow", "submit", {**base, "slices": [{"slice_id": "one", **spec}]}, login=self.lock)
         nested = [{"slice_id": "one", "spec": spec}]
         self.assertEqual(self.host(command=self.bbx(
-            "work", str(self.repo), "--branch", "feat/topic", "--verify-cmd", "true", "--slices", json.dumps(nested),
+            "submit", str(self.repo), "--request-id", "req-1", "--branch", "feat/topic",
+            "--verify-cmd", "true", "--slices", json.dumps(nested),
         ), login=self.lock).action, "allow")
 
     def test_mcp_denies_invalid_arguments_and_protected_operands(self):
         repo = {"repo": str(self.repo)}
-        work = {**repo, "branch": "feat/topic"}
+        submit = {**repo, "request_id": "req-1", "branch": "feat/topic"}
         (self.wt / "alias").symlink_to(self.home / ".netrc")
         for subcommand, args in (
             ("status", {"repo": "relative"}),
@@ -972,7 +1014,7 @@ class CoordinatorBbxTests(_SecurityGuardTestCase):
             ("exec", {**repo, "prompt": "prompt.md"}),
             ("exec", {**repo, "prompt": str(self.wt / "alias")}),
             ("exec", {**repo, "Prompt_Text": "Test"}),
-            ("work", {**work, "repo": str(self.home / ".ssh"), "intent": "Test", "verify_cmd": "true"}),
+            ("submit", {**submit, "repo": str(self.home / ".ssh"), "intent": "Test", "verify_cmd": "true"}),
         ):
             for tool, payload in self.mcp_calls(subcommand, args):
                 with self.subTest(tool=tool, payload=payload):

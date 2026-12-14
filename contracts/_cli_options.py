@@ -8,8 +8,10 @@ from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from ._cli_grammar import BBX_SUBCOMMANDS, SubcommandSpec, _positional_specs
+from .json_strict import load_json_strict
+from vocab import BbxError
 
-_STRING_LIST_OPTIONS = ("--allow", "--protect", "--context-refs")
+_STRING_LIST_OPTIONS = ("--allow", "--protect", "--context-refs", "--read-pins", "--lease-ids")
 _JSON_ARRAY_ITEMS = {
     "--slices": dict,
     "--findings": dict,
@@ -33,9 +35,9 @@ def parse_string_list_option(flag: str, raw: Any) -> list[str]:
     if isinstance(raw, str):
         if raw.lstrip().startswith("["):
             try:
-                raw = json.loads(raw)
-            except (ValueError, RecursionError) as exc:
-                raise ValueError(f"{flag} requires a valid JSON array") from exc
+                raw = load_json_strict(raw, phase="cli")
+            except BbxError as exc:
+                raise ValueError(f"{flag} requires a valid JSON array: {exc.code}") from exc
         else:
             raw = [part.strip() for part in raw.split(",")]
     if error := _string_list_error(flag, raw):
@@ -156,13 +158,18 @@ def _option_rules_error(
     elif subcommand == "lead":
         if ("--action" in options) != ("--conversation" in options) or not options.get("--conversation", "id").strip():
             return "lead requires --conversation and --action together for a continuation"
-    elif subcommand == "work":
+    elif subcommand == "submit":
+        if not options.get("--request-id", "").strip():
+            return "submit requires nonempty --request-id"
         if "--slices" in options or "--slices-file" in options:
-            for flag in ("--allow", "--context-refs"):
+            for flag in ("--allow", "--context-refs", "--read-pins"):
                 if flag in options:
-                    return f"work {flag} conflicts with --slices or --slices-file"
+                    return f"submit {flag} conflicts with --slices or --slices-file"
         elif "--intent" in options and not options.get("--verify-cmd", "").strip():
-            return "work --intent requires --verify-cmd"
+            return "submit --intent requires --verify-cmd"
+    elif subcommand == "abort":
+        if not options.get("--lease-id", "").strip():
+            return "abort requires nonempty --lease-id"
     elif subcommand == "status":
         if len(positionals) > 3:
             return "status accepts at most repo, run_id, and slice_id"
@@ -181,9 +188,9 @@ def _decode_json_option(flag: str, raw: Any) -> Any:
     if flag in _STRING_LIST_OPTIONS:
         return parse_string_list_option(flag, raw)
     try:
-        value = json.loads(raw)
-    except (TypeError, ValueError, RecursionError) as exc:
-        raise ValueError(f"{flag} requires valid JSON") from exc
+        value = load_json_strict(raw, phase="cli")
+    except BbxError as exc:
+        raise ValueError(f"{flag} requires valid JSON ({exc.code})") from exc
     if error := _json_option_error(flag, value):
         raise ValueError(error)
     return value

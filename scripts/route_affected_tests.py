@@ -32,6 +32,7 @@ RELEASE_INPUTS = {
     "assembly/bbx_mcp.py",
     "assembly/runtime_hook.py",
     "assembly/bbx_cli.py",
+    "assembly/bbx_job_host.py",
     "boxes/conductor/plugin.json",
     "boxes/security_guard/defaults.py",
     "scripts/publish-release.sh",
@@ -70,12 +71,13 @@ BOX_TESTS = {
             "test_occ_coordinator", "test_occ_delivery_merge", "test_occ_handoff",
             "test_occ_merge_cleanup", "test_occ_parallel_rounds", "test_occ_rebase_recast",
             "test_occ_rebase_target", "test_occ_recovery", "test_occ_reverify", "test_occ_stage_recovery",
-            "test_occ_verifier", "test_codex_runner",
+            "test_occ_verifier", "test_codex_runner", "test_job_host",
         ),
         CORE_ASSEMBLY,
     ),
     "codex_runner": (
-        ("test_codex_runner", "test_codex_runner_catalog", "test_codex_runner_deadlines", "test_codex_runner_turns"),
+        ("test_codex_runner", "test_codex_runner_catalog", "test_codex_runner_deadlines", "test_codex_runner_turns",
+         "test_job_host"),
         CORE_ASSEMBLY,
     ),
     "security_guard": (
@@ -83,7 +85,7 @@ BOX_TESTS = {
         CORE_ASSEMBLY,
     ),
     "fact_ledger": (
-        ("test_fact_ledger",),
+        ("test_fact_ledger", "test_agy_meter"),
         (
             "test_assembly_batch_smoke", "test_assembly_blocked_recovery", "test_assembly_handoff",
             "test_assembly_hooks_and_observer", "test_assembly_observer_ledger", "test_wave1a_budget_ledger_scenarios",

@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+import fcntl
 from functools import partial
 from hashlib import sha256
 import os
 from pathlib import Path
 import re
 import time
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 from assembly._defaults import DEFAULT_CONFIG_DIR, DEFAULT_LOG_DIR
 from boxes.agy_relay import AgyRelay
@@ -19,13 +21,33 @@ from boxes.security_guard import SecurityGuard
 from boxes.worktree_occ import WorktreeOccEngine
 from contracts.ledger_contract import FactEventInput
 from contracts.lead_contract import LeadPort
-from contracts.runner_contract import TurnResult
+from contracts.runner_contract import StopConfirmation, TurnResult
 from contracts.worktree_contract import WorkerEvents
 from vocab import BbxError, parse_branch_ref, parse_commit_oid
 
 
 AGY_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 TURN_BUDGET_REJECTIONS = ("budget_rejected", "BUDGET_PARALLEL_EXCEEDED")
+OCC_WRITERS_LOCK = ".occ-writers.lock"
+
+
+@contextmanager
+def occ_writer(config_dir: Path):
+    """Keep an installed writer on the current snapshot through the end of its operation."""
+    runtime = Path(__file__).resolve().parents[1]
+    if runtime.name != "bbx-runtime":
+        yield
+        return
+    config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(config_dir / OCC_WRITERS_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        current = runtime.parents[1] / "current"
+        if current.resolve() != runtime.parent:
+            raise BbxError("release", "STALE_SNAPSHOT", "Retry through releases/current")
+        yield fd
+    finally:
+        os.close(fd)
 
 
 def agy_brain_dir() -> Path:
@@ -80,6 +102,31 @@ class RuntimeContainer:
     prompts_dir: Path
     relay: LeadPort
     hooks_dir: Path | None = None
+
+    def confirm_stopped(self, binding: Mapping[str, Any]) -> StopConfirmation:
+        """Only the bound pool can attest that a leased turn has stopped."""
+        pool = binding.get("pool_instance_id")
+        lease = binding.get("lease_id")
+        generation = binding.get("generation")
+        if not isinstance(lease, str) or not lease.strip() or type(generation) is not int or generation < 1:
+            return StopConfirmation(False, "binding_unknown")
+        thread, turn = binding.get("thread_id"), binding.get("turn_id")
+        if pool is None:
+            # The host may still be waiting for its first TurnResult.
+            matches = [row for row in self.runner.read_pool_live_status().live_turns
+                       if row.get("lease_id") == lease and row.get("generation") == generation]
+            if len(matches) != 1:
+                return StopConfirmation(False, "binding_unknown")
+            live = matches[0]
+            pool = live.get("pool_instance_id")
+            if thread not in (None, live.get("session_id")) or turn not in (None, live.get("turn_id")):
+                return StopConfirmation(False, "binding_mismatch")
+            thread, turn = live.get("session_id"), live.get("turn_id")
+        if not isinstance(pool, str) or not pool.strip():
+            return StopConfirmation(False, "binding_unknown")
+        # interrupt_turn waits for pool-side detach and returns a validated StopConfirmation.
+        return self.runner.interrupt_turn(pool_instance_id=pool, lease_id=lease, generation=generation,
+                                          thread_id=thread, turn_id=turn)
 
 
 def safe_append_event(ledger: FactLedger, event: FactEventInput) -> str:
@@ -143,6 +190,7 @@ def record_codex_turn_event(ledger: FactLedger, repo: str | Path, turn: TurnResu
         ledger,
         FactEventInput(
             component="codex_runner",
+            provider="codex",
             correlation_id=attempt_id,
             idempotency_key=f"{attempt_id}:finish" if attempt_id else None,
             action="budget_rejected" if rejected else "turn_complete" if turn.ok else "turn_failed",
@@ -185,7 +233,7 @@ def build_runtime(
 
     def preflight(repo: str, attempt_id: str) -> str:
         return safe_append_event(ledger, FactEventInput(
-            "codex_runner", "turn_preflight", 0, repo=repo, workspace=repo,
+            "codex_runner", "turn_preflight", 0, repo=repo, workspace=repo, provider="codex",
             idempotency_key=f"{attempt_id}:reserve", correlation_id=attempt_id,
         ))
 

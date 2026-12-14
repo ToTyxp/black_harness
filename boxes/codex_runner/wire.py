@@ -17,6 +17,10 @@ class PoolProtocolError(ConnectionError):
     pass
 
 
+def valid_lease(lease_id: object, generation: object) -> bool:
+    return isinstance(lease_id, str) and bool(lease_id.strip()) and type(generation) is int and generation > 0
+
+
 def encode(message: dict) -> bytes:
     payload = json.dumps(message, ensure_ascii=False, allow_nan=False).encode() + b"\n"
     if len(payload) > MESSAGE_LIMIT:

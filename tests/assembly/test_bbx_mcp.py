@@ -164,9 +164,9 @@ sys.exit(7 if "--stats" in argv else 0)
             })
             listed = session.receive()
             self.assertEqual(listed["id"], 2)
-            self.assertEqual(len(listed["result"]["tools"]), 11)
+            self.assertEqual(len(listed["result"]["tools"]), 13)
             self.assertEqual({tool["name"] for tool in listed["result"]["tools"]}, {
-                "bbx_branch", "bbx_work", "bbx_review", "bbx_exec", "bbx_merge_main", "bbx_status",
+                "bbx_branch", "bbx_submit", "bbx_wait", "bbx_abort", "bbx_review", "bbx_exec", "bbx_merge_main", "bbx_status",
                 "bbx_merge_branch", "bbx_run", "bbx_land_batch", "bbx_update_spec", "bbx_reverify",
             })
             repo = str(self.root / "repo 'with quotes'")
@@ -209,11 +209,13 @@ sys.exit(7 if "--stats" in argv else 0)
                 {"slice_id": "inherited", "scope": {"allowed": ["b/**"]}},
             ]
             protect = ["README.md", "docs/**"]
-            session.call("bbx_work", 7, repo=repo, branch="feat/batch", slices=slices, protect=protect)
+            session.call("bbx_submit", 7, repo=repo, branch="feat/batch", request_id="req-7",
+                         slices=slices, protect=protect)
             result = session.receive()["result"]
             self.assertFalse(result["isError"], result)
             payload = json.loads(result["content"][0]["text"])
             options = dict(arg.split("=", 1) for arg in payload["argv"] if arg.startswith("--") and "=" in arg)
+            self.assertEqual(options["--request-id"], "req-7")
             self.assertEqual(json.loads(options["--slices"]), slices)
             self.assertEqual(json.loads(options["--protect"]), protect)
 
@@ -329,6 +331,33 @@ sys.exit(7 if "--stats" in argv else 0)
             self.assert_processes_stopped(pid, "long")
             session.call("bbx_status", 2)
             self.assertFalse(session.receive()["result"]["isError"])
+
+    def test_strict_frames_reject_before_dispatch_and_keep_serving(self):
+        env = {**self.runtime_env, "BBX_LOG_DIR": str(self.root / "logs")}
+        with mcp_session(BRIDGE, env) as session:
+            for args, code in (('{"pool":true,"pool":false}', "DUPLICATE_KEY"),
+                               ('{"pool":1e999}', "INVALID_JSON"), ('{"pool":NaN}', "INVALID_JSON")):
+                session.proc.stdin.write('{"jsonrpc":"2.0","id":3,"method":"tools/call",'
+                                         '"params":{"name":"bbx_status","arguments":' + args + '}}\n')
+                session.proc.stdin.flush()
+                response = session.receive()
+                self.assertIsNone(response["id"])
+                self.assertEqual(response["error"]["code"], -32700)
+                self.assertIn(code, response["error"]["message"])
+            session.send("ping", request_id=4)
+            self.assertEqual(session.receive()["result"], {})
+
+    def test_wait_and_abort_forward_binding_and_timeout(self):
+        with mcp_session(BRIDGE, self.runtime_env) as session:
+            for name, arguments, flags in (
+                ("wait", {"lease_ids": ["l1"], "timeout_sec": 1.5}, ['--lease-ids=["l1"]', "--timeout-sec=1.5"]),
+                ("abort", {"lease_id": "l1", "reason": "stop now"}, ["--lease-id=l1", "--reason=stop now"]),
+            ):
+                session.call("bbx_" + name, repo=str(self.root), branch="feat/batch", **arguments)
+                result = session.receive()["result"]
+                self.assertFalse(result["isError"], result)
+                self.assertEqual(json.loads(result["content"][0]["text"])["argv"],
+                                 [name, "--branch=feat/batch", *flags, "--", str(self.root)])
 
     def test_batch_frames_follow_negotiated_protocol(self):
         notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}

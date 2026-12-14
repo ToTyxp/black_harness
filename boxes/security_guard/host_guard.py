@@ -10,7 +10,7 @@ from pathlib import Path
 import shlex
 
 from contracts.cli_contract import (
-    MCP_PLUGIN_SERVER_NAMES, MCP_SERVER_KEY, extract_mcp_host_path_access, extract_mcp_verify_cmds,
+    MCP_PLUGIN_SERVER_NAMES, MCP_SERVER_KEY, MCP_TOOL_PREFIX, extract_mcp_host_path_access, extract_mcp_verify_cmds,
     mcp_args_to_cli_argv, normalize_host_mcp_tool,
 )
 from contracts.guard_contract import (
@@ -49,7 +49,8 @@ _PATH_KEYS = frozenset({
 })
 _BOUND_COMMANDS = frozenset({"run", "reverify", "recast"})
 _READ_BBX = frozenset({"help", "status", "gc"})
-_SQUAD_LEAD_BBX = _READ_BBX | _BOUND_COMMANDS | {"work", "review", "land-batch", "exec", "update-spec"}
+_LEASE_COMMANDS = frozenset({"submit", "wait", "abort"})
+_SQUAD_LEAD_BBX = _READ_BBX | _BOUND_COMMANDS | _LEASE_COMMANDS | {"review", "land-batch", "exec", "update-spec"}
 _COORDINATOR_BBX = _SQUAD_LEAD_BBX | {"branch", "merge-branch", "lead"}
 _BRANCH_RUN_COMMANDS = _BOUND_COMMANDS | {"land-batch", "update-spec"}
 
@@ -111,7 +112,7 @@ def _scope_protect(spec: Mapping) -> object:
     return scope.get("protected") if isinstance(scope, Mapping) else None
 
 
-def _work_covers_protect(required: tuple[str, ...], inherited: tuple[str, ...], args: Mapping) -> bool:
+def _covers_protect(required: tuple[str, ...], inherited: tuple[str, ...], args: Mapping) -> bool:
     covered = set(inherited) | set(_protect_patterns(args.get("protect")))
     missing = set(required) - covered
     if not missing:
@@ -196,13 +197,13 @@ def _check_squad_lead_bbx(
             allowed_repos.append(str(status.child_wt))
         if not any(path_forms(absolute(repo, cwd, protected.home)) == path_forms(root) for root in allowed_repos):
             return "BBX repository argument differs from the branch lock."
-    if subcommand in {"work", "review"}:
+    if subcommand in _LEASE_COMMANDS or subcommand == "review":
         branch = args["branch"]
         if "/" not in branch and branch != "HEAD" and branch.casefold() != "main":
             branch = f"feat/{branch}"
         if parse_branch_ref(branch).removeprefix("refs/heads/") != lock.branch:
             return f"BBX {subcommand} targets a different branch."
-        if not _work_covers_protect(effective, _protect_patterns(status.protect), args):
+        if not _covers_protect(effective, _protect_patterns(status.protect), args):
             return f"BBX {subcommand} must retain all protected branch globs."
     if subcommand in {"exec", "review"} and "out" in args:
         return _exec_out_denial(args["out"], lock, status, req, cwd, protected, allow_child=subcommand == "exec")
@@ -514,8 +515,13 @@ def evaluate_host_tool(req: HostToolRequest, *, branch_binding: BranchBindingLoo
         mcp = normalize_host_mcp_tool(req.tool_name, req.args)
         if mcp is not None and not (coordinator or lead):
             return GuardVerdict("deny", "BBX MCP operations require the coordinator.", identity)
-        if mcp is None and req.tool_name == "call_mcp_tool":
-            server = req.args.get("ServerName", req.args.get("serverName"))
+        if mcp is None:
+            if req.tool_name == "call_mcp_tool":
+                server = req.args.get("ServerName", req.args.get("serverName"))
+            elif req.tool_name.startswith(MCP_TOOL_PREFIX):
+                server = MCP_SERVER_KEY
+            else:
+                server = req.tool_name.rpartition("_" + MCP_TOOL_PREFIX)[0]
             if isinstance(server, str) and (server in MCP_PLUGIN_SERVER_NAMES or server.endswith("_" + MCP_SERVER_KEY)):
                 return GuardVerdict("deny", "Unknown or malformed BBX MCP tool.", identity)
 

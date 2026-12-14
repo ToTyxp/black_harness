@@ -415,6 +415,38 @@ class RunnerTimeoutSalvageTests(LiveRunnerTestBase, OccTestBase):
 class RunnerPoolTests(LiveRunnerTestBase):
     unix_transport = True
 
+    def test_interrupt_and_confirm_are_bound_to_the_live_pool_and_lease(self) -> None:
+        request = replace(self.request, prompt="Interruptible turn", lease_id="job", generation=1, timeout_sec=8)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            task = executor.submit(self.runner.run_turn, request)
+            binding = self.wait_binding("job")
+            self.assertFalse(self.runner.confirm_turn_stopped(**binding).confirmed)
+            self.assertEqual(self.runner.run_turn(request).reason, "lease_busy")
+            for field, value in (("pool_instance_id", "old"), ("thread_id", "other"), ("turn_id", "other"),
+                                 ("lease_id", "other"), ("generation", 2), ("generation", True)):
+                with self.subTest(field=field, value=value):
+                    self.assertFalse(self.runner.interrupt_turn(**{**binding, field: value}).confirmed)
+            self.assertFalse(self.log("turn/interrupt"))
+            self.assertTrue(self.runner.interrupt_turn(**binding).confirmed)
+            result = task.result(2)
+        self.assertEqual(result.reason, "turn_interrupted")
+        self.assertEqual((result.pool_instance_id, result.session_id, result.turn_id),
+                         (binding["pool_instance_id"], binding["thread_id"], binding["turn_id"]))
+        self.assertFalse(result.pool_exited)
+        self.assertTrue(self.runner.confirm_turn_stopped(**binding).confirmed)
+        self.assertTrue(self.runner.interrupt_turn(**binding).confirmed)
+        self.assertEqual(len(self.log("turn/interrupt")), 1)
+        self.assertTrue(self.runner.drain_pool(5))
+        self.assertFalse(self.runner.confirm_turn_stopped(**binding).confirmed)
+        self.assertFalse(self.runner.read_pool_live_status().running)
+        fresh = self.runner.run_turn(replace(request, prompt="First turn"))
+        self.assertTrue(fresh.ok, fresh)
+        self.assertNotEqual(fresh.pool_instance_id, result.pool_instance_id)
+        self.assertFalse(self.runner.confirm_turn_stopped(**binding).confirmed)
+        confirmed = self.runner.confirm_turn_stopped(pool_instance_id=fresh.pool_instance_id, lease_id="job", generation=1)
+        self.assertTrue(confirmed.confirmed)
+        self.assertEqual((confirmed.thread_id, confirmed.turn_id), (fresh.session_id, fresh.turn_id))
+
     def test_pool_reuses_app_server_and_bridges_each_callers_approvals(self) -> None:
         probe = self.runner.probe()
         self.assertTrue(probe.ok, probe)
