@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from math import isfinite
 from pathlib import Path
 from typing import Any, Mapping, Optional, Tuple
 
@@ -35,7 +36,8 @@ _MCP_VERIFY_CMD_DESCRIPTION = (
     "and no untracked .env. Use focused offline unit tests, contract tests, or syntax checks. "
     "Avoid repo/Git gates such as make check-fast or repo_gates.py."
 )
-_MCP_INTEGER_OPTIONS = frozenset({"--expect-round", "--max-attempts"})
+_MCP_INTEGER_OPTIONS = frozenset({"--expect-round", "--max-attempts", "--max-parallel"})
+_MCP_NUMBER_OPTIONS = frozenset({"--deadline-ts"})
 _MCP_TOOL_DESCRIPTIONS = {
     "branch": "Initialize or update a delivery branch worktree and its deterministic branch contract snapshot (coordinator only).",
     "work": "Run one task or a batch of parallel slices in isolated worktrees, inheriting the branch contract snapshot.",
@@ -67,6 +69,11 @@ _MCP_OPTION_DESCRIPTIONS = {
         "--protect": "Protected repository-relative globs locked for the branch lifecycle.",
         "--agy-session": "Omit by default when plan points inside ~/.gemini/antigravity/brain/<cid>/ (inferred automatically). "
                          "Pass coordinator AGY conversation ID only when plan is omitted.",
+        "--frozen-model": "Optional model ceiling frozen for worker execution on this branch.",
+        "--max-effort": "Optional worker reasoning effort ceiling frozen for this branch.",
+        "--max-attempts": "Optional per-slice attempt ceiling frozen for this branch.",
+        "--max-parallel": "Optional parallel worker slot ceiling frozen for this branch.",
+        "--deadline-ts": "Optional Unix epoch deadline timestamp frozen for this branch.",
         "--reset": "Omit by default (false). Set true only to force-rotate a fresh branch instance_id and clear prior review history.",
     },
     "work": {
@@ -80,6 +87,7 @@ _MCP_OPTION_DESCRIPTIONS = {
         "--prior-review": "Omit by default (the latest blocking ISSUES_FOUND review report from the branch snapshot is "
                           "attached automatically on repair runs).",
         "--agy-session": _INHERITED_SESSION_DESCRIPTION,
+        "--max-attempts": "Optional positive integer attempt limit per slice (bounded by branch budget ceiling).",
         "--run-id": "Omit to generate a run ID. Reuse an existing ID with the same slice manifest to retry work.",
     },
     "review": {
@@ -220,6 +228,8 @@ def _mcp_option_schema(opt: OptionSpec) -> dict[str, Any]:
     schema: dict[str, Any] = {"type": "string"}
     if opt.flag in _MCP_INTEGER_OPTIONS:
         schema["type"] = ["string", "integer"]
+    elif opt.flag in _MCP_NUMBER_OPTIONS:
+        schema["type"] = ["string", "number"]
     if opt.choices:
         schema["enum"] = list(opt.choices)
     if opt.default is not None:
@@ -313,6 +323,8 @@ def _encode_mcp_option(opt: OptionSpec, value: Any) -> str:
     if isinstance(value, str):
         return value
     if opt.flag in _MCP_INTEGER_OPTIONS and type(value) is int:
+        return str(value)
+    if opt.flag in _MCP_NUMBER_OPTIONS and type(value) in (int, float) and isfinite(value):
         return str(value)
     raise ValueError(f"{opt.flag} requires a string value")
 

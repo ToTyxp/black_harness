@@ -320,8 +320,8 @@ class McpContractTests(unittest.TestCase):
             self.assertEqual(schema["type"], "object")
             self.assertLessEqual(set(schema["required"]), set(schema["properties"]))
         for name, required, fields in (
-            ("branch", ["repo", "branch", "gate"], "repo branch coordinator base plan goal gate protect agy_session reset"),
-            ("work", ["repo", "branch"], "repo branch verify_cmd slices intent allow protect context_refs plan prior_review agy_session model effort run_id"),
+            ("branch", ["repo", "branch", "gate"], "repo branch coordinator base plan goal gate protect agy_session frozen_model max_effort max_attempts max_parallel deadline_ts reset"),
+            ("work", ["repo", "branch"], "repo branch verify_cmd slices intent allow protect context_refs plan prior_review agy_session model effort max_attempts run_id"),
             ("run", ["repo", "run_id", "slice_id"], "repo run_id slice_id model effort auto_stage continue note findings expect_round max_attempts fresh_session rebase_target"),
             ("review", ["repo", "branch"], "repo branch focus multi_agent gate plan prior_review protect out agy_session effort model"),
             ("exec", ["repo"], "repo prompt prompt_text instructions schema out sandbox effort model session agy_session multi_agent"),
@@ -423,9 +423,24 @@ class McpContractTests(unittest.TestCase):
             flag = "--" + key.replace("_", "-")
             with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, f"{flag} conflicts"):
                 mcp_args_to_cli_argv("work", args | {key: value})
-        for key in ("slices_file", "goal", "max_attempts", "head_start_sec"):
+        for key in ("slices_file", "goal", "head_start_sec"):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"Unknown work MCP arguments: {key}"):
                 mcp_args_to_cli_argv("work", args | {key: "cli-only"})
+        argv_attempts, _ = mcp_args_to_cli_argv("work", args | {"max_attempts": 1})
+        self.assertIn("--max-attempts=1", argv_attempts)
+        argv_branch, _ = mcp_args_to_cli_argv(
+            "branch",
+            {
+                "repo": "/repo", "branch": "feat/budget", "goal": "Frozen", "gate": "make check",
+                "frozen_model": "gpt-5.4", "max_effort": "medium", "max_attempts": 1, "max_parallel": 2,
+                "deadline_ts": 1797211200.5,
+            },
+        )
+        for expected in (
+            "--frozen-model=gpt-5.4", "--max-effort=medium", "--max-attempts=1",
+            "--max-parallel=2", "--deadline-ts=1797211200.5",
+        ):
+            self.assertIn(expected, argv_branch)
 
     def test_mcp_encoding_does_not_decode_json(self):
         args = {

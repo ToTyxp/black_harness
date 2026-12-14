@@ -8,6 +8,7 @@
 - **事前主干与仓外事后彻底解耦**：本仓仅维护事前三件套——`bbx-runtime`、`bbx-conductor`（0 行 Python）与 `bbx-observer`（永久零写接口）；一切事后离线治理与架构图谱彻底剥离出本仓，由仓外独立工具以无锁只读协议消费追加事实账本与 Git 元数据。全仓禁跨盒导入、禁导入已退役的 `boxes.posthoc_steward` / `boxes.arch_atlas` / `contracts.atlas_contract` / `assembly.steward_cli`，禁残留 `--backend`、意图侧车与 `codex-blackbox`（`scripts/checks/check_box_boundaries.py` 强拦）。
 - **唯一安全真源**：凭据红线、三态认证、槽 2 裁决、`git_fence` 与 RPC 审批收敛于 `boxes/security_guard/`（`scripts/checks/check_guard_ssot.py` 强拦）。
 - **纯值与零侵入**：跨盒仅传不可变数据类、不透明 ID 与回调，禁跨盒锁与测试后门（`scripts/checks/check_no_test_backdoors.py` 强拦）。
+- **单轨无静默兼容降级**：严禁擅自保留兼容层或静默回退双轨；任何确需保留的兼容或降级路径必须事先向用户报备并留档。
 
 ## 两套正交门禁
 

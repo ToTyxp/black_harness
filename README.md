@@ -37,7 +37,7 @@ AGY 保留原来的用法。macOS 本地 Codex 项目可选择让 Codex 负责�
 <!-- BEGIN GENERATED: bbx-cli-subcommands -->
 | Subcommand | Operands | Options |
 | --- | --- | --- |
-| `branch` | `<repo>` | `--branch <value>` (required), `--coordinator <agy\|codex>`, `--base <value>`, `--plan <path>`, `--goal <value>`, `--gate <value>` (required), `--protect <value>`, `--agy-session <value>`, `--reset` |
+| `branch` | `<repo>` | `--branch <value>` (required), `--coordinator <agy\|codex>`, `--base <value>`, `--plan <path>`, `--goal <value>`, `--gate <value>` (required), `--protect <value>`, `--agy-session <value>`, `--frozen-model <value>`, `--max-effort <low\|medium\|high>`, `--max-attempts <value>`, `--max-parallel <value>`, `--deadline-ts <value>`, `--reset` |
 | `lead` | `<repo>` | `--branch <value>` (required), `--tier <flash\|inherit>` (required), `--conversation <value>`, `--action <sync\|repair>` |
 | `work` | `<repo>` | `--branch <value>` (required), `--intent <value>`, `--verify-cmd <value>`, `--allow <value>`, `--protect <value>`, `--context-refs <value>`, `--plan <path>`, `--prior-review <path>`, `--agy-session <value>`, `--model <value>`, `--effort <low\|medium\|high>`, `--max-attempts <value>`, `--run-id <value>`, `--slices <value>` or `--slices-file <path>` |
 | `review` | `<repo>` | `--branch <value>` (required), `--focus <value>`, `--multi-agent`, `--gate <value>`, `--plan <path>`, `--prior-review <path>`, `--protect <value>`, `--out <path>`, `--agy-session <value>`, `--effort <low\|medium\|high\|xhigh\|max>`, `--model <value>` |

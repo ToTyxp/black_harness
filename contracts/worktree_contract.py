@@ -71,10 +71,19 @@ class BranchContract:
     gate: str = ""
     agy_session_dir: Optional[str] = None
     base_ref: str = "refs/heads/main"
+    frozen_model: Optional[str] = None
+    max_effort: Optional[str] = None
+    max_attempts: Optional[int] = None
+    max_parallel: Optional[int] = None
+    deadline_ts: Optional[float] = None
 
     @property
     def configured(self) -> bool:
-        return bool(self.plan or self.goal or self.gate or self.protect or self.agy_session_dir)
+        return bool(
+            self.plan or self.goal or self.gate or self.protect or self.agy_session_dir
+            or self.frozen_model or self.max_effort or self.max_attempts is not None
+            or self.max_parallel is not None or self.deadline_ts is not None
+        )
 
 
 @dataclass(frozen=True)

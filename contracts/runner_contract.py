@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Tuple
 
 from .guard_contract import RpcApprovalDecision, RpcApprovalRequest
@@ -26,6 +26,7 @@ VALID_REASONING_EFFORTS: Tuple[str, ...] = ("low", "medium", "high", "xhigh", "m
 WORKER_REASONING_EFFORTS: Tuple[str, ...] = ("low", "medium", "high")
 DEFAULT_WORKER_EFFORT: str = "medium"
 AUTO_ESCALATE_MAX_EFFORT: str = WORKER_REASONING_EFFORTS[-1]
+VALID_DELIVERABLE_OPS: Tuple[str, ...] = ("add", "modify", "delete", "rename")
 VALID_SERVICE_TIERS: Tuple[str, ...] = ("ultrafast", "fast", "default", "flex")
 DEFAULT_SERVICE_TIER_PREFERENCE: Tuple[str, ...] = ("ultrafast", "fast")
 VALID_TOOL_KINDS: frozenset[str] = frozenset({
@@ -75,6 +76,89 @@ def escalate_effort(
     default_idx = VALID_REASONING_EFFORTS.index(DEFAULT_WORKER_EFFORT)
     return VALID_REASONING_EFFORTS[min(default_idx + 1, cap_idx)]
 
+DELIVERABLE_ITEM_SCHEMA: Mapping[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["path", "op"],
+    "properties": {
+        "path": {
+            "type": "string",
+            "description": "Repository-relative POSIX path of the delivered file.",
+        },
+        "op": {
+            "type": "string",
+            "enum": list(VALID_DELIVERABLE_OPS),
+            "description": "Exact file operation: add, modify, delete, or rename.",
+        },
+        "from_path": {
+            "type": "string",
+            "description": "Original repository-relative POSIX path; required only when op is rename.",
+        },
+    },
+}
+
+
+@dataclass(frozen=True)
+class DeliverableItem:
+    path: str
+    op: Literal["add", "modify", "delete", "rename"]
+    from_path: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class BudgetEnvelope:
+    frozen_model: Optional[str] = None
+    max_effort: str = AUTO_ESCALATE_MAX_EFFORT
+    max_attempts: int = 1
+    max_parallel: int = 1
+    deadline_ts: Optional[float] = None
+    attempt_id: str = ""
+
+
+def _validate_rel_posix_path(raw: Any, field_name: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{field_name} must be a non-empty relative path")
+    if "\x00" in raw or "\\" in raw or raw.startswith("/"):
+        raise ValueError(f"{field_name} must be a repository-relative POSIX path: {raw!r}")
+    pure = PurePosixPath(raw)
+    if not pure.parts or any(part in ("", ".", "..") for part in pure.parts):
+        raise ValueError(f"{field_name} contains invalid path segment: {raw!r}")
+    normalized = pure.as_posix()
+    if normalized != raw:
+        raise ValueError(f"{field_name} must be normalized relative POSIX path: {raw!r}")
+    return normalized
+
+
+def parse_deliverables(raw: Any, *, allow_empty: bool = False) -> Tuple[DeliverableItem, ...]:
+    """Validate and normalize structured worker deliverable entries."""
+    if not isinstance(raw, list):
+        raise ValueError("deliverables must be a list of deliverable objects")
+    if not raw and not allow_empty:
+        raise ValueError("deliverables must be a non-empty list")
+    items: list[DeliverableItem] = []
+    seen_paths: set[str] = set()
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"deliverables[{idx}] must be an object")
+        op = entry.get("op")
+        if not isinstance(op, str) or op not in VALID_DELIVERABLE_OPS:
+            raise ValueError(f"deliverables[{idx}].op must be one of {', '.join(VALID_DELIVERABLE_OPS)}")
+        expected_keys = {"path", "op", "from_path"} if op == "rename" else {"path", "op"}
+        if set(entry.keys()) != expected_keys:
+            raise ValueError(f"deliverables[{idx}] has invalid keys for op={op}")
+        path = _validate_rel_posix_path(entry.get("path"), f"deliverables[{idx}].path")
+        from_path: Optional[str] = None
+        if op == "rename":
+            from_path = _validate_rel_posix_path(entry.get("from_path"), f"deliverables[{idx}].from_path")
+            if from_path == path:
+                raise ValueError(f"deliverables[{idx}].from_path must differ from path")
+        if path in seen_paths:
+            raise ValueError(f"deliverables contains duplicate path: {path}")
+        seen_paths.add(path)
+        items.append(DeliverableItem(path=path, op=op, from_path=from_path))  # type: ignore[arg-type]
+    return tuple(items)
+
+
 WORKER_RECEIPT_SCHEMA: Mapping[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -113,6 +197,7 @@ class TurnRequest:
     timeout_sec: Optional[float] = None
     cancel_check: Optional[CancelCheck] = None
     service_tier: Optional[str] = None
+    budget: Optional[BudgetEnvelope] = None
 
 
 @dataclass(frozen=True)
@@ -123,6 +208,7 @@ class TurnResult:
     worker_state: Optional[str] = None
     summary: str = ""
     assumptions: Tuple[str, ...] = ()
+    deliverables: Tuple[DeliverableItem, ...] = ()
     raw_text: str = ""
     phase: str = "turn"
     reason: str = ""

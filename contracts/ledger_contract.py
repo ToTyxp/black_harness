@@ -25,6 +25,8 @@ VALID_ACTIONS = frozenset({
     "turn_preflight",
     "turn_complete",
     "turn_failed",
+    "budget_rejected",
+    "cli_rejected",
     "verify_failed",
     "work",
     "run_batch",
@@ -48,6 +50,8 @@ VALID_ANOMALY_TYPES = frozenset({
     "GIT_FENCE_DENY",
     "MERGE_CONFLICT_OR_DRIFT",
     "TOOL_EXEC_ERROR",
+    "BUDGET_REJECTED",
+    "LEDGER_WRITE_FAILED",
 })
 
 
@@ -67,6 +71,8 @@ class FactEventInput:
     metrics: Optional[Mapping[str, Any]] = None
     preflight_event_id: Optional[str] = None
     merge_telemetry: Optional[Mapping[str, Any]] = None
+    idempotency_key: Optional[str] = None
+    correlation_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
