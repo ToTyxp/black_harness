@@ -135,8 +135,9 @@ class OccHandoffExam(OccTestBase):
         engine = WorktreeOccEngine(worker)
         slices = [{"slice_id": sid, "intent": "Write shared file", "scope": {"allowed": ["src/**"]}}
                   for sid in ("first", "second")]
-        result = engine.work(self.repo, branch="delivery", goal="Handoff", run_id="conflict", slices=slices,
-                             default_verify_cmd="test -f src/shared.txt")
+        with patch("boxes.worktree_occ._engine._HEAD_START_SEC", 0):
+            result = engine.work(self.repo, branch="delivery", goal="Handoff", run_id="conflict", slices=slices,
+                                 default_verify_cmd="test -f src/shared.txt")
         self.assertFalse(result["ok"], result)
         self.assertEqual(result["run_id"], "conflict")
         self.assertTrue(result["handoff"]["advanced"])

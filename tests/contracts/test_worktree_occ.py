@@ -11,7 +11,7 @@ from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _jj_backend, _delivery, _git
 from boxes.worktree_occ.hooks.rules import check_path
 from contracts.model_policy import DEFAULT_TURN_TIMEOUT_SEC, escalate_role_effort, resolve_role_turn_policy
-from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
+from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, StopConfirmation, TurnRequest, TurnResult
 from contracts.worktree_contract import WORK_VERIFY_PASS_TAIL_CHARS
 from tests.contracts._occ_test_base import OccTestBase, complete, parsed_prompt
 from vocab import BbxError
@@ -184,6 +184,8 @@ class WorktreeOccExam(OccTestBase):
             {"slice_id": "nested", "spec": {**common, "verify_cmd": "  ", "agy_session_dir": ""}},
             {"slice_id": "override", "spec": {**common, "verify_cmd": explicit, "agy_session_dir": session}},
         ]
+        for entry in slices:
+            entry.get("spec", entry)["scope"] = {"allowed": [f"src/{entry['slice_id']}.txt"]}
         result = engine.work(self.repo, branch="delivery", goal="Parallel work", slices=slices,
                              default_verify_cmd=default, agy_session_dir=session)
         self.assertTrue(result["ok"], result)
@@ -343,7 +345,12 @@ class WorktreeOccExam(OccTestBase):
             engine.run_slice(self.repo, "batch", "resume")
         with self.assertRaises(BbxError) as err:
             engine.run_slice(self.repo, "batch", "resume")
-        self.assertEqual(err.exception.code, "ROUND_INTERRUPTED")
+        self.assertEqual(err.exception.code, "LEASE_REQUIRED")
+        lease, = engine.open_leases(self.repo, "delivery")
+        self.assertEqual(lease.state, "UNKNOWN")
+        stopped = engine.abort_lease(self.repo, branch="delivery", lease_id=lease.lease_id,
+                                     confirm_stopped=lambda binding: StopConfirmation(True))
+        self.assertEqual(stopped["state"], "ABORTED")
         with self.verifier(side_effect=self.verify_output):
             result = engine.run_slice(self.repo, "batch", "resume", continue_turn=True, expect_round=1, auto_stage=True)
         self.assertTrue(result["staged"], result)

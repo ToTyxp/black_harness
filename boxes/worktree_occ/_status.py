@@ -7,7 +7,7 @@ from contracts.worktree_contract import (
     STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT, WORK_VERIFY_PASS_TAIL_CHARS,
 )
 
-from . import _delivery as delivery, _git as g, _review
+from . import _delivery as delivery, _git as g, _lease_state, _review
 
 
 def _trim_verify_output(tail, limit):
@@ -48,6 +48,7 @@ def _run_state(run, current_instance):
 
 def _repository_status(repo, state):
     instances = {}
+    leases = {}
     total_runs = total_merges = 0
 
     def run_summaries():
@@ -55,6 +56,8 @@ def _repository_status(repo, state):
         for mtime_ns, run in state.iter_records_with_mtime("runs"):
             total_runs += 1
             run_id, target = run["run_id"], run["target_ref"]
+            for lease in _lease_state.open_in_run(run):
+                leases.setdefault(target, []).append(asdict(lease))
             if not run.get("merged_verified_sha") and target not in instances:
                 instances[target] = delivery.instance(state, target)
             current_instance = instances.get(target)
@@ -94,7 +97,7 @@ def _repository_status(repo, state):
         branches.append({
             "branch": target.removeprefix("refs/heads/"), "target_ref": target,
             "instance_id": snapshot.instance_id, "contract_version": snapshot.contract_version,
-            "coordinator": snapshot.coordinator,
+            "coordinator": snapshot.coordinator, "open_leases": leases.get(target, []),
             "frozen_model": contract.frozen_model, "max_effort": contract.max_effort,
             "max_attempts": contract.max_attempts, "max_parallel": contract.max_parallel,
             "deadline_ts": contract.deadline_ts,

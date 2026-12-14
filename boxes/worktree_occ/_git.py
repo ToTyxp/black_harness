@@ -63,12 +63,18 @@ def line(repo, *args, **kwargs):
 
 
 def ref_oid(repo, ref):
+    # Read identity and target together. A pattern may also match a descendant.
+    record = line(repo, "for-each-ref", "--count=1", "--format=%(refname)%00%(symref)%00%(objectname)", "--", ref)
+    if record:
+        name, symbolic, oid = record.split("\0")
+        if name == ref:
+            if symbolic:
+                raise BbxError("git", "SYMBOLIC_REF_DENY", ref)
+            return parse_commit_oid(oid, phase="git")
+    # Git omits dangling symbolic refs from the enumeration.
     if git(repo, "symbolic-ref", "--no-recurse", "-q", ref, check=False).returncode == 0:
         raise BbxError("git", "SYMBOLIC_REF_DENY", ref)
-    result = git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", ref, check=False)
-    if result.returncode:
-        return None
-    return parse_commit_oid(os.fsdecode(result.stdout).strip(), phase="git")
+    return None
 
 
 def head(repo):
@@ -146,14 +152,23 @@ def _untrusted_ignored(repo, tip, *, changed=(), env=None):
 
 
 def clean(repo, *, expected=None, worker=False):
-    if next(hidden_tracked(repo), None) is not None or output(repo, "ls-files", "--unmerged", "-z"):
-        return False
-    if worker and expected is None:
-        expected = head(repo)
+    if worker:
+        if (next(hidden_tracked(repo), None) is not None or output(repo, "ls-files", "--unmerged", "-z")
+                or _untracked(repo, worker=True)):
+            return False
+        if expected is None:
+            expected = head(repo)
+    else:
+        # One index walk: only H denotes a normal cached file. M, S, lowercase
+        # tags and ? denote unmerged, skipped, assume-unchanged and extra paths.
+        entries = output(repo, "ls-files", "-v", "-z", "--cached", "--others", "--exclude-standard",
+                         "--directory", "--no-empty-directory")
+        if any(entry and not entry.startswith(b"H ") for entry in entries.split(b"\0")):
+            return False
     if expected is not None and git(repo, "diff", "--cached", "--quiet", *_TRACKED_DIFF,
                                     expected, "--", check=False).returncode:
         return False
-    if git(repo, "diff", "--quiet", *_TRACKED_DIFF, "--", check=False).returncode or _untracked(repo, worker):
+    if git(repo, "diff", "--quiet", *_TRACKED_DIFF, "--", check=False).returncode:
         return False
     return not worker or next(_untrusted_ignored(repo, expected), None) is None
 

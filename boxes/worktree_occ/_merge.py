@@ -8,7 +8,7 @@ import os
 from contracts.worktree_contract import MergedChildRecord, MergeConfirmation
 from vocab import BbxError, parse_commit_oid, parse_run_id
 
-from . import _git as g
+from . import _git as g, _lease_state as leases
 from ._delivery import (
     _branch_runs, _clean_child_checkout, _finish_landing, _finish_merge, _included_pending_merges,
     _merge_owner, _unsealed_branch, child_ref, load_branch_snapshot, registered_child,
@@ -31,12 +31,15 @@ def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbran
     approved = None
     while True:
         with state.policy_lock(), ExitStack() as locks:
+            leases.require_clear(state, target, "merge")
             snapshot = load_branch_snapshot(state, target)
             records = state.subdir("merges", create=True)
             paths = _merge_records(records, target, snapshot.instance_id if snapshot else None,
                                    verified, g.ref_oid(repo, target))
             prior = paths[2] or paths[3] or {}
             dest = snapshot.contract.base_ref if snapshot else prior.get("dest_ref", g.MAIN_REF)
+            if subbranch:
+                leases.require_clear(state, dest, "merge")
             if subbranch and not dest.startswith("refs/heads/feat/"):
                 raise BbxError("merge", "NOT_A_SUBBRANCH", target)
             if not subbranch and dest != g.MAIN_REF:
@@ -139,6 +142,7 @@ def verified_delivery(repo, state, snapshot, verified_sha):
     verified = parse_commit_oid(verified_sha, phase="delivery")
     target = child_ref(snapshot.target_ref)
     with state.policy_lock():
+        leases.require_clear(state, target, "delivery")
         active = _unsealed_branch(repo, state, target)
         if (active.instance_id != snapshot.instance_id or active.coordinator != snapshot.coordinator
                 or active.contract_version != snapshot.contract_version or active.contract != snapshot.contract):

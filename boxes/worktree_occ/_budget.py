@@ -10,6 +10,7 @@ from contracts.runner_contract import BudgetEnvelope, TurnResult
 from contracts.worktree_contract import AUTO_HEALABLE_REASONS, BranchContract, WorkerBudgetPort, WorkerEvents
 from vocab import BbxError
 
+from . import _lease_state as leases
 from ._spec import latest
 
 
@@ -86,18 +87,21 @@ def require_idle(item):
         raise BbxError("lock", "SLICE_LOCK_BUSY", item["slice_id"])
 
 
-def parallel_limit_reached(state, run):
-    """Count live worker rounds under policy_lock before recording another start."""
+def parallel_limit_reached(state, run, count=1):
+    """Queued reservations and uncertain starts occupy the same slots as live workers."""
     limit = run["branch_contract"]["max_parallel"]
     if limit is None:
         return False
-    active = sum(
-        1 for other in state.records("runs") if other["instance_id"] == run["instance_id"]
-        for item in other["slices"].values()
-        if (row := latest(item)) and row["dispatch_kind"] == "worker" and "turn" not in row
-        and row.get("reason") != "BUDGET_PARALLEL_EXCEEDED" and _active(row)
-    )
-    return active >= limit
+    active = sum(row.state in ("ACTIVE", "UNKNOWN") for row in leases.open_for(state, run["target_ref"]))
+    return active + count > limit
+
+
+def preflight(events, repo, key):
+    try:
+        if events and not events.preflight(str(repo), key):
+            raise BbxError("ledger", "LEDGER_WRITE_FAILED")
+    except (BbxError, OSError) as exc:
+        raise BbxError("ledger", "LEDGER_WRITE_FAILED") from exc
 
 
 def prepare(item, attempt, budget):
@@ -135,6 +139,7 @@ class WorkerBudget(WorkerBudgetPort):
         self.repo = str(repo)
         self.budget = BudgetEnvelope(**attempt["budget"])
         self.states = attempt["attempt_states"]
+        self.preflight_reserved = attempt.get("preflight_reserved", False)
         self.save = save
         self.events = events
         self.started = monotonic()
@@ -151,11 +156,11 @@ class WorkerBudget(WorkerBudgetPort):
             self.states[previous] = "started"
             key = f"{key}:{len(self.states) + 1}"
         try:
-            if self.events and not self.events.preflight(self.repo, key):
-                raise BbxError("ledger", "LEDGER_WRITE_FAILED")
-        except (BbxError, OSError) as exc:
-            self.failure = BbxError("ledger", "LEDGER_WRITE_FAILED")
-            raise self.failure from exc
+            if previous is not None or not self.preflight_reserved:
+                preflight(self.events, self.repo, key)
+        except BbxError as exc:
+            self.failure = exc
+            raise
 
         self.states[key] = "authorized"
         try:

@@ -11,6 +11,7 @@ from contracts.worktree_contract import AUTO_HEALABLE_REASONS
 from vocab import BbxError
 
 from . import _budget, _candidate_tree as candidate, _delivery, _jj_backend as jj, _git as g, _verify
+from . import _lease_state as leases
 from ._spec import _require_run_open, item_for, latest, missing_spec, require_open, slice_base, spec_fields
 from ._state import State, directory, write_bytes_atomic
 
@@ -33,6 +34,7 @@ class RoundRequest:
     fresh_session: bool = False
     rebase_target: bool = False
     work_retry: bool = False
+    lease_id: str | None = None
 
 
 def _worker_policy(request, run, item):
@@ -136,6 +138,8 @@ def _turn_data(turn):
             "assumptions": list(turn.assumptions), "phase": turn.phase,
             "deliverables": [{k: v for k, v in asdict(entry).items() if v is not None}
                              for entry in turn.deliverables],
+            "pool_instance_id": turn.pool_instance_id, "turn_id": turn.turn_id,
+            "pool_exited": turn.pool_exited, "start_unknown": turn.start_unknown,
             "reason": turn.reason, "detail": turn.detail,
             "preflight_event_id": turn.preflight_event_id, "metrics": dict(turn.metrics)}
 
@@ -199,10 +203,24 @@ class SliceRounds:
             policy = _worker_policy(request, run, item)
             snapshot = _delivery._check_instance(state, run["target_ref"], run["instance_id"])
             budget = _budget.envelope(run, item, policy.model, policy.effort, request.max_attempts, snapshot.contract)
-            if _budget.parallel_limit_reached(state, run):
+            if request.lease_id:
+                row = leases.require_owner(run, item, request.lease_id)
+                if snapshot.contract_version != run["contract_version"]:
+                    raise BbxError("lease", "BRANCH_CONTRACT_CHANGED", sid)
+                attempt["preflight_reserved"] = item["preflight_reserved"]
+                if asdict(budget) != item["reservation"] or row["attempt_id"] != budget.attempt_id:
+                    raise BbxError("lease", "LEASE_MISMATCH", sid)
+            elif _budget.parallel_limit_reached(state, run):
                 attempt["reason"] = "BUDGET_PARALLEL_EXCEEDED"
             _budget.prepare(item, attempt, budget)
             attempt["effort"] = policy.effort
+        if request.lease_id is None and not attempt.get("reason"):
+            leases.require_available(state, run, item["spec"]["scope"]["allowed"])
+            key = f"{run_id}:{sid}:{number + 1}" if reverify else budget.attempt_id
+            leases.new_lease(run, item, key, key)
+        if not attempt.get("reason"):
+            row = item["lease"]
+            attempt.update(lease_id=row["lease_id"], generation=row["generation"])
         attempt["owner_pid"] = os.getpid()
         item["rounds"].append(attempt)
         try:
@@ -217,10 +235,16 @@ class SliceRounds:
     def _release_interrupted(state, run_id, sid, attempt):
         # Retain the last durable candidate and charges for recovery.
         run = state.run(run_id)
-        row = latest(item_for(run, sid))
+        item = item_for(run, sid)
+        row = latest(item)
         if (row and row["round_id"] == attempt["round_id"] and row["state"] == "started"
                 and row.get("owner_pid") == os.getpid()):
             row.pop("owner_pid")
+            if item.get("lease", {}).get("state") == "ACTIVE" and "request" not in run:
+                if "turn" not in row and row.get("attempt_states"):
+                    leases.transition(item["lease"], "UNKNOWN", "ROUND_INTERRUPTED")
+                else:
+                    del item["lease"]
             state.save_run(run)
 
     @staticmethod
@@ -276,6 +300,10 @@ class SliceRounds:
         if (not previous or previous["round_id"] != attempt["round_id"] or previous["state"] != "started"
                 or previous.get("owner_pid") != attempt.get("owner_pid")):
             raise BbxError("round", "ROUND_CONFLICT", sid)
+        if attempt.get("lease_id") and attempt.get("owner_pid"):
+            leases.require_owner(run, item, attempt["lease_id"])
+            if finished:
+                leases.finish(item, attempt)
         _budget.update_usage(item, attempt)
         item["rounds"][-1] = attempt
         if finished:
@@ -357,8 +385,14 @@ class SliceRounds:
                 raise BbxError("run", "INVALID_MODEL", str(exc)) from exc
         with state.slice_transaction(run_id, sid):
             run = state.run(run_id)
+            if not request.lease_id:
+                leases.require_manual(run)
             item = item_for(run, sid)
             _budget.require_idle(item)
+            if request.lease_id:
+                leases.require_owner(run, item, request.lease_id)
+            else:
+                leases.require_manual(run, item)
             if reverify and auto_stage and (pending := item.get("pending_stage")) and not item.get("staged_oid"):
                 attempt = latest(item)
                 if expect_round is not None:
@@ -376,11 +410,13 @@ class SliceRounds:
             run, item, attempt = self._start(request, resume=resume)
             attempt["note"] = note
             attempt.setdefault("findings", findings)
-            can_retry = not reverify and attempt["budget"]["max_attempts"] >= 2
+            can_retry = not request.lease_id and not reverify and attempt["budget"]["max_attempts"] >= 2
 
         while True:
             try:
                 result = self._run_attempt(repo, state, run, item, attempt, track_progress=can_retry)
+                if result["turn"]["pool_exited"] and result["turn"]["pool_instance_id"]:
+                    leases.pool_lost(state, result["turn"]["pool_instance_id"], result["lease_id"])
                 with state.slice_transaction(run_id, sid):
                     self._save(state, run_id, sid, result, finished=True)
                     retry = self._retry_request(request, item, result) if can_retry and not result["ok"] else None
@@ -396,6 +432,8 @@ class SliceRounds:
 
     @staticmethod
     def _retry_request(request, item, result):
+        if result["turn"]["start_unknown"] or result["turn"]["pool_exited"]:
+            return None
         timed_out = _turn_timed_out(result["turn"]["exit_code"], result["reason"])
         if timed_out:
             healable = result["fence_ok"] and _round_session(result) and result.get("draft_progress")
@@ -431,6 +469,7 @@ class SliceRounds:
                 sandbox="worktree", role="worker", model=budget.frozen_model, effort=attempt["effort"],
                 instructions=WORKER_HARNESS_INSTRUCTIONS, output_schema=WORKER_RECEIPT_SCHEMA,
                 session_id=attempt["session_id"], budget=budget, timeout_sec=DEFAULT_TURN_TIMEOUT_SEC,
+                lease_id=attempt["lease_id"], generation=attempt["generation"],
                 reserve_attempt=quota.reserve_attempt, confirm_start=quota.confirm_start,
             )
             before = set(candidate.draft_entries(wt, attempt["base_sha"])) if track_progress else None
@@ -459,9 +498,14 @@ class SliceRounds:
                        head_sha=item["head_sha"], fence_ok=False, delta_commits=[],
                        reason=turn.reason or "WORKER_NOT_COMPLETED")
         try:
+            if turn.start_unknown or turn.pool_exited:
+                raise BbxError("lease", "RESULT_UNKNOWN")
             if not reverify and (turn.ok or turn.can_retry_salvage):
                 wt = jj.inspect_worker(state, run, item, self.fence)
                 if turn.ok and (turn.worker_state == "completed" or turn.worker_state == "blocked" and turn.deliverables):
+                    with state.slice_transaction(run["run_id"], item["slice_id"]):
+                        current = state.run(run["run_id"])
+                        leases.require_owner(current, current["slices"][item["slice_id"]], attempt["lease_id"])
                     oid = candidate.export(repo, wt, run, item, attempt)
                     attempt.update(pinned_oid=oid, candidate_round_id=attempt["round_id"])
                 elif _turn_timed_out(turn.exit_code, turn.reason):
@@ -482,8 +526,12 @@ class SliceRounds:
                 if attempt.get("pinned_oid"):
                     attempt.update(self._audit(repo, run, item, attempt))
             if attempt.get("pinned_oid") and turn.ok and turn.worker_state == "completed":
-                verified = _verify.verify(repo, attempt["pinned_oid"], attempt["spec"]["verify_cmd"])
-                attempt.update(ok=verified["ok"], verify=verified, reason=verified["reason"])
+                if "request" in run:
+                    # Only wait verifies the merged tree. The host has pinned and audited the source.
+                    attempt.update(ok=True, reason="")
+                else:
+                    verified = _verify.verify(repo, attempt["pinned_oid"], attempt["spec"]["verify_cmd"])
+                    attempt.update(ok=verified["ok"], verify=verified, reason=verified["reason"])
         except BbxError as exc:
             attempt.update(failure=exc.to_payload(), reason=exc.code)
         if "auto_heal_from" in attempt:

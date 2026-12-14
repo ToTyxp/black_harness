@@ -38,6 +38,8 @@ class OccParallelRoundsExam(OccTestBase):
 
         engine = WorktreeOccEngine(worker, git_fence=fenced.append)
         run = self.init(engine, "one", "two")
+        for sid in run["planned_slices"]:
+            engine.update_spec(self.repo, "batch", sid, patch={"scope": {"allowed": [f"src/{sid}.txt"]}})
         child = Path(run["child_wt"])
         _, state = _git.repository(child)
         self.assertEqual(state.common, self.repo / ".git")
@@ -99,6 +101,8 @@ class OccParallelRoundsExam(OccTestBase):
         run = self.init(engine, "head", "broken", "breaker", "sibling")
         slices = [{"slice_id": sid, "spec": run["manifest"][sid]} for sid in run["planned_slices"]]
         engine.update_spec(self.repo, "batch", "broken", patch={"verify_cmd": ""})
+        for sid in ("breaker", "sibling"):
+            engine.update_spec(self.repo, "batch", sid, patch={"scope": {"allowed": [f"src/{sid}.txt"]}})
         with self.verifier(side_effect=[5, 0, 0]), patch("boxes.worktree_occ._engine._HEAD_START_SEC", 30):
             result = engine.work(self.repo, branch="delivery", goal="Exam", run_id="batch", slices=slices)
         self.assertFalse(result["ok"])

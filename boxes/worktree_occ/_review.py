@@ -11,7 +11,7 @@ import tempfile
 from contracts.worktree_contract import REVIEW_ARCHIVE_DIR, BranchReviewRecord, BranchReviewSnapshot, MergedChildRecord
 from vocab import BbxError
 
-from . import _git as g
+from . import _git as g, _lease_state as leases
 from ._clones import cow_sandbox_at
 from ._delivery import _branch_runs, branch_policy, load_branch_snapshot, registered_child, save_branch_snapshot
 from ._state import directory, sync_directory, write_json
@@ -156,6 +156,7 @@ def _is_aggregated_children_eligible(repo, state, snapshot, head_sha, base_sha, 
 @contextmanager
 def open_branch_review(repo, state, target):
     with branch_policy(repo, state, target):
+        leases.require_clear(state, target, "review")
         snapshot = load_branch_snapshot(state, target)
         child_wt = registered_child(repo, state, target)
         if snapshot is None or child_wt is None:
@@ -219,6 +220,7 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
     if gate_only_refresh and (not (review.zero_overlap_eligible or aggregated) or verdict != "PASS" or not aligned):
         raise BbxError("review", "INVALID_REVIEW_REPORT", "Gate-only refresh requires an eligible, aligned PASS")
     with branch_policy(repo, state, review.target_ref):
+        leases.require_clear(state, review.target_ref, "review")
         snapshot = load_branch_snapshot(state, review.target_ref)
         if snapshot is None or snapshot.instance_id != review.instance_id or snapshot.merged_verified_sha:
             raise BbxError("review", "BRANCH_REVIEW_CAS_FAILED", review.target_ref)
@@ -264,6 +266,7 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
         elif objective := getattr(review, "parent_objective", None):
             if objective == _parent_objective(load_branch_snapshot(state, review.base_ref)):
                 parent_identity, parent_version, parent_digest = objective
+        leases.require_clear(state, review.target_ref, "review")
         record = BranchReviewRecord(
             number, review.contract_version, review.head_sha, review.main_base_sha, review.diff_stat,
             str(archive), verdict, aligned, review.base_refresh_only, gate_only_refresh=gate_only_refresh,

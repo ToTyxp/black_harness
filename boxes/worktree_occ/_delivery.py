@@ -13,7 +13,7 @@ from contracts.worktree_contract import (
 )
 from vocab import BbxError, CHILD_WORKTREES_DIR, parse_branch_ref, parse_run_id
 
-from . import _budget, _git as g, _verify
+from . import _budget, _git as g, _lease_state as leases, _verify
 from ._candidate_tree import audit, changes, check_tree
 from ._spec import staged_round
 from ._state import directory, read_json, sync_directory, write_json
@@ -206,6 +206,8 @@ def branch_configure(repo, state, target, contract, *, reset, base_specified, co
     except (AttributeError, TypeError, ValueError) as exc:
         raise BbxError("child", "BAD_BRANCH_CONTRACT", str(exc)) from exc
     with branch_policy(repo, state, target):
+        if reset:
+            leases.require_clear(state, target, "child")
         previous = load_branch_snapshot(state, target) if g.ref_oid(repo, target) is not None else None
         if base_specified is None:
             base_specified = contract.base_ref != g.MAIN_REF
@@ -271,25 +273,23 @@ def _path_group(used, paths):
 
 
 def _replay(repo, tip, parent, commit, scope):
+    """Replay an audited linear candidate. Only a merge creates a new tree to audit."""
     if tip == parent:
-        tree = g.line(repo, "rev-parse", f"{commit}^{{tree}}")
-    else:
-        merged = g.git(repo, "-c", "merge.renormalize=false", "merge-tree", "--write-tree", "--no-messages",
-                       f"--merge-base={parent}", tip, commit, check=False)
-        if merged.returncode == 1:
-            raise BbxError("land", "BATCH_CONFLICT", os.fsdecode(merged.stderr).strip() or
-                           f"Replay of {commit} conflicts with {tip}")
-        if merged.returncode:
-            raise BbxError("git", "GIT_FAILED", os.fsdecode(merged.stderr).strip() or "merge-tree",
-                           exit_code=merged.returncode)
-        tree = os.fsdecode(merged.stdout).splitlines()[0]
+        return commit
+    merged = g.git(repo, "-c", "merge.renormalize=false", "merge-tree", "--write-tree", "--no-messages",
+                   f"--merge-base={parent}", tip, commit, check=False)
+    if merged.returncode == 1:
+        raise BbxError("land", "BATCH_CONFLICT", os.fsdecode(merged.stderr).strip() or
+                       f"Replay of {commit} conflicts with {tip}")
+    if merged.returncode:
+        raise BbxError("git", "GIT_FAILED", os.fsdecode(merged.stderr).strip() or "merge-tree",
+                       exit_code=merged.returncode)
+    tree = os.fsdecode(merged.stdout).splitlines()[0]
     try:
         check_changes(changes(repo, tip, tree), scope, lambda *args, **kwargs: g.output(repo, *args, **kwargs))
         check_tree(repo, tree)
     except ValueError as exc:
         raise BbxError("land", "GIT_FENCE_DENY", str(exc)) from exc
-    if tip == parent:
-        return commit
     raw = g.output(repo, "cat-file", "commit", commit)
     headers, _, message = raw.partition(b"\n\n")
     fields = dict(row.split(b" ", 1) for row in headers.splitlines() if not row.startswith(b" "))
@@ -346,7 +346,8 @@ def _prepare_pass(repo, run, current, *, handoff, replay_shared):
         raise BbxError("land", "SLICES_NOT_STAGED", ", ".join(pending))
     used, path_commands, checks, conflicts, diagnostics = {}, {}, [], [], {}
     shared = set(prior.get("shared_paths_merged", []))
-    _path_group(used, {path for path, _, _ in changes(repo, base, current)})
+    if base != current:
+        _path_group(used, {path for path, _, _ in changes(repo, base, current)})
     for row in commit_map:
         cmd = _staged_attempt(run, row["slice_id"])["spec"]["verify_cmd"]
         source = row["source_oid"]
@@ -435,6 +436,7 @@ def _finish_landing(repo, state, run, prepared):
     else:
         run.update(landed=prepared, partial_landed=None)
     run["pending_landing"] = None
+    run.pop("publication_leases", None)
     state.save_run(run)
     _clear_prepared(repo, run)
 
@@ -456,11 +458,13 @@ def land(repo, state, run_id, *, handoff=False):
     for _ in range(3):
         with state.policy_lock(), state.run_lock(run_id):
             run = state.run(run_id)
+            leases.require_manual(run)
             if run["landed"] is not None:
                 _clear_prepared(repo, run)
                 return run["landed"]
             if run.get("merged_verified_sha"):
                 raise BbxError("land", "RUN_CLOSED", run_id)
+            leases.check_publication(state, run)
             target = run["target_ref"]
             prepared = run["pending_landing"]
             if prepared:
@@ -480,6 +484,8 @@ def land(repo, state, run_id, *, handoff=False):
         _check_landing_protection(repo, run, prepared, protect)
 
         def record():
+            run["publication_leases"] = [asdict(row) for sid, row in reservations.items()
+                                         if sid in prepared["slice_heads"]]
             run.update(pending_landing=prepared, prepared_oid=prepared["landed_oid"])
             state.save_run(run)
             g.publish_ref(repo, prepared_ref(run), prepared["landed_oid"])
@@ -489,6 +495,7 @@ def land(repo, state, run_id, *, handoff=False):
                 # Never replace concurrent staging, recovery or another landing with the old snapshot.
                 if state.run(run_id) != run:
                     continue
+                reservations = leases.check_publication(state, run)
                 latest_protect = _check_instance(state, target, run["instance_id"]).contract.protect
                 if latest_protect != protect:
                     continue
@@ -497,6 +504,7 @@ def land(repo, state, run_id, *, handoff=False):
                 if prepared["landed_oid"] is None:
                     if run["pending_landing"] is not None:
                         run["pending_landing"] = None
+                        run.pop("publication_leases", None)
                         state.save_run(run)
                     _clear_prepared(repo, run)
                     return prepared
@@ -629,11 +637,12 @@ def collect_branch_snapshots(repo, state, inventory, *, apply):
 
     for snapshot in branch_snapshots(state):
         target = snapshot.target_ref
-        reclaimable = orphaned(target)
+        reclaimable = orphaned(target) and not leases.open_for(state, target)
         inventory["branches"].append({"target_ref": target, "instance_id": snapshot.instance_id,
                                       "reclaimable": reclaimable})
         if apply and reclaimable:
             with state.policy_lock():
-                if load_branch_snapshot(state, target) == snapshot and orphaned(target):
+                if (load_branch_snapshot(state, target) == snapshot and orphaned(target)
+                        and not leases.open_for(state, target)):
                     _delete_branch_snapshot(state, target)
                     inventory["removed_branches"].append(target)

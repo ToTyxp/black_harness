@@ -5,18 +5,20 @@ from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from dataclasses import asdict
 from pathlib import Path
 from time import monotonic
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 from uuid import uuid4
 
 from contracts.guard_contract import BranchWorktreeStatus
 from contracts.worktree_contract import (
     DEFAULT_BATCH_MAX_ATTEMPTS, BranchContract, BranchInstanceSnapshot, BranchReviewRecord, GitFenceCallable,
-    WorkerEvents, WorkerTurnCallable,
+    LeaseTicket, WorkerEvents, WorkerTurnCallable,
 )
 from vocab import BbxError, parse_run_id, parse_slice_id
 
 from . import _clones as clones, _delivery as delivery, _git as g, _merge, _review, _verify
 from . import _budget, _candidate_tree, _jj_backend as jj
+from . import _lease_state as leases
+from ._leases import LeaseKernel
 from ._rounds import RoundRequest, SliceRounds
 from ._spec import (
     _bind_spec, _covers_protection, _manifest, _patched_spec, _work_slices, item_for, latest, missing_spec,
@@ -34,13 +36,15 @@ def _ids(run_id, slice_id):
     return parse_run_id(run_id, phase="worktree"), parse_slice_id(slice_id, phase="worktree")
 
 
-class WorktreeOccEngine:
+class WorktreeOccEngine(LeaseKernel):
     def __init__(
         self, worker_turn: WorkerTurnCallable, git_fence: Optional[GitFenceCallable] = None,
         hooks_dir: Optional[Path] = None, *, worker_events: WorkerEvents | None = None,
+        job_launcher: Callable[[Path, LeaseTicket], int] | None = None,
     ):
         self._rounds = SliceRounds(worker_turn, git_fence, worker_events)
         self._fence = git_fence
+        self._job_launcher = job_launcher
 
     check_budget = staticmethod(_budget.check_budget)
 
@@ -134,6 +138,8 @@ class WorktreeOccEngine:
             run = state.run(run_id, required=False)
             if run is None:
                 run = self._init_run(repo, state, run_id, target, goal, manifest)
+            elif "request" in run:
+                raise BbxError("lease", "LEASE_REQUIRED", run_id)
             elif (run["target_ref"], run.get("requested_goal", run["goal"]),
                   {sid: spec_fields(value) for sid, value in run["manifest"].items()}, run["planned_slices"]) != (
                 target, goal, manifest, list(manifest)
@@ -158,7 +164,7 @@ class WorktreeOccEngine:
                     future.result()
         return {"run_id": run_id, "run": state.run(run_id)}
 
-    def _init_run(self, repo, state, run_id, target, goal, manifest):
+    def _init_run(self, repo, state, run_id, target, goal, manifest, *, persist=True):
         if any(other["run_id"].casefold() == run_id.casefold() for other in state.records("runs")):
             raise BbxError("batch-init", "RUN_ID_CASE_CONFLICT", run_id)
         child_wt, _, base, snapshot = delivery.child(repo, state, target)
@@ -183,7 +189,8 @@ class WorktreeOccEngine:
                 "pending_stage": None, "staged_oid": None, "staged_round_id": None, "pending_recast": None,
                 "pending_rebase": None, "generation": 1, "attempts_used": 0,
             }
-        state.save_run(run)
+        if persist:
+            state.save_run(run)
         return run
 
     def run_slice(self, repo: Path, run_id: str, slice_id: str, *, model=None, effort=None, auto_stage=False,
@@ -226,7 +233,14 @@ class WorktreeOccEngine:
                 if len(workers) > 1:
                     wait(futures, timeout=_HEAD_START_SEC)
                     wakeups += 1
-                futures.update((pool.submit(dispatch, sid), sid) for sid in workers[1:])
+                # An elapsed head start does not release a sibling's write scope.
+                scopes = {sid: work_items[sid]["spec"]["scope"]["allowed"] for sid in workers}
+                for sid in workers[1:]:
+                    conflicts = [future for future, owner in futures.items() if not future.done()
+                                 and any(leases.patterns_overlap(a, b) for a in scopes[sid] for b in scopes[owner])]
+                    if conflicts:
+                        wait(conflicts)
+                    futures[pool.submit(dispatch, sid)] = sid
                 for future in as_completed(futures):
                     outcome[futures[future]] = future.result()
                     wakeups += 1
@@ -260,9 +274,24 @@ class WorktreeOccEngine:
         _, state = g.repository(repo)
         with state.slice_transaction(run_id, slice_id):
             run = state.run(run_id)
-            item = item_for(run, slice_id)
+            if "request" in run:
+                item = run["slices"].get(slice_id)
+                if not item or item.get("claimed") or not patch or patch.keys() - {"scope"}:
+                    raise BbxError("lease", "LEASE_REQUIRED", slice_id)
+                row = leases.require_owner(run, item, item["lease"]["lease_id"])
+            else:
+                item = item_for(run, slice_id)
+                leases.require_manual(run, item)
+                row = None
             require_open(run, item)
             value = _patched_spec(item, run, patch)
+            if value["scope"] != item["spec"]["scope"]:
+                allowed = value["scope"]["allowed"]
+                leases.require_available(state, run, allowed, exclude=row["lease_id"] if row else None)
+                if row:
+                    if not allowed:
+                        raise BbxError("spec", "SPEC_INCOMPLETE", "scope")
+                    row["write_scope"] = allowed
             snapshot = delivery.load_branch_snapshot(state, run["target_ref"])
             if snapshot is not None and snapshot.instance_id == run["instance_id"]:
                 required = set(map(fold, snapshot.contract.protect))
@@ -280,8 +309,10 @@ class WorktreeOccEngine:
         repo, state = g.repository(repo)
         with state.slice_transaction(run_id, slice_id):
             run = state.run(run_id)
+            leases.require_manual(run)
             item = item_for(run, slice_id)
             _budget.require_idle(item)
+            leases.require_manual(run, item)
             pending = item["pending_recast"]
             wt = jj.validate_worker_directory(state, run, item)
             if item["slice_id"] != slice_id:

@@ -17,6 +17,27 @@ from vocab import BbxError
 
 
 class OccBranchBindingExam(OccTestBase):
+    def test_checkout_requires_normal_index_entries_and_no_untracked_files(self):
+        for flag in ("assume-unchanged", "skip-worktree"):
+            command(self.repo, "update-index", f"--{flag}", "base.txt")
+            self.assertFalse(_git.clean(self.repo, expected=self.base))
+            command(self.repo, "update-index", f"--no-{flag}", "base.txt")
+        self.assertTrue(_git.clean(self.repo, expected=self.base))
+        (self.repo / "src/new.txt").touch()
+        self.assertFalse(_git.clean(self.repo, expected=self.base))
+
+    def test_ref_lookup_is_exact_and_rejects_live_and_dangling_aliases(self):
+        parent = "refs/heads/feat/group"
+        command(self.repo, "branch", "feat/group/child", self.base)
+        self.assertIsNone(_git.ref_oid(self.repo, parent))
+        self.assertEqual(_git.ref_oid(self.repo, parent + "/child"), self.base)
+        alias = "refs/heads/feat/alias"
+        for target in ("refs/heads/main", "refs/heads/absent"):
+            command(self.repo, "symbolic-ref", alias, target)
+            with self.assertRaises(BbxError) as caught:
+                _git.ref_oid(self.repo, alias)
+            self.assertEqual(caught.exception.code, "SYMBOLIC_REF_DENY")
+
     def test_legacy_branch_snapshot_and_gc_recheck_under_lock(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         child = engine.branch_configure(self.repo, "delivery", BranchContract())

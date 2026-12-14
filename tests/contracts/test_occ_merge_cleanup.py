@@ -201,9 +201,13 @@ class OccMergeCleanupExam(OccTestBase):
         open_run = self.init(engine, "open", run_id="still-open")
         paths = {sid: Path(item["wt_real"]) for sid, item in run["slices"].items()}
         staged = self.run_and_stage(engine, "landed")
+        remaining = ("resolved", "dirty", "moved")
+        for sid in remaining:
+            engine.update_spec(self.repo, "batch", sid, patch={
+                "scope": {"allowed": [f"src/{sid}.txt"], "protected": ["src/protected.txt"]},
+            })
         with ThreadPoolExecutor(max_workers=3) as workers:
-            unresolved = workers.map(lambda sid: engine.run_slice(self.repo, "batch", sid),
-                                     ("resolved", "dirty", "moved"))
+            unresolved = workers.map(lambda sid: engine.run_slice(self.repo, "batch", sid), remaining)
             for result in unresolved:
                 self.assertTrue(result["ok"])
         (paths["dirty"] / "untracked").touch()
