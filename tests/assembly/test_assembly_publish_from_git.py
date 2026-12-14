@@ -11,10 +11,10 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from assembly.build_release import build_release_snapshot
+from assembly.build_release import _extract_git_commit_tree, build_release_snapshot
 from tests.assembly import _assembly_test_base
 from tests.assembly._assembly_test_base import REPO_ROOT
-from tests.assembly.fixtures import commit, init_repo
+from tests.assembly.fixtures import commit, git, init_repo
 
 
 class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
@@ -108,7 +108,25 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         self.assertEqual(os.readlink(rel_dir / "current"), str(rel_dir / sha_1))
 
     def _build_pre_rename_snapshot(self, rel_dir: Path) -> Path:
-        return build_release_snapshot(self.release_repo, rel_dir, self.legacy_release, from_git=True)
+        sha = "864d3b2d46d8529e7844b66b6d21247c19cffb6c"
+        if git(REPO_ROOT, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode:
+            # Tree-only checkouts retain coverage of the historical pool lookup.
+            return build_release_snapshot(self.release_repo, rel_dir, self.legacy_release, from_git=True)
+
+        # Export with the historical builder so the snapshot has its original contract.
+        source = self.tmp / "pre-rename"
+        source.mkdir()
+        _extract_git_commit_tree(REPO_ROOT, sha, source)
+        subprocess.run(
+            [sys.executable, "-B", "-c",
+             "import sys; from pathlib import Path; from assembly.build_release import build_release_snapshot; "
+             "build_release_snapshot(Path.cwd(), Path(sys.argv[1]), sys.argv[2])", str(rel_dir), sha],
+            cwd=source, check=True, timeout=15,
+        )
+        snapshot = rel_dir / sha
+        self.assertFalse((snapshot / "bbx-runtime/model-policy.json").exists())
+        self.assertFalse((snapshot / "bbx-runtime/contracts/model_policy.py").exists())
+        return snapshot
 
     def test_publish_checks_current_pre_rename_snapshot_pool(self) -> None:
         rel_dir = self.publish_root / "releases"

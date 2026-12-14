@@ -141,11 +141,33 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         policy.chmod(0o444)
         with self.assertRaisesRegex(ValueError, "Invalid review effort"):
             validate_release_snapshot(self.snap_a)
+        with self.assertRaisesRegex(ValueError, "Invalid review effort"):
+            validate_release_snapshot(self.snap_a, rollback=True)
         policy.parent.chmod(0o755)
         policy.unlink()
         policy.parent.chmod(0o555)
         with self.assertRaisesRegex(ValueError, "Missing release file: bbx-runtime/model-policy.json"):
             build_release_snapshot(REPO_ROOT, self.releases_dir, self.sha_a)
+        with self.assertRaisesRegex(ValueError, "Missing release file: bbx-runtime/model-policy.json"):
+            validate_release_snapshot(self.snap_a, rollback=True)
+
+    def test_only_rollback_accepts_snapshot_without_either_policy_file(self) -> None:
+        self._use_local_snapshot()
+        target = self._copy_shared_snapshot("b" * 40)
+        for relative in ("bbx-runtime/contracts/model_policy.py", "bbx-runtime/model-policy.json"):
+            entry = target / relative
+            entry.parent.chmod(0o755)
+            entry.unlink()
+            entry.parent.chmod(0o555)
+            if relative.endswith(".py"):
+                rejected = self._run_publisher("--rollback", target.name)
+                self.assertEqual(rejected.returncode, 1, rejected.stderr)
+                self.assertIn(f"Missing release file: {relative}", rejected.stderr)
+                self.assertEqual(os.readlink(self.releases_dir / "current"), str(self.snap_a))
+
+        validate_release_snapshot(target, rollback=True)
+        with self.assertRaisesRegex(ValueError, "Missing release file: bbx-runtime/contracts/model_policy.py"):
+            build_release_snapshot(REPO_ROOT, self.releases_dir, target.name)
 
     def test_release_build_is_idempotent(self) -> None:
         self._use_local_snapshot()

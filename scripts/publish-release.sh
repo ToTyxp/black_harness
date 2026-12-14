@@ -200,7 +200,7 @@ def main(argv: list[str]) -> int:
         else:
             oid = str(parse_commit_oid(target_sha, phase="rollback"))
             snap_dir = releases_dir / oid
-            validate_release_snapshot(snap_dir)
+            validate_release_snapshot(snap_dir, rollback=True)
         _check_snapshot_config_dir(snap_dir, cfg_dir, label="Target")
         if current_link.is_symlink():
             _check_snapshot_config_dir(current_link.resolve(), cfg_dir, label="Current")

@@ -283,7 +283,7 @@ def build_release_snapshot(
         os.close(lock_fd)
 
 
-def validate_release_snapshot(release_dir: Path) -> None:
+def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> None:
     root = Path(release_dir)
     if root.is_symlink() or not root.is_dir():
         raise ValueError(f"Expected a real release directory: {root}")
@@ -311,11 +311,20 @@ def validate_release_snapshot(release_dir: Path) -> None:
     if not rules_dir.is_dir() or {p.name for p in rules_dir.iterdir()} != expected_rules:
         raise ValueError(f"bbx-conductor/rules must contain exactly {sorted(expected_rules)}")
 
-    for relative in ("bbx-runtime/mcp_config.json", "bbx-runtime/assembly/bbx_mcp.py",
-                     "bbx-runtime/contracts/model_policy.py", f"bbx-runtime/{MODEL_POLICY_PATH.name}"):
+    for relative in ("bbx-runtime/mcp_config.json", "bbx-runtime/assembly/bbx_mcp.py"):
         if not (root / relative).is_file():
             raise ValueError(f"Missing release file: {relative}")
-    load_model_policy(root / "bbx-runtime" / MODEL_POLICY_PATH.name)
+
+    # Pre-policy V10 snapshots contain neither file. A partial pair is always invalid.
+    runtime = root / "bbx-runtime"
+    contract = runtime / "contracts/model_policy.py"
+    policy = runtime / MODEL_POLICY_PATH.name
+    if not rollback or contract.exists() or policy.exists():
+        for entry in (contract, policy):
+            if not entry.is_file():
+                raise ValueError(f"Missing release file: {entry.relative_to(root)}")
+        load_model_policy(policy)
+
     if (root / "bbx-runtime/bin/bbx-codex-mode").is_file():
         for relative in ("bbx-runtime/assembly/codex_hook.py", "bbx-runtime/assembly/codex_project.py",
                          "bbx-runtime/assembly/confirmation.py", "bbx-runtime/boxes/agy_relay/__init__.py",
