@@ -100,6 +100,20 @@ def handle_turn(notice, tid, turn_id, cwd, prompt_text, prompt, instructions, mu
         notice("turn/completed", threadId=tid, turn=turn)
 
     try:
+        if hold := re.search(r"HOLD=([^\s\",]+)", prompt_text):
+            directory = Path(hold.group(1))
+            (directory / f"ready-{tid}").touch()
+            deadline = time.monotonic() + 25
+            while not (directory / "release").exists():
+                if (directory / "crash").exists():
+                    os._exit(75)
+                if interrupted.wait(0.02):
+                    complete("interrupted")
+                    return
+                if time.monotonic() >= deadline:
+                    complete("failed", "Release timed out")
+                    return
+
         if "REPEATED_FAILURES" in prompt_text:
             for index in range(4):
                 item_completed({
@@ -161,6 +175,8 @@ def handle_turn(notice, tid, turn_id, cwd, prompt_text, prompt, instructions, mu
             out_text = json.dumps({
                 "state": "blocked", "summary": "No target specified", "assumptions": [], "deliverables": [],
             })
+        elif "ALIGNED_REVIEW" in prompt_text:
+            out_text = json.dumps({"verdict": "PASS", "intent_aligned": True})
         elif "COW_MUTATE_PROBE" in prompt_text:
             (cwd / "cow_probe.txt").write_text("mutated-in-cow\n", encoding="utf-8")
             out_text = "COW_OK"
@@ -177,6 +193,9 @@ def handle_turn(notice, tid, turn_id, cwd, prompt_text, prompt, instructions, mu
                 "tool": "spawnAgent",
                 "receiverThreadIds": [f"{tid}-child"],
             })
+        if "METERED" in prompt_text:
+            usage = {"inputTokens": 100, "cachedInputTokens": 75, "outputTokens": 20}
+            notice("thread/tokenUsage/updated", threadId=tid, tokenUsage={"last": usage, "total": usage})
         item_completed({"type": "agentMessage", "id": "msg-1", "text": out_text})
         complete("completed")
     except Exception as exc:
@@ -220,6 +239,7 @@ class AssemblyFakeCodex(FakeCodex):
             (cwd / ".task-tmp").mkdir(exist_ok=True)
             with (cwd / ".task-tmp/starts").open("a") as stream:
                 print(params.get("effort"), params.get("serviceTier"), file=stream)
+        thread["prompt"] = prompt_text
         if "TIER_RETRY" in prompt_text and params.get("serviceTier") == "ultrafast":
             self.notice("turn/completed", threadId=tid, turn={
                 "id": turn_id, "status": "failed",
@@ -235,6 +255,12 @@ class AssemblyFakeCodex(FakeCodex):
         ).start()
 
     def interrupt(self, method, request_id, params):
+        prompt = self.threads.get(params.get("threadId"), {}).get("prompt", "")
+        if "TIMEOUT_INTERRUPT" in prompt:
+            return
+        if "REJECT_INTERRUPT" in prompt:
+            self.send(id=request_id, error={"code": -32000, "message": "Interrupt rejected"})
+            return
         if interrupted := self.active.get(params.get("threadId")):
             interrupted.set()
         self.reply(request_id)
