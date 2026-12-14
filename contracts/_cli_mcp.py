@@ -12,12 +12,14 @@ from ._cli_options import (
     _JSON_OPTIONS, _SCOPE_KEYS, _STRING_LIST_OPTIONS, _json_option_error,
     _option_rules_error, _string_list_error, parse_string_list_option,
 )
+from .json_strict import load_json_strict
 from .model_policy import WORKER_REASONING_EFFORTS
+from vocab import BbxError
 
 MCP_SERVER_KEY = "bbx"
 MCP_PLUGIN_SERVER_NAMES = frozenset({"bbx", "bbx-runtime_bbx"})
 MCP_TOOL_PREFIX = "bbx_"
-MCP_CORE_SUBCOMMANDS = ("branch", "work", "review", "exec", "merge-main", "merge-branch", "status")
+MCP_CORE_SUBCOMMANDS = ("branch", "submit", "wait", "abort", "review", "exec", "merge-main", "merge-branch", "status")
 MCP_RECOVERY_SUBCOMMANDS = ("run", "land-batch", "update-spec", "reverify")
 MCP_EXPOSED_SUBCOMMANDS = MCP_CORE_SUBCOMMANDS + MCP_RECOVERY_SUBCOMMANDS
 # The host must leave time for the bridge to enforce its own call deadline.
@@ -37,10 +39,12 @@ _MCP_VERIFY_CMD_DESCRIPTION = (
     "Avoid repo/Git gates such as make check-fast or repo_gates.py."
 )
 _MCP_INTEGER_OPTIONS = frozenset({"--expect-round", "--max-attempts", "--max-parallel"})
-_MCP_NUMBER_OPTIONS = frozenset({"--deadline-ts"})
+_MCP_NUMBER_OPTIONS = frozenset({"--deadline-ts", "--timeout-sec"})
 _MCP_TOOL_DESCRIPTIONS = {
     "branch": "Initialize or update a delivery branch worktree and its deterministic branch contract snapshot (coordinator only).",
-    "work": "Run one task or a batch of parallel slices in isolated worktrees, inheriting the branch contract snapshot.",
+    "submit": "Register an idempotent async slice job (write scope X and optional R-pin read set), launch its detached job host, and immediately return tickets.",
+    "wait": "Wait with bounded timeout for any active lease on a branch, verify candidate and R-pin, run verify_cmd lock-free, and CAS-absorb into child_wt.",
+    "abort": "Explicitly cancel an in-flight lease after pool-side stop confirmation, or verify external binding to release an UNKNOWN sealed lease.",
     "review": "Run an isolated CoW convergence review on a clean delivery branch using the branch contract snapshot.",
     "exec": "Run a model turn with a prompt in a read-only or copy-on-write sandbox.",
     "merge-main": "Merge a verified Plan trunk into main after AGY force_ask or Codex desktop confirmation.",
@@ -76,11 +80,13 @@ _MCP_OPTION_DESCRIPTIONS = {
         "--deadline-ts": "Optional Unix epoch deadline timestamp frozen for this branch.",
         "--reset": "Omit by default (false). Set true only to force-rotate a fresh branch instance_id and clear prior review history.",
     },
-    "work": {
+    "submit": {
         "--branch": _DELIVERY_BRANCH_DESCRIPTION,
+        "--request-id": "Unique idempotency key per dispatch request; same-parameter retries return the persisted ticket.",
         "--intent": "Omit by default when the branch snapshot already has plan or goal (or on single-slice repairs). "
                     "Pass <=300 chars only to note a multi-wave step boundary, or as the task objective on standalone unplanned calls. "
                     "Never restate plan prose, file lists, or lint rules.",
+        "--read-pins": "Optional repository-relative file paths whose Git blob OIDs are verified unchanged before wait absorption.",
         "--protect": "Omit when initialized via bbx_branch (unioned automatically with the locked branch snapshot protect globs).",
         "--context-refs": _CONTEXT_REFS_DESCRIPTION,
         "--plan": "Omit when initialized via bbx_branch (inherited automatically from the branch snapshot).",
@@ -88,7 +94,17 @@ _MCP_OPTION_DESCRIPTIONS = {
                           "attached automatically on repair runs).",
         "--agy-session": _INHERITED_SESSION_DESCRIPTION,
         "--max-attempts": "Optional positive integer attempt limit per slice (bounded by branch budget ceiling).",
-        "--run-id": "Omit to generate a run ID. Reuse an existing ID with the same slice manifest to retry work.",
+        "--run-id": "Omit to generate a run ID. Reuse an existing ID with the same slice manifest to retry submission.",
+    },
+    "wait": {
+        "--branch": _DELIVERY_BRANCH_DESCRIPTION,
+        "--lease-ids": "Optional subset of lease IDs to wait on; omit to wait on any open lease for the branch.",
+        "--timeout-sec": "Bounded wait timeout in seconds (default 240s to stay below MCP call timeout).",
+    },
+    "abort": {
+        "--branch": _DELIVERY_BRANCH_DESCRIPTION,
+        "--lease-id": "Target lease ID to interrupt or unseal after pool-side stop / external binding verification.",
+        "--reason": "Concise operator reason recorded in lease audit history.",
     },
     "review": {
         "--branch": _DELIVERY_BRANCH_DESCRIPTION,
@@ -155,9 +171,9 @@ def normalize_host_mcp_tool(
         return None
     if isinstance(arguments, str):
         try:
-            arguments = json.loads(arguments)
-        except (ValueError, RecursionError) as exc:
-            raise ValueError("BBX MCP arguments must be a JSON object") from exc
+            arguments = load_json_strict(arguments, phase="mcp")
+        except BbxError as exc:
+            raise ValueError(f"BBX MCP arguments must be a valid JSON object ({exc.code})") from exc
     if not isinstance(arguments, Mapping):
         raise ValueError("BBX MCP arguments must be a JSON object")
     return subcommand, arguments
@@ -185,6 +201,10 @@ def _slice_spec_properties(*, for_patch: bool = False) -> dict[str, Any]:
         },
         "context_refs": {
             "type": "array", "items": {"type": "string"}, "description": _CONTEXT_REFS_DESCRIPTION,
+        },
+        "read_pins": {
+            "type": "array", "items": {"type": "string"},
+            "description": "Optional repository-relative file paths pinned by Git blob OID until wait absorption.",
         },
         "verify_cmd": {"type": "string", "description": verify},
         "effort": {"type": "string", "enum": list(WORKER_REASONING_EFFORTS)},
@@ -405,7 +425,7 @@ def extract_mcp_host_path_access(subcommand: str, arguments: Mapping[str, Any]) 
 def extract_mcp_verify_cmds(subcommand: str, arguments: Mapping[str, Any]) -> list[str]:
     """Return explicitly supplied verification commands and branch gates."""
     commands = []
-    if subcommand == "work":
+    if subcommand == "submit":
         if isinstance(cmd := arguments.get("verify_cmd"), str):
             commands.append(cmd)
         slices = arguments.get("slices")

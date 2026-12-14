@@ -50,28 +50,34 @@ class CliContractTests(unittest.TestCase):
         self.parser = build_bbx_parser(ArgumentParser, handlers, description="BBX test")
 
     def test_consolidated_subcommands(self):
-        self.assertEqual(CLI_CONTRACT_VERSION, "10.6")
+        self.assertEqual(CLI_CONTRACT_VERSION, "11.0")
         self.assertEqual(set(BBX_SUBCOMMANDS), {
-            "branch", "lead", "work", "review", "exec", "merge-main", "merge-branch", "status",
+            "branch", "lead", "submit", "wait", "abort", "review", "exec", "merge-main", "merge-branch", "status",
             "run", "reverify", "update-spec", "recast", "land-batch", "gc",
         })
-        work = self.parser.parse_args([
-            "work", "/repo", "--branch=feat/test", "--intent=Implement", "--verify-cmd=python3 -B -m unittest",
-            "--max-attempts=2", "--run-id=run-1", "--agy-session=session-dir",
+        submit = self.parser.parse_args([
+            "submit", "/repo", "--branch=feat/test", "--request-id=req-1", "--intent=Implement",
+            "--verify-cmd=python3 -B -m unittest", "--max-attempts=2", "--run-id=run-1", "--agy-session=session-dir",
         ])
-        self.assertEqual((work.repo, work.branch, work.intent), (Path("/repo").resolve(), "feat/test", "Implement"))
-        self.assertEqual((work.max_attempts, work.run_id, work.agy_session), ("2", "run-1", "session-dir"))
+        self.assertEqual((submit.repo, submit.branch, submit.request_id, submit.intent),
+                         (Path("/repo").resolve(), "feat/test", "req-1", "Implement"))
+        self.assertEqual((submit.max_attempts, submit.run_id, submit.agy_session), ("2", "run-1", "session-dir"))
+        wait = self.parser.parse_args(["wait", "/repo", "--branch=feat/test", "--timeout-sec=30"])
+        self.assertEqual((wait.branch, wait.timeout_sec), ("feat/test", "30"))
+        abort = self.parser.parse_args(["abort", "/repo", "--branch=feat/test", "--lease-id=lease-1", "--reason=cancel"])
+        self.assertEqual((abort.branch, abort.lease_id, abort.reason), ("feat/test", "lease-1", "cancel"))
         status = self.parser.parse_args(["status", "--pool", "--probe", "--stats"])
         self.assertTrue(status.pool and status.probe and status.stats)
         self.assertIsNone(status.repo)
 
     def test_retires_work_and_land_batch_options(self):
         for command, args in (
-            ("work", ["/repo", "--branch=feat/test", "--goal=Deliver"]),
-            ("work", ["/repo", "--branch=feat/test", "--head-start-sec=0"]),
+            ("work", ["/repo", "--branch=feat/test", "--verify-cmd=pytest"]),
+            ("submit", ["/repo", "--branch=feat/test", "--request-id=req-1", "--goal=Deliver"]),
+            ("submit", ["/repo", "--branch=feat/test", "--request-id=req-1", "--head-start-sec=0"]),
             ("land-batch", ["/repo", "run-1", "--cleanup"]),
         ):
-            with self.subTest(args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            with self.subTest(command=command, args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 self.parser.parse_args([command, *args])
             self.assertEqual(parse_bbx_subcommand_args(command, args), (None, []))
 
@@ -82,8 +88,8 @@ class CliContractTests(unittest.TestCase):
                 arguments["effort"] = effort
             argv, _ = mcp_args_to_cli_argv("review", arguments)
             self.assertEqual(self.parser.parse_args(argv).effort, effort or "high")
-        work = self.parser.parse_args(["work", "/repo", "--branch=feat/test"])
-        self.assertIsNone(work.effort)
+        submit = self.parser.parse_args(["submit", "/repo", "--branch=feat/test", "--request-id=req-1"])
+        self.assertIsNone(submit.effort)
 
     def test_effort_choices_apply_to_cli_and_mcp(self):
         self.assertEqual(WORKER_REASONING_EFFORTS, ("low", "medium", "high"))
@@ -98,7 +104,7 @@ class CliContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             escalate_effort("xhigh")
         for command, cli_args, mcp_args, allowed in (
-            ("work", ["--branch=feat/test"], {"branch": "feat/test"}, WORKER_REASONING_EFFORTS),
+            ("submit", ["--branch=feat/test", "--request-id=req-1"], {"branch": "feat/test", "request_id": "req-1"}, WORKER_REASONING_EFFORTS),
             ("review", ["--branch=feat/test"], {"branch": "feat/test"}, VALID_REASONING_EFFORTS),
             ("exec", ["--prompt-text=Inspect"], {"prompt_text": "Inspect"}, VALID_REASONING_EFFORTS),
             ("run", ["run-1", "slice-1"], {"run_id": "run-1", "slice_id": "slice-1"}, WORKER_REASONING_EFFORTS),
@@ -120,52 +126,55 @@ class CliContractTests(unittest.TestCase):
                 "repo": "/repo", "run_id": "run-1", "slice_id": "s1", "patch": {"effort": "xhigh"},
             })
         with self.assertRaisesRegex(ValueError, "effort"):
-            mcp_args_to_cli_argv("work", {
-                "repo": "/repo", "branch": "feat/test",
+            mcp_args_to_cli_argv("submit", {
+                "repo": "/repo", "branch": "feat/test", "request_id": "req-1",
                 "slices": [{"slice_id": "s1", "scope": {"allowed": ["a.py"]}, "effort": "xhigh"}],
             })
 
-    def test_work_option_rules(self):
-        branch = {"--branch": "feat/test"}
-        self.assertIn("--branch", validate_bbx_subcommand_options("work", {"--slices": "[]"}))
-        self.assertIsNone(validate_bbx_subcommand_options("work", branch | {"--verify-cmd": "pytest"}))
-        self.assertIn("at most one", validate_bbx_subcommand_options("work", branch | {
+    def test_submit_option_rules(self):
+        base = {"--branch": "feat/test", "--request-id": "req-1"}
+        self.assertIn("--branch", validate_bbx_subcommand_options("submit", {"--request-id": "req-1", "--slices": "[]"}))
+        self.assertIn("--request-id", validate_bbx_subcommand_options("submit", {"--branch": "feat/test", "--slices": "[]"}))
+        self.assertIn("nonempty --request-id", validate_bbx_subcommand_options("submit", {"--branch": "feat/test", "--request-id": "   "}))
+        self.assertIsNone(validate_bbx_subcommand_options("submit", base | {"--verify-cmd": "pytest"}))
+        self.assertIn("at most one", validate_bbx_subcommand_options("submit", base | {
             "--slices-file": "/slices.json", "--slices": "[]",
         }))
-        self.assertIsNone(validate_bbx_subcommand_options("work", branch | {
-            "--intent": "Implement", "--verify-cmd": "pytest", "--allow": '["src/**"]',
+        self.assertIsNone(validate_bbx_subcommand_options("submit", base | {
+            "--intent": "Implement", "--verify-cmd": "pytest", "--allow": '["src/**"]', "--read-pins": '["contracts/a.py"]',
         }))
         for mode in ({"--slices": "[]"}, {"--slices-file": "/slices.json"}):
             with self.subTest(mode=mode):
-                options = branch | mode | {"--intent": "Wave", "--verify-cmd": "pytest", "--protect": '["docs/**"]'}
-                self.assertIsNone(validate_bbx_subcommand_options("work", options))
-                for flag, value in (("--allow", '["src/**"]'), ("--context-refs", '["README.md"]')):
+                options = base | mode | {"--intent": "Wave", "--verify-cmd": "pytest", "--protect": '["docs/**"]'}
+                self.assertIsNone(validate_bbx_subcommand_options("submit", options))
+                for flag, value in (("--allow", '["src/**"]'), ("--context-refs", '["README.md"]'), ("--read-pins", '["contracts/a.py"]')):
                     with self.subTest(flag=flag):
-                        error = validate_bbx_subcommand_options("work", options | {flag: value})
+                        error = validate_bbx_subcommand_options("submit", options | {flag: value})
                         self.assertIn(f"{flag} conflicts", error)
+        self.assertIn("nonempty --lease-id", validate_bbx_subcommand_options("abort", {"--branch": "feat/test", "--lease-id": " "}))
 
-    def test_work_string_list_options(self):
-        options = {"--branch": "feat/test", "--intent": "Implement", "--verify-cmd": "pytest"}
+    def test_submit_string_list_options(self):
+        options = {"--branch": "feat/test", "--request-id": "req-1", "--intent": "Implement", "--verify-cmd": "pytest"}
         argv = ["/repo", *(f"{flag}={value}" for flag, value in options.items())]
         paths = ["docs/**", "README.md"]
-        for flag in ("--allow", "--protect", "--context-refs"):
+        for flag in ("--allow", "--protect", "--context-refs", "--read-pins"):
             for raw, expected in (
                 (paths, paths), (' ["docs/**", "README.md"] ', paths), (" docs/** , README.md ", paths),
                 ("README.md", ["README.md"]), ("[]", []), ([], []),
             ):
                 with self.subTest(flag=flag, raw=raw):
                     self.assertEqual(parse_string_list_option(flag, raw), expected)
-                    self.assertIsNone(validate_bbx_subcommand_options("work", options | {flag: raw}))
+                    self.assertIsNone(validate_bbx_subcommand_options("submit", options | {flag: raw}))
                     if isinstance(raw, str):
-                        parsed, _ = parse_bbx_subcommand_args("work", [*argv, f"{flag}={raw}"])
+                        parsed, _ = parse_bbx_subcommand_args("submit", [*argv, f"{flag}={raw}"])
                         self.assertEqual(json.loads(parsed[flag]), expected)
             for raw in ("", "docs/**, ,README.md", "README.md,", " [broken", '[""]', "[1]", [" "], None):
                 with self.subTest(flag=flag, raw=raw):
                     with self.assertRaisesRegex(ValueError, flag):
                         parse_string_list_option(flag, raw)
-                    self.assertIn(flag, validate_bbx_subcommand_options("work", options | {flag: raw}))
+                    self.assertIn(flag, validate_bbx_subcommand_options("submit", options | {flag: raw}))
                     if isinstance(raw, str):
-                        self.assertEqual(parse_bbx_subcommand_args("work", [*argv, f"{flag}={raw}"]), (None, []))
+                        self.assertEqual(parse_bbx_subcommand_args("submit", [*argv, f"{flag}={raw}"]), (None, []))
 
     def test_recovery_and_status_option_rules(self):
         self.assertIn("Unknown", validate_bbx_subcommand_options("stage", {}))
@@ -185,23 +194,25 @@ class CliContractTests(unittest.TestCase):
             ("run", {"--findings": '["incorrect"]'}, "--findings"),
             ("update-spec", {"--patch": "[]"}, "--patch"),
             ("update-spec", {"--patch": '{"scope":{"allowed":[]}}'}, "--patch"),
-            ("work", {"--branch": "feat/test", "--slices": "{}"}, "--slices"),
-            ("work", {"--branch": "feat/test", "--intent": "Implement", "--verify-cmd": "pytest",
-                      "--context-refs": "[1]"}, "--context-refs"),
+            ("submit", {"--branch": "feat/test", "--request-id": "req-1", "--slices": "{}"}, "--slices"),
+            ("submit", {"--branch": "feat/test", "--request-id": "req-1", "--slices": '[{"slice_id":"a","slice_id":"b"}]'}, "DUPLICATE_KEY"),
+            ("submit", {"--branch": "feat/test", "--request-id": "req-1", "--intent": "Implement", "--verify-cmd": "pytest",
+                        "--context-refs": "[1]"}, "--context-refs"),
         ):
             with self.subTest(command=command, options=options):
                 self.assertIn(flag, validate_bbx_subcommand_options(command, options))
-        self.assertIsNone(validate_bbx_subcommand_options("work", {"--branch": "feat/test", "--slices": "-"}))
+        self.assertIsNone(validate_bbx_subcommand_options("submit", {"--branch": "feat/test", "--request-id": "req-1", "--slices": "-"}))
         self.assertIsNone(validate_bbx_subcommand_options("update-spec", {"--patch": "-"}))
 
     def test_decode_parsed_cli_options_once(self):
         raw_slices = '[{"slice_id":"first"}]'
         parsed = self.parser.parse_args([
-            "work", "/repo", "--branch=feat/test", f"--slices={raw_slices}", "--protect=docs/**, README.md",
+            "submit", "/repo", "--branch=feat/test", "--request-id=req-1", f"--slices={raw_slices}", "--protect=docs/**, README.md",
         ])
         with patch("json.loads", wraps=json.loads) as loads:
             decoded = decode_bbx_namespace(parsed)
-        loads.assert_called_once_with(raw_slices)
+        self.assertEqual(loads.call_count, 1)
+        self.assertEqual(loads.call_args.args[0], raw_slices)
         self.assertEqual(decoded.slices, [{"slice_id": "first"}])
         self.assertEqual(decoded.protect, ["docs/**", "README.md"])
         self.assertEqual(decoded.repo, Path("/repo").resolve())
@@ -212,10 +223,11 @@ class CliContractTests(unittest.TestCase):
             ("--allow=src/**", "--allow conflicts"),
             ("--protect=[1]", "list of nonempty strings"),
             ("--slices={", "requires valid JSON"),
+            ('--slices=[{"slice_id":"a","slice_id":"b"}]', "DUPLICATE_KEY"),
         ):
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, error):
                 decode_bbx_namespace(self.parser.parse_args([
-                    "work", "/repo", "--branch=feat/test", "--slices=[]", extra,
+                    "submit", "/repo", "--branch=feat/test", "--request-id=req-1", "--slices=[]", extra,
                 ]))
 
     def test_decode_status_before_resolving_repo(self):
@@ -321,10 +333,10 @@ class McpContractTests(unittest.TestCase):
         self.assertLess(MCP_SHUTDOWN_GRACE_SEC, host_headroom)
 
     def test_tool_schemas(self):
-        self.assertEqual(MCP_CORE_SUBCOMMANDS, ("branch", "work", "review", "exec", "merge-main", "merge-branch", "status"))
+        self.assertEqual(MCP_CORE_SUBCOMMANDS, ("branch", "submit", "wait", "abort", "review", "exec", "merge-main", "merge-branch", "status"))
         self.assertEqual(MCP_RECOVERY_SUBCOMMANDS, ("run", "land-batch", "update-spec", "reverify"))
         tools = json.loads(json.dumps(build_mcp_tool_schemas()))
-        self.assertEqual(len(tools), 11)
+        self.assertEqual(len(tools), 13)
         schemas = {subcommand_from_mcp_tool(tool["name"]): tool["inputSchema"] for tool in tools}
         self.assertEqual(tuple(schemas), MCP_CORE_SUBCOMMANDS + MCP_RECOVERY_SUBCOMMANDS)
         for schema in schemas.values():
@@ -332,7 +344,9 @@ class McpContractTests(unittest.TestCase):
             self.assertLessEqual(set(schema["required"]), set(schema["properties"]))
         for name, required, fields in (
             ("branch", ["repo", "branch", "gate"], "repo branch coordinator base plan goal gate protect agy_session frozen_model max_effort max_attempts max_parallel deadline_ts reset"),
-            ("work", ["repo", "branch"], "repo branch verify_cmd slices intent allow protect context_refs plan prior_review agy_session model effort max_attempts run_id"),
+            ("submit", ["repo", "branch", "request_id"], "repo branch request_id verify_cmd slices intent allow read_pins protect context_refs plan prior_review agy_session model effort max_attempts run_id"),
+            ("wait", ["repo", "branch"], "repo branch lease_ids timeout_sec"),
+            ("abort", ["repo", "branch", "lease_id"], "repo branch lease_id reason"),
             ("run", ["repo", "run_id", "slice_id"], "repo run_id slice_id model effort auto_stage continue note findings expect_round max_attempts fresh_session rebase_target"),
             ("review", ["repo", "branch"], "repo branch focus multi_agent gate plan prior_review protect out agy_session effort model"),
             ("exec", ["repo"], "repo prompt prompt_text instructions schema out sandbox effort model session agy_session multi_agent"),
@@ -344,10 +358,10 @@ class McpContractTests(unittest.TestCase):
             self.assertEqual(set(schemas[name]["properties"]), set(fields.split()))
         self.assertEqual(schemas["branch"]["allOf"], [{"anyOf": [{"required": ["plan"]}, {"required": ["goal"]}]}])
         self.assertEqual(schemas["exec"]["allOf"], [{"oneOf": [{"required": ["prompt"]}, {"required": ["prompt_text"]}]}])
-        self.assertNotIn("allOf", schemas["work"])
+        self.assertNotIn("allOf", schemas["submit"])
         self.assertNotIn("allOf", schemas["review"])
         self.assertEqual(schemas["review"]["properties"]["effort"]["default"], "high")
-        for name in ("work", "run"):
+        for name in ("submit", "run"):
             self.assertEqual(schemas[name]["properties"]["effort"]["enum"], list(WORKER_REASONING_EFFORTS))
         for name in ("review", "exec"):
             self.assertEqual(schemas[name]["properties"]["effort"]["enum"], list(VALID_REASONING_EFFORTS))
@@ -357,19 +371,19 @@ class McpContractTests(unittest.TestCase):
         )
         for name in ("expect_round", "max_attempts"):
             self.assertEqual(schemas["run"]["properties"][name], {"type": ["string", "integer"]})
-        work = schemas["work"]["properties"]
+        submit = schemas["submit"]["properties"]
         string = {"type": "string"}
         string_array = {"type": "array", "items": string}
-        for name in ("allow", "protect", "context_refs"):
-            self.assertEqual({k: v for k, v in work[name].items() if k != "description"}, string_array)
+        for name in ("allow", "protect", "context_refs", "read_pins"):
+            self.assertEqual({k: v for k, v in submit[name].items() if k != "description"}, string_array)
 
-        slice_item = work["slices"]["items"]
-        self.assertEqual(work["slices"]["type"], "array")
+        slice_item = submit["slices"]["items"]
+        self.assertEqual(submit["slices"]["type"], "array")
         self.assertEqual(slice_item["type"], "object")
         self.assertEqual(slice_item["required"], ["slice_id", "scope"])
         self.assertFalse(slice_item["additionalProperties"])
-        description = work["verify_cmd"]["description"]
-        self.assertEqual(work["verify_cmd"]["type"], "string")
+        description = submit["verify_cmd"]["description"]
+        self.assertEqual(submit["verify_cmd"]["type"], "string")
         for warning in (
             "clean git-free temporary checkout", "no .git directory", "no .git/info/exclude", "no untracked .env",
             "focused offline unit tests, contract tests, or syntax checks", "make check-fast", "repo_gates.py",
@@ -383,13 +397,13 @@ class McpContractTests(unittest.TestCase):
             "required": ["allowed"],
             "properties": {"allowed": string_array, "protected": string_array},
         }
-        fields = {"intent", "verify_cmd", "scope", "context_refs", "effort"}
+        fields = {"intent", "verify_cmd", "scope", "context_refs", "read_pins", "effort"}
         self.assertEqual(set(slice_item["properties"]), fields | {"slice_id"})
         self.assertEqual(slice_item["properties"]["scope"], scope)
         self.assertEqual(slice_item["properties"]["verify_cmd"]["description"],
                          "Omit to inherit top-level verify_cmd. " + description)
         self.assertEqual(slice_item["properties"]["effort"]["enum"], list(WORKER_REASONING_EFFORTS))
-        self.assertIn("Omit by default", work["intent"]["description"])
+        self.assertIn("Omit by default", submit["intent"]["description"])
         patch = schemas["update-spec"]["properties"]["patch"]
         self.assertFalse(patch["additionalProperties"])
         self.assertEqual(set(patch["properties"]), fields)
@@ -403,12 +417,12 @@ class McpContractTests(unittest.TestCase):
             },
         })
 
-    def test_work_slice_shapes_round_trip(self):
+    def test_submit_slice_shapes_round_trip(self):
         spec = {"intent": "Implement", "scope": {"allowed": ["src/**"]}, "context_refs": ["README.md"]}
         slices = [{"slice_id": "flat", **spec}, {"slice_id": "inherit", "scope": {"allowed": ["tests/**"]}}]
-        argv, payload = mcp_args_to_cli_argv("work", {
-            "repo": "/repo", "branch": "feat/test", "verify_cmd": "python3 -B -m unittest test_feature",
-            "slices": slices,
+        argv, payload = mcp_args_to_cli_argv("submit", {
+            "repo": "/repo", "branch": "feat/test", "request_id": "req-1",
+            "verify_cmd": "python3 -B -m unittest test_feature", "slices": slices,
         })
         self.assertIsNone(payload)
         options, _ = parse_bbx_subcommand_args(argv[0], argv[1:])
@@ -421,24 +435,24 @@ class McpContractTests(unittest.TestCase):
             {"slice_id": "bad-scope", "scope": {"allowed": [], "other": []}},
         ):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "--slices"):
-                mcp_args_to_cli_argv("work", {"repo": "/repo", "branch": "feat/test", "slices": [bad]})
+                mcp_args_to_cli_argv("submit", {"repo": "/repo", "branch": "feat/test", "request_id": "req-1", "slices": [bad]})
 
-    def test_batch_work_protect(self):
-        args = {"repo": "/repo", "branch": "feat/test", "protect": ["docs/**"], "run_id": "retry",
+    def test_batch_submit_protect(self):
+        args = {"repo": "/repo", "branch": "feat/test", "request_id": "req-1", "protect": ["docs/**"], "run_id": "retry",
                 "slices": [{"slice_id": "s1", "scope": {"allowed": ["src/**"]}}]}
-        argv, payload = mcp_args_to_cli_argv("work", args)
+        argv, payload = mcp_args_to_cli_argv("submit", args)
         self.assertIsNone(payload)
-        options, _ = parse_bbx_subcommand_args("work", argv[1:])
+        options, _ = parse_bbx_subcommand_args("submit", argv[1:])
         self.assertEqual(json.loads(options["--protect"]), args["protect"])
         self.assertEqual(options["--run-id"], args["run_id"])
-        for key, value in (("allow", ["src/**"]), ("context_refs", ["README.md"])):
+        for key, value in (("allow", ["src/**"]), ("context_refs", ["README.md"]), ("read_pins", ["contracts/a.py"])):
             flag = "--" + key.replace("_", "-")
             with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, f"{flag} conflicts"):
-                mcp_args_to_cli_argv("work", args | {key: value})
+                mcp_args_to_cli_argv("submit", args | {key: value})
         for key in ("slices_file", "goal", "head_start_sec"):
-            with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"Unknown work MCP arguments: {key}"):
-                mcp_args_to_cli_argv("work", args | {key: "cli-only"})
-        argv_attempts, _ = mcp_args_to_cli_argv("work", args | {"max_attempts": 1})
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"Unknown submit MCP arguments: {key}"):
+                mcp_args_to_cli_argv("submit", args | {key: "cli-only"})
+        argv_attempts, _ = mcp_args_to_cli_argv("submit", args | {"max_attempts": 1})
         self.assertIn("--max-attempts=1", argv_attempts)
         argv_branch, _ = mcp_args_to_cli_argv(
             "branch",
@@ -456,13 +470,13 @@ class McpContractTests(unittest.TestCase):
 
     def test_mcp_encoding_does_not_decode_json(self):
         args = {
-            "repo": "/repo", "branch": "feat/test", "protect": ["docs/**"],
+            "repo": "/repo", "branch": "feat/test", "request_id": "req-1", "protect": ["docs/**"],
             "slices": [{"slice_id": "s1", "scope": {"allowed": ["src/**"]}}],
         }
         with patch("json.loads", side_effect=AssertionError("Unexpected JSON decode")):
-            argv, payload = mcp_args_to_cli_argv("work", args)
+            argv, payload = mcp_args_to_cli_argv("submit", args)
             with self.assertRaisesRegex(ValueError, "--protect requires a list of nonempty strings"):
-                mcp_args_to_cli_argv("work", args | {"protect": [" "]})
+                mcp_args_to_cli_argv("submit", args | {"protect": [" "]})
         self.assertIsNone(payload)
         self.assertIn(f"--slices={json.dumps(args['slices'])}", argv)
         self.assertIn(f"--protect={json.dumps(args['protect'])}", argv)
@@ -533,24 +547,32 @@ class McpContractTests(unittest.TestCase):
         patch = {"scope": {"allowed": ["src/**"], "protected": []}}
         argv, _ = mcp_args_to_cli_argv("update-spec", {**slice_args, "patch": patch})
         self.assertEqual(json.loads(argv[1].removeprefix("--patch=")), patch)
-        work_args = {"repo": "/repo", "branch": "feat/test"}
+        submit_args = {"repo": "/repo", "branch": "feat/test", "request_id": "req-1"}
         with self.assertRaisesRegex(ValueError, "--patch"):
             mcp_args_to_cli_argv("update-spec", {**slice_args, "patch": {"tradeoff_bias": "prefer X"}})
         with self.assertRaisesRegex(ValueError, "--plan or --goal"):
-            mcp_args_to_cli_argv("branch", {**work_args, "gate": "true"})
-        review_argv, _ = mcp_args_to_cli_argv("review", work_args)
+            mcp_args_to_cli_argv("branch", {"repo": "/repo", "branch": "feat/test", "gate": "true"})
+        review_argv, _ = mcp_args_to_cli_argv("review", {"repo": "/repo", "branch": "feat/test"})
         self.assertEqual(review_argv, ["review", "--branch=feat/test", "--", "/repo"])
         with self.assertRaisesRegex(ValueError, "--slices"):
-            mcp_args_to_cli_argv("work", {**work_args, "slices": "[]"})
+            mcp_args_to_cli_argv("submit", {**submit_args, "slices": "[]"})
         with self.assertRaisesRegex(ValueError, "--allow"):
-            mcp_args_to_cli_argv("work", {**work_args, "intent": "Implement", "verify_cmd": "pytest", "allow": [1]})
-        argv, _ = mcp_args_to_cli_argv("work", {
-            **work_args, "intent": "Implement", "verify_cmd": "pytest", "allow": ["src/**"],
-            "protect": [], "context_refs": ["README.md"],
+            mcp_args_to_cli_argv("submit", {**submit_args, "intent": "Implement", "verify_cmd": "pytest", "allow": [1]})
+        argv, _ = mcp_args_to_cli_argv("submit", {
+            **submit_args, "intent": "Implement", "verify_cmd": "pytest", "allow": ["src/**"],
+            "protect": [], "context_refs": ["README.md"], "read_pins": ["contracts/a.py"],
         })
         options, _ = parse_bbx_subcommand_args(argv[0], argv[1:])
-        self.assertEqual([json.loads(options[flag]) for flag in ("--allow", "--protect", "--context-refs")],
-                         [["src/**"], [], ["README.md"]])
+        self.assertEqual([json.loads(options[flag]) for flag in ("--allow", "--protect", "--context-refs", "--read-pins")],
+                         [["src/**"], [], ["README.md"], ["contracts/a.py"]])
+        argv_wait, _ = mcp_args_to_cli_argv("wait", {"repo": "/repo", "branch": "feat/test", "lease_ids": ["l1"], "timeout_sec": 30.5})
+        self.assertIn("--timeout-sec=30.5", argv_wait)
+        argv_abort, _ = mcp_args_to_cli_argv("abort", {"repo": "/repo", "branch": "feat/test", "lease_id": "l1", "reason": "stop"})
+        self.assertIn("--lease-id=l1", argv_abort)
+        with self.assertRaisesRegex(ValueError, "DUPLICATE_KEY"):
+            normalize_host_mcp_tool("call_mcp_tool", {
+                "ServerName": "bbx", "ToolName": "bbx_status", "Arguments": '{"repo":"/a","repo":"/b"}',
+            })
         with self.assertRaisesRegex(ValueError, "slice_id requires run_id"):
             mcp_args_to_cli_argv("status", {"repo": "/repo", "slice_id": "s"})
 
@@ -564,8 +586,8 @@ class McpContractTests(unittest.TestCase):
         self.assertEqual(argv, ["exec", "--prompt-text=-", "--", "/repo"])
         self.assertEqual(payload, prompt + "\n")
         slices = [{"slice_id": "s1", "intent": prompt, "scope": {"allowed": ["README.md"]}}]
-        argv, payload = mcp_args_to_cli_argv("work", {"repo": "/repo", "branch": "feat/test", "slices": slices})
-        self.assertEqual(argv, ["work", "--branch=feat/test", "--slices=-", "--", "/repo"])
+        argv, payload = mcp_args_to_cli_argv("submit", {"repo": "/repo", "branch": "feat/test", "request_id": "req-1", "slices": slices})
+        self.assertEqual(argv, ["submit", "--branch=feat/test", "--request-id=req-1", "--slices=-", "--", "/repo"])
         self.assertEqual(json.loads(payload), slices)
 
     def test_extract_guard_operands(self):
@@ -573,13 +595,13 @@ class McpContractTests(unittest.TestCase):
             "repo": "/repo", "prompt": "/prompt", "instructions": "/instructions", "schema": "/schema", "out": "/out",
             "agy_session": "session-dir",
         }
-        work_args = {"repo": "/repo", "slices_file": "/slices.json", "context_refs": ["README.md"]}
+        submit_args = {"repo": "/repo", "slices_file": "/slices.json", "context_refs": ["README.md"]}
         self.assertEqual(extract_mcp_host_path_access("exec", exec_args), [
             ("/repo", False), ("/prompt", False), ("/instructions", False), ("/schema", False), ("/out", True),
         ])
         self.assertEqual(extract_mcp_host_path_access("status", {"repo": "/repo"}), [("/repo", False)])
-        self.assertEqual(extract_mcp_host_path_access("work", work_args), [("/repo", False), ("/slices.json", False)])
-        self.assertEqual(extract_mcp_verify_cmds("work", {
+        self.assertEqual(extract_mcp_host_path_access("submit", submit_args), [("/repo", False), ("/slices.json", False)])
+        self.assertEqual(extract_mcp_verify_cmds("submit", {
             "verify_cmd": "pytest", "slices": [{"verify_cmd": "make check"}, {"spec": {"verify_cmd": "make test"}}],
         }), ["pytest", "make check", "make test"])
         self.assertEqual(extract_mcp_verify_cmds("update-spec", {"patch": {"verify_cmd": "make verify"}}),
@@ -587,8 +609,8 @@ class McpContractTests(unittest.TestCase):
         for command in ("branch", "review"):
             self.assertEqual(extract_mcp_verify_cmds(command, {"gate": "make check"}), ["make check"])
 
-    def test_blank_work_slice_verify_commands_inherit_batch_command(self):
-        self.assertEqual(extract_mcp_verify_cmds("work", {
+    def test_blank_submit_slice_verify_commands_inherit_batch_command(self):
+        self.assertEqual(extract_mcp_verify_cmds("submit", {
             "verify_cmd": "true", "slices": [{"verify_cmd": " "}, {"spec": {"verify_cmd": "\t\n"}}],
         }), ["true"])
 
