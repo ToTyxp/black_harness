@@ -8,7 +8,6 @@ import unittest
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git
 from boxes.worktree_occ._state import write_json
-from contracts.runner_contract import TurnRequest
 from contracts.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
 from vocab import BbxError
@@ -43,6 +42,7 @@ class OccMergeCleanupExam(OccTestBase):
         reject_dirty_child()
         command(child, "restore", "--staged", "--worktree", "base.txt")
 
+        self.approve_delivery(engine)
         merged = engine.merge_main(self.repo, "delivery", verified, cleanup=True)
         self.assertEqual(merged["main_after"], verified)
         self.assertEqual(_git.head(self.repo), verified)
@@ -71,12 +71,13 @@ class OccMergeCleanupExam(OccTestBase):
 
     def test_merge_recovery_and_cleanup_are_owned_by_the_branch_instance(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
-        contract = BranchContract(goal="Deliver", agy_session_dir=str(self.root))
+        contract = BranchContract(goal="Deliver", gate="test -f base.txt", agy_session_dir=str(self.root))
         first = engine.branch_configure(self.repo, "delivery", contract)
         child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
         command(child, "commit", "--allow-empty", "-m", "Delivery")
         verified = _git.head(child)
         state = self.repo_state
+        self.approve_delivery(engine)
         with engine.open_branch_review(self.repo, "delivery") as review:
             with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
                 engine.merge_main(self.repo, "delivery", verified)
@@ -98,6 +99,7 @@ class OccMergeCleanupExam(OccTestBase):
         second = engine.branch_configure(self.repo, "delivery", contract, reset=True)
         self.assertNotEqual(second.instance_id, first.instance_id)
         self.assertEqual(_git.head(child), verified)
+        self.approve_delivery(engine)
         with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
             engine.merge_main(self.repo, "delivery", verified, cleanup=True)
         third = engine.branch_configure(self.repo, "delivery", contract)
@@ -107,6 +109,7 @@ class OccMergeCleanupExam(OccTestBase):
         self.assertEqual(set(receipts), {first.instance_id, second.instance_id})
         self.assertEqual(receipts[first.instance_id]["main_before"], first_receipt["main_before"])
         self.assertIsNone(third.merged_verified_sha)
+        self.approve_delivery(engine)
         third_receipt = engine.merge_main(self.repo, "delivery", verified, cleanup=True)
         self.assertEqual(third_receipt["instance_id"], third.instance_id)
         self.assertFalse(child.exists())
@@ -122,6 +125,7 @@ class OccMergeCleanupExam(OccTestBase):
         second = engine.branch_configure(self.repo, "parallel", BranchContract())
         second_path = engine.resolve_child_worktree(self.repo, second.target_ref).child_wt
         for child in (first, second):
+            self.approve_delivery(engine, child.target_ref)
             with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
                 engine.merge_main(self.repo, child.target_ref, verified, cleanup=True)
         state = self.repo_state
@@ -144,8 +148,8 @@ class OccMergeCleanupExam(OccTestBase):
             engine.merge_main(self.repo, "unregistered", verified)
         self.assertEqual(conflict.exception.code, "MERGE_RECORD_CONFLICT")
 
-    def test_merge_dispositions_and_gc_preserve_dirty_moved_and_open_clones(self):
-        engine = WorktreeOccEngine(self.commit_worker)
+    def test_merge_dispositions_and_gc_preserve_dirty_moved_and_open_workspaces(self):
+        engine = WorktreeOccEngine(self.edit_worker)
         run = self.init(engine, "landed", "resolved", "dirty", "moved")
         open_run = self.init(engine, "open", run_id="still-open")
         paths = {sid: Path(item["wt_real"]) for sid, item in run["slices"].items()}
@@ -156,11 +160,8 @@ class OccMergeCleanupExam(OccTestBase):
             for result in unresolved:
                 self.assertTrue(result["ok"])
         (paths["dirty"] / "untracked").touch()
-        self.commit_content(
-            TurnRequest(str(paths["moved"]), str(self.repo), '{"slice_id":"moved"}'),
-            "src/new.txt", b"Later local commit\n",
-            use_step_git=True,
-        )
+        command(paths["moved"], "-c", "user.name=Exam", "-c", "user.email=exam@localhost",
+                "commit", "--allow-empty", "-m", "Move detached HEAD")
         landed = engine.land_batch(self.repo, "batch", handoff=True)
         self.assertEqual(engine.gc(self.repo, apply=True)["removed_clones"], [])
         keep = _delivery.prepared_ref(run)
@@ -169,6 +170,7 @@ class OccMergeCleanupExam(OccTestBase):
         (child / "src/resolved.txt").write_text("Coordinator resolution\n")
         commit_paths(child, "Resolve remaining slices", "src/resolved.txt")
         verified = _git.head(child)
+        self.approve_delivery(engine)
         merged = engine.merge_main(self.repo, "feat/delivery", verified)
         self.assertEqual(merged["slice_dispositions"], {"batch": {
             "landed": "engine_landed", "resolved": "coordinator_resolved",

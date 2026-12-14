@@ -28,7 +28,7 @@ class OccStageRecoveryExam(OccTestBase):
         return staged_ref
 
     def test_work_retry_finishes_pending_stage_without_dispatch_or_verification(self):
-        dispatch = Mock(side_effect=self.commit_worker)
+        dispatch = Mock(side_effect=self.edit_worker)
         engine = WorktreeOccEngine(dispatch)
         options = dict(branch="delivery", run_id="batch",
                        default_verify_cmd=DEFAULT_VERIFY_CMD,
@@ -57,7 +57,7 @@ class OccStageRecoveryExam(OccTestBase):
         self.assertEqual((Path(result["child_wt"]) / "src/resume.txt").read_text(), "resume\n")
 
     def test_reverify_auto_stage_checks_expect_round_before_resuming_pending_stage(self):
-        engine = WorktreeOccEngine(self.commit_worker)
+        engine = WorktreeOccEngine(self.edit_worker)
         run = self.init(engine, "resume")
         state = self.repo_state
         worker_wt = Path(run["slices"]["resume"]["wt_real"])
@@ -77,7 +77,7 @@ class OccStageRecoveryExam(OccTestBase):
                 self.assertEqual((err.exception.phase, err.exception.code), ("round", "ROUND_CONFLICT"))
                 self.assertEqual(state.run("batch")["slices"]["resume"], pending)
                 self.assertEqual(_git.ref_oid(self.repo, staged_ref), oid)
-                self.assertEqual(_git.head(worker_wt), oid)
+                self.assertEqual(_git.head(worker_wt), self.base)
         with self.verifier() as verify:
             result = engine.reverify_slice(self.repo, "batch", "resume", auto_stage=True, expect_round=2)
             verify.assert_not_called()
@@ -89,12 +89,12 @@ class OccStageRecoveryExam(OccTestBase):
         self.assertIsNone(recovered["pending_stage"])
         self.assertEqual(recovered["staged_oid"], oid)
         self.assertEqual(len(recovered["rounds"]), 2)
-        self.assertEqual(_git.head(worker_wt), oid)
+        self.assertEqual(_git.head(worker_wt), self.base)
 
     def test_reverify_auto_stage_preserves_clone_for_conflict_rebase(self):
         def worker(request):
-            self.commit(request, destination="src/shared.txt")
-            return complete()
+            self.edit(request, destination="src/shared.txt")
+            return complete(request, "src/shared.txt")
 
         engine = WorktreeOccEngine(worker)
         run = self.init(engine, "first", "second")
@@ -104,7 +104,7 @@ class OccStageRecoveryExam(OccTestBase):
         self.interrupt_reverify_stage(engine, "second")
         resumed = engine.reverify_slice(self.repo, "batch", "second", auto_stage=True)
         self.assertTrue(resumed["resumed_pending_stage"])
-        self.assertEqual(_git.head(worker_wt), resumed["staged_oid"])
+        self.assertEqual(_git.head(worker_wt), self.base)
 
         handoff = engine.land_batch(self.repo, "batch", handoff=True)
         self.assertTrue(handoff["advanced"], handoff)

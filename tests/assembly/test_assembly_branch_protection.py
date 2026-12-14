@@ -6,9 +6,8 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-from contracts.runner_contract import TurnResult
 from tests.assembly import _assembly_test_base
-from tests.assembly.fake_codex_server import commit_file
+from tests.contracts._occ_test_base import complete
 
 
 class AssemblyBranchProtectionTests(_assembly_test_base.RuntimeTestBase):
@@ -31,8 +30,7 @@ class AssemblyBranchProtectionTests(_assembly_test_base.RuntimeTestBase):
             filename, = payload["scope"]["allowed"]
             cwd = Path(request.cwd)
             (cwd / filename).write_text("delivered\n", encoding="utf-8")
-            commit_file(cwd, filename, payload["slice_id"])
-            return TurnResult(True, 0, worker_state="completed")
+            return complete(request, filename)
 
         batch("safe", ("one", "safe.txt"))
         batch("blocked", ("one", "frozen.txt"))

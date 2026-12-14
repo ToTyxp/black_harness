@@ -13,7 +13,7 @@ from ._state import State
 
 MAIN_REF = "refs/heads/main"
 REF_ROOT = "refs/bbx/v10"
-_WORKER_PATHS = (".", ":(top,exclude).task-tmp")
+_WORKER_PATHS = (".", ":(top,exclude).task-tmp", ":(top,exclude).jj")
 _TRACKED_DIFF = ("--no-ext-diff", "--ignore-submodules=none")
 IDENTITY_CONFIG = {
     "user.name": "BBX Worker",
@@ -122,19 +122,19 @@ def _committed_gitignores(repo, tip):
             yield path
 
 
-def _untrusted_ignored(repo, tip, *, changed=()):
+def _untrusted_ignored(repo, tip, *, changed=(), env=None):
     # Matching status reports ignored leaves or directly ignored directories.
     # ls-files --ignored --directory can collapse either to an unmatched ancestor.
     status = output(repo, "-c", f"core.excludesFile={os.devnull}", "status", "--porcelain=v1", "-z",
                     "--no-renames", "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=all",
-                    "--", *_WORKER_PATHS)
+                    "--", *_WORKER_PATHS, env=env)
     paths = [entry[3:] for entry in status.split(b"\0")
              if entry.startswith(b"!! ") and not entry[3:].startswith(b".task-tmp/") and entry[3:] != b".task-tmp"]
     if not paths:
         return
     trusted = set(_committed_gitignores(repo, tip)) - set(changed)
     matches = git(repo, "-c", f"core.excludesFile={os.devnull}", "check-ignore", "-v", "-n", "-z", "--no-index",
-                  "--stdin", input=b"\0".join(paths) + b"\0", check=False)
+                  "--stdin", input=b"\0".join(paths) + b"\0", check=False, env=env)
     if matches.returncode not in (0, 1):
         raise BbxError("git", "GIT_FAILED", os.fsdecode(matches.stderr).strip() or "check-ignore",
                        exit_code=matches.returncode)

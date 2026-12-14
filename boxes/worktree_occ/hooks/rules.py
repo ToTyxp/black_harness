@@ -49,7 +49,7 @@ def matches(path, pattern):
 
 def check_path(path, scope):
     repo_path(path)
-    if any(fold(part) == ".git" for part in path.split("/")) or fold(path.split("/")[0]) == ".task-tmp":
+    if any(fold(part) in (".git", ".jj") for part in path.split("/")) or fold(path.split("/")[0]) == ".task-tmp":
         raise ValueError(f"Managed metadata cannot be committed: {path}")
     if any(matches(fold(path), fold(pattern)) for pattern in scope["protected"]):
         raise ValueError(f"Protected path: {path}")

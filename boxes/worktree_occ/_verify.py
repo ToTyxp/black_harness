@@ -12,7 +12,8 @@ from contracts.worktree_contract import VERIFY_OUTPUT_TAIL_BYTES, VERIFY_TIMEOUT
 from vocab import BbxError
 
 from . import _git as g
-from ._clones import check_tree, cow_sandbox_at
+from ._candidate_tree import check_tree
+from ._clones import cow_sandbox_at
 
 _CACHES = {
     "CARGO_TARGET_DIR": "cargo-target",

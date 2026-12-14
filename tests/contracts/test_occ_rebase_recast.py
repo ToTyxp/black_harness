@@ -1,13 +1,12 @@
 """Worktree OCC contracts for rebuilding slice clones."""
 
 from pathlib import Path
-import shutil
 import unittest
 from unittest.mock import patch
 
 from boxes.security_guard.git_fence import check_git_fence
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _git
+from boxes.worktree_occ import _git, _jj_backend
 from tests.contracts._occ_test_base import OccTestBase, command, complete
 from vocab import BbxError
 
@@ -17,9 +16,9 @@ class OccRecastExam(OccTestBase):
         turns = []
 
         def worker(request):
-            self.commit(request)
+            self.edit(request)
             turns.append(_git.head(request.cwd))
-            return complete()
+            return complete(request)
 
         engine = WorktreeOccEngine(worker)
         run = self.init(engine, "retry")
@@ -29,40 +28,33 @@ class OccRecastExam(OccTestBase):
         spec = engine.update_spec(self.repo, "batch", "retry", patch={"intent": "Retry the check"})
         self.assertEqual(spec["spec_version"], 2)
         cast = engine.recast_slice(self.repo, "batch", "retry", reason="Restart")
-        self.assertEqual(cast["previous_head_source"], "worktree")
-        self.assertEqual(cast["previous_head_sha"], turns[0])
+        self.assertEqual(cast["previous_head_source"], "imported_ref")
+        self.assertEqual(cast["previous_head_sha"], bad["pinned_oid"])
         self.assertNotIn("damaged_reason", cast)
-        self.assertEqual(command(Path(cast["archive"]), "rev-parse", "HEAD").stdout.strip(), turns[0])
+        self.assertEqual((Path(cast["archive"]) / "src/retry.txt").read_text(), "retry\n")
         self.assertEqual(command(Path(run["slices"]["retry"]["wt_real"]), "rev-parse", "HEAD").stdout.strip(), self.base)
         with self.verifier(return_value=3):
-            engine.run_slice(self.repo, "batch", "retry", expect_round=1)
+            retried = engine.run_slice(self.repo, "batch", "retry", expect_round=1)
         with self.verifier(side_effect=self.verify_output):
             verified = engine.reverify_slice(self.repo, "batch", "retry", expect_round=2, auto_stage=True)
         self.assertTrue(verified["staged"], verified)
-        self.assertEqual(verified["staged_oid"], turns[1])
+        self.assertEqual(verified["staged_oid"], retried["pinned_oid"])
         self.assertEqual(len(turns), 2)
 
     def test_recast_archives_broken_store_and_resumes_rebuilding_from_base(self):
-        engine = WorktreeOccEngine(self.commit_worker, git_fence=check_git_fence)
+        engine = WorktreeOccEngine(self.edit_worker, git_fence=check_git_fence)
         run = self.init(engine, "damaged", "ledger")
         slice_dir = Path(run["slices"]["damaged"]["wt_real"])
         completed = engine.run_slice(self.repo, "batch", "damaged")
         self.assertTrue(completed["ok"], completed)
-        shutil.rmtree(slice_dir / ".task-tmp/step-repo.git")
+        (slice_dir / ".git").unlink()
         (slice_dir / "unsaved").write_text("keep this")
-        rename = Path.rename
-
-        def interrupt(source, target):
-            if target == slice_dir:
-                raise KeyboardInterrupt
-            return rename(source, target)
-
-        with patch.object(Path, "rename", interrupt), self.assertRaises(KeyboardInterrupt):
+        with patch.object(_jj_backend, "create_worker", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             engine.recast_slice(self.repo, "batch", "damaged")
         pending = engine.status(self.repo, "batch")["run"]["slices"]["damaged"]["pending_recast"]
         archive = Path(pending["archive"])
         self.assertEqual((archive / "unsaved").read_text(), "keep this")
-        self.assertFalse((archive / ".task-tmp/step-repo.git").exists())
+        self.assertFalse((archive / ".git").exists())
         self.assertFalse(slice_dir.exists())
         recovered = engine.recast_slice(self.repo, "batch", "damaged")
         self.assertEqual(recovered["archive"], str(archive))
@@ -74,14 +66,14 @@ class OccRecastExam(OccTestBase):
         self.assertTrue(engine.run_slice(self.repo, "batch", "damaged")["ok"])
 
         ledger_dir = Path(run["slices"]["ledger"]["wt_real"])
-        shutil.rmtree(ledger_dir / ".task-tmp/step-repo.git")
+        (ledger_dir / ".git").unlink()
         recovered = engine.recast_slice(self.repo, "batch", "ledger")
         self.assertEqual(recovered["previous_head_source"], "ledger")
         self.assertEqual(recovered["previous_head_sha"], self.base)
         self.assertEqual(_git.head(ledger_dir), self.base)
 
     def test_damaged_recast_uses_ledger_head_after_rebuild(self):
-        engine = WorktreeOccEngine(self.commit_worker)
+        engine = WorktreeOccEngine(self.edit_worker)
         run = self.init(engine, "damaged")
         wt = Path(run["slices"]["damaged"]["wt_real"])
         completed = engine.run_slice(self.repo, "batch", "damaged")
@@ -91,7 +83,7 @@ class OccRecastExam(OccTestBase):
 
         rebuilt = engine.recast_slice(self.repo, "batch", "damaged")
         self.assertEqual(rebuilt["head_sha"], self.base)
-        shutil.rmtree(wt / ".task-tmp/step-repo.git")
+        (wt / ".git").unlink()
         with patch.object(Path, "rename", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             engine.recast_slice(self.repo, "batch", "damaged")
         state = self.repo_state
@@ -100,9 +92,6 @@ class OccRecastExam(OccTestBase):
         self.assertEqual(pending["previous_head_sha"], self.base)
         self.assertEqual(pending["previous_head_source"], "ledger")
 
-        # Resume a pending record written by a recast that used the stale ref.
-        pending.update(previous_head_sha=completed["head_sha"], previous_head_source="imported_ref")
-        state.save_run(ledger)
         recovered = engine.recast_slice(self.repo, "batch", "damaged")
         self.assertEqual(recovered["damaged_reason"], "WORKER_GIT_DENY")
         self.assertEqual(recovered["previous_head_sha"], self.base)
@@ -110,7 +99,7 @@ class OccRecastExam(OccTestBase):
         self.assertEqual(_git.head(wt), self.base)
 
     def test_recast_rejects_a_worktree_path_mismatched_in_the_ledger(self):
-        engine = WorktreeOccEngine(lambda _: complete())
+        engine = WorktreeOccEngine(self.unexpected_worker)
         self.init(engine, "alpha", "beta")
         state = self.repo_state
         run = state.run("batch")

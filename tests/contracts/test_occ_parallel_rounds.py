@@ -31,8 +31,8 @@ class OccParallelRoundsExam(OccTestBase):
                 self.assertEqual((request.model, request.effort), (None, DEFAULT_WORKER_EFFORT))
             self.assertEqual(payload["context_refs"], ["base.txt"])
             barrier.wait()
-            self.commit(request, use_step_git=True)
-            return complete()
+            self.edit(request)
+            return complete(request)
 
         engine = WorktreeOccEngine(worker, git_fence=fenced.append)
         run = self.init(engine, "one", "two")
@@ -51,7 +51,7 @@ class OccParallelRoundsExam(OccTestBase):
             self.assertTrue(result["staged"], result)
             self.assertEqual(command(self.repo, "rev-parse", result["staged_ref"]).stdout.strip(),
                              result["staged_oid"])
-            self.assertTrue(any(path.name == "step-repo.git" for path in fenced))
+            self.assertTrue(any(path.name == ".git" and path.parent.name == "branch_jj" for path in fenced))
         state_root = self.repo / ".git" / "bbx"
         for lock in (".policy.lock", "runs/batch.lock", "slices/batch__one.lock", "slices/batch__two.lock"):
             self.assertTrue((state_root / lock).is_file())
@@ -62,6 +62,7 @@ class OccParallelRoundsExam(OccTestBase):
         self.assertEqual(command(child, "status", "--porcelain").stdout, "")
         self.assertTrue((child / "src/two.txt").is_file())
         self.assertFalse((self.repo / "src/two.txt").exists())
+        self.approve_delivery(engine)
         merged = engine.merge_main(child, "feat/delivery", landed["landed_oid"], cleanup=True)
         self.assertEqual(merged["main_before"], self.base)
         self.assertEqual(merged["main_after"], landed["landed_oid"])
@@ -81,16 +82,16 @@ class OccParallelRoundsExam(OccTestBase):
             sid = parsed_prompt(request)["slice_id"]
             if sid == "head":
                 if first.is_set():
-                    return complete()
-                self.commit(request)
+                    return complete(request)
+                self.edit(request)
                 first.set()
-                return TurnResult(True, 0, session_id="head-session", worker_state="completed")
+                return complete(request, session_id="head-session")
             self.assertTrue(first.is_set())
             siblings.wait()
             if sid == "breaker":
                 return TurnResult(False, 75, reason="TURN_LOOP_BREAKER")
-            self.commit(request)
-            return complete()
+            self.edit(request)
+            return complete(request)
 
         engine = WorktreeOccEngine(worker)
         run = self.init(engine, "head", "broken", "breaker", "sibling")
@@ -113,9 +114,9 @@ class OccParallelRoundsExam(OccTestBase):
         calls = []
 
         def worker(request):
-            self.commit(request)
+            self.edit(request)
             calls.append(_git.head(request.cwd))
-            return complete()
+            return complete(request)
 
         engine = WorktreeOccEngine(worker)
         engine.branch_configure(self.repo, "delivery", BranchContract())
@@ -138,7 +139,7 @@ class OccParallelRoundsExam(OccTestBase):
         dirty.unlink()
         result = engine.work(self.repo, **options)
         self.assertTrue(result["ok"], result)
-        self.assertEqual(calls, [result["landed_oid"]])
+        self.assertEqual(calls, [self.base])
         self.assertEqual(result["coordinator_wakeups"], 0)
 
 

@@ -1,0 +1,108 @@
+"""Read-only run, merge and branch summaries."""
+
+from dataclasses import asdict
+from heapq import nlargest
+
+from contracts.worktree_contract import (
+    STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT, WORK_VERIFY_PASS_TAIL_CHARS,
+)
+
+from . import _delivery as delivery, _git as g, _review
+
+
+def _trim_verify_output(tail, limit):
+    if len(tail) <= limit:
+        return tail
+    prefix = "...(truncated)\n"
+    if limit <= len(prefix):
+        return prefix[:limit]
+    return prefix + tail[-(limit - len(prefix)):]
+
+
+def _compact_work_result(row):
+    result = {key: value for key, value in row.items() if key != "spec"}
+    verify = result.get("verify")
+    if result.get("ok") is True and isinstance(verify, dict) and verify.get("ok") is True:
+        result.pop("findings", None)
+        if isinstance(tail := verify.get("output_tail"), str):
+            result["verify"] = {**verify, "output_tail": _trim_verify_output(tail, WORK_VERIFY_PASS_TAIL_CHARS)}
+    return result
+
+
+def _is_live_run(run, current_instance):
+    return (not run.get("merged_verified_sha") and current_instance is not None
+            and run.get("instance_id") == current_instance)
+
+
+def _run_state(run, current_instance):
+    if run.get("merged_verified_sha"):
+        return "merged"
+    if not _is_live_run(run, current_instance):
+        return "stale"
+    if run.get("landed"):
+        return "landed"
+    if run.get("partial_landed"):
+        return "partial"
+    return "active"
+
+
+def _repository_status(repo, state):
+    instances = {}
+    total_runs = total_merges = 0
+
+    def run_summaries():
+        nonlocal total_runs
+        for mtime_ns, run in state.iter_records_with_mtime("runs"):
+            total_runs += 1
+            run_id, target = run["run_id"], run["target_ref"]
+            if not run.get("merged_verified_sha") and target not in instances:
+                instances[target] = delivery.instance(state, target)
+            current_instance = instances.get(target)
+            planned = run["planned_slices"]
+            landed = run.get("landed") or run.get("partial_landed") or {}
+            yield (_is_live_run(run, current_instance), mtime_ns, run_id), {
+                "run_id": run_id, "target_ref": target, "branch": target.removeprefix("refs/heads/"),
+                "child_wt": run["child_wt"], "base_sha": run["base_sha"],
+                "goal": run["goal"][:STATUS_GOAL_PREVIEW_CHARS], "state": _run_state(run, current_instance),
+                "planned_slices": planned[:STATUS_SLICE_PREVIEW_LIMIT], "total_slices": len(planned),
+                "staged_slices": sum(bool(item.get("staged_oid")) for item in run["slices"].values()),
+                "landed_oid": landed.get("landed_oid"), "merged_verified_sha": run.get("merged_verified_sha"),
+            }
+
+    def merge_summaries():
+        nonlocal total_merges
+        for mtime_ns, row in state.iter_records_with_mtime("merges"):
+            total_merges += 1
+            rank = str(row.get("merged_at") or ""), mtime_ns, str(row.get("verified_sha") or "")
+            yield rank, {
+                "verified_sha": row.get("verified_sha"), "target_ref": row.get("target_ref"),
+                "dest_ref": row.get("dest_ref", g.MAIN_REF),
+                "main_after": row.get("main_after"), "merged_at": row.get("merged_at"),
+                "runs": row.get("run_ids", row.get("runs", []))[:STATUS_SLICE_PREVIEW_LIMIT],
+            }
+
+    runs = [row for _, row in nlargest(STATUS_RUNS_LIMIT, run_summaries(), key=lambda entry: entry[0])]
+    merges = [row for _, row in nlargest(STATUS_RUNS_LIMIT, merge_summaries(), key=lambda entry: entry[0])]
+    branches = []
+    main = g.ref_oid(repo, g.MAIN_REF)
+    for snapshot in delivery.branch_snapshots(state):
+        target = snapshot.target_ref
+        if snapshot.merged_verified_sha or (head := g.ref_oid(repo, target)) is None:
+            continue
+        contract = snapshot.contract
+        base = main if contract.base_ref == g.MAIN_REF else g.ref_oid(repo, contract.base_ref)
+        branches.append({
+            "branch": target.removeprefix("refs/heads/"), "target_ref": target,
+            "instance_id": snapshot.instance_id, "contract_version": snapshot.contract_version,
+            "coordinator": snapshot.coordinator,
+            "frozen_model": contract.frozen_model, "max_effort": contract.max_effort,
+            "max_attempts": contract.max_attempts, "max_parallel": contract.max_parallel,
+            "deadline_ts": contract.deadline_ts,
+            "head_sha": head, "main_base_sha": main, "configured": contract.configured,
+            "base_ref": contract.base_ref, "base_sha": base,
+            "plan": contract.plan, "goal": contract.goal, "gate": contract.gate, "protect": list(contract.protect),
+            "review_status": _review.review_status(repo, snapshot, head, base),
+            "latest_review": asdict(snapshot.reviews[-1]) if snapshot.reviews else None,
+        })
+    return {"runs": runs, "total_runs": total_runs, "merges": merges, "total_merges": total_merges,
+            "branches": branches}

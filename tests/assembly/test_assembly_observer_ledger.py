@@ -17,8 +17,9 @@ from boxes.fact_ledger import to_outbound_allowlist_record
 from contracts.ledger_contract import FactEventInput
 from contracts.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
-from tests.assembly.fake_codex_server import commit_file
 from tests.assembly.fixtures import ledger_rows
+from tests.assembly.test_assembly_branch_review import review_for_merge
+from tests.contracts._occ_test_base import complete
 
 
 class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
@@ -28,23 +29,22 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
 
     @staticmethod
     def _seed_file(request: TurnRequest, filename: str) -> TurnResult:
-        cwd = Path(request.cwd)
-        target = cwd / filename
+        target = Path(request.cwd) / filename
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("delivered\n", encoding="utf-8")
-        commit_file(cwd, filename, json.loads(request.prompt)["slice_id"])
-        return TurnResult(True, 0, worker_state="completed")
+        return complete(request, filename)
 
     def test_readonly_observer_ledger_end_to_end(self) -> None:
         repo = self.tmp / "observer-ledger"
         self.init_repo(repo)
         run_id, branch = "observer-run", "feat/observer"
+        args = (str(repo), "--branch", branch)
+        gate = "test -s done.txt"
+        self._local_bbx(self.runtime, "branch", *args, "--goal", "Deliver done.txt", "--gate", gate)
         with patch.object(self.runtime.runner, "run_turn", side_effect=lambda request: self._seed_file(request, "done.txt")):
-            work = self._local_bbx(
-                self.runtime, "work", str(repo), "--branch", branch, "--run-id", run_id,
-                "--intent", "Deliver done.txt", "--verify-cmd", "test -s done.txt",
-            )
+            work = self._local_bbx(self.runtime, "work", *args, "--run-id", run_id, "--verify-cmd", gate)
         verified_sha = work["head_sha"]
+        review_for_merge(self, repo, branch, verified_sha)
         merged = self._local_bbx(self.runtime, "merge-main", str(repo), branch, verified_sha)
         (local_merge,) = [
             row for row in ledger_rows(self.log_dir) if row["event_id"] == merged["preflight_event_id"]

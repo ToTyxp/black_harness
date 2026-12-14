@@ -16,8 +16,8 @@ class OccReverifyExam(OccTestBase):
             payload = parsed_prompt(request)
             self.assertTrue(payload.keys().isdisjoint({"gate", "acceptance", "disambiguation"}))
             calls.append(payload["round_id"])
-            self.commit(request, destination=f"src/{calls[-1]}.txt")
-            return TurnResult(True, 0, worker_state="blocked", summary="Verification is unavailable")
+            self.edit(request, destination=f"src/{calls[-1]}.txt")
+            return complete(request, f"src/{calls[-1]}.txt", worker_state="blocked", summary="Unavailable")
 
         engine = WorktreeOccEngine(worker)
         run = self.init(engine, "blocked", command_line="exit 1")
@@ -65,8 +65,8 @@ class OccReverifyExam(OccTestBase):
     def test_blocked_reverify_rejects_latest_unsuccessful_turn_at_same_head(self):
         def worker(request):
             if parsed_prompt(request)["round_id"] == "r1":
-                self.commit(request)
-                return TurnResult(True, 0, worker_state="blocked")
+                self.edit(request)
+                return complete(request, worker_state="blocked")
             return TurnResult(False, 75, worker_state="blocked", can_retry_salvage=True)
 
         engine = WorktreeOccEngine(worker)
@@ -85,8 +85,8 @@ class OccReverifyExam(OccTestBase):
     def test_latest_blocked_round_overrides_completed_receipt_at_same_head(self):
         def worker(request):
             if parsed_prompt(request)["round_id"] == "r1":
-                self.commit(request)
-                return complete()
+                self.edit(request)
+                return complete(request)
             return TurnResult(True, 0, worker_state="blocked")
 
         engine = WorktreeOccEngine(worker)

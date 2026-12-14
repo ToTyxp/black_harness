@@ -16,8 +16,9 @@ from boxes.observer_ui.sidecars.bbx_observer.ro_query import query
 from contracts.cli_contract import CLI_CONTRACT_VERSION
 from contracts.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
-from tests.assembly.fake_codex_server import commit_file
 from tests.assembly.fixtures import git, ledger_rows
+from tests.assembly.test_assembly_branch_review import review_for_merge
+from tests.contracts._occ_test_base import complete
 
 
 class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
@@ -26,24 +27,25 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         self.init_repo(repo)
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}))
         rt = self.runtime
+        branch = "feat/probe"
+        args = (str(repo), "--branch", branch)
+        gate = "test -s done.txt"
+        self._local_bbx(rt, "branch", *args, "--goal", "Deliver done.txt", "--gate", gate)
 
         def worker(request: TurnRequest) -> TurnResult:
             cwd = Path(request.cwd)
             (cwd / "done.txt").write_text("delivered\n", encoding="utf-8")
-            commit_file(cwd, "done.txt", json.loads(request.prompt)["slice_id"])
-            return TurnResult(True, 0, worker_state="completed")
+            return complete(request, "done.txt")
 
         with patch.object(rt.runner, "run_turn", side_effect=worker):
-            work = self._local_bbx(
-                rt, "work", str(repo), "--branch", "feat/probe", "--intent", "Deliver done.txt",
-                "--verify-cmd", "test -s done.txt",
-            )
+            work = self._local_bbx(rt, "work", *args, "--verify-cmd", gate)
         sha = work["head_sha"]
+        review_for_merge(self, repo, branch, sha)
         merged = self._local_bbx(rt, "merge-main", str(repo), "probe", sha)
         git(repo, "branch", "feat/another", sha)
         failed = self._local_bbx(rt, "merge-main", str(repo), "feat/another", sha, expected_code=1)
         self.assertEqual(failed["code"], "MERGE_RECORD_CONFLICT")
-        arguments = {"repo": str(repo), "branch": "feat/probe", "verified_sha": sha}
+        arguments = {"repo": str(repo), "branch": branch, "verified_sha": sha}
         lazy = {"name": "call_mcp_tool", "args": {
             "ServerName": "bbx", "ToolName": "bbx_merge_main", "Arguments": json.dumps(arguments),
         }}

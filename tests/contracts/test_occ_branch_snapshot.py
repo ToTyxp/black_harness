@@ -6,16 +6,16 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _clones, _delivery, _git
+from boxes.worktree_occ import _jj_backend, _delivery, _git
 from boxes.worktree_occ._state import State, file_lock
 from contracts.worktree_contract import BranchContract
-from tests.contracts._occ_test_base import OccTestBase, command, complete
+from tests.contracts._occ_test_base import OccTestBase, command
 from vocab import BbxError
 
 
 class OccBranchSnapshotExam(OccTestBase):
     def test_cow_checkout_has_independent_files_and_objects(self):
-        engine = WorktreeOccEngine(lambda _: complete())
+        engine = WorktreeOccEngine(self.unexpected_worker)
         (self.repo / "base.txt").write_text("local edit\n", encoding="utf-8")
         with engine.create_cow_sandbox(self.repo) as checkout:
             self.assertEqual(command(checkout, "rev-parse", "HEAD").stdout.strip(), self.base)
@@ -50,7 +50,7 @@ class OccBranchSnapshotExam(OccTestBase):
             self.assertEqual(command(checkout, "diff", "refs/heads/main...HEAD").stdout, expected)
 
     def test_branch_snapshot_lock_order_and_policy_reentrancy(self):
-        engine = WorktreeOccEngine(self.commit_worker)
+        engine = WorktreeOccEngine(self.edit_worker)
         state = self.repo_state
         with state.policy_lock():
             with patch("boxes.worktree_occ._state.file_lock", side_effect=AssertionError("second flock")):
@@ -80,7 +80,7 @@ class OccBranchSnapshotExam(OccTestBase):
                     stack.pop()
             return traced
 
-        create_worker = _clones.create_worker
+        create_worker = _jj_backend.create_worker
 
         def clone_without_policy(*args, **kwargs):
             self.assertEqual(stack, ["slice_lock"])
@@ -89,7 +89,7 @@ class OccBranchSnapshotExam(OccTestBase):
         with (patch.object(State, "policy_lock", trace("policy_lock")),
               patch.object(State, "run_lock", trace("run_lock")),
               patch.object(State, "slice_lock", trace("slice_lock")),
-              patch.object(_clones, "create_worker", side_effect=clone_without_policy)):
+              patch.object(_jj_backend, "create_worker", side_effect=clone_without_policy)):
             self.init(engine, "one")
             self.assertIn(("run_lock", "policy_lock"), acquisitions)
             self.run_and_stage(engine, "one")
@@ -105,7 +105,7 @@ class OccBranchSnapshotExam(OccTestBase):
             self.assertEqual(acquisitions, {("policy_lock",)})
 
     def test_contract_upsert_rechecks_old_staged_slice_at_publication(self):
-        engine = WorktreeOccEngine(self.commit_worker)
+        engine = WorktreeOccEngine(self.edit_worker)
         contract = BranchContract(goal="Ship", gate="test -f base.txt", agy_session_dir=str(self.root))
         original = engine.branch_configure(self.repo, "delivery", contract)
         self.assertEqual(original.contract_version, 1)

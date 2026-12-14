@@ -115,7 +115,7 @@ class OccBranchBindingExam(OccTestBase):
         self.assertFalse(engine.run_matches_branch(self.repo, "batch", "delivery"))
 
     def test_run_binding_requires_protection_in_every_current_and_staged_spec(self):
-        engine = WorktreeOccEngine(self.commit_worker)
+        engine = WorktreeOccEngine(self.edit_worker)
         self.init(engine, "legacy", "current")
         required = (" SRC/PROTECTED.TXT ", "docs/")
         protected_scope = {"allowed": ["src/**"], "protected": ["src/protected.txt", "DOCS/**"]}
@@ -136,6 +136,7 @@ class OccBranchBindingExam(OccTestBase):
     def test_repository_status_ranks_live_runs_before_newer_stale_runs(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         stale = self.init(engine, "old", run_id="old")
+        self.approve_delivery(engine)
         engine.merge_main(self.repo, "delivery", self.base, cleanup=True)
         live = self.init(engine, "new", run_id="new")
         self.assertNotEqual(stale["instance_id"], live["instance_id"])
