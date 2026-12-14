@@ -427,6 +427,7 @@ sys.exit(7 if "--stats" in argv else 0)
         entry = initial.parents[1] / "assembly" / "bbx_mcp.py"
         entry.parent.mkdir()
         entry.write_bytes(BRIDGE.read_bytes())
+        shutil.copy2(REPO_ROOT / "model-policy.json", initial.parents[1])
         for package in ("vocab", "contracts"):
             shutil.copytree(
                 REPO_ROOT / package,
