@@ -13,7 +13,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 from typing import Literal
 
-from .bbx_command import BBX_NAMES, bbx_words
+from ._git_scan import git_invocation, git_overrides
+from ._segment import ParsedSegment, parse_segment, program_name
 from .defaults import (
     GIT_MUTATION_PROBE_TIMEOUT_SECONDS, NESTED_SHELL_MAX_DEPTH, SHELL_MAX_BINDING_STATES,
     SHELL_MAX_WORKING_DIRECTORIES,
@@ -23,7 +24,7 @@ from .policy import (
     touches_named_slice, touches_protected_globs,
 )
 from .shell_guard import (
-    SHELL_EVAL, SHELLS, ShellCommand, _ASSIGNMENT, _TOKEN, _decode_word, git_invocation, path_candidates,
+    SHELLS, ShellCommand, _ASSIGNMENT, _TOKEN, _decode_word, path_candidates,
     split_commands, visible_execution,
 )
 
@@ -42,7 +43,6 @@ _SLICE_READONLY_PROGRAMS = frozenset({
     "ls", "cat", "head", "tail", "wc", "stat", "file", "find", "rg", "grep", "pwd", "echo", "printf",
     "realpath", "readlink", "test", "[", "true", "false",
 })
-_GIT_SAFE_OPTIONS = frozenset({"--no-pager", "--literal-pathspecs", "--no-optional-locks"})
 _GIT_LOCATION_OPTIONS = frozenset({"--git-dir", "--work-tree"})
 _GIT_EXEC_OPTIONS = frozenset({"--ext-diff", "--textconv", "--output", "--exec", "--exec-path"})
 _GIT_FORCE_ASK_SUBCOMMANDS = frozenset({
@@ -249,14 +249,7 @@ def _is_destructive_git(subcommand: str, args: tuple[str, ...]) -> bool:
 
 
 def _has_safe_merge_options(git_options: tuple[str, ...]) -> bool:
-    flags = iter(git_options)
-    for option in flags:
-        if option == "-C":
-            if not next(flags, ""):
-                return False
-        elif option not in _GIT_SAFE_OPTIONS:
-            return False
-    return True
+    return all(option.directory for option in git_overrides(git_options))
 
 
 def _has_safe_merge_args(git_args: tuple[str, ...]) -> bool:
@@ -311,15 +304,10 @@ def _git_merge_config_is_safe(
 
 
 def _is_safe_feature_merge(
-    segment: ShellCommand,
-    words: tuple[str, ...],
-    git_subcommand: str,
-    git_args: tuple[str, ...],
-    git_options: tuple[str, ...],
-    git_cwd: str,
-    *,
-    head_uncertain: bool,
+    parsed: ParsedSegment, git_cwd: str, *, head_uncertain: bool,
 ) -> bool:
+    segment, words = parsed.segment, parsed.words
+    git_subcommand, git_args = parsed.git_subcommand, parsed.git_args
     if head_uncertain or git_subcommand != "merge" or not segment.literal or segment.assignments:
         return False
     prefix = segment.words[:len(segment.words) - len(words)]
@@ -333,7 +321,7 @@ def _is_safe_feature_merge(
         for word in prefix
     ):
         return False
-    if not _has_safe_merge_options(git_options):
+    if not _has_safe_merge_options(parsed.git_options):
         return False
     try:
         ref, = _git_paths(git_cwd, "symbolic-ref", "--quiet", "HEAD")
@@ -359,7 +347,7 @@ def _mutates_git_head_or_env(
     if assignment_export and any(word.startswith("GIT_") for word in segment.words[1:]):
         return True, False
     words, _ = visible_execution(segment)
-    program = _program(words[0], cwd, paths) if words else ""
+    program = program_name(words[0], cwd, paths) if words else ""
     if program in ("export", "declare", "typeset", "local", "unset") and any("GIT_" in word for word in words[1:]):
         return True, False
     if program in (".", "eval", "source"):
@@ -376,46 +364,27 @@ def _mutates_git_head_or_env(
 
 
 def _confirmation_reason(
-    program: str,
-    shell_argv: tuple[str, ...],
-    command_cwd: str,
-    paths: ProtectedPaths,
-    worker: bool,
-    git_subcommand: str,
-    git_args: tuple[str, ...],
-    git_options: tuple[str, ...],
-    git_cwd: str,
-    bbx_subcommand: str,
-    script: tuple[str, ...],
-    segment: ShellCommand,
-    words: tuple[str, ...],
-    *,
-    head_uncertain: bool,
+    parsed: ParsedSegment, paths: ProtectedPaths, worker: bool, git_cwd: str, *, head_uncertain: bool,
 ) -> str:
+    program, shell_argv = parsed.program, parsed.shell_argv
+    git_subcommand = parsed.git_subcommand
+    bbx_subcommand = parsed.bbx_subcommand
     if program in _HOST_PROGRAMS | _RELEASE_SCRIPTS:
         return program
     if shell_argv:
-        shell_program = _program(shell_argv[0], command_cwd, paths)
+        shell_program = program_name(shell_argv[0], parsed.command_cwd, paths)
         if shell_program in _RELEASE_SCRIPTS:
             return shell_program
     if git_subcommand == "push":
         return "git push"
-    if not worker and program == "git" and _is_destructive_git(git_subcommand, git_args):
-        if not _is_safe_feature_merge(
-            segment, words, git_subcommand, git_args, git_options, git_cwd, head_uncertain=head_uncertain,
-        ):
+    if not worker and program == "git" and _is_destructive_git(git_subcommand, parsed.git_args):
+        if not _is_safe_feature_merge(parsed, git_cwd, head_uncertain=head_uncertain):
             return "git commit --amend" if git_subcommand == "commit" else f"git {git_subcommand}"
     if bbx_subcommand in FORCE_ASK_BBX:
         return f"bbx {bbx_subcommand}"
-    if bbx_subcommand == "gc" and "--apply" in script[2:]:
+    if bbx_subcommand == "gc" and "--apply" in parsed.script[2:]:
         return "bbx gc --apply"
     return ""
-
-
-def _program(word: str, cwd: str, paths: ProtectedPaths) -> str:
-    return os.path.basename(os.path.expandvars(word)) if "/" not in word else os.path.basename(
-        os.path.realpath(absolute(word, cwd, paths.home))
-    )
 
 
 def _path_denial(
@@ -438,28 +407,26 @@ def _git_cwd(
     options: tuple[str, ...], cwd: str, paths: ProtectedPaths, boundary: str, worker: bool, readonly: bool,
 ) -> tuple[str, bool]:
     safe_options = True
-    flags = iter(options)
-    for option in flags:
-        if option == "-C":
-            value = next(flags, "")
+    for option in git_overrides(options):
+        value = option.directory
+        if value is not None:
             if value:
                 cwd = absolute(value, cwd, paths.home)
                 if reason := _path_denial(cwd, paths, boundary, worker):
                     raise ValueError(reason)
-        elif option not in _GIT_SAFE_OPTIONS:
-            safe_options &= option.partition("=")[0] in _GIT_LOCATION_OPTIONS
+        else:
+            safe_options &= option.name.partition("=")[0] in _GIT_LOCATION_OPTIONS
             if worker and readonly:
                 raise ValueError("Git global option is outside the read-only policy.")
-            if option in _GIT_LOCATION_OPTIONS | {"-c", "--namespace", "--config-env", "--super-prefix"}:
-                next(flags, None)
     return cwd, safe_options
 
 
-def _writes_files(program: str, args: tuple[str, ...], git_subcommand: str) -> bool:
+def _writes_files(parsed: ParsedSegment) -> bool:
+    program, args = parsed.program, parsed.args
     if program in _WRITE_COMMANDS:
         return True
     if program == "git":
-        return git_subcommand not in _GIT_READ or _git_external_option(args)
+        return parsed.git_subcommand not in _GIT_READ or _git_external_option(parsed.git_args)
     if program in _IN_PLACE:
         in_place = _IN_PLACE[program]
         return any(arg.partition("=")[0] == "--in-place" or in_place.match(arg) for arg in args)
@@ -559,16 +526,14 @@ def _directory_mutation_operands(program: str, args: tuple[str, ...]) -> list[st
 
 
 def _branch_git_cwd(options: tuple[str, ...], cwd: str, boundary: str, paths: ProtectedPaths) -> str:
-    flags = iter(options)
-    for option in flags:
-        if option == "-C":
-            value = next(flags)
-            if value:
-                cwd = absolute(value, cwd, paths.home)
-                if not contained(cwd, boundary):
-                    raise ValueError("Git working directory is outside the branch checkout.")
-        elif option not in _GIT_SAFE_OPTIONS:
+    for option in git_overrides(options):
+        value = option.directory
+        if value is None:
             raise ValueError("Git global option is outside the branch policy.")
+        if value:
+            cwd = absolute(value, cwd, paths.home)
+            if not contained(cwd, boundary):
+                raise ValueError("Git working directory is outside the branch checkout.")
     folder = Path(cwd).resolve()
     root = Path(boundary).resolve()
     while folder != root:
@@ -819,11 +784,12 @@ def _branch_write_targets(
 
 
 def _branch_segment_denial(
-    segment: ShellCommand, cwd: str, boundary: str, paths: ProtectedPaths, mode: BranchLeadMode,
-    patterns: tuple[str, ...], program: str, args: tuple[str, ...], writes: bool,
-    git_subcommand: str, git_args: tuple[str, ...], git_options: tuple[str, ...],
-    branch_base_ref: str,
+    parsed: ParsedSegment, boundary: str, paths: ProtectedPaths, mode: BranchLeadMode,
+    patterns: tuple[str, ...], writes: bool, branch_base_ref: str,
 ) -> str:
+    segment, cwd = parsed.segment, parsed.command_cwd
+    program, args = parsed.program, parsed.args
+    git_subcommand, git_args, git_options = parsed.git_subcommand, parsed.git_args, parsed.git_options
     if (
         not segment.literal or segment.assignments or segment.separator not in _CONTROL
         or (segment.words and segment.words[0] != program)
@@ -879,6 +845,79 @@ def _branch_segment_denial(
     return ""
 
 
+def _operand_denial(
+    parsed: ParsedSegment, cwd: str, git_cwd: str, paths: ProtectedPaths, boundary: str,
+    worker: bool, *, writes: bool, slice_write: bool,
+) -> str:
+    program, args, command_cwd = parsed.program, parsed.args, parsed.command_cwd
+    if slice_write and paths.touches_slice_worktree(git_cwd, patterns=True):
+        return SLICE_WORKTREE_WRITE_DENY
+    if paths.protect_slice_worktrees and program == "cp" and any(
+        paths.touches_slice_worktree(target, patterns=True) for target in _copy_targets(args, command_cwd, paths)
+    ):
+        return SLICE_WORKTREE_WRITE_DENY
+    for path in parsed.operand_paths(cwd, git_cwd, paths):
+        if reason := _path_denial(path, paths, boundary, worker, write=writes, patterns=True):
+            return reason
+        if slice_write and paths.touches_slice_worktree(path, patterns=True):
+            return SLICE_WORKTREE_WRITE_DENY
+    if slice_write and any(
+        paths.contains_slice_worktrees(absolute(operand, command_cwd, paths.home), patterns=True)
+        for operand in _directory_mutation_operands(program, args)
+    ):
+        return SLICE_WORKTREE_WRITE_DENY
+    return ""
+
+
+def _redirect_denial(
+    segment: ShellCommand, cwd: str, paths: ProtectedPaths, boundary: str, worker: bool, readonly: bool,
+    branch_lead_mode: BranchLeadMode, protected_globs: tuple[str, ...],
+) -> str:
+    for operator, word in segment.redirects:
+        if branch_lead_mode and ("<<" in operator or not word):
+            return "Branch locks require literal redirect paths."
+        output = ">" in operator
+        if readonly and (output or not word):
+            return "Read-only approvals cannot redirect output."
+        for path in path_candidates(word, cwd, paths.home):
+            if reason := _path_denial(path, paths, boundary, worker, write=output, patterns=True):
+                return reason
+            if output and paths.touches_slice_worktree(path, patterns=True):
+                return SLICE_WORKTREE_WRITE_DENY
+            if output and branch_lead_mode == "child_wt":
+                if reason := _branch_write_denial(path, boundary, paths, protected_globs):
+                    return reason
+    return ""
+
+
+def _worker_denial(
+    parsed: ParsedSegment, paths: ProtectedPaths, boundary: str, readonly: bool, writes: bool, requires_approval: bool,
+) -> str:
+    program, args = parsed.program, parsed.args
+    segment, words = parsed.segment, parsed.words
+    if requires_approval or parsed.bbx:
+        return "This command requires the coordinator or a direct, bound BBX invocation."
+    if program in _REMOVAL:
+        root = boundary or paths.checkout
+        operands = args[args.index("--") + 1:] if "--" in args else tuple(arg for arg in args if not arg.startswith("-"))
+        for operand in operands:
+            target = absolute(operand, parsed.command_cwd, paths.home)
+            if not contained(target, root) or os.path.realpath(target) == os.path.realpath(root):
+                return "Removal must target a child of the checkout."
+    if readonly and (
+        not segment.literal
+        or segment.separator not in _CONTROL
+        or segment.assignments
+        or "/" in (words[0] if words else "")
+        or writes
+        or program in SHELLS and not parsed.nested_shell
+        or program in (".", "eval", "source")
+        or program == "rg" and _flag_present(args, _RG_EXEC_OPTIONS)
+    ):
+        return "Read-only approvals disallow write operations or unverifiable shell syntax."
+    return ""
+
+
 def _check_segment(
     segment: ShellCommand,
     cwd: str,
@@ -901,84 +940,43 @@ def _check_segment(
         command_cwd = absolute(os.path.expandvars(directory), command_cwd, paths.home)
         if reason := _path_denial(command_cwd, paths, boundary, worker):
             return CommandCheck(reason), here
-    program = _program(words[0], command_cwd, paths) if words else ""
-    args = words[1:]
-    git_subcommand, git_args, git_options = git_invocation(args) if program == "git" else ("", (), ())
-    shell_argv = tuple(arg for arg in args if not arg.startswith("-")) if program in SHELLS else ()
-    script, interpreter = bbx_words(shell_argv or words)
-    if interpreter and script[:2] == ("-m", "assembly.bbx_cli"):
-        script = ("bbx_cli.py", *script[2:])
-    bbx = bool(script) and (
-        os.path.basename(script[0]) in BBX_NAMES or _program(script[0], command_cwd, paths) in BBX_NAMES
-    )
-    if bbx and paths.require_direct_bbx:
+    parsed = parse_segment(segment, words, command_cwd, paths)
+    program, args = parsed.program, parsed.args
+    if parsed.bbx and paths.require_direct_bbx:
         return CommandCheck("Run BBX directly from the installed runtime as a separate command."), here
-    bbx_subcommand = script[1] if bbx and len(script) > 1 else ""
+    bbx_subcommand = parsed.bbx_subcommand
     ask_reasons = (f"bbx {bbx_subcommand}",) if bbx_subcommand in ASK_BBX else ()
     try:
-        git_cwd, safe_git_options = _git_cwd(git_options, command_cwd, paths, boundary, worker, readonly)
+        git_cwd, safe_git_options = _git_cwd(parsed.git_options, command_cwd, paths, boundary, worker, readonly)
     except ValueError as exc:
         return CommandCheck(str(exc)), here
-    confirm_reason = _confirmation_reason(
-        program, shell_argv, command_cwd, paths, worker, git_subcommand, git_args, git_options, git_cwd,
-        bbx_subcommand, script, segment, words, head_uncertain=head_uncertain,
-    )
+    confirm_reason = _confirmation_reason(parsed, paths, worker, git_cwd, head_uncertain=head_uncertain)
     confirm_reasons = (confirm_reason,) if confirm_reason else ()
     if reason := _path_denial(cwd, paths, boundary, worker):
         return CommandCheck(reason), here
-    writes = _writes_files(program, git_args if program == "git" else args, git_subcommand)
+    writes = _writes_files(parsed)
     if branch_lead_mode:
         try:
             reason = _branch_segment_denial(
-                segment, command_cwd, boundary, paths, branch_lead_mode, protected_globs,
-                program, args, writes, git_subcommand, git_args, git_options, branch_base_ref,
+                parsed, boundary, paths, branch_lead_mode, protected_globs, writes, branch_base_ref,
             )
         except (OSError, ValueError) as exc:
             return CommandCheck(str(exc)), here
         if reason:
             return CommandCheck(reason), here
-    nested_shell = program in SHELLS and len(args) >= 2 and SHELL_EVAL.fullmatch(args[0])
+    nested_shell = parsed.nested_shell
     slice_write = (
-        paths.protect_slice_worktrees and program and program not in {"cd", "cp"}
+        paths.protect_slice_worktrees and bool(program) and program not in {"cd", "cp"}
         and not assignment_export
         and not (nested_shell and depth < NESTED_SHELL_MAX_DEPTH)
-        and not _slice_readonly(program, args, writes, git_subcommand, git_args, safe_git_options)
+        and not _slice_readonly(program, args, writes, parsed.git_subcommand, parsed.git_args, safe_git_options)
     )
-    if slice_write and paths.touches_slice_worktree(git_cwd, patterns=True):
-        return CommandCheck(SLICE_WORKTREE_WRITE_DENY), here
-    if paths.protect_slice_worktrees and program == "cp" and any(
-        paths.touches_slice_worktree(target, patterns=True) for target in _copy_targets(args, command_cwd, paths)
+    if reason := _operand_denial(
+        parsed, cwd, git_cwd, paths, boundary, worker, writes=writes, slice_write=slice_write,
     ):
-        return CommandCheck(SLICE_WORKTREE_WRITE_DENY), here
-    for index, word in enumerate(segment.words):
-        # Git's subcommand operands use its own working directory. Shell redirects use the shell cwd.
-        base = git_cwd if git_subcommand and index >= len(segment.words) - len(git_args) else command_cwd
-        if index < len(segment.words) - len(words):
-            base = cwd
-        for path in path_candidates(word, base, paths.home):
-            if reason := _path_denial(path, paths, boundary, worker, write=writes, patterns=True):
-                return CommandCheck(reason), here
-            if slice_write and paths.touches_slice_worktree(path, patterns=True):
-                return CommandCheck(SLICE_WORKTREE_WRITE_DENY), here
-    if slice_write and any(
-        paths.contains_slice_worktrees(absolute(operand, command_cwd, paths.home), patterns=True)
-        for operand in _directory_mutation_operands(program, args)
-    ):
-        return CommandCheck(SLICE_WORKTREE_WRITE_DENY), here
-    for operator, word in segment.redirects:
-        if branch_lead_mode and ("<<" in operator or not word):
-            return CommandCheck("Branch locks require literal redirect paths."), here
-        output = ">" in operator
-        if readonly and (output or not word):
-            return CommandCheck("Read-only approvals cannot redirect output."), here
-        for path in path_candidates(word, cwd, paths.home):
-            if reason := _path_denial(path, paths, boundary, worker, write=output, patterns=True):
-                return CommandCheck(reason), here
-            if output and paths.touches_slice_worktree(path, patterns=True):
-                return CommandCheck(SLICE_WORKTREE_WRITE_DENY), here
-            if output and branch_lead_mode == "child_wt":
-                if reason := _branch_write_denial(path, boundary, paths, protected_globs):
-                    return CommandCheck(reason), here
+        return CommandCheck(reason), here
+    if reason := _redirect_denial(segment, cwd, paths, boundary, worker, readonly, branch_lead_mode, protected_globs):
+        return CommandCheck(reason), here
     if nested_shell and depth >= NESTED_SHELL_MAX_DEPTH:
         if worker:
             return CommandCheck("Nested shell evaluation exceeds inspection depth."), here
@@ -995,27 +993,8 @@ def _check_segment(
         ask_reasons = _merge_reasons(ask_reasons, nested.ask_reasons)
     confirmation = bool(confirm_reasons)
     ask = bool(ask_reasons)
-    if worker:
-        if confirmation or ask or bbx:
-            return CommandCheck("This command requires the coordinator or a direct, bound BBX invocation."), here
-        if program in _REMOVAL:
-            root = boundary or paths.checkout
-            operands = args[args.index("--") + 1:] if "--" in args else tuple(arg for arg in args if not arg.startswith("-"))
-            for operand in operands:
-                target = absolute(operand, command_cwd, paths.home)
-                if not contained(target, root) or os.path.realpath(target) == os.path.realpath(root):
-                    return CommandCheck("Removal must target a child of the checkout."), here
-        if readonly and (
-            not segment.literal
-            or segment.separator not in _CONTROL
-            or segment.assignments
-            or "/" in (words[0] if words else "")
-            or writes
-            or program in SHELLS and not nested_shell
-            or program in (".", "eval", "source")
-            or program == "rg" and _flag_present(args, _RG_EXEC_OPTIONS)
-        ):
-            return CommandCheck("Read-only approvals disallow write operations or unverifiable shell syntax."), here
+    if worker and (reason := _worker_denial(parsed, paths, boundary, readonly, writes, confirmation or ask)):
+        return CommandCheck(reason), here
     result = CommandCheck(
         confirm=confirmation,
         ask=ask and not confirmation,

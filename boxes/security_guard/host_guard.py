@@ -20,14 +20,15 @@ from contracts.guard_contract import (
 from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, parse_branch_ref, parse_run_id, parse_slice_id
 
+from ._git_scan import git_invocation, git_overrides
 from .bbx_command import parse_invocation
-from .command_policy import ASK_BBX, FORCE_ASK_BBX, BranchLeadMode, _GIT_SAFE_OPTIONS, inspect_shell
+from .command_policy import ASK_BBX, FORCE_ASK_BBX, BranchLeadMode, inspect_shell
 from .policy import (
     SLICE_WORKTREE_WRITE_DENY, WORKER_READONLY_ROOTS, ProtectedPaths, absolute, authenticate, contained,
-    expand_path, mutation_descendants, normalize_protected_globs, path_forms, touches_named_slice,
+    expand_path, mutation_descendants, normalize_protected_globs, path_forms, strict_child, touches_named_slice,
     touches_protected_globs, touches_review_archive, touches_worktree_root,
 )
-from .shell_guard import ShellCommand, git_invocation, split_commands
+from .shell_guard import ShellCommand, split_commands
 from .relay import relay_verdict
 
 
@@ -150,12 +151,12 @@ def _exec_out_denial(
     raw = absolute(output, cwd, protected.home)
     child = str(status.child_wt)
     scratch = _session_scratch(req, protected.home)
-    in_scratch = any(contained(raw, root) and path_forms(raw).isdisjoint(path_forms(root)) for root in scratch)
+    in_scratch = any(strict_child(raw, root) for root in scratch)
     if protected.touches(raw, include_ancestors=True, write=not in_scratch, git_admin=True):
         return "BBX output touches a protected path."
     if protected.touches_slice_worktree(raw) or touches_named_slice(raw):
         return SLICE_WORKTREE_WRITE_DENY
-    if status.registered is True and contained(raw, child) and path_forms(raw).isdisjoint(path_forms(child)):
+    if status.registered is True and strict_child(raw, child):
         if not allow_child:
             return "BBX review output must be outside the branch worktree."
         if touches_protected_globs(raw, child, _effective_protect(lock, status)):
@@ -171,7 +172,7 @@ def _exec_out_denial(
     temp_roots = ("/tmp", "/private/tmp", os.environ.get("TMPDIR", ""))
     if in_scratch or any(
         os.path.isabs(root) and os.path.realpath(root) != os.sep
-        and contained(raw, root) and path_forms(raw).isdisjoint(path_forms(root))
+        and strict_child(raw, root)
         for root in temp_roots
     ):
         return ""
@@ -306,6 +307,14 @@ def _resolve_squad_lead_shell_scope(
 ) -> tuple[list[ShellCommand], str, str, BranchLeadMode] | None:
     """Resolve a branch squad lead's effective shell cwd and boundary from host cwd, leading cd, or git -C."""
     child_wt = str(status.child_wt) if status.registered is True else ""
+
+    def resolve(commands: list[ShellCommand], target: str) -> tuple[list[ShellCommand], str, str, BranchLeadMode] | None:
+        if child_wt and contained(target, child_wt):
+            return commands, target, child_wt, "child_wt"
+        if contained(target, lock.repo):
+            return commands, target, lock.repo, "repo_readonly"
+        return None
+
     if (
         len(segments) >= 2
         and segments[0].literal
@@ -319,10 +328,8 @@ def _resolve_squad_lead_shell_scope(
     ):
         target = absolute(segments[0].words[1], cwd, protected.home)
         if not protected.touches(target, git_admin=True):
-            if child_wt and contained(target, child_wt):
-                return segments[1:], target, child_wt, "child_wt"
-            if contained(target, lock.repo):
-                return segments[1:], target, lock.repo, "repo_readonly"
+            if scope := resolve(segments[1:], target):
+                return scope
     if (
         len(segments) == 1
         and segments[0].literal
@@ -333,30 +340,16 @@ def _resolve_squad_lead_shell_scope(
         and segments[0].words[0] == "git"
     ):
         subcommand, git_args, options = git_invocation(segments[0].words[1:])
-        idx = 0
-        while idx < len(options):
-            option = options[idx]
-            if option == "-C":
-                if idx + 1 < len(options) and options[idx + 1]:
-                    target = absolute(options[idx + 1], cwd, protected.home)
-                    if not protected.touches(target, git_admin=True):
-                        rest_opts = (*options[:idx], *options[idx + 2:])
-                        tail = (subcommand, *git_args) if subcommand else ()
-                        rewritten = replace(segments[0], words=("git", *rest_opts, *tail))
-                        if child_wt and contained(target, child_wt):
-                            return [rewritten], target, child_wt, "child_wt"
-                        if contained(target, lock.repo):
-                            return [rewritten], target, lock.repo, "repo_readonly"
-                break
-            if option in _GIT_SAFE_OPTIONS:
-                idx += 1
-            else:
-                break
-    if child_wt and contained(cwd, child_wt):
-        return segments, cwd, child_wt, "child_wt"
-    if contained(cwd, lock.repo):
-        return segments, cwd, lock.repo, "repo_readonly"
-    return None
+        first = next(git_overrides(options), None)
+        if first and first.directory:
+            target = absolute(first.directory, cwd, protected.home)
+            if not protected.touches(target, git_admin=True):
+                rest_opts = (*options[:first.index], *options[first.end:])
+                tail = (subcommand, *git_args) if subcommand else ()
+                rewritten = replace(segments[0], words=("git", *rest_opts, *tail))
+                if scope := resolve([rewritten], target):
+                    return scope
+    return resolve(segments, cwd)
 
 
 def _squad_lead_cwd_denial(lock: SubagentLock, status: BranchWorktreeStatus, *, chained: bool) -> str:
@@ -405,19 +398,12 @@ def _command_verdict(
         payload = _inline_cli_args(command, invocation.repo_operand)
         if any(protected.touches(absolute(path, cwd, protected.home)) for path in invocation.entry_paths):
             return "deny", "BBX command touches a protected path."
-        subcommand = command.subcommand
-        if reason := _bbx_payload_denial(subcommand, payload, cwd, protected, lead=lock is not None):
-            return "deny", reason
-        if lock is not None:
-            reason = _check_squad_lead_bbx(subcommand, payload, cwd, protected, lock, binding, req)
-            return ("deny", reason) if reason else ("allow", "")
-        if subcommand in FORCE_ASK_BBX or (subcommand == "gc" and "--apply" in command.options):
-            label = "bbx gc --apply" if subcommand == "gc" else f"bbx {subcommand}"
-            return "force_ask", _confirmation_message("BBX operation requires host confirmation", (label,))
-        if subcommand in ASK_BBX:
-            return "ask", _confirmation_message("BBX operation requires host confirmation", (f"bbx {subcommand}",))
-        if subcommand in _COORDINATOR_BBX:
-            return "allow", ""
+        verdict = _bbx_verdict(
+            command.subcommand, payload, cwd, protected, lock, binding, req,
+            gc_apply=command.subcommand == "gc" and "--apply" in command.options,
+        )
+        if verdict is not None:
+            return verdict
 
     if lock is not None:
         status = _branch_status(binding, lock)
@@ -442,24 +428,23 @@ def _command_verdict(
     return ("allow", "") if lock is not None else ("abstain", "")
 
 
-def _mcp_verdict(
-    subcommand: str, args: Mapping, cwd: str, protected: ProtectedPaths, identity: SessionIdentity,
-    binding: BranchBindingLookup | None, req: HostToolRequest,
-) -> GuardVerdict:
-    mcp_args_to_cli_argv(subcommand, args)
-    lock = identity.lock
-    if protected.touches(cwd):
-        return GuardVerdict("deny", "BBX MCP operation touches a protected path.", identity)
+def _bbx_verdict(
+    subcommand: str, args: Mapping, cwd: str, protected: ProtectedPaths, lock: SubagentLock | None,
+    binding: BranchBindingLookup | None, req: HostToolRequest, *, gc_apply: bool = False,
+) -> tuple[VerdictAction, str] | None:
     if reason := _bbx_payload_denial(subcommand, args, cwd, protected, lead=lock is not None):
-        return GuardVerdict("deny", reason, identity)
+        return "deny", reason
     if lock is not None:
         reason = _check_squad_lead_bbx(subcommand, args, cwd, protected, lock, binding, req)
-        return GuardVerdict("deny" if reason else "allow", reason, identity)
-    if subcommand in FORCE_ASK_BBX:
-        return GuardVerdict("force_ask", _confirmation_message("BBX operation requires host confirmation", (f"bbx {subcommand}",)), identity)
-    if subcommand in ASK_BBX:
-        return GuardVerdict("ask", _confirmation_message("BBX operation requires host confirmation", (f"bbx {subcommand}",)), identity)
-    return GuardVerdict("allow", identity=identity)
+        return ("deny", reason) if reason else ("allow", "")
+    force = subcommand in FORCE_ASK_BBX or gc_apply
+    if force or subcommand in ASK_BBX:
+        label = "bbx gc --apply" if gc_apply else f"bbx {subcommand}"
+        action: VerdictAction = "force_ask" if force else "ask"
+        return action, _confirmation_message("BBX operation requires host confirmation", (label,))
+    if subcommand in _COORDINATOR_BBX:
+        return "allow", ""
+    return None
 
 
 def _branch_tool_targets(
@@ -539,7 +524,12 @@ def evaluate_host_tool(req: HostToolRequest, *, branch_binding: BranchBindingLoo
         base = absolute(req.cwd or req.workspace or ".", os.getcwd(), home)
         if mcp is not None:
             subcommand, mcp_args = mcp
-            return _mcp_verdict(subcommand, mcp_args, base, protected, identity, branch_binding, req)
+            mcp_args_to_cli_argv(subcommand, mcp_args)
+            if protected.touches(base):
+                return GuardVerdict("deny", "BBX MCP operation touches a protected path.", identity)
+            verdict = _bbx_verdict(subcommand, mcp_args, base, protected, lock, branch_binding, req)
+            action, reason = verdict or ("allow", "")
+            return GuardVerdict(action, reason, identity)
 
         args = {key.lower(): value for key, value in req.args.items()}
         cwd = absolute(args.get("cwd") or ".", base, home)

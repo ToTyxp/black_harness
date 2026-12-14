@@ -232,13 +232,21 @@ def contained(raw: str, root: str) -> bool:
     )
 
 
+def strict_child(raw: str, root: str) -> bool:
+    return contained(raw, root) and path_forms(raw).isdisjoint(path_forms(root))
+
+
+def _path_variants(raw: str, *, within_root: str = "") -> set[str]:
+    return path_forms(raw) | _parent_hops(raw) | _link_hops(raw, within_root=within_root)
+
+
 def touches_protected_globs(raw: str, root: str, patterns: tuple[str, ...]) -> bool:
     if not patterns:
         return False
     nominal, real = os.path.abspath(root), os.path.realpath(root)
     return any(
         matches_protected_globs(os.path.relpath(path, base), patterns)
-        for path in path_forms(raw) | _parent_hops(raw) | _link_hops(raw, within_root=nominal)
+        for path in _path_variants(raw, within_root=nominal)
         for base in (nominal, real) if within(path, base)
     )
 
@@ -259,7 +267,7 @@ def mutation_descendants(raw: str) -> Iterator[str]:
 def touches_named_slice(raw: str) -> bool:
     return any(
         part.casefold().startswith("wt-")
-        for path in path_forms(raw) | _parent_hops(raw) | _link_hops(raw)
+        for path in _path_variants(raw)
         for part in Path(path).parts
     )
 
@@ -267,7 +275,7 @@ def touches_named_slice(raw: str) -> bool:
 def touches_worktree_root(raw: str) -> bool:
     return any(
         part.casefold().startswith(WORKTREE_ROOT_PREFIX)
-        for path in path_forms(raw) | _parent_hops(raw) | _link_hops(raw)
+        for path in _path_variants(raw)
         for part in Path(path).parts
     )
 
@@ -275,7 +283,7 @@ def touches_worktree_root(raw: str) -> bool:
 def touches_review_archive(raw: str) -> bool:
     return any(
         part.casefold() == REVIEW_ARCHIVE_DIR
-        for path in path_forms(raw) | _parent_hops(raw) | _link_hops(raw)
+        for path in _path_variants(raw)
         for part in Path(path).parts
     )
 
@@ -354,7 +362,7 @@ class ProtectedPaths:
     def touches_slice_worktree(self, raw: str, *, patterns: bool = False) -> bool:
         if not self.protect_slice_worktrees:
             return False
-        candidates = path_forms(raw) | _parent_hops(raw) | _link_hops(raw)
+        candidates = _path_variants(raw)
         if any(self._is_slice_path(path, patterns=patterns) for path in candidates):
             return True
         if not patterns or not has_magic(raw):

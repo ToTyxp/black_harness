@@ -407,11 +407,15 @@ class BranchBbxTests(_SecurityGuardTestCase):
         sibling = self.child.parent / "sibling"
         sibling.mkdir()
         (self.child / "linked-docs").symlink_to(self.child / "docs")
+        (self.child / "root-alias").symlink_to(self.child, target_is_directory=True)
         (self.root / "temp").mkdir()
         (self.root / "temp/linked-sibling").symlink_to(sibling, target_is_directory=True)
         request = {"repo": str(self.repo), "prompt_text": "Review the checkout"}
         self.assert_bbx("allow", "exec", request, login=self.protected_lock)
         for out, action in (
+            (self.child, "deny"),
+            (self.child / "root-alias", "deny"),
+            (self.child / "root-alias/out.json", "allow"),
             (self.child / "out.json", "allow"),
             (self.root / "temp/out.json", "allow"),
             (Path("/tmp/bbx-branch-guard-test.json"), "allow"),
@@ -569,6 +573,23 @@ class BranchShellTests(_SecurityGuardTestCase):
         self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(self.child, False)
         for command in (f"cd {child} && git status", f"git -C {child} status"):
             self.assertEqual(self.host(command=command, login=self.protected_lock, cwd=self.repo).action, "deny")
+
+    def test_branch_git_directory_and_redirect_verdicts(self):
+        (self.child / "sub").mkdir()
+        child = shlex.quote(str(self.child))
+        protected = "Command writes to a path protected by the branch lock."
+        for command, cwd, action, reason in (
+            (f"git --no-pager -C {child} -C sub status", self.outside, "allow", ""),
+            ("git -C '' status", self.child, "allow", ""),
+            ("git -C", self.child, "deny", "Git operation is outside the branch policy."),
+            ("git -c -C status", self.child, "deny", "Git global option is outside the branch policy."),
+            ("git -C sub -C ../.. status", self.child, "deny", "Command path is outside the locked checkout."),
+            ("git -C sub add ../docs/x", self.child, "deny", protected),
+            ("git -C sub status > docs/x", self.child, "deny", protected),
+        ):
+            with self.subTest(command=command):
+                verdict = self.host(command=command, cwd=cwd, login=self.protected_lock)
+                self.assertEqual((verdict.action, verdict.reason), (action, reason))
 
     def test_branch_shell_cwd_denial_guides_commands_from_outside_the_lock(self):
         child_wt = self.child.with_name("feature checkout")
