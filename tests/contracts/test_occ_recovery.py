@@ -276,33 +276,66 @@ class OccWorkRetryExam(OccTestBase):
         })
         self.assertEqual((Path(recovered["child_wt"]) / "src/timeout.txt").read_text(), "timeout\n")
 
-    def test_work_timeout_does_not_auto_heal_on_discarded_progress(self):
+    def test_work_timeout_does_not_auto_heal_on_an_idle_retry(self):
         requests = []
 
         def worker(request):
             requests.append(request)
             if len(requests) == 1:
                 self.edit(request)
-            else:
-                (Path(request.cwd) / "src/timeout.txt").unlink()
             return TurnResult(False, 124, reason="turn_timeout", session_id="timeout-session",
                               can_retry_salvage=True)
 
         engine = WorktreeOccEngine(worker)
-        initial = work_timeout(self.repo, engine, "idle-after-commit", max_attempts=1)
+        initial = work_timeout(self.repo, engine, "idle-after-draft", max_attempts=1)
         first = initial["results"][0]
         self.assertEqual(first["delta_commits"], [])
-        result = work_timeout(self.repo, engine, "idle-after-commit")
+        result = work_timeout(self.repo, engine, "idle-after-draft")
         self.assertFalse(result["ok"], result)
         self.assertEqual(len(requests), 2)
         self.assertEqual(requests[1].session_id, "timeout-session")
         row = result["results"][0]
         self.assertEqual(row["reason"], "turn_timeout")
         self.assertTrue(row["fence_ok"])
-        self.assertTrue(row["clean"])
+        self.assertFalse(row["clean"])
+        self.assertEqual(row["dirty_paths"], ["src/timeout.txt"])
+        self.assertEqual((Path(requests[1].cwd) / "src/timeout.txt").read_text(), "timeout\n")
         self.assertEqual(row["head_sha"], first["head_sha"])
         self.assertEqual(row["delta_commits"], [])
         self.assertNotIn("auto_healed", row)
+
+    def test_work_timeout_counts_edits_to_existing_drafts_but_not_discarded_changes(self):
+        for action in ("edit", "discard"):
+            with self.subTest(action=action):
+                requests = []
+
+                def worker(request):
+                    requests.append(request)
+                    wt = Path(request.cwd)
+                    if len(requests) == 1:
+                        self.edit(request)
+                        (wt / "src/other.txt").touch()
+                    elif len(requests) == 2:
+                        if action == "edit":
+                            (wt / "src/timeout.txt").write_text("updated\n")
+                        else:
+                            (wt / "src/timeout.txt").unlink()
+                    else:
+                        return complete(request)
+                    return TurnResult(False, 124, reason="turn_timeout", session_id="timeout-session",
+                                      can_retry_salvage=True)
+
+                engine = WorktreeOccEngine(worker)
+                work_timeout(self.repo, engine, action, max_attempts=1)
+                result = work_timeout(self.repo, engine, action)
+                if action == "edit":
+                    self.assertEqual(len(requests), 3)
+                    self.assertTrue(result["results"][0]["auto_healed"], result)
+                    self.assertEqual((Path(result["child_wt"]) / "src/timeout.txt").read_text(), "updated\n")
+                else:
+                    self.assertEqual(len(requests), 2)
+                    self.assertEqual(result["results"][0]["dirty_paths"], ["src/other.txt"])
+                    self.assertNotIn("auto_healed", result["results"][0])
 
     def test_work_timeout_auto_heal_requires_audited_progress_and_bound_session(self):
         for mode, rounds in (("draft", 2), ("dirty", 2), ("repeated", 2),

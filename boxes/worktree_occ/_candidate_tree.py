@@ -1,6 +1,7 @@
 """Build and audit a single runtime-owned commit from a worker manifest."""
 
 from contextlib import ExitStack
+from hashlib import sha256
 import os
 from pathlib import Path
 import stat
@@ -59,6 +60,22 @@ def _read_entry(worker, path):
         if len(data) > MAX_BLOB_BYTES:
             raise ValueError(f"Git blob exceeds 2 MiB: {path}")
         return ("100755" if info.st_mode & stat.S_IXUSR else "100644"), data
+
+
+def draft_entries(worker, base):
+    """Fingerprint individual draft changes, independent of the folded dirty-path preview."""
+    tracked = g.output(worker, "diff", "--name-only", "-z", *_DIFF, base, "--", *g._WORKER_PATHS)
+    others = g.output(worker, "ls-files", "--others", "-z", "--exclude-per-directory=.gitignore",
+                      "--", *g._WORKER_PATHS)
+    for path in (tracked + others).split(b"\0"):
+        if not path:
+            continue
+        try:
+            entry = _read_entry(worker, repo_path(os.fsdecode(path)))
+        except (OSError, ValueError):
+            # Unreadable or unsupported entries cannot establish salvageable progress.
+            continue
+        yield path, None if entry is None else (entry[0], sha256(entry[1]).digest())
 
 
 def _operations(manifest, scope):
