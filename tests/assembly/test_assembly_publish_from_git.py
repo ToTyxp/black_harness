@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from assembly.build_release import build_release_snapshot
 from tests.assembly import _assembly_test_base
 from tests.assembly._assembly_test_base import REPO_ROOT
-from tests.assembly.fixtures import commit, git, init_repo
+from tests.assembly.fixtures import commit, init_repo
 
 
 class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
@@ -28,8 +28,8 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         for layer in ("vocab", "contracts", "boxes", "assembly", "scripts"):
             shutil.copytree(REPO_ROOT / layer, cls.release_repo / layer, symlinks=True,
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"))
-        # Frozen verification exports only the tested tree. Preserve the historical
-        # resolver's environment lookup in a local commit for those checkouts.
+        shutil.copy2(REPO_ROOT / "model-policy.json", cls.release_repo)
+        # Exercise the historical config lookup in a commit with the required model policy.
         container = cls.release_repo / "assembly/container.py"
         current = container.read_text(encoding="utf-8")
         config_lookup = 'os.environ.get("BBX_CONFIG_DIR", "").strip() or DEFAULT_CONFIG_DIR'
@@ -108,11 +108,7 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         self.assertEqual(os.readlink(rel_dir / "current"), str(rel_dir / sha_1))
 
     def _build_pre_rename_snapshot(self, rel_dir: Path) -> Path:
-        pre_rename_sha = "864d3b2d46d8529e7844b66b6d21247c19cffb6c"
-        source = REPO_ROOT
-        if git(source, "cat-file", "-e", f"{pre_rename_sha}^{{commit}}", check=False).returncode:
-            source, pre_rename_sha = self.release_repo, self.legacy_release
-        return build_release_snapshot(source, rel_dir, pre_rename_sha, from_git=True)
+        return build_release_snapshot(self.release_repo, rel_dir, self.legacy_release, from_git=True)
 
     def test_publish_checks_current_pre_rename_snapshot_pool(self) -> None:
         rel_dir = self.publish_root / "releases"
