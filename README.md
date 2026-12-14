@@ -4,9 +4,17 @@ BBX V10 采用 **「顶层总装 `assembly/` + 契约接缝 `contracts/` + 隔�
 
 ## 核心能力与三件套正交导出
 
-- **`bbx-runtime`（无头沙箱工兵底座）**：主控用 `bbx branch` 创建交付分支工作树并冻结契约。`bbx work` 继承分支契约，在隔离克隆中执行单任务或并行切片并在临时检出副本中验测。`bbx review` 对干净的交付分支进行隔离审查，自动归档报告并将最新阻断报告接力给修复批次。CLI 10.6 提供 14 个子命令，宿主启动的无状态 Stdio 桥 `bbx-mcp` 暴露 11 个工具。运行时还提供 `bbx exec --sandbox readonly|cow`、`bbx status --probe`、回环代理闭锁、`codex app-server` 热池、分槽 Fail-Closed 宿主钩子与追加事实账本。
+- **`bbx-runtime`（无头沙箱工兵底座）**：主控用 `bbx branch` 创建交付分支工作树并冻结契约。`bbx work` 继承分支契约，为每个切片创建独立的 jj 工作区，支持单片或并行派工。`bbx review` 对干净的交付分支进行隔离审查，自动归档报告并将最新阻断报告接力给修复批次。CLI 10.6 提供 14 个子命令，宿主启动的无状态 Stdio 桥 `bbx-mcp` 暴露 11 个工具。运行时还提供 `bbx exec --sandbox readonly|cow`、`bbx status --probe`、回环代理闭锁、`codex app-server` 热池、分槽 Fail-Closed 宿主钩子与追加事实账本。
 - **`bbx-conductor`（0 行 Python 纯编排规则包）**：独立导出主控宪章、派工手册、`bbx-squad-lead` 按需恢复专家、`/bbx-plan-max` 只读核验技能及审查指令模板；首锚点采用宿主原生计划 `Proceed`，尾锚点由底座钩子对 `merge-main` 返回 `force_ask` 强制人工逐次确认，可在宿主插件面板直接开关。
 - **`bbx-observer`（纯只读观测侧车）**：仅通过无副作用的 `bbx status --pool` 与只读账本查询展示实时吞吐率、缓存命中率、活跃工兵与工作区批次/合流/事件列表；本体零后台常驻守护任务，事后治理与架构蓝图由仓外独立工具消费事实账本完成。
+
+## 切片派工与交卷
+
+切片派工硬依赖 `jj >= 0.48`。派工前用 `jj --version` 检查版本。缺少 jj 或版本过低时，运行时报 `JJ_VERSION_UNSUPPORTED`，不回退到纯 Git 克隆。运行时在主仓外为每个分支实例建立共享的 jj 隔离仓，不在主仓创建 `.jj` 目录。
+
+工兵只编辑文件并跑聚焦检查，不暂存、不提交、不运行 jj。结构化回执必填 `deliverables` 数组，列全相对冻结基线 `base_sha` 的交付改动，包括前几轮保留的改动。每项包含相对路径 `path`、操作 `op` 和 `from_path`。`rename` 用 `from_path` 指明原路径，`path` 指明新路径。其余操作（`add`、`modify`、`delete`）的 `from_path` 填 `null`。
+
+`completed` 要求清单非空，`blocked` 提交空清单时不产生新候选。运行时仅按清单导出以 `base_sha` 为唯一父提交的 Git 候选提交，未声明的改动留在草稿中。宿主在干净的临时检出中对通过审计的候选运行冻结的 `verify_cmd`，验测通过后落票。
 
 ## 在 Codex 项目中启用 BBX
 
