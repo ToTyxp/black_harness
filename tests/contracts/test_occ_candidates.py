@@ -10,6 +10,16 @@ from vocab import BbxError
 
 
 class OccCandidateExam(OccTestBase):
+    def test_workspace_separators_cannot_alias_another_run_and_slice(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        first = self.init(engine, "c", run_id="a__b")
+        second = self.init(engine, "b__c", run_id="a")
+        one, two = first["slices"]["c"], second["slices"]["b__c"]
+        self.assertNotEqual(_jj_backend.workspace_name(first, one), _jj_backend.workspace_name(second, two))
+        engine.recast_slice(self.repo, "a__b", "c")
+        self.run_and_stage(engine, "b__c", run_id="a")
+        self.run_and_stage(engine, "c", run_id="a__b")
+
     def test_version_preflight_rejects_unavailable_and_old_jj(self):
         for version in ("jj 0.47.9", "unrecognized"):
             with patch.object(_jj_backend, "_jj", return_value=version), self.assertRaises(BbxError) as caught:

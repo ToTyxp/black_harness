@@ -37,7 +37,10 @@ def worker_path(state, run_id, sid):
 
 
 def workspace_name(run, item):
-    return f"{run['run_id']}__{item['slice_id']}__g{item['generation']}"
+    # Neither identifier admits '+', so only separators contain underscores.
+    run_id = run["run_id"].replace("_", "+")
+    sid = item["slice_id"].replace("_", "+")
+    return f"{run_id}__{sid}__g{item['generation']}"
 
 
 def _graph(state, run):
