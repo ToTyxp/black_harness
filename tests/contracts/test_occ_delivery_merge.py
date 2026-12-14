@@ -20,6 +20,7 @@ class OccDeliveryMergeExam(OccTestBase):
         pending = engine.status(self.repo, "batch")["run"]["pending_landing"]
         resumed = engine.land_batch(self.repo, "batch")
         self.assertEqual(resumed["landed_oid"], pending["landed_oid"])
+        self.approve_delivery(engine)
         (self.repo / "untracked").touch()
         with self.assertRaises(BbxError) as err:
             engine.merge_main(self.repo, "feat/delivery", resumed["landed_oid"])
@@ -199,6 +200,7 @@ class OccDeliveryMergeExam(OccTestBase):
         self.run_and_stage(engine, "ready")
         landing = engine.land_batch(self.repo, "batch", handoff=True)
         self.assertTrue(landing["partial"])
+        self.approve_delivery(engine)
         verified = landing["landed_oid"]
         with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
             engine.merge_main(self.repo, "delivery", verified)

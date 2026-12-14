@@ -18,7 +18,7 @@ class OccPlanTreeExam(OccTestBase):
         super().setUp()
         self.engine = WorktreeOccEngine(self.commit_worker)
         self.parent_ref = "refs/heads/feat/plan"
-        self.parent_contract = BranchContract(gate="test -f base.txt", agy_session_dir=str(self.root))
+        self.parent_contract = BranchContract(goal="Deliver plan", gate="test -f base.txt", agy_session_dir=str(self.root))
         self.child_contract = replace(self.parent_contract, base_ref="feat/plan")
         self.engine.branch_configure(self.repo, "plan", self.parent_contract)
         self.parent = self.checkout("plan")
@@ -129,6 +129,9 @@ class OccPlanTreeExam(OccTestBase):
         command(second, "merge", "--no-edit", self.parent_ref)
         with self.engine.open_branch_review(self.repo, "plan--two") as review:
             self.assertTrue(review.zero_overlap_eligible)
+            self.reject_merge("plan--two", _git.head(second))
+            self.engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
+                                             gate_only_refresh=True)
         two = _git.head(second)
         self.engine.merge_branch(self.repo, "plan--two", two)
 
@@ -165,12 +168,17 @@ class OccPlanTreeExam(OccTestBase):
         with self.engine.open_branch_review(self.repo, "plan") as review:
             self.assertFalse(review.aggregated_children_eligible)
 
-    def test_unreviewed_child_can_merge_but_disqualifies_aggregate_review(self):
+    def reject_merge(self, branch, verified):
+        before = _git.head(self.parent)
+        with self.assertRaises(BbxError) as caught:
+            self.engine.merge_branch(self.repo, branch, verified)
+        self.assertEqual(caught.exception.code, "DELIVERY_REVIEW_REQUIRED")
+        self.assertEqual(_git.head(self.parent), before)
+
+    def test_unreviewed_child_cannot_merge(self):
         child = self.add_child("plan--one")
         verified = self.change(child, "unreviewed.txt")
-        self.engine.merge_branch(self.repo, "plan--one", verified)
-        with self.engine.open_branch_review(self.repo, "plan") as review:
-            self.assertFalse(review.aggregated_children_eligible)
+        self.reject_merge("plan--one", verified)
 
     def test_unfrozen_objective_disqualifies_exact_and_zero_overlap_merges(self):
         first = self.add_child("plan--one")
@@ -180,14 +188,11 @@ class OccPlanTreeExam(OccTestBase):
         self.review("plan--one", frozen_objective_reviewed=False)
         self.review("plan--two", frozen_objective_reviewed=False)
 
-        exact = self.engine.merge_branch(self.repo, "plan--one", one)
-        self.assertIs(exact["merged_child"]["review_passed"], False)
+        self.reject_merge("plan--one", one)
+        self.review("plan--one")
+        self.engine.merge_branch(self.repo, "plan--one", one)
         command(second, "merge", "--no-edit", self.parent_ref)
-        synced = self.engine.merge_branch(self.repo, "plan--two", _git.head(second))
-        self.assertIs(synced["merged_child"]["review_passed"], False)
-        self.assertEqual(_git.head(self.parent), _git.head(second))
-        with self.engine.open_branch_review(self.repo, "plan") as review:
-            self.assertFalse(review.aggregated_children_eligible)
+        self.reject_merge("plan--two", _git.head(second))
 
     def test_parent_plan_drift_after_child_review_disqualifies_merge_evidence(self):
         plan = self.root / "plan.md"
@@ -202,12 +207,7 @@ class OccPlanTreeExam(OccTestBase):
         self.assertEqual(reviewed.parent_plan_sha256, digest)
 
         plan.write_bytes(b"Deliver one.txt and two.txt.\n")
-        merged = self.engine.merge_branch(self.repo, "plan--one", verified)
-        self.assertEqual(merged["merged_child"]["parent_plan_sha256"], digest)
-        self.assertIs(merged["merged_child"]["review_passed"], False)
-        self.assertEqual(_git.head(self.parent), verified)
-        with self.engine.open_branch_review(self.repo, "plan") as review:
-            self.assertFalse(review.aggregated_children_eligible)
+        self.reject_merge("plan--one", verified)
 
     def test_merge_requires_parent_identity_and_version_from_review(self):
         for suffix, reset in (("reset", True), ("update", False), ("legacy", None)):
@@ -232,9 +232,7 @@ class OccPlanTreeExam(OccTestBase):
                     else:
                         self.assertEqual(parent.instance_id, reviewed.parent_instance_id)
                         self.assertGreater(parent.contract_version, reviewed.parent_contract_version)
-                merged = self.engine.merge_branch(self.repo, branch, verified)
-                self.assertIs(merged["merged_child"]["review_passed"], False)
-                self.assertEqual(_git.head(self.parent), verified)
+                self.reject_merge(branch, verified)
 
     def test_child_sync_refresh_carries_original_parent_plan_evidence(self):
         plan = self.root / "plan.md"
@@ -253,8 +251,7 @@ class OccPlanTreeExam(OccTestBase):
                 self.repo, review, {"verdict": "PASS", "intent_aligned": True}, gate_only_refresh=True,
             )
         self.assertEqual(refreshed.parent_plan_sha256, first.parent_plan_sha256)
-        merged = self.engine.merge_branch(self.repo, "plan--one", _git.head(child))
-        self.assertIs(merged["merged_child"]["review_passed"], False)
+        self.reject_merge("plan--one", _git.head(child))
 
     def test_aggregate_review_requires_parent_plan_evidence_at_open_and_archive(self):
         plan = self.root / "plan.md"

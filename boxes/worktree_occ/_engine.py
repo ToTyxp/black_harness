@@ -17,7 +17,7 @@ from contracts.worktree_contract import (
 )
 from vocab import BbxError, parse_run_id, parse_slice_id
 
-from . import _clones as clones, _delivery as delivery, _git as g, _verify
+from . import _clones as clones, _delivery as delivery, _git as g, _merge, _review, _verify
 from ._rounds import SliceRounds, item_for, latest, missing_spec, require_open, slice_base, spec, spec_fields, staged_round
 from ._state import directory, sync_directory
 from .hooks.rules import fold, scope_patterns
@@ -190,7 +190,7 @@ def _repository_status(repo, state):
             "head_sha": head, "main_base_sha": main, "configured": contract.configured,
             "base_ref": contract.base_ref, "base_sha": base,
             "plan": contract.plan, "goal": contract.goal, "gate": contract.gate, "protect": list(contract.protect),
-            "review_status": delivery.review_status(repo, snapshot, head, base),
+            "review_status": _review.review_status(repo, snapshot, head, base),
             "latest_review": asdict(snapshot.reviews[-1]) if snapshot.reviews else None,
         })
     return {"runs": runs, "total_runs": total_runs, "merges": merges, "total_merges": total_merges,
@@ -267,11 +267,11 @@ class WorktreeOccEngine:
 
     def verified_delivery(self, repo: Path, snapshot: BranchInstanceSnapshot, verified_sha: str) -> BranchReviewRecord:
         repo, state = g.repository(repo)
-        return delivery.verified_delivery(repo, state, snapshot, verified_sha)
+        return _merge.verified_delivery(repo, state, snapshot, verified_sha)
 
     def open_branch_review(self, repo: Path, branch: str):
         repo, state = g.repository(repo)
-        return delivery.open_branch_review(repo, state, delivery.child_ref(branch))
+        return _review.open_branch_review(repo, state, delivery.child_ref(branch))
 
     def verify_checkout(self, checkout: Path, command: str) -> dict:
         return _verify.verify_checkout(checkout, command)
@@ -280,7 +280,7 @@ class WorktreeOccEngine:
                              validate_output=None, gate_only_refresh: bool = False,
                              frozen_objective_reviewed: bool = False, plan_sha256: str | None = None):
         repo, state = g.repository(repo)
-        return delivery.commit_branch_review(repo, state, review, report, out=out, agy_session_dir=agy_session_dir,
+        return _review.commit_branch_review(repo, state, review, report, out=out, agy_session_dir=agy_session_dir,
                                              validate_output=validate_output, gate_only_refresh=gate_only_refresh,
                                              frozen_objective_reviewed=frozen_objective_reviewed,
                                              plan_sha256=plan_sha256)
@@ -514,11 +514,11 @@ class WorktreeOccEngine:
 
     def merge_main(self, repo: Path, branch: str, verified_sha: str, *, cleanup=False, confirm=None):
         repo, state = g.repository(repo)
-        return delivery.merge(repo, state, branch, verified_sha, cleanup=cleanup, confirm=confirm)
+        return _merge.merge(repo, state, branch, verified_sha, cleanup=cleanup, confirm=confirm)
 
     def merge_branch(self, repo: Path, branch: str, verified_sha: str, *, cleanup=False):
         repo, state = g.repository(repo)
-        return delivery.merge_branch(repo, state, branch, verified_sha, cleanup=cleanup)
+        return _merge.merge_branch(repo, state, branch, verified_sha, cleanup=cleanup)
 
     def status(self, repo: Path, run_id=None, slice_id=None):
         repo, state = g.repository(repo)

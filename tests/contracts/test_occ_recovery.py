@@ -51,6 +51,7 @@ class OccRecoveryExam(OccTestBase):
         self.assertEqual(exclude.read_bytes(), b"/.task-tmp/\n")
         self.assertTrue(result["staged"], result)
         landed = engine.land_batch(self.repo, "batch")
+        self.approve_delivery(engine)
         engine.merge_main(self.repo, "delivery", landed["landed_oid"])
         self.assertEqual(engine.gc(self.repo, apply=True)["removed_clones"], [str(wt)])
         self.assertFalse(wt.exists())

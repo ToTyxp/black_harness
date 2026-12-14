@@ -62,6 +62,7 @@ class OccParallelRoundsExam(OccTestBase):
         self.assertEqual(command(child, "status", "--porcelain").stdout, "")
         self.assertTrue((child / "src/two.txt").is_file())
         self.assertFalse((self.repo / "src/two.txt").exists())
+        self.approve_delivery(engine)
         merged = engine.merge_main(child, "feat/delivery", landed["landed_oid"], cleanup=True)
         self.assertEqual(merged["main_before"], self.base)
         self.assertEqual(merged["main_after"], landed["landed_oid"])

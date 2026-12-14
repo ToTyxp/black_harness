@@ -70,6 +70,31 @@ class OccCoordinatorExam(OccTestBase):
         self.assertEqual(self.configure("leaf", child).coordinator, "codex")
         self.assertEqual(self.configure(reset=True).coordinator, "codex")
 
+    def test_agy_requires_registered_aligned_fresh_review_without_codex_confirmation(self):
+        command = _git.git
+        command(self.repo, "branch", "feat/delivery", self.base)
+        with self.assertRaises(BbxError) as absent:
+            self.engine.merge_main(self.repo, "delivery", self.base)
+        self.assertEqual(absent.exception.code, "CHILD_WORKTREE_REQUIRED")
+        self.configure()
+        tip = self.change()
+        for outcome in (None, {"verdict": "ISSUES_FOUND"}, {"aligned": False}, {"frozen": False}):
+            if outcome:
+                self.review(**outcome)
+            with self.assertRaises(BbxError) as denied:
+                self.engine.merge_main(self.repo, "delivery", tip)
+            self.assertEqual(denied.exception.code, "DELIVERY_REVIEW_REQUIRED")
+        self.review()
+        child = self.engine.resolve_child_worktree(self.repo, "delivery").child_wt
+        command(child, "commit", "--allow-empty", "-m", "Advance")
+        tip = _git.head(child)
+        with self.assertRaises(BbxError) as stale:
+            self.engine.merge_main(self.repo, "delivery", tip)
+        self.assertEqual(stale.exception.code, "DELIVERY_REVIEW_REQUIRED")
+        self.review()
+        self.engine.merge_main(self.repo, "delivery", tip)
+        self.assertEqual(_git.head(self.repo), tip)
+
     def test_only_reviewed_clean_tip_can_ask_and_approval_is_literal(self):
         branch = self.configure(coordinator="codex")
         tip = self.change()

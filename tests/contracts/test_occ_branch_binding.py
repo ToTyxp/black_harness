@@ -136,6 +136,7 @@ class OccBranchBindingExam(OccTestBase):
     def test_repository_status_ranks_live_runs_before_newer_stale_runs(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         stale = self.init(engine, "old", run_id="old")
+        self.approve_delivery(engine)
         engine.merge_main(self.repo, "delivery", self.base, cleanup=True)
         live = self.init(engine, "new", run_id="new")
         self.assertNotEqual(stale["instance_id"], live["instance_id"])

@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _delivery, _git
+from boxes.worktree_occ import _delivery, _git, _review
 from boxes.worktree_occ._state import write_json
 from contracts.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
@@ -125,14 +125,14 @@ class OccBranchReviewArchiveExam(OccTestBase):
         head, main = _git.head(child), _git.head(self.repo)
         expected = command(child, "diff", "--shortstat", f"{main}...{head}").stdout.strip()
         self.assertNotEqual(expected, command(child, "diff", "--shortstat", main, head).stdout.strip())
-        sandbox_at = _delivery.cow_sandbox_at
+        sandbox_at = _review.cow_sandbox_at
 
         def advance_after_pin(repo, pinned_head, pinned_main, *, base_ref):
             command(child, "commit", "--allow-empty", "-m", "Move child again")
             command(self.repo, "commit", "--allow-empty", "-m", "Move main again")
             return sandbox_at(repo, pinned_head, pinned_main, base_ref=base_ref)
 
-        with (patch.object(_delivery, "cow_sandbox_at", side_effect=advance_after_pin),
+        with (patch.object(_review, "cow_sandbox_at", side_effect=advance_after_pin),
               engine.open_branch_review(self.repo, "delivery") as review):
             self.assertEqual((review.head_sha, review.main_base_sha), (head, main))
             self.assertEqual((_git.head(review.sandbox_cwd), _git.ref_oid(review.sandbox_cwd, _git.MAIN_REF)),
@@ -208,9 +208,9 @@ class OccBranchReviewArchiveExam(OccTestBase):
         instance = engine.branch_configure(self.repo, "delivery", BranchContract(goal="Review"))
         report = {"verdict": "PASS", "intent_aligned": True}
         with (engine.open_branch_review(self.repo, "delivery") as review,
-              patch.object(_delivery.tempfile, "gettempdir", return_value=str(self.root))):
+              patch.object(_review.tempfile, "gettempdir", return_value=str(self.root))):
             archive = self.root / "bbx-reviews" / instance.instance_id / "r1.json"
-            with (patch.object(_delivery, "save_branch_snapshot", side_effect=OSError("snapshot write failed")),
+            with (patch.object(_review, "save_branch_snapshot", side_effect=OSError("snapshot write failed")),
                   self.assertRaisesRegex(OSError, "snapshot write failed")):
                 engine.commit_branch_review(self.repo, review, report)
             self.assertEqual(list(archive.parent.iterdir()), [])

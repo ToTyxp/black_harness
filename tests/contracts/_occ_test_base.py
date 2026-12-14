@@ -12,6 +12,7 @@ from unittest.mock import patch
 from boxes.worktree_occ import _git, _verify
 from boxes.worktree_occ.hooks.rules import body_lines
 from contracts.runner_contract import TurnResult
+from contracts.worktree_contract import BranchContract
 
 
 DEFAULT_VERIFY_CMD = "test -f base.txt"
@@ -80,6 +81,16 @@ class OccTestBase(unittest.TestCase):
     @property
     def repo_state(self):
         return _git.repository(self.repo)[1]
+
+    def approve_delivery(self, engine, branch="delivery"):
+        snapshot = engine.active_branch(self.repo, branch)
+        if not snapshot.contract.gate:
+            engine.branch_configure(self.repo, branch, BranchContract(
+                goal="Deliver", gate=DEFAULT_VERIFY_CMD, agy_session_dir=str(self.root),
+            ))
+        with engine.open_branch_review(self.repo, branch) as review:
+            return engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
+                                               frozen_objective_reviewed=True, agy_session_dir=str(self.root))
 
     def run_and_stage(self, engine, sid, *, run_id="batch"):
         result = engine.run_slice(self.repo, run_id, sid, auto_stage=True)
