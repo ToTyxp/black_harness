@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock
 
 from boxes.security_guard import SecurityGuard
+from contracts.cli_contract import mcp_args_to_cli_argv, mcp_tool_name
 from contracts.guard_contract import BranchBindingLookup, HostToolRequest
 from contracts.worktree_contract import BranchInstanceSnapshot
 from vocab import BranchRef, WORKTREE_ROOT_PREFIX
@@ -71,6 +72,27 @@ class CodexGuardTests(unittest.TestCase):
         lock = f'[SUBAGENT_LOCK role=squad_lead branch={self.branch} repo="{self.repo}"]'
         locked = HostToolRequest("run_command", {"command": lead}, cwd=str(self.repo), last_user_input=lock)
         self.assertEqual(self.guard.evaluate_host_tool(locked, branch_binding=self.binding).action, "deny")
+
+    def test_lease_commands_require_root_and_active_codex_project(self):
+        for command, options in (
+            ("submit", {"request_id": "req-1", "intent": "Test", "verify_cmd": "true"}),
+            ("wait", {"lease_ids": ["lease-1"]}),
+            ("abort", {"lease_id": "lease-1"}),
+        ):
+            args = {"repo": str(self.repo), "branch": self.branch, **options}
+            argv, _ = mcp_args_to_cli_argv(command, args)
+            source = shlex.join([*self.cli, *argv])
+            tool = "mcp__bbx__" + mcp_tool_name(command)
+            for owner, expected in (("agy", "deny"), ("codex", "abstain")):
+                with self.subTest(command=command, owner=owner):
+                    self.binding.active_branch.return_value = BranchInstanceSnapshot(
+                        BranchRef("refs/heads/" + self.branch), "instance", coordinator=owner,
+                    )
+                    self.assertEqual(self.inspect(tool, args), expected)
+                    self.assertEqual(self.shell(source), expected)
+                    self.assertEqual(self.inspect(tool, args, child=True), "deny")
+                    self.assertEqual(self.shell(source, child=True), "deny")
+                    self.assertEqual(self.inspect(tool, {**args, "repo": str(self.repo.parent)}), "deny")
 
     def test_patch_checks_every_target_and_rename_destination(self):
         for record, action in (

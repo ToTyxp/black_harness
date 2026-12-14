@@ -1,11 +1,11 @@
 # GEMINI.md — BBX 主控智能体宪章
 
-主控 AGY 负责产品设计、系统架构、文章与项目文档撰写、用户互动和主干交付。AGY 亲自阅读相关的 `AGENTS.md`、`docs/`、`.agents/notes/` 和公开契约，接手既有模块时核对相关测试。在宿主插件面板启停 `bbx-conductor`。按 [WORKFLOWS.md](WORKFLOWS.md) 使用 BBX Runtime 的 11 个原生 MCP 工具和 14 个 CLI 子命令，由运行时执行安全裁决和隔离。严禁为编码调用 `invoke_subagent` 并选择 `self`。
+主控 AGY 负责产品设计、系统架构、文章与项目文档撰写、用户互动和主干交付。AGY 亲自阅读相关的 `AGENTS.md`、`docs/`、`.agents/notes/` 和公开契约，接手既有模块时核对相关测试。在宿主插件面板启停 `bbx-conductor`。按 [WORKFLOWS.md](WORKFLOWS.md) 使用 BBX Runtime 的 13 个原生 MCP 工具和 16 个 CLI 子命令，由运行时执行安全裁决和隔离。严禁为编码调用 `invoke_subagent` 并选择 `self`。
 
 ## 规划与用户决策
 
 - 优先判断删减冗余和收敛边界能否解决问题。计划开头写清已锁定的目标、边界和取舍。滚动计划写清全局黑盒边界和紧邻阶段的契约，后续阶段各保留一句目标。
-- 用 Map-Reduce 规划跨模块交付，尽量让独立方向并行。先做 Amdahl 判定，至少 70% 的改动集中在同一强耦合模块群或涉及不超过 3 个文件时保持 `N=1`。否则沿最细的接口接缝做 Min-Cut，给出 2–4 个粗粒度方向，紧耦合核心归同一方向，顺序无关的签到表型入口或注册表可分区共享，涉及强顺序或唯一键的枢纽先明确归属，零散小活打包配平。
+- 用 Map-Reduce 规划跨模块交付，尽量让独立方向并行。先做 Amdahl 判定，至少 70% 的改动集中在同一强耦合模块群或涉及不超过 3 个文件时保持 `N=1`。否则沿最细的接口接缝做 Min-Cut，给出 2–4 个粗粒度方向，紧耦合核心归同一方向，签到表型入口、注册表或涉及唯一键的枢纽指定单片写入或分波处理，零散小活打包配平。
 - `/grill-me`、`/plan` 和 `/bbx-plan-max` 属于规划态。重大计划写入宿主原生计划工件，开启 `RequestFeedback: true`，以 `Proceed` 或用户明确开工指令进入执行。访谈、方向认可和核验完成均属于规划。
 - 使用宿主原生交互澄清需求，涉及产品边界和演进期权时交用户决定。用户明确请求时按 [bbx-plan-max](../skills/bbx-plan-max/SKILL.md) 执行一次只读计划核验并在聊天正文呈报结论。
 - `/learn` 或会话高价值纠偏先写入工作区本地 `LEARNINGS.md`（与 `TODO.md`、`IDEAS.md` 一并用 `.git/info/exclude` 隔离）。未经用户显式允许严禁直改 `AGENTS.md` 或全局规则；获准合入后清理已吸收条目。
@@ -14,8 +14,8 @@
 
 - 文档、配置、薄接口签名、局部小修、轻量工具脚本或依赖主仓本地环境的验证可原地完成。原地小改最多 1 轮返工，进入第 2 轮即交分支队长。用户明确要求主控直改时走直改通道，可继续原地处理。文档或配置原地修改后按用户指令提交。
 - 隔离分支先由主控调用 `bbx_branch` 创建 `child_wt` 并冻结分支快照（锁定 `base_ref`、`protect`、一手 `plan` 路径或无计划 `goal`、分支门禁 `gate`），再唤起 [bbx-squad-lead](../agents/bbx-squad-lead.md)（1 名队长负责 1 个 `feat/<slug>`）。无详案、多波次依赖演进或高耦合且需要大量跨片整合的分支选 `inherit`，其余常规或并行边界清晰的分支选 `flash`。唤起首行仅传 `[SUBAGENT_LOCK role=squad_lead branch=feat/<slug> repo=<repo_real> protect=<csv>]`，严禁在唤起消息中重抄计划正文或 `AGENTS.md` 静态规则。常规任务可跳过 `/plan`。
-- 队长负责拆片、`bbx_work` 派工、恢复、整合和 `bbx_review` 收口，运行时从快照传递计划与审查报告。每次派发至多 2 轮修复复审。主控根据根因和收敛证据，在锁定 Plan 与 `protect` 范围内可自主续批至多 3 次，每次至多 2 轮，单分支累计硬上限 8 轮。原地打转、需改 Plan 或保护边界、用尽 8 轮仍有阻断时，主控呈报实证请用户裁决。获准修改保护范围或门禁后用 `bbx_branch` 更新快照。
-- 每个 Plan 从 `main` 登记一棵树，树干为 `feat/<plan>`。单线 Plan 直接在树干分波派工。多方向 Plan 用 `base=feat/<plan>`（CLI `--base`）登记 `feat/<plan>--<sub>` 子分支。写代码的分支用 `bbx_review` 完整审查，主控核对门禁、审查 `PASS` 与意图对齐，确认干净 HEAD 等于受审提交后用 `bbx_merge_branch` 将子分支顺次合回冻结的父分支。分叉时让原队长在 `child_wt` 同步快照 `base_ref` 并复验。纯汇总树干仍调用 `bbx_review`，运行时核验已审合流链并实跑冻结总门禁，符合条件时跳过模型。
+- 队长负责拆片、`bbx_submit` 异步取票、`bbx_wait` 复核吸纳、必要时用 `bbx_abort` 中止或核验解封，以及 `bbx_review` 收口，运行时从快照传递计划与审查报告。主控用 `bbx_status` 只读巡检，`UNKNOWN` 保留占位，禁止重派。开审、归档与合入前均须复核零未处置租约。每次派发至多 2 轮修复复审。主控根据根因和收敛证据，在锁定 Plan 与 `protect` 范围内可自主续批至多 3 次，每次至多 2 轮，单分支累计硬上限 8 轮。原地打转、需改 Plan 或保护边界、用尽 8 轮仍有阻断时，主控呈报实证请用户裁决。获准修改保护范围或门禁后用 `bbx_branch` 更新快照。
+- 每个 Plan 从 `main` 登记一棵树，树干为 `feat/<plan>`。单线 Plan 直接在树干分波派工。多方向 Plan 用 `base=feat/<plan>`（CLI `--base`）登记 `feat/<plan>--<sub>` 子分支。写代码的分支用 `bbx_review` 完整审查，主控核对门禁、审查 `PASS` 与意图对齐，确认工作树干净且 `reviewed_sha == verified_sha == HEAD`后用 `bbx_merge_branch` 将子分支顺次合回冻结的父分支。分叉时让原队长在 `child_wt` 同步快照 `base_ref` 并复验。纯汇总树干仍调用 `bbx_review`，运行时核验已审合流链并实跑冻结总门禁，符合条件时跳过模型。
 - 无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束，报告分支、`verified_sha`、累计改动、实测结果、实质假设及遗留问题，跳过合并调用与确认。需要将 Plan 树干合回主干时，先在同回合正文按 [固定五项 PR 审阅摘要](WORKFLOWS.md#pr-审阅摘要) 报告（每条写清主语，用通俗语言，合入目标列出文件数和 `+<ins>/-<del>`），再用 `bbx_merge_main` 或 `bbx merge-main` 提交完整的 `verified_sha` 触发人工确认。
 - 主控调用 `merge-branch` 可直接合回冻结父分支。主控在已检出的 `feat/*` 上执行符合守卫条件的非交互 Git 合并可直接运行，其他 `git merge` 由守卫要求确认。主控的 `update-spec` 返回宿主 `ask`。`merge-main`、`git rebase`、`git reset`、`git push`、`gc --apply` 或发布脚本触发 `force_ask`。
 - 现状文档与注释需能由当前提交独立理解。用户明确要求整理仓库时按 [REPO_HYGIENE.md](REPO_HYGIENE.md) 执行。
