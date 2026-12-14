@@ -34,6 +34,24 @@ from tests.contracts._occ_test_base import OccTestBase, command
 
 
 class OfflineRunnerTests(unittest.TestCase):
+    def test_role_models_stay_independent_when_review_delegates_to_codex(self) -> None:
+        models = {"review": None, "exec": "exec-model", "worker": "worker-model"}
+        defaults = {role: replace(resolve_role_turn_policy(role), model=model)
+                    for role, model in models.items()}
+        with patch("contracts.model_policy.get_role_policy", side_effect=defaults.__getitem__):
+            for role, sandbox in (("review", "cow"), ("exec", "cow"), ("worker", "worktree")):
+                with self.subTest(role=role):
+                    req = TurnRequest(".", ".", "Example", role=role, sandbox=sandbox)
+                    turn = _request(req)
+                    self.assertEqual(turn["model"], models[role])
+                    self.assertEqual(turn["effort"], defaults[role].effort)
+                    self.assertEqual(_request(replace(req, model="explicit"))["model"], "explicit")
+
+    def test_worktree_requires_worker_policy(self) -> None:
+        for role in ("exec", "review"):
+            with self.subTest(role=role), self.assertRaises(ValueError):
+                _request(TurnRequest(".", ".", "Example", sandbox="worktree", role=role))
+
     def test_timeout_salvage_requires_explicit_confirmation(self) -> None:
         request = TurnRequest(".", ".", "Example")
         response = {"status": 124, "reason": "turn_timeout"}
@@ -431,7 +449,7 @@ class RunnerPoolTests(LiveRunnerTestBase):
         self.assertEqual(live.cache_hit_rate, 0.75)
         self.assertGreater(live.recent_tok_per_sec, 0)
 
-        custom = replace(self.request, sandbox="worktree", prompt="Custom turn", model="example-model",
+        custom = replace(self.request, sandbox="worktree", role="worker", prompt="Custom turn", model="example-model",
                          effort=resolve_role_turn_policy("worker").allowed_efforts[-1],
                          instructions="Follow the custom instructions.", output_schema=CUSTOM_SCHEMA)
         written = runner.run_turn(custom)
@@ -596,7 +614,7 @@ class RunnerRotationTests(LiveRunnerTestBase):
             ),
             encoding="utf-8",
         )
-        worker_req = replace(self.request, sandbox="worktree", prompt="Default worker effort", effort=None)
+        worker_req = replace(self.request, sandbox="worktree", role="worker", prompt="Default worker effort")
         result = self.runner.run_turn(worker_req)
         self.assertTrue(result.ok, result)
         self.assertEqual(result.metrics["effort"], worker.effort)

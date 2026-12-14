@@ -261,13 +261,15 @@ class CodexRunner:
 def _request(req: TurnRequest) -> dict:
     if req.sandbox not in ("readonly", "cow", "worktree"):
         raise ValueError("Unsupported Codex sandbox")
+    if (req.role == "worker") != (req.sandbox == "worktree"):
+        raise ValueError("Only worker turns use the worktree sandbox")
     if req.session_id is not None and (not isinstance(req.session_id, str) or not req.session_id):
         raise ValueError("Invalid Codex session ID")
     model = req.model
     if req.budget and model is None:
         model = req.budget.frozen_model
     policy = resolve_role_turn_policy(
-        "worker" if req.sandbox == "worktree" else "exec",
+        req.role,
         model=model, effort=req.effort, service_tier=req.service_tier,
     )
     timeout = req.timeout_sec

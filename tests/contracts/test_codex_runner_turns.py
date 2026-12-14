@@ -18,7 +18,7 @@ class RunnerTurnTests(LiveRunnerTestBase):
     subprocess_app_server = False
 
     def test_worker_deliverables(self) -> None:
-        req = replace(self.request, sandbox="worktree", output_schema=WORKER_RECEIPT_SCHEMA)
+        req = replace(self.request, sandbox="worktree", role="worker", output_schema=WORKER_RECEIPT_SCHEMA)
         result = self.runner.run_turn(req)
         self.assertTrue(result.ok, result)
         self.assertEqual(result.deliverables, (DeliverableItem("new", "rename", "old"),))
@@ -47,7 +47,7 @@ class RunnerTurnTests(LiveRunnerTestBase):
     def test_budget_blocks_drift_and_overrides_before_start(self) -> None:
         levels = resolve_role_turn_policy("worker").allowed_efforts
         budget = BudgetEnvelope(frozen_model="fixed", max_effort=levels[0], attempt_id="first")
-        req = replace(self.request, sandbox="worktree", model="fixed", effort=levels[0], budget=budget)
+        req = replace(self.request, sandbox="worktree", role="worker", model="fixed", effort=levels[0], budget=budget)
         invalid_requests = [
             replace(req, model="other"),
             replace(req, budget=replace(budget, deadline_ts=1)),
@@ -75,7 +75,8 @@ class RunnerTurnTests(LiveRunnerTestBase):
                 reserve = Mock(side_effect=grant) if isinstance(grant, Exception) else Mock(return_value=grant)
                 budget = BudgetEnvelope(frozen_model=model, max_attempts=limit, attempt_id="a")
                 result = self.runner.run_turn(replace(
-                    self.request, sandbox="worktree", model=model, prompt=prompt, budget=budget, reserve_attempt=reserve,
+                    self.request, sandbox="worktree", role="worker", model=model, prompt=prompt,
+                    budget=budget, reserve_attempt=reserve,
                 ))
                 self.assertEqual(result.started_attempt_ids, ids, result)
                 self.assertEqual(result.reason, "" if starts == 2 else "budget_rejected")
@@ -97,7 +98,8 @@ class RunnerTurnTests(LiveRunnerTestBase):
     def test_multi_agent_toggle_is_forwarded_for_each_sandbox(self) -> None:
         for sandbox, enabled in (("readonly", True), ("readonly", False), ("cow", True), ("cow", False), ("worktree", True)):
             with self.subTest(sandbox=sandbox, enabled=enabled):
-                result = self.runner.run_turn(replace(self.request, sandbox=sandbox, multi_agent=enabled))
+                role = "worker" if sandbox == "worktree" else "exec"
+                result = self.runner.run_turn(replace(self.request, sandbox=sandbox, role=role, multi_agent=enabled))
                 self.assertTrue(result.ok, result)
         self.assertEqual([entry["config"]["features"] for entry in self.log("thread/start")],
                          [{"multi_agent": enabled} for enabled in (True, False, True, False, False)])

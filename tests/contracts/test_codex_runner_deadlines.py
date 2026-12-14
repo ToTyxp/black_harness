@@ -23,7 +23,7 @@ class RunnerDeadlineTests(LiveRunnerTestBase):
         for cwd, prompt, timeout in cases:
             with self.subTest(cwd=cwd, prompt=prompt):
                 result = self.runner.run_turn(replace(
-                    self.request, cwd=str(cwd), prompt=prompt, timeout_sec=timeout, sandbox="worktree",
+                    self.request, cwd=str(cwd), prompt=prompt, timeout_sec=timeout, sandbox="worktree", role="worker",
                     budget=BudgetEnvelope(frozen_model="fixed", attempt_id=prompt),
                 ))
                 self.assertEqual(result.started_attempt_ids, () if cwd.name == "stall-open" else (prompt,))

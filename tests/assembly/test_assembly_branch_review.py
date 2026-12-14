@@ -51,6 +51,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
             denied = self._local_bbx(rt, *args, "--model", " ", expected_code=2)
         self.assertEqual(denied["code"], "INVALID_ARGUMENTS")
         requests = [call.args[0] for call in run.call_args_list]
+        self.assertEqual([req.role for req in requests], ["exec", "exec"])
         self.assertEqual([(r.model, r.effort) for r in requests], [(None, None), ("custom", "max")])
 
     def test_worker_and_review_envelopes_reference_each_primary_source_once(self):
@@ -79,6 +80,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
             self.assertNotIn(objective, request.prompt)
             cwd = Path(request.cwd)
             if request.sandbox == "worktree":
+                self.assertEqual(request.role, "worker")
                 self.assertNotIn("gate", envelope)
                 self.assertEqual(request.output_schema, WORKER_RECEIPT_SCHEMA)
                 self.assertEqual(envelope["verify_cmd"], gate)
@@ -88,6 +90,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
                 (cwd / "feature.txt").write_text("verified\n", encoding="utf-8")
                 return complete(request, "feature.txt")
 
+            self.assertEqual(request.role, "review")
             self.assertEqual(request.sandbox, "cow")
             self.assertEqual(request.effort, "high")
             self.assertNotEqual(cwd, Path(request.repo))

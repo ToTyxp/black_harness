@@ -397,7 +397,7 @@ class SliceRounds:
             wt = jj.inspect_worker(state, run, item, self.fence)
             request = TurnRequest(
                 cwd=str(wt), repo=str(repo), prompt=_prompt(run, item, attempt, attempt["note"], attempt["findings"]),
-                sandbox="worktree", model=budget.frozen_model, effort=attempt["effort"],
+                sandbox="worktree", role="worker", model=budget.frozen_model, effort=attempt["effort"],
                 instructions=WORKER_HARNESS_INSTRUCTIONS, output_schema=WORKER_RECEIPT_SCHEMA,
                 session_id=attempt["session_id"], budget=budget, timeout_sec=DEFAULT_TURN_TIMEOUT_SEC,
                 reserve_attempt=quota.reserve_attempt, confirm_start=quota.confirm_start,

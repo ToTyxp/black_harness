@@ -172,6 +172,7 @@ class TurnRequest:
     repo: str
     prompt: str
     sandbox: SandboxMode = "readonly"
+    role: Literal["exec", "review", "worker"] = field(default="exec", kw_only=True)
     model: Optional[str] = None
     effort: Optional[str] = None
     instructions: Optional[str] = None

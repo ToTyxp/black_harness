@@ -482,7 +482,7 @@ def _handle_review(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
         if not isinstance(schema, Mapping):
             raise BbxError("review", "INVALID_SCHEMA", "The bundled review schema must contain a JSON object.")
         turn = rt.runner.run_turn(TurnRequest(
-            cwd=str(review.sandbox_cwd), repo=str(review.child_wt),
+            cwd=str(review.sandbox_cwd), repo=str(review.child_wt), role="review",
             prompt=json.dumps(prompt, ensure_ascii=False, indent=2), sandbox="cow", model=policy.model,
             effort=policy.effort, multi_agent=args.multi_agent,
             instructions=_prepend_agy_session_guidance(instructions, session), output_schema=schema,
@@ -686,6 +686,7 @@ def _handle_exec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
                 repo=str(args.repo),
                 prompt=prompt_text,
                 sandbox=sandbox_mode,
+                role="exec",
                 model=policy.model,
                 effort=policy.effort,
                 instructions=instructions_text,
