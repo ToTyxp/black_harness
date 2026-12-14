@@ -407,10 +407,12 @@ class SliceRounds:
             note, findings, max_attempts=1, fresh_session=False, rebase_target=False, work_retry=False):
         if type(max_attempts) is not int or max_attempts < 1:
             raise BbxError("run", "INVALID_MAX_ATTEMPTS", "Expected a positive integer")
-        try:
-            explicit_effort = validate_worker_effort(effort)
-        except ValueError as exc:
-            raise BbxError("run", "INVALID_EFFORT", str(exc)) from exc
+        explicit_effort = None
+        if not reverify:
+            try:
+                explicit_effort = validate_worker_effort(effort)
+            except ValueError as exc:
+                raise BbxError("run", "INVALID_EFFORT", str(exc)) from exc
         with state.slice_lock(run_id, sid):
             with state.run_lock(run_id):
                 item = item_for(state.run(run_id), sid)
@@ -422,6 +424,11 @@ class SliceRounds:
                             raise BbxError("round", "ROUND_CONFLICT", f"Pending stage does not match r{number}")
                     staged = self._stage(repo, state, run_id, sid)
                     return {**attempt, **staged, "resumed_pending_stage": True}
+                if not reverify:
+                    try:
+                        resolve_worker_effort(explicit_effort, item["spec"].get("effort"))
+                    except ValueError as exc:
+                        raise BbxError("run", "INVALID_EFFORT", str(exc)) from exc
             if rebase_target:
                 rebase_note = self._rebase(repo, state, run_id, sid, expect_round, continuation)
                 note = "\n".join(filter(None, (note, rebase_note)))
@@ -431,10 +438,7 @@ class SliceRounds:
             attempt["note"] = note
             resume = resume or "findings" in attempt
             attempt.setdefault("findings", findings)
-            try:
-                effective_effort = resolve_worker_effort(explicit_effort, attempt["spec"].get("effort"))
-            except ValueError as exc:
-                raise BbxError("run", "INVALID_EFFORT", str(exc)) from exc
+            effective_effort = None if reverify else resolve_worker_effort(explicit_effort, attempt["spec"].get("effort"))
             result = self._run_attempt(repo, state, run, item, attempt, model, effective_effort, reverify, resume)
             timed_out = _turn_timed_out(result["turn"]["exit_code"], result["reason"])
             if timed_out:

@@ -288,6 +288,38 @@ class WorktreeOccExam(OccTestBase):
                 engine.run_slice(self.repo, "batch", "cap", effort=bad)
             self.assertEqual((caught.exception.phase, caught.exception.code), ("run", "INVALID_EFFORT"))
 
+    def test_legacy_persisted_xhigh_spec_fails_cleanly_before_start_and_allows_reverify(self):
+        def worker(request):
+            if parsed_prompt(request)["round_id"] == "r1":
+                self.commit(request)
+            return complete()
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "legacy")
+        first = engine.run_slice(self.repo, "batch", "legacy")
+        self.assertTrue(first["ok"], first)
+        # Simulate a legacy persisted run spec containing retired worker effort "xhigh".
+        _, state = _git.repository(self.repo)
+        persisted = state.run("batch")
+        persisted["slices"]["legacy"]["spec"]["effort"] = "xhigh"
+        state.save_run(persisted)
+
+        # Running a new worker turn fails before creating a started round (no ROUND_INTERRUPTED).
+        with self.assertRaises(BbxError) as caught:
+            engine.run_slice(self.repo, "batch", "legacy")
+        self.assertEqual((caught.exception.phase, caught.exception.code), ("run", "INVALID_EFFORT"))
+        self.assertEqual(len(state.run("batch")["slices"]["legacy"]["rounds"]), 1)
+
+        # Reverify skips worker effort resolution and succeeds on the legacy slice.
+        reverified = engine.reverify_slice(self.repo, "batch", "legacy", auto_stage=False)
+        self.assertTrue(reverified["ok"], reverified)
+
+        # After clearing/updating effort, normal slice execution continues cleanly.
+        engine.update_spec(self.repo, "batch", "legacy", patch={"effort": ""})
+        resumed = engine.run_slice(self.repo, "batch", "legacy", findings="Recheck", auto_stage=True)
+        self.assertTrue(resumed["ok"], resumed)
+        self.assertTrue(resumed["staged"])
+
     def test_interrupted_round_can_continue_committed_progress(self):
         head = None
 
