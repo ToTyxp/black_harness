@@ -37,7 +37,7 @@ from contracts.runner_contract import (
     VALID_REASONING_EFFORTS, WORKER_REASONING_EFFORTS, escalate_effort, resolve_worker_effort,
 )
 from contracts.worktree_contract import (
-    DEFAULT_BATCH_MAX_ATTEMPTS, VERIFY_TIMEOUT_SEC, BranchContract, BranchInstanceSnapshot,
+    DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC, BranchContract, BranchInstanceSnapshot,
     BranchReviewRecord, BranchReviewSnapshot, MergedChildRecord, SliceSpec, WorktreeOccPort,
 )
 from scripts.checks import check_mcp_schemas
@@ -259,10 +259,10 @@ class CliContractTests(unittest.TestCase):
                     self.assertIn(error, validate_bbx_decoded_options("update-spec", {"--patch": payload}))
 
     def test_worktree_port_defaults(self):
-        arguments = signature(WorktreeOccPort.work).bind(None, Path("/repo"), branch="feat/test", goal="Implement",
-                                                        slices=[{"slice_id": "s1"}])
+        arguments = signature(WorktreeOccPort.submit).bind(None, Path("/repo"), branch="feat/test", request_id="req-1",
+                                                          slices=[{"slice_id": "s1"}])
         arguments.apply_defaults()
-        self.assertEqual(arguments.arguments["max_attempts"], 2)
+        self.assertIsNone(arguments.arguments["max_attempts"])
         self.assertIsNone(arguments.arguments["agy_session_dir"])
         self.assertIsNone(SliceSpec("Implement", "pytest").agy_session_dir)
 
@@ -315,16 +315,12 @@ class CliContractTests(unittest.TestCase):
 
 class McpContractTests(unittest.TestCase):
     def test_bridge_budget_fits_one_serial_round(self):
-        # Review runs a gate then a model turn. A work round runs a model
-        # turn then verification. Both use the same serial budget.
+        # Review runs a gate and a model turn. Wait reserves time for merged-tree verification.
         self.assertGreater(VERIFY_TIMEOUT_SEC, 0)
         self.assertGreater(DEFAULT_TURN_TIMEOUT_SEC, 0)
-        round_budget = DEFAULT_TURN_TIMEOUT_SEC + VERIFY_TIMEOUT_SEC
-        self.assertLess(round_budget, MCP_CALL_TIMEOUT_SEC)
-
-        # A failed verification can trigger another turn and verification.
-        # MCP_CALL_TIMEOUT_SEC caps the entire call, including work retries.
-        self.assertGreater(DEFAULT_BATCH_MAX_ATTEMPTS * round_budget, MCP_CALL_TIMEOUT_SEC)
+        self.assertGreater(DEFAULT_WAIT_TIMEOUT_SEC, 0)
+        self.assertLess(DEFAULT_TURN_TIMEOUT_SEC + VERIFY_TIMEOUT_SEC, MCP_CALL_TIMEOUT_SEC)
+        self.assertLess(DEFAULT_WAIT_TIMEOUT_SEC + VERIFY_TIMEOUT_SEC, MCP_CALL_TIMEOUT_SEC)
 
     def test_host_budget_leaves_bridge_shutdown_headroom(self):
         host_headroom = MCP_HOST_TIMEOUT_SEC - MCP_CALL_TIMEOUT_SEC
@@ -377,6 +373,9 @@ class McpContractTests(unittest.TestCase):
         for name in ("allow", "protect", "context_refs", "read_pins"):
             self.assertEqual({k: v for k, v in submit[name].items() if k != "description"}, string_array)
 
+        description = submit["slices"]["description"]
+        self.assertIn("exclusive write lease (X)", description)
+        self.assertIn("disjoint write scopes", description)
         slice_item = submit["slices"]["items"]
         self.assertEqual(submit["slices"]["type"], "array")
         self.assertEqual(slice_item["type"], "object")

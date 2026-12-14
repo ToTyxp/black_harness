@@ -109,7 +109,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         contract.chmod(0o444)
         validate_release_snapshot(historical, rollback=True)
 
-        # The pinned work exits on the second scan. A run enters during the pointer swap.
+        # The pinned review exits on the second scan. A run enters during the pointer swap.
         current = self.releases_dir / "current"
         scans = self.tmp / "scans"
         ps = self.tmp / "ps"
@@ -119,7 +119,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             f'if [ "$current" = "{target}" ]; then\n'
             '  echo "103 python3 -B $BBX_RUNTIME_BIN run private-args"\n'
             f'elif [ ! -s "{scans}" ]; then\n'
-            '  echo "101 python3 -B $BBX_RUNTIME_BIN work private-args"\n'
+            '  echo "101 python3 -B $BBX_RUNTIME_BIN review private-args"\n'
             'else\n'
             '  echo "102 python3 -B $BBX_RUNTIME_BIN status"\n'
             'fi\n'
@@ -247,16 +247,21 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             "--gate", "test -f mod_a/hello.py && test -f mod_b/world.py",
         )
         self.assertEqual(code, 0, registered)
-        code, work = self._run_bbx(
-            "work", str(repo), "--branch", branch,
+        code, submitted = self._run_bbx(
+            "submit", "--request-id", "parallel", str(repo), "--branch", branch,
             "--slices", "-", "--protect", '["README.md", "README.md"]',
             stdin=json.dumps(slices, ensure_ascii=False),
         )
-        self.assertEqual(code, 0, work.get("failed_slices") or work.get("error"))
-        run_id = work["run_id"]
-        self.assertTrue(all(result["staged"] for result in work["results"]))
+        self.assertEqual(code, 0, submitted)
+        run_id = submitted["run_id"]
+        self.assertEqual({ticket["slice_id"] for ticket in submitted["tickets"]}, {"s1-mod-a", "s2-mod-b"})
+        for ticket in submitted["tickets"]:
+            code, waited = self._run_bbx("wait", str(repo), "--branch", branch, "--timeout-sec", "30",
+                                         "--lease-ids", ticket["lease_id"])
+            self.assertEqual(code, 0, waited)
+            self.assertEqual((waited["lease_id"], waited["state"]), (ticket["lease_id"], "ABSORBED"))
         self.assertEqual(len(list(barrier_dir.glob("entered-*"))), 2)
-        verified_sha = work["head_sha"]
+        verified_sha = waited["landed_oid"]
         _, init_res = self._run_bbx("status", str(repo), run_id)
         self.assertNotEqual(verified_sha, init_sha)
 
@@ -270,7 +275,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             "scope": {"allowed": ["mod_a/**"], "protected": ["README.md"]},
         }])
         lock_msg = f"[SUBAGENT_LOCK role=squad_lead branch={branch} repo={repo} protect=README.md]"
-        child = Path(work["child_wt"])
+        child = Path(registered["child_wt"])
         reverify_args = {"repo": str(repo), "run_id": run_id, "slice_id": "s1-mod-a"}
         for cwd, tool, args, expected in (
             (repo, "bbx_reverify", reverify_args, "allow"),

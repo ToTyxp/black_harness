@@ -38,8 +38,8 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
             return complete(request, "done.txt")
 
         with patch.object(rt.runner, "run_turn", side_effect=worker):
-            work = self._local_bbx(rt, "work", *args, "--verify-cmd", gate)
-        sha = work["head_sha"]
+            waited = self._submit_wait(*args, "--request-id", "initial", "--allow", "done.txt", "--verify-cmd", gate)
+        sha = waited["landed_oid"]
         review_for_merge(self, repo, branch, sha)
         merged = self._local_bbx(rt, "merge-main", str(repo), "probe", sha)
         git(repo, "branch", "feat/another", sha)
@@ -122,25 +122,21 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         )
         self.assertEqual(json.loads(sens_out)["decision"], "deny")
 
-        # Coordinator work is allowed without a decision event.
+        # Coordinator submit and wait are allowed without a decision event.
         before = ledger_rows(self.log_dir)
-        repo = self.tmp / "work-repo"
+        repo = self.tmp / "submit-repo"
         repo.mkdir()
-        _, batch_allow_out = self._local_hook(
-            rt, "PreToolUse",
-            json.dumps({
+        for command, options in (
+            ("submit", ["--request-id", "probe", "--allow", "one.txt", "--intent", "Deliver", "--verify-cmd", "true"]),
+            ("wait", ["--lease-ids", "lease-1", "--timeout-sec", "5"]),
+        ):
+            argv = ["python3", "-B", str(self.bbx_bin), command, str(repo), "--branch", "feat/x", *options]
+            decision = self._pre_tool_decision(rt, {
                 "cwd": str(repo),
                 "lastUserInput": "Proceed",
-                "toolCall": {
-                    "name": "run_command",
-                    "args": {
-                        "commandLine": f"python3 -B {self.bbx_bin} work {repo} --branch feat/x --slices '[]'"
-                    },
-                },
-            }),
-        )
-        self.assertEqual(json.loads(batch_allow_out)["decision"], "allow")
-
+                "toolCall": {"name": "run_command", "args": {"commandLine": join(argv)}},
+            })
+            self.assertEqual(decision["decision"], "allow", decision)
         self.assertEqual(ledger_rows(self.log_dir), before)
 
         verified_sha = "b" * 40

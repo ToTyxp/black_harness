@@ -24,27 +24,31 @@ class AssemblySmokeTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(event["anomaly_type"], "TURN_LOOP_BREAKER")
         self.assertEqual(event["metrics"]["step_count"], 4)
 
-    def test_work_single_intent_and_agy_session(self) -> None:
+    def test_submit_single_intent_and_agy_session(self) -> None:
         repo = self.tmp / "single"
         start = self.init_repo(repo)
         session = self.home / ".gemini/antigravity/brain/Plan_1"
         session.mkdir(parents=True)
         intent = "-SLICE_TARGET=README.md with 'single' and \"double\" quotes\nsecond line"
-        code, work = self._run_bbx(
-            "work", str(repo), "--branch", "feat/readme", f"--intent={intent}",
-            "--verify-cmd", "test -s README.md", "--context-refs", "README.md, AGENTS.md",
+        code, submitted = self._run_bbx(
+            "submit", str(repo), "--request-id", "single", "--allow", "README.md", "--branch", "feat/readme",
+            f"--intent={intent}", "--verify-cmd", "test -s README.md", "--context-refs", "README.md, AGENTS.md",
             "--agy-session", session.name,
         )
-        self.assertEqual(code, 0, work)
-        self.assertEqual(work["base_sha"], start)
-        self.assertEqual(work["changed_files"], ["README.md"])
-        self.assertIn("README.md", work["diff_stat"])
+        self.assertEqual(code, 0, submitted)
+        [ticket] = submitted["tickets"]
+        code, waited = self._run_bbx("wait", str(repo), "--branch", "feat/readme", "--timeout-sec", "30",
+                                     "--lease-ids", ticket["lease_id"])
+        self.assertEqual(code, 0, waited)
+        self.assertEqual(waited["state"], "ABSORBED")
+        changed = git(repo, "diff", "--name-only", start, waited["landed_oid"]).stdout.splitlines()
+        self.assertEqual(changed, ["README.md"])
         self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), start)
-        _, status = self._run_bbx("status", str(repo), work["run_id"], "s1")
+        _, status = self._run_bbx("status", str(repo), submitted["run_id"], "s1")
         run = status["run"]
         spec = run["slices"]["s1"]["spec"]
-        self.assertEqual((run["goal"], spec["intent"]), (intent, intent))
-        self.assertEqual(spec["scope"], {"allowed": ["**"], "protected": []})
+        self.assertEqual((run["base_sha"], spec["intent"]), (start, intent))
+        self.assertEqual(spec["scope"], {"allowed": ["README.md"], "protected": []})
         self.assertEqual(spec["context_refs"], ["README.md", "AGENTS.md"])
         self.assertEqual(spec["agy_session_dir"], str(session))
 

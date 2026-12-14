@@ -217,11 +217,12 @@ def _mcp_option_schema(opt: OptionSpec) -> dict[str, Any]:
     if opt.flag == "--slices":
         return {
             "type": "array",
-            "description": "Omit for single-slice runs. Parallel slices may share order-independent entry points "
-                           "or registries by editing disjoint sections. Shared edits use git merge-tree and "
-                           "deterministic verification of shared paths on the merged tree. Handoff isolates "
-                           "text conflicts and slices whose changes break shared verification. Slices inherit "
-                           "branch snapshot plan/goal, blocking prior_review, protect, and top-level verify_cmd.",
+            "description": "Omit for single-slice runs. Each slice holds an exclusive write lease (X) "
+                           "on its path patterns. Parallel slices require disjoint write scopes, including new "
+                           "files. For edits to different sections of the same file, use bbx_wait to absorb "
+                           "one edit before submitting the next. "
+                           "Slices inherit branch snapshot plan/goal, blocking prior_review, protect, and "
+                           "top-level verify_cmd.",
             "items": {
                 "type": "object",
                 "additionalProperties": False,

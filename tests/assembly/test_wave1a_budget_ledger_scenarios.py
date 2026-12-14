@@ -21,36 +21,45 @@ class BudgetLedgerTests(RuntimeTestBase):
     def setUp(self):
         super().setUp()
         self.enterContext(patch.dict(os.environ, self._env()))
+        self.request_no = 0
         self.repo = self.tmp / "repo"
         self.init_repo(self.repo)
 
-    def branch(self, limit, effort="high"):
-        name = f"feat/budget-{limit}"
+    def branch(self, limit, effort="high", suffix=""):
+        name = f"feat/budget-{limit}{suffix}"
         result = self._local_bbx(
             self.runtime, "branch", str(self.repo), "--branch", name, "--gate", "true", "--goal", "test",
             "--frozen-model", f"fixed-{limit}", "--max-effort", effort, "--max-attempts", str(limit),
             "--max-parallel", "1", "--deadline-ts", "4102444800.5",
         )
         self.assertEqual(result["contract"]["deadline_ts"], 4102444800.5)
-        return ("work", str(self.repo), "--branch", name, "--verify-cmd", "test -f missing.txt")
+        return (str(self.repo), "--branch", name, "--verify-cmd", "test -f missing.txt", "--max-attempts", str(limit))
+
+    def failed_job(self, args, *options):
+        self.request_no += 1
+        return self._submit_wait(*args, "--request-id", f"job-{self.request_no}", "--allow", "result.txt",
+                                 *options, expected_code=1)
 
     def test_rejections_before_dispatch(self):
-        work = self.branch(1)
+        self.branch(1)
+        submit_args = (str(self.repo), "--branch", "feat/budget-1", "--verify-cmd", "true")
         with patch.object(self.runtime.runner, "run_turn") as runner:
             for flag, value in (("--max-attempts", "2"), ("--model", "other"), ("--max-attempts", "0")):
-                self._local_bbx(self.runtime, *work, "--intent", "test", flag, value, expected_code=2)
-            response = _Bridge()._call({"name": "bbx_work", "arguments": []}, Event())
+                self._local_bbx(self.runtime, "submit", *submit_args, "--request-id", "reject",
+                                "--allow", "result.txt", "--intent", "test", flag, value, expected_code=2)
+            response = _Bridge()._call({"name": "bbx_submit", "arguments": []}, Event())
             self.assertTrue(response["isError"])
             runner.assert_not_called()
         self.assertEqual([r["action"] for r in ledger_rows(self.log_dir)],
                          ["budget_rejected", "budget_rejected", "cli_rejected", "cli_rejected"])
 
     def test_batch_init_rejections(self):
-        work = ("work", str(self.repo), "--branch", "feat/invalid", "--verify-cmd", "true")
+        submit_args = ("submit", str(self.repo), "--request-id", "invalid",
+                       "--branch", "feat/invalid", "--verify-cmd", "true")
         item = {"slice_id": "dup", "intent": "test"}
         with patch.object(self.runtime.runner, "run_turn") as runner:
             for slices, code in (([], "INVALID_SLICES"), ([item, item], "DUPLICATE_SLICE")):
-                result = self._local_bbx(self.runtime, *work, "--slices", json.dumps(slices), expected_code=1)
+                result = self._local_bbx(self.runtime, *submit_args, "--slices", json.dumps(slices), expected_code=1)
                 self.assertEqual((result["phase"], result["code"]), ("batch-init", code))
             runner.assert_not_called()
         rows = ledger_rows(self.log_dir)
@@ -59,15 +68,17 @@ class BudgetLedgerTests(RuntimeTestBase):
 
     def test_identifier_rejections_before_dispatch(self):
         repo = str(self.repo)
-        work = ("work", repo, "--verify-cmd", "true", "--intent", "test")
+        submit_args = ("submit", repo, "--request-id", "invalid", "--allow", "result.txt",
+                       "--verify-cmd", "true", "--intent", "test")
         branch = ("branch", repo, "--branch", "feat/test", "--gate", "true", "--goal", "test")
         cases = (
             ((*branch, "--base", "dev"), "child", "BAD_BASE_BRANCH"),
             ((*branch, "--protect", "../outside"), "child", "BAD_BRANCH_CONTRACT"),
             (("merge-main", repo, "feat/test", "invalid"), "merge", "BAD_COMMIT_OID"),
-            ((*work, "--branch", "feat/test", "--run-id", "children"), "status", "BAD_RUN_ID"),
-            ((*work, "--branch", "main"), "child", "MAIN_BRANCH_DENY"),
-            ((*work, "--branch", "feat/test", "--slices", '[{"slice_id":"../x"}]'), "batch-init", "BAD_SLICE_ID"),
+            ((*submit_args, "--branch", "feat/test", "--run-id", "children"), "submit", "BAD_RUN_ID"),
+            ((*submit_args, "--branch", "main"), "child", "MAIN_BRANCH_DENY"),
+            (("submit", repo, "--request-id", "bad", "--branch", "feat/test", "--verify-cmd", "true",
+              "--slices", '[{"slice_id":"../x"}]'), "batch-init", "BAD_SLICE_ID"),
             (("reverify", repo, "batch", "bad.lock"), "worktree", "BAD_SLICE_ID"),
         )
         with patch.object(self.runtime.runner, "run_turn") as runner:
@@ -79,44 +90,47 @@ class BudgetLedgerTests(RuntimeTestBase):
         self.assertEqual([(r["action"], r["exit_code"], r["local_only"]["raw_diag"])
                           for r in ledger_rows(self.log_dir)], [("cli_rejected", 1, code) for _, _, code in cases])
 
-    def test_work_records_each_rejection_before_dispatch(self):
-        work = self.branch(1, "medium")
-        slices = [
-            {"slice_id": "high", "effort": "high", "scope": {"allowed": ["high.txt"]}},
-            {"slice_id": "incomplete"},
-        ]
-        with patch.object(self.runtime.runner, "run_turn") as runner:
-            result = self._local_bbx(self.runtime, *work, "--slices", json.dumps(slices), expected_code=1)
-            runner.assert_not_called()
-        self.assertEqual([row["code"] for row in result["results"]], ["BUDGET_EFFORT_EXCEEDED", "SPEC_INCOMPLETE"])
+    def test_submit_records_each_rejection_before_dispatch(self):
+        args = self.branch(1, "medium")
+        with patch("assembly.bbx_cli.launch_jobs") as launch:
+            for item, code, exit_code in (
+                ({"slice_id": "high", "effort": "high", "scope": {"allowed": ["high.txt"]}}, "BUDGET_REJECTED", 2),
+                ({"slice_id": "incomplete"}, "SPEC_INCOMPLETE", 1),
+            ):
+                result = self._local_bbx(self.runtime, "submit", *args, "--request-id", item["slice_id"],
+                                         "--slices", json.dumps([item]), expected_code=exit_code)
+                self.assertEqual(result["code"], code)
+            launch.assert_not_called()
         rows = ledger_rows(self.log_dir)
-        self.assertEqual([(r["action"], r["exit_code"], r["local_only"]["raw_diag"]) for r in rows[:-1]], [
-            ("budget_rejected", 1, "BUDGET_EFFORT_EXCEEDED"),
+        self.assertEqual([(r["action"], r["exit_code"], r["local_only"]["raw_diag"]) for r in rows], [
+            ("budget_rejected", 2, "BUDGET_REJECTED"),
             ("cli_rejected", 1, "SPEC_INCOMPLETE"),
         ])
-        self.assertEqual(rows[-1]["event_id"], result["preflight_event_id"])
-        self.assertEqual(rows[-1]["anomaly_type"], "BUDGET_REJECTED")
 
-    def test_work_queues_two_slices_on_one_slot(self):
-        work = self.branch(1)
+    def test_submit_enforces_one_slot_before_reservation(self):
+        args = self.branch(1)
         slices = [
             {"slice_id": sid, "intent": f"SLICE_TARGET={sid}.txt", "scope": {"allowed": [f"{sid}.txt"]},
              "verify_cmd": f"test -f {sid}.txt"}
             for sid in ("one", "two")
         ]
-        result = self._local_bbx(self.runtime, *work, "--slices", json.dumps(slices))
-        self.assertTrue(result["ok"], result)
-        for sid in ("one", "two"):
-            self.assertTrue((Path(result["child_wt"]) / f"{sid}.txt").is_file())
-        rows = ledger_rows(self.log_dir)
-        self.assertEqual([r["action"] for r in rows], ["turn_preflight", "turn_complete"] * 2 + ["work"])
-        self.assertEqual([r["correlation_id"] for r in rows[:-1]],
-                         [row["budget"]["attempt_id"] for row in result["results"] for _ in range(2)])
+        denied = self._local_bbx(self.runtime, "submit", *args, "--request-id", "both",
+                                 "--slices", json.dumps(slices), expected_code=1)
+        self.assertEqual(denied["code"], "BUDGET_PARALLEL_EXCEEDED")
+        self.assertEqual([r["action"] for r in ledger_rows(self.log_dir)], ["budget_rejected"])
+        for item in slices:
+            sid = item["slice_id"]
+            waited = self._submit_wait(*args, "--request-id", sid, "--slices", json.dumps([item]))
+            run = self.runtime.occ.status(self.repo, waited["run_id"])["run"]
+            self.assertTrue((Path(run["child_wt"]) / f"{sid}.txt").is_file())
+            rows = ledger_rows(self.log_dir)[-4:]
+            self.assertEqual([r["action"] for r in rows], ["turn_preflight", "submit", "turn_complete", "wait"])
+            self.assertEqual([rows[i]["correlation_id"] for i in (0, 2)], [waited["attempt_id"]] * 2)
 
     def test_failed_connection_before_dispatch_does_not_charge_attempt(self):
-        work = self.branch(1)
+        submit_args = self.branch(1)
         with patch("boxes.codex_runner.runner.exchange", side_effect=ConnectionRefusedError):
-            result = self._local_bbx(self.runtime, *work, "--intent", "SLICE_TARGET=result.txt", expected_code=1)
+            result = self.failed_job(submit_args, "--intent", "SLICE_TARGET=result.txt")
         rid = result["run_id"]
         item = self.runtime.occ.status(self.repo, rid)["run"]["slices"]["s1"]
         metrics = item["rounds"][0]["turn"]["metrics"]
@@ -127,9 +141,9 @@ class BudgetLedgerTests(RuntimeTestBase):
         self.assertEqual(retry["reason"], "VERIFY_NONZERO_EXIT", retry)
 
     def test_disconnect_charges_authorized_attempt_even_without_confirmation(self):
-        work = self.branch(1)
         read = LineReader.read
         for confirmed in (False, True):
+            submit_args = self.branch(1, suffix=f"-{confirmed}")
             def disconnect(stream, *args, **kwargs):
                 message = read(stream, *args, **kwargs)
                 if "started_attempt_id" in message or "started_attempt_ids" in message:
@@ -139,13 +153,13 @@ class BudgetLedgerTests(RuntimeTestBase):
                 return message
 
             with self.subTest(confirmed=confirmed), patch.object(LineReader, "read", disconnect):
-                result = self._local_bbx(
-                    self.runtime, *work, "--intent", "TRACE_START SLICE_TARGET=result.txt", expected_code=1,
-                )
+                result = self.failed_job(submit_args, "--intent", "TRACE_START SLICE_TARGET=result.txt")
+            self.assertEqual(result["state"], "UNKNOWN")
             rid = result["run_id"]
             item = self.runtime.occ.status(self.repo, rid)["run"]["slices"]["s1"]
+            self.assertEqual(item["attempts_used"], 1)
             metrics = item["rounds"][0]["turn"]["metrics"]
-            self.assertEqual(result["results"][0]["reason"], "pool_unavailable")
+            self.assertEqual(item["rounds"][0]["turn"]["reason"], "pool_unavailable")
             [attempt] = metrics["authorized_attempt_ids"]
             self.assertEqual(metrics["started_attempt_ids"], [attempt] if confirmed else [])
             self.assertEqual(metrics["unknown_attempt_ids"], [] if confirmed else [attempt])
@@ -153,10 +167,10 @@ class BudgetLedgerTests(RuntimeTestBase):
                 retry = self._local_bbx(self.runtime, "run", str(self.repo), rid, "s1",
                                         "--expect-round", "1", expected_code=1)
                 runner.assert_not_called()
-            self.assertEqual(retry["code"], "BUDGET_ATTEMPTS_EXHAUSTED")
+            self.assertEqual(retry["code"], "LEASE_REQUIRED")
 
     def test_interrupted_retry_persists_both_authorizations_before_return(self):
-        work = self.branch(2)
+        submit_args = self.branch(2)
         evidence = []
 
         def interrupt(req):
@@ -170,9 +184,10 @@ class BudgetLedgerTests(RuntimeTestBase):
             raise ConnectionResetError("no final turn report")
 
         with patch.object(self.runtime.runner, "run_turn", side_effect=interrupt):
-            result = self._local_bbx(self.runtime, *work, "--run-id", "interrupted", "--intent", "test",
-                                     expected_code=1)
-        self.assertEqual(result["results"][0]["reason"], "TURN_INTERRUPTED")
+            result = self.failed_job(submit_args, "--run-id", "interrupted", "--intent", "test")
+        self.assertEqual(result["state"], "UNKNOWN")
+        item = self.runtime.occ.status(self.repo, "interrupted")["run"]["slices"]["s1"]
+        self.assertEqual(item["rounds"][0]["turn"]["reason"], "TURN_INTERRUPTED")
         [(used, saved, expected)] = evidence
         self.assertEqual(used, 2)
         self.assertEqual(saved, expected)
@@ -180,46 +195,51 @@ class BudgetLedgerTests(RuntimeTestBase):
             retry = self._local_bbx(self.runtime, "run", str(self.repo), "interrupted", "s1",
                                     "--expect-round", "1", expected_code=1)
             runner.assert_not_called()
-        self.assertEqual(retry["code"], "BUDGET_ATTEMPTS_EXHAUSTED")
+        self.assertEqual(retry["code"], "LEASE_REQUIRED")
 
     def test_branch_slot_shared_across_cli_processes_and_released(self):
-        work = self.branch(1)
+        submit_args = self.branch(1)
         run_turn = self.runtime.runner.run_turn
         peers = []
 
         def competing_dispatch(req):
             child = subprocess.run(
-                [sys.executable, "-B", "-m", "assembly.bbx_cli", *work, "--intent", "SLICE_TARGET=result.txt",
-                 "--run-id", "peer"], capture_output=True, text=True, timeout=8,
+                [sys.executable, "-B", "-m", "assembly.bbx_cli", "submit", *submit_args, "--request-id", "peer",
+                 "--allow", "result.txt", "--intent", "SLICE_TARGET=result.txt", "--run-id", "peer"],
+                capture_output=True, text=True, timeout=8,
             )
             peers.append(child)
             return run_turn(req)
 
         with patch.object(self.runtime.runner, "run_turn", side_effect=competing_dispatch):
-            result = self._local_bbx(self.runtime, *work, "--intent", "SLICE_TARGET=result.txt", expected_code=1)
-        self.assertEqual(result["results"][0]["reason"], "VERIFY_NONZERO_EXIT", result)
+            result = self.failed_job(submit_args, "--intent", "SLICE_TARGET=result.txt")
+        self.assertEqual(result["reason"], "VERIFY_NONZERO_EXIT", result)
         [peer] = peers
         self.assertEqual(peer.returncode, 1, peer.stderr)
         denied = json.loads(peer.stdout)
-        self.assertEqual(denied["results"][0]["reason"], "BUDGET_PARALLEL_EXCEEDED")
+        self.assertEqual(denied["code"], "BUDGET_PARALLEL_EXCEEDED")
         rows = ledger_rows(self.log_dir)
-        self.assertEqual([r["component"] for r in rows if r["action"] == "budget_rejected"], ["codex_runner"])
+        [rejected] = [r for r in rows if r["action"] == "budget_rejected"]
+        self.assertEqual(rejected["anomaly_type"], "BUDGET_REJECTED")
         self.assertEqual(sum(r["action"] == "turn_preflight" for r in rows), 1)
-        event = next(r for r in rows if r["event_id"] == denied["preflight_event_id"])
-        self.assertEqual(event["anomaly_type"], "BUDGET_REJECTED")
-        retry = self._local_bbx(self.runtime, "run", str(self.repo), "peer", "s1",
-                                "--expect-round", "1", expected_code=1)
+        retry = self.failed_job(submit_args, "--run-id", "peer", "--intent", "SLICE_TARGET=result.txt")
         self.assertEqual(retry["reason"], "VERIFY_NONZERO_EXIT", retry)
+
+    def retry_verification(self, result):
+        self.assertEqual(result["reason"], "VERIFY_NONZERO_EXIT")
+        retry = self._local_bbx(self.runtime, "run", str(self.repo), result["run_id"], "s1",
+                                "--expect-round", "1", expected_code=1)
+        self.assertEqual(retry["reason"], "VERIFY_NONZERO_EXIT")
 
     def test_retry_starts(self):
         for limit in (1, 2):
-            work = self.branch(limit)
+            submit_args = self.branch(limit)
             for scenario in ("TIER_RETRY", "VERIFY_RETRY"):
                 with self.subTest(limit=limit, scenario=scenario):
                     before = len(ledger_rows(self.log_dir))
-                    result = self._local_bbx(
-                        self.runtime, *work, "--intent", f"TRACE_START {scenario} SLICE_TARGET=result.txt", expected_code=1,
-                    )
+                    result = self.failed_job(submit_args, "--intent", f"TRACE_START {scenario} SLICE_TARGET=result.txt")
+                    if scenario == "VERIFY_RETRY" and limit == 2:
+                        self.retry_verification(result)
                     run = self.runtime.occ.status(self.repo, result["run_id"])["run"]
                     self.assertEqual(run["slices"]["s1"]["attempts_used"], limit)
                     trace = Path(run["slices"]["s1"]["wt_real"]) / ".task-tmp/starts"
@@ -238,35 +258,34 @@ class BudgetLedgerTests(RuntimeTestBase):
                             self.assertEqual(starts[1], "medium fast")
 
     def test_run_reuses_frozen_attempt_count(self):
-        work = self.branch(1)
-        args = (*work, "--intent", "TRACE_START SLICE_TARGET=result.txt")
-        result = self._local_bbx(self.runtime, *args, expected_code=1)
+        submit_args = self.branch(1)
+        result = self.failed_job(submit_args, "--intent", "TRACE_START SLICE_TARGET=result.txt")
         with patch.object(self.runtime.runner, "run_turn") as runner:
-            batch = self._local_bbx(self.runtime, *args, "--run-id", result["run_id"], expected_code=1)
             retry = self._local_bbx(
                 self.runtime, "run", str(self.repo), result["run_id"], "s1", "--expect-round", "1", expected_code=1,
             )
             runner.assert_not_called()
-        self.assertEqual(batch["results"][0]["code"], "BUDGET_ATTEMPTS_EXHAUSTED")
         self.assertEqual(retry["code"], "BUDGET_ATTEMPTS_EXHAUSTED")
         rows = ledger_rows(self.log_dir)
         self.assertEqual(sum(r["action"] == "turn_preflight" for r in rows), 1)
         self.assertEqual([r["local_only"]["raw_diag"] for r in rows if r["action"] == "budget_rejected"],
-                         ["BUDGET_ATTEMPTS_EXHAUSTED"] * 2)
-        self.assertEqual([r["anomaly_type"] for r in rows if r["action"] == "work"],
-                         ["VERIFY_CMD_FAILED", "BUDGET_REJECTED"])
+                         ["BUDGET_ATTEMPTS_EXHAUSTED"])
+        [event] = [r for r in rows if r["event_id"] == result["preflight_event_id"]]
+        self.assertEqual((event["action"], event["exit_code"]), ("wait", 1))
 
     def test_verify_retry_does_not_exceed_effort_ceiling(self):
-        work = self.branch(2, "medium")
-        result = self._local_bbx(self.runtime, *work, "--intent", "TRACE_START SLICE_TARGET=result.txt", expected_code=1)
+        submit_args = self.branch(2, "medium")
+        result = self.failed_job(submit_args, "--intent", "TRACE_START SLICE_TARGET=result.txt")
+        self.retry_verification(result)
         run = self.runtime.occ.status(self.repo, result["run_id"])["run"]
         item = run["slices"]["s1"]
-        self.assertEqual([row["reason"] for row in item["rounds"]], ["VERIFY_NONZERO_EXIT"] * 2)
+        self.assertTrue(item["rounds"][0]["ok"])
+        self.assertEqual(item["rounds"][1]["reason"], "VERIFY_NONZERO_EXIT")
         self.assertEqual((Path(item["wt_real"]) / ".task-tmp/starts").read_text().splitlines(), ["medium ultrafast"] * 2)
         self.assertEqual(sum(r["action"] == "turn_preflight" for r in ledger_rows(self.log_dir)), 2)
 
     def test_retry_reservation_failure_stops_second_start(self):
-        work = self.branch(2)
+        submit_args = self.branch(2)
         append = self.runtime.ledger.append_event
         reservations = []
 
@@ -278,11 +297,9 @@ class BudgetLedgerTests(RuntimeTestBase):
             return append(event)
 
         with patch.object(self.runtime.ledger, "append_event", side_effect=fail_second):
-            result = self._local_bbx(
-                self.runtime, *work, "--intent", "TRACE_START TIER_RETRY SLICE_TARGET=result.txt", expected_code=1,
-            )
+            result = self.failed_job(submit_args, "--intent", "TRACE_START TIER_RETRY SLICE_TARGET=result.txt")
         self.assertEqual(len(reservations), 2)
-        self.assertEqual(result["results"][0]["reason"], "LEDGER_WRITE_FAILED")
+        self.assertEqual(result["detail"], "LEDGER_WRITE_FAILED")
         item = self.runtime.occ.status(self.repo, result["run_id"])["run"]["slices"]["s1"]
         self.assertEqual((Path(item["wt_real"]) / ".task-tmp/starts").read_text().splitlines(), ["medium ultrafast"])
         self.assertEqual(item["rounds"][0]["turn"]["metrics"]["started_attempt_ids"], reservations[:1])
@@ -293,7 +310,7 @@ class BudgetLedgerTests(RuntimeTestBase):
                 self._fail_authorization_sync(limit)
 
     def _fail_authorization_sync(self, limit):
-        work = self.branch(limit)
+        submit_args = self.branch(limit)
         rid = f"sync{limit}"
         snapshot = self.repo / f".git/bbx/runs/{rid}.json"
         fsync = os.fsync
@@ -319,10 +336,10 @@ class BudgetLedgerTests(RuntimeTestBase):
         with patch("os.fsync", side_effect=fail_after_replace), patch.object(
             self.runtime.runner, "run_turn", side_effect=start_first,
         ) as worker:
-            result = self._local_bbx(self.runtime, *work, "--run-id", rid, "--intent", "test", expected_code=1)
+            result = self.failed_job(submit_args, "--run-id", rid, "--intent", "test")
             self.assertEqual(worker.call_count, limit - 1)
         self.assertEqual(grants, [])
-        self.assertEqual(result["results"][0]["reason"], "BUDGET_WRITE_FAILED")
+        self.assertEqual(result["detail"], "BUDGET_WRITE_FAILED")
         [attempt_id] = failed
         item = self.runtime.occ.status(self.repo, rid)["run"]["slices"]["s1"]
         row = item["rounds"][0]
@@ -338,7 +355,7 @@ class BudgetLedgerTests(RuntimeTestBase):
         self.assertEqual(self.runtime.occ.status(self.repo, rid)["run"]["slices"]["s1"]["attempts_used"], limit)
 
     def test_reservation_errors_block_runner(self):
-        work = self.branch(1)
+        submit_args = self.branch(1)
         with patch.object(self.runtime.runner, "run_turn") as runner:
             storage_os = SimpleNamespace(**vars(os))
             storage_os.fsync = Mock(side_effect=OSError(errno.EIO, "sync failed"))
@@ -346,8 +363,9 @@ class BudgetLedgerTests(RuntimeTestBase):
                 failure = (patch("boxes.fact_ledger.storage.os", storage_os) if code == errno.EIO else
                            patch("boxes.fact_ledger.ledger.append_record", side_effect=OSError(code, "write failed")))
                 with self.subTest(code=code), failure:
-                    result = self._local_bbx(self.runtime, *work, "--intent", "test", expected_code=1)
-                    self.assertEqual(result["results"][0]["reason"], "LEDGER_WRITE_FAILED")
+                    result = self._local_bbx(self.runtime, "submit", *submit_args, "--request-id", "ledger",
+                                             "--allow", "result.txt", "--intent", "test", expected_code=1)
+                    self.assertEqual(result["code"], "LEDGER_WRITE_FAILED")
             storage_os.fsync.assert_called()
             runner.assert_not_called()
 

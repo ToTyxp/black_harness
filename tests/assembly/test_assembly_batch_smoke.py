@@ -1,4 +1,4 @@
-"""Batch work, argument validation, and receipt telemetry."""
+"""Batch submission, argument validation, and receipt telemetry."""
 
 from __future__ import annotations
 
@@ -36,16 +36,17 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         repo = self.tmp / "invalid-receipt"
         self.init_repo(repo)
         runner = self.runtime.runner
-        response = {"status": 0, "final": '{"state":"completed"}'}
+        response = {"status": 0, "start_unknown": False, "final": '{"state":"completed"}'}
         with patch.dict(os.environ, self._env()), patch.object(runner, "_ensure_pool"), patch.object(
             runner, "_run", return_value=response,
         ) as send:
-            batch = self._local_bbx(
-                self.runtime, "work", str(repo), "--branch", "feat/receipt", "--intent", "Add ready.txt",
-                "--verify-cmd", "test -s ready.txt", expected_code=1,
+            waited = self._submit_wait(
+                str(repo), "--branch", "feat/receipt", "--request-id", "batch", "--intent", "Add ready.txt",
+                "--allow", "ready.txt", "--verify-cmd", "test -s ready.txt", expected_code=1,
             )
         send.assert_called_once()
-        [result] = batch["results"]
+        self.assertEqual(waited["state"], "ESCALATED")
+        [result] = self.runtime.occ.status(repo, waited["run_id"])["run"]["slices"]["s1"]["rounds"]
         self.assertEqual((result["turn"]["phase"], result["reason"]), ("receipt", "receipt_invalid"))
         self.assertNotIn("pinned_oid", result)
         self.assertFalse(result["staged"])
@@ -79,11 +80,11 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
             return self._deliver_file(request, json.loads(request.prompt)["slice_id"] + ".txt", "delivered\n")
 
         with patch.object(self.runtime.runner, "run_turn", side_effect=worker):
-            work = self._local_bbx(
-                self.runtime, "work", str(repo), "--branch", "feat/file", "--slices-file", str(slices_file),
+            waited = self._submit_wait(
+                str(repo), "--branch", "feat/file", "--request-id", "batch", "--slices-file", str(slices_file),
                 "--protect", "README.md,one.md,README.md", "--verify-cmd", "true",
             )
-        status = self._local_bbx(self.runtime, "status", str(repo), work["run_id"])
+        status = self._local_bbx(self.runtime, "status", str(repo), waited["run_id"])
         self.assertEqual(
             [item["spec"]["scope"]["protected"] for item in status["run"]["slices"].values()],
             [["one.md", "README.md"], ["two.md", "README.md", "one.md"]],
@@ -95,20 +96,22 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         for mode in (
             ("--slices-file", str(slices_file), "--verify-cmd", "true"),
             ("--slices", json.dumps([{**slices[0], "verify_cmd": " "}]), "--verify-cmd", denied),
-            ("--intent", "Deliver one.txt", "--verify-cmd", denied),
+            ("--intent", "Deliver one.txt", "--allow", "one.txt", "--verify-cmd", denied),
         ):
             with self.subTest(mode=mode[0]):
-                receipt = self._local_bbx(self.runtime, "work", str(repo), "--branch", "feat/denied", *mode, expected_code=2)
+                receipt = self._local_bbx(self.runtime, "submit", str(repo), "--branch", "feat/denied",
+                                          "--request-id", "denied", *mode, expected_code=2)
                 self.assertEqual(receipt["code"], "VERIFY_CMD_DISALLOWED", receipt)
         status = self._local_bbx(self.runtime, "status", str(repo))
-        self.assertEqual([run["run_id"] for run in status["runs"]], [work["run_id"]])
+        self.assertEqual([run["run_id"] for run in status["runs"]], [waited["run_id"]])
         self.assertNotEqual(git(repo, "show-ref", "--verify", "refs/heads/feat/denied", check=False).returncode, 0)
 
-    def test_invalid_work_and_spec_options(self) -> None:
+    def test_invalid_submit_and_spec_options(self) -> None:
         repo = self.tmp / "invalid-options"
         self.init_repo(repo)
         for args, detail in (
-            (("work", str(repo), "--branch", "feat/no-verifier", "--intent", "Write"), "requires --verify-cmd"),
+            (("submit", str(repo), "--branch", "feat/no-verifier", "--request-id", "batch", "--intent", "Write"),
+             "requires --verify-cmd"),
             (("update-spec", str(repo), "batch", "s1", "--patch", '{"scope":{"allowed":[]}}'),
              "requires both allowed and protected"),
         ):
@@ -124,11 +127,12 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
     def test_snapshot_numeric_options_and_failed_batch_telemetry(self) -> None:
         repo = self.tmp / "invalid-and-failed"
         self.init_repo(repo)
-        work = ("work", str(repo), "--branch", "feat/invalid", "--intent", "one", "--verify-cmd", "true")
+        submit_args = ("submit", str(repo), "--branch", "feat/invalid", "--request-id", "batch",
+                       "--intent", "one", "--allow", "one.txt", "--verify-cmd", "true")
         for args in (
             ("run", str(repo), "batch", "one", "--max-attempts", "0"),
-            (*work, "--max-attempts", "-1"),
-            (*work, "--max-attempts", "1.5"),
+            (*submit_args, "--max-attempts", "-1"),
+            (*submit_args, "--max-attempts", "1.5"),
         ):
             with self.subTest(args=args):
                 invalid = self._local_bbx(self.runtime, *args, expected_code=2)
@@ -145,15 +149,16 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
             return self._deliver_file(request, "src/file.txt", content, session_id="first" if first else "fresh")
 
         with patch.object(self.runtime.runner, "run_turn", side_effect=worker):
-            batch = self._local_bbx(
-                self.runtime, "work", str(repo), "--branch", "feat/failure",
+            waited = self._submit_wait(
+                str(repo), "--branch", "feat/failure", "--request-id", "batch",
                 "--run-id", "batch", "--slices", json.dumps(slices), "--max-attempts", "1", expected_code=1,
             )
-        first = batch["results"][0]
-        self.assertEqual(first["reason"], "VERIFY_NONZERO_EXIT")
+        first = self.runtime.occ.status(repo, "batch")["run"]["slices"]["one"]["rounds"][0]
+        self.assertEqual((waited["state"], waited["reason"]), ("ESCALATED", "VERIFY_NONZERO_EXIT"))
+        self.assertFalse(waited["verify"]["ok"])
         rows = ledger_rows(self.log_dir)
-        event = next(row for row in rows if row["event_id"] == batch["preflight_event_id"])
-        self.assertEqual((event["exit_code"], event["anomaly_type"]), (1, "VERIFY_CMD_FAILED"))
+        event = next(row for row in rows if row["event_id"] == waited["preflight_event_id"])
+        self.assertEqual((event["action"], event["exit_code"], event["anomaly_type"]), ("wait", 1, "TOOL_EXEC_ERROR"))
         with patch.object(self.runtime.runner, "run_turn", side_effect=worker) as run:
             fresh = self._local_bbx(
                 self.runtime, "run", str(repo), "batch", "one", "--continue", "--fresh-session", "--auto-stage",
@@ -163,43 +168,36 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         self.assertIsNone(fresh["session_id"])
         self.assertNotEqual(fresh["turn"]["session_id"], first["turn"]["session_id"])
 
-    def test_work_retries_batches_created_with_an_explicit_goal(self) -> None:
-        repo = self.tmp / "legacy-goal"
+    def test_submit_replay_preserves_branch_goal_and_rejects_changed_manifest(self) -> None:
+        repo = self.tmp / "replay"
         self.init_repo(repo)
         rt = self.runtime
-        requested_goal = "Deliver the legacy batch"
         contract = BranchContract(goal="Frozen branch goal")
-
-        def worker(request: TurnRequest) -> TurnResult:
-            return self._deliver_file(request, "ready.txt", "delivered\n")
-
-        for run_id, objective, intent_args in (
-            ("with-intent", {"intent": "Deliver ready.txt"}, ("--intent", "Deliver ready.txt")),
-            ("goal-only", {"goal": requested_goal}, ()),
-        ):
-            with self.subTest(run_id=run_id), patch.object(rt.runner, "run_turn", side_effect=worker) as run_turn:
-                branch = f"feat/{run_id}"
-                rt.occ.branch_configure(repo, branch, contract)
-                # Persist the requested goal and slice defaults produced by work --goal.
-                rt.occ.batch_init(repo, branch=branch, goal=requested_goal, run_id=run_id, slices=[{
-                    "slice_id": "s1", **objective, "verify_cmd": "test -s ready.txt",
-                    "scope": {"allowed": ["ready.txt"]},
-                }])
-                args = ("work", str(repo), "--run-id", run_id, "--verify-cmd", "test -s ready.txt", *intent_args)
+        branch = "feat/replay"
+        rt.occ.branch_configure(repo, branch, contract)
+        for request_id, intent in (("with-intent", ("--intent", "Deliver ready.txt")), ("goal-only", ())):
+            args = ("submit", str(repo), "--request-id", request_id, "--verify-cmd", "test -s ready.txt", *intent)
+            original = (*args, "--branch", branch, "--allow", "ready.txt")
+            with self.subTest(request_id=request_id), patch("assembly.bbx_cli.launch_jobs"):
+                submitted = self._local_bbx(rt, *original)
                 for target, allowed in (("feat/other", "ready.txt"), (branch, "other.txt")):
                     conflict = self._local_bbx(rt, *args, "--branch", target, "--allow", allowed, expected_code=1)
-                    self.assertEqual(conflict["code"], "RUN_MANIFEST_CONFLICT")
-                run_turn.assert_not_called()
+                    self.assertEqual(conflict["code"], "REQUEST_CONFLICT")
+                replay = self._local_bbx(rt, *original)
+                self.assertTrue(replay["replayed"])
+                self.assertEqual(replay["tickets"], submitted["tickets"])
+                run = rt.occ.status(repo, replay["run_id"])["run"]
+                self.assertEqual(run["goal"], contract.goal)
 
-                retry_args = (*args, "--branch", branch, "--allow", "ready.txt")
-                recovered = self._local_bbx(rt, *retry_args)
-                self.assertEqual(recovered["run_id"], run_id)
-                self.assertTrue(recovered["results"][0]["staged"])
-                status = self._local_bbx(rt, "status", str(repo), run_id)["run"]
-                self.assertEqual((status["requested_goal"], status["goal"]), (requested_goal, contract.goal))
-                run_turn.assert_called_once()
+                def worker(request):
+                    return self._deliver_file(request, "ready.txt", request_id)
 
-    def test_work_retry_reuses_staged_delivery_and_reverify_resumes_pending_stage(self) -> None:
+                with patch.object(rt.runner, "run_turn", side_effect=worker):
+                    self._run_ticket(repo, replay["tickets"][0])
+                waited = self._local_bbx(rt, "wait", str(repo), "--branch", branch, "--timeout-sec", "0")
+                self.assertEqual(waited["state"], "ABSORBED")
+
+    def test_wait_reuses_candidate_and_reverify_resumes_pending_stage(self) -> None:
         repo = self.repo = self.tmp / "recover"
         self.init_repo(repo)
         rt = self.runtime
@@ -207,23 +205,24 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         rt.occ.branch_configure(repo, branch, BranchContract())
         child = rt.occ.resolve_child_worktree(repo, branch).child_wt
         dirty = child / "untracked.txt"
-        dirty.touch()
-        args = (
-            "work", str(repo), "--branch", branch, "--run-id", "dirty",
-            "--intent", "Deliver ready.txt", "--verify-cmd", "test -s ready.txt",
-        )
 
         def worker(request: TurnRequest) -> TurnResult:
             return self._deliver_file(request, "ready.txt", "delivered\n")
 
-        with patch.object(rt.runner, "run_turn", side_effect=worker) as run:
+        with patch.object(rt.runner, "run_turn", side_effect=worker) as run, patch("assembly.bbx_cli.launch_jobs"):
+            submitted = self._local_bbx(rt, "submit", str(repo), "--branch", branch, "--request-id", "dirty",
+                                        "--allow", "ready.txt", "--intent", "Deliver ready.txt",
+                                        "--verify-cmd", "test -s ready.txt")
+            [ticket] = submitted["tickets"]
+            attempt = self._run_ticket(repo, ticket)
+            dirty.touch()
+            args = ("wait", str(repo), "--branch", branch, "--lease-ids", ticket["lease_id"], "--timeout-sec", "0")
             failed = self._local_bbx(rt, *args, expected_code=1)
-            self.assertEqual((failed["code"], failed["run_id"], failed["child_wt"]),
-                             ("DIRTY_WORKTREE", "dirty", str(child)))
-            self.assertTrue(failed["results"][0]["staged"])
+            self.assertEqual(failed["code"], "DIRTY_WORKTREE")
             dirty.unlink()
             recovered = self._local_bbx(rt, *args)
-            self.assertTrue(recovered["results"][0]["reused_staged"])
+            self.assertEqual(recovered["candidate_oid"], attempt["pinned_oid"])
+            self.assertEqual(recovered["state"], "ABSORBED")
             run.assert_called_once()
 
             rt.occ.batch_init(

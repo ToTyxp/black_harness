@@ -36,8 +36,8 @@ class OccScenarios(RuntimeTestBase):
                         jj = tools / "jj"
                         jj.write_text("#!/bin/sh\necho 'jj 0.47.9'\n")
                         jj.chmod(0o755)
-                    denied = self.cli("work", "--branch", "feat/check", "--intent", "Add result",
-                                      "--verify-cmd", "test -s result", expected_code=1)
+                    denied = self.cli("submit", "--request-id", case, "--allow", "result", "--branch", "feat/check",
+                                      "--intent", "Add result", "--verify-cmd", "test -s result", expected_code=1)
                     self.assertEqual((denied["phase"], denied["code"]), ("worktree", "JJ_VERSION_UNSUPPORTED"))
                     worker.assert_not_called()
                     self.assertEqual(git(self.repo, "branch", "--list", "feat/check").stdout, "")
@@ -68,14 +68,15 @@ class OccScenarios(RuntimeTestBase):
         previous = "initial"
         with patch.object(self.runtime.runner, "run_turn", side_effect=worker):
             for run_id in ("first", "second"):
-                work = self.cli("work", "--branch", "feat/check", "--run-id", run_id,
-                                "--intent", "Update value", "--allow", "value",
-                                "--verify-cmd", f"grep -qx {run_id} value")
-                self.assertEqual(work["base_sha"], base)
-                self.assertNotEqual(work["landed_oid"], base)
-                self.assertEqual(git(self.repo, "rev-parse", "feat/check").stdout.strip(), work["landed_oid"])
-                self.assertFalse((Path(work["child_wt"]) / ".jj").exists())
-                timing = work["workspace_timings"]["s1"]
+                waited = self._submit_wait(str(self.repo), "--branch", "feat/check", "--run-id", run_id,
+                                           "--request-id", run_id, "--intent", "Update value", "--allow", "value",
+                                           "--verify-cmd", f"grep -qx {run_id} value")
+                run = self.cli("status", run_id)["run"]
+                self.assertEqual(run["base_sha"], base)
+                self.assertNotEqual(waited["landed_oid"], base)
+                self.assertEqual(git(self.repo, "rev-parse", "feat/check").stdout.strip(), waited["landed_oid"])
+                self.assertFalse((Path(run["child_wt"]) / ".jj").exists())
+                timing = run["slices"]["s1"]["workspace_timing"]
                 self.assertGreaterEqual(timing["lock_wait_ms"], 0)
                 self.assertGreater(timing["workspace_add_ms"], 0)
                 self.assertGreaterEqual(timing["worker_ready_ms"], timing["workspace_add_ms"])
@@ -83,7 +84,7 @@ class OccScenarios(RuntimeTestBase):
                     self.assertGreater(timing["cold_init_ms"], 0)
                 else:
                     self.assertEqual(timing["cold_init_ms"], 0)
-                base, previous = work["landed_oid"], run_id
+                base, previous = waited["landed_oid"], run_id
 
         first, second = drafts
         self.assertNotEqual(first, second)
@@ -156,10 +157,13 @@ class OccScenarios(RuntimeTestBase):
             ("blocked", "blocked", (), "WORKER_NOT_COMPLETED"),
         ):
             with self.subTest(run_id=run_id), patch.object(self.runtime.runner, "run_turn", side_effect=worker) as model:
-                work = self.cli("work", "--branch", "feat/files", "--run-id", run_id, "--max-attempts", "1",
-                                "--intent", "Update files", "--allow", "src/**", "--protect", protected.path,
-                                "--verify-cmd", "test -s src/protected", expected_code=1)
-                [result] = work["results"]
+                waited = self._submit_wait(
+                    str(self.repo), "--branch", "feat/files", "--run-id", run_id, "--request-id", run_id,
+                    "--max-attempts", "1", "--intent", "Update files", "--allow", "src/**", "--protect", protected.path,
+                    "--verify-cmd", "test -s src/protected", expected_code=1,
+                )
+                self.assertEqual((waited["state"], waited["detail"]), ("ESCALATED", reason))
+                [result] = self.cli("status", run_id)["run"]["slices"]["s1"]["rounds"]
                 self.assertEqual(result["reason"], reason)
                 self.assertNotIn("pinned_oid", result)
                 self.assertFalse(result["staged"])

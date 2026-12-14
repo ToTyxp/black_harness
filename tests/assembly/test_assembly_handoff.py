@@ -9,7 +9,7 @@ from stat import S_IMODE
 from unittest.mock import patch
 
 from tests.assembly import _assembly_test_base
-from tests.assembly.fixtures import SCORECARD_METRICS, SHARED_CONTENT, SHARED_FILE, git, ledger_rows
+from tests.assembly.fixtures import SHARED_CONTENT, SHARED_FILE, git, ledger_rows
 from tests.assembly.test_assembly_branch_review import review_for_merge
 
 
@@ -35,25 +35,29 @@ class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
             }
             for sid in ("left", "right")
         ]
-        batch_args = (
-            "work", str(repo), "--branch", branch,
-            "--run-id", run_id, "--slices", json.dumps(slices),
-        )
-        # Start and resume the worker through separate snapshot CLI processes.
+        args = (str(repo), "--branch", branch)
+        code, denied = self._run_bbx("submit", *args, "--request-id", "both", "--slices", json.dumps(slices))
+        self.assertEqual((code, denied["code"]), (1, "SCOPE_CONFLICT"))
+        self.assertFalse(ledger_rows(self.log_dir))
+
+        # The right edit needs the left change before it can pass verification.
+        slices[1]["verify_cmd"] = f"grep -Fxq 'left+right' {SHARED_FILE}"
+        code, submitted = self._run_bbx("submit", *args, "--request-id", "right", "--run-id", run_id,
+                                        "--slices", json.dumps(slices[1:]))
+        self.assertEqual(code, 0, submitted)
+        batch_args = ("wait", *args, "--lease-ids", submitted["tickets"][0]["lease_id"], "--timeout-sec", "30")
         code, batch = self._run_bbx(*batch_args)
         self.assertEqual(code, 1, batch)
+        self.assertEqual((batch["state"], batch["reason"]), ("ESCALATED", "VERIFY_NONZERO_EXIT"))
         init = self._local_bbx(rt, "status", str(repo), run_id)
-        self.assertEqual([row["slice_id"] for row in batch["results"]], ["left", "right"])
-        self.assertTrue(all(row["staged"] for row in batch["results"]), batch)
-        original = batch["results"][1]["turn"]["session_id"]
+        original = init["run"]["slices"]["right"]["rounds"][0]["turn"]["session_id"]
 
         rows = ledger_rows(self.log_dir)
         event = next(row for row in rows if row["event_id"] == batch["preflight_event_id"])
         self.assertEqual(event["component"], "worktree_occ")
-        self.assertEqual(event["action"], "work")
-        self.assertEqual(event["anomaly_type"], "VERIFY_CMD_FAILED")
-        self.assertEqual(event["duration_ms"], batch["batch_wall_ms"])
-        self.assertEqual(event["metrics"], {key: batch[key] for key in SCORECARD_METRICS})
+        self.assertEqual((event["action"], event["exit_code"]), ("wait", 1))
+        self.assertEqual(event["anomaly_type"], "TOOL_EXEC_ERROR")
+        self.assertGreaterEqual(event["duration_ms"], 0)
 
         payload = {
             "cwd": str(repo),
@@ -70,15 +74,15 @@ class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(code, 0)
         self.assertEqual(ledger_rows(self.log_dir), rows)
 
-        partial = batch["handoff"]
-        self.assertTrue(partial["partial"])
-        self.assertEqual(partial["conflicted_slices"], ["right"])
+        left = self._submit_wait(*args, "--request-id", "left", "--slices", json.dumps(slices[:1]))
+        left_run = rt.occ.status(repo, left["run_id"])["run"]
         code, resumed = self._run_bbx("run", str(repo), run_id, "right", "--rebase-target", "--auto-stage")
         self.assertEqual(code, 0, resumed)
         self.assertEqual(resumed["round_id"], "r2")
         self.assertTrue(resumed["fence_ok"] and resumed["staged"])
         self.assertEqual(resumed["turn"]["session_id"], original)
         workers = {Path(item["wt_real"]) for item in init["run"]["slices"].values()}
+        workers.add(Path(left_run["slices"]["left"]["wt_real"]))
         right_wt = Path(init["run"]["slices"]["right"]["wt_real"])
         prior_patch = right_wt / ".task-tmp" / "prior-slice.patch"
         self.assertIn("+right\n", prior_patch.read_text(encoding="utf-8"))

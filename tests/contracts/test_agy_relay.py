@@ -38,7 +38,8 @@ class RelayTests(unittest.TestCase):
             for payload in ({"Subagents": [args, args]}, dict(args, TypeName="self"), dict(args, Prompt="other"),
                             dict(args, Model="pro"), dict(args, Workspace="/other")):
                 self.assertEqual(self.verdict("invoke_subagent", payload), "deny")
-        for tool in ("run_command", "edit_file", "bbx_work", "bbx_merge_main", "call_mcp_tool", "send_message"):
+        for tool in ("run_command", "edit_file", "bbx_submit", "bbx_wait", "bbx_merge_main",
+                     "call_mcp_tool", "send_message"):
             self.assertEqual(self.verdict(tool, {}), "deny")
         self.binding.resolve_child_worktree.return_value = None
         self.assertEqual(self.verdict("invoke_subagent", args), "deny")

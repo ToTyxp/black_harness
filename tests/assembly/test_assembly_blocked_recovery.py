@@ -23,15 +23,15 @@ class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
         verify_cmd = f"grep -qx 'delivered {target}' {target}"
         self._local_bbx(rt, "branch", str(repo), "--branch", branch,
                         "--goal", f"Deliver {target}", "--gate", verify_cmd)
-        work = self._local_bbx(
-            rt, "work", str(repo), "--branch", branch, "--run-id", run_id,
+        waited = self._submit_wait(
+            str(repo), "--branch", branch, "--run-id", run_id, "--request-id", run_id,
             "--intent", f"SLICE_TARGET={target} BLOCK_WITH_IGNORED_ARTIFACTS",
             "--allow", target, "--verify-cmd", "./missing-verifier", expected_code=1,
         )
-        self.assertEqual(work["failed_slices"], [slice_id])
-        [blocked] = work["results"]
-        self.assertEqual((blocked["round_id"], blocked["worker_state"]), ("r1", "blocked"))
-        self.assertNotIn("spec", blocked)
+        self.assertEqual((waited["state"], waited["slice_id"]), ("ESCALATED", slice_id))
+        status = self._local_bbx(rt, "status", str(repo), run_id, slice_id)
+        [blocked] = status["run"]["slices"][slice_id]["rounds"]
+        self.assertEqual((blocked["round_id"], blocked["turn"]["worker_state"]), ("r1", "blocked"))
         self.assertTrue(blocked["fence_ok"], blocked)
         self.assertFalse(blocked["staged"], blocked)
         pinned = blocked["pinned_oid"]
@@ -39,9 +39,8 @@ class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(blocked["touched_paths"], [target])
         self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), start)
 
-        status = self._local_bbx(rt, "status", str(repo), run_id, slice_id)
         wt = Path(status["run"]["slices"][slice_id]["wt_real"])
-        child_wt = Path(work["child_wt"])
+        child_wt = Path(status["run"]["child_wt"])
         self.assertEqual(child_wt.parent.name, "children")
         artifacts = ["node_modules/pkg/a.js", "node_modules/pkg/.gitignore", "packages/a/dist/out.js"]
         self.assertTrue(all((wt / path).is_file() for path in artifacts))

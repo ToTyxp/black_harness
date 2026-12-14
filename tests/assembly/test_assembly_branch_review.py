@@ -1,4 +1,4 @@
-"""Branch goals, standalone work, and review receipt validation."""
+"""Branch goals, standalone submission, and review receipt validation."""
 
 from __future__ import annotations
 
@@ -118,9 +118,9 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
 
         self._local_bbx(runtime, "branch", *args, "--plan", str(plan), "--gate", gate, "--protect", '["AGENTS.md"]')
         with patch.object(runtime.runner, "run_turn", side_effect=turn):
-            work = self._local_bbx(runtime, "work", *args, "--verify-cmd", gate)
+            waited = self._submit_wait(*args, "--request-id", "initial", "--allow", "feature.txt", "--verify-cmd", gate)
             review = self._local_bbx(runtime, "review", *args)
-        self.assertEqual((review["repo_head_sha"], review["main_base_sha"]), (work["head_sha"], base))
+        self.assertEqual((review["repo_head_sha"], review["main_base_sha"]), (waited["landed_oid"], base))
         self.assertEqual(len(seen), 2)
 
     def test_goal_only_batch_review_and_upsert_enforce_latest_protection(self) -> None:
@@ -155,7 +155,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
             return TurnResult(True, 0, raw_text='{"verdict":"PASS","intent_aligned":true}')
 
         with patch.object(rt.runner, "run_turn", side_effect=turn):
-            work = self._local_bbx(rt, "work", *args, "--slices", json.dumps(slices),
+            waited = self._submit_wait(*args, "--request-id", "initial", "--slices", json.dumps(slices),
                                    "--verify-cmd", "true")
             first = self._local_bbx(rt, "review", *args)
             self.assertEqual(first["verdict"], "PASS")
@@ -170,12 +170,13 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
         self.assertEqual(envelopes[-1]["prior_review"], first["out"])
 
         leader = f"[SUBAGENT_LOCK role=squad_lead branch={branch} repo={repo} protect=README.md,hold.txt]"
+        submit = {"request_id": "guard", "allow": ["one.txt"], "repo": str(repo), "branch": branch, "verify_cmd": "true"}
         for tool, operands, expected in (
             ("edit_file", {"path": "frozen.txt"}, "deny"),
             ("run_command", {"commandLine": "git add frozen.txt"}, "deny"),
-            ("bbx_work", {"repo": str(repo), "branch": branch, "verify_cmd": "true"}, "deny"),
-            ("bbx_work", {"repo": str(repo), "branch": branch, "verify_cmd": "true", "protect": ["hold.txt"]}, "allow"),
-            ("bbx_update_spec", {"repo": str(repo), "run_id": work["run_id"], "slice_id": "one", "patch": {
+            ("bbx_submit", submit, "deny"),
+            ("bbx_submit", {**submit, "protect": ["hold.txt"]}, "allow"),
+            ("bbx_update_spec", {"repo": str(repo), "run_id": waited["run_id"], "slice_id": "one", "patch": {
                 "scope": {"allowed": ["one.txt"], "protected": ["README.md", "hold.txt"]},
             }}, "deny"),
         ):
@@ -185,7 +186,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
                 })
                 self.assertEqual(decision["decision"], expected, decision)
 
-    def test_standalone_work_review_export_and_invalid_review_receipt(self) -> None:
+    def test_standalone_submit_review_export_and_invalid_review_receipt(self) -> None:
         repo = self.tmp / "standalone"
         self.init_repo(repo)
         self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
@@ -201,9 +202,10 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
             return complete(request, "standalone.txt")
 
         with patch.object(rt.runner, "run_turn", side_effect=worker):
-            work = self._local_bbx(rt, "work", *args, "--intent", "Deliver standalone.txt", "--plan", str(plan),
-                                   "--protect", "README.md", "--verify-cmd", gate)
-        child = Path(work["child_wt"])
+            waited = self._submit_wait(*args, "--request-id", "initial", "--allow", "standalone.txt",
+                                       "--intent", "Deliver standalone.txt", "--plan", str(plan),
+                                       "--protect", "README.md", "--verify-cmd", gate)
+        child = Path(rt.occ.status(repo, waited["run_id"])["run"]["child_wt"])
         self.assertEqual(self._local_bbx(rt, "review", *args, "--gate", gate, "--focus", "Review standalone",
                                         "--out", str(child / "review.json"), expected_code=2)["code"],
                          "HOST_PATH_DISALLOWED")
@@ -212,7 +214,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
         self.assertEqual(self._local_bbx(rt, "exec", str(child), "--prompt-text", "Inspect",
                                         "--instructions", str(template), expected_code=2)["code"],
                          "HOST_PATH_DISALLOWED")
-        self.assertEqual(self._local_bbx(rt, "update-spec", str(repo), work["run_id"], "s1",
+        self.assertEqual(self._local_bbx(rt, "update-spec", str(repo), waited["run_id"], "s1",
                                         "--patch", '{"verify_cmd":"cat ~/.netrc"}', expected_code=2)["code"],
                          "VERIFY_CMD_DISALLOWED")
         export = self.tmp / "out" / "review.json"

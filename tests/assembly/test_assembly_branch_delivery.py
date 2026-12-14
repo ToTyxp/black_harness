@@ -22,7 +22,7 @@ ISSUES = TurnResult(True, 0, raw_text='{"verdict":"ISSUES_FOUND","intent_aligned
 
 
 class AssemblyBranchDeliveryTests(_assembly_test_base.RuntimeTestBase):
-    def test_branch_plan_work_review_repair_sync_and_cleanup(self) -> None:
+    def test_branch_plan_submit_review_repair_sync_and_cleanup(self) -> None:
         repo = self.tmp / "delivery"
         base = self.init_repo(repo, {"README.md": "original\n", "frozen.txt": "reserved\n"})
         session = self.home / ".gemini/antigravity/brain/delivery"
@@ -68,16 +68,16 @@ class AssemblyBranchDeliveryTests(_assembly_test_base.RuntimeTestBase):
             return TurnResult(True, 0, raw_text=json.dumps({"verdict": verdict, "intent_aligned": True}))
 
         with patch.object(rt.runner, "run_turn", side_effect=turn):
-            initial = self._local_bbx(rt, "work", *args, "--verify-cmd", gate)
+            initial = self._submit_wait(*args, "--request-id", "initial", "--allow", "feature.txt", "--verify-cmd", gate)
             first = self._local_bbx(rt, "review", *args)
             self.assertEqual((first["verdict"], first["round"], first["repo_head_sha"], first["main_base_sha"]),
-                             ("ISSUES_FOUND", 1, initial["head_sha"], base))
+                             ("ISSUES_FOUND", 1, initial["landed_oid"], base))
             report = session / "scratch" / "bbx-reviews" / branch["instance_id"] / "r1.json"
             self.assertEqual(first["out"], str(report))
             self.assertEqual(S_IMODE(report.stat().st_mode), 0o400)
-            fixed = self._local_bbx(rt, "work", *args, "--verify-cmd", gate)
+            fixed = self._submit_wait(*args, "--request-id", "fixed", "--allow", "feature.txt", "--verify-cmd", gate)
             second = self._local_bbx(rt, "review", *args)
-            self.assertEqual((second["verdict"], second["round"], second["repo_head_sha"]), ("PASS", 2, fixed["head_sha"]))
+            self.assertEqual((second["verdict"], second["round"], second["repo_head_sha"]), ("PASS", 2, fixed["landed_oid"]))
             self.assertEqual(payloads[2]["prior_review"], str(report))
             self.assertEqual(payloads[3]["prior_review"], str(report))
 
@@ -174,16 +174,22 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
             return complete(request, filename)
 
         with patch.object(self.runtime.runner, "run_turn", side_effect=deliver):
-            results = self.parallel_cli("work", [
-                (*args, "--verify-cmd", f"test -s {side}.txt", "--allow", f"{side}.txt")
-                for side, args in branch_args.items()
-            ])
+            with patch("assembly.bbx_cli.launch_jobs"):
+                results = self.parallel_cli("submit", [
+                    (*args, "--request-id", side, "--verify-cmd", f"test -s {side}.txt", "--allow", f"{side}.txt")
+                    for side, args in branch_args.items()
+                ])
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                jobs = [pool.submit(self._run_ticket, repo, result["tickets"][0]) for result in results]
+                for job in jobs:
+                    job.result()
+        heads = {branch: self.cli("wait", *branch_args[side], "--timeout-sec", "0")["landed_oid"]
+                 for side, branch in names.items()}
         workers = set()
         graphs = set()
         journals = set()
-        heads = {work["branch"]: work["head_sha"] for work in results}
-        for work in results:
-            run = self.cli("status", str(repo), work["run_id"])["run"]
+        for submitted in results:
+            run = self.cli("status", str(repo), submitted["run_id"])["run"]
             worker = Path(run["slices"]["s1"]["wt_real"])
             workers.add(worker)
             store = git(worker, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()

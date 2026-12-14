@@ -1,5 +1,6 @@
 """Isolated runtime, Git and release fixtures for assembly tests."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stdout
 from functools import cached_property
 from io import StringIO
@@ -97,6 +98,28 @@ class RuntimeTestBase(unittest.TestCase):
         receipt = json.loads(stdout.getvalue())
         self.assertEqual(code, expected_code, receipt)
         return receipt
+
+    def _run_ticket(self, repo, ticket):
+        return self.runtime.occ.run_job(Path(repo), lease_id=ticket["lease_id"], generation=ticket["generation"])
+
+    def _submit_wait(self, repo, *options, expected_code=0):
+        # Keep injected runner fixtures in process while exercising real registration, jobs and absorption.
+        branch = options[options.index("--branch") + 1]
+        with patch("assembly.bbx_cli.launch_jobs"):
+            submitted = self._local_bbx(self.runtime, "submit", repo, *options)
+        tickets = submitted["tickets"]
+        self.assertTrue(tickets)
+        with ThreadPoolExecutor(max_workers=len(tickets)) as pool:
+            jobs = [pool.submit(self._run_ticket, repo, ticket) for ticket in tickets]
+            for job in jobs:
+                job.result()
+        for ticket in tickets:
+            result = self._local_bbx(self.runtime, "wait", repo, "--branch", branch, "--timeout-sec", "0",
+                                     "--lease-ids", ticket["lease_id"], expected_code=expected_code)
+            self.assertEqual((result["run_id"], result["lease_id"]), (submitted["run_id"], ticket["lease_id"]))
+            if not expected_code:
+                self.assertEqual(result["state"], "ABSORBED")
+        return result
 
     def _local_hook(self, rt, event: str, stdin_text: str) -> tuple[int, str]:
         with patch.dict(os.environ, self._env()), redirect_stdout(StringIO()) as stdout:
