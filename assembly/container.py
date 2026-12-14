@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import re
@@ -18,7 +19,10 @@ from boxes.security_guard import SecurityGuard
 from boxes.worktree_occ import WorktreeOccEngine
 from contracts.ledger_contract import FactEventInput
 from contracts.lead_contract import LeadPort
-from contracts.runner_contract import TurnRequest, TurnResult
+from contracts.runner_contract import (
+    AUTO_ESCALATE_MAX_EFFORT, WORKER_REASONING_EFFORTS, BudgetEnvelope, TurnRequest, TurnResult,
+)
+from contracts.worktree_contract import BranchContract, DEFAULT_BATCH_MAX_ATTEMPTS
 from vocab import BbxError, parse_branch_ref, parse_commit_oid
 
 
@@ -76,13 +80,29 @@ class RuntimeContainer:
     log_dir: Path
     prompts_dir: Path
     relay: LeadPort
+    hooks_dir: Path | None = None
+
+    def worker_engine(self, attempts: int, width: int) -> WorktreeOccEngine:
+        return _worker_engine(self.guard, self.runner, self.ledger, self.hooks_dir, attempts, width)
 
 
 def safe_append_event(ledger: FactLedger, event: FactEventInput) -> str:
+    if event.action == "turn_preflight":
+        return str(ledger.append_event(event) or "")
     try:
         return str(ledger.append_event(event))
     except Exception:
         return ""
+
+
+def record_rejection(code: str, *, ledger: FactLedger | None = None, repo: str = "", budget: bool = False) -> None:
+    safe_append_event(
+        ledger if ledger is not None else FactLedger(resolve_log_dir()),
+        FactEventInput(
+            "bbx_cli", "budget_rejected" if budget else "cli_rejected", 2, True,
+            "BUDGET_REJECTED" if budget else "TOOL_EXEC_ERROR", repo=repo, raw_diag=code,
+        ),
+    )
 
 
 def merge_receipt_key(repo: str | Path, branch: str, verified_sha: str) -> str | None:
@@ -101,6 +121,8 @@ def merge_receipt_key(repo: str | Path, branch: str, verified_sha: str) -> str |
 
 
 def _turn_anomaly_type(turn: TurnResult) -> str:
+    if turn.reason == "LEDGER_WRITE_FAILED":
+        return "LEDGER_WRITE_FAILED"
     if turn.ok or turn.reason == "turn_cancelled":
         return "NONE"
     if turn.reason == "turn_timeout":
@@ -112,15 +134,21 @@ def _turn_anomaly_type(turn: TurnResult) -> str:
     return "TURN_EXEC_ERROR"
 
 
-def record_codex_turn_event(ledger: FactLedger, repo: str | Path, turn: TurnResult, started: float) -> str:
+def record_codex_turn_event(ledger: FactLedger, repo: str | Path, turn: TurnResult, started: float,
+                            attempt_id: str | None = None) -> str:
     duration_ms = int((time.monotonic() - started) * 1000)
     anomaly = _turn_anomaly_type(turn)
     repo_path = str(repo)
+    rejected = turn.reason == "budget_rejected"
+    if rejected:
+        anomaly = "BUDGET_REJECTED"
     return safe_append_event(
         ledger,
         FactEventInput(
             component="codex_runner",
-            action="turn_complete" if turn.ok else "turn_failed",
+            correlation_id=attempt_id,
+            idempotency_key=f"{attempt_id}:finish" if attempt_id else None,
+            action="budget_rejected" if rejected else "turn_complete" if turn.ok else "turn_failed",
             exit_code=turn.exit_code,
             is_anomaly=anomaly != "NONE",
             anomaly_type=anomaly,
@@ -156,19 +184,8 @@ def build_runtime(
         seatbelt_denied_paths=guard.worker_seatbelt_denied_paths,
     )
 
-    def logged_worker_turn(req: TurnRequest) -> TurnResult:
-        started = time.monotonic()
-        res = runner.run_turn(req)
-        evt_id = record_codex_turn_event(ledger, req.repo, res, started)
-        if evt_id and not res.preflight_event_id:
-            return replace(res, preflight_event_id=evt_id)
-        return res
-
-    occ = WorktreeOccEngine(
-        worker_turn=logged_worker_turn,
-        git_fence=guard.check_git_fence,
-        hooks_dir=resolve_hooks_dir(hooks_dir),
-    )
+    hooks = resolve_hooks_dir(hooks_dir)
+    occ = _worker_engine(guard, runner, ledger, hooks, DEFAULT_BATCH_MAX_ATTEMPTS, 1)
     return RuntimeContainer(
         guard=guard,
         ledger=ledger,
@@ -178,4 +195,83 @@ def build_runtime(
         log_dir=logs,
         prompts_dir=prompts_dir,
         relay=AgyRelay(cfg),
+        hooks_dir=hooks,
     )
+
+
+def check_budget(contract: BranchContract, model: str | None, effort: str | None,
+                 attempts: int, width: int) -> None:
+    levels = WORKER_REASONING_EFFORTS
+    if (attempts < 1 or (contract.max_attempts is not None and attempts > contract.max_attempts)
+            or (contract.max_parallel is not None and width > contract.max_parallel)
+            or (contract.deadline_ts is not None and time.time() >= contract.deadline_ts)
+            or (model and contract.frozen_model and model != contract.frozen_model)
+            or (effort and contract.max_effort and levels.index(effort) > levels.index(contract.max_effort))):
+        raise BbxError("budget", "BUDGET_REJECTED", exit_code=2)
+
+
+def _worker_engine(guard: SecurityGuard, runner: CodexRunner, ledger: FactLedger, hooks: Path | None,
+                   attempts: int, width: int) -> WorktreeOccEngine:
+    # Each CLI dispatch owns its retry window. OCC persists actual starts across dispatches.
+    consumed = {}
+
+    def logged_worker_turn(req: TurnRequest) -> TurnResult:
+        prompt = json.loads(req.prompt)
+        rid, sid = prompt["run_id"], prompt["slice_id"]
+        run = occ.status(Path(req.repo), rid, sid)["run"]
+        contract = BranchContract(**run["branch_contract"])
+        rounds = run["slices"][sid]["rounds"]
+        remaining = attempts - consumed.get((rid, sid), 0)
+        if contract.max_attempts is not None:
+            # A recovered worker without a start report cannot prove unused quota.
+            reports = [row.get("turn", {}).get("metrics", {}).get("started_attempt_ids")
+                       for row in rounds[:-1] if row["dispatch_kind"] == "worker"]
+            used = sum(len(ids) if ids is not None else contract.max_attempts for ids in reports)
+            remaining = min(remaining, contract.max_attempts - used)
+        prefix = f'{run["instance_id"]}:{rid}:{sid}:{prompt["round_id"]}'
+        reserved = []
+        failure = None
+
+        def reserve(previous: str | None) -> str:
+            nonlocal failure
+            if previous != (reserved[-1] if reserved else None) or len(reserved) >= remaining:
+                raise BbxError("budget", "BUDGET_REJECTED")
+            attempt_id = f"{prefix}:{len(reserved) + 1}"
+            try:
+                event_id = safe_append_event(ledger, FactEventInput(
+                    "codex_runner", "turn_preflight", 0, repo=req.repo, workspace=req.repo,
+                    idempotency_key=f"{attempt_id}:reserve", correlation_id=attempt_id,
+                ))
+                if not event_id:
+                    raise BbxError("ledger", "LEDGER_WRITE_FAILED")
+            except (BbxError, OSError) as exc:
+                failure = BbxError("ledger", "LEDGER_WRITE_FAILED")
+                raise failure from exc
+            reserved.append(attempt_id)
+            return attempt_id
+
+        started = time.monotonic()
+        try:
+            check_budget(contract, req.model, req.effort, remaining, width)
+            budget = BudgetEnvelope(
+                frozen_model=contract.frozen_model, max_effort=contract.max_effort or AUTO_ESCALATE_MAX_EFFORT,
+                max_attempts=remaining, max_parallel=contract.max_parallel or width,
+                deadline_ts=contract.deadline_ts, attempt_id=reserve(None),
+            )
+            res = runner.run_turn(replace(req, budget=budget, reserve_attempt=reserve))
+            if failure:
+                res = replace(res, ok=False, exit_code=1, reason=failure.code, phase=failure.phase)
+        except BbxError as exc:
+            reason = "budget_rejected" if exc.phase == "budget" else exc.code
+            res = TurnResult(False, exc.exit_code, session_id=req.session_id, phase=exc.phase, reason=reason)
+
+        ids = res.started_attempt_ids
+        consumed[rid, sid] = consumed.get((rid, sid), 0) + len(ids)
+        res = replace(res, metrics={**res.metrics, "started_attempt_ids": list(ids)})
+        for attempt_id in reserved[:-1]:
+            record_codex_turn_event(ledger, req.repo, TurnResult(False, 1, reason="tier_retry"), started, attempt_id)
+        evt_id = record_codex_turn_event(ledger, req.repo, res, started, reserved[-1] if reserved else None)
+        return replace(res, preflight_event_id=res.preflight_event_id or evt_id or None)
+
+    occ = WorktreeOccEngine(worker_turn=logged_worker_turn, git_fence=guard.check_git_fence, hooks_dir=hooks)
+    return occ

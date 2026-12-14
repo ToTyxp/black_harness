@@ -150,8 +150,14 @@ def handle_turn(notice, tid, turn_id, cwd, prompt_text, prompt, instructions, mu
 
         target_match = re.search(r"SLICE_TARGET=([^\s\",]+)", prompt_text)
         edit_match = re.search(r"SLICE_EDIT=([^\s:\" ,]+):(\d+):([\w-]+)", prompt_text)
-        if target_match or edit_match:
+        if "NO_COMMITS" in prompt_text:
+            out_text = json.dumps({
+                "state": "completed", "summary": "No commit", "assumptions": [],
+                "deliverables": [{"path": "missing.txt", "op": "add"}],
+            })
+        elif target_match or edit_match:
             state = "completed"
+            op = "modify"
             if edit_match:
                 rel, line, value = edit_match.groups()
                 edit_shared_file(cwd, rel, int(line), value, ".task-tmp/prior-slice.patch" in prompt["note"])
@@ -159,6 +165,7 @@ def handle_turn(notice, tid, turn_id, cwd, prompt_text, prompt, instructions, mu
             else:
                 rel = target_match.group(1)
                 target = cwd / rel
+                op = "modify" if target.exists() else "add"
                 target.parent.mkdir(parents=True, exist_ok=True)
                 first = prompt["round_id"] == "r1"
                 content = "unverified" if first and "HEAL_VERIFY" in prompt_text else f"delivered {rel}"
@@ -179,6 +186,7 @@ def handle_turn(notice, tid, turn_id, cwd, prompt_text, prompt, instructions, mu
                 "summary": ("verify_cmd ./missing-verifier failed because the executable is missing."
                             if state == "blocked" else f"Delivered {rel}"),
                 "assumptions": [],
+                "deliverables": [{"path": rel, "op": op}],
             })
         elif "COW_MUTATE_PROBE" in prompt_text:
             (cwd / "cow_probe.txt").write_text("mutated-in-cow\n", encoding="utf-8")
@@ -219,7 +227,7 @@ class AssemblyFakeCodex(FakeCodex):
             "instructions": params.get("developerInstructions", ""),
             "multi_agent": params.get("config", {}).get("features", {}).get("multi_agent", False),
         }
-        self.reply(request_id, {"thread": {"id": tid}})
+        self.reply(request_id, {"thread": {"id": tid}, "model": params.get("model") or "fake"})
 
     def start_turn(self, method, request_id, params):
         tid = params.get("threadId") or next(iter(self.threads))
@@ -235,6 +243,15 @@ class AssemblyFakeCodex(FakeCodex):
             prompt = None
         if isinstance(prompt, dict) and "round_id" in prompt and isinstance(prompt.get("intent"), str):
             prompt_text = prompt["intent"]
+        if "TRACE_START" in prompt_text:
+            with (cwd / ".task-tmp/starts").open("a") as stream:
+                print(params.get("effort"), params.get("serviceTier"), file=stream)
+        if "TIER_RETRY" in prompt_text and params.get("serviceTier") == "ultrafast":
+            self.notice("turn/completed", threadId=tid, turn={
+                "id": turn_id, "status": "failed",
+                "error": {"message": "Requested service tier ultrafast is not available for this model"},
+            })
+            return
         interrupted = self.active[tid] = threading.Event()
         threading.Thread(
             target=handle_turn,

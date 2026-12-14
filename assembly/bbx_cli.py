@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from dataclasses import asdict
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 from stat import S_ISREG
@@ -23,7 +24,7 @@ if not __package__:
 from assembly.confirmation import confirm_merge
 from assembly.container import (
     RuntimeContainer, agy_brain_dir, build_runtime, find_agy_session, merge_receipt_key, record_codex_turn_event,
-    safe_append_event,
+    check_budget, record_rejection, safe_append_event,
 )
 from contracts.cli_contract import (
     CLI_CONTRACT_VERSION, build_bbx_parser, decode_bbx_namespace, extract_mcp_verify_cmds, validate_bbx_decoded_options,
@@ -52,16 +53,34 @@ def _parse_expect_round(raw: str | None) -> int | None:
     raise BbxError("cli", "INVALID_EXPECT_ROUND", f"Invalid --expect-round value: {raw!r}", exit_code=2)
 
 
-def _parse_max_attempts(raw: str | None, *, default: int) -> int:
+def _positive_limit(raw: str | None, flag: str) -> int | None:
     if raw is None:
-        return default
+        return None
     try:
         attempts = int(raw)
         if attempts > 0:
             return attempts
     except ValueError:
         pass
-    raise BbxError("cli", "INVALID_ARGUMENTS", "--max-attempts requires a positive integer", exit_code=2)
+    raise BbxError("cli", "INVALID_ARGUMENTS", f"{flag} requires a positive integer", exit_code=2)
+
+
+def _deadline(raw: str | None) -> float | None:
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+        if math.isfinite(value) and value > 0:
+            return value
+    except ValueError:
+        pass
+    raise BbxError("cli", "INVALID_ARGUMENTS", "--deadline-ts requires a positive finite timestamp", exit_code=2)
+
+
+def _attempt_limit(args: Namespace, contract: BranchContract, requested: int | None, default: int, width: int) -> int:
+    limit = requested or min(default, contract.max_attempts or default)
+    check_budget(contract, args.model, args.effort, limit, width)
+    return limit
 
 
 def _read_stdin_json(*, phase: str) -> Any:
@@ -204,7 +223,14 @@ def _handle_branch(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
     _check_host_paths(rt, "branch", {"repo": str(args.repo), "plan": args.plan})
     _check_verifiers(rt, "branch", args.repo, {"gate": args.gate})
     plan = _source_file(args.plan, "--plan", "branch")
+    if args.frozen_model is not None and not args.frozen_model.strip():
+        raise BbxError("cli", "INVALID_ARGUMENTS", "--frozen-model cannot be blank", exit_code=2)
     contract = BranchContract(
+        frozen_model=args.frozen_model.strip() if args.frozen_model else None,
+        max_effort=args.max_effort,
+        max_attempts=_positive_limit(args.max_attempts, "--max-attempts"),
+        max_parallel=_positive_limit(args.max_parallel, "--max-parallel"),
+        deadline_ts=_deadline(args.deadline_ts),
         plan=plan,
         goal=(args.goal or "").strip(),
         gate=args.gate,
@@ -298,10 +324,21 @@ def _handle_work(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
     first_spec = first.get("spec", first)
     first_intent = first_spec.get("intent") if isinstance(first_spec, Mapping) else None
     goal = requested_goal if requested_goal is not None else first_intent or args.branch
-    res = dict(rt.occ.work(
+    requested = _positive_limit(args.max_attempts, "--max-attempts")
+    if frozen_run:
+        contract = BranchContract(**frozen_run["branch_contract"])
+    else:
+        try:
+            contract = rt.occ.active_branch(args.repo, args.branch).contract
+        except BbxError as exc:
+            if exc.code != "CHILD_WORKTREE_REQUIRED":
+                raise
+            contract = BranchContract()
+    attempts = _attempt_limit(args, contract, requested, DEFAULT_BATCH_MAX_ATTEMPTS, len(slices))
+    res = dict(rt.worker_engine(attempts, len(slices)).work(
         args.repo, branch=args.branch, goal=goal, slices=slices,
         run_id=args.run_id, model=args.model, effort=args.effort,
-        max_attempts=_parse_max_attempts(args.max_attempts, default=DEFAULT_BATCH_MAX_ATTEMPTS),
+        max_attempts=attempts,
         default_verify_cmd=args.verify_cmd, agy_session_dir=agy_session_dir,
     ))
     ok = bool(res.get("ok"))
@@ -458,8 +495,11 @@ def _handle_review(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
 
 def _handle_run(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
     expect_round = _parse_expect_round(args.expect_round)
+    requested = _positive_limit(args.max_attempts, "--max-attempts")
+    run = rt.occ.status(args.repo, args.run_id)["run"]
+    attempts = _attempt_limit(args, BranchContract(**run["branch_contract"]), requested, DEFAULT_SLICE_MAX_ATTEMPTS, 1)
     res = dict(
-        rt.occ.run_slice(
+        rt.worker_engine(attempts, 1).run_slice(
             args.repo,
             args.run_id,
             args.slice_id,
@@ -470,7 +510,7 @@ def _handle_run(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], 
             note=args.note or "",
             findings=args.findings,
             expect_round=expect_round,
-            max_attempts=_parse_max_attempts(args.max_attempts, default=DEFAULT_SLICE_MAX_ATTEMPTS),
+            max_attempts=attempts,
             fresh_session=bool(args.fresh_session),
             rebase_target=bool(args.rebase_target),
         )
@@ -735,6 +775,8 @@ def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | Non
         description="Headless BBX V10 sandboxed worker & OCC runtime",
         resolve_repo=False,
     )
+    rt = container
+    args = None
     try:
         parsed = parser.parse_args(argv)
         try:
@@ -746,6 +788,9 @@ def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | Non
         _emit(payload)
         return code
     except BbxError as exc:
+        if args is None or exc.exit_code == 2 or exc.phase in ("budget", "spec", "cli"):
+            record_rejection(exc.code, ledger=rt.ledger if rt else None,
+                             repo=str(getattr(args, "repo", "") or ""), budget=exc.phase == "budget")
         _emit(exc.to_payload())
         return exc.exit_code or 1
     except Exception as exc:

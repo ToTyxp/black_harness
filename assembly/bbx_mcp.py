@@ -335,6 +335,12 @@ class _Bridge:
             if not isinstance(arguments, dict):
                 raise ValueError("BBX tool arguments must be an object")
             argv, payload = mcp_args_to_cli_argv(subcommand, arguments)
+        except ValueError as exc:
+            from assembly.container import record_rejection
+
+            record_rejection("INVALID_ARGUMENTS")
+            return _tool_result(json.dumps({"ok": False, "error": str(exc)}), failed=True)
+        try:
             target = _runtime_bin()
             version = self._runtime_version(target, cancelled, deadline)
             if version != CLI_CONTRACT_VERSION:
