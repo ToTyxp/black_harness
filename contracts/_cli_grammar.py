@@ -9,7 +9,10 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 from .worktree_contract import BRANCH_COORDINATORS
 from .lead_contract import LEAD_TIERS, RELAY_RESUME
 
-from .runner_contract import VALID_REASONING_EFFORTS, WORKER_REASONING_EFFORTS
+from .model_policy import WORKER_REASONING_EFFORTS, resolve_role_turn_policy
+
+_REVIEW = resolve_role_turn_policy("review")
+_EXEC = resolve_role_turn_policy("exec")
 
 
 @dataclass(frozen=True)
@@ -94,8 +97,8 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--protect"),
             OptionSpec("--out", file_operand=True),
             OptionSpec("--agy-session"),
-            OptionSpec("--effort", choices=VALID_REASONING_EFFORTS),
-            OptionSpec("--model"),
+            OptionSpec("--effort", choices=_REVIEW.allowed_efforts, default=_REVIEW.effort),
+            OptionSpec("--model", default=_REVIEW.model),
         ),
     ),
     "exec": SubcommandSpec(
@@ -107,8 +110,8 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--schema", file_operand=True),
             OptionSpec("--out", file_operand=True),
             OptionSpec("--sandbox", default="readonly", choices=("readonly", "cow")),
-            OptionSpec("--effort", choices=VALID_REASONING_EFFORTS),
-            OptionSpec("--model"),
+            OptionSpec("--effort", choices=_EXEC.allowed_efforts, default=_EXEC.effort),
+            OptionSpec("--model", default=_EXEC.model),
             OptionSpec("--session"),
             OptionSpec("--agy-session"),
             OptionSpec("--multi-agent", dest="multi_agent", takes_value=False),

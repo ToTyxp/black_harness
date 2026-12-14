@@ -75,6 +75,16 @@ class CliContractTests(unittest.TestCase):
                 self.parser.parse_args([command, *args])
             self.assertEqual(parse_bbx_subcommand_args(command, args), (None, []))
 
+    def test_review_default_and_overrides_through_mcp_and_cli(self):
+        for effort in (None, *VALID_REASONING_EFFORTS):
+            arguments = {"repo": "/repo", "branch": "feat/test"}
+            if effort is not None:
+                arguments["effort"] = effort
+            argv, _ = mcp_args_to_cli_argv("review", arguments)
+            self.assertEqual(self.parser.parse_args(argv).effort, effort or "high")
+        work = self.parser.parse_args(["work", "/repo", "--branch=feat/test"])
+        self.assertIsNone(work.effort)
+
     def test_effort_choices_apply_to_cli_and_mcp(self):
         self.assertEqual(WORKER_REASONING_EFFORTS, ("low", "medium", "high"))
         self.assertEqual(DEFAULT_WORKER_EFFORT, "medium")
@@ -335,6 +345,7 @@ class McpContractTests(unittest.TestCase):
         self.assertEqual(schemas["exec"]["allOf"], [{"oneOf": [{"required": ["prompt"]}, {"required": ["prompt_text"]}]}])
         self.assertNotIn("allOf", schemas["work"])
         self.assertNotIn("allOf", schemas["review"])
+        self.assertEqual(schemas["review"]["properties"]["effort"]["default"], "high")
         for name in ("work", "run"):
             self.assertEqual(schemas[name]["properties"]["effort"]["enum"], list(WORKER_REASONING_EFFORTS))
         for name in ("review", "exec"):

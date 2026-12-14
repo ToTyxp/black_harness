@@ -12,7 +12,7 @@ from ._cli_options import (
     _JSON_OPTIONS, _SCOPE_KEYS, _STRING_LIST_OPTIONS, _json_option_error,
     _option_rules_error, _string_list_error, parse_string_list_option,
 )
-from .runner_contract import WORKER_REASONING_EFFORTS
+from .model_policy import WORKER_REASONING_EFFORTS
 
 MCP_SERVER_KEY = "bbx"
 MCP_PLUGIN_SERVER_NAMES = frozenset({"bbx", "bbx-runtime_bbx"})

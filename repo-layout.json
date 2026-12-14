@@ -6,6 +6,7 @@
     "Makefile",
     "README.md",
     "doc-budgets.json",
+    "model-policy.json",
     "repo-layout.json"
   ]
 }

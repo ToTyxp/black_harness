@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Tuple
+from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Tuple, cast
 
 from .guard_contract import RpcApprovalDecision, RpcApprovalRequest
+from .model_policy import (
+    AUTO_ESCALATE_MAX_EFFORT, DEFAULT_SERVICE_TIER_PREFERENCE, DEFAULT_WORKER_EFFORT,
+    VALID_REASONING_EFFORTS, VALID_SERVICE_TIERS, WORKER_REASONING_EFFORTS, resolve_role_turn_policy,
+)
 
 SandboxMode = Literal["readonly", "cow", "worktree"]
 
@@ -22,13 +26,7 @@ MODEL_CATALOG_REFRESH_TTL_SEC = 120.0
 SERVICE_TIER_FALLBACK_TTL_SEC = 120.0
 MAX_CONSECUTIVE_CMD_FAILURES = 4
 MAX_CONSECUTIVE_APPROVAL_DENIALS = 3
-VALID_REASONING_EFFORTS: Tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
-WORKER_REASONING_EFFORTS: Tuple[str, ...] = ("low", "medium", "high")
-DEFAULT_WORKER_EFFORT: str = "medium"
-AUTO_ESCALATE_MAX_EFFORT: str = WORKER_REASONING_EFFORTS[-1]
 VALID_DELIVERABLE_OPS: Tuple[str, ...] = ("add", "modify", "delete", "rename")
-VALID_SERVICE_TIERS: Tuple[str, ...] = ("ultrafast", "fast", "default", "flex")
-DEFAULT_SERVICE_TIER_PREFERENCE: Tuple[str, ...] = ("ultrafast", "fast")
 VALID_TOOL_KINDS: frozenset[str] = frozenset({
     "commandExecution",
     "fileChange",
@@ -41,24 +39,13 @@ VALID_TOOL_KINDS: frozenset[str] = frozenset({
 
 
 def validate_worker_effort(raw: Optional[str]) -> Optional[str]:
-    """Validate an optional explicit worker effort; returns normalized value or None when blank."""
-    if raw is None:
-        return None
-    if not isinstance(raw, str):
-        raise ValueError("effort must be a reasoning effort")
-    cleaned = raw.strip().lower()
-    if not cleaned:
-        return None
-    if cleaned not in WORKER_REASONING_EFFORTS:
-        raise ValueError(
-            f"Invalid worker reasoning effort: {raw} (expected one of {', '.join(WORKER_REASONING_EFFORTS)})"
-        )
-    return cleaned
+    """Validate and normalize a supplied slice effort."""
+    return None if raw is None else resolve_worker_effort(raw)
 
 
 def resolve_worker_effort(explicit: Optional[str] = None, spec_effort: Optional[str] = None) -> str:
-    """Single entry point resolving effective worker effort from explicit override, spec, or default."""
-    return validate_worker_effort(explicit) or validate_worker_effort(spec_effort) or DEFAULT_WORKER_EFFORT
+    policy = resolve_role_turn_policy("worker", effort=explicit, spec_effort=spec_effort)
+    return cast(str, policy.effort)
 
 
 def escalate_effort(
@@ -67,14 +54,12 @@ def escalate_effort(
     max_effort: str = AUTO_ESCALATE_MAX_EFFORT,
 ) -> str:
     """Monotonically escalate worker reasoning effort by one tier, capped at max_effort."""
-    cap = max_effort if max_effort in VALID_REASONING_EFFORTS else AUTO_ESCALATE_MAX_EFFORT
-    cap_idx = VALID_REASONING_EFFORTS.index(cap)
-    cleaned = (effective_effort or "").strip().lower()
-    if cleaned in VALID_REASONING_EFFORTS:
-        idx = VALID_REASONING_EFFORTS.index(cleaned)
-        return VALID_REASONING_EFFORTS[min(idx + 1, cap_idx)]
-    default_idx = VALID_REASONING_EFFORTS.index(DEFAULT_WORKER_EFFORT)
-    return VALID_REASONING_EFFORTS[min(default_idx + 1, cap_idx)]
+    if max_effort not in WORKER_REASONING_EFFORTS:
+        raise ValueError(f"Invalid worker max_effort: {max_effort!r}")
+    current = DEFAULT_WORKER_EFFORT if effective_effort is None else effective_effort.strip().lower()
+    idx = VALID_REASONING_EFFORTS.index(current)
+    return VALID_REASONING_EFFORTS[min(idx + 1, WORKER_REASONING_EFFORTS.index(max_effort))]
+
 
 DELIVERABLE_ITEM_SCHEMA: Mapping[str, Any] = {
     "type": "object",

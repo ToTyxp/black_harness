@@ -1,0 +1,79 @@
+"""Exercise policy loading and turn resolution independently of the runtime."""
+
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from contracts.model_policy import MODEL_POLICY_PATH, load_model_policy, resolve_role_turn_policy
+from contracts.runner_contract import (
+    DEFAULT_SERVICE_TIER_PREFERENCE, VALID_REASONING_EFFORTS, VALID_SERVICE_TIERS,
+    WORKER_REASONING_EFFORTS, escalate_effort, resolve_worker_effort,
+)
+
+
+class ModelPolicyTests(unittest.TestCase):
+    def test_role_defaults_and_explicit_overrides(self):
+        for role, model, effort in (
+            ("worker", None, "medium"),
+            ("review", None, "high"),
+            ("exec", None, None),
+            ("plan_audit", "gpt-6.3-astra", None),
+            ("deputy", "gpt-6.3-astra", None),
+        ):
+            with self.subTest(role=role):
+                policy = resolve_role_turn_policy(role)
+                self.assertEqual((policy.model, policy.effort), (model, effort))
+                levels = WORKER_REASONING_EFFORTS if role == "worker" else VALID_REASONING_EFFORTS
+                self.assertEqual(policy.allowed_efforts, levels)
+                self.assertEqual(policy.service_tier_preference, DEFAULT_SERVICE_TIER_PREFERENCE)
+                for level in levels:
+                    override = resolve_role_turn_policy(role, model="custom", effort=level)
+                    self.assertEqual((override.model, override.effort), ("custom", level))
+                self.assertEqual(resolve_role_turn_policy(role), policy)
+        self.assertEqual(VALID_REASONING_EFFORTS, ("low", "medium", "high", "xhigh", "max"))
+        self.assertEqual(DEFAULT_SERVICE_TIER_PREFERENCE, ("ultrafast", "fast"))
+        explicit = resolve_role_turn_policy("worker", service_tier=" FLEX ")
+        self.assertEqual(explicit.service_tier_preference, ("flex",))
+        self.assertEqual(VALID_SERVICE_TIERS, ("ultrafast", "fast", "default", "flex"))
+
+    def test_worker_precedence_and_invalid_inputs(self):
+        self.assertEqual(resolve_role_turn_policy("worker", spec_effort="low").effort, "low")
+        self.assertEqual(resolve_worker_effort(" HIGH ", "low"), "high")
+        for role, kwargs in (
+            ("exec", {"service_tier": "unknown"}),
+            ("unknown", {}), ("worker", {"effort": "xhigh"}), ("worker", {"spec_effort": "max"}),
+            ("review", {"effort": ""}), ("exec", {"effort": 1}), ("deputy", {"model": " "}),
+            ("review", {"spec_effort": "low"}), ("plan_audit", {"effort": "unknown"}),
+        ):
+            with self.subTest(role=role, kwargs=kwargs), self.assertRaises(ValueError):
+                resolve_role_turn_policy(role, **kwargs)
+        with self.assertRaises(ValueError):
+            escalate_effort("medium", max_effort="max")
+
+    def test_loader_rejects_invalid_or_missing_policy(self):
+        original = MODEL_POLICY_PATH.read_text(encoding="utf-8")
+        with TemporaryDirectory() as root:
+            path = Path(root) / "model-policy.json"
+            with self.assertRaises(FileNotFoundError):
+                load_model_policy(path)
+            for keys, value in (
+                (("schema_version",), True), (("extra",), 1), (("roles",), {}),
+                (("roles", "worker", "effort"), "max"), (("roles", "review", "effort"), None),
+                (("roles", "exec", "model"), ""), (("roles", "plan_audit", "model"), None),
+                (("roles", "deputy", "typo"), 1), (("worker_max_effort",), "low"),
+                (("reasoning_efforts",), ["medium"]), (("service_tiers",), []),
+                (("service_tier_preference",), ["fast", "fast"]),
+                (("service_tier_preference",), ["unknown"]),
+            ):
+                data = json.loads(original)
+                target = data
+                for key in keys[:-1]:
+                    target = target[key]
+                target[keys[-1]] = value
+                path.write_text(json.dumps(data), encoding="utf-8")
+                with self.subTest(keys=keys), self.assertRaises(ValueError):
+                    load_model_policy(path)
+            path.write_text('{"schema_version": 1,' + original.lstrip()[1:], encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                load_model_policy(path)
