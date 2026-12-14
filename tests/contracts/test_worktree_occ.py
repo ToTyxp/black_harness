@@ -11,7 +11,7 @@ from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _jj_backend, _delivery, _git
 from boxes.worktree_occ.hooks.rules import check_path
 from contracts.runner_contract import (
-    AUTO_ESCALATE_MAX_EFFORT, DEFAULT_WORKER_EFFORT, TurnRequest, TurnResult,
+    AUTO_ESCALATE_MAX_EFFORT, DEFAULT_WORKER_EFFORT, WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult,
 )
 from contracts.worktree_contract import WORK_VERIFY_PASS_TAIL_CHARS
 from tests.contracts._occ_test_base import OccTestBase, complete, parsed_prompt
@@ -85,7 +85,7 @@ class WorktreeOccExam(OccTestBase):
             self.assertNotIn("agy_session_dir_instructions", payload)
             self.assertEqual(request.instructions.count("strictly read-only references"), 1)
             self.assertNotIn("goal", payload)
-            self.assertIn("deliverables", request.output_schema["required"])
+            self.assertEqual(request.output_schema, WORKER_RECEIPT_SCHEMA)
             self.assertTrue(all(field["description"] for field in request.output_schema["properties"].values()))
             self.assertEqual((request.model, request.effort), ("exam-model", "high"))
             self.edit(request, destination="README.md")

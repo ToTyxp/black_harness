@@ -13,8 +13,8 @@ from unittest.mock import patch
 from assembly.bbx_cli import main as bbx_main
 from contracts.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
-from tests.assembly.fake_codex_server import commit_file
 from tests.assembly.fixtures import commit, git, ledger_rows
+from tests.contracts._occ_test_base import complete
 
 
 PASS = TurnResult(True, 0, raw_text='{"verdict":"PASS","intent_aligned":true}')
@@ -54,8 +54,7 @@ class AssemblyBranchDeliveryTests(_assembly_test_base.RuntimeTestBase):
                 if prior:
                     self.assertEqual(json.loads(Path(prior).read_bytes())["verdict"], "ISSUES_FOUND")
                 (cwd / "feature.txt").write_text(text + "\n", encoding="utf-8")
-                commit_file(cwd, "feature.txt", envelope["slice_id"])
-                return TurnResult(True, 0, worker_state="completed")
+                return complete(request, "feature.txt")
             self.assertEqual(request.sandbox, "cow")
             self.assertNotEqual(cwd, child)
             self.assertEqual(git(cwd, "rev-parse", "HEAD").stdout.strip(), envelope["head_sha"])
@@ -172,8 +171,7 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
             cwd = Path(request.cwd)
             workers_ready.wait(timeout=5)
             (cwd / filename).write_text("delivered\n", encoding="utf-8")
-            commit_file(cwd, filename, prompt["slice_id"])
-            return TurnResult(True, 0, worker_state="completed")
+            return complete(request, filename)
 
         with patch.object(self.runtime.runner, "run_turn", side_effect=deliver):
             results = self.parallel_cli("work", [
@@ -327,7 +325,7 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
         self.assertFalse(reviewed["gate_only_refresh"])
         self.assertEqual(reviewed["verdict"], "ISSUES_FOUND")
 
-    def test_tree_review_uses_model_for_unreviewed_changes_or_blocking_report(self) -> None:
+    def test_tree_requires_frozen_child_review_and_reviews_uncovered_trunk_changes(self) -> None:
         cases = ("unreviewed child", "alternate child plan", "direct trunk commit", "blocking trunk report")
         alternate_plan = self.tmp / "alternate.md"
         alternate_plan.write_text("Review a different objective.\n", encoding="utf-8")
@@ -342,17 +340,32 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
                 trunk = Path(self.cli("branch", *trunk_args, "--goal", "Integrate", "--gate", "true")["child_wt"])
                 child = Path(self.cli("branch", *child_args, "--base", "feat/tree",
                                       "--goal", "Deliver", "--gate", "true")["child_wt"])
+                parent_before = git(trunk, "rev-parse", "HEAD").stdout.strip()
                 git(child, "commit", "--allow-empty", "-m", "Child change")
                 child_head = git(child, "rev-parse", "HEAD").stdout.strip()
-                frozen_review = case not in ("unreviewed child", "alternate child plan")
-                if case != "unreviewed child":
-                    options = ("--plan", str(alternate_plan)) if case == "alternate child plan" else ()
+                if case == "alternate child plan":
                     with patch.object(self.runtime.runner, "run_turn", return_value=PASS):
-                        reviewed = self.cli("review", *child_args, *options)
-                    self.assertIs(reviewed["frozen_objective_reviewed"], frozen_review)
+                        alternate = self.cli("review", *child_args, "--plan", str(alternate_plan))
+                    self.assertEqual(alternate["verdict"], "PASS")
+                    self.assertFalse(alternate["frozen_objective_reviewed"])
+                if case in ("unreviewed child", "alternate child plan"):
+                    denied = self.cli("merge-branch", str(repo), "feat/tree--child", child_head, expected_code=1)
+                    self.assertEqual(denied["code"], "DELIVERY_REVIEW_REQUIRED")
+                    self.assertEqual(git(trunk, "rev-parse", "HEAD").stdout.strip(), parent_before)
+                with patch.object(self.runtime.runner, "run_turn", return_value=PASS):
+                    reviewed = self.cli("review", *child_args)
+                self.assertTrue(reviewed["frozen_objective_reviewed"])
+                self.assertEqual((reviewed["verdict"], reviewed["reviewed_sha"]), ("PASS", child_head))
                 merged = self.cli("merge-branch", str(repo), "feat/tree--child", child_head)
-                self.assertIs(merged["merged_child"]["review_passed"], frozen_review)
+                self.assertTrue(merged["merged_child"]["review_passed"])
                 self.assertEqual(git(trunk, "rev-parse", "HEAD").stdout.strip(), child_head)
+                if case in ("unreviewed child", "alternate child plan"):
+                    with patch.object(self.runtime.runner, "run_turn") as model:
+                        aggregate = self.cli("review", *trunk_args)
+                        model.assert_not_called()
+                    self.assertTrue(aggregate["gate_only_refresh"])
+                    self.assertEqual(aggregate["reviewed_sha"], child_head)
+                    continue
                 if case == "direct trunk commit":
                     (trunk / "direct.txt").write_text("unreviewed\n", encoding="utf-8")
                     git(trunk, "add", "direct.txt")

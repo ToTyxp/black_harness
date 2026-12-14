@@ -10,9 +10,9 @@ from unittest.mock import patch
 from contracts.runner_contract import TurnRequest, TurnResult
 from contracts.worktree_contract import BranchContract
 from tests.assembly import _assembly_test_base
-from tests.assembly.fake_codex_server import commit_file
 from tests.assembly.fixtures import git, ledger_rows
 from tests.contracts import test_occ_stage_recovery
+from tests.contracts._occ_test_base import complete
 
 
 class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
@@ -25,12 +25,30 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}))
 
     @staticmethod
-    def _commit_worker_file(request: TurnRequest, filename: str, content: str) -> None:
-        cwd = Path(request.cwd)
-        target = cwd / filename
+    def _deliver_file(request: TurnRequest, filename: str, content: str, *,
+                      session_id: str | None = None) -> TurnResult:
+        target = Path(request.cwd) / filename
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-        commit_file(cwd, filename, json.loads(request.prompt)["slice_id"])
+        return complete(request, filename, session_id=session_id)
+
+    def test_runner_rejects_incomplete_worker_receipt_before_export(self) -> None:
+        repo = self.tmp / "invalid-receipt"
+        self.init_repo(repo)
+        runner = self.runtime.runner
+        response = {"status": 0, "final": '{"state":"completed"}'}
+        with patch.dict(os.environ, self._env()), patch.object(runner, "_ensure_pool"), patch.object(
+            runner, "_run", return_value=response,
+        ) as send:
+            batch = self._local_bbx(
+                self.runtime, "work", str(repo), "--branch", "feat/receipt", "--intent", "Add ready.txt",
+                "--verify-cmd", "test -s ready.txt", expected_code=1,
+            )
+        send.assert_called_once()
+        [result] = batch["results"]
+        self.assertEqual((result["turn"]["phase"], result["reason"]), ("receipt", "receipt_invalid"))
+        self.assertNotIn("pinned_oid", result)
+        self.assertFalse(result["staged"])
 
     def test_review_receipt_exposes_turn_metrics(self) -> None:
         repo = self.tmp / "review-metrics"
@@ -58,8 +76,7 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         slices_file.write_text(json.dumps(slices), encoding="utf-8")
 
         def worker(request: TurnRequest) -> TurnResult:
-            self._commit_worker_file(request, json.loads(request.prompt)["slice_id"] + ".txt", "delivered\n")
-            return TurnResult(True, 0, worker_state="completed")
+            return self._deliver_file(request, json.loads(request.prompt)["slice_id"] + ".txt", "delivered\n")
 
         with patch.object(self.runtime.runner, "run_turn", side_effect=worker):
             work = self._local_bbx(
@@ -125,8 +142,7 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         def worker(request: TurnRequest) -> TurnResult:
             first = json.loads(request.prompt)["round_id"] == "r1"
             content = "unverified\n" if first else "delivered src/file.txt\n"
-            self._commit_worker_file(request, "src/file.txt", content)
-            return TurnResult(True, 0, worker_state="completed", session_id="first" if first else "fresh")
+            return self._deliver_file(request, "src/file.txt", content, session_id="first" if first else "fresh")
 
         with patch.object(self.runtime.runner, "run_turn", side_effect=worker):
             batch = self._local_bbx(
@@ -155,8 +171,7 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         contract = BranchContract(goal="Frozen branch goal")
 
         def worker(request: TurnRequest) -> TurnResult:
-            self._commit_worker_file(request, "ready.txt", "delivered\n")
-            return TurnResult(True, 0, worker_state="completed")
+            return self._deliver_file(request, "ready.txt", "delivered\n")
 
         for run_id, objective, intent_args in (
             ("with-intent", {"intent": "Deliver ready.txt"}, ("--intent", "Deliver ready.txt")),
@@ -199,8 +214,7 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         )
 
         def worker(request: TurnRequest) -> TurnResult:
-            self._commit_worker_file(request, "ready.txt", "delivered\n")
-            return TurnResult(True, 0, worker_state="completed")
+            return self._deliver_file(request, "ready.txt", "delivered\n")
 
         with patch.object(rt.runner, "run_turn", side_effect=worker) as run:
             failed = self._local_bbx(rt, *args, expected_code=1)

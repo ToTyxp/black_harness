@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from contracts.runner_contract import (
-    DELIVERABLE_ITEM_SCHEMA, WORKER_RECEIPT_SCHEMA, BudgetEnvelope, TurnRequest, TurnResult,
+    WORKER_RECEIPT_SCHEMA, BudgetEnvelope, TurnRequest, TurnResult,
     escalate_effort, resolve_worker_effort, validate_worker_effort,
 )
 from contracts.worktree_contract import AUTO_HEALABLE_REASONS
@@ -100,20 +100,6 @@ WORKER_HARNESS_INSTRUCTIONS = (
     "- Run focused smoke checks only. Report external blockers with command and error. "
     "The host runs verify_cmd on the frozen candidate."
 )
-
-
-_RECEIPT = {
-    **WORKER_RECEIPT_SCHEMA,
-    "required": ["state", "summary", "assumptions", "deliverables"],
-    "properties": {
-        **WORKER_RECEIPT_SCHEMA["properties"],
-        "state": {"type": "string", "enum": ["completed", "blocked", "failed"],
-                  "description": "Report completion after editing and focused checks, or a blocker or failure."},
-        "summary": {"type": "string", "description": "Changes, focused checks and any blockers."},
-        "deliverables": {"type": "array", "items": DELIVERABLE_ITEM_SCHEMA,
-                         "description": "Complete list of intended file operations against base_sha."},
-    },
-}
 
 
 def _prompt(run, item, attempt, note, findings):
@@ -396,7 +382,7 @@ class SliceRounds:
             request = TurnRequest(
                 cwd=str(wt), repo=str(repo), prompt=_prompt(run, item, attempt, attempt["note"], attempt["findings"]),
                 sandbox="worktree", model=budget.frozen_model, effort=attempt["effort"],
-                instructions=WORKER_HARNESS_INSTRUCTIONS, output_schema=_RECEIPT,
+                instructions=WORKER_HARNESS_INSTRUCTIONS, output_schema=WORKER_RECEIPT_SCHEMA,
                 session_id=attempt["session_id"], budget=budget,
             )
             with _budget.slot(state, run):
