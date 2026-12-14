@@ -12,7 +12,7 @@ from vocab import BbxError
 
 class OccDeliveryMergeExam(OccTestBase):
     def test_landing_and_merge_recover_after_reference_publication(self):
-        engine = WorktreeOccEngine(self.commit_worker)
+        engine = WorktreeOccEngine(self.edit_worker)
         self.init(engine, "recover")
         self.run_and_stage(engine, "recover")
         with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
@@ -35,8 +35,8 @@ class OccDeliveryMergeExam(OccTestBase):
 
     def test_overlapping_slices_do_not_advance_target(self):
         def worker(request):
-            self.commit(request, destination="src/shared.txt")
-            return complete()
+            self.edit(request, destination="src/shared.txt")
+            return complete(request, "src/shared.txt")
 
         engine = WorktreeOccEngine(worker)
         run = self.init(engine, "alpha", "beta")
@@ -59,8 +59,8 @@ class OccDeliveryMergeExam(OccTestBase):
             sid = parsed_prompt(request)["slice_id"]
             modified = lines.copy()
             modified[slices.index(sid) * 10 + 3] = f"{sid}\n".encode()
-            self.commit_content(request, path, b"".join(modified))
-            return complete()
+            self.write_content(request, path, b"".join(modified))
+            return complete(request, path)
 
         checked = []
 
@@ -135,12 +135,12 @@ class OccDeliveryMergeExam(OccTestBase):
         def worker(request):
             sid = parsed_prompt(request)["slice_id"]
             if sid == "s2":
-                self.commit_content(request, dependency, b"disabled\n")
+                self.write_content(request, dependency, b"disabled\n")
             else:
                 modified = lines.copy()
                 modified[0 if sid == "s1" else -1] = f"{sid}\n".encode()
-                self.commit_content(request, shared, b"".join(modified))
-            return complete()
+                self.write_content(request, shared, b"".join(modified))
+            return complete(request, dependency if sid == "s2" else shared)
 
         dependency_check = f'test "$(cat {dependency})" = ready'
         commands = {"s1": dependency_check, "s2": f"test -f {dependency}", "s3": f"test -f {shared}"}
@@ -173,8 +173,8 @@ class OccDeliveryMergeExam(OccTestBase):
             for path, index in edits[sid]:
                 modified = lines.copy()
                 modified[index] = f"{sid}\n"
-                self.commit_content(request, path, "".join(modified).encode())
-            return complete()
+                self.write_content(request, path, "".join(modified).encode())
+            return complete(request, *(name for name, _ in edits[sid]))
 
         dependency_check = f"! grep -qx s1 {shared}"
         commands = {"s1": f"! grep -qx s3 {shared}", "s2": dependency_check,
@@ -195,7 +195,7 @@ class OccDeliveryMergeExam(OccTestBase):
         self.assertEqual((child / blocker).read_text(), "s4\n" + "".join(lines[1:]))
 
     def test_automatic_merge_recovery_closes_partially_landed_run(self):
-        engine = WorktreeOccEngine(self.commit_worker)
+        engine = WorktreeOccEngine(self.edit_worker)
         run = self.init(engine, "ready", "later")
         self.run_and_stage(engine, "ready")
         landing = engine.land_batch(self.repo, "batch", handoff=True)

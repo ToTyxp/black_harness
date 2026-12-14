@@ -19,7 +19,7 @@ class OccHandoffExam(OccTestBase):
         return lines
 
     def test_handoff_recovers_under_policy_lock_and_never_advances_zero_slices(self):
-        engine = WorktreeOccEngine(self.commit_worker)
+        engine = WorktreeOccEngine(self.edit_worker)
         run = self.init(engine, "ready", "later")
         child = Path(run["child_wt"])
         state = self.repo_state
@@ -67,14 +67,14 @@ class OccHandoffExam(OccTestBase):
         self.assertEqual(set(landed["slice_heads"]), {"ready", "later"})
         self.assertIsNone(state.run("batch")["partial_landed"])
 
-    def test_multi_commit_slice_is_atomic_when_later_commit_conflicts(self):
+    def test_multi_file_slice_is_atomic_when_one_file_conflicts(self):
         def worker(request):
             sid = parsed_prompt(request)["slice_id"]
             if sid == "conflict":
-                self.commit(request, destination="src/temporary.txt")
+                self.edit(request, destination="src/temporary.txt")
             dest = "src/temporary.txt" if sid == "independent" else "src/shared.txt"
-            self.commit(request, destination=dest)
-            return complete()
+            self.edit(request, destination=dest)
+            return complete(request, dest, "src/temporary.txt") if sid == "conflict" else complete(request, dest)
 
         engine = WorktreeOccEngine(worker)
         run = self.init(engine, "first", "conflict", "independent")
@@ -103,8 +103,8 @@ class OccHandoffExam(OccTestBase):
                     first = parsed_prompt(request)["slice_id"] == "left"
                     lines = base_lines.copy()
                     lines[2 if first else 30] = b"A" * size + b"\n" if first else b"B" * size + b"\n"
-                    self.commit_content(request, "src/shared.txt", b"".join(lines))
-                    return complete()
+                    self.write_content(request, "src/shared.txt", b"".join(lines))
+                    return complete(request, "src/shared.txt")
 
                 engine = WorktreeOccEngine(worker)
                 run = engine.batch_init(
@@ -129,8 +129,8 @@ class OccHandoffExam(OccTestBase):
 
     def test_work_returns_partial_landing_for_conflicted_slice(self):
         def worker(request):
-            self.commit(request, destination="src/shared.txt")
-            return complete()
+            self.edit(request, destination="src/shared.txt")
+            return complete(request, "src/shared.txt")
 
         engine = WorktreeOccEngine(worker)
         slices = [{"slice_id": sid, "intent": "Write shared file", "scope": {"allowed": ["src/**"]}}

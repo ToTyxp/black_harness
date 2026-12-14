@@ -10,8 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import _git, _verify
-from boxes.worktree_occ.hooks.rules import body_lines
-from contracts.runner_contract import TurnResult
+from contracts.runner_contract import DeliverableItem, TurnResult
 from contracts.worktree_contract import BranchContract
 
 
@@ -33,12 +32,13 @@ def parsed_prompt(request):
     return json.loads(request.prompt)
 
 
-def message(sid):
-    return f"feat({sid}): Add sample\n\nIntent: Exercise Git\nApproach: Write a file\nVerify: Use contract exams"
-
-
-def complete():
-    return TurnResult(True, 0, worker_state="completed", summary="Committed")
+def complete(request, *paths, worker_state="completed", **kwargs):
+    prompt = parsed_prompt(request)
+    paths = paths or (f"src/{prompt['slice_id']}.txt",)
+    items = tuple(DeliverableItem(path, "add" if _git.git(
+        request.repo, "cat-file", "-e", f"{prompt['base_sha']}:{path}", check=False,
+    ).returncode else "modify") for path in paths)
+    return TurnResult(True, 0, worker_state=worker_state, deliverables=items, **kwargs)
 
 
 class OccTestBase(unittest.TestCase):
@@ -120,33 +120,16 @@ class OccTestBase(unittest.TestCase):
     def unexpected_worker(self, _request):
         self.fail("Unexpected worker dispatch")
 
-    def commit_worker(self, request):
-        self.commit(request)
-        return complete()
+    def edit_worker(self, request):
+        self.edit(request)
+        return complete(request)
 
-    def commit(self, request, *, destination=None, use_step_git=False):
-        prompt = parsed_prompt(request)
-        sid = prompt["slice_id"]
-        self._commit_content(request.cwd, prompt, destination or f"src/{sid}.txt", f"{sid}\n".encode(),
-                             use_step_git=use_step_git)
+    def edit(self, request, *, destination=None):
+        sid = parsed_prompt(request)["slice_id"]
+        self.write_content(request, destination or f"src/{sid}.txt", f"{sid}\n".encode())
 
-    def commit_content(self, request, path, content, *, use_step_git=False):
-        self._commit_content(request.cwd, parsed_prompt(request), path, content, use_step_git=use_step_git)
-
-    def _commit_content(self, cwd, prompt, path, content, *, use_step_git):
-        sid = prompt["slice_id"]
-        wt = Path(cwd)
-        (wt / path).write_bytes(content)
-        if use_step_git:
-            step = wt / ".task-tmp" / "bbx-step-git"
-            subprocess.run([step, "add", "--", path], env=_git.git_env(), check=True, capture_output=True)
-            subprocess.run([step, "commit", "-m", message(sid)], env=_git.git_env(), check=True, capture_output=True)
-        else:
-            # Seed the same stamped commit for tests that exercise host-side OCC.
-            identity = (prompt["run_id"], sid, prompt["round_id"])
-            stamped = "\n".join(body_lines(message(sid), identity, stamp=True))
-            command(wt, "add", "--", path)
-            _git.git(wt, "commit", "-m", stamped)
+    def write_content(self, request, path, content):
+        (Path(request.cwd) / path).write_bytes(content)
 
     def _execute_fixture(self, checkout, writable, frozen, log):
         if frozen == DEFAULT_VERIFY_CMD:

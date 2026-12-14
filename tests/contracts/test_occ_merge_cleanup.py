@@ -8,7 +8,6 @@ import unittest
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git
 from boxes.worktree_occ._state import write_json
-from contracts.runner_contract import TurnRequest
 from contracts.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
 from vocab import BbxError
@@ -149,8 +148,8 @@ class OccMergeCleanupExam(OccTestBase):
             engine.merge_main(self.repo, "unregistered", verified)
         self.assertEqual(conflict.exception.code, "MERGE_RECORD_CONFLICT")
 
-    def test_merge_dispositions_and_gc_preserve_dirty_moved_and_open_clones(self):
-        engine = WorktreeOccEngine(self.commit_worker)
+    def test_merge_dispositions_and_gc_preserve_dirty_moved_and_open_workspaces(self):
+        engine = WorktreeOccEngine(self.edit_worker)
         run = self.init(engine, "landed", "resolved", "dirty", "moved")
         open_run = self.init(engine, "open", run_id="still-open")
         paths = {sid: Path(item["wt_real"]) for sid, item in run["slices"].items()}
@@ -161,11 +160,8 @@ class OccMergeCleanupExam(OccTestBase):
             for result in unresolved:
                 self.assertTrue(result["ok"])
         (paths["dirty"] / "untracked").touch()
-        self.commit_content(
-            TurnRequest(str(paths["moved"]), str(self.repo), '{"slice_id":"moved"}'),
-            "src/new.txt", b"Later local commit\n",
-            use_step_git=True,
-        )
+        command(paths["moved"], "-c", "user.name=Exam", "-c", "user.email=exam@localhost",
+                "commit", "--allow-empty", "-m", "Move detached HEAD")
         landed = engine.land_batch(self.repo, "batch", handoff=True)
         self.assertEqual(engine.gc(self.repo, apply=True)["removed_clones"], [])
         keep = _delivery.prepared_ref(run)

@@ -1,0 +1,173 @@
+"""Normalize slice specifications and bind the frozen branch contract."""
+
+from collections.abc import Mapping
+from dataclasses import asdict
+
+from contracts.runner_contract import validate_worker_effort
+from contracts.worktree_contract import SLICE_SPEC_FIELDS, SliceScope, SliceSpec
+from vocab import BbxError, parse_slice_id
+
+from . import _git as g
+from .hooks.rules import fold, repo_path, scope_patterns
+
+
+def spec_fields(value):
+    """Project persisted specs onto fields used by current workers and manifests."""
+    return {key: item for key, item in value.items() if key in SLICE_SPEC_FIELDS}
+
+
+def spec(raw):
+    if isinstance(raw, SliceSpec):
+        raw = asdict(raw)
+    if not isinstance(raw, Mapping):
+        raise BbxError("spec", "BAD_SLICE_SPEC", "Expected a slice specification object")
+    scope = raw.get("scope", {})
+    if isinstance(scope, SliceScope):
+        scope = asdict(scope)
+    try:
+        if unknown := raw.keys() - SLICE_SPEC_FIELDS:
+            raise ValueError(f"Unknown slice specification fields: {', '.join(sorted(map(str, unknown)))}")
+        if not isinstance(scope, Mapping) or scope.keys() - {"allowed", "protected"}:
+            raise ValueError("Scope uses allowed and protected path arrays")
+        normalized = {"scope": {key: scope_patterns(scope.get(key, ())) for key in ("allowed", "protected")}}
+        for key in ("intent", "verify_cmd", "goal"):
+            value = raw.get(key, "")
+            if not isinstance(value, str):
+                raise ValueError(f"{key} must be a string")
+            if value or key in ("intent", "verify_cmd"):
+                normalized[key] = value.strip()
+        if effort := validate_worker_effort(raw.get("effort")):
+            normalized["effort"] = effort
+        for key in ("agy_session_dir", "plan", "prior_review"):
+            value = raw.get(key)
+            if value is not None:
+                if not isinstance(value, str):
+                    raise ValueError(f"{key} must be a string")
+                if value.strip():
+                    normalized[key] = value
+        refs = raw.get("context_refs", ())
+        if not isinstance(refs, (list, tuple)) or any(not isinstance(path, str) or not path.strip() for path in refs):
+            raise ValueError("context_refs must be an array of nonempty strings")
+        normalized["context_refs"] = [repo_path(path) for path in refs]
+        return normalized
+    except ValueError as exc:
+        raise BbxError("spec", "BAD_SLICE_SPEC", str(exc)) from exc
+
+
+def missing_spec(value):
+    return [key for key, supplied in (
+        ("intent", value["intent"] or value.get("plan") or value.get("goal")),
+        ("verify_cmd", value["verify_cmd"]),
+        ("scope", value["scope"]["allowed"]),
+    ) if not supplied]
+
+
+def item_for(run, sid):
+    if sid not in run["slices"]:
+        raise BbxError("state", "SLICE_NOT_FOUND", sid)
+    item = run["slices"][sid]
+    if not item["ready"]:
+        raise BbxError("state", "SLICE_NOT_READY", sid)
+    return item
+
+
+def _require_run_open(run, *, phase):
+    if run["landed"] is not None or run["pending_landing"] is not None or run.get("merged_verified_sha"):
+        raise BbxError(phase, "RUN_CLOSED", run["run_id"])
+
+
+def require_open(run, item, *, rebase=False):
+    _require_run_open(run, phase="run")
+    if item["slice_id"] in (run.get("partial_landed") or {}).get("slice_heads", {}):
+        raise BbxError("run", "SLICE_ALREADY_LANDED", item["slice_id"])
+    if not rebase and (item["staged_oid"] or item["pending_stage"]):
+        raise BbxError("run", "SLICE_ALREADY_STAGED", item["slice_id"])
+    if item["pending_recast"]:
+        raise BbxError("run", "RECAST_INTERRUPTED", item["slice_id"])
+    if item.get("pending_rebase") and not rebase:
+        raise BbxError("run", "REBASE_INTERRUPTED", item["slice_id"])
+
+
+def slice_base(run, item):
+    return item.get("base_sha") or run["base_sha"]
+
+
+def latest(item):
+    return item["rounds"][-1] if item["rounds"] else None
+
+
+def staged_round(item):
+    round_id = item["staged_round_id"]
+    return next(row for row in item["rounds"] if row["round_id"] == round_id)
+
+
+def _slice_input(raw):
+    if not isinstance(raw, Mapping):
+        raise BbxError("batch-init", "INVALID_SLICE", "Expected a slice object")
+    sid = parse_slice_id(raw.get("slice_id"), phase="batch-init")
+    flat = {key: value for key, value in raw.items() if key != "slice_id"}
+    if "spec" in flat and len(flat) != 1:
+        raise BbxError("batch-init", "AMBIGUOUS_SPEC", sid)
+    return sid, flat.get("spec", flat)
+
+
+def _manifest(repo, slices, run_id):
+    manifest = {}
+    seen = set()
+    for raw in slices:
+        sid, value = _slice_input(raw)
+        if sid.casefold() in seen:
+            raise BbxError("batch-init", "DUPLICATE_SLICE", sid)
+        g.git(repo, "check-ref-format", f"refs/heads/work/{run_id}/{sid}")
+        manifest[sid] = spec(value)
+        seen.add(sid.casefold())
+    if not manifest:
+        raise BbxError("batch-init", "INVALID_SLICES", "Expected at least one slice")
+    return manifest
+
+
+def _work_slices(slices, default_verify_cmd, agy_session_dir):
+    normalized = []
+    for raw in slices:
+        sid, value = _slice_input(raw)
+        if isinstance(value, SliceSpec):
+            value = asdict(value)
+        if isinstance(value, Mapping):
+            value = dict(value)
+            for key, default in (("verify_cmd", default_verify_cmd), ("agy_session_dir", agy_session_dir)):
+                current = value.get(key)
+                if default is not None and (current is None or isinstance(current, str) and not current.strip()):
+                    value[key] = default
+            if agy_session_dir and value.get("agy_session_dir") != agy_session_dir:
+                raise BbxError("spec", "BAD_SLICE_SPEC", f"Slice {sid} cannot override the batch agy_session_dir")
+        normalized.append({"slice_id": sid, "spec": value})
+    return normalized
+
+
+def _bind_spec(value, run):
+    if "contract_version" not in run:
+        return value
+    contract = run["branch_contract"]
+    value = {**value, "instance_id": run["instance_id"], "contract_version": run["contract_version"]}
+    if contract["plan"] or contract["goal"]:
+        value.pop("plan", None)
+        value.pop("goal", None)
+        if contract["plan"]:
+            value["plan"] = contract["plan"]
+        else:
+            value["goal"] = contract["goal"]
+    if contract["agy_session_dir"]:
+        value["agy_session_dir"] = contract["agy_session_dir"]
+    if run.get("prior_review"):
+        value["prior_review"] = run["prior_review"]
+    scope = value["scope"]
+    value["scope"] = {**scope, "protected": list(dict.fromkeys([*scope["protected"], *contract["protect"]]))}
+    return value
+
+
+def _patched_spec(item, run, patch):
+    return _bind_spec(spec({**spec_fields(item["spec"]), **patch}), run)
+
+
+def _covers_protection(value, required):
+    return required.issubset(map(fold, scope_patterns(value["scope"]["protected"])))

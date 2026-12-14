@@ -6,9 +6,8 @@ from unittest.mock import patch
 
 from boxes.security_guard.git_fence import check_git_fence
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _git
-from contracts.runner_contract import TurnResult
-from tests.contracts._occ_test_base import OccTestBase, commit_paths, parsed_prompt
+from boxes.worktree_occ import _git, _jj_backend
+from tests.contracts._occ_test_base import OccTestBase, commit_paths, complete, parsed_prompt
 
 
 class OccTargetRebaseExam(OccTestBase):
@@ -22,8 +21,8 @@ class OccTargetRebaseExam(OccTestBase):
                     calls.append(request)
                     payload = parsed_prompt(request)
                     path = "src/original.txt" if payload["round_id"] == "r1" else "src/final.txt"
-                    self.commit(request, destination=path)
-                    return TurnResult(True, 0, session_id="kept-session", worker_state="completed")
+                    self.edit(request, destination=path)
+                    return complete(request, path, session_id="kept-session")
 
                 engine = WorktreeOccEngine(worker, git_fence=check_git_fence)
                 run = engine.batch_init(
@@ -33,56 +32,43 @@ class OccTargetRebaseExam(OccTestBase):
                 )["run"]
                 first = self.run_and_stage(engine, "one", run_id=mode)
                 wt = Path(run["slices"]["one"]["wt_real"])
-                store = wt / ".task-tmp/step-repo.git"
+                store = Path(_git.line(wt, "rev-parse", "--path-format=absolute", "--git-common-dir"))
                 patch_file = wt / ".task-tmp/prior-slice.patch"
                 child = Path(run["child_wt"])
                 for index in range(file_count):
                     (child / f"target-{index}").write_text(f"Target content {index}\n")
                 commit_paths(child, "Advance the target", ".")
                 target = _git.head(child)
-                before_packs = set((store / "objects/pack").glob("*.pack"))
                 (wt / "untracked").touch()
-                git = _git.git
+                rebuild = _jj_backend.rebuild
 
-                def interrupted(repo, *args, **kwargs):
-                    if repo == wt and args[:3] == ("checkout", "-f", "-B"):
-                        if mode == "loose":
-                            git(repo, *args, **kwargs)
-                        raise KeyboardInterrupt
-                    return git(repo, *args, **kwargs)
+                def interrupted(*args):
+                    rebuild(*args)
+                    raise KeyboardInterrupt
 
-                with patch.object(_git, "git", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+                with patch.object(_jj_backend, "rebuild", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
                     engine.run_slice(self.repo, mode, "one", rebase_target=True)
                 pending = state.run(mode)["slices"]["one"]["pending_rebase"]
                 self.assertEqual(pending["session_id"], "kept-session")
-                self.assertTrue(pending["patch_exported"])
-                self.assertIn(b"src/original.txt", patch_file.read_bytes())
-                patch_stat = patch_file.stat()
+                self.assertTrue((Path(pending["archive"]) / "untracked").is_file())
                 self.assertIsNone(_git.ref_oid(self.repo, first["staged_ref"]))
                 self.assertFalse((wt / "untracked").exists())
                 check_git_fence(store)
-                if mode == "pack":
-                    self.assertTrue(set((store / "objects/pack").glob("*.pack")) - before_packs)
-                    self.assertEqual(_git.head(wt), first["staged_oid"])
-                    expected_head = target
-                else:
-                    self.assertTrue((store / "objects" / target[:2] / target[2:]).is_file())
-                    self.commit_content(
-                        calls[0], "src/post-rebase.txt", b"Preserve work created after the reset\n",
-                    )
-                    expected_head = _git.head(wt)
+                self.assertEqual(_git.head(wt), target)
+                self.write_content(calls[0], "src/post-rebase.txt", b"Preserve work after reset\n")
                 recovered = engine.run_slice(self.repo, mode, "one", rebase_target=True, auto_stage=True)
                 self.assertTrue(recovered["staged"], recovered)
                 self.assertEqual(calls[0].cwd, calls[1].cwd)
                 self.assertEqual(calls[1].session_id, "kept-session")
                 self.assertEqual(parsed_prompt(calls[1])["base_sha"], target)
-                self.assertEqual(parsed_prompt(calls[1])["expected_head_sha"], expected_head)
+                self.assertEqual(parsed_prompt(calls[1])["expected_head_sha"], target)
                 self.assertIn(".task-tmp/prior-slice.patch", parsed_prompt(calls[1])["note"])
-                self.assertEqual(patch_file.stat().st_mtime_ns, patch_stat.st_mtime_ns)
+                self.assertIn(b"src/original.txt", patch_file.read_bytes())
+                self.assertTrue((wt / "src/post-rebase.txt").exists())
                 item = state.run(mode)["slices"]["one"]
                 self.assertIsNone(item["pending_rebase"])
                 self.assertEqual([row["base_sha"] for row in item["rounds"]], [self.base, target])
-                self.assertEqual(len(recovered["full_commits"]), 2 if mode == "loose" else 1)
+                self.assertEqual(len(recovered["full_commits"]), 1)
                 landed = engine.land_batch(self.repo, mode)
                 self.assertEqual(_git.head(child), landed["landed_oid"])
                 self.assertTrue((child / "src/final.txt").is_file())

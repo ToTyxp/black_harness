@@ -1,0 +1,199 @@
+"""Branch-local colocated jj graphs and generation-bound draft workspaces."""
+
+import os
+import re
+import shutil
+import stat
+import subprocess
+from time import monotonic
+
+from vocab import BbxError
+
+from . import _git as g
+from ._state import directory, read_json, sync_directory, write_json
+
+
+def _jj(cwd, *args):
+    env = {key: value for key, value in g.git_env().items() if not key.startswith("JJ_")}
+    env.update(JJ_CONFIG=os.devnull, JJ_USER=g.IDENTITY_CONFIG["user.name"], JJ_EMAIL=g.IDENTITY_CONFIG["user.email"])
+    try:
+        result = subprocess.run(["jj", *args], cwd=cwd, env=env, capture_output=True, check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        code = "JJ_VERSION_UNSUPPORTED" if args == ("--version",) else "JJ_FAILED"
+        raise BbxError("worktree", code, os.fsdecode(getattr(exc, "stderr", None) or b"") or str(exc)) from exc
+    return os.fsdecode(result.stdout).strip()
+
+
+def require_version():
+    version = _jj(None, "--version")
+    match = re.match(r"jj (\d+)\.(\d+)(?:\.|\s|$)", version)
+    if not match or tuple(map(int, match.groups())) < (0, 48):
+        raise BbxError("worktree", "JJ_VERSION_UNSUPPORTED", f"Expected jj >= 0.48, found {version!r}")
+
+
+def worker_path(state, run_id, sid):
+    return state.workspace_root / run_id / f"wt-{sid}"
+
+
+def workspace_name(run, item):
+    return f"{run['run_id']}__{item['slice_id']}__g{item['generation']}"
+
+
+def _graph(state, run):
+    return state.workspace_root / ".branches" / run["instance_id"] / "branch_jj"
+
+
+def validate_worker_directory(state, run, item, *, create=False):
+    path = worker_path(state, run["run_id"], item["slice_id"])
+    if str(path) != item["wt_real"] or path.resolve() != path:
+        raise BbxError("worktree", "WORKER_PATH_DENY", str(path))
+    directory(path.parent, create=create)
+    return directory(path)
+
+
+def _file(path):
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError(f"Expected regular file: {path}")
+    return os.fsdecode(path.read_bytes()).removesuffix("\n")
+
+
+def _check_store(graph, fence):
+    store = graph / ".git"
+    if (graph.resolve() != graph or store.is_symlink() or (graph / ".jj").is_symlink()
+            or (graph / ".jj/repo/store/git_target").resolve().parent != graph / ".jj/repo/store"
+            or _file(graph / ".jj/repo/store/git_target") != "../../../.git"):
+        raise ValueError("Unexpected colocated repository")
+    if (any(os.path.lexists(store / name) for name in ("commondir", "objects/info/alternates",
+                                                        "objects/info/http-alternates", "info/grafts"))
+            or (store / "objects").is_symlink() or (store / "config").is_symlink()):
+        raise ValueError("Unexpected Git store indirection")
+    if fence:
+        fence(store)
+    config = g.output(store.anchor, "config", "--file", str(store / "config"), "--no-includes",
+                      "--null", "--name-only", "--list")
+    if set(config.split(b"\0")) - {
+        b"", b"core.repositoryformatversion", b"core.filemode", b"core.bare", b"core.logallrefupdates",
+        b"core.ignorecase", b"core.precomposeunicode", b"core.symlinks", b"extensions.objectformat",
+        b"extensions.relativeworktrees",
+    }:
+        raise BbxError("worktree", "WORKER_GIT_CONFIG_DENY", str(store))
+    return store
+
+
+def inspect_worker(state, run, item, fence):
+    """Check both directions of the linked checkout without trusting its HEAD or index."""
+    path = validate_worker_directory(state, run, item)
+    graph = _graph(state, run)
+    try:
+        store = _check_store(graph, fence)
+        pointer = _file(path / ".git")
+        admin = (path / pointer.removeprefix("gitdir: ")).resolve()
+        if (not pointer.startswith("gitdir: ") or admin.parent != store / "worktrees"
+                or _file(admin / "commondir") != "../.."
+                or (admin / _file(admin / "gitdir")).resolve() != path / ".git"
+                or (path / ".jj").is_symlink()
+                or (path / ".jj" / _file(path / ".jj/repo")).resolve() != graph / ".jj/repo"
+                or _jj(graph, "--ignore-working-copy", "workspace", "root", "--name", workspace_name(run, item))
+                != str(path)):
+            raise ValueError("Workspace binding mismatch")
+    except (OSError, ValueError) as exc:
+        raise BbxError("worktree", "WORKER_GIT_DENY", f"{path}: {exc}") from exc
+    return path
+
+
+def _operation(graph):
+    return _jj(graph, "--ignore-working-copy", "op", "log", "--no-graph", "-n1", "-T", "id")
+
+
+def _require_operation(graph, journal):
+    # All graph writers hold policy_lock. Reject changes made outside that lock.
+    expected_op_id = (read_json(journal) or {}).get("expected_op_id")
+    if not expected_op_id or _operation(graph) != expected_op_id:
+        raise BbxError("worktree", "JJ_OP_CONFLICT", str(graph))
+
+
+def _mutate(graph, journal, *args):
+    _require_operation(graph, journal)
+    _jj(graph, *args)
+    write_json(journal, {"expected_op_id": _operation(graph)})
+
+
+def _journal(state, run):
+    return state.subdir("jj", create=True) / f"{run['instance_id']}.json"
+
+
+def create_worker(repo, state, run, item, fence):
+    started = monotonic()
+    path = validate_worker_directory(state, run, item, create=True)
+    graph = _graph(state, run)
+    cold_ms = add_ms = 0
+    waiting = monotonic()
+    with state.policy_lock():
+        lock_ms = (monotonic() - waiting) * 1000
+        journal = _journal(state, run)
+        directory(graph.parent.parent, create=True)
+        directory(graph.parent, create=True)
+        if not directory(graph).exists():
+            cold = monotonic()
+            _jj(graph.parent, "git", "init", "--colocate", str(graph))
+            write_json(journal, {"expected_op_id": _operation(graph)})
+            cold_ms = (monotonic() - cold) * 1000
+        try:
+            _check_store(graph, fence)
+        except (OSError, ValueError) as exc:
+            raise BbxError("worktree", "WORKER_GIT_DENY", str(exc)) from exc
+        _require_operation(graph, journal)
+        if not path.exists():
+            base = item["base_sha"]
+            # A damaged draft may have lost its .git pointer before workspace forget.
+            if item["generation"] > 1 and any(entry.path == path for entry in g.worktrees(graph)):
+                g.git(graph, "worktree", "remove", "--", str(path))
+            # A new landing can introduce objects absent from the branch graph.
+            g.git(graph, "fetch", "--quiet", "--no-tags", "--no-auto-gc", "--no-write-fetch-head",
+                  "--", str(repo), f"+{base}:refs/heads/bbx-base")
+            _mutate(graph, journal, "--ignore-working-copy", "git", "import")
+            adding = monotonic()
+            _mutate(graph, journal, "workspace", "add", "--colocate", "-r", base,
+                    "--name", workspace_name(run, item), str(path))
+            add_ms = (monotonic() - adding) * 1000
+        inspect_worker(state, run, item, fence)
+        if g.head(path) != item["base_sha"]:
+            raise BbxError("worktree", "STEP_HEAD_CONFLICT", str(path))
+    return {"cold_init_ms": cold_ms, "workspace_add_ms": add_ms, "lock_wait_ms": lock_ms,
+            "worker_ready_ms": (monotonic() - started) * 1000}
+
+
+def forget(state, run, item, fence):
+    graph = _graph(state, run)
+    name = workspace_name(run, item)
+    with state.policy_lock():
+        _check_store(graph, fence)
+        names = _jj(graph, "--ignore-working-copy", "workspace", "list", "-T", 'name ++ "\\n"')
+        if name in names.splitlines():
+            _mutate(graph, _journal(state, run), "--ignore-working-copy", "workspace", "forget", name)
+
+
+def rebuild(repo, state, run, item, pending, fence):
+    """Archive the previous draft once, including undeclared files, before changing generation."""
+    require_version()
+    path = validate_worker_directory(state, run, item)
+    if pending["archive"]:
+        archive = Path(pending["archive"])
+        if archive.parent != path.parent or not archive.name.startswith(".recast-"):
+            raise BbxError("recast", "WORKER_PATH_DENY", str(archive))
+        if not directory(archive).exists():
+            forget(state, run, item, fence)
+            path.rename(archive)
+            sync_directory(path.parent)
+    else:
+        forget(state, run, item, fence)
+    replacement = {**item, "generation": item["generation"] + 1,
+                   "base_sha": pending.get("target_tip", item["base_sha"])}
+    timings = create_worker(repo, state, run, replacement, fence)
+    return {"generation": replacement["generation"], "workspace_timing": timings}
+
+
+def remove_worker(state, run, item, fence):
+    path = validate_worker_directory(state, run, item)
+    forget(state, run, item, fence)
+    shutil.rmtree(path)

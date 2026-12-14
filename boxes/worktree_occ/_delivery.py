@@ -13,11 +13,11 @@ from contracts.worktree_contract import (
 )
 from vocab import BbxError, CHILD_WORKTREES_DIR, parse_branch_ref, parse_run_id
 
-from . import _git as g, _verify
-from ._clones import chain, changes, check_tree
-from ._rounds import staged_round
+from . import _budget, _git as g, _verify
+from ._candidate_tree import audit, changes, check_tree
+from ._spec import staged_round
 from ._state import directory, read_json, sync_directory, write_json
-from .hooks.rules import check_changes, fold, scope_patterns
+from .hooks.rules import check_changes, fold, matches, scope_patterns
 
 
 _REVIEW_EVIDENCE_FIELDS = (
@@ -85,7 +85,7 @@ def _read_branch_snapshot(state, path):
             }))
         return BranchInstanceSnapshot(
             target, identity, record.get("contract_version", 1),
-            BranchContract(**{**contract, "protect": tuple(scope_patterns(contract.get("protect", ())))}),
+            _budget.validate(BranchContract(**{**contract, "protect": tuple(scope_patterns(contract.get("protect", ())))})),
             tuple(reviews),
             record.get("merged_verified_sha"),
             tuple(MergedChildRecord(**row) for row in record.get("merged_children", ())),
@@ -201,6 +201,7 @@ def _resolve_coordinator(state, previous, base, requested, reset):
 
 def branch_configure(repo, state, target, contract, *, reset, base_specified, coordinator):
     try:
+        _budget.validate(contract)
         contract = replace(contract, protect=tuple(dict.fromkeys(scope_patterns(contract.protect))))
     except (AttributeError, TypeError, ValueError) as exc:
         raise BbxError("child", "BAD_BRANCH_CONTRACT", str(exc)) from exc
@@ -310,15 +311,6 @@ def _staged_attempt(run, sid):
         raise BbxError("land", "STAGED_CHAIN_MISMATCH", sid) from exc
 
 
-def _round_chain(repo, run, sid, attempt):
-    item = run["slices"][sid]
-    base = attempt.get("base_sha") or item.get("base_sha") or run["base_sha"]
-    commits = chain(repo, base, item["staged_oid"])
-    if not commits or commits != attempt["full_commits"]:
-        raise BbxError("land", "STAGED_CHAIN_MISMATCH", sid)
-    return list(zip([base, *commits], commits))
-
-
 def _shared_commands(shared, path_commands):
     return {cmd for path in shared for cmd in path_commands.get(fold(path), ())}
 
@@ -369,15 +361,16 @@ def _prepare_pass(repo, run, current, *, handoff, replay_shared):
         if g.ref_oid(repo, ref) != pinned:
             raise BbxError("land", "STAGE_SHA_MISMATCH", ref)
         attempt = _staged_attempt(run, sid)
-        history = _round_chain(repo, run, sid, attempt)
+        item = run["slices"][sid]
+        if (attempt.get("pinned_oid") != pinned or attempt.get("full_commits") != [pinned]
+                or attempt.get("base_sha") != item["base_sha"] or not attempt.get("ok")):
+            raise BbxError("land", "STAGED_CHAIN_MISMATCH", sid)
+        paths = set(audit(repo, run, item, attempt)["touched_paths"])
         scope, cmd = attempt["spec"]["scope"], attempt["spec"]["verify_cmd"]
-        paths = {path for parent, commit in history for path, _, _ in changes(repo, parent, commit)}
-        candidate, mapping, candidate_paths = tip, [], dict(used)
+        candidate_paths = dict(used)
         try:
             _path_group(candidate_paths, paths)
-            for parent, commit in history:
-                candidate = _replay(repo, candidate, parent, commit, scope)
-                mapping.append({"slice_id": sid, "source_oid": commit, "landed_oid": candidate})
+            candidate = _replay(repo, tip, item["base_sha"], pinned, scope)
         except BbxError as exc:
             if not handoff or exc.code != "BATCH_CONFLICT":
                 raise
@@ -398,10 +391,10 @@ def _prepare_pass(repo, run, current, *, handoff, replay_shared):
                 conflicts.append(sid)
                 diagnostics[sid] = failure
                 continue
-        # Publish the candidate's paths and commit mapping only when the entire slice replays.
+        # Publish the mapping only after all shared checks pass.
         tip, used = candidate, candidate_paths
         heads[sid] = tip
-        commit_map.extend(mapping)
+        commit_map.append({"slice_id": sid, "source_oid": pinned, "landed_oid": candidate})
         checks.append([ref, pinned])
         shared = candidate_shared
         for path in paths:

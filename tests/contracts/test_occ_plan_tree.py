@@ -16,7 +16,7 @@ from vocab import BbxError
 class OccPlanTreeExam(OccTestBase):
     def setUp(self):
         super().setUp()
-        self.engine = WorktreeOccEngine(self.commit_worker)
+        self.engine = WorktreeOccEngine(self.edit_worker)
         self.parent_ref = "refs/heads/feat/plan"
         self.parent_contract = BranchContract(goal="Deliver plan", gate="test -f base.txt", agy_session_dir=str(self.root))
         self.child_contract = replace(self.parent_contract, base_ref="feat/plan")
