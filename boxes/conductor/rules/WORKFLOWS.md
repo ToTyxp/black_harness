@@ -80,7 +80,7 @@ AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话�
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx review <repo> --branch feat/<slug>
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <repo> --sandbox readonly --multi-agent --agy-session <cid> --prompt-text "<discovery_question>" --out <discovery_out>
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <child_wt> --sandbox cow --agy-session <cid> --prompt-text "<diagnostic_check>"
-~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <repo> --sandbox readonly --agy-session <cid> --instructions <conductor_prompts>/PLAN_AUDIT_PROMPT.md --prompt <plan_scope> --out <audit_out> --effort <level>
+~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <repo> --sandbox readonly --agy-session <cid> --instructions <conductor_prompts>/PLAN_AUDIT_PROMPT.md --prompt <plan_scope> --out <audit_out> --model gpt-6.3-astra --effort <level>
 ```
 
 ## `bbx_merge_branch` 树内合流与 `bbx_merge_main` 主干交付

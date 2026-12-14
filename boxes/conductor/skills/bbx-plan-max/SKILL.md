@@ -16,7 +16,7 @@ description: >-
 - `xhigh` 用于高风险并发锁竞态、沙箱隔离、底层协议或核心算法重构。
 - `max` 用于极端全域重构。
 
-立方案前优先做减法，判断删减冗余或收敛边界能否解决问题。用 `bbx_exec` 传 `sandbox='readonly'`、选定的 `effort` 和当前会话的 `agy_session`，按触发方式准备核验输入。
+立方案前优先做减法，判断删减冗余或收敛边界能否解决问题。用 `bbx_exec` 传 `sandbox='readonly'`、默认模型 `model='gpt-6.3-astra'`、选定的 `effort` 和当前会话的 `agy_session`，按触发方式准备核验输入。
 
 ## 两种核验场景
 
@@ -26,10 +26,10 @@ description: >-
   2. **按焦点收敛档位与吸收范围**：自适应选档仅按焦点所涉复杂度定档；核验返回后，只自动吸收与焦点直接相关的工程可行性硬伤，严禁因焦点外建议改动原计划其他章节或已锁定决策。
 
 ```text
-~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <repo> --sandbox readonly --agy-session <cid> --instructions <conductor_prompts>/PLAN_AUDIT_PROMPT.md --prompt <plan> --out <out> --effort <level>
+~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <repo> --sandbox readonly --agy-session <cid> --instructions <conductor_prompts>/PLAN_AUDIT_PROMPT.md --prompt <plan> --out <out> --model gpt-6.3-astra --effort <level>
 ```
 
-设置 `BBX_RUNTIME_BIN` 时用该变量所指的可执行文件替换示例入口。`<conductor_prompts>` 指向已安装的 `bbx-conductor/prompts/`。用户指定模型时传 `--model <model>`。
+设置 `BBX_RUNTIME_BIN` 时用该变量所指的可执行文件替换示例入口。`<conductor_prompts>` 指向已安装的 `bbx-conductor/prompts/`。默认使用 `--model gpt-6.3-astra`，用户显式指定其他模型时替换。
 
 ## 核验结果吸收与干净定稿
 
