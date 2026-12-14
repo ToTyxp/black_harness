@@ -458,6 +458,39 @@ class LeaseKernelExam(OccTestBase):
             self.assertEqual(self.abort(key)["state"], "ABORTED")
         self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
 
+    def test_batch_abort_before_authorization_requires_stopped_owner(self):
+        self.init(self.engine, "one")
+        state = self.repo_state
+
+        def interrupt(*args):
+            self.snapshot = state.run("batch")
+            key = self.snapshot["slices"]["one"]["lease"]["lease_id"]
+            self.assertEqual(self.abort(key)["state"], "UNKNOWN")
+            raise KeyboardInterrupt
+
+        with patch.object(_jj_backend, "inspect_worker", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.engine.run_slice(self.repo, "batch", "one")
+        # Restore the durable round as left by a host killed before cleanup.
+        state.save_run(self.snapshot)
+        key = self.snapshot["slices"]["one"]["lease"]["lease_id"]
+        with patch.object(os, "kill", side_effect=ProcessLookupError):
+            self.assertEqual(self.abort(key)["state"], "ABORTED")
+        self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
+        self.submit("retry", spec("one"))
+
+    def test_authorized_batch_without_stop_proof_keeps_scope(self):
+        def interrupt(request):
+            raise KeyboardInterrupt
+
+        self.engine = WorktreeOccEngine(interrupt)
+        self.init(self.engine, "one")
+        with self.assertRaises(KeyboardInterrupt):
+            self.engine.run_slice(self.repo, "batch", "one")
+        lease, = self.engine.open_leases(self.repo, "delivery")
+        with patch.object(os, "kill", side_effect=ProcessLookupError):
+            self.assertEqual(self.abort(lease.lease_id)["state"], "UNKNOWN")
+        self.check_error("SCOPE_CONFLICT", self.submit, "retry", spec("one"))
+
     def test_authorized_recovery_without_stop_proof_keeps_scope(self):
         run_id = self._escalated_run()
 

@@ -26,14 +26,14 @@ def _binding(row):
 def _never_dispatched(run, item, row):
     # Claim, authorization and abort serialize on the same slice lock. Once an
     # attempt is authorized, a missing binding cannot exclude an in-flight RPC.
-    if "request" not in run or any(row[k] is not None for k in ("pool_instance_id", "thread_id", "turn_id")):
+    if any(row[k] is not None for k in ("pool_instance_id", "thread_id", "turn_id")):
         return False
     attempt = latest(item)
     if attempt and (attempt.get("lease_id") != row["lease_id"] or attempt.get("generation") != row["generation"]
                     or attempt.get("attempt_states") != {}):
         return False
-    if "recovery" in item:
-        # Recovery replaces the original reservation with a new round's budget.
+    if "request" not in run or "recovery" in item:
+        # Batch and recovery workers acquire their lease with the round's own budget.
         if (not attempt or attempt.get("dispatch_kind") != "worker"
                 or attempt.get("budget", {}).get("attempt_id") != row["attempt_id"]):
             return False
