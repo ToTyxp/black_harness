@@ -94,9 +94,9 @@ WORKER_HARNESS_INSTRUCTIONS = (
     "- Edit only scope.allowed. Never modify scope.protected, .git, .jj or .task-tmp. Keep scratch in $TMPDIR.\n"
     "- Do not commit, stage or run jj. The host builds a single candidate against base_sha.\n"
     "- Return JSON with state (completed, blocked or failed), summary, assumptions and deliverables. "
-    "List every intended change relative to base_sha, including prior rounds, as {path, op} with op add, "
-    "modify, delete or rename. Include from_path only for rename. Completed requires a nonempty list. "
-    "Blocked with [] creates no candidate.\n"
+    "List every intended change relative to base_sha, including prior rounds, as {path, op, from_path} with op add, "
+    "modify, delete or rename. Set from_path to the original path for rename and null otherwise. "
+    "Completed requires a nonempty list. Blocked with [] creates no candidate.\n"
     "- Run focused smoke checks only. Report external blockers with command and error. "
     "The host runs verify_cmd on the frozen candidate."
 )

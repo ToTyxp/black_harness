@@ -27,7 +27,17 @@ class RunnerTurnTests(LiveRunnerTestBase):
             return _result(req, {"status": 0, "final": raw})
 
         self.assertEqual(receipt("completed").reason, "DELIVERABLES_MISSING")
-        for invalid in ([], None, [{"path": "../x", "op": "add"}], [{"path": "x", "op": "rename"}]):
+        schema = req.output_schema["properties"]["deliverables"]["items"]
+        self.assertEqual(set(schema["required"]), set(schema["properties"]))
+        self.assertEqual(schema["properties"]["from_path"]["type"], ["string", "null"])
+        for op in ("add", "modify", "delete"):
+            for fields in ({}, {"from_path": None}):
+                parsed = receipt("completed", deliverables=[{"path": "x", "op": op, **fields}])
+                self.assertEqual(parsed.deliverables, (DeliverableItem("x", op),))
+        for invalid in ([], None, [{"path": "../x", "op": "add"}], [{"path": "x", "op": "rename"}],
+                        [{"path": "x", "op": "rename", "from_path": None}],
+                        [{"path": "x", "op": "add", "from_path": "other"}],
+                        [{"path": "x", "op": "add", "extra": None}]):
             self.assertEqual(receipt("completed", deliverables=invalid).reason, "receipt_invalid")
         blocked = receipt("blocked", deliverables=[])
         self.assertTrue(blocked.ok)

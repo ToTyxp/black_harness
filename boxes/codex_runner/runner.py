@@ -318,7 +318,7 @@ def _result(req: TurnRequest, response: dict) -> TurnResult:
     try:
         structured = json.loads(raw)
         if req.output_schema == WORKER_RECEIPT_SCHEMA:
-            if isinstance(structured, dict) and "deliverables" not in structured:
+            if isinstance(structured, dict) and structured.keys() == {"state", "summary", "assumptions"}:
                 return TurnResult(False, 70, **fields, phase="receipt", reason="DELIVERABLES_MISSING")
             if (not isinstance(structured, dict) or structured.keys() != WORKER_RECEIPT_SCHEMA["properties"].keys()
                     or structured["state"] not in WORKER_RECEIPT_SCHEMA["properties"]["state"]["enum"]

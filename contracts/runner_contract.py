@@ -79,7 +79,7 @@ def escalate_effort(
 DELIVERABLE_ITEM_SCHEMA: Mapping[str, Any] = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["path", "op"],
+    "required": ["path", "op", "from_path"],
     "properties": {
         "path": {
             "type": "string",
@@ -91,8 +91,8 @@ DELIVERABLE_ITEM_SCHEMA: Mapping[str, Any] = {
             "description": "Exact file operation: add, modify, delete, or rename.",
         },
         "from_path": {
-            "type": "string",
-            "description": "Original repository-relative POSIX path; required only when op is rename.",
+            "type": ["string", "null"],
+            "description": "Original repository-relative POSIX path for rename, null for other operations.",
         },
     },
 }
@@ -143,8 +143,7 @@ def parse_deliverables(raw: Any, *, allow_empty: bool = False) -> Tuple[Delivera
         op = entry.get("op")
         if not isinstance(op, str) or op not in VALID_DELIVERABLE_OPS:
             raise ValueError(f"deliverables[{idx}].op must be one of {', '.join(VALID_DELIVERABLE_OPS)}")
-        expected_keys = {"path", "op", "from_path"} if op == "rename" else {"path", "op"}
-        if set(entry.keys()) != expected_keys:
+        if entry.keys() - {"path", "op", "from_path"} or (op != "rename" and entry.get("from_path") is not None):
             raise ValueError(f"deliverables[{idx}] has invalid keys for op={op}")
         path = _validate_rel_posix_path(entry.get("path"), f"deliverables[{idx}].path")
         from_path: Optional[str] = None
