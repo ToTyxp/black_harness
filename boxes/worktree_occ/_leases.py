@@ -146,11 +146,21 @@ class LeaseKernel:
                 repo, state, run_id, sid, lease_id=lease_id, model=budget["frozen_model"],
                 effort=item["reserved_effort"], max_attempts=budget["max_attempts"],
             ))
-        except BaseException:
+        except BaseException as exc:
             with state.slice_transaction(run_id, sid):
                 run, item, row = _load(state, run_id, sid, lease_id)
                 if row["state"] == "ACTIVE":
-                    leases.transition(row, "UNKNOWN", "JOB_INTERRUPTED")
+                    attempt = latest(item)
+                    # The runner cannot start until reserve_attempt publishes authorization.
+                    unstarted = attempt is None or (
+                        attempt.get("lease_id") == lease_id and attempt.get("attempt_states") == {}
+                    )
+                    if (item.get("claimed") and row["job_pid"] == os.getpid()
+                            and not row["pool_instance_id"] and unstarted):
+                        detail = exc.code if isinstance(exc, BbxError) else "JOB_INTERRUPTED"
+                        leases.transition(row, "ESCALATED", detail)
+                    else:
+                        leases.transition(row, "UNKNOWN", "JOB_INTERRUPTED")
                     state.save_run(run)
             raise
 
@@ -250,8 +260,9 @@ class LeaseKernel:
 
 def _park_lost(state, lease):
     with state.slice_transaction(lease.run_id, lease.slice_id):
-        run, _, row = _load(state, lease.run_id, lease.slice_id, lease.lease_id)
-        if row["state"] == "ACTIVE" and leases.projected(row).state == "UNKNOWN":
+        run, item, row = _load(state, lease.run_id, lease.slice_id, lease.lease_id)
+        # Before handoff a missing submitter is only a projection. The original host can still claim.
+        if item.get("claimed") and row["state"] == "ACTIVE" and leases.projected(row).state == "UNKNOWN":
             leases.transition(row, "UNKNOWN", "JOB_HOST_LOST")
             state.save_run(run)
 

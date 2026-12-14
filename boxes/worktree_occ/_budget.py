@@ -144,6 +144,7 @@ class WorkerBudget(WorkerBudgetPort):
         self.events = events
         self.started = monotonic()
         self.failure = None
+        self.confirmation_failed = False
         self.closed = False
 
     def reserve_attempt(self, previous: str | None = None) -> str:
@@ -184,13 +185,15 @@ class WorkerBudget(WorkerBudgetPort):
         try:
             self.save()
         except OSError as exc:
+            self.confirmation_failed = True
             self.failure = BbxError("budget", "BUDGET_WRITE_FAILED")
             raise self.failure from exc
 
     def settle(self, turn: TurnResult) -> TurnResult:
         self.closed = True
         if self.failure:
-            turn = replace(turn, ok=False, exit_code=1, reason=self.failure.code, phase=self.failure.phase)
+            turn = replace(turn, ok=False, exit_code=1, reason=self.failure.code, phase=self.failure.phase,
+                           start_unknown=turn.start_unknown or self.confirmation_failed)
         for key, value in self.states.items():
             if value != "authorized":
                 continue

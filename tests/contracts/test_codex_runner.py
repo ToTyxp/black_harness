@@ -27,10 +27,11 @@ from boxes.codex_runner.wire import PoolProtocolError, encode, read_state
 from boxes.worktree_occ import WorktreeOccEngine
 from contracts.guard_contract import RpcApprovalDecision
 from contracts.model_policy import VALID_REASONING_EFFORTS, resolve_role_turn_policy
-from contracts.runner_contract import PoolLiveSnapshot, TurnRequest, WORKER_RECEIPT_SCHEMA
+from contracts.runner_contract import PoolLiveSnapshot, StopConfirmation, TurnRequest, WORKER_RECEIPT_SCHEMA
 from tests.assembly.fake_codex_server import FakeCodex
 from tests.contracts._codex_runner_test_base import APPROVALS, CUSTOM_SCHEMA, LiveRunnerTestBase
 from tests.contracts._occ_test_base import OccTestBase, command
+from vocab import BbxError
 
 
 class OfflineRunnerTests(unittest.TestCase):
@@ -350,6 +351,8 @@ class SalvageFakeCodex(FakeCodex):
         if self.interrupt_behavior == "ack":
             self.write_tail_draft()
             self.reply(request_id)
+            self.notice("turn/completed", threadId=params["threadId"],
+                        turn={"id": params["turnId"], "status": "interrupted"})
         elif self.interrupt_behavior == "reject":
             self.send(id=request_id, error={"code": -32603, "message": "Interrupt rejected"})
 
@@ -390,16 +393,39 @@ class RunnerTimeoutSalvageTests(LiveRunnerTestBase, OccTestBase):
         self.init(engine, "worker")
         with patch.object(Turn, "events", expire_first_turn):
             first = engine.run_slice(self.repo, "batch", "worker", auto_stage=True)
-        self.assertEqual(first["reason"], "turn_timeout", first)
-        self.assertTrue(first["fence_ok"], first)
+        self.assertEqual(first["turn"]["reason"], "turn_timeout", first)
         self.assertFalse(first["staged"])
         self.assertEqual(first["head_sha"], self.base, first)
         self.assertNotIn("pinned_oid", first)
-        self.assertEqual(first["dirty_paths"], ["src/scratch.txt", "src/worker.txt"])
         pid = self.log("turn")[0]["pid"]
-        if interrupt != "ack":
-            with self.assertRaises(ProcessLookupError):
-                os.kill(pid, 0)
+        binding = dict(pool_instance_id=first["turn"]["pool_instance_id"], thread_id="worker-session",
+                       turn_id="r1", lease_id=first["lease_id"], generation=first["generation"])
+        if interrupt == "ack":
+            self.assertTrue(self.runner.confirm_turn_stopped(**binding).confirmed)
+            self.assertEqual(first["reason"], "turn_timeout", first)
+            self.assertTrue(first["fence_ok"], first)
+            self.assertEqual(first["dirty_paths"], ["src/scratch.txt", "src/worker.txt"])
+        else:
+            self.assertEqual(first["reason"], "RESULT_UNKNOWN")
+            self.assertFalse(first["fence_ok"])
+            self.assertNotIn("dirty_paths", first)
+            lease, = engine.open_leases(self.repo, "delivery")
+            self.assertEqual((lease.lease_id, lease.state), (binding["lease_id"], "UNKNOWN"))
+            with self.assertRaises(BbxError) as caught:
+                engine.run_slice(self.repo, "batch", "worker", continue_turn=True, expect_round=1)
+            self.assertEqual(caught.exception.code, "LEASE_REQUIRED")
+            abort = dict(branch="delivery", lease_id=lease.lease_id)
+            proof = self.runner.confirm_turn_stopped(**binding)
+            self.assertFalse(proof.confirmed)
+            self.assertFalse(engine.abort_lease(self.repo, **abort, confirm_stopped=lambda _: proof)["ok"])
+
+            def verify_exit(current):
+                self.assertEqual({key: current[key] for key in binding}, binding)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+                return StopConfirmation(True, "exited", lease.pool_instance_id, lease.thread_id, lease.turn_id)
+
+            self.assertEqual(engine.abort_lease(self.repo, **abort, confirm_stopped=verify_exit)["state"], "ABORTED")
 
         resumed = engine.run_slice(self.repo, "batch", "worker", continue_turn=True, expect_round=1, auto_stage=True)
         self.assertTrue(resumed["staged"], resumed)
