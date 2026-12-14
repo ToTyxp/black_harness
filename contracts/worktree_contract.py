@@ -9,15 +9,28 @@ from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Sequence
 
 from vocab import BranchRef, CommitOid
 from .guard_contract import BranchWorktreeStatus
-from .runner_contract import TurnRequest, TurnResult
+from .runner_contract import StopConfirmation, TurnRequest, TurnResult
 
-# Three-tier lock hierarchy under <common_git>/bbx/ (resolved via git rev-parse --git-common-dir):
-# 1. POLICY_LOCK_FILE: short-lived ref/worktree registration critical section
-# 2. RUN_LOCKS_SUBDIR/<run_id>.lock: batch-init / update-spec / land-batch critical section
-# 3. SLICE_LOCKS_SUBDIR/<run_id>__<slice_id>.lock: long-lived per-slice run/reverify/stage/recast lock
+# Unidirectional three-tier lock hierarchy under <common_git>/bbx/ (resolved via git rev-parse --git-common-dir):
+# 1. POLICY_LOCK_FILE -> 2. RUN_LOCKS_SUBDIR/<run_id>.lock -> 3. SLICE_LOCKS_SUBDIR/<run_id>__<slice_id>.lock
+# All physical flocks are held only for millisecond metadata transitions and released before LLM/verify_cmd execution.
 POLICY_LOCK_FILE = ".policy.lock"
 RUN_LOCKS_SUBDIR = "runs"
 SLICE_LOCKS_SUBDIR = "slices"
+LEASES_SUBDIR = "leases"
+JOBS_SUBDIR = "jobs"
+REQUESTS_SUBDIR = "requests"
+DEFAULT_WAIT_TIMEOUT_SEC = 240.0
+LeaseState = Literal[
+    "ACTIVE",
+    "SUBMITTED",
+    "ESCALATED",
+    "ABSORBED",
+    "UNKNOWN",
+    "ABORTED",
+    "ORPHAN_PARKED",
+]
+OPEN_LEASE_STATES: frozenset[str] = frozenset({"ACTIVE", "SUBMITTED", "UNKNOWN", "ORPHAN_PARKED"})
 REVIEW_ARCHIVE_DIR = "bbx-reviews"
 DEFAULT_COORDINATOR = "agy"
 BRANCH_COORDINATORS = (DEFAULT_COORDINATOR, "codex")
@@ -39,6 +52,51 @@ AUTO_HEALABLE_REASONS: frozenset[str] = frozenset({
 
 WorkerTurnCallable = Callable[[TurnRequest], TurnResult]
 GitFenceCallable = Callable[[Path], None]
+StopConfirmCallable = Callable[[Mapping[str, Any]], StopConfirmation]
+
+
+@dataclass(frozen=True)
+class ReadPin:
+    path: str
+    blob_oid: str = ""
+
+
+@dataclass(frozen=True)
+class ScopeLease:
+    lease_id: str
+    request_id: str
+    branch: str
+    instance_id: str
+    run_id: str
+    slice_id: str
+    generation: int
+    state: LeaseState
+    write_scope: Tuple[str, ...]
+    read_pins: Tuple[ReadPin, ...] = ()
+    attempt_id: str = ""
+    created_ts: float = 0.0
+    updated_ts: float = 0.0
+    candidate_oid: Optional[str] = None
+    manifest_sha256: Optional[str] = None
+    job_pid: Optional[int] = None
+    pool_instance_id: Optional[str] = None
+    thread_id: Optional[str] = None
+    turn_id: Optional[str] = None
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class LeaseTicket:
+    lease_id: str
+    request_id: str
+    branch: str
+    instance_id: str
+    run_id: str
+    slice_id: str
+    generation: int
+    state: LeaseState
+    attempt_id: str
+    binding: Mapping[str, Any]
 
 
 class WorkerBudgetPort(Protocol):
@@ -337,3 +395,39 @@ class WorktreeOccPort(Protocol):
     def gc(self, repo: Path, *, apply: bool = False) -> Mapping[str, Any]: ...
 
     def create_cow_sandbox(self, repo: Path) -> AbstractContextManager[Path]: ...
+
+    def submit(
+        self,
+        repo: Path,
+        *,
+        branch: str,
+        request_id: str,
+        slices: Sequence[Mapping[str, Any]],
+        run_id: Optional[str] = None,
+        model: Optional[str] = None,
+        effort: Optional[str] = None,
+        max_attempts: Optional[int] = None,
+        default_verify_cmd: Optional[str] = None,
+        agy_session_dir: Optional[str] = None,
+    ) -> Mapping[str, Any]: ...
+
+    def wait_any(
+        self,
+        repo: Path,
+        *,
+        branch: str,
+        lease_ids: Sequence[str] = (),
+        timeout_sec: float = DEFAULT_WAIT_TIMEOUT_SEC,
+    ) -> Mapping[str, Any]: ...
+
+    def abort_lease(
+        self,
+        repo: Path,
+        *,
+        branch: str,
+        lease_id: str,
+        reason: str = "",
+        confirm_stopped: Optional[StopConfirmCallable] = None,
+    ) -> Mapping[str, Any]: ...
+
+    def open_leases(self, repo: Path, branch: str) -> Tuple[ScopeLease, ...]: ...

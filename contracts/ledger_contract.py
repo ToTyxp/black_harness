@@ -7,6 +7,8 @@ from typing import Any, Mapping, Optional, Protocol, Tuple
 
 from vocab import EventId
 
+VALID_PROVIDERS = frozenset({"codex", "agy"})
+
 VALID_COMPONENTS = frozenset({
     "runtime_hook",
     "bbx_cli",
@@ -29,6 +31,10 @@ VALID_ACTIONS = frozenset({
     "cli_rejected",
     "verify_failed",
     "work",
+    "submit",
+    "wait",
+    "abort",
+    "agy_response",
     "run_batch",
     "land_batch",
     "merge_main",
@@ -73,6 +79,7 @@ class FactEventInput:
     merge_telemetry: Optional[Mapping[str, Any]] = None
     idempotency_key: Optional[str] = None
     correlation_id: Optional[str] = None
+    provider: Optional[str] = None
 
 
 @dataclass(frozen=True)

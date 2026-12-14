@@ -183,10 +183,30 @@ class TurnRequest:
     cancel_check: Optional[CancelCheck] = None
     service_tier: Optional[str] = None
     budget: Optional[BudgetEnvelope] = None
+    lease_id: Optional[str] = field(default=None, kw_only=True)
+    generation: Optional[int] = field(default=None, kw_only=True)
     # Each request (including resume) carries its first reservation. A started retry
     # requires the durable owner to exchange the previous ID for a fresh reservation.
     reserve_attempt: Optional[Callable[[str], str]] = None
     confirm_start: Optional[Callable[[str], None]] = None
+
+
+@dataclass(frozen=True)
+class PoolBinding:
+    pool_instance_id: str
+    thread_id: Optional[str] = None
+    turn_id: Optional[str] = None
+    lease_id: str = ""
+    generation: int = 1
+
+
+@dataclass(frozen=True)
+class StopConfirmation:
+    confirmed: bool
+    reason: str = ""
+    pool_instance_id: Optional[str] = None
+    thread_id: Optional[str] = None
+    turn_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -208,6 +228,9 @@ class TurnResult:
     started_attempt_ids: Tuple[str, ...] = ()
     # Missing final evidence keeps the last authorization charged.
     start_unknown: bool = False
+    pool_instance_id: Optional[str] = None
+    turn_id: Optional[str] = None
+    pool_exited: bool = False
 
 
 @dataclass(frozen=True)
@@ -241,3 +264,23 @@ class CodexRunnerPort(Protocol):
     def probe(self) -> ProbeSnapshot: ...
 
     def drain_pool(self, timeout_sec: float = 30.0) -> bool: ...
+
+    def confirm_turn_stopped(
+        self,
+        *,
+        pool_instance_id: str,
+        lease_id: str,
+        generation: int,
+        thread_id: Optional[str] = None,
+        turn_id: Optional[str] = None,
+    ) -> StopConfirmation: ...
+
+    def interrupt_turn(
+        self,
+        *,
+        pool_instance_id: str,
+        lease_id: str,
+        generation: int,
+        thread_id: Optional[str] = None,
+        turn_id: Optional[str] = None,
+    ) -> StopConfirmation: ...
