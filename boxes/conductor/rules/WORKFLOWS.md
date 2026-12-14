@@ -5,18 +5,20 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 
 # BBX 派工与合流手册
 
-主控使用 11 个原生 MCP 工具。CLI 提供对应的 11 个子命令及 `lead`、`recast`、`gc`，共 14 个。示例使用 `~/.gemini/config/plugins/bbx-runtime/bin/bbx`，设置 `BBX_RUNTIME_BIN` 时改用该变量指向的可执行文件。MCP 的仓库和文件参数传宿主绝对路径。`bbx_review` 自动从同快照只读 `bbx-conductor/prompts/` 加载审查提示词与 `CODE_REVIEW_SCHEMA.json`，并将归档报告自动落盘至工作树外的受控只读 `scratch/` 或临时目录（`--out` 同样禁止写入 `child_wt`）；`bbx_exec` 的提示词与 Schema 参数同样严禁指向 `child_wt` 或切片工作树。
+主控使用 13 个原生 MCP 工具。CLI 提供对应的 13 个子命令及 `lead`、`recast`、`gc`，共 16 个。示例使用 `~/.gemini/config/plugins/bbx-runtime/bin/bbx`，设置 `BBX_RUNTIME_BIN` 时改用该变量指向的可执行文件。MCP 的仓库和文件参数传宿主绝对路径。`bbx_review` 自动从同快照只读 `bbx-conductor/prompts/` 加载审查提示词与 `CODE_REVIEW_SCHEMA.json`，并将归档报告自动落盘至工作树外的受控只读 `scratch/` 或临时目录（`--out` 同样禁止写入 `child_wt`）；`bbx_exec` 的提示词与 Schema 参数同样严禁指向 `child_wt` 或切片工作树。
 
 | 用途 | MCP 工具 | CLI 等价入口 |
 | --- | --- | --- |
 | 核心 · 立分支与冻结快照（仅主控） | `bbx_branch` | `bbx branch` |
-| 核心 · 隔离派工 | `bbx_work` | `bbx work` |
+| 核心 · 登记异步作业并取票 | `bbx_submit` | `bbx submit` |
+| 核心 · 有界等待与吸纳 | `bbx_wait` | `bbx wait` |
+| 核心 · 显式中止或核验解封 | `bbx_abort` | `bbx abort` |
 | 核心 · 分支收口审查 | `bbx_review` | `bbx review` |
 | 核心 · 探路核验与沙箱快验 | `bbx_exec` | `bbx exec` |
 | 核心 · 合回主干 | `bbx_merge_main` | `bbx merge-main` |
 | 核心 · 合回冻结父分支（仅主控） | `bbx_merge_branch` | `bbx merge-branch` |
 | 核心 · 查询状态 | `bbx_status` | `bbx status` |
-| 恢复 · 运行或续跑切片 | `bbx_run` | `bbx run` |
+| 恢复 · 租约内续跑切片 | `bbx_run` | `bbx run` |
 | 恢复 · 合流到交付分支 | `bbx_land_batch` | `bbx land-batch` |
 | 恢复 · 更新切片规约 | `bbx_update_spec` | `bbx update-spec` |
 | 恢复 · 复验与落票 | `bbx_reverify` | `bbx reverify` |
@@ -51,30 +53,44 @@ Codex 在登记树干与子分支时均显式传 `--coordinator codex`。首次�
 
 AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话的模型用量，`relay_duration_ms` 为包含等待队长在内的本次总耗时。工兵、审查和队长的用量不得与回传会话重复累计。交卷以本次新归档且通过快照复核的 `review` 和 `verified_sha` 为准。缺少有效交卷时按错误码与实证处理，禁止自行替换队长。
 
-## `bbx_work` 隔离派工
+## `bbx_submit` 登记与隔离派工
 
-`bbx_work` 自动从分支快照读取 `plan`（或 `goal`）、`protect`、`agy_session_dir` 以及审查打回（`ISSUES_FOUND`）后的最新 `prior_review` 报告路径（批次 `protect`、快照 `protect` 与每片的 `scope.protected` 自动取并集，零拷贝共享 `brain/` 一手原件）。
+`bbx_submit` 自动从分支快照读取 `plan`（或 `goal`）、`protect`、`agy_session_dir` 以及审查打回（`ISSUES_FOUND`）后的最新 `prior_review` 报告路径（批次 `protect`、快照 `protect` 与每片的 `scope.protected` 自动取并集，零拷贝共享 `brain/` 一手原件）。
 
-- **N=1 单任务**。分支已通过 `bbx_branch` 初始化时，仅传 `repo`、`branch` 和聚焦离线 `verify_cmd`（3 键），默认省略 `intent`；可用 `allow` 收窄写入范围，通过仓库相对路径 `context_refs` 指向接口与测试（严禁传宿主 `brain/` 或绝对路径）。
-- **N>1 并行切片**。MCP 用扁平 `slices` 数组，填写 `slice_id`、`scope.allowed` 与按需的分工短注 `intent`、`context_refs`。共享签到表型枢纽时在各片的 `scope.allowed` 声明该路径，并按 [队长拆片规程](../agents/bbx-squad-lead.md#3-多波次派工与自治恢复) 分配独立区块。切片缺省的 `verify_cmd` 自动继承顶层值。队长使用规程中的内联 CLI 示例回退，CLI 脚本可用 `--slices-file`。
+每次派工传 `repo`、`branch`、唯一的 `request_id` 和聚焦离线 `verify_cmd`。同号原参重放返回已持久化的原票，同号异参报 `REQUEST_CONFLICT`。保存每片的 `ticket`，包括 `request_id`、`run_id`、`slice_id`、`lease_id`、`generation`、`attempt_id` 与 `binding`。票据只证明登记成功。
 
-多波次派工共用同一个 `feat/<slug>`，本波合流后从新 HEAD 派下一波，中途禁止 `merge-main`。切片 `verify_cmd` 在不含 `.git`、`.git/info/exclude` 与未追踪本地配置的干净临时检出副本执行，所有来源的 `verify_cmd` 与 `gate` 均经同源静态校验。
+- **N=1 单任务**。用 `allow` 声明写范围，按需用 `read_pins` 固定依赖，默认省略 `intent`。用仓库相对路径 `context_refs` 指向接口与测试，严禁传宿主 `brain/` 或绝对路径。
+- **N>1 并行切片**。MCP 用扁平 `slices` 数组，逐片填写 `slice_id`、`scope.allowed`，按需附 `intent`、`context_refs` 与 `read_pins`，切片缺省的 `verify_cmd` 继承顶层值。禁止混传顶层 `allow`、`context_refs` 或 `read_pins`。队长用[内联示例](../agents/bbx-squad-lead.md#3-多波次派工与自治恢复)，CLI 脚本可用 `--slices-file`。
 
-`work` 用 `merge-tree` 重放已落票切片。合流涉及共享路径时，先在最终候选树对相关切片去重后的每条 `verify_cmd` 各跑一次。共享验测失败时，`handoff` 逐片重放以隔离写偏斜，将失败片列入 `conflicted_slices` 并附 `SHARED_MERGE_VERIFY_FAILED` 诊断。文本冲突也列入 `conflicted_slices`。`work` 在仍有 `failed_slices` 时也尝试先把兼容的已落票切片合入 `child_wt`，部分合流见 `handoff.partial`。用原 `run_id` 重试 `work` 时先恢复 `pending_landing`，自动为 `pending_stage` 补落票，再携带上轮诊断续接尚未落票且无围栏硬错误的已绑定会话。单次派工中，`124` 超时仅在围栏通过、会话已绑定且保全了提交或脏路径时自动续跑一次。
+`ScopeLease` 的 `X` 按路径模式排他写，统一 NFD 与大小写折叠，覆盖尚未创建的路径和重命名双端。无法证明不相交的模式（如 `src/**` 与 `src/NEW.py`）禁止并发，共享文件归一片或分波处理。`R-pin` 将 `read_pins` 中的仓库相对文件路径固定为 Git `(path, blob_oid)`，吸纳时重核。
+
+运行时仅按 `policy_lock → run_lock → slice_lock` 单向加锁，模型与 `verify_cmd` 执行前释放全部物理锁，逻辑租约仍有效。`bbx_submit` 校验租约、预扣额度、写入 WAL 并拉起独立作业宿主后立即返票。宿主脱离 MCP 进程，是候选树的唯一导出者，按工兵的 `deliverables` 只导出一次冻结线性 Git 候选树，持久化清单摘要 `manifest_sha256` 与 `candidate_oid`，保留至吸纳或 GC。MCP 断连后凭票继续等待。
 
 ```text
-~/.gemini/config/plugins/bbx-runtime/bin/bbx work <repo> --branch feat/<slug> --verify-cmd "<verify_cmd>"
-~/.gemini/config/plugins/bbx-runtime/bin/bbx work <repo> --branch feat/<slug> --slices-file <slices_file> --verify-cmd "<default_verify_cmd>"
-~/.gemini/config/plugins/bbx-runtime/bin/bbx work <repo> --branch feat/<slug> --intent "<intent>" --verify-cmd "<verify_cmd>" --protect '["AGENTS.md","docs/architecture.md","tests/contracts/**"]' --agy-session <cid>
+~/.gemini/config/plugins/bbx-runtime/bin/bbx submit <repo> --branch feat/<slug> --request-id <request_id> --allow '["src/search.py"]' --read-pins '["src/api.py"]' --verify-cmd "<verify_cmd>"
+~/.gemini/config/plugins/bbx-runtime/bin/bbx submit <repo> --branch feat/<slug> --request-id <request_id> --slices-file <slices_file> --verify-cmd "<default_verify_cmd>"
+```
+
+## `bbx_wait` 吸纳与 `bbx_abort` 中止
+
+`bbx_wait` 按分支有界执行 `wait_any`，可用 `lease_ids` 限定待收票据，`timeout_sec` 默认 240 秒。超时后继续等待，禁止据此中止或重派。逐次收齐本波，再从同一分支的新 HEAD 派下一波，中途禁止 `merge-main`。
+
+运行时冻结当前 tip 与读集，复核宿主持久化的候选 OID、摘要和范围，不重复导出。用 `git merge-tree` 构造合并候选，锁外在干净临时检出中执行 `verify_cmd`，重新加锁核对分支实例、`generation`、租约、`protect`、`R-pin` 和 tip 后才 CAS 发布到 `child_wt` 并释放租约。读集漂移（`API_PIN_DRIFT`）、脏树（`DIRTY_WORKTREE`）或 tip 失配时禁止强行覆盖。所有来源的 `verify_cmd` 与 `gate` 均经同源静态校验。
+
+显式中止用 `bbx_abort` 指定单个 `lease_id`，可附 `reason`。宿主失联或共享池异常退出导致结果未明时，受影响作业进入 `UNKNOWN`，保留写占位，禁止重派或复用工作区。运行时按 `(pool_instance_id, thread_id, turn_id, lease_id, generation)` 获取池端停止确认，或核验 `UNKNOWN` 对应的外部 `binding` 实证后才解封释锁。核验失败保持封存，进程退出本身不能证明工兵已停。
+
+```text
+~/.gemini/config/plugins/bbx-runtime/bin/bbx wait <repo> --branch feat/<slug> --lease-ids '["<lease_id>"]' --timeout-sec 240
+~/.gemini/config/plugins/bbx-runtime/bin/bbx abort <repo> --branch feat/<slug> --lease-id <lease_id> --reason "<reason>"
 ```
 
 ## `bbx_review` 分支收口审查与 `bbx_exec` 探路排障
 
 无详案广域摸底用 `bbx_exec(sandbox="readonly", multi_agent=true, prompt_text=...)`；`handoff` 薄接线或解冲突后需要一次性隔离快验排障时可在 `child_wt` 调用 `bbx_exec(repo=<child_wt>, sandbox="cow", prompt_text=...)`；主控单发计划核验用 `bbx_exec(sandbox="readonly")` 配合 `PLAN_AUDIT_PROMPT.md`。
 
-波次全部合流后，队长调用 `bbx_review(repo, branch)`（2 键省略态；仅存在 `handoff` 薄接线等现场增量点时填简短 `focus`，跨多模块或多套重门禁时加 `multi_agent=true`）。运行时校验已登记 `child_wt` 干净、双 OID 原子定格 `HEAD` 与 快照 `base_ref`、自动落盘只读归档报告并通过 CAS 追加至分支快照 `reviews[]`（实时比对 Git OID 与契约版本识别 `UNREVIEWED` / `FRESH` / `HEAD_ADVANCED` / `MAIN_DRIFTED` / `CONTRACT_CHANGED`）。
+开审、归档与合入前均须复核零未处置租约。波次全部合流后，队长调用 `bbx_review(repo, branch)`（2 键省略态；仅存在 `handoff` 薄接线等现场增量点时填简短 `focus`，跨多模块或多套重门禁时加 `multi_agent=true`）。运行时校验已登记 `child_wt` 干净、双 OID 原子定格 `HEAD` 与 快照 `base_ref`、自动落盘只读归档报告并通过 CAS 追加至分支快照 `reviews[]`（实时比对 Git OID 与契约版本识别 `UNREVIEWED` / `FRESH` / `HEAD_ADVANCED` / `MAIN_DRIFTED` / `CONTRACT_CHANGED`）。
 
-以 `bbx_review` 回执的 `repo_head_sha` 为 `reviewed_sha` 唯一依据。仅基准漂移时重新取证并复验，修复轮次维持原值。对 `ISSUES_FOUND`，队长每次获派最多补派 2 轮 `bbx_work` 并复审，分支快照挂载最新 `prior_review`。到窗口上限、原地打转、越界或取不到有效证据时立即交回实证。主控仅在根因明确、修复收敛且遵守锁定 Plan 与 `protect` 时自主续批，最多再批 3 个窗口，累计至多 8 轮。同一分支的同步复验中，已用轮次继续计入。
+以 `bbx_review` 回执的 `repo_head_sha` 为 `reviewed_sha` 唯一依据。仅基准漂移时重新取证并复验，修复轮次维持原值。对 `ISSUES_FOUND`，队长每次获派最多补派 2 轮 `bbx_submit`，经 `bbx_wait` 吸纳后复审，分支快照挂载最新 `prior_review`。到窗口上限、原地打转、越界或取不到有效证据时立即交回实证。主控仅在根因明确、修复收敛且遵守锁定 Plan 与 `protect` 时自主续批，最多再批 3 个窗口，累计至多 8 轮。同一分支的同步复验中，已用轮次继续计入。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx review <repo> --branch feat/<slug>
@@ -85,7 +101,7 @@ AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话�
 
 ## `bbx_merge_branch` 树内合流与 `bbx_merge_main` 主干交付
 
-队长交卷前用只读 Git 确认 `child_wt` 干净，且 `reviewed_sha == verified_sha` 等于分支 HEAD。主控顺次预检快进条件，用 `bbx_merge_branch` 将子分支合回冻结的父分支，无需人工确认。分叉时让原队长在 `child_wt` 执行 `git merge --no-edit <base>` 并用 `bbx_review` 复验。`<base>` 取快照 `base_ref` 对应的短分支名。上游触及 `protect` 文件时交主控处理。
+队长交卷前用只读 Git 确认 `child_wt` 干净，且 `reviewed_sha == verified_sha == HEAD`。主控顺次预检快进条件，用 `bbx_merge_branch` 将子分支合回冻结的父分支，无需人工确认。分叉时让原队长在 `child_wt` 执行 `git merge --no-edit <base>` 并用 `bbx_review` 复验。`<base>` 取快照 `base_ref` 对应的短分支名。上游触及 `protect` 文件时交主控处理。
 
 主控在已检出 `feat/*` 的工作树执行原生 Git 合并时，用 `git merge --no-edit <ref>` 显式禁用编辑器。通过守卫配置检查后，显式提交消息、最终生效的 `--ff-only` 或 `--no-commit` 也可免确认。解决冲突并暂存后，用 `env GIT_EDITOR=: git merge --continue` 继续合并，直接执行 `git merge --continue` 会触发确认。
 
@@ -116,11 +132,13 @@ AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话�
 
 ## `bbx_status`、高频恢复与清理
 
-`bbx_status` 不传 `run_id` 时返回活跃分支快照审查状态、近期批次与合入摘要（常规冷启动无需空跑 `bbx_status`）；传 `pool=true` 查热池，`probe=true` 跑健康探测，`stats=true` 查近期统计。
+`bbx_status` 严格只读，不建锁、不改权限、不吸纳或释锁。`bbx_status` 不传 `run_id` 时返回活跃分支快照审查状态、近期批次与合入摘要（常规冷启动无需空跑 `bbx_status`）；传 `pool=true` 查热池，`probe=true` 跑健康探测，`stats=true` 查近期统计。
+
+以下恢复操作受同一租约内核约束，禁止无租约启动或发布。
 
 - **`bbx_run`**：`continue=true` 恢复绑定会话，可传 `findings` 并设 `auto_stage=true`；切片语义冲突用 `rebase_target=true` 交回原热会话修正。
 - **`bbx_land_batch`**。设置 `handoff=true` 先合入兼容切片并返回 `pending_slices` 和 `conflicted_slices`，后续整合按队长规程执行。完整合流模式遇到共享验测失败时阻断目标引用推进。
-- **`bbx_update_spec`**：提交最小规约补丁（保留全部锁内保护项；主控调用走 `ask`）。
+- **`bbx_update_spec`**：提交最小规约补丁（保留全部锁内保护项，改范围强制重核 `X` 互斥；主控调用走 `ask`）。
 - **`bbx_reverify`**：候选提交未变且仅修正 `verify_cmd` 或清理脏树时直接复验落票。
 - **`recast` / `gc`（CLI 专用）**：越界历史或损坏元数据用 `recast` 重铸；`gc` 查看可回收工作树、引用与已封存分支快照，仅主控可用 `gc --apply`（`force_ask`）执行清理。
 
