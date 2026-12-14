@@ -6,7 +6,7 @@ import unittest
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
 from contracts.worktree_contract import BranchContract
-from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
+from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
 
@@ -47,6 +47,37 @@ class OccDeliveryMergeExam(OccTestBase):
         self.assertEqual(err.exception.code, "BATCH_CONFLICT")
         self.assertEqual(command(Path(run["child_wt"]), "rev-parse", "HEAD").stdout.strip(), self.base)
         self.assertIsNone(engine.status(self.repo, "batch")["run"]["pending_landing"])
+
+    def test_recovered_reader_rejects_pin_changed_by_prior_slice_in_same_batch(self):
+        dependency = "src/writer.txt"
+        (self.repo / dependency).write_text("original\n")
+        commit_paths(self.repo, "Pin dependency", dependency)
+        engine = WorktreeOccEngine(self.edit_worker)
+        engine.branch_configure(self.repo, "delivery", BranchContract(goal="Delivery"))
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
+        before = _git.head(child)
+        batch = engine.submit(self.repo, branch="delivery", request_id="recover", slices=[
+            {"slice_id": "writer", "scope": {"allowed": [dependency]},
+             "intent": "Change dependency", "verify_cmd": DEFAULT_VERIFY_CMD},
+            {"slice_id": "reader", "scope": {"allowed": ["src/reader.txt"]},
+             "intent": "Use dependency", "verify_cmd": DEFAULT_VERIFY_CMD, "read_pins": [dependency]},
+        ])
+        run_id = batch["tickets"][0]["run_id"]
+        for ticket in batch["tickets"]:
+            key = ticket["lease_id"]
+            engine.run_job(self.repo, lease_id=key, generation=ticket["generation"])
+            with self.verifier(return_value=1):
+                result = engine.wait_any(self.repo, branch="delivery", lease_ids=[key], timeout_sec=0)
+            self.assertEqual(result["state"], "ESCALATED", result)
+        for sid in ("writer", "reader"):
+            result = engine.run_slice(self.repo, run_id, sid, continue_turn=True, auto_stage=True)
+            self.assertTrue(result["staged"], result)
+
+        with self.assertRaises(BbxError) as err:
+            engine.land_batch(self.repo, run_id)
+        self.assertEqual(err.exception.code, "API_PIN_DRIFT")
+        self.assertEqual(_git.head(child), before)
+        self.assertIsNone(engine.status(self.repo, run_id)["run"]["pending_landing"])
 
     def prepare_shared_batch(self, *, write_skew):
         lines = [f"base {index}\n".encode() for index in range(40)]

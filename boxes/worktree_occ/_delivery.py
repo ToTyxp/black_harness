@@ -397,7 +397,7 @@ def _prepare_pass(repo, run, current, *, handoff, replay_shared):
                 or attempt.get("base_sha") != item["base_sha"] or not attempt.get("ok")):
             raise BbxError("land", "STAGED_CHAIN_MISMATCH", sid)
         if recovery := item.get("recovery"):
-            read_pins(repo, current, recovery["read_pins"])
+            read_pins(repo, tip, recovery["read_pins"])
         paths = set(audit(repo, run, item, attempt)["touched_paths"])
         scope, cmd = attempt["spec"]["scope"], attempt["spec"]["verify_cmd"]
         candidate_paths = dict(used)
