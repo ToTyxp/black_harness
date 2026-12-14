@@ -43,19 +43,29 @@ class OfflineRunnerTests(unittest.TestCase):
             binding = PoolBinding("original", "thread", "turn", "lease", 1)
             record_start(Path(tmp), "request", "attempt", binding, 123)
             args = ("request", "attempt", "lease", 1, "original", "thread", "turn")
+            unbound = (*args[:4], None, None, None)
 
             def confirmed(*values):
                 return runner.recorded_stop(*values).confirmed
 
             with patch.object(os, "kill", side_effect=ProcessLookupError):
                 self.assertFalse(confirmed(*args))  # Missing lock file.
+                self.assertFalse(confirmed(*unbound))
                 lock = runner._lock_pool(create=True)
                 try:
                     with patch("boxes.codex_runner.runner.control", return_value={"running": False}):
                         self.assertFalse(confirmed(*args))
+                    with patch("boxes.codex_runner.runner.control",
+                               return_value={"running": True, "pool_instance_id": "original"}):
+                        self.assertFalse(confirmed(*unbound))
                 finally:
                     os.close(lock)
                 self.assertTrue(confirmed(*args))
+                proof = runner.recorded_stop(*unbound)
+                self.assertTrue(proof.confirmed)
+                self.assertEqual((proof.reason, proof.pool_instance_id, proof.thread_id, proof.turn_id),
+                                 ("pool_exited", "original", "thread", "turn"))
+                self.assertFalse(confirmed(*args[:4], None, "wrong", None))
                 for index, value in enumerate(args):
                     wrong = list(args)
                     wrong[index] = 2 if index == 3 else "wrong"
@@ -63,6 +73,8 @@ class OfflineRunnerTests(unittest.TestCase):
             for outcome in (PermissionError, None, [ProcessLookupError, None]):
                 with patch.object(os, "kill", side_effect=outcome):
                     self.assertFalse(confirmed(*args))
+                with patch.object(os, "kill", side_effect=outcome):
+                    self.assertFalse(confirmed(*unbound))
 
     def test_role_models_stay_independent_when_review_delegates_to_codex(self) -> None:
         models = {"review": None, "exec": "exec-model", "worker": "worker-model"}

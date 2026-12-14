@@ -72,8 +72,6 @@ def read_stop(config: Path, request_id: str, attempt_id: str, binding: PoolBindi
             data = _read(path)
             check_exit = False
         except FileNotFoundError:
-            if not binding.pool_instance_id:
-                return unknown
             data = _read(config / "turn-starts" / path.name)
             check_exit = True
     except (OSError, ValueError, BbxError):
@@ -93,7 +91,7 @@ def read_stop(config: Path, request_id: str, attempt_id: str, binding: PoolBindi
         return unknown
     if check_exit:
         try:
-            if not (_exited(pool_pid) and _exited(app_pid) and pool_released(binding.pool_instance_id)):
+            if not (_exited(pool_pid) and _exited(app_pid) and pool_released(data["pool_instance_id"])):
                 return unknown
         except (OSError, OverflowError):
             return unknown

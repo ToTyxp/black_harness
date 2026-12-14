@@ -39,7 +39,10 @@ def _never_dispatched(run, item, row):
         if (len(item["rounds"]) != 1 or attempt.get("lease_id") != row["lease_id"]
                 or attempt.get("generation") != row["generation"] or attempt.get("attempt_states") != {}):
             return False
-    pid = row["job_pid"]
+    return _host_exited(row["job_pid"])
+
+
+def _host_exited(pid):
     if type(pid) is int and pid > 0:
         try:
             os.kill(pid, 0)
@@ -235,8 +238,21 @@ class LeaseKernel:
                     return completed
             if row["state"] not in OPEN_LEASE_STATES:
                 return {"ok": row["state"] == "ABORTED", **row}
+            attempt = latest(item)
+            if attempt and attempt["dispatch_kind"] == "reverify":
+                # A local verifier has no pool turn. Fence its final save until
+                # the host unwinds the round or its process is proven gone.
+                if (attempt.get("lease_id") != lease_id or attempt.get("generation") != row["generation"]
+                        or ("owner_pid" in attempt and attempt["owner_pid"] != row["job_pid"])):
+                    raise BbxError("lease", "LEASE_MISMATCH", sid)
+                stopped = "owner_pid" not in attempt or _host_exited(row["job_pid"])
+                if stopped:
+                    attempt.pop("owner_pid", None)
+                leases.transition(row, "ABORTED" if stopped else "UNKNOWN", reason)
+                state.save_run(run)
+                return {"ok": stopped, **row}
             if row["state"] == "SUBMITTED" or _never_dispatched(run, item, row):
-                if (attempt := latest(item)) and attempt.get("lease_id") == lease_id:
+                if attempt and attempt.get("lease_id") == lease_id:
                     attempt.pop("owner_pid", None)
                 leases.transition(row, "ABORTED", reason)
                 state.save_run(run)
@@ -245,7 +261,7 @@ class LeaseKernel:
             leases.transition(row, "UNKNOWN", reason)
             state.save_run(run)
             binding = _binding(row)
-            if (attempt := latest(item)) and attempt.get("lease_id") == lease_id:
+            if attempt and attempt.get("lease_id") == lease_id:
                 # JSON keys are sorted on disk. Reservations use consecutive numeric suffixes.
                 count = len(attempt["attempt_states"])
                 if count > 1:

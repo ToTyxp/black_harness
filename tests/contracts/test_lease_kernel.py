@@ -242,6 +242,49 @@ class LeaseKernelExam(OccTestBase):
             self.check_error("LEASE_MISMATCH", self.wait, key)
         self.assertEqual(_git.head(self.child), self.base)
 
+    def test_abort_fences_live_reverify_until_local_round_unwinds(self):
+        self.init(self.engine, "one")
+        self.engine.run_slice(self.repo, "batch", "one")
+
+        def abort(*args):
+            lease, = self.engine.open_leases(self.repo, "delivery")
+            self.assertEqual(self.abort(lease.lease_id, lambda _: StopConfirmation(True))["state"], "UNKNOWN")
+            self.check_error("SCOPE_CONFLICT", self.submit, "retry", spec("one"))
+            return 0
+
+        with self.verifier(side_effect=abort):
+            self.check_error("LEASE_MISMATCH", self.engine.reverify_slice, self.repo, "batch", "one", auto_stage=True)
+        lease, = self.engine.open_leases(self.repo, "delivery")
+        self.assertFalse(self.repo_state.run("batch")["slices"]["one"]["staged_oid"])
+        self.assertEqual(self.abort(lease.lease_id)["state"], "ABORTED")
+        self.assertTrue(self.engine.reverify_slice(self.repo, "batch", "one", auto_stage=True)["staged"])
+
+    def test_abort_reverify_after_host_exit_requires_matching_generation(self):
+        self.init(self.engine, "one")
+        self.engine.run_slice(self.repo, "batch", "one")
+        state = self.repo_state
+
+        def capture(*args):
+            self.snapshot = state.run("batch")
+            return 0
+
+        with self.verifier(side_effect=capture):
+            self.engine.reverify_slice(self.repo, "batch", "one")
+        # Restore the durable state left by a host killed during verification.
+        item = self.snapshot["slices"]["one"]
+        key = item["lease"]["lease_id"]
+        attempt = item["rounds"][-1]
+        attempt["generation"] += 1
+        state.save_run(self.snapshot)
+        self.check_error("LEASE_MISMATCH", self.abort, key)
+        attempt["generation"] -= 1
+        state.save_run(self.snapshot)
+        with patch.object(os, "kill", side_effect=PermissionError):
+            self.assertEqual(self.abort(key)["state"], "UNKNOWN")
+        with patch.object(os, "kill", side_effect=ProcessLookupError):
+            self.assertEqual(self.abort(key)["state"], "ABORTED")
+        self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
+
     def test_two_waiters_cannot_overwrite_a_concurrent_publication(self):
         a, b = (self.submit(sid, spec(sid))["tickets"][0]["lease_id"] for sid in ("one", "two"))
         for key in (a, b):
