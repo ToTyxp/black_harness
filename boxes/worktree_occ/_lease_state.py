@@ -67,10 +67,10 @@ def transition(row, state, detail="", **fields):
     row.update(state=state, detail=detail, updated_ts=time(), **fields)
 
 
-def projected(row):
+def projected(row, *, check_pid=True):
     lease = ScopeLease(**{**row, "write_scope": tuple(row["write_scope"]),
                           "read_pins": tuple(ReadPin(**pin) for pin in row["read_pins"])})
-    if lease.state == "ACTIVE":
+    if check_pid and lease.state == "ACTIVE":
         try:
             if not lease.job_pid:
                 raise ProcessLookupError

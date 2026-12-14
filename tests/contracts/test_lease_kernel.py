@@ -283,6 +283,42 @@ class LeaseKernelExam(OccTestBase):
         self.check_error("LEASE_MISMATCH", self.job, ticket["lease_id"])
         self.check_error("LEASE_MISMATCH", self.abort, ticket["lease_id"], lambda _: StopConfirmation(True))
 
+    def test_wait_allows_host_claim_after_submitter_exit(self):
+        with patch.object(_jj_backend, "require_version"):
+            ticket, = self.submit("handoff", spec("one"))["tickets"]
+        key = ticket["lease_id"]
+
+        def claim(_delay):
+            # Stop immediately after claim so the job outcome is independent of workspace setup.
+            with patch.object(_jj_backend, "create_worker", side_effect=BbxError("job", "SETUP_FAILED")):
+                self.check_error("SETUP_FAILED", self.job, key)
+
+        with (patch.object(os, "kill", side_effect=ProcessLookupError),
+              patch("boxes.worktree_occ._leases.sleep", side_effect=claim) as poll):
+            self.assertEqual(self.wait(key)["state"], "UNKNOWN")
+            result = self.engine.wait_any(self.repo, branch="delivery", lease_ids=[key], timeout_sec=5)
+        self.assertEqual((result["state"], result["detail"]), ("ESCALATED", "SETUP_FAILED"))
+        poll.assert_called_once()
+
+    def test_wait_distinguishes_expired_handoff_from_lost_claimed_host(self):
+        with patch.object(_jj_backend, "require_version"):
+            ticket, = self.submit("lost", spec("one"))["tickets"]
+        key = ticket["lease_id"]
+
+        def wait(timeout):
+            return self.engine.wait_any(self.repo, branch="delivery", lease_ids=[key], timeout_sec=timeout)
+
+        def lost_host(*args):
+            with patch("boxes.worktree_occ._leases.sleep", side_effect=AssertionError("claimed host lost")):
+                self.assertEqual(wait(5)["detail"], "JOB_HOST_LOST")
+            raise BbxError("job", "INTERRUPTED")
+
+        with patch.object(os, "kill", side_effect=ProcessLookupError):
+            self.assertEqual(wait(0.01)["detail"], "JOB_HOST_LOST")
+            with patch.object(_jj_backend, "create_worker", side_effect=lost_host):
+                self.check_error("INTERRUPTED", self.job, key)
+        self.assertEqual(self.wait(key)["state"], "UNKNOWN")
+
     def test_dead_submitter_cannot_change_scope_and_only_ticket_generation_can_claim(self):
         ticket, = self.submit("handoff", spec("one", "src/**"))["tickets"]
         key = ticket["lease_id"]

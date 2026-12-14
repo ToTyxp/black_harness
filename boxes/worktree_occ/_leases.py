@@ -224,6 +224,7 @@ class LeaseKernel:
         wanted = set(lease_ids)
         deadline = monotonic() + timeout_sec
         while True:
+            expired = monotonic() >= deadline
             found = []
             for run in state.records("runs"):
                 if run["target_ref"] != target or "request" not in run:
@@ -233,10 +234,14 @@ class LeaseKernel:
                         continue
                     unreported = row["state"] == "ESCALATED" and not item.get("reported")
                     if row["lease_id"] in wanted or not wanted and (row["state"] in OPEN_LEASE_STATES or unreported):
+                        # Until claim the PID belongs to the submitter. Allow the detached
+                        # host to take over within this wait's budget, including a final poll.
+                        awaiting_claim = "reservation" in item and not item.get("claimed")
+                        lease = leases.projected(row, check_pid=expired or not awaiting_claim)
                         if (run["pending_landing"] or {}).get("lease_id") == row["lease_id"]:
-                            found.insert(0, leases.projected(row))
+                            found.insert(0, lease)
                         else:
-                            found.append(leases.projected(row))
+                            found.append(lease)
             if wanted - {row.lease_id for row in found}:
                 raise BbxError("lease", "LEASE_NOT_FOUND")
             for row in found:
@@ -245,26 +250,34 @@ class LeaseKernel:
             for row in found:
                 if row.state != "ACTIVE":
                     if row.state == "UNKNOWN":
-                        _park_lost(state, row)
+                        row = _park_lost(state, row)
+                        if row is None:
+                            continue
                     if row.state == "ESCALATED":
                         with state.slice_transaction(row.run_id, row.slice_id):
                             run, item, _ = _load(state, row.run_id, row.slice_id, row.lease_id)
                             item["reported"] = True
                             state.save_run(run)
                     return {"ok": row.state == "ABSORBED", **asdict(row)}
-            remaining = deadline - monotonic()
-            if remaining <= 0 or not found:
+            if expired or not found:
                 return {"ok": True, "timed_out": bool(found), "pending": [row.lease_id for row in found]}
-            sleep(min(remaining, 0.1))
+            remaining = deadline - monotonic()
+            if remaining > 0:
+                sleep(min(remaining, 0.1))
 
 
 def _park_lost(state, lease):
     with state.slice_transaction(lease.run_id, lease.slice_id):
         run, item, row = _load(state, lease.run_id, lease.slice_id, lease.lease_id)
+        current = leases.projected(row)
+        if current.state != "UNKNOWN":
+            return None  # Claim or settlement raced the unlocked scan.
         # Before handoff a missing submitter is only a projection. The original host can still claim.
-        if item.get("claimed") and row["state"] == "ACTIVE" and leases.projected(row).state == "UNKNOWN":
+        if item.get("claimed") and row["state"] == "ACTIVE":
             leases.transition(row, "UNKNOWN", "JOB_HOST_LOST")
             state.save_run(run)
+            return leases.projected(row)
+        return current
 
 
 def _validate(repo, state, run, item, row):
