@@ -10,7 +10,9 @@ from unittest.mock import patch
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _clones, _delivery, _git
 from boxes.worktree_occ.hooks.rules import check_path
-from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
+from contracts.runner_contract import (
+    AUTO_ESCALATE_MAX_EFFORT, DEFAULT_WORKER_EFFORT, WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult,
+)
 from contracts.worktree_contract import WORK_VERIFY_PASS_TAIL_CHARS
 from tests.contracts._occ_test_base import OccTestBase, command, complete, message, parsed_prompt
 from vocab import BbxError
@@ -236,19 +238,20 @@ class WorktreeOccExam(OccTestBase):
             elif len(calls) == 2:
                 (wt / "scratch").unlink()
             return TurnResult(True, 0, session_id=f"session-{len(calls)}" if request.session_id is None
-                              else request.session_id, worker_state="completed", metrics={"effort": "high"})
+                              else request.session_id, worker_state="completed", metrics={"effort": "medium"})
 
         engine = WorktreeOccEngine(worker)
         run = self.init(engine, "heal")
         self.assertNotIn("effort", run["manifest"]["heal"])
         self.assertNotIn("effort", engine.update_spec(self.repo, "batch", "heal", patch={"effort": ""})["spec"])
-        with self.assertRaises(BbxError):
-            engine.update_spec(self.repo, "batch", "heal", patch={"effort": "invalid"})
-        engine.update_spec(self.repo, "batch", "heal", patch={"effort": "medium"})
+        for bad in ("invalid", "xhigh", "max"):
+            with self.subTest(bad=bad), self.assertRaises(BbxError):
+                engine.update_spec(self.repo, "batch", "heal", patch={"effort": bad})
+        engine.update_spec(self.repo, "batch", "heal", patch={"effort": "low"})
         result = engine.run_slice(self.repo, "batch", "heal", max_attempts=2)
         self.assertTrue(result["ok"], result)
         self.assertTrue(result["auto_healed"])
-        self.assertEqual([call.effort for call in calls], ["medium", "xhigh"])
+        self.assertEqual([call.effort for call in calls], ["low", AUTO_ESCALATE_MAX_EFFORT])
         self.assertEqual(calls[1].session_id, "session-1")
         findings = json.loads(parsed_prompt(calls[1])["findings"])
         self.assertEqual((findings["reason"], findings["round_id"]), ("CLONE_DIRTY", "r1"))
@@ -259,6 +262,31 @@ class WorktreeOccExam(OccTestBase):
         self.assertTrue(engine.run_slice(self.repo, "batch", "heal", findings="Fresh review",
                                          fresh_session=True)["ok"])
         self.assertIsNone(calls[3].session_id)
+
+    def test_worker_effort_defaults_to_contract_and_caps_auto_escalation(self):
+        calls = []
+
+        def worker(request):
+            calls.append(request)
+            wt = Path(request.cwd)
+            if len(calls) == 1:
+                self.commit(request)
+                (wt / "scratch").touch()
+                return TurnResult(True, 0, session_id="s-cap", worker_state="completed", metrics={"effort": "xhigh"})
+            (wt / "scratch").unlink()
+            return TurnResult(True, 0, session_id=request.session_id, worker_state="completed",
+                              metrics={"effort": request.effort})
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "cap")
+        result = engine.run_slice(self.repo, "batch", "cap", max_attempts=2)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["auto_healed"])
+        self.assertEqual([call.effort for call in calls], [DEFAULT_WORKER_EFFORT, AUTO_ESCALATE_MAX_EFFORT])
+        for bad in ("xhigh", "max"):
+            with self.subTest(bad=bad), self.assertRaises(BbxError) as caught:
+                engine.run_slice(self.repo, "batch", "cap", effort=bad)
+            self.assertEqual((caught.exception.phase, caught.exception.code), ("run", "INVALID_EFFORT"))
 
     def test_interrupted_round_can_continue_committed_progress(self):
         head = None

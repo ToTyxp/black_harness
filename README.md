@@ -39,13 +39,13 @@ AGY 保留原来的用法。macOS 本地 Codex 项目可选择让 Codex 负责�
 | --- | --- | --- |
 | `branch` | `<repo>` | `--branch <value>` (required), `--coordinator <agy\|codex>`, `--base <value>`, `--plan <path>`, `--goal <value>`, `--gate <value>` (required), `--protect <value>`, `--agy-session <value>`, `--reset` |
 | `lead` | `<repo>` | `--branch <value>` (required), `--tier <flash\|inherit>` (required), `--conversation <value>`, `--action <sync\|repair>` |
-| `work` | `<repo>` | `--branch <value>` (required), `--intent <value>`, `--verify-cmd <value>`, `--allow <value>`, `--protect <value>`, `--context-refs <value>`, `--plan <path>`, `--prior-review <path>`, `--agy-session <value>`, `--model <value>`, `--effort <low\|medium\|high\|xhigh\|max>`, `--max-attempts <value>`, `--run-id <value>`, `--slices <value>` or `--slices-file <path>` |
+| `work` | `<repo>` | `--branch <value>` (required), `--intent <value>`, `--verify-cmd <value>`, `--allow <value>`, `--protect <value>`, `--context-refs <value>`, `--plan <path>`, `--prior-review <path>`, `--agy-session <value>`, `--model <value>`, `--effort <low\|medium\|high>`, `--max-attempts <value>`, `--run-id <value>`, `--slices <value>` or `--slices-file <path>` |
 | `review` | `<repo>` | `--branch <value>` (required), `--focus <value>`, `--multi-agent`, `--gate <value>`, `--plan <path>`, `--prior-review <path>`, `--protect <value>`, `--out <path>`, `--agy-session <value>`, `--effort <low\|medium\|high\|xhigh\|max>`, `--model <value>` |
 | `exec` | `<repo>` | `--instructions <path>`, `--schema <path>`, `--out <path>`, `--sandbox <readonly\|cow>` (default `readonly`), `--effort <low\|medium\|high\|xhigh\|max>`, `--model <value>`, `--session <value>`, `--agy-session <value>`, `--multi-agent`, `--prompt <path>` or `--prompt-text <value>` |
 | `merge-main` | `<repo>` `<branch>` `<verified_sha>` | `--cleanup` |
 | `merge-branch` | `<repo>` `<branch>` `<verified_sha>` | `--cleanup` |
 | `status` | `[repo]` `[run_id]` `[slice_id]` | `--pool`, `--probe`, `--stats` |
-| `run` | `<repo>` `<run_id>` `<slice_id>` | `--model <value>`, `--effort <low\|medium\|high\|xhigh\|max>`, `--auto-stage`, `--continue`, `--note <value>` (default ``), `--findings <value>`, `--expect-round <value>`, `--max-attempts <value>`, `--fresh-session`, `--rebase-target` |
+| `run` | `<repo>` `<run_id>` `<slice_id>` | `--model <value>`, `--effort <low\|medium\|high>`, `--auto-stage`, `--continue`, `--note <value>` (default ``), `--findings <value>`, `--expect-round <value>`, `--max-attempts <value>`, `--fresh-session`, `--rebase-target` |
 | `reverify` | `<repo>` `<run_id>` `<slice_id>` | `--auto-stage`, `--expect-round <value>`, `--note <value>` (default ``) |
 | `update-spec` | `<repo>` `<run_id>` `<slice_id>` | `--patch <value>` (required) |
 | `recast` | `<repo>` `<run_id>` `<slice_id>` | `--reason <value>` (default ``) |

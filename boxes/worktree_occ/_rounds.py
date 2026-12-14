@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from contracts.runner_contract import (
-    VALID_REASONING_EFFORTS, WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult, escalate_effort,
+    WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult, escalate_effort, resolve_worker_effort, validate_worker_effort,
 )
 from contracts.worktree_contract import AUTO_HEALABLE_REASONS, SLICE_SPEC_FIELDS, SliceScope, SliceSpec
 from vocab import BbxError
@@ -41,12 +41,7 @@ def spec(raw):
                 raise ValueError(f"{key} must be a string")
             if value or key in ("intent", "verify_cmd"):
                 normalized[key] = value.strip()
-        effort = raw.get("effort")
-        if effort is not None and not isinstance(effort, str):
-            raise ValueError("effort must be a reasoning effort")
-        if effort := (effort or "").strip():
-            if effort not in VALID_REASONING_EFFORTS:
-                raise ValueError(f"Invalid reasoning effort: {effort}")
+        if effort := validate_worker_effort(raw.get("effort")):
             normalized["effort"] = effort
         for key in ("agy_session_dir", "plan", "prior_review"):
             value = raw.get(key)
@@ -412,6 +407,10 @@ class SliceRounds:
             note, findings, max_attempts=1, fresh_session=False, rebase_target=False, work_retry=False):
         if type(max_attempts) is not int or max_attempts < 1:
             raise BbxError("run", "INVALID_MAX_ATTEMPTS", "Expected a positive integer")
+        try:
+            explicit_effort = validate_worker_effort(effort)
+        except ValueError as exc:
+            raise BbxError("run", "INVALID_EFFORT", str(exc)) from exc
         with state.slice_lock(run_id, sid):
             with state.run_lock(run_id):
                 item = item_for(state.run(run_id), sid)
@@ -432,7 +431,10 @@ class SliceRounds:
             attempt["note"] = note
             resume = resume or "findings" in attempt
             attempt.setdefault("findings", findings)
-            effective_effort = effort or attempt["spec"].get("effort")
+            try:
+                effective_effort = resolve_worker_effort(explicit_effort, attempt["spec"].get("effort"))
+            except ValueError as exc:
+                raise BbxError("run", "INVALID_EFFORT", str(exc)) from exc
             result = self._run_attempt(repo, state, run, item, attempt, model, effective_effort, reverify, resume)
             timed_out = _turn_timed_out(result["turn"]["exit_code"], result["reason"])
             if timed_out:

@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 from .worktree_contract import BRANCH_COORDINATORS
 from .lead_contract import LEAD_TIERS, RELAY_RESUME
 
-from .runner_contract import VALID_REASONING_EFFORTS
+from .runner_contract import VALID_REASONING_EFFORTS, WORKER_REASONING_EFFORTS
 
 
 @dataclass(frozen=True)
@@ -72,7 +72,7 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--prior-review", file_operand=True),
             OptionSpec("--agy-session"),
             OptionSpec("--model"),
-            OptionSpec("--effort", choices=VALID_REASONING_EFFORTS),
+            OptionSpec("--effort", choices=WORKER_REASONING_EFFORTS),
             OptionSpec("--max-attempts", dest="max_attempts", mcp_exposed=False),
             OptionSpec("--run-id"),
         ),
@@ -134,7 +134,7 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
         positionals=(("run_id", True), ("slice_id", True)),
         options=(
             OptionSpec("--model"),
-            OptionSpec("--effort", choices=VALID_REASONING_EFFORTS),
+            OptionSpec("--effort", choices=WORKER_REASONING_EFFORTS),
             OptionSpec("--auto-stage", takes_value=False),
             OptionSpec("--continue", dest="continue_turn", takes_value=False),
             OptionSpec("--note", default=""),

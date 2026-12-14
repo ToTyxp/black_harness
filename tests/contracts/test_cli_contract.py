@@ -32,7 +32,10 @@ from contracts.cli_contract import (
     validate_bbx_subcommand_options,
 )
 from contracts.guard_contract import BranchWorktreeStatus
-from contracts.runner_contract import DEFAULT_TURN_TIMEOUT_SEC, VALID_REASONING_EFFORTS
+from contracts.runner_contract import (
+    AUTO_ESCALATE_MAX_EFFORT, DEFAULT_TURN_TIMEOUT_SEC, DEFAULT_WORKER_EFFORT,
+    VALID_REASONING_EFFORTS, WORKER_REASONING_EFFORTS, escalate_effort, resolve_worker_effort,
+)
 from contracts.worktree_contract import (
     DEFAULT_BATCH_MAX_ATTEMPTS, VERIFY_TIMEOUT_SEC, BranchContract, BranchInstanceSnapshot,
     BranchReviewRecord, BranchReviewSnapshot, MergedChildRecord, SliceSpec, WorktreeOccPort,
@@ -73,20 +76,43 @@ class CliContractTests(unittest.TestCase):
             self.assertEqual(parse_bbx_subcommand_args(command, args), (None, []))
 
     def test_effort_choices_apply_to_cli_and_mcp(self):
-        for command, cli_args, mcp_args in (
-            ("work", ["--branch=feat/test"], {"branch": "feat/test"}),
-            ("review", ["--branch=feat/test"], {"branch": "feat/test"}),
-            ("exec", ["--prompt-text=Inspect"], {"prompt_text": "Inspect"}),
-            ("run", ["run-1", "slice-1"], {"run_id": "run-1", "slice_id": "slice-1"}),
+        self.assertEqual(WORKER_REASONING_EFFORTS, ("low", "medium", "high"))
+        self.assertEqual(DEFAULT_WORKER_EFFORT, "medium")
+        self.assertEqual(AUTO_ESCALATE_MAX_EFFORT, "high")
+        self.assertEqual(resolve_worker_effort(), DEFAULT_WORKER_EFFORT)
+        self.assertEqual(resolve_worker_effort("low", "high"), "low")
+        self.assertEqual(resolve_worker_effort(None, "high"), "high")
+        self.assertEqual(escalate_effort("low"), "medium")
+        self.assertEqual(escalate_effort("medium"), "high")
+        self.assertEqual(escalate_effort("high"), "high")
+        self.assertEqual(escalate_effort("xhigh"), "high")
+        for command, cli_args, mcp_args, allowed in (
+            ("work", ["--branch=feat/test"], {"branch": "feat/test"}, WORKER_REASONING_EFFORTS),
+            ("review", ["--branch=feat/test"], {"branch": "feat/test"}, VALID_REASONING_EFFORTS),
+            ("exec", ["--prompt-text=Inspect"], {"prompt_text": "Inspect"}, VALID_REASONING_EFFORTS),
+            ("run", ["run-1", "slice-1"], {"run_id": "run-1", "slice_id": "slice-1"}, WORKER_REASONING_EFFORTS),
         ):
             with self.subTest(command=command):
                 args = [command, "/repo", *cli_args]
                 self.assertEqual(self.parser.parse_args([*args, "--effort=high"]).effort, "high")
-                with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
-                    self.parser.parse_args([*args, "--effort=invalid"])
-                self.assertEqual(parse_bbx_subcommand_args(command, [*args[1:], "--effort=invalid"]), (None, []))
-                with self.assertRaisesRegex(ValueError, "--effort"):
-                    mcp_args_to_cli_argv(command, {**mcp_args, "repo": "/repo", "effort": "invalid"})
+                disallowed = [tier for tier in VALID_REASONING_EFFORTS if tier not in allowed]
+                for bad in ("invalid", *disallowed):
+                    with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                        self.parser.parse_args([*args, f"--effort={bad}"])
+                    self.assertEqual(parse_bbx_subcommand_args(command, [*args[1:], f"--effort={bad}"]), (None, []))
+                    with self.assertRaisesRegex(ValueError, "--effort"):
+                        mcp_args_to_cli_argv(command, {**mcp_args, "repo": "/repo", "effort": bad})
+                for tier in allowed:
+                    self.assertEqual(self.parser.parse_args([*args, f"--effort={tier}"]).effort, tier)
+        with self.assertRaisesRegex(ValueError, "effort"):
+            mcp_args_to_cli_argv("update-spec", {
+                "repo": "/repo", "run_id": "run-1", "slice_id": "s1", "patch": {"effort": "xhigh"},
+            })
+        with self.assertRaisesRegex(ValueError, "effort"):
+            mcp_args_to_cli_argv("work", {
+                "repo": "/repo", "branch": "feat/test",
+                "slices": [{"slice_id": "s1", "scope": {"allowed": ["a.py"]}, "effort": "xhigh"}],
+            })
 
     def test_work_option_rules(self):
         branch = {"--branch": "feat/test"}
@@ -309,8 +335,14 @@ class McpContractTests(unittest.TestCase):
         self.assertEqual(schemas["exec"]["allOf"], [{"oneOf": [{"required": ["prompt"]}, {"required": ["prompt_text"]}]}])
         self.assertNotIn("allOf", schemas["work"])
         self.assertNotIn("allOf", schemas["review"])
-        for name in ("work", "run", "review", "exec"):
+        for name in ("work", "run"):
+            self.assertEqual(schemas[name]["properties"]["effort"]["enum"], list(WORKER_REASONING_EFFORTS))
+        for name in ("review", "exec"):
             self.assertEqual(schemas[name]["properties"]["effort"]["enum"], list(VALID_REASONING_EFFORTS))
+        self.assertEqual(
+            schemas["update-spec"]["properties"]["patch"]["properties"]["effort"]["enum"],
+            list(WORKER_REASONING_EFFORTS),
+        )
         for name in ("expect_round", "max_attempts"):
             self.assertEqual(schemas["run"]["properties"][name], {"type": ["string", "integer"]})
         work = schemas["work"]["properties"]
@@ -344,7 +376,7 @@ class McpContractTests(unittest.TestCase):
         self.assertEqual(slice_item["properties"]["scope"], scope)
         self.assertEqual(slice_item["properties"]["verify_cmd"]["description"],
                          "Omit to inherit top-level verify_cmd. " + description)
-        self.assertEqual(slice_item["properties"]["effort"]["enum"], list(VALID_REASONING_EFFORTS))
+        self.assertEqual(slice_item["properties"]["effort"]["enum"], list(WORKER_REASONING_EFFORTS))
         self.assertIn("Omit by default", work["intent"]["description"])
         patch = schemas["update-spec"]["properties"]["patch"]
         self.assertFalse(patch["additionalProperties"])

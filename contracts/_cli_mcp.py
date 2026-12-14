@@ -11,7 +11,7 @@ from ._cli_options import (
     _JSON_OPTIONS, _SCOPE_KEYS, _STRING_LIST_OPTIONS, _json_option_error,
     _option_rules_error, _string_list_error, parse_string_list_option,
 )
-from .runner_contract import VALID_REASONING_EFFORTS
+from .runner_contract import WORKER_REASONING_EFFORTS
 
 MCP_SERVER_KEY = "bbx"
 MCP_PLUGIN_SERVER_NAMES = frozenset({"bbx", "bbx-runtime_bbx"})
@@ -179,7 +179,7 @@ def _slice_spec_properties(*, for_patch: bool = False) -> dict[str, Any]:
             "type": "array", "items": {"type": "string"}, "description": _CONTEXT_REFS_DESCRIPTION,
         },
         "verify_cmd": {"type": "string", "description": verify},
-        "effort": {"type": "string", "enum": list(VALID_REASONING_EFFORTS)},
+        "effort": {"type": "string", "enum": list(WORKER_REASONING_EFFORTS)},
     }
 
 

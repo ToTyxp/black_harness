@@ -593,6 +593,31 @@ class RunnerRotationTests(LiveRunnerTestBase):
         self.assertEqual(second.metrics.get("model"), "rotated-model")
         self.assertEqual(len(self.log("start")), first_start_count + 1)
 
+    def test_worktree_turn_defaults_worker_effort_and_rejects_above_worker_cap(self) -> None:
+        from contracts.runner_contract import DEFAULT_WORKER_EFFORT
+
+        codex_cfg = Path(os.environ["CODEX_HOME"]) / "config.toml"
+        codex_cfg.write_text(
+            codex_cfg.read_text(encoding="utf-8").replace(
+                'model_reasoning_effort = "medium"', 'model_reasoning_effort = "xhigh"'
+            ),
+            encoding="utf-8",
+        )
+        worker_req = replace(self.request, sandbox="worktree", prompt="Default worker effort", effort=None)
+        result = self.runner.run_turn(worker_req)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.metrics["effort"], DEFAULT_WORKER_EFFORT)
+        self.assertEqual(self.log("thread/start")[-1]["config"]["model_reasoning_effort"], DEFAULT_WORKER_EFFORT)
+        self.assertEqual(self.log("turn/start")[-1]["effort"], DEFAULT_WORKER_EFFORT)
+        for bad in ("xhigh", "max"):
+            with self.subTest(bad=bad):
+                rejected = self.runner.run_turn(replace(worker_req, effort=bad))
+                self.assertEqual((rejected.ok, rejected.exit_code, rejected.phase, rejected.reason),
+                                 (False, 64, "preflight", "invalid_codex_request"))
+        readonly_xhigh = self.runner.run_turn(replace(self.request, sandbox="readonly", effort="xhigh"))
+        self.assertTrue(readonly_xhigh.ok, readonly_xhigh)
+        self.assertEqual(readonly_xhigh.metrics["effort"], "xhigh")
+
 
 if __name__ == "__main__":
     unittest.main()
