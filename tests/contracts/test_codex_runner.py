@@ -9,7 +9,6 @@ from pathlib import Path
 import selectors
 import signal
 import socket
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -30,7 +29,7 @@ from contracts.guard_contract import RpcApprovalDecision
 from contracts.runner_contract import PoolLiveSnapshot, TurnRequest, WORKER_RECEIPT_SCHEMA
 from tests.assembly.fake_codex_server import FakeCodex
 from tests.contracts._codex_runner_test_base import APPROVALS, CUSTOM_SCHEMA, LiveRunnerTestBase
-from tests.contracts._occ_test_base import OccTestBase
+from tests.contracts._occ_test_base import OccTestBase, command
 
 
 class OfflineRunnerTests(unittest.TestCase):
@@ -301,52 +300,36 @@ class SalvageFakeCodex(FakeCodex):
         self.cwd = Path(params["cwd"])
         self.reply(request_id, {"thread": {"id": "worker-session", "cwd": str(self.cwd)}})
 
-    def prepare_tail_commit(self, base):
-        self.base = base
-        (self.cwd / "src/worker.txt").write_text("committed\n", encoding="utf-8")
-        step = self.cwd / ".task-tmp/bbx-step-git"
-        subprocess.run([step, "add", "--", "src/worker.txt"], check=True)
-        subprocess.run([step, "commit", "-m", "fix(worker): Save tail commit\n\n"
-                        "Intent: Save work\nApproach: Add worker file\nVerify: Check the file"],
-                       check=True, stdout=subprocess.DEVNULL)
-        self.tail_oid = subprocess.check_output(["git", "-C", str(self.cwd), "rev-parse", "HEAD"], text=True).strip()
-        # Build and stamp the commit before the interrupt deadline. Publish it during detach.
-        subprocess.run(["git", "-C", str(self.cwd), "update-ref", "HEAD", base, self.tail_oid], check=True)
-
-    def publish_tail_commit(self):
-        subprocess.run(["git", "-C", str(self.cwd), "update-ref", "HEAD", self.tail_oid, self.base], check=True)
-        (self.cwd / "src/worker.txt").write_text("dirty\n", encoding="utf-8")
+    def write_tail_draft(self):
+        # Only detach produces these edits. OCC must wait for them before inspecting the draft.
+        (self.cwd / "src/worker.txt").write_text("saved during detach\n", encoding="utf-8")
         (self.cwd / "src/scratch.txt").touch()
 
-    def stop_after_tail_commit(self, _signal, _frame):
-        self.publish_tail_commit()
+    def stop_after_draft(self, _signal, _frame):
+        self.write_tail_draft()
         sys.exit(0)
 
     def start_turn(self, method, request_id, params):
         prompt = json.loads(params["input"][0]["text"])
         attempt = prompt["round_id"]
         turn = {"id": attempt}
-        if attempt == "r1":
-            self.prepare_tail_commit(prompt["expected_head_sha"])
-            if self.interrupt_behavior != "ack":
-                signal.signal(signal.SIGTERM, self.stop_after_tail_commit)
+        if attempt == "r1" and self.interrupt_behavior != "ack":
+            signal.signal(signal.SIGTERM, self.stop_after_draft)
         with self.log_path.open("a", encoding="utf-8") as log:
             event = {"event": "turn", "pid": os.getpid(), "method": self.thread_method}
             log.write(json.dumps(event) + "\n")
         self.reply(request_id, {"turn": turn})
         if attempt == "r2":
-            head = subprocess.check_output(["git", "-C", str(self.cwd), "rev-parse", "HEAD"], text=True).strip()
-            assert head == prompt["expected_head_sha"]
+            assert prompt["expected_head_sha"] == prompt["base_sha"]
             (self.cwd / "src/scratch.txt").unlink()
-            subprocess.run(["git", "-C", str(self.cwd), "restore", "--", "src/worker.txt"], check=True)
-            receipt = {"state": "completed", "summary": "Cleaned the worktree", "assumptions": [],
-                       "deliverables": [{"path": "src/worker.txt", "op": "add"}]}
+            receipt = {"state": "completed", "summary": "Recovered the draft", "assumptions": [],
+                       "deliverables": [{"path": "src/worker.txt", "op": "add", "from_path": None}]}
             turn.update(status="completed", items=[{"type": "agentMessage", "text": json.dumps(receipt)}])
             self.notice("turn/completed", threadId="worker-session", turn=turn)
 
     def interrupt(self, method, request_id, params):
         if self.interrupt_behavior == "ack":
-            self.publish_tail_commit()
+            self.write_tail_draft()
             self.reply(request_id)
         elif self.interrupt_behavior == "reject":
             self.send(id=request_id, error={"code": -32603, "message": "Interrupt rejected"})
@@ -391,7 +374,8 @@ class RunnerTimeoutSalvageTests(LiveRunnerTestBase, OccTestBase):
         self.assertEqual(first["reason"], "turn_timeout", first)
         self.assertTrue(first["fence_ok"], first)
         self.assertFalse(first["staged"])
-        self.assertNotEqual(first["head_sha"], self.base, first)
+        self.assertEqual(first["head_sha"], self.base, first)
+        self.assertNotIn("pinned_oid", first)
         self.assertEqual(first["dirty_paths"], ["src/scratch.txt", "src/worker.txt"])
         pid = self.log("turn")[0]["pid"]
         if interrupt != "ack":
@@ -400,7 +384,10 @@ class RunnerTimeoutSalvageTests(LiveRunnerTestBase, OccTestBase):
 
         resumed = engine.run_slice(self.repo, "batch", "worker", continue_turn=True, expect_round=1, auto_stage=True)
         self.assertTrue(resumed["staged"], resumed)
-        self.assertEqual(resumed["staged_oid"], first["head_sha"])
+        oid = resumed["staged_oid"]
+        self.assertEqual(command(self.repo, "rev-parse", f"{oid}^").stdout.strip(), self.base)
+        self.assertEqual(resumed["touched_paths"], ["src/worker.txt"])
+        self.assertEqual(command(self.repo, "show", f"{oid}:src/worker.txt").stdout, "saved during detach\n")
         initial, continuation = self.log("turn")
         self.assertEqual((initial["method"], continuation["method"]), ("thread/start", "thread/resume"))
         self.assertEqual(initial["pid"] == continuation["pid"], interrupt == "ack")
