@@ -1,11 +1,11 @@
 """Decode and select Codex service tiers."""
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 
-from contracts.runner_contract import DEFAULT_SERVICE_TIER_PREFERENCE
+from contracts.model_policy import DEFAULT_SERVICE_TIER_PREFERENCE, VALID_SERVICE_TIERS
 
 
-PREFERRED_TIER = next(iter(DEFAULT_SERVICE_TIER_PREFERENCE), "")
+PREFERRED_TIER = DEFAULT_SERVICE_TIER_PREFERENCE[0]
 _TIER_FAILURE_HINTS = (
     "unsupported", "invalid", "unavailable", "not available", "not supported", "unknown",
     "denied", "disallowed", "disabled", "not enabled", "not allowed", "does not support",
@@ -18,14 +18,12 @@ def normalize_service_tier(value: object) -> str | None:
     cleaned = value.strip().lower()
     if not cleaned:
         return None
-    return {
-        "priority": "fast",
-        "fast": "fast",
-        "ultrafast": "ultrafast",
-        "flex": "flex",
-        "default": "default",
-        "standard": "default",
-    }.get(cleaned, "unknown")
+    cleaned = {"priority": "fast", "standard": "default"}.get(cleaned, cleaned)
+    return cleaned if cleaned in VALID_SERVICE_TIERS else "unknown"
+
+
+def supports_tier(supported: Iterable[str], tier: str) -> bool:
+    return any(normalize_service_tier(value) == tier for value in supported)
 
 
 def resolve_service_tier_candidates(
@@ -35,29 +33,26 @@ def resolve_service_tier_candidates(
     unsupported_tiers: Mapping[str, set[str]],
     preference: tuple[str, ...] = DEFAULT_SERVICE_TIER_PREFERENCE,
 ) -> tuple[str, ...]:
-    """Resolve ordered serviceTier candidates, preferring ultrafast and degrading to fast."""
-    if explicit_tier:
+    """Keep explicit overrides pinned and filter automatic candidates in policy order."""
+    if explicit_tier is not None:
         return (explicit_tier,)
-    candidates = list(preference)
-    if model and (supported := model_tiers.get(model)):
-        effective = set(supported)
-        if "priority" in effective:
-            effective.add("fast")
-        candidates = [tier for tier in candidates if tier in effective]
-        if not candidates:
-            return ()
+    supported = model_tiers.get(model) if model else None
     blocked = unsupported_tiers.get(model or "", set())
-    return tuple(tier for tier in candidates if tier not in blocked)
+    return tuple(
+        tier for tier in preference
+        if tier not in blocked and (not supported or supports_tier(supported, tier))
+    )
 
 
 def should_fallback_service_tier(detail: str, current_tier: str | None, remaining_tiers: tuple[str, ...]) -> bool:
-    """Return whether a failed ultrafast request should deterministically fall back to the next tier."""
-    if current_tier != "ultrafast" or not remaining_tiers:
+    """Return whether a rejected tier should deterministically fall back to the next tier."""
+    if not current_tier or not remaining_tiers:
         return False
     lowered = detail.lower()
-    if any(token in lowered for token in ("ultrafast", "service_tier", "servicetier", "service tier")):
+    if any(token in lowered for token in ("service_tier", "servicetier", "service tier")):
         return True
-    return "tier" in lowered and any(hint in lowered for hint in _TIER_FAILURE_HINTS)
+    names_tier = "tier" in lowered or (current_tier != "default" and current_tier in lowered.split())
+    return names_tier and any(hint in lowered for hint in _TIER_FAILURE_HINTS)
 
 
 def was_service_tier_silently_dropped(
@@ -65,8 +60,8 @@ def was_service_tier_silently_dropped(
     requested_tier: str | None,
     remaining_tiers: tuple[str, ...],
 ) -> bool:
-    """Return whether thread/start or thread/resume silently dropped ultrafast to standard/null."""
-    if requested_tier != "ultrafast" or not remaining_tiers or "serviceTier" not in response:
+    """Return whether thread/start or thread/resume silently dropped a requested tier to standard/null."""
+    if requested_tier in (None, "default") or not remaining_tiers or "serviceTier" not in response:
         return False
     return normalize_service_tier(response.get("serviceTier")) in (None, "default")
 

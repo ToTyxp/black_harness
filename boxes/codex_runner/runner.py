@@ -13,9 +13,10 @@ from threading import Thread
 import time
 
 from contracts.guard_contract import RpcApprovalRequest
+from contracts.model_policy import resolve_role_turn_policy
 from contracts.runner_contract import (
     ApprovalHandler, CancelCheck, PoolLiveSnapshot, ProbeSnapshot, SeatbeltDenyLookup, TurnRequest, TurnResult,
-    VALID_SERVICE_TIERS, WORKER_RECEIPT_SCHEMA, parse_deliverables, resolve_worker_effort,
+    WORKER_RECEIPT_SCHEMA, parse_deliverables,
 )
 from vocab.errors import BbxError
 
@@ -262,19 +263,13 @@ def _request(req: TurnRequest) -> dict:
         raise ValueError("Unsupported Codex sandbox")
     if req.session_id is not None and (not isinstance(req.session_id, str) or not req.session_id):
         raise ValueError("Invalid Codex session ID")
-    if req.model is not None and (not isinstance(req.model, str) or not req.model.strip()):
-        raise ValueError("Invalid Codex model override")
-    if req.effort is not None and (not isinstance(req.effort, str) or not req.effort.strip()):
-        raise ValueError("Invalid Codex reasoning effort override")
-    effort = (
-        resolve_worker_effort(req.effort)
-        if req.sandbox == "worktree"
-        else (req.effort.strip().lower() if req.effort else None)
+    model = req.model
+    if req.budget and model is None:
+        model = req.budget.frozen_model
+    policy = resolve_role_turn_policy(
+        "worker" if req.sandbox == "worktree" else "exec",
+        model=model, effort=req.effort, service_tier=req.service_tier,
     )
-    if req.service_tier is not None and (
-        not isinstance(req.service_tier, str) or req.service_tier.strip().lower() not in VALID_SERVICE_TIERS
-    ):
-        raise ValueError("Invalid Codex service tier override")
     timeout = req.timeout_sec
     if (timeout is not None
             and (type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0)):
@@ -284,15 +279,12 @@ def _request(req: TurnRequest) -> dict:
     cwd, repo = Path(req.cwd).resolve(strict=True), Path(req.repo).resolve(strict=True)
     if not cwd.is_dir() or not repo.is_dir():
         raise ValueError("Codex requires working and repository directories")
-    model = req.model.strip() if req.model else None
-    if req.budget and model is None:
-        model = req.budget.frozen_model
     return {
         "cwd": str(cwd), "repo": str(repo), "prompt": req.prompt, "sandbox": req.sandbox,
-        "model": model,
-        "effort": effort,
+        "model": policy.model,
+        "effort": policy.effort,
         "budget": asdict(req.budget) if req.budget is not None else None,
-        "service_tier": req.service_tier.strip().lower() if req.service_tier else None,
+        "service_tier": policy.service_tier_preference[0] if req.service_tier is not None else None,
         "instructions": req.instructions, "session_id": req.session_id,
         "multi_agent": bool(req.multi_agent), "timeout_sec": timeout,
         "output_schema": dict(req.output_schema) if req.output_schema is not None else None,

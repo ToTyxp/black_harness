@@ -14,12 +14,12 @@ import stat
 import tempfile
 import tomllib
 
-from contracts.runner_contract import VALID_REASONING_EFFORTS
+from contracts.model_policy import VALID_REASONING_EFFORTS
 from vocab.errors import BbxError
 
 
 from ._defaults import PROXY_CONNECT_TIMEOUT_SEC
-from .model_tiers import PREFERRED_TIER, model_tiers
+from .model_tiers import PREFERRED_TIER, model_tiers, supports_tier
 
 
 ProxyCheck = Callable[[str, int, int], None]
@@ -220,7 +220,7 @@ def models_cache_supports_preferred_tier(
             for key in ("slug", "id", "model")
             if isinstance(value := entry.get(key), str) and value.strip()
         }
-        if (not model or model in names) and target_tier in model_tiers(entry, cached=True):
+        if (not model or model in names) and supports_tier(model_tiers(entry, cached=True), target_tier):
             return True
     return False
 

@@ -16,6 +16,7 @@ from boxes.codex_runner.turn import (
     normalize_service_tier, resolve_service_tier_candidates, should_fallback_service_tier,
     was_service_tier_silently_dropped,
 )
+from contracts.model_policy import DEFAULT_SERVICE_TIER_PREFERENCE, VALID_SERVICE_TIERS, MODEL_CATALOG_TIMEOUT_SEC
 from tests.contracts._codex_runner_test_base import LiveRunnerTestBase
 
 
@@ -23,6 +24,7 @@ class RunnerCatalogTests(LiveRunnerTestBase):
     subprocess_app_server = False
 
     def test_runtime_service_tier_fallback_to_fast(self) -> None:
+        self.use_rejection_fixture()
         # End-to-end runtime fallback across thread/start, turn/start, and turn/completed, plus warm-pool caching.
         first = self.runner.run_turn(replace(self.request, model="reject-thread-ultrafast", prompt="Thread fallback"))
         self.assertTrue(first.ok, first)
@@ -93,8 +95,8 @@ class RunnerCatalogTests(LiveRunnerTestBase):
 
 def _catalog_response(*tiers: str, additional_speed_tiers: tuple[str, ...] = ()) -> dict:
     model = {
-        "id": "gpt-6.2-sol",
-        "model": "gpt-6.2-sol",
+        "id": "catalog-model",
+        "model": "catalog-model",
         "isDefault": True,
         "serviceTiers": [{"id": tier, "name": tier, "description": ""} for tier in tiers],
     }
@@ -109,6 +111,7 @@ class CatalogUnitTests(unittest.IsolatedAsyncioTestCase):
 
     def _make_pool(self, *, home: Path | None = None) -> Pool:
         pool = Pool(self.config, {"codex": "codex", "snapshot_root": "s", "proxy_digest": "p"}, {})
+        self.assertEqual(pool.catalog_timeout_sec, MODEL_CATALOG_TIMEOUT_SEC)
         pool.home = home
         return pool
 
@@ -141,10 +144,17 @@ class CatalogUnitTests(unittest.IsolatedAsyncioTestCase):
             },
         ])
         self.assertEqual(catalog_default, "m-fast")
-        self.assertEqual(resolve_service_tier_candidates(None, "m-ultra", tiers_map, {}), ("ultrafast", "fast"))
-        self.assertEqual(resolve_service_tier_candidates(None, "m-fast", tiers_map, {}), ("fast",))
-        self.assertEqual(resolve_service_tier_candidates(None, "m-std", tiers_map, {}), ())
-        self.assertEqual(resolve_service_tier_candidates("default", "m-ultra", tiers_map, {}), ("default",))
+        self.assertEqual(resolve_service_tier_candidates(None, None, {}, {}), DEFAULT_SERVICE_TIER_PREFERENCE)
+        preference = ("ultrafast", "fast")
+        self.assertEqual(resolve_service_tier_candidates(None, "m-ultra", tiers_map, {}, preference), ("ultrafast", "fast"))
+        self.assertEqual(resolve_service_tier_candidates(None, "m-fast", tiers_map, {}, preference), ("fast",))
+        self.assertEqual(resolve_service_tier_candidates(None, "m-std", tiers_map, {}, preference), ())
+        self.assertEqual(resolve_service_tier_candidates("default", "m-ultra", tiers_map, {}, preference), ("default",))
+        self.assertEqual(resolve_service_tier_candidates(None, "m", {"m": frozenset({"standard", "priority"})},
+                                                         {}, ("fast", "default")), ("fast", "default"))
+        self.assertFalse(should_fallback_service_tier("invalid default model", "default", ("flex",)))
+        self.assertTrue(should_fallback_service_tier("service tier unsupported", "flex", ("default",)))
+        self.assertTrue(was_service_tier_silently_dropped({"serviceTier": None}, "fast", ("flex",)))
         self.assertEqual(normalize_service_tier("priority"), "fast")
         self.assertTrue(should_fallback_service_tier("service_tier ultrafast unsupported", "ultrafast", ("fast",)))
         self.assertFalse(should_fallback_service_tier("context window exceeded", "ultrafast", ("fast",)))
@@ -155,13 +165,13 @@ class CatalogUnitTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pool_fallback_ttl_and_model_catalog_retry_recovery(self) -> None:
         pool = self._make_pool()
-        pool._record_unsupported_tier("gpt-6.2-sol", "ultrafast", now=100.0)
-        self.assertEqual(pool.active_unsupported_tiers(now=219.0), {"gpt-6.2-sol": {"ultrafast"}})
+        pool._record_unsupported_tier("catalog-model", "ultrafast", now=100.0)
+        self.assertEqual(pool.active_unsupported_tiers(now=219.0), {"catalog-model": {"ultrafast"}})
         self.assertEqual(pool.active_unsupported_tiers(now=220.0), {})
-        self.assertNotIn("gpt-6.2-sol", pool.unsupported_tiers)
+        self.assertNotIn("catalog-model", pool.unsupported_tiers)
 
         # Cold-start TimeoutError retries after cooldown and clears transient fallback for catalog-confirmed model.
-        pool._record_unsupported_tier("gpt-6.2-sol", "ultrafast", now=time.monotonic())
+        pool._record_unsupported_tier("catalog-model", "ultrafast", now=time.monotonic())
         pool._record_unsupported_tier("other-model", "ultrafast", now=time.monotonic())
         calls: list[str] = []
 
@@ -179,13 +189,13 @@ class CatalogUnitTests(unittest.IsolatedAsyncioTestCase):
         # Still within cooldown -> skips duplicate RPC.
         await pool._ensure_model_catalog()
         self.assertEqual(len(calls), 1)
-        # Simulate cooldown elapsed -> retries, loads catalog, clears gpt-6.2-sol transient entry.
+        # Simulate cooldown elapsed -> retries, loads catalog, clears catalog-model transient entry.
         pool._last_catalog_attempt = time.monotonic() - (pool.catalog_retry_cooldown_sec + 1.0)
         await pool._ensure_model_catalog()
         self.assertEqual(len(calls), 2)
         self.assertTrue(pool._catalog_loaded)
-        self.assertEqual(pool.model_tiers["gpt-6.2-sol"], frozenset({"ultrafast", "fast"}))
-        self.assertNotIn("gpt-6.2-sol", pool.unsupported_tiers)
+        self.assertEqual(pool.model_tiers["catalog-model"], frozenset({"ultrafast", "fast"}))
+        self.assertNotIn("catalog-model", pool.unsupported_tiers)
         self.assertIn("other-model", pool.unsupported_tiers)
 
         # Method-not-found stops future model/list retries cleanly.
@@ -212,28 +222,19 @@ class CatalogUnitTests(unittest.IsolatedAsyncioTestCase):
         stale_home = self.config / "codex-home"
         stale_home.mkdir(parents=True, exist_ok=True)
         cache_path = stale_home / "models_cache.json"
-        # Healthy cache with ultrafast for the inherited default model is preserved across restarts.
-        healthy_cache = json.dumps({
-            "models": [
-                {
-                    "slug": "native-default-model",
-                    "additional_speed_tiers": ["fast", "ultrafast"],
-                    "service_tiers": [{"id": "priority"}, {"id": "ultrafast"}],
-                },
-                {
-                    "slug": "gpt-6.2-sol",
-                    "additional_speed_tiers": ["fast", "ultrafast"],
-                    "service_tiers": [{"id": "priority"}, {"id": "ultrafast"}],
-                },
-            ],
-        })
+        preferred = DEFAULT_SERVICE_TIER_PREFERENCE[0]
+        other = next(tier for tier in VALID_SERVICE_TIERS if tier != preferred)
+        healthy_cache = json.dumps({"models": [
+            {"slug": "native-default-model", "additional_speed_tiers": [preferred]},
+        ]})
         cache_path.write_text(healthy_cache, encoding="utf-8")
         prepared = prepare_home(self.config, {}, ())
         self.assertEqual(prepared, stale_home)
         self.assertTrue(cache_path.exists())
 
-        # Degraded cache (missing ultrafast for inherited model) is pruned on startup.
-        cache_path.write_text('{"models":[{"slug":"native-default-model","additional_speed_tiers":["fast"]}]}', encoding="utf-8")
+        cache_path.write_text(json.dumps({"models": [
+            {"slug": "native-default-model", "additional_speed_tiers": [other]},
+        ]}), encoding="utf-8")
         prepare_home(self.config, {}, ())
         self.assertFalse(cache_path.exists())
 
@@ -253,40 +254,44 @@ class CatalogUnitTests(unittest.IsolatedAsyncioTestCase):
             fetch_count += 1
             if fetch_count == 1:
                 cache_path.write_text('{"stale":true}', encoding="utf-8")
-                return _catalog_response("priority", additional_speed_tiers=("fast",))
+                return _catalog_response(other)
             # Refresh must remove stale models_cache.json before calling app-server model/list.
             self.assertFalse(cache_path.exists())
             cache_path.write_text(healthy_cache, encoding="utf-8")
-            return _catalog_response("priority", "ultrafast", additional_speed_tiers=("fast", "ultrafast"))
+            return _catalog_response(preferred)
 
         pool.app.call = degraded_then_restored
-        await pool._ensure_model_catalog(effective_model="gpt-6.2-sol")
+        await pool._ensure_model_catalog(effective_model="catalog-model")
         self.assertEqual(fetch_count, 1)
-        self.assertEqual(pool.model_tiers["gpt-6.2-sol"], frozenset({"priority", "fast"}))
+        self.assertEqual(pool.model_tiers["catalog-model"], frozenset({other}))
         self.assertTrue(cache_path.exists())
 
         # Before TTL expires, do not re-fetch degraded catalog.
-        await pool._ensure_model_catalog(effective_model="gpt-6.2-sol")
+        await pool._ensure_model_catalog(effective_model="catalog-model")
         self.assertEqual(fetch_count, 1)
 
-        # Once TTL expires, unlink models_cache.json and refresh catalog -> ultrafast restored.
+        # Once TTL expires, unlink models_cache.json and refresh catalog -> preferred tier restored.
         past = time.monotonic() - (pool.catalog_refresh_ttl_sec + 1.0)
         pool._catalog_loaded_at = past
         pool._last_catalog_attempt = past
-        await pool._ensure_model_catalog(effective_model="gpt-6.2-sol")
+        await pool._ensure_model_catalog(effective_model="catalog-model")
         self.assertEqual(fetch_count, 2)
-        self.assertIn("ultrafast", pool.model_tiers["gpt-6.2-sol"])
+        self.assertIn(preferred, pool.model_tiers["catalog-model"])
 
-        # Once preferred ultrafast tier is confirmed, TTL expiry must NOT trigger redundant refreshes.
+        # Once preferred tier is confirmed, TTL expiry must NOT trigger redundant refreshes.
         pool._catalog_loaded_at = past
         pool._last_catalog_attempt = past
-        await pool._ensure_model_catalog(effective_model="gpt-6.2-sol")
+        await pool._ensure_model_catalog(effective_model="catalog-model")
         self.assertEqual(fetch_count, 2)
 
     async def test_offline_bundled_fallback_retries_once_on_cold_start_and_uses_short_cooldown(self) -> None:
         home = self.config / "offline-home"
         home.mkdir(parents=True, exist_ok=True)
         cache_path = home / "models_cache.json"
+
+        preferred = DEFAULT_SERVICE_TIER_PREFERENCE[0]
+        other = next(tier for tier in VALID_SERVICE_TIERS if tier != preferred)
+        healthy = json.dumps({"models": [{"slug": "catalog-model", "additional_speed_tiers": [preferred]}]})
 
         # Case 1: cold-start hits offline bundled fallback (no models_cache.json), single immediate retry succeeds.
         pool1 = self._make_pool(home=home)
@@ -297,15 +302,15 @@ class CatalogUnitTests(unittest.IsolatedAsyncioTestCase):
             nonlocal calls1
             calls1 += 1
             if calls1 == 1:
-                return _catalog_response("priority")
-            cache_path.write_text('{"models":[{"slug":"gpt-6.2-sol","additional_speed_tiers":["fast","ultrafast"]}]}', encoding="utf-8")
-            return _catalog_response("priority", "ultrafast")
+                return _catalog_response(other)
+            cache_path.write_text(healthy, encoding="utf-8")
+            return _catalog_response(preferred)
 
         pool1.app.call = recover_on_cold_retry
-        await pool1._ensure_model_catalog(effective_model="gpt-6.2-sol")
+        await pool1._ensure_model_catalog(effective_model="catalog-model")
         self.assertEqual(calls1, 2)
         self.assertTrue(pool1._catalog_loaded)
-        self.assertIn("ultrafast", pool1.model_tiers["gpt-6.2-sol"])
+        self.assertIn(preferred, pool1.model_tiers["catalog-model"])
 
         # Case 2: both initial and cold retry hit offline fallback -> stays unloaded and retries after 15s cooldown (not 120s TTL).
         cache_path.unlink(missing_ok=True)
@@ -319,21 +324,21 @@ class CatalogUnitTests(unittest.IsolatedAsyncioTestCase):
             nonlocal calls2
             calls2 += 1
             if calls2 <= 2:
-                return _catalog_response("priority")
-            cache_path.write_text('{"models":[{"slug":"gpt-6.2-sol","additional_speed_tiers":["fast","ultrafast"]}]}', encoding="utf-8")
-            return _catalog_response("priority", "ultrafast")
+                return _catalog_response(other)
+            cache_path.write_text(healthy, encoding="utf-8")
+            return _catalog_response(preferred)
 
         pool2.app.call = recover_after_short_cooldown
-        await pool2._ensure_model_catalog(effective_model="gpt-6.2-sol")
+        await pool2._ensure_model_catalog(effective_model="catalog-model")
         self.assertEqual(calls2, 2)
         self.assertFalse(pool2._catalog_loaded)
-        self.assertEqual(pool2.model_tiers["gpt-6.2-sol"], frozenset({"priority"}))
+        self.assertEqual(pool2.model_tiers["catalog-model"], frozenset({other}))
         # Advance only past 15s short cooldown (well under 120s TTL).
         pool2._last_catalog_attempt = time.monotonic() - 16.0
-        await pool2._ensure_model_catalog(effective_model="gpt-6.2-sol")
+        await pool2._ensure_model_catalog(effective_model="catalog-model")
         self.assertEqual(calls2, 3)
         self.assertTrue(pool2._catalog_loaded)
-        self.assertIn("ultrafast", pool2.model_tiers["gpt-6.2-sol"])
+        self.assertIn(preferred, pool2.model_tiers["catalog-model"])
 
 
 if __name__ == "__main__":

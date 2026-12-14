@@ -4,6 +4,7 @@ import asyncio
 from concurrent.futures import CancelledError, Future, wait
 from contextlib import asynccontextmanager, contextmanager, suppress
 import errno
+from functools import partial
 from inspect import getfile
 from itertools import count
 import json
@@ -24,6 +25,7 @@ from boxes.codex_runner import CodexRunner
 from boxes.codex_runner._defaults import CANCEL_POLL_SEC
 from boxes.codex_runner.app_server import AppServer
 from boxes.codex_runner.daemon import Pool, SessionHandler
+from boxes.codex_runner.model_tiers import resolve_service_tier_candidates
 from boxes.codex_runner.transport import check_cancelled, control, new_socket_path, remove_socket
 from boxes.codex_runner.wire import MESSAGE_LIMIT, encode
 from contracts.runner_contract import CancelCheck, TurnRequest
@@ -412,6 +414,14 @@ def check_unix_socket(config: Path) -> None:
 class LiveRunnerTestBase(unittest.TestCase):
     unix_transport = False
     subprocess_app_server = True
+    native_effort = "medium"
+
+    def use_rejection_fixture(self):
+        # The fake server rejects ultrafast. Supply an explicit retry order for these scenarios.
+        self.enterContext(patch(
+            "boxes.codex_runner.daemon.resolve_service_tier_candidates",
+            partial(resolve_service_tier_candidates, preference=("ultrafast", "fast")),
+        ))
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -446,7 +456,7 @@ class LiveRunnerTestBase(unittest.TestCase):
         self.source_home.mkdir()
         (self.source_home / "config.toml").write_text(
             'model = "native-default-model"\n'
-            'model_reasoning_effort = "medium"\n'
+            f'model_reasoning_effort = "{self.native_effort}"\n'
             'service_tier = "fast"\n'
             'notify = ["host-only-hook"]\n'
             '[agents]\nmax_threads = 99\nmax_depth = 7\n'

@@ -5,15 +5,16 @@ from collections.abc import Mapping
 from pathlib import Path
 import time
 
+from contracts.model_policy import MODEL_CATALOG_TIMEOUT_SEC
 from contracts.runner_contract import (
     MODEL_CATALOG_REFRESH_TTL_SEC, MODEL_CATALOG_RETRY_COOLDOWN_SEC,
-    MODEL_CATALOG_TIMEOUT_SEC, SERVICE_TIER_FALLBACK_TTL_SEC,
+    SERVICE_TIER_FALLBACK_TTL_SEC,
 )
 
 from ._defaults import MODEL_CATALOG_MAX_PAGES, MODEL_CATALOG_PAGE_SIZE, MODEL_CATALOG_RETRY_RESERVE_SEC
 from .app_server import AppServer, RpcRejected
 from .home import MODELS_CACHE_FILE
-from .model_tiers import PREFERRED_TIER, model_tiers
+from .model_tiers import PREFERRED_TIER, model_tiers, supports_tier
 
 
 def is_method_not_found_error(exc: RpcRejected) -> bool:
@@ -97,10 +98,8 @@ class PoolCatalog:
             return False
         if not self._catalog_loaded:
             return True
-        if not PREFERRED_TIER:
-            return False
         target = effective_model or self.default_model or self.catalog_default_model
-        if target and PREFERRED_TIER in self.model_tiers.get(target, ()):
+        if target and supports_tier(self.model_tiers.get(target, ()), PREFERRED_TIER):
             return False
         return (current - self._catalog_loaded_at) >= self.catalog_refresh_ttl_sec
 
@@ -112,12 +111,10 @@ class PoolCatalog:
         """Return whether model/list likely served Codex's offline bundled table without writing models_cache.json."""
         if self.home is None or (self.home / MODELS_CACHE_FILE).is_file():
             return False
-        if not PREFERRED_TIER:
-            return False
         target = effective_model or self.default_model or self.catalog_default_model
         if target:
-            return PREFERRED_TIER not in merged.get(target, ())
-        return not any(PREFERRED_TIER in tiers for tiers in merged.values())
+            return not supports_tier(merged.get(target, ()), PREFERRED_TIER)
+        return not any(supports_tier(tiers, PREFERRED_TIER) for tiers in merged.values())
 
     async def _fetch_model_catalog(
         self,
@@ -195,7 +192,7 @@ class PoolCatalog:
                 for model_key, supported in merged.items():
                     if model_key in self.unsupported_tiers:
                         for tier in tuple(self.unsupported_tiers[model_key]):
-                            if tier in supported or (tier == "fast" and "priority" in supported):
+                            if supports_tier(supported, tier):
                                 self.unsupported_tiers[model_key].pop(tier, None)
                         if not self.unsupported_tiers[model_key]:
                             self.unsupported_tiers.pop(model_key, None)

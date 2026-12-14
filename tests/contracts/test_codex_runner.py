@@ -26,6 +26,7 @@ from boxes.codex_runner.turn import Turn
 from boxes.codex_runner.wire import PoolProtocolError, encode, read_state
 from boxes.worktree_occ import WorktreeOccEngine
 from contracts.guard_contract import RpcApprovalDecision
+from contracts.model_policy import VALID_REASONING_EFFORTS, resolve_role_turn_policy
 from contracts.runner_contract import PoolLiveSnapshot, TurnRequest, WORKER_RECEIPT_SCHEMA
 from tests.assembly.fake_codex_server import FakeCodex
 from tests.contracts._codex_runner_test_base import APPROVALS, CUSTOM_SCHEMA, LiveRunnerTestBase
@@ -417,7 +418,9 @@ class RunnerPoolTests(LiveRunnerTestBase):
         settings = tomllib.loads((self.config / "codex-home/config.toml").read_text(encoding="utf-8"))
         self.assertEqual(settings["permissions"]["bbx_readonly"]["filesystem"][denied], "none")
         self.assertEqual(readonly.raw_text, "Bridge approvals")
-        self.assertEqual(readonly.metrics["effort"], "medium")
+        execution = resolve_role_turn_policy("exec")
+        preferred = execution.service_tier_preference[0]
+        self.assertEqual(readonly.metrics["effort"], execution.effort or self.native_effort)
         self.assertEqual(readonly.metrics["sandbox"], "readonly")
         self.assertTrue(readonly.metrics.get("model"))
         self.assertEqual((readonly.metrics["step_count"], readonly.metrics["last_tool_kind"]), (0, "none"))
@@ -428,14 +431,15 @@ class RunnerPoolTests(LiveRunnerTestBase):
         self.assertEqual(live.cache_hit_rate, 0.75)
         self.assertGreater(live.recent_tok_per_sec, 0)
 
-        custom = replace(self.request, sandbox="worktree", prompt="Custom turn", model="example-model", effort="high",
+        custom = replace(self.request, sandbox="worktree", prompt="Custom turn", model="example-model",
+                         effort=resolve_role_turn_policy("worker").allowed_efforts[-1],
                          instructions="Follow the custom instructions.", output_schema=CUSTOM_SCHEMA)
         written = runner.run_turn(custom)
         self.assertTrue(written.ok, written)
         self.assertEqual((written.worker_state, written.summary, written.assumptions),
                          ("completed", "Custom turn", ("from Codex",)))
         self.assertEqual(written.metrics["output_tokens"], 20)
-        self.assertEqual(written.metrics["effort"], "high")
+        self.assertEqual(written.metrics["effort"], custom.effort)
         self.assertEqual(written.metrics["sandbox"], "worktree")
         self.assertEqual(written.metrics["model"], "example-model")
         resumed = self.runner.run_turn(replace(custom, session_id=written.session_id, prompt="Resumed"))
@@ -454,20 +458,20 @@ class RunnerPoolTests(LiveRunnerTestBase):
         self.assertNotIn("permissions", started[1])
         self.assertEqual([entry["approvalPolicy"] for entry in started], ["on-request", "on-request"])
         self.assertEqual(started[0]["developerInstructions"], DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS)
-        self.assertNotIn("model", started[0])
-        self.assertEqual(started[0]["serviceTier"], "ultrafast")
+        self.assertEqual(started[0].get("model"), execution.model)
+        self.assertEqual(started[0]["serviceTier"], preferred)
         self.assertEqual(started[1]["developerInstructions"], custom.instructions)
         self.assertEqual(started[1]["model"], custom.model)
-        self.assertEqual(started[1]["serviceTier"], "ultrafast")
-        self.assertEqual(started[1]["config"]["model_reasoning_effort"], "high")
+        self.assertEqual(started[1]["serviceTier"], preferred)
+        self.assertEqual(started[1]["config"]["model_reasoning_effort"], custom.effort)
         self.assertEqual(self.log("thread/resume")[0]["threadId"], written.session_id)
         turns_started = self.log("turn/start")
-        self.assertNotIn("effort", turns_started[0])
-        self.assertEqual(turns_started[0]["serviceTier"], "ultrafast")
-        self.assertEqual(turns_started[1]["effort"], "high")
-        self.assertEqual(turns_started[1]["serviceTier"], "ultrafast")
+        self.assertEqual(turns_started[0].get("effort"), execution.effort)
+        self.assertEqual(turns_started[0]["serviceTier"], preferred)
+        self.assertEqual(turns_started[1]["effort"], custom.effort)
+        self.assertEqual(turns_started[1]["serviceTier"], preferred)
         self.assertEqual(turns_started[1]["outputSchema"], CUSTOM_SCHEMA)
-        self.assertEqual((readonly.metrics["requested_tier"], readonly.metrics["resolved_tier"]), ("ultrafast", "ultrafast"))
+        self.assertEqual((readonly.metrics["requested_tier"], readonly.metrics["resolved_tier"]), (preferred, preferred))
         readonly_replies = [
             {"decision": "accept"}, {"decision": "decline"}, {"permissions": {}, "scope": "turn"},
         ]
@@ -578,33 +582,43 @@ class RunnerRotationTests(LiveRunnerTestBase):
         codex_cfg.write_text(original.replace('model = "native-default-model"', 'model = "rotated-model"'), encoding="utf-8")
         second = self.runner.run_turn(replace(self.request, prompt="After config change"))
         self.assertTrue(second.ok, second)
-        self.assertEqual(second.metrics.get("model"), "rotated-model")
+        self.assertEqual(second.metrics.get("model"), resolve_role_turn_policy("exec").model or "rotated-model")
         self.assertEqual(len(self.log("start")), first_start_count + 1)
 
     def test_worktree_turn_defaults_worker_effort_and_rejects_above_worker_cap(self) -> None:
-        from contracts.runner_contract import DEFAULT_WORKER_EFFORT
+        worker = resolve_role_turn_policy("worker")
+        native = next(level for level in VALID_REASONING_EFFORTS if level != worker.effort)
 
         codex_cfg = Path(os.environ["CODEX_HOME"]) / "config.toml"
         codex_cfg.write_text(
             codex_cfg.read_text(encoding="utf-8").replace(
-                'model_reasoning_effort = "medium"', 'model_reasoning_effort = "xhigh"'
+                f'model_reasoning_effort = "{self.native_effort}"', f'model_reasoning_effort = "{native}"'
             ),
             encoding="utf-8",
         )
         worker_req = replace(self.request, sandbox="worktree", prompt="Default worker effort", effort=None)
         result = self.runner.run_turn(worker_req)
         self.assertTrue(result.ok, result)
-        self.assertEqual(result.metrics["effort"], DEFAULT_WORKER_EFFORT)
-        self.assertEqual(self.log("thread/start")[-1]["config"]["model_reasoning_effort"], DEFAULT_WORKER_EFFORT)
-        self.assertEqual(self.log("turn/start")[-1]["effort"], DEFAULT_WORKER_EFFORT)
-        for bad in ("xhigh", "max"):
+        self.assertEqual(result.metrics["effort"], worker.effort)
+        self.assertEqual(self.log("thread/start")[-1]["config"]["model_reasoning_effort"], worker.effort)
+        self.assertEqual(self.log("turn/start")[-1]["effort"], worker.effort)
+        self.assertEqual(self.log("thread/start")[-1].get("model"), worker.model)
+        for bad in set(VALID_REASONING_EFFORTS) - set(worker.allowed_efforts):
             with self.subTest(bad=bad):
                 rejected = self.runner.run_turn(replace(worker_req, effort=bad))
                 self.assertEqual((rejected.ok, rejected.exit_code, rejected.phase, rejected.reason),
                                  (False, 64, "preflight", "invalid_codex_request"))
-        readonly_xhigh = self.runner.run_turn(replace(self.request, sandbox="readonly", effort="xhigh"))
-        self.assertTrue(readonly_xhigh.ok, readonly_xhigh)
-        self.assertEqual(readonly_xhigh.metrics["effort"], "xhigh")
+
+    def test_exec_policy_validates_overrides_before_dispatch(self) -> None:
+        for sandbox in ("readonly", "cow"):
+            req = replace(self.request, sandbox=sandbox)
+            for level in VALID_REASONING_EFFORTS:
+                turn = _request(replace(req, effort=level.upper(), service_tier=" FLEX "))
+                self.assertEqual((turn["effort"], turn["service_tier"]), (level, "flex"))
+            for invalid in (replace(req, effort="unsupported"), replace(req, model=" padded "),
+                            replace(req, service_tier="unsupported")):
+                self.assertEqual(self.runner.run_turn(invalid).reason, "invalid_codex_request")
+        self.assertFalse(self.log_path.exists())
 
 
 if __name__ == "__main__":
