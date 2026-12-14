@@ -14,7 +14,7 @@ from vocab import BbxError
 
 from .bbx_command import parse_invocation
 from .command_policy import ASK_BBX, inspect_shell
-from .host_guard import _bbx_payload_denial, _confirmation_message, _inline_cli_args
+from .host_guard import _LEASE_COMMANDS, _bbx_payload_denial, _confirmation_message, _inline_cli_args
 from .policy import SLICE_WORKTREE_WRITE_DENY, ProtectedPaths, absolute
 from .shell_guard import split_commands
 
@@ -50,7 +50,7 @@ def _inspect_bbx(
         return GuardVerdict("deny", "BBX dispatch and delivery require the Codex root session.")
     if reason := _bbx_payload_denial(command, args, cwd, paths, lead=False):
         return GuardVerdict("deny", reason)
-    if command in {"branch", "lead", "merge-main", "merge-branch"}:
+    if command in _LEASE_COMMANDS or command in {"branch", "lead", "merge-main", "merge-branch"}:
         repo = Path(absolute(args["repo"], cwd, paths.home)).resolve(strict=True)
         if repo != workspace:
             return GuardVerdict("deny", "BBX target differs from the enabled Codex project.")
@@ -58,7 +58,7 @@ def _inspect_bbx(
             if args.get("coordinator") != "codex":
                 return GuardVerdict("deny", "Use --coordinator codex when registering the branch.")
         elif binding.active_branch(repo, args["branch"]).coordinator != "codex":
-            return GuardVerdict("deny", "Delivery requires a Codex branch instance.")
+            return GuardVerdict("deny", "This operation requires a Codex branch instance.")
     if command == "gc" and "apply" in args:
         return GuardVerdict("force_ask", "bbx gc --apply")
     if command in ASK_BBX:
