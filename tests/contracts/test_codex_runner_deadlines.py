@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Event
 import unittest
+from unittest.mock import patch
 
 from contracts.guard_contract import RpcApprovalDecision
 from contracts.runner_contract import BudgetEnvelope
@@ -59,6 +60,47 @@ class RunnerDeadlineTests(LiveRunnerTestBase):
                     finally:
                         release.set()
                 self.wait_idle(runner)
+
+    def test_late_retry_does_not_use_previous_completion_as_stop_evidence(self) -> None:
+        self.use_rejection_fixture()
+        result = self.runner.run_turn(replace(
+            self.request, prompt="Late retry", lease_id="retry", generation=2, timeout_sec=0.2,
+        ))
+        first, second = self.log("turn/start")
+        self.assertEqual(result.reason, "turn_timeout")
+        self.assertEqual(result.turn_id, second["turnId"])
+        self.assertEqual([entry["turnId"] for entry in self.log("turn/interrupt")], [result.turn_id])
+        binding = dict(pool_instance_id=result.pool_instance_id, lease_id="retry", generation=2,
+                       thread_id=result.session_id)
+        self.assertFalse(self.runner.confirm_turn_stopped(**binding, turn_id=first["turnId"]).confirmed)
+        self.assertTrue(self.runner.confirm_turn_stopped(**binding, turn_id=result.turn_id).confirmed)
+
+    def test_interrupt_ack_without_completion_cannot_confirm_lease(self) -> None:
+        request = replace(self.request, prompt="Idle turn", lease_id="job", generation=1, timeout_sec=6)
+        with patch("boxes.codex_runner.turn.DETACH_TIMEOUT_SEC", 0.15), ThreadPoolExecutor(max_workers=1) as executor:
+            task = executor.submit(self.runner.run_turn, request)
+            binding = self.wait_binding("job")
+            self.assertFalse(self.runner.interrupt_turn(**binding).confirmed)
+            result = task.result(2)
+        self.assertTrue(result.pool_exited and result.start_unknown)
+        self.assertFalse(self.runner.confirm_turn_stopped(**binding).confirmed)
+
+    def test_shared_exit_marks_all_leased_turns_unknown_even_after_start_confirmation(self) -> None:
+        request = replace(self.request, prompt="Idle turn", lease_id="job", generation=1, timeout_sec=6,
+                          sandbox="worktree", role="worker", budget=BudgetEnvelope(frozen_model="fixed", attempt_id="one"))
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            task = executor.submit(self.runner.run_turn, request)
+            binding = self.wait_binding("job")
+            closed = self.runner.run_turn(replace(self.request, prompt="Close stream", lease_id="other", generation=1))
+            idle = task.result(2)
+        self.assertEqual(idle.started_attempt_ids, ("one",))
+        for result in (idle, closed):
+            self.assertFalse(result.ok)
+            self.assertEqual(result.pool_instance_id, binding["pool_instance_id"])
+            self.assertTrue(result.turn_id)
+            self.assertTrue(result.pool_exited and result.start_unknown)
+            self.assertFalse(result.can_retry_salvage)
+        self.assertFalse(self.runner.confirm_turn_stopped(**binding).confirmed)
 
     def test_unexpected_app_server_eof_while_waiting_for_events_is_retryable(self) -> None:
         result = self.runner.run_turn(replace(self.request, prompt="Close stream", timeout_sec=2))

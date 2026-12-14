@@ -53,6 +53,7 @@ class TurnRoute:
         self.queue = asyncio.Queue()
         self.active = set()
         self.completed = set()
+        self.completion = asyncio.Event()
         self.children = set()
         self.detaching = False
 
@@ -173,6 +174,7 @@ class AppServer:
                 pair = (sid, completed)
                 route.active.discard(pair)
                 route.completed.add(pair)
+                route.completion.set()
             if not route.detaching:
                 route.queue.put_nowait(message)
             elif "id" in message:

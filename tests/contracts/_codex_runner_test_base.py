@@ -45,6 +45,7 @@ class ContractFakeCodex(FakeCodex):
         self.log_path = Path(log_path)
         self.pending = {}
         self.interrupt_groups = {}
+        self.interruptible = set()
         self.catalog = os.environ.get("FAKE_CODEX_MODELS_JSON")
 
     def record(self, event, **data):
@@ -75,6 +76,9 @@ class ContractFakeCodex(FakeCodex):
         group = self.interrupt_groups.pop(params["turnId"], None)
         if group is None:
             self.reply(request_id)
+            if params["turnId"] in self.interruptible:
+                self.notice("turn/completed", threadId=params["threadId"],
+                            turn={"id": params["turnId"], "status": "interrupted"})
         else:
             expected, replies = group
             replies.append(request_id)
@@ -122,13 +126,19 @@ class ContractFakeCodex(FakeCodex):
         if prompt == "Unconfirmed start":
             self.notice("turn/started", threadId=sid, turn={"id": turn})
             return
+        if prompt == "Late retry" and params.get("serviceTier") != "ultrafast":
+            assert self.stdio
+            self.interruptible.add(turn)
+            time.sleep(0.35)
+            self.send(id=request_id, result={"turn": {"id": turn}})
+            return
         if prompt == "Late start":
             assert self.stdio
             time.sleep(0.35)
         self.send(id=request_id, result={"turn": {"id": turn}})
         if prompt == "Update thread settings":
             self.notice("thread/settings/updated", threadId=sid, model="  updated-model  ", serviceTier="priority")
-        if prompt == "Fail completed ultrafast" and params.get("serviceTier") == "ultrafast":
+        if prompt in ("Fail completed ultrafast", "Late retry") and params.get("serviceTier") == "ultrafast":
             self.notice("turn/completed", threadId=sid, turn={
                 "id": turn, "status": "failed",
                 "error": {"message": "Requested service tier ultrafast is not available for this model"},
@@ -139,6 +149,9 @@ class ContractFakeCodex(FakeCodex):
                 "id": turn, "status": "failed",
                 "error": {"message": "context window exceeded"},
             })
+            return
+        if prompt == "Interruptible turn":
+            self.interruptible.add(turn)
             return
         if prompt in ("Idle turn", "Late start"):
             return
@@ -516,6 +529,16 @@ class LiveRunnerTestBase(unittest.TestCase):
     def log(self, event: str) -> list[dict]:
         with self.log_path.open(encoding="utf-8") as stream:
             return [message for line in stream if (message := json.loads(line))["event"] == event]
+
+    def wait_binding(self, lease_id: str) -> dict:
+        deadline = time.monotonic() + 5
+        while True:
+            for live in self.runner.read_pool_live_status().live_turns:
+                if live["lease_id"] == lease_id and live["turn_id"]:
+                    return dict(pool_instance_id=live["pool_instance_id"], thread_id=live["session_id"],
+                                turn_id=live["turn_id"], lease_id=live["lease_id"], generation=live["generation"])
+            self.assertLess(time.monotonic(), deadline, "Leased turn did not start")
+            time.sleep(0.02)
 
     def wait_idle(self, runner=None) -> None:
         runner = self.runner if runner is None else runner

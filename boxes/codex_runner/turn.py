@@ -9,7 +9,7 @@ import time
 
 from contracts.model_policy import DEFAULT_SERVICE_TIER_PREFERENCE, DEFAULT_TURN_TIMEOUT_SEC, WORKER_REASONING_EFFORTS
 from contracts.runner_contract import (
-    MAX_CONSECUTIVE_APPROVAL_DENIALS, MAX_CONSECUTIVE_CMD_FAILURES, BudgetEnvelope,
+    MAX_CONSECUTIVE_APPROVAL_DENIALS, MAX_CONSECUTIVE_CMD_FAILURES, BudgetEnvelope, PoolBinding,
 )
 
 from ._defaults import DETACH_TIMEOUT_SEC
@@ -63,6 +63,7 @@ class Turn:
         stop_pool,
         default_effort: str | None = None,
         *,
+        pool_instance_id: str = "",
         tier_candidates: tuple[str, ...] = DEFAULT_SERVICE_TIER_PREFERENCE,
         model_key: str = "",
         reserve_attempt: Callable[[str], Awaitable[str | None]] | None = None,
@@ -71,6 +72,9 @@ class Turn:
     ) -> None:
         self.rpc = rpc
         self.request = request
+        self.pool_instance_id = pool_instance_id
+        self.pool_exited = False
+        self.detached = asyncio.Event()
         self.budget = BudgetEnvelope(**request["budget"]) if request.get("budget") is not None else None
         self.reserve_attempt = reserve_attempt
         self.confirm_start = confirm_start
@@ -155,8 +159,6 @@ class Turn:
     async def _start_and_run_turn(self, service_tier: str | None, deadline: float) -> dict:
         params = self._turn_start_params(service_tier)
         self._check_budget(params)
-        if self.budget:
-            self.previous_turns = self.route.active | self.route.completed
         if self.budget and self.attempt_id in self.started_attempt_ids:
             if self.reserve_attempt is None:
                 raise BudgetRejected("No attempt allocator")
@@ -167,6 +169,7 @@ class Turn:
         if time.monotonic() >= deadline:
             raise TimeoutError
         self.usage.requested_tier = service_tier
+        self.previous_turns = self.route.active | self.route.completed
         self.turn_id = None
         # A late start reply can still identify a turn that detach needs to interrupt.
         self.start_call = asyncio.create_task(
@@ -191,19 +194,31 @@ class Turn:
                 self._check_settings(response["turn"])
         return await self.events(deadline)
 
+    def _observed_ids(self) -> set[str]:
+        observed = (self.route.active | self.route.completed) - self.previous_turns
+        return {tid for sid, tid in observed if sid == self.sid}
+
     def _record_observed_start(self) -> None:
         # A started notification can precede a rejected, missing or late RPC reply.
         if self.budget and self.start_call and self.attempt_id and self.attempt_id not in self.started_attempt_ids:
-            observed = (self.route.active | self.route.completed) - self.previous_turns
-            if any(sid == self.sid for sid, _ in observed):
+            if self._observed_ids():
                 self.started_attempt_ids.append(self.attempt_id)
 
+    def binding(self) -> PoolBinding:
+        return PoolBinding(self.pool_instance_id, self.sid, self.turn_id,
+                           self.request["lease_id"], self.request["generation"])
+
     def snapshot(self) -> dict:
-        return {"session_id": self.sid, "turn_id": self.turn_id, **self.usage.snapshot()}
+        return {
+            "pool_instance_id": self.pool_instance_id, "session_id": self.sid, "turn_id": self.turn_id,
+            "lease_id": self.request.get("lease_id"), "generation": self.request.get("generation"),
+            **self.usage.snapshot(),
+        }
 
     def result(self, status: int, reason: str = "", detail: str = "") -> dict:
         return {
             "status": status, "reason": reason, "detail": detail, "session_id": self.sid,
+            "pool_instance_id": self.pool_instance_id, "turn_id": self.turn_id, "pool_exited": self.pool_exited,
             "started_attempt_ids": self.started_attempt_ids,
             "start_unknown": self.start_unknown,
             "final": self.final, "metrics": self.usage.snapshot(),
@@ -433,10 +448,19 @@ class Turn:
                     self.rpc.call("turn/interrupt", {"threadId": sid, "turnId": turn}, timeout=DETACH_TIMEOUT_SEC)
                     for sid, turn in active
                 ), return_exceptions=True)
-                if any(isinstance(result, OSError) for result in results):
+                if any(isinstance(result, BaseException) for result in results):
                     self.stop_pool()
+                elif self.request.get("lease_id"):
+                    # An interrupt reply alone does not prove the leased writer has stopped.
+                    try:
+                        async with asyncio.timeout(DETACH_TIMEOUT_SEC):
+                            while active & self.route.active and not self.pool_exited:
+                                self.route.completion.clear()
+                                await self.route.completion.wait()
+                    except TimeoutError:
+                        self.stop_pool()
                 interrupted.update(active)
-            elif start is not None and not any(sid == self.sid for sid, _ in interrupted | self.route.completed):
+            elif start is not None and not self._observed_ids():
                 try:
                     response = await asyncio.wait_for(asyncio.shield(start), DETACH_TIMEOUT_SEC)
                     if turn_id(response) is None:
@@ -449,6 +473,10 @@ class Turn:
             else:
                 break
         self._record_observed_start()
+        if self.start_call and self.turn_id is None:
+            ids = self._observed_ids()
+            if len(ids) == 1:
+                self.turn_id, = ids
         threads = [sid for sid, route in self.rpc.routes.items() if route is self.route]
         for sid in threads:
             del self.rpc.routes[sid]
