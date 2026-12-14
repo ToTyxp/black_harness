@@ -1,7 +1,7 @@
 """Client entry points for turn execution, health, and pool lifecycle."""
 
 from contextlib import suppress
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 import fcntl
 import json
 import math
@@ -29,6 +29,12 @@ from .transport import (
     UnixPoolTransport, check_cancelled, control, exchange,
 )
 from .wire import APPROVAL_METHODS, approval_payload, encode
+
+
+@dataclass
+class _StartReport:
+    pending: str | None = None
+    confirmed: list[str] = field(default_factory=list)
 
 
 class CodexRunner:
@@ -96,6 +102,7 @@ class CodexRunner:
             time.sleep(min(remaining, POOL_LOCK_POLL_SEC))
 
     def run_turn(self, req: TurnRequest) -> TurnResult:
+        starts = _StartReport()
         try:
             check_cancelled(req.cancel_check)
             try:
@@ -113,12 +120,15 @@ class CodexRunner:
                 return TurnResult(False, 64, req.session_id, phase="preflight", reason="invalid_codex_request", detail=str(exc))
 
             self._ensure_pool(identity, proxy, req.cancel_check)
-            response = self._run(turn, identity, req)
+            response = self._run(turn, identity, req, starts)
             return _result(req, response)
         except TurnCancelled:
-            return TurnResult(False, 130, req.session_id, reason="turn_cancelled")
+            return TurnResult(False, 130, req.session_id, reason="turn_cancelled",
+                              started_attempt_ids=tuple(starts.confirmed), start_unknown=starts.pending is not None)
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            return TurnResult(False, 75, req.session_id, reason="pool_unavailable", detail=str(exc), can_retry_salvage=True)
+            return TurnResult(False, 75, req.session_id, reason="pool_unavailable", detail=str(exc),
+                              started_attempt_ids=tuple(starts.confirmed), start_unknown=starts.pending is not None,
+                              can_retry_salvage=starts.pending is None and not starts.confirmed)
 
     def _lock_pool(self, *, create: bool) -> int | None:
         return self._try_lock(LOCK, create=create)
@@ -181,12 +191,23 @@ class CodexRunner:
             time.sleep(POOL_LOCK_POLL_SEC)
         raise TimeoutError("Codex pool is still starting or draining")
 
-    def _run(self, turn: dict, identity: dict, req: TurnRequest) -> dict:
+    def _run(self, turn: dict, identity: dict, req: TurnRequest, starts: _StartReport) -> dict:
         cancel_check = req.cancel_check
         request = {"action": "run", "identity": identity, "turn": turn}
         with exchange(self.transport, self.config_dir, request, cancel_check=cancel_check) as (conn, stream):
+            if req.budget:
+                starts.pending = req.budget.attempt_id
             while True:
                 message = stream.read(cancel_check=cancel_check)
+                if "started_attempt_id" in message:
+                    attempt_id = message["started_attempt_id"]
+                    if not starts.pending or attempt_id != starts.pending:
+                        raise ValueError("Invalid start confirmation")
+                    starts.confirmed.append(attempt_id)
+                    starts.pending = None
+                    if req.confirm_start:
+                        req.confirm_start(attempt_id)
+                    continue
                 if "reserve_attempt" in message:
                     previous = message["reserve_attempt"]
                     next_id = None
@@ -196,6 +217,8 @@ class CodexRunner:
                         except Exception:
                             # A failed durable reservation never authorizes another start.
                             pass
+                    if isinstance(next_id, str):
+                        starts.pending = next_id
                     conn.sendall(encode({"approval_id": message["approval_id"], "result": {
                         "attempt_id": next_id if isinstance(next_id, str) else None,
                     }}))
@@ -284,6 +307,7 @@ def _result(req: TurnRequest, response: dict) -> TurnResult:
     fields = {
         "session_id": response.get("session_id") or req.session_id,
         "started_attempt_ids": tuple(response.get("started_attempt_ids", ())),
+        "start_unknown": req.budget is not None and response.get("start_unknown") is not False,
         "raw_text": raw, "metrics": response.get("metrics", {}),
     }
     if code or req.output_schema is None:

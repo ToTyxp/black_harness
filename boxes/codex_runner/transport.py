@@ -94,9 +94,10 @@ def exchange(transport: PoolTransport, config: Path, request: dict, timeout: flo
     with transport.connect(config, state, timeout) as conn:
         check_cancelled(cancel_check)
         conn.settimeout(timeout)
-        conn.sendall(encode({**request, "token": state["token"]}))
         with selectors.DefaultSelector() as selector:
-            yield conn, LineReader(conn, selector)
+            stream = LineReader(conn, selector)
+            conn.sendall(encode({**request, "token": state["token"]}))
+            yield conn, stream
 
 
 def control(transport: PoolTransport, config: Path, action: str, timeout: float = CONTROL_TIMEOUT) -> dict:

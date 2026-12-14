@@ -12,6 +12,7 @@ import time
 from typing import Optional
 
 from assembly._defaults import DEFAULT_CONFIG_DIR, DEFAULT_LOG_DIR
+from assembly._worker_budget import WorkerBudget
 from boxes.agy_relay import AgyRelay
 from boxes.codex_runner import CodexRunner
 from boxes.fact_ledger import FactLedger
@@ -95,11 +96,12 @@ def safe_append_event(ledger: FactLedger, event: FactEventInput) -> str:
         return ""
 
 
-def record_rejection(code: str, *, ledger: FactLedger | None = None, repo: str = "", budget: bool = False) -> None:
+def record_rejection(code: str, *, ledger: FactLedger | None = None, repo: str = "",
+                     budget: bool = False, exit_code: int = 2) -> None:
     safe_append_event(
         ledger if ledger is not None else FactLedger(resolve_log_dir()),
         FactEventInput(
-            "bbx_cli", "budget_rejected" if budget else "cli_rejected", 2, True,
+            "bbx_cli", "budget_rejected" if budget else "cli_rejected", exit_code, True,
             "BUDGET_REJECTED" if budget else "TOOL_EXEC_ERROR", repo=repo, raw_diag=code,
         ),
     )
@@ -212,7 +214,7 @@ def check_budget(contract: BranchContract, model: str | None, effort: str | None
 
 def _worker_engine(guard: SecurityGuard, runner: CodexRunner, ledger: FactLedger, hooks: Path | None,
                    attempts: int, width: int) -> WorktreeOccEngine:
-    # Each CLI dispatch owns its retry window. OCC persists actual starts across dispatches.
+    # The dispatch retry window also applies when the branch has no lifetime ceiling.
     consumed = {}
 
     def logged_worker_turn(req: TurnRequest) -> TurnResult:
@@ -222,13 +224,11 @@ def _worker_engine(guard: SecurityGuard, runner: CodexRunner, ledger: FactLedger
         contract = BranchContract(**run["branch_contract"])
         rounds = run["slices"][sid]["rounds"]
         remaining = attempts - consumed.get((rid, sid), 0)
+        quota = WorkerBudget(req.repo, run["instance_id"], rid, sid)
         if contract.max_attempts is not None:
-            # A recovered worker without a start report cannot prove unused quota.
-            reports = [row.get("turn", {}).get("metrics", {}).get("started_attempt_ids")
-                       for row in rounds[:-1] if row["dispatch_kind"] == "worker"]
-            used = sum(len(ids) if ids is not None else contract.max_attempts for ids in reports)
+            used = quota.used(rounds[:-1], contract.max_attempts)
             remaining = min(remaining, contract.max_attempts - used)
-        prefix = f'{run["instance_id"]}:{rid}:{sid}:{prompt["round_id"]}'
+        prefix = quota.prefix + prompt["round_id"]
         reserved = []
         failure = None
 
@@ -247,27 +247,45 @@ def _worker_engine(guard: SecurityGuard, runner: CodexRunner, ledger: FactLedger
             except (BbxError, OSError) as exc:
                 failure = BbxError("ledger", "LEDGER_WRITE_FAILED")
                 raise failure from exc
+            try:
+                quota.update({attempt_id: "authorized"})
+            except OSError as exc:
+                failure = BbxError("budget", "BUDGET_WRITE_FAILED")
+                raise failure from exc
             reserved.append(attempt_id)
             return attempt_id
+
+        def confirm(attempt_id: str) -> None:
+            if not reserved or attempt_id != reserved[-1]:
+                raise ValueError("Unexpected worker start confirmation")
+            quota.update({attempt_id: "started"})
 
         started = time.monotonic()
         try:
             check_budget(contract, req.model, req.effort, remaining, width)
-            budget = BudgetEnvelope(
-                frozen_model=contract.frozen_model, max_effort=contract.max_effort or AUTO_ESCALATE_MAX_EFFORT,
-                max_attempts=remaining, max_parallel=contract.max_parallel or width,
-                deadline_ts=contract.deadline_ts, attempt_id=reserve(None),
-            )
-            res = runner.run_turn(replace(req, budget=budget, reserve_attempt=reserve))
-            if failure:
-                res = replace(res, ok=False, exit_code=1, reason=failure.code, phase=failure.phase)
+            with quota.slot(contract.max_parallel):
+                budget = BudgetEnvelope(
+                    frozen_model=contract.frozen_model, max_effort=contract.max_effort or AUTO_ESCALATE_MAX_EFFORT,
+                    max_attempts=remaining, max_parallel=contract.max_parallel or width,
+                    deadline_ts=contract.deadline_ts, attempt_id=reserve(None),
+                )
+                res = runner.run_turn(replace(req, budget=budget, reserve_attempt=reserve, confirm_start=confirm))
+                if failure:
+                    res = replace(res, ok=False, exit_code=1, reason=failure.code, phase=failure.phase)
         except BbxError as exc:
-            reason = "budget_rejected" if exc.phase == "budget" else exc.code
-            res = TurnResult(False, exc.exit_code, session_id=req.session_id, phase=exc.phase, reason=reason)
+            reason = "budget_rejected" if exc.code == "BUDGET_REJECTED" else exc.code
+            res = TurnResult(False, exc.exit_code, session_id=req.session_id, phase=exc.phase, reason=reason,
+                             start_unknown=bool(reserved))
 
-        ids = res.started_attempt_ids
-        consumed[rid, sid] = consumed.get((rid, sid), 0) + len(ids)
-        res = replace(res, metrics={**res.metrics, "started_attempt_ids": list(ids)})
+        # Asking for another authorization also proves that the previous turn ran.
+        ids = [key for key in reserved if key in res.started_attempt_ids or quota.states[key] == "started"
+               or key != reserved[-1]]
+        unknown = [key for key in reserved if key not in ids and res.start_unknown]
+        quota.update({key: "started" if key in ids else "unknown" if key in unknown else "unused"
+                      for key in reserved})
+        consumed[rid, sid] = consumed.get((rid, sid), 0) + len(ids) + len(unknown)
+        res = replace(res, metrics={**res.metrics, "authorized_attempt_ids": reserved,
+                                    "started_attempt_ids": ids, "unknown_attempt_ids": unknown})
         for attempt_id in reserved[:-1]:
             record_codex_turn_event(ledger, req.repo, TurnResult(False, 1, reason="tier_retry"), started, attempt_id)
         evt_id = record_codex_turn_event(ledger, req.repo, res, started, reserved[-1] if reserved else None)

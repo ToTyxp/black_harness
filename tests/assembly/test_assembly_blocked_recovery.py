@@ -44,8 +44,10 @@ class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(git(wt, "check-ignore", "--", *artifacts).stdout.splitlines(), artifacts)
 
         before = ledger_rows(self.log_dir)
-        self.assertEqual([row["action"] for row in before if row["component"] == "codex_runner"],
-                         ["turn_complete"])
+        worker = [row for row in before if row["component"] == "codex_runner"]
+        self.assertEqual([row["action"] for row in worker], ["turn_preflight", "turn_complete"])
+        self.assertTrue(worker[0]["correlation_id"])
+        self.assertEqual(worker[0]["correlation_id"], worker[1]["correlation_id"])
 
         reverify_args = ("reverify", str(repo), run_id, slice_id, "--auto-stage")
         coordinator = "Recover the blocked slice"

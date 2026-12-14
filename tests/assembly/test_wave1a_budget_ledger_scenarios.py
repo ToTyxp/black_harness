@@ -1,13 +1,18 @@
 """Branch ceilings, worker reservations and read-only ledger statistics."""
 
 import errno
+import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from assembly._worker_budget import WorkerBudget
 from assembly.bbx_mcp import _Bridge
+from boxes.codex_runner.transport import LineReader
 from contracts.runner_contract import ProbeSnapshot
 from tests.assembly._assembly_test_base import RuntimeTestBase
 from tests.assembly.fixtures import ledger_rows
@@ -40,6 +45,107 @@ class BudgetLedgerTests(RuntimeTestBase):
             runner.assert_not_called()
         self.assertEqual([r["action"] for r in ledger_rows(self.log_dir)],
                          ["budget_rejected", "budget_rejected", "cli_rejected", "cli_rejected"])
+
+    def test_batch_init_rejections(self):
+        work = ("work", str(self.repo), "--branch", "feat/invalid", "--verify-cmd", "true")
+        item = {"slice_id": "dup", "intent": "test"}
+        with patch.object(self.runtime.runner, "run_turn") as runner:
+            for slices, code in (([], "INVALID_SLICES"), ([item, item], "DUPLICATE_SLICE")):
+                result = self._local_bbx(self.runtime, *work, "--slices", json.dumps(slices), expected_code=1)
+                self.assertEqual((result["phase"], result["code"]), ("batch-init", code))
+            runner.assert_not_called()
+        rows = ledger_rows(self.log_dir)
+        self.assertEqual([(r["action"], r["exit_code"], r["local_only"]["raw_diag"]) for r in rows],
+                         [("cli_rejected", 1, "INVALID_SLICES"), ("cli_rejected", 1, "DUPLICATE_SLICE")])
+
+    def test_failed_connection_before_dispatch_does_not_charge_attempt(self):
+        work = self.branch(1)
+        with patch("boxes.codex_runner.runner.exchange", side_effect=ConnectionRefusedError):
+            result = self._local_bbx(self.runtime, *work, "--intent", "NO_COMMITS", expected_code=1)
+        rid = result["run_id"]
+        item = self.runtime.occ.status(self.repo, rid)["run"]["slices"]["s1"]
+        metrics = item["rounds"][0]["turn"]["metrics"]
+        self.assertEqual(len(metrics["authorized_attempt_ids"]), 1)
+        self.assertEqual((metrics["started_attempt_ids"], metrics["unknown_attempt_ids"]), ([], []))
+        retry = self._local_bbx(self.runtime, "run", str(self.repo), rid, "s1", "--expect-round", "1",
+                                expected_code=1)
+        self.assertEqual(retry["reason"], "NO_COMMITS", retry)
+
+    def test_disconnect_charges_authorized_attempt_even_without_confirmation(self):
+        work = self.branch(1)
+        read = LineReader.read
+        for confirmed in (False, True):
+            def disconnect(stream, *args, **kwargs):
+                message = read(stream, *args, **kwargs)
+                if "started_attempt_id" in message or "started_attempt_ids" in message:
+                    if confirmed and "started_attempt_id" in message:
+                        return message
+                    raise ConnectionResetError("lost pool reply")
+                return message
+
+            with self.subTest(confirmed=confirmed), patch.object(LineReader, "read", disconnect):
+                result = self._local_bbx(self.runtime, *work, "--intent", "TRACE_START NO_COMMITS", expected_code=1)
+            rid = result["run_id"]
+            item = self.runtime.occ.status(self.repo, rid)["run"]["slices"]["s1"]
+            metrics = item["rounds"][0]["turn"]["metrics"]
+            self.assertEqual(result["results"][0]["reason"], "pool_unavailable")
+            [attempt] = metrics["authorized_attempt_ids"]
+            self.assertEqual(metrics["started_attempt_ids"], [attempt] if confirmed else [])
+            self.assertEqual(metrics["unknown_attempt_ids"], [] if confirmed else [attempt])
+            with patch.object(self.runtime.runner, "run_turn") as runner:
+                retry = self._local_bbx(self.runtime, "run", str(self.repo), rid, "s1",
+                                        "--expect-round", "1", expected_code=1)
+                runner.assert_not_called()
+            self.assertEqual(retry["reason"], "budget_rejected")
+
+    def test_interrupted_retry_persists_both_authorizations_before_return(self):
+        work = self.branch(2)
+        evidence = []
+
+        def interrupt(req):
+            first = req.budget.attempt_id
+            req.confirm_start(first)
+            second = req.reserve_attempt(first)
+            run = self.runtime.occ.status(self.repo, "interrupted")["run"]
+            saved = WorkerBudget(req.repo, run["instance_id"], "interrupted", "s1")
+            evidence.append((saved.states, {first: "started", second: "authorized"}))
+            raise ConnectionResetError("no final turn report")
+
+        with patch.object(self.runtime.runner, "run_turn", side_effect=interrupt):
+            result = self._local_bbx(self.runtime, *work, "--run-id", "interrupted", "--intent", "test",
+                                     expected_code=1)
+        self.assertEqual(result["results"][0]["reason"], "TURN_INTERRUPTED")
+        [(saved, expected)] = evidence
+        self.assertEqual(saved, expected)
+        with patch.object(self.runtime.runner, "run_turn") as runner:
+            retry = self._local_bbx(self.runtime, "run", str(self.repo), "interrupted", "s1",
+                                    "--expect-round", "1", expected_code=1)
+            runner.assert_not_called()
+        self.assertEqual(retry["reason"], "budget_rejected")
+
+    def test_branch_slot_shared_across_cli_processes_and_released(self):
+        work = self.branch(1)
+        run_turn = self.runtime.runner.run_turn
+        peers = []
+
+        def competing_dispatch(req):
+            child = subprocess.run(
+                [sys.executable, "-B", "-m", "assembly.bbx_cli", *work, "--intent", "NO_COMMITS",
+                 "--run-id", "peer"], capture_output=True, text=True, timeout=8,
+            )
+            peers.append(child)
+            return run_turn(req)
+
+        with patch.object(self.runtime.runner, "run_turn", side_effect=competing_dispatch):
+            result = self._local_bbx(self.runtime, *work, "--intent", "NO_COMMITS", expected_code=1)
+        self.assertEqual(result["results"][0]["reason"], "NO_COMMITS", result)
+        [peer] = peers
+        self.assertEqual(peer.returncode, 1, peer.stderr)
+        self.assertEqual(json.loads(peer.stdout)["results"][0]["reason"], "budget_rejected")
+        self.assertEqual(sum(r["action"] == "turn_preflight" for r in ledger_rows(self.log_dir)), 1)
+        retry = self._local_bbx(self.runtime, "run", str(self.repo), "peer", "s1",
+                                "--expect-round", "1", expected_code=1)
+        self.assertEqual(retry["reason"], "NO_COMMITS", retry)
 
     def test_retry_starts(self):
         for limit in (1, 2):

@@ -206,6 +206,7 @@ class TurnRequest:
     # Each request (including resume) carries its first reservation. A started retry
     # requires the durable owner to exchange the previous ID for a fresh reservation.
     reserve_attempt: Optional[Callable[[str], str]] = None
+    confirm_start: Optional[Callable[[str], None]] = None
 
 
 @dataclass(frozen=True)
@@ -225,6 +226,8 @@ class TurnResult:
     metrics: Mapping[str, Any] = field(default_factory=dict)
     preflight_event_id: Optional[str] = None
     started_attempt_ids: Tuple[str, ...] = ()
+    # Missing final evidence keeps the last authorization charged.
+    start_unknown: bool = False
 
 
 @dataclass(frozen=True)

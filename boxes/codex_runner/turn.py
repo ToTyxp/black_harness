@@ -66,12 +66,15 @@ class Turn:
         tier_candidates: tuple[str, ...] = DEFAULT_SERVICE_TIER_PREFERENCE,
         model_key: str = "",
         reserve_attempt: Callable[[str], Awaitable[str | None]] | None = None,
+        confirm_start: Callable[[str], Awaitable[None]] | None = None,
         record_unsupported_tier: Callable[[str, str], None] | None = None,
     ) -> None:
         self.rpc = rpc
         self.request = request
         self.budget = BudgetEnvelope(**request["budget"]) if request.get("budget") is not None else None
         self.reserve_attempt = reserve_attempt
+        self.confirm_start = confirm_start
+        self.start_unknown = False
         self.attempt_id = self.budget.attempt_id if self.budget else None
         self.started_attempt_ids: list[str] = []
         self.previous_turns: set[tuple[str, str]] = set()
@@ -169,12 +172,20 @@ class Turn:
         self.start_call = asyncio.create_task(
             self.rpc.call("turn/start", params, timeout=None)
         )
-        response = await asyncio.shield(self.start_call)
+        self.start_unknown = self.budget is not None
+        try:
+            response = await asyncio.shield(self.start_call)
+        except RpcRejected:
+            self.start_unknown = False
+            raise
         self.turn_id = turn_id(response)
         if self.turn_id is None:
             raise RpcError("Codex app-server returned an invalid turn ID")
         if self.budget:
             self.started_attempt_ids.append(self.attempt_id)
+            self.start_unknown = False
+            if self.confirm_start:
+                await self.confirm_start(self.attempt_id)
             self._check_settings(response)
             if isinstance(response.get("turn"), dict):
                 self._check_settings(response["turn"])
@@ -194,6 +205,7 @@ class Turn:
         return {
             "status": status, "reason": reason, "detail": detail, "session_id": self.sid,
             "started_attempt_ids": self.started_attempt_ids,
+            "start_unknown": self.start_unknown,
             "final": self.final, "metrics": self.usage.snapshot(),
         }
 

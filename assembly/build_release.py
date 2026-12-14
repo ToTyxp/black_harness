@@ -228,7 +228,7 @@ def build_release_snapshot(
                 defaults = src_root / "assembly" / "_defaults.py"
                 if defaults.is_file():
                     shutil.copyfile(defaults, rt_dir / "assembly" / defaults.name)
-                for name in ("confirmation.py", "codex_project.py", "codex_hook.py"):
+                for name in ("confirmation.py", "codex_project.py", "codex_hook.py", "_worker_budget.py"):
                     source = src_root / "assembly" / name
                     if source.is_file():
                         shutil.copyfile(source, rt_dir / "assembly" / name)

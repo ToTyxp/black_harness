@@ -62,6 +62,9 @@ class TurnConnection:
         except (OSError, ValueError):
             return approval_payload(method, params), False
 
+    async def confirm_start(self, attempt_id: str) -> None:
+        await self.send({"started_attempt_id": attempt_id})
+
     async def reserve_attempt(self, previous: str) -> str | None:
         result, _ = await self._ask({"reserve_attempt": previous})
         return result.get("attempt_id")
@@ -153,13 +156,13 @@ class Pool(PoolCatalog):
 
     async def run_turn(self, request: dict, connection: TurnConnection) -> None:
         if self.stopping or request.get("identity") != self.identity:
-            await connection.send({"status": 75, "reason": "pool_draining"})
+            await connection.send({"status": 75, "reason": "pool_draining", "start_unknown": False})
             return
         turn_request = request["turn"]
         effective_model = turn_request.get("model") or self.default_model or self.catalog_default_model
         await self._ensure_model_catalog(effective_model=effective_model)
         if self.stopping:
-            await connection.send({"status": 75, "reason": "pool_draining"})
+            await connection.send({"status": 75, "reason": "pool_draining", "start_unknown": False})
             return
         effective_model = turn_request.get("model") or self.default_model or self.catalog_default_model
         tier_candidates = resolve_service_tier_candidates(
@@ -176,6 +179,7 @@ class Pool(PoolCatalog):
             self.default_effort,
             tier_candidates=tier_candidates,
             reserve_attempt=connection.reserve_attempt,
+            confirm_start=connection.confirm_start,
             model_key=effective_model or "",
             record_unsupported_tier=self._record_unsupported_tier,
         )
@@ -204,6 +208,8 @@ class Pool(PoolCatalog):
                 self.last_turn_finished = time.monotonic()
                 self.changed.set()
         if result is not None:
+            if turn.attempt_id in turn.started_attempt_ids:
+                result["start_unknown"] = False
             # Timeout salvage can inspect the worktree as soon as the client receives the result.
             if result["status"] in (75, 124):
                 result["can_retry_salvage"] = stopped
