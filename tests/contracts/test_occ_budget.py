@@ -6,6 +6,7 @@ from threading import Event
 from time import time
 
 from boxes.worktree_occ import WorktreeOccEngine
+from contracts.model_policy import resolve_role_turn_policy
 from contracts.runner_contract import TurnResult
 from contracts.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import OccTestBase, command, complete
@@ -13,6 +14,16 @@ from vocab import BbxError
 
 
 class OccBudgetExam(OccTestBase):
+    def test_budget_preflight_validates_explicit_worker_overrides(self):
+        cap = resolve_role_turn_policy("worker").allowed_efforts[0]
+        contract = BranchContract(max_effort=cap)
+        WorktreeOccEngine.check_budget(contract, None, None, 1)
+        WorktreeOccEngine.check_budget(contract, None, cap.upper(), 1)
+        for model, effort in (("", None), (None, ""), (None, "invalid")):
+            with self.subTest(model=model, effort=effort), self.assertRaises(BbxError) as caught:
+                WorktreeOccEngine.check_budget(contract, model, effort, 1)
+            self.assertEqual(caught.exception.code, "BUDGET_REJECTED")
+
     def test_existing_run_cannot_dispatch_under_a_replaced_budget(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         engine.branch_configure(self.repo, "delivery", BranchContract(max_attempts=2))
@@ -40,6 +51,7 @@ class OccBudgetExam(OccTestBase):
         engine = WorktreeOccEngine(worker)
         engine.branch_configure(self.repo, "delivery", contract)
         run = self.init(engine, "one")
+        engine.update_spec(self.repo, "batch", "one", patch={"effort": contract.max_effort})
         self.assertEqual(engine.active_branch(self.repo, "delivery").contract, contract)
         for key, value in asdict(contract).items():
             if key != "protect":
@@ -98,11 +110,12 @@ class OccBudgetExam(OccTestBase):
             return complete(request)
 
         engine = WorktreeOccEngine(worker)
-        engine.branch_configure(self.repo, "delivery", BranchContract(max_attempts=2, max_effort="medium"))
+        cap = resolve_role_turn_policy("worker").effort
+        engine.branch_configure(self.repo, "delivery", BranchContract(max_attempts=2, max_effort=cap))
         self.init(engine, "retry")
         result = engine.run_slice(self.repo, "batch", "retry", max_attempts=2)
         self.assertTrue(result["auto_healed"], result)
-        self.assertEqual([request.effort for request in calls], ["medium", "medium"])
+        self.assertEqual([request.effort for request in calls], [cap, cap])
         self.assertEqual(len({request.budget.attempt_id for request in calls}), 2)
         staged = engine.reverify_slice(self.repo, "batch", "retry", auto_stage=True)
         self.assertEqual(staged["staged_oid"], result["pinned_oid"])

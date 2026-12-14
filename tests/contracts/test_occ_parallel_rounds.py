@@ -10,7 +10,8 @@ from unittest.mock import patch
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
 from boxes.worktree_occ._rounds import WORKER_HARNESS_INSTRUCTIONS
-from contracts.runner_contract import DEFAULT_WORKER_EFFORT, TurnResult
+from contracts.model_policy import resolve_role_turn_policy
+from contracts.runner_contract import TurnResult
 from contracts.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, command, complete, parsed_prompt
 
@@ -28,7 +29,8 @@ class OccParallelRoundsExam(OccTestBase):
             if sid == "one":
                 self.assertEqual((request.model, request.effort), ("custom-worker-model", "high"))
             else:
-                self.assertEqual((request.model, request.effort), (None, DEFAULT_WORKER_EFFORT))
+                defaults = resolve_role_turn_policy("worker")
+                self.assertEqual((request.model, request.effort), (defaults.model, defaults.effort))
             self.assertEqual(payload["context_refs"], ["base.txt"])
             barrier.wait()
             self.edit(request)

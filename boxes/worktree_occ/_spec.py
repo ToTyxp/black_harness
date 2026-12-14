@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import asdict
 
-from contracts.runner_contract import validate_worker_effort
+from contracts.model_policy import validate_role_effort
 from contracts.worktree_contract import SLICE_SPEC_FIELDS, SliceScope, SliceSpec
 from vocab import BbxError, parse_slice_id
 
@@ -36,7 +36,7 @@ def spec(raw):
                 raise ValueError(f"{key} must be a string")
             if value or key in ("intent", "verify_cmd"):
                 normalized[key] = value.strip()
-        if effort := validate_worker_effort(raw.get("effort")):
+        if effort := validate_role_effort("worker", raw.get("effort")):
             normalized["effort"] = effort
         for key in ("agy_session_dir", "plan", "prior_review"):
             value = raw.get(key)

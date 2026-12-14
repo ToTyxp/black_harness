@@ -5,7 +5,8 @@ from dataclasses import asdict, replace
 from math import isfinite
 from time import monotonic, time
 
-from contracts.runner_contract import AUTO_ESCALATE_MAX_EFFORT, WORKER_REASONING_EFFORTS, BudgetEnvelope, TurnResult
+from contracts.model_policy import AUTO_ESCALATE_MAX_EFFORT, WORKER_REASONING_EFFORTS, resolve_role_turn_policy
+from contracts.runner_contract import BudgetEnvelope, TurnResult
 from contracts.worktree_contract import AUTO_HEALABLE_REASONS, BranchContract, WorkerBudgetPort, WorkerEvents
 from vocab import BbxError
 
@@ -13,9 +14,7 @@ from ._state import file_lock
 
 
 def validate(contract):
-    model = contract.frozen_model
-    if model is not None and (not isinstance(model, str) or not model.strip() or model.strip() != model):
-        raise ValueError("Invalid frozen_model")
+    resolve_role_turn_policy("worker", model=contract.frozen_model)
     if contract.max_effort is not None and contract.max_effort not in WORKER_REASONING_EFFORTS:
         raise ValueError("Invalid max_effort")
     for limit in (contract.max_attempts, contract.max_parallel):
@@ -28,11 +27,16 @@ def validate(contract):
 
 
 def check_budget(contract: BranchContract, model: str | None, effort: str | None, attempts: int) -> None:
-    levels = WORKER_REASONING_EFFORTS
+    try:
+        policy = resolve_role_turn_policy("worker", model=model, effort=effort)
+    except ValueError as exc:
+        raise BbxError("budget", "BUDGET_REJECTED", str(exc), exit_code=2) from exc
+    # Only an explicit effort is known before loading the slice specification.
+    levels = policy.allowed_efforts
     if (attempts < 1 or (contract.max_attempts is not None and attempts > contract.max_attempts)
             or (contract.deadline_ts is not None and time() >= contract.deadline_ts)
             or (model and contract.frozen_model and model != contract.frozen_model)
-            or (effort and contract.max_effort and levels.index(effort) > levels.index(contract.max_effort))):
+            or (effort and contract.max_effort and levels.index(policy.effort) > levels.index(contract.max_effort))):
         raise BbxError("budget", "BUDGET_REJECTED", exit_code=2)
 
 

@@ -10,9 +10,8 @@ from unittest.mock import patch
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _jj_backend, _delivery, _git
 from boxes.worktree_occ.hooks.rules import check_path
-from contracts.runner_contract import (
-    AUTO_ESCALATE_MAX_EFFORT, DEFAULT_WORKER_EFFORT, WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult,
-)
+from contracts.model_policy import DEFAULT_TURN_TIMEOUT_SEC, escalate_role_effort, resolve_role_turn_policy
+from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
 from contracts.worktree_contract import WORK_VERIFY_PASS_TAIL_CHARS
 from tests.contracts._occ_test_base import OccTestBase, complete, parsed_prompt
 from vocab import BbxError
@@ -225,15 +224,15 @@ class WorktreeOccExam(OccTestBase):
         engine = WorktreeOccEngine(worker)
         run = self.init(engine, "heal")
         self.assertNotIn("effort", run["manifest"]["heal"])
-        self.assertNotIn("effort", engine.update_spec(self.repo, "batch", "heal", patch={"effort": ""})["spec"])
-        for bad in ("invalid", "xhigh", "max"):
+        self.assertNotIn("effort", engine.update_spec(self.repo, "batch", "heal", patch={"effort": None})["spec"])
+        for bad in ("", "invalid", "xhigh", "max"):
             with self.subTest(bad=bad), self.assertRaises(BbxError):
                 engine.update_spec(self.repo, "batch", "heal", patch={"effort": bad})
         engine.update_spec(self.repo, "batch", "heal", patch={"effort": "low"})
         result = engine.run_slice(self.repo, "batch", "heal", max_attempts=2)
         self.assertTrue(result["ok"], result)
         self.assertTrue(result["auto_healed"])
-        self.assertEqual([call.effort for call in calls], ["low", AUTO_ESCALATE_MAX_EFFORT])
+        self.assertEqual([call.effort for call in calls], ["low", escalate_role_effort("worker", "medium")])
         self.assertEqual(calls[1].session_id, "session-1")
         findings = json.loads(parsed_prompt(calls[1])["findings"])
         self.assertEqual((findings["reason"], findings["round_id"]), ("DELIVERABLES_MISSING", "r1"))
@@ -246,6 +245,8 @@ class WorktreeOccExam(OccTestBase):
         self.assertIsNone(calls[3].session_id)
 
     def test_worker_effort_defaults_to_contract_and_caps_auto_escalation(self):
+        defaults = resolve_role_turn_policy("worker")
+        cap = defaults.allowed_efforts[-1]
         calls = []
 
         def worker(request):
@@ -254,7 +255,7 @@ class WorktreeOccExam(OccTestBase):
             if len(calls) == 1:
                 self.edit(request)
                 (wt / "scratch").touch()
-                return TurnResult(True, 0, session_id="s-cap", worker_state="completed", metrics={"effort": "xhigh"})
+                return TurnResult(True, 0, session_id="s-cap", worker_state="completed", metrics={"effort": cap})
             (wt / "scratch").unlink()
             return complete(request, session_id=request.session_id, metrics={"effort": request.effort})
 
@@ -263,11 +264,33 @@ class WorktreeOccExam(OccTestBase):
         result = engine.run_slice(self.repo, "batch", "cap", max_attempts=2)
         self.assertTrue(result["ok"], result)
         self.assertTrue(result["auto_healed"])
-        self.assertEqual([call.effort for call in calls], [DEFAULT_WORKER_EFFORT, AUTO_ESCALATE_MAX_EFFORT])
+        self.assertEqual([call.effort for call in calls], [defaults.effort, cap])
+        for call in calls:
+            self.assertEqual(call.model, defaults.model)
+            self.assertEqual(call.budget.frozen_model, defaults.model)
+            self.assertEqual(call.timeout_sec, DEFAULT_TURN_TIMEOUT_SEC)
         for bad in ("xhigh", "max"):
             with self.subTest(bad=bad), self.assertRaises(BbxError) as caught:
                 engine.run_slice(self.repo, "batch", "cap", effort=bad)
             self.assertEqual((caught.exception.phase, caught.exception.code), ("run", "INVALID_EFFORT"))
+
+    def test_invalid_worker_policy_never_dispatches_a_fallback(self):
+        calls = []
+
+        def worker(request):
+            calls.append(request)
+            return TurnResult(False, 75, reason="NO_COMMITS", metrics={"effort": "invalid"})
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "invalid")
+        with self.assertRaises(BbxError) as caught:
+            engine.run_slice(self.repo, "batch", "invalid", model="")
+        self.assertEqual(caught.exception.code, "INVALID_MODEL")
+        self.assertFalse(calls)
+        with self.assertRaises(BbxError) as caught:
+            engine.run_slice(self.repo, "batch", "invalid", max_attempts=2)
+        self.assertEqual(caught.exception.code, "INVALID_EFFORT")
+        self.assertEqual(len(calls), 1)
 
     def test_legacy_persisted_xhigh_spec_fails_cleanly_before_start_and_allows_reverify(self):
         def worker(request):
@@ -296,7 +319,7 @@ class WorktreeOccExam(OccTestBase):
         self.assertTrue(reverified["ok"], reverified)
 
         # After clearing/updating effort, normal slice execution continues cleanly.
-        engine.update_spec(self.repo, "batch", "legacy", patch={"effort": ""})
+        engine.update_spec(self.repo, "batch", "legacy", patch={"effort": None})
         resumed = engine.run_slice(self.repo, "batch", "legacy", findings="Recheck", auto_stage=True)
         self.assertTrue(resumed["ok"], resumed)
         self.assertTrue(resumed["staged"])

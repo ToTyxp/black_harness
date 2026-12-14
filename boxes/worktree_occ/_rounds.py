@@ -4,10 +4,8 @@ from dataclasses import asdict, dataclass, replace
 import json
 from pathlib import Path
 
-from contracts.runner_contract import (
-    WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult,
-    escalate_effort, resolve_worker_effort, validate_worker_effort,
-)
+from contracts.model_policy import DEFAULT_TURN_TIMEOUT_SEC, escalate_role_effort, resolve_role_turn_policy
+from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
 from contracts.worktree_contract import AUTO_HEALABLE_REASONS
 from vocab import BbxError
 
@@ -34,6 +32,15 @@ class RoundRequest:
     fresh_session: bool = False
     rebase_target: bool = False
     work_retry: bool = False
+
+
+def _worker_policy(request, run, item):
+    model = request.model if request.model is not None else run["branch_contract"]["frozen_model"]
+    try:
+        return resolve_role_turn_policy("worker", model=model, effort=request.effort,
+                                        spec_effort=item["spec"].get("effort"))
+    except ValueError as exc:
+        raise BbxError("run", "INVALID_EFFORT", str(exc)) from exc
 
 
 def _check_expected_round(item, expect_round):
@@ -192,13 +199,13 @@ class SliceRounds:
             if work_findings is not None:
                 attempt["findings"] = work_findings
             if not reverify:
-                effective = resolve_worker_effort(request.effort, item["spec"].get("effort"))
+                policy = _worker_policy(request, run, item)
                 with state.policy_lock():
                     snapshot = _delivery._check_instance(state, run["target_ref"], run["instance_id"])
-                    budget = _budget.envelope(run, item, request.model, effective, request.max_attempts,
+                    budget = _budget.envelope(run, item, policy.model, policy.effort, request.max_attempts,
                                               snapshot.contract)
                 _budget.prepare(item, attempt, budget)
-                attempt["effort"] = effective
+                attempt["effort"] = policy.effort
             item["rounds"].append(attempt)
             state.save_run(run)
         return run, item, attempt
@@ -323,21 +330,21 @@ class SliceRounds:
 
     def run(self, request: RoundRequest):
         repo, state, run_id, sid = request.repo, request.state, request.run_id, request.sid
-        effort, max_attempts = request.effort, request.max_attempts
+        max_attempts = request.max_attempts
         continuation, reverify, auto_stage = request.continuation, request.reverify, request.auto_stage
         note, findings, expect_round = request.note, request.findings, request.expect_round
         rebase_target = request.rebase_target
         if type(max_attempts) is not int or max_attempts < 1:
             raise BbxError("run", "INVALID_MAX_ATTEMPTS", "Expected a positive integer")
-        explicit_effort = None
-        if not reverify:
+        if not reverify and request.model is not None:
             try:
-                explicit_effort = validate_worker_effort(effort)
+                resolve_role_turn_policy("worker", model=request.model)
             except ValueError as exc:
-                raise BbxError("run", "INVALID_EFFORT", str(exc)) from exc
+                raise BbxError("run", "INVALID_MODEL", str(exc)) from exc
         with state.slice_lock(run_id, sid):
             with state.run_lock(run_id):
-                item = item_for(state.run(run_id), sid)
+                run = state.run(run_id)
+                item = item_for(run, sid)
                 if reverify and auto_stage and (pending := item.get("pending_stage")) and not item.get("staged_oid"):
                     attempt = latest(item)
                     if expect_round is not None:
@@ -347,10 +354,7 @@ class SliceRounds:
                     staged = self._stage(repo, state, run_id, sid)
                     return {**attempt, **staged, "resumed_pending_stage": True}
                 if not reverify:
-                    try:
-                        resolve_worker_effort(explicit_effort, item["spec"].get("effort"))
-                    except ValueError as exc:
-                        raise BbxError("run", "INVALID_EFFORT", str(exc)) from exc
+                    _worker_policy(request, run, item)
             if rebase_target:
                 rebase_note = self._rebase(repo, state, run_id, sid, expect_round, continuation)
                 note = "\n".join(filter(None, (note, rebase_note)))
@@ -368,8 +372,13 @@ class SliceRounds:
             remaining = result["budget"]["max_attempts"] - _budget.charged(result) if can_retry else 0
             if remaining > 0 and not result["ok"] and healable:
                 first = result
-                raised = escalate_effort(first["turn"]["metrics"].get("effort") or first["effort"],
-                                         max_effort=first["budget"]["max_effort"])
+                effective = first["turn"]["metrics"].get("effort")
+                if effective is None:
+                    effective = first["effort"]
+                try:
+                    raised = escalate_role_effort("worker", effective, max_effort=first["budget"]["max_effort"])
+                except ValueError as exc:
+                    raise BbxError("run", "INVALID_EFFORT", str(exc)) from exc
                 retry = replace(request, max_attempts=remaining, expect_round=len(item["rounds"]),
                                 continuation=timed_out, fresh_session=request.fresh_session and not timed_out,
                                 effort=raised, work_retry=False)
@@ -390,7 +399,7 @@ class SliceRounds:
                 cwd=str(wt), repo=str(repo), prompt=_prompt(run, item, attempt, attempt["note"], attempt["findings"]),
                 sandbox="worktree", model=budget.frozen_model, effort=attempt["effort"],
                 instructions=WORKER_HARNESS_INSTRUCTIONS, output_schema=WORKER_RECEIPT_SCHEMA,
-                session_id=attempt["session_id"], budget=budget,
+                session_id=attempt["session_id"], budget=budget, timeout_sec=DEFAULT_TURN_TIMEOUT_SEC,
                 reserve_attempt=quota.reserve_attempt, confirm_start=quota.confirm_start,
             )
             with _budget.slot(state, run):
