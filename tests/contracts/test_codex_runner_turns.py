@@ -3,14 +3,69 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Event
+import json
 import unittest
+from unittest.mock import Mock
 
+from boxes.codex_runner.runner import _result
+from contracts.runner_contract import BudgetEnvelope, DeliverableItem, WORKER_RECEIPT_SCHEMA
 from contracts.guard_contract import RpcApprovalDecision
 from tests.contracts._codex_runner_test_base import APPROVALS, LiveRunnerTestBase
 
 
 class RunnerTurnTests(LiveRunnerTestBase):
     subprocess_app_server = False
+
+    def test_worker_deliverables(self) -> None:
+        req = replace(self.request, sandbox="worktree", output_schema=WORKER_RECEIPT_SCHEMA)
+        result = self.runner.run_turn(req)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.deliverables, (DeliverableItem("new", "rename", "old"),))
+
+        def receipt(state, **fields):
+            raw = json.dumps(dict(state=state, summary="", assumptions=[], **fields))
+            return _result(req, {"status": 0, "final": raw})
+
+        self.assertEqual(receipt("completed").reason, "DELIVERABLES_MISSING")
+        for invalid in ([], None, [{"path": "../x", "op": "add"}], [{"path": "x", "op": "rename"}]):
+            self.assertEqual(receipt("completed", deliverables=invalid).reason, "receipt_invalid")
+        blocked = receipt("blocked", deliverables=[])
+        self.assertTrue(blocked.ok)
+        self.assertEqual(blocked.deliverables, ())
+
+    def test_budget_blocks_drift_and_overrides_before_start(self) -> None:
+        budget = BudgetEnvelope(frozen_model="fixed", max_effort="medium", attempt_id="first")
+        req = replace(self.request, sandbox="worktree", model="fixed", budget=budget)
+        for invalid in (replace(req, model="other"), replace(req, effort="high"),
+                        replace(req, budget=replace(budget, deadline_ts=1)),
+                        replace(req, model="drifting-model", budget=replace(budget, frozen_model="drifting-model"))):
+            result = self.runner.run_turn(invalid)
+            self.assertEqual((result.reason, result.started_attempt_ids), ("budget_rejected", ()), result)
+        self.assertFalse(self.log("turn/start"))
+        result = self.runner.run_turn(replace(req, prompt="Update thread settings"))
+        self.assertEqual((result.reason, result.started_attempt_ids), ("budget_rejected", ("first",)))
+
+    def test_budget_counts_started_turns_only(self) -> None:
+        for model, prompt, limit, grant, starts, ids in (
+            ("refused", "Reject turn start ultrafast", 1, None, 2, ("a",)),
+            ("limited", "Fail completed ultrafast", 1, None, 1, ("a",)),
+            ("retry", "Fail completed ultrafast", 2, "b", 2, ("a", "b")),
+            ("duplicate", "Fail completed ultrafast", 2, "a", 1, ("a",)),
+            ("denied", "Fail completed ultrafast", 2, OSError("reservation failed"), 1, ("a",)),
+        ):
+            with self.subTest(model=model):
+                reserve = Mock(side_effect=grant) if isinstance(grant, Exception) else Mock(return_value=grant)
+                budget = BudgetEnvelope(frozen_model=model, max_attempts=limit, attempt_id="a")
+                result = self.runner.run_turn(replace(
+                    self.request, sandbox="worktree", model=model, prompt=prompt, budget=budget, reserve_attempt=reserve,
+                ))
+                self.assertEqual(result.started_attempt_ids, ids, result)
+                self.assertEqual(result.reason, "" if starts == 2 else "budget_rejected")
+                self.assertEqual(len([e for e in self.log("turn/start") if e.get("model") == model]), starts)
+                if limit == 2:
+                    reserve.assert_called_once_with("a")
+                else:
+                    reserve.assert_not_called()
 
     def test_thread_settings_update_overrides_resolved_model_and_tier(self) -> None:
         result = self.runner.run_turn(replace(

@@ -6,6 +6,7 @@ from threading import Event
 import unittest
 
 from contracts.guard_contract import RpcApprovalDecision
+from contracts.runner_contract import BudgetEnvelope
 from tests.contracts._codex_runner_test_base import LiveRunnerTestBase
 
 
@@ -21,7 +22,11 @@ class RunnerDeadlineTests(LiveRunnerTestBase):
         )
         for cwd, prompt, timeout in cases:
             with self.subTest(cwd=cwd, prompt=prompt):
-                result = self.runner.run_turn(replace(self.request, cwd=str(cwd), prompt=prompt, timeout_sec=timeout))
+                result = self.runner.run_turn(replace(
+                    self.request, cwd=str(cwd), prompt=prompt, timeout_sec=timeout, sandbox="worktree",
+                    budget=BudgetEnvelope(frozen_model="fixed", attempt_id=prompt),
+                ))
+                self.assertEqual(result.started_attempt_ids, () if cwd.name == "stall-open" else (prompt,))
                 self.assertEqual((result.ok, result.exit_code, result.reason), (False, 124, "turn_timeout"))
                 self.assertGreaterEqual(result.metrics["elapsed_sec"], timeout)
                 self.wait_idle()

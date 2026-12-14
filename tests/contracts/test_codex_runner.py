@@ -339,7 +339,8 @@ class SalvageFakeCodex(FakeCodex):
             assert head == prompt["expected_head_sha"]
             (self.cwd / "src/scratch.txt").unlink()
             subprocess.run(["git", "-C", str(self.cwd), "restore", "--", "src/worker.txt"], check=True)
-            receipt = {"state": "completed", "summary": "Cleaned the worktree", "assumptions": []}
+            receipt = {"state": "completed", "summary": "Cleaned the worktree", "assumptions": [],
+                       "deliverables": [{"path": "src/worker.txt", "op": "add"}]}
             turn.update(status="completed", items=[{"type": "agentMessage", "text": json.dumps(receipt)}])
             self.notice("turn/completed", threadId="worker-session", turn=turn)
 

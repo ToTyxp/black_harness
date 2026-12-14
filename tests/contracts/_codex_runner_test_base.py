@@ -99,6 +99,8 @@ class ContractFakeCodex(FakeCodex):
         result_payload = {"thread": {"id": sid, "cwd": params["cwd"]}}
         if params.get("model"):
             result_payload["model"] = params["model"]
+        if params.get("model") == "drifting-model":
+            result_payload["model"] = "other"
         if params.get("model") == "silent-drop-ultrafast" and params.get("serviceTier") == "ultrafast":
             result_payload["serviceTier"] = None
         elif tier_reply:
@@ -186,7 +188,7 @@ class ContractFakeCodex(FakeCodex):
             selected = APPROVALS[:1]
         for approval in selected:
             key = f"approval-{next(self.ids)}"
-            self.pending[key] = (sid, turn, approval, prompt, "outputSchema" in params)
+            self.pending[key] = (sid, turn, approval, prompt, params.get("outputSchema"))
             self.send(id=key, method=approval, params={"threadId": sid, "turnId": turn,
                  "command": "pwd", "permissions": {"network": {"enabled": True}}})
         if prompt == "Close during approval":
@@ -203,7 +205,10 @@ class ContractFakeCodex(FakeCodex):
             entry[1] == turn for entry in self.pending.values()
         ):
             if structured:
-                text = json.dumps({"state": "completed", "summary": prompt, "assumptions": ["from Codex"]})
+                receipt = {"state": "completed", "summary": prompt, "assumptions": ["from Codex"]}
+                if "deliverables" in structured["required"]:
+                    receipt["deliverables"] = [{"path": "new", "op": "rename", "from_path": "old"}]
+                text = json.dumps(receipt)
             else:
                 text = prompt
             if prompt == "invalid JSON":

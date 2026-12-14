@@ -57,14 +57,22 @@ class TurnConnection:
             pass
 
     async def approve(self, method: str, params: dict) -> tuple[dict, bool]:
+        try:
+            return await self._ask({"method": method, "params": params})
+        except (OSError, ValueError):
+            return approval_payload(method, params), False
+
+    async def reserve_attempt(self, previous: str) -> str | None:
+        result, _ = await self._ask({"reserve_attempt": previous})
+        return result.get("attempt_id")
+
+    async def _ask(self, message: dict) -> tuple[dict, bool]:
         request_id = next(self.ids)
         future = asyncio.get_running_loop().create_future()
         self.waiting[request_id] = future
         try:
-            await self.send({"approval_id": request_id, "method": method, "params": params})
+            await self.send({"approval_id": request_id, **message})
             return await future
-        except (OSError, ValueError):
-            return approval_payload(method, params), False
         finally:
             self.waiting.pop(request_id, None)
 
@@ -167,6 +175,7 @@ class Pool(PoolCatalog):
             self._stop_app,
             self.default_effort,
             tier_candidates=tier_candidates,
+            reserve_attempt=connection.reserve_attempt,
             model_key=effective_model or "",
             record_unsupported_tier=self._record_unsupported_tier,
         )

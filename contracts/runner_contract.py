@@ -162,16 +162,21 @@ def parse_deliverables(raw: Any, *, allow_empty: bool = False) -> Tuple[Delivera
 WORKER_RECEIPT_SCHEMA: Mapping[str, Any] = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["state", "summary", "assumptions"],
+    "required": ["state", "summary", "assumptions", "deliverables"],
     "properties": {
         "state": {
             "type": "string",
             "enum": ["completed", "blocked", "failed"],
-            "description": "completed after committing clean changes passing focused checks; blocked if an external dependency or environment limit prevents verification; failed otherwise.",
+            "description": "completed after listing changes passing focused checks; blocked if an external dependency or environment limit prevents verification; failed otherwise.",
         },
         "summary": {
             "type": "string",
-            "description": "Concise summary of committed SHA, changed files, focused checks run (host executes authoritative verify_cmd), or blocking error.",
+            "description": "Concise summary of changed files, focused checks run (host executes authoritative verify_cmd), or blocking error.",
+        },
+        "deliverables": {
+            "type": "array",
+            "description": "Exact file changes. Required and non-empty for completed. Empty blocked creates no candidate.",
+            "items": DELIVERABLE_ITEM_SCHEMA,
         },
         "assumptions": {
             "type": "array",
@@ -198,6 +203,9 @@ class TurnRequest:
     cancel_check: Optional[CancelCheck] = None
     service_tier: Optional[str] = None
     budget: Optional[BudgetEnvelope] = None
+    # Each request (including resume) carries its first reservation. A started retry
+    # requires the durable owner to exchange the previous ID for a fresh reservation.
+    reserve_attempt: Optional[Callable[[str], str]] = None
 
 
 @dataclass(frozen=True)
@@ -216,6 +224,7 @@ class TurnResult:
     can_retry_salvage: bool = False
     metrics: Mapping[str, Any] = field(default_factory=dict)
     preflight_event_id: Optional[str] = None
+    started_attempt_ids: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

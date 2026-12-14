@@ -1,14 +1,15 @@
 """One routed app-server turn and its in-memory telemetry."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
+import math
 from pathlib import Path
 import time
 
 from contracts.runner_contract import (
     DEFAULT_SERVICE_TIER_PREFERENCE, DEFAULT_TURN_TIMEOUT_SEC, MAX_CONSECUTIVE_APPROVAL_DENIALS,
-    MAX_CONSECUTIVE_CMD_FAILURES,
+    MAX_CONSECUTIVE_CMD_FAILURES, BudgetEnvelope, WORKER_REASONING_EFFORTS,
 )
 
 from ._defaults import DETACH_TIMEOUT_SEC
@@ -49,6 +50,10 @@ def _thread_params(request: dict, service_tier: str | None = None) -> dict:
     return params
 
 
+class BudgetRejected(ValueError):
+    pass
+
+
 class Turn:
     def __init__(
         self,
@@ -60,10 +65,16 @@ class Turn:
         *,
         tier_candidates: tuple[str, ...] = DEFAULT_SERVICE_TIER_PREFERENCE,
         model_key: str = "",
+        reserve_attempt: Callable[[str], Awaitable[str | None]] | None = None,
         record_unsupported_tier: Callable[[str, str], None] | None = None,
     ) -> None:
         self.rpc = rpc
         self.request = request
+        self.budget = BudgetEnvelope(**request["budget"]) if request.get("budget") is not None else None
+        self.reserve_attempt = reserve_attempt
+        self.attempt_id = self.budget.attempt_id if self.budget else None
+        self.started_attempt_ids: list[str] = []
+        self.previous_turns: set[tuple[str, str]] = set()
         self.approve = approve
         self.stop_pool = stop_pool
         self.tier_candidates = tuple(tier_candidates)
@@ -108,20 +119,73 @@ class Turn:
             params["outputSchema"] = self.request["output_schema"]
         return params
 
+    def _check_effort(self, effort: str | None) -> None:
+        levels = WORKER_REASONING_EFFORTS
+        if self.budget and (effort not in levels or self.budget.max_effort not in levels
+                            or levels.index(effort) > levels.index(self.budget.max_effort)):
+            raise BudgetRejected("Reasoning effort outside frozen budget")
+
+    def _check_budget(self, params: dict) -> None:
+        budget = self.budget
+        if budget is None:
+            return
+        if any(type(limit) is not int or limit < 1 for limit in (budget.max_parallel, budget.max_attempts)):
+            raise BudgetRejected("Invalid budget limits")
+        if not isinstance(self.attempt_id, str) or not self.attempt_id.strip():
+            raise BudgetRejected("Missing attempt reservation")
+        if len(self.started_attempt_ids) >= budget.max_attempts:
+            raise BudgetRejected("Attempt limit reached")
+        deadline = budget.deadline_ts
+        if deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)
+                                     or time.time() >= deadline):
+            raise BudgetRejected("Invalid or expired budget deadline")
+        if budget.frozen_model is not None:
+            if (not isinstance(budget.frozen_model, str) or not budget.frozen_model.strip()
+                    or (self.request.get("model") or self.model_key or self.resolved_model) != budget.frozen_model
+                    or self.resolved_model != budget.frozen_model):
+                raise BudgetRejected("Requested or resolved model differs from frozen model")
+            params["model"] = budget.frozen_model
+        effort = params.get("effort") or self.usage.effort
+        self._check_effort(effort)
+        params["effort"] = effort
+
     async def _start_and_run_turn(self, service_tier: str | None, deadline: float) -> dict:
+        params = self._turn_start_params(service_tier)
+        self._check_budget(params)
+        if self.budget:
+            self.previous_turns = self.route.active | self.route.completed
+        if self.budget and self.attempt_id in self.started_attempt_ids:
+            if self.reserve_attempt is None:
+                raise BudgetRejected("No attempt allocator")
+            self.attempt_id = await self.reserve_attempt(self.attempt_id)
+            if self.attempt_id in self.started_attempt_ids:
+                raise BudgetRejected("Attempt reservation reused")
+            self._check_budget(params)
         if time.monotonic() >= deadline:
             raise TimeoutError
         self.usage.requested_tier = service_tier
         self.turn_id = None
         # A late start reply can still identify a turn that detach needs to interrupt.
         self.start_call = asyncio.create_task(
-            self.rpc.call("turn/start", self._turn_start_params(service_tier), timeout=None)
+            self.rpc.call("turn/start", params, timeout=None)
         )
         response = await asyncio.shield(self.start_call)
         self.turn_id = turn_id(response)
         if self.turn_id is None:
             raise RpcError("Codex app-server returned an invalid turn ID")
+        if self.budget:
+            self.started_attempt_ids.append(self.attempt_id)
+            self._check_settings(response)
+            if isinstance(response.get("turn"), dict):
+                self._check_settings(response["turn"])
         return await self.events(deadline)
+
+    def _record_observed_start(self) -> None:
+        # A started notification can precede a rejected, missing or late RPC reply.
+        if self.budget and self.start_call and self.attempt_id and self.attempt_id not in self.started_attempt_ids:
+            observed = (self.route.active | self.route.completed) - self.previous_turns
+            if any(sid == self.sid for sid, _ in observed):
+                self.started_attempt_ids.append(self.attempt_id)
 
     def snapshot(self) -> dict:
         return {"session_id": self.sid, "turn_id": self.turn_id, **self.usage.snapshot()}
@@ -129,6 +193,7 @@ class Turn:
     def result(self, status: int, reason: str = "", detail: str = "") -> dict:
         return {
             "status": status, "reason": reason, "detail": detail, "session_id": self.sid,
+            "started_attempt_ids": self.started_attempt_ids,
             "final": self.final, "metrics": self.usage.snapshot(),
         }
 
@@ -143,6 +208,8 @@ class Turn:
         try:
             async with asyncio.timeout(deadline - time.monotonic()):
                 return await self._run_with_tiers(deadline)
+        except BudgetRejected as exc:
+            return self.result(64, "budget_rejected", str(exc))
         except TimeoutError:
             return self.result(124, "turn_timeout")
         except OSError as exc:
@@ -175,13 +242,30 @@ class Turn:
                         return outcome
                     self.deltas.clear()
             except RpcRejected as exc:
+                self._record_observed_start()
+                if self.budget and self.route.active:
+                    raise
                 if not should_fallback_service_tier(str(exc), tier, remaining):
                     raise
             self._mark_tier_unsupported(tier)
             self.usage.resolved_tier = None
             candidates = remaining
 
+    def _check_settings(self, settings: dict) -> None:
+        if not self.budget:
+            return
+        expected = self.budget.frozen_model or self.request.get("model") or self.resolved_model
+        if "model" in settings and expected:
+            model = settings["model"]
+            if not isinstance(model, str) or model.strip() != expected:
+                raise BudgetRejected("Server model drift")
+        for key in ("reasoningEffort", "effort"):
+            effort = settings.get(key)
+            if effort is not None:
+                self._check_effort(effort)
+
     def _apply_thread_settings(self, settings: dict) -> None:
+        self._check_settings(settings)
         if isinstance(model := settings.get("model"), str) and model.strip():
             self.resolved_model = model.strip()
             self.usage.model = self.resolved_model
@@ -194,7 +278,6 @@ class Turn:
             method = "thread/resume"
             params.update(threadId=self.sid, excludeTurns=True)
         response = await self.rpc.call(method, params, timeout=None)
-        self._apply_thread_settings(response)
         thread = response["thread"]
         sid = thread["id"]
         if not isinstance(sid, str) or not sid or (self.sid and self.sid != sid):
@@ -204,6 +287,8 @@ class Turn:
         if self.rpc.routes.setdefault(sid, self.route) is not self.route:
             raise RpcError("Codex returned a session that is already running")
         self.sid = sid
+        self._apply_thread_settings(response)
+        self._check_settings(thread)
         return response
 
     async def events(self, deadline: float) -> dict:
@@ -233,9 +318,12 @@ class Turn:
                     return self.result(1, "turn_loop_breaker")
             elif matches and method == "thread/settings/updated":
                 self._apply_thread_settings(params)
+            elif matches and method == "turn/started" and isinstance(params.get("turn"), dict):
+                self._check_settings(params["turn"])
             elif matches and method == "turn/completed":
                 completed = params.get("turn")
                 if isinstance(completed, dict) and completed.get("id") == self.turn_id:
+                    self._check_settings(completed)
                     return self.complete(completed)
         raise RpcError("Codex app-server closed its stream")
 
@@ -348,6 +436,7 @@ class Turn:
                 start = None
             else:
                 break
+        self._record_observed_start()
         threads = [sid for sid, route in self.rpc.routes.items() if route is self.route]
         for sid in threads:
             del self.rpc.routes[sid]

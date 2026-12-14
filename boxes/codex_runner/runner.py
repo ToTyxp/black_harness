@@ -1,6 +1,7 @@
 """Client entry points for turn execution, health, and pool lifecycle."""
 
 from contextlib import suppress
+from dataclasses import asdict
 import fcntl
 import json
 import math
@@ -14,7 +15,7 @@ import time
 from contracts.guard_contract import RpcApprovalRequest
 from contracts.runner_contract import (
     ApprovalHandler, CancelCheck, PoolLiveSnapshot, ProbeSnapshot, SeatbeltDenyLookup, TurnRequest, TurnResult,
-    VALID_SERVICE_TIERS, WORKER_RECEIPT_SCHEMA, resolve_worker_effort,
+    VALID_SERVICE_TIERS, WORKER_RECEIPT_SCHEMA, parse_deliverables, resolve_worker_effort,
 )
 from vocab.errors import BbxError
 
@@ -112,7 +113,7 @@ class CodexRunner:
                 return TurnResult(False, 64, req.session_id, phase="preflight", reason="invalid_codex_request", detail=str(exc))
 
             self._ensure_pool(identity, proxy, req.cancel_check)
-            response = self._run(turn, identity, req.cancel_check)
+            response = self._run(turn, identity, req)
             return _result(req, response)
         except TurnCancelled:
             return TurnResult(False, 130, req.session_id, reason="turn_cancelled")
@@ -180,11 +181,25 @@ class CodexRunner:
             time.sleep(POOL_LOCK_POLL_SEC)
         raise TimeoutError("Codex pool is still starting or draining")
 
-    def _run(self, turn: dict, identity: dict, cancel_check: CancelCheck | None) -> dict:
+    def _run(self, turn: dict, identity: dict, req: TurnRequest) -> dict:
+        cancel_check = req.cancel_check
         request = {"action": "run", "identity": identity, "turn": turn}
         with exchange(self.transport, self.config_dir, request, cancel_check=cancel_check) as (conn, stream):
             while True:
                 message = stream.read(cancel_check=cancel_check)
+                if "reserve_attempt" in message:
+                    previous = message["reserve_attempt"]
+                    next_id = None
+                    if req.budget and req.reserve_attempt and isinstance(previous, str):
+                        try:
+                            next_id = req.reserve_attempt(previous)
+                        except Exception:
+                            # A failed durable reservation never authorizes another start.
+                            pass
+                    conn.sendall(encode({"approval_id": message["approval_id"], "result": {
+                        "attempt_id": next_id if isinstance(next_id, str) else None,
+                    }}))
+                    continue
                 if "approval_id" not in message:
                     return message
                 method, params = message["method"], message["params"]
@@ -246,10 +261,14 @@ def _request(req: TurnRequest) -> dict:
     cwd, repo = Path(req.cwd).resolve(strict=True), Path(req.repo).resolve(strict=True)
     if not cwd.is_dir() or not repo.is_dir():
         raise ValueError("Codex requires working and repository directories")
+    model = req.model.strip() if req.model else None
+    if req.budget and model is None:
+        model = req.budget.frozen_model
     return {
         "cwd": str(cwd), "repo": str(repo), "prompt": req.prompt, "sandbox": req.sandbox,
-        "model": req.model.strip() if req.model else None,
+        "model": model,
         "effort": effort,
+        "budget": asdict(req.budget) if req.budget is not None else None,
         "service_tier": req.service_tier.strip().lower() if req.service_tier else None,
         "instructions": req.instructions, "session_id": req.session_id,
         "multi_agent": bool(req.multi_agent), "timeout_sec": timeout,
@@ -264,24 +283,29 @@ def _result(req: TurnRequest, response: dict) -> TurnResult:
     raw = response.get("final", "")
     fields = {
         "session_id": response.get("session_id") or req.session_id,
+        "started_attempt_ids": tuple(response.get("started_attempt_ids", ())),
         "raw_text": raw, "metrics": response.get("metrics", {}),
     }
     if code or req.output_schema is None:
         can_retry_salvage = code in (75, 124) and response.get("can_retry_salvage", code == 75) is True
         return TurnResult(code == 0, code, **fields, reason=response.get("reason", ""), detail=response.get("detail", ""),
                           can_retry_salvage=can_retry_salvage)
+    deliverables = ()
     try:
         structured = json.loads(raw)
         if req.output_schema == WORKER_RECEIPT_SCHEMA:
+            if isinstance(structured, dict) and "deliverables" not in structured:
+                return TurnResult(False, 70, **fields, phase="receipt", reason="DELIVERABLES_MISSING")
             if (not isinstance(structured, dict) or structured.keys() != WORKER_RECEIPT_SCHEMA["properties"].keys()
                     or structured["state"] not in WORKER_RECEIPT_SCHEMA["properties"]["state"]["enum"]
                     or not isinstance(structured["summary"], str) or not _strings(structured["assumptions"])):
                 raise ValueError("Invalid worker receipt")
+            deliverables = parse_deliverables(structured["deliverables"], allow_empty=structured["state"] != "completed")
     except ValueError:
         return TurnResult(False, 70, **fields, phase="receipt", reason="receipt_invalid" if raw else "receipt_missing")
     values = structured if isinstance(structured, dict) else {}
     state, summary, assumptions = (values.get(key) for key in ("state", "summary", "assumptions"))
-    return TurnResult(True, 0, **fields, worker_state=state if isinstance(state, str) else None,
+    return TurnResult(True, 0, **fields, deliverables=deliverables, worker_state=state if isinstance(state, str) else None,
                       summary=summary if isinstance(summary, str) else "", assumptions=tuple(assumptions) if _strings(assumptions) else ())
 
 
