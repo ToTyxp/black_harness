@@ -9,6 +9,7 @@ from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Tuple, c
 from .guard_contract import RpcApprovalDecision, RpcApprovalRequest
 from .model_policy import (
     AUTO_ESCALATE_MAX_EFFORT, DEFAULT_SERVICE_TIER_PREFERENCE, DEFAULT_WORKER_EFFORT,
+    DEFAULT_TURN_TIMEOUT_SEC, MODEL_CATALOG_TIMEOUT_SEC, escalate_role_effort, validate_role_effort,
     VALID_REASONING_EFFORTS, VALID_SERVICE_TIERS, WORKER_REASONING_EFFORTS, resolve_role_turn_policy,
 )
 
@@ -18,8 +19,6 @@ ApprovalHandler = Callable[[RpcApprovalRequest], RpcApprovalDecision]
 SeatbeltDenyLookup = Callable[[Optional[Path]], frozenset[str]]
 CancelCheck = Callable[[], bool]
 
-DEFAULT_TURN_TIMEOUT_SEC = 600.0
-MODEL_CATALOG_TIMEOUT_SEC = 10.0
 MODEL_CATALOG_OFFLINE_RETRY_DELAY_SEC = 1.5
 MODEL_CATALOG_RETRY_COOLDOWN_SEC = 15.0
 MODEL_CATALOG_REFRESH_TTL_SEC = 120.0
@@ -40,7 +39,7 @@ VALID_TOOL_KINDS: frozenset[str] = frozenset({
 
 def validate_worker_effort(raw: Optional[str]) -> Optional[str]:
     """Validate and normalize a supplied slice effort."""
-    return None if raw is None else resolve_worker_effort(raw)
+    return validate_role_effort("worker", raw)
 
 
 def resolve_worker_effort(explicit: Optional[str] = None, spec_effort: Optional[str] = None) -> str:
@@ -54,11 +53,7 @@ def escalate_effort(
     max_effort: str = AUTO_ESCALATE_MAX_EFFORT,
 ) -> str:
     """Monotonically escalate worker reasoning effort by one tier, capped at max_effort."""
-    if max_effort not in WORKER_REASONING_EFFORTS:
-        raise ValueError(f"Invalid worker max_effort: {max_effort!r}")
-    current = DEFAULT_WORKER_EFFORT if effective_effort is None else effective_effort.strip().lower()
-    idx = VALID_REASONING_EFFORTS.index(current)
-    return VALID_REASONING_EFFORTS[min(idx + 1, WORKER_REASONING_EFFORTS.index(max_effort))]
+    return escalate_role_effort("worker", effective_effort, max_effort=max_effort)
 
 
 DELIVERABLE_ITEM_SCHEMA: Mapping[str, Any] = {

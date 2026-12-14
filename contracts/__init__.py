@@ -31,7 +31,9 @@ from .ledger_contract import (
     FactLedgerPort,
     LedgerStatsSummary,
 )
-from .model_policy import RoleTurnPolicy, resolve_role_turn_policy
+from .model_policy import (
+    RoleTurnPolicy, escalate_role_effort, get_role_policy, resolve_role_turn_policy, validate_role_effort,
+)
 from .runner_contract import (
     AUTO_ESCALATE_MAX_EFFORT,
     DEFAULT_TURN_TIMEOUT_SEC,
@@ -140,11 +142,14 @@ __all__ = [
     "WorktreeOccPort",
     "build_bbx_parser",
     "escalate_effort",
+    "escalate_role_effort",
+    "get_role_policy",
     "is_bbx_help_argv",
     "parse_bbx_subcommand_args",
     "parse_deliverables",
     "RoleTurnPolicy",
     "resolve_role_turn_policy",
     "resolve_worker_effort",
+    "validate_role_effort",
     "validate_worker_effort",
 ]

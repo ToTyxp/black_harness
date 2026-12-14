@@ -5,8 +5,10 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from contracts.model_policy import MODEL_POLICY_PATH, load_model_policy, resolve_role_turn_policy
+from contracts import escalate_role_effort, get_role_policy, resolve_role_turn_policy, validate_role_effort
+from contracts.model_policy import MODEL_POLICY_PATH, load_model_policy
 from contracts.runner_contract import (
+    DEFAULT_TURN_TIMEOUT_SEC, MODEL_CATALOG_TIMEOUT_SEC,
     DEFAULT_SERVICE_TIER_PREFERENCE, VALID_REASONING_EFFORTS, VALID_SERVICE_TIERS,
     WORKER_REASONING_EFFORTS, escalate_effort, resolve_worker_effort,
 )
@@ -18,13 +20,14 @@ class ModelPolicyTests(unittest.TestCase):
             ("worker", None, "medium"),
             ("review", None, "high"),
             ("exec", None, None),
-            ("plan_audit", "gpt-6.3-astra", None),
-            ("deputy", "gpt-6.3-astra", None),
+            ("plan_audit", "gpt-6.3-astra", "xhigh"),
+            ("deputy", "gpt-6.3-astra", "medium"),
         ):
             with self.subTest(role=role):
                 policy = resolve_role_turn_policy(role)
+                self.assertEqual(get_role_policy(role), policy)
                 self.assertEqual((policy.model, policy.effort), (model, effort))
-                levels = WORKER_REASONING_EFFORTS if role == "worker" else VALID_REASONING_EFFORTS
+                levels = WORKER_REASONING_EFFORTS if role in ("worker", "deputy") else VALID_REASONING_EFFORTS
                 self.assertEqual(policy.allowed_efforts, levels)
                 self.assertEqual(policy.service_tier_preference, DEFAULT_SERVICE_TIER_PREFERENCE)
                 for level in levels:
@@ -36,6 +39,31 @@ class ModelPolicyTests(unittest.TestCase):
         explicit = resolve_role_turn_policy("worker", service_tier=" FLEX ")
         self.assertEqual(explicit.service_tier_preference, ("flex",))
         self.assertEqual(VALID_SERVICE_TIERS, ("ultrafast", "fast", "default", "flex"))
+
+    def test_role_validation_and_escalation(self):
+        self.assertEqual(validate_role_effort("deputy", " LOW "), "low")
+        self.assertIsNone(validate_role_effort("worker", None))
+        self.assertEqual(escalate_role_effort("deputy", None), "high")
+        self.assertEqual(escalate_role_effort("deputy", "high"), "high")
+        self.assertEqual(escalate_role_effort("review", None), "xhigh")
+        self.assertEqual(escalate_role_effort("plan_audit", None), "max")
+        self.assertEqual(escalate_role_effort("worker", "medium", max_effort="medium"), "medium")
+        for level in ("xhigh", "max"):
+            with self.assertRaises(ValueError):
+                resolve_role_turn_policy("deputy", effort=level)
+            with self.assertRaises(ValueError):
+                escalate_role_effort("deputy", "low", max_effort=level)
+        with self.assertRaises(ValueError):
+            escalate_role_effort("worker", "high", max_effort="low")
+        with self.assertRaises(ValueError):
+            escalate_role_effort("exec", None)
+        with self.assertRaises(ValueError):
+            validate_role_effort("unknown", None)
+
+    def test_runner_timeouts(self):
+        timeouts = load_model_policy().timeouts
+        self.assertEqual(DEFAULT_TURN_TIMEOUT_SEC, timeouts["turn_sec"])
+        self.assertEqual(MODEL_CATALOG_TIMEOUT_SEC, timeouts["model_catalog_sec"])
 
     def test_worker_precedence_and_invalid_inputs(self):
         self.assertEqual(resolve_role_turn_policy("worker", spec_effort="low").effort, "low")
@@ -62,6 +90,11 @@ class ModelPolicyTests(unittest.TestCase):
                 (("roles", "worker", "effort"), "max"), (("roles", "review", "effort"), None),
                 (("roles", "exec", "model"), ""), (("roles", "plan_audit", "model"), None),
                 (("roles", "deputy", "typo"), 1), (("worker_max_effort",), "low"),
+                (("roles", "plan_audit", "effort"), None), (("roles", "deputy", "effort"), None),
+                (("roles", "deputy", "effort"), "xhigh"), (("deputy_max_effort",), "max"),
+                (("timeouts",), {}),
+                *((("timeouts", key), bad) for key in ("turn_sec", "model_catalog_sec")
+                  for bad in (0, -1, True, "10", None, float("inf"), float("nan"), 10**400)),
                 (("reasoning_efforts",), ["medium"]), (("service_tiers",), []),
                 (("service_tier_preference",), ["fast", "fast"]),
                 (("service_tier_preference",), ["unknown"]),
@@ -72,7 +105,7 @@ class ModelPolicyTests(unittest.TestCase):
                     target = target[key]
                 target[keys[-1]] = value
                 path.write_text(json.dumps(data), encoding="utf-8")
-                with self.subTest(keys=keys), self.assertRaises(ValueError):
+                with self.subTest(keys=keys, value=value), self.assertRaises(ValueError):
                     load_model_policy(path)
             path.write_text('{"schema_version": 1,' + original.lstrip()[1:], encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "Duplicate"):

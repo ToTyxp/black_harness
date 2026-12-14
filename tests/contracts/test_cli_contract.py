@@ -95,7 +95,8 @@ class CliContractTests(unittest.TestCase):
         self.assertEqual(escalate_effort("low"), "medium")
         self.assertEqual(escalate_effort("medium"), "high")
         self.assertEqual(escalate_effort("high"), "high")
-        self.assertEqual(escalate_effort("xhigh"), "high")
+        with self.assertRaises(ValueError):
+            escalate_effort("xhigh")
         for command, cli_args, mcp_args, allowed in (
             ("work", ["--branch=feat/test"], {"branch": "feat/test"}, WORKER_REASONING_EFFORTS),
             ("review", ["--branch=feat/test"], {"branch": "feat/test"}, VALID_REASONING_EFFORTS),
